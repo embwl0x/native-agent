@@ -5,7 +5,7 @@ import DeskCore
 import MindCore
 // Blueprint: | `PersonaEngineCheck.swift` | Check the self compiles from mind and the personality profile loads |
 
-public struct PersonaEngineCheck: RepairingDoctorCheck {
+public struct PersonaEngineCheck: DoctorCheck {
     public let id: String = "persona_engine"
     public let title: String = "Persona Engine 2.0"
     private let root: URL?
@@ -14,7 +14,7 @@ public struct PersonaEngineCheck: RepairingDoctorCheck {
         self.root = root
     }
 
-    public func run(repair: Bool) async -> CheckResult {
+    public func run() async -> CheckResult {
         let engine = root.map { PersonaEngine.isolated(dataRoot: $0) } ?? PersonaEngine()
         let source = "memory/memory.sqlite"
         let dataRoot = await engine.dataRootURL
@@ -57,8 +57,7 @@ public struct PersonaEngineCheck: RepairingDoctorCheck {
                         """,
                     harm: "The agent's configured identity cannot be loaded reliably.",
                     human_action: """
-                        Open Trust → Advanced → Backups, select a verified backup containing memory/profile.json, then choose Restore → Restore \
-                        backup to recover the configured names.
+                        Open Trust → Your data → Copies of me, open one from before this, then choose Go back to this to recover the configured names.
                         """,
                     ask: .permission
                 )

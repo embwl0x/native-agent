@@ -1,18 +1,19 @@
 import Foundation
 
-// Blueprint: | `TranscriptDocument.swift` | The conversation as one document on Mac and iPhone: blocks, attachment references, the block ids both sides derive |
+// Blueprint: | `TranscriptDocument.swift` | The conversation as one document on Mac and iPhone: blocks (the line of what the user held as they sent among them, over their words), attachment references (a shown view's and the settings a turn changed among them), the block ids both sides derive |
 
 public struct TranscriptDocument: Equatable, Sendable {
     public var blocks: [TranscriptBlock]
+    public var joints: [String: TranscriptJoint]
 
-    public init(blocks: [TranscriptBlock]) {
-        self.blocks = blocks
+    public init(blocks: [TranscriptBlock], joints: [String: TranscriptJoint] = [:]) {
+        (self.blocks, self.joints) = (blocks, joints)
     }
 
     public static let empty = TranscriptDocument(blocks: [])
 }
 
-public struct TranscriptBlock: Equatable, Sendable, Codable, Identifiable {
+public struct TranscriptBlock: Equatable, Sendable, Identifiable {
     public let id: String
     public let messageID: String
     public let role: String
@@ -31,7 +32,7 @@ public struct TranscriptBlock: Equatable, Sendable, Codable, Identifiable {
         self.foldGroup = foldGroup
     }
 
-    public enum Kind: Equatable, Sendable, Codable {
+    public enum Kind: Equatable, Sendable {
         case user(runs: [TranscriptRun], tag: Tag?, note: String?)
         case reply(runs: [TranscriptRun], ink: Ink)
         case heading(runs: [TranscriptRun])
@@ -41,12 +42,14 @@ public struct TranscriptBlock: Equatable, Sendable, Codable, Identifiable {
         case foldHeadline(text: String, failed: Bool)
         case foldDetail(text: String, failed: Bool)
         case gap(Date)
+        case hand(InHand)
+        case change(TranscriptChange)
         case attachment(TranscriptAttachmentRef)
     }
 
-    public enum Ink: Equatable, Sendable, Codable { case primary, quiet }
+    public enum Ink: Equatable, Sendable { case primary, quiet }
 
-    public struct Tag: Equatable, Sendable, Codable {
+    public struct Tag: Equatable, Sendable {
         public var symbol: String
         public var label: String
         public var automated: Bool
@@ -58,16 +61,19 @@ public struct TranscriptBlock: Equatable, Sendable, Codable, Identifiable {
         }
     }
 
-    public enum Lead: Equatable, Sendable, Codable { case none, message, paragraph, listItem, detail, gap }
+    public enum Lead: Equatable, Sendable { case none, message, paragraph, listItem, detail, gap }
 }
 
-public struct TranscriptRun: Equatable, Sendable, Codable {
+public struct TranscriptRun: Equatable, Sendable {
     public var text: String
     public var bold: Bool
     public var italic: Bool
+    var listPrefix = false
     public var code: Bool
     public var strike: Bool
     public var link: URL?
+    public var open: OpenWords.Mark?
+    public var place: String?
 
     public init(text: String, bold: Bool = false, italic: Bool = false, code: Bool = false, strike: Bool = false, link: URL? = nil) {
         self.text = text
@@ -79,23 +85,42 @@ public struct TranscriptRun: Equatable, Sendable, Codable {
     }
 }
 
-public enum TranscriptAttachmentRef: Equatable, Sendable, Codable {
+public enum TranscriptAttachmentRef: Equatable, Sendable {
     case card(rowID: String, cardID: String)
     case approval(rowID: String)
+    case view(rowID: String, view: ShownView)
     case table(ChatMarkdownTable)
     case image(messageID: String, index: Int)
     case voice(messageID: String, index: Int)
     case file(messageID: String, index: Int)
-    case otherRoom(OtherRoomExchange)
     case envelope(messageID: String)
     case trouble
+    case images(messageID: String, indices: [Int])
+    case shown(messageID: String, indices: [Int])
+    case open(messageID: String, id: String)
+    case settings([TranscriptChange])
+
+    public func chosen(among things: [FaceResolvedAttachment]) -> [FaceResolvedAttachment] {
+        guard case .shown(let messageID, let indices) = self else { return things }
+        let ids = Set(indices.map { TranscriptBlockID.shown(messageID, $0) })
+        return things.filter { ids.contains($0.id) }
+    }
 }
 
 public enum TranscriptBlockID {
     public static func words(_ messageID: String, _ index: Int) -> String { "\(messageID)#\(index)" }
     public static func card(_ cardID: String) -> String { "card-" + cardID }
     public static func approval(_ rowID: String) -> String { "approval-" + rowID }
+    public static func view(_ showing: String) -> String { "view-" + showing }
+    public static func hand(_ messageID: String) -> String { messageID + "@hand" }
+    public static func heard(_ messageID: String, _ index: Int) -> String { "\(messageID)@heard-\(index)" }
     public static let trouble = "trouble"
+    public static let gap = "unread"
+    public static func change(_ messageID: String, _ index: Int) -> String { "\(messageID)@change-\(index)" }
+    public static func settings(_ messageID: String) -> String { messageID + "@settings" }
+    public static func open(_ messageID: String, _ id: String) -> String { messageID + "@open-" + id }
+    public static func shown(_ messageID: String) -> String { messageID + "@shown" }
+    public static func shown(_ messageID: String, _ index: Int) -> String { "\(messageID)@shown-\(index)" }
 }
 
 public enum TranscriptAttachmentKind: String, Sendable {

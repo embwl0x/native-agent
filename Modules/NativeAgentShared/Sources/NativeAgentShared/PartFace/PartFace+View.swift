@@ -203,7 +203,7 @@ extension PartFace {
                 }
                 block.view = drawn
             }
-            if let canvas = block.canvas, canvas.flat.contains(where: { $0.kind == "image" }) { block.canvas = canvas.seeing(admitted) }
+            if let canvas = block.canvas, canvas.containsItem(where: { $0.kind == "image" }) { block.canvas = canvas.seeing(admitted) }
             face.sections[index].block = block
         }
         return face
@@ -212,15 +212,13 @@ extension PartFace {
 
 extension PartFace.Canvas {
     func seeing(_ admitted: [String: PartFace.Seen]) -> Self {
-        func see(_ given: Item) -> Item {
+        mapping { given in
             var item = given
-            item.items = given.items?.map(see)
             guard item.kind == "image", let src = item.src else { return item }
             guard let seen = admitted[src]?.picture else { item.seen = .refusing(src, "it has not been admitted yet"); return item }
             item.seen = seen.still || seen.refused != nil ? seen
                 : .refusing(src, "a canvas image is a picture; show a movie, page or document in a view block")
             return item
         }
-        return Self(width: width, height: height, items: items.map(see), stretch: stretch)
     }
 }

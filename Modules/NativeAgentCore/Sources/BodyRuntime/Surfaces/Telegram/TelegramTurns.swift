@@ -69,10 +69,6 @@ public actor TelegramTurns {
         return claimUpdateProcessing(updateId)
     }
 
-    public func beginUpdateProcessing(_ updateId: Int) {
-        inFlightUpdateIds.insert(updateId)
-    }
-
     func claimUpdateProcessing(_ updateId: Int) -> Bool {
         inFlightUpdateIds.insert(updateId).inserted
     }

@@ -1,138 +1,68 @@
 import Foundation
-import SwiftUI
-import UIKit
 import NativeAgentShared
-// Blueprint: | `ChatStore+Sessions.swift` | Phone conversation selection, session loading and navigation |
+// Blueprint: | `ChatStore+Sessions.swift` | Which conversation is open on this phone: another one opens at once from what the phone holds, or a new one starts; ours is the one the Mac names, begun here only when the Mac has said that none exists, and never the one the user started |
 
 extension ChatStore {
-    typealias SessionTranscriptLoader = (String?) async throws -> MacTranscriptRead
+    var openingConversation: String? {
+        begunHere.first { holdsUnsent($0) } ?? iCloudSyncEngine.shared.availableChatAnchorID
+    }
 
-    static func shouldReturnToMainSession(
-        selectedSessionID: String?,
-        mainSessionID: String?,
-        availablePinnedSessionIDs: Set<String>,
-        locallyCreatedSessionID: String? = nil,
-        explicitlySelectedSessionID: String? = nil
-    ) -> Bool {
-        guard let selected = cleanSessionID(selectedSessionID),
-              let main = cleanSessionID(mainSessionID),
-              selected != main else { return false }
-        if selected == cleanSessionID(locallyCreatedSessionID) { return false }
-        if selected == cleanSessionID(explicitlySelectedSessionID) { return false }
-        return !availablePinnedSessionIDs.contains(selected)
+    var begunHere: [String] { [locallyCreatedSessionID, firstSessionID].compactMap { $0 } }
+
+    private func holdsUnsent(_ session: String) -> Bool {
+        draft(in: session) != nil || outgoing.contains { $0.sessionID == session }
+            || unsentSpeech.contains { $0.session == session && !belongsElsewhere($0) }
+    }
+
+    func bindConversation() {
+        guard selectedSessionID == nil || outgoing.contains(where: { isUnplaced($0) }), let ours = ourConversation() else { return }
+        placeQueuedSends(in: ours)
+        if selectedSessionID == nil { setSelectedSessionID(ours) }
+    }
+
+    func ourConversation() -> String? {
+        if let ours = iCloudSyncEngine.shared.availableChatAnchorID { return ours }
+        guard ConversationShelf.shared.isBeforeFirstWords else { return nil }
+        if let firstSessionID { return firstSessionID }
+        let first = UUID().uuidString
+        markFirstSession(first)
+        return first
     }
 
     func switchSession(to sessionID: String, using client: PairedMacClient) {
         guard !isSwitchingSession, let clean = Self.cleanSessionID(sessionID) else { return }
-        guard clean != selectedSessionID else {
-            forceSessionRefresh(using: client)
-            return
-        }
-        setSelectedSessionID(clean)
-        loadSelectedSession(
-            loadTranscript: { sessionID in
-                let read = await client.readChatTranscript(sessionID: sessionID)
-                guard read == .unavailable, let sessionID else { return read }
-                let page = try await iCloudSyncEngine.shared.chatHistoryPage(sessionID: sessionID)
-                return .published(page, generation: nil)
-            }
-        )
+        guard clean != shownSessionID else { return refresh(using: client) }
+        open(clean)
     }
 
     func switchToMainSession(using client: PairedMacClient) {
         guard !isSwitchingSession else { return }
-        if let mainSessionID {
-            switchSession(to: mainSessionID, using: client)
-            return
-        }
-        guard selectedSessionID != nil || !messages.isEmpty else {
-            forceSessionRefresh(using: client)
-            return
-        }
-        setSelectedSessionID(nil)
-        loadSelectedSession(
-            loadTranscript: { sessionID in await client.readChatTranscript(sessionID: sessionID) }
-        )
+        if let mainConversation { return switchSession(to: mainConversation, using: client) }
+        guard selectedSessionID != nil else { return refresh(using: client) }
+        open(nil)
     }
 
     func startNewSession() {
-        let freshSessionID = UUID().uuidString
-        MobileChatSelectionIntent.selectSession(freshSessionID)
-        onTalkSessionChange?()
-        onSessionChange?()
+        let fresh = UUID().uuidString
+        MobileChatSelectionIntent.selectSession(fresh)
+        markLocallyCreatedSession(fresh)
+        open(fresh)
+    }
+
+    private func open(_ session: String?) {
+        voiceLine?.leavePlace()
         cancelSessionSwitch()
-        sendTask?.cancel()
-        sendTask = nil
-        let retiringCorrelations = Set(pendingICloudPlaceholders.keys)
-            .union(retiredPendingPlaceholders.keys)
-            .union(maxDeltaSeqByCorrelation.keys)
-        for correlationID in retiringCorrelations {
-            markICloudReplyResolved(correlationID, discardRetainedSend: false)
-        }
-        showsReplyWaitHint = false
         errorBanner = nil
-        isLoading = false
-        markLocallyCreatedSession(freshSessionID)
-        setSelectedSessionID(freshSessionID)
-        messages = []
-        lastRefreshAt = .distantPast
+        setSelectedSessionID(session)
+        scheduleQueuedSendDrain()
     }
 
     func cancelSessionSwitch() {
         sessionSwitchGeneration &+= 1
-        sessionSwitchTask?.cancel()
-        sessionSwitchTask = nil
         isSwitchingSession = false
     }
 
-    private func loadSelectedSession(
-        loadTranscript: @escaping SessionTranscriptLoader
-    ) {
-        onTalkSessionChange?()
-        onSessionChange?()
-        sendTask?.cancel()
-        sendTask = nil
-        let retiringCorrelations = Set(pendingICloudPlaceholders.keys)
-            .union(retiredPendingPlaceholders.keys)
-            .union(maxDeltaSeqByCorrelation.keys)
-        for correlationID in retiringCorrelations {
-            markICloudReplyResolved(correlationID, discardRetainedSend: false)
-        }
-        showsReplyWaitHint = false
-        isSwitchingSession = true
-        sessionSwitchGeneration &+= 1
-        let switchGeneration = sessionSwitchGeneration
-        isLoading = false
-        errorBanner = nil
-        let loadingSessionID = selectedSessionID
-        sessionSwitchTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.finishSessionSwitch(generation: switchGeneration) }
-            await self.restorationTask?.value
-            guard !Task.isCancelled, self.selectedSessionID == loadingSessionID,
-                  self.sessionSwitchGeneration == switchGeneration else { return }
-            do {
-                let read = try await loadTranscript(loadingSessionID)
-                guard !Task.isCancelled, self.selectedSessionID == loadingSessionID else { return }
-                self.applyMacTranscriptRead(read, sessionID: loadingSessionID)
-                self.restorePendingExchanges(for: loadingSessionID)
-                self.lastRefreshAt = Date()
-            } catch is CancellationError {
-            } catch {
-                guard !Task.isCancelled, self.selectedSessionID == loadingSessionID else { return }
-                errorBanner = "Could not load this chat."
-            }
-        }
-    }
-
-    private func finishSessionSwitch(generation: UInt64) {
-        guard generation == sessionSwitchGeneration else { return }
-        sessionSwitchTask = nil
-        isSwitchingSession = false
-    }
-
-    private func forceSessionRefresh(using client: PairedMacClient) {
-        lastRefreshAt = .distantPast
-        refresh(using: client)
+    func refresh(using client: PairedMacClient) {
+        Task { await client.pollICloudRepliesNow() }
     }
 }

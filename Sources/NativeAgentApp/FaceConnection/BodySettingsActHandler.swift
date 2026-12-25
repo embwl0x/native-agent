@@ -14,13 +14,15 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class BodySettingsActHandler: FaceActHandler {
-    private weak var appModel: AppModel?
-    private let engine: NativeAgentEngine
+    weak var appModel: AppModel?
+    let engine: NativeAgentEngine
     private let followHistory: BodyFollowHistory
     private var cards: BodyCardActions?
     private lazy var services = BodyFaceServices(engine: engine)
     private var palette: BodyFacePalette?
     private var composerObservations: [UUID: Task<Void, Never>] = [:]
+    private var returns: NotificationCenter.ObservationToken?
+    var meetingDay = false
 
     private func cardActions() throws -> BodyCardActions {
         if let cards { return cards }
@@ -47,6 +49,7 @@ final class BodySettingsActHandler: FaceActHandler {
         await BodyFaceMotor.connect(connection, acts: engine.faceActs)
         BodyFaceDoctor.connect(connection, engine: engine)
         await followHistory.load(connection: connection)
+        Task { await BannerReplies.shared.hand() }
     }
 
     func rendererDisconnected(_ connection: UUID?) async {
@@ -57,12 +60,21 @@ final class BodySettingsActHandler: FaceActHandler {
         let composers = composerObservations
         composerObservations.removeAll()
         for task in composers.values { task.cancel() }
-        for task in composers.values { await task.value }
+        for (id, task) in composers {
+            await task.value
+            await engine.providers.releaseSession(reader: id)
+        }
         await palette?.close()
         await services.disconnect(connection)
     }
 
     func configure() async {
+        returns = NotificationCenter.default.addObserver(for: MacPersonInput.PresenceChanged.self) { [weak self] message in
+            if message.here { await self?.meetDay() }
+        }
+        await engine.pages.opens(page: "capabilities") { [weak appModel] in _ = await appModel?.refreshForSidebarItem(.capabilities) }
+        await engine.pages.opens(page: "connectors") { [root = engine.dataRoot] in _ = await AgentContactHealth.shared.refresh(dataRoot: root) }
+        await engine.pages.opens(page: "diagnostics") { [weak appModel] in _ = await appModel?.refreshForSidebarItem(.diagnostics) }
         BodyOAuthPlatform.call = { [engine] request in
             return try await engine.faceActs.call(request)
         }
@@ -82,38 +94,61 @@ final class BodySettingsActHandler: FaceActHandler {
     }
 
     private func perform(_ act: FaceAct) async throws -> FaceActReply {
-        if case .observe(_, .palette) = act, palette == nil { palette = BodyFacePalette(model: try requireModel()) }
+        if case .observe(_, let demand) = act, case .palette(_)? = demand.viewKey, palette == nil { palette = BodyFacePalette(model: try requireModel()) }
         if let reply = try await palette?.handle(act) { return reply }
         if let reply = try await services.handle(act) { return reply }
         switch act {
         case .reportScene(let report):
+            let arrived = report.mounted && !BodyFacePresentation.isMounted
             try BodyFacePresentation.report(report)
+            if arrived || report.destination?.page == "today" { Task { await meetDay() } }
             return .acknowledged
         case .followSettled(let id):
             try await followHistory.settle(through: id)
+            return .acknowledged
+        case .sawNews(let rows):
+            try await engine.today.saw(rows)
             return .acknowledged
         case .reportInspector(let report):
             try BodyFaceDoctor.report(report)
             return .acknowledged
         case .notificationResponse(let response):
+            let native = NativeAgentNotificationActions.Response(response)
+            Task { await NativeAgentNotificationActions.noteOpened(native) }
+            if let reply = native.typed(as: response.press) {
+                BannerReplies.shared.keep(reply)
+                Task { await BannerReplies.shared.go(reply) { try await ApplicationLifetime.shared.prepare(quietly: true) } }
+                return .acknowledged
+            }
             try await handleFaceNotification(response, model: try requireModel())
+            return .acknowledged
+        case .letGoReply(let id):
+            BannerReplies.shared.letGo(id)
             return .acknowledged
         case .restoreConversation:
             return try await restoreFaceConversation()
         case .observe(let id, .composer(let session)):
             return try observeFaceComposer(id: id, session: session)
-        case .onboarding(.greet), .onboarding(.resumeGreeting):
+        case .onboarding(.greet):
             let model = try requireModel()
-            if case .onboarding(.greet) = act { model.markFirstRunWelcomePending() }
-            let outcome = await model.maybeSendFirstRunGreeting()
-            return .result(.object(["routeFailure": outcome.routeFailureMessage.map(PartFace.Value.string) ?? .null]))
+            return .result(.object(["routeFailure": await model.greet().map(PartFace.Value.string) ?? .null]))
+        case .onboarding(.bring(let copy)):
+            let model = try requireModel()
+            let restart: @Sendable () async -> Void = {
+                do { _ = try await model.goBack(to: copy) } catch { await SystemToastCenter.shared.push(error: error.localizedDescription) }
+            }
+            if case .ready = try await engine.copies.goBack(to: copy, arriving: true, whenReady: restart) { await restart() }
+            return .result(.object(["ok": .bool(true)]))
         case .observe(let id, let demand):
             return try await observeFaceDemand(id: id, demand: demand)
         case .unobserve(let id):
             await engine.pages.release(reader: id)
-            let composer = composerObservations.removeValue(forKey: id)
-            composer?.cancel()
-            await composer?.value
+            await engine.face.leave(id)
+            if let composer = composerObservations.removeValue(forKey: id) {
+                composer.cancel()
+                await composer.value
+                await engine.providers.releaseSession(reader: id)
+            }
             return .acknowledged
         case .refresh(let scope):
             try await refresh(scope)
@@ -141,8 +176,6 @@ final class BodySettingsActHandler: FaceActHandler {
             return try await importFaceGrokCredentials(request)
         case .reindexSpotlight:
             return try await reindexFaceSpotlight()
-        case .inboxAction(let id, let action, _):
-            return try await runFaceInboxAction(id: id, action: action)
         case .openCard(let id):
             return try await openFaceCard(id)
         default:
@@ -165,16 +198,24 @@ final class BodySettingsActHandler: FaceActHandler {
         guard composerObservations[id] == nil else {
             throw PartCallError(code: "observation_exists", message: "This composer observation is already open.")
         }
-        let providers = engine.providers
-        composerObservations[id] = Task { await providers.observeSession(session) }
+        composerObservations[id] = Task { [engine] in
+            async let preferences: Void = BodySettingsPreferences.reconcileComposer(engine)
+            async let trust: Void = engine.trust.reconcilePolicy()
+            await engine.providers.observeSession(session, reader: id)
+            _ = await (preferences, trust)
+        }
         return .observation(id: id)
     }
 
     private func observeFaceDemand(id: UUID, demand: FaceDemand) async throws -> FaceActReply {
         if case .pageAhead(let page) = demand {
-            await engine.pages.observe(page: page, reader: id,
+            await engine.pages.observePage(page, reader: id,
                 renderer: try BodyFacePresentation.current(model: requireModel()).connection, seen: false)
-            await engine.pages.refresh(page: page)
+            return .observation(id: id)
+        }
+        if case .line(let page) = demand {
+            await engine.pages.observe(page: page, reader: id, renderer: try BodyFacePresentation.current(model: requireModel()).connection)
+            await engine.pages.look(page: page)
             return .observation(id: id)
         }
         guard case .key(let key) = demand else {
@@ -182,19 +223,25 @@ final class BodySettingsActHandler: FaceActHandler {
         }
         switch key {
         case .settings:
-            _ = try await BodySettingsPreferences.refreshPreferences(engine: engine)
-            try await engine.settingsFeed.deliverFaces()
-        case .page(let page), .pageTitle(let page):
+            try await BodySettingsPreferences.refreshPreferences(engine: engine)
+        case .page(let page):
+            await engine.pages.observePage(page, reader: id,
+                renderer: try BodyFacePresentation.current(model: requireModel()).connection, seen: true)
+            return .observation(id: id)
+        case .pageTitle(let page):
             await engine.pages.observe(page: page, reader: id,
-                renderer: try BodyFacePresentation.current(model: requireModel()).connection, titleOnly: key == .pageTitle(page))
-            await engine.pages.refresh(page: page)
+                renderer: try BodyFacePresentation.current(model: requireModel()).connection, titleOnly: true)
+            try Task.checkCancellation()
+            await engine.pages.look(page: page)
             return .observation(id: id)
         case .sessions, .sessionSearch:
             _ = try await engine.transcripts.readSessionIndex()
         case .sessionNavigation:
             await engine.transcripts.refreshNavigationIdentity()
             await engine.transcripts.deliverSessionFaces()
-        case .turns, .turn, .counts:
+        case .turn(let session):
+            await engine.face.show(turnOf: session, to: id)
+        case .turns, .counts:
             try await engine.settingsFeed.deliverFaces()
         default:
             throw PartCallError(code: "observation_owner_unmounted", message: "This presentation has not been mounted in the body.")
@@ -204,14 +251,15 @@ final class BodySettingsActHandler: FaceActHandler {
 
     private func setFacePreference(_ key: String, value: PartFace.Value) async throws -> FaceActReply {
         if key == "chatPersona" {
-            guard case .string(let name) = value, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw PartCallError(code: "persona_name_required", message: "Choose a named persona before changing this selection.")
+            guard case .string(let name) = value else {
+                throw PartCallError(code: "persona_name_required", message: "I need a persona name.")
             }
-            let selected = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if PersonaSelection.current() != selected {
-                PersonaSelection.select(selected)
-                await engine.contextFlow.personaPickerDidChange()
+            let result: String
+            do { result = try await engine.personaCommand(name) }
+            catch let error as PersonaEngineError {
+                throw PartCallError(code: "persona_unavailable", message: error.localizedDescription)
             }
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return .result(.string(result)) }
         } else if value == .null { try await engine.settingsFeed.useDeclaredPreference(key) }
         else { try await engine.settingsFeed.setPreference(value, key: key) }
         let values = try await BodySettingsPreferences.refreshPreferences(engine: engine, keys: [key])
@@ -227,15 +275,20 @@ final class BodySettingsActHandler: FaceActHandler {
         guard result.ok else {
             throw PartCallError(code: "oauth_failed", message: result.error ?? "Sign-in did not complete.")
         }
-        engine.providers.fetchModelListInBackground(after: provider)
-        var issue: WireFailure?
-        _ = await engine.providers.adoptProviderForBlankSurfaces(provider, dataRoot: engine.dataRoot) { error, _ in
-            issue = WireFailure(code: "oauth_routing_publication_failed", message: "Sign-in was saved, but Chat could not select the account.",
-                cause: error.localizedDescription, effects: .known)
-        }
+        return await settle { @MainActor in await self.publishSignIn(provider) }
+    }
+
+    private func publishSignIn(_ provider: String) async -> FaceActReply {
+        var issue = await engine.providers.adoptSignIn(provider)
         let saved: PartFace.Value = .object(["credentialSaved": .bool(true)])
-        do { _ = try await refreshProviders() }
-        catch {
+        do {
+            let snapshot = try await refreshProviders()
+            let status = snapshot.oauthStatuses[provider]
+            guard status?.isSignedIn == true else {
+                return .failed(WireFailure(code: "oauth_unconfirmed", message: status?.error ?? "I couldn't confirm the saved sign-in. Check Providers.",
+                    cause: nil, effects: .unknown))
+            }
+        } catch {
             issue = WireFailure(code: "oauth_publication_failed", message: "Sign-in was saved, but Providers could not be refreshed.",
                 cause: error.localizedDescription, effects: .known)
         }
@@ -280,35 +333,14 @@ final class BodySettingsActHandler: FaceActHandler {
         return committed(.string(result.userMessage), identities: ["spotlight"])
     }
 
-    private func runFaceInboxAction(id: String, action: String) async throws -> FaceActReply {
-        let turn = personTurn("inbox." + action)
-        let target = try BodyFacePresentation.current(model: requireModel())
-        let effects = BodyInboxCardActionEffects(engine: engine, call: { try await target.call($0) }, renderer: target.connection)
-        try await BodyRuntime.InboxCardActions.perform(id, action: action, dataRootOverride: engine.dataRoot,
-            turn: turn, effects: effects)
-        var issue: WireFailure?
-        do { _ = try await engine.inbox.list() }
-        catch { issue = WireFailure(code: "inbox_publication_failed", message: "The Inbox action completed, but its list could not be refreshed.",
-            cause: error.localizedDescription, effects: .known) }
-        return committed(.object(["action": .string(action)]), identities: [id], publicationFailure: issue)
-    }
-
     private func openFaceCard(_ id: String) async throws -> FaceActReply {
-        let owner = ForPerson.at(engine.dataRoot)
-        var found = try await owner.matter(id)
-        if found == nil, !id.hasPrefix("interaction:") { found = try await owner.matter("interaction:" + id) }
-        guard let matter = found else {
-            throw PartCallError(code: "card_unavailable", message: "This card is no longer kept, so it has no conversation to open.")
-        }
-        let raised = matter.evidence.first { $0.source.hasPrefix(Matter.conversations) }
-            .map { String($0.source.dropFirst(Matter.conversations.count)) }
-        var thread: String?
-        if case .conversation(let session)? = ForPerson.thread(matter) { thread = session }
-        guard let session = raised ?? thread else {
+        do { try await ForPerson.at(engine.dataRoot).know(id, by: .opened) }
+        catch { ModuleLog.app("[inbox] %@ was opened, but that could not be saved: %@", id, error.localizedDescription) }
+        guard let place = try await engine.cardPlace(id) else {
             throw PartCallError(code: "card_conversation_unavailable",
-                message: "This item was not raised in a conversation; it reads in the Inbox.")
+                message: "This card has no row of its own in a conversation; it reads in the Inbox.")
         }
-        try await BodyFacePresentation.current(model: requireModel()).present(.openConversation(session: session, message: nil))
+        try await BodyFacePresentation.current(model: requireModel()).present(.openConversation(session: place.session, message: place.row))
         return .acknowledged
     }
 
@@ -317,9 +349,8 @@ final class BodySettingsActHandler: FaceActHandler {
         case .settings:
             _ = try await BodySettingsPreferences.refreshPreferences(engine: engine)
             _ = try await refreshProviders()
-            let prior = engine.trust.policy
-            let policy = try await engine.trust.load()
-            await engine.macIntegration.refresh(refreshWatches: prior != nil && prior?.macControlPolicy != policy.macControlPolicy)
+            _ = try await engine.trust.load()
+            await engine.macIntegration.refresh()
         case .panel(SidebarItem.providers.rawValue):
             engine.providers.startAskingMissingModelLists()
             let saved = try await refreshProviders()
@@ -327,6 +358,10 @@ final class BodySettingsActHandler: FaceActHandler {
         case .panel(SidebarItem.connectors.rawValue):
             _ = try await engine.connectors.refresh().get()
             _ = try await engine.connectors.refreshWorkspaces()
+        case .panel("make"):
+            try await engine.make.readAgain()
+            _ = await engine.desk.refreshPage()
+            _ = await engine.pages.refresh(page: "desk")
         case .panel("telegram"): _ = try await engine.telegram.refresh(manager: .shared)
         case .panel(SidebarItem.personality.rawValue):
             do { try await engine.faceActs.readOnboardingFace() }
@@ -370,7 +405,7 @@ final class BodySettingsActHandler: FaceActHandler {
                 throw PartCallError(code: "panel_refresh_failed",
                     message: "Couldn't refresh " + item.rawValue + ": " + receipt.failedEndpoints.joined(separator: ", ") + ".")
             }
-        case .page, .session:
+        case .page:
             throw PartCallError(code: "refresh_owner_unmounted", message: "This refresh has no mounted settings owner.")
         }
         try await engine.settingsFeed.deliverFaces()

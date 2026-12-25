@@ -16,13 +16,6 @@ actor MacActSerial {
     private var busy = false
     private var waiters: [(UUID, ScopedWaiter)] = []
     private weak var inputOwner: MacDriverBinding?
-    private weak var foregroundOwner: MacForegroundPart?
-
-    func claimForeground(for part: MacForegroundPart?) -> Bool {
-        if let owner = foregroundOwner, owner !== part, owner.state.withLock({ $0.lease != nil }) { return false }
-        foregroundOwner = part
-        return true
-    }
 
     func ownInputs(_ binding: MacDriverBinding?) {
         if inputOwner !== binding { inputOwner?.releaseHeldInputs() }

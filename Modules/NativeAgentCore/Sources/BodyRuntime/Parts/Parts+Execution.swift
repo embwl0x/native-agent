@@ -245,7 +245,7 @@ extension Parts {
             let goOn = "call it again with again as its input to go on."
             let handBack: String? = if before.map({ $0.input == input && $0.answer == answer }) == true {
                 "Its last run had the same input and answer as the one before, so it made no progress and handed back; " + goOn
-            } else if ledgerBytes >= 4 * 1024 * 1024 {
+            } else if ledgerBytes >= OwnedProgramRunner.ledgerLimit {
                 "Its runs' receipt ledger reached 4 MiB, so it handed back; " + goOn
             } else if let arrived = invocation.arrived {
                 switch arrived() {
@@ -373,12 +373,7 @@ extension Parts {
                 throw SenseFailure(code: "field_repair_needs_reading", message: "Field repair needs the organism owner's captured reading.")
             }
         }
-        let input: JSONValue
-        if !projection, id == "native-morning-brief", Self.fields(suppliedInput)["operation"] == .string("brief") {
-            let worklog = root.standardizedFileURL == PersistenceCore.defaultDataRoot().standardizedFileURL
-                ? InstallPaths.current.claudeWorklog : nil
-            input = try await MorningBriefSources(root: root, now: Date(), worklogPath: worklog).packet()
-        } else { input = suppliedInput }
+        let input = suppliedInput
         let binding = OwnedProgramRunner.Binding(revision: revision)
         var selected: OwnedProgram
         if projection {
@@ -448,6 +443,10 @@ extension Parts {
             if let words = [named, Self.string(terminal, "message"), Self.string(terminal, "detail")].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
                 result["detail"] = .string(words)
             }
+        }
+        if projection, !preview, replay == nil, result["status"] == .string("ok"), candidate.manifest.objectValue?["why"] != nil {
+            do { try await settle { try self.abilities.firstFace(id: id, version: digest, at: startedAt) } }
+            catch { nativeLog("[ability] First face return unconfirmed for %@ at %@: %@", id, digest, TurnSecretRedactor.redactText(error.localizedDescription)) }
         }
         if !projection, !preview {
             if let dream {
@@ -617,8 +616,9 @@ extension Parts {
 
     func dependencyShapes(_ actions: [String], invocation: Invocation) throws -> JSONValue {
         var shapes: [String: JSONValue] = [:]
+        let host = invocation.host?.viewed()
         for action in actions {
-            guard let shape = try invocation.host?.dependencyShape(action) else {
+            guard let shape = try host?.dependencyShape(action) else {
                 throw ToolFailureError("Dependency \(action) is unavailable in this app door.", argumentPath: "actions", accepted: "current app action ids",
                     effects: .none,
                     nextCall: ToolFailureError.call("app", ["find": .string(action)]), code: "unknown_dependency", status: .refused,
@@ -630,24 +630,39 @@ extension Parts {
         return .object(shapes)
     }
 
-    @discardableResult
-    public func checkDependencies(_ candidate: OwnedProgramStore.Candidate, invocation: Invocation) async throws -> JSONValue {
+    func staleCalls(_ calls: OwnedProgram.Calls, of candidate: OwnedProgramStore.Candidate, host: any OwnedProgramToolHost) throws
+        -> [(call: OwnedProgram.Calls.Literal, problem: String, index: Int)] {
+        let primitives = ToolHost.primitives
+        return try calls.literal.enumerated().compactMap { index, call in
+            guard !(call.primitive && primitives.contains(call.spelling)), let given = call.given,
+                  let problem = try host.callProblem(call.id, given: given,
+                      schema: call.id == "authored." + candidate.id ? candidate.program.schema : nil) else { return nil }
+            return (call, problem, index)
+        }
+    }
+
+    func dependencyDoor(_ candidate: OwnedProgramStore.Candidate, invocation: Invocation) throws -> any OwnedProgramToolHost {
+        let door = invocation.host?.viewed()
         if let action = Self.string(Self.fields(Self.fields(candidate.manifest)["face"] ?? .null), "action"),
-           let owner = try invocation.host?.action(action), owner.partID != candidate.id {
+           let owner = try door?.action(action), owner.partID != candidate.id {
             throw Self.revisionFailure("face_action_collision", """
                 Ability \(candidate.id) cannot own face.action \(action); it belongs to \(owner.partID ?? "the app"). Remove it or choose an unused \
                 action id.
                 """, id: candidate.id, version: candidate.digest)
         }
-        guard let host = invocation.host else {
+        guard let host = door else {
             throw SenseFailure(code: "door_unavailable",
                 message: "This run has no gated app door, so its app-action dependencies could not be checked. Use the app door of a conversation or wake run.")
         }
-        let calls = try await OwnedProgramRunner(dataRoot: root).analyze(candidate.program).calls
-        let primitives = ToolHost.primitives
-        for call in calls.literal where !(call.primitive && primitives.contains(call.spelling)) {
-            guard let given = call.given, let problem = try host.callProblem(call.id, given: given,
-                schema: call.id == "authored." + candidate.id ? candidate.program.schema : nil) else { continue }
+        return host
+    }
+
+    @discardableResult
+    public func checkDependencies(_ candidate: OwnedProgramStore.Candidate, invocation: Invocation) async throws -> JSONValue {
+        let host = try dependencyDoor(candidate, invocation: invocation)
+        let analysis = try await OwnedProgramRunner(dataRoot: root).analyze(candidate.program.source)
+        if let (call, problem, _) = try staleCalls(analysis.calls, of: candidate, host: host).first {
+            let given = call.given
             let file = try AbilityStore.File(id: candidate.id, kind: .part, metadata: ["record": candidate.manifest], body: candidate.program.source,
                 pathExtension: "js")
             let next = try JSONValue.parse(Data(abilities.repairCall(file).utf8))
@@ -657,6 +672,11 @@ extension Parts {
                     "owner": .string("ability \(candidate.id) version \(candidate.digest) > line \(call.line) > \(problem)"),
                     "next_call": next, "try_instead": try await host.callAdvice(call.id, given: given),
                     "instruction": .string("Correct the named call and field, then keep the reviewed version. Do not replay observed effects.")]))
+        }
+        if let problem = try AppActions.unreadWords(in: analysis, dataRoot: root, turn: invocation.execution.turn) {
+            throw SenseFailure(code: "answer_field_unknown", message: "\(candidate.id): \(problem) Nothing ran.", remedy: .object([
+                "kind": .string("correct_arguments"), "next_call": Self.readCall(candidate.id),
+                "instruction": .string("Read the field the action returns: ability.save {id, edits:[{old, new}]} puts the line right, then run it again.")]))
         }
         var shapes: [String: JSONValue] = [:]
         for action in candidate.program.dependencies { shapes[action] = try host.dependencyShape(action) ?? .null }

@@ -11,12 +11,7 @@ public actor MemoryStorage {
     let dbPool: DatabasePool
     nonisolated let dataRoot: URL
     public let path: URL
-    public nonisolated let memoryLimit: Int
-    var startupBoundEvictions: [StoredMemory]
-    var replayedStartupUserProjection = false
-    var replayedStartupSpotlightProjection = false
-    var replayedStartupKnowledgeGraphProjection = false
-    var userMDGenerator: UserMDGenerator?
+    nonisolated let passageWriter = Mutex<PassageWriter?>(nil)
     var spotlightHook: (@Sendable (StoredMemory, Bool) async -> Void)?
     public private(set) var spotlightProjectionFailure: String?
 
@@ -24,22 +19,22 @@ public actor MemoryStorage {
         spotlightProjectionFailure = message
         if let message { nativeLog("MemoryV2 Spotlight: %@", message) }
     }
-    var knowledgeGraphHook: (@Sendable (String) async -> Void)?
+    var knowledgeGraphHook: (@Sendable (Bool) async -> Void)?
     var spotlightProjectionTail: Task<Void, Never>?
     var knowledgeGraphProjectionTail: Task<Void, Never>?
-    var userMDProjectionTail: Task<Void, Never>?
     var spotlightProjectionID: UUID?
-    var knowledgeGraphProjectionID: UUID?
-    var userMDProjectionID: UUID?
+    var knowledgeGraphChanged = false
     var projectionsClosed = false
 
     let presentationRead = LatestRead()
     var publishPresentation: (@Sendable (SettingsFace.Window) -> Void)?
     var presentationConnection: UUID?
-    let tombstoneRead = LatestRead()
-    var tombstoneIndex: TombstoneIndex?
     var recallCache: RecallCache?
     let recallRead = LatestRead()
+    var searchHeld: (changes: Int, value: MemorySearchable)?
+    var searchWatch: AnyDatabaseCancellable?
+    nonisolated let searchChanges = Mutex<Int?>(0)
+    let searchRead = LatestRead()
     let actionIndexRead = LatestRead()
     var actionIndex: ActionEmbeddingIndex?
     static let actionIndexCommits = Mutex<[String: UUID]>([:])
@@ -51,11 +46,6 @@ public actor MemoryStorage {
         config.busyMode = .immediateError
         config.prepareDatabase { db in
             try db.execute(sql: "PRAGMA journal_size_limit = 4194304; PRAGMA temp_store = MEMORY")
-            db.add(function: DatabaseFunction("memory_retention_rank", argumentCount: 3, pure: true) { args in
-                Self.retentionEvictionRank(lifecycle: String.fromDatabaseValue(args[0]),
-                                           pinned: String.fromDatabaseValue(args[1]) == "true",
-                                           kind: String.fromDatabaseValue(args[2]))
-            })
             db.add(function: DatabaseFunction("memory_context_id", argumentCount: 1, pure: true) { args in
                 String.fromDatabaseValue(args[0]).map(Self.contextRecordID)
             })
@@ -71,6 +61,16 @@ public actor MemoryStorage {
             db.add(function: DatabaseFunction("memory_trimmed_created_time", argumentCount: 1, pure: true) { args in
                 NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(String.fromDatabaseValue(args[0]))?.timeIntervalSince1970
             })
+            db.add(function: DatabaseFunction("usable_vector", argumentCount: 2, pure: true) { args in
+                guard case .blob(let data) = args[0].storage else { return false }
+                return VectorMath.saved(data, dimensions: Int.fromDatabaseValue(args[1])) != nil
+            })
+            db.add(function: DatabaseFunction("kg_identity", argumentCount: 1, pure: true) { args in
+                String.fromDatabaseValue(args[0]).map(KnowledgeGraphIndexer.identityKey)
+            })
+            db.add(function: DatabaseFunction("kg_search_key", argumentCount: 1, pure: true) { args in
+                String.fromDatabaseValue(args[0]).map(RecallLexicalNormalization.searchKey)
+            })
             db.add(function: DatabaseFunction("kg_mention_count", argumentCount: 1, pure: true) { $0[0].graphMentionCount })
             db.add(collation: DatabaseCollation("memory_curation_order") { lhs, rhs in
                 lhs == rhs ? .orderedSame : lhs < rhs ? .orderedAscending : .orderedDescending
@@ -79,28 +79,26 @@ public actor MemoryStorage {
         return config
     }
 
-    public init(dataRoot: URL, memoryLimit: Int = memoryStoredRowCap) throws {
+    public init(dataRoot: URL) throws {
         let path = dataRoot.appendingPathComponent(Self.databaseRelativePath)
         try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
         self.dataRoot = dataRoot
         self.path = path
         let pool = try DatabasePool(path: path.path, configuration: Self.databaseConfiguration())
         try MemoryStorage.migrator.migrate(pool)
+        try pool.write { db in
+            try Self.oweDamagedVectors(in: db)
+            try Self.oweDamagedPassages(in: db)
+        }
         try pool.read { db in
             try Self.requireSemanticIntegrity(in: db)
         }
-        let boundedLimit = max(1, memoryLimit)
-        let startupEvictions = try pool.write { db -> [StoredMemory] in
-            let evicted = try Self.pruneMemoriesToBound(in: db, limit: boundedLimit)
+        try pool.write { db in
             try Self.pruneTerminalProposals(in: db)
             try Self.arriveDreams(in: db, dataRoot: dataRoot)
             try Self.arriveEarlierForm(in: db, dataRoot: dataRoot)
-            return evicted
         }
         self.dbPool = pool
-        self.memoryLimit = boundedLimit
-        self.startupBoundEvictions = startupEvictions
-        Self.publishStartupBoundEvictions(startupEvictions, memoryPath: path)
     }
 
 
@@ -111,10 +109,9 @@ public actor MemoryStorage {
         superseding: [SupersedingAcceptance] = []
     ) async throws -> (memory: StoredMemory, superseded: [String]) {
         _ = try MemoryRoot.roots(in: memory.metadata)
-        let tombstones = memory.embedding == nil ? tombstoneIndex : try await readTombstoneIndex()
-        let (saved, demoted, evicted) = try await dbPool.write { db -> (StoredMemory, [StoredMemory], [StoredMemory]) in
+        let (saved, demoted) = try await dbPool.write { db -> (StoredMemory, [StoredMemory]) in
             var memory = memory
-            try Self.requireNotTombstoned(memory, in: db, cached: tombstones)
+            try Self.requireNotTombstoned(memory, in: db)
             try Self.validateTemporalEvidence(memory)
             try Self.requireWritableEpoch(
                 in: db,
@@ -128,27 +125,27 @@ public actor MemoryStorage {
                 }
                 memory.metadata = Self.owingAdmission(memory.metadata, preservingID: true, superseding: superseding)
             }
-            try Self.executeMemoryInsert(memory, in: db)
+            try self.executeMemoryInsert(memory, in: db)
             var replacement = memory
             let named = Self.namesScope(memory)
             let demoted = try (pending ? [] : superseding).map {
                 try Self.demoteSuperseded(dataRoot: self.dataRoot, $0, by: &replacement, in: db, namedScope: named)
             }
-            let evicted = try Self.pruneMemoriesToBound(
-                in: db,
-                limit: memoryLimit,
-                preservingIDs: [memory.id]
-            )
-            guard let saved = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [memory.id]).map(Self.decodeMemory) else {
-                throw MemoryStorageError.databaseUnavailable("committed memory is missing")
-            }
-            return (saved, demoted, evicted)
+            return (try self.savedReplacement(memory.id, in: db), demoted)
         }
-        await pokeProjectionHooks([saved] + demoted + evicted)
+        await pokeProjectionHooks([saved] + demoted)
         return (saved, demoted.map(\.id))
     }
 
-    static func executeMemoryInsert(_ memory: StoredMemory, in db: Database, recordCorrection: Bool = true) throws {
+    nonisolated func savedReplacement(_ id: String, in db: Database) throws -> StoredMemory {
+        guard let saved = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
+            throw MemoryStorageError.databaseUnavailable("committed memory is missing")
+        }
+        try classifyPassages(saved, in: db)
+        return saved
+    }
+
+    nonisolated func executeMemoryInsert(_ memory: StoredMemory, in db: Database, recordCorrection: Bool = true) throws {
         try db.execute(sql: """
             INSERT INTO memories
               (id, content, persona_id, source, confidence,
@@ -168,6 +165,7 @@ public actor MemoryStorage {
             memory.validFrom, memory.validTo, memory.observedAt,
             Self.encodeMetadata(memory.evidence)
         ])
+        try Self.settleDreamLesson(memory.metadata, on: memory.id, in: db)
         if recordCorrection {
             try Self.recordCorrectionOccurrence(metadata: memory.metadata, rowID: memory.id, createdAt: memory.createdAt,
                                                on: memory.id, in: db)
@@ -179,14 +177,11 @@ public actor MemoryStorage {
         id.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    public func memories(ids: [String], matchingContextIDs: Bool = false) async throws -> [StoredMemory] {
+    public func memories(ids: [String]) async throws -> [StoredMemory] {
         guard !ids.isEmpty else { return [] }
         return try await dbPool.read { db in
-            let predicate = matchingContextIDs
-                ? "status = 'active' AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL) AND memory_context_id(id)"
-                : "id"
             let keys = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
-            return try Row.fetchAll(db, sql: "SELECT * FROM memories WHERE \(predicate) IN (SELECT value FROM json_each(?))",
+            return try Row.fetchAll(db, sql: "SELECT * FROM memories WHERE id IN (SELECT value FROM json_each(?))",
                                     arguments: [keys]).map(Self.decodeMemory)
         }
     }
@@ -207,14 +202,13 @@ public actor MemoryStorage {
         context: MemoryWriteContext
     ) async throws -> (memory: StoredMemory, changed: Bool)? {
         let turnProvenance = try MemorySenseProvenance.stamping(nil, reads: context.senseReads)
-        let tombstones = patch.embedding == nil ? tombstoneIndex : try await readTombstoneIndex()
-        let (updated, changed, demoted, evicted) = try await dbPool.write { db -> (StoredMemory?, Bool, [StoredMemory], [StoredMemory]) in
+        let (updated, changed, demoted) = try await dbPool.write { db -> (StoredMemory?, Bool, [StoredMemory]) in
             guard var existing = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
-                return (nil, false, [], [])
+                return (nil, false, [])
             }
             try Self.requireCurrentRestore(reviewedRestore, row: existing)
-            if let expectedContent, existing.content != expectedContent { return (nil, false, [], []) }
-            if let onlyIf, !onlyIf(existing) { return (nil, false, [], []) }
+            if let expectedContent, existing.content != expectedContent { return (nil, false, []) }
+            if let onlyIf, !onlyIf(existing) { return (nil, false, []) }
             let prior = existing
             let priorMetadata = existing.metadata
             if let value = patch.contextTopics {
@@ -245,7 +239,12 @@ public actor MemoryStorage {
             if let lifecycle = patch.lifecycle { existing.lifecycle = MemoryLifecycle.normalized(lifecycle) }
             if let validFrom = patch.validFrom { existing.validFrom = validFrom }
             if patch.status == "active", MemoryLifecycle.isRecallEligible(existing.lifecycle) {
-                existing.validTo = nil
+                existing.validTo = MemoryDueDateStamp.due(in: existing.metadata).flatMap {
+                    $0.dayEnds > Date() ? NativeTimestampFormat.plainZulu($0.dayEnds) : nil
+                }
+                if let fields = existing.metadata?.objectValue, fields[MemoryEnding.key] != nil || fields[MemoryEnding.brokeKey] != nil {
+                    existing.metadata = .object(fields.filter { $0.key != MemoryEnding.key && $0.key != MemoryEnding.brokeKey })
+                }
             }
             if let validTo = patch.validTo { existing.validTo = validTo }
             if let observedAt = patch.observedAt { existing.observedAt = observedAt }
@@ -256,7 +255,7 @@ public actor MemoryStorage {
                 if case .object(let current)? = existing.metadata { metadata = current }
                 if merge["pinned"] == .bool(true), metadata["pinned"] != .bool(true) {
                     let kind: String? = if case .string(let value)? = metadata["kind"] { value } else { nil }
-                    if let refusal = UserMDGenerator.pinFailure(kind: kind) {
+                    if let refusal = UserPicture.pinFailure(kind: kind) {
                         throw refusal
                     }
                     let last = try Int64.fetchOne(db, sql: """
@@ -279,6 +278,12 @@ public actor MemoryStorage {
                     existing.observedAt = first
                 }
             }
+            if case .object(var fields) = existing.metadata, fields[MemoryPersonNames.key] != nil,
+               contentChanged || existing.evidence != prior.evidence
+                || MemoryPersonNames.read(metadata: existing.metadata, evidence: existing.evidence, text: existing.content) == nil {
+                fields[MemoryPersonNames.key] = nil
+                existing.metadata = .object(fields)
+            }
             let provenance = MemorySenseProvenance.merging(existing: existing.metadata, incoming: turnProvenance)
             if !provenance.isEmpty {
                 var metadata: [String: JSONValue] = [:]
@@ -294,9 +299,9 @@ public actor MemoryStorage {
             var demoted: [StoredMemory] = []
             let admittingOwedVector = existing.status == "active" && existing.embedding != nil
                 && Self.metadataFlag(priorMetadata, Self.pendingAdmissionKey)
-            if Self.unchanged(prior, existing) { return (prior, false, [], []) }
+            if Self.unchanged(prior, existing) { return (prior, false, []) }
             if patch.content != nil || patch.embedding != nil || admittingOwedVector {
-                try Self.requireNotTombstoned(existing, in: db, cached: tombstones)
+                try Self.requireNotTombstoned(existing, in: db)
             }
             if admittingOwedVector {
                 demoted = try Self.demoteSuperseded(dataRoot: self.dataRoot, Self.owedSupersessions(priorMetadata), by: &existing, in: db)
@@ -332,16 +337,13 @@ public actor MemoryStorage {
                 Self.encodeMetadata(existing.metadata),
                 existing.id
             ])
-            var evicted: [StoredMemory] = []
-            if prior.status != "active", existing.status == "active" {
-                evicted = try Self.pruneMemoriesToBound(in: db, limit: memoryLimit, preservingIDs: [existing.id])
-            }
+            try self.classifyPassages(existing, in: db)
             return (try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [existing.id]).map(Self.decodeMemory),
-                    true, demoted, evicted)
+                    true, demoted)
         }
         guard let updated else { return nil }
         guard changed else { return (updated, false) }
-        await pokeProjectionHooks([updated] + demoted + evicted)
+        await pokeProjectionHooks([updated] + demoted)
         return (updated, true)
     }
 
@@ -367,7 +369,7 @@ public actor MemoryStorage {
                 return held.first { Self.restates(telling, $0) } ?? proposed
             }
             let turnSteered = !MemoryDataProvenance.steering(context.through, dataRoot: dataRoot).isEmpty
-            let kept = turnSteered ? held : held.filter { !$0.through.isEmpty }
+            let kept = turnSteered ? held : held.filter { !$0.through.isEmpty || !$0.from.isEmpty }
             roots = MemoryRoot.union([kept, restated])
         }
         guard contentChanged else { return roots }
@@ -403,7 +405,7 @@ public actor MemoryStorage {
                     let renamed = root.how == .told && root.by?.caseInsensitiveCompare(from) == .orderedSame ? teller : nil
                     return MemoryRoot(how: root.how, by: renamed ?? root.by, at: root.at,
                                       written: root.written, through: root.through.map { $0 == from ? to : $0 },
-                                      teller: root.teller == from ? to : root.teller)
+                                      teller: root.teller == from ? to : root.teller, from: root.from)
                 }
                 try db.execute(sql: "UPDATE memories SET metadata_json = ? WHERE id = ?",
                                arguments: [Self.encodeMetadata(MemoryRoot.setting(roots, in: row.metadata)), row.id])
@@ -424,8 +426,9 @@ public actor MemoryStorage {
             guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id]).map(Self.decodeMemory) else {
                 return (false, [])
             }
+            let hash = Self.contentHash(row.content)
             let rows = try Row.fetchAll(db, sql: "SELECT * FROM memories WHERE memory_tombstone_hash(content) = ?",
-                                        arguments: [Self.contentHash(row.content)]).map(Self.decodeMemory)
+                                        arguments: [hash]).map(Self.decodeMemory)
             for copy in rows {
                 try db.execute(sql: "DELETE FROM memories WHERE id = ?", arguments: [copy.id])
                 let recordID = Self.contextRecordID(copy.id)
@@ -434,10 +437,11 @@ public actor MemoryStorage {
                 }
             }
             try Self.upsertTombstone(
-                db: db, content: row.content, reason: Self.forgottenMemoryReason,
+                db: db, hash: hash, words: Self.canonicalHash(row.content), content: "", reason: Self.forgottenMemoryReason,
                 embedding: row.embedding,
                 embeddingEpoch: row.embeddingEpoch
             )
+            try Self.removeForgottenProposals(in: db)
             return (true, rows)
         }
         await pokeProjectionHooks(result.rows, deleted: true)

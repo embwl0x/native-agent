@@ -4,6 +4,18 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ToolDispatcher+ContextExpand.swift` | Execute a checked context expansion route |
 
+struct ContextExpansion: DoorAnswer {
+    let text: String
+    let atomId: String
+    let sourceId: String
+    let offset: Int
+    let nextOffset: Int?
+    let fullCharacterCount: Int
+    let truncated: Bool
+    let generationId: Int64
+    let receiptId: String
+}
+
 extension ToolDispatcher {
     func impl_context_expand(turn: Turn, invocation: ChatToolInvocation, input: ContextExpandArgs) async throws -> JSONValue {
         let locator = ContextExpandRoute.normalizeLocator(input.atomID)
@@ -24,58 +36,39 @@ extension ToolDispatcher {
             } ?? 0
             guard offset >= 0 else { throw ContextExpansionError.invalidCharacterOffset }
             let maximum = max(1, min(input.maxCharacters ?? 8_000, 12_000))
-            let message = ReadChatMessageArgs(historyID: String(locator.dropFirst("history:".count)), offset: offset, limit: maximum)
-            let result = try await impl_read_chat_message(input: message, invokedAs: "context_expand", turn: turn)
+            guard let place = HistoryPlace(reference: locator, session: nil) else {
+                throw ToolFailureError("A history pointer needs a message id.", argumentPath: "atom_id", effects: .none)
+            }
+            let message = ReadChatMessageArgs(place: place, offset: offset, limit: maximum)
+            let result = try await impl_read_chat_message(input: message, turn: turn)
             guard case .object(var fields) = result else { return result }
             fields["atom_id"] = .string(locator)
-            if fields["has_more"] == .bool(true),
-               case .int(let start)? = fields["offset"],
-               case .int(let count)? = fields["returned_characters"] {
-                fields["next_offset"] = .int(start + count)
-            } else {
-                fields["next_offset"] = .null
-            }
+            if fields["next_offset"] == nil { fields["next_offset"] = .null }
             return .object(fields)
         }
         guard let prepared = invocation.preparedContext else {
             return .object([
                 "status": .string("failed"),
                 "reason": .string("context_generation_unavailable"),
-                "message": .string("""
-                    No context packet was prepared for this turn (context flow off, or its build failed), so there is nothing to expand; read the \
-                    source directly instead (memory_search, read_file, or the action that produced it).
-                    """),
+                "message": .string("I have no context pointers this turn. Read the source with memory.recall, files.read or the original action."),
             ])
         }
-        let offered = prepared.packet.expandablePointers.map(\.atomID.rawValue)
+        let offered = prepared.packet.expandablePointers
         var given = locator.split(separator: " ").first.map(String.init)
-        if given?.isEmpty != false, offered.count == 1 { given = offered[0] }
-        guard let rawAtomID = given, !rawAtomID.isEmpty else {
-            return .object([
+        if given?.isEmpty != false, offered.count == 1 { given = offered[0].atomID.rawValue }
+        guard let id = given, let pointer = offered.first(where: { $0.atomID.rawValue == id }) else {
+            var failure: [String: JSONValue] = [
                 "status": .string("failed"),
                 "effects": .string("none"),
-                "reason": .string("missing_atom_id"),
-                "message": .string(offered.isEmpty
-                    ? "Nothing in this turn's context is cut short, so there is nothing to expand."
-                    : "Pass atom_id: one of offered_atom_ids (the id in a [context.expand atom:… ] marker)."),
-                "offered_atom_ids": .array(offered.prefix(12).map(JSONValue.string)),
-            ])
+                "reason": .string(given == nil ? "missing_atom_id" : "pointer_not_offered_this_turn"),
+                "message": .string(offered.isEmpty ? "I have no context pointers this turn. Read the source directly."
+                    : "I can only expand atoms offered this turn. Choose atom_id from offered_atom_ids."),
+                "offered_atom_ids": .array(offered.map { .string($0.atomID.rawValue) }),
+            ]
+            failure["atom_id"] = given.map(JSONValue.string)
+            return .object(failure)
         }
-        let atomID = ContextAtomID(rawValue: rawAtomID)
-        guard let pointer = prepared.packet.expandablePointers.first(where: {
-            $0.atomID == atomID
-        }) else {
-            return .object([
-                "status": .string("failed"),
-                "effects": .string("none"),
-                "reason": .string("pointer_not_offered_this_turn"),
-                "message": .string("""
-                    That atom id is not in this turn's context pointer list (ids from earlier turns expire); use an id listed this turn, or read \
-                    the source directly.
-                    """),
-                "atom_id": .string(rawAtomID),
-            ])
-        }
+        let atomID = pointer.atomID
         let requestedMaximum = input.maxCharacters
         let offset = try input.offset.map { value in
             guard let offset = value.wire.exactIntegerValue else { throw ContextExpansionError.invalidCharacterOffset }
@@ -109,33 +102,15 @@ extension ToolDispatcher {
             maximumCharacters: requestedMaximum,
             offset: offset,
             offeredSelectedItems: prepared.packet.selectedItems.filter { item in
-                prepared.packet.expandablePointers.contains(item.pointer)
+                offered.contains(item.pointer)
             }, offeredPacket: prepared.packet
         )
-        if !result.text.isEmpty {
-            prepared.openedAssociation(result)
-            Task {
-                await prepared.recordExpansion(
-                    atomID: result.receipt.atomID,
-                    receiptID: result.receipt.id
-                )
-            }
-        }
-        var fields: [String: JSONValue] = [
-            "status": .string("ok"),
-            "generation_id": .int(result.receipt.generationID),
-            "atom_id": .string(result.receipt.atomID.rawValue),
-            "source_id": .string(result.receipt.sourceID.rawValue),
-            "text": .string(result.text),
-            "offset": .int(Int64(result.receipt.characterOffset)),
-            "next_offset": result.nextOffset.map { .int(Int64($0)) } ?? .null,
-            "full_character_count": .int(Int64(result.receipt.fullCharacterCount)),
-            "truncated": .bool(result.truncated),
-            "receipt_id": .string(result.receipt.id),
-        ]
+        await prepared.openedPage(result)
+        let expanded = ContextExpansion(text: result.text, atomId: result.receipt.atomID.rawValue, sourceId: result.receipt.sourceID.rawValue,
+            offset: result.receipt.characterOffset, nextOffset: result.nextOffset, fullCharacterCount: result.receipt.fullCharacterCount,
+            truncated: result.truncated, generationId: result.receipt.generationID, receiptId: result.receipt.id)
         let sources = prepared.generation.atoms(id: pointer.atomID).flatMap { ContextMemoryLead.untrustedSources(for: $0.draft) }
         let steering = MemoryDataProvenance.steering(sources, dataRoot: turn.dataRoot)
-        fields.merge(MemoryDataProvenance.fields(steeredBy: steering)) { _, value in value }
-        return .object(fields)
+        return try expanded.answer(status: "ok", MemoryDataProvenance.fields(steeredBy: steering))
     }
 }

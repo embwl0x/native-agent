@@ -19,7 +19,6 @@ actor SenseHelperProcess {
     private let notebook: URL
     private let selection: String
     private let slot: String
-    private let limits: HelperSenseRunner.Limits
     private let apps: (@Sendable (JSONValue, [String: String], SenseReadOperation) async throws -> JSONValue)?
     private let transport: OwnedProgramProcess
     private let onExit: @Sendable (SenseFailure?) async -> Void
@@ -59,7 +58,7 @@ actor SenseHelperProcess {
          onExit: @escaping @Sendable (SenseFailure?) async -> Void) throws {
         self.record = record; self.dataRoot = dataRoot; self.script = script; self.notebook = notebook
         self.selection = selection; self.slot = slot
-        self.limits = limits; self.onExit = onExit; self.onSettled = onSettled
+        self.onExit = onExit; self.onSettled = onSettled
         self.onSourceChange = onSourceChange
         self.sourceAddress = initialAddress
         self.apps = apps

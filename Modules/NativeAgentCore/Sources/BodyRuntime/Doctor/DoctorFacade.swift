@@ -12,10 +12,31 @@ import ProviderRouting
 @MainActor
 @Observable
 public final class DoctorFacade {
-    public enum RunOutcome: Equatable {
-        case unavailable(String)
-        case completed(status: String, failingChecks: [CheckResult])
+    public struct Measurement: Sendable {
+        public let report: DoctorReport
+        let at: Date
     }
+
+    @MainActor private final class Reading {
+        let checkID: String?
+        let surface: String
+        let provider: String?
+        let measure: @MainActor @Sendable () async throws -> DoctorReport
+        let refresh: @MainActor @Sendable () async -> Void
+        var task: Task<Void, Never>?
+        var readers: [UUID: AsyncThrowingStream<Measurement, Error>.Continuation] = [:]
+
+        init(checkID: String?, turn: Turn?, measure: @escaping @MainActor @Sendable () async throws -> DoctorReport,
+             refresh: @escaping @MainActor @Sendable () async -> Void) {
+            self.measure = measure
+            self.refresh = refresh
+            self.checkID = checkID
+            surface = turn?.runtime?.surface ?? turn?.envelope?.surface ?? "chat"
+            provider = turn?.runtime?.providerID ?? turn?.admission?.provider
+        }
+    }
+
+    @ObservationIgnored private var readings: [Reading] = []
 
     public nonisolated let dataRoot: URL
     private nonisolated let launchedAt: Date
@@ -26,13 +47,20 @@ public final class DoctorFacade {
     public private(set) var activityRefresh: PanelRefreshStatus?
     public private(set) var productionExports: [ProductionExport] = []
     public private(set) var productionExportRefresh: PanelRefreshStatus?
+    public private(set) var productionExportsReadError: String?
     public internal(set) var productionExportWork: (support: Bool, startedAt: Date)?
     public internal(set) var productionExportFailure: (support: Bool, detail: String)?
     @ObservationIgnored var capabilitiesDidChange: (@MainActor @Sendable () async -> Void)?
     @ObservationIgnored private let activityRead = LatestRead()
     @ObservationIgnored private let productionExportsRead = LatestRead()
 
-    public var report: DoctorReport? { didSet { diagnosticsDidChange?() } }
+    nonisolated static let reported = Notification.Name("NativeAgent.DoctorFacade.Reported")
+    public var report: DoctorReport? {
+        didSet {
+            diagnosticsDidChange?()
+            NotificationCenter.default.post(name: Self.reported, object: nil)
+        }
+    }
     @ObservationIgnored public let reportRead = LatestRead()
     public var isRunning = false
     @ObservationIgnored var includesFirstTurn = false
@@ -94,6 +122,7 @@ public final class DoctorFacade {
     public func recordProductionExports(_ verified: [ProductionExport]) async {
         productionExportsRead.write {
             productionExports = verified
+            productionExportsReadError = nil
             let now = Date()
             productionExportRefresh = PanelRefreshStatus(lastAttemptAt: now, lastSuccessAt: now, failedEndpoints: [])
         }
@@ -109,8 +138,10 @@ public final class DoctorFacade {
             switch result {
             case .success(let exports):
                 productionExports = exports
+                productionExportsReadError = nil
                 productionExportRefresh = PanelRefreshStatus(lastAttemptAt: Date(), lastSuccessAt: Date(), failedEndpoints: [])
-            case .failure:
+            case .failure(let error):
+                productionExportsReadError = error.localizedDescription
                 productionExportRefresh = PanelRefreshStatus(lastAttemptAt: Date(),
                     lastSuccessAt: productionExportRefresh?.lastSuccessAt, failedEndpoints: [endpoint])
             }
@@ -125,7 +156,66 @@ public final class DoctorFacade {
         self.launchedAt = launchedAt
     }
 
-    public func admitRun() -> Bool {
+    public func run(repair: Bool = false, checkID: String? = nil, turn: Turn? = nil,
+                    refresh: @escaping @MainActor @Sendable () async -> Void = {},
+                    measure: @escaping @MainActor @Sendable () async throws -> DoctorReport) async throws -> Measurement {
+        try Task.checkCancellation()
+        if repair {
+            guard admitRun() else { throw ToolFailureError("Health checks are already running.", effects: .none) }
+            let result = try await perform(measure)
+            await refresh()
+            return result
+        }
+        let request = Reading(checkID: checkID, turn: turn, measure: measure, refresh: refresh)
+        let active = readings.first {
+            $0.checkID == request.checkID && $0.surface == request.surface && $0.provider == request.provider && $0.task?.isCancelled != true
+        } ?? request
+        let id = UUID()
+        let (stream, continuation) = AsyncThrowingStream<Measurement, Error>.makeStream()
+        active.readers[id] = continuation
+        if active === request {
+            readings.append(active)
+            startNextReading()
+        }
+        defer {
+            active.readers[id] = nil
+            if active.readers.isEmpty {
+                if active.task == nil { readings.removeAll { $0 === active } }
+                else if readings.first === active { active.task?.cancel() }
+            }
+        }
+        return try await TurnEngine.untilStopped(turn.flatMap { ChatCancelFlag.stop(on: $0) }) {
+            for try await result in stream { return result }
+            throw CancellationError()
+        }
+    }
+
+    private func startNextReading() {
+        guard let next = readings.first, admitRun() else { return }
+        next.task = Task {
+            do {
+                let result = try await perform(next.measure)
+                for reader in next.readers.values { reader.yield(result); reader.finish() }
+                await next.refresh()
+            } catch {
+                for reader in next.readers.values { reader.finish(throwing: error) }
+            }
+        }
+    }
+
+    private func perform(_ measure: @MainActor @Sendable () async throws -> DoctorReport) async throws -> Measurement {
+        do {
+            try Task.checkCancellation()
+            let result = Measurement(report: try await measure(), at: Date())
+            finishRun(result.report, at: result.at)
+            return result
+        } catch {
+            finishRun(nil, failure: UserFacingError.message(error, action: "run the health checks"))
+            throw error
+        }
+    }
+
+    func admitRun() -> Bool {
         guard !isRunning else { return false }
         isRunning = true
         runStartedAt = Date()
@@ -133,11 +223,12 @@ public final class DoctorFacade {
         return true
     }
 
-    public func finishRun(_ finished: DoctorReport?, failure: String? = nil) {
+    func finishRun(_ finished: DoctorReport?, failure: String? = nil, at: Date = Date()) {
+        if readings.first?.task != nil { readings.removeFirst() }
         reportRead.write {
         if let finished { report = finished }
         let completed = finished != nil && failure == nil
-        reportCompletedAt = completed ? Date() : nil
+        reportCompletedAt = completed ? at : nil
         latestRunFailure = !completed
             ? "The latest Doctor run did not complete. \(failure ?? "Run health checks again to obtain a current report.")"
             : nil
@@ -145,6 +236,7 @@ public final class DoctorFacade {
         isRunning = false
         runStartedAt = nil
         diagnosticsDidChange?()
+        startNextReading()
         finishFirstTurnRefresh(saved: finished != nil && failure == nil)
     }
 
@@ -152,7 +244,7 @@ public final class DoctorFacade {
         guard reportAvailabilityIssue == nil, let checks = report?.checks else { return [] }
         var owners: [String: Set<String>] = [:]
         for check in checks {
-            for key in [check.id, check.checkID, check.title] {
+            for key in [check.id, check.title] {
                 owners[key.lowercased(), default: []].insert(check.id)
             }
         }
@@ -172,7 +264,7 @@ public final class DoctorFacade {
         let name = selector.trimmingCharacters(in: .whitespacesAndNewlines)
         let exact = report.checks.filter { $0.id == name }
         let matches = exact.isEmpty ? report.checks.filter {
-            $0.checkID.caseInsensitiveCompare(name) == .orderedSame || $0.title.caseInsensitiveCompare(name) == .orderedSame
+            $0.id.caseInsensitiveCompare(name) == .orderedSame || $0.title.caseInsensitiveCompare(name) == .orderedSame
         } : exact
         guard !name.isEmpty, let check = matches.first else {
             return AppToolExecutor.failure("doctor_check_not_found", "No retained Doctor check has that ID or title.")
@@ -188,15 +280,15 @@ public final class DoctorFacade {
             "report_issue": issue.map { .string(boundedDoctorDetail(NativeAppSecretRedactor.redactText($0))) } ?? .null,
             "report_completed_at": reportCompletedAt.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
             "check": .object([
-                "id": .string(check.id), "check_id": .string(check.checkID),
+                "id": .string(check.id),
                 "title": .string(NativeAppSecretRedactor.redactText(check.title)), "status": .string(check.status),
                 "detail": .string(detail.count <= 1200 ? detail : String(detail.prefix(597)) + " … " + String(detail.suffix(600))),
             ]),
         ])
     }
 
-    public func toolStatusEnvelope(repair: Bool = false, reading selector: String? = nil, turn: Turn) async throws -> JSONValue {
-        guard let report else {
+    public func toolStatusEnvelope(repair: Bool = false, reading selector: String? = nil, measured: Measurement? = nil, turn: Turn) async throws -> JSONValue {
+        guard let report = measured?.report ?? self.report else {
             if let latestRunFailure, !isRunning {
                 return AppToolExecutor.failure("doctor_unavailable", selector == nil ? latestRunFailure
                     : boundedDoctorDetail(NativeAppSecretRedactor.redactText(latestRunFailure)))
@@ -210,22 +302,22 @@ public final class DoctorFacade {
             guard case .object(var fields) = finding,
                   fields["check"]?.objectValue?["id"] == .string(DoctorLoopRecovery.checkPrefix + OffDiskBackupRunner.id)
             else { return finding }
-            fields["backup_now"] = await OffDiskBackupRunner.currentReading(dataRoot: dataRoot)
+            fields["backup_now"] = .object(try await OffDiskBackupRunner.currentReading(dataRoot: dataRoot).fields())
             return .object(fields)
         }
-        let completedAt = reportCompletedAt
-        let runningSince = runStartedAt
-        let reportIssue = reportAvailabilityIssue
+        let completedAt = measured?.at ?? reportCompletedAt
+        let runningSince = measured == nil ? runStartedAt : nil
+        let reportIssue = measured == nil ? reportAvailabilityIssue : nil
         let surface = turn.runtime?.surface ?? turn.envelope?.surface ?? "chat"
         let router = ProviderRouter(dataRoot: dataRoot)
         let activeProviderID: String?
         let activeProvider: ProviderInfo?
-        let routeIssue: JSONValue?
+        let routeIssue: String?
         do {
             let snapshot = try await router.checkedProviderSnapshot()
             let providers = try ProvidersFacade.connections(from: snapshot)
             activeProviderID = turn.runtime?.providerID ?? turn.admission?.provider
-                ?? ProviderRoutingSurfaceLookup.value(snapshot.routing.activeProviders, surface)
+                ?? snapshot.routing.provider(for: surface)
             activeProvider = activeProviderID.flatMap { providerID in
                 providers.first(where: { $0.provider_id == providerID })
             }
@@ -233,12 +325,8 @@ public final class DoctorFacade {
         } catch {
             activeProviderID = nil
             activeProvider = nil
-            routeIssue = .object([
-                "status": .string("unavailable"),
-                "source": .string(dataRoot.appendingPathComponent("providers").path),
-                "surface": .string(surface),
-                "detail": .string(NativeAppSecretRedactor.redactText(boundedDoctorDetail(error.localizedDescription))),
-            ])
+            routeIssue = NativeAppSecretRedactor.redactText(boundedDoctorDetail(error.localizedDescription))
+                + " (" + dataRoot.appendingPathComponent("providers").path + ")"
         }
         let executableRepairs = DoctorSafeRepairPolicy.executableCoreIDs(for: report.checks)
         let checks = (report.checks.filter { DoctorSafeRepairPolicy.isAdverse($0.status) }
@@ -246,36 +334,20 @@ public final class DoctorFacade {
             let repairAvailable = executableRepairs.contains(check.id)
                 || (check.repair_available == true
                     && DoctorSafeRepairPolicy.isAdverse(check.status))
-            let remedy = check.remedy
-            var row: [String: JSONValue] = [
-                "id": .string(check.id),
-                "check_id": .string(check.checkID),
-                "title": .string(check.title),
-                "status": .string(check.status),
-                "detail": .string(NativeAppSecretRedactor.redactText(boundedDoctorDetail(check.detail))),
-                "repair_available": .bool(repairAvailable),
-                "remedy": remedy ?? .null,
-                "repair_face": .string(NativeAppSecretRedactor.redactText(check.repairFace)),
-            ]
-            if let harm = check.harm {
-                row["harm"] = .string(NativeAppSecretRedactor.redactText(boundedDoctorDetail(harm)))
-            }
-            if check.repairExperience != nil || remedy != nil {
-                row["owner"] = check.repairOwner.map(JSONValue.string) ?? .null
-            }
-            if let action = check.recoveryAction() {
-                row["human_action"] = .string(NativeAppSecretRedactor.redactText(boundedDoctorDetail(action)))
-            }
-            if let receipt = check.receipt?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !receipt.isEmpty {
-                row["receipt"] = .string(NativeAppSecretRedactor.redactText(boundedDoctorDetail(receipt)))
-            }
-            return JSONValue.object(row)
+            func said(_ text: String) -> String { NativeAppSecretRedactor.redactText(boundedDoctorDetail(text)) }
+            var row = DoctorCheckEntry(check, detail: said(check.detail))
+            row.repairAvailable = repairAvailable ? true : nil
+            row.harm = check.harm.map(said)
+            row.remedy = check.remedy
+            row.owner = row.remedy == nil ? nil : check.repairOwner
+            row.humanAction = check.recoveryAction().map(said)
+            row.receipt = check.receipt?.trimmedNonEmpty.map(said)
+            return row
         }
         let pathIDs: Set<String> = ["live.providers", "live.memory", "prompt_prefix_health", "live.bridges"]
         let pathChecks = report.checks.filter { check in
-            guard pathIDs.contains(check.checkID) else { return false }
-            if check.checkID == "live.providers", check.status.lowercased() == "warn",
+            guard pathIDs.contains(check.id) else { return false }
+            if check.id == "live.providers", check.status.lowercased() == "warn",
                activeProvider?.auth_status.eligible == true, let activeProviderID,
                let source = check.source, source.hasPrefix("Providers accounts: ") {
                 let accounts = source.dropFirst("Providers accounts: ".count)
@@ -284,43 +356,38 @@ public final class DoctorFacade {
             }
             return true
         }
-        var envelope: [String: JSONValue] = [
-            "status": .string(reportIssue != nil || routeIssue != nil ? "unavailable" : repair ? report.status : "ok"),
-            "report_status": .string(report.status),
-            "report_availability": .string(reportIssue == nil ? "current" : runningSince != nil ? "running" : "unavailable"),
-            "report_issue": reportIssue.map(JSONValue.string) ?? .null,
-            "report_completed_at": completedAt.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
-            "active_path_status": .string(reportIssue == nil && routeIssue == nil
-                ? DoctorReadout.doctorRollup(pathChecks.map(\.status)) : "unavailable"),
-            "active_path_check_ids": .array(pathChecks.map { .string($0.id) }),
-            "active_provider_id": activeProviderID.map(JSONValue.string) ?? .null,
-            "active_provider_status": .string(routeIssue == nil ? activeProvider?.auth_status.state ?? "unknown" : "unavailable"),
-            "current_route_issue": routeIssue ?? .null,
-            "status_scope_note": .string("""
-                status is ok when this read has a completed latest run and readable current routing, and after a repair it rolls up every \
-                check; report_status rolls up every retained check; active_path_status covers the checks a chat turn here depends on \
-                (active_path_check_ids). Off and not needed are non-fault \
-                states; unmeasured and unknown checks cannot establish health.
-                """),
-            "repaired": .bool(report.repaired),
-            "check_count": .int(Int64(checks.count)),
-            "checks": .array(checks),
-        ]
-        envelope["backup_now"] = await OffDiskBackupRunner.currentReading(dataRoot: dataRoot)
-        if let runningSince {
-            envelope["run_in_progress"] = .string("""
-                A Doctor run started at \(NativeTimestampFormat.plainZulu(runningSince)) is in progress; this report is from before it and is not \
+        let elsewhere = await Faults.now(dataRoot, except: [.doctor])
+        let next = activeProvider?.auth_status.eligible == false ? activeProviderID.map {
+            "card.request {kind:\"api_key\", target:\"\(InlineInteractionRegistry.canonicalProviderID($0))\"}"
+        } : nil
+        return try DoctorAnswer(
+            checks: checks,
+            faults: elsewhere.faults.map { FaultEntry($0) },
+            faultsUnread: elsewhere.unread.isEmpty ? nil : elsewhere.unread,
+            reportStatus: report.status,
+            reportAvailability: reportIssue == nil ? "current" : runningSince != nil ? "running" : "unavailable",
+            reportIssue: reportIssue,
+            reportCompletedAt: completedAt.map { NativeTimestampFormat.plainZulu($0) },
+            runInProgress: runningSince.map { """
+                A Doctor run started at \(NativeTimestampFormat.plainZulu($0)) is in progress; this report is from before it and is not \
                 current until it finishes.
-                """)
-        }
-        if activeProvider?.auth_status.eligible == false, let activeProviderID {
-            let target = InlineInteractionRegistry.canonicalProviderID(activeProviderID)
-            envelope["next"] = .string("raise request_interaction kind=api_key target=\(target)")
-        }
-        return .object(envelope)
+                """ },
+            repaired: report.repaired,
+            activePathStatus: reportIssue == nil && routeIssue == nil ? DoctorReadout.doctorRollup(pathChecks.map(\.status)) : "unavailable",
+            activePathCheckIds: pathChecks.map(\.id),
+            activeProviderID: activeProviderID,
+            activeProviderStatus: routeIssue == nil ? activeProvider?.auth_status.state ?? "unknown" : "unavailable",
+            currentRouteIssue: routeIssue,
+            backupNow: await OffDiskBackupRunner.currentReading(dataRoot: dataRoot),
+            statusScopeNote: """
+                status covers the read and routing (all checks after repair). report_status covers all checks, active_path_status this chat. \
+                unread means unknown. faults come from other owners now.
+                """,
+            next: next
+        ).answer(status: reportIssue != nil || routeIssue != nil ? "unavailable" : repair ? report.status : "ok")
     }
 
-    private func boundedDoctorDetail(_ detail: String, limit: Int = 600) -> String {
+    nonisolated private func boundedDoctorDetail(_ detail: String, limit: Int = 600) -> String {
         guard detail.count > limit else { return detail }
         let ellipsis = "…"
         let head = detail.prefix(limit - ellipsis.count)
@@ -357,9 +424,7 @@ public final class DoctorFacade {
                 recentFailureDates: try await DoctorLoopHealth.recentFailureDates(dataRoot: dataRoot),
                 now: Date())
         } catch {
-            loopHealth = CheckResult(source: "Loop failure details",
-                id: "background_loops", title: "Background loops", status: "fail",
-                detail: "Loop failure history is unavailable: \(error.localizedDescription)")
+            loopHealth = DoctorLoopRecovery.failureHistoryUnavailable(error)
         }
         let adverse = DoctorSafeRepairPolicy.isAdverse(loopHealth.status)
         let lifecycleStatus = running ? (adverse ? "degraded" : loopHealth.status) : "stopped"
@@ -421,8 +486,7 @@ extension WatchdogStatus {
         switch runtimeLifecycleStatus {
         case "ok": return "ok"
         case "stopped", "degraded": return "warn"
-        case "off", "not needed": return runtimeLifecycleStatus
-        case "unmeasured": return "info"
+        case "off", "not needed", "unmeasured", "unread": return runtimeLifecycleStatus
         default: return "error"
         }
     }

@@ -1,6 +1,6 @@
-import CryptoKit
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 
 // Blueprint: | `BodyEvidence.swift` | Body evidence classes, secret-free identities and bounded freshness/uncertainty metrics |
@@ -71,9 +71,7 @@ public struct BodyEvidenceReference: Sendable, Equatable, Identifiable {
     static func digest(_ value: String) -> String {
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let bounded = clean.isEmpty ? "anonymous" : String(clean.prefix(512))
-        return SHA256.hash(data: Data(bounded.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        return SHA256Hex.of(utf8: bounded)
     }
 }
 

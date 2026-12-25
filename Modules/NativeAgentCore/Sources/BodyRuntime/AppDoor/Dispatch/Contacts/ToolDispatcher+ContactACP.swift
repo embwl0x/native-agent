@@ -215,10 +215,11 @@ extension ToolDispatcher {
                 life: turn.enclosingCall ?? invocation.deadlines.innermostCall, named: contact.name, permission: { request in
                     try await AgentACPApproval.request(request, peer: contact, context: approvalContext, origin: origin,
                         launchPermission: launchPermission, store: store, dataRoot: self.dataRoot, inbox: inbox, sessionID: decidedSessionID)
-                }, update: Self.acpLiveUpdate(invocation.liveTarget), sessionOpened: { session in
+                }, update: Self.acpLiveUpdate(invocation.liveTarget), sessionOpened: { session, place in
                     if !dryRun { try await AgentACPConnections.shared.bind(acquired, peer: contact.id, conversation: session) }
                     if !dryRun, let target = invocation.liveTarget {
-                        try AgentConversationStore(dataRoot: target.dataRoot).handle(target, conversationID: session)
+                        try AgentConversationStore(dataRoot: target.dataRoot).handle(target, conversationID: session,
+                            sentRow: message.map { AgentConversationSentRow(text: $0, place: place) })
                     }
                 })
             guard await AgentACPConnections.shared.finish(acquired, peer: contact.id,
@@ -247,6 +248,7 @@ extension ToolDispatcher {
             }
             if message == nil {
                 result["prompt"] = reply.prompt.map(JSONValue.string)
+                result["prompt_place"] = reply.place.map { .int(Int64($0)) }
                 result["detail"] = .string("This was read back from \(contact.name)'s session after the app restarted and may be cut short.")
             } else if let id = invocation.liveTarget?.operationID {
                 result["recipient_evidence"] = MessageFacts.evidence("acp_prompt_response", id)

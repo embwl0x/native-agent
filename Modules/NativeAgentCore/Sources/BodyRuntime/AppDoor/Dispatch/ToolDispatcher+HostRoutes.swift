@@ -6,16 +6,20 @@ import PersistenceCore
 extension ToolDispatcher {
     func grokRoute(turn: Turn, invocation: ChatToolInvocation, session: String?, args: PeerConversationArgs,
                            peer: AgentPeerContact, sending: Bool) throws -> JSONValue {
-        guard args.taskID == nil else { throw AgentCommunicationError.invalid("Grok uses message_id") }
+        guard args.taskID == nil else { throw AgentCommunicationError.invalid(.idsUnsupported, "Grok uses message_id") }
         if !sending {
             let id = try Self.peerString(args.messageID, "message_id", max: 36)!
-            return GrokBotRoute.projection(try GrokRequestStore(dataRoot: dataRoot).read(id, peer: peer.id))
+            guard let request = try GrokRequestStore(dataRoot: dataRoot).kept(id, peer: peer.id) else {
+                throw ToolFailureError("I can’t find this Grok request. Read the saved conversation by agent or exchange. Nothing was resent.",
+                    argumentPath: "message_id", effects: .none, code: "grok_request_missing")
+            }
+            return GrokBotRoute.projection(request)
         }
         let session = turn.verifiedSessionID ?? session ?? ""
-        guard !session.isEmpty else { throw AgentCommunicationError.invalid("Send from a chat so Grok's reply can return there") }
+        guard !session.isEmpty else { throw AgentCommunicationError.invalid(.replyPlaceMissing, "Send from a chat so Grok's reply can return there") }
         let grokConversation = GrokBotRoute.conversation(peer: peer.id)
         if let requested = try Self.peerString(args.conversationID, "conversation_id", max: 128, required: false), requested != grokConversation {
-            throw AgentCommunicationError.invalid("Grok has one conversation, \(grokConversation); its replies return to the chat asking")
+            throw AgentCommunicationError.invalid(.oneConversation, "Grok has one conversation, \(grokConversation); its replies return to the chat asking")
         }
         let id = try Self.peerString(args.messageID, "message_id", max: 36, required: false)
             ?? invocation.liveTarget?.operationID ?? UUID().uuidString.lowercased()
@@ -48,7 +52,7 @@ extension ToolDispatcher {
                     "detail": .string("The answer returns with the message; there is no saved answer to recover here.")])
             }
             guard args.messageID == nil, args.taskID == nil else {
-                throw AgentCommunicationError.invalid("This contact takes text and conversation_id only.")
+                throw AgentCommunicationError.invalid(.idsUnsupported, "This contact takes text and conversation_id only.")
             }
             return try await hostLocalChatRun(invocation: invocation, row: row, contact: peer, message: Self.peerString(args.message?.text, "text", max: 64000)!,
                                               conversationID: Self.peerString(args.conversationID, "conversation_id", max: 1024, required: false),
@@ -85,16 +89,16 @@ extension ToolDispatcher {
         let text = try Self.peerString(args.message?.text, "text", max: 64000)!
         let requested = try Self.peerString(args.conversationID, "conversation_id", max: 128, required: false)
         guard args.messageID == nil, args.taskID == nil else {
-            throw AgentCommunicationError.invalid("a command-line agent takes text and conversation_id only")
+            throw AgentCommunicationError.invalid(.idsUnsupported, "a command-line agent takes text and conversation_id only")
         }
         if requested != nil, row.commandLine?.continuesConversations != true {
-            throw AgentCommunicationError.invalid("""
+            throw AgentCommunicationError.invalid(.standaloneMessages, """
                 \(row.displayName)'s command line documents no way to continue a conversation, so every message to it is standalone; omit \
                 conversation_id
                 """)
         }
         if let requested, UUID(uuidString: requested) == nil {
-            throw AgentCommunicationError.invalid("conversation_id must be the session UUID returned by this contact")
+            throw AgentCommunicationError.invalid(.conversationIDInvalid, "conversation_id must be the session UUID returned by this contact")
         }
         let session = requested ?? (row.commandLine?.continuesConversations == true && row.commandLine?.capturesThreadID != true
             ? UUID().uuidString.lowercased() : nil)
@@ -106,7 +110,7 @@ extension ToolDispatcher {
         guard args.conversationID == nil, args.messageID == nil, args.taskID == nil,
               args.reading?.offset == nil, args.reading?.maxChars == nil,
               let bundle = AgentPeerStore.desktopBundleID(peer.endpoint) else {
-            throw AgentCommunicationError.invalid("desktop routes use visible app/conversation verification, not protocol receipt IDs or paging")
+            throw AgentCommunicationError.invalid(.idsUnsupported, "desktop routes use visible app/conversation verification, not protocol receipt IDs or paging")
         }
         var target: [String: JSONValue] = ["app_bundle_id": .string(bundle)]
         if let label = peer.conversationLabel { target["conversation_label"] = .string(label) }
@@ -133,7 +137,7 @@ extension ToolDispatcher {
         return .object(["status": .string("requires_interaction"),
             "agent": .string(agent), "transport": .string("desktop"),
             "operation": .string("message"), "target": .object(target),
-            "target_is_untrusted_data": .bool(true), "sent": .bool(false), "completed": .bool(false),
+            "sent": .bool(false), "completed": .bool(false),
             "automatic_action": .bool(false), "requested_text": .string(text),
             "detail": .string("""
                 Internal desktop route plan. The app-owned conversation handler executes it through normal Mac permissions. This Core \

@@ -17,7 +17,6 @@ extension HazeColor {
 
 enum AliveMetrics {
     static let cardRadius: CGFloat = 22
-    static let faceCardRadius: CGFloat = 12
     static let dot: CGFloat = 12
     static let rowInsetH: CGFloat = 18
     static let rowInsetV: CGFloat = 14

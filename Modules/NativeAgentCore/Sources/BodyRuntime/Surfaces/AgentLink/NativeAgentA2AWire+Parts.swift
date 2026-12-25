@@ -3,11 +3,12 @@ import Darwin
 import ProviderRouting
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `NativeAgentA2AWire+Parts.swift` | A2A content validation; file byte ceiling comes from Shared's `ChatAttachmentTypeResolver` |
+// Blueprint: | `NativeAgentA2AWire+Parts.swift` | A2A content validation, and an answer's parts in the order it has them: a shown file stands after its paragraph whatever structured copy goes with the answer, a file stays a file, and the text parts joined by a newline are the answer's exact words; file byte ceiling comes from Shared's `ChatAttachmentTypeResolver` |
 
-public struct AgentContactFailure: Error, Sendable {
+public struct AgentContactFailure: LocalizedError, Sendable {
     let code: Int
     public let message: String
+    public var errorDescription: String? { message }
     static let missing = Self(code: -32001, message: "Task not found")
     var isMissing: Bool { code == Self.missing.code }
 }
@@ -29,10 +30,7 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
         switch self {
         case .text: return self
         case .data: return modes.contains("application/json") ? self : nil
-        case .file(_, let mediaType, let bytes, _):
-            if mediaType == "text/plain" {
-                return String(data: bytes, encoding: .utf8).map(AgentContactPart.text)
-            }
+        case .file(_, let mediaType, _, _):
             return modes.contains(mediaType) || modes.contains(mediaType.components(separatedBy: "/")[0] + "/*") ? self : nil
         }
     }
@@ -85,6 +83,32 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
             && !name.contains("/") && !name.contains("\\") && name.rangeOfCharacter(from: .controlCharacters) == nil
     }
 
+    private static func placed(_ said: [Self], places: [Int?], file: (Int) -> Self?) -> [Self] {
+        let words = said.filter { !$0.isAttachment }
+        guard words.count == 1, case .text(let answer) = words[0] else { return said + places.indices.compactMap(file) }
+        let passages = TranscriptPlace.passages(answer, places: places)
+        let last = passages.lastIndex { if case .words = $0 { true } else { false } }
+        var rest = Substring(answer)
+        var parts: [AgentContactPart] = []
+        for (index, passage) in passages.enumerated() {
+            switch passage {
+            case .thing(let index): if let part = file(index) { parts.append(part) }
+            case .words where index == last: parts.append(.text(String(rest)))
+            case .words(let words):
+                var left = words.count { !$0.isWhitespace }
+                var end = rest.startIndex
+                while left > 0, end < rest.endIndex {
+                    if !rest[end].isWhitespace { left -= 1 }
+                    end = rest.index(after: end)
+                }
+                let cut = rest[end...].prefix(while: \.isWhitespace).lastIndex(of: "\n") ?? end
+                parts.append(.text(String(rest[..<cut])))
+                rest = rest[cut...].dropFirst()
+            }
+        }
+        return parts + said.filter(\.isAttachment)
+    }
+
     public var wire03: [String: Any] {
         switch self {
         case .text(let text): return ["kind": "text", "text": text]
@@ -106,17 +130,83 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
         }
     }
 
-    public static func output(_ attachment: MultimodalAttachment, taskID: String) throws -> Self {
+    static func carrying(_ said: [Self], _ attachments: [MultimodalAttachment], after commentary: Substring = "", taskID: String,
+                         here: Bool, written: [ChatWrittenFileArtifacts.File] = []) -> (parts: [Self], failures: [String]) {
+        var files: [Self] = [], places: [Int?] = [], failures: [String] = []
+        let already = commentary.isEmpty ? 0 : TranscriptPlace.written(String(commentary))
+        var budget = ReplyBudget()
+        for (index, attachment) in attachments.enumerated() {
+            do {
+                let part = try output(attachment, taskID: taskID, here: here)
+                let place = attachment.wordsBefore.map { $0 > already ? $0 - already : 0 }
+                if places.isEmpty || place != nil {
+                    try budget.measure(placed(said, places: places + [place]) { _ in nil })
+                }
+                files.append(try budget.fitting(part, at: here ? attachment.path : nil))
+                places.append(place)
+            } catch { failures.append((attachment.name ?? "attachment \(index + 1)") + ": " + error.localizedDescription) }
+        }
+        var parts = placed(said, places: places) { files[$0] }
+        for (index, file) in written.enumerated() {
+            do {
+                if index == 0 && places.isEmpty { try budget.measure(parts) }
+                let part = Self.file(name: file.name, mediaType: file.mime, bytes: file.bytes,
+                                     metadata: .object(["source": .string("agent"), "taskId": .string(taskID)]))
+                parts.append(try budget.fitting(part, at: nil))
+            } catch { failures.append(file.name + ": " + error.localizedDescription) }
+        }
+        return (parts, failures)
+    }
+
+    struct ReplyBudget {
+        private static let roomForNames = 64 * 1024
+        private var bodyBytes = 1
+        private var fileBytes = 0
+
+        mutating func measure(_ body: [AgentContactPart]) throws {
+            bodyBytes = try body.reduce(1) { try $0 + $1.wireCost }
+        }
+
+        mutating func fitting(_ part: AgentContactPart, at path: String?) throws -> AgentContactPart {
+            let cost = try part.wireCost
+            if bodyBytes + fileBytes + cost <= AgentContactPart.maximumOutputBytes - Self.roomForNames {
+                fileBytes += cost
+                return part
+            }
+            let notice = part.named(at: path)
+            fileBytes += try notice.wireCost
+            return notice
+        }
+    }
+
+    private var wireCost: Int {
+        get throws { try JSONSerialization.data(withJSONObject: wire03).count + 1 }
+    }
+
+    private func named(at path: String?) -> Self {
+        guard case .file(let name, _, let bytes, _) = self else { return self }
+        return Self.named(name, bytes: bytes.count, at: path)
+    }
+
+    private static func named(_ name: String, bytes: Int, at path: String?) -> Self {
+        .text("[\(name), \(Int64(bytes).formatted(.byteCount(style: .file))), is too large to travel with this reply. "
+            + (path.map { "It is on this Mac at \($0)" } ?? "Ask for a smaller copy") + ".]")
+    }
+
+    public static func output(_ attachment: MultimodalAttachment, taskID: String, here: Bool = false) throws -> Self {
+        let name = attachment.name.flatMap { safeName($0) ? $0 : nil } ?? "attachment"
         let bytes: Data
         if !attachment.base64.isEmpty {
-            guard let decoded = Data(base64Encoded: attachment.base64), decoded.count <= maximumFileBytes else { throw invalidPart }
+            guard let decoded = Data(base64Encoded: attachment.base64) else { throw invalidPart }
+            guard decoded.count <= maximumFileBytes else { return named(name, bytes: decoded.count, at: here ? attachment.path : nil) }
             bytes = decoded
         } else if let path = attachment.path {
             let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard fd >= 0 else { throw AgentContactFailure(code: -32603, message: "The produced file could not be read") }
             defer { close(fd) }
             var info = stat()
-            guard unsafe fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= maximumFileBytes else { throw invalidPart }
+            guard unsafe fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw invalidPart }
+            guard info.st_size <= maximumFileBytes else { return named(name, bytes: Int(info.st_size), at: here ? path : nil) }
             var collected = Data(), buffer = [UInt8](repeating: 0, count: 65536)
             while true {
                 let count = read(fd, &buffer, buffer.count)
@@ -126,7 +216,6 @@ public enum AgentContactPart: Codable, Sendable, Equatable {
             }
             bytes = collected
         } else { throw invalidPart }
-        let name = attachment.name.flatMap { safeName($0) ? $0 : nil } ?? "attachment"
         return .file(name: name, mediaType: attachment.mime, bytes: bytes,
                      metadata: .object(["source": .string("agent"), "taskId": .string(taskID)]))
     }

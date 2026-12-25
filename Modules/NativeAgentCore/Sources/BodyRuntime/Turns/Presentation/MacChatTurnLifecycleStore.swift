@@ -1,58 +1,16 @@
 import Foundation
-import Darwin
-import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-import MacNerves
-import MindCore
-import ProviderRouting
-import DeskCore
 import SenseCore
-@_exported import MindCore
-import os
-import UniformTypeIdentifiers
-import Synchronization
-import Observation
-import Speech
-import AVFoundation
-import AppKit
-import CoreGraphics
 // Blueprint: | `MacChatTurnLifecycleStore.swift` | `MacChatTurnLifecycleStore`; Exact-turn durable lifecycle |
 
 public actor MacChatTurnLifecycleStore {
-    private struct Envelope: Codable, Sendable {
-        let schemaVersion: Int
-        var turns: [MacChatPersistedTurnLifecycle]
+    private struct Envelope: Codable, Sendable, Equatable {
+        var schemaVersion = 1
+        var turns: [MacChatPersistedTurnLifecycle] = []
     }
 
-    private let fileURL: URL
-
-    private func read() throws -> Envelope {
-        var info = stat()
-        let result = fileURL.path.withCString { unsafe lstat($0, &info) }
-        if result != 0 {
-            guard errno == ENOENT else {
-                throw MacChatTurnLifecycleStoreError.invalidRecord
-            }
-            return Envelope(schemaVersion: 1, turns: [])
-        }
-        guard (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size >= 0 else {
-            throw MacChatTurnLifecycleStoreError.invalidRecord
-        }
-        let envelope = try JSONDecoder().decode(Envelope.self, from: Data(contentsOf: fileURL))
-        guard envelope.schemaVersion == 1 else {
-            throw MacChatTurnLifecycleStoreError.unsupportedSchema
-        }
-        return envelope
-    }
-
-    private func write(_ envelope: Envelope) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(envelope)
-        try DurableFiles.writeDataAtomicDurable(data, to: fileURL)
-    }
+    private let saved: Kept<Envelope>
 
     public static var liveFileURL: URL {
         PersistenceCore.defaultDataRoot()
@@ -61,11 +19,18 @@ public actor MacChatTurnLifecycleStore {
     }
 
     private let maximumRecords: Int
-    private var loadedState: Envelope?
 
     public init(fileURL: URL = MacChatTurnLifecycleStore.liveFileURL, maximumRecords: Int = 64) {
-        self.fileURL = fileURL
-        self.maximumRecords = max(1, maximumRecords)
+        let maximumRecords = max(1, maximumRecords)
+        self.maximumRecords = maximumRecords
+        saved = .at(fileURL, empty: Envelope(), form: .json([.prettyPrinted, .sortedKeys]) { saved in
+            guard saved.schemaVersion == 1 else { throw MacChatTurnLifecycleStoreError.unsupportedSchema }
+            guard saved.turns.count <= maximumRecords,
+                  saved.turns.allSatisfy(\.isValidRecord),
+                  Set(saved.turns.map(\.sessionId)).count == saved.turns.count else {
+                throw MacChatTurnLifecycleStoreError.invalidRecord
+            }
+        })
     }
 
     public func hasCheckpoint(dataRoot: URL, identity: MacChatTurnIdentity) throws -> Bool {
@@ -77,17 +42,17 @@ public actor MacChatTurnLifecycleStore {
               !record.isTerminal else {
             throw MacChatTurnLifecycleStoreError.invalidRecord
         }
-        var records = try currentRecords()
-        let addingSession = !records.contains { $0.sessionId == record.sessionId }
-        if addingSession, records.count >= maximumRecords {
-            guard let terminalIndex = records.firstIndex(where: \.isTerminal) else {
-                throw MacChatTurnLifecycleStoreError.capacityExceeded(maximumRecords)
+        try saved.edit { saved in
+            if !saved.turns.contains(where: { $0.sessionId == record.sessionId }), saved.turns.count >= maximumRecords {
+                guard let terminalIndex = saved.turns.firstIndex(where: \.isTerminal) else {
+                    throw MacChatTurnLifecycleStoreError.capacityExceeded(maximumRecords)
+                }
+                saved.turns.remove(at: terminalIndex)
             }
-            records.remove(at: terminalIndex)
+            saved.turns.removeAll { $0.sessionId == record.sessionId }
+            saved.turns.append(record)
+            Self.sort(&saved.turns)
         }
-        records.removeAll { $0.sessionId == record.sessionId }
-        records.append(record)
-        try commit(records)
     }
 
     @discardableResult
@@ -95,57 +60,31 @@ public actor MacChatTurnLifecycleStore {
         guard let record = MacChatPersistedTurnLifecycle(state: state) else {
             throw MacChatTurnLifecycleStoreError.invalidRecord
         }
-        var records = try currentRecords()
-        guard let index = records.firstIndex(where: {
-            $0.sessionId == record.sessionId && $0.turnId == record.turnId
-        }) else { return false }
-        if records[index].isTerminal { return records[index] == record }
-        records[index] = record
-        try commit(records)
-        return true
+        return try saved.edit { saved -> Bool in
+            guard let index = saved.turns.firstIndex(where: {
+                $0.sessionId == record.sessionId && $0.turnId == record.turnId
+            }) else { return false }
+            if saved.turns[index].isTerminal { return saved.turns[index] == record }
+            saved.turns[index] = record
+            Self.sort(&saved.turns)
+            return true
+        }
     }
 
     public func remove(sessionId: String, turnId: String? = nil) async throws {
-        var records = try currentRecords()
-        let priorCount = records.count
-        records.removeAll { record in
-            record.sessionId == sessionId && (turnId == nil || record.turnId == turnId)
+        try saved.edit {
+            $0.turns.removeAll { record in
+                record.sessionId == sessionId && (turnId == nil || record.turnId == turnId)
+            }
         }
-        guard records.count != priorCount else { return }
-        try commit(records)
     }
 
     public func records() async throws -> [MacChatPersistedTurnLifecycle] {
-        return try currentRecords()
+        try saved.read().turns
     }
 
-    private func currentRecords() throws -> [MacChatPersistedTurnLifecycle] {
-        try currentState().turns
-    }
-
-    private func currentState() throws -> Envelope {
-        if let loadedState { return loadedState }
-        let loaded = try read()
-        guard loaded.turns.count <= maximumRecords,
-              loaded.turns.allSatisfy({ $0.restoredState() != nil }),
-              Set(loaded.turns.map(\.sessionId)).count == loaded.turns.count else {
-            throw MacChatTurnLifecycleStoreError.invalidRecord
-        }
-        loadedState = loaded
-        return loaded
-    }
-
-    private func commit(_ records: [MacChatPersistedTurnLifecycle]) throws {
-        var state = try currentState()
-        state.turns = Self.sorted(records)
-        try write(state)
-        loadedState = state
-    }
-
-    private static func sorted(
-        _ records: [MacChatPersistedTurnLifecycle]
-    ) -> [MacChatPersistedTurnLifecycle] {
-        records.sorted {
+    private static func sort(_ records: inout [MacChatPersistedTurnLifecycle]) {
+        records.sort {
             if $0.updatedAt == $1.updatedAt { return $0.sessionId < $1.sessionId }
             return $0.updatedAt < $1.updatedAt
         }

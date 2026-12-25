@@ -1,6 +1,6 @@
 import CoreFoundation
-import CryptoKit
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 import Security
 // Blueprint: | `SlackCredentials.swift` | Immutable Keychain grants selected by connectors/slack/auth.json; locked metadata save and revocation |
@@ -17,7 +17,7 @@ public enum SlackCredentials {
 
     private static func rootAccount(dataRoot: URL) -> String {
         let path = dataRoot.standardizedFileURL.resolvingSymlinksInPath().path
-        return SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.of(utf8: path)
     }
 
     private static func query() -> [String: Any] {

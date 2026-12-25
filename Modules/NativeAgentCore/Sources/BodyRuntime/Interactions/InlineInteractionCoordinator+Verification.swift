@@ -20,10 +20,15 @@ extension InlineInteractionCoordinator {
             do {
                 let pointer = try InlineInteractionDelivery.Pointer(item: row)
                 guard let card = try await interaction(id: pointer.interactionID, sessionID: pointer.sessionID),
-                      card.kind == .apiKey, card.secret == nil, card.state.isOpen || card.state.isRetryable else { continue }
-                _ = await completeIfVerified(id: card.id, sessionID: pointer.sessionID)
+                      card.asksForAccount, card.state.isOpen || card.state.failureReason != nil else { continue }
+                try await settleProviderRequest(card, sessionID: pointer.sessionID)
             } catch { recordControlFailure(row.id, error: error) }
         }
+    }
+
+    func settleProviderRequest(_ card: InlineInteraction, sessionID: String) async throws {
+        let selection = try await selectionForReturn(card)
+        _ = await completeIfVerified(id: card.id, sessionID: sessionID, selection: selection, includeRetryable: true)
     }
 
     enum Verification: Sendable {
@@ -38,6 +43,7 @@ extension InlineInteractionCoordinator {
         selection: String? = nil,
         scope: InlineInteraction.Scope? = nil,
         includeRetryable: Bool = false,
+        continuesStopped: Bool = false,
         checkMail: Bool = true) async -> Bool {
         let current: InlineInteraction
         do {
@@ -58,7 +64,7 @@ extension InlineInteractionCoordinator {
         ) else { return false }
         do {
             return try await finish(current, verification: .success(outcome), sessionID: sessionID,
-                                    door: "owner_readback", turn: nil).state.outcome != nil
+                                    continuesStopped: continuesStopped, door: "owner_readback", turn: nil).state.outcome != nil
         } catch let error as ResolveError {
             if case .staleRevision = error { return true }
             recordControlFailure(id, error: error)
@@ -135,11 +141,21 @@ extension InlineInteractionCoordinator {
             return .success(.init(selection: "chrome", summary: "Chrome connected"))
         }
         if interaction.target == "iphone" {
-            guard let standing = await platform.phoneStanding() else {
-                return .failure("Paired iPhone storage is unavailable. Restore access to the paired-phone store before checking setup again.")
+            guard let owner = try? engine.resolve().sync.owner, let phones = await owner.pairedPhones.checkedPhones() else {
+                return .failure("I couldn’t check the paired phones on this Mac. Open Connectors → iPhone.")
+            }
+            let standing = owner.bridge.standing(of: phones)
+            if standing.pairedElsewhere == true { return .failure(Self.movePhoneHere) }
+            if let phone = interaction.pairingPhone {
+                guard phones.contains(where: { $0.id == phone && $0.status == .paired }) else {
+                    return .failure("That iPhone isn't paired. Open NativeAgent on it and tap Connect to ask again.")
+                }
+                return .success(.init(selection: "iphone", summary: "Paired. The iPhone confirms as soon as it hears from this Mac"))
             }
             guard standing.canApprove else {
-                return .failure(standing.line + " Open NativeAgent on the iPhone, then choose Pair here when the codes match.")
+                if standing.confirming > 0, standing.waiting == 0 { return .failure(standing.line) }
+                let step = standing.waiting > 0 ? NAPairingConfirmation.pending : NAPairingConfirmation.start
+                return .failure(standing.line + " " + step)
             }
             return .success(.init(selection: "iphone", summary: "iPhone can approve"))
         }
@@ -176,58 +192,46 @@ extension InlineInteractionCoordinator {
         var missing: [String] = []
         for capability in interaction.allTargets {
             if capability == "applescript" || capability == "automation" {
-                return .failure("Automation consent is per app. Request permission with target applescript:<bundle_id>.")
+                return .failure("I need the name of the app you want me to control.")
             }
             if InlineInteractionRegistry.isMacControlCategory(capability) {
                 do {
-                let allowed = try await Task.detached {
-                    try InlineInteractionRegistry.macControlCategoryAllowed(capability, dataRoot: self.dataRoot)
-                }.value
-                if !allowed {
-                    missing.append(capability)
-                }
+                    let allowed = try await Task.detached {
+                        try InlineInteractionRegistry.macControlCategoryAllowed(capability, dataRoot: self.dataRoot)
+                    }.value
+                    if !allowed { missing.append(capability) }
                 } catch { return .failure(error.localizedDescription) }
                 continue
             }
-            if !MacIntegrationID.all.contains(capability),
-               SystemPermissionPreflight.cardSettingsCapability(capability) != nil { continue }
-            let permission = granted[capability]
-            let mode = interaction.mode
-            let readOK = (permission?.read ?? false)
-            let writeOK = (permission?.write ?? false)
-            let allowed: Bool
-            switch mode {
-            case .read: allowed = readOK
-            case .write: allowed = writeOK
-            case .readWrite, .none:
-                let promisedRead = MacIntegrationID.supportsRead(capability)
-                let promisedWrite = MacIntegrationID.supportsWrite(capability)
-                allowed = (!promisedRead || readOK) && (!promisedWrite || writeOK)
+            if !MacIntegrationID.all.contains(capability), SystemPermissionPreflight.cardSettingsCapability(capability) != nil { continue }
+            let read = granted[capability]?.read == true, write = granted[capability]?.write == true
+            let allowed = switch interaction.mode {
+            case .read: read
+            case .write: write
+            case .readWrite, .none: (!MacIntegrationID.supportsRead(capability) || read) && (!MacIntegrationID.supportsWrite(capability) || write)
             }
             if !allowed { missing.append(capability) }
         }
         guard missing.isEmpty else {
-            let names = missing.map { InlineInteractionRegistry.macCapabilityDisplayName($0) }
-            let launchApplied = SystemPermissionPreflight.launchPending(missing)
-            let restart = launchApplied.isEmpty ? "" : " If you turned "
-                + InlineInteractionRegistry.englishList(launchApplied.map(\.displayName))
-                + " on, it takes effect after I restart: use Restart on this card."
-            return .failure(
-                "Still not allowed: \(InlineInteractionRegistry.englishList(names))." + restart
-            )
+            let names = missing.map(InlineInteractionRegistry.macCapabilityDisplayName)
+            return .failure("I still need access to \(InlineInteractionRegistry.englishList(names)) in Trust.")
         }
-        if let blocked = await SystemPermissionPreflight.cardBlockReason(
-            interaction.allTargets, mode: interaction.mode, requiresLaunch: true
-        ) {
+        let targets = SystemPermissionPreflight.frictionOrder(interaction.allTargets)
+        let setup = if interaction.state == .running { await isGrantSetup(interaction) } else { false }
+        let readings = await SystemPermissionPreflight.cardReadings(targets, mode: interaction.mode, throughFirstDenial: !setup)
+        let answered = setup && everyGrantAnswered(interaction, readings: readings)
+        if !answered, let blocked = SystemPermissionPreflight.cardBlockReason(readings, requiresLaunch: true) {
             return .failure(blocked)
         }
-        let names = interaction.allTargets.map {
-            InlineInteractionRegistry.macCapabilityDisplayName($0)
+        let limited = readings.contains { $0.reading.limit != nil }
+        if answered || limited {
+            let selection = answered && interaction.allTargets.count == 1 ? nil : interaction.target
+            var outcome = InlineInteraction.Outcome(selection: selection, summary: settledGrants(interaction, readings: readings))
+            if limited { outcome.limited = true }
+            return .success(outcome)
         }
-        return .success(.init(
-            selection: interaction.target,
-            summary: "\(InlineInteractionRegistry.englishList(names)) allowed"
-        ))
+        let names = interaction.allTargets.map(InlineInteractionRegistry.macCapabilityDisplayName)
+        return .success(.init(selection: interaction.target, summary: "\(InlineInteractionRegistry.englishList(names)) allowed"))
     }
 
     private func verifyModelChoice(
@@ -299,7 +303,7 @@ extension InlineInteractionCoordinator {
         else {
             return .failure("\(flag.displayName) is still off.")
         }
-        if let blocked = await platform.cardBlockReason([flag.id], mode: nil) {
+        if let blocked = await SystemPermissionPreflight.cardBlockReason([flag.id], mode: nil, requiresLaunch: true) {
             return .failure(blocked)
         }
         return .success(.init(
@@ -321,8 +325,8 @@ extension InlineInteractionCoordinator {
             return .failure("\(name) isn't kept yet.")
         }
         do {
-            guard try Keyring.granted(kept, hosts: ask.hosts, programs: ask.programs) else {
-                return .failure("\(name)'s requested destinations are not granted yet.")
+            guard try Keyring.granted(kept, ask) else {
+                return .failure("\(name) is kept, but not the way this asks for it.")
             }
         } catch { return .failure(TurnSecretRedactor.redactText(error.localizedDescription)) }
         return .success(.init(selection: interaction.target, summary: "\(name) kept \u{00B7} for \(ask.line)"))

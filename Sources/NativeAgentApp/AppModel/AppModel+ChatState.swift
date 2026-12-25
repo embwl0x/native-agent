@@ -3,15 +3,10 @@ import SwiftUI
 import NativeAgentShared
 import BodyRuntime
 import DeskCore
-// Blueprint: | `AppModel+ChatState.swift` | `AppModel`: Checked profile and transcript reads, pinning and pruning |
+// Blueprint: | `AppModel+ChatState.swift` | `AppModel`: Pinning, running conversations and pruning unseen chat state |
 
 @MainActor
 extension AppModel {
-    func pruneSessionChatState(_ sessionId: String) async {
-        engine.transcripts.removeMessages(for: sessionId)
-        engine.turns.runtime.pruneSessionState(sessionId)
-    }
-
     func pruneStaleSessionChatState(knownSessionIds: Set<String>) async {
         let visible: Set<String>
         do {
@@ -22,15 +17,14 @@ extension AppModel {
             setFailureStatus(error, action: "read visible conversations before pruning chat state")
             return
         }
-        guard Set(engine.transcripts.sessions.map(\.id)) == knownSessionIds else { return }
+        guard Set(engine.transcripts.sessions.lazy.map(\.id)) == knownSessionIds else { return }
         let cached = engine.transcripts.loadedSessionIDs
         for sessionId in engine.turns.runtime.staleSessionIDs(
             cached: cached, known: knownSessionIds,
             keepVisible: { visible.contains($0) }
         ) {
-            guard !engine.transcripts.sessions.contains(where: { $0.id == sessionId }),
-                  !visible.contains(sessionId) else { continue }
-            await pruneSessionChatState(sessionId)
+            engine.transcripts.removeMessages(for: sessionId)
+            engine.turns.runtime.pruneSessionState(sessionId)
         }
     }
 
@@ -50,52 +44,9 @@ extension AppModel {
 
     var otherRunningChatSessionIDs: [String] {
         OtherRunningChats.otherRunning(
-            streamingSessionIDs: turnSessionsFace?.streamingSessionIDs ?? [],
+            streamingSessionIDs: face.slot(.turns).value(as: TurnSessionsFace.self)?.streamingSessionIDs ?? [],
             activeSessionID: activeChatSessionId,
             canonicalSessionIDs: face.slot(.sessions).select("allIDs", as: SessionListFace.self) { $0?.allIDs ?? [] }
         )
-    }
-}
-
-@MainActor
-extension AppModel {
-
-
-    func installDefaultsBackedSettingsObserver() {
-        guard unsafe defaultsObserver == nil else { return }
-        unsafe defaultsObserver = NotificationCenter.default.addObserver(
-            forName: UserDefaults.didChangeNotification,
-            object: UserDefaults.standard,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.reloadDefaultsBackedSettings()
-            }
-        }
-    }
-
-    func reloadDefaultsBackedSettings() {
-        guard !reloadingDefaults else { return }
-        reloadingDefaults = true
-        defer { reloadingDefaults = false }
-
-        let defaults = UserDefaults.standard
-        let selectedPersona = NativeChatTurnOptions.normalizedPickerPersona(PersonaSelection.current())
-        if chatPersona != selectedPersona { chatPersona = selectedPersona }
-        func string(_ key: String, _ fallback: String) -> String {
-            defaults.string(forKey: key) ?? fallback
-        }
-
-        let fileAccess = string("chatFileAccess", "auto")
-        if chatFileAccess != fileAccess { chatFileAccess = fileAccess }
-
-
-    }
-}
-
-extension AppModel {
-
-    var turnSessionsFace: TurnSessionsFace? {
-        face.slot(.turns).value(as: TurnSessionsFace.self)
     }
 }

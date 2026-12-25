@@ -6,7 +6,7 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 import DeskCore
-// Blueprint: | `BodyQuietChatCommands.swift` | Connection-held quiet composer snapshots, CAS edits and canonical session commands |
+// Blueprint: | `BodyQuietChatCommands.swift` | Connection-held quiet composer snapshots, CAS edits and canonical session commands; the invoking turn checked for every view, the Work pane's own state only for what opens in it |
 
 @MainActor
 struct BodyQuietChatCommands {
@@ -44,7 +44,7 @@ struct BodyQuietChatCommands {
         .init(selectedSessionID: face.scene?.selectedSession ?? "", detachedSessionIDs: [])
     }
 
-    func composerState(sessionID requested: String, turn: Turn?) async throws -> [String: JSONValue] {
+    func composerState(sessionID requested: String, turn: Turn?) async throws -> ComposerReading {
         let scope = try await scope()
         let session: String
         if requested.isEmpty { session = scope.selectedSessionID }
@@ -53,23 +53,15 @@ struct BodyQuietChatCommands {
             case .success(let found): session = found.id
             case .failure(let refusal):
                 guard case .object(let fields) = refusal.json else { throw FaceWireError.invalidFeedOrder }
-                return fields
+                return .refused(fields)
             }
         }
         let draft = try await readComposer(session)
         guard case .composerControls(let controls) = try await call(.readComposerControls(turn: nil)) else {
             throw FaceWireError.invalidFeedOrder
         }
-        var fields = await model.quietComposerPresentationState(sessionID: session)
-        fields["conversation"] = .string(session)
-        fields["on_screen"] = .bool(session == scope.selectedSessionID)
-        fields["busy"] = .bool(ChatSessionCommands.isRunning(session, model))
-        fields["attachments"] = .array(draft.attachments.map { .string($0.name) })
-        fields["draft"] = .string(draft.text)
-        fields["draft_characters"] = .int(Int64(draft.text.count))
-        fields["open_card"] = .string(controls.openCard ?? "none")
-        fields["pane_rows"] = .array(controls.rows.map(JSONValue.string))
-        return fields
+        return .state(await model.quietComposerState(sessionID: session, draft: draft.text, attachments: draft.attachments.map(\.name),
+                                                     onScreen: session == scope.selectedSessionID, openCard: controls.openCard, paneRows: controls.rows))
     }
 
     func composerFence(verb: String, value: String, sessionID: String, reachesUser: Bool,
@@ -80,7 +72,7 @@ struct BodyQuietChatCommands {
             if let refusal = QuietComposerCommands.fence(verb: verb, value: value, sessionId: sessionID, reachesUser: reachesUser,
                 turnSessionId: turnSessionID, appModel: model, turn: turn, scope: scope).refusal { return refusal }
             if let turnRefusal { return turnRefusal }
-            if verb == "show_pane", value != "table" {
+            if showsWorkPane(verb, value) {
                 guard case .composerControls(let controls) = try await call(.readComposerControls(turn: turn.id)),
                       let workPaneClosed = controls.workPaneClosed else {
                     throw FaceWireError.invalidFeedOrder
@@ -91,6 +83,10 @@ struct BodyQuietChatCommands {
             }
             return nil
         } catch { return .refuse(verb, "window_read_failed", error.localizedDescription) }
+    }
+
+    private func showsWorkPane(_ verb: String, _ value: String) -> Bool {
+        verb == "show_pane" && value != "table" && value != PaneDrawRequest.conversation
     }
 
     private func workPaneTurnRefusal(verb: String, value: String, sessionID: String, turnID: String) -> QuietComposerOutcome? {
@@ -105,7 +101,7 @@ struct BodyQuietChatCommands {
     }
 
     private func composerScope(verb: String, value: String, sessionID: String, reachesUser: Bool) async throws -> QuietChatSessionScope {
-        if verb == "show_pane", value == "table" { return reportedScope }
+        if verb == "show_pane", !showsWorkPane(verb, value) { return reportedScope }
         if verb == "send", !value.isEmpty, !sessionID.isEmpty { return reportedScope }
         if ["speak", "check_updates"].contains(verb) { return reportedScope }
         if verb == "write_scratch", reachesUser, !sessionID.isEmpty { return reportedScope }
@@ -113,7 +109,7 @@ struct BodyQuietChatCommands {
     }
 
     func runComposer(verb: String, value: String, choice: String, sessionID: String, attachments: [URL],
-                     reachesUser: Bool, turnSessionID: String, turn: Turn) async -> QuietComposerOutcome {
+                     reachesUser: Bool, turnSessionID: String, made: MadeAsk? = nil, turn: Turn) async -> QuietComposerOutcome {
         let turnRefusal = workPaneTurnRefusal(verb: verb, value: value, sessionID: turnSessionID, turnID: turn.id)
         do {
             let scope = try await composerScope(verb: verb, value: value, sessionID: sessionID, reachesUser: reachesUser)
@@ -138,7 +134,7 @@ struct BodyQuietChatCommands {
                 guard result.value == .string(name) else { throw FaceWireError.invalidFeedOrder }
                 return .done("/persona", "Chat persona is \(name).", changed: before != name)
             default:
-                if let presented = await face.composerPresentation(verb: verb, value: value, choice: choice, callerTurn: turn.id) {
+                if let presented = await face.composerPresentation(verb: verb, value: value, choice: choice, made: made, callerTurn: turn.id) {
                     return presented
                 }
                 return await QuietComposerCommands.run(verb: verb, value: value, choice: choice, sessionId: sessionID,
@@ -182,7 +178,7 @@ struct BodyQuietChatCommands {
             let checked = try await readComposer(session)
             guard checked == before else { return draftChanged() }
         }
-        let staged = try await BodyChatCommands.readAttachments(before?.attachments ?? [])
+        let staged = try await BodyChatCommands.readAttachments(before?.attachments ?? [], session: session, root: model.engine.dataRoot)
         let message = before?.text ?? value
         guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !(staged + intake).isEmpty else {
             return .refuse("send button", "empty_draft", "Nothing to send: pass text in value, or set_draft first.")
@@ -303,7 +299,7 @@ extension BodyQuietChatCommands {
     func runSession(verb: String, input: [String: JSONValue], reachesUser: Bool, turn: Turn) async -> JSONValue {
         do {
             let scope = try await sessionScope(verb: verb, input: input, reachesUser: reachesUser, turn: turn)
-            return await ChatSessionCommands.run(verb: verb, input: input, reachesUser: reachesUser,
+            return try await ChatSessionCommands.run(verb: verb, input: input, reachesUser: reachesUser,
                 appModel: model, turn: turn, scope: scope)
         } catch { return AppToolExecutor.failure("chat_session_failed", error.localizedDescription, extra: ["effects": .string("unknown")]) }
     }

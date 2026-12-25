@@ -1,34 +1,6 @@
 import Foundation
 import NativeAgentShared
-import os
-import SwiftUI
 // Blueprint: | `iCloudSyncEngine+Snapshots.swift` | Revision-checked bundle and per-file snapshot adoption |
-
-private struct PhoneFacePages: Decodable, Sendable {
-    let pages: [String: PartFaceSnapshot]
-
-    private struct PageKey: CodingKey {
-        let stringValue: String
-        var intValue: Int? { nil }
-        init?(stringValue: String) { self.stringValue = stringValue }
-        init?(intValue: Int) { return nil }
-    }
-
-    init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: PageKey.self)
-        var pages: [String: PartFaceSnapshot] = [:]
-        for key in container.allKeys {
-            do { pages[key.stringValue] = try container.decode(PartFaceSnapshot.self, forKey: key) }
-            catch {
-                pages[key.stringValue] = PartFaceSnapshot(part: key.stringValue, version: nil, sourceEpoch: 0,
-                    status: .failed, face: nil, error: PartCallError(code: "bad_face",
-                        message: "This iPhone couldn't read this page: \(error). Update NativeAgent on this iPhone or repair the page on your Mac."),
-                    owed: false)
-            }
-        }
-        self.pages = pages
-    }
-}
 
 extension iCloudSyncEngine {
     func orderedSnapshot<Row: Decodable & Identifiable & Sendable>(
@@ -39,37 +11,37 @@ extension iCloudSyncEngine {
         return read.value
     }
 
-    func applyConnectorSnapshot(_ rows: [MobileConnectorSnapshot]) {
-        let currentByID = Dictionary(connectors.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        connectors = rows.map { row in
-            guard let current = currentByID[row.id],
-                  (current.updatedAt ?? "") > (row.updatedAt ?? "") else { return row }
-            return current
-        }
+    private func refreshFile<Value: Decodable & Sendable>(
+        _ filename: String, owner: LatestRead, publish: (Value?) -> Bool
+    ) async -> Bool {
+        guard let snapshotDir else { return false }
+        let lifecycle = lifecycleGeneration
+        var refreshed = false
+        _ = await owner.read({ () async -> SnapshotReading<Value> in
+            await Self.loadSnapshot(named: filename, in: snapshotDir)
+        }, publish: { read in
+            guard lifecycle == lifecycleGeneration else { return }
+            refreshed = publish(acceptSnapshot(read, named: filename))
+        })
+        return refreshed
     }
 
     func refreshTelegramSnapshot() async -> Bool {
-        let lifecycle = lifecycleGeneration
-        var refreshed = false
-        _ = await telegramRead.read({ () async -> SnapshotReading<MobileTelegramSnapshot> in
-            await loadSnapshotObjectAsync(named: "telegram.json")
-        }, publish: { read in
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            guard let snapshot = acceptSnapshot(read, named: "telegram.json") else { return }
+        await refreshFile("telegram.json", owner: telegramRead) { (snapshot: MobileTelegramSnapshot?) in
+            guard let snapshot else { return false }
             guard snapshot.observedAt.isFinite, snapshot.observedAt > 0 else {
                 snapshotHealth["telegram.json"] = .readFailed(reason: "The Telegram snapshot has an invalid observation date.")
                 syncError = snapshotHealth.damageSentence(for: ["telegram.json"])
-                return
+                return false
             }
-            refreshed = true
-        })
-        return refreshed
+            return true
+        }
     }
 
     private func readOrganismSnapshot(in directory: URL) async -> SnapshotReading<OrganismLivingStatusFile> {
         let lifecycle = lifecycleGeneration
         return await organismRead.read({ () async -> SnapshotReading<OrganismLivingStatusFile> in
-            let read: SnapshotReading<OrganismLivingStatusFile> = await Self.loadSnapshotObjectOnly(
+            let read: SnapshotReading<OrganismLivingStatusFile> = await Self.loadSnapshot(
                 named: "organism_living_status.json", in: directory)
             if let value = read.value, !value.generatedAt.timeIntervalSince1970.isFinite {
                 return (nil, .readFailed(reason: "The organism snapshot has an invalid generation date."))
@@ -89,20 +61,21 @@ extension iCloudSyncEngine {
                (current.revision ?? 0) > (row.revision ?? 0) { return current }
             return row
         }
+        snapshot.agents = newestAgents(snapshot.agents)
         helpersSnapshot = snapshot
         let agents = Dictionary(grouping: snapshot.agents, by: \.id)
-        agentThreads = agentThreads.filter { id, thread in agents[id]?.contains(thread.agent.summary) == true }
+        agentThreads = agentThreads.filter { id, thread in
+            thread.agent.revision == nil ? agents[id]?.contains(thread.agent.summary) == true : agents[id] != nil
+        }
     }
 
     @discardableResult
     func refreshHelpersSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        let read: SnapshotReading<MobileHelpersSnapshot> = await Self.loadSnapshotObjectOnly(named: "helpers_agents.json", in: snapshotDir)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return false }
-        guard let snapshot = acceptSnapshot(read, named: "helpers_agents.json") else { return false }
-        applyHelpersSnapshot(snapshot)
-        return staleSnapshotGroups["helpers_agents"] == nil
+        await refreshFile("helpers_agents.json", owner: helpersRead) { (snapshot: MobileHelpersSnapshot?) in
+            guard let snapshot else { return false }
+            applyHelpersSnapshot(snapshot)
+            return staleSnapshotGroups["helpers_agents"] == nil
+        }
     }
 
     func noteRefreshSucceeded(files: Set<String>? = nil) {
@@ -135,39 +108,30 @@ extension iCloudSyncEngine {
         refreshInFlight = true
         defer { finishSnapshotRefresh(lifecycle: lifecycle) }
         var refreshed = false
-        var publishedGroups = 0
+        var publishedApprovals = false
         var overview: SnapshotReading<WorkOverview> = (nil, nil)
-        var workActivity: SnapshotReading<MobileWorkActivitySnapshot> = (nil, nil)
         var layout: SnapshotReading<SurfaceLayoutAvailability> = (nil, nil)
         _ = await snapshotRead.read({ () async -> LightweightSnapshotBundle in
             await approvalsRead.read({ () async -> LightweightSnapshotBundle in
-                await sessionListRead.read({ () async -> LightweightSnapshotBundle in
-                    async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshotObjectOnly(
-                        named: "work_overview.json", in: snapshotDir)
-                    let bundle = await loadLightweightSnapshots(snapshotDir: snapshotDir, lifecycle: lifecycle)
-                    _ = await refreshTelegramSnapshot()
-                    overview = await latestOverview
-                    workActivity = await Self.loadSnapshotObjectOnly(named: "work_activity.json", in: snapshotDir)
-                    layout = await Self.loadSnapshotObjectOnly(named: "ui_layout.json", in: snapshotDir)
-                    return bundle
-                }, publish: { bundle in
-                    guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-                    if let v = acceptSnapshot(bundle.sessions, named: "sessions.json"), sessions != v { sessions = v }
-                    if let v = acceptSnapshot(bundle.pinnedChatSessions, named: "pinned_chat_sessions.json") { sessionNavigation = v }
-                    publishedGroups += 1
-                })
+                async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshot(
+                    named: "work_overview.json", in: snapshotDir)
+                let bundle = await loadLightweightSnapshots(snapshotDir: snapshotDir, lifecycle: lifecycle)
+                _ = await refreshTelegramSnapshot()
+                overview = await latestOverview
+                await refreshWorkActivitySnapshot()
+                layout = await Self.loadSnapshot(named: "ui_layout.json", in: snapshotDir)
+                return bundle
             }, publish: { bundle in
                 guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
                 if let v = acceptSnapshot(bundle.approvals, named: "approvals.json") {
                     approvalsSnapshotLoaded = true
                     approvals = orderedSnapshot(v, file: "approvals.json", current: approvals)
                 }
-                publishedGroups += 1
+                publishedApprovals = true
             })
         }, publish: { bundle in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
             applyWorkOverview(acceptSnapshot(overview, named: "work_overview.json"))
-            if let workActivity = acceptSnapshot(workActivity, named: "work_activity.json") { PhoneTurnActivity.shared.receive(workActivity) }
             if let accepted = acceptSnapshot(layout, named: "ui_layout.json") {
                 if accepted.value != nil || surfaceLayout?.value == nil { surfaceLayout = accepted }
                 if let failure = accepted.failure {
@@ -175,10 +139,10 @@ extension iCloudSyncEngine {
                 }
             }
             adoptLightweightSnapshot(bundle)
-            if bundle.loadedAllSnapshots && SettingsSnapshotRefreshOutcome.Field.core.isSubset(of: availableSettingsFields) {
+            if bundle.loadedAllSnapshots && availableSettingsFields.count == SettingsSnapshotRefreshOutcome.Field.allCases.count {
                 noteRefreshSucceeded()
-                refreshed = publishedGroups == 2
-            } else if bundle.loadedAnySnapshot || !SettingsSnapshotRefreshOutcome.Field.core.isDisjoint(with: availableSettingsFields) {
+                refreshed = publishedApprovals
+            } else if bundle.loadedAnySnapshot || !availableSettingsFields.isEmpty {
                 syncError = snapshotHealth.damageSentence()
                     ?? "Some lightweight iCloud snapshots are still downloading."
             } else {
@@ -191,29 +155,23 @@ extension iCloudSyncEngine {
 
     @discardableResult
     func refreshTurnSummariesSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        let filename = "turn_summaries.json"
-        let read: SnapshotReading<TurnSummaryFile> = await Self.loadSnapshotObjectOnly(named: filename, in: snapshotDir)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return false }
-        if let latest = acceptSnapshot(read, named: filename) {
+        await refreshFile("turn_summaries.json", owner: summariesRead) { (latest: TurnSummaryFile?) in
+            guard let latest else {
+                if let damage = snapshotHealth.damageSentence(for: ["turn_summaries.json"]) { syncError = damage }
+                return false
+            }
             turnSummaries = latest
             noteRefreshSucceeded()
             return true
         }
-        if let damage = snapshotHealth.damageSentence(for: [filename]) {
-            syncError = damage
-        }
-        return false
     }
 
     func refreshSnapshotStaleness() async {
-        guard let snapshotDir else { return }
-        let lifecycle = lifecycleGeneration
-        let read: SnapshotReading<[String: String]> = await Self.loadSnapshotObjectOnly(named: "snapshot_staleness.json", in: snapshotDir)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-        guard let markers = acceptSnapshot(read, named: "snapshot_staleness.json") else { return }
-        staleSnapshotGroups = NAMobileSnapshotGroup.stalenessMessages(markers)
+        _ = await refreshFile("snapshot_staleness.json", owner: stalenessRead) { (markers: [String: String]?) in
+            guard let markers else { return false }
+            staleSnapshotGroups = NAMobileSnapshotGroup.stalenessMessages(markers)
+            return true
+        }
     }
 
     @discardableResult
@@ -222,9 +180,9 @@ extension iCloudSyncEngine {
         let lifecycle = lifecycleGeneration
         let filename = "approvals.json"
         let read = await approvalsRead.read({
-            async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshotObjectOnly(
+            async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshot(
                 named: "work_overview.json", in: snapshotDir)
-            let latest: SnapshotReading<MacSnapshotRead<[ApprovalRequest]>> = await Self.loadSnapshotObjectOnly(named: filename, in: snapshotDir)
+            let latest: SnapshotReading<MacSnapshotRead<[ApprovalRequest]>> = await Self.loadSnapshot(named: filename, in: snapshotDir)
             return (latest: latest, overview: await latestOverview)
         }, publish: { read in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
@@ -256,59 +214,37 @@ extension iCloudSyncEngine {
 
     @discardableResult
     func refreshWorkActivitySnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        let read: SnapshotReading<MobileWorkActivitySnapshot> = await Self.loadSnapshotObjectOnly(named: "work_activity.json", in: snapshotDir)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return false }
-        guard let snapshot = acceptSnapshot(read, named: "work_activity.json") else { return false }
-        PhoneTurnActivity.shared.receive(snapshot)
-        return true
+        await refreshFile("work_activity.json", owner: workActivityRead) { (snapshot: MobileWorkActivitySnapshot?) in
+            guard let snapshot else { return false }
+            PhoneTurnActivity.shared.receive(snapshot)
+            return true
+        }
     }
 
-    func refreshFacesSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        let filename = SettingsSnapshotRefreshOutcome.Field.faces.rawValue
-        var refreshed = false
-        var published = false
-        let read = await facesRead.read({ () async -> SnapshotReading<PhoneFacePages> in
-            await Self.loadSnapshotObjectOnly(named: filename, in: snapshotDir)
-        }, publish: { read in
-            published = true
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            let previousDamage = snapshotHealth.damageSentence(for: [filename])
-            let previousSummary = previousDamage == nil ? nil : snapshotHealth.damageSentence()
-            if let snapshot = acceptSettingsField(read, .faces) {
-                faces = snapshot.pages
-                refreshed = true
-                if let syncError, syncError == previousDamage || syncError == previousSummary {
-                    self.syncError = snapshotHealth.damageSentence()
-                }
-            } else if let damage = snapshotHealth.damageSentence(for: [filename]) {
-                syncError = damage
-            }
-        })
-        return refreshed || (!published && read.value != nil && lifecycle == lifecycleGeneration
-            && !Task.isCancelled && snapshotHealth[filename] == nil && !faces.isEmpty)
+    @discardableResult
+    func refreshPages() async -> Bool {
+        let read = await iCloudBridge.shared.readConversation(toTheEnd: true)
+        await faces.settled()
+        guard case .success = read else { return false }
+        return !faces.keys.isEmpty
     }
 
     func refreshCatalogSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        let read: SnapshotReading<[MobileToolCatalogRecord]> = await Self.loadSnapshotArrayOnly(named: "tools_snapshot.json", in: snapshotDir)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return false }
-        guard acceptSnapshot(read, named: "tools_snapshot.json") != nil else { return false }
-        noteRefreshSucceeded()
-        return true
+        await refreshFile("tools_snapshot.json", owner: catalogRead) { (tools: [MobileToolCatalogRecord]?) in
+            guard tools != nil else { return false }
+            noteRefreshSucceeded()
+            return true
+        }
     }
 
     @discardableResult
     func refreshKnowledgeGraphSnapshot() async -> Bool {
+        guard let snapshotDir else { return false }
         let lifecycle = lifecycleGeneration
         let filename = "knowledge_graph.json"
         var refreshed = false
         _ = await graphRead.readPublishing({ () async -> SnapshotReading<KGEntityResponse> in
-            await loadSnapshotObjectAsync(named: filename)
+            await Self.loadSnapshot(named: filename, in: snapshotDir) { try KGEntityResponse($0) }
         }, publishIf: { read in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled,
                   read.value != nil || read.health != nil else { return false }
@@ -330,22 +266,15 @@ extension iCloudSyncEngine {
 
     @discardableResult
     func refreshDeskSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        var refreshed = false
-        _ = await deskRead.read({ () async -> SnapshotReading<WorkOverview> in
-            await Self.loadSnapshotObjectOnly(named: "work_overview.json", in: snapshotDir)
-        }, publish: { read in
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            if let overview = acceptSnapshot(read, named: "work_overview.json") {
-                applyWorkOverview(overview)
-                noteRefreshSucceeded()
-                refreshed = true
-            } else {
+        await refreshFile("work_overview.json", owner: deskRead) { (overview: WorkOverview?) in
+            guard let overview else {
                 syncError = snapshotHealth.damageSentence() ?? "Desk is still syncing from the Mac. Try again in a moment."
+                return false
             }
-        })
-        return refreshed
+            applyWorkOverview(overview)
+            noteRefreshSucceeded()
+            return true
+        }
     }
 
     func applyWorkOverview(_ overview: WorkOverview?) {
@@ -361,62 +290,20 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func refreshRunsSnapshot() async -> (outcome: AdvancedSnapshotRefreshOutcome, feedbackMessage: String?) {
-        guard let snapshotDir else { return (.unavailable, "Runs snapshot is still downloading from iCloud. Try again in a moment.") }
-        let lifecycle = lifecycleGeneration
-        let read: SnapshotReading<[RunRecord]> = await Self.loadSnapshotArrayOnly(named: "runs.json", in: snapshotDir)
-        guard lifecycle == lifecycleGeneration, !Task.isCancelled else {
-            return (.superseded, "Runs refresh was superseded by a sync reconfiguration. Try again.")
-        }
-        if let latest = acceptSnapshot(read, named: "runs.json") {
+    func refreshRunsSnapshot() async -> Bool {
+        await refreshFile("runs.json", owner: runsRead) { (latest: [RunRecord]?) in
+            guard let latest else {
+                syncError = snapshotHealth.damageSentence() ?? "Runs snapshot is still downloading from iCloud. Try again in a moment."
+                return false
+            }
             runs = latest
             noteRefreshSucceeded()
-            return (.refreshed, snapshotHealth.damageSentence(for: ["runs.json"]))
+            return true
         }
-        syncError = snapshotHealth.damageSentence() ?? "Runs snapshot is still downloading from iCloud. Try again in a moment."
-        return (.unavailable, snapshotHealth.damageSentence(for: ["runs.json"]) ?? "Runs snapshot is still downloading from iCloud. Try again in a moment.")
     }
 
     func refreshChatSessionListSnapshot() async {
-        guard let snapshotDir else { return }
-        let lifecycle = lifecycleGeneration
-        _ = await sessionListRead.read({
-            async let latestSessions: SnapshotReading<[ChatSession]> = Self.loadSnapshotArrayOnly(named: "sessions.json", in: snapshotDir)
-            async let latestPinned: SnapshotReading<ChatSessionNavigation> = Self.loadSnapshotObjectOnly(named: "pinned_chat_sessions.json", in: snapshotDir)
-            return await (latestSessions, latestPinned)
-        }, publish: { sessionRows, pinnedRows in
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            let sessionRows = acceptSnapshot(sessionRows, named: "sessions.json")
-            let pinnedRows = acceptSnapshot(pinnedRows, named: "pinned_chat_sessions.json")
-            if let sessionRows { sessions = sessionRows }
-            if let pinnedRows { sessionNavigation = pinnedRows }
-            if sessionRows != nil && pinnedRows != nil {
-                noteRefreshSucceeded()
-            } else if sessionRows != nil || pinnedRows != nil {
-                syncError = snapshotHealth.damageSentence() ?? "Some Chat session snapshots are still downloading from iCloud."
-            } else {
-                syncError = snapshotHealth.damageSentence() ?? "Chat session snapshots are still downloading from iCloud. Try again in a moment."
-            }
-        })
-    }
-
-    @discardableResult
-    func refreshChatTranscriptsSnapshot() async -> Bool {
-        guard let snapshotDir else { return false }
-        let lifecycle = lifecycleGeneration
-        var refreshed = false
-        _ = await transcriptsRead.read({ () async -> SnapshotReading<[String: PublishedTranscript]> in
-            let read: SnapshotReading<[ChatTranscriptSnapshot]> = await Self.loadSnapshotArrayOnly(named: "chat_transcripts.json", in: snapshotDir)
-            guard let rows = read.value else { return (nil, read.health) }
-            return (await Self.transcriptMap(rows), read.health)
-        }, publish: { read in
-            guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            guard let projected = acceptSnapshot(read, named: "chat_transcripts.json") else { return }
-            adoptChatTranscripts(projected)
-            noteRefreshSucceeded()
-            refreshed = true
-        })
-        return refreshed
+        _ = await iCloudBridge.shared.readConversation()
     }
 
     @discardableResult
@@ -425,9 +312,9 @@ extension iCloudSyncEngine {
         let lifecycle = lifecycleGeneration
         var refreshed = false
         _ = await inboxRead.read({
-            async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshotObjectOnly(
+            async let latestOverview: SnapshotReading<WorkOverview> = Self.loadSnapshot(
                 named: "work_overview.json", in: snapshotDir)
-            let latest: SnapshotReading<MacSnapshotRead<[InboxItemRecord]>> = await Self.loadSnapshotObjectOnly(named: "inbox.json", in: snapshotDir)
+            let latest: SnapshotReading<MacSnapshotRead<[InboxItemRecord]>> = await Self.loadSnapshot(named: "inbox.json", in: snapshotDir)
             return (latest: latest, overview: await latestOverview)
         }, publish: { read in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
@@ -454,44 +341,35 @@ extension iCloudSyncEngine {
     private struct LightweightSnapshotBundle: Sendable {
         var voicePreference: SnapshotReading<MobileVoicePreference>
         var organismLivingStatus: SnapshotReading<OrganismLivingStatusFile>
-        var sessions: SnapshotReading<[ChatSession]>
-        var pinnedChatSessions: SnapshotReading<ChatSessionNavigation>
         var providers: SnapshotReading<[ProviderInfo]>
         var surfaceModels: SnapshotReading<MacSnapshotRead<[String: NAProviderSurfaceSelection]>>
         var approvals: SnapshotReading<MacSnapshotRead<[ApprovalRequest]>>
 
         var loadedAnySnapshot: Bool {
             organismLivingStatus.value != nil ||
-                sessions.value != nil ||
-                pinnedChatSessions.value != nil ||
                 providers.value != nil ||
                 surfaceModels.value != nil ||
                 approvals.value != nil
         }
 
         var loadedAllSnapshots: Bool {
-            organismLivingStatus.value != nil && sessions.value != nil
-                && pinnedChatSessions.value != nil && providers.value != nil
+            organismLivingStatus.value != nil && providers.value != nil
                 && surfaceModels.value != nil && approvals.value != nil
         }
     }
 
     private func loadLightweightSnapshots(snapshotDir: URL, lifecycle: UInt64) async -> LightweightSnapshotBundle {
         async let settings: Void = readCoreSettings(in: snapshotDir, lifecycle: lifecycle)
-        async let voicePreference: SnapshotReading<MobileVoicePreference> = Self.loadSnapshotObjectOnly(named: "voice_preference.json", in: snapshotDir)
+        async let voicePreference: SnapshotReading<MobileVoicePreference> = Self.loadSnapshot(named: "voice_preference.json", in: snapshotDir)
         async let organismLivingStatus = readOrganismSnapshot(in: snapshotDir)
-        async let sessions: SnapshotReading<[ChatSession]> = Self.loadSnapshotArrayOnly(named: "sessions.json", in: snapshotDir)
-        async let pinnedChatSessions: SnapshotReading<ChatSessionNavigation> = Self.loadSnapshotObjectOnly(named: "pinned_chat_sessions.json", in: snapshotDir)
-        async let providers: SnapshotReading<[ProviderInfo]> = Self.loadSnapshotArrayOnly(named: "providers.json", in: snapshotDir)
-        async let surfaceModels: SnapshotReading<MacSnapshotRead<[String: NAProviderSurfaceSelection]>> = Self.loadSnapshotObjectOnly(
+        async let providers: SnapshotReading<[ProviderInfo]> = Self.loadSnapshot(named: "providers.json", in: snapshotDir)
+        async let surfaceModels: SnapshotReading<MacSnapshotRead<[String: NAProviderSurfaceSelection]>> = Self.loadSnapshot(
             named: "model_preferences.json", in: snapshotDir)
-        async let approvals: SnapshotReading<MacSnapshotRead<[ApprovalRequest]>> = Self.loadSnapshotObjectOnly(named: "approvals.json", in: snapshotDir)
+        async let approvals: SnapshotReading<MacSnapshotRead<[ApprovalRequest]>> = Self.loadSnapshot(named: "approvals.json", in: snapshotDir)
         await settings
         return await LightweightSnapshotBundle(
             voicePreference: voicePreference,
             organismLivingStatus: organismLivingStatus,
-            sessions: sessions,
-            pinnedChatSessions: pinnedChatSessions,
             providers: providers,
             surfaceModels: surfaceModels,
             approvals: approvals
@@ -505,16 +383,13 @@ extension iCloudSyncEngine {
         let inboxAccepted = await refreshInboxSnapshot(recovery: recovery)
         var published = false
         let proposals = await memoryRead.read({ () async -> SnapshotReading<MacSnapshotRead<[MemoryProposalRecord]>> in
-            await Self.loadSnapshotObjectOnly(named: "memory_proposals.json", in: snapshotDir)
+            await Self.loadSnapshot(named: "memory_proposals.json", in: snapshotDir)
         }, publish: { rows in
             guard lifecycle == lifecycleGeneration, !Task.isCancelled else { return }
-            if let v = acceptSnapshot(rows, named: "memory_proposals.json") {
-                memoryProposals = orderedSnapshot(v, file: "memory_proposals.json", current: memoryProposals).filter(\.isPending)
-            }
+            _ = acceptSnapshot(rows, named: "memory_proposals.json")
             published = true
         })
-        let loaded = [inboxAccepted, proposals.value != nil]
-        return (loaded.allSatisfy { $0 }, published && inboxAccepted)
+        return (inboxAccepted && proposals.value != nil, published && inboxAccepted)
     }
 
 }

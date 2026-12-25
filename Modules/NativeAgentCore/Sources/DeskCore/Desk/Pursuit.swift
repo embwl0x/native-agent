@@ -109,17 +109,9 @@ public struct DeskWorkAttempt: Sendable, Equatable {
 
 
 public struct Pursuit: Sendable, Equatable {
-    public static let defaultMaxSessions = 12
-    public static let maxMaxSessions = 24
-    public static let defaultMaxDays = 10
-    public static let maxMaxDays = 21
-
     public var why: String
     public var evidence: PromotionDossier
-    public var doneLooksLike: String
-    public var maxSessions: Int
-    public var maxDays: Int
-    public var abandonCondition: String
+    public var aim: DeskAim
     public var privateName: String?
     public var lastWorkedAt: String?
     struct Ending: Sendable, Equatable {
@@ -130,39 +122,31 @@ public struct Pursuit: Sendable, Equatable {
     }
 
     var ending: Ending?
+    package var continuedIn: String?
+    package var finished: DeskThing?
+    package var closedBy: String?
+    package var closingWords: String?
     public var retiredSessionsByDay: [String: Int]
     public var retiredSessions: Int { retiredSessionsByDay.values.reduce(0, +) }
-    public func sessionsUsed(in attempts: [DeskWorkAttempt]) -> Int {
-        retiredSessions + attempts.filter { $0.lane == .pursuit && $0.disposition != .unstarted }.count
-    }
     public init(
         why: String,
         evidence: PromotionDossier,
-        doneLooksLike: String,
-        maxSessions: Int = Pursuit.defaultMaxSessions,
-        maxDays: Int = Pursuit.defaultMaxDays,
-        abandonCondition: String,
+        aim: DeskAim,
         privateName: String? = nil,
         lastWorkedAt: String? = nil,
         retiredSessionsByDay: [String: Int] = [:]
     ) {
         self.why = why
         self.evidence = evidence
-        self.doneLooksLike = doneLooksLike
-        self.maxSessions = maxSessions
-        self.maxDays = maxDays
-        self.abandonCondition = abandonCondition
+        self.aim = aim
         self.privateName = privateName
         self.lastWorkedAt = lastWorkedAt
         self.retiredSessionsByDay = retiredSessionsByDay
     }
 
     public func validationError() -> String? {
-        if !(1...Self.maxMaxSessions).contains(maxSessions) { return "pursuit: maxSessions must be in 1...\(Self.maxMaxSessions)" }
-        if !(1...Self.maxMaxDays).contains(maxDays) { return "pursuit: maxDays must be in 1...\(Self.maxMaxDays)" }
         if why.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pursuit: 'why' is required" }
-        if doneLooksLike.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pursuit: 'doneLooksLike' is required" }
-        if abandonCondition.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "pursuit: 'abandonCondition' is required" }
+        if aim.unless == nil { return "pursuit: the aim needs 'unless', what would end it unmet" }
         if let e = evidence.validationError() { return e }
         return nil
     }
@@ -171,13 +155,14 @@ public struct Pursuit: Sendable, Equatable {
         var obj: [String: JSONValue] = [
             "why": .string(why),
             "evidence": evidence.toJSON(),
-            "doneLooksLike": .string(doneLooksLike),
-            "maxSessions": .int(Int64(maxSessions)),
-            "maxDays": .int(Int64(maxDays)),
-            "abandonCondition": .string(abandonCondition),
+            "aim": aim.json,
         ]
         if let privateName, !privateName.isEmpty { obj["privateName"] = .string(privateName) }
         if let lastWorkedAt, !lastWorkedAt.isEmpty { obj["lastWorkedAt"] = .string(lastWorkedAt) }
+        if let continuedIn { obj["continuedIn"] = .string(continuedIn) }
+        obj["finished"] = finished?.json
+        if let closedBy { obj["closedBy"] = .string(closedBy) }
+        if let closingWords { obj["closingWords"] = .string(closingWords) }
         if let ending {
             var fields: [String: JSONValue] = ["handle": .string(ending.handle), "opID": .string(ending.opID)]
             if let sources = ending.sources { fields["sources"] = .array(sources.map(JSONValue.string)) }
@@ -190,14 +175,11 @@ public struct Pursuit: Sendable, Equatable {
         return .object(obj)
     }
 
-    public static func fromJSON(_ value: JSONValue) -> Pursuit? {
-        guard case .object(let obj) = value, obj["reservations"] == nil,
+    public static func fromJSON(_ saved: JSONValue) -> Pursuit? {
+        guard case .object(let obj) = DeskAim.reworded(saved), obj["reservations"] == nil,
               let why = obj["why"]?.stringValue,
               let evidenceValue = obj["evidence"], let evidence = PromotionDossier.fromJSON(evidenceValue),
-              let doneLooksLike = obj["doneLooksLike"]?.stringValue,
-              case .int(let rawSessions)? = obj["maxSessions"], let maxSessions = Int(exactly: rawSessions),
-              case .int(let rawDays)? = obj["maxDays"], let maxDays = Int(exactly: rawDays),
-              let abandonCondition = obj["abandonCondition"]?.stringValue,
+              let aim = DeskAim(obj["aim"]),
               DeskJSON.optionalStringsAreValid(obj, keys: ["privateName", "lastWorkedAt"]) else { return nil }
         if let last = obj["lastWorkedAt"]?.stringValue, DeskClock.parseISO(last) == nil { return nil }
         var retiredSessionsByDay: [String: Int] = [:]
@@ -216,14 +198,15 @@ public struct Pursuit: Sendable, Equatable {
         var pursuit = Pursuit(
             why: why,
             evidence: evidence,
-            doneLooksLike: doneLooksLike,
-            maxSessions: maxSessions,
-            maxDays: maxDays,
-            abandonCondition: abandonCondition,
+            aim: aim,
             privateName: obj["privateName"]?.stringValue,
             lastWorkedAt: obj["lastWorkedAt"]?.stringValue,
             retiredSessionsByDay: retiredSessionsByDay
         )
+        pursuit.continuedIn = obj["continuedIn"]?.nonblankString
+        pursuit.finished = obj["finished"].flatMap(DeskThing.init)
+        pursuit.closedBy = obj["closedBy"]?.nonblankString
+        pursuit.closingWords = obj["closingWords"]?.nonblankString
         if let saved = obj["ending"] {
             guard let fields = saved.objectValue, let handle = fields["handle"]?.stringValue,
                   let opID = fields["opID"]?.stringValue, !handle.isEmpty, !opID.isEmpty,

@@ -18,10 +18,11 @@ package struct FileSystemProcessRunResult {
 
 package func runProcess(
     _ launchPath: String, _ args: [String], cwd: URL? = nil,
-    timeout: TimeInterval, environment: [String: String]? = nil, captureByteLimit: Int? = nil,
-    captureAsBytes: Bool = false
+    timeout: TimeInterval?, environment: [String: String]? = nil, captureByteLimit: Int? = nil,
+    captureAsBytes: Bool = false, life: TurnDeadline? = nil
 ) -> FileSystemProcessRunResult {
     let process = ManagedProcess()
+    process.life = life
     process.currentDirectoryURL = cwd
     return captureProcessOutput(process, launchPath, args, timeout: timeout,
         environment: environment, captureByteLimit: captureByteLimit, captureAsBytes: captureAsBytes)
@@ -42,7 +43,7 @@ func runProcess(
 
 private func captureProcessOutput(
     _ process: ManagedProcess, _ launchPath: String, _ args: [String],
-    timeout: TimeInterval, environment: [String: String]?, captureByteLimit: Int?, captureAsBytes: Bool
+    timeout: TimeInterval?, environment: [String: String]?, captureByteLimit: Int?, captureAsBytes: Bool
 ) -> FileSystemProcessRunResult {
     let outPipe = Pipe(), errPipe = Pipe()
     process.executableURL = URL(fileURLWithPath: launchPath)

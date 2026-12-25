@@ -15,8 +15,8 @@ struct ToolResultPageArgs: DoorArgs {
         for the rest.
         """).nullable()
     static let queryField = DoorFieldDescriptor.string("query", """
-        Return the lines holding the phrase as written, case-insensitively; only when it is nowhere, the lines holding \
-        a word, from sections containing every whitespace-separated word (query_read_as says which). A long line gives a \
+        Find the phrase ignoring case. If absent, find lines or values containing every whitespace-separated word \
+        (query_read_as says which). A long line gives a \
         window around the match. Keep query while paging: a page reads that page of the query given, and next_call carries it. \
         Empty reads all sections whole.
         """).nullable()

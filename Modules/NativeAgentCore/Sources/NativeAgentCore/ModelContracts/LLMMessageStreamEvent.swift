@@ -21,4 +21,6 @@ public enum LLMMessageStreamEvent: Sendable, Equatable {
     case replyTextSettled(Bool)
     case keepAlive
     case callInput(LLMStreamCallInput)
+    case reasoning(LLMReasoning)
+    case reasoningRefused
 }

@@ -1,21 +1,16 @@
 import Foundation
+import HashTreeCollections
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 import DeskCore
 import CryptoKit
 import GRDB
-// Blueprint: | `ContextPreparation+SourceReconciliation.swift` | source compilation, checked faults and gated generation publication |
+// Blueprint: | `ContextPreparation+SourceReconciliation.swift` | source compilation, checked faults and gated generation publication; a change that comes while the published generation is reopened waits for it |
 
 extension ContextPreparation {
-    struct PendingRegistration: Sendable {
-        let registration: ContextSourceRegistration
-        let requestID: UInt64
-    }
-
     private struct ReconciliationBatch: Sendable {
         let requestID: UInt64
-        let registrations: [ContextSourceRegistration]
         let reason: String
         let compiledProjectionIdentifiers: Set<String>
         let touchedMemoryIDs: [String: Set<String>]
@@ -24,12 +19,13 @@ extension ContextPreparation {
     private struct ReconciliationCandidate: Sendable {
         let batch: ReconciliationBatch
         let baselineGenerationID: Int64?
-        let changedSources: [ContextCompiledSource]
+        let changedSources: [ContextSourceID: ContextCompiledSource]
         let removedSourceIDs: Set<ContextSourceID>
         let successfulSources: [ContextSourceID: ContextCompiledSource]
         let compileFailures: [ContextSourceID: String]
         let checkedSourceIDs: [String: Set<ContextSourceID>]
         let projectionReadResults: [String: [ContextSourceID: String]]
+        let madeFrom: [String: String?]
     }
 
     public func sourceDidChange(_ changes: [DerivedSourceChange]) async {
@@ -50,61 +46,37 @@ extension ContextPreparation {
         let registrationChanges = semanticChanges.filter {
             !projectionNamespaces.contains($0.namespace)
         }
-        guard !registrationChanges.isEmpty || !invalidatedProjectionIDs.isEmpty else { return true }
-
-        if registrationChanges.isEmpty, !invalidatedProjectionIDs.isEmpty {
-            return await reconcile(
-                registrations: [],
-                reason: "compiled_projection_invalidation",
-                compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges
-            )
+        if registrationChanges.isEmpty {
+            guard !invalidatedProjectionIDs.isEmpty else { return true }
+            return await reconcile(reason: "compiled_projection_invalidation",
+                compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges)
         }
         guard await refreshDiscoveredSources() else {
-            if !invalidatedProjectionIDs.isEmpty {
-                _ = await reconcile(
-                    registrations: [],
-                    reason: "compiled_projection_invalidation",
-                    compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges
-                )
+            if isCurrent(lifecycleID), !invalidatedProjectionIDs.isEmpty {
+                await reconcile(reason: "compiled_projection_invalidation",
+                    compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges)
             }
             return false
         }
-        let all = await registry.allRegistrations()
-        guard isCurrent(lifecycleID) else { return false }
-        let byID = Dictionary(uniqueKeysWithValues: all.map { ($0.descriptor.id.rawValue, $0) })
-        var selected: [ContextSourceRegistration] = []
-        var requiresFullReconciliation = false
+        guard isCurrent(lifecycleID), let ids = mirrorSources?.sourceIDs else { return false }
+        var refreshMirrors = false
+        var full = false
         for change in registrationChanges {
             if change.operation == .reconcile {
-                requiresFullReconciliation = true
-                continue
+                full = true
+                break
             }
-            if mirrorNamespaces.contains(change.namespace) {
-                selected.append(contentsOf: all)
-            } else if let registration = byID[change.stableID] {
-                selected.append(registration)
+            if mirrorNamespaces.contains(change.namespace) || ids.contains(ContextSourceID(rawValue: change.stableID)) {
+                refreshMirrors = true
             } else if change.canonicalLocator == nil {
-                requiresFullReconciliation = true
+                full = true
+                break
             }
         }
-        let completed: Bool
-        if requiresFullReconciliation {
-            completed = await reconcile(
-                registrations: all,
-                reason: "direct_invalidation",
-                compiledProjectionIdentifiers: Set(
-                    compiledProjectionProviders.map(\.projectionIdentifier)
-                )
-            )
-        } else {
-            completed = await reconcile(
-                registrations: Self.unique(selected),
-                reason: "direct_invalidation",
-                compiledProjectionIdentifiers: invalidatedProjectionIDs, changes: semanticChanges
-            )
-        }
-        guard isCurrent(lifecycleID) else { return false }
-        return completed && !Task.isCancelled
+        let completed = await reconcile(refreshMirrors: full || refreshMirrors, reason: "direct_invalidation",
+            compiledProjectionIdentifiers: full ? allProjectionIDs : invalidatedProjectionIDs,
+            changes: full ? [] : semanticChanges)
+        return completed && isCurrent(lifecycleID)
     }
 
     private func activateStoredGeneration(_ stored: ContextStoredGeneration) {
@@ -117,36 +89,25 @@ extension ContextPreparation {
         activeStoredGeneration = stored
     }
 
+    private var allProjectionIDs: Set<String> { Set(compiledProjectionProviders.map(\.projectionIdentifier)) }
+
     @discardableResult
     func reconcileAll(reason: String) async -> Bool {
-        let lifecycleID = self.lifecycleID
-        guard await refreshDiscoveredSources(), !Task.isCancelled else { return false }
-        let registrations = await registry.allRegistrations()
-        guard isCurrent(lifecycleID) else { return false }
-        return await reconcile(
-            registrations: registrations,
-            reason: reason,
-            compiledProjectionIdentifiers: Set(
-                compiledProjectionProviders.map(\.projectionIdentifier)
-            )
-        )
+        guard await refreshDiscoveredSources() else { return false }
+        return await reconcile(refreshMirrors: true, reason: reason, compiledProjectionIdentifiers: allProjectionIDs)
     }
 
     @discardableResult
     private func reconcile(
-        registrations: [ContextSourceRegistration],
+        refreshMirrors: Bool = false,
         reason: String,
         compiledProjectionIdentifiers: Set<String>, changes: [DerivedSourceChange] = []
     ) async -> Bool {
+        while let opening, !reconciliationClosed, !Task.isCancelled { await opening.park() }
         guard !reconciliationClosed, mode != .off, !Task.isCancelled else { return false }
         nextReconciliationRequestID &+= 1
         let requestID = nextReconciliationRequestID
-        for registration in registrations {
-            pendingRegistrations[registration.descriptor.id] = PendingRegistration(
-                registration: registration,
-                requestID: requestID
-            )
-        }
+        if refreshMirrors { pendingMirrorRequestID = requestID }
         for provider in compiledProjectionProviders where compiledProjectionIdentifiers.contains(provider.projectionIdentifier) {
             let identifier = provider.projectionIdentifier
             let invalidations = changes.filter(provider.isInvalidated)
@@ -158,28 +119,18 @@ extension ContextPreparation {
             }
             pendingProjectionReconciliationRequestIDs[identifier] = requestID
         }
-        pendingReconciliationReason = reason
-        return await reconcilePending(requestID: requestID)
-    }
-
-    private func reconcilePending(requestID: UInt64) async -> Bool {
         while compileInProgress, !reconciliationClosed, !Task.isCancelled {
             let done = compileDone
             await done.park()
         }
         guard !reconciliationClosed, requestID == nextReconciliationRequestID, !Task.isCancelled else { return false }
-        if pendingRegistrations.isEmpty, pendingProjectionReconciliationRequestIDs.isEmpty {
+        if pendingMirrorRequestID == nil, pendingProjectionReconciliationRequestIDs.isEmpty {
             return activeStoredGeneration != nil
         }
         let batch = ReconciliationBatch(
             requestID: requestID,
-            registrations: pendingRegistrations.values
-                .map(\.registration)
-                .sorted { $0.descriptor.id < $1.descriptor.id },
-            reason: pendingReconciliationReason,
-            compiledProjectionIdentifiers: Set(
-                pendingProjectionReconciliationRequestIDs.keys
-            ),
+            reason: reason,
+            compiledProjectionIdentifiers: Set(pendingProjectionReconciliationRequestIDs.keys),
             touchedMemoryIDs: pendingMemoryIDs
         )
 
@@ -225,30 +176,33 @@ extension ContextPreparation {
                 active = nil
             }
         }
-        let previousBySource = active?.compiledSources ?? ContextCompiledSources()
-        let authoritativeSources = await registry.authoritativeSourceIDsByOwner()
+        var previousBySource = active?.compiledSources ?? ContextCompiledSources()
+        previousBySource.owed = try await store.degradedSourceIDs()
         try checkCandidateAdmission(batch.requestID, enabled: stopWhenSuperseded)
         var changedSources: [ContextSourceID: ContextCompiledSource] = [:]
         var removedSourceIDs = Set<ContextSourceID>()
-        for (owner, currentIDs) in authoritativeSources {
-            removedSourceIDs.formUnion(previousBySource.ids(owner: owner).filter { !currentIDs.contains($0) })
+        if let ids = mirrorSources?.sourceIDs {
+            removedSourceIDs.formUnion(previousBySource.ids(owner: ContextPersonaSourceNaming.owner).filter { !ids.contains($0) })
+            removedSourceIDs.formUnion(previousBySource.ids(owner: "nativeagent.markdown.skill-bodies"))
         }
         var successfulSources: [ContextSourceID: ContextCompiledSource] = [:]
-
-
         let projectionIdentifiers = active?.generation.id != activeStoredGeneration?.generation.id
-            ? Set(compiledProjectionProviders.map(\.projectionIdentifier))
-            : batch.compiledProjectionIdentifiers
+            ? allProjectionIDs : batch.compiledProjectionIdentifiers
         var checkedSourceIDs: [String: Set<ContextSourceID>] = [:]
         var projectionReadResults: [String: [ContextSourceID: String]] = [:]
+        var madeFrom: [String: String?] = [:]
         if !projectionIdentifiers.isEmpty {
             for provider in compiledProjectionProviders where
                 projectionIdentifiers.contains(provider.projectionIdentifier) {
                 try checkCandidateAdmission(batch.requestID, enabled: stopWhenSuperseded)
-                let touched = active != nil && active?.generation.id == activeStoredGeneration?.generation.id
+                let failedLast = provider.readsAllAfterFailure && sourceReadFailures[provider.projectionIdentifier] != nil
+                let touched = active != nil && active?.generation.id == activeStoredGeneration?.generation.id && !failedLast
                     ? batch.touchedMemoryIDs[provider.projectionIdentifier] : nil
                 let result = try await provider.compiledProjection(previousSources: previousBySource, touchedMemoryIDs: touched)
                 checkedSourceIDs[provider.projectionIdentifier] = result.checkedSourceIDs
+                if result.madeFrom != previousBySource.madeFrom[provider.projectionIdentifier] {
+                    madeFrom.updateValue(result.madeFrom, forKey: provider.projectionIdentifier)
+                }
                 try checkCandidateAdmission(batch.requestID, enabled: stopWhenSuperseded)
                 for source in result.verifiedSources { successfulSources[source.descriptor.id] = source }
                 var failures: [ContextSourceID: String] = [:]
@@ -270,11 +224,11 @@ extension ContextPreparation {
         return ReconciliationCandidate(
             batch: batch,
             baselineGenerationID: active?.generation.id,
-            changedSources: Array(changedSources.values),
+            changedSources: changedSources,
             removedSourceIDs: removedSourceIDs,
             successfulSources: successfulSources,
             compileFailures: compileFailures,
-            checkedSourceIDs: checkedSourceIDs, projectionReadResults: projectionReadResults
+            checkedSourceIDs: checkedSourceIDs, projectionReadResults: projectionReadResults, madeFrom: madeFrom
         )
     }
 
@@ -290,23 +244,21 @@ extension ContextPreparation {
             }
             var admittedReadFailures = sourceReadFailures
             for (id, failures) in candidate.projectionReadResults {
-                var remaining = admittedReadFailures[.projection(id)] ?? [:]
+                var remaining = admittedReadFailures[id] ?? [:]
                 if let checked = candidate.checkedSourceIDs[id] {
                     for source in checked { remaining.removeValue(forKey: source) }
                     remaining.merge(failures) { _, new in new }
                 } else {
                     remaining = failures
                 }
-                admittedReadFailures[.projection(id)] = remaining.isEmpty ? nil : remaining
+                admittedReadFailures[id] = remaining.isEmpty ? nil : remaining
             }
             let degradedSourceIDs = try await store.degradedSourceIDs()
             let sameDegradedCount = degradedSourceIDs.count == activeStoredGeneration?.degradedCount
             for (sourceID, error) in candidate.compileFailures.sorted(by: { $0.key < $1.key }) {
                 try await markSourceDegraded(sourceID, error: error)
             }
-            var changedBySource = Dictionary(candidate.changedSources.map {
-                ($0.descriptor.id, $0)
-            }, uniquingKeysWith: { first, _ in first })
+            var changedBySource = candidate.changedSources
             let recoveredSourceIDs = degradedSourceIDs
                 .intersection(candidate.successfulSources.keys)
                 .subtracting(candidate.compileFailures.keys)
@@ -341,7 +293,9 @@ extension ContextPreparation {
                         $0.descriptor.id < $1.descriptor.id
                     },
                     removedSourceIDs: candidate.removedSourceIDs
-                ), associationTopologyChanged: topologyChanged)
+                ), associationTopologyChanged: topologyChanged, madeFrom: candidate.madeFrom)
+            } else if !candidate.madeFrom.isEmpty {
+                try await store.keep(madeFrom: candidate.madeFrom)
             }
 
             let stored: ContextStoredGeneration
@@ -353,9 +307,11 @@ extension ContextPreparation {
                 let replaced = candidate.removedSourceIDs.union(changedBySource.keys)
                 let rows = try await store.publishedRows(generation: durable.id, sourceIDs: Array(changedBySource.keys))
                 let removed = retained.apply(durable, sources: rows.sources, atoms: rows.atoms, replaced: replaced)
+                retained.keep(madeFrom: candidate.madeFrom)
                 patch = GenerationPatch(replaced: replaced, removed: removed, changed: rows.atoms)
                 stored = retained
-            } else if let retained = activeStoredGeneration, sameDegradedCount, durable?.id == retained.generation.id {
+            } else if var retained = activeStoredGeneration, sameDegradedCount, durable?.id == retained.generation.id {
+                retained.keep(madeFrom: candidate.madeFrom)
                 patch = GenerationPatch(replaced: [], removed: [], changed: [])
                 stored = retained
             } else {
@@ -392,11 +348,12 @@ extension ContextPreparation {
     }
 
     func activate(_ stored: ContextStoredGeneration, requestID: UInt64,
-                  readFailures: [SourceReadOwner: [ContextSourceID: String]]? = nil, patch: GenerationPatch? = nil,
+                  readFailures: [String: [ContextSourceID: String]]? = nil, patch: GenerationPatch? = nil,
                   refreshGraph: Bool = true, checkedGraph: Result<ContextAssociationGraph, any Error>? = nil) async throws {
         var graph = checkedGraph ?? associationGraph
         if checkedGraph == nil, graph == nil || refreshGraph || patch == nil { graph = try await readAssociationGraph(in: stored) }
-        let mirrors = try await mirrorProvider.requiredDocumentMirrors()
+        if mirrorSources == nil { try await readMirrorSources() }
+        guard let mirrors = mirrorSources?.mirrors else { throw CancellationError() }
         guard !reconciliationClosed, requestID == nextReconciliationRequestID, !Task.isCancelled else { throw CancellationError() }
         let currentSnapshot = arena.currentSnapshot()
         let snapshot: ContextGenerationSnapshot
@@ -404,7 +361,7 @@ extension ContextPreparation {
            currentSnapshot.generationID == stored.generation.id,
            currentSnapshot.sourceFingerprint == stored.generation.sourceFingerprint,
            currentSnapshot.requiredDocumentMirrors == mirrors.sorted(by: { $0.personaID < $1.personaID }),
-           currentSnapshot.selectionIndex.count == stored.generation.atomCount {
+           currentSnapshot.table.count == stored.generation.atomCount {
             snapshot = currentSnapshot
         } else if let currentSnapshot, let patch,
                   currentSnapshot.generationID == stored.generation.parentID || currentSnapshot.generationID == stored.generation.id {
@@ -479,7 +436,7 @@ extension ContextPreparation {
     }
 
     private func acknowledge(_ batch: ReconciliationBatch) {
-        pendingRegistrations = pendingRegistrations.filter { $0.value.requestID > batch.requestID }
+        if let pending = pendingMirrorRequestID, pending <= batch.requestID { pendingMirrorRequestID = nil }
         pendingProjectionReconciliationRequestIDs = pendingProjectionReconciliationRequestIDs.filter { $0.value > batch.requestID }
         pendingMemoryIDs = pendingMemoryIDs.filter { pendingProjectionReconciliationRequestIDs[$0.key] != nil }
     }
@@ -489,11 +446,22 @@ extension ContextPreparation {
         nextReconciliationRequestID &+= 1
     }
 
+    private func readMirrorSources() async throws {
+        let ticket = mirrorReads.begin()
+        defer { mirrorReads.retire(ticket) }
+        let read = try await mirrorProvider.contextSources()
+        mirrorReads.publish(ticket) {
+            let previous = mirrorSources?.sourceIDs.count ?? 0
+            mirrorSources = read
+            if previous != read.sourceIDs.count { arena.healthEvents.signal() }
+        }
+    }
+
     private func refreshDiscoveredSources() async -> Bool {
         let lifecycleID = self.lifecycleID
         guard isCurrent(lifecycleID) else { return false }
         do {
-            try await mirrorProvider.refreshContextSources(in: registry)
+            try await readMirrorSources()
             return isCurrent(lifecycleID)
         } catch is CancellationError {
             return false
@@ -508,23 +476,11 @@ extension ContextPreparation {
         stored: ContextStoredGeneration,
         mirrors: [RequiredDocumentMirror]
     ) throws -> ContextGenerationSnapshot {
-        var selectionIndex: [ContextAtomID: ContextSelectionIndexEntry] = [:]
-        for atom in stored.atoms {
-            selectionIndex[atom.draft.id] = ContextSelectionIndexEntry(atom: atom.draft)
-        }
-        return try ContextGenerationSnapshot(
+        try ContextGenerationSnapshot(
             generationID: stored.generation.id,
             sourceFingerprint: stored.generation.sourceFingerprint,
             requiredDocumentMirrors: mirrors,
-            selectionIndex: selectionIndex,
-            vectorAtoms: stored.atoms
+            atoms: stored.atoms
         )
-    }
-
-    private static func unique(_ registrations: [ContextSourceRegistration]) -> [ContextSourceRegistration] {
-        var seen = Set<ContextSourceID>()
-        return registrations
-            .sorted { $0.descriptor.id < $1.descriptor.id }
-            .filter { seen.insert($0.descriptor.id).inserted }
     }
 }

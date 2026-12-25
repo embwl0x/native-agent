@@ -1,4 +1,4 @@
-// Blueprint: | `MacScreenViewGeometry.swift` | Translate between logical screen and captured pixel coordinates; a point beyond the image projects onto the screen for a drag's end |
+// Blueprint: | `MacScreenViewGeometry.swift` | Translate between logical screen and captured pixel coordinates; one projection, which a drag's end takes whether or not it is inside the image |
 
 public struct MacScreenViewGeometry: Sendable, Equatable {
     public let capture: MacImageCapture?
@@ -42,9 +42,8 @@ public struct MacScreenViewGeometry: Sendable, Equatable {
         return !noOverlap
     }
     public func screenPoint(imageX x: Double, imageY y: Double) -> MacPointerPosition? {
-        guard scaleX > 0, scaleY > 0,
-              x >= 0, x < Double(pixelWidth), y >= 0, y < Double(pixelHeight) else { return nil }
-        return MacPointerPosition(x: bounds.x + x / scaleX, y: bounds.y + y / scaleY)
+        guard x >= 0, x < Double(pixelWidth), y >= 0, y < Double(pixelHeight) else { return nil }
+        return projectedPoint(imageX: x, imageY: y)
     }
     public func projectedPoint(imageX x: Double, imageY y: Double) -> MacPointerPosition? {
         guard scaleX > 0, scaleY > 0 else { return nil }

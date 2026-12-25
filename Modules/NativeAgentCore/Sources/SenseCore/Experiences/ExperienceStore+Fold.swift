@@ -3,20 +3,16 @@ import GRDB
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Fold.swift` | One streaming fold for recorded experience, dated obligation history and current open work |
+// Blueprint: | `ExperienceStore+Fold.swift` | One streaming fold for recorded experience, what the user came to know (an Inbox card marked read, or a delivery let go as read or answered, before that had its own event reads as known), dated obligation history and current open work |
 
 extension ExperienceStore {
     static let circulationSelection = """
         experience.id IN (
             SELECT id FROM experience WHERE open
             UNION ALL
-            SELECT id FROM (SELECT id FROM experience ORDER BY updated_at DESC LIMIT 64)
+            SELECT id FROM (SELECT id FROM experience ORDER BY updated_at DESC LIMIT \(ExperienceCirculation.recent))
         )
         """
-
-    static func projectionRows(_ db: Database) throws -> [Experience] {
-        try fold(db, matching: "(experience.open OR experience.kind != 'thought') AND \(circulationSelection)")
-    }
 
     enum FoldView { case records, history, circulation }
 
@@ -103,7 +99,7 @@ extension ExperienceStore {
                 let change = try current?.replay(row)
                 if view == .history, let at = row["event_at"] as String? {
                     switch change {
-                    case .obligation(let key, let phase, let attempt, _)?: step(key, phase, at, attempt)
+                    case .obligation(let key, let phase, let attempt, _, _)?: step(key, phase, at, attempt)
                     case .letGo(let key, _)?: step(key, .letGo, at, nil)
                     case .outcome?: outcomeAt = .string(at)
                     default: break
@@ -162,7 +158,7 @@ extension ExperienceStore {
             let change: Change
             do {
                 change = try ExperienceStore.decoder.decode(Change.self, from: Data(event.utf8))
-                _ = try apply(change)
+                _ = try apply(change, at: row["event_at"])
             } catch let error as LawError { throw error } catch {
                 throw LawError.unreadable(row["id"], row["seq"], ExperienceStore.decodeFailure(error))
             }
@@ -170,9 +166,11 @@ extension ExperienceStore {
             return change
         }
 
-        mutating func apply(_ change: Change) throws -> Bool {
+        mutating func apply(_ change: Change, at: String?) throws -> Bool {
             let id = experience.id
             switch change {
+            case .mailSummary(let index, let text):
+                guard experience.happening?.addSummary(text, at: index) == true else { return false }
             case .cause(let cause):
                 guard !experience.cause.contains(cause) else { return false }
                 experience.cause.append(cause)
@@ -196,7 +194,13 @@ extension ExperienceStore {
                 experience.outcome = outcome
             case .progress(let progress):
                 experience.progress = progress
-            case .obligation(let key, let phase, let attempt, let evidence):
+            case .known(let known):
+                if var first = experience.known {
+                    guard let reach = known.reach, reach.advances(first.reach) else { return false }
+                    first.reach = reach
+                    experience.known = first
+                } else { experience.known = known }
+            case .obligation(let key, let phase, let attempt, let evidence, let to):
                 guard var obligation = experience.owes[key] else { throw LawError.unknownObligation(id, key) }
                 switch obligation.phase.step(to: phase) {
                 case .already: return false
@@ -204,6 +208,11 @@ extension ExperienceStore {
                 case .allowed: break
                 }
                 guard phase == .reserved || obligation.attempt == attempt else { throw LawError.otherAttempt(id, key) }
+                if let to {
+                    guard phase == .dispatchStarted, obligation.to == Door.conversation("").address,
+                          case .conversation(let session)? = Door(address: to), !session.isEmpty else { throw LawError.otherAttempt(id, key) }
+                    obligation.to = to
+                }
                 (obligation.phase, obligation.attempt, obligation.evidence) = (phase, attempt, evidence)
                 experience.owes[key] = obligation
             case .letGo(let key, let reason):
@@ -211,6 +220,14 @@ extension ExperienceStore {
                 guard !obligation.phase.isSettled else { return false }
                 (obligation.phase, obligation.reason) = (.letGo, reason)
                 experience.owes[key] = obligation
+            }
+            let evidence: Experience.Known.Evidence? = switch change {
+            case .progress(ForPerson.Reading.read.rawValue), .letGo(_, .read): .seen
+            case .letGo(_, .answered): .answered
+            default: nil
+            }
+            if let evidence, let at, experience.known == nil, experience.addressedTo.contains(ForPerson.person) {
+                experience.known = .init(at: at, by: evidence)
             }
             return true
         }

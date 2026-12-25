@@ -18,16 +18,7 @@ public enum MacLookHandle {
     public static let contentIdentityRoles: Set<String> = [
         "AXRow", "AXCell", "AXOutlineRow", "AXListItem",
     ]
-    public static func base36(_ value: UInt64, length: Int) -> String {
-        let digits = Array("0123456789abcdefghijklmnopqrstuvwxyz")
-        var remaining = value
-        var out: [Character] = []
-        for _ in 0..<max(1, length) {
-            out.append(digits[Int(remaining % 36)])
-            remaining /= 36
-        }
-        return String(out.reversed())
-    }
+    private static let digits = Array("0123456789abcdefghijklmnopqrstuvwxyz".utf8)
     public static func fingerprint(
         role: String,
         subrole: String?,
@@ -47,7 +38,13 @@ public enum MacLookHandle {
             + "if the container reorders; re-look before acting on it"
     }
     public static func token(fingerprint: String) -> String {
-        base36(StableHash.fnv1a64(fingerprint), length: tokenLength)
+        var value = StableHash.fnv1a64(fingerprint)
+        var bytes = [UInt8](repeating: 0, count: tokenLength)
+        for index in bytes.indices.reversed() {
+            bytes[index] = digits[Int(value % 36)]
+            value /= 36
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
     public static func rendered(token: String, ordinal: Int) -> String {
         ordinal <= 1 ? token : "\(token).\(ordinal)"
@@ -84,6 +81,7 @@ public struct MacLookAffordance: Sendable, Equatable {
     public var handleAmbiguous: Bool { handleAmbiguity != nil }
     public let placeholder: String?
     public let placeholderJSON: JSONValue?
+    let inContent: Bool
     public init(
         handle: String,
         role: String,
@@ -101,8 +99,10 @@ public struct MacLookAffordance: Sendable, Equatable {
         handleAmbiguity: String? = nil,
         placeholder: String? = nil,
         placeholderJSON: JSONValue? = nil,
-        state: String? = nil
+        state: String? = nil,
+        inContent: Bool = false
     ) {
+        self.inContent = inContent
         self.handleAmbiguity = handleAmbiguity
         self.placeholder = placeholder
         self.placeholderJSON = placeholderJSON
@@ -337,6 +337,7 @@ public struct MacLookPercept: Sendable, Equatable {
     public let readFailures: [String]
     public let windowTitleJSON: JSONValue?
     public let readouts: [MacLookReadout]
+    let raised: Int
     private let readoutLimit: Int?
     public init(
         app: MacAXAppInfo?,
@@ -355,8 +356,10 @@ public struct MacLookPercept: Sendable, Equatable {
         readFailures: [String] = [],
         windowTitleJSON: JSONValue? = nil,
         readouts: [MacLookReadout] = [],
+        raised: Int = 0,
         readoutLimit: Int? = nil
     ) {
+        self.raised = raised
         self.readouts = readouts
         self.readoutLimit = readoutLimit
         self.app = app
@@ -376,10 +379,13 @@ public struct MacLookPercept: Sendable, Equatable {
         self.windowTitleJSON = windowTitleJSON
     }
     func displayReadouts() -> (rows: [MacLookReadout], omitted: Int) {
-        let controlText = Dictionary(grouping: affordances, by: \.path)
-            .mapValues { Set($0.map { TextNormalization.trimmedLowercased($0.label) }) }
-        let siblingCaptions = Dictionary(grouping: affordances, by: { Array($0.path.dropLast()) })
-            .mapValues { Set($0.map { TextNormalization.trimmedLowercased($0.label) }) }
+        var controlText: [[Int]: Set<String>] = [:]
+        var siblingCaptions: [[Int]: Set<String>] = [:]
+        for control in affordances {
+            let words = TextNormalization.trimmedLowercased(control.label)
+            controlText[control.path, default: []].insert(words)
+            siblingCaptions[Array(control.path.dropLast()), default: []].insert(words)
+        }
         var seen = Set([windowTitle, modal?.label].compactMap { $0.map(TextNormalization.trimmedLowercased) })
         var keptPaths = Set<[Int]>()
         for readout in readouts.sorted(by: { MacPerceptionCompiler.pathIsBefore($0.path, $1.path) }) {
@@ -412,7 +418,7 @@ public struct MacLookPercept: Sendable, Equatable {
         if let modal {
             parts.append("MODAL: \(modal.displayLabel ?? modal.role)")
         }
-        let examples = affordances
+        let examples = affordances.lazy
             .filter { $0.role == "AXButton" || $0.role == "AXMenuButton" || $0.role == "AXPopUpButton" }
             .compactMap { $0.displayLabel }
             .prefix(5)
@@ -423,23 +429,19 @@ public struct MacLookPercept: Sendable, Equatable {
         return MacAccessibilityReader.truncate(line, to: MacPerceptionCompiler.glanceMaxChars)
     }
     public func lookJSON(
-        byteBudget: Int = MacPerceptionCompiler.lookByteBudget,
+        byteBudget: Int? = MacPerceptionCompiler.lookByteBudget,
         valueChars: Int = MacPerceptionCompiler.affordanceValueChars,
         envelope: ([String: JSONValue]) -> [String: JSONValue]
     ) throws -> JSONValue {
-        var rows = affordances.map { $0.toJSON(valueChars: valueChars) }
+        let controls = affordances.map { $0.toJSON(valueChars: valueChars) }
         let display = displayReadouts()
-        var readoutRows = display.rows.map { $0.toJSON(valueChars: valueChars) }
-        let ambiguousHandles = affordances.filter(\.handleAmbiguous).count + display.rows.filter(\.handleAmbiguous).count
-        var droppedForBytes = 0
-        var readoutsDropped = 0
-        func render(
-            _ rows: [JSONValue],
-            _ readoutRows: [JSONValue],
-            truncatedForBytes: Bool,
-            dropped: Int,
-            readoutsDropped: Int
-        ) throws -> JSONValue {
+        let readings = display.rows.map { $0.toJSON(valueChars: valueChars) }
+        let ambiguousHandles = affordances.count(where: \.handleAmbiguous) + display.rows.count(where: \.handleAmbiguous)
+        func render(keeping count: Int) throws -> (json: JSONValue, bytes: Int) {
+            let rowCount = min(controls.count, max(count / 2, count - readings.count))
+            let readoutCount = count - rowCount
+            let dropped = controls.count - rowCount
+            let readoutsDropped = readings.count - readoutCount
             var object: [String: JSONValue] = [
                 "grade": .string("look"),
                 "app": app?.toJSON() ?? .null,
@@ -450,9 +452,9 @@ public struct MacLookPercept: Sendable, Equatable {
                 "focus": focus?.toJSON(valueChars: valueChars) ?? .null,
                 "modal": modal?.toJSON(valueChars: valueChars) ?? .null,
                 "landmarks": .array(landmarks.map { $0.toJSON(valueChars: valueChars) }),
-                "affordances": .array(rows),
-                "affordance_count": .int(Int64(rows.count)),
-                "affordances_truncated": .bool(truncatedForBytes || affordancesOmitted > 0),
+                "affordances": .array(dropped == 0 ? controls : Array(controls.prefix(rowCount))),
+                "affordance_count": .int(Int64(rowCount)),
+                "affordances_truncated": .bool(dropped > 0 || affordancesOmitted > 0),
                 "affordances_omitted": .int(Int64(affordancesOmitted + dropped)),
                 "affordances_dropped_for_bytes": .int(Int64(dropped)),
                 "unlabeled": .object(unlabeledByRole.mapValues { .int(Int64($0)) }),
@@ -462,13 +464,12 @@ public struct MacLookPercept: Sendable, Equatable {
                 "truncation_reasons": .array(truncationReasons.map { .string($0) }),
                 "read_failures": .array(readFailures.map(JSONValue.string)),
                 "skipped_at_least": .int(Int64(skippedAtLeast)),
-                "readouts": .array(readoutRows),
-                "readout_count": .int(Int64(readoutRows.count)),
+                "readouts": .array(readoutsDropped == 0 ? readings : Array(readings.prefix(readoutCount))),
+                "readout_count": .int(Int64(readoutCount)),
                 "readouts_omitted": .int(Int64(display.omitted + readoutsDropped)),
                 "readouts_dropped_for_bytes": .int(Int64(readoutsDropped)),
                 "affordance_ranking": .string(MacPerceptionCompiler.affordanceRankingName),
             ]
-            object["byte_budget"] = .int(Int64(byteBudget))
             if ambiguousHandles > 0 {
                 object["ambiguous_handles"] = .int(Int64(ambiguousHandles))
                 object["handles_note"] = .string(
@@ -477,6 +478,8 @@ public struct MacLookPercept: Sendable, Equatable {
                     + "before acting on one."
                 )
             }
+            guard let byteBudget else { return (.object(envelope(object)), 0) }
+            object["byte_budget"] = .int(Int64(byteBudget))
             let perceptBytes = try size(.object(object))
             object = envelope(object)
             object["percept_bytes"] = .int(Int64(perceptBytes))
@@ -487,36 +490,29 @@ public struct MacLookPercept: Sendable, Equatable {
                     object["byte_budget_exceeded"] = .bool(true)
                     continue
                 }
-                if object["bytes"] == .int(Int64(bytes)) { break }
+                if object["bytes"] == .int(Int64(bytes)) { return (.object(object), bytes) }
                 object["bytes"] = .int(Int64(bytes))
             }
-            return .object(object)
         }
         func size(_ value: JSONValue) throws -> Int {
             try value.serializedData(pretty: false).count
         }
-        var json = try render(
-            rows, readoutRows, truncatedForBytes: false, dropped: 0, readoutsDropped: 0
-        )
-        while try size(json) > byteBudget, !(rows.isEmpty && readoutRows.isEmpty) {
-            if readoutRows.count > rows.count {
-                readoutRows.removeLast()
-                readoutsDropped += 1
-            } else if !rows.isEmpty {
-                rows.removeLast()
-                droppedForBytes += 1
+        var upper = controls.count + readings.count
+        let full = try render(keeping: upper)
+        guard let limit = byteBudget, full.bytes > limit, upper > 0 else { return full.json }
+        var lower = 0
+        var best: JSONValue?
+        while lower + 1 < upper {
+            let count = (lower + upper) / 2
+            let candidate = try render(keeping: count)
+            if candidate.bytes <= limit {
+                best = candidate.json
+                lower = count
             } else {
-                readoutRows.removeLast()
-                readoutsDropped += 1
+                upper = count
             }
-            json = try render(
-                rows,
-                readoutRows,
-                truncatedForBytes: droppedForBytes > 0,
-                dropped: droppedForBytes,
-                readoutsDropped: readoutsDropped
-            )
         }
-        return json
+        if let best { return best }
+        return try render(keeping: 0).json
     }
 }

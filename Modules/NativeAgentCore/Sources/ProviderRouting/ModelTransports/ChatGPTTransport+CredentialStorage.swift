@@ -1,6 +1,7 @@
 import Foundation
 import Darwin
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ChatGPTTransport+CredentialStorage.swift` | ChatGPTTransport pinned auth source, sign-in consent, checked auth storage, child mirroring and account evidence |
 
@@ -139,7 +140,7 @@ extension ChatGPTTransport {
         )
         let payload: [String: Any] = [
             "decision": decision.rawValue,
-            "decidedAt": ISO8601DateFormatter().string(from: Date()),
+            "decidedAt": NativeTimestampFormat.plainZulu(Date()),
             "source": source,
         ]
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
@@ -280,12 +281,19 @@ extension ChatGPTTransport {
             if FileManager.default.fileExists(atPath: authPath.path) {
                 return try writeCodexChildCopy(Data(contentsOf: authPath), of: authPath)
             }
-            let copy = try checkedCodexChildAuthPath(home: home)
-            if FileManager.default.fileExists(atPath: copy.path) {
-                try FileManager.default.removeItem(at: copy)
-            }
+            try removeCodexChildCopy(home: home)
             return nil
         }
+    }
+
+    static func removeCodexChildCopy(of authPath: URL) throws {
+        guard let home = codexChildHome(mirroring: authPath) else { return }
+        try CredentialFileLock.withLock(authPath) { try removeCodexChildCopy(home: home) }
+    }
+
+    private static func removeCodexChildCopy(home: URL) throws {
+        let copy = try checkedCodexChildAuthPath(home: home)
+        if FileManager.default.fileExists(atPath: copy.path) { try FileManager.default.removeItem(at: copy) }
     }
 
     static func persistedExpiresAt(blob: [String: Any], tokens: [String: Any]) -> Int? {

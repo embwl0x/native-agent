@@ -38,7 +38,7 @@ enum EngineFaceProjection {
 
     static func owns(_ demand: FaceDemand) -> Bool {
         switch demand {
-        case .deskPalette, .agentScreen, .sessionSearch: return true
+        case .agentScreen, .sessionSearch: return true
         case .key(let key):
             switch key {
             case .layout, .knowledgeGraph, .mood, .run, .contacts, .helpers, .contactThread, .helperRuns,
@@ -58,10 +58,6 @@ enum EngineFaceProjection {
         }
         if case .agentScreen(let room, let scope) = demand {
             await agentScreen(room, scope: scope, engine: engine)
-            return
-        }
-        if case .deskPalette(let view, let query) = demand {
-            await EngineFaceWorkProjection.deskPalette(view, query: query, engine: engine)
             return
         }
         guard case .key(let key) = demand else { return }
@@ -236,8 +232,7 @@ enum EngineFaceProjection {
     }
 
     @concurrent static func document(_ request: DocumentRequest, engine: NativeAgentEngine,
-                                     surface: String? = nil, readUsing: PartFaces.DemandRead? = nil,
-                                     stampRevision: Bool = false) async throws -> FaceActReply {
+                                     surface: String? = nil, readUsing: PartFaces.DemandRead? = nil) async throws -> FaceActReply {
         if surface == nil, request.pageRead == nil, request.presentation == nil, request.textOnly == nil,
            request.expectedCall == nil, request.release == nil,
            case .pageItem(page: "knowledge", item: let item) = request.subject {
@@ -251,12 +246,12 @@ enum EngineFaceProjection {
                 guard case .pageItem(let page, let item) = request.subject, read.id == request.id, read.key == item else {
                     throw FaceActRouter.failure("invalid_page_read", "The page read must name its own item and request identity.")
                 }
-                let pages = surface == "ios" && page == "memories" ? engine.phoneMemoryPages : engine.pages
+                let pages = try engine.pageOwner(page, surface: surface)
                 if request.release == true {
                     await pages.releaseItem(page: page, item: read.scope, request: read.id)
                     return .result(.null)
                 }
-                let face = try await pages.presentation(page: page, item: item, request: read, readUsing: readUsing, stampRevision: stampRevision)
+                let face = try await pages.presentation(page: page, item: item, request: read, readUsing: readUsing)
                 try Task.checkCancellation()
                 return .pageRead(face)
             }
@@ -267,12 +262,13 @@ enum EngineFaceProjection {
                     switch target {
                     case .memory(let id): subject = .memory(id: id, rejected: false)
                     case .rejected(let id): subject = .memory(id: id, rejected: true)
+                    case .proposal(let id): subject = .proposal(id)
                     case .graph, .upkeep:
                         throw FaceActRouter.failure("not_a_document", "This memory destination is an interactive page, not a document.")
                     }
                     text = try await engine.readDocument(subject: subject, surface: surface, readUsing: readUsing)
                 } else {
-                    let pages = surface == "ios" && page == "memories" ? engine.phoneMemoryPages : engine.pages
+                    let pages = try engine.pageOwner(page, surface: surface)
                     text = try await pages.body(page: page, item: item, expecting: request.expectedCall, readUsing: readUsing)
                 }
                 title = item
@@ -296,13 +292,16 @@ enum EngineFaceProjection {
                 let entry = try await engine.cognitionView.dreamEntry(date: date)
                 guard let content = entry.content else { throw FaceActRouter.failure("dream_content_unavailable", "The dream entry contains no text.") }
                 text = content; title = date
+            case .archivedMessage(let passage):
+                guard surface != "ios" else { throw FaceActRouter.failure("other_door", "I can open the archive on the Mac.") }
+                text = try ChatHistoryIndex.shared(dataRoot: engine.dataRoot).archivedPassage(passage)
+                title = "Archived message"
             case .message(let session, let id):
                 let message: ChatMessage
                 if session.hasPrefix("contact:") {
                     message = try await engine.contactThreadMessage(String(session.dropFirst(8)), id: id)
                 } else {
-                    let messages = try await engine.transcripts.loadMessages(sessionId: session, cached: false)
-                    guard let found = messages.first(where: { $0.id == id }) else {
+                    guard let found = try await engine.transcripts.savedMessage(id, in: session) else {
                         throw FaceActRouter.failure("message_not_found", "That message is absent from the checked transcript.")
                     }
                     message = found
@@ -354,7 +353,7 @@ enum EngineFaceProjection {
                     throw FaceActRouter.failure("helper_entry_invalid", "Choose a saved helper result.")
                 }
                 let entry = try ShelfStore(dataRoot: engine.dataRoot).entry(id)
-                text = entry.actualReply
+                text = entry.told
                 title = entry.headline
                 reply = .object(["entry_id": .string(entry.id.uuidString), "bot_id": .string(entry.botId.uuidString),
                     "session_id": entry.sessionID.map(PartFace.Value.string) ?? .null])
@@ -368,11 +367,11 @@ enum EngineFaceProjection {
             }
             if request.textOnly == true { return .result(.string(NativeAppSecretRedactor.redactText(text))) }
             return .result(reply ?? .string(NativeAppSecretRedactor.redactText(text)))
-        } catch {
-            let failure = WireFailure(code: "document_unavailable", message: "The document could not be read.",
-                cause: NativeAppSecretRedactor.redactText(error.localizedDescription), effects: .none)
-            if error is CancellationError { throw CancellationError() }
-            throw failure
+        } catch is CancellationError { throw CancellationError() }
+        catch {
+            let said = NativeAppSecretRedactor.redactText(error.localizedDescription)
+            if let coded = PartCallError(coded: error) { throw FaceActRouter.failure(coded.code, said) }
+            throw WireFailure(code: "document_unavailable", message: "The document could not be read.", cause: said, effects: .none)
         }
     }
 

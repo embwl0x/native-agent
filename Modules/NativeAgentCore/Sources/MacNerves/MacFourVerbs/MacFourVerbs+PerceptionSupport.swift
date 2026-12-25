@@ -12,7 +12,7 @@ extension MacFourVerbs {
             .map(\.path)
         func insideContainer(_ path: [Int]) -> Bool {
             containers.contains { container in
-                container.count < path.count && Array(path.prefix(container.count)) == container
+                container.count < path.count && path.starts(with: container)
             }
         }
         var rows: [MacLookAffordance] = []
@@ -30,38 +30,34 @@ extension MacFourVerbs {
         _ candidate: MacFourVerbsSupplementalTarget, among targets: [ActTarget]
     ) -> Int? {
         let display = candidate.label?.display.map(normalize)
-        let matches = targets.indices.filter { index in
-            let existing = targets[index]
-            let existingLabel = existing.label.map(normalize)
-            let sameLabel = display != nil && display == existingLabel
-            let incompatibleLabel = display != nil && existingLabel != nil && !sameLabel
-            if let path = candidate.sourceAXPath, let existingPath = existing.sourceAXPath,
-               path != existingPath {
-                let itemKinds: Set<String> = ["row", "cell", "item"]
-                let displayKinds = itemKinds.union(["text"])
-                let shorter = path.count < existingPath.count ? path : existingPath
-                let longer = path.count < existingPath.count ? existingPath : path
-                return sameLabel && display?.isEmpty == false
-                    && candidate.enabled == existing.enabled
+        func matches(_ existing: ActTarget) -> Bool {
+            func sameLabel() -> Bool { display != nil && display == existing.label.map(normalize) }
+            if let path = candidate.sourceAXPath, let other = existing.sourceAXPath, path != other {
+                let shorter = path.count < other.count ? path : other
+                let longer = path.count < other.count ? other : path
+                return display?.isEmpty == false && candidate.enabled == existing.enabled
                     && !candidate.physicalOnly && !existing.physicalOnly
+                    && !shorter.isEmpty && longer.count - shorter.count <= 2 && longer.starts(with: shorter)
                     && displayKinds.contains(candidate.kind) && displayKinds.contains(existing.kind)
                     && (itemKinds.contains(candidate.kind) || itemKinds.contains(existing.kind))
-                    && !shorter.isEmpty && longer.count - shorter.count <= 2
-                    && longer.starts(with: shorter)
-                    && framesOverlap(candidate.frame, existing.frame)
+                    && framesOverlap(candidate.frame, existing.frame) && sameLabel()
             }
             guard candidate.kind == existing.kind else { return false }
-            if let path = candidate.sourceAXPath, let existingPath = existing.sourceAXPath {
-                guard path == existingPath, !incompatibleLabel else { return false }
-                return existing.frame.map { framesOverlap(candidate.frame, $0) } ?? sameLabel
-            }
-            if candidate.physicalOnly || existing.physicalOnly { return sameLabel }
-            guard !incompatibleLabel else { return false }
-            if let frame = existing.frame { return framesOverlap(candidate.frame, frame) }
-            return sameLabel
+            if candidate.sourceAXPath == nil || existing.sourceAXPath == nil,
+               candidate.physicalOnly || existing.physicalOnly { return sameLabel() }
+            guard let frame = existing.frame else { return sameLabel() }
+            return framesOverlap(candidate.frame, frame) && (display == nil || existing.label == nil || sameLabel())
         }
-        return matches.count == 1 ? matches[0] : nil
+        var match: Int?
+        for index in targets.indices where matches(targets[index]) {
+            guard match == nil else { return nil }
+            match = index
+        }
+        return match
     }
+
+    private static let itemKinds: Set<String> = ["row", "cell", "item"]
+    private static let displayKinds = itemKinds.union(["text"])
 
     static func framesOverlap(_ lhs: MacAXFrame, _ rhs: MacAXFrame?) -> Bool {
         guard let rhs, lhs.w > 0, lhs.h > 0, rhs.w > 0, rhs.h > 0 else { return false }

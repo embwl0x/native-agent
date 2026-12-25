@@ -18,7 +18,8 @@
 #                  permit a feed version that differs from the repo VERSION file.
 #                  For synthetic-version test runs ONLY; refused with --publish.
 #   --previous-dmg FILE
-#                  Local previous release DMG for Sparkle delta generation.
+#                  Local DMG of the previous release. Its installs update with a
+#                  Sparkle patch published beside the whole DMG.
 #                  Also accepts NATIVEAGENT_SPARKLE_PREVIOUS_DMG. No fetching.
 #
 # Required environment:
@@ -60,7 +61,7 @@ ALLOW_VERSION_DRIFT=false
 PREVIOUS_DMG="${NATIVEAGENT_SPARKLE_PREVIOUS_DMG:-}"
 
 usage() {
-  sed -n '2,39p' "${BASH_SOURCE[0]}" >&2
+  sed -n '2,40p' "${BASH_SOURCE[0]}" >&2
 }
 
 while [[ $# -gt 0 ]]; do
@@ -98,9 +99,6 @@ fi
 [[ -n "$DMG_PATH" ]] || fail "--dmg is required."
 [[ -f "$DMG_PATH" ]] || fail "DMG not found: $DMG_PATH"
 DMG_PATH="$(cd "$(dirname "$DMG_PATH")" && pwd)/$(basename "$DMG_PATH")"
-if [[ "${NATIVEAGENT_EMBEDDING_DISTRIBUTION:-bundled}" == bundled ]]; then
-  PREVIOUS_DMG=""
-fi
 if [[ -n "$PREVIOUS_DMG" ]]; then
   [[ -f "$PREVIOUS_DMG" && "$PREVIOUS_DMG" == *.dmg ]] || fail "previous DMG is missing: $PREVIOUS_DMG"
   PREVIOUS_DMG="$(cd "$(dirname "$PREVIOUS_DMG")" && pwd)/$(basename "$PREVIOUS_DMG")"
@@ -179,24 +177,18 @@ MOUNT_BASE="$(mktemp -d "${TMPDIR:-/tmp}/nativeagent-appcast.XXXXXX")"
 MOUNT_POINT="$MOUNT_BASE/mnt"
 # A rejected feed must never survive on disk where a human could upload it by
 # hand — Sparkle happily writes an unsigned appcast.xml before we reject it.
-APPCAST_ACCEPTED=false
+OUTPUT_STAGED=false
+discard_inputs() {
+  rm -f "$OUT_DIR/$DMG_BASENAME"
+  [[ -z "$PREVIOUS_DMG" ]] || rm -f "$OUT_DIR/$(basename "$PREVIOUS_DMG")"
+  rm -rf "$OUT_DIR/old_updates"
+}
 cleanup() {
   hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
   rm -rf "$MOUNT_BASE"
-  if [[ "${OUTPUT_STAGED:-false}" == true ]]; then
-    [[ -z "$PREVIOUS_DMG" ]] || rm -f "$OUT_DIR/$(basename "$PREVIOUS_DMG")"
-    rm -rf "$OUT_DIR/old_updates"
-  fi
-  if [[ "$APPCAST_ACCEPTED" != "true" ]]; then
-    if [[ -n "${APPCAST_XML:-}" && -f "$APPCAST_XML" ]]; then
-      rm -f "$APPCAST_XML"
-      echo "    (discarded the rejected $APPCAST_XML)" >&2
-    fi
-    # Rejection must also remove the staged DMG so the feed directory cannot ship it.
-    if [[ -n "${OUT_DIR:-}" && -n "${DMG_BASENAME:-}" && -f "$OUT_DIR/$DMG_BASENAME" ]]; then
-      rm -f "$OUT_DIR/$DMG_BASENAME"
-      echo "    (discarded the staged $OUT_DIR/$DMG_BASENAME)" >&2
-    fi
+  if [[ "$OUTPUT_STAGED" == true ]]; then
+    rm -f "$OUT_DIR/appcast.xml" "$OUT_DIR/appcast.manifest.txt"
+    discard_inputs
   fi
 }
 trap cleanup EXIT
@@ -290,14 +282,27 @@ SIGN_UPDATE="$(sparkle_tool_path_or_die sign_update "$ROOT")"
 OUT_PARENT="$(dirname "$OUT_DIR")"
 [[ -d "$OUT_PARENT" ]] || fail "--out parent directory does not exist: $OUT_PARENT"
 OUT_DIR_ABS="$(cd "$OUT_PARENT" && pwd)/$(basename "$OUT_DIR")"
-case "$PREVIOUS_DMG" in "$OUT_DIR_ABS/"*) fail "previous DMG must be outside the scratch output directory" ;; esac
 case "$OUT_DIR_ABS" in
   "$ROOT"|"$ROOT/"|"$ROOT/dist"|/|"$HOME") fail "refusing to wipe $OUT_DIR_ABS as the appcast output dir." ;;
 esac
+[[ ! -L "$OUT_DIR_ABS" ]] || fail "--out must not be a symbolic link"
 if [[ -e "$OUT_DIR_ABS" ]]; then
   [[ -d "$OUT_DIR_ABS" ]] || fail "--out exists and is not a directory: $OUT_DIR_ABS"
-  # Only reuse a directory this script created (or an empty one).
-  if [[ -n "$(ls -A "$OUT_DIR_ABS" 2>/dev/null)" && ! -f "$OUT_DIR_ABS/.nativeagent-appcast-dir" ]]; then
+  for input in "$DMG_PATH" "$PREVIOUS_DMG" "$NOTES_FILE" "$PRIV_KEY"; do
+    [[ -n "$input" ]] || continue
+    resolved="$(realpath "$input")" || fail "could not resolve an appcast input"
+    lexical="$(cd "$(dirname "$input")" && pwd)" || fail "could not resolve an appcast input directory"
+    case "$lexical/" in "$OUT_DIR_ABS/"*) fail "appcast inputs must be outside the scratch output directory" ;; esac
+    for path in "$input" "$resolved"; do
+      parent="$(cd "$(dirname "$path")" && pwd -P)" || fail "could not resolve an appcast input directory"
+      while [[ "$parent" != / ]]; do
+        [[ ! "$parent" -ef "$OUT_DIR_ABS" ]] || fail "appcast inputs must be outside the scratch output directory"
+        parent="$(dirname "$parent")"
+      done
+    done
+  done
+  contents="$(ls -A "$OUT_DIR_ABS")" || fail "cannot inspect --out directory: $OUT_DIR_ABS"
+  if [[ -n "$contents" && ! -f "$OUT_DIR_ABS/.nativeagent-appcast-dir" ]]; then
     fail "--out directory is not empty and was not created by this script: $OUT_DIR_ABS"
   fi
 fi
@@ -315,19 +320,22 @@ fi
 
 APPCAST_XML="$OUT_DIR/appcast.xml"
 GEN_LOG="$OUT_DIR/.generate_appcast.log"
-MAXIMUM_DELTAS=1
-[[ "${NATIVEAGENT_EMBEDDING_DISTRIBUTION:-bundled}" != bundled ]] || MAXIMUM_DELTAS=0
 GEN_ARGS=(
   --ed-key-file "$PRIV_KEY"
   --download-url-prefix "$DOWNLOAD_PREFIX"
   --versions "$VERSION"
   --maximum-versions 1
-  --maximum-deltas "$MAXIMUM_DELTAS"
+  --maximum-deltas 1
   -o "$APPCAST_XML"
 )
 if [[ -n "$RELEASE_PAGE_URL" ]]; then
   GEN_ARGS+=( --link "$RELEASE_PAGE_URL" )
 fi
+
+# Sparkle marks a patch it left out in its cache and skips that patch without a word on
+# the next run, so an old mark goes first and one found afterwards is this run's own.
+DELTA_MARKS="$HOME/Library/Caches/Sparkle_generate_appcast/NativeAgent$VERSION-"
+rm -f "$DELTA_MARKS"*.delta*
 
 echo "==> Generating appcast for $DMG_BASENAME (v$VERSION)"
 set +e
@@ -396,12 +404,23 @@ fi
 "$SIGN_UPDATE" --verify --ed-key-file "$PRIV_KEY" "$DMG_PATH" "$ED_SIGNATURE" >/dev/null \
   || fail "the sparkle:edSignature in the generated feed does NOT verify against $DMG_BASENAME."
 
-# Sparkle's own BinaryDelta implementation chooses whether a patch saves space.
-# Keep full-DMG fallback when the baseline is incompatible or a delta is larger.
 sparkle_validate_deltas "$APPCAST_XML" "$DOWNLOAD_PREFIX" "$PRIV_KEY" "$SIGN_UPDATE" \
   || fail 'Sparkle delta validation failed'
 DELTA_COUNT="$SPARKLE_DELTA_COUNT"
-echo "==> Verified $DELTA_COUNT Sparkle delta(s); full DMG remains available."
+echo "==> Verified $DELTA_COUNT Sparkle patch(es) beside the whole DMG."
+if [[ "$DELTA_COUNT" == 0 ]]; then
+  if [[ -n "$PREVIOUS_DMG" ]]; then
+    # generate_appcast exits 0 when a patch could not be built or signed; it only prints why.
+    PATCH_FAILURE="$(grep -E '^Could not create delta update|^Could not unarchive|^Skipped |could not be signed|\.delta ' "$GEN_LOG" || true)"
+    [[ -z "$PATCH_FAILURE" ]] || fail "Sparkle could not make the patch from $(basename "$PREVIOUS_DMG"):
+$PATCH_FAILURE"
+    compgen -G "$DELTA_MARKS*.delta*" >/dev/null \
+      || fail "Sparkle tried no patch from $(basename "$PREVIOUS_DMG"). It must hold an older NativeAgent with the update key; Sparkle's output is above."
+    echo "    NOTE: the patch from $(basename "$PREVIOUS_DMG") was no smaller than the whole DMG, so Sparkle left it out." >&2
+  else
+    echo "    NOTE: no previous DMG was given, so every install downloads the whole DMG." >&2
+  fi
+fi
 
 # Insert notes after artifact guards, then recheck XML, item count and the unchanged enclosure.
 # EdDSA covers the DMG bytes, so notes do not alter its signature.
@@ -503,17 +522,7 @@ if [[ -n "$NOTES_FILE" ]]; then
   echo "    notes:     embedded as <description> ($(wc -c <"$NOTES_FILE" | tr -d ' ') bytes, $NOTES_MODE)"
 fi
 
-# Every guard passed — the feed may now survive on disk. (Set AFTER the notes
-# step so a failed embed discards the feed like any other rejection.)
-APPCAST_ACCEPTED=true
-
-# The staged DMG was only ever input to generate_appcast. Drop it so the output
-# directory contains exactly what gets published and a blind `rsync $OUT_DIR`
-# cannot push a 60+ MB disk image onto the feed host.
-rm -f "$OUT_DIR/$DMG_BASENAME"
-rm -rf "$OUT_DIR/old_updates"
-
-# Record the artifact digest alongside the feed so publishing can be audited.
+discard_inputs
 DMG_SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
 cat > "$OUT_DIR/appcast.manifest.txt" <<MANIFEST
 version=$VERSION
@@ -528,6 +537,7 @@ short_version=$BUNDLE_SHORT_VERSION
 internal_build=$BUNDLE_IS_INTERNAL
 delta_count=$DELTA_COUNT
 MANIFEST
+OUTPUT_STAGED=false
 
 echo ""
 echo "==> Appcast generated and verified:"

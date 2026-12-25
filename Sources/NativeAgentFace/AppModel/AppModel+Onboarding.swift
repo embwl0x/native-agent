@@ -36,6 +36,10 @@ extension AppModel {
         try await performOnboarding(.reset(confirmed: confirm))
     }
 
+    func bringAgent(copy: String) async throws { _ = try await performOnboarding(.bring(copy: copy)) }
+
+    func leaveCopy() async throws { _ = try await performOnboarding(.leaveCopy) }
+
     private func performOnboarding(_ act: OnboardingAct) async throws -> PartFace.Value {
         let value = try await protectedFormAct(.onboarding(act)).checkedValue()
         let fields = try value.requiredObject()

@@ -108,8 +108,15 @@ public final class MacAXEffectCollector: Sendable {
         }
     }
 
-    func count() -> Int { state.withLock { $0.total } }
-    func kinds() -> [String] { state.withLock { $0.seenKinds.sorted() } }
+    func saw(_ kind: String) -> Bool { state.withLock { $0.seenKinds.contains(kind) } }
+
+    func effectWait(startedAt: Date) -> MacActClosedLoop.EffectWait {
+        state.withLock { state in
+            MacActClosedLoop.EffectWait(observed: state.total > 0,
+                firstNotificationMs: state.firstNotification.map { max(0, Int($0.at.timeIntervalSince(startedAt) * 1000)) },
+                notifications: state.seenKinds.sorted(), notificationCount: state.total)
+        }
+    }
 
     public func first() -> MacAXEffectNotification? {
         state.withLock { $0.firstNotification }

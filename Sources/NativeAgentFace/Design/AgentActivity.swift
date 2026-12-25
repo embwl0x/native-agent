@@ -1,11 +1,12 @@
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `AgentActivity.swift` | `AgentActivity`: the one reading of what the agent is doing, from the turn's face, the Desk's waiting flag and the turn clock, that the mark, the turn line, the Presence card and the glow each express; it turns still at one scheduled instant, the same everywhere |
+// Blueprint: | `AgentActivity.swift` | `AgentActivity`: the one reading of what the agent is doing, from the turn's face, the user's own draft, the Desk's waiting flag and the turn clock, that the mark, the turn line, the Presence card and the glow each express; it turns still at one scheduled instant, the same everywhere |
 
 struct AgentActivity: Equatable, Sendable {
     enum Kind: Hashable, Sendable {
         case rest
+        case hearing
         case thinking
         case writing
         case acting
@@ -27,7 +28,7 @@ struct AgentActivity: Equatable, Sendable {
 
     static func turn(_ turn: TurnFace?) -> AgentActivity? {
         guard let turn, let kind = read(turn) else { return nil }
-        guard kind != .stopping, kind != .needsYou, turn.isRunning,
+        guard kind != .stopping, kind != .needsYou, kind != .rest, turn.isRunning,
               let clock = turn.card?.clock, !clock.isTerminal else { return AgentActivity(kind) }
         let since = clock.lastMovementAt
         if kind == .still { return AgentActivity(.still, stillSince: since, stallsAt: since) }
@@ -84,6 +85,10 @@ struct AgentActivity: Equatable, Sendable {
 extension AppModel {
     func agentActivity(for session: String) -> AgentActivity {
         turnPart("agentActivity", for: session, AgentActivity.turn)
-            ?? AgentActivity(waitingOnPerson == true ? .needsYou : .rest)
+            ?? AgentActivity(composerDraft(for: session).isHeard ? .hearing : waitingOnPerson == true ? .needsYou : .rest)
+    }
+
+    func waitsOnPerson(in session: String) -> Bool {
+        turnPart("agentActivity", for: session, AgentActivity.turn).map { $0.kind == .needsYou } ?? (waitingOnPerson == true)
     }
 }

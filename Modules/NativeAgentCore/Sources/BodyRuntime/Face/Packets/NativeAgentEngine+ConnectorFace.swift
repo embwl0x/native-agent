@@ -6,49 +6,40 @@ import DeskCore
 import SenseCore
 import MindCore
 import MacNerves
-// Blueprint: | `NativeAgentEngine+ConnectorFace.swift` | Assemble the Connectors page and route its verbs |
+// Blueprint: | `NativeAgentEngine+ConnectorFace.swift` | The Connectors page's parts, each owner's own read in its fixed place, and its verbs |
 
 extension NativeAgentEngine {
-    @MainActor func connectorsFaceRead() -> PartFaces.Read {
-        let accounts = connectors.faceReader(pages: pages)
+    @MainActor func watchConnectors() async {
+        connectors.facePages = pages
         contactThreads.start()
         watchPhoneFace()
-        return { [self] in try await connectorsFace(accounts: accounts) }
+        let section = ConnectorReadiness.connectionsSection, title = ConnectorReadiness.connectionsTitle
+        let book: @Sendable () async -> Void = { [self] in _ = try? await agentsRefresh() }
+        let accounts: @Sendable () async -> Void = { [connectors] in _ = await connectors.refresh() }
+        await watch(page: "connectors", title: "Connectors", parts: [
+            .init("telegram", "Telegram", in: section, title, paths: telegramFacePaths) { [self] in try await telegramFace() },
+            .init("iphone", "iPhone", in: section, title, paths: phoneFacePaths,
+                  notifications: [ConnectorFaceChange.PhoneDidChange.name, PhoneSenseHistory.Changed.name]) { [self] in
+                [.init(id: section, title: title, style: .list, rows: [await phoneFaceRow()])]
+            },
+            .init("accounts", "Accounts", in: section, title, renew: accounts) { [connectors] in try await connectors.accountsFace() },
+            .init("agents", "Agents", in: section, title, paths: agentFacePaths, notifications: Self.agentFaceNotifications, renew: book) { [self] in
+                try await agentFace()
+            },
+            .init("secrets", "Kept secrets", in: "secrets", "Kept secrets", renew: accounts) { [connectors] in try await connectors.secretsFace() },
+            .init("folders", "Shared folders", in: "folders", "Folders I may open", renew: { [connectors] in _ = try? await connectors.refreshWorkspaces() }) {
+                [connectors] in try await connectors.foldersFace()
+            },
+        ])
+        await pages.register(page: "connectors", body: connectorsFaceBody())
     }
-
-    @concurrent private func connectorsFace(accounts: PartFaces.Read) async throws -> (face: PartFace, epoch: UInt64) {
-        async let accountRead = accounts()
-        async let telegramRead = telegramFace()
-        async let phoneRead = phoneFaceRow()
-        async let agentRead = agentFace()
-        let (base, telegram, phone, agents) = try await (accountRead, telegramRead, phoneRead, agentRead)
-        let list = base.face.sections.filter { $0.id == ConnectorReadiness.connectionsSection }.map { section -> PartFace.Section in
-            var connections = section
-            connections.rows = section.rows.map { row in
-                guard row.id == "telegram" else { return row }
-                var account = row
-                account.rows = telegram.settings
-                return account
-            }
-            if !connections.rows.contains(where: { $0.id == "telegram" }) {
-                connections.rows.append(.init(id: "telegram.settings", title: "Telegram", symbol: "paperplane", rows: telegram.settings))
-            }
-            connections.rows += [phone] + agents.rows
-            return connections
-        }
-        let others = base.face.sections.filter { $0.id != ConnectorReadiness.connectionsSection }
-        return (.init(title: base.face.title, line: base.face.line, sections: list + agents.sections + others + telegram.records), base.epoch)
-    }
-
-    var connectorsFacePaths: [URL] { telegramFacePaths + phoneFacePaths + agentFacePaths }
-    static let connectorsFaceNotifications = [ConnectorFaceChange.PhoneDidChange.name, PhoneSenseHistory.Changed.name] + agentFaceNotifications
 
     @MainActor func connectorsFaceBody() -> PartFaces.Body {
         { [weak self] item in
             guard let self else { throw PartCallError(code: "connectors_closed", message: "Connectors closed. Open it again.") }
             if item == "iphone.senses-guide" { return PhoneSensesGuide.steps }
-            if item.hasPrefix("agent-thread:") { return try await agentThreadDocument(String(item.dropFirst("agent-thread:".count))) }
-            guard let snapshot = await pages.snapshots["connectors"] else {
+            if let words = try await agentConnectionText(item) { return words }
+            guard let snapshot = await pages.standing(page: "connectors") else {
                 throw PartCallError(code: "connectors_unread", message: "Connectors has not been read yet. Read Connectors again.")
             }
             guard let face = snapshot.drawnFace else {
@@ -79,10 +70,7 @@ extension NativeAgentEngine {
             effect = prepared
         } catch { return Self.prepareRefusal(error, verb: verb) }
         do {
-            let words = try await effect()
-            var reply: [String: JSONValue] = ["status": .string("ok")]
-            if let words { reply["detail"] = .string(words) }
-            return .object(reply)
+            return try HostWords(await effect()).answer(status: "ok")
         } catch { return Self.connectionsFailure(error, verb: verb) }
     }
 
@@ -108,10 +96,9 @@ extension NativeAgentEngine {
         case "connector_share_folder": return try connectors.shareFolder(renderer: turn[FacePresentationPart.self])
         case "telegram_refresh": return { [self] in try await telegramRefresh() }
         case "telegram_token": return { [self] in try await telegramToken(turn: connectorSetupTurn(turn)) }
-        case "telegram_allowlist": return try telegramAllowlist(list: text("list"), value: text("value"))
+        case "telegram_allowlist": return try telegramAllowlist(list: text("list"), value: text("value"), change: text("change"))
         case "telegram_allow_chat": return try await telegramAllowChat(text("chat"))
         case "telegram_check_sender": return { [self] in try await telegramCheckSender() }
-        case "telegram_choose": return try telegramChoose(setting: text("setting"), value: text("value"))
         case "telegram_voice_setup": return { [self] in try await telegramVoiceSetup() }
         case "pairing_check_delivery": return try pairingCheckDelivery()
         case "pairing_pair": return try pairingPair(text("id"))
@@ -122,7 +109,7 @@ extension NativeAgentEngine {
         case "agent_ask_in_chat": return try agentAskInChat(agent: text("agent"), ask: text("ask"))
         case "agent_grok_paste": return try grokPaste(peer: text("agent"), turn: turn)
         case "agent_grok_bot": return try grokBot(peer: text("agent"), name: text("value"))
-        case "capability_check_trust": return try CapabilitiesFace.checkTrust(self, id: text("id"))
+        case "capability_check_trust": return CapabilitiesFace.checkTrust(self, id: text("id"))
         case "connector_dry_run": return try CapabilitiesFace.connectorDryRun(self, id: text("id"))
         case "native_dry_run", "native_run": return try CapabilitiesFace.nativeAction(self, id: text("id"), dryRun: verb == "native_dry_run")
         case "browser_preview": return { [self] in try await CapabilitiesFace.previewBrowser(self) }

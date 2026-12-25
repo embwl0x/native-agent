@@ -18,11 +18,20 @@ extension MacControl {
 
         var error: String?
         var target: MacAXActTarget
-        var postState: MacAXActTarget?
         var actedHandle: String
         var extra: [String: JSONValue] = [:]
         var expectedText: String? = nil
         var textBeforeWrite: String? = nil
+
+        var isUnsettled: Bool {
+            extra["effects_may_have_occurred"] == .bool(true) || extra["ax_outcomes"]?.arrayValue?.last?.objectValue?["ax_outcome"] == .string(MacAXActOutcome.Status.unanswered.rawValue)
+        }
+        var erredAfterSending: Bool { !ok && MacControl.accessibilityErredAfterSending(extra) }
+    }
+
+    static func accessibilityErredAfterSending(_ receipt: [String: JSONValue]) -> Bool {
+        guard let last = receipt["ax_outcomes"]?.arrayValue?.last?.objectValue else { return false }
+        return last["ax_emission_attempted"] == .bool(true) && !MacAXActOutcome.wasSent(.object(last))
     }
 
     struct MacActRequest {
@@ -34,7 +43,6 @@ extension MacControl {
         let direction: MacActScrollDirection
         let scrollAmount: Int
         let waitMs: Int
-        let background: Bool
         let after: String?
         let restoreText: Bool
         let answerHandle: String?
@@ -55,10 +63,8 @@ extension MacControl {
         let direction: MacActScrollDirection
         let scrollAmount: Int
         let waitMs: Int
-        let background: Bool
         let after: String?
         let restoreText: Bool
-        let frontBefore: MacAXAppInfo?
         let entry: MacLookFrameEntry
         let frame: MacLookFrame
         let framePid: Int32
@@ -67,7 +73,8 @@ extension MacControl {
         let identityScoped: MacAXRead
         let live: MacLookAffordance
         let target: MacAXActTarget
-        let placement: MacSavePanelPlacement?
+        let panel: MacFilePanel?
+        let folder: URL?
         let entrySecret: Bool
         let effectAffordanceCap: Int
         let effectBefore: MacLookFrame
@@ -75,23 +82,25 @@ extension MacControl {
         var listed: [MacAXNativeElementIdentity]?
         let collector = MacAXEffectCollector()
         var observation: (any MacAXEffectObservation)?
-        var observerInstalled = false
         var read: MacAXRead?
         var postEffect: (percept: MacLookPercept, diff: MacActClosedLoop.EffectDiff, caps: MacLookCompileCaps)?
         var seam: [String: JSONValue] = [:]
         var postAnchor: MacAnchoredRead?
-        var menuLeftOpen: Bool?
         var settledTarget: MacAXActTarget?
         var settledVerdict = MacActClosedLoop.ActClassification(status: "acted_unobserved", reason: "effect_unreadable")
         var afterVerdict: MacActClosedLoop.ActClassification?
         var settledText: String?
+        var answerRead = false
+        var saving: MacSavedFile?
+        var savedFile: MacSavedFile.Seen?
+        var scroller: MacScroller?
         var answer: MacActAnswer?
         var effect: [String: JSONValue] = [:]
         var output: [String: JSONValue] = [:]
 
-        init(body: [String: JSONValue], started: Date, request: MacActRequest, frontBefore: MacAXAppInfo?, entry: MacLookFrameEntry,
+        init(body: [String: JSONValue], started: Date, request: MacActRequest, entry: MacLookFrameEntry,
              frame: MacLookFrame, framePid: Int32, actWindows: [MacAXWindowRef], actWindow: MacAXWindowRef, identityScoped: MacAXRead,
-             live: MacLookAffordance, target: MacAXActTarget, placement: MacSavePanelPlacement?, entrySecret: Bool, effectAffordanceCap: Int,
+             live: MacLookAffordance, target: MacAXActTarget, panel: MacFilePanel?, folder: URL?, entrySecret: Bool, effectAffordanceCap: Int,
              effectBefore: MacLookFrame) {
             self.body = body
             self.started = started
@@ -102,10 +111,8 @@ extension MacControl {
             self.direction = request.direction
             self.scrollAmount = request.scrollAmount
             self.waitMs = request.waitMs
-            self.background = request.background
             self.after = request.after
             self.restoreText = request.restoreText
-            self.frontBefore = frontBefore
             self.entry = entry
             self.frame = frame
             self.framePid = framePid
@@ -114,7 +121,8 @@ extension MacControl {
             self.identityScoped = identityScoped
             self.live = live
             self.target = target
-            self.placement = placement
+            self.panel = panel
+            self.folder = folder
             self.entrySecret = entrySecret
             self.effectAffordanceCap = effectAffordanceCap
             self.effectBefore = effectBefore
@@ -130,7 +138,6 @@ extension MacControl {
         case .admitted(let admitted): request = admitted
         }
         let stop = request.after == nil ? nil : context.textDeedStop ?? ChatCancelFlag.stop(on: turn)
-        let frontBefore = accessibilitySource(context: context).frontmostApp()
 
         let anchor: (entry: MacLookFrameEntry, frame: MacLookFrame, framePid: Int32)
         switch await anchorActFrame(body, handle: request.handle, frameId: request.frameId, started: started, turn: turn, context: context) {
@@ -154,20 +161,27 @@ extension MacControl {
         case .refused(let refusal): return refusal
         case .admitted(let admitted): resolved = admitted
         }
-        let fresh: (placement: MacSavePanelPlacement?, entrySecret: Bool, entry: MacLookFrameEntry)
-        switch refreshActEntry(anchor.entry, verb: request.verb, text: request.text, handle: request.handle, target: resolved.target,
-                               identityPercept: identity.identityPercept) {
+        let entries = MacLookFrame.entries(from: identity.identityPercept)
+        let fresh: (entrySecret: Bool, entry: MacLookFrameEntry)
+        switch refreshActEntry(anchor.entry, handle: request.handle, target: resolved.target, entries: entries) {
         case .refused(let refusal): return refusal
         case .admitted(let admitted): fresh = admitted
+        }
+        let panel = [.goToFolder, .type].contains(request.verb) || request.verb == .click && resolved.target.role == kAXButtonRole
+            ? filePanel(holding: resolved.target, context: context) : nil
+        let folder: URL?
+        switch folderAsked(request, panel: panel) {
+        case .refused(let refusal): return refusal
+        case .admitted(let asked): folder = asked
         }
         if let restore = context.textRestore, resolved.target.handle != restore.targetHandle {
             return injectionRefusal(action: "act", error: "restore_target_changed", status: 409, extra: ["effects": .string("none")])
         }
         if request.after != nil {
-            guard fresh.placement == nil, !fresh.entrySecret, !fresh.entry.ambiguous,
+            guard !fresh.entrySecret, !fresh.entry.ambiguous,
                   resolved.target.role == "AXTextField", turn.macContinuation?.isPending != true else {
                 return injectionRefusal(action: "act", error: "reversible_text_target_required", status: 409,
-                    extra: ["effects": .string("none"), "guidance": .string("Use an unambiguous, non-secret AXTextField. Path placement and continuations are unavailable for deeds.")])
+                    extra: ["effects": .string("none"), "guidance": .string("Use an unambiguous, non-secret AXTextField. Continuations are unavailable for deeds.")])
             }
             let nodes = identity.identityScoped.snapshot.nodes
             guard let node = nodes.first(where: { $0.path == resolved.live.path }),
@@ -178,11 +192,6 @@ extension MacControl {
             }
             guard let text = request.text, Self.deedTextIsReadable(text, at: node, in: nodes) else {
                 return injectionRefusal(action: "act", error: "reversible_text_replacement_unreadable", status: 409,
-                    extra: ["effects": .string("none")])
-            }
-            if request.restoreText, MacSavePanelPlacement.isNameField(role: resolved.target.role, label: resolved.target.title),
-               MacSavePanelPlacement.split(prior) != nil {
-                return injectionRefusal(action: "act", error: "reversible_text_baseline_is_path", status: 409,
                     extra: ["effects": .string("none")])
             }
         }
@@ -196,12 +205,19 @@ extension MacControl {
 
         let baseline = actEffectBaseline(body, started: started, frame: anchor.frame, framePid: anchor.framePid, actWindow: windows.actWindow,
             identityLimits: identity.identityLimits, identityRead: identity.identityRead, identityScoped: identity.identityScoped,
-            identityPercept: identity.identityPercept)
-        let loop = MacClosedLoopAct(body: body, started: started, request: request, frontBefore: frontBefore, entry: fresh.entry,
+            identityPercept: identity.identityPercept, entries: entries)
+        let loop = MacClosedLoopAct(body: body, started: started, request: request, entry: fresh.entry,
             frame: anchor.frame, framePid: anchor.framePid, actWindows: windows.actWindows, actWindow: windows.actWindow,
-            identityScoped: identity.identityScoped, live: resolved.live, target: resolved.target, placement: fresh.placement,
+            identityScoped: identity.identityScoped, live: resolved.live, target: resolved.target, panel: panel, folder: folder,
             entrySecret: fresh.entrySecret, effectAffordanceCap: baseline.effectAffordanceCap, effectBefore: baseline.effectBefore)
         loop.answer = answer
+        if loop.verb == .scroll, let source = accessibilitySource(context: context) as? SystemMacAXElementSource,
+           let element = (accessibilityActSource(context: context) as? SystemMacAXActSource)?.element(loop.target.handle) {
+            loop.scroller = MacScroller.capture(source: source, element: element, horizontal: loop.direction.isHorizontal, context: context)
+        }
+        if loop.verb == .click, let panel, panel.saves, panel.commits {
+            loop.saving = await MacSavedFile.aim(window: nil, panel: panel, pid: loop.framePid, turn: turn, context: context)
+        }
         defer { loop.observation?.stop() }
         if let refusal = installActObserver(loop) { return refusal }
         if [.click, .doubleClick, .rightClick, .open, .dismiss].contains(loop.verb) {
@@ -211,14 +227,22 @@ extension MacControl {
 
         let textBeforeInput = loop.verb == .type ? accessibilityActSource(context: context).reread(loop.target, context: context)?.value : nil
         let performedAt = now()
-        let expect: MacBodyNerve.ExpectationKind = loop.verb == .dismiss ? .dismiss : loop.placement != nil ? .sheet : .elementOrSurface
-        let held = await MacBodyNerve.holding(loop.actWindow.identity, turn: turn, context: context, background: loop.background,
-                                              expect: expect) { () -> (MacActPerformed, Int, MacAXLimits)? in
-            guard let performed = await actuateAct(loop, turn: turn, context: context.with(\.textDeedStop, stop)) else { return nil }
-            let (signals, effectWaitMs, limits) = await settleActEffect(loop, performed: performed, textBeforeInput: textBeforeInput,
-                performedAt: performedAt, turn: turn, context: context)
-            signals.stop()
-            return (performed, effectWaitMs, limits)
+        let expect: MacBodyNerve.ExpectationKind = loop.verb == .dismiss ? .dismiss : loop.folder != nil ? .sheet : .elementOrSurface
+        let keyed = loop.verb == .focus || loop.folder != nil || loop.body["keystrokes"] == .bool(true)
+        let held = await MacBodyNerve.holding(loop.actWindow.identity, turn: turn, context: context, expect: expect) {
+            await context.keyed(keyed) { () -> (MacActPerformed, Int, MacAXLimits)? in
+                guard var performed = await actuateAct(loop, turn: turn, context: context.with(\.textDeedStop, stop)) else { return nil }
+                let (effectWaitMs, limits) = await settleActEffect(loop, performed: performed, textBeforeInput: textBeforeInput,
+                    performedAt: performedAt, context: context)
+                if performed.erredAfterSending {
+                    loop.settledVerdict = loop.settledVerdict.afterAnError
+                    if loop.settledVerdict.status == "acted" {
+                        performed.ok = true
+                        performed.error = nil
+                    }
+                }
+                return (performed, effectWaitMs, limits)
+            }
         }
         guard let (performed, effectWaitMs, limits) = held.value else { return actMechanismRefusal(loop) }
         composeActReceipt(loop, performed: performed, performedAt: performedAt, effectWaitMs: effectWaitMs, context: context)

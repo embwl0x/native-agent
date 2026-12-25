@@ -1,6 +1,5 @@
 import Foundation
 import NativeAgentShared
-import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ApprovalInboxApprovedReplayVerifier.swift` | `ApprovalInboxApprovedReplayVerifier`; Match grant, spend and effect. |
@@ -89,6 +88,6 @@ public struct ApprovalInboxApprovedReplayVerifier: Sendable {
 
     public static func effectDigest(_ payload: JSONValue) -> String {
         let bytes = (try? payload.serializedData(pretty: false)) ?? Data()
-        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.of(bytes)
     }
 }

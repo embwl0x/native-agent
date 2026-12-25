@@ -24,8 +24,8 @@ actor BodyDecisionRollups {
         return try result.get()
     }
 
-    static func count(_ matter: Experience) -> Int {
-        Int(matter.face?.row?.value ?? "") ?? 1
+    static func count(_ matter: Experience) -> Int? {
+        matter.face?.row?.value.flatMap { Int($0) }.flatMap { $0 > 0 ? $0 : nil }
     }
 
     private func file(key: String, title: String, words: String, dataRoot: URL) async throws -> Receipt {
@@ -36,7 +36,7 @@ actor BodyDecisionRollups {
         }
         var recorded: [String: Int] = [:]
         for matter in active {
-            guard let badge = matter.face?.row?.value, let count = Int(badge), count > 0 else {
+            guard let count = Self.count(matter) else {
                 throw JSONRow.Malformed.field("body_decided count")
             }
             recorded[matter.id] = count

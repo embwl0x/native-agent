@@ -9,8 +9,8 @@ extension TurnRunner {
     func withSessionContextMeasurement<T: Sendable>(sessionId: String, surface: String,
         turn: Turn, work: ChatTurnWork,
         _ body: (ChatTurnWork) async throws -> T) async throws -> T {
-        let fit: SessionRequestFit.Handler = { [self] context, codec, additional, window in
-            try await self.fitSessionRequest(context, codec: codec, additionalMessages: additional, window: window, sessionId: sessionId,
+        let fit: SessionRequestFit.Handler = { [self] context, codec, round, window in
+            try await self.fitRound(context, codec: codec, round: round, window: window, sessionId: sessionId,
                 surface: surface, turn: turn)
         }
         return try await body(work.with(\.fit, fit))

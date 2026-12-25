@@ -21,14 +21,10 @@ public actor BackgroundLoopLifetimes {
     private var startTransition = ScopedWaiter()
     private var registrations: [String: LoopRegistration] = [:]
     private var configuredRegistrations: [String: LoopRegistration] = [:]
-    private var registeredIds: [String] = []
     internal var physiologyRunners: [String: any EventDeadlineLoopRunner] = [:]
     internal var physiologyGenerations: [String: UUID] = [:]
-    internal var physiologyStartupTasks: [String: Task<Void, Never>] = [:]
     internal var physiologyEventTasks: [String: Task<Void, Never>] = [:]
-    internal var physiologyDebounceTasks: [String: Task<Void, Never>] = [:]
-    internal var physiologyDebounceTokens: [String: UUID] = [:]
-    internal var physiologyExecutionTasks: [String: [UUID: Task<Void, Never>]] = [:]
+    internal var physiologyExecutionTasks: [String: Task<Void, Never>] = [:]
     internal var physiologyPendingEvents: Set<String> = []
     internal var physiologyDeadlineTasks: [String: Task<Void, Never>] = [:]
     internal var physiologyDeadlines: [String: Date] = [:]
@@ -44,12 +40,6 @@ public actor BackgroundLoopLifetimes {
         for observer in wallClockObservers { NotificationCenter.default.removeObserver(observer) }
     }
 
-    public func setFailureOutcome(
-        _ outcome: (@Sendable (_ loopId: String, _ error: String) async -> Void)?
-    ) async {
-        await scheduler.setFailureOutcome(outcome)
-    }
-
     private struct AgentFact: Sendable {
         let exists: @Sendable () -> Bool
     }
@@ -61,12 +51,6 @@ public actor BackgroundLoopLifetimes {
 
     nonisolated func agentExists() -> Bool {
         agentFact.withLock { $0 }?.exists() ?? true
-    }
-
-    public func setFailureRecoveryPush(
-        _ push: (@Sendable (_ loopId: String, _ healthyAt: Date) async -> Bool)?
-    ) async {
-        await scheduler.setFailureRecoveryPush(push)
     }
 
     public nonisolated func receiveOrganPulses(felt: (@Sendable (OrganPulse) async -> Void)? = nil) {
@@ -104,6 +88,7 @@ public actor BackgroundLoopLifetimes {
                 await register(loop)
             }
             await scheduler.start()
+            Fault.moved(.doctor, .mind)
             return false
         }
         if let residentObservation { self.residentObservation = residentObservation }
@@ -139,6 +124,7 @@ public actor BackgroundLoopLifetimes {
         }
         observeWallClock(lifecycle: generation)
         activateAllPhysiology()
+        Fault.moved(.doctor, .mind)
         finishStartTransition()
         return true
     }
@@ -186,7 +172,7 @@ public actor BackgroundLoopLifetimes {
         result.reserveCapacity(states.count)
         for state in states {
             guard let runner = currentRegistrations[state.loopId]?.runner as? ManagedLoopRunner else { continue }
-            let snapshot = await runner.gate.snapshot()
+            let activeSince = await runner.gate.activeSince
             let nextRun = [state.nextTickAt, physiologyDeadlines[state.loopId]].compactMap { $0 }.min()
             result.append(LoopStatus(
                 name: state.loopId,
@@ -196,9 +182,9 @@ public actor BackgroundLoopLifetimes {
                 runCount: state.tickCount,
                 lastError: state.lastError,
                 running: running,
-                executing: snapshot.executing,
-                executionStartedAt: snapshot.executionStartedAt,
-                waitingOn: snapshot.executing ? runner.waitingOn : nil,
+                executing: activeSince != nil,
+                executionStartedAt: activeSince,
+                waitingOn: activeSince != nil ? runner.waitingOn : nil,
                 eventListener: physiologyRunners[state.loopId] == nil
                     ? nil
                     : (physiologyListenerHealth[state.loopId] ?? LoopEventListenerHealth()),
@@ -230,7 +216,7 @@ public actor BackgroundLoopLifetimes {
         started && managedRunner(loopId: loopId) != nil
     }
 
-    public func registered() -> [String] { registeredIds }
+    public func registered(_ id: String) -> Bool { registrations[id] != nil }
 
     public func configuredLoops() -> [String: LoopRegistration] {
         configuredRegistrations
@@ -274,19 +260,6 @@ public actor BackgroundLoopLifetimes {
         }
     }
 
-    private func executeAndRecordOutcome(
-        loopId: String,
-        runner: ManagedLoopRunner,
-        gate: LoopExecutionGate,
-        execution: ManagedLoopExecution,
-        stillRegistered: @escaping @Sendable () async -> Bool
-    ) async -> LoopTickOutcome {
-        let outcome = await runner.tickOutcome(ifRegistered: stillRegistered, execution: execution)
-        let execution = await gate.snapshot()
-        await recordOutOfBandOutcome(loopId: loopId, outcome: outcome, startedAt: execution.executionStartedAt)
-        return outcome
-    }
-
     internal func executeRegisteredTick(
         loopId: String,
         runner: ManagedLoopRunner,
@@ -299,11 +272,9 @@ public actor BackgroundLoopLifetimes {
             guard let self else { return false }
             return await self.registrationIsCurrent(loopId: loopId, gate: gate, lifecycle: lifecycle)
         }
-        let execution = ManagedLoopExecution()
-        let outcome = await executeAndRecordOutcome(loopId: loopId, runner: runner, gate: runner.gate,
-            execution: execution, stillRegistered: stillRegistered)
-        await execution.accounting.didRecord()
-        return outcome
+        return await runner.tickOutcome(ifRegistered: stillRegistered) { outcome, startedAt in
+            await self.recordOutOfBandOutcome(loopId: loopId, outcome: outcome, startedAt: startedAt)
+        }
     }
 
     internal func automaticLifecycleIsCurrent(_ lifecycle: UInt64?) -> Bool {
@@ -362,13 +333,15 @@ public actor BackgroundLoopLifetimes {
         if let newLoop, newLoop.loopId != id { return .interrupted }
 
         replacingLoopIds.insert(id)
-        defer { replacingLoopIds.remove(id) }
+        defer {
+            replacingLoopIds.remove(id)
+            Fault.moved(.doctor, .mind)
+        }
         cancelPhysiologyTasks(loopId: id)
         await scheduler.stopWorkForReplacement(loopId: id)
         guard replacementIsCurrent(lifecycle) else { return .interrupted }
         cancelPhysiology(loopId: id)
         registrations.removeValue(forKey: id)
-        registeredIds.removeAll { $0 == id }
         await scheduler.unregister(loopId: id)
         guard replacementIsCurrent(lifecycle) else { return .interrupted }
 
@@ -385,7 +358,6 @@ public actor BackgroundLoopLifetimes {
     private func register(_ registration: LoopRegistration) async -> LoopRegistration {
         let loopId = registration.loopId
         configuredRegistrations[loopId] = registration
-        if !registeredIds.contains(loopId) { registeredIds.append(loopId) }
         guard let loop = registration.runner else {
             registrations[loopId] = registration
             return registration

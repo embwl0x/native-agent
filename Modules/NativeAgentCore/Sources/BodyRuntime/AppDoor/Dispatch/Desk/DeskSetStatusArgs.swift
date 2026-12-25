@@ -5,8 +5,8 @@ import NativeAgentShared
 struct DeskSetStatusArgs: DoorArgs {
     static let statuses = DeskStatus.allCases.map(\.rawValue)
     static let statusField = DoorFieldDescriptor.string("status", """
-        New status: \(statuses.joined(separator: " | ")) | waiting on <person>. Also accepts 'blocked: \
-        reason' and stores the reason in the Desk's blocked reason field.
+        New status: \(statuses.joined(separator: " | ")). To wait on anyone or anything, use desk.wait. blocked is for an item handed to \
+        someone else or one that already has blockers.
         """, required: true)
     static let remainingWorkField = DoorFieldDescriptor("remaining_work", ToolSchema.nullable(ToolSchema.strSchema("""
         Optional exact remaining authorized work. Attach a durable continuation to this existing task before starting a \
@@ -15,9 +15,9 @@ struct DeskSetStatusArgs: DoorArgs {
         """)), required: false)
     static let blockedReasonField = DoorFieldDescriptor.string("blocked_reason", "Why it's blocked (when status=blocked).")
     static let reasonField = DoorFieldDescriptor.string("reason", "Alias for blocked_reason. If both are supplied, they must agree.")
-    static let waitingOnField = DoorFieldDescriptor.string("waiting_on", "Who it's waiting on (when status=blocked); owner pushes the user.")
+    static let waitingOnField = DoorFieldDescriptor.string("waiting_on", "Who holds an item handed to someone else (when status=blocked). A wait of my own is desk.wait.")
     static let assigneeField = DoorFieldDescriptor("assignee", ToolSchema.nullable(ToolSchema.strSchema("Optional assignee update; omitted/null/blank preserves it. Cannot clear assignments.")), required: false)
-    static let laneOfField = DoorFieldDescriptor("lane_of", ToolSchema.nullable(ToolSchema.strSchema("""
+    static let laneOfField = DoorFieldDescriptor("lane_of", ThingArgument.nullable(ThingArgument.schema(DeskEntry.self, """
         Optional live coordinating Desk handle/alias for this delegation. Omitted/null/blank preserves the link; cannot \
         clear it. Send null if unchanged; never the item's own handle.
         """)), required: false)
@@ -50,14 +50,14 @@ struct DeskSetStatusArgs: DoorArgs {
     }
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        handle = try door.string(DeskUpdateItemArgs.handleField)!
+        handle = try door.thingID(DeskUpdateItemArgs.handleField)!
         status = try door.string(Self.statusField)!
         remainingWork = try door.string(Self.remainingWorkField)
         blockedReason = try door.string(Self.blockedReasonField)
         reason = try door.string(Self.reasonField)
         waitingOn = try door.string(Self.waitingOnField)
         assignee = try door.string(Self.assigneeField)
-        laneOf = try door.string(Self.laneOfField)
+        laneOf = try door.thingID(Self.laneOfField)
         progress = try door.object(Self.progressField, as: DeskProgressFields.self)
     }
 }

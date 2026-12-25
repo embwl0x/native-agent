@@ -13,6 +13,7 @@ extension TurnEngine {
         cancelFlagPath: URL?, turn: Turn, work: ChatTurnWork) async -> (JSONValue, Bool) {
         guard turn.doorPreview == nil, turn.partID == nil, turn.act == nil, work.invocation.appDoor == nil,
               prepared.dispatchInput["preview"] != .bool(true) else { return (result, isError) }
+        let turn = turn.with(\.outerInvocationID, prepared.invocationID)
         let slot = UUID().uuidString
         turn[HeldSends.Carries.self]?.admit(slot)
         let followed = (try? await followDeterminedRead(result, isError: isError, asked: prepared.internalName, input: prepared.dispatchInput,
@@ -51,14 +52,15 @@ extension TurnEngine {
                   let exact = try? JSONValue.object(input).serialize(pretty: false), seen.insert(exact).inserted else { return (result, isError) }
             let read: JSONValue
             let records = priorDispatches + (turn.execution?.toolRecords ?? [])
+            let requested = input.filter { !$0.key.hasPrefix("__") }
             if let at = records.lastIndex(where: {
-                $0.name == "app" && $0.input.filter { !$0.key.hasPrefix("__") } == input.filter { !$0.key.hasPrefix("__") }
+                $0.name == "app" && $0.input.filter { !$0.key.hasPrefix("__") } == requested
             }), ToolResult(records[at].result).outcome == .succeeded, ToolResult(result).effects == ToolFailureError.Effects.none,
                records[(at + 1)...].allSatisfy({ ToolResult($0.result).effects == ToolFailureError.Effects.none }) {
                 let earlier = records[at]
-                var pointer = earlier.result.objectValue?.filter { ["status", "state", "reason", "effects", "dispatch_receipt_id", "dispatch_receipt_source"].contains($0.key) } ?? [:]
-                pointer["status"] = .string(ToolResult(earlier.result).outcome == .unknown
-                    ? pointer["status"]?.stringValue ?? "outcome_unknown" : ToolResult(earlier.result).outcome.receipt.status)
+                var pointer = earlier.result.objectValue?.filter { ["status", "state", "reason", "effects", ActDid.key, ActCame.key, "dispatch_receipt_id", "dispatch_receipt_source"]
+                    .contains($0.key) } ?? [:]
+                pointer["status"] = .string(ChatToolOutcome.ExactResultClass.succeeded.receipt.status)
                 pointer["repeat"] = .int(1)
                 pointer["repeat_note"] = .string("This read already ran in this turn; use its earlier result "
                     + (pointer["dispatch_receipt_id"]?.stringValue ?? earlier.id ?? "for the same app input") + ".")
@@ -75,9 +77,10 @@ extension TurnEngine {
                   fields["effects"] == .string("none") else {
                 var remedy = fields["remedy"]?.objectValue ?? [:]
                 remedy["next_call"] = .null
-                remedy["instruction"] = .string([remedy["instruction"]?.stringValue, "The body already made that call; its result is next_result."]
-                    .compactMap { $0 }.joined(separator: " "))
+                remedy["instruction"] = .string("next_result is the read this asked for, already made"
+                    + (remedy["instruction"]?.stringValue.map { ": " + $0 } ?? "."))
                 fields["remedy"] = .object(remedy)
+                if fields["try_instead"] == .object(input) { fields["try_instead"] = nil }
                 if fields["next_call"] != nil { fields["next_call"] = .null }
                 fields["next_result"] = followed.0
                 return (.object(fields), isError)
@@ -96,16 +99,16 @@ extension TurnEngine {
         priorDispatches: [TurnEngineResult.ToolDispatchRecord], appDoor: Bool) -> JSONValue {
         let script = name == "app" && input["script"]?.stringValue != nil
         if script, ScriptObservations.reused(in: result) { return result }
+        guard ActDid.inOrder(result).allSatisfy({ $0 == .looked }) else { return result }
         let answer = receiptAnswer(result, script: script)
-        let repeats = priorDispatches.filter {
-            $0.name == name && $0.input == input
-                && receiptAnswer(appDoor ? ToolNameAliases.appCallPointers($0.result) : $0.result, script: script) == answer
+        let repeats = priorDispatches.reversed().lazy.filter { $0.name == name && $0.input == input }.prefix {
+            receiptAnswer(appDoor ? ToolNameAliases.appCallPointers($0.result) : $0.result, script: script) == answer
         }.count
         guard repeats > 0 else { return result }
         var fields = result.objectValue ?? ["result": result, "repeat_wrapped_value": .bool(true),
             "status": .string(ToolResult(result).outcome.receipt.status)]
         fields["repeat"] = .int(Int64(repeats))
-        fields["repeat_note"] = .string("Same call, same answer as your last \(repeats); nothing has changed.")
+        fields["repeat_note"] = .string("Same answer as the last \(repeats == 1 ? "time" : "\(repeats) times") you made this call this turn.")
         return .object(fields)
     }
 
@@ -118,6 +121,7 @@ extension TurnEngine {
     nonisolated private static func receiptAnswer(_ result: JSONValue, script: Bool) -> JSONValue {
         guard case .object(var fields) = result else { return result }
         if script { fields["observations"] = nil }
+        fields[Hand.offered] = nil
         if fields["dispatch_receipt_source"] == .string("detail") {
             fields["dispatch_receipt_id"] = nil
             fields["dispatch_receipt_source"] = nil

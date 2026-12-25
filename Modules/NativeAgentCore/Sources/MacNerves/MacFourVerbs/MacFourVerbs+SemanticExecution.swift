@@ -11,16 +11,9 @@ import UserNotifications
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacFourVerbs+SemanticExecution.swift` | Shared semantic/physical execution; uncertain delivered text remains unverified with a pixel-look remedy; a marked control that drifted or could not be read is looked at fresh once before the act is refused, and a refusal says why |
+// Blueprint: | `MacFourVerbs+SemanticExecution.swift` | A proven image press takes the named press’s effect check and settlement. Shared semantic/physical execution; only a press verb presses a marked control, and focus never does; a marked control that drifted or could not be read is looked at fresh once before the act is refused, and a refusal says why |
 extension MacFourVerbs {
-    static func frontChangedWords(_ reply: MacFourVerbsReply, verbName: String) -> MacFourVerbsReply {
-        guard string(reply.detail["error"]) == "front_changed" else { return reply }
-        return MacFourVerbsReply(
-            ok: false,
-            text: "Another app came to the front before I could \(verbName) (owner_changed_apps), so I sent nothing more.\n" + reply.text,
-            detail: reply.detail.merging(["error": .string("owner_changed_apps")]) { _, new in new }
-        )
-    }
+    static let pressVerbs: Set<MacActVerb> = [.click, .select, .toggle, .dismiss]
     static let keystrokeEditableKinds: Set<String> = ["text", "text area", "combo", "searchfield", "search field"]
 
     static func searchLike(_ candidate: ActTarget) -> Bool {
@@ -60,30 +53,20 @@ extension MacFourVerbs {
         )
     }
     internal func typeKeystrokes(
-        _ text: String, into place: String, before: Sighting?, frontPid: Int32? = nil,
-        expect: FrontExpectation?, attention: BurstAttention?,
+        _ text: String, into place: String, before: Sighting?,
+        attention: BurstAttention?,
         turn: Turn, context: MacOperationContext
     ) async -> MacFourVerbsReply {
-        if let busy = Self.personActiveRefusal() { return busy }
-        guard let pid = expect?.pid ?? before.flatMap({ $0.isFront ? $0.pid : nil }) ?? frontPid else {
-            return MacFourVerbsReply(
-                ok: false, text: "The front app could not be identified, so nothing was typed. Inspect the intended app before continuing.",
-                detail: ["error": .string("front_unknown"), "verb": .string("type"), "effects": .string("unknown"),
-                    "remedy": Self.inspectAppRemedy(before?.appName,
-                        instruction: "Inspect the intended app and confirm keyboard focus before typing.")]
-            )
-        }
-        let reply = await context.holding(\.requiredFrontPid, pid) {
-            context in await performHand(
-                body: ["gesture": .string("type"), "text": .string(text)],
-                description: "Typed into \(place) with the keyboard.",
-                attention: attention,
-                before: before
-            , turn: turn, context: context)
-        }
+        if context.seat?.inFront != false, let busy = Self.personActiveRefusal() { return busy }
+        let reply = await performHand(
+            body: ["gesture": .string("type"), "text": .string(text)],
+            description: "Typed into \(place) with the keyboard.",
+            attention: attention,
+            before: before,
+            turn: turn, context: context)
         var detail = reply.detail
         detail["verb"] = .string("type")
-        return Self.frontChangedWords(MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail), verbName: "type")
+        return MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail)
     }
     func performSupplementalSemantic(
         _ verb: MacActVerb,
@@ -102,7 +85,7 @@ extension MacFourVerbs {
         let pressed = verb == .click && button != "right" && !candidate.isSupplemental && !candidate.physicalOnly
             ? candidate : nil
         if let viewId = candidate.viewId, let mark = candidate.mark,
-           verb != .open, verb != .scroll, holding == nil, button == nil {
+           verb == .type || Self.pressVerbs.contains(verb), holding == nil, button == nil {
             var body: [String: JSONValue] = [
                 "view": .string(viewId),
                 "mark": .int(Int64(mark)),
@@ -126,11 +109,11 @@ extension MacFourVerbs {
             , turn: turn, context: context)
             guard !first.ok, !Self.outcomeUnknown(first),
                   ["mark_drifted", "ax_evidence_unavailable"].contains(where: { Self.string(first.detail["error"])?.hasPrefix($0) == true }),
-                  let window = before.window, window.nativeWindow != nil, window.closed != true,
-                  let pid = context.requiredFrontPid ?? before.pid,
+                  let window = before.window, window.nativeWindow != nil, window.closed(context: context) != true,
+                  let pid = before.pid,
                   case .seen(let fresh) = await sight(part: nil, turn: turn, context: context),
                   fresh.pid == pid,
-                  Self.outsideSightedWindow(window, fresh, target: target) == nil,
+                  Self.outsideSightedWindow(window, fresh, target: target, context: context) == nil,
                   case .hit(let again) = Self.resolve(target, among: fresh.targets),
                   Self.answers(target, again, exact: Self.committingVerbs.contains(verb)),
                   let freshView = again.viewId, let freshMark = again.mark else { return first }
@@ -147,24 +130,22 @@ extension MacFourVerbs {
             , turn: turn, context: context)
         }
         var body: [String: JSONValue] = [:]
-        var aim: MacPointerPosition?
-        let usesPageKey = verb == .scroll && candidate.kind == "web area"
-            && !direction.isHorizontal && scrollAmount == 0
-        if !usesPageKey {
-            guard let candidateFrame = Self.visiblePortion(of: candidate.frame, within: before.visibleFrame) else {
-                return MacFourVerbsReply(
-                    ok: false,
-                    text: "I can see \(spokenTarget), but I do not have a safe point for it.",
-                    detail: ["error": .string("target_has_no_physical_point")]
-                )
-            }
-            guard let point = Self.safeAimPoint(for: candidate, in: candidateFrame,
-                describedBy: target) else {
-                return Self.obstructedPointReply(screen: before.render)
-            }
-            body["x"] = .double(point.x)
-            body["y"] = .double(point.y)
-            aim = point
+        var flick = 6
+        guard let candidateFrame = Self.visiblePortion(of: candidate.frame, within: before.visibleFrame) else {
+            return MacFourVerbsReply(
+                ok: false,
+                text: "I can see \(spokenTarget), but I do not have a safe point for it.",
+                detail: ["error": .string("target_has_no_physical_point")]
+            )
+        }
+        guard let point = Self.safeAimPoint(for: candidate, in: candidateFrame,
+            describedBy: target) else {
+            return Self.obstructedPointReply(screen: before.render)
+        }
+        body["x"] = .double(point.x)
+        body["y"] = .double(point.y)
+        if candidate.kind == "web area", !direction.isHorizontal {
+            flick = max(flick, Int(Double(MacDocumentRead.scrollStepPoints(viewportHeight: candidateFrame.h)) / CGEventSink.pageLine))
         }
         if let holding { body["holding"] = .string(holding) }
         if let button { body["button"] = .string(button) }
@@ -175,8 +156,13 @@ extension MacFourVerbs {
             body["button"] = .string("right")
         case .hover: body["gesture"] = .string("hover")
         case .focus:
-            return MacFourVerbsReply(ok: false, text: "This thing has no accessibility focus target; no input was sent.",
-                detail: ["error": .string("focus_requires_accessibility")])
+            return MacFourVerbsReply(ok: false,
+                text: "\(spokenTarget) takes no keyboard focus through Accessibility, and pressing it could set it off, so nothing was sent.",
+                detail: ["error": .string("focus_requires_accessibility"), "effects": .string("none")])
+        case .goToFolder:
+            return MacFourVerbsReply(ok: false,
+                text: "\(spokenTarget) can't be read through Accessibility, so I can't tell which panel it is in. Nothing was sent.",
+                detail: ["error": .string("file_panel_unavailable"), "effects": .string("none")])
         case .click, .select, .toggle, .dismiss:
             body["gesture"] = .string("click")
         case .open:
@@ -188,28 +174,22 @@ extension MacFourVerbs {
             body["gesture"] = .string("click_type")
             body["text"] = .string(text)
         case .scroll:
-            if usesPageKey {
-                body["gesture"] = .string("key")
-                body["keys"] = .string(direction == .up ? "pageup" : "pagedown")
-            } else {
-                body["gesture"] = .string("scroll")
-                let magnitude = Int64(scrollAmount == 0 ? 6 : scrollAmount)
-                body["dx"] = .int(direction == .left ? magnitude : direction == .right ? -magnitude : 0)
-                body["dy"] = .int(direction == .up ? magnitude : direction == .down ? -magnitude : 0)
-            }
+            body["gesture"] = .string("scroll")
+            let magnitude = Int64(scrollAmount == 0 ? flick : scrollAmount)
+            body["dx"] = .int(direction == .left ? magnitude : direction == .right ? -magnitude : 0)
+            body["dy"] = .int(direction == .up ? magnitude : direction == .down ? -magnitude : 0)
         }
         if context.nativeSurfaceApp != nil, before.pid == nil {
             return MacFourVerbsReply(ok: false,
                 text: "The selected native surface changed before I could act. I haven't touched it; read the screen again.\n" + before.render,
                 detail: ["error": .string("native_surface_changed")])
         }
-        let frontPid = context.nativeSurfaceApp != nil ? before.pid : context.requiredFrontPid
-        let path = aim.map { PointerPath(source: PointerAim(before, candidate), start: $0, destination: nil, end: nil) }
+        let path = PointerPath(source: PointerAim(before, candidate), start: point, destination: nil, end: nil)
         let context = context.with(\.pointerPath, path)
-        let reply = await context.holding(\.looking, verb == .scroll) { context in await context.holding(\.requiredFrontPid, frontPid) { context in
-            if let pressed, let aim {
+        let reply = await context.holding(\.looking, verb == .scroll) { context in
+            if let pressed {
                 return await performPointer(
-                    "click", at: aim, to: nil, saying: spokenTarget, destination: nil, before: before,
+                    "click", at: point, to: nil, saying: spokenTarget, destination: nil, before: before,
                     excluding: candidate.excludedFrames, seconds: nil, holding: holding, button: button,
                     attention: attention, pressed: pressed
                 , turn: turn, context: context)
@@ -226,13 +206,12 @@ extension MacFourVerbs {
                 afterPart: candidate.physicalOnly ? "visual surface" : nil
             , turn: turn, context: context)
         }
-        }
         var detail = reply.detail
         detail["verb"] = .string(verb.rawValue)
         if let button { detail["button"] = .string(button) }
         detail["target"] = .string(target)
         detail["matched"] = .string(Self.name(candidate))
-        return Self.frontChangedWords(MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail), verbName: verb.rawValue)
+        return MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail)
     }
     static func earlierView(_ render: String) -> String {
         "The view below was read before this act; it may have changed since.\n" + render
@@ -241,11 +220,11 @@ extension MacFourVerbs {
         reply.ok || (Self.int(reply.detail["requested_events_emitted"]) ?? 0) > 0
             || (Self.int(reply.detail["posted_events"]) ?? 0) > 0 || reply.detail["effects_may_have_occurred"] == .bool(true)
     }
-    private func performObservedDispatch(
+    func performObservedDispatch(
         action: String,
         body: [String: JSONValue],
         description: String,
-        before: Sighting,
+        before: Sighting?,
         target: String,
         verb: String,
         attention: BurstAttention?,
@@ -257,18 +236,18 @@ extension MacFourVerbs {
         do {
             result = try await host.dispatch(action: action, body: request, turn: turn, context: context)
         } catch {
-            return Self.unknownActionReply(error, operation: "\(verb) \(target)", app: before.appName)
+            return Self.unknownActionReply(error, operation: "\(verb) \(target)", app: before?.appName)
         }
         guard result.ok else {
             return MacFourVerbsReply(
                 ok: false,
                 text: """
-                    No verified result for \(verb) \"\(target)\". \
+                    \(Self.object(result.output)["effects"] == .string("none") ? "Nothing was done" : "Not known to have worked"): \(verb) \"\(target)\". \
                     \(Self.string(Self.object(result.output)["detail"])
                         ?? Self.string(Self.object(result.output)["guidance"]).map { (result.error ?? "refused") + ": " + $0 }
-                        ?? result.error ?? "The Mac refused the action.")\n
-                    """ + Self.earlierView(before.render),
-                detail: Self.operationDetail(result, app: before.appName).merging(["error": .string(result.error ?? "refused")]) { current, _ in current }
+                        ?? result.error ?? "The Mac refused the action.")
+                    """ + (before.map { "\n" + Self.earlierView($0.render) } ?? ""),
+                detail: Self.operationDetail(result, app: before?.appName).merging(["error": .string(result.error ?? "refused")]) { current, _ in current }
             )
         }
         return await observedReply(result: result, description: description, before: before, turn: turn, context: context)
@@ -304,15 +283,6 @@ extension MacFourVerbs {
         let result: MacControlResult
         var request = body
         Self.addAttention(attention, to: &request)
-        guard let pid = context.requiredFrontPid ?? (before?.isFront == true ? before?.pid : nil) else {
-            if let before, !before.isFront {
-                return Self.needsFront("this input lands on the app in front", app: before.appName, screen: before.render)
-            }
-            return .init(ok: false, text: "I can't bind this input to the observed foreground app. Nothing was sent; read the screen again.",
-                         detail: ["error": .string("front_unknown"), "effects": .string("none")])
-        }
-        request["require_front_pid"] = .int(Int64(pid))
-        if let number = context.requiredFrontWindow { request["require_front_window"] = .int(Int64(number)) }
         request["defer_visual_verification"] = .bool(true)
         var context = context.with(\.sightedHandWindow, before?.window)
         if let before, context.keyFocus == nil {
@@ -329,25 +299,12 @@ extension MacFourVerbs {
             var dragged: (words: String, detail: JSONValue)?
             if confirm, context.keyBurst == nil,
                (Self.int(output["requested_events_emitted"]) ?? Self.int(output["posted_events"]) ?? 0) > 0,
-               !Task.isCancelled, !context.expired, context.driver?.allowsEmission(context: context) != false,
+               !Task.isCancelled, !context.expired, context.driver?.allowsInput(context: context) != false,
                result.error?.hasPrefix("human_takeover:") != true, result.error != MacControl.personActive {
-                let after = await sight(part: afterPart, turn: turn, context: context.with(\.observingActResult, true))
+                let after = await sight(part: afterPart, pid: context.pointerPath?.landing?.pid, turn: turn, context: context.with(\.observingActResult, true))
                 completedObservation(after, before: before, verified: Self.hasMechanicalEvidence(output),
                     imageTargeted: body["image_frame"] != nil, point: context.pointerPath?.start, turn: turn, context: context)
                 if case .seen(let seen) = after { dragged = Self.dragged(after: seen, path: context.pointerPath) }
-            }
-            if context.nativeSurfaceApp != nil, result.error == "front_changed" {
-                let output = Self.object(result.output)
-                var detail = Self.operationDetail(result)
-                if Self.int(output["requested_events_emitted"]) == 0 {
-                    detail["error"] = .string("native_surface_changed")
-                    return MacFourVerbsReply(ok: false,
-                        text: "The selected native surface changed before I could act. I haven't touched it; read the screen again."
-                            + (before.map { "\n" + Self.earlierView($0.render) } ?? ""), detail: detail)
-                }
-                detail["error"] = .string("front_changed")
-                return Self.frontChangedWords(MacFourVerbsReply(ok: false,
-                    text: before.map { Self.earlierView($0.render) } ?? "", detail: detail), verbName: "act")
             }
             var detail = Self.operationDetail(result, app: before?.appName).merging(["error": .string(result.error ?? "refused")]) { current, _ in current }
             if let dragged { detail["dragged"] = dragged.detail }
@@ -358,7 +315,7 @@ extension MacFourVerbs {
             return MacFourVerbsReply(
                 ok: false,
                 text: """
-                    No verified result. \
+                    \(refused["effects"] == .string("none") ? "Nothing was done." : "That is not known to have worked.") \
                     \(words ?? "The Mac refused the action.")
                     """
                     + (dragged.map { " " + $0.words } ?? "")
@@ -366,31 +323,30 @@ extension MacFourVerbs {
                 detail: detail
             )
         }
-        func offerTextLook(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
-            guard context.actAfter == nil, body["text"] != nil, reply.detail["status"] == .string("acted_unobserved") else { return reply }
-            var args: [String: JSONValue] = ["pixels": .bool(true)]
-            if let app = before?.bundleIdentifier ?? before?.appName { args["app"] = .string(app) }
-            var detail = reply.detail
-            detail["next_call"] = .object(["tool": .string("app"), "input": .object([
-                "action": .string("mac.look"), "args": .object(args)])])
-            return MacFourVerbsReply(ok: reply.ok,
-                text: reply.text + "\nText delivery is unverified. If this result has no picture, use next_call for a pixel look before typing again.", detail: detail)
-        }
         guard confirm, context.keyBurst == nil else {
-            return offerTextLook(MacFourVerbsReply(ok: Self.object(result.output)["status"] != .string("acted_mismatch"),
-                text: description, detail: Self.operationDetail(result)))
+            return MacFourVerbsReply(ok: Self.object(result.output)["status"] != .string("acted_mismatch"),
+                text: description, detail: Self.operationDetail(result))
         }
-        return offerTextLook(await observedReply(
+        let pictured: (target: ActTarget, was: MacWindowThing)? = context.pointerPath?.picture?.click.flatMap { click in
+            let output = Self.object(result.output)
+            guard output["hit_window_matched"] == .bool(true), (Self.int(output["requested_events_emitted"]) ?? 0) > 0,
+                  output["status_reason"] != .string("opened_behind") else { return nil }
+            return before.flatMap { click.pressed(in: $0) }
+        }
+        let reply = await observedReply(
             result: result,
             description: description,
             unverifiedDescription: unverifiedDescription,
             before: before,
             afterPart: afterPart,
             pointerTarget: pointerTarget,
-            pressed: pressed, surface: surface,
+            pressed: pressed ?? pictured?.target, surface: surface,
             imageTargeted: body["image_frame"] != nil,
             point: body["x"]?.doubleValue.flatMap { x in body["y"]?.doubleValue.flatMap { MacPointerPosition(x: x, y: $0) } }
-        , turn: turn, context: context))
+        , turn: turn, context: context)
+        guard let pictured, let before, reply.ok, Self.didAsDeclared(reply), reply.detail["observed_after"] == .bool(true),
+              let after = context.actSight?.last, after.percept != nil, after.window?.nativeWindow != nil else { return reply }
+        return await learned(reply, handle: pictured.target.handle, byPointer: true, before: before, was: pictured.was, context: context)
     }
     static func unknownVerb(_ rawVerb: String, target: String) -> MacFourVerbsReply? {
         var name = parseVerb(rawVerb).0
@@ -401,7 +357,7 @@ extension MacFourVerbs {
             ok: false,
             text: "No \"\(rawVerb.trimmingCharacters(in: .whitespacesAndNewlines))\" verb. Use: "
                 + verbs.joined(separator: ", ") + ". Nothing moved.",
-            detail: ["error": .string("unknown_verb"), "verb": .string(rawVerb), "owner_front_changed": .bool(false)]
+            detail: ["error": .string("unknown_verb"), "verb": .string(rawVerb)]
         )
     }
     static func keySpec(_ target: String) -> String? {

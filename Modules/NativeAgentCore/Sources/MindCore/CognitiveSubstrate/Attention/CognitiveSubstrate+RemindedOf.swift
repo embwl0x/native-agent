@@ -1,118 +1,69 @@
 import Foundation
 import NativeAgentCore
-import PersistenceCore
 
-// Blueprint: | `CognitiveSubstrate+RemindedOf.swift` | `CognitiveSubstrate`: cached association, cadence and revalidation |
+// Blueprint: | `CognitiveSubstrate+RemindedOf.swift` | A felt care and the request's verified readings meet at one exchange, with a single repeat key and room for both signs |
 
-public struct CognitiveRecalledMoment: Sendable, Equatable, Identifiable {
-    public let id: String
-    public let careID: UUID
-    public let text: String
-    public let valence: Double
-    public let occurredAt: Date
-    public let score: Double
-
-    public init(careID: UUID, text: String, valence: Double, occurredAt: Date, score: Double) {
-        self.id = Self.identity(careID: careID, occurredAt: occurredAt)
-        self.careID = careID
-        self.text = text
-        self.valence = valence.clampedSigned()
-        self.occurredAt = occurredAt
-        self.score = score.clamped01()
-    }
-
-    static func identity(careID: UUID, occurredAt: Date) -> String {
-        "\(careID.uuidString)@\(String(format: "%.0f", occurredAt.timeIntervalSince1970.rounded(.towardZero) + 0))"
-    }
-
-    var valenceSign: Int {
-        if valence > 0 { return 1 }
-        if valence < 0 { return -1 }
-        return 0
-    }
-
-    fileprivate func canSurface(at now: Date, since surfaced: [String: Date]) -> Bool {
-        guard let last = surfaced[id] else { return true }
-        return now.timeIntervalSince(last) >= CognitiveSubstrate.remindedOfRepeatWindow
-    }
+package enum CognitiveReminderRead: TurnPart {
+    package typealias Match = (care: UUID, source: String, pointer: String, atom: ContextAtomID, at: Date, positive: Bool, detail: String, rank: Double)
+    package typealias Result = (matches: [Match], unavailable: [String])
+    package typealias Reader = @Sendable ([CognitiveCare]) async -> Result
+    package static let unset: Reader? = nil
 }
 
 extension CognitiveSubstrate {
-
-
     static let remindedOfMinTurns = 6
     static let remindedOfValenceFloor = 0.35
     static let remindedOfRepeatWindow: TimeInterval = 24 * 60 * 60
-    static let remindedOfMaximumCharacters = 120
+    static let reminderPrefix = "- I recall "
+    static let reminderLineCharacters = 144
 
-
-    func remindedOfCapsuleLine(for moment: CognitiveRecalledMoment, at now: Date) -> String? {
-        guard let detail = remindedOfDetail(for: moment, at: now) else { return nil }
-        let line = capsuleLineText("- Reminded of: \(detail.text) (\(detail.age))", maxCharacters: 200)
-        guard line.hasPrefix("- Reminded of:") else { return nil }
-        return line
+    package struct Reminder: Sendable, Equatable {
+        let id: String
+        let line: String
+        let care: UUID
+        let rank: Double
+        package let pointer: String
+        package let atoms: [ContextAtomID]
     }
 
-    func remindedOfDetail(for moment: CognitiveRecalledMoment, at now: Date) -> (text: String, age: String)? {
-        let text = capsuleSignalText(
-            moment.text, maxCharacters: Self.remindedOfMaximumCharacters)
-        guard isUsefulCapsuleSignalText(text) else { return nil }
-        let age = Self.remindedOfAgePhrase(from: moment.occurredAt, at: now)
-        return (text, age)
-    }
-
-    static func remindedOfAgePhrase(from occurredAt: Date, at now: Date) -> String {
-        let elapsed = max(0, now.timeIntervalSince(occurredAt))
-        switch elapsed {
-        case ..<(12 * 3_600):
-            let hour = Calendar.current.component(.hour, from: occurredAt)
-            return hour < 12 ? "this morning" : "earlier today"
-        case ..<(36 * 3_600):
-            return "yesterday"
-        case ..<(7 * 24 * 3_600):
-            return "\(Int((elapsed / 86_400).rounded())) days ago"
-        default:
-            let components = Calendar.current.dateComponents(
-                [.month, .year], from: occurredAt)
-            guard let month = components.month, (1...12).contains(month) else {
-                return "a while back"
-            }
-            let name = Self.monthNames[month - 1]
-            let thisYear = Calendar.current.component(.year, from: now)
-            if let year = components.year, year != thisYear {
-                return "in \(name) \(year)"
-            }
-            return "in \(name)"
-        }
-    }
-
-    static let monthNames = [
-        "January", "February", "March", "April", "May", "June",
-        "July", "August", "September", "October", "November", "December",
-    ]
-
-
-    func remindedOfSelection(
-        from cares: [(care: CognitiveCare, cosine: Double)],
-        familySign: Int,
-        at now: Date,
-        surfaced: [String: Date]
-    ) -> CognitiveRecalledMoment? {
-        guard familySign != 0 else { return nil }
-        return cares
-            .compactMap { touched -> CognitiveRecalledMoment? in
-                for movement in touched.care.story.reversed() where movement.moved != 0 && !movement.note.isEmpty {
-                    let moment = CognitiveRecalledMoment(careID: touched.care.id, text: movement.note, valence: movement.moved,
-                                                         occurredAt: movement.at, score: touched.cosine)
-                    if moment.valenceSign == familySign, moment.canSurface(at: now, since: surfaced),
-                       remindedOfCapsuleLine(for: moment, at: now) != nil { return moment }
+    func reminder(among matches: [CognitiveReminderRead.Match], outside frame: Set<String>,
+                  at now: Date, since state: CognitiveCapsulePresentationState) -> Reminder? {
+        guard !matches.isEmpty, Self.remindedOfCadenceAllows(capsulePresentationState) else { return nil }
+        for lead in matches where lead.at <= now && !frame.contains(lead.source) {
+            let id = lead.care.uuidString + "@" + lead.source
+            guard id.utf8.count <= CognitiveCapsulePresentationState.remindedOfKeyBytes else { continue }
+            let last = [state.remindedOfSurfaced[id], capsulePresentationState.remindedOfSurfaced[id]].compactMap { $0 }.max()
+            if let last, now.timeIntervalSince(last) < Self.remindedOfRepeatWindow { continue }
+            let pointer = " [\(lead.pointer)]"
+            let room = Self.reminderLineCharacters - Self.reminderPrefix.count - pointer.count
+            guard room >= 8 else { continue }
+            let detail = capsuleSignalText(lead.detail, maxCharacters: CognitiveCare.noteCharacters)
+            guard isUsefulCapsuleSignalText(detail) else { continue }
+            var text = Self.reminderExcerpt(detail, room: room)
+            var atoms = [lead.atom]
+            let available = room - 7
+            if available >= 16, let opposite = matches.first(where: {
+                $0.care == lead.care && $0.source == lead.source && $0.positive != lead.positive && $0.at <= now
+            }) {
+                let other = capsuleSignalText(opposite.detail, maxCharacters: CognitiveCare.noteCharacters)
+                if isUsefulCapsuleSignalText(other) {
+                    let first = min(detail.count, max(available / 2, available - other.count))
+                    let left = Self.reminderExcerpt(detail, room: first)
+                    let right = Self.reminderExcerpt(other, room: available - left.count)
+                    text = lead.positive ? "+ \(left) / − \(right)" : "− \(left) / + \(right)"
+                    atoms.append(opposite.atom)
                 }
-                return nil
             }
-            .max { lhs, rhs in
-                if lhs.score != rhs.score { return lhs.score < rhs.score }
-                return lhs.id > rhs.id
-            }
+            let age = ContextMemoryLead.ageTag(recordedAt: lead.at, now: now, calendar: .current)
+            if text.count + 1 + age.count <= room { text += " " + age }
+            return Reminder(id: id, line: Self.reminderPrefix + text + pointer, care: lead.care,
+                            rank: lead.rank, pointer: lead.pointer, atoms: atoms)
+        }
+        return nil
+    }
+
+    private static func reminderExcerpt(_ text: String, room: Int) -> String {
+        text.count <= room ? text : MemoryTextClip.wordClip(text, cap: room - 1) + "…"
     }
 
     static func remindedOfCadenceAllows(_ state: CognitiveCapsulePresentationState) -> Bool {
@@ -133,58 +84,61 @@ extension CognitiveSubstrate {
         for victim in victims { ledger.removeValue(forKey: victim) }
     }
 
-
-    func remindedOfMoment(
+    func reminderMatches(
         for request: CognitiveCapsuleRequest,
         from read: CognitiveFrozenRead,
         among reachable: [CognitiveCare],
         felt: inout (signals: FeltSignals, fingerprint: FeltLineRender?)?,
         unreadable: inout [String],
         turn: Turn
-    ) async -> CognitiveRecalledMoment? {
-        guard read.configuration.enabled,
+    ) async -> [CognitiveReminderRead.Match] {
+        guard let reader = turn[CognitiveReminderRead.self],
+              !request.userMessage.allSatisfy(\.isWhitespace),
+              read.configuration.enabled,
               read.configuration.capsuleInjectionEnabled,
               request.mode == .inject,
-              request.resolvedTurnKind == .live else { return nil }
-        guard Self.remindedOfCadenceAllows(read.capsulePresentationState) else { return nil }
+              request.resolvedTurnKind == .live else { return [] }
+        guard Self.remindedOfCadenceAllows(read.capsulePresentationState) else { return [] }
 
-        let items = read.workspace.items.filter { capsuleEligibleWorkspaceNode($0.node) }
-        guard let signals = feltSignalsForCapsule(
-            from: items,
-            request: request,
-            frozenRead: read) else { return nil }
-        let fingerprint = feltFingerprintLine(
-            signals: signals,
-            workspaceItems: items,
-            reachable: reachable,
-            request: request,
-            from: read,
-            turn: turn)
-        felt = (signals, fingerprint)
-        guard let fingerprint else { return nil }
-        guard fingerprint.carriedObject
-                || abs(signals.valence) >= Self.remindedOfValenceFloor else { return nil }
-        let sign = Self.feltFamilySign(fingerprint.family)
-        guard sign != 0 else { return nil }
+        let query: String
+        if read.configuration.replyFeelings {
+            let items = read.workspace.items.filter { capsuleEligibleWorkspaceNode($0.node) }
+            guard let signals = feltSignalsForCapsule(
+                from: items,
+                request: request,
+                frozenRead: read) else { return [] }
+            let fingerprint = feltFingerprintLine(
+                signals: signals,
+                workspaceItems: items,
+                reachable: reachable,
+                request: request,
+                from: read,
+                turn: turn)
+            felt = (signals, fingerprint)
+            guard let fingerprint else { return [] }
+            guard fingerprint.carriedObject
+                    || abs(signals.valence) >= Self.remindedOfValenceFloor else { return [] }
+            guard Self.feltFamilySign(fingerprint.family) != 0 else { return [] }
+            query = fingerprint.text
+        } else {
+            query = request.userMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
 
         let cosines: [UUID: Double]
         do {
-            guard let scores = try await careCosines(to: fingerprint.text, among: reachable, turn: turn) else { return nil }
+            guard let scores = try await careCosines(to: query, among: reachable, turn: turn) else { return [] }
             cosines = scores
-        } catch { unreadable.append("recalled care meaning (" + error.localizedDescription + ")"); oweCareEmbedding(error); return nil }
-        return remindedOfSelection(
-            from: Self.caresStandingOut(cosines, among: reachable),
-            familySign: sign,
-            at: read.fixedAt,
-            surfaced: read.capsulePresentationState.remindedOfSurfaced)
-    }
-
-    func revalidatedRemindedOf(
-        _ moment: CognitiveRecalledMoment,
-        against read: CognitiveFrozenRead
-    ) -> CognitiveRecalledMoment? {
-        let live = capsulePresentationState
-        guard Self.remindedOfCadenceAllows(live) else { return nil }
-        return moment.canSurface(at: read.fixedAt, since: live.remindedOfSurfaced) ? moment : nil
+        } catch { unreadable.append("recalled care meaning (" + error.localizedDescription + ")"); careMeaningUnread(error); return [] }
+        let touched = Self.caresStandingOut(cosines, among: reachable).map(\.care)
+        guard !touched.isEmpty else { return [] }
+        let reading = await reader(touched)
+        unreadable += reading.unavailable
+        return reading.matches.sorted { lhs, rhs in
+            if lhs.care != rhs.care {
+                let left = cosines[lhs.care] ?? 0, right = cosines[rhs.care] ?? 0
+                return left != right ? left > right : lhs.care.uuidString < rhs.care.uuidString
+            }
+            return lhs.rank != rhs.rank ? lhs.rank > rhs.rank : lhs.atom < rhs.atom
+        }
     }
 }

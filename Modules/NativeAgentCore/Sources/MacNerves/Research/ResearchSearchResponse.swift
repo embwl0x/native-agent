@@ -40,7 +40,8 @@ public struct ResearchSearchResponse: Sendable, Equatable {
         catch { throw ResearchClientError.malformedResponse("SearXNG body is not JSON: \(error)") }
         guard case .object(let payload) = parsed else { throw ResearchClientError.malformedResponse("SearXNG body is not a JSON object") }
         guard case .array(let items)? = payload["results"] else { throw ResearchClientError.malformedResponse("SearXNG results is missing or is not an array") }
-        var rows: [ResearchSearchResult] = []
+        var laneIndex: [String: Int] = [:]
+        var lanes: [[ResearchSearchResult]] = []
         var gaps: [String] = []
         for (index, item) in items.enumerated() {
             try Task.checkCancellation()
@@ -85,23 +86,27 @@ public struct ResearchSearchResponse: Sendable, Equatable {
                 let date: String?
                 do { date = try optionalString("publishedDate") }
                 catch { gaps.append(error.localizedDescription); date = nil }
-                rows.append(ResearchSearchResult(title: title, url: url, snippet: content, source: source, publishedDate: date))
+                let engine = source?.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                let lane = laneIndex[engine] ?? lanes.count
+                if lane == lanes.count {
+                    laneIndex[engine] = lane
+                    lanes.append([])
+                }
+                lanes[lane].append(ResearchSearchResult(title: title, url: url, snippet: content, source: source, publishedDate: date))
             } catch let error as ResearchClientError {
                 gaps.append(error.localizedDescription)
             }
         }
-        var lanes: [(engine: String, rows: [ResearchSearchResult])] = []
-        for row in rows {
-            let engine = row.source?.split(separator: ",").first.map(String.init) ?? ""
-            if let lane = lanes.firstIndex(where: { $0.engine == engine }) { lanes[lane].rows.append(row) }
-            else { lanes.append((engine, [row])) }
-        }
         var results: [ResearchSearchResult] = []
+        var active = Array(lanes.indices)
         var round = 0
-        while lanes.contains(where: { round < $0.rows.count }) {
-            for lane in lanes where round < lane.rows.count { results.append(lane.rows[round]) }
+        while !active.isEmpty {
+            try Task.checkCancellation()
+            for index in active { results.append(lanes[index][round]) }
             round += 1
+            active.removeAll { lanes[$0].count == round }
         }
+
         let engines: [JSONValue]
         switch payload["unresponsive_engines"] {
         case .array(let values)?: engines = values
@@ -185,9 +190,6 @@ public struct ResearchSearchResponse: Sendable, Equatable {
     public func toJSON() -> JSONValue {
         var obj: [String: JSONValue] = ["results": .array(results.map { $0.toJSON() })]
         obj["gaps"] = .array(gaps.map(JSONValue.string))
-        let remote = hasContent || !unresponsiveEngines.isEmpty || !suggestions.isEmpty || !corrections.isEmpty
-        obj["untrusted_remote_data"] = .bool(remote)
-        if remote { obj["agent"] = .string("web") }
         if !answers.isEmpty { obj["answers"] = .array(answers.map(JSONValue.string)) }
         if !infoboxes.isEmpty { obj["infoboxes"] = .array(infoboxes) }
         if !suggestions.isEmpty { obj["suggestions"] = .array(suggestions.map(JSONValue.string)) }

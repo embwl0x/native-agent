@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ContextPacket.swift` | Context packet, expandable pointers, safe representation leads and retained memory roots |
+// Blueprint: | `ContextPacket.swift` | Context packet, expandable pointers, safe representation leads, the matched passage of a long memory, the memory an item is close to and retained memory roots |
 public struct ContextAtomPointer: Codable, Equatable, Sendable {
     public let atomID: ContextAtomID
     public let sourceID: ContextSourceID
@@ -32,6 +32,7 @@ public struct ContextAtomPointer: Codable, Equatable, Sendable {
 public enum ContextPacketRepresentation: String, Codable, Sendable {
     case body
     case deterministicSummary = "deterministic_summary"
+    case passage
 }
 public struct ContextPacketItem: Codable, Equatable, Sendable {
     public let pointer: ContextAtomPointer
@@ -43,6 +44,8 @@ public struct ContextPacketItem: Codable, Equatable, Sendable {
     public let recordedAt: Date?
     public let roots: [MemoryRoot]?
     public let untrustedSources: [String]?
+    public internal(set) var closeTo: ContextAtomID?
+    public internal(set) var moreLikeIt: Int?
 
     public init(
         pointer: ContextAtomPointer,
@@ -86,7 +89,7 @@ public struct ContextPacketItem: Codable, Equatable, Sendable {
 }
 extension ContextPacketItem {
     public func isExpandable(thresholdChars: Int) -> Bool {
-        representation == .deterministicSummary || expansionLead(thresholdChars: thresholdChars) != nil
+        representation != .body || expansionLead(thresholdChars: thresholdChars) != nil
     }
     public func expansionLead(thresholdChars: Int) -> String? {
         guard thresholdChars > 0, text.count > thresholdChars else { return nil }

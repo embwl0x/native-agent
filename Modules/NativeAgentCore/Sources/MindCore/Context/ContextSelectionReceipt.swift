@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `ContextSelectionReceipt.swift` | Selection degraded sources, budget, index and explicit current receipt evidence |
+// Blueprint: | `ContextSelectionReceipt.swift` | Selection degraded sources, budget and explicit current receipt evidence |
 public struct ContextDegradedSourceNotice: Codable, Equatable, Sendable {
     public let sourceID: ContextSourceID
     public let reason: String
@@ -14,26 +14,6 @@ public struct ContextBudgetUsage: Codable, Equatable, Sendable {
     public let characterLimit: Int
     public let usedCharacters: Int
     public let mandatoryCharacters: Int
-}
-public struct ContextSelectionIndexEntry: Equatable, Sendable {
-    public let bodyTokens: Set<String>
-    public let searchableTokens: Set<String>
-    public let normalizedSearchableText: String
-
-    public init(atom: ContextAtomDraft) {
-        let metadata = [atom.deterministicSummary].compactMap { $0 }
-            + atom.headingPath
-            + atom.triggers
-            + atom.entities.flatMap { [$0.id, $0.label] }
-        let searchableText = ([atom.body] + metadata).joined(separator: " ")
-        let bodyTokens = ContextLexicalTokenizer.tokens(atom.body)
-        var searchableTokens = bodyTokens
-        searchableTokens.formUnion(ContextLexicalTokenizer.tokens(metadata.joined(separator: " ")))
-        let normalizedSearchableText = searchableText.lowercased()
-        self.bodyTokens = bodyTokens
-        self.searchableTokens = searchableTokens
-        self.normalizedSearchableText = normalizedSearchableText
-    }
 }
 public enum ContextSelectionLatencyProvenance: String, Codable, Equatable, Sendable {
     case monotonicClock = "monotonic_clock"
@@ -59,12 +39,9 @@ public struct ContextSelectionReceipt: Equatable, Sendable {
     public let selectionLatencyProvenance: ContextSelectionLatencyProvenance?
     public let memoryPopulation: Int
     public let memoryRelevanceFloor: Double?
-    public let memoryRestFloor: Double?
     public let memoryFloorDroppedCount: Int
     public internal(set) var memoryRecall: [ContextMemoryRecallScore]
     public let withheldAgreements: [ContextAtomID: String]
-    public let belowCosineFloorAtomIDs: [ContextAtomID]
-    public let retoldMemory: [ContextAtomID: ContextAtomID]
 }
 extension ContextSelectionReceipt: Codable {
     private enum CodingKeys: String, CodingKey {
@@ -74,7 +51,7 @@ extension ContextSelectionReceipt: Codable {
         case budget, degradedSources, cacheState
         case measuredSelectionMicroseconds, selectionLatencyProvenance
         case memoryFloorDroppedCount, memoryRecall, memoryPopulation
-        case memoryRelevanceFloor, memoryRestFloor, withheldAgreements, belowCosineFloorAtomIDs, retoldMemory
+        case memoryRelevanceFloor, withheldAgreements
     }
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -101,7 +78,6 @@ extension ContextSelectionReceipt: Codable {
             ),
             memoryPopulation: try values.decode(Int.self, forKey: .memoryPopulation),
             memoryRelevanceFloor: try values.decodeIfPresent(Double.self, forKey: .memoryRelevanceFloor),
-            memoryRestFloor: try values.decodeIfPresent(Double.self, forKey: .memoryRestFloor),
             memoryFloorDroppedCount: try values.decode(
                 Int.self,
                 forKey: .memoryFloorDroppedCount
@@ -110,9 +86,7 @@ extension ContextSelectionReceipt: Codable {
                 [ContextMemoryRecallScore].self,
                 forKey: .memoryRecall
             ),
-            withheldAgreements: try values.decodeIfPresent([ContextAtomID: String].self, forKey: .withheldAgreements) ?? [:],
-            belowCosineFloorAtomIDs: try values.decodeIfPresent([ContextAtomID].self, forKey: .belowCosineFloorAtomIDs) ?? [],
-            retoldMemory: try values.decodeIfPresent([ContextAtomID: ContextAtomID].self, forKey: .retoldMemory) ?? [:]
+            withheldAgreements: try values.decodeIfPresent([ContextAtomID: String].self, forKey: .withheldAgreements) ?? [:]
         )
     }
     public func encode(to encoder: any Encoder) throws {
@@ -138,10 +112,7 @@ extension ContextSelectionReceipt: Codable {
         try values.encode(memoryRecall, forKey: .memoryRecall)
         try values.encode(memoryPopulation, forKey: .memoryPopulation)
         try values.encodeIfPresent(memoryRelevanceFloor, forKey: .memoryRelevanceFloor)
-        try values.encodeIfPresent(memoryRestFloor, forKey: .memoryRestFloor)
         try values.encode(withheldAgreements, forKey: .withheldAgreements)
-        try values.encode(belowCosineFloorAtomIDs, forKey: .belowCosineFloorAtomIDs)
-        try values.encode(retoldMemory, forKey: .retoldMemory)
     }
 }
 public struct ContextMemoryRecallScore: Codable, Equatable, Sendable {
@@ -157,16 +128,19 @@ public struct ContextMemoryRecallScore: Codable, Equatable, Sendable {
     public let atomID: ContextAtomID
     public let relevance: Double?
     public let reachability: Double
-    public let rested: Bool
+    public let served: Double?
+    public let passed: Bool
     public let rank: Double?
     public let reading: Reading?
+    package var comparison: String?
     public internal(set) var associationSeed: ContextAtomID?
 
-    public init(atomID: ContextAtomID, relevance: Double?, reachability: Double, rested: Bool, rank: Double? = nil, reading: Reading? = nil) {
+    public init(atomID: ContextAtomID, relevance: Double?, reachability: Double, served: Double? = nil, passed: Bool, rank: Double? = nil, reading: Reading? = nil) {
         self.atomID = atomID
         self.relevance = relevance
         self.reachability = reachability
-        self.rested = rested
+        self.served = served
+        self.passed = passed
         self.rank = rank
         self.reading = reading
     }

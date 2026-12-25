@@ -47,7 +47,7 @@ public struct CognitiveSchemaProposal: Sendable, Equatable, Identifiable {
         didSet { verdict = CognitiveGrowthOutcome(decision: decision) }
     }
     private(set) var verdict: CognitiveGrowthOutcome = .unavailable
-    public var replacementDescription: String = REMReplacement.describe(nil)
+    public var replacementDescription: String?
     public var status: CognitiveSchemaProposalStatus {
         switch verdict {
         case .proposed: return .proposed

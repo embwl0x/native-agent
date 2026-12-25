@@ -28,43 +28,19 @@ public struct TurnQuietHoursWindow: Sendable, Equatable {
     }
 
     public static func checkedRead(dataRoot: URL) throws -> TurnQuietHoursWindow? {
-        do {
-            let window = try readPreferences(dataRoot: dataRoot)
-            RepairOwed.settle(dataRoot, operation: "clock.quiet_hours", evidence: .init(source: "user_prefs.json", id: "quiet_hours"))
-            return window
-        } catch {
-            reportUnavailable(error, dataRoot: dataRoot)
-            throw error
-        }
+        do { return try quietHours(preferences(dataRoot).read()) }
+        catch let error as ToolFailureError { throw error }
+        catch { throw unavailable(error.localizedDescription) }
     }
 
     public static func write(_ window: TurnQuietHoursWindow?, dataRoot: URL) throws {
-        let url = dataRoot.appendingPathComponent("user_prefs.json")
-        try CredentialFileLock.withLock(url) {
-            let read = Result { try preferences(at: url) }
-            var root = (try? read.get()) ?? [:]
-            let validation = Result { _ = try quietHours(read.get()) }
-            root["quiet_hours"] = window.map { .object(["start": .int(Int64($0.startHour)), "end": .int(Int64($0.endHour))]) }
-            let bytes = try JSONValue.object(root).serializedData(pretty: true)
-            try DurableFiles.writeDataAtomicDurable(bytes, to: url, replacingDamaged: (try? validation.get()) == nil)
+        try preferences(dataRoot).edit(.startOver) {
+            $0["quiet_hours"] = window.map { .object(["start": .int(Int64($0.startHour)), "end": .int(Int64($0.endHour))]) }
         }
-        RepairOwed.settle(dataRoot, operation: "clock.quiet_hours", evidence: .init(source: "user_prefs.json", id: "quiet_hours"))
     }
 
-    private static func readPreferences(dataRoot: URL) throws -> TurnQuietHoursWindow? {
-        let url = dataRoot.appendingPathComponent("user_prefs.json")
-        return try quietHours(preferences(at: url))
-    }
-
-    private static func preferences(at url: URL) throws -> [String: JSONValue] {
-        do {
-            guard case .object(let root) = try JSONValue.parse(Data(contentsOf: url)) else {
-                throw unavailable("The preferences are not an object.")
-            }
-            return root
-        } catch let error as CocoaError where error.isFileAbsent { return [:] }
-        catch let error as ToolFailureError { throw error }
-        catch { throw unavailable(error.localizedDescription) }
+    private static func preferences(_ dataRoot: URL) -> Kept<[String: JSONValue]> {
+        .at(dataRoot.appendingPathComponent("user_prefs.json"), empty: [:], form: .object(pretty: true) { _ = try quietHours($0) })
     }
 
     private static func quietHours(_ root: [String: JSONValue]) throws -> TurnQuietHoursWindow? {
@@ -79,13 +55,8 @@ public struct TurnQuietHoursWindow: Sendable, Equatable {
 
     private static func unavailable(_ reason: String) -> ToolFailureError {
         ToolFailureError("Quiet hours are unavailable: \(reason) Set them again with quiet_hours.set, or quiet_hours.clear, so held deliveries can be decided.",
-            effects: .none, owner: "user_prefs.json", code: "quiet_hours_unavailable", recovery: .repair)
-    }
-
-    private static func reportUnavailable(_ error: Error, dataRoot: URL) {
-        RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "clock.quiet_hours",
-            owner: "user_prefs.json", words: error.localizedDescription,
-            nextCall: ToolFailureError.call("app", ["action": .string("quiet_hours.clear")]))
+            effects: .none, owner: "user_prefs.json", nextCall: ToolFailureError.call("app", ["action": .string("quiet_hours.clear")]),
+            code: "quiet_hours_unavailable", recovery: .repair)
     }
 
     private static func intValue(_ raw: JSONValue?) -> Int? {

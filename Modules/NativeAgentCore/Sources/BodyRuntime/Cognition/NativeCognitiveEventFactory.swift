@@ -77,7 +77,7 @@ enum NativeCognitiveEventFactory {
                 kind = .toolStarted
                 importance = 0.62
             }
-        case .failed, .blocked, .expired:
+        case .failed, .expired:
             kind = .toolFailed
             importance = 0.8
         case .running, .ready, .awaitingApproval, .waitingExternal:
@@ -86,6 +86,9 @@ enum NativeCognitiveEventFactory {
         case .cancelled:
             kind = .toolCancelled
             importance = 0.3
+        case .blocked:
+            kind = model.verification == .notStarted ? .toolCancelled : .toolFailed
+            importance = model.verification == .notStarted ? 0.3 : 0.8
         case .unknown:
             return nil
         }

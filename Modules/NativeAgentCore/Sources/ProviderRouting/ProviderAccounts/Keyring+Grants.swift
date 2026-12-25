@@ -50,7 +50,13 @@ extension Keyring {
         return true
     }
 
-    public static func grant(_ name: String, value: String, hosts: [String], programs: [String],
+    public static func granted(_ entry: Entry, _ ask: InlineInteraction.SecretAsk) throws -> Bool {
+        let reaches = InlineInteraction.SecretAsk.destinations(entry.hosts, entry.programs.map(\.path))
+        return try entry.signIn?.grant == ask.signIn?.grant && Set(ask.stops ?? []).isDisjoint(with: reaches)
+            && granted(entry, hosts: ask.hosts, programs: ask.programs)
+    }
+
+    public static func grant(_ name: String, value: String, ask: InlineInteraction.SecretAsk,
                              renewal: Renewal? = nil, account: String? = nil, generation: Int,
                              open: @escaping @Sendable () async -> Bool) async throws {
         let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -62,7 +68,7 @@ extension Keyring {
             guard await open() else {
                 throw Refusal(code: "declined", message: "The card was answered before this finished, so nothing was kept.")
             }
-            try commitGrant(name, value: value, hosts: hosts, programs: programs, renewal: renewal, account: account, generation: generation)
+            try commitGrant(name, value: value, ask: ask, renewal: renewal, account: account, generation: generation)
         }
     }
 
@@ -72,9 +78,9 @@ extension Keyring {
         }
     }
 
-    private static func commitGrant(_ name: String, value: String, hosts: [String], programs: [String],
+    private static func commitGrant(_ name: String, value: String, ask: InlineInteraction.SecretAsk,
                                     renewal: Renewal?, account: String?, generation: Int) throws {
-        let bound = try programs.map { path in
+        let bound = try ask.programs.map { path in
             guard let identity = AgentHostCommandLines.identity(ofExecutable: path) else {
                 throw Refusal(code: "not_found", message: "\(path) could not be read to bind the grant to it.")
             }
@@ -82,8 +88,9 @@ extension Keyring {
         }
         try generations.withLock { revisions in
             try checkGrantGeneration(name, expected: generation, current: revisions[name, default: 0])
-            try save(name, Entry(value: value, hosts: Array(Set(hosts)).sorted(),
-                                 programs: bound.sorted { $0.path < $1.path }, renewal: renewal, at: Date(), account: account))
+            try save(name, Entry(value: value, hosts: Array(Set(ask.hosts)).sorted(),
+                                 programs: bound.sorted { $0.path < $1.path }, renewal: renewal, at: Date(), account: account,
+                                 signIn: ask.signIn))
             for earned in try kept() where earned.entry.earnedBy?.contains(name) == true { try remove(earned.name) }
             revisions[name, default: 0] += 1
         }
@@ -105,10 +112,15 @@ extension Keyring {
             if let held = try entry(name), held.earnedBy == nil {
                 throw Refusal(code: "bad_input", message: "\(name) is a secret the user granted; keep an earned credential under another name.")
             }
-            let granted = try parents.compactMap { try entry($0) }
+            var sources = Set<String>()
+            let granted = try parents.compactMap { parent -> Entry? in
+                let grant = try entry(parent)
+                sources.formUnion(grant?.earnedBy ?? [parent])
+                return grant
+            }
             try save(name, Entry(value: value, hosts: Array(Set(granted.flatMap(\.hosts))).sorted(),
                                  programs: Array(Set(granted.flatMap(\.programs))).sorted { $0.path < $1.path }, renewal: nil, at: Date(),
-                                 earnedBy: Array(Set(zip(parents, try parents.map { try entry($0) }).flatMap { $1?.earnedBy ?? [$0] })).sorted()))
+                                 earnedBy: sources.sorted()))
         }
     }
 

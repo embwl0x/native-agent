@@ -7,21 +7,29 @@ import UIKit
 // Blueprint: | `PhoneThinkingLight.swift` | Mac-published turn activity indicator and animation |
 
 struct PhoneThinkingLight: View {
-    let correlationIDs: Set<String>
-    private let activity = PhoneTurnActivity.shared
+    @Environment(PairedMacClient.self) private var client
     @AppStorage(HazeColor.key) private var colorRaw = HazeColor.defaultValue.rawValue
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        if !activity.workingIDs.isDisjoint(with: correlationIDs) {
-            PhoneShimmer(color: UIColor(HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: false)),
-                moving: !reduceMotion && scenePhase == .active)
-                .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+        if PhoneTurnActivity.shared.display(for: client).working {
+            PhoneThinkingGlow(color: UIColor(HazeColor(stored: colorRaw).control(dark: colorScheme == .dark, labelled: false)))
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
+    }
+}
+
+private struct PhoneThinkingGlow: View {
+    let color: UIColor
+    @State private var awake = UIApplication.shared.applicationState == .active
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        PhoneShimmer(color: color, moving: !reduceMotion && awake)
+            .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in awake = true }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in awake = false }
     }
 }
 

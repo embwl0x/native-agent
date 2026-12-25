@@ -24,7 +24,9 @@ public struct ProviderRoutingSnapshot: Sendable, Codable, Equatable {
     public let revision: Double
     public let preferences: [String: SurfacePreference]
     public let activeProviders: [String: String]
+    public let pinnedProviders: [String: String]?
     public let pinnedModels: [String: String]
+    public let telegramPinDiffers: Bool?
     public var modelOverrideSurfaces: Set<String> {
         Set(pinnedModels.keys).union(preferences.keys.filter { surface in
             surface != "chat" && (preferences[surface]?.model != preferences["chat"]?.model
@@ -37,13 +39,17 @@ public struct ProviderRoutingSnapshot: Sendable, Codable, Equatable {
         preferences: [String: SurfacePreference],
         activeProviders: [String: String],
         pinnedModels: [String: String],
+        pinnedProviders: [String: String]? = nil,
+        telegramPinDiffers: Bool? = nil,
         unusablePicks: [String: String] = [:],
         revision: Double = 0
     ) {
         self.revision = revision
         self.preferences = preferences
         self.activeProviders = activeProviders
+        self.pinnedProviders = pinnedProviders
         self.pinnedModels = pinnedModels
+        self.telegramPinDiffers = telegramPinDiffers
         self.unusablePicks = unusablePicks
     }
 }

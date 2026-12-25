@@ -8,7 +8,7 @@ import SenseCore
 final class AgentWorkspaceArrivalMonitor: Sendable {
     private let state = Mutex((dirty: Set(["agents", "human", "bots"]), watcher: Optional<FileChangeWatcher>.none))
     init(dataRoot: URL) {
-        let paths = ["agents": "agents/conversations.json", "human": "chat/sessions.json",
+        let paths = ["agents": AgentConversationStore.relativePath, "human": "chat/sessions.json",
                  "bots": "bots/shelf-index.json"]
             .mapValues { dataRoot.appendingPathComponent($0) }
         let watcher = FileChangeWatcher(paths: Array(paths.values)) { [weak self] path in

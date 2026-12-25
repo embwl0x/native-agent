@@ -2,7 +2,7 @@ import Foundation
 import Dispatch
 import Darwin
 import Synchronization
-// Blueprint: | `FaceLink+Pipe.swift` | Ordered binary framing and parent/child pipe I/O |
+// Blueprint: | `FaceLink+Pipe.swift` | Ordered binary framing and parent/child pipe I/O; a write the other side is no longer there for ends writing only, and what it said last is read to its end |
 
 extension FaceLink {
     public struct Requests: Sendable {
@@ -124,6 +124,9 @@ extension FaceLink {
                 do {
                     try await io.write(write.data, beginWrite: write.beginWrite)
                     write.continuation.resume()
+                } catch FaceWireError.io(EPIPE) {
+                    write.continuation.resume(throwing: FaceWireError.io(EPIPE))
+                    endWriting(FaceWireError.io(EPIPE))
                 } catch {
                     write.continuation.resume(throwing: error)
                     await end(error)
@@ -133,12 +136,16 @@ extension FaceLink {
             writing = false
         }
 
-        private func end(_ cause: any Error) async {
+        private func endWriting(_ cause: any Error) {
             if failure == nil { failure = cause }
-            io.close()
             let waiting = pending
             pending.removeAll()
             for write in waiting { write.continuation.resume(throwing: cause) }
+        }
+
+        private func end(_ cause: any Error) async {
+            io.close()
+            endWriting(cause)
             await lifetime.end()
         }
 
@@ -244,7 +251,7 @@ private struct FaceFrameDecoder {
                 length = size
             }
             guard let length, buffer.endIndex - read >= length else { return frames }
-            frames.append(Data(buffer[read..<read + length]))
+            frames.append(buffer[read..<read + length])
             read += length
             self.length = nil
         }

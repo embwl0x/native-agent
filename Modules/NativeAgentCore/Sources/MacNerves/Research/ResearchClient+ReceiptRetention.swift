@@ -7,22 +7,11 @@ import Synchronization
 
 extension ResearchClient {
 
-    func trimTrailingSlash(_ s: String) -> String {
-        var out = s
-        while out.hasSuffix("/") { out.removeLast() }
-        return out
-    }
-
     func makeURL(base: String, path: String, query: [(String, String)]) -> URL? {
         var comps = URLComponents(string: base + path)
         comps?.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
         return comps?.url
     }
-
-    public nonisolated static func defaultDataRoot() -> URL {
-        PersistenceCore.defaultDataRoot()
-    }
-
 
     static let receiptRetentionLimit = 200
 
@@ -124,5 +113,43 @@ extension ResearchClient {
         for victim in receipts.dropFirst(Self.receiptRetentionLimit) {
             try fm.removeItem(at: victim.url)
         }
+    }
+}
+
+extension ResearchClient {
+    func receiptURL(_ id: String) -> URL {
+        receiptsDir.appendingPathComponent("source-\(id).json")
+    }
+
+    package func retainedPage(_ id: String, turn: Turn) throws -> ResearchFetchRecord {
+        try Task.checkCancellation()
+        let gone = ToolFailureError("I no longer have that HTTP receipt in this turn. A URL starts a fresh read.",
+            effects: .none, code: "web_receipt_unavailable")
+        guard let stamp = turn.webReceipt(id) else { throw gone }
+        let data: Data
+        do {
+            let file = try DurableFiles.openRegularFeed(receiptURL(id))
+            data = try file.read(upToCount: stamp.bytes + 1) ?? Data()
+        } catch let error as CocoaError where error.isFileAbsent {
+            throw gone
+        } catch {
+            throw ToolFailureError("I couldn’t read the HTTP receipt. " + error.localizedDescription,
+                effects: .none, code: "web_receipt_unreadable")
+        }
+        try Task.checkCancellation()
+        guard data.count == stamp.bytes, SHA256Hex.of(data) == stamp.digest,
+              case .object(var fields) = try JSONValue.parse(data),
+              fields.removeValue(forKey: "id") == .string(id),
+              case .string(let url)? = fields.removeValue(forKey: "url"),
+              case .string(let text)? = fields.removeValue(forKey: "text"),
+              case .string(let created)? = fields.removeValue(forKey: "createdAt") else {
+            throw ToolFailureError("The saved HTTP receipt changed. I can’t verify this edition.",
+                effects: .none, code: "web_receipt_changed")
+        }
+        let coverage = fields.removeValue(forKey: "coverage")
+        let receipt = fields.removeValue(forKey: "source_receipt")
+        let title = fields.removeValue(forKey: "title")?.stringValue
+        return ResearchFetchRecord(id: id, url: url, text: text, createdAt: created, verdict: fields,
+            retentionDirectory: receiptsDir, coverage: coverage, sourceReceipt: receipt, title: title)
     }
 }

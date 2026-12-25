@@ -202,7 +202,7 @@ private final class SharedFileChangeWatcherRegistry: Sendable {
             previous?.cancel()
             let (fd, targetFailure) = openEventPath(path, flags: O_EVTONLY)
             if fd >= 0 {
-                install(fd: fd, directory: false, mask: [.write, .extend, .rename, .delete, .revoke, .attrib, .link])
+                install(fd: fd, awaiting: nil, mask: [.write, .extend, .rename, .delete, .revoke, .attrib, .link])
                 return
             }
             let missing = targetFailure == ENOENT
@@ -227,7 +227,7 @@ private final class SharedFileChangeWatcherRegistry: Sendable {
                 failure = .init(path: path, code: parentFailure)
                 return
             }
-            install(fd: parentFD, directory: true, mask: [.write, .rename, .delete, .revoke])
+            install(fd: parentFD, awaiting: child, mask: [.write, .rename, .delete, .revoke])
             if recheck, missing, targetExists(child) {
                 arm(recheck: false)
                 if targetExists(path) {
@@ -237,14 +237,15 @@ private final class SharedFileChangeWatcherRegistry: Sendable {
             }
         }
 
-        private func install(fd: Int32, directory: Bool, mask: DispatchSource.FileSystemEvent) {
+        private func install(fd: Int32, awaiting child: URL?, mask: DispatchSource.FileSystemEvent) {
             let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
             source.setCancelHandler { close(fd) }
             source.setEventHandler { [weak self, weak source] in
                 guard let self, let source, !self.isStopped else { return }
                 let event = source.data
-                let deliver = self.registry?.delivery(self.key, flags: directory ? .write : event)
-                if directory {
+                if let child, event.isDisjoint(with: [.rename, .delete, .revoke]), !self.targetExists(child) { return }
+                let deliver = self.registry?.delivery(self.key, flags: child == nil ? event : .write)
+                if child != nil {
                     self.arm()
                     if self.targetExists(self.path) {
                         deliver?()

@@ -88,6 +88,7 @@ public enum MacMenuBar {
         }
         var items: [Item] = []
         var attributeGaps: [String] = []
+        var failure: String?
         var truncated = false
         var incomplete = false
         func cut() { truncated = true; incomplete = true }
@@ -110,18 +111,20 @@ public enum MacMenuBar {
         }
         func children(_ element: MacAXElementRef, role: String?) throws -> [MacAXElementRef] {
             try checkDeadline()
-            let list = try source.checkedChildList(of: element, role: role, context: context)
-            let limit = min(list.count, wantedPath == nil ? maxChildrenPerMenu : max(0, maxNodes - nodeCount))
-            let children = try source.checkedChildren(of: element, list: list, limit: limit, context: context)
-            guard children.count == limit else {
-                throw MacAccessibilityReader.NativeReadFailure(detail: "Menu child read was incomplete.")
+            return try MacAXAttributeRead.node(context: context) { context in
+                let list = try source.checkedChildList(of: element, role: role, context: context)
+                let limit = min(list.count, wantedPath == nil ? maxChildrenPerMenu : max(0, maxNodes - nodeCount))
+                let children = try source.checkedChildren(of: element, list: list, limit: limit, context: context)
+                guard children.count == limit else {
+                    throw MacAccessibilityReader.NativeReadFailure(detail: "Menu child read was incomplete.")
+                }
+                if list.count > children.count { cut() }
+                return children
             }
-            if list.count > children.count { cut() }
-            return children
         }
         func attributes(_ element: MacAXElementRef, path: [Int]) throws -> MacAXAttributes {
             try checkDeadline()
-            let attributes = try source.checkedAttributes(of: element, context: context)
+            let attributes = try MacAXAttributeRead.node(context: context) { try source.checkedAttributes(of: element, context: $0) }
             for gap in attributes.attributeGaps {
                 attributeGaps.append("\(path): \(gap)")
             }
@@ -140,6 +143,7 @@ public enum MacMenuBar {
 
         try enqueueChildren(root, role: nil, titles: [], indices: [])
         while let next = pending.popLast() {
+            do {
                 try checkDeadline()
                 guard nodeCount < maxNodes else { cut(); break }
                 nodeCount += 1
@@ -195,8 +199,15 @@ public enum MacMenuBar {
                 default:
                     continue
                 }
+            } catch {
+                try Task.checkCancellation()
+                cut()
+                if failure == nil { failure = error.localizedDescription }
+                attributeGaps.append("\(next.indices): \(error.localizedDescription)")
+                if context.readDeadline.map({ Date() >= $0 }) == true { break }
+            }
         }
-        return Reading(items: items, truncated: truncated, incomplete: incomplete, attributeGaps: attributeGaps)
+        return Reading(items: items, truncated: truncated, incomplete: incomplete, unavailable: items.isEmpty ? failure : nil, attributeGaps: attributeGaps)
     }
 
     static func cleanTitle(_ raw: String?) -> String? {
@@ -244,7 +255,9 @@ public enum MacMenuBar {
     }
 
     static func choice(_ item: Item, among items: [Item]) -> String {
-        let same = items.filter { $0.titlePath.map(normalized) == item.titlePath.map(normalized) }
+        guard items.count > 1 else { return item.display }
+        let path = item.titlePath.map(normalized)
+        let same = items.filter { $0.titlePath.map(normalized) == path }
         guard same.count > 1, let index = same.firstIndex(of: item) else { return item.display }
         return item.display + " [" + (index < occurrenceNames.count ? occurrenceNames[index] : "item \(index + 1)") + "]"
     }
@@ -256,17 +269,19 @@ public enum MacMenuBar {
             if groups[key] == nil { order.append(key) }
             groups[key, default: []].append(item)
         }
-        return order.flatMap { key -> [Item] in
-            let group = groups[key] ?? []
-            let enabled = group.filter { $0.enabled == true }
-            let available = enabled.isEmpty ? group : enabled
-            let preferred = available.filter(prefer)
-            let choices = preferred.isEmpty ? available : preferred
-            if choices.count == 1 || choices.first?.commandKey.map({ key in choices.allSatisfy { $0.commandKey == key } }) == true {
-                return Array(choices.prefix(1))
-            }
-            return choices
+        return order.flatMap { choices(in: groups[$0] ?? [], prefer: prefer) }
+    }
+
+    private static func choices(in group: [Item], prefer: (Item) -> Bool) -> [Item] {
+        guard group.count > 1 else { return group }
+        let enabled = group.filter { $0.enabled == true }
+        let available = enabled.isEmpty ? group : enabled
+        let preferred = available.filter(prefer)
+        let choices = preferred.isEmpty ? available : preferred
+        if let first = choices.first, let key = first.commandKey, choices.allSatisfy({ $0.commandKey == key }) {
+            return [first]
         }
+        return choices
     }
 
     public static func resolve(_ raw: String, among items: [Item], prefer: (Item) -> Bool = { _ in false }) -> Resolution {
@@ -275,8 +290,7 @@ public enum MacMenuBar {
         guard !wanted.isEmpty else { return .notFound }
         func levels(_ item: Item) -> [String] { item.titlePath.map(normalized) }
 
-        let sameDepth = items.filter { $0.titlePath.count == wanted.count }
-        let hits = uniqueCommands(sameDepth.filter { levels($0) == wanted }, prefer: prefer)
+        let hits = choices(in: items.filter { $0.titlePath.count == wanted.count && levels($0) == wanted }, prefer: prefer)
         if let occurrence = selected.occurrence {
             guard hits.indices.contains(occurrence - 1) else {
                 return .notFound
@@ -357,34 +371,35 @@ public enum MacMenuBar {
         }
     }
 
+    static func listing(_ reading: Reading, statesKnown: Bool, depth: Int) -> MenuListing {
+        let grouped = Dictionary(grouping: reading.items) { $0.titlePath.map(normalized) }
+            .mapValues { choices(in: $0, prefer: { _ in false }) }
+        return MenuListing(
+            paths: reading.items.map { item in
+                command(item, among: grouped[item.titlePath.map(normalized)] ?? [], depth: depth, statesKnown: statesKnown)
+            },
+            count: reading.items.count, truncated: reading.truncated, partial: reading.truncated ? true : nil, incomplete: reading.incomplete ? true : nil,
+            maxDepth: depth,
+            enabledState: statesKnown ? nil : "unknown until it's in front",
+            attributeGaps: reading.attributeGaps.isEmpty ? nil : reading.attributeGaps)
+    }
+
+    static func command(_ item: Item, among choices: [Item], depth: Int, statesKnown: Bool) -> MenuCommand {
+        MenuCommand(
+            path: MacScreenViewTextRedaction.redactedLegendString(choice(item, among: choices), valueChars: pathChars(depth) + 24),
+            enabled: statesKnown ? item.enabled : nil, opensSubmenu: item.hasSubmenu == true ? true : nil,
+            attributeGaps: item.attributeGaps.isEmpty ? nil : item.attributeGaps)
+    }
+
     public static func json(_ reading: Reading, statesKnown: Bool = true, depth: Int = maxPathDepth) -> JSONValue {
-        var out: [String: JSONValue] = [
-            "count": .int(Int64(reading.items.count)),
-            "truncated": .bool(reading.truncated),
-            "partial": .bool(reading.truncated),
-            "max_depth": .int(Int64(depth)),
-            "attribute_gaps": .array(reading.attributeGaps.map(JSONValue.string)),
-        ]
-        if let unavailable = reading.unavailable {
-            out["available"] = .bool(false)
-            out["status"] = .string(unavailable)
-            return .object(out)
-        }
-        out["available"] = .bool(true)
-        if !statesKnown { out["enabled_state"] = .string("unknown until it's in front") }
-        let choices = uniqueCommands(reading.items)
-        out["paths"] = .array(reading.items.map { item in
-            var row: [String: JSONValue] = [
-                "path": MacScreenViewTextRedaction.redactedLegendString(
-                    choice(item, among: choices),
-                    valueChars: pathChars(depth) + 24
-                ),
-            ]
-            if statesKnown { row["enabled"] = item.enabled.map(JSONValue.bool) ?? .null }
-            if item.hasSubmenu == true { row["opens_submenu"] = .bool(true) }
-            if !item.attributeGaps.isEmpty { row["attribute_gaps"] = .array(item.attributeGaps.map(JSONValue.string)) }
-            return .object(row)
-        })
-        return .object(out)
+        do {
+            var fields = try listing(reading, statesKnown: statesKnown, depth: depth).fields()
+            if let unavailable = reading.unavailable {
+                fields["available"] = .bool(false)
+                fields["status"] = .string(unavailable)
+                fields["attribute_gaps"] = .array(reading.attributeGaps.map(JSONValue.string))
+            }
+            return .object(fields)
+        } catch { return .object(["available": .bool(false), "status": .string("unreadable"), "message": .string(error.localizedDescription)]) }
     }
 }

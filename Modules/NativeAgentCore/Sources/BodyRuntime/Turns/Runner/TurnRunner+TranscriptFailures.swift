@@ -43,7 +43,7 @@ extension TurnRunner {
             .appendingPathComponent("chat", isDirectory: true)
             .appendingPathComponent("messages", isDirectory: true)
             .appendingPathComponent("\(safeSessionId).jsonl")
-        if let runId, !runId.isEmpty, try await Self.completedAssistantRunIds(path: path).contains(runId) {
+        if let runId, !runId.isEmpty, try await Self.answered(runId, at: path) {
             return
         }
         try await appendMessage(
@@ -79,45 +79,11 @@ extension TurnRunner {
         return safe
     }
 
-    static func completedAssistantRunIds(path: URL) async throws -> Set<String> {
-        let data: Data
-        do { data = try Data(contentsOf: path) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return [] }
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw ChatOrchestrationError
-                .underlying("Completion evidence is not UTF-8: \(path.path). Repair the transcript before deciding whether this run already completed.")
+    private static func answered(_ run: String, at path: URL) async throws -> Bool {
+        try await StandingTranscripts.saved(at: path).rows.contains { row in
+            guard row.role == "assistant", row.savedRunID == run, row.content.trimmedNonEmpty != nil else { return false }
+            let fields = try row.opened(), metadata = fields["metadata"]?.objectValue
+            return ![fields["cancelled"], metadata?["cancelled"], metadata?["partial"]].contains(.bool(true))
         }
-        var completed = Set<String>()
-        for (index, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            guard !rawLine.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let value: JSONValue
-            do { value = try JSONValue.parse(Data(rawLine.utf8)) }
-            catch { throw ChatOrchestrationError
-                .underlying("""
-                    Completion evidence is unreadable at \(path.path):\(index + 1): \(error.localizedDescription). Repair this \
-                    row before deduplication.
-                    """) }
-            guard case .object(let row) = value, case .string? = row["role"] else {
-                throw ChatOrchestrationError
-                    .underlying("Completion evidence is damaged at \(path.path):\(index + 1); repair the transcript before deduplication.")
-            }
-            if let run = row["runId"], run.stringValue == nil {
-                throw ChatOrchestrationError.underlying("Completion evidence has an invalid runId at \(path.path):\(index + 1).")
-            }
-            if let cancelled = row["cancelled"], cancelled != .bool(true) && cancelled != .bool(false) {
-                throw ChatOrchestrationError.underlying("Completion evidence has invalid cancellation evidence at \(path.path):\(index + 1).")
-            }
-            guard case .string(let runId)? = row["runId"], !runId.isEmpty,
-                  row["role"] == .string("assistant"), row["cancelled"] != .bool(true) else { continue }
-            if let metadata = row["metadata"], metadata.objectValue == nil {
-                throw ChatOrchestrationError.underlying("Completion evidence has invalid metadata at \(path.path):\(index + 1).")
-            }
-            if case .object(let metadata)? = row["metadata"],
-               metadata["partial"] == .bool(true) || metadata["cancelled"] == .bool(true) { continue }
-            if case .string(let content)? = row["content"],
-               content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            completed.insert(runId)
-        }
-        return completed
     }
 }

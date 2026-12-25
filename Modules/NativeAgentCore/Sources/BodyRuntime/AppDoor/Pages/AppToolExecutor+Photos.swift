@@ -8,7 +8,7 @@ import MacNerves
 
 extension AppToolExecutor {
     @MainActor
-    func runPhotosRead(verb: String, input: [String: JSONValue]) async -> JSONValue {
+    func runPhotosRead(verb: String, input: [String: JSONValue], reach: Reach) async throws -> JSONValue {
         var bounds: [String: Date] = [:]
         for key in ["start", "end"] {
             if let value = input[key] {
@@ -30,12 +30,17 @@ extension AppToolExecutor {
         case .string("video")?, .string("videos")?: media = "video"
         default: return Self.failure("invalid_media_type", "media_type must be all, image (photo or photos), or video (videos).")
         }
-        let limit: Int
+        let asked: Int?
         switch input["limit"] {
-        case nil: limit = 10
-        case .int(let value)? where (1...100).contains(value): limit = Int(value)
+        case nil: asked = nil
+        case .int(let value)? where value >= 1 && (value <= 100 || reach.isCode): asked = Int(value)
         default: return Self.failure("invalid_limit", "limit must be an integer from 1 to 100; default 10.")
         }
+        let offset = input["offset"].map { $0.integerValue.map { Int($0) } ?? -1 } ?? 0
+        guard offset >= 0 else {
+            return Self.failure("invalid_offset", "offset must be a whole number, 0 or more; copy next_offset.")
+        }
+        let limit = reach.rows(asked, usual: 10, most: 100)
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard authorization == .authorized || authorization == .limited else {
             return Self.failure("photos_access_off", """
@@ -46,7 +51,7 @@ extension AppToolExecutor {
         }
         let limited = authorization == .limited
         let dates = bounds
-        return await Task.detached {
+        return try await Task.detached {
             let options = PHFetchOptions()
             var predicates: [NSPredicate] = []
             if let start = dates["start"] { predicates.append(NSPredicate(format: "creationDate >= %@", start as NSDate)) }
@@ -59,27 +64,27 @@ extension AppToolExecutor {
                 options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
             }
             let assets = PHAsset.fetchAssets(with: options)
-            let shown = verb == "recent" ? min(limit, assets.count) : assets.count
-            var result: [String: JSONValue] = ["status": .string("ok"), "count": .int(Int64(shown)),
-                "media_type": .string(media), "limited_access": .bool(limited),
-                "coverage": .string(limited ? "Only assets shared with NativeAgent; counts are not whole-library totals."
-                    : "Accessible Photos library assets; dates are creation dates.")]
+            var result = PhotosAnswer(count: assets.count, limitedAccess: limited,
+                coverage: limited ? "Only assets shared with NativeAgent; counts are not whole-library totals."
+                    : "Accessible Photos library assets; dates are creation dates.")
             if verb == "recent" {
-                result["total"] = .int(Int64(assets.count))
-                result["assets"] = .array((0..<shown).map { index in
+                result.total = assets.count
+                let first = min(offset, assets.count)
+                var spent = 0
+                let shown = try reach.told(first..<min(first + limit, assets.count), spent: &spent) { index -> PhotoEntry in
                     let asset = assets.object(at: index)
                     let kind = switch asset.mediaType { case .image: "image"; case .video: "video"; case .audio: "audio"; default: "unknown" }
-                    var row: [String: JSONValue] = ["id": .string(asset.localIdentifier),
-                        "date": asset.creationDate.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
-                        "media_type": .string(kind), "width": .int(Int64(asset.pixelWidth)),
-                        "height": .int(Int64(asset.pixelHeight)), "favorite": .bool(asset.isFavorite)]
-                    if let location = asset.location {
-                        row["location"] = .object(["latitude": .double(location.coordinate.latitude), "longitude": .double(location.coordinate.longitude)])
-                    }
-                    return .object(row)
-                })
+                    return PhotoEntry(id: asset.localIdentifier, date: asset.creationDate.map { NativeTimestampFormat.plainZulu($0) },
+                        mediaType: kind, width: asset.pixelWidth, height: asset.pixelHeight, favorite: asset.isFavorite,
+                        location: asset.location.map { .init(latitude: $0.coordinate.latitude, longitude: $0.coordinate.longitude) })
+                }
+                let next = first + shown.count
+                result.count = shown.count
+                result.photos = shown
+                result.hasMore = next < assets.count
+                if next < assets.count { result.nextOffset = next }
             }
-            return .object(result)
+            return try result.answer(status: "ok")
         }.value
     }
 }

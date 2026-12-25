@@ -132,21 +132,6 @@ private struct MoodTintProseGuard: ViewModifier {
     }
 }
 
-
-@MainActor
-enum MoodTintGate {
-    static func level(
-        enabled: Bool,
-        scheme: ColorScheme,
-        reduceTransparency: Bool,
-        contrast: ColorSchemeContrast,
-        weather: Double
-    ) -> Double {
-        guard enabled, scheme == .dark, !reduceTransparency, contrast != .increased else { return 0 }
-        return min(1, max(0, weather))
-    }
-}
-
 private struct MoodTintWindowPass: ViewModifier {
     @FacePreference("uiMoodTint") private var enabled = true
     @Environment(AppModel.self) private var appModel
@@ -154,22 +139,12 @@ private struct MoodTintWindowPass: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var prose = MoodTintProse()
-
-    private var samples: Bool {
-        enabled && scheme == .dark && !reduceTransparency && contrast != .increased
-    }
-
-    private var level: Double {
-        MoodTintGate.level(enabled: enabled, scheme: scheme,
-                           reduceTransparency: reduceTransparency, contrast: contrast,
-                           weather: MoodTintWeather.shared.level)
-    }
+    @State private var consumer = UUID()
+    @State private var shown = false
 
     func body(content: Content) -> some View {
-        preferenceContent(content)
-    }
-
-    private func preferenceContent(_ content: Content) -> some View {
+        let samples = enabled && scheme == .dark && !reduceTransparency && contrast != .increased
+        let level = samples ? MoodTintWeather.shared.level : 0
         content
             .environment(\.moodTintActive, level > 0)
             .environment(\.moodTintProse, prose)
@@ -177,7 +152,11 @@ private struct MoodTintWindowPass: ViewModifier {
             .overlay {
                 if level > 0 { MoodTintVeil(prose: prose, level: level) }
             }
-            .background { MoodTintSampling(enabled: samples).allowsHitTesting(false) }
+            .background { FaceWindowWatch(shown: $shown).allowsHitTesting(false) }
+            .onChange(of: samples && shown, initial: true) { _, active in
+                MoodTintWeather.shared.setConsumer(consumer, enabled: active)
+            }
+            .onDisappear { MoodTintWeather.shared.setConsumer(consumer, enabled: false) }
             .faceObservation(.key(.mood))
             .onChange(of: appModel.face.slot(.mood).select("warmth", as: MoodFace.self) { face -> Double? in
                 guard case .ready? = face?.state else { return nil }
@@ -214,45 +193,5 @@ private struct MoodTintVeil: View {
             }
             .compositingGroup()
             .ignoresSafeArea()
-    }
-}
-
-private struct MoodTintSampling: NSViewRepresentable {
-    var enabled: Bool
-
-    func makeNSView(context: Context) -> Sampler { Sampler() }
-    func updateNSView(_ view: Sampler, context: Context) {
-        view.enabled = enabled
-        view.refresh()
-    }
-    static func dismantleNSView(_ view: Sampler, coordinator: ()) { view.detach() }
-
-    final class Sampler: NSView {
-        let id = UUID()
-        var enabled = false
-        private var observer: NSObjectProtocol?
-
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            detach()
-            if let window {
-                observer = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
-                    object: window, queue: .main) { [weak self] _ in
-                    Task { @MainActor [weak self] in self?.refresh() }
-                }
-            }
-            refresh()
-        }
-
-        func refresh() {
-            MoodTintWeather.shared.setConsumer(id,
-                enabled: enabled && window?.isVisible == true && window?.occlusionState.contains(.visible) == true)
-        }
-
-        func detach() {
-            if let observer { NotificationCenter.default.removeObserver(observer) }
-            observer = nil
-            MoodTintWeather.shared.setConsumer(id, enabled: false)
-        }
     }
 }

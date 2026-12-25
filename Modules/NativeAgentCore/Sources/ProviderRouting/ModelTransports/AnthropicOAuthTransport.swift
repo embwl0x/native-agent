@@ -14,6 +14,7 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
 
     let session = AnthropicOAuthTransport.productionSession
     private let endpoint = URL(string: "https://api.anthropic.com/v1/messages")
+    var address: URL? { endpoint }
     private let refreshEndpoint = URL(string: ProviderOAuthConfig.anthropic.tokenEndpoint)
     private let authPathOverride: URL?
     public let telemetry: LLMCallTraceRecorder
@@ -27,11 +28,7 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
     }
 
     public func requestOutputTokens(model: String, call: LLMCall) throws -> Int {
-        return try FirstPartyExecutionControls.anthropicMaxOutputTokens(
-            model: model,
-            requestedEffort: call.admission?.reasoningEffort,
-            explicitOverride: nil, providerID: providerId, dataRoot: catalogRoot
-        )
+        try FirstPartyExecutionControls.maxOutputTokens(model: model, providerID: providerId, dataRoot: catalogRoot)
     }
 
 
@@ -55,20 +52,6 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
             "Content-Type":       "application/json",
         ]
     }
-
-    static func fireThinkingDeltaEvent(_ text: String, redacted: Bool, call: LLMCall) {
-        guard call.inspectorThinkingSummarized else { return }
-        guard call.turn != nil else { return }
-        let safe = redacted ? text : TurnTraceRedactor.redactText(text)
-        TurnTraceBus.fireFromContext(
-            kind: "thinking.delta",
-            payload: .object([
-                "text": .string(safe),
-                "redacted": .bool(redacted),
-            ]), turn: call.turn
-        )
-    }
-
 
     static func coerceToClaudeModel(_ requested: String?) throws -> String {
         guard let r = requested?.trimmingCharacters(in: .whitespacesAndNewlines), !r.isEmpty else {
@@ -165,20 +148,22 @@ public final class AnthropicOAuthTransport: HTTPProviderProfile {
         }
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
 
-        var body = try Self.makeMessagesRequestBody(
+        let (made, thread) = try Self.makeMessagesRequestBody(
             messages: messages,
             system: system,
             coercedModel: model,
             maxTokens: try requestOutputTokens(model: model, call: call),
             call: call, dataRoot: catalogRoot
         )
-        Self.markStandingMemories(&body, call: call)
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
-        Self.dumpBodyIfEnabled(body, call: "streamMessages")
+        var body = made
+        try Self.markStandingMemories(&body, call: call)
+        let encoded = try WireBody.encode(body)
+        req.httpBody = encoded
+        Self.dumpBodyIfEnabled(encoded, call: "streamMessages")
 
         return AnthropicMessagesWire(request: req, profile: self, model: model, call: call,
             payload: .markers(substitutedFrom: substitutedFrom, endsCalls: system?.contains(Self.textToolProtocolHeader) == true),
-            cacheMarkers: Self.cacheMarkers(in: body))
+            thread: thread, cacheMarkers: Self.cacheMarkers(in: body))
     }
 
 

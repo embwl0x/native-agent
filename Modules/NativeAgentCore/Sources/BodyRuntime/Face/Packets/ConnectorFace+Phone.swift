@@ -4,7 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import Observation
-// Blueprint: | `ConnectorFace+Phone.swift` | Connectors' iPhone rows: iCloud pairing facts, paired devices, notification route, phone senses; Pair, Remove and Rotate are the user's; each row is a door call, and the pairing verbs no other verb runs run here |
+// Blueprint: | `ConnectorFace+Phone.swift` | Connectors' iPhone, one row whose own line is the present step (iCloud, compare the code and Pair, confirm on the phone, connected) with the act that step needs; under it the paired phones with Remove, notifications, phone senses (`ConnectorFace+PhoneSenses.swift`) and the pairing key; an act is drawn with what it does, wherever it stands; each row is a door call, and the pairing verbs no other verb runs run here |
 
 enum ConnectorFaceChange {
     struct PhoneDidChange: NotificationCenter.MainActorMessage {
@@ -20,110 +20,89 @@ extension NativeAgentEngine {
         }
     }
 
-    var phoneFacePaths: [URL] { [dataRoot.appendingPathComponent("paired_phones.json"), PhoneSenseHistory.url(dataRoot)] }
+    var phoneFacePaths: [URL] { [dataRoot.appendingPathComponent("paired_phones.json"), PhoneSenseHistory.url(dataRoot),
+                                       PhoneSenseHistory.setupCheckURL(dataRoot)] }
 
     @concurrent func phoneFaceRow() async -> PartFace.Row {
         let state = await sync.phoneFaceState
-        var rows: [PartFace.Row] = [.init(id: "iphone.about", title: "Pair your iPhone or iPad", detail: """
-            Open the Mac app and the companion app on your iPhone or iPad, using the same Apple Account on both devices. The pairing key arrives \
-            automatically through iCloud. Once it arrives, tap Connect on your phone or tablet.
-            I run on your Mac. Keep it awake with NativeAgent running for replies and actions from your phone.
-            Match the phone's code before choosing Pair. Removing a phone stops it from deciding approvals.
-            """, symbol: "iphone", tone: .quiet)]
-        if let connection = state.connection {
-            rows += connection.facts.map { item in
-                PartFace.Row(id: "iphone.fact:" + item.label, title: item.label,
-                    detail: item.fact.line + (item.fact.state == .holds ? "" : item.fact.lever.map { "\n" + $0 } ?? ""),
-                    value: item.fact.state == .holds ? "OK" : item.fact.state == .waiting ? "Waiting" : "Needs fixing",
-                    tone: item.fact.state == .holds ? .done : item.fact.state == .waiting ? .attention : .failed)
-            }
+        let phones = state.phones.filter { $0.status != .removed }
+        let asking = phones.first { $0.status == .pending }
+        let confirming = phones.contains { $0.status == .paired && $0.confirmationOwed }
+        typealias Act = (press: PartFace.Action, means: String?)
+        func pair(_ phone: PairedPhoneStore.Phone) -> Act {
+            (.init(id: "pair", label: "Pair", role: .primary, doors: ["mac"], call: .init("pairing.pair", ["id": .string(phone.id)])),
+             "Code \(phone.code). \(NAPairingConfirmation.compare)")
         }
-        rows.append(.init(id: "iphone.latest", title: "iCloud status", detail: state.status, tone: .quiet))
-        if let standing = state.standing {
-            rows.append(.init(id: "iphone.standing", title: standing.line, tone: standing.waiting > 0 ? .attention : nil))
+        func remove(_ phone: PairedPhoneStore.Phone) -> Act {
+            (.init(id: "remove", label: "Remove", role: .destructive, doors: ["mac"], call: .init("pairing.remove", ["id": .string(phone.id)])),
+             "Removing it stops it from answering approvals.")
         }
-        if let error = state.pairingError { rows.append(.init(id: "iphone.error", title: "Pairing needs attention", detail: error, tone: .failed)) }
-        if state.phonePairedElsewhere {
-            rows.append(.init(id: "iphone.elsewhere", title: "Your iPhone is paired with another Mac", detail: """
-                Your iPhone is paired with another Mac (or an earlier install of NativeAgent) on this Apple Account. Moving it here disconnects it \
-                from that one.
-                """, tone: .attention, actions: [.init(id: "use-here", label: "Use my iPhone with this Mac", role: .primary, doors: ["mac"],
-                                                       call: .init("pairing.use_here"))]))
+        func row(_ id: String, _ title: String, _ words: String?, value: String? = nil, symbol: String, tone: PartFace.Tone? = nil, _ acts: [Act],
+                 rows: [PartFace.Row]? = nil) -> PartFace.Row {
+            let words = ([words] + acts.map { $0.means }).compactMap { $0 }
+            return .init(id: id, title: title, detail: words.isEmpty ? nil : words.joined(separator: " "), value: value, symbol: symbol, tone: tone,
+                         actions: acts.map { $0.press }, rows: rows)
         }
-        rows += phoneDeviceRows(state.phones, connected: state.standing?.connected == true, message: state.message)
-        rows.append(.init(id: "iphone.delivery", title: "Pairing delivery", detail: """
-            Use the same Apple Account on both devices and keep both apps online. The facts above show what iCloud needs. After fixing it, check \
-            delivery here, then tap Check for Mac on your phone.
-            """, value: state.isCheckingPairing ? "Checking…" : nil, symbol: "icloud",
-            actions: [.init(id: "check", label: "Check iCloud delivery", call: .init("pairing.check_delivery"))]))
-        rows.append(await phoneNotificationRow())
-        rows.append(.init(id: "iphone.rotate", title: "Regenerate the pairing key", detail: """
-            The old key stops working immediately. Keep both apps open while iCloud delivers the new key to each paired iPhone and iPad. If \
-            delivery needs attention, follow the facts above and check iCloud delivery.
-            """, symbol: "arrow.triangle.2.circlepath",
-            actions: [.init(id: "rotate", label: "Regenerate", role: .destructive, doors: ["mac"], call: .init("pairing.rotate"))]))
+        let check: Act = (.init(id: "check", label: "Check iCloud delivery", role: .primary, call: .init("pairing.check_delivery"),
+                                unavailable: state.isCheckingPairing ? "Checking now" : nil), nil)
+        let newKey = "A new key stops the old one at once. Keep both apps open while iCloud brings it to each paired iPhone and iPad."
+        let rotate: Act = (.init(id: "rotate", label: "Regenerate", role: .destructive, doors: ["mac"], call: .init("pairing.rotate"),
+                                 confirm: "Regenerate the pairing key? " + newKey), newKey)
+        let here: Act = (.init(id: "use-here", label: "Use my iPhone with this Mac", role: .primary, doors: ["mac"], call: .init("pairing.use_here")),
+                         "Moving here switches every iPhone and iPad on this account. Unsent messages stay on each device.")
+        let move = state.phonePairedElsewhere ? [here] : []
+        let broken = state.connection?.transport.state == .broken
+        let step: (words: String, tone: PartFace.Tone?, acts: [Act])
+        if let error = state.pairingError {
+            step = (error, .failed, [check] + move)
+        } else if let pairing = state.connection?.pairing, pairing.state == .broken {
+            step = (pairing.line + " Regenerate it, then pair the phone again.", .failed, [rotate, check] + move)
+        } else if state.phonePairedElsewhere {
+            step = (NAPhoneStanding.elsewhere, .attention,
+                    [here, check])
+        } else if let asking {
+            step = ("A phone wants to pair.", .attention, [pair(asking), remove(asking), check])
+        } else if confirming {
+            step = (state.connection.map { Self.phoneWords($0.pairing) } ?? "Paired here. Open NativeAgent on the phone so it can confirm.", .attention, [check])
+        } else if phones.isEmpty {
+            let open = NAPairingConfirmation.setup
+            step = (broken ? state.connection.map { Self.phoneWords($0.transport) } ?? open
+                        : state.standing?.connected == true ? "Your iPhone chats here but isn't paired, so it can't approve. " + open : open,
+                    broken ? .failed : .quiet, [check])
+        } else if let headline = state.connection?.headline {
+            step = (Self.phoneWords(headline), headline.state == .holds ? .live : headline.state == .waiting ? nil : .failed, [check])
+        } else {
+            step = (state.status, .quiet, [check])
+        }
+        var rows = phones.filter { phone in phone.id != asking?.id || !step.acts.contains { $0.press.id == "pair" } }.map { phone -> PartFace.Row in
+            let approves = phone.status == .paired && !phone.confirmationOwed
+            let local = approves ? "Can approve" : phone.status == .paired ? "Waiting for it to confirm" : "Waiting to pair"
+            return row("phone:" + phone.id, "iPhone or iPad", phone.status == .pending || phones.count == 1 && approves ? nil : "Code: \(phone.code).",
+                value: state.phonePairedElsewhere ? "Not connected here" : local, symbol: "iphone",
+                (phone.status == .pending && !state.phonePairedElsewhere ? [pair(phone)] : []) + [remove(phone)])
+        }
+        if let message = state.message { rows.append(.init(id: "iphone.devices-error", title: "Paired phones", detail: message, tone: .failed)) }
+        if !state.phonePairedElsewhere, phones.contains(where: { $0.status == .paired }) { rows.append(await phoneNotificationRow()) }
         rows.append(await phoneSensesRow())
-        let (value, tone): (String, PartFace.Tone) =
-            if state.pairingError != nil { ("Needs attention", .failed) }
-            else if state.phonePairedElsewhere { ("Paired with another Mac", .attention) }
-            else if let waiting = state.standing?.waiting, waiting > 0 { ("Waiting for Pair", .attention) }
-            else if let confirming = state.standing?.confirming, confirming > 0 { ("Waiting for iPhone", .attention) }
-            else {
-                switch state.connection?.headline.state {
-                case .holds?: ("Connected", .live)
-                case .waiting?: ("Waiting", .attention)
-                case .broken?: ("Needs fixing", .failed)
-                case nil: ("Not checked", .quiet)
-                }
-            }
-        return .init(id: "iphone", title: "iPhone", detail: state.connection?.headline.line ?? state.status, value: value, symbol: "iphone",
-                     tone: tone, rows: rows)
+        if step.acts.first?.press.id != "rotate" { rows.append(row("iphone.rotate", "Pairing key", nil, symbol: "key", [rotate])) }
+        return row("iphone", "iPhone", step.words, value: state.isCheckingPairing ? "Checking iCloud" : nil, symbol: "iphone", tone: step.tone,
+                   step.acts, rows: rows)
     }
 
-    private static func groupedCode(_ id: String) -> String { "\(id.prefix(4)) \(id.dropFirst(4).prefix(4))" }
-
-    private func phoneDeviceRows(_ devices: [PairedPhoneStore.Phone], connected: Bool, message: String?) -> [PartFace.Row] {
-        let phones = devices.filter { $0.status != .removed }
-        var rows = phones.map { phone in
-            let id: [String: PartFace.Value] = ["id": .string(phone.id)]
-            let pair = PartFace.Action(id: "pair", label: "Pair", role: .primary, doors: ["mac"], call: .init("pairing.pair", id))
-            let canApprove = phone.status == .paired && !phone.confirmationOwed
-            return PartFace.Row(id: "phone:" + phone.id, title: phone.status == .paired ? "iPhone or iPad" : "Phone waiting to pair",
-                detail: "Code: \(Self.groupedCode(phone.id))", value: canApprove ? "Can approve" : phone.status == .paired ? "Waiting for it to confirm" : "Waiting",
-                symbol: "iphone", tone: canApprove ? .live : .attention,
-                actions: (phone.status == .pending ? [pair] : [])
-                    + [PartFace.Action(id: "remove", label: "Remove", role: .destructive, doors: ["mac"], call: .init("pairing.remove", id))])
-        }
-        if phones.isEmpty {
-            rows.append(.init(id: "iphone.none", title: connected
-                ? "Your iPhone chats here through this Apple Account but isn't paired. Open the companion app and tap Connect; it appears here to Pair."
-                : "No phone can approve yet. Open the companion app and tap Connect to request pairing.", tone: .quiet))
-        }
-        if let message { rows.append(.init(id: "iphone.devices-error", title: message, tone: .failed)) }
-        return rows
+    private static func phoneWords(_ fact: NAPhoneConnection.Fact) -> String {
+        fact.line + (fact.state == .holds ? "" : fact.lever.map { " " + $0 } ?? "")
     }
 
     @concurrent nonisolated private func phoneNotificationRow() async -> PartFace.Row {
         do {
             let phone = try await APNSSender().notificationReadiness(dataRoot: dataRoot)
-            return .init(id: "iphone.notifications", title: "Notifications", detail: phone.detail,
-                         value: phone.supported ? "Ready" : "Not paired", symbol: "bell", tone: phone.supported ? .done : .attention)
+            return .init(id: "iphone.notifications", title: "Notifications on the phone", detail: phone.supported
+                ? "They go through iCloud, and the phone's own notification settings and Focus decide what shows." : phone.detail,
+                         value: phone.supported ? "Paired" : "Not ready", symbol: "bell")
         } catch {
-            return .init(id: "iphone.notifications", title: "Phone notification evidence could not be read",
-                         detail: error.localizedDescription, symbol: "bell", tone: .failed)
+            return .init(id: "iphone.notifications", title: "Notifications on the phone", detail: "I couldn't read whether they work. " + error.localizedDescription,
+                         symbol: "bell", tone: .failed)
         }
-    }
-
-    @concurrent nonisolated private func phoneSensesRow() async -> PartFace.Row {
-        let rows: [PartFace.Row]
-        do {
-            rows = try PhoneSenseHistory.setupLines(dataRoot).enumerated().map { PartFace.Row(id: "iphone.sense:\($0.offset)", title: $0.element) }
-        } catch {
-            rows = [.init(id: "iphone.senses-error", title: "Phone sense history could not be read", detail: error.localizedDescription, tone: .failed)]
-        }
-        let guide = PartFace.Row(id: "iphone.senses-guide", title: "Phone senses guide",
-            detail: "The steps to set up a phone sense, read when opened.", open: "page:connectors/iphone.senses-guide")
-        return .init(id: "iphone.senses", title: "Phone senses", rows: rows + [guide])
     }
 
     @MainActor func pairingCheckDelivery() throws -> HostVerbEffect {
@@ -138,10 +117,10 @@ extension NativeAgentEngine {
     @MainActor func pairingUseHere() throws -> HostVerbEffect {
         let owner = try pairingOwner()
         return {
-            guard try await owner.bridge.usePhoneHere() else {
+            guard await owner.bridge.usePhoneHere() else {
                 throw PartCallError(code: "pairing_failed", message: "This Mac could not take the iPhone pairing. Check iCloud and try again.")
             }
-            return "Your iPhone now follows this Mac."
+            return "I’ve switched the connection to this Mac in iCloud. Open NativeAgent on your iPhone and match the code if asked."
         }
     }
 
@@ -156,13 +135,12 @@ extension NativeAgentEngine {
     }
 
     @MainActor func pairingPair(_ id: String) throws -> HostVerbEffect {
-        let owner = try pairingOwner()
-        let phone = try NamedRow.find(id, kind: "phone", in: sync.phones, ids: { [$0.id, String($0.id.prefix(8)), Self.groupedCode($0.id)] }, shown: { Self.groupedCode($0.id) })
+        _ = try pairingOwner()
+        let phone = try NamedRow.find(id, kind: "phone", in: sync.phones, ids: { [$0.id, String($0.id.prefix(8)), $0.code] }, shown: { $0.code })
         guard phone.status != .removed else { throw NamedRow.stale("That phone was removed from the paired list.") }
         return {
-            guard await owner.pairedPhones.setStatus(.paired, id: phone.id) else {
-                throw PartCallError(code: "pairing_failed", message: (owner.pairedPhones.message ?? "The change did not save.") + " The phone is as it was.")
-            }
+            try await self.interactions.pairPhone(phone.id)
+            await self.interactions.phoneDecided(phone.id, paired: true)
             return "Paired on this Mac. The phone confirms as soon as it hears from this Mac, then it can approve."
         }
     }

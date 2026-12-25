@@ -18,9 +18,10 @@ extension ChatGPTTransport {
         networkError: (Error) -> LLMError,
         continuation: AsyncThrowingStream<LLMMessageStreamEvent, Error>.Continuation, call: LLMCall
     ) async throws {
-        let state = ResponsesStreamState(requestStartNs: requestStartNs, continuation: continuation)
+        let state = ResponsesStreamState(requestStartNs: requestStartNs, provider: providerId, model: model, continuation: continuation)
+        let root = telemetry.diagnosticDataRoot(call: call)
         try await readResponsesStream(
-            events, state: state, providerLabel: providerLabel, errorPrefix: errorPrefix, networkError: networkError, call: call
+            events, state: state, providerLabel: providerLabel, errorPrefix: errorPrefix, networkError: networkError, call: call, root: root
         )
         try await finishResponsesStream(
             state, request: req, model: model, providerId: providerId, telemetry: telemetry,
@@ -34,6 +35,7 @@ extension ChatGPTTransport {
             var name: String
             var args: String
         }
+        var creditNotice: String?
         var pendingByItemId: [String: PendingCall] = [:]
         var replyTextSettled = false
         var sawFunctionCall = false
@@ -45,13 +47,29 @@ extension ChatGPTTransport {
         var incompleteReason: String?
         var terminalError: Error?
         var refusalTextByPart: [String: String] = [:]
-        var lastRawDelta: ContinuousClock.Instant?
+        var thoughts: [LLMReasoning] = []
         let requestStartNs: UInt64
+        let provider: String
+        let model: String
         let continuation: AsyncThrowingStream<LLMMessageStreamEvent, Error>.Continuation
 
-        init(requestStartNs: UInt64, continuation: AsyncThrowingStream<LLMMessageStreamEvent, Error>.Continuation) {
+        init(requestStartNs: UInt64, provider: String, model: String, continuation: AsyncThrowingStream<LLMMessageStreamEvent, Error>.Continuation) {
             self.requestStartNs = requestStartNs
+            self.provider = provider
+            self.model = model
             self.continuation = continuation
+        }
+
+        func hold(reasoning item: [String: Any]) throws {
+            guard let encrypted = item["encrypted_content"] as? String, !encrypted.isEmpty else { return }
+            let kept: [String: Any] = ["type": "reasoning", "summary": item["summary"] as? [Any] ?? [], "encrypted_content": encrypted]
+            thoughts.append(LLMReasoning(provider: provider, model: model,
+                item: try JSONSerialization.data(withJSONObject: kept, options: [.sortedKeys])))
+        }
+
+        func yieldThoughts() {
+            for thought in thoughts { continuation.yield(.reasoning(thought)) }
+            thoughts = []
         }
 
         func resumeReply() {
@@ -68,8 +86,9 @@ extension ChatGPTTransport {
         }
 
         func yieldToolCall(id: String, name: String, args: String, providerLabel: String) throws {
+            let arguments = Data(args.utf8)
             guard !id.isEmpty, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  (try? JSONSerialization.jsonObject(with: Data(args.utf8))) is [String: Any] else {
+                  (try? JSONSerialization.jsonObject(with: arguments)) is [String: Any] else {
                 throw LLMError.providerError(
                     message: "\(providerLabel): incomplete function call; a call ID, name and object arguments are required. Repair the provider stream.")
             }
@@ -77,25 +96,29 @@ extension ChatGPTTransport {
             yieldedToolCall = true
             resumeReply()
             stampTTFT()
+            yieldThoughts()
             continuation.yield(.toolCall(LLMStreamToolCall(
                 id: id,
                 name: name,
-                inputJSON: Data(args.utf8)
+                inputJSON: arguments
             )))
         }
     }
 
     private static func processPayload(
-        _ payloadStr: String, state: ResponsesStreamState, providerLabel: String, errorPrefix: String
+        _ pdata: Data, state: ResponsesStreamState, providerLabel: String, errorPrefix: String, root: URL
     ) throws -> Bool {
         let continuation = state.continuation
-        if payloadStr.isEmpty { return false }
-        guard let pdata = payloadStr.data(using: .utf8),
-              let event = try? JSONSerialization.jsonObject(with: pdata) as? [String: Any] else {
+        if pdata.isEmpty { return false }
+        guard let event = try? JSONSerialization.jsonObject(with: pdata) as? [String: Any] else {
             throw ProviderFailure.Diagnostic(cause: .malformedResponse,
                 detail: "\(providerLabel): malformed Responses stream frame")
         }
         let etype = event["type"] as? String ?? ""
+        if etype == "codex.rate_limits" {
+            state.creditNotice = PlanUse.read(event, root: root)
+            return false
+        }
         let respObj = event["response"] as? [String: Any]
         if let usage = respObj?["usage"] as? [String: Any],
            ["response.completed", "response.done", "response.incomplete", "response.failed", "error"].contains(etype) {
@@ -126,9 +149,9 @@ extension ChatGPTTransport {
         if let delta = textDelta {
             if !delta.isEmpty {
                 state.hasAnswerText = state.hasAnswerText || delta.contains(where: { !$0.isWhitespace })
-                state.lastRawDelta = ContinuousClock.now
                 state.resumeReply()
                 state.stampTTFT()
+                state.yieldThoughts()
                 continuation.yield(.textDelta(delta))
             }
         } else if etype == "response.output_item.added" {
@@ -168,9 +191,12 @@ extension ChatGPTTransport {
                 throw LLMError.providerError(message: "\(providerLabel): function-call delta has no item ID or arguments")
             }
         } else if etype == "response.output_item.done" {
+            if let item = event["item"] as? [String: Any], item["type"] as? String == "reasoning" {
+                try state.hold(reasoning: item)
+            }
             if let item = event["item"] as? [String: Any],
                (item["type"] as? String) == "message",
-               state.lastRawDelta != nil, !state.sawFunctionCall, !state.replyTextSettled {
+               state.ttftMs != nil, !state.sawFunctionCall, !state.replyTextSettled {
                 state.replyTextSettled = true
                 continuation.yield(.replyTextSettled(true))
             }
@@ -190,21 +216,12 @@ extension ChatGPTTransport {
                 try state.yieldToolCall(id: callID, name: name, args: arguments, providerLabel: providerLabel)
                 state.pendingByItemId.removeValue(forKey: id)
             }
-        } else if etype == "response.failed" || ((etype == "response.completed" || etype == "response.done")
+        } else if etype == "error" || etype == "response.failed" || ((etype == "response.completed" || etype == "response.done")
             && respObj?["status"] as? String == "failed") {
-            let detail = Self.backendErrorDescription(from: event, fallback: "response failed")
-            let failure = Self.classifiedBackendError("\(errorPrefix) response failed: \(detail)")
-            if etype == "response.failed" {
-                state.terminalError = failure
-            } else {
-                let message = (respObj?["error"] as? [String: Any])?["message"] as? String ?? "no reason given"
-                let originalCause = ProviderFailure.wire("\(providerLabel): response failed: \(message)")
-                if originalCause == .requestRejected, case .quotaExceeded = failure.cause {
-                    state.terminalError = failure
-                } else {
-                    state.terminalError = ProviderFailure.Diagnostic(cause: originalCause, detail: failure.detail)
-                }
-            }
+            let error = event["error"] as? [String: Any] ?? respObj?["error"] as? [String: Any] ?? event
+            let kind = etype == "error" ? "error" : "response failed"
+            let detail = Self.backendErrorDescription(error, event: event, fallback: kind)
+            state.terminalError = ProviderFailure.wireError(error, provider: state.provider, detail: "\(errorPrefix) \(kind): \(detail)")
             return true
         } else if etype == "response.completed" || etype == "response.done" {
             let status = respObj?["status"]
@@ -223,30 +240,20 @@ extension ChatGPTTransport {
         } else if etype == "response.incomplete" {
             state.incompleteReason = Self.incompleteReasonText(from: event)
             return true
-        } else if etype == "error" {
-            let detail = Self.backendErrorDescription(
-                from: event,
-                fallback: "unknown backend error"
-            )
-            state.terminalError = Self.classifiedBackendError(
-                "\(errorPrefix) error: \(detail)"
-            )
-            return true
-        } else if etype.hasPrefix("response.reasoning") {
-            continuation.yield(.keepAlive)
         }
         return false
     }
 
     private nonisolated(nonsending) static func readResponsesStream(
         _ events: ProviderEvents, state: ResponsesStreamState,
-        providerLabel: String, errorPrefix: String, networkError: (Error) -> LLMError, call: LLMCall
+        providerLabel: String, errorPrefix: String, networkError: (Error) -> LLMError, call: LLMCall, root: URL
     ) async throws {
         do {
             for try await sse in events {
                 try Task.checkCancellation()
-                if sse.data == "[DONE]" { break }
-                if try processPayload(sse.data, state: state, providerLabel: providerLabel, errorPrefix: errorPrefix) { return }
+                if sse.isDone { break }
+                if try processPayload(sse.payload, state: state, providerLabel: providerLabel, errorPrefix: errorPrefix, root: root) { return }
+                if let notice = state.creditNotice.take() { await ProviderWire.credits(notice, call: call) }
             }
         } catch let err as LLMError {
             throw err
@@ -268,7 +275,6 @@ extension ChatGPTTransport {
         let continuation = state.continuation
         if let reason = state.incompleteReason {
             await telemetry.record(call: call,
-                requestBody: req.httpBody,
                 provider: providerId,
                 model: model,
                 streaming: true,
@@ -300,7 +306,6 @@ extension ChatGPTTransport {
         } else { nil }
         let durationMs = Int((DispatchTime.now().uptimeNanoseconds &- requestStartNs) / 1_000_000)
         await telemetry.record(call: call,
-            requestBody: req.httpBody,
             provider: providerId,
             model: model,
             streaming: true,

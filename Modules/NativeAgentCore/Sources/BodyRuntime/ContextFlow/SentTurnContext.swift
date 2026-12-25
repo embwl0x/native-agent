@@ -3,14 +3,14 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `SentTurnContext.swift` | Persist the exact sent context on the matching transcript row, with the time stamp and origin label its replay keeps and the recent-life lines delivery committed |
+// Blueprint: | `SentTurnContext.swift` | What a turn sent, kept as one note on its user row: the model, the exact words, and the time stamp and origin label its replay keeps, the short form a delivered document replays in once its exchange settles, and the recent-life lines delivery committed |
 
 package struct SentTurnContext: Sendable {
     package static let metadataKey = "sentTurnContext"
-    package let block: String
     let model: String
     let provider: String?
-    package let userText: String?
+    package private(set) var userText: String?
+    private(set) var settledText: String? = nil
     package var replay: Replay? = nil
 
     package struct Replay: Sendable {
@@ -18,70 +18,72 @@ package struct SentTurnContext: Sendable {
         let origin: String?
     }
 
-    package init(block: String, model: String, provider: String?, userText: String?) {
-        self.block = block; self.model = model; self.provider = provider; self.userText = userText
+    package init(model: String, provider: String?, userText: String?) {
+        self.model = model; self.provider = provider; self.userText = userText
     }
 
     package init?(metadata: [String: JSONValue]?) {
         guard case .object(let value)? = metadata?[Self.metadataKey],
-              case .string(let block)? = value["block"],
               case .string(let model)? = value["model"] else { return nil }
-        self.block = block; self.model = model
+        self.model = model
         if case .string(let provider)? = value["provider"] { self.provider = provider } else { self.provider = nil }
         if case .string(let text)? = value["userText"] { self.userText = text } else { self.userText = nil }
+        settledText = userText == nil ? nil : value["settledText"]?.stringValue
         if case .object(let kept)? = value["replay"] {
             replay = Replay(stamp: kept["stamp"]?.stringValue, origin: kept["origin"]?.stringValue)
         }
     }
 
     private var json: JSONValue {
-        var fields: [String: JSONValue] = ["block": .string(block), "model": .string(model),
-                 "provider": provider.map(JSONValue.string) ?? .null,
-                 "userText": userText.map(JSONValue.string) ?? .null]
-        if let replay {
-            fields["replay"] = .object(["stamp": replay.stamp.map(JSONValue.string) ?? .null,
-                                        "origin": replay.origin.map(JSONValue.string) ?? .null])
+        var fields: [String: JSONValue] = ["model": .string(model)]
+        fields["provider"] = provider.map(JSONValue.string)
+        fields["userText"] = userText.map(JSONValue.string)
+        fields["settledText"] = settledText.map(JSONValue.string)
+        fields["replay"] = replay.map { replay in
+            var kept: [String: JSONValue] = [:]
+            kept["stamp"] = replay.stamp.map(JSONValue.string)
+            kept["origin"] = replay.origin.map(JSONValue.string)
+            return .object(kept)
         }
         return .object(fields)
     }
 
-    @discardableResult
     package func persist(sessionID: String, runID: String, userMessageID: String? = nil,
-                         replaying row: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async -> (lines: Int?, keptRows: Bool)? {
+                         replaying row: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async {
         do {
-            return try await persistMetadata(sessionID: sessionID, runID: runID, userMessageID: userMessageID, row: row, dataRoot: dataRoot)
+            try await persistMetadata(sessionID: sessionID, runID: runID, userMessageID: userMessageID, row: row, dataRoot: dataRoot)
         } catch {
             nativeLog("SentTurnContext: the sent context was not kept: %@", error.localizedDescription)
-            return nil
         }
     }
 
-    package static func lifeShown(in metadata: [String: JSONValue]?) -> [JSONValue] {
-        metadata?[metadataKey]?.objectValue?["lifeShown"]?.arrayValue ?? []
-    }
-
-    package static func recordLifeShown(_ shown: [JSONValue], sessionID: String, runID: String, userMessageID: String?,
-                                         dataRoot: URL?) async throws {
-        _ = try await updateUserRow(sessionID: sessionID, runID: runID, userMessageID: userMessageID, dataRoot: dataRoot) { row in
-            guard case .object(var metadata)? = row["metadata"], case .object(var sent)? = metadata[Self.metadataKey] else {
-                throw NSError(domain: "SentTurnContext", code: 4,
-                    userInfo: [NSLocalizedDescriptionKey: "The user row carries no sent context to record delivered recent life on."])
+    static func settle(_ document: SettledDocuments.Document, sessionID: String, dataRoot: URL) async {
+        @Sendable func awaits(_ row: HistoryChatMessage) throws -> Bool {
+            guard matches(row, runID: document.runID, userMessageID: nil),
+                  let sent = try row.opened()["metadata"]?.objectValue?[metadataKey]?.objectValue else { return false }
+            return sent["userText"] == .string(document.whole) && sent["settledText"] == nil
+        }
+        do {
+            let settled = try await updateRow(sessionID: sessionID, dataRoot: dataRoot, matching: awaits) { row in
+                guard case .object(var metadata)? = row["metadata"], case .object(var sent)? = metadata[metadataKey] else { return }
+                sent["settledText"] = .string(document.short)
+                metadata[metadataKey] = .object(sent)
+                row["metadata"] = .object(metadata)
             }
-            sent["lifeShown"] = .array(Self.lifeShown(in: metadata) + shown)
-            metadata[Self.metadataKey] = .object(sent)
-            row["metadata"] = .object(metadata)
+            if !settled { nativeLog("SentTurnContext: a document stays whole in its chat; its row holds no matching text") }
+        } catch {
+            nativeLog("SentTurnContext: a document stays whole in its chat: %@", error.localizedDescription)
         }
     }
 
-    package static func matches(_ row: [String: JSONValue], runID: String, userMessageID: String?) -> Bool {
-        guard row["role"] == .string("user") else { return false }
-        if let userMessageID { return row["id"] == .string(userMessageID) }
-        return row["runId"] == .string(runID)
+    static func matches(_ row: HistoryChatMessage, runID: String, userMessageID: String?) -> Bool {
+        row.role == "user" && (userMessageID.map { row.savedMessageID == $0 } ?? (row.savedRunID == runID))
     }
 
     private func persistMetadata(sessionID: String, runID: String, userMessageID: String?,
-                                 row rendered: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async throws -> (lines: Int?, keptRows: Bool)? {
-        try await Self.updateUserRow(sessionID: sessionID, runID: runID, userMessageID: userMessageID, dataRoot: dataRoot) { row in
+                                 row rendered: SessionHistoryPromptRenderer.Renderable?, dataRoot: URL?) async throws {
+        _ = try await Self.updateRow(sessionID: sessionID, dataRoot: dataRoot,
+                                     matching: { Self.matches($0, runID: runID, userMessageID: userMessageID) }) { row in
             var metadata: [String: JSONValue]
             if case .object(let value)? = row["metadata"] { metadata = value }
             else if row["metadata"] == nil || row["metadata"] == .null { metadata = [:] }
@@ -90,33 +92,31 @@ package struct SentTurnContext: Sendable {
                     userInfo: [NSLocalizedDescriptionKey: "The user row's metadata is unreadable; it was left unchanged."])
             }
             var sent = self
+            let held = SentTurnContext(metadata: metadata)
+            if let held, held.userText != nil, row["runId"] != .string(runID) {
+                (sent.userText, sent.settledText) = (held.userText, held.settledText)
+            }
             if userMessageID == nil, let rendered, row["id"] == .string(rendered.messageID) {
                 sent.replay = Replay(stamp: rendered.stamp, origin: rendered.originLabel)
             } else {
-                sent.replay = SentTurnContext(metadata: metadata)?.replay
+                sent.replay = held?.replay
             }
-            var kept = sent.json.objectValue ?? [:]
-            let shown = Self.lifeShown(in: metadata)
-            if !shown.isEmpty { kept["lifeShown"] = .array(shown) }
-            metadata[Self.metadataKey] = .object(kept)
+            metadata[Self.metadataKey] = sent.json
             row["metadata"] = .object(metadata)
         }
     }
 
-    private static func updateUserRow(sessionID: String, runID: String, userMessageID: String?, dataRoot: URL?,
-                                      edit: @Sendable (inout [String: JSONValue]) throws -> Void) async throws -> (lines: Int?, keptRows: Bool)? {
+    private static func updateRow(sessionID: String, dataRoot: URL?, matching: @Sendable (HistoryChatMessage) throws -> Bool,
+                                  edit: @Sendable (inout [String: JSONValue]) throws -> Void) async throws -> Bool {
         guard let safe = NativeAgentChatSessionID.normalizedPathComponent(sessionID) else {
             throw NSError(domain: "SentTurnContext", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid context transcript session."])
         }
         let path = (dataRoot ?? PersistenceCore.defaultDataRoot()).appendingPathComponent("chat/messages/\(safe).jsonl")
         return try await DurableFiles.withFileLock(path) {
-            let counts = ChatTranscriptLineCountCache.shared
-            let before = counts.verifiedStamp(at: path)
-            guard let saved = try ContactThread.editRow(at: path, revision: before, matching: { row, _ in
-                Self.matches(row, runID: runID, userMessageID: userMessageID)
-            }, edit: edit) else { return nil }
-            guard let before, let written = saved.written else { return (nil, false) }
-            return (counts.carryCount(at: path, from: before, to: written), saved.keptRows)
+            let saved = try await StandingTranscripts.saved(at: path)
+            guard let row = try saved.rows.last(where: matching) else { return false }
+            try await saved.note(over: row, edit)
+            return true
         }
     }
 }

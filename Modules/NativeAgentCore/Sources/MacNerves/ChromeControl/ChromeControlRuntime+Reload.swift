@@ -149,7 +149,7 @@ extension ChromeControlRuntime {
 
     private func extensionFilesChanged(_ events: FileChangeEvents, context: MacOperationContext) async {
         guard extensionFileEvents === events, !Task.isCancelled else { return }
-        readExtensionFiles(fresh: true, context: context)
+        if extensionFileReader.moved { readExtensionFiles(fresh: true, context: context) }
         guard extensionFileEvents === events, !Task.isCancelled else { return }
         await reloadIfNeeded( context: context)
     }

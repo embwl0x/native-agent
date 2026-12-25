@@ -104,7 +104,7 @@ export function pageActionResult({ actionId, action, ownedTab, payload, startedA
   };
   return { ...detail, tabId: ownedTab.tabId,
     ...(action === "media" ? { url: ownedTab.url, title: ownedTab.title } : {}),
-    userSequence: ownedTab.userSequence, outcome, receipt };
+    userSequence: ownedTab.userSequence, outcome, verification, receipt };
 }
 
 export function normalizedPageError(response) {

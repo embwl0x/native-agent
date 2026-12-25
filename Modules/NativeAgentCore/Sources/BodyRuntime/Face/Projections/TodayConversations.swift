@@ -32,7 +32,9 @@ struct TodayConversations: Sendable {
     private var namesIssue: String?
     private var transcripts: [String: Transcript] = [:]
 
-    var watchedSessions: [String] { WorkOverviewRead.todaySessionIDs(sessions) }
+    var titles: [String: String] {
+        Dictionary(sessions.compactMap { row in row.displayTitle.trimmedNonEmpty.map { (row.id, $0) } }, uniquingKeysWith: { first, _ in first })
+    }
 
     mutating func read(_ changes: Set<TodayChange>, engine: NativeAgentEngine,
                        arm: @Sendable ([String]) async -> Void) async throws -> TodaySource {
@@ -54,8 +56,6 @@ struct TodayConversations: Sendable {
                 sessions = current
                 openings = await engine.transcripts.openingLines.reading
                 indexIssue = nil
-                let selected = Set(watchedSessions)
-                transcripts = transcripts.filter { selected.contains($0.key) }
             } catch is CancellationError { throw CancellationError() }
             catch { indexIssue = "I can't read our conversations right now: " + error.localizedDescription }
         }
@@ -66,7 +66,12 @@ struct TodayConversations: Sendable {
                 namesIssue = nil
             } catch { namesIssue = "Collaboration names unavailable: " + error.localizedDescription }
         }
-        if all || changes.contains(.index) { await arm(watchedSessions) }
+        let watchedSessions = WorkOverviewRead.todaySessionIDs(sessions)
+        if all || changes.contains(.index) {
+            let selected = Set(watchedSessions)
+            transcripts = transcripts.filter { selected.contains($0.key) }
+            await arm(watchedSessions)
+        }
         let calendar = Calendar.autoupdatingCurrent
         for id in watchedSessions where changed.contains(id) || transcripts[id] == nil {
             try Task.checkCancellation()
@@ -88,10 +93,12 @@ struct TodayConversations: Sendable {
                     continue
                 }
                 let began = ContinuousClock.now
-                let reading = try await engine.transcripts.readTranscript(safeSessionId: id, cached: true)
-                let readNow = Date()
+                let readNow = Date(), today = calendar.startOfDay(for: readNow)
+                let reading = try await engine.transcripts.savedMessages(in: id) {
+                    !$0.row.line.isWorkCopy && ($0.recordedDate.map { $0 >= today } ?? false)
+                }
                 let readTZ = TimeZone.autoupdatingCurrent
-                var next = Self.evidence(reading.messages, session: id, now: readNow, calendar: calendar)
+                var next = Self.evidence(reading, session: id, now: readNow, calendar: calendar)
                 if let currentStamp, ContactThread.regularFileRevision(at: path) == currentStamp {
                     next.stamp = currentStamp
                     next.day = readNow
@@ -145,12 +152,14 @@ struct TodayConversations: Sendable {
             "conversations": .string(indexIssue != nil ? "unavailable" : sessions.isEmpty ? "empty" : "available")
         ])
         let now = Date(), calendar = Calendar.autoupdatingCurrent
-        let surfaces = WorkOverviewRead.conversationSurfaces(sessions, openingLines: openings)
         var conversations: [JSONValue] = [], builders: [JSONValue] = []
         for session in sessions {
             if let issue = openings[session.id]?.issue { source.unavailable.append("Conversation \(session.id): " + issue) }
-            if let end = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(session.updatedAt ?? session.createdAt), calendar.isDate(end, inSameDayAs: now),
-               (session.messageCount ?? 0) > 0, let surface = surfaces[session.id] {
+            if (session.messageCount ?? 0) > 0,
+               let end = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(session.updatedAt ?? session.createdAt),
+               calendar.isDate(end, inSameDayAs: now), !ChatShellConversationRow.isWorking(session),
+               !ChatShellConversationRow.isAgentOwn(session, reading: openings) {
+                let surface = ChatShellConversationRow.surface(for: session)
                 let began = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(session.createdAt) ?? end
                 let reading = transcripts[session.id]
                 let start = reading?.human ?? reading?.first ?? (calendar.isDate(began, inSameDayAs: now) ? began : nil)

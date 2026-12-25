@@ -38,7 +38,7 @@ extension TrustCenter {
 
     private nonisolated static func policyReadFailure(_ code: String, _ detail: String) -> ToolFailureError {
         ToolFailureError(detail, effects: .none, owner: "trust/policy.json",
-            tap: "Trust > Access and policy > Preserve damaged policy and authorize Safe",
+            tap: "Trust > What I may do > My saved permissions > Authorize Safe",
             code: code, instruction: "Ask the owner to preserve the damaged policy and authorize Safe.")
     }
 

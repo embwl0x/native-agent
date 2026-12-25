@@ -1,24 +1,15 @@
 # Runtime storage limits
 
-This answers how long diagnostic evidence stays readable, when the runtime
-reclaims its storage, and which evidence the Inbox keeps in view.
+How long diagnostic evidence stays readable, what trims it, and which evidence the Inbox keeps in view.
 
 ## Experience details
 
 `ExperienceStore` keeps ordinary turn traces and standalone receipts as details
-in the [experience record](EXPERIENCE.md#storage), which owns detail retention,
-row size and compaction. Pruning and compaction run at a quiet moment after a
-turn, never inside a write: when no resident turn is open. Compaction waits while
-the volume's free space is less than the record's size, and the pass is then
-deferred, not completed. A prune or compaction that fails is owed
-`experiences.maintenance` repair, which only a completed pass settles; the writes
-before it stand. The record accounts for its own size in the storage card: the
-file's size and its reusable free pages, both from SQLite's page counts. Clean Up
-keeps the record.
-
-`record.read` reads in pages of at most 200 rows and 256 KiB, one row
-always fitting, clips a detail larger than the result retention limit less 64 KiB
-and names its full size, and continues by `before` and `skip`.
+in the [experience record](EXPERIENCE.md#storage), which owns how long a detail stays, its
+size and when it is pruned. The record is never rewritten whole: the pages a prune frees are written again. It accounts for
+its own size in the storage card: the file's size and its reusable free pages, both from
+SQLite's page counts. Clean Up keeps the record. What `record.read` gives at once is
+[its own](EXPERIENCE.md#reading-the-agents-own-record).
 
 `TurnTraceEvent` summarizes ordinary payloads at 12 KiB. Model-call receipts use
 the detail row ceiling. Tool dispatch keeps the inline result within the shared
@@ -26,11 +17,27 @@ the detail row ceiling. Tool dispatch keeps the inline result within the shared
 its complete redacted `feelingFrame` within the detail ceiling. See
 [Subconscious](SUBCONSCIOUS.md#what-reaches-the-model) for what that field measures.
 
+## Results, pictures and files
+
 `ProviderToolResultRecoveryStore` keeps a redacted result head up to 4 MiB
-under `tool_results/` and names a cut in its reference and body. Its store-time
+under `tool_results/` and names a cut in its reference and body. A read made by a script or
+an ability keeps 256 KiB there: the program had the whole answer, and its call can be made again. Beside them it keeps
+every picture a model was shown, as `picture-<id>`, so `reply.attach` and `chat.post`
+can send it later, and each screen a step showed the user in the Work pane, as
+`picture-seen-<hash>`, which its line in an opened work fold draws. Its store-time
 cleanup uses the experience detail horizon, checks once per day per root after
 success, and retries a failed cleanup on the next store. It removes only regular
-files named as result handles; any other entry stays.
+files named as result handles or pictures; any other entry stays.
+
+What goes with a reply is copied once, under the hash of its own bytes, into `generated_images/replies/`, as a clone that
+takes no room while the original stands; a smaller copy made for a door that takes less stands beside it; a file already there is used again only when its bytes match. A piece written out for others stands in Make under
+`make/<ref>/out/vN/<mark>/` and stays with the piece. The files a version was made from, and the pictures
+a document names, are cloned read-only into `make/<ref>/sources/vN/`, never rewritten there, and go with the piece. A take is such a clone too: nothing removes one by a rule.
+
+The window keeps [what it last held](../Modules/NativeAgentCore/FACE_LINK.md#before-the-body-joins)
+in `window_picture/`: the newest 24 conversations still listed and spoken in, each with
+the rows last read, one file a page and one for the list, each rewritten in place. `window_words/`
+holds [what the user has not sent](canonical_data_paths.md#other-durable-owners). Copies leave both out.
 
 `ContextFedRecord` keeps the last saved context per conversation in
 `diagnostics/fed/`. The latest save's publication record in
@@ -53,10 +60,9 @@ rows count alike. The activity feed reserves samples of rare kinds.
 
 `DataRootDiskHygieneCheck` reports oversized state and offers cleanup through
 the user's Inbox. `MaintenanceBackgroundWork` owns the cleanup offer and execution.
-A local day is recorded as complete after disk accounting and notice handling succeed,
-or as partial when the scan reached its entry or depth bound. A partial reading is never
-reported as a clean disk; when nothing tripped it keeps the prior notice, and when
-something tripped its notice is filed as usual.
+Clean Up checks the selected card under its offer lock. A settled card cannot act on a later offer.
+A local day is recorded as complete after disk accounting and notice handling succeed. When
+part of the disk could not be read the day stays owed and the prior notice stands.
 
 ## Recovery and cutoff artifacts
 
@@ -68,8 +74,8 @@ settlement.
 
 ## Notification inbox
 
-`ForPerson` keeps every open user matter and every Inbox row not yet put
-away, whatever its age, plus two windows of the 500 most recently touched:
+`ForPerson` keeps every open user matter, everything the user does not know yet and every
+Inbox row not yet put away, whatever its age, plus two windows of the 500 most recently touched:
 settled Inbox rows, and matters that never show as a row. At launch the
 windows read only the last 30 days; while running each keeps its own 500,
 and an exact matter outside them is still read by id from the experience

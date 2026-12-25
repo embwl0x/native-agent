@@ -5,7 +5,7 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `NativeContextFlowRuntime.swift` | Association audience, checked admission, joined lifecycle, health events, drain and provenance |
+// Blueprint: | `NativeContextFlowRuntime.swift` | Association audience, checked admission, joined lifecycle, health events, drain, provenance, the asks each memory has served and the judged use of what was recalled |
 
 enum AssociationAudience: Equatable, Sendable {
     case person
@@ -113,20 +113,18 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
             }
             let store = try ContextSQLiteStore(dataRoot: dataRoot)
             let arena = ContextArena(healthEvents: healthEvents)
-            let registry = ContextSourceRegistry(healthEvents: healthEvents)
             let provider = PersonaContextFlowProvider(dataRoot: dataRoot)
             let coordinator = ContextPreparation(
                 mode: configuration.mode,
                 store: store,
                 arena: arena,
-                registry: registry,
                 mirrorProvider: provider,
                 compiledProjectionProviders: [MemoryContext(
                     memory: memory,
                     provenanceIndex: memoryProvenanceIndex,
                     dataRoot: dataRoot
                 ),
-                LivedMomentContext(stories: livedStories, memory: memory, store: store, dataRoot: dataRoot),
+                LivedMomentContext(stories: livedStories, memory: memory, dataRoot: dataRoot),
                 ResidentWorkContext(dataRoot: dataRoot),
                 KnowledgeGraphContext(dataRoot: dataRoot),
                 StudioContext(dataRoot: dataRoot),
@@ -174,7 +172,7 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         observation?.cancel()
         let queries = Array(semanticQueryTasks.values)
         queries.forEach { $0.cancel() }
-        semanticQueryTickets.values.forEach { $0.fail(Self.retiredSemanticQueryCause, repairRequired: false) }
+        semanticQueryTickets.values.forEach { $0.fail(Self.retiredSemanticQueryCause) }
         semanticQueryTickets.removeAll()
         semanticQueryCache.removeAll()
         semanticQueryCacheOrder.removeAll()
@@ -305,9 +303,9 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         catch { return .failure(NativeContextFlowStartupError(detail: error.localizedDescription)) }
     }
 
-    public func rehearseContextTurn(_ request: ContextTurnRequest) async throws {
-        guard lifecycle == nil else { return }
-        try await coordinator?.rehearseTurn(request)
+    public func standReady(_ request: ContextTurnRequest) async {
+        await lifecycle?.task.value
+        await coordinator?.standReady(request)
     }
 
     public func prepareContextTurn(_ request: ContextTurnRequest, turn: Turn) async throws -> ContextPreparedTurn {
@@ -320,20 +318,35 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
         }
         let graph = KnowledgeGraphContext(dataRoot: dataRoot)
         let associationReader: ContextPreparation.AssociationReader?
-        if let memoryRuntime, request.memoryRecallEnabled, request.allowedPrivacy.contains(.localPrivate), KnowledgeGraphContext.surfaces.contains(request.surface),
+        if let memoryRuntime, request.associationsEnabled, request.allowedPrivacy.contains(.localPrivate), KnowledgeGraphContext.surfaces.contains(request.surface),
            let audience = AssociationAudience(turn: turn, session: request.sessionID, surface: request.surface, origin: request.origin) {
             associationReader = { ids, generation, need in
                 let verified = try await graph.verifiedRecords(ids, in: generation, need: need, audience: audience, memory: memoryRuntime)
                 return (verified, audience == .person)
             }
         } else { associationReader = nil }
+        var request = request
+        request.served = await served(for: request, turn: turn)
         let prepared = try await coordinator.prepareTurn(request, associationReader: associationReader)
-        guard request.surface != .chat
-            || prepared.kernel.requestedPersonaOverride == PersonaSelection.current().trimmedNonEmpty else {
+        guard prepared.mirror.personaID.rawValue == PersonaSelection.active else {
             throw ContextTurnPreparationError.personaSelectionUnavailable
         }
         attachMemoryProvenance(to: prepared, surface: request.surface.rawValue, turn: turn)
         return prepared
+    }
+
+    private func served(for request: ContextTurnRequest, turn: Turn) async -> ServedAsks.Near {
+        guard request.memoryRecallEnabled, !request.pointsBack, let asked = request.queryEmbedding, let vector = asked.ask,
+              let audience = Met.audience(of: turn, surface: request.surface.rawValue) else { return ServedAsks.Near() }
+        do {
+            return try await ExperienceStore.at(dataRoot).served(.init(audience: audience, epoch: asked.modelFingerprint))
+                .near(vector, besides: turn.id, sameAsk: ContextSelectionConfiguration().sameAskMark(forModel: asked.modelID))
+        } catch {
+            if !(error is CancellationError) {
+                TurnTraceBus.fireFromContext(kind: "meeting.unavailable", payload: .object(["reason": .string(error.localizedDescription)]), turn: turn)
+            }
+            return ServedAsks.Near()
+        }
     }
 
     private func attachMemoryProvenance(
@@ -428,12 +441,31 @@ public actor NativeContextFlowRuntime: ContextTurnPreparing {
     }
 
     private func makeResidentWorkObservation() -> FileChangeEvents {
-        FileChangeEvents(paths: [dataRoot.appendingPathComponent("desk", isDirectory: true).appendingPathComponent("desk_ops.jsonl")],
-            emitInitial: false)
+        FileChangeEvents(paths: [dataRoot.appendingPathComponent("desk", isDirectory: true).appendingPathComponent("desk_ops.jsonl")]
+            + MakeStudio(dataRoot: dataRoot).filmFolders, emitInitial: false)
     }
 }
 
 extension NativeContextFlowRuntime {
+    func stillShown(_ memories: [RecalledMemory], surface: String) async throws -> [ContextAtomID: String] {
+        await lifecycle?.task.value
+        guard let coordinator else { return [:] }
+        return try await coordinator.stillShown(memories, on: ContextSurface(rawValue: surface)).words
+    }
+
+    func recordRecallUse(_ use: RecalledUse, surface: String, sessionID: String, momentID: String, turnID: String?) async throws {
+        await lifecycle?.task.value
+        guard let coordinator else {
+            guard try await contextFlowMode() == .off else { throw ContextFlowStoreError.generationNotFound(0) }
+            return
+        }
+        guard let standing = try await coordinator.recordRecallUse(use, on: ContextSurface(rawValue: surface), sessionID: sessionID,
+                                                                   evidenceID: "moment:" + momentID), let turnID else { return }
+        let mark = ContextSelectionConfiguration().sameAskMark(forModel: await memoryRuntime?.embeddingRuntimeSnapshot()?.modelId)
+        try await ExperienceStore.at(dataRoot).serve(standing.leaned.map(\.id.rawValue),
+            passed: standing.unused.map { ($0.id.rawValue, $0.reading, $0.strength) }, for: turnID, sameAsk: mark)
+    }
+
     public nonisolated func memoryRecordAtomID(forRecordID recordID: String) -> ContextAtomID? {
         memoryProvenanceIndex.atomID(forRecordID: recordID)
     }

@@ -60,12 +60,43 @@ public enum AuthoredToolEffects {
         }
     }
 
-    public static let irreversiblePrograms: Set<String> = ["rm", "rmdir", "srm", "unlink", "shred", "dd", "truncate", "tccutil", "diskutil"]
+    public static let removingPrograms: Set<String> = ["rm", "rmdir", "srm", "unlink"]
+    public static let irreversiblePrograms = removingPrograms.union(["shred", "dd", "truncate", "tccutil", "diskutil"])
+
+    private static func shellCommand(_ tool: String, input: [String: JSONValue]) -> String? {
+        ["shell", "bash"].contains(ToolNameAliases.canonical(tool)) ? input["cmd"]?.stringValue : nil
+    }
+
+    private static func program(_ command: some StringProtocol) -> String? {
+        command.split(whereSeparator: \.isWhitespace).first.map { URL(fileURLWithPath: String($0)).lastPathComponent }
+    }
+
+    private static func shellProgram(_ tool: String, input: [String: JSONValue]) -> String? {
+        shellCommand(tool, input: input).flatMap { program($0) }
+    }
 
     public static func shellIrreversible(_ tool: String, input: [String: JSONValue]) -> Bool {
-        guard ["shell", "bash"].contains(ToolNameAliases.canonical(tool)), case .string(let command)? = input["cmd"],
-              let first = command.split(whereSeparator: \.isWhitespace).first else { return false }
-        return irreversiblePrograms.contains(URL(fileURLWithPath: String(first)).lastPathComponent)
+        guard let command = shellCommand(tool, input: input), let first = program(command), irreversiblePrograms.contains(first) else { return false }
+        return !clearsScratch(command)
+    }
+
+    private static func clearsScratch(_ command: String) -> Bool {
+        ShellWords.commands(in: command).allSatisfy { step in
+            guard let program = step.words.first.flatMap(program), irreversiblePrograms.contains(program) else { return true }
+            return removingPrograms.contains(program) && !step.isCut
+                && step.words.dropFirst().allSatisfy { $0.hasPrefix("-") || isScratch($0) }
+        }
+    }
+
+    private static func isScratch(_ word: String) -> Bool {
+        let named = URL(fileURLWithPath: word), inside = named.deletingLastPathComponent()
+        guard DeskThing.isScratch(word), DeskThing.isScratch(named.path), !word.contains(".."), !word.contains(where: { "$`{}".contains($0) }),
+              !inside.path.contains(where: { "*?[".contains($0) }), named.lastPathComponent.first.map({ "*?[".contains($0) }) != true else { return false }
+        return DeskThing.isScratch((word.hasSuffix("/") ? named : inside).resolvingSymlinksInPath().path + "/")
+    }
+
+    static func shellRemoves(_ tool: String, input: [String: JSONValue]) -> Bool {
+        shellProgram(tool, input: input).map(removingPrograms.contains) == true
     }
 
     public static func shellReadOnly(_ tool: String, input: [String: JSONValue]) -> Bool {
@@ -98,6 +129,22 @@ public enum AuthoredToolEffects {
         primitiveCapabilities[operation] != nil || fetchOperations.contains(operation)
     }
 
+    package static func whose(_ operation: String) -> WhoseWords {
+        switch String(operation.prefix { $0 != "." }) {
+        case "fetch": .page
+        case "network": primitiveCapabilities[operation]?.contains(.safeRead) == true ? .others("connection") : .own
+        case "files": .file
+        case "apps", "ax", "screen", "frame": .app
+        case "program": .output(of: [])
+        case "hand", "model", "part", "app", "shell": .own
+        default: .undeclared
+        }
+    }
+
+    public static func needsLiveRun(_ operation: String) -> Bool {
+        primitiveCapabilities[operation] != nil || operation.hasPrefix("fetch.")
+    }
+
     public static func appReadOnly(_ args: [String: JSONValue]) -> Bool {
         if case .string? = args["script"] { return args["read_only"] == .bool(true) }
         return args["script"] == nil && (args["dictionary"] == .bool(true) || args["event_class"] == .string("core")
@@ -107,7 +154,8 @@ public enum AuthoredToolEffects {
     package static func fetchEffect(_ args: [String: JSONValue], streaming: Bool = false) -> (keepsRecord: Bool, capabilities: CapabilitySet) {
         let method = (args["method"]?.stringValue ?? "GET").uppercased()
         let noBody = args["body"] == nil && args["body_base64"] == nil && args["multipart"] == nil
-        let readOnlyRequest = (!streaming && args["read"] == .bool(true)) || (["GET", "HEAD"].contains(method) && noBody)
+        let bodyless = ["GET", "HEAD"].contains(method) && noBody
+        let readOnlyRequest = (!streaming && args["read"] == .bool(true)) || bodyless
         let capabilities: CapabilitySet = if streaming {
             sseOpenCapabilities
         } else if readOnlyRequest {
@@ -115,7 +163,7 @@ public enum AuthoredToolEffects {
         } else {
             [.networkWrite, .externalSend]
         }
-        return (!readOnlyRequest, capabilities)
+        return (!bodyless, capabilities)
     }
 
     public static func primitiveEffect(_ operation: String, arguments: JSONValue?) -> (tool: String, capabilities: CapabilitySet) {

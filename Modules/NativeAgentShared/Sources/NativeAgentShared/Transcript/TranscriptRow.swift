@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `TranscriptRow.swift` | The row a conversation's face is built from, the same on the Mac and the iPhone, and its groups: tool runs, mirrored cards, replies, quiet gaps, the reply that hosts a run's cards, and the window of latest rows a reader holds |
+// Blueprint: | `TranscriptRow.swift` | The row a conversation's face is built from, the same on the Mac and the iPhone, and its groups: tool runs, mirrored cards, replies, the reply that hosts a run's cards, and the window of latest rows a reader holds |
 
 public protocol TranscriptRow: Sendable, Equatable {
     var id: String { get }
@@ -9,18 +9,22 @@ public protocol TranscriptRow: Sendable, Equatable {
     var runId: String? { get }
     var source: String? { get }
     var metadata: ChatMessageMetadata? { get }
+    var standsAlone: Bool { get }
+}
+
+extension TranscriptRow {
+    public var standsAlone: Bool { metadata?.interactionMirror != nil }
 }
 
 extension ChatMessageRecord: TranscriptRow {}
 
-public struct TranscriptGroup<Row: TranscriptRow>: Identifiable, Sendable {
+public struct TranscriptGroup<Row: TranscriptRow>: Identifiable, Sendable, Equatable {
     public var id: String
     public var messages: [Row]
     public var isToolGroup: Bool
-    public var gapAbove: Date?
 
-    public init(id: String, messages: [Row], isToolGroup: Bool, gapAbove: Date? = nil) {
-        (self.id, self.messages, self.isToolGroup, self.gapAbove) = (id, messages, isToolGroup, gapAbove)
+    public init(id: String, messages: [Row], isToolGroup: Bool) {
+        (self.id, self.messages, self.isToolGroup) = (id, messages, isToolGroup)
     }
 }
 
@@ -37,7 +41,7 @@ public enum TranscriptGrouping {
         }
         for row in rows {
             if row.role == "system" && row.content.hasPrefix("[tool:") { continue }
-            if row.metadata?.interactionMirror != nil {
+            if row.standsAlone {
                 flushTools()
                 result.append(TranscriptGroup(id: row.id, messages: [row], isToolGroup: true))
             } else if row.role == "tool" {
@@ -48,15 +52,6 @@ public enum TranscriptGrouping {
             }
         }
         flushTools()
-        var previous: Date?
-        for index in result.indices {
-            let group = result[index]
-            if let first = group.messages.first.flatMap({ UserDisplayFormatters.parseISOTimestamp($0.createdAt) }), let previous,
-               first.timeIntervalSince(previous) > quietGap {
-                result[index].gapAbove = first
-            }
-            previous = group.messages.last.flatMap { UserDisplayFormatters.parseISOTimestamp($0.createdAt) } ?? previous
-        }
         return result
     }
 
@@ -70,7 +65,7 @@ public enum TranscriptGrouping {
             let following = groups[next]
             guard !following.isToolGroup, let reply = following.messages.first, reply.role == "assistant",
                   readableText(reply.content).contains(where: { !$0.isWhitespace }) else { continue }
-            hosts[reply.id, default: []] += groups[index].messages.filter { $0.metadata?.interactionMirror == nil }.map(\.id)
+            hosts[reply.id, default: []] += groups[index].messages.filter { !$0.standsAlone }.map(\.id)
         }
         return hosts
     }
@@ -84,13 +79,19 @@ public enum TranscriptGrouping {
     }
 
     public static func runStart<Row: TranscriptRow>(_ rows: [Row], at index: Int) -> Int {
-        func inRun(_ row: Row) -> Bool {
-            (row.role == "system" && row.content.hasPrefix("[tool:")) || (row.role == "tool" && row.metadata?.interactionMirror == nil)
-        }
-        guard rows.indices.contains(index), inRun(rows[index]) else { return index }
-        var start = index
-        while start > 0, inRun(rows[start - 1]) { start -= 1 }
-        return start
+        guard rows.indices.contains(index) else { return index }
+        return runs(index..<index, of: rows.count) { inRun(rows[$0]) }.lowerBound
+    }
+
+    public static func inRun(_ row: some TranscriptRow) -> Bool {
+        (row.role == "system" && row.content.hasPrefix("[tool:")) || (row.role == "tool" && !row.standsAlone)
+    }
+
+    public static func runs(_ range: Range<Int>, of count: Int, _ inRun: (Int) -> Bool) -> Range<Int> {
+        var start = range.lowerBound, end = range.upperBound
+        if start < count, inRun(start) { while start > 0, inRun(start - 1) { start -= 1 } }
+        while end > start, end < count, inRun(end - 1) { end += 1 }
+        return start..<end
     }
 
     public static func readableText(_ content: String) -> String {

@@ -23,8 +23,7 @@ extension SlackSocketModeLoop {
                   let turn = ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).first(where: {
                       $0.sessionId == sessionId && $0.runId == record.assistantRunId
                   }), !ChatCancelFlag.isRaised(turn.stop),
-                  try CodexCompletionReadout.permitsDelivery(sessionId: sessionId, runId: record.assistantRunId,
-                    configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+                  try ReplyCompletionLedger.permitsDelivery(sessionId: sessionId, runId: record.assistantRunId, dataRoot: dataRoot)
             else { return }
             let redacted = TurnSecretRedactor.redactSlackPreview(text)
             guard let safe = SlackWebAPI.messageParts(redacted).first, !safe.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }

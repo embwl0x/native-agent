@@ -170,10 +170,10 @@ public enum TurnInspectorGrouping {
                 : ""
             return Self.systemChars(p) + cognitive
         case "stream.tick":
+            if p["thinking"] == .bool(true) { return "thinking" }
+            if p["words"] == .bool(true) { return "writing" }
             guard let call = p["call"]?.stringValue, let bytes = p["bytes"]?.integerValue else { return "moving" }
             return "writing \(call) · \(bytes) bytes"
-        case "thinking.delta":
-            return p["text"]?.stringValue.map { String($0.prefix(80)) } ?? "thinking"
         case "memory.commit":
             return p["id"]?.stringValue.map { "commit \($0)" } ?? "memory.commit"
         case "context.stage":
@@ -201,6 +201,7 @@ public enum TurnInspectorGrouping {
         switch kind {
         case "tool.dispatch":
             add("name", "name")
+            add("ran", "ran")
             if p["phase"] == .string("end"), p["receipt"]?.objectValue?["resultClass"] == .string("cancelled") {
                 out.append(.init(label: "status", value: "cancelled"))
             } else {
@@ -252,8 +253,13 @@ public enum TurnInspectorGrouping {
             add("counts", "counts")
             add("labels", "labels")
         case "llm.call":
+            add("provider", "provider")
             add("model", "model")
             add("purpose", "purpose")
+            if let charge = p["openRouterCredits"]?.objectValue {
+                if let cost = charge["cost"]?.stringValue { out.append(.init(label: "OpenRouter credits", value: cost)) }
+                if let own = charge["is_byok"]?.boolValue { out.append(.init(label: "Your own key", value: own ? "Yes" : "No")) }
+            }
             add("inputTokens", "inputTokens")
             add("outputTokens", "outputTokens")
             add("cacheRead", "cacheReadInputTokens")
@@ -264,9 +270,6 @@ public enum TurnInspectorGrouping {
             add("cacheWrite5m", "cacheWrite5mInputTokens")
             add("cacheWrite1h", "cacheWrite1hInputTokens")
             add("ttftMs", "ttftMs")
-        case "thinking.delta":
-            add("text", "text")
-            add("redacted", "redacted")
         default:
             break
         }

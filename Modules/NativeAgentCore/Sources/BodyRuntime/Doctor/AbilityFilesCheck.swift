@@ -5,7 +5,8 @@ import PersistenceCore
 // Blueprint: | `AbilityFilesCheck.swift` | Check ability and bundled seed integrity |
 
 public struct AbilityFilesCheck: DoctorCheck {
-    public let id = "ability_files"
+    static let checkID = "ability_files"
+    public let id = Self.checkID
     public let title = "Ability Files"
     private let root: URL
     private struct SeedInstallation: Sendable {
@@ -19,6 +20,11 @@ public struct AbilityFilesCheck: DoctorCheck {
         AbilityStore.withLock {
             unsafe seedInstallations[root.standardizedFileURL.path] = SeedInstallation(failures: failures, current: current, prepared: prepared)
         }
+        NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil)
+    }
+
+    static func seedFailures(_ root: URL) -> [String] {
+        AbilityStore.withLock { unsafe seedInstallations[root.standardizedFileURL.path]?.failures ?? [] }
     }
 
     public init(root: URL = defaultDataRoot()) { self.root = root }

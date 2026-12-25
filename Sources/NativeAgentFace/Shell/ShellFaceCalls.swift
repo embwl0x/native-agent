@@ -1,7 +1,8 @@
+import AppKit
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ShellFaceCalls.swift` | Scene, Desk, Work pane (in the HUD, Make and Sense on its own glass; refused where nothing would show it) and clipboard reverse presentations |
+// Blueprint: | `ShellFaceCalls.swift` | Scene, Desk, Work pane (in the HUD, Make and Sense on its own glass; refused where nothing would show it; a made piece answered once the open piece says what stands there) and clipboard reverse presentations |
 
 @MainActor enum ShellFaceCalls {
     static func showTable(_ appModel: AppModel, elements: [String]? = nil, version: String? = nil) {
@@ -22,12 +23,13 @@ import SwiftUI
             case .navigate(let request): return try await ApplicationLifetime.shared.navigate(request)
             case .readScene: return .scene(try ApplicationLifetime.shared.sceneReport())
             case .desk(let request):
-                _ = try await DeskWindowPresentation.shared.present(request, appModel: appModel)
+                _ = try DeskWindowPresentation.shared.present(request)
                 return .acknowledged
-            case .showWorkPane(let name, let reference, let turn):
+            case .showWorkPane(let name, let reference, let asked, let turn):
                 if name == "table" {
                     showTable(appModel)
-                    return .acknowledged
+                    let visible = ApplicationLifetime.inView(TrustFaceWindows.controllers["table"]?.window)
+                    return .workPane(.init(isVisible: visible, tab: name, reference: nil))
                 }
                 let tab: WorkPaneTab
                 switch name {
@@ -50,23 +52,39 @@ import SwiftUI
                             + "the Work pane shows once the user switches to Advanced."
                     return .refused(.init(code: "work_pane_unhosted", message: words, cause: nil, effects: .none))
                 }
+                let piece = tab.kind == .make ? reference : nil
+                if let piece { WorkPaneState.shared.pickMade(piece, asked?.version) }
                 WorkPaneState.shared.agentShow(tab)
                 HUDController.shared.showWork(tab)
-                return .workPane(WorkPaneState.shared.snapshot(appModel: appModel))
+                if hud, let panel = HUDController.shared.panels[.work] {
+                    await HUDMotion.arrival(panel)?.park()
+                    try Task.checkCancellation()
+                }
+                var shown = WorkPaneState.shared.snapshot(appModel: appModel)
+                if hud {
+                    shown.isVisible = HUDController.shared.work == tab && HUDController.shared.inView(.work)
+                } else {
+                    shown.isVisible = shown.isVisible && WorkPaneState.visibleChat(appModel)
+                }
+                if let piece {
+                    shown.made = try await WorkPaneState.shared.settledMade(piece, appModel: appModel)
+                }
+                return .workPane(shown)
             case .hideWorkPane:
                 WorkPaneState.shared.agentHide()
                 HUDController.shared.closeWork()
                 return .workPane(WorkPaneState.shared.snapshot(appModel: appModel))
             case .readWorkPane:
                 return .workPane(WorkPaneState.shared.snapshot(appModel: appModel))
-            case .setHUD(let chatFolded, let locked):
-                return setHUD(chatFolded: chatFolded, locked: locked, appModel: appModel)
+            case .setHUD(let chat, let locked):
+                return setHUD(chat: chat, locked: locked, appModel: appModel)
+            case .summon: return .summoned(HUDController.shared.summon())
             default: return nil
             }
         }, disconnect: { DeskWindowPresentation.shared.disconnect() })
     }
 
-    private static func setHUD(chatFolded: Bool?, locked: Bool?, appModel: AppModel) -> FaceReply {
+    private static func setHUD(chat: HUDChat?, locked: Bool?, appModel: AppModel) -> FaceReply {
         let hud = HUDController.shared
         guard let mode = appModel.facePreference(SimpleViewMode.key, as: String.self),
               SimpleViewMode.choices.contains(mode) else {
@@ -81,14 +99,16 @@ import SwiftUI
             return .refused(.init(code: "hud_not_ready", message: "The window is set to HUD view and the HUD is still opening.",
                                   cause: nil, effects: .none, fields: ["mode": mode]))
         }
-        let wasFolded = hud.chatFolded
+        let before = hud.chat
         let wasLocked = HUDMotion.locked
-        if let chatFolded {
-            if chatFolded { hud.fold() }
-            else { hud.unfold(focus: false) }
+        let turnsChat = chat != nil && chat != before, turnsLock = locked != nil && locked != wasLocked
+        guard !hud.visiblePanels.contains(where: { $0.inHand && (turnsLock || turnsChat && $0.pane == .chat) }) else {
+            return .refused(.init(code: "pane_in_hand", message: "Nothing changed: the user is moving or sizing a pane right now. Ask again when they let go.",
+                                  cause: nil, effects: .none))
         }
+        if let chat { hud.setChat(chat) }
         if let locked, locked != HUDMotion.locked { hud.toggleLock() }
-        return .hudState(chatFolded: hud.chatFolded, locked: HUDMotion.locked,
-                         changed: wasFolded != hud.chatFolded || wasLocked != HUDMotion.locked, room: hud.room())
+        return .hudState(chat: hud.chat, locked: HUDMotion.locked,
+                         changed: before != hud.chat || wasLocked != HUDMotion.locked, room: hud.room())
     }
 }

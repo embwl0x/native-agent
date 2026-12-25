@@ -33,33 +33,48 @@ public struct DeskNotificationRead: Sendable {
     public let now: Date
     public let unmute: Bool
     private let positions: [String: Int]
-    private let facts: [String: (parking: (parked: Bool, until: Date?), observed: DeskNagObservation)]
-    private var allowsAutomaticReminders: Bool { config.enabled }
 
     public static func read(dataRoot: URL, now: Date, unmute: Bool = false) async throws -> Self {
         let store = DeskStore(dataRoot: dataRoot)
-        let state = try await DurableFiles.withFileLock(store.opsPath) {
-            try await store.replayedStateUnlocked(remember: true)
-        }
+        let state = try await store.now
         let config = try await DeskNagConfigStore(dataRoot: dataRoot).loadChecked()
         let positions = Dictionary(uniqueKeysWithValues: state.items.indices.map { (state.items[$0].handle, $0) })
-        func lookup(_ handle: String) -> DeskItem? { positions[handle].map { state.items[$0] } }
-        let facts = Dictionary(uniqueKeysWithValues: state.items.map { item in
-            let parked = Self.parking(item, now: now, lookup: lookup)
-            return (item.handle, (parking: parked, observed: DeskNagObservation(updatedAt: item.updatedAt,
-                effectiveBlockerCount: DeskSequencing.directBlockers(of: item, lookup: lookup).count,
-                deferElapsed: !parked.parked)))
-        })
-        return Self(state: state, config: config, now: now, unmute: unmute, positions: positions, facts: facts)
+        return Self(state: state, config: config, now: now, unmute: unmute, positions: positions)
+    }
+
+    private func observation(_ item: DeskItem, parked: Bool) -> DeskNagObservation {
+        DeskNagObservation(updatedAt: item.updatedAt,
+            effectiveBlockerCount: DeskSequencing.directBlockers(of: item, lookup: self.item).count,
+            deferElapsed: !parked)
     }
 
     package func item(_ handle: String) -> DeskItem? { positions[handle].map { state.items[$0] } }
 
-    public var input: JSONValue {
+    public var input: JSONValue { input(for: state.items) }
+
+    package var pendingInput: JSONValue? {
+        var needed = Set<String>()
+        for item in state.items {
+            let reminder = config.enabled && !item.status.isTerminal && config.scopeEnabled(for: item)
+            guard reminder || notificationConsent(item) != nil else { continue }
+            var current: DeskItem? = item
+            while let row = current, needed.insert(row.handle).inserted {
+                current = row.parent.flatMap { self.item($0) }
+            }
+        }
+        if needed.isEmpty {
+            guard config.enabled, config.muteStamp != nil
+                || config.observed.keys.contains(where: { positions[$0] == nil })
+                || config.ledger.keys.contains(where: { positions[$0] == nil }) else { return nil }
+        }
+        return input(for: state.items.filter { needed.contains($0.handle) })
+    }
+
+    private func input(for rows: [DeskItem]) -> JSONValue {
         func seconds(_ date: Date?) -> JSONValue { date.map { .double($0.timeIntervalSince1970) } ?? .null }
         var facts: [String: JSONValue] = [:]
-        let items = state.items.map { item -> JSONValue in
-            let parked = self.facts[item.handle]?.parking
+        let items = rows.map { item -> JSONValue in
+            let parked = parking(item)
             facts[item.handle] = .object([
                 "updated": seconds(DeskClock.parseISO(item.updatedAt)),
                 "closed": seconds(item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO)),
@@ -68,8 +83,8 @@ public struct DeskNotificationRead: Sendable {
                 "cooldown": item.notify.cooldown.flatMap(DeskPage.parseDuration).map(JSONValue.double) ?? .null,
                 "staleAfter": item.cadence.staleAfter.flatMap(DeskPage.parseDuration).map(JSONValue.double) ?? .null,
                 "deferred": .bool(DeskSequencing.isDeferred(item, now: now)),
-                "parked": .bool(parked?.parked == true), "until": seconds(parked?.until),
-                "blockers": .int(Int64(self.facts[item.handle]?.observed.effectiveBlockerCount ?? 0)),
+                "parked": .bool(parked.parked), "until": seconds(parked.until),
+                "blockers": .int(Int64(observation(item, parked: parked.parked).effectiveBlockerCount)),
                 "scoped": .bool(config.scopeEnabled(for: item)),
             ])
             return .object([
@@ -78,15 +93,13 @@ public struct DeskNotificationRead: Sendable {
                 "status": .string(item.status.rawValue), "updatedAt": .string(item.updatedAt),
                 "parent": item.parent.map(JSONValue.string) ?? .null,
                 "waitingOn": item.waitingOn.map(JSONValue.string) ?? .null,
-                "notify": item.notify.toJSON(),
+                "notify": item.notify.toJSON(includingRequest: false),
             ])
         }
-        var policyConfig = config
-        policyConfig.enabled = unmute ? config.enabled : allowsAutomaticReminders
         return .object([
             "availability": .string("ready"), "mode": .string(unmute ? "unmute" : "tick"),
             "now": .double(now.timeIntervalSince1970), "items": .array(items),
-            "facts": .object(facts), "config": policyConfig.toJSON(),
+            "facts": .object(facts), "config": config.toJSON(),
             "graphDepth": .int(Int64(deskMaxGraphDepth)), "myQueue": .string(MyQueue.project),
             "muteSet": .bool(config.muteStamp != nil),
             "muteEnd": seconds(config.muteEnd),
@@ -98,24 +111,19 @@ public struct DeskNotificationRead: Sendable {
         guard unique(proposal.notifications.map(\.handle)), unique(proposal.nags.map(\.handle)),
               unique(proposal.consume), proposal.deadline.map({ $0.isFinite && $0 > now.timeIntervalSince1970 }) ?? true,
               (!unmute || proposal.openWindow),
-              !proposal.openWindow || unmute || (allowsAutomaticReminders && config.muteHasElapsed(now: now)) else { throw InvalidProposal() }
+              !proposal.openWindow || unmute || (config.enabled && config.muteHasElapsed(now: now)) else { throw InvalidProposal() }
         for notification in proposal.notifications {
             guard let item = item(notification.handle),
                   notification.observedUpdatedAt == item.updatedAt,
-                  facts[item.handle]?.parking.parked == false,
+                  !parking(item).parked,
                   let level = NotifyLevel(rawValue: notification.level), [.direct, .urgent].contains(level),
-                  let ceiling = notificationConsent(item), level != .urgent || ceiling == .urgent,
+                  let ceiling = notificationConsent(item)?.level, level != .urgent || ceiling == .urgent,
                   notification.oneTimeAnnouncement == item.notify.isExplicitOnly else { throw InvalidProposal() }
-            if let last = item.notify.lastNotifiedAt.flatMap(DeskClock.parseISO) {
-                let revision = item.status.isTerminal
-                    ? item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO) : DeskClock.parseISO(item.updatedAt)
-                guard !item.notify.isExplicitOnly, let revision, revision > last else { throw InvalidProposal() }
-            }
         }
         for nag in proposal.nags {
-            guard allowsAutomaticReminders, !config.isMuted(now: now), !proposal.openWindow,
+            guard config.enabled, !config.isMuted(now: now), !proposal.openWindow,
                   let item = item(nag.handle),
-                  facts[item.handle]?.parking.parked == false,
+                  !parking(item).parked,
                   !item.status.isTerminal, item.project != MyQueue.project, config.scopeEnabled(for: item),
                   config.ledger[item.handle] != config.windowId,
                   proposal.consume.contains(item.handle) else { throw InvalidProposal() }
@@ -123,7 +131,7 @@ public struct DeskNotificationRead: Sendable {
         for handle in proposal.consume {
             guard let item = item(handle), !item.status.isTerminal,
                   config.scopeEnabled(for: item),
-                  unmute || allowsAutomaticReminders && (!config.isMuted(now: now) || proposal.openWindow) else { throw InvalidProposal() }
+                  unmute || config.enabled && (!config.isMuted(now: now) || proposal.openWindow) else { throw InvalidProposal() }
         }
     }
 
@@ -133,9 +141,9 @@ public struct DeskNotificationRead: Sendable {
         let store = DeskStore(dataRoot: dataRoot)
         return try await DurableFiles.withFileLock(store.opsPath) {
             try Task.checkCancellation()
-            let currentState = try await store.replayedStateUnlocked(remember: false)
+            let currentState = try await store.now
             guard currentState.items == state.items else { throw ChangedRead() }
-            if !unmute && (!allowsAutomaticReminders
+            if !unmute && (!config.enabled
                 || proposal.openWindow && !proposal.digest.isEmpty && !digestAccepted) {
                 guard try await DeskNagConfigStore(dataRoot: dataRoot).loadChecked() == config else { throw ChangedRead() }
                 return config
@@ -146,10 +154,10 @@ public struct DeskNotificationRead: Sendable {
                 var next = current
                 let awaitingDelivery = Set(proposal.nags.map(\.handle))
                 for handle in proposal.consume where !awaitingDelivery.contains(handle) {
-                    next.observed[handle] = facts[handle]?.observed
+                    if let item = item(handle) { next.observed[handle] = observation(item, parked: parking(item).parked) }
                 }
-                next.observed = next.observed.filter { facts[$0.key] != nil }
-                next.ledger = next.ledger.filter { facts[$0.key] != nil }
+                next.observed = next.observed.filter { positions[$0.key] != nil }
+                next.ledger = next.ledger.filter { positions[$0.key] != nil }
                 if proposal.openWindow { next = next.unmuted() }
                 return (next, ())
             }.config
@@ -157,7 +165,8 @@ public struct DeskNotificationRead: Sendable {
     }
 
     public func recordNagDelivery(_ nag: DeskNotificationProposal.Nag, dataRoot: URL) async throws {
-        guard let observed = facts[nag.handle]?.observed else { throw InvalidProposal() }
+        guard let item = item(nag.handle) else { throw InvalidProposal() }
+        let observed = observation(item, parked: parking(item).parked)
         _ = try await DeskNagConfigStore(dataRoot: dataRoot).updating { current in
             guard current.windowId == config.windowId,
                   current.observed[nag.handle] == config.observed[nag.handle] else { throw ChangedRead() }
@@ -175,8 +184,13 @@ public struct DeskNotificationRead: Sendable {
         var errorDescription: String? { "The Desk notification proposal exceeds its native consent or source bounds; this proposal was not published." }
     }
 
-    private func notificationConsent(_ item: DeskItem) -> NotifyLevel? {
-        if [.direct, .urgent].contains(item.notify.level) { return item.notify.level }
+    package func notificationConsent(_ item: DeskItem) -> NotifyPolicy? {
+        if let last = item.notify.lastNotifiedAt.flatMap(DeskClock.parseISO) {
+            let revision = item.status.isTerminal
+                ? item.closedAt.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap(DeskClock.parseISO) : DeskClock.parseISO(item.updatedAt)
+            guard !item.notify.isExplicitOnly, let revision, revision > last else { return nil }
+        }
+        if [.direct, .urgent].contains(item.notify.level) { return item.notify }
         guard item.notify.level == .quiet, item.notify.on.isEmpty,
               item.notify.cooldown?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false else { return nil }
         var parent = item.parent
@@ -184,14 +198,14 @@ public struct DeskNotificationRead: Sendable {
         while let handle = parent, seen.count <= deskMaxGraphDepth, seen.insert(handle).inserted {
             guard let ancestor = self.item(handle) else { return nil }
             if [.direct, .urgent].contains(ancestor.notify.level) {
-                return ancestor.notify.isExplicitOnly ? nil : ancestor.notify.level
+                return ancestor.notify.isExplicitOnly ? nil : ancestor.notify
             }
             parent = ancestor.parent
         }
         return nil
     }
 
-    private static func parking(_ item: DeskItem, now: Date, lookup: (String) -> DeskItem?) -> (parked: Bool, until: Date?) {
+    private func parking(_ item: DeskItem) -> (parked: Bool, until: Date?) {
         var current: DeskItem? = item
         var seen: Set<String> = []
         var until: Date?
@@ -200,7 +214,7 @@ public struct DeskNotificationRead: Sendable {
                 guard let raw = row.deferUntil, let end = DeskSequencing.parseDeferStamp(raw), end > now else { return (true, nil) }
                 until = max(until ?? end, end)
             }
-            current = row.parent.flatMap(lookup)
+            current = row.parent.flatMap(self.item)
         }
         if current != nil { return (true, nil) }
         return (until != nil, until)

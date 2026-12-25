@@ -5,7 +5,7 @@ import NativeAgentShared
 import UserNotifications
 import AppKit
 import SenseCore
-// Blueprint: | `NativeAgentNotificationActions.swift` | Native response mapping and mounted dispatch; EngineNotificationActions owns effects |
+// Blueprint: | `NativeAgentNotificationActions.swift` | Native response mapping and mounted dispatch: a pressed notification lands where it points (`destination(in:)`), in the window that is up or in the one it opens, and one whose place is gone says so over the chat; pressing one is how the user comes to know what it told; EngineNotificationActions owns effects |
 
 extension NativeAgentNotificationActions.Response {
     init(_ response: UNNotificationResponse) {
@@ -27,10 +27,16 @@ extension NativeAgentNotificationActions {
         ))
     }
 
+    @concurrent static func noteOpened(_ response: Response) async {
+        guard response.action != UNNotificationDismissActionIdentifier, let matter = response.route["itemId"] else { return }
+        do { try await ForPerson.at(NativeAgentEngine.live.dataRoot).know(matter, by: .opened) }
+        catch { ModuleLog.app("[known] a banner was opened, but that could not be saved: %@", error.localizedDescription) }
+    }
+
     @MainActor
     static func handle(_ response: Response) async {
         guard response.action != UNNotificationDismissActionIdentifier else { return }
-        if response.action == UNNotificationDefaultActionIdentifier, response.category != approvalCategory {
+        if response.action == UNNotificationDefaultActionIdentifier {
             if let model = ApplicationLifetime.shared.appModel,
                response.renderer != nil || currentTarget(model: model) != nil {
                 do {
@@ -39,7 +45,7 @@ extension NativeAgentNotificationActions {
                         return try BodyFacePresentation.require(connection, model: model)
                     } ?? BodyFacePresentation.current(model: model)
                     try await presentFaceNotification(response, target: target)
-                } catch { ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "handle the window's notification") }
+                } catch { model.setFailureStatus(error, action: "handle the window's notification") }
                 return
             }
             await openUnattachedNotification(response)
@@ -64,18 +70,14 @@ extension NativeAgentNotificationActions {
 
     @MainActor
     private static func deliver(_ response: Response, model: AppModel?) async -> Result<Void, any Error> {
-        if response.action == UNNotificationDefaultActionIdentifier {
-            guard response.category == approvalCategory else { return .success(()) }
-            _ = ApplicationLifetime.shared.request(.activity(.approvals))
-            return .success(())
-        }
-        var pending: NotificationPresentation?
+        guard response.action != UNNotificationDefaultActionIdentifier else { return .success(()) }
+        var showingApprovals = false
         do {
-            try await runNotificationSettlement(response, model: model) { pending = $0 }
-            await presentNotificationOutcome(pending, response: response, failed: false)
+            try await runNotificationSettlement(response, model: model) { showingApprovals = true }
+            presentNotificationOutcome(showingApprovals: showingApprovals, response: response, failed: false)
             return .success(())
         } catch {
-            await presentNotificationOutcome(pending, response: response, failed: true)
+            presentNotificationOutcome(showingApprovals: showingApprovals, response: response, failed: true)
             let message = UserFacingError.message(error, action: "do that from the notification")
             model?.setFailureStatus(message, cause: error)
             model?.systemToasts.push(error: message)
@@ -85,32 +87,12 @@ extension NativeAgentNotificationActions {
 
     @MainActor
     private static func openUnattachedNotification(_ response: Response) async {
-        if let sessionID = response.sessionID {
-            await openConversation(sessionID)
-        } else if response.category == messageCategory {
-            _ = ApplicationLifetime.shared.request(.sidebar(.chat))
-        } else if let handle = response.deskHandle {
-            _ = ApplicationLifetime.shared.request(.sidebar(.desk))
-            ApplicationLifetime.shared.appModel?.pendingDeskHandle = handle
-        } else if let pageRoute = response.pageRoute, let destination = FaceDestination(notificationPageRoute: pageRoute) {
-            do {
-                try await ApplicationLifetime.shared.prepare()
-                try await AppDelegate.openFaceWindow(destination: destination)
-            } catch { AppDelegate.presentFaceUnavailable(error) }
-        }
-    }
-
-    @MainActor
-    static func openConversation(_ sessionID: String) async {
-        var destination = NativeAgentNavigationDestination.sidebar(.chat).faceDestination
-        if let appModel = ApplicationLifetime.shared.appModel {
-            await appModel.refreshChatSessionIndex()
-            if let session = appModel.engine.transcripts.sessions.first(where: { $0.id == sessionID && $0.archived != true }) {
-                await appModel.selectChatSession(session)
-                destination = FaceDestination(page: "chat", item: nil, session: session.id, message: nil)
-            }
-        }
-        AppDelegate.requestFaceWindowIfInstalled(destination: destination)
+        do {
+            try await ApplicationLifetime.shared.prepare()
+            guard let model = ApplicationLifetime.shared.appModel else { throw FaceWireError.disconnected }
+            try await AppDelegate.openFaceWindow(destination: await response.landing(in: model))
+        } catch is CancellationError {
+        } catch { AppDelegate.presentFaceUnavailable(error) }
     }
 
     static func notificationError(_ message: String) -> NSError {

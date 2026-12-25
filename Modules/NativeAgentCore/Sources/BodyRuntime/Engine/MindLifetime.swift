@@ -133,7 +133,7 @@ public final class MindLifetime: Sendable {
         let nerve = BodyNerve(dataRoot: dataRoot)
         let open = state.withLock { state -> Bool in
             guard !state.ended else { return false }
-            BackgroundLoopLifetimes.shared.receiveOrganPulses(felt: { await nerve.feel($0) })
+            BackgroundLoopLifetimes.shared.receiveOrganPulses(felt: { _ in await nerve.feel() })
             Attention.install(runtime)
             return true
         }
@@ -217,6 +217,10 @@ public final class MindLifetime: Sendable {
 extension MindLifetime: CognitiveRuntimeProviding, LLMCallLifecycleObserving, InnerStateProviding {
     public func observe(_ event: CognitiveEvent) async {
         await runtime?.observe(event)
+    }
+
+    public func observeBeside(_ event: CognitiveEvent) async {
+        await runtime?.observeBeside(event)
     }
 
     public func prepareTurnProjection(_ request: CognitiveCapsuleRequest, turn: Turn) async -> CognitionAtTurn {

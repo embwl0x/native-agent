@@ -1,30 +1,12 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `PairingView.swift` | Phone pairing entry: one sentence of what this is, the steps with the key's state in words, the one action, this phone's code while the Mac decides, and every live trouble (this iPhone's saved pairing, the last check, the last connect) in the notice lane, most actionable first, the rest folded, each cleared by its own cause; a cause the pairing flow reports in developer terms goes to Diagnostics |
+// Blueprint: | `PairingView.swift` | Pair with Mac shows the key check, this phone’s code while asking, comparison only on a pending reply, and what to do if no answer comes |
 
 enum IOSPairingPresentation {
-    private static var appName: String {
-        NativeAgentIdentity.displayName(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
-    }
-    static var macPairingPlace: String { "Connectors → iPhone in \(appName)" }
-    static var macDependence: String {
-        "I run on your Mac. Keep it awake with \(appName) open and I can answer you here."
-    }
-    static var iCloudReadySteps: [String] { ["On your Mac, open \(macPairingPlace), or ask me to pair this phone.",
-        "Use the same Apple Account on both.", "When the pairing key arrives, tap Connect."] }
-    static let iCloudUnavailableSteps = ["Open Settings → Apple Account.", "Sign in with your Mac’s account.",
-        "Come back here to pair."]
-    static var iCloudUnavailableDetail: String {
-        "I can’t use iCloud on this iPhone right now. Check that it’s signed in with your Mac’s Apple Account in Settings, then come back here."
-    }
-    static var missingKeyMessage: String {
-        "I couldn’t get your Mac’s pairing key. Keep \(appName) open on your Mac with both devices online, then tap Check for Mac again."
-    }
-    static var notSignedSyncMessage: String {
-        "This iPhone doesn’t hold your Mac’s pairing key right now. Open Pair with Mac here and tap Check for Mac."
-    }
-    static let unfinishedPairing = "Pairing didn’t finish on this iPhone. Tap Connect to try again; Diagnostics on this iPhone has the cause."
+    static let macDependence = "I run on your Mac. Keep it awake with NativeAgent open so I can answer you here."
+    static let notSignedSyncMessage = "This iPhone doesn’t hold your Mac’s pairing key right now. Open Pair with Mac here and tap Check for Mac."
+    static let unfinishedPairing = "I couldn’t finish pairing. Tap Connect to try again or open Diagnostics for details."
 }
 
 struct PairingView: View {
@@ -35,28 +17,33 @@ struct PairingView: View {
     @Environment(PairingStore.self) private var pairingStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let bridge = iCloudBridge.shared
-    @State private var errorMessage: String?
-    @State private var awaitingMac = false
-    @State private var iCloudSecretError: String?
-    @State private var isCheckingForMac = false
-    @State private var isConnecting = false
-    @State private var connectionTask: Task<Void, Never>?
-    @State private var connectionID: UUID?
-    @State private var connectingWith: Data?
-    @State private var phoneCode = ""
+    private var request: PairingStore.Request { pairingStore.request }
+    private var isConnecting: Bool { request == .preparing || pairingStore.comparison != nil }
+    private var isCheckingForMac: Bool { request == .checking }
+    private var canConnect: Bool { pairingStore.canAsk }
+
+    private var errorMessage: String? {
+        switch request {
+        case .failed(let reason): reason
+        case .missing:
+            PhoneHand.shared.standing == .missing
+                ? ZoneFailure.waitingForConversation + " " + NAPairingConfirmation.noAnswer + " Then tap Connect again."
+                : "I couldn’t send the request. Tap Connect to try again."
+        default: nil
+        }
+    }
 
     private var troubles: [AliveNoticeItem] {
         var items: [AliveNoticeItem] = []
         if let stored = pairingStore.secretStorageError {
             items.append(AliveNoticeItem(id: "storage", message: stored, systemImage: "lock"))
         }
-        if let checked = iCloudSecretError {
-            items.append(AliveNoticeItem(id: "check", message: checked, systemImage: "exclamationmark.circle",
-                                         dismissLabel: "Dismiss check notice", onDismiss: { iCloudSecretError = nil }))
+        if !canConnect, !isCheckingForMac, let next = bridge.pairingKeyRead?.line {
+            items.append(AliveNoticeItem(id: "check", message: next, systemImage: "exclamationmark.circle"))
         }
         if let connected = errorMessage {
             items.append(AliveNoticeItem(id: "connect", message: connected, systemImage: "exclamationmark.circle",
-                                         dismissLabel: "Dismiss pairing notice", onDismiss: { errorMessage = nil }))
+                                         dismissLabel: "Dismiss pairing notice", onDismiss: { pairingStore.stopWaiting() }))
         }
         return items
     }
@@ -76,44 +63,47 @@ struct PairingView: View {
                     }
                     .padding(.top, NativeAgentSpacing.xl)
 
-                    if !phoneCode.isEmpty {
+                    if let (code, fact) = pairingStore.comparison {
                         AliveCard {
                             VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
                                 Text("This phone’s code").font(.headline).foregroundStyle(AlivePalette.text)
-                                Text("\(phoneCode.prefix(4)) \(phoneCode.dropFirst(4).prefix(4))")
-                                    .font(.title3.monospaced().weight(.semibold))
+                                Text(code)
+                                    .font(.title2.monospaced().weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.65)
                                     .textSelection(.enabled)
                                     .foregroundStyle(AlivePalette.text)
-                                    .accessibilityLabel("Code \(phoneCode.prefix(8).map { String($0) }.joined(separator: " "))")
-                                Text("On your Mac, open \(IOSPairingPresentation.macPairingPlace), match this code and choose Pair. This iPhone finishes pairing by itself once your Mac accepts it.")
+                                    .accessibilityLabel("Code \(code.map { String($0) }.joined(separator: " "))")
+                                Text(fact.line + (fact.lever.map { " " + $0 } ?? ""))
                                     .font(.subheadline).foregroundStyle(AlivePalette.secondary)
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             .aliveRow()
                         }
                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                    } else {
+                        keyCard
                     }
 
-                    stepsCard
+                    if let mac = URL(string: ProductLinks.macApp) {
+                        ShareLink(item: mac) {
+                            Label("Send the Mac app to your Mac", systemImage: "laptopcomputer.and.arrow.down")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(AlivePalette.text)
+                                .frame(maxWidth: .infinity, minHeight: NativeAgentMobileTheme.Layout.controlHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityHint("Shares the download link, by AirDrop or a message to yourself.")
+                    }
 
                     VStack(spacing: NativeAgentSpacing.sm) {
-                        let canConnect = bridge.available && pairingStore.isICloudSigned
-                        Button {
-                            if canConnect {
-                                connectionTask = Task { await connectViaICloud() }
-                            } else { checkForMac() }
-                        } label: {
-                            Text(isConnecting ? "Waiting for your Mac to confirm…" : isCheckingForMac ? "Checking for Mac…"
-                                : canConnect ? "Connect" : "Check for Mac")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .alivePrimaryButton()
-                        .disabled(isConnecting || isCheckingForMac)
+                        Button(action: pairingStore.connect) { Text(buttonTitle).frame(maxWidth: .infinity) }
+                            .buttonStyle(.nativeAgentMain)
+                            .disabled(isConnecting || isCheckingForMac || pairingStore.isRepairingConnection)
 
                         if isConnecting {
-                            Button {
-                                stopWaiting()
-                            } label: {
+                            Button { pairingStore.stopWaiting() } label: {
                                 Text("Stop waiting")
                                     .font(.body.weight(.semibold))
                                     .foregroundStyle(AlivePalette.text)
@@ -130,7 +120,7 @@ struct PairingView: View {
                 .padding(.bottom, NativeAgentSpacing.xl + NativeAgentSpacing.sm)
                 .frame(maxWidth: 560)
                 .frame(maxWidth: .infinity)
-                .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: phoneCode)
+                .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: pairingStore.comparison?.code)
             }
             .safeAreaInset(edge: .top, spacing: 0) {
                 if showsSystemToasts, !SystemToastCenter.shared.queue.isEmpty {
@@ -141,73 +131,54 @@ struct PairingView: View {
             .toolbar {
                 if let skip = onSkip {
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("Skip") { skip() }
-                            .foregroundStyle(AlivePalette.text)
-                            .accessibilityHint("Opens NativeAgent without pairing. You can pair later in Control.")
+                        Button("Skip") {
+                            pairingStore.stopWaiting(closing: true)
+                            skip()
+                        }
+                        .foregroundStyle(AlivePalette.text)
+                        .accessibilityHint("Opens NativeAgent without pairing. You can pair later in Control.")
                     }
                 }
             }
-            .onAppear { bridge.setup() }
-            .onDisappear { stopWaiting() }
+            .onAppear { pairingStore.openPairing() }
+            .onDisappear { pairingStore.stopWaiting(closing: true) }
             .onChange(of: pairingStore.macAcceptances) { _, _ in
-                stopWaiting()
-                onPaired?()
-            }
-            .task(id: pairingStore.iCloudPairingSecret) {
-                if isConnecting, let sentWith = connectingWith, sentWith != pairingStore.iCloudPairingSecret, pairingStore.isICloudSigned {
-                    stopWaiting()
-                    connectionTask = Task { await connectViaICloud() }
-                    return
-                }
-                guard pairingStore.connectionRepairPending else { return }
-                if pairingStore.isICloudSigned {
-                    connectionTask = Task { await connectViaICloud() }
-                    await connectionTask?.value
-                } else {
-                    await pairingStore.refreshFromCloudKit()
-                }
+                if request != .closed, pairingStore.isPaired { onPaired?() }
             }
         }
     }
 
-    private var stepsCard: some View {
-        let steps = bridge.available ? IOSPairingPresentation.iCloudReadySteps : IOSPairingPresentation.iCloudUnavailableSteps
-        return AliveCard {
-            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
-                if index > 0 { AliveDivider() }
-                HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.md) {
-                    Text("\(index + 1)")
-                        .font(.system(.subheadline, design: .serif).weight(.semibold))
-                        .foregroundStyle(AlivePalette.text)
-                        .frame(minWidth: AliveMetrics.stepMark, minHeight: AliveMetrics.stepMark)
-                        .background(AlivePalette.fill, in: Circle())
-                        .overlay(Circle().strokeBorder(AlivePalette.highlight, lineWidth: NativeAgentMobileTheme.Layout.hairline))
-                        .accessibilityHidden(true)
-                    Text(step)
-                        .font(.body)
-                        .foregroundStyle(AlivePalette.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .aliveRow()
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Step \(index + 1): \(step)")
-            }
-            AliveDivider()
+    private var buttonTitle: String {
+        switch request {
+        case .checking: "Checking for Mac…"
+        case .preparing: "Preparing to pair…"
+        case .asking: "Asking to pair…"
+        case .pending: "Waiting for you to pair…"
+        default: canConnect ? "Connect" : "Check for Mac"
+        }
+    }
+
+    private var keyCard: some View {
+        AliveCard {
             HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.md) {
                 Group {
                     if isCheckingForMac {
                         ProgressView().controlSize(.small)
                     } else {
-                        Image(systemName: keyIsCurrent ? "checkmark.circle.fill" : bridge.available ? "clock" : "icloud.slash")
+                        Image(systemName: keyIsCurrent ? "checkmark.circle.fill" : keyTrouble ? "icloud.slash" : "clock")
                             .foregroundStyle(keyIsCurrent ? AlivePalette.calm : keyTrouble ? AlivePalette.trouble : AlivePalette.secondary)
                     }
                 }
                 .frame(minWidth: AliveMetrics.stepMark)
                 .accessibilityHidden(true)
-                Text(keyLine)
-                    .font(.subheadline)
-                    .foregroundStyle(keyIsCurrent ? AlivePalette.text : AlivePalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
+                    Text(keyLine).font(.body).foregroundStyle(AlivePalette.text)
+                    if !keyIsCurrent && bridge.pairingKeyRead != .account {
+                        Text("Use the same Apple Account on both devices.")
+                            .font(.subheadline).foregroundStyle(AlivePalette.secondary)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
             }
             .aliveRow()
             .accessibilityElement(children: .combine)
@@ -216,113 +187,16 @@ struct PairingView: View {
 
     private var keyLine: String {
         if isCheckingForMac { return "Checking for Mac…" }
-        if keyIsCurrent { return "The pairing key is here." }
-        if pairingStore.isICloudSigned {
-            return bridge.macPairingKey?.failure == nil ? "Checking this key against your Mac’s current one…"
-                : "I couldn’t read your Mac’s current pairing key. Tap Connect to try again."
-        }
-        return bridge.available ? "Waiting for your Mac’s pairing key." : "iCloud isn’t ready on this iPhone."
+        if request == .preparing { return "I’m getting this phone’s code." }
+        if keyIsCurrent { return "I have your Mac’s pairing key." }
+        if pairingStore.isICloudSigned { return "I have a saved key. I haven’t verified it with your Mac yet." }
+        return keyTrouble ? "I don’t have your Mac’s pairing key." : "Waiting for your Mac’s pairing key."
     }
 
     private var keyTrouble: Bool {
-        !bridge.available || (pairingStore.isICloudSigned && bridge.macPairingKey?.failure != nil)
+        if pairingStore.isICloudSigned { return bridge.macPairingKey?.failure != nil }
+        return bridge.pairingKeyRead.map { $0 != .here && $0 != .notPublished } ?? false
     }
 
     private var keyIsCurrent: Bool { bridge.macPairingKey?.isCurrent(pairingStore.iCloudPairingSecret) == true }
-
-    private func checkForMac() {
-        Task {
-            isCheckingForMac = true
-            iCloudSecretError = nil
-            await pairingStore.refreshFromCloudKit()
-            if pairingStore.isICloudSigned { _ = await bridge.pollIncomingNow() }
-            isCheckingForMac = false
-            if !pairingStore.isICloudSigned {
-                iCloudSecretError = bridge.available
-                    ? IOSPairingPresentation.missingKeyMessage
-                    : IOSPairingPresentation.iCloudUnavailableDetail
-            }
-        }
-    }
-
-    private func stopWaiting() {
-        connectionTask?.cancel()
-        connectionTask = nil
-        connectionID = nil
-        connectingWith = nil
-        awaitingMac = false
-        isConnecting = false
-    }
-
-    private func connectViaICloud() async {
-        guard !isConnecting, !pairingStore.isRepairingConnection else { return }
-        let id = UUID()
-        connectionID = id
-        connectingWith = nil
-        isConnecting = true
-        defer {
-            if connectionID == id, !awaitingMac {
-                connectionID = nil
-                connectingWith = nil
-                isConnecting = false
-            }
-        }
-        errorMessage = nil
-        await pairingStore.refreshFromCloudKit()
-        guard connectionID == id else { return }
-        if pairingStore.isICloudSigned { _ = await bridge.pollIncomingNow() }
-        guard connectionID == id, !Task.isCancelled else { return }
-        guard pairingStore.isICloudSigned else {
-            errorMessage = IOSPairingPresentation.missingKeyMessage
-            return
-        }
-        let repairing = pairingStore.connectionRepairPending
-        do {
-            let key = try await PhoneSigningIdentity.shared.key()
-            phoneCode = DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation)
-            let sync = iCloudSyncEngine.shared
-            sync.pairingStore = pairingStore
-            if repairing, let secret = pairingStore.iCloudPairingSecret {
-                pairingStore.isRepairingConnection = true
-                defer { pairingStore.isRepairingConnection = false }
-                let mailboxes = sync.connectionRepairMailboxes()
-                try await iCloudSyncEngine.reconcileActionsForConnectionRepair(
-                    transactions: mailboxes.transactions, responses: mailboxes.responses,
-                    currentSecret: secret
-                )
-            }
-            try Task.checkCancellation()
-            guard let secret = pairingStore.iCloudPairingSecret else { throw SyncError.notSigned }
-            connectingWith = secret
-            let result = try await iCloudSyncEngine.shared.sendActionAndWait(
-                .make(action: "pairDevice", payload: [:]), intentionalNewRequest: true)
-            try Task.checkCancellation()
-            if result["status"] == "pending" {
-                awaitingMac = true
-                return
-            }
-            let response = try iCloudSyncEngine.shared.requireSuccessfulActionResponse(result)
-            guard response["ok"] == "true" else {
-                errorMessage = response["message"] ?? "Choose Pair on your Mac, then connect again."
-                return
-            }
-            let acceptance = response[NAPairingConfirmation.acceptanceField]
-            let usesLegacyAcceptance = acceptance?.isEmpty != false
-            if usesLegacyAcceptance {
-                let refusal = try await pairingStore.pairingAcknowledgementRefusal(acceptance: nil)
-                try Task.checkCancellation()
-                guard connectionID == id, pairingStore.iCloudPairingSecret == connectingWith else { return }
-                if let refusal {
-                    errorMessage = refusal
-                    return
-                }
-            }
-            try pairingStore.applyICloudPairing(acceptance: acceptance, secret: secret, alreadyAcknowledged: usesLegacyAcceptance)
-            pairingStore.finishConnectionRepair()
-        } catch is CancellationError {
-        } catch where connectionID == id {
-            errorMessage = error is SyncError ? error.localizedDescription
-                : PhoneNoticeCauses.shared.noted(IOSPairingPresentation.unfinishedPairing, cause: error.localizedDescription)
-        } catch {}
-    }
 }

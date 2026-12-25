@@ -1,3 +1,4 @@
+import Dispatch
 import SenseCore
 import Synchronization
 import MindCore
@@ -35,6 +36,7 @@ struct TurnProgram {
     private var seen: [String: Int] = [:]
     private var file: AbilityStore.File
     var version: String { file.bodyDigest }
+    private(set) var trialID: String?
     private let seed: AbilityStore.File
     private var failed: Set<String> = []
     private var helper: OwnedProgramRunner.Held?
@@ -49,43 +51,44 @@ struct TurnProgram {
         self.context = context
         let store = AbilityStore(dataRoot: dataRoot)
         seed = try TurnWeigh.seed()
-        if let chosen = try Self.read(store, .current) {
-            file = chosen
+        let selection = try AbilityStore.withLock {
+            try Self.read(store, .current).map { ($0, try Self.trial(store, $0)) }
+        }
+        if let selection {
+            file = selection.0
+            trialID = selection.1
         } else {
-            file = try await Self.install(seed, store: store, dataRoot: dataRoot, turn: turn)
+            let installed = try await Self.install(seed, store: store, turn: turn)
+            file = installed.0
+            trialID = installed.1
         }
     }
 
+    private static func trial(_ store: AbilityStore, _ file: AbilityStore.File) throws -> String? {
+        let trial = try store.runState(id: id)?["trial"]?.objectValue
+        return trial?["version"] == .string(file.bodyDigest) ? trial?["trial_id"]?.stringValue : nil
+    }
+
     private static func install(_ seed: AbilityStore.File,
-                                store: AbilityStore, dataRoot: URL, turn: Turn) async throws -> AbilityStore.File {
+                                store: AbilityStore, turn: Turn) async throws -> (AbilityStore.File, String?) {
         do {
             let prepared = await prepareSeed(seed, store: store)
-            let installed = try await asStem(turn: turn) { turn in
+            return try await asStem(turn: turn) { turn in
                 try AbilityStore.withLock {
-                    if let latest = try Self.read(store, .current) { return (file: latest, written: false) }
+                    if let latest = try Self.read(store, .current) { return (latest, try Self.trial(store, latest)) }
                     let seed = try Self.sealedSeed(seed, candidate: prepared.get(), store: store)
                     try store.installSeed(seed, turn: turn) { _ in false }
                     guard let selected = try Self.read(store, .current) else {
                         throw store.repairFailure(source: store.root.appendingPathComponent("turn.js"),
                             detail: "A retained ability occupies the turn id; the shipped turn was not installed.")
                     }
-                    return (file: selected, written: true)
+                    return (selected, nil)
                 }
             }
-            if installed.written {
-                RepairOwed.settle(dataRoot, operation: "turn.part.install", evidence: .init(source: "abilities", id: seed.bodyDigest))
-            }
-            return installed.file
         } catch {
             let owner = store.root.appendingPathComponent("turn.js")
-            let words = "The turn part could not be installed at \(owner.path): \(error.localizedDescription). This turn ended incomplete."
-            RepairOwed.owe(dataRoot, id: "turn-part-install:" + UUID().uuidString, kind: .run,
-                operation: "turn.part.install", owner: owner.path, words: words,
-                tap: """
-                    Tell the user: repair NativeAgent's turn-part installation/storage failure at \(owner.path). Restore access there, preserving \
-                    every ability file and its .prev version; repair is proved only when a turn installs the shipped part.
-                    """)
-            throw store.repairFailure(source: owner, detail: words)
+            throw store.repairFailure(source: owner,
+                detail: "The turn part could not be installed at \(owner.path): \(error.localizedDescription). This turn ended incomplete.")
         }
     }
 
@@ -102,7 +105,7 @@ struct TurnProgram {
             key: ManifestSigner(dataRoot: store.dataRoot).checkedSigningKey())
     }
 
-    mutating func deliver(_ events: [JSONValue], turn: Turn) async throws {
+    mutating func deliver(_ events: [JSONValue], met: MetAct? = nil, turn: Turn) async throws {
         try checkAsk(turn.id)
         let first = log.count
         let steering = PeerDataTaint.carried(turn: turn, surface: surface)
@@ -112,7 +115,11 @@ struct TurnProgram {
             "elevated": .array(steering.elevated.map(JSONValue.string)),
             "file_access_ceiling": .array(turn.fileAccessCeiling.modes.map(JSONValue.string)),
         ])
-        log += events.map { .object(["event": $0, "ask": ask]) }
+        log += events.map { event in
+            var row: [String: JSONValue] = ["event": event, "ask": ask]
+            row["met"] = met?.saved
+            return .object(row)
+        }
         do throws(TurnPartStepError) { for index in first..<log.count { try await step(index, turn: turn) } }
         catch {
             _ = try await heal(error, turn: turn)
@@ -187,16 +194,21 @@ struct TurnProgram {
         log.append(.object(["streamed": .string(text)]))
     }
 
+    mutating func show(_ memories: [RecalledMemory]) throws {
+        guard !memories.isEmpty else { return }
+        log.append(.object(["shown": try .fromEncodable(ShownRecall(at: Date(), memories: memories))]))
+    }
+
     mutating func readArrival(_ offer: ChatTurnSteering.Offer) throws {
-        let text = offer.reading.compactMap { block -> String? in
-            if case .text(let text) = block { return text }; return nil
-        }.joined(separator: "\n")
-        var fields: [String: JSONValue] = [
-            "run": .string(offer.turn.run), "turn": .string(offer.turn.id),
-            "words": .string(offer.arrival.words), "text": .string(text),
-            "attachments": try JSONValue.parse(JSONEncoder().encode(offer.arrival.attachments)),
-        ]
-        fields["attentionBatch"] = MindStream.boundThoughtID(offer.turn).map(JSONValue.string)
+        guard case .object(var fields) = try JSONValue.fromEncodable(offer.reading) else {
+            throw TurnEngineError.turnPartFailed("The arrival could not be saved as a reading.")
+        }
+        fields["run"] = .string(offer.turn.run)
+        fields["turn"] = .string(offer.turn.id)
+        fields["words"] = .string(offer.arrival.words)
+        fields["hidden"] = .bool(offer.arrival.row == .hidden)
+        fields["messageID"] = offer.turn.rows.pinnedUserMessageID.map(JSONValue.string)
+        fields["attentionBatch"] = offer.batchID.map(JSONValue.string)
         log.append(.object(["arrival": .object(fields)]))
     }
 
@@ -212,26 +224,27 @@ struct TurnProgram {
         return ids
     }
 
-    func arrivalReadings() throws -> [[LLMContentBlock]] {
+    func arrivalReadings() throws -> [ChatTurnSteering.Reading] {
         try log.compactMap { row in
             guard let saved = row.objectValue?["arrival"] else { return nil }
             guard case .object(let fields) = saved, case .string? = fields["run"],
-                  case .string? = fields["words"], case .string(let text)? = fields["text"],
-                  let attachments = fields["attachments"] else {
+                  case .string? = fields["words"] else {
                 throw TurnEngineError.turnPartFailed("The saved arrival reading is incomplete; repair its turn checkpoint.")
             }
-            let files = try JSONDecoder().decode([MultimodalAttachment].self, from: attachments.serializedData(pretty: false))
-            let images = try TurnRunner.checkedImages(files, dataRoot: dataRoot)
-            return [.text(text)] + images.blocks
+            return try saved.decoded(as: ChatTurnSteering.Reading.self)
         }
+    }
+
+    private mutating func heldHelper() throws -> OwnedProgramRunner.Held {
+        if let helper { return helper }
+        let held = try OwnedProgramRunner(dataRoot: dataRoot).holdTurn(file)
+        helper = held
+        return held
     }
 
     mutating func hear(_ offer: ChatTurnSteering.Offer, turn: Turn) async throws -> Bool {
         try checkAsk(turn.id)
-        let runner = OwnedProgramRunner(dataRoot: dataRoot)
-        let program = OwnedProgram(kind: .turn, id: file.id, version: file.bodyDigest, source: file.body, entry: .run, resident: true)
         var trace: [String: JSONValue] = ["arrival": .string(offer.turn.run), "sourceDigest": .string(file.bodyDigest)]
-        var repairOwner = AttentionNotebook.url(dataRoot).path
         var ranHelper = false
         do {
             let happening: JSONValue = .object([
@@ -244,27 +257,19 @@ struct TurnProgram {
             let felt: JSONValue = .object(["runtime": context.opened?.context.turnReach.runtime ?? .null,
                 "notebook": .object(try AttentionNotebook.read(dataRoot: dataRoot))])
             let input: JSONValue = .object(["hear": .object(["happening": happening, "felt": felt])])
-            repairOwner = SenseHostLocator.helperURL.path
-            if helper == nil {
-                helper = try runner.holdTurn(program)
-            }
-            guard let held = helper else {
-                throw TurnEngineError.turnPartFailed("The helper owner returned no lease.")
-            }
+            let held = try heldHelper()
             ranHelper = true
-            let receipt = await runner.run(program, input: input, host: TurnWeigh.Host(),
-                execution: .init(turn: turn, surface: surface, deadlines: deadlines, input: input), on: held)
+            let receipt = await held.step(input: input, host: TurnWeigh.Host(),
+                execution: .init(turn: turn, surface: surface, deadlines: deadlines))
             if Task.isCancelled || ChatCancelFlag.isRaised(stop) {
                 helper = nil
                 throw CancellationError()
             }
-            if receipt.objectValue?["error"]?.objectValue?["origin"] == .string("javascript") { repairOwner = "abilities/turn.js" }
             guard case .object(let out) = receipt, out["status"] == .string("ok"),
                   case .object(let returned)? = out["returned"] else {
                 helper = nil
                 throw TurnEngineError.turnPartFailed("hear did not complete: " + (try receipt.serialize(pretty: false)))
             }
-            repairOwner = "abilities/turn.js"
             let cut: Bool
             if returned["grown"] == .bool(false) {
                 trace["status"] = .string("ungrown"); cut = false
@@ -278,9 +283,6 @@ struct TurnProgram {
                 throw TurnEngineError.turnPartFailed("hear must return {cut: true}, {cut: false}, or nothing.")
             }
             trace["cut"] = .bool(cut)
-            if trace["status"] == .string("heard") {
-                RepairOwed.settle(dataRoot, operation: "turn.hear", evidence: .init(source: "abilities", id: file.bodyDigest))
-            }
             TurnTraceBus.fireFromContext(kind: "attention.hear", surface: surface, payload: .object(trace), turn: turn)
             return cut
         } catch {
@@ -289,10 +291,8 @@ struct TurnProgram {
             let why = TurnTraceRedactor.redactText(error.localizedDescription)
             trace["status"] = .string("failed"); trace["cut"] = .bool(false); trace["cause"] = .string(why)
             TurnTraceBus.fireFromContext(kind: "attention.hear", surface: surface, payload: .object(trace), turn: turn)
-            let words = "Your hear could not judge an arrival; its boundary read remains owed. Repair the cause: " + why
-            RepairOwed.owe(dataRoot, id: "turn-hear:" + file.bodyDigest, kind: .run,
-                operation: "turn.hear", owner: repairOwner, words: words)
-            arrivals.append(Happening(.body, subject: "turn", door: "stem", who: "self", words: words,
+            arrivals.append(Happening(.body, subject: "turn", door: "stem", who: "self",
+                words: "Your hear could not judge an arrival, so the turn went on and reads it at the next boundary. ability.read turn shows its code. The cause: " + why,
                 once: "turn-hear:" + file.bodyDigest))
             return false
         }
@@ -374,6 +374,7 @@ struct TurnProgram {
         let host = Reach(context: context, dataRoot: dataRoot, answers: logged)
         defer { entry["reach"] = .object(host.answers); log[index] = .object(entry) }
         var input = event
+        DoorOperations.presentRound(in: &input, log: log[index...])
         input["ask"] = entry["ask"]
         let savedHold = entry["held"]?.nonblankString
             ?? entry["held"]?.objectValue?.values.compactMap(\.nonblankString).first
@@ -389,7 +390,12 @@ struct TurnProgram {
         if event["type"] == .string("model") || event["type"] == .string("provider_failure") {
             if let roundHold { entry["held"] = roundHold }
             rounds += 1
-            round = (rounds, calls.map { if case .object(let call) = $0, case .string(let id)? = call["id"] { id } else { "" } }, [], roundHold)
+            round = (rounds, calls.map { if case .object(let call) = $0, case .string(let id)? = call["id"] { id } else { "" } }, [],
+                     calls.indices.map { at in
+                let met = entry["met"].flatMap { MetAct.holds($0, call: at) ? $0.objectValue?["words"] : nil }
+                let words = [roundHold, met].compactMap { $0?.nonblankString }
+                return words.isEmpty ? nil : .string(words.joined(separator: "\n\n"))
+            })
         } else if event["type"] != .string("result") { round = nil }
         var effects: [(effect: [String: JSONValue], identity: String, step: Int, askID: String)] = []
         var opened: (system: SystemPromptSegments, tools: [String]?)?
@@ -433,7 +439,7 @@ struct TurnProgram {
                 let identity = Self.callIdentity(current, position)
                 round = current
                 effect = ["effect": .string("app"), "index": .int(Int64(position))]
-                effect["held"] = current.held
+                effect["held"] = current.held[position]
                 admittedCall = identity
             case "reply.end":
                 ended = true
@@ -491,33 +497,30 @@ struct TurnProgram {
     }
 
     private mutating func run(_ input: JSONValue, host: Reach, turn: Turn) async throws(TurnPartStepError) -> [String: JSONValue] {
-        let runner = OwnedProgramRunner(dataRoot: dataRoot)
-        let program = OwnedProgram(kind: .turn, id: file.id, version: file.bodyDigest, source: file.body, entry: .run, resident: true)
         let opening = helper == nil
         if Task.isCancelled || ChatCancelFlag.isRaised(stop) { throw .stopped }
-        if helper == nil {
-            do {
-                helper = try runner.holdTurn(program)
-            } catch is CancellationError { throw .stopped }
-            catch {
-                let code = (error as? SenseFailure)?.code ?? "helper_start_failed"
-                TurnTraceBus.fireFromContext(kind: "turn.part.unavailable", surface: surface,
-                    payload: .object(["phase": .string("admission"), "reason": .string(code),
-                                      "detail": .string(error.localizedDescription)]), turn: turn)
-                throw .helperFailure(code: code, why: "\(error.localizedDescription) Helper: \(SenseHostLocator.helperURL.path).")
-            }
+        let held: OwnedProgramRunner.Held
+        do { held = try heldHelper() }
+        catch is CancellationError { throw .stopped }
+        catch {
+            let code = (error as? SenseFailure)?.code ?? "helper_start_failed"
+            TurnTraceBus.fireFromContext(kind: "turn.part.unavailable", surface: surface,
+                payload: .object(["phase": .string("admission"), "reason": .string(code),
+                                  "detail": .string(error.localizedDescription)]), turn: turn)
+            throw .helperFailure(code: code, why: "\(error.localizedDescription) Helper: \(SenseHostLocator.helperURL.path).")
         }
-        guard let held = helper else { throw .helperFailure(code: "helper_lease_missing", why: "The helper owner returned no lease.") }
-        let receipt = await runner.run(program, input: input, host: host,
-            execution: .init(turn: turn, surface: surface, deadlines: deadlines, input: input), on: held)
+        let started = DispatchTime.now().uptimeNanoseconds
+        let receipt = await held.step(input: input, host: host,
+            execution: .init(turn: turn, surface: surface, deadlines: deadlines))
         if case .failure(let error)? = context.reading { throw .storageUnavailable(error) }
         if opening, case .object(let out) = receipt {
             var payload: [String: JSONValue] = ["reused": .bool(held.reused),
-                "sourceDigest": .string(program.digest), "version": .string(program.version)]
+                "sourceDigest": .string(file.bodyDigest), "version": .string(file.bodyDigest),
+                "elapsedMs": .int(Int64((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000))]
             payload["status"] = out["status"]
             if case .bool(let reused)? = out["programReused"] {
                 payload["programReused"] = .bool(reused)
-                payload["freshContext"] = .bool(!reused)
+                payload["freshContext"] = .bool(true)
             }
             TurnTraceBus.fireFromContext(kind: "turn.part.helper", surface: surface, payload: .object(payload), turn: turn)
         }
@@ -570,7 +573,7 @@ struct TurnProgram {
         helper = nil; heals += 1
         let store = AbilityStore(dataRoot: dataRoot), seed = seed, failed = failed
         let prepared = await Self.prepareSeed(seed, store: store)
-        let outcome = try await Self.asStem(turn: turn) { (turn: Turn) throws -> (file: AbilityStore.File, swapped: Bool, kept: String, freshHelper: Bool) in
+        let outcome = try await Self.asStem(turn: turn) { (turn: Turn) throws -> (file: AbilityStore.File, swapped: Bool, kept: String, freshHelper: Bool, trial: String?) in
             try AbilityStore.withLock {
                 guard let current = try Self.read(store, .current) else {
                     throw store.repairFailure(source: store.root.appendingPathComponent("turn.js"),
@@ -581,9 +584,9 @@ struct TurnProgram {
                         throw store.repairFailure(source: store.root.appendingPathComponent("turn.js"),
                                                   detail: "A concurrently selected turn version already failed this turn.")
                     }
-                    return (current, false, "", false)
+                    return (current, false, "", false, try Self.trial(store, current))
                 }
-                if retryHelper { return (current, false, "", true) }
+                if retryHelper { return (current, false, "", true, nil) }
                 let previous = try Self.read(store, .previous)
                 let chosen: AbilityStore.File
                 let kept: String
@@ -605,7 +608,7 @@ struct TurnProgram {
                             try store.swap(id: Self.id, turn: turn)
                         }
                     }
-                    return (chosen, true, kept, false)
+                    return (chosen, true, kept, false, nil)
                 } catch {
                     throw store.repairFailure(source: store.root.appendingPathComponent("turn.js"),
                                               detail: "Authored turn recovery could not be committed: \(error.localizedDescription)")
@@ -613,6 +616,7 @@ struct TurnProgram {
             }
         }
         file = outcome.file
+        if !outcome.freshHelper { trialID = outcome.trial }
         if outcome.freshHelper { helperRetried.insert(broken.bodyDigest) }
         var trial: (closed: JSONValue?, failure: String?) = (nil, nil)
         if outcome.swapped {
@@ -704,6 +708,8 @@ struct TurnProgram {
                 value = .object(["packet": .string(gathered.packet),
                                  "history": .string(gathered.history), "facts": .array(gathered.facts.map(JSONValue.string)),
                                  "tools": .array(prepared.toolSchemas.map { .string($0.name) }), "runtime": gathered.runtime])
+                let recalled = try JSONValue.fromEncodable(gathered.recalled)
+                logged.withLock { $0[TurnProgram.recalledReach] = recalled }
             default: throw SenseFailure(code: "unknown_reach", message:
                 "turn.\(name)() is not in the turn part's reach; it has persona, pins, recall, context, body and notebook.")
             }

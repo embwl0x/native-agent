@@ -50,12 +50,13 @@ public final class AppleScriptExecution: Sendable {
             return
         }
         guard case .string(let source) = script, !source.isEmpty,
-              Set(args.keys).isSubset(of: ["bundle_id", "script", "launch", "read_only", "hold"]),
+              Set(args.keys).isSubset(of: ["bundle_id", "script", "launch", "read_only", "hold", "files"]),
+              args["files"].map({ $0.arrayValue?.allSatisfy { $0.trimmedString != nil } == true }) ?? true,
               args["launch"] == nil || args["launch"] == .bool(true) || args["launch"] == .bool(false),
               args["read_only"] == nil || args["read_only"] == .bool(true) || args["read_only"] == .bool(false) else {
             throw SenseFailure(code: "bad_input", message: """
-                Pass {bundle_id,script,launch?,read_only?,hold?} with an AppleScript body for the declared app; launch:false never opens it; read_only:true \
-                refuses every modifying event.
+                Pass {bundle_id,script,launch?,read_only?,hold?,files?} with an AppleScript body for the declared app; launch:false never opens it; \
+                read_only:true refuses every modifying event; files is a list of paths, which the script has in order as carried_files.
                 """)
         }
         if let hold = args["hold"] {
@@ -123,7 +124,7 @@ public final class AppleScriptExecution: Sendable {
         do {
             let pid = ask ? try await appProcess(at: url) : nil
             return try await onAppleScriptQueue { _ in
-                permission(bundleID: bundleID, url: url, pid: ask ? pid : runningApp(at: url)?.processIdentifier, ask: ask)
+                permission(bundleID: bundleID, url: url, pid: ask ? pid : runningApp(at: url)?.pid, ask: ask)
             }
         } catch {
             return .object(["bundle_id": .string(bundleID), "app_path": .string(url.path),
@@ -162,7 +163,7 @@ public final class AppleScriptExecution: Sendable {
 
     private static func appProcess(at url: URL, budget: OperationWaitBudget = .init()) async throws -> pid_t {
         try Task.checkCancellation()
-        if let pid = try await onAppleScriptQueue({ _ in runningApp(at: url)?.processIdentifier }) { return pid }
+        if let pid = try await onAppleScriptQueue({ _ in runningApp(at: url)?.pid }) { return pid }
         return try await launchAppProcess(at: url, budget: budget)
     }
 
@@ -176,7 +177,7 @@ public final class AppleScriptExecution: Sendable {
               !app.isTerminated else {
             throw SenseFailure(code: "app_unavailable", message: "Launch Services did not open the resolved app at \(url.path).")
         }
-        return app.processIdentifier
+        return app.pid
     }
 
     @concurrent static func passiveAutomationStatus(pid: pid_t) async throws -> OSStatus {
@@ -254,7 +255,7 @@ public final class AppleScriptExecution: Sendable {
         let pid: pid_t
         if args["launch"] == .bool(false) {
             try Task.checkCancellation()
-            guard let running = try await Self.onAppleScriptQueue({ _ in Self.runningApp(at: url)?.processIdentifier }) else {
+            guard let running = try await Self.onAppleScriptQueue({ _ in Self.runningApp(at: url)?.pid }) else {
                 return .object(["bundle_id": .string(bundleID), "app_path": .string(url.path),
                                 "state": .string("not_running"), "effects": .string("none")])
             }
@@ -289,8 +290,12 @@ public final class AppleScriptExecution: Sendable {
                 let value: NSAppleEventDescriptor?
                 if case .string(let source)? = args["script"] {
                     let target = bundleID.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-                    let program = "use AppleScript version \"2.4\"\ntell application id \"\(target)\"\n\(source)\nend tell"
-                    value = try Self.scriptValue(program, pid: pid, readOnly: read, cancelled: cancelled,
+                    let carried = args["files"]?.arrayValue?.compactMap(\.stringValue).map { path in
+                        "POSIX file \"" + path.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+                    }
+                    let files = carried.map { "set carried_files to {" + $0.joined(separator: ", ") + "}\n" } ?? ""
+                    let program = "use AppleScript version \"2.4\"\n\(files)tell application id \"\(target)\"\n\(source)\nend tell"
+                    value = try Self.scriptValue(program, leading: carried == nil ? 1 : 2, pid: pid, readOnly: read, cancelled: cancelled,
                         consentRoot: consentRoot, effects: &effects, stopped: &stopped, context: context)
                 } else {
                     let event = NSAppleEventDescriptor.appleEvent(withEventClass: try Self.fourCode(args["event_class"]),
@@ -364,7 +369,7 @@ public final class AppleScriptExecution: Sendable {
         let settled = await settle { () -> JSONValue in
             let context = context.settling()
             do {
-                guard try await Self.onAppleScriptQueue({ _ in Self.runningApp(at: url)?.processIdentifier }) == pid else {
+                guard try await Self.onAppleScriptQueue({ _ in Self.runningApp(at: url)?.pid }) == pid else {
                     return .object(["code": .int(0), "value": .string("player_exited"), "effects": .string("none")])
                 }
                 return try await self.callApp(.object(["bundle_id": .string(bundleID), "launch": .bool(false), "read_only": .bool(false),
@@ -416,7 +421,7 @@ public final class AppleScriptExecution: Sendable {
         return NSError(domain: ns.domain, code: ns.code, userInfo: info)
     }
 
-    private static func scriptValue(_ source: String, pid: pid_t, readOnly: Bool, cancelled: Cancellation,
+    private static func scriptValue(_ source: String, leading: Int, pid: pid_t, readOnly: Bool, cancelled: Cancellation,
                                     consentRoot: URL, effects: inout String?, stopped: inout Bool,
                                     context: MacOperationContext) throws -> NSAppleEventDescriptor {
         guard let language = OSALanguage(forName: "AppleScript") else {
@@ -501,7 +506,7 @@ public final class AppleScriptExecution: Sendable {
                 if let range = (error?[OSAScriptErrorRange] as? NSValue)?.rangeValue,
                    range.location <= (source as NSString).length {
                     let prefix = (source as NSString).substring(to: range.location)
-                    let line = prefix.replacingOccurrences(of: "\r\n", with: "\n").filter { $0.isNewline }.count - 1
+                    let line = prefix.replacingOccurrences(of: "\r\n", with: "\n").filter { $0.isNewline }.count - leading
                     message += " (line \(max(1, line)) of your script)"
                 }
                 throw NSError(domain: "NativeAgentAppleScript", code: unknown ? appleScriptOutcomeUnknownCode : number == 0 ? -1 : number,

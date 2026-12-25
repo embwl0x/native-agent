@@ -25,7 +25,7 @@ extension ApprovalChatCards {
             .object([
                 "id": .string(rowID), "sessionId": .string(anchor), "role": .string("tool"),
                 "content": .string([card.title, card.why].map(NativeAppSecretRedactor.redactText).filter { !$0.isEmpty }.joined(separator: "\n")),
-                "createdAt": .string(ISO8601DateFormatter().string(from: Date())),
+                "createdAt": .string(NativeTimestampFormat.plainZulu(Date())),
                 "source": .string("interaction"), "runId": .string(rowID),
                 "metadata": .object(["kind": .string(interactionMirrorKind), "toolName": .string("request_interaction"),
                     "interactionId": .string(card.id), "interactionSessionId": .string(sessionID)]),
@@ -84,10 +84,7 @@ extension ApprovalChatCards {
                 guard !Task.isCancelled else { return }
                 guard let ref = matter.evidence.first(where: { $0.source.hasPrefix(Matter.conversations) }),
                       let session = interactionSession(matter) else { continue }
-                do {
-                    try await telegram.recoverInteractionReceipt(id: ref.id, dataRoot: dataRoot)
-                    _ = await telegram.enqueueInteractionSettlement(id: ref.id, sessionID: session, dataRoot: dataRoot)
-                } catch { nativeLog("[approval-chat-card] pending receipt unavailable: %@", error.localizedDescription) }
+                await telegram.enqueueSettlement(.interaction(id: ref.id, sessionID: session))
             }
         } catch { nativeLog("[approval-chat-card] pending matters unavailable: %@", error.localizedDescription) }
     }
@@ -109,33 +106,9 @@ extension ApprovalChatCards {
         NativeAgentEngine.forRoot(root).interactions.telegramFiler.withLock { $0 }
     }
 
-    static func settleTelegramCopy(id: String, sessionID: String, dataRoot: URL, filer: TelegramApprovalFiler) async {
-        do {
-            try await filer.recoverInteractionReceipt(id: id, dataRoot: dataRoot)
-            guard let matter = try await interactionMatter(id, dataRoot: dataRoot),
-                  let owed = matter.owes[Door.telegram(chat: "", thread: nil).key], let receipt = owed.evidence,
-                  !matter.claims.contains(where: { $0.claim == "telegram_settled" && $0.evidence.contains(receipt) }),
-                  let door = Door(address: owed.to), case .telegram(let chat, _) = door,
-                  let chatId = Int(chat), let messageId = Int(receipt.id),
-                  let card = try await filer.interactions.interaction(id: id, sessionID: sessionID),
-                  !card.state.isOpen else { return }
-            let model = InlineCards.model(card, descriptor: await InlineInteractionCoordinator.descriptor(for: card, dataRoot: dataRoot))
-            let outcome = model.outcome ?? ""
-            let text = String(([card.title, outcome].map(NativeAppSecretRedactor.redactText).filter { !$0.isEmpty })
-                .joined(separator: "\n\n").prefix(3500))
-            var retry: PartFace.Row?
-            if model.needsAttention { retry = try await filer.inbox.row(matter.id) }
-            if var row = retry { row.actions = row.actions?.filter { $0.call?.action == "card.try_again" }; retry = row }
-            let keyboard = try retry.map { try TelegramApprovalFiler.buttons($0, dataRoot: dataRoot) } ?? []
-            try await filer.settleChatCard(chatId: chatId, messageId: messageId, text: text, keyboard: keyboard)
-            guard !model.needsAttention else { return }
-            await ExperienceStore.record(dataRoot, matter.id, [.append([.claim(.init(claim: "telegram_settled", evidence: [receipt]))], to: matter.id)]).value
-        } catch { nativeLog("[approval-chat-card] Telegram settle failed: %@", error.localizedDescription) }
-    }
-
     static func publishInteractionChange(id: String, sessionID: String, dataRoot: URL) async {
         if let filer = runningTelegram(for: dataRoot) {
-            _ = await filer.enqueueInteractionSettlement(id: id, sessionID: sessionID, dataRoot: dataRoot)
+            await filer.enqueueSettlement(.interaction(id: id, sessionID: sessionID))
         }
         var mirrorID: String?
         do {

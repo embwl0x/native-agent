@@ -60,14 +60,19 @@ public enum PermissionLaw {
     }
 
     public static let fullMacSteeredTurn = """
-        A turn an agent you have not trusted steers is held to Work mode: its effect card quotes its ask. Just this runs one call; the next \
-        protected call asks again. For this task elevates the card's peers until the run ends. Approve alone means Just this.
+        A turn an agent you haven't trusted steers is held to Work mode, and its card quotes its ask. “Just this” runs one call. “For this task” \
+        covers the agents its card names until the task ends, and my follow-up to the card; a new round asks again. Approve alone means “Just this”.
         """
 
     public static func posture(_ policy: [String: JSONValue]) -> PermissionPosture {
         posture(permissionLevel: policy["permissionLevel"]?.scalarText ?? "",
                 outsideWorkspaceDefault: (
                     JSONValue.objectOrEmpty(policy["filePolicy"])["outsideWorkspaceDefault"])?.scalarText ?? "")
+    }
+
+    public static func posture(_ policy: [String: JSONValue], turn: Turn?) -> PermissionPosture {
+        let saved = posture(policy)
+        return saved == .fullMac && !agentOwnsLevers(posture: saved, turn: turn) ? .work : saved
     }
 
     public static func posture(permissionLevel: String, outsideWorkspaceDefault: String) -> PermissionPosture {
@@ -83,7 +88,7 @@ public enum PermissionLaw {
 
     package static let unattendedAutonomyOff = "autonomy_off"
 
-    static func pauseEnabled(policy: [String: JSONValue]) -> Bool {
+    package static func pauseEnabled(policy: [String: JSONValue]) -> Bool {
         SecurityCenter.bool(JSONValue.objectOrEmpty(policy["securityPolicy"])["killSwitchEnabled"], default: false)
     }
 
@@ -104,7 +109,7 @@ public enum PermissionLaw {
             if !paused {
                 guard !autonomy, posture(policy) != .fullMac else { return nil }
                 return (unattendedAutonomyOff, "Trust Center autonomy is disabled",
-                    Repair.why(owner: "Autonomy", tap: "Trust > Autonomy", instruction: "Only the user can turn Autonomy on."), false)
+                    Repair.why(owner: "Autonomy", tap: "Trust > What I may do > Let me work unattended", instruction: "Only the user can turn Autonomy on."), false)
             }
             keepCausalOffer = autonomy || posture(
                 permissionLevel: policy["permissionLevel"]?.stringValue ?? "", outsideWorkspaceDefault: "deny") == .fullMac
@@ -112,12 +117,17 @@ public enum PermissionLaw {
             detail = "Pause everything is on"
         }
         return ("pause_everything", detail,
-            Repair.why(owner: "trust/policy.json securityPolicy.killSwitchEnabled", tap: "Trust > Access > Security Center > Pause everything"),
+            Repair.why(owner: "trust/policy.json securityPolicy.killSwitchEnabled", tap: "Trust > What I may do > Pause everything"),
             keepCausalOffer)
     }
 
     public static func agentOwnsLevers(posture: PermissionPosture, turn: Turn?) -> Bool {
-        posture == .fullMac && CapabilityLifecycle.turnWriteCheck(turn)() == nil
+        posture == .fullMac && turn?.fileAccessCeiling.workspace != true && !(turn != nil && chatHeldToWorkspace)
+            && CapabilityLifecycle.turnWriteCheck(turn)() == nil
+    }
+
+    private static var chatHeldToWorkspace: Bool {
+        UserDefaults.standard.string(forKey: "chatFileAccess") == ICloudChatFileAccessPolicy.Mode.workspace.rawValue
     }
 
     public static func answer(tool: String, input: [String: JSONValue]?, policy: [String: JSONValue],
@@ -132,8 +142,8 @@ public enum PermissionLaw {
     static func answer(tool: String, input: [String: JSONValue]?, policy: [String: JSONValue],
                        capabilities: CapabilitySet?, turn: Turn?) throws -> (toolClass: ToolClass, level: Verdict, reason: String, remedy: JSONValue?) {
         let peer = CapabilityLifecycle.turnWriteCheck(turn)()
-        let capped = peer != nil && posture(policy) == .fullMac
-        let posture = capped ? .work : posture(policy)
+        let posture = posture(policy, turn: turn)
+        let capped = posture == .work && Self.posture(policy) == .fullMac
         let (toolClass, level) = try judge(tool: tool, input: input, posture: posture, capabilities: capabilities, turn: turn)
         let mode = posture == .fullMac ? "Full Mac" : posture == .readOnly ? "Safe" : "Work mode"
         let named = try AppActionBinding.answeredVerb(tool: tool, input: input ?? [:], turn: turn)
@@ -153,11 +163,26 @@ public enum PermissionLaw {
             return (toolClass, level, reason, Repair.why(owner: "the user's lever \(named)",
                 tap: level == .confirm ? "the card it raised (Approve or Decline)" : "its own row, on the user's Mac or phone"))
         }
-        var reason = "trust/policy.json: \(mode) judges \(named) as \(toolClass), autonomy=\(level.rawValue)."
+        let sort = switch toolClass {
+        case .read: "only reads"
+        case .write: "changes something"
+        case .send: "sends something out"
+        case .destructive: "deletes something or can't be undone"
+        }
+        let does = input.flatMap { PagePress(tool: tool, input: $0) }?.does.words ?? sort
+        var reason = switch level {
+        case .auto: "\(mode) runs this without asking."
+        case .confirm: "This \(does), and \(mode) asks first."
+        case .blocked: "This \(does), and \(mode) only allows reading."
+        }
         if capped, let peer {
             let who = peer.message.components(separatedBy: ", so ").first.map { $0.replacingOccurrences(of: "This turn was steered by ", with: "") }
                 ?? "another agent"
             reason += " Full Mac is capped to Work mode while \(who) steers this turn; your answer to its card lifts it."
+        } else if capped {
+            reason += turn?.fileAccessCeiling.workspace == true
+                ? " This message was sent with File access on Workspace, so Full Mac is capped to Work mode for it."
+                : " Chat file access is on Workspace, so Full Mac is capped to Work mode in chat."
         }
         let remedy: JSONValue?
         if level == .auto {
@@ -166,7 +191,9 @@ public enum PermissionLaw {
             remedy = Repair.why(owner: peer.owner ?? "trust/policy.json", tap: tap)
         } else {
             remedy = Repair.why(owner: "Trust posture: \(mode)", tap: toolClass == .destructive
-                ? "Today > approval card > Approve or Decline" : capped ? "Trust > Connected agents" : "Trust > What I may do > Standing")
+                ? "Today > approval card > Approve or Decline" : capped ? peer != nil ? "Trust > Connected agents" : turn?.fileAccessCeiling.workspace == true ? "Chat > File access on the phone" : "Chat > Chat file access"
+                : "Trust > What I may do > Standing", instruction: input.map { AuthoredToolEffects.shellRemoves(tool, input: $0) } == true
+                ? "To clear something away without the user, withdraw this card and use files.trash: it moves it to the Trash, where it can be put back." : nil)
         }
         return (toolClass, level, reason, remedy)
     }
@@ -188,7 +215,6 @@ public enum PermissionLaw {
         case (.read, _): .auto
         case _ where !reachesPerson: .auto
         case (_, .readOnly): .blocked
-        case (.destructive, _): .confirm
         case (_, .fullMac): .auto
         case (_, .work): .confirm
         }
@@ -221,6 +247,7 @@ public enum PermissionLaw {
 
     public static func toolClass(_ tool: String, input: [String: JSONValue], turn: Turn?, parts: AppActionBinding.PartLookup? = nil) throws -> ToolClass {
         let name = ToolNameAliases.canonical(tool)
+        if let press = PagePress(tool: name, input: input) { return effectClass(press.does.capabilities) }
         if AuthoredToolEffects.shellIrreversible(name, input: input) { return .destructive }
         if AuthoredToolEffects.shellReadOnly(name, input: input) { return .read }
         if name == "app" {
@@ -278,9 +305,7 @@ public enum PermissionLaw {
     public static func decidedCalls(_ act: PersonAct) -> [[String: JSONValue]] {
         guard act.tool == "app" else { return [] }
         guard case .array(let entries)? = act.input["actions"] else { return [act.input] }
-        return entries.map { entry in
-            ToolNameAliases.normalizedBatchStep((entry.objectValue ?? [:]).filter { !ToolNameAliases.appStepKeys.contains($0.key) })
-        }
+        return entries.map { ToolNameAliases.normalizedBatchStep($0.objectValue ?? [:]) }
     }
 
     public static func personDecided(setting id: String, value: JSONValue, turn: Turn?) -> Bool {
@@ -340,7 +365,7 @@ public enum PermissionLaw {
 
     static func effectClass(_ capabilities: CapabilitySet) -> ToolClass {
         if !capabilities.isDisjoint(with: .destructiveClass) { return .destructive }
-        if capabilities.contains(.externalSend) { return .send }
+        if capabilities.contains(.externalSend) || capabilities.contains(.money) { return .send }
         return capabilities.contains(.safeRead) ? .read : .write
     }
 }

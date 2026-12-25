@@ -41,17 +41,15 @@ extension FaceActRouter {
         case .importGrokCredentials(let request): secrets = [request.secret]
         case .pageAct(let request):
             secrets = request.value.map(secretText) ?? []
-        case .inboxAction(_, _, let value): secrets = value.map(secretText) ?? []
         case .runMacControl(let request): secrets = request.arguments.values.flatMap(secretText)
         case .deskCommand(let request): secrets = request.arguments.values.flatMap(secretText)
         case .senseViewEvent(_, _, let value): secrets = secretText(value)
-        case .attach, .observe, .unobserve, .refresh, .frameApplied, .cancelRequest,
+        case .attach, .observe, .pageSight, .layPage, .unobserve, .refresh, .frameApplied, .cancelRequest,
              .restoreConversation, .createConversation, .selectConversation,
              .archiveConversation, .clearConversation, .pinConversation, .unpinConversation,
-             .stop, .regenerate, .exportConversation, .appendSlashHelp,
-             .requestDocument, .readRun, .setSurfaceExpanded, .openTranscriptReader,
-             .resizeTranscriptReader, .releaseTranscriptReader, .transcriptReceipt, .setTranscriptFold,
-             .firstVisibleReply:
+             .stop, .followMessage, .regenerate, .exportConversation, .appendSlashHelp,
+             .requestDocument, .readRun, .setSurfaceExpanded, .readConversation,
+             .readStepThings, .readOpenWords, .takeBack, .findInTranscript, .readSittings, .sightView, .takeOut, .visibleReplies:
             secrets = []
         case .readProviderAccount, .saveChatChoice, .disconnectProvider, .beginOAuth, .signOutProvider, .decideCodexCLIConsent,
              .repairCodexCLIConsent, .verifyCardOnReturn, .openCard:
@@ -59,13 +57,13 @@ extension FaceActRouter {
         case .setPreference, .applyTrustPreset, .setEmbeddingDownload, .reindexSpotlight,
              .requestUpdate, .updateInteraction, .forgetMemory, .cognition:
             secrets = []
-        case .renameConversation, .send, .revise, .remember, .commitNote, .writeScratch, .searchMemories,
+        case .renameConversation, .writing, .send, .revise, .remember, .commitNote, .writeScratch, .searchMemories,
              .readPersona, .savePersonaName, .savePersonaDocument, .onboarding,
-             .createDeskTask, .addDeskNote, .research, .exportMake, .sendContactMessage, .stopContactMessage,
-             .resendContactMessage, .ingestAttachment, .captureScreen, .openBrowser, .voice:
+             .createDeskTask, .addDeskNote, .research, .exportMake, .readMake, .readMark, .findMade, .readWork, .sendContactMessage, .stopContactMessage,
+             .resendContactMessage, .ingestAttachment, .releaseAttachments, .captureScreen, .openBrowser, .voice:
             secrets = []
-        case .handBackMacControl, .reportScene, .followSettled, .reportProtectedWindows, .reportOverlayWindows, .reportInspector,
-             .notificationResponse, .hudUp, .quitBody:
+        case .handBackMacControl, .reportScene, .followSettled, .sawNews, .reportProtectedWindows, .reportOverlayWindows, .reportInspector,
+             .notificationResponse, .letGoReply, .hud, .quitBody:
             secrets = []
         }
         func scrub(_ value: String) -> String {

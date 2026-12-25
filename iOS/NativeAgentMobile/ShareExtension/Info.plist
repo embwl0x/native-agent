@@ -25,7 +25,7 @@
 		<key>NSExtensionAttributes</key>
 		<dict>
 			<key>NSExtensionActivationRule</key>
-			<string>SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.text" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf").@count == $item.attachments.@count AND $item.attachments.@count &gt; 0 AND $item.attachments.@count &lt;= 4).@count == extensionItems.@count</string>
+			<string>SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data").@count == $item.attachments.@count AND $item.attachments.@count &gt; 0 AND $item.attachments.@count &lt;= 4).@count == extensionItems.@count</string>
 		</dict>
 		<key>NSExtensionPointIdentifier</key>
 		<string>com.apple.share-services</string>
@@ -34,5 +34,9 @@
 	</dict>
 	<key>NativeAgentAppGroupID</key>
 	<string>$(NATIVEAGENT_IOS_APP_GROUP_ID)</string>
+	<key>NativeAgentDeviceSync</key>
+	<string>cloudkit</string>
+	<key>NativeAgentICloudContainerID</key>
+	<string>$(NATIVEAGENT_ICLOUD_CONTAINER_ID)</string>
 </dict>
 </plist>

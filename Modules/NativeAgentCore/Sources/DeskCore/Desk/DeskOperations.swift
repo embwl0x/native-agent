@@ -24,6 +24,7 @@ public enum DeskOpBody: Sendable, Equatable {
     case setNotify(policy: NotifyPolicy)
     case closeItem(outcomeSummary: String, status: DeskStatus)
     case markNotified(at: String)
+    case markHandled(through: String?, round: DeskRound? = nil)
     case archiveItem
     case reserveWorkAttempt(attemptId: String, lane: DeskWorkAttempt.Lane, day: String, slot: String)
     case completeWorkAttempt(attemptId: String, receipt: String, disposition: DeskWorkDisposition? = nil, artifactRefs: [String] = [])
@@ -32,6 +33,7 @@ public enum DeskOpBody: Sendable, Equatable {
     case setBlockedOn(handles: [String])
     case setDeferUntil(until: String?)
     case setContinuation(record: DeskContinuation)
+    case unread(JSONValue)
 
     public var token: String {
         switch self {
@@ -46,6 +48,7 @@ public enum DeskOpBody: Sendable, Equatable {
         case .setNotify: return "set_notify"
         case .closeItem: return "close_item"
         case .markNotified: return "mark_notified"
+        case .markHandled: return "mark_handled"
         case .archiveItem: return "archive_item"
         case .reserveWorkAttempt: return "reserve_work_attempt"
         case .completeWorkAttempt: return "complete_work_attempt"
@@ -54,6 +57,7 @@ public enum DeskOpBody: Sendable, Equatable {
         case .setBlockedOn: return "set_blocked_on"
         case .setDeferUntil: return "set_defer_until"
         case .setContinuation: return "set_continuation"
+        case .unread: return "unread"
         }
     }
 }
@@ -63,7 +67,10 @@ public struct DeskOp: Sendable, Equatable {
     public var ts: String
     public var handle: String
     public var body: DeskOpBody
+    var continuedIn: String?
+    var chosenRead: DeskThing?
     var endingSources: [String]?
+    var turn: String?
     public var workAttempts: [DeskWorkAttempt] = []
 
     public init(opId: String = DeskClock.newOpId(), ts: String? = nil, handle: String, body: DeskOpBody) {
@@ -75,13 +82,26 @@ public struct DeskOp: Sendable, Equatable {
 
     public var op: String { body.token }
 
+    var isUnread: Bool { if case .unread = body { true } else { false } }
+
+    static func reading(_ row: JSONValue) -> DeskOp {
+        if let op = fromJSON(row) { return op }
+        let fields = JSONValue.objectOrEmpty(row)
+        let stamp = fields["ts"]?.stringValue.flatMap { DeskClock.parseISO($0) == nil ? nil : $0 }
+        return DeskOp(opId: fields["opId"]?.stringValue ?? "", ts: stamp ?? "", handle: fields["handle"]?.stringValue ?? "", body: .unread(row))
+    }
+
     public func toJSON() -> JSONValue {
+        if case .unread(let row) = body { return row }
         var obj: [String: JSONValue] = [
             "opId": .string(opId),
             "ts": .string(ts),
             "op": .string(body.token),
             "handle": .string(handle),
         ]
+        if let continuedIn { obj["continuedIn"] = .string(continuedIn) }
+        obj["chosenRead"] = chosenRead?.json
+        if let turn { obj["turn"] = .string(turn) }
         if let endingSources { obj["endingSources"] = .array(endingSources.map(JSONValue.string)) }
         if !workAttempts.isEmpty { obj["workAttempts"] = .array(workAttempts.map { $0.toJSON() }) }
         switch body {
@@ -128,6 +148,9 @@ public struct DeskOp: Sendable, Equatable {
             obj["status"] = .string(status.rawValue)
         case let .markNotified(at):
             obj["at"] = .string(at)
+        case let .markHandled(through, round):
+            DeskJSON.put(("through", through), in: &obj)
+            if let round { obj["round"] = round.json }
         case .archiveItem:
             break
         case let .reserveWorkAttempt(attemptId, lane, day, slot):
@@ -150,11 +173,14 @@ public struct DeskOp: Sendable, Equatable {
             obj["until"] = .string(until ?? "")
         case let .setContinuation(record):
             obj["continuation"] = record.toJSON()
+        case .unread:
+            break
         }
         return .object(obj)
     }
 
-    public static func fromJSON(_ value: JSONValue) -> DeskOp? {
+    public static func fromJSON(_ saved: JSONValue) -> DeskOp? {
+        let value = DeskAim.reworded(saved)
         guard case .object(let obj) = value,
               let opId = obj["opId"]?.stringValue,
               let ts = obj["ts"]?.stringValue,
@@ -171,7 +197,7 @@ public struct DeskOp: Sendable, Equatable {
         if obj["progress"] != nil && progress == nil { return nil }
         switch token {
         case "create_item":
-            guard let alias = obj["alias"]?.stringValue,
+            guard let alias = obj["alias"]?.stringValue, DeskStore.isNumber(alias),
                   let kindRaw = obj["kind"]?.stringValue, let kind = DeskKind(rawValue: kindRaw),
                   let project = obj["project"]?.stringValue,
                   let title = obj["title"]?.stringValue else { return nil }
@@ -186,7 +212,7 @@ public struct DeskOp: Sendable, Equatable {
                                origin: origin,
                                pursuit: pursuit, findingKey: obj["findingKey"]?.stringValue)
         case "open_pursuit":
-            guard let alias = obj["alias"]?.stringValue,
+            guard let alias = obj["alias"]?.stringValue, DeskStore.isNumber(alias),
                   let project = obj["project"]?.stringValue,
                   let title = obj["title"]?.stringValue,
                   let pursuit else { return nil }
@@ -245,6 +271,12 @@ public struct DeskOp: Sendable, Equatable {
         case "mark_notified":
             guard let at = obj["at"]?.stringValue else { return nil }
             body = .markNotified(at: at)
+        case "mark_handled":
+            let through = obj["through"]?.stringValue
+            guard obj["through"] == nil || through.flatMap(DeskClock.parseISO) != nil else { return nil }
+            let round = obj["round"].flatMap(DeskRound.init)
+            guard obj["round"] == nil || round != nil else { return nil }
+            body = .markHandled(through: through, round: round)
         case "archive_item":
             body = .archiveItem
         case "reserve_work_attempt":
@@ -285,6 +317,9 @@ public struct DeskOp: Sendable, Equatable {
            pursuit.retiredSessions.addingReportingOverflow(attempts.count).overflow { return nil }
         var op = DeskOp(opId: opId, ts: ts, handle: handle, body: body)
         op.workAttempts = attempts
+        op.continuedIn = obj["continuedIn"]?.nonblankString
+        op.chosenRead = obj["chosenRead"].flatMap(DeskThing.init)
+        op.turn = obj["turn"]?.stringValue
         op.endingSources = DeskJSON.strings(obj["endingSources"], defaultWhenAbsent: false)
         guard op.toJSON() == value else { return nil }
         return op

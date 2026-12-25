@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import AppKit
 import Combine
 import NativeAgentShared
@@ -15,7 +14,7 @@ extension iCloudBridge {
     @discardableResult
     public func publishPairingSecret(_ secret: Data) async -> Bool {
         let generation = setupGeneration
-        guard await publishPairing(secret), generation == setupGeneration else { return false }
+        guard await publishPairing(secret), generation == setupGeneration, deviceTransport?.holdsPairing == true else { return false }
         notePairingHeld()
         return true
     }
@@ -54,8 +53,9 @@ extension iCloudBridge {
         return published
     }
 
-    public func claimPhonePairing() async {
-        guard let transport = deviceTransport, sync.engine.pairingSecretRotation != .writing else { return }
+    @discardableResult
+    public func claimPhonePairing() async -> (any Error)? {
+        guard let transport = deviceTransport, sync.engine.pairingSecretRotation != .writing else { return nil }
         let generation = setupGeneration
         let accountGeneration = accountFailureGeneration
         let secret: Data
@@ -67,29 +67,30 @@ extension iCloudBridge {
             await recordSendResult(operation: "pairing", error:
                 DeviceSyncError.underlying(message: "Pairing publication failed; check the Mac pairing key and iCloud."))
             syncStatus = "iPhone pairing unavailable — check the Mac pairing key and iCloud"
-            return
+            return error
         }
         pairingKeyUnreadable = false
-        let held: Bool?
         if pairingPublicationOwed {
-            held = await publishPairing(secret) ? true : nil
+            guard await publishPairing(secret) else { return nil }
         } else {
             do {
-                held = try await transport.claimPairing(secret: secret)
+                try await transport.claimPairing(secret: secret)
                 await recordSendResult(operation: "pairing")
             } catch {
                 await recordSendResult(operation: "pairing", error: error)
                 syncStatus = "The iPhone pairing record could not be read: \(error.localizedDescription)"
-                return
+                return error
             }
         }
-        guard generation == setupGeneration, let held else { return }
+        guard generation == setupGeneration else { return nil }
         if accountFailure != nil, accountGeneration == accountFailureGeneration { await clearAccountFailure() }
-        if held {
+        guard generation == setupGeneration else { return nil }
+        if transport.holdsPairing {
             notePairingHeld()
-        } else {
+        } else if transport.pairingHeldElsewhere {
             notePairedElsewhere()
         }
+        return nil
     }
 
     @discardableResult
@@ -111,48 +112,25 @@ extension iCloudBridge {
         let wasElsewhere = phonePairedElsewhere
         phonePairingSettled = true
         phonePairedElsewhere = false
+        Task { await sync.zone.wake() }
         deliverOwedPairingConfirmations()
-        deleteRecordsFromOtherKeys()
         guard !wasSpeaking else { return }
         lastPublishedProviderCatalogStatus = nil
         lastPublishedMobileSnapshotStatus.removeAll()
         if wasElsewhere {
+            syncStatus = "I’m waiting to hear from your iPhone on this Mac."
             doctorTransportHealth = .unmeasured
         }
         Task {
             _ = await self.publishProviderCatalogStatus()
             await self.sync.engine.republishPhonePages()
-            if wasElsewhere { _ = await self.drainDeviceTransport(trigger: .coalesced) }
         }
     }
 
-    private static var otherKeyDeletionRunning = false
-    private static let otherKeyDeletionDoneKey = "NativeAgent.pairing.otherKeyRecordsDeletedFor"
-
-    func deleteRecordsFromOtherKeys() {
-        guard let transport = deviceTransport, !Self.otherKeyDeletionRunning else { return }
-        Self.otherKeyDeletionRunning = true
-        Task {
-            defer { Self.otherKeyDeletionRunning = false }
-            let secret: Data
-            do { secret = try await sync.storage.perform { try PairingSecret.requireExistingSecret() } }
-            catch { return }
-            let digest = SHA256.hash(data: secret).map { String(format: "%02x", $0) }.joined()
-            guard UserDefaults.standard.string(forKey: Self.otherKeyDeletionDoneKey) != digest else { return }
-            do {
-                let storage = sync.storage
-                let deleted = try await transport.deleteRecordsSignedWithOtherKeys(current: secret, stillCurrent: {
-                    (try? await storage.perform { try PairingSecret.requireExistingSecret() }) == secret
-                })
-                guard (try? await storage.perform { try PairingSecret.requireExistingSecret() }) == secret else { return }
-                UserDefaults.standard.set(digest, forKey: Self.otherKeyDeletionDoneKey)
-                nativeLog("[PairingBootstrap] Deleted %d iCloud transport record(s) signed with other pairing keys", deleted)
-                if deleted > 0 { syncStatus = "Deleted \(deleted) iCloud message record(s) left from earlier pairing keys." }
-            } catch {
-                nativeLog("[PairingBootstrap] Records from other pairing keys were not deleted; the next pairing check tries again: %@",
-                          error.localizedDescription)
-            }
-        }
+    var zoneRefusal: DeviceSyncError {
+        if phonePairedElsewhere { return .pairedElsewhere }
+        return deviceTransport == nil ? .notConfigured
+            : .transient(message: "This Mac has not read yet whether it holds the iPhone pairing.")
     }
 
     private func notePairedElsewhere() {
@@ -193,26 +171,13 @@ extension iCloudBridge {
         }
     }
 
-    func notePhoneRejected(at timestamp: Date) {
-        let rejectedAt = min(timestamp, Date())
-        if rejectedAt > (lastPhoneRejectedAt ?? .distantPast) { lastPhoneRejectedAt = rejectedAt }
-    }
-
-    func answerUnverifiablePhoneMessage(_ rejectedID: String) async {
-        guard let deviceTransport, !phonePairedElsewhere, let sourceKey = try? NativeAgentICloudBridgeConstants.mobileSourceKey else { return }
-        let hint = BridgeMessage.make(sender: "mac", text: "signature_invalid_resync", correlationID: rejectedID, metadata: [
-            "kind": "signature_invalid_resync", "rejectedMessageId": rejectedID, "publishedAt": "",
-            "pairing_secret_version": String(PairingSecret.currentSecretVersion()), "targetSourceKey": sourceKey,
-        ])
-        do { try await deviceTransport.send(hint) }
-        catch { nativeLog("[PairingBootstrap] Pairing wake-up for %@ not sent: %@", rejectedID, error.localizedDescription) }
-    }
-
-
-    func notePhoneForeground(at peerTimestamp: Date) {
-        let contact = min(peerTimestamp, Date())
-        advancePhoneContact(contact)
-        if contact > (lastPhoneForegroundAt ?? .distantPast) { lastPhoneForegroundAt = contact }
+    func hearPhone(_ device: String, isLooking: Bool, conversation: String?, session: String?, isPress: Bool, at writtenAt: Date) {
+        advancePhoneContact(min(writtenAt, Date()))
+        if sync.phonesLooking.hear(device, isLooking: isLooking, conversation: conversation, session: session, isPress: isPress, at: writtenAt) {
+            Task { await sync.engine.writeSnapshots(forceHeavy: true) }
+            Task { await publishProviderCatalogStatus() }
+            Task { await sync.zone.phoneLooks() }
+        }
         deliverOwedPairingConfirmations()
     }
 
@@ -221,26 +186,19 @@ extension iCloudBridge {
     ) async -> Bool {
         deliverOwedPairingConfirmations()
         do {
-            try await SignedPeerEvidenceStore.record(
-                eventID: eventID, channel: channel, peerCreatedAt: peerCreatedAt, dataRoot: sync.dataRoot
-            ) { @MainActor [self] result in
-                guard isCurrent() else { return }
-                phoneContactRead.write {
-                    switch result {
-                    case .success(let evidence):
-                        advancePhoneContact(evidence.contactAt)
-                        phoneContactReadFailure = nil
-                    case .failure(let error):
-                        phoneContactReadFailure = error.localizedDescription
-                    }
-                }
+            let evidence = try await SignedPeerEvidenceStore.record(
+                eventID: eventID, channel: channel, peerCreatedAt: peerCreatedAt, dataRoot: sync.dataRoot)
+            guard isCurrent() else { return false }
+            phoneContactRead.write {
+                advancePhoneContact(evidence.contactAt)
+                phoneContactReadFailure = nil
             }
-        } catch is CancellationError {
-            return isCurrent()
         } catch {
             nativeLog("[iCloudBridge] could not persist signed peer evidence for %@: %@", eventID, error.localizedDescription)
+            guard isCurrent() else { return false }
+            phoneContactRead.write { phoneContactReadFailure = error.localizedDescription }
         }
-        return isCurrent()
+        return true
     }
 
     private func advancePhoneContact(_ contact: Date) {
@@ -250,14 +208,11 @@ extension iCloudBridge {
     func standing(of rows: [PairedPhoneStore.Phone]) -> NAPhoneStanding {
         let live = rows.filter { $0.status != .removed }
         let connected: Bool? = phoneContactReadFailure != nil ? nil : lastPhoneContactAt != nil ? true : nil
-        return NAPhoneStanding(connected: connected, waiting: live.filter { $0.status == .pending }.count,
-                               approvers: live.filter { $0.status == .paired && !$0.confirmationOwed }.count,
-                               confirming: live.filter(\.confirmationOwed).count)
-    }
-
-    public func checkedPhoneStanding() async -> NAPhoneStanding? {
-        guard let rows = await sync.pairedPhones.checkedPhones() else { return nil }
-        return standing(of: rows)
+        var standing = NAPhoneStanding(connected: connected, waiting: live.filter { $0.status == .pending }.count,
+                                       approvers: live.filter { $0.status == .paired && !$0.confirmationOwed }.count,
+                                       confirming: live.filter(\.confirmationOwed).count)
+        if phonePairedElsewhere { standing.pairedElsewhere = true }
+        return standing
     }
 
     func refreshPhoneConnection() {
@@ -273,27 +228,33 @@ extension iCloudBridge {
         if fact.state != .holds {
             return fact.line + (fact.lever.map { " " + $0 } ?? "")
         }
-        guard !phoneIsOpen else { return nil }
-        return "This Mac has not confirmed NativeAgent in the foreground on your iPhone in the last minute. \(fact.line) Open NativeAgent on the iPhone."
+        guard !sync.phonesLooking.isAny else { return nil }
+        return "This Mac has not heard that NativeAgent is open on your iPhone. \(fact.line) Open NativeAgent on the iPhone."
+    }
+
+    var phoneAskBlocker: String? {
+        let pairing = phonePairingFact, transport = phoneTransportFact
+        let blocking = pairing.state != .holds ? pairing : transport.state == .broken ? transport : nil
+        return blocking.map { fact in fact.line + (fact.lever.map { " " + $0 } ?? "") }
     }
 
     private var phonePairingFact: NAPhoneConnection.Fact {
         if pairingKeyUnreadable {
             return .init(.broken, "This Mac's pairing key can't be read.", owner: .personOnMac,
-                         lever: "Open Connectors → iPhone → Regenerate the pairing key, confirm Regenerate, then pair the iPhone again.")
+                         lever: "Open Connectors → iPhone → Pairing key, choose Regenerate and confirm, then pair the iPhone again.")
         }
         if deviceTransport != nil, pairingPublicationOwed {
             return .init(.waiting, "This Mac's new pairing key is waiting for iCloud to take it.", owner: .network,
                          lever: "Keep this Mac online with NativeAgent open; it publishes the key on its own.")
         }
         if phonePairedElsewhere {
-            return .init(.waiting, "Your iPhone is paired with another Mac (or an earlier install) on this Apple Account.",
+            return .init(.waiting, phoneStanding.line,
                          owner: .personOnMac,
-                         lever: "Choose Connectors → iPhone → Use my iPhone with this Mac to disconnect it from the other Mac and connect it here.")
+                         lever: "To move here, choose Connectors → iPhone → Use my iPhone with this Mac.")
         }
         if phoneStanding.waiting > 0 {
             return .init(.waiting, phoneStanding.line, owner: .personOnMac,
-                         lever: "Open Connectors → iPhone, match the code the iPhone shows, then choose Pair.")
+                         lever: NAPairingConfirmation.pending)
         }
         if phoneStanding.confirming > 0 {
             return .init(.waiting, pairingConfirmationNote.map { phoneStanding.line + " " + $0 } ?? phoneStanding.line, owner: .personOnPhone,
@@ -301,7 +262,7 @@ extension iCloudBridge {
         }
         guard phoneStanding.canApprove else {
             return .init(.waiting, phoneStanding.line, owner: .personOnPhone,
-                         lever: "Open NativeAgent on your iPhone, signed in to this Apple Account, and tap Connect.")
+                         lever: NAPairingConfirmation.start)
         }
         if deviceTransport != nil, !phonePairingSettled {
             return .init(.waiting, "Paired; checking in iCloud that this Mac still holds the pairing.")
@@ -319,7 +280,7 @@ extension iCloudBridge {
                          lever: "Open System Settings → Apple Account and finish signing in to iCloud.")
         }
         if deviceTransport == nil, let transportRefusal { return transportRefusal }
-        if cloudKitPushUnavailable {
+        if isPushDown {
             return .init(.broken, "CloudKit cannot wake this Mac for phone messages.", owner: .builder,
                          lever: "Repair APNs registration and CloudKit subscriptions. Open Connection to refresh explicitly meanwhile.")
         }
@@ -359,15 +320,6 @@ extension iCloudBridge {
         if let failure = sync.engine.syncError {
             return .init(.waiting, "Phone sync needs attention: \(failure)", owner: .builder,
                          lever: "Repair the named storage or iCloud cause in Diagnostics, then refresh the phone connection.")
-        }
-        if let rejected = lastPhoneRejectedAt, rejected > (lastPhoneContactAt ?? .distantPast) {
-            return .init(.broken,
-                         """
-                             Turned away the iPhone's last message (\(rejected.formatted(date: .abbreviated, time: .shortened))): it was signed with a key \
-                             this Mac does not hold.
-                             """,
-                         owner: .personOnPhone,
-                         lever: "On the iPhone, open Settings › Connection and choose Pair with Mac.")
         }
         guard let contact = lastPhoneContactAt else {
             return .init(.waiting, "No message from your iPhone yet.", owner: .personOnPhone,

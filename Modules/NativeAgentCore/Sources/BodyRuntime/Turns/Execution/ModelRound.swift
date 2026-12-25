@@ -10,13 +10,13 @@ final class ModelRound: ModelRoundKernel.Stream {
     var emitted = false
     var toolBoundaryReason: LLMToolBoundaryReason?
     var arrivalCut = false
+    var readings: [ResultReading] = []
     var workShown: [AgentScreen.WorkRow] = []
-    var elsewhere: AgentNowCursor?
-    var associationPageReceipts: Set<String> = []
+    var expansionPageReceipts: Set<String> = []
     var deliveredReminders: [TurnStem.Reminder] = []
-    var closeClass: String?
-    var closeOutcome: AdaptiveMemoryPromoter.ExperienceOutcome?
-    var spokeAndLanded = false
+    var answered = false
+    var workBehind = false
+    var measured: (characters: Int, pictureTokens: Int)?
 
     final class ProviderEvents: Sendable {
         let raw = Mutex("")
@@ -28,5 +28,5 @@ final class ModelRound: ModelRoundKernel.Stream {
         self.roundBaseVisibleText = roundBaseVisibleText
     }
 
-    func allowsSilence(_ call: LLMCall) -> Bool { call.allowsSilentCompletion || closeClass != nil || spokeAndLanded }
+    func allowsSilence(_ call: LLMCall) -> Bool { call.allowsSilentCompletion || answered || workBehind }
 }

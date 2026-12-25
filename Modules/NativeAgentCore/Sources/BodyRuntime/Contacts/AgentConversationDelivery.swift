@@ -7,7 +7,7 @@ import MindCore
 import SenseCore
 import os
 import CryptoKit
-// Blueprint: | `AgentConversationDelivery.swift` | Delivery states and exact contact acceptance evidence beyond the retained exchange window |
+// Blueprint: | `AgentConversationDelivery.swift` | What settles a contact send's obligations, and exact contact acceptance evidence |
 
 extension AgentConversationRecord {
     public var awaitsReply: Bool { expectsReply != false }
@@ -22,33 +22,53 @@ extension AgentConversationRecord {
     func acceptedHeldSend(_ id: String) -> Bool {
         agent.hasPrefix("peer:") && settledObligations?[id]?["accept"] == heldAcceptance
     }
+
+    var heldIsAwaited: Bool {
+        guard takenName == true, let conversationID, agent.hasPrefix("peer:") else { return true }
+        return (try? ContactCaller(conversation: conversationID, peer: String(agent.dropFirst(5)))?.isLive()) ?? true
+    }
+
+    func holds(_ id: String, _ selector: String, _ value: JSONValue) -> Bool {
+        if id == operationID, readInput?[selector] == value { return true }
+        let kept = exchanges?.last { $0.id == id }
+        let named: [String?] = switch selector {
+        case "conversation_id": [conversationID, kept?.protocolConversationID]
+        case "message_id": [kept?.messageID]
+        case "task_id": [kept?.taskID]
+        default: []
+        }
+        return named.contains { $0.map(JSONValue.string) == value }
+    }
+
+    func reachedAt(_ id: String) -> Date? {
+        let exchange = exchanges?.last { $0.id == id }
+        if let at = exchange?.deliveredAt ?? heldDeliveredAt?[id] { return at }
+        guard let exchange, exchange.status == "delivered", acceptedHeldSend(id) else { return nil }
+        return exchange.settledAt
+    }
 }
 
 public enum AgentConversationDelivery: String, Sendable {
-    case sending, waiting, delivered, read, answered, failed, notDelivered
-    case unanswered
+    case sending, waiting, delivered, answered, failed, notDelivered
 
-    public static func of(_ row: AgentConversationRecord) -> Self {
+    public static func of(_ row: AgentConversationRecord, standing: AgentMessageStanding?) -> Self {
         if row.phase == "sending" { return .sending }
         if row.sendFailed { return .failed }
-        if row.sendStatus == "held" { return .waiting }
-        if case .object(let receipt)? = row.receipt, receipt["sent"] == .bool(false) { return .notDelivered }
-        if let exchange = row.exchanges?.last(where: { $0.id == row.operationID }) {
-            if row.phase == "ready", exchange.reply != nil { return .answered }
-            if deliveredAt(exchange, in: row) != nil || exchange.recipientEvidence != nil { return .delivered }
-        }
+        if row.phase == "ready", standing?.answer == .came { return .answered }
+        if standing?.heard == true { return .delivered }
+        if row.sendStatus != "held", case .object(let receipt)? = row.receipt, receipt["sent"] == .bool(false) { return .notDelivered }
         return .waiting
     }
 
     static func deliveredAt(_ exchange: AgentConversationExchange, in row: AgentConversationRecord) -> String? {
         if let at = exchange.deliveredAt {
-            return ISO8601DateFormatter().string(from: at)
+            return NativeTimestampFormat.plainZulu(at)
         }
         guard exchange.status == "delivered", let at = exchange.settledAt,
               let acceptance = row.settledObligations?[exchange.id]?["accept"], acceptance.phase == .accepted,
               acceptance.evidence == .init(source: "agents/conversations", id: row.id) else { return nil }
         if exchange.id == row.operationID, let saved = row.sendEvidence["delivered_at"]?.nonblankString { return saved }
-        return ISO8601DateFormatter().string(from: at)
+        return NativeTimestampFormat.plainZulu(at)
     }
 
     package static func answersLive(peer: AgentPeerContact?) -> Bool {
@@ -62,7 +82,7 @@ public enum AgentConversationDelivery: String, Sendable {
 
     public static func accepted(_ row: AgentConversationRecord) -> Bool {
         if row.phase != "sending", row.sendFailed { return false }
-        if row.exchanges?.last(where: { $0.id == row.operationID })?.reply != nil { return true }
+        if row.exchanges?.last(where: { $0.id == row.operationID })?.replied == true { return true }
         let value = row.sendEvidence
         if let message = row.readInput?["message_id"], case .array(let ids)? = value["accepted_message_ids"], ids.contains(message),
            case .string(let state)? = value["run_status"] ?? value["status"] ?? value["state"],
@@ -75,10 +95,10 @@ public enum AgentConversationDelivery: String, Sendable {
 
 public struct AgentConversationContext: Sendable {
     public var isInternalRead = false
-    public var returnsHistory = true
     public var consumesAnswer = true
     public var dryRun = false
     public var liveTarget: AgentConversationLiveTarget?
+    package var readsSend: String?
     package var helperDoor: HelperContact.Door?
 
     public init() {}
@@ -89,15 +109,15 @@ public struct AgentConversationContext: Sendable {
         return operation
     }
 
-    public var withoutHistory: Self {
-        var operation = self
-        operation.returnsHistory = false
-        return operation
-    }
-
     public var withoutConsuming: Self {
         var operation = self
         operation.consumesAnswer = false
+        return operation
+    }
+
+    package func reading(_ send: String) -> Self {
+        var operation = self
+        operation.readsSend = send
         return operation
     }
 

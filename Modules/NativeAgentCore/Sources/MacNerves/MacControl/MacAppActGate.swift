@@ -21,11 +21,11 @@ public struct MacAppActRefusal: Error, LocalizedError, Sendable {
             fields["integration"] = .string(integration)
             fields["mode"] = .string("write")
             if code == "integration_permission_unavailable" {
-                fields["remedy"] = Repair.why(owner: "security/mac_integration_permissions.json", tap: "Trust > Mac",
+                fields["remedy"] = Repair.why(owner: "security/mac_integration_permissions.json", tap: "Trust > Apps and features",
                     instruction: "Preserve the saved permission bytes and repair the authority before continuing.")
             } else {
                 fields["remedy"] = Repair.why(owner: "security/mac_integration_permissions.json \(integration).write",
-                    tap: "Trust > Mac > Apps and features > \(MacIntegrationID.displayName(for: integration)) > Write",
+                    tap: "Trust > Apps and features > \(MacIntegrationID.displayName(for: integration)) > Write",
                     instruction: "Only the owner can enable this switch.")
             }
         }
@@ -137,10 +137,7 @@ public enum MacAppActGate {
                !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return namedAppRefusal(name, dataRoot: dataRoot, context: context)
             }
-            if operation == "hand", let pid = input["require_front_pid"]?.integerValue.flatMap(Int32.init(exactly:)) {
-                return refusal(pid: pid, dataRoot: dataRoot, context: context)
-            }
-            return refusal(pid: MacKeyFront.app()?.processIdentifier, dataRoot: dataRoot, context: context)
+            return refusal(pid: context.seat?.pid ?? MacKeyFront.app()?.pid, dataRoot: dataRoot, context: context)
         }
         if let id = input["frame_id"]?.stringValue, input["handle"] != nil {
             guard let frame = await MacLookFrameStore.shared.frame(frameId: id, context: context) else {
@@ -180,6 +177,10 @@ public enum MacAppActGate {
                     guard let point = frame.geometry.screenPoint(imageX: x, imageY: y) else {
                         return unavailable("point (\(x), \(y)) lies outside image \(frame.id)", next: "Use pixel coordinates inside that image")
                     }
+                    if let at = MacPointerPosition(x: x, y: y), let bundle = MacImageFrames.app(at: .init(image: frame.id, at: at), turn: turn) {
+                        if let refusal = refusal(bundleID: bundle, dataRoot: dataRoot, context: context) { return refusal }
+                        continue
+                    }
                     screenX = point.x; screenY = point.y
                 } else { screenX = x; screenY = y }
                 if let refusal = context.holding(\.dataRoot, dataRoot, { context in pointRefusal(x: screenX, y: screenY, context: context) }) { return refusal }
@@ -195,7 +196,7 @@ public enum MacAppActGate {
            let y = input["y"]?.numberValue(coercingStrings: false, finiteOnly: true) {
             return context.holding(\.dataRoot, dataRoot) { context in pointRefusal(x: x, y: y, context: context) }
         }
-        return refusal(pid: MacKeyFront.app()?.processIdentifier, dataRoot: dataRoot, context: context)
+        return refusal(pid: context.seat?.pid ?? MacKeyFront.app()?.pid, dataRoot: dataRoot, context: context)
     }
 
     public static func refusal(bundleID: String, looking: Bool = false, throughAppleEvents: Bool = false, dataRoot: URL? = nil,
@@ -203,9 +204,9 @@ public enum MacAppActGate {
         guard !looking else { return nil }
         guard !bundleID.isEmpty else { return unavailable("the bundle_id is empty", next: "Give the bundle_id of the app it drives") }
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first(where: {
-            PersonOnlyWindows.isOwnProcess($0.processIdentifier)
+            PersonOnlyWindows.isOwnProcess($0.pid)
         }) {
-            return refusal(pid: app.processIdentifier, throughAppleEvents: throughAppleEvents, dataRoot: dataRoot, context: context)
+            return refusal(pid: app.pid, throughAppleEvents: throughAppleEvents, dataRoot: dataRoot, context: context)
         }
         if throughAppleEvents, bundleID == "com.apple.systemevents" {
             return unavailable("System Events relays input to another app, so its bundle id does not say which",
@@ -266,7 +267,7 @@ public enum MacAppActGate {
     private static func namedAppRefusal(_ name: String, dataRoot: URL, context: MacOperationContext) -> MacAppActRefusal? {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches = exactMatches(name)
-        if matches.count == 1 { return refusal(pid: matches[0].processIdentifier, dataRoot: dataRoot, context: context) }
+        if matches.count == 1 { return refusal(pid: matches[0].pid, dataRoot: dataRoot, context: context) }
         do {
             if let url = try MacApplications.installedApplicationURL(named: name),
                let bundle = Bundle(url: url)?.bundleIdentifier {
@@ -301,21 +302,17 @@ public enum MacAppActGate {
             return "\(name) has no bundle id, so no app name picks it out for an act."
         }
         let holders = exactMatches(bundle)
-        guard holders.count == 1, holders[0].processIdentifier == pid else {
+        guard holders.count == 1, holders[0].pid == pid else {
             return "\(name) (\(bundle)) shares its name or bundle id with another running process, so no app name picks it out for an act."
         }
         return "\(name) is \(bundle): act on it with app \"\(bundle)\"."
     }
 
-    static func frontRefusal(pid: pid_t? = MacKeyFront.app()?.processIdentifier, context: MacOperationContext) -> MacAppActRefusal? {
-        if let expected = context.requiredFrontPid, pid != expected {
-            return MacAppActRefusal(code: "front_changed",
-                message: "The intended app is no longer in front. This key was not posted.", integration: nil)
-        }
-        return refusal(pid: pid, looking: context.looking, context: context)
+    static func frontRefusal(pid: pid_t? = MacKeyFront.app()?.pid, context: MacOperationContext) -> MacAppActRefusal? {
+        refusal(pid: pid, looking: context.looking, context: context)
     }
     static func pointRefusal(x: Double, y: Double, context: MacOperationContext) -> MacAppActRefusal? {
-        refusal(pid: pointPID(x: x, y: y), looking: context.looking, context: context)
+        refusal(pid: context.seat?.pid ?? pointPID(x: x, y: y), looking: context.looking, context: context)
     }
 
     static func pointPID(x: Double, y: Double) -> pid_t? {

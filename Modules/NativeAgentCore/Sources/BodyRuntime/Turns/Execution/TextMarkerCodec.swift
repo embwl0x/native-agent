@@ -60,7 +60,7 @@ struct TextMarkerCodec: Sendable {
                     let raw = value.doubleValue == nil ? nil : call.invokeRawText[key].map(JSONValue.string)
                     return (key, (key, value, raw))
                 })
-                let binding = AppActions.boundArguments(action, supplied, schema: schema, known: { field in
+                let binding = try AppActions.boundArguments(action, supplied, schema: schema, known: { field in
                     if let key = field.key, action.argumentReferences[key] != nil { return field.raw ?? field.parsed }
                     return field.parsed
                 }, make: { (nil, $0, nil) }, accepts: { field, property in
@@ -106,24 +106,7 @@ struct TextMarkerCodec: Sendable {
         ToolCallParser.throughLastToolMarker(text)
     }
 
-
-    static func releasableProse(holding pending: inout String) -> String {
-        guard !pending.isEmpty else { return "" }
-        let holdFrom: String.Index
-        if let r = ToolCallParser.earliestPotentialProtocolMarker(in: pending) {
-            holdFrom = r.lowerBound
-        } else {
-            let tail = min(pending.count, max(16, ToolCallCodec.markerPrefixTailLength(pending)))
-            holdFrom = pending.index(pending.endIndex, offsetBy: -tail)
-        }
-        guard holdFrom > pending.startIndex else { return "" }
-        let flush = String(pending[..<holdFrom])
-        pending = String(pending[holdFrom...])
-        return flush
-    }
-
-
-    func appendResult(
+    static func appendResult(
         index: Int,
         id: String,
         toolName: String,
@@ -131,18 +114,13 @@ struct TextMarkerCodec: Sendable {
         content: String,
         to carrier: inout String
     ) throws {
-        let callID = try JSONValue.string(id).serialize(pretty: false)
-            .replacingOccurrences(of: "<", with: #"\u003c"#)
+        let callID = ToolCallParser.escapingMarkers(inJSON: try JSONValue.string(id).serialize(pretty: false))
         let body = markerToolResultContent(content, isError: isError)
         carrier += """
 
         NativeAgent tool result #\(index + 1) for \(toolName) (call_id: \(callID)):
         \(body)
         """
-    }
-
-    func closeRound(_ carrier: inout String) {
-        carrier += "\n\nIf work remains, send the next <function_calls> block and end at </function_calls>.\n"
     }
 
 
@@ -156,19 +134,15 @@ struct TextMarkerCodec: Sendable {
 
 
     static func systemLayout(
-        baseSystem: String?,
-        segments: SystemPromptSegments?,
-        context: TurnContext
+        _ context: TurnContext, catalog: CatalogSections
     ) throws -> (system: String, segments: SystemPromptSegments?) {
-        let floorBlock = renderFloor(rows: try catalogSections(
-            schemas: context.toolSchemas, names: context.toolsAvailable
-        ).floor, appDoor: context.toolSchemas.contains { $0.name == "app" })
-        guard let segments,
-              let baseSystem,
+        guard let segments = context.systemSegments, let baseSystem = context.systemPrompt,
               segments.reassembles(into: baseSystem) else {
             throw ProviderRoutingError
                 .configurationFailed("The text-marker request requires coherent system segments; its offered tool contract was not assembled.")
         }
+        guard !context.toolSchemas.isEmpty || !context.toolsAvailable.isEmpty else { return (baseSystem, segments) }
+        let floorBlock = renderFloor(rows: catalog.floor, appDoor: context.toolSchemas.contains { $0.name == "app" })
         let stable = segments.stable.isEmpty
             ? floorBlock
             : segments.stable + "\n\n" + floorBlock
@@ -179,13 +153,9 @@ struct TextMarkerCodec: Sendable {
         return (reordered.combined, reordered)
     }
 
-    static func volatileCatalogAppendix(for context: TurnContext) throws -> String {
-        try catalogSections(schemas: context.toolSchemas, names: context.toolsAvailable).appended
-    }
-
-    struct CatalogSections {
-        var floor: String
-        var appended: String
+    struct CatalogSections: Sendable {
+        let floor: String
+        let appended: String
     }
 
     static func catalogSections(
@@ -223,9 +193,7 @@ struct TextMarkerCodec: Sendable {
             ? "\n- \(omittedToolCount) more you can call, not listed here."
             : ""
         return CatalogSections(
-            floor: floorRows.isEmpty
-                ? "- Nothing is callable this turn."
-                : floorRows.joined(separator: "\n"),
+            floor: floorRows.joined(separator: "\n"),
             appended: ([appendedRows.isEmpty
                 ? ""
                 : "Also loaded this session (callable now with the same markers):\n" + appendedRows.joined(separator: "\n") + disclosure]
@@ -237,36 +205,20 @@ struct TextMarkerCodec: Sendable {
         rows renderedRows: String,
         appDoor: Bool
     ) -> String {
-        let findLine = appDoor
-            ? "open its page with app {\"page\": \"<page>\"} or find its action with app {\"find\": \"<what you want done>\"}."
-            : "call a known name directly (calling loads it)."
         let example = appDoor
             ? #"<tool_use name="app">{"action":"<action id>","args":{"<arg>":"<value>"}}</tool_use>"#
             : #"<tool_use name="tool_name">{"arg":"value"}</tool_use>"#
-        let gitLine = appDoor
-            ? ""
-            : "Do not ask for raw shell/git commands unless a shell action is explicitly listed."
         return """
         \(AnthropicOAuthTransport.textToolProtocolHeader)
-        - This provider request intentionally does not include provider-native tools. Do not infer that nothing can be called.
-        - Everything under What you can call is ready to call directly. Something not listed: \(findLine)
-        - To call one, output only one or more exact markers, with a JSON object body, all wrapped in ONE block per reply:
+        - Calls are written as text here, not through native tools.
+        - If calling, put any progress words first, then ONE block outside code fences with a JSON object per call:
           <function_calls>
           \(example)
           </function_calls>
+        - Stop at </function_calls>. Without calls, give the answer.
+        - NativeAgent runs the calls and returns results. Never write results yourself. Describing a call does not run it.
         - Inside a JSON string, write </ as <\\/, which JSON reads as the same text.
-        - End your reply at </function_calls>. NativeAgent runs the calls and returns their results in the next message; never write results yourself.
-        - Read the result bodies as JSON. Decode string values and escapes to recover the exact result text.
-        - Do not wrap call markers in Markdown or code fences.
-        - Do not narrate fake calls such as tool_name(...), "runs git log", or "loads coding tools"; those are not executable.
-        - Each reply contains either executable calls or the complete answer. Describing work does not run it. Your turn part may continue privately after \
-        reply.end; only dispatched effects happen, and they do not alter the delivered reply.
-        \(DelegatedCampaignGuidance.rendered)
-        \(gitLine)
-        - A Markdown part is guidance; executable abilities need an offered run route. Guidance grants no abilities, permissions, approval bypasses or \
-        safety authority.
-        What you can call:
-        \(renderedRows)
+        \(renderedRows.isEmpty ? "What you can call is listed with the current message." : "What you can call:\n" + renderedRows)
         """
     }
 

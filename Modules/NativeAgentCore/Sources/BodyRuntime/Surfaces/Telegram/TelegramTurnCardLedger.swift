@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
@@ -36,60 +35,25 @@ enum TelegramTurnCardLedgerError: Error, Sendable, Equatable {
 }
 
 actor TelegramTurnCardLedger {
-    private static let owners = Mutex<[String: TelegramTurnCardLedger]>([:])
-
-    static func shared(fileURL: URL) -> TelegramTurnCardLedger {
-        let path = fileURL.standardizedFileURL.resolvingSymlinksInPath()
-        return owners.withLock { owners in
-            if let owner = owners[path.path] { return owner }
-            let owner = TelegramTurnCardLedger(fileURL: path)
-            owners[path.path] = owner
-            return owner
-        }
+    private struct Envelope: Sendable, Codable, Equatable {
+        var schemaVersion = 1
+        var cards: [TelegramPersistedTurnCard] = []
     }
 
-    private struct Envelope: Sendable, Codable {
-        let schemaVersion: Int
-        let cards: [TelegramPersistedTurnCard]
-    }
-
-    private let fileURL: URL
-
-    private func load() throws -> [TelegramPersistedTurnCard] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
-        let data = try Data(contentsOf: fileURL)
-        let envelope = try JSONDecoder().decode(Envelope.self, from: data)
-        guard envelope.schemaVersion == 1 else {
-            throw TelegramBotError.underlying("unsupported Telegram work-card ledger schema")
-        }
-        return envelope.cards
-    }
-
-    private func save(_ records: [TelegramPersistedTurnCard]) async throws {
-        let envelope = Envelope(schemaVersion: 1, cards: records)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(envelope)
-        try await DurableFiles.writeDataAtomicDurableAsync(data, to: fileURL)
-    }
-
+    private let saved: Kept<Envelope>
     private let maximumRecords: Int
-    private var loadedRecords: [TelegramPersistedTurnCard]?
-    private var storageOwned = false
-    private var storageWaiters: [ScopedWaiter] = []
 
     init(fileURL: URL, maximumRecords: Int = 64) {
-        self.fileURL = fileURL
+        saved = .at(fileURL, empty: Envelope(), form: .json([.prettyPrinted, .sortedKeys]) {
+            guard $0.schemaVersion == 1 else { throw TelegramBotError.underlying("unsupported Telegram work-card ledger schema") }
+        })
         self.maximumRecords = max(1, maximumRecords)
     }
 
-    func upsert(_ record: TelegramPersistedTurnCard) async throws {
-        await acquireStorage()
-        defer { releaseStorage() }
+    func upsert(_ record: TelegramPersistedTurnCard) throws {
         if !record.phase.isTerminal {
             try Task.checkCancellation()
         }
-        var records = try currentRecords()
         let safeRecord = TelegramPersistedTurnCard(
             turnId: record.turnId,
             chatId: record.chatId,
@@ -102,66 +66,31 @@ actor TelegramTurnCardLedger {
                 )
             }
         )
-        let replacesExisting = records.contains { $0.turnId == safeRecord.turnId }
-        if let prior = records.first(where: { $0.turnId == safeRecord.turnId }),
-           prior.chatId == safeRecord.chatId, prior.messageId == safeRecord.messageId,
-           prior.phase == safeRecord.phase, prior.terminalText == safeRecord.terminalText { return }
-        if !replacesExisting, records.count >= maximumRecords {
-            throw TelegramTurnCardLedgerError.capacityExceeded(maximumRecords)
-        }
-        records.removeAll { $0.turnId == safeRecord.turnId }
-        records.append(safeRecord)
-        records.sort {
-            if $0.updatedAt == $1.updatedAt {
-                return $0.turnId.uuidString < $1.turnId.uuidString
+        try saved.edit { ledger in
+            let prior = ledger.cards.first { $0.turnId == safeRecord.turnId }
+            if let prior, prior.chatId == safeRecord.chatId, prior.messageId == safeRecord.messageId,
+               prior.phase == safeRecord.phase, prior.terminalText == safeRecord.terminalText { return }
+            if prior == nil, ledger.cards.count >= maximumRecords {
+                throw TelegramTurnCardLedgerError.capacityExceeded(maximumRecords)
             }
-            return $0.updatedAt < $1.updatedAt
+            ledger.cards.removeAll { $0.turnId == safeRecord.turnId }
+            ledger.cards.append(safeRecord)
+            ledger.cards.sort {
+                if $0.updatedAt == $1.updatedAt {
+                    return $0.turnId.uuidString < $1.turnId.uuidString
+                }
+                return $0.updatedAt < $1.updatedAt
+            }
         }
-        try await save(records)
-        loadedRecords = records
     }
 
-    func remove(turnId: UUID) async throws {
-        await acquireStorage()
-        defer { releaseStorage() }
+    func remove(turnId: UUID) throws {
         try Task.checkCancellation()
-        var records = try currentRecords()
-        let priorCount = records.count
-        records.removeAll { $0.turnId == turnId }
-        guard records.count != priorCount else { return }
-        try await save(records)
-        loadedRecords = records
+        try saved.edit { $0.cards.removeAll { $0.turnId == turnId } }
     }
 
-    func records() async throws -> [TelegramPersistedTurnCard] {
-        await acquireStorage()
-        defer { releaseStorage() }
+    func records() throws -> [TelegramPersistedTurnCard] {
         try Task.checkCancellation()
-        return try currentRecords()
-    }
-
-    private func acquireStorage() async {
-        if !storageOwned {
-            storageOwned = true
-            return
-        }
-        let done = ScopedWaiter()
-        storageWaiters.append(done)
-        await Task { await done.park() }.value
-    }
-
-    private func releaseStorage() {
-        if storageWaiters.isEmpty {
-            storageOwned = false
-        } else {
-            storageWaiters.removeFirst().resume()
-        }
-    }
-
-    private func currentRecords() throws -> [TelegramPersistedTurnCard] {
-        if let loadedRecords { return loadedRecords }
-        let records = try load()
-        loadedRecords = records
-        return records
+        return try saved.read().cards
     }
 }

@@ -5,9 +5,14 @@ import os
 // Blueprint: | `LazyContextBox.swift` | A turn shares one prompt preparation between its part's reaches and its first model request |
 
 public final class LazyContextBox: Sendable {
-    struct Prepared: Sendable {
+    final class Prepared: Sendable {
         let context: TurnContext
-        var projection: (request: CognitiveCapsuleRequest, projection: CognitionAtTurn)?
+        let projection: (request: CognitiveCapsuleRequest, projection: CognitionAtTurn)?
+
+        init(context: TurnContext, projection: (request: CognitiveCapsuleRequest, projection: CognitionAtTurn)? = nil) {
+            self.context = context
+            self.projection = projection
+        }
     }
 
     private enum State: Sendable {

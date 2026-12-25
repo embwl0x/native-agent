@@ -17,12 +17,16 @@ struct FaceChartMultiples: View {
     static let most = 4
 
     let chart: PartFace.Chart
+    let names: FaceChartNames
     let colours: [Color]
     @Binding var pointedX: Double?
     @Binding var pointedLabel: String?
+    @Binding var near: FaceChartSpot?
+    @Environment(FaceAttention.self) private var attention: FaceAttention?
     @Environment(\.faceStyle) private var style
     @Environment(\.faceSecondaryInk) private var quietInk
     @Environment(\.colorSchemeContrast) private var contrast
+    @State private var plots = (0..<PartFace.Chart.seriesLimit).map { _ in FaceChartPlot() }
     @State private var width: CGFloat = 0
     @State private var scaleWidth: CGFloat = 0
 
@@ -106,7 +110,12 @@ struct FaceChartMultiples: View {
             }
             small(series, index: index, span: span)
                 .frame(height: Self.height)
+                .modifier(FaceChartSense(link: chart.link, near: $near) {
+                    plots[index].spot(under: $0, of: chart, names, chart.mark == "point" ? .points : .lines, series: index)
+                })
         }
+        .opacity(FaceChartShade(names, pointed: attention?.name, each: false, raised: contrast == .increased).clear(series.name, nil))
+        .contentShape(Rectangle())
     }
 
     private func scale(_ span: ClosedRange<Double>) -> some View {
@@ -159,7 +168,7 @@ struct FaceChartMultiples: View {
             .chartXScale(domain: across)
             .chartXSelection(value: $pointedX)
             .chartBackground { proxy in bands(marks, colour: colour, proxy: proxy) }
-            .chartOverlay { proxy in notes(proxy, x: { $0.numeric }) }
+            .chartOverlay { proxy in notes(proxy, index: index, x: { $0.numeric }) }
             .modifier(Scaled(span: span, ink: ink, grid: chart.grid != false))
         } else {
             let marks = series.points.enumerated().compactMap { place, point in
@@ -173,14 +182,14 @@ struct FaceChartMultiples: View {
             .chartXScale(domain: labels)
             .chartXSelection(value: $pointedLabel)
             .chartBackground { proxy in bands(marks, colour: colour, proxy: proxy) }
-            .chartOverlay { proxy in notes(proxy, x: { Optional($0.words) }) }
+            .chartOverlay { proxy in notes(proxy, index: index, x: { Optional($0.words) }) }
             .modifier(Scaled(span: span, ink: ink, grid: chart.grid != false))
         }
     }
 
     private func bands<X: Plottable>(_ marks: [Mark<X>], colour: Color, proxy: ChartProxy) -> some View {
         GeometryReader { geometry in
-            if FaceChartView.banding(chart), let frame = proxy.plotFrame {
+            if FaceChartView.banding(chart), marks.contains(where: { $0.low != nil && $0.high != nil }), let frame = proxy.plotFrame {
                 let plot = geometry[frame]
                 FaceChartBands(runs: FaceChartBands.runs(marks.map { (series: 0, x: $0.x, low: $0.low, high: $0.high) }, colours: [colour], fallback: colour,
                                                          proxy: proxy, origin: plot.origin), plot: plot)
@@ -188,11 +197,12 @@ struct FaceChartMultiples: View {
         }
     }
 
-    private func notes<X: Plottable>(_ proxy: ChartProxy, x pick: @escaping (PartFace.Chart.X) -> X?) -> some View {
+    private func notes<X: Plottable>(_ proxy: ChartProxy, index: Int, x pick: @escaping (PartFace.Chart.X) -> X?) -> some View {
         GeometryReader { geometry in
             if let frame = proxy.plotFrame {
                 let plot = geometry[frame]
-                FaceChartNotes(notes: FaceChartNotes.notes(references, x: pick, proxy: proxy, origin: plot.origin, ink: ink, labelledOnly: true),
+                let _ = plots[index].keep(proxy, plot)
+                FaceChartNotes(proxy: proxy, notes: FaceChartNotes.notes(references, x: pick, proxy: proxy, origin: plot.origin, ink: ink, labelledOnly: true),
                                plot: plot, yielding: false)
             }
         }

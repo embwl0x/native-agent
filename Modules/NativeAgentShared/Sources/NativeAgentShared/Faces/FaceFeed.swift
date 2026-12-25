@@ -1,10 +1,9 @@
 import Foundation
 import Observation
 import Synchronization
-// Blueprint: | `FaceFeed.swift` | Publish finished slots together, report slots removed or omitted by a full replacement to `removed`, replay to connection sinks and honor remote applied-frame barriers |
+// Blueprint: | `FaceFeed.swift` | `FeedValue`, what a feed carries, and `FaceValue`, one that may cross to the other process; publish finished slots together, tell a turn only to who shows its conversation (`show`, `leave`), report slots removed or omitted by a full replacement to `removed`, let go of a slot when the last view it belongs to releases it or nothing ever read it, stand on values a window kept until the body posts its own settled one, keep what the body last said when it has gone, less what was live (`disconnect`), replay to connection sinks and honor remote applied-frame barriers |
 
 public enum FaceKey: Hashable, Sendable, Codable {
-    case transcript(session: String)
     case sessions
     case session(String)
     case sessionNavigation
@@ -21,7 +20,7 @@ public enum FaceKey: Hashable, Sendable, Codable {
     case conversation(session: String)
     case agentScreen(room: String, scope: String?)
     case palette(UUID)
-    case deskPalette(UUID)
+    case palettePassages(UUID)
     case deskDiagnostics
     case workDetail(kind: String, id: String)
     case contacts
@@ -40,15 +39,34 @@ public enum FaceKey: Hashable, Sendable, Codable {
     case contextReceipt(session: String)
     case macControl
     case voice(UUID)
+    case unsentSpeech
+    case microphone
+
+    fileprivate var isLive: Bool {
+        switch self {
+        case .turns, .voice, .microphone, .macControl: true
+        default: turnSession != nil
+        }
+    }
+
+    fileprivate var turnSession: String? {
+        switch self {
+        case .turn(let session): session
+        case .page(let page): PageFaceKey.turnStepsSession(page)
+        default: nil
+        }
+    }
 }
 
-public protocol FaceValue: Sendable, Equatable, Codable {}
+public protocol FeedValue: Sendable, Equatable {}
+
+public protocol FaceValue: FeedValue, Codable {}
 
 public struct AnyFaceValue: Sendable {
-    public let base: any FaceValue
-    private let equals: @Sendable (any FaceValue) -> Bool
+    public let base: any FeedValue
+    private let equals: @Sendable (any FeedValue) -> Bool
 
-    public init<Value: FaceValue>(_ value: Value) {
+    public init<Value: FeedValue>(_ value: Value) {
         base = value
         equals = { other in (other as? Value) == value }
     }
@@ -71,6 +89,7 @@ public actor FaceFeedSource {
     private var pending = FaceBatch()
     private var retained = FaceBatch()
     private var reads: [FaceKey: LatestRead] = [:]
+    private var turnViewers: [UUID: String] = [:]
     private var sinks: [UUID: FaceFeedSinkState] = [:]
     private var remoteBarriers: [UUID: FaceRemoteBarrier] = [:]
     private let signal: AsyncStream<Void>.Continuation
@@ -80,7 +99,7 @@ public actor FaceFeedSource {
         (arrivals, signal) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
     }
 
-    public func post<Value: FaceValue>(_ value: Value, at key: FaceKey) {
+    public func post<Value: FeedValue>(_ value: Value, at key: FaceKey) {
         reads[key]?.write {}
         publish(value, at: key)
     }
@@ -94,7 +113,7 @@ public actor FaceFeedSource {
         }
     }
 
-    public func read<Value: Sendable, Projection: FaceValue>(
+    public func read<Value: Sendable, Projection: FeedValue>(
         at key: FaceKey, _ load: @Sendable () async throws -> (Value, Projection)
     ) async rethrows -> Value {
         let latest = reads[key] ?? LatestRead()
@@ -103,16 +122,39 @@ public actor FaceFeedSource {
         return value
     }
 
-    private func publish<Value: FaceValue>(_ value: Value, at key: FaceKey) {
+    private func publish<Value: FeedValue>(_ value: Value, at key: FaceKey) {
         publish { stage(AnyFaceValue(value), at: key, into: &$0) }
     }
 
     private func stage(_ value: AnyFaceValue, at key: FaceKey, into change: inout FaceBatch) {
         if let previous = retained.values[key], previous.same(as: value) { return }
+        retained.values[key] = value
+        if isTold(key) { tell(value, at: key, into: &change) }
+    }
+
+    private func tell(_ value: AnyFaceValue, at key: FaceKey, into change: inout FaceBatch) {
         pending.values[key] = value
         pending.removals.remove(key)
-        retained.values[key] = value
         change.values[key] = value
+    }
+
+    private func isTold(_ key: FaceKey) -> Bool {
+        guard let session = key.turnSession else { return true }
+        return turnViewers.values.contains(session)
+    }
+
+    public func show(turnOf session: String, to viewer: UUID) {
+        let shown = turnViewers.values.contains(session)
+        turnViewers[viewer] = session
+        guard !shown else { return }
+        publish { change in
+            for (key, value) in retained.values where key.turnSession == session { tell(value, at: key, into: &change) }
+        }
+    }
+
+    public func leave(_ viewer: UUID) {
+        guard let session = turnViewers.removeValue(forKey: viewer), !turnViewers.values.contains(session) else { return }
+        withdraw(retained.values.keys.filter { $0.turnSession == session })
     }
 
     private func publish(_ prepare: (inout FaceBatch) -> Void) {
@@ -131,12 +173,17 @@ public actor FaceFeedSource {
 
     public func remove(_ key: FaceKey) {
         reads.removeValue(forKey: key)?.write {}
-        guard retained.values.removeValue(forKey: key) != nil else { return }
+        guard retained.values.removeValue(forKey: key) != nil, isTold(key) else { return }
+        withdraw([key])
+    }
+
+    private func withdraw(_ keys: [FaceKey]) {
+        guard !keys.isEmpty else { return }
         let wasEmpty = pending.isEmpty
-        pending.values.removeValue(forKey: key)
-        pending.removals.insert(key)
+        for key in keys { pending.values.removeValue(forKey: key) }
+        pending.removals.formUnion(keys)
         var change = FaceBatch()
-        change.removals.insert(key)
+        change.removals.formUnion(keys)
         forward(change)
         if wasEmpty { signal.yield() }
     }
@@ -149,6 +196,7 @@ public actor FaceFeedSource {
         }
         sinks[id] = FaceFeedSinkState(continuation: continuation)
         var base = retained
+        base.values = base.values.filter { isTold($0.key) }
         base.replacesAll = true
         deliver(base, to: id)
         return FaceFeedSink(epoch: id, frames: batches)
@@ -181,23 +229,21 @@ public actor FaceFeedSource {
     }
 
     public func applied(epoch: UUID, sequence: UInt64, barriers ids: [UUID]) throws {
-        guard var sink = sinks[epoch] else {
+        guard let sink = sinks[epoch] else {
             throw WireFailure(code: "frame_receipt_epoch", message: "The applied frame's connection is not attached.",
                               cause: "Epoch \(epoch); sequence \(sequence)", effects: .none)
         }
-        guard sequence > sink.appliedSequence, sequence < sink.sequence else {
-            throw WireFailure(code: "frame_receipt_sequence", message: "The applied frame is not a new delivered sequence.",
-                cause: "Epoch \(epoch); received \(sequence), applied \(sink.appliedSequence), next \(sink.sequence)", effects: .none)
+        guard sequence < sink.sequence else {
+            throw WireFailure(code: "frame_receipt_sequence", message: "The applied frame is not a delivered sequence.",
+                cause: "Epoch \(epoch); received \(sequence), next \(sink.sequence)", effects: .none)
         }
-        guard Set(ids).count == ids.count, ids.allSatisfy({ id in
+        guard !ids.isEmpty, Set(ids).count == ids.count, ids.allSatisfy({ id in
             guard let barrier = remoteBarriers[id] else { return false }
             return barrier.epoch == epoch && barrier.sequence <= sequence
         }) else {
-            throw WireFailure(code: "frame_receipt_barriers", message: "The applied frame contains duplicate or unheld barriers.",
+            throw WireFailure(code: "frame_receipt_barriers", message: "The applied frame names no barrier, or a duplicate or unheld one.",
                 cause: "Epoch \(epoch); sequence \(sequence); barriers " + ids.map(\.uuidString).joined(separator: ","), effects: .none)
         }
-        sink.appliedSequence = sequence
-        sinks[epoch] = sink
         for id in ids { remoteBarriers.removeValue(forKey: id)?.continuation?.resume() }
     }
 
@@ -233,16 +279,20 @@ public actor FaceFeedSource {
 public final class FaceSlot {
     public private(set) var value: AnyFaceValue?
     @ObservationIgnored private var current: AnyFaceValue?
+    @ObservationIgnored fileprivate var isRead = false
     private let selections = NSMapTable<NSString, AnyObject>.weakToWeakObjects()
 
     fileprivate init() {}
 
-    @discardableResult fileprivate func apply(_ next: AnyFaceValue) -> Bool {
-        if let value, value.same(as: next) { return false }
+    fileprivate func apply(_ next: AnyFaceValue) {
+        if let value, value.same(as: next) { return }
+        settle(next)
+    }
+
+    fileprivate func settle(_ next: AnyFaceValue) {
         current = next
         value = next
         refreshSelections(next)
-        return true
     }
 
     fileprivate func clear() {
@@ -263,12 +313,12 @@ public final class FaceSlot {
         return selection
     }
 
-    public func select<Value: FaceValue, Part: Equatable>(_ name: String, as type: Value.Type,
+    public func select<Value: FeedValue, Part: Equatable>(_ name: String, as type: Value.Type,
                                                           _ part: @escaping (Value?) -> Part) -> Part {
         self[selection(name, as: type, part)].part
     }
 
-    public func selection<Value: FaceValue, Part: Equatable>(_ name: String, as type: Value.Type,
+    public func selection<Value: FeedValue, Part: Equatable>(_ name: String, as type: Value.Type,
                                                              _ part: @escaping (Value?) -> Part) -> FaceSelection<Value, Part> {
         let key = name as NSString
         if let selection = selections.object(forKey: key) as? FaceSelection<Value, Part> { return selection }
@@ -277,7 +327,7 @@ public final class FaceSlot {
         return selection
     }
 
-    public func value<Value: FaceValue>(as type: Value.Type) -> Value? { value?.base as? Value }
+    public func value<Value: FeedValue>(as type: Value.Type) -> Value? { value?.base as? Value }
 }
 
 @MainActor
@@ -286,7 +336,7 @@ private protocol FaceSelectionBox: AnyObject {
 }
 
 @MainActor @Observable
-public final class FaceSelection<Value: FaceValue, Part: Equatable>: NSObject, FaceSelectionBox {
+public final class FaceSelection<Value: FeedValue, Part: Equatable>: NSObject, FaceSelectionBox {
     fileprivate let name: NSString
     public private(set) var part: Part
     @ObservationIgnored private let project: (Value?) -> Part
@@ -306,6 +356,9 @@ public final class FaceSelection<Value: FaceValue, Part: Equatable>: NSObject, F
 @MainActor
 public final class FaceFeed {
     private var slots: [FaceKey: FaceSlot] = [:]
+    private var holders: [FaceKey: Int] = [:]
+    private var standing: Set<FaceKey> = []
+    private var unsettled: [FaceKey: AnyFaceValue] = [:]
     private var remoteEpoch: UUID?
     private var remoteSequence: UInt64 = 0
     public var removed: ((FaceKey) -> Void)?
@@ -324,6 +377,56 @@ public final class FaceFeed {
     }
 
     public func slot(_ key: FaceKey) -> FaceSlot {
+        let slot = posted(key)
+        slot.isRead = true
+        return slot
+    }
+
+    public func hold(_ key: FaceKey) { holders[key, default: 0] += 1 }
+
+    public func release(_ key: FaceKey) {
+        guard let count = holders[key] else { return }
+        holders[key] = count > 1 ? count - 1 : nil
+        if count == 1 {
+            slots[key] = nil
+            letGo(key)
+        }
+    }
+
+    public func stand(_ values: [FaceKey: AnyFaceValue]) {
+        for (key, value) in values where slots[key]?.value == nil {
+            standing.insert(key)
+            posted(key).apply(value)
+        }
+    }
+
+    public func stands(_ key: FaceKey) -> Bool { standing.contains(key) }
+
+    private func letGo(_ key: FaceKey) {
+        standing.remove(key)
+        unsettled[key] = nil
+    }
+
+    private func settles(_ value: any FeedValue) -> Bool {
+        switch value {
+        case let settings as SettingsFace: settings.hasReadPreferences
+        case let navigation as SessionNavigationFace: navigation.hasLoadedIndex
+        case let list as SessionListFace: !list.allIDs.isEmpty || !standing.contains(.sessionNavigation)
+        case let conversation as ConversationFace: if case .waiting = conversation.state { false } else { true }
+        default: true
+        }
+    }
+
+    private func take(_ value: AnyFaceValue, at key: FaceKey) {
+        if standing.contains(key) {
+            guard settles(value.base) else { return unsettled[key] = value }
+            letGo(key)
+            posted(key).settle(value)
+        } else { posted(key).apply(value) }
+        if key == .sessionNavigation, let list = unsettled[.sessions] { take(list, at: .sessions) }
+    }
+
+    private func posted(_ key: FaceKey) -> FaceSlot {
         if let slot = slots[key] { return slot }
         let slot = FaceSlot()
         slots[key] = slot
@@ -334,11 +437,12 @@ public final class FaceFeed {
         var gone = batch.removals
         if batch.replacesAll { gone.formUnion(slots.keys) }
         gone.subtract(batch.values.keys)
-        if batch.replacesAll { for slot in slots.values { slot.clear() } }
+        for key in batch.removals { letGo(key) }
+        gone.subtract(standing)
+        if batch.replacesAll { for (key, slot) in slots where !standing.contains(key) { slot.clear() } }
         for key in batch.removals { slots[key]?.clear() }
-        for (key, value) in batch.values {
-            slot(key).apply(value)
-        }
+        for (key, value) in batch.values { take(value, at: key) }
+        for key in gone where slots[key]?.isRead == false { slots[key] = nil }
         if let removed { gone.forEach(removed) }
     }
 
@@ -355,13 +459,12 @@ public final class FaceFeed {
                 apply(batch)
             } else if let value = batch.values[.counts] {
                 guard let counts = value.base as? CountsFace else { throw FaceWireError.invalidFeedOrder }
-                if let previous = pending, previous.approvals != counts.approvals
-                    || previous.statuses.toastQueues != counts.statuses.toastQueues
-                    || previous.inbox.asking != counts.inbox.asking || previous.inbox.rows != counts.inbox.rows {
+                if let previous = pending, previous.waiting != counts.waiting
+                    || previous.statuses.toastQueues != counts.statuses.toastQueues {
                     flushCounts()
                 }
                 pending = counts
-                for (key, other) in batch.values where key != .counts { slot(key).apply(other) }
+                for (key, other) in batch.values where key != .counts { take(other, at: key) }
             } else {
                 apply(batch)
             }
@@ -379,9 +482,25 @@ public final class FaceFeed {
     }
 
     public func disconnect() {
-        for slot in slots.values { slot.clear() }
+        for (key, slot) in slots {
+            if key.isLive { slot.clear() } else if let still = slot.value.flatMap(Self.atRest) { slot.apply(still) }
+        }
+        standing.removeAll()
+        unsettled.removeAll()
         remoteEpoch = nil
         remoteSequence = 0
+    }
+
+    private static func atRest(_ value: AnyFaceValue) -> AnyFaceValue? {
+        switch value.base {
+        case var list as SessionListFace:
+            list.working = []
+            return AnyFaceValue(list)
+        case let row as SessionRowFace where row.isRunning:
+            return AnyFaceValue(SessionRowFace(title: row.title, preview: row.preview, surface: row.surface, date: row.date, isUnread: row.isUnread,
+                                               isPinned: row.isPinned, isRunning: false, isPresent: row.isPresent, issue: row.issue))
+        default: return nil
+        }
     }
 }
 
@@ -418,11 +537,13 @@ fileprivate final class PendingFaceFrame: Sendable {
         }
     }
 
-    private static func supersedes(_ previous: any FaceValue, with next: any FaceValue) -> Bool {
+    private static func supersedes(_ previous: any FeedValue, with next: any FeedValue) -> Bool {
         if let prior = previous as? TurnFace, let next = next as? TurnFace { return next.supersedesPreview(of: prior) }
+        if previous is ConversationFace, next is ConversationFace { return true }
         guard var partial = previous as? VoiceFace, let next = next as? VoiceFace,
               partial.phase == .listening, partial.state == .ready else { return false }
         partial.text = next.text
+        partial.segments = next.segments
         return partial == next
     }
 }
@@ -431,7 +552,6 @@ private struct FaceFeedSinkState {
     let continuation: AsyncThrowingStream<PendingFaceFrame, Error>.Continuation
     var tail: PendingFaceFrame?
     var sequence: UInt64 = 1
-    var appliedSequence: UInt64 = 0
 }
 
 private struct FaceRemoteBarrier {

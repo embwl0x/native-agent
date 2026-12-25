@@ -222,11 +222,10 @@ public actor BotRunner {
     }
 
     private static func observation(_ last: ShelfEntry) -> String {
-        let iso = ISO8601DateFormatter()
         let seen = last.actualReply.count > 4_000 ? String(last.actualReply.prefix(4_000)) + "\n[cut at 4,000 characters]" : last.actualReply
         return """
-            Your last good observation, run \(last.id.uuidString), covering \(iso.string(from: last.coverageStart)) to \
-            \(iso.string(from: last.coverageEnd)):
+            Your last good observation, run \(last.id.uuidString), covering \(NativeTimestampFormat.plainZulu(last.coverageStart)) to \
+            \(NativeTimestampFormat.plainZulu(last.coverageEnd)):
             \(seen)
             """
     }
@@ -279,6 +278,8 @@ public actor BotRunner {
         let steering = PeerDataTaint(dataRoot: turn.dataRoot, restoring: inherited + sources)
         steering.keep(line: message)
         turn.peerSteering = steering
+        turn.afterTurnOrigin = nil
+        turn.messageAttribution = MessageAttribution(.body, relay: .init(surface: "bot"))
         turn.origin?.elevatedPeerSources = nil
         return turn
     }
@@ -405,6 +406,16 @@ public actor BotRunner {
         if asked { entry.asked = true }
         if observes { entry.scheduled = true }
         if reports, outcome.status == .completed { entry.coverageComplete = health == .ok }
+        if outcome.status == .completed, !asked {
+            do {
+                let earlier = try shelf.coverageGap(bot: bot.id, assignment: bot.briefVersion)
+                entry.placeCoverage(after: earlier.gap, unread: earlier.unread, reason: outcome.coverageGap)
+            } catch {
+                entry.placeCoverage(after: nil, unread: true, reason: outcome.coverageGap)
+                nativeLog("Helper %@'s earlier checks could not be read, so how long its coverage has been incomplete is not known: %@",
+                    bot.id.uuidString, error.localizedDescription)
+            }
+        }
         if (observes || briefs || turn.botEventProvenance != nil), let rule = bot.briefAgentWhen {
             entry.agentBrief = .init(name: bot.name, access: turn.fileAccessCeiling)
             entry.conditionMet = health == .ok ? (rule == "always" ? true : outcome.conditionMet) : nil

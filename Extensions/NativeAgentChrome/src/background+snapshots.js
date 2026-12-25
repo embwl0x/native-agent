@@ -1,9 +1,9 @@
 import { MAX_SNAPSHOT_RESULT_BYTES, frameAddressFragment, boundSnapshotForTransport } from "./page-evidence.js";
 import { tabNotOwnedError } from "./browser-workspace.js";
-import { readPicturePreviewGeometry } from "./screen-preview.js";
+import { coveredPicture } from "./screen-preview.js";
 import { DEFAULT_SNAPSHOT_NODES, DEFAULT_SNAPSHOT_TEXT_CHARS } from "./protocol.js";
 import { ProtocolError } from "./protocol-error.js";
-import { MAX_SNAPSHOT_FRAMES, LOOK_MAX_PIXELS, LOOK_MAX_JPEG_BYTES, PAGE_VIEW_STORAGE_KEY, snapshotRoutes, activeSnapshotReads, pageDocumentGenerations, pageSnapshotViews, readyPageFrames, workspace, requireActiveRequest, sendEvent } from "./background.js";
+import { MAX_SNAPSHOT_FRAMES, LOOK_MAX_PIXELS, LOOK_MAX_JPEG_BYTES, PAGE_VIEW_STORAGE_KEY, snapshotRoutes, activeSnapshotReads, pageDocumentGenerations, pageSnapshotViews, readyPageFrames, pageLoads, workspace, requireActiveRequest, sendEvent } from "./background.js";
 import { readIdentityMatches, waitForTabArrival } from "./background+navigation.js";
 import { retainCleanup, withDebuggerSession } from "./background+debugger.js";
 import { reportPageObservationFailure, sendPageMessage } from "./background+page-reader.js";
@@ -19,86 +19,97 @@ function internalPageRead(tab) {
 }
 
 export async function readStructuredSnapshot(payload, actionId) {
+  const start = performance.now();
   payload = { ...payload, scope: payload.scope ?? pageSnapshotViews.get(payload.tabId)?.scope ?? "page" };
-  let ownedTab = await workspace.requireForPageAction(payload);
+  const ownedTab = await workspace.requireForPageAction(payload);
   requireActiveRequest(actionId);
-  await waitForTabArrival(ownedTab.tabId, () => workspace.requireForPageAction(payload), actionId);
-  ownedTab = await workspace.requireForPageAction(payload);
-  if (payload.expectedURL && !readIdentityMatches({ expectedURL: payload.expectedURL }, ownedTab)) {
-    throw new ProtocolError("page_agent_loading", "The navigation has not reached its current readable document yet.");
+  if (payload.expectedURL && payload.expectedURL !== ownedTab.url) {
+    throw new ProtocolError("page_changed", "The address changed before I could read the document.");
   }
+  const timings = { arrivalMs: Math.round(performance.now() - start) };
   const internal = internalPageRead(ownedTab);
   if (internal) return internal;
   if (!/^https?:/.test(ownedTab.url ?? "")) {
-    const picture = await lookAtTab(payload, actionId, { pictureReason: "This Chrome page has no DOM reader; reading the picture Chrome renders." });
-    return picture;
+    return lookAtTab(payload, actionId, { expectedDocumentId: payload.expectedDocumentId, pictureReason: "This Chrome page has no DOM reader; reading the picture Chrome renders." });
   }
-  const { document: evidence, documentId } = await readTopDocumentEvidence(ownedTab.tabId, actionId, payload.scope, payload);
-  const kind = evidence.kind;
+  const top = await admitTopDocument(ownedTab.tabId, actionId, payload);
+  timings.readerMs = Math.round(performance.now() - start);
   await workspace.requireForPageAction(payload);
   requireActiveRequest(actionId);
-  if (kind === "pdf" || kind === "image") {
-    const picture = await lookAtTab(payload, actionId, {
-      documentKind: kind, expectedDocumentId: documentId,
+  const snapshot = top.kind ? { document: top } : await readDOMSnapshot({ ...payload, expectedDocumentId: top.documentId }, actionId);
+  if (snapshot.document && !snapshot.snapshotId) {
+    const { kind } = snapshot.document;
+    return lookAtTab(payload, actionId, {
+      documentKind: kind, expectedDocumentId: snapshot.documentId ?? top.documentId,
       pictureReason: "Reading Chrome's displayed " + kind + " document as a picture." });
-    return picture;
   }
-  return readDOMSnapshot(payload, actionId);
+  timings.readMs = Math.round(performance.now() - start);
+  return { ...snapshot, timings };
 }
 
-// Reader selection uses the current document evidence.
-// A missing DOM reader is not evidence of an idle page; a positively identified
-// PDF/image still selects its picture reader without needing a content agent.
-export async function readTopDocumentEvidence(tabId, actionId, scope = "page", expected = {}) {
+async function admitTopDocument(tabId, actionId, expected, waitForReader = true) {
   const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
   if (!frame?.documentId) throw new ProtocolError("page_agent_loading", "Chrome has not identified the current document yet.");
   if (!readIdentityMatches(expected, frame)) {
-    throw new ProtocolError("page_agent_loading", "The navigation's document identity and site have not reached the reader yet.");
+    throw new ProtocolError("page_changed", "The document changed before I could read it.");
   }
-  const ready = readyPageFrames.get(tabId)?.get(0);
-  let document;
-  try {
-    if (ready?.documentId !== frame.documentId) {
-      // Chromium's webNavigation filters chrome-extension:// viewer URLs
-      // (FrameNavigationState::IsValidUrl). Read the exact top document's
-      // contentType instead: Blink's Document::contentType reads its loader MIME
-      // even when MimeHandlerView renders a PDF inside an HTML wrapper.
-      const contentType = await readDocumentContentType(tabId, frame.documentId);
-      if (contentType === "application/pdf") document = { kind: "pdf", status: "unread" };
-      else if (contentType.startsWith("image/")) document = { kind: "image" };
-      else await waitForTabArrival(tabId, () => workspace.requireTab(tabId), actionId, undefined, frame.documentId);
+  const admitted = { documentId: frame.documentId, url: frame.url };
+  if (readyPageFrames.get(tabId)?.get(0)?.documentId === frame.documentId) return admitted;
+  return whileDocumentStands(tabId, frame.documentId, async () => {
+    // Chromium's webNavigation filters chrome-extension:// viewer URLs
+    // (FrameNavigationState::IsValidUrl). Read the exact top document's
+    // contentType instead: Blink's Document::contentType reads its loader MIME
+    // even when MimeHandlerView renders a PDF inside an HTML wrapper.
+    const contentType = await readDocumentContentType(tabId, frame.documentId);
+    if (contentType === "application/pdf") return { ...admitted, kind: "pdf" };
+    if (contentType.startsWith("image/")) return { ...admitted, kind: "image" };
+    if (!waitForReader) {
+      const blocked = pageLoads.blocker(tabId, frame.documentId);
+      if (blocked) throw new ProtocolError("page_reader_blocked", blocked);
+      throw new ProtocolError("page_agent_loading", "The document reader has not arrived.");
     }
-    if (!document) {
-      document = await sendPageMessage(tabId,
-        { type: "nativeagent.page.document", actionId, scope }, { documentId: frame.documentId });
-      if (!["dom", "image", "pdf"].includes(document?.kind)
-        || (document.kind === "dom" && (typeof document.busy !== "boolean"
-          || (document.busy && (typeof document.busyReason !== "string" || !document.busyReason))))) {
-        throw new ProtocolError("page_document_unavailable", "The current page reader did not return document and busy evidence.");
-      }
-    }
-  } catch (error) {
-    // Either exact-document read can lose its document before replying.
-    // Preserve cancellation/authority and malformed evidence; a transport
-    // failure becomes a replacement signal only when Chrome proves the change.
+    await waitForTabArrival(tabId, () => workspace.requireForPageAction(expected), actionId, undefined, frame.documentId);
+    return admitted;
+  });
+}
+
+async function whileDocumentStands(tabId, documentId, work) {
+  try { return await work(); }
+  catch (error) {
     if (error instanceof ProtocolError && error.code !== "page_agent_unavailable") throw error;
     const current = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
-    if (current?.documentId !== frame.documentId) {
-      throw new ProtocolError("page_changed", `The document changed during reader selection: ${error.message}`);
-    }
+    if (current?.documentId !== documentId) throw new ProtocolError("page_changed", `The document changed while it was being read: ${error.message}`);
     throw error;
   }
+}
+
+export async function readTopDocumentReadiness(tabId, actionId, scope = "page", expected = {}) {
+  const top = await admitTopDocument(tabId, actionId, expected, false);
+  const document = top.kind ? { kind: top.kind } : await whileDocumentStands(tabId, top.documentId,
+    () => sendPageMessage(tabId, { type: "nativeagent.page.readiness", actionId, scope }, { documentId: top.documentId }));
+  if (!["dom", "image", "pdf"].includes(document?.kind)
+    || (document.kind === "dom" && (typeof document.busy !== "boolean"
+      || (document.busy && (typeof document.busyReason !== "string" || !document.busyReason))))) {
+    throw new ProtocolError("page_document_unavailable", "The current page reader did not return document and busy evidence.");
+  }
   const current = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
-  if (current?.documentId !== frame.documentId) throw new ProtocolError("page_changed", "The document changed before its reader was selected.");
-  return { document, documentId: frame.documentId, url: frame.url };
+  if (current?.documentId !== top.documentId) throw new ProtocolError("page_changed", "The document changed before its readiness was answered.");
+  return { document, documentId: top.documentId, url: top.url };
 }
 
 export async function readDocumentContentType(tabId, documentId) {
-  const evidence = await chrome.scripting.executeScript({
-    target: { tabId, documentIds: [documentId] },
-    injectImmediately: true,
-    func: () => document.contentType,
-  });
+  let evidence;
+  try {
+    evidence = await chrome.scripting.executeScript({
+      target: { tabId, documentIds: [documentId] },
+      injectImmediately: true,
+      func: () => document.contentType,
+    });
+  } catch (error) {
+    const current = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
+    if (current?.documentId !== documentId) throw new ProtocolError("page_changed", "The document changed while observing its content type.");
+    throw new ProtocolError("page_reader_blocked", `Chrome let no reader into this page: ${error.message ?? error}`);
+  }
   const mime = evidence.find(result => result.frameId === 0 && result.documentId === documentId);
   if (typeof mime?.result !== "string" || !mime.result) {
     throw new ProtocolError("page_document_unavailable", "Chrome did not return the admitted top document's content type; no reader was selected.");
@@ -106,32 +117,26 @@ export async function readDocumentContentType(tabId, documentId) {
   return mime.result;
 }
 
+function wholeView({ find, cursor }) {
+  return !find && (!cursor || Boolean(cursor.viewportObservationId && !cursor.position && !cursor.find));
+}
+
 async function readDOMSnapshot(payload, actionId) {
   const ownedTab = await workspace.requireForPageAction(payload);
-  const frame = await chrome.webNavigation.getFrame({ tabId: ownedTab.tabId, frameId: 0 });
-  const ready = readyPageFrames.get(ownedTab.tabId)?.get(0);
-  if (!frame || !ready || ready.documentId !== frame.documentId) {
-    throw new ProtocolError("page_agent_loading", "The current Chrome document has not reported DOM readiness yet.");
-  }
-  if (!readIdentityMatches(payload, frame)) {
-    throw new ProtocolError("page_agent_loading", "The navigation's current document has not reached the reader yet.");
-  }
-  const tab = await chrome.tabs.get(ownedTab.tabId);
-  await workspace.requireForPageAction(payload);
-  const loaded = tab.status === "complete" && !tab.pendingUrl;
   const previousView = pageSnapshotViews.get(ownedTab.tabId);
   payload = { ...(!payload.find && previousView?.readCursor ? { readCursor: previousView.readCursor } : {}), ...payload };
   invalidateTabSnapshots(ownedTab.tabId, false);
   requireActiveRequest(actionId);
   const capture = beginSnapshotCapture(ownedTab.tabId, { actionId, readCursor: payload.readCursor });
   try {
-    const snapshot = await readStructuredSnapshotForCapture(payload, ownedTab, capture);
+    const snapshot = await whileDocumentStands(ownedTab.tabId, payload.expectedDocumentId, () => readStructuredSnapshotForCapture(payload, ownedTab, capture));
+    if (!snapshot.snapshotId) return snapshot;
     if (!readIdentityMatches(payload, snapshot)) {
       throw new ProtocolError("page_changed", "The navigation's document changed during capture; no different page was served.");
     }
     await requireCurrentSnapshotCapture(ownedTab, capture);
     const cursor = capture.readCursor && snapshot.reading.cursor;
-    capture.publishedView = {
+    if (wholeView(snapshot.reading)) capture.publishedView = {
       maxNodes: payload.maxNodes ?? DEFAULT_SNAPSHOT_NODES, maxTextChars: payload.maxTextChars ?? DEFAULT_SNAPSHOT_TEXT_CHARS,
       scope: payload.scope ?? "page",
       // Keep the scroller, never the point reached by a one-off read-more.
@@ -143,13 +148,23 @@ async function readDOMSnapshot(payload, actionId) {
         viewportObservationId: cursor.viewportObservationId,
       } } : {}),
     };
-    publishCurrentSnapshotCapture(ownedTab, capture, () => pageSnapshotViews.set(ownedTab.tabId, capture.publishedView));
-    // Retain the successful reader's exact view durably before its reply,
-    // without another page read. Writes serialize across tabs.
-    await persistPageViews(ownedTab);
+    // A search and a page turn are looks inside the page; what the agent is watching stays the view it had.
+    if (capture.publishedView) {
+      publishCurrentSnapshotCapture(ownedTab, capture, () => pageSnapshotViews.set(ownedTab.tabId, capture.publishedView));
+      await persistPageViews(ownedTab);
+    }
+    const tab = await chrome.tabs.get(ownedTab.tabId);
     await requireCurrentSnapshotCapture(ownedTab, capture);
     return publishCurrentSnapshotCapture(ownedTab, capture, () => {
+      if (payload.expectedURL && tab.url !== payload.expectedURL) throw new ProtocolError("page_changed", "The address changed during capture.");
       snapshot.reading.pageMoved ||= snapshotCaptureMoved(capture);
+      const loaded = tab.status === "complete" && !tab.pendingUrl && tab.url === snapshot.url;
+      const error = pageLoads.arrival(ownedTab.tabId, snapshot.documentId, snapshot.url)?.error;
+      if (error) throw new ProtocolError("navigation_failed", error);
+      const arrival = snapshot.reading.arrival;
+      if (tab.pendingUrl) snapshot.reading.arrival = { by: null, missing: "Chrome is opening another address." };
+      else if (!arrival.by && !arrival.missing) snapshot.reading.arrival = loaded && snapshot.rendering.readyState === "complete"
+        ? { by: "document_loaded" } : { by: null, missing: "I haven't seen the main content or the end of loading yet." };
       return { ...snapshot, rendering: { ...snapshot.rendering, loaded } };
     });
   } finally {
@@ -194,7 +209,7 @@ export function beginSnapshotCapture(tabId, properties) {
 // them. Every caller finishes its asynchronous ownership check before entering.
 export function publishCurrentSnapshotCapture(ownedTab, capture, publish) {
   requireActiveRequest(capture.actionId);
-  capture.requireOpen?.();
+  if (capture.readerError) throw capture.readerError;
   const current = activeSnapshotReads.get(ownedTab.tabId);
   // Replacement owns the interruption even if its passive read already began.
   // Only a newer capture of this same document makes the interrupted read yield.
@@ -217,7 +232,7 @@ export function snapshotCaptureMoved(capture) {
     || [...capture.localSnapshotKeys].some((key) => capture.invalidatedSnapshotKeys.has(key));
 }
 
-async function readEmbeddingFrame(ownedTab, capture, frame, message) {
+async function readFrame(ownedTab, capture, frame, message) {
   const tabId = ownedTab.tabId;
   const documents = new Map();
   let childNonce = null;
@@ -241,8 +256,12 @@ async function readEmbeddingFrame(ownedTab, capture, frame, message) {
   const requireReading = () => { if (stopCause) throw stopCause; };
   capture.embeddingChains.set(frame.frameId, documents);
   capture.frameRead = { documents, stop };
+  void stopped.catch(() => {});
   try {
     publishCurrentSnapshotCapture(ownedTab, capture, () => {});
+    if (frame.frameId === 0) {
+      return await Promise.race([stopped, sendPageMessage(tabId, message, { documentId: frame.documentId }, requireReading)]);
+    }
     const ready = [...documents.values()].map(({ documentId, parentNonce, childNonce }) => new Promise((resolve, reject) => {
       const port = chrome.tabs.connect(tabId, { documentId, name: "nativeagent.embedding" });
       ports.push(port);
@@ -271,33 +290,35 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
   const maxTextChars = payload.maxTextChars ?? DEFAULT_SNAPSHOT_TEXT_CHARS;
   const discovered = await chrome.webNavigation.getAllFrames({ tabId: ownedTab.tabId });
   await requireCurrentSnapshotCapture(ownedTab, capture);
-  const ordered = [...(discovered ?? [])].sort((left, right) => {
-    if (left.frameId === 0) return -1;
-    if (right.frameId === 0) return 1;
-    return left.frameId - right.frameId;
-  });
+  const ordered = (discovered ?? []).sort((left, right) => left.frameId - right.frameId);
   capture.frames = new Map(ordered.map(frame => [frame.frameId, frame]));
   capture.embeddingChains = new Map();
-  const documentReplaced = payload.readCursor && payload.readCursor.documentId !== ordered.find(frame => frame.frameId === 0)?.documentId;
+  if (!capture.frames.has(0)) throw new ProtocolError("top_frame_unavailable", "The structured page agent is unavailable in the top frame.");
+  const documentId = capture.frames.get(0).documentId;
+  if (!readIdentityMatches(payload, capture.frames.get(0))) {
+    throw new ProtocolError("page_changed", "The document changed before capture.");
+  }
+  const documentReplaced = payload.readCursor && payload.readCursor.documentId !== documentId;
   if (documentReplaced) payload = { ...payload, readCursor: undefined };
   let pageMoved = Boolean(documentReplaced);
   let find = payload.find ?? payload.readCursor?.find;
   const expectedTopURL = payload.readCursor?.url;
   let cursorFrame = payload.readCursor?.frameId ?? 0;
-  if (payload.readCursor && !ordered.some(frame => frame.frameId === cursorFrame)) {
+  if (payload.readCursor && !capture.frames.has(cursorFrame)) {
     pageMoved = true;
     payload = { ...payload, readCursor: undefined };
     cursorFrame = 0;
   }
-  if (payload.readCursor && payload.readCursor.frameDocumentId !== ordered.find(frame => frame.frameId === cursorFrame)?.documentId) {
+  if (payload.readCursor && payload.readCursor.frameDocumentId !== capture.frames.get(cursorFrame)?.documentId) {
     pageMoved = true;
     payload = { ...payload, readCursor: { url: payload.readCursor.url,
       tabId: ownedTab.tabId, documentId: payload.readCursor.documentId,
-      frameId: cursorFrame, frameDocumentId: ordered.find(frame => frame.frameId === cursorFrame)?.documentId,
+      frameId: cursorFrame, frameDocumentId: capture.frames.get(cursorFrame)?.documentId,
       readLayer: "content", ...(find ? { find } : {}) } };
   }
-  const frames = [];
+  const recorded = new Map();
   const localSnapshots = [];
+  const answers = [];
   let remainingNodes = maxNodes;
   let remainingText = maxTextChars;
   let topSnapshot = null;
@@ -306,41 +327,69 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
   let truncationReasonsForFrames = false;
 
   let cursorLayer = payload.readCursor?.readLayer ?? "content";
-  // Content from every admitted frame spends the budget before any dialog.
-  // The phase travels in the cursor, so a folded iframe never strands a cover.
-  const jobs = ["content", "overlay"].flatMap(readLayer => ordered.map(frame => ({ frame, readLayer })));
+  const held = new Map(), unreadable = new Set();
+  // What a frame already answered stands unless the search has ended since or its rows no longer fit what the other frames left.
+  function heldLayer(frame, readLayer) {
+    const answer = held.get(frame.frameId), layer = answer?.layers[readLayer];
+    if (!layer || (layer.reading?.find?.text ?? undefined) !== finding) return null;
+    return layer.nodes.length <= remainingNodes && layer.spent.chars <= remainingText
+      && layer.spent.bytes <= Math.max(12_000, remainingText) ? layer : null;
+  }
+  async function askFrame(frame, readLayer, identityOnly) {
+    const layers = [readLayer];
+    if (readLayer === "content" && !(payload.readCursor && (payload.readCursor.elementOnly || (cursorLayer === "overlay" && frame.frameId < cursorFrame)))) layers.push("overlay");
+    const message = {
+      type: "nativeagent.page.snapshot",
+      actionId: capture.actionId ?? capture.id,
+      tabId: ownedTab.tabId,
+      userSequence: ownedTab.userSequence,
+      passive: capture.passive === true,
+      captureId: capture.id, layers, identityOnly: Boolean(identityOnly),
+      ...(frame.frameId === 0 && readLayer === "content" && expectedTopURL ? { expectedTopURL, explicitFind: payload.find } : {}),
+      maxNodes: remainingNodes,
+      maxTextChars: Math.max(1, remainingText),
+      scope: payload.scope ?? "page",
+      ...(finding ? { find: finding } : {}),
+      ...(payload.readCursor && frame.frameId === cursorFrame && layers.includes(cursorLayer) ? { cursorLayer, readCursor: payload.readCursor } : {}),
+    };
+    const answer = await readFrame(ownedTab, capture, frame, message);
+    if (!answer?.document || !answer.layers || (frame.frameId === 0 && readLayer === "content"
+      && answer.document.kind === "dom" && !answer.layers.content?.reading?.arrival)) {
+      throw new ProtocolError("snapshot_reader_outdated", "This page has an older reader. Reload the page before reading it.");
+    }
+    if (typeof answer.waited === "boolean") answers.push(answer.waited);
+    held.set(frame.frameId, answer);
+    return answer;
+  }
   function recordFrame(value) {
-    const previous = frames.find(frame => frame.frameId === value.frameId);
+    const previous = recorded.get(value.frameId);
     if (previous) Object.assign(previous, value, { nodeCount: previous.nodeCount + value.nodeCount,
       accessible: previous.accessible || value.accessible });
-    else frames.push(value);
+    else recorded.set(value.frameId, value);
   }
-  for (const { frame, readLayer } of jobs) {
+  layers: for (const readLayer of ["content", "overlay"]) for (const frame of ordered) {
     const identityOnly = frame.frameId === 0 && readLayer === "content" && payload.readCursor
       && (cursorFrame !== 0 || cursorLayer !== "content");
     if (payload.readCursor && !identityOnly && ((cursorLayer === "overlay" && readLayer === "content")
-      || (readLayer === cursorLayer && ordered.findIndex(f => f.frameId === frame.frameId) < ordered.findIndex(f => f.frameId === cursorFrame)))) continue;
+      || (readLayer === cursorLayer && frame.frameId < cursorFrame))) continue;
+    if (unreadable.has(frame.frameId)) continue;
+    if (recorded.size >= MAX_SNAPSHOT_FRAMES) truncationReasonsForFrames = true;
+    if (truncationReasonsForFrames && !frame.documentId) continue;
+    if (frame.documentId && (remainingNodes <= 0 || remainingText <= 0 || truncationReasonsForFrames)) {
+      readMore = { url: topSnapshot.url, frameURL: frame.url, frameId: frame.frameId, readLayer,
+        frameDocumentId: frame.documentId, ...(finding ? { find: finding } : {}), name: "Embedded page" };
+      break layers;
+    }
     await requireCurrentSnapshotCapture(ownedTab, capture);
     if (!frame.documentId) {
       const error = { code: "frame_document_unavailable", message: "Chrome supplied no identity for this frame's document." };
       if (frame.frameId === 0 || payload.readCursor?.frameId === frame.frameId) throw new ProtocolError(error.code, error.message);
+      unreadable.add(frame.frameId);
       recordFrame({ frameId: frame.frameId, parentFrameId: frame.parentFrameId, url: frame.url ?? "", name: "",
         accessible: false, nodeCount: 0, error });
       continue;
     }
-    if (remainingNodes <= 0) {
-      recordFrame({
-        frameId: frame.frameId,
-        parentFrameId: frame.parentFrameId,
-        url: frame.url ?? "",
-        name: "",
-        accessible: false,
-        nodeCount: 0,
-        error: { code: "frame_budget_exhausted", message: "The global node budget was exhausted before this frame." },
-      });
-      continue;
-    }
-    let local;
+    let local, restarted = false;
     try {
       if (capture.invalidatedFrameIds.has(frame.frameId)) {
         throw new ProtocolError("frame_document_changed", "This embedded document changed during capture; its siblings were retained.");
@@ -351,27 +400,14 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
           throw new ProtocolError("page_agent_loading", "This frame has not reported readiness for its current document.", { frameId: frame.frameId });
         }
       }
-      const message = {
-        type: "nativeagent.page.snapshot",
-        actionId: capture.actionId ?? capture.id,
-        tabId: ownedTab.tabId,
-        userSequence: ownedTab.userSequence,
-        passive: capture.passive === true,
-        captureId: capture.id, readLayer, identityOnly: Boolean(identityOnly),
-        ...(frame.frameId === 0 && readLayer === "content" && expectedTopURL ? { expectedTopURL, explicitFind: payload.find } : {}),
-        maxNodes: remainingNodes,
-        maxTextChars: Math.max(1, remainingText),
-        scope: payload.scope ?? "page",
-        ...(finding ? { find: finding } : {}),
-        ...(payload.readCursor && frame.frameId === cursorFrame && readLayer === cursorLayer ? { readCursor: payload.readCursor } : {}),
-      };
-      local = frame.frameId === 0 ? await sendPageMessage(ownedTab.tabId, message, { documentId: frame.documentId })
-        : await readEmbeddingFrame(ownedTab, capture, frame, message);
-      if (payload.scope === "main_content" && local.reading?.scope !== "main_content") {
-        throw new ProtocolError("snapshot_scope_unsupported", "This page has an older reader. Reload the page before requesting semantic main content.");
-      }
-      if (local.reading?.fromViewport !== true) {
-        throw new ProtocolError("snapshot_viewport_unsupported", "This page has an older reader. Reload the extension before reading from the current viewport.");
+      local = heldLayer(frame, readLayer);
+      if (!local) {
+        const answer = await askFrame(frame, readLayer, identityOnly);
+        restarted = answer.restarted === true;
+        if (frame.frameId === 0 && !answer.layers[readLayer] && answer.document.kind !== "dom") {
+          return { document: answer.document, documentId: frame.documentId };
+        }
+        local = answer.layers[readLayer];
       }
     } catch (error) {
       if (frame.frameId === 0) {
@@ -379,7 +415,8 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
         throw error;
       }
       await requireCurrentSnapshotCapture(ownedTab, capture);
-      if (payload.readCursor && frame.frameId === cursorFrame) throw error;
+      if (payload.readCursor?.textOffset !== undefined && frame.frameId === cursorFrame) throw error;
+      unreadable.add(frame.frameId);
       recordFrame({
         frameId: frame.frameId,
         parentFrameId: frame.parentFrameId,
@@ -399,14 +436,14 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
     remainingText -= text.length;
     if (frame.frameId === 0 && readLayer === "content") topSnapshot = local;
     if (frame.frameId === 0 && local.url !== topSnapshot?.url) pageMoved = true;
-    if (local.restarted) {
+    if (restarted) {
       pageMoved = true;
       payload = { ...payload, readCursor: undefined };
       cursorFrame = 0;
       cursorLayer = "content";
       find = finding = payload.find;
     }
-    if (identityOnly && !local.restarted) {
+    if (identityOnly && !restarted) {
       remainingNodes += nodes.length; remainingText += text.length;
       continue;
     }
@@ -423,31 +460,19 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
     });
     // A control continuation reads only that control, including in an inner
     // frame. Its own folded content must not replay the rest of the document.
-    if (payload.readCursor?.elementOnly === true && frame.frameId === cursorFrame && readLayer === cursorLayer) break;
+    if (payload.readCursor?.elementOnly === true && frame.frameId === cursorFrame && readLayer === cursorLayer) break layers;
     if (local.readMore) {
       readMore = { ...local.readMore, readLayer, url: topSnapshot?.url ?? local.url, frameURL: local.url,
         frameId: frame.frameId, frameDocumentId: frame.documentId };
-      break;
-    }
-    const nextJob = jobs[jobs.findIndex(job => job.frame === frame && job.readLayer === readLayer) + 1];
-    const nextFrame = nextJob?.frame;
-    if ((remainingNodes <= 0 || remainingText <= 0 || frames.length >= MAX_SNAPSHOT_FRAMES) && nextFrame) {
-      if (frames.length >= MAX_SNAPSHOT_FRAMES) truncationReasonsForFrames = true;
-      readMore = { url: topSnapshot?.url ?? local.url, frameURL: nextFrame.url, frameId: nextFrame.frameId, readLayer: nextJob.readLayer,
-        frameDocumentId: nextFrame.documentId,
-        ...(finding ? { find: finding } : {}), name: "Embedded page" };
-      break;
+      break layers;
     }
   }
 
-  if (!topSnapshot) {
-    throw new ProtocolError("top_frame_unavailable", "The structured page agent is unavailable in the top frame.");
-  }
+  const frames = [...recorded.values()];
   const snapshotId = crypto.randomUUID();
   const nodes = [];
   const routes = new Map();
   const truncationReasons = [];
-  const documentId = ordered.find(frame => frame.frameId === 0)?.documentId;
   for (const { frame, local, readLayer } of localSnapshots) {
     const localToGlobal = new Map();
     for (const localNode of local.nodes ?? []) {
@@ -475,6 +500,7 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
         parentNodeId: localToGlobal.get(localNode.parentNodeId) ?? null,
         frameId: frame.frameId,
         frameDocumentId: frame.documentId,
+        ...(frame.frameId ? { frameOrigin: local.frame?.origin } : {}),
       });
     }
     for (const reason of local.summary?.truncationReasons ?? []) truncationReasons.push(reason);
@@ -483,17 +509,18 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
   if (frames.some((frame) => frame.error)) truncationReasons.push("frame_unavailable");
   if (remainingNodes <= 0) truncationReasons.push("node_limit");
   if (remainingText <= 0) truncationReasons.push("text_limit");
-  const presentationNodes = nodes;
-  const joinedSummary = presentationNodes.filter(node => !node.inlineProof).map(node => node.text || node.name).filter(Boolean).join("\n");
+  const joinedSummary = nodes.filter(node => !node.inlineProof).map(node => node.text || node.name).filter(Boolean).join("\n");
   if (joinedSummary.length > maxTextChars) truncationReasons.push("text_limit");
   const summaryText = joinedSummary.slice(0, maxTextChars);
-  const { frame: _topFrameMetadata, restarted: _restarted, ...topPage } = topSnapshot;
+  const { frame: _topFrameMetadata, spent: _spent, ...topPage } = topSnapshot;
   const result = boundSnapshotForTransport({
     ...topPage,
+    access: topPage.access ?? (summaryText.length < 600 ? localSnapshots.find(({ local }) => local.access)?.local.access : null) ?? null,
     snapshotId,
     documentId,
     reading: {
       scope: payload.scope ?? "page",
+      arrival: topSnapshot.reading.arrival,
       mainContentAvailable: localSnapshots.some(({ local }) => local.reading?.mainContentAvailable === true),
       sections: [...new Set(localSnapshots.flatMap(({ local }) => local.reading?.sections ?? []))],
       maxNodes,
@@ -505,6 +532,7 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
         matched: localSnapshots.some(({ local }) => local.reading?.find?.matched === true),
         walkLimited: localSnapshots.some(({ local }) => local.reading?.find?.walkLimited === true),
       } } : {}),
+      ...(answers.length ? { waited: answers.every(Boolean) } : {}),
       fromViewport: true,
       pageMoved: pageMoved || localSnapshots.some(({ local }) => local.reading?.pageMoved === true),
       viewportObservationId: localSnapshots.find(({ frame }) => frame.frameId === cursorFrame)?.local.reading?.viewportObservationId ?? null,
@@ -530,7 +558,6 @@ export async function readStructuredSnapshotForCapture(payload, ownedTab, captur
         })],
     },
   }, routes, MAX_SNAPSHOT_RESULT_BYTES);
-  // Capture order is delivery order, including the cross-frame overlay phase.
   await requireCurrentSnapshotCapture(ownedTab, capture);
   return publishCurrentSnapshotCapture(ownedTab, capture, () => {
     result.reading.pageMoved ||= snapshotCaptureMoved(capture);
@@ -567,9 +594,7 @@ export async function lookAtTab(payload, actionId, { pictureReason, documentKind
     if (!documentId || current?.documentId !== documentId) throw new ProtocolError("page_changed", "The exact picture document changed.");
     return tab;
   };
-  let geometry = null;
-  const settlement = await withDebuggerSession(ownedTab.tabId, admit, async target => {
-    let capture;
+  const settlement = await withDebuggerSession(ownedTab.tabId, admit, target => coveredPicture(ownedTab.tabId, target, async () => {
     try {
       // The picture is bounded where it is taken: the visible viewport, scaled so
       // its long side is at most LOOK_MAX_PIXELS device pixels (what the image
@@ -584,36 +609,26 @@ export async function lookAtTab(payload, actionId, { pictureReason, documentKind
       const height = Math.max(1, Math.round(viewport?.clientHeight ?? 0));
       const scale = Math.min(1, LOOK_MAX_PIXELS / (Math.max(width, height) * dpr));
       await admit();
-      if (payload.screenPreviewMaxWidth !== undefined) {
-        geometry = await readPicturePreviewGeometry(target(), { ...viewport, clientWidth: width, clientHeight: height });
-        await admit();
-      }
-      capture = await chrome.debugger.sendCommand(target(), "Page.captureScreenshot", {
+      const capture = await chrome.debugger.sendCommand(target(), "Page.captureScreenshot", {
         format: "jpeg", quality: 85, fromSurface: true,
         clip: { x: viewport?.pageX ?? 0, y: viewport?.pageY ?? 0, width, height, scale },
       });
       if (typeof capture?.data !== "string" || !capture.data.length) throw new Error("No picture data.");
+      return { data: capture.data, type: "image/jpeg", extent: { width, height } };
     } catch (error) {
       if (error instanceof ProtocolError) throw error;
       throw new ProtocolError("tab_not_painted", "Chrome did not render this hidden tab for a picture. Nothing was changed; the tab was not activated.");
     }
-    return capture;
-  });
-  const { value: capture, cleanupError } = settlement;
+  }, { quality: 0.85 }));
+  const { value: picture, cleanupError } = settlement;
   try {
-    if (capture.data.length * 3 / 4 > LOOK_MAX_JPEG_BYTES) {
+    if (picture.data.length * 3 / 4 > LOOK_MAX_JPEG_BYTES) {
       throw new ProtocolError("picture_too_large", "Chrome's picture exceeds the image slot's 8 MiB; it was not delivered. Nothing was changed; the tab was not activated.");
     }
-    const bitmap = await createImageBitmap(new Blob([
-      Uint8Array.from(atob(capture.data), character => character.charCodeAt(0)),
-    ], { type: "image/jpeg" }));
-    const { width, height } = bitmap;
-    bitmap.close();
     // A picture captured while the user took this tab is never delivered.
     const tab = await admit();
     return { tabId: tab.tabId, url: tab.url, title: tab.title,
-      userSequence: tab.userSequence, width, height, format: "jpeg", data: capture.data,
-      ...(payload.screenPreviewMaxWidth === undefined ? {} : { geometry }),
+      userSequence: tab.userSequence, ...picture,
       ...(cleanupError ? { cleanupError } : {}),
       ...(documentKind ? { document: { kind: documentKind, status: "unread" } } : {}),
       ...(pictureReason ? { reading: { mode: "picture", reason: pictureReason, domAccessible: false } } : {}) };
@@ -645,7 +660,7 @@ export function invalidateTabSnapshots(tabId, invalidateBaseline) {
   cancelSnapshotCapture(tabId);
   activeSnapshotReads.delete(tabId);
   for (const [snapshotId, snapshot] of snapshotRoutes) {
-    if (snapshot.tabId === tabId) snapshotRoutes.delete(snapshotId);
+    if (snapshot.tabId === tabId && (invalidateBaseline || !snapshot.holdsForm)) snapshotRoutes.delete(snapshotId);
   }
 }
 

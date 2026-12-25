@@ -37,10 +37,11 @@ public enum Keyring {
         public var at: Date
         public var account: String?
         public var earnedBy: [String]?
+        public var signIn: InlineInteraction.SecretAsk.SignIn?
         public init(value: String, hosts: [String], programs: [Program], renewal: Renewal?, at: Date, account: String? = nil,
-                    earnedBy: [String]? = nil) {
+                    earnedBy: [String]? = nil, signIn: InlineInteraction.SecretAsk.SignIn? = nil) {
             self.value = value; self.hosts = hosts; self.programs = programs; self.renewal = renewal; self.at = at; self.account = account
-            self.earnedBy = earnedBy
+            self.earnedBy = earnedBy; self.signIn = signIn
         }
     }
 

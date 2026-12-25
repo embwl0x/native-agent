@@ -8,15 +8,6 @@ import DeskCore
 // Blueprint: | `ChatSurfaceBackgroundWork.swift` | `ChatSurfaceBackgroundWork`, `makeTelegramChatHandler`, `fileSystemPermissionNotice`; chat delivery |
 
 public enum ChatSurfaceBackgroundWork {
-    private static func withChatTranscriptCompletionSignal<T>(
-        sessionID: String,
-        turnCompleted: @escaping @Sendable (String) -> Void,
-        operation: () async throws -> T
-    ) async rethrows -> T {
-        defer { turnCompleted(sessionID) }
-        return try await operation()
-    }
-
     public static func makeTelegramChatHandler(
         dataRoot: URL,
         telegramSessions: TelegramSessionStore,
@@ -31,19 +22,6 @@ public enum ChatSurfaceBackgroundWork {
             } else {
                 sessionId = try await telegramSessions.activeSessionId(destination: destination)
             }
-            var correctedTranscript = false
-            if mediaAttachments.isEmpty, let reply = context.replyTo, let sender = context.fromUserId,
-               let prefix = text.range(of: "Correction:", options: [.anchored, .caseInsensitive]) {
-                let replacement = text[prefix.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
-                if !replacement.isEmpty {
-                    correctedTranscript = try await client.correctSpeechTranscript(
-                        sessionId: sessionId, reference: "telegram:\(chatId):\(sender):\(reply.messageId)", text: replacement)
-                }
-            }
-            let effectiveText = correctedTranscript ? text : TelegramReplyPromptRenderer.messageWithReplyContext(
-                text: text,
-                replyTo: context.replyTo
-            )
             let replyRoute = ChatToolSessionContext.ReplyRoute(
                 surface: "telegram",
                 destinationId: String(chatId),
@@ -52,7 +30,7 @@ public enum ChatSurfaceBackgroundWork {
             )
             let chatAttachments: [MultimodalAttachment] = mediaAttachments.compactMap { media in
                 guard let bytes = media.bytes, !bytes.isEmpty else { return nil }
-                guard let resolved = media.chatTypeAndMime else { return nil }
+                let resolved = media.chatTypeAndMime
                 return MultimodalAttachment(
                     type: resolved.type,
                     base64: bytes.base64EncodedString(),
@@ -63,7 +41,7 @@ public enum ChatSurfaceBackgroundWork {
                 )
             }
             let request = TurnRequest(
-                message: effectiveText,
+                message: text,
                 sessionID: sessionId,
                 attachments: chatAttachments,
                 persona: nil,
@@ -73,22 +51,20 @@ public enum ChatSurfaceBackgroundWork {
                 verifiedChatID: String(chatId),
                 verifiedUserID: context.fromUserId.map(String.init),
                 replyRoute: replyRoute,
-                pinnedRunID: context.runId
+                attribution: context.turn.messageAttribution, pinnedRunID: context.runId
             )
-            let turn = request.turn(dataRoot: context.turn.dataRoot, id: context.turn.id, parent: context.turn)
-            let admitted = try await withChatTranscriptCompletionSignal(sessionID: sessionId, turnCompleted: turnCompleted) {
-                try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: sessionId,
+            var turn = request.turn(dataRoot: context.turn.dataRoot, id: context.turn.id, parent: context.turn)
+            turn.rows.inHand = await NativeAgentEngine.forRoot(dataRoot).told(context.inHand, in: sessionId)
+            let admitted: TurnAdmission.Admitted<ChatResponse>
+            do {
+                defer { turnCompleted(sessionId) }
+                admitted = try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: sessionId,
                     arrival: request.arrival(context.suppressUserAppend ? .saved : .shown), turn: turn) { turn in
-                    try await client.chat(message: request.message, sessionId: request.sessionID,
-                        model: request.model, reasoningEffort: request.reasoningEffort,
-                        fileAccess: request.fileAccess, attachments: request.attachments,
-                        persona: request.persona, surface: request.surface,
-                        suppressUserAppend: request.suppressUserAppend, turn: turn,
-                        serviceTier: request.serviceTier ?? nil)
+                    try await request.chat(on: client, holding: turn)
                 }
             }
             switch admitted {
-            case .ran(let response): return (response.output, TelegramPollLoop.replyImagePaths(response), nil)
+            case .ran(let response): return (response.output, TelegramPollLoop.replyFiles(response), nil)
             case .steered(let steered): return ("", [], steered.turnID)
             }
         }
@@ -129,7 +105,7 @@ public enum ChatSurfaceBackgroundWork {
                 }
                 try await notifications.tell(Matter(id: id, form: .ask, from: "system_permissions",
                     title: content.title, summary: String(content.summary.prefix(500)), words: content.detail,
-                    open: "page:trust",
+                    open: "page:trust/grant.speechRecognition",
                     choices: [.init(id: "view", label: "View"), .init(id: "archive", label: "Archive"),
                               .init(id: "dismiss", label: "Dismiss")]),
                     dataRoot: dataRoot, reach: .person(from: nil), turn: nil)

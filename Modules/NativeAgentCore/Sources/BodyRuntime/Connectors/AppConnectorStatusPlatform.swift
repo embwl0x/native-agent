@@ -1,23 +1,9 @@
-@unsafe @preconcurrency import EventKit
 import Foundation
 import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `AppConnectorStatusPlatform.swift` | Read Mac-specific connector status and grants |
 
 public struct AppConnectorStatusPlatform: Sendable {
-    public func calendarEventKitReadState() -> String {
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .fullAccess:
-            return "ready"
-        case .notDetermined:
-            return "probe_needed"
-        case .writeOnly, .denied, .restricted:
-            return "needs_permission"
-        @unknown default:
-            return "unknown"
-        }
-    }
-
     private let subject: @Sendable () -> String
     let chooseSharedFolder: (@MainActor @Sendable (UUID?) async throws -> (name: String, path: String, writable: Bool)?)?
     let closeGrokSecureSetup: (@MainActor @Sendable (String) async throws -> Void)?

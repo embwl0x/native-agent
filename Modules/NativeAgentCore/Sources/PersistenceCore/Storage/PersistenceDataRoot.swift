@@ -1,6 +1,6 @@
 import Foundation
 import Darwin
-// Blueprint: | `PersistenceDataRoot.swift` | Resolve process data roots, checkout stamps, the checkout persona destination and required conversation folders |
+// Blueprint: | `PersistenceDataRoot.swift` | Resolve process data roots, checkout stamps and required conversation folders |
 
 
 private let repoMarkerFiles: [String] = [
@@ -70,7 +70,8 @@ public func missingLaunchRoots(
     var missing: [String] = []
     let envDataRoot = !(environment["NATIVE_AGENT_DATA_ROOT"] ?? "").isEmpty
     let stamp = envDataRoot ? nil : _repoPathStampFile(fileManager: fileManager)
-    let tail = fileManager.fileExists(atPath: dataRoot.path) ? "." : ", which does not exist."
+    let exists = fileManager.fileExists(atPath: dataRoot.path)
+    let tail = exists ? "." : ", which does not exist."
     if let stamp, stamp.text.isEmpty {
         missing.append("REPO_PATH (\(stamp.file.path)) is empty or unreadable, so the app would start on \(dataRoot.path)" + tail)
     } else if let stamp,
@@ -79,12 +80,12 @@ public func missingLaunchRoots(
             REPO_PATH names \(stamp.text), which is not a NativeAgent checkout (missing, or without Package.swift or script/init_persona.sh), \
             so the app would start on \(dataRoot.path)
             """ + tail)
-    } else if let stamp, !fileManager.fileExists(atPath: dataRoot.path) {
+    } else if let stamp, !exists {
         missing.append("""
             data/ is missing: REPO_PATH names \(stamp.text), which has no data/ folder, so the app would start on \(dataRoot.path), which does not \
             exist.
             """)
-    } else if !fileManager.fileExists(atPath: dataRoot.path) {
+    } else if !exists {
         missing.append("The data root \(dataRoot.path) does not exist"
             + (envDataRoot ? " (set by NATIVE_AGENT_DATA_ROOT)." : "."))
     }
@@ -154,21 +155,13 @@ internal func isValidRepoRootDir(
     return true
 }
 
-public func checkoutPersonaDestination(dataRoot: URL, fileManager: FileManager = .default) -> URL? {
-    let checkout = dataRoot.deletingLastPathComponent()
-    guard repoMarkerFiles
-        .allSatisfy({ fileManager.fileExists(atPath: checkout.appendingPathComponent($0).path) }) else { return nil }
-    return checkout.appendingPathComponent("persona", isDirectory: true)
-}
-
 public func resolveSandboxRepoRoot(
     dataRoot: URL = defaultDataRoot(),
     fileManager: FileManager = .default
 ) -> URL? {
     let parent = dataRoot.deletingLastPathComponent()
     if parent.path.isEmpty || parent.path == "/" { return nil }
-    if parent.lastPathComponent == "Application Support"
-        || parent.path.hasSuffix("/Library/Application Support") {
+    if parent.lastPathComponent == "Application Support" {
         return nil
     }
     guard isValidRepoRootDir(parent, fileManager: fileManager) else { return nil }

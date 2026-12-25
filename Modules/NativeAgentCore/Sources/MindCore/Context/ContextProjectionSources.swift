@@ -2,7 +2,7 @@ import Foundation
 import HashTreeCollections
 import NativeAgentCore
 
-// Blueprint: | `ContextProjectionSources.swift` | `ContextCompiledProjectionProvider`: derived sources, exclusions and checked publication |
+// Blueprint: | `ContextProjectionSources.swift` | `ContextCompiledProjectionProvider`: derived sources, what each owner's were made from, those owed another reading, exclusions and checked publication |
 
 public struct ContextTurnExclusion: Sendable {
     public var atomIDs: Set<ContextAtomID>
@@ -17,6 +17,8 @@ public struct ContextTurnExclusion: Sendable {
 public struct ContextCompiledSources: Sendable {
     private var sources: TreeDictionary<ContextSourceID, ContextCompiledSource> = [:]
     private var owners: [String: TreeSet<ContextSourceID>] = [:]
+    public internal(set) var madeFrom: [String: String] = [:]
+    public internal(set) var owed: Set<ContextSourceID> = []
 
     public init() {}
 
@@ -39,6 +41,7 @@ public struct ContextCompiledProjectionResult: Sendable, Equatable {
     public let removedSourceIDs: Set<ContextSourceID>
     public let verifiedSources: [ContextCompiledSource]
     public var checkedSourceIDs: Set<ContextSourceID>?
+    public var madeFrom: String?
     public let sourceFailures: [ContextSourceID: String]
     public init(
         changedSources: [ContextCompiledSource],
@@ -79,6 +82,8 @@ public protocol ContextCompiledProjectionProvider: Sendable {
 
     var excludedSourceOwners: Set<String> { get }
 
+    var readsAllAfterFailure: Bool { get }
+
     func verify(_ chosen: [ContextStoredAtom], in generation: ContextStoredGeneration,
                 surface: ContextSurface) async -> ContextTurnExclusion
     func didDeliver(_ items: [ContextPacketItem]) async
@@ -95,6 +100,7 @@ public protocol ContextCompiledProjectionProvider: Sendable {
 public extension ContextCompiledProjectionProvider {
     var projectionIdentifier: String { String(reflecting: Self.self) }
     var excludedSourceOwners: Set<String> { [] }
+    var readsAllAfterFailure: Bool { false }
     func verify(_ chosen: [ContextStoredAtom], in generation: ContextStoredGeneration,
                 surface: ContextSurface) async -> ContextTurnExclusion { ContextTurnExclusion() }
     func didDeliver(_ items: [ContextPacketItem]) async {}

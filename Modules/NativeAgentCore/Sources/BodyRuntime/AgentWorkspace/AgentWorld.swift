@@ -15,9 +15,9 @@ struct AgentWorld: Sendable {
     var contacts: [AgentScreen.Contact] = []
     var routes: [AgentScreen.Contact] = []
     var threads: [String: AgentScreen.BridgeChat] = [:]
-    var jobs: [DelegationReadout] = []
-    var today: (day: Date, conversations: [(activity: ConversationDay, title: String?)])?
+    var today: (day: Date, conversations: [(activity: ConversationDay, title: String?)], asks: Presences.Reading)?
     var senses: [String] = []
+    var senseSources: [Int: [String]] = [:]
     var abilityRuns: [String: JSONValue] = [:]
     var senseFailures: [String] = []
     var identity = AgentContactIdentity(peers: [])
@@ -29,12 +29,11 @@ struct AgentWorld: Sendable {
     var split = AgentScreen.DeskSplit()
     var bots: [BotDefinition] = []
     var latest: [UUID: ShelfEntry] = [:]
+    var standings: [UUID: HelperStanding] = [:]
     var running: Set<UUID> = []
-    var approvals: [ApprovalRecord] = []
+    var waiting = WaitingFace()
     var trials: [TrialLevers.Line] = []
     var reviews: (count: Int, capped: Bool) = (0, false)
-    var asks = 0
-    var newestAsk: String?
     var phonePlaces: [PhonePlaceEvent] = []
     var thoughts: [MindLine] = []
     var owedToMe: [Experience] = []
@@ -47,7 +46,11 @@ struct AgentWorld: Sendable {
     var profile: PersonalityProfile?
     var work: [AgentScreen.JobGlance] = []
     var exchanges: HeldSends.Work?
-    var catalogs: [String: JSONValue] = [:]
+    var lastVisit: Date?
+    var includeDesk = true
+    var linkDesk = true
+    var presences: Presences.Reading?
+    var worklog: JSONValue?
 
     mutating func take(_ circulation: DeskCirculation, now: Date) {
         let plan = circulation.sequencingPlan(at: now)
@@ -55,17 +58,18 @@ struct AgentWorld: Sendable {
         deskPlan = plan
         deskBoardCountSummary = circulation.boardCountSummary
         let live = Set(work.filter(\.working).compactMap(\.desk))
-        split = AgentScreen.deskSplit(circulation.state, boardItems: circulation.boardItems, plan: plan, live: live, now: now)
+        split = AgentScreen.deskSplit(circulation.state, boardItems: circulation.boardItems, plan: plan,
+                                      waiting: waiting.refs(.desk), live: live, now: now)
     }
-    var repairs: [Experience] = []
-    var queueEvidence: (revision: String, context: MyQueue.Context, conditions: [String: Experience])?
-    var asksToOpen: [InboxItemRecord] = []
+    var faults = Faults.Reading()
+    var queueEvidence: (revision: String, context: MyQueue.Context, conditions: [String: Experience], times: [String: OneClock.Time])?
     var windows: [MacRoomWindow] = []
 
     struct MindLine: Sendable {
         let thought: Experience
         let attended: [Experience]
         let consequences: [Consequence]
+        let exchange: String?
     }
 
     var dayDoors: [String] {

@@ -13,30 +13,24 @@ public struct Parts: Sendable {
     }
 
     package func rows(kind: AbilityStore.Kind?, snapshot: AbilityStore.CatalogSnapshot?) throws -> [[String: JSONValue]] {
-        try storedRows(kind: kind, snapshot: snapshot).map { try Self.readRow(.object($0)) }
+        let store = AbilityStore(dataRoot: root)
+        return try store.records(kind: kind, snapshot: snapshot).map(Self.readRow)
     }
 
     public func storedRows(kind: AbilityStore.Kind? = .part) throws -> [[String: JSONValue]] {
-        try storedRows(kind: kind, snapshot: nil)
+        try AbilityStore(dataRoot: root).records(kind: kind, snapshot: nil)
     }
 
-    private func storedRows(kind: AbilityStore.Kind?, snapshot: AbilityStore.CatalogSnapshot?) throws -> [[String: JSONValue]] {
-        let abilities = AbilityStore(dataRoot: root)
-        let registry = if let snapshot { try abilities.registry(snapshot, kind: kind) } else { try abilities.registry(kind: kind) }
-        guard case .array(let rows) = registry else {
-            throw ToolFailureError("The ability registry did not return rows.", effects: .none, owner: abilities.root.path,
-                nextCall: ToolFailureError.call("app", ["action": .string("files.list"), "args": .object(["path": .string(abilities.root.path)])]),
-                code: "ability_registry_shape", instruction: """
-                    Inspect the ability sources and repair the reported malformed header from retained evidence; preserve versions and authority.
-                    """, recovery: .inspect)
-        }
-        return try rows.map { try JSONRow($0).fields }
+    package static func match<Row>(_ name: String, in rows: [Row], fields: (Row) -> [String: JSONValue]) -> Row? {
+        func matches(_ value: JSONValue?) -> Bool { value?.stringValue?.caseInsensitiveCompare(name) == .orderedSame }
+        return rows.first { matches(fields($0)["id"]) }
+            ?? rows.first { matches(fields($0)["name"]) }
+            ?? rows.first { matches(fields($0)["face"]?.objectValue?["action"]) }
     }
 
-    static func readRow(_ value: JSONValue) throws -> [String: JSONValue] {
-        let checked = try JSONRow(value)
-        let id = try checked.string("id")
-        var row = checked.fields
+    static func readRow(_ fields: [String: JSONValue]) throws -> [String: JSONValue] {
+        let id = try JSONRow(.object(fields)).string("id")
+        var row = fields
         switch row["name"] {
         case nil: row["name"] = .string(id)
         case .string?: break

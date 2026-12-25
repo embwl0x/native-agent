@@ -71,26 +71,24 @@ public enum OpenRouterModelCatalog {
         return cached.isComplete == true ? .unavailable : .unknown
     }
 
-    static func parseModelsResponse(_ root: [String: Any]?) throws -> [ProviderModelInfo] {
-        guard let rows = root?["data"] as? [[String: Any]] else {
-            throw LLMError.providerError(message: "OpenRouter returned an invalid model catalog envelope.")
+    private static func parseModelsResponse(_ root: [String: Any]?) throws -> ModelCatalogFetch {
+        guard let rows = root?["data"] as? [Any] else {
+            throw FirstPartyModelDiscovery.ModelListFailure("I couldn't read OpenRouter's model list")
         }
-
+        var complete = responseIsComplete(root)
         var byId: [String: ProviderModelInfo] = [:]
-        for row in rows {
-            guard let id = row["id"] as? String, !id.isEmpty,
-                  let architecture = row["architecture"] as? [String: Any],
-                  architecture["input_modalities"] is [String],
-                  row["supported_parameters"] is [String],
-                  (architecture["output_modalities"] as? [String])?.isEmpty == false
-                    || (architecture["modality"] as? String)?.isEmpty == false else {
-                throw LLMError.providerError(
-                    message: "OpenRouter model row lacks identity or capability evidence. Refresh its model catalog before selecting a model.")
+        for item in rows {
+            if let row = item as? [String: Any], (row["id"] as? String)?.hasPrefix("~") == true { continue }
+            guard let row = item as? [String: Any], let model = parseModel(row) else {
+                complete = false
+                continue
             }
-            guard let model = try parseModel(row) else { continue }
             byId[model.id] = model
         }
-        return sortModels(Array(byId.values))
+        guard !byId.isEmpty else {
+            throw FirstPartyModelDiscovery.ModelListFailure("OpenRouter didn't list any chat models I could use")
+        }
+        return ModelCatalogFetch(models: sortModels(Array(byId.values)), isComplete: complete)
     }
 
     private static let continuationKeys = ["next", "next_page", "next_cursor", "cursor"]
@@ -144,35 +142,27 @@ public enum OpenRouterModelCatalog {
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         let code = http.statusCode
         guard (200..<300).contains(code) else {
-            throw ProviderRoutingError.invalidResponse(status: code)
+            throw FirstPartyModelDiscovery.ModelListFailure(ProviderFailure.modelListIssue(code, data: data, provider: "openrouter"))
         }
-        let root = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return ModelCatalogFetch(
-            models: try parseModelsResponse(root),
-            isComplete: responseIsComplete(root)
-        )
+        let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        return try parseModelsResponse(root)
     }
 
-    private static func parseModel(_ row: [String: Any]) throws -> ProviderModelInfo? {
-        guard let rawID = row["id"] as? String else { return nil }
-        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty, !id.hasPrefix("~") else { return nil }
-        guard modelCanReturnText(row) else { return nil }
-
-        let name = ((row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines))
-            .flatMap { $0.isEmpty ? nil : $0 }
-            ?? id
-        let context = positiveInt(row["context_length"])
-            ?? positiveInt((row["top_provider"] as? [String: Any])?["context_length"])
-            ?? 0
-        let architecture = row["architecture"] as? [String: Any]
-        let inputModalities = stringSet(architecture?["input_modalities"])
-        let supportedParameters = stringSet(row["supported_parameters"])
-        let reasoning = try reasoningControls(row)
-
+    private static func parseModel(_ row: [String: Any]) -> ProviderModelInfo? {
+        guard let rawID = row["id"] as? String,
+              let architecture = row["architecture"] as? [String: Any],
+              let inputs = architecture["input_modalities"] as? [String],
+              let parameters = row["supported_parameters"] as? [String],
+              let context = positiveInt(row["context_length"]) ?? positiveInt((row["top_provider"] as? [String: Any])?["context_length"]),
+              let reasoning = reasoningControls(row) else { return nil }
+        let id = ProviderRouter.normalizeModelIdStatic(rawID)
+        let inputModalities = Set(inputs.map { $0.lowercased() })
+        guard !id.isEmpty, inputModalities.contains("text"), modelCanReturnText(architecture) else { return nil }
+        let name = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let supportedParameters = Set(parameters.map { $0.lowercased() })
         return ProviderModelInfo(
             id: id,
-            name: name,
+            name: name.flatMap { $0.isEmpty ? nil : $0 } ?? id,
             context_length: context,
             supports_streaming: true,
             supports_vision: inputModalities.contains("image"),
@@ -187,41 +177,34 @@ public enum OpenRouterModelCatalog {
         )
     }
 
-    private static func reasoningControls(_ row: [String: Any]) throws -> (defaultEffort: String, efforts: [String]) {
+    private static func reasoningControls(_ row: [String: Any]) -> (defaultEffort: String, efforts: [String])? {
         guard let raw = row["reasoning"], !(raw is NSNull) else { return ("default", ["default"]) }
-        func invalid() -> LLMError {
-            .providerError(message: "OpenRouter returned invalid reasoning controls for \(row["id"] ?? "a model"). Refresh its model catalog in Providers.")
-        }
-        guard let reasoning = raw as? [String: Any] else { throw invalid() }
+        guard let reasoning = raw as? [String: Any] else { return nil }
         let gatewayEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
         let efforts: [String]
         if reasoning["supported_efforts"] is NSNull {
             efforts = gatewayEfforts
         } else if let raw = reasoning["supported_efforts"] {
-            guard let declared = raw as? [String], declared.allSatisfy(gatewayEfforts.contains) else { throw invalid() }
+            guard let declared = raw as? [String], declared.allSatisfy(gatewayEfforts.contains) else { return nil }
             efforts = declared
         } else { efforts = [] }
-        if let mandatory = reasoning["mandatory"], !(mandatory is Bool) { throw invalid() }
+        if let mandatory = reasoning["mandatory"], !(mandatory is Bool) { return nil }
         let supported = reasoning["mandatory"] as? Bool == true ? efforts.filter { $0 != "none" } : efforts
         let defaultEffort: String
         if let raw = reasoning["default_effort"], !(raw is NSNull) {
             guard let declared = raw as? String, gatewayEfforts.contains(declared),
-                  supported.isEmpty || supported.contains(declared) || (declared == "none" && reasoning["mandatory"] as? Bool != true) else { throw invalid() }
+                  supported.isEmpty || supported.contains(declared) || (declared == "none" && reasoning["mandatory"] as? Bool != true) else { return nil }
             defaultEffort = supported.contains(declared) ? declared : "default"
         } else { defaultEffort = "default" }
         return (defaultEffort, ["default"] + supported)
     }
 
-    private static func modelCanReturnText(_ row: [String: Any]) -> Bool {
-        guard let architecture = row["architecture"] as? [String: Any] else { return false }
-        let outputModalities = stringSet(architecture["output_modalities"])
-        if outputModalities.isEmpty {
-            if let modality = architecture["modality"] as? String {
-                return modality.lowercased().contains("text")
-            }
-            return false
+    private static func modelCanReturnText(_ architecture: [String: Any]) -> Bool {
+        if let outputs = architecture["output_modalities"] as? [String], !outputs.isEmpty {
+            return outputs.contains { $0.lowercased() == "text" }
         }
-        return outputModalities.contains("text")
+        guard let modality = architecture["modality"] as? String else { return false }
+        return modality.lowercased().components(separatedBy: "->").last?.split(separator: "+").contains("text") == true
     }
 
     private static func sortModels(_ models: [ProviderModelInfo]) -> [ProviderModelInfo] {
@@ -256,13 +239,6 @@ public enum OpenRouterModelCatalog {
             .appendingPathComponent("openrouter-models-cache.json")
     }
 
-    static func cacheFault(dataRoot: URL) -> String? {
-        do {
-            return try cache.currentCache(dataRoot: dataRoot) == nil
-                ? "OpenRouter model catalog is not available. Refresh its models in Providers." : nil
-        } catch { return error.localizedDescription }
-    }
-
     private static let decodedCache = ModelCatalogDecodeCache()
 
     private static func readDecodedCache(dataRoot: URL) throws -> DecodedModelCatalog? {
@@ -275,12 +251,7 @@ public enum OpenRouterModelCatalog {
         guard case .array(let rows)? = obj["models"] else {
             return nil
         }
-        let isComplete: Bool?
-        if case .bool(let complete)? = obj["complete"] {
-            isComplete = complete
-        } else {
-            isComplete = nil
-        }
+        let isComplete = obj["complete"]?.boolValue
         let models = rows.compactMap { value -> ProviderModelInfo? in
             guard case .object(let row) = value,
                   let id = row["id"]?.trimmedString,
@@ -316,41 +287,21 @@ public enum OpenRouterModelCatalog {
             )
         }
         guard models.count == rows.count else { return nil }
-        let fetchedAt: Date?
-        if case .string(let raw)? = obj["updated_at"] {
-            fetchedAt = ISO8601DateFormatter().date(from: raw)
-        } else {
-            fetchedAt = nil
-        }
-        return DecodedModelCatalog(models: sortModels(models), isComplete: isComplete, fetchedAt: fetchedAt,
+        let fetchedAt = obj["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
+        let usable = models.filter { $0.context_length > 0 }
+        return DecodedModelCatalog(models: sortModels(usable), isComplete: usable.count == models.count ? isComplete : false, fetchedAt: fetchedAt,
                                    credentialBinding: obj["credential_binding"]?.stringValue)
     }
 
-    private static func stringSet(_ value: Any?) -> Set<String> {
-        guard let array = value as? [Any] else { return [] }
-        return Set(array.compactMap { ($0 as? String)?.lowercased() })
-    }
-
     private static func positiveInt(_ value: Any?) -> Int? {
-        if let i = value as? Int, i > 0 { return i }
-        if let i = value as? Int64, i > 0 { return Int(exactly: i) }
-        if let d = value as? Double, d > 0 { return Int(exactly: d.rounded(.towardZero)) }
-        if let s = value as? String, let d = Double(s), d > 0 { return Int(exactly: d.rounded(.towardZero)) }
-        return nil
+        guard let value, let number = JSONValue(fromFoundation: value).numberValue(coercingStrings: true, finiteOnly: true),
+              number > 0 else { return nil }
+        return Int(exactly: number)
     }
 
     private static func pricePer1K(_ value: Any?) -> Double? {
-        let raw: Double?
-        if let d = value as? Double {
-            raw = d
-        } else if let i = value as? Int {
-            raw = Double(i)
-        } else if let s = value as? String {
-            raw = Double(s)
-        } else {
-            raw = nil
-        }
-        guard let raw else { return nil }
-        return raw * 1000
+        guard let value, let rate = JSONValue(fromFoundation: value).numberValue(coercingStrings: true, finiteOnly: true),
+              rate >= 0, (rate * 1000).isFinite else { return nil }
+        return rate * 1000
     }
 }

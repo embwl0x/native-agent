@@ -143,7 +143,7 @@ extension AppToolExecutor {
     @MainActor
     func runChatSessionAction(
         verb: String, input: [String: JSONValue], surface: String, host: any QuietToolHost, turn: Turn
-    ) async -> JSONValue {
+    ) async throws -> JSONValue {
         guard let posture = await Self.freshQuietPosture(
             dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         ) else { return Self.unreadablePostureFailure() }
@@ -152,16 +152,13 @@ extension AppToolExecutor {
         do { reachesUser = try await Self.reachesUser(surface: surface, fullMac: posture.name == Self.fullMacModeName,
                                                dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) }
         catch { return ChatToolOutcome.failure(error: error, tool: "chat_session", effects: ToolFailureError.Effects.none) }
-        let answer = await host.runChatSession(verb: verb, input: input, reachesUser: reachesUser, turn: turn)
+        let answer = try await host.runChatSession(verb: verb, input: input, reachesUser: reachesUser, turn: turn)
         guard case .object(var body) = answer else {
             return Self.failure("handler_result_missing", "The conversation handler returned no structured result; its effects are unknown.",
                 extra: ["effects": .string("unknown"), "verb": .string(verb), "remedy": .object(["kind": .string("inspect"),
                     "instruction": .string("Read the conversation's current state before another change."),
                     "next_call": .object(["tool": .string("app"), "input": .object(["page": .string("chat"), "item": input["session_id"] ?? .string("")])])])])
         }
-        body["verb"] = .string(verb)
-        body["trust_mode"] = .string(posture.name)
-        body["surface"] = .string(surface)
         body["decided_by"] = .string("agent")
         return .object(body)
     }
@@ -172,8 +169,7 @@ extension AppToolExecutor {
         let content = fields["content"]?.arrayValue ?? []
         let settings = fields["settings"]?.arrayValue ?? []
         let conversation = fields["conversation"]?.objectValue
-        let reads = content + settings + [fields["item"], fields["conversation"],
-                                                  conversation?["session_history"], conversation?["live"]].compactMap { $0 }
+        let reads = content + settings + [fields["item"], fields["conversation"], conversation?["live"]].compactMap { $0 }
         if fields["status"] == .string("ok"), reads.contains(where: { part in
             guard case .object(let row) = part, row["card"] == nil else { return false }
             let reply = ToolResult(part)
@@ -200,7 +196,7 @@ extension AppToolExecutor {
             do {
                 if case .object(let listed) = try await setting.catalogRow(host: { self.quietHost() },
                     dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) {
-                    let kept = compact ? ["id", "choices", "owner_only"] + (setting.mindOwned ? ["note"] : [])
+                    let kept = compact ? ["id", "choices", "owner_only"] + (setting.independentOfTrust ? ["note"] : [])
                         : ["id", "label", "type", "choices", "note", "writable", "owner_only"]
                     var row = listed.filter { kept.contains($0.key) }
                     if compact, setting.ownerOnly || listed["writable"] == .bool(false) { row["writable"] = listed["writable"] }
@@ -226,22 +222,7 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    func runAppPageRead(input: [String: JSONValue], turn: Turn) async -> JSONValue {
-        let requested = JSONValue.trimmedStringOrEmpty(input["page"])
-        if requested.lowercased() == "context" { return await presentation.contextReceiptRead(input: input) }
-        if requested.lowercased() == "agent_view" { return await presentation.agentViewRead(input: input) }
-        let current = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "current"
-        let lookup = current ? (page: presentation.currentPage, pages: [], failure: nil) : await presentation.page(named: requested)
-        if let failure = lookup.failure {
-            return ChatToolOutcome.failure(error: failure, tool: "app", effects: ToolFailureError.Effects.none)
-        }
-        guard let page = lookup.page else {
-            if current {
-                return Self.doorRefusal("app_window_unavailable", "No app window is showing a page right now.",
-                    remedy: "select_page", "Read the page index and name a page instead of current.", next: [:])
-            }
-            return Self.unknownPageFailure(requested, pages: lookup.pages.map(\.id))
-        }
+    func runAppPageRead(_ page: QuietToolPage, turn: Turn) async -> JSONValue {
         guard let appModel = quietHost() else { return Self.unattachedFailure() }
 
         let content = await appModel.pageRead(page, turn: turn)
@@ -261,7 +242,7 @@ extension AppToolExecutor {
         ]
         if settingRows.count > Self.compactSettingsAfter {
             fields["settings_read"] = .string("""
-                Each setting is listed by what a change needs; app {page:"\(page.id)", item:"<setting id>"} reads its label, type and note.
+                app {page:"\(page.id)", item:"<setting id>"} gives label, type, choices and note.
                 """)
         }
         return Self.pageReadResult(page: page.id, fields: fields)
@@ -271,7 +252,6 @@ extension AppToolExecutor {
     private struct GatedSetting {
         let setting: QuietSetting
         let host: any QuietToolHost
-        let posture: QuietPosture?
         let value: JSONValue
         let request: String?
         let restoresPrevious: Bool
@@ -332,12 +312,12 @@ extension AppToolExecutor {
             }
             request = JSONValue.trimmedStringOrEmpty(receipt["user_request"])
             restoresPrevious = true
-        } else if !setting.mindOwned, !decided,
+        } else if !setting.independentOfTrust, !decided,
                   await Self.freshQuietPosture()?.name != Self.fullMacModeName {
             let quoted = JSONValue.trimmedStringOrEmpty(input["because"] ?? input["__because"])
             let value = input["value"] ?? .null
             if let asked = await turn.personsAsk?() {
-                request = asked
+                request = asked.words
             } else if quoted.split(whereSeparator: \.isWhitespace).count >= 3,
                let restores = await turn.settingRequestEvidence?(setting.id, value, currentValue, quoted) {
                 request = quoted
@@ -356,7 +336,7 @@ extension AppToolExecutor {
         }
 
         var posture: QuietPosture?
-        if !setting.mindOwned {
+        if !setting.independentOfTrust {
             posture = await Self.freshQuietPosture()
             if posture == nil, !decided {
                 return refuse(Self.unreadablePostureFailure(extra: [
@@ -407,7 +387,7 @@ extension AppToolExecutor {
                 return refuse(await Self.settingWriteFailure(error, setting, requestedValue, host: appModel, detail: ["effects": .string("none")]))
             }
         }
-        return .success(GatedSetting(setting: setting, host: appModel, posture: posture, value: requestedValue, request: request,
+        return .success(GatedSetting(setting: setting, host: appModel, value: requestedValue, request: request,
             restoresPrevious: restoresPrevious, decided: decided, write: write))
     }
 
@@ -449,8 +429,10 @@ extension AppToolExecutor {
             "label": .string(setting.label),
             "requested_value": requestedValue,
         ]
-        do { extra["current_value"] = try await setting.read(host) }
-        catch { extra["readback_failure"] = settingReadFailure(error, setting: setting) }
+        if !setting.readsAnotherDevice {
+            do { extra["current_value"] = try await setting.read(host) }
+            catch { extra["readback_failure"] = settingReadFailure(error, setting: setting) }
+        }
         switch error {
         case QuietSettingError.badValue, QuietSettingError.users: break
         default: extra["effects"] = .string("unknown")
@@ -485,28 +467,29 @@ extension AppToolExecutor {
                 extra: ["requested": .string(requested), "known": .array(try SettingsActions.all(host: appModel).map { .string($0.id) })])
         }
         do {
-            var reply: [String: JSONValue] = ["status": .string("ok"), "effects": .string("none"), "read_only": .bool(true),
-                            "setting": .string(setting.id), "page": .string(setting.page), "label": .string(setting.label),
-                            "kind": .string(setting.kind.rawValue), "value": try await setting.read(appModel)]
-            if setting.kind == .boolean { reply["accepted_values"] = .array([.bool(false), .bool(true)]) }
-            let posture = setting.mindOwned ? nil
+            var entry = SettingEntry(setting)
+            entry.value = try await setting.read(appModel)
+            entry.kind = setting.kind.rawValue
+            let posture = setting.independentOfTrust ? nil
                 : await Self.freshQuietPosture(dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
             if case .object(let catalog) = try await setting.catalogRow(host: { self.quietHost() },
                 dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) {
-                for key in ["choices", "note", "writable", "owner_only", "refusal"] {
-                    reply[key] = catalog[key]
-                }
+                entry.choices = catalog["choices"]?.arrayValue?.compactMap(\.stringValue)
+                entry.note = catalog["note"]?.stringValue
+                entry.writable = catalog["writable"]?.boolValue
+                entry.ownerOnly = catalog["owner_only"]?.boolValue
+                entry.refusal = catalog["refusal"]?.stringValue
             }
-            if !setting.mindOwned, let posture {
+            if !setting.independentOfTrust, let posture {
                 if !posture.changesAllowed {
-                    reply["writable"] = .bool(false)
-                    reply["refusal"] = .string("\(posture.name) permits reads only. The user changes this in Trust.")
+                    entry.writable = false
+                    entry.refusal = "\(posture.name) permits reads only. The user changes this in Trust."
                 }
-            } else if !setting.mindOwned {
-                reply["writable"] = .bool(false)
-                reply["refusal"] = .string("The saved Trust policy is unreadable; no setting change is authorized.")
+            } else if !setting.independentOfTrust {
+                entry.writable = false
+                entry.refusal = "The saved Trust policy is unreadable; no setting change is authorized."
             }
-            return .object(reply)
+            return try entry.answer(status: "ok", ["effects": .string("none"), "read_only": .bool(true)])
         } catch { return Self.settingReadFailure(error, setting: setting) }
         } catch { return Self.settingReadFailure(error, requestedSetting: requested) }
     }
@@ -518,9 +501,9 @@ extension AppToolExecutor {
         case .failure(let refusal): return refusal.answer
         case .success(let ready): gated = ready
         }
-        let (setting, appModel, posture, requestedValue, write) = (gated.setting, gated.host, gated.posture, gated.value, gated.write)
+        let (setting, appModel, requestedValue, write) = (gated.setting, gated.host, gated.value, gated.write)
 
-        let before: JSONValue?
+        var before: JSONValue?
         do { before = try await setting.readBeforeWrite(appModel, repairing: execution.undoReceipt == nil) }
         catch { return Self.settingReadFailure(error, setting: setting) }
         let writeDetail = QuietWriteDetail()
@@ -541,8 +524,14 @@ extension AppToolExecutor {
         }
         let detail = writeDetail.take()
         let after: JSONValue
-        do { after = try await setting.read(appModel) }
-        catch {
+        do {
+            if let change = writeDetail.phoneChange {
+                before = change.before
+                after = change.after
+            } else {
+                after = try await setting.read(appModel)
+            }
+        } catch {
             return await Self.settingWriteFailure(error, setting, requestedValue, host: appModel,
                 detail: detail.merging(["effects": .string("unknown")]) { _, new in new })
         }
@@ -556,33 +545,23 @@ extension AppToolExecutor {
             }
         }
 
-        var receipt: [String: JSONValue] = [
-            "status": .string("ok"),
-            "changed": .bool(before != after),
-            "page": .string(setting.page),
-            "setting": .string(setting.id),
-            "label": .string(setting.label),
-            "new_value": after,
-            "surface": .string(surface),
-            "note": .string(
-                "Set through the same in-process action the page's own control takes, so the page shows it now. "
-                + "Nothing was brought forward and no click was synthesized."),
-        ]
-        receipt["old_value"] = before
+        var entry = SettingEntry(setting)
+        entry.changed = before != after
+        entry.newValue = after
+        entry.oldValue = before
+        entry.shownOn = setting.shownOn
         if before == nil {
-            receipt["undo_unavailable"] = .string("The old setting was unreadable."
-                + (keptAside.map { " It is kept aside as \($0)." } ?? ""))
+            entry.undoUnavailable = "The old setting was unreadable." + (keptAside.map { " It is kept aside as \($0)." } ?? "")
         }
-        if let posture { receipt["trust_mode"] = .string(posture.name) }
-        for (key, value) in detail { receipt[key] = value }
-        if let request = gated.request {
-            receipt["user_request"] = .string(request)
-            receipt["decided_by"] = .string("agent")
-        }
+        entry.take(detail)
+        entry.userRequest = gated.request
+        var receipt: [String: JSONValue] = [:]
+        if gated.request != nil { receipt["decided_by"] = .string("agent") }
         if gated.decided {
             receipt["decided_by"] = .string("person")
-            receipt["undo_unavailable"] = .string("The user decided this change; changing it back is theirs to decide.")
+            entry.undoUnavailable = "The user decided this change; changing it back is theirs to decide."
         }
-        return .object(receipt)
+        do { return try entry.answer(status: "ok", receipt) }
+        catch { return Self.settingReadFailure(error, setting: setting) }
     }
 }

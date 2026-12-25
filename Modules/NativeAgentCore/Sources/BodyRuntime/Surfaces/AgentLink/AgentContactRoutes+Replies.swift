@@ -53,7 +53,7 @@ extension AgentContactRoutes {
                 "coverage": ["complete": true, "scope": "retained_reply_receipts"],
                 "detail": "This contact has no retained reply under these ids. A missing receipt does not prove failure or authorize replay."], nil)
         } catch {
-            let detail = (error as? AgentContactFailure)?.message ?? error.localizedDescription
+            let detail = error.localizedDescription
             return (["status": "unavailable", "retrieval_result_class": "failed", "evidence": "canonical_task_unreadable",
                 "detail": "Retained task or conversation could not be read: \(detail). Preserve the saved evidence; do not resend automatically."], nil)
         }
@@ -85,38 +85,13 @@ extension AgentContactRoutes {
         return { Task { await transmission.record(task, tasks: tasks) } }
     }
 
-    static func writeWaitedReply(conn: NWConnection, ack: [String: Any], taskID: String, requestID: String,
+    static func writeWaitedReply(conn: NWConnection, ack: [String: String], taskID: String, requestID: String,
                                          sessionID: String, owner: String, tasks: AgentContactTasks,
                                          wait: (seconds: Int, progressToken: NativeAgentMCPWire.ID?),
                                          project: @escaping @Sendable (Int, [String: Any]) -> [String: Any],
                                          settle: (@Sendable (Bool) -> Void)?) async {
         var carriedHeld = false
-        defer { settle?(carriedHeld) }
-        let ackData: Data
-        do { ackData = try JSONSerialization.data(withJSONObject: ack) }
-        catch {
-            BridgeCore.writeJSON(conn, status: 500, obj: ["error": "acknowledgment_encoding_failed", "detail": error.localizedDescription])
-            return
-        }
-        carriedHeld = await writeWaitedReplyBody(conn: conn, ackData: ackData, taskID: taskID, requestID: requestID,
-            sessionID: sessionID, owner: owner, tasks: tasks, wait: wait, project: project)
-        conn.cancel()
-    }
-
-    private static func writeWaitedReplyBody(conn: NWConnection, ackData: Data, taskID: String, requestID: String,
-                                             sessionID: String, owner: String, tasks: AgentContactTasks,
-                                             wait: (seconds: Int, progressToken: NativeAgentMCPWire.ID?),
-                                             project: @escaping @Sendable (Int, [String: Any]) -> [String: Any]) async -> Bool {
-        let ack: [String: Any]
-        do {
-            guard let object = try JSONSerialization.jsonObject(with: ackData) as? [String: Any] else {
-                throw AgentContactFailure(code: -32603, message: "The retained acknowledgment is not an object")
-            }
-            ack = object
-        } catch {
-            BridgeCore.writeJSON(conn, status: 500, obj: ["error": "acknowledgment_decoding_failed", "detail": error.localizedDescription])
-            return false
-        }
+        defer { conn.cancel(); settle?(carriedHeld) }
         @Sendable func send(_ data: Data) async -> Bool {
             do { try await AgentContactSSE.send(data, on: conn); return true }
             catch { return false }
@@ -129,7 +104,7 @@ extension AgentContactRoutes {
         }
         let token = wait.progressToken
         if token != nil, await !send(Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n".utf8)) {
-            return false
+            return
         }
         var retrievalFailure: String?
         do {
@@ -156,7 +131,7 @@ extension AgentContactRoutes {
                 }
             }
         } catch { retrievalFailure = "The retained task could not be watched: " + error.localizedDescription }
-        var receipt = ack
+        var receipt: [String: Any] = ack
         var fetchedTask: AgentContactTask?
         if retrievalFailure == nil {
             do {
@@ -183,11 +158,11 @@ extension AgentContactRoutes {
             }
         } catch {
             nativeLog("Contact result could not be encoded: %@", error.localizedDescription)
-            return false
+            return
         }
         let sent = await send(data)
         if sent, let fields = NativeAgentMCPWire.replyFields(response) { fetched(fields, task: fetchedTask, tasks: tasks)?() }
-        return sent && response["error"] == nil
+        carriedHeld = sent && response["error"] == nil
     }
 
     private static func untilSettled(seconds: Int, _ watch: @escaping @Sendable () async -> Void) async {

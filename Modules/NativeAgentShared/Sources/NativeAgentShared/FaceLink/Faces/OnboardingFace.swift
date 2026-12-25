@@ -21,14 +21,18 @@ public enum OnboardingDisposition: String, Codable, Sendable {
 }
 
 public struct OnboardingFace: FaceValue {
+    public static let arrivingItem = "arrival.progress"
     public var disposition: OnboardingDisposition
     public var agentName: String?
     public var abilityOverview: [PartFace.Row]
+    public var copies: [PartFace.Row]
     public var state: FaceReadState
-    public init(disposition: OnboardingDisposition, agentName: String?, abilityOverview: [PartFace.Row], state: FaceReadState) {
+    public init(disposition: OnboardingDisposition, agentName: String?, abilityOverview: [PartFace.Row], copies: [PartFace.Row] = [],
+                state: FaceReadState) {
         self.disposition = disposition
         self.agentName = agentName
         self.abilityOverview = abilityOverview
+        self.copies = copies
         self.state = state
     }
 }

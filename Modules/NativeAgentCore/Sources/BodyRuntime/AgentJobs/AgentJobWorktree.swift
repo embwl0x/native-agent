@@ -126,46 +126,51 @@ extension AgentJobs {
             }
             captured.patch = patch.path
             captured.patchBytes = bytes
-            let made = try register(patch, job.provenance)
+            let made = try await register(patch, job.provenance)
             return (captured, .init(path: patch.path, ref: made.ref, version: made.version))
         } catch { return (captured, .init(path: patch.path, refusal: error.localizedDescription)) }
     }
 
-    static func diffView(_ job: AgentJob) -> JSONValue? {
-        guard let worktree = job.worktree else { return nil }
-        var fields: [String: JSONValue] = ["worktree": .string(worktree.path), "branch": .string(worktree.branch), "base": .string(worktree.base)]
-        if let place = job.place { fields["repo"] = .string(place.path) }
-        if let head = worktree.head { fields["head"] = .string(head) }
-        if let files = worktree.files {
-            fields["file_count"] = .int(Int64(files.count))
-            fields["files"] = .array(files.prefix(200).map(JSONValue.string))
-            if files.count > 200 { fields["files_shown"] = .int(200) }
-        } else if job.state.isTerminal {
-            fields["captured"] = .string("No branch snapshot was recorded for this job. The worktree retains its changes.")
+    static func changes(in worktree: AgentJob.Worktree) async -> Result<[String], JobDoorFailure> {
+        func read(_ args: [String]) async -> Result<[String], JobDoorFailure> {
+            let ran = await git(["--no-optional-locks"] + args, worktree.path)
+            guard ran.status == 0 else { return .failure(JobDoorFailure("Git could not compare it with its base: \(BuilderWorktreeAllocator.detail(ran))")) }
+            return .success(ran.stdout.split(separator: "\0").map(String.init))
         }
-        if let patch = worktree.patch {
-            var row: [String: JSONValue] = ["bytes": worktree.patchBytes.map { JSONValue.int(Int64($0)) } ?? .null]
-            if let made = job.deliverables.last(where: { $0.path == patch }) {
-                if let ref = made.ref { row["make_ref"] = .string(ref) }
-                if let version = made.version { row["version"] = .int(Int64(version)) }
-                if let refusal = made.refusal { row["not_registered"] = .string(refusal); row["path"] = .string(patch) }
-            }
-            fields["patch"] = .object(row)
-        }
-        if let applied = worktree.applied { fields["applied"] = .string(applied) }
-        if worktree.discarded == true { fields["discarded"] = .bool(true) }
-        let args: JSONValue = .object(["job": .string(job.id)])
-        if job.state.isTerminal, worktree.discarded != true {
-            if worktree.applied == nil, worktree.files?.isEmpty == false {
-                fields["apply_with"] = .object(["action": .string("agent.apply"), "args": args])
-            }
-            fields["discard_with"] = .object(["action": .string("agent.discard"), "args": args])
-        }
-        return .object(fields)
+        let changed = await read(["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--ignore-submodules=all", worktree.base])
+        guard case .success(let tracked) = changed else { return changed }
+        let found = await read(["ls-files", "--others", "--exclude-standard", "-z"])
+        guard case .success(let added) = found else { return found }
+        return .success(tracked + added)
     }
 
+    static func diffView(_ job: AgentJob) -> JobEntry.Diff? {
+        guard let worktree = job.worktree else { return nil }
+        var diff = JobEntry.Diff(worktree: worktree.path, branch: worktree.branch, base: worktree.base, repo: job.place?.path, head: worktree.head,
+                                 applied: worktree.applied, discarded: worktree.discarded == true ? true : nil)
+        if let files = worktree.files {
+            diff.fileCount = files.count
+            diff.files = Array(files.prefix(200))
+        } else if job.state.isTerminal {
+            diff.captured = "No branch snapshot was recorded for this job. The worktree retains its changes."
+        }
+        if let path = worktree.patch {
+            var patch = JobEntry.Patch(bytes: worktree.patchBytes)
+            if let made = job.deliverables.last(where: { $0.path == path }) {
+                patch.piece = made.ref.map { .init(ref: $0, version: made.version, madeBy: nil) }
+                if let refusal = made.refusal { (patch.notRegistered, patch.path) = (refusal, path) }
+            }
+            diff.patch = patch
+        }
+        let args: [String: JSONValue] = ["job": .string(job.id)]
+        if job.state.isTerminal, worktree.discarded != true {
+            if worktree.applied == nil, worktree.files?.isEmpty == false { diff.applyWith = ActionCall(action: "agent.apply", args: args) }
+            diff.discardWith = ActionCall(action: "agent.discard", args: args)
+        }
+        return diff
+    }
 
-    public static func apply(_ id: String, dataRoot: URL, git hands: AgentJobGit) async -> JSONValue {
+    public static func apply(_ id: String, dataRoot: URL, git hands: AgentJobGit) async throws -> JSONValue {
         let store = AgentJobStore(dataRoot: dataRoot)
         let job: AgentJob
         do { job = try store.job(id) } catch { return refusedHands("unknown_job", "\(error.localizedDescription) Nothing was merged.", job: id) }
@@ -219,9 +224,10 @@ extension AgentJobs {
         let already = await git(["merge-base", "--is-ancestor", head, "HEAD"], repo)
         switch already.status {
         case 0:
-            recordApplied(id, before.trimmed, store: store, dataRoot: dataRoot)
-            return .object(["status": .string("already_applied"), "effects": .string("none"), "job": .string(id), "commit": .string(before.trimmed),
-                            "detail": .string("\(current.trimmed) already holds \(worktree.branch). Nothing was merged again.")])
+            let gap = recordApplied(id, before.trimmed, store: store)
+            return try JobMerge(job: id, branch: worktree.branch, into: current.trimmed, commit: before.trimmed,
+                detail: "\(current.trimmed) already holds \(worktree.branch). Nothing was merged again." + (gap.map { " " + $0 } ?? ""))
+                .answer(status: "already_applied", ["effects": .string("none")])
         case 1: break
         default: return unread("Whether \(current.trimmed) holds \(worktree.branch)", already)
         }
@@ -242,22 +248,20 @@ extension AgentJobs {
             result["into"] = .string(current.trimmed)
             return .object(result)
         }
-        var fields: [String: JSONValue] = ["status": .string("applied"), "effects": .string("occurred"), "job": .string(id),
-            "branch": .string(worktree.branch), "into": .string(current.trimmed), "files": .int(Int64(files.count)), "git": ran]
+        var made = JobMerge(job: id, branch: worktree.branch, into: current.trimmed, fileCount: files.count,
+                            detail: "Your Git call merged \(worktree.branch) into \(current.trimmed).", git: ran)
         let merged = await git(["rev-parse", "--verify", "HEAD^{commit}"], repo)
         if merged.status == 0 {
-            fields["commit"] = .string(merged.trimmed)
-            recordApplied(id, merged.trimmed, store: store, dataRoot: dataRoot)
+            made.commit = merged.trimmed
+            made.recordingFailure = recordApplied(id, merged.trimmed, store: store)
         } else {
-            let failure = "The successful merge's commit could not be recorded: " + BuilderWorktreeAllocator.detail(merged)
-            fields["recording_failure"] = .string(failure)
-            owe(id, "read its merged commit", JobDoorFailure(failure), store: store, dataRoot: dataRoot)
+            made.recordingFailure = "The successful merge's commit could not be read: " + BuilderWorktreeAllocator.detail(merged)
+                + ". agent.apply again finds the merge in Git and records it; nothing is merged twice."
         }
-        fields["detail"] = .string("Your Git call merged \(worktree.branch) into \(current.trimmed).")
-        return .object(fields)
+        return try made.answer(status: "applied", ["effects": .string("occurred")])
     }
 
-    public static func discard(_ id: String, dataRoot: URL) async -> JSONValue {
+    public static func discard(_ id: String, dataRoot: URL) async throws -> JSONValue {
         let store = AgentJobStore(dataRoot: dataRoot)
         let job: AgentJob
         do { job = try store.job(id) } catch { return refusedHands("unknown_job", "\(error.localizedDescription) Nothing was removed.", job: id) }
@@ -269,27 +273,28 @@ extension AgentJobs {
                                 job: id)
         }
         guard worktree.discarded != true else {
-            return .object(["status": .string("already_discarded"), "effects": .string("none"), "job": .string(id),
-                            "detail": .string("\(id) was already discarded. Nothing was removed.")])
+            return try JobDiscard(job: id, detail: "\(id) was already discarded. Nothing was removed.")
+                .answer(status: "already_discarded", ["effects": .string("none")])
         }
         switch await BuilderWorktreeAllocator.shared.discard(identity: id, repo: place.path, configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot)) {
         case .failed(let reason, let detail, let removed):
             let gone = removed ? "Its worktree \(worktree.path) was removed; its branch \(worktree.branch) stays." : "Nothing was removed."
             return failedHands("\(id) could not be discarded (\(reason)): \(detail) \(gone)", effects: removed ? "occurred" : "none", job: id)
         case .discarded(let removedWorktree, let deletedBranch, let note):
+            var gap = ""
             do { try store.update(id) { $0.worktree?.discarded = true } }
-            catch { owe(id, "record its discard", error, store: store, dataRoot: dataRoot) }
+            catch { gap = " Its job could not be marked discarded: \(error.localizedDescription) agent.discard again marks it." }
             let kept = job.deliverables.first { $0.path == worktree.patch }?.ref.map { " Its patch stays in Make as \($0)." } ?? ""
             let words = [removedWorktree ? "Removed its worktree \(worktree.path)." : "Its worktree was already gone.",
                          deletedBranch ? "Deleted its branch \(worktree.branch)." : "Its branch was already gone."].joined(separator: " ")
-            return .object(["status": .string("discarded"), "effects": .string(removedWorktree || deletedBranch ? "occurred" : "none"), "job": .string(id),
-                            "detail": .string(words + kept + (note.map { " " + $0 } ?? ""))])
+            return try JobDiscard(job: id, detail: words + kept + (note.map { " " + $0 } ?? "") + gap)
+                .answer(status: "discarded", ["effects": .string(removedWorktree || deletedBranch ? "occurred" : "none")])
         }
     }
 
-    private static func recordApplied(_ id: String, _ commit: String, store: AgentJobStore, dataRoot: URL) {
-        do { try store.update(id) { $0.worktree?.applied = commit } }
-        catch { owe(id, "record its merge", error, store: store, dataRoot: dataRoot) }
+    private static func recordApplied(_ id: String, _ commit: String, store: AgentJobStore) -> String? {
+        do { try store.update(id) { $0.worktree?.applied = commit }; return nil }
+        catch { return "Its job could not be marked merged: \(error.localizedDescription) agent.apply again marks it; nothing is merged twice." }
     }
 
     private static func refusedHands(_ reason: String, _ detail: String, job: String, extra: [String: JSONValue] = [:]) -> JSONValue {

@@ -1,15 +1,28 @@
 import Foundation
-import OSLog
 import Observation
 import NativeAgentShared
-// Blueprint: | `AppModel+ChatSessions.swift` | Local drafts with attachments held from the moment they arrive, one submission per session, each sent message shown from Enter until its conversation carries it or the body refuses it, a conversation spoken in from here never the empty room until the body refuses every send in it before accepting one or counts its messages, and a cleared conversation's marks and unsent bubbles from before the clear forgotten, body-confirmed selection and composer compare-and-set calls |
+// Blueprint: | `AppModel+ChatSessions.swift` | Local drafts with attachments held from the moment they arrive, a failed or gone one remembered only while something holds it and replaced by its own name attached again, a conversation spoken in from here never the empty room until nothing sent stands in it or the body counts its messages, and a cleared conversation's marks and sent bubbles from before the clear forgotten, and composer compare-and-set calls |
 
 @MainActor
 extension AppModel {
+    subscript(draftIn place: String) -> ChatComposerDraft? {
+        get {
+            access(keyPath: \.[draftIn: place])
+            return chatComposerDrafts[place]
+        }
+        set {
+            withMutation(keyPath: \.[draftIn: place]) { chatComposerDrafts[place] = newValue }
+        }
+    }
+
     func composerDraft(for sessionId: String) -> ChatComposerDraft {
         if let draft = chatComposerDrafts[sessionId] { return draft }
         let draft = ChatComposerDraft(sessionId: sessionId)
-        chatComposerDrafts[sessionId] = draft
+        draft.wordsChanged = { [weak writing, weak picture] in
+            writing?.changed($0)
+            picture?.keepWords(in: $0.sessionId)
+        }
+        self[draftIn: sessionId] = draft
         return draft
     }
 
@@ -23,65 +36,55 @@ extension AppModel {
         if draft.text.isEmpty { draft.edit(text) }
     }
 
-    func chatDraft(for sessionId: String) -> String { composerDraft(for: sessionId).text }
-
     func holdChatAttachment(name: String, mimeType: String, in session: String) -> String {
+        if let gone = chatPendingAttachments[session]?.first(where: { $0.name == name && chatAttachmentFailures[$0.id] != nil }) {
+            chatAttachmentFailures[gone.id] = nil
+            return gone.id
+        }
         let id = UUID().uuidString
         chatPendingAttachments[session, default: []].append(
             FaceAttachment(id: id, name: name, mimeType: mimeType, byteCount: 0, resource: nil, bytes: nil))
         return id
     }
 
-    @discardableResult
-    func settleChatAttachment(_ id: String, as ready: FaceAttachment) -> Bool {
+    func settleChatAttachment(_ id: String, as ready: FaceAttachment) {
         for (session, held) in chatPendingAttachments {
             guard let index = held.firstIndex(where: { $0.id == id }) else { continue }
             chatPendingAttachments[session]?[index] = ready
-            return true
+            picture.keepWords(in: session)
+            return
         }
-        return false
+        for (session, sent) in chatSent {
+            for (position, message) in sent.enumerated() {
+                guard let index = message.attachments.firstIndex(where: { $0.id == id }) else { continue }
+                chatSent[session]?[position].attachments[index] = ready
+                picture.keepWords(in: session)
+                return
+            }
+        }
+        if ready.local != nil { picture.release([id]) }
     }
 
     func failChatAttachment(_ id: String, because reason: String) {
-        guard chatPendingAttachments.values.contains(where: { $0.contains { $0.id == id } }) else { return }
-        chatAttachmentFailures[id] = reason
+        if heldAttachments.contains(id) { chatAttachmentFailures[id] = reason }
     }
 
-    func beginChatSubmission(_ session: String) -> Bool { chatSubmittingSessions.insert(session).inserted }
-    func endChatSubmission(_ session: String) { chatSubmittingSessions.remove(session) }
+    func discardAttachment(_ id: String, in session: String) {
+        chatComposerDrafts[session]?.releaseSpokenWords([id])
+        chatPendingAttachments[session]?.removeAll { $0.id == id }
+        releaseAttachmentFailures()
+    }
 
-    func sendComposer(_ submitted: ComposerSnapshot, text: String, refused: @escaping @MainActor (String) -> Void) {
-        let session = submitted.session
-        if session == activeChatSessionId { WorkPaneState.shared.endPreviewChoice() }
-        _ = clearFaceAcceptedComposer(.init(submitted))
-        let messageID = UUID().uuidString
-        let submittedAt = Date()
-        chatSent[session, default: []].append(SendRequest(session: session, text: text, attachments: submitted.attachments,
-                                                          expectedSelection: nil, options: FaceSendOptions(hideUserBubble: false),
-                                                          messageID: messageID, submittedAt: submittedAt))
-        chatSpoken[session] = submittedAt
-        let earlier = chatSendTails[session]?.task
-        let id = UUID()
-        chatSubmittingSessions.insert(session)
-        chatSendTails[session] = (id, Task { @MainActor in
-            await earlier?.value
-            let acceptance = await startChatTurnForSession(text, attachments: submitted.attachments, sessionId: session, messageID: messageID)
-            if chatSendTails[session]?.id == id {
-                chatSendTails[session] = nil
-                chatSubmittingSessions.remove(session)
-            }
-            guard case .rejected(let message) = acceptance else {
-                if chatSpoken[session] != nil { chatAccepted[session] = submittedAt }
-                return
-            }
-            chatSent[session]?.removeAll { $0.messageID == messageID }
-            if chatAccepted[session] == nil, chatSent[session]?.isEmpty != false { chatSpoken[session] = nil }
-            let now = readFaceComposer(session: session)
-            composerDraft(for: session).edit(now.text.isEmpty ? submitted.text : submitted.text + "\n" + now.text)
-            let kept = Set(now.attachments.map(\.id))
-            chatPendingAttachments[session] = submitted.attachments.filter { !kept.contains($0.id) } + now.attachments
-            refused(message)
-        })
+    func releaseAttachmentFailures() {
+        guard !chatAttachmentFailures.isEmpty else { return }
+        let held = heldAttachments
+        chatAttachmentFailures = chatAttachmentFailures.filter { held.contains($0.key) }
+    }
+
+    var heldAttachments: Set<String> {
+        var held = Set(chatPendingAttachments.values.joined().lazy.map(\.id))
+        for message in chatSent.values.joined() { held.formUnion(message.attachments.lazy.map(\.id)) }
+        return held
     }
 
     func hearSessionCounts() {
@@ -90,7 +93,7 @@ extension AppModel {
         Task { [weak self] in
             for await list in lists {
                 guard let self else { return }
-                if let list { sessionsCounted(list) }
+                if let list { sessionsCounted(list); startedConversationsListed(list) }
             }
         }
     }
@@ -100,7 +103,8 @@ extension AppModel {
         let empty = Set(list.emptyIDs)
         let counted = Set(list.allIDs).subtracting(empty).subtracting(list.uncountedIDs)
         for (session, at) in chatLastCounted where empty.contains(session) {
-            forgetSpoken(session, before: at)
+            let pending = chatSent[session]?.lazy.filter { $0.standing == .sending }.map(\.submittedAt).min()
+            forgetSpoken(session, before: min(at, pending ?? at))
             chatLastCounted[session] = nil
         }
         for session in counted {
@@ -111,109 +115,27 @@ extension AppModel {
 
     func forgetSpoken(_ session: String, before cutoff: Date) {
         if let sent = chatSent[session] {
-            let kept = sent.filter { ($0.submittedAt ?? .distantPast) >= cutoff }
-            if kept != sent { chatSent[session] = kept.isEmpty ? nil : kept }
+            let kept = sent.filter { $0.submittedAt >= cutoff }
+            if kept.count != sent.count {
+                chatSent[session] = kept.isEmpty ? nil : kept
+                for message in sent where message.submittedAt < cutoff { chatSentAfter.removeValue(forKey: message.id) }
+                releaseAttachmentFailures()
+            }
         }
         if let at = chatSpoken[session], at < cutoff { chatSpoken[session] = nil }
         if let at = chatAccepted[session], at < cutoff { chatAccepted[session] = nil }
+        if chatSpoken[session] == nil, let last = chatSent[session]?.last(where: { $0.isShown }) {
+            chatSpoken[session] = last.submittedAt
+        }
     }
 
     @discardableResult
     func requestSkillBuild(starter: String = "Create a skill from this conversation: ") -> SkillBuildRequestPresentation.DraftOutcome {
         let session = activeChatSessionId
-        let outcome = SkillBuildRequestPresentation.build(activeSessionID: session, existingDraft: chatDraft(for: session))
+        let outcome = SkillBuildRequestPresentation.build(activeSessionID: session, existingDraft: chatComposerDrafts[session]?.text ?? "")
         if case .draftPrepared = outcome { injectChatDraft(starter, sessionId: session) }
         NotificationCenter.default.post(SkillBuildRequest(starter: starter))
         return outcome
-    }
-
-    private func moveUnassignedDraft(to session: String) {
-        guard !session.isEmpty else { return }
-        if let source = chatComposerDrafts[""], !source.text.isEmpty {
-            if chatComposerDrafts[session]?.dictating != true, chatComposerDrafts[session]?.text.isEmpty ?? true {
-                source.adopt(session: session)
-                chatComposerDrafts[session] = source
-                chatComposerDrafts[""] = nil
-            } else {
-                systemToasts.push(error: "An earlier unsent draft is kept separately. Start a new chat to move it into an empty composer.")
-                return
-            }
-        }
-        if let attachments = chatPendingAttachments.removeValue(forKey: ""), !attachments.isEmpty {
-            chatPendingAttachments[session, default: []].append(contentsOf: attachments)
-        }
-    }
-
-    func loadChatState() async {
-        guard activeChatSessionId.isEmpty else { await refreshChatFace(.session(activeChatSessionId)); return }
-        let generation = chatSelectionGeneration
-        chatRestoreIssue = nil
-        do {
-            let session = try acceptedConversation(await chatAct(.restoreConversation))
-            guard chatSelectionGeneration == generation, activeChatSessionId.isEmpty else { return }
-            chatSelection.write { commitChatSessionSelection(session) }
-        } catch {
-            guard !Task.isCancelled, chatSelectionGeneration == generation, activeChatSessionId.isEmpty else { return }
-            chatRestoreIssue = error.localizedDescription
-            setFailureStatus(error, action: "restore the conversation")
-        }
-    }
-
-    func selectChatSession(id: String, from file: String = #fileID, line: Int = #line) async {
-        await selectChatSession(id: id, userInitiated: true, from: file, line: line)
-    }
-
-    @discardableResult
-    func selectChatSession(id: String, userInitiated: Bool, from file: String = #fileID, line: Int = #line) async -> Bool {
-        Logger(subsystem: "NativeAgent", category: "ChatSelection").notice(
-            "select \(id, privacy: .public) from \(file, privacy: .public):\(line) user=\(userInitiated)")
-        chatSelectionGeneration = UUID()
-        let read: Result<Void, Error> = await chatSelection.read({
-            do {
-                let reply = try await chatAct(.selectConversation(session: id, userInitiated: userInitiated))
-                guard case .accepted(let selected, _, _) = reply, selected == id else {
-                    throw chatProtocolFailure("the selected conversation identity.")
-                }
-                return .success(())
-            } catch { return .failure(error) }
-        }, publish: { read in
-            if case .success = read { commitChatSessionSelection(id) }
-        })
-        if case .failure(let error) = read {
-            setFailureStatus(error, action: "open your conversation")
-            systemToasts.push(error: statusText)
-            return false
-        }
-        return activeChatSessionId == id
-    }
-
-    func commitChatSessionSelection(_ requestedId: String) {
-        if requestedId != activeChatSessionId {
-            WorkPaneState.shared.endPreviewChoice()
-            FaceFollows.shared.endChoice()
-        }
-        activeChatSessionId = requestedId
-        chatRestoreIssue = nil
-        moveUnassignedDraft(to: requestedId)
-    }
-
-    func newChatSession() async {
-        do { _ = try await createFaceConversation() }
-        catch { setFailureStatus(error, action: "start a new chat"); systemToasts.push(error: statusText) }
-    }
-
-    func createFaceConversation(beforeSelection: () -> Void = {}) async throws -> String {
-        chatSelectionGeneration = UUID()
-        let generation = chatSelectionGeneration
-        let reply = try await chatAct(.createConversation)
-        let session = try acceptedConversation(reply)
-        guard chatSelectionGeneration == generation else {
-            throw WireFailure(code: "conversation_selection_changed", message: "The conversation was created, but the selection changed.",
-                cause: "The new conversation is in the list. The current selection and its draft were preserved.", effects: .known)
-        }
-        beforeSelection()
-        chatSelection.write { commitChatSessionSelection(session) }
-        return session
     }
 
     func prepareChatDraft(_ text: String) async throws -> ComposerEditResult {
@@ -228,7 +150,7 @@ extension AppModel {
             throw PartCallError(code: "composer_unmounted", message: "The Chat scene did not confirm its presentation. No draft was changed.")
         }
         let session: String
-        if activeChatSessionId.isEmpty { session = try await createFaceConversation() }
+        if activeChatSessionId.isEmpty { session = try await startConversation().value }
         else { session = activeChatSessionId }
         try Task.checkCancellation()
         let before = readFaceComposer(session: session)
@@ -239,15 +161,10 @@ extension AppModel {
             expectedRevision: before.revision, expectedEditedAt: before.editedAt, existingAttachmentIDs: before.attachments.map(\.id)))
     }
 
-    func renameChatSession(id sessionId: String, title: String) async {
-        let result = await performChatMutation(.renameConversation(session: sessionId, title: title), success: "Chat renamed")
-        if !result.succeeded { systemToasts.push(error: statusText) }
-    }
-
     func readFaceComposer(session: String) -> ComposerSnapshot {
         let draft = composerDraft(for: session)
         return ComposerSnapshot(session: session, text: draft.text, revision: draft.manualEditRevision,
-                                editedAt: draft.editedAt, attachments: chatPendingAttachments[session] ?? [])
+                                editedAt: draft.editedAt, attachments: draft.withSpokenWords(chatPendingAttachments[session] ?? []))
     }
 
     func editFaceComposer(_ request: ComposerEditRequest) -> ComposerEditResult {
@@ -260,7 +177,12 @@ extension AppModel {
         let attachments = request.attachments.compactMap { asked in
             asked.isPreparing ? before.attachments.first { $0.id == asked.id } : asked
         }
-        if before.attachments != attachments { chatPendingAttachments[request.session] = attachments }
+        if before.attachments != attachments {
+            let removed = Set(before.attachments.map(\.id)).subtracting(attachments.map(\.id))
+            chatComposerDrafts[request.session]?.releaseSpokenWords(removed)
+            chatPendingAttachments[request.session] = attachments
+            releaseAttachmentFailures()
+        }
         return ComposerEditResult(disposition: .applied, snapshot: readFaceComposer(session: request.session))
     }
 
@@ -269,6 +191,7 @@ extension AppModel {
         let textMatches = request.matchesText(in: before)
         if textMatches, !before.text.isEmpty { composerDraft(for: request.session).edit("") }
         let acceptedIDs = Set(request.attachmentIDs)
+        composerDraft(for: request.session).releaseSpokenWords(acceptedIDs)
         let remaining = before.attachments.filter { !acceptedIDs.contains($0.id) }
         if remaining.count != before.attachments.count {
             chatPendingAttachments[request.session] = remaining

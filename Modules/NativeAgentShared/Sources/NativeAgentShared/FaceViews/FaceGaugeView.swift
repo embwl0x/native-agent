@@ -19,12 +19,8 @@ struct FaceGaugeView: View {
 
     private var ringed: Bool { gauge.form == "ring" }
 
-    static func printed(_ gauge: PartFace.Gauge) -> Double? {
-        gauge.aimed.flatMap { aimed in place(gauge, aimed).map { _ in aimed } }
-    }
-
     private var centred: Bool {
-        guard Self.printed(gauge) != nil, !typeSize.isAccessibilitySize, aimWidth > 0, dialWidth > 0 else { return false }
+        guard gauge.aimed != nil, !typeSize.isAccessibilitySize, aimWidth > 0, dialWidth > 0 else { return false }
         return aimWidth <= DialShape(width: dialWidth, ringed: ringed).hole * Self.room
     }
 
@@ -48,7 +44,7 @@ struct FaceGaugeView: View {
                     }
                     Dial(ranged: ends != nil, ringed: ringed) { size in dial(size, ink, centred: centred) }
                         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { dialWidth = $0 }
-                    if !centred, let aimed = Self.printed(gauge) {
+                    if !centred, let aimed = gauge.aimed {
                         Self.aim(gauge, aimed, ink, style).fixedSize(horizontal: false, vertical: true)
                     }
                     if let outside = gauge.outside {
@@ -60,13 +56,13 @@ struct FaceGaugeView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: fills ? .infinity : nil, alignment: .topLeading)
         .background(alignment: .topLeading) {
-            if let aimed = Self.printed(gauge) {
+            if let aimed = gauge.aimed {
                 Self.aim(gauge, aimed, ink, style).fixedSize().hidden()
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { aimWidth = $0 }
             }
         }
         .padding(style.insets)
-        .animation(Animation.respecting(.smooth(duration: style.glide), reduceMotion: reduceMotion), value: gauge)
+        .animation(Animation.respecting(NativeAgentMotion.glideCurve, reduceMotion: reduceMotion), value: gauge)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(gauge.label ?? "Gauge"))
         .accessibilityValue(Text(Self.spoken(gauge)))
@@ -90,13 +86,11 @@ struct FaceGaugeView: View {
 
     static func share(_ gauge: PartFace.Gauge) -> CGFloat { CGFloat(gauge.share ?? 0) }
 
-    static func place(_ gauge: PartFace.Gauge, _ number: Double) -> Double? { gauge.place(number) }
-
     static func zones(_ gauge: PartFace.Gauge, _ ink: FaceInk) -> [Zone] {
         guard let range = gauge.range else { return [] }
         func at(_ line: Double?) -> CGFloat? {
             guard let line, range.contains(line) else { return nil }
-            return place(gauge, line).map { CGFloat($0) }
+            return gauge.place(line).map { CGFloat($0) }
         }
         let low = gauge.lowIsBad == true
         let warn = at(gauge.warn), critical = at(gauge.critical)
@@ -159,7 +153,7 @@ struct FaceGaugeView: View {
             ring(shape, from: 0, to: max(share, 0.002))
                 .stroke(Self.stateInk(gauge, ink), style: StrokeStyle(lineWidth: shape.thickness, lineCap: .round))
                 .opacity(share > 0 ? 1 : 0)
-            if let target = gauge.aimed.flatMap({ Self.place(gauge, $0) }) {
+            if let target = gauge.aimed.flatMap({ gauge.place($0) }) {
                 Path { path in
                     path.move(to: shape.point(target, shape.radius - shape.thickness / 2 - 2))
                     path.addLine(to: shape.point(target, shape.zone + DialShape.criticalWidth / 2 + 1))
@@ -208,7 +202,7 @@ struct FaceGaugeView: View {
             } else {
                 ink.nothing("No value", style).lineLimit(1).minimumScaleFactor(0.6)
             }
-            if centred, let aimed = Self.printed(gauge) {
+            if centred, let aimed = gauge.aimed {
                 Self.aim(gauge, aimed, ink, style).lineLimit(1).fixedSize()
             }
         }

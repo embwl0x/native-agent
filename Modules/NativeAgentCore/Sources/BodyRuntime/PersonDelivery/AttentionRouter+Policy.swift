@@ -32,7 +32,7 @@ extension AttentionRouter {
         }
     }
 
-    public static func atMac() -> Bool { MacPersonInput.presence()?.here == true }
+    public static func atMac() -> Bool { MacPersonInput.presence().here }
 
     public static func quietHoursEnd(at date: Date, dataRoot: URL) throws -> Date? {
         guard let window = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot),

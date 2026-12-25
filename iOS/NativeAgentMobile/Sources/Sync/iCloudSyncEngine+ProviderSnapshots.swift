@@ -58,13 +58,20 @@ extension iCloudSyncEngine {
         }
     }
 
+    func applyModelRevision(_ revision: Double, selection: NAProviderSurfaceSelection?, for surface: String, conflict: Bool = false) {
+        if surface == "ios", conflict || surfaceModelRevisions[surface] != revision || surfaceModels[surface] != selection {
+            ChatChoices.discardModelEdits(in: pageSessions, revision: surfaceModelRevisions[surface].map { String($0) } ?? "")
+        }
+        surfaceModelRevisions[surface] = revision
+    }
+
     func applyProviderState(providers nextProviders: [ProviderInfo]?, surfaceModels incoming: MacSnapshotRead<[String: NAProviderSurfaceSelection]>?) {
         if let nextProviders, providers != nextProviders { providers = nextProviders }
         guard let incoming else { return }
         var next = surfaceModels
         for surface in Set(next.keys).union(incoming.value.keys)
         where incoming.revision >= (surfaceModelRevisions[surface] ?? 0) {
-            surfaceModelRevisions[surface] = incoming.revision
+            applyModelRevision(incoming.revision, selection: incoming.value[surface], for: surface)
             next[surface] = incoming.value[surface]
         }
         for (surface, newPref) in next {
@@ -90,9 +97,9 @@ extension iCloudSyncEngine {
     func refreshProviderControlsSnapshot() async -> (outcome: ProviderControlsRefreshOutcome, feedbackMessage: String?) {
         guard let snapshotDir else { return (.unavailable, ProviderControlsRefreshOutcome.unavailable.feedbackMessage(damage: nil)) }
         let lifecycle = lifecycleGeneration
-        async let latestProviders: SnapshotReading<[ProviderInfo]> = Self.loadSnapshotArrayOnly(named: "providers.json", in: snapshotDir)
+        async let latestProviders: SnapshotReading<[ProviderInfo]> = Self.loadSnapshot(named: "providers.json", in: snapshotDir)
         async let latestTrust = readTrustSnapshot(in: snapshotDir, lifecycle: lifecycle)
-        async let latestSurfaceModels: SnapshotReading<MacSnapshotRead<[String: NAProviderSurfaceSelection]>> = Self.loadSnapshotObjectOnly(
+        async let latestSurfaceModels: SnapshotReading<MacSnapshotRead<[String: NAProviderSurfaceSelection]>> = Self.loadSnapshot(
             named: "model_preferences.json", in: snapshotDir)
         let (providerRead, trustRead, surfaceModelRead) = await (latestProviders, latestTrust, latestSurfaceModels)
         guard lifecycle == lifecycleGeneration, !Task.isCancelled else {

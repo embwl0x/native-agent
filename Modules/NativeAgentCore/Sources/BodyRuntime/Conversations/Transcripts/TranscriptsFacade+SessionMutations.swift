@@ -8,13 +8,11 @@ import MindCore
 import MacNerves
 import Darwin
 import Observation
-// Blueprint: | `TranscriptsFacade+SessionMutations.swift` | Canonical session creation, archive and generation-checked clearing |
+// Blueprint: | `TranscriptsFacade+SessionMutations.swift` | Canonical session creation, archive and generation-checked clearing, the window's picture of a conversation going with it |
 extension TranscriptsFacade {
-    @concurrent public nonisolated func create(title: String, sourceKey: String? = nil,
-        enforcingRetention: Bool = true) async throws -> NativeAgentShared.ChatSession {
-        let dataRoot = self.dataRoot
-        let id = UUID().uuidString
-        let now = ISO8601DateFormatter().string(from: Date())
+    @concurrent public nonisolated func create(id: String = UUID().uuidString, title: String,
+                                               sourceKey: String? = nil) async throws -> NativeAgentShared.ChatSession {
+        let now = NativeTimestampFormat.plainZulu(Date())
         var sessionRow: [String: JSONValue] = [
             "id": .string(id),
             "title": .string(title),
@@ -27,19 +25,15 @@ extension TranscriptsFacade {
             ChatSessionIndexFile.transcriptGenerationKey: .int(0),
         ]
         if let sourceKey, !sourceKey.isEmpty { sessionRow["sourceKey"] = .string(sourceKey) }
+        if !ChatShellConversationRow.isMachineTitle(title, session: try NativeAgentShared.ChatSession(row: sessionRow)) {
+            sessionRow[ConversationSubject.followsKey] = .bool(false)
+        }
         let rowToInsert = sessionRow
         let sessionsPath = DataRootPaths.chatSessionIndex(in: self.dataRoot)
         try await DurableFiles.withFileLock(sessionsPath) {
             var sessions = try ChatSessionIndexFile.loadObjectRowsForMutation(at: sessionsPath)
             sessions.insert(rowToInsert, at: 0)
             try ChatSessionIndexFile.write(sessions, to: sessionsPath)
-            guard enforcingRetention else { return }
-            ChatSessionRetention.enforceBestEffort(
-                dataRoot: dataRoot,
-                rows: sessions,
-                now: Date(),
-                context: "TranscriptsFacade.create"
-            )
         }
         return try NativeAgentShared.ChatSession(row: sessionRow)
     }
@@ -48,7 +42,7 @@ extension TranscriptsFacade {
         let updated: [String: JSONValue]? = try await ChatSessionIndexFile.mutate(at: sessionsPath) { sessions in
             guard let idx = sessions.firstIndex(where: { $0["id"] == .string(id) }) else { return nil }
             var row = sessions[idx]
-            if let title { row["title"] = .string(title) }
+            if let title { row["title"] = .string(title); row[ConversationSubject.followsKey] = .bool(false) }
             sessions[idx] = row
             return row
         }
@@ -58,9 +52,15 @@ extension TranscriptsFacade {
         }
         return try NativeAgentShared.ChatSession(row: updated)
     }
-    @concurrent public nonisolated func archive(id: String) async throws -> NativeAgentShared.ChatSession? {
-        try await ChatSessionRetention.archiveSession(id: id, dataRoot: dataRoot)
-            .map(NativeAgentShared.ChatSession.init(row:))
+    @concurrent public nonisolated func archive(id: String, past: ChatSessionRetention.Past? = nil) async throws -> NativeAgentShared.ChatSession? {
+        guard let row = try await ChatSessionRetention.archiveSession(id: id, past: past, dataRoot: dataRoot) else { return nil }
+        StandingTranscripts.letGo(id, dataRoot: dataRoot)
+        forgetInWindow(id)
+        return try NativeAgentShared.ChatSession(row: row)
+    }
+    private nonisolated func forgetInWindow(_ session: String) {
+        do { try WindowPicture.forgetConversation(session, dataRoot: dataRoot) }
+        catch { nativeLog("TranscriptsFacade: the window's picture of \(session) was not removed: \(error.localizedDescription)") }
     }
     @concurrent public nonisolated func clear(sessionId: String) async throws {
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
@@ -94,13 +94,14 @@ extension TranscriptsFacade {
                 } catch CocoaError.fileReadNoSuchFile {
                     usage = nil
                 }
-                try ContactThread.replace(Data(), to: messagesPath)
+                try DurableFiles.writeDataAtomicDurable(Data(), to: messagesPath)
                 var cleared = rows
+                cleared[index]["workOpening"] = nil
                 cleared[index]["messageCount"] = .int(0)
                 cleared[index]["firstMessageAt"] = .null
                 cleared[index]["lastMessageAt"] = .null
                 cleared[index]["lastMessagePreview"] = .null
-                cleared[index]["updatedAt"] = .string(ISO8601DateFormatter().string(from: Date()))
+                cleared[index]["updatedAt"] = .string(NativeTimestampFormat.plainZulu(Date()))
                 ChatSessionIndexFile.bumpTranscriptGeneration(in: &cleared[index])
                 do {
                     guard let version = ChatSessionIndexFile.transcriptVersion(at: messagesPath) else { throw CocoaError(.fileReadUnknown) }
@@ -112,9 +113,14 @@ extension TranscriptsFacade {
                 }
             }
         }
+        StandingTranscripts.letGo(safeSessionId, dataRoot: dataRoot)
+        forgetInWindow(safeSessionId)
+        await MacChatFiles.shared.collect(dataRoot, cleared: safeSessionId)
         await publishClearedTranscript(safeSessionId)
-        try await settle {
+        NotificationCenter.default.post(ChatTranscriptDidChange(sessionID: safeSessionId), subject: safeSessionId as NSString)
+        try await settle { [dataRoot] in
             do {
+                try await ExperienceStore.at(dataRoot).forgetMeetings(in: safeSessionId)
                 if let usageBeforeClear {
                     let invalidated = try await DurableFiles.withFileLock(usagePath) {
                         let current: Data

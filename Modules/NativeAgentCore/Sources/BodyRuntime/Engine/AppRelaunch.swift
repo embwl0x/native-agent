@@ -1,5 +1,4 @@
 import Darwin
-import Synchronization
 import MacNerves
 import Foundation
 import NativeAgentShared
@@ -9,28 +8,7 @@ import MindCore
 import SenseCore
 import Dispatch
 import DeskCore
-// Blueprint: | `AppRelaunch.swift` | Wait for exit before relaunch; request quit when the originating turn settles or stalls. |
-
-private final class RestartTurnChanges: Sendable {
-    let stream: AsyncStream<Void>
-    private let token: Mutex<NSObjectProtocol?>
-
-    init() {
-        let events = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        stream = events.stream
-        token = Mutex(NotificationCenter.default.observeSynchronously(for: ChatCancelFlag.InFlightDidChange.self) {
-            events.continuation.yield(())
-        })
-    }
-
-    func cancel() {
-        let held = token.withLock { token in
-            defer { token = nil }
-            return token
-        }
-        if let held { NotificationCenter.default.removeObserver(held) }
-    }
-}
+// Blueprint: | `AppRelaunch.swift` | Wait for exit before relaunch, opening behind a window that still stands so it keeps the keys; request quit when the originating turn settles or stalls. |
 
 public actor AppRelaunch {
     public enum RestartOutcome: Sendable {
@@ -97,8 +75,9 @@ public actor AppRelaunch {
     }
 
 
-    public static func relauncherArgv(pid: Int32, appPath: String) -> [String] {
-        exitObserverArgv(pid: pid, appPath: appPath)
+    public static func openAfterExit(_ app: URL) throws {
+        let executable = Bundle(url: app)?.executableURL ?? app.appendingPathComponent("Contents/MacOS/NativeAgentApp")
+        _ = try spawnDetached(argv: [executable.path, "--nativeagent-relaunch-after-exit", String(ProcessInfo.processInfo.processIdentifier), app.path])
     }
 
     private nonisolated static func exitObserverArgv(pid: Int32, appPath: String, receipt: Receipt? = nil) -> [String] {
@@ -129,7 +108,11 @@ public actor AppRelaunch {
                 break
             }
         }
-        let open = ["/usr/bin/open", args[3]] + (args.count == 5 ? ["--args", Receipt.option, args[4]] : [])
+        let window = WindowProcess.executable(in: URL(fileURLWithPath: args[3], isDirectory: true))
+        var open = ["/usr/bin/open"]
+        if !WindowProcess.standing(from: window, under: pid).isEmpty { open.append("-g") }
+        open.append(args[3])
+        if args.count == 5 { open += ["--args", Receipt.option, args[4]] }
         var argv: [UnsafeMutablePointer<CChar>?] = open.map { unsafe strdup($0) } + [nil]
         defer { for value in argv { unsafe free(value) } }
         unsafe execv("/usr/bin/open", &argv)
@@ -294,18 +277,11 @@ public actor AppRelaunch {
                     return Self.failed(fields)
                 }
 
-                let fields = receipt.pending(auditURL: auditURL).merging([
-                    "tool": .string("restart_app"),
-                    "note": .string("""
-                        Quit is requested when this turn settles, or after \(Int(grace))s if it has not. Quit stops turns in flight and waits for them and \
-                        resident work to settle before the process exits; the app log names each owner quit is waiting on. A detached relauncher reopens \
-                        \(appPath) once the old process has exited.
-                        """),
-                    "reason": .string(effectiveReason),
-                    "source": .string(source),
-                    "stalledTurnSeconds": .double(grace),
-                    "audit_path": .string(auditURL.path),
-                ]) { _, value in value }
+                let fields = receipt.pending(AppLaunchPending(note: """
+                    Quit is requested when this turn settles, or after \(Int(grace))s if it has not. Quit stops turns in flight and waits for them and \
+                    resident work to settle before the process exits; the app log names each owner quit is waiting on. A detached relauncher reopens \
+                    \(appPath) once the old process has exited.
+                    """, runId: runId, auditPath: auditURL.path))
                 return .pending(receiptID: receipt.id, fields: fields, armTerminate: {
                     Self.terminateAfterSettlement(originRun: originRun, grace: grace, scheduleTerminate: scheduleTerminate)
                 })
@@ -325,12 +301,12 @@ public actor AppRelaunch {
     ) {
         Task.detached {
             if let originRun {
-                let changes = RestartTurnChanges()
-                defer { changes.cancel() }
                 do {
                     try await BoundedWait.run(seconds: grace, reason: "restart originating turn \(originRun) settlement",
                                                deadlines: OperationDeadlines()) { _ in
-                        var iterator = changes.stream.makeAsyncIterator()
+                        let changes = EventDeadlinePhysiology.storeAndFileEvents(paths: [],
+                            notifications: [ChatCancelFlag.InFlightDidChange.name])
+                        var iterator = changes.makeAsyncIterator()
                         while ChatCancelFlag.inFlightRunIDs().contains(originRun) {
                             try Task.checkCancellation()
                             guard await iterator.next() != nil else { throw CancellationError() }
@@ -452,9 +428,11 @@ extension AppRelaunch {
             return (ids[0], ids[1])
         }
 
-        func pending(auditURL: URL) -> [String: JSONValue] {
-            ["status": .string("pending"), "world": .string("settling"), "runId": .string(runID),
-             "dispatch_receipt_id": .string(id), "left_behind": Self.leftBehind(auditURL.path)]
+        func pending(_ launch: AppLaunchPending) -> [String: JSONValue] {
+            let receipt: [String: JSONValue] = ["status": .string("pending"), "world": .string("settling"),
+                "dispatch_receipt_id": .string(id), "left_behind": Self.leftBehind(launch.auditPath)]
+            do { return try launch.fields().merging(receipt) { own, _ in own } }
+            catch { return receipt.merging(["note": .string(launch.note)]) { own, _ in own } }
         }
 
         static func leftBehind(_ auditPath: String) -> JSONValue {

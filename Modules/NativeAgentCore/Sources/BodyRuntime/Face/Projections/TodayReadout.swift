@@ -1,17 +1,17 @@
 import Foundation
-import Observation
 import SenseCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import MindCore
 import DeskCore
+import EventKit
 import MacNerves
 import os
-// Blueprint: | `TodayReadout.swift` | Observe, coalesce and publish Today source changes |
+// Blueprint: | `TodayReadout.swift` | Observe, coalesce and publish Today source changes, and tell the counts Today's newest news |
 
 enum TodayFeed: String, CaseIterable, Hashable, Sendable {
-    case clock, approvals, notes, waiting, trials, thinking, moments, dream, schedule, toward, intentions, conversations
+    case clock, day, plans, waiting, trials, moments, dream, schedule, toward, intentions, conversations, news, endings
 }
 
 enum TodayChange: Hashable, Sendable {
@@ -23,9 +23,12 @@ enum TodayChange: Hashable, Sendable {
 }
 
 public actor TodayReadout {
-    private weak var engine: NativeAgentEngine?
+    private(set) weak var engine: NativeAgentEngine?
     private var sources: [TodayFeed: TodaySource] = [:]
     private var conversations = TodayConversations()
+    private var endings = TodayEndings()
+    var seenEndings: Set<String> = []
+    private(set) var told: [String: [String]] = [:]
     private var pending: Set<TodayChange> = []
     private var reading: Task<Void, Never>?
     private struct Watch: Sendable {
@@ -35,11 +38,12 @@ public actor TodayReadout {
     private var watches: [TodayChange: Watch] = [:]
     private var observing = false
     private var tokens: [ObservationNotifications] = []
-    private var inboxTask: Task<Void, Never>?
+    private var newsTask: Task<Void, Never>?
+    private var endingsTask: Task<Void, Never>?
     private var cognitionTask: Task<Void, Never>?
-    private var personaTask: Task<Void, Never>?
     private var momentsTask: Task<Void, Never>?
-    private var intentionsDeadline: Task<Void, Never>?
+    private var plansTask: Task<Void, Never>?
+    private var deadlines: [TodayFeed: Task<Void, Never>] = [:]
 
     public init() {}
 
@@ -47,11 +51,12 @@ public actor TodayReadout {
         reading?.cancel()
         watches.values.forEach { $0.task.cancel() }
         tokens.forEach { $0.cancel() }
-        inboxTask?.cancel()
+        newsTask?.cancel()
+        endingsTask?.cancel()
         cognitionTask?.cancel()
-        personaTask?.cancel()
         momentsTask?.cancel()
-        intentionsDeadline?.cancel()
+        plansTask?.cancel()
+        deadlines.values.forEach { $0.cancel() }
     }
 
     public func start(engine: NativeAgentEngine) async {
@@ -59,11 +64,18 @@ public actor TodayReadout {
         self.engine = engine
         pending.insert(.all)
         let root = engine.dataRoot
-        let changes = await ForPerson.at(root).changes(inboxOnly: true, emitInitial: false)
-        inboxTask = Task { [weak self] in
+        let changes = await ForPerson.at(root).changes(emitInitial: false)
+        newsTask = Task { [weak self] in
             for await _ in changes {
                 guard !Task.isCancelled else { return }
-                await self?.changed(.feed(.notes))
+                await self?.changed(.feed(.news))
+            }
+        }
+        let sessions = await Presences.at(root).changes()
+        endingsTask = Task { [weak self] in
+            for await _ in sessions {
+                guard !Task.isCancelled else { return }
+                await self?.changed(.feed(.endings))
             }
         }
         cognitionTask = Task { [weak self, cognitionView = engine.cognitionView] in
@@ -72,25 +84,16 @@ public actor TodayReadout {
                 await self?.changed(.feed(.toward))
             }
         }
-        personaTask = Task { @MainActor [weak self, persona = engine.persona] in
-            var previous: String?
-            let names = Observations { persona.displayName }
-            for await name in names {
-                guard !Task.isCancelled else { return }
-                if previous != name {
-                    previous = name
-                    await self?.changed(.feed(.trials))
-                }
-            }
-        }
         momentsTask = Task { [weak self, memory = engine.memory] in
             await memory.observePage(.moments) { [weak self] in await self?.changed(.feed(.moments)) }
         }
+        plansTask = Task { [weak self, memory = engine.memory] in
+            await memory.observePage(.plans) { [weak self] in await self?.changed(.feed(.plans)) }
+        }
         let notificationChanges: [Notification.Name: TodayChange] = [
             .NSSystemTimeZoneDidChange: .all, .NSCalendarDayChanged: .all, .NSSystemClockDidChange: .all,
-            TurnTracePersistLane.TerminalPersisted.name: .feed(.thinking),
-            TranscriptsFacade.SessionIndexDidChange.name: .index,
-            ConnectorFaceChange.PhoneDidChange.name: .feed(.waiting)
+            .EKEventStoreChanged: .feed(.day), TranscriptsFacade.SessionIndexDidChange.name: .index,
+            MacPersonInput.PresenceChanged.name: .feed(.endings)
         ]
         tokens = notificationChanges.map { name, change in
             ObservationNotifications(names: [name]) { [weak self] in Task { await self?.changed(change) } }
@@ -100,9 +103,18 @@ public actor TodayReadout {
         changed(.all)
     }
 
+    func shownPiece(_ key: String) -> Matter? {
+        sources[.news]?.pieces.first { $0.key == key }?.matter
+    }
+
+    func piecesChanged(selection: Bool) {
+        guard let pieces = sources[.news]?.pieces, pieces.count > (selection ? 1 : 0) else { return }
+        changed(.feed(.news))
+    }
+
     func waitingChanged() { changed(.feed(.waiting)) }
 
-    private func changed(_ change: TodayChange) {
+    func changed(_ change: TodayChange) {
         pending.insert(change)
         guard observing, let engine, reading == nil else { return }
         reading = Task { [weak self] in
@@ -115,13 +127,14 @@ public actor TodayReadout {
         guard let engine else { return }
         let root = engine.dataRoot
         let fields: [(TodayChange, [String])] = [
-            (.feed(.approvals), ["workflows/approvals/requests.json"]),
-            (.feed(.trials), ["abilities/state.json"]),
+            (.feed(.trials), [AbilityStore.runsPath]),
             (.feed(.schedule), ["trust/policy.json", "mind/rhythm.json", "cognition/user_turn.json",
                                 "experiences/experiences.sqlite", "experiences/experiences.sqlite-wal"]),
             (.feed(.dream), ["trust/policy.json", "memory/memory.sqlite", "memory/memory.sqlite-wal"]),
-            (.feed(.intentions), ["desk/desk_ops.jsonl", "desk/desk_ops_base.json"]),
+            (.feed(.intentions), ["desk/desk_ops.jsonl", "desk/desk_ops_base.json", "clock/times.json"]),
+            (.feed(.day), ["security/mac_integration_permissions.json"]),
             (.index, ["chat/sessions.json"]),
+            (.feed(.news), ["chat/anchor_pin.json"]),
             (.contacts, ["agents/peers.json"])
         ]
         var selected = Dictionary(uniqueKeysWithValues: fields.map { change, paths in
@@ -148,6 +161,12 @@ public actor TodayReadout {
         for change in watches.keys where selected[change] == nil { watches.removeValue(forKey: change)?.task.cancel() }
     }
 
+    private func reachedDeadline(_ feed: TodayFeed) {
+        guard !Task.isCancelled else { return }
+        deadlines[feed] = nil
+        changed(.feed(feed))
+    }
+
     private func drain(_ engine: NativeAgentEngine) async {
         defer { reading = nil }
         while !pending.isEmpty, !Task.isCancelled {
@@ -164,6 +183,7 @@ public actor TodayReadout {
             if changes.contains(.index) || changes.contains(.contacts) || changes.contains(where: {
                 if case .transcript = $0 { return true }; return false
             }) { feeds.insert(.conversations) }
+            if changes.contains(.index) || feeds.contains(.intentions) { feeds.insert(.news) }
             do {
                 let sequence = try await ExperienceStore.at(engine.dataRoot).lastDetailSeq()
                 guard let epoch = UInt64(exactly: sequence ?? 0) else {
@@ -177,31 +197,40 @@ public actor TodayReadout {
                     switch feed {
                     case .clock:
                         source = TodaySource(input: ["hour": .int(Int64(Calendar.autoupdatingCurrent.component(.hour, from: Date())))])
-                    case .approvals: source = await TodaySource.approvals(engine)
-                    case .notes: source = await TodaySource.notes(engine)
+                    case .day: source = await TodaySource.day(engine)
+                    case .plans: source = await TodaySource.plans(engine)
                     case .waiting: source = await TodaySource.waiting(engine)
                     case .trials: source = await TodaySource.trials(engine)
-                    case .thinking: source = await TodaySource.thinking(engine)
                     case .moments: source = await TodaySource.moments(engine)
                     case .dream: source = await TodaySource.dream(engine)
                     case .schedule: source = await TodaySource.schedule(engine)
                     case .toward: source = await TodaySource.toward(engine)
                     case .intentions:
                         source = await TodaySource.intentions(engine)
-                        intentionsDeadline?.cancel()
-                        intentionsDeadline = source.deadline.map { deadline in
-                            Task { [weak self] in
-                                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
-                                catch { return }
-                                await self?.changed(.feed(.intentions))
-                            }
-                        }
                     case .conversations:
                         var conversations = self.conversations
                         source = try await conversations.read(changes, engine: engine) { [weak self] sessions in
                             await self?.rewatch(sessions)
                         }
                         self.conversations = conversations
+                    case .news: source = await TodaySource.news(engine, titles: conversations.titles, pieces: sources[.intentions]?.pieces ?? [],
+                        ended: sources[.intentions]?.ended ?? [:])
+                    case .endings:
+                        var endings = self.endings
+                        endings.leave(seenEndings)
+                        seenEndings = []
+                        source = await endings.read(engine)
+                        self.endings = endings
+                    }
+                    if changes.contains(.all) || deadlines[feed] == nil || source.deadline != sources[feed]?.deadline {
+                        deadlines[feed]?.cancel()
+                        deadlines[feed] = source.deadline.map { deadline in
+                            Task { [weak self] in
+                                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+                                catch { return }
+                                await self?.reachedDeadline(feed)
+                            }
+                        }
                     }
                     let differs = sources[feed] != source
                     ModuleLog.app("[today-source] feed=\(feed.rawValue) duration=\(began.duration(to: .now)) changed=\(differs)", level: .debug)
@@ -215,16 +244,19 @@ public actor TodayReadout {
                 guard changed || published?.status == .unavailable else { continue }
                 let packet = packet(epoch: epoch)
                 let began = ContinuousClock.now
-                await engine.pages.sourceChanged(id: "today-readout", page: "today", epoch: packet.epoch, input: packet.facts,
-                    owed: packet.owed, levers: packet.levers.isEmpty ? nil : packet.levers,
-                    keyLevers: packet.keyLevers.isEmpty ? nil : packet.keyLevers, bound: true)
+                let drawn = await engine.pages.sourceChanged(id: "today-readout", page: "today", epoch: packet.epoch, input: packet.facts,
+                    owed: packet.owed, levers: packet.levers.isEmpty ? nil : packet.levers, bound: true,
+                    readingSources: packet.readingSources).drawnFace
+                told = sources[.news]?.matters ?? [:]
+                await engine.countsFeed.updateNews(drawn?.newsLine)
                 ModuleLog.app("[today-source] feed=projection duration=\(began.duration(to: .now)) pending=\(pending.count)", level: .debug)
             } catch is CancellationError { return }
             catch {
                 let current = await engine.pages.snapshots["today"]
                 await engine.pages.sourceChanged(id: "today-readout", page: "today", epoch: current?.sourceEpoch ?? 0, input: .object([:]),
                     unavailable: error.localizedDescription, owed: current?.owed ?? false, levers: current?.levers,
-                    keyLevers: current?.keyLevers, bound: true)
+                    keyLevers: current?.keyLevers, bound: true, readingSources: current?.readingSources ?? [:])
+                await engine.countsFeed.updateNews(nil)
                 let receivedChanges = !pending.isEmpty
                 pending.formUnion(changes)
                 if !receivedChanges { return }
@@ -234,45 +266,16 @@ public actor TodayReadout {
 
     private func packet(epoch: UInt64) -> PartFaces.Packet {
         var input: [String: JSONValue] = [:], keys: [String: JSONValue] = [:], states: [String: JSONValue] = [:]
-        var levers: [PartFace.Row] = [], keyed: [PartFace.Row] = [], trials: PartFace.Section?, owed = false, gaps: [String] = []
+        var levers: [PartFace.Section] = [], owed = false, gaps: [String] = [], readingSources: [String: [String]] = [:]
         for feed in TodayFeed.allCases {
             guard let source = sources[feed] else { continue }
             for (field, value) in source.input where field != "sourceStates" { input[field] = value }
             if let values = source.input["sourceStates"]?.objectValue { states.merge(values) { _, new in new } }
             keys.merge(source.keys) { _, new in new }
-            levers += source.levers
-            keyed += source.keyed
-            if let section = source.trials { trials = section }
+            if let section = source.lever { levers.append(section) }
             owed = owed || source.owed
             gaps += source.unavailable
-        }
-        let waiting = sources[.waiting]
-        let onDesk = waiting?.waitingCount.flatMap { total in
-            waiting?.waitingKinds.map { WorkOverviewRead.waitingOnDesk(total: total, approvals: $0[.approval, default: 0]) }
-        }
-        let approvals = sources[.approvals]?.approvalCount
-        let phoneWaiting = waiting?.phoneWaiting == true
-        let notesKnown = states["notes"].map { $0 == .string("available") || $0 == .string("empty") } == true
-        var readable = onDesk != nil && approvals != nil && notesKnown && waiting?.phoneKnown == true
-        let count: JSONValue
-        if let onDesk, let approvals {
-            let subtotal = onDesk.addingReportingOverflow(approvals)
-            let sum = subtotal.partialValue.addingReportingOverflow(phoneWaiting ? 1 : 0)
-            if subtotal.overflow || sum.overflow || sum.partialValue < 0 {
-                count = .null
-                readable = false
-                gaps.append("Waiting count unavailable: the owner's count is outside its valid range.")
-            } else { count = .int(Int64(sum.partialValue)) }
-        } else { count = .null }
-        input["waiting"] = .object(["count": count, "readable": .bool(readable)])
-        if let onDesk, approvals != nil {
-            let split = WorkOverviewRead.waitingSplit(kinds: waiting?.waitingKinds, onDesk: onDesk)
-            let count = split?.items ?? onDesk
-            if count > 0 {
-                input["waitingDesk"] = WorkOverviewRead.waitingDeskInput(count: count, split: split.map { ($0.items, 0) })
-                keys["desk"] = .object(["open": .string("page:desk")])
-                owed = true
-            }
+            readingSources.merge(source.readingSources) { _, new in new }
         }
         input["sourceStates"] = .object(states)
         input["availability"] = .object(["state": .string(gaps.isEmpty ? "available" : "partial"),
@@ -299,8 +302,6 @@ public actor TodayReadout {
             keys[key] = .object(["open": .string(open)])
         }
         input["keys"] = .object(keys)
-        let decisions = levers.isEmpty ? [] : [PartFace.Section(id: "decisions", title: "Your decisions", style: .list, rows: levers)]
-        let answers = keyed.isEmpty ? [] : [PartFace.Section(id: "waiting", title: "Waiting for you", style: .list, rows: keyed)]
-        return PartFaces.Packet(facts: .object(input), epoch: epoch, levers: decisions + [trials].compactMap { $0 }, keyLevers: answers, owed: owed)
+        return PartFaces.Packet(facts: .object(input), epoch: epoch, levers: levers, owed: owed, readingSources: readingSources)
     }
 }

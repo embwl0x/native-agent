@@ -1,9 +1,8 @@
-import CryptoKit
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TelegramPollLoop+StateReceipts.swift` | `TelegramPollLoop`: sole checked state.json reader and mutation owner (`readState`, `mutateState`) for polling and status consumers; only missing state is empty, and unreadable/non-object state fails with a dedicated telegram/state.json error and is never overwritten; bot ingress validates its current identity without global-storage migration; `inferDataRoot`, `writeStatePatch`, `botTokenFingerprint`, `discoverSenders`; bounded setup pages persist in the canonical inbox before the bot cursor advances |
+// Blueprint: | `TelegramPollLoop+StateReceipts.swift` | `TelegramPollLoop`: sole checked state.json reader and mutation owner (`readState`, `mutateState`) for polling and status consumers; only missing state is empty, and unreadable/non-object state fails with a dedicated telegram/state.json error and is never overwritten; bot ingress validates its current identity without global-storage migration; `writeStatePatch`, `botTokenFingerprint`, `discoverSenders`; bounded setup pages persist in the canonical inbox before the bot cursor advances |
 
 private struct TelegramStateReadError: LocalizedError, CustomStringConvertible {
     let description = "telegram_state_unavailable: telegram/state.json is unreadable or is not a JSON object. Its contents were preserved."
@@ -21,14 +20,6 @@ extension TelegramPollLoop {
         guard let id = Int64(botIdentity), id > 0, token.contains(":") else {
             throw TelegramOffsetCursorError.malformed
         }
-    }
-
-    static func inferDataRoot(from offsetURL: URL) -> URL {
-        let parent = offsetURL.deletingLastPathComponent()
-        if parent.lastPathComponent == "telegram" {
-            return parent.deletingLastPathComponent()
-        }
-        return parent
     }
 
     var telegramDir: URL {
@@ -78,12 +69,7 @@ extension TelegramPollLoop {
     }
 
     static func botTokenFingerprint(_ token: String) -> String {
-        String(
-            SHA256.hash(data: Data(token.utf8))
-                .map { String(format: "%02x", $0) }
-                .joined()
-                .prefix(16)
-        )
+        String(SHA256Hex.of(utf8: token).prefix(16))
     }
 
     static let botUsernameCacheSeconds: TimeInterval = 24 * 60 * 60
@@ -231,7 +217,7 @@ extension TelegramPollLoop {
             }
             if let last = result.updates.map(\.updateId).max() {
                 guard last < Int.max else { throw TelegramOffsetCursorError.invalidOffset }
-                try await cursor.advance(to: last + 1)
+                try cursor.advance(to: last + 1)
             }
             return count
         }
@@ -300,7 +286,7 @@ extension TelegramPollLoop {
     @discardableResult
     func persistOffset(_ nextOffset: Int, cursor: TelegramOffsetCursor) async -> Int? {
         do {
-            return try await cursor.advance(to: nextOffset)
+            return try cursor.advance(to: nextOffset)
         } catch {
             FileHandle.standardError.write(Data("TelegramPollLoop: persist offset failed: \(TurnSecretRedactor.redactText(String(describing: error)))\n".utf8))
             await recordError(context: "persist_offset", error: String(describing: error))

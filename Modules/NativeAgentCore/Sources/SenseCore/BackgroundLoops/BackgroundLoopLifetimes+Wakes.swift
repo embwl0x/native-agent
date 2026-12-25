@@ -35,7 +35,6 @@ extension BackgroundLoopLifetimes {
               let runner = physiologyRunners[loopId],
               let generation = physiologyGenerations[loopId]
         else { return }
-        retire(physiologyStartupTasks.removeValue(forKey: loopId))
         retire(physiologyEventTasks.removeValue(forKey: loopId))
         retire(physiologyListenerRestartTasks.removeValue(forKey: loopId))
         var health = physiologyListenerHealth[loopId] ?? LoopEventListenerHealth()
@@ -50,10 +49,8 @@ extension BackgroundLoopLifetimes {
             guard !Task.isCancelled else { return }
             await self?.physiologyEventStreamEnded(loopId: loopId, generation: generation)
         }
-        guard reconcile else { return }
-        physiologyStartupTasks[loopId] = Task { [weak self] in
-            if !runner.reconcileBeforeDeadline { await self?.reschedulePhysiologyDeadline(loopId: loopId) }
-            await self?.firePhysiology(loopId: loopId, generation: generation)
+        if reconcile {
+            requestPhysiologyWake(loopId: loopId, generation: generation, armFirst: !runner.reconcileBeforeDeadline)
         }
     }
 
@@ -66,6 +63,7 @@ extension BackgroundLoopLifetimes {
         let delay = backoffDelay(forEndCount: health.consecutiveEnds)
         health.lastError = "event stream ended (\(health.consecutiveEnds) consecutive); restarting in \(formatTimeout(delay))"
         physiologyListenerHealth[loopId] = health
+        Fault.moved(.doctor)
 
         retire(physiologyListenerRestartTasks.removeValue(forKey: loopId))
         physiologyListenerRestartTasks[loopId] = Task { [weak self] in
@@ -81,6 +79,7 @@ extension BackgroundLoopLifetimes {
         physiologyListenerHealth[loopId]?.restartCount += 1
         let ends = physiologyListenerHealth[loopId]?.consecutiveEnds ?? 0
         activatePhysiology(loopId: loopId, reconcile: ends <= 2)
+        Fault.moved(.doctor)
     }
 
     private func backoffDelay(forEndCount count: Int) -> TimeInterval {
@@ -95,82 +94,54 @@ extension BackgroundLoopLifetimes {
             health.active = true
             health.lastError = nil
             physiologyListenerHealth[loopId] = health
+            Fault.moved(.doctor)
         }
         requestPhysiologyWake(loopId: loopId, generation: generation)
     }
 
-    private func requestPhysiologyWake(loopId: String, generation: UUID) {
-        guard !Task.isCancelled, started,
-              physiologyGenerations[loopId] == generation,
-              physiologyRunners[loopId] != nil
-        else { return }
-        retire(physiologyDeadlineTasks.removeValue(forKey: loopId))
-        physiologyDeadlines.removeValue(forKey: loopId)
-        physiologyDeadlineTokens.removeValue(forKey: loopId)
-        retire(physiologyDebounceTasks.removeValue(forKey: loopId))
-        physiologyDebounceTokens.removeValue(forKey: loopId)
+    private func requestPhysiologyWake(loopId: String, generation: UUID, armFirst: Bool = false) {
+        guard !Task.isCancelled, started, physiologyGenerations[loopId] == generation else { return }
         if physiologyExecutionTasks[loopId] != nil {
             physiologyPendingEvents.insert(loopId)
             return
         }
-        let token = UUID()
-        physiologyDebounceTokens[loopId] = token
-        physiologyDebounceTasks[loopId] = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(0.25))
-            guard !Task.isCancelled else { return }
-            await self?.fireDebouncedPhysiology(loopId: loopId, generation: generation, token: token)
+        physiologyExecutionTasks[loopId] = Task { [weak self] in
+            await self?.drainPhysiology(loopId: loopId, generation: generation, armFirst: armFirst)
         }
     }
 
-    private func fireDebouncedPhysiology(loopId: String, generation: UUID, token: UUID) async {
-        guard physiologyDebounceTokens[loopId] == token,
-              let task = physiologyDebounceTasks.removeValue(forKey: loopId) else { return }
-        physiologyDebounceTokens.removeValue(forKey: loopId)
-        physiologyExecutionTasks[loopId, default: [:]][token] = task
-        defer { retirePhysiologyExecution(loopId: loopId, generation: generation, token: token) }
-        await firePhysiology(loopId: loopId, generation: generation)
-    }
-
-    private func retirePhysiologyExecution(loopId: String, generation: UUID, token: UUID) {
-        guard physiologyExecutionTasks[loopId]?.removeValue(forKey: token) != nil,
-              physiologyExecutionTasks[loopId]?.isEmpty == true else { return }
-        physiologyExecutionTasks.removeValue(forKey: loopId)
-        if physiologyGenerations[loopId] == generation,
-           physiologyPendingEvents.remove(loopId) != nil {
-            requestPhysiologyWake(loopId: loopId, generation: generation)
-        }
-    }
-
-    private func firePhysiology(loopId: String, generation: UUID) async {
+    private func drainPhysiology(loopId: String, generation: UUID, armFirst: Bool) async {
         let lifecycle = lifecycleGeneration
         guard automaticLifecycleIsCurrent(lifecycle), physiologyGenerations[loopId] == generation else { return }
-        guard await waitUntilPhysiologyEligible(loopId: loopId, generation: generation, lifecycle: lifecycle),
-              physiologyGenerations[loopId] == generation,
-              let runner = managedRunner(loopId: loopId) else { return }
-        let outcome = await executeRegisteredTick(
-            loopId: loopId, runner: runner, lifecycle: lifecycle
-        )
-        if outcome.isCoalescedSkip,
-           automaticLifecycleIsCurrent(lifecycle), physiologyGenerations[loopId] == generation {
-            requestPhysiologyWake(loopId: loopId, generation: generation)
+        defer {
+            if automaticLifecycleIsCurrent(lifecycle), physiologyGenerations[loopId] == generation {
+                physiologyExecutionTasks.removeValue(forKey: loopId)
+            }
+        }
+        if armFirst { await reschedulePhysiologyDeadline(loopId: loopId) }
+        while await waitUntilPhysiologyEligible(loopId: loopId, generation: generation, lifecycle: lifecycle),
+              let runner = managedRunner(loopId: loopId) {
+            physiologyPendingEvents.remove(loopId)
+            let outcome = await executeRegisteredTick(loopId: loopId, runner: runner, lifecycle: lifecycle)
+            guard outcome.isCoalescedSkip || physiologyPendingEvents.contains(loopId) else { return }
         }
     }
 
     internal func reschedulePhysiologyDeadline(loopId: String) async {
         let lifecycle = lifecycleGeneration
-        retire(physiologyDeadlineTasks.removeValue(forKey: loopId))
-        physiologyDeadlines.removeValue(forKey: loopId)
-        guard started,
+        guard started, !physiologyPendingEvents.contains(loopId),
               let runner = physiologyRunners[loopId],
               let generation = physiologyGenerations[loopId]
         else { return }
+        retire(physiologyDeadlineTasks.removeValue(forKey: loopId))
+        physiologyDeadlines.removeValue(forKey: loopId)
         let token = UUID()
         physiologyDeadlineTokens[loopId] = token
         let current = Date()
         guard let deadline = await runner.nextMeaningfulDeadline(after: current),
               started, lifecycleGeneration == lifecycle,
               physiologyGenerations[loopId] == generation,
-              physiologyDeadlineTokens[loopId] == token,
+              physiologyDeadlineTokens[loopId] == token, !physiologyPendingEvents.contains(loopId),
               deadline.timeIntervalSince(current).isFinite
         else { return }
         physiologyDeadlines[loopId] = deadline
@@ -194,19 +165,14 @@ extension BackgroundLoopLifetimes {
         generation: UUID,
         token: UUID,
         deadline: Date
-    ) async {
-        let lifecycle = lifecycleGeneration
-        guard automaticLifecycleIsCurrent(lifecycle),
-              physiologyGenerations[loopId] == generation,
+    ) {
+        guard !Task.isCancelled, started, physiologyGenerations[loopId] == generation,
               physiologyDeadlineTokens[loopId] == token,
-              physiologyDeadlines[loopId] == deadline,
-              let task = physiologyDeadlineTasks.removeValue(forKey: loopId)
-        else { return }
+              physiologyDeadlines[loopId] == deadline else { return }
+        physiologyDeadlineTasks.removeValue(forKey: loopId)
         physiologyDeadlines.removeValue(forKey: loopId)
         physiologyDeadlineTokens.removeValue(forKey: loopId)
-        physiologyExecutionTasks[loopId, default: [:]][token] = task
-        defer { retirePhysiologyExecution(loopId: loopId, generation: generation, token: token) }
-        await firePhysiology(loopId: loopId, generation: generation)
+        requestPhysiologyWake(loopId: loopId, generation: generation)
     }
 
     private func waitUntilPhysiologyEligible(loopId: String, generation: UUID, lifecycle: UInt64) async -> Bool {
@@ -238,15 +204,10 @@ extension BackgroundLoopLifetimes {
     }
 
     internal func cancelPhysiologyTasks(loopId: String) {
-        retire(physiologyStartupTasks.removeValue(forKey: loopId))
         retire(physiologyEventTasks.removeValue(forKey: loopId))
         retire(physiologyListenerRestartTasks.removeValue(forKey: loopId))
         physiologyListenerHealth[loopId]?.active = false
-        retire(physiologyDebounceTasks.removeValue(forKey: loopId))
-        physiologyDebounceTokens.removeValue(forKey: loopId)
-        if let tasks = physiologyExecutionTasks.removeValue(forKey: loopId) {
-            for task in tasks.values { retire(task) }
-        }
+        retire(physiologyExecutionTasks.removeValue(forKey: loopId))
         physiologyPendingEvents.remove(loopId)
         retire(physiologyDeadlineTasks.removeValue(forKey: loopId))
         physiologyDeadlines.removeValue(forKey: loopId)

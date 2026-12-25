@@ -16,11 +16,9 @@ struct StudioRecallArgs: DoorArgs {
             Only entries carrying a relation of this kind. Every filter here is optional — send null (or omit this) unless you \
             truly want to restrict to related entries; entries with no relations are only findable without it.
             """)), required: false)
-    static let relatedToField = DoorFieldDescriptor("related_to", ToolSchema.nullable(ToolSchema.strSchema("""
-        Only entries whose relations point at this entry_id. Omit or null for no relation filter.
-        """)), required: false)
+    static let relatedToField = DoorFieldDescriptor("related_to", ThingArgument.nullable(ThingArgument.schema(JournalEntry.self, "Only entries whose relations point at this one. Omit or null for no relation filter.")), required: false)
     static let limitField = DoorFieldDescriptor("limit", ToolSchema.nullable(ToolSchema.intSchema("Entries to return: default 10, max 50. Omit or null for the default.",
-        minimum: 1, maximum: 50)), required: false)
+        minimum: 1)), required: false)
     static let doorFields = [
         queryField, titleField, creatorField, mediumField, tagField, relationKindField,
         relatedToField, limitField
@@ -42,7 +40,7 @@ struct StudioRecallArgs: DoorArgs {
         medium = try door.string(Self.mediumField)
         tag = try door.string(Self.tagField)
         relationKind = try door.string(Self.relationKindField)
-        relatedTo = try door.string(Self.relatedToField)
+        relatedTo = try door.thingID(Self.relatedToField)
         limit = try door.int(Self.limitField)
     }
 }

@@ -7,8 +7,10 @@ it never uses a wildcard.
 
 `com.nativeagent.chrome.json.in` is a source template because Chrome requires
 `path` to be an absolute path on the installed Mac. NativeAgent.app registers
-its bundled relay while **Chrome control** is enabled in Trust Center and
-removes the registration when disabled. The app atomically writes:
+its bundled relay when **Chrome control** is enabled and Chrome is available.
+A Mac without Chrome gets no new Chrome registration directory. Setup checks
+again before loading the extension. Disabling control removes the owned
+registration even if Chrome is gone. The app atomically writes:
 
 ```text
 ~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.nativeagent.chrome.json
@@ -51,11 +53,10 @@ The source template requires both the absolute relay path and this explicit
 bundle identifier to be filled before installation.
 Development verification follows [AGENTS.md](../../../AGENTS.md).
 
-Stop sends request-scoped cancellation; the extension checks it after suspension
-and wakes pending waits. Navigation, snapshots and pictures have no app request
-deadline. Their wait ends through the requested observation, cancellation,
-ownership loss or connection closure. Other actions retain their request
-deadline and cancellation event. Reads release their wait on Stop. A dispatched navigation releases it with an unknown outcome. Other dispatched effects still await the extension's settlement, including partial typing evidence.
+Stop sends request-scoped cancellation. The extension checks it after suspension
+and wakes pending waits. Document reads have no built-in deadline. Stop releases the
+read immediately and leaves a dispatched navigation with an unknown outcome.
+Other dispatched effects still await settlement, including partial typing evidence.
 
 Back and Forward use Chrome's debugger to reach the exact neighboring history
 entry. Attach failure refuses that operation; Chrome's skipping tab-history APIs

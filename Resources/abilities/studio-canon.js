@@ -7,13 +7,12 @@ function run(input) {
     const recurrenceThreshold = 3, recallThreshold = 1, silenceWindow = 90 * 24 * 60 * 60;
     const proposals = [];
     const members = new Set(input.members.map(row => row.key));
-    // Native facts arrive in canonical work-key order; selection is ours.
     for (const work of input.evidence) {
         if (members.has(work.key)) continue;
         if (work.recurrence_count >= recurrenceThreshold) proposals.push({key:work.key,action:"promote",evidenceKind:"recurrence",
             reasonLine:work.recurrence_count + " later entries deepen or echo this work. That is recurrence, not a rating — you kept coming back to it."});
         else if (work.recall_hits >= recallThreshold) proposals.push({key:work.key,action:"promote",evidenceKind:"pulled_in_production",
-            reasonLine:"This work's pointer was pulled " + work.recall_hits + " time(s) in live judgments. It is being used, not just filed."});
+            reasonLine:"Live journal retrievals of this work: " + work.recall_hits + "."});
     }
     let nextAt = null;
     for (const member of input.members) {

@@ -28,7 +28,12 @@ final class PlugIO {
             throw SenseFailure(code: "bad_frame", message: "Plug header requires a JSON object.")
         }
         var object = fields.mapValues(\.foundationObject)
-        if flags == 1, var material = object["material"] as? [String: Any], material["kind"] as? String == "file" {
+        if let type = object["type"] as? String, type == "bind" || type == "step" {
+            guard object["input"] == nil, object["payload"] == nil, flags == 0 || flags == 2 && size > 0 else {
+                throw SenseFailure(code: "bad_frame", message: "Program input requires a JSON attachment.")
+            }
+            if flags == 2 { object["payload"] = try read(size) }
+        } else if flags == 1, var material = object["material"] as? [String: Any], material["kind"] as? String == "file" {
             material["data"] = try read(size)
             object["material"] = material
         } else if flags == 2, let type = object["type"] as? String,

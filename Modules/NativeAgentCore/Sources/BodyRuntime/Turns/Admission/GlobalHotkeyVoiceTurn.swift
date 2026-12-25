@@ -1,112 +1,137 @@
 import Foundation
+import NativeAgentShared
+import Observation
 
-// Blueprint: | `GlobalHotkeyVoiceTurn.swift` | `GlobalHotkeyVoiceTurn`; Once-only push-to-talk through Mac send |
+// Blueprint: | `GlobalHotkeyVoiceTurn.swift` | `GlobalHotkeyVoiceTurn`: each hold is one recording, begun at the press and bound to the conversation it began in, whose turn is prepared with the words as they come (`HeldOpenings`), then handed to normal chat admission or kept there unsent |
 
 @MainActor
 public final class GlobalHotkeyVoiceTurn {
-    public enum Outcome: Equatable {
-        case listening
-        case duplicateStartIgnored
-        case permissionRefused(String)
-        case releasedBeforeCapture
-        case captureUnavailable(String)
-        case noActiveCapture
-        case discardedEmptyTranscript
-        case submitted(MacChatTurnAcceptance)
-        case submissionRejected(String)
+    public struct Said {
+        public let id = UUID()
+        public let words: String
+        public let clip: MultimodalAttachment?
+        public let session: String
     }
 
-    private let requestPermission: () async -> VoiceInputPermissionResult
-    private let isVoiceHoldCurrent: () -> Bool
-    private let beginCapture: () -> String?
-    private let stopCapture: () async -> VoiceInputStopResult
-    private let discardCapture: () -> Void
-    private let submitTurn: (String) async -> MacChatTurnAcceptance
-    private let reportUnavailable: (String) -> Void
-    private let reportRejectedTurn: (String) -> Void
+    private final class Hold {
+        let capture: VoiceInputCapture
+        let session: String
+        var preparing: Task<Void, Never>?
+        init(capture: VoiceInputCapture, session: String) {
+            self.capture = capture
+            self.session = session
+        }
+    }
 
-    private var awaitingPermission = false
-    private var captureActive = false
-    private var captureFinishing = false
-    private var generation: UInt64 = 0
+    private let destination: () -> String
+    private let capture: () -> VoiceInputCapture
+    private let prepare: (String?, String) async -> Void
+    private let send: (Said) async throws -> Void
+    private let keepUnsent: (Said, String) async -> Void
+    private let report: (String) -> Void
+    private var hold: Hold?
+    private var delivery: Task<Void, Never>?
 
     public init(
-        requestPermission: @escaping () async -> VoiceInputPermissionResult,
-        isVoiceHoldCurrent: @escaping () -> Bool,
-        beginCapture: @escaping () -> String?,
-        stopCapture: @escaping () async -> VoiceInputStopResult,
-        discardCapture: @escaping () -> Void,
-        submitTurn: @escaping (String) async -> MacChatTurnAcceptance,
-        reportUnavailable: @escaping (String) -> Void,
-        reportRejectedTurn: @escaping (String) -> Void
+        destination: @escaping () -> String,
+        capture: @escaping () -> VoiceInputCapture,
+        prepare: @escaping (String?, String) async -> Void,
+        send: @escaping (Said) async throws -> Void,
+        keepUnsent: @escaping (Said, String) async -> Void,
+        report: @escaping (String) -> Void
     ) {
-        self.requestPermission = requestPermission
-        self.isVoiceHoldCurrent = isVoiceHoldCurrent
-        self.beginCapture = beginCapture
-        self.stopCapture = stopCapture
-        self.discardCapture = discardCapture
-        self.submitTurn = submitTurn
-        self.reportUnavailable = reportUnavailable
-        self.reportRejectedTurn = reportRejectedTurn
+        self.destination = destination
+        self.capture = capture
+        self.prepare = prepare
+        self.send = send
+        self.keepUnsent = keepUnsent
+        self.report = report
     }
 
-    public func beginVoiceTurn() async -> Outcome {
-        guard isVoiceHoldCurrent() else { return .releasedBeforeCapture }
-        guard !awaitingPermission, !captureActive, !captureFinishing else {
-            return .duplicateStartIgnored
+    public func beginVoiceTurn() {
+        guard hold == nil else { return }
+        let session = destination()
+        guard !session.isEmpty else { return report("Choose a conversation before talking. Nothing was sent.") }
+        let hold = Hold(capture: capture(), session: session)
+        self.hold = hold
+        hold.capture.onYield = { [weak self, weak hold] in
+            guard let self, let hold, self.hold === hold else { return }
+            self.endVoiceTurn()
         }
-
-        awaitingPermission = true
-        let generation = self.generation
-        defer { awaitingPermission = false }
-
-        let permission = await requestPermission()
-        guard generation == self.generation, isVoiceHoldCurrent() else {
-            return .releasedBeforeCapture
-        }
-        if let message = permission.errorMessage {
-            reportUnavailable(message)
-            return .permissionRefused(message)
-        }
-
-        if let message = beginCapture() {
-            reportUnavailable(message)
-            return .captureUnavailable(message)
-        }
-
-        captureActive = true
-        return .listening
-    }
-
-    public func endVoiceTurn() async -> Outcome {
-        guard captureActive else { return .noActiveCapture }
-        captureActive = false
-        captureFinishing = true
-        let generation = self.generation
-        defer { captureFinishing = false }
-
-        let capturedTranscript = await stopCapture()
-        guard generation == self.generation else { return .noActiveCapture }
-        let transcript = capturedTranscript.transcriptForSubmission.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !transcript.isEmpty else {
-            if let message = capturedTranscript.userFacingFailureMessage, !message.isEmpty {
-                reportUnavailable(message)
-                return .captureUnavailable(message)
+        if VoiceInputCapture.isPermitted { return listen(hold) }
+        Task {
+            let permission = await hold.capture.requestPermission()
+            guard self.hold === hold else { return }
+            if let message = permission.errorMessage {
+                self.hold = nil
+                return report(message)
             }
-            return .discardedEmptyTranscript
+            listen(hold)
         }
+    }
 
-        let acceptance = await submitTurn(transcript)
-        if case .rejected(let message) = acceptance {
-            reportRejectedTurn(message)
-            return .submissionRejected(message)
+    private func listen(_ hold: Hold) {
+        hold.capture.startListening()
+        guard hold.capture.isListening else {
+            self.hold = nil
+            return report(hold.capture.errorMessage ?? "Voice capture could not start.")
         }
-        return .submitted(acceptance)
+        hold.preparing = Task { [capture = hold.capture, session = hold.session] in
+            for await words in Observations({ capture.transcript }) {
+                guard !Task.isCancelled else { return }
+                await prepare(words, session)
+            }
+        }
+    }
+
+    public func endVoiceTurn() {
+        guard let hold else { return }
+        self.hold = nil
+        guard hold.capture.isListening || hold.capture.errorMessage != nil else {
+            hold.capture.discardListening()
+            return report("You let go while macOS was asking about the microphone, so nothing was recorded. Hold the key again to talk.")
+        }
+        let earlier = delivery
+        let released = ContinuousClock.now
+        delivery = Task {
+            let result = await hold.capture.stopListeningResult(releasedAt: released)
+            hold.preparing?.cancel()
+            await hold.preparing?.value
+            await earlier?.value
+            await deliver(hold, result)
+        }
     }
 
     public func cancelVoiceTurn() {
-        generation &+= 1
-        if captureActive || captureFinishing { discardCapture() }
-        captureActive = false
+        guard let hold else { return }
+        self.hold = nil
+        hold.capture.discardListening()
+        hold.preparing?.cancel()
+        Task {
+            await hold.preparing?.value
+            await prepare(nil, hold.session)
+        }
+    }
+
+    private func deliver(_ hold: Hold, _ result: VoiceInputStopResult) async {
+        let said = Said(words: hold.capture.transcript.trimmingCharacters(in: .whitespacesAndNewlines),
+                        clip: hold.capture.attachment, session: hold.session)
+        let isFinal = if case .final = result { true } else { false }
+        if !isFinal || said.words.isEmpty { await prepare(nil, hold.session) }
+        switch result {
+        case .partial: return
+        case .final:
+            guard !said.words.isEmpty else { return report("No words were heard. Nothing was sent.") }
+            do { try await send(said) }
+            catch { await keep(said, because: error.localizedDescription) }
+        case .failed(let message):
+            guard !said.words.isEmpty else { return report(message) }
+            await keep(said, because: message)
+        }
+    }
+
+    private func keep(_ said: Said, because reason: String) async {
+        await keepUnsent(said, reason)
+        report("Your words were not sent and are waiting in their conversation. \(reason)")
     }
 }

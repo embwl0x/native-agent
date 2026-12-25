@@ -29,7 +29,7 @@ enum PushReceiptLedger {
             source: (userInfo["source"] as? String) ?? "unknown",
             screen: (userInfo["screen"] as? String) ?? "",
             itemId: (userInfo["itemId"] as? String) ?? "",
-            eventId: NativeAgentNotificationEventGate.eventID(in: userInfo)
+            eventId: NativeAgentRemoteNotificationPayload.eventID(in: userInfo)
         )
         let reading = load()
         guard reading.failure == nil else {

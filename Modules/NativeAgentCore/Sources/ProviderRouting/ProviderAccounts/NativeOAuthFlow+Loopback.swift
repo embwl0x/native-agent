@@ -9,12 +9,10 @@ extension NativeOAuthFlow {
     public static let openAILoopbackPath = "/auth/callback"
 
     @concurrent
-    public static func startOpenAILoopbackFlow(
+    static func startOpenAILoopbackFlow(
         platform: any NativeOAuthPlatformPort.Type,
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
+        dataRoot: URL, attempt: OAuthSignInAttempts.Attempt
     ) async throws -> OAuthFlowResult {
-        let attempt = signInAttempts.begin(authority: .chatGPT, dataRoot: dataRoot)
-        defer { signInAttempts.finish(attempt) }
         let config = ProviderOAuthConfig.openai
         let redirectURI = "http://localhost:\(openAILoopbackPort)\(openAILoopbackPath)"
 

@@ -19,7 +19,7 @@ public enum Repair {
             fields["next_call"] = nextCall
             fields["instruction"] = .string(instruction ?? "Use next_call for \(clause(owner)).")
         } else {
-            fields["instruction"] = .string(instruction ?? "No recovery lever was supplied; this repair remains open.")
+            fields["instruction"] = .string(instruction ?? "No recovery step was supplied.")
         }
         return .object(fields)
     }
@@ -39,6 +39,11 @@ public enum Repair {
         .object(["kind": .string("terminal"), "instruction": .string(instruction), "next_call": .null])
     }
 
+    public static func call(_ text: String?) -> JSONValue? {
+        guard let value = text.flatMap({ try? JSONValue.parse(Data($0.utf8)) }), value.objectValue != nil else { return nil }
+        return value
+    }
+
     private static func clause(_ owner: String) -> String {
         owner.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines))
     }
@@ -56,8 +61,7 @@ public extension ToolFailureError {
 
     func remedy(defaultOwner: String? = nil) -> JSONValue {
         let owner = owner ?? defaultOwner
-        let parsed = nextCall.flatMap { try? JSONValue.parse(Data($0.utf8)) }
-        let call: JSONValue? = if case .object? = parsed { parsed } else { nil }
+        let call = Repair.call(nextCall)
         let instruction = instruction ?? message
         var value: JSONValue
         if recovery == .terminal { value = Repair.terminal(instruction: instruction) }

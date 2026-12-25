@@ -54,7 +54,7 @@ public struct SurfaceLayout: Codable, Sendable, Equatable {
         ("tabs.diagnostics", "Diagnostics' tabs, left to right", [
             ("diagnostics", "Health checks, status and runs"), ("Cognition", ""), ("Inspector", "Chat turn details"),
         ]),
-        ("more", "The iPhone's More page, top to bottom", [("rooms", "Rooms"), ("setup", "Setup"), ("power", "Power user")]),
+        ("more", "The agent's page on the iPhone, top to bottom", [("rooms", "Rooms"), ("setup", "Setup"), ("power", "How I work")]),
     ]
 
     public static let folds: Set<String> = ["chat.briefs", "chat.working"]

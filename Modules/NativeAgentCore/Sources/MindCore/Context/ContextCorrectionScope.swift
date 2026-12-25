@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 
-// Blueprint: | `ContextCorrectionScope.swift` | `ContextCorrectionScope`: canonical scope gates and the standing agreements a scope admits, never authority |
+// Blueprint: | `ContextCorrectionScope.swift` | `ContextCorrectionScope`: each atom's occasion worked out once, the turn's scope it is met against and the standing agreements a scope admits, never authority |
 
 public enum ContextCorrectionScope {
     public static let entityKind = "context_topic"
@@ -40,82 +40,103 @@ public enum ContextCorrectionScope {
         "desk_handle",
     ]
 
-    public struct TurnScope: Sendable {
-        let haystacks: [[String]]
-        let subjectWords: [String]
-        let isPersonal: Bool
-        let isTaste: Bool
-        let plainReadings: [[Float]]
-        let fingerprint: String?
-        let floor: Double?
+    struct Haystack: Sendable {
+        private let words: [String]
+        private let places: [String: [Int]]
 
-        public init(message: String, recentTurns: [String], subjectEntities: Set<ContextEntity> = [],
-                    plainReadings: [[Float]] = [], fingerprint: String? = nil, model: String? = nil) {
-            let messageWords = ContextCorrectionScope.words(message)
-            var haystacks = [messageWords]
-            if ContextCorrectionScope.isReferentialFollowup(tokens: messageWords) {
-                for turn in recentTurns.suffix(2) {
-                    haystacks.append(ContextCorrectionScope.words(turn))
-                }
+        init(_ words: [String]) {
+            self.words = words
+            places = Dictionary(grouping: words.indices, by: { words[$0] })
+        }
+
+        func holds(_ needle: [String]) -> Bool {
+            guard let first = needle.first, let starts = places[first] else { return false }
+            return starts.contains { start in
+                start + needle.count <= words.count && words[start..<(start + needle.count)].elementsEqual(needle)
             }
-            self.haystacks = haystacks
-            let subjectText = subjectEntities.flatMap { [$0.label, $0.id] }.joined(separator: "\n")
-            self.subjectWords = ContextCorrectionScope.words(subjectText)
-            self.isPersonal = ContextCorrectionScope.isPersonalTask(tokens: messageWords)
-            self.isTaste = ContextCorrectionScope.isTasteJudgmentTask(tokens: messageWords)
+        }
+    }
+
+    struct TurnScope: Sendable {
+        private let haystacks: [Haystack]
+        private let plainReadings: [[Float]]
+        private let fingerprint: String?
+        private let floor: Double?
+
+        init(message: String, lastExchange: some Sequence<String>, subjectEntities: Set<ContextEntity> = [],
+             plainReadings: [[Float]] = [], fingerprint: String? = nil, model: String? = nil) {
+            let subject = subjectEntities.flatMap { [$0.label, $0.id] }.joined(separator: "\n")
+            haystacks = ([message] + lastExchange + [subject]).map { Haystack(ContextCorrectionScope.words($0)) }
             self.plainReadings = plainReadings
             self.fingerprint = fingerprint
             self.floor = ContextSelectionConfiguration().memorySemanticFloor(forModel: model)
         }
 
         init(_ need: NeedSignal) {
-            self.init(message: need.message, recentTurns: need.recentTurns, subjectEntities: need.extractedEntities,
-                      plainReadings: [need.queryEmbedding, need.ownWordsQueryEmbeddings?.first].compactMap { $0 },
+            self.init(message: need.message, lastExchange: need.lastExchange, subjectEntities: need.extractedEntities,
+                      plainReadings: need.queryReadings?.plain ?? [],
                       fingerprint: need.queryEmbeddingModelFingerprint, model: need.queryEmbeddingModelID)
         }
-    }
 
-    public static func applies(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
-        occasion(atom, in: scope, byCloseness: true)
-    }
-
-    public static func protects(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
-        occasion(atom, in: scope, byCloseness: false)
-    }
-
-    private static func occasion(_ atom: ContextAtomDraft, in scope: TurnScope, byCloseness: Bool) -> Bool {
-        let isEngineering = atom.entities.contains { engineeringEntityKinds.contains($0.kind) }
-        if isEngineering {
-            let titles = atom.entities
-                .filter { engineeringTitleEntityKinds.contains($0.kind) }
-                .flatMap { [$0.label, $0.id] }
-            return mentions(titles, haystacks: scope.haystacks)
-                || mentions(titles, haystacks: [scope.subjectWords])
+        func mentions(_ needle: [String]) -> Bool {
+            haystacks.contains { $0.holds(needle) }
         }
-        guard let scopingKind = scopingEntityKind(for: atom) else { return true }
-        let topics = scopingTopics(atom, kind: scopingKind)
-        guard !topics.isEmpty else { return true }
-        if atom.kind == .memory, scopingKind == entityKind, isStandingAgreement(atom) {
-            return named(topics, in: scope) || byCloseness && close(atom, in: scope)
+
+        func isClose(to atom: ContextAtomDraft) -> Bool {
+            guard let floor, let embedding = atom.embedding, embedding.modelFingerprint == fingerprint else { return false }
+            return plainReadings.contains { VectorMath.cosine(embedding.values, $0) > floor }
         }
-        if scopingKind == entityKind,
-           scope.isPersonal,
-           topics.contains(where: isPersonalTopic) {
-            return true
-        }
-        if scopingKind == studioEntityKind, scope.isTaste { return true }
-        return mentions(topics, haystacks: scope.haystacks)
-            || mentions(topics, haystacks: [scope.subjectWords])
     }
 
-    private static func named(_ topics: [String], in scope: TurnScope) -> Bool {
-        let terms = Set(topics.filter { mentions([$0], haystacks: scope.haystacks + [scope.subjectWords]) }.map { words($0) })
-        return terms.count > 1 || terms.contains(where: { $0.count > 1 })
-    }
+    struct Occasion: Sendable {
+        private enum Bound: Sendable {
+            case anywhere
+            case titles
+            case agreement
+            case topics
+        }
 
-    private static func close(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
-        guard let floor = scope.floor, let embedding = atom.embedding, embedding.modelFingerprint == scope.fingerprint else { return false }
-        return scope.plainReadings.contains { VectorMath.cosine(embedding.values, $0) > floor }
+        let isStandingAgreement: Bool
+        let hasTopics: Bool
+        private let bound: Bound
+        private let needles: [[String]]
+
+        init(_ atom: ContextAtomDraft) {
+            isStandingAgreement = ContextCorrectionScope.isStandingAgreement(atom)
+            let kind = ContextCorrectionScope.scopingEntityKind(for: atom)
+            let topics = kind.map { ContextCorrectionScope.scopingTopics(atom, kind: $0) } ?? []
+            hasTopics = !topics.isEmpty
+            if atom.entities.contains(where: { ContextCorrectionScope.engineeringEntityKinds.contains($0.kind) }) {
+                bound = .titles
+                needles = atom.entities
+                    .filter { ContextCorrectionScope.engineeringTitleEntityKinds.contains($0.kind) }
+                    .flatMap { [ContextCorrectionScope.words($0.label), ContextCorrectionScope.words($0.id)] }
+            } else if topics.isEmpty {
+                bound = .anywhere
+                needles = []
+            } else {
+                let isTopic = kind == ContextCorrectionScope.entityKind
+                bound = atom.kind == .memory && isTopic && isStandingAgreement ? .agreement : .topics
+                needles = topics.map { ContextCorrectionScope.words($0) }
+            }
+        }
+
+        func protects(in scope: TurnScope) -> Bool {
+            switch bound {
+            case .anywhere: return true
+            case .titles: return needles.contains(where: scope.mentions)
+            case .agreement:
+                let terms = Set(needles.filter(scope.mentions))
+                return terms.count > 1 || terms.contains { $0.count > 1 }
+            case .topics: return needles.contains(where: scope.mentions)
+            }
+        }
+
+        func applies(_ atom: ContextAtomDraft, in scope: TurnScope) -> Bool {
+            if protects(in: scope) { return true }
+            if case .titles = bound { return false }
+            return scope.isClose(to: atom)
+        }
     }
 
     static func scopingTopics(_ atom: ContextAtomDraft, kind: String) -> [String] {
@@ -124,104 +145,7 @@ public enum ContextCorrectionScope {
             .map(\.label)
     }
 
-    public static func hasTopics(_ atom: ContextAtomDraft) -> Bool {
-        guard let kind = scopingEntityKind(for: atom) else { return false }
-        return !scopingTopics(atom, kind: kind).isEmpty
-    }
-
-    private static func mentions(_ labels: [String], haystacks: [[String]]) -> Bool {
-        labels.contains { label in
-            let needle = words(label)
-            guard !needle.isEmpty else { return false }
-            return haystacks.contains { haystack in
-                guard haystack.count >= needle.count else { return false }
-                return (0...(haystack.count - needle.count)).contains { start in
-                    haystack[start..<(start + needle.count)].elementsEqual(needle)
-                }
-            }
-        }
-    }
-
-
-    static func isPersonalTopic(_ topic: String) -> Bool {
-        let tokens = Set(words(topic))
-        return !tokens.isDisjoint(with: [
-            "personal", "personally", "feelings", "feeling", "emotional",
-            "inner", "intimacy", "tenderness", "affection",
-        ])
-    }
-
-    public static func isPersonalTask(_ message: String) -> Bool {
-        isPersonalTask(tokens: words(message))
-    }
-
-    private static func isPersonalTask(tokens: [String]) -> Bool {
-        guard !tokens.isEmpty else { return false }
-        var present = Set(tokens)
-        for token in tokens where token.count > 3 && token.hasSuffix("s") {
-            present.insert(String(token.dropLast()))
-        }
-        let addressed = !present.isDisjoint(with: ["you", "your", "yours", "yourself"])
-        guard addressed else { return false }
-        return !present.isDisjoint(with: [
-            "feeling", "feelings", "feel", "felt", "thinking", "thought",
-            "thoughts", "experienced", "experience", "experiences",
-            "learned", "learnt", "changed", "developed", "development",
-            "taste", "tastes", "mood", "inner", "yourself", "dream", "dreams",
-            "lonely", "happy", "sad", "enjoyed", "enjoying", "artistic",
-        ])
-    }
-
-
-    public static func isTasteJudgmentTask(_ message: String) -> Bool {
-        isTasteJudgmentTask(tokens: words(message))
-    }
-
-    private static func isTasteJudgmentTask(tokens: [String]) -> Bool {
-        guard !tokens.isEmpty else { return false }
-        let joined = " " + tokens.joined(separator: " ") + " "
-        for phrase in ["design review", "art direction", "aesthetic call"]
-        where joined.contains(" " + phrase + " ") {
-            return true
-        }
-        var present = Set(tokens)
-        for token in tokens where token.count > 3 && token.hasSuffix("s") {
-            present.insert(String(token.dropLast()))
-        }
-        let asks = !present.isDisjoint(with: [
-            "review", "critique", "criticism", "opinion", "verdict",
-            "judge", "prefer", "better", "worse", "which",
-        ]) || ["what do you think", "how does it read", "how does it look"]
-            .contains { joined.contains(" " + $0 + " ") }
-        guard asks else { return false }
-        let aesthetic = !present.isDisjoint(with: [
-            "design", "aesthetic", "aesthetics", "aesthetically", "visual",
-            "visually", "typography", "typeface", "type", "palette",
-            "colour", "color", "layout", "composition", "art", "artwork",
-            "photograph", "photography", "film", "cinematography",
-            "architecture", "beautiful", "ugly", "elegant", "style",
-            "styling", "taste", "cover", "poster", "logo",
-        ])
-        return aesthetic
-    }
-
-    public static func isReferentialFollowup(_ message: String) -> Bool {
-        isReferentialFollowup(tokens: words(message))
-    }
-
-    private static func isReferentialFollowup(tokens: [String]) -> Bool {
-        guard !tokens.isEmpty else { return false }
-        let short = tokens.count <= 16
-        let phrases = ["do it", "fix it", "use it", "try it", "finish it", "change it", "go ahead", "keep going"]
-            + (short ? ["the other"] : [])
-        return [tokens.prefix(16), tokens.suffix(16)].contains { clause in
-            if !Set(clause).isDisjoint(with: short ? ["that", "those", "them", "continue", "resume", "same"] : ["continue", "resume"]) { return true }
-            let normalized = " " + clause.joined(separator: " ") + " "
-            return phrases.contains { normalized.contains(" " + $0 + " ") }
-        }
-    }
-
     private static func words(_ text: String) -> [String] {
-        text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)
+        RecallLexicalNormalization.words(text.lowercased())
     }
 }

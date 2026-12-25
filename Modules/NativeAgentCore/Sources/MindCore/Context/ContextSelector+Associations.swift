@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import NativeAgentCore
 // Blueprint: | `ContextSelector+Associations.swift` | Verified indirect context pointers and their selection receipt |
 
 extension ContextSelector {
@@ -65,7 +66,7 @@ extension ContextSelector {
         let touched = Set(packet.receipt.memoryRecall.map(\.atomID) + packet.receipt.selectedAtomIDs)
         let indirect = memories.filter {
             $0.draft.kind == .memory && !touched.contains($0.draft.id)
-                && (need.servedTurnsAgo[$0.draft.id] ?? Int.max) >= configuration.memoryRestTurns
+                && !alreadyStanding($0.draft)
         }.map(\.draft.id).sorted()
         guard seeds.contains(where: { partitions[$0] != nil }), !graph.edges.isEmpty, indirect.count >= 3 else { return packet }
         let start = DispatchTime.now().uptimeNanoseconds
@@ -86,7 +87,7 @@ extension ContextSelector {
             let cost = pointer.lazyLine.count + (added == 0 ? "\n\n# Deeper context\n".count : 1)
             guard cost <= need.characterBudget - used else { continue }
             var why = ContextMemoryRecallScore(atomID: hit.atom, relevance: nil,
-                reachability: need.memoryReachability[hit.atom] ?? 1, rested: false)
+                reachability: need.memoryReachability[hit.atom] ?? MemoryStrength.unusedReachability, passed: false)
             why.associationSeed = hit.seed
             receipt.memoryRecall.append(why)
             receipt.pointerAtomIDs.append(hit.atom)

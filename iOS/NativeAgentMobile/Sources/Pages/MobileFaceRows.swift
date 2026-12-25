@@ -1,6 +1,6 @@
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `MobileFaceRows.swift` | Remote page rows and leaf rendering |
+// Blueprint: | `MobileFaceRows.swift` | Remote page rows, a row that only the Mac can open drawn as words, and the table and pieces of a page at their small size |
 
 struct MobileFaceRows: View {
     let page: String
@@ -14,35 +14,27 @@ struct MobileFaceRows: View {
     var body: some View {
         Group {
             if let snapshot = sync.faces[page] {
-                FaceView(snapshot: snapshot, title: title, header: false, door: door, session: session, leaf: { leaf($0) }).id(page)
+                FaceView(snapshot: snapshot, drawn: snapshot.drawnFace?.reachable, title: title, header: false, door: door, session: session,
+                         leaf: { Self.leaf($0, push: push) }).id(page)
                     .onAppear { session.notice = { SystemToastCenter.shared.push(success: $0) } }
             } else {
-                note(title + " has not arrived from your Mac yet.")
+                Self.note(title + " has not arrived from your Mac yet.")
             }
         }
     }
 
-    private func leaf(_ block: PartFace.Block) -> AnyView {
-        if block.isTableSlice { return AnyView(MobileTableSlice(block: block, push: push)) }
-        guard page == "desk", block.isStandingTable else {
-            return AnyView(note(block.alt ?? PartFace.Block.updateNote))
-        }
-        return MobileDeskBoard.drawing(block, unavailable: "This table revision’s drawing is unavailable.") { document, table in
-            MobileDeskBoard(document: document, table: table, push: push)
-        }
+    static func leaf(_ block: PartFace.Block, push: @escaping (MobileFaceDestination) -> Void) -> AnyView {
+        if block.isTableSlice || block.isStandingTable { return AnyView(MobileTableSlice(block: block, push: push)) }
+        if let piece = MadePieceLeaf(block) { return AnyView(piece) }
+        return AnyView(note(block.alt ?? PartFace.Block.updateNote))
     }
 
-    private func note(_ text: String) -> some View {
+    private static func note(_ text: String) -> some View {
         Text(text).font(.callout).foregroundStyle(AlivePalette.secondary).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func open(_ link: String) {
-        if let destination = MobileFaceDestination(link) { push(destination) }
-        else if let words = router.follow(link) { SystemToastCenter.shared.push(info: words) }
-    }
-
     private var door: ClosureFaceDoor {
-        MobileRemoteFaceDoor.make(page: page, open: open)
+        MobileRemoteFaceDoor.make(page: page) { router.open($0, push: push) }
     }
 }

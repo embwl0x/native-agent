@@ -133,7 +133,6 @@ public extension ChatStreamExecution {
         dataRoot: URL,
         turn: Turn
     ) -> ChatStreamExecution {
-        let message = text.isEmpty ? "(see attachments)" : text
         let helper: Bool
         do { helper = try SessionConversation.checkedIsHelper(sessionId, dataRoot: dataRoot) }
         catch {
@@ -156,7 +155,7 @@ public extension ChatStreamExecution {
                     let replyTurn = turn.with(\.replyRow, .init(turnId: turn.id, sessionId: sessionId, messageId: replyRowId))
                     let session = helperSession({ continuation.yield($0) }, replyTurn)
                     outcome = .success(try await TurnTraceContext.$turnId.withValue(turn.id) {
-                        try await session(bot, message, replyTurn, .init(ancestry: [bot.id]), .init())
+                        try await session(bot, text, replyTurn, .init(ancestry: [bot.id]), .init())
                     })
                 } catch let error as StandingBotReplySaveFailure {
                     continuation.finish(throwing: error.underlying)
@@ -189,7 +188,7 @@ public extension ChatStreamExecution {
         }
         return TurnTraceContext.$turnId.withValue(turn.id) {
             client.chatStreamExecution(
-                message: message, sessionId: sessionId,
+                message: text, sessionId: sessionId,
                 model: "", reasoningEffort: "", fileAccess: "auto",
                 attachments: attachments, persona: nil, surface: "chat",
                 suppressUserAppend: hideUserBubble,

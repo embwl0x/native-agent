@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 import SenseCore
-// Blueprint: | `GrokRequestStore.swift` | Durable Grok request admission, reply retention, recovery and pruning. |
+// Blueprint: | `GrokRequestStore.swift` | Durable Grok request admission, reply retention, recovery and pruning; a receipt is kept while the conversation that asked still lacks its answer |
 
 public struct GrokPendingRequest: Codable, Sendable, Equatable {
     public var lifeID: String?
@@ -63,9 +63,8 @@ public struct GrokRequestStore: Sendable {
         }
     }
     public func kept(_ id: String, peer: String) throws -> GrokPendingRequest? {
-        guard UUID(uuidString: id)?.uuidString.lowercased() == id else { throw GrokLinkCredential.Failure.invalid }
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent(id + ".json").path) else { return nil }
-        return try read(id, peer: peer)
+        do { return try read(id, peer: peer) }
+        catch CocoaError.fileReadNoSuchFile where SnapshotTailOpLog.fileStamp(root.appendingPathComponent(id + ".json")) == .absent { return nil }
     }
     public func read(_ id: String, peer: String) throws -> GrokPendingRequest {
         let value = try readReceipt(id)
@@ -91,10 +90,15 @@ public struct GrokRequestStore: Sendable {
         return value
     }
     @discardableResult public func update(_ id: String, peer: String, _ edit: (inout GrokPendingRequest) throws -> Void) throws -> GrokPendingRequest {
+        guard let result = try change(id, peer: peer, scope: nil, edit) else { throw CocoaError(.fileReadNoSuchFile) }
+        return result
+    }
+
+    private func change(_ id: String, peer: String, scope: String?,
+                        _ edit: (inout GrokPendingRequest) throws -> Void) throws -> GrokPendingRequest? {
         let file = try url(id)
         return try CredentialFileLock.withLock(file) {
-            var value = try load(file)
-            guard value.peerID == peer else { throw GrokLinkCredential.Failure.invalid }
+            guard var value = try kept(id, peer: peer), scope == nil || value.conversationID == scope else { return nil }
             let before = value
             try edit(&value)
             value.settledAt = Self.isSettled(value) ? (value.settledAt ?? Date()) : nil
@@ -116,18 +120,12 @@ public struct GrokRequestStore: Sendable {
         }
     }
 
-    public func shown(_ id: String, peer: String, by door: String, matches: (String) -> Bool) throws {
-        _ = try update(id, peer: peer) {
+    public func shown(_ id: String, peer: String, by door: String, scope: String? = nil, matches: (String) -> Bool) throws {
+        _ = try change(id, peer: peer, scope: scope) {
             guard $0.state == "answered", let saved = $0.reply, matches(saved) else { return }
             $0.seen = true
             if $0.handOver == "pending" { $0.handOver = "taken by " + door }
         }
-    }
-
-    public func shown(byReadIn scope: String, _ id: String, peer: String, reply: String, truncated: Bool) throws {
-        guard FileManager.default.fileExists(atPath: root.appendingPathComponent(id + ".json").path) else { return }
-        guard try read(id, peer: peer).conversationID == scope else { return }
-        try shown(id, peer: peer, by: "read") { $0 == reply || (truncated && $0.hasPrefix(reply)) }
     }
 
     private static func isSettled(_ value: GrokPendingRequest) -> Bool {
@@ -135,7 +133,11 @@ public struct GrokRequestStore: Sendable {
             && !["pending", "running", "handing over"].contains(value.handOver ?? "")
     }
 
-    package static func restorationOperation(for id: String) -> String { "grok.receipt.restore:" + id }
+    private func waitingForReply() throws -> Set<String> {
+        let dataRoot = root.deletingLastPathComponent().deletingLastPathComponent()
+        return Set(try AgentConversationStore(dataRoot: dataRoot).records(reconcilingApprovals: false).flatMap { $0.exchanges ?? [] }
+            .filter { !$0.replied }.map { GrokBotRoute.messageID(for: $0) })
+    }
 
     public func pruneSettled(now: Date = Date(), keeping: Set<URL> = []) async throws {
         guard FileManager.default.fileExists(atPath: root.path) else { return }
@@ -156,31 +158,21 @@ public struct GrokRequestStore: Sendable {
         let expired = settled.enumerated().filter { $0.offset >= 256 || $0.element.date < cutoff }
             .map(\.element).filter { !keeping.contains($0.file) }
         if expired.isEmpty { return }
-        let dataRoot = root.deletingLastPathComponent().deletingLastPathComponent()
-        let debts: [Experience]
-        do { debts = try await ExperienceStore.at(dataRoot).open() }
-        catch is CancellationError { throw CancellationError() }
+        let unanswered: Set<String>
+        do { unanswered = try waitingForReply() }
         catch {
-            nativeLog("Grok receipt retention could not read restoration debt: %@", error.localizedDescription)
+            nativeLog("Grok receipts were kept because the conversations they answer did not read: %@", error.localizedDescription)
             return
         }
-        let repairing = Set(debts.compactMap { debt -> String? in
-            let repair = RepairDebt(debt)
-            guard RepairOwed.isOwed(debt), let owner = repair.owner,
-                  repair.operation == Self.restorationOperation(for: URL(fileURLWithPath: owner).deletingPathExtension().lastPathComponent)
-            else { return nil }
-            return owner
-        })
-        for item in expired where !repairing.contains(item.file.path) {
+        for item in expired {
             try CredentialFileLock.withLock(item.file) {
                 guard FileManager.default.fileExists(atPath: item.file.path) else { return }
                 let current = try load(item.file)
                 guard current.messageID == item.file.deletingPathExtension().lastPathComponent,
-                      Self.isSettled(current) else { return }
+                      Self.isSettled(current), current.reply == nil || !unanswered.contains(current.messageID) else { return }
                 let modified = try item.file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
                 guard (current.settledAt ?? modified) == item.date else { return }
                 try FileManager.default.removeItem(at: item.file)
-                try FileManager.default.removeItem(atPath: item.file.path + ".lock")
             }
         }
     }

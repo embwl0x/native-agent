@@ -16,17 +16,11 @@ public struct TurnTraceGroup: Identifiable, Sendable {
 public enum TurnTraceGrouping {
     public static func group(_ events: [TurnTraceEvent]) -> [TurnTraceGroup] {
         guard !events.isEmpty else { return [] }
-        var byTurn: [String: [(index: Int, event: TurnTraceEvent)]] = [:]
-        for (i, ev) in events.enumerated() { byTurn[ev.turnId, default: []].append((i, ev)) }
-
+        let byTurn = Dictionary(grouping: events, by: \.turnId)
         var cards: [TurnTraceGroup] = []
         cards.reserveCapacity(byTurn.count)
         for (turnId, group) in byTurn {
-            let sortedPairs = group.sorted {
-                if $0.event.ts != $1.event.ts { return $0.event.ts < $1.event.ts }
-                return $0.index < $1.index
-            }
-            let sorted = sortedPairs.map(\.event)
+            let sorted = group.sorted { $0.ts < $1.ts }
             guard let started = sorted.first?.ts, let last = sorted.last?.ts else { continue }
             let surface = sorted.lazy.compactMap { $0.surface }.first
             let session = sorted.lazy.compactMap { $0.sessionId }.first

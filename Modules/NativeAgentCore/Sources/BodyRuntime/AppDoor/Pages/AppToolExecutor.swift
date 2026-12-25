@@ -122,18 +122,16 @@ public final class AppToolExecutor: Sendable {
         guard input["__undo_receipt"] == nil,
               input["script"] == nil || input["script"] == .null || input["script"] == .string("") else { return nil }
         if let actions = input["actions"], actions != .null {
-            let base = input.filter { $0.key != "actions" && $0.value != .null }
-            var names: [String: Int] = [:]
+            let base = input.filter { !["actions", "say"].contains($0.key) && $0.value != .null }
             guard case .array(let entries) = actions,
-                  base.keys.allSatisfy({ $0.hasPrefix("__") || ["preview", "expected_version", "because", "find", "step"].contains($0)
-                      || ToolNameAliases.appDeedKeys.contains($0) }),
-                  try doorManyMalformed(entries, base: base, names: &names) == nil else { return nil }
+                  base.keys.allSatisfy({ $0.hasPrefix("__") || ["preview", "expected_version", "because", "find", "step"].contains($0) }),
+                  doorManyMalformed(entries) == nil else { return nil }
             var reads: [JSONValue] = []
             for entry in entries {
                 guard case .object(let fields) = entry else { return nil }
                 let id = JSONValue.trimmedScalarTextOrEmpty(fields["action"])
                 guard id.isEmpty || AppActions.action(id, in: seed) != nil,
-                      let step = try? doorBatchCall(fields.filter { !ToolNameAliases.appStepKeys.contains($0.key) }),
+                      let step = try? doorBatchCall(fields),
                       let read = try doorReadOnly(step, turn: turn, dataRoot: dataRoot, visible: visible) else { return nil }
                 reads.append(.object(fields.merging(read) { _, read in read }))
             }
@@ -142,12 +140,11 @@ public final class AppToolExecutor: Sendable {
         let call = ToolNameAliases.doorCall("app", input)
         let action = JSONValue.trimmedScalarTextOrEmpty(call["action"])
         if !action.isEmpty {
-            guard call["args"].map(doorCarriesFound) != true else { return nil }
             let root = dataRoot ?? turn?.dataRoot ?? PersistenceCore.defaultDataRoot()
             guard let named = try AppActions.action(action, dataRoot: root, turn: turn) else { return nil }
             if named.read { return named.readOnly(args: [:]) ? input : nil }
             let schema = try named.arguments.projection(named).schema
-            let args = AppActions.boundArguments(named, call["args"]?.objectValue ?? [:], schema: schema).args
+            let args = try AppActions.boundArguments(named, call["args"]?.objectValue ?? [:], schema: schema).args
             let bound = normalizedBoundArguments(named, args, schema: schema, recordShims: false)
             return named.readOnly(args: bound) ? input : nil
         }
@@ -207,7 +204,9 @@ public final class AppToolExecutor: Sendable {
             if tool == "mobile_notify" {
                 return try await Self.mobileNotify(input: input, surface: surface, toolName: "mobile.notify", turn: turn, sender: mobileNotificationSender)
             }
-            return try await runMacNotify(input: input, surface: surface, turn: turn)
+            return try await runMacNotify(input: input, turn: turn)
+        case "browser.chrome_hand_over":
+            return try await handOverChromeTab(input: input, surface: surface, turn: turn, execution: execution)
         case _ where Self.browserToolNames.contains(tool):
             return try await runBrowserTool(actionId: tool, input: input, surface: surface, turn: turn, execution: execution)
         case "chat_reply":

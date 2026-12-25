@@ -10,7 +10,7 @@ import ApplicationServices
 import CoreGraphics
 import AppKit
 import Carbon
-// Blueprint: | `MacDocumentRead.swift` | `MacDocumentRead`: Bounded extraction, accumulation and observed scroll restoration |
+// Blueprint: | `MacDocumentRead.swift` | `MacDocumentRead`: Bounded extraction and accumulation, which keeps every PDF page in order, even without words; a frame knows whether its rows moved since the one before, and one that did not adds nothing twice |
 
 public enum MacDocumentRead {
 
@@ -40,6 +40,7 @@ public enum MacDocumentRead {
 
     public enum DocumentKind: Sendable, Equatable {
         case pdf
+        case word
         case text
         case unsupported(String)
     }
@@ -53,7 +54,7 @@ public enum MacDocumentRead {
 
     public static func kind(forPath path: String) -> DocumentKind {
         let ext = (path as NSString).pathExtension.lowercased()
-        if ext == "pdf" { return .pdf }
+        if documentKinds[ext] == .pdf { return .pdf }
         if textExtensions.contains(ext) { return .text }
         return .unsupported(ext.isEmpty ? "no extension" : ext)
     }
@@ -80,6 +81,10 @@ public enum MacDocumentRead {
             self.wholeText = wholeText
             self.secureNodes = secureNodes
             self.didRedact = didRedact
+        }
+
+        func rowsMoved(since previous: Frame) -> Bool {
+            !lines.isEmpty && (lines != previous.lines || zip(anchors, previous.anchors).contains { $0.y != $1.y })
         }
 
         func emptyReadFailure(timedOutApp: String?) -> (code: String, words: String) {
@@ -121,22 +126,20 @@ public enum MacDocumentRead {
             let a = node.attributes
             let editorValue = a.role == "AXTextArea" && a.value?.isEmpty == false
             guard let raw = editorValue ? a.value : a.value.trimmedNonEmpty ?? a.title.trimmedNonEmpty else { continue }
+            let withheld = MacScreenViewTextRedaction.withholdsValue(a)
             let nodeTruncated = raw.count > maxCharsPerNode
             if nodeTruncated { truncated = true }
-            let enclosing = MacScreenViewTextRedaction.enclosingKinds(
-                forNodeAt: a.frame, path: node.path, among: secretContext.enclosingCaptions
-            )
             let rawLines = raw.prefix(maxCharsPerNode).split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             for (index, original) in rawLines.enumerated() {
                 let line = original.trimmingCharacters(in: .whitespaces)
                 guard editorValue || !line.isEmpty else { continue }
                 let redacted: JSONValue
-                if a.value != nil, MacScreenViewBuilder.isSecretField(role: a.role, subrole: a.subrole, label: a.title) {
+                if withheld {
                     redacted = MacScreenViewTextRedaction.redactedText(line, reason: "secure_field")
                 } else {
-                    redacted = MacScreenViewTextRedaction.redactedNodeString(
-                        line, valueChars: maxCharsPerNode, frame: a.frame,
-                        under: a.value == nil ? nil : a.title, enclosing: enclosing, context: secretContext
+                    redacted = MacScreenViewTextRedaction.redactedLegendString(
+                        line, valueChars: maxCharsPerNode, under: a.value == nil ? nil : a.title,
+                        caption: secretContext.caption(for: line, of: node)
                     )
                 }
                 let text: String
@@ -215,6 +218,7 @@ public enum MacDocumentRead {
             while head < sharedLimit, matches(head, head, moved: false) {
                 head += 1
             }
+            if !frame.lines.isEmpty, head == frame.lines.count, head == previous.lines.count { sawGap = true; return }
             var tail = 0
             let oldEnd = previous.lines.count, newEnd = frame.lines.count
             while tail < sharedLimit - head, matches(oldEnd - 1 - tail, newEnd - 1 - tail, moved: false) {
@@ -255,32 +259,27 @@ public enum MacDocumentRead {
     }
 
 
-    enum PDFPageReading: String, Sendable {
-        case embeddedText = "embedded text"
-        case visionOCR = "Vision OCR"
-        case noRecognizedText = "no recognized text"
-        case incomplete
-    }
-
     public struct Extracted: Sendable, Equatable {
         public let text: String
         public let pages: Int?
         public let truncated: Bool
         public let pagesWithoutText: [Int]
-        let pageReadings: [PDFPageReading]
+        let pageReadings: [PDFPagesRead.Page]
         let incompleteFromPage: Int?
         public let hasIncompletePageCoverage: Bool
 
-        fileprivate init(text: String, pages: Int?, truncated: Bool = false, pagesWithoutText: [Int] = [], pageReadings: [PDFPageReading] = []) {
-            let incompleteFromPage = pages.flatMap { pageReadings.count < $0 ? pageReadings.count + 1 : nil }
-            let hasIncompletePageCoverage = incompleteFromPage != nil || pageReadings.contains(.incomplete)
+        fileprivate init(text: String, pages: Int?, truncated: Bool = false, first: Int = 1,
+                         pageReadings: [PDFPagesRead.Page] = []) {
+            let next = first + pageReadings.count
+            let remainder = pages.flatMap { next <= $0 ? next : nil }
+            let incomplete = pageReadings.firstIndex { $0.gap != nil }.map { first + $0 }
             self.text = text
             self.pages = pages
-            self.truncated = truncated || hasIncompletePageCoverage || !pagesWithoutText.isEmpty
-            self.pagesWithoutText = pagesWithoutText
             self.pageReadings = pageReadings
-            self.incompleteFromPage = incompleteFromPage
-            self.hasIncompletePageCoverage = hasIncompletePageCoverage
+            pagesWithoutText = pageReadings.indices.filter { pageReadings[$0].text.isEmpty }.map { first + $0 }
+            incompleteFromPage = incomplete ?? remainder
+            hasIncompletePageCoverage = incompleteFromPage != nil
+            self.truncated = truncated || hasIncompletePageCoverage || !pagesWithoutText.isEmpty
         }
     }
 
@@ -298,7 +297,6 @@ public enum MacDocumentRead {
     public static func extract(
         data: Data,
         kind: DocumentKind,
-        emptyPageOCR: VisionKitTextRecognizer? = nil,
         wholeText: Bool = false
     ) -> Result<Extracted, ExtractionFailure> {
         guard data.count <= maxFileBytes else { return .failure(.fileTooLarge) }
@@ -317,7 +315,14 @@ public enum MacDocumentRead {
                 truncated: cut.count < decoded.count
             ))
         case .pdf:
-            return extractPDF(data, emptyPageOCR: emptyPageOCR)
+            return extractPDF(data)
+        case .word:
+            guard let document = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+                                                         documentAttributes: nil) else { return .failure(.unreadableDocument) }
+            let words = document.string.replacingOccurrences(of: "\u{FFFC}", with: "")
+            guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .failure(.noTextInDocument) }
+            let cut = wholeText ? words : String(words.prefix(maxAccumulatedChars))
+            return .success(Extracted(text: cut, pages: nil, truncated: cut.count < words.count))
         }
     }
 
@@ -335,103 +340,66 @@ public enum MacDocumentRead {
         return decoded
     }
 
-    static func extractPDF(_ data: Data, emptyPageOCR: VisionKitTextRecognizer?) -> Result<Extracted, ExtractionFailure> {
-        guard let document = PDFDocument(data: data) else {
-            return .failure(.unreadableDocument)
-        }
-        if document.isEncrypted && document.isLocked {
-            return .failure(.encryptedDocument)
-        }
+    static func extractPDF(_ data: Data, reader: VisionKitTextRecognizer? = nil, first: Int = 1, single: Bool = false,
+                           version: String = "", pages: PDFPagesRead? = nil) -> Result<Extracted, ExtractionFailure> {
+        guard let document = PDFDocument(data: data) else { return .failure(.unreadableDocument) }
+        if document.isEncrypted && document.isLocked { return .failure(.encryptedDocument) }
         let total = document.pageCount
-        guard total > 0 else { return .failure(.unreadableDocument) }
-        var pieces: [String] = []
-        var characters = 0
-        var pagesWithoutText: [Int] = []
-        var readings: [PDFPageReading] = []
-        var ocrPages = 0
-        for index in 0..<min(total, maxPDFPages) {
-            if emptyPageOCR != nil && Task.isCancelled { break }
-            if emptyPageOCR != nil && characters + 2 >= maxAccumulatedChars { break }
-            let page = document.page(at: index)
-            var trimmed = page?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            var reading: PDFPageReading = trimmed.isEmpty ? .incomplete : .embeddedText
-            if let emptyPageOCR {
-                if trimmed.isEmpty, let page, ocrPages < 8 {
-                    ocrPages += 1
-                    do {
-                        if let result = try recognizePage(page, using: emptyPageOCR) {
-                            trimmed = result.boxes.map(\.text).joined(separator: "\n")
-                            if result.tileFailures == 0 { reading = trimmed.isEmpty ? .noRecognizedText : .visionOCR }
-                        }
-                    } catch {
-                        if Task.isCancelled { break }
+        guard total > 0, first > 0, first <= total else { return .failure(.unreadableDocument) }
+        var readings: [PDFPagesRead.Page] = []
+        var characters = 0, ocrPages = 0
+        for index in (first - 1)..<min(total, first - 1 + (single ? 1 : maxPDFPages)) {
+            if Task.isCancelled || characters >= maxAccumulatedChars { break }
+            func read() -> PDFPagesRead.Page? {
+                autoreleasepool {
+                    guard let page = document.page(at: index) else {
+                        return PDFPagesRead.Page("", source: "incomplete", gap: "page unavailable")
                     }
+                    guard var result = PDFPageScan.read(page, reader: reader, allowVision: ocrPages < 8) else { return nil }
+                    if result.text.count > maxAccumulatedChars {
+                        result.text = String(result.text.prefix(maxAccumulatedChars))
+                        result.gap = [result.gap, "text clipped"].compactMap { $0 }.joined(separator: ", ")
+                    }
+                    return result
                 }
-                if !pieces.isEmpty && !trimmed.isEmpty { characters += 2 }
             }
-            let exceedsLimit = characters + trimmed.count > maxAccumulatedChars
-            readings.append(exceedsLimit ? .incomplete : reading)
-            guard !trimmed.isEmpty else {
-                pagesWithoutText.append(index + 1)
-                continue
+            let page: PDFPagesRead.Page?
+            if let pages, !version.isEmpty, reader != nil {
+                page = pages.page(version: version, number: index + 1, read: read)
+            } else {
+                page = read()
             }
-            if exceedsLimit {
-                pieces.append(String(trimmed.prefix(max(0, maxAccumulatedChars - characters))))
-                break
-            }
-            pieces.append(trimmed)
-            characters += trimmed.count
+            guard let page, !Task.isCancelled else { break }
+            if page.usedVision { ocrPages += 1 }
+            let count = page.text.count
+            if characters + count > maxAccumulatedChars { break }
+            readings.append(page)
+            characters += count + 2
         }
-        let joined = pieces.joined(separator: "\n\n")
-        guard emptyPageOCR != nil || !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .failure(.noTextInDocument)
-        }
-        return .success(Extracted(text: joined, pages: total, pagesWithoutText: pagesWithoutText, pageReadings: readings))
+        let text = readings.map(\.text).filter { !$0.isEmpty }.joined(separator: "\n\n")
+        guard reader != nil || !text.isEmpty else { return .failure(.noTextInDocument) }
+        return .success(Extracted(text: text, pages: total, first: first, pageReadings: readings))
     }
-
-    private static func recognizePage(_ page: PDFPage, using recognizer: VisionKitTextRecognizer) throws -> VisionTextLayerResult? {
-        try Task.checkCancellation()
-        let bounds = page.bounds(for: .cropBox)
-        let side = 1536
-        let scale = CGFloat(side) / max(bounds.width, bounds.height)
-        guard bounds.width > 0, bounds.height > 0, scale.isFinite, scale > 0,
-              let context = CGContext(data: nil, width: side, height: side, bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return nil }
-        context.setFillColor(gray: 1, alpha: 1)
-        context.fill(CGRect(x: 0, y: 0, width: side, height: side))
-        context.scaleBy(x: scale, y: scale)
-        page.draw(with: .cropBox, to: context)
-        guard let image = context.makeImage() else { return nil }
-        return try VisionTextLayer.recognize(image: image, using: recognizer)
-    }
-
 
     public static func words(for failure: ExtractionFailure, path: String) -> String {
         let name = (path as NSString).lastPathComponent
         switch failure {
         case .fileTooLarge:
-            return "\"\(name)\" is larger than \(maxFileBytes / (1024 * 1024)) MB, "
-                + "which is more than I will read in one go."
+            return "I can read up to \(maxFileBytes / (1024 * 1024)) MB at once. Try a smaller copy of “\(name)”."
         case .fileNotFound:
-            return "There is no file at \(path). Check the exact path (list the folder with files.list); nothing was read."
+            return "I can’t find “\(name)”. Check where it’s saved."
         case .unreadableDocument:
-            return "I can open \"\(name)\" but I cannot make text out of it — "
-                + "it is damaged or it is not the kind of file its name claims."
+            return "I can’t read “\(name)”. Check that it opens and try another copy."
         case .unreadableTextEncoding:
-            return "The bytes read from \"\(name)\" are not valid UTF-8 or BOM-marked UTF-16 text without NUL characters. "
-                + "No text was returned. The encoding may be unsupported, the bytes damaged, or the read limit may split a character."
+            return "I can’t read the text in “\(name)”. Try saving a copy as plain text."
         case .encryptedDocument:
-            return "\"\(name)\" is password-protected, so I cannot read it. "
-                + "Open it yourself and I will read what is on screen."
+            return "“\(name)” needs a password. Open it yourself and ask me to look at the screen."
         case .noTextInDocument:
-            return "\"\(name)\" has no text layer — it is pictures of pages, not characters. "
-                + "I would have to look at it rather than read it; ask me to look at the screen instead."
+            return "I found no readable text in “\(name)”. You can show me the page as a picture."
         case .unsupportedType:
-            return "\"\(name)\" is not a document I can read as text. "
-                + "I read PDFs and plain-text files; for anything else, ask me to look at the screen."
+            return "I can’t read “\(name)” as text. Try a PDF or plain text copy."
         case .sensitivePath:
-            return "\"\(name)\" is behind the fence I do not read across — keys, credentials and "
-                + "the system's own private stores. That is not something a document read gets around."
+            return "I can’t read “\(name)”. This location protects passwords, keys or other private data."
         }
     }
 
@@ -445,6 +413,10 @@ public enum MacDocumentRead {
     public static let emptyScreenWords =
         "The window in front of me publishes no readable text. If it is a picture, a canvas or a "
         + "video, ask me to look at the screen instead — reading it would return nothing."
+
+    static let pageWords =
+        "This is all the page gives to read now, above and below what shows, without scrolling. Whether it has more, which some "
+        + "pages load only as they are scrolled, is not known."
 
     public static let scrollUnavailableWords =
         "I can read what is on screen but I cannot scroll it, so this is only the first screenful."
@@ -462,90 +434,4 @@ public enum MacDocumentRead {
             + "beginning of it, not the whole thing. Ask again for more."
     }
 
-}
-
-final class MacDocumentScrollRestoration: @unchecked Sendable {
-    private let owner: AXUIElement
-    private let scrollbar: AXUIElement
-    private let value: NSNumber
-    private let barAttribute: String
-    let startedBelowBeginning: Bool?
-
-    private init(owner: AXUIElement, scrollbar: AXUIElement, value: NSNumber, barAttribute: String, minimum: Double?) {
-        self.owner = owner
-        self.scrollbar = scrollbar
-        self.value = value
-        self.barAttribute = barAttribute
-        self.startedBelowBeginning = minimum.flatMap { $0.isFinite && $0 <= value.doubleValue ? value.doubleValue > $0 : nil }
-    }
-
-    static func capture(source: any MacAXElementSource, container: MacAXElementRef, context: MacOperationContext) -> MacDocumentScrollRestoration? {
-        guard let source = source as? SystemMacAXElementSource, let element = source.element(container) else { return nil }
-        return capture(source: source, element: element, horizontal: false, needsRestore: true, context: context)
-    }
-
-    static func capture(source: SystemMacAXElementSource, element: AXUIElement, horizontal: Bool,
-                        needsRestore: Bool, context: MacOperationContext) -> MacDocumentScrollRestoration? {
-        let attribute = horizontal ? kAXHorizontalScrollBarAttribute : kAXVerticalScrollBarAttribute
-        var candidate: AXUIElement? = element
-        for _ in 0..<32 {
-            guard let node = candidate else { return nil }
-            _ = source.prepareForRead(node)
-            if let bar = MacAXAttributeRead.copyElement(node, attribute, context: context) {
-                let bar = source.prepareForRead(bar)
-                if needsRestore {
-                    var settable = DarwinBoolean(false)
-                    guard AXUIElementIsAttributeSettable(bar, kAXValueAttribute as CFString, &settable) == .success,
-                          settable.boolValue else { return nil }
-                }
-                guard let value = MacAXAttributeRead.copyRaw(bar, kAXValueAttribute, context: context) as? NSNumber,
-                      value.doubleValue.isFinite else { return nil }
-                let minimum = needsRestore ? MacAXAttributeRead.copyRaw(bar, kAXMinValueAttribute, context: context) as? NSNumber : nil
-                return MacDocumentScrollRestoration(owner: node, scrollbar: bar, value: value, barAttribute: attribute,
-                                                    minimum: minimum?.doubleValue)
-            }
-            if MacAXAttributeRead.copyString(node, kAXRoleAttribute, context: context) == "AXWindow" { return nil }
-            candidate = MacAXAttributeRead.copyElement(node, kAXParentAttribute, context: context)
-        }
-        return nil
-    }
-
-    func restore(context: MacOperationContext) -> Bool {
-        guard let current = MacAXAttributeRead.copyElement(owner, barAttribute, context: context),
-              CFEqual(current, scrollbar) else { return false }
-        if isRestored(context: context) { return true }
-        guard context.driver?.allowsAction(context: context) == true else { return false }
-        guard (try? SystemMacAXElementSource.ensureRenderer(scrollbar, refresh: true, context: context)) != nil else { return false }
-        guard context.driver?.allowsAction(context: context) == true else { return false }
-        return AXUIElementSetAttributeValue(scrollbar, kAXValueAttribute as CFString, value) == .success
-    }
-
-    func isRestored(context: MacOperationContext) -> Bool {
-        guard let current = MacAXAttributeRead.copyElement(owner, barAttribute, context: context),
-              CFEqual(current, scrollbar),
-              let observed = MacAXAttributeRead.copyRaw(scrollbar, kAXValueAttribute, context: context) as? NSNumber else { return false }
-        return observed == value
-    }
-
-    func observedPosition(context: MacOperationContext) -> (value: Double, atEnd: Bool?)? {
-        guard let current = MacAXAttributeRead.copyElement(owner, barAttribute, context: context),
-              CFEqual(current, scrollbar),
-              let observed = MacAXAttributeRead.copyRaw(scrollbar, kAXValueAttribute, context: context) as? NSNumber,
-              observed.doubleValue.isFinite else { return nil }
-        let position = observed.doubleValue
-        guard let minimum = MacAXAttributeRead.copyRaw(scrollbar, kAXMinValueAttribute, context: context) as? NSNumber,
-              let maximum = MacAXAttributeRead.copyRaw(scrollbar, kAXMaxValueAttribute, context: context) as? NSNumber,
-              minimum.doubleValue.isFinite, maximum.doubleValue.isFinite,
-              minimum.doubleValue < maximum.doubleValue,
-              position >= minimum.doubleValue, position <= maximum.doubleValue else {
-            return (position, nil)
-        }
-        return (position, position == maximum.doubleValue)
-    }
-
-    func wheelReadback(delta: Int32, context: MacOperationContext) -> String? {
-        guard let after = observedPosition(context: context)?.value,
-              delta > 0 ? after < value.doubleValue : after > value.doubleValue else { return nil }
-        return "The target scrollbar moved from \(value.doubleValue) to \(after) in the requested direction."
-    }
 }

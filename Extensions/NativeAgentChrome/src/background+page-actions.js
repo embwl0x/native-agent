@@ -1,19 +1,54 @@
 import { pageActionResult, normalizedPageError } from "./page-evidence.js";
 import { ProtocolError } from "./protocol-error.js";
-import { trustedKeyEvents } from "./trusted-key-events.js";
-import { activePageActions, activeRequestWaits, pageLoads, workspace, requireActiveRequest } from "./background.js";
-import { waitForReadablePage } from "./background+navigation.js";
+import { trustedKeyEvents, typesText } from "./trusted-key-events.js";
+import { activePageActions, activeRequestWaits, snapshotRoutes, workspace, requireActiveRequest } from "./background.js";
 import { requireSnapshotRoute } from "./background+snapshots.js";
 import { withDebuggerSession } from "./background+debugger.js";
+import { watchAct, whatFollowed, documentReplaced } from "./background+act-watch.js";
 // Blueprint: | `background+page-actions.js` | Routed page actions, trusted input and settlement |
 
 const trustedInputs = new Map();
+
+export async function holdForm(payload, actionId) {
+  const ownedTab = await workspace.requireForPageAction(payload);
+  requireActiveRequest(actionId);
+  const route = { frameId: payload.frameId, documentId: payload.documentId };
+  if (await documentReplaced(ownedTab.tabId, route)) {
+    throw new ProtocolError("page_changed", "The page that was read has been replaced; nothing was sent.");
+  }
+  let response;
+  try {
+    response = await chrome.tabs.sendMessage(ownedTab.tabId, { type: "nativeagent.page.form.hold", tabId: ownedTab.tabId, actionId,
+      userSequence: ownedTab.userSequence, holdId: payload.holdId, fields: payload.fields, submit: payload.submit }, { documentId: route.documentId });
+  } catch { throw new ProtocolError("page_agent_unavailable", "The page reader that showed these fields is gone; nothing was sent."); }
+  if (!response?.ok) {
+    const error = normalizedPageError(response);
+    throw new ProtocolError(error.code, error.message);
+  }
+  await workspace.requireForPageAction(payload);
+  const { result } = response;
+  if (result.held) {
+    snapshotRoutes.set(payload.holdId, { tabId: ownedTab.tabId, userSequence: ownedTab.userSequence, passive: false, holdsForm: true,
+      routes: new Map(result.controls.map(({ id }) => [id, { ...route, localSnapshotId: payload.holdId, localNodeId: id }])) });
+  }
+  return { ...result, tabId: ownedTab.tabId, userSequence: ownedTab.userSequence };
+}
+
+export async function releaseForm({ tabId, holdId }) {
+  snapshotRoutes.delete(holdId);
+  await chrome.tabs.sendMessage(tabId, { type: "nativeagent.page.form.release", holdId }).catch(() => {});
+  return { tabId, released: true };
+}
+
+export function releaseHeldForms() {
+  for (const [holdId, { tabId, holdsForm }] of snapshotRoutes) if (holdsForm) void releaseForm({ tabId, holdId });
+}
 
 export async function clickSnapshotNode(payload, actionId) {
   if (payload.button !== undefined && payload.button !== "left") {
     throw new ProtocolError("button_not_supported", "Structured page clicks currently support the left button only.");
   }
-  return mutateRoutedNode(payload, actionId, "click", "nativeagent.page.click", { button: payload.button ?? "left" });
+  return mutateRoutedNode(payload, actionId, "click", "nativeagent.page.click", { button: payload.button ?? "left", onlyInside: payload.onlyInside });
 }
 
 export async function fillSnapshotNode(payload, actionId) {
@@ -41,7 +76,9 @@ async function trustedInput(payload, actionId, action) {
   activePageActions.set(actionId, ownedTab.tabId);
   const startedAt = new Date().toISOString(), deadline = Date.now() + 20_000;
   const requested = action === "fill" ? payload.value : action === "type" ? payload.text : "";
-  let sentText = "", inputMode = "chrome_trusted", effectDispatched = false, inputInFlight = false, prepared = false, detail = {}, failure, cleanupError, keyReleaseError;
+  let dispatchedText = "", acknowledgedText = "", inputMode = "chrome_trusted", effectDispatched = false, prepared = false, arrived = false, acknowledged = false, detail = {}, failure, cleanupError, keyReleaseError;
+  const pressed = new Set();
+  const act = action === "keypress" ? watchAct(ownedTab.tabId, route, actionId) : null;
   const page = async (operation, extra = {}) => {
     const response = await chrome.tabs.sendMessage(ownedTab.tabId, {
       type: "nativeagent.page.input." + operation, actionId, action,
@@ -70,14 +107,14 @@ async function trustedInput(payload, actionId, action) {
   try {
     await admit();
     prepared = true;
-    detail = await page("prepare", { value: payload.value });
+    detail = await page("prepare", { value: payload.value, key: payload.key, onlyInside: payload.onlyInside });
     if (detail.mode === "atomic") {
       inputMode = "native_value";
       detail = await admit(false, () => {
         effectDispatched = true;
         return page("atomic", { value: payload.value });
       });
-      if (detail.filled) sentText = requested;
+      if (detail.filled) acknowledgedText = requested;
     }
     else {
       const settlement = await withDebuggerSession(ownedTab.tabId, admit, async debuggerTarget => {
@@ -92,12 +129,13 @@ async function trustedInput(payload, actionId, action) {
         await admit();
         debuggerTarget();
         const focused = await page("focus");
-        const press = async key => {
+        const press = async (key, place = {}) => {
           const spec = trustedKeyEvents(key);
           let downDispatched = false, pressFailure;
           try {
-            await page("check", { expectedKeydown: spec.expectedKeydown });
-            await sendInput("Input.dispatchKeyEvent", spec.events[0], { onDispatch: () => { downDispatched = true; } });
+            await page("check", { expectedKeydown: spec.expectedKeydown, ...place });
+            await sendInput("Input.dispatchKeyEvent", spec.events[0], { onDispatch: () => { downDispatched = true; pressed.add(key); } });
+            acknowledged = true;
           } catch (error) { pressFailure = error; }
           finally {
             // Stop ends text/default work, never the release of a key already
@@ -115,15 +153,14 @@ async function trustedInput(payload, actionId, action) {
         if (action === "keypress") await press(payload.key);
         else {
           if (focused.selection === "native_selection") await press(action === "fill" ? "Meta+A" : "Meta+ArrowRight");
-          if (action === "fill" && requested === "") await press("Backspace");
+          if (action === "fill" && requested === "") await press("Backspace", { sentText: "" });
           else {
             const chunks = action === "type" && payload.delayMs > 0 ? Array.from(requested) : [requested];
             for (let index = 0; index < chunks.length; index++) {
               if (!chunks[index]) continue;
-              await page("check");
-              await sendInput("Input.insertText", { text: chunks[index] }, { onDispatch: () => { inputInFlight = true; } });
-              sentText += chunks[index];
-              inputInFlight = false;
+              await page("check", { sentText: acknowledgedText });
+              await sendInput("Input.insertText", { text: chunks[index] }, { onDispatch: () => { dispatchedText += chunks[index]; } });
+              acknowledgedText = dispatchedText;
               if (index + 1 < chunks.length && payload.delayMs > 0) await waitInputDelay(payload.delayMs, actionId);
             }
           }
@@ -135,30 +172,43 @@ async function trustedInput(payload, actionId, action) {
     failure = { code: error.code ?? "trusted_input_failed", message: String(error.message ?? error) };
     cleanupError = error.details?.cleanupError;
   } finally {
-    if (inputMode === "native_value" && failure) {
-      detail = { mode: "atomic", landed: effectDispatched ? "unknown" : "not_landed",
+    arrived = action === "keypress" ? pressed.has(payload.key)
+      : dispatchedText !== "" || (requested === "" && (action === "type" || pressed.has("Backspace")));
+    const left = act !== null && arrived && await documentReplaced(ownedTab.tabId, route);
+    if (left) {
+      if (acknowledged) failure = undefined;
+      detail = { mode: "keyboard", landed: "page_left", key: payload.key,
+        ...(acknowledged ? { outcome: "succeeded", verification: "page_acknowledged" } : { outcome: "outcome_unknown", verification: "outcome_unknown" }) };
+    } else if (inputMode === "native_value" && failure) {
+      detail = { mode: "atomic", landed: effectDispatched ? "unknown" : "not_sent",
         verification: effectDispatched ? "outcome_unknown" : "not_verified" };
     } else if (detail.mode === "keyboard") {
-      try { detail = await page("readback", { sentText }); }
+      try { detail = await page("readback", { sentText: dispatchedText, arrived, key: payload.key }); }
       catch (error) { detail = { outcome: "outcome_unknown", verification: "outcome_unknown",
         readbackError: { code: error.code ?? "input_readback_unavailable", message: String(error.message ?? error) } }; }
     }
-    if (prepared) {
+    if (act && (left || detail.outcome === "succeeded")) {
+      detail = { ...detail, ...await whatFollowed(act, { consequence: "none_seen", verification: detail.verification }) };
+    }
+    if (prepared && !left) {
       try { await page("release"); }
       catch (error) { detail.targetReleaseError = { code: "input_target_release_failed", message: String(error.message ?? error) }; }
     }
     trustedInputs.delete(ownedTab.tabId);
   }
-  const completed = !failure && detail.outcome === "succeeded"
-    && (detail.mode === "atomic" ? detail.filled : action === "keypress" || sentText === requested);
-  const partial = failure && action === "type" && !inputInFlight && sentText.length > 0 && sentText !== requested && detail.landed === "landed";
-  const outcome = partial ? "partially_completed" : failure ? (effectDispatched ? "outcome_unknown" : "refused") : detail.outcome;
+  const completed = !failure && detail.outcome === "succeeded";
+  const settled = dispatchedText === acknowledgedText;
+  const partial = failure && action === "type" && settled && acknowledgedText !== "" && acknowledgedText !== requested && detail.outcome === "succeeded";
+  const seen = !failure || (settled && detail.outcome === "value_mismatch");
+  const keyKnown = detail.key !== undefined || (action === "keypress" && !typesText(payload.key));
+  const outcome = partial ? "partially_completed" : seen ? detail.outcome : effectDispatched ? "outcome_unknown" : "refused";
   return pageActionResult({ actionId, action, ownedTab, payload, startedAt,
-    outcome, verification: partial ? "page_acknowledged" : failure ? (effectDispatched ? "outcome_unknown" : "not_verified") : detail.verification,
-    detail: { ...detail, snapshotId: payload.snapshotId, nodeId: payload.nodeId, frameId: route.frameId,
+    outcome, verification: partial ? "page_acknowledged" : seen ? detail.verification : effectDispatched ? "outcome_unknown" : "not_verified",
+    detail: { landed: effectDispatched ? "unknown" : "not_sent", ...detail, snapshotId: payload.snapshotId, nodeId: payload.nodeId, frameId: route.frameId,
       input: inputMode, completed, dispatched: effectDispatched,
-      ...(action === "keypress" ? { key: payload.key } : { characterCount: Array.from(sentText).length,
-        requestedCharacterCount: Array.from(requested).length, nextUTF16Offset: sentText.length,
+      sent: inputMode === "native_value" ? detail.filled ?? effectDispatched : arrived && dispatchedText === requested,
+      ...(action === "keypress" ? (keyKnown ? { key: payload.key } : { keyWithheld: true }) : { characterCount: Array.from(acknowledgedText).length,
+        requestedCharacterCount: Array.from(requested).length, nextUTF16Offset: acknowledgedText.length,
         characterUnit: "unicode_code_point" }),
       ...(failure ? { error: failure } : {}), ...(keyReleaseError ? { keyReleaseError } : {}),
       ...(cleanupError ? { cleanupError } : {}) } });
@@ -182,7 +232,7 @@ export async function setCheckedSnapshotNode(payload, actionId) {
 }
 
 export async function doubleClickSnapshotNode(payload, actionId) {
-  return mutateRoutedNode(payload, actionId, "double_click", "nativeagent.page.double_click", {});
+  return mutateRoutedNode(payload, actionId, "double_click", "nativeagent.page.double_click", { onlyInside: payload.onlyInside });
 }
 
 async function mutateRoutedNode(payload, actionId, action, type, extra) {
@@ -213,101 +263,33 @@ export async function dragSnapshotNode(payload, actionId) {
   });
 }
 
-export async function waitForPage(payload, actionId) {
-  const ownedTab = await workspace.requireForPageAction(payload);
-  const startedAt = new Date().toISOString();
-  const timeoutMs = payload.timeoutMs ?? 5_000;
-  if (payload.condition === "navigation_settled") {
-    const settlement = await waitForReadablePage(ownedTab.tabId, timeoutMs,
-      () => workspace.requireForPageAction(payload), actionId,
-      { settleMs: payload.settleMs ?? 0, scope: payload.scope ?? "page",
-        expectedDocumentId: payload.expectedDocumentId, expectedURL: payload.expectedURL });
-    const tab = await chrome.tabs.get(ownedTab.tabId);
-    await workspace.requireForPageAction(payload);
-    const complete = tab.id === ownedTab.tabId && tab.status === "complete" && !tab.pendingUrl;
-    const matched = !tab.pendingUrl && settlement.matched;
-    return pageActionResult({
-      actionId,
-      action: "wait",
-      ownedTab,
-      payload,
-      startedAt,
-      outcome: matched ? "succeeded" : "not_settled",
-      verification: matched ? "verified" : "not_verified",
-      detail: {
-        condition: payload.condition,
-        matched,
-        documentId: settlement.documentId,
-        reason: tab.pendingUrl ? "Chrome still has a pending URL." : settlement.reason,
-        loaded: complete,
-        url: tab.url ?? "",
-        title: tab.title ?? "",
-      },
-    });
-  }
-
-  let response;
-  const route = requireSnapshotRoute(ownedTab, payload);
-  requireActiveRequest(actionId);
-  try {
-    response = await chrome.tabs.sendMessage(ownedTab.tabId, {
-      type: "nativeagent.page.wait",
-      tabId: ownedTab.tabId,
-      actionId,
-      snapshotId: route.localSnapshotId,
-      nodeId: route.localNodeId,
-      state: payload.state,
-      timeoutMs,
-    }, { frameId: route.frameId });
-  } catch {
-    return pageActionResult({
-      actionId, action: "wait", ownedTab, payload, startedAt,
-      outcome: "refused", verification: "not_verified",
-      detail: {
-        condition: payload.condition,
-        matched: false,
-        error: { code: "page_agent_unavailable", message: "The structured page agent became unavailable." },
-      },
-    });
-  }
-  await workspace.requireForPageAction(payload);
-  if (!response?.ok) {
-    return pageActionResult({
-      actionId, action: "wait", ownedTab, payload, startedAt,
-      outcome: "refused", verification: "not_verified",
-      detail: {
-        condition: payload.condition,
-        matched: false,
-        error: normalizedPageError(response),
-      },
-    });
-  }
-  const matched = response.result?.matched === true;
-  return pageActionResult({
-    actionId, action: "wait", ownedTab, payload, startedAt,
-    outcome: matched ? "succeeded" : "timed_out",
-    verification: matched ? "verified" : "not_verified",
-    detail: { ...response.result, snapshotId: payload.snapshotId, nodeId: payload.nodeId, frameId: route.frameId },
-  });
-}
-
 export async function performSnapshotMutation({ ownedTab, route, payload, actionId, action, pageMessage }) {
   const startedAt = new Date().toISOString();
   let response;
   await workspace.requireForPageAction(payload);
   requireActiveRequest(actionId);
   const click = action === "click" || action === "double_click";
-  const { documentId: previousDocument, url: previousURL } = click ? pageLoads.documents.get(ownedTab.tabId) ?? {} : {};
+  const act = click ? watchAct(ownedTab.tabId, route, actionId) : null;
   try {
-    response = await chrome.tabs.sendMessage(ownedTab.tabId, { ...pageMessage, tabId: ownedTab.tabId, userSequence: ownedTab.userSequence, actionId }, { frameId: route.frameId });
-  } catch {
+    response = await chrome.tabs.sendMessage(ownedTab.tabId, { ...pageMessage, tabId: ownedTab.tabId, userSequence: ownedTab.userSequence, actionId },
+      route.documentId ? { documentId: route.documentId } : { frameId: route.frameId });
+  } catch (failure) {
+    if (String(failure?.message).includes("Receiving end does not exist")) {
+      return pageActionResult({
+        actionId, action, ownedTab, payload, startedAt,
+        outcome: "refused", verification: "not_verified",
+        detail: { error: { code: "page_agent_unavailable", message: "No page reader was there to receive the action; nothing was sent." } },
+      });
+    }
+    const replaced = await documentReplaced(ownedTab.tabId, route);
     return pageActionResult({
       actionId, action, ownedTab, payload, startedAt,
       outcome: "outcome_unknown", verification: "outcome_unknown",
       detail: {
+        ...(act ? await whatFollowed(act, {}) : {}),
         error: {
           code: "page_reply_lost",
-          message: "The page reply was lost after dispatch; the action will not be retried automatically.",
+          message: `${replaced ? "The document was gone before it answered" : "The page's answer was lost after the act was sent"}; whether it went through is unknown, and it is not repeated.`,
         },
       },
     });
@@ -322,18 +304,16 @@ export async function performSnapshotMutation({ ownedTab, route, payload, action
       detail: { error },
     });
   }
-  const current = click ? pageLoads.documents.get(ownedTab.tabId) : null;
-  const navigated = previousDocument && previousURL && current?.documentId && current.url && !current.error
-    && current.transitionQualifiers && (current.documentId !== previousDocument || current.url !== previousURL);
+  const { result } = response;
+  if (act && result.destination) act.destination = result.destination;
+  const judged = act ? await whatFollowed(act, result) : { verification: result.verification };
+  if (result.openIn && judged.consequence === "none_seen") judged.consequence = "opens_another_tab";
   return pageActionResult({
     actionId, action, ownedTab, payload, startedAt,
-    outcome: response.result.outcome,
-    // A committed navigation without a redirect is the click's own effect landing: verified. A redirect stays named, not verified.
-    verification: navigated && !current.transitionQualifiers.some(q => q === "client_redirect" || q === "server_redirect")
-      ? "verified" : response.result.verification,
+    outcome: result.outcome,
+    verification: judged.verification,
     detail: {
-      ...response.result,
-      ...(navigated ? { documentId: current.documentId, url: current.url, transitionQualifiers: current.transitionQualifiers } : {}),
+      ...result, ...judged,
       snapshotId: payload.snapshotId ?? null,
       ...(payload.nodeId !== undefined ? { nodeId: payload.nodeId } : {}),
       ...(payload.targetNodeId !== undefined ? { targetNodeId: payload.targetNodeId } : {}),

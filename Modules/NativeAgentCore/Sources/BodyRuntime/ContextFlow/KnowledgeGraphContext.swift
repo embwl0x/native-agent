@@ -217,14 +217,8 @@ struct KnowledgeGraphContext: ContextCompiledProjectionProvider, ContextAssociat
 extension KnowledgeGraphContext {
     static func prepare(_ relations: [KnowledgeGraphContextRelation], sourceIDs: Set<ContextSourceID>? = nil)
         -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
-        let usable = relations.filter { relation in
-            let body = self.body(relation)
-            return !body.isEmpty
-                && body.utf8.count <= 512
-                && !NativeContextProjectionText.containsDisallowedControl(body)
-                && !ContextSecretContentPolicy.containsSecretLikeContent(body)
-        }
-        let grouped = Dictionary(grouping: usable, by: \.subjectID)
+        let usable = NativeContextProjectionText.pointers(relations, body: body)
+        let grouped = Dictionary(grouping: usable, by: { $0.row.subjectID })
         var sources: [ContextCompiledSource] = []
         var failures: [ContextSourceID: String] = [:]
         for subjectID in grouped.keys.sorted() {
@@ -233,13 +227,13 @@ extension KnowledgeGraphContext {
             let sourceID = ContextStableID.source(owner: owner, locator: locator)
             guard sourceIDs?.contains(sourceID) != false else { continue }
             let ordered = edges.sorted {
-                if $0.predicate != $1.predicate { return $0.predicate < $1.predicate }
-                if $0.object != $1.object { return $0.object < $1.object }
-                return $0.objectID < $1.objectID
+                if $0.row.predicate != $1.row.predicate { return $0.row.predicate < $1.row.predicate }
+                if $0.row.object != $1.row.object { return $0.row.object < $1.row.object }
+                return $0.row.objectID < $1.row.objectID
             }
-            let sourceHash = ContextStableID.digest(parts: [schemaVersion] + ordered.map {
-                [self.body($0), $0.objectID, String($0.weight.bitPattern),
-                 String($0.mentionCount), $0.lastSeen ?? "", Self.support($0)].joined(separator: "\u{1f}")
+            let sourceHash = ContextStableID.digest(parts: [schemaVersion] + ordered.map { relation, text in
+                [text, relation.objectID, String(relation.weight.bitPattern),
+                 String(relation.mentionCount), relation.lastSeen ?? "", Self.support(relation)].joined(separator: "\u{1f}")
             })
             let descriptor = ContextSourceDescriptor(
                 id: sourceID,
@@ -252,8 +246,8 @@ extension KnowledgeGraphContext {
                 injectionPolicy: .adaptive
             )
             do {
-                let atoms = try ordered.map { relation in
-                    try atom(relation, sourceID: sourceID, sourceHash: sourceHash)
+                let atoms = try ordered.map { relation, text in
+                    try atom(relation, body: text, sourceID: sourceID, sourceHash: sourceHash)
                 }
                 sources.append(ContextCompiledSource(descriptor: descriptor, sourceHash: sourceHash, atoms: atoms))
             } catch { failures[sourceID] = "Knowledge graph dates unavailable: \(error.localizedDescription)" }
@@ -280,12 +274,11 @@ extension KnowledgeGraphContext {
     }
 
     static func atom(
-        _ relation: KnowledgeGraphContextRelation,
+        _ relation: KnowledgeGraphContextRelation, body: String,
         sourceID: ContextSourceID,
         sourceHash: String
     ) throws -> ContextAtomDraft {
         if let failure = relation.sourceDateFailure { throw MemoryV2Error.underlying(failure) }
-        let body = self.body(relation)
         let atomID = relationAtomID(relation, sourceID: sourceID)
         let entities = [ContextEntity(kind: supportKind, id: Self.support(relation), label: "")] + [
             ContextEntity(

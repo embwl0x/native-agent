@@ -1,7 +1,8 @@
-
 import Foundation
+import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `ToolDispatcher+DreamDiary.swift` | `ToolDispatcher`: `impl_dream_diary_read`, `dreamDiaryEntryJSON` |
+// Blueprint: | `ToolDispatcher+DreamDiary.swift` | `ToolDispatcher`: `impl_dream_diary_read` |
 
 extension ToolDispatcher {
 
@@ -12,14 +13,10 @@ extension ToolDispatcher {
     static let dreamDiaryQueryDefaultLimit = 10
     static let dreamDiaryQueryMaximumLimit = 25
     static let dreamDiaryExcerptCharacters = 120
-    static let dreamDiaryEntryCharacters = 20_000
 
-    func impl_dream_diary_read(input: DreamDiaryReadArgs) async throws -> JSONValue {
+    func impl_dream_diary_read(input: DreamDiaryReadArgs, reach: Reach) async throws -> JSONValue {
         let reader = DreamDiary(dataRoot: dataRoot)
-
-        if let rawDate = nonblankDoorText(input.date),
-           !rawDate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let key = rawDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let key = input.date.trimmedNonEmpty {
             let held: (entry: DreamEntry, rested: Bool)?
             do {
                 held = try await reader.getEntryResult(key)
@@ -34,19 +31,17 @@ extension ToolDispatcher {
                 ])
             }
             guard let held else {
-                return .object([
-                    "status": .string("ok"),
-                    "found": .bool(false),
-                    "date": .string(key),
-                    "note": .string("no diary entry for \(key) — you did not dream that night, or the night was never written"),
-                ])
+                let missing = DiaryNight(date: key, note: "no diary entry for \(key) — you did not dream that night, or the night was never written")
+                return try DreamDiaryAnswer(night: missing, found: false).answer(status: "ok")
             }
-            return .object(Self.dreamDiaryEntryJSON(held.entry, archived: held.rested))
+            let night = DiaryNight(date: held.entry.date, text: held.entry.content, archived: held.rested)
+            return try DreamDiaryAnswer(night: night, found: true).answer(status: "ok")
         }
 
+        let scan = reach.rows(nil, usual: Self.dreamDiaryScanLimit, most: Self.dreamDiaryScanLimit)
         let listing: DreamDiary.Listing
         do {
-            listing = try await reader.listEntriesChecked(limit: Self.dreamDiaryScanLimit)
+            listing = try await reader.listEntriesChecked(limit: scan)
         } catch {
             let said = "your dreams could not be read just now — this is a read failure, "
                 + "not an empty diary, so do not say you have no entries"
@@ -58,111 +53,52 @@ extension ToolDispatcher {
         }
         let entries = listing.entries
 
-        if let rawQuery = nonblankDoorText(input.query),
-           !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let needle = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            let limit = max(1, min(
-                Self.dreamDiaryQueryMaximumLimit,
-                input.limit ?? Self.dreamDiaryQueryDefaultLimit))
+        if let needle = input.query.trimmedNonEmpty {
+            let limit = reach.rows(input.limit, usual: Self.dreamDiaryQueryDefaultLimit, most: Self.dreamDiaryQueryMaximumLimit)
             let matched = entries.filter {
                 ($0.content ?? "").range(of: needle, options: .caseInsensitive) != nil
             }
-            let shown = Array(matched.prefix(limit))
-            return .object([
-                "status": .string("ok"),
-                "query": .string(needle),
-                "entries": .array(shown.map { entry in
-                    .object(Self.dreamDiaryEntryJSON(entry, archived: listing.rested.contains(entry.date)))
-                }),
-                "returned": .int(Int64(shown.count)),
-                "matched": .int(Int64(matched.count)),
-                "has_more": .bool(matched.count > shown.count),
-                "scanned": .int(Int64(entries.count)),
-            ])
+            var spent = 0
+            let shown = try reach.told(matched.prefix(limit), spent: &spent) { entry in
+                DiaryNight(date: entry.date, text: entry.content, archived: listing.rested.contains(entry.date))
+            }
+            return try DreamDiaryAnswer(entries: shown, matched: matched.count, scanned: entries.count, hasMore: matched.count > shown.count)
+                .answer(status: "ok")
         }
 
-        let weeksAsked = max(1, min(
-            Self.dreamDiaryMaximumWeeks,
-            input.weeks ?? Self.dreamDiaryDefaultWeeks))
+        let weeksAsked = reach.rows(input.weeks, usual: Self.dreamDiaryDefaultWeeks, most: Self.dreamDiaryMaximumWeeks)
         let allWeeks = Self.dreamDiaryWeeks(entries, rested: listing.rested)
         var shown = Array(allWeeks.prefix(weeksAsked))
         if let limit = input.limit, limit > 0 {
             var left = limit
             shown = shown.compactMap { week in
                 guard left > 0 else { return nil }
-                let trimmed = DreamDiaryWeekGroup(title: week.title, rows: Array(week.rows.prefix(left)))
-                left -= trimmed.count
+                let trimmed = DreamDiaryAnswer.Week(week: week.week, entries: Array(week.entries.prefix(left)))
+                left -= trimmed.entries.count
                 return trimmed
             }
         }
-        let listed = shown.reduce(0) { $0 + $1.count }
-        return .object([
-            "status": .string("ok"),
-            "weeks": .array(shown.map { week in
-                .object([
-                    "week": .string(week.title),
-                    "entries": .array(week.rows),
-                ])
-            }),
-            "weeks_returned": .int(Int64(shown.count)),
-            "weeks_requested": .int(Int64(weeksAsked)),
-            "entries_listed": .int(Int64(listed)),
-            "entries_total": .int(Int64(listing.totalEntries)),
-            "has_more": .bool(listed < entries.count || listing.totalEntries > Self.dreamDiaryScanLimit),
-        ])
+        let listed = shown.reduce(0) { $0 + $1.entries.count }
+        return try DreamDiaryAnswer(weeks: shown, entriesListed: listed, entriesTotal: listing.totalEntries,
+                                    hasMore: listed < entries.count || listing.totalEntries > scan).answer(status: "ok")
     }
 
-
-    struct DreamDiaryWeekGroup {
-        let title: String
-        let rows: [JSONValue]
-        var count: Int { rows.count }
-    }
-
-    static func dreamDiaryEntryJSON(_ entry: DreamEntry, archived: Bool) -> [String: JSONValue] {
-        let text = entry.content ?? ""
-        let bounded = String(text.prefix(dreamDiaryEntryCharacters))
-        var out: [String: JSONValue] = [
-            "status": .string("ok"),
-            "found": .bool(true),
-            "date": .string(entry.date),
-            "archived": .bool(archived),
-            "text": .string(bounded),
-        ]
-        if bounded.count < text.count {
-            out["truncated"] = .bool(true)
-            out["truncated_note"] = .string(
-                "entry is longer than \(dreamDiaryEntryCharacters) characters; the rest is held, not shown here")
-        }
-        return out
-    }
-
-    static func dreamDiaryIndexRow(_ entry: DreamEntry, rested: Set<String>) -> JSONValue {
+    private static func dreamDiaryIndexRow(_ entry: DreamEntry, rested: Set<String>) -> DiaryNight {
         let night = entry.night
-        var row: [String: JSONValue] = [
-            "date": .string(entry.date),
-            "first_line": .string(String((night.latest.map { $0.title ?? $0.firstLine } ?? "")
-                .prefix(dreamDiaryExcerptCharacters))),
-            "archived": .bool(rested.contains(entry.date)),
-        ]
-        if night.dreams.count > 1 {
-            row["dreams"] = .array(night.dreams.map { dream in
-                var fields: [String: JSONValue] = ["title": .string(dream.title ?? dream.firstLine)]
-                if let at = dream.dreamtAgainAt { fields["dreamt_again_at"] = .string(at) }
-                return .object(fields)
-            })
-        }
-        return .object(row)
+        return DiaryNight(date: entry.date,
+            firstLine: String((night.latest.map { $0.title ?? $0.firstLine } ?? "").prefix(dreamDiaryExcerptCharacters)),
+            dreams: night.dreams.count > 1 ? night.dreams.map { .init(title: $0.title ?? $0.firstLine, dreamtAgainAt: $0.dreamtAgainAt) } : nil,
+            archived: rested.contains(entry.date))
     }
 
-    static func dreamDiaryWeeks(
+    private static func dreamDiaryWeeks(
         _ entries: [DreamEntry],
         rested: Set<String>,
         now: Date = Date(),
         calendar: Calendar = .current
-    ) -> [DreamDiaryWeekGroup] {
+    ) -> [DreamDiaryAnswer.Week] {
         DreamDiaryWeeks.weeks(entries, now: now, calendar: calendar).map { week in
-            DreamDiaryWeekGroup(title: week.title, rows: week.entries.map { dreamDiaryIndexRow($0, rested: rested) })
+            DreamDiaryAnswer.Week(week: week.title, entries: week.entries.map { dreamDiaryIndexRow($0, rested: rested) })
         }
     }
 }

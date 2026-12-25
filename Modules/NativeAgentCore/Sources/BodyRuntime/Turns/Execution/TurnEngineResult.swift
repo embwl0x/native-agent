@@ -99,7 +99,7 @@ public struct TurnEngineResult: Sendable {
     public let cognitiveContextDelivered: Bool
     public internal(set) var afterReply: AfterReply?
     var quietReflection: String?
-    var lifeReading = Experience.LifeReading()
+    var providerFailure: String?
     public let workingCommentaryCharacters: Int?
 
     public init(

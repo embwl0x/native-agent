@@ -146,7 +146,7 @@ var SenseRTF = (() => {
         return structured ? blocks : output;
     }
     function readFormat(format, request) {
-        const material = sense.source.read(K.sourceAddress(request.address)), base = K.root(material, "file:" + format);
+        const material = sense.source.read(), base = K.root(material, "file:" + format);
         let data = K.bytes(material), attachments = [];
         if (format === "rtfd") {
             const zip = SenseZip.open(data), parts = zip.names.filter(n => /(^|\/)TXT\.rtf$/i.test(n));

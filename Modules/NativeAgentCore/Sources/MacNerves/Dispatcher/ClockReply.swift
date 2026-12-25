@@ -1,6 +1,17 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ClockReply.swift` | Clock response, time zone and UTC offset projection |
+
+package struct ClockReading: DoorAnswer {
+    package let isoLocal: String
+    package let epochSeconds: Int64
+    package let weekday: String
+    package let dayOfYear: Int
+    package let human: String
+    package let timezone: String
+    package let timezoneOffsetSeconds: Int
+}
 
 package struct ClockReply {
     let now: Date
@@ -13,7 +24,7 @@ package struct ClockReply {
         return calendar
     }
 
-    package static func read(_ input: [String: JSONValue], project: (ClockReply) -> JSONValue) -> JSONValue {
+    package static func read(_ input: [String: JSONValue], project: (ClockReply) throws -> JSONValue) rethrows -> JSONValue {
         var tzName = input["timezone"]?.stringValue ?? ""
         if tzName.isEmpty { tzName = (input["tz"]?.stringValue ?? "") }
         tzName = tzName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -31,29 +42,20 @@ package struct ClockReply {
             if tzName.isEmpty { tzName = "local" }
         }
 
-        return project(ClockReply(now: Date(), zone: tz, zoneName: tzName))
+        return try project(ClockReply(now: Date(), zone: tz, zoneName: tzName))
     }
 
-    package var chat: JSONValue {
+    package var chat: ClockReading {
         let tz = zone, cal = calendar
         let comps = cal.dateComponents([.weekday], from: now)
-        let local = ISO8601DateFormatter()
-        local.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        local.timeZone = tz
         let human = DateFormatter()
         human.dateStyle = .full
         human.timeStyle = .medium
         human.timeZone = tz
-        return .object([
-            "status": .string("ok"),
-            "iso_local": .string(local.string(from: now)),
-            "epoch_seconds": .int(Int64(now.timeIntervalSince1970)),
-            "weekday": .string(weekdayName(comps.weekday ?? 1)),
-            "day_of_year": .int(Int64(cal.ordinality(of: .day, in: .year, for: now) ?? 0)),
-            "human": .string(human.string(from: now)),
-            "timezone": .string(tz.identifier),
-            "timezone_offset_seconds": .int(Int64(tz.secondsFromGMT(for: now))),
-        ])
+        return ClockReading(isoLocal: NativeTimestampFormat.localInstant(NativeTimestampFormat.fractionalZulu(now), in: tz),
+            epochSeconds: Int64(now.timeIntervalSince1970), weekday: weekdayName(comps.weekday ?? 1),
+            dayOfYear: cal.ordinality(of: .day, in: .year, for: now) ?? 0, human: human.string(from: now), timezone: tz.identifier,
+            timezoneOffsetSeconds: tz.secondsFromGMT(for: now))
     }
 
     package var local: JSONValue {
@@ -63,7 +65,7 @@ package struct ClockReply {
         let isoUTC = isoFormat(now, tz: TimeZone(identifier: "UTC")!)
 
         let offsetSecs = tz.secondsFromGMT(for: now)
-        let utcOffset = formatUTCOffset(offsetSecs)
+        let utcOffset = isoOffset(offsetSecs, separator: "")
 
         let y = comps.year ?? 0, mo = comps.month ?? 0, d = comps.day ?? 0
         let h = comps.hour ?? 0, mi = comps.minute ?? 0, s = comps.second ?? 0
@@ -101,20 +103,10 @@ private func isoFormat(_ date: Date, tz: TimeZone) -> String {
     return base + frac + offset
 }
 
-private func isoOffset(_ seconds: Int) -> String {
+private func isoOffset(_ seconds: Int, separator: String = ":") -> String {
     let sign = seconds < 0 ? "-" : "+"
-    let abs = Swift.abs(seconds)
-    let h = abs / 3600
-    let m = (abs % 3600) / 60
-    return String(format: "%@%02d:%02d", sign, h, m)
-}
-
-private func formatUTCOffset(_ seconds: Int) -> String {
-    let sign = seconds < 0 ? "-" : "+"
-    let abs = Swift.abs(seconds)
-    let h = abs / 3600
-    let m = (abs % 3600) / 60
-    return String(format: "%@%02d%02d", sign, h, m)
+    let magnitude = abs(seconds)
+    return String(format: "%@%02d%@%02d", sign, magnitude / 3600, separator, magnitude % 3600 / 60)
 }
 
 private func weekdayName(_ weekday: Int) -> String {

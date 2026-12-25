@@ -156,6 +156,25 @@ function programIndex(source) {
         if (tree.body.some(node => !inert(node))) entries.add("*");
         const evalScopes = new Set(), uncertainGlobals = new Set();
         const commentEnding = new Map(comments.filter(c => c.type === "Line").map(c => [c.loc.end.line, c]));
+        function opening(node) {
+            let start = node.start, line = node.loc.start.line;
+            while (commentEnding.has(line - 1)) {
+                const c = commentEnding.get(line - 1);
+                if (source.slice(c.end, start).trim()) break;
+                start = c.start;
+                line = c.loc.start.line;
+            }
+            return start;
+        }
+        const statements = tree.body.filter(node => node.type !== "EmptyStatement").map(node => ({
+            span: [opening(node), node.end],
+            names: node.type === "VariableDeclaration" ? node.declarations.flatMap(d => d.id.type === "Identifier" ? [d.id.name] : [])
+                : node.id ? [node.id.name] : [],
+            callable: node.type === "FunctionDeclaration" ? [node.id.start, node.id.end] : null,
+            rebind: node.type === "ClassDeclaration" ? {span: [node.start, node.start], text: "var " + node.id.name + " = "}
+                : node.type === "VariableDeclaration" && ["let", "const"].includes(node.kind)
+                    ? {span: [node.start, node.start + node.kind.length], text: "var"} : null,
+        }));
         for (const node of nodes) {
             const p = parents.get(node);
             if ((node.type === "ThisExpression" || node.name === "globalThis" && !binding(node) && p.property !== node && p.key !== node) &&
@@ -181,16 +200,7 @@ function programIndex(source) {
                     entries.add("*");
                 }
             }
-            if (p === tree && node.type === "FunctionDeclaration") {
-                let start = node.start, line = node.loc.start.line;
-                while (commentEnding.has(line - 1)) {
-                    const c = commentEnding.get(line - 1);
-                    if (source.slice(c.end, start).trim()) break;
-                    start = c.start;
-                    line = c.loc.start.line;
-                }
-                functions[node.id.name] = [start, node.end];
-            }
+            if (p === tree && node.type === "FunctionDeclaration") functions[node.id.name] = [opening(node), node.end];
         }
         const shapes = [{unknown:{}}], indices = new WeakMap();
         const secretLines = Object.create(null);
@@ -261,6 +271,55 @@ function programIndex(source) {
             }
             return unknown;
         }
+        const reads = [], passages = [];
+        function passage(node) {
+            while (parents.get(node) && !node.type.endsWith("Statement") && !node.type.endsWith("Declaration")) {
+                node = parents.get(node);
+            }
+            return [node.start, node.end];
+        }
+        function answerFields(call) {
+            const parent = parents.get(call), awaited = parent?.type === "AwaitExpression" ? parent : call, holder = parents.get(awaited);
+            const choice = (read, whole) => {
+                const or = [], asks = [];
+                let bare = false, chained = false;
+                for (let child = read, p = parents.get(child); p; child = p, p = parents.get(child)) {
+                    if (p.type === "ChainExpression") continue;
+                    if (p.type === "MemberExpression" && p.object === child || p.type === "CallExpression" && p.callee === child) {
+                        chained ||= p.optional;
+                        bare ||= !chained;
+                    } else if (p.type === "LogicalExpression" && p.operator === "&&" || p.type === "ConditionalExpression") {
+                        const guard = p.type === "ConditionalExpression" ? p.test === child : p.left === child;
+                        if (guard && whole && !or.length && !asks.length) break;
+                        if (!guard) bare = false;
+                        if (p.type === "ConditionalExpression") {
+                            if (bare) break;
+                            (guard || asks.length ? asks : or).push(p.start);
+                        }
+                    } else if (p.type === "LogicalExpression" && (or.length || asks.length || !bare)) (asks.length ? asks : or).push(p.start);
+                    else break;
+                }
+                return {or, asks};
+            };
+            const field = (node, name, read) => name === null ? [] : [{name, span: passage(node), line: node.loc.start.line, ...(read && choice(read))}];
+            if (holder?.type === "MemberExpression" && holder.object === awaited) return field(holder.property, prop(holder), holder);
+            if (holder?.type !== "VariableDeclarator" || holder.init !== awaited) return [];
+            if (holder.id.type === "ObjectPattern") return holder.id.properties.flatMap(p =>
+                p.type === "Property" && !p.computed ? field(p, string(p.key.name ?? p.key.value)) : []);
+            const held = holder.id.type === "Identifier" && binding(holder.id);
+            if (!held || held.changed || held.init !== awaited) return [];
+            const used = held.references.map(ref => ({ref, by: parents.get(ref)}));
+            if (used.some(({ref, by}) => by.type === "UpdateExpression" || by.type === "AssignmentExpression" && by.left === ref
+                || ["ForOfStatement", "ForInStatement"].includes(by.type) && by.left === ref
+                || ["ArrayPattern", "RestElement", "AssignmentPattern"].includes(by.type)
+                || by.type === "Property" && parents.get(by)?.type === "ObjectPattern")) return [];
+            const members = used.filter(({ref, by}) => by.type === "MemberExpression" && by.object === ref).map(({by}) => by);
+            const written = new Set(members.filter(m => parents.get(m).left === m && parents.get(m).type === "AssignmentExpression").map(prop));
+            const answered = new Set(used.filter(({by}) => by.type !== "MemberExpression").flatMap(({ref}) => choice(ref, true).or));
+            const whole = m => { const {or, asks} = choice(m); return [...or, ...asks].some(at => answered.has(at)); };
+            return written.has(null) ? [] : members.filter(m => !written.has(prop(m)) && !whole(m))
+                .flatMap(m => field(m.property, prop(m), m));
+        }
         for (const node of nodes) {
             const text = node.type === "TemplateElement" ? string(node.value.cooked) : node.type === "Literal" ? literal(node) : null;
             if (text?.includes("{{secret:")) {
@@ -294,10 +353,12 @@ function programIndex(source) {
                 if (p.type === "WithStatement" && p.body === child) { inWithBody = true; break; }
             }
             if (inWithBody && !(target.root === "app" && ["step","decide","expect","expect_fail"].includes(target.members[0]))) continue;
+            passages.push(passage(node));
             calls.push({...target, line:node.loc.start.line, first:literal(node.arguments[0]),
                 given:node.arguments.some(n => n.type === "SpreadElement") ? null : node.arguments.map(n => shape(n))});
+            if (target.root === "app") for (const field of answerFields(node)) reads.push({call: calls.length - 1, ...field});
         }
-        return JSON.stringify({entries:[...entries].sort(), functions, shapes, calls, callLines:locations(), secretLines});
+        return JSON.stringify({entries:[...entries].sort(), functions, shapes, calls, callLines:locations(), secretLines, statements, reads, passages});
     }
     return {locations, facts};
 }

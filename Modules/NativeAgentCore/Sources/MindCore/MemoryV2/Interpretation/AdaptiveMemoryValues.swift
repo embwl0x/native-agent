@@ -38,7 +38,6 @@ public struct AdaptiveMemoryObservation: Sendable {
     public let pendingCorrectionCount: Int
     public let failedCorrectionCount: Int
     var stagingFailed = false
-    var correctionProfileUnavailable = false
     var interpretation: AfterTurnInterpretation? = nil
     init(
         proposals: [ProposalRecord],

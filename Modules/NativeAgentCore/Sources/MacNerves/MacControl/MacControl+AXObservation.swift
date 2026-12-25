@@ -81,6 +81,11 @@ extension MacControl {
         }
         let root: MacAXElementRef
         var identity: MacAXWindowIdentity?
+        func pick(_ root: MacAXElementRef) -> MacAXElementRef {
+            context.capture?.root = (accessibilitySource(context: context) as? SystemMacAXElementSource)?.element(root)
+                .map(MacAXNativeElementIdentity.init(element:))
+            return root
+        }
         if let pid, let window {
             let candidates = accessibilitySource(context: context).windowRoots(pid: pid, context: context)
             guard !candidates.isEmpty else { return .appGone }
@@ -89,7 +94,7 @@ extension MacControl {
                 among: candidates.map { (handle: $0, identity: $0.identity) }
             ) {
             case .matched(let hit, _):
-                root = hit.ref
+                root = pick(hit.ref)
                 identity = hit.identity
             case .gone:
                 return .windowGone
@@ -97,7 +102,7 @@ extension MacControl {
                 return .windowDrifted(reason)
             }
         } else if let pid {
-            guard let preferred = accessibilitySource(context: context).windowRoot(pid: pid, context: context),
+            guard let preferred = accessibilitySource(context: context).windowRoot(pid: pid, context: context).map(pick),
                   let attributes = accessibilitySource(context: context).attributes(of: preferred, context: context) else { return .appGone }
             root = preferred
             identity = MacAXWindowIdentity(
@@ -111,7 +116,7 @@ extension MacControl {
                 return .selfProcess
             }
             guard let front = accessibilitySource(context: context).frontmostApp(),
-                  let frontmost = accessibilitySource(context: context).windowRoot(pid: front.processIdentifier, context: context) else { return .appGone }
+                  let frontmost = accessibilitySource(context: context).windowRoot(pid: front.processIdentifier, context: context).map(pick) else { return .appGone }
             root = frontmost
             if let attributes = accessibilitySource(context: context).attributes(of: root, context: context) {
                 identity = MacAXWindowIdentity(
@@ -133,7 +138,7 @@ extension MacControl {
         if let section {
             let needle = MacFourVerbs.normalize(section)
             let match = MacAccessibilityReader.findFirst(source: accessibilitySource(context: context), root: root,
-                maxDepth: MacAXLimits.deepPageMaxDepth, nodeBudget: MacAXLimits.deepPageMaxNodes, context: context) { _, attributes in
+                maxDepth: MacAXLimits.deepPageMaxDepth, nodeBudget: MacAXLimits.deepPageMaxNodes, context: context) { _, _, attributes in
                 guard MacPerceptionCompiler.landmarkKinds[attributes.role] != nil || attributes.role == "AXGroup"
                     || attributes.subrole?.hasPrefix("AXLandmark") == true else { return false }
                 let raw = attributes.displayTitle ?? attributes.title ?? attributes.value
@@ -167,10 +172,7 @@ extension MacControl {
             limits: limits,
             complete: complete
         , context: context)
-        let snapshot = sectionPath.isEmpty ? walk : MacAXTreeSnapshot(nodes: ancestors + walk.nodes.map {
-            MacAXNode(attributes: $0.attributes, path: sectionPath + $0.path, element: $0.element)
-        }, truncated: walk.truncated, truncationReasons: walk.truncationReasons, skippedAtLeast: walk.skippedAtLeast,
-            readFailures: walk.readFailures)
+        let snapshot = walk.rebased(at: sectionPath, ancestors: ancestors)
         guard let ownerPID = identity?.pid ?? pid,
               let app = accessibilitySource(context: context).appInfo(pid: ownerPID) else { return .appGone }
         let focusPath = accessibilitySource(context: context).focusedElementPath(in: snapshot, relativeTo: root, context: context)
@@ -198,14 +200,12 @@ extension MacControl {
         if completeWindow {
             seam["scope"] = .string("both")
             seam["complete_window"] = .bool(true)
-            seam["web_area_count"] = .int(Int64(windowRead.snapshot.nodes.filter { $0.attributes.role == "AXWebArea" }.count))
+            seam["web_area_count"] = .int(Int64(windowRead.snapshot.nodes.count { $0.attributes.role == "AXWebArea" }))
             return (windowRead, seam)
         }
-        if scope != .chrome, !MacChromiumAccessibility.isChromiumBrowser(bundleId: windowRead.app?.bundleIdentifier),
-           try MacChromiumAccessibility.looksChromium(
-            bundleId: windowRead.app?.bundleIdentifier,
-            pid: windowRead.app?.processIdentifier
-        ) {
+        guard scope != .chrome else { return (windowRead, ["scope": .string("chrome")]) }
+        let chromium = try MacChromiumAccessibility.looksChromium(bundleId: windowRead.app?.bundleIdentifier, pid: windowRead.app?.processIdentifier)
+        if chromium, !MacChromiumAccessibility.isChromiumBrowser(bundleId: windowRead.app?.bundleIdentifier) {
             let snapshot = windowRead.snapshot
             let webAreas = snapshot.nodes.filter { $0.attributes.role == "AXWebArea" }
             let hasContent = snapshot.nodes.contains { node in
@@ -228,29 +228,16 @@ extension MacControl {
                         """
                 )
             }
-            return (MacAXRead(
-                snapshot: snapshot, app: windowRead.app, rootTitle: windowRead.rootTitle,
-                focusPath: windowRead.focusPath, root: windowRead.root,
-                windowIdentity: windowRead.windowIdentity
-            ), seam)
+            return (windowRead, seam)
         }
-        let chromiumFamily = try MacChromiumAccessibility.looksChromium(
-            bundleId: windowRead.app?.bundleIdentifier,
-            pid: windowRead.app?.processIdentifier
-        ) || MacChromiumAccessibility.hasWebArea(windowRead.snapshot)
-        guard scope != .chrome, chromiumFamily else {
-            seam["scope"] = .string(scope == .page && !chromiumFamily ? "chrome" : scope.rawValue)
-            if scope == .page, !chromiumFamily {
+        guard chromium || MacChromiumAccessibility.hasWebArea(windowRead.snapshot) else {
+            seam["scope"] = .string(scope == .page ? "chrome" : scope.rawValue)
+            if scope == .page {
                 seam["scope_reason"] = .string("not_a_chromium_window")
             }
             return (windowRead, seam)
         }
-        let populated = populatedWebArea(under: windowRead.root, context: context)
-        let search = populated.hit != nil ? populated : MacAccessibilityReader.findFirst(
-            role: "AXWebArea",
-            source: accessibilitySource(context: context),
-            root: windowRead.root
-        , context: context)
+        let search = populatedWebArea(under: windowRead.root, context: context)
         guard let web = search.hit else {
             seam["scope"] = .string("chrome")
             if let (reason, explanation) = search.incomplete {
@@ -291,18 +278,12 @@ extension MacControl {
             , context: context)
             seam["deep_page_walk"] = .bool(true)
         }
-        let rebased = MacAXTreeSnapshot(
-            nodes: pageWalk.nodes.map { MacAXNode(attributes: $0.attributes, path: web.path + $0.path, element: $0.element) },
-            truncated: pageWalk.truncated,
-            truncationReasons: pageWalk.truncationReasons,
-            skippedAtLeast: pageWalk.skippedAtLeast,
-            readFailures: pageWalk.readFailures
-        )
+        let rebased = pageWalk.rebased(at: web.path)
         let pageFocus = accessibilitySource(context: context).focusedElementPath(in: pageWalk, relativeTo: web.ref, context: context).map { web.path + $0 }
-        let chromeControls = windowRead.snapshot.nodes.filter { node in
+        let chromeControls = windowRead.snapshot.nodes.count { node in
             MacPerceptionCompiler.isInteractive(node.attributes)
                 && !node.path.starts(with: web.path)
-        }.count
+        }
         seam["scope"] = .string("page")
         seam["web_area_path"] = .array(web.path.map { .int(Int64($0)) })
         seam["chrome"] = .string(
@@ -324,17 +305,17 @@ extension MacControl {
     }
     func populatedWebArea(under root: MacAXElementRef, context: MacOperationContext) -> MacAccessibilityReader.FindFirstResult {
         let source = accessibilitySource(context: context)
-        return MacAccessibilityReader.findFirst(
-            source: source,
-            root: root,
-            maxDepth: MacAccessibilityReader.findFirstMaxDepth,
-            nodeBudget: MacAccessibilityReader.findFirstNodeBudget
-        , context: context) { ref, attributes in
-            attributes.role == "AXWebArea"
-                && MacAccessibilityReader.walk(
-                    source: source, root: ref, limits: MacAXLimits(maxNodes: 3, maxDepth: 4)
-                , context: context).nodes.count >= 3
-        }
+        var first: MacAccessibilityReader.FindFirstResult?
+        let populated = MacAccessibilityReader.findFirst(source: source, root: root,
+            maxDepth: MacAccessibilityReader.findFirstMaxDepth, nodeBudget: MacAccessibilityReader.findFirstNodeBudget,
+            context: context) { ref, path, attributes in
+                guard attributes.role == "AXWebArea" else { return false }
+                if first == nil { first = .found(ref: ref, path: path) }
+                return MacAccessibilityReader.walk(source: source, root: ref,
+                    limits: MacAXLimits(maxNodes: 3, maxDepth: 4), context: context).nodes.count >= 3
+            }
+        if populated.hit != nil || populated == .interrupted { return populated }
+        return first ?? populated
     }
     func seekScoped(
         _ read: MacAXRead,
@@ -393,7 +374,7 @@ extension MacControl {
                 maxDepth: MacAXLimits.deepPageMaxDepth,
                 nodeBudget: MacAXLimits.deepPageMaxNodes,
                 context: context
-            ) { _, attributes in names(attributes) }
+            ) { _, _, attributes in names(attributes) }
             if let reason = search.truncationReason { return incomplete(reason) }
             guard let hit = search.hit else { return (read, ["seek": .string(seek), "seek_found": .bool(false)]) }
             hitPath = hit.path
@@ -413,20 +394,15 @@ extension MacControl {
             }
             let walk = MacAccessibilityReader.walk(source: source, root: ancestor, limits: limits, context: context)
             let targetPath = Array(hitPath.suffix(up))
-            guard walk.nodes.contains(where: { $0.path == targetPath }) else {
+            guard let hit = walk.nodes.first(where: { $0.path == targetPath }) else {
                 if up == 0 { return incomplete(walk.truncationReasons.first ?? "changed") }
                 continue
             }
+            guard names(hit.attributes) else { return incomplete("changed") }
             let base = rootPath + prefix
             return (
                 MacAXRead(
-                    snapshot: MacAXTreeSnapshot(
-                        nodes: walk.nodes.map { MacAXNode(attributes: $0.attributes, path: base + $0.path) },
-                        truncated: walk.truncated,
-                        truncationReasons: walk.truncationReasons,
-                        skippedAtLeast: walk.skippedAtLeast,
-                        readFailures: walk.readFailures
-                    ),
+                    snapshot: walk.rebased(at: base),
                     app: read.app,
                     rootTitle: read.rootTitle,
                     focusPath: source.focusedElementPath(in: walk, relativeTo: ancestor, context: context).map { base + $0 },

@@ -6,20 +6,23 @@ import CryptoKit
 import NativeAgentCore
 import NativeAgentShared
 import ProviderRouting
-import Synchronization
 // Blueprint: | `ConversationPrefixSeeding.swift` | Thought, body, capsule, private choice, then the world; private words stay out of sent evidence; on a whole-input-cache route that live text ends the instructions and the user words go out in their replay form |
 
 enum ConversationPrefixSeeding {
-    private struct PreviewKey: Hashable, Sendable {
-        let bytes: Data
-        let limit: Int
-    }
-    private static let previews = Mutex<(rows: [PreviewKey: String], bytes: Int)>(([:], 0))
-    private static let previewMaximumBytes = 8 * 1024 * 1024
     enum VolatileDelivery: String, Sendable, Equatable {
         case userLeadingBlock
         case instructionsTail
         case none
+    }
+
+    struct Additional: Sendable {
+        var opening: [LLMContentBlock] = []
+        var messages: [LLMMessage] = []
+
+        static func beforeSeeding(_ messages: [LLMMessage]) -> Self {
+            guard let first = messages.first, first.role == .user else { return .init(messages: messages) }
+            return .init(opening: first.content, messages: Array(messages.dropFirst()))
+        }
     }
 
     struct Seed: Sendable {
@@ -28,8 +31,31 @@ enum ConversationPrefixSeeding {
         let delivery: VolatileDelivery
         let instructionsTail: String
         let currentUserIndex: Int
-        let textToolCatalogRidesVolatileBlock: Bool
+        let textCatalog: TextMarkerCodec.CatalogSections?
         let sentContext: SentTurnContext
+
+        func following(_ additional: Additional) -> [LLMMessage] {
+            var result = messages
+            if !additional.opening.isEmpty {
+                let user = messages[currentUserIndex]
+                result[currentUserIndex] = LLMMessage(role: user.role, content: user.content + additional.opening)
+            }
+            result.append(contentsOf: additional.messages)
+            return result
+        }
+
+        func opening(with pictures: [LLMContentBlock]) -> Seed {
+            var context = context, messages = messages
+            var content = messages[currentUserIndex].content
+            for (given, held) in zip(context.imageBlocks, pictures) where given != held {
+                if let at = content.firstIndex(of: given) { content[at] = held }
+            }
+            messages[currentUserIndex] = LLMMessage(role: messages[currentUserIndex].role, content: content)
+            context.imageBlocks = pictures
+            return Seed(context: context, messages: messages, delivery: delivery, instructionsTail: instructionsTail,
+                currentUserIndex: currentUserIndex, textCatalog: textCatalog,
+                sentContext: sentContext)
+        }
 
         func requireReplay() throws {
             guard context.historyReplaySpec != nil else {
@@ -38,13 +64,12 @@ enum ConversationPrefixSeeding {
         }
     }
 
-    static func seed(_ ctx: TurnContext, textToolCatalogAppendix: String? = nil, providerSchemaNotice: String? = nil) -> Seed {
+    static func seed(_ ctx: TurnContext, textCatalog: TextMarkerCodec.CatalogSections? = nil) -> Seed {
         let held = ctx.historyIdentities
-        let receipts = ctx.historyReplaySpec?.historyReceipts?(held)
-        let historyLeads = ctx.historyReplaySpec?.historyLeads?.select(excluding: held.union(receipts?.historyIdentities ?? [])).text
-        let catalog = textToolCatalogAppendix
+        let historyLeads = ctx.historyReplaySpec?.historyLeads?.select(excluding: held)?.text(besides: ctx.cognitiveReminder?.pointer)
+        let catalog = textCatalog?.appended
             ?? ctx.toolSchemas.map(\.volatileCatalogAppendix).filter { !$0.isEmpty }.joined(separator: "\n\n")
-        let trailing = [receipts?.text, historyLeads, catalog, providerSchemaNotice].compactMap { $0 }.joined(separator: "\n\n")
+        let trailing = [ctx.historyReplaySpec?.told, historyLeads, catalog].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n")
         let split = ctx.splittingVolatileBlock(appending: trailing)
         let block = split.turnVolatileBlock ?? ""
         let liveBlocks: [LLMContentBlock]?
@@ -67,14 +92,14 @@ enum ConversationPrefixSeeding {
         let wholeInputs = ChatGPTTransport.cachesOnlyWholeEarlierInputs(split.providerId)
         let request = SessionRequestMessages.seed(history: split.historyMessages, block: block,
             liveBlocks: wholeInputs ? [] : liveBlocks, model: split.modelId, provider: split.providerId, userText: split.userMessage,
+            hand: split.historyReplaySpec.flatMap { $0.currentUser.map(\.hand) ?? $0.hiddenHand },
             replayText: wholeInputs ? split.historyReplaySpec?.currentUser?.replayedUserText(words: split.userMessage) : nil,
             images: split.imageBlocks)
-        let delivery: VolatileDelivery = wholeInputs
-            ? (live.isEmpty ? .none : .instructionsTail) : (request.sent.block.isEmpty ? .none : .userLeadingBlock)
+        let delivery: VolatileDelivery = live.isEmpty ? .none : (wholeInputs ? .instructionsTail : .userLeadingBlock)
         return Seed(context: split, messages: request.messages, delivery: delivery,
             instructionsTail: delivery == .instructionsTail ? live : "",
             currentUserIndex: request.currentUserIndex,
-            textToolCatalogRidesVolatileBlock: textToolCatalogAppendix != nil,
+            textCatalog: textCatalog,
             sentContext: request.sent)
     }
 
@@ -83,61 +108,47 @@ enum ConversationPrefixSeeding {
         let system: String?
         let segments: SystemPromptSegments?
         let tools: [LLMToolSchema]?
-        var additionalMessages: [LLMMessage] = []
-        var messages: [LLMMessage] {
-            var result = seed.messages
-            for message in additionalMessages {
-                if let last = result.last, last.role == message.role {
-                    result[result.count - 1] = LLMMessage(role: last.role, content: last.content + message.content)
-                } else { result.append(message) }
-            }
-            return result
-        }
-        func appending(_ messages: [LLMMessage]) -> Self {
-            var result = self
-            result.additionalMessages = messages
-            return result
-        }
-        var measurement: SessionContextRequest {
-            get throws { try SessionContextRequest(messages: messages, system: system, tools: tools ?? [],
-                historyCharacters: LLMMessage.inputCharacters(seed.context.historyMessages, system: nil, tools: [])) }
+        func measurement(of messages: [LLMMessage]) throws -> SessionContextRequest {
+            try SessionContextRequest(messages: messages, system: system, tools: tools ?? [],
+                historyCharacters: seed.context.heldCharacters, model: seed.context.modelId, settled: seed.context.settledHistory)
         }
     }
 
-    static func additionalMessages(in messages: [LLMMessage], after seed: Seed) throws -> [LLMMessage] {
+    static func additionalMessages(in messages: [LLMMessage], after seed: Seed) throws -> Additional {
         let index = seed.currentUserIndex
         guard messages.indices.contains(index), seed.messages.indices.contains(index),
               messages[index].content.count >= seed.messages[index].content.count else {
             throw ProviderRoutingError.configurationFailed("The request no longer contains its built user block.")
         }
         let added = Array(messages[index].content.dropFirst(seed.messages[index].content.count))
-        var additional = added.isEmpty ? [] : [LLMMessage(role: .user, content: added)]
-        additional.append(contentsOf: messages.dropFirst(index + 1))
-        return additional
+        return Additional(opening: added, messages: Array(messages.dropFirst(index + 1)))
     }
 
     static func request(_ context: TurnContext, codec: ToolCallCodec) throws -> Request {
-        let providerSchemaNotice: String?
-        if context.providerId == "openrouter", let app = context.toolSchemas.first(where: { $0.name == "app" }) {
-            let parameters = try app.checkedParameters().serialize(pretty: false)
-            providerSchemaNotice = """
-                OpenRouter does not report which tool schema keywords survive endpoint translation.
-                Use the canonical app input schema below for native app calls.
-                \(parameters)
-                """
-        } else {
-            providerSchemaNotice = nil
-        }
-        let seed = seed(context, textToolCatalogAppendix: codec == .textMarkers
-            ? try TextMarkerCodec.volatileCatalogAppendix(for: context) : nil, providerSchemaNotice: providerSchemaNotice)
-        let built = codec == .textMarkers
-            ? try TextMarkerCodec.systemLayout(baseSystem: seed.context.systemPrompt,
-                segments: seed.context.systemSegments, context: seed.context)
-            : (system: seed.context.systemPrompt ?? "", segments: seed.context.systemSegments)
+        let catalog = codec == .textMarkers
+            ? try TextMarkerCodec.catalogSections(schemas: context.toolSchemas, names: context.toolsAvailable) : nil
+        let seed = seed(context, textCatalog: catalog)
+        let built = if let catalog { try TextMarkerCodec.systemLayout(seed.context, catalog: catalog) }
+            else { try nativeLayout(seed.context) }
         let layout = seed.instructionsTail.isEmpty ? built : withInstructionsTail(seed, stable: built.segments?.stable ?? built.system)
         let names = ProviderToolNameMap(seed.context.toolSchemas)
         return Request(seed: seed, system: layout.system, segments: layout.segments,
             tools: codec.requestTools(names.schemas))
+    }
+
+    private static func nativeLayout(_ context: TurnContext) throws -> (system: String, segments: SystemPromptSegments?) {
+        let system = context.systemPrompt ?? ""
+        guard context.providerId == "openrouter", let app = context.toolSchemas.first(where: { $0.name == "app" }) else {
+            return (system, context.systemSegments)
+        }
+        let notice = "OpenRouter can drop parts of a tool's schema on the way. This is app's input schema, whole:\n"
+            + (try app.checkedParameters().serialize(pretty: false))
+        guard let segments = context.systemSegments else {
+            return ([system, notice].filter { !$0.isEmpty }.joined(separator: "\n\n"), nil)
+        }
+        let whole = SystemPromptSegments(stable: [segments.stable, notice].filter { !$0.isEmpty }.joined(separator: "\n\n"),
+            dynamic: segments.dynamic)
+        return (whole.combined, whole)
     }
 
     private static func withInstructionsTail(_ seed: Seed, stable: String) -> (system: String, segments: SystemPromptSegments?) {
@@ -150,9 +161,7 @@ enum ConversationPrefixSeeding {
     }
 
     static func appendUser(_ blocks: [LLMContentBlock], to conversation: inout [LLMMessage]) {
-        if let last = conversation.last, last.role == .user {
-            conversation[conversation.count - 1] = LLMMessage(role: .user, content: last.content + blocks)
-        } else { conversation.append(LLMMessage(role: .user, content: blocks)) }
+        conversation.appendUser(blocks)
     }
 
     static func messageDigest(_ message: LLMMessage) -> String {
@@ -161,10 +170,8 @@ enum ConversationPrefixSeeding {
         for (index, block) in message.content.enumerated() {
             TurnEngine.updateFingerprint(&hasher, label: "b\(index)", block: block)
         }
-        return SHA256Hex.encode(hasher.finalize(), prefixBytes: 6)
+        return SHA256Hex.encode(hasher.finalize().prefix(6))
     }
-
-    static let messageDigestCount = 6
 
     static func prefixFingerprint(
         stable: String,
@@ -195,35 +202,14 @@ enum ConversationPrefixSeeding {
         return SHA256Hex.encode(hasher.finalize())
     }
 
-    static func tracePreview(_ text: String, limit: Int) -> String {
-        let key = PreviewKey(bytes: Data(text.utf8), limit: limit)
-        if let kept = previews.withLock({ $0.rows[key] }) { return kept }
-        let preview = String(
-            NativeAgentSecretRedactor.redactText(text)
-                .replacingOccurrences(of: "\n", with: " ")
-                .prefix(limit)
-        )
-        if key.bytes.count <= previewMaximumBytes {
-            previews.withLock { memo in
-                guard memo.rows[key] == nil else { return }
-                if memo.rows.count >= 64 || memo.bytes + key.bytes.count > previewMaximumBytes {
-                    memo = ([:], 0)
-                }
-                memo.rows[key] = preview
-                memo.bytes += key.bytes.count
-            }
-        }
-        return preview
-    }
-
     static func telemetry(
         _ seed: Seed,
         toolSchemaFingerprint: @autoclosure () -> String
     ) -> ConversationPrefixTelemetrySnapshot {
         let before = seed.messages.prefix(seed.currentUserIndex)
-        let digests = seed.messages.prefix(max(messageDigestCount, before.count)).map(messageDigest)
+        let digests = before.map(messageDigest)
         let segments = seed.context.systemSegments
-        let prefixToolFingerprint = seed.textToolCatalogRidesVolatileBlock
+        let prefixToolFingerprint = seed.textCatalog != nil
             ? TurnEngine.toolSchemaFingerprint(
                 seed.context.toolSchemas.filter {
                     ToolDispatcher.alwaysOnCoreNames.contains($0.name)
@@ -238,37 +224,19 @@ enum ConversationPrefixSeeding {
                 messagesBeforeVolatile: before
             ),
             historyMessageCount: seed.context.historyMessages.count,
-            historyMessageChars: seed.context.historyMessages.reduce(0) { total, message in
-                total + message.content.reduce(0) {
-                    if case .text(let text) = $1 { return $0 + text.count }
-                    return $0
-                }
-            },
+            historyMessageChars: seed.context.heldCharacters,
             volatileBlockChars: seed.context.turnVolatileBlock?.count ?? 0,
             volatileDelivery: seed.delivery.rawValue,
             historyContextWindow: seed.context.historyContextWindow,
             messageCount: seed.messages.count,
-            messageDigests: Array(digests.prefix(messageDigestCount)),
-            prefixMessageDigests: digests.count == before.count ? digests : Array(digests.prefix(before.count)),
+            prefixMessageDigests: digests,
             stablePrefixFingerprintSHA256: Self.componentFingerprint(
                 "stablePrefix",
                 [segments?.stable ?? seed.context.systemPrompt ?? "", ""]
             ),
             toolsFingerprintSHA256: prefixToolFingerprint,
             historyHeadFingerprintSHA256: Self.componentFingerprint(
-                "historyHead", Array(digests.prefix(min(4, before.count)))),
-            headPreviews: (before.prefix(4).map { message in
-                let text = message.content.compactMap { block -> String? in
-                    if case .text(let t) = block { return t }
-                    return nil
-                }.joined(separator: " ")
-                return "\(message.role.rawValue): " + Self.tracePreview(text, limit: 64)
-            }) + (before.count > 1 ? before[1].content.prefix(16).enumerated().map { index, block -> String in
-                if case .text(let t) = block {
-                    return "m1.\(index)[\(t.count)]: " + Self.tracePreview(t, limit: 48)
-                }
-                return "m1.\(index): <non-text>"
-            } : []) + [],
+                "historyHead", Array(digests.prefix(4)))
         )
     }
 }

@@ -38,10 +38,10 @@ public final class MacAppSourceEvents: @unchecked Sendable {
         let needsRenewal: Bool
     }
 
-    private static let structuralKinds: Set<String> = [
+    private static let structuralKinds: [String] = [
+        kAXSelectedChildrenChangedNotification, kAXRowCountChangedNotification,
         kAXWindowCreatedNotification, kAXCreatedNotification,
         kAXUIElementDestroyedNotification, kAXLayoutChangedNotification,
-        kAXSelectedChildrenChangedNotification, kAXRowCountChangedNotification,
         kAXSheetCreatedNotification, kAXDrawerCreatedNotification,
         kAXElementBusyChangedNotification,
         "AXChildrenChanged", "AXLayoutComplete", "AXLoadComplete"
@@ -50,18 +50,12 @@ public final class MacAppSourceEvents: @unchecked Sendable {
         kAXValueChangedNotification, kAXFocusedUIElementChangedNotification,
         kAXWindowMovedNotification, kAXWindowResizedNotification,
         kAXTitleChangedNotification, kAXSelectedTextChangedNotification,
-        kAXSelectedChildrenChangedNotification, kAXRowCountChangedNotification,
-        kAXWindowCreatedNotification, kAXCreatedNotification,
-        kAXUIElementDestroyedNotification, kAXLayoutChangedNotification,
-        kAXSheetCreatedNotification, kAXDrawerCreatedNotification,
-        kAXElementBusyChangedNotification,
-        "AXChildrenChanged", "AXLayoutComplete", "AXLoadComplete"
-    ]
+    ] + structuralKinds
 
     public convenience init(bundleID: String, context: MacOperationContext) throws {
         let pid = MacAXExecutionLane.sync {
             NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                .first(where: { !$0.isTerminated })?.processIdentifier
+                .first(where: { !$0.isTerminated })?.pid
         }
         guard bundleID != "*", let pid else {
             throw SenseFailure(code: "source_unavailable", message: "App observation needs a concrete already-running app.")
@@ -270,10 +264,12 @@ public final class MacAppSourceEvents: @unchecked Sendable {
 
     private func addSubtree(_ root: AXUIElement, reusing previous: [CFHashCode: [Subscription]] = [:], context: MacOperationContext) throws -> Bool {
         guard let observer else { throw SenseFailure(code: "source_unavailable", message: "The app accessibility observer is unavailable.") }
-        var pending = [root]
+        let application = AXUIElementCreateApplication(pid)
+        var priority = [root]
+        var pending: ArraySlice<AXUIElement> = []
         var examined = 0
         var complete = true
-        while let element = pending.popLast() {
+        while let element = priority.popLast() ?? pending.popFirst() {
             try Task.checkCancellation()
             if examined >= MacAXLimits.deepPageMaxNodes || context.readDeadline.map({ Date() >= $0 }) == true {
                 gap(element, "subscription coverage", "AX node/time budget reached; unvisited descendants are unknown")
@@ -282,10 +278,11 @@ public final class MacAppSourceEvents: @unchecked Sendable {
             let hash = CFHash(element)
             guard !(subscriptions[hash] ?? []).contains(where: { CFEqual($0.element, element) }) else { continue }
             defer { if context.readDeadline != nil { _ = AXUIElementSetMessagingTimeout(element, 0) } }
-            if let existing = previous[hash]?.first(where: { CFEqual($0.element, element) && !$0.needsRenewal }) {
+            let existing = previous[hash]?.first { CFEqual($0.element, element) }
+            if let existing, !existing.needsRenewal {
                 subscriptions[hash, default: []].append(existing)
             } else {
-                var kinds = previous[hash]?.first(where: { CFEqual($0.element, element) })?.kinds ?? []
+                var kinds = existing?.kinds ?? []
                 var needsRenewal = false
                 subscribeElement: for kind in Self.kinds {
                     try Task.checkCancellation()
@@ -317,7 +314,7 @@ public final class MacAppSourceEvents: @unchecked Sendable {
             }
             examined += 1
             coverageVisited += 1
-            let isApplication = CFEqual(element, AXUIElementCreateApplication(pid))
+            let isApplication = CFEqual(element, application)
             var attributes: [String] = []
             do {
                 let children = try MacAXAttributeRead.node(context: context) { context in
@@ -346,7 +343,7 @@ public final class MacAppSourceEvents: @unchecked Sendable {
                     switch status {
                     case .success:
                         if count == 0 { continue }
-                        let remaining = max(0, MacAXLimits.deepPageMaxNodes - examined - pending.count)
+                        let remaining = max(0, MacAXLimits.deepPageMaxNodes - examined - pending.count - priority.count)
                         if count > remaining {
                             gap(element, attribute, "\(count - remaining) children beyond the AX node budget are unknown")
                             complete = false
@@ -383,10 +380,10 @@ public final class MacAppSourceEvents: @unchecked Sendable {
                             guard CFGetTypeID(candidate) == AXUIElementGetTypeID() else {
                                 gap(element, attribute, "non-element child"); complete = false; continue
                             }
-                            pending.insert(candidate as! AXUIElement, at: 0)
+                            pending.append(candidate as! AXUIElement)
                         }
                     } else if let value, CFGetTypeID(value) == AXUIElementGetTypeID() {
-                        pending.append(value as! AXUIElement)
+                        priority.append(value as! AXUIElement)
                     } else {
                         gap(element, attribute, "unreadable element value")
                         complete = false

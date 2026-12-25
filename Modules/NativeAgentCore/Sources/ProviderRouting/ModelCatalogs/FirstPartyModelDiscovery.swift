@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `FirstPartyModelDiscovery.swift` | Credential-bound first-party model list publication, freshness and cache decoding |
+// Blueprint: | `FirstPartyModelDiscovery.swift` | Freshness for account model lists and credential-bound first-party catalog decoding |
 
 public enum FirstPartyModelDiscovery {
     public static let routeIDs = ["anthropic", "anthropic_oauth_direct", "openai", "xai_oauth_direct", "meta", "google", "deepseek"]
@@ -21,6 +21,7 @@ public enum FirstPartyModelDiscovery {
     struct RouteList: Sendable {
         let models: [FirstPartyModelDescriptor]
         let note: String?
+        var fetched: String?
         let isLive: Bool
         var unrunnable: Set<String> = []
 
@@ -28,7 +29,7 @@ public enum FirstPartyModelDiscovery {
             let id = pick.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !id.isEmpty else { return nil }
             return models.first { $0.id.lowercased() == id }
-                ?? models.filter { FirstPartyModelDiscovery.sameModel($0.id, id) }.max { $0.id.lowercased() < $1.id.lowercased() }
+                ?? models.lazy.filter { FirstPartyModelDiscovery.sameModel($0.id, id) }.max { $0.id.lowercased() < $1.id.lowercased() }
         }
 
         func choices(keeping saved: Set<String>) -> [FirstPartyModelDescriptor] {
@@ -47,11 +48,19 @@ public enum FirstPartyModelDiscovery {
 
         func rowJSON(_ model: FirstPartyModelDescriptor, route: String) -> [String: JSONValue] {
             var row = model.providerJSON()
-            if !isLive {
-                row["offered"] = .bool(false)
-                row["offer_note"] = .string("Saved. \(FirstPartyModelDiscovery.providerName(route)) has not listed it yet.")
-            }
+            let info = modelInfo(model, route: route)
+            row["offered"] = info.offered.map(JSONValue.bool)
+            row["offer_note"] = info.offer_note.map(JSONValue.string)
             return row
+        }
+
+        func modelInfo(_ model: FirstPartyModelDescriptor, route: String) -> ProviderModelInfo {
+            var info = model.providerModelInfo
+            if !isLive {
+                info.offered = false
+                info.offer_note = "Saved. \(FirstPartyModelDiscovery.providerName(route)) has not listed it yet."
+            }
+            return info
         }
     }
 
@@ -78,24 +87,19 @@ public enum FirstPartyModelDiscovery {
             let when = fetched.map { " on \($0)" } ?? ""
             return shippedFloor("\(name) answered with an incomplete model list\(when). Refresh to try again.")
         }
-        var models: [FirstPartyModelDescriptor] = []
-        var unrunnable: Set<String> = []
-        for row in catalog.models {
-            guard let stated = catalog.rowExtras[row.id]?["provider_stated"]?.objectValue.flatMap(StatedModel.init(json:)) else { continue }
-            let model = resolve(stated, route: route)
-            if model.contextLength > 0 { models.append(model) } else { unrunnable.insert(model.id.lowercased()) }
-        }
+        let unrunnable = catalog.unrunnable
         var notes: [String] = []
         if let failure {
             notes.append("Model list refresh for \(name) failed. \(failure). Refresh to try again.")
         }
-        notes.append(fetched.map { "Model list fetched on \($0)." } ?? "Model list fetch time unavailable.")
         if !unrunnable.isEmpty {
             let count = unrunnable.count
             notes.append("\(count) more \(count == 1 ? "model" : "models") from \(name) \(count == 1 ? "is" : "are") not listed because this "
                 + "build does not know how to run \(count == 1 ? "it" : "them").")
         }
-        return RouteList(models: models, note: notes.joined(separator: " "), isLive: true, unrunnable: unrunnable)
+        return RouteList(models: catalog.descriptors, note: notes.isEmpty ? nil : notes.joined(separator: " "),
+                         fetched: fetched.map { "Model list fetched on \($0)." } ?? "Model list fetch time unavailable.",
+                         isLive: true, unrunnable: unrunnable)
     }
 
     static func liveDescriptor(for modelID: String, route: String, dataRoot: URL) -> FirstPartyModelDescriptor? {
@@ -106,8 +110,12 @@ public enum FirstPartyModelDiscovery {
     }
 
 
+    private static let accountLists = caches.merging(["openrouter": OpenRouterModelCatalog.cache, "moonshot": MoonshotModelCatalog.cache]) { first, _ in first }
+
+    public static func hasModelList(_ route: String) -> Bool { accountLists[route] != nil }
+
     public static func refresh(route: String, dataRoot: URL, session: URLSession = ProviderHTTP.session) async -> String? {
-        guard let cache = caches[route] else { return nil }
+        guard let cache = accountLists[route] else { return nil }
         let read = await cache.modelsWithFreshness(dataRoot: dataRoot, session: session, refresh: true)
         guard read.freshness == .unavailable else { return nil }
         return read.failure ?? "the list could not be fetched"
@@ -143,15 +151,18 @@ public enum FirstPartyModelDiscovery {
         return !missing.isEmpty
     }
 
+    private static let installedAt = Bundle.main.executableURL
+        .flatMap { try? $0.resourceValues(forKeys: [.attributeModificationDateKey]).attributeModificationDate } ?? .distantPast
+
     public static func missingRoutes(dataRoot: URL) -> [String] {
-        routeIDs.filter { route in
-            guard let cache = caches[route] else { return false }
+        accountLists.compactMap { route, cache in
             do {
                 let read = try cache.boundRead(dataRoot: dataRoot)
-                guard read.credential != nil else { return false }
-                guard let catalog = read.catalog, catalog.isComplete == true, let modifiedAt = catalog.catalogModifiedAt else { return true }
-                return -modifiedAt.timeIntervalSinceNow >= 86_400
-            } catch { return true }
+                guard read.credential != nil else { return nil }
+                guard let catalog = read.catalog, !catalog.models.isEmpty, let modifiedAt = catalog.catalogModifiedAt else { return route }
+                if isLiveRoute(route), catalog.isComplete != true { return route }
+                return modifiedAt < installedAt || -modifiedAt.timeIntervalSinceNow >= 86_400 ? route : nil
+            } catch { return route }
         }
     }
 
@@ -175,6 +186,7 @@ public enum FirstPartyModelDiscovery {
         case "google": "Google"
         case "deepseek": "DeepSeek"
         case "moonshot": "Moonshot"
+        case "openrouter": "OpenRouter"
         default: "The provider"
         }
     }
@@ -189,6 +201,7 @@ public enum FirstPartyModelDiscovery {
 
     static func plain(_ error: Error) -> String {
         if let failure = error as? ModelListFailure { return failure.reason }
+        if let failure = error as? ModelCatalogCache.FetchFailure { return failure.reason }
         if case .configurationFailed(let message)? = error as? ProviderRoutingError { return message }
         return error.localizedDescription
     }
@@ -268,15 +281,17 @@ public enum FirstPartyModelDiscovery {
     private static func decodeCache(_ root: [String: JSONValue], route: String) -> DecodedModelCatalog? {
         guard let rows = root["models"]?.arrayValue else { return nil }
         var models: [ProviderModelInfo] = []
-        var extras: [String: [String: JSONValue]] = [:]
+        var descriptors: [FirstPartyModelDescriptor] = []
+        var unrunnable: Set<String> = []
         for row in rows {
             guard let stated = row.objectValue?["provider_stated"]?.objectValue.flatMap(StatedModel.init(json:)) else { return nil }
             let descriptor = resolve(stated, route: route)
             models.append(descriptor.providerModelInfo)
-            extras[descriptor.id] = ["provider_stated": .object(stated.json)]
+            if descriptor.contextLength > 0 { descriptors.append(descriptor) }
+            else { unrunnable.insert(descriptor.id.lowercased()) }
         }
-        let fetchedAt = root["updated_at"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }
+        let fetchedAt = root["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
         return DecodedModelCatalog(models: models, isComplete: root["complete"]?.boolValue, fetchedAt: fetchedAt,
-                                   credentialBinding: root["credential_binding"]?.stringValue, rowExtras: extras)
+                                   credentialBinding: root["credential_binding"]?.stringValue, descriptors: descriptors, unrunnable: unrunnable)
     }
 }

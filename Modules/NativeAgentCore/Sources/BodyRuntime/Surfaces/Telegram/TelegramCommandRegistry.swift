@@ -129,7 +129,9 @@ public enum TelegramCommandRegistry {
         return TelegramParsedSlashCommand(
             definition: definition,
             rawName: rawName,
-            args: Array(parts.dropFirst())
+            args: definition.handler == .persona && parts.count > 1
+                ? [String(trimmed.dropFirst(first.count)).trimmingCharacters(in: .whitespacesAndNewlines)]
+                : Array(parts.dropFirst())
         )
     }
 

@@ -113,13 +113,6 @@ public struct DeskState: Sendable, Equatable {
         return slots.values.reduce(0) { $0 + $1.count }
     }
 
-    public func pursuitWorkSessions(on day: String, handle: String) -> Int? {
-        guard let item = items.first(where: { $0.handle == handle }) else { return nil }
-        return (item.pursuit?.retiredSessionsByDay[day] ?? 0)
-            + item.workAttempts.filter { $0.lane == .pursuit && $0.day == day && $0.disposition != .unstarted
-                && hasWorkSlot(handle: handle, day: day, id: $0.attemptId) }.count
-    }
-
     public func hasWorkSlot(handle: String, day: String, id: String) -> Bool {
         workSlotsByDay[day]?[handle]?.contains(id) == true
     }
@@ -238,7 +231,13 @@ public struct DeskState: Sendable, Equatable {
 
 extension DeskState {
     package static func exactNumber(_ raw: String) -> String {
-        raw.lowercased().hasPrefix("desk.") ? String(raw.dropFirst(5)) : raw
+        let name = PageAddress.id(raw, kind: "desk_item")
+        return name.lowercased().hasPrefix("desk.") ? String(name.dropFirst(5)) : name
+    }
+
+    package func exactItem(_ id: String) -> DeskItem? {
+        let alias = Self.exactNumber(id)
+        return items.first { $0.handle == id || $0.alias == alias }
     }
 
     public static func reference(_ raw: String) -> String {

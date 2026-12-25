@@ -58,6 +58,7 @@ extension NativeCognitionRuntime {
 
     public func rhythmAwakeChanged(awake: Bool, here: Bool?) async {
         guard !isAdmissionClosed else { return }
+        if awake { await sourceTimesChanged() }
         let at = now()
         do {
             try refreshRhythmInterval(at: at)
@@ -176,59 +177,44 @@ extension NativeCognitionRuntime {
         await rescheduleResidualRepairDeadline()
     }
 
-    public func restReading(at: Date) async throws -> JSONValue {
-        let completion = try await EngineSleep.lastCompletedNight(dataRoot: dataRoot)
-        return try restReading(at: at, completion: completion)
+    func isMyNight(_ at: Date) throws -> Bool {
+        guard let clock = try loadRhythm(.checked).nightCenterHour.flatMap({ OrganismDiurnalClock(troughHour: $0) }) else { return false }
+        return OrganismCircadian.read(at: at, clock: clock).nightliness >= 0.75
     }
 
-    private func restReading(at: Date, completion: Result<Date?, EngineSleep.NightCursorFailure>) throws -> JSONValue {
+    public func restReading(at: Date) async throws -> JSONValue {
+        try restReading(at: at, lastNight: await EngineSleep.lastCompletedNight(dataRoot: dataRoot))
+    }
+
+    private func restReading(at: Date, lastNight: Date?) throws -> JSONValue {
         let presence = PersonPresence.read(dataRoot: dataRoot, now: at).transition
         let value = try loadRhythm(.checked)
         let hour = Calendar.current.component(.hour, from: at)
         guard let bin = value.bins.dropFirst(hour).first else { throw CocoaError(.coderReadCorrupt) }
-        var fields: [String: JSONValue] = [
+        return .object([
             "awayMinutes": presence.flatMap { !$0.here ? .double(max(0, at.timeIntervalSince($0.since)) / 60) : nil } ?? .null,
-            "activeShare": bin.observed > 0 ? .double(bin.active / bin.observed) : .null
-        ]
-        switch completion {
-        case .success(let last): fields["hoursSinceNight"] = last.map { .double(max(0, at.timeIntervalSince($0)) / 3600) } ?? .null
-        case .failure(let error): fields["nightUnavailable"] = .string(error.localizedDescription)
-        }
-        return .object(fields)
+            "activeShare": bin.observed > 0 ? .double(bin.active / bin.observed) : .null,
+            "hoursSinceNight": lastNight.map { .double(max(0, at.timeIntervalSince($0)) / 3600) } ?? .null,
+        ])
     }
 
     public func nextNight() async throws -> JSONValue {
         let at = now()
         let rest = try await restReading(at: at)
-        if let failure = rest.objectValue?["nightUnavailable"] {
-            return .object(["state": .string("unavailable"), "reason": failure, "rest": rest, "at": .null])
-        }
         var fields: [String: JSONValue] = ["state": .string("available"), "rest": rest,
             "at": rhythm.nightDue.map { .double($0.timeIntervalSince1970) } ?? .null]
-        if rhythm.nightDue != nil {
+        if !Self.innerLifeIsOn(defaults: preferenceDefaults) {
+            fields["at"] = .null
+            fields["reason"] = .string("My inner life is off.")
+        } else if rhythm.nightDue != nil {
             fields["reason"] = .string("The next reading of the night; sleep is my judgment.")
-        } else if let presence = PersonPresence.read(dataRoot: dataRoot, now: at).transition {
-            fields["reason"] = .string("Waiting for you to step away.")
-            if presence.here { fields["hereSince"] = .double(presence.since.timeIntervalSince1970) }
         } else {
-            fields["reason"] = .string(await Self.presenceUnknownCause())
+            fields["reason"] = .string("Waiting for you to step away.")
+            if let presence = PersonPresence.read(dataRoot: dataRoot, now: at).transition, presence.here {
+                fields["hereSince"] = .double(presence.since.timeIntervalSince1970)
+            }
         }
         return .object(fields)
-    }
-
-    static func presenceUnknownCause() async -> String {
-        if MacPersonInput.listening {
-            return "I haven't felt your Mac input since NativeAgent started, so I can't tell yet when you're away; no night is due until I can."
-        }
-        switch await SystemPermissionPreflight.statusAsync(.inputMonitoring) {
-        case .granted:
-            return "Input Monitoring is on but counts from the next launch: I can't tell when you're away until NativeAgent restarts once."
-        case .unknown:
-            return "macOS hasn't confirmed Input Monitoring, so I can't tell when you're away. No night is due until I can."
-        default:
-            return "I can't tell when you're away until Input Monitoring is on: System Settings → Privacy & Security → Input Monitoring, "
-                + "or Allow it on Trust's macOS grants. No night is due until then."
-        }
     }
 
     func personTurnAt() throws -> Date? {
@@ -237,7 +223,7 @@ extension NativeCognitionRuntime {
 
     private func senseNight() async {
         rhythm.nightDue = nil
-        guard !isAdmissionClosed, !Task.isCancelled else { return }
+        guard !isAdmissionClosed, !Task.isCancelled, Self.innerLifeIsOn(defaults: preferenceDefaults) else { return }
         let at = now()
         guard let presence = PersonPresence.read(dataRoot: dataRoot, now: at).transition, !presence.here else { return }
         let calendar = Calendar.current
@@ -247,20 +233,18 @@ extension NativeCognitionRuntime {
         }
         let first = presence.since.addingTimeInterval(30 * 60)
         rhythm.nightDue = first > at ? min(first, hour.end) : hour.end
-        let operation = "night.read_completion"
         let completed: Date?
         do {
-            completed = try await EngineSleep.lastCompletedNight(dataRoot: dataRoot).get()
+            completed = try await EngineSleep.lastCompletedNight(dataRoot: dataRoot)
         } catch is CancellationError {
             return
         } catch {
-            await EngineSleep.oweNight(dataRoot, operation: operation, source: "night_record", cause: error.localizedDescription)
+            nativeLog("cognition: the last night could not be read, so none is asked for now: %@", error.localizedDescription)
             return
         }
-        RepairOwed.settle(dataRoot, operation: operation, evidence: .init(source: "attention.night", id: "read"))
-        guard !isAdmissionClosed, !Task.isCancelled else { return }
+        guard !isAdmissionClosed, !Task.isCancelled, Self.innerLifeIsOn(defaults: preferenceDefaults) else { return }
         do {
-            let rest = try restReading(at: at, completion: .success(completed))
+            let rest = try restReading(at: at, lastNight: completed)
             guard at >= first else { return }
             let hours = rest.objectValue?["hoursSinceNight"]?.numberValue(coercingStrings: false, finiteOnly: true)
             if let hours, hours < 48 {
@@ -334,8 +318,6 @@ extension NativeCognitionRuntime {
                 return .init("stopped", "The user's day stopped; remaining rhythm breaks stay pending.")
             }
             if let firstFailure { throw firstFailure }
-            RepairOwed.settle(dataRoot, operation: "mind.rhythm",
-                             evidence: .init(source: PersonRhythm.path(dataRoot).path, id: "\(at.timeIntervalSince1970)"))
             return .init("refreshed",
                 """
                     The user's real awake and activity history was kept; \(felt) care-admitted rhythm breaks felt, \(value.pending.count) considered. \
@@ -347,12 +329,8 @@ extension NativeCognitionRuntime {
         } catch { reportRhythmFailure(error); return .init("unavailable", error.localizedDescription) }
     }
 
-    private func reportRhythmFailure(_ error: Error) {
+    func reportRhythmFailure(_ error: Error) {
         ModuleLog(category: "Cognition")("The user's day could not be kept: %@", error.localizedDescription)
-        RepairOwed.owe(dataRoot, id: "rhythm", kind: .run, operation: "mind.rhythm", owner: "The person's day",
-                      words: error.localizedDescription,
-                      nextCall: ToolFailureError.call("app", ["action": .string("mind.rhythm")]),
-                      tap: "Run mind.rhythm to rebuild the user's day from verified activity.")
     }
 
     func settleRhythmForSleep() {

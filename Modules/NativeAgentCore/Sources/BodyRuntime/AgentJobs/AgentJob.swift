@@ -2,7 +2,7 @@ import Foundation
 import DeskCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AgentJob.swift` | Saved commission, Codex pickup evidence, shared progress and the identity of each request or ending. |
+// Blueprint: | `AgentJob.swift` | Saved commission, the one attempt it stands on, the ending it follows, Codex pickup evidence, shared progress and the identity of each request or ending. |
 
 public struct AgentJob: Codable, Sendable, Equatable {
     public enum State: String, Codable, Sendable {
@@ -43,7 +43,7 @@ public struct AgentJob: Codable, Sendable, Equatable {
     }
 
     public struct Check: Codable, Sendable, Equatable {
-        public enum Verdict: String, Codable, Sendable { case passed, failed, unavailable, unchanged }
+        public enum Verdict: String, Codable, Sendable { case passed, failed, unavailable, unchanged, unfinished = "did_not_finish", cutOff = "cut_off" }
         public var verdict: Verdict
         public var output: String
         public var fromJobFolder: Bool
@@ -65,11 +65,14 @@ public struct AgentJob: Codable, Sendable, Equatable {
         var whole: String? = nil
         public var value: JSONValue? = nil
         public var valueError: String? = nil
+        var valueInReport: Bool? = nil
+        var partial: Bool? = nil
     }
 
     public struct Helper: Codable, Sendable, Equatable {
         public var id: UUID
         public var name: String
+        var version: Int? = nil
     }
 
     public struct Birth: Codable, Sendable, Equatable {
@@ -82,18 +85,20 @@ public struct AgentJob: Codable, Sendable, Equatable {
         public var session: String?
         public var surface: String
         public var origin: SecurityOriginContext? = nil
+        public var turn: String? = nil
+        var ownWork: Bool? = nil
     }
 
     enum RelayDelivery: String, Codable, Sendable { case delivered, held }
 
     enum Send: Codable, Sendable, Equatable {
-        case codex(thread: String, clientID: String)
-        case claude(session: String, relay: String, messageID: String?, boundary: ClaudeSessions.Sources.TranscriptBoundary?)
+        case codex(thread: String)
+        case claude(session: String, boundary: ClaudeSessions.Sources.TranscriptBoundary?)
 
         var session: String {
             switch self {
-            case .codex(let thread, _): thread
-            case .claude(let session, _, _, _): session
+            case .codex(let thread): thread
+            case .claude(let session, _): session
             }
         }
     }
@@ -125,7 +130,6 @@ public struct AgentJob: Codable, Sendable, Equatable {
     public var check: Check?
     public var detail: String?
     public var commission: Commission
-    public var stoppedByHer: Bool?
     public var restored: Bool?
     public var startedAt: Date
     public var updatedAt: Date
@@ -134,13 +138,30 @@ public struct AgentJob: Codable, Sendable, Equatable {
     var returnOwed: Bool? = nil
     var receivedIn: String? = nil
     var continued: Int? = nil
+    var earlier: [Earlier]? = nil
     var said: String? = nil
     var codexThread: String? = nil
-    var codexTurn: String? = nil
     var send: Send? = nil
     var relayDelivery: RelayDelivery? = nil
     var codexQueue: CodexQueue? = nil
     var codexStopUnconfirmed: Bool? = nil
+    var follows: Follows? = nil
+    var attempt: Attempt? = nil
+    var theirs: [Words]? = nil
+    var left: Left? = nil
+    var checking: Checking? = nil
+    var retaken: Int? = nil
+    var destination: Projects.Destination? = nil
+    var checkout: String? = nil
+
+    struct Follows: Codable, Sendable, Equatable {
+        let job: String
+        let ending: String
+        let session: String?
+        let steering: [String]
+        var attempt: String? = nil
+        var turn: String? = nil
+    }
 
     struct CodexQueue: Codable, Sendable, Equatable {
         enum Review: String, Codable, Sendable { case pending, unconfirmed }
@@ -174,14 +195,14 @@ public struct AgentJob: Codable, Sendable, Equatable {
     }
 
     var pickupOverdue: Bool { codexWait == .queued && codexQueue?.review == .pending }
-    var progressState: String { codexWait?.rawValue ?? state.rawValue }
+    var progressState: String { codexWait?.rawValue ?? (isChecking ? "checking" : state.rawValue) }
     var moving: Bool { state == .working && codexWait == nil }
     var progressNote: String? {
         switch codexWait {
         case .queued: codexQueue.map { (pickupOverdue ? "Still queued at the pickup check. " : "") + $0.advice }
         case .unconfirmed: "Pickup has not been confirmed. Do not resend."
         case .stopUnconfirmed: "Codex shows an interruption without a confirmed stop. Still watching."
-        case nil: note
+        case nil: checking.map { "Checking its work since \(NativeTimestampFormat.fractionalZulu($0.startedAt)): " + $0.what } ?? note
         }
     }
 
@@ -198,30 +219,49 @@ public struct AgentJob: Codable, Sendable, Equatable {
         }
     }
 
+    var holdsFiles: Bool { worktree.map { $0.applied == nil && $0.discarded != true } ?? false }
+
     public static let own = "self"
     public var isOwn: Bool { contact == Self.own }
     public var agent: String { isOwn ? Self.own : "peer:" + contact }
-    var readWith: JSONValue {
-        .object(["action": .string("agent.read"), "args": .object(["agent": .string(agent), "job": .string(id)])])
-    }
+    var readWith: ActionCall { ActionCall(action: "agent.read", args: ["agent": .string(agent), "job": .string(id)]) }
     var currentBrief: String { said ?? brief }
+    var asks: JobPermissionRequest.Asks? {
+        guard state == .needsYou, let request else { return nil }
+        if let asks = request.asks { return asks }
+        if send != nil { return .elsewhere }
+        if request.id.hasPrefix("ask-") || request.title.hasPrefix(name + " asks for access: ") { return .user }
+        return request.title.hasPrefix(name + " asks for more input: ") ? .agent : nil
+    }
+
+    static func returnedEnding(_ news: Happening, of id: String) -> State? {
+        let subject = "job:" + id
+        guard news.kind == .returned, news.subject == subject, news.door == subject, news.once.hasPrefix(subject + ":"),
+              let raw = news.once.dropFirst(subject.count + 1).split(separator: ":", maxSplits: 1).first,
+              let state = State(rawValue: String(raw)), state.isTerminal else { return nil }
+        return state
+    }
+
     var returnOnce: String {
         let key = "job:" + id + ":" + state.rawValue
         if pickupOverdue { return key + ":pickup" }
-        if send != nil, state == .needsYou, let request { return key + ":" + request.id }
-        return key + (continued.map { ":" + String($0) } ?? "")
+        if state == .needsYou, let request { return key + ":" + request.id }
+        return key + (continued.map { ":" + String($0) } ?? "") + (retaken.map { ":again" + String($0) } ?? "")
     }
 
     var provenance: AgentJobProvenance {
-        .init(contact: name, peerID: isOwn ? nil : contact, job: id, brief: brief)
+        .init(contact: name, peerID: isOwn ? nil : contact, job: id, brief: brief, since: startedAt, held: Set(deliverables.compactMap(\.ref)))
     }
+
+    var steering: [String] { Array(Set((peers ?? []) + (elevated ?? []) + (report?.sources ?? []))).sorted() }
 
     var reportSources: [String] {
         guard let report, !report.text.isEmpty else { return [] }
-        if !isOwn { return [agent] }
-        return Array(Set((peers ?? []) + (elevated ?? []) + (report.sources ?? []))).sorted()
+        return isOwn ? steering : [agent]
     }
     public var kind: String { place?.kind.rawValue ?? "none" }
+
+    static func shortName(_ id: String) -> String { String(id.prefix(12)) }
 
     public static func isID(_ text: String) -> Bool {
         text.hasPrefix("job-") && UUID(uuidString: String(text.dropFirst(4))) != nil

@@ -8,7 +8,7 @@ import CoreGraphics
 import AppKit
 import Carbon
 
-// Blueprint: | `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: where the hand last was; input-owned pointer holds restore the user's cursor; a hover keeps the cursor at its point through its dwell |
+// Blueprint: | `MacPointer.swift` | `MacMouseEvent`, `MacScrollEvent`, `AgentPointerHold`: every pointer event carries its own point; where the hand last was; input-owned pointer holds restore the user's cursor; a hover keeps the cursor at its point through its dwell |
 
 public enum MacMouseButton: String, Sendable, Equatable {
     case left
@@ -47,12 +47,16 @@ public enum MacScrollUnit: String, Sendable, Equatable {
 
 public struct MacScrollEvent: Sendable, Equatable {
     public static let maxLines = 1_000_000
+    public let x: Double
+    public let y: Double
     public let deltaX: Int32
     public let deltaY: Int32
     public let unit: MacScrollUnit
     public let modifiers: MacKeyModifiers
 
-    public init(deltaX: Int32, deltaY: Int32, unit: MacScrollUnit, modifiers: MacKeyModifiers = []) {
+    public init(x: Double, y: Double, deltaX: Int32, deltaY: Int32, unit: MacScrollUnit, modifiers: MacKeyModifiers = []) {
+        self.x = x
+        self.y = y
         self.deltaX = deltaX
         self.deltaY = deltaY
         self.unit = unit
@@ -65,45 +69,40 @@ enum AgentPointerHold {
     private struct State {
         var held = false
         var personPoint = CGPoint.zero
-        var agentPoint: CGPoint?
-        var shownPoint: CGPoint?
-        var agentSession: String?
+        var point: CGPoint?
+        var session: String?
         var buttonsDown: Set<MacMouseButton> = []
         var dwelling = false
     }
     private static let state = Mutex(State())
 
-    static var lastAgentPoint: CGPoint? { state.withLock { $0.agentPoint } }
-
     static func reachStart(session: String?) -> CGPoint? {
-        let known = state.withLock { state -> CGPoint? in
-            if let point = state.shownPoint ?? state.agentPoint, state.agentSession == session { return point }
-            return state.held ? state.personPoint : nil
-        }
-        return known ?? CGEvent(source: nil)?.location
-    }
-
-    static func passed(over point: CGPoint, session: String?) {
-        state.withLock { $0.shownPoint = point; $0.agentSession = session }
-        PersonOnlyWindows.noteAgentPointer(at: point, pressed: false)
-    }
-
-    @discardableResult
-    static func begin(warpTo point: CGPoint?) -> CGPoint? {
         state.withLock {
-            if $0.held { return $0.agentPoint }
-            guard let current = CGEvent(source: nil)?.location else { return nil }
-            $0.held = true
-            $0.personPoint = current
-            CGAssociateMouseAndMouseCursorPosition(0)
+            if let point = $0.point, $0.session == session { return point }
+            return $0.held ? $0.personPoint : CGEvent(source: nil)?.location
+        }
+    }
+
+    static func passed(over point: CGPoint, session: String?, pressed: Bool = false) {
+        state.withLock { $0.point = point; $0.session = session }
+        PersonOnlyWindows.noteAgentPointer(at: point, pressed: pressed)
+    }
+
+    static func begin(warpTo point: CGPoint?) {
+        state.withLock {
+            if !$0.held {
+                guard let current = CGEvent(source: nil)?.location else { return }
+                $0.held = true
+                $0.personPoint = current
+                CGAssociateMouseAndMouseCursorPosition(0)
+            }
             if let point { CGWarpMouseCursorPosition(point) }
-            return point ?? current
         }
     }
 
     static func posted(phase: MacMousePhase?, button: MacMouseButton? = nil, at point: CGPoint, emitted: Bool, session: String? = nil) {
         state.withLock {
-            if emitted { $0.agentPoint = point; $0.shownPoint = point; $0.agentSession = session }
+            if emitted { $0.point = point; $0.session = session }
             if emitted, let button, phase == .down { $0.buttonsDown.insert(button) }
             if let button, phase == .up { $0.buttonsDown.remove(button) }
             guard $0.held, $0.buttonsDown.isEmpty, !$0.dwelling else { return }

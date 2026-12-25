@@ -6,19 +6,20 @@ import SenseCore
 
 extension ConversationPanes {
     func answering(_ sessions: Set<String>) async {
-        let changed = held.values.filter { busy.contains($0.session) != sessions.contains($0.session) }.map(\.key)
+        let changed = held.values.filter { busy.contains($0.session) != sessions.contains($0.session) }.map(\.showing)
         busy = sessions
-        for key in changed { await publish(key) }
+        for showing in changed { await publish(showing) }
     }
 
     func shown(_ pane: Pane) throws -> PartFace {
         let drawn = try Self.drawn(pane)
+        guard pane.showing.state.live else { return Self.still(drawn) }
         return busy.contains(pane.session) ? drawn.holdingAsks(PartFace.Ask.answering) : drawn
     }
 
-    func asking(_ page: String) -> (pane: String, controls: [String: JSONValue])? {
+    func asking(_ page: String) -> (pane: String, title: String, controls: [String: JSONValue])? {
         guard let pane = held[page] else { return nil }
-        return (pane.id, Self.values(try? Self.drawn(pane)))
+        return (pane.id, pane.title, Self.values(try? Self.drawn(pane)))
     }
 
     static func values(_ face: PartFace?) -> [String: JSONValue] {
@@ -42,6 +43,43 @@ extension ConversationPanes {
         if let text = control.text { return .string(text) }
         if let number = control.number { return .double(number.value) }
         return control.date.map(JSONValue.string) ?? .null
+    }
+
+    func containsMark(_ name: String, page: String, showing: String) async -> Bool? {
+        guard let pane = PageFaceKey.paneParts(page) else { return nil }
+        let face: PartFace?
+        if let current = held[page], current.showing.id == showing {
+            face = current.published
+        } else {
+            let view = ShownView(pane: pane.id, showing: showing, title: "")
+            face = await drawings(session: pane.session, views: [view])[showing]?.face
+        }
+        guard let face else { return nil }
+        return face.sections.contains { section in
+            section.block?.canvas?.flat.contains { item in
+                item.about == name || item.named?.contains { $0.about == name } == true
+            } == true
+        }
+    }
+
+    func title(of page: String) -> String? { held[page]?.title }
+
+    static func pointing(_ pane: Pane) -> String? {
+        pane.showing.state.live ? pane.pointed.map { pointing(at: $0, id: pane.id, title: pane.title) } : nil
+    }
+
+    static func pointing(at name: String?, id: String, title: String?, last: String? = nil) -> String {
+        NativeAgentEngine.naming("The user is pointing at \(name == nil ? "a pane" : "one thing in a pane")\(title == nil ? ", closed since" : ""):",
+                                 [("name", name), ("pane", title ?? last), ("pane id", id)])
+    }
+
+    static func aboutWords(_ face: PartFace) -> String? {
+        let abouts = face.abouts
+        guard !abouts.isEmpty else { return nil }
+        let alone = abouts.filter { $0.value == 1 }.keys.sorted()
+        return "The user can point at " + abouts.keys.sorted().map { "\u{201C}" + $0 + "\u{201D}" }.joined(separator: ", ")
+            + (alone.isEmpty ? "." : "; nothing else shares " + alone.map { "\u{201C}" + $0 + "\u{201D}" }.joined(separator: ", ")
+                + ", so pointing there brings out only that one thing.")
     }
 
     static func askWords(_ face: PartFace) -> String? {

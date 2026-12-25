@@ -8,17 +8,16 @@ struct ViewModeSwitch: View {
     @FacePreference(SimpleViewMode.key) private var raw = ""
 
     var body: some View {
-        FacePreferences(keys: [SimpleViewMode.key]) { preferenceContent }
-    }
-
-    private var preferenceContent: some View {
-        ShellTabs(
-            tabs: SimpleViewMode.choices.map { ShellTab(key: $0, title: SimpleViewMode.title($0)) },
-            selection: Binding(get: { SimpleViewMode.faceSelection(raw) }, set: { raw = $0 }),
-            label: "View"
-        )
-        .fixedSize()
-        .ownControl(.view)
+        HStack(spacing: NativeAgentSpacing.md) {
+            FacePreferenceIssue(key: SimpleViewMode.key)
+            ShellTabs(
+                tabs: SimpleViewMode.choices.map { ShellTab(key: $0, title: SimpleViewMode.title($0)) },
+                selection: Binding(get: { SimpleViewMode.faceSelection(raw) }, set: { raw = $0 }),
+                label: "View"
+            )
+            .fixedSize()
+            .ownControl(.view)
+        }
     }
 }
 

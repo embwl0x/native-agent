@@ -4,14 +4,13 @@ import NativeAgentShared
 import GRDB
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MemoryStorage+EmbeddingEpoch.swift` | `MemoryStorage`: atomic corpus activation and per-item failures |
+// Blueprint: | `MemoryStorage+EmbeddingEpoch.swift` | `MemoryStorage`: atomic corpus activation and the action index |
 
 extension MemoryStorage {
     struct ActionEmbeddingIndex: Sendable {
         let epoch: MemoryEmbeddingEpoch
         let revision: UUID
         let vectors: [String: [Float]]
-        let failures: [String: String]
     }
 
     func actionEmbeddingIndex(epoch: MemoryEmbeddingEpoch) async throws -> ActionEmbeddingIndex {
@@ -26,19 +25,15 @@ extension MemoryStorage {
             if let actionIndex, actionIndex.epoch == epoch, actionIndex.revision == revision { return actionIndex }
             return try await dbPool.read { db in
                 var vectors: [String: [Float]] = [:]
+                var damaged = 0
                 let vectorRows = try Row.fetchCursor(db, sql: "SELECT text_hash, vector FROM action_embeddings WHERE epoch = ?",
                                                      arguments: [epoch.rawValue])
-                while let row = try vectorRows.next()?.copy() {
-                    guard let vector = try Self.decodeEmbedding(row.decode(forColumn: "vector")), vector.contains(where: { $0 != 0 }) else { continue }
+                while let row = try vectorRows.next() {
+                    guard let vector = try VectorMath.saved(row.decode(forColumn: "vector")) else { damaged += 1; continue }
                     vectors[try row.decode(forColumn: "text_hash")] = vector
                 }
-                var failures: [String: String] = [:]
-                let failureRows = try Row.fetchCursor(db, sql: "SELECT text_hash, reason FROM action_embedding_failures WHERE epoch = ?",
-                                                      arguments: [epoch.rawValue])
-                while let row = try failureRows.next()?.copy() {
-                    failures[try row.decode(forColumn: "text_hash")] = try row.decode(forColumn: "reason")
-                }
-                return ActionEmbeddingIndex(epoch: epoch, revision: revision, vectors: vectors, failures: failures)
+                VectorMath.sayDamaged(damaged, in: "the action index")
+                return ActionEmbeddingIndex(epoch: epoch, revision: revision, vectors: vectors)
             }
         } publish: { actionIndex = $0 }
     }
@@ -48,31 +43,19 @@ extension MemoryStorage {
         db.afterNextTransaction { _ in Self.actionIndexCommits.withLock { $0[path] = UUID() } }
     }
 
-    public func writeActionEmbeddings(_ items: [String: MemoryEmbeddingItem], epoch: MemoryEmbeddingEpoch,
+    public func writeActionEmbeddings(_ vectors: [String: [Float]], epoch: MemoryEmbeddingEpoch,
                                       retaining hashes: Set<String>? = nil) async throws {
         let changed = try await dbPool.write { db in
             let before = db.totalChangesCount
-            for (hash, item) in items {
-                switch item {
-                case .vector(let vector):
-                    try VectorMath.requireUsable(vector)
-                    try db.execute(sql: "INSERT OR REPLACE INTO action_embeddings (epoch, text_hash, vector) VALUES (?, ?, ?)",
-                                   arguments: [epoch.rawValue, hash, Self.encodeEmbedding(vector)])
-                    try db.execute(sql: "DELETE FROM action_embedding_failures WHERE epoch = ? AND text_hash = ?", arguments: [epoch.rawValue, hash])
-                case .unembeddable(let reason):
-                    try db.execute(sql: "DELETE FROM action_embeddings WHERE epoch = ? AND text_hash = ?", arguments: [epoch.rawValue, hash])
-                    try db.execute(sql: "INSERT OR REPLACE INTO action_embedding_failures (epoch, text_hash, reason, recorded_at) VALUES (?, ?, ?, ?)",
-                                   arguments: [epoch.rawValue, hash, reason, NativeTimestampFormat.fractionalZulu(Date())])
-                }
+            for (hash, vector) in vectors {
+                try VectorMath.requireUsable(vector)
+                try db.execute(sql: "INSERT OR REPLACE INTO action_embeddings (epoch, text_hash, vector) VALUES (?, ?, ?)",
+                               arguments: [epoch.rawValue, hash, Self.encodeEmbedding(vector)])
             }
             if let hashes {
                 let retained = String(decoding: try JSONEncoder().encode(hashes), as: UTF8.self)
                 try db.execute(sql: """
                     DELETE FROM action_embeddings
-                    WHERE epoch <> ? OR text_hash NOT IN (SELECT value FROM json_each(?))
-                    """, arguments: [epoch.rawValue, retained])
-                try db.execute(sql: """
-                    DELETE FROM action_embedding_failures
                     WHERE epoch <> ? OR text_hash NOT IN (SELECT value FROM json_each(?))
                     """, arguments: [epoch.rawValue, retained])
             }
@@ -99,7 +82,7 @@ extension MemoryStorage {
         activationProbe: [Float]?
     ) async throws -> MemoryEmbeddingEpochActivationReport {
         let activatedAt = NativeTimestampFormat.fractionalZulu(Date())
-        let outcome = try await dbPool.write { db -> Result<MemoryEmbeddingEpochActivationReport, MemoryStorageError> in
+        let report = try await dbPool.write { db -> MemoryEmbeddingEpochActivationReport in
             let prior = try Self.embeddingEpochState(in: db)
             let live = try Self.embeddingCorpus(in: db)
             let liveByKey = Dictionary(uniqueKeysWithValues: live.map { (Self.corpusKey($0.kind, $0.id), $0) })
@@ -115,12 +98,8 @@ extension MemoryStorage {
                 guard let current = liveByKey[key], current.contentHash == item.row.contentHash else {
                     throw MemoryStorageError.embeddingActivationInvalid(.corpusDrift, "canonical content drifted for \(key)")
                 }
-                if case .vector(let vector) = item.result {
-                    do { try VectorMath.requireUsable(vector, dimensions: dimensions) }
-                    catch {
-                        throw MemoryStorageError.embeddingActivationInvalid(.unusableCandidate, "\(key): \(error.localizedDescription)")
-                    }
-                }
+                do { try VectorMath.requireUsable(item.vector, dimensions: dimensions) }
+                catch { throw MemoryStorageError.embeddingActivationInvalid(.unusableCandidate, "\(key): \(error.localizedDescription)") }
                 stagedByKey[key] = item
             }
             guard stagedByKey.count == liveByKey.count else {
@@ -137,55 +116,28 @@ extension MemoryStorage {
                 }
                 do { try VectorMath.requireUsable(activationProbe, dimensions: dimensions) }
                 catch { throw MemoryStorageError.embeddingActivationInvalid(.unusableCandidate, "activation probe: \(error.localizedDescription)") }
-            } else if !staged.contains(where: { if case .vector = $0.result { return true }; return false }) {
-                let reason = """
-                    The memory search model produced no usable vectors for \(live.count) canonical rows. Inspect Doctor's coreml_embedder finding and repair \
-                    the model before rebuilding; no epoch was activated.
-                    """
-                try db.execute(sql: """
-                    UPDATE memory_embedding_state SET refused_epoch = ?, refusal_reason = ?, refused_at = ? WHERE id = 1
-                    """, arguments: [epoch.rawValue, reason, activatedAt])
-                return .failure(.embeddingActivationInvalid(.unusableCandidate, reason))
             }
 
             for item in staged {
-                let vector: [Float]?
-                switch item.result {
-                case .vector(let value):
-                    vector = value
-                    try Self.clearEmbeddingFailure(in: db, kind: item.row.kind, id: item.row.id)
-                case .unembeddable(let reason):
-                    vector = nil
-                    try Self.writeEmbeddingFailure(in: db, row: item.row, epoch: epoch, reason: reason)
-                }
                 try Self.updateEmbedding(
                     in: db,
                     kind: item.row.kind,
                     id: item.row.id,
-                    embedding: Self.encodeEmbedding(vector),
+                    embedding: Self.encodeEmbedding(item.vector),
                     epoch: epoch.rawValue
                 )
             }
             try db.execute(sql: """
-                UPDATE memory_embedding_state
-                SET active_epoch = ?, previous_epoch = ?, activated_at = ?, dimensions = ?,
-                    refused_epoch = NULL, refusal_reason = NULL, refused_at = NULL
-                WHERE id = 1
+                UPDATE memory_embedding_state SET active_epoch = ?, previous_epoch = ?, activated_at = ?, dimensions = ? WHERE id = 1
             """, arguments: [epoch.rawValue, prior.activeEpoch, activatedAt, dimensions])
 
             func count(_ kind: MemoryEmbeddingCorpusKind) -> Int {
                 staged.lazy.filter { $0.row.kind == kind }.count
             }
             self.fenceActionIndexCommit(in: db)
-            return .success(MemoryEmbeddingEpochActivationReport(
-                epoch: epoch.rawValue,
-                memories: count(.memory),
-                proposals: count(.proposal),
-                tombstones: count(.tombstone),
-                unembeddable: staged.filter { if case .unembeddable = $0.result { return true }; return false }.count
-            ))
+            return MemoryEmbeddingEpochActivationReport(
+                epoch: epoch.rawValue, memories: count(.memory), proposals: count(.proposal), tombstones: count(.tombstone))
         }
-        let report = try outcome.get()
         actionIndexRead.write { actionIndex = nil }
         invalidateRecallCache()
         await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
@@ -209,7 +161,7 @@ extension MemoryStorage {
         result += try Row.fetchAll(db, sql: "SELECT id, content FROM proposals ORDER BY id").map {
             try MemoryEmbeddingCorpusRow(kind: .proposal, id: $0.decode(forColumn: "id"), content: $0.decode(forColumn: "content"))
         }
-        result += try Row.fetchAll(db, sql: "SELECT content_hash, content FROM tombstones ORDER BY content_hash").map {
+        result += try Row.fetchAll(db, sql: "SELECT content_hash, content FROM tombstones WHERE content <> '' ORDER BY content_hash").map {
             try MemoryEmbeddingCorpusRow(kind: .tombstone, id: $0.decode(forColumn: "content_hash"), content: $0.decode(forColumn: "content"))
         }
         return result
@@ -219,56 +171,11 @@ extension MemoryStorage {
         guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memory_embedding_state WHERE id = 1") else {
             throw MemoryStorageError.databaseUnavailable("Memory embedding state is missing")
         }
-        let refusedEpoch: String? = try row.decode(forColumn: "refused_epoch")
-        let refusalReason: String? = try row.decode(forColumn: "refusal_reason")
-        let refusedAt: String? = try row.decode(forColumn: "refused_at")
-        let activationFailure: MemoryEmbeddingActivationFailure?
-        if let refusedEpoch, let refusalReason, let refusedAt {
-            activationFailure = MemoryEmbeddingActivationFailure(epoch: refusedEpoch, reason: refusalReason, recordedAt: refusedAt)
-        } else {
-            guard refusedEpoch == nil, refusalReason == nil, refusedAt == nil else {
-                throw MemoryStorageError.databaseUnavailable("Memory embedding activation refusal is incomplete")
-            }
-            activationFailure = nil
-        }
-        return MemoryEmbeddingEpochState(
-            activeEpoch: row["active_epoch"],
-            dimensions: row["dimensions"],
-            activationFailure: activationFailure
-        )
+        return MemoryEmbeddingEpochState(activeEpoch: row["active_epoch"], dimensions: row["dimensions"])
     }
 
     private static func corpusKey(_ kind: MemoryEmbeddingCorpusKind, _ id: String) -> String {
         "\(kind.rawValue):\(id)"
-    }
-
-    func recordUnembeddable(_ row: MemoryEmbeddingCorpusRow, epoch: MemoryEmbeddingEpoch, reason: String) async throws -> Bool {
-        try await dbPool.write { db in
-            let state = try Self.embeddingEpochState(in: db)
-            guard state.activeEpoch == epoch.rawValue else {
-                throw MemoryStorageError.embeddingEpochMismatch(expected: epoch.rawValue, actual: state.activeEpoch)
-            }
-            let table = row.kind == .tombstone ? "tombstones" : (row.kind == .proposal ? "proposals" : "memories")
-            let key = row.kind == .tombstone ? "content_hash" : "id"
-            let activeOnly = row.kind == .memory ? " AND status = 'active'" : ""
-            guard let content = try String.fetchOne(db, sql: "SELECT content FROM \(table) WHERE \(key) = ? AND embedding IS NULL\(activeOnly)", arguments: [row
-                .id]),
-                  Data(content.utf8) == Data(row.content.utf8) else { return false }
-            try Self.writeEmbeddingFailure(in: db, row: row, epoch: epoch, reason: reason)
-            return true
-        }
-    }
-
-    private static func writeEmbeddingFailure(in db: Database, row: MemoryEmbeddingCorpusRow,
-                                              epoch: MemoryEmbeddingEpoch, reason: String) throws {
-        try db.execute(sql: """
-            INSERT OR REPLACE INTO memory_embedding_failures (kind, row_id, content, epoch, reason, recorded_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """, arguments: [row.kind.rawValue, row.id, Data(row.content.utf8), epoch.rawValue, reason, NativeTimestampFormat.fractionalZulu(Date())])
-    }
-
-    static func clearEmbeddingFailure(in db: Database, kind: MemoryEmbeddingCorpusKind, id: String) throws {
-        try db.execute(sql: "DELETE FROM memory_embedding_failures WHERE kind = ? AND row_id = ?", arguments: [kind.rawValue, id])
     }
 
     private static func updateEmbedding(

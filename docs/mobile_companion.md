@@ -1,107 +1,504 @@
 # NativeAgent mobile companion
 
-Use the iPhone or iPad as a surface of the Mac agent. This guide explains what
-the companion can read or request, how it speaks to the body, and how phone
-input and senses reach it. [Pair with the Mac](ios-device-pairing.md)
+The iPhone and iPad app is a surface of the Mac agent. This page says what it shows and asks for,
+how its words reach the Mac, and how phone input and senses reach the agent. How to pair is [its own
+page](ios-device-pairing.md).
 
 ## What the mobile app exposes
 
-`ContentView` presents Chat, Table, the agent's named tab, and Control.
-`ChatStore` owns the phone's selected conversation, draft, send queue, and
-reply presentation. Cached Mac readings can remain visible when the Mac is
-away. New replies and actions need NativeAgent open on the awake Mac.
+`ChatStore` owns the phone's selected conversation, its drafts and what the user wrote that the Mac
+has not taken yet. `ConversationShelf` holds every conversation, so each opens at once, whole, with
+no signal. New answers and actions need NativeAgent open on the awake Mac.
 
-A transcript refresh settles a pending send when the Mac has saved a terminal
-reply for that exact run. Only the run's own evidence closes a send: that reply,
-or the Mac's signed receipt naming the turn that read it. Row order proves
-nothing; another run's answer leaves the wait open. A saved reply reads as live
-delivery sends it: a turn that ended waiting on the user, interrupted or
-stopped is incomplete, a failed one failed. **Steer** offers a queued message
-to the Mac's open turn: words through the steering action, a message carrying
-a photo or file as its own signed chat message, which the Mac's turn admission
-reads into the open turn the same way. The phone saves the sequence with partial reply text
-so a delayed older update cannot replace it after relaunch. Older saved text
-without a sequence can still receive a streaming update that preserves those words.
-[Navigation](WHERE_THINGS_ARE.md#iphone-and-ipad) · [Control](SETTINGS.md#iphone--control)
+The phone is one screen, the conversation, and one drawer. The drawer and its key are on the
+leading side. Swipe right to open it, or left when the device language reads right to left.
+The drawer holds the table and recent things, the conversations, and the agent with
+Settings, with one search under the thumb over all of them that works with no signal. Anything
+opened fills the screen from where it stands, and pulling it down puts it back (`PhoneRoom`,
+`PhoneThing`). What is open is one stack that a change of size keeps. On an iPad the drawer stays
+open, the opened thing stands beside the conversation, and the Mac's shortcuts apply
+(`PhoneCommands`); where three do not fit, the drawer steps aside for the opened thing.
 
-`MobileFacePage` draws Mac-published pages using the shared `FaceView`.
-Open Table for work, Today, and Helpers. Open the named tab for the agent's
-Home, Memories, Personality, and capabilities. `FaceRowView` offers row
-actions by swipe or long press where enabled. `MobileFacePage` opens the
-row's linked page. Destructive row acts ask for confirmation.
+The drawer searches visible message text, cards, saved views and attachment names with `FindWords`,
+ignoring case and character width while keeping the spelling on screen.
+The transcript, search index and opened match use the same rows and drawings. The phone indexes
+records as it reads them, including messages saved before the first search. It reads cards that
+depend on Inbox afresh on each search. A record that fails to project stays unindexed and the
+results say the search is incomplete. Replacing a record clears its index. Older matches continue
+by date and record name. A message or file opens over the chat from the sealed record that matched,
+leaving the reading place alone. Chat, search and **Recent things** use the same file slot, size
+and hash from the sealed message. While the drawer is open, **Recent things** follows changes
+to the conversations it shows and keeps the later of the message and opening times.
+When a local copy fails that check, the phone drops its entry and continues through the digest
+cache and iCloud. The phone marks a file when only its reference is available.
 
-`ContentView` supplies the Advanced entry to root Control, where
-`SettingsViewFull` shows **Trust**, **Providers**, and **Connectors**
-alongside device settings. `AdvancedView` follows the Mac's published phone
-layout. Its **Power user** section, when present, opens **Mac Tools** and
-**Diagnostics**. A failed layout refresh reports its cause alongside the
-last accepted layout. Before the first usable layout, keep NativeAgent open
-on the paired Mac and refresh from **Layout unavailable**.
+The conversation is a header, a transcript and a box (`ChatView`), and each reads only its own. The
+box owns its words, files and queue and is handed to its host once (`HostedEnvironment`), so a page
+that lands, a beat of an answer or news of another conversation never draws it again. A page is
+observed by its own name, and so is a conversation. Each quoted passage in a reply has the
+same character count and one-tap copy as on the Mac.
 
-`MacToolsView` uses `PhoneMacControlAction` for Mac notifications, Spotlight,
-and output-volume targets. The Mac's Trust and integration policy govern
-these requests. The final Trust read checks Pause, remote access, and the
-action's category, including System Control for volume. `MacVolumeRequest`
-supplies the absolute volume bounds for the phone form, signed request, Mac
-action, and system write. Mac Tools labels incomplete Spotlight searches as
-partial, including when the Mac captured zero complete paths.
+**Opening is resuming.** The first frame draws the conversation `ConversationShelf` already holds.
+The foreground receiver brings iCloud changes to that shelf. Chat follows the Mac's choice of
+conversation once the current reply, draft, queued send, open voice line or jump is out of the way.
+An explicit choice on the phone stays put.
+The phone joins the Mac's evidence and its own by saved answer ID in conversation order.
+From the saved bookmark or the first recorded answer, each finished reply advances the place.
+The first unread answer gets a quiet line and is where the reader returns. A jump, a reader
+partway through a reply and VoiceOver's entry keep their place. Today's activity still appears
+between messages. Times describe the interval and place that activity. The lines live only on screen.
 
-## Voice notes
+A bookmark, link or tap on a held passage opens the page around its saved message by ID.
+The live end stays with Talk and outgoing messages. Scrolling at either edge reads the next page
+with a page of overlap to hold the visible line. A failed lookup leaves the page in place.
+If its anchor disappears, a surviving neighbor holds the page. Only overlapping pages join. **Latest** releases
+the older page. Only consecutive records on the reading page can advance the bookmark, even when
+a newer reply has been seen. A missing row, a break in the optional predecessor links
+(`ZoneMessage.follows`) or live work stops the stretch. A whole line or attachment can retire an
+alert. Reaching the final block on an engaged screen adds the conversation and completion to the
+phone's drawn receipt. The phone saves the receipt and any advance together, once per change.
+Phones 107 and 108 keep sending sightings without completion.
 
-Tap the composer mic for dictation. Hold it for 0.3 seconds for a voice
-note and release to send. Slide left past 70 points to cancel, or up past
-65 points to lock and keep recording hands-free. Tap **Send** when
-finished. VoiceOver offers record, lock, and cancel actions.
-`ComposerVoiceMicrophone` handles the gesture. `VoiceInputController` owns
-capture and final recognition. It uses `MobileSpeechAnalyzer` on supported
-devices and languages, with microphone and Speech permission. The composer
-submits recognized text. On Stop, the phone shows **Waiting for final
-recognition · Cancel to discard** until the final words arrive. `ChatView`
-sends a held note separately from existing draft text and attachments. If the send
-cannot be queued, its words stay in the draft for **Send** after reconnecting.
-Changing conversation or leaving the app cancels ordinary capture.
+**Send stays put.** The arrow dims as soon as the phone takes the message. A second tap there
+does nothing until another draft is ready. Stop appears in its own space between Voice and Send
+while there is something to stop. All three keys keep their places. The empty field shares the
+row where it fits. On narrow screens, at accessibility text sizes or while the user writes,
+the field takes the full row above the keys. At accessibility sizes the field grows with the
+room left above the keyboard. When the card and composer need more space, they scroll together.
 
-## Talk mode
+**What waits** sits above the composer (`WaitingCard`): the Inbox's own rows one at a time with
+their answers the full width, one line while the user types, and nothing when nothing waits.
+For a Mac-only primary answer, the card names the button on the Mac beside the phone's own choices. A row
+answered anywhere leaves by itself; the same row answered twice here is one answer. What the agent
+asks of this phone, a place or a photo, stands there the same way. The card in the conversation
+shows what was asked and what became of it. At accessibility sizes the question and answers wrap
+and the buttons stack. Opening the question from its line or pressing **Next** brings VoiceOver
+to the question.
 
-Tap the phone button beside the composer mic, or use **Talk** in
-[Shortcuts](siri-notification-actions.md#iphone-and-ipad). `TalkModeController`
-holds on-device listening, captions, and spoken replies for the selected
-conversation. A final recognized utterance enters the ordinary Chat queue.
-`TalkModeController` queues complete sentences as reply text streams and
-speaks the remainder at the terminal reply. Final spacing corrections
-preserve queued speech. A change to words already queued stops it and shows
-the reason. Talk uses the name and language resolved by the Mac's
-`VoicePreference`. If that voice is
-missing on the phone, download it in **Settings → Accessibility → Read &
-Speak → Voices**. If the Mac preference is missing or names an unavailable
-voice, open NativeAgent on the Mac, select an installed voice if needed,
-and sync again. Quiet mode suppresses sound and keeps captions and
-listening available.
-`TalkModeController` presents the call's Live Activity when enabled.
-`PhoneTurnActivity` owns the separate work indicator.
+**What the agent made is the thing itself.** A picture, page, sheet, document, chart, board or the
+table is one object at two sizes. `MadeFetch` brings a file on a message from the conversation in
+iCloud, Mac asleep or not, and asks the Mac for one version of a Make piece (`MadeFileRequest`, at
+most 24 MB, a smaller copy named so when it is larger). Each part must match the request and its
+byte range. A retry reuses parts only for the same pairing, version, revision and file size.
+`MadeShelf` keeps the last 200 MB opened for this pairing out of backups, so recent files open
+even with no signal. One thing has one bringing, which goes
+on when its screen is closed. A newer file is laid beside the one it follows, so a file being shown
+or shared stays. Pictures and movies open on their own stages. Pages and boards draw as themselves.
+Plain text (`.txt`) and Markdown open in the document reader with Find and Copy. Other files open
+in Quick Look. The share sheet carries that file. In the chat a picture stands at its own size from the first frame
+(`MobileTranscriptPreparation`). Pictures sent together fit in rows across the conversation (`TranscriptPictureGrid`).
+Tap one to open it on its own.
 
-An active talk session can keep its audio route in the background. **End**
-closes the talk session. Accepted chat work remains in that conversation.
-With **Speak replies** enabled, Chat reads completed replies aloud. Sends saved
-with their Talk origin stay text-only in Chat after **End**, including after
-relaunch or resubmission to a new pairing. Older saved sends lack that origin
-and follow the ordinary Chat speech setting.
-Incoming speech can interrupt playback while the Mac continues its work.
+A press on a movie keeps the time and the copy on screen. A conversation file carries its message,
+attachment and digest. A Make delivery carries the version and revision of the file delivered, including
+a smaller copy. When the Make original marked from Mac chat matches the full conversation file,
+the phone returns through that attachment by digest. The mark stays with that pairing and copy.
+Tap the line on the question to return.
+Sending a saved question as new to another Mac leaves the mark behind and says so.
+
+In a reply or its full-size sheet, tap a bar or its table cell to inspect the printed value.
+**Ask about this** puts that cell above the draft, with its source conversation, message, table,
+row and column. VoiceOver offers the same action. A chart in a saved view gives the reading as
+drawn at that showing. Inspecting a value leaves the keyboard closed. The phone sends the reading
+with the question. The Mac checks the exact cell against the saved or still growing table before
+quoting it. If the Mac cannot read the source, the question goes on with that fact in place of the value.
+
+**Read drawing** opens a saved drawing's groups in order with full labels at the user's text size.
+Choosing a name leaves the draft alone. **Ask about this** attaches the named mark to that
+conversation's draft by message and showing. The Mac checks the mark on that showing at Send.
+
+**The agent is one page** (`AgentPage`): Home, Memories, Personality, Dreams, Capabilities, Helpers,
+Connectors, Trust, Providers, the pages it made, and **How I work** with **Knowledge Graph**, **Turn
+Inspector**, **Mac Tools** and **Diagnostics**. It follows the Mac's published phone layout when one
+has arrived. `SettingsViewFull` holds this phone's own settings and its link to the Mac.
+
+`MobileFacePage` draws the pages the Mac publishes with the shared
+renderer. Opening or refreshing Providers on the phone asks the Mac
+for [current account usage](SETTINGS.md#mac--control--providers). The phone carries
+`openingProviders` with the same dated `pagesAsked` request on each presence update until
+the Mac answers. The Mac checks the accounts and refreshes Providers before publishing the
+requested pages and acknowledging delivery. Older phones show the latest published reading.
+Row actions come by swipe or long press, and a row opens its
+linked page. `PhoneReach` says where a link leads on this phone; a row whose link only the Mac can
+open is drawn as words. Destructive acts ask first. Every act ticks: lightly when it is given,
+firmly when the Mac says it is done, and differently when it is refused.
+
+`PhoneDestinations` holds the one place an alert, a link or the widget opens: a page, a
+conversation or an answer in it, a Desk task, a request, an ask for a photo or a place, or an Inbox item. It is saved,
+waits for unlock, the pairing and the reading that carries the thing, and is used up on arrival or
+with a line that says why it cannot open: already decided, no longer in the Inbox, or from an
+earlier pairing. A conversation that could not load offline opens when the connection returns,
+unless the user went elsewhere. Before calling an item gone, the phone must reach iCloud, read
+the pages and read the relevant snapshot, Inbox for an item or approvals for a request. When the
+alert carries a time, the snapshot must be at least that recent.
+
+`MacToolsView` sends Mac notifications, Spotlight searches and output-volume targets
+(`PhoneMacControlAction`); the Mac's Trust decides each, Pause, remote access and the action's
+category included. Spotlight searches the Mac's home and Applications folders. An incomplete search says it is partial.
+
+[Navigation](WHERE_THINGS_ARE.md#iphone-and-ipad) · [Settings](SETTINGS.md#iphone--settings)
+
+## One conversation, everywhere
+
+The conversation lives in one zone of the user's private iCloud database, `ZoneName.zone(pairing:)`,
+and every device holds all of its words. One law: a thing exists once, under one name, one hand
+holds the pen, and what a device lacks is what changed after its place.
+
+- **A message is one record** from the press to the end. The phone names it and writes it with its
+  files in one save, whole or not at all. Until the Mac takes it the user can change it or take it
+  back; that save goes through only if the record is unchanged, so the phone and the Mac cannot both
+  win. Taking it hands the pen to the Mac, whose saved row keeps the same identity. Taking is not
+  answering: a message that waits its turn stays the user's. What the user typed (`text`) and what
+  they shared from another app (`handed`) are two signed fields: the agent gets the second as it
+  gets anything pointed at outside the conversation, and only the first can take control. Shared
+  text over 16,000 characters goes as a text file, so none of it is cut. While the message waits,
+  the note stands on its own and the shared words open from the thing held with it. **Send now**
+  keeps the shared text and any held reference separate from the note after expiry. The new
+  message uses the phone’s current Chat model, thinking, speed and file access choices.
+- **What the Mac holds.** A message is on the Mac's disk, under its own pairing, before the Mac
+  takes the pen, and goes from there only when its end is saved. At start each one is compared with
+  its record in the zone, and a turn that never began goes back in line.
+- **An answer is one record that grows** while a phone is looking, with the line that says what the
+  agent is doing. It has the name of the row it will be saved as from its first word, whichever
+  device the turn came from, so a file in it opens while it is still being written. The Mac saves it
+  0.7 seconds after the last save. The first word and each commitment before a call skip that rest.
+  The optional `growing.kept` on the signed row marks a UTF-8 boundary in the redacted stream and
+  the spoken position of the words kept. The mark can change alone and stays as later text arrives.
+  An older phone ignores it. From an older Mac the reader gets ordinary sentence and final updates.
+  Words that only grow go straight from the shelf to the page (`grew`), past the header
+  and the box. While the growing line is in sight or followed, the reader spreads the words
+  until the next packet is due (`TranscriptArrival`). A picture waits for the words before it.
+  Away from that line, under Reduce Motion or when the answer ends, all received words
+  stand at once. A drawer or sheet covering the conversation ends pacing. Read receipts,
+  the bookmark and alert highlights wait for the uncovered transcript to draw the matching
+  version. A growing reply never counts as the finished one.
+- **How a turn ended** is written on the message it answers: an error, a stop, a silence, or the
+  other turn that read it (**Add to this answer**).
+- **A row is what the phone draws** (`PhoneRow`): its words, and for a step what it left changed and
+  the link to it. A return carries only the asking
+  message's pointer in the existing row face. The phone reads that signed message even outside its
+  current window and shows the line only while the message is there.
+  A reference the user held carries its visible line and pointer. The sentence the agent
+  read, including any local folder path, stays on the Mac with tool inputs and results. Beside each laid row the
+  Mac keeps everything it was drawn from, inside the row and outside it (`PhoneSources`: a Desk
+  item's title, a card with its grants, a view's last drawing, a file). A row stands while all of
+  that reads the same, so opening the app draws nothing. Whoever changes how a row is drawn raises
+  `PhoneRow.form`; then each row is drawn once more, the newest first, and only those that came out
+  different are written.
+- **Every body fits in its record**, at most 700 KB. Words too long for it are kept whole in a file
+  under the message, which opens by a tap, and the row keeps their first 64 KB and says so. A step
+  whose details would not fit says they are on the Mac.
+- **An answer has reached the phone** when its conversation is saved in the zone.
+- **A phone's answer to a request** is one record that can only be created, so of two phones the
+  first one answers.
+- **A file under a message** is named there with its size and hash, and is shown only if it has
+  them. The words go first; each file stays owed in the Mac's `ZoneStore` until the zone has it, and
+  one that fails holds back no other. A file the message no longer shows leaves the zone; a deleted
+  message takes every file of its own along.
+- **A saved line that does not read** is not a row. Every other row is laid in its place, and one
+  quiet row says part of what was saved there does not read.
+- **Everything the Mac forgets or deletes** leaves the phone by the same read. The Mac takes out
+  only what it laid itself, and only after the whole conversation came from one reading.
+
+`PhoneHand` reads. While the app is open it asks whether anything came after its place every 0.75
+seconds while something is being answered and every 3 seconds otherwise; a push covers the time the
+app is closed. Each page of changes and the new place are saved together in `ZoneStore`, one SQLite
+file in the app group. An alert brings the conversation with it: the notification extension runs the
+same read before the alert appears.
+
+**The newest first.** iCloud gives changes in the order they were made, so the end of our
+conversation comes last. The Mac writes `newest`, one record that names the conversation's last 80
+rows (`ZoneHand+Newest`). When a page says more is coming, the phone fetches that record and those
+rows by name before the page is shown. What is read by name never moves the place, so nothing in
+between is skipped, and a phone closed halfway goes on from the last page it saved with the newest
+rows already in the room.
+
+**Reading always works.** Each body reads its own fields one by one: one that is missing or of
+another shape is left empty and the rest stands. A row stands as long as it has words or an author.
+A record whose seal does not hold, or whose body is no JSON at all, is passed. A page that could not
+be fetched is no page: the place does not move and the next read asks for the same one.
+
+**What a phone keeps is light.** A step's input and result words leave each row as it is read, and
+the digest of the words as they were sealed stays, so its signature still proves it.
+
+**Two processes, one place.** `ZoneStore.keep(_:from:)` compares the place it started from and
+writes the page and the next place inside one transaction. The one that comes second finds the place
+moved, writes nothing and reads on from there.
+
+The Mac's transcript is the truth. The Mac reads the zone first and makes one only when it is
+missing; then everything is laid again. A device whose place is too old reads from the start. What
+the user wrote that the Mac has not taken stays on the phone and goes again under its own name. A
+zone of an earlier pairing goes once the Mac has just made sure that it is not the current one.
+
+**No zone, nothing said another way.** The phone keeps the message and rereads the pairing key.
+For a paired phone, `PairedMacClient` gives Chat, the header and **Settings → Connection** the same
+next step. If iCloud can’t find the conversation, open NativeAgent 0.6.31 on the awake, online Mac.
+**Get the Mac update** opens the public Mac release page. The header and Connection also let the
+user share that link. A known iCloud sign-in or storage problem takes priority. Reading the current
+pairing key clears the sign-in wait. A successful conversation read for this pairing clears the
+missing-conversation hint and releases the original send. Silence
+alone says nothing about compatibility. The Mac lays the zone as soon as it holds
+the pairing ([each state of a pairing](ios-device-pairing.md#the-key-names-the-place)).
+
+Each record carries when it was pressed, saved, taken, answered and finished, and the phone returns
+when the end of the answer was on screen. **Diagnostics** lists the last eight messages.
+
+### A message on its way
+
+`OutgoingSend` keeps what the user wrote until the Mac has it: `waiting` is not in iCloud, `leaving`
+may be, `accepted` is there, `taken` is the Mac's. `ChatStore+Steps` makes one change at a time to
+one message, and the user's wish, to take it back, send it now or send it again, stays on it until
+iCloud has confirmed it. `UserPen` is the one way the user's message is written into the zone, for
+the app and the share sheet.
+
+`ChatHeld` is the one saved record of that, `chat/held.json`: messages, unsent speech, drafts,
+shares taken in and the last 64 identities of messages let go. `ChatHeldFile` writes all of it
+together, so a draft, spoken words, a notification reply or a shared file is let go only once the
+message that takes it over is saved.
+
+- **Shown at once.** The message appears at the press. During a connection break the next step
+  stays with the message holding up delivery, even when the user sends another.
+  Only a successful local save or a restored message with its files can say it was kept.
+  Files show upload progress.
+- **It outlives the lock.** A send holds background time, and iCloud finishes the upload even if iOS
+  stops the app.
+- **Drafts.** What is typed and attached is saved as it changes, by pairing and conversation. The
+  composer remembers the draft at the tap, before permission, selection or preparation. Photos,
+  Camera, Files, keyboard Attach, pasted text and **Ask about this** stay with that draft even
+  when another chat opens. A first draft follows its first conversation. If Send or Talk has
+  taken the draft or the pairing changed, a late choice goes nowhere and the phone says why.
+  The composer clears when the message is taken. If it cannot be saved, the words and files come back.
+- **Which conversation.** Ours is the one the Mac names in the zone. Until the phone has read that,
+  a message stands in the room without a conversation, saved and waiting, and says so. When it is
+  known the message goes into it, whatever else is open. The phone begins a conversation only for
+  **New chat**, or when the Mac has said that none exists: an index read whole, with no conversation
+  of ours and every count an explicit zero. Anything not said is not known, and begins nothing.
+- **Order.** One conversation's messages leave in the order they were pressed; other conversations
+  do not wait. A message written while an answer runs waits above the composer. **Add to this answer**
+  sends the words now. With a file or a subject in hand the button reads **Send now**. A question
+  with a subject in hand gets its own answer, including when spoken. Other messages can join the
+  running turn under the [arrival rules](ANATOMY_OF_A_TURN.md#an-arrival-joins-a-running-turn).
+  The user can also remove a waiting message.
+- **Once.** The exact envelope is saved as `leaving` before the save to iCloud starts. When iCloud
+  did not say, the message is looked for by its name after a whole read, and goes again under that
+  name only if it is not there. A lost connection or an unconfirmed save leaves delivery uncertain
+  until that read. The phone says so without claiming the message failed.
+- **Why it stopped** (`OutgoingStop`). A saved message waits for a restored path or contact with
+  iCloud. If iCloud gave a retry date the message remembers both the date and any earlier recovery,
+  and goes when both allow it. A successful iCloud write clears the storage warning in Connection.
+  The affected message keeps its reason and **Retry send**. A full disk or iCloud storage,
+  content that cannot go and a refusal wait for a tap. A Stop by the user ends only by the user: it
+  takes back what the Mac has not taken, and a message the Mac took first gets the ordinary Stop for
+  that run.
+- **Taken back.** While the conversation is unavailable, Stop stays on the original message.
+  The phone keeps its ID until iCloud confirms the withdrawal or the Mac takes the message.
+  A withdrawal marks the record, creating it if the save may still be on its way. The Mac clears
+  the mark. Sending again after a confirmed withdrawal starts a new message.
+- **Bytes once.** `OutgoingAttachments` keeps one protected file per attachment; messages and drafts
+  name it and the last one lets it go.
+- **A change of Mac.** Messages the old Mac had not taken, the words in the composer and unfinished
+  text on pages stay marked **Saved from an earlier pairing**, to copy or to send to this Mac as
+  new. If the conversation or pairing changes while the phone reads those files for a new send,
+  the message stays unsent. The pages and the board start clean.
+
+## The voice key
+
+`VoiceKey` is the composer's one way to speak, and `VoiceLine` is what it opens.
+
+- **Hold** says one thing: letting go sends it.
+- **Tap** keeps the line open. Words go at each pause, the answers are spoken, and the next tap
+  finishes talking. A press shorter than 0.35 seconds is a tap, and the sound already in it counts.
+- **Slide away**, past 70 points, cancels: nothing is sent.
+
+VoiceOver offers the tap. Talking in Chat needs no Live Activity. The haptic means live
+capture, and `VoiceSound` keeps up to two minutes of sound until the recognizer is ready for it;
+what cannot be kept is said. The first press asks for the microphone and speech once and keeps the
+line open for the words that follow; a refusal says so and links to Settings. The line reads
+`SpeechListener`, the one on-device recognizer the phone and the Mac share; the first use of a
+language downloads it, and the line says so. Only words are sent, with what recognition was unsure
+of, and no recording is kept. Chat keeps the text shown in the field as it changes. While the
+keyboard marks a candidate, Return belongs to the keyboard. Send and Talk in Chat take the
+visible words, files and what the user holds at the press. **Reply** holds a whole saved answer.
+**Reply to selection** holds the visible words within one answer, including across paragraphs,
+with both block offsets. The Mac checks those words in that saved answer before quoting them.
+If the passage changed, the agent says so and quotes nothing. Tables and attachments keep their
+own actions. The first spoken message goes through Send with the typed words first. The box is
+free for the next message. A cancelled or wordless press gives the draft back. If the box now holds
+a different reference, the earlier draft stays separately
+editable above the box, including after reopening the app. Talk from outside Chat, including the
+Action button and widget, takes speech alone.
+
+Every press on the key, the keyboard, the Action button or a control comes through `VoiceLine`.
+While the microphone is open, another press finishes talking. Lifting a finger ends only the press
+it began. A press with no pairing opens pairing and says so.
+
+A press holds its conversation and pairing from its start. Recognised words are saved as unsent
+under one identity and become the outgoing message in one step. If either has changed by then,
+they stay unsent where they were spoken.
+
+**The sounds on an open line.** A soft tick says the microphone, conversation and recognizer are
+ready together. The usual send tick means the iPhone saved the words. A higher tick answers it
+when the signed record shows the Mac took the open question or confirmed its join. If the answer
+is already coming, it takes precedence. A lower tick gives the floor back only once the answer
+has ended and its last playable phrase has finished. A pause while more words can arrive stays
+quiet. A deliberate silence gets the same ending tick. A written-only answer gets “That’s in Chat.”
+When the agent is waiting, Talk says “I’m waiting. Check Chat.” A hold keeps just the send tick
+and the spoken reply.
+
+The Live Activity and sounds follow the same question through delivery and playback. The activity
+shows when the Mac reports sleep, restart or closure while an answer is pending. Chat and Talk
+distinguish a rejected send from one that might have arrived. A lost connection, a block, a failed
+answer or a place that cannot be checked gets a short explanation. Details stay in Chat. An ending
+that arrives during noise waits for recognition. If there are no words, the ending plays before any
+connection warning that still applies. New words replace the question and its pending sound. Local sounds use
+the same audio route as the answer and yield to speech. They leave no message, reading mark
+or answer timing. The ending tick says only that the answer ended.
+
+An open line does not change the screen: the words appear in the conversation as they are heard, and
+cards stay answerable. Any sound pauses the spoken answer at once. If recognition finds no words in
+it or fails after release, the answer resumes at the interrupted phrase once the last take settles
+and the line is still active. As soon as words settle, only the newest spoken
+question can take the voice, even if earlier answers have yet to arrive. Earlier work stays in Chat.
+When the question joins a running turn, the Mac marks the end of the prose kept before the join,
+including the growing sentence. The phone follows that turn from the next phrase, even if the first
+update it sees includes the finished answer. On reconnect, Talk follows the question and the turn
+that took it by ID even when both have left the live page. If the place is unknown, the phone says why it stopped.
+
+**Where the voice stopped.** Once playback starts, a cut records the answer and the last phrase
+played through (`HeardTo`). The latest cut goes once with the user's next words in that conversation,
+spoken or typed, unless the phone finishes reading that answer first. The agent sees one line above
+the words. The saved user row keeps the cut and the conversation shows it quietly in the answer.
+The Mac also reports cuts to answers read aloud there. Playback tells where the voice reached.
+Only the user knows how much they heard.
+
+A call, Siri, unplugged headphones, a change of conversation or pairing, or the app leaving the
+front during a hold all end the line in one way: what was said is kept above the composer as an
+unsent message with the reason, to edit, send or discard. On iOS 27 an open line that the system
+interrupted opens again by itself when the system recommends it, in the same conversation and only
+if the user has not spoken or closed it since. On the next audible opening in the same place
+the agent mentions an interrupted line without reading the unsent words.
+
+**An answer that will be heard.** The phone marks a message whose answer it will speak with
+`answerHeard`, and the Mac marks words spoken there when that Mac will read the answer aloud.
+`Turn.answerIsHeard` carries it into the turn's current facts, and the agent shapes the answer for
+the ear. The opening is one short sentence with the useful answer or the one assumption the user
+might correct before work begins. Otherwise work starts silently. Details stay in Chat.
+Quiet mode or a missing phone voice leaves the phone message unmarked. Telegram answers in
+writing, so a voice note there is unmarked.
+
+`TalkPlayback`, shared with the Mac, speaks each answer a sentence at a time. Once the agent
+commits words before a call, both readers check the rendered phrases through that place and release
+the last sentence too. Later text in the same update still grows separately. A final answer can
+arrive first or complete the same reading. A change to words already queued, or a failed reply,
+silences the reading at once and shows the reason. The voice is the one
+the Mac's `VoicePreference` names, at the best quality this phone has of it; without it the answers
+stay in the conversation and the line says why, and it never picks another voice. Download a voice
+in **Settings → Accessibility → Read & Speak → Voices**, or select an installed one on the Mac and
+sync again. Ask the agent to turn on **Quiet mode** to suppress speech and the voice cues while keeping
+listening available. A change requests a snapshot for a phone in use and stops playback on receipt.
+
+After the last words the line keeps its audio route through a connection break while the saved
+message waits. A block needing the user, Stop, Quiet or the end of background time releases the wait.
+A reconnect never opens the microphone or revives a closed line.
+
+**From the Action button, Control Center or the Lock Screen**, `VoicePressIntent` requires a Live
+Activity even if the app is in front. On a locked phone iOS asks for Face ID or the passcode first.
+If the activity cannot start, the agent says why and the microphone stays closed. If iOS requires
+the app in front for the microphone, the same press can continue there. The activity says **Opening**
+until capture starts. The clock counts from that take's start. No spoken words appear on the activity.
+If the activity disappears, recording from that outside press stops and any recognized words still
+unsent stay in Chat with the reason.
+
+Finishing on the activity or pressing the control again closes the microphone. The same activity
+stays through the spoken answer and goes away when the answer ends. **Stop speaking** silences the
+voice and leaves the reply in Chat. Each button acts only on the take and operation it showed.
+The activity renews each minute. After two minutes without an update it asks the user to check the app.
+
+`TalkTimings` keeps the elapsed times of the last 20 spoken messages in memory, with no words or
+audio, and **Diagnostics** shows them. Once nothing more of a message can be timed, its times go
+with the device's own record and the Mac writes each once to its turn trace as `phone.talk`.
+[Spoken timing](ANATOMY_OF_A_TURN.md#spoken-timing) includes the phone's save before sending.
+The Mac receipt interval ends when the phone learns of pickup. While the line is open that record also
+names the conversation spoken in, and the Mac holds [a turn's
+opening](ANATOMY_OF_A_TURN.md#3-nativeagent-prepares-the-working-set-in-parallel) as it does for a
+composer.
+
+With **Speak chat replies** on, Chat reads completed replies to typed messages aloud in order.
+An answer that arrives during another reading waits its turn. When Chat has no reading for a
+completed reply, VoiceOver announces its arrival in the open chat. The open voice line has its own
+spoken answers unless Quiet mode is on; a message sent by voice stays text-only in Chat after its
+line closes. **Chat actions** and VoiceOver offer **Copy last reply**
+for a saved answer. Copy uses the transcript's visible words, leaving closed folds out.
+With spoken replies enabled, the voice line closed and quiet mode off, **Read last reply aloud**
+plays that answer on request. The transcript's VoiceOver actions also offer each visible saved
+text reply in order. Talk and Chat use one phrase queue. **Stop reading** clears it, even during
+preparation. Changing conversations or leaving the pairing stops playback. **Continue reading**
+beside **Read aloud** restarts the interrupted phrase when the pairing, conversation, answer and
+spoken words through that phrase still match. Reading the whole reply to the end clears its place.
+Finishing an excerpt or reading another reply leaves it available. The phone keeps these places
+locally with the saved messages.
+
+## What the agent is working on
+
+`PhoneTurnActivity` uses the Mac's time for taking the message, writing the growing answer or
+reporting on that run. After five minutes (`MobileWorkActivity.holds`) without news of that work,
+the light stops and Chat says **Last heard from your Mac at** that time. The partial answer stays.
+Loss of contact takes precedence. A turn elsewhere with a dated work record ages the same way.
+**Stop** on that line names only the run shown when the user tapped. The phone asks about
+earlier turns together and each settles by itself; one the Mac cannot read says why and is asked
+again when the app next opens.
+
+While the agent works, the phone shows the turn's one presentation, the `TurnPresentationState`
+Telegram's card renders: its `presenceLine` rides on the growing answer. It says the Mac heard the
+message, then that the agent is thinking, names the running step ("Opening Calendar") or the call being written, and puts "Waiting on
+you" first once a step filed an approval. Once the reply starts, the line clears. A wait between
+steps still shows its reason, including a plan reset when known, until the agent continues.
+
+The number on the app icon changes only by a count the Mac confirmed, zero included, or a change of
+Mac. A reading that is missing or incomplete leaves it.
+
+## One glance
+
+`PhoneGlanceWidget` is one widget for the Home Screen, the Lock Screen and StandBy. It shows the one
+thing for the user now: a question until it is answered, then a promise come due or a result they
+asked for that they [don't know yet](EXPERIENCE.md#known), or the agent at rest. It says how old
+that is, and at rest when the Mac was last heard. It shows the kind of thing, never the words,
+locked or not. A tap opens the thing itself. Inbox-only notes and those grouped on return
+stay out of the widget, even when a note links to a conversation.
+
+The Mac chooses it, in one small thing it writes over in the zone, `now` (`ZoneNow`, laid by
+`ZoneHand+Now`): the kind of thing that waits, where it is and since when, never its words. A change
+in what waits rings, so the widget is right though no page was sent. The same record carries
+the Mac’s name when available and optional reading evidence by conversation and saved answer ID.
+Changes to these alone stay silent. The phone reads the name only from the signed record for the
+current pairing and shows it in [Connection](ios-device-pairing.md#move-to-another-mac). An ask this phone holds
+(`PhoneRequests`) comes before it. `PhoneGlanceFacts` writes `PhoneGlance` to the App Group when
+that changes; while a reading is missing the last one stands. It carries the pairing it came from,
+and a new pairing or removal clears it.
 
 ## Where the user is
 
-**Control → Places** lets the user save a place and enable reports of arrival
-and departure. `PhonePlaces` keeps the saved place locally and publishes an
-enabled place's name and transition. Monitoring enabled places requires
-Always location access.
+**Settings → Places** lets the user save a place and enable reports of arrival and departure.
+`PhonePlaces` keeps the saved place on the phone and publishes an enabled place's name and
+transition, never its coordinates. Monitoring needs Always location access.
 
-**Control → Phone senses** exposes individually opted-in readings.
-`PhoneSenses` owns setup and publication. It sends paired readings to the
-Mac, where relevant context can reach the selected AI provider.
+**Settings → Phone senses** exposes individually opted-in readings, which `PhoneSenses` sets up and
+gives to the paired Mac.
 
-| Reading | What it can share |
+**Senses are a state.** The newest reading of each stands in the phone's own record in the zone
+(`ZoneDevice.senses`), written over in one save once a wake's readings are in: no letter, no
+receipt, nothing to clear. Beside them stand the beginnings of today's movements, sixteen at most
+and the first among them, because the next movement would hide the morning's first. The Mac keeps
+what it had not read before (`iCloudBridge+Senses`). Arriving and leaving are events and stay
+letters; the Mac taking one out of the zone is its receipt.
+
+The phone reads its senses when it opens, when the user sends from it, when iOS wakes it for a saved
+place or a move of about 500 m, and when something there rings it. Nothing wakes it only to read
+again, so a reading can be hours old. Its row on the Mac says **Last I heard** and when.
+
+| Reading | What it reads |
 | --- | --- |
-| Motion | Activity estimate and confidence |
+| Motion | Activity estimate and confidence; when it began, or that it was already under way 15 minutes earlier |
 | Focus | Whether Focus is on |
 | Sleep clues | Charging and phone-local night |
 | Battery | Battery percentage |
@@ -109,645 +506,273 @@ Mac, where relevant context can reach the selected AI provider.
 | Connection | Network type |
 | Apple Music | Playback state and available title and artist |
 | Photos today | A count of visible photos dated today, marked partial with Limited Access |
-| Location | Last known position for the paired Mac to read |
+| Location | Last known latitude, longitude and accuracy as reported by the phone for the paired Mac to read, and where a photo the user chooses was taken, which goes with the photo |
 
-Place transitions omit coordinates. Location is the sense that shares
-position. Turning a sense off retires pending observations for it.
-Already accepted records follow the owning store's bounds.
-[Setup metadata and privacy](../PRIVACY.md#icloud-and-phone-data)
+A turn sent from the phone carries each enabled reading less than 15 minutes old, except Location,
+to the selected AI provider. Presence on the Mac reads the same fresh ones, and a change can come to
+the agent between turns. The agent can look up the kept ones, [64 events in all](data-bounds.md),
+and the last location. The switches say so. Turning a sense off retires what of it was still to be
+sent; accepted records follow the owning store's bounds. The guide shows **last changed** and **last
+checked** apart, and a check never renews the age of a reading. [Setup metadata and
+privacy](../PRIVACY.md#icloud-and-phone-data)
 
-`PersonPresence` combines Mac input with `PhoneSenseHistory`. Fresh
-movement can establish departure when it follows known physical Mac input.
-When that input time is unknown, phone motion remains an observation and the
-phone-derived departure time is unknown. Physical Mac input can establish
-return. The phone's silence or unreadability leaves phone evidence unknown.
-Charging at phone-local night and fresh, sufficiently confident stationary
-motion can support a tentative sleep reading when the Mac has no current here
-evidence. [Data limits](data-bounds.md)
+Three kinds of phone evidence stay apart.
 
-Three kinds of phone evidence stay apart. A phone turn says the user sent it
-from the phone, never that the user is on the phone now. NativeAgent being open
-on the phone is concluded only from the signed foreground presence the phone
-writes while the app is active or Talk is on, 0 to 60 seconds old by this Mac's
-clock; a pairing change or a new bridge setup forgets it, and other signed phone
-messages renew contact but not that. A reading or place transition
-is presented as current only within the same 15-minute freshness bound; after
-it, the place and readings are dated history.
+- **A phone turn** says the user sent it from the phone, never that the user is on the phone now.
+- **NativeAgent being open on the phone** is concluded only from the signed foreground presence the
+  phone writes while the app is active or a voice line is open, 0 to 60 seconds old by this Mac's
+  clock; a pairing change forgets it, and other signed phone messages renew contact but not that.
+- **A reading or a place transition** is current only within 15 minutes; after it, it is dated
+  history.
 
-`PhoneRequests` separately presents a Mac request for a user-mediated phone
-operation, such as taking a photo or sharing a location. The phone owns the
-permission prompt and sends the request's correlated result.
-`MacPhoneRequestChannel` owns the pending Mac request. Before sending, the Mac
-records the issued request (its id, kind and the asking turn's peer sources) as
-a `phone.request.issued` trace row; a request whose row does not save is not
-sent. A still-waiting operation consumes the result directly. A result that
-arrives after its wait ended is matched to that row by request id, so it
-survives relaunch: a completed photo request keeps its photo under
-`generated/phone/<issued id>.jpg`, and a `returned` happening on the `phone`
-door names the request, its kind, its status and the photo's path, carrying the
-asking turn's peers. When that turn was steered by another agent, or its row
-cannot say, the return is recorded without owing a thought. The return repeats
-no values. A result for no issued request is recorded as a `world` happening
-with no file written. The photo and the happening are saved before the message
-is marked seen; if either fails, the message stays for the next read.
+`PersonPresence` combines Mac input with `PhoneSenseHistory`. Fresh movement can establish departure
+when it follows known physical Mac input; when that input time is unknown, phone motion remains an
+observation. Physical Mac input can establish return. The phone's silence leaves phone evidence
+unknown. Charging at phone-local night and fresh, sufficiently confident stationary motion can
+support a tentative sleep reading when the Mac has no current evidence that the user is there.
+
+### What the agent asks of the phone
+
+`app` action `phone.request` asks the user on the paired phone for `location.current`, `photo.pick`
+or `photo.capture`, with `why` in the agent's own words. The phone owns the permission prompt. The
+ask sits above the composer with a yes and a no, and its alert opens straight to the camera, the
+photos or the yes. It waits until the user answers it or the agent withdraws it (`kind: withdraw`,
+`request_id`); it does not expire. With alerts off or in quiet hours it waits in the app without
+one, and the action says so. A failure on the phone keeps the ask and says why. The ask needs a held
+pairing, not the app in front. `wait_seconds` (1–120, a longer one taken as 120, default 60) is only how long the call stays
+for an answer while the phone is open; after it the action returns `waiting` with the request ID.
+
+A chosen photo keeps the capture time supplied by Photos and, with the Location sense on, the
+place supplied with it. The phone sends a JPEG up to 1,280 pixels on its longer side and 450,000
+bytes. A photo that exceeds the byte limit leaves the ask open for another choice.
+
+The Mac keeps one `phone.request` row per ID in `Asked` before sending. It holds the pairing,
+devices, asking turn and conversation, peer sources and file access. Trace retention has no bearing
+on delivery. `ZoneHand` keeps the signed letter until pickup, and a withdrawal until the addressed
+phones have taken it. The phone signs the names of the letters it has saved in its device record.
+An answer also proves pickup. A withdrawal received first closes that ID on the phone. Removing a
+phone ends its part in outstanding requests. The first answer already on its way when an ask was
+withdrawn can still arrive.
+
+`MacPhoneRequestChannel` waits separately for each ID. Before releasing a waiter, the Mac saves the
+answer and keeps a checked photo at `generated/phone/<id>.jpg`. The active call can show the photo
+in that turn. After the wait, a `returned` happening on the `phone` door brings the answer back to
+the asking conversation, including the coordinates and time of a location reading or the path of
+a photo. The return carries the saved photo as an attachment. Both paths honor Image understanding
+and the model's image limits. A peer-steered or unattributed ask records its return without opening
+a thought. An answer with no known request records only its status as a world event.
+
+`phone.location` waits 90 seconds by default. Phone settings need one paired, open phone. One read
+returns the control and its value. A change names the signed open session and the value read there.
+The phone checks both at the change, including after a consent sheet or a queued write, and returns
+the previous and actual rows together. A late request for an ended session gets an explicit answer.
+Companion builds 107 and 108 still use the expiry field, report only the resulting row and send no
+pickup list. Their changes have no on-device comparison or session check. For those builds the Mac
+uses the signed read as the previous row and keeps an unacknowledged withdrawal.
+
+`setting.get {setting:"phone.settings"}` returns the phone's own directory, and its ids reach the
+same owners as the phone's own controls ([Settings](USER_GUIDE.md#settings)). It shares the **iPhone
+Notifications → Write** switch in **Trust → Apps and features** with `phone.request`; off blocks
+reads and changes even under Full Mac. Enabling a sense or a saved place's reports asks on the
+phone; appearance and turning things off do not. Reading includes disabled saved place names and
+switches, never their coordinates. A new place, deleting one and pairing stay with the phone.
 
 ## Transport architecture
 
-`CloudKitDeviceTransport` uses the user's private database. `BridgeMessage`
-carries signed chat and control envelopes. `NAChatMessageCodec` owns size checks.
-CloudKit stores qualifying larger attachment envelopes as encrypted assets.
-The inline record value budget is 800 KiB and the asset payload bound is
-48 MiB. `ChatAttachmentTypeResolver` supplies the 10 MB per-file limit for
-the chat picker and Share extension. [Sharing](ios-sharing.md) ·
-[Pairing and signatures](ios-device-pairing.md#approval-authority)
+`CloudKitDeviceTransport` uses the user's private database. `BridgeMessage` carries signed messages
+and letters. `ChatAttachmentTypeResolver` supplies the 10 MB per-file limit for the phone picker
+and the Share extension. Both take any file. When only part of a selection opens in Chat, the draft keeps what
+opened and one notice identifies the missing files or photos and why. A folder attached on the Mac has a name and id on the
+phone. Pointing to it uses that id on the Mac. Its grant and contents stay there. [Sharing](ios-sharing.md) · [Pairing and signatures](ios-device-pairing.md#approval-authority)
 
-`PairedMacClient` submits phone chat. The Mac's `iCloudBridge` checks
-incoming messages and routes admitted chat into the Mac body through
-`ICloudIncomingTurnForwarder`. The same turn owners serve the other chat
-surfaces. Reply identity correlates the answer to the original send.
-The phone receives chat progress and notices through the same CloudKit
-message path as replies.
-While the agent works, the phone renders the turn's one presentation, the
-`TurnPresentationState` Telegram's card renders: the Mac folds the turn's events
-through `TurnPresentationReducer` and sends its `presenceLine` as a `writing`
-movement only when the line changes. The line says the Mac heard the message,
-names the running step ("Opening Calendar") or the call being written, and puts
-"Waiting on you" first once a step filed an approval, in the reducer's sanitized
-words. From the turn's first words it is silent for good, a retry included. The
-forwarder sends it for the phone's own turns and the phone's session delivery for
-turns routed to the phone; that bound route owns its run, so the live turn relay,
-which serves the current Mac conversation's turns, sends nothing for it. A routed
-turn that ends with no saved reply after showing movement sends its live ending
-(final, cancelled or error) to the same device. The phone shows the line as the
-hint under the pending bubble, refuses it once the reply has words or an accepted
-sequence, clears it and the saved activity on accepted text, and settles it at the
-ending, offscreen included; the hint is never reply text.
-`MobileChatTerminal` classifies completed, incomplete, failed, and stopped
-endings. Silence leaves the corresponding wait open. The Mac records a signed
-Stop through `ChatCancelFlag`, including when it arrives before the chat.
-The iCloud transaction retains admission and delivery evidence.
-[Turn anatomy](ANATOMY_OF_A_TURN.md) ·
-[Delivery and face](EXPERIENCE.md#delivery-and-face)
+On the Mac, `ZoneHand` is the one hand on the zone. It lays the transcripts, the list of
+conversations and the files into it, writes only what changed, and lays nothing until a phone is
+paired or has written its own record there, so a Mac without one keeps its conversations to itself.
+It takes a phone's message once its turn can begin. `ICloudIncomingTurnForwarder` routes it into the
+Mac body, where the same turn owners serve the other chat surfaces. `PhoneArrivalOrder` starts one
+conversation's messages in the order they were pressed. Admission releases the next eligible
+send at registration, so a third message can join before the second has its receipt. Each run
+keeps its own [Stop](STOP.md#stop-the-identified-run). The bell wakes the reader, which rests a second
+while a phone is looking and 20 seconds otherwise (`NAMacPresence.receiveInterval`).
 
-### The bell
+Every body in the zone is signed with the pairing's key (`ZoneThing.sealed(with:)`), and a thing
+that does not verify is not read. What the Mac and the phone tell each other beside the conversation
+(requests to pair and the answer to them, actions and their responses, alerts, asks, arriving and
+leaving) goes as a letter in the same zone (`ZoneLetter`). Ordinary Mac letters age out after a week.
+Phone requests and withdrawals stay until taken as described above. A letter too long for
+its record has its message whole in a file beside it. A letter goes again under the same name, so it
+is never there twice, and it counts as handled only once its work is saved. One that does not prove
+itself is passed; one that could not be fetched, or whose work here could not be saved, is tried
+again at the next read.
 
-`CloudKitDeviceTransport` makes a best-effort signed `chat.bell` write
-after saving a message. It names the latest 32 sent records. The reader
-fetches and verifies unclaimed records by ID. In the checked serial drain,
-a missing listed record keeps the result incomplete and remains eligible for
-another read. Other per-record fetch errors survive coalesced passes, and the
-result carries the total accepted delivery count. The concurrent Mac control
-drain logs fetch failures and returns its accepted control count. By-ID reads
-leave the cursor in place. When the bell is absent, the regular query can
-advance the cursor from query evidence. A signed correlated outcome supplies
-evidence of the message's result.
+**One bell.** Each save that concerns someone at the other device also writes one small record in
+the zone, `bell`, and the zone's one subscription is to that record's type. It rings for an ending,
+a letter, a change of what waits for the user, and a phone that starts to look or asks for the
+pages. Words that grow, other conversations, pages and sense readings never ring. A lost ring costs time only: the other device reads after its place
+anyway.
 
-Once CloudKit accepts a chat send, the Mac finishes writing its receipt and
-settling its retained publication even if the receive task is cancelled.
+**What stays outside the zone**, in the database's default one: the pairing record, because the key
+in it is how a device finds the zone; the Mac's presence, which a phone reads before it holds a
+zone; the snapshots' status records, which are one current state each and which no subscription
+watches, so one sent wakes no phone; and the alert record, because iOS shows an alert only from its own
+subscription.
 
-`NAPhoneForegroundPresence` sets a 30-second foreground heartbeat and a
-0.75-second receive interval. The Mac bridge adds a fast bell-first read at
-that interval while signed foreground presence is less than 60 seconds old.
-It queries when the bell is unavailable. During an active drain, the timed
-read checks for controls by bell and query.
-`NAMacPresence` sets the Mac's independent 20-second bell and query beat.
+**As long as iCloud asks.** An error from iCloud carries the wait it asked for
+(`DeviceSyncError.transient(message:retryAfter:)`), and every loop on both devices rests for exactly
+that.
 
-### Chat history pages
+**Who is looking.** `ZoneDevice` is each phone's or iPad's own record: its name, whether it is
+looking, its signed presence with the conversation in front there, the conversation spoken in, its
+last talks' times, the newest reading of each sense and the pages it asks for once (`pagesAsked`),
+so two devices never overwrite each other's. `NAPhoneForegroundPresence` sets
+its 30-second beat. `PhonesLooking` on the Mac holds one fact per device: a phone is looking from
+its word that it is, until its word that it left, its removal, or a minute on this Mac without a
+word. Opening the app says it first, and a message sent from the app carries the same word in its
+own save, so the Mac's reader is quick from the first press; the share sheet's messages do not carry
+it. Everything on the Mac that depends on a phone looking asks this fact. It holds a ring for the
+conversation in front there and proves nothing seen ([known](EXPERIENCE.md#known)).
 
-The signed `chat_history_page` action accepts `sessionId`, `limit`, and an
-optional message ID. `beforeId` reads up to and excluding that row.
-`throughId` uses it as the inclusive boundary. With neither cursor the Mac
-reads the newest rows.
-The response includes `messages`, `hasOlder`, and the acknowledged
-`transcriptGeneration` when available. The phone uses that generation to
-reject a page older than the chat it already has.
+**When the Mac was last heard.** The Mac publishes its presence at launch, when the app comes
+forward or goes back, on wake, when the network returns and when a conversation's turn ends, and at
+the latest 240 seconds after the last beat (`NAMacPresence.beat`). The phone counts it as in contact
+for 300 seconds (`phoneWindow`), so a missed beat leaves a minute, and after that calls it waiting.
+**Settings → Connection** dates it as **Mac last seen**. Silence never says the Mac stopped and
+never settles a send, and how old a page is says nothing about the connection.
+A presence write replaced before sending counts as skipped. A failed write carries the redacted
+cause into the loop result and the connection repair report.
 
-The Mac publishes one chat status for all paired readers. It keeps the
-per-chat Other Rooms arrays for existing phones and reuses each encoded
-chat for the 2 MiB file limit and the compressed status limit. Removing
-attachment previews only requires re-encoding chats with previews.
+**When the Mac leaves.** Before it sleeps, closes or restarts, the Mac puts one signed word in that same
+presence record (`NAMacPresence.Word`: `here`, `asleep`, `restarting`, `closed`), and sleep waits for it, about ten seconds at the most
+(`MacSleep`). The header’s connection details and **Settings → Connection** show the last signed
+departure separately from what to do next. Newer Mac contact supersedes it. When opening the
+shared store or catching up with the notification extension, the phone checks the newest verified
+Mac record there. Both presence and conversation records carry iCloud’s save
+date. A successful read alone says nothing about whether the Mac is awake. A finished answer
+gets no wait.
 
-The phone shares the redacted exchanges from the latest accepted chat
-snapshot. Each chat keeps the Mac's selection in its original window.
-Opening earlier history adds exchanges in the newly visible interval,
-excluding the chat itself. The phone adds nothing from outside that
-snapshot. A missing Other Rooms field, an unavailable or unlisted chat,
-or a page without the matching generation cannot extend the selection.
-A full refresh replaces the shared set even when an active conversation
-is retained. Changing the pairing clears it.
-
-Chat and the session list can arrive in either order. The phone keeps the
-published message boundary, generation and exchange IDs for each window
-in memory. When the list changes it checks which windows now belong to
-listed, unarchived conversations of the current pair and generation.
-Newly eligible chats regain their exchanges without another sync or file
-read. Losing eligibility removes the chat's exchanges and rechecks any
-earlier history that could have drawn on them.
-
-The Mac selects the page while it holds the transcript lock. Later
-appends and edits belong to the next reading. While the session index
-still names an earlier file version, the action returns the current page
-without a generation. A background snapshot requires a confirmed generation.
-Approval publication records the count and file version with the generation
-and advances the generation of any conversation that mirrors the card.
-
-On first use the reader checks the cached row fields and remembers cursor,
-run, group and card positions. A cold transcript needs a checked read.
-Subsequent pages reuse those positions and inspect new rows. The page
-includes the tool outcomes for each run's last reply and counts a tool
-group across page boundaries. Only the last card in a run of matching
-declines or failures appears, with its full repeat count. The Mac prepares
-previews for the selected messages and applies the 256 KiB response limit.
+The Mac records a signed Stop through `ChatCancelFlag`, including when it arrives before the message
+it stops. [Turn anatomy](ANATOMY_OF_A_TURN.md) · [Delivery and
+face](EXPERIENCE.md#delivery-and-face)
 
 ## Remote actions and snapshots
 
-`MacSyncEngine` publishes Mac-owned snapshots. `MobileSnapshotBuilder`
-caps `faces.json` itself at 4 MiB. It replaces the largest encoded pages
-first with `face_budget_exceeded` unavailable snapshots until the file fits,
-using page ID to break equal-size ties. `NAMobileSnapshotStatusCodec` checks
-the transport group separately.
-On the phone, `PhoneFacePages` isolates page decode failures. Healthy
-siblings remain readable and the malformed page carries its cause. Other
-snapshot files use whole-document decoding.
+**Pages go when a phone looks.** The conversation's own rows, answers and files go to iCloud at
+once, whether or not anyone looks: that is what makes opening the phone instant. The agent's pages
+lie in the same zone, each as its own thing (`ZoneHand+Pages`), and `MacSyncEngine` publishes the
+rest of what the phone shows as Mac-owned snapshots, in groups (`NAMobileSnapshotGroup`). Both are
+built and sent while a phone looks (`PhonesLooking.isAny`). With nobody looking neither builds
+anything. The moment a phone starts looking the Mac reads everything again and sends what changed.
+The phone shows what it holds first and the fresh ones as they come, never a blank. A page comes
+with the phone's own read of the zone; `now.pages` says when the last snapshots went, and the phone
+in front reads them when that moves.
 
-`iCloudSyncEngine` reads projections into the paired phone cache and sends
-action requests. Settings and lightweight sync share one ordered reader per
-file for Trust, personality, connectors, and health. Settings feedback reads the
-latest published availability, including for Faces.
-`MacSyncActionRouter` checks phone authority and invokes the
-requested body owner. A Face submission carries its row call and the drawn
-page's `expectedPageRevision`. Forms also carry their own `formRevision`.
-A changed page can return `stale_row` and ask the user to read it again.
-The phone verifies the signed response against the original message,
-transaction, and action. An `outcome_unknown` response leaves execution
-unconfirmed. Follow the original transaction and check the Mac before
-repeating a consequential action.
-Protected credential entry goes through the Mac. [Action protocol](approval-schema.md)
+Two things build pages with nobody looking. A phone asked from its lock screen or by Siri for what
+only a page tells, the open requests, asks for the pages once and waits for them; the Mac's
+`now.answered` says they went. And the Doctor's repair rebuilds them. What the user must see or
+answer needs no page: it rings as `now`, an alert or a letter.
 
-Use the row's signed `faceRead` demand to read a document or page beyond
-its projection. `iCloudSyncEngine` uses one reader to check the request identity,
-cursor, and revision across chunks. It checks cancellation and the current pairing
-lifecycle after decoding a structured page. `MobileDocumentPage` shows
-**Cancel waiting** while the document read awaits the Mac. Cancelling ends the
-phone's wait and leaves the sent read with the Mac. Structured page demands
-release their owner when the page closes.
+- **One writer.** A pass holds the writer through publication; what changes meanwhile is one pass
+  after. A payload equal to the one published is not written, sent or dated again: a snapshot's time
+  is when its content last changed, and approvals, Inbox and memory proposals carry a `revision`
+  that only rises.
+- **A failed read is never an empty page.** It names its source in the phone's read health, and the
+  last accepted data stays, marked as not updated. The files the Mac laid are checked against their
+  digests at startup and when they change, and a damaged one is rebuilt.
+- **A page arrives alone.** A page is one `ZonePage`: its id and its shared `PartFaceSnapshot`,
+  packed. The Mac remembers the `pageRevision` it last sent of each and writes a page only when that
+  moved; the owner's epoch does not travel and moves nothing. The phone holds each page as its own
+  watched object (`PhonePages`), opens one off the main thread only when its seal is new, and only
+  what draws that page draws again. One that does not read shows its own failure while the others
+  stand. A page leaves the phone only when the Mac takes it out, which waits until the agent's own
+  pages have been read. No page rings.
+- **What fits.** A page's body is at most 700 KiB packed and 8 MiB open. The Desk goes without its
+  table's drawing before it goes over; any other page over that is replaced, alone, by an unavailable
+  one (`face_budget_exceeded`) that says why and where to read it. A group's record is at most
+  800 KiB compressed and 8 MiB open; one over that fails and says so, and no file is dropped to make
+  it fit.
+- **Pages stay readable by older phones.** The forms only grow (additive
+  forever). A block kind a phone does not know shows **Update
+  NativeAgent on this iPhone to see this.** and keeps the rest of the page.
+- **A new pairing brings its own pages.** Losing the pairing clears the ones on screen, and a
+  missing delivery never brings an earlier pairing's back.
 
-## Notifications and sharing
+**Acts.** `iCloudSyncEngine` signs and sends what the user does on a page, and `MacSyncActionRouter`
+checks the phone's authority before it calls the body owner. A Face submission carries its row's
+drawn call and runs while the row still offers that call, a form with its own `formRevision`; a row
+that no longer offers it returns `stale_row` and nothing changes. The phone verifies the signed
+response against the original message, transaction and action. `outcome_unknown` leaves the
+execution unconfirmed: follow the original transaction and check the Mac before repeating a
+consequential action. The automatic phone announcement keeps the same transaction record without
+asking the user to retry it. Protected credentials are entered on the Mac. [Action
+protocol](approval-schema.md)
 
-`MacSyncMobileNotificationRelay` publishes alerts and
-`NativeAgentBridgeNotificationScheduler` handles signed notification records
-on the phone. [Phone alerts and delivery evidence](apns-push.md) ·
-[Siri and notification actions](siri-notification-actions.md)
+A document or page beyond its projection is read by the row's signed `faceRead`, in chunks checked
+against the request's identity, cursor and revision. **Cancel waiting** ends the phone's wait and
+leaves the sent read with the Mac.
 
-Phone-local preferences also use the Mac's `setting.get` / `setting.set` door.
-These requests share `phone.request`'s **iPhone Notifications → Write** switch
-in **Trust → Apps and features**. Off blocks reads and changes even under
-Full Mac.
-With NativeAgent open on the phone, `setting.get {setting:"phone.settings"}`
-returns the phone's own directory; its returned ids reach the same owners as
-the native controls. Signed `PhoneRequest` kinds `settings.read` and
-`settings.write` carry these operations. Enabling senses, saved place sharing
-or work Live Activities uses the existing phone request sheet for consent;
-appearance and lowering do not. A failed execution checkpoint leaves the
-request queued with its existing consent requirement. Requested inspection includes disabled saved
-place names and switches, but never their coordinates. No value is copied into Mac defaults.
-Once presented, the request waits for the user or the settings action.
-The Mac call still receives the enclosing operation's deadline from its action
-owner, so that outer wait remains a separate limit. Exactly one paired phone is required. New place
-capture, place deletion and pairing/repair remain phone setup actions. See
-[Settings](USER_GUIDE.md#settings) for the user and agent contract.
+**The table on the phone** is the Desk page's drawing in the shared interactive canvas. Touch and
+Pencil move, resize, draw and place elements; VoiceOver and a hardware keyboard follow the same
+frames. Each edit sends an element's id and the changed fields, and the words it was opened with:
+the Table writer refuses one whose words have moved on, and the phone keeps the draft. **Resume
+waiting** checks the original request, and after an unknown outcome **Check table** compares the
+change with that element in the committed drawing; other elements stay editable. A table slice on a
+page opens the table fitted to its elements, and **Show all** returns to the whole table. When the
+drawing is unavailable the Desk stays, and says so.
 
-The agent reads home first for the iPhone's last-reported senses and their ages.
-The `pairing` page points to those readings and gives the phone senses setup guide.
-The agent can ask the paired phone through `app` action `phone.request` for
-`location.current`, `photo.pick` or `photo.capture`; `phone.location` asks only
-for location. Keep NativeAgent active on the phone and choose **Share location**,
-**Choose photo** or **Open camera**, or cancel. Location and camera permissions
-apply. Live requests use the pairing's current connection facts and signed
-foreground presence from the phone app in the last minute; without it the request
-returns that foreground was not confirmed. When reachability is unconfirmed, the request
-returns the pairing's reason immediately. Requests use CloudKit, one at a time.
-`wait_seconds` sets `expiresAt`
-(1–120 seconds, default 60, or 90 for `phone.location`). The phone checks expiry
-before presentation. After restart, an executing request with no saved result
-asks the user to cancel it. If the Mac's deadline expires during the Write
-permission check, it skips the send. After sending, the deadline ends the call
-like any call that ran out, with its outcome unknown and without the request id;
-a later answer returns as described in [Where the user is](#where-the-user-is).
+Refresh on the phone reads the zone to its end for the pages and rereads the snapshots it received;
+it does not ask the Mac to publish. For a damaged
+projection, ask the agent on the Mac to run
+`app {"action":"doctor.repair","args":{"check_id":"icloud_bridge_state"}}`, which rebuilds and
+republishes the phone's pages; only a later healthy reading proves recovery.
 
-The Mac publishes separate snapshots for sessions, trust/providers, approvals,
-inbox, memory proposals, tools and other mobile views; Desk and memories reach
-the phone as Faces. The Desk group carries only `work_overview.json`.
-The iPhone refreshes its catalog from the tools snapshot. A catalog delivery
-must contain that file to renew freshness.
-Approvals, Inbox and memory proposals publish under a `revision` that only moves
-forward: equal content keeps the committed file's revision, and changed content
-takes the later of the Mac clock and the committed revision plus a millisecond,
-so a relaunch or a backward clock never publishes an older-looking set. A
-missing committed file is the first publication; a committed file that cannot be
-read or decoded fails that write, and only the integrity repair that rebuilds it
-starts its revision again from the Mac clock. Event times inside the rows stay
-their own. Saved snapshot failures for files no longer in the manifest are
-dropped, and the phone decoder drops retired file names instead of refusing the
-bundle.
-Snapshot files other than `faces.json` use whole-document decoding. Malformed rows, oversized data or
-failed acquisition report their exact source in snapshot health and retain the
-previous accepted data as unavailable; no survivor list becomes the snapshot.
-Unknown face seats, styles, tones and action roles are decoding failures; a
-malformed optional face or experience element cannot silently become absence.
-Phone Refresh rereads received snapshots; it does not request a new Mac publication.
-Snapshot payloads are state. Required installed-phone fields keep their names,
-types and bare-object shape. Overview and organism hold their last payload and change time through
-`MobileSnapshotBuilder.state`: equal non-clock state returns the committed file's
-payload, including its clocks, across launches. Comparison uses the file's encoded
-date precision; unreadable saved copies report their file's build failure.
-Integrity repair explicitly reconstructs the affected derived files from their canonical
-producers, including failed files whose cached digest is absent. An unreadable
-byte comparison is logged and the producer's coordinated replacement proceeds.
-A completed write or a checked byte-for-byte match supplies publication bytes
-and a candidate digest.
-The writer checkpoints publication confirmation with the digest after CloudKit
-accepts the group. Older digests still load for local integrity checks.
-Ineligibility preserves open skips and leaves the changed pages eligible for retry.
-Replacement failure remains a named failure for that file.
-Health carries the engine's `launchedAt`; the phone derives uptime from it when drawing.
-Every encoding writes that field. Existing snapshots without it decode their `startedAt` launch;
-a present but unreadable `launchedAt` fails decoding.
-Outside a rebuild, equal Health facts reuse committed bytes that carry
-`launchedAt`. A rebuild or a `startedAt`-only snapshot gets fresh bytes.
-Telegram preserves the actual successful-poll evidence while retaining `observedAt` for equal state. The first state is dated
-at its launch read; a changed state advances time by at least one encoded unit
-(milliseconds for overview, seconds for organism's Date codec), even across a clock correction.
-The writer compares digests of the complete canonical sorted-key payload.
-Equal confirmed digests skip file reads. The armed file observer verifies all
-retained managed files at startup and whenever change coverage is uncertain.
-Otherwise it combines changed filenames across pending writes and checks only
-those files against their wire digests. A change to `snapshot_skips.json` alone
-checks the skip ledger without hashing snapshots. The observer invalidates
-damaged files' digests before repair. There is no clock-exclusion map.
-An unchanged, confirmed payload writes no snapshot, digest metadata or
-transport notice during an ordinary pass; integrity repair and requested
-republication keep their explicit demand. Valid committed state retains its producer clocks;
-repair reads the stored change clock independently of the full payload. An equal
-decodable state retains its clocks; a changed or damaged payload advances from
-the newest of that stored clock and the reconstruction time, even after a backward
-clock correction. Damage to another field cannot discard an intact `capturedAt`
-or `generatedAt`. Reconstruction without a readable prior clock dates the copy at that event.
+### A conversation with another agent
 
-| Bare payload | Wire fields | Meaning |
-| --- | --- | --- |
-| Health | `launchedAt: Date`, `startedAt: Date`, `uptimeSeconds: Double` | Engine launch and the compatibility fields for launch and elapsed time. |
-| Telegram | `observedAt: Double`, `lastSuccessfulPollAt: String?` | Change time in Unix seconds and the owner's actual successful-poll evidence. A newer poll is published. |
-| Organism | `generatedAt: Date` | Change time of the final mobile state, after Desk attention/availability is included; the existing ISO 8601 string codec. |
-| Work overview | `capturedAt: String` | Change time as fractional ISO 8601; installed phones' display and disk-cache guards accept newer and refuse older/equal state. |
+`MobileAgentThreadView` shows a contact's thread with each sent message's standing under it, in the
+Mac's words ([what became of a message](agent-communication.md#what-became-of-a-message)). The
+agents list carries each contact's newest state; a thread is read alone, when it is opened or its
+contact's state moves.
 
-Work overview encodes its enum-keyed owner
-counts as alternating kind/count pairs sorted by kind, preserving their array
-format. The builder reuses the encoded overview and routing preferences when
-their inputs agree. Phone readers and the CloudKit cache use
-the overview's `capturedAt`. Telegram uses `observedAt`, organism uses
-`generatedAt`, and the status shortcut dates that
-organism state. Malformed overview bytes or an invalid cached clock are saved as
-`.json.unavailable` before replacement. A file read error stops the update.
-Trust carries a date only when saved in policy.
-Mac last-seen continues to use transport confirmation and
-the pairing heartbeat, independently of unchanged snapshot age. Settings Connection
-reads `PairedMacClient.lastSeenAt` with `NAMacPresence.phoneWindow` (300 seconds),
-and calls it **Mac last seen**, rather than dating the most recent snapshot.
-`lastSeenAt` reads the bridge's single authenticated contact timestamp. Connection
-facts use that same window and change to waiting when contact expires, even if a
-CloudKit read stays open. Silence cannot declare the Mac stopped or settle a send.
-The open phone reads signed Mac presence on its contact loop. A missing or failed
-read retains its cause and prior contact; it cannot renew availability.
-Snapshot delivery age is descriptive, with no 30-second stale verdict. A reported
-group rebuild failure still marks that group's rows stale, and missing deliveries
-and clock mismatch remain visible. Desk delivery age advances only when the
-received bundle supplies the accepted `work_overview.json` shown on the phone.
-An unavailable work source carries its reason without a dated synthetic activity; the phone
-retains current activities until canonical terminal evidence, explicit opt-out
-or ActivityKit ended/dismissed events arrive; missing rows and age do not end work.
-Faces keep their epoch while their content is unchanged. Diagnostics carries
-the health owner's start time; Privacy omits its inventory read clock. Telegram's
-face omits the idle poll clock and formats reply/diagnostic dates absolutely,
-so rereading the same status does not change its words.
-Today's Thinking counts carry no event time: they describe day/week totals.
-Its undated row follows dated timeline rows, and rereading unchanged counts
-does not change the face's time or epoch.
+`send_agent_message` carries the message's own `message_id`. The Mac answers about that send:
+`accepted`, its `exchange` and its `standing`, with the refreshed `thread` when it can be read,
+otherwise `refresh_failed` with why; the message is still sent. The Mac sends one `message_id` once
+and answers a repeat with what it already knows; when its records cannot be read it sends nothing
+and says so. **Check** asks `get_agent_thread` about the `message_id` and never sends;
+`message_known` is `true`, `false`, or `unsure`. When nothing can say whether a message left, its
+words stay in the form.
 
-The Mac presence owner publishes on launch, app activation/deactivation, Mac wake,
-network regain and completed conversation edges. Its single deadline renews
-presence 240 seconds after a publication completes, within `phoneWindow` (300 seconds).
-The remaining minute covers acceptance and the phone's next contact read; an
-unanswered or failed CloudKit operation does not prove availability. The independent
-20-second receive lifetime starts with transport setup and ends on teardown;
-presence failure, ineligibility or an open publication cannot hold it. A held chat
-drain keeps its one queued follow-up and reads controls and outstanding phone
-request results meanwhile. Presence publication writes only canonical presence.
-`Mac presence accepted` in the DeviceSync log counts accepted writes.
-
-Snapshot, catalog and presence publication read the existing pairing key through
-`DeviceSyncStorage`, off the main actor, and recheck lifecycle eligibility before
-sending. A missing or unreadable key remains a publication failure and never
-creates replacement authority.
-Mac sense/place ingress and cancelled/interrupted chat recovery perform checked
-history and ledger reads/writes through `DeviceSyncStorage`. Acceptance follows
-completed persistence. Phone setup restores signed contact evidence through that
-same off-main storage owner, publishing through `LatestRead` under its setup
-lifecycle fence. Signed messages and actions publish committed contact evidence.
-If an older signed event arrives, a checked read can publish the newer record
-already on disk. A verified foreground signal can advance live contact. Only a
-checked store read or commit clears a store fault. Missing evidence leaves
-contact unobserved, and unreadable evidence stays unknown.
-Phone connection standing reads the bridge's existing contact owner. A retained
-read failure outranks a held successful contact; missing contact stays unknown.
-Request silence has no local expiry verdict.
-For a terminal error without a saved reply, `iCloudBridge` must send or durably
-retain a signed, publishable error envelope for the request, session, and phone
-route before ingress finishes the request.
-
-On the phone, receive-ledger restoration, encoding and file writes use serial
-`VolumeIO`. Ingress and held-record replay wait for checked restoration; an
-unreadable ledger is preserved and blocks admission with a storage repair message.
-The separate verification-history defaults record uses `MobileLocalStorage` for
-off-main restoration and encoding; its own read failure preserves that record
-without treating diagnostic history as authority over other messages.
-An unhandled Mac record retains its failure and keeps the transport cursor
-unacknowledged. Refusal count and age cannot mark it handled. Pairing-material
-changes can reconsider the specific admission cause; there is no generic launch
-replay or one-day expiry. Accepted chat replies dispatch to listeners before recording the seen receipt;
-failed saves leave the original record eligible for delivery. Equal ledger bytes
-are not rewritten. Issued I/O owns its physical completion. Explicit inherited
-budgets remain caller policy.
-
-The phone skips byte-identical cache writes. Connection presence is independent
-of snapshot age.
-
-For a damaged projection, ask the agent on the Mac to run
-`app {"action":"doctor.repair","args":{"check_id":"icloud_bridge_state"}}`.
-That existing repair reaches `MacSyncEngine.repairPhoneSync`, rebuilds and republishes
-phone views, and requires a later healthy reading to prove recovery.
-A CloudKit status write superseded before it sends leaves delivery unconfirmed
-and adds no repair for that attempt.
-Each Mac snapshot publication pass awaits the page owner's snapshots through
-`sync.owner.pageFaces()` and stages `faces.json`: a dictionary from page id to the shared
-`PartFaceSnapshot`, retaining its source epoch, availability, face, error and
-owed state. No second page model or epoch is kept by sync. An empty owner read
-stays an empty dictionary; it says nothing about removal or readiness.
-Failed or unavailable faces retain the owner's status and error.
-The current phone decodes each dictionary entry independently off main. A malformed
-entry draws its own `bad_face` failure while readable siblings remain. Its local failure
-uses the dictionary's page id and no decoded version or source epoch (`sourceEpoch: 0`);
-it does not assert an owner revision or repair obligation. Missing or unreadable files
-retain the accepted pages and the file's existing read-health explanation. An empty
-dictionary contains no pages; it proves no removal. Additive unknown fields are ignored.
-`PartFace.Style`, `Tone`, `Action.Role` and `PartFaceSnapshot.Status` are frozen wire
-enums; future kind tags are open strings, introduced with their elements.
-Document sections carry the open `block.kind` and one compatibility note in `rows`:
-**Update NativeAgent on this iPhone to see this.** Current doors draw the block instead;
-installed phones draw the note and retain the page's other sections. Helpers' briefs use
-this shape. Unknown kinds draw the same note without losing their page.
-Pairing invalidation clears the phone's in-memory faces with its other
-projections. The new pairing supplies its own faces; a missing delivery never
-authorizes showing the previous pairing's pages.
-The file publishes alone in the `faces` group, CloudKit status
-`mobile_snapshot_faces_v1`. Phones that support faces observe its CloudKit record;
-phones before faces ignore the group.
-When the writer is idle, face publication notifications request a work-activity
-pass. While a pass is active, they mark faces dirty. The pass consumes the
-pending changes at face capture and flushes changed bytes at its publication
-boundary. Changes arriving during or after capture queue one follow-up pass.
-The writer keeps the face digest in memory and skips writing equal encoded bytes.
-
-The off-main `MobileSnapshotBuilder` encodes pages independently and assembles the
-same dictionary in page-id order. Above the deployed phone's 4 MiB `faces.json`
-ceiling, the largest encoded pages become `unavailable` until the file fits
-(equal sizes use page-id order). Each keeps its id, part, version, source epoch and
-owed state, with `face_budget_exceeded` explaining its size, the shared budget and
-how to read or reduce it. Its content and levers do not enter that phone copy.
-Other pages keep their encoded values. The existing unavailable/error shape is
-readable by installed phones; no enum value or required field is added.
-The Desk's standing table leaf can carry a redacted drawing in its existing
-text field. The Mac reads the exact retained board revision named by that leaf.
-The iPhone draws it with the shared interactive canvas. Touch and Pencil can
-move, resize, draw and place elements. Table tools open the note editor and
-cross off or remove a selected element. VoiceOver and hardware-keyboard
-navigation follow the same measured element frames. Each edit sends an element
-ID and the changed fields, when present, through the existing signed
-iPhone-to-Mac action channel. The Mac and iPhone editors both send the opening
-text when they update an existing note. The Table writer compares it with the
-stored words under its write lock and refuses a mismatch. The phone keeps its
-draft. The Mac shows the conflict on the table and continues later queued actions
-on the same element. **Cancel waiting**
-pauses the reply wait, and **Resume waiting** checks the original request
-from the same Desk session. After a signed reply with an unknown outcome,
-**Check table** compares the requested change with that element in the committed
-Desk drawing. Other elements can still be edited. Older phones continue to read
-the same drawing and leaf fields. If the revision is unavailable or
-the drawing would exceed either face budget, the Desk remains available and
-the table reports that its drawing is unavailable. When a revision read fails
-and the faces publish, sync status reports the unavailable drawing. The next
-snapshot pass retries the read even if the page revision has stayed the same.
-Table slices use the received Desk drawing and its live card facts. Tapping a populated slice opens the table fitted to those elements.
-**Show the whole table** returns to the overview from a focused view. An empty table or a slice with no matching elements displays a
-plain note. If the drawing is unavailable, the slice displays its `alt` words, as older phones do for the `leaf` envelope. A malformed
-drawing displays the table's decode error. The optional `ids` key carries exact table element IDs.
-If even these unavailable entries cannot fit, the file fails with its actual size.
-The shared codec still checks its 800 KiB status and 8 MiB uncompressed envelope
-limits. An encoding, envelope, write or publication failure retains its own cause
-through the existing skip accounting.
-Trust reads and run encoding keep their actual failure in that accounting.
-If a Face action's readback exceeds the response budget, the signed receipt
-keeps the effect verdict and bounded refusal detail. The phone displays the
-readback notice separately. Refreshing the page reads the current state.
-Other response preparation errors leave the action
-unacknowledged. Source-key cancellation returns a failed session lookup's cause.
-Progress delivery and asset/status secret reads report their causes to transport health.
-Unchanged unresolved failure maps preserve `snapshot_skips.json` and its
-`_observedAt`; only a changed failure or proven recovery changes that file.
-For snapshot commits that write this ledger, the Mac records superseded
-publication as a typed skip reason. Doctor reads that reason as pending
-publication independently of the saved detail.
-
-An oversized outgoing transport group fails that group without shedding files;
-the page-file budget above is applied before that transport check. Unreadable
-staleness bookkeeping stays preserved and unavailable. Chat replies use the
-bridge/transcript owners across lifecycle changes without a per-chat transport
-nudge or transcript backstop read.
-All snapshot scopes hold one writer through publication and staleness bookkeeping.
-Pairing reclaim requests republication through that writer.
-Publication carries committed wire bytes and reads only unchanged files; scope selects payloads.
-CloudKit initializes the phone's local
-snapshot and mailbox directories through `enableCloudKitSnapshotCache()`.
-Response reads and retained action files run through Shared `VolumeIO`;
-`PhoneSigningIdentity` owns asynchronous signing. Snapshot pairing
-changes address the sole CloudKit cache root; connection repair reconciles only
-its local responses and transaction ledger.
-Mailbox response reads decode their outer string dictionary and canonicalize
-and verify its signature inside that same off-main operation. The main actor
-checks lifecycle, repair state and the captured pairing key before adopting
-the decoded value and verification result; missing responses stay unresolved and
-unreadable responses retain their existing error path.
-VolumeIO admits only resident regular files before reading bytes. Dataless
-placeholders report unavailable acquisition, never empty or damaged content.
-Its shared continuation releases a waiting caller on Stop or an explicitly
-inherited deadline; it adds no default deadline. Queued work that has not started
-is skipped after cancellation; issued filesystem operations retain their own
-completion and cleanup. A write whose wait ended has an unverified commit,
-never proof of non-dispatch. Off-disk copies retain their staged
-source until physical completion, even after their caller stops waiting.
-`iCloudSyncEngine+Snapshots.swift` composes refresh through Shared's `LatestRead`;
-`SnapshotReading` owns replica/byte decoding and `Transcripts` owns reconciliation/history.
-Lightweight and targeted readers share each snapshot's owner.
-Foreground, grouped, and pull-to-refresh graph reads publish through `graphRead`.
-Only graph data or read diagnostics advance publication, so an absent file
-leaves earlier in-flight reads eligible to publish.
-Activity publishes Inbox and work overview
-once through the Inbox owner before queuing Memory reads; push recovery records
-Inbox acceptance immediately. A narrow read cannot retire another snapshot's pending
-read. Every Trust reader (lightweight, Settings, provider controls and direct Trust)
-uses `trustRead`; pairing invalidation clears the phone's policy through
-its `write`, retiring pending Trust reads. Missing or damaged
-Trust reads preserve the accepted policy and report unavailable evidence. The
-phone's Settings screen draws Mac-owned rows from the shared `settings` face
-in `faces.json` and sends their actions through `faceAction`. Lifecycle guards
-protect transport/root replacement.
-Snapshot loaders return value and health together; only accepted publication updates
-the engine's diagnostics. Refresh outcomes carry the diagnostic text from that acceptance.
-The phone displays Mac-owned state without separate tool or policy authority.
-Desk kinds and statuses live in Shared. The phone derives status choices from
-that vocabulary, keeping an existing blocked value visible without offering it as a destination.
+Every contact summary and thread carries the Mac's rising `revision`, and the phone takes a reading
+only when it is not older than the newest it has taken for that contact.
 
 ## Notifications
 
-Live Activity registration cleanup writes `notifications/push_tokens.json`
-only when retirement changes the checked registration, including when the
-user has disabled Live Activities.
+The Mac decides every alert: what is owed to the user and which door rings is [the experience
+record's](EXPERIENCE.md#known); how the phone shows it, what it proves and when it leaves is in
+[phone alerts](apns-push.md); what a press does is in [Siri and notification
+actions](siri-notification-actions.md#iphone-and-ipad). The phone makes no approval or Desk alert of
+its own.
 
-The Mac's notification router owns approval, Inbox and Desk alerts. The phone
-renders their snapshots and reports snapshot health; it does not create local
-approval or Desk alerts, seed notification baselines, or retry alerts on snapshot
-refresh. `InboxStore` owns inbox refresh; `MobilePushNotifications.swift` owns the request
-for notification permission; `iCloudSyncEngine` exposes the approval snapshot's
-health (`snapshotHealth`). Permission failure is
-reported by the request, never treated as a posted alert.
-The APNS registration cache distinguishes absence from a malformed present
-record: unreadable bytes are retained and the failure is reported, without
-re-registering over that evidence. Phone announcement failures report through
-the connection/sync state and device log: the sync notice says the phone could
-not confirm the Mac heard it, and Diagnostics lists the original cause.
+Under What changed, a finished Make choice opens the version the project chose. The phone
+sends the visible row’s revision key in a signed `KnownWord` on a press or when the reader leaves.
+The Mac matches the key to the current Desk close and chosen version even before Today loads.
+An earlier phone can open the link without sending that receipt.
 
-Ordinary notifications use the keyless `NANotification.visible` CloudKit query
-subscription, with title/body built from the record even when iOS cannot run
-the app. No Apple developer account or provider key is required on the user's
-Mac. The CloudKit subscription supplies the only alert presentation path.
-The bridge marks a verified notification for this phone as handled once the
-signed receipt is accepted or a possible submission is durably recorded in the
-action ledger. The phone keeps failed handoffs for retry during full receive
-drains, with the same receipt identity for each phone and event.
-Matters addressed to the user go to the paired phone, their originating
-Telegram or Slack thread when return is allowed and the destination is known, and
-the Mac while the user is at it. With no paired phone, the Mac keeps the matter
-even while the user is away. Unreadable pairing keeps the phone destination.
-Importance governs quiet-hours holding. The router retains a due
-informational notice or approval through quiet hours and releases it when they
-end; adverse notices bypass that hold. A held phone call succeeds as recorded
-work without claiming a phone publication or display. Its receipt names the
-policy's quiet end and warns against a duplicate send;
-[held delivery](INTERNAL_WORKINGS.md) owns the result and restart contract.
-Delivery readouts name each destination, so a Mac banner or thread acceptance
-never proves phone receipt. Explicit
-phone-pinned calls still go only to the phone. Their quiet-hours exception
-requires the user's own Mac act with positive local provenance, or an actual
-nonempty current request in a verified direct conversation with the user. The
-request's origin must be verified at ingress by a paired-phone signature or a
-matching verified Telegram sender ID. A peer call or missing proof keeps the hold
-([reaching the user](INTERNAL_WORKINGS.md)).
-Recovered interaction cards use that same phone-pinned ledger path. Approval
-alerts keep the chat-tool or live ACP origin, so Slack receives them in the
-asking thread. In Telegram the thread door is the filer's single approval
-prompt, settled from its saved per-chat receipt. The prompt in an asking
-Telegram turn goes immediately because the user is already talking to the agent.
-Its phone alert still follows the router's quiet-hours policy. A failed approval
-inbox-card write owes repair without withholding the approval's alert.
-The visible subscription requires the already-indexed `direction == mac2ios`,
-excluding presence records, which have no direction or alert envelope.
-Pairing/access pages and notification readiness use checked pairing authority:
-a paired installation is ready through iCloud without direct APNS configuration.
-Readiness does not prove delivery or display; unreadable pairing stays unavailable.
-Requested results ([when and what they say](EXPERIENCE.md#a-result-notice-is-for-a-result)) are ordinary alerts: the same `NANotification` record and visible subscription, shown
-when the Mac publishes them, never held for the app's next wake. Chat, pairing and status subscriptions
-remain silent. If a Mac has optional provider credentials, direct APNS only
-wakes sync with `nativeAgentWake: notification`; no config
-is normal and is not an error.
-An APNS or subscription failure never selects another visible mechanism.
-Chat and visible-alert registrations are independent and name their own failures;
-incoming chat readiness reports only chat registration. Ordinary alerts use the
-system interruption level; the router marks a failed matter `urgent` in its
-`userInfo`, which the visible CloudKit alert does not consume; adverse
-importance bypasses the Mac's quiet-hours hold, while iPhone Focus still applies.
-The Mac retains each immutable publication before sending, so retries preserve
-its original signed timestamp and content. Unreadable or conflicting publication
-state leaves the retained bytes intact and reports unknown delivery with the
-localized error description. A retry must match the retained publication it
-sends. A send whose server acceptance is unknown leaves the delivery prediction
-open.
-Delivery receipts name the published record and optional wake; a signed phone
-receipt confirms record receipt, not a banner. Ordinary alert publication
-requires CloudKit.
-The body's delivery belief uses the live kernel's publication-failure and signed
-receipt prediction; optional APNS history cannot judge keyless notification health.
-A signed receipt older than 36 hours remains delivery history. At the time of a
-body read, expiry clears the Notifications health label to Unknown and posture
-calls for a fresh receipt. Older saved health flags load as continuity data.
-Current delivery claims require dated evidence.
-Unknown evidence clears the optional `notificationPathHealthy` projection to
-unknown; peer reachability cannot establish notification health. The shared
-`OrganismLivingBodyFile` omits that Boolean when unknown.
-See [phone alerts](apns-push.md) for the subscription contract and optional
-private APNS configuration.
+The phone silences an alert for the conversation in front or for the exact ask showing above
+the composer. A drawer or page covering Chat lets the alert through. Other alerts stay audible
+as allowed by the user's notification settings.
 
-In the foreground, a reply for the conversation currently visible in Chat
-suppresses its system banner and sound even if its chat record has not arrived
-yet. Replies to other conversations keep their alerts. A notification must name
-its session; a first reply may additionally match its exact pending correlation
-while the visible conversation awaits its new session. Missing session identity
-does not suppress an alert.
-
-The phone clears a delivered Inbox or approval alert when the matching Mac
-record confirms the item was read or put away, or the approval was decided or
-expired. An alert stays available if its item is absent from the bounded reading
-or the alert carries no item identity.
-
-Notification taps save a destination that ContentView opens once, including on
-cold launch. Chat opens the conversation named in the alert. A Desk alert
-opens the Desk page, where the user can open the task.
-Notification Reply verifies the alert's signed envelope against the current Mac
-pairing before opening the conversation and attempting to queue text. See
-[Siri and notification actions](siri-notification-actions.md#iphone-and-ipad).
-
-Mac and phone toasts use NativeAgentShared's `SystemToastCenter`, with separate
-queue instances and platform rendering. Replacing an ID cancels its prior timer;
-invalid durations replace the Mac notice with a sticky error and leave the phone
-notice sticky. Severity defaults are 3/5/8/3 seconds.
-Mac body toasts use those defaults; the window mirrors their IDs and removals
-without its own expiry. Turn activity notices stay in the turn's lifecycle
-presentation. Mac toast capsules share a glass container and keep their individual outlines in one vertical stack.
+Mac and phone toasts share `SystemToastCenter`, each with its own queue. A toast replaced under the
+same id starts its time again.
 
 ## Source map
 
 | Area | Owner |
 |---|---|
-| Shared transport and wire format | `Modules/NativeAgentShared/Sources/NativeAgentShared/DeviceSyncTransport.swift` |
-| CloudKit transport/preflight | `CloudKitDeviceTransport.swift`, `DeviceCloudKitPreflight.swift` in the same shared directory |
-| Mac chat bridge | `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/iCloud/iCloudBridge.swift` |
-| Mac pairing, snapshots and actions | `Modules/NativeAgentCore/Sources/BodyRuntime/DeviceSync/` |
-| iOS admission/delivery and CloudKit | `iOS/NativeAgentMobile/Sources/Sync/iCloud/iCloudBridge.swift`, `iCloudBridge+CloudKit.swift` |
-| iOS snapshot/action engine | `iOS/NativeAgentMobile/Sources/iCloudSyncEngine+*.swift` |
-| iOS chat and share import | `iOS/NativeAgentMobile/Sources/ChatStore+*.swift` |
-| Voice-note capture and recognition | `VoiceInputController.swift`, `MobileSpeechAnalyzer.swift`, `ComposerVoiceMicrophone.swift` in iOS Sources |
-| Hands-free talk and voice | `TalkModeController.swift`, `MobileTalkAudio.swift`, `TalkModeView.swift`, `ChatStore+ReplyObservation.swift`; `LiveActivityShared/PhoneTalkAttributes.swift`, `LiveActivity/PhoneTalkWidget.swift`, `ControlSupport/MobileTalkRoute.swift` under iOS; `ProviderRouting/MultimodalTTS/MultimodalTTS+VoiceSelection.swift` owns Mac voice identity |
-| Shared voice-note presentation | `Modules/NativeAgentShared/Sources/NativeAgentShared/Transcript/VoiceNoteBubble.swift`; phone `MobileTranscriptAttachments.swift`, Mac `Sources/NativeAgentFace/Transcript/TranscriptAttachmentViews.swift` |
-| Phone senses, setup and preferences | `iOS/NativeAgentMobile/Sources/PhoneSenses/PhonePlaces.swift`, `PhoneSenses.swift`, `PhoneBodyReadings.swift`; shared `PhonePlaceEvent.swift`, `PhoneSenseEvent.swift`; `BodyRuntime/PhoneSync/PhoneSensesGuide.swift` reads setup and exact steps on the pairing page |
-| Evidence of user presence at the Mac | `MacNerves/MacPerception/PersonPresence.swift`; `PersistenceCore/DeviceSyncState/PhoneSenseHistory.swift`, `PhonePlaceHistory` in `PersistenceCore.swift`; admission in `BodyRuntime/DeviceSync/ICloudReceiving.swift` |
-`SharedChatInbox` hands items from the Share sheet to Chat.
-[Share extension](ios-sharing.md)
+| Shared transport and wire format | `DeviceSync/` in NativeAgentShared: `CloudKitDeviceTransport`, `BridgeMessage`, `DeviceCloudKitPreflight` |
+| The conversation's zone | `DeviceSync/Zone/` in NativeAgentShared (names, sealed things, the store, the reads and `UserPen`); `BodyRuntime/PhoneSync/Zone/` on the Mac; `Sources/Sync/Conversation/` on the phone; `NotificationSupport/ConversationHold.swift` for both phone processes |
+| Mac pairing, snapshots, actions and letters | `Modules/NativeAgentCore/Sources/BodyRuntime/PhoneSync/`, the letters in its `iCloud/` |
+| The phone's side of the link | `iOS/NativeAgentMobile/Sources/Sync/iCloud/`; pages and actions in `Sources/Sync/iCloudSyncEngine+*.swift` |
+| Phone chat | `iOS/NativeAgentMobile/Sources/Chat/`; its screen and drawer in `Sources/Room/` |
+| Attach menu and picture preparation | `MobileAttachmentMenu.swift`, `PhoneCamera.swift`; `MobileChatAttachmentPreparation.swift` sizes a picture for Chat or the photo request and keeps when it was taken (`PictureTaken`), and where only while the Location sense is on; a picture chosen in Files keeps its own size and bytes, with only the place taken out |
+| Voice | `iOS/NativeAgentMobile/Sources/Voice/`; `ControlSupport/VoicePressIntent.swift`; `LiveActivity/PhoneVoiceWidget.swift`; `Speech/` in NativeAgentShared, which the Mac uses too |
+| One glance | `ControlSupport/PhoneGlance.swift`, `Controls/PhoneGlanceWidget.swift`, `Sources/TurnActivity/PhoneGlanceFacts.swift` |
+| Phone senses and presence | `iOS/NativeAgentMobile/Sources/PhoneSenses/`; on the Mac `PhoneSensesGuide.swift`, `PersonPresence.swift`, `PhoneSenseHistory.swift`, `PhonePlaceHistory.swift` |

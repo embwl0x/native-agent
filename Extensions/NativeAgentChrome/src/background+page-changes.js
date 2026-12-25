@@ -86,7 +86,7 @@ export async function drainSiteChanges(tabId) {
         else if (error.code !== "tab_not_owned") {
           if (error.code === "page_agent_unavailable" || error.code === "page_agent_loading") {
             stream.waitingFrameId = error.details?.frameId ?? stream.frameId;
-            if (error.code === "page_agent_unavailable") readyPageFrames.get(tabId)?.delete(stream.waitingFrameId);
+            if (error.code === "page_agent_unavailable" && stream.waitingFrameId !== 0) readyPageFrames.get(tabId)?.delete(stream.waitingFrameId);
             stream.pending = true;
           }
           sendEvent("page.change_unavailable", {
@@ -112,5 +112,5 @@ function pageHasArrived(tabId) {
   const top = readyPageFrames.get(tabId)?.get(0);
   if (!top?.documentId) return false;
   const arrival = pageLoads.arrival(tabId, top.documentId, top.url);
-  return Boolean(arrival && !arrival.error);
+  return Boolean(arrival?.by);
 }

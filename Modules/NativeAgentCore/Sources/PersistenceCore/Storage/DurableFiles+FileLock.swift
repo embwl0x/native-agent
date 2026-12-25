@@ -2,9 +2,9 @@ import Foundation
 import Darwin
 import NativeAgentCore
 import Synchronization
-// Blueprint: | `DurableFiles+FileLock.swift` | Acquire and release asynchronous sidecar locks with cancellation |
+// Blueprint: | `DurableFiles+FileLock.swift` | `withFileLock`: the file's line in this process, and for a file outside the held root its sidecar too, waited for by the head of the line alone |
 
-private final class SidecarWait: Sendable {
+final class SidecarWait: Sendable {
     private typealias Waiter = CheckedContinuation<Result<Void, FileLockError>, Never>
     private struct State: ~Copyable {
         var fd: OwnedFD?
@@ -25,7 +25,9 @@ private final class SidecarWait: Sendable {
             await withCheckedContinuation { start($0) }
         } onCancel: { leave() }
         try result.get()
-        return state.withLock { $0.fd.take()! }
+        let fd = state.withLock { $0.fd.take()! }
+        guard !Task.isCancelled else { throw .cancelled }
+        return fd
     }
 
     private func start(_ continuation: Waiter) {
@@ -81,10 +83,21 @@ public extension DurableFiles {
         life: TurnDeadline? = nil,
         _ body: @Sendable () async throws -> T
     ) async throws -> T {
-        let lockPath = targetPath.path + ".lock"
-        if let result = try await FileLockScope.withHeldLock(at: lockPath, body) { return result }
+        let place = try FileQueue.Place(targetPath)
+        if let result = try await FileLockScope.withHeldLock(at: place.key, body) { return result }
+        let turn: FileQueue.Turn
+        if let free = FileQueue.now(place.key) { turn = consume free }
+        else if tryingOnce { throw FileLockError.busy(path: place.path) }
+        else { turn = try await FileQueue.wait(place.key) }
+        guard let sidecar = place.sidecar else {
+            return try await FileLockScope.withAcquiredLock(consume turn, sidecar: nil, at: place.key, body)
+        }
+        let held = try await acquire(sidecar, beside: targetPath, tryingOnce: tryingOnce, life: life)
+        return try await FileLockScope.withAcquiredLock(consume turn, sidecar: consume held, at: place.key, body)
+    }
+
+    private static func acquire(_ lockPath: String, beside targetPath: URL, tryingOnce: Bool, life: TurnDeadline?) async throws -> OwnedFD {
         let parent = (lockPath as NSString).deletingLastPathComponent
-        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
         var attempts = 0
         while true {
             attempts += 1
@@ -104,15 +117,12 @@ public extension DurableFiles {
                 do { held = try await wait.acquire() }
                 catch FileLockError.cancelled { throw CancellationError() }
             } else { held = consume opened }
-            let fd = held.raw
-            guard try sidecarIsCurrent(fd, at: lockPath) else {
-                if attempts >= 8 {
-                    throw FileLockError.sidecarReplaced(path: lockPath)
-                }
+            guard try sidecarIsCurrent(held.raw, at: lockPath) else {
+                if attempts >= 8 { throw FileLockError.sidecarReplaced(path: lockPath) }
                 continue
             }
-            markHolder(fd)
-            return try await FileLockScope.withAcquiredLock(consume held, at: lockPath, body)
+            markHolder(held.raw)
+            return held
         }
     }
 }

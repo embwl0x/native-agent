@@ -2,23 +2,29 @@
 import Foundation
 import Darwin
 
-// Only marked table bodies are generated. Headings, prose and policy stay put.
 var arguments = Array(CommandLine.arguments.dropFirst())
 var check = false
+var fill = false
+var words: [String] = []
 var given = FileManager.default.currentDirectoryPath
 while !arguments.isEmpty {
     switch arguments.removeFirst() {
     case "--check": check = true
+    case "--fill": fill = true
     case "--repo":
         guard !arguments.isEmpty else { fatalError("--repo requires a path") }
         given = arguments.removeFirst()
     case "--help", "-h":
         print("""
-            Usage: swift script/generate_architecture_blueprint.swift [--check] [--repo PATH]\nGenerate source-owned tables, or check equality, coverage and \
-            architecture policy.
+            Usage: swift script/generate_architecture_blueprint.swift [WORD ...] [--check | --fill] [--repo PATH]
+            Print the source map, or only the rows whose path or responsibility holds every WORD.
+            --check  verify that every source file has its row and a table, and the architecture policy
+            --fill   write the rows into the document's tables, as the public export does
             """)
         exit(0)
-    case let argument: fatalError("unknown argument: \(argument)")
+    case let argument:
+        guard !argument.hasPrefix("-") else { fatalError("unknown argument: \(argument)") }
+        words.append(argument.lowercased())
     }
 }
 // realpath, not resolvingSymlinksInPath: Foundation maps /private/tmp back to /tmp, while the enumerator hands back /private/tmp paths.
@@ -123,32 +129,33 @@ if !missing.isEmpty {
 let begin = "<!-- BEGIN GENERATED BLUEPRINT: "
 let end = "<!-- END GENERATED BLUEPRINT -->"
 var output: [String] = []
+var emptied: [String] = []
 var selected: Set<String> = []
 var inside = false
 var body: [String] = []
 var generatedRows: [String] = []
+let paths = rows.keys.sorted()
+let byDirectory = Dictionary(grouping: paths) { ($0 as NSString).deletingLastPathComponent + "/" }
 for line in original.components(separatedBy: "\n") {
     if line.hasPrefix(begin), line.hasSuffix(" -->") {
         guard !inside else { fatalError("nested Blueprint region") }
         inside = true
         output.append(line)
+        emptied.append(line)
         body = []
         generatedRows = []
-        // Directory selectors match basenames; globs partition existing family tables.
         let selectors = line.dropFirst(begin.count).dropLast(4).split(separator: " ").map(String.init)
-        for path in rows.keys.sorted() {
+        let included = selectors.filter { !$0.hasPrefix("!") }
+        let excluded = selectors.filter { $0.hasPrefix("!") }.map { String($0.dropFirst()) }
+        let candidates = included.count == 1 && included[0].hasSuffix("/") ? byDirectory[included[0]] ?? [] : paths
+        for path in candidates {
+            let row = rows[path]!
             let directory = (path as NSString).deletingLastPathComponent + "/"
-            let qualified = rows[path]!.hasPrefix("| `\(path)` | ")
-            let included = selectors.filter { !$0.hasPrefix("!") }.contains {
-                (!qualified && $0 == directory) || fnmatch($0, path, FNM_PATHNAME) == 0
-            }
-            let excluded = selectors.filter { $0.hasPrefix("!") }.contains {
-                fnmatch(String($0.dropFirst()), path, FNM_PATHNAME) == 0
-            }
-            if included && !excluded {
-                guard selected.insert(path).inserted else { fatalError("Blueprint file selected twice: \(path)") }
-                generatedRows.append(rows[path]!)
-            }
+            guard included.contains(where: {
+                ($0 == directory && !row.hasPrefix("| `\(path)` | ")) || fnmatch($0, path, FNM_PATHNAME) == 0
+            }), !excluded.contains(where: { fnmatch($0, path, FNM_PATHNAME) == 0 }) else { continue }
+            guard selected.insert(path).inserted else { fatalError("Blueprint file selected twice: \(path)") }
+            generatedRows.append(row)
         }
     } else if line == end {
         guard inside else { fatalError("unmatched Blueprint end marker") }
@@ -159,21 +166,24 @@ for line in original.components(separatedBy: "\n") {
                 if !inserted { output += generatedRows; inserted = true }
             } else {
                 output.append(row)
+                emptied.append(row)
             }
         }
         if !inserted { output += generatedRows }
         output.append(line)
+        emptied.append(line)
     } else if inside {
         body.append(line)
     } else {
         output.append(line)
+        emptied.append(line)
     }
 }
 guard !inside, selected == Set(rows.keys) else { fatalError("unclosed region or unplaced Blueprint lines: \(Set(rows.keys).subtracting(selected).sorted())") }
 let generated = output.joined(separator: "\n")
 if check {
-    guard generated == original else {
-        fputs("[blueprint] generated tables differ; run swift script/generate_architecture_blueprint.swift\n", stderr)
+    guard original == emptied.joined(separator: "\n") || original == generated else {
+        fputs("[blueprint] the document's tables must be empty, or filled whole with --fill\n", stderr)
         exit(1)
     }
     var errors: [String] = []
@@ -187,10 +197,20 @@ if check {
         exit(1)
     }
     print("[blueprint] complete source-owned tables and \(scope.rules.count) policy rules checked; behavioral prose is not type-checked")
-} else if generated != original {
-    try generated.write(to: document, atomically: true, encoding: .utf8)
+    print("[blueprint] checked \(selected.count) source-owned rows")
+} else if fill {
+    if generated != original { try generated.write(to: document, atomically: true, encoding: .utf8) }
+    print("[blueprint] filled \(selected.count) source-owned rows")
+} else {
+    var folder = ""
+    for path in paths {
+        let row = rows[path]!
+        guard words.allSatisfy({ path.lowercased().contains($0) || row.lowercased().contains($0) }) else { continue }
+        let directory = (path as NSString).deletingLastPathComponent
+        if directory != folder { print("\n" + directory + "/"); folder = directory }
+        print(row)
+    }
 }
-print("[blueprint] \(check ? "checked" : "generated") \(selected.count) source-owned rows")
 
 func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
     regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) != nil

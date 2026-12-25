@@ -1,13 +1,14 @@
 import Foundation
 import NativeAgentCore
 import Synchronization
-// Blueprint: | `ProviderStreamGuard.swift` | Provider attempt lifetime, output accounting and reconnect settlement |
+// Blueprint: | `ProviderStreamGuard.swift` | Provider attempt lifetime, every sign of life as movement, output accounting and the next ask of an unanswered request |
 
 public enum ProviderStreamGuard {
     public typealias PresentAttempt = @Sendable (_ id: UUID, _ started: Bool) -> Void
 
     public static func wrap(
         providerId: String, model: String, request: LLMCallTraceRecorder.Receipt, call: LLMCall,
+        requiresNetworkPath: Bool, readmit: @escaping @Sendable () async throws -> Void,
         presentAttempt: PresentAttempt? = nil,
         makeUpstream: @escaping @Sendable (LLMCall) -> AsyncThrowingStream<LLMMessageStreamEvent, Error>
     ) -> AsyncThrowingStream<LLMMessageStreamEvent, Error> {
@@ -17,18 +18,22 @@ public enum ProviderStreamGuard {
             let budget = call.preview ? nil : call.turn?.tokenBudget
             let producer = Task {
                 do {
-                    var priorFailure: Error?
+                    var waited = false
                     while true {
+                        if waited { try await readmit() }
                         do { try await budget?.beginRequest() }
-                        catch let spent as TurnTokenBudget.Spent { throw priorFailure ?? spent }
+                        catch let spent as TurnTokenBudget.Spent { throw recovery.refused(by: spent) }
                         var outputTokens: Int?
                         var mayHaveProducedOutput = false
                         defer { budget?.finishRequest(reportedOutputTokens: outputTokens, mayHaveProducedOutput: mayHaveProducedOutput) }
-                        try await recovery.beforeRequest(call)
+                        waited = try await recovery.waitedBeforeRequest(call, requiresNetworkPath: requiresNetworkPath)
+                        if waited { continue }
+                        await call.lifetime.asking?()
                         let admitted = Mutex(false)
                         let sending = Mutex(false)
                         let rejected = Mutex(false)
                         let retryAfter = Mutex<Int?>(nil)
+                        let heard = Mutex<ContinuousClock.Instant?>(nil)
                         let attemptWork = budget.map { _ in ProviderReplyWork() }
                         let attemptPresentation = Mutex((started: false, finished: false))
                         let attemptID = presentAttempt.map { _ in UUID() }
@@ -48,6 +53,15 @@ public enum ProviderStreamGuard {
                                 }
                             }
                         }
+                        wireCall.lifetime.activity = {
+                            let now = ContinuousClock.now
+                            let isQuiet = heard.withLock { last -> Bool in
+                                if let last, now - last < .seconds(1) { return false }
+                                last = now
+                                return true
+                            }
+                            if isQuiet { continuation.yield(.keepAlive) }
+                        }
                         let upstreamAdmission = call.lifetime.admitted
                         wireCall.lifetime.admitted = {
                             admitted.withLock { $0 = true }
@@ -58,14 +72,15 @@ public enum ProviderStreamGuard {
                             if let http = response as? HTTPURLResponse {
                                 rejected.withLock { $0 = !(200..<300).contains(http.statusCode) }
                             }
-                            retryAfter.withLock { $0 = parseRetryAfterSeconds(from: response) }
+                            retryAfter.withLock { $0 = ProviderWait(from: response)?.seconds }
                             upstreamResponse?(response)
                         }
                         let held = wireCall
                         try Task.checkCancellation()
                         if call.replyWork?.isStopped == true { throw CancellationError() }
-                        let startedAt = ProcessInfo.processInfo.systemUptime
-                        let receipt = LLMCallTraceRecorder.Tally(request)
+                        var attempt = request
+                        attempt.startedAt = .now
+                        let receipt = LLMCallTraceRecorder.Tally(attempt)
                         var producedOutput = false
                         let terminalError: Error?
                         do {
@@ -74,11 +89,8 @@ public enum ProviderStreamGuard {
                                 let upstream = LLMCallTraceRecorder.$requestRecorded.withValue(receipt) { makeUpstream(held) }
                                 for try await event in upstream {
                                     try Task.checkCancellation()
-                                    switch event {
-                                    case .textDelta(let text): if !text.isEmpty { producedOutput = true }
-                                    case .toolCall: producedOutput = true
-                                    case .keepAlive, .callInput, .toolBoundary, .replyTextSettled: break
-                                    }
+                                    heard.withLock { $0 = ContinuousClock.now }
+                                    producedOutput = producedOutput || event.producesOutput
                                     continuation.yield(event)
                                 }
                                 try Task.checkCancellation()
@@ -102,22 +114,21 @@ public enum ProviderStreamGuard {
                             }
                         }
                         outputTokens = receipt.withLock { $0.wireUsage.outputTokens }
+                        let unsent = !admitted.withLock { $0 } && terminalError.map(ProviderFailure.unreached) == true
                         mayHaveProducedOutput = terminalError == nil || producedOutput || admitted.withLock { $0 }
-                            || (sending.withLock { $0 } && !rejected.withLock { $0 }
-                                && !(terminalError.map(ProviderFailure.unreached) ?? false))
+                            || (sending.withLock { $0 } && !rejected.withLock { $0 } && !unsent)
                         let failure = terminalError.map {
-                            recovery.failed($0, admitted: admitted.withLock { $0 }, retryAfter: retryAfter.withLock { $0 })
+                            recovery.failed($0, admitted: admitted.withLock { $0 }, producedOutput: producedOutput,
+                                            retryAfter: retryAfter.withLock { $0 })
                         }
-                        if failure.map({ recovery.unsent($0) }) != true {
+                        if !unsent {
                             await recorder.recordEnd(call: held, provider: providerId, model: model,
-                                startedAt: startedAt, receipt: receipt, error: terminalError)
+                                receipt: receipt, error: terminalError)
                         }
                         if let failure {
                             try Task.checkCancellation()
                             if call.replyWork?.isStopped == true { throw CancellationError() }
-                            if producedOutput || failure is ProviderRecovery.Stopped || failure is CancellationError
-                                || ProviderRecoveryPolicy.reconnect(failure) == nil { throw failure }
-                            priorFailure = failure
+                            guard recovery.asksAgain, !producedOutput else { throw failure }
                             continue
                         }
                         break

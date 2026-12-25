@@ -6,7 +6,7 @@ import NativeAgentCore
 import NativeAgentShared
 import Observation
 import PersistenceCore
-// Blueprint: | `BodySettingsPreferences.swift` | Body dispatcher preference projection and declaration reads |
+// Blueprint: | `BodySettingsPreferences.swift` | Body dispatcher preference projection and declaration reads; a publish names the keys that changed to the Settings page |
 
 @MainActor
 enum BodySettingsPreferences {
@@ -19,11 +19,19 @@ enum BodySettingsPreferences {
          SimpleViewMode.key: .string(SimpleViewMode.simple), HazeColor.key: .string(HazeColor.defaultValue.rawValue),
          AppearanceController.preferenceKey: .bool(true),
          "voiceAutoRead": .bool(false),
-         "nativeagent.showTour": .bool(false), ShotgunController.enabledKey: .bool(true),
+         ShotgunController.enabledKey: .bool(true),
          ShotgunShortcut.storageKey: .string(ShotgunShortcut.defaultValue.rawValue), MoodTintPreference.key: .bool(true),
-         "studioWanderEnabled": .bool(true), "cognitiveSubstrateEnabled": .bool(true), "chatFileAccess": .string("auto"),
+         OwnWork.key: .string(OwnWork.whenever.rawValue), "cognitiveSubstrateEnabled": .bool(true), "chatFileAccess": .string("auto"),
          WindowFollowsPreference.key: .bool(true), GlassLook.key: .string(GlassLook.standardWord)]
         return declared.merging(WorkPaneSnapshot.Preferences.bodyDefaults) { _, paneDefault in paneDefault }
+    }
+
+    static func reconcileComposer(_ engine: NativeAgentEngine) async {
+        let key = ShotgunController.enabledKey
+        let current = await readPreferences([key], declared: declaredPreferences)
+        if current.values[key] != publishedPreferences?.values[key] || current.issues[key] != publishedPreferences?.issues[key] {
+            await publishPreferences(engine: engine, keys: [key])
+        }
     }
 
     @discardableResult
@@ -39,12 +47,15 @@ enum BodySettingsPreferences {
         let declared = declaredPreferences
         let keys = preferenceKeys.union(declared.keys)
         let feed = engine.settingsFeed
+        var changed: Set<String> = []
         let reading = await preferenceRead.read({ await readPreferences(keys, declared: declared) }, publish: { reading in
             guard reading != publishedPreferences else { return }
+            let held = publishedPreferences ?? .init()
+            changed = keys.filter { held.values[$0] != reading.values[$0] || held.issues[$0] != reading.issues[$0] }
             publishedPreferences = reading
             feed.updatePreferences(reading.values, issues: reading.issues, declared: declared)
-            NotificationCenter.default.post(SettingsFaceChange.PlatformDidChange())
         })
+        await engine.settingsChanged(changed)
         return reading.values
     }
 

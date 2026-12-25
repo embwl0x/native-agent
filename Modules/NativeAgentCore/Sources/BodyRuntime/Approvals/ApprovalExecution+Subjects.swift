@@ -42,28 +42,21 @@ extension ApprovalExecution {
                     context: MemoryWriteContext(turn: nil, senseReads: nil, telling: nil))
                 if application.stale {
                     return .init(action: .object(["op": .string("rem_proposal_stale"), "proposalId": .string(proposalID), "error": .string("stale")]),
-                        detail: "Standing lesson stale — its source correction changed before application. Nothing was added to GROWTH or graduated.")
+                        detail: "The memory this came from changed before it was approved, so nothing was kept.")
                 }
-                do {
-                    try await REMLessonOrigin.record(application.row,
-                        memory: MemoryStore.resolvedOwner(dataRoot: dataRoot), dataRoot: dataRoot)
-                } catch {
-                    await RepairOwed.owe(dataRoot, id: "rem.origin:" + proposalID, kind: .run,
-                        operation: "rem.origin:" + proposalID, owner: "REM lesson origin",
-                        words: error.localizedDescription, lever: "Record the approved proposal's origin without applying its lesson again.").value
-                }
+                try await REMLessonOrigin.record(application.row, memory: MemoryStore.resolvedOwner(dataRoot: dataRoot), dataRoot: dataRoot)
                 return .init(action: .object(["op": .string("rem_proposal_approve"), "proposalId": .string(proposalID),
                     "growthAppended": .bool(application.growthAppended)]),
-                    detail: application.growthAppended ? "REM proposal approved — lesson added to GROWTH and sources graduated"
-                        : "REM proposal approved — existing GROWTH lesson and source graduation reconciled")
+                    detail: application.growthAppended ? "The agent keeps this in mind from now on."
+                        : "The agent already keeps this in mind.")
             case "denied":
                 _ = try await store.applyDenial(proposalId: proposalID, reason: "denied via approval inbox")
                 return .init(action: .object(["op": .string("rem_proposal_deny"), "proposalId": .string(proposalID)]),
-                    detail: "REM proposal denied — tombstoned")
+                    detail: "It was let go and will not be offered again.")
             case "canceled":
                 try await store.clearApprovalStamp(proposalId: proposalID)
                 return .init(action: .object(["op": .string("rem_proposal_cancel"), "proposalId": .string(proposalID)]),
-                    detail: "REM proposal canceled — left pending for a fresh card")
+                    detail: "It will be offered again.")
             default: throw ApprovalInboxError.malformedResponse("invalid REM decision: \(decision)")
             }
         }

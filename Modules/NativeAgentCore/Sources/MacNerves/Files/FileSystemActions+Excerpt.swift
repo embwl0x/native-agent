@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `FileSystemActions+Excerpt.swift` | Numbered lines and whole-source line search of one file; a position seeks its continuation and follows its lineage without rescanning |
+// Blueprint: | `FileSystemActions+Excerpt.swift` | Numbered lines, the last complete lines and whole-source line search of one file; a position seeks its continuation and follows its lineage without rescanning |
 extension FileSystemActions {
     static let excerptPageBytes = 24_000
 
@@ -34,29 +34,36 @@ extension FileSystemActions {
         var bytes = 0
         var version: String
         var size = 0
-        var matches = 0
-        var next: Int?
+        var search: LineSearch?
         var positionByte = 0
         var positionLine = 0
         var stopped = false
+        var starts: [Int] = []
     }
 
     static func excerptRecordSize(_ text: String) -> Int {
         ((try? JSONValue.string(text).serialize(pretty: false).utf8.count) ?? text.utf8.count) + 64
     }
 
-    static func fileExcerpt(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, pageBytes: Int = FileSystemActions.excerptPageBytes) -> JSONValue {
+    static func excerptLines(_ input: [String: JSONValue], _ reach: Reach) -> Int {
+        let asked = (input["max_lines"] ?? .null) == .null ? nil : safeInt(input["max_lines"], default: 80)
+        return reach.rows(input["tail"] == .bool(true) ? asked ?? 80 : asked, usual: 80, most: 240)
+    }
+
+    package static func fileExcerpt(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, pageBytes: Int? = nil,
+        reader: VisionKitTextRecognizer = .init(), within folder: URL? = nil,
+        held: HeldLines? = nil) async -> JSONValue {
         let rawPath = input["path"]?.stringValue ?? ""
         if rawPath.isEmpty { return errResult("path is required", code: "bad_input") }
         guard let startLineRaw = safeInt(input["start_line"], default: 1),
-              let maxLinesRaw = safeInt(input["max_lines"], default: 80) else {
+              safeInt(input["max_lines"], default: 80) != nil else {
             return errResult("start_line and max_lines must be integers", code: "bad_input")
         }
         guard startLineRaw <= ExcerptPosition.limit else {
             return errResult("start_line is beyond any readable file.", code: "bad_input")
         }
-        let startLine = max(1, startLineRaw)
-        let maxLines = max(1, min(maxLinesRaw, 240))
+        var startLine = max(1, startLineRaw)
+        let reach = ctx.turn?.reach ?? .mind, maxLines = excerptLines(input, reach)
         for key in ["query", "version", "position"] {
             switch input[key] {
             case nil, .null?, .string?: break
@@ -64,27 +71,13 @@ extension FileSystemActions {
             }
         }
         let query = input["query"]?.stringValue ?? ""
-        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
-        let expectedVersion = input["version"]?.stringValue ?? ""
+        let asking = !query.allSatisfy(\.isWhitespace)
+        var expectedVersion = input["version"]?.stringValue ?? ""
         let hasStartLine = (input["start_line"] ?? .null) != .null
-        var requested: ExcerptPosition?
-        var follow = false
-        if let text = input["position"]?.stringValue, !text.isEmpty {
-            guard let parsed = ExcerptPosition(text) else {
-                return errResult("position must be copied unchanged from a previous reading's position.", code: "bad_input")
-            }
-            follow = expectedVersion.isEmpty && !hasStartLine
-            guard follow || (parsed.version == expectedVersion && parsed.line + 1 == startLine) else {
-                return errResult("""
-                    Copy next unchanged: a position continues alone, or with the start_line and version the same next gave it.
-                    """, code: "bad_input")
-            }
-            requested = parsed
-        }
-        if !terms.isEmpty && startLine > 1 && expectedVersion.isEmpty {
-            return errResult("Continue a search with its returned start_line and version.", code: "bad_input")
-        }
         let resolved = resolvePath(rawPath, repoRoot: ctx.repoRoot, workspaceRoot: ctx.workspaceRoot)
+        if let folder, NativeAgentWorkspaceRoot.relativePath(resolved.path, under: folder.path) == nil {
+            return errResult("This entry leads outside the folder.", code: "outside_folder")
+        }
         let allowed = allowedRoots(ctx)
         if !allowed.isEmpty && !isWithinRoots(resolved, allowed) {
             return errResult(
@@ -95,23 +88,60 @@ extension FileSystemActions {
         if isSensitiveDataPath(resolved, ctx) {
             return errResult("Path '\(resolved.path)' is under a sensitive data sub-tree.", code: "path_not_allowed")
         }
+        if let refusal = readingOff(resolved, ctx) { return refusal }
         do {
             guard let isDirectory = try readPathIsDirectory(resolved) else {
                 return errResult("File not found: \(resolved.path)", code: "file_not_found", path: resolved, pathKind: "missing")
             }
             if isDirectory {
                 let pattern = input["match"]?.stringValue ?? ""
-                guard !pattern.isEmpty, !terms.isEmpty else {
+                guard !pattern.isEmpty, asking else {
                     return errResult("""
                         Not a file: \(resolved.path). To search the files in this folder, pass match (a file pattern such as "*.log") \
                         and query to files.read.
                         """, code: "wrong_path_kind", path: resolved, pathKind: "directory")
                 }
                 if ctx.readOptions.metadataOnly { return .object(["ok": .bool(true), "path": .string(resolved.path), "bytes": .int(0)]) }
-                return searchFolder(resolved, pattern: pattern, input: input, ctx)
+                return await searchFolder(resolved, pattern: pattern, input: input, ctx, reader: reader)
             }
         } catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
         catch { return errResult(error.localizedDescription, code: "read_failed") }
+        if input["after"]?.stringValue?.isEmpty == false {
+            return errResult("That folder search now points to a file.", code: "continuation_unavailable")
+        }
+        let tail = input["tail"] == .bool(true)
+        let kind = MacDocumentRead.fileKind(resolved.path)
+        if kind == .pdf || kind == .word {
+            if tail { return errResult("tail needs a plain text file.", code: "bad_input") }
+            do {
+                let handle = try openRegularReadHandle(resolved)
+                defer { try? handle.close() }
+                return await document(resolved, kind: kind, input: input, ctx: ctx, handle: handle, reader: reader, pageBytes: pageBytes,
+                                      held: held)
+            } catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
+            catch { return errResult(error.localizedDescription, code: "read_failed") }
+        }
+        var requested: ExcerptPosition?
+        var follow = false
+        if let text = input["position"]?.stringValue, !text.isEmpty, !ctx.readOptions.metadataOnly {
+            guard let parsed = ExcerptPosition(text) else {
+                return errResult("position must be copied unchanged from a previous reading's position.", code: "bad_input")
+            }
+            if folder != nil, expectedVersion.isEmpty, !hasStartLine {
+                expectedVersion = parsed.version
+                startLine = parsed.line + 1
+            }
+            follow = folder == nil && expectedVersion.isEmpty && !hasStartLine
+            guard follow || (parsed.version == expectedVersion && parsed.line + 1 == startLine) else {
+                return errResult("""
+                    Copy next unchanged: a position continues alone, or with the start_line and version the same next gave it.
+                    """, code: "bad_input")
+            }
+            requested = parsed
+        }
+        if asking && startLine > 1 && expectedVersion.isEmpty {
+            return errResult("Continue a search with its returned start_line and version.", code: "bad_input")
+        }
         let changed = errResult("""
             The file changed during this read; a consistent excerpt could not be established. Retry the selection. If it came from a \
             search, repeat that search because line positions may have moved.
@@ -146,8 +176,24 @@ extension FileSystemActions {
                     from = requested
                 }
             }
-            scan = try readExcerptWindow(handle: handle, path: resolved, startLine: startLine, maxLines: maxLines, terms: terms,
-                expectedVersion: expectedVersion, from: from, follow: follow, pageBytes: pageBytes)
+            let room = pageBytes ?? reach.bytes(excerptPageBytes)
+            var tailEnd: Int?
+            if tail {
+                let count = try readExcerptWindow(handle: handle, path: resolved, startLine: 1, maxLines: maxLines, query: nil,
+                    expectedVersion: expectedVersion, from: nil, follow: false, pageBytes: room, endsAtPage: false, countingTail: true)
+                tailEnd = count.positionByte
+                let skipped = count.total - count.starts.count
+                let start = count.starts.isEmpty ? 0 : count.starts[count.total % count.starts.count]
+                from = ExcerptPosition(device: identity.device, inode: identity.inode, byte: start, line: skipped,
+                    size: count.size, version: count.version)
+                expectedVersion = count.version
+                startLine = skipped + 1
+            }
+            scan = try readExcerptWindow(handle: handle, path: resolved, startLine: startLine, maxLines: maxLines, query: asking ? query : nil,
+                expectedVersion: expectedVersion, from: from, follow: follow || tail, pageBytes: room, endsAtPage: reach.isCode, tailEnd: tailEnd)
+            if tail, scan.stopped {
+                return errResult("The last lines exceed one page. Reduce max_lines.", code: "excerpt_too_large")
+            }
         } catch is CancellationError {
             return errResult("The read stopped before it finished.", code: "cancelled")
         } catch let failure as FileReadFailure {
@@ -159,92 +205,91 @@ extension FileSystemActions {
         let position = ExcerptPosition(device: identity.device, inode: identity.inode, byte: scan.positionByte,
             line: scan.positionLine, size: scan.size, version: scan.version).text
         if follow, let from {
-            return followedExcerpt(scan, from: from, continued: continued, position: position,
-                rawPath: rawPath, resolved: resolved, query: query, terms: terms, maxLines: maxLines)
+            var reading = followed(scan, from: from, continued: continued, position: position,
+                rawPath: rawPath, resolved: resolved, query: query, maxLines: maxLines)
+            do { try await scan.search?.suggest(in: &reading, ctx.readOptions.search, held: held) }
+            catch { return errResult("I stopped searching.", code: "cancelled") }
+            return reading.read
         }
         let total = scan.total
         let startIdx = min(startLine - 1, total)
-        let endIdx = min(total, startIdx + maxLines)
-        let nextLine = terms.isEmpty ? (endIdx < total ? endIdx + 1 : nil) : scan.next
+        let endIdx = scan.lines.last?.number ?? total
+        let nextLine = !asking ? (endIdx < total ? endIdx + 1 : nil) : scan.search?.resume?.record.line
         var next: [String: JSONValue] = ["path": .string(rawPath), "max_lines": .int(Int64(maxLines)),
             "version": .string(scan.version), "position": .string(position)]
         if let nextLine { next["start_line"] = .int(Int64(nextLine)) }
-        if !terms.isEmpty { next["query"] = .string(query) }
-        var result: [String: JSONValue] = [
-            "ok": .bool(true),
-            "path": .string(resolved.path),
-            "start_line": .int(Int64(total > 0 ? startIdx + 1 : 1)),
-            "read_mode": .string("lines"),
-            "status": .string("ok"),
-            "end_line": .int(Int64(endIdx)),
-            "total_lines": .int(Int64(total)),
-            "version": .string(scan.version),
-            "position": .string(position),
-            "truncated": .bool(nextLine != nil),
-            "has_more": .bool(nextLine != nil),
-            "next": nextLine != nil ? .object(next) : .null,
-        ]
-        if terms.isEmpty {
-            result["excerpt"] = .string(scan.lines.map { "\($0.number): \($0.text)" }.joined(separator: "\n"))
+        if asking { next["query"] = .string(query) }
+        var reading = lines(scan, in: resolved, position: position, query: query)
+        reading.totalLines = total
+        reading.truncated = nextLine != nil
+        reading.hasMore = nextLine != nil
+        reading.next = nextLine != nil ? .object(next) : nil
+        if !asking {
+            reading.startLine = total > 0 ? startIdx + 1 : 1
+            reading.endLine = endIdx
         } else {
-            result["query"] = .string(query)
-            result["records"] = .array(scan.lines.map { .object(["line": .int(Int64($0.number)), "text": .string($0.text)]) })
-            result["start_line"] = scan.lines.first.map { .int(Int64($0.number)) } ?? .null
-            result["end_line"] = scan.lines.last.map { .int(Int64($0.number)) } ?? .null
+            let skipped = from?.line ?? startIdx
             var coverage: [String: JSONValue] = ["searched_bytes": .int(Int64(scan.bytes)),
-                "searched_lines": .int(Int64(total)), "matching_lines": .int(Int64(scan.matches)), "complete": .bool(true)]
-            if let from {
-                coverage["from_byte"] = .int(Int64(from.byte))
-                coverage["from_line"] = .int(Int64(from.line + 1))
-                coverage["scope"] = .string("This page starts at the line in from_line; searched_bytes and matching_lines count from there to the end.")
+                "searched_lines": .int(Int64(total - skipped)), "matching_lines": .int(Int64(scan.search?.matches ?? 0)), "complete": .bool(true)]
+            if let from { coverage["from_byte"] = .int(Int64(from.byte)) }
+            if skipped > 0 {
+                coverage["from_line"] = .int(Int64(skipped + 1))
+                coverage["scope"] = .string("This page starts at the line in from_line; searched_lines and matching_lines count from there to the end.")
             }
-            result["coverage"] = .object(coverage)
+            reading.coverage = .object(coverage)
+            do { try await scan.search?.suggest(in: &reading, ctx.readOptions.search, held: held) }
+            catch { return errResult("I stopped searching.", code: "cancelled") }
         }
-        return .object(result)
+        return reading.read
     }
 
-    private static func followedExcerpt(_ scan: ExcerptScan, from: ExcerptPosition, continued: Bool, position: String, rawPath: String,
-        resolved: URL, query: String, terms: [String], maxLines: Int) -> JSONValue {
-        var next: [String: JSONValue] = ["path": .string(rawPath), "max_lines": .int(Int64(maxLines)), "position": .string(position)]
-        if !terms.isEmpty { next["query"] = .string(query) }
-        var result: [String: JSONValue] = [
-            "ok": .bool(true),
-            "path": .string(resolved.path),
-            "read_mode": .string("lines"),
-            "status": .string("ok"),
-            "version": .string(scan.version),
-            "position": .string(position),
-            "lineage": .string(continued ? "continued" : "broken"),
-            "from_line": .int(Int64(from.line + 1)),
-            "start_line": scan.lines.first.map { .int(Int64($0.number)) } ?? .null,
-            "end_line": scan.lines.last.map { .int(Int64($0.number)) } ?? .null,
-            "truncated": .bool(scan.stopped),
-            "has_more": .bool(scan.stopped),
-            "next": scan.stopped ? .object(next) : .null,
-        ]
-        if !continued {
-            result["lineage_note"] = .string("""
-                The file was replaced, shrank or was rewritten since that position; this reading starts at its beginning.
-                """)
-        }
-        if terms.isEmpty {
-            result["excerpt"] = .string(scan.lines.map { "\($0.number): \($0.text)" }.joined(separator: "\n"))
+    private static func lines(_ scan: ExcerptScan, in file: URL, position: String, query: String) -> FileReading {
+        var reading = FileReading(file, readMode: "lines")
+        reading.version = scan.version
+        reading.position = position
+        reading.startLine = scan.lines.first?.number
+        reading.endLine = scan.lines.last?.number
+        if let search = scan.search {
+            reading.query = query
+            reading.records = search.records
+            reading.startLine = search.records.first?.line
+            reading.endLine = search.records.last?.line
         } else {
-            result["query"] = .string(query)
-            result["records"] = .array(scan.lines.map { .object(["line": .int(Int64($0.number)), "text": .string($0.text)]) })
-            result["coverage"] = .object(["from_byte": .int(Int64(from.byte)), "searched_bytes": .int(Int64(scan.bytes)),
-                "matching_lines": .int(Int64(scan.matches)), "complete": .bool(!scan.stopped),
+            reading.excerpt = scan.lines.map { "\($0.number): \($0.text)" }.joined(separator: "\n")
+        }
+        return reading
+    }
+
+    private static func followed(_ scan: ExcerptScan, from: ExcerptPosition, continued: Bool, position: String, rawPath: String,
+        resolved: URL, query: String, maxLines: Int) -> FileReading {
+        let asking = scan.search != nil
+        var next: [String: JSONValue] = ["path": .string(rawPath), "max_lines": .int(Int64(maxLines)), "position": .string(position)]
+        if asking { next["query"] = .string(query) }
+        var reading = lines(scan, in: resolved, position: position, query: query)
+        reading.lineage = continued ? "continued" : "broken"
+        reading.fromLine = from.line + 1
+        reading.truncated = scan.stopped
+        reading.hasMore = scan.stopped
+        reading.next = scan.stopped ? .object(next) : nil
+        if !continued {
+            reading.lineageNote = "The file was replaced, shrank or was rewritten since that position; this reading starts at its beginning."
+        }
+        if asking {
+            reading.coverage = .object(["from_byte": .int(Int64(from.byte)), "searched_bytes": .int(Int64(scan.bytes)),
+                "matching_lines": .int(Int64(scan.search?.matches ?? 0)), "complete": .bool(!scan.stopped),
                 "scope": .string("Complete lines after the position; a last line still being written waits for the next reading.")])
         }
-        return .object(result)
+        return reading
     }
 
     private static func readExcerptWindow(
-        handle: FileHandle, path: URL, startLine: Int, maxLines: Int, terms: [String], expectedVersion: String,
-        from: ExcerptPosition?, follow: Bool, pageBytes: Int
+        handle: FileHandle, path: URL, startLine: Int, maxLines: Int, query: String?, expectedVersion: String,
+        from: ExcerptPosition?, follow: Bool, pageBytes: Int, endsAtPage: Bool, countingTail: Bool = false, tailEnd: Int? = nil
     ) throws -> ExcerptScan {
+        let asking = query != nil
         let firstByte = from?.byte ?? 0
         var scan = ExcerptScan(version: expectedVersion)
+        scan.search = query.map { LineSearch($0, limit: maxLines, room: pageBytes) }
         scan.total = from?.line ?? 0
         scan.positionByte = firstByte
         scan.positionLine = scan.total
@@ -256,40 +301,34 @@ extension FileSystemActions {
         var currentHasContent = false
         var previousWasCR = false
         var retainedBytes = 0
+        var full = false
         if firstByte > 0 {
             let before = try readFileWindow(handle: handle, path: path, maxBytes: 1, offset: firstByte - 1,
                 expectedVersion: scan.version, preserveInvalidUTF8: true)
             previousWasCR = before.data.first == 0x0D
         }
         func selected() -> Bool {
-            follow ? scan.lines.count < maxLines : scan.total >= startLine - 1 && scan.total - (startLine - 1) < maxLines
+            !countingTail && !full && (follow ? scan.lines.count < maxLines : scan.total >= startLine - 1 && scan.total - (startLine - 1) < maxLines)
         }
         func finishLine(complete: Bool) throws {
             var advances = complete
-            if terms.isEmpty {
+            if countingTail {
+                if scan.starts.count < maxLines { scan.starts.append(scan.positionByte) }
+                else { scan.starts[scan.total % maxLines] = scan.positionByte }
+            } else if !asking {
+                if endsAtPage, selected() {
+                    let size = excerptRecordSize(current)
+                    full = !scan.lines.isEmpty && retainedBytes + size > pageBytes
+                    if !full { retainedBytes += size }
+                }
                 let taken = selected()
                 if taken { scan.lines.append((scan.total + 1, current)) }
-                advances = complete && (follow ? taken : scan.total < windowEnd)
+                advances = complete && !full && (follow ? taken : scan.total < windowEnd)
                 if follow && !taken && complete { scan.stopped = true }
-            } else if terms.allSatisfy({ current.localizedCaseInsensitiveContains($0) }) {
-                scan.matches += 1
-                if scan.total >= startLine - 1 && scan.next == nil {
-                    let size = excerptRecordSize(current)
-                    if scan.lines.count >= maxLines || retainedBytes + size > pageBytes {
-                        guard !scan.lines.isEmpty else {
-                            throw FileReadFailure(
-                                message: "Matching line \(scan.total + 1) exceeds one search page. Read that record with files.read byte windows.",
-                                code: "excerpt_too_large")
-                        }
-                        scan.next = scan.total + 1
-                        if follow { scan.stopped = true }
-                    } else {
-                        scan.lines.append((scan.total + 1, current))
-                        retainedBytes += size
-                    }
-                }
+            } else if scan.total >= startLine - 1 {
+                try scan.search?.read(.init(line: scan.total + 1, text: current), byte: scan.positionByte)
+                if follow, scan.search?.resume != nil { scan.stopped = true }
             }
-            if !terms.isEmpty && scan.next != nil { advances = false }
             if advances {
                 scan.positionByte = byte
                 scan.positionLine = scan.total + 1
@@ -305,17 +344,15 @@ extension FileSystemActions {
                 handle: handle, path: path, maxBytes: 65_536,
                 offset: offset, expectedVersion: scan.version
             )
-            guard String(data: chunk.data, encoding: .utf8) != nil else {
+            let text = try windowText(chunk.data)
+            if countingTail || asking, chunk.data.contains(0) {
                 throw FileReadFailure(
-                    message: "This excerpt contains invalid UTF-8. Request files.read with raw:true for exact bytes as base64.", code: "invalid_utf8")
-            }
-            if !terms.isEmpty, chunk.data.contains(0) {
-                throw FileReadFailure(
-                    message: "query searches plain text only. Request files.read with raw:true for exact bytes as base64.", code: "binary_file")
+                    message: "I can search or read last lines only in plain text. Request files.read with raw:true for exact bytes as base64.", code: "binary_file")
             }
             scan.version = chunk.version
             scan.size = chunk.totalBytes
-            for scalar in String(decoding: chunk.data, as: UTF8.self).unicodeScalars {
+            for scalar in text.unicodeScalars {
+                if byte == tailEnd { break scanning }
                 byte += scalar.utf8.count
                 if byte == 3 && scalar.value == 0xFEFF { continue }
                 if previousWasCR && scalar.value == 0x0A {
@@ -330,15 +367,15 @@ extension FileSystemActions {
                     if scan.stopped { break scanning }
                 default:
                     currentHasContent = true
-                    if !terms.isEmpty || selected() {
+                    if asking || selected() {
                         currentBytes += scalar.utf8.count
                         guard currentBytes <= 1_048_576 else {
                             throw FileReadFailure(
                                 message: "Line \(scan.total + 1) exceeds 1 MiB of text. Read that record with files.read byte windows.",
                                 code: "excerpt_too_large")
                         }
-                        if terms.isEmpty { retainedBytes += scalar.utf8.count }
-                        guard retainedBytes <= 1_048_576 else {
+                        if !asking, !endsAtPage { retainedBytes += scalar.utf8.count }
+                        guard endsAtPage || retainedBytes <= 1_048_576 else {
                             throw FileReadFailure(
                                 message: """
                                     Requested excerpt exceeds 1 MiB of text. Narrow max_lines, or use files.read byte windows and its returned next \
@@ -357,7 +394,14 @@ extension FileSystemActions {
                 throw FileReadFailure(message: "File ended before its measured size; retry the read.", code: "file_changed")
             }
         }
-        if currentHasContent && !follow { try finishLine(complete: false) }
+        if currentHasContent && !follow && !countingTail { try finishLine(complete: false) }
+        if asking {
+            if let resume = scan.search?.resume {
+                scan.positionByte = resume.byte
+                scan.positionLine = resume.record.line - 1
+            }
+            _ = try readFileWindow(handle: handle, path: path, maxBytes: 0, offset: 0, expectedVersion: scan.version, metadataOnly: true)
+        }
         scan.bytes = byte - firstByte
         return scan
     }

@@ -23,7 +23,7 @@ function face(input) {
     const documents = input.documents;
     sections.push(documents.state === "available"
         ? {id: "documents", title: "My documents", style: "list",
-            footer: "Open a document to read or edit it. About you is written from memory and stays read-only here.",
+            footer: "Open a document to read or edit it. About you shows what I carry into Mac chat and what didn’t fit.",
             rows: documents.documents.map(doc => timed({id: "document:" + doc.id, title: doc.title,
                 open: keys["document:" + doc.id].open}, doc.updatedAt))}
         : issue("documents", "My documents", documents.reason));
@@ -54,7 +54,7 @@ function face(input) {
     if (dreams.state === "available") {
         const rows = [{id: "dreams", title: "Dream diary", value: dreams.enabled ? "On" : "Off", open: keys.dreams.open}];
         for (const entry of dreams.entries) {
-            const row = {id: "dream:" + entry.date, title: entry.date, open: keys["dream:" + entry.date].open};
+            const row = {id: "dream:" + entry.date, title: entry.title, open: keys["dream:" + entry.date].open};
             rows.push(timed(row, entry.modifiedAt));
         }
         sections.push({id: "dreams", title: "Dreams", style: "timeline", rows});

@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 import CoreGraphics
 import NativeAgentCore
 import Vision
@@ -25,6 +26,7 @@ public enum VisionTextLayer {
     private static let tileGrid: Int = 3
     private static let tileOverlap: Double = 0.15
     private static let dedupeIoU: Double = 0.5
+    static let smallestLinePixels: Double = 8
 
     public static func tilingDecision(
         boxes: [VisionTextBox],
@@ -86,15 +88,7 @@ public enum VisionTextLayer {
             let candidate = VisionRect(x: x, y: y, w: right - x, h: bottom - y)
             guard candidate.w > 0, candidate.h > 0 else { continue }
             if let index = regions.firstIndex(where: { $0.iou(candidate) >= 0.5 }) {
-                let existing = regions[index]
-                let mergedX = min(existing.x, candidate.x)
-                let mergedY = min(existing.y, candidate.y)
-                let mergedRight = max(existing.x + existing.w, candidate.x + candidate.w)
-                let mergedBottom = max(existing.y + existing.h, candidate.y + candidate.h)
-                regions[index] = VisionRect(
-                    x: mergedX, y: mergedY,
-                    w: mergedRight - mergedX, h: mergedBottom - mergedY
-                )
+                regions[index] = regions[index].union(candidate)
             } else {
                 regions.append(candidate)
             }
@@ -106,15 +100,15 @@ public enum VisionTextLayer {
         _ boxes: [VisionTextBox]
     ) -> [VisionTextBox] {
         var kept: [VisionTextBox] = []
+        var regions: [String: [VisionRect]] = [:]
         for box in boxes.sorted(by: {
             $0.confidence == $1.confidence
                 ? geometryPrecedes($0, $1)
                 : $0.confidence > $1.confidence
         }) {
-            let duplicate = kept.contains { existing in
-                existing.text == box.text && existing.rect.iou(box.rect) >= dedupeIoU
-            }
-            if !duplicate { kept.append(box) }
+            if regions[box.text]?.contains(where: { $0.iou(box.rect) >= dedupeIoU }) == true { continue }
+            regions[box.text, default: []].append(box.rect)
+            kept.append(box)
         }
         return VisionRect.readingOrder(kept, rect: \.rect, tolerance: 1, geometryPrecedes: geometryPrecedes) {
             $0.text == $1.text ? geometryPrecedes($0, $1) : $0.text < $1.text
@@ -142,13 +136,16 @@ public enum VisionTextLayer {
         let decision = tilingDecision(boxes: relevant, imageHeight: size.height)
         let exclusionNote = relevant.count == whole.count
             ? "" : "; foreground-covered text ignored for refinement"
+        func open(_ regions: [VisionRect]) -> [VisionRect] {
+            regions.filter { $0.leavesRoomForWords(under: ignoredForRefinement) }
+        }
         let regions: [VisionRect]
         let reason: String
         if decision.shouldTile {
-            regions = tiles(imageSize: size)
+            regions = open(tiles(imageSize: size))
             reason = decision.reason + exclusionNote
         } else {
-            regions = sparseRecoveryRegions(boxes: relevant, imageSize: size)
+            regions = open(sparseRecoveryRegions(boxes: relevant, imageSize: size))
             reason = regions.isEmpty
                 ? decision.reason + exclusionNote
                 : "sparse text recovery (\(relevant.count) relevant whole-frame box(es), \(regions.count) local region(s))" + exclusionNote
@@ -190,10 +187,13 @@ public struct VisionKitTextRecognizer: Sendable {
 
     private init(documentRequest: HeldHandle<VNRecognizeTextRequest>) { self.documentRequest = documentRequest }
 
-    @concurrent package static func withDocumentRequest<T: Sendable>(_ read: @Sendable (Self) -> T) async -> T {
+    @concurrent package static func withDocumentRequest<T: Sendable>(needed: Bool = true, _ read: @Sendable (Self) async -> T) async -> T {
+        guard needed else { return await read(Self()) }
         let request = HeldHandle(textRequest())
         return await withTaskCancellationHandler {
-            read(Self(documentRequest: request))
+            await withTaskExecutorPreference(DispatchQueue.global(qos: .utility)) {
+                await read(Self(documentRequest: request))
+            }
         } onCancel: { request.value.cancel() }
     }
 

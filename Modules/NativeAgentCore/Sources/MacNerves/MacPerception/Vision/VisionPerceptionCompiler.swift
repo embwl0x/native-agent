@@ -52,8 +52,8 @@ public struct VisionPerceptionCompiler: Sendable {
         try Task.checkCancellation()
 
         var notes: [String] = []
-        let (textResult, texts, visibleTextBoxes, redactedTexts) = try recognizeVisibleText(
-            image: image, imageSize: imageSize, excludedRegions: excludedRegions, isVisible: isVisible, notes: &notes
+        let (textResult, texts, visibleTextBoxes) = try recognizeVisibleText(
+            image: image, excludedRegions: excludedRegions, isVisible: isVisible, notes: &notes
         )
         let (candidates, colorResult) = try fuseVisibleCandidates(
             image: image, imageSize: imageSize, grid: grid, visibleTextBoxes: visibleTextBoxes, isVisible: isVisible, notes: &notes
@@ -61,12 +61,11 @@ public struct VisionPerceptionCompiler: Sendable {
         let drafts = draftRows(candidates: candidates, texts: texts, imageSize: imageSize, grid: grid)
         let rows = compileRows(drafts, imageSize: imageSize, backgroundLuminance: colorResult.backgroundLuminance)
 
-        let readoutsAll = self.readouts(
+        let readouts = self.readouts(
             texts: texts,
             claimed: drafts.flatMap { $0.containedText.map(\.box.rect) },
             imageSize: imageSize
         )
-        let readouts = Array(readoutsAll.prefix(maxReadouts))
 
         try Task.checkCancellation()
         return VisionPercept(
@@ -77,8 +76,8 @@ public struct VisionPerceptionCompiler: Sendable {
             textTilingReason: textResult.tilingReason,
             failedOCRTiles: textResult.tileFailures,
             recognizedStrings: visibleTextBoxes.count,
-            recognizedText: zip(redactedTexts, visibleTextBoxes).map {
-                VisionRecognizedText(text: $0.0, confidence: VisionConfidence.clamp($0.1.confidence), rect: $0.1.rect)
+            recognizedText: texts.map { box, redacted in
+                VisionRecognizedText(text: redacted, confidence: VisionConfidence.clamp(box.confidence), rect: box.rect)
             },
             notes: notes
         )
@@ -86,26 +85,20 @@ public struct VisionPerceptionCompiler: Sendable {
 
     private func recognizeVisibleText(
         image: CGImage,
-        imageSize: VisionSize,
         excludedRegions: [VisionRect],
         isVisible: (VisionRect) -> Bool,
         notes: inout [String]
-    ) throws -> (VisionTextLayerResult, [(VisionTextBox, VisionRedactedText)], [VisionTextBox], [VisionRedactedText]) {
+    ) throws -> (VisionTextLayerResult, [(VisionTextBox, VisionRedactedText)], [VisionTextBox]) {
         let textResult = try VisionTextLayer.recognize(
             image: image, using: VisionKitTextRecognizer(),
             ignoredForRefinement: excludedRegions
         )
         try Task.checkCancellation()
-        let allRedactedTexts = VisionTextRedaction.redact(
-            boxes: textResult.boxes, imageSize: imageSize
-        )
-        let texts = Array(zip(textResult.boxes, allRedactedTexts)).filter { isVisible($0.0.rect) }
-        let visibleTextBoxes = texts.map(\.0)
-        let redactedTexts = texts.map(\.1)
-        if redactedTexts.contains(where: \.secret) {
-            notes.append("\(redactedTexts.filter(\.secret).count) recognized string(s) redacted")
-        }
-        return (textResult, texts, visibleTextBoxes, redactedTexts)
+        let allRedactedTexts = VisionTextRedaction.redact(boxes: textResult.boxes)
+        let texts = zip(textResult.boxes, allRedactedTexts).filter { isVisible($0.0.rect) }
+        let hidden = texts.count(where: { $0.1.secret })
+        if hidden > 0 { notes.append("\(hidden) recognized string(s) redacted") }
+        return (textResult, texts, texts.map(\.0))
     }
 
     private func fuseVisibleCandidates(
@@ -211,7 +204,7 @@ public struct VisionPerceptionCompiler: Sendable {
         let abstainReasons = abstain(drafts.map { ($0.candidate.rect, $0.guess.role, $0.label?.display) })
 
         let tokens = drafts.map { draft in
-            VisionHandles.token(fingerprint: VisionHandles.fingerprint(
+            MacLookHandle.token(fingerprint: VisionHandles.fingerprint(
                 roleGuess: draft.guess.role,
                 label: draft.label?.display,
                 rect: draft.candidate.rect,
@@ -336,16 +329,17 @@ public struct VisionPerceptionCompiler: Sendable {
         let heights = texts.map(\.0.rect.h).filter { $0 > 0 }.sorted()
         guard !heights.isEmpty else { return [] }
         let median = heights[heights.count / 2]
-        let free = texts.filter { entry in
-            !claimed.contains { entry.0.rect.coverage(by: $0) >= containmentFraction }
+        let prominent = texts.filter { entry in
+            entry.0.rect.h >= median * readoutProminence
+                && !claimed.contains { entry.0.rect.coverage(by: $0) >= containmentFraction }
         }
-        let prominent = free.filter { $0.0.rect.h >= median * readoutProminence }
         return prominent
             .sorted { lhs, rhs in
                 if abs(lhs.0.rect.h - rhs.0.rect.h) > 0.5 { return lhs.0.rect.h > rhs.0.rect.h }
                 if abs(lhs.0.rect.y - rhs.0.rect.y) > 1 { return lhs.0.rect.y < rhs.0.rect.y }
                 return lhs.0.rect.x < rhs.0.rect.x
             }
+            .prefix(maxReadouts)
             .map { box, redacted in
                 let fingerprint = VisionHandles.fingerprint(
                     roleGuess: "AXStaticText",
@@ -354,7 +348,7 @@ public struct VisionPerceptionCompiler: Sendable {
                     imageSize: imageSize
                 )
                 return VisionReadoutRow(
-                    handle: VisionHandles.token(fingerprint: fingerprint),
+                    handle: MacLookHandle.token(fingerprint: fingerprint),
                     text: redacted,
                     rect: box.rect,
                     confidence: box.confidence

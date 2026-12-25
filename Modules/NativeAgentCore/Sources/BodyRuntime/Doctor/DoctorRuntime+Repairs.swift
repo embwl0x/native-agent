@@ -24,7 +24,7 @@ extension DoctorRuntime {
         case "icloud_bridge_state":
             guard check.owner != .builder else { return nil }
             return DoctorExecutableRepair(checkID: check.id) {
-                await port.doctorRepairPhoneSync() ?? .unverified("Phone sync has no mounted transport; repair remains owed.")
+                await port.doctorRepairPhoneSync() ?? .unverified("Phone sync has no mounted transport, so nothing was repaired.")
             }
         case "live.memory":
             guard !check.detail.hasPrefix("quick_check on ") else { return nil }

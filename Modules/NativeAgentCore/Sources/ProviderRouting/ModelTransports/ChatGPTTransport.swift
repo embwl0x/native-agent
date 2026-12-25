@@ -4,11 +4,12 @@ import os
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ChatGPTTransport.swift` | ChatGPT OAuth request/stream/error execution with conversation or stable workshop-surface cache routing; `cachesOnlyWholeEarlierInputs`, the routes whose cache reuses only an earlier request's whole input |
+// Blueprint: | `ChatGPTTransport.swift` | ChatGPT OAuth request/stream/error execution, zstd request bodies, with conversation or stable workshop-surface cache routing; `cachesOnlyWholeEarlierInputs`, the routes whose cache reuses only an earlier request's whole input |
 
 public final class ChatGPTTransport: HTTPProviderProfile {
     public static let toolWire = ProviderToolWire.native
     public func requestOutputTokens(model: String, call: LLMCall) throws -> Int { 0 }
+    func outgoing(_ request: URLRequest) throws -> URLRequest { try request.zstdCompressed() }
 
     public let providerId: String = "openai_oauth_direct"
 
@@ -28,6 +29,7 @@ public final class ChatGPTTransport: HTTPProviderProfile {
     }
     internal let session: URLSession
     private let endpoint = URL(string: "https://chatgpt.com/backend-api/codex/responses")
+    var address: URL? { endpoint }
     internal let refreshEndpoint = URL(string: ProviderOAuthConfig.openai.tokenEndpoint)
     internal let authPathOverride: URL?
     internal let dataRootOverride: URL?
@@ -58,6 +60,10 @@ public final class ChatGPTTransport: HTTPProviderProfile {
         for candidate in [call.cacheScope ?? call.session, workshopScope, call.purpose.isEmpty ? nil : "purpose-" + call.purpose, call.turn?.id] {
             if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
                !raw.isEmpty {
+                if call.conversationRequest, let route = call.admission {
+                    let key = [route.provider, route.model, raw].joined(separator: "\u{1F}")
+                    return String(SHA256Hex.of(utf8: key).prefix(32))
+                }
                 return raw
             }
         }
@@ -148,7 +154,7 @@ public final class ChatGPTTransport: HTTPProviderProfile {
             supportsFast: accountRow.supportsFast, call: call
         )
         do {
-            req.httpBody = try JSONSerialization.data(withJSONObject: bodyDict, options: [.sortedKeys])
+            req.httpBody = try WireBody.encode(bodyDict)
         } catch {
             throw LLMError.underlying(message: "encode body: \(error)")
         }
@@ -156,27 +162,13 @@ public final class ChatGPTTransport: HTTPProviderProfile {
             errorPrefix: "chatgpt-backend", substitutedFrom: substitutedFrom)
     }
 
-    static func backendErrorDescription(
-        from event: [String: Any],
-        fallback: String
-    ) -> String {
-        let nested = event["error"] as? [String: Any]
-        let responseNested =
-            ((event["response"] as? [String: Any])?["error"] as? [String: Any])
-        let object = nested ?? responseNested
-        let rawMessage = (object?["message"] as? String)
-            ?? (event["message"] as? String)
-            ?? fallback
-        let rawCode = (object?["code"] as? String)
-            ?? (object?["type"] as? String)
-            ?? (event["code"] as? String)
+    static func backendErrorDescription(_ object: [String: Any], event: [String: Any], fallback: String) -> String {
+        let rawMessage = object["message"] as? String ?? event["message"] as? String ?? fallback
+        let rawCode = object["code"] as? String ?? event["code"] as? String ?? object["type"] as? String
         let message = boundedProviderErrorField(rawMessage, fallback: fallback)
         guard let rawCode else { return message }
         let code = boundedProviderErrorField(rawCode, fallback: "")
         return code.isEmpty ? message : "\(message) [code=\(code)]"
-    }
-    static func classifiedBackendError(_ description: String) -> ProviderFailure.Diagnostic {
-        .init(cause: ProviderFailure.wire(description), detail: description)
     }
     private static func boundedProviderErrorField(
         _ raw: String,

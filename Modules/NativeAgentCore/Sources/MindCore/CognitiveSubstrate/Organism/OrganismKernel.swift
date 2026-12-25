@@ -63,9 +63,14 @@ public actor OrganismKernel {
         OrganismPredictiveBody.resolveSemanticExpectations(
             signal: signal, ledger: &next.predictionLedger, chemicalState: &next.chemicalState,
             correctionConfidence: correctionConfidence)
-        let felt = OrganismResolutionFelt.events(before: before, after: next.predictionLedger, at: dependencies.now())
-        next.predictionLedger = felt.stamped
         body = next
+        recordResolutions(before: before, after: next.predictionLedger, at: dependencies.now())
+    }
+
+    private func recordResolutions(before: OrganismPredictionLedger, after: OrganismPredictionLedger, at now: Date) {
+        let felt = OrganismResolutionFelt.events(before: before, after: after, at: now)
+        body.predictionLedger = felt.stamped
+        guard !felt.events.isEmpty else { return }
         pendingResolutionFelt.append(contentsOf: felt.events)
         if pendingResolutionFelt.count > Self.pendingResolutionFeltCap {
             pendingResolutionFelt.removeFirst(pendingResolutionFelt.count - Self.pendingResolutionFeltCap)
@@ -143,16 +148,7 @@ public actor OrganismKernel {
                 }
             }
         }
-        let felt = OrganismResolutionFelt.events(
-            before: ledgerBefore,
-            after: predicted.ledger,
-            at: ingestedAt
-        )
-        body.predictionLedger = felt.stamped
-        pendingResolutionFelt.append(contentsOf: felt.events)
-        if pendingResolutionFelt.count > Self.pendingResolutionFeltCap {
-            pendingResolutionFelt.removeFirst(pendingResolutionFelt.count - Self.pendingResolutionFeltCap)
-        }
+        recordResolutions(before: ledgerBefore, after: predicted.ledger, at: ingestedAt)
         if movesFeelings { body.chemicalState = predicted.chemicalState }
         body.bodySchema = updated.bodySchema
         body.field = field
@@ -446,6 +442,8 @@ public actor OrganismKernel {
         bodySampleOrder.write {
             body = restored
             bodyContinuity = UUID()
+            tendernessAnchorAt = nil
+            pendingResolutionFelt.removeAll()
         }
     }
 
@@ -467,24 +465,30 @@ public actor OrganismKernel {
             body.reactionLived = reactionLived
             body.dreamCompletions = dreamCompletions
             bodyContinuity = UUID()
+            tendernessAnchorAt = nil
             pendingResolutionFelt.removeAll()
         }
     }
 
     public struct ContinuityMutation: Sendable {
         fileprivate let before: OrganismPersistentState
+        fileprivate let tendernessAnchorAt: Date?
+        fileprivate let pending: [OrganismResolutionFeltEvent]
         fileprivate let revision: UInt64
     }
 
     public func beginContinuityMutation(reset: Bool) -> ContinuityMutation? {
         guard let before = exportPersistentState() else { return nil }
+        let anchor = tendernessAnchorAt, pending = pendingResolutionFelt
         if reset { clearTransientState() } else { settleContinuity() }
-        return ContinuityMutation(before: before, revision: mutationRevision)
+        return ContinuityMutation(before: before, tendernessAnchorAt: anchor, pending: pending, revision: mutationRevision)
     }
 
     public func rollbackContinuityMutation(_ mutation: ContinuityMutation) -> Bool {
         guard mutationRevision == mutation.revision else { return false }
         restorePersistentState(mutation.before)
+        tendernessAnchorAt = mutation.tendernessAnchorAt
+        pendingResolutionFelt = mutation.pending
         return true
     }
 

@@ -1,13 +1,5 @@
 import Synchronization
 import Foundation
-import NativeAgentShared
-import MacNerves
-import NativeAgentCore
-import PersistenceCore
-import DeskCore
-import SenseCore
-import Darwin
-import AppKit
 // Blueprint: | `AgentRoomCache.swift` | Session-scoped room bindings with bounded lasting item names and current-draw verbs |
 
 final class AgentRoomCache<Value: Sendable>: Sendable {
@@ -25,27 +17,23 @@ final class AgentRoomCache<Value: Sendable>: Sendable {
         }
     }
 
-    func keep(_ root: URL, _ values: [String: Value], room: String? = nil, scope: String? = nil) {
+    func keep(_ root: URL, _ values: [String: Value], room: String, scope: String? = nil) {
+        let key = root.standardizedFileURL.path + "\u{0}" + room
+        let entries = scope.map { scope in
+            Dictionary(uniqueKeysWithValues: values.map { (scope + "\u{0}" + $0.key, $0.value) })
+        } ?? values
         rooms.withLock { rooms in
-            let prefix = root.standardizedFileURL.path + "\u{0}"
-            let bound = Dictionary(uniqueKeysWithValues: values.map { name, value in
-                (scope.map { $0 + "\u{0}" + name } ?? name, value)
-            })
-            let groups = room.map { [$0: bound] } ?? Dictionary(grouping: bound.keys, by: { String($0.split(separator: ".").first ?? "") })
-                .mapValues { keys in bound.filter { keys.contains($0.key) } }
             let now = Date()
-            for (name, entries) in groups {
-                let old = lasting ? rooms[prefix + name] : nil
-                let items = (old?.values ?? [:]).filter { scope == nil && Self.isItem($0.key) }
-                let merged = items.merging(entries) { _, new in new }
-                let order = Array(((old?.order ?? []).filter { merged[$0] != nil && entries[$0] == nil }
-                    + entries.keys.sorted()).suffix(entryLimit))
-                let retained = Set(order)
-                let removed = Set((old?.values ?? [:]).keys.filter { !Self.isItem($0) && entries[$0] == nil })
-                let dropped = Array(((old?.dropped ?? []).filter { entries[$0] == nil && !removed.contains($0) }
-                    + removed.sorted()).suffix(entryLimit))
-                rooms[prefix + name] = (now, merged.filter { retained.contains($0.key) }, order, dropped)
-            }
+            let old = lasting ? rooms[key] : nil
+            let items = (old?.values ?? [:]).filter { scope == nil && Self.isItem($0.key) }
+            let merged = items.merging(entries) { _, new in new }
+            let order = Array(((old?.order ?? []).filter { merged[$0] != nil && entries[$0] == nil }
+                + entries.keys.sorted()).suffix(entryLimit))
+            let retained = Set(order)
+            let removed = Set((old?.values ?? [:]).keys.filter { !Self.isItem($0) && entries[$0] == nil })
+            let dropped = Array(((old?.dropped ?? []).filter { entries[$0] == nil && !removed.contains($0) }
+                + removed.sorted()).suffix(entryLimit))
+            rooms[key] = (now, merged.filter { retained.contains($0.key) }, order, dropped)
             prune(&rooms, now)
         }
     }
@@ -54,7 +42,7 @@ final class AgentRoomCache<Value: Sendable>: Sendable {
         rooms.withLock { rooms in
             prune(&rooms, Date())
             let prefix = root.standardizedFileURL.path + "\u{0}"
-            return rooms.filter { $0.key.hasPrefix(prefix) && $0.value.values[name] != nil }
+            return rooms.lazy.filter { $0.key.hasPrefix(prefix) && $0.value.values[name] != nil }
                 .max(by: { $0.value.at < $1.value.at })?.value.values[name]
         }
     }
@@ -67,7 +55,7 @@ final class AgentRoomCache<Value: Sendable>: Sendable {
         }
     }
 
-    private static func isItem(_ name: String) -> Bool { name.split(separator: ".").last.map { Int($0) != nil } ?? false }
+    static func isItem(_ name: String) -> Bool { name.split(separator: ".").last.map { Int($0) != nil } ?? false }
 
     func removeSession(_ key: String) {
         rooms.withLock { rooms in rooms = rooms.filter { !$0.key.hasPrefix(key + "\u{0}") } }

@@ -2,7 +2,7 @@ import Foundation
 import Network
 import Synchronization
 
-// Blueprint: | `NetworkSense.swift` | One path monitor; network-return waits, body wakes and attention follow dated path edges |
+// Blueprint: | `NetworkSense.swift` | One path monitor; network-return waits that say when the path is missing, body wakes and attention follow dated path edges, and a sleeping Mac reaches nothing until it wakes |
 
 public enum NetworkSense {
     private static let owner = Owner()
@@ -13,13 +13,17 @@ public enum NetworkSense {
     }
 
     public static var isUp: Bool { owner.isUp }
+    package static var reachable: Bool { owner.reachable }
     public static var changes: AsyncStream<Bool> { owner.changes() }
+    public static func sleeps() { owner.rest(true) }
+    public static func wakes() { owner.rest(false) }
 
-    public static func returns() async throws {
+    public static func returns(missing: @Sendable () async throws -> Void) async throws {
         try Task.checkCancellation()
         for await up in changes {
             try Task.checkCancellation()
             if up { return }
+            try await missing()
         }
         throw CancellationError()
     }
@@ -29,7 +33,17 @@ public enum NetworkSense {
         private let queue = DispatchQueue(label: "NativeAgent.network")
         private struct State: Sendable {
             var up: Bool?
+            var isAsleep = false
             var observers: [UUID: AsyncStream<Bool>.Continuation] = [:]
+
+            var reaches: Bool? { up.map { $0 && !isAsleep } }
+
+            mutating func move(_ change: (inout State) -> Void) {
+                let before = reaches
+                change(&self)
+                guard let reaches, reaches != before else { return }
+                for observer in observers.values { observer.yield(reaches) }
+            }
         }
         private let state = Mutex(State())
 
@@ -42,12 +56,14 @@ public enum NetworkSense {
 
         var isUp: Bool { state.withLock { $0.up == true } }
 
+        var reachable: Bool { state.withLock { $0.reaches == true } }
+
         func changes() -> AsyncStream<Bool> {
             let pair = AsyncStream<Bool>.makeStream()
             let id = UUID()
             state.withLock {
                 $0.observers[id] = pair.continuation
-                if let up = $0.up { pair.continuation.yield(up) }
+                if let reaches = $0.reaches { pair.continuation.yield(reaches) }
             }
             pair.continuation.onTermination = { [weak self] _ in
                 self?.state.withLock { _ = $0.observers.removeValue(forKey: id) }
@@ -55,12 +71,13 @@ public enum NetworkSense {
             return pair.stream
         }
 
+        func rest(_ asleep: Bool) { state.withLock { $0.move { $0.isAsleep = asleep } } }
+
         private func receive(_ value: Bool) {
             let edge = state.withLock { state -> (changed: Bool, first: Bool) in
                 guard state.up != value else { return (false, false) }
                 let first = state.up == nil
-                state.up = value
-                for observer in state.observers.values { observer.yield(value) }
+                state.move { $0.up = value }
                 return (true, first)
             }
             guard edge.changed else { return }

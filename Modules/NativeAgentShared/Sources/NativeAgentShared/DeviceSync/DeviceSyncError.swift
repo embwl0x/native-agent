@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `DeviceSyncError.swift` | Device-sync error vocabulary and user-facing detail |
+// Blueprint: | `DeviceSyncError.swift` | Device-sync error vocabulary, user-facing detail and how long iCloud asked to be left alone |
 
 public enum DeviceSyncError: Error, LocalizedError, Sendable {
     case notConfigured
@@ -8,7 +8,7 @@ public enum DeviceSyncError: Error, LocalizedError, Sendable {
     case quotaExceeded
     case conflict
     case payloadTooLarge(actualBytes: Int, maximumBytes: Int)
-    case transient(message: String)
+    case transient(message: String, retryAfter: TimeInterval? = nil)
     case underlying(message: String)
     case pairedElsewhere
     case supersededStatusWrite
@@ -16,6 +16,14 @@ public enum DeviceSyncError: Error, LocalizedError, Sendable {
     public var isSupersededStatusWrite: Bool {
         if case .supersededStatusWrite = self { return true }
         return false
+    }
+
+    public static func retryAfter(_ error: any Error) -> TimeInterval? {
+        switch error {
+        case DeviceSyncError.transient(_, let seconds): seconds
+        case let unknown as DeviceSyncSendOutcomeUnknown: unknown.cause.flatMap(retryAfter)
+        default: nil
+        }
     }
 
     public var snapshotRecoveryMessage: String {
@@ -44,7 +52,7 @@ public enum DeviceSyncError: Error, LocalizedError, Sendable {
             let actualKB = max(1, actual / 1024)
             let maximumKB = maximum / 1024
             return "This message is too large for iCloud delivery (\(actualKB) KB; limit \(maximumKB) KB). Choose a smaller image or attachment."
-        case .transient(let m): return "transient device sync error: \(m)"
+        case .transient(let m, _): return "transient device sync error: \(m)"
         case .supersededStatusWrite: return "transient device sync error: CloudKit status write was superseded before sending."
         case .underlying(let m): return "device sync error: \(m)"
         case .pairedElsewhere: return "Your iPhone is paired with another Mac on this Apple Account."

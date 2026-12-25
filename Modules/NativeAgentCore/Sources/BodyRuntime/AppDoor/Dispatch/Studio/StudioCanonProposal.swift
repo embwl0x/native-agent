@@ -26,12 +26,7 @@ public enum StudioCanonProposal {
             "title": .string(String(title.prefix(160))),
             "action": .string(approvalAction),
             "risk": .string("low"),
-            "reason": .string(
-                draft.reasonLine
-                + " This is yours to decide and nobody else's — approve or deny it "
-                + "yourself with studio_canon_resolve. Nothing is written either way "
-                + "until you do, and denying it changes nothing about the entries."
-            ),
+            "reason": .string(draft.reasonLine + " " + StudioCanonChoices.decision),
             "remoteResolvable": .bool(false),
             "localOnly": .bool(true),
             "payloadPreview": .string(preview(draft)),
@@ -48,7 +43,7 @@ public enum StudioCanonProposal {
         if let creator = draft.workCreator, !creator.isEmpty { lines.append("Creator: \(creator)") }
         lines.append("Evidence: \(draft.evidenceKind.rawValue)")
         lines.append("Later entries deepening/echoing it: \(draft.recurrenceCount)")
-        lines.append("Production pulls: \(draft.recallHits)")
+        lines.append("Journal retrievals in live turns: \(draft.recallHits)")
         if !draft.lastActivityAt.isEmpty { lines.append("Last activity: \(draft.lastActivityAt)") }
         if !draft.evidenceEntryIDs.isEmpty {
             lines.append("Entries: " + draft.evidenceEntryIDs.joined(separator: ", "))

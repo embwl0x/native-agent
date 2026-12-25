@@ -1,9 +1,8 @@
 import Foundation
-import Darwin
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacIntegrationPermissionStore.swift` | Checked, flocked consent; complete supported axes; explicit OFF fences Full Mac |
+// Blueprint: | `MacIntegrationPermissionStore.swift` | Checked consent, one kept value; complete supported axes; explicit OFF fences Full Mac |
 
 
 public actor MacIntegrationPermissionStore {
@@ -34,21 +33,13 @@ public actor MacIntegrationPermissionStore {
     }
 
     private let dataRoot: URL
+    private let saved: Kept<[String: JSONValue]>
 
-    public init() {
-        self.dataRoot = defaultDataRoot()
-    }
-
-    public init(dataRoot: URL) {
+    public init(dataRoot: URL = defaultDataRoot()) {
         self.dataRoot = dataRoot
+        saved = .at(dataRoot.appendingPathComponent("security/mac_integration_permissions.json"), empty: [:],
+                    form: KeptForm(encode: { try JSONValue.object($0).serializedData(pretty: true) }, decode: Self.permissions))
     }
-
-    private nonisolated var storePath: URL {
-        dataRoot
-            .appendingPathComponent("security", isDirectory: true)
-            .appendingPathComponent("mac_integration_permissions.json")
-    }
-
 
     public func readinessChecked() async throws -> MacIntegrationPermissionReadiness {
         try await snapshotChecked().readiness
@@ -63,12 +54,12 @@ public actor MacIntegrationPermissionStore {
     }
 
     public nonisolated func snapshotNowChecked() throws -> Snapshot {
-        let raw = try Self.loadRawStoreChecked(at: storePath)
+        let raw = try saved.read()
         let overrides = Self.operatorOverrides(in: raw)
         var out: [String: MacIntegrationPermission] = [:]
         out.reserveCapacity(MacIntegrationID.all.count)
         for id in MacIntegrationID.all {
-            out[id] = Self.effectiveEntry(id, in: raw)
+            out[id] = Self.effectiveEntry(id, in: raw, overrides: overrides[id])
         }
         return Snapshot(permissions: out, readiness: MacIntegrationPermissionReadiness(
             operatorReadOff: Set(overrides.compactMap { $0.value["read"] == false ? $0.key : nil }),
@@ -80,7 +71,7 @@ public actor MacIntegrationPermissionStore {
             return try await snapshotChecked().allows(integrationId, mode: mode)
         } catch {
             throw ToolFailureError(error.localizedDescription, effects: .none,
-                owner: "security/mac_integration_permissions.json", tap: "Trust > Mac",
+                owner: "security/mac_integration_permissions.json", tap: "Trust > Apps and features",
                 code: "integration_permission_unavailable", instruction: "Preserve the saved permission bytes and repair the authority before continuing.")
         }
     }
@@ -136,17 +127,15 @@ public actor MacIntegrationPermissionStore {
             )
         }
 
-        let path = storePath
-        let permission = try await DurableFiles.withFileLock(path) {
-            var dict = try Self.loadRawStoreChecked(at: path)
-            let effectiveBefore = Self.effectiveEntry(integrationId, in: dict)
+        let permission = try saved.edit { dict -> MacIntegrationPermission in
             var overrides = Self.operatorOverrides(in: dict)
+            let effectiveBefore = Self.effectiveEntry(integrationId, in: dict, overrides: overrides[integrationId])
             if onlyRemovingAxes {
                 var gained: [String] = []
-                if requestedRead == true, !effectiveBefore.read || overrides[integrationId]?["read"] == false {
+                if requestedRead == true, !effectiveBefore.read {
                     gained.append("read")
                 }
-                if requestedWrite == true, !effectiveBefore.write || overrides[integrationId]?["write"] == false {
+                if requestedWrite == true, !effectiveBefore.write {
                     gained.append("write")
                 }
                 guard gained.isEmpty else { throw MacIntegrationPermissionStoreError.wouldGainAxes(gained) }
@@ -230,7 +219,6 @@ public actor MacIntegrationPermissionStore {
             ]))
             if receipts.count > 500 { receipts = Array(receipts.suffix(500)) }
             dict["_mutationReceipts"] = .array(receipts)
-            try await DurableFiles.writeJSON(.object(dict), to: path)
             return MacIntegrationPermission(read: clampedRead, write: clampedWrite)
         }
         NotificationCenter.default.post(DidChange.permissionsChanged(root: dataRoot), subject: dataRoot as NSURL)
@@ -238,25 +226,7 @@ public actor MacIntegrationPermissionStore {
     }
 
 
-    private nonisolated static func loadRawStoreChecked(
-        at path: URL
-    ) throws -> [String: JSONValue] {
-        var entry = stat()
-        if unsafe lstat(path.path, &entry) != 0 {
-            guard errno == ENOENT else { throw MacIntegrationPermissionStoreError.unreadableStore }
-            return [:]
-        }
-        guard entry.st_mode & S_IFMT == S_IFREG else {
-            throw MacIntegrationPermissionStoreError.unreadableStore
-        }
-
-        let data: Data
-        do {
-            data = try Data(contentsOf: path)
-        } catch {
-            throw MacIntegrationPermissionStoreError.unreadableStore
-        }
-
+    @Sendable private nonisolated static func permissions(_ data: Data) throws -> [String: JSONValue] {
         let raw: JSONValue
         do {
             raw = try JSONDecoder().decode(JSONValue.self, from: data)
@@ -357,12 +327,12 @@ public actor MacIntegrationPermissionStore {
         return dict
     }
 
-    private nonisolated static func effectiveEntry(_ id: String, in raw: [String: JSONValue]) -> MacIntegrationPermission {
+    private nonisolated static func effectiveEntry(_ id: String, in raw: [String: JSONValue],
+                                                  overrides: [String: Bool]?) -> MacIntegrationPermission {
         let permission: MacIntegrationPermission
         if case .object(let entry)? = raw[id] {
             permission = MacIntegrationPermission(read: entry["read"] == .bool(true), write: entry["write"] == .bool(true))
         } else { permission = MacIntegrationID.defaultPermission(for: id) }
-        let overrides = operatorOverrides(in: raw)[id]
         return MacIntegrationPermission(
             read: MacIntegrationID.supportsRead(id) && permission.read && overrides?["read"] != false,
             write: MacIntegrationID.supportsWrite(id) && permission.write && overrides?["write"] != false)

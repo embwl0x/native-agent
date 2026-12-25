@@ -22,26 +22,17 @@ extension ToolDispatcher {
     }
 
     @MainActor
-    private func describe(_ item: MKMapItem) -> [String: JSONValue] {
-        ["name": item.name.map(JSONValue.string) ?? .null,
-            "address": item.addressRepresentations?.fullAddress(includingRegion: true, singleLine: true).map(JSONValue.string) ?? .null,
-            "latitude": .double(item.location.coordinate.latitude), "longitude": .double(item.location.coordinate.longitude),
-            "time_zone": item.timeZone.map { .string($0.identifier) } ?? .null]
-    }
-
-    @MainActor
     func impl_maps_search(args: MapsSearchArgs) async throws -> JSONValue {
         let originalQuery = args.query.trimmingCharacters(in: .whitespacesAndNewlines)
         var query = originalQuery
         var near = args.near?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        var querySplit: JSONValue = .null
+        var querySplit: MapPlaces.Split?
         if near.isEmpty, let separator = query.range(of: #"\s+(near|in|around)\s+"#, options: [.regularExpression, .caseInsensitive]) {
             let separatorWord = String(query[separator]).trimmingCharacters(in: .whitespacesAndNewlines)
             near = String(query[separator.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
             query = String(query[..<separator.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-            querySplit = .object(["original_query": .string(originalQuery), "query": .string(query), "near": .string(near),
-                "separator": .string(separatorWord),
-                "note": .string("Split the query at its first near/in/around because no separate near was supplied.")])
+            querySplit = MapPlaces.Split(originalQuery: originalQuery, query: query, near: near, separator: separatorWord,
+                note: "Split the query at its first near/in/around because no separate near was supplied.")
         }
         guard !query.isEmpty, !near.isEmpty else {
             throw AutonomyGateError.toolDenied(reason: """
@@ -66,22 +57,12 @@ extension ToolDispatcher {
         let matches = items.map { ($0, $0.location.distance(from: center.location)) }
             .filter { $0.1 <= radiusMeters }.sorted { $0.1 < $1.1 }
         let miles = Locale.autoupdatingCurrent.measurementSystem != .metric
-        let rows: [JSONValue] = matches.prefix(args.limit).map { item, distance in
-            var row = describe(item)
-            row["phone"] = item.phoneNumber.map(JSONValue.string) ?? .null
-            row["url"] = item.url.map { .string($0.absoluteString) } ?? .null
-            row["category"] = item.pointOfInterestCategory.map { .string($0.rawValue) } ?? .null
-            row["distance"] = .double(distance / (miles ? 1609.344 : 1000))
-            return .object(row)
-        }
+        let places = matches.prefix(args.limit).map { MapPlace($0.0, distance: $0.1 / (miles ? 1609.344 : 1000)) }
         try Task.checkCancellation()
-        return .object(["status": .string("completed"), "source": .string("MapKit"),
-            "query": .string(query), "query_split": querySplit, "near": .object(describe(center)), "radius_miles": .double(radiusMiles),
-            "distance_unit": .string(miles ? "miles" : "km"), "distance_basis": .string(
-                "Straight-line distance from the resolved near location, not route distance."),
-            "places": .array(rows), "returned_count": .int(Int64(rows.count)),
-            "message": .string(rows.isEmpty ? "MapKit returned no matching places within \(radiusMiles) miles of the resolved near location."
-                : "Matching places within the radius, sorted by straight-line distance; MapKit results may not include every place.")])
+        return try MapPlaces(places: places, near: MapPlace(center), distanceUnit: miles ? "miles" : "km",
+            distanceBasis: "Straight-line distance from the resolved near location, not route distance.", radiusMiles: radiusMiles, querySplit: querySplit,
+            message: places.isEmpty ? "MapKit returned no matching places within \(radiusMiles) miles of the resolved near location."
+                : "Matching places within the radius, sorted by straight-line distance; MapKit results may not include every place.").answer()
     }
 
     @MainActor
@@ -115,19 +96,12 @@ extension ToolDispatcher {
             throw ToolFailureError("MapKit returned no route for these locations and transport.", effects: .none,
                 nextCall: ToolFailureError.call("app", ["action": .string("maps.route"), "args": .object(args.wire)]))
         }
-        let steps = route.steps.enumerated()
-        var result: [String: JSONValue] = ["status": .string("completed"), "source": .string("MapKit"),
-            "origin": .object(describe(source)), "destination": .object(describe(target)), "transport": .string(transport),
-            "route_name": .string(route.name), "distance_meters": .double(route.distance),
-            "expected_travel_time_seconds": .double(route.expectedTravelTime),
-            "traffic": .string("not_included"),
-            "travel_time_basis": .string(
-                "MKRoute.expectedTravelTime estimates travel under ideal conditions, without live traffic. No traffic-aware ETA was requested."),
-            "step_distance_basis": .string(
-                "Each distance_meters is the route segment associated with that step, not the length of the turn or exit manoeuvre itself."),
-            "steps": .array(steps.map { .object(["index": .int(Int64($0.offset)), "instruction": .string($0.element.instructions),
-                "distance_meters": .double($0.element.distance)]) }),
-            "total_steps": .int(Int64(route.steps.count)), "steps_total": .int(Int64(route.steps.count)), "has_more": .bool(false)]
+        var result = MapRoute(routeName: route.name, distanceMeters: route.distance, expectedTravelTimeSeconds: route.expectedTravelTime,
+            transport: transport, origin: MapPlace(source), destination: MapPlace(target),
+            steps: route.steps.enumerated().map { .init(index: $0.offset, instruction: $0.element.instructions, distanceMeters: $0.element.distance) },
+            traffic: "not_included",
+            travelTimeBasis: "MKRoute.expectedTravelTime estimates travel under ideal conditions, without live traffic. No traffic-aware ETA was requested.",
+            stepDistanceBasis: "Each distance_meters is the route segment associated with that step, not the length of the turn or exit manoeuvre itself.")
         if let fraction {
             let points = route.polyline.points(), count = route.polyline.pointCount
             guard count > 1 else { throw AutonomyGateError.toolDenied(reason: "The route has no usable geometry for a fractional point.") }
@@ -149,14 +123,12 @@ extension ToolDispatcher {
                   let place = try await geocoder.mapItems.first else {
                 throw AutonomyGateError.toolDenied(reason: "MapKit could not name the requested point along this route.")
             }
-            result["point"] = .object(["fraction": .double(fraction), "latitude": .double(point.coordinate.latitude),
-                "longitude": .double(point.coordinate.longitude), "place": .object(describe(place)),
-                "basis": .string("Fraction of route distance, not travel time; reverse-geocoded place is near the route point.")])
+            result.point = MapRoute.Point(fraction: fraction, latitude: point.coordinate.latitude, longitude: point.coordinate.longitude,
+                place: MapPlace(place), basis: "Fraction of route distance, not travel time; reverse-geocoded place is near the route point.")
         }
         try Task.checkCancellation()
-        return .object(result)
+        return try result.answer()
     }
-
 
     package static func switchRefusal(integration: String, mode: MacIntegrationPermissionMode,
                                       store: MacIntegrationPermissionStore) async throws -> JSONValue? {
@@ -164,7 +136,7 @@ extension ToolDispatcher {
         return ChatToolOutcome.refusedBeforeRunning(.object(["status": .string("denied"), "reason": .string("operator_permission_off"),
             "integration": .string(integration), "mode": .string(mode.rawValue), "message": .string(refusal),
             "remedy": Repair.why(owner: "security/mac_integration_permissions.json \(integration).\(mode.rawValue)",
-                tap: "Trust > Mac > Apps and features > \(MacIntegrationID.displayName(for: integration)) > \(mode.rawValue.capitalized)",
+                tap: "Trust > Apps and features > \(MacIntegrationID.displayName(for: integration)) > \(mode.rawValue.capitalized)",
                 instruction: "Only the owner can enable this switch.")]))
     }
 
@@ -174,7 +146,7 @@ extension ToolDispatcher {
         if let refusal = try await switchRefusal(integration: integration, mode: mode, store: store) {
             return refusal
         }
-        let fixHint = "Open Trust → Mac → \(MacIntegrationID.displayName(for: integration)) and enable \(mode.rawValue.capitalized)."
+        let fixHint = "Open Trust → Apps and features → \(MacIntegrationID.displayName(for: integration)) and enable \(mode.rawValue.capitalized)."
         if let need = InlineInteractionRegistry.permission(
             [integration], why: fixHint, mode: mode == .read ? .read : .write
         ) {
@@ -187,7 +159,7 @@ extension ToolDispatcher {
             "mode": .string(mode.rawValue),
             "fix": .string(fixHint),
             "remedy": Repair.why(owner: "security/mac_integration_permissions.json \(integration).\(mode.rawValue)",
-                tap: "Trust > Mac > Apps and features > \(MacIntegrationID.displayName(for: integration)) > \(mode.rawValue.capitalized)",
+                tap: "Trust > Apps and features > \(MacIntegrationID.displayName(for: integration)) > \(mode.rawValue.capitalized)",
                 instruction: "Ask the user to enable this integration's \(mode.rawValue.capitalized) switch."),
         ]))
     }
@@ -244,7 +216,7 @@ extension ToolDispatcher {
         case "mac_reminders_complete": result = try await bridge.remindersComplete(input: input)
         case "mac_reminders_delete": result = try await bridge.remindersDelete(input: input)
         case "mac_notify": result = try await bridge.macNotify(input: input)
-        case "phone_request": result = try await bridge.phoneRequest(input: input)
+        case "phone_request": result = try await bridge.phoneRequest(input: input, sink: invocation.imageSink)
         case "mobile_notify": result = try await bridge.mobileNotify(input: input, surface: surface)
         case "mac_spotlight_search": result = try await bridge.spotlightSearch(input: input)
         case "contacts_search": result = try await bridge.contactsSearch(input: input)

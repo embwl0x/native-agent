@@ -4,8 +4,8 @@ import PersistenceCore
 struct InnerStateArgs: DoorArgs {
     static let windowHoursField = DoorFieldDescriptor.number("window_hours",
             """
-                How many hours of felt moments to include. 1–168; out-of-range values clamp, and the result says so: \
-                window_hours_requested, window_hours_applied and a note naming the cap. Default 6.
+                How many hours of felt moments to include. 1–168; out-of-range values clamp, and window_hours_note says so. \
+                Default 6.
                 """
         )
     static let detailField = DoorFieldDescriptor.choice("detail",

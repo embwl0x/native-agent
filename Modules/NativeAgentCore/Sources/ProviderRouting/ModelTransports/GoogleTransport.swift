@@ -12,9 +12,9 @@ public final class GoogleTransport: ChatReasoningProfile {
     public static let defaultEndpoint = URL(string: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
 
     let session = ProviderHTTP.session
+    var address: URL? { Self.defaultEndpoint }
     private let dataRootOverride: URL?
     public let telemetry: LLMCallTraceRecorder
-    let reasoningLedger = ToolCallReplayLedger<JSONValue>()
     let reasoningMode = ChatCompletionsStreamDecoder.ReasoningMode.callExtra
     let extendsWholeRequest = true
 
@@ -43,7 +43,7 @@ public final class GoogleTransport: ChatReasoningProfile {
         body["parallel_tool_calls"] = nil
         if let effort = input.call.admission?.reasoningEffort?.lowercased(), effort != "default" { body["reasoning_effort"] = effort }
         let replay = try await ChatReasoningReplay(self, body: &body, input: input)
-        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        request.httpBody = try WireBody.encode(body)
         return ChatCompletionsWire(request: request, label: "Google", model: input.model, profile: self, call: input.call,
             reasoning: replay, authorize: { [self] in
                 try ProviderRouter.requireUnrejectedAPIKey(key, providerID: providerId, dataRoot: credentialRoot)

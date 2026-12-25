@@ -2,6 +2,7 @@ import Foundation
 import MacNerves
 import DeskCore
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import MindCore
 import ProviderRouting
@@ -12,8 +13,8 @@ import SenseCore
 extension ToolDispatcher {
     private static let personaDocMaxBytes = 64 * 1024
 
-    func impl_get_persona_doc(input: GetPersonaDocArgs) async throws -> JSONValue {
-        guard let doc = input.doc ?? input.kind else {
+    func impl_get_persona_doc(turn: Turn, surface: String, input: GetPersonaDocArgs) async throws -> JSONValue {
+        guard let doc = (input.doc ?? input.kind)?.id else {
             throw AutonomyGateError.toolDenied(reason: "ToolDispatcher: missing or non-string 'doc'")
         }
         guard let document = Self.selfDocument(named: doc) else {
@@ -22,46 +23,49 @@ extension ToolDispatcher {
                 or surface:<surface>
                 """)
         }
-        let result = try await readPersona(kind: document.lowercased(), document: document)
-        guard case .object(let fields) = result else {
-            throw ToolFailureError("Persona reader returned an invalid response.", effects: .none)
-        }
-        guard case .string(let text)? = fields["content"] else {
-            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher: " + (ToolResult(result).failure ?? "Persona document read failed."))
+        guard var held = try await heldDocument(document, turn: turn, surface: surface, kind: document.lowercased()), let text = held.content else {
+            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher: \(document) is not held in mind.")
         }
         let bytes = Data(text.utf8)
         if bytes.count > Self.personaDocMaxBytes {
             var head = bytes.prefix(Self.personaDocMaxBytes)
             while !head.isEmpty, String(data: head, encoding: .utf8) == nil { head.removeLast() }
-            let headText = String(decoding: head, as: UTF8.self)
-            return .string(headText + "\n... [truncated, \(bytes.count) bytes total]")
+            held.content = String(decoding: head, as: UTF8.self)
+            held.truncated = true
         }
-        return .string(text)
+        return try held.answer(status: "ok")
     }
 
-    func impl_persona_read(input: PersonaReadArgs) async throws -> JSONValue {
-        let kind = PersonaEngine.canonicalizeKind(input.kind)
+    func impl_persona_read(turn: Turn, surface: String, input: PersonaReadArgs) async throws -> JSONValue {
+        let kind = PersonaEngine.canonicalizeKind(input.kind.id)
         guard PersonaEngine.personaReadKinds.contains(kind) else {
             throw AutonomyGateError.toolDenied(
                 reason: "ToolDispatcher persona_read kind must be one of: \(PersonaEngine.personaReadKinds.sorted().joined(separator: ", "))")
         }
-        let result = try await readPersona(kind: kind, document: kind.uppercased())
-        if case .object(let fields) = result, fields["ok"] == .bool(false) {
-            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher persona_read: " + (ToolResult(result).failure ?? ""))
+        guard let held = try await heldDocument(kind.uppercased(), turn: turn, surface: surface, kind: kind) else {
+            throw AutonomyGateError.toolDenied(reason: "ToolDispatcher persona_read: \(kind.uppercased()) is not held in mind.")
         }
-        return result
+        return try held.answer(status: "ok")
     }
 
-    private func readPersona(kind: String, document: String) async throws -> JSONValue {
+    private func heldDocument(_ document: String, turn: Turn, surface: String, kind: String) async throws -> SelfDocument? {
         let text: String?
         do {
-            text = try await MemoryStore.selfStorage(dataRoot: dataRoot).selfText(document: document)
+            let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
+            if document == "USER" {
+                let recall = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) && !turn.untrustedSteering
+                text = try await storage.userPromptCore(surface: surface, includePins: recall).document
+            } else {
+                text = try await storage.selfText(document: document)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            return PersonaSystemActions.personaUnreadable(error)
+            throw AutonomyGateError.toolDenied(reason: "Could not read the self from mind: \(error.localizedDescription)")
         }
-        return PersonaSystemActions.personaReadResult(kind: kind, document: document, content: text)
+        return text.map {
+            SelfDocument(kind: kind, content: $0, sizeBytes: $0.utf8.count, contentDigest: SHA256Hex.of(Data($0.utf8)))
+        }
     }
 
     private static func selfDocument(named raw: String) -> String? {
@@ -86,9 +90,19 @@ extension ToolDispatcher {
         return canon
     }
 
-    private func changePersona(kind: String, title: String?, content: String, reason: String,
+    private func exchangeOrigin(for document: String, turn: Turn) async -> String? {
+        guard document == "SOUL" || document == "VOICE", !turn.untrustedSteering,
+              let origin = turn.afterTurnOrigin, origin.runId == turn.run,
+              (origin.attribution ?? turn.messageAttribution)?.speaker == .owner,
+              !origin.sessionId.isEmpty, !origin.messageId.isEmpty,
+              await ChatTurnSteering.shared.canAttributeToOpeningMessage(sessionId: origin.sessionId, turn: turn, dataRoot: dataRoot)
+        else { return nil }
+        return CognitiveLivedMoment.turnID(sessionId: origin.sessionId, messageId: origin.messageId)
+    }
+
+    private func changePersona(turn: Turn, kind: String, title: String?, content: String, reason: String,
                                keeping: (@Sendable (_ current: String) throws -> Void)? = nil,
-                               holding: (from: [String], context: MemoryWriteContext)? = nil) async throws -> JSONValue {
+                               holding: (from: [String], context: MemoryWriteContext)? = nil) async throws -> SelfDocument {
         let canon = try personaWriteKind(kind)
         let title = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         if title == "" {
@@ -104,40 +118,28 @@ extension ToolDispatcher {
         }
         let change: SelfInMind.Change
         let held: SelfInMind.Held?
+        let origin = await exchangeOrigin(for: document, turn: turn)
         if let holding {
             let holdingNow = try await memoryV2.hold(
-                document: document, from: holding.from, reason: reason, context: holding.context, changing)
+                document: document, from: holding.from, exchangeOrigin: origin, reason: reason, context: holding.context, changing)
             held = holdingNow
             change = holdingNow.change
         } else {
             held = nil
             change = try await MemoryStore.selfStorage(dataRoot: dataRoot).changeSelf(
-                document: document, by: .agent, reason: reason, changing)
+                document: document, by: .agent, origin: origin, reason: reason, changing)
         }
-        var fields: [String: JSONValue] = [
-            "status": .string("saved"),
-            "ok": .bool(true),
-            "kind": .string(canon),
-        ]
-        if appending {
-            fields["bytes_appended"] = .int(Int64(edit.utf8.count))
-        } else {
-            fields["bytes_written"] = .int(Int64(edit.utf8.count))
-            fields["content_digest"] = change.digest.map(JSONValue.string)
-        }
+        var saved = SelfDocument(kind: canon, contentDigest: change.digest)
+        if appending { saved.bytesAppended = edit.utf8.count } else { saved.bytesWritten = edit.utf8.count }
         if let held, holding?.from.isEmpty == false {
-            fields["held_from"] = .array(held.graduated.map(JSONValue.string))
-            if !held.stillRecalled.isEmpty {
-                fields["still_recalled"] = .array(held.stillRecalled.map {
-                    .object(["id": .string($0.id), "why": .string($0.why)])
-                })
-            }
+            saved.heldFrom = held.graduated
+            if !held.stillRecalled.isEmpty { saved.stillRecalled = held.stillRecalled.map { .init(id: $0.id, why: $0.why) } }
         }
-        return .object(fields)
+        return saved
     }
 
-    func impl_persona_write(input: PersonaWriteArgs) async throws -> JSONValue {
-        let kind = input.kind
+    func impl_persona_write(turn: Turn, input: PersonaWriteArgs) async throws -> JSONValue {
+        let kind = input.kind.id
         let content = input.content
         var retire: [String: String] = [:]
         for (line, why) in input.retire ?? [:] where !why.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -162,10 +164,8 @@ extension ToolDispatcher {
             }
         }
         do {
-            let result = try await changePersona(kind: kind, title: nil, content: content, reason: "persona_tool_write",
+            var saved = try await changePersona(turn: turn, kind: kind, title: nil, content: content, reason: "persona_tool_write",
                 keeping: canonicalPersonaKind(kind) == "growth" ? keeping : nil)
-            var fields: [String: JSONValue] = [:]
-            if case .object(let saved) = result { fields = saved }
             if !retire.isEmpty, canonicalPersonaKind(kind) == "growth" {
                 do {
                     let retired = try store.loadAllStrictly().filter { row in
@@ -177,13 +177,12 @@ extension ToolDispatcher {
                             row, reason: retire[row.proposalText.trimmingCharacters(in: .whitespacesAndNewlines)] ?? "")
                     }
                     try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
-                    fields["retired"] = .array(retired.map { .string($0.proposalText) })
+                    saved.retired = retired.map(\.proposalText)
                 } catch {
-                    fields["retire_failed"] = .string("GROWTH was written, but retiring its lines failed "
-                        + "(\(error.localizedDescription)); REM may offer them again.")
+                    saved.retireFailed = "GROWTH was written, but retiring its lines failed (\(error.localizedDescription)); REM may offer them again."
                 }
             }
-            return .object(fields)
+            return try saved.answer(status: "saved")
         } catch {
             throw AutonomyGateError.toolDenied(
                 reason: "ToolDispatcher persona_write failed: \(error.localizedDescription)"
@@ -199,8 +198,8 @@ extension ToolDispatcher {
 
     func impl_persona_append_section(turn: Turn, invocation: ChatToolInvocation, input: PersonaAppendSectionArgs) async throws -> JSONValue {
         do {
-            return try await changePersona(kind: input.kind, title: input.title, content: input.content,
-                reason: "persona_section_appended", holding: (from: input.from ?? [], context: personaMemoryContext(turn: turn, invocation: invocation)))
+            return try await changePersona(turn: turn, kind: input.kind.id, title: input.title, content: input.content, reason: "persona_section_appended",
+                holding: (from: (input.from ?? []).map(\.id), context: personaMemoryContext(turn: turn, invocation: invocation))).answer(status: "saved")
         } catch let failure as ToolFailureError {
             throw failure
         } catch is CancellationError {
@@ -219,34 +218,26 @@ extension ToolDispatcher {
 
     func impl_persona_rest(turn: Turn, invocation: ChatToolInvocation, input: PersonaRestArgs) async throws -> JSONValue {
         do {
-            let canon = try personaWriteKind(input.kind)
+            let canon = try personaWriteKind(input.kind.id)
             let because = input.because.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !because.isEmpty else { throw PersonaWriteError.invalidInput("because is required: one line saying why it rests") }
             let rested = try await memoryV2.rest(
                 document: canon.uppercased(), passage: input.passage, because: because, by: .agent,
                 context: personaMemoryContext(turn: turn, invocation: invocation))
-            var fields: [String: JSONValue] = [
-                "status": .string("rested"),
-                "ok": .bool(true),
-                "kind": .string(canon),
-                "memory_id": .string(rested.memory.id),
-                "held_since": .string(rested.heldSince),
-                "content_digest": rested.change.digest.map(JSONValue.string) ?? .null,
-                "bytes_rested": .int(Int64(rested.memory.text.utf8.count)),
-            ]
+            var saved = SelfDocument(kind: canon, contentDigest: rested.change.digest, bytesRested: rested.memory.text.utf8.count,
+                                     memoryId: rested.memory.id, heldSince: rested.heldSince)
             if canon == "growth" {
                 do {
                     let retired = try await REMConsolidator.retireRestedLessons(rested.change, because: because, dataRoot: dataRoot)
                     if !retired.isEmpty {
                         try await REMConsolidator.emitREMPinsIndex(dataRoot: dataRoot)
-                        fields["retired"] = .array(retired.map { .string($0.proposalText) })
+                        saved.retired = retired.map(\.proposalText)
                     }
                 } catch {
-                    fields["retire_failed"] = .string("The passage rested, but retiring its REM lines failed "
-                        + "(\(error.localizedDescription)); REM may offer them again.")
+                    saved.retireFailed = "The passage rested, but retiring its REM lines failed (\(error.localizedDescription)); REM may offer them again."
                 }
             }
-            return .object(fields)
+            return try saved.answer(status: "rested")
         } catch let failure as ToolFailureError {
             throw failure
         } catch is CancellationError {
@@ -263,47 +254,20 @@ extension ToolDispatcher {
             .lowercased() == "full"
         let pid = ProcessInfo.processInfo.processIdentifier
         let provider = await Self.providerStamp(turn: turn, dataRoot: dataRoot)
-        let runtimeInstanceID = "swift-native-\(pid)"
-        var response: [String: JSONValue] = [
-            "status": .string("ok"),
-            "detail": .string(fullDetail ? "full" : "compact"),
-            "invoked_as": .string("agent_introspect"),
-            "runtime": .string("swift-native"),
-            "provider": provider,
-            "dispatch": .object([
-                "provider_tools_field": .bool(true),
-                "tool_loop": .string("TurnEngine.executeTurnWithStreamingToolLoop"),
-                "dispatcher": .string("ToolDispatcher"),
-            ]),
-            "identity": .object([
-                "bundle_id": Bundle.main.bundleIdentifier.map(JSONValue.string) ?? .null,
-                "data_root": .string(dataRoot.path),
-                "build": Self.buildStamp(identity: .current),
-            ]),
-            "launch": .object([
-                "runtime_instance_id": .string(runtimeInstanceID), "process_id": .int(Int64(pid)),
-                "note": .string("These ids identify this running process only and change on relaunch; they are not your durable identity."),
-            ]),
-            "tool_state": .string("""
+        var reading = Introspection(provider: provider, build: Self.runningBuild(.current),
+            conversationSessionId: sessionId.isEmpty ? nil : sessionId, bundleId: Bundle.main.bundleIdentifier, dataRoot: dataRoot.path,
+            launch: .init(runtimeInstanceId: "swift-native-\(pid)", processId: Int(pid),
+                note: "These ids identify this running process only and change on relaunch; they are not your durable identity."),
+            toolState: """
                 app is your one door; app {find} finds an action by what you want done. Request detail=full for diagnostic roots and outcome \
                 population health
-                """),
-        ]
-        if case .object(let stamp) = provider, case .string(let model)? = stamp["model"] {
-            var window = try await ContextWindowPolicy.readout(
-                forModel: model, providerID: stamp["name"]?.stringValue, dataRoot: dataRoot,
-                call: LLMCall(turn: turn, surface: turn.runtime?.surface ?? "chat", purpose: "agent.introspect"))
-            window["route"] = .object(stamp.filter { ["name", "model", "surface", "reasoning_effort", "source"].contains($0.key) })
-            window["owner"] = .string("""
-                The surface's provider/model/effort route selects the model. ProviderRouting's verified model catalog supplies its native \
-                default window. Effort is routing context, not a separate window multiplier.
                 """)
-            response["context_window"] = .object(window)
+        if let model = provider.model {
+            reading.contextWindow = try await ContextWindowPolicy.readout(
+                forModel: model, providerID: provider.name, dataRoot: dataRoot,
+                call: LLMCall(turn: turn, surface: turn.runtime?.surface ?? "chat", purpose: "agent.introspect"))
         }
-        if !sessionId.isEmpty {
-            response["conversation_session_id"] = .string(sessionId)
-        }
-        guard fullDetail else { return .object(response) }
+        guard fullDetail else { return try reading.answer(status: "ok") }
 
         let catalog = try await catalogSnapshot(turn: turn, includeSchemas: false, surface: surface)
         let availableTools = Set(catalog.names.filter { !Self.isModelHidden($0) })
@@ -316,7 +280,7 @@ extension ToolDispatcher {
         let trustedRoots = try await trustedWorkspaceRoots()
         let outcomeDimensionHealth: JSONValue
         do {
-            let audit = try await OutcomeDimensionStatePopulationReader(
+            let audit = try OutcomeDimensionStatePopulationReader(
                 dataRoot: dataRoot,
                 since: Calendar.current.date(byAdding: .day, value: -7, to: Date())
             ).read()
@@ -328,26 +292,19 @@ extension ToolDispatcher {
                 "error_class": .string(String(describing: type(of: error))),
             ])
         }
-        response["outcome_dimension_health"] = outcomeDimensionHealth
-        response["data_root"] = .string(dataRoot.path)
-        response["persona_root"] = .string(personaRoot.path)
-        response["read_root"] = .string(rootForRead.path)
-        response["trusted_workspace_roots"] = .array(trustedRoots.map { .string($0.path) })
-        response["active_tools"] = .array(activeTools.map { .string($0) })
-        response["active_tool_count"] = .int(Int64(activeTools.count))
-        response["available_tool_count"] = .int(Int64(modelVisibleAvailableTools.count))
-        response["tool_count_semantics"] = .object([
-            "active_tool_count": .string("""
-                How many names the model is offered to call directly this turn. The app door counts when the surface catalog offers it.
-                """),
-            "available_tool_count": .string("""
-                How many names in this surface's catalog the model can call directly. Only app is, so this is 1, or 0 when app is missing; \
-                actions are reached through app and are not counted here.
-                """),
-        ])
-        response["discovery"] = .string("every capability is an app action: app {} is home and the pages, app {find} finds an action")
-        response["build"] = Self.buildStamp(identity: .current)
-        return .object(response)
+        reading.diagnostics = .init(activeTools: activeTools, availableToolCount: modelVisibleAvailableTools.count, toolCountNote: """
+            active_tools are the names the model is offered to call directly this turn; available_tool_count counts those in this surface's catalog. \
+            Only app is one, so each is 1, or 0 when app is missing; actions are reached through app and are not counted here.
+            """, personaRoot: personaRoot.path, readRoot: rootForRead.path, trustedWorkspaceRoots: trustedRoots.map(\.path),
+            outcomeDimensionHealth: outcomeDimensionHealth)
+        return try reading.answer(status: "ok")
+    }
+
+    private static func runningBuild(_ identity: NativeAgentBuildIdentity) -> Introspection.Build {
+        let known = identity.unavailableReason == nil
+        return .init(version: known ? identity.version : nil, build: known ? identity.build : nil,
+            exactSourceRevision: identity.exactSourceRevision, sourceDirty: identity.sourceDirty, sourceContentId: identity.sourceContentID,
+            unavailableReason: identity.unavailableReason)
     }
 
     static func buildStamp(identity: NativeAgentBuildIdentity) -> JSONValue {
@@ -361,41 +318,20 @@ extension ToolDispatcher {
         ])
     }
 
-    static func providerStamp(turn: Turn?, dataRoot: URL) async -> JSONValue {
-        let router = ProviderRouter(dataRoot: dataRoot)
+    private static func providerStamp(turn: Turn?, dataRoot: URL) async -> Introspection.Provider {
         if let runtime = turn?.runtime,
            !runtime.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .object([
-                "name": runtime.providerID.map(JSONValue.string) ?? .null,
-                "model": .string(runtime.model),
-                "surface": .string(runtime.surface),
-                "reasoning_effort": (turn?.admission?.reasoningEffort).map(JSONValue.string) ?? .null,
-                "source": .string(runtime.providerID == nil ? "unavailable" : "live_turn"),
-                "error": runtime.providerID == nil ? .string("The admitted turn provider identity is unavailable; repair the turn context producer.") : .null,
-            ])
+            return .init(name: runtime.providerID, model: runtime.model, surface: runtime.surface,
+                reasoningEffort: turn?.admission?.reasoningEffort, source: runtime.providerID == nil ? "unavailable" : "live_turn",
+                error: runtime.providerID == nil ? "The admitted turn provider identity is unavailable; repair the turn context producer." : nil)
         }
         do {
-            let snapshot = try await router.checkedRoutingSnapshot()
+            let snapshot = try await ProviderRouter(dataRoot: dataRoot).checkedRoutingSnapshot()
             guard let pref = ProviderRoutingSurfaceLookup.value(snapshot.preferences, "chat"), !pref.model.isEmpty else {
-                return .object(["name": .null, "model": .null, "source": .string("unconfigured")])
+                return .init(source: "unconfigured")
             }
-            let surfaceActiveProvider = ProviderRoutingSurfaceLookup.value(
-                snapshot.activeProviders,
-                "chat"
-            )
-            return .object([
-                "name": surfaceActiveProvider.map(JSONValue.string) ?? .null,
-                "model": .string(pref.model),
-                "surface": .string("chat"),
-                "reasoning_effort": .string(pref.reasoningEffort),
-                "surface_active_provider": surfaceActiveProvider.map { JSONValue.string($0) } ?? .null,
-                "source": .string("configured"),
-            ])
-        } catch { return .object([
-            "name": .null,
-            "model": .null,
-            "source": .string("unavailable"),
-            "error": .string(error.localizedDescription),
-        ]) }
+            return .init(name: ProviderRoutingSurfaceLookup.value(snapshot.activeProviders, "chat"), model: pref.model, surface: "chat",
+                         reasoningEffort: pref.reasoningEffort, source: "configured")
+        } catch { return .init(source: "unavailable", error: error.localizedDescription) }
     }
 }

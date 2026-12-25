@@ -27,6 +27,23 @@ public struct VisionRect: Sendable, Equatable, Hashable {
     public var centerX: Double { x + w / 2 }
     public var centerY: Double { y + h / 2 }
 
+    public func uncovered(by covers: [VisionRect]) -> [VisionRect] {
+        covers.reduce([self]) { rest, cover in
+            rest.flatMap { piece -> [VisionRect] in
+                let cut = piece.intersection(cover)
+                guard cut.area > 0 else { return [piece] }
+                return [VisionRect(x: piece.x, y: piece.y, w: cut.x - piece.x, h: piece.h),
+                        VisionRect(x: cut.maxX, y: piece.y, w: piece.maxX - cut.maxX, h: piece.h),
+                        VisionRect(x: cut.x, y: piece.y, w: cut.w, h: cut.y - piece.y),
+                        VisionRect(x: cut.x, y: cut.maxY, w: cut.w, h: piece.maxY - cut.maxY)].filter { $0.w > 0 && $0.h > 0 }
+            }
+        }
+    }
+
+    public func leavesRoomForWords(under covers: [VisionRect]) -> Bool {
+        uncovered(by: covers).contains { min($0.w, $0.h) >= VisionTextLayer.smallestLinePixels }
+    }
+
     public func intersection(_ other: VisionRect) -> VisionRect {
         let left = max(x, other.x)
         let top = max(y, other.y)

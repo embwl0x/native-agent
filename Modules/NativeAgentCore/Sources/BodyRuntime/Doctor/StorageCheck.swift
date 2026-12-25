@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `StorageCheck.swift` | Check required storage scaffold and writability |
+// Blueprint: | `StorageCheck.swift` | Check required storage scaffold, writability and room left on the disk |
 
 public struct StorageCheck: DoctorCheck {
     public let id: String = "storage"
@@ -19,6 +19,17 @@ public struct StorageCheck: DoctorCheck {
             let probe = root.appendingPathComponent(".doctor_probe_\(UUID().uuidString.lowercased())")
             try Data().write(to: probe, options: [.atomic])
             try fm.removeItem(at: probe)
+            if let shortage = DiskRoom.shortage(at: root) {
+                return CheckResult(source: root.path,
+                    id: id,
+                    title: title,
+                    status: "warn",
+                    detail: shortage,
+                    harm: "Conversations and memories may not be saved on this Mac.",
+                    human_action: "Free space in System Settings → General → Storage.",
+                    ask: .permission
+                )
+            }
             return CheckResult(source: root.path,
                 id: id,
                 title: title,

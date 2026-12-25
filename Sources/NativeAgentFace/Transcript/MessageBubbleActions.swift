@@ -2,11 +2,12 @@ import Foundation
 import SwiftUI
 import NativeAgentShared
 
-// Blueprint: | `MessageBubbleActions.swift` | Bubble hover controls and canonical message JSON sheet |
+// Blueprint: | `MessageBubbleActions.swift` | Bubble hover controls, "Ask about this" among them, and canonical message JSON sheet |
 
 struct BubbleHoverBar: View {
     var message: TranscriptMessageReference
     var canRetry: Bool
+    var onAsk: (() -> Void)?
     var onCopy: () -> Void
     var onRegenerate: () -> Void
     var isReading: Bool
@@ -19,6 +20,7 @@ struct BubbleHoverBar: View {
         HouseGlassContainer(spacing: 0) {
             HStack(spacing: NativeAgentSpacing.xs) {
                 BubbleAction(icon: "doc.on.doc", help: "Copy message", action: onCopy)
+                if let onAsk { BubbleAction(icon: "text.bubble", help: "Ask about this", action: onAsk) }
 
                 if isAssistant && canRetry {
                     BubbleAction(icon: "arrow.clockwise", help: "Regenerate response", action: onRegenerate)

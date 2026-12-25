@@ -4,7 +4,7 @@ import Darwin
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `SenseNewsBoard.swift` | Bounded deduplicated news; checked persistence precedes publication, and each new item is a world happening |
+// Blueprint: | `SenseNewsBoard.swift` | Bounded deduplicated news; checked persistence precedes publication, and each new item is a world happening that carries the content it is heard by and whose words those are |
 public actor SenseNewsBoard {
     public static let shared = SenseNewsBoard()
     public struct PresentationDidChange: NotificationCenter.AsyncMessage {
@@ -27,7 +27,7 @@ public actor SenseNewsBoard {
         var pendingAttention: [Happening]?
     }
     private static let maximumStorageBytes = 8 * 1_024 * 1_024
-    private static let maximumSummaryBytes = 2_048
+    public static let maximumSummaryBytes = Happening.contentLimit
     private static let maximumUpdateBytes = 240
     private var histories: [UUID: History] = [:]
     private var pendingAttention: [Happening] = []
@@ -141,10 +141,12 @@ public actor SenseNewsBoard {
         if let route = presentation?.route, route.selection == selection { present(nil, route: route) }
     }
     @discardableResult
-    public func post(_ news: SenseNews) async -> Bool { await store(news, notifyAttention: true) }
+    public func post(_ news: SenseNews, content: String? = nil) async -> Bool {
+        await store(news, content: content, notifyAttention: true)
+    }
     @discardableResult
-    public func keep(_ news: SenseNews) async -> Bool { await store(news, notifyAttention: false) }
-    private func store(_ news: SenseNews, notifyAttention: Bool) async -> Bool {
+    public func keep(_ news: SenseNews) async -> Bool { await store(news, content: nil, notifyAttention: false) }
+    private func store(_ news: SenseNews, content: String?, notifyAttention: Bool) async -> Bool {
         guard !Task.isCancelled else { return false }
         let before = (items, recent, histories, pendingAttention)
         do {
@@ -154,7 +156,9 @@ public actor SenseNewsBoard {
                 pendingAttention.append(Happening(.world, subject: Self.subject(senseID: fresh.senseID,
                     observationID: fresh.observationID ?? SHA256Hex.of(utf8: fresh.address)), door: "sense:" + fresh.senseID,
                     words: fresh.senseID + " at " + Self.updateLine(fresh.address) + ": " + Self.updateLine(fresh.summary),
-                    once: "sense:" + fresh.senseID + ":" + fresh.id.uuidString.lowercased(), watch: fresh.watch))
+                    content: content.flatMap { $0.isEmpty ? nil : Self.summary($0) } ?? fresh.summary,
+                    once: "sense:" + fresh.senseID + ":" + fresh.id.uuidString.lowercased(),
+                    peers: fresh.peers, elevated: fresh.elevated, whose: fresh.words, watch: fresh.watch))
             }
             guard items != before.0 || recent != before.1 || histories != before.2 || pendingAttention != before.3 else {
                 deliverPendingAttention()
@@ -223,7 +227,7 @@ public actor SenseNewsBoard {
         news.changeID = SHA256Hex.of(utf8: news.changeID ?? news.summary)
         news.senseID = ContextSecretContentPolicy.redactedFragment(news.senseID)
         news.address = ContextSecretContentPolicy.redactedFragment(news.address)
-        news.summary = Self.bounded(ContextSecretContentPolicy.redactedFragment(news.summary), bytes: Self.maximumSummaryBytes)
+        news.summary = Self.summary(news.summary)
         prune(save: false)
         guard news.at >= Date().addingTimeInterval(-Self.maximumAge) else { return nil }
         let sameCorner: (SenseNews) -> Bool = {
@@ -247,6 +251,7 @@ public actor SenseNewsBoard {
             let omitted = count - deltas.count
             combined.summary = "\(count) updates (newest first):\n" + deltas.map { "• " + $0 }.joined(separator: "\n")
                 + (omitted > 0 ? "\n\(omitted) older updates omitted." : "")
+            combined.addSources(of: previous)
         }
         combined.summary = ContextSecretContentPolicy.redactedFragment(combined.summary)
         items.removeAll(where: sameCorner)
@@ -295,7 +300,7 @@ public actor SenseNewsBoard {
         let ids = Set(items.map(\.id))
         histories = histories.filter { ids.contains($0.key) }
     }
-    private static func bounded(_ text: String, bytes: Int) -> String {
+    package static func bounded(_ text: String, bytes: Int) -> String {
         guard text.utf8.count > bytes else { return text }
         var result = ""
         var used = 0
@@ -306,6 +311,9 @@ public actor SenseNewsBoard {
             used += size
         }
         return result + "…"
+    }
+    private static func summary(_ text: String) -> String {
+        bounded(ContextSecretContentPolicy.redactedFragment(text), bytes: maximumSummaryBytes)
     }
     private static func updateLine(_ text: String) -> String {
         bounded(text.split(whereSeparator: \.isNewline).joined(separator: " · "), bytes: maximumUpdateBytes)
@@ -340,6 +348,6 @@ public actor SenseNewsBoard {
         storageNotice = SenseNews(senseID: "sense-news", version: 1, address: "senses:news",
             summary: """
                 Unread news persistence unavailable: \(message) Pending news may be lost after restart. raw view · private news storage is unavailable.
-                """, at: Date())
+                """, at: Date(), whose: [])
     }
 }

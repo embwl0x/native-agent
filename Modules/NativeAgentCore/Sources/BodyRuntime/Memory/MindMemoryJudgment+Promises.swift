@@ -11,19 +11,23 @@ extension MindMemoryJudgment {
         -> [MemoryManagerPromiseCapture] {
         guard !promises.isEmpty else { return [] }
         let route = Self.judgmentRoute(admitted: admitted)
+        let rows = open.map { DeskRow($0, matching: true) }
+        let handles = DeskRow.handles(rows)
         let candidates: [JSONValue] = promises.enumerated().map { index, promise in
             var row: [String: JSONValue] = ["id": .int(Int64(index)), "words": .string(promise.words),
                                             "when": .string(promise.when), "source": .string(promise.source)]
             if promise.prove == true { row["prove"] = .bool(true) }
-            if case .existing(let id, _)? = promise.binding { row["changed_target"] = .string(id) }
+            if let aim = promise.aim { row["met"] = .string(aim.met) }
+            if case .existing(let id, _)? = promise.binding {
+                row["changed_target"] = .string(handles.first { $0.value == id }?.key ?? id)
+            }
             return .object(row)
         }
-        let keptConditions = Self.keptConditions(open)
         var evidence: [String: JSONValue] = ["candidates": .array(candidates),
-            "open": .array(Self.deskRows(open, keptConditions: keptConditions))]
+            "open": .array(rows.map(\.whole))]
         if !closed.isEmpty { evidence["closed_by_this_turn"] = .array(closed) }
         if let complaint { evidence["previous_rejection"] = .string(complaint) }
-        let input = try JSONValue.object(evidence).serialize(pretty: false)
+        let input = try JSONValue.object(evidence).receiptText()
         let text = try await judgedText(prompt: completionPolicy("turn-interpretation", section: "promise-capture", arguments: [input]),
             system: SystemPromptSegments(stable: completionPolicy("turn-interpretation", section: "promise-capture-system"), dynamic: ""),
             purpose: "memory_promise", policyScope: .promiseCapture, route: route, call: call)
@@ -46,47 +50,69 @@ extension MindMemoryJudgment {
                     throw invalid("Each candidate must belong to exactly one named group.")
                 }
                 covered.formUnion(ids)
-                if target == "ignore" { captures.append(.ignore); continue }
-                guard target == "new" || open.contains(where: { $0.handle == target }) else { throw invalid("The target is not an open Desk id: " + target) }
-                let deskTarget = target == "new" ? nil : target
+                let members = ids.map { promises[$0] }, proofs = members.filter { $0.prove == true }.count
+                if target == "ignore" {
+                    for id in ids {
+                        let member = promises[id]
+                        if member.prove == true || member.aim != nil {
+                            captures.append(.keep(member.independent(), target: nil, candidates: [id]))
+                        } else { captures.append(.ignore) }
+                    }
+                    continue
+                }
+                if proofs == members.count, closed.contains(where: {
+                    $0.objectValue?["id"] == .string(target) && $0.objectValue?["prove"] == .bool(true)
+                }) {
+                    for id in ids { captures.append(.keep(promises[id], target: target, candidates: [id])) }
+                    continue
+                }
+                let deskTarget = handles[target]
+                guard target == "new" || deskTarget != nil else { throw invalid("The target is not a unique open Desk id: " + target) }
                 func reject(_ reason: String) {
                     captures.append(.rejected(target: deskTarget, candidates: ids, reason: "Invalid promise capture: " + reason))
+                }
+                if let deskTarget, rows.contains(where: { $0.handle == deskTarget && $0.whole.objectValue?["partial"] == .bool(true) }) {
+                    reject("The chosen Desk item could only be shown in part.")
+                    continue
                 }
                 if deskTarget != nil, targets[target, default: 0] > 1 {
                     reject("A restatement must be grouped on its one target: " + target)
                     continue
                 }
-                let members = ids.map { promises[$0] }
+                let aims = members.compactMap(\.aim)
+                guard aims.count <= 1, proofs == 0 || proofs == members.count || proofs + aims.count == members.count else {
+                    reject("Group claims only with their one unfinished ask or with the same proof.")
+                    continue
+                }
                 if members.contains(where: {
-                    if case .existing(let id, _)? = $0.binding { return id != deskTarget }
+                    if case .existing(let id, _)? = $0.binding { return id != deskTarget && !($0.prove == true && deskTarget == nil) }
                     return false
                 }) {
-                    reject("A reviewed item changed. Keep its exact id or ignore the superseded commitment.")
+                    reject("A reviewed item changed. Keep its exact id or separate a distinct claim.")
                     continue
                 }
                 guard let words = group["words"] as? String, !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       let source = group["source"] as? String, members.contains(where: { $0.source == source }),
                       let namedWhen = group["when"] as? String else { throw invalid("Kept groups need words, when and exact candidate evidence.") }
-                let when: String
-                if namedWhen == "keep" {
-                    guard let deskTarget, let condition = keptConditions[deskTarget] else {
+                let evidence = members.map(\.evidence).reduce(into: [String]()) { result, source in
+                    if !result.contains(source) { result.append(source) }
+                }.joined(separator: "\n")
+                var promise = MemoryManagerPromise(words: words.trimmingCharacters(in: .whitespacesAndNewlines),
+                    when: namedWhen, source: evidence, prove: proofs == members.count, aim: aims.first)
+                if promise.prove == true, members.allSatisfy({ $0.subjects?.isEmpty == false }) {
+                    promise.subjects = members.flatMap { $0.subjects ?? [] }
+                }
+                if deskTarget == nil, promise.prove == true {
+                    promise = promise.independent()
+                } else if namedWhen == "keep" {
+                    guard let deskTarget, rows.contains(where: { $0.handle == deskTarget && $0.canKeep }) else {
                         reject("Only a target with can_keep=true has a condition to keep.")
                         continue
                     }
-                    when = condition
-                } else {
-                    guard members.contains(where: { $0.when == namedWhen }) else {
-                        reject("The group invented a time its candidates never named.")
-                        continue
-                    }
-                    when = namedWhen
+                } else if !members.contains(where: { $0.when == namedWhen }) {
+                    reject("The group invented a time its candidates never named.")
+                    continue
                 }
-                let evidence = members.map(\.source).reduce(into: [String]()) { result, source in
-                    if !result.contains(source) { result.append(source) }
-                }.joined(separator: "\n")
-                let prove = when == "own_turn" && members.allSatisfy { $0.prove == true }
-                var promise = MemoryManagerPromise(words: words.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                   when: when, source: evidence, prove: prove)
                 if let item = open.first(where: { $0.handle == deskTarget }) {
                     promise.binding = .existing(id: item.handle, updatedAt: item.updatedAt)
                 }

@@ -7,11 +7,8 @@ import SenseCore
 // Blueprint: | `ChatGPTTransport+CredentialRenewal.swift` | ChatGPT credential discovery, CLI-owned sessions and account-bound renewal |
 extension ChatGPTTransport {
     func accountModel(_ model: String, preview: Bool = false) -> CodexAccountModelCatalog.Model? {
-        CodexAccountModelCatalog.matchingModels(
-            providerID: "openai_oauth_direct",
-            oauthAuthURL: resolveAuthPath(),
-            dataRoot: dataRootOverride ?? PersistenceCore.defaultDataRoot(), preview: preview
-        ).first { $0.id == model }
+        CodexAccountModelCatalog(authURL: resolveAuthPath(), preview: preview)
+            .models(providerID: "openai_oauth_direct").first { $0.id == model }
     }
     func resolveAuthPath() -> URL {
         Self.preferredAuthPath(dataRoot: dataRootOverride, authPathOverride: authPathOverride)

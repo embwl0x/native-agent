@@ -49,7 +49,7 @@ public enum ToolActivityPresentation {
         case "read_file", "file_excerpt": return "Reading file"
         case "list_dir": return "Listing folder"
         case "recall_memory", "recall_search": return "Searching memory"
-        case "search_kg": return "Searching knowledge graph"
+        case "search_kg": return "Looking for connections in memory"
         default:
             let key = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let words = titles[key] ?? actionLabels.withLock { $0[key] }
@@ -67,8 +67,9 @@ public enum ToolActivityPresentation {
         actionLabels.withLock { $0[action] }.map(acting).flatMap { $0.isEmpty ? nil : $0 } ?? title(action)
     }
 
-    private static func acting(_ label: String) -> String {
-        label.prefix { !"(;:,".contains($0) }.trimmingCharacters(in: .whitespacesAndNewlines)
+    public static func acting(_ label: String) -> String {
+        (label.components(separatedBy: ". ").first ?? label).prefix { !"(;:,".contains($0) }
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines))
     }
 
     private static func underway(_ label: String) -> String? {
@@ -89,8 +90,11 @@ public enum ToolActivityPresentation {
         run decline think reflect settle reset leave include clear enable disable roll quarantine write queue
         drop try save search list create update post find look ask message connect complete commit forget
         review rebuild append amend start cancel generate edit install break talk fetch get query hold
+        keep pick give accept merge throw bring say choose change see schedule count do take click inspect recall
+        tidy undo calm share enter replace allow pair use paste build put let report finish press cross attach
+        learn tell copy reply move wait decide correct
         """.split(whereSeparator: \.isWhitespace).map(String.init))
-    private static let doubledVerbs: Set<String> = ["pin", "unpin", "stop", "set", "run", "drop", "commit", "forget", "get"]
+    private static let doubledVerbs: Set<String> = ["pin", "unpin", "stop", "set", "reset", "run", "drop", "commit", "forget", "get", "put", "let"]
 
     private static func opening(_ destination: String?) -> String {
         let raw = destination?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -119,7 +123,8 @@ public enum ToolActivityPresentation {
     }
 
     public static func finished(_ name: String, outcome: String? = nil, detail: String? = nil, steps: [String] = [], title step: String? = nil) -> String {
-        let what = step ?? (name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "app" ? title(steps: steps) ?? title(name) : title(name))
+        let app = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "app"
+        let what = step ?? (app ? title(steps: steps) ?? title(name) : knownTitle(name) ?? act(name))
         if let outcome {
             let label: String
             switch outcome {
@@ -129,6 +134,7 @@ public enum ToolActivityPresentation {
             case "cancelled": label = "Stopped"
             case "timeout": label = "Timed out"
             case "waiting": label = "Waiting on you"
+            case "under_way": label = "Under way"
             default: label = "Completion not confirmed"
             }
             return "\(label): \(what)" + (detail.flatMap { $0.isEmpty ? nil : " · \($0)" } ?? "")

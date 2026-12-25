@@ -4,7 +4,7 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import os
-// Blueprint: | `ChatSessionRetention.swift` | Locked archival preserves acknowledged transcript bytes; every reason archives through one checked transcript read |
+// Blueprint: | `ChatSessionRetention.swift` | Says which conversations are past their time (`pastTheirTime`: empty for a day, or past the newest 200, none protected or spared) and archives one, by whatever reason, under the index lock while its row is the one read then; acknowledged transcript bytes are preserved through one checked read, and the stills of its views, regular files of a showing's name within the size limit and no other, carried beside it, each original removed once its copy is there |
 
 public enum ChatSessionRetention {
     public static let diskStorageOwner = DiskStorageOwner.retained(id: "chat", roots: ["chat"],
@@ -13,83 +13,40 @@ public enum ChatSessionRetention {
             chat.archive organizes conversations without reclaiming transcript bytes. No history erasure control is provided by this cleanup.
             """)
 
-    public static func enforce(
-        dataRoot: URL,
-        rows: [[String: JSONValue]],
-        now: Date = Date()
-    ) throws -> [[String: JSONValue]] {
-        let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
-        if FileManager.default.fileExists(atPath: sessionsPath.path) { pruneArchive(dataRoot: dataRoot, now: now, rows: rows) }
-        guard !rows.isEmpty else {
-            return rows
-        }
-        guard rows.count > 200 || rows.contains(where: { isStaleEmpty($0, now: now) }) else {
-            return rows
-        }
-
-        let protectedSessionIds = try resolvedProtectedSessionIds(dataRoot: dataRoot, rows: rows)
-        let reasons = plannedArchiveReasons(
-            rows: rows,
-            now: now,
-            protectedSessionIds: protectedSessionIds
-        )
-        guard !reasons.isEmpty else {
-            return rows
-        }
-
-        var kept: [[String: JSONValue]] = []
-        kept.reserveCapacity(rows.count - reasons.count)
-        var indexedRows = rows
-        var staleEmptyAborts = 0
-        for (index, row) in rows.enumerated() {
-            guard let reason = reasons[index] else {
-                kept.append(row)
-                continue
-            }
-            if try archive(row: row, reason: reason, dataRoot: dataRoot, now: now,
-                           commitIndexRemoval: { try ChatSessionIndexFile.removeArchivedRow(row, from: &indexedRows, at: sessionsPath) }) == nil {
-                if reason == .staleEmpty { staleEmptyAborts += 1 }
-                kept.append(row)
-            }
-        }
-
-        if staleEmptyAborts > 0 {
-            let secondReasons = plannedArchiveReasons(
-                rows: kept,
-                now: now,
-                protectedSessionIds: protectedSessionIds
-            )
-            for (index, row) in kept.enumerated() where secondReasons[index] == .activeCap {
-                _ = try archive(row: row, reason: .activeCap, dataRoot: dataRoot, now: now,
-                                commitIndexRemoval: { try ChatSessionIndexFile.removeArchivedRow(row, from: &indexedRows, at: sessionsPath) })
-            }
-        }
-
-        return indexedRows
+    public struct Past: Sendable {
+        public let id: String
+        fileprivate let row: [String: JSONValue]
+        fileprivate let reason: ArchiveReason
     }
 
-    public static func enforceBestEffort(
-        dataRoot: URL,
-        rows: [[String: JSONValue]],
-        now: Date = Date(),
-        context: String
-    ) {
-        do {
-            _ = try enforce(dataRoot: dataRoot, rows: rows, now: now)
-        } catch {
-            nativeLog("%@", "\(context): ChatSessionRetention.enforce failed at \(dataRoot.path): \(error)")
+    @concurrent public static func pastTheirTime(dataRoot: URL, sparing: Set<String>,
+                                                      contacts: @Sendable () throws -> [String]) async throws -> [Past] {
+        let index = DataRootPaths.chatSessionIndex(in: dataRoot)
+        return try await DurableFiles.withFileLock(index) {
+            let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: index), now = Date()
+            if FileManager.default.fileExists(atPath: index.path) { pruneArchive(dataRoot: dataRoot, now: now, rows: rows) }
+            guard rows.count > 200 || rows.contains(where: { isStaleEmpty($0, now: now) }) else { return [] }
+            let protected = try resolvedProtectedSessionIds(dataRoot: dataRoot, rows: rows, contacts: contacts()).union(sparing)
+            var active = 0
+            return rows.compactMap { row in
+                guard let id = row["id"]?.stringValue, !protected.contains(id) else { return nil }
+                if isStaleEmpty(row, now: now) { return Past(id: id, row: row, reason: .staleEmpty) }
+                active += 1
+                return active > 200 ? Past(id: id, row: row, reason: .activeCap) : nil
+            }
         }
     }
 
-    @concurrent public static func archiveSession(id: String, dataRoot: URL) async throws -> [String: JSONValue]? {
+    @concurrent public static func archiveSession(id: String, past: Past? = nil, dataRoot: URL) async throws -> [String: JSONValue]? {
         guard NativeAgentChatSessionID.normalizedPathComponent(id) != nil else { return nil }
         let index = dataRoot.appendingPathComponent("chat/sessions.json")
         return try await DurableFiles.withFileLock(index) {
             var rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: index)
-            guard let row = rows.first(where: { $0["id"] == .string(id) }) else { return nil }
-            guard let archived = try archive(row: row, reason: .manual, dataRoot: dataRoot, now: Date(), commitIndexRemoval: {
+            guard let row = rows.first(where: { $0["id"] == .string(id) }), past == nil || past?.row == row else { return nil }
+            guard let archived = try archive(row: row, reason: past?.reason ?? .manual, dataRoot: dataRoot, now: Date(), commitIndexRemoval: {
                 try ChatSessionIndexFile.removeArchivedRow(row, from: &rows, at: index)
             }) else {
+                if past != nil { return nil }
                 throw PersistenceCoreError.ioFailure(
                     "The conversation is busy; its transcript and active row were left in place. Archive it when its writer finishes.")
             }
@@ -97,64 +54,33 @@ public enum ChatSessionRetention {
         }
     }
 
-    private enum ArchiveReason: String {
+    fileprivate enum ArchiveReason: String {
         case activeCap = "active_cap"
         case staleEmpty = "stale_empty"
         case manual
     }
 
-    private static func plannedArchiveReasons(
-        rows: [[String: JSONValue]],
-        now: Date,
-        protectedSessionIds: Set<String>
-    ) -> [Int: ArchiveReason] {
-        var reasons: [Int: ArchiveReason] = [:]
-
-        for (index, row) in rows.enumerated()
-        where !isProtected(row, protectedSessionIds: protectedSessionIds) && isStaleEmpty(row, now: now) {
-            reasons[index] = .staleEmpty
-        }
-
-        let maxActive = 200
-        let activeIndices = rows.indices.filter {
-            reasons[$0] == nil && !isProtected(rows[$0], protectedSessionIds: protectedSessionIds)
-        }
-        if activeIndices.count > maxActive {
-            let overflow = activeIndices.count - maxActive
-            for index in activeIndices.suffix(overflow) where reasons[index] == nil {
-                reasons[index] = .activeCap
-            }
-        }
-
-        return reasons
-    }
-
     private static func resolvedProtectedSessionIds(
         dataRoot: URL,
-        rows: [[String: JSONValue]]
+        rows: [[String: JSONValue]],
+        contacts: [String]
     ) throws -> Set<String> {
         var protected: Set<String> = []
         protected.formUnion(try macPinnedChatSessionIds(dataRoot: dataRoot))
         protected.formUnion(try ConversationAnchor.protectedSessionIds(dataRoot: dataRoot))
         protected.formUnion(try doorMappedSessionIds(dataRoot: dataRoot))
-        protected.formUnion(try contactSessionIds(dataRoot: dataRoot, rows: rows))
+        protected.formUnion(try contactSessionIds(owners: ["codex", "claude", "omp"] + contacts, rows: rows))
         return protected
     }
 
+    package static let contactPrefix = "agent-"
+
     public static func contactSessionPrefix(owner: String) -> String {
         let digest = SHA256.hash(data: Data(owner.utf8))
-        return "agent-" + digest.map { String(format: "%02x", $0) }.joined().prefix(12) + "-"
+        return contactPrefix + SHA256Hex.encode(digest).prefix(12) + "-"
     }
 
-    private static func contactSessionIds(dataRoot: URL, rows: [[String: JSONValue]]) throws -> Set<String> {
-        var owners = ["codex", "claude", "omp"]
-        let path = dataRoot.appendingPathComponent("agents/peers.json")
-        do {
-            guard case .array(let peers) = try JSONValue.parse(Data(contentsOf: path)) else {
-                throw PersistenceCoreError.ioFailure("I couldn’t read your agent contacts. I’ve left your conversations in place.")
-            }
-            for case .object(let peer) in peers { if case .string(let id)? = peer["id"] { owners.append(id) } }
-        } catch CocoaError.fileReadNoSuchFile {}
+    private static func contactSessionIds(owners: [String], rows: [[String: JSONValue]]) throws -> Set<String> {
         var ids = Set(owners.map { contactSessionPrefix(owner: $0) + ContactCaller.shared(peer: $0) })
         let prefixes = owners.map { ($0, contactSessionPrefix(owner: $0)) }
         for case .string(let id)? in rows.map({ $0["id"] }) {
@@ -188,14 +114,6 @@ public enum ChatSessionRetention {
         return ids
     }
 
-    private static func isProtected(
-        _ row: [String: JSONValue],
-        protectedSessionIds: Set<String>
-    ) -> Bool {
-        guard case .string(let id)? = row["id"] else { return false }
-        return protectedSessionIds.contains(id)
-    }
-
     private static func archive(
         row: [String: JSONValue],
         reason: ArchiveReason,
@@ -218,13 +136,12 @@ public enum ChatSessionRetention {
         baseArchivedRow["archived"] = .bool(true)
         baseArchivedRow["archivedBy"] = .string(reason == .manual ? "mac_chat" : "chat_session_retention")
         if reason == .manual {
-            baseArchivedRow["archivedAt"] = .string(ISO8601DateFormatter().string(from: now))
+            baseArchivedRow["archivedAt"] = .string(NativeTimestampFormat.plainZulu(now))
         } else {
             baseArchivedRow["retentionArchivedAt"] = .string(NativeTimestampFormat.fractionalZulu(now))
             baseArchivedRow["retentionReason"] = .string(reason.rawValue)
         }
 
-        let repair = archiveRepair(sessionId)
         let archived = try CredentialFileLock.tryWithLock(messagesPath) { () throws -> [String: JSONValue]? in
             if reason != .staleEmpty, ChatSessionIndexFile.hasPendingTranscriptIndexSync(at: messagesPath) {
                 return nil
@@ -232,10 +149,8 @@ public enum ChatSessionRetention {
             let bytes: Data
             do { bytes = try admittedTranscript(messagesPath, row: row) }
             catch {
-                RepairOwed.owe(dataRoot, id: repair, kind: .run, operation: repair, owner: "chat/messages", words: """
-                    A conversation's index records messages but its transcript is missing, empty or unreadable, so it stays among \
-                    the active conversations instead of being archived without its history.
-                    """)
+                nativeLog("[retention] %@ stays among the active conversations: its row records messages its transcript does not hold: %@", sessionId,
+                          error.localizedDescription)
                 if reason == .manual { throw error }
                 return nil
             }
@@ -252,7 +167,7 @@ public enum ChatSessionRetention {
             var archivedRow = baseArchivedRow
             var reused = false
             let hotExists = FileManager.default.fileExists(atPath: messagesPath.path)
-            if reason == .manual, let latest = try archiveIndexRows(dataRoot: dataRoot).last(where: { $0["id"] == .string(sessionId) }),
+            if reason == .manual, let latest = try ArchivedConversations.now(dataRoot: dataRoot).latest[sessionId],
                case .string(let relative)? = latest["messagesArchivePath"] {
                 var comparable = latest
                 comparable.removeValue(forKey: "messagesArchivePath")
@@ -270,16 +185,13 @@ public enum ChatSessionRetention {
                     .appendingPathComponent("messages", isDirectory: true)
                 try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
                 let destination = try uniqueArchivePath(directory: archiveDir, safeSessionId: safeSessionId, now: now)
-                try ContactThread.replace(bytes, to: destination)
+                try DurableFiles.writeDataAtomicDurable(bytes, to: destination)
                 archivedMessagesPath = destination
                 archivedRow["messagesArchivePath"] = .string(relativePath(destination, under: dataRoot))
             }
 
             let indexRowWritten = try CredentialFileLock.tryWithLock(archiveIndex) {
-                if !reused {
-                    try dropUnfinishedArchiveAppend(at: archiveIndex)
-                    try appendJSONL(.object(archivedRow), to: archiveIndex)
-                }
+                if !reused { try ArchivedConversations.append(archivedRow, dataRoot: dataRoot) }
                 return true
             }
             guard indexRowWritten == true else {
@@ -290,18 +202,46 @@ public enum ChatSessionRetention {
             }
 
             try commitIndexRemoval()
-            RepairOwed.settle(dataRoot, operation: repair, evidence: .init(source: "chat_archive", id: repair))
             if hotExists {
                 do { try FileManager.default.removeItem(at: messagesPath) }
                 catch { ModuleLog.app("[retention] archived %@ but its live copy remains: %@", sessionId, error.localizedDescription) }
             }
+            if let archivedMessagesPath { archiveViews(of: safeSessionId, beside: archivedMessagesPath, dataRoot: dataRoot) }
             return archivedRow
         }
         return archived ?? nil
     }
 
-    private static func archiveRepair(_ sessionId: String) -> String {
-        "chat.archive:" + SHA256.hash(data: Data(sessionId.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+    private static func archiveViews(of session: String, beside messages: URL, dataRoot: URL) {
+        guard let views = DataRootPaths.chatViews(of: session, in: dataRoot), FileManager.default.fileExists(atPath: views.path) else { return }
+        carryViews(from: views, to: archivedViews(beside: messages, dataRoot: dataRoot), moving: true, session: session)
+    }
+
+    static func carryViews(from source: URL, to destination: URL, moving: Bool, session: String) {
+        let files = FileManager.default
+        do {
+            guard try files.attributesOfItem(atPath: source.path)[.type] as? FileAttributeType == .typeDirectory else { return }
+            try files.createDirectory(at: destination, withIntermediateDirectories: true)
+            for still in try files.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+                let target = destination.appendingPathComponent(still.lastPathComponent)
+                guard still.pathExtension == "json", UUID(uuidString: still.deletingPathExtension().lastPathComponent) != nil,
+                      moving || !files.fileExists(atPath: target.path) else { continue }
+                do {
+                    let handle = try DurableFiles.openRegularFeed(still)
+                    defer { try? handle.close() }
+                    let bytes = try handle.read(upToCount: ViewDrawing.byteLimit + 1) ?? Data()
+                    guard bytes.count <= ViewDrawing.byteLimit else { continue }
+                    _ = try DurableFiles.atomicWrite(bytes, to: target, privateFile: true)
+                    if moving { try files.removeItem(at: still) }
+                } catch { ModuleLog.app("[retention] %@ keeps a view where it was: %@", session, error.localizedDescription) }
+            }
+            if moving { rmdir(source.path) }
+        } catch { ModuleLog.app("[retention] %@ keeps its views where they were: %@", session, error.localizedDescription) }
+    }
+
+    static func archivedViews(beside messages: URL, dataRoot: URL) -> URL {
+        DataRootPaths.chatDirectory(in: dataRoot).appendingPathComponent("archive/views", isDirectory: true)
+            .appendingPathComponent(messages.deletingPathExtension().lastPathComponent, isDirectory: true)
     }
 
     private static func admittedTranscript(_ path: URL, row: [String: JSONValue]) throws -> Data {
@@ -315,11 +255,8 @@ public enum ChatSessionRetention {
     }
 
     private static func transcriptIsNonEmpty(_ data: Data) -> Bool {
-        guard !data.isEmpty else { return false }
-        guard let text = String(data: data, encoding: .utf8) else { return true }
-        return text.split(separator: "\n").contains {
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
+        if data.first == UInt8(ascii: "{") { return true }
+        return String(decoding: data, as: UTF8.self).unicodeScalars.contains { !CharacterSet.whitespacesAndNewlines.contains($0) }
     }
 
     static func transcriptModifiedDate(_ path: URL) -> Date? {
@@ -330,7 +267,7 @@ public enum ChatSessionRetention {
         _ row: [String: JSONValue],
         now: Date
     ) -> Bool {
-        guard messageCount(row) <= 0,
+        guard row["workOpening"] == nil, messageCount(row) <= 0,
               let stamp = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(row["updatedAt"]?.stringValue) ?? NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(row["createdAt"]?.stringValue) else {
             return false
         }
@@ -369,16 +306,6 @@ public enum ChatSessionRetention {
             counter += 1
         }
         return candidate
-    }
-
-    private static func appendJSONL(_ record: JSONValue, to path: URL) throws {
-        try FileManager.default.createDirectory(
-            at: path.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        var line = try record.serialize(pretty: false)
-        line += "\n"
-        try DurableFiles.appendOwnedBytes(Data(line.utf8), to: path, durable: true)
     }
 
     private static func relativePath(_ url: URL, under root: URL) -> String {

@@ -24,6 +24,8 @@ public enum CognitiveNodeKind: String, Sendable, Equatable, CaseIterable {
     case feltResolution
     case care
     case happening
+
+    var takesAppraisal: Bool { self != .toolObservation && self != .providerHealth }
 }
 
 public struct CognitiveSubjectReference: Codable, Sendable, Hashable, Equatable {
@@ -193,6 +195,7 @@ public struct CognitiveCapsulePresentationState: Sendable, Equatable {
     public var feltShown: String?
 
     public static let remindedOfLedgerCapacity = 16
+    static let remindedOfKeyBytes = 36 + "@exchange:".utf8.count + 200 + 1 + 200
     public static let feltHistoryCapacity = 12
 
     public init(
@@ -236,7 +239,6 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
     public let soundLandingScores: [UUID: Double]
     public let capsulePresentationState: CognitiveCapsulePresentationState
     public let associationSuppressions: [CognitiveAssociationSuppression]
-    public let trustedPeerIds: Set<String>?
     public let cares: [CognitiveCare]
     public let carePersonAliases: [String: String]
     public let carePeopleAvailable: Bool
@@ -260,7 +262,6 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
         soundLandingScores: [UUID: Double] = [:],
         capsulePresentationState: CognitiveCapsulePresentationState = CognitiveCapsulePresentationState(),
         associationSuppressions: [CognitiveAssociationSuppression] = [],
-        trustedPeerIds: Set<String>? = nil,
         mindEpoch: UInt64 = 0,
         cares: [CognitiveCare] = [],
         carePersonAliases: [String: String] = [:],
@@ -285,7 +286,6 @@ public struct CognitiveFrozenRead: Sendable, Equatable {
         self.soundLandingScores = soundLandingScores
         self.capsulePresentationState = capsulePresentationState
         self.associationSuppressions = associationSuppressions
-        self.trustedPeerIds = trustedPeerIds
         self.cares = cares
         self.carePersonAliases = carePersonAliases
         self.carePeopleAvailable = carePeopleAvailable

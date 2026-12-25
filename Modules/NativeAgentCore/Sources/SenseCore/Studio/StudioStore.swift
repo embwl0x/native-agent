@@ -2,7 +2,7 @@ import NativeAgentCore
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `StudioStore.swift` | `encounterIntakePage`, `namedEncounterIntake`, `Resources/abilities/studio-intake.js`: Append-only checked intake |
+// Blueprint: | `StudioStore.swift` | The Studio's append-only journal, its archive and amendments, filed consults and recall over them |
 
 
 
@@ -76,15 +76,12 @@ public struct StudioStore: Sendable {
         descriptionOnly: Bool
     ) async throws -> StudioConsult {
         let now = Date()
-        let refs = artifactRefs
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuestion.isEmpty else { throw StudioError.consultQuestionMissing }
-        let trimmedDescription = description?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refs = artifactRefs.compactMap(\.trimmedNonEmpty)
+        guard let trimmedQuestion = question.trimmedNonEmpty else { throw StudioError.consultQuestionMissing }
+        let trimmedDescription = description.trimmedNonEmpty
         if refs.isEmpty {
             guard descriptionOnly else { throw StudioError.consultMissingDescriptionOnlyFlag }
-            guard let trimmedDescription, !trimmedDescription.isEmpty else {
+            guard trimmedDescription != nil else {
                 throw StudioError.consultHasNothingToJudge
             }
         }
@@ -92,28 +89,17 @@ public struct StudioStore: Sendable {
             id: Self.newIdentifier(prefix: "consult", now: now),
             filedAt: NativeTimestampFormat.sixDigitUTCOffset(now),
             artifactRefs: refs,
-            description: (trimmedDescription?.isEmpty == false) ? trimmedDescription : nil,
-            portionAvailable: portionAvailable?.trimmingCharacters(in: .whitespacesAndNewlines),
+            description: trimmedDescription,
+            portionAvailable: portionAvailable.trimmedNonEmpty,
             question: trimmedQuestion,
-            projectContext: projectContext?.trimmingCharacters(in: .whitespacesAndNewlines),
-            stage: stage?.trimmingCharacters(in: .whitespacesAndNewlines),
-            constraints: constraints?.trimmingCharacters(in: .whitespacesAndNewlines),
-            priorDiscussion: priorDiscussion?.trimmingCharacters(in: .whitespacesAndNewlines),
-            descriptionOnly: descriptionOnly || refs.isEmpty
+            projectContext: projectContext.trimmedNonEmpty,
+            stage: stage.trimmedNonEmpty,
+            constraints: constraints.trimmedNonEmpty,
+            priorDiscussion: priorDiscussion.trimmedNonEmpty,
+            descriptionOnly: descriptionOnly
         )
         try await DurableFiles.writeJSON(consult.toJSON(), to: try consultPath(id: consult.id))
         return consult
-    }
-
-    @concurrent public func listConsults() async throws -> [StudioConsult] {
-        let paths: [URL]
-        do { paths = try FileManager.default.contentsOfDirectory(at: consultsDirectory, includingPropertiesForKeys: nil) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return [] }
-        var consults: [StudioConsult] = []
-        for path in paths.filter({ $0.pathExtension == "json" }).sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            consults.append(try await readConsult(id: path.deletingPathExtension().lastPathComponent))
-        }
-        return consults
     }
 
     public func readConsult(id: String) async throws -> StudioConsult {
@@ -151,8 +137,8 @@ public struct StudioStore: Sendable {
         guard !work.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw StudioError.journalWorkTitleMissing
         }
-        let trimmedResponse = response?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if stance.kind != .abstained, (trimmedResponse ?? "").isEmpty {
+        let trimmedResponse = response.trimmedNonEmpty
+        if stance.kind != .abstained, trimmedResponse == nil {
             throw StudioError.journalResponseMissing
         }
         if origin.kind == .consult, (origin.ref ?? "").isEmpty {
@@ -176,16 +162,12 @@ public struct StudioStore: Sendable {
             recordedAt: recordedAt,
             work: work,
             reception: reception,
-            artifactRefs: artifactRefs
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty },
+            artifactRefs: artifactRefs.compactMap(\.trimmedNonEmpty),
             origin: origin,
-            response: (trimmedResponse?.isEmpty == false) ? trimmedResponse : nil,
+            response: trimmedResponse,
             stance: stance,
             relations: relations,
-            tags: tags
-                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
+            tags: tags.compactMap(\.trimmedNonEmpty)
         )
         try await appendPathOwnedJSONL(
             entry.toJSON(),
@@ -246,9 +228,6 @@ public struct StudioStore: Sendable {
     }
 
     @concurrent public func readAmendmentsReporting() async throws -> AmendmentsRead {
-        guard FileManager.default.fileExists(atPath: journalAmendmentsPath.path) else {
-            return AmendmentsRead(amendments: [], unreadable: false)
-        }
         let (rows, report) = try await DurableFiles.readJSONLReporting(journalAmendmentsPath)
         let amendments = rows.compactMap { StudioAmendment.fromJSON($0) }
         let unreadable = !report.isClean || amendments.count != rows.count
@@ -289,28 +268,21 @@ public struct StudioStore: Sendable {
     ) async throws -> (amendment: StudioAmendment, entry: StudioJournalEntry) {
         let now = Date()
         let id = try Self.validatedIdentifier(entryId)
-        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedReason.isEmpty else { throw StudioError.amendmentReasonMissing }
-        let trimmedCorrection = correction.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedCorrection.isEmpty else { throw StudioError.amendmentCorrectionMissing }
+        guard let trimmedReason = reason.trimmedNonEmpty else { throw StudioError.amendmentReasonMissing }
+        guard let trimmedCorrection = correction.trimmedNonEmpty else { throw StudioError.amendmentCorrectionMissing }
 
         let entries = try await journalEntriesIncludingArchive()
         guard let entry = entries.first(where: { $0.id == id }) else {
             throw StudioError.unknownJournalEntry(entryId)
         }
-        var passage: String?
-        if let supersedes {
-            let trimmed = supersedes.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                guard let response = entry.response, !response.isEmpty else {
-                    throw StudioError.amendmentEntryHasNoResponse(id)
-                }
-                let occurrences = response.components(separatedBy: trimmed).count - 1
-                guard occurrences > 0 else { throw StudioError.amendmentPassageNotFound(trimmed) }
-                guard occurrences == 1 else { throw StudioError.amendmentPassageNotUnique(trimmed) }
-                passage = trimmed
-            }
-        }
+        let passage = supersedes.trimmedNonEmpty
+        let range: Range<String.Index>?
+        if let passage {
+            guard let response = entry.response, !response.isEmpty else { throw StudioError.amendmentEntryHasNoResponse(id) }
+            guard let first = response.range(of: passage) else { throw StudioError.amendmentPassageNotFound(passage) }
+            guard first == response.range(of: passage, options: .backwards) else { throw StudioError.amendmentPassageNotUnique(passage) }
+            range = first
+        } else { range = nil }
 
         let amendment = StudioAmendment(
             id: Self.newIdentifier(prefix: "amend", now: now),
@@ -330,8 +302,7 @@ public struct StudioStore: Sendable {
                 throw PersistenceCoreError.ioFailure("Journal corrections are unreadable; correction was not appended.")
             }
             let existing = read.amendments.filter { $0.entryId == id }
-            if let passage = amendment.supersedes, let response = entry.response,
-               let range = response.range(of: passage) {
+            if let passage, let range, let response = entry.response {
                 for correction in existing {
                     guard let taken = correction.supersedes,
                           let takenRange = response.range(of: taken),
@@ -392,127 +363,48 @@ public struct StudioStore: Sendable {
         return history.entries
     }
 
-
-    @concurrent public func namedEncounterIntake(limit: Int = 20,
-        decide: @Sendable (JSONValue) async throws -> JSONValue) async throws -> [StudioEncounterCandidate] {
-        let decision = try await decide(.object(["operation": .string("named"), "limit": .int(Int64(max(0, limit)))]))
-        struct Selection: Decodable { let ids: [String] }
-        let ids = try decision.decoded(as: Selection.self).ids
-        let history = try await completeJournalHistory(for: "Which consults were never answered")
-        let answered = Set(history.compactMap { $0.origin.ref })
-        let refs = Set(history.flatMap(\.artifactRefs))
-        let consults = try await listConsults()
-        guard ids.count <= max(0, limit), Set(ids).count == ids.count else {
-            throw PersistenceCoreError.ioFailure("Studio intake returned duplicate or excess consults.")
-        }
-        return try ids.map { id in
-            guard let consult = consults.first(where: { $0.id == id }), !consult.descriptionOnly,
-                  !consult.artifactRefs.isEmpty, !answered.contains(id), refs.isDisjoint(with: consult.artifactRefs) else {
-                throw PersistenceCoreError.ioFailure("Studio intake selected a consult without an unanswered artifact: \(id).")
-            }
-            return StudioEncounterCandidate(source: .named, reference: consult.artifactRefs.first,
-                originID: id)
-        }
-    }
-
-    @concurrent public func encounterIntakePage(kind: String, offset: Int, snapshot: String?) async throws -> JSONValue {
-        let history = try await completeJournalHistory(for: "Which consults were never answered")
-        let consults = try await listConsults()
-        let packets: [String: [JSONValue]] = [
-            "history": history.map { .object(["id": .string($0.id), "origin_ref": $0.origin.ref.map(JSONValue.string) ?? .null,
-                "artifact_refs": .array($0.artifactRefs.map(JSONValue.string))]) },
-            "consults": consults.map { .object(["id": .string($0.id), "filed_at": .string($0.filedAt),
-                "description_only": .bool($0.descriptionOnly), "artifact_refs": .array($0.artifactRefs.map(JSONValue.string))]) },
-        ]
-        guard let rows = packets[kind], offset >= 0, offset <= rows.count else {
-            throw PersistenceCoreError.ioFailure("Read history or consults with an offset within that snapshot.")
-        }
-        let frozen = JSONValue.object(packets.mapValues(JSONValue.array))
-        let digest = SHA256Hex.of(try frozen.serializedData(pretty: false))
-        guard snapshot == nil && offset == 0 || snapshot == digest else {
-            throw PersistenceCoreError.ioFailure("Studio history changed during intake. No unanswered-work decision was made.")
-        }
-        var page: [JSONValue] = [], bytes = 0
-        for row in rows.dropFirst(offset).prefix(100) {
-            let size = try row.serializedData(pretty: false).count
-            guard size <= 256_000 else { throw PersistenceCoreError.ioFailure("A Studio intake fact exceeds the page limit.") }
-            if bytes + size > 256_000 { break }
-            page.append(row); bytes += size
-        }
-        let next = offset + page.count
-        return .object(["status": .string("ok"), "snapshot": .string(digest), "rows": .array(page),
-            "next_offset": next < rows.count ? .int(Int64(next)) : .null])
-    }
-
-    public func journaledWorkIdentities() async throws -> Set<String> {
-        Set(try await completeJournalHistory(for: "Which works were never journaled").map {
-            Self.journaledWorkIdentity(title: $0.work.title, creator: $0.work.creator)
-        })
-    }
-
-    public static func journaledWorkIdentity(title: String, creator: String?) -> String {
-        func fold(_ value: String) -> String {
-            value.folding(
-                options: [.caseInsensitive, .diacriticInsensitive],
-                locale: Locale(identifier: "en_US_POSIX")
-            )
-            .split(whereSeparator: \.isWhitespace)
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        let foldedTitle = fold(title)
-        let foldedCreator = fold(creator ?? "")
-        return "\(foldedTitle.count)|\(foldedTitle)|\(foldedCreator.count)|\(foldedCreator)"
-    }
-
     public func recall(_ query: StudioRecallQuery) async throws -> StudioRecallResult {
         let (entries, holes) = try await journalHistory()
-        let matches = entries.reversed().filter { Self.matches($0, query) }
-        let bounded = Array(matches.prefix(query.limit))
-        return StudioRecallResult(
-            entries: bounded,
-            matchedCount: matches.count,
-            hasMore: matches.count > bounded.count,
-            correctionsUnreadable: entries.contains(where: \.correctionsUnreadable),
-            historyUnreadable: holes
-        )
-    }
-
-    static func matches(_ entry: StudioJournalEntry, _ query: StudioRecallQuery) -> Bool {
+        let locale = Locale(identifier: "en_US_POSIX")
         func fold(_ s: String) -> String {
-            s.folding(
-                options: [.caseInsensitive, .diacriticInsensitive],
-                locale: Locale(identifier: "en_US_POSIX")
-            )
+            s.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: locale)
         }
+        let title = query.title.map(fold), creator = query.creator.map(fold), medium = query.medium.map(fold)
+        let tag = query.tag.map(fold), text = query.text.map(fold)
         func contains(_ haystack: String?, _ needle: String?) -> Bool {
             guard let needle, !needle.isEmpty else { return true }
             guard let haystack else { return false }
-            return fold(haystack).contains(fold(needle))
+            return fold(haystack).contains(needle)
         }
-        guard contains(entry.work.title, query.title) else { return false }
-        guard contains(entry.work.creator, query.creator) else { return false }
-        guard contains(entry.work.medium, query.medium) else { return false }
-        if let tag = query.tag, !tag.isEmpty {
-            guard entry.tags.contains(where: { fold($0) == fold(tag) }) else { return false }
+        var bounded: [StudioJournalEntry] = [], count = 0
+        for entry in entries.reversed() {
+            guard contains(entry.work.title, title) else { continue }
+            guard contains(entry.work.creator, creator) else { continue }
+            guard contains(entry.work.medium, medium) else { continue }
+            if let tag, !tag.isEmpty {
+                guard entry.tags.contains(where: { fold($0) == tag }) else { continue }
+            }
+            if let kind = query.relationKind {
+                guard entry.relations.contains(where: { $0.kind == kind }) else { continue }
+            }
+            if let relatedTo = query.relatedTo, !relatedTo.isEmpty {
+                guard entry.relations.contains(where: { $0.entryId == relatedTo }) else { continue }
+            }
+            if let text, !text.isEmpty {
+                let haystack = [
+                    entry.id, entry.work.title, entry.work.creator ?? "", entry.work.medium ?? "",
+                    entry.response ?? "", entry.stance.reason ?? "",
+                    entry.reception.how ?? "", entry.reception.wholeOrPart ?? "",
+                    entry.tags.joined(separator: " "),
+                    entry.artifactRefs.joined(separator: " "),
+                    entry.amendments.map { "\($0.reason) \($0.correction)" }.joined(separator: " "),
+                ].joined(separator: " ")
+                guard fold(haystack).contains(text) else { continue }
+            }
+            count += 1
+            if bounded.count < query.limit { bounded.append(entry) }
         }
-        if let kind = query.relationKind {
-            guard entry.relations.contains(where: { $0.kind == kind }) else { return false }
-        }
-        if let relatedTo = query.relatedTo, !relatedTo.isEmpty {
-            guard entry.relations.contains(where: { $0.entryId == relatedTo }) else { return false }
-        }
-        if let text = query.text, !text.isEmpty {
-            let haystack = [
-                entry.id, entry.work.title, entry.work.creator ?? "", entry.work.medium ?? "",
-                entry.response ?? "", entry.stance.reason ?? "",
-                entry.reception.how ?? "", entry.reception.wholeOrPart ?? "",
-                entry.tags.joined(separator: " "),
-                entry.artifactRefs.joined(separator: " "),
-                entry.amendments.map { "\($0.reason) \($0.correction)" }.joined(separator: " "),
-            ].joined(separator: " ")
-            guard fold(haystack).contains(fold(text)) else { return false }
-        }
-        return true
+        return StudioRecallResult(entries: bounded, matchedCount: count, hasMore: count > bounded.count,
+            correctionsUnreadable: entries.contains(where: \.correctionsUnreadable), historyUnreadable: holes)
     }
 }

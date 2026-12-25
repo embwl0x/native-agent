@@ -27,11 +27,19 @@ public final class OwnedProcessGroup: Sendable {
         var stopObservationStarted = false
         var error: String?
         var onFailure: (@Sendable () -> Void)?
+        var onReaped: (@Sendable () -> Void)?
     }
     private let state: Mutex<State>
     public var onFailure: (@Sendable () -> Void)? {
         get { state.withLock { $0.onFailure } }
         set { state.withLock { $0.onFailure = newValue } }
+    }
+    public func whenReaped(_ told: @escaping @Sendable () -> Void) {
+        let gone = state.withLock { state in
+            if state.leader != nil { state.onReaped = told }
+            return state.leader == nil
+        }
+        if gone { told() }
     }
     private static let registry = Mutex<[Int32: OwnedProcessGroup]>([:])
     public var failure: String? { state.withLock { $0.error } }
@@ -155,7 +163,7 @@ public final class OwnedProcessGroup: Sendable {
 
     public func closeExitedGroup() -> Bool {
         guard send(SIGKILL), verifyStoppedGroup() else { return false }
-        do { try recordLeaderExit(groupStopped: true) }
+        do { try recordLeaderExit() }
         catch {
             recordFailure(error.localizedDescription)
             return false
@@ -264,13 +272,12 @@ public final class OwnedProcessGroup: Sendable {
         try recordLeaderExit()
     }
 
-    private func recordLeaderExit(groupStopped: Bool = false) throws {
+    private func recordLeaderExit() throws {
         try state.withLock { state in
             guard state.exitStatus == nil else { return }
             var info = siginfo_t()
             var observed: Int32
-            let options = WEXITED | WNOWAIT | (groupStopped ? 0 : WNOHANG)
-            repeat { observed = waitid(P_PID, id_t(pid), &info, options) }
+            repeat { observed = waitid(P_PID, id_t(pid), &info, WEXITED | WNOWAIT) }
             while observed == -1 && errno == EINTR
             guard observed == 0 else {
                 let cause = NSError(domain: NSPOSIXErrorDomain, code: Int(errno)).localizedDescription
@@ -303,5 +310,6 @@ public final class OwnedProcessGroup: Sendable {
             Self.registry.withLock { if $0[pid] === self { $0[pid] = nil } }
             return nil
         }
+        state.withLock { $0.leader == nil ? $0.onReaped.take() : nil }?()
     }
 }

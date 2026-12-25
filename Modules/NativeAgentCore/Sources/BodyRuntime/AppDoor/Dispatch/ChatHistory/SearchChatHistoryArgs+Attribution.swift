@@ -1,19 +1,14 @@
 import Foundation
+import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `SearchChatHistoryArgs+Attribution.swift` | Match recorded speakers, delivery details and absent attribution |
 
 extension SearchChatHistoryArgs {
-    static let speakerField = DoorFieldDescriptor.string("speaker", """
-        Match a recorded speaker with owner, peer:<id>, myself, helper:<id> or unknown. Use owner for the user's own words. \
-        A contact quoting the user remains the speaker. Unknown requires a recorded attribution.
-        """)
-    static let relayField = DoorFieldDescriptor.object("relay", RelayFilter.self, description: """
-        Match every supplied delivery detail exactly. Give at least one. Works with or without speaker.
-        """)
-    static let attributionField = DoorFieldDescriptor.choice("attribution", ["missing"], """
-        Find messages with no recorded attribution. Omit speaker and relay for this search.
-        """)
+    static let speakerField = DoorFieldDescriptor.string("speaker",
+        "Recorded speaker only. Use owner for the user, myself for the agent, a contact name, peer:<id>, helper:<id> or unknown. A quote keeps the reporter as speaker.")
+    static let relayField = DoorFieldDescriptor.object("relay", RelayFilter.self, description: "Match every given delivery detail exactly. Give at least one.")
+    static let attributionField = DoorFieldDescriptor.choice("attribution", ["missing"], "No attribution recorded. Omit speaker and relay.")
 
     struct RelayFilter: DoorObjectSchema {
         static let surfaceField = DoorFieldDescriptor.string("surface", "Where the message arrived.")
@@ -52,13 +47,19 @@ extension SearchChatHistoryArgs {
     }
 
     struct AttributionFilter: Sendable {
-        let speaker: MessageAttribution.Speaker?
+        enum Author: Sendable, Equatable {
+            case one(MessageAttribution.Speaker)
+            case contact(String)
+            case contacts([MessageAttribution.Speaker])
+        }
+
+        let speaker: Author?
         let relay: RelayFilter?
         let missing: Bool
         let wire: [String: JSONValue]
 
         init?(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-            let requested = try door.string(SearchChatHistoryArgs.speakerField)
+            let requested = try door.string(SearchChatHistoryArgs.speakerField)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let delivery = try door.object(SearchChatHistoryArgs.relayField, as: RelayFilter.self)
             let attribution = try door.string(SearchChatHistoryArgs.attributionField)
             guard requested != nil || delivery != nil || attribution != nil else { return nil }
@@ -67,17 +68,19 @@ extension SearchChatHistoryArgs {
             }
             switch requested {
             case nil: speaker = nil
-            case "owner": speaker = .owner
-            case "myself": speaker = .myself
-            case "unknown": speaker = .unknown
+            case "owner": speaker = .one(.owner)
+            case "myself": speaker = .one(.myself)
+            case "unknown": speaker = .one(.unknown)
             case let value?:
-                let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-                guard parts.count == 2, ["peer", "helper"].contains(String(parts[0])),
-                      !parts[1].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    throw DoorDecodeError(path: door.path + ".speaker", accepted: "owner, peer:<id>, myself, helper:<id> or unknown")
+                let parts = value.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+                guard parts.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                    throw DoorDecodeError(path: door.path + ".speaker", accepted: Self.accepted)
                 }
-                let id = String(parts[1])
-                speaker = parts[0] == "peer" ? .peer(id: id) : .helper(id: id)
+                speaker = switch parts[0].lowercased() {
+                case "peer" where parts.count == 2: .one(.peer(id: parts[1]))
+                case "helper" where parts.count == 2: .one(.helper(id: parts[1]))
+                default: .contact(value)
+                }
             }
             relay = delivery
             missing = attribution != nil
@@ -88,9 +91,35 @@ extension SearchChatHistoryArgs {
             wire = fields
         }
 
+        private static let accepted = "owner, a contact's name or peer:<id>, myself, helper:<id> or unknown"
+
+        private init(speaker: Author, of filter: Self) {
+            (self.speaker, relay, missing, wire) = (speaker, filter.relay, filter.missing, filter.wire)
+        }
+
+        func naming(_ contacts: (String) throws -> [AgentPeerContact]) throws -> Self {
+            guard case .contact(let name) = speaker else { return self }
+            let known = try contacts(name).map { MessageAttribution.Speaker.peer(id: $0.id) }
+            if !known.isEmpty { return Self(speaker: .contacts(known), of: self) }
+            switch name.lowercased() {
+            case "user", "owner": return Self(speaker: .one(.owner), of: self)
+            case "assistant", "agent", "myself": return Self(speaker: .one(.myself), of: self)
+            case "unknown": return Self(speaker: .one(.unknown), of: self)
+            default:
+                throw ToolFailureError("No contact is called \(name). Use \(Self.accepted) for speaker. app {page:\"agents\"} lists my contacts.",
+                    argumentPath: "speaker", effects: .none)
+            }
+        }
+
         func matches(_ recorded: MessageAttribution?) -> Bool {
             guard let recorded else { return missing }
-            return !missing && (speaker == nil || speaker == recorded.speaker) && relay?.matches(recorded.relay) != false
+            let isAuthor = switch speaker {
+            case nil: true
+            case .one(let one): one == recorded.speaker
+            case .contacts(let known): known.contains(recorded.speaker)
+            case .contact: false
+            }
+            return !missing && isAuthor && relay?.matches(recorded.relay) != false
         }
     }
 }

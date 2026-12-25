@@ -1,6 +1,6 @@
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `KnowledgeGraphRows.swift` | Graph canvas colors for the shared entity-kind vocabulary: one muted family, clear of the teal, green and amber that carry status |
+// Blueprint: | `KnowledgeGraphRows.swift` | Knowledge map colors for the shared entity-kind vocabulary: one muted family, clear of the teal, green and amber that carry status |
 
 enum KGGraphPalette {
     static func color(_ kind: String) -> Color {

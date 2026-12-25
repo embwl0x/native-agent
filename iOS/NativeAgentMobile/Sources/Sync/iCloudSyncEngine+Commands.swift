@@ -2,16 +2,23 @@ import Darwin
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `iCloudSyncEngine+Commands.swift` | Signed phone commands for Mac controls, contact threads, settings and provider selection |
+// Blueprint: | `iCloudSyncEngine+Commands.swift` | Signed phone commands for Mac controls, settings and provider selection |
 
 extension iCloudSyncEngine {
     func sendTableEdit(_ edit: TableElementEdit, openingText: String?, observeDispatch: @escaping @MainActor (String?) -> Void) async throws -> String {
+        guard edit.fields["crossed"] == nil || MobileDeskBoard.takesMarkStates else {
+            throw WireFailure(code: "mac_update_needed", message: "Update NativeAgent on your Mac to cross off a mark from here. Nothing was sent.",
+                cause: nil, effects: .none)
+        }
         var payload = ["id": edit.id]
         if edit.verb == .put {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             payload["fields"] = String(decoding: try encoder.encode(edit.fields), as: UTF8.self)
             payload["openingText"] = openingText
+        } else if MobileDeskBoard.takesMarkStates {
+            if case .bool(let crossed)? = edit.fields["crossed"] { payload["crossed"] = String(crossed) }
+            payload["openingText"] = edit.opening
         }
         let request = InboxAction.make(action: edit.verb.rawValue, payload: payload)
         return try await sendAction(request, observeDispatch: observeDispatch)
@@ -30,16 +37,18 @@ extension iCloudSyncEngine {
         return version
     }
 
-    func faceOutcome(page: String, submission: FaceActSubmission) async -> FaceActOutcome {
+    func faceOutcome(page: String, submission: FaceActSubmission, shown: String? = nil) async -> FaceActOutcome {
         do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
             var payload = ["page": page, "row": submission.row, "action": submission.action, "answers": "true",
-                "operation": submission.id.uuidString, "expectedCall": String(decoding: try JSONEncoder().encode(submission.expectedCall), as: UTF8.self)]
+                "operation": submission.id.uuidString, "expectedCall": String(decoding: try encoder.encode(submission.expectedCall), as: UTF8.self)]
+            payload[BridgeMessage.shownRequestKey] = shown
             if let value = submission.value { payload["value"] = value }
             if let values = submission.values {
-                payload["values"] = String(decoding: try JSONEncoder().encode(values), as: UTF8.self)
+                payload["values"] = String(decoding: try encoder.encode(values), as: UTF8.self)
             }
             if let revision = submission.formRevision { payload["formRevision"] = revision }
-            if let revision = submission.expectedPageRevision { payload["expectedPageRevision"] = revision }
             if let undoOf = submission.undoOf { payload["undoOf"] = undoOf.uuidString }
             if submission.checking { payload["checking"] = "true" }
             let response = try await sendActionAndWait(InboxAction.make(action: "faceAction", payload: payload))
@@ -47,31 +56,30 @@ extension iCloudSyncEngine {
                 throw WireFailure(code: "page_reply_unconfirmed", message: "The Mac did not return this page action's outcome.",
                                   cause: response["message"], effects: .unknown)
             }
-            var outcome = try JSONDecoder().decode(FaceActOutcome.self, from: Data(encoded.utf8))
-            if response["readback"] == "too_large" {
-                let notice = "The page readback exceeds the delivery limit. Refresh the page before taking another action."
-                outcome.words = outcome.words.map { $0 + "\n" + notice } ?? notice
-            }
-            return outcome
+            return try JSONDecoder().decode(FaceActOutcome.self, from: Data(encoded.utf8))
         } catch { return .interrupted(error) }
     }
 
+    func inboxDecision(id: String, approve: Bool, pairing: String, shown: String? = nil) async throws -> (row: PartFace.Row, submission: FaceActSubmission) {
+        await faces.settled()
+        guard pairing == AgentNameCache.fingerprint(pairingStore?.iCloudPairingSecret) else { throw SyncError.notSigned }
+        if let held = heldDecision(id: id, approve: approve, shown: shown, pairing: pairing) { return held }
+        await refreshPages()
+        guard pairing == AgentNameCache.fingerprint(pairingStore?.iCloudPairingSecret) else { throw SyncError.notSigned }
+        if let read = heldDecision(id: id, approve: approve, shown: shown, pairing: pairing) { return read }
+        throw SyncError.unsupported("Read this page on the phone before acting on its row.")
+    }
 
-
-    func inboxDecision(id: String, approve: Bool) async throws -> (row: PartFace.Row, submission: FaceActSubmission) {
-        guard await refreshFacesSnapshot() else {
-            throw SyncError.unsupported("The page's actions have not synced from the Mac yet.")
-        }
+    private func heldDecision(id: String, approve: Bool, shown: String?, pairing: String) -> (row: PartFace.Row, submission: FaceActSubmission)? {
         let snapshot = faces["inbox"]
         let sections = (snapshot?.levers ?? []) + (snapshot?.keyLevers ?? []) + (snapshot?.drawnFace?.sections ?? [])
         let decision: InboxActionVocabulary.ApprovalAction = approve ? .approve : .reject
         let action = decision.rawValue
-        for row in sections.flatMap(\.rows) where row.id == id {
+        for row in sections.lazy.flatMap(\.rows) where row.id == id {
             guard let call = row.actions?.first(where: { $0.id == action })?.call else { continue }
-            return (row, .init(id: UUID(), row: id, action: action, value: nil, expectedCall: call,
-                               expectedPageRevision: snapshot?.pageRevision))
+            return (row, .init(id: StableHash.sha256UUID(utf8: "decision:\(pairing):\(id):\(action)" + (shown.map { ":" + $0 } ?? "")), row: id, action: action, value: nil, expectedCall: call))
         }
-        throw SyncError.unsupported("Read this page on the phone before acting on its row.")
+        return nil
     }
 
     @discardableResult
@@ -131,23 +139,17 @@ extension iCloudSyncEngine {
     }
 
 
-    func configureSurfaceSelection(
-        surface: String,
-        providerId: String,
-        model: String,
-        reasoningEffort: String,
-        serviceTier: String
-    ) async throws {
+    func configureSurfaceSelection(_ write: ChatChoiceWrite) async throws {
         let lifecycle = lifecycleGeneration
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
         let action = InboxAction.make(action: "configure_surface_selection", payload: [
-            "surface": surface,
-            "provider_id": providerId,
-            "model": model,
-            "reasoning_effort": reasoningEffort,
-            "service_tier": serviceTier,
+            "write": String(decoding: try encoder.encode(write), as: UTF8.self)
         ])
-        let result = try requireSuccessfulActionResponse(await sendActionAndWait(action))
+        let result = try await sendActionAndWait(action)
         guard lifecycle == lifecycleGeneration else { throw CancellationError() }
+        let conflict = result["code"] == "chat_choice_changed"
+        if !conflict { _ = try requireSuccessfulActionResponse(result) }
         func required(_ key: String) throws -> String {
             guard let value = result[key], !value.isEmpty,
                   value == value.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -155,58 +157,26 @@ extension iCloudSyncEngine {
             }
             return value
         }
-        let expected = surface.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let confirmed = try required("surface")
         let surfaces = try required("surfaces").split(separator: ",").map(String.init)
         let preference = NAProviderSurfaceSelection(
             providerID: try required("provider_id"), model: try required("model"),
             reasoningEffort: try required("reasoning_effort"), serviceTier: try required("service_tier")
         )
-        guard confirmed == expected, surfaces.contains(confirmed),
+        guard confirmed == "ios", surfaces.contains(confirmed),
               preference.serviceTier == "default" || preference.serviceTier == "priority" else {
             throw SyncError.persistence("Mac selection response did not confirm the requested surface's canonical tuple")
         }
-        guard let revision = result["modelReadbackRevision"].flatMap(Double.init) else {
+        guard let revision = result["modelReadbackRevision"].flatMap(Double.init), revision.isFinite else {
             throw SyncError.persistence("The Mac did not return the saved model selection revision.")
         }
         for surface in surfaces where revision >= (surfaceModelRevisions[surface] ?? 0) {
-            surfaceModelRevisions[surface] = revision
+            applyModelRevision(revision, selection: preference, for: surface, conflict: conflict)
             surfaceModels[surface] = preference
         }
-    }
-
-    func agentThreadAction(id: String, text: String? = nil, sessionID: String? = nil) async throws -> MobileAgentThread {
-        let lifecycle = lifecycleGeneration
-        var payload = ["id": id]
-        if let text {
-            guard let session = ChatStore.cleanSessionID(sessionID) else {
-                throw SyncError.persistence("Open a chat before sending to an agent.")
-            }
-            payload["text"] = text; payload["session_id"] = session
+        if conflict {
+            throw WireFailure(code: "chat_choice_changed", message: result["message"] ?? "I kept the newer Chat choice.",
+                cause: nil, effects: .none)
         }
-        let response = try await sendActionAndWait(
-            .make(action: text == nil ? "get_agent_thread" : "send_agent_message", payload: payload))
-        guard lifecycle == lifecycleGeneration else { throw CancellationError() }
-        let result: [String: String]
-        do { result = try requireSuccessfulActionResponse(response) }
-        catch {
-            guard let raw = response["message_facts"] else { throw error }
-            let facts = try JSONDecoder().decode(PartFace.Value.self, from: Data(raw.utf8))
-            throw WireFailure(code: response["status"] == "outcome_unknown" ? "contact_send_unconfirmed" : "contact_send_failed",
-                message: error.localizedDescription, cause: nil, effects: response["effects"].flatMap(FaceEffects.init(rawValue:)) ?? .unknown,
-                committed: [.init(id: "message_facts", value: facts)])
-        }
-        guard let raw = result["thread"] else { throw SyncError.persistence("The Mac did not return the agent thread.") }
-        let thread = try await Task.detached(priority: .userInitiated) {
-            try JSONDecoder().decode(MobileAgentThread.self, from: Data(raw.utf8))
-        }.value
-        guard lifecycle == lifecycleGeneration else { throw CancellationError() }
-        if (thread.lines.last?.at ?? 0) >= (agentThreads[id]?.lines.last?.at ?? 0) {
-            agentThreads[id] = thread
-            if let index = helpersSnapshot?.agents.firstIndex(where: { $0.id == id }) {
-                helpersSnapshot?.agents[index] = thread.agent.summary
-            }
-        }
-        return thread
     }
 }

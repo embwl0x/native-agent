@@ -16,12 +16,8 @@ package enum PriorChatSession {
         package let scope: String?
 
         static func admits(_ message: HistoryChatMessage, participant: String, source: String?, scope: String?) -> Bool {
-            let metadata: [String: JSONValue]?
-            if case .object(let row)? = message.extras,
-               case .object(let value)? = row["metadata"] { metadata = value }
-            else { metadata = nil }
-            return ConversationHistory.admitsContinuity(
-                role: message.role, metadata: metadata,
+            ConversationHistory.admitsContinuity(
+                role: message.role, metadata: message.facts,
                 participant: participant, source: source, scope: scope)
         }
     }
@@ -96,10 +92,13 @@ package enum PriorChatSession {
             guard let id = row["id"]?.stringValue, let participant = row["continuityParticipant"]?.stringValue else { return false }
             let source = row["source"]?.stringValue
             let scope = row["continuityScope"]?.stringValue
-            guard try SessionHistoryReader.continuityMessages(
-                forSessionId: id, dataRoot: dataRoot,
-                matching: { Resolved.admits($0, participant: participant, source: source, scope: scope) }
-            ) != nil else { return false }
+            guard NativeAgentChatSessionID.normalizedPathComponent(id) == id else { throw CocoaError(.fileReadInvalidFileName) }
+            guard let saved = try StandingTranscripts.whole(id, at: SessionHistoryReader.liveTranscript(id, in: dataRoot), keeping: false) else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            guard !saved.lines.contains(where: \.isUnread) else { throw CocoaError(.coderReadCorrupt) }
+            guard saved.lines.compactMap(\.message).allSatisfy({ Resolved.admits($0, participant: participant, source: source, scope: scope) })
+            else { return false }
         }
         return true
     }

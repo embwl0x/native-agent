@@ -40,7 +40,7 @@ struct FaceGaugeBar: View {
             GeometryReader { proxy in bar(proxy.size.width) }
                 .frame(height: Self.track + Self.below + FaceGaugeView.DialShape.criticalWidth)
                 .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { barWidth = $0 }
-            if let aimed = FaceGaugeView.printed(gauge), let target = FaceGaugeView.place(gauge, aimed) {
+            if let aimed = gauge.aimed, let target = gauge.place(aimed) {
                 let line = FaceGaugeView.aim(gauge, aimed, ink, style)
                 let lead = barWidth > 0 && aimWidth > 0
                     ? min(max(barWidth * CGFloat(target) - aimWidth / 2, 0), max(0, barWidth - aimWidth)) : 0
@@ -92,7 +92,7 @@ struct FaceGaugeBar: View {
                     .frame(width: max(Self.value, width * share), height: Self.value)
                     .offset(y: middle - Self.value / 2)
             }
-            if let target = gauge.aimed.flatMap({ FaceGaugeView.place(gauge, $0) }) {
+            if let target = gauge.aimed.flatMap({ gauge.place($0) }) {
                 Capsule().fill(.primary)
                     .frame(width: FaceInk.stroke, height: Self.track + 4)
                     .offset(x: min(max(0, width * CGFloat(target) - FaceInk.stroke / 2), width - FaceInk.stroke), y: -2)

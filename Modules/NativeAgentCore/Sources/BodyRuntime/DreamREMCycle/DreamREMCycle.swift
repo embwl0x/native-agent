@@ -5,7 +5,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `DreamREMCycle.swift` | Dispatch cycle work and retain dream and REM accounting |
+// Blueprint: | `DreamREMCycle.swift` | Dispatch the dream and REM passes with their live providers |
 
 public actor DreamREMCycle {
     private let dataRoot: URL
@@ -34,8 +34,8 @@ public actor DreamREMCycle {
             dataRoot: dataRoot,
             personaRoot: personaRoot,
             llm: llm,
-            memoryDeltaProvider: dreamMemoryDeltaProvider ?? { _, _ in [] },
-            surpriseProvider: dreamSurpriseProvider ?? { _, _ in "" },
+            memoryDeltaProvider: dreamMemoryDeltaProvider ?? { _ in .nothing },
+            surpriseProvider: dreamSurpriseProvider ?? { _, _ in ("", "") },
             feltSummaryProvider: dreamFeltSummaryProvider ?? { nil },
             careNightProvider: dreamCareNightProvider ?? { _, _ in throw PersistenceCoreError.ioFailure("care night evidence provider is unavailable") },
             receiptSink: dreamReceiptSink ?? { _, _, _ in throw PersistenceCoreError.ioFailure("dream receipt delivery is unavailable") },
@@ -60,39 +60,14 @@ public actor DreamREMCycle {
     public func runDream(trigger: DreamTrigger, delivery: DreamEffectSink? = nil,
                          parent: Turn? = nil, beganAt: Date = Date(), night: DreamNightShare? = nil) async throws -> DreamReport {
         try requireLiveProviders()
-        let report: DreamReport
-        do {
-            report = try await dreamRunner.runNightlyDreamCycle(trigger: trigger, delivery: delivery, parent: parent, beganAt: beganAt, night: night)
-        } catch let stopped as CancellationError {
-            throw stopped
-        } catch {
-            await RepairOwed.owe(dataRoot, id: "dream-repair:" + UUID().uuidString, kind: .run,
-                operation: "dream", owner: "dream cycle", words: error.localizedDescription,
-                nextCall: ToolFailureError.call("app", ["action": .string("mind.dream")])).value
-            throw error
-        }
+        let report = try await dreamRunner.runNightlyDreamCycle(trigger: trigger, delivery: delivery, parent: parent, beganAt: beganAt, night: night)
         if report.disabled {
             throw DreamREMCycleError.cycleDisabled(
                 error: "dream_cycle_disabled",
                 detail: DreamREMGatePolicy.dreamDisabledDetail
             )
         }
-        if report.stopped {
-            if report.entriesWritten == 0, report.effectsSettled == 0, report.lessonsSaved == 0 { throw CancellationError() }
-            return report
-        }
-        if !report.errors.isEmpty {
-            let fields: [String: JSONValue] = if case .object(let fields)? = report.repair { fields } else { [:] }
-            let owner: String = if case .string(let owner)? = fields["owner"] { owner } else { "dream cycle" }
-            let tap: String? = if case .string(let tap)? = fields["tap"] { tap } else { nil }
-            await RepairOwed.owe(dataRoot, id: "dream-repair:" + UUID().uuidString, kind: .run,
-                operation: "dream", owner: owner, words: report.errors.joined(separator: "\n"),
-                nextCall: tap == nil ? ToolFailureError.call("app", ["action": .string("mind.dream")]) : nil,
-                tap: tap).value
-        } else if report.entriesWritten > 0 || report.effectsSettled > 0 {
-            await RepairOwed.settle(dataRoot, operation: "dream",
-                evidence: .init(source: "dream_diary", id: NativeTimestampFormat.fractionalZulu(Date()))).value
-        }
+        if report.stopped, report.entriesWritten == 0, report.effectsSettled == 0, report.lessonsSaved == 0 { throw CancellationError() }
         return report
     }
 

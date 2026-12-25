@@ -25,6 +25,7 @@ public struct MacChatTurnActivity: Sendable, Equatable {
     public let callID: String?
     public let disposition: TurnFace.Step.Disposition?
     public var title: String? = nil
+    public var link: String? = nil
 }
 
 public enum MacChatTurnActivityBoundary {
@@ -37,11 +38,9 @@ public enum MacChatTurnActivityBoundary {
         switch event {
         case .toolUse(let id, let name, let input):
             let call = shown.use(name, input: input, id: id)
-            guard call.name != "turn.plan" else { return nil }
             return toolUse(name: call.name, args: call.input.stringFields, callID: id, identity: identity, at: instant, step: call.step)
         case .toolResult(let id, let name, let output):
-            let (action, step) = shown.finish(name, id: id)
-            guard action != "turn.plan" else { return nil }
+            let (action, step, input) = shown.finish(name, id: id)
             let reply = ToolResult(output)
             let disposition: TurnFace.Step.Disposition? = switch (reply.outcome, reply.effects) {
             case (_, .unknown?): .effectsUnconfirmed
@@ -53,9 +52,9 @@ public enum MacChatTurnActivityBoundary {
             case (.unknown, .occurred?), (.unknown, .partial?): .effectRecorded
             default: nil
             }
-            return toolResult(
+            var activity = toolResult(
                 name: action,
-                verdict: reply.activityVerdict,
+                verdict: ProcessRun.underWay(reply) ? .underWay : reply.activityVerdict,
                 callID: id,
                 identity: identity,
                 at: instant,
@@ -63,14 +62,15 @@ public enum MacChatTurnActivityBoundary {
                 steps: ran(output),
                 step: step
             )
+            activity.link = input.flatMap { StepThing.link(name, input: $0, answer: output) }
+            return activity
         case .unstartedStep(let id, let name, let disposition):
-            guard name != "turn.plan" else { return nil }
             return MacChatTurnActivity(identity: identity, source: .unstartedStep(id: id), phase: .working,
                 actionSummary: sanitized(ToolActivityPresentation.title(name)), delegateDisplayName: nil,
                 outcome: nil, occurredAt: instant, callName: nil, callID: nil, disposition: disposition)
         case .notice(let kind, let text):
             return notice(kind: kind, text: text, identity: identity, at: instant)
-        case .delta, .final, .error, .replyTextSettled, .writing:
+        case .delta, .final, .error, .replyTextSettled, .proseKept, .shown, .writing, .thinking:
             return nil
         }
     }
@@ -119,10 +119,10 @@ public enum MacChatTurnActivityBoundary {
     ) -> MacChatTurnActivity {
         let safeKind = sanitized(kind) ?? "notice"
         let safeText = sanitized(text)
-        return MacChatTurnActivity(
+        var activity = MacChatTurnActivity(
             identity: identity,
             source: .notice(kind: safeKind),
-            phase: noticePhase(kind: kind),
+            phase: TurnPresentationReducer.noticePhase(kind: kind),
             actionSummary: safeText,
             delegateDisplayName: nil,
             outcome: nil,
@@ -131,6 +131,8 @@ public enum MacChatTurnActivityBoundary {
             callID: nil,
             disposition: nil
         )
+        if kind == "account.waiting" { activity.link = "page:providers" }
+        return activity
     }
 
     public static func toolUse(
@@ -189,7 +191,7 @@ public enum MacChatTurnActivityBoundary {
     ) -> MacChatTurnActivity {
         let failedInside: Within? = if case .result(.succeeded) = verdict { within } else { nil }
         let outcome: TurnPresentationActivity.Outcome? = switch failedInside.map({ ToolResult.ActivityVerdict.result($0.result) }) ?? verdict {
-        case .result(.succeeded): .ok
+        case .result(.succeeded), .underWay: .ok
         case .result(.refused): .refused
         case .result(.failed), .result(.timeout): .failed
         case .waitingOnPermission, .result(.cancelled), .result(.unknown): nil
@@ -209,16 +211,6 @@ public enum MacChatTurnActivityBoundary {
             disposition: shownDisposition,
             title: sanitized(step)
         )
-    }
-
-    private static func noticePhase(kind: String) -> TurnPresentationPhase {
-        if kind == "provider.reconnecting" { return .retrying }
-        let lower = kind.lowercased()
-        if lower.contains("retry") || lower.contains("recovery") { return .retrying }
-        if lower.contains("waiting") { return .waiting }
-        if lower.contains("blocked") || lower.contains("approval") { return .blocked }
-        if lower.contains("timeout") || lower.contains("stall") { return .stalled }
-        return .working
     }
 
     private static func delegateName(forTool name: String, args: [String: String]) -> String? {

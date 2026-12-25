@@ -1,6 +1,4 @@
-import NativeAgentShared
 import Foundation
-import NativeAgentCore
 // Blueprint: | `VisionHandles.swift` | Quantized OCR text-region identity for vision handles |
 
 public enum VisionHandles {
@@ -33,9 +31,4 @@ public enum VisionHandles {
         let qy = quantize(rect.centerY, over: imageSize.height)
         return "vision>\(roleGuess)/\(labelKey(label))/\(qx):\(qy)"
     }
-
-    public static func token(fingerprint: String) -> String {
-        MacLookHandle.base36(StableHash.fnv1a64(fingerprint), length: MacLookHandle.tokenLength)
-    }
-
 }

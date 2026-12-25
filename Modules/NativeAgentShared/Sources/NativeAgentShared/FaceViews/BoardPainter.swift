@@ -49,6 +49,7 @@ public struct BoardSliceView: View {
 
 public enum BoardPainter {
     public static let colorElementTypes = ["shape", "container", "stroke"]
+    public static let shapeKinds = ["rounded", "pill", "rect"]
 
     public struct Palette {
         let fill: (String?) -> Color
@@ -89,16 +90,17 @@ public enum BoardPainter {
             }
             if facts["crossed"] == .bool(true) { element.fields["crossed"] = .bool(true) }
             if table, element.id == writing { element.fields["text"] = .string("") }
+            let run = BoardGeometry.arrowLine(element) { frames[$0] }
             switch element.type {
             case "container": container(&board, element, frames[element.id], textScale: textScale, palette: palette)
-            case "arrow": arrow(&board, element, document, geometry: geometry, chosen: element.id == chosen, palette: palette)
+            case "arrow": if let run { arrow(&board, element, run, chosen: element.id == chosen, palette: palette) }
             case "shape": card(&board, element, frames[element.id], facts: table ? facts : [:], table: table, textScale: textScale, palette: palette)
             case "text": words(&board, element, frames[element.id], textScale: textScale)
             case "stroke": stroke(&board, element, palette: palette)
             default: break
             }
             if (!table || element.id == hovered || element.id == chosen), let by = facts["by"]?.stringValue {
-                let frame = frames[element.id] ?? geometry.arrowLine(element, in: document).map {
+                let frame = frames[element.id] ?? run.map {
                     CGRect(x: ($0.start.x + $0.end.x) / 2, y: ($0.start.y + $0.end.y) / 2, width: 160, height: 0)
                 }
                 if let frame {
@@ -224,9 +226,8 @@ public enum BoardPainter {
         context.stroke(path, with: .color(palette.line(element.string("color"))), style: BoardGeometry.strokeStyle(element))
     }
 
-    private static func arrow(_ context: inout GraphicsContext, _ element: BoardDocument.Element, _ document: BoardDocument,
-                              geometry: BoardGeometry, chosen: Bool, palette: Palette) {
-        guard let run = geometry.arrowLine(element, in: document) else { return }
+    private static func arrow(_ context: inout GraphicsContext, _ element: BoardDocument.Element, _ run: (start: CGPoint, end: CGPoint),
+                              chosen: Bool, palette: Palette) {
         let start = run.start, end = run.end
         let color = chosen ? Color.primary : Color.secondary
         var line = Path()

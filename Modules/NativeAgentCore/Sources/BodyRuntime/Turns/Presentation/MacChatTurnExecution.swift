@@ -19,7 +19,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import AppKit
 import CoreGraphics
-// Blueprint: | `MacChatTurnExecution.swift` | `NativeAgentEngine`, `TurnsFacade.runtime`, `MacChatTurnPresentationPort`; Ordered stream settlement |
+// Blueprint: | `MacChatTurnExecution.swift` | `NativeAgentEngine`, `TurnsFacade.runtime`, `MacChatTurnPresentationPort`; Ordered stream settlement; a conversation cleared with its panes and their drawings, and let go through one door (`letGo`: its panes, drawings, messages and standing transcript), when the user archives it or when retention says it is past its time and nothing of it is in use (a live or waiting view, a running turn, the selected conversation) |
 
 extension NativeAgentEngine {
     @MainActor
@@ -33,44 +33,15 @@ extension NativeAgentEngine {
         turn: Turn,
         port: Port,
         client: TurnRunner,
-        missingProviderGuidance: String?,
-        errorAdvice: @escaping (Error) -> String,
-        finishReplyPresentation: () async -> Void
+        errorAdvice: @escaping (Error) -> String
     ) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         let requestSessionId = sessionId
-        let userContent = Self.macChatUserContent(trimmed, attachments: attachments)
         let bubbleId = UUID().uuidString
-        if let guidance = missingProviderGuidance {
-            showMacChatUserBubble(text, attachments: attachments, sessionId: requestSessionId, turn: turn, port: port, leads: false)
-            let guidanceBubble = ChatMessage(
-                id: MacChatTurnRuntime.syntheticErrorIDPrefix + UUID().uuidString,
-                sessionId: requestSessionId,
-                role: "assistant",
-                content: guidance,
-                metadata: .syntheticError(
-                    "no_provider_connected",
-                    userRowPersisted: false,
-                    inputHadAttachments: !attachments.isEmpty
-                )
-            )
-            port.animateMacChatMutation { transcripts.appendMessage(guidanceBubble, to: requestSessionId, leads: false) }
-            await interactions.raiseMissingChatProvider(
-                sessionID: requestSessionId, userContent: userContent,
-                hasAttachments: !attachments.isEmpty, turn: turn
-            )
-            port.presentMacChatTurn(.status("No AI provider connected — connect one with Open Providers in the chat."))
-            port.retireUnrunMacArrival(activityIdentity)
-            _ = await port.settleChatTurnLifecycle(
-                identity: activityIdentity,
-                kind: .failed(reason: "No AI provider is connected."),
-                at: Date()
-            )
-            return
-        }
+        let timing = turn[ReadAloud.Timing.self]
+        defer { timing?.endedTurn() }
         turns.setStreamingBubbleID(bubbleId, for: requestSessionId)
-        turns.streamingTexts[requestSessionId] = ""
         if !hideUserBubble {
             showMacChatUserBubble(text, attachments: attachments, sessionId: requestSessionId, turn: turn, port: port)
         }
@@ -84,9 +55,10 @@ extension NativeAgentEngine {
         defer {
             turns.busySessions.remove(requestSessionId)
             turns.replyingSessions.remove(requestSessionId)
-            turns.streamingTexts[requestSessionId] = nil
             turns.setStreamingBubbleID(nil, for: requestSessionId)
+            readAloud.ended(bubbleId)
         }
+        var answer = ""
 
         let execution = ChatStreamExecution.macChatStream(
             client: client, text: trimmed, attachments: attachments,
@@ -101,13 +73,15 @@ extension NativeAgentEngine {
         do {
             let streamedText = try await consumeMacChatStream(
                 execution.events, port: port, sessionId: requestSessionId, bubbleId: bubbleId,
-                generation: generation, activityIdentity: activityIdentity
+                generation: generation, activityIdentity: activityIdentity,
+                grows: { [readAloud] in readAloud.grow(bubbleId, in: requestSessionId, text: $0, kept: $1, timing: timing) }
             )
             guard let completion = try await port.completeMacChatStream(
                 execution: execution, sessionId: requestSessionId,
                 generation: generation, streamedText: streamedText
             ) else { return }
             let finalStreamText = completion.text
+            answer = finalStreamText
             let finalTrimmed = finalStreamText.trimmingCharacters(in: .whitespacesAndNewlines)
             let streamProducedNoContent = finalTrimmed.isEmpty
             if !streamProducedNoContent {
@@ -117,11 +91,8 @@ extension NativeAgentEngine {
                 }
             }
             if streamProducedNoContent {
-                transcripts.removeMessage(id: bubbleId, from: requestSessionId)
+                transcripts.removeEmptyLive(id: bubbleId, from: requestSessionId)
                 turns.clearStreamingBubbleState(requestSessionId)
-            }
-            if !streamProducedNoContent, turns.isReplyTextSettled(requestSessionId) {
-                await finishReplyPresentation()
             }
             outcome = .success(streamProducedNoContent)
         } catch {
@@ -129,15 +100,17 @@ extension NativeAgentEngine {
                 execution: execution, sessionId: requestSessionId, generation: generation
             ) else { return }
             consumerWasCancelled = Task.isCancelled
-            if transcripts.displayedTranscript(for: requestSessionId).messages.first(where: { $0.id == bubbleId })?.content
-                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
-                transcripts.removeMessage(id: bubbleId, from: requestSessionId)
-            }
+            transcripts.removeEmptyLive(id: bubbleId, from: requestSessionId)
             outcome = .failure(error)
         }
-        let settlement = await port.settleMacChatStream(identity: activityIdentity, result: await execution.waitForProducerTermination())
+        let produced = await execution.waitForProducerTermination()
+        let settlement = await port.settleMacChatStream(identity: activityIdentity, result: produced)
         let stopped = consumerWasCancelled || settlement.state?.presentation.phase == .canceled
         transcripts.settleLive(requestSessionId)
+        let phase = settlement.state?.presentation.phase
+        if !stopped, case .success = produced, phase == .completed || phase == .waitingOnPerson {
+            readAloud.grow(bubbleId, in: requestSessionId, text: answer, finished: true, timing: timing)
+        }
         await Task { [self] in
         switch stopped ? nil : outcome {
             case nil: break
@@ -168,32 +141,50 @@ extension NativeAgentEngine {
                             + (isRefusal ? " outcome unknown — inspect before retry." : ""),
                         metadata: metadata
                     )
-                    if !hideUserBubble, let saved = try? await transcripts.loadMessages(sessionId: requestSessionId, cached: true),
-                       !saved.contains(where: { $0.id == turn.rows.pinnedUserMessageID }) {
+                    if !hideUserBubble, case let pinned = turn.rows.pinnedUserMessageID,
+                       let saved = try? await transcripts.savedMessages(in: requestSessionId, where: { $0.savedMessageID == pinned }), saved.isEmpty {
                         notice.metadata?.syntheticUserRowPersisted = false
                     }
                     port.animateMacChatMutation { transcripts.appendMessage(notice, to: requestSessionId, leads: false) }
                 }
             }
+        }.value
+        ChatTurnCompleted.post(sessionID: requestSessionId)
+        refreshConversationList(port)
+        if case .success = outcome { Task { [persona] in _ = try? await persona.loadDocuments() } }
+    }
+
+    @MainActor
+    private func refreshConversationList(_ port: any MacChatTurnPresentationPort) {
+        Task { [transcripts] in
             if await transcripts.refreshSessionIndex() == false, let detail = transcripts.sessionIndexError {
                 port.presentMacChatTurn(.status(detail))
             }
-            if case .success = outcome { _ = try? await persona.loadDocuments() }
-            ChatTurnCompleted.post(sessionID: requestSessionId)
-        }.value
+        }
     }
 
     @MainActor
     public func showMacChatUserBubble<Port: MacChatTurnPresentationPort>(
-        _ text: String, attachments: [NativeAgentShared.MultimodalAttachment], sessionId: String, turn: Turn, port: Port,
-        leads: Bool = true
+        _ text: String, attachments: [NativeAgentShared.MultimodalAttachment], sessionId: String, turn: Turn, port: Port
     ) {
         guard let id = turn.rows.pinnedUserMessageID,
               !transcripts.displayedTranscript(for: sessionId).messages.contains(where: { $0.id == id }) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var bubble = ChatMessage(id: id, sessionId: sessionId, role: "user", content: Self.macChatUserContent(trimmed, attachments: attachments))
+        var bubble = ChatMessage(id: id, sessionId: sessionId, role: "user", content: trimmed)
         var metadata = ChatMessageMetadata()
         metadata.attribution = turn.messageAttribution
+        metadata.inHand = turn.rows.inHand
+        metadata.heardTo = turn.rows.heardTo
+        metadata.draftRevision = turn.rows.draftRevision
+        if !attachments.isEmpty {
+            metadata.attachments = attachments.enumerated().map { index, attachment in
+                var held = PersistedAttachment(attachment)
+                if attachment.mime == ChatAttachmentTypeResolver.folderMIME { return held }
+                held.path = attachment.path.flatMap { $0.isEmpty ? nil : $0 }
+                    ?? TurnRunner.attachmentURL(attachment, chatRoot: dataRoot.appendingPathComponent("chat"), runId: turn.run, index: index).path
+                return held
+            }
+        }
         if let origin = turn.origin {
             var recorded = ChatMessageOriginMetadata(surface: origin.surface, agent: origin.agent)
             recorded.authored = origin.authored?.rawValue
@@ -203,11 +194,7 @@ extension NativeAgentEngine {
             metadata.envelope = ChatMessageOriginMetadata(surface: origin.surface, agent: origin.agent)
         }
         bubble.metadata = metadata
-        port.animateMacChatMutation { transcripts.appendMessage(bubble, to: sessionId, leads: leads) }
-    }
-
-    nonisolated static func macChatUserContent(_ trimmed: String, attachments: [NativeAgentShared.MultimodalAttachment]) -> String {
-        trimmed.isEmpty ? "(attached \(attachments.count) item(s))" : trimmed
+        port.animateMacChatMutation { transcripts.appendMessage(bubble, to: sessionId) }
     }
 
 }
@@ -246,7 +233,6 @@ extension NativeAgentEngine {
         let registration = Result { try TurnAdmission.registerStop(ingress, sessionID: session) }
         defer {
             if macChatTurns.taskGenerations[session] == generation {
-                turns.streamingTexts[session] = nil
                 turns.setStreamingBubbleID(nil, for: session)
                 turns.replyingSessions.remove(session)
                 _ = macChatTurns.finishRuntime(sessionId: session, generation: generation)
@@ -286,6 +272,7 @@ extension NativeAgentEngine {
         let turn = held.with(\.replyStreamRendersCards, true)
             .with(\.replyRow, .init(turnId: checkpoint.turnId, sessionId: session, messageId: bubble.id))
             .with(\.screenPreview, { [turns] in await turns.receiveScreenPreview($0, identity: identity) })
+            .with(\.stepSights, StepSights(dataRoot: dataRoot))
         let producer = Task { @MainActor () -> (Result<Void, any Error>, started: Bool) in
             defer { events.continuation.finish() }
             var started = false
@@ -335,11 +322,16 @@ public extension NativeAgentEngine {
         sessionId: String,
         didClear: () -> Void
     ) async throws {
+        await openings.end(in: sessionId)
         let clearError: (any Error)?
         do {
             try await transcripts.clear(sessionId: sessionId)
             clearError = nil
-        } catch let error as ChatMessageClearError { clearError = error }
+        } catch let error as ChatMessageClearError {
+            guard case .transcriptClearedMetadataNotSaved = error else { throw error }
+            clearError = error
+        }
+        await panes.cleared(session: sessionId)
         didClear()
         do { try await transcripts.refreshMessages(sessionId: sessionId) }
         catch { throw clearError ?? error }
@@ -349,24 +341,58 @@ public extension NativeAgentEngine {
 
     func archiveMacChatTranscript(
         port: any MacChatTurnPresentationPort,
-        sessionId: String,
-        prunePresentation: (String) async -> Void
+        sessionId: String
     ) async throws -> Bool {
         let runningTask = turns.runtime.tasks[sessionId]
         if runningTask != nil || turns.runtime.streamingSessions.contains(sessionId) || turns.runtime.busySessions.contains(sessionId) {
             port.stopChatStream(sessionId: sessionId)
         }
         await runningTask?.value
-        guard try await transcripts.archive(id: sessionId) != nil else { return false }
+        guard try await letGo(of: sessionId) else { return false }
         if runningTask == nil, turns.runtime.activeTurnIDsBySession[sessionId] == nil {
             turns.runtime.taskGenerations[sessionId] = nil
         }
-        turns.streamingTexts[sessionId] = nil
         turns.setStreamingBubbleID(nil, for: sessionId)
-        await prunePresentation(sessionId)
-        await panes.retire(session: sessionId)
-        transcripts.sessions.removeAll { $0.id == sessionId }
         return true
+    }
+
+    private func letGo(of session: String, past: ChatSessionRetention.Past? = nil) async throws -> Bool {
+        await openings.end(in: session)
+        await panes.archives(session)
+        do {
+            guard try await transcripts.archive(id: session, past: past) != nil else {
+                await panes.stays(session)
+                return false
+            }
+        } catch {
+            await panes.stays(session)
+            throw error
+        }
+        _ = transcripts.removeMessages(for: session)
+        turns.runtime.pruneSessionState(session)
+        await panes.retire(session: session)
+        transcripts.sessions.removeAll { $0.id == session }
+        return true
+    }
+
+    internal func letGoOfPast() async {
+        do {
+            let contacts = AgentPeerStore(dataRoot: dataRoot)
+            for past in try await ChatSessionRetention.pastTheirTime(dataRoot: dataRoot, sparing: await inUse,
+                                                                    contacts: { try contacts.list().map(\.id) }) {
+                guard !(await inUse.contains(past.id)) else { continue }
+                do { _ = try await letGo(of: past.id, past: past) }
+                catch { nativeLog("[retention] conversation %@ stays: %@", past.id, error.localizedDescription) }
+            }
+        } catch { nativeLog("[retention] no conversation was let go: %@", error.localizedDescription) }
+    }
+
+    private var inUse: Set<String> {
+        get async {
+            let open = await panes.sessionsOpen
+            return open.union(turns.inFlightTurns().map(\.sessionId)).union(turns.runtime.busySessions).union(turns.runtime.streamingSessions)
+                .union([selectedConversationID])
+        }
     }
 
     @discardableResult func regenerateMacChatResponse(
@@ -398,9 +424,11 @@ public extension NativeAgentEngine {
             port.presentMacChatTurn(.status("Regenerate failed: that response is no longer the current retry target"))
             return .refused("That response is no longer the current retry target.")
         }
-        guard !retrySnapshot.inputHadAttachments else {
-            port.presentMacChatTurn(.status("Regenerate can't replay this question's attachments yet. Send the question with its attachments again to retry."))
-            return .refused("Send the question with its attachments again to retry.")
+        let attachments: [MultimodalAttachment]
+        do { attachments = try await CodexCompletionTranscriptEvidence.replay(retrySnapshot.attachments, dataRoot: dataRoot) }
+        catch {
+            presentFailure(error)
+            return .refused(error.localizedDescription)
         }
         let priorText = retrySnapshot.priorUserText
         let envelope: TurnEnvelope?
@@ -410,8 +438,9 @@ public extension NativeAgentEngine {
             let steering = PeerDataTaint.carried(turn: turn, surface: "chat")
             return turn.with(\.peerSteering, PeerDataTaint(dataRoot: turn.dataRoot, restoring: steering.sources, elevated: steering.elevated))
         }
-        var priorAttribution = completeMessages.last { $0.role == "user" && $0.id == retrySnapshot.priorUserMessageId }?.retryAttribution
-        var retryTurn = TurnRequest(message: priorText, sessionID: sessionId, surface: "chat",
+        let prior = completeMessages.last { $0.role == "user" && $0.id == retrySnapshot.priorUserMessageId }
+        var priorAttribution = prior?.retryAttribution
+        var retryTurn = TurnRequest(message: priorText, sessionID: sessionId, attachments: attachments, surface: "chat",
             envelope: .some(envelope), origin: .some(retrySnapshot.priorUserOrigin),
             attribution: priorAttribution ?? .unknown, pinnedRunID: UUID().uuidString,
             replacementAssistantMessageID: .some(isSyntheticNotice ? nil : target.id))
@@ -420,10 +449,14 @@ public extension NativeAgentEngine {
         retryTurn.rows.replacementUserMessageID = retrySnapshot.userRowPersisted ? retrySnapshot.priorUserMessageId : nil
         if retrySnapshot.userRowPersisted {
             retryTurn.rows.hiddenInput = TurnCheckpoint.HiddenInput(
-                origin: retrySnapshot.priorUserOrigin.flatMap { try? JSONValue.fromEncodable($0) }, attachments: [], completion: nil,
+                origin: retrySnapshot.priorUserOrigin.flatMap { try? JSONValue.fromEncodable($0) }, attachments: attachments, completion: nil,
                 queryUserMessage: nil, threadKind: nil, ownedSessionID: nil, questionRunID: nil, verifiedSessionID: nil,
                 attribution: priorAttribution)
         }
+        if !retrySnapshot.userRowPersisted {
+            (retryTurn.rows.inHand, retryTurn.rows.heardTo) = (prior?.metadata?.inHand, prior?.metadata?.heardTo)
+        }
+        retryTurn.rows.draftRevision = prior?.metadata?.draftRevision
         retryTurn.rows.pinnedUserMessageID = retrySnapshot.userRowPersisted ? nil : retrySnapshot.priorUserMessageId
         guard let admission = await port.admitMacChatRetry(
             sessionId: sessionId,
@@ -451,7 +484,7 @@ public extension NativeAgentEngine {
             do {
                 let reply = try await TurnTraceContext.$turnId.withValue(retryTurn.id) {
                     try await client.chatExecution(message: priorText, sessionId: sessionId,
-                        model: "", reasoningEffort: "", fileAccess: "auto", attachments: [],
+                        model: "", reasoningEffort: "", fileAccess: "auto", attachments: attachments,
                         persona: nil, surface: "chat", suppressUserAppend: retrySnapshot.userRowPersisted,
                         progress: nil, turn: retryTurn, serviceTier: nil).response
                 }
@@ -469,6 +502,7 @@ public extension NativeAgentEngine {
             switch settlement.state?.presentation.phase {
             case .completed:
                 port.presentMacChatTurn(.status("Regenerated response"))
+                if case .success(let reply) = result { readAloud.completed(reply, in: sessionId) }
             case .canceled:
                 break
             case .outcomeUnknown:
@@ -484,11 +518,7 @@ public extension NativeAgentEngine {
                     if !Task.isCancelled { presentFailure(error) }
                 }
             }
-            if case .success = result {
-                if await transcripts.refreshSessionIndex() == false, let detail = transcripts.sessionIndexError {
-                    port.presentMacChatTurn(.status(detail))
-                }
-            }
+            if case .success = result { refreshConversationList(port) }
             return settlement.state?.presentation.phase == .completed
         }, didComplete: didComplete)
         let state = turns.runtime.lifecycleBySession[sessionId]
@@ -509,7 +539,8 @@ public extension NativeAgentEngine {
         sessionId requestSessionId: String,
         bubbleId: String,
         generation: Int,
-        activityIdentity: MacChatTurnIdentity
+        activityIdentity: MacChatTurnIdentity,
+        grows: @escaping @MainActor (String, String?) -> Void = { _, _ in }
     ) async throws -> String {
         let accumulator = ChatStreamAccumulator()
         return try await accumulator.consume(
@@ -519,18 +550,23 @@ public extension NativeAgentEngine {
                 guard let port else { return }
                 await self.receiveChatTurnActivity(activity, port: port)
             },
-            onMovement: { [weak port] writing in
+            onMovement: { [weak port] movement in
                 guard let port else { return }
-                await self.receiveChatTurnMovement(writing, identity: activityIdentity, port: port)
+                await self.receiveChatTurnMovement(movement, identity: activityIdentity, port: port)
+            },
+            onShown: { @MainActor [self, requestSessionId] things in
+                try Task.checkCancellation()
+                guard turns.runtime.taskGenerations[requestSessionId] == generation else { return }
+                transcripts.show(things, id: bubbleId, in: requestSessionId)
             }
-        ) { @MainActor [self, requestSessionId] snapshot, length, settled in
+        ) { @MainActor [self, requestSessionId] snapshot, length, settled, kept in
             try Task.checkCancellation()
             guard turns.runtime.taskGenerations[requestSessionId] == generation else { return }
-            turns.streamingTexts[requestSessionId] = snapshot
             if !snapshot.isEmpty, !turns.runtime.replyingSessions.contains(requestSessionId) {
                 turns.runtime.replyingSessions.insert(requestSessionId)
             }
             transcripts.updateMessageContent(id: bubbleId, in: requestSessionId, content: snapshot)
+            grows(snapshot, kept)
             _ = port.recordChatTurnStreamProgress(
                 identity: activityIdentity,
                 accumulatedUTF16Length: length,
@@ -557,8 +593,9 @@ extension NativeAgentEngine {
         ))
     }
 
-    func receiveChatTurnMovement(_ writing: TurnCallWriting?, identity: MacChatTurnIdentity, port: any MacChatTurnPresentationPort) {
-        _ = port.applyChatTurnLifecycleInput(MacChatTurnLifecycleInput(identity: identity, kind: .moved(writing), occurredAt: Date()))
+    func receiveChatTurnMovement(_ movement: MacChatTurnLifecycleInput.Kind, identity: MacChatTurnIdentity,
+                                 port: any MacChatTurnPresentationPort) {
+        _ = port.applyChatTurnLifecycleInput(MacChatTurnLifecycleInput(identity: identity, kind: movement, occurredAt: Date()))
     }
 
 }

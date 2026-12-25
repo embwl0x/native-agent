@@ -12,13 +12,12 @@ public struct ContactThreadFace: FaceValue {
     public var label: String?
     public var subtitle: String?
     public var sendRestriction: String?
-    public var receipt: String?
     public var emptyText: String?
     public var state: FaceReadState
     public init(contact: String, lines: [FaceThreadLine], linkedSessions: [String], partialReply: String?, flight: FaceContactFlight?,
                 waiting: [PartFace.Row], queued: [PartFace.Row], state: FaceReadState,
                 commands: [String: FaceContactThreadCommand] = [:], label: String? = nil, subtitle: String? = nil, sendRestriction: String? = nil,
-                receipt: String? = nil, emptyText: String? = nil) {
+                emptyText: String? = nil) {
         self.contact = contact
         self.lines = lines
         self.linkedSessions = linkedSessions
@@ -30,7 +29,6 @@ public struct ContactThreadFace: FaceValue {
         self.label = label
         self.subtitle = subtitle
         self.sendRestriction = sendRestriction
-        self.receipt = receipt
         self.emptyText = emptyText
         self.state = state
     }

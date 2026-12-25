@@ -94,11 +94,16 @@ struct AppActionEnvironment: Sendable {
 
     private func dispatchNormalized(client: ToolDispatcher, tool: String, input: [String: JSONValue], surface: String, turn: Turn, envelope: SecurityToolEnvelope,
         execution: AppActionExecution) async throws -> JSONValue {
+        if let run = execution.invocation[Hand.Run.self] {
+            return try await withAuthoredProgramHost(client: client, surface: surface, turn: turn, execution: execution) { callTurn, execution in
+                try await run.serve(turn: callTurn, surface: surface, root: securityCenter.dataRoot, execution: execution)
+            }
+        }
         let result = try await withAuthoredProgramHost(client: client, surface: surface, turn: turn, execution: execution) { callTurn, execution in
             try await self.dispatchWithoutOrganismPosture(client: client, tool: tool, input: input, surface: surface, turn: callTurn, envelope: envelope, execution: execution)
         }
-        if turn.doorPreview == nil {
-            await observeMotorOutcomeIfNeeded(tool: tool, result: result)
+        if turn.doorPreview == nil, let reference = ToolCausalBoundary.motorReference(tool: tool, output: result) {
+            await motorOutcomeObserver(reference)
         }
         return result
     }
@@ -110,10 +115,11 @@ struct AppActionEnvironment: Sendable {
               fields["permission_card"] == nil else { return result }
         let reply = ToolResult(result)
         let detail = fields["detail"]?.objectValue
-        let calls = [reply.remedy, detail?["remedy"]].compactMap { remedy -> [String: JSONValue]? in
+        let calls = [reply.remedy, detail?["remedy"], fields["page_error"]?.objectValue?["remedy"]].compactMap { remedy -> [String: JSONValue]? in
             guard case .object(let remedy)? = remedy, case .object(let next)? = remedy["next_call"],
                   next["tool"] == .string("app"), case .object(let call)? = next["input"],
-                  call["action"] == .string("permissions.request") else { return nil }
+                  call["action"] == .string("permissions.request")
+                    || call["action"] == .string("card.request") && call["args"]?.objectValue?["kind"] == .string("connector") else { return nil }
             return call
         }
         guard var call = calls.first else { return result }
@@ -126,14 +132,16 @@ struct AppActionEnvironment: Sendable {
         do {
             let request = try await perform("app", call, turn.with(\.partID, nil), execution)
             try Task.checkCancellation()
-            if let need = InlineInteractionNeed.interaction(in: request), need.kind == .permission {
+            if let need = InlineInteractionNeed.interaction(in: request), [.permission, .connector].contains(need.kind) {
                 let filed = try await self.interactions.filePermissionRequest(need, sessionID: session,
                     origin: TurnEnvelope.current(turn: turn, surface: surface), turn: turn)
+                let person = AgentScreen.names(securityCenter.dataRoot).person
                 let name = AppleScriptExecution.automationTarget(need.target).map { "Automation for " + $0 }
                     ?? SystemPermissionPreflight.cardSettingsCapability(need.target)?.displayName ?? need.target
                 fields["permission_card"] = .object(["status": .string("up"), "id": .string(filed.id),
                     "session_id": .string(filed.sessionID),
-                    "detail": .string("A permission card for \(name) is up for \(AgentScreen.names(securityCenter.dataRoot).person).")])
+                    "detail": .string(need.kind == .connector ? "The \(need.primaryActionLabel) button is up for \(person)."
+                        : "A permission card for \(name) is up for \(person).")])
             } else {
                 fields["permission_card"] = request
             }
@@ -197,19 +205,11 @@ struct AppActionEnvironment: Sendable {
                 } else {
                     admittedExecution.authoredCall = (tool: id, perform: perform)
                 }
-                let requester = callTurn.partID.map { "\(PersonaCompiler.agentDisplayName(dataRoot: self.securityCenter.dataRoot))'s \($0)" }
-                do { return try await reentry(id, arguments, callTurn.with(\.requester, requester), admittedExecution) }
+                do { return try await reentry(id, arguments, callTurn, admittedExecution) }
                 catch { return ChatToolOutcome.failure(error: error, tool: id) }
             }
         scoped.host = host
         return scoped
-    }
-
-    private func observeMotorOutcomeIfNeeded(tool: String, result: JSONValue) async {
-        guard let reference = ToolCausalBoundary.motorReference(tool: tool, output: result) else {
-            return
-        }
-        await motorOutcomeObserver(reference)
     }
 
     private func dispatchWithoutOrganismPosture(client: ToolDispatcher, tool: String, input: [String: JSONValue], surface: String, turn: Turn, envelope: SecurityToolEnvelope,
@@ -227,20 +227,14 @@ struct AppActionEnvironment: Sendable {
         try Task.checkCancellation()
         let ownerResult = try await client.dispatchAdmitted(turn: turn,
             invocation: execution.toolInvocation, tool: tool, input: input, surface: surface)
-        let proof = await AppToolExecutor.proveFolded(ownerResult, tool: tool, turn: turn, execution: execution)
+        let proof = await AppToolExecutor.proveFolded(ownerResult, tool: tool, surface: surface, turn: turn, execution: execution)
         let result = ChatToolOutcome.normalizedFailure(proof, tool: tool,
             throughAppDoor: execution.invocation.appDoor != nil)
         if includeAppOwnedTools, tool == InlineInteractionWire.toolName,
            let need = InlineInteractionNeed.interaction(in: result),
            let done = await self.interactions.verifiedSetupSummary(need) {
-            var settled: [String: JSONValue] = [
-                "status": .string("ok"),
-                "already_done": .bool(true),
-                "summary": .string(done),
-                "note": .string("Already set up, so no card was shown. Carry on."),
-            ]
-            if case .object(let fields) = result { settled["automation"] = fields["automation"] }
-            return .object(settled)
+            return try AlreadyAllowed(done + " Already set up, so no card was shown. Carry on.",
+                automation: result.objectValue?["automation"]?.arrayValue).answer(status: "ok")
         }
         if includeAppOwnedTools, ["agent_connect", "agent_message"].contains(tool),
            case .object(let plan) = result,
@@ -300,9 +294,7 @@ struct AppActionEnvironment: Sendable {
     }
 
     static func securityOrigin(turn: Turn, surface: String) -> SecurityOriginContext {
-        var origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
-        origin.source = "app_chat_tool_dispatcher"
-        return origin
+        .currentTurn(turn: turn, surface: surface, source: "app_chat_tool_dispatcher")
     }
 
     private static func securityGateResponse(_ envelope: SecurityToolEnvelope) -> JSONValue {

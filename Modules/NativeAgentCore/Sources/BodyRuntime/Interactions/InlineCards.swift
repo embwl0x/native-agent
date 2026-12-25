@@ -4,6 +4,7 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 import NativeAgentCore
+import DeskCore
 // Blueprint: | `InlineCards.swift` | Inline card projection from canonical state, controls and outcomes. |
 
 public enum InlineCards {
@@ -42,30 +43,28 @@ public enum InlineCards {
         let deadControl = !descriptor.isActionable && interaction.state.isOpen
         let continuationFailed = interaction.continuationFailure != nil
         let cardState: InlineCardState = continuationFailed ? .failed : deadControl ? .unknown : state(interaction.state)
-        let receipt = outcome(interaction, deadControl: deadControl, repeatCount: repeatCount)
+        let standing = !continuationFailed && (interaction.state.isOpen || interaction.state.isRetryable)
+        let receipt = outcome(interaction, descriptor, deadControl: deadControl, repeatCount: repeatCount)
 
         return InlineCardModel(
             id: interaction.id,
             kind: kind(interaction.kind),
             target: descriptor.displayName,
-            title: interaction.title,
+            title: title(interaction, descriptor),
             why: interaction.why,
             primaryLabel: primaryLabel(interaction, descriptor),
             secondaryLabel: "Not now",
-            consequence: [.connector, .apiKey].contains(interaction.kind) && interaction.secret?.remove != true
-                ? "If you skip, \(descriptor.displayName) stays off."
-                : interaction.declineConsequence,
             state: cardState,
-            persistenceNote: interaction.persistenceNote,
             fields: continuationFailed ? [] : fields(interaction, descriptor),
             signInLabel: InlineInteractionRegistry.providerSignIn(for: descriptor.target)
                 .flatMap { descriptor.control == .providerAPIKey ? "Sign in with \($0.displayShort)" : nil }
                 ?? (interaction.secret?.signIn == nil ? nil : "Sign in"),
             fullSetupLabel: !continuationFailed && descriptor.control == .connectorManualToken ? "Open full setup" : nil,
-            choices: interaction.options.map {
+            choices: interaction.pairingPhone != nil ? [] : interaction.options.map {
                 InlineCardChoice(id: $0.id, title: $0.label, note: $0.detail)
             },
-            scopeLines: scopeLines(interaction, descriptor),
+            takes: standing ? scope(interaction, descriptor) + steps(interaction, descriptor) : [],
+            lasts: standing && descriptor.control != .chromeSetup ? lasts(interaction) : nil,
             busyNote: busyNote(interaction, descriptor.control),
             restartNote: restartNote(interaction),
             outcome: interaction.continuationFailure.map {
@@ -80,6 +79,12 @@ public enum InlineCards {
     }
 
 
+    private static func title(_ interaction: InlineInteraction, _ descriptor: InlineInteractionDescriptor) -> String {
+        guard descriptor.control == .trustPostureRequired, interaction.state.isOpen else { return interaction.title }
+        let names = interaction.allTargets.map(InlineInteractionRegistry.macCapabilityDisplayName)
+        return names.formatted(.list(type: .and)) + (names.count == 1 ? " needs Full Mac" : " need Full Mac")
+    }
+
     private static func primaryLabel(
         _ interaction: InlineInteraction,
         _ descriptor: InlineInteractionDescriptor
@@ -91,8 +96,10 @@ public enum InlineCards {
             return "Open Trust"
         }
         switch interaction.kind {
+        case .connector where interaction.pairingPhone != nil: return "Pair"
         case .apiKey where interaction.secret?.remove == true:
             return interaction.primaryActionLabel
+        case .connector where descriptor.control == .chromeSetup: return interaction.primaryActionLabel
         case .connector, .apiKey:
             return "Connect \(descriptor.displayName)"
         case .permission:
@@ -130,83 +137,87 @@ public enum InlineCards {
         }
     }
 
-    private static func scopeLines(
-        _ interaction: InlineInteraction,
-        _ descriptor: InlineInteractionDescriptor
-    ) -> [String] {
-        var lines: [String] = []
-
-        if interaction.kind == .permission {
-            for capability in interaction.allTargets {
-                let name = InlineInteractionRegistry.macCapabilityDisplayName(capability)
-                lines.append("\(name) — \(axes(capability, mode: interaction.mode))")
-            }
-            if descriptor.control == .trustPostureRequired {
-                lines.append(
-                    "Your Trust posture doesn't allow this at all — it can only be changed in Trust."
-                )
-            }
-        }
-
-        if [.permission, .capability].contains(interaction.kind) {
-            lines += SystemPermissionPreflight.cardSettingsInstructions(interaction.allTargets)
-        }
-
-        if let ask = interaction.secret, ask.remove != true {
-            lines.append("Goes only to \(ask.line)")
-            if let stops = ask.stops { lines.append("Stops going to \(stops.joined(separator: ", "))") }
-            if let signIn = ask.signIn {
-                let host = { (address: String?) in address.flatMap(URL.init(string:))?.host ?? "" }
-                lines.append("Signs in at \(host(signIn.authorize ?? signIn.device)); token from \(host(signIn.token))")
-            }
-        }
-
-        if interaction.kind == .modelChoice {
-            if interaction.options.isEmpty {
-                lines.append("Saved for every \(descriptor.displayName) task.")
-            } else if interaction.primaryScope == .thisRequestOnly {
-                lines.append("Picking a model applies to this request only — nothing is saved.")
-            } else {
-                lines.append("Saved for every \(descriptor.displayName) task.")
-            }
-        }
-        return lines
+    private static func lasts(_ interaction: InlineInteraction) -> String {
+        let consequence = InlineInteraction.lowercasedLead(interaction.declineConsequence.trimmingCharacters(in: .whitespacesAndNewlines))
+        return SentenceEnd.joined([interaction.persistenceNote, consequence.isEmpty ? nil : "If you say not now, " + consequence])
     }
 
-    private static func axes(_ capability: String, mode: InlineInteraction.AccessMode?) -> String {
-        if capability.hasPrefix("applescript:"), let bundleID = AppleScriptExecution.automationTarget(capability) {
-            let app = AppleScriptExecution.automationTargetBundleIDs.first { $0.value == bundleID }?.key ?? bundleID
-            return "work in \(app) when you ask"
+    private static func scope(_ interaction: InlineInteraction, _ descriptor: InlineInteractionDescriptor,
+                              granted: InlineInteraction.Outcome? = nil) -> [String] {
+        var scope: [String] = []
+        if interaction.kind == .permission {
+            scope += interaction.allTargets.map { allows($0, mode: interaction.mode, granted: granted != nil) }
         }
-        if InlineInteractionRegistry.isMacControlCategory(capability) {
-            guard let mode else { return "one switch in Trust, covering reading and changing" }
-            return "needed for \(mode == .write ? "changing" : "reading")"
-                + "; the one Trust switch covers reading and changing"
+        if let ask = interaction.secret, ask.remove != true {
+            scope.append("It goes only to \(ask.line).")
+            if let stops = ask.stops { scope.append("It \(granted == nil ? "stops going" : "no longer goes") to \(stops.joined(separator: ", ")).") }
+            if let signIn = ask.signIn {
+                let host = { (address: String?) in address.flatMap(URL.init(string:))?.host ?? "" }
+                scope.append("You \(granted == nil ? "sign" : "signed") in at \(host(signIn.authorize ?? signIn.device)), "
+                    + "and its token comes from \(host(signIn.token)).")
+            }
+        }
+        if interaction.kind == .modelChoice {
+            scope.append(!interaction.options.isEmpty && (granted?.scope ?? interaction.primaryScope) == .thisRequestOnly
+                ? "Your pick is for this request only; nothing is saved." : "Your pick is saved for every \(descriptor.displayName) task.")
+        } else if granted?.scope == .thisRequestOnly {
+            scope.append("This request only.")
+        }
+        return scope
+    }
+
+    private static func steps(_ interaction: InlineInteraction, _ descriptor: InlineInteractionDescriptor) -> [String] {
+        var steps: [String] = []
+        if interaction.kind == .permission, descriptor.control == .trustPostureRequired {
+            steps.append("First choose Full Mac in Trust; nothing changes until you do.")
+        }
+        if [.permission, .capability].contains(interaction.kind) {
+            steps += SystemPermissionPreflight.cardSettingsInstructions(interaction.allTargets)
+        }
+        if descriptor.control == .providerAPIKey {
+            steps.append("You enter the key or sign in on the Mac, in the protected entry, and this waits until the connection is checked.")
+        }
+        return steps
+    }
+
+    private static func allows(_ capability: String, mode: InlineInteraction.AccessMode?, granted: Bool) -> String {
+        let name = InlineInteractionRegistry.macCapabilityDisplayName(capability)
+        if capability.hasPrefix("applescript:"), let bundleID = AppleScriptExecution.automationTarget(capability) {
+            return "\(name) lets me \(SystemPermissionSense.named(capability)?.purpose ?? "work in " + bundleID + " when you ask")."
+        }
+        if let category = MacControlCategory(rawValue: capability) {
+            let need = switch mode {
+            case .read: "; I need it for reading, and its one switch in Trust covers changing too."
+            case .write: "; I need it for changing, and its one switch in Trust covers reading too."
+            case .readWrite, nil: "."
+            }
+            return "\(name) lets me \(category.letsMe)\(need)"
         }
         if !MacIntegrationID.all.contains(capability), let gate = SystemPermissionPreflight.cardSettingsCapability(capability) {
-            return gate.purpose
+            return "\(name) lets me \(gate.purpose)."
         }
         let read = MacIntegrationID.supportsRead(capability) && (mode?.wantsRead ?? true)
         let write = MacIntegrationID.supportsWrite(capability) && (mode?.wantsWrite ?? true)
-        switch (read, write) {
-        case (true, true): return "read and write"
-        case (true, false): return "read only"
-        case (false, true): return "write only"
-        case (false, false): return "no access on this build"
+        let on = granted ? "is on" : "would be on"
+        return switch (read, write) {
+        case (true, true): "\(name) \(on) for reading and changing."
+        case (true, false): "\(name) \(on) for reading only."
+        case (false, true): MacIntegrationID.supportsRead(capability) ? "\(name) \(on) for changing only." : "\(name) \(on)."
+        case (false, false): "\(name) has no access on this build."
         }
     }
 
-    public static let mailRoute = "Mail reading turns on and Mail is checked; if macOS asks to let NativeAgent control Mail, choose Allow. "
-        + "Internet Accounts opens only if Mail has no account yet."
+    public static let mailRoute = "I’ll turn on reading and check Apple Mail. If macOS asks, allow me to control Mail. "
+        + "I’ll open Internet Accounts if Apple Mail needs setup."
 
-    public static let chromeSteps = "I'll load my extension in Chrome and check the connection. Allow Mac access if asked."
+    public static let chromeSteps = "I'm opening Chrome and checking my extension there. Allow Mac access if asked."
 
     private static func busyNote(_ interaction: InlineInteraction, _ control: InlineInteractionDescriptor.Control) -> String? {
         switch control {
         case .keyring: return Keyring.signInNote(String(interaction.target.dropFirst("secret:".count)))
         case .internetAccounts: return mailRoute
         case .chromeSetup: return chromeSteps
-        case .pairDevice: return "Open NativeAgent on your iPhone, then choose Pair when the codes match."
+        case .pairDevice where interaction.pairingPhone == nil: return NAPairingConfirmation.start
         case .macPermissionGrant:
             return waitingLine(interaction) ?? "If System Settings opened, turn NativeAgent on there."
         case .capabilityFlag:
@@ -215,43 +226,29 @@ public enum InlineCards {
         }
     }
 
+    static let restartWords = "I need one restart to use the new access. Your chat stays here."
+
     private static func waitingLine(_ interaction: InlineInteraction) -> String? {
-        let pending = SystemPermissionPreflight.launchPending(interaction.allTargets).map(\.displayName)
         switch interaction.waitingOn {
-        case nil:
-            return nil
-        case .some(.restart):
-            return pending.isEmpty ? "Waiting on one restart."
-                : "Waiting on one restart: \(InlineInteractionRegistry.englishList(pending)) \(pending.count == 1 ? "takes" : "take") effect when "
-                    + "NativeAgent reopens."
-        case .some(.target(let id)):
+        case nil: return nil
+        case .restart: return restartWords
+        case .target(let id):
             guard let gate = SystemPermissionPreflight.cardSettingsCapability(id) else { return nil }
             let path = SystemPermissionPreflight.settingsPath(gate)
-            let step = gate == .fullDiskAccess ? "add NativeAgent from Finder in \(path), then turn it on" : "turn on NativeAgent in \(path)"
-            let line = "Waiting on \(InlineInteractionRegistry.macCapabilityDisplayName(id)): \(step)."
-            guard SystemPermissionPreflight.appliesAtLaunch.contains(gate), !pending.isEmpty else { return line }
-            return line + " One restart covers \(InlineInteractionRegistry.englishList(pending))."
+            if gate == .automation { return "Allow " + InlineInteractionRegistry.macCapabilityDisplayName(id) + " in " + path + "." }
+            if gate == .fullDiskAccess { return "Drag NativeAgent into the list in \(path), then turn it on." }
+            return "Turn on NativeAgent in \(path)."
         }
     }
 
     private static func restartNote(_ interaction: InlineInteraction) -> String? {
-        guard [.permission, .capability].contains(interaction.kind) else { return nil }
-        let pending = SystemPermissionPreflight.launchPending(interaction.allTargets).map(\.displayName)
-        guard !pending.isEmpty else { return nil }
-        switch interaction.state {
-        case .running where interaction.kind == .permission:
-            guard interaction.waitingOn == .restart else { return nil }
-        case .running, .failed:
-            break
-        default:
-            return nil
-        }
-        return "Once \(InlineInteractionRegistry.englishList(pending)) \(pending.count == 1 ? "is" : "are") on, restart NativeAgent once to finish. "
-            + "Your chat stays put."
+        guard interaction.kind == .permission, interaction.state == .running, interaction.waitingOn == .restart else { return nil }
+        return waitingLine(interaction)
     }
 
     private static func outcome(
         _ interaction: InlineInteraction,
+        _ descriptor: InlineInteractionDescriptor,
         deadControl: Bool,
         repeatCount: Int = 1
     ) -> (text: String?, meta: String?) {
@@ -265,15 +262,16 @@ public enum InlineCards {
             return (counted("Stopped: " + (cause.isEmpty ? "no reason was recorded." : cause)), nil)
         case .settled(let settled):
             let summary = settled.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (counted("Done: " + (summary.isEmpty ? "no change summary was recorded." : summary)),
-                    settled.scope == .thisRequestOnly ? "This request only" : nil)
+            let granted = interaction.kind == .permission && (interaction.allTargets.count > 1 || settled.selection == nil || settled.limited == true) ? ""
+                : SentenceEnd.joined(scope(interaction, descriptor, granted: settled))
+            return (counted("Done: " + (summary.isEmpty ? "no change summary was recorded." : summary)), granted.isEmpty ? nil : granted)
         case .declined:
             let consequence = InlineInteraction.lowercasedLead(
                 interaction.declineConsequence.trimmingCharacters(in: .whitespacesAndNewlines)
             )
             return (counted(consequence.isEmpty ? "Not now" : "Not now \u{2014} " + consequence), nil)
         case .superseded:
-            return (counted("Superseded: a newer request replaced this card."), nil)
+            return (counted("I asked this again, and the newer card took this one's place."), nil)
         case .failed(let reason):
             let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
             return (counted("Failed: " + (trimmed.isEmpty ? "no cause was recorded." : trimmed)), nil)

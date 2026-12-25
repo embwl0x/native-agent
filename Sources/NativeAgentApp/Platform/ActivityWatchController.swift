@@ -9,7 +9,7 @@ enum ActivityCaptureIssueNotificationPresentation {
         guard issue.severity == .critical else { return nil }
         return (
             title: "Activity capture needs attention",
-            body: "A capture-stop or data-retention failure was recorded. Open Trust → Features → Activity Capture to review it."
+            body: "A capture-stop or data-retention failure was recorded. Open Trust → Activity capture to review it."
         )
     }
 }
@@ -20,8 +20,7 @@ extension ActivityWatchController {
         errorCause: { UserFacingError.cause($0, action: $1) },
         criticalIssueNotifier: { issue in
             guard let notification = ActivityCaptureIssueNotificationPresentation.notification(for: issue) else { return }
-            NativeAgentNotifications.post(title: notification.title, body: notification.body,
-                userInfo: ["eventId": issue.id.uuidString, NativeAgentNotificationRoute.pageKey: "trust"])
+            NativeAgentNotifications.reportActivityIssue(issue.id, title: notification.title, body: notification.body)
         }
     )
 }

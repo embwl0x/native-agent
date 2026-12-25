@@ -25,7 +25,7 @@ public struct TelegramPresentationSnapshot: Equatable, Sendable {
     public var pollBackoffFailures: Int?
     public var lastPollAt: String?
     public var lastDiagnosticsClearedAt: String?
-    public var voiceTranscription: TelegramVoiceTranscriptionStatus?
+    public var hearsVoice: Bool?
     public var receipts: [TelegramReceipt]
     public var blocked: [TelegramBlockedEvent]
     public var errors: [TelegramErrorEvent]
@@ -40,7 +40,7 @@ public struct TelegramPresentationSnapshot: Equatable, Sendable {
         pollBackoffFailures: Int? = nil,
         lastPollAt: String? = nil,
         lastDiagnosticsClearedAt: String? = nil,
-        voiceTranscription: TelegramVoiceTranscriptionStatus? = nil,
+        hearsVoice: Bool? = nil,
         receipts: [TelegramReceipt],
         blocked: [TelegramBlockedEvent],
         errors: [TelegramErrorEvent],
@@ -53,7 +53,7 @@ public struct TelegramPresentationSnapshot: Equatable, Sendable {
         self.pollBackoffFailures = pollBackoffFailures
         self.lastPollAt = lastPollAt
         self.lastDiagnosticsClearedAt = lastDiagnosticsClearedAt
-        self.voiceTranscription = voiceTranscription
+        self.hearsVoice = hearsVoice
         self.receipts = receipts
         self.blocked = blocked
         self.errors = errors
@@ -268,7 +268,7 @@ extension TelegramPresentationSnapshot {
             "consecutive_poll_failures": .int(Int64(status.pollBackoffFailures ?? 0)),
         ]
         if !status.tokenConfigured {
-            object["next"] = .string("raise request_interaction kind=connector target=telegram")
+            object["next"] = .string(#"card.request {kind:"connector", target:"telegram"}"#)
         }
         object["model"] = status.model.map { .string($0) } ?? .null
         object["reasoning_effort"] = status.reasoningEffort.map { .string($0) } ?? .null
@@ -299,13 +299,7 @@ extension TelegramPresentationSnapshot {
         }
         object["credential_issue"] = status.credentialIssue.map(JSONValue.string) ?? .null
         object["routing_issue"] = status.routingIssue.map(JSONValue.string) ?? .null
-        if let voice = status.voiceTranscription {
-            object["voice_transcription"] = .object([
-                "enabled": .bool(voice.enabled),
-                "backend": .string(voice.backend),
-                "model": .string(voice.model),
-            ])
-        }
+        if let hearsVoice = status.hearsVoice { object["hears_voice"] = .bool(hearsVoice) }
         return .object(object)
     }
 }

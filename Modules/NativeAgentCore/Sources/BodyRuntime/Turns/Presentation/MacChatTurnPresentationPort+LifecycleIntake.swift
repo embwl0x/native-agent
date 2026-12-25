@@ -53,12 +53,6 @@ public extension MacChatTurnPresentationPort {
             if reduced.replyTextSettled != state.replyTextSettled {
                 if !reduced.replyTextSettled { macChatTurns.replyingSessions.remove(sessionId) }
             }
-            if reduced.presentation.lastMovementAt != state.presentation.lastMovementAt
-                || reduced.presentation.writing != state.presentation.writing
-                || reduced.presentation.phase != state.presentation.phase
-                || reduced.replyTextSettled != state.replyTextSettled {
-                macChatTurns.activityDidChange?()
-            }
         }
         return reduced
     }

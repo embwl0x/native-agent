@@ -1,7 +1,7 @@
 // Blueprint: | `BotAskArgs.swift` | Declared arguments for `BotAskArgs` |
 
 struct BotAskArgs: StandingBotArgs {
-    static let idField = BotDeleteArgs.idField.nullable()
+    static let idField = DoorFieldDescriptor(BotDeleteArgs.idField.name, ThingArgument.nullable(BotDeleteArgs.idField.schema), required: true)
     static let questionField = DoorFieldDescriptor.string("question", "Follow-up message.", required: true)
     static let doorFields = [idField, questionField]
 
@@ -9,7 +9,7 @@ struct BotAskArgs: StandingBotArgs {
     let question: String
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        id = try door.string(Self.idField)
+        id = try door.thingID(Self.idField)
         question = try door.string(Self.questionField)!
     }
 }

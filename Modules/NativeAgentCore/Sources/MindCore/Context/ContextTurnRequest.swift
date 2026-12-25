@@ -2,7 +2,8 @@ import Foundation
 import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `ContextTurnRequest.swift` | Admitted context with its original message, optional recall subject, semantic query and delivery keys |
+import SenseCore
+// Blueprint: | `ContextTurnRequest.swift` | Admitted context with its original message, optional recall subject, semantic query and the memories that asks like this one stood on or passed over |
 
 public struct ContextTurnRequest: Sendable, Equatable {
     public let surface: ContextSurface
@@ -12,8 +13,6 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let personaIDHint: String?
     public let sessionID: String?
     public let recentTurns: [String]
-    public let deliveryKey: String?
-    public let recentDeliveryKeys: [[String]]
     public let activeTask: String?
     public let unresolvedQuestion: String?
     public let goal: String?
@@ -25,12 +24,15 @@ public struct ContextTurnRequest: Sendable, Equatable {
     public let characterBudget: Int
     public let maximumCharacterBudget: Int
     public let postMandatoryCharacterReserve: Int
-    public let userMemoryCore: [String]
+    public let carriedMemoryIDs: Set<String>
     public let memoryRecallEnabled: Bool
+    public let associationsEnabled: Bool
     public let livedRecallEnabled: Bool
     public let packetAtomExpandThresholdChars: Int
     public let memoryAtomRowLimit: Int?
     public let turnTime: Date
+    package let pointsBack: Bool
+    package var served = ServedAsks.Near()
 
     public init(
         surface: ContextSurface,
@@ -40,8 +42,7 @@ public struct ContextTurnRequest: Sendable, Equatable {
         personaIDHint: String? = nil,
         sessionID: String? = nil,
         recentTurns: [String] = [],
-        deliveryKey: String? = nil,
-        recentDeliveryKeys: [[String]] = [],
+        pointsBack: Bool = false,
         activeTask: String? = nil,
         unresolvedQuestion: String? = nil,
         goal: String? = nil,
@@ -53,8 +54,9 @@ public struct ContextTurnRequest: Sendable, Equatable {
         characterBudget: Int = 6_000,
         maximumCharacterBudget: Int? = nil,
         postMandatoryCharacterReserve: Int = 0,
-        userMemoryCore: [String],
+        carriedMemoryIDs: Set<String>,
         memoryRecallEnabled: Bool = true,
+        associationsEnabled: Bool,
         livedRecallEnabled: Bool = false,
         packetAtomExpandThresholdChars: Int = 0,
         memoryAtomRowLimit: Int? = nil,
@@ -67,8 +69,7 @@ public struct ContextTurnRequest: Sendable, Equatable {
         self.personaIDHint = personaIDHint
         self.sessionID = sessionID
         self.recentTurns = recentTurns
-        self.deliveryKey = deliveryKey
-        self.recentDeliveryKeys = recentDeliveryKeys
+        self.pointsBack = pointsBack
         self.activeTask = activeTask
         self.unresolvedQuestion = unresolvedQuestion
         self.goal = goal
@@ -83,9 +84,10 @@ public struct ContextTurnRequest: Sendable, Equatable {
             maximumCharacterBudget ?? self.characterBudget
         )
         self.postMandatoryCharacterReserve = max(0, postMandatoryCharacterReserve)
-        self.userMemoryCore = userMemoryCore
+        self.carriedMemoryIDs = carriedMemoryIDs
         self.memoryRecallEnabled = memoryRecallEnabled
-        self.livedRecallEnabled = livedRecallEnabled
+        self.associationsEnabled = memoryRecallEnabled && associationsEnabled
+        self.livedRecallEnabled = self.associationsEnabled && livedRecallEnabled
         self.packetAtomExpandThresholdChars = max(0, packetAtomExpandThresholdChars)
         self.memoryAtomRowLimit = memoryAtomRowLimit.map { max(0, $0) }
         self.turnTime = turnTime

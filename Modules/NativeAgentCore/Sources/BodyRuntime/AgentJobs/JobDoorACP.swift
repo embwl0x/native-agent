@@ -3,29 +3,19 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import Synchronization
-// Blueprint: | `JobDoorACP.swift` | `ACPJobDoor`: one ACP session in the job's folder, with permission requests delegated to `JobDoorBroker` |
+// Blueprint: | `JobDoorACP.swift` | `ACPJobDoor`: one ACP session in the job's folder, its attempt claimed as the session opens, a stop confirmed only by the prompt's own answer and a denial kept apart from it, what it had said kept when it does not finish, with permission requests delegated to `JobDoorBroker` |
 
 struct ACPJobDoor: JobRunner {
     let dataRoot: URL
-    let live = JobDoorLive()
     let launch: @Sendable (_ job: String, _ elevated: [String], _ executable: String, _ arguments: [String]) async throws -> [String]
-    static let door = "acp"
 
     func serves(_ contact: AgentPeerContact) -> Bool { contact.transport == .acp && contact.ability == nil }
 
-    func start(_ job: JobStart) async throws -> AsyncThrowingStream<JobEvent, Error> {
-        try await open(job, resuming: nil, elevated: job.elevated)
-    }
-
-    func resume(_ job: JobStart, session: String) async throws -> AsyncThrowingStream<JobEvent, Error> {
-        try await open(job, resuming: session, elevated: [])
-    }
-
-    func cancel(session: String) async throws { await live.stop(Self.door + ":" + session) }
-
-    private func open(_ job: JobStart, resuming: String?, elevated: [String]) async throws -> AsyncThrowingStream<JobEvent, Error> {
+    func start(_ job: JobStart) async throws -> JobRun {
         let name = job.contact.name
-        let record = try JobDoors.Record.read(job, dataRoot: dataRoot)
+        if let earlier = job.attempt.earlier, !earlier.interrupted {
+            throw JobRefusal("session \(job.session ?? "") gives no proof of how its earlier turn ended.")
+        }
         let (_, row) = try JobDoors.recipe(job.contact)
         guard let line = row.acp else { throw JobRefusal("\(name)'s recipe has no host.acp; read it with agent.recipe. Nothing ran.") }
         guard let approved = job.contact.approvedACPExecutable, approved.isCurrent else {
@@ -43,60 +33,55 @@ struct ACPJobDoor: JobRunner {
         let checked = await AgentJobs.place(.string(candidate.path), dataRoot: dataRoot)
         guard let place = try checked.get() else { throw JobRefusal("No job folder was checked. Nothing ran.") }
         let folder = URL(fileURLWithPath: place.path, isDirectory: true)
-        let command = try await launch(job.job, elevated, approved.path, line.arguments)
-        let (stream, continuation) = AsyncThrowingStream<JobEvent, Error>.makeStream()
-        let out = JobDoorOut(continuation, contact: job.contact)
-        let run = JobDoorRun()
-        run.drive {
-            await drive(job, command: command, resuming: resuming, line: line, approved: approved, environment: environment, folder: folder,
-                        record: record, out: out, run: run)
+        let command = try await launch(job.job, job.elevated, approved.path, line.arguments)
+        let client = AgentACPClient(dataRoot: dataRoot)
+        return JobDoors.open(job, run: JobDoorRun { await client.close() }) { out, run in
+            await drive(job, client: client, command: command, line: line, approved: approved, environment: environment, folder: folder, out: out, run: run)
         }
-        continuation.onTermination = { _ in run.cancel() }
-        return stream
     }
 
-    private func drive(_ job: JobStart, command: [String], resuming: String?, line: AgentHostACP, approved: AgentACPExecutable, environment: [String: String],
-                       folder: URL, record: JobDoors.Record, out: JobDoorOut, run: JobDoorRun) async {
+    private func drive(_ job: JobStart, client: AgentACPClient, command: [String], line: AgentHostACP, approved: AgentACPExecutable,
+                       environment: [String: String], folder: URL, out: JobDoorOut, run: JobDoorRun) async {
         let name = job.contact.name
-        let client = AgentACPClient(dataRoot: dataRoot)
-        let opened = OpenedSession()
-        let outcome: JobOutcome
-        var deliverable: JobDeliverable?
+        let resuming = job.attempt.earlier == nil ? nil : job.session
+        let outcome: JobOutcome, said = Mutex("")
         do {
             let reply = try await client.turn(executable: command[0], arguments: Array(command.dropFirst()), directory: folder, environment: environment,
-                message: resuming == nil ? job.brief : JobDoors.resumed(job.brief), peerCredential: "", mcpServers: [], line: line,
+                message: job.attempt.words, peerCredential: "", mcpServers: [], line: line,
                 conversationID: resuming, approvedExecutable: approved,
                 permission: { request in
-                    await JobDoorBroker.verdict(Self.ask(request), job: job, record: record,
-                        cwd: folder, out: out, dataRoot: dataRoot)
+                    out.send(.accepted)
+                    return await JobDoorBroker.verdict(Self.ask(request), job: job, cwd: folder, out: out, run: run, dataRoot: dataRoot)
                 },
-                update: { event in if let note = Self.note(event) { out.send(.working(note: note)) } },
-                sessionOpened: { session in
-                    try job.handle(session)
-                    guard opened.first(session) else { return }
-                    out.send(.started(session: session))
-                    await live.hold(Self.door + ":" + session, run)
+                update: { event in
+                    out.send(.accepted)
+                    if let words = Self.said(event) { said.withLock { $0 = words } }
+                    if let note = Self.note(event) { out.send(.working(note: note, theirs: true)) }
+                },
+                sessionOpened: { session, _ in
+                    try run.leaving { try job.attempt.claim(after: job.attempt.earlier?.id ?? "start", session: session) }
+                    run.begun { if await !client.requestCancel(), await !client.delivered { await client.close() } }
                     out.send(.working(note: "Working in \(folder.path)."))
                 })
+            out.send(.accepted)
+            if reply.ending != .endTurn, let partial = JobDeliverable.partial(reply.text, model: reply.model) { out.send(.deliverable(partial)) }
             switch reply.ending {
-            case .cancelled: outcome = .stopped("\(name) cancelled its turn")
+            case .endTurn: outcome = await JobDoors.deliver(job, report: reply.text.isEmpty ? nil : reply.text, model: reply.model, out: out)
+            case .cancelled where !run.halted: outcome = .stopped("\(name) cancelled its turn")
+            case .cancelled: outcome = .interrupted("\(name) confirmed its turn was cancelled.")
+            case .permissionDenied where run.halted && reply.peerEnding == .cancelled:
+                outcome = .unknown("\(name)'s turn was denied a permission and asked to stop, and its answer does not say which ended it.", lost: .ambiguous)
             case .refusal: outcome = .failed("\(name) refused the job")
-            case .endTurn:
-                deliverable = JobDeliverable(artifacts: [], report: reply.text.isEmpty ? nil : reply.text, model: reply.model)
-                let made = try await JobDoorArtifacts.deliverable(job, since: record.startedAt, report: reply.text.isEmpty ? nil : reply.text,
-                                                                  model: reply.model)
-                deliverable = made
-                outcome = made.inventoryFailure.map(JobOutcome.failed) ?? .finished
             case .maxTokens, .maxTurnRequests, .permissionDenied, .readback:
                 outcome = .failed("\(name)'s turn ended without completion: \(reply.ending.rawValue)")
             }
         } catch {
-            outcome = .failed("\(name)'s session: " + ((error as? AgentACPClient.Failure)?.localizedDescription ?? error.localizedDescription))
+            if let partial = JobDeliverable.partial(said.withLock { $0 }, model: nil) { out.send(.deliverable(partial)) }
+            let refused = await !client.delivered || (error as? AgentACPClient.Failure) == .signInRequired
+            outcome = JobDoors.unended((error as? AgentACPClient.Failure)?.localizedDescription ?? error.localizedDescription,
+                                       job: job, run: run, refused: refused)
         }
         await client.close()
-        if let session = opened.session { await live.release(Self.door + ":" + session, run) }
-        guard !Task.isCancelled else { return out.stopped("its job was stopped") }
-        if let deliverable { out.send(.deliverable(deliverable)) }
         out.send(.ended(outcome))
     }
 
@@ -110,13 +95,18 @@ struct ACPJobDoor: JobRunner {
         }
         let paths = located + diffed.filter { !located.contains($0) }
         let kind: JobAsk.Kind = switch call["kind"]?.stringValue {
-        case let kind? where AgentACPApproval.requiresUser(kind): .other
         case "read"?, "search"?, "think"?: .read
         case "edit"?: .write
         case "fetch"?: .network
         default: .other
         }
         return JobAsk(kind: kind, paths: paths, title: title, request: request)
+    }
+
+    static func said(_ event: JSONValue) -> String? {
+        let update = event.objectValue ?? [:]
+        guard update["sessionUpdate"] == .string("agent_message_chunk") else { return nil }
+        return update["content"]?.objectValue?["text"]?.stringValue
     }
 
     static func note(_ event: JSONValue) -> String? {
@@ -128,18 +118,6 @@ struct ACPJobDoor: JobRunner {
             let current = steps.first { $0["status"]?.stringValue == "in_progress" } ?? steps.first { $0["status"]?.stringValue == "pending" }
             return current?["content"]?.stringValue.map { "Plan: " + $0 }
         default: return nil
-        }
-    }
-
-    final class OpenedSession: Sendable {
-        private let value = Mutex<String?>(nil)
-        var session: String? { value.withLock { $0 } }
-        func first(_ session: String) -> Bool {
-            value.withLock { current in
-                guard current == nil else { return false }
-                current = session
-                return true
-            }
         }
     }
 }

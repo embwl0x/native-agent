@@ -36,6 +36,7 @@ public struct ApprovalRequest: Identifiable, Codable, Hashable, Sendable {
     public var lastRequestedAt: String?
     public var executionOutcome: String?
     public var executionSummary: String?
+    public var takenBack: Bool? = nil
 
     public var executionFailed: Bool {
         executionOutcome == "failed" || executionOutcome == "refused" || executionOutcome == "timeout"
@@ -51,7 +52,7 @@ public struct ApprovalRequest: Identifiable, Codable, Hashable, Sendable {
         case .pending: word = "Pending"
         case .approved: word = "Approved"
         case .denied: word = "Declined"
-        case .expired: word = "Expired before a decision"
+        case .expired: word = takenBack == true ? "Taken back" : "Expired before a decision"
         case .unresolved: word = "Decision unavailable"
         }
         return executionFailed ? word + " · execution failed" : word

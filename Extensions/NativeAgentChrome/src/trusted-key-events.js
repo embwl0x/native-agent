@@ -61,6 +61,8 @@ export function trustedKeyEvents(value) {
   ] };
 }
 
+export function typesText(value) { return /[^\r]/.test(trustedKeyEvents(value).events[0].text ?? ""); }
+
 // CDP bypasses AppKit's NSStandardKeyBindingResponding translation. Complete
 // Playwright macEditingCommands table (including multi-command entries):
 // https://github.com/microsoft/playwright/blob/main/packages/playwright-core/src/server/macEditingCommands.ts

@@ -12,8 +12,8 @@ extension ToolDispatcher {
     }
 
     func chatGPTDotMessage(turn: Turn, _ args: PeerConversationArgs, peer: AgentPeerContact, sending: Bool) async throws -> JSONValue {
-        guard args.taskID == nil, !sending || args.messageID == nil else {
-            throw AgentCommunicationError.invalid("Dot has one conversation; read or send to the contact.")
+        guard args.taskID == nil, args.messageID == nil else {
+            throw AgentCommunicationError.invalid(.oneConversation, "Dot has one conversation; read or send to the contact.")
         }
         guard let dotTransport else {
             return .object(["status": .string("unavailable"), "detail": .string("Dot's conversation is unavailable.")])
@@ -21,7 +21,7 @@ extension ToolDispatcher {
         if sending {
             guard let text = args.message?.text,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.count <= 64000 else {
-                throw AgentCommunicationError.invalid("Dot messages require text of at most 64000 characters.")
+                throw AgentCommunicationError.invalid(.textInvalid, "Dot messages require text of at most 64000 characters.")
             }
             let status = ChatGPTDotIPCTransport.sendStatus
             if status.inboundOnly {
@@ -69,23 +69,7 @@ extension ToolDispatcher {
                 return result
             }
         }
-        if let message = args.messageID {
-            guard UUID(uuidString: message) != nil, Set(args.wire.keys).isSubset(of: ["agent", "message_id", "conversation_id", "details"]) else {
-                throw AgentCommunicationError.invalid("An exact Dot send needs its returned message_id without window filters.")
-            }
-            var lookup: [String: JSONValue] = ["message_id": .string(message)]
-            lookup["conversation_id"] = args.conversationID.map(JSONValue.string)
-            return try await dotTransport.conversation(turn, dataRoot, peer, [], nil, lookup)
-        }
-        var window = try [
-            "limit": Self.dotPage(args.reading?.limit, "limit", default: 10, range: 1...100),
-            "offset": Self.dotPage(args.reading?.offset, "offset", default: 0, range: 0...Int.max),
-            "max_chars": Self.dotPage(args.reading?.maxChars, "max_chars", default: 8000, range: 1...16000),
-            "text_offset": Self.dotPage(args.reading?.textOffset, "text_offset", default: 0, range: 0...Int.max),
-        ].mapValues { JSONValue.int(Int64($0)) }
-        window["conversation_id"] = args.conversationID.map(JSONValue.string)
-        window["source_version"] = args.reading?.sourceVersion.map(JSONValue.string)
-        let conversation = try await dotTransport.conversation(turn, dataRoot, peer, [], nil, window)
+        let conversation = try await dotTransport.conversation(turn, dataRoot, peer, [], nil, args.conversationID)
         guard !dotTransport.snapshot.available, case .object(var fields) = conversation else { return conversation }
         fields["state_detail"] = .string(dotTransport.snapshot.detail)
         fields["can_start_turn"] = .bool(false)
@@ -98,14 +82,6 @@ extension ToolDispatcher {
             \n\n— From \(name) via NativeAgent. Reply right here in this chat; your reply reaches \(name) automatically. To send \(name) something \
             later, start the message with \"Agent,\".
             """
-    }
-
-    private static func dotPage(_ number: DoorNumberLiteral?, _ key: String, default value: Int, range: ClosedRange<Int>) throws -> Int {
-        guard let number else { return value }
-        guard let integer = number.wire.exactIntegerValue, integer >= range.lowerBound, key == "max_chars" || integer <= range.upperBound else {
-            throw AgentCommunicationError.invalid("Dot's \(key) must be an integer in \(range). Read Dot again with a valid window.")
-        }
-        return min(integer, range.upperBound)
     }
 
     private func dotHelper(_ input: [String: JSONValue], peer: AgentPeerContact, life: TurnDeadline?) async -> JSONValue {

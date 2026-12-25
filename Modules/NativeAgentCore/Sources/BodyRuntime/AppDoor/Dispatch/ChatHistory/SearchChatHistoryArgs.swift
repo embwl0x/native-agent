@@ -2,64 +2,34 @@ import PersistenceCore
 // Blueprint: | `SearchChatHistoryArgs.swift` | Declared arguments for `SearchChatHistoryArgs` |
 
 struct SearchChatHistoryArgs: DoorArgs {
-    static let queryField = DoorFieldDescriptor.string("query", """
-        Words or phrase to find in messages. A time bound alone gives one digest per conversation. With no query, \
-        session_id (with or without a time bound) or a speaker, relay or attribution filter gives messages in time order.
-        """)
-    static let sessionIDField = DoorFieldDescriptor.string("session_id", """
-        Optional conversation id to restrict search to one conversation, e.g. a Mac, iOS, or telegram conversation id.
-        """)
-    static let currentSessionIDField = DoorFieldDescriptor.string("current_session_id", """
-        Current conversation supplied by the runtime for scope resolution and is_current_session labels; distinct from the \
-        session_id search filter.
-        """)
-    static let scopeField = DoorFieldDescriptor.choice("scope", ["all_sessions", "current_session", "previous_session"], """
-        One requested scope: all_sessions (default), current_session, or previous_session. An unavailable current or previous \
-        conversation returns incomplete coverage. previous_session reopens the \"Since last session\" anchor on this surface, \
-        excluding machine/bridge runs; it accepts no query, returning that conversation's tail.
-        """)
+    static let queryField = DoorFieldDescriptor.string("query", "Words or phrase. Omit for newest.")
+    static let fullField = DoorFieldDescriptor.bool("full", "Give text on each hit instead of previews or day digests.")
+    static let sessionIDField = DoorFieldDescriptor.thing("session_id", ConversationEntry.self, "Search one conversation.")
+    static let currentSessionIDField = DoorFieldDescriptor.string("current_session_id", "Supplied by the runtime.")
+    static let scopeField = DoorFieldDescriptor.choice("scope", ["all_sessions", "current_session", "previous_session", "all", "current", "previous"],
+        "Defaults to all. Previous uses the “Since last session” anchor, excluding machine and bridge runs.")
     static let roleField = DoorFieldDescriptor.string("role", """
-        Optional role: user/assistant/tool/system. user includes agents through bridges; owner means only the user on their \
-        own door. tool explicitly searches persisted argument/result/status receipts, possibly redacted/truncated; ordinary \
-        search excludes them.
+        user includes bridges. owner selects only the user’s own messages. Also assistant, system or tool. Only tool searches receipts, which may be redacted or cut.
         """)
-    static let authorField = DoorFieldDescriptor.string("author", """
-        Filter by the existing author label, such as owner or an agent's name. User-role hits include author and author_route. \
-        Use speaker for recorded authorship.
-        """)
-    static let modeField = DoorFieldDescriptor.choice("mode", ["hybrid", "exact", "continuity"], """
-        hybrid (default), exact substring or continuity. For requested conversation resumption/revisiting, continuity returns \
-        up to four hits with bounded neighboring user/assistant messages, preserving decision/correction context. Retrieves \
-        nothing until invoked.
-        """)
-    static let limitField = DoorFieldDescriptor.int("limit", """
-        Results per page, default 8; capped at 8 conversations for date-only digests, 4 hits for continuity, otherwise 12 hits.
-        """)
-    static let offsetField = DoorFieldDescriptor.int("offset", "result offset for a follow-up page; omit on the first search")
-    static let beforeField = DoorFieldDescriptor.string("before", """
-        Optional exclusive upper bound as a local date word or ISO8601 timestamp. Omitted/null/empty is unbounded. Unknown-timestamp matches are excluded and \
-        reported.
-        """, format: "date-time")
-    static let afterField = DoorFieldDescriptor.string("after", """
-        Optional exclusive lower bound as a local date word or ISO8601 timestamp. Omitted/null/empty is unbounded. Unknown-timestamp matches are excluded and \
-        reported.
-        """, format: "date-time")
-    static let sinceField = DoorFieldDescriptor.string("since", """
-        Optional lower bound as a local date word, ISO8601 timestamp or a positive relative duration such as 1d, 7d or 2h. Combined with after, the later \
-        bound applies.
-        """, format: "date-time")
-    static let sortField = DoorFieldDescriptor.suggestedString("sort", ["relevance", "oldest", "newest"], """
-        Default relevance, or newest when there is no query and a role, author, speaker, relay or attribution filter; oldest/newest sorts matches chronologically regardless of relevance, and their other spellings (latest, \
-        recent, desc, earliest, asc) read the same. all_sessions + oldest finds \
-        earliest matches. Use mode exact for whole phrases; hybrid may match individual words. Chronology does not prove \
-        original authorship.
-        """)
+    static let authorField = DoorFieldDescriptor.string("author", "Author label such as owner or a name. Use speaker for recorded authorship.")
+    static let modeField = DoorFieldDescriptor.choice("mode", ["words", "exact", "continuity", "quotes"],
+        "words ranks fragments and plurals. exact needs the phrase. continuity adds neighbors. quotes adds reply blockquotes.")
+    static let limitField = DoorFieldDescriptor.int("limit",
+        "Default 8, maximum 8 for digests, 4 for continuity, otherwise 50. Scripts get all hits unless limited.")
+    static let offsetField = DoorFieldDescriptor.int("offset", "Start after this many results.")
+    static let bound = "Exclusive local date word or ISO8601 timestamp. Excludes and counts undated matches."
+    static let beforeField = DoorFieldDescriptor.string("before", bound, format: "date-time")
+    static let afterField = DoorFieldDescriptor.string("after", bound, format: "date-time")
+    static let sinceField = DoorFieldDescriptor.string("since", "Local date word, ISO8601 timestamp or duration like 2h or 7d. Later of since and after wins.", format: "date-time")
+    static let sortField = DoorFieldDescriptor.suggestedString("sort", ["relevance", "oldest", "newest"],
+        "Relevance with words, newest without. Also latest, recent, desc, earliest or asc. Order cannot prove authorship.")
     static let doorFields = [
-        queryField, sessionIDField, currentSessionIDField, scopeField, roleField, authorField,
+        queryField, fullField, sessionIDField, currentSessionIDField, scopeField, roleField, authorField,
         speakerField, relayField, attributionField, modeField,
         limitField, offsetField, beforeField, afterField, sinceField, sortField,
     ]
     let query: String?
+    let full: Bool
     let sessionID: String?
     let currentSessionID: String?
     let scope: String?
@@ -76,6 +46,7 @@ struct SearchChatHistoryArgs: DoorArgs {
 
     init(workQuery: String, sessionID: String?, limit: Int, offset: Int) {
         query = workQuery
+        full = false
         self.sessionID = sessionID
         currentSessionID = nil
         scope = "all_sessions"
@@ -93,9 +64,15 @@ struct SearchChatHistoryArgs: DoorArgs {
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         query = try door.string(Self.queryField)
-        sessionID = try door.string(Self.sessionIDField)
+        full = try door.bool(Self.fullField) ?? false
+        sessionID = try door.thingID(Self.sessionIDField)
         currentSessionID = try door.string(Self.currentSessionIDField)
-        scope = try door.string(Self.scopeField)
+        scope = switch try door.string(Self.scopeField) {
+        case "all": "all_sessions"
+        case "current": "current_session"
+        case "previous": "previous_session"
+        case let value: value
+        }
         role = try door.string(Self.roleField)
         author = try door.string(Self.authorField)
         attributionFilter = try AttributionFilter(door: &door)
@@ -110,6 +87,7 @@ struct SearchChatHistoryArgs: DoorArgs {
 
     var wire: [String: JSONValue] {
         var fields = attributionFilter?.wire ?? [:]
+        if full { fields[Self.fullField.name] = .bool(true) }
         fields[Self.queryField.name] = query.map(JSONValue.string)
         fields[Self.sessionIDField.name] = sessionID.map(JSONValue.string)
         fields[Self.currentSessionIDField.name] = currentSessionID.map(JSONValue.string)

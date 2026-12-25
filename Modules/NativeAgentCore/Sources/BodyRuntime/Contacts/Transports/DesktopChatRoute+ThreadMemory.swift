@@ -3,26 +3,19 @@ import PersistenceCore
 // Blueprint: | `DesktopChatRoute+ThreadMemory.swift` | Opening-message identity retained per desktop contact and thread. |
 
 extension DesktopChatRoute {
-    nonisolated static func firsts(peerID: String, dataRoot: URL) throws -> [String: String] {
-        let file = firstsFile(peerID: peerID, dataRoot: dataRoot)
-        do { return try JSONDecoder().decode([String: String].self, from: Data(contentsOf: file)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [:] }
+    nonisolated private static func openings(peerID: String, dataRoot: URL) -> Kept<[String: String]> {
+        .at(dataRoot.appendingPathComponent("agents/desktop-chat-" + peerID + ".json"), empty: [:], form: .json())
     }
 
-    nonisolated private static func firstsFile(peerID: String, dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("agents/desktop-chat-" + peerID + ".json")
+    nonisolated static func firsts(peerID: String, dataRoot: URL) throws -> [String: String] {
+        try openings(peerID: peerID, dataRoot: dataRoot).read()
     }
 
     nonisolated static func remember(_ title: String?, replacing thread: String?, first: String?, peerID: String, dataRoot: URL) throws {
         guard let title, let first else { return }
-        let file = firstsFile(peerID: peerID, dataRoot: dataRoot)
-        try CredentialFileLock.withLock(file) {
-            var saved = try firsts(peerID: peerID, dataRoot: dataRoot)
-            let previous = saved
+        try openings(peerID: peerID, dataRoot: dataRoot).edit { saved in
             if let thread, thread != title { saved[thread] = nil }
             saved[title] = first
-            guard saved != previous else { return }
-            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(saved), to: file)
         }
     }
 }

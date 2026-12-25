@@ -3,7 +3,7 @@ import Foundation
 import ImageIO
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `TurnFace+View.swift` | Session-keyed turn slot reads and rendering of encoded preview images |
+// Blueprint: | `TurnFace+View.swift` | Session-keyed turn slot reads, the chosen conversation's turn shown for as long as it is chosen (`showTurn`), and rendering of encoded preview images |
 
 extension AppModel {
     func turnFace(for sessionID: String) -> TurnFace? {
@@ -16,6 +16,28 @@ extension AppModel {
 
     var turnSessionsFace: TurnSessionsFace? {
         face.slot(.turns).value(as: TurnSessionsFace.self)
+    }
+
+    func showTurn(of session: String) -> Task<Void, Never> {
+        Task { [weak self, client] in
+            do { try await FaceObservationSubscription().observe(.key(.turn(session: session)), client: client) }
+            catch { if !Task.isCancelled { self?.setFailureStatus(error, action: "follow my turn in a conversation") } }
+        }
+    }
+
+    func showChosenTurn() {
+        let choices = Observations { [weak self] in self?.activeChatSessionId }
+        Task { [weak self] in
+            var shown: (session: String, task: Task<Void, Never>)?
+            for await session in choices {
+                if session == shown?.session { continue }
+                let left = shown?.task
+                shown = nil
+                if let session, !session.isEmpty, let self { shown = (session, showTurn(of: session)) }
+                left?.cancel()
+                if session == nil { return }
+            }
+        }
     }
 }
 

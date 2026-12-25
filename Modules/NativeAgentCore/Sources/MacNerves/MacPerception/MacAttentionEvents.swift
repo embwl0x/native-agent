@@ -112,7 +112,7 @@ public struct SystemMacAttentionEventSource: MacAttentionEventSource {
                 }
                 if PersonOnlyWindows.contains(number: event.windowNumber)
                     || (event.type == .mouseMoved
-                        && event.cgEvent.map { PersonOnlyWindows.contains(point: $0.location) } == true) {
+                        && PersonOnlyWindows.contains(point: input.location)) {
                     PersonOnlyWindows.notePersonInput()
                     return nil
                 }
@@ -129,8 +129,8 @@ public struct SystemMacAttentionEventSource: MacAttentionEventSource {
                 let date = Date()
                 var pointerX: Double?
                 var pointerY: Double?
-                if kind != .keyboardActivity, let cgEvent = event.cgEvent {
-                    let point = cgEvent.location
+                if kind != .keyboardActivity {
+                    let point = input.location
                     pointerX = Double(point.x)
                     pointerY = Double(point.y)
                 }

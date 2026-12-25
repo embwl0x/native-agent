@@ -13,6 +13,7 @@ public enum ContextEligibilityReason: String, Codable, Sendable {
     case surfaceDenied = "surface_denied"
     case privacyDenied = "privacy_denied"
     case neverInject = "never_inject"
+    case comesWithAct = "comes_with_act"
     case outsideContextScope = "outside_context_scope"
     case expired
     case notYetValid = "not_yet_valid"

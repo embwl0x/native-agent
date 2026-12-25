@@ -5,7 +5,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import os
-// Blueprint: | `AgentHostDirectory.swift` | `AgentHostDirectory`, `bridgeDiscoveryDirectory`, `peerDescriptorDirectory`, `installation.evidence`, `executables`, `discoveryWords`, `searchPaths`, `messagingPermissionsPath`, `messagingPermissionSyntax` |
+// Blueprint: | `AgentHostDirectory.swift` | `AgentHostDirectory`, `bridgeDiscoveryDirectory`, `peerDescriptorDirectory`, `installation.evidence`, `executables`, `discoveryWords`, `searchPaths`, `messagingPermissionsPath`, `messagingPermissionSyntax`, `worklog` |
 
 public struct AgentHostRow: Sendable, Equatable, Codable {
     public enum Format: String, Sendable, Equatable, Codable, CaseIterable {
@@ -56,6 +56,7 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
     public var executables: [String]? = nil
     public var discoveryWords: [String]? = nil
     public var messagingPermissionsPath: String? = nil
+    public var worklog: String? = nil
     public var messagingPermissionSyntax: MessagingPermissionSyntax? = nil
     public enum MessagingPermissionSyntax: String, Sendable, Equatable, Codable, CaseIterable {
         case mcpCall, doubleUnderscore, toolDefaults
@@ -113,17 +114,18 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
 
     static func refreshInstallations(only host: String? = nil) -> Bool {
         installations.withLock { cache in
+            var looked: [URL: InstallationInput] = [:]
             let changed = cache.keys.filter { id in
                 if let host, host != id { return false }
                 let (row, binding, inputs) = cache[id]!
-                return row.installationInputs(binding) != inputs
+                return row.installationInputs(binding, looked: &looked) != inputs
             }
             for id in changed { cache.removeValue(forKey: id) }
             return !changed.isEmpty
         }
     }
 
-    private func installationInputs(_ binding: Installation) -> [InstallationInput] {
+    private func installationInputs(_ binding: Installation, looked: inout [URL: InstallationInput]) -> [InstallationInput] {
         var paths = Set(binding.locations + bundleIDs.compactMap(Self.applicationURL))
         for app in paths where app.pathExtension == "app" {
             let info = app.appendingPathComponent("Contents/Info.plist")
@@ -133,19 +135,23 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
             }
         }
         return paths.sorted { $0.path < $1.path }.map { url in
+            if let look = looked[url] { return look }
             var info = stat()
             _ = stat(url.path, &info)
             let directory = info.st_mode & S_IFMT == S_IFDIR
-            return InstallationInput(path: url.path, resolved: url.resolvingSymlinksInPath().path,
+            let look = InstallationInput(path: url.path, resolved: url.resolvingSymlinksInPath().path,
                 device: info.st_dev, inode: info.st_ino, mode: info.st_mode,
                 size: directory ? 0 : info.st_size, modified: directory ? timespec() : info.st_mtimespec,
                 changed: directory ? timespec() : info.st_ctimespec)
+            looked[url] = look
+            return look
         }
     }
 
     public var installation: Installation {
         Self.installations.withLock { cache in
             if let (row, binding, _) = cache[id], row == self { return binding }
+            let programNames = self.programNames
             let markers = installMarkers.map(AgentHostDirectory.expand)
             let apps = bundleIDs.compactMap(Self.applicationURL)
                 + markers.filter { $0.hasSuffix(".app") && Self.isInstalledProgram($0) }.map { URL(fileURLWithPath: $0) }
@@ -190,7 +196,10 @@ public struct AgentHostRow: Sendable, Equatable, Codable {
             let binding = Installation(applicationURL: apps.first, executables: programs, environment: environment,
                 transports: failure == nil && (route != .mcpSettingsOnly || settingsSupported) ? [route] : [],
                 evidence: evidence, locations: locations, failure: failure)
-            if case .success = AgentHostCommandLines.loginEnvironment { cache[id] = (self, binding, installationInputs(binding)) }
+            if case .success = AgentHostCommandLines.loginEnvironment {
+                var looked: [URL: InstallationInput] = [:]
+                cache[id] = (self, binding, installationInputs(binding, looked: &looked))
+            }
             return binding
         }
     }
@@ -333,7 +342,7 @@ public enum AgentHostDirectory {
         return row
     }
 
-    public static var rows: [AgentHostRow] { AgentRecipeStore.rows.filter { $0.route != .a2a } }
+    public static var rows: [AgentHostRow] { AgentRecipeStore.snapshot().hosts }
 
     public static let probeToken = "bridge-handshake"
 

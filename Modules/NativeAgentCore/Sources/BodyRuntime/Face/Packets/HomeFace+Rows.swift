@@ -13,7 +13,7 @@ extension HomeFace {
 
     static func levers(_ world: AgentWorld, now: Date, dataRoot: URL) -> [PartFace.Section] {
         let night = trials(world, now: now)
-        return approvals(world, dataRoot: dataRoot) + refusedRuns(world)
+        return approvals(world) + refusedRuns(world)
             + (night.isEmpty ? [] : [.init(id: TrialLevers.sectionID, title: TrialLevers.sectionTitle, style: .list, rows: night)])
     }
 
@@ -47,22 +47,23 @@ extension HomeFace {
         return rows
     }
 
-    static func approvals(_ world: AgentWorld, dataRoot: URL) -> [PartFace.Section] {
-        var rows = world.approvals.map { approval in
-            let matter = approval.matter(dataRoot: dataRoot)
-            return PartFace.Row(id: "approval:" + approval.id,
-                title: AgentScreen.clip(matter.title, 120),
-                value: "Asking first", at: approval.lastRequestedAt ?? approval.createdAt, tone: .attention, open: "approval:" + approval.id)
-        }
-        if let failure = world.failures["approvals"] {
-            rows.append(.init(id: "approvals:failed", title: "Approvals unavailable", detail: failure, tone: .failed))
-        } else if world.unread.contains("approvals") {
-            rows.append(.init(id: "approvals:unread", title: "Approvals not read yet", tone: .attention))
+    static func approvals(_ world: AgentWorld) -> [PartFace.Section] {
+        let rows = world.waiting.matters.filter { $0.kind == .approval }.map { approval in
+            PartFace.Row(id: approval.id, title: AgentScreen.clip(approval.title, 120), value: "Asking first", at: approval.since,
+                         tone: .attention, open: approval.open)
         }
         return rows.isEmpty ? [] : [.init(id: "approvals", title: "Asking first", style: .list, rows: rows)]
     }
 
-    static func thoughts(_ world: AgentWorld, keys: inout RowKeys) -> [JSONValue] {
+    static func hand(_ world: AgentWorld, dataRoot: URL, now: Date, keys: inout RowKeys) -> JSONValue {
+        guard let desk = world.desk, let piece = WorkInHand.read(desk, plan: world.deskPlan, dataRoot: dataRoot, at: now),
+              let item = desk.items.first(where: { $0.handle == piece.handle }) else { return .null }
+        keys.add("hand", open: "chat:" + piece.session)
+        return fact(["key": .string("hand"), "line": .string(AgentScreen.clip(piece.line, 120)), "words": .string(AgentScreen.clip(piece.words, 140)),
+            "going": .bool(piece.standing == .going), "at": .string(item.updatedAt)])
+    }
+
+    static func thoughts(_ world: AgentWorld, stoodOn: [JSONValue], keys: inout RowKeys) -> [JSONValue] {
         world.thoughts.map { line -> JSONValue in
             let thought = line.thought
             let read = line.consequences.map { consequenceWords($0, desk: world.desk) }
@@ -71,7 +72,7 @@ extension HomeFace {
             return fact([
                 "did": .array(did.map { fact(["words": text($0.words), "thing": text($0.thing)]) }),
                 "id": .string(thought.id), "at": recorded(thought.at), "outcome": text(thought.outcome?.thought?.rawValue),
-                "mattered": .bool(Thought.movedCare(thought.claims)),
+                "mattered": .bool(line.exchange.map { stoodOn.contains(.string($0)) } == true),
                 "node": text(thought.thought?.node), "kind": text(thought.thought?.kind),
                 "through": .array((thought.thought?.through ?? []).map(JSONValue.string)),
                 "count": .int(Int64(thought.thought?.happenings.count ?? 0)),
@@ -80,7 +81,7 @@ extension HomeFace {
         }
     }
 
-    private static func consequenceWords(_ consequence: AgentWorld.Consequence, desk: DeskState?)
+    static func consequenceWords(_ consequence: AgentWorld.Consequence, desk: DeskState?)
         -> (words: String?, thing: String?, open: String?) {
         guard let handle = consequence.handle, let item = desk?.items.first(where: { $0.handle == handle }) else {
             return (ToolActivityPresentation.knownTitle(consequence.action), nil, nil)
@@ -104,37 +105,32 @@ extension HomeFace {
     }
 
     static func waits(_ world: AgentWorld, keys: inout RowKeys) -> [JSONValue] {
-        var rows: [JSONValue] = []
-        for item in (world.desk?.items ?? []).filter(OwnerAttentionPolicy.waitsOnOwner).sorted(by: { $0.updatedAt > $1.updatedAt }) {
-            keys.add("desk." + item.alias, open: "page:desk/" + item.handle)
-            rows.append(fact(["key": .string("desk." + item.alias), "kind": .string("desk"), "title": .string(AgentScreen.clip(item.title, 100)),
-                "at": .string(item.updatedAt)]))
-        }
-        for item in world.asksToOpen {
-            keys.add("ask:" + item.id, open: "card:" + item.id)
-            rows.append(fact(["key": .string("ask:" + item.id), "kind": .string("ask"), "title": .string(AgentScreen.clip(item.title, 100)),
-                "detail": .string(AgentScreen.clip(item.summary, 140)), "at": .string(item.created_at)]))
-        }
-        return rows
-    }
-
-    static func repairs(_ open: [Experience], person: Bool, keys: inout RowKeys, cache: inout [String: RepairRow]) -> [JSONValue] {
-        open.filter { ($0.owes["repair"]?.to == "person") == person }.map { act -> JSONValue in
-            keys.add(act.id, open: "page:home/desk")
-            if let kept = cache[act.id], kept.source == act { return kept.facts }
-            let debt = RepairDebt(act).readout(act)
-            let call = debt.nextCall.map { AgentScreen.failureReason($0.recorded ?? $0.words) }
-            let words = [debt.words, debt.tap].compactMap { $0 }.map(AgentScreen.failureReason).joined(separator: " · ")
-            let detail = AgentScreen.clip(words, 240) + (call.map { " · " + $0 } ?? "")
-            let row = fact(["key": .string(act.id), "kind": .string("repair"),
-                "title": .string(AgentScreen.failureReason(debt.title)),
-                "detail": .string(detail), "state": text(debt.state), "at": .string(act.updatedAt ?? act.at)])
-            cache[act.id] = RepairRow(source: act, facts: row)
-            return row
+        world.waiting.matters.filter { $0.kind != .approval }.map { matter in
+            keys.add(matter.id, open: matter.open)
+            return fact(["key": .string(matter.id), "kind": .string(matter.kind == .desk ? "desk" : "ask"),
+                "title": .string(AgentScreen.clip(matter.title, 100)), "detail": .string(AgentScreen.clip(matter.line, 140)),
+                "at": text(matter.since.trimmedNonEmpty)])
         }
     }
 
-    static func queue(_ world: AgentWorld, now: Date, free: (deadline: Date, idle: Bool), keys: inout RowKeys) -> [JSONValue] {
+    static func readingSources(_ world: AgentWorld) -> [String: [String]] {
+        var sources = Dictionary(world.waiting.matters.filter { !$0.sources.isEmpty }.map { ($0.id, $0.sources) }, uniquingKeysWith: { first, _ in first })
+        for (index, news) in world.senseSources { sources["sense:" + String(index)] = news }
+        return sources
+    }
+
+    static func faults(_ world: AgentWorld, forUser: Bool, keys: inout RowKeys) -> [JSONValue] {
+        world.faults.faults.filter { $0.isForUser == forUser }.map { fault in
+            let key = "fault:" + fault.id
+            keys.add(key, open: fault.page ?? "page:diagnostics")
+            let words = [fault.words, fault.tap].compactMap { $0 }.map(AgentScreen.failureReason).joined(separator: " · ")
+            return fact(["key": .string(key), "kind": .string("fault"), "title": .string(AgentScreen.failureReason(fault.title)),
+                "detail": .string(AgentScreen.clip(words, 240) + (fault.callWords.map { " · " + AgentScreen.clip(AgentScreen.failureReason($0), 240) } ?? "")),
+                "at": fault.since.map { .string(clock($0)) }])
+        }
+    }
+
+    static func queue(_ world: AgentWorld, dataRoot: URL, now: Date, keys: inout RowKeys) -> [JSONValue] {
         var rows: [JSONValue] = []
         if let desk = world.desk {
             let plan = world.deskPlan ?? DeskSequencing.compute(desk, now: now)
@@ -143,19 +139,24 @@ extension HomeFace {
                 ? MyQueueReady.owedMoments(world.owedToMe) : nil
             var states: [String: String] = [:], unreadOwed: Set<String> = []
             let checked = evidence != nil && !world.pending.contains("queue evidence")
-            if checked, var context = evidence?.context {
+            if checked, let evidence {
+                var context = evidence.context
                 context.now = now
-                let due = MyQueueReady.due(items: desk.items, context: context, freeState: free, owed: owed)
-                for moment in due.moments { states[moment.item.handle] = moment.isRevisit ? "held" : "ready" }
+                let due = MyQueueReady.due(items: desk.items, context: context, owed: owed)
+                for moment in due.moments where !MyQueueReady.accepted(moment, in: evidence.times) {
+                    states[moment.item.handle] = moment.isRevisit ? "held" : "ready"
+                }
                 unreadOwed = due.unreadOwed
             }
-            for entry in MyQueue.entries(desk) {
+            let entries = MyQueue.entries(desk)
+            let rooms = WorkConversation.opened(entries.map(\.item.handle), dataRoot: dataRoot)
+            for entry in entries {
                 var state = "unread", blockers: [String] = [], when: String?, detail: String?
                 let blocked = plan.byHandle[entry.item.handle]?.effectiveBlockers ?? []
                 if entry.step.statusIsUnreadable {
                     state = "unavailable"
                     detail = "Saved step status unreadable."
-                } else if entry.step.status == .stopped {
+                } else if entry.step.status == .stopped || entry.item.isStopped {
                     state = "stopped"
                 } else if MyQueue.isOver(entry, at: now) {
                     state = "expired"
@@ -194,10 +195,10 @@ extension HomeFace {
                 let title = entry.item.plainTitle == entry.item.title || from?.isEmpty != false ? entry.item.plainTitle
                     : "A step from \(from?.joined(separator: ", ") ?? "")'s turn"
                 let step = PartFace.Value.string(entry.name)
-                let done: [String: PartFace.Value] = ["id": step, "reason": .string(queueDoneOutcome)]
+                let done: [String: PartFace.Value] = ["handle": step, "reason": .string(queueDoneOutcome)]
                 let drop: [String: PartFace.Value] = ["id": step, "reason": .string(queueDropOutcome)]
-                keys.add(entry.name, open: "page:desk/" + entry.item.handle,
-                    actions: [(PartFace.Call("queue.done", done), false), (PartFace.Call("queue.drop", drop), true)])
+                keys.add(entry.name, open: rooms[entry.item.handle].map { "chat:" + $0 } ?? "page:desk/" + entry.item.handle,
+                    actions: [(PartFace.Call("desk.close", done), false), (PartFace.Call("queue.drop", drop), true)])
                 rows.append(fact([
                     "key": .string(entry.name), "kind": .string("step"), "title": .string(AgentScreen.clip(title, 100)),
                     "from": from.map { JSONValue.array($0.map(JSONValue.string)) },
@@ -249,18 +250,17 @@ extension HomeFace {
     }
 
     private static func waitWords(_ entry: MyQueue.Entry, now: Date, checked: Bool) -> String? {
+        if let summary = entry.step.timeSummary { return summary }
         if let wait = entry.step.causalWait { return "Waits for " + wait.trigger.words }
         guard let condition = entry.item.nextMove.when else { return "Condition unavailable" }
         switch condition {
         case .userWrites(let door): return "Waits for your message" + (door.map { " on " + $0.rawValue } ?? "")
-        case .nextTurn: return "Next turn"
         case _ where !checked: return nil
         case .every:
             return IntentionClock.next(entry.step, after: now).map { "Next " + MyQueue.shown($0) } ?? "No next scheduled time"
         case .at(let date): return "Due " + MyQueue.shown(date)
         case .afterCard(let card): return "Waits after card " + card
-        case .ownTurn: return "Waits for my own turn"
-        case .quiet: return "Waits for quiet"
+        case .ownTurn: return "Under way"
         case .userHere: return "Waits until you're here"
         case .userAway: return "Waits until you step away"
         case .news(let words): return "Waits on news about " + words
@@ -272,7 +272,7 @@ extension HomeFace {
         var rows = world.contacts.map { contact -> (at: String?, fact: JSONValue) in
             let record = AgentScreen.latest(contact, records: world.records), chat = world.threads[contact.id]
             let health = world.health[world.healthID(for: contact, record: record)]
-            var state = "none", problem: String?, execution: [String: JSONValue?] = [:]
+            var state = "none", problem: String?
             var at = record.flatMap { $0.exchanges?.last.map { $0.settledAt ?? $0.sentAt } ?? $0.operationStartedAt }
             if world.unread.contains("people") {
                 state = world.failures["people"] == nil ? "unread" : "unavailable"
@@ -295,26 +295,16 @@ extension HomeFace {
                     state = "asks_input"
                 } else if record.phase == "attention" {
                     state = receipt["status"] == .string("outcome_unknown") ? "send_unconfirmed" : "needs_attention"
-                } else if record.retainedReply?.text ?? record.exchanges?.last?.reply != nil {
+                } else if record.retainedReply != nil || record.exchanges?.last?.replied == true {
                     state = "replied"
                     at = record.exchanges?.last?.settledAt ?? record.exchanges?.last?.sentAt ?? at
                 } else { state = "sent" }
-            }
-            let exchangeAt = record?.exchanges?.last?.settledAt ?? record?.operationStartedAt ?? record?.updatedAt ?? .distantPast
-            if !world.unread.contains("people"), record?.sendFailed != true, health?.problem == nil,
-               let job = world.jobs.first(where: { $0.agent == contact.id || contact.agents.contains($0.agent) }),
-               let jobAt = (job.completedAt ?? job.startedAt ?? job.createdAt).flatMap(NativeTimestampFormat.parseISO8601FractionalFirst),
-               jobAt > max(exchangeAt, chat?.at ?? .distantPast) {
-                state = "execution"
-                execution = ["run": .string(job.runStatus ?? job.status ?? job.state ?? "not recorded"), "delivery": text(job.deliveryOutcome),
-                    "failed": .bool(job.executionError != nil)]
-                at = jobAt
             }
             keys.add(contact.id, open: "page:home/agent/" + contact.id)
             let shown = at.map(clock)
             return (shown, fact(["key": .string(contact.id), "kind": .string("contact"), "name": .string(AgentScreen.clip(contact.name, 60)),
                 "about": text(contact.kind), "state": .string(state), "problem": text(problem),
-                "execution": execution.isEmpty ? nil : fact(execution), "at": text(shown)]))
+                "at": text(shown)]))
         }
         rows.sort { ($0.at ?? "") > ($1.at ?? "") }
         var found: [JSONValue] = []
@@ -332,8 +322,10 @@ extension HomeFace {
             (world.running.contains($0.id) ? 1 : 0, world.latest[$0.id]?.runAt ?? .distantPast)
                 > (world.running.contains($1.id) ? 1 : 0, world.latest[$1.id]?.runAt ?? .distantPast)
         }.map { bot -> JSONValue in
-            let entry = world.latest[bot.id], running = world.running.contains(bot.id)
-            var state = "never", failed = false
+            let standing = world.standings[bot.id], running = world.running.contains(bot.id)
+            let entry = standing?.told
+            let partly = entry?.completedWithIncompleteCoverage == true ? "Partly checked: " : ""
+            var state = standing?.newest == nil ? "never" : "Not run since its brief changed", failed = false
             if world.unread.contains("running helpers") { state = "unread" }
             else if running { state = "running" }
             else if let entry {
@@ -343,7 +335,7 @@ extension HomeFace {
             let key = "bot:" + bot.id.uuidString
             keys.add(key, open: "page:home/agent/" + key)
             return fact(["key": .string(key), "name": .string(AgentScreen.clip(bot.name, 60)),
-                "detail": .string(entry.map { AgentScreen.clip($0.headline, 120) } ?? bot.scheduleWords),
+                "detail": .string(entry.map { AgentScreen.clip(partly + $0.headline, 120) } ?? bot.scheduleWords),
                 "state": .string(state), "failed": .bool(failed), "paused": .bool(bot.paused),
                 "at": running ? nil : text(entry.map { clock($0.runAt) })])
         }
@@ -387,10 +379,10 @@ extension HomeFace {
             let detail: String?
             let at: Date?
             if place == "browser" {
-                detail = BrowserConnectionMirror.connected.map { $0 ? "Chrome connected" : "Chrome not connected" } ?? "Chrome connection unobserved"
+                detail = BrowserConnectionMirror.home
                 at = nil
             } else if place == "desk", let state = world.desk {
-                detail = "board: \(world.split.active.count) active · \(world.split.parked.count) parked · \(world.split.waiting.count) waiting · "
+                detail = "board: \(world.split.active.count) active · \(world.split.parked.count) parked · \(world.waiting.refs(.desk).count) waiting · "
                     + (world.deskBoardCountSummary ?? state.boardCountSummary)
                 at = world.readings["desk"]?.at
             } else {

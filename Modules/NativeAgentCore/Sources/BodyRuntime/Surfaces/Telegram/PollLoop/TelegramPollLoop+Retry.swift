@@ -44,8 +44,10 @@ extension TelegramPollLoop {
         let scoped = claims.filter { claim in
             guard claim.updateId != update.updateId, let source = claim.update.message,
                   Self.retryBelongs(claim, source: source, to: message, session: bound) else { return false }
-            return replied.map { id in source.messageId == id || claim.resolvedRetryMessage?.messageId == id
-                || claim.assistantDelivery?.confirmedMessageIds.contains(id) == true } ?? true
+            guard let replied else { return true }
+            let delivery = claim.assistantDelivery
+            return (source.all + (claim.resolvedRetryMessage?.all ?? [])).contains { $0.messageId == replied }
+                || delivery?.confirmedMessageIds.contains(replied) == true || delivery?.fileMessageIds?.contains(replied) == true
         }
         if args == ["resend"] {
             var waiting: [TelegramUpdateClaim] = []
@@ -122,8 +124,8 @@ extension TelegramPollLoop {
         case .kept, .finished: break
         }
         let sessionId = bound
-        let retryText = retryClaim.resolvedRetryText ?? target.resolvedRetryText
-            ?? retryMessage.text ?? Self.caption(from: retryMessage) ?? ""
+        let saying = await self.saying(retryMessage)
+        let retryText = saying.label
         do {
             _ = try await updateInbox.transition(updateId: update.updateId, from: [.processing], to: .processing,
                 resolvedRetryText: retryText, resolvedRetryMessage: retryMessage,
@@ -135,32 +137,32 @@ extension TelegramPollLoop {
         let id = UUID()
         let turn: Turn
         do {
-            turn = try TurnAdmission.registerStop(telegramTurn(message: message, session: sessionId, run: id.uuidString), sessionID: sessionId)
+            turn = try TurnAdmission.registerStop(telegramTurn(message: message, session: sessionId, run: id.uuidString,
+                reading: retryMessage), sessionID: sessionId)
         } catch {
             await recordError(context: "retry_registration", error: error.localizedDescription, update: update, message: message, text: text)
             return false
         }
         let cardAction = again ? "Repeating that message" : "Taking another run at that message"
         let retryOperation: @Sendable (UUID) async -> Void = { turnId in
+            let things = self.things()
+            await things.start(saying.things)
             await runTurn(turnId: turnId, turn: turn, update: update, message: message,
-                text: text, sessionId: sessionId) { card in
+                text: text, sessionId: sessionId) { card, _ in
                 await card.transition(.retrying(action: cardAction))
-                let prepared: (text: String, attachments: [TelegramMediaAttachment], receiptKind: String)
-                do {
-                    prepared = try await prepareIncomingMedia(text: retryText,
-                        caption: retryMessage.text ?? Self.caption(from: retryMessage),
-                        voice: Self.voiceAttachment(from: retryMessage), media: Self.chatAttachment(from: retryMessage),
-                        update: update, message: retryMessage, turn: turn)
-                } catch {
+                let prepared: PreparedSaying
+                do { prepared = try await prepare(saying, things: things, chatId: retryMessage.chatId, updateId: update.updateId, turn: turn) }
+                catch {
                     guard !Task.isCancelled, Self.isSpeechPermissionDenial(error) else { throw error }
                     await retainForSpeechPermission(error: error, card: card, update: update, message: message, text: retryText)
                     return nil
                 }
                 return (prepared.text, prepared.attachments, "retry_reply",
-                    TelegramChatAttemptContext(turn: turn, replyTo: retryMessage.replyTo,
+                    TelegramChatAttemptContext(turn: turn, inHand: prepared.saying.inHand,
                         fromUserId: retryMessage.fromUserId ?? message.fromUserId,
                         suppressUserAppend: true, threadId: message.destination.threadId))
             }
+            await settle { await things.cancel() }
         }
 
         let started = await turnCoordinator.startTrackedTurn(id: id, destination: message.destination, text: retryText,
@@ -243,7 +245,7 @@ extension TelegramPollLoop {
         claim.phase == .quarantined || claim.phase == .stopped && claim.quarantineReason == DataRootLife.stoppedReason
     }
 
-    private static func retryOrigin(_ claim: TelegramUpdateClaim) -> TelegramMessage? {
+    static func retryOrigin(_ claim: TelegramUpdateClaim) -> TelegramMessage? {
         claim.resolvedRetryText != nil ? claim.resolvedRetryMessage : claim.update.message
     }
 
@@ -252,8 +254,8 @@ extension TelegramPollLoop {
         formatter.dateFormat = "MMM d, HH:mm"
         return claims.prefix(8).map { claim in
             guard claim.updateId >= 0, let source = retryOrigin(claim) else { return "• an answer I started on my own" }
-            let media = chatAttachment(from: source)
-            let kind = voiceAttachment(from: source) != nil ? "voice" : media?.kind == "photo" ? "photo" : media != nil ? "file" : "text"
+            let kinds = source.all.flatMap { TelegramContent($0.fields, anyKind: true).things.map(\.kind) }
+            let kind = kinds.contains("voice") ? "voice" : kinds.contains("photo") ? "photo" : kinds.isEmpty ? "text" : "file"
             return "• " + formatter.string(from: Date(timeIntervalSince1970: TimeInterval(source.date))) + " · " + kind
         }.joined(separator: "\n")
     }

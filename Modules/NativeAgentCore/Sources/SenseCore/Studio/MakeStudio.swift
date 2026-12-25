@@ -1,35 +1,72 @@
 import Foundation
 import NativeAgentShared
-import AppKit
 import Observation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MakeStudio.swift` | Artifact revisions, edit and dismissal settlement, and studio projection |
+// Blueprint: | `MakeStudio.swift` | Artifact revisions, the takes among them under the same numbers, edit and dismissal settlement, and a shelf that separates unread items from an unread folder; an edit the user made by hand is written with its own id, and adding that id again returns the version it made |
 
 public struct MakeStudio: Sendable {
     public static let tableRef = BoardDocument.tableRef
     public struct Version: Codable, Sendable, Equatable {
-        public let n: Int
-        public let file: String
+        public internal(set) var n: Int
+        public internal(set) var file: String
         public let filename: String?
-        public let prompt: String?
-        public let model: String?
+        public internal(set) var prompt: String?
+        public internal(set) var model: String?
         public let created: String
         public var madeBy: String?
         public var jobID: String?
         public var peerID: String?
         public var personEditOf: Int?
+        public var personEdit: UUID?
+        public var making: Making?
+        public var hand: String?
+        public var origin: String?
+        var was: String?
+        public var changed: String?
+        public var kept: [Kept]?
+        package var evidence: [Evidence]?
+        var pictures: [String: String]?
+    }
+
+    public struct PersonEdit: Sendable, Equatable {
+        public let of: Int
+        public let id: UUID
+        public init(of: Int, id: UUID) { self.of = of; self.id = id }
     }
 
     public struct Meta: Codable, Sendable, Equatable {
-        public let ref: String
+        public internal(set) var ref: String
         public var versions: [Version]
+        public var reason: Reason?
+        var byHand: Int?
+        public internal(set) var takes: [Version]?
+        public internal(set) var chosen: Int?
+        public internal(set) var said: [Said]?
+
+        var lastByHand: Int? { byHand ?? versions.last { $0.personEditOf != nil }?.n }
     }
 
     public struct Refusal: Error, LocalizedError, Sendable {
         public let reason: String
         public let message: String
+        public var newest: Int?
         public var errorDescription: String? { message }
+
+        public init(reason: String, message: String, newest: Int? = nil) {
+            self.reason = reason; self.message = message; self.newest = newest
+        }
+
+        static let tableDoor = Refusal(reason: "table_actions_required",
+                                       message: "The table changes only through piece.put, piece.cross or piece.remove. Nothing was written.")
+    }
+
+    public typealias Chosen = [String: Set<Int>]
+
+    public enum Basis: Sendable, Equatable {
+        case anew
+        case unread
+        case version(Int)
     }
 
     public let dataRoot: URL
@@ -45,6 +82,18 @@ public struct MakeStudio: Sendable {
 
     public func url(_ ref: String, _ version: Version) -> URL { folder(ref).appendingPathComponent(version.file) }
 
+    package func piece(at file: URL) throws -> (ref: String, version: Version)? {
+        try version(at: file).map { (NativeAgentWorkspaceRoot.canonicalFileURL(file).deletingLastPathComponent().lastPathComponent.lowercased(), $0) }
+    }
+
+    package func exported(_ file: URL) -> (ref: String, version: Int)? {
+        guard let path = NativeAgentWorkspaceRoot.relativePath(NativeAgentWorkspaceRoot.canonicalFileURL(file).path,
+                                                               under: NativeAgentWorkspaceRoot.canonicalFileURL(root).path) else { return nil }
+        let parts = path.split(separator: "/")
+        guard parts.count >= 4, parts[1] == "out", parts[2].hasPrefix("v"), let version = Int(parts[2].dropFirst()) else { return nil }
+        return (String(parts[0]), version)
+    }
+
     package func version(at file: URL) throws -> Version? {
         let resolved = NativeAgentWorkspaceRoot.canonicalFileURL(file)
         let directory = resolved.deletingLastPathComponent()
@@ -52,7 +101,7 @@ public struct MakeStudio: Sendable {
         guard Self.isRef(ref), directory.deletingLastPathComponent().path.caseInsensitiveCompare(
             NativeAgentWorkspaceRoot.canonicalFileURL(root).path) == .orderedSame,
             try SenseSandboxProfile.containsResolved(directory, roots: [folder(ref)]) else { return nil }
-        return try readMeta(ref)?.versions.first { version in
+        return try readMeta(ref)?.all.first { version in
             guard version.file.caseInsensitiveCompare(resolved.lastPathComponent) == .orderedSame else { return false }
             return try SenseSandboxProfile.containsResolved(resolved, roots: [url(ref, version)])
         }
@@ -64,7 +113,14 @@ public struct MakeStudio: Sendable {
         guard size <= MakePreviewFace.wordsLimit else {
             throw Refusal(reason: "board_too_large", message: "The board exceeds the 2 MB limit.")
         }
-        return try BoardDocument(String(contentsOf: file, encoding: .utf8))
+        return try standing(BoardDocument(String(contentsOf: file, encoding: .utf8)), on: ref, version)
+    }
+
+    func standing(_ document: BoardDocument, on ref: String, _ version: Version) -> BoardDocument {
+        guard ref != Self.tableRef, BoardDocument.isBoard(type: Self.fileType(url(ref, version))) else { return document }
+        var ordinary = document
+        for index in ordinary.elements.indices { ordinary.elements[index].fields["item"] = nil }
+        return ordinary
     }
 
     public static func isRef(_ ref: String) -> Bool {
@@ -82,6 +138,11 @@ public struct MakeStudio: Sendable {
         return destination
     }
 
+    public func checkedFile(_ ref: String, _ version: Version) throws -> URL {
+        _ = try checkedDestination(ref, file: version.file)
+        return url(ref, version)
+    }
+
     public func readMeta(_ ref: String) throws -> Meta? {
         guard Self.isRef(ref) else { return nil }
         let data: Data
@@ -94,8 +155,20 @@ public struct MakeStudio: Sendable {
         guard meta.ref == ref else {
             throw Refusal(reason: "invalid_metadata", message: "Make metadata names a different ref. Metadata was preserved.")
         }
+        try validate(meta) { _ = try checkedDestination(ref, file: $0) }
+        return meta
+    }
+
+    func validate(_ meta: Meta, file: (String) throws -> Void) throws {
+        for made in [meta.versions, meta.takes ?? []] { try check(made, file: file) }
+        guard Set(meta.versions.map(\.n)).isDisjoint(with: (meta.takes ?? []).map(\.n)) else {
+            throw Refusal(reason: "invalid_metadata", message: "A Make number names both a version and a take. Metadata was preserved.")
+        }
+    }
+
+    private func check(_ versions: [Version], file: (String) throws -> Void) throws {
         var previous = 0
-        for version in meta.versions {
+        for version in versions {
             guard version.n > previous else {
                 throw Refusal(reason: "invalid_metadata", message: "Make versions must have positive, increasing numbers. Metadata was preserved.")
             }
@@ -110,21 +183,26 @@ public struct MakeStudio: Sendable {
                     throw Refusal(reason: "invalid_metadata", message: "Make's recorded filename must be a file of the version's type.")
                 }
             }
-            _ = try checkedDestination(ref, file: version.file)
+            for kept in version.kept ?? [] where kept.name.isEmpty || [".", ".."].contains(kept.name) || kept.name.contains("/") {
+                throw Refusal(reason: "invalid_metadata", message: "Make's kept sources must be plain file names. Metadata was preserved.")
+            }
+            try file(version.file)
         }
-        return meta
     }
 
-    private func shelfRefs() throws -> [String]? {
+    package func shelfRefs() throws -> [String]? {
         do { return try FileManager.default.contentsOfDirectory(atPath: root.path).filter(Self.isRef).sorted() }
         catch CocoaError.fileReadNoSuchFile { return nil }
     }
 
-    private func shelfMember(_ ref: String) throws -> (meta: Meta, latest: Version) {
-        guard let meta = try readMeta(ref), let latest = meta.versions.last else {
-            throw Refusal(reason: "metadata_missing", message: "No retained version metadata was found for \(ref).")
+    func shelfMember(_ ref: String) throws -> (meta: Meta, latest: Version) {
+        let found = try readMeta(ref)
+        guard let found, let latest = found.versions.last else {
+            throw found?.takes == nil
+                ? Refusal(reason: "metadata_missing", message: "No retained version metadata was found for \(ref).")
+                : Refusal(reason: Self.unshown, message: "Nothing of \(ref) has been shown yet.")
         }
-        return (meta, latest)
+        return (found, latest)
     }
 
     public func newestMeta() throws -> Meta? {
@@ -134,7 +212,8 @@ public struct MakeStudio: Sendable {
             do {
                 let member = try shelfMember(ref)
                 if newest.map({ $0.latest.created < member.latest.created }) ?? true { newest = member }
-            } catch let issue as Refusal where issue.reason == "metadata_missing" {
+            } catch let issue as Refusal where issue.reason == Self.unshown { continue }
+            catch let issue as Refusal where issue.reason == "metadata_missing" {
                 if incomplete == nil { incomplete = issue }
             }
         }
@@ -143,128 +222,84 @@ public struct MakeStudio: Sendable {
         return nil
     }
 
-    public func receipt(_ meta: Meta) -> JSONValue {
-        .object(["status": .string("ok"), "ref": .string(meta.ref),
-            "versions": .array(meta.versions.map { version in
-                var row: [String: JSONValue] = ["n": .int(Int64(version.n)), "path": .string(url(meta.ref, version).path),
-                    "created": .string(version.created)]
-                if let prompt = version.prompt { row["prompt"] = .string(prompt) }
-                if let model = version.model { row["model"] = .string(model) }
-                if let madeBy = version.madeBy { row["made_by"] = .string(madeBy) }
-                if let edited = version.personEditOf { row["person_edit_of"] = .int(Int64(edited)) }
-                return .object(row)
-            })])
-    }
-
-    public func shelfPage(offset: Int) throws -> JSONValue {
-        let refs = try shelfRefs()
-        var rows: [(ref: String, created: Date?, value: JSONValue)] = []
-        for ref in refs ?? [] where ref != Self.tableRef {
-            do {
-                let (meta, latest) = try shelfMember(ref)
-                guard let created = NativeTimestampFormat.parseISO8601(latest.created) else {
-                    throw Refusal(reason: "invalid_metadata", message: "The newest version's created timestamp is not an ISO-8601 date.")
-                }
-                var row: [String: JSONValue] = ["ref": .string(ref), "version": .int(Int64(latest.n)),
-                    "version_count": .int(Int64(meta.versions.count)), "created": .string(latest.created),
-                    "path": .string(url(ref, latest).path), "filename": .string(latest.filename ?? latest.file),
-                    "next_call": .object(["page": .string("make"), "item": .string(ref)])]
-                if let madeBy = latest.madeBy { row["made_by"] = .string(madeBy) }
-                if let edited = latest.personEditOf { row["person_edit_of"] = .int(Int64(edited)) }
-                rows.append((ref, created, .object(row)))
-            } catch {
-                rows.append((ref, nil, .object(["ref": .string(ref), "status": .string("unavailable"),
-                    "path": .string(folder(ref).appendingPathComponent("meta.json").path), "detail": .string(error.localizedDescription),
-                    "next_call": .object(["page": .string("make"), "item": .string(ref)])])))
-            }
-        }
-        rows.sort {
-            switch ($0.created, $1.created) {
-            case let (left?, right?) where left != right: return left > right
-            case (_?, nil): return true
-            case (nil, _?): return false
-            default: return $0.ref < $1.ref
-            }
-        }
-        let start = min(max(0, offset), rows.count), end = start + min(25, rows.count - start)
-        let items = rows[start..<end].map { entry -> JSONValue in
-            guard entry.created != nil, case .object(var row) = entry.value,
-                  let path = row["path"]?.stringValue, Self.webTypes.contains((path as NSString).pathExtension.lowercased()) else { return entry.value }
-            let file = URL(fileURLWithPath: path)
-            do {
-                let html = try String(contentsOf: file, encoding: .utf8)
-                if let title = Self.title(in: html) { row["title"] = .string(title) }
-            } catch {
-                row["status"] = .string("unknown")
-                row["detail"] = .string("Title could not be read. " + error.localizedDescription)
-            }
-            return .object(row)
-        }
-        return .object(["status": .string("ok"), "page": .string("make"), "items": .array(items),
-            "read_state": .string(refs == nil ? "not_created" : "read"),
-            "total": .int(Int64(rows.count)), "count": .int(Int64(end - start)), "offset": .int(Int64(start)),
-            "unavailable_count": .int(Int64(rows.filter { $0.created == nil }.count)),
-            "has_more": .bool(end < rows.count), "next_offset": end < rows.count ? .int(Int64(end)) : .null,
-            "next_call": end < rows.count ? .object(["page": .string("make"), "args": .object(["offset": .int(Int64(end))])]) : .null])
-    }
-
-    private static func title(in html: String) -> String? {
-        guard let open = html.range(of: "<title>", options: .caseInsensitive),
-              let close = html.range(of: "</title>", options: .caseInsensitive, range: open.upperBound..<html.endIndex) else { return nil }
-        let title = html[open.upperBound..<close.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
-        return title.isEmpty ? nil : title
-    }
-
     @discardableResult
     public func add(_ file: URL, ref: String? = nil, prompt: String? = nil, model: String? = nil,
                     madeBy: String? = nil, jobID: String? = nil, peerID: String? = nil,
-                    personEditOf: Int? = nil) throws -> (ref: String, version: Version) {
+                    personEdit: PersonEdit? = nil, making: Making? = nil, coming: Coming = .init(), reason: Reason? = nil,
+                    basis: Basis = .anew, keeping: Chosen) throws -> (ref: String, version: Version, appended: Bool) {
         let ref = ref?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard ref != Self.tableRef else { throw Refusal.tableDoor }
+        if personEdit == nil { try Self.checkBytes(of: file) }
         return try CredentialFileLock.withLock(root) {
             var meta: Meta
             if ref.isEmpty {
-                repeat { meta = Meta(ref: String(UUID().uuidString.lowercased().prefix(8)), versions: []) } while try self.readMeta(meta.ref) != nil
+                meta = try unused()
             } else {
                 guard let found = try self.readMeta(ref) else {
                     throw Refusal(reason: "unknown_ref", message: "No Make ref is called \(ref). Leave ref out to start a new one.")
                 }
                 meta = found
             }
-            if let personEditOf, ref.isEmpty || meta.versions.last?.n != personEditOf {
+            if let personEdit, let made = meta.versions.first(where: { $0.personEdit == personEdit.id }) { return (meta.ref, made, false) }
+            if let newest = meta.versions.last {
+                let stands = Self.kindWord(type: Self.fileType(url(meta.ref, newest))), given = Self.kindWord(type: Self.fileType(file))
+                guard stands == given else {
+                    throw Refusal(reason: "another_kind", message: """
+                        \(meta.ref) is a \(stands.lowercased()) and stays one; \(file.lastPathComponent) is a \(given.lowercased()), so it is a new piece. \
+                        Leave ref out to start it. Nothing was written.
+                        """)
+                }
+            }
+            if let personEdit, ref.isEmpty || meta.versions.last?.n != personEdit.of {
                 throw Refusal(reason: "version_superseded", message: """
-                    Version \(personEditOf), the one you changed, is not the newest of \(meta.ref) any more, so I saved nothing. \
+                    Version \(personEdit.of), the one you changed, is not the newest of \(meta.ref) any more, so I saved nothing. \
                     The newest is the one to change.
                     """)
             }
-            return try append(file, meta: &meta, prompt: prompt, model: model, madeBy: madeBy, jobID: jobID, peerID: peerID,
-                              personEditOf: personEditOf)
+            if personEdit == nil { try requireSeen(meta, basis: basis, kept: "Nothing was written.") }
+            let coming = binding(file, coming, in: meta, editing: personEdit != nil)
+            if let shown = try stand(file, in: &meta, prompt: prompt, model: model, making: making, coming: coming, reason: reason) {
+                return (meta.ref, shown, true)
+            }
+            if let newest = meta.versions.last, coming.origin != nil,
+               holds(meta.ref, newest, file),
+               let stands = try lay(coming, on: newest.n, of: &meta) { return (meta.ref, stands, false) }
+            if let reason { meta.reason = reason.laid(over: meta.reason) }
+            let made = try append(file, meta: &meta, prompt: prompt, model: model, madeBy: madeBy, jobID: jobID, peerID: peerID,
+                                  personEdit: personEdit, making: making, coming: coming, keeping: keeping)
+            for source in making?.sources ?? [] {
+                if let ref = source.ref, let version = source.version { landed(ref, version: version, .madeFrom) }
+            }
+            return (made.ref, made.version, true)
         }
     }
 
-    public func remove(_ ref: String) throws -> Int {
+    package func remove(_ ref: String, basis: Basis = .anew) throws -> (StudioPiece, VerifiedPath.Trashed) {
         try CredentialFileLock.withLock(root) {
             guard ref != Self.tableRef else {
-                throw Refusal(reason: "table_actions_required", message: "The table is not a piece: change it with table.remove. Nothing was removed.")
+                throw Refusal(reason: "table_actions_required", message: "The table always stands: take things off it with piece.remove. Nothing was removed.")
             }
             guard let meta = try readMeta(ref) else {
                 throw Refusal(reason: "unknown_ref", message: "No Make ref is called \(ref). Nothing was removed.")
             }
-            try FileManager.default.trashItem(at: folder(ref), resultingItemURL: nil)
-            return meta.versions.count
+            try requireSeen(meta, basis: basis, kept: "Nothing was removed.")
+            var piece = StudioPiece(ref: ref, path: folder(ref).path)
+            piece.name = name(meta)
+            piece.versionCount = meta.versions.count
+            return (piece, try VerifiedPath.trash(folder(ref)))
         }
     }
 
-    public func change(_ ref: String, by: String, _ apply: (inout BoardDocument) throws -> Bool) throws -> Version? {
+    public func change(_ ref: String, by: String, keeping: Chosen, _ apply: (inout BoardDocument) throws -> Bool) throws -> (version: Version, document: BoardDocument)? {
         try CredentialFileLock.withLock(root) {
             var meta = try readMeta(ref) ?? Meta(ref: ref, versions: [])
             guard Self.isRef(ref), ref == Self.tableRef || !meta.versions.isEmpty else {
                 throw Refusal(reason: "unknown_ref", message: "No board is called \(ref).")
             }
-            var document = BoardDocument()
-            if let newest = meta.versions.last {
-                document = try board(ref, newest)
-            }
-            let before = document
+            let newest = meta.versions.last
+            var contents = try newest.map { try self.contents(meta, $0) } ?? Contents(BoardDocument().text, form: .elements) { _ in [] }
+            let before = contents.document
+            var document = before
             guard try apply(&document) else { return nil }
             let earlier = Dictionary(uniqueKeysWithValues: before.elements.map { ($0.id, $0) })
             for index in document.elements.indices {
@@ -277,50 +312,72 @@ public struct MakeStudio: Sendable {
                     if was != now { document.elements[index].fields["changedBy"] = .string(by) }
                 } else { document.elements[index].fields["by"] = .string(by) }
             }
-            guard document.text.utf8.count <= MakePreviewFace.wordsLimit else {
-                throw Refusal(reason: "board_too_large", message: "The board exceeds the 2 MB limit. Nothing changed.")
+            contents.document = document
+            let written = contents.written()
+            let limit = written.stamps == nil ? MakePreviewFace.wordsLimit : SheetTable.readLimit
+            guard written.text.utf8.count <= limit else {
+                throw Refusal(reason: "board_too_large", message: "That would take it past the \(limit / 1_000_000) MB limit. Nothing changed.")
             }
-            let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathExtension(BoardDocument.type)
-            defer { try? FileManager.default.removeItem(at: file) }
-            try Data(document.text.utf8).write(to: file)
-            return try append(file, meta: &meta).version
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("make-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            defer { try? FileManager.default.removeItem(at: folder) }
+            let file = folder.appendingPathComponent(newest.map { $0.filename ?? $0.file } ?? ref + "." + BoardDocument.type)
+            try Data(written.text.utf8).write(to: file)
+            let edited = by == "owner" && ref != Self.tableRef ? newest?.n : nil
+            let coming = binding(file, Coming(), in: meta, editing: true)
+            return (try append(file, meta: &meta, coming: coming, hand: by, editOf: edited, written: written, keeping: keeping).version, document)
         }
     }
 
-    private func append(_ file: URL, meta: inout Meta, prompt: String? = nil, model: String? = nil,
-                        madeBy: String? = nil, jobID: String? = nil, peerID: String? = nil,
-                        personEditOf: Int? = nil) throws -> (ref: String, version: Version) {
-        let (n, exhausted) = (meta.versions.last?.n ?? 0).addingReportingOverflow(1)
-        guard !exhausted else {
-            throw Refusal(reason: "version_exhausted", message: "Make has no version numbers left for this ref. Nothing was written.")
-        }
+    func write(_ meta: Meta, to file: URL? = nil) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try DurableFiles.writeDataAtomicDurable(encoder.encode(meta), to: file ?? checkedDestination(meta.ref, file: "meta.json"))
+    }
+
+    func append(_ file: URL, meta: inout Meta, prompt: String? = nil, model: String? = nil,
+                madeBy: String? = nil, jobID: String? = nil, peerID: String? = nil,
+                personEdit: PersonEdit? = nil, making: Making? = nil, coming: Coming = .init(), hand: String? = nil, editOf: Int? = nil,
+                written: Written? = nil, shown: Bool = true, keeping: Chosen) throws -> (ref: String, version: Version) {
+        let before = meta.versions.last
+        let n = try meta.nextNumber()
         let ext = file.pathExtension.lowercased()
-        let version = Version(n: n, file: ext.isEmpty ? "v\(n)" : "v\(n).\(ext)", filename: file.lastPathComponent,
+        var version = Version(n: n, file: ext.isEmpty ? "v\(n)" : "v\(n).\(ext)", filename: file.lastPathComponent,
                               prompt: prompt, model: model,
                               created: NativeTimestampFormat.sixDigitUTCOffset(Date()), madeBy: madeBy, jobID: jobID, peerID: peerID,
-                              personEditOf: personEditOf)
+                              personEditOf: personEdit?.of ?? editOf, personEdit: personEdit?.id, making: making, hand: hand,
+                              origin: origin(coming), changed: coming.changed, evidence: coming.evidence, pictures: coming.pictures)
         let dir = folder(meta.ref)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let copy = try checkedDestination(meta.ref, file: version.file).deletingLastPathComponent().appendingPathComponent(version.file)
-        if FileManager.default.fileExists(atPath: copy.path) { try FileManager.default.removeItem(at: copy) }
-        try FileManager.default.copyItem(at: file, to: copy)
-        meta.versions.append(version)
-        let dropped = meta.ref == Self.tableRef ? Array(meta.versions.dropLast(200)) : []
-        if !dropped.isEmpty { meta.versions.removeFirst(dropped.count) }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let leavings = [copy, stampsFile(meta.ref, version), sourcesFolder(meta.ref, n)]
+        for left in leavings where FileManager.default.fileExists(atPath: left.path) { try FileManager.default.removeItem(at: left) }
+        var dropped: [Version] = []
         do {
-            try DurableFiles.writeDataAtomicDurable(encoder.encode(meta), to: checkedDestination(meta.ref, file: "meta.json"))
+            try FileManager.default.copyItem(at: file, to: copy)
+            version.kept = try keep(coming.sources, beside: n, of: meta.ref)
+            if let written, let stamps = written.stamps { try keep(written, stamps, of: version, in: meta) }
+            else if shown { try followParts(meta, from: before, to: version) }
+            if shown { meta.versions.append(version) } else { meta.takes = (meta.takes ?? []) + [version] }
+            if version.personEditOf != nil { meta.byHand = n }
+            if shown, meta.ref == Self.tableRef || ext == BoardDocument.viewType {
+                dropped = Array(meta.versions.filter { ($0.file as NSString).pathExtension == ext }.dropLast(200)).filter { keeping[meta.ref]?.contains($0.n) != true && $0.n != meta.chosen }
+                meta.versions.removeAll { dropped.contains($0) }
+            }
+            try write(meta)
         } catch let writeError {
             do {
-                if try readMeta(meta.ref)?.versions.contains(version) != true {
-                    try FileManager.default.removeItem(at: copy)
+                if try readMeta(meta.ref)?.made(n) != version {
+                    for left in leavings where FileManager.default.fileExists(atPath: left.path) { try FileManager.default.removeItem(at: left) }
                 }
             } catch { nativeLog("Make append cleanup: %@", error.localizedDescription) }
             throw writeError
         }
         for old in dropped {
-            do { try FileManager.default.removeItem(at: checkedDestination(meta.ref, file: old.file)) }
+            do {
+                try FileManager.default.removeItem(at: checkedDestination(meta.ref, file: old.file))
+                if old.kept != nil { try FileManager.default.removeItem(at: sourcesFolder(meta.ref, old.n)) }
+            }
             catch { nativeLog("Make prune cleanup: %@", error.localizedDescription) }
         }
         return (meta.ref, version)
@@ -329,85 +386,6 @@ public struct MakeStudio: Sendable {
 }
 
 extension MakeStudio {
-    public struct Preview: Sendable {
-        public let file: URL
-        public let revision: Int
-        public let titleKey: FaceKey?
-        public let image: NSImage?
-        public let imageFailure: String?
-    }
-
-    public static let webTypes: Set = ["html", "htm", "xhtml", "svg"]
-    public static let imageTypes: Set = ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff"]
-    public static let textTypes: Set = ["txt", "text", "md", "markdown", "csv", "tsv"]
-
-    public static func exportDestination(projectPath: String?, name: String) -> (project: URL?, target: URL?) {
-        let project = projectPath.flatMap { path -> URL? in
-            var isDirectory: ObjCBool = false
-            return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
-                ? URL(fileURLWithPath: path, isDirectory: true) : nil
-        }
-        var target = project?.appendingPathComponent(name)
-        if let planned = target, FileManager.default.fileExists(atPath: planned.path)
-            || FileManager.default.fileExists(atPath: planned.deletingPathExtension().appendingPathExtension("prompt.txt").path) {
-            target = nil
-        }
-        return (project, target)
-    }
-
-    public struct ExportResult: Sendable {
-        public enum Output: Sendable {
-            case saved(URL)
-            case unconfirmed(URL, String)
-            case notAttempted(URL)
-
-            var message: String {
-                switch self {
-                case .saved(let path): "Saved to \(path.path)."
-                case .unconfirmed(let path, let cause): "Save outcome unconfirmed at \(path.path): \(cause). Inspect this file before repeating the export."
-                case .notAttempted(let path): "Not attempted at \(path.path)."
-                }
-            }
-        }
-        public let work: Output
-        public let prompt: Output
-        public var message: String { "Work: \(work.message) Prompt: \(prompt.message)" }
-    }
-
-    public static func export(_ file: URL, to target: URL, prompt: String) throws -> ExportResult {
-        func identity(_ url: URL) throws -> (system: NSNumber, file: NSNumber)? {
-            let attributes: [FileAttributeKey: Any]
-            do { attributes = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path) }
-            catch CocoaError.fileReadNoSuchFile { return nil }
-            guard let system = attributes[.systemNumber] as? NSNumber,
-                  let file = attributes[.systemFileNumber] as? NSNumber else {
-                throw Refusal(reason: "export_identity_unavailable", message: "Could not establish file identity at \(url.path). Nothing was exported.")
-            }
-            return (system, file)
-        }
-        let sidecar = target.deletingPathExtension().appendingPathExtension("prompt.txt")
-        guard let source = try identity(file) else {
-            throw Refusal(reason: "export_source_unavailable", message: "The studio's source file is missing. Nothing was exported.")
-        }
-        for output in [target, sidecar] {
-            if let existing = try identity(output), existing.system == source.system, existing.file == source.file {
-                throw Refusal(reason: "export_is_source", message: "An export output is the studio's own file. Pick another place; nothing was exported.")
-            }
-        }
-        let writesPrompt = !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        if writesPrompt, try identity(sidecar) != nil {
-            throw Refusal(reason: "export_prompt_exists", message: "\(sidecar.lastPathComponent) is already there. Pick another name or place; nothing was exported.")
-        }
-        let bytes = try Data(contentsOf: file)
-        let promptBytes = Data(prompt.utf8)
-        do { try bytes.write(to: target, options: .atomic) }
-        catch { return ExportResult(work: .unconfirmed(target, error.localizedDescription), prompt: .notAttempted(sidecar)) }
-        guard writesPrompt else { return ExportResult(work: .saved(target), prompt: .notAttempted(sidecar)) }
-        do { try promptBytes.write(to: sidecar, options: .atomic) }
-        catch { return ExportResult(work: .saved(target), prompt: .unconfirmed(sidecar, error.localizedDescription)) }
-        return ExportResult(work: .saved(target), prompt: .saved(sidecar))
-    }
-
     @MainActor
     @Observable
     public final class Shelf {
@@ -425,82 +403,16 @@ extension MakeStudio {
         private var lifecycle = UUID()
         private var stopped = false
         @ObservationIgnored private lazy var latest = LatestRead()
-        @ObservationIgnored private nonisolated let project: PartFaces.Call
-        private nonisolated let feed: FaceFeedSource
-        @ObservationIgnored private var titleProjections: [String: (faces: PartFaces, task: Task<Void, Never>)] = [:]
-        @ObservationIgnored private var titleOrder: [String] = []
-        @ObservationIgnored private var previewReads: [UUID: Task<Preview, Never>] = [:]
+        private var measures: [String: Measure] = [:]
 
-        public nonisolated init(dataRoot: URL, feed: FaceFeedSource, project: @escaping PartFaces.Call) {
-            studio = MakeStudio(dataRoot: dataRoot)
-            self.feed = feed
-            self.project = project
+        public nonisolated init(dataRoot: URL) { studio = MakeStudio(dataRoot: dataRoot) }
+
+        public func measure(_ ref: String, _ version: Version) -> Measure {
+            measures[ref + "/" + version.file] ?? Measure(type: (version.file as NSString).pathExtension.lowercased())
         }
 
-        public nonisolated func file(_ ref: String, _ version: Version) -> URL { studio.url(ref, version) }
-        public nonisolated func folder(_ ref: String) -> URL { studio.folder(ref) }
-
-        public func preview(_ ref: String, _ version: Version, revision: Int) async -> Preview {
-            if stopped || Task.isCancelled { return Preview(file: file(ref, version), revision: revision, titleKey: nil, image: nil,
-                imageFailure: "Image preview preparation stopped.") }
-            let id = UUID()
-            let read = Task { await preparePreview(ref, version, revision: revision) }
-            previewReads[id] = read
-            defer { previewReads.removeValue(forKey: id) }
-            return await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
-        }
-
-        private func preparePreview(_ ref: String, _ version: Version, revision: Int) async -> Preview {
-            let file = file(ref, version)
-            let read = Task.detached(priority: .userInitiated) { () -> (JSONValue, String?, NSImage?, String?) in
-                var html: JSONValue = .object(["state": .string("not_applicable")])
-                var title: JSONValue = .null
-                var unavailable: String?
-                if MakeStudio.webTypes.contains(file.pathExtension.lowercased()) {
-                    do {
-                        let text = try String(contentsOf: file, encoding: .utf8)
-                        html = .object(["state": .string("available"), "text": .string(text)])
-                        title = MakeStudio.title(in: text).map(JSONValue.string) ?? .null
-                    } catch { unavailable = "\(file.lastPathComponent) could not be decoded: \(error.localizedDescription)" }
-                }
-                var image: NSImage?
-                var imageFailure: String?
-                if MakeStudio.imageTypes.contains(file.pathExtension.lowercased()) {
-                    do {
-                        let bytes = try Data(contentsOf: file)
-                        guard let decoded = NSImage(data: bytes) else {
-                            throw Refusal(reason: "image_decode_failed", message: "AppKit could not decode image bytes at \(file.path).")
-                        }
-                        image = decoded
-                    } catch { imageFailure = "Image preview unavailable: \(error.localizedDescription)" }
-                }
-                return (.object(["file": .string(file.path), "revision": .int(Int64(revision)),
-                    "filename": .string(file.lastPathComponent), "html": html, "title": title,
-                    "prompt": version.prompt.map(JSONValue.string) ?? .null]), unavailable,
-                    image, imageFailure)
-            }
-            let (input, unavailable, image, imageFailure) = await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
-            let key = "\(file.path) \(revision)"
-            let titleKey = PageFaceKey.makeTitle(file: file, revision: revision)
-            let faces = titleProjections[key]?.faces ?? PartFaces(dataRoot: studio.dataRoot, feed: feed, key: { _ in titleKey }, call: project)
-            if !stopped, !Task.isCancelled {
-                let previous = titleProjections[key]?.task
-                previous?.cancel()
-                titleProjections[key] = (faces, Task {
-                    if let previous { await settle { await previous.value } }
-                    guard !stopped, !Task.isCancelled else { return }
-                    await faces.sourceChanged(id: "make-title", epoch: 0, input: input, unavailable: unavailable)
-                })
-                titleOrder.removeAll { $0 == key }
-                titleOrder.append(key)
-                while titleOrder.count > 4 {
-                    if let gone = titleProjections.removeValue(forKey: titleOrder.removeFirst()) {
-                        gone.task.cancel()
-                        await gone.faces.close()
-                    }
-                }
-            }
-            return Preview(file: file, revision: revision, titleKey: titleKey, image: image, imageFailure: imageFailure)
+        public func promptToMakeAgain(_ ref: String, _ version: Version) -> String? {
+            MakeStudio.imageTypes.contains(measure(ref, version).type) ? version.prompt : nil
         }
 
         public var allMetadata: [MakeStudio.Meta] {
@@ -510,9 +422,20 @@ extension MakeStudio {
             }
         }
 
+        public func metadata(of refs: Set<String>) -> [String: MakeStudio.Meta] {
+            Dictionary(uniqueKeysWithValues: refs.compactMap { ref in metadata[ref].map { (ref, $0) } })
+        }
+
         public func start() {
             guard !stopped, !loaded else { return }
             changed(studio.root)
+        }
+
+        public func readAgain() async throws {
+            guard !stopped else { return }
+            pending.formUnion(refs.map(studio.metadataWatchKey))
+            changed(studio.root)
+            try await prepareCapture()
         }
 
         public func prepareCapture() async throws {
@@ -522,13 +445,6 @@ extension MakeStudio {
             if stopped { throw Refusal(reason: "make_stopped", message: "The Make shelf has closed.") }
             if let fault { throw Refusal(reason: "make_unavailable", message: fault) }
             guard loaded else { throw Refusal(reason: "make_unread", message: "The Make shelf has supplied no completed reading.") }
-        }
-
-        public func flushPreviewTitle(_ ref: String, version: Version, revision: Int) async {
-            let key = "\(file(ref, version).path) \(revision)"
-            guard let projection = titleProjections[key] else { return }
-            await projection.task.value
-            await projection.faces.flush()
         }
 
         public func shutdown() -> Task<Void, Never> {
@@ -541,17 +457,8 @@ extension MakeStudio {
             let refreshDrain = refresh
             refreshDrain?.cancel()
             refresh = nil
-            let reads = Array(previewReads.values)
-            for read in reads { read.cancel() }
-            let projections = Array(titleProjections.values)
-            for projection in projections { projection.task.cancel() }
-            titleProjections.removeAll()
-            titleOrder.removeAll()
             return Task.detached {
                 await settle {
-                    for read in reads { _ = await read.value }
-                    for projection in projections { await projection.task.value }
-                    for projection in projections { await projection.faces.close() }
                     if let refreshDrain { await refreshDrain.value }
                 }
             }
@@ -568,18 +475,21 @@ extension MakeStudio {
                     let studio = self.studio
                     let changes = pending
                     pending.removeAll()
+                    let recheck = fault != nil
                     let previous = metadata
                     let previousRefs = refs
+                    let known = measures
                     await latest.read({
                         let read = Task.detached(priority: .utility) {
-                            var refs = previousRefs, faults: [String] = [], incomplete: [String: String] = [:]
-                            if changes.contains(studio.root.standardizedFileURL) {
+                            var refs = previousRefs, fault: String?, incomplete: [String: String] = [:]
+                            if recheck || changes.contains(studio.root.standardizedFileURL) {
                                 do {
                                     try FileManager.default.createDirectory(at: studio.root, withIntermediateDirectories: true)
                                     guard let members = try studio.shelfRefs() else { throw CocoaError(.fileReadNoSuchFile) }
                                     refs = members
                                 } catch {
-                                    faults.append("\(studio.root.path) could not be read: \(error.localizedDescription)")
+                                    nativeLog("Make shelf: %@", error.localizedDescription)
+                                    fault = "I couldn’t read the Make folder. This list may be out of date."
                                 }
                             }
                             let membership = Set(refs)
@@ -588,21 +498,31 @@ extension MakeStudio {
                                 if Task.isCancelled { break }
                                 do {
                                     result[ref] = try (ref == MakeStudio.tableRef ? studio.readMeta(ref) : studio.shelfMember(ref).meta)
-                                } catch let issue as Refusal where issue.reason == "metadata_missing" {
+                                } catch let issue as Refusal where issue.reason == MakeStudio.unshown {
                                     result[ref] = nil
-                                    incomplete[ref] = issue.message
                                 } catch {
-                                    faults.append("\(ref)/meta.json could not be read: \(error.localizedDescription)")
+                                    result[ref] = nil
+                                    nativeLog("Make item %@: %@", ref, error.localizedDescription)
+                                    incomplete[ref] = "I couldn’t read the saved details for this item in Make."
                                 }
                             }
                             let newest = result.values.lazy.filter { $0.ref != MakeStudio.tableRef }.max {
                                 ($0.versions.last?.created ?? "", $0.ref) < ($1.versions.last?.created ?? "", $1.ref)
                             }
-                            return (result, refs, newest, faults.isEmpty ? nil : faults.joined(separator: "; "), incomplete)
+                            var measures: [String: Measure] = [:]
+                            for meta in result.values where meta.ref != MakeStudio.tableRef {
+                                for version in meta.all {
+                                    if Task.isCancelled { break }
+                                    let key = meta.ref + "/" + version.file
+                                    if let read = known[key] { measures[key] = read } else { measures[key] = await MakeStudio.measure(studio.url(meta.ref, version)) }
+                                }
+                            }
+                            return (result, refs, newest, fault, incomplete, measures)
                         }
                         return await withTaskCancellationHandler { await read.value } onCancel: { read.cancel() }
                     }, publish: { fresh in
                         guard !Task.isCancelled, self.lifecycle == lifecycle else { return }
+                        if fresh.5 != measures { measures = fresh.5 }
                         if fresh.0 != metadata { metadata = fresh.0 }
                         refs = fresh.1
                         if newest != fresh.2 { newest = fresh.2 }

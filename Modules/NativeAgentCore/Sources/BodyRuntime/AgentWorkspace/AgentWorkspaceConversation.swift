@@ -14,15 +14,15 @@ enum AgentWorkspaceConversation {
         if case .string(let state)? = content["state"] { phase = state }
         else if case .string(let status)? = content["status"] { phase = status }
         else { phase = "unknown" }
+        let exchanges = JSONValue.objectArray(content.removeValue(forKey: "exchanges"))
+        let signIn = ([content] + exchanges).contains { $0["needs_authentication"] == .bool(true) }
         let waiting = ["sending", "waiting", "queued", "running", "working", "pending", "delivering", "accepted"].contains(phase)
         let needsAttention = ["attention", "failed", "unavailable", "outcome_unknown", "reconnect_required", "needs_setup", "blocked", "denied",
             "blocked_by_trust", "session_unavailable", "no_outbound_route"].contains(phase)
-            || content["error"] != nil || content["last_send_error"] != nil
-            || (content["last_send_needs_authentication"] ?? content["needs_authentication"]) == .bool(true)
+            || content["error"] != nil || signIn
         var latest = input
         latest.removeValue(forKey: "details")
-        latest.removeValue(forKey: "history_before")
-        if latest.removeValue(forKey: "history_exchange") != nil { latest.removeValue(forKey: "offset") }
+        if latest.removeValue(forKey: "cursor") != nil { latest.removeValue(forKey: "limit") }
         let source = AgentWorkspaceLocation.record(tool: "agent_read", input: latest, title: title)
         if input["details"] == .bool(true) {
             return .init(title: title + " — Details", content: result, items: [], actions: [
@@ -37,36 +37,29 @@ enum AgentWorkspaceConversation {
         actions.append(.init(label: needsAttention ? "Inspect what needs attention" : "Conversation details",
             action: .open(.record(tool: "agent_read", input: detail, title: title))))
         if ["not_opened", "no_history", "unknown_contact"].contains(phase) { actions.removeAll() }
-        var items: [AgentWorkspaceItem] = []
-        if case .object(var history)? = content["session_history"] {
-            if let selected = input["history_exchange"]?.stringValue,
-               let next = content["next_call"]?.objectValue?["input"]?.objectValue?["args"]?.objectValue,
-               next["history_exchange"] == .string(selected), let offset = next["offset"]?.exactIntegerValue {
-                var more = input
-                more["offset"] = .int(Int64(offset))
-                actions.append(.init(label: "Continue reading", action: .open(.record(tool: "agent_read", input: more, title: title))))
+        func open(_ cursor: String, alone: Bool) -> AgentWorkspaceLocation {
+            var read = latest
+            read["cursor"] = .string(cursor)
+            if alone { read["limit"] = .int(1) }
+            return .record(tool: "agent_read", input: read, title: title)
+        }
+        if let next = content.removeValue(forKey: "next_cursor")?.nonblankString {
+            actions.append(.init(label: "Earlier exchanges", action: .open(open(next, alone: false))))
+        }
+        if input["cursor"] != nil { actions.append(.init(label: "Recent exchanges", action: .open(source))) }
+        let items = exchanges.map { exchange -> AgentWorkspaceItem in
+            var row = exchange
+            let whole: AgentWorkspaceLocation? = if let cursor = row.removeValue(forKey: "cursor")?.nonblankString {
+                input["limit"] == .int(1) && input["cursor"] != nil ? nil : open(cursor, alone: true)
+            } else if row["answer_clipped"] == .bool(true), let read = row["read_with"]?.objectValue, read["tool"] == .string("agent_read"),
+                      let locator = read["input"]?.objectValue {
+                .record(tool: "agent_read", input: locator, title: title)
+            } else { nil }
+            for key in ["conversation_id", "message_id", "task_id", "read_with", "reply_with", "release_with", "message_facts", "continuation"] {
+                row.removeValue(forKey: key)
             }
-            if let boundary = history.removeValue(forKey: "earlier_before")?.stringValue, ContactThread.isMessageID(boundary) {
-                var earlier = latest; earlier["history_before"] = .string(boundary)
-                actions.append(.init(label: "Earlier messages", action: .open(.record(tool: "agent_read", input: earlier, title: title))))
-            }
-            if input["history_before"] != nil || input["history_exchange"] != nil {
-                actions.append(.init(label: "Recent messages", action: .open(source)))
-            }
-            if case .array(let messages)? = history.removeValue(forKey: "messages") {
-                items = messages.compactMap { value in
-                    guard case .object(var message) = value, let id = message.removeValue(forKey: "message")?.stringValue,
-                          ContactThread.isMessageID(id) else { return nil }
-                    var selected = latest; selected["history_exchange"] = .string(id)
-                    return .init(title: (message["from"]?.stringValue ?? title) + " — " + (message["at"]?.stringValue ?? ""),
-                        content: .object(message), actions: input["history_exchange"] == .string(id) ? [] : [
-                            .init(label: "Read message", action: .open(.record(tool: "agent_read", input: selected, title: title)))
-                        ])
-                }
-            }
-            history.removeValue(forKey: "selected_message")
-            history.removeValue(forKey: "coverage"); history.removeValue(forKey: "order")
-            content["session_history"] = .object(history)
+            return .init(title: (exchange["asked_by"]?.stringValue ?? title) + " — " + (exchange["at"]?.stringValue ?? ""),
+                         content: .object(row), actions: whole.map { [.init(label: "Read it whole", action: .open($0))] } ?? [])
         }
         let advanced = ["conversation_id", "message_id", "task_id"].contains { input[$0] != nil }
         let unknown = ["outcome_unknown", "session_unavailable"].contains(phase)
@@ -83,35 +76,14 @@ enum AgentWorkspaceConversation {
                 ? "Waiting here; the answer returns through the saved connection. No resend needed."
                 : "Your conversation is preserved. Check its saved result before sending anything again.")
         }
-        if needsAttention && ((content["last_send_needs_authentication"] ?? content["needs_authentication"]) == .bool(true)
+        if needsAttention && (signIn
             || ["reconnect_required", "needs_setup", "unavailable", "no_outbound_route"].contains(content["status"]?.stringValue ?? phase)) {
             actions.append(.init(label: "Check connections", action: .open(.area("connections"))))
         }
         content.removeValue(forKey: "reply_with")
         content.removeValue(forKey: "inspect_receipt")
-        for key in ["agent", "agent_id", "can_reply", "conversation_id", "message_id", "task_id", "read_with", "meaning", "order"] {
+        for key in ["agent", "agent_id", "can_reply", "conversation_id", "message_id", "task_id", "read_with", "clipped"] {
             content.removeValue(forKey: key)
-        }
-        if case .array(let exchanges)? = content["exchanges"] {
-            for (index, exchange) in exchanges.enumerated() {
-                guard case .object(let row) = exchange, row["reply_truncated"] == .bool(true),
-                      case .object(let locator)? = row["read_with"], locator["tool"] == .string("agent_read"),
-                      case .object(let read)? = locator["input"] else { continue }
-                actions.append(.init(label: "Read full reply" + (exchanges.count > 1 ? " \(index + 1)" : ""),
-                    action: .open(.record(tool: "agent_read", input: read, title: title))))
-            }
-            content["exchanges"] = .array(exchanges.map { exchange in
-                guard case .object(var row) = exchange else { return exchange }
-                for key in ["conversation_id", "message_id", "task_id", "read_with", "reply_with", "work_completion"] {
-                    row.removeValue(forKey: key)
-                }
-                if row["text"] != nil {
-                    for key in ["reply_state", "execution_state", "text_kind", "text_coverage", "delivery_outcome", "from"] {
-                        row.removeValue(forKey: key)
-                    }
-                }
-                return .object(row)
-            })
         }
         return .init(title: title, content: .object(content), items: items, actions: actions)
     }

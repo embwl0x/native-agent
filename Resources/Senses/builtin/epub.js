@@ -28,7 +28,7 @@ var read = (() => {
                     const value = X.text(node).trim(), blockAt = K.address(at, "block", X.attr(node, "id") || ordinal);
                     if (node.name === "table") {
                         const trs = X.children(node).flatMap(n => n.name === "tr" ? [n] : ["thead", "tbody", "tfoot"].includes(n.name) ? X.children(n, "tr") : []);
-                        addTable(rows, "Table " + ordinal, blockAt, trs.map(tr => X.children(tr).filter(n => ["td", "th"].includes(n.name)).map(cell => ({ text: X.text(cell).trim() }))));
+                        addTable(rows, "Table " + ordinal, blockAt, trs.map(tr => X.children(tr).filter(n => ["td", "th"].includes(n.name)).map(cell => ({ text: X.text(cell).trim() }))), true);
                         return;
                     }
                     const isHeading = /^h\d$/.test(node.name);
@@ -37,7 +37,7 @@ var read = (() => {
             }
             body.children.forEach(walk);
             const blocks = rows.slice(firstBlock), firstHeading = blocks.find(row => row.kind === "heading" && row.text.trim());
-            chapter.text = firstHeading ? firstHeading.text : blocks.map(row => row.text).filter(Boolean).join("\n\n");
+            chapter.text = firstHeading ? firstHeading.text : blocks.filter(row => !row.addressedOnly).map(row => row.text).filter(Boolean).join("\n\n");
             // A chapter with no text (a cover or plate of images) is still the book's chapter; it says so rather than failing the book.
             if (!chapter.text.trim()) chapter.text = "No readable text in this chapter.";
             if (X.attr(ref, "linear") === "no") chapter.text = "Outside primary reading order\n" + chapter.text;

@@ -9,7 +9,7 @@ extension NativeAgentEngine {
         let store = DeskStore(dataRoot: root)
         let item = try await store.createItem(kind: DeskItem.tasksKind, project: project, title: String(title.prefix(160)),
             summary: String(objective.prefix(600)))
-        let receipt = await AgentJobs.commission(["agent": .string(AgentJob.own), "brief": .string(objective), "desk": .string(item.handle)],
+        let receipt = try await AgentJobs.commission(["agent": .string(AgentJob.own), "brief": .string(objective), "desk": .string(item.handle)],
             session: nil, surface: "desk", ceiling: .denied(reason: "a Desk task starts a line of the agent's own, never another agent"),
             limits: (peers: [], elevated: [], fileAccess: .init()), service: agentJobs, register: AppToolExecutor.jobRegistrar(dataRoot: root))
         guard receipt.objectValue?["status"] == .string("accepted"), let job = receipt.objectValue?["job"]?.stringValue else {

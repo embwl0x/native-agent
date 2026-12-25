@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `FaceDoor.swift` | Drawn acts, held document reads and navigation shared by native page doors |
+// Blueprint: | `FaceDoor.swift` | Drawn acts, held document and page reads (a coded refusal from either device's wire is a `PartCallError` again here, once) and navigation shared by native page doors, and the conversation an ask or Send through one speaks in, by its hand (`FaceHandPlace`) |
 
 public struct FaceActSubmission: Sendable {
     public let id: UUID
@@ -8,18 +8,18 @@ public struct FaceActSubmission: Sendable {
     public let value: String?
     public let values: [String: PartFace.Value]?
     public let formRevision: String?
-    public let expectedPageRevision: String?
     public let expectedCall: PartFace.Call
     public let undoOf: UUID?
     public let checking: Bool
+    public let inHand: InHand?
     public init(id: UUID, row: String, action: String, value: String?, expectedCall: PartFace.Call, undoOf: UUID? = nil,
                 checking: Bool = false, values: [String: PartFace.Value]? = nil, formRevision: String? = nil,
-                expectedPageRevision: String? = nil) {
+                inHand: InHand? = nil) {
         self.id = id; self.row = row; self.action = action; self.value = value; self.expectedCall = expectedCall
         self.undoOf = undoOf
         self.checking = checking
         self.values = values; self.formRevision = formRevision
-        self.expectedPageRevision = expectedPageRevision
+        self.inHand = inHand
     }
 }
 
@@ -30,10 +30,14 @@ public struct FaceActOutcome: Codable, Sendable, Equatable {
     public var accepted: Bool
     public var committed: [FaceCommittedField]?
     public var undo: PartFace.Call?
+    public var revision: String?
+    public var decision: Decision?
+    public enum Decision: String, Codable, Sendable { case recorded, waiting, otherwise }
     public init(words: String? = nil, failure: WireFailure? = nil, effects: FaceEffects, accepted: Bool = false,
-                committed: [FaceCommittedField]? = nil, undo: PartFace.Call? = nil) {
+                committed: [FaceCommittedField]? = nil, undo: PartFace.Call? = nil, revision: String? = nil) {
         self.words = words; self.failure = failure; self.effects = effects; self.committed = committed; self.undo = undo
         self.accepted = accepted
+        self.revision = revision
     }
     public var unresolved: Bool { effects == .unknown || failure?.effects == .unknown || (failure == nil && !accepted) }
 
@@ -72,7 +76,10 @@ public struct FaceActSettlement: Codable, Sendable {
     public init(committed: [FaceCommittedField]? = nil, undo: PartFace.Call? = nil) { self.committed = committed; self.undo = undo }
 }
 
+public typealias FaceHandPlace = @MainActor () -> (hand: ConversationHand, page: String)?
+
 @MainActor public protocol FaceDoor: Sendable {
+    var hand: FaceHandPlace? { get }
     var cancellationLabel: String { get }
     var waitingOn: String { get }
     func open(_ link: String)
@@ -84,10 +91,11 @@ public struct FaceActSettlement: Codable, Sendable {
 }
 
 extension FaceDoor {
+    public var hand: FaceHandPlace? { nil }
     public func scoped(to item: String) -> any FaceDoor { self }
     public func releaseFace(_ request: FaceReadRequest) async {}
     public func readFace(_ request: FaceReadRequest) async throws -> PartFace {
-        throw PartCallError(code: "page_read_unavailable", message: "This door has no collection or item reader.")
+        throw PartCallError(code: "page_read_unavailable", message: "This page cannot open more of itself here.")
     }
 }
 
@@ -98,7 +106,7 @@ public struct ReadOnlyFaceDoor: FaceDoor {
     public init(open: @escaping (String) -> Void = { _ in }) { opening = open }
     public func open(_ link: String) { opening(link) }
     public func act(_ submission: FaceActSubmission) async -> FaceActOutcome {
-        .interrupted(WireFailure(code: "read_only_page", message: "This readout has no command owner.", cause: nil, effects: .none))
+        .interrupted(WireFailure(code: "read_only_page", message: "This page is only for reading, so nothing was sent.", cause: nil, effects: .none))
     }
     public func read(_ request: FaceReadRequest) async throws -> String {
         throw PartCallError(code: "read_unavailable", message: "This readout has no document reader.")
@@ -108,6 +116,7 @@ public struct ReadOnlyFaceDoor: FaceDoor {
 public struct ClosureFaceDoor: FaceDoor {
     public let cancellationLabel: String
     public let waitingOn: String
+    public let hand: FaceHandPlace?
     private let opening: (String) -> Void
     private let acting: (FaceActSubmission) async -> FaceActOutcome
     private let reading: (FaceReadRequest) async throws -> String
@@ -117,12 +126,12 @@ public struct ClosureFaceDoor: FaceDoor {
 
     public init(open: @escaping (String) -> Void, cancellationLabel: String = "Cancel", waitingOn: String = "the document",
                 read: @escaping (FaceReadRequest) async throws -> String = { _ in
-                    throw PartCallError(code: "read_unavailable", message: "This door has no document reader.")
+                    throw PartCallError(code: "read_unavailable", message: "This page cannot open documents here.")
                 },
                 pageRead: @escaping (FaceReadRequest) async throws -> PartFace = { _ in
-                    throw PartCallError(code: "page_read_unavailable", message: "This door has no collection or item reader.")
+                    throw PartCallError(code: "page_read_unavailable", message: "This page cannot open more of itself here.")
                 }, releaseFace: @escaping (FaceReadRequest) async -> Void = { _ in },
-                scope: ((String) -> any FaceDoor)? = nil,
+                scope: ((String) -> any FaceDoor)? = nil, hand: FaceHandPlace? = nil,
                 perform: @escaping (FaceActSubmission) async -> FaceActOutcome) {
         opening = open
         acting = perform
@@ -132,12 +141,19 @@ public struct ClosureFaceDoor: FaceDoor {
         pageReading = pageRead
         pageReleasing = releaseFace
         scoping = scope
+        self.hand = hand
     }
 
     public func open(_ link: String) { opening(link) }
     public func act(_ submission: FaceActSubmission) async -> FaceActOutcome { await acting(submission) }
     public func read(_ request: FaceReadRequest) async throws -> String { try await reading(request) }
-    public func readFace(_ request: FaceReadRequest) async throws -> PartFace { try await pageReading(request) }
+    public func readFace(_ request: FaceReadRequest) async throws -> PartFace {
+        do { return try await pageReading(request) }
+        catch {
+            guard let coded = PartCallError(coded: error) else { throw error }
+            throw coded
+        }
+    }
     public func releaseFace(_ request: FaceReadRequest) async { await pageReleasing(request) }
     public func scoped(to item: String) -> any FaceDoor { scoping?(item) ?? self }
 }

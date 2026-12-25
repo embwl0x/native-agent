@@ -7,7 +7,7 @@ import PersistenceCore
 import ProviderRouting
 import MindCore
 
-// Blueprint: | `TelegramPollLoop.swift` | Durable admission; complete media preparation; admitted generation never replays from missing output; `tickOutcome` reconciles and processes durable claims before polling and processing new updates |
+// Blueprint: | `TelegramPollLoop.swift` | Durable admission; admitted generation never replays from missing output; `tickOutcome` reconciles and processes durable claims before polling and processing new updates |
 
 
 public struct TelegramPollLoop: LoopRunner {
@@ -57,14 +57,6 @@ public struct TelegramPollLoop: LoopRunner {
         return .allowed
     }
 
-    public static func dropsForMissingMention(
-        requireMention: Bool,
-        chatId: Int
-    ) -> Bool {
-        guard requireMention && chatId < 0 else { return false }
-        return true
-    }
-
     static func mentionedUsernames(in text: String, entities: JSONValue?) -> [String] {
         guard case .array(let entities)? = entities else { return [] }
         let source = text as NSString
@@ -88,15 +80,14 @@ public struct TelegramPollLoop: LoopRunner {
     let approvalHandler: (any TelegramApprovalHandling)?
     let attachmentChatHandler: TelegramProgressChatHandlerWithAttachments?
     let mediaDownloader = TelegramMediaDownloader()
-    let voiceTranscriber: SwiftAppleSpeechTranscriber?
-    private actor VoicePermissionNotice {
+    let hearsVoice: Bool
+    let openings: HeldOpenings?
+    actor VoicePermissionNotice {
         var sent = false
         func setSent(_ value: Bool) { sent = value }
     }
-    private let voicePermissionNotice = VoicePermissionNotice()
+    let voicePermissionNotice = VoicePermissionNotice()
     let onCapabilityDenied: (@Sendable (String) async -> Void)?
-    let voiceMaxBytes: Int
-    let photoMaxBytes: Int
     let turnCoordinator: TelegramTurns
     let revokeDriverControl: @Sendable () async -> Void
     let turnCardLedger: TelegramTurnCardLedger
@@ -112,17 +103,15 @@ public struct TelegramPollLoop: LoopRunner {
         allowedUserIds: Set<Int64> = [],
         requireMention: Bool = false,
         bot: TelegramBot = TelegramBot(),
-        dataRoot: URL? = nil,
+        dataRoot: URL,
         partFace: @escaping PartFaces.Call = { _, _, _ in
             .failure(.init(code: "unavailable", message: "The originating Telegram app door is not bound."))
         },
-        offsetURL: URL = defaultTelegramOffsetURL(),
         approvalHandler: (any TelegramApprovalHandling)? = nil,
         attachmentChatHandler: TelegramProgressChatHandlerWithAttachments? = nil,
-        voiceTranscriber: SwiftAppleSpeechTranscriber? = nil,
+        hearsVoice: Bool = true,
+        openings: HeldOpenings? = nil,
         onCapabilityDenied: (@Sendable (String) async -> Void)? = nil,
-        voiceMaxBytes: Int = TelegramConfig.defaultVoiceMaxBytes,
-        photoMaxBytes: Int = TelegramPollLoop.defaultPhotoMaxBytes,
         turnCoordinator: TelegramTurns = .shared
     ) {
         self.wake = .every(interval)
@@ -132,15 +121,13 @@ public struct TelegramPollLoop: LoopRunner {
         self.allowedUserIds = allowedUserIds
         self.requireMention = requireMention
         self.bot = bot
-        let resolvedDataRoot = dataRoot ?? Self.inferDataRoot(from: offsetURL)
-        self.dataRoot = resolvedDataRoot
+        self.dataRoot = dataRoot
         self.partFace = partFace
-        self.offsetURL = offsetURL.deletingLastPathComponent()
-            .appendingPathComponent("bots", isDirectory: true)
+        self.offsetURL = dataRoot.appendingPathComponent("telegram/bots", isDirectory: true)
             .appendingPathComponent(Self.botStorageIdentity(token), isDirectory: true)
-            .appendingPathComponent(offsetURL.lastPathComponent)
-        let cardLedger = TelegramTurnCardLedger.shared(
-            fileURL: resolvedDataRoot
+            .appendingPathComponent("last_offset.json")
+        let cardLedger = TelegramTurnCardLedger(
+            fileURL: dataRoot
                 .appendingPathComponent("telegram", isDirectory: true)
                 .appendingPathComponent("work_cards.json")
         )
@@ -148,18 +135,12 @@ public struct TelegramPollLoop: LoopRunner {
         self.turnCardRestartRepairer = TelegramTurnCardRestartRepairer(ledger: cardLedger)
         self.approvalHandler = approvalHandler
         self.attachmentChatHandler = attachmentChatHandler
-        self.voiceTranscriber = voiceTranscriber
+        self.hearsVoice = hearsVoice
+        self.openings = openings
         self.onCapabilityDenied = onCapabilityDenied
-        self.voiceMaxBytes = max(1, voiceMaxBytes)
-        self.photoMaxBytes = max(1, photoMaxBytes)
         self.turnCoordinator = turnCoordinator
         self.pollBackoff = TelegramExponentialBackoff()
         self.commandMenuBackoff = TelegramExponentialBackoff(baseDelay: 5, maxDelay: 300)
-    }
-
-    static func isSpeechPermissionDenial(_ error: Error) -> Bool {
-        if case TelegramVoiceTranscriptionError.speechPermissionDenied = error { return true }
-        return false
     }
 
     public func reconcileSavedReplies() async throws {
@@ -190,7 +171,7 @@ public struct TelegramPollLoop: LoopRunner {
     public func recoverReply(_ response: ChatResponse, originRunId: String, destination: TelegramDestination? = nil,
                              requesterUserId: Int?, silent: Bool = false, priorVerdict: String? = nil) async throws -> String {
         guard let sessionId = response.sessionId else { throw TelegramBotError.invalidRequest }
-        let runId = response.runId, reply = Self.replyText(response), imagePaths = Self.replyImagePaths(response)
+        let runId = response.runId, reply = Self.replyText(response), files = Self.replyFiles(response)
         let inbox = TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot)
         let lookup = try await inbox.claims(conversation: sessionId, runs: [runId, originRunId])
         let claims = lookup.claims
@@ -211,8 +192,7 @@ public struct TelegramPollLoop: LoopRunner {
         if savedClaim == nil, let destination {
             guard lookup.complete else { throw TelegramBotError.underlying(TelegramUpdateInbox.incompleteLookup) }
             savedClaim = try await inbox.reserveReply(runId: runId, sessionId: sessionId, destination: destination,
-                delivery: TelegramAssistantDeliveryState(reply: TelegramRichMessageRenderer.sanitize(
-                    TelegramRichMessageRenderer.stripBoldMarkers(reply)), imagePaths: imagePaths, silent: silent), priorVerdict: priorVerdict,
+                delivery: TelegramAssistantDeliveryState(answer: reply, files: files, silent: silent), priorVerdict: priorVerdict,
                 fromUserId: requesterUserId)
         }
         guard let claim = savedClaim else { throw TelegramBotError.underlying("Saved answer has no Telegram update claim.") }
@@ -224,17 +204,15 @@ public struct TelegramPollLoop: LoopRunner {
             return verdict
         }
         if claim.assistantRunId != runId {
-            guard let prior = claim.assistantDelivery, prior.isDelivered || prior.outcomeUnknown else { return "owed" }
+            guard let prior = claim.assistantDelivery, prior.isDelivered || prior.isUnconfirmed else { return "owed" }
             try await inbox.withAssistantDeliveryLock(updateId: claim.updateId) {
                 try await inbox.prepareSuccessor(updateId: claim.updateId, runId: runId, sessionId: sessionId,
-                    delivery: TelegramAssistantDeliveryState(reply: TelegramRichMessageRenderer.sanitize(
-                        TelegramRichMessageRenderer.stripBoldMarkers(reply)), imagePaths: imagePaths, silent: prior.silent ?? silent))
+                    delivery: TelegramAssistantDeliveryState(answer: reply, files: files, silent: prior.silent ?? silent))
             }
         } else if claim.assistantDelivery == nil {
             try await inbox.withAssistantDeliveryLock(updateId: claim.updateId) {
                 _ = try await inbox.recordAssistantDelivery(updateId: claim.updateId,
-                    delivery: TelegramAssistantDeliveryState(reply: TelegramRichMessageRenderer.sanitize(
-                        TelegramRichMessageRenderer.stripBoldMarkers(reply)), imagePaths: imagePaths, silent: silent), recovering: true)
+                    delivery: TelegramAssistantDeliveryState(answer: reply, files: files, silent: silent), recovering: true)
             }
         }
         return try await recoverReply(claim)
@@ -279,10 +257,26 @@ public struct TelegramPollLoop: LoopRunner {
             await settleReplyCheckpoint(sessionId: session, runId: run, verdict: "completed", update: claim.update)
             return "completed"
         }
-        guard let delivery = try await retainedAssistantDelivery(for: claim) else { return "owed" }
+        var retained = try await retainedAssistantDelivery(for: claim)
+        if retained == nil || retained?.previewPending == true && retained?.outcomeUnknown == false {
+            if let session = claim.assistantSessionId, let run = claim.assistantRunId,
+               try ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).contains(where: { $0.sessionId == session && $0.runId == run })
+                || TurnRunner.hasReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run) { return "owed" }
+            if claim.updateId < 0, retained?.previewMessageIds?.isEmpty ?? true {
+                guard await settleReplyCheckpoint(sessionId: claim.assistantSessionId, runId: claim.assistantRunId,
+                    verdict: "failed_before_answer", update: claim.update) else { return "owed" }
+                _ = try await inbox.transition(updateId: claim.updateId, from: [.processing, .outcomeUnknown],
+                    to: .completed, noRecoverableAnswer: true)
+                return "failed_before_answer"
+            }
+            var notice = TelegramAssistantDeliveryState(answer: Self.interruptedNotice(claim), files: [], silent: retained?.silent)
+            notice.previewMessageIds = retained?.previewMessageIds
+            retained = try await inbox.recordAssistantDelivery(updateId: claim.updateId, delivery: notice, failedBeforeAnswer: true)
+        }
+        guard let delivery = retained else { return "owed" }
         let phase: TelegramUpdateClaimPhase
         if delivery.isDelivered { phase = .completed }
-        else if delivery.outcomeUnknown { phase = .sentUnconfirmed }
+        else if delivery.isUnconfirmed { phase = .sentUnconfirmed }
         else {
             let driver = makeAssistantDelivery(destination: message.destination, draftKey: "telegram:update:\(claim.updateId)", turn: nil,
                 errorContext: "recover_saved_reply", update: claim.update, message: message, text: nil,
@@ -295,14 +289,22 @@ public struct TelegramPollLoop: LoopRunner {
         }
         let failedBeforeAnswer = try inbox.claim(updateId: claim.updateId).failedBeforeAnswer
         let failedNoticeDelivered = failedBeforeAnswer && phase == .completed
+        let verdict = failedNoticeDelivered ? "failed_before_answer" : phase == .completed ? "completed" : "sent_unconfirmed"
+        guard await settleReplyCheckpoint(sessionId: claim.assistantSessionId, runId: claim.assistantRunId,
+            verdict: verdict, update: claim.update) else { return "owed" }
         _ = try await inbox.transition(updateId: claim.updateId,
             from: [.processing, .outcomeUnknown, .completed, .sentUnconfirmed], to: failedNoticeDelivered ? .failedBeforeAnswer : phase)
-        let verdict = failedNoticeDelivered ? "failed_before_answer" : phase == .completed ? "completed" : "sent_unconfirmed"
-        await settleReplyCheckpoint(sessionId: claim.assistantSessionId, runId: claim.assistantRunId,
-            verdict: verdict, update: claim.update)
         await inbox.pruneTerminalClaims(dataRoot: dataRoot)
         return verdict
         }
+    }
+
+    private static func interruptedNotice(_ claim: TelegramUpdateClaim) -> String {
+        if claim.updateId < 0 { return "I was cut off before I finished this, so it ends here." }
+        let asked = retryOrigin(claim).flatMap { $0.isOwn ? $0.text : nil } ?? ""
+        return asked.hasPrefix("/") || UserMessageIntentSignals.isControlHandoff(asked)
+            ? "I was cut off on this command. Check whether it took before you send it again."
+            : "I was cut off before I answered this. Some of the work may already have run; send /retry to run your message again."
     }
 
     static func replyText(_ response: ChatResponse) -> String {
@@ -315,14 +317,17 @@ public struct TelegramPollLoop: LoopRunner {
         return [response.output, ending].filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 
-    func settleReplyCheckpoint(sessionId: String?, runId: String?, verdict: String, update: TelegramUpdate?) async {
-        guard let sessionId, let runId else { return }
+    @discardableResult
+    func settleReplyCheckpoint(sessionId: String?, runId: String?, verdict: String, update: TelegramUpdate?) async -> Bool {
+        guard let sessionId, let runId else { return true }
         do {
             try await TurnRunner.settleReplyCheckpoint(dataRoot: dataRoot, sessionId: sessionId,
                 runId: runId, verdict: verdict, route: "telegram")
+            return true
         } catch {
             await recordError(context: "reply_checkpoint_settlement", error: String(describing: error),
                 update: update, message: update?.message)
+            return false
         }
     }
 
@@ -335,7 +340,7 @@ public struct TelegramPollLoop: LoopRunner {
 
     public func tickOutcome() async -> LoopTickOutcome {
         guard !Task.isCancelled else { return .skipped(reason: "Telegram poll cancelled") }
-        await approvalHandler?.startApprovalDelivery()
+        await approvalHandler?.startApprovalDelivery(reconnected: false)
         guard !Task.isCancelled else { return .skipped(reason: "Telegram poll cancelled") }
         do {
             try await prepareBotIngressStorage()
@@ -377,16 +382,23 @@ public struct TelegramPollLoop: LoopRunner {
                                                  persistedOffset: &persistedOffset) { return outcome }
         }
 
-        let result: TelegramPollResult
+        var result: TelegramPollResult
         switch await pollForUpdates(offset: persistedOffset) {
         case .proceed(let polled): result = polled
         case .end(let outcome): return outcome
         }
 
+        if result.updates.max(by: { $0.updateId < $1.updateId })?.message?.album != nil {
+            switch await pollForUpdates(offset: persistedOffset, waitSeconds: 0) {
+            case .end(let outcome): return outcome
+            case .proceed(let whole): result = whole
+            }
+        }
+
         var updatesById: [Int: TelegramUpdate] = [:]
         for update in result.updates { updatesById[update.updateId] = update }
         for claim in pending { updatesById.removeValue(forKey: claim.updateId) }
-        let updates = updatesById.values.sorted { $0.updateId < $1.updateId }
+        let updates = TelegramUpdate.together(updatesById.values.sorted { $0.updateId < $1.updateId })
 
         for candidateUpdate in updates {
             if let outcome = await processUpdate(candidateUpdate, updateInbox: updateInbox, cursor: cursor,
@@ -394,7 +406,7 @@ public struct TelegramPollLoop: LoopRunner {
         }
 
         let finalOffset = max(persistedOffset, result.nextOffset)
-        if finalOffset != persistedOffset || result.updates.isEmpty {
+        if finalOffset != persistedOffset {
             guard await persistOffset(finalOffset, cursor: cursor) != nil else {
                 return .failed(error: "Telegram final poll offset could not be persisted")
             }
@@ -413,7 +425,7 @@ public struct TelegramPollLoop: LoopRunner {
             for claim in snapshots {
                 do {
                     if claim.phase == .awaitingSpeechPermission {
-                        if voiceTranscriber?.hasSpeechPermission == true {
+                        if SpeechListener.isAllowed || !hearsVoice {
                             reconciled.append(try await updateInbox.transition(
                                 updateId: claim.updateId, from: [.awaitingSpeechPermission], to: .pending
                             ))
@@ -431,11 +443,12 @@ public struct TelegramPollLoop: LoopRunner {
                             from: [.processing],
                             to: .outcomeUnknown
                         )
-                        await recordError(
-                            context: "recover_update_outcome_unknown",
-                            error: "update \(claim.updateId) was processing when the prior Telegram loop stopped; automatic replay was suppressed"
-                        )
-                        _ = try await recoverReply(quarantined)
+                        if try await !["completed", "failed_before_answer"].contains(recoverReply(quarantined)) {
+                            await recordError(
+                                context: "recover_update_outcome_unknown",
+                                error: "update \(claim.updateId) was processing when the prior Telegram loop stopped; automatic replay was suppressed"
+                            )
+                        }
                         reconciled.append(quarantined)
                     } else if claim.phase == .outcomeUnknown {
                         _ = try await recoverReply(claim)
@@ -451,14 +464,13 @@ public struct TelegramPollLoop: LoopRunner {
         } catch is CancellationError { return .end(.skipped(reason: "Telegram poll cancelled")) }
         catch {
             let failure = updateInbox.repairFailure(error, dataRoot: dataRoot)
-            updateInbox.oweRepair(error)
             await recordError(context: "update_inbox_load", error: failure.message)
             return .end(.failed(error: failure.message))
         }
         return .proceed(recoveredClaims)
     }
 
-    private func pollForUpdates(offset: Int) async -> TickStep<TelegramPollResult> {
+    private func pollForUpdates(offset: Int, waitSeconds: Int = 25) async -> TickStep<TelegramPollResult> {
         let result: TelegramPollResult
         guard await pollBackoff.shouldAttempt() else {
             return .end(.backingOff(reason: "Telegram poll backoff active"))
@@ -467,7 +479,7 @@ public struct TelegramPollLoop: LoopRunner {
         do {
             result = try await bot.longPoll(
                 token: token, offset: offset,
-                timeoutSeconds: 25, session: longPollSession
+                timeoutSeconds: waitSeconds, session: longPollSession
             )
         } catch is CancellationError {
             return .end(.skipped(reason: "Telegram poll cancelled"))
@@ -489,6 +501,7 @@ public struct TelegramPollLoop: LoopRunner {
         }
         let recovered = await pollBackoff.failureCount() > 0
         await pollBackoff.recordSuccess()
+        if recovered { await approvalHandler?.startApprovalDelivery(reconnected: true) }
         let checkpointDue = await longPollSession.recordSuccessfulPoll()
         if checkpointDue || recovered || !result.updates.isEmpty {
             await writeStatePatch([
@@ -527,62 +540,6 @@ public struct TelegramPollLoop: LoopRunner {
                         update: update, message: message, text: nil)
                 }
             }
-        }
-    }
-
-    func prepareIncomingMedia(
-        text: String, caption: String?, voice: TelegramMediaAttachment?, media: TelegramMediaAttachment?,
-        update: TelegramUpdate, message: TelegramMessage, turn: Turn
-    ) async throws -> (text: String, attachments: [TelegramMediaAttachment], receiptKind: String) {
-        try Task.checkCancellation()
-        if let voice {
-            guard let voiceTranscriber else {
-                throw TelegramVoiceTranscriptionError.speechUnavailable("Voice transcription is not configured. Enable it on the Mac before resending.")
-            }
-            do { try await Self.defaultSendChatAction(token, message.destination, "typing") }
-            catch is CancellationError { throw CancellationError() }
-            catch { await recordError(context: "voice_typing", error: String(describing: error), update: update, message: message) }
-            var downloaded = try await mediaDownloader.download(token: token, attachment: voice, maxBytes: voiceMaxBytes)
-            let transcription = try await voiceTranscriber.transcribe(downloaded)
-            try Task.checkCancellation()
-            guard !transcription.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw TelegramVoiceTranscriptionError.malformedResponse
-            }
-            await voicePermissionNotice.setSent(false)
-            await recordVoiceTranscription(update: update, message: message, attachment: downloaded, transcription: transcription)
-            var utterance = transcription.utterance
-            utterance.correctionReferences = []
-            downloaded.utterance = utterance
-            let spoken = "[Telegram voice message]\n" + transcription.utterance.face
-            return (caption.map { $0 + "\n\n" + spoken } ?? spoken, [downloaded], "voice_reply")
-        }
-        guard let media else { return (text, [], "reply") }
-        let said = caption.flatMap { $0.isEmpty ? nil : $0 } ?? text
-        do {
-            let downloaded = try await mediaDownloader.download(token: token, attachment: media,
-                maxBytes: chatAttachmentMaxBytes)
-            try Task.checkCancellation()
-            guard let bytes = downloaded.bytes, !bytes.isEmpty else { throw TelegramMediaDownloadError.malformedResponse }
-            let mime: String
-            if downloaded.kind == "photo" {
-                guard let photoMime = Self.imageMime(forFilename: downloaded.captureFilename, fallbackMime: downloaded.mimeType) else {
-                    throw TelegramMediaDownloadError.malformedResponse
-                }
-                mime = photoMime
-            } else {
-                guard let resolved = downloaded.chatTypeAndMime else { throw TelegramMediaDownloadError.malformedResponse }
-                mime = resolved.mime
-            }
-            return (said, [TelegramMediaAttachment(kind: downloaded.kind, fileId: downloaded.fileId, mimeType: mime,
-                sizeBytes: downloaded.sizeBytes ?? bytes.count, bytes: bytes, captureFilename: downloaded.captureFilename)],
-                caption == nil ? (media.chatTypeAndMime?.type == "file" ? "document_reply" : "photo_reply") : "reply")
-        } catch {
-            if !(error is CancellationError) {
-                await emitAttachmentDroppedTrace(kind: media.kind, reason: String(describing: error),
-                    chatId: message.chatId, updateId: update.updateId, turn: turn)
-            }
-            guard caption?.isEmpty == false, !(error is CancellationError), !Task.isCancelled else { throw error }
-            return (said + "\n\n[Telegram attachment preparation]\n" + Self.attachmentDroppedNotice(for: error), [], "reply")
         }
     }
 }

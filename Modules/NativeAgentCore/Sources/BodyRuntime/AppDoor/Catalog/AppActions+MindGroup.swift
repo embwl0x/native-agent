@@ -10,32 +10,33 @@ import Foundation
 extension AppActions {
     static func mindGroup() -> [AppAction] {
         [
-        AppAction("history.clear", "trust", "Delete all recorded activity", irreversible: true,
+        AppAction("history.clear", "trust", "Delete all recorded activity", answers: HostRemoval.self, irreversible: true,
                   capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "upkeep", input: verb("activity_wipe")),
-        AppAction("embeddings.pause", "settings", "Pause the memory-search download", tool: "upkeep",
+        AppAction("embeddings.pause", "settings", "Pause the memory-search download", answers: HostChange.self, tool: "upkeep",
                   input: verb("embeddings_pause")),
-        AppAction("embeddings.resume", "settings", "Resume the memory-search download", tool: "upkeep",
+        AppAction("embeddings.resume", "settings", "Resume the memory-search download", answers: HostChange.self, tool: "upkeep",
                   input: verb("embeddings_resume")),
         AppAction("quiet_hours.set", "settings", "Set the user's quiet hours as they state them: local whole hours, 0 through 23, start and end different; "
                   + "a window may cross midnight (7 PM to 3 AM is start 19, end 3); "
                   + "notices are held until the window ends and my day-night clock follows it",
-                  [.required("start", .integer), .required("end", .integer)], tool: "upkeep", input: verb("quiet_hours")),
-        AppAction("quiet_hours.read", "settings", "Read the user's quiet hours, or that none are set", tool: "upkeep",
+                  [.required("start", .integer), .required("end", .integer)], answers: QuietHoursAnswer.self, tool: "upkeep", input: verb("quiet_hours")),
+        AppAction("quiet_hours.read", "settings", "Read the user's quiet hours, or that none are set", answers: QuietHoursAnswer.self, tool: "upkeep",
                   input: ["verb": .string("quiet_hours"), "read": .bool(true)], read: true),
-        AppAction("quiet_hours.clear", "settings", "Clear the user's quiet hours", tool: "upkeep",
+        AppAction("quiet_hours.clear", "settings", "Clear the user's quiet hours", answers: QuietHoursAnswer.self, tool: "upkeep",
                   input: ["verb": .string("quiet_hours"), "clear": .bool(true)]),
-        AppAction("memory.reindex", "memories", "Spotlight reindex", tool: "upkeep", input: verb("spotlight_reindex")),
-        AppAction("memory.list", "memories", "List memories with exact total and remaining counts. Follow next_call for more entries. "
-                  + "Filter by exact stored kind. Set pinned to true for pinned memories or false for unpinned memories. "
-                  + "Archived entries include what replaced them",
+        AppAction("memory.reindex", "memories", "Rebuild the Spotlight index of memories", answers: HostWords.self, tool: "upkeep", input: verb("spotlight_reindex")),
+        AppAction("memory.list", "memories", "List memories with dates and who told me. include_roots gives every source in full. "
+                  + "Filter by exact kind or pin. Archived entries name replacements and end dates. Follow next_call for the rest",
                   [.optional("status", .options(MemoryCuration.ListStatus.values, nullable: true)),
                    .optional("sort", .options(MemoryCuration.ListSort.values, nullable: true)), .optional("offset", .integer),
-                   .optional("after_id"), .optional("limit", .integer), .optional("kind"), .optional("pinned", .boolean)], tool: "list_memories",
-                  read: true, resultSchema: memoryListResultSchema),
-        AppAction("memory.rewrite", "memories", "Rewrite, pin, unpin or restore a memory, or restate its roots: how, from whom and since when you know it",
-                  [.required("id"), .optional("text"), .optional("pinned", .boolean), .optional("restore", .boolean), .optional("reason"),
+                   .optional("after_id"), .optional("limit", .integer), .optional("kind"), .optional("pinned", .boolean),
+                   .optional("include_roots", .boolean)], answers: MemoryListAnswer.self,
+                   brief: "Exact kind. Archived entries name replacements", tool: "list_memories",
+                  read: true),
+        AppAction("memory.rewrite", "memories", "Change a memory; rewrite, pin, unpin or restore it, or restate its roots: how, from whom and since when you know it",
+                  [.required("id", .thing(MemoryEntry.self)), .optional("text"), .optional("pinned", .boolean), .optional("restore", .boolean), .optional("reason"),
                    .optional("roots", .objects(MemoryRootArguments.self, spelling: MemoryRootArguments.spelling)),
-                   .optional("context_topics", .strings)], subject: ["id"],
+                   .optional("context_topics", .strings)], answers: MemoryEntry.self, subject: ["id"],
                   capabilities: [.memoryWrite, .toolCall], warn: "text is the thing itself, one or two sentences, no date, source, ids or preamble; "
                       + "a restore that matches something forgotten stays archived; roots restates every root of mine in one call, one per telling: "
                       + "by is who told you or where my own past was kept, since is when you "
@@ -43,54 +44,59 @@ extension AppActions {
                       + "(peer ID, raw ID or unambiguous contact name), without since. Carried roots stay as they are. "
                       + "context_topics restates the whole set ([] clears it). A rewrite that changes nothing writes nothing",
                   tool: "rewrite_memory"),
-        AppAction("memory.pin", "memories", "Pin a fact about the user to the prompt core, in pin order: a memory whose kind is one of "
+        AppAction("memory.pin", "memories", "Keep a fact about the user always in mind; pins it to the prompt core, in pin order: a memory whose kind is one of "
             + MemoryKindStamp.personKinds.sorted().joined(separator: ", ") + "; other kinds stay in recall",
-            [.required("id")], subject: ["id"],
+            [.required("id", .thing(MemoryEntry.self))], answers: MemoryEntry.self, subject: ["id"],
                   capabilities: [.memoryWrite, .toolCall], tool: "rewrite_memory", input: ["pinned": .bool(true)]),
 
-        AppAction("mind.dream", "dreams", "Run a dream pass", tool: "mind_run", input: verb("dream")),
-        AppAction("mind.sleep", "dreams", "Sleep now: a dream pass, the night's reading, a thought if it asks", tool: "mind_run", input: verb("sleep")),
-        AppAction("mind.canon", "diagnostics", "Tend studio canon now; skip its clock wait, retain proposal and seat gates", tool: "mind_run", input: verb(
+        AppAction("mind.dream", "dreams", "Run a dream pass", answers: HostWords.self, tool: "mind_run", input: verb("dream")),
+        AppAction("mind.sleep", "dreams", "Go to sleep now: a dream pass, the night's reading, a thought if it asks", answers: SleepAnswer.self, tool: "mind_run", input: verb("sleep")),
+        AppAction("mind.canon", "diagnostics", "Look over the Studio's chosen works now; the canon, skip its clock wait, retain proposal and seat gates", answers: CanonRun.self, tool: "mind_run", input: verb(
             "canon")),
-        AppAction("mind.horizon", "diagnostics", "Refresh horizon expectations now from current sources", tool: "mind_run", input: verb("horizon")),
+        AppAction("mind.horizon", "diagnostics", "Look again at what is coming up; horizon expectations, from current sources", answers: HorizonRun.self, tool: "mind_run", input: verb("horizon")),
         AppAction("mind.rhythm", "diagnostics", """
-            Read the user's day now with the standing-time boundary satisfied; keep real history and care admission
-            """, tool: "mind_run", input: verb("rhythm")),
-        AppAction("mind.maintenance", "diagnostics", "Run the checked substrate maintenance now, satisfying only its interval", tool: "mind_run", input: verb(
+            Read the user's day now; standing-time boundary satisfied, keep real history and care admission
+            """, answers: RhythmRun.self, tool: "mind_run", input: verb("rhythm")),
+        AppAction("mind.maintenance", "diagnostics", "Tidy the mind's records now; checked substrate maintenance, satisfying only its interval", answers: MindRun.self, tool: "mind_run", input: verb(
             "maintenance")),
-        AppAction("mind.residual_repair", "diagnostics", "Run eligible bounded residual repair now, satisfying only its quiet wait", tool: "mind_run",
+        AppAction("mind.residual_repair", "diagnostics", "Repair what the mind left unfinished; eligible bounded residual repair, satisfying only its quiet wait", answers: MindRun.self, tool: "mind_run",
             input: verb("residual_repair")),
-        AppAction("mind.rem", "dreams", "Run a REM pass now, skipping its weekly wait; Trust and one run at a time still gate it", [.optional("repair", .boolean)], tool: "mind_run", input: verb("rem")),
-        AppAction("mind.misses", "today", "My misses: corrections by lesson, this week against last, each with its history locator",
+        AppAction("mind.rem", "dreams", "Look for lessons in recent days now; a REM pass, skipping its weekly wait; Trust and one run at a time still gate it", [.optional("repair", .boolean)], answers: HostWords.self, tool: "mind_run", input: verb("rem")),
+        AppAction("mind.misses", "today", "Read my misses: corrections by lesson, this week against last, each with its history locator", answers: MissesAnswer.self,
                  tool: "mind_run", input: verb("misses"), read: true),
-        AppAction("mind.think_now", "diagnostics", "Think now", tool: "mind_run", input: verb("think_now")),
+        AppAction("mind.think_now", "diagnostics", "Think now", answers: HostChange.self, tool: "mind_run", input: verb("think_now")),
         AppAction("mind.body", "personality", """
-            My body: each organ's latest beat, its why and when it beats next, with what broke from its record first; the same lines as Doctor's Body
-            """, tool: "mind_run", input: verb("body"), read: true),
-        AppAction("mind.why", "personality", "Why a felt cue or memory surfaced on a turn (default: latest recorded completed turn)",
-                  [.optional("turn")],tool: "mind_run", input: verb("why"), read: true),
+            Read my body: each organ's latest beat, its why and when it beats next, with what broke from its record first; the same lines as Doctor's Body
+            """, answers: BodyAnswer.self, tool: "mind_run", input: verb("body"), read: true),
+        AppAction("mind.why", "personality", "See why a cue or memory came to mind on a turn (default is the latest completed turn). The week counts what came to mind, what helped and what helped after I looked it up",
+                  [.optional("turn")], answers: WhyAnswer.self, tool: "mind_run", input: verb("why"), read: true),
         AppAction("mind.night", "personality", """
-            The night's reading of my parts, with trial verdicts, changes in tool rounds for the same work and candidates for revision \
+            Read the night's look at my parts, with trial verdicts, changes in tool rounds for the same work and candidates for revision \
             (since: a local date word or ISO time, default 24 hours ago)
-            """, [.optional("since", .dateTime)], tool: "mind_run", input: verb("night"), read: true),
+            """, [.optional("since", .dateTime)], answers: NightReading.self, tool: "mind_run", input: verb("night"), read: true),
         AppAction("mind.reject", "personality",
                   "Stop a memory, care or dream phrase surfacing for this kind of thing (source from mind.why)",
-                  [.required("source"), .optional("turn"), .optional("always", .boolean)], tool: "mind_run", input: verb("reject")),
+                  [.required("source"), .optional("turn"), .optional("always", .boolean)], answers: HostWords.self, tool: "mind_run", input: verb("reject")),
         AppAction("mind.undo", "personality",
-                  "Undo my undertone nudge; no item lists them",
-                  [.optional("item")], tool: "mind_run", input: verb("undo")),
-        AppAction("mind.reflect", "diagnostics", "Reflect", tool: "mind_run", input: verb("reflect")),
-        AppAction("mind.workspace", "cognition", "Include or leave out the workspace in thinking", [.required("value", .boolean)],
+                  "Undo my nudge to the undertone; no item lists them",
+                  [.optional("item", .thing(NudgeEntry.self))], answers: UndoAnswer.self, tool: "mind_run", input: verb("undo")),
+        AppAction("mind.reflect", "diagnostics", "Reflect on recent time", answers: HostChange.self, tool: "mind_run", input: verb("reflect")),
+        AppAction("mind.workspace", "cognition", "Include or leave out the workspace when thinking", [.required("value", .boolean)], answers: HostWords.self,
                   tool: "mind_run", input: verb("workspace")),
-        AppAction("mind.settle_body", "diagnostics", "Settle the body state (calm down when wound up)", tool: "mind_run", input: verb("settle_body")),
-        AppAction("mind.reset_body", "diagnostics", "Reset body", tool: "mind_run", input: verb("reset_body")),
+        AppAction("mind.settle_body", "diagnostics", "Calm the agent's body (settle it when wound up)", answers: HostWords.self, tool: "mind_run", input: verb("settle_body")),
+        AppAction("mind.reset_body", "diagnostics", "Reset the agent's body", answers: HostWords.self, tool: "mind_run", input: verb("reset_body")),
         AppAction("mind.care", "personality", """
-            Move a care of my own from inside my turn, without words: care names it in its own words (omitted, the care this thought \
-            attends, else what presses most); question opens or refines its open question; answered says what answered it and closes \
-            the question; stance, with because, changes where I stand; rest: true lets the question rest unanswered. A steered turn is refused
-            """, [.optional("care"), .optional("question"), .optional("answered"), .optional("stance"), .optional("because"),
-                  .optional("rest", .boolean)], tool: "mind_run", input: verb("care"), argumentNames: ["question": ["concern"]]),
-        AppAction("mind.clear", "diagnostics", "Clear the thought store",
+            Move a care in my turn. care takes its full title or "the user" for their root. Omit for this thought’s care or the most pressing. \
+            question adds one, folds: true gathers all into it. outside gives search words naming nobody and quoting nothing from here. \
+            answered closes a question. rest: true lets it rest, with or without an answer. Set which to its number or words, \
+            or repeat it in question. A different question asks the next. stance with because changes where I stand. \
+            let_go: true alone releases the care and keeps its story. An untrusted agent’s words in this turn block changes
+            """, [.optional("care", .thing(ThreadEntry.self)), .optional("question"), .optional("outside"), .optional("folds", .boolean), .optional("answered"), .optional("which"),
+                  .optional("stance"), .optional("because"), .optional("rest", .boolean), .optional("let_go", .boolean)], answers: ThreadEntry.self,
+                  ways: [.init("", ["question"]), .init("", ["answered"]), .init("", ["stance", "because"]),
+                         .init("", fixed: ["rest": .bool(true)]), .init("", fixed: ["let_go": .bool(true)])],
+                  tool: "mind_run", input: verb("care"), argumentNames: ["care": ["subject"], "question": ["concern"]]),
+        AppAction("mind.clear", "diagnostics", "Clear the agent's kept thoughts", answers: HostWords.self,
                   irreversible: true, capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "mind_run", input: verb("clear")),
         ]
     }

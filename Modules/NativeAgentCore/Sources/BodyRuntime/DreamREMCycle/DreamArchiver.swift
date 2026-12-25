@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import MindCore
 import PersistenceCore
 // Blueprint: | `DreamArchiver.swift` | Rest aged dreams in place while holding the dream reservation |
@@ -23,9 +24,7 @@ public actor DreamArchiver {
             throw DreamREMCycleError.underlying("dream settlement holds the diary; archival remains owed")
         }
         defer { reservation.release() }
-        let day = ISO8601DateFormatter()
-        day.formatOptions = [.withFullDate]
-        return try await MemoryStore.resolvedStorage(dataRoot: dataRoot).restDreams(through: day.string(from: cutoff)) { text in
+        return try await MemoryStore.resolvedStorage(dataRoot: dataRoot).restDreams(through: NativeTimestampFormat.calendarDay(cutoff, timeZone: .gmt)) { text in
             DreamClaim.read(in: text).allSatisfy { $0.unavailable == nil }
         }
     }

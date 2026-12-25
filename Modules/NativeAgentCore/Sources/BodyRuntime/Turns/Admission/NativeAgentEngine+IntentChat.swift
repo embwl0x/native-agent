@@ -6,10 +6,10 @@ import MacNerves
 import ProviderRouting
 import SenseCore
 
-// Blueprint: | `NativeAgentEngine+IntentChat.swift` | `NativeAgentEngine.replyToIntent`; Capture location before queue admission |
+// Blueprint: | `NativeAgentEngine+IntentChat.swift` | `NativeAgentEngine.replyToIntent`; Capture location before queue admission; files come already read by the tray's rules |
 
 extension NativeAgentEngine {
-    public func replyToIntent(_ message: String) async throws -> String {
+    public func replyToIntent(_ message: String, attachments: [MultimodalAttachment] = []) async throws -> String {
         let snapshot = try await providers.routing.checkedProviderSnapshot()
         guard let selection = snapshot.routing.preferences["chat"] else {
             throw ProviderRoutingError.underlying("canonical routing snapshot is incomplete")
@@ -32,10 +32,11 @@ extension NativeAgentEngine {
         var turn = Turn(dataRoot: dataRoot, session: sessionID)
         turn.envelope = .native("intent:chat")
         turn.macContinuation = takeover
+        turn.messageAttribution = MessageAttribution(.owner, relay: .init(surface: "siri"))
         let request = TurnRequest(
             message: message, sessionID: sessionID, model: selection.model, reasoningEffort: selection.reasoningEffort,
-            fileAccess: "auto", attachments: [], persona: nil, surface: "chat", suppressUserAppend: false,
-            replacementAssistantMessageID: nil, serviceTier: selection.serviceTier, threadKind: .direct)
+            fileAccess: "auto", attachments: attachments, persona: nil, surface: "chat", suppressUserAppend: false,
+            attribution: turn.messageAttribution, replacementAssistantMessageID: nil, serviceTier: selection.serviceTier, threadKind: .direct)
         let admitted = try await TurnAdmission.withStopRegistration(turn: turn, sessionID: sessionID) { held in
             try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: sessionID,
                 arrival: request.arrival(.shown), turn: held) { held in

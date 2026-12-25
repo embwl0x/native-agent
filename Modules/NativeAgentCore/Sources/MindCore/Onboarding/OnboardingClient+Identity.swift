@@ -6,7 +6,7 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `OnboardingClient+Identity.swift` | Checked identity, whether a USER held in mind was authored, and the shared manifest/byte writer |
 extension OnboardingClient {
-    static func nameRefusal(agent: String, user: String) -> OnboardingCompleteResult? {
+    static func identityRefusal(agent: String, user: String, personaType: String) -> OnboardingCompleteResult? {
         if let message = NativeAgentIdentity.nameValidationMessage(agent) {
             return OnboardingCompleteResult(ok: false,
                 error: agent.isEmpty ? "missing_agent_name" : "invalid_agent_name", detail: message)
@@ -15,6 +15,9 @@ extension OnboardingClient {
         catch {
             return OnboardingCompleteResult(ok: false,
                 error: user.isEmpty ? "missing_user_name" : "invalid_user_name", detail: error.localizedDescription)
+        }
+        guard PersonaTemplates.validTypes.contains(personaType) else {
+            return OnboardingCompleteResult(ok: false, error: "invalid_persona_type")
         }
         return nil
     }
@@ -33,7 +36,15 @@ extension OnboardingClient {
         return SHA256Hex.of(Data(components.joined(separator: "\u{0}").utf8))
     }
     static func userAuthored(_ document: String) -> Bool {
-        (try? UserMDGenerator.documentLayout(document).authored) ?? true
+        (try? UserPicture.documentLayout(document).authored) ?? true
+    }
+    static func readTransaction<Manifest: Decodable>(_ type: Manifest.Type, at path: URL, label: String) throws -> Manifest? {
+        guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else { return nil }
+        let data: Data
+        do { data = try Data(contentsOf: path) }
+        catch { throw OnboardingError.ioFailure("read \(label) failed: \(error.localizedDescription)") }
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch { throw OnboardingError.ioFailure("\(label) is malformed; preserving it for recovery") }
     }
     static func writeTransaction<Manifest: Encodable>(
         _ manifest: Manifest,
@@ -55,8 +66,7 @@ extension OnboardingClient {
         }
     }
     static func ensureCommitted(_ intent: OnboardingTargetIntent, to path: URL) throws {
-        let fm = FileManager.default
-        if fm.fileExists(atPath: path.path) {
+        if try NativeAgentPublicSafety.onboardingEntryExists(at: path) {
             let current: Data
             do {
                 current = try Data(contentsOf: path)
@@ -69,10 +79,11 @@ extension OnboardingClient {
                 return
             }
             guard let base = intent.baseSHA256, currentHash == base else {
-                throw OnboardingError.conflict("\(path.path) changed on this Mac after setup began.")
+                let changed = intent.role == "profile" ? "Our saved names" : "The setup record"
+                throw OnboardingError.conflict("\(changed) changed after setup began.")
             }
         } else if intent.baseSHA256 != nil {
-            throw OnboardingError.conflict("\(path.path) was removed on this Mac after setup began.")
+            throw OnboardingError.conflict("Our saved names went missing after setup began.")
         }
         if intent.role == "profile" {
             do { try PersonaEngine.atomicWriteText(intent.content, to: path) }

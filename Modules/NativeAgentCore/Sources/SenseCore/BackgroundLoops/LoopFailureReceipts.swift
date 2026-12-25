@@ -119,17 +119,6 @@ extension LoopScheduler {
         return false
     }
 
-    static func isRetriedNetworkError(_ error: String) -> Bool {
-        if isOfflineError(error) { return true }
-        let e = error.lowercased()
-        if e.contains("nsurlerrordomain"), ["-1001", "-1003", "-1004", "-1005", "-1009"].contains(where: {
-            e.contains("code=\($0)") || e.contains("code \($0)") || e.contains("error \($0)")
-        }) { return true }
-        if ["the request timed out", "could not connect to the server",
-            "a server with the specified hostname could not be found"].contains(where: e.contains) { return true }
-        return e.range(of: #"(server status|http) 5\d\d"#, options: .regularExpression) != nil
-    }
-
     internal func appendFailureReceipt(loopId: String, error: String) async {
         guard !Self.isOfflineError(error) else { return }
         let trimmed = error.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -165,16 +154,6 @@ extension LoopScheduler {
         }
     }
 
-    private func recordFailureOutcome(
-        loopId: String, error: String
-    ) async {
-        if !Self.isOfflineError(error) {
-            consecutiveFailures[loopId, default: 0] += 1
-        }
-        failureRecoveryProbePending.insert(loopId)
-        if !Self.isRetriedNetworkError(error) { await failureOutcome?(loopId, error) }
-    }
-
     func recordFailure(
         loopId: String, error: String
     ) async {
@@ -184,11 +163,11 @@ extension LoopScheduler {
         st.lastTickAt = now
         st.tickCount += 1
         st.lastOutcome = .failed(error: error)
-        st.nextTickAt = (loops[loopId]?.loop.wake.period).map { now.addingTimeInterval($0) }
         states[loopId] = st
         await recordDurableRun(loopId: loopId, at: now)
         await appendFailureReceipt(loopId: loopId, error: error)
-        await recordFailureOutcome(loopId: loopId, error: error)
+        if !Self.isOfflineError(error) { consecutiveFailures[loopId, default: 0] += 1 }
+        tellHealth()
     }
 
     func recordResult(
@@ -205,15 +184,10 @@ extension LoopScheduler {
         }
         st.lastTickAt = now
         st.tickCount += 1
-        st.nextTickAt = (loops[loopId]?.loop.wake.period).map { (startedAt ?? now).addingTimeInterval($0) }
         states[loopId] = st
+        tellHealth()
         guard completedWork else { return }
         await recordDurableRun(loopId: loopId, at: startedAt ?? now)
         consecutiveFailures[loopId] = 0
-        if failureRecoveryProbePending.contains(loopId),
-           let recovery = failureRecoveryPush,
-           await recovery(loopId, now) {
-            failureRecoveryProbePending.remove(loopId)
-        }
     }
 }

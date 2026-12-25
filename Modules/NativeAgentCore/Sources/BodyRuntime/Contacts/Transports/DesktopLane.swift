@@ -7,7 +7,7 @@ package final class DesktopLane: Sendable {
     static let shared = DesktopLane()
 
     static func askedByUser(_ turn: Turn) -> Bool { turn.askedByUser }
-    static var personHere: Bool { MacPersonInput.presence()?.here != false }
+    static var personHere: Bool { MacPersonInput.presence().here }
 
     enum Admission {
         case admitted(Ticket)

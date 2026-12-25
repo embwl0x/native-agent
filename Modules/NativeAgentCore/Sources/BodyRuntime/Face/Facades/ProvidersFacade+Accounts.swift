@@ -67,7 +67,7 @@ extension ProvidersFacade {
                 try ProvidersFacade.connections(from: snapshot)
             }.value.map { account in
                 var account = account
-                if !refreshCatalog, asking.contains(account.provider_id), account.offeredModels.isEmpty {
+                if !refreshCatalog, asking.contains(account.provider_id), account.auth_status.eligible, account.offeredModels.isEmpty {
                     account.models_note = FirstPartyModelDiscovery.askingSentence(route: account.provider_id)
                 }
                 return account
@@ -110,6 +110,7 @@ extension ProvidersFacade {
     }
 
     func publishCommittedRouting(_ routing: ProviderRoutingSnapshot) async {
+        if let settings, settings.routing.revision > routing.revision { return }
         settingsReads.write {}
         retireSessionReads()
         guard let settings else { return }
@@ -135,40 +136,6 @@ extension ProvidersFacade {
 }
 
 extension ProvidersFacade {
-    public struct SurfaceModelChoice: Identifiable, Hashable, Sendable {
-        public let id: String
-        public let name: String
-        public let defaultReasoningEffort: String
-        public let supportedReasoningEfforts: [String]
-        public let reasoningCapabilitiesKnown: Bool
-        public let supportsFast: Bool
-
-        public init(id: String, name: String, defaultReasoningEffort: String,
-                    supportedReasoningEfforts: [String], supportsFast: Bool,
-                    reasoningCapabilitiesKnown: Bool) {
-            self.id = id
-            self.name = name
-            self.defaultReasoningEffort = defaultReasoningEffort
-            self.supportedReasoningEfforts = supportedReasoningEfforts
-            self.reasoningCapabilitiesKnown = reasoningCapabilitiesKnown
-            self.supportsFast = supportsFast
-        }
-    }
-
-    public nonisolated static func modelsForProvider(_ providerId: String, providers: [ProviderInfo]) -> [SurfaceModelChoice] {
-        guard let provider = providers.first(where: { $0.provider_id == providerId }) else { return [] }
-        return provider.models.map {
-            SurfaceModelChoice(
-                id: $0.id,
-                name: $0.name,
-                defaultReasoningEffort: $0.default_reasoning_effort ?? "",
-                supportedReasoningEfforts: $0.supported_reasoning_efforts ?? [],
-                supportsFast: $0.supports_fast == true,
-                reasoningCapabilitiesKnown: $0.supported_reasoning_efforts != nil
-            )
-        }
-    }
-
     private nonisolated static let dynamicCatalogProviders: Set<String> = ["openrouter", "moonshot"]
 
     private nonisolated static func savedModelIsKnownAbsent(providerId: String, model: String, providers: [ProviderInfo], dataRoot: URL) -> Bool {
@@ -221,62 +188,18 @@ extension ProvidersFacade {
 
 }
 extension ProvidersFacade {
-    public nonisolated static func reasoningOptions(
-        from catalog: ModelCatalogResponse?, selectedModel: ModelCatalogItem?
-    ) -> [ReasoningEffortOption] {
-        guard let supported = selectedModel?.supportedReasoningEfforts else { return [] }
-        let catalogOptions = Dictionary(
-            (catalog?.reasoningEfforts ?? []).map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first })
+    nonisolated static func effortLabels(_ catalog: ModelCatalogResponse?) -> [String: ReasoningEffortOption] {
+        Dictionary((catalog?.reasoningEfforts ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    nonisolated static func reasoningOptions(_ supported: [String], labels: [String: ReasoningEffortOption]) -> [ReasoningEffortOption] {
         return supported.map { effort in
-            catalogOptions[effort] ?? ReasoningEffortOption(
+            labels[effort] ?? ReasoningEffortOption(
                 id: effort,
                 label: effort == "xhigh" ? "XHigh" : effort.capitalized,
                 description: nil
             )
         }
-    }
-
-    public nonisolated static func modelOptions(providers: [ProviderInfo], providerID: String, current: String, limit: Int = 80) -> [ModelCatalogItem] {
-        let sourceModels = providerModels(providers: providers, providerID: providerID)
-        var seen: Set<String> = []
-        var models: [ModelCatalogItem] = []
-
-        if let currentModel = sourceModels.first(where: { $0.id == current }), seen.insert(currentModel.id).inserted {
-            models.append(currentModel)
-        } else if !current.isEmpty, seen.insert(current).inserted {
-            models.append(ModelCatalogItem(id: current, displayName: current,
-                description: "Saved model; capabilities unavailable. Reload Providers to read them.", priority: 999))
-        }
-
-        for model in sourceModels {
-            guard seen.insert(model.id).inserted else { continue }
-            models.append(model)
-            if models.count >= limit { break }
-        }
-        return models
-    }
-
-    private nonisolated static func providerModels(providers: [ProviderInfo], providerID: String) -> [ModelCatalogItem] {
-        providers.first { $0.provider_id == providerID }?.models.map { item in
-            ModelCatalogItem(id: item.id, displayName: item.name, description: nil,
-                defaultReasoningEffort: item.default_reasoning_effort,
-                supportedReasoningEfforts: item.supported_reasoning_efforts,
-                supportsFast: item.supports_fast, priority: 0)
-        } ?? []
-    }
-
-    public nonisolated static func reasoningOptions(from catalog: ModelCatalogResponse?, providers: [ProviderInfo], providerID: String,
-        model: String) -> [ReasoningEffortOption] {
-        reasoningOptions(from: catalog, selectedModel: providerModels(providers: providers, providerID: providerID).first { $0.id == model })
-    }
-
-    public nonisolated static func normalizedReasoningEffort(providers: [ProviderInfo], providerID: String, model: String,
-        selected: String) -> String {
-        let selectedModel = providerModels(providers: providers, providerID: providerID).first { $0.id == model }
-        guard selectedModel?.supportedReasoningEfforts != nil else { return selected }
-        return ProviderRouting.normalizedReasoningEffort(
-            preferred: selectedModel?.defaultReasoningEffort, selected: selected)
     }
 }
 
@@ -308,7 +231,7 @@ extension ChatComposerModelGroup {
                     let catalogModel = catalogById[item.id]
                     return ModelCatalogItem(
                         id: item.id,
-                        displayName: item.name,
+                        displayName: item.menuName,
                         description: item.offer_note ?? catalogModel?.description,
                         defaultReasoningEffort: item.default_reasoning_effort,
                         supportedReasoningEfforts: item.supported_reasoning_efforts,
@@ -383,10 +306,10 @@ extension ProvidersFacade {
         configure: @escaping (String, String, String) async throws -> Void,
         reload: @escaping () async -> Void,
         disconnect: @escaping (String) async -> (ok: Bool, detail: String)
-    ) async throws -> @MainActor () async -> JSONValue {
+    ) async throws -> @MainActor () async throws -> JSONValue {
         let retry = " Try again; read \(AppToolExecutor.doorDoctor) if it keeps failing."
         if verb == "cancel_refresh" {
-            return { .object(["status": .string("ok"), "detail": .string(await cancelRefresh())]) }
+            return { try HostWords(await cancelRefresh()).answer(status: "ok") }
         }
         if verb == "refresh_models" {
             return {
@@ -395,7 +318,7 @@ extension ProvidersFacade {
                 let next = JSONValue.object(["tool": .string("app"), "input": .object(["page": .string("providers")])])
                 let scope = "Account status and model lists read back at \(readBack). "
                     + "Times for prior connection checks are shown separately."
-                let providers = refreshed.accounts.map { Self.quietProviderRow($0) }
+                let accounts = refreshed.accounts.map { ProviderEntry($0) }
                 if let detail = refreshed.failure {
                     guard !refreshed.accounts.isEmpty else {
                         return AppToolExecutor.failure("refresh_failed", "The model refresh could not return an account readback. \(detail)." + retry,
@@ -403,7 +326,8 @@ extension ProvidersFacade {
                     }
                     await reload()
                     return AppToolExecutor.failure("refresh_failed", "Some model lists could not be refreshed. \(detail). " + scope + retry,
-                        extra: ["effects": .string("partial"), "accounts": .array(providers), "read_back_at": .string(readBack), "next_call": next])
+                        extra: try ProvidersAnswer(accounts: accounts, detail: nil, readBackAt: readBack).fields()
+                            .merging(["effects": .string("partial"), "next_call": next]) { own, _ in own })
                 }
                 await reload()
                 let listed = refreshed.accounts.filter { $0.auth_status.eligible }.map { "\($0.display_name) \($0.offeredModels.count)" }
@@ -411,13 +335,8 @@ extension ProvidersFacade {
                     : "Current model counts for connected accounts: " + listed.joined(separator: ", ") + "."
                 let unknown = refreshed.accounts.contains { $0.auth_status.state == "unavailable" }
                     ? " Model availability is unknown for unreadable accounts." : ""
-                return .object([
-                    "status": .string("ok"),
-                    "detail": .string("Model-list refresh finished. " + scope + " " + availability + unknown),
-                    "read_back_at": .string(readBack),
-                    "accounts": .array(providers),
-                    "next_call": next,
-                ])
+                return try ProvidersAnswer(accounts: accounts, detail: "Model-list refresh finished. " + scope + " " + availability + unknown,
+                                           readBackAt: readBack).answer(status: "ok")
             }
         }
         let accounts: [ProviderInfo]
@@ -425,7 +344,7 @@ extension ProvidersFacade {
             throw QuietArgumentRefusal(AppToolExecutor.failure("providers_unreadable", "The accounts didn't read (\(error.localizedDescription))." + retry))
         }
         if verb == "list" {
-            return { .object(["status": .string("ok"), "accounts": .array(accounts.map { Self.quietProviderRow($0) })]) }
+            return { try ProvidersAnswer(accounts: accounts.map { ProviderEntry($0) }, detail: nil, readBackAt: nil).answer(status: "ok") }
         }
         let account = try quietProviderAccount(input, in: accounts).get()
         let id = account.provider_id
@@ -441,21 +360,18 @@ extension ProvidersFacade {
                 let verdict = result.verdict
                 let detail: String
                 switch verdict {
-                case .passed: detail = "\(name) works: it answered\(result.model_used.map { " on \($0)" } ?? "")."
+                case .passed:
+                    detail = "\(name) answered the check." + (result.error.map { " " + NativeAppSecretRedactor.redactText($0) } ?? "")
                 case .failed:
-                    let problem = NativeAppSecretRedactor.redactText(result.error ?? result.detail ?? "error")
-                    detail = "\(name) did not work: \(problem). A rejected key or expired sign-in is for the user to fix: "
-                        + "ask them to reconnect \(name) in Providers."
+                    let problem = NativeAppSecretRedactor.redactText(result.error ?? result.detail ?? "The check failed.")
+                    detail = result.cause.flatMap(ProviderFailure.decoded) == .authExpired
+                        ? "\(name) rejected the saved connection. Ask the user to reconnect in Providers." : problem
                 case .missingCredential: detail = "\(name) needs an API key before its connection can be tested."
                 case .unsupported: detail = "\(name) has no connection test, so nothing was checked. \(result.detail ?? "")"
                 case .unrecognized: detail = "The connection test for \(name) returned an unrecognized result."
                 }
-                var body: [String: JSONValue] = [
-                    "status": .string("ok"), "provider": .string(id), "tested": .bool(verdict.tested),
-                    "works": verdict.tested ? .bool(verdict == .passed) : .null, "detail": .string(detail),
-                ]
-                if let model = result.model_used { body["model_used"] = .string(model) }
-                return .object(body)
+                return try ProviderTestAnswer(works: verdict.tested ? verdict == .passed : nil, tested: verdict.tested, id: id, name: name,
+                                              modelUsed: result.model_used, detail: detail).answer(status: "ok")
             }
         case "set_default_model":
             if let refusal = quietFallbackModelRefusal(account, input) { throw refusal }
@@ -478,11 +394,8 @@ extension ProvidersFacade {
                         extra: ["effects": .string("unknown")])
                 }
                 await reload()
-                return .object([
-                    "status": .string("ok"), "provider": .string(id), "changed": .bool(old != model),
-                    "old_value": .string(old), "new_value": .string(model),
-                    "detail": .string("\(name) now falls back to \(model) wherever no other model is chosen for it."),
-                ])
+                return try ProviderEntry(account, connected: account.auth_status.eligible, fallbackModel: model, authState: account.auth_status.state,
+                    detail: "\(name) now falls back to \(model) wherever no other model is chosen for it.", changed: old != model).answer(status: "ok")
             }
         case "disconnect":
             return {
@@ -490,30 +403,16 @@ extension ProvidersFacade {
                 guard outcome.ok else {
                     return AppToolExecutor.failure("disconnect_failed",
                         "\(outcome.detail) app {page:\"providers\"} shows where \(name) stands.",
-                        extra: ["provider": .string(id), "effects": .string("unknown")])
+                        extra: ["id": .string(id), "effects": .string("unknown")])
                 }
                 BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: "provider.disconnect \(id)",
                                        sessionID: input["__session_id"]?.scalarText,
                                        dataRoot: dataRoot)
-                return .object(["status": .string("ok"), "provider": .string(id), "changed": .bool(true),
-                                "detail": .string("\(name) is disconnected. \(outcome.detail) Signing back in is the owner's.")])
+                return try ProviderEntry(account, connected: false, fallbackModel: account.default_model, authState: "disconnected",
+                    detail: "\(name) is disconnected. \(outcome.detail) Signing back in is the owner's.", changed: true).answer(status: "ok")
             }
         default:
             throw QuietArgumentRefusal(AppToolExecutor.failure("unknown_verb", "No provider verb is called \(verb)."))
         }
-    }
-
-    private static func quietProviderRow(_ account: ProviderInfo) -> JSONValue {
-        var row: [String: JSONValue] = [
-            "id": .string(account.provider_id),
-            "name": .string(account.display_name),
-            "connected": .bool(account.auth_status.eligible),
-            "state": .string(account.auth_status.state),
-            "detail": .string(account.auth_status.detail),
-            "fallback_model": .string(account.default_model ?? ""),
-            "models": .array(account.auth_status.eligible ? account.offeredModels.map { .string($0.id) } : []),
-        ]
-        if let note = account.models_note { row["models_note"] = .string(note) }
-        return .object(row)
     }
 }

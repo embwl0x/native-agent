@@ -5,7 +5,7 @@ public struct LLMCall: Sendable {
     public enum MemoryPolicyScope: String, Sendable {
         case interpretation = "memory-interpretation"
         case promiseCapture = "memory-promise"
-        case recallJudge = "recall-judge"
+        case counted = "memory-counted"
     }
 
     public var turn: Turn? {
@@ -20,6 +20,7 @@ public struct LLMCall: Sendable {
     public var cacheScope: String?
     public var conversationRequest = false
     package var recordsSessionUsage = false
+    package var measured: (characters: Int, pictureTokens: Int)?
     package var replyPresentation: TurnPresentationModelCall.Reply?
     public var allowsSilentCompletion = false
     public var systemSegments: SystemPromptSegments?

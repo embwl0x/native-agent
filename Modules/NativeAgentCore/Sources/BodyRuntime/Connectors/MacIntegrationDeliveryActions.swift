@@ -45,7 +45,7 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     public func calendarListUpcoming(input: [String: JSONValue]) async throws -> JSONValue {
         let operation = try held()
         return try await LocalPIMConnectorActions.calendarListUpcoming(input: input, handsBack: operation.context.handsBack,
-            includesNextEntry: operation.turn.envelope?.workIdentity == NativeAgentEngine.calendarWatchWork)
+            includesNextEntry: operation.turn.envelope?.workIdentity == NativeAgentEngine.calendarWatchWork, reach: operation.turn.reach)
     }
 
     public func calendarCalendars(input: [String: JSONValue]) async throws -> JSONValue {
@@ -57,7 +57,7 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     }
 
     public func remindersQuery(input: [String: JSONValue]) async throws -> JSONValue {
-        try await LocalPIMConnectorActions.remindersQuery(input: input, handsBack: held().context.handsBack)
+        try await LocalPIMConnectorActions.remindersQuery(input: input, handsBack: held().context.handsBack, reach: held().turn.reach)
     }
 
     public func remindersRead(input: [String: JSONValue]) async throws -> JSONValue {
@@ -89,13 +89,13 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
         }
     }
 
-    public func phoneRequest(input: [String: JSONValue]) async throws -> JSONValue {
+    public func phoneRequest(input: [String: JSONValue], sink: LocalToolImage.Sink?) async throws -> JSONValue {
         let operation = try held()
-        return try await Self.phoneRequest(input: input, deviceSync: deviceSync(), turn: operation.turn, context: operation.context)
+        return try await Self.phoneRequest(input: input, sink: sink, deviceSync: deviceSync(), turn: operation.turn, context: operation.context)
     }
 
     public func contactsSearch(input: [String: JSONValue]) async throws -> JSONValue {
-        try await MacContactsExecutor.search(input: input, context: held().context)
+        try await MacContactsExecutor.search(input: input, context: held().context, reach: held().turn.reach)
     }
 
     public func contactsCreateOrUpdate(input: [String: JSONValue]) async throws -> JSONValue {
@@ -170,46 +170,57 @@ public struct MacIntegrationDeliveryActions: ChatMacIntegrationToolBridge {
     }
 
 
-    public static func phoneRequest(input: [String: JSONValue], deviceSync: DeviceSync, turn: Turn,
+    public static func phoneRequest(input: [String: JSONValue], sink: LocalToolImage.Sink?, deviceSync: DeviceSync, turn: Turn,
                                     context: MacOperationContext) async throws -> JSONValue {
-        guard let kindName = input["kind"]?.stringValue, let kind = PhoneRequest.Kind(rawValue: kindName), !kind.isSettings else {
-            throw DeviceSyncError.underlying(message: "kind must be location.current, photo.pick, or photo.capture.")
+        let kindName = input["kind"]?.stringValue
+        if kindName == "withdraw" {
+            guard let id = input["request_id"]?.stringValue.trimmedNonEmpty, UUID(uuidString: id) != nil else {
+                throw DeviceSyncError.underlying(message: "Taking an ask back needs the request_id it returned.")
+            }
+            try await deviceSync.bridge.phoneRequests.withdraw(id, deadline: context.deadline)
+            return try PhoneAnswer(requestId: id,
+                message: "The phone takes it down when it hears this. An answer already on its way still comes back to me.").answer(status: "withdrawn")
+        }
+        guard let kind = kindName.flatMap(PhoneRequest.Kind.init(rawValue:)), kind.isAsk else {
+            throw DeviceSyncError.underlying(message: "kind must be location.current, photo.pick, photo.capture, or withdraw.")
         }
         if let params = input["params"], params != .null, params != .object([:]) {
             throw DeviceSyncError.underlying(message: "These phone requests take empty params.")
         }
-        let wait: Int
-        if let value = input["wait_seconds"], value != .null {
-            guard case .int(let seconds) = value, (1...120).contains(seconds) else {
-                throw DeviceSyncError.underlying(message: "wait_seconds must be 1–120.")
-            }
-            wait = Int(seconds)
-        } else { wait = 60 }
+        let given = input["wait_seconds"] ?? .null, asked = AskedWait(given, least: 1, longest: 120)
+        guard asked != nil || given == .null else { throw DeviceSyncError.underlying(message: "wait_seconds must be 1–120.") }
+        let stay = asked?.seconds ?? 60
         guard try PairedPhoneStore.pairedCountChecked(at: deviceSync.dataRoot.appendingPathComponent("paired_phones.json")) > 0 else {
             throw DeviceSyncError.underlying(message: "No paired phone. Pair an iPhone in NativeAgent before asking it for location or a photo.")
         }
-        let request = PhoneRequest(kind: kind, waitSeconds: wait)
-        try await MacPhoneRequestChannel.recordIssued(request, turn: turn, dataRoot: deviceSync.dataRoot)
+        let request = PhoneRequest(ask: kind, why: (input["why"]?.stringValue.trimmedNonEmpty).map { String($0.prefix(200)) })
         let bridge = await deviceSync.bridge
-        let reply = try await bridge.phoneRequests.request(request, deadline: context.deadline)
-        let result = try JSONDecoder().decode(PhoneRequestResult.self, from: Data(reply.text.utf8))
-        var output: [String: JSONValue] = [
-            "request_id": .string(result.requestID), "status": .string(result.status.rawValue),
-            "values": .object(result.values.mapValues { .string($0) })
-        ]
-        if let message = result.message { output["message"] = .string(message) }
+        let held = try await bridge.phoneRequests.ask(request, turn: turn, stay: .seconds(stay), deadline: context.deadline)
+        guard let result = held.reply else {
+            let waiting = try PhoneAnswer(requestId: request.id, message: """
+                The ask stands on the phone until the user answers it or I take it back with kind withdraw. The answer returns to this \
+                conversation on its own; do not ask again.
+                """, alert: held.alert).answer(status: "waiting")
+            return asked?.telling(waiting) ?? waiting
+        }
+        var told = PhoneAnswer(requestId: result.requestID, values: result.values, message: result.message)
         if result.status == .completed, kind == .pickPhoto || kind == .capturePhoto {
-            guard let data = MacPhoneRequestChannel.validPhoto(reply) else {
+            let root = deviceSync.dataRoot
+            guard let bytes = try ZoneHand.photo(request.id, root: root) else {
                 throw DeviceSyncError.underlying(message: "The phone result had no valid photo attachment.")
             }
-            let path = try MacPhoneRequestChannel.keepPhoto(data, requestID: request.id, dataRoot: deviceSync.dataRoot)
-            let vision = LocalToolImage.showProducedImage(at: URL(fileURLWithPath: path), name: "phone-photo.jpg", sink: nil)
-            output["attachments"] = .array([.object([
-                "type": .string("image"), "mime": .string("image/jpeg"), "path": .string(path),
-                "byteSize": .int(Int64(data.count)), "shownToModel": .bool(vision.shown), "visionNote": .string(vision.note)
-            ])])
+            let path = ZoneHand.photoURL(request.id, root).path
+            let shown: (Bool, String)
+            do {
+                if try TrustCenter(dataRoot: root).loadMultimodalPolicyChecked().vision_api_calls {
+                    let given = LocalToolImage.deliver(bytes, name: "phone-photo.jpg", sink: sink).objectValue ?? [:]
+                    let seen = given["image_pixels"]?.boolValue == true
+                    shown = (seen, seen ? "Shown below." : given["error"]?.stringValue ?? "Image unseen.")
+                } else { shown = (false, "Image understanding is off.") }
+            } catch { shown = (false, error.localizedDescription) }
+            told.pictures = [PictureFile(path: path, mime: "image/jpeg", byteSize: bytes.count, shown: shown)]
         }
-        return .object(output)
+        return try told.answer(status: result.status.rawValue)
     }
 
 }
@@ -233,7 +244,7 @@ public struct MacNotificationPosting: NotificationPosting {
         switch outcome {
         case .delivered:
             authorization = result.authorizationStatus == "provisional" ? .provisional : .authorized
-        case .deferred, .unknown:
+        case .deferred, .waiting, .unknown:
             authorization = nil
         case .notDelivered, .suppressed:
             throw MacControlError.notificationFailed(result.error ?? result.delivery)

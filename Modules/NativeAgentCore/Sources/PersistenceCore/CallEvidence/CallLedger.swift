@@ -1,14 +1,15 @@
 import CryptoKit
 import Foundation
+import NativeAgentShared
 // Blueprint: | `CallLedger.swift` | `CallLedger`: the metadata a receipt's nested call keeps, its result's measured identity and bounded shape (types, counts and identifier-shaped key names, never content), and its artifacts |
 
 public enum CallLedger {
     public static let kept: Set<String> = [
         "n", "line", "step", "run", "call", "ids", "version", "card_id", "reason_given",
         "status", "reason", "detail", "expected", "execution", "effects", "changed", "side_effects",
-        "try_instead", "remedy", "argument_path", "argument_form", "understood", "next_call",
-        "read_only", "irreversible", "effect", "captured", "would_card", "approver", "would_hand_back",
-        "result_bytes", "result_digest", "artifacts", "exact_read",
+        "try_instead", "remedy", "argument_path", "argument_form", "understood", "next_call", "undo",
+        "read_only", "irreversible", "did", "came", "captured", "would_card", "approver", "would_hand_back",
+        "result_bytes", "result_digest", "artifacts", "exact_read", "message_facts",
     ]
 
     public static func replayed(_ row: JSONValue) -> JSONValue {
@@ -42,7 +43,7 @@ public enum CallLedger {
 
     public static func measured(_ result: JSONValue) throws -> [String: JSONValue] {
         let bytes = try result.serializedData(pretty: false)
-        let digest = SHA256.hash(data: bytes).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256Hex.encode(SHA256.hash(data: bytes).prefix(8))
         return ["result_bytes": .int(Int64(bytes.count)), "result_digest": .string(digest)]
     }
 

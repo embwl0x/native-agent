@@ -1,4 +1,5 @@
 import NativeAgentShared
+import SenseCore
 import Foundation
 import DeskCore
 import NativeAgentCore
@@ -28,7 +29,7 @@ struct AgentWorkSession {
     }
 
     private static func bridgeSender(sessionID: String, dataRoot: URL) throws -> (sender: String, topic: String)? {
-        guard NativeAgentChatSessionID.normalizedPathComponent(sessionID) != nil else { return nil }
+        guard WorkConversation.handle(sessionID) == nil, NativeAgentChatSessionID.normalizedPathComponent(sessionID) != nil else { return nil }
         let url = dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl")
         let handle: FileHandle
         do { handle = try FileHandle(forReadingFrom: url) }
@@ -52,7 +53,7 @@ struct AgentWorkSession {
             }
             guard case .object(let row) = try JSONValue.parse(Data(line)) else { throw CocoaError(.fileReadCorruptFile) }
             let speech = ContactThread.Line(row)
-            guard speech.role == "user" else { continue }
+            guard !speech.isWorkCopy, speech.role == "user" else { continue }
             let origin = (speech.metadata["origin"]?.objectValue ?? [:])
             let envelope = (speech.metadata["envelope"]?.objectValue ?? [:])
             guard let surface = origin["surface"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? envelope["surface"]?.stringValue.flatMap({ $0.isEmpty
@@ -89,14 +90,10 @@ struct AgentWorkSession {
         return found
     }
 
-    static func people(dataRoot: URL) throws -> [(agent: String, name: String)] {
-        try AgentScreen.contacts(identity: AgentContactIdentity(dataRoot: dataRoot)).map { ($0.id, $0.name) }
-    }
-
     static func sessions(with agent: String, dataRoot: URL) throws -> [Self] {
-        let people = try people(dataRoot: dataRoot)
         let identity = try AgentContactIdentity(dataRoot: dataRoot)
-        return try all(dataRoot: dataRoot).filter { identity.canonical($0.sender) == identity.canonical(agent)
-            && people.contains(where: { identity.canonical($0.agent) == identity.canonical(agent) }) }
+        let target = identity.canonical(agent)
+        guard AgentScreen.contacts(identity: identity).contains(where: { identity.canonical($0.id) == target }) else { return [] }
+        return try all(dataRoot: dataRoot).filter { identity.canonical($0.sender) == target }
     }
 }

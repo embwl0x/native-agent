@@ -6,7 +6,7 @@ import MindCore
 import SenseCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `NativeAgentEngine+Tools.swift` | Construct and serve scoped engine app doors |
+// Blueprint: | `NativeAgentEngine+Tools.swift` | Construct and serve scoped engine app doors; what the body asks through one with no turn behind it is marked as its own doing |
 
 extension NativeAgentEngine {
     nonisolated func callReadPart(id: String, input: JSONValue, actions: Set<String>, origin: String) async throws -> JSONValue {
@@ -78,9 +78,13 @@ extension NativeAgentEngine {
         execution.wake = wake
         execution.invocation.deskContinuation = continuation
         execution.admitModel = admitModel
-        return try await tools.withAuthoredProgramHost(surface: surface, turn: turn, execution: execution) { turn, execution in
-            guard let host = execution.host else { throw PartError.invalid("The part door has no host.") }
-            return try await operation(PartDoor(turn: turn, host: host, dispatch: perform, execution: execution))
+        let itself = parent == nil && envelope.agent == "self" ? envelope.workIdentity : nil
+        let served = execution
+        return try await TurnTraceContext.$automaticOrigin.withValue(itself ?? TurnTraceContext.automaticOrigin) {
+            try await tools.withAuthoredProgramHost(surface: surface, turn: turn, execution: served) { turn, execution in
+                guard let host = execution.host else { throw PartError.invalid("The part door has no host.") }
+                return try await operation(PartDoor(turn: turn, host: host, dispatch: perform, execution: execution))
+            }
         }
     }
 }

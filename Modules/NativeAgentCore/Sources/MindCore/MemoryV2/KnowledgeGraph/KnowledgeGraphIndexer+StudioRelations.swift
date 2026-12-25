@@ -53,37 +53,18 @@ extension KnowledgeGraphIndexer {
         )
         return try await dbPool.write { db in
             var idByKey: [String: String] = [:]
-            for key in works.keys.sorted() {
-                guard let work = works[key] else { continue }
-                idByKey[key] = try Self.upsertStudioEntity(
-                    db,
-                    key: key,
-                    name: work.name,
-                    type: Self.studioWorkEntityType,
-                    summary: work.summary,
-                    mentionCount: work.entryIDs.count,
-                    firstSeen: work.firstSeen,
-                    lastSeen: work.lastSeen,
-                    now: stamp,
-                    claimedIDs: Set(idByKey.values),
-                    reservedDerivedIDs: reservedDerivedIDs
-                )
-            }
-            for key in creators.keys.sorted() {
-                guard let creator = creators[key] else { continue }
-                idByKey[key] = try Self.upsertStudioEntity(
-                    db,
-                    key: key,
-                    name: creator.name,
-                    type: Self.studioCreatorEntityType,
-                    summary: nil,
-                    mentionCount: creator.entryIDs.count,
-                    firstSeen: creator.firstSeen,
-                    lastSeen: creator.lastSeen,
-                    now: stamp,
-                    claimedIDs: Set(idByKey.values),
-                    reservedDerivedIDs: reservedDerivedIDs
-                )
+            var claimedIDs = Set<String>()
+            for (nodes, type) in [(works, Self.studioWorkEntityType), (creators, Self.studioCreatorEntityType)] {
+                for key in nodes.keys.sorted() {
+                    guard let node = nodes[key] else { continue }
+                    guard let id = try Self.upsertStudioEntity(
+                        db, key: key, name: node.name, type: type, summary: node.summary,
+                        mentionCount: node.entryIDs.count, firstSeen: node.firstSeen, lastSeen: node.lastSeen,
+                        now: stamp, claimedIDs: claimedIDs, reservedDerivedIDs: reservedDerivedIDs
+                    ) else { continue }
+                    idByKey[key] = id
+                    claimedIDs.insert(id)
+                }
             }
             var edgesWritten = 0
             var creatorIDsByWorkID: [String: Set<String>] = [:]
@@ -138,48 +119,6 @@ extension KnowledgeGraphIndexer {
                 edgesWritten: edgesWritten,
                 unresolvedRelations: unresolved
             )
-        }
-    }
-
-
-    public func unjournaledWorkCandidates(
-        journaledWorks: Set<String>
-    ) async throws -> [StudioEncounterCandidate] {
-        let dbPool: DatabasePool
-        do {
-            dbPool = try await KnowledgeGraphPoolCache.shared.pool(at: sqlitePath)
-        } catch KnowledgeGraphPoolCache.PoolError.databaseMissing {
-            return []
-        }
-        let workType = Self.studioWorkEntityType
-        let creatorRelation = Self.studioCreatedByRelationType
-        return try await dbPool.read { db in
-            let rows = try Row.fetchCursor(db, sql: """
-                SELECT e.id AS id, e.name AS name,
-                       (SELECT c.name FROM kg_relationships r
-                          JOIN kg_entities c ON c.id = r.to_id
-                         WHERE r.from_id = e.id AND r.type = ?
-                         LIMIT 1) AS creator
-                FROM kg_entities e
-                WHERE lower(e.type) = lower(?)
-                  AND TRIM(COALESCE(e.name, '')) <> ''
-                ORDER BY e.first_seen ASC, e.id ASC
-                """, arguments: [creatorRelation, workType])
-            var candidates: [StudioEncounterCandidate] = []
-            while candidates.count < 20, let row = try rows.next() {
-                let name = Self.studioClean(row["name"] ?? "")
-                guard !name.isEmpty else { continue }
-                let creator = (row["creator"] as String?).map(Self.studioClean)
-                guard !journaledWorks.contains(StudioStore.journaledWorkIdentity(
-                    title: name, creator: creator)) else { continue }
-                candidates.append(StudioEncounterCandidate(
-                    source: .unjournaledWork,
-                    title: name,
-                    creator: creator,
-                    originID: row["id"] ?? name
-                ))
-            }
-            return candidates
         }
     }
 
@@ -275,7 +214,7 @@ extension KnowledgeGraphIndexer {
 
     static func studioEntityID(forKey key: String) -> String {
         let digest = SHA256.hash(data: Data(key.utf8))
-        return "studio_" + digest.map { String(format: "%02x", $0) }.joined().prefix(16)
+        return "studio_" + SHA256Hex.encode(digest).prefix(16)
     }
 
     static func studioClean(_ value: String) -> String {
@@ -314,7 +253,7 @@ extension KnowledgeGraphIndexer {
             if derivedRowExists { return derivedID }
             let row = try Row.fetchOne(db, sql: """
                 SELECT id FROM kg_entities
-                WHERE lower(name) = lower(?) AND lower(type) = lower(?)
+                WHERE kg_identity(name) = kg_identity(?) AND lower(type) = lower(?)
                 ORDER BY mention_count DESC, last_seen DESC
                 LIMIT 1
                 """, arguments: [name, type])

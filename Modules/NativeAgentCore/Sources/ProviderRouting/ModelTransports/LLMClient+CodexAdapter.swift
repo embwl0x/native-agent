@@ -305,8 +305,10 @@ private struct CodexUsageEvents {
 }
 
 public final class CodexProcess: LLMTransport {
+    public var requiresNetworkPath: Bool { true }
     public static let toolWire = ProviderToolWire.textMarkers
     public static let carriesImages = true
+    public func openConnection() async {}
     public func requestOutputTokens(model: String, call: LLMCall) throws -> Int { 0 }
 
     public let providerId: String = "codex"
@@ -338,13 +340,21 @@ public final class CodexProcess: LLMTransport {
     }
 
     static func classifyCodexFailure(exitCode: Int32, stdout: String, stderr: String) -> Error {
-        let detail = boundedCodexTail(stderr.isEmpty ? stdout : stderr)
+        let diagnostic = stderr.isEmpty ? stdout : stderr
+        let detail = boundedCodexTail(diagnostic)
         func textFailure() -> LLMError {
             classifyCodexTextFailure(exitCode: exitCode, hay: (stderr + "\n" + stdout).lowercased(), detail: detail)
         }
-        guard let status = codexErrorStatus(stderr) else { return textFailure() }
-        let cause = ProviderFailure.codexHTTPFailure(status: status, textFailure: textFailure())
-        return ProviderFailure.Diagnostic(cause: cause, detail: "Codex HTTP \(status): \(detail)")
+        let status = codexErrorStatus(stderr)
+        let reason = ProviderFailure.Reason.reported(provider: "codex", status: status, error: nil, detail: diagnostic)
+        if let status {
+            let cause = ProviderFailure.codexHTTPFailure(status: status, textFailure: textFailure())
+            return ProviderFailure.Diagnostic(cause: cause.explained(by: reason), detail: "Codex HTTP \(status): \(detail)")
+        }
+        let failure = textFailure()
+        guard let reason, let cause = ProviderFailure.classify(failure) else { return failure }
+        let refusal = cause == .malformedResponse ? ProviderFailure.requestRejected(reason: reason) : cause.explained(by: reason)
+        return ProviderFailure.Diagnostic(cause: refusal, detail: detail)
     }
 
     private static func codexErrorStatus(_ stderr: String) -> Int? {
@@ -376,10 +386,7 @@ public final class CodexProcess: LLMTransport {
         if authSignatures.contains(where: { containsWholePhrase($0, in: hay) }) {
             return .authRejected(provider: "codex", detail: detail.isEmpty ? nil : detail)
         }
-        let rateSignatures = [
-            "rate limit", "rate_limit", "too many requests", "overloaded",
-            "temporarily unavailable", "try again later",
-        ]
+        let rateSignatures = ProviderFailure.ratePhrases + ["overloaded", "temporarily unavailable", "try again later"]
         if rateSignatures.contains(where: { containsWholePhrase($0, in: hay) }) {
             return .transient(message: "codex: \(detail.isEmpty ? "rate limited" : detail)")
         }
@@ -491,7 +498,7 @@ public final class CodexProcess: LLMTransport {
         }
         let row = TurnTraceEvent(kind: "codex.reply.produced", title: "Codex produced reply",
             status: error == nil && !retentionFailed ? "ok" : "failed",
-            payload: .object(payload), createdAt: ISO8601DateFormatter().string(from: Date()),
+            payload: .object(payload), createdAt: NativeTimestampFormat.plainZulu(Date()),
             turnId: call.turn?.id, sessionId: call.session, surface: call.surface, turn: call.turn)
         let root = call.traceDataRoot ?? dataRootOverride
         await settle { await TurnTracePersistLane(dataRootOverride: root).append(row) }
@@ -509,7 +516,7 @@ public final class CodexProcess: LLMTransport {
                     guard tools?.isEmpty != false else {
                         throw LLMError.providerError(message: "Codex CLI receives tools through NativeAgent text markers.")
                     }
-                    let prompt = try llmCompatibilityPrompt(messages: messages, attachingImages: true) { role in
+                    let prompt = llmCompatibilityPrompt(messages: messages, attachingImages: true) { role in
                         role == .user ? "USER:" : "ASSISTANT:"
                     }
                     var images: [(fileExtension: String, data: Data)] = []

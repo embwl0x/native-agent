@@ -24,12 +24,11 @@ extension AppToolExecutor {
 
     public static func pageScreenshotResult(
         page: QuietToolPage, tabKey: String, dataRoot: URL,
-        rendered: (data: Data, width: Int, height: Int), imageSink: LocalToolImage.Sink?
+        rendered: (data: Data, width: Int, height: Int), open: (item: String, selected: String)?, imageSink: LocalToolImage.Sink?
     ) -> JSONValue {
         let folder = dataRoot
             .appendingPathComponent("diagnostics/page_shots", isDirectory: true)
-        let stamp = ISO8601DateFormatter.string(
-            from: Date(), timeZone: .current, formatOptions: [.withYear, .withMonth, .withDay, .withTime])
+        let stamp = NativeTimestampFormat.compact(Date(), in: .current)
         let file = folder.appendingPathComponent("\(page.id)\(tabKey.isEmpty ? "" : "-" + tabKey)-\(stamp)-\(UUID().uuidString.lowercased()).png")
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -51,17 +50,11 @@ extension AppToolExecutor {
                         "args": .object(["path": .string(file.path)])])])])])
         }
         if imageSink == nil {
-            return .object([
-                "status": .string("ok"), "page": .string(page.id), "title": .string(page.title),
-                "path": .string(file.path),
-                "width": .int(Int64(rendered.width)), "height": .int(Int64(rendered.height)),
-                "note": .string("An offscreen drawing saved as a PNG; this call has no turn to show pixels in."),
-            ])
+            return told(PageShot(path: file.path, page: page.id, title: page.title, width: rendered.width, height: rendered.height,
+                name: nil, imagePixels: false, item: open?.item, selected: open?.selected,
+                note: "An offscreen drawing saved as a PNG; this call has no turn to show pixels in."))
         }
-        guard case .object(var delivery) = LocalToolImage.deliverPNG(
-            rendered.data, name: "\(page.id).png",
-            width: rendered.width, height: rendered.height, sink: imageSink
-        ) else {
+        guard case .object(var delivery) = LocalToolImage.deliver(rendered.data, name: page.id, sink: imageSink) else {
             return AppToolExecutor.failure("page_image_delivery_failed", "The PNG was saved; delivery to the model was not verified.",
                 extra: ["path": .string(file.path), "effects": .string("occurred"), "remedy": .object(["kind": .string("inspect"),
                     "instruction": .string("Read the saved PNG; do not render another copy to recover delivery."),
@@ -74,13 +67,22 @@ extension AppToolExecutor {
             delivery["remedy"] = Repair.reconcile(instruction: "Read the saved PNG; resolve the reported delivery cause before sending pixels again.",
                 nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("files.read"),
                     "args": .object(["path": .string(file.path)])])]))
+            delivery["path"] = .string(file.path)
+            return .object(delivery)
         }
-        delivery["page"] = .string(page.id)
-        delivery["title"] = .string(page.title)
-        delivery["path"] = .string(file.path)
-        let description = "An offscreen drawing of this page. The app stayed in place and nothing on screen changed."
-        delivery["note"] = .string(delivery["note"]?.stringValue.map { description + " " + $0 } ?? description)
-        return .object(delivery)
+        let description = open.map { "An offscreen drawing of the Desk with \($0.item) open. The app stayed in place." }
+            ?? "An offscreen drawing of this page. The app stayed in place and nothing on screen changed."
+        return told(PageShot(path: file.path, page: page.id, title: page.title,
+            width: delivery["width"]?.integerValue.flatMap(Int.init(exactly:)) ?? rendered.width,
+            height: delivery["height"]?.integerValue.flatMap(Int.init(exactly:)) ?? rendered.height,
+            name: delivery["name"]?.stringValue, imagePixels: delivery["image_pixels"] == .bool(true),
+            item: open?.item, selected: open?.selected,
+            note: delivery["note"]?.stringValue.map { description + " " + $0 } ?? description))
+    }
+
+    private static func told(_ shot: PageShot) -> JSONValue {
+        do { return try shot.answer(status: "ok") }
+        catch { return failure("page_image_unread", error.localizedDescription, extra: ["path": .string(shot.path), "effects": .string("occurred")]) }
     }
 
     private static func prunePageShots(in folder: URL, preserving current: URL, now: Date = Date()) throws {
@@ -153,4 +155,17 @@ extension AppToolExecutor {
         ])
     }
 
+}
+
+struct PageShot: DoorAnswer {
+    let path: String
+    let page: String
+    let title: String
+    let width: Int
+    let height: Int
+    let name: String?
+    let imagePixels: Bool
+    let item: String?
+    let selected: String?
+    let note: String
 }

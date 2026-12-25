@@ -8,8 +8,8 @@ import PersistenceCore
 public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable {
     case authExpired
     case codexCLISessionExpired
-    case rateLimited(retryAfter: Int?)
-    case quotaExceeded(retryAfter: Int?)
+    case rateLimited(retryAfter: Int?, reason: Reason? = nil, timing: Timing? = nil)
+    case quotaExceeded(retryAfter: Int?, reason: Reason? = nil, timing: Timing? = nil)
     case billingNotConfigured
     case overloaded
     case contextTooLong
@@ -18,53 +18,71 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
     case noReply(provider: String, seconds: Int, events: Int, account: String)
     case outputLimit
     case refused
-    case requestRejected
+    case requestRejected(reason: Reason? = nil)
     case malformedResponse
     case emptyCompletion
     case routingUnavailable
     case modelUnavailable
+    case noModel
 
     public var errorDescription: String? {
         switch self {
-        case .authExpired: return "Your model connection needs attention; reconnect it in Settings."
+        case .authExpired: return "Your model connection needs attention; reconnect it in Providers."
         case .codexCLISessionExpired: return "Your Codex CLI sign-in needs updating. Run codex once, or sign in in NativeAgent."
-        case .rateLimited(let seconds?): return "The usage limit was reached; wait \(seconds) seconds before another request."
-        case .rateLimited(nil): return "The usage limit was reached; the provider gave no wait time. Check the account's usage allowance."
-        case .quotaExceeded(let seconds?):
-            return """
-                The account's allowance or billing limit was reached; the provider supplied a wait of \(seconds) seconds. \
-                Check its usage and billing.
-                """
-        case .quotaExceeded(nil):
-            return """
-                The account's allowance or billing limit was reached; no reset time was supplied. \
-                Check its usage and billing before another request.
-                """
+        case .rateLimited, .quotaExceeded:
+            let why = (reportedReason ?? .unknown).line("The provider")
+            return why + (timing.map { " " + $0.line } ?? "")
+        case .requestRejected(let reason?): return reason.line("The provider")
         case .billingNotConfigured: return "Billing is not set up for this account. Set it up at the provider before another request."
         case .overloaded: return "The model is busy; try again in a moment."
-        case .contextTooLong: return "The conversation is too long; start a new chat or shorten your message."
-        case .network: return "The connection was interrupted; check your internet connection and try again."
-        case .offline: return "The network is down. Keep any output already received and check the request's progress before trying again."
+        case .contextTooLong: return "I couldn’t fit this request in the model. Send less at once or choose a model that can read more."
+        case .network: return "I lost the connection. Check this Mac’s network and try again."
+        case .offline: return "This Mac is offline. Check what came through before trying again."
         case .noReply(_, _, _, let account):
             return account
         case .outputLimit: return "The model reached its output limit. Keep any partial output and request only the missing portion."
         case .refused: return "The model refused this request. Read the refusal and stop if it is disallowed."
-        case .requestRejected: return "The provider rejected this request. Correct the reported request error."
+        case .requestRejected(nil): return "The provider declined my request. Try a different model in Providers."
         case .malformedResponse: return "The model returned an unreadable response; try again."
         case .emptyCompletion: return "The model finished its reply without words or a step, so nothing in that reply was said or done."
-        case .routingUnavailable: return "Your model settings could not be loaded; check your model connection in Settings."
+        case .routingUnavailable: return "Your model settings could not be loaded; check your model connection in Providers."
         case .modelUnavailable: return "The selected model is unavailable; choose another model."
+        case .noModel: return "There is nothing to think with yet. Sign in and choose a Chat model in Providers."
         }
     }
 
-    public static func http(status: Int, detail: String = "", retryAfter: Int? = nil) -> Self {
+    static func checkNetworkAccess(_ response: HTTPURLResponse) throws {
+        let status = response.statusCode
+        let message: String
+        switch status {
+        case 511: message = "Sign in to this Mac’s network in a browser."
+        case 407: message = "This network needs a sign-in. Check Network in System Settings."
+        case 200..<300 where response.mimeType?.lowercased() == "text/html":
+            message = "I got a web page. Check your browser for a network sign-in."
+        default: return
+        }
+        let remote = status == 511 || status == 407 || ProviderWire.requiresNetworkPath(response.url)
+        let repair = ToolFailureError(remote ? message : "I got a web page. Check the local server address in Providers.",
+            effects: .unknown, code: remote ? "provider_network_interrupted" : "provider_response_invalid", recovery: .repair)
+        throw Diagnostic(cause: remote ? .network : .malformedResponse, detail: "HTTP \(status): \(repair.message)",
+                         repair: repair, retryAfter: ProviderWait(from: response)?.seconds)
+    }
+
+    public static func http(status: Int, detail: String = "", retryAfter: Int? = nil, provider: String = "",
+                            error: [String: Any]? = nil, timing: Timing? = nil, spent: Bool = false) -> Self {
+        var reason = Reason.reported(provider: provider, status: status, error: error, detail: detail)
+        if spent, reason == nil || reason == .traffic { reason = .window }
+        return httpCause(status: status, detail: detail, retryAfter: retryAfter).explained(by: reason, timing: timing)
+    }
+
+    private static func httpCause(status: Int, detail: String, retryAfter: Int?) -> Self {
         if billingNotConfigured(detail) { return .billingNotConfigured }
         switch status {
-        case 401: return detail.lowercased().contains("is not authorized to perform") ? .requestRejected : .authExpired
+        case 401: return detail.lowercased().contains("is not authorized to perform") ? .requestRejected() : .authExpired
         case 402: return .quotaExceeded(retryAfter: retryAfter)
         case 429: return quotaExceeded(detail) ? .quotaExceeded(retryAfter: retryAfter) : .rateLimited(retryAfter: retryAfter)
         case 413: return .contextTooLong
-        case 408: return .network
+        case 407, 408, 511: return .network
         case 409, 425, 500...599: return .overloaded
         case 200..<300, 0: return .malformedResponse
         default:
@@ -74,7 +92,7 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
             if modelUnavailable(detail) { return .modelUnavailable }
             if modelRefusal(detail) { return .refused }
             if authenticationRejected(detail) { return .authExpired }
-            return .requestRejected
+            return .requestRejected()
         }
     }
 
@@ -82,19 +100,28 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         ["type", "code", "error_code", "message", "error"].compactMap { object[$0] as? String }.joined(separator: " ")
     }
 
-    static func wireDetail(_ data: Data) -> String {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return String(decoding: data.prefix(4096), as: UTF8.self)
-        }
-        return wireDetail(object["error"] as? [String: Any] ?? object)
+    static func errorObject(_ data: Data) -> [String: Any]? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object["error"] as? [String: Any] ?? object
     }
 
-    public static func wire(_ detail: String, fallback: Self = .requestRejected) -> Self {
-        let text = detail.lowercased()
+    static func wireDetail(_ data: Data) -> String {
+        guard let object = errorObject(data) else {
+            return String(decoding: data.prefix(4096), as: UTF8.self)
+        }
+        return wireDetail(object)
+    }
+
+    public static func wire(_ detail: String, fallback: Self = .requestRejected()) -> Self {
+        let reason = Reason.reported(provider: "", status: nil, error: nil, detail: detail)
+        return wireCause(detail.lowercased(), fallback: fallback).explained(by: reason)
+    }
+
+    private static func wireCause(_ text: String, fallback: Self) -> Self {
         if billingNotConfigured(text) { return .billingNotConfigured }
         if contextOverflow(text) { return .contextTooLong }
         if let status = Self.httpStatusCode(inDescription: text), status >= 400 {
-            return http(status: status, detail: text)
+            return httpCause(status: status, detail: text, retryAfter: nil)
         }
         if authenticationRejected(text) {
             return .authExpired
@@ -134,14 +161,15 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
 
     private static func quotaExceeded(_ detail: String) -> Bool {
         let text = detail.lowercased()
-        return ["usage exhausted", "usage is exhausted", "out of extra usage", "quota exceeded", "insufficient_quota", "usage limit", "credit balance",
-            "billing limit", "quota_exceeded", "spending limit", "billing_error", "payment_required"]
+        return Reason.planWindow(text) || ["usage exhausted", "usage is exhausted", "out of extra usage", "quota exceeded", "insufficient_quota",
+            "usage limit", "credit balance", "billing limit", "quota_exceeded", "spending limit", "billing_error", "payment_required"]
             .contains(where: text.contains)
     }
 
-    private static func rateLimitWording(_ detail: String) -> Bool {
-        let text = detail.lowercased()
-        return ["rate limit", "rate_limit", "too many requests"].contains(where: text.contains)
+    static let ratePhrases = ["rate limit", "rate_limit", "too many requests"]
+
+    static func rateLimitWording(_ detail: String) -> Bool {
+        ratePhrases.contains(where: detail.lowercased().contains)
     }
 
     private static func modelUnavailable(_ detail: String) -> Bool {
@@ -159,12 +187,8 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
 
     static func codexHTTPFailure(status: Int, textFailure: @autoclosure () -> LLMError) -> Self {
         let failure: Self = status == 403 ? .authExpired : http(status: status)
-        guard ProviderRecoveryPolicy.isRecoverable(failure), let prior = classify(textFailure()) else { return failure }
-        if !ProviderRecoveryPolicy.isRecoverable(prior)
-            || (ProviderRecoveryPolicy.reconnect(failure) != nil && ProviderRecoveryPolicy.reconnect(prior) == nil) {
-            return prior
-        }
-        return failure
+        guard status == 429 || ProviderRecoveryPolicy.unanswered(failure), let prior = classify(textFailure()) else { return failure }
+        return ProviderRecoveryPolicy.unanswered(prior) ? failure : prior
     }
 
     static func httpStatusCode(inDescription description: String) -> Int? {
@@ -248,6 +272,18 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                           admitted: admitted, unreached: unreached(error))
     }
 
+    static func retryDelay(after error: Error) -> Int? {
+        if let diagnostic = error as? Diagnostic, let seconds = diagnostic.retryAfter { return seconds }
+        if let failure = error as? ProviderFailure {
+            switch failure {
+            case .rateLimited(let seconds, _, _), .quotaExceeded(let seconds, _, _): return seconds
+            default: return nil
+            }
+        }
+        if case .failure(let failure)? = error as? LLMError { return retryDelay(after: failure) }
+        return (error as? any ProviderFailureWrapping).flatMap { retryDelay(after: $0.providerFailureCause) }
+    }
+
     static func unreached(_ error: Error) -> Bool {
         if let diagnostic = error as? Diagnostic { return diagnostic.unreached }
         let error = error as NSError
@@ -280,7 +316,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
     }
 
     public static func diagnosticDescription(_ error: Error) -> String {
-        if let stopped = error as? ProviderRecovery.Stopped { return stopped.localizedDescription }
         if let error = error as? Diagnostic { return error.detail }
         if let wrapper = error as? any ProviderFailureWrapping {
             return diagnosticDescription(wrapper.providerFailureCause)
@@ -302,13 +337,7 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         return String(ContextSecretContentPolicy.redactedFragment(detail).prefix(4096))
     }
 
-    public static func repair(_ error: Error, provider: String, model: String, surface: String,
-                              dataRoot: URL, id: String, evidence: [Experience.Ref] = [], call: LLMCall) -> ToolFailureError {
-        if let stopped = error as? ProviderRecovery.Stopped {
-            return ToolFailureError(stopped.localizedDescription, effects: .unknown, code: "provider_connection_stopped",
-                status: .failed, instruction: "Keep produced output and completed steps. Resolve the reported cause before starting another turn.",
-                recovery: .terminal)
-        }
+    public static func repair(_ error: Error, provider: String, model: String, surface: String) -> ToolFailureError {
         if let carried = (error as? Diagnostic)?.repair { return carried }
         if error is CancellationError || (error as? URLError)?.code == .cancelled {
             return ToolFailureError("""
@@ -321,7 +350,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         let group = "providers." + (ProviderSurfaceGroups.group(for: surface) ?? ProviderSurfaceGroups.chat).id
         let detail = diagnosticDescription(error)
         let cause = classify(error)
-        var lever: String?
         let failure: ToolFailureError
         if let thrown = error as? ToolFailureError { failure = thrown }
         else if let routing = error as? ProviderRoutingError { failure = routing.repair }
@@ -339,13 +367,12 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                 let connection = ProviderRouter.displayName(for: provider)
                 let signIn = NativeOAuthFlow.signInControl(providerID: provider)
                 let owner = connection + " (" + provider + ") saved " + (signIn == nil ? "API key" : "sign-in")
-                let tap = signIn ?? "Providers → Accounts or Add a provider → \(ProviderInfo.shownName(provider, runtime: connection)) → Add key → protected entry on the Mac"
+                let tap = signIn ?? "Providers → Accounts → \(ProviderInfo.shownName(provider, runtime: connection)) → Add key → protected entry on the Mac"
                 let instruction = "Ask the user to reconnect at \(tap)."
                 failure = ToolFailureError("provider_auth_expired: \(owner): \(detail). \(instruction)", effects: .none, owner: owner, tap: tap,
                     code: "provider_auth_expired", instruction: instruction, recovery: .repair)
             case .routingUnavailable?, .modelUnavailable?:
                 let setting = group + (cause == .modelUnavailable ? "_model" : "_account")
-                lever = "setting.set:" + setting
                 let code = cause == .modelUnavailable ? "provider_model_unavailable" : "provider_routing_unavailable"
                 let instruction = "Read setting.get \(setting), then use setting.set with a listed value for \(surface)."
                 failure = ToolFailureError(
@@ -353,6 +380,10 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                     effects: .none, owner: "setting " + setting,
                     nextCall: ToolFailureError.call("app", ["action": .string("setting.get"), "args": .object(["setting": .string(setting)])]),
                     code: code, instruction: instruction, recovery: .repair)
+            case .noModel?:
+                let instruction = Self.noModel.localizedDescription
+                return ToolFailureError("provider_no_model: \(instruction)", effects: .none, tap: "Providers → Accounts",
+                    code: "provider_no_model", instruction: instruction, recovery: .repair)
             case .contextTooLong?:
                 let instruction = "Inspect the retained input and model window; reduce the input or repair its size measurement before continuing."
                 return ToolFailureError(
@@ -369,20 +400,14 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                 default: status = (error as? Diagnostic)?.deadlineExpired == true ? .timeout : .failed
                 }
                 switch cause {
-                case .rateLimited(let seconds?)?:
-                    code = "provider_rate_limited"
-                    instruction = "Wait \(seconds) seconds before another request; inspect the selected account and model with setting.get \(group)_model."
-                case .rateLimited(nil)?:
-                    code = "provider_rate_limited"
-                    instruction = """
-                        Check the account's usage allowance before another request; no wait time was supplied. Inspect its model choice with setting.get \
-                        \(group)_model.
-                        """
-                case .quotaExceeded(let seconds)?:
-                    code = "provider_quota_exceeded"
-                    let wait = seconds.map { "The provider supplied a wait of \($0) seconds. " } ?? "No reset time was supplied. "
-                    instruction = wait
-                        + "Check this account's allowance and billing before another request; inspect the selected account with setting.get \(group)_account."
+                case .rateLimited?, .quotaExceeded?, .requestRejected(_?)?:
+                    switch cause {
+                    case .rateLimited?: code = "provider_rate_limited"
+                    case .quotaExceeded?: code = "provider_quota_exceeded"
+                    default: code = "provider_request_rejected"
+                    }
+                    let reason = cause?.reportedReason ?? .unknown
+                    instruction = "\(reason.brief). Check setting.get \(group)_model."
                 case .billingNotConfigured?:
                     code = "provider_billing_not_configured"
                     instruction = Self.billingNotConfigured.localizedDescription
@@ -433,10 +458,6 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
                     instruction: instruction, recovery: .inspect)
             }
         }
-        if !call.preview, let owner = failure.owner, !failure.personDecides {
-            RepairOwed.owe(dataRoot, id: id, kind: .act, evidence: evidence, operation: "model.call:" + provider + ":" + model,
-                owner: owner, words: failure.message, lever: lever, nextCall: failure.nextCall, tap: failure.tap)
-        }
         return failure
     }
 
@@ -446,9 +467,22 @@ public enum ProviderFailure: Error, Equatable, Sendable, LocalizedError, Codable
         try? JSONDecoder().decode(Self.self, from: Data(encoded.utf8))
     }
 
-    static func wireError(_ object: [String: Any]) -> Diagnostic {
-        let detail = wireDetail(object)
-        return Diagnostic(cause: wire(detail), detail: detail)
+    static func wireError(_ object: [String: Any], provider: String, detail description: String? = nil) -> Diagnostic {
+        let fields = wireDetail(object)
+        let detail = description ?? fields
+        let evidence = description.map { fields + " " + $0 } ?? fields
+        let status = ["code", "error_code"].compactMap { key -> Int? in
+            object[key] as? Int ?? (object[key] as? String).flatMap(Int.init)
+        }.first { (400...599).contains($0) }
+        let reason = Reason.reported(provider: provider, status: status, error: object, detail: evidence)
+        let failure = status.map { httpCause(status: $0, detail: evidence, retryAfter: nil) }
+            ?? wireCause(evidence.lowercased(), fallback: .requestRejected())
+        switch failure {
+        case .rateLimited, .quotaExceeded:
+            let wait = ProviderWait(from: nil, error: object)
+            return Diagnostic(cause: failure.explained(by: reason, timing: wait?.timing), detail: detail, retryAfter: wait?.seconds)
+        default: return Diagnostic(cause: failure.explained(by: reason), detail: detail)
+        }
     }
 }
 

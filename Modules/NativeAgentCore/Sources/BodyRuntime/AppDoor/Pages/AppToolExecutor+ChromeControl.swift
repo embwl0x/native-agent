@@ -38,11 +38,10 @@ extension AppToolExecutor {
             return .object(failure)
         }
         do {
-            if turn.screenPreview != nil, effect == .look || effect == .snapshot {
-                payload["screenPreviewMaxWidth"] = .int(Int64(MacScreenPreviewFrame.maxWidth))
-            }
+            if effect == .navigate, execution.invocation.readOccasion != nil { payload["forRead"] = .bool(true) }
             let response = try await chrome().performInConversation(
-                effect, payload: payload, verifiedSessionID: turn.verifiedSessionID, turn: turn, context: context)
+                effect, payload: payload, verifiedSessionID: execution.invocation.readOccasion == nil ? turn.verifiedSessionID : nil,
+                turn: turn, context: context)
             guard case .object(let object) = response,
                   let result = object["result"] else { throw ChromeControlRuntimeError.invalidResponse }
             if effect == .look {
@@ -54,8 +53,14 @@ extension AppToolExecutor {
                     return try await chromeReadResult(result, actionId: actionId, imageSink: execution.localImageSink, turn: turn)
                 }
             }
-            if let model = chromeReceiptMotorActionReadModel(result) {
+            if result.objectValue?["error"]?.objectValue?["code"] != .string(chromeEffectNotShown), let model = chromeReceiptMotorActionReadModel(result) {
                 await motorActionObserver(model)
+            }
+            if effect == .wait, case .object(var waited) = result, case .object(let capture)? = waited["page"],
+               capture["format"] == .string("jpeg") || capture["reading"]?.objectValue?["mode"] == .string("none") {
+                waited["page"] = try await chromeReadResult(.object(capture), actionId: "browser.chrome_snapshot", imageSink: execution.localImageSink,
+                    turn: turn)
+                return .object(waited)
             }
             if effect == .navigate, execution.invocation.readOccasion == nil {
                 await NativeChromeNews.shared.opened(result, chrome: chrome(), context: context)
@@ -119,26 +124,23 @@ extension AppToolExecutor {
             fields["text"] = ChromePageText.project(result, turn: turn).text.map(JSONValue.string)
             fields["chrome_view_verified"] = .bool(fields["status"] == .string("ok"))
         }
-        if fields["status"] == .string("ok"), fields["image_pixels"] == .bool(true) {
-            if let reason = capture["reading"]?.objectValue?["reason"]?.stringValue,
-               let note = fields["note"]?.stringValue {
-                fields["note"] = .string(reason + " " + note)
-            }
-        } else if fields["status"] == .string("ok") {
-            fields["note"] = .string("""
+        if fields["status"] == .string("ok") {
+            let pixels = fields["image_pixels"] == .bool(true)
+            let localFile = capture["url"]?.stringValue.flatMap { URL(string: $0) }.flatMap { $0.isFileURL ? $0.path : nil }
+            let reason = localFile.map {
+                "Chrome lets the extension read nothing inside a local file, so this is its picture only; files.read with path \(UntrustedText.neutralized($0)) reads the file itself."
+            } ?? (pixels ? capture["reading"]?.objectValue?["reason"]?.stringValue : nil)
+            let note = imageSink != nil ? fields["note"]?.stringValue : """
                 Verified capture metadata only; this call has no image slot. To see the pixels, use chrome.look or chrome.snapshot from a turn.
-                """)
+                """
+            fields["note"] = note.map { .string([reason, $0].compactMap { $0 }.joined(separator: " ")) }
         }
         if let publish = turn.screenPreview {
-            let image: CGImage?
-            if let geometry = capture["geometry"], geometry.objectValue != nil,
-               let source = CGImageSourceCreateWithData(data as CFData, nil),
-               let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-                image = MacScreenPreviewFrame.previewImage(from: decoded, painting: geometry)
-            } else { image = nil }
+            let image = CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+                .flatMap { MacScreenPreviewFrame.previewImage(from: $0) }
             var caption = MacScreenPreviewCaption.browser(activity: actionId == "browser.chrome_snapshot" ? "Reading" : "Looking",
                 title: capture["title"]?.scalarText, url: capture["url"]?.scalarText)
-            if image == nil { caption += " — preview unavailable: no masked copy of the returned picture" }
+            if image == nil { caption += " — preview unavailable: the returned picture could not be drawn" }
             await publish(MacScreenPreviewUpdate(image: image,
                 caption: caption,
                 at: Date(), replacesImage: true))
@@ -164,7 +166,12 @@ extension AppToolExecutor {
             effect = .closeTab
         case "browser.chrome_navigate":
             effect = .navigate
-            payload["url"] = .string(string("url") ?? "")
+            if let words = string("__search") { payload["search"] = .string(words) }
+            else if let url = string("url").trimmedNonEmpty { payload["url"] = .string(url) }
+            else {
+                throw ToolFailureError("A navigation needs url: the address to open, or back / forward. Nothing was opened.", argumentPath: "url",
+                    effects: .none, code: "bad_input", status: .refused, recovery: .correctArguments)
+            }
             if let newTab = input["new_tab"], newTab != .null { payload["newTab"] = newTab }
         case "browser.chrome_snapshot":
             effect = .snapshot
@@ -188,7 +195,11 @@ extension AppToolExecutor {
             effect = .click
         case "browser.chrome_fill":
             effect = .fill
-            payload["value"] = .string(string("value") ?? "")
+            guard let value = string("value") else {
+                throw ToolFailureError("A fill needs a value; an empty string clears the field. Nothing was sent.", argumentPath: "value",
+                    effects: .none, code: "bad_input", status: .refused, recovery: .correctArguments)
+            }
+            payload["value"] = .string(value)
         case "browser.chrome_type":
             effect = .type
             payload["text"] = .string(string("text") ?? "")
@@ -205,7 +216,11 @@ extension AppToolExecutor {
             payload["key"] = .string(string("key") ?? "")
         case "browser.chrome_set_checked":
             effect = .setChecked
-            payload["checked"] = .bool(inputBool(input["checked"]))
+            guard let checked = yesOrNo(input["checked"]) else {
+                throw ToolFailureError("checked is yes or no: true turns it on, false turns it off. Nothing was sent.", argumentPath: "checked",
+                    effects: .none, code: "bad_input", status: .refused, recovery: .correctArguments)
+            }
+            payload["checked"] = .bool(checked)
         case "browser.chrome_double_click":
             effect = .doubleClick
         case "browser.chrome_drag":
@@ -217,6 +232,8 @@ extension AppToolExecutor {
             if let value = string("snapshot_id") { payload["snapshotId"] = .string(value) }
             if let value = string("node_id") { payload["nodeId"] = .string(value) }
             if let value = string("state") { payload["state"] = .string(value) }
+            if let value = string("text") { payload["text"] = .string(value) }
+            if case .object(let page)? = input["__chrome_wait_page"] { payload["snapshot"] = .object(page) }
             if let value = ToolArguments.integerArgument(input["timeout_ms"]) { payload["timeoutMs"] = .int(Int64(min(max(value, 100), 10_000))) }
             if let value = ToolArguments.integerArgument(input["settle_ms"]) { payload["settleMs"] = .int(Int64(min(max(value, 0), 2_000))) }
         case "browser.chrome_scroll":
@@ -234,6 +251,7 @@ extension AppToolExecutor {
         default:
             throw ChromeControlRuntimeError.invalidResponse
         }
+        if [.click, .doubleClick, .keypress].contains(effect), input["__only_inside"] == .bool(true) { payload["onlyInside"] = .bool(true) }
         if effect.rawValue.hasPrefix("page.element.") {
             payload["snapshotId"] = .string(string("snapshot_id") ?? "")
             payload["nodeId"] = .string(string("node_id") ?? "")
@@ -257,13 +275,18 @@ extension AppToolExecutor {
               !actionIdentity.isEmpty,
               case .string(let outcome)? = receipt["outcome"] else { return nil }
         let phase: MotorActionPhase
-        switch outcome {
-        case "succeeded": phase = .succeeded
-        case "refused": phase = .blocked
-        default: phase = .waitingExternal
+        let ended: ChatToolOutcome.ExactResultClass? = outcome == "succeeded" ? .succeeded : ChatToolOutcome.endedOutcomes[outcome]
+        switch ended {
+        case .succeeded?: phase = .succeeded
+        case .refused?: phase = .blocked
+        case .failed?: phase = .failed
+        case .timeout?: phase = .expired
+        case .cancelled?: phase = .cancelled
+        case .unknown?, nil: phase = .waitingExternal
         }
         let verification: MotorVerificationState
         switch receipt["verification"] {
+        case _ where phase == .blocked: verification = .notStarted
         case .string("verified"): verification = .satisfied
         case .string("page_acknowledged"): verification = .pending
         case .string("not_verified"):
@@ -292,6 +315,20 @@ extension AppToolExecutor {
             expectedNextEvidence: expectedNextEvidence,
             updatedAt: updatedAt
         )
+    }
+
+    static func yesOrNo(_ raw: JSONValue?) -> Bool? {
+        switch raw {
+        case .bool(let value)?: return value
+        case .int(let value)? where value == 0 || value == 1: return value == 1
+        case .string(let text)?:
+            switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "true", "yes", "y", "on", "1", "checked", "check": return true
+            case "false", "no", "n", "off", "0", "unchecked", "uncheck": return false
+            default: return nil
+            }
+        default: return nil
+        }
     }
 
     static func inputBool(_ raw: JSONValue?) -> Bool {

@@ -88,14 +88,14 @@ final class BodyUpdateUserDriver: NSObject, SPUUserDriver {
         remote.cancellation = nil
         remote.first.resume()
         let settled = cancel?() == true
-        failed("Software update presentation failed: " + error.localizedDescription, !settled && !remote.installationInProgress)
+        failed("I lost the connection to the update window.", !settled && !remote.installationInProgress)
     }
 
     private func callback(_ action: @escaping (UpdateInteraction) throws -> Void, cancellation: (() -> Bool)?) {
         guard let remote else { return }
         if remote.closed {
             if cancellation?() != true, !remote.installationInProgress {
-                failed("The update's window closed before Sparkle's next interaction.", true)
+                failed("The update window closed before I could finish.", true)
             }
             return
         }
@@ -117,7 +117,7 @@ final class BodyUpdateUserDriver: NSObject, SPUUserDriver {
                 let reply = try await remote.presentation.call(.presentUpdate(.init(operation: operation, event: event)))
                 guard case .effect(let receipt) = reply, receipt.operation == operation, receipt.disposition == .completed else {
                     try BodyInboxCardActionEffects.requirePresentation(reply)
-                    throw PartCallError(code: "update_presentation_unconfirmed", message: "The window did not confirm Sparkle's presentation.")
+                    throw PartCallError(code: "update_presentation_unconfirmed", message: "I couldn’t confirm that the update appeared.")
                 }
                 remote.mounted = true
                 remote.confirmed.insert(operation)

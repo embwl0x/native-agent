@@ -1,3 +1,4 @@
+import MacNerves
 import PersistenceCore
 import Foundation
 // Blueprint: | `MacIntegrationToolBridge.swift` | Injected Mac port for calendar, reminders, notifications, contacts, Spotlight and scheduling |
@@ -13,7 +14,7 @@ public protocol MacIntegrationToolBridge: Sendable {
     func remindersListDueToday(input: [String: JSONValue], dataRoot: URL) async throws -> JSONValue
     func macNotify(input: [String: JSONValue]) async throws -> JSONValue
     func mobileNotify(input: [String: JSONValue], surface: String) async throws -> JSONValue
-    func phoneRequest(input: [String: JSONValue]) async throws -> JSONValue
+    func phoneRequest(input: [String: JSONValue], sink: LocalToolImage.Sink?) async throws -> JSONValue
     func spotlightSearch(input: [String: JSONValue]) async throws -> JSONValue
 
     func contactsSearch(input: [String: JSONValue]) async throws -> JSONValue

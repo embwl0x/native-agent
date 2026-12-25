@@ -75,7 +75,7 @@ var read = (() => {
                     if (value.trim()) rows.push(K.thing(name + ", paragraph " + (j + 1), "paragraph", K.address(shapeAt, "paragraph", j + 1), value));
                 });
                 tables.forEach((table, t) => addTable(rows, name + " table " + (t + 1), K.address(shapeAt, "table", t + 1),
-                    X.children(table, "tr").map(tr => X.children(tr, "tc").map(tc => ({ text: drawingText(tc) })))));
+                    X.children(table, "tr").map(tr => X.children(tr, "tc").map(tc => ({ text: drawingText(tc) }))), true));
             });
             for (const noteRel of slideRels.values()) {
                 if (noteRel.type.endsWith("/notesSlide")) {

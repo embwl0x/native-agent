@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 // Blueprint: | `AgentPeerContact.swift` | Saved contact identity, routes, session capabilities, Trust switches and connection evidence |
@@ -32,6 +33,11 @@ public struct AgentPeerContact: Codable, Sendable, Equatable {
             return ["message", "claude.sessions", "claude.read", "claude.send", "agent.job", "agent.read", "agent.cancel"]
         }
         return []
+    }
+
+    func worklog(host: AgentHostRow?) -> URL? {
+        guard sessionCapabilities(host: host).contains("claude.sessions"), let path = host?.worklog?.trimmedNonEmpty else { return nil }
+        return URL(fileURLWithPath: AgentHostDirectory.expand(path))
     }
 
     func stampVersions(_ proof: inout AgentRoundTripProof, recipe: AgentRecipeStore.Recipe?) throws {

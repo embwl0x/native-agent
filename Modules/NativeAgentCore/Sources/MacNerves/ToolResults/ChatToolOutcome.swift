@@ -2,7 +2,7 @@ import Foundation
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `ChatToolOutcome.swift` | ChatToolOutcome refusal shaping, result projection and checked outcome classification |
+// Blueprint: | `ChatToolOutcome.swift` | ChatToolOutcome refusal shaping, fold status and checked outcome classification: a word for work still going (queued, held, waiting) says the act that set it going worked |
 
 public enum ChatToolOutcome {
     public static func refusedBeforeRunning(_ refusal: JSONValue) -> JSONValue {
@@ -77,96 +77,10 @@ public enum ChatToolOutcome {
         return verdict == .succeeded || partial || (fields["status"] == nil && fields["state"] == nil)
     }
 
-    public enum DisplayOutcome: String, Equatable, Sendable {
-        case pending = "Running"
-        case succeeded = "Completed"
-        case refused = "Refused"
-        case partial = "Partial"
-        case connectionFailed = "Connection failed"
-        case unknown = "Outcome unknown"
-        case failed = "Failed"
-        case needsYou = "Needs you"
-        case asked = "Asked you first"
-    }
-
     public static func permissionCardIsUp(_ output: JSONValue) -> Bool {
         let fields = output.objectValue
         let card = fields?["permission_card"] ?? fields?["result"]?.objectValue?["permission_card"]
         return card?.objectValue?["status"] == .string("up")
-    }
-
-    public enum FoldStatus: Equatable, Sendable {
-        case plain, failed, needsYou, asked
-    }
-
-    public static func projection(
-        kind: String?, ok: Bool?, result: JSONValue?, hasResult: Bool, resultStatus: String? = nil,
-        interactionState: String? = nil
-    ) -> (status: FoldStatus, outcome: DisplayOutcome) {
-        guard kind == InlineInteractionWire.transcriptKind else {
-            let reply = result.map(ToolResult.init)
-            let outcome = displayOutcome(reply: reply, ok: ok, hasResult: hasResult)
-            if reply?.isWaitingInteraction == true { return (.asked, outcome) }
-            let failed = ok == false && reply.map(isToolHandBack) != true
-            return (failed ? .failed : .plain, outcome)
-        }
-        for recorded in [resultStatus, interactionState] {
-            switch (recorded ?? "").lowercased() {
-            case "pending", "running": return (.needsYou, .needsYou)
-            case "settled", "declined", "superseded", "cancelled": return (.asked, .asked)
-            case "failed": return (.failed, .failed)
-            default: continue
-            }
-        }
-        guard let result, case .object(let fields) = result,
-              case .string(let status)? = fields["status"] else { return (.needsYou, .needsYou) }
-        let reply = ToolResult(result)
-        guard let ownerStatus = reply.status, status.lowercased() == ownerStatus else { return (.asked, .asked) }
-        switch ownerStatus {
-        case InlineInteractionWire.waitingStatus, "pending", "running":
-            return reply.carriesFailureEvidence ? (.failed, .failed) : (.needsYou, .needsYou)
-        case "failed", "error": return (.failed, .failed)
-        default: return (.asked, .asked)
-        }
-    }
-
-    public static func displayOutcome(result: JSONValue?, ok: Bool?, hasResult: Bool) -> DisplayOutcome {
-        displayOutcome(reply: hasResult ? result.map(ToolResult.init) : nil, ok: ok, hasResult: hasResult)
-    }
-
-    private static func displayOutcome(reply: ToolResult?, ok: Bool?, hasResult: Bool) -> DisplayOutcome {
-        guard hasResult else { return ok == false ? .failed : (ok == nil ? .pending : .unknown) }
-        guard let reply else { return ok == false ? .failed : .unknown }
-        let value = reply.payload
-        let classification = ChatToolOutcome.recordedResultClass(value) ?? reply.outcome
-        let macOutcome = MacControlReceiptOutcome.projecting(envelope: value)
-        let fields: [String: JSONValue] = { if case .object(let fields) = value { return fields }; return [:] }()
-        let status = fields["status"]?.stringValue == nil ? nil : reply.status
-        let error = fields["error"]?.stringValue == nil ? nil : reply.failure
-        switch classification {
-        case .succeeded:
-            if fields["streamClosed"] == .bool(true) { return .connectionFailed }
-            if fields["partial"] == .bool(true) { return .partial }
-            return .succeeded
-        case .refused: return .refused
-        case .failed:
-            if status == "failed", let error, error.hasPrefix("tool denied: "), fields["reason"] == .string(error) {
-                return .refused
-            }
-            if status == "failed", error == "streamClosed", fields["reason"] == .string("streamClosed") {
-                return .connectionFailed
-            }
-            if fields["streamClosed"] == .bool(true) { return .connectionFailed }
-            return .failed
-        case .cancelled, .timeout: return .unknown
-        case .unknown:
-            if fields["streamClosed"] == .bool(true) { return .connectionFailed }
-            if reply.isWaitingInteraction { return .needsYou }
-            if status == "partial" || fields["partial"] == .bool(true) { return .partial }
-            if macOutcome == .effectUnconfirmed { return .unknown }
-            if reply.status.map(inProgressStatuses.contains) == true || macOutcome == .running { return .pending }
-            return .unknown
-        }
     }
 
     public static func displaySummary(result: JSONValue) -> String {
@@ -228,8 +142,9 @@ public enum ChatToolOutcome {
 
         public func receiptFields(recordedStatus: String?, failureDetail: JSONValue) -> [String: JSONValue] {
             let facts = receipt
+            let underWay = self == .succeeded && recordedStatus.map { inProgressStatuses.contains($0.lowercased()) } == true
             var fields: [String: JSONValue] = [
-                "status": .string(self == .unknown ? recordedStatus ?? facts.status : facts.status)
+                "status": .string(self == .unknown || underWay ? recordedStatus ?? facts.status : facts.status)
             ]
             fields["ok"] = facts.ok.map(JSONValue.bool)
             if facts.ok == false { fields["error"] = failureDetail }
@@ -240,8 +155,8 @@ public enum ChatToolOutcome {
     package static let successStatuses: Set<String> = [
         "completed", "ok", "success", "passed",
         "succeeded", "loaded", "unloaded", "deleted",
-        "saved", "updated", "sent", "delivered", "configured", "already_configured",
-        "connected", "disconnected", "replied", "read",
+        "saved", "written", "unchanged", "updated", "sent", "delivered", "configured", "already_configured",
+        "connected", "disconnected", "replied", "answered", "read",
         "reviewed", "withdrawn", "archived", "recorded", "no_change",
         "prepared",
     ]
@@ -251,6 +166,11 @@ public enum ChatToolOutcome {
         "not_supported", "no_outbound_route", "readback_unavailable", "blocked_by_trust", "record_changed", "file_changed",
         "needs_setup", "needs_authentication", "auth-required", "authentication-required", "chat_failed", "no_reply", "reconnect_required",
             "session_unavailable", "needs_topic",
+    ]
+
+    package static let endedOutcomes: [String: ExactResultClass] = [
+        "refused": .refused, "timed_out": .timeout, "unmet": .failed, "failed": .failed,
+        "value_mismatch": .failed, "target_changed": .failed, "partially_completed": .failed,
     ]
 
     package static let inProgressStatuses: Set<String> = [
@@ -266,12 +186,19 @@ public enum ChatToolOutcome {
         "interrupted", "outcome_unknown", "needs_attention", "approval_required", "approval_filed", "requires_interaction",
     ])
 
+    private static func setWorkGoing(_ fields: [String: JSONValue], status: String?) -> Bool {
+        guard let status, inProgressStatuses.contains(status) else { return false }
+        return fields["effects"] != .string("unknown") && fields["effects_unknown"] != .bool(true)
+            && fields["not_run_status"] == nil && fields["execution"] != .string("not_run")
+            && (fields["dryRun"] ?? fields["dry_run"]) != .bool(true)
+    }
+
     package static func saysOutcomeOpen(_ output: JSONValue) -> Bool {
         guard case .object(let object) = output else { return output == .null }
         if case .string(let raw)? = object["status"] ?? object["state"],
            pendingStatuses.contains(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) { return true }
         if case .bool(true)? = object["dryRun"] ?? object["dry_run"] { return true }
-        if object["httpStatus"] == .int(202) { return true }
+        if (object["http_status"] ?? object["httpStatus"]) == .int(202) { return true }
         switch MacControlReceiptOutcome.projecting(envelope: output) {
         case .running?, .effectUnconfirmed?: return true
         default: return false
@@ -324,7 +251,7 @@ public enum ChatToolOutcome {
         if let error = object["error"], error != .null,
            error.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != true { return .failed }
         if let code = object["error_code"], code != .null, !(status == "partial" && object["ok"] == .bool(true)) { return .failed }
-        if object["outcome"] == .string("unmet") || object["outcome"] == .string("failed") { return .failed }
+        if let ended = object["outcome"]?.stringValue.flatMap({ endedOutcomes[$0] }) { return ended }
         if object["ok"] == .bool(false) || object["success"] == .bool(false) { return .failed }
         if case .bool(true)? = object["isError"] { return .failed }
         if case .bool(true)? = object["is_error"] { return .failed }
@@ -334,6 +261,7 @@ public enum ChatToolOutcome {
         if let status, failureStatuses.contains(status) { return .failed }
         if let status, ["timeout", "timed_out"].contains(status) { return .timeout }
         if !completed, let exitCode = object["exit_code"]?.doubleValue, exitCode != 0 { return .failed }
+        if setWorkGoing(object, status: status) { return .succeeded }
         if saysOutcomeOpen(output) { return .unknown }
         if completed || object["ok"] == .bool(true) || object["success"] == .bool(true)
             || object["outcome"] == .string("succeeded") || object["execution"] == .string("executed") { return .succeeded }

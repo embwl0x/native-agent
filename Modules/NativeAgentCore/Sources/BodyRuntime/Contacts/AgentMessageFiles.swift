@@ -58,11 +58,9 @@ package enum AgentMessageFiles {
     }
 
     private static func unsupported() -> ToolFailureError {
-        refusal("""
-            This contact's adapter cannot send files. File sends currently require an A2A contact; MCP bridge/command hosts, NativeAgent bridge, \
-            desktop chat, Grok, ACP, inboxes, helpers and ability routes accept text only. Nothing was sent. Keep the files; choose an A2A contact \
-            or a file-capable action explicitly.
-            """)
+        ToolFailureError("This contact takes text only: files go to an A2A contact.", effects: .none, code: "contact_takes_text_only", status: .refused,
+            instruction: "Send the message to this contact without files, with what matters in its text, or send the files to an A2A contact.",
+            recovery: .inspect)
     }
 
     package static func refusal(_ message: String) -> ToolFailureError {

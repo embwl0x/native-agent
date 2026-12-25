@@ -15,7 +15,7 @@ struct AppInlineInteractionPlatformPort: InlineInteractionPlatformPort {
 
     nonisolated init(engine: @escaping @Sendable () throws -> NativeAgentEngine) { self.engine = engine }
 
-    func startLocalTurn(_ prompt: String, sessionID: String, hideUserBubble: Bool, turn: Turn) async throws -> Bool {
+    func startLocalTurn(_ prompt: String, sessionID: String, hideUserBubble: Bool, turn: Turn, inHand: InHand?) async throws -> Bool {
         let owner = try engine()
         guard let appModel = ApplicationLifetime.shared.appModel, appModel.engine === owner else {
             throw NSError(domain: "InteractionCard", code: 2,
@@ -27,7 +27,7 @@ struct AppInlineInteractionPlatformPort: InlineInteractionPlatformPort {
         origin.elevatedPeerSources = turn.peerSteering?.elevatedSources ?? []
         let started = await appModel.startChatTurn(
             prompt, attachments: [], sessionId: sessionID, hideUserBubble: hideUserBubble,
-            requireActiveSession: false, origin: origin, parent: turn, cardAnswer: true
+            requireActiveSession: false, origin: origin, parent: turn, inHand: inHand, cardAnswer: true
         )
         if !hideUserBubble { appModel.publishConversationAnchor(for: started.acceptance) }
         switch started.acceptance {
@@ -55,10 +55,6 @@ struct AppInlineInteractionPlatformPort: InlineInteractionPlatformPort {
 
     var chromeSteps: String { InlineCards.chromeSteps }
 
-    func phoneStanding() async -> NAPhoneStanding? {
-        try? await engine().deviceSync?.bridge.checkedPhoneStanding()
-    }
-
     func connectorRecords() async throws -> [InlineInteractionConnectorStatus] {
         try await engine().connectors.refresh().get().map {
             (id: $0.id, authState: $0.authState, healthStatus: $0.healthStatus)
@@ -72,13 +68,11 @@ struct AppInlineInteractionPlatformPort: InlineInteractionPlatformPort {
              firstModel: $0.offeredModels.first?.id)
         }
     }
-
-    func cardBlockReason(_ ids: [String], mode: InlineInteraction.AccessMode?) async -> String? {
-        await SystemPermissionPreflight.cardBlockReason(ids, mode: mode)
-    }
 }
 
 extension AppInlineInteractionPlatformPort {
+    var canPresentPermissions: Bool { SystemPermissionPreflight.activationProblem() == nil }
+
     func permissionChanges() -> AsyncStream<Void> {
         AsyncStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
             let center = NSWorkspace.shared.notificationCenter
@@ -86,12 +80,15 @@ extension AppInlineInteractionPlatformPort {
                 forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
             ) { notification in
                 let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard PersonOnlyWindows.isOwnProcess(app?.processIdentifier) else { return }
+                guard PersonOnlyWindows.isOwnProcess(app?.pid) else { return }
                 continuation.yield(())
             }
             nonisolated(unsafe) let changed = NotificationCenter.default.observeSynchronously(
                 for: MacIntegrationPermissionStore.DidChange.self, queue: .main
             ) { continuation.yield(()) }
+            nonisolated(unsafe) let linked = NotificationCenter.default.observeSynchronously(
+                for: BrowserConnectionMirror.DidChange.self, queue: .main
+            ) { if BrowserConnectionMirror.connected == true { continuation.yield(()) } }
             nonisolated(unsafe) let quit = center.addObserver(
                 forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
             ) { notification in
@@ -102,14 +99,15 @@ extension AppInlineInteractionPlatformPort {
             continuation.onTermination = { _ in
                 unsafe center.removeObserver(active)
                 unsafe NotificationCenter.default.removeObserver(changed)
+                unsafe NotificationCenter.default.removeObserver(linked)
                 unsafe center.removeObserver(quit)
             }
             continuation.yield(())
         }
     }
 
-    func askMacOSForCard(_ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String>) async throws -> [String] {
-        try await SystemPermissionPreflight.requestMacOSAccess(ids, mode: mode, passed: passed)
+    func askMacOSForCard(_ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String>, setup: Bool) async throws -> PermissionStep {
+        try await SystemPermissionPreflight.requestMacOSAccess(ids, mode: mode, passed: passed, setup: setup)
     }
 
     func writeInteractionSnapshots() async {
@@ -132,7 +130,7 @@ extension AppInlineInteractionPlatformPort {
 
     func refreshInteractionInbox() async {
         do {
-            _ = try await engine().inbox.list()
+            try await engine().waiting.refresh()
         } catch {
             ModuleLog.app("[interaction-notification] inbox refresh failed: %@", error.localizedDescription)
         }

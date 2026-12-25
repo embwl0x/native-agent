@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import PersistenceCore
-// Blueprint: | `Modules/NativeAgentCore/Sources/SenseCore/Senses/SenseSandboxProfile.swift` | Deny-default helper reach and exact-IP network fences |
+// Blueprint: | `Modules/NativeAgentCore/Sources/SenseCore/Senses/SenseSandboxProfile.swift` | Deny-default helper reach and exact-IP network fences; a reader takes no file from the private stores, the workspace and what stands in Make excepted |
 
 public enum SenseSandboxProfile {
     public static let senseLibraries = ["frame.js", "lib/zip.js", "lib/xml.js", "lib/documents.js", "lib/iwork.js", "lib/rtf.js"]
@@ -39,15 +39,15 @@ public enum SenseSandboxProfile {
         }
     }
 
-    private static func exclusions(dataRoot: URL, personaRoot: URL) -> (roots: [URL], deliveryWorkspace: URL) {
-        ([dataRoot, personaRoot] + credentialRoots, NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot))
+    private static func exclusions(dataRoot: URL, personaRoot: URL) -> (roots: [URL], own: [URL]) {
+        ([dataRoot, personaRoot] + credentialRoots, [NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot), MakeStudio(dataRoot: dataRoot).root])
     }
 
     public static func requirePublicPath(_ path: String, dataRoot: URL, personaRoot: URL) throws {
         let candidate = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
             .standardizedFileURL.resolvingSymlinksInPath()
         let policy = exclusions(dataRoot: dataRoot, personaRoot: personaRoot)
-        if try containsResolved(candidate, roots: [policy.deliveryWorkspace]) { return }
+        if try containsResolved(candidate, roots: policy.own) { return }
         guard try !containsResolved(candidate, roots: policy.roots) else {
             throw SenseFailure(code: "source_denied", message: "Sense material cannot come from private app stores, persona or credentials.")
         }

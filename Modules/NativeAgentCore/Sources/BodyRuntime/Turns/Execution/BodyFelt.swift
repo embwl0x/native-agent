@@ -43,8 +43,8 @@ enum BodyFelt {
         static func == (lhs: Observation, rhs: Observation) -> Bool { lhs === rhs }
     }
 
-    static func saidURL(dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("mind/body_said.json")
+    private static func said(_ dataRoot: URL) -> Kept<[String: OrganBody.Mark]> {
+        .at(dataRoot.appendingPathComponent("mind/body_said.json"), empty: [:], form: .json([.sortedKeys], iso8601: true))
     }
 
     static func pending(dataRoot: URL, now: Date) async -> Pending? {
@@ -64,9 +64,9 @@ enum BodyFelt {
         }
         guard let body = read else { return nil }
         let said: [String: OrganBody.Mark]
-        do { said = try load(dataRoot: dataRoot) }
+        do { said = try Self.said(dataRoot).read() }
         catch {
-            owe(dataRoot, words: "I can't tell what I've already said about my body: \(error.localizedDescription).")
+            nativeLog("body: what was already said about it could not be read: %@", error.localizedDescription)
             let told = Array(body.felt.prefix(OrganBody.feltLineLimit))
             let organs = told.map(\.organ)
             let fresh = OrganBody.feltLine(told, now: now).map { " " + $0 } ?? ""
@@ -88,52 +88,26 @@ enum BodyFelt {
         guard let said = pending.said, let observation = pending.observation else { return }
         let dataRoot = observation.dataRoot
         do {
-            let stamped = try publication.withLock { published -> [String]? in
-                guard let reads = published[dataRoot] else { return nil }
+            try publication.withLock { published in
+                guard let reads = published[dataRoot] else { return }
                 let accepted = observation.tickets.filter { reads[$0.key]?.canPublish($0.value) == true }
-                guard !accepted.isEmpty || observation.tickets.isEmpty else { return nil }
-                let retained = try? load(dataRoot: dataRoot)
-                if accepted.isEmpty, retained != nil { return nil }
-                var merged = retained ?? [:]
-                for organ in accepted.keys {
-                    if let recovered = pending.recovered[organ] {
-                        if merged[organ] == recovered { merged.removeValue(forKey: organ) }
-                    } else {
-                        merged[organ] = said[organ]
+                guard !accepted.isEmpty || observation.tickets.isEmpty else { return }
+                try Self.said(dataRoot).edit(.startOver) { merged in
+                    for organ in accepted.keys {
+                        if let recovered = pending.recovered[organ] {
+                            if merged[organ] == recovered { merged.removeValue(forKey: organ) }
+                        } else {
+                            merged[organ] = said[organ]
+                        }
                     }
                 }
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                encoder.outputFormatting = [.sortedKeys]
-                let bytes = try encoder.encode(merged)
-                let path = saidURL(dataRoot: dataRoot)
-                try DurableFiles.writeDataAtomicDurable(bytes, to: path, replacingDamaged: retained == nil)
                 for (organ, ticket) in accepted { reads[organ]?.publish(ticket) {} }
-                return accepted.keys.sorted()
             }
-            guard let stamped else { return }
-            RepairOwed.settle(dataRoot, operation: operation,
-                              evidence: .init(source: "mind/body_said.json", id: stamped.isEmpty ? "written" : stamped.joined(separator: ",")))
         } catch {
-            owe(dataRoot, words: "A turn carried my body line, but what it said could not be saved: \(error.localizedDescription). I will say it again.")
+            nativeLog("body: what this turn said about it could not be saved, so it is said again: %@", error.localizedDescription)
         }
     }
 
-    private static func owe(_ root: URL, words: String) {
-        RepairOwed.owe(root, id: UUID().uuidString.lowercased(), kind: .run, operation: operation, owner: "mind/body_said.json",
-            words: words, lever: "Read mind.body for current beats. The next delivered body line sets its delivery record again.")
-    }
-
-    private static func load(dataRoot: URL) throws -> [String: OrganBody.Mark] {
-        let data: Data
-        do { data = try Data(contentsOf: saidURL(dataRoot: dataRoot)) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return [:] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode([String: OrganBody.Mark].self, from: data)
-    }
-
-    private static let operation = "body.said"
     private static let publication = Mutex<[URL: [String: LatestRead]]>([:])
     private static let readTails = Mutex<[URL: ScopedWaiter]>([:])
 }

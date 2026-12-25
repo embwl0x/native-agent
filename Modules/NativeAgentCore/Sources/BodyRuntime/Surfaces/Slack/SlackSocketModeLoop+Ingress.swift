@@ -21,12 +21,12 @@ extension SlackSocketModeLoop {
         guard let cfg = try SlackSocketModeConfig.load(dataRoot: dataRoot), cfg.enabled else {
             return nil
         }
-        let handler: SlackProgressChat = { inbound, attachmentNotice, sessionId, handler in
+        let handler: SlackProgressChat = { inbound, attachmentNotice, sessionId, parent in
             let client = makeChatClient()
             let takeover = await MacWorkContinuation.admit(inbound.text)
             let prompt = """
             [from: slack, user: \(inbound.userId), channel: \(inbound.channelId)]
-            \(inbound.text)
+            \(inbound.words)
             """ + (attachmentNotice.map { "\n\n[Slack attachment preparation]\n" + $0 } ?? "")
             let replyRoute = ChatToolSessionContext.ReplyRoute(
                 surface: "slack",
@@ -34,30 +34,29 @@ extension SlackSocketModeLoop {
                 threadId: inbound.replyThreadTs,
                 requesterUserId: inbound.userId
             )
+            let envelope = TurnEnvelope(surface: "slack", verifiedChatId: inbound.channelId,
+                verifiedUserId: inbound.userId, deliveryRoute: replyRoute)
             let request = TurnRequest(
                 message: prompt,
                 sessionID: sessionId,
                 attachments: inbound.attachments,
                 surface: "slack",
-                envelope: TurnEnvelope(surface: "slack", verifiedChatId: inbound.channelId,
-                    verifiedUserId: inbound.userId, commandSignatureVerified: nil, deliveryRoute: replyRoute),
+                envelope: envelope,
                 verifiedSessionID: sessionId,
                 verifiedChatID: inbound.channelId,
                 verifiedUserID: inbound.userId,
                 replyRoute: replyRoute,
-                attribution: MessageAttribution(.person(account: inbound.teamId + ":" + inbound.userId), relay: .init(surface: "slack")),
-                queryUserMessage: inbound.text
+                attribution: .direct(envelope, surface: "slack", team: inbound.teamId, name: inbound.userName),
+                queryUserMessage: inbound.words
             )
-            let turn = request.turn(dataRoot: handler.turn.dataRoot, id: handler.turn.id, parent: handler.turn).with(\.macContinuation, takeover)
+            var turn = request.turn(dataRoot: parent.dataRoot, id: parent.id, parent: parent).with(\.macContinuation, takeover)
+            turn.rows.inHand = await NativeAgentEngine.forRoot(dataRoot).told(inbound.inHand, in: sessionId)
             let admitted: TurnAdmission.Admitted<ChatResponse>
             do {
                 defer { turnCompleted(sessionId) }
                 admitted = try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: sessionId, arrival: request.arrival(.shown),
                     turn: turn) { turn in
-                    try await client.chat(message: request.message, sessionId: sessionId,
-                        model: request.model, reasoningEffort: request.reasoningEffort, fileAccess: request.fileAccess,
-                        attachments: request.attachments, persona: request.persona, surface: "slack",
-                        suppressUserAppend: request.suppressUserAppend, turn: turn, serviceTier: request.serviceTier ?? nil)
+                    try await request.chat(on: client, holding: turn)
                 }
             }
             switch admitted {

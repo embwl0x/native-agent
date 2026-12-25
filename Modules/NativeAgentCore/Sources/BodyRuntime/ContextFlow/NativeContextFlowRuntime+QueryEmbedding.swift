@@ -17,22 +17,19 @@ extension NativeContextFlowRuntime {
         catch { return ContextQueryEmbeddingTicket(unavailable: error.localizedDescription) }
         guard lifecycle == nil else {
             return configuration.mode == .active
-                ? ContextQueryEmbeddingTicket(unavailable: "memory search is still starting", repairRequired: false)
+                ? ContextQueryEmbeddingTicket(unavailable: "memory search is still starting")
                 : nil
         }
         guard let coordinator else {
             return configuration.mode == .active
-                ? ContextQueryEmbeddingTicket(unavailable: "memory search is still starting", repairRequired: false)
+                ? ContextQueryEmbeddingTicket(unavailable: "memory search is still starting")
                 : nil
         }
         guard await coordinator.mode == .active,
               let memory = memoryRuntime else { return nil }
         guard epoch == semanticQueryEpoch, lifecycle == nil, self.coordinator === coordinator,
               !Task.isCancelled else {
-            return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause, repairRequired: false)
-        }
-        guard query.utf8.count <= 8 * 1_024 else {
-            return ContextQueryEmbeddingTicket(unavailable: "the message is over 8 KB, too long to embed", repairRequired: false)
+            return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause)
         }
         guard let runtime = await memory.embeddingRuntimeSnapshot() else {
             return ContextQueryEmbeddingTicket(unavailable: "the memory-search runtime is unavailable")
@@ -44,11 +41,11 @@ extension NativeContextFlowRuntime {
         guard runtime.coreMLLoaded
                 || runtime.effectiveBackend == ManagedEmbeddingProvider.mockBackend else {
             return ContextQueryEmbeddingTicket(unavailable: runtime.lastLoadError
-                ?? "the memory-search model is not loaded", repairRequired: !runtime.modelLoadable)
+                ?? "the memory-search model is not loaded")
         }
         guard epoch == semanticQueryEpoch, lifecycle == nil, self.coordinator === coordinator,
               !Task.isCancelled else {
-            return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause, repairRequired: false)
+            return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause)
         }
         let normalized = query.split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
@@ -67,75 +64,113 @@ extension NativeContextFlowRuntime {
             guard let incoming, let names else { return nil }
             return MemoryRecallQueryExpansion.rewriteIncoming(words, names: names, turn: incoming.turn)
         }
-        let ownWords = incoming?.ownWords
-        let alternateQuery = ownWords == nil ? namedReading(query) : nil
-        let own = ownWords.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .flatMap { $0.isEmpty || $0 == query ? nil : $0 }
-        if let own, own.utf8.count > 8 * 1_024 {
-            return ContextQueryEmbeddingTicket(unavailable: "The follow-up's own words exceed the semantic reader's 8 KB bound.", repairRequired: false)
+        let own = (incoming?.ownWords).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty || $0 == query ? nil : $0 }
+        let named = incoming?.ownWords == nil ? namedReading(query) : nil
+        var asked: [(kind: ContextMemoryRecallScore.Reading, text: String)] = [], unasked = 0
+        let wanted: [(kind: ContextMemoryRecallScore.Reading, words: String?)] = [
+            (.message, query), (.messageNamed, named), (.ownWords, own), (.ownWordsNamed, own.flatMap { namedReading($0) }),
+        ]
+        for (kind, words) in wanted {
+            guard let words else { continue }
+            let passages = await memory.queryPassages(of: words)
+            let spread = Self.spread(passages)
+            unasked += passages.count - spread.count
+            asked += spread.map { (kind: kind, text: $0) }
         }
-        let ownTexts = own.map { [$0] + (namedReading($0).map { [$0] } ?? []) } ?? []
+        guard epoch == semanticQueryEpoch, !Task.isCancelled else {
+            return ContextQueryEmbeddingTicket(unavailable: Self.retiredSemanticQueryCause)
+        }
         let participants = names.map { [$0.agent, $0.user].compactMap { $0 } } ?? []
         guard let embeddingEpoch = runtime.embeddingEpoch else {
             return ContextQueryEmbeddingTicket(unavailable: "the memory-search model named no vector space")
         }
         let key = ContextStableID.digest(parts: [
-            "semantic-query-v2",
+            "semantic-query-v3",
             embeddingEpoch,
             normalized,
-            alternateQuery ?? "",
-        ] + ownTexts + ["participants"] + participants)
+        ] + asked.flatMap { [$0.kind.rawValue, $0.text] } + ["participants"] + participants)
         if let cached = semanticQueryCache[key] {
             touchSemanticQueryCacheKey(key)
             let ticket = ContextQueryEmbeddingTicket()
-            ticket.publish(
-                cached.values,
-                alternate: cached.alternateValues,
-                ownWords: cached.ownWordsValues,
-                participants: cached.participants,
-                modelFingerprint: cached.modelFingerprint,
-                modelID: cached.modelID
-            )
+            ticket.publish(cached)
             return ticket
         }
         if let pending = semanticQueryTickets[key] { return pending }
 
         guard semanticQueryTasks.count < Self.maximumConcurrentSemanticQueries else {
-            return ContextQueryEmbeddingTicket(unavailable: "\(Self.maximumConcurrentSemanticQueries) query embeddings are already in flight",
-                repairRequired: false)
+            return ContextQueryEmbeddingTicket(unavailable: "\(Self.maximumConcurrentSemanticQueries) query embeddings are already in flight")
         }
         let ticket = ContextQueryEmbeddingTicket()
         semanticQueryTickets[key] = ticket
         let modelID = runtime.modelId
         let taskID = UUID()
-        let texts = [query] + (alternateQuery.map { [$0] } ?? []) + ownTexts
+        let turn = incoming?.turn, passages = asked, skipped = unasked
         semanticQueryTasks[taskID] = Task(priority: .userInitiated) { [weak self, memory] in
             let result: Result<ContextQueryEmbeddingValue, Error>
+            var refused = 0
             do {
-                let batch = try await memory.embedQueriesWithEpoch(texts)
-                guard batch.epoch.rawValue == embeddingEpoch, batch.vectors.count == texts.count,
-                      let primary = batch.vectors.first else {
-                    throw NativeSemanticQueryError(detail: "The query batch has incomplete readings or a changed vector space.")
+                let read = try await Self.read(passages.map(\.text), of: memory, epoch: embeddingEpoch)
+                func vectors(_ kind: ContextMemoryRecallScore.Reading) -> [[Float]] {
+                    zip(passages, read.vectors).compactMap { $0.kind == kind ? $1 : nil }
                 }
-                let ownStart = alternateQuery == nil ? 1 : 2
+                refused = read.vectors.count { $0 == nil }
                 let value = ContextQueryEmbeddingValue(
-                    values: primary,
-                    alternateValues: alternateQuery == nil ? nil : batch.vectors[1],
-                    ownWordsValues: Array(batch.vectors.dropFirst(ownStart)),
-                    participants: participants,
-                    modelFingerprint: batch.epoch.rawValue, modelID: modelID)
+                    readings: ContextQueryReadings(message: vectors(.message), messageNamed: vectors(.messageNamed),
+                        ownWords: vectors(.ownWords), ownWordsNamed: vectors(.ownWordsNamed)),
+                    participants: participants, modelFingerprint: embeddingEpoch, modelID: modelID)
                 guard value.isUsable else {
-                    throw NativeSemanticQueryError(detail: "The query batch contains malformed readings.")
+                    throw NativeSemanticQueryError(detail: read.refusal ?? "The query batch contains malformed readings.")
+                }
+                if refused + skipped > 0 {
+                    TurnTraceBus.fireFromContext(kind: "context.query.coverage", payload: .object([
+                        "passages": .int(Int64(passages.count + skipped)), "refused": .int(Int64(refused)), "notAsked": .int(Int64(skipped)),
+                        "cause": read.refusal.map(JSONValue.string) ?? .null]), turn: turn)
                 }
                 result = .success(value)
             } catch { result = .failure(error) }
-            await self?.completeSemanticQuery(key: key, taskID: taskID, epoch: epoch, result: result)
+            await self?.completeSemanticQuery(key: key, taskID: taskID, epoch: epoch, whole: refused == 0, result: result)
         }
         return ticket
     }
 
+    private static let maximumPassages = 24
+    private static let batchPassages = 8
+
+    private static func spread(_ passages: [String]) -> [String] {
+        guard passages.count > maximumPassages else { return passages }
+        return (0..<maximumPassages).map { passages[$0 * (passages.count - 1) / (maximumPassages - 1)] }
+    }
+
+    private nonisolated static func read(_ texts: [String], of memory: MemoryStore, epoch: String) async throws
+        -> (vectors: [[Float]?], refusal: String?) {
+        var vectors: [[Float]?] = [], refusal: String?
+        var parts = stride(from: 0, to: texts.count, by: batchPassages).map { Array(texts[$0...].prefix(batchPassages)) }[...]
+        while let part = parts.popFirst() {
+            try Task.checkCancellation()
+            let batch: MemoryEmbeddingBatch
+            do { batch = try await memory.embedQueriesWithEpoch(part) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                refusal = error.localizedDescription
+                if part.count == 1 { vectors.append(nil) } else { parts = (part.map { [$0] } + parts)[...] }
+                continue
+            }
+            guard batch.epoch.rawValue == epoch, batch.vectors.count == part.count else {
+                throw NativeSemanticQueryError(detail: "The query batch has incomplete readings or a changed vector space.")
+            }
+            vectors += batch.vectors.map { vector -> [Float]? in
+                guard !vector.isEmpty, vector.allSatisfy(\.isFinite) else {
+                    refusal = "The memory-search model returned a malformed reading."
+                    return nil
+                }
+                return vector
+            }
+        }
+        return (vectors, refusal)
+    }
+
     private func completeSemanticQuery(
-        key: String, taskID: UUID, epoch: UInt64,
+        key: String, taskID: UUID, epoch: UInt64, whole: Bool,
         result: Result<ContextQueryEmbeddingValue, Error>
     ) {
         semanticQueryTasks[taskID] = nil
@@ -143,18 +178,10 @@ extension NativeContextFlowRuntime {
         let ticket = semanticQueryTickets.removeValue(forKey: key)
         switch result {
         case .failure(let error):
-            if !(error is CancellationError) {
-                RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run,
-                    operation: "context.semantic_query", owner: "memory.embedding",
-                    words: "Query embedding failed: \(error.localizedDescription)", nextCall: "app {\"action\":\"doctor.run\"}")
-            }
             ticket?.fail("Query embedding failed: \(error.localizedDescription)")
         case .success(let value):
-            RepairOwed.settle(dataRoot, operation: "context.semantic_query",
-                evidence: .init(source: "memory.embedding", id: value.modelFingerprint))
-            cacheSemanticQuery(value, key: key)
-            ticket?.publish(value.values, alternate: value.alternateValues, ownWords: value.ownWordsValues,
-                            participants: value.participants, modelFingerprint: value.modelFingerprint, modelID: value.modelID)
+            if whole { cacheSemanticQuery(value, key: key) }
+            ticket?.publish(value)
         }
     }
 

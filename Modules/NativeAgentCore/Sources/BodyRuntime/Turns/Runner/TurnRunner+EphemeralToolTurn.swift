@@ -34,11 +34,13 @@ extension TurnRunner {
             guard let model = turn.admission?.model, let client = turn.client else {
                 throw ChatOrchestrationError.underlying("The part thought has no admitted model.")
             }
+            let pictures = last.content.filter { if case .image = $0 { true } else { false } }
+            let earlier = history.map { LLMMessage(role: $0.role, content: TurnPictures.reading($0.content, by: turn)) }
             let context = TurnContext(surface: surface, personaDocs: [:], personaFingerprint: "", recalled: [],
                 modelId: model, reasoningEffort: turn.admission?.reasoningEffort ?? "",
                 providerId: turn.admission?.provider, serviceTier: turn.admission?.serviceTier,
                 toolsAvailable: names, userMessage: text(last), toolSchemas: schemas,
-                historyMessages: Array(history), turnReach: reach)
+                imageBlocks: TurnPictures.reading(pictures, by: turn), historyMessages: earlier, turnReach: reach)
             let thought = UUID().uuidString
             let root = dataRoot
             let cause = turn.id
@@ -123,13 +125,15 @@ extension TurnRunner {
                 personaOverride: persona,
              turn: turn, work: work)
             let fromUser = Self.isUsersTurn(surface: surface, sessionId: projectionSessionId, dataRoot: dataRoot, turn: turn)
-            if fromUser { UserTurnStamp.record(dataRoot: dataRoot, key: runId, door: surface) }
+            var turn = turn
+            if fromUser { UserTurnStamp.record(&turn, door: surface) }
             let cognitiveProjection = try await prepareCognitiveTurnProjection(
                 surface: surface,
                 userMessage: message,
                 sessionId: projectionSessionId,
                 fromUser: fromUser,
-             turn: turn)
+                reminders: { await LivedMomentContext.reminders(in: context, among: $0) },
+                turn: turn)
             let contextWithCognition = await Self.contextByAppendingCognitiveCapsule(
                 to: context,
                 projection: cognitiveProjection?.projection
@@ -152,7 +156,6 @@ extension TurnRunner {
             tools: tools, jobStore: engine.jobStore,
             fileAccess: fileAccess,
             approvalFiler: approvalFiler,
-            approvalTimeoutSeconds: approvalTimeoutSeconds,
             dataRoot: dataRoot,
             verifiedSessionId: projectionSessionId,
             tracePeerTurn: true,

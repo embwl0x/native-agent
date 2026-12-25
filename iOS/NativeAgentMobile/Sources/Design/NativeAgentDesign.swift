@@ -1,9 +1,7 @@
 import SwiftUI
 import Foundation
-import UIKit
 import NativeAgentShared
-// Blueprint: | `NativeAgentDesign.swift` | `NativeAgentAppearance` (the phone's color-scheme control), `AppFont` and `AppMotion` tokens |
-
+// Blueprint: | `NativeAgentDesign.swift` | `NativeAgentAppearance`: the phone's color-scheme control |
 
 enum NativeAgentAppearance: String, CaseIterable, Identifiable {
     static let storageKey = "NativeAgentMobile.appearance"
@@ -18,7 +16,7 @@ enum NativeAgentAppearance: String, CaseIterable, Identifiable {
                 return raw
             }, write: { raw, authority in
                 guard Self(rawValue: raw) != nil else { throw PhoneLocalSetting.failure("Choose a listed color scheme.") }
-                try authority.check()
+                try authority.checkMutation(Self.settingControl.read())
                 UserDefaults.standard.set(raw, forKey: storageKey)
             })
     }
@@ -39,20 +37,5 @@ enum NativeAgentAppearance: String, CaseIterable, Identifiable {
 
     static func resolved(_ rawValue: String) -> NativeAgentAppearance {
         NativeAgentAppearance(rawValue: rawValue) ?? .system
-    }
-}
-
-
-enum AppFont {
-    static let tag     = Font.system(.caption2,   design: .rounded, weight: .bold)
-}
-
-
-enum AppMotion {
-    static let snappy = Animation.spring(response: 0.32, dampingFraction: 0.82)
-    static let entrance = Animation.easeOut(duration: 0.22)
-
-    @MainActor static var entranceSystem: Animation? {
-        UIAccessibility.isReduceMotionEnabled ? nil : entrance
     }
 }

@@ -146,7 +146,7 @@ public struct DeskExecutionEvidence: Codable, Equatable, Sendable {
 }
 
 public enum DeskActivityState: String, Sendable {
-    case working, queued, watching, deferred, blocked, stale, unknown, finished
+    case working, queued, watching, deferred, blocked, stale, unknown, finished, returned
 
     public static let movementWindow: TimeInterval = 5 * 60
 
@@ -168,6 +168,7 @@ public enum DeskActivityState: String, Sendable {
         if execution != .unknown { return execution }
         if deferred { return .deferred }
         if status == "blocked" { return .blocked }
+        if evidence?.status == "returned" { return .returned }
         if kind == "watch" { return .watching }
         if ["todo", "next", "watch"].contains(status) { return .queued }
         if status == "now", let updated = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(updatedAt),
@@ -185,6 +186,7 @@ public enum DeskActivityState: String, Sendable {
         case .stale: "No recent activity"
         case .unknown: "Activity unknown"
         case .finished: "Finished"
+        case .returned: "Work returned, not yet judged"
         }
     }
 }
@@ -193,10 +195,10 @@ public enum MobileDeskProjectionBounds {
     public static let truncationMark = "…"
 
     public static func clipped(_ text: String, to limit: Int) -> String {
-        guard text.count > limit else { return text }
-        var kept = text.prefix(max(0, limit - 1))
-        if let space = kept.lastIndex(where: \.isWhitespace), kept.distance(from: space, to: kept.endIndex) <= 24 { kept = kept[..<space] }
-        return String(kept) + truncationMark
+        let prefix = text.prefix(max(0, limit))
+        guard prefix.endIndex != text.endIndex else { return text }
+        let head = prefix.dropLast(), words = TextBoundary.words(head)
+        return String(head.distance(from: words.endIndex, to: head.endIndex) <= 24 ? words : head) + truncationMark
     }
 
     public static func isClipped(_ text: String) -> Bool {

@@ -22,13 +22,16 @@ extension CloudKitDeviceTransport {
         try await withDeviceCKOperation("CloudKitDeviceTransport.publishPairing", onFailure: accountFailureReporter) {
             try await self.savePairing(secret: secret, policy: .changedKeys)
         }
-        notePairingPublished()
+        state.withLock { state in
+            let reads = state.pairingReads
+            reads.write { state.pairingClaim = .held }
+        }
     }
 
     private func savePairing(secret: Data, policy: CKModifyRecordsOperation.RecordSavePolicy) async throws {
         guard secret.count == 32 else { throw DeviceSyncError.notConfigured }
         let recordType = NADeviceSyncRecordType.pairingDevice
-        let secretHex = secret.map { String(format: "%02x", $0) }.joined()
+        let secretHex = SHA256Hex.encode(secret)
         let recordName = "pairing.\(role.rawValue)"
         let publishedAt = NativeTimestampFormat.fractionalZulu(Date())
         let ck = CKRecord(
@@ -45,7 +48,8 @@ extension CloudKitDeviceTransport {
     public func claimPairing(secret: Data) async throws -> Bool {
         guard role == .mac, secret.count == 32 else { throw DeviceSyncError.notConfigured }
         let recordName = "pairing.\(role.rawValue)"
-        let publications = pairingPublicationCount()
+        let ticket = state.withLock { $0.pairingReads.begin() }
+        defer { state.withLock { $0.pairingReads.retire(ticket) } }
         let slot: PairingSlot = try await withDeviceCKOperation("CloudKitDeviceTransport.claimPairing", onFailure: accountFailureReporter) {
             do {
                 let record = try await self.database.record(for: CKRecord.ID(recordName: recordName))
@@ -54,11 +58,12 @@ extension CloudKitDeviceTransport {
                 return .empty
             }
         }
+        let owner: Data
         switch slot {
         case .holds(let held):
-            return settleClaim(elsewhere: held != secret, since: publications)
+            owner = held
         case .empty:
-            let owner: Data = try await withDeviceCKOperation("CloudKitDeviceTransport.createPairingClaim", onFailure: accountFailureReporter) {
+            owner = try await withDeviceCKOperation("CloudKitDeviceTransport.createPairingClaim", onFailure: accountFailureReporter) {
                 do {
                     try await self.savePairing(secret: secret, policy: .ifServerRecordUnchanged)
                     nativeLog("[ck-device] pairing_claim created")
@@ -70,8 +75,12 @@ extension CloudKitDeviceTransport {
                     return owner
                 }
             }
-            return settleClaim(elsewhere: owner != secret, since: publications)
         }
+        state.withLock { state in
+            let reads = state.pairingReads
+            reads.publish(ticket) { state.pairingClaim = owner == secret ? .held : .elsewhere }
+        }
+        return owner == secret
     }
 
     public var pairingHeldElsewhere: Bool {
@@ -82,39 +91,10 @@ extension CloudKitDeviceTransport {
         return state.withLock { role != .mac || $0.pairingClaim == .held }
     }
 
-    private func notePairingPublished() {
-        state.withLock { state in
-            state.pairingPublications &+= 1
-            state.pairingClaim = .held
-        }
-    }
-
-    private func pairingPublicationCount() -> UInt64 {
-        return state.withLock { $0.pairingPublications }
-    }
-
-    private func settleClaim(elsewhere: Bool, since publications: UInt64) -> Bool {
-        return state.withLock { state in
-            if state.pairingPublications == publications { state.pairingClaim = elsewhere ? .elsewhere : .held }
-            return state.pairingClaim == .held
-        }
-    }
-
     func refuseUnlessHoldingPairing() throws {
         guard !holdsPairing else { return }
         throw pairingHeldElsewhere ? DeviceSyncError.pairedElsewhere
             : DeviceSyncError.transient(message: "This Mac has not read yet whether it holds the iPhone pairing.")
-    }
-
-    public func observePairing(onChange: @escaping @Sendable (Data, Date?) async -> Bool) async {
-        setPairingHandler(onChange)
-        do {
-            try await subscribeToPairingChanges()
-        } catch {
-            nativeLog("[ck-device] observePairing: subscription registration FAILED (no live push): \(error)")
-        }
-        do { try await drainPairing() }
-        catch { nativeLog("[ck-device] observePairing: initial read failed: \(error)") }
     }
 
     public func peekPairing(recovery: DeviceSyncRecovery = .init()) async throws -> (secret: Data, publishedAt: Date?) {
@@ -128,28 +108,13 @@ extension CloudKitDeviceTransport {
         }
     }
 
-    @discardableResult
-    public func drainPairing(recovery: DeviceSyncRecovery = .init()) async throws -> Bool {
-        guard recovery.isActive else { throw CancellationError() }
-        guard let handler = loadPairingHandler() else { return false }
-        let published = try await peekPairing(recovery: recovery)
-        guard await handler(published.secret, published.publishedAt) else { return false }
-        recovery.didApplyData?()
-        return true
-    }
-
-
     static func statusRecordName(role: NADeviceRole, key: String, pairingSecret: Data) -> String {
         let identity = HMAC<SHA256>.authenticationCode(for: Data("NativeAgent.status.identity.v1".utf8),
                                                      using: SymmetricKey(data: pairingSecret))
-        return "status.\(role.rawValue)." + identity.map { String(format: "%02x", $0) }.joined() + ".\(key)"
+        return "status.\(role.rawValue)." + SHA256Hex.encode(identity) + ".\(key)"
     }
 
     public func setStatus(key: String, value: String, pairingSecret: Data) async throws {
-        try await writeStatus(key: key, pairingSecret: pairingSecret) { value }
-    }
-
-    func writeStatus(key: String, pairingSecret: Data, value: @escaping @Sendable () throws -> String) async throws {
         try refuseUnlessHoldingPairing()
         guard pairingSecret.count == 32 else { throw DeviceSyncError.notConfigured }
         let recordType = NADeviceSyncRecordType.status
@@ -160,7 +125,7 @@ extension CloudKitDeviceTransport {
                 try self.refuseUnlessHoldingPairing()
                 let ck = CKRecord(recordType: recordType, recordID: CKRecord.ID(recordName: recordName))
                 ck["key"] = key as CKRecordValue
-                ck["value"] = try value() as CKRecordValue
+                ck["value"] = value as CKRecordValue
                 ck["role"] = self.role.rawValue as CKRecordValue
                 ck["updatedAt"] = updatedAt as CKRecordValue
                 try await self.saveRecord(ck, policy: .changedKeys)
@@ -172,10 +137,16 @@ extension CloudKitDeviceTransport {
     private static func presenceRecordName(pairingSecret: Data) -> String {
         let identity = HMAC<SHA256>.authenticationCode(for: Data("NativeAgent.presence.identity.v1".utf8),
                                                      using: SymmetricKey(data: pairingSecret))
-        return "presence.mac." + identity.map { String(format: "%02x", $0) }.joined()
+        return "presence.mac." + SHA256Hex.encode(identity)
     }
 
-    public func setPresence(pairingSecret: Data) async throws {
+    private static func presenceWord(_ word: String, recordName: String, timestamp: String, pairingSecret: Data) -> String {
+        let signature = HMAC<SHA256>.authenticationCode(for: Data("\(recordName):\(timestamp):\(word)".utf8),
+                                                      using: SymmetricKey(data: pairingSecret))
+        return word + "." + Data(signature).base64EncodedString()
+    }
+
+    public func setPresence(_ word: NAMacPresence.Word, pairingSecret: Data) async throws {
         try refuseUnlessHoldingPairing()
         guard pairingSecret.count == 32 else { throw DeviceSyncError.notConfigured }
         let recordName = Self.presenceRecordName(pairingSecret: pairingSecret)
@@ -191,12 +162,14 @@ extension CloudKitDeviceTransport {
                 let signature = HMAC<SHA256>.authenticationCode(for: Data("\(recordName):\(timestamp)".utf8),
                                                               using: SymmetricKey(data: pairingSecret))
                 ck["payloadJSON"] = Data(signature).base64EncodedString() as CKRecordValue
-                try await self.saveRecord(ck, policy: .changedKeys)
+                ck["text"] = Self.presenceWord(word.rawValue, recordName: recordName, timestamp: timestamp,
+                                               pairingSecret: pairingSecret) as CKRecordValue
+                try await self.saveRecord(ck, policy: .changedKeys, within: NAMacPresence.writeLimit)
             }
         }
     }
 
-    public func peerPresence(pairingSecret: Data) async throws -> Date {
+    public func peerPresence(pairingSecret: Data) async throws -> (at: Date, word: NAMacPresence.Word) {
         guard pairingSecret.count == 32 else { throw DeviceSyncError.notConfigured }
         let recordName = Self.presenceRecordName(pairingSecret: pairingSecret)
         return try await withDeviceCKOperation("CloudKitDeviceTransport.peerPresence", onFailure: accountFailureReporter) {
@@ -211,7 +184,10 @@ extension CloudKitDeviceTransport {
             guard let date = record.modificationDate else {
                 throw DeviceSyncError.underlying(message: "The Mac presence record has no server date.")
             }
-            return date
+            let said = record["text"] as? String
+            let word = said?.split(separator: ".").first.flatMap { NAMacPresence.Word(rawValue: String($0)) } ?? .here
+            let isSigned = said == Self.presenceWord(word.rawValue, recordName: recordName, timestamp: timestamp, pairingSecret: pairingSecret)
+            return (date, isSigned ? word : .here)
         }
     }
 
@@ -249,11 +225,6 @@ extension CloudKitDeviceTransport {
         onApply: @escaping @Sendable (String, Date?, Data, DeviceSyncRecovery) async -> Bool
     ) {
         setStatusHandler(key: key, DeviceStatusObserver(pairingSecret: pairingSecret, apply: onApply))
-    }
-
-    @discardableResult
-    public func drainStatus(recovery: DeviceSyncRecovery = .init()) async -> Int {
-        (await drainStatusResult(recovery: recovery)).dispatchedCount
     }
 
     public func drainStatusResult(recovery: DeviceSyncRecovery = .init()) async -> DeviceSyncDrainResult {

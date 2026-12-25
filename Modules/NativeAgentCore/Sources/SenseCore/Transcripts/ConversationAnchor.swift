@@ -54,8 +54,6 @@ public enum ConversationAnchor {
         return try await DurableFiles.withFileLock(sessionsPath) { () async throws -> PublishOutcome in
             let sessions = try SessionConversation(dataRoot: dataRoot)
             guard (sessions.kind(cleanSession) ?? conversationKind).isPersonConversation else { return .refused(.notADirectConversation) }
-            let parent = anchorPath.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
             let existing = try Result { try readUnlocked(at: anchorPath) }.mapError(ReadFailure.init(cause:)).get()
             if onlyWhenNone, existing != nil { return .refused(.alreadyAnchored) }
             let committedStamp = NativeTimestampFormat.fractionalZulu(now)
@@ -69,15 +67,15 @@ public enum ConversationAnchor {
                 source: cleanSource,
                 updatedAt: committedStamp
             )
-            try await DurableFiles.writeJSON(
-                .object([
+            try saved(at: anchorPath).edit {
+                $0 = [
                     "sessionId": .string(pin.sessionId),
                     "source": .string(pin.source),
                     "updatedAt": .string(pin.updatedAt),
                     "activityAt": .double(now.timeIntervalSince1970),
-                ]),
-                to: anchorPath
-            )
+                ]
+            }
+            NotificationCenter.default.post(ChatSessionIndexFile.DidChange())
             return .published(pin)
         }
     }
@@ -113,30 +111,25 @@ public enum ConversationAnchor {
     }
 
     public static func mayAnchor(_ sessionId: String, dataRoot: URL = defaultDataRoot()) -> Bool {
-        mayAnchor(sessionId, sessionsPath: path(dataRoot: dataRoot)
-            .deletingLastPathComponent().appendingPathComponent("sessions.json"))
+        SessionConversation.kind(sessionId, dataRoot: dataRoot)?.isPersonConversation == true
     }
 
-    static func mayAnchor(_ sessionId: String, sessionsPath: URL) -> Bool {
-        SessionConversation.kind(sessionId, dataRoot: sessionsPath.deletingLastPathComponent().deletingLastPathComponent())?.isPersonConversation == true
+    private static func saved(at path: URL) -> Kept<[String: JSONValue]> {
+        .at(path, empty: [:], form: .object(pretty: true) { object in
+            guard let sessionId = object["sessionId"]?.stringValue else {
+                throw PersistenceCoreError.ioFailure("The saved anchor has no sessionId.")
+            }
+            guard !sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw PersistenceCoreError.ioFailure("The saved anchor has an empty sessionId.")
+            }
+        })
     }
-
 
     static func readUnlocked(at path: URL) throws -> (pin: ConversationAnchorPin, activityAt: Date?)? {
-        let data: Data
-        do { data = try Data(contentsOf: path) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
+        let object: [String: JSONValue]
+        do { object = try saved(at: path).read() }
         catch { throw unavailable(path, error.localizedDescription) }
-        let parsed: JSONValue
-        do { parsed = try JSONValue.parse(data) }
-        catch { throw unavailable(path, error.localizedDescription) }
-        guard
-              case .object(let object) = parsed,
-              case .string(let sessionId)? = object["sessionId"] else {
-            throw unavailable(path, "The saved anchor has no sessionId.")
-        }
-        let clean = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { throw unavailable(path, "The saved anchor has an empty sessionId.") }
+        guard let clean = object["sessionId"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
         let root = path.deletingLastPathComponent().deletingLastPathComponent()
         let sessions = try SessionConversation(dataRoot: root)
         guard sessions.kind(clean)?.isPersonConversation == true else { return nil }

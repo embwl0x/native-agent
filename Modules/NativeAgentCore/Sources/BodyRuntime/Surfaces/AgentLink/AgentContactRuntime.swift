@@ -57,7 +57,7 @@ enum AgentContactRuntime {
         let enqueued: EnqueuedUserMessage
         if let acceptedMessage { enqueued = acceptedMessage } else {
             var request = try revalidated(principal, dataRoot: dataRoot).turnRequest(context: turn.context, plain: plain,
-                attachments: attachments, messageID: turn.requestID, jobLines: jobLines, attribution: turn.attribution)
+                attachments: attachments, messageID: turn.requestID, jobLines: jobLines, footer: turn.footer, attribution: turn.attribution)
             request.pinnedRunID = .some(runID)
             let pinnedSession = try TurnRunner.resolveSessionId(request.sessionID)
             try await turn.bindRun(pinnedSession, runID)
@@ -65,7 +65,7 @@ enum AgentContactRuntime {
             await turn.inputCommitted()
         }
         let arriving = principal.turnRequest(context: turn.context, plain: plain, attachments: attachments,
-            messageID: turn.requestID, jobLines: jobLines, attribution: turn.attribution).consuming(enqueued)
+            messageID: turn.requestID, jobLines: jobLines, footer: turn.footer, attribution: turn.attribution).consuming(enqueued)
         let admitted = try await TurnAdmission.admittedRun(turn: arriving.turn(dataRoot: dataRoot), arrival: arriving.arrival(.saved), dataRoot: dataRoot,
             waitForCapacity: true) { held in
             try Task.checkCancellation()
@@ -73,10 +73,11 @@ enum AgentContactRuntime {
             let current = try revalidated(principal, dataRoot: dataRoot)
             var request = current.turnRequest(context: turn.context, plain: plain,
                 attachments: attachments, messageID: turn.requestID, originID: turn.bridgeInput?.originID,
-                jobLines: jobLines, attribution: turn.attribution)
+                jobLines: jobLines, footer: turn.footer, attribution: turn.attribution)
             if let peerID = principal.peerID { AgentPeerStore(dataRoot: dataRoot).recordProof(peerID: peerID, inbound: true) }
             if let binding = turn.bridgeInput {
                 request.message = plain
+                request.contactFrame = nil
                 request.sessionID = session
                 request.verifiedSessionID = .some(session)
                 request.ownedSessionID = binding.ownedSessionID
@@ -92,11 +93,10 @@ enum AgentContactRuntime {
                     }
                     replyText = words
                 } else {
-                    let header = AgentBridgeSurface.turnHeader(peerName: principal.displayName, elevated: principal.elevated)
-                    guard plain.hasPrefix(header) else {
+                    guard plain.hasPrefix(FramedReply.turnOpening), let header = plain.range(of: "]\n") else {
                         throw AgentContactFailure(code: -32603, message: "The saved builder header is unreadable; no turn ran.")
                     }
-                    replyText = String(plain.dropFirst(header.count))
+                    replyText = String(plain[header.upperBound...])
                 }
                 request.queryUserMessage = .some(replyText)
                 await emit(.working)
@@ -112,10 +112,8 @@ enum AgentContactRuntime {
                         session: session, client: client, sender: completionSender)
                     return ClaudeBridgeMessageRuntime.bridgeOutcome(reply, taskID: turn.taskID, result: [:])
                 } catch {
-                    let detail = "The recovered builder reply needs settlement repair: " + error.localizedDescription
-                    RepairOwed.owe(dataRoot, id: turn.requestID, kind: .message, steeredBy: heldTurn.steeringStamp(),
-                        operation: "bridge.reply.settle:" + turn.requestID, owner: turn.taskID,
-                        words: detail, lever: "Repair this exact retained task and run; do not repeat the turn.")
+                    let detail = "The turn ended with this reply, but its delivery was not recorded: " + error.localizedDescription
+                    nativeLog("Bridge task %@: %@", turn.taskID, detail)
                     return ClaudeBridgeMessageRuntime.bridgeOutcome(reply, taskID: turn.taskID,
                         result: ["detail": detail])
                 }
@@ -153,14 +151,14 @@ enum AgentContactRuntime {
                                 }
                             case .final(let result): final = result
                             case .error(let message): failure = message
-                            case .notice, .toolUse, .replyTextSettled, .writing, .unstartedStep: break
+                            case .notice, .toolUse, .replyTextSettled, .proseKept, .shown, .writing, .thinking, .unstartedStep: break
                             }
                         }
                     } catch {
                         await execution.waitForProducerTermination()
                         throw ProviderFailure.report(error, work: ranPartly ? .ranPartly : nil) ?? error
                     }
-                    await execution.waitForProducerTermination()
+                    let settled = await execution.waitForProducerTermination()
                     if let final, failure == nil, final.reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                        try TurnRunner.silentTurn(
                         dataRoot: dataRoot, sessionId: session, runId: runID, turnId: heldTurn.id) != nil {
@@ -169,13 +167,16 @@ enum AgentContactRuntime {
                     }
                     try Task.checkCancellation()
                     guard let final, failure == nil else {
-                        let output = try final.map { try outputParts($0, taskID: turn.taskID, dataRoot: dataRoot, job: turn.job) }
+                        let output = try final.map {
+                            try outputParts($0, images: settled.get().attachments ?? [], taskID: turn.taskID, dataRoot: dataRoot, job: turn.job)
+                        }
                         return AgentContactOutcome(state: waiting ? .inputRequired : .failed,
                             parts: output?.parts ?? [],
                             detail: waiting ? "Waiting for the user" : (failure ?? "The reply ended without a finished result") + ". Work: " + (
                                 ranPartly ? "ran partly." : "outcome unknown."), replyRecovery: output?.recovery)
                     }
-                    let output = try outputParts(final, taskID: turn.taskID, dataRoot: dataRoot, job: turn.job)
+                    let output = try outputParts(final, images: settled.get().attachments ?? [], taskID: turn.taskID,
+                        dataRoot: dataRoot, job: turn.job)
                     let state: AgentContactTaskState = waiting ? .inputRequired : (final.completionState == .incomplete ? .failed : .completed)
                     return AgentContactOutcome(state: state, parts: output.parts,
                         detail: state == .failed ? "The work did not finish" : nil, replyRecovery: output.recovery)
@@ -206,7 +207,7 @@ enum AgentContactRuntime {
         return parts
     }
 
-    static func outputParts(_ result: TurnEngineResult, taskID: String, dataRoot: URL,
+    static func outputParts(_ result: TurnEngineResult, images: [MultimodalAttachment], taskID: String, dataRoot: URL,
                             job: AgentContactJob? = nil) throws -> (parts: [AgentContactPart], recovery: AgentContactReplyRecovery?) {
         var parts = reportParts(result.reply, taskID: taskID)
         var failures: [String] = []
@@ -215,19 +216,8 @@ enum AgentContactRuntime {
             parts = made.parts
             failures += made.failures
         } else {
-            for attachment in ChatGeneratedImageArtifacts.attachments(from: result.toolDispatches, dataRoot: dataRoot) {
-                do { parts.append(try AgentContactPart.output(attachment, taskID: taskID)) }
-                catch { failures.append((attachment.path ?? attachment.name ?? "generated attachment") + ": " + error.localizedDescription) }
-            }
-            for file in ChatWrittenFileArtifacts.files(from: result.toolDispatches, maximumBytes: AgentContactPart.maximumFileBytes) {
-                parts.append(.file(name: file.name, mediaType: file.mime, bytes: file.bytes,
-                                   metadata: .object(["source": .string("agent"), "taskId": .string(taskID)])))
-            }
-        }
-        let size = try JSONSerialization.data(withJSONObject: parts.map(\.wire03)).count
-        guard size <= AgentContactPart.maximumOutputBytes else {
-            throw AgentContactFailure(code: -32603,
-                message: "Produced reply artifacts exceed the wire limit; reduce the named task's artifact sizes before retrieving them.")
+            let written = ChatWrittenFileArtifacts.files(from: result.toolDispatches, maximumBytes: AgentContactPart.maximumFileBytes)
+            (parts, failures) = AgentContactPart.carrying(parts, images, taskID: taskID, here: false, written: written)
         }
         let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: AgentContactJob.folder(taskID: taskID, dataRoot: dataRoot).path,
             detail: failures.joined(separator: "; ") + ". Repair these artifacts, then read this retained task; do not repeat the work.")

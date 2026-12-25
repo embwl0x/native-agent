@@ -7,6 +7,11 @@ public enum LLMContentBlock: Sendable, Equatable {
     case toolUse(id: String, name: String, inputJSON: Data)
     case toolResult(toolUseId: String, content: String, isError: Bool)
     case image(mediaType: String, base64: String, name: String?, byteSize: Int)
+    case reasoning(LLMReasoning)
+
+    package static func unseenPicture(_ reference: String) -> Self {
+        .text("[Unseen picture: \(String(reflecting: reference))]")
+    }
 }
 
 public struct LLMMessage: Sendable, Equatable {
@@ -35,5 +40,18 @@ public struct LLMMessage: Sendable, Equatable {
         let trimmed = text
         let trailing: [LLMContentBlock] = trimmed.isEmpty ? [] : [.text(trimmed)]
         return LLMMessage(role: .user, content: images + trailing)
+    }
+}
+
+extension [LLMMessage] {
+    package mutating func appendUserText(_ text: String) { appendUser([.text(text)]) }
+
+    package mutating func appendUser(_ blocks: [LLMContentBlock]) {
+        guard let last, last.role == .user else { return append(LLMMessage(role: .user, content: blocks)) }
+        var blocks = blocks
+        if case .text(let before)? = last.content.last, case .text(let next)? = blocks.first, !before.hasSuffix("\n") {
+            blocks[0] = .text("\n\n" + next)
+        }
+        self[count - 1] = LLMMessage(role: .user, content: last.content + blocks)
     }
 }

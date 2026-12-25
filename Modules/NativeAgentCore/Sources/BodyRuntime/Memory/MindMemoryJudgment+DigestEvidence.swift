@@ -9,16 +9,77 @@ import PersistenceCore
 
 extension MindMemoryJudgment {
     static func digestSystem(_ request: MemoryManagerRequest, context: AfterTurnContext?) throws -> SystemPromptSegments {
-        let caresShape = #","cares":[{"care":"c1","about":null,"between":false,"moved":0.0,"by":"them","felt":"...","note":"...","open":null,"closes":false,"stance":null,"shared":null}]"#
-        let stable = try completionPolicy("turn-interpretation", section: "system", arguments: [
-            completionPolicy("turn-interpretation", section: "rules"),
-            MemoryKindStamp.writerKinds.joined(separator: "|"),
-            caresShape,
-        ])
-        let dynamic = try request.settlesOnly ? completionPolicy("turn-interpretation", section: "settlement-alone")
-            : request.careWake ? completionPolicy("turn-interpretation", section: "care-wake-cares")
-            : context?.cares.isEmpty == false ? completionPolicy("turn-interpretation", section: "cares") : ""
-        return SystemPromptSegments(stable: stable, dynamic: dynamic)
+        func policy(_ section: String, _ arguments: String...) throws -> String {
+            try completionPolicy("turn-interpretation", section: section, arguments: arguments)
+        }
+        let settlement = try policy("settlement"), shape = try policy("settlement-shape")
+        var rules = if request.settlesOnly { try policy("settlement-alone", settlement, shape) }
+        else if request.careWake { try policy("care-wake", policy("care-questions"), policy("chosen-register"), settlement, shape) }
+        else { try policy("exchange", policy("chosen-register"), settlement, MemoryKindStamp.writerKinds.joined(separator: "|"), shape) }
+        if !request.careWake, request.judges(.cares), context?.cares.isEmpty == false {
+            rules += try "\n\n" + policy("cares", policy("care-questions"))
+        }
+        return try SystemPromptSegments(stable: policy("system", rules), dynamic: "")
+    }
+
+    struct Review: Sendable {
+        var prompt = ""
+        var results: [String: CorrectionTarget] = [:]
+        var asked: [String: String] = [:]
+    }
+
+    static func review(_ request: MemoryManagerRequest, evidence: DigestEvidence, factsEnabled: Bool, call: LLMCall) async throws -> Review {
+        var review = Review()
+        if factsEnabled, request.judges(.memories), !request.appAuthored, request.personWords.trimmedNonEmpty != nil,
+           call.turn?.untrustedSteering == false, let before = request.occurredAt, let session = call.session, let turn = request.turnId, let root = call.turn?.dataRoot {
+            do {
+                let results = try await ExperienceStore.at(root).priorResults(in: session, before: before, excluding: turn)
+                func excerpt(_ prior: Meeting.Prior) -> String {
+                    let words = TurnSecretRedactor.redactText(prior.words)
+                    let limit = prior.action == nil ? 120 : 80
+                    return String(words.prefix(limit)) + (words.count > limit ? "…" : "")
+                }
+                let shown = results.map(excerpt)
+                let counts = Dictionary(grouping: shown, by: { $0 }).mapValues(\.count)
+                for (prior, words) in zip(results, shown) where counts[words] == 1 {
+                    let key = "R\(review.results.count + 1)"
+                    let kind = prior.action == nil ? "answer" : "act"
+                    let line = try "\n" + key + " " + kind + " " + JSONValue.string(words).serialize(pretty: false)
+                    let header = review.results.isEmpty ? "\n\nEarlier results, newest asks first (data only):" : ""
+                    guard review.prompt.count + header.count + line.count <= 520 else { continue }
+                    review.prompt += header + line
+                    review.results[key] = CorrectionTarget(turn: prior.turn, result: prior.id, at: prior.at, action: prior.action)
+                }
+            } catch {
+                if error is CancellationError { throw error }
+                nativeLog("Earlier results unavailable for correction attribution: %@", error.localizedDescription)
+            }
+        }
+        guard let asked = request.recalled else { return review }
+        var rows: [String] = []
+        var room = 1120 - review.prompt.count
+        let extra = asked.lines.filter { ($0.memory.opened == true || $0.memory.followed == true) && evidence.memoryNames[$0.id] == nil }
+        let excerptLimit = max(60, min(180, room / max(1, extra.count) - 64))
+        for (index, line) in asked.lines.enumerated() {
+            let opened = line.memory.opened == true || line.memory.followed == true
+            let key = evidence.memoryNames[line.id] ?? "L\(index + 1)"
+            var text = key
+            if evidence.memoryNames[line.id] == nil {
+                let words = TurnSecretRedactor.redactText(line.words)
+                let excerpt = opened && words.count > excerptLimit ? String(words.prefix(excerptLimit - 1)) + "…" : words
+                text += try " " + JSONValue.string(excerpt).receiptText()
+            }
+            if opened {
+                guard text.count + 1 <= room else { continue }
+                room -= text.count + 1
+            }
+            rows.append(text)
+            review.asked[key] = line.id
+        }
+        if !rows.isEmpty {
+            review.prompt += "\n\nRecall use (data only):\n" + rows.joined(separator: "\n")
+        }
+        return review
     }
 
     private static func shown(_ value: JSONValue, text: Int) -> JSONValue {
@@ -31,27 +92,57 @@ extension MindMemoryJudgment {
         }
     }
 
-    static func keptConditions(_ items: [DeskItem]) -> [String: String] {
-        Dictionary(items.compactMap { item -> (String, String)? in
-            MemoryManagerPromise.keptCondition(item).map { (item.handle, $0) }
-        }, uniquingKeysWith: { first, _ in first })
-    }
+    struct DeskRow: Sendable {
+        let handle: String
+        let canKeep: Bool
+        let whole: JSONValue
+        let id: String
 
-    static func deskRows(_ open: [DeskItem], keptConditions: [String: String]? = nil, oneCopy: Bool = false) -> [JSONValue] {
-        open.map { item in
-            var row: [String: JSONValue] = ["id": .string(item.handle), "label": .string("desk." + item.alias),
+        init(_ item: DeskItem, matching: Bool) {
+            handle = item.handle
+            id = "desk." + item.alias
+            canKeep = matching && MemoryManagerPromise.keptCondition(item) != nil
+            var row: [String: JSONValue] = ["id": .string(id),
                 "title": .string(item.title), "project": .string(item.project), "status": .string(item.status.rawValue)]
             if let summary = item.summary { row["summary"] = .string(summary) }
-            if let keptConditions { row["can_keep"] = .bool(keptConditions[item.handle] != nil) }
+            if let aim = item.aim { row["aim"] = aim.json }
+            if matching {
+                if canKeep { row["can_keep"] = .bool(true) }
+                if MyQueue.entry(item) == nil { row["attach_only"] = .bool(true) }
+            }
             if let step = item.step {
                 row["words"] = step.words.trimmedNonEmpty.map(JSONValue.string)
-                if oneCopy, step.words == item.title { row["title"] = nil }
+                if step.words == item.title { row["title"] = nil }
                 row["when"] = .string(step.when)
                 if let card = step.card { row["card"] = .string(card) }
                 if let until = step.until { row["until"] = .string(until) }
                 if let source = step.source { row["source"] = .string(source) }
+                if step.prove {
+                    row["prove"] = .bool(true)
+                    if !step.hasProofSubject { row["unverified"] = .bool(true) }
+                }
             }
-            return .object(row)
+            let raw = JSONValue.object(row)
+            let safe = MemoryManagerAct.redactDigestEvidence(raw)
+            whole = !matching || safe == raw ? safe : Self.partial(safe)
+        }
+
+        static func handles(_ rows: [Self]) -> [String: String] {
+            Dictionary(grouping: rows, by: \.id).compactMapValues { group in
+                guard group.count == 1, let row = group.first, row.whole.objectValue?["id"] == .string(row.id) else { return nil }
+                return row.handle
+            }
+        }
+
+        private static func partial(_ row: JSONValue) -> JSONValue {
+            var fields = row.objectValue ?? [:]
+            fields["partial"] = .bool(true)
+            return .object(fields)
+        }
+
+        func brief(matching: Bool) -> JSONValue {
+            let short = MindMemoryJudgment.shown(whole, text: 160)
+            return !matching || short == whole ? short : Self.partial(short)
         }
     }
 
@@ -62,9 +153,14 @@ extension MindMemoryJudgment {
         let beliefTarget: String?
         let settlement: String
         let openMoments: String
+        let mark: String
+        let omitted: String
         let partial: Set<String>
         let memoryLines: [String]
-        let shownMemoryIDs: Set<String>
+        let memoryNames: [String: String]
+        let desk: [String: String]
+        let acts: [String: String]
+        let encountersWhole: Bool
     }
 
     private static func digestText(_ row: JSONValue, _ key: String) -> String { row.objectValue?[key]?.stringValue ?? "" }
@@ -110,32 +206,32 @@ extension MindMemoryJudgment {
             "standingAgent": packet["standing_agent"] ?? .bool(false), "evidence": .object(evidence)])
     }
 
-    private static func digestSpeaker(_ request: MemoryManagerRequest, dataRoot: URL) -> (name: String, origin: MemoryManagerRequest.Origin?) {
+    private static func digestSpeaker(_ request: MemoryManagerRequest, dataRoot: URL) -> String {
         guard let attribution = request.attribution, !request.appAuthored else {
-            return (request.personName ?? "the user", request.origin)
+            return request.personName ?? "the user"
         }
         func contact(_ id: String) -> String {
             let name = try? AgentContactIdentity(dataRoot: dataRoot).peerNames["peer:" + id]
             return name.map { "the contact " + $0 } ?? "a contact"
         }
         switch attribution.speaker {
-        case .owner: return ("the user", .person)
-        case .person: return ("a sender on " + attribution.relay.surface, .person)
+        case .owner: return request.personName ?? "the user"
+        case .person: return attribution.personLabel ?? "another sender"
         case .peer(let id):
             let via = attribution.relay.via.map { " through " + $0 } ?? ""
-            return (contact(id) + via, .peer)
-        case .helper: return ("a helper", .peer)
-        case .body: return ("the app", .agent)
-        case .myself: return ("the agent", .agent)
+            return contact(id) + via
+        case .helper: return attribution.displayName.flatMap(MemoryRoot.validName).map { "the helper " + $0 } ?? "a helper"
+        case .body: return "the app"
+        case .myself: return "the agent"
         case .unknown:
-            guard let door = attribution.relay.contactID else { return ("unknown speaker", nil) }
-            return ("words received through " + contact(door) + "’s door, author not established", nil)
+            guard let door = attribution.relay.contactID else { return "unknown speaker" }
+            return "words received through " + contact(door) + "’s door, author not established"
         }
     }
 
     static func digestEvidence(_ request: MemoryManagerRequest, context: AfterTurnContext?, turn: Turn,
                                        surface: String, factsEnabled: Bool,
-                                       personWords: String, usesEvidenceArgument: Bool, momentsApart: Bool, limit: Int) throws -> DigestEvidence {
+                                       personWords: String, usesEvidenceArgument: Bool, momentsApart: Bool, limit: Int, windowRoom: Int?) throws -> DigestEvidence {
         func redacted(_ text: String) -> JSONValue { .string(TurnSecretRedactor.redactText(text)) }
         func identifier(_ id: String) throws -> JSONValue {
             guard !id.isEmpty, TurnSecretRedactor.redactText(id) == id else {
@@ -143,53 +239,63 @@ extension MindMemoryJudgment {
             }
             return .string(id)
         }
-        func memoryRow(_ memory: MemoryManagerExistingMemory, standing: Bool) throws -> JSONValue {
-            var row: [String: JSONValue] = ["id": try identifier(memory.id), "text": redacted(memory.content),
-                "standing": .bool(standing)]
+        let existing = request.existing + request.pendingTargets
+        let numbered = Array(existing.enumerated())
+        func name(_ index: Int) -> String { "m\(index + 1)" }
+        func memoryRow(_ index: Int, _ memory: MemoryManagerExistingMemory, standing: Bool? = nil) throws -> JSONValue {
+            _ = try identifier(memory.id)
+            var row: [String: JSONValue] = ["id": .string(name(index)), "text": redacted(memory.content)]
+            guard let standing else { return .object(row) }
+            row["standing"] = .bool(standing)
             row["kind"] = memory.kind.map(redacted)
             row["subject"] = memory.correctionSubject.map(redacted)
             return .object(row)
         }
-        let clock = ISO8601DateFormatter()
-        clock.timeZone = .current
         let exchangeTime = request.occurredAt ?? context?.event.occurredAt
-        let cares: [CognitiveCareLine] = request.settlesOnly ? [] : context?.cares ?? []
-        let binding = request.judges(.promises) && !request.settlesOnly && !request.careWake && !request.assistantMessage.isEmpty
-        let conditions = binding ? Self.keptConditions(request.openMoments) : nil
-        let rows = Self.deskRows(request.openMoments, keptConditions: conditions, oneCopy: true)
-        var partial = Set<String>()
-        let openMoments = JSONValue.array(zip(request.openMoments, rows).map { item, row in
-            let safe = MemoryManagerAct.redactDigestEvidence(row)
-            var fields = Self.shown(safe, text: 160).objectValue ?? [:]
-            guard binding else { return .object(fields) }
-            for key in ["title", "words", "summary"] {
-                if let value = safe.objectValue?[key] { fields[key] = Self.shown(value, text: 800) }
+        let cares: [CognitiveCareLine] = request.judges(.cares) ? context?.cares ?? [] : []
+        let binding = request.judges(.promises) && !request.assistantMessage.isEmpty
+        let rows = request.openMoments.map { DeskRow($0, matching: binding) }
+        func cost(_ row: JSONValue) throws -> Int {
+            try JSONValue.string(row.receiptText()).serializedData(pretty: false).count
+        }
+        var views = rows.map { $0.brief(matching: binding) }
+        var expansions: [(index: Int, bytes: Int)] = []
+        if binding, request.openMomentsUnavailable == nil {
+            for i in rows.indices where views[i] != rows[i].whole {
+                let extra = try cost(rows[i].whole) - cost(views[i])
+                if extra <= 0 { views[i] = rows[i].whole }
+                else { expansions.append((i, extra)) }
             }
-            if ["id", "title", "words", "summary", "when", "card", "until"].contains(where: { fields[$0] != row.objectValue?[$0] }) {
-                fields["partial"] = .bool(true)
-                partial.insert(item.handle)
-            }
-            return .object(fields)
-        })
-        let openMomentsText = momentsApart ? try openMoments.serialize(pretty: false) : ""
-        var settlementFields: [String: JSONValue] = ["person_words": .string(personWords),
-            "open_moments": momentsApart ? .string("shown above, under Open moments") : openMoments,
-            "completed_acts": .array(request.completedActs.map(\.record)),
+        }
+        func desk() -> JSONValue {
+            if let cause = request.openMomentsUnavailable { return .object(["unavailable": redacted(cause)]) }
+            return .array(views)
+        }
+        var openMomentsText = momentsApart ? try desk().receiptText() : ""
+        let incoming = TurnSecretRedactor.redactText(request.userMessage)
+        let (completed, acts) = told(request.completedActs)
+        var settlementFields: [String: JSONValue] = [
+            "open_moments": momentsApart ? .string("shown above, under Open moments") : desk(),
+            "completed_acts": .array(completed),
             "caller_reply_delivered": .bool(request.callerReply != nil),
             "completed_acts_unavailable": request.completedActsUnavailable.map { .string(TurnSecretRedactor.redactText($0)) } ?? .null,
             "reply_delivered": .bool(request.replyDelivered),
             "person_reply_delivered": .bool(request.personReplyAt != nil)]
-        let settlement = try JSONValue.object(settlementFields).serialize(pretty: false)
-        let incoming = TurnSecretRedactor.redactText(request.userMessage)
+        if !request.careWake && !request.settlesOnly && !personWords.isEmpty && personWords.utf8.elementsEqual(incoming.utf8) {
+            settlementFields["person_words_from"] = .string("Incoming")
+        } else {
+            settlementFields["person_words"] = .string(personWords)
+        }
+        var settlement = try JSONValue.object(settlementFields).receiptText()
         let reply = TurnSecretRedactor.redactText(request.assistantMessage)
-        let beliefTarget = context?.beliefReactionTarget.map { TurnSecretRedactor.redactText($0) }
-        let standingCount = max(0, request.standing)
-        let standing = try request.existing.prefix(standingCount).map { try memoryRow($0, standing: true) }
+        let beliefTarget = request.careWake || !request.judges(.affect) ? nil : context?.beliefReactionTarget.map { TurnSecretRedactor.redactText($0) }
+        let standingCount = min(request.existing.count, max(0, request.standing))
+        let standing = try numbered.prefix(standingCount).map { try memoryRow($0.offset, $0.element, standing: true) }
         let speaker = digestSpeaker(request, dataRoot: turn.dataRoot)
         var packet: [String: JSONValue] = [
             "surface": redacted(surface),
             "mode": .string(request.settlesOnly ? "settlement" : request.careWake ? "care_wake" : "exchange"),
-            "speaker": redacted(speaker.name), "app_authored": .bool(request.appAuthored),
+            "speaker": redacted(speaker), "app_authored": .bool(request.appAuthored),
             "standing_agent": .bool(request.standingAgent), "facts_enabled": .bool(factsEnabled),
             "user_message": .string(incoming), "assistant_message": .string(reply),
             "time_zone": .string(TimeZone.current.identifier), "settlement": .string(settlement),
@@ -197,10 +303,16 @@ extension MindMemoryJudgment {
             "known_memories": .array(standing), "pending_memories": .array([]),
         ]
         if momentsApart { packet["open_moments"] = .string(openMomentsText) }
+        let mark = EvidenceFrame.mark(around: [incoming, reply, beliefTarget ?? "", openMomentsText]
+            + existing.map { TurnSecretRedactor.redactText($0.content) }
+            + cares.map { TurnSecretRedactor.redactText($0.text) }
+            + (context?.caring?.context.map { TurnSecretRedactor.redactText($0.text) } ?? [])
+            + (context?.caring?.recentEncounters.map { TurnSecretRedactor.redactText($0.why) } ?? []))
+        packet["mark"] = .string(mark)
         if let turnId = request.turnId, !turnId.isEmpty { packet["turn_id"] = try identifier(turnId) }
         packet["session_id"] = try turn.session.map(identifier)
-        packet["origin"] = speaker.origin.map { .string($0.rawValue) }
-        packet["local_time"] = exchangeTime.map { .string(clock.string(from: $0)) }
+        packet["origin"] = request.origin.map { .string($0.rawValue) }
+        packet["local_time"] = exchangeTime.map { .string(NativeTimestampFormat.zoned($0, in: .current)) }
         packet["belief_target"] = beliefTarget.map(JSONValue.string)
         if let caring = context?.caring {
             packet["caring_context"] = .object(["relayed": .bool(caring.relayed), "at": .string(caring.at.ISO8601Format()),
@@ -213,7 +325,7 @@ extension MindMemoryJudgment {
             if momentsApart { packet["open_moments"] = .string("[]") }
             else {
                 settlementFields["open_moments"] = .array([])
-                packet["settlement"] = .string(try JSONValue.object(settlementFields).serialize(pretty: false))
+                packet["settlement"] = .string(try JSONValue.object(settlementFields).receiptText())
             }
             let refusal: (code: String, owner: String)
             if try bytes(shape(packet)) <= limit { refusal = ("digest_desk_limit", "open Desk evidence") }
@@ -235,10 +347,8 @@ extension MindMemoryJudgment {
             }
             return admitted
         }
-        let pending = try budget(request.pendingTargets.map {
-            .object(["id": try identifier($0.id), "text": redacted($0.content)])
-        }, line: digestMemoryLine)
-        let recalled = try budget(request.existing.dropFirst(standingCount).map { try memoryRow($0, standing: false) },
+        let pending = try budget(numbered.dropFirst(request.existing.count).map { try memoryRow($0.offset, $0.element) }, line: digestMemoryLine)
+        let recalled = try budget(numbered[standingCount..<request.existing.count].map { try memoryRow($0.offset, $0.element, standing: false) },
             line: digestMemoryLine, afterRows: !standing.isEmpty)
         packet["known_memories"] = .array(standing + recalled)
         packet["pending_memories"] = .array(pending)
@@ -255,9 +365,35 @@ extension MindMemoryJudgment {
             packet["work"] = redacted(work)
             if try bytes(shape(packet)) > limit { packet["work"] = nil }
         }
-        let memories = standing + recalled + pending
-        func size(_ value: JSONValue?) -> JSONValue { .int(Int64(value.flatMap { try? bytes($0) } ?? 0)) }
+        if !expansions.isEmpty {
+            var room = min(limit, windowRoom ?? limit) - (try bytes(shape(packet)))
+            for change in expansions.sorted(by: { $0.bytes < $1.bytes }) where change.bytes <= room {
+                views[change.index] = rows[change.index].whole
+                room -= change.bytes
+            }
+            if momentsApart {
+                openMomentsText = try desk().receiptText()
+                packet["open_moments"] = .string(openMomentsText)
+            } else {
+                settlementFields["open_moments"] = desk()
+                settlement = try JSONValue.object(settlementFields).receiptText()
+                packet["settlement"] = .string(settlement)
+            }
+        }
+        let partial = Set(rows.indices.compactMap { i in
+            views[i].objectValue?["partial"] == .bool(true) ? rows[i].handle : nil
+        })
         let caringRow = packet["caring_context"]?.objectValue
+        func shownRows(_ key: String) -> Int { caringRow?[key]?.arrayValue?.count ?? 0 }
+        let missing = [(request.existing.count - standing.count - recalled.count, "recalled memories"),
+                       (request.pendingTargets.count - pending.count, "pending memories"),
+                       ((context?.caring?.context.count ?? 0) - shownRows("history"), "prior messages"),
+                       ((context?.caring?.recentEncounters.count ?? 0) - shownRows("recent_encounters"), "prior dosed encounters")]
+        let omitted = missing.filter { $0.0 > 0 }.map { "\($0.0) \($0.1)" }.joined(separator: ", ")
+        let memories = standing + recalled + pending
+        let names = Dictionary(numbered.map { ($0.element.id, name($0.offset)) }, uniquingKeysWith: { _, _ in "" })
+        let shown = Set(memories.compactMap { $0.objectValue?["id"]?.stringValue })
+        func size(_ value: JSONValue?) -> JSONValue { .int(Int64(value.flatMap { try? bytes($0) } ?? 0)) }
         TurnTraceBus.fireFromContext(kind: "memory.judgment.evidence", surface: surface, payload: .object([
             "limitBytes": .int(Int64(limit)), "standingBytes": size(.array(standing)), "recalledBytes": size(.array(recalled)),
             "pendingBytes": size(.array(pending)), "historyBytes": size(caringRow?["history"]),
@@ -268,7 +404,9 @@ extension MindMemoryJudgment {
             "settlementBytes": size(packet["settlement"]), "workBytes": size(packet["work"]),
         ]), turn: turn)
         return DigestEvidence(input: shape(packet), incoming: incoming, reply: reply, beliefTarget: beliefTarget, settlement: settlement,
-            openMoments: openMomentsText, partial: partial,
-            memoryLines: memories.map(digestMemoryLine), shownMemoryIDs: Set(memories.compactMap { $0.objectValue?["id"]?.stringValue }))
+            openMoments: openMomentsText, mark: mark, omitted: omitted, partial: partial,
+            memoryLines: memories.map(digestMemoryLine), memoryNames: names.filter { shown.contains($0.value) },
+            desk: request.openMomentsUnavailable == nil ? DeskRow.handles(rows) : [:], acts: acts,
+            encountersWhole: shownRows("recent_encounters") == context?.caring?.recentEncounters.count ?? 0)
     }
 }

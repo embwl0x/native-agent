@@ -17,6 +17,22 @@ extension NativeCognitionRuntime {
         await bootstrapTask?.value
     }
 
+    func restoreSubstrate() async {
+        do {
+            if let cognitiveStoreOpeningFailure {
+                throw PersistenceCoreError.ioFailure(cognitiveStoreOpeningFailure)
+            }
+            try await substrate.restorePersistentState()
+            bootstrapFailure = nil
+        } catch {
+            bootstrapFailure = "cognitive restore failed: \(error.localizedDescription)"
+            await substrate.recordReceipt(
+                kind: "lifecycle.restore_failed",
+                payload: .object(["error": .string(String(describing: error))])
+            )
+        }
+    }
+
     private func bootstrapBody() async {
         await studioJournalBus.install { [weak self, substrate] entry in
             await self?.bootstrap()
@@ -25,18 +41,7 @@ extension NativeCognitionRuntime {
         await startPursuitObservationIfNeeded()
         await refreshConfiguration()
         await enterDoor()
-        do {
-            if let cognitiveStoreOpeningFailure {
-                throw PersistenceCoreError.ioFailure(cognitiveStoreOpeningFailure)
-            }
-            try await substrate.restorePersistentState()
-        } catch {
-            bootstrapFailure = "cognitive restore failed: \(error.localizedDescription)"
-            await substrate.recordReceipt(
-                kind: "lifecycle.restore_failed",
-                payload: .object(["error": .string(String(describing: error))])
-            )
-        }
+        await restoreSubstrate()
         await restoreOrganismContinuityIfAvailable()
         await syncBodyEpoch()
         await substrate.adoptRecentDoses(await organismKernel.recentDoses())
@@ -66,7 +71,6 @@ extension NativeCognitionRuntime {
 
     private func bootstrapChores() async {
         guard !isAdmissionClosed, !Task.isCancelled else { return }
-        await settleReadRepairsAlreadyPaid()
         await reconcilePendingApprovalExpectationsAtBootstrap()
         await restoreProviderLifecycleEvidence()
         await finishOwedCarriedSettlements()
@@ -93,12 +97,12 @@ extension NativeCognitionRuntime {
 
     public func beginClosingAdmission() {
         admissionClosed = true
-        attention.weighing?.cancel()
+        attention.cancelAsking()
     }
 
     public func closeAdmission() async {
         admissionClosed = true
-        attention.weighing?.cancel()
+        attention.cancelAsking()
         if let admissionCloseTask {
             await admissionCloseTask.value
             return
@@ -112,17 +116,18 @@ extension NativeCognitionRuntime {
 
     private func closeAdmissionSettlement() async {
         admissionClosed = true
-        attention.weighing?.cancel()
+        attention.cancelAsking()
         await bootstrapTask?.value
+        await observing?.value
         sourceWakes.cancelObservations()
         let producers = [rhythm.observation, rhythm.refresh, bootstrapChoresTask,
             reflectionEventTask, studioCanonTask, horizonRefreshTask,
-            pursuitRefreshTask, carriedSayTask, pursuitObservationTask, carriedExperienceObservationTask, turnIdleObservationTask,
+            pursuitRefreshTask, carriedSayTask, pursuitObservationTask, carriedExperienceObservationTask, turnIdleObservationTask, meetingsTask,
             sourceWakes.canonObservation, sourceWakes.horizonObservation,
-            sourceWakes.peopleObservation, sourceWakes.clockObservation, sourceWakes.careObservation]
+            sourceWakes.peopleObservation, sourceWakes.clockObservation, sourceWakes.thinkingObservation, sourceWakes.careObservation]
         for producer in producers { producer?.cancel() }
         for producer in producers { await producer?.value }
-        await handLivedStories(closing: true)
+        contextFlow.livedStories.letGo()
         await eventReplayTask?.value
         await replayTask?.value
         settleRhythmForSleep()
@@ -134,6 +139,7 @@ extension NativeCognitionRuntime {
         pursuitObservationTask = nil
         carriedExperienceObservationTask = nil
         turnIdleObservationTask = nil
+        meetingsTask = nil
         carriedSayTask = nil
         pursuitRefreshTask = nil
         await withdrawCognitionDeadlines()

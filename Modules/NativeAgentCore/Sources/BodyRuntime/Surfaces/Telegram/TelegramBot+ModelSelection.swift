@@ -6,15 +6,15 @@ import NativeAgentShared
 // Blueprint: | `TelegramBot+ModelSelection.swift` | Telegram model menu construction and callback controls. |
 
 extension TelegramBot {
-    public func telegramModelMenuForSurface(_ surface: String = "telegram") async throws -> TelegramModelMenu {
+    public func chatModelMenu() async throws -> TelegramModelMenu {
         guard let routing = completenessDeps?.routing else { throw TelegramBotError.notConfigured }
-        return try await routing.modelMenuForSurface(surface)
+        return try await routing.chatModelMenu()
     }
 
-    public func telegramPlainModelPhrase(_ surface: String = "telegram") async throws -> String {
-        let menu = try await telegramModelMenuForSurface(surface)
+    public func telegramPlainModelPhrase() async throws -> String {
+        let menu = try await chatModelMenu()
         var name = menu.currentModel
-        for provider in menu.providers where TelegramModelMenu.providerIDsMatch(provider.id, menu.currentProvider) {
+        for provider in menu.providers where provider.id == menu.currentProvider {
             for model in provider.models where model.id.caseInsensitiveCompare(menu.currentModel) == .orderedSame {
                 let trimmed = model.name.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty { name = trimmed }
@@ -24,14 +24,13 @@ extension TelegramBot {
     }
 
     public func saveTelegramModelSelection(
-        surface: String = "telegram",
-        provider: String?,
+        provider: String,
         model: String,
         turn: Turn
     ) async throws {
         guard let routing = completenessDeps?.routing else {
             throw TelegramBotError.notConfigured
         }
-        try await routing.saveModelSelection(surface: surface, provider: provider, model: model, turn: turn)
+        try await routing.saveModelSelection(provider: provider, model: model, turn: turn)
     }
 }

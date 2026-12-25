@@ -19,8 +19,8 @@ settings:
   SWIFT_STRICT_CONCURRENCY: complete
   TARGETED_DEVICE_FAMILY: "1,2"  # iPhone + iPad
   SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
-  MARKETING_VERSION: "0.6.28"
-  CURRENT_PROJECT_VERSION: "105"
+  MARKETING_VERSION: "0.6.31"
+  CURRENT_PROJECT_VERSION: "115"
   # Set DEVELOPMENT_TEAM locally in Xcode or on the xcodebuild command line
   # for device builds. Do not commit a personal Apple Developer Team ID.
   CODE_SIGN_STYLE: "Automatic"
@@ -99,27 +99,27 @@ targets:
           - CloudKit
         com.apple.developer.ubiquity-container-identifiers:
           - $(NATIVEAGENT_ICLOUD_CONTAINER_ID)
-        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)$(NATIVEAGENT_IOS_KVSTORE_ID_SUFFIX)
     info:
       path: Sources/Info.plist
       properties:
+        CADisableMinimumFrameDurationOnPhone: true
         CFBundleDisplayName: "NativeAgent"
         # NativeAgent uses CryptoKit only for authentication/integrity and Apple
         # platform transport; it does not ship custom or non-exempt encryption.
         ITSAppUsesNonExemptEncryption: false
-        NSMicrophoneUsageDescription: "Use the microphone for hands-free talk while a talk session is active, voice notes, and dictation to your agent."
-        NSPhotoLibraryUsageDescription: "Attach photos you choose to chat, or enable Photos today to share only a count of visible photos dated today with your paired Mac and its selected AI provider. Limited Access is enough for counting."
-        NSAppleMusicUsageDescription: "When you enable Apple Music, share the Music app's playback state and available song title and artist with your paired Mac and its selected AI provider. No audio is shared."
+        NSMicrophoneUsageDescription: "Lets me hear you while you hold the voice key or keep the line open."
+        NSPhotoLibraryUsageDescription: "Lets me take the photos you choose for our chat. If you turn on Photos today, I share only a count of the visible photos dated today with your paired Mac and the AI provider it uses. Limited Access is enough for counting."
+        NSAppleMusicUsageDescription: "If you turn on Apple Music, lets me share what the Music app is playing, with its song title and artist, with your paired Mac and the AI provider it uses. No audio is shared."
         PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
-        NSLocationWhenInUseUsageDescription: "Save a place on this phone or share your current location when you accept a phone request."
-        NSCameraUsageDescription: "Take a photo to share with your agent when you accept a camera request."
-        NSLocationAlwaysAndWhenInUseUsageDescription: "Share enabled place transitions and wake brief phone-presence readings when you move, even while NativeAgent is closed. Only the Location sense, if you turn it on, shares this phone's position with your Mac."
-        NSMotionUsageDescription: "Share motion estimates (stationary, walking, running, cycling or driving) and confidence with your paired Mac and its selected AI provider when you enable Motion."
-        NSFocusStatusUsageDescription: "Share whether Focus is on with your paired Mac when you enable Focus."
+        NSLocationWhenInUseUsageDescription: "Lets me save a place on this phone, or share where you are when you say yes to my asking."
+        NSCameraUsageDescription: "Lets me take a photo from the message box, or when you say yes to my asking."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "Lets me notice when you arrive at or leave the places you turned on, and wake for a moment as you move, even while I'm closed. Only the Location sense, if you turn it on, shares this phone's position with your Mac."
+        NSMotionUsageDescription: "If you turn on Motion, lets me share whether you are still, walking, running, cycling or driving, and how sure I am, with your paired Mac and the AI provider it uses."
+        NSFocusStatusUsageDescription: "If you turn on Focus, lets me share whether it is on with your paired Mac."
         NSSupportsLiveActivities: true
         NSUserActivityTypes: [INSendMessageIntent]
         NativeAgentNotificationGroup: group.$(NATIVEAGENT_IOS_BUNDLE_ID).notifications
-        NSSpeechRecognitionUsageDescription: "Recognize your words on this device during hands-free talk. Also transcribe voice notes and dictation for your agent."
+        NSSpeechRecognitionUsageDescription: "Lets me turn what you say into words, on this phone."
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         # Read by ICloudBridgeConstants + DoctorChecks — must live HERE, not
@@ -198,6 +198,7 @@ targets:
         NSUserActivityTypes: [INSendMessageIntent]
         NativeAgentNotificationGroup: group.$(NATIVEAGENT_IOS_BUNDLE_ID).notifications
         NativeAgentICloudContainerID: $(NATIVEAGENT_ICLOUD_CONTAINER_ID)
+        NativeAgentDeviceSync: "cloudkit"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
@@ -240,11 +241,20 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(NATIVEAGENT_IOS_SHARE_BUNDLE_ID)
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
+      configs:
+        Debug:
+          NATIVEAGENT_ICLOUD_ENVIRONMENT: Development
+        Release:
+          NATIVEAGENT_ICLOUD_ENVIRONMENT: Production
     entitlements:
       path: ShareExtension/NativeAgentShare.entitlements
       properties:
         com.apple.security.application-groups:
           - $(NATIVEAGENT_IOS_APP_GROUP_ID)
+        com.apple.developer.icloud-container-identifiers:
+          - $(NATIVEAGENT_ICLOUD_CONTAINER_ID)
+        com.apple.developer.icloud-services: [CloudKit]
+        com.apple.developer.icloud-container-environment: $(NATIVEAGENT_ICLOUD_ENVIRONMENT)
     info:
       path: ShareExtension/Info.plist
       properties:
@@ -252,11 +262,13 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         NativeAgentAppGroupID: "$(NATIVEAGENT_IOS_APP_GROUP_ID)"
+        NativeAgentICloudContainerID: "$(NATIVEAGENT_ICLOUD_CONTAINER_ID)"
+        NativeAgentDeviceSync: "cloudkit"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.share-services
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
           NSExtensionAttributes:
-            NSExtensionActivationRule: 'SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.text" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.url" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.image" OR ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "com.adobe.pdf").@count == $item.attachments.@count AND $item.attachments.@count > 0 AND $item.attachments.@count <= 4).@count == extensionItems.@count'
+            NSExtensionActivationRule: 'SUBQUERY(extensionItems, $item, SUBQUERY($item.attachments, $attachment, ANY $attachment.registeredTypeIdentifiers UTI-CONFORMS-TO "public.data").@count == $item.attachments.@count AND $item.attachments.@count > 0 AND $item.attachments.@count <= 4).@count == extensionItems.@count'
 # CK-4: explicit shared scheme so command-line xcodebuild can resolve the
 # NativeAgentShared SPM package + sign for device (a plain -target build can't
 # resolve package deps; xcodegen wasn't emitting an app scheme on regen).

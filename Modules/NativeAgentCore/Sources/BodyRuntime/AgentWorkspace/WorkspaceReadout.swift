@@ -57,10 +57,9 @@ enum WorkspaceReadout {
 
     static func bots(workspace: WorkspaceOperation, input: [String: JSONValue], result: JSONValue, dataRoot: URL) async -> WorkspacePage {
         let selected = input["id"]?.stringValue.flatMap(UUID.init(uuidString:)) != nil
-        if result.objectValue?["bots"]?.arrayValue == nil {
+        guard case .object(var native) = result, case .array(let rows)? = native.removeValue(forKey: "bots") else {
             return .init(title:"My helpers",content:.object(["status":.string("unavailable"),"source":result]),items:[],actions:[])
         }
-        let rows = result.objectValue!["bots"]!.arrayValue!
         var items: [String: AgentWorkspaceItem] = [:], actions: [String: AgentWorkspaceButton] = [:]
         var facts: [JSONValue] = []
         actions["create"] = .init(label: "create", action: .open(.record(tool: "app", input: ["find": .string("bot_create"), "args": .object([:])], title: "create")))
@@ -80,19 +79,16 @@ enum WorkspaceReadout {
                     ("settings",.init(label:"settings",action:.open(.record(tool: "app", input: ["find": .string("bot_update"), "args": .object(["id": .string(id)])], title: "settings"))))
                 ]
                 for (verb,button) in candidates { actions[key+":"+verb] = button; keys.append(key+":"+verb) }
-                if case .bool(let paused)? = row["paused"],
-                   row["actions"]?.objectValue?[paused ? "resume" : "pause"] != nil {
+                if case .bool(let paused)? = row["paused"], row["can_pause"] == .bool(true) {
                     actions[key+":pause"] = .init(label:"pause",
                         action:.perform(tool:"bot_pause",input:["id": .string(id),"paused":.bool(!paused)],
                             title:"pause",textField:nil,isEffect:true))
                     keys.append(key+":pause")
                 }
             }
-            items[key] = .init(title:name,content:.object(row.filter { !["actions","session_id","cadence"].contains($0.key) }),actions:[])
+            items[key] = .init(title:name,content:.object(row.filter { !["can_pause","session_id"].contains($0.key) }),actions:[])
             facts.append(.object(["key":.string(key),"name":.string(name),"paused":row["paused"] ?? .null,"actions":.array(keys.map(JSONValue.string))]))
         }
-        var native = result.objectValue!
-        native.removeValue(forKey:"bots")
         native["returned_count"] = .int(Int64(rows.count))
         var projection = await project(workspace: workspace, input:.object(["mode":.string("bots"),"state":.string("available"),"selected":.bool(selected),
             "rows":.array(facts)]),

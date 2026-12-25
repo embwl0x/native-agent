@@ -1,9 +1,10 @@
 import PersistenceCore
+import SenseCore
 // Blueprint: | `StudioJournalAmendArgs.swift` | Declared arguments for `StudioJournalAmendArgs` |
 
 struct StudioJournalAmendArgs: DoorArgs {
     static func isTransportMetadata(_ key: String) -> Bool { ["__session_id", "session_id", "sessionId"].contains(key) }
-    static let entryIDField = DoorFieldDescriptor.string("entry_id", "The exact entry_id of the entry being corrected (from studio.journal or studio.recall).", required: true)
+    static let entryIDField = DoorFieldDescriptor.thing("entry_id", JournalEntry.self, "The entry being corrected, or its id.", required: true)
     static let reasonField = DoorFieldDescriptor.string("reason", """
         Why it is wrong, in your own words. Required — a correction with no reason is a rewrite wearing a date.
         """, required: true)
@@ -21,7 +22,7 @@ struct StudioJournalAmendArgs: DoorArgs {
     let supersedes: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        entryID = try door.string(Self.entryIDField)!
+        entryID = try door.thingID(Self.entryIDField) ?? ""
         reason = try door.string(Self.reasonField)!
         correction = try door.string(Self.correctionField)!
         supersedes = try door.string(Self.supersedesField)

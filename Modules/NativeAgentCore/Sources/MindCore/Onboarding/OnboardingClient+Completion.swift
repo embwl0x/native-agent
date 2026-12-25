@@ -4,7 +4,7 @@ import Observation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `OnboardingClient+Completion.swift` | The completion intent: the self is born in mind and the profile written before the sentinel, then the intent clears |
+// Blueprint: | `OnboardingClient+Completion.swift` | The completion intent: the self is born in mind, the profile written and the birth recorded before the sentinel, then the intent clears |
 extension OnboardingClient {
     struct OnboardingTargetIntent: Codable, Sendable {
         let role: String
@@ -33,13 +33,8 @@ extension OnboardingClient {
         dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionIntentPath)
     }
     @concurrent public func completeOnboarding(payload: OnboardingCompletePayload) async throws -> OnboardingCompleteResult {
-        let agentName = payload.agentName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let userName = payload.userName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let personaType = payload.personaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let refusal = Self.nameRefusal(agent: agentName, user: userName) { return refusal }
-        if !PersonaTemplates.validTypes.contains(personaType) {
-            return OnboardingCompleteResult(ok: false, error: "invalid_persona_type")
-        }
+        let (agentName, userName, personaType) = payload.identity
+        if let refusal = Self.identityRefusal(agent: agentName, user: userName, personaType: personaType) { return refusal }
         let manifestPath = transactionManifestPath
         return try await DurableFiles.withFileLock(manifestPath) {
             try await reconcilePendingResetLocked()
@@ -55,7 +50,7 @@ extension OnboardingClient {
                     return OnboardingCompleteResult(
                         ok: false,
                         error: "onboarding_in_progress",
-                        detail: "A different onboarding identity is pending recovery. Resume it or reset onboarding first."
+                        detail: "I started setup with different names. Choose Try again to finish with those names."
                     )
                 }
                 manifest = pending
@@ -64,7 +59,7 @@ extension OnboardingClient {
                     return OnboardingCompleteResult(
                         ok: false,
                         error: "persona_already_exists",
-                        detail: "An agent's self is already held here. Start setup over to set it aside before trying again."
+                        detail: "I found an existing profile. Choose Try again to check where setup left off."
                     )
                 }
                 let docs: PersonaTemplates.Docs
@@ -120,7 +115,7 @@ extension OnboardingClient {
                 return OnboardingCompleteResult(
                     ok: false,
                     error: "no_pending_onboarding",
-                    detail: "No interrupted onboarding transaction is available to resume."
+                    detail: "I can’t find the unfinished setup. Choose Try again to check what’s saved."
                 )
             }
             return try await commitPreparedTransaction(
@@ -150,9 +145,10 @@ extension OnboardingClient {
                 guard let current, current != intent.content, role != "user" || Self.userAuthored(current) else {
                     return intent.content
                 }
-                throw OnboardingError.conflict("\(document) changed in mind after setup began.")
+                let title = PersonaEngine.personalityDocSpecsFixed.first { $0.id == document }?.title
+                throw OnboardingError.conflict("\(title ?? "My personality") changed after setup began.")
             }
-            if let profile = intents["profile"], roles.contains("profile") {
+            if let profile = intents["profile"] {
                 try await DurableFiles.withFileLock(profileJSONPath) { [profileJSONPath] in
                     try Self.ensureCommitted(profile, to: profileJSONPath)
                 }
@@ -160,13 +156,14 @@ extension OnboardingClient {
             guard let sentinelIntent = intents["sentinel"] else {
                 throw OnboardingError.ioFailure("onboarding transaction missing completion sentinel")
             }
+            try await Birth.record(manifest, dataRoot: dataRoot)
             let sentinelURL = dataRoot.appendingPathComponent(NativeAgentPublicSafety.completionMarkerPath)
             try await DurableFiles.withFileLock(sentinelURL) {
                 try Self.ensureCommitted(sentinelIntent, to: sentinelURL)
             }
         } catch OnboardingError.conflict(let changed) {
             return OnboardingCompleteResult(ok: false, error: "onboarding_conflict", detail: changed
-                + " Setup will not overwrite it. Start setup over to begin again; what the agent held stays in its self's history.")
+                + " I won’t overwrite it. Starting over sets my current personality aside in its history.")
         }
         do {
             try FileManager.default.removeItem(at: manifestPath)
@@ -185,19 +182,7 @@ extension OnboardingClient {
         at path: URL,
         profilePath: URL
     ) throws -> OnboardingTransactionManifest? {
-        guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else { return nil }
-        let data: Data
-        do {
-            data = try Data(contentsOf: path)
-        } catch {
-            throw OnboardingError.ioFailure("read onboarding transaction failed: \(error.localizedDescription)")
-        }
-        let manifest: OnboardingTransactionManifest
-        do {
-            manifest = try JSONDecoder().decode(OnboardingTransactionManifest.self, from: data)
-        } catch {
-            throw OnboardingError.ioFailure("onboarding transaction is malformed; preserving it for recovery")
-        }
+        guard let manifest = try readTransaction(OnboardingTransactionManifest.self, at: path, label: "onboarding transaction") else { return nil }
         guard completionVersions.contains(manifest.schemaVersion),
               manifest.profilePath == canonicalPath(profilePath) else {
             throw OnboardingError.ioFailure("onboarding transaction belongs to a different root or schema")
@@ -214,8 +199,7 @@ extension OnboardingClient {
         let requiredRoles = Set(completionRoles(version: manifest.schemaVersion) + ["sentinel"])
         let roles = manifest.targets.map(\.role)
         guard manifest.targets.count == requiredRoles.count,
-              Set(roles) == requiredRoles,
-              Set(roles).count == roles.count else {
+              Set(roles) == requiredRoles else {
             throw OnboardingError.ioFailure("onboarding transaction target set is invalid")
         }
         for target in manifest.targets {

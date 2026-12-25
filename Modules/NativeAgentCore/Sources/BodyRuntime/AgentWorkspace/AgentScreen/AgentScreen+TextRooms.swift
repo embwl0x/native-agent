@@ -8,6 +8,8 @@ import SenseCore
 // Blueprint: | `AgentScreen+TextRooms.swift` | Render generic room text and bind stable action names for the visible page |
 
 extension AgentScreen {
+    static let textPageSize = 8
+
     static func textRoomName(_ location: AgentWorkspaceLocation) -> String? {
         switch location {
         case .arrivals: return "arrivals"
@@ -46,6 +48,9 @@ extension AgentScreen {
         guard let title = retained.1 ?? row["title"]?.stringValue else {
             throw NameFailure("The retained item has no display metadata: \(room).\(n)")
         }
+        if tool == "recent_trace_summary" {
+            return .record(tool: "trace_receipts", input: input.filter { $0.key != "view" && $0.value != .null }, title: title)
+        }
         return .record(tool: tool, input: input, title: title)
     }
 
@@ -63,7 +68,7 @@ extension AgentScreen {
                 }
             }
             let fields: [(key: String, lead: String)] = [("sender", ""), ("from", ""), ("who", ""), ("with", ""), ("kind", ""), ("site", ""),
-                ("startAt", ""), ("start", ""), ("date", ""), ("when", ""), ("dueAt", "due "), ("due", "due "), ("updated", ""),
+                ("start_at", ""), ("start", ""), ("date", ""), ("when", ""), ("due_at", "due "), ("due", "due "), ("updated", ""),
                 ("state", ""), ("summary", ""), ("snippet", ""), ("preview", ""), ("path", ""), ("url", ""), ("source", "")]
             func summary(_ content: JSONValue, title: String) -> String {
                 if case .string(let text) = content { return firstLine(text) }
@@ -87,9 +92,9 @@ extension AgentScreen {
             let content = JSONValue.objectOrEmpty(projection.content)
 
             var items: [(item: AgentWorkspaceItem, times: Int, key: String?)] = []
-            for item in projection.items.dropFirst(projection.page * 8).prefix(8) {
+            for item in projection.items.dropFirst(projection.page * textPageSize).prefix(textPageSize) {
                 let row = JSONValue.objectOrEmpty(item.content)
-                let showCompletedReminder = room == "reminders" && (content["includeCompleted"] == .bool(true) || content["reminder"] != nil)
+                let showCompletedReminder = room == "reminders" && (content["include_completed"] == .bool(true) || projection.items.count == 1)
                 if row["completed"] == .bool(true) && !showCompletedReminder { continue }
                 let key = item.actions.first.map { identity($0.action, label: $0.label) }
                 if let last = items.last, let first = item.actions.first, let prior = last.item.actions.first,
@@ -175,7 +180,7 @@ extension AgentScreen {
             }
             var buttons = projection.actions
             let source: AgentWorkspaceLocation = if case .page(let inner, _) = place { inner } else { place }
-            if (projection.page + 1) * 8 < projection.items.count {
+            if (projection.page + 1) * textPageSize < projection.items.count {
                 buttons.removeAll { $0.label.hasPrefix("More") }
                 buttons.append(.init(label: "More", action: .open(.page(source, projection.page + 1))))
             }
@@ -196,7 +201,9 @@ extension AgentScreen {
             let width = min(22, (lines.map(\.0.count).max() ?? 0) + 2)
             let count = projection.items.count
             let unread = projection.items.filter { JSONValue.objectOrEmpty($0.content)["unread"] == .bool(true) }.count
-            var header = [room.uppercased()] + roomCounts(content, fine: fine, status: status, listed: count, unreadRows: unread, page: projection.page)
+            let continued = if case .record(_, let input, _) = source { (input["offset"] ?? .null) != .null } else { false }
+            var header = [room.uppercased()] + roomCounts(content, fine: fine, status: status, listed: count, unreadRows: unread, page: projection.page,
+                                                          continued: continued)
             if room == "activity", content["capture_enabled"] == .bool(false) { header = ["ACTIVITY", "capture off"] }
             if fine, content["status"] == .string("partial") { header.append("partial") }
             if lines.contains(where: { $0.0 != "·" }) { header.append(numbersNote) }

@@ -20,6 +20,11 @@ public actor APNSSender {
         let teamId: String
         let jwt: String
         let issuedAt: Date
+        var holdUntil: Date?
+
+        func save(to url: URL) throws {
+            _ = try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(self), to: url, trackingRevision: false, privateFile: true)
+        }
     }
     private var cachedProviderToken: CachedProviderToken?
 
@@ -30,73 +35,70 @@ public actor APNSSender {
 
     static let providerTokenHardCap: TimeInterval = 58 * 60
 
-    private var providerTokenHoldUntil: Date?
-
     public init() {}
 
-    func providerToken(keyId: String, teamId: String, keyPath: String) throws -> String {
+    func providerToken(_ config: APNSConfig) throws -> String {
         let current = Date()
-        let storeURL = URL(fileURLWithPath: keyPath).deletingLastPathComponent()
-            .appendingPathComponent("apns_provider_token.json")
+        let storeURL = config.keyURL.deletingLastPathComponent().appendingPathComponent("apns_provider_token.json")
+        if providerTokenStoreURL != storeURL {
+            cachedProviderToken = nil
+            providerTokenRejected = false
+            providerTokenStoreURL = storeURL
+        }
         if cachedProviderToken == nil, !providerTokenRejected {
             do {
                 let data = try Data(contentsOf: storeURL)
                 cachedProviderToken = try JSONDecoder().decode(CachedProviderToken.self, from: data)
-                providerTokenStoreURL = storeURL
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
             }
         }
         if let cached = cachedProviderToken,
-           cached.keyId == keyId,
-           cached.teamId == teamId,
+           cached.keyId == config.keyId,
+           cached.teamId == config.teamId,
            current >= cached.issuedAt {
             let age = current.timeIntervalSince(cached.issuedAt)
             if age < Self.providerTokenTTL {
                 return cached.jwt
             }
-            if let hold = providerTokenHoldUntil, current < hold, age < Self.providerTokenHardCap {
+            if let hold = cached.holdUntil, current < hold, age < Self.providerTokenHardCap {
                 return cached.jwt
             }
         }
-        let jwt = try Self.makeJWT(keyId: keyId, teamId: teamId, keyPath: keyPath, now: current)
-        cachedProviderToken = CachedProviderToken(
-            keyId: keyId,
-            teamId: teamId,
-            jwt: jwt,
-            issuedAt: current
-        )
-        providerTokenHoldUntil = nil
-        providerTokenRejected = false
-        providerTokenStoreURL = storeURL
-        if let data = try? JSONEncoder().encode(cachedProviderToken) {
-            try CredentialFileLock.withLock(storeURL) {
-                if !NativePrivateFile.write(data, to: storeURL) {
-                    nativeLog("[APNS] could not persist provider token")
-                }
-            }
+        let jwt = try Self.makeJWT(config, now: current)
+        let token = CachedProviderToken(keyId: config.keyId, teamId: config.teamId, jwt: jwt, issuedAt: current)
+        try CredentialFileLock.withLock(storeURL) {
+            do { try token.save(to: storeURL) }
+            catch { nativeLog("[APNS] could not persist provider token: %@", error.localizedDescription) }
         }
+        cachedProviderToken = token
+        providerTokenRejected = false
         return jwt
     }
+
     func noteRejection(reason: String?, jwt: String) throws {
-        if reason == "ExpiredProviderToken" || reason == "InvalidProviderToken" {
-            guard cachedProviderToken?.jwt == jwt else { return }
+        guard let reason, var token = cachedProviderToken, token.jwt == jwt, let url = providerTokenStoreURL else { return }
+        switch reason {
+        case "ExpiredProviderToken", "InvalidProviderToken":
             cachedProviderToken = nil
             providerTokenRejected = true
-            if let storeURL = providerTokenStoreURL {
-                try CredentialFileLock.withLock(storeURL) {
-                    let data: Data
-                    do { data = try Data(contentsOf: storeURL) }
-                    catch CocoaError.fileReadNoSuchFile { return }
-                    let saved = try JSONDecoder().decode(CachedProviderToken.self, from: data)
-                    guard saved.jwt == jwt else { return }
-                    try FileManager.default.removeItem(at: storeURL)
-                    try DurableFiles.syncDirectory(storeURL.deletingLastPathComponent())
-                }
-            }
-            return
+        case "TooManyProviderTokenUpdates":
+            token.holdUntil = Date().addingTimeInterval(Self.providerTokenUpdateBackoff)
+            cachedProviderToken = token
+        default: return
         }
-        guard reason == "TooManyProviderTokenUpdates", cachedProviderToken?.jwt == jwt else { return }
-        providerTokenHoldUntil = Date().addingTimeInterval(Self.providerTokenUpdateBackoff)
+        try CredentialFileLock.withLock(url) {
+            let data: Data
+            do { data = try Data(contentsOf: url) }
+            catch CocoaError.fileReadNoSuchFile { return }
+            let saved = try JSONDecoder().decode(CachedProviderToken.self, from: data)
+            guard saved.jwt == jwt else { return }
+            if let cachedProviderToken {
+                try cachedProviderToken.save(to: url)
+            } else {
+                try FileManager.default.removeItem(at: url)
+                try DurableFiles.syncDirectory(url.deletingLastPathComponent())
+            }
+        }
     }
     static func rejectionReason(fromResponseBody data: Data) -> String? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -104,19 +106,17 @@ public actor APNSSender {
               !reason.isEmpty else { return nil }
         return reason
     }
-    private static func makeJWT(keyId: String, teamId: String, keyPath: String, now: Date = Date()) throws -> String {
+    private static func makeJWT(_ config: APNSConfig, now: Date) throws -> String {
         let header = try base64URLJSON([
             "alg": "ES256",
-            "kid": keyId,
+            "kid": config.keyId,
         ])
         let claims = try base64URLJSON([
-            "iss": teamId,
+            "iss": config.teamId,
             "iat": Int(now.timeIntervalSince1970),
         ])
         let signingInput = "\(header).\(claims)"
-        let pem = try String(contentsOf: URL(fileURLWithPath: keyPath), encoding: .utf8)
-        let key = try P256.Signing.PrivateKey(pemRepresentation: pem)
-        let signature = try key.signature(for: Data(signingInput.utf8)).rawRepresentation
+        let signature = try config.key.signature(for: Data(signingInput.utf8)).rawRepresentation
         return "\(signingInput).\(signature.base64URLEncodedString())"
     }
     private static func base64URLJSON(_ obj: [String: Any]) throws -> String {

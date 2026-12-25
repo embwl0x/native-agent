@@ -10,9 +10,6 @@ enum SettingsFaceCalls {
         router.register({ [weak appModel] request in
             guard let appModel else { throw FaceWireError.disconnected }
             switch request {
-            case .replayTour:
-                try ApplicationLifetime.shared.replayTour()
-                return .acknowledged
             case .showProviderSetup(let provider, let operation):
                 _ = try await ProviderSetupWindow.show(provider: provider, operation: operation, appModel: appModel)
                 return .acknowledged
@@ -40,14 +37,14 @@ enum SettingsFaceCalls {
                 return .destination(try await FaceNativePanel.resourceGrant(id: operation, url: url, writable: true))
             case .runOAuthSession(let request):
                 return try await NativeOAuthPlatform.run(request)
-            case .showPermissionGuidance(let capability, let raw):
+            case .showPermissionGuidance(let capability, let raw, let window):
                 guard let url = URL(string: raw), url.isFileURL else {
                     throw PartCallError(code: "permission_bundle_invalid", message: "The grant-holding app bundle is unavailable.")
                 }
-                SettingsDock.shared.show(capability: capability, bodyBundleURL: url, appModel: appModel)
+                await SettingsDock.shared.show(capability: capability, bodyBundleURL: url, window: window, appModel: appModel)
                 return .acknowledged
-            case .closePermissionGuidance(let capability):
-                SettingsDock.shared.close(capability: capability)
+            case .placePermissionGuidance(let window):
+                SettingsDock.shared.place(window)
                 return .acknowledged
             case .showCardControl(let identity, let presentation):
                 try CardControls.shared.show(identity, presentation: presentation)
@@ -62,7 +59,6 @@ enum SettingsFaceCalls {
             default: return nil
             }
         }, disconnect: {
-            SettingsDock.shared.close()
             ProviderSetupWindow.closeAll()
             GrokSecureSetupWindow.closeAll()
             TrustFaceWindows.closeAll()
@@ -79,9 +75,7 @@ enum SettingsPresentation {
         guard let url = Bundle.main.url(forResource: name, withExtension: "md") else {
             throw PartCallError(code: "reference_missing", message: "The reference is missing from this copy of NativeAgent.")
         }
-        guard NSWorkspace.shared.open(url) else {
-            throw PartCallError(code: "reference_open_failed", message: "macOS could not open the reference.")
-        }
+        try MacOpening.open(url)
         return .acknowledged
     }
 }

@@ -46,7 +46,7 @@ public enum ResearchClientError: LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .notConfigured:
-            return "Web search is not configured. Open a known website in Browser, or set up a search connection."
+            return "I need a search service here. Choose Find in Settings → Reading and search → Search service, or ask me in chat."
         case .malformedResponse(let detail):
             return "The source could not be read: \(detail.prefix(400)). Check the address or open it in Browser."
         case .httpStatus(let status):

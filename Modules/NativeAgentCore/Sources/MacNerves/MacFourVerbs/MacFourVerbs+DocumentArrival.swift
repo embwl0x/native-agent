@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 import NativeAgentCore
-// Blueprint: | `MacFourVerbs+DocumentArrival.swift` | `MacFourVerbs`: whether a go's file or web address arrived in the app that received it: a file when the app's focused or main window's AXDocument is the same file, a web address when the connected browser's active tab, read since the request, or else the window's AXDocument or AXURL equals it after scheme and host case and a trailing literal slash of the encoded path; a redirect or another address stays unresolved, never matched, and so does a file whose identity cannot be read; it is awaited while the app is still launching, its window is new during this go or the connected browser's tab has not answered, and unreadable only for an established window that exposes no address |
+// Blueprint: | `MacFourVerbs+DocumentArrival.swift` | `MacFourVerbs`: whether a go's file or web address arrived in the app that received it: a file when the app's focused or main window names the same file by document or filename, a web address when the connected browser's active tab, read since the request, or else the window's AXDocument or AXURL equals it after scheme and host case and a trailing literal slash of the encoded path; a redirect or another address stays unresolved, never matched, and so does a file whose identity cannot be read; it is awaited while the app is still launching, its window is new during this go or the connected browser's tab has not answered, and unreadable only for an established window that exposes no address |
 
 extension MacFourVerbs {
     enum DocumentArrival: String {
@@ -23,28 +23,35 @@ extension MacFourVerbs {
         if let read = shown.address {
             guard address.isFileURL else { return Self.sameWebAddress(read, address) ? .arrived : .elsewhere }
             let file: URL? = read.hasPrefix("/") ? URL(fileURLWithPath: read) : URL(string: read)
-            guard let file else { return .unreadable }
+            guard let file, file.scheme != nil, file.path.hasPrefix("/") else { return .unreadable }
             guard file.isFileURL else { return .elsewhere }
             guard let same = Self.sameFile(file, address) else { return .unreadable }
             return same ? .arrived : .elsewhere
         }
-        let launching = NSRunningApplication(processIdentifier: pid)?.isFinishedLaunching == false
+        if !shown.window || tabAwaited || NSRunningApplication(processIdentifier: pid)?.isFinishedLaunching == false { return .awaiting }
         let newWindow = SystemMacVisualObstructionProbe.windows().contains {
             $0.ownerPID == pid && $0.layer == 0 && !windowsBefore.contains($0.number)
         }
-        return !shown.window || tabAwaited || launching || newWindow ? .awaiting : .unreadable
+        return newWindow ? .awaiting : .unreadable
     }
 
     private static func windowAddress(pid: Int32, web: Bool, context: MacOperationContext) -> (window: Bool, address: String?) {
         let context = context.with(\.evidence, nil)
         return MacAXExecutionLane.sync {
             let app = AXUIElementCreateApplication(pid)
-            guard let window = MacAXAttributeRead.copyElement(app, kAXFocusedWindowAttribute, context: context)
-                ?? MacAXAttributeRead.copyElement(app, kAXMainWindowAttribute, context: context) else { return (false, nil) }
-            if let document = MacAXAttributeRead.copyString(window, kAXDocumentAttribute, context: context) { return (true, document) }
-            guard web, let raw = MacAXAttributeRead.copyRaw(window, kAXURLAttribute, context: context) else { return (true, nil) }
-            if CFGetTypeID(raw) == CFURLGetTypeID() { return (true, (raw as! CFURL as URL).absoluteString) }
-            return (true, CFGetTypeID(raw) == CFStringGetTypeID() ? raw as! CFString as String : nil)
+            guard let window = try? MacCommandWindow.owner(of: app, context: context),
+                  SystemMacAXElementSource.isWindow(window, context: context) else { return (false, nil) }
+            do {
+                if !web { return (true, try MacAXWindowIdentity.readDocument(window, context: context)) }
+                let keys = [kAXDocumentAttribute, kAXURLAttribute]
+                let values = try MacAXAttributeRead.checkedBatch(window, keys, context: context)
+                for key in keys {
+                    guard let raw = try values[key] else { continue }
+                    guard let address = MacWindowPage.address(raw) else { return (true, nil) }
+                    if !address.isEmpty { return (true, address) }
+                }
+                return (true, nil)
+            } catch { return (false, nil) }
         }
     }
 

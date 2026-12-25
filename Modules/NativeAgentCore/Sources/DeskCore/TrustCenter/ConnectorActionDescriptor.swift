@@ -100,7 +100,7 @@ public func connectorActionDescriptors() -> [ConnectorActionDescriptor] {
             id: "scheduler.schedule_job", connectorId: "scheduler", connector: "scheduler",
             name: "Schedule a Read",
             description: """
-                Schedule a watch or proactive scan. The Calendar and Reminders catalog watches can follow EventKit changes. Intentions, check-ins and reminders \
+                Schedule a watch or proactive scan. A Calendar or Reminders watch can follow EventKit changes. Intentions, check-ins and reminders \
                 use queue.add {text, when, until?, say?}.
                 """,
             userTitle: "Schedule a watch or scan",
@@ -109,7 +109,7 @@ public func connectorActionDescriptors() -> [ConnectorActionDescriptor] {
             category: "scheduler",
             inputSchema: schema([
                 ("name", prop("string")),
-                ("id", prop("string", description: "Use local_calendar_watch or local_reminders_watch for the corresponding EventKit recipe.")),
+                ("id", prop("string", description: "local_calendar_watch or local_reminders_watch for a watch that follows EventKit changes.")),
                 ("kind", .object([
                     "type": .string("string"),
                     "enum": .array([.string("connector_action"), .string("proactive_scan")]),
@@ -137,7 +137,7 @@ public func connectorActionDescriptors() -> [ConnectorActionDescriptor] {
             id: "scheduler.create_job", connectorId: "scheduler", connector: "scheduler",
             name: "Create a Scheduled Read",
             description: """
-                Schedule a watch or proactive scan using one timing field. The Calendar and Reminders catalog watches can follow EventKit changes. \
+                Schedule a watch or proactive scan using one timing field. A Calendar or Reminders watch can follow EventKit changes. \
                 Intentions, check-ins and reminders use queue.add {text, when, until?, say?}.
                 """,
             userTitle: "Set up a timed watch or scan",
@@ -146,7 +146,7 @@ public func connectorActionDescriptors() -> [ConnectorActionDescriptor] {
             category: "scheduler",
             inputSchema: schema([
                 ("name", prop("string")),
-                ("id", prop("string", description: "Use local_calendar_watch or local_reminders_watch for the corresponding EventKit recipe.")),
+                ("id", prop("string", description: "local_calendar_watch or local_reminders_watch for a watch that follows EventKit changes.")),
                 ("kind", .object([
                     "type": .string("string"),
                     "enum": .array([.string("connector_action"), .string("proactive_scan")]),
@@ -188,19 +188,6 @@ public func connectorActionDescriptors() -> [ConnectorActionDescriptor] {
             inputSchema: schema([
                 ("jobId", prop("string")),
             ], required: ["jobId"])
-        ),
-        ConnectorActionDescriptor(
-            id: "mac_assistant.watch_templates", connectorId: "mac_assistant", connector: "mac_assistant",
-            name: "Mac Assistant Watch Templates",
-            description: """
-                Return access readiness and scheduler payload templates for email, calendar, reminders, Mac notifications, and iPhone watch receipts. \
-                Read-only; never creates jobs.
-                """,
-            userTitle: "What I can watch",
-            userLine: "I check which of Mail, Calendar and Reminders I can watch, and how. Read-only; it schedules nothing.",
-            risk: "low", dryRunAvailable: true, requiresApproval: false,
-            category: "assistant_setup",
-            inputSchema: emptySchema()
         ),
     ]
 }

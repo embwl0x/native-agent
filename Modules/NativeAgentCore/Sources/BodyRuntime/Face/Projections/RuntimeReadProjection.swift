@@ -5,7 +5,7 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `RuntimeReadProjection.swift` | Checked activity and the selected route's last observed input against its verified model window |
+// Blueprint: | `RuntimeReadProjection.swift` | Checked activity and the last observed input against the window of the model that ran |
 
 public struct ActivityEvent: Identifiable, Codable, Hashable, Sendable {
     public var id: String
@@ -15,38 +15,34 @@ public struct ActivityEvent: Identifiable, Codable, Hashable, Sendable {
     public var status: String
     public var executionId: String?
     public var createdAt: String
-
-    enum CodingKeys: String, CodingKey {
-        case id, kind, title, detail, status, createdAt, executionId
-    }
-
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.id = try c.decode(String.self, forKey: .id)
-        self.kind = try c.decode(String.self, forKey: .kind)
-        self.title = try c.decode(String.self, forKey: .title)
-        self.detail = try c.decodeIfPresent(String.self, forKey: .detail)
-        self.status = try c.decode(String.self, forKey: .status)
-        self.createdAt = try c.decode(String.self, forKey: .createdAt)
-        self.executionId = try c.decodeIfPresent(String.self, forKey: .executionId)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(id, forKey: .id)
-        try c.encode(kind, forKey: .kind)
-        try c.encode(title, forKey: .title)
-        try c.encodeIfPresent(detail, forKey: .detail)
-        try c.encode(status, forKey: .status)
-        try c.encode(createdAt, forKey: .createdAt)
-        try c.encodeIfPresent(executionId, forKey: .executionId)
-    }
 }
 
-public struct ActivityTailRecord: Sendable {
+public struct ActivityTailRecord: Decodable, Sendable {
     public let event: ActivityEvent
     public let subject: String?
     public let needsReconciliation: Bool
+
+    private enum Field: String, CodingKey {
+        case payload, occurrenceKey, jobId, itemHandle, itemId, handle, outcome
+    }
+
+    public init(from decoder: Decoder) throws {
+        event = try ActivityEvent(from: decoder)
+        let row = try decoder.container(keyedBy: Field.self)
+        let fields = try? row.nestedContainer(keyedBy: Field.self, forKey: .payload)
+        func text(_ key: Field) -> String? { try? fields?.decode(String.self, forKey: key) }
+        if let occurrence = text(.occurrenceKey), !occurrence.isEmpty {
+            subject = "occurrence:" + occurrence
+        } else if let execution = event.executionId, !execution.isEmpty {
+            subject = "execution:" + execution
+        } else if let job = text(.jobId), !job.isEmpty {
+            subject = "job:" + job
+        } else {
+            let key = [Field.itemHandle, .itemId, .handle].first { fields?.contains($0) == true }
+            subject = key.flatMap(text).flatMap { $0.isEmpty ? nil : "item:" + $0 }
+        }
+        needsReconciliation = text(.outcome) == "unknown_after_restart"
+    }
 }
 
 public struct ActivityTailReadout: Sendable {
@@ -61,17 +57,14 @@ public enum RuntimeReadouts {
         providerID: String,
         dataRoot: URL
     ) throws -> SessionContextStatus {
-        let resolvedModel = model ?? ""
-        guard let window = ContextBudgetPolicy.windowTokens(forModel: resolvedModel, providerID: providerID, dataRoot: dataRoot),
-              window > 0 else {
-            throw ProviderRoutingError.configurationFailed("The selected model's context window is unavailable. Refresh its catalog in Providers.")
-        }
+        let desk = WorkConversation.handle(sessionId) != nil
         guard let receipt = try LLMCallTraceRecorder.readSessionUsage(sessionId: sessionId,
-            model: resolvedModel, providerID: providerID, dataRoot: dataRoot) else {
-            throw RuntimeReadError.unreadableFeed("""
-                Context usage has not been observed for this session's selected provider and model. Send a turn on this route to obtain a provider \
-                usage receipt.
-                """)
+            model: desk ? nil : model ?? "", providerID: providerID, dataRoot: dataRoot) else {
+            throw RuntimeReadError.unreadableFeed("I have no measured request for this conversation on that route yet.")
+        }
+        guard let window = ContextBudgetPolicy.windowTokens(forModel: receipt.model, providerID: receipt.provider, dataRoot: dataRoot),
+              window > 0 else {
+            throw ProviderRoutingError.configurationFailed("I can't read the model's context window. Refresh its catalog in Providers.")
         }
         return SessionContextStatus(
             session_id: sessionId,
@@ -80,7 +73,7 @@ public enum RuntimeReadouts {
             turn_delta_tokens: receipt.turnInputDeltaTokens,
             budget: window,
             percent: Double(receipt.lastRequestInputTokens) / Double(window) * 100,
-            model: resolvedModel,
+            model: receipt.model,
             context_loaded: true,
             context_mode: "provider_usage_receipt"
         )
@@ -121,29 +114,11 @@ public enum RuntimeReadouts {
         for bytes in tail {
             let data = Data(bytes)
             guard String(data: data, encoding: .utf8) != nil,
-                  let event = try? decoder.decode(ActivityEvent.self, from: data) else {
+                  let record = try? decoder.decode(ActivityTailRecord.self, from: data) else {
                 malformedRowCount += 1
                 continue
             }
-            let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-            let fields = payload?["payload"] as? [String: Any]
-            let subject: String?
-            if let occurrenceKey = fields?["occurrenceKey"] as? String, !occurrenceKey.isEmpty {
-                subject = "occurrence:\(occurrenceKey)"
-            } else if let executionId = event.executionId, !executionId.isEmpty {
-                subject = "execution:\(executionId)"
-            } else if let jobId = fields?["jobId"] as? String, !jobId.isEmpty {
-                subject = "job:\(jobId)"
-            } else if let handle = (fields?["itemHandle"] ?? fields?["itemId"] ?? fields?["handle"]) as? String, !handle.isEmpty {
-                subject = "item:\(handle)"
-            } else {
-                subject = nil
-            }
-            records.append(ActivityTailRecord(
-                event: event,
-                subject: subject,
-                needsReconciliation: fields?["outcome"] as? String == "unknown_after_restart"
-            ))
+            records.append(record)
         }
         return ActivityTailReadout(records: records, malformedRowCount: malformedRowCount)
     }

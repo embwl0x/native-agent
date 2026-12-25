@@ -17,32 +17,37 @@ extension AgentScreen {
         let helper: String?
         let scope: String?
         let once: String
+        let acceptance: String?
         let request: String?
-        let check: String?
+        let asks: JobPermissionRequest.Asks?
+        let label: String
         let evidence: String?
-        let session: String?
+        let commission: Presence.Commission
         let judgment: String?
         let generation: Int
         let wait: AgentJob.Wait?
         let queueNote: String
+        let stopAsked: Bool
 
         init(_ job: AgentJob) {
             id = job.id; agent = job.agent; name = job.name; own = job.isOwn
             state = job.state; brief = job.currentBrief; desk = job.desk; at = job.startedAt; helper = job.helper?.name
             scope = job.commission.session; once = job.returnOnce
+            acceptance = job.acts.first { $0.kind == .accept }?.words
             updated = job.judgments?.last(where: { $0.ending == job.returnOnce })?.at ?? job.endedAt ?? job.updatedAt
             request = job.request.map { SHA256Hex.of(utf8: [$0.id, $0.title, $0.subject ?? ""].joined(separator: "\u{0}")) }
-            check = job.check?.verdict.rawValue
+            asks = job.asks
+            label = job.label
             if !job.state.isTerminal { evidence = nil }
-            else if job.detail?.contains("sight was lost") == true {
-                evidence = (job.dispatchEvidence ?? "lost sight") + " · outcome unverified"
+            else {
+                evidence = [job.outcomeUnknown ? job.dispatchEvidence : nil, job.report?.text.isEmpty == false
+                    ? job.report?.partial == true ? "partial answer kept" : "answer kept" : "no answer kept"].compactMap { $0 }.joined(separator: " · ")
             }
-            else if job.detail?.hasSuffix(AgentJobs.uncertainStart) == true { evidence = "start unconfirmed" }
-            else { evidence = job.report?.text.isEmpty == false ? "report recorded" : "no report" }
-            session = job.send?.session ?? job.codexThread ?? job.session
+            commission = Presence.Commission(job)
             judgment = job.judgment
             generation = job.continued ?? 0
             wait = job.codexWait
+            stopAsked = job.stopPending
             queueNote = (job.pickupOverdue ? " · pickup overdue" : "")
                 + (job.codexWait == .queued && job.codexQueue?.fileOnly == true ? " · may need opening" : "")
         }
@@ -52,12 +57,10 @@ extension AgentScreen {
         var title: String { AgentScreen.clip(AgentScreen.firstLine(brief), 100) }
         var status: String {
             let pass = generation > 0 ? " · continuation \(generation)" : ""
-            let requestID = request.map { " " + String($0.prefix(8)) } ?? ""
-            let decision = state == .needsYou ? " · decision requested" + requestID : ""
-            return (wait?.label ?? state.rawValue) + queueNote + pass + decision
+            return label + queueNote + pass + (stopAsked && wait != nil ? " · stop asked, not confirmed" : "")
         }
         var mark: Mark {
-            let facts = [wait == nil ? once : status + ":" + once, request ?? "", check ?? "", judgment ?? "", evidence ?? "", brief]
+            let facts = [wait == nil ? once : status + ":" + once, request ?? "", label, judgment ?? "", evidence ?? "", brief]
             return Mark(fp: SHA256Hex.of(Data(facts.joined(separator: "\u{0}").utf8)),
                         line: status + (judgment.map { " · " + $0 } ?? ""), at: updated.timeIntervalSince1970)
         }

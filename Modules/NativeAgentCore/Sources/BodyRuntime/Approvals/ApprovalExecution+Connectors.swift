@@ -127,6 +127,7 @@ extension ApprovalExecution {
             )
             return false
         }
+        try? await inbox.markRunning(record.id)
         let settlement: ApprovalExecutionOwners.Settlement
         let succeeded: Bool
         do {

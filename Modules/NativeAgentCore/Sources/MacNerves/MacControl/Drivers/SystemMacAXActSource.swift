@@ -6,7 +6,6 @@ import PersistenceCore
 import DeskCore
 import ApplicationServices
 import CoreGraphics
-import CoreText
 import AppKit
 import Carbon
 import NativeAgentShared
@@ -33,6 +32,11 @@ public final class SystemMacAXActSource: MacAXActSource {
     }
     func element(_ handle: Int) -> AXUIElement? {
         state.withLock { $0.table[handle] }?.element
+    }
+    public func namesNoSecret(_ target: MacAXActTarget, context: MacOperationContext) -> Bool {
+        MacAXExecutionLane.sync {
+            element(target.handle).map { MacAXAttributeRead.labelNamesNoSecret($0, role: target.role, frame: target.frame, context: context) } ?? false
+        }
     }
     public func isTrusted() -> Bool {
         MacAXExecutionLane.sync { SystemPermissionPreflight.status(.accessibility) == .granted }
@@ -80,7 +84,7 @@ public final class SystemMacAXActSource: MacAXActSource {
             let pid = window.identity.pid
             guard !PersonOnlyWindows.isOwnProcess(pid), let target = element(window.handle) else { return nil }
             guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
-            if window.identity.closed == true { return false }
+            if window.identity.closed(context: context) == true { return false }
             let appElement = AXUIElementCreateApplication(pid)
             guard let raw = MacAXAttributeRead.copyRaw(appElement, kAXWindowsAttribute, context: context),
                   CFGetTypeID(raw) == CFArrayGetTypeID() else { return nil }
@@ -218,36 +222,36 @@ public final class SystemMacAXActSource: MacAXActSource {
                                           context: MacOperationContext) -> MacAXPidResolution {
         var current = root
         var titles: [String] = []
-        var validAncestry = true
+        var menuItem: MacAXActTarget?
         for index in path {
             let children = MacAXAttributeRead.copyElementArray(current, kAXChildrenAttribute, context: context)
             guard index >= 0, index < children.count else { return .pathNotFound }
             current = children[index]
             if titlePath != nil {
-                guard let hit = describe(current, context: context) else { validAncestry = false; continue }
+                guard let hit = describe(current, context: context) else { return .menuPathDrifted }
+                menuItem = hit
                 if ["AXMenuBarItem", "AXMenuItem"].contains(hit.role),
                    let title = MacMenuBar.cleanTitle(hit.title ?? hit.value) { titles.append(title) }
-                else if hit.role != "AXMenu" { validAncestry = false }
+                else if hit.role != "AXMenu" { return .menuPathDrifted }
             }
         }
-        if let titlePath, !validAncestry || titles != titlePath { return .menuPathDrifted }
-        guard let described = describe(current, readEnabled: readEnabled, context: context) else { return .pathNotFound }
+        if let titlePath, titles.map(MacMenuBar.normalized) != titlePath.map(MacMenuBar.normalized) { return .menuPathDrifted }
+        guard let described = menuItem ?? describe(current, readEnabled: readEnabled, context: context) else { return .pathNotFound }
         return .resolved(described)
     }
     public func perform(_ target: MacAXActTarget, action: String, turn: Turn, context: MacOperationContext) -> MacAXActOutcome {
         MacAXExecutionLane.sync { performOnExecutionLane(target, action: action, turn: turn, context: context) }
     }
     func recordMutationStatus(_ status: AXError, pid: pid_t, turn: Turn?, context: MacOperationContext) -> AXError {
-        guard status == .success else { return status }
-        turn?.macContinuation?.actionStarted()
-        context.driver?.noteDelivered(to: pid)
+        if status.reachedTheApp {
+            turn?.macContinuation?.actionStarted()
+            context.driver?.noteDelivered(to: pid)
+            context.seat?.notePosted()
+        }
         return status
     }
-    func performAXAction(_ element: AXUIElement, action: String, pid: pid_t, requiredFrontPid: Int32? = nil) -> AXError? {
+    func performAXAction(_ element: AXUIElement, action: String, pid: pid_t) -> AXError {
         PersonOnlyWindows.noteAgentMotor()
-        if let requiredFrontPid, pid != requiredFrontPid || MacKeyFront.app()?.processIdentifier != requiredFrontPid {
-            return nil
-        }
         let status = AXUIElementPerformAction(element, action as CFString)
         if status == .success, action == kAXRaiseAction { MacBodyNerve.shared.windowRaised(pid: pid) }
         return status
@@ -278,10 +282,7 @@ public final class SystemMacAXActSource: MacAXActSource {
             } catch { return .failure(.evidence(error.localizedDescription)) }
             guard context.driver?.allowsAction(context: context) == true else { return .failure(.driver(MacAttentionSessionStore.driverRefusal(
                 context: context))) }
-            let requiredFrontPid = action == kAXPressAction ? context.requiredFrontPid : nil
-            guard let status = performAXAction(element, action: action, pid: pid, requiredFrontPid: requiredFrontPid) else {
-                return .failure(.evidence("The intended app is no longer in front. No press was sent."))
-            }
+            let status = performAXAction(element, action: action, pid: pid)
             return .success(recordMutationStatus(status, pid: pid, turn: turn, context: context))
         }
     }
@@ -315,6 +316,10 @@ public final class SystemMacAXActSource: MacAXActSource {
     private func actionOutcome(_ result: Result<AXError, MacNativeActionFailure>) -> MacAXActOutcome {
         switch result {
         case .success(.success): return .performed
+        case .success(let status) where status.reachedTheApp:
+            return MacAXActOutcome(status: .unanswered, emissionAttempted: true,
+                cause: "The app was sent this and did not answer in time; only what is seen says whether it landed.",
+                nativeCode: Int(status.rawValue))
         case .success(let status):
             return MacAXActOutcome(status: .failed, emissionAttempted: true,
                 cause: "The native AX mutation returned \(status.rawValue); its effect is unknown.",
@@ -367,11 +372,9 @@ public final class SystemMacAXActSource: MacAXActSource {
             guard let element = element(target.handle),
                   let char = MacAXAttributeRead.copyString(element, kAXMenuItemCmdCharAttribute, context: context)?
                       .trimmingCharacters(in: .whitespacesAndNewlines),
-                  char.count == 1 else { return nil }
-            var raw: CFTypeRef?
-            var mods = 0
-            if unsafe AXUIElementCopyAttributeValue(element, kAXMenuItemCmdModifiersAttribute as CFString, &raw) == .success,
-               let number = raw as? NSNumber { mods = number.intValue }
+                  char.count == 1,
+                  let number = MacAXAttributeRead.copyRaw(element, kAXMenuItemCmdModifiersAttribute, context: context) as? NSNumber else { return nil }
+            let mods = number.intValue
             var glyphs = "", chord: [String] = []
             if mods & 4 != 0 { glyphs += "⌃"; chord.append("ctrl") }
             if mods & 2 != 0 { glyphs += "⌥"; chord.append("option") }
@@ -381,32 +384,6 @@ public final class SystemMacAXActSource: MacAXActSource {
             return (glyphs + char.uppercased(), (chord + [char.lowercased()]).joined(separator: "+"))
         }
     }
-    func selectedBold(_ target: MacAXActTarget, context: MacOperationContext) -> (range: NSRange, bold: Bool)? {
-        MacAXExecutionLane.sync {
-            guard let element = element(target.handle),
-                  let subrole = try? MacAXAttributeRead.checkedText(element, kAXSubroleAttribute, context: context),
-                  !MacActClosedLoop.isSecureField(role: target.role, subrole: subrole),
-                  let raw = MacAXAttributeRead.copyRaw(element, kAXSelectedTextRangeAttribute, context: context),
-                  let range = MacAXAttributeRead.textRange(raw), range.length > 0, range.length <= MacKeySyntax.maxTextCharacters,
-                  let value = try? MacAXAttributeRead.checkedParameterized(element, kAXAttributedStringForRangeParameterizedAttribute,
-                      raw, context: context), let text = value as? NSAttributedString, text.length == range.length else { return nil }
-            var bold: Bool?
-            var offset = 0
-            while offset < text.length {
-                var run = NSRange()
-                guard let font = text.attribute(NSAttributedString.Key("AXFont"), at: offset, effectiveRange: &run) as? [String: Any],
-                      let name = font["AXFontName"] as? String, NSMaxRange(run) > offset else { return nil }
-                let face = CTFontCreateWithName(name as CFString, 0, nil)
-                guard CTFontCopyPostScriptName(face) as String == name else { return nil }
-                let trait = CTFontGetSymbolicTraits(face).contains(.traitBold)
-                if let bold, bold != trait { return nil }
-                bold = trait
-                offset = NSMaxRange(run)
-            }
-            return bold.map { (range, $0) }
-        }
-    }
-
     public func isFocusedElement(_ target: MacAXActTarget, pid: Int32, context: MacOperationContext) -> Bool {
         MacAXExecutionLane.sync {
             guard !PersonOnlyWindows.isOwnProcess(pid), let element = element(target.handle) else { return false }
@@ -451,6 +428,9 @@ public final class SystemMacAXActSource: MacAXActSource {
             return describe(target, context: context)
         }
     }
+    func target(_ item: MacDockItems.Item, context: MacOperationContext) -> MacAXActTarget? {
+        MacAXExecutionLane.sync { describe(item.element, context: context) }
+    }
     public func focusedElement(pid: Int32, context: MacOperationContext) -> MacAXActTarget? {
         MacAXExecutionLane.sync {
             guard !PersonOnlyWindows.isOwnProcess(pid),
@@ -466,13 +446,7 @@ public final class SystemMacAXActSource: MacAXActSource {
                   current.enabled == true, !MacActClosedLoop.isSecureField(role: current.role) else { return false }
             if MacActClosedLoop.canType(role: current.role)
                 || MacAXAttributeRead.copyBool(element, "AXEditable", context: context) == true { return true }
-            if let raw = MacAXAttributeRead.copyRaw(element, kAXSelectedTextRangeAttribute, context: context),
-               CFGetTypeID(raw) == AXValueGetTypeID() {
-                let value = raw as! AXValue
-                var range = CFRange()
-                if AXValueGetType(value) == .cfRange, unsafe AXValueGetValue(value, .cfRange, &range),
-                   range.location >= 0, range.length >= 0 { return true }
-            }
+            if MacAXAttributeRead.copyTextRange(element, context: context) != nil { return true }
             var settable: DarwinBoolean = false
             return AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success
                 && settable.boolValue
@@ -484,37 +458,11 @@ public final class SystemMacAXActSource: MacAXActSource {
                   current.enabled == true,
                   let rawValue = MacAXAttributeRead.copyRaw(element, kAXValueAttribute, context: context),
                   CFGetTypeID(rawValue) == CFStringGetTypeID(),
-                  let raw = MacAXAttributeRead.copyRaw(element, kAXSelectedTextRangeAttribute, context: context),
-                  CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+                  let range = MacAXAttributeRead.copyTextRange(element, context: context) else { return nil }
             let value = rawValue as! CFString as String
-            let axRange = raw as! AXValue
-            var range = CFRange()
-            guard AXValueGetType(axRange) == .cfRange,
-                  unsafe AXValueGetValue(axRange, .cfRange, &range),
-                  range.location >= 0, range.length >= 0,
-                  range.location <= value.utf16.count,
-                  range.length <= value.utf16.count - range.location else { return nil }
-            return MacAXTextInput(target: current, value: value, selection: NSRange(location: range.location, length: range.length))
+            guard range.location + range.length <= value.utf16.count else { return nil }
+            return MacAXTextInput(target: current, value: value, selection: range)
         }
-    }
-    public func url(of target: MacAXActTarget, context: MacOperationContext) throws -> URL? {
-        try MacAXExecutionLane.sync {
-            Result<URL?, Error> {
-            guard let element = element(target.handle) else {
-                throw MacAccessibilityReader.NativeReadFailure(detail: "The directory control no longer resolves.")
-            }
-            guard let raw = try MacAXAttributeRead.checkedRaw(element, kAXURLAttribute, context: context) else { return nil }
-            if CFGetTypeID(raw) == CFURLGetTypeID() {
-                let url = raw as! CFURL as URL
-                guard url.isFileURL else {
-                    throw MacAccessibilityReader.NativeReadFailure(detail: "The directory control's AXURL is not a file URL.")
-                }
-                return url
-            }
-            if CFGetTypeID(raw) == CFStringGetTypeID(), let url = URL(string: raw as! CFString as String), url.isFileURL { return url }
-            throw MacAccessibilityReader.NativeReadFailure(detail: "The directory control's AXURL is not a file URL.")
-            }
-        }.get()
     }
     public func setSelectedTextRange(_ target: MacAXActTarget, range: NSRange, turn: Turn, context: MacOperationContext) -> MacAXActOutcome {
         MacAXExecutionLane.sync {
@@ -528,10 +476,11 @@ public final class SystemMacAXActSource: MacAXActSource {
             return actionOutcome(setNativeAttribute(element, attribute: kAXSelectedTextRangeAttribute, value: value, turn: turn, context: context))
         }
     }
-    public func setSelectedText(_ target: MacAXActTarget, text: String, turn: Turn, context: MacOperationContext) -> MacAXActOutcome {
+    public func setSelectedText(_ target: MacAXActTarget, text: String, over read: MacAXTextInput, turn: Turn, context: MacOperationContext) -> MacAXActOutcome {
         MacAXExecutionLane.sync {
             guard let element = element(target.handle) else { return .invalidTarget }
             if let refusal = settableOutcome(element, attribute: kAXSelectedTextAttribute, context: context) { return refusal }
+            guard let now = textInput(target, context: context), now.value == read.value, now.selection == read.selection else { return .moved }
             return actionOutcome(setNativeAttribute(element, attribute: kAXSelectedTextAttribute, value: text as CFTypeRef, turn: turn, context: context))
         }
     }
@@ -547,7 +496,7 @@ public final class SystemMacAXActSource: MacAXActSource {
         guard let element = element(target.handle) else { return nil }
         return describe(element, reusing: target.handle, readEnabled: target.enabled != nil, context: context)
     }
-    private func describe(_ element: AXUIElement, reusing handle: Int? = nil, readEnabled: Bool = true,
+    func describe(_ element: AXUIElement, reusing handle: Int? = nil, readEnabled: Bool = true,
                           context: MacOperationContext) -> MacAXActTarget? {
         do { return try MacAXAttributeRead.checked(context: context) { context in
             describeChecked(element, reusing: handle, readEnabled: readEnabled, context: context)
@@ -569,17 +518,24 @@ public final class SystemMacAXActSource: MacAXActSource {
             }
             actions = try MacAXAttributeRead.copyActions(element, context: context)
         } catch { MacAXAttributeRead.failed(error, context: context); return nil }
-        return MacAXAttributeRead.collectingAttributeGaps(context: context) { _, context in MacAXActTarget(
-            handle: handle ?? mint(element),
-            role: role,
-            title: MacAXAttributeRead.copyLabel(element, role: role, context: context).identity,
-            value: MacAXAttributeRead.copyRaw(element, kAXValueAttribute, context: context).flatMap {
-                if CFGetTypeID($0) == CFStringGetTypeID() { return $0 as! CFString as String }
-                return SystemMacAXElementSource.stringifiedValue($0)
-            },
-            enabled: enabled,
-            frame: MacAXAttributeRead.copyFrame(element, context: context),
-            actions: actions
-        ) }
+        return MacAXAttributeRead.collectingAttributeGaps(context: context) { _, context in
+            let label = MacAXAttributeRead.copyLabel(element, role: role, context: context)
+            return MacAXActTarget(
+                handle: handle ?? mint(element),
+                role: role,
+                title: label.identity,
+                value: MacAXAttributeRead.copyRaw(element, kAXValueAttribute, context: context).flatMap {
+                    if CFGetTypeID($0) == CFStringGetTypeID() { return $0 as! CFString as String }
+                    return SystemMacAXElementSource.stringifiedValue($0)
+                },
+                enabled: enabled,
+                frame: label.frame,
+                actions: actions
+            )
+        }
     }
+}
+
+extension AXError {
+    package var reachedTheApp: Bool { self == .success || self == .cannotComplete }
 }

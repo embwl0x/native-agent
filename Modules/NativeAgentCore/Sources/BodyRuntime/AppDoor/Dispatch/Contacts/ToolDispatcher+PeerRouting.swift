@@ -33,14 +33,13 @@ extension ToolDispatcher {
                                   store: AgentPeerStore, session: String?, surface: String) async throws -> JSONValue {
         let sending = args.message != nil
         let wire = args.wire
-        let readFields: Set<String> = ["agent", "conversation_id", "message_id", "task_id", "limit", "offset", "max_chars", "text_offset",
-            "source_version", "details"]
+        let readFields: Set<String> = ["agent", "conversation_id", "message_id", "task_id", "limit", "offset", "max_chars", "details"]
         try Self.peerKeys(wire, allowed: sending
             ? ["agent", "text", "files", "conversation_id", "message_id", "task_id", "expects_reply"]
             : readFields.union(AgentReadArgs.listingFields.keys))
         let agent = try Self.peerString(args.agent, "agent", max: 64)!
         guard agent.hasPrefix("peer:"), let peer = try store.list().first(where: { "peer:" + $0.id == agent }) else {
-            throw AgentCommunicationError.invalid("""
+            throw AgentCommunicationError.invalid(.notSaved, """
                 No exact peer:<id> match for \(agent) in \(store.fileURL.path). Read agent.contacts for the saved handle; if absent, read \
                 agent.recipe, run agent.verify with its host name, then agent.connect to save the contact.
                 """)
@@ -59,16 +58,13 @@ extension ToolDispatcher {
             return .object(["status": .string("nothing_to_read"), "completed": .bool(false),
                 "detail": .string("Its answers land in your conversation with it; there is nothing more to read here.")])
         }
-        if !ChatGPTDotIPCTransport.owns(peer), args.reading?.textOffset != nil || args.reading?.sourceVersion != nil {
-            throw AgentCommunicationError.invalid("text_offset and source_version are Dot-only. Omit them when reading this contact.")
-        }
         if peer.transport == .grokBot {
             return try grokRoute(turn: turn, invocation: invocation, session: session, args: args, peer: peer, sending: sending)
         }
         if peer.transport == .desktopChat {
             guard args.messageID == nil, args.taskID == nil,
                   let bundle = AgentPeerStore.desktopBundleID(peer.endpoint) else {
-                throw AgentCommunicationError.invalid("This contact takes text and conversation_id only.")
+                throw AgentCommunicationError.invalid(.idsUnsupported, "This contact takes text and conversation_id only.")
             }
             guard sending else {
                 var plan: [String: JSONValue] = ["status": .string("desktop_chat_read"), "peer_id": .string(peer.id), "app_bundle_id": .string(bundle)]
@@ -88,7 +84,7 @@ extension ToolDispatcher {
                     "detail": .string("The answer returns with the message; there is no saved answer to recover here.")])
             }
             guard args.messageID == nil, args.taskID == nil else {
-                throw AgentCommunicationError.invalid("This contact takes text and conversation_id only.")
+                throw AgentCommunicationError.invalid(.idsUnsupported, "This contact takes text and conversation_id only.")
             }
             return try await hostACPRun(turn: turn, invocation: invocation, contact: peer,
                                         message: sending ? Self.peerString(args.message?.text, "text", max: 64000) : nil,
@@ -114,11 +110,11 @@ extension ToolDispatcher {
     }
     static func peerString(_ text: String?, _ key: String, max: Int, required: Bool = true) throws -> String? {
         guard let text else {
-            if required { throw AgentCommunicationError.invalid("missing \(key)") }
+            if required { throw AgentCommunicationError.invalid(.argumentMissing, "missing \(key)") }
             return nil
         }
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              text.utf8.count <= max else { throw AgentCommunicationError.invalid("invalid \(key)") }
+              text.utf8.count <= max else { throw AgentCommunicationError.invalid(.argumentInvalid, "invalid \(key)") }
         return text
     }
 }

@@ -98,13 +98,14 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
         public let felt: String?
         public let charge: Double
         public let open: String?
+        public let questions: [CognitiveCare.Question]
         public let stance: String?
         public let because: String?
         public let wouldChangeMind: String?
 
         public init(id: UUID, about: String, depth: String, with: [String], felt: String?,
                     charge: Double, open: String?, stance: String?, because: String? = nil,
-                    wouldChangeMind: String? = nil) {
+                    wouldChangeMind: String? = nil, questions: [CognitiveCare.Question] = []) {
             self.id = id
             self.about = about
             self.depth = depth
@@ -112,6 +113,7 @@ public struct CognitiveInnerStateReading: Sendable, Equatable {
             self.felt = felt
             self.charge = charge.isFinite ? charge : 0
             self.open = open
+            self.questions = questions
             self.stance = stance
             self.because = because
             self.wouldChangeMind = wouldChangeMind
@@ -420,16 +422,17 @@ extension CognitiveSubstrate {
         let fingerprintParts = signals.flatMap { Self.feltFingerprint(
             $0, intensityFloor: dyn.feltIntensityFloor) }
         var unshown = read.capsulePresentationState
+        let reachableCares = Self.capsuleReachableCares(terms: Self.associationTerms(in: request.userMessage), from: read)
         let line = signals.flatMap { feltFingerprintLine(signals: $0, workspaceItems: capsuleItems,
-            reachable: Self.capsuleReachableCares(for: request, from: read), request: request, from: read, turn: nil) }
-        let frameWords = feelingFrame(request: request, read: read, leadWord: line?.leadWord,
+            reachable: reachableCares, request: request, from: read, turn: nil) }
+        let frameWords = feelingFrame(request: request, read: read, reachable: reachableCares, leadWord: line?.leadWord,
             counterWord: line?.counterWord, object: line?.object, presentationState: &unshown, turn: nil).frame.words
         let fingerprint = frameWords.isEmpty ? nil : frameWords.joined(separator: ", ")
 
         let dominant = Self.feltDominantNode(
             in: feltTintNodes(from: capsuleItems), at: now,
             halfLife: dyn.fingerprintTintHalfLife)
-        let reachable = Set(Self.capsuleReachableCares(for: request, from: read).map(\.id))
+        let reachable = Set(reachableCares.map(\.id))
         let fingerprintSubject = fingerprintParts.flatMap { parts -> String? in
             guard !parts.isNamedLead else { return nil }
             return feltContributingObject(for: dominant, family: parts.family, reachable: reachable,
@@ -499,7 +502,7 @@ extension CognitiveSubstrate {
                         id: $0.care.id, about: $0.care.about, depth: $0.care.depth.rawValue, with: $0.care.with,
                         felt: $0.care.story.last(where: { $0.depthChange == nil })?.felt, charge: $0.charge,
                         open: $0.care.open, stance: $0.care.stance?.text,
-                        because: $0.care.stance?.because, wouldChangeMind: $0.care.stance?.wouldChangeMind)
+                        because: $0.care.stance?.because, wouldChangeMind: $0.care.stance?.wouldChangeMind, questions: $0.care.questions)
                 },
             story: frozenStory,
             selfKnowledge: frozenSelf,

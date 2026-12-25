@@ -5,6 +5,15 @@ import PersistenceCore
 // Blueprint: | `AgentWorkspaceMail.swift` | Read checked Mail coverage and bind workspace actions |
 
 enum AgentWorkspaceMail {
+    static func receiptTitle(tool: String, receipt: JSONValue) -> String? {
+        guard tool == "mail.reply" || tool == "mail.draft", let row = receipt.objectValue,
+              row["to"] != nil || row["cc"] != nil else { return nil }
+        let action = tool == "mail.reply" ? "Reply" : "Draft"
+        guard case .array(let addresses)? = row["to"], !addresses.isEmpty else { return action }
+        let to = addresses.compactMap(\.nonblankString)
+        return to.count == addresses.count ? action + " to " + to.joined(separator: ", ") : action
+    }
+
     static func itemActions(input: [String: JSONValue], title: String) -> [String: AgentWorkspaceAction] {
         var bound = input.filter { MailReadLocator.fields.contains($0.key) }
         bound["scope"] = input["scope"] ?? input["mailbox"] ?? .string("inbox")
@@ -22,8 +31,8 @@ enum AgentWorkspaceMail {
         return actions
     }
 
-    static func project(input: [String: JSONValue], result: JSONValue) -> WorkspacePage {
-        let open = AgentWorkspaceButton(label: "Open Mail view", action: .perform(tool: "go", input: ["name": .string("Mail")], title: "Mail view",
+    static func project(tool: String? = nil, input: [String: JSONValue], result: JSONValue) -> WorkspacePage {
+        let open = AgentWorkspaceButton(label: "Open Apple Mail", action: .perform(tool: "go", input: ["name": .string("Mail")], title: "Mail view",
             textField: nil, isEffect: true))
         var actions: [AgentWorkspaceButton] = [open,
             .init(label: "Find email", action: .open(.record(tool: "app", input: ["find": .string("mail.search"), "args": .object([:])], title: "Find email"))),
@@ -33,11 +42,10 @@ enum AgentWorkspaceMail {
         }
         let reply = ToolResult(result)
         let readable = reply.hasReadEvidence()
-        if input["message_id"] == nil, readable,
-           let offset = content["next_offset"] {
+        if let tool, input["message_id"] == nil, readable, content["has_more"] == .bool(true),
+           let offset = content.removeValue(forKey: "next_offset"), offset != .null {
             var next = input
             next["offset"] = offset
-            let tool = ["query", "from", "since", "category", "attachment"].contains(where: { input[$0] != nil }) ? "mail.search" : "mail.recent"
             actions.insert(.init(label: "More email", action: .open(.record(tool: tool, input: next, title: "Mail"))), at: 0)
         }
         if input["message_id"] == nil, input["query"] == nil, content["scope"] == .string("inbox"), input["all_categories"] != .bool(true) {
@@ -45,10 +53,8 @@ enum AgentWorkspaceMail {
                 title: "Mail"))))
         }
         content.removeValue(forKey: "messages")
-        content["preview_note"] = .string("""
-            Open a message to read its body. A moved, changed, or ambiguous message is refused; refresh the same mailbox to locate it again. Replies \
-            require an inbox message.
-            """)
+        content["preview_note"] = .string(rows.isEmpty ? "Only Apple Mail was checked." :
+            "Open a message for its body. Refresh if moved, changed or ambiguous. Reply from the inbox.")
         return .init(title: "Mail", content: .object(content), items: rows.map { row in
             var title = "Email preview"
             if case .object(let object) = row, case .string(let subject)? = object["subject"], !subject.isEmpty { title = subject }
@@ -68,7 +74,7 @@ enum AgentWorkspaceMail {
                     }
                     let actions = itemActions(input: bound, title: title)
                     if let reply = actions["reply"], case .perform(let tool, let input, let title, _, _)? = actions["reply-all"] {
-                        rowActions.append(.init(label: "Reply to sender", action: reply, needsText: true))
+                        rowActions.append(.init(label: "Reply", action: reply, needsText: true))
                         rowActions.append(.init(label: "Reply to all", action: .open(.record(tool: "app", input: ["find": .string(tool), "args": .object(input)], title: title))))
                     }
                 } else if input["message_id"] == nil {

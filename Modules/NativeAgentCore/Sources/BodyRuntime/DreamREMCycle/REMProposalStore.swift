@@ -127,7 +127,8 @@ public struct REMProposalStore: Sendable {
             catch { unreadable.append("\(url.lastPathComponent): \(error.localizedDescription)"); return nil }
         }
         let lines = (read(proposalsURL) ?? Data()).split(separator: 0x0A).map { Data($0) }
-        let feed = lines.compactMap(Self.decodeRow)
+        let decoder = JSONDecoder()
+        let feed = lines.compactMap { try? decoder.decode(REMProposalRow.self, from: $0) }
         if feed.count < lines.count {
             unreadable.append("\(proposalsURL.lastPathComponent): \(lines.count - feed.count) malformed row(s)")
         }
@@ -214,8 +215,10 @@ public struct REMProposalStore: Sendable {
     ) async throws -> AppendReceipt {
         guard !proposals.isEmpty else { return AppendReceipt(appended: 0) }
         return try await DurableFiles.withFileLock(proposalsURL) {
-            let feedRows = try await self.compactIfNeededLocked()
-            var seen = Set(feedRows.map(\.id))
+            let read = try self.readStrictly()
+            try await self.compactIfNeededLocked(feedRows: read.feed, baseRows: read.base)
+            var seen = Set(read.base.lazy.map(\.id))
+            seen.formUnion(read.feed.lazy.map(\.id))
             var buffer = Data()
             var appended = 0
             var droppedByTarget: [String: Int] = [:]
@@ -233,7 +236,8 @@ public struct REMProposalStore: Sendable {
                 row.targetDoc = Self.normalizedTargetDoc(p.targetDoc)
                 row.status = "pending"
                 row.approvalId = nil
-                buffer.append(Data((try Self.encodeRow(row) + "\n").utf8))
+                buffer.append(try Self.encodeRow(row))
+                buffer.append(0x0A)
                 seen.insert(p.id)
                 appended += 1
             }
@@ -252,70 +256,54 @@ public struct REMProposalStore: Sendable {
     }
 
 
+    struct StagingFailure: LocalizedError {
+        let staged: Int
+        let failures: [String]
+
+        var errorDescription: String? { failures.joined(separator: "; ") }
+    }
+
     @discardableResult
     public func stagePendingApprovals(_ stage: @escaping REMApprovalStager,
         resolver: ConversationHistory.ExperienceResolver? = nil, limit: Int = .max
     ) async throws -> Int {
         let resolver = resolver ?? ConversationHistory.ExperienceResolver(dataRoot: dataRoot)
-        let oweFailure: @Sendable (any Error) -> Task<Void, Never> = { [dataRoot] error in
-            RepairOwed.owe(dataRoot, id: "rem-stage-repair:" + UUID().uuidString, kind: .run,
-                operation: "rem.stage", owner: "rem_proposals.jsonl approval stamps",
-                words: "REM approval staging failed: \(error.localizedDescription)",
-                nextCall: ToolFailureError.call("app", ["action": .string("mind.rem"), "args": .object(["repair": .bool(true)])]))
-        }
-        let result: (staged: Result<Int, any Error>, repair: Task<Void, Never>?)
-        do {
-            result = try await DurableFiles.withFileLock(proposalsURL) { () -> (Result<Int, any Error>, Task<Void, Never>?) in
+        let staged = try await DurableFiles.withFileLock(proposalsURL) { () -> Int in
+            let read = try self.readStrictly()
+            var lines = read.lines
+            let chosen = Array(read.feed.enumerated().lazy.filter { _, row in
+                row.status == "pending" && row.approvalId == nil && Self.supportsProposalTarget(row.targetDoc)
+            }.prefix(max(0, limit)))
+            guard !chosen.isEmpty else { return 0 }
+            let references = Set(chosen.flatMap { $0.element.supportingExperienceReferences ?? [] })
+            let support = try await resolver.outcomes(for: Array(references), includingSourceRows: false)
+            var staged = 0
+            var failures: [String] = []
+            var stopped: CancellationError?
+            for (i, row) in chosen {
                 do {
-                    let read = try self.readStrictly()
-                    var lines = read.lines
-                    var feed = read.feed
-                    let pending = feed.enumerated().compactMap { i, row -> (Int, REMProposalRow)? in
-                        guard row.status == "pending", row.approvalId == nil,
-                              Self.supportsProposalTarget(row.targetDoc) else { return nil }
-                        return (i, row)
-                    }
-                    var staged = 0
-                    var stagingError: (any Error)?
-                    do {
-                        for (i, row) in pending.prefix(max(0, limit)) {
-                            try Task.checkCancellation()
-                            let identities = try await resolver.resolve(
-                                for: row.supportingExperienceReferences ?? [], includingSourceRows: false).identities
-                            guard let approvalId = try await stage(row, row.supportingExperienceCount(identities: identities)) else { continue }
-                            var stamped = row
-                            stamped.approvalId = approvalId
-                            lines[i] = Data(try Self.encodeRow(stamped).utf8)
-                            feed[i] = stamped
-                            staged += 1
-                        }
-                    } catch {
-                        stagingError = error
-                    }
-                    if staged > 0 {
-                        let stampedLines = lines
-                        try await settle { try Self.writeLines(stampedLines, to: self.proposalsURL) }
-                    }
-                    if let stagingError { throw stagingError }
-                    let settled = Self.fold(feedRows: feed, baseRows: read.base).allSatisfy {
-                        $0.status != "pending" || $0.approvalId != nil || !Self.supportsProposalTarget($0.targetDoc)
-                    }
-                    let repair = settled ? RepairOwed.settle(self.dataRoot, operation: "rem.stage",
-                        evidence: .init(source: "rem_proposals.jsonl", id: "approval stamps")) : nil
-                    return (.success(staged), repair)
-                } catch let stopped as CancellationError {
-                    return (.failure(stopped), nil)
+                    try Task.checkCancellation()
+                    if let unread = row.supportingExperienceReferences?.lazy.compactMap({ support.unread[$0] }).first { throw unread }
+                    guard let approvalId = try await stage(row, row.supportingExperienceCount(identities: support.identities)) else { continue }
+                    var stamped = row
+                    stamped.approvalId = approvalId
+                    lines[i] = try Self.encodeRow(stamped)
+                    staged += 1
+                } catch let stop as CancellationError {
+                    stopped = stop
+                    break
                 } catch {
-                    return (.failure(error), oweFailure(error))
+                    failures.append("\(row.id): \(error.localizedDescription)")
                 }
             }
-        } catch let stopped as CancellationError { throw stopped }
-        catch {
-            await oweFailure(error).value
-            throw error
+            if staged > 0 {
+                let stampedLines = lines
+                try await settle { try Self.writeLines(stampedLines, to: self.proposalsURL) }
+            }
+            if let stopped { throw stopped }
+            if !failures.isEmpty { throw StagingFailure(staged: staged, failures: failures) }
+            return staged
         }
-        await result.repair?.value
-        let staged = try result.staged.get()
         try Task.checkCancellation()
         return staged
     }
@@ -327,7 +315,7 @@ public struct REMProposalStore: Sendable {
             for (i, original) in read.feed.enumerated() where original.id == proposalId {
                 var row = original
                 row.approvalId = nil
-                lines[i] = Data(try Self.encodeRow(row).utf8)
+                lines[i] = try Self.encodeRow(row)
                 try Self.writeLines(lines, to: self.proposalsURL)
                 return
             }
@@ -438,39 +426,33 @@ public struct REMProposalStore: Sendable {
         requireSupportedTarget: Bool = false
     ) async throws -> REMProposalRow {
         try await DurableFiles.withFileLock(proposalsURL) {
-            let read = try self.readStrictly()
+            var read = try self.readStrictly()
             if let baseRow = read.base.first(where: { $0.id == proposalId }) {
                 if baseRow.status == newStatus { return baseRow }
                 throw REMProposalStoreError.conflict(id: proposalId, status: baseRow.status)
             }
-            var lines = read.lines
-            for (i, original) in read.feed.enumerated() where original.id == proposalId {
-                var row = original
-                if row.status == newStatus { return row }
-                if requireSupportedTarget, !Self.supportsProposalTarget(row.targetDoc) {
-                    throw REMProposalStoreError.unsupportedTarget(row.targetDoc)
-                }
-                guard row.status == "pending" else {
-                    throw REMProposalStoreError.conflict(id: proposalId, status: row.status)
-                }
-                row.status = newStatus
-                lines[i] = Data(try Self.encodeRow(row).utf8)
-                try Self.writeLines(lines, to: self.proposalsURL)
-                try await self.compactIfNeededLocked()
-                return row
+            guard let i = read.feed.firstIndex(where: { $0.id == proposalId }) else {
+                throw REMProposalStoreError.notFound(proposalId)
             }
-            throw REMProposalStoreError.notFound(proposalId)
+            var row = read.feed[i]
+            if row.status == newStatus { return row }
+            if requireSupportedTarget, !Self.supportsProposalTarget(row.targetDoc) {
+                throw REMProposalStoreError.unsupportedTarget(row.targetDoc)
+            }
+            guard row.status == "pending" else {
+                throw REMProposalStoreError.conflict(id: proposalId, status: row.status)
+            }
+            row.status = newStatus
+            read.feed[i] = row
+            read.lines[i] = try Self.encodeRow(row)
+            try Self.writeLines(read.lines, to: self.proposalsURL)
+            try await self.compactIfNeededLocked(feedRows: read.feed, baseRows: read.base)
+            return row
         }
     }
 
-
-    @discardableResult
-    private func compactIfNeededLocked() async throws -> [REMProposalRow] {
-        let read = try readStrictly()
-        let feedRows = read.feed
-        let rows = Self.fold(feedRows: feedRows, baseRows: read.base)
-        guard feedRows.count >= Self.compactionThreshold,
-              feedRows.count > Self.compactionKeepTail else { return rows }
+    private func compactIfNeededLocked(feedRows: [REMProposalRow], baseRows: [REMProposalRow]) async throws {
+        guard feedRows.count >= Self.compactionThreshold else { return }
         let keepSuffixIDs = Set(feedRows.suffix(Self.compactionKeepTail).map(\.id))
         var toBase: [REMProposalRow] = []
         var keepInFeed: [REMProposalRow] = []
@@ -482,16 +464,15 @@ public struct REMProposalStore: Sendable {
                 keepInFeed.append(row)
             }
         }
-        guard !toBase.isEmpty else { return rows }
-        let mergedBase = Self.fold(feedRows: toBase, baseRows: read.base)
+        guard !toBase.isEmpty else { return }
+        let mergedBase = Self.fold(feedRows: toBase, baseRows: baseRows)
         let base = REMProposalCompactionBase(rows: mergedBase)
         try await SnapshotTailOpLog.commitCompaction(
-            baseJSON: base.toJSON(compactedAt: ISO8601DateFormatter().string(from: Date())),
-            tailRows: try keepInFeed.map(Self.encodeRowJSON),
+            baseJSON: try base.toJSON(compactedAt: NativeTimestampFormat.plainZulu(Date())),
+            tailRows: try keepInFeed.map { try JSONValue.fromEncodable($0) },
             basePath: basePath,
             opsPath: proposalsURL
         )
-        return Self.fold(feedRows: keepInFeed, baseRows: mergedBase)
     }
 
 
@@ -523,20 +504,10 @@ public struct REMProposalStore: Sendable {
         return nil
     }
 
-    private static func decodeRow(_ line: Data) -> REMProposalRow? {
-        return try? JSONDecoder().decode(REMProposalRow.self, from: line)
-    }
-
-    private static func encodeRow(_ row: REMProposalRow) throws -> String {
+    private static func encodeRow(_ row: REMProposalRow) throws -> Data {
         let enc = JSONEncoder()
         enc.outputFormatting = [.sortedKeys]
-        return String(decoding: try enc.encode(row), as: UTF8.self)
-    }
-
-    static func encodeRowJSON(_ row: REMProposalRow) throws -> JSONValue {
-        let enc = JSONEncoder()
-        enc.outputFormatting = [.sortedKeys]
-        return try JSONDecoder().decode(JSONValue.self, from: enc.encode(row))
+        return try enc.encode(row)
     }
 
     private static func writeLines(_ lines: [Data], to url: URL) throws {
@@ -552,12 +523,12 @@ public struct REMProposalStore: Sendable {
 struct REMProposalCompactionBase: Sendable, Equatable {
     let rows: [REMProposalRow]
 
-    func toJSON(compactedAt: String) -> JSONValue {
+    func toJSON(compactedAt: String) throws -> JSONValue {
         .object([
             "version": .int(1),
             "compactedAt": .string(compactedAt),
             "compactedCount": .int(Int64(rows.count)),
-            "rows": .array(rows.compactMap { try? REMProposalStore.encodeRowJSON($0) }),
+            "rows": try JSONValue.fromEncodable(rows),
         ])
     }
 }

@@ -24,16 +24,20 @@ public struct TurnRows: Sendable, Equatable {
     public var pinnedUserMessageID: String?
     public var importedMessageCreatedAt: String?
     public var questionRunID: String?
+    public var inHand: InHand?
+    public var heardTo: HeardTo?
+    public var draftRevision: DraftRevision?
     public init() {}
 }
 
+private enum OwnWorkPart: TurnPart { static let unset = false }
 private enum EnvelopePart: TurnPart { static let unset: TurnEnvelope? = nil }
 private enum UserTextPart: TurnPart { static let unset: String? = nil }
 private enum RendersCardsPart: TurnPart { static let unset = false }
 private enum SettingEvidencePart: TurnPart {
     static let unset: (@Sendable (String, JSONValue, JSONValue, String) async -> Bool?)? = nil
 }
-private enum PersonsAskPart: TurnPart { static let unset: (@Sendable () async -> String?)? = nil }
+private enum PersonsAskPart: TurnPart { static let unset: (@Sendable () async -> PersonsWords?)? = nil }
 private enum AttributionPart: TurnPart {
     static let unset: (id: String, value: MessageAttribution)? = nil
 }
@@ -60,9 +64,15 @@ extension Turn {
         get { self[MessageDecisionCallsPart.self] }
         set { self[MessageDecisionCallsPart.self] = newValue }
     }
+    package var looksFresh: Bool { rows.hiddenInput?.fresh == true }
     public var replyIsTextOnly: Bool {
         !(replyStreamRendersCards && (replyRoute?.rendersInlineCards ?? true))
     }
+    package var ownWork: Bool {
+        get { self[OwnWorkPart.self] }
+        set { self[OwnWorkPart.self] = newValue }
+    }
+
     public var envelope: TurnEnvelope? {
         get { self[EnvelopePart.self] }
         set {
@@ -86,7 +96,7 @@ extension Turn {
         get { self[SettingEvidencePart.self] }
         set { self[SettingEvidencePart.self] = newValue }
     }
-    public var personsAsk: (@Sendable () async -> String?)? {
+    public var personsAsk: (@Sendable () async -> PersonsWords?)? {
         get { self[PersonsAskPart.self] }
         set { self[PersonsAskPart.self] = newValue }
     }

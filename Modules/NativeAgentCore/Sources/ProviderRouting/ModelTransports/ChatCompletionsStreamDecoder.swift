@@ -4,9 +4,9 @@ import PersistenceCore
 
 // Blueprint: | `ChatCompletionsStreamDecoder.swift` | `ChatCompletionsStreamDecoder`: checked stream terminals and fragments |
 
-public struct ChatCompletionsStreamDecoder {
+struct ChatCompletionsStreamDecoder {
     private let providerLabel: String
-    public enum ReasoningMode: String, Sendable {
+    enum ReasoningMode: String, Sendable {
         case none
         case content = "reasoning_content"
         case details = "reasoning_details"
@@ -18,21 +18,21 @@ public struct ChatCompletionsStreamDecoder {
     private var toolAccum: [Int: Accum] = [:]
     private var toolOrder: [Int] = []
 
-    public private(set) var sawDone = false
+    private var sawDone = false
     private var reasoning = ""
     private var details: [[String: JSONValue]] = []
-    public private(set) var usage: LLMUsage?
-    public private(set) var reachedLengthLimit = false
+    private var usage: LLMUsage?
+    private var reachedLengthLimit = false
     private var terminalBoundaryReason: LLMToolBoundaryReason?
     private var streamError: Error?
     private var sawContent = false
     private var refusalText = ""
     private var terminalFinishReason: String?
-    public var toolBoundaryReason: LLMToolBoundaryReason? {
+    private var toolBoundaryReason: LLMToolBoundaryReason? {
         reachedLengthLimit ? .outputLimit : terminalBoundaryReason
     }
 
-    public init(providerLabel: String, mode: ReasoningMode = .none) {
+    init(providerLabel: String, mode: ReasoningMode = .none) {
         self.providerLabel = providerLabel
         self.mode = mode
     }
@@ -40,30 +40,22 @@ public struct ChatCompletionsStreamDecoder {
 
     mutating func consume<Events: AsyncSequence>(
         _ events: Events, continuation: AsyncThrowingStream<LLMMessageStreamEvent, Error>.Continuation,
-        request: URLRequest, providerID: String, model: String,
+        providerID: String, model: String,
         started: UInt64, telemetry: LLMCallTraceRecorder, call: LLMCall,
         replay: ChatReasoningReplay? = nil, sentToolCallIDs: Set<String>? = nil
     ) async throws where Events.Element == SSEEvent {
         var ttftMs: Int?
-        var reply = ""
+        var reply: String? = replay?.keepsReply == true ? "" : nil
         do {
-            try await consumeFrames(events, providerID: providerID) { [mode] frame in
-                if ttftMs == nil, frame.content != nil || frame.toolCallDeltaCount > 0 {
+            try await consumeFrames(events, providerID: providerID) { frame in
+                if ttftMs == nil, frame.content != nil || frame.hasToolDelta {
                     ttftMs = Int((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000)
                 }
-                if frame.reasoningMoved, mode != .details || frame.toolCallDeltaCount == 0 { continuation.yield(.keepAlive) }
-                let toolMovement: LLMMessageStreamEvent? = frame.toolCallDeltaCount == 0 ? nil
-                    : frame.callInput.map(LLMMessageStreamEvent.callInput) ?? .keepAlive
-                if providerID == "xai_oauth_direct", let toolMovement { continuation.yield(toolMovement) }
                 if let content = frame.content {
-                    reply += content
+                    reply?.append(content)
                     continuation.yield(.textDelta(content))
                 }
-                if providerID != "xai_oauth_direct" {
-                    if let toolMovement { continuation.yield(toolMovement) }
-                } else if frame.finishReason == "tool_calls" || frame.finishReason == "stop" {
-                    continuation.yield(.keepAlive)
-                }
+                if let input = frame.callInput { continuation.yield(.callInput(input)) }
             }
         } catch {
             try Task.checkCancellation()
@@ -85,7 +77,7 @@ public struct ChatCompletionsStreamDecoder {
         case .failure(let error): error
         }
         await telemetry.record(call: call,
-            requestBody: request.httpBody, replayCharacters: replay?.characters ?? 0, provider: providerID, model: model, streaming: true,
+            replayCharacters: replay?.grown ?? 0, provider: providerID, model: model, streaming: true,
             usage: usage, ttftMs: ttftMs,
             durationMs: Int((DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000),
             status: toolBoundaryReason != nil ? "incomplete" : (terminalError == nil ? "ok" : "failed"),
@@ -97,9 +89,9 @@ public struct ChatCompletionsStreamDecoder {
             case .none: nil
             case .content: reasoning.isEmpty ? nil : .string(reasoning)
             case .details: details.isEmpty ? nil : .array(details.map(JSONValue.object))
-            case .callExtra: callExtras.isEmpty ? nil : .object(callExtras)
+            case .callExtra: callExtras
             }
-            try await replay.record(value, calls: completed)
+            if let value { continuation.yield(.reasoning(try replay.thought(value))) }
         }
         await replay?.settle(reply: completed.isEmpty ? reply : nil)
         for call in completed { continuation.yield(.toolCall(call)) }
@@ -107,62 +99,43 @@ public struct ChatCompletionsStreamDecoder {
         if let streamError { throw streamError }
     }
 
-    public struct DecodedFrame: Sendable, Equatable {
-        public var isDone = false
-        public var content: String?
-        public var reasoningMoved = false
-        public var toolCallDeltaCount = 0
-        public var callInput: LLMStreamCallInput?
-        public var finishReason: String?
+    private struct DecodedFrame {
+        var content: String?
+        var hasToolDelta = false
+        var callInput: LLMStreamCallInput?
     }
 
-    public mutating func consume(payload: String) throws -> DecodedFrame {
-        try consume(payload: payload, providerID: nil)
-    }
-
-    private mutating func consume(payload: String, providerID: String?) throws -> DecodedFrame {
+    private mutating func consume(_ event: SSEEvent, providerID: String) throws -> DecodedFrame {
         var frame = DecodedFrame()
-        if payload.isEmpty { return frame }
-        if payload == "[DONE]" {
-            sawDone = true
-            if !refusalText.isEmpty { terminalBoundaryReason = .refusal }
-            frame.isDone = true
-            return frame
-        }
-        guard let data = payload.data(using: .utf8),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        if event.payload.isEmpty { return frame }
+        guard let root = try? JSONSerialization.jsonObject(with: event.payload) as? [String: Any] else {
             throw ProviderFailure.Diagnostic(cause: .malformedResponse,
                 detail: "\(providerLabel): malformed Chat Completions stream frame")
         }
-        try throwIfChatCompletionsProviderError(root)
         if let usageObj = root["usage"] as? [String: Any] {
+            if providerID == "openrouter" { LLMCallTraceRecorder.captureCharge(usageObj) }
             var captured = usage ?? LLMUsage()
             captured.merge(providerID == "deepseek" ? LLMUsage.fromDeepSeekChatCompletions(usageObj) : LLMUsage.fromOpenAIChatCompletions(usageObj))
             usage = captured
             LLMCallTraceRecorder.captureUsage(captured)
         }
+        try throwIfChatCompletionsProviderError(root, provider: providerID)
         guard let choices = root["choices"] as? [[String: Any]],
               let choice = choices.first else {
             return frame
         }
-        try throwIfChatCompletionsProviderError(choice)
-        frame.finishReason = choice["finish_reason"] as? String
-        if let reason = frame.finishReason { terminalFinishReason = reason }
-        if frame.finishReason == "length" || frame.finishReason == "max_tokens" { reachedLengthLimit = true }
-        if frame.finishReason == "content_filter" { terminalBoundaryReason = .refusal }
+        try throwIfChatCompletionsProviderError(choice, provider: providerID)
+        if let reason = choice["finish_reason"] as? String {
+            terminalFinishReason = reason
+            if reason == "length" || reason == "max_tokens" { reachedLengthLimit = true }
+            if reason == "content_filter" { terminalBoundaryReason = .refusal }
+        }
         guard let delta = choice["delta"] as? [String: Any] else {
             return frame
         }
-        if let thought = delta["reasoning_content"] as? String, !thought.isEmpty {
-            if mode == .content { reasoning += thought }
-            frame.reasoningMoved = true
-        }
-        if mode == .details {
-            if let thought = delta["reasoning"] as? String, !thought.isEmpty { frame.reasoningMoved = true }
-            if let blocks = delta["reasoning_details"] as? [[String: Any]], !blocks.isEmpty {
-                frame.reasoningMoved = true
-                for block in blocks { appendDetail(block.mapValues(JSONValue.init(fromFoundation:))) }
-            }
+        if mode == .content, let thought = delta["reasoning_content"] as? String { reasoning += thought }
+        if mode == .details, let blocks = delta["reasoning_details"] as? [[String: Any]] {
+            for block in blocks { appendDetail(block.mapValues(JSONValue.init(fromFoundation:))) }
         }
         if let content = delta["content"] as? String, !content.isEmpty {
             frame.content = content
@@ -171,9 +144,8 @@ public struct ChatCompletionsStreamDecoder {
             refusalText += refusal
             frame.content = (frame.content ?? "") + refusal
         }
-        if frame.finishReason != nil, !refusalText.isEmpty { terminalBoundaryReason = .refusal }
         if let calls = delta["tool_calls"] as? [[String: Any]] {
-            frame.toolCallDeltaCount = calls.count
+            frame.hasToolDelta = !calls.isEmpty
             for raw in calls {
                 let index = try slot(for: raw)
                 if toolAccum[index] == nil {
@@ -232,10 +204,10 @@ public struct ChatCompletionsStreamDecoder {
         }
     }
 
-    private var callExtras: [String: JSONValue] {
+    private var callExtras: JSONValue? {
         var extras: [String: JSONValue] = [:]
         for call in toolAccum.values where !call.id.isEmpty && !call.extra.isEmpty { extras[call.id] = .object(call.extra) }
-        return extras
+        return extras.isEmpty ? nil : .object(extras)
     }
 
     private mutating func slot(for raw: [String: Any]) throws -> Int {
@@ -264,8 +236,11 @@ public struct ChatCompletionsStreamDecoder {
     ) async throws where Events.Element == SSEEvent {
         for try await event in events {
             try Task.checkCancellation()
-            let frame = try consume(payload: event.data, providerID: providerID)
-            if frame.isDone { break }
+            if event.isDone {
+                sawDone = true
+                break
+            }
+            let frame = try consume(event, providerID: providerID)
             if let content = frame.content, !sawContent {
                 sawContent = content.contains(where: { !$0.isWhitespace })
             }
@@ -312,16 +287,16 @@ public struct ChatCompletionsStreamDecoder {
             guard let call = toolAccum[index] else { continue }
             let name = call.name.trimmingCharacters(in: .whitespacesAndNewlines)
             let id = call.id
-            let arguments = call.arguments
+            let arguments = Data(call.arguments.utf8)
             guard !id.isEmpty, !name.isEmpty,
-                  (try? JSONSerialization.jsonObject(with: Data(arguments.utf8))) is [String: Any] else {
+                  (try? JSONSerialization.jsonObject(with: arguments)) is [String: Any] else {
                 if toolBoundaryReason == nil {
                     throw LLMError.providerError(
                         message: "\(providerLabel): incomplete tool call (call ID, name and object arguments are required); repair the provider stream")
                 }
                 continue
             }
-            completed.append(LLMStreamToolCall(id: id, name: call.name, inputJSON: Data(arguments.utf8)))
+            completed.append(LLMStreamToolCall(id: id, name: call.name, inputJSON: arguments))
         }
         if completed.isEmpty, let streamError { throw streamError }
         let cutShort = terminalFinishReason.map { ["length", "content_filter", "max_tokens", "error"].contains($0.lowercased()) } ?? false
@@ -336,12 +311,12 @@ public struct ChatCompletionsStreamDecoder {
 }
 
 
-private func throwIfChatCompletionsProviderError(_ object: [String: Any]) throws {
+private func throwIfChatCompletionsProviderError(_ object: [String: Any], provider: String) throws {
     if let error = object["error"] as? [String: Any] {
-        throw ProviderFailure.wireError(error)
+        throw ProviderFailure.wireError(error, provider: provider)
     }
     if object["error"] is String {
-        throw ProviderFailure.wireError(object)
+        throw ProviderFailure.wireError(object, provider: provider)
     }
     if object["finish_reason"] as? String == "error" {
         throw ProviderFailure.Diagnostic(cause: .overloaded,

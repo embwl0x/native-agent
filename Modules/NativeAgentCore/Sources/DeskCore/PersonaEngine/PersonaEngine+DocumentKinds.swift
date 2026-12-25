@@ -9,7 +9,7 @@ extension PersonaEngine {
 
     package static let personaWriteKinds = ["soul", "voice", "growth", "agents"]
     package static let memoryOwnedUserDocMessage =
-        "USER's facts are generated from pinned memories; use app memory.commit or memory proposal actions for durable user facts."
+        "USER reads pins. Use app memory.commit or memory proposals for durable user facts."
 
     package static func canonicalizeKind(_ kind: String) -> String {
         (kind)

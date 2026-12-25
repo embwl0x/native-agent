@@ -155,7 +155,7 @@ extension ToolPrimitiveBroker {
 
     private func incoming(_ connection: NWConnection, listener id: String) {
         guard !closed, listeners[id] != nil, connections.count + runStreams.count < Self.maxConnections,
-              (inbox[id] ?? []).count < OwnedProgramRunner.actionLimit else { connection.cancel(); return }
+              (inbox[id] ?? []).count < Self.maxWaiting else { connection.cancel(); return }
         let key = UUID().uuidString
         connections[key] = connection
         arrive(id, .accepted(key))

@@ -15,15 +15,15 @@ public enum ChatSessionCommands {
     public static func run<Host: QuietChatSessionCommandPort>(
         verb: String, input: [String: JSONValue], reachesUser: Bool, appModel: Host, turn: Turn,
         scope: QuietChatSessionScope? = nil
-    ) async -> JSONValue {
+    ) async throws -> JSONValue {
         let session: ChatSessionRef
         switch fence(verb: verb, input: input, reachesUser: reachesUser, appModel: appModel, turn: turn, scope: scope) {
         case .failure(let refusal): return refusal.json
         case .success(let found?): session = found
         case .success(nil):
-            if verb == "new" { return await newChat(title: JSONValue.trimmedStringOrEmpty(input["title"]), appModel: appModel) }
-            if verb == "list" { return await list(input, appModel: appModel) }
-            return stopOthers(calling: JSONValue.trimmedStringOrEmpty(input["__session_id"]), reachesUser: reachesUser, appModel: appModel, scope: scope)
+            if verb == "new" { return try await newChat(title: JSONValue.trimmedStringOrEmpty(input["title"]), appModel: appModel) }
+            if verb == "list" { return try await list(input, appModel: appModel, reach: turn.reach) }
+            return try stopOthers(calling: JSONValue.trimmedStringOrEmpty(input["__session_id"]), reachesUser: reachesUser, appModel: appModel, scope: scope)
         }
         switch verb {
         case "rename":
@@ -33,7 +33,7 @@ public enum ChatSessionCommands {
             let now = appModel.chatCommandTranscripts.sessions.first { $0.id == session.id }
             guard let now, now.title == title else { return failure("rename_failed", "Renaming \(session.id) was not verified. \(appModel.statusForAgent)",
                 session, effects: "unknown") }
-            return ok(ChatSessionRef(row: now), changed: session.title != title, "Renamed from \(session.title) to \(title).")
+            return try ok(ChatSessionRef(row: now), changed: session.title != title, "Renamed from \(session.title) to \(title).")
         case "pin":
             let was = appModel.quietPinnedChatSessionIDs.contains(session.id)
             guard await appModel.pinChatSessionForDetachedWindow(session.id) else {
@@ -42,13 +42,13 @@ public enum ChatSessionCommands {
             guard appModel.quietPinnedChatSessionIDs.contains(session.id) else {
                 return failure("pin_failed", "Saving the pinned tab was not verified.", session, effects: "unknown")
             }
-            return ok(session, changed: !was, "\(session.title) is pinned as a tab.")
+            return try ok(session, changed: !was, "\(session.title) is pinned as a tab.")
         case "unpin":
             switch await appModel.unpinQuietChatSession(session.id) {
             case true?:
-                return ok(session, changed: true, "\(session.title) is no longer a pinned tab.")
+                return try ok(session, changed: true, "\(session.title) is no longer a pinned tab.")
             case false?:
-                return ok(session, changed: false, "\(session.title) was not pinned.")
+                return try ok(session, changed: false, "\(session.title) was not pinned.")
             case nil:
                 return failure("unpin_failed", "Closing the pinned tab was not verified.", session, effects: "unknown")
             }
@@ -58,19 +58,19 @@ public enum ChatSessionCommands {
             BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: "chat.clear \(session.id)",
                                    sessionID: input["__session_id"]?.scalarText,
                                    dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot())
-            return ok(session, changed: true, "Every message in \(session.title) is gone for good.")
+            return try ok(session, changed: true, "Every message in \(session.title) is gone for good.")
         case "archive":
             let result = await appModel.archiveQuietChat(sessionId: session.id)
             guard result.succeeded else { return failure("archive_failed", result.agentMessage, session, effects: "unknown") }
-            return ok(session, changed: true, "\(session.title) is archived.")
+            return try ok(session, changed: true, "\(session.title) is archived.")
         case "stop":
             guard isRunning(session.id, appModel) else {
-                return ok(session, changed: false, "\(session.title) has no reply running.")
+                return try stopped([], "\(session.title) has no reply running.")
             }
             appModel.stopChatStream(sessionId: session.id)
-            return ok(session, changed: true, "Stopped the reply in \(session.title).")
+            return try stopped([session], "Stopped the reply in \(session.title).")
         case "regenerate":
-            return await regenerate(session, appModel: appModel, turn: turn)
+            return try await regenerate(session, appModel: appModel, turn: turn)
         case "export":
             do {
                 let messages = try await appModel.chatCommandTranscripts.loadMessages(sessionId: session.id, cached: true)
@@ -78,13 +78,9 @@ public enum ChatSessionCommands {
                 let message = result.unavailableImages.isEmpty
                     ? "Exported \(session.title) as Markdown."
                     : "Exported \(session.title) as Markdown; some images were unavailable: \(result.unavailableImages.joined(separator: "; "))."
-                var body = ok(session, changed: true, message)
-                if case .object(var fields) = body {
-                    fields["path"] = .string(result.url.path)
-                    fields["unavailable_images"] = .array(result.unavailableImages.map { .string($0) })
-                    body = .object(fields)
-                }
-                return body
+                return try ConversationExport(path: result.url.path, sessionID: session.id, title: session.title,
+                                              unavailableImages: result.unavailableImages)
+                    .answer(status: "ok", ["changed": .bool(true), "detail": .string(message)])
             } catch {
                 return AppToolExecutor.ownedFailure(error, code: "chat_export_failed", owner: "conversation \(session.id)",
                     instruction: "Read this conversation and resolve the export error before exporting another copy.",
@@ -140,7 +136,7 @@ public enum ChatSessionCommands {
     }
 
     @MainActor
-    private static func list<Host: QuietChatSessionCommandPort>(_ input: [String: JSONValue], appModel: Host) async -> JSONValue {
+    private static func list<Host: QuietChatSessionCommandPort>(_ input: [String: JSONValue], appModel: Host, reach: Reach) async throws -> JSONValue {
         let archived = input["archived"]?.scalarText?.lowercased() == "true"
         let pinned = Set(appModel.quietPinnedChatSessionIDs)
         let pinnedOnly: Bool? = if case .bool(let value)? = input["pinned"] { value } else { nil }
@@ -155,36 +151,21 @@ public enum ChatSessionCommands {
             && (query.isEmpty || BridgeRoutingPrefix.stripping($0.title).localizedCaseInsensitiveContains(query)) }
             .sorted { ($0.updatedAt ?? $0.createdAt) > ($1.updatedAt ?? $1.createdAt) }
         let offset = min(rows.count, max(0, input["offset"]?.scalarText.flatMap { Int($0) } ?? 0))
-        let page = rows.dropFirst(offset).prefix(20)
+        let page = rows.dropFirst(offset).prefix(reach.rows(nil, usual: 20, most: 20))
         let next = offset + page.count
         let root = appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         let day = await Task.detached { (try? AgentScreen.todayReading(dataRoot: root).conversations) ?? [] }.value
         let today = Dictionary(day.map { ($0.activity.session, $0.activity) }, uniquingKeysWith: { first, _ in first })
-        return .object([
-            "status": .string("ok"),
-            "conversations": .array(page.map { row in .object([
-                "session_id": .string(row.id), "title": .string(BridgeRoutingPrefix.stripping(row.title)),
-                "last_active": .string(row.updatedAt ?? row.createdAt),
-                "message_count": row.messageCount.map { .int(Int64($0)) } ?? .null,
-                "created_at": .string(row.createdAt),
-                "first_message_at": row.firstMessageAt.map(JSONValue.string) ?? .null,
-                "last_message_at": row.lastMessageAt.map(JSONValue.string) ?? .null,
-                "pinned": .bool(pinned.contains(row.id)), "running": .bool(isRunning(row.id, appModel)),
-                "archived": .bool(row.archived == true),
-                "today": today[row.id].map { JSONValue.string(AgentScreen.todayDetail($0, agents: nil)) } ?? .null,
-            ]) }),
-            "offset": .int(Int64(offset)), "total": .int(Int64(rows.count)),
-            "next_offset": next < rows.count ? .int(Int64(next)) : .null,
-            "note": .string("""
-                Message count is the indexed transcript count. Message times are conversational message stamps; null means \
-                not recorded. created_at is session creation and last_active is index activity, not message time. today, when \
-                present, is where the conversation moved today and its lines each way today.
-                """),
-        ])
+        let conversations = page.map { row in
+            ConversationEntry(row, pinned: pinned.contains(row.id), running: isRunning(row.id, appModel),
+                              today: today[row.id].map { AgentScreen.todayDetail($0, agents: nil) })
+        }
+        return try ConversationList(conversations: conversations, total: rows.count, offset: offset, nextOffset: next < rows.count ? next : nil)
+            .answer(status: "ok")
     }
 
     @MainActor
-    private static func newChat<Host: QuietChatSessionCommandPort>(title: String, appModel: Host) async -> JSONValue {
+    private static func newChat<Host: QuietChatSessionCommandPort>(title: String, appModel: Host) async throws -> JSONValue {
         let row: ChatSession
         do {
             row = try await appModel.chatSessionTransactions.create(store: appModel.chatCommandTranscripts,
@@ -193,9 +174,8 @@ public enum ChatSessionCommands {
         } catch {
             return AppToolExecutor.failure("new_failed", "New chat failed: \(error.localizedDescription)", extra: ["effects": .string("unknown")])
         }
-        appModel.publishChatSnapshot()
         let session = ChatSessionRef(row: row)
-        return ok(session, changed: true, "Started \(session.title), not shown: the user's screen stays where it is.")
+        return try ok(session, changed: true, "Started \(session.title), not shown: the user's screen stays where it is.")
     }
 
     @MainActor
@@ -206,7 +186,7 @@ public enum ChatSessionCommands {
     @MainActor
     private static func stopOthers<Host: QuietChatSessionCommandPort>(
         calling: String, reachesUser: Bool, appModel: Host, scope: QuietChatSessionScope?
-    ) -> JSONValue {
+    ) throws -> JSONValue {
         guard let scope else {
             return AppToolExecutor.failure("window_scope_unavailable", "The user's visible conversations have not been read. Nothing was stopped.")
         }
@@ -214,20 +194,21 @@ public enum ChatSessionCommands {
             $0 != calling && $0 != scope.selectedSessionID && (reachesUser || !scope.detachedSessionIDs.contains($0))
         }
         for id in others { appModel.stopChatStream(sessionId: id) }
-        return .object([
-            "status": .string("ok"),
-            "changed": .bool(!others.isEmpty),
-            "stopped": .array(others.map { .string($0) }),
-            "detail": .string(others.isEmpty
+        let sessions = appModel.chatCommandTranscripts.sessions.filter { others.contains($0.id) }.map(ChatSessionRef.init(row:))
+        return try stopped(sessions, others.isEmpty
                 ? "No other conversation had a reply running."
                 : "Stopped \(others.count) running repl\(others.count == 1 ? "y" : "ies"), as Stop Others does. "
                     + (reachesUser ? "Yours and the one on screen were left alone."
-                        : "Yours, the one on screen and any in its own window were left alone.")),
-        ])
+                        : "Yours, the one on screen and any in its own window were left alone."))
+    }
+
+    private static func stopped(_ sessions: [ChatSessionRef], _ detail: String) throws -> JSONValue {
+        try RepliesStopped(stopped: sessions.map { ConversationEntry(sessionID: $0.id, title: $0.title) })
+            .answer(status: "ok", ["changed": .bool(!sessions.isEmpty), "detail": .string(detail)])
     }
 
     @MainActor
-    private static func regenerate<Host: QuietChatSessionCommandPort>(_ session: ChatSessionRef, appModel: Host, turn: Turn) async -> JSONValue {
+    private static func regenerate<Host: QuietChatSessionCommandPort>(_ session: ChatSessionRef, appModel: Host, turn: Turn) async throws -> JSONValue {
         if isRunning(session.id, appModel) {
             return failure("still_running", "\(session.title) is still replying. Stop it first (verb stop), or wait.", session)
         }
@@ -252,12 +233,10 @@ public enum ChatSessionCommands {
                 + "Ask the user before starting it over, or send a message that continues from where it stopped.",
                 session)
         }
-        if snapshot.inputHadAttachments {
-            return failure("needs_attachment", "The question behind that reply had a file, and saved rows keep only its summary. "
-                + "Send the question again with the file attached (chat.send with attachments).", session)
-        }
+        do { _ = try await CodexCompletionTranscriptEvidence.replay(snapshot.attachments, dataRoot: turn.dataRoot) }
+        catch { return failure("needs_attachment", error.localizedDescription, session) }
         Task.detached { [appModel, last, turn] in await appModel.regenerateAssistantMessage(last, parent: turn) }
-        return ok(session, changed: true, "Regenerating the last reply in \(session.title); the new one replaces it there when done.")
+        return try ok(session, changed: true, "Regenerating the last reply in \(session.title); the new one replaces it there when done.")
     }
 
     @MainActor
@@ -303,15 +282,9 @@ public enum ChatSessionCommands {
         )))
     }
 
-    private static func ok(_ session: ChatSessionRef, changed: Bool, _ detail: String) -> JSONValue {
-        .object([
-            "status": .string("ok"),
-            "changed": .bool(changed),
-            "session_id": .string(session.id),
-            "title": .string(session.title),
-            "detail": .string(detail),
-            "note": .string("Done in process through the same action the user's control takes; no click was synthesized."),
-        ])
+    private static func ok(_ session: ChatSessionRef, changed: Bool, _ detail: String) throws -> JSONValue {
+        try ConversationEntry(sessionID: session.id, title: session.title)
+            .answer(status: "ok", ["changed": .bool(changed), "detail": .string(detail)])
     }
 
     private static func failure(_ reason: String, _ detail: String, _ session: ChatSessionRef, effects: String = "none") -> JSONValue {

@@ -18,20 +18,27 @@ extension MyQueue {
     }
 
     public static func releaseSignal(
-        _ signal: String, summary: String, peers: [String] = [],
+        _ signal: String, summary: String, peers: [String] = [], watchOnly: Bool = false,
         canReleaseTainted: @Sendable (DeskStep) -> Bool = { $0.action == nil && $0.say == nil },
         store: DeskStore, at now: Date
     ) async throws -> Bool {
         guard !signal.hasPrefix("schedule:"), !["held", "resumed"].contains(signal) else { return false }
+        @Sendable func waiting(in state: DeskState) -> [Entry] {
+            entries(state).filter { entry in
+                guard case .signal(let pattern)? = entry.item.nextMove.when else { return false }
+                if watchOnly && (entry.step.watch == nil || pattern != signal) { return false }
+                return entry.step.canRun && !isOver(entry, at: now)
+                    && signalMatches(signal, pattern: pattern, dataRoot: store.dataRoot)
+            }
+        }
+        guard try await !waiting(in: store.now).isEmpty else { return false }
         return try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
-            let state = try store.inCurrentLife(DeskStore.compact(base: feed.base, feed.ops))
             let untrusted = peers.filter { !CapabilityLifecycle.ownerTrusts(store.dataRoot, $0) }
             let safeSummary = untrusted.isEmpty ? summary : ""
             var ops: [DeskOp] = []
-            for entry in entries(state) {
-                guard case .signal(let pattern)? = entry.item.nextMove.when, entry.step.canRun,
-                      !isOver(entry, at: now), signalMatches(signal, pattern: pattern, dataRoot: store.dataRoot) else { continue }
+            for entry in try await waiting(in: store.now) {
+                guard case .signal(let pattern)? = entry.item.nextMove.when else { continue }
                 if !untrusted.isEmpty {
                     guard canReleaseTainted(entry.step) else { continue }
                     let merged = Array(Set(entry.step.peers + untrusted)).sorted()
@@ -51,16 +58,33 @@ extension MyQueue {
         }
     }
 
-    public static func releaseNews(_ expected: Entry, summary: String, store: DeskStore, at now: Date) async throws -> Bool {
+    package static func releaseNews(
+        _ expected: Entry, quote: String, door: String, record: String, peers: [String], elevated: [String],
+        access: ICloudChatFileAccessPolicy.Ceiling?,
+        canReleaseTainted: @Sendable (DeskStep) -> Bool, store: DeskStore, at now: Date
+    ) async throws -> Bool {
         try await DurableFiles.withFileLock(store.opsPath) {
             let feed = try await store.readFeedUnlocked()
-            let state = try store.inCurrentLife(DeskStore.compact(base: feed.base, feed.ops))
+            let state = try await store.now
+            let cited = "Record: " + record + "."
             guard let item = state.items.first(where: { $0.handle == expected.item.handle }), let entry = Self.entry(item),
                   entry.step.when == expected.step.when, entry.step.filedAt == expected.step.filedAt,
-                  case .news(let topic)? = entry.item.nextMove.when, entry.step.canRun, !isOver(entry, at: now) else { return false }
-            let op = DeskOp(handle: item.handle,
-                body: .appendNote(text: "Released: news: " + summary, author: "system", releaseCondition: When.news(topic).stored))
-            try await store.commitUnlocked([op], feed: feed)
+                  case .news(let topic)? = entry.item.nextMove.when, entry.step.canRun, !isOver(entry, at: now),
+                  !item.notes.contains(where: { $0.author == "system" && $0.text.hasSuffix(cited) }) else { return false }
+            let untrusted = { (sources: [String]) in sources.filter { !CapabilityLifecycle.ownerTrusts(store.dataRoot, $0) } }
+            let written = untrusted(peers), steering = untrusted(elevated)
+            var updated = entry.step
+            updated.narrow(peers: written, elevated: steering, access: access)
+            let tainted = !written.isEmpty || !steering.isEmpty || access?.modes.isEmpty == false
+            guard !tainted || canReleaseTainted(entry.step) else { return false }
+            var ops: [DeskOp] = []
+            if updated != entry.step {
+                ops.append(DeskOp(handle: item.handle, body: .addRef(ref: DeskRef(kind: .step(updated)))))
+            }
+            ops.append(DeskOp(handle: item.handle,
+                body: .appendNote(text: "Released: news: " + (tainted ? "" : quote + " ") + "(" + door + ") " + cited, author: "system",
+                                  releaseCondition: When.news(topic).stored)))
+            try await store.commitUnlocked(ops, feed: feed)
             return true
         }
     }
@@ -71,9 +95,11 @@ extension MyQueue {
         public let target: String?
         public let step: DeskStep
         let expectedUpdatedAt: String?
-        public init(target: String?, expectedUpdatedAt: String?, step: DeskStep) {
+        let directed: Date?
+        public init(target: String?, expectedUpdatedAt: String?, directed: Date?, step: DeskStep) {
             self.target = target
             self.expectedUpdatedAt = expectedUpdatedAt
+            self.directed = directed
             self.step = step
         }
     }
@@ -81,6 +107,7 @@ extension MyQueue {
     public struct PromiseLanding: Sendable {
         public let id: String
         public let change: Change
+        public var leftStopped = false
     }
 
     public static func capture(_ filings: [PromiseFiling], store: DeskStore) async throws
@@ -91,25 +118,32 @@ extension MyQueue {
             for filing in filings {
                 guard !Task.isCancelled else { break }
                 do {
-                    let landing: PromiseLanding
+                    var landing: PromiseLanding
                     if let target = filing.target {
                         guard let item = current.first(where: { $0.handle == target }),
                               item.updatedAt == filing.expectedUpdatedAt else { throw Superseded() }
-                        let existing = entry(item)
+                        let existing = entry(item), handingBack = filing.step.aim != nil && item.handsBack(directed: filing.directed)
                         var step = filing.step
                         let addition: String? = item.step.flatMap { previous in
-                            previous.words == filing.step.words || item.notes.contains(where: { $0.text == filing.step.words })
+                            previous.words.trimmedNonEmpty == nil || previous.words == filing.step.words || item.notes.contains(where: { $0.text == filing.step.words })
                                 ? nil : filing.step.words
                         }
                         if let previous = item.step {
                             step = previous
-                            step.when = filing.step.when
-                            step.card = filing.step.card
+                            if previous.words.trimmedNonEmpty == nil { step.words = filing.step.words }
+                            if filing.step.prove {
+                                step.prove = true
+                                step.proofOf = filing.step.proofOf
+                            } else {
+                                step.when = filing.step.when
+                                step.sourceTime = filing.step.sourceTime
+                                step.card = filing.step.card
+                            }
                             step.evidence = filing.step.evidence
                             step.promiseCaptures = filing.step.promiseCaptures
-                            step.peers = filing.step.peers
-                            step.elevated = filing.step.elevated
-                            step.fileAccessCeiling = filing.step.fileAccessCeiling
+                            step.aim = previous.aim?.merging(filing.step.aim) ?? filing.step.aim
+                            step.best = previous.best ?? filing.step.best
+                            step.narrow(peers: filing.step.peers, elevated: filing.step.elevated, access: filing.step.fileAccessCeiling)
                             if existing == nil {
                                 step.preserveOrigin(of: previous)
                                 step.origin = filing.step.origin
@@ -118,12 +152,14 @@ extension MyQueue {
                             }
                         }
                         if let entry = existing {
-                            let updated = try await store.addQueueStep(step, replacing: entry, capturing: true, addition: addition).entry
-                            landing = PromiseLanding(id: updated.name, change: updated.step == entry.step ? .reused : .updated)
+                            let updated = try await store.addQueueStep(step, replacing: entry, capturing: true, addition: addition,
+                                handingBack: handingBack).entry
+                            landing = PromiseLanding(id: updated.name, change: updated.item.updatedAt == item.updatedAt ? .reused : .updated)
                         } else {
-                            try await store.attachCapturedStepUnlocked(step, to: item, addition: addition)
+                            try await store.attachCapturedStepUnlocked(step, to: item, addition: addition, handingBack: handingBack)
                             landing = PromiseLanding(id: "desk." + item.alias, change: .updated)
                         }
+                        landing.leftStopped = filing.step.aim != nil && item.isStopped && !handingBack
                     } else {
                         let queued = try await store.addQueueStep(filing.step, matchingWords: false, capturing: true)
                         landing = PromiseLanding(id: queued.entry.name, change: queued.change)
@@ -137,8 +173,8 @@ extension MyQueue {
         }
     }
 
-    public static func add(_ step: DeskStep, store: DeskStore) async throws -> (entry: Entry, change: Change) {
-        try await store.addQueueStep(step)
+    public static func add(_ step: DeskStep, blockedOn: [String] = [], store: DeskStore) async throws -> (entry: Entry, change: Change) {
+        try await store.addQueueStep(step, blockedOn: blockedOn)
     }
 
     package static func addResume(_ step: DeskStep, run: String, store: DeskStore) async throws {
@@ -157,7 +193,8 @@ extension MyQueue {
     public enum Closure: Sendable, Equatable { case requested, finishedHabit }
 
     @discardableResult
-    public static func finish(_ entry: Entry, dropped: Bool, why: String, store: DeskStore, sources: [String] = []) async throws -> Closure {
+    public static func finish(_ entry: Entry, dropped: Bool, why: String, store: DeskStore,
+                              sources: [String] = []) async throws -> Closure {
         let result = try await finishCommitted(entry, dropped: dropped, why: why, store: store, sources: sources)
         try result.settlement.get()
         return result.closure
@@ -169,7 +206,7 @@ extension MyQueue {
             guard let current = try await Self.entry(entry.item.handle, store: store),
                   current.item.updatedAt == entry.item.updatedAt else { throw Superseded() }
             guard let result = try await store.finishItem(current.item.handle, expectedUpdatedAt: current.item.updatedAt,
-                outcomeSummary: why, canceled: dropped, sources: sources, releasingCheckpointFor: current) else { throw Superseded() }
+                outcomeSummary: why, canceled: dropped, sources: sources) else { throw Superseded() }
             return (result.finishedHabit ? .finishedHabit : .requested, result.op, result.settlement)
         }
     }
@@ -196,10 +233,8 @@ extension MyQueue {
                 do { try await finish(entry, dropped: false, why: "Taken by the card's continued turn.", store: store) }
                 catch is Superseded { continue }
                 catch {
-                    let id = "queue.card-handoff:" + entry.item.handle + ":" + entry.item.updatedAt
-                    await RepairOwed.owe(dataRoot, id: id, kind: .run, operation: id, owner: entry.name,
-                        words: "The card continued, but queue settlement needs repair: " + error.localizedDescription,
-                        lever: "Review the continued turn and settle the saved step without repeating the work.").value
+                    nativeLog("[queue] %@ was taken by its card's turn but could not be closed; it stays open on the queue: %@", entry.item.handle,
+                              error.localizedDescription)
                 }
             }
         }
@@ -207,7 +242,7 @@ extension MyQueue {
 
     static func finish(
         _ requested: [DeskOp], items: [DeskItem], feed: DeskFeed, store: DeskStore,
-        atomicBatch: Bool = false, releasingCheckpointFor checkpointEntry: Entry? = nil
+        atomicBatch: Bool = false
     ) async throws -> (ops: [DeskOp], finishedHabit: Bool, settlement: Result<Void, any Error>) {
         let handles = Set(items.compactMap { entry($0)?.item.handle })
         let debts = handles.isEmpty ? [] : try await MyQueueCarried.owedSettlements(dataRoot: store.dataRoot).filter {
@@ -235,6 +270,7 @@ extension MyQueue {
             return op
         }
         let latest = debts.isEmpty ? feed : try await store.readFeedUnlocked()
+        let checkpointEntry = items.lazy.compactMap { entry($0) }.first { resumeRun(findingKey: $0.item.findingKey) != nil }
         let run = resumeRun(findingKey: checkpointEntry?.item.findingKey)
         let checkpointClose = checkpointEntry.flatMap { entry in ops.first { $0.handle == entry.item.handle } }
         let dropped = if case .closeItem(_, .canceled)? = checkpointClose?.body { true } else { false }
@@ -291,7 +327,7 @@ extension MyQueue {
                 var step = entry.step
                 step.words = waitingWords
                 _ = try await update(entry, step: step, store: store)
-            } else {
+            } else if !entry.item.takesRounds {
                 try await finish(entry, dropped: false, why: "resumed", store: store)
             }
         }

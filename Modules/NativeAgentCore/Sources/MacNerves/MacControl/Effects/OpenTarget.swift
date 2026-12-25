@@ -3,34 +3,54 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `OpenTarget.swift` | Open a resolved URL and retain its workspace receipt |
+// Blueprint: | `OpenTarget.swift` | Open a URL through its explicitly named handler, a web address through Chrome on a Mac that has it, else the default handler, and retain its workspace receipt |
 
 public struct OpenTarget: Sendable {
     public init() {}
 
-    public func requestOpen(_ url: URL, background: Bool, context: MacOperationContext) async throws -> [String: JSONValue] {
-        return try await Self.requestOpenOnMain(url, background: background, context: context)
+    public func requestOpen(_ url: URL, app: String? = nil, background: Bool, context: MacOperationContext) async throws -> [String: JSONValue] {
+        var handler: URL?
+        if let app {
+            let indexed = await MacApplications.installedApplicationURL(named: app, context: context)
+            guard let installed = try indexed.get() else {
+                throw ToolFailureError("I couldn't find \(app). Use its exact name, bundle ID or .app path.", effects: .none)
+            }
+            handler = installed
+        } else if ["http", "https"].contains(url.scheme?.lowercased() ?? "") { handler = BrowserConnectionMirror.chrome }
+        return try await Self.requestOpenOnMain(url, handler: handler, background: background, context: context)
     }
 
     @MainActor
-    private static func requestOpenOnMain(_ url: URL, background: Bool, context: MacOperationContext) async throws -> [String: JSONValue] {
+    private static func requestOpenOnMain(_ url: URL, handler: URL?, background: Bool, context: MacOperationContext) async throws -> [String: JSONValue] {
+        if let handler {
+            guard let bundle = Bundle(url: handler)?.bundleIdentifier,
+                  NSWorkspace.shared.urlsForApplications(toOpen: url).contains(where: {
+                      $0.resolvingSymlinksInPath().standardizedFileURL == handler.resolvingSymlinksInPath().standardizedFileURL
+                  }) else {
+                throw ToolFailureError("macOS doesn't list \(handler.lastPathComponent) for this destination.", effects: .none)
+            }
+            if let refusal = MacAppActGate.refusal(bundleID: bundle, context: context) { throw refusal }
+        }
         try Task.checkCancellation()
         guard (background ? context.driver?.allowsBackgroundEmission(context: context) : context.driver?.allowsForeground(context: context)) == true else {
             throw MacControlError.appControlFailed(MacAttentionSessionStore.driverRefusal(context: context))
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = !background
-        let app = try await workspaceOpen(url, configuration: configuration, application: false, budget: context.waitBudget)
-        context.driver?.noteDelivered(to: app.processIdentifier)
+        let app = try await workspaceOpen(url, configuration: configuration, application: false, handler: handler, budget: context.waitBudget)
+        context.driver?.noteDelivered(to: app.pid)
+        if let handler, app.bundleURL?.resolvingSymlinksInPath().standardizedFileURL != handler.resolvingSymlinksInPath().standardizedFileURL {
+            throw ToolFailureError("I couldn't verify that \(handler.lastPathComponent) received the request.", effects: .unknown)
+        }
         return [
             "matched_name": app.localizedName.map(JSONValue.string) ?? .null,
             "bundle_identifier": app.bundleIdentifier.map(JSONValue.string) ?? .null,
-            "process_identifier": .int(Int64(app.processIdentifier)),
+            "process_identifier": .int(Int64(app.pid)),
         ]
     }
 
     @MainActor
-    static func workspaceOpen(_ url: URL, configuration: NSWorkspace.OpenConfiguration, application: Bool,
+    static func workspaceOpen(_ url: URL, configuration: NSWorkspace.OpenConfiguration, application: Bool, handler: URL? = nil,
                               budget: OperationWaitBudget) async throws -> NSRunningApplication {
         let budget = budget.capped(seconds: Double(MacControl.operationTimeoutSeconds(action: "go", body: [:])))
         let target = url.isFileURL ? url.lastPathComponent : url.host ?? url.scheme ?? "the URL"
@@ -42,6 +62,9 @@ public struct OpenTarget: Sendable {
         let done: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in completion.resume((app, error)) }
         if application {
             NSWorkspace.shared.openApplication(at: url, configuration: configuration, completionHandler: done)
+        } else if let handler {
+            configuration.allowsRunningApplicationSubstitution = false
+            NSWorkspace.shared.open([url], withApplicationAt: handler, configuration: configuration, completionHandler: done)
         } else {
             NSWorkspace.shared.open(url, configuration: configuration, completionHandler: done)
         }

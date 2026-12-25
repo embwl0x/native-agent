@@ -7,7 +7,7 @@ import PersistenceCore
 import ScreenCaptureKit
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `MacScreenWatch+Hands.swift` | `MacScreenWatch.hand`: Watch-owned input, per-event authority, exact-window and secret drag checks |
+// Blueprint: | `MacScreenWatch+Hands.swift` | `MacScreenWatch.hand`: Watch-owned input through the watched window's seat, held from its first hand until the watch ends; per-event authority, exact-window and secret drag checks |
 
 extension MacScreenWatch {
     public func hand(_ verb: String, _ args: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
@@ -43,12 +43,10 @@ extension MacScreenWatch {
                 throw SenseFailure(code: "window_uninspected",
                     message: "I can't tell where \(app)'s password fields are right now, so I won't drag; nothing was sent.")
             }
-            var seen = sighting
-            seen.obstructions = []
             landed = at.json
-            reply = await bound(context: context) { context in await four.performPointer(
+            reply = try await bound(context: context) { context in await four.performPointer(
                 verb == "right_click" ? "click" : verb, at: at, to: to, saying: "\(app) at \(Int(at.x)),\(Int(at.y))",
-                destination: to.map { "\(Int($0.x)),\(Int($0.y))" }, before: seen, seconds: nil, holding: nil,
+                destination: to.map { "\(Int($0.x)),\(Int($0.y))" }, before: sighting, seconds: nil, holding: nil,
                 button: verb == "right_click" ? "right" : nil, attention: nil,
                 secrets: (secrets ?? []).map { MacAXFrame(x: $0.x + window.x, y: $0.y + window.y, w: $0.w, h: $0.h) }, confirm: false, turn: turn,
                     context: context) }
@@ -59,13 +57,13 @@ extension MacScreenWatch {
             let gesture = verb == "key" ? verb : verb == "hold" ? "hold_key" : "key_" + verb
             var body: [String: JSONValue] = ["keys": .string(keys), "gesture": .string(gesture)]
             if verb == "hold" { body["seconds"] = args["seconds"] ?? .double(0.6) }
-            reply = await bound(context: context) { context in await four.performHand(body: body, description: "Pressed \(keys) in \(self.app).",
+            reply = try await bound(context: context) { [body] context in await four.performHand(body: body, description: "Pressed \(keys) in \(self.app).",
                 before: nil, confirm: false, turn: turn, context: context) }
         default:
             throw SenseFailure(code: "unsupported", message: "hand has click, double_click, right_click, move, drag, key, hold, down and up.")
         }
         guard reply.ok else {
-            if !binding.allowsEmission(context: context) { end("taken_over") }
+            if !keepsHands(binding) { end("taken_over") }
             if let over { throw over }
             throw SenseFailure(code: reply.detail["error"]?.stringValue ?? "refused", message: reply.text, remedy: reply.detail["remedy"])
         }
@@ -73,14 +71,32 @@ extension MacScreenWatch {
         return .object(["screen": landed])
     }
 
-    private func bound(context: MacOperationContext, _ work: (MacOperationContext) async -> MacFourVerbsReply) async -> MacFourVerbsReply {
-        await context.holding(\.driver, binding) { context in
-            await context.holding(\.holdsAcrossCalls, true) { context in
-                await context.holding(\.requiredFrontPid, pid) { context in
-                    await context.holding(\.requiredFrontWindow, windowNumber) { context in await work(context) }
-                }
-            }
+    private func bound(context: MacOperationContext, _ work: @Sendable (MacOperationContext) async -> MacFourVerbsReply) async throws -> MacFourVerbsReply {
+        let reply = try await MacActSerial.shared.holding(context: context) { context async throws -> MacFourVerbsReply in
+            await MacActSerial.shared.ownInputs(self.binding)
+            let seat = try await self.seated(context: context)
+            return await work(context.with(\.driver, self.binding).with(\.holdsAcrossCalls, true).with(\.seat, seat))
         }
+        guard let reply else { throw over ?? CancellationError() }
+        return reply
+    }
+
+    private func seated(context: MacOperationContext) async throws -> MacSeat {
+        if let seat = state.withLock({ $0.seat }) {
+            try seat.renew()
+            return seat
+        }
+        if let over { throw over }
+        let seat = try MacSeat.take(pid: pid, window: sighting.window?.nativeWindow, named: true, looking: false, pinned: true, turn: turn, context: context)
+        let kept = state.withLock { state in
+            if state.ended == nil { state.seat = seat }
+            return state.ended == nil
+        }
+        guard kept else {
+            await settle { await seat.leave(context: context.settling()) }
+            throw over ?? CancellationError()
+        }
+        return seat
     }
 
 }

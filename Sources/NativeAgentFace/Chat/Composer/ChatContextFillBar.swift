@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import NativeAgentShared
-// Blueprint: | `ChatContextFillBar.swift` | `ContextFillPresentation` window and percent words over the Shared usage; missing measurements remain unavailable |
+// Blueprint: | `ChatContextFillBar.swift` | `ContextFillPresentation` window and percent words over the Shared usage, the ring's own words (`ComposerContextRing.words`) said in one place; missing measurements remain unavailable |
 
 extension ContextFillPresentation {
     static func window(_ budget: Int) -> String? {
@@ -15,15 +15,24 @@ extension ContextFillPresentation {
     }
 }
 
+extension AppModel {
+    func contextStatus(_ session: String) -> SessionContextStatus? {
+        face.slot(.settings).select("providers.context.\(session)", as: SettingsFace.self) {
+            $0?.providers.sessions[session]?.context
+        }
+    }
+}
+
 struct ComposerContextRing: View {
     let sessionId: String
     @Environment(AppModel.self) private var appModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    private var status: SessionContextStatus? {
-        let sessionId = sessionId
-        return appModel.face.slot(.settings).select("providers.context.\(sessionId)", as: SettingsFace.self) {
-            $0?.providers.sessions[sessionId]?.context
-        }
+    @Environment(\.hudSurfaced) private var hudSurfaced
+    private var status: SessionContextStatus? { appModel.contextStatus(sessionId) }
+
+    static func words(_ status: SessionContextStatus?) -> String? {
+        guard let status, status.budget > 0 else { return nil }
+        return (status.context_loaded == true ? "" : "~") + ContextFillPresentation.roundedPercent(ContextFillPresentation.usage(status).percent)
     }
 
     private var usage: ContextFillPresentation.Usage {
@@ -46,14 +55,17 @@ struct ComposerContextRing: View {
         }
         let used = NumberFormatter.localizedString(from: NSNumber(value: status.used_tokens), number: .decimal)
         guard let window = ContextFillPresentation.window(status.budget) else { return "Context: \(used) tokens; window unknown" }
-        let source = "last observed provider input"
+        let source = "last observed input on \(status.model)"
         return "Context: \(used) of \(window) tokens (\(ContextFillPresentation.roundedPercent(usage.percent))); \(source)."
     }
 
     var body: some View {
+        let said = helpText
         HStack(spacing: NativeAgentSpacing.xs) {
-            Text("Context")
-                .font(ShellType.labelMedium)
+            if !hudSurfaced {
+                Text("Context")
+                    .font(ShellType.labelMedium)
+            }
             if status == nil {
                 Circle()
                     .stroke(ShellInk.quiet, style: StrokeStyle(lineWidth: 1.5, dash: [2, 2]))
@@ -72,16 +84,16 @@ struct ComposerContextRing: View {
                 }
                 .frame(width: 11, height: 11)
             }
-            if let status, status.budget > 0 {
-                Text((status.context_loaded == true ? "" : "~") + ContextFillPresentation.roundedPercent(usage.percent))
+            if let words = Self.words(status) {
+                Text(words)
                     .font(ShellType.label)
                     .foregroundStyle(ShellInk.quiet)
                     .monospacedDigit()
             }
         }
         .fixedSize()
-        .help(helpText)
+        .help(said)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(helpText)
+        .accessibilityLabel(said)
     }
 }

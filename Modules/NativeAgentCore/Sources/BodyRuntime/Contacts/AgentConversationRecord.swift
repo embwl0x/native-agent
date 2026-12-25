@@ -6,6 +6,10 @@ import MacNerves
 
 
 public struct AgentConversationRecord: Codable, Sendable, Equatable {
+    func containsExchange(_ id: String) -> Bool {
+        exchanges?.contains { $0.id == id } == true || queued?.contains { $0.id == id } == true
+    }
+
     func replacement(of item: String) -> String? {
         queued?.first(where: { $0.replaces == item })?.id
             ?? exchanges?.last(where: { $0.replaces == item })?.id
@@ -65,6 +69,12 @@ public struct AgentConversationRecord: Codable, Sendable, Equatable {
         ["waiting_approval", "waiting_for_approval", "waiting for approval", "approval_filed", "approval_required"].contains(status)
     }
 
+    func card(awaiting send: String) -> String? {
+        if let kept = exchanges?.last(where: { $0.id == send }), let card = kept.approvalId, Self.approvalWaits(kept.status) { return card }
+        guard operationID == send, let fields = receipt?.objectValue, Self.approvalWaits(fields["status"]?.stringValue ?? "") else { return nil }
+        return fields["approvalId"]?.nonblankString
+    }
+
     private static func failedSend(_ fields: [String: JSONValue]) -> Bool {
         let status = fields["status"]?.stringValue ?? ""
         if fields["run_status"] == .string("observation_unavailable")
@@ -108,16 +118,18 @@ public struct AgentConversationRecord: Codable, Sendable, Equatable {
     public var replyRoute: [String: String]?
     public var selected: Bool = false
     public var exchanges: [AgentConversationExchange]?
-    public var releasing: [AgentConversationExchange]?
+    public var live: AgentConversationLive?
     public var personInitiated: Bool?
     public var expectsReply: Bool?
     public var queued: [AgentConversationQueued]?
     public var settledObligations: [String: [String: Experience.Obligation]]?
+    var heldDeliveredAt: [String: Date]?
     public var stop: AgentConversationStop?
     public var queueReservation: String?
     public var shownInline: String?
     public var notice: AgentConversationNotice?
     public var takenName: Bool?
+    var pendingNotice: AgentConversationNotice? { notice?.undelivered == nil ? notice : nil }
 
     package init(id: String,
                  scopeSessionID: String,

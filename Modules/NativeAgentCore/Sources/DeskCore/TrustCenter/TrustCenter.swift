@@ -2,7 +2,7 @@ import NativeAgentShared
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `TrustCenter.swift` | `getTrust`, `applyPolicyPatchChecked`; Locked exact-generation writes preserve damaged authority. |
+// Blueprint: | `TrustCenter.swift` | `getTrust`, `applyPolicyPatchChecked`, `policy(after:on:)` (the policy a patch would leave, by the same merge the write uses); Locked exact-generation writes preserve damaged authority. |
 
 
 
@@ -46,14 +46,8 @@ public actor TrustCenter {
     }
 
     package func applyPresetPatchChecked(
-        _ patch: [String: JSONValue], preservingRemoteFromIOS: Bool,
-        guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
+        _ patch: [String: JSONValue], guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
     ) async throws -> TrustPolicy {
-        var patch = patch
-        if preservingRemoteFromIOS, case .object(var macControl)? = patch["macControlPolicy"] {
-            macControl.removeValue(forKey: "remote_from_ios_allowed")
-            patch["macControlPolicy"] = .object(macControl)
-        }
         let defaults = defaultTrustPolicy()
         let saved = try await applyPolicyPatchChecked(patch) { current in
             _ = try TrustPolicy(policyObject: self.normalizedTrustPolicy(saved: current, defaults: defaults, freshInstall: current.isEmpty))
@@ -70,22 +64,32 @@ public actor TrustCenter {
         let defaults = defaultTrustPolicy()
         let merged = try await DurableFiles.withFileLock(path) {
             let current = try Self.loadRawPolicyChecked(at: path, defaults: defaults)
-            let bootstrapWrite = current.isEmpty
             try guardedByLockedPolicy?(current)
-            try Self.validateKnownAuthorityPolicyTypes(patch, against: defaults)
-            var patch = patch
-            if bootstrapWrite {
-                for (k, v) in Self.freshInstallTrustPolicyAdditions where patch[k] == nil {
-                    patch[k] = v
-                }
-            }
-            let merged = Self.deepMerge(current, patch)
-            try Self.validateKnownAuthorityPolicyTypes(merged, against: defaults)
+            let merged = try Self.merging(patch, into: current, defaults: defaults)
             if merged == current { return current }
             try await DurableFiles.writeJSON(.object(merged), to: path)
             return merged
         }
         return normalizedTrustPolicy(saved: merged, defaults: defaults)
+    }
+
+    package nonisolated func policy(after patch: [String: JSONValue], on saved: [String: JSONValue]) throws -> TrustPolicy {
+        let defaults = defaultTrustPolicy()
+        return try TrustPolicy(policyObject: normalizedTrustPolicy(
+            saved: Self.merging(patch, into: saved, defaults: defaults), defaults: defaults))
+    }
+
+    private nonisolated static func merging(
+        _ patch: [String: JSONValue], into current: [String: JSONValue], defaults: [String: JSONValue]
+    ) throws -> [String: JSONValue] {
+        try validateKnownAuthorityPolicyTypes(patch, against: defaults)
+        var patch = patch
+        if current.isEmpty {
+            for (k, v) in freshInstallTrustPolicyAdditions where patch[k] == nil { patch[k] = v }
+        }
+        let merged = deepMerge(current, patch)
+        try validateKnownAuthorityPolicyTypes(merged, against: defaults)
+        return merged
     }
 
     private nonisolated static func deepMerge(

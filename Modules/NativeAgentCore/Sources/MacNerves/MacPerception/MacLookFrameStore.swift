@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MacLookFrameStore.swift` | Publish, resolve and expire Mac look frames by source |
+// Blueprint: | `MacLookFrameStore.swift` | Publish and resolve Mac look frames by source; a handle lasts as long as its frame is the latest, one that is only a place among several alike expires |
 
 @MainActor
 public final class MacLookFrameStore {
@@ -19,7 +19,7 @@ public final class MacLookFrameStore {
             case .staleFrame:
                 return "That frame is stale. Use the latest frame_id and handles returned by the previous action, or mac.look if none were returned."
             case .frameExpired:
-                return "That frame is older than \(Int(MacLookFrameStore.ttlSeconds))s. Use mac.look."
+                return "That handle is only a place among several alike, and its frame is older than \(Int(MacLookFrameStore.ttlSeconds))s. Use mac.look."
             case .unknownHandle:
                 return "That handle is absent from the latest frame. Use a handle from its controls or inspect with mac.look."
             }
@@ -79,10 +79,10 @@ public final class MacLookFrameStore {
     ) -> Result<MacLookFrameEntry, ResolveFailure> {
         guard !latestBySource.isEmpty || context.batchFrames?.isEmpty == false else { return .failure(.noFrame) }
         guard let latest = frame(frameId: frameId, context: context) else { return .failure(.staleFrame) }
-        guard now.timeIntervalSince(latest.capturedAt) <= Self.ttlSeconds else {
+        guard let entry = latest.entries[handle] else { return .failure(.unknownHandle) }
+        guard !entry.ambiguous || now.timeIntervalSince(latest.capturedAt) <= Self.ttlSeconds else {
             return .failure(.frameExpired)
         }
-        guard let entry = latest.entries[handle] else { return .failure(.unknownHandle) }
         return .success(entry)
     }
     public func invalidate() {

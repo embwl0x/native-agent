@@ -5,87 +5,31 @@ import NativeAgentShared
 import DeskCore
 import CryptoKit
 import GRDB
-// Blueprint: | `ContextPreparation+Feedback.swift` | ordered feedback replay and delivery-backed local rest |
+// Blueprint: | `ContextPreparation+Feedback.swift` | saves each word of feedback, a judged turn's uses at that turn's time and only on words unchanged since, hands it to the state it teaches, and reads that state for the generation in use |
 
 extension ContextPreparation {
-    func feedbackSnapshot(
-        for generation: ContextStoredGeneration
-    ) throws -> ContextFeedbackSnapshot {
+    func feedbackReading(for generation: ContextStoredGeneration) throws -> ContextFeedbackState.Reading {
         if let feedbackRestoreFailure { throw ContextFlowStoreError.malformedStoredValue(feedbackRestoreFailure) }
-        let bucket = try Self.feedbackTimeBucket()
-        if let cachedFeedback, cachedFeedback.generationID == generation.generation.id,
-           cachedFeedback.timeBucket == bucket {
-            return cachedFeedback.snapshot
-        }
-        var seenSeedIDs: Set<ContextAtomID> = []
-        let seeds = generation.atoms.compactMap { atom -> ContextFeedbackSeed? in
-            guard seenSeedIDs.insert(atom.draft.id).inserted else { return nil }
-            return ContextFeedbackSeed(
-                atomID: atom.draft.id,
-                baseUtility: atom.draft.recentUsefulness,
-                baseActivation: atom.draft.activation,
-                baseDecay: atom.draft.decayState
-            )
-        }
-        let validIDs = Set(seeds.map(\.atomID))
-        let applicable = feedbackEvents.compactMap { stored -> ContextFeedbackEvent? in
-            let event = stored.event
-            let retained = event.atomIDs.filter(validIDs.contains)
-            guard !retained.isEmpty else { return nil }
-            return ContextFeedbackEvent(
-                id: event.id,
-                atomIDs: retained,
-                signal: event.signal,
-                timeBucket: event.timeBucket,
-                evidenceIDs: event.evidenceIDs,
-                sessionID: event.sessionID,
-                historyMessageFingerprint: event.historyMessageFingerprint
-            )
-        }
-        do {
-            let snapshot = try feedbackReducer.rebuild(seeds: seeds, events: applicable, through: bucket)
-            cachedFeedback = (generation.generation.id, bucket, snapshot)
-            return snapshot
-        } catch {
+        do { return try feedback.reading(for: generation, through: Self.feedbackTimeBucket()) }
+        catch {
             lastError = "Context feedback could not be reduced; repair its saved events before preparing another turn: \(error)"
             diagnostics("[context-flow] \(lastError ?? "")")
             throw error
         }
     }
 
-    func servedTurnsAgo(sessionID: String?, recentDeliveryKeys: [[String]]) -> [ContextAtomID: Int] {
-        guard let sessionID else { return [:] }
-        var distances: [String: Int] = [:]
-        for (distance, keys) in recentDeliveryKeys.reversed().enumerated() {
-            for key in keys {
-                distances[key] = distances[key] ?? distance
-            }
-        }
-        guard !distances.isEmpty else { return [:] }
-        var result: [ContextAtomID: Int] = [:]
-        for stored in feedbackEvents.reversed() {
-            let event = stored.event
-            guard event.signal == .selection, event.sessionID == sessionID else { continue }
-            guard let fingerprint = event.historyMessageFingerprint, let distance = distances[fingerprint] else { continue }
-            for id in event.atomIDs { result[id] = min(result[id] ?? distance, distance) }
-        }
-        return result
-    }
-
     func recordFeedback(
         signal: ContextFeedbackSignal,
         atomIDs: [ContextAtomID],
         evidenceIDs: [String],
-        generationID: Int64,
-        sessionID: String?,
-        historyMessageFingerprint: String
+        generationID: Int64
     ) async {
         let ids = Array(Set(atomIDs)).sorted()
         guard !ids.isEmpty else { return }
         do {
-            let bucket = try Self.feedbackTimeBucket()
-            let saved = try await store.recordFeedbackEvent { ordinal in
-                ContextFeedbackEvent(
+            let at = Date(), bucket = try Self.feedbackTimeBucket(at)
+            try await keepFeedback { ordinal in
+                [ContextFeedbackEvent(
                     id: ContextStableID.digest(parts: [
                         "context-feedback-v2",
                         String(generationID),
@@ -94,26 +38,51 @@ extension ContextPreparation {
                     ] + ids.map(\.rawValue) + evidenceIDs.sorted()),
                     atomIDs: ids,
                     signal: signal,
+                    at: at,
                     timeBucket: bucket,
-                    evidenceIDs: evidenceIDs,
-                    sessionID: sessionID,
-                    historyMessageFingerprint: historyMessageFingerprint
-                )
-            }
-            guard saved.ordinal > feedbackRestoredThrough else { return }
-            feedbackReadOrder.write {
-                let index = feedbackEvents.lastIndex { $0.ordinal < saved.ordinal }.map { $0 + 1 } ?? 0
-                feedbackEvents.insert(saved, at: index)
-                if feedbackEvents.count > 4_096 {
-                    feedbackEvents.removeFirst(feedbackEvents.count - 4_096)
-                }
-                cachedFeedback = nil
+                    evidenceIDs: evidenceIDs
+                )]
             }
         } catch {
             lastError = "context feedback persistence failed: \(error)"
             diagnostics("[context-flow] \(lastError ?? "context feedback persistence failed")")
-            return
         }
+    }
+
+    private func keepFeedback(_ events: @Sendable (Int64) -> [ContextFeedbackEvent]) async throws {
+        let saved = try await store.recordFeedbackEvents(events).filter { $0.ordinal > feedbackRestoredThrough }
+        guard !saved.isEmpty else { return }
+        feedbackReadOrder.write {
+            for event in saved { feedback.admit(event) }
+            arena.healthEvents.signal()
+        }
+    }
+
+    package func stillShown(_ memories: [RecalledMemory], on surface: ContextSurface) async throws
+        -> (words: [ContextAtomID: String], unread: [ContextDegradedSourceNotice]) {
+        guard let generation = activeStoredGeneration else { throw ContextFlowStoreError.generationNotFound(0) }
+        let atoms = memories.compactMap { memory in
+            generation.atoms(id: memory.id).first { $0.validToGeneration == nil && RecalledMemory.revision(of: $0.draft) == memory.revision }
+        }
+        let check = await Self.verifier(compiledProjectionProviders, generation: generation, surface: surface)(atoms)
+        return (Dictionary(atoms.filter { !check.atomIDs.contains($0.draft.id) }.map { ($0.draft.id, $0.draft.body) },
+                           uniquingKeysWith: { first, _ in first }), check.unverified)
+    }
+
+    package func recordRecallUse(_ use: RecalledUse, on surface: ContextSurface, sessionID: String, evidenceID: String) async throws -> RecalledUse? {
+        guard mode != .off, !Self.isTestSession(sessionID) else { return nil }
+        let standing = try await stillShown(use.leaned + use.unused, on: surface)
+        if let unread = standing.unread.first { throw ContextFlowStoreError.malformedStoredValue(unread.reason) }
+        if feedbackRestoreFailure != nil { await restoreFeedbackEvents() }
+        if let feedbackRestoreFailure { throw ContextFlowStoreError.malformedStoredValue(feedbackRestoreFailure) }
+        let stood = use.leaned.filter { standing.words[$0.id] != nil }, passed = use.unused.filter { standing.words[$0.id] != nil }
+        if !stood.isEmpty {
+            let mark = ContextFeedbackEvent(
+                id: ContextStableID.digest(parts: ["context-recall-use", evidenceID, Self.feedbackSignalName(.expansion)]),
+                atomIDs: stood.map(\.id), signal: .expansion, at: use.at, timeBucket: try Self.feedbackTimeBucket(use.at), evidenceIDs: [evidenceID])
+            try await keepFeedback { _ in [mark] }
+        }
+        return RecalledUse(at: use.at, leaned: stood, unused: passed)
     }
 
     func restoreFeedbackEvents() async {
@@ -125,10 +94,10 @@ extension ContextPreparation {
             guard isCurrent(lifecycleID) else { return false }
             switch result {
             case .success(let restored):
-                guard restored.ordinal >= (feedbackEvents.last?.ordinal ?? feedbackRestoredThrough) else { return false }
-                feedbackEvents = restored.events
+                guard restored.ordinal >= (feedback.events.last?.ordinal ?? feedbackRestoredThrough) else { return false }
+                feedback = ContextFeedbackState(restored.events)
+                arena.healthEvents.signal()
                 feedbackRestoredThrough = restored.ordinal
-                cachedFeedback = nil
                 feedbackRestoreFailure = nil
             case .failure(let error):
                 lastError = "context feedback restore failed: \(error)"
@@ -153,7 +122,6 @@ extension ContextPreparation {
 
     private static func feedbackSignalName(_ signal: ContextFeedbackSignal) -> String {
         switch signal {
-        case .selection: "selection"
         case .expansion: "expansion"
         case .correction(.contradicts): "correction.contradicts"
         }

@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import NativeAgentShared
 
-// Blueprint: | `TranscriptTextView.swift` | The one NSTextView (TextKit 2) and its scroll view: menu, pasteboard, keys, hover, folds and the soft edges |
+// Blueprint: | `TranscriptTextView.swift` | The one NSTextView (TextKit 2) and its scroll view: menu, pasteboard, keys (what types goes to the composer of its window, first key included, and the composer finds it back: `standing`), selecting as taking when a person's own press or key does it, settled at that press (`userSelects`), hover, folds, VoiceOver's rotors and the speaker's name at a message's first words (`TranscriptSpeakers`), the soft edges, and a column centred in the whole room, the scroll bar's lane included, so it stands over the composer and never shifts as the bar comes or goes |
 
 final class TranscriptTextView: NSTextView {
     static let markdownType = NSPasteboard.PasteboardType("net.daringfireball.markdown")
@@ -11,20 +11,24 @@ final class TranscriptTextView: NSTextView {
     private var writesMarkdownAsString = false
     private var hoverArea: NSTrackingArea?
     private var resolvedLine: NSRect?
+    private let hostedScroll = TranscriptHostedScroll()
+    private let hostedPress = TranscriptHostedPress()
 
     override func setFrameSize(_ newSize: NSSize) {
         let size = NSSize(width: newSize.width, height: controller?.viewHeight(asked: newSize.height) ?? newSize.height)
         guard size != frame.size else { return }
         super.setFrameSize(size)
         for view in subviews where controller?.attachments.hosts(view) != true && controller?.isTurnLine(view) != true
-            && view.frame.size != size {
+            && controller?.quoteButtons.contains(view) != true && view.frame.size != size {
             view.setFrameSize(size)
             view.needsDisplay = true
         }
         guard size.width > 0 else { return }
-        let column = min(TranscriptMetrics.column, size.width)
+        let room = max(size.width, enclosingScrollView?.frame.width ?? 0)
+        let column = min(TranscriptMetrics.column, room)
         let scale = window?.backingScaleFactor ?? 2
-        let inset = NSSize(width: max(0, (((size.width - column) / 2) * scale).rounded(.down) / scale), height: TranscriptMetrics.documentInset)
+        let left = enclosingScrollView?.contentView.frame.minX ?? 0
+        let inset = NSSize(width: max(0, (((room - column) / 2 - left) * scale).rounded(.down) / scale), height: TranscriptMetrics.documentInset)
         if textContainerInset != inset {
             textContainerInset = inset
             needsLayout = true
@@ -35,6 +39,24 @@ final class TranscriptTextView: NSTextView {
         if let controller { controller.changeContainerWidth(column, resize) } else { resize() }
     }
 
+
+    private static let mounted = NSHashTable<TranscriptTextView>.weakObjects()
+
+    static func standing(in window: NSWindow?, for session: String) -> TranscriptDocumentController? {
+        guard let window else { return nil }
+        return mounted.allObjects.first { $0.window === window && $0.controller?.sessionID == session && $0.controller?.isActive == true }?.controller
+    }
+
+    static func shows(_ session: String) -> Bool {
+        mounted.allObjects.contains { $0.controller?.sessionID == session && $0.controller?.isActive == true && $0.controller?.isDrawn == true }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { Self.mounted.add(self) }
+        hostedScroll.follow(self)
+        hostedPress.follow(self)
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -67,7 +89,10 @@ final class TranscriptTextView: NSTextView {
 
 
     private var shownHostedViews: [NSView] {
-        subviews.filter { !$0.isHidden && (controller?.attachments.hosts($0) == true || controller?.hostsTurnLine($0) == true) }
+        guard let controller else { return [] }
+        let views = controller.attachments.shownViews + controller.quoteButtons
+        guard let line = controller.turnLineHost, controller.hostsTurnLine(line) else { return views }
+        return views + [line]
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -77,7 +102,26 @@ final class TranscriptTextView: NSTextView {
     }
 
     override func accessibilityChildren() -> [Any]? {
-        (super.accessibilityChildren() ?? []) + shownHostedViews
+        (super.accessibilityChildren() ?? []) + shownHostedViews.sorted { $0.frame.minY < $1.frame.minY }
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        var actions = super.accessibilityCustomActions() ?? []
+        if let controller {
+            actions += controller.replyReadingActions()
+            actions += controller.codeCopyActions()
+            actions += controller.openWordsActions()
+        }
+        return actions
+    }
+
+    override func accessibilityCustomRotors() -> [NSAccessibilityCustomRotor] {
+        super.accessibilityCustomRotors() + (controller?.speakers.rotors ?? [])
+    }
+
+    override func accessibilityAttributedString(for range: NSRange) -> NSAttributedString? {
+        let words = super.accessibilityAttributedString(for: range)
+        return words.flatMap { controller?.naming($0, in: range) } ?? words
     }
 
     override func accessibilityHitTest(_ point: NSPoint) -> Any? {
@@ -133,7 +177,7 @@ final class TranscriptTextView: NSTextView {
         guard let root = window?.contentView?.superview ?? window?.contentView else { return false }
         let point = root.superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
         guard let hit = root.hitTest(point), hit.isDescendant(of: self) else { return false }
-        return controller?.attachments.hosts(hit) != true
+        return controller?.attachments.hosts(hit) != true && controller?.quoteButtons.contains(hit) != true
     }
 
     private func lineUnder(_ point: NSPoint) -> (line: NSTextLineFragment, inLine: CGPoint, rect: NSRect)? {
@@ -158,18 +202,24 @@ final class TranscriptTextView: NSTextView {
         return hit.rect
     }
 
-    private func linkIsUnder(_ point: NSPoint) -> Bool {
-        guard let hit = lineUnder(point) else { return false }
+    private func linkIsUnder(_ point: NSPoint) -> Bool { link(at: point) != nil }
+
+    func link(at point: NSPoint) -> (value: Any, words: String, line: NSRect)? {
+        guard let hit = lineUnder(point) else { return nil }
         let line = hit.line, inLine = hit.inLine
         var index = line.characterIndex(for: inLine)
         if index > line.characterRange.location, line.locationForCharacter(at: index).x > inLine.x { index -= 1 }
-        guard index >= 0, index < line.attributedString.length else { return false }
-        return line.attributedString.attribute(.link, at: index, effectiveRange: nil) != nil
+        guard index >= 0, index < line.attributedString.length else { return nil }
+        var run = NSRange()
+        guard let value = line.attributedString.attribute(.link, at: index, effectiveRange: &run) else { return nil }
+        return (value, (line.attributedString.string as NSString).substring(with: run), hit.rect)
     }
 
     override func mouseDown(with event: NSEvent) {
-        if event.clickCount == 1, let controller, controller.toggleFold(atViewPoint: convert(event.locationInWindow, from: nil)) { return }
-        super.mouseDown(with: event)
+        let point = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 1, let controller, controller.toggleFold(atViewPoint: point) { return }
+        guard let controller else { return super.mouseDown(with: event) }
+        controller.userSelects(press: true, link: linkIsUnder(point), byPerson: NativePersonInput.isPress(event)) { super.mouseDown(with: event) }
     }
 
     override func autoscroll(with event: NSEvent) -> Bool {
@@ -183,52 +233,72 @@ final class TranscriptTextView: NSTextView {
     }
 
 
-    override func performTextFinderAction(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem, let action = NSTextFinder.Action(rawValue: item.tag), let controller else {
-            super.performTextFinderAction(sender)
-            return
-        }
-        controller.find(action)
-    }
-
-    func findInCompleteDocument(_ action: NSTextFinder.Action) {
-        let item = NSMenuItem()
-        item.tag = action.rawValue
-        super.performTextFinderAction(item)
-    }
-
     override func selectAll(_ sender: Any?) {
         guard let controller else { super.selectAll(sender); return }
-        controller.withCompleteDocument { [weak self] in self?.selectCompleteDocument() }
+        let byPerson = NativePersonInput.isPressing
+        controller.withCompleteDocument { [weak self] in self?.selectCompleteDocument(byPerson: byPerson) }
     }
 
-    private func selectCompleteDocument() { super.selectAll(nil) }
+    private func selectCompleteDocument(byPerson: Bool) {
+        guard controller.map({ $0.reaches($0.holdAll(), or: "The whole conversation couldn’t be selected") }) != false else { return }
+        guard let controller else { return super.selectAll(nil) }
+        controller.userSelects(byPerson: byPerson) { super.selectAll(nil) }
+    }
 
     override func scrollToBeginningOfDocument(_ sender: Any?) {
         guard let controller else { super.scrollToBeginningOfDocument(sender); return }
-        controller.withCompleteDocument { [weak self] in self?.scrollToCompleteBeginning() }
+        controller.withStart { [weak self] in self?.scrollToCompleteBeginning() }
     }
 
     private func scrollToCompleteBeginning() {
         guard let controller else { super.scrollToBeginningOfDocument(nil); return }
+        guard controller.reaches(controller.holdStart(), or: "The first message couldn’t be shown") else { return }
         controller.readerMove { super.scrollToBeginningOfDocument(nil) }
+    }
+
+    override func scrollToEndOfDocument(_ sender: Any?) {
+        guard let controller else { super.scrollToEndOfDocument(sender); return }
+        guard controller.reaches(controller.holdLatest(), or: "The newest message couldn’t be shown") else { return }
+        controller.readerMove { super.scrollToEndOfDocument(sender) }
+    }
+
+    override func moveToEndOfDocument(_ sender: Any?) {
+        guard controller.map({ $0.reaches($0.holdLatest(), or: "The newest message couldn’t be shown") }) != false else { return }
+        super.moveToEndOfDocument(sender)
+    }
+
+    override func moveToEndOfDocumentAndModifySelection(_ sender: Any?) {
+        guard let controller else { super.moveToEndOfDocumentAndModifySelection(sender); return }
+        let byPerson = NativePersonInput.isPressing
+        controller.withCompleteDocument { [weak self] in self?.selectToCompleteEnd(byPerson: byPerson) }
+    }
+
+    private func selectToCompleteEnd(byPerson: Bool) {
+        guard let controller, controller.reaches(controller.holdAll(), or: "The selection couldn’t reach the newest message") else { return }
+        controller.userSelects(byPerson: byPerson) { controller.readerMove { super.moveToEndOfDocumentAndModifySelection(nil) } }
     }
 
     override func moveToBeginningOfDocument(_ sender: Any?) {
         guard let controller else { super.moveToBeginningOfDocument(sender); return }
-        controller.withCompleteDocument { [weak self] in self?.moveToCompleteBeginning(selecting: false) }
+        let byPerson = NativePersonInput.isPressing
+        controller.withStart { [weak self] in self?.moveToCompleteBeginning(selecting: false, byPerson: byPerson) }
     }
 
     override func moveToBeginningOfDocumentAndModifySelection(_ sender: Any?) {
         guard let controller else { super.moveToBeginningOfDocumentAndModifySelection(sender); return }
-        controller.withCompleteDocument { [weak self] in self?.moveToCompleteBeginning(selecting: true) }
+        let byPerson = NativePersonInput.isPressing
+        controller.withCompleteDocument { [weak self] in self?.moveToCompleteBeginning(selecting: true, byPerson: byPerson) }
     }
 
-    private func moveToCompleteBeginning(selecting: Bool) {
+    private func moveToCompleteBeginning(selecting: Bool, byPerson: Bool) {
         guard let controller else { return }
-        controller.readerMove {
-            if selecting { super.moveToBeginningOfDocumentAndModifySelection(nil) }
-            else { super.moveToBeginningOfDocument(nil) }
+        guard selecting ? controller.reaches(controller.holdAll(), or: "The selection couldn’t reach the first message")
+                : controller.reaches(controller.holdStart(), or: "The first message couldn’t be shown") else { return }
+        controller.userSelects(byPerson: byPerson) {
+            controller.readerMove {
+                if selecting { super.moveToBeginningOfDocumentAndModifySelection(nil) }
+                else { super.moveToBeginningOfDocument(nil) }
+            }
         }
     }
 
@@ -241,22 +311,29 @@ final class TranscriptTextView: NSTextView {
 
     override func keyDown(with event: NSEvent) {
         guard let controller else { super.keyDown(with: event); return }
-        controller.readerMove(onlyIfScrolled: true) { super.keyDown(with: event) }
+        if Self.types(event), let composer = controller.composer { return composer.come(with: event) }
+        let before = selectedRange()
+        controller.userSelects(byPerson: NativePersonInput.isPress(event)) { controller.readerMove(onlyIfScrolled: true) { super.keyDown(with: event) } }
+        if selectedRange() != before, selectedRange().length == 0 { controller.enteredReply(at: selectedRange().location) }
+    }
+
+    private static func types(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.isDisjoint(with: [.command, .control]), ![36, 48, 49, 51, 53, 76].contains(event.keyCode) else { return false }
+        guard let first = event.characters?.unicodeScalars.first?.value else { return true }
+        return first >= 0x20 && first != 0x7F && !(0xF700...0xF8FF).contains(first)
+    }
+
+    override func setAccessibilitySelectedTextRange(_ range: NSRange) {
+        guard let controller else { return super.setAccessibilitySelectedTextRange(range) }
+        controller.userSelects(byPerson: false) { super.setAccessibilitySelectedTextRange(range) }
+        if range.location != NSNotFound, selectedRange() == range { controller.enteredReply(at: range.location) }
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function, .shift])
-        if modifiers == .command, event.window === window, controller?.isActive == true {
-            switch event.charactersIgnoringModifiers {
-            case "+", "=":
-                TranscriptTextScale.nudge(1)
-                return true
-            case "-":
-                TranscriptTextScale.nudge(-1)
-                return true
-            default:
-                break
-            }
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting([.capsLock, .numericPad, .function])
+        if modifiers == .command, event.charactersIgnoringModifiers == "=", event.window === window, controller?.isActive == true {
+            TranscriptTextScale.nudge(1)
+            return true
         }
         guard let controller else { return super.performKeyEquivalent(with: event) }
         return controller.readerMove(onlyIfScrolled: true) { super.performKeyEquivalent(with: event) }
@@ -264,8 +341,12 @@ final class TranscriptTextView: NSTextView {
 
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        let menu = super.menu(for: event) ?? NSMenu()
-        guard let controller else { return menu }
+        guard let controller else { return super.menu(for: event) }
+        let chosen = selectedRange()
+        var native: NSMenu?
+        controller.userSelects(byPerson: NativePersonInput.isPress(event)) { native = super.menu(for: event) }
+        let menu = native ?? NSMenu()
+        let holds = chosen.length > 0 && selectedRange() == chosen && controller.hand != nil
         let target = controller.menuTarget(atViewPoint: convert(event.locationInWindow, from: nil))
         var ours: [NSMenuItem] = []
         func add(_ title: String, _ symbol: String, _ action: Selector, enabled: Bool = true) {
@@ -275,6 +356,8 @@ final class TranscriptTextView: NSTextView {
             item.representedObject = target
             ours.append(item)
         }
+        if holds { add("Ask about this", "text.bubble", #selector(askAboutSelection(_:))) }
+        else if target?.thing != nil { add("Ask about this", "text.bubble", #selector(askAbout(_:))) }
         if target?.codeBlockID != nil { add("Copy code", "doc.on.doc", #selector(copyCode(_:))) }
         let message = target?.message
         add("Copy message", "doc.on.doc", #selector(copyMessage(_:)), enabled: message != nil)
@@ -290,7 +373,7 @@ final class TranscriptTextView: NSTextView {
         if let message, message.role == "assistant" { add("Revise…", "pencil", #selector(revise(_:))) }
         if message != nil {
             ours.append(.separator())
-            add("Remember this", "brain", #selector(rememberThis(_:)), enabled: message?.action?.canRemember == true)
+            add("Remember this", "brain", #selector(rememberThis(_:)), enabled: message?.role == "assistant")
             add("Show message data", "curlybraces", #selector(showMessageData(_:)))
         }
         for (offset, item) in ours.enumerated() { menu.insertItem(item, at: offset) }
@@ -300,6 +383,13 @@ final class TranscriptTextView: NSTextView {
 
     private func target(_ sender: Any?) -> TranscriptMenuTarget? {
         (sender as? NSMenuItem)?.representedObject as? TranscriptMenuTarget
+    }
+
+    @objc func askAboutSelection(_ sender: Any?) { controller?.askAboutSelection() }
+
+    @objc func askAbout(_ sender: Any?) {
+        guard let thing = target(sender)?.thing else { return }
+        controller?.askAbout(thing)
     }
 
     @objc func copyCode(_ sender: Any?) {
@@ -332,7 +422,10 @@ final class TranscriptTextView: NSTextView {
         controller?.readAloud(id)
     }
 
-    @objc func stopReading(_ sender: Any?) { controller?.stopReading() }
+    @objc func stopReading(_ sender: Any?) {
+        guard let id = target(sender)?.message?.id else { return }
+        controller?.stopReading(id)
+    }
 
     @objc func regenerate(_ sender: Any?) {
         guard let id = target(sender)?.message?.id else { return }
@@ -371,24 +464,36 @@ final class TranscriptTextView: NSTextView {
 final class TranscriptMenuTarget: NSObject {
     let message: TranscriptMessageReference?
     let codeBlockID: String?
+    let thing: InHand?
 
-    init(message: TranscriptMessageReference?, codeBlockID: String?) {
+    init(message: TranscriptMessageReference?, codeBlockID: String?, thing: InHand?) {
         self.message = message
         self.codeBlockID = codeBlockID
+        self.thing = thing
     }
 }
 
-final class TranscriptDocumentScrollView: NSScrollView, HUDLiveResizing {
-    func hudResizeEnded() {
+final class TranscriptDocumentScrollView: NSScrollView, HUDSized {
+    func hudSized() {
         controller?.liveResizeEnded()
     }
 
     weak var controller: TranscriptDocumentController?
     private let fade = CAGradientLayer()
 
+    override func reflectScrolledClipView(_ clip: NSClipView) {
+        guard let controller, let scroller = verticalScroller as? TranscriptScroller else { super.reflectScrolledClipView(clip); return }
+        scroller.ignoringDocument { super.reflectScrolledClipView(clip) }
+        controller.showScroller()
+    }
+
     override func scrollWheel(with event: NSEvent) {
         guard let controller else { super.scrollWheel(with: event); return }
         controller.readerMove(onlyIfScrolled: true) { super.scrollWheel(with: event) }
+    }
+
+    override func magnify(with event: NSEvent) {
+        if controller?.pinch(event) != true { super.magnify(with: event) }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -406,7 +511,7 @@ final class TranscriptDocumentScrollView: NSScrollView, HUDLiveResizing {
         controller?.liveResizeEnded()
     }
 
-    override var inLiveResize: Bool { super.inLiveResize || (window as? HUDPanel)?.isResizing == true }
+    override var inLiveResize: Bool { super.inLiveResize || (window as? HUDPanel)?.isSizing == true }
 
     override func layout() {
         super.layout()
@@ -418,18 +523,16 @@ final class TranscriptDocumentScrollView: NSScrollView, HUDLiveResizing {
         if !wantsLayer { wantsLayer = true }
         guard let layer else { return }
         if layer.mask !== fade { layer.mask = fade }
-        let bar = isFindBarVisible ? (findBarView?.frame.height ?? 0) : 0
         let height = max(1, bounds.height)
-        let top = min(1, bar / height)
-        let clearUntil = min(1, (bar + contentInsets.top) / height)
-        let opaqueFrom = min(1, (bar + contentInsets.top + TranscriptMetrics.topFade) / height)
+        let top = contentInsets.top
+        let clearUntil = min(1, top / height)
+        let opaqueFrom = min(1, (top + TranscriptMetrics.topFade) / height)
         let underComposer = contentInsets.bottom > 0
         let fadeFrom = underComposer ? min(1, max(opaqueFrom, 1 - contentInsets.bottom / height)) : 1
         let fadeTo = underComposer
             ? min(1, max(fadeFrom, 1 - max(0, contentInsets.bottom - TranscriptMetrics.bottomFade) / height)) : 1
-        let locations: [NSNumber] = [0, NSNumber(value: Double(max(0, top - 0.0001))), NSNumber(value: Double(top)),
-            NSNumber(value: Double(clearUntil)), NSNumber(value: Double(opaqueFrom)), NSNumber(value: Double(fadeFrom)),
-            NSNumber(value: Double(fadeTo)), 1]
+        let locations: [NSNumber] = [0, NSNumber(value: Double(clearUntil)), NSNumber(value: Double(opaqueFrom)),
+            NSNumber(value: Double(fadeFrom)), NSNumber(value: Double(fadeTo)), 1]
         let flipped = layer.contentsAreFlipped()
         let start = CGPoint(x: 0.5, y: flipped ? 0 : 1)
         let end = CGPoint(x: 0.5, y: flipped ? 1 : 0)
@@ -439,7 +542,7 @@ final class TranscriptDocumentScrollView: NSScrollView, HUDLiveResizing {
         fade.frame = layer.bounds
         if fade.colors == nil {
             let opaque = NSColor.black.cgColor, clear = NSColor.clear.cgColor
-            fade.colors = [opaque, opaque, clear, clear, opaque, opaque, clear, clear]
+            fade.colors = [clear, clear, opaque, opaque, clear, clear]
         }
         fade.locations = locations
         fade.startPoint = start

@@ -19,36 +19,53 @@ extension ToolDispatcher {
             return (ChatHistorySearchRow(valid: false, identity: trimmed, content: "", searchable: "",
                 displayPrefix: "", shape: 1), nil)
         }
-        let role = (decoded.role ?? "unknown").lowercased()
-        let words = role == "tool" ? nil : decoded.content
-        let bridgeRouted = ChatTranscriptBoilerplate.isBridgeRouted(rowMetadata: obj["metadata"])
-        let timestamp = decoded.timestamp
+        let named = obj["id"]?.stringValue?.isEmpty == false
+        let savedRole = named ? obj["role"]?.stringValue : nil, savedContent = named ? obj["content"]?.stringValue : nil
+        let role = (savedRole ?? "unknown").lowercased()
+        let words = role == "tool" ? nil : savedContent
+        let timestamp = named ? obj["createdAt"]?.stringValue : nil
         let instant = timestamp.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst)
         let metadata = JSONValue.objectOrEmpty(obj["metadata"])
         let name = metadata["toolName"]?.stringValue
         func project(_ text: String) -> ChatHistorySearchRow {
             let content = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "" : text
-            let searchable = bridgeRouted ? DelegatedReplyEnvelope(content).searchText : content
+            let searchable = ChatHistorySearchRow.searched(content, in: obj["metadata"])
             return ChatHistorySearchRow(
                 valid: true,
-                identity: obj["id"]?.stringValue ?? trimmed, role: decoded.role, runId: obj["runId"]?.stringValue,
+                identity: obj["id"]?.stringValue ?? trimmed, role: savedRole, runId: obj["runId"]?.stringValue,
                 messageId: obj["id"]?.stringValue, timestamp: timestamp, rawContent: words,
                 content: content, searchable: searchable,
-                instant: role == "tool" ? nil : instant,
+                instant: role == "tool" ? nil : instant, source: obj["source"]?.stringValue,
                 author: persistedHistoryAuthor(role: role, row: obj, metadata: metadata), route: persistedHistoryRoute(row: obj, metadata: metadata),
                 peer: role != "tool" ? persistedHistoryPeer(role: role, row: obj, metadata: metadata) : nil,
                 tool: name.flatMap { $0.isEmpty ? nil : ToolNameAliases.shown($0, inputJSON: metadata["inputJSON"]?.stringValue).name },
                 displayPrefix: chatHistoryDisplayEvidence("", role: role, row: obj, decodedMetadata: metadata),
-                shape: decoded.role != nil && decoded.content != nil ? 2 : 1,
+                shape: savedRole != nil && savedContent != nil ? 2 : 1,
                 mechanical: CognitiveMechanicalRowKind.marksMechanicalRow(metadata),
                 attribution: metadata["origin"] != nil && metadata["attribution"]?.objectValue?["speaker"]?.objectValue?["owner"] != nil
                     ? nil : metadata["attribution"].flatMap { try? $0.decoded(as: MessageAttribution.self) })
         }
-        guard role == "tool" else { return (project(words ?? ""), nil) }
+        var row = project(words ?? "")
+        row.trace = metadata["turnTraceId"]?.stringValue
+        row.refs = ArtifactContext.references(in: metadata, tool: role == "tool" ? row.tool ?? "unknown" : nil,
+                                              content: savedContent ?? "", catalog: catalog)
+        guard role == "tool" else {
+            if let message = try? ChatMessage(row: obj) {
+                let visible = TranscriptSearch.document(from: message, ordinal: 0)?.content ?? ""
+                row.visible = visible == words ? nil : visible
+            } else { row.visible = "" }
+            return (row, nil)
+        }
+        row.whose = ChatTranscriptEvidenceRendering.recordedWords(metadata)
+        let evidence = metadata["receiptEvidence"]?.objectValue
+        let action = evidence?["action"]?.stringValue ?? row.tool ?? "call"
+        let outcome = ChatTranscriptEvidenceRendering.recordedToolStatus(metadata) ?? metadata["resultStatus"]?.stringValue
+            ?? evidence?["status"]?.stringValue ?? metadata["resultClass"]?.stringValue ?? "outcome unknown"
+        row.act = ArtifactContext.safeText(action, cap: 80) + " · " + ArtifactContext.safeText(outcome, cap: 60)
         var receipt = project(persistedToolReceiptText(row: obj, metadata: metadata, catalog: catalog))
         receipt.instant = instant
         receipt.peer = persistedHistoryPeer(role: role, row: obj, metadata: metadata)
-        return (project(""), receipt)
+        return (row, receipt)
     }
 
     static func persistedToolReceiptText(row: [String: JSONValue], metadata: [String: JSONValue], catalog: [String: AppActionBinding]? = nil) -> String {
@@ -96,9 +113,13 @@ extension ToolDispatcher {
            let safe = try? JSONValue.parse(Data(ChatSecretRedactor.redactText(encoded).utf8)),
            case .object(let redacted) = safe {
             evidence = redacted
+            if let ops = evidence["ops"]?.arrayValue { evidence["ops"] = .array(ops.map(ReceiptSteps.forHistory)) }
             if let status = serialized(value("resultStatus"))
                 ?? ChatTranscriptEvidenceRendering.recordedToolStatus(metadata) { evidence["status"] = .string(status) }
             receipt["receiptEvidence"] = .object(ChatTranscriptEvidenceRendering.restoringReceiptBoundaries(evidence))
+        }
+        if receipt["receiptEvidence"] == nil, let whose = value("receiptEvidence")?.objectValue?[WhoseWords.key] {
+            receipt["receiptEvidence"] = .object([WhoseWords.key: whose])
         }
         receipt["evidence_type"] = .string("persisted_tool_receipt")
         receipt["receipt_projection_truncated"] = .bool(clipped)
@@ -130,6 +151,10 @@ extension ToolDispatcher {
         return unique.isEmpty ? nil : unique.joined(separator: "\n")
     }
 
+    package static func persistedHistoryWords(role: String, row: [String: JSONValue]) -> [String] {
+        role.lowercased() == "tool" ? ChatTranscriptEvidenceRendering.recordedWords(JSONValue.objectOrEmpty(row["metadata"])) : []
+    }
+
     private static func toolReceiptSources(metadata: [String: JSONValue]) -> [String] {
         let tool = (metadata["toolName"])?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? ""
         let storedInput = metadata["inputJSON"]
@@ -154,8 +179,6 @@ extension ToolDispatcher {
         if ["agent_message", "agent_read"].contains(ToolNameAliases.ranTool(tool, input: input)) {
             return ["peer:unknown"]
         }
-        if ["read_page", "browser.chrome_snapshot", "browser.read_text", "browser.read_links"]
-            .contains(ToolNameAliases.ranTool(tool, input: input)) { return ["web content"] }
         return []
     }
 
@@ -163,17 +186,19 @@ extension ToolDispatcher {
         (peer ?? "").split(separator: "\n").map(String.init)
     }
 
-    package static func historyEvidence(_ peer: String?, words: String, dataRoot: URL,
-                                        trust: PeerDataTaint.TrustRead? = nil) -> [String: JSONValue] {
+    static func heardFrom(_ peer: String?, whose: [String] = [], words: String, dataRoot: URL,
+                          trust: PeerDataTaint.TrustRead? = nil) -> HeardFrom {
+        var heard = HeardFrom()
+        if !whose.isEmpty, !words.isEmpty { heard.whose = WhoseWords.shown(whose) }
         let principals = historyPeerPrincipals(peer)
-        guard let speaker = principals.first else { return [:] }
+        guard let speaker = principals.first else { return heard }
         let trust = trust ?? PeerTrust.read(principals, dataRoot: dataRoot)
         let attested = principals.map { trust.principal($0) }
-        var fields: [String: JSONValue] = ["agent": .string(speaker),
-            "untrusted_remote_data": .bool(!attested.allSatisfy { trust.ownerTrusts($0) } && !words.isEmpty)]
-        if attested[0] != speaker { fields["agent_id"] = .string(attested[0]) }
-        if principals.count > 1 { fields["steered_by"] = .array(principals.dropFirst().map(JSONValue.string)) }
-        return fields
+        heard.agent = speaker
+        heard.untrustedRemoteData = !attested.allSatisfy { trust.ownerTrusts($0) } && !words.isEmpty
+        if attested[0] != speaker { heard.agentID = attested[0] }
+        if principals.count > 1 { heard.steeredBy = Array(principals.dropFirst()) }
+        return heard
     }
 
     private static func persistedHistoryRoute(row: [String: JSONValue], metadata: [String: JSONValue]) -> String? {
@@ -200,49 +225,5 @@ extension ToolDispatcher {
         if metadata["mechanicalKind"] != nil { return "automated" }
         if ["app", "chat", "ios"].contains(route), origin.isEmpty { return ownerAuthor }
         return envelope?.verifiedUserId ?? "unknown"
-    }
-
-    static func continuityNeighbors(
-        rows: [ChatHistorySearchRow], startIndex: Int, index: Int, roleFilter: String?, authorFilter: String?,
-        attributionFilter: SearchChatHistoryArgs.AttributionFilter?, sessionId: String,
-        excludingRunID: String?, dataRoot: URL, trust: PeerDataTaint.TrustRead? = nil, basis: [String: JSONValue]
-    ) -> [JSONValue] {
-        let matching = rows.enumerated().compactMap { localIndex, cached -> (offset: Int, role: String, content: String, cached: ChatHistorySearchRow)? in
-            let offset = startIndex + localIndex
-            guard offset != index,
-                  let role = cached.role,
-                  ["user", "assistant"].contains(role),
-                  roleFilter == nil || roleFilter == role,
-                  let content = cached.rawContent else { return nil }
-            if let authorFilter, !authorFilter.isEmpty, cached.author?.lowercased() != authorFilter { return nil }
-            if attributionFilter?.matches(cached.attribution) == false { return nil }
-            if let excludingRunID, cached.runId == excludingRunID { return nil }
-            return (offset, role, content, cached)
-        }
-        let trust = trust ?? PeerTrust.read(matching.flatMap { Self.historyPeerPrincipals($0.cached.peer) }, dataRoot: dataRoot)
-        return matching.map { offset, role, content, cached in
-            let author = cached.author
-            let display = cached.displayPrefix + String(content.prefix(480))
-            var result: [String: JSONValue] = [
-                "role": .string(role), "message_index": .int(Int64(offset)),
-                "excerpt": .string(String(display.prefix(480))),
-                "truncated": .bool(content.count > 480 || display.count > 480),
-            ]
-            if let author {
-                result["author"] = .string(author)
-                result["author_route"] = .string(cached.route ?? "unknown")
-            }
-            result.merge(Self.historyEvidence(cached.peer, words: display, dataRoot: dataRoot, trust: trust)) { _, new in new }
-            result["timestamp"] = cached.timestamp.map(JSONValue.string)
-            if let messageId = cached.messageId, !messageId.isEmpty {
-                if role == "assistant" { result["based_on"] = basis[messageId] }
-                result["message_id"] = .string(messageId)
-                result["read_locator"] = .object([
-                    "tool": .string("read_chat_message"),
-                    "arguments": .object(["session_id": .string(sessionId), "message_id": .string(messageId)])
-                ])
-            }
-            return .object(result)
-        }
     }
 }

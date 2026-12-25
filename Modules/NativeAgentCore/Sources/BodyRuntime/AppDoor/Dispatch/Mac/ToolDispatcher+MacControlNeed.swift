@@ -31,14 +31,13 @@ extension ToolDispatcher {
         macControlCategoryNeedEnvelope(invocation: invocation,
             categories: ["file_ops"],
             mode: AuthoredToolEffects.shellReadOnly(tool, input: input) ? .read : .write,
-            why: "\(tool) runs on your Mac, and file access is off right now.",
+            why: "\(ToolActivityPresentation.title(tool)) needs file access on your Mac, which is off right now.",
             declineConsequence:
-                "I won't run \(tool), and I'll tell you what I couldn't do without it."
+                "I'll go without it and tell you what I couldn't do."
         ) ?? Self.builderFullMacRequiredEnvelope(tool: tool)
     }
 
     func fileOpsNeedEnvelope(invocation: ChatToolInvocation,
-        tool: String,
         mode: InlineInteraction.AccessMode,
         path: String?,
         error: Error
@@ -51,7 +50,7 @@ extension ToolDispatcher {
         return macControlCategoryNeedEnvelope(invocation: invocation,
             categories: ["file_ops"],
             mode: mode,
-            why: "\(named) is outside the folders I can reach, so \(tool) stopped before touching it.",
+            why: "\(named) is outside the folders I can reach, so I stopped before touching it.",
             declineConsequence:
                 "I won't \(verb) anything outside your workspace, and I'll tell you what I couldn't do."
         )

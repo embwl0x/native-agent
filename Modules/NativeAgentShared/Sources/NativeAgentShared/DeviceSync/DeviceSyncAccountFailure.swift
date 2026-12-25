@@ -9,7 +9,7 @@ public struct DeviceSyncAccountFailure: Error, LocalizedError, Sendable, Codable
         iCloud sign-in needs attention on this Mac (System Settings → Apple Account); \
         phone messages can't arrive until it's fixed
         """
-    public static let phoneMessage = "iCloud sign-in needs attention on this iPhone"
+    public static let phoneMessage = "I can’t use iCloud — check Apple Account in Settings on this iPhone."
 
     public var errorDescription: String? { detail }
 }

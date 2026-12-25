@@ -10,7 +10,11 @@ struct DoctorMeasurementWindow: Sendable {
 }
 
 enum DoctorWindowFloor {
-    static let unavailableDetail = "No usable build_launch.json stamp for the running build; its window cannot be measured."
+    static func unread(root: URL, id: String, title: String) -> CheckResult {
+        .unread(source: root.appendingPathComponent(NativeAgentBuildIdentity.launchStampFilename).path, id: id, title: title,
+            detail: "No usable build_launch.json stamp for the running build; its window cannot be measured.",
+            recovery: "Quit and reopen NativeAgent, then press Run checks in Diagnostics.")
+    }
 
     static func resolve(root: URL, now: Date) -> DoctorMeasurementWindow? {
         guard let launched = try? NativeAgentBuildIdentity.current.firstLaunch(root: root, at: now) else { return nil }

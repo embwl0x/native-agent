@@ -165,7 +165,7 @@ extension ToolDispatcher {
                         if let refusal = permissions.readiness.refusal(integration: capability, mode: mode) {
                             return ChatToolOutcome.failure(error: ToolFailureError(refusal, effects: .none,
                                 owner: "security/mac_integration_permissions.json \(capability).\(mode.rawValue)",
-                                tap: "Trust > Mac > Apps and features > \(MacIntegrationID.displayName(for: capability)) > \(mode.rawValue.capitalized)",
+                                tap: "Trust > Apps and features > \(MacIntegrationID.displayName(for: capability)) > \(mode.rawValue.capitalized)",
                                 personDecides: true, code: "operator_permission_off", status: .refused,
                                 instruction: "Only the owner can enable this switch."), tool: InlineInteractionWire.toolName)
                         }
@@ -205,8 +205,8 @@ extension ToolDispatcher {
             guard InlineInteractionRegistry.isMacControlCategory($0) else { return true }
             return try InlineInteractionRegistry.macControlCategoryAllowed($0, dataRoot: dataRoot)
         }), await SystemPermissionPreflight.cardBlockReason(capabilities, mode: access) == nil {
-            return .object(["status": .string("ok"), "already_done": .bool(true), "effects": .string("none"),
-                "summary": .string("Permission is already allowed; no card is needed."), "automation": .array(draft.automation)])
+            return try AlreadyAllowed("Permission is already allowed; no card is needed.",
+                automation: draft.automation.isEmpty ? nil : draft.automation).answer(status: "ok", ["effects": .string("none")])
         }
         } catch { return ChatToolOutcome.failure(error: error, tool: InlineInteractionWire.toolName) }
         draft.interaction = InlineInteractionRegistry.permission(
@@ -229,8 +229,7 @@ extension ToolDispatcher {
                 return failed("unavailable", "The keyring could not be read, so whether \(name) is kept is unknown. Try again.")
             }
             guard kept != nil else {
-                return .object(["status": .string("ok"), "already_done": .bool(true), "effects": .string("none"),
-                                "summary": .string("No secret named \(name) is kept; nothing to remove.")])
+                return Self.alreadyAllowed("No secret named \(name) is kept; nothing to remove.")
             }
             draft.interaction = InlineInteractionRegistry.secret(name, ask: .init(hosts: [], programs: [], remove: true),
                                                            why: why, declineConsequence: declineConsequence)
@@ -276,11 +275,11 @@ extension ToolDispatcher {
         let granted: Bool
         do { granted = try kept.map { try Keyring.granted($0, hosts: hosts, programs: programs) } ?? false }
         catch { return failed("unavailable", error.localizedDescription) }
-        if input.replace != true, stops.isEmpty, granted {
-            return .object(["status": .string("ok"), "already_done": .bool(true), "effects": .string("none"),
-                "summary": .string("Secret \(name) is already kept for \((hosts + programs.map { "program " + $0 }).joined(separator: ", "))"
+        let sameSignIn = signIn == nil || kept?.signIn == nil || kept?.signIn?.grant == signIn?.grant
+        if input.replace != true, stops.isEmpty, granted, sameSignIn {
+            return Self.alreadyAllowed("Secret \(name) is already kept for \((hosts + programs.map { "program " + $0 }).joined(separator: ", "))"
                     + "\(kept?.account.map { " (account \($0))" } ?? ""); no card is needed. "
-                    + "If it stopped working (expired, revoked) or the user wants a new one, ask again with replace:true.")])
+                    + "If it stopped working (expired, revoked) or the user wants a new one, ask again with replace:true.")
         }
         draft.interaction = InlineInteractionRegistry.secret(name, ask: .init(hosts: only ? hosts : hosts + keptHosts.filter { !hosts.contains($0) },
                                                                         programs: only ? programs : programs + keptPrograms
@@ -288,6 +287,11 @@ extension ToolDispatcher {
                                                                         signIn: signIn, stops: stops),
                                                        why: why, declineConsequence: declineConsequence)
         return nil
+    }
+
+    private static func alreadyAllowed(_ summary: String) -> JSONValue {
+        do { return try AlreadyAllowed(summary).answer(status: "ok", ["effects": .string("none")]) }
+        catch { return ChatToolOutcome.failure(error: error, tool: InlineInteractionWire.toolName) }
     }
 
     private static func failed(_ reason: String, _ detail: String) -> JSONValue {

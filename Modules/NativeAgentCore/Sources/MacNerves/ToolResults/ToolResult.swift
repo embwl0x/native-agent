@@ -1,18 +1,19 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolResult.swift` | `ToolResult`: parse replies once for core decisions; retain the JSON payload for the model, transcript and trace |
+// Blueprint: | `ToolResult.swift` | `ToolResult`: parse replies once for core decisions and own the names of a receipt's plumbing (the door's stamp, a process run's proof); retain the JSON payload for the transcript and trace |
 
 public struct ToolResult: Sendable {
     package static let recordedPermissionCardField = "original_permission_card_up"
 
     package enum ActivityVerdict: Sendable {
-        case waitingOnPermission
+        case waitingOnPermission, underWay
         case result(ChatToolOutcome.ExactResultClass)
 
         package var wireValue: String {
             switch self {
             case .waitingOnPermission: "waiting"
+            case .underWay: "under_way"
             case .result(let result): result.rawValue
             }
         }
@@ -29,7 +30,8 @@ public struct ToolResult: Sendable {
     }
 
     private func activityVerdict(result: ChatToolOutcome.ExactResultClass) -> ActivityVerdict {
-        ChatToolOutcome.permissionCardIsUp(payload) ? .waitingOnPermission : .result(result)
+        if ChatToolOutcome.permissionCardIsUp(payload) { return .waitingOnPermission }
+        return result == .succeeded && status.map(ChatToolOutcome.inProgressStatuses.contains) == true ? .underWay : .result(result)
     }
 
     package static let receiptPage = "page"
@@ -38,32 +40,42 @@ public struct ToolResult: Sendable {
     package static let receiptSideEffects = "side_effects"
     package static let receiptUnderlyingCall = "underlying_call"
 
-    private static let wrappedReceiptFields = [receiptPage, receiptLabel, receiptOwner, receiptSideEffects, receiptUnderlyingCall]
+    package static let wrappedReceiptFields = [receiptPage, receiptLabel, receiptOwner, receiptSideEffects, receiptUnderlyingCall]
     private static let argumentReceiptFields: Set<String> = ["argument_form", "understood"]
+    package static let answeredReceiptFields = argumentReceiptFields.union(["dispatch_receipt_id", "dispatch_receipt_source"])
+    package static let kindReceiptFields = [ActDid.key, "effect", "read_only", "irreversible"]
+    package static let doorReceiptFields = answeredReceiptFields.union(kindReceiptFields + [ActCame.key, "action", "execution", "decided_by"])
+    package static let processReceiptFields: Set<String> = [
+        "tool", "run_id", "runId", "process_exit_code", "duration_ms", "durationMs", "timeout_seconds_effective", "timed_out", "ran", "sandboxed", "sandbox_mode",
+        "outer_sandbox_policy", "audit_path", "summary",
+    ]
     private static let receiptNotes: Set<String> = [
         "guide", "remedy", "next_call", "sense_provenance", "side_effects_not_observed", "decided_by",
     ]
     private static let formEnvelope = argumentReceiptFields.union([
-        "action", "result", "status", "execution", "effect", "read_only", "irreversible", "result_class",
-    ])
-    private static let bareExpectReceiptFields = formEnvelope.union(receiptNotes).subtracting(["result"])
+        "action", "result", "status", "execution", "result_class", "hand", ActCame.key,
+        WhoseWords.key, WhoseWords.sightKey,
+    ] + kindReceiptFields)
+    package static let bodyReceiptFields = ["ok", "success", "operation_id", "operation_state", "verification", "verified"]
     package static let worldReceiptFields = ["world", "world_evidence", "left_behind"]
 
+    package static func cutShort(_ fields: [String: JSONValue]) -> Bool {
+        fields["full_result_retained"] == .bool(false) || fields["reply_truncated"] == .bool(true)
+            || (fields["omitted_bytes"]?.integerValue ?? 0) > 0
+            || fields.contains { key, value in
+                (key == "truncated" || key.hasSuffix("_truncated")) && (value == .bool(true) || value.arrayValue?.isEmpty == false)
+            }
+    }
+
     package static func stepAnswer(_ receipt: JSONValue) -> JSONValue {
-        stepAnswer(receipt, excluding: receiptNotes, keepingResultContinuation: true)
-    }
-
-    package static func bareExpectAnswer(_ receipt: JSONValue) -> JSONValue {
-        stepAnswer(receipt, excluding: bareExpectReceiptFields)
-    }
-
-    private static func stepAnswer(_ receipt: JSONValue, excluding excluded: Set<String>, keepingResultContinuation: Bool = false) -> JSONValue {
         guard case .object(var fields) = receipt else { return receipt }
+        if fields["said"]?.objectValue?["stands"] != nil { fields["said"] = nil }
         if fields["action"] != nil, fields["argument_form"] != nil, fields.keys.allSatisfy(formEnvelope.contains),
            let result = fields["result"], result.objectValue == nil {
             return result
         }
-        for key in argumentReceiptFields { fields.removeValue(forKey: key) }
+        for key in argumentReceiptFields.union(fields["action"] == nil ? [ActDid.key] : kindReceiptFields) { fields.removeValue(forKey: key) }
+        if fields[ActCame.key] == ActCame(.done).json { fields.removeValue(forKey: ActCame.key) }
         var continuation: JSONValue?
         if fields["action"] != nil, let result = fields["result"] {
             for key in wrappedReceiptFields { fields.removeValue(forKey: key) }
@@ -73,8 +85,8 @@ public struct ToolResult: Sendable {
                 continuation = answer["next_call"]
             }
         }
-        for key in excluded { fields.removeValue(forKey: key) }
-        if keepingResultContinuation { fields["next_call"] = continuation }
+        for key in receiptNotes { fields.removeValue(forKey: key) }
+        fields["next_call"] = continuation
         return .object(fields)
     }
 

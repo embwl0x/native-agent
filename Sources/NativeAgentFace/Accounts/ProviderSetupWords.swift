@@ -25,24 +25,27 @@ struct ProviderSetupWords: Equatable {
         }
     }
 
-    static func of(_ id: String, mode: String?, supported: [String]) -> ProviderSetupWords {
+    static func of(_ id: String, mode: String?, supported: [String], token: Bool = false) -> ProviderSetupWords {
         switch id {
         case "openai_oauth_direct":
             return .init(way: .signIn(.chatgpt), lead: "Sign in with your ChatGPT account in your browser.",
-                note: "I'll pick it up here when you're done.")
+                note: "Codex shares this account. After a plan limit, I may use paid credits.")
         case "codex":
             return .init(way: .signIn(.chatgpt), lead: "Codex CLI uses your ChatGPT sign-in.",
                 note: "Sign in once in your browser. Codex CLI needs to be installed on this Mac.")
         case "xai_oauth_direct":
             return .init(way: .signIn(.xai), lead: "Sign in with your xAI account in your browser.",
                 note: "I'll pick it up here when you're done.")
+        case "anthropic_oauth_direct" where !token:
+            return .init(way: .signIn(.anthropic), lead: "Sign in with your Claude account in your browser.",
+                note: "Claude may use paid credits even when your plan has room.", otherWays: [.setupToken(command: "claude setup-token")])
         case "anthropic_oauth_direct":
             return .init(way: .setupToken(command: "claude setup-token"), lead: "Run this in Terminal and paste the token it prints.",
-                note: "It connects your Claude subscription.", field: "Setup token", placeholder: "sk-ant-oat01-…",
+                note: "Claude may use paid credits even when your plan has room.", field: "Setup token", placeholder: "sk-ant-oat01-…",
                 otherWays: [.signIn(.anthropic)])
         case "anthropic":
             return .init(way: .key, lead: "Get an API key from the Claude Console (console.anthropic.com).",
-                note: "Billed per use, apart from a Claude subscription.", placeholder: "sk-ant-…")
+                note: "Billed per use, separately from your Claude account.", placeholder: "sk-ant-…")
         case "openai":
             return .init(way: .key, lead: "Get an API key from platform.openai.com.",
                 note: "Billed per use, apart from a ChatGPT plan.", placeholder: "sk-…")
@@ -50,10 +53,10 @@ struct ProviderSetupWords: Equatable {
             return .init(way: .key, lead: "Get a key from openrouter.ai, under Keys.", placeholder: "sk-or-…")
         case "moonshot":
             return .init(way: .key, lead: "Get an API key from platform.moonshot.ai.",
-                note: "Billed per use, apart from a Kimi Code subscription.")
+                note: "Billed per use, separately from Kimi Code.")
         case "kimi-code":
             return .init(way: .key, lead: "Kimi Code uses an API key from your Kimi Code Console (kimi.com/code).",
-                note: "The console shows the key only once.")
+                note: "The console shows the key once. Extra Usage can draw on your Kimi balance.")
         case "meta":
             return .init(way: .key, lead: "Get an API key from the Meta Model API dashboard.")
         case "google":

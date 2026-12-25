@@ -29,7 +29,7 @@ public struct OrganismHorizonExpectation: Codable, Sendable, Equatable {
         let jobID = sourceKind == .peerReply ? peerJobID : nil
         self.sourceKind = sourceKind
         self.peerJobID = jobID
-        self.label = jobID == nil ? OrganismHorizonRegister.sourceLabel(sourceKind: sourceKind, label: label)
+        self.label = jobID == nil ? OrganismHorizonRegister.canonicalLabel(label)
             : String(label.prefix(48))
         self.valence = valence.isFinite ? valence.clampedSigned() : 0
         let trimmedConcern = concern?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -79,67 +79,19 @@ public enum OrganismHorizonRegister {
     public static let resolutionPathLabel = "horizonExpectation"
     private static let separator: Character = "|"
 
-    public static let bareTimeWords: Set<String> = [
-        "today", "tonight", "tomorrow", "yesterday", "now", "later", "soon",
-        "this morning", "this afternoon", "this evening", "the morning", "the day",
-    ]
-
     public static func canonicalLabel(_ raw: String) -> String {
         OrganismToken.canonicalToken(raw)
-    }
-
-    static func sourceLabel(sourceKind: OrganismHorizonSourceKind, label: String) -> String {
-        sourceKind == .statedPlan && label.isEmpty ? "" : canonicalLabel(label)
-    }
-
-    public static let statedPlanLabelCharacterCap = 32
-
-    public static func statedPlanLabel(
-        for dueAt: Date, at now: Date, timeZone: TimeZone = .current
-    ) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = timeZone
-        let day = calendar.startOfDay(for: dueAt)
-        let startOfToday = calendar.startOfDay(for: now)
-        let dayCount = calendar.dateComponents([.day], from: startOfToday, to: day).day ?? 0
-        let parts = calendar.dateComponents([.year, .month, .day], from: day)
-        let isoDay = String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
-        var word: String
-        switch dayCount {
-        case 0: word = "today"
-        case 1: word = "tomorrow"
-        case 2...6:
-            let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
-            let index = calendar.component(.weekday, from: day) - 1
-            word = names.indices.contains(index) ? names[index] : isoDay
-        default: word = isoDay
-        }
-        let time = calendar.dateComponents([.hour, .minute, .second], from: dueAt)
-        if time.hour != 23 || time.minute != 59 || time.second != 59 {
-            word += String(format: " %02d:%02d", time.hour ?? 0, time.minute ?? 0)
-        }
-        return String(word.prefix(statedPlanLabelCharacterCap))
-    }
-
-    public static func displayLabel(for row: OrganismPrediction, at now: Date) -> String? {
-        guard let horizon = row.horizon else { return nil }
-        return horizon.sourceKind == .statedPlan && horizon.label.isEmpty
-            ? canonicalLabel(statedPlanLabel(for: row.dueAt, at: now))
-            : horizon.label
     }
 
     public static func rowID(
         sourceKind: OrganismHorizonSourceKind,
         label: String,
-        dueAt: Date,
         concern: String? = nil
     ) -> String {
         let identity: String
-        if sourceKind == .statedPlan && label.isEmpty {
-            identity = "due:\(dueAt.timeIntervalSince1970.rounded())"
-        } else if sourceKind == .stagedApproval,
-                  let trimmed = concern?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !trimmed.isEmpty {
+        if sourceKind == .stagedApproval,
+           let trimmed = concern?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !trimmed.isEmpty {
             identity = canonicalLabel(label) + ":" + trimmed
         } else {
             identity = canonicalLabel(label)
@@ -159,7 +111,7 @@ public enum OrganismHorizonRegister {
             sourceKind.rawValue,
             String(dueAt.timeIntervalSince1970),
             String(format: "%.2f", clean),
-            sourceLabel(sourceKind: sourceKind, label: label),
+            canonicalLabel(label),
         ]
         if let rawConcern = concern?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawConcern.isEmpty, !rawConcern.contains(separator) {
@@ -186,7 +138,7 @@ public enum OrganismHorizonRegister {
               let sourceKind = OrganismHorizonSourceKind(rawValue: String(parts[0])),
               let epoch = Double(parts[1]), epoch.isFinite,
               let valence = Double(parts[2]), valence.isFinite else { return nil }
-        let label = sourceLabel(sourceKind: sourceKind, label: String(parts[3]))
+        let label = canonicalLabel(String(parts[3]))
         guard label != "unknown" else { return nil }
         let concern: String?
         if parts.count == 5 {
@@ -251,14 +203,10 @@ public enum OrganismHorizonRegister {
             if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
             return $0.id < $1.id
         }
-        guard let row = peer ?? rows.first(where: { row in
-            guard let label = displayLabel(for: row, at: now) else { return false }
-            return !Self.bareTimeWords.contains(label.replacingOccurrences(of: "-", with: " "))
-        }), let horizon = row.horizon,
-            let label = displayLabel(for: row, at: now) else { return nil }
+        guard let row = peer ?? rows.first(where: { $0.horizon?.label.isEmpty == false }), let horizon = row.horizon else { return nil }
         let sign: Int = horizon.valence > 0 ? 1 : (horizon.valence < 0 ? -1 : 0)
         return OrganismTowardRead(
-            label: label,
+            label: horizon.label,
             sourceKind: horizon.sourceKind,
             valenceSign: sign,
             dueAt: peer == nil ? row.dueAt : nil,
@@ -288,7 +236,7 @@ extension OrganismPredictiveBody {
             nextLedger.predictions[id] = row
             nextLedger.expiredCount = min(nextLedger.expiredCount, Int.max - 1) + 1
         }
-        nextLedger.lastUpdatedAt = max(nextLedger.lastUpdatedAt ?? .distantPast, now)
+        if nextLedger != ledger { nextLedger.lastUpdatedAt = max(nextLedger.lastUpdatedAt ?? .distantPast, now) }
         return (nextLedger, chemicalState)
     }
 
@@ -325,7 +273,6 @@ extension OrganismPredictiveBody {
             let id = OrganismHorizonRegister.rowID(
                 sourceKind: source.sourceKind,
                 label: source.label,
-                dueAt: source.dueAt,
                 concern: source.concern
             )
             guard seen.insert(id).inserted else { continue }
@@ -333,11 +280,13 @@ extension OrganismPredictiveBody {
             if let held, held.status != .pending || observedAt < held.lastUpdatedAt { continue }
             if source.dueAt > now {
                 futureSources[id] = source
-            } else if var held {
-                held.dueAt = source.dueAt
-                held.horizon = source.expectation
-                held.lastUpdatedAt = observedAt
-                ledger.predictions[id] = held
+            } else if let held {
+                var next = held
+                next.dueAt = source.dueAt
+                next.horizon = source.expectation
+                guard next != held else { continue }
+                next.lastUpdatedAt = observedAt
+                ledger.predictions[id] = next
             }
         }
 
@@ -356,13 +305,15 @@ extension OrganismPredictiveBody {
         for (id, _) in future.prefix(OrganismHorizonRegister.maximumOpen) {
             guard let source = futureSources[id] else { continue }
             let horizon = source.expectation
-            if var existing = ledger.predictions[id] {
-                existing.dueAt = source.dueAt
-                existing.horizon = horizon
-                existing.confidence = horizonConfidence(for: horizon)
-                existing.uncertainty = horizonUncertainty(for: horizon)
-                existing.lastUpdatedAt = observedAt
-                ledger.predictions[id] = existing
+            if let existing = ledger.predictions[id] {
+                var next = existing
+                next.dueAt = source.dueAt
+                next.horizon = horizon
+                next.confidence = horizonConfidence(for: horizon)
+                next.uncertainty = horizonUncertainty(for: horizon)
+                guard next != existing else { continue }
+                next.lastUpdatedAt = observedAt
+                ledger.predictions[id] = next
                 continue
             }
             ledger.predictions[id] = OrganismPrediction(

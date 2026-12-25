@@ -100,7 +100,7 @@ extension AgentContactTasks {
                   record.worker == nil, record.task.approvalIDs?.isEmpty == false else { continue }
             var approvals: [ApprovalRecord] = []
             for approvalID in record.task.approvalIDs ?? [] {
-                guard let approval = try? await inbox.get(approvalID) else { break }
+                guard let approval = try? await inbox.standing(approvalID) else { break }
                 guard bridgeIsActive, lifecycle == generation, !Task.isCancelled else { return }
                 approvals.append(approval)
             }
@@ -108,7 +108,8 @@ extension AgentContactTasks {
                   approvals.allSatisfy({ $0.status == "resolved" }),
                   records[id]?.task.state.terminal == false else { continue }
             if approvals.contains(where: { $0.decision != "approved" }) {
-                finish(id, outcome: .init(state: .canceled, parts: [], detail: "The user declined or canceled the permission card"))
+                finish(id, outcome: .init(state: .canceled, parts: [], detail: approvals.contains { $0.takenBack }
+                    ? "The permission card was taken back before the user answered it" : "The user declined or canceled the permission card"))
             } else if approvals.allSatisfy({ $0.executedAction != nil }) {
                 let succeeded = approvals.allSatisfy { approval in
                     guard case .object(let receipt) = approval.executedAction else { return false }

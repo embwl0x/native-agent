@@ -61,7 +61,7 @@ extension AppConnectorStatusPlatform {
 
 private enum SharedFolderGrant {
     @concurrent static func resolve(_ selection: ChosenFolder, operation: UUID) async throws -> (name: String, path: String, writable: Bool) {
-        guard selection.resource.id == operation, selection.hasConsistentConsent else {
+        guard selection.resource.id == operation else {
             throw PartCallError(code: "folder_grant_invalid", message: "The folder selection does not match its access grant. Choose it again.")
         }
         let folder = try BodyFaceResources.resolve(selection.resource)
@@ -82,9 +82,8 @@ private enum SharedFolderGrant {
 extension AppConnectorActionPlatform {
     init(engine: NativeAgentEngine) {
         self.init(dataRoot: engine.dataRoot,
-                  macAssistant: engine.macIntegration,
                   notification: { note, turn in
-                      await NativeAgentNotifications.postMessage(title: note.title, subtitle: note.subtitle, body: note.message, router: .shared,
+                      try await NativeAgentNotifications.postMessage(title: note.title, subtitle: note.subtitle, body: note.message, router: .shared,
                           turn: turn).deliveryFields()
                   })
     }

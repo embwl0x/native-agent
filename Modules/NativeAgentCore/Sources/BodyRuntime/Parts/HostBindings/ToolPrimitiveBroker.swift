@@ -9,7 +9,6 @@ import PersistenceCore
 import ProviderRouting
 import DeskCore
 import Network
-import ProviderRouting
 import MacNerves
 // Blueprint: | `ToolPrimitiveBroker.swift` | Primitive dispatch and resource settlement |
 
@@ -79,6 +78,7 @@ actor ToolPrimitiveBroker {
     let streamConnections = Mutex<[String: (run: StreamRun, connection: NWConnection)]?>([:])
     var streamObserver: (any NSObjectProtocol)?
     static let maxConnections = 8
+    static let maxWaiting = 50
     static let byteLimit = 4 * 1024 * 1024
     var watch: MacScreenWatch?
     private var watched: [JSONValue] = []
@@ -387,7 +387,7 @@ actor ToolPrimitiveBroker {
             let buffered = held != nil && run.drainID != nil && run.drainID == args["id"]?.stringValue
             if operation.hasPrefix("program.") { return try await program(operation, args: args, buffered: buffered, host: host, execution: execution) }
             if operation == "network.receive" {
-                return Self.networkReadback(try await receive(args, buffered: buffered, onActivity: execution.onActivity))
+                return try await receive(args, buffered: buffered, onActivity: execution.onActivity)
             }
             var given = args
             if operation == "network.send", given["text"] != nil {

@@ -648,7 +648,7 @@ extension ClaudeBridgeRuntime {
 
 public extension ClaudeBridgeRuntimePort {
     func activeSessionID(dataRoot: URL) throws -> String? {
-        try ClaudeBridgeReadout.readBridgeActiveSession(dataRoot: dataRoot, preferred: { self.preferredSessionID }).id
+        try ClaudeBridgeReadout.readBridgeActiveSession(dataRoot: dataRoot, preferred: { self.preferredSessionID })
     }
     func activePersona(dataRoot: URL) async throws -> String? {
         try await ClaudeBridgeReadout.readActivePersona(dataRoot: dataRoot, preferred: preferredPersona)

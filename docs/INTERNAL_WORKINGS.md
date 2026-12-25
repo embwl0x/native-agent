@@ -1,7 +1,7 @@
 # NativeAgent internal workings
 
-This map answers how the resident body admits a turn, reads its world and
-memory, acts, and returns evidence to the conversation and its faces.
+How the body admits a turn, reads its world and memory, acts, and returns evidence to
+the conversation and its faces: the owner at each stage, and the contract to read next.
 
 ## One turn through the body
 
@@ -40,10 +40,10 @@ what fits. `MemoryContext` checks canonical scope and live Trust. See
 [memory recall](MEMORY_SYSTEM_MAP.md#recall-into-a-turn)
 and [senses](SENSES.md) for the source contracts.
 
-## 2. Anatomy of a memory
+## Anatomy of a memory
 
 `MemoryStore` owns the memory service. `MemoryStorage` commits its
-facts, and `UserMDGenerator` derives the user picture. See the
+facts, and `UserPicture` derives the user picture. See the
 [memory map](MEMORY_SYSTEM_MAP.md) for writing and recall and
 [cognition wiring](COGNITION_WIRING.md) for interpretation.
 
@@ -74,20 +74,28 @@ navigation can establish a new page. The Chrome extension has its own
 
 `ProviderRouter` supplies the checked routing snapshot.
 `ProviderRoutingSnapshot` selects a provider, model and controls on the
-requested surface. Live and resumed structured chat check the selected or saved
-route through `ProviderRouter.requireAdmittedRoute`. The lazy Chat
+[model surface](SETTINGS.md#mac--control--providers) carried by the turn
+(`Turn.modelSurface`, otherwise the conversation surface). Live and resumed
+structured chat check the selected or saved route through `ProviderRouter.requireAdmittedRoute`. The lazy Chat
 route for a part's model call uses the same check. The admitted model's
 catalog row says what that model can take (`ModelAdmission.Capabilities`:
-context length, images, tools, thinking levels). Structured chat binds the
+context length, images, tool format, thinking levels). The model and adapter
+must both accept pictures or native calls for the agent to send them. Models
+without native tools use the same text protocol as the CLI adapters. Structured chat binds the
 admission `requireAdmittedRoute` returns, filled from the row that check matched,
-so the turn reads the catalog once. A thought or helper that binds a route
+so the turn reads the catalog once. A thought or return keeps the route checked
+before the work was claimed, including its capabilities. A saved admission or
+explicit request takes precedence over that check. A thought or helper that binds a route
 without that check reads the same row through the listed first-party spelling
 (dated and undated names of one model are the same row; OpenRouter matches
 exactly). Capabilities are outside the admission's equality and its saved form,
 so a resumed turn reads them again. `ContextBudgetPolicy` takes the turn's window
 from them, and the turn's own history fitting uses that window every round. Before dispatch, Google and DeepSeek check
 the request's API key against routing's saved credential verdict, including for
-parts that explicitly select a surface. `ProviderSurfaceGroups` names
+parts that explicitly select a surface. Catalog rows stay typed through routing.
+OpenRouter checks the key and its matching catalog together after any hold.
+The current row checks availability, Think and any required native tools or pictures.
+`ProviderSurfaceGroups` names
 the shared Chat, Work, and Memory and mind choices. Dependent operations read the
 admission or its failure. Independent groups can keep working.
 
@@ -96,11 +104,13 @@ The built-in Flash and Pro descriptors supply fields missing from ID-only
 lists. DeepSeek's stated context window, output ceiling, input modalities,
 and thinking levels take precedence when present. Flash can take images and
 Pro has text input according to the built-in descriptors. The admitted
-model's catalog determines what the transport sends. A provider default of
-`none` turns thinking off. DeepSeek uses the shared call-bound reasoning
-profile and requires a `reasoning_content` field on every assistant row.
-The shared encoder fills that field with an empty string when no live tool-call
-reasoning is held. See [the turn's request assembly](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled).
+model's catalog determines what the transport sends. When the requested output allowance would
+consume the entire window, the request leaves the output length to DeepSeek and fitting reserves
+no explicit output allowance. A provider default of
+`none` turns thinking off. DeepSeek takes back the reasoning its
+message holds and requires a `reasoning_content` field on every assistant row.
+The shared encoder fills that field with an empty string when the message holds
+none. See [the turn's request assembly](ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled).
 
 Cloud speech reads Chat's provider from `chatRouteProvider()` and uses that
 provider's declared speech model.
@@ -118,6 +128,16 @@ provider limits with the build's effective contract. Without a complete
 account list, `FirstPartyModelDiscovery` can describe shipped rows with
 `offered:false`. See [Provider settings](SETTINGS.md#mac--control--providers)
 for the picker behavior.
+
+Saving a key starts discovery for that account. OpenRouter and Moonshot share the missing or
+outdated list check on launch and when reading Providers. A blank Chat choice can take up a
+connected account while the list is loading. Model validation applies once a model is named.
+OpenRouter rows need text input and output, a positive window and readable controls. A partial list
+offers its usable rows and cannot establish that a missing model is gone. An unreadable or wholly
+unusable list fails the refresh. Connection checks that read a model list use the provider’s decoder
+for both draft and saved keys. An unreadable list fails the check. If saving a decoded list fails,
+the check passes with a warning. Checking a draft key publishes neither a model list nor a saved verdict.
+
 `ProviderRouter` validates Think against a catalog row for the
 model. `ModelSlot` can retain a saved or inherited model on an unoffered
 shipped row before the account lists it. A Fast-only save skips model
@@ -132,7 +152,9 @@ parse as finite positive seconds. For optional fields, JSON null means
 omission. `OAuthTokenManager` serializes refresh by credential and checks the
 saved state before committing the result.
 
-## 6. One agent across every surface
+<a id="6-one-agent-across-every-surface"></a>
+
+## One agent across every surface
 
 `MacChatTurnRuntime` owns admission from the Mac composer. `BodyFaceProcess`
 mounts the renderer and `BodyFaceConnection` carries typed acts, observations

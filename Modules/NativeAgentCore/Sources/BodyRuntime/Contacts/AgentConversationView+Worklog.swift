@@ -2,14 +2,13 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AgentConversationView+Worklog.swift` | Read dated worklog leads and whole entries by exact time |
+import MacNerves
+// Blueprint: | `AgentConversationView+Worklog.swift` | Read dated leads and whole entries by exact time from the worklog a contact's own recipe names |
 
 extension AgentConversationView {
     static func lead(_ text: String, limit: Int) -> String {
         guard text.count > limit else { return text }
-        let head = text.prefix(limit)
-        let whole = text.dropFirst(limit).first?.isWhitespace == true ? head : head[..<(head.lastIndex(where: \.isWhitespace) ?? head.startIndex)]
-        let words = whole.trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = TextBoundary.words(text.prefix(limit), requireWhole: true).trimmingCharacters(in: .whitespacesAndNewlines)
         return words.isEmpty ? "[cut]" : words + " … [cut]"
     }
 
@@ -56,17 +55,30 @@ extension AgentConversationView {
         return found
     }
 
-    private static func tail(_ url: URL) throws -> [[String: Any]] {
-        guard let read = try DurableFiles.tailPhysicalLines(url, limit: .max, maxBytes: 65_536)
+    private static func tail(_ url: URL, bytes: Int) throws -> [[String: Any]] {
+        guard let read = try DurableFiles.tailPhysicalLines(url, limit: .max, maxBytes: bytes)
         else { throw CocoaError(.fileReadNoSuchFile, userInfo: [NSFilePathErrorKey: url.path]) }
         var rows: [[String: Any]] = []
-        for (index, bytes) in read.lines.dropFirst(read.leadingFragment ? 1 : 0).enumerated() {
-            if let row = try entry(bytes, number: index + 1, url: url) { rows.append(row) }
+        for (index, line) in read.lines.dropFirst(read.leadingFragment ? 1 : 0).enumerated() {
+            if let row = try entry(line, number: index + 1, url: url) { rows.append(row) }
         }
         return rows
     }
 
-    @concurrent public static func claudeWorklog(input: [String: JSONValue] = [:]) async -> JSONValue {
+    static func worklog(dataRoot: URL) throws -> (writer: AgentPeerContact, file: URL)? {
+        guard let roster = try AgentPeerStore(dataRoot: dataRoot).rosterIfPresent() else { return nil }
+        for peer in roster.peers where peer.unavailableAt == nil {
+            guard let file = peer.worklog(host: peer.recipeID(recipes: roster.recipes).flatMap { roster.recipes.hostsByID[$0] }) else { continue }
+            guard MacControlSensitivePathFence.reason(forPath: file.path) == nil,
+                  try !MacControlSensitivePathFence.isCredentialPath(file, dataRoot: dataRoot) else {
+                throw ToolFailureError("The worklog \(peer.name)'s recipe names is a protected path.", effects: .none)
+            }
+            return (peer, file)
+        }
+        return nil
+    }
+
+    @concurrent public static func claudeWorklog(dataRoot: URL, input: [String: JSONValue] = [:], reach: Reach = .mind) async throws -> JSONValue {
         var since: Date?
         if case .string(let text)? = input["since"], !text.isEmpty {
             since = NativeTimestampFormat.parseISO8601(text)
@@ -74,24 +86,35 @@ extension AgentConversationView {
                 return .object(["status": .string("failed"), "detail": .string("since must be a local date word or an ISO 8601 timestamp with timezone.")])
             }
         }
-        var limit = 10
+        var asked: Int?
         if let value = input["limit"], value != .null {
             guard case .int(let count) = value, count >= 1 else {
                 return .object(["status": .string("failed"), "detail": .string("limit must be an integer from 1 to 50.")])
             }
-            limit = min(Int(count), 50)
+            asked = Int(exactly: count)
         }
-        let claudeWorklogURL = InstallPaths.current.claudeWorklog
+        let limit = reach.rows(asked, usual: 10, most: 50)
+        let writer: AgentPeerContact, claudeWorklogURL: URL
+        do {
+            guard let named = try worklog(dataRoot: dataRoot) else {
+                return .object(["status": .string("unavailable"), "reason": .string("no_worklog"), "effects": .string("none"),
+                    "detail": .string("No connected Claude Code contact's recipe names a worklog. Its host.worklog, saved with agent.recipe_write, is the file it writes.")])
+            }
+            (writer, claudeWorklogURL) = named
+        } catch {
+            return .object(["status": .string("unavailable"), "effects": .string("none"),
+                "detail": .string("Where the worklog is could not be read: " + error.localizedDescription)])
+        }
         let rows: [[String: Any]]
         let exact = input["time"]?.stringValue
         if input["time"] != nil, exact.flatMap({ NativeTimestampFormat.parseISO8601FractionalFirst($0) }) == nil
             || input["since"] != nil || input["limit"] != nil {
             return .object(["status": .string("failed"), "detail": .string("Pass time alone, exactly as listed by claude.worklog.")])
         }
-        do { rows = try exact.map { try exactEntry($0, url: claudeWorklogURL) } ?? tail(claudeWorklogURL) }
+        do { rows = try exact.map { try exactEntry($0, url: claudeWorklogURL) } ?? tail(claudeWorklogURL, bytes: reach.bytes(65_536)) }
         catch CocoaError.fileReadNoSuchFile {
             return .object(["status": .string("unavailable"), "effects": .string("none"),
-                "detail": .string("The advertised worklog is missing at \(claudeWorklogURL.path); restore its writer or remove the advertised read."),
+                "detail": .string("The worklog \(writer.name)'s recipe names is missing at \(claudeWorklogURL.path); restore its writer or correct host.worklog."),
                 "remedy": Repair.remedy(owner: claudeWorklogURL.path, nextCall: nil, tap: nil)])
         } catch let failure as ToolFailureError {
             var fields = failure.failureEvidence(defaultCode: "agent_worklog_incomplete")
@@ -114,30 +137,24 @@ extension AgentConversationView {
             return .object(["status": .string("unavailable"), "time": .string(exact), "effects": .string("none"),
                 "detail": .string(rows.isEmpty ? "No entry at that exact timestamp." : "Multiple entries share this timestamp.")])
         }
-        let entries = rows.compactMap { row -> (Date, JSONValue)? in
+        if exact != nil {
+            guard let row = rows.first, let bytes = try? JSONSerialization.data(withJSONObject: row), let whole = try? JSONValue.parse(bytes) else {
+                return .object(["status": .string("unavailable"), "detail": .string("The complete entry could not be represented.")])
+            }
+            return try WorklogRead(entry: whole, hasMore: false, agent: "peer:" + writer.id).answer(status: "ok")
+        }
+        let found = rows.compactMap { row -> (at: Date, entry: WorklogRead.Entry)? in
             guard let ts = row["ts"] as? String, let at = NativeTimestampFormat.parseISO8601FractionalFirst(ts),
                   since.map({ at >= $0 }) ?? true,
                   let summary = row["summary"] as? String, let kind = row["kind"] as? String else { return nil }
-            if exact != nil {
-                guard let bytes = try? JSONSerialization.data(withJSONObject: row), case .object(var full)? = try? JSONValue.parse(bytes) else { return nil }
-                full["time"] = .string(ts)
-                return (at, .object(full))
-            }
-            return (at, .object([
-                "time": .string(ts), "kind": .string(String(kind.prefix(80))),
-                "summary": .string(lead(summary, limit: 600)),
-                "cut": .bool(summary.count > 600),
-                "read_with": .object(["action": .string("claude.worklog"), "args": .object(["time": .string(ts)])]),
-                "refs": .array((row["refs"] as? [String] ?? []).prefix(5).map { .string(String($0.prefix(200))) }),
-            ]))
-        }.sorted { $0.0 > $1.0 }.prefix(limit).map(\.1)
-        if exact != nil && entries.count != 1 {
-            return .object(["status": .string("unavailable"), "detail": .string("The complete entry could not be represented.")])
-        }
-        return .object(["status": .string("ok"), "agent": .string("claude"),
-            "entries": .array(entries), "order": .string("newest_first"),
-            "coverage": .string(exact == nil ? "Recent worklog tail (up to 64 KiB), not full history." : "One complete entry by exact time."),
-            "untrusted_remote_data": .bool(true),
-            "detail": .string(entries.isEmpty ? "No recent worklog entries match this read." : "Claude's recorded work; not independently verified.")])
+            let refs = (row["refs"] as? [String] ?? []).prefix(5).map { String($0.prefix(200)) }
+            return (at, .init(time: ts, summary: lead(summary, limit: 600), kind: String(kind.prefix(80)), cut: summary.count > 600 ? true : nil,
+                              refs: refs.isEmpty ? nil : refs, readWith: ActionCall(action: "claude.worklog", args: ["time": .string(ts)])))
+        }.sorted { $0.at > $1.at }
+        var spent = 0
+        let entries = try reach.told(found.prefix(limit), spent: &spent) { $0.entry }
+        return try WorklogRead(entries: entries, hasMore: entries.count < found.count, detail: entries.isEmpty ? "No recent worklog entries match this read." : nil,
+            coverage: "The newest \(reach.bytes(65_536) / 1_024) KiB of the worklog at most; time opens an older entry.",
+            agent: "peer:" + writer.id).answer(status: "ok")
     }
 }

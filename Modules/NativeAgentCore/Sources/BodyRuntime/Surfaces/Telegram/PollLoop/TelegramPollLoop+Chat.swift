@@ -14,25 +14,25 @@ extension TelegramPollLoop {
         message: TelegramMessage,
         text: String,
         sessionId: String,
-        prepare: @Sendable (TelegramTurnProgressCardDriver) async throws -> (
+        prepare: @Sendable (TelegramTurnProgressCardDriver, TelegramUpdate) async throws -> (
             text: String, attachments: [TelegramMediaAttachment], receiptKind: String,
             context: TelegramChatAttemptContext)?
-    ) async -> String? {
+    ) async {
         let inbox = TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot)
-        await turnCoordinator.beginUpdateProcessing(update.updateId)
+        let processing: TelegramUpdateClaim
         do {
-            let processing = try await inbox.transition(
+            processing = try await inbox.transition(
                 updateId: update.updateId, from: [.processing], to: .processing,
                 assistantRunId: turnId.uuidString, assistantSessionId: sessionId, resolvedSessionId: sessionId)
             guard processing.phase == .processing else {
                 await turnCoordinator.endUpdateProcessing(update.updateId)
-                return nil
+                return
             }
         } catch {
             await turnCoordinator.endUpdateProcessing(update.updateId)
             await recordError(context: "queued_update_start", error: String(describing: error),
                 update: update, message: message, text: text)
-            return nil
+            return
         }
         let card = await makeTurnProgressCard(destination: message.destination, turnId: turnId,
             errorContext: "turn_card", update: update, message: message, text: text)
@@ -40,29 +40,29 @@ extension TelegramPollLoop {
             do { _ = try await inbox.transition(updateId: update.updateId, from: [.processing], to: .outcomeUnknown) }
             catch { await recordError(context: "turn_card_claim", error: String(describing: error), update: update, message: message) }
             await turnCoordinator.endUpdateProcessing(update.updateId)
-            return nil
+            return
         }
         await card.start()
+        let typing = await startTypingHeartbeat(destination: message.destination)
         let delivery = makeAssistantDelivery(destination: message.destination, draftKey: turn.id, turn: turn,
             errorContext: "send_reply", update: update, message: message, text: text)
-        var preparedText: String?
         var readBy: String?
         var silent = false
         var interrupted = false
         do {
             if ChatCancelFlag.isRaised(ChatCancelFlag.stop(on: turn)) { throw CancellationError() }
-            guard let prepared = try await prepare(card) else {
+            guard let prepared = try await prepare(card, processing.update) else {
+                await typing.stop()
                 await turnCoordinator.endUpdateProcessing(update.updateId)
-                return nil
+                return
             }
-            preparedText = prepared.text
             await card.transition(.working(action: nil))
             try Task.checkCancellation()
-            let (reply, imagePaths, readingTurn) = try await runChatHandler(
-                destination: message.destination, text: prepared.text, attachments: prepared.attachments,
+            let (reply, files, readingTurn) = try await runChatHandler(
+                destination: message.destination, text: prepared.text, attachments: prepared.attachments, typing: typing,
                 progress: makeProgressSink(delivery: delivery, card: card), context: prepared.context)
             readBy = readingTurn
-            if readingTurn == nil, reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, imagePaths.isEmpty {
+            if readingTurn == nil, reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, files.isEmpty {
                 silent = try TurnRunner.silentTurn(
                     dataRoot: dataRoot, sessionId: sessionId, runId: turnId.uuidString) != nil
             }
@@ -76,8 +76,8 @@ extension TelegramPollLoop {
                 await delivery.stop()
                 await card.transition(.completed(summary: "Ended silently"))
                 await recordReceipt(kind: "silence", update: update, message: message, text: prepared.text, reply: "")
-            } else if !reply.isEmpty || !imagePaths.isEmpty {
-                switch await delivery.finalize(reply: reply, imagePaths: imagePaths) {
+            } else if !reply.isEmpty || !files.isEmpty {
+                switch await delivery.finalize(reply: reply, files: files) {
                 case .held: break
                 case .delivered:
                     await recordReceipt(kind: prepared.receiptKind, update: update, message: message, text: prepared.text, reply: reply)
@@ -98,6 +98,7 @@ extension TelegramPollLoop {
                     update: update, message: message, text: text)
             }
         } catch is CancellationError {
+            await typing.stop()
             let held = await turnCoordinator.shutdownInterruptedTurn(turn: turn)
             interrupted = held
             let failure = ChatCancelFlag.readFailure(ChatCancelFlag.stop(on: turn))
@@ -108,6 +109,7 @@ extension TelegramPollLoop {
                     text: text, reply: held ? "(Telegram turn interrupted by shutdown.)" : "(Telegram turn stopped.)")
             }
         } catch {
+            await typing.stop()
             FileHandle.standardError.write(Data("""
                 TelegramPollLoop: chat handler failed for update \(update.updateId): \
                 \(TurnSecretRedactor.redactText(String(describing: error)))\n
@@ -133,19 +135,18 @@ extension TelegramPollLoop {
                     await turnCoordinator.endUpdateProcessing(update.updateId)
                     return
                 }
-                let saved = try await retainedAssistantDelivery(for: inbox.claim(updateId: update.updateId))
-                let failedBeforeAnswer = try inbox.claim(updateId: update.updateId).failedBeforeAnswer
+                let claim = try inbox.claim(updateId: update.updateId)
+                let saved = try await retainedAssistantDelivery(for: claim)
                 let phase = await card.snapshot().state.phase
                 _ = try await inbox.transition(updateId: update.updateId, from: [.processing],
-                    to: saved == nil && phase == .canceled && !interrupted ? .stopped : saved?.isDelivered == true ? (failedBeforeAnswer
-                        ? .failedBeforeAnswer : .completed) : saved?.outcomeUnknown == true ? .sentUnconfirmed : .outcomeUnknown)
+                    to: saved == nil && phase == .canceled && !interrupted ? .stopped : saved?.isDelivered == true ? (claim.failedBeforeAnswer
+                        ? .failedBeforeAnswer : .completed) : saved?.isUnconfirmed == true ? .sentUnconfirmed : .outcomeUnknown)
             } catch {
                 await recordError(context: "queued_update_complete", error: String(describing: error),
                     update: update, message: message, text: text)
             }
             await turnCoordinator.endUpdateProcessing(update.updateId)
         }
-        return preparedText
     }
 
 }

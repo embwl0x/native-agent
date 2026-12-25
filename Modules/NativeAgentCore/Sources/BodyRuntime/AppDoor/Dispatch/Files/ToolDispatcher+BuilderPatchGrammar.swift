@@ -216,7 +216,7 @@ extension ToolDispatcher {
                 "effects": .string(effects),
                 "tool": .string("apply_patch"),
                 "reason": .string(reason),
-                "runId": .string(runId),
+                "run_id": .string(runId),
                 "patch_format": .string("range_less_unified_context"),
                 "audit_path": .string(auditURL.path),
                 "fix": .string("Retry with a normal unified diff containing @@ -old,+new hunk ranges, or make the context block unique."),
@@ -305,24 +305,10 @@ extension ToolDispatcher {
             "outer_sandbox_policy": "not_applicable",
         ]
         let (auditURL, auditErr) = builderWriteAudit(runId: runId, entry: auditEntry, dataRoot: dataRoot)
-        var env: [String: JSONValue] = [
-            "status": .string("completed"),
-            "tool": .string("apply_patch"),
-            "runId": .string(runId),
-            "exit_code": .int(0),
-            "process_exit_code": .int(0),
-            "stdout": .string(changedFiles.isEmpty ? "No file content changed." : "Applied context patch to \(changedFiles.joined(separator: ", "))"),
-            "stderr": .string(""),
-            "durationMs": .int(Int64(durationMs)),
-            "cwd": .string(cwd),
-            "patch_format": .string("range_less_unified_context"),
-            "changed_files": .array(changedFiles.map { .string($0) }),
-            "sandboxed": .bool(false),
-            "sandbox_mode": .string("swift_context_patch"),
-            "outer_sandbox_policy": .string("not_applicable"),
-            "audit_path": .string(auditURL.path),
-        ]
-        if let auditErr { env["audit_error"] = .string(auditErr) }
-        return .object(env)
+        return ProcessRun(
+            stdout: changedFiles.isEmpty ? "No file content changed." : "Applied context patch to \(changedFiles.joined(separator: ", "))",
+            stderr: "", exitCode: 0, changedFiles: changedFiles, cwd: cwd, patchFormat: "range_less_unified_context", runId: runId, tool: "apply_patch",
+            durationMs: durationMs, ran: true, sandboxed: false, sandboxMode: "swift_context_patch", auditPath: auditURL.path, auditError: auditErr)
+            .told(status: "completed")
     }
 }

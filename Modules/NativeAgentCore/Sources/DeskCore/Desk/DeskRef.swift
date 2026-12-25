@@ -61,7 +61,10 @@ public enum DeskRefKind: Sendable, Equatable {
         case .ghIssue: self = .ghIssue(repo: try requiredString("repo"), number: try number(), title: string("title"), status: string("status"))
         case .ghPr:
             self = .ghPr(repo: try requiredString("repo"), number: try number(), title: string("title"), status: string("status"), checks: string("checks"))
-        case .url: self = .url(url: try requiredString("url"), title: string("title"))
+        case .url:
+            let url = try requiredString("url")
+            let made = request ? DeskThing.madeRef(url) : nil
+            self = .url(url: made.map { DeskPiece.scheme + $0 } ?? url, title: string("title"))
         case .agent: self = .agent(name: try requiredString("name"), handoffId: string("handoffId"), sessionId: string("sessionId"))
         case .approval: self = .approval(id: try requiredString("id"), status: string("status"))
         case .trace: self = .trace(id: try requiredString("id"), kind: string("traceKind"))
@@ -175,7 +178,8 @@ public struct DeskRef: Sendable, Equatable {
         return .object(obj)
     }
 
-    public static func fromJSON(_ value: JSONValue) -> DeskRef? {
+    public static func fromJSON(_ saved: JSONValue) -> DeskRef? {
+        let value = DeskAim.reworded(saved)
         guard case .object(let obj) = value, let token = obj["kind"]?.stringValue,
               let tag = DeskRefKind.Tag(rawValue: token),
               let refId = obj["refId"]?.stringValue, !refId.isEmpty,

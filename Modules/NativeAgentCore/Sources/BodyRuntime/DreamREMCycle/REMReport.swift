@@ -24,7 +24,6 @@ public struct REMReport: Sendable, Codable, Equatable {
     public var provenanceUnavailableKept: Int?
     public var unavailableDreamSections: [String]?
     public var reflectionMaterial: [String: CognitiveReflectionCause] = [:]
-    var completionEvidence: Experience.Ref? = nil
 
     private enum CodingKeys: String, CodingKey {
         case proposalsGenerated, evidenceDatesMin, tombstoneSkips, growthMDEvicted, archivedEntries

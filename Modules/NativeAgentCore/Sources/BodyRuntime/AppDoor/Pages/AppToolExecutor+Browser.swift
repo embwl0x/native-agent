@@ -25,16 +25,24 @@ extension AppToolExecutor {
             && (Self.chromePageActions.contains(actionId)
                 || ["browser.chrome_snapshot", "browser.chrome_look", "browser.chrome_media", "browser.chrome_close_tab"].contains(actionId))
         let preview = previews ? ChromeScreenPreviewCall() : nil
+        let result: JSONValue
         do {
-            let result = try await runBrowserToolCall(actionId: actionId, input: input, surface: surface, turn: turn,
+            result = try await runBrowserToolCall(actionId: actionId, input: input, surface: surface, turn: turn,
                 execution: execution, preview: preview)
-            preview?.didReturn(result)
-            if let preview { await publishChromeScreenPreview(preview, actionId: actionId, surface: surface, turn: turn, execution: execution) }
-            return result
         } catch {
-            if let preview { await publishChromeScreenPreview(preview, actionId: actionId, surface: surface, turn: turn, execution: execution) }
+            showChromePreview(preview, actionId: actionId, surface: surface, turn: turn, execution: execution)
             throw error
         }
+        preview?.didReturn(result)
+        showChromePreview(preview, actionId: actionId, surface: surface, turn: turn, execution: execution)
+        return actionId == "browser.chrome_snapshot" && execution.lookSource == "app" ? result : try BrowserAnswers.answer(actionId, result)
+    }
+
+    private func showChromePreview(_ call: ChromeScreenPreviewCall?, actionId: String, surface: String, turn: Turn,
+        execution: AppActionExecution) {
+        guard let call, call.attempted else { return }
+        let ended = Date()
+        Task { await publishChromeScreenPreview(call, ended: ended, actionId: actionId, surface: surface, turn: turn, execution: execution) }
     }
 
     private func runBrowserToolCall(actionId: String, input: [String: JSONValue], surface: String, turn: Turn,
@@ -83,37 +91,84 @@ extension AppToolExecutor {
                 input.merge(saved) { _, stored in stored }
             }
         }
-        if let refusal = resolveChromeTarget(actionId, &input, turn: turn, execution: execution) { return refusal }
+        let terms = Self.chromeTerms(input, tool: actionId, turn: turn)
+        if let terms { input["tab_id"] = .int(terms.tab); input["expected_user_sequence"] = nil }
+        if terms == nil || fields != nil, let refusal = resolveChromeTarget(actionId, &input, turn: turn, execution: execution) { return refusal }
+        if !dryRun, Self.chromePageActions.contains(actionId) || actionId == "browser.chrome_media",
+           let tab = Self.chromeTabID(input["tab_id"]) ?? (actionId == "browser.chrome_navigate" ? nil
+               : ChromeConversationTabs.of(securityCenter.dataRoot).current(turn.verifiedSessionID)) { ChromePageMirror.usedBeyondReading(tab) }
         if !dryRun, let fields {
             return try await runChromeFieldsCall(actionId: actionId, input: input, fields: fields, direct: direct, surface: surface, turn: turn,
-                run: run)
+                execution: execution, run: run)
+        }
+        var waitNotRead: String?
+        if actionId == "browser.chrome_wait" {
+            input["__chrome_wait_page"] = nil
+            if direct {
+                waitNotRead = await chromeFollowUpCheck("browser.chrome_snapshot", surface: surface, turn: turn).stop
+                if waitNotRead == nil { input["__chrome_wait_page"] = Self.chromeWaitPage(input) }
+            }
         }
         let lastRead = ChromePageMirror.page(tab: Self.chromeTabID(input["tab_id"]), dataRoot: securityCenter.dataRoot, session: turn.verifiedSessionID)
         let before = actionId == "browser.chrome_keypress"
             ? lastRead.flatMap { $0.snapshotID == input["snapshot_id"]?.scalarText ? $0 : nil }
             : actionId == "browser.chrome_scroll" ? lastRead : nil
-        let result = try await run(actionId, input)
-        let projection = ChromePageText.project(result, turn: turn)
+        let (result, went) = try await pressChrome(chromePressing(actionId, input, surface: surface, turn: turn), run: run)
+        guard went else { return result }
+        let readOnlyTab = Self.chromeTabID(result.objectValue?["tabId"]).flatMap { tab in
+            ChromePageMirror.reading(tab).map { (tab: tab, id: $0) }
+        }
+        let projection = ChromePageText.project(result, turn: turn, sourceOnly: actionId == "browser.chrome_snapshot" && readOnlyTab != nil)
         mirrorChromePage(result, projection: projection, turn: turn, closedBy: actionId)
         guard case .object(var obj) = result else {
             return result
         }
         if let mode = obj["read_mode"]?.scalarText, ["picture", "none"].contains(mode) { return result }
         if direct, actionId == "browser.chrome_snapshot", let page = projection.text {
-            return try await browserSenseRead(snapshot: result, raw: .string(page), input: input, projection: projection, turn: turn, execution: execution)
+            let reading = readOnlyTab
+            let note = reading == nil ? chromeTabNote(Self.chromeTabID(obj["tabId"]), turn: turn) : nil
+            let shown = [page, note].compactMap { $0 }.joined(separator: "\n")
+            let view = try await browserSenseRead(snapshot: result, raw: .string(shown), input: input, projection: projection, turn: turn, execution: invocation)
+            guard let reading, case .object(let read) = view else { return view }
+            return .object(read.merging(await closeReadOutTab(reading.tab, reading: reading.id, read: read, turn: browserTurn, execution: invocation)) { _, settled in settled })
         }
+        let click = actionId == "browser.chrome_click" || actionId == "browser.chrome_double_click"
+        let link = click && obj["outcome"] == .string("succeeded") ? await openChromeLink(&obj, surface: surface, turn: turn, run: run) : nil
         if direct, Self.chromePageActions.contains(actionId),
            actionId != "browser.chrome_wait" || obj["outcome"] != .string("refused"),
            case .object(let receipt)? = obj["receipt"], case .int(let tab)? = receipt["tabId"] {
-            let click = actionId == "browser.chrome_click" || actionId == "browser.chrome_double_click"
-            let readsNavigation = click || actionId == "browser.chrome_navigate"
-            let fresh = await freshChromePage(after: actionId, tab: tab,
-                sequence: receipt["userSequence"], input: input, surface: surface,
-                navigationDocument: readsNavigation ? obj["documentId"] : nil,
-                navigationURL: readsNavigation ? obj["url"] : nil,
-                navigationTimingOrigin: actionId == "browser.chrome_navigate" ? receipt["timings"]?.objectValue?["startedAtMs"] : nil,
-                scrollCursor: actionId == "browser.chrome_scroll" ? obj["readCursor"] : nil, turn: turn, run: run)
-            obj = Self.chromeNavigationReadTiming(obj, snapshot: fresh.snapshot)
+            let readTab = link.flatMap { Self.chromeTabID($0["tabId"]) } ?? tab
+            let readsNavigation = click || ["browser.chrome_navigate", "browser.chrome_keypress"].contains(actionId)
+            let arrived = link ?? obj
+            let research = actionId == "browser.chrome_navigate" && execution.invocation.readOccasion != nil
+            let reading = research ? ChromePageMirror.openToRead(tab) : nil
+            let fresh: ChromeReadback
+            if actionId == "browser.chrome_wait" {
+                fresh = waitedChromePage(obj.removeValue(forKey: "page"), notRead: waitNotRead, turn: turn)
+            } else if actionId == "browser.chrome_navigate", arrived["outcome"] != .string("succeeded") {
+                fresh = (nil, "I couldn't confirm the requested document.", nil, arrived["error"])
+            } else {
+                fresh = await freshChromePage(after: actionId, tab: readTab,
+                    sequence: link?["userSequence"] ?? receipt["userSequence"], input: input, surface: surface,
+                    navigationDocument: readsNavigation ? arrived["documentId"] : nil,
+                    navigationURL: readsNavigation ? arrived["url"] : nil,
+                    navigationTimingOrigin: actionId == "browser.chrome_navigate" ? receipt["timings"]?.objectValue?["startedAtMs"] : nil,
+                    scrollCursor: actionId == "browser.chrome_scroll" ? obj["readCursor"] : nil, sourceOnly: research, turn: turn, run: run)
+            }
+            obj = Self.chromeFollowed(Self.chromeNavigationReadTiming(obj, snapshot: fresh.snapshot ?? fresh.failure), snapshot: fresh.snapshot)
+            obj["page_error"] = fresh.failure
+            if execution.invocation.readOccasion == "web.search", let reading {
+                if obj["outcome"] == .string("succeeded") {
+                    let capture = await captureSearch(fresh, tab: tab, reading: reading, navigation: arrived, sequence: receipt["userSequence"],
+                        surface: surface, turn: browserTurn, execution: execution)
+                    obj["page"] = capture.page
+                    obj["links"] = capture.links
+                }
+                obj.merge(await closeReadOutTab(tab, reading: reading, read: nil, turn: browserTurn, execution: execution,
+                    sequence: receipt["userSequence"])) { _, settled in settled }
+                try Task.checkCancellation()
+                return .object(obj)
+            }
             var page = fresh.text
             if actionId == "browser.chrome_scroll", let before {
                 let viewportChanged: Bool?
@@ -124,31 +179,34 @@ extension AppToolExecutor {
                 } else {
                     viewportChanged = nil
                 }
-                page = Self.onlyNewRows(page, before: before.text, viewportChanged: viewportChanged).text
+                if let projection = fresh.projection, projection.text == page {
+                    let joined = Self.joinScrolledRows(page, rows: projection.rows, before: before, viewportChanged: viewportChanged,
+                        scrolled: obj, snapshot: fresh.snapshot)
+                    page = joined.text
+                    obj["window"] = joined.window
+                }
             }
+            let snapshot = fresh.snapshot?.objectValue
+            if snapshot != nil, !research, let note = chromeTabNote(readTab, turn: turn) { page += "\n" + note }
             let displayed: JSONValue
             if case .object(let read)? = fresh.snapshot, let mode = read["read_mode"]?.scalarText, ["picture", "none"].contains(mode) {
                 displayed = .object(read)
             } else if let snapshot = fresh.snapshot {
-                displayed = try await browserSenseRead(snapshot: snapshot, raw: .string(page), input: input, projection: fresh.projection, turn: turn,
-                    execution: execution)
+                do {
+                    displayed = try await browserSenseRead(snapshot: snapshot, raw: .string(page), input: input, projection: fresh.projection, turn: turn,
+                        execution: invocation)
+                } catch {
+                    displayed = SenseDoor.signedRaw(.string(page), line: "raw view · builtin-chrome · its sense could not read it: " + error.localizedDescription)
+                }
             } else {
                 displayed = SenseDoor.signedRaw(.string(page), line: "raw view · builtin-chrome · action readback unavailable")
             }
-            if obj["outcome"] == .string("succeeded") {
-                if click {
-                    let verb = actionId == "browser.chrome_click" ? "Click" : "Double click"
-                    let qualifiers = obj["transitionQualifiers"]?.arrayValue
-                    let redirects = qualifiers?.compactMap(\.stringValue).filter { $0 == "client_redirect" || $0 == "server_redirect" } ?? []
-                    if !redirects.isEmpty {
-                        obj["readback_note"] = .string("\(verb) was followed by a redirect (\(redirects.joined(separator: ", "))).")
-                    } else if obj["targetChanged"] == .bool(true) {
-                        obj["readback_note"] = .string("\(verb) changed the target control.")
-                    } else if qualifiers != nil, case .string? = obj["documentId"], case .string? = obj["url"] {
-                        obj["readback_note"] = .string("Chrome committed a navigation after the \(verb.lowercased()).")
-                    } else {
-                        obj["readback_note"] = .string("\(verb.lowercased()) unverified: the page acknowledged it. Check before repeating it.")
-                    }
+            if click || actionId == "browser.chrome_keypress", obj["outcome"] == .string("outcome_unknown") {
+                obj["readback_note"] = .string(Self.chromeClickNote(click ? "Click" : "Key", obj))
+            } else if obj["outcome"] == .string("succeeded") {
+                if click || (actionId == "browser.chrome_keypress" && (obj["consequence"] ?? .string("none_seen")) != .string("none_seen")) {
+                    let verb = actionId == "browser.chrome_click" ? "Click" : click ? "Double click" : "Key"
+                    obj["readback_note"] = .string(Self.chromeClickNote(verb, obj))
                 } else if actionId == "browser.chrome_keypress", let before, Self.chromePageUnchanged(before: before.text, after: page) {
                     obj["readback_note"] = .string("keypress unverified: it reached the page but nothing in the part read moved or changed; "
                         + "it may have acted elsewhere, so check before repeating it. To move down the page, call browser.chrome_scroll{delta_y}.")
@@ -156,15 +214,21 @@ extension AppToolExecutor {
                     obj["readback_note"] = .string(Self.chromeReceiptLine(actionId, obj))
                 }
             }
-            if !page.hasPrefix("No page attached"), !page.hasPrefix("The fresh page could not"),
+            if snapshot != nil,
                case .object(var receipt)? = obj["receipt"], receipt["retry"] == .string("fresh_snapshot_required") {
                 receipt.removeValue(forKey: "retry"); obj["receipt"] = .object(receipt)
             }
             obj["page"] = displayed
+            if research, var served = displayed.objectValue, served["snapshot_id"] != nil, let projection = fresh.projection {
+                served["text"] = projection.text.map(JSONValue.string)
+                served["document_id"] = snapshot?["documentId"]
+                obj["page"] = .object(served)
+            }
+            if let reading {
+                let read = obj["outcome"] == .string("succeeded") ? displayed.objectValue : nil
+                obj.merge(await closeReadOutTab(tab, reading: reading, read: read, turn: browserTurn, execution: invocation)) { _, settled in settled }
+            }
         }
-        obj["tool"] = .string(actionId)
-        obj["provider_alias"] = .string(Self.providerAlias(for: actionId))
-        obj["surface"] = .string(surface)
         if opened, !Task.isCancelled, var capture = visibleRead?.capture, let text = capture.text,
            let final = try? BrowserActionRoutes.ValidBrowserURL(capture.nav.url) {
             let admission = await chromeFollowUpCheck("browser.read_text", surface: surface, turn: turn)
@@ -189,23 +253,44 @@ extension AppToolExecutor {
                 actionID: actionId, visibleCapture: visibleRead?.capture, turn: turn, execution: execution)
         }
         if !dryRun, actionId == "browser.chrome_snapshot" {
-            return try await browserSenseRead(snapshot: result, raw: .object(obj), input: input, projection: projection, turn: turn, execution: execution)
+            return try await browserSenseRead(snapshot: result, raw: .object(obj), input: input, projection: projection, turn: turn, execution: invocation)
         }
         return .object(obj)
     }
 
-    private func publishChromeScreenPreview(_ call: ChromeScreenPreviewCall, actionId: String, surface: String,
+    private func closeReadOutTab(_ tab: Int64, reading: UUID, read: [String: JSONValue]?, turn: Turn,
+        execution: AppActionExecution, sequence: JSONValue? = nil) async -> [String: JSONValue] {
+        let readOut = execution.invocation.readOccasion == "web.search" || ["completed", "partial", "blocked"].contains(read?["status"]?.stringValue ?? "")
+            && read?["has_more"] != .bool(true) && read?["still_arriving"] == nil
+        var left: [String: JSONValue] = ["tab_left_open": .int(tab)]
+        guard readOut || Task.isCancelled, ChromePageMirror.claimToClose(tab, reading) else { return left }
+        do {
+            let input: [String: JSONValue] = ["tab_id": .int(tab), "expected_user_sequence": sequence ?? .null]
+            let closed = try await settle { [self] in
+                try await browserActionRunner("browser.chrome_close_tab", false, input, turn, execution)
+            }
+            if closed.objectValue?["tabClosed"] == .bool(true) {
+                ChromePageMirror.tabClosed(tab)
+                return ["tab_closed": .bool(true)]
+            }
+            left["tab_close_error"] = .string("Tab \(tab) was not confirmed closed: "
+                + (ChatToolOutcome.explanation(closed) ?? "Chrome did not say that it closed."))
+        } catch { left["tab_close_error"] = .string("Tab \(tab) was not confirmed closed: " + error.localizedDescription) }
+        return left
+    }
+
+    private func publishChromeScreenPreview(_ call: ChromeScreenPreviewCall, ended: Date, actionId: String, surface: String,
         turn: Turn, execution: AppActionExecution) async {
-        guard call.attempted, let publish = turn.screenPreview else { return }
+        guard let publish = turn.screenPreview else { return }
         if actionId == "browser.chrome_close_tab" {
             let result = call.result?.objectValue
             let caption = MacScreenPreviewCaption.browser(activity: result?["tabClosed"] == .bool(true) ? "Closed" : "Close not confirmed for",
                 title: result?["title"]?.scalarText, url: result?["url"]?.scalarText)
-            await publish(MacScreenPreviewUpdate(image: nil, caption: caption, at: Date(), replacesImage: true))
+            await publish(MacScreenPreviewUpdate(image: nil, caption: caption, at: ended, replacesImage: true))
             return
         }
         if let picture = call.picture {
-            await publish(picture)
+            await publish(.init(image: picture.image, caption: picture.caption, at: ended, replacesImage: true))
             return
         }
         let activity: String
@@ -225,13 +310,16 @@ extension AppToolExecutor {
         default: activity = "Click"
         }
         var image: CGImage?
-        var readText = call.readText
         let read = call.result?.objectValue
         var caption = MacScreenPreviewCaption.browser(activity: activity, title: read?["title"]?.scalarText, url: read?["url"]?.scalarText)
+        if let readText = call.readText {
+            await publish(MacScreenPreviewUpdate(image: nil, caption: caption, at: ended, replacesImage: true, readText: readText))
+            return
+        }
         do {
             guard let tab = call.tabID else { throw ChromeControlRuntimeError.conversationContext("No worked tab was identified.") }
             let reply = try await chrome().performInConversation(.preview,
-                payload: ["tabId": .int(tab), "maxWidth": .int(Int64(MacScreenPreviewFrame.maxWidth)), "hasReadText": .bool(readText != nil)],
+                payload: ["tabId": .int(tab), "maxWidth": .int(Int64(MacScreenPreviewFrame.maxWidth))],
                 verifiedSessionID: turn.verifiedSessionID,
                 turn: turn.with(\.chromeOrigin, AppActionEnvironment.securityOrigin(turn: turn, surface: surface)),
                 context: execution.macOperation(dataRoot: securityCenter.dataRoot))
@@ -239,10 +327,7 @@ extension AppToolExecutor {
                   frame["tabId"] == .int(tab), let state = frame["state"]?.scalarText else {
                 throw ChromeControlRuntimeError.invalidResponse
             }
-            if state == "unavailable" { readText = nil }
-            if state == "frame" || readText == nil {
-                caption = MacScreenPreviewCaption.browser(activity: activity, title: frame["title"]?.scalarText, url: frame["url"]?.scalarText)
-            }
+            caption = MacScreenPreviewCaption.browser(activity: activity, title: frame["title"]?.scalarText, url: frame["url"]?.scalarText)
             if state == "frame" {
                 guard frame["format"] == .string("jpeg"), let encoded = frame["data"]?.scalarText,
                       encoded.utf8.count <= 900_000, let data = Data(base64Encoded: encoded),
@@ -262,7 +347,7 @@ extension AppToolExecutor {
         } catch {
             caption += " — " + MacScreenPreviewCaption.unavailable(error.localizedDescription)
         }
-        await publish(MacScreenPreviewUpdate(image: image, caption: caption, at: Date(), replacesImage: true, readText: readText))
+        await publish(MacScreenPreviewUpdate(image: image, caption: caption, at: ended, replacesImage: true))
     }
 }
 

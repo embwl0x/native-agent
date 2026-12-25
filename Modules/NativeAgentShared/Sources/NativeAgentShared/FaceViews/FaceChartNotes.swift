@@ -1,6 +1,6 @@
 import Charts
 import SwiftUI
-// Blueprint: | `FaceChartNotes.swift` | A chart's reference labels, placed by the face rather than Swift Charts so none sits on another: each reference's label (its words, else its value or ends; in small multiples only the words given) in medium caption type in its tone's ink (quiet when it names none or `secondary`) on the label plate, cut at the plot's width, a callout's above its dot (else below it), a line across's above it at the plot's leading edge (else below), a band's inside its top trailing corner, a line up's and an x range's at the plot's top over its x; each measured as drawn and set at its first spot inside the plot clear of every label already set (callouts first), else on the next free row of the plot, else at its own spot; all hidden while a chart's pointer rests so its reading plate stands alone; hidden from assistive tools, the marks themselves speaking |
+// Blueprint: | `FaceChartNotes.swift` | A chart's reference labels, placed by the face rather than Swift Charts so none sits on another: each reference's label (its words, else its value or ends; in small multiples the given words and movable labels) in medium caption type in its tone's ink (quiet when it names none or `secondary`) on the label plate, cut at the plot's width, a callout's above its dot (else below it), a line across's above it at the plot's leading edge (else below), a band's inside its top trailing corner, a line up's and an x range's at the plot's top over its x; each measured as drawn and set at its first spot inside the plot clear of every label already set (callouts first), else on the next free row of the plot, else at its own spot; only the grips stay up while the pointer rests, with keys and VoiceOver on the same slider |
 
 struct FaceChartNotes: View {
     enum Spot {
@@ -14,11 +14,15 @@ struct FaceChartNotes: View {
         let words: String
         let ink: AnyShapeStyle
         let spot: Spot
+        var clear = 1.0
+        var rule: PartFace.Chart.Reference?
     }
 
     static let gap: CGFloat = 2
 
+    let proxy: ChartProxy
     let notes: [Note]
+    @Environment(\.chartHand) private var owner
     let plot: CGRect
     let yielding: Bool
     @Environment(\.faceStyle) private var style
@@ -27,11 +31,12 @@ struct FaceChartNotes: View {
     @State private var sizes: [Int: CGSize] = [:]
 
     static func notes<X: Plottable>(_ references: [PartFace.Chart.Reference], x pick: (PartFace.Chart.X) -> X?, proxy: ChartProxy,
-                                    origin: CGPoint, ink: FaceInk, labelledOnly: Bool = false) -> [Note] {
+                                    origin: CGPoint, ink: FaceInk, labelledOnly: Bool = false,
+                                    clear: (PartFace.Chart.Reference) -> Double = { _ in 1 }) -> [Note] {
         func across(_ value: X) -> CGFloat? { proxy.position(forX: value).map { origin.x + $0 } }
         func up(_ value: Double) -> CGFloat? { proxy.position(forY: value).map { origin.y + $0 } }
-        return references.compactMap { reference -> Note? in
-            if labelledOnly && reference.label == nil { return nil }
+        func note(_ reference: PartFace.Chart.Reference) -> Note? {
+            if labelledOnly && reference.label == nil && reference.grip == nil { return nil }
             if [reference.y, reference.from, reference.to, reference.at?.y].contains(where: { $0.map { !$0.isFinite } ?? false }) { return nil }
             let tone = reference.tone
             let tint = tone == "accent" ? ink.lead : ink.status(tone) ?? ink.rule
@@ -54,6 +59,14 @@ struct FaceChartNotes: View {
             }
             guard let given = reference.x, let x = pick(given).flatMap({ across($0) }) else { return nil }
             return Note(words: reference.label ?? given.words, ink: shade, spot: .top(x))
+        }
+        return references.compactMap { reference in
+            note(reference).map { given in
+                var note = given
+                note.clear = clear(reference)
+                if reference.grip != nil { note.rule = reference }
+                return note
+            }
         }
     }
 
@@ -94,19 +107,27 @@ struct FaceChartNotes: View {
         let boxes = self.boxes
         ZStack(alignment: .topLeading) {
             ForEach(Array(notes.enumerated()), id: \.offset) { place, note in
-                Text(note.words).font(style.caption.weight(.medium)).foregroundStyle(note.ink).lineLimit(1)
-                    .padding(.horizontal, NativeAgentSpacing.xs).padding(.vertical, 1)
-                    .background(ink.plate, in: RoundedRectangle(cornerRadius: FaceInk.chip, style: .continuous))
-                    .onGeometryChange(for: CGSize.self) { $0.size } action: { sizes[place] = $0 }
-                    .frame(width: max(0, plot.width), alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(width: 0, height: 0, alignment: .topLeading)
-                    .position(boxes[place]?.origin ?? plot.origin)
-                    .opacity(boxes[place] == nil || yielding ? 0 : 1)
+                let box = boxes[place]
+                let moves = note.rule?.grip != nil && owner != nil
+                let label = HStack(spacing: NativeAgentSpacing.xs) {
+                    if moves { Image(systemName: note.rule?.y == nil ? "arrow.left.and.right" : "arrow.up.and.down") }
+                    Text(note.words).lineLimit(1)
+                }
+                .font(style.caption.weight(.medium)).foregroundStyle(note.ink)
+                .padding(.horizontal, NativeAgentSpacing.xs).padding(.vertical, moves ? 3 : 1)
+                .background(ink.plate, in: RoundedRectangle(cornerRadius: FaceInk.chip, style: .continuous))
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { sizes[place] = $0 }
+                Group {
+                    if let owner, let rule = note.rule, let grip = rule.grip {
+                        label.modifier(FaceChartGrip(rule: rule, grip: grip, owner: owner, proxy: proxy))
+                    } else { label.allowsHitTesting(false).accessibilityHidden(true) }
+                }
+                .frame(width: max(0, plot.width), alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .position(x: (box?.minX ?? plot.minX) + plot.width / 2, y: box?.midY ?? plot.minY)
+                .opacity(box == nil || (yielding && !moves) ? 0 : note.clear)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 }

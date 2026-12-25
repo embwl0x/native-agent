@@ -1,34 +1,49 @@
 import Foundation
-// Blueprint: | `FaceCanvasScene.swift` | A canvas redrawn with a new packet glides: items matched by id, or by index and kind, spring from their old state to the new, a changed number in a text rolls, other paint and text cross-fade, new items fade in and removed ones out; a settled scene splits into runs in drawing order, each still or moving (an item moves when it or anything in it has a motion that moves; one that blends moves with everything under it when anything there moves, so a blend always sees its whole backdrop in one drawing) |
+// Blueprint: | `FaceCanvasScene.swift` | One version of a canvas as the one list of marks everything reads: each node has its own identity (its id, or its path of positions and kinds) and was matched once to the mark it was, so it rests, glides from that, enters or leaves; at a moment it gives the marks as they are then (scalars sprung from old to new, a changed number rolled, other paint and text cross-faded, a mark whose control is in the user's hand standing where the hand put it); and it splits once into runs in drawing order, still, gliding or moving (what only glides stands apart from what moves on, so it is still again when it has arrived; a plain group whose own place did not change is split at its children, so only what changed is drawn again; one that blends goes with everything under it when anything there is live; past eight runs the neighbours that cost the fewest still marks a redraw are joined) |
 
-enum FaceCanvasScene {
+struct FaceCanvasScene: Sendable {
     typealias Item = PartFace.Canvas.Item
 
-    struct Glide: Equatable {
-        static let response = 0.35
-        static let settle = 0.6
+    static let response = 0.35
+    static let settle = 0.6
+    private static let mostRuns = 8
 
-        let from: [Item]
-        let to: [Item]
-        let start: Date
+    enum Stage: Sendable { case rests, glides(Item), enters, leaves }
 
-        static func held(_ items: [Item]) -> Self { Self(from: items, to: items, start: .distantPast) }
+    struct Node: Sendable {
+        let id: String
+        let item: Item
+        let stage: Stage
+        let nodes: [Node]
+        let controls: Set<String>
+        let glides: Bool
+        let count: Int
 
-        func marks(at now: Date) -> [Mark] {
-            done(at: now) ? FaceCanvasScene.marks(to) : FaceCanvasScene.marks(from: from, to: to, t: progress(at: now))
+        init(id: String, item: Item, stage: Stage, nodes: [Node]) {
+            self.id = id; self.item = item; self.stage = stage; self.nodes = nodes
+            count = nodes.reduce(1) { $0 + $1.count }
+            if case .rests = stage { glides = nodes.contains(where: \.glides) } else { glides = true }
+            var controls: Set<String> = []
+            if case .leaves = stage {} else {
+                if let control = item.handle?.control { controls.insert(control) }
+                for node in nodes {
+                    controls.formUnion(node.controls)
+                }
+            }
+            self.controls = controls
         }
 
-        func progress(at now: Date) -> Double {
-            let elapsed = max(0, now.timeIntervalSince(start))
-            guard elapsed < Self.settle else { return 1 }
-            let omega = 2 * Double.pi / Self.response
-            return 1 - (1 + omega * elapsed) * exp(-omega * elapsed)
+        var splits: Bool {
+            guard item.kind == "group", case .rests = stage else { return false }
+            return (item.opacity ?? 1) == 1 && item.motion == nil && item.handle == nil && item.blend == nil && item.glow == nil
+                && item.shadow == nil && item.blur == nil
         }
 
-        func done(at now: Date) -> Bool { now.timeIntervalSince(start) >= Self.settle }
+        func holding(_ nodes: [Node]) -> Node { Node(id: id, item: item, stage: stage, nodes: nodes) }
     }
 
-    struct Mark {
+    struct Mark: Sendable {
+        let id: String
         var item: Item
         var was: Item?
         var swap = false
@@ -38,46 +53,164 @@ enum FaceCanvasScene {
         var children: [Mark] = []
     }
 
-    struct Run {
-        let moves: Bool
-        var marks: [Mark]
+    struct Standing: Equatable, Sendable {
+        let control: String
+        let value: Double
     }
 
-    static func marks(_ items: [Item]) -> [Mark] {
-        items.map { Mark(item: $0, children: marks($0.items ?? [])) }
+    struct Run: Sendable {
+        var glides: Bool
+        var moves: Bool
+        var nodes: [Node]
+
+        mutating func join(_ next: Run) {
+            glides = glides || next.glides
+            moves = moves || next.moves
+            nodes.append(contentsOf: next.nodes)
+        }
+
+        var live: Bool { glides || moves }
     }
 
-    static func runs(_ marks: [Mark]) -> [Run] {
-        let blendedOverMotion = marks.lastIndex { $0.item.blend != nil }.flatMap { last in
-            marks[...last].contains { $0.item.moves } ? last : nil
-        } ?? -1
-        var runs: [Run] = []
-        for (index, mark) in marks.enumerated() {
-            let moves = index <= blendedOverMotion || mark.item.moves
-            if runs.last?.moves == moves { runs[runs.count - 1].marks.append(mark) } else { runs.append(Run(moves: moves, marks: [mark])) }
+    let version = UUID()
+    let original: PartFace.Canvas
+    let width: Double
+    let height: Double
+    let start: Date
+    let nodes: [Node]
+    let runs: [Run]
+    let names: Set<String>
+    let seen: [PartFace.Seen]
+    let spoken: String
+    let readable: Bool
+    let stops: [Stop]
+    let grips: [String: PartFace.Handle.Grip]
+    let rest: [Placed]
+
+    init(_ canvas: PartFace.Canvas, original: PartFace.Canvas, after last: [Item]? = nil, at start: Date = .distantPast) {
+        self.original = original
+        width = canvas.width
+        height = canvas.height
+        self.start = start
+        var taken: Set<String> = []
+        let nodes = Self.match(last, canvas.shown, under: "", &taken)
+        self.nodes = nodes
+        runs = Self.runs(nodes)
+        let items = original.flat
+        seen = items.compactMap(\.seen)
+        let words = items.flatMap(\.words)
+        spoken = words.isEmpty ? "Drawing" : PartFace.oneLine(words.joined(separator: ", "), limit: 400)
+        names = items.reduce(into: Set<String>()) { names, item in
+            if let name = item.about { names.insert(name) }
+            for run in item.named ?? [] { names.insert(run.about) }
+        }
+        readable = !names.isEmpty || !words.isEmpty || items.contains { $0.ask?.label != nil }
+        let marks = Self.marks(nodes, at: nil, nil)
+        rest = Self.placed(marks, time: 0, still: true)
+        stops = Self.stops(rest)
+        grips = Self.grips(marks)
+    }
+
+    var glides: Bool { runs.contains(where: \.glides) }
+
+    func progress(at now: Date) -> Double? {
+        let elapsed = max(0, now.timeIntervalSince(start))
+        guard elapsed < Self.settle else { return nil }
+        let omega = 2 * Double.pi / Self.response
+        return 1 - (1 + omega * elapsed) * exp(-omega * elapsed)
+    }
+
+    func marks(at now: Date, _ standing: Standing? = nil) -> [Mark] { Self.marks(nodes, at: progress(at: now), standing) }
+
+    static func marks(_ nodes: [Node], at t: Double?, _ standing: Standing?) -> [Mark] { nodes.compactMap { mark($0, at: t, standing) } }
+
+    private static func mark(_ node: Node, at t: Double?, _ standing: Standing?) -> Mark? {
+        if let standing, node.item.handle?.control == standing.control {
+            if case .leaves = node.stage { return nil }
+            var item = node.item
+            item.handle?.stands = standing.value
+            return Mark(id: node.id, item: item, children: marks(node.nodes, at: nil, standing))
+        }
+        guard let t else {
+            if case .leaves = node.stage { return nil }
+            return Mark(id: node.id, item: node.item, children: marks(node.nodes, at: nil, standing))
+        }
+        var mark = switch node.stage {
+        case .rests: Mark(id: node.id, item: node.item)
+        case .glides(let old): glide(old, node, t)
+        case .enters: Mark(id: node.id, item: node.item, presence: t)
+        case .leaves: Mark(id: node.id, item: node.item, presence: 1 - t, leaving: true)
+        }
+        mark.children = marks(node.nodes, at: t, standing)
+        return mark
+    }
+
+    private static func match(_ old: [Item]?, _ new: [Item], under path: String, _ taken: inout Set<String>) -> [Node] {
+        func key(_ item: Item, _ index: Int) -> String { item.id.map { "id:" + $0 } ?? "\(index):" + item.kind }
+        var before: [String: Item] = [:]
+        for (index, item) in (old ?? []).enumerated() { before[key(item, index)] = item }
+        var kept: Set<String> = []
+        var drawn: [Node] = []
+        for (index, item) in new.enumerated() {
+            let place = key(item, index)
+            let id = item.id.flatMap { taken.insert($0).inserted ? $0 : nil } ?? path + "/" + place
+            let within = path + "/" + place
+            if old != nil, let prior = before[place], prior.kind == item.kind {
+                kept.insert(place)
+                drawn.append(Node(id: id, item: item, stage: same(prior, item) ? .rests : .glides(prior),
+                                  nodes: match(prior.items ?? [], item.items ?? [], under: within, &taken)))
+            } else {
+                drawn.append(Node(id: id, item: item, stage: old == nil ? .rests : .enters, nodes: match(nil, item.items ?? [], under: within, &taken)))
+            }
+        }
+        let leaving = (old ?? []).enumerated().filter { !kept.contains(key($0.element, $0.offset)) }.map { index, item in
+            var none: Set<String> = []
+            let id = path + "/gone " + key(item, index)
+            return Node(id: id, item: item, stage: .leaves, nodes: match(nil, item.items ?? [], under: id, &none))
+        }
+        return leaving + drawn
+    }
+
+    private static func same(_ old: Item, _ new: Item) -> Bool {
+        func drawn(_ item: Item) -> Item {
+            var item = item
+            item.items = nil; item.ask = nil; item.about = nil; item.named = nil; item.label = nil
+            item.handle?.grip = nil
+            return item
+        }
+        return drawn(old) == drawn(new)
+    }
+
+    private static func runs(_ nodes: [Node]) -> [Run] {
+        var runs = joined(pieces(nodes))
+        while runs.count > mostRuns {
+            func weight(_ run: Run) -> Int { run.live ? 0 : run.nodes.reduce(0) { $0 + $1.count } }
+            guard let seam = runs.indices.dropFirst().min(by: { weight(runs[$0 - 1]) + weight(runs[$0]) < weight(runs[$1 - 1]) + weight(runs[$1]) })
+            else { break }
+            let next = runs.remove(at: seam)
+            runs[seam - 1].join(next)
         }
         return runs
     }
 
-    static func marks(from old: [Item], to new: [Item], t: Double) -> [Mark] {
-        func key(_ item: Item, _ index: Int) -> String { item.id.map { "id:" + $0 } ?? "\(index):" + item.kind }
-        var before: [String: Item] = [:]
-        for (index, item) in old.enumerated() { before[key(item, index)] = item }
-        var kept = Set<String>()
-        var drawn: [Mark] = []
-        for (index, item) in new.enumerated() {
-            let name = key(item, index)
-            if let prior = before[name], prior.kind == item.kind {
-                kept.insert(name)
-                drawn.append(glide(prior, item, t))
-            } else {
-                drawn.append(Mark(item: item, presence: t, children: marks(item.items ?? [])))
-            }
+    private static func joined(_ pieces: [Run]) -> [Run] {
+        pieces.reduce(into: []) { runs, piece in
+            guard let i = runs.indices.last, runs[i].glides == piece.glides, runs[i].moves == piece.moves else { return runs.append(piece) }
+            runs[i].join(piece)
         }
-        let leaving = old.enumerated().filter { !kept.contains(key($0.element, $0.offset)) }.map {
-            Mark(item: $0.element, presence: 1 - t, leaving: true, children: marks($0.element.items ?? []))
+    }
+
+    private static func pieces(_ nodes: [Node]) -> [Run] {
+        let parts = nodes.map { node -> [Run] in
+            guard node.glides || node.item.moves else { return [Run(glides: false, moves: false, nodes: [node])] }
+            guard node.splits else { return [Run(glides: node.glides, moves: node.item.moves, nodes: [node])] }
+            return joined(pieces(node.nodes)).map { Run(glides: $0.glides, moves: $0.moves, nodes: [node.holding($0.nodes)]) }
         }
-        return leaving + drawn
+        guard let last = nodes.lastIndex(where: { $0.item.blend != nil }) else { return parts.flatMap(\.self) }
+        let under = parts[...last].flatMap(\.self)
+        guard under.contains(where: \.live) else { return parts.flatMap(\.self) }
+        return [Run(glides: under.contains(where: \.glides), moves: under.contains(where: \.moves), nodes: Array(nodes[...last]))]
+            + parts[(last + 1)...].flatMap(\.self)
     }
 
     static func snapshot(_ marks: [Mark]) -> [Item] {
@@ -89,7 +222,8 @@ enum FaceCanvasScene {
         }
     }
 
-    private static func glide(_ old: Item, _ new: Item, _ t: Double) -> Mark {
+    private static func glide(_ old: Item, _ node: Node, _ t: Double) -> Mark {
+        let new = node.item
         func mix(_ a: Double?, _ b: Double?) -> Double? {
             guard let a, let b else { return b }
             return a + (b - a) * t
@@ -115,7 +249,12 @@ enum FaceCanvasScene {
             item.shadow?.x = mix(a.x ?? 0, b.x ?? 0)
             item.shadow?.y = mix(a.y ?? 0, b.y ?? 0)
         }
-        var mark = Mark(item: item, fade: t, children: marks(from: old.items ?? [], to: new.items ?? [], t: t))
+        if let from = old.handle, var handle = new.handle {
+            handle.drawn = mix(from.drawn, handle.drawn)
+            handle.stands = mix(from.stands, handle.stands)
+            item.handle = handle
+        }
+        var mark = Mark(id: node.id, item: item, fade: t)
         var ghost = item
         ghost.fill = old.fill; ghost.stroke = old.stroke; ghost.color = old.color
         if old.fill != new.fill || old.stroke != new.stroke || old.color != new.color { mark.was = ghost }
@@ -130,51 +269,5 @@ enum FaceCanvasScene {
             }
         }
         return mark
-    }
-
-    static func rolled(_ old: String, _ new: String, _ t: Double) -> String? {
-        let a = Array(old), b = Array(new)
-        var head = 0
-        while head < a.count, head < b.count, a[head] == b[head] { head += 1 }
-        var tail = 0
-        while tail < a.count - head, tail < b.count - head, a[a.count - 1 - tail] == b[b.count - 1 - tail] { tail += 1 }
-        func numeric(_ character: Character) -> Bool { character.isASCII && (character.isNumber || character == "," || character == ".") }
-        while head > 0, numeric(a[head - 1]) { head -= 1 }
-        while tail > 0, numeric(a[a.count - tail]) { tail -= 1 }
-        if head > 0, a[head - 1] == "-", head == 1 || !(a[head - 2].isLetter || a[head - 2].isNumber) { head -= 1 }
-        guard let from = Figure(String(a[head..<(a.count - tail)])), let to = Figure(String(b[head..<(b.count - tail)])) else { return nil }
-        return String(a[..<head]) + to.words(for: from.value + (to.value - from.value) * t) + String(a[(a.count - tail)...])
-    }
-
-    private struct Figure {
-        let value: Double
-        let decimals: Int
-        let grouped: Bool
-
-        init?(_ words: String) {
-            let unsigned = words.hasPrefix("-") ? String(words.dropFirst()) : words
-            let parts = unsigned.split(separator: ".", omittingEmptySubsequences: false)
-            guard (1...2).contains(parts.count), let whole = parts.first, whole.first?.isNumber == true,
-                  whole.allSatisfy({ $0.isASCII && ($0.isNumber || $0 == ",") }),
-                  parts.count == 1 || (!parts[1].isEmpty && parts[1].allSatisfy { $0.isASCII && $0.isNumber }),
-                  let value = Double(unsigned.replacingOccurrences(of: ",", with: "")) else { return nil }
-            self.value = words.hasPrefix("-") ? -value : value
-            decimals = parts.count == 2 ? parts[1].count : 0
-            grouped = whole.contains(",")
-        }
-
-        func words(for value: Double) -> String {
-            let fixed = String(format: "%.\(decimals)f", abs(value))
-            let parts = fixed.split(separator: ".", omittingEmptySubsequences: false)
-            var whole = String(parts[0])
-            if grouped {
-                var digits = Array(whole)
-                var index = digits.count - 3
-                while index > 0 { digits.insert(",", at: index); index -= 3 }
-                whole = String(digits)
-            }
-            let negative = value < 0 && fixed.contains(where: { $0.isNumber && $0 != "0" })
-            return (negative ? "-" : "") + whole + (parts.count == 2 ? "." + parts[1] : "")
-        }
     }
 }

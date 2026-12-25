@@ -1,20 +1,24 @@
 import Foundation
 import CryptoKit
-// Blueprint: | `BridgeMessage.swift` | Signed device envelope, exact reply correlation and inner HMAC |
+// Blueprint: | `BridgeMessage.swift` | Signed device envelope, exact reply correlation and inner HMAC; what the user typed (`text`) and what they shared from another app (`handed`) are two signed fields, and a share says it is one (`isShare`) in the signed metadata |
 
 
 public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
     public static let notificationPairingKey = "notificationPairingFingerprint"
+    public static let shownRequestKey = "shownRequest"
+    public static let shareKey = "share"
+    public var isShare: Bool { metadata?[Self.shareKey] == "true" }
 
     public static func pairingFingerprint(_ secret: Data?) -> String? {
         guard let secret, !secret.isEmpty else { return nil }
-        return SHA256.hash(data: secret).prefix(8).map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(SHA256.hash(data: secret).prefix(8))
     }
 
     public let id: String
     public let sender: String
     public let timestamp: Date
     public let text: String
+    public let handed: String?
     public let sessionID: String?
     public let correlationID: String?
     public let metadata: [String: String]?
@@ -25,6 +29,7 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
         id: String = UUID().uuidString,
         sender: String,
         text: String,
+        handed: String? = nil,
         sessionID: String? = nil,
         correlationID: String? = nil,
         metadata: [String: String]? = nil,
@@ -36,6 +41,7 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
             sender: sender,
             timestamp: Date(timeIntervalSinceReferenceDate: timestamp.timeIntervalSinceReferenceDate.rounded(.down)),
             text: text,
+            handed: handed,
             sessionID: sessionID,
             correlationID: correlationID,
             metadata: metadata,
@@ -44,13 +50,19 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
         )
     }
 
+    public func carrying(_ files: [MultimodalAttachment]?) -> BridgeMessage {
+        BridgeMessage(id: id, sender: sender, timestamp: timestamp, text: text, handed: handed, sessionID: sessionID,
+                      correlationID: correlationID, metadata: metadata, attachments: files, signature: signature)
+    }
+
     public func canonicalBodyForSigning() throws -> Data {
         var body: [String: Any] = [
             "id":        id,
             "sender":    sender,
-            "timestamp": ISO8601DateFormatter().string(from: timestamp),
+            "timestamp": NativeTimestampFormat.plainZulu(timestamp),
             "text":      text,
         ]
+        if let handed { body["handed"] = handed }
         if let sessionID { body["sessionID"] = sessionID }
         if let correlationID { body["correlationID"] = correlationID }
         if let metadata, !metadata.isEmpty { body["metadata"] = metadata }
@@ -81,7 +93,7 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
     public static func hmacHex(of canonical: Data, secret: Data) -> String {
         let key = SymmetricKey(data: secret)
         let mac = HMAC<SHA256>.authenticationCode(for: canonical, using: key)
-        return Data(mac).map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(Data(mac))
     }
 
     public static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -138,28 +150,5 @@ public struct BridgeMessage: Codable, Identifiable, Sendable, Equatable {
         } catch {
             return false
         }
-    }
-
-    public var unsignedResyncHintFailure: String? {
-        let requiredKeys: Set<String> = [
-            "kind",
-            "rejectedMessageId",
-            "publishedAt",
-            "pairing_secret_version",
-            "targetSourceKey",
-        ]
-        guard signature == nil else { return "signature" }
-        guard sender == "mac" else { return "sender" }
-        guard text == "signature_invalid_resync" else { return "text" }
-        guard sessionID == nil else { return "sessionID" }
-        guard attachments?.isEmpty != false else { return "attachments" }
-        guard let metadata else { return "metadata" }
-        guard Set(metadata.keys) == requiredKeys else { return "metadata.keys" }
-        guard metadata["kind"] == "signature_invalid_resync" else { return "metadata.kind" }
-        guard metadata["rejectedMessageId"] == (correlationID ?? "") else { return "rejectedMessageId/correlationID" }
-        guard metadata["targetSourceKey"]?.isEmpty == false else { return "targetSourceKey" }
-        guard let versionText = metadata["pairing_secret_version"],
-              let version = Int(versionText), version >= 0 else { return "pairing_secret_version" }
-        return nil
     }
 }

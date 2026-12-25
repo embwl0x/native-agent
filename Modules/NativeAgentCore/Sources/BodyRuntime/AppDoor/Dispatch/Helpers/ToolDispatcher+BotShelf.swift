@@ -11,35 +11,35 @@ import MacNerves
 extension ToolDispatcher {
     private func shelfSave(turn: Turn, invocation: ChatToolInvocation, _ artifacts: [BotArtifact], folder: String, surface: String,
         writeStarted: inout Bool) async throws -> (
-        receipt: JSONValue, needs: [JSONValue]) {
+        receipt: BotReply.Saved, needs: [JSONValue]) {
         let anywhere = try await fullMacToolAccess(turn: turn, surface: surface).fileOpsAllowed
-        var rows: [JSONValue] = []
+        var files: [BotReply.Saved.File] = []
         var needs: [JSONValue] = []
         for (index, artifact) in artifacts.enumerated() {
             let name = URL(fileURLWithPath: artifact.name).lastPathComponent
-            var row: [String: JSONValue] = ["index": .int(Int64(index)), "name": .string(artifact.name)]
-            defer { rows.append(.object(row)) }
+            var file = BotReply.Saved.File(index: index, name: artifact.name)
+            defer { files.append(file) }
             do {
                 guard artifact.path.isEmpty else {
-                    row["status"] = .string("referenced"); row["path"] = .string(artifact.path)
+                    file.status = "referenced"; file.path = artifact.path
                     continue
                 }
                 guard let encoded = artifact.base64, let data = Data(base64Encoded: encoded),
                       !["", ".", "..", "/"].contains(name) else {
-                    row["status"] = .string("unavailable"); row["detail"] = .string("No saved file content.")
+                    file.status = "unavailable"; file.detail = "No saved file content."
                     continue
                 }
                 let target = (folder as NSString).appendingPathComponent(name)
-                row["requestedPath"] = .string(target)
+                file.requestedPath = target
                 let url: URL
                 if anywhere {
                     url = NativeAgentWorkspaceRoot.resolveFileMutationPath(target, dataRoot: dataRoot)
                 } else {
                     do { url = try await resolveTrustedFilePath(turn: turn, target, write: true) }
                     catch {
-                        if let need = fileOpsNeedEnvelope(invocation: invocation, tool: "shelf_entry", mode: .write, path: target, error: error) {
+                        if let need = fileOpsNeedEnvelope(invocation: invocation, mode: .write, path: target, error: error) {
                             needs.append(need)
-                            if let cardID = need.objectValue?["card_id"] { row["card_id"] = cardID }
+                            file.cardID = need.objectValue?["card_id"]?.stringValue
                         }
                         throw error
                     }
@@ -50,107 +50,93 @@ extension ToolDispatcher {
                         such as one in the workspace.
                         """)
                 }
-                row["path"] = .string(url.path)
+                file.path = url.path
                 guard !FileManager.default.fileExists(atPath: url.path) else {
-                    row["status"] = .string("exists"); row["detail"] = .string("A file is already there and was not replaced. Pass another save_to folder.")
+                    file.status = "exists"; file.detail = "A file is already there and was not replaced. Pass another save_to folder."
                     continue
                 }
                 writeStarted = true
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: url, options: .withoutOverwriting)
-                row["status"] = .string("saved"); row["byte_size"] = .int(Int64(data.count))
+                file.status = "saved"; file.byteSize = data.count
             } catch {
-                row["status"] = .string("failed")
-                row["error"] = .string(error.localizedDescription)
+                file.status = "failed"
+                file.error = error.localizedDescription
             }
         }
-        let incomplete = rows.contains { row in
-            guard case .object(let fields) = row else { return true }
-            return fields["status"] != .string("saved") && fields["status"] != .string("referenced")
-        }
-        return (.object(["status": .string(incomplete ? "partial" : "ok"), "files": .array(rows)]), needs)
+        let whole = files.allSatisfy { ["saved", "referenced"].contains($0.status) }
+        return (.init(status: whole ? "ok" : "partial", files: files), needs)
     }
 
     func standingBotShelfEntry(turn: Turn, invocation: ChatToolInvocation, args: ShelfEntryArgs, definitions: BotDefinitionStore,
         shelf: ShelfStore, surface: String, progress: BotCallProgress) async throws -> JSONValue {
         let markRead = args.markRead ?? true
-        let savedEntry: ShelfEntry
+        let entry: ShelfEntry
+        let agentName: String?
         if let id = args.id {
             let entryID = try botID(id)
             let landed: ShelfEntry?
             do { landed = try shelf.entry(entryID) }
             catch StandingBotsError.notFound { landed = nil }
             if let owner = args.botID, landed == nil {
-                let presence = try BotRunQueue(dataRoot: dataRoot).presence(bot: try botID(owner), requestID: entryID)
+                let bot = try botID(owner)
+                let presence = try BotRunQueue(dataRoot: dataRoot).presence(bot: bot, requestID: entryID)
                 switch presence {
                 case .queued, .running:
-                    return .object(["status": .string("running"), "id": .string(entryID.uuidString),
-                        "detail": .string("Run \(entryID.uuidString) is \(presence == .queued ? "queued" : "still running") and not on the shelf yet; "
-                            + "its result returns to the asking conversation when it lands. This does not start or repeat a run.")])
+                    return try BotReply(id: entryID, bot: bot, detail: """
+                        Run \(entryID.uuidString) is \(presence == .queued ? "queued" : "still running") and not on the shelf yet; its result \
+                        returns to the asking conversation when it lands. This does not start or repeat a run.
+                        """).answer(status: "running")
                 case .absent:
-                    if let detail = try BotRunQueue(dataRoot: dataRoot).refusal(bot: botID(owner), requestID: entryID) {
+                    if let detail = try BotRunQueue(dataRoot: dataRoot).refusal(bot: bot, requestID: entryID) {
                         return .object(["status": .string("refused"), "effects": .string("none"),
                             "id": .string(entryID.uuidString), "terminal": .bool(true), "detail": .string(detail)])
                     }
                 }
             }
             guard let landed else { throw StandingBotsError.notFound(entryID) }
-            savedEntry = landed
-            if let expected = args.botID, savedEntry.botId != (try botID(expected)) {
+            entry = landed
+            if let expected = args.botID, entry.botId != (try botID(expected)) {
                 throw StandingBotsError.invalidValue(
                     "This shelf entry belongs to a different bot. Use the exact message_id returned by the selected bot.")
             }
+            agentName = try? definitions.get(entry.botId).name
         } else {
-            let selected = try definitions.get(botReference(args.botID, definitions: definitions, dataRoot: dataRoot))
+            let selected = try botReference(args.botID, definitions: definitions, dataRoot: dataRoot)
             guard let latest = try shelf.latestReply(bot: selected.id) else {
                 return .object(["status": .string("empty"), "agent_name": .string(selected.name),
                     "session_id": .string(selected.sessionID),
                     "detail": .string("No settled reply yet. This does not start or repeat a run.")])
             }
-            savedEntry = latest
+            entry = latest
+            agentName = selected.name
         }
-        let entry = savedEntry
-        for source in entry.sources ?? [] { turn.peerSteering?.mark(dataRoot: dataRoot, peer: source) }
-        var result = try botJSON(entry)
-        var saved: JSONValue?
-        var needs: [JSONValue] = []
+        let steering = botShelfSteering(sources: entry.sources ?? [], turn: turn)
+        turn.wordsRead?.bring([WhoseWords.line("private helper " + (entry.agentBrief?.name ?? ""))], text: entry.actualReply)
+        var reply = BotReply(opened: entry, agentName: agentName)
+        var status = "ok"
+        var receipt: [String: JSONValue] = [:]
         if let folder = args.saveTo {
             let exported = try await shelfSave(turn: turn, invocation: invocation, entry.artifacts ?? [], folder: botString(folder,
                         field: "save_to"), surface: surface, writeStarted: &progress.writeStarted)
-            saved = exported.receipt
-            needs = exported.needs
+            reply.saved = exported.receipt
+            status = exported.receipt.status
+            if !exported.needs.isEmpty { receipt[InlineInteractionWire.needsKey] = .array(exported.needs) }
         }
-        if case .object(var fields) = result {
-            fields["status"] = saved?.objectValue?["status"] ?? .string("ok")
-            fields["answer"] = .string(entry.actualReply)
-            fields["run_status"] = .string(entry.runtimeStatus.rawValue)
-            fields["status_detail"] = entry.statusDetail.map(JSONValue.string) ?? .null
-            if let name = try? definitions.get(entry.botId).name {
-                fields["agent_name"] = .string(name)
-            }
-            if let saved { fields["saved"] = saved }
-            if !needs.isEmpty { fields[InlineInteractionWire.needsKey] = .array(needs) }
-            applyBotShelfProvenance(sources: entry.sources ?? [], turn: turn, fields: &fields)
-            result = .object(fields)
-        }
+        reply.steered(steering)
         if markRead {
             progress.writeStarted = true
-            do {
-                try shelf.acknowledge(readerId: Self.standingBotReaderID, entryIds: [entry.id])
-            } catch {
-                guard case .object(var fields) = result else { throw error }
-                fields["status"] = .string("partial")
-                fields["acknowledgeError"] = .string(error.localizedDescription)
-                return .object(fields)
+            do { try shelf.acknowledge(readerId: Self.standingBotReaderID, entryIds: [entry.id]) }
+            catch {
+                status = "partial"
+                reply.acknowledgeError = error.localizedDescription
             }
         }
-        return result
+        return try reply.answer(status: status, receipt)
     }
 
     func standingBotContactRead(turn: Turn, invocation: ChatToolInvocation, args: ShelfReadArgs,
-        definitions: BotDefinitionStore) async throws -> JSONValue? {
-        guard let reference = args.id, let door = invocation.appDoor,
-              case .contact(let contact) = try botCorrespondent(reference, definitions: definitions, dataRoot: dataRoot) else { return nil }
+        door: AppDoorReentry, contact: String, reference: String) async throws -> JSONValue {
         let name = reference.trimmingCharacters(in: .whitespacesAndNewlines)
         var read: [String: JSONValue] = ["agent": .string(contact)]
         read["limit"] = args.limit.map { .int(Int64($0)) }
@@ -174,9 +160,8 @@ extension ToolDispatcher {
         return .object(fields)
     }
 
-    func standingBotShelfRead(turn: Turn, args: ShelfReadArgs, definitions: BotDefinitionStore, shelf: ShelfStore,
+    func standingBotShelfRead(turn: Turn, args: ShelfReadArgs, selected: BotDefinition?, definitions: BotDefinitionStore, shelf: ShelfStore,
         progress: BotCallProgress) throws -> JSONValue {
-        let bot = try args.id.map { try botReference($0, definitions: definitions, dataRoot: dataRoot) }
         let since = try args.since.map { value in
             let text = try botString(value, field: "since")
             let day = DateFormatter()
@@ -188,7 +173,7 @@ extension ToolDispatcher {
         }
         let topic = args.topic
         let cursor = try args.cursor.map { try botString($0, field: "cursor") }
-        let limit = args.limit ?? 20
+        let limit = turn.reach.rows(args.limit, usual: 20, most: ShelfStore.maximumPageSize)
         let offset = args.offset ?? 0
         guard offset >= 0, cursor == nil || args.offset == nil else {
             throw botArgumentError("Use a nonnegative offset or a cursor, not both.", field: "offset",
@@ -206,38 +191,27 @@ extension ToolDispatcher {
         }
         let newestFirst = !unread && sort.flatMap(ReadOrder.init) != .oldest
         let markRead = args.markRead ?? false
-        let page = try shelf.shelfRead(bot: bot, since: since, topic: topic, limit: limit,
+        let page = try shelf.shelfRead(bot: selected?.id, since: since, topic: topic, limit: limit,
                                       cursor: cursor, readerId: includeRead ? nil : Self.standingBotReaderID,
                                       newestFirst: newestFirst, offset: offset)
-        let agentNames = Dictionary(try definitions.list(includeDeleted: true).map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let agentNames: [UUID: String]
+        if let selected { agentNames = [selected.id: selected.name] }
+        else { agentNames = Dictionary(try definitions.list(includeDeleted: true).map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }) }
         var shortenedChange = false
-        let rows: [JSONValue] = try zip(page.rows, page.entries).map { row, entry in
+        let entries = zip(page.rows, page.entries).map { row, entry in
             shortenedChange = shortenedChange || entry.changedSinceLastGood.count > 240
-            var fields: [String: JSONValue] = [
-                "id": .string(row.id.uuidString), "bot": .string(row.botId.uuidString),
-                "agent_name": agentNames[row.botId].map(JSONValue.string) ?? .null,
-                "runAt": try botJSON(row.runAt), "headline": .string(row.headline),
-                "status": .string(entry.runtimeStatus.rawValue),
-                "session_id": .string(entry.sessionID ?? "bot-" + entry.botId.uuidString.lowercased()),
-                "changedSinceLastGood": .string(String(entry.changedSinceLastGood.prefix(240))),
-            ]
-            if entry.completedWithIncompleteCoverage { fields["runHealth"] = .string(entry.runHealth.rawValue) }
-            return .object(fields)
+            return BotReply(listed: entry, headline: row.headline, agentName: agentNames[row.botId],
+                changed: String(entry.changedSinceLastGood.prefix(240)))
         }
-        var resultFields: [String: JSONValue] = [
-            "status": .string("ok"),
-            "view": .string(includeRead ? "saved_replies" : "unread_replies"),
-            "order": .string(newestFirst ? "newest_first" : "oldest_first"),
-            "offset": .int(Int64(offset)),
-            "next_offset": page.nextOffset.map { .int(Int64(markRead && !includeRead ? offset : $0)) } ?? .null,
-            "entries": .array(rows), "nextCursor": page.nextCursor.map(JSONValue.string) ?? .null,
-            "truncated": .bool(page.truncated || shortenedChange),
-            "has_more": .bool(page.nextOffset != nil),
-            "partial": .bool(shortenedChange || page.rows.contains(where: \.headlineTruncated)),
-        ]
-        let pageSources = Array(Set(page.entries.flatMap { $0.sources ?? [] })).sorted()
-        applyBotShelfProvenance(sources: pageSources, turn: turn, fields: &resultFields)
-        let result: JSONValue = .object(resultFields)
+        let steering = botShelfSteering(sources: Array(Set(page.entries.flatMap { $0.sources ?? [] })).sorted(), turn: turn)
+        let result = try BotReplies(entries: entries, hasMore: page.nextOffset != nil,
+            nextOffset: page.nextOffset.map { markRead && !includeRead ? offset : $0 }, nextCursor: page.nextCursor,
+            truncated: page.truncated || shortenedChange, partial: shortenedChange || page.rows.contains(where: \.headlineTruncated),
+            order: newestFirst ? "newest_first" : "oldest_first", untrustedRemoteData: steering == nil ? nil : true,
+            steeredBy: steering).answer(status: "ok")
+        for (row, entry) in zip(page.rows, page.entries) {
+            turn.wordsRead?.bring([WhoseWords.line("private helper " + (agentNames[row.botId] ?? ""))], text: entry.changedSinceLastGood)
+        }
         if !page.approvalDecisions.isEmpty { progress.writeStarted = true }
         try shelf.finishRead(page)
         if markRead, !page.rows.isEmpty {
@@ -247,12 +221,10 @@ extension ToolDispatcher {
         return result
     }
 
-    func applyBotShelfProvenance(sources: [String], turn: Turn, fields: inout [String: JSONValue]) {
-        guard !sources.isEmpty else { return }
+    func botShelfSteering(sources: [String], turn: Turn) -> [String]? {
+        guard !sources.isEmpty else { return nil }
         for source in sources { turn.peerSteering?.mark(dataRoot: dataRoot, peer: source) }
         let steering = MemoryDataProvenance.steering(sources, dataRoot: dataRoot)
-        guard !steering.isEmpty else { return }
-        fields["untrusted_remote_data"] = .bool(true)
-        fields["steered_by"] = .array(steering.map(JSONValue.string))
+        return steering.isEmpty ? nil : steering
     }
 }

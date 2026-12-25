@@ -17,9 +17,8 @@ extension AppQuietToolHost {
         do {
             switch verb {
             case "trust_refresh_privacy":
-                await appModel.engine.macIntegration.refresh(refreshWatches: false)
-                await appModel.engine.trust.refreshPrivacyMap()
-                return (true, "Read macOS grants and the privacy inventory again; Trust shows them now.", [:])
+                await appModel.engine.macIntegration.refresh()
+                return (true, "Read macOS grants again; Trust shows them now. The privacy map is read each time it is opened.", [:])
             case "trust_authorize_safe":
                 appModel.engine.trust.publishPolicy(try await TrustCenter(dataRoot: appModel.engine.dataRoot).reauthorizeSafePolicy())
                 return (true, "The damaged policy was preserved beside trust/policy.json. Safe is now authorized.", [:])
@@ -73,17 +72,19 @@ extension AppQuietToolHost {
 
     func askGrants(_ targets: [String]) async throws -> (ok: Bool, detail: String, fields: [String: JSONValue]) {
         let dataRoot = appModel.engine.dataRoot
+        guard let ask = InlineInteractionRegistry.permission(targets, why: "You asked me to check these permissions on this Mac.") else {
+            return (false, "I need a permission to check.", ["effects": .string("none")])
+        }
         var card: (id: String, sessionID: String)?
         for open in try await appModel.engine.interactions.platform.openInteractionCards() {
             guard let found = try await appModel.engine.interactions.interaction(id: open.id, sessionID: open.sessionID),
-                  found.kind == .permission, found.state.isOpen, Set(targets).isSubset(of: found.allTargets) else { continue }
+                  found.state.isOpen, found.asksSamePermission(as: ask) else { continue }
             card = open
             break
         }
         if card == nil {
             let session = appModel.activeChatSessionId
-            guard !session.isEmpty, let ask = InlineInteractionRegistry.permission(targets,
-                    why: "You asked for these macOS grants; macOS asks you for each one.") else {
+            guard !session.isEmpty else {
                 return (false, "No conversation is open to hold the permission card; nothing was asked.", ["effects": .string("none")])
             }
             let turn = Turn(dataRoot: dataRoot, session: session).with(\.envelope, .native("trust:ask-grant")).with(\.verifiedSessionID, session)
@@ -100,11 +101,11 @@ extension AppQuietToolHost {
             return (false, "The permission card is absent from readback; check it before asking again.", ["effects": .string("unknown")])
         }
         let descriptor = await InlineInteractionCoordinator.descriptor(for: after, dataRoot: dataRoot)
-        let words = [await appModel.engine.interactions.grantsNow(after, control: descriptor),
-                     InlineCards.model(after, descriptor: descriptor).busyNote, after.state.failureReason, after.state.outcome?.summary]
-            .compactMap { $0 }.joined(separator: " ")
-        return (after.state.failureReason == nil, words.isEmpty ? after.state.words : words,
-            ["interaction_id": .string(card.id), "state": .string(after.state.name)])
+        let model = await appModel.engine.interactions.sensing(InlineCards.model(after, descriptor: descriptor), after, control: descriptor)
+        let words = [model.sensed, model.busyNote ?? "", after.state.failureReason ?? "", after.state.outcome?.summary ?? ""]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+        let asked = try ApprovalCard(interactionID: card.id, cardState: after.state.name, detail: words.isEmpty ? after.state.words : words).outcome()
+        return (after.state.failureReason == nil, asked.detail, asked.fields)
     }
 
     private func excludeApp() async throws -> (ok: Bool, detail: String, fields: [String: JSONValue]) {
@@ -115,7 +116,7 @@ extension AppQuietToolHost {
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = false
         guard try await FaceNativePanel.choose(panel) == .OK else {
-            return (true, "No app was selected; nothing changed.", ["changed": .bool(false)])
+            return try HostChange("No app was selected; nothing changed.", changed: false).outcome()
         }
         guard let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier else {
             return (false, "The chosen app has no readable bundle identity; nothing changed.", [:])
@@ -126,13 +127,15 @@ extension AppQuietToolHost {
         alert.addButton(withTitle: "Exclude and delete")
         alert.addButton(withTitle: "Cancel")
         guard try await FaceNativePanel.confirm(alert, activate: true) == .alertFirstButtonReturn else {
-            return (true, "Exclusion cancelled; nothing changed.", ["changed": .bool(false)])
+            return try HostChange("Exclusion cancelled; nothing changed.", changed: false).outcome()
         }
         let controller = appModel.engine.activityWatch
         switch await controller.addExclusion(bundleID: id) {
         case .saved(let bundleID, .deleted(let rows)):
-            return (true, "Excluded \(bundleID); deleted \(rows) recorded spans.", ["changed": .bool(true)])
-        case .saved(_, .failed(let message)), .unconfirmed(let message):
+            return try HostChange("Excluded \(bundleID); deleted \(rows) recorded spans.", changed: true).outcome()
+        case .saved(_, .failed(let message)):
+            return (false, message, ["changed": .bool(true), "effects": .string("partial")])
+        case .unconfirmed(let message):
             return (false, message, ["effects": .string("unknown")])
         }
     }
@@ -141,7 +144,7 @@ extension AppQuietToolHost {
 extension AppQuietToolHost: AgentContactsFaceHost {
     func askInNewChat(_ words: String) async throws -> String {
         if let face {
-            guard case .accepted(let session, _, _) = try await face.act(.createConversation) else {
+            guard case .accepted(let session, _, _) = try await face.act(.createConversation(session: UUID().uuidString)) else {
                 throw PartCallError(code: "chat_unavailable", message: "A new chat was not created. Nothing was asked.")
             }
             try await face.present(.openConversation(session: session, message: nil))
@@ -153,7 +156,7 @@ extension AppQuietToolHost: AgentContactsFaceHost {
             default: throw FaceWireError.invalidFeedOrder
             }
         }
-        ApplicationLifetime.shared.request(.sidebar(.chat))
+        AppDelegate.requestFaceWindowIfInstalled(destination: .chat)
         let previous = appModel.activeChatSessionId
         await appModel.newChatSession()
         let session = appModel.activeChatSessionId
@@ -190,7 +193,7 @@ extension AppQuietToolHost: CapabilitiesFaceHost {
         guard let face, face.isConnected else {
             throw PartCallError(code: "composer_unavailable", message: "Open NativeAgent's window before preparing a chat draft.")
         }
-        try BodyInboxCardActionEffects.requireDraft(try await face.call(.prepareChatDraft(text: "Build me an ability that ")))
-        return "Chat is open with the request started in the message box; finish it and send."
+        try BodyInboxCardActionEffects.requireDraft(try await face.call(.prepareChatDraft(text: "I'd like you to learn how to ")))
+        return "I started a draft in chat. Finish it and send when you're ready."
     }
 }

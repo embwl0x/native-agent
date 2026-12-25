@@ -2,35 +2,32 @@ import Foundation
 import MindCore
 import NativeAgentCore
 import PersistenceCore
-import SenseCore
 import Synchronization
 // Blueprint: | `AgentPeerStore+Relinks.swift` | Ordered contact identity relinking and retired conversation links. |
 
 extension AgentPeerStore {
-    func renameRelinked(from previous: [AgentPeerContact], to peers: [AgentPeerContact], retired held: [String: [RetiredLink]]) {
+    func renameRelinked(from previous: [AgentPeerContact], to peers: [AgentPeerContact]) {
         let now = Set(peers.map(\.id)), before = Set(previous.map(\.id))
-        let file = fileURL.deletingLastPathComponent().appendingPathComponent("retired-links.json")
-        var retired = held
-        for old in previous where !now.contains(old.id) {
-            let links = retired[Self.linkKey(old), default: []]
-            if !links.contains(where: { $0.id == old.id }) {
-                retired[Self.linkKey(old)] = links + [RetiredLink(id: old.id, allowElevation: old.allowElevation, readsDesk: old.readsDesk)]
+        let file = retiredLinks
+        var retired: [String: [RetiredLink]] = [:]
+        do {
+            try file.edit { held in
+                for old in previous where !now.contains(old.id) {
+                    let links = held[Self.linkKey(old), default: []]
+                    if !links.contains(where: { $0.id == old.id }) {
+                        held[Self.linkKey(old)] = links + [RetiredLink(id: old.id, allowElevation: old.allowElevation, readsDesk: old.readsDesk)]
+                    }
+                }
+                held = held.mapValues { $0.filter { !now.contains($0.id) } }.filter { !$0.value.isEmpty }
+                retired = held
             }
-        }
-        retired = retired.mapValues { $0.filter { !now.contains($0.id) } }.filter { !$0.value.isEmpty }
+        } catch { nativeLog("Contacts: retired links could not be kept (%@)", error.localizedDescription) }
         var renames: [(from: String, to: String)] = []
         let added = peers.filter { !before.contains($0.id) }
         for new in added {
             let key = Self.linkKey(new)
             guard let ids = retired[key], added.count(where: { Self.linkKey($0) == key }) == 1 else { continue }
             renames += ids.map(\.id).filter { $0 != new.id }.map { ("peer:" + $0, "peer:" + new.id) }
-        }
-        if retired != held {
-            do {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                try DurableFiles.writeDataAtomicDurable(try encoder.encode(retired), to: file)
-            } catch { nativeLog("Contacts: retired links could not be kept (%@)", error.localizedDescription) }
         }
         guard !renames.isEmpty else { return }
         let dataRoot = fileURL.deletingLastPathComponent().deletingLastPathComponent()
@@ -48,19 +45,13 @@ extension AgentPeerStore {
                         nativeLog("Contacts: memories naming %@ still name it, not %@ (%@)", rename.from, rename.to, error.localizedDescription)
                         continue
                     }
-                    let operation = "agent.contact.retired-cleanup:" + rename.from
+                    let id = String(rename.from.dropFirst("peer:".count))
                     do {
-                        try Self.clearRetired(String(rename.from.dropFirst("peer:".count)), file: file)
-                        await RepairOwed.settle(dataRoot, operation: operation,
-                            evidence: .init(source: file.path, id: rename.from)).value
-                    } catch {
-                        await RepairOwed.owe(dataRoot, id: UUID().uuidString.lowercased(), kind: .act,
-                            operation: operation, owner: file.path,
-                            words: "Memory rename from \(rename.from) to \(rename.to) succeeded. "
-                                + "Retired-link cleanup at \(file.path) remains: \(error.localizedDescription)",
-                            lever: "Repair the named retired-link dictionary, then remove only the retired ID whose memory rename succeeded; "
-                                + "do not repeat the rename.").value
+                        try file.edit { held in
+                            held = held.mapValues { $0.filter { $0.id != id } }.filter { !$0.value.isEmpty }
+                        }
                     }
+                    catch { nativeLog("Contacts: %@ stays among the retired links (%@)", rename.from, error.localizedDescription) }
                 }
             }
         }
@@ -72,20 +63,19 @@ extension AgentPeerStore {
         contact.endpoint.absoluteString + (contact.acpWorkingDirectory.map { "|" + $0 } ?? "")
     }
 
-    struct RetiredLink: Codable, Equatable {
+    struct RetiredLink: Codable, Sendable, Equatable {
         let id: String
         let allowElevation: Bool?
         let readsDesk: Bool?
     }
 
-    static func retiredLinks(_ file: URL) throws -> [String: [RetiredLink]] {
-        do { return try JSONDecoder().decode([String: [RetiredLink]].self, from: Data(contentsOf: file)) }
-        catch CocoaError.fileReadNoSuchFile { return [:] }
-        catch {
-            throw ToolFailureError("Retired links at \(file.path) are unreadable: " + error.localizedDescription,
+    var retiredLinks: Kept<[String: [RetiredLink]]> {
+        let file = fileURL.deletingLastPathComponent().appendingPathComponent("retired-links.json")
+        return .at(file, empty: [:], form: .json([.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]).namingDamage { error in
+            ToolFailureError("Retired links at \(file.path) are unreadable: " + error.localizedDescription,
                 effects: .unknown, owner: file.path, code: "agent_retired_links_unavailable",
                 instruction: "Repair the named retired-link dictionary from retained evidence; preserve its contact IDs, Trust and Desk switches.")
-        }
+        })
     }
 
     func carryLevers(from previous: [AgentPeerContact], to peers: [AgentPeerContact],
@@ -108,14 +98,4 @@ extension AgentPeerStore {
         }
         return out
     }
-
-    static func clearRetired(_ id: String, file: URL) throws {
-        var held = try retiredLinks(file)
-        guard held.values.contains(where: { $0.contains(where: { $0.id == id }) }) else { return }
-        held = held.mapValues { $0.filter { $0.id != id } }.filter { !$0.value.isEmpty }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try DurableFiles.writeDataAtomicDurable(try encoder.encode(held), to: file)
-    }
-
 }

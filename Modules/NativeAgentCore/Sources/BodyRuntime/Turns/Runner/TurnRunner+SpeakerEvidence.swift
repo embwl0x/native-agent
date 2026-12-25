@@ -23,7 +23,8 @@ extension TurnRunner {
     public static func isUsersTurn(surface: String, sessionId: String, dataRoot: URL, turn: Turn) -> Bool {
         guard let envelope = turn.envelope, turn.origin == nil,
               envelope.agent == nil,
-              SessionConversation.kind(sessionId, dataRoot: dataRoot)?.isPersonConversation == true else { return false }
+              let kind = SessionConversation.kind(sessionId, dataRoot: dataRoot),
+              kind.isPersonConversation || kind == .builder && WorkConversation.handle(sessionId) != nil else { return false }
         switch surface.lowercased() {
         case "chat":
             return envelope.declaredRemote == false
@@ -79,49 +80,49 @@ extension TurnRunner {
             ? PeerDataTaint.attestedPeerID(turn: turn).map { "peer:" + $0 } : origin?.agent ?? envelope.agent
         var heard = RequestHeard()
         heard.current = (origin?.authored == .human || lane.map({ PeerDataTaint.ownerTrusts(turn.dataRoot, $0) }) == true
-            || (origin == nil && envelope.agent == nil && MyQueue.Door(rawValue: surface) != nil)) && quotes(message)
+            || (origin == nil && envelope.agent == nil && MyQueue.Door(rawValue: surface) != nil)) && turn.rows.draftRevision == nil && quotes(message)
         heard.found = heard.current
-        guard let history = try? await SessionHistoryReader(dataRoot: dataRoot).messagesWithStats(
-            forSessionId: session, strictEvidence: true),
-            !["read_failed", "invalid_encoding", "invalid_session_id"].contains(history.stats.mode),
-            history.stats.malformedRowCount == 0, history.stats.invalidShapeRowCount == 0 else { return heard }
+        guard let history = try? await SessionHistoryReader(dataRoot: dataRoot).messagesWithStats(forSessionId: session),
+              history.stats.mode != "invalid_session_id",
+              case .success(let lastChange) = Result(catching: { try setting.flatMap { try Self.lastChange(of: $0, in: history.messages) } })
+        else { return heard }
         heard.readable = true
-        let rows: [(row: HistoryChatMessage, fields: [String: JSONValue], author: String?, peer: String?)] = history.messages.compactMap { row in
-            guard case .object(let fields)? = row.extras else { return nil }
-            let author = ToolDispatcher.persistedHistoryAuthor(role: row.role, row: fields)
-            let peer = row.role == "user" ? ToolDispatcher.persistedHistoryPeer(role: row.role, row: fields) : nil
-            return (row, fields, author, peer)
+        let asks: [(row: HistoryChatMessage, author: String?, peer: String?)] = heard.found ? [] : history.messages.filter { $0.role == "user" }.map {
+            ($0, ToolDispatcher.persistedHistoryAuthor(role: $0.role, row: $0.heading), $0.row.line.speakers.first)
         }
-        let historyPeers: [String] = heard.found ? [] : rows.flatMap { item -> [String] in
+        let historyPeers: [String] = asks.flatMap { item -> [String] in
             let persons = item.author == ToolDispatcher.ownerAuthor
                 || (item.peer == nil && envelope.verifiedUserId != nil && item.author == envelope.verifiedUserId)
             guard !persons, item.author != "human via bridge", let peer = item.peer else { return [] }
             return peer.split(separator: "\n").map(String.init)
         }
         let trust = PeerTrust.read(historyPeers, dataRoot: turn.dataRoot)
-        for item in rows {
-            if !heard.found {
-                let persons = item.author == ToolDispatcher.ownerAuthor
-                    || (item.peer == nil && envelope.verifiedUserId != nil && item.author == envelope.verifiedUserId)
-                if persons || item.author == "human via bridge"
-                    || item.peer.map({ $0.split(separator: "\n").allSatisfy { trust.ownerTrusts(String($0)) } }) == true {
-                    heard.found = quotes(item.row.content)
-                }
-            }
-            guard let setting, case .object(let metadata)? = item.fields["metadata"],
-                  metadata["kind"] == .string(ChatTranscriptToolMessageKind.toolUse),
-                  case .string(let result)? = metadata["resultSummary"],
-                  let receipt = try? JSONValue.parse(Data(result.utf8)),
-                  ChatTranscriptEvidenceRendering.receiptField("setting", in: receipt) == .string(setting),
-                  ChatTranscriptEvidenceRendering.receiptField("changed", in: receipt) == .bool(true) else { continue }
-            heard.lastChange = ["decided_by", "old_value", "new_value"].reduce(into: [:]) {
-                $0[$1] = ChatTranscriptEvidenceRendering.receiptField($1, in: receipt)
+        for item in asks where !heard.found {
+            let persons = item.author == ToolDispatcher.ownerAuthor
+                || (item.peer == nil && envelope.verifiedUserId != nil && item.author == envelope.verifiedUserId)
+            if persons || item.author == "human via bridge"
+                || item.peer.map({ $0.split(separator: "\n").allSatisfy { trust.ownerTrusts(String($0)) } }) == true {
+                heard.found = item.row.directWords.map(quotes) == true
             }
         }
+        heard.lastChange = lastChange
         return heard
     }
 
-    static func personsAsk(message: String, surface: String, session: String, dataRoot: URL, ask: TurnAsk, turn: Turn) async -> String? {
+    private static func lastChange(of setting: String, in messages: [HistoryChatMessage]) throws -> [String: JSONValue]? {
+        for row in messages.reversed() where row.facts["kind"] == .string(ChatTranscriptToolMessageKind.toolUse) {
+            guard case .string(let result)? = try row.passing()?.objectValue?["metadata"]?.objectValue?["resultSummary"],
+                  let receipt = try? JSONValue.parse(Data(result.utf8)),
+                  ChatTranscriptEvidenceRendering.receiptField("setting", in: receipt) == .string(setting),
+                  ChatTranscriptEvidenceRendering.receiptField("changed", in: receipt) == .bool(true) else { continue }
+            return ["decided_by", "old_value", "new_value"].reduce(into: [:]) {
+                $0[$1] = ChatTranscriptEvidenceRendering.receiptField($1, in: receipt)
+            }
+        }
+        return nil
+    }
+
+    static func personsAsk(message: String, surface: String, session: String, dataRoot: URL, ask: TurnAsk, turn: Turn) async -> PersonsWords? {
         let envelope = TurnEnvelope.current(turn: turn, surface: surface)
         let door = surface.lowercased()
         let personTurn = isUsersTurn(surface: surface, sessionId: session, dataRoot: dataRoot, turn: turn)
@@ -130,21 +131,21 @@ extension TurnRunner {
                 && (door == "telegram" ? envelope.verifiedUserId.map { $0 == telegramOwnerId(dataRoot: dataRoot) } == true
                     : ["chat", "ios"].contains(door)))
         guard personTurn, CapabilityLifecycle.turnWriteCheck(turn)() == nil else { return nil }
-        var said: [String] = ask.continuing ? [] : [message]
+        var said: [String] = ask.continuing || turn.rows.draftRevision != nil ? [] : [message], at: Date?
         let runs = await ask.allRuns(dataRoot: dataRoot)
-        if let history = try? await SessionHistoryReader(dataRoot: dataRoot).messagesWithStats(forSessionId: session, strictEvidence: true) {
+        if let history = try? await SessionHistoryReader(dataRoot: dataRoot).messagesWithStats(forSessionId: session) {
             for row in history.messages where row.role == "user" {
-                guard case .object(let fields)? = row.extras, let run = fields["runId"]?.stringValue, runs.contains(run) else { continue }
-                let author = ToolDispatcher.persistedHistoryAuthor(role: row.role, row: fields)
-                let peer = ToolDispatcher.persistedHistoryPeer(role: row.role, row: fields)
+                guard let run = row.savedRunID, runs.contains(run) else { continue }
+                let author = ToolDispatcher.persistedHistoryAuthor(role: row.role, row: row.heading), peer = row.row.line.speakers.first
                 guard author == ToolDispatcher.ownerAuthor || (peer == nil && envelope.verifiedUserId != nil && author == envelope.verifiedUserId)
                 else { continue }
-                said.append(row.content)
+                if let words = row.directWords { said.append(words) }
+                if let date = row.recordedDate { at = max(at ?? date, date) }
             }
         }
         let words = said.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-        return words.isEmpty ? nil : words.joined(separator: "\n")
+        return words.isEmpty ? nil : PersonsWords(words: words.joined(separator: "\n"), at: at ?? turn.startedAt)
     }
 
     static func telegramOwnerId(dataRoot: URL) -> String? {

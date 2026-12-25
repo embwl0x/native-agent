@@ -8,11 +8,6 @@ import NativeAgentShared
 // Blueprint: | `PersonaContextFlowProvider.swift` | `PersonaContextFlowProvider`: persona mirrors built from mind, with provenance |
 
 actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
-    private struct Build: Sendable {
-        let mirrors: [RequiredDocumentMirror]
-        let registrations: [ContextSourceRegistration]
-    }
-
     private static let owner = ContextPersonaSourceNaming.owner
     private static let surfaces: [ContextSurface] = [
         .chat, .telegram, .ios, .slack, .workshop, .bridge, .bot,
@@ -20,7 +15,6 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
 
     private let persona: PersonaEngine
     private let compiler: PersonaCompiler
-    private var cachedBuild: Build?
 
     nonisolated let invalidationNamespaces: Set<String> = ["persona"]
 
@@ -36,26 +30,7 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
         self.compiler = PersonaCompiler(engine: persona)
     }
 
-    func refreshContextSources(in registry: ContextSourceRegistry) async throws {
-        let build = try await makeBuild()
-        let owners = Set(build.registrations.map(\.descriptor.owner)).union([
-            Self.owner,
-            "nativeagent.markdown.skill-bodies",
-        ])
-        for owner in owners.sorted() {
-            try await registry.replaceOwned(owner: owner, with: build.registrations)
-        }
-        cachedBuild = build
-    }
-
-    func requiredDocumentMirrors() async throws -> [RequiredDocumentMirror] {
-        if let cachedBuild { return cachedBuild.mirrors }
-        let build = try await makeBuild()
-        cachedBuild = build
-        return build.mirrors
-    }
-
-    private func makeBuild() async throws -> Build {
+    func contextSources() async throws -> (mirrors: [RequiredDocumentMirror], sourceIDs: Set<ContextSourceID>) {
         let requestedOverride = PersonaSelection.current()?.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedOverride = requestedOverride?.isEmpty == false ? requestedOverride : nil
         let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: await persona.dataRootURL).selfInMind())
@@ -65,31 +40,12 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
             held: held
         )
 
-        var registrations: [ContextSourceID: ContextSourceRegistration] = [:]
+        var locators = Set<String>()
         for snapshot in snapshots {
             for document in snapshot.documents {
-                let locator = Self.locator(
-                    personaID: snapshot.packet.personaId,
-                    document: document
-                )
-                let sourceID = ContextStableID.source(owner: Self.owner, locator: locator)
-                let surface = document.surfaceOverride
-                    ? ContextSurface(rawValue: String(document.id.dropFirst("surface:".count)))
-                    : nil
-                let descriptor = ContextSourceDescriptor(
-                    id: sourceID,
-                    owner: Self.owner,
-                    kind: .persona,
-                    canonicalLocator: locator,
-                    authority: Self.authority(for: document.id),
-                    privacy: .localPrivate,
-                    permittedSurfaces: surface.map { [$0] } ?? Set(Self.surfaces),
-                    injectionPolicy: Self.injectionPolicy(for: document.id)
-                )
-                registrations[sourceID] = ContextSourceRegistration(descriptor: descriptor)
+                locators.insert(Self.locator(personaID: snapshot.packet.personaId, document: document))
             }
         }
-
         let grouped = Dictionary(grouping: snapshots, by: { $0.packet.personaId })
         let mirrors = try grouped.keys.sorted().map { personaID in
             try Self.makeMirror(
@@ -98,10 +54,7 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
                 requestedPersonaOverride: selectedOverride
             )
         }
-        return Build(
-            mirrors: mirrors,
-            registrations: registrations.values.sorted { $0.descriptor.id < $1.descriptor.id }
-        )
+        return (mirrors, Set(locators.map { ContextStableID.source(owner: Self.owner, locator: $0) }))
     }
 
     static func makeMirror(
@@ -179,22 +132,5 @@ actor PersonaContextFlowProvider: ContextRequiredDocumentMirrorProviding {
             ? "surfaces/\(document.id.dropFirst("surface:".count)).md"
             : "\(document.id).md"
         return "persona/\(personaID)/\(component)"
-    }
-
-    private static func authority(for documentID: String) -> ContextAuthority {
-        switch documentID {
-        case "SOUL", "VOICE": .identity
-        case "USER": .explicitCorrection
-        case "MEMORY": .approved
-        default: .canonical
-        }
-    }
-
-    static func injectionPolicy(for documentID: String) -> ContextInjectionPolicy {
-        switch documentID {
-        case "SOUL", "VOICE": .always
-        case let value where value.hasPrefix("surface:"): .always
-        default: .adaptive
-        }
     }
 }

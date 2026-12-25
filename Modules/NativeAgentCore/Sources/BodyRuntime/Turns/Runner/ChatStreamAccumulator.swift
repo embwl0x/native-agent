@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `ChatStreamAccumulator.swift` | Coalesce stream deltas and publish final output |
+// Blueprint: | `ChatStreamAccumulator.swift` | Coalesce stream deltas and publish final output, publishing retained prose before action and every word before a shown thing |
 
 public actor ChatStreamAccumulator {
     public init() {}
@@ -18,22 +18,24 @@ public actor ChatStreamAccumulator {
         interval: TimeInterval,
         activityIdentity: MacChatTurnIdentity,
         onTurnActivity: @escaping @Sendable (MacChatTurnActivity) async -> Void,
-        onMovement: @escaping @Sendable (TurnCallWriting?) async -> Void,
-        publish: @escaping @MainActor @Sendable (String, Int, Bool?) throws -> Void
+        onMovement: @escaping @Sendable (MacChatTurnLifecycleInput.Kind) async -> Void,
+        onShown: @escaping @MainActor @Sendable ([MultimodalAttachment]) throws -> Void,
+        publish: @escaping @MainActor @Sendable (String, Int, Bool?, String?) throws -> Void
     ) async throws -> String {
         defer { ticker = nil; nextPublicationAt = nil }
         let shown = ShownToolNames()
         do {
             for try await update in stream {
                 try Task.checkCancellation()
-                if case .replyTextSettled(let settled) = update {
-                    ticker?.cancel()
-                    if case .failure(let error) = await ticker?.result,
-                       !(error is CancellationError) { throw error }
-                    ticker = nil
-                    nextPublicationAt = nil
+                var settled: Bool?, kept: String?, things: [MultimodalAttachment]?
+                if case .replyTextSettled(let value) = update { settled = value }
+                if case .shown(let value) = update { things = value }
+                if case .proseKept(let value) = update { kept = value }
+                if settled != nil || things != nil || kept != nil {
+                    try await endTicker()
                     takenUTF16 = accumulatedUTF16
-                    try await publish(accumulated, accumulatedUTF16, settled)
+                    try await publish(accumulated, accumulatedUTF16, settled, kept)
+                    if let things { try await onShown(things) }
                     continue
                 }
                 let delta: String
@@ -45,12 +47,17 @@ public actor ChatStreamAccumulator {
                     ) { await onTurnActivity(activity) }
                     continue
                 case .writing(let writing):
-                    await onMovement(writing)
+                    await onMovement(.moved(writing))
+                    continue
+                case .thinking:
+                    try await endTicker()
+                    if let snapshot = takeIfChanged() { try await publish(snapshot, takenUTF16, nil, nil) }
+                    await onMovement(.thinking)
                     continue
                 case .error(let message):
                     throw NSError(domain: "NativeAgentStream", code: -1,
                         userInfo: [NSLocalizedDescriptionKey: message])
-                case .final, .replyTextSettled: continue
+                case .final, .replyTextSettled, .proseKept, .shown: continue
                 }
                 accumulated += delta
                 accumulatedUTF16 += delta.utf16.count
@@ -60,7 +67,7 @@ public actor ChatStreamAccumulator {
                     continue
                 }
                 guard let snapshot = takeIfChanged() else { continue }
-                try await publish(snapshot, takenUTF16, nil)
+                try await publish(snapshot, takenUTF16, nil, nil)
                 nextPublicationAt = .now + .seconds(interval)
                 if accumulatedUTF16 > takenUTF16, let deadline = nextPublicationAt {
                     armPublication(at: deadline, interval: interval, publish: publish)
@@ -71,24 +78,28 @@ public actor ChatStreamAccumulator {
             _ = await ticker?.result
             throw error
         }
-        ticker?.cancel()
-        if case .failure(let error) = await ticker?.result, !(error is CancellationError) {
-            throw error
-        }
+        try await endTicker()
         try Task.checkCancellation()
         return accumulated
+    }
+
+    private func endTicker() async throws {
+        ticker?.cancel()
+        if case .failure(let error) = await ticker?.result, !(error is CancellationError) { throw error }
+        ticker = nil
+        nextPublicationAt = nil
     }
 
     private func armPublication(
         at deadline: ContinuousClock.Instant,
         interval: TimeInterval,
-        publish: @escaping @MainActor @Sendable (String, Int, Bool?) throws -> Void
+        publish: @escaping @MainActor @Sendable (String, Int, Bool?, String?) throws -> Void
     ) {
         ticker = Task {
             try await Task.sleep(until: deadline, clock: .continuous)
             try Task.checkCancellation()
             if let snapshot = self.takeIfChanged() {
-                try await publish(snapshot, self.takenUTF16, nil)
+                try await publish(snapshot, self.takenUTF16, nil, nil)
             }
             try Task.checkCancellation()
             self.nextPublicationAt = .now + .seconds(interval)

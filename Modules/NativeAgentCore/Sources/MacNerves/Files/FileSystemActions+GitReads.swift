@@ -18,22 +18,21 @@ extension FileSystemActions {
         if case .failure(let f) = run { return f }
         guard case .success(let result) = run else { return errResult("git status failed", code: "git_unavailable") }
 
-        guard var fields = gitStatusFields(result) else { return gitStatusUnreadable }
-        fields["cwd"] = .string(cwd.path)
-        return .object(fields)
+        guard let status = readStatus(result, cwd: cwd) else { return gitStatusUnreadable }
+        return told(status)
     }
 
     private static var gitStatusUnreadable: JSONValue {
         errResult("Git did not return a readable working-tree status.", code: "git_unavailable")
     }
 
-    private static func gitStatusFields(_ result: GitResult) -> [String: JSONValue]? {
+    private static func readStatus(_ result: GitResult, cwd: URL) -> GitStatus? {
         guard result.stderr.isEmpty else { return nil }
         let lines = result.stdout.split(separator: "\n")
         guard let first = lines.first, first.hasPrefix("## "), first.count > 3 else { return nil }
-        var staged: [JSONValue] = []
-        var unstaged: [JSONValue] = []
-        var untracked: [JSONValue] = []
+        var staged: [String] = []
+        var unstaged: [String] = []
+        var untracked: [String] = []
         let header = String(first.dropFirst(3)).trimmingCharacters(in: .whitespaces)
         let ahead = parseTrailingInt(header, after: "[ahead ") ?? 0
         let behind = parseTrailingInt(header, after: "behind ") ?? 0
@@ -47,24 +46,14 @@ extension FileSystemActions {
             let y = chars[1]
             let fname = String(line.dropFirst(3))
             if x == "?" && y == "?" {
-                untracked.append(.string(fname))
+                untracked.append(fname)
             } else {
-                if x != " " && x != "?" { staged.append(.string(fname)) }
-                if y != " " && y != "?" { unstaged.append(.string(fname)) }
+                if x != " " && x != "?" { staged.append(fname) }
+                if y != " " && y != "?" { unstaged.append(fname) }
             }
         }
-        return [
-            "ok": .bool(true),
-            "branch": .string(branch),
-            "upstream": upstream.map(JSONValue.string) ?? .null,
-            "status": .string("ok"),
-            "ahead": .int(Int64(ahead)),
-            "behind": .int(Int64(behind)),
-            "clean": .bool(lines.count == 1),
-            "staged": .array(staged),
-            "unstaged": .array(unstaged),
-            "untracked": .array(untracked),
-        ]
+        return GitStatus(branch: branch, clean: lines.count == 1, staged: staged, unstaged: unstaged, untracked: untracked,
+            ahead: ahead, behind: behind, upstream: upstream, cwd: cwd.path)
     }
 
 
@@ -88,15 +77,7 @@ extension FileSystemActions {
             captureByteLimit: 16 * 1024 * 1024)
         if case .failure(let f) = run { return f }
         guard case .success(let result) = run else { return errResult("git diff failed", code: "git_unavailable") }
-        return .object([
-            "ok": .bool(true),
-            "staged": .bool(staged),
-            "since": since.isEmpty ? .null : .string(since),
-            "status": .string("ok"),
-            "diff": .string(result.stdout),
-            "cwd": .string(cwd.path),
-            "bytes": .int(Int64(result.stdout.utf8.count)),
-        ])
+        return told(GitDiff(diff: result.stdout, cwd: cwd.path, bytes: result.stdout.utf8.count, staged: staged, since: since.isEmpty ? nil : since))
     }
 
     static func gitLog(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
@@ -104,18 +85,20 @@ extension FileSystemActions {
             return gitCwdBlocked(input, ctx, tool: "git_log")
         }
         let parsed = safeInt(input["limit"], default: 10)
-        let limit = max(1, min((parsed == nil || parsed == 0) ? 10 : parsed!, 100))
+        let reach = ctx.turn?.reach ?? .mind
+        let limit = min(reach.ranked(parsed == 0 ? nil : parsed, usual: 10, most: 100), 100_000)
         let since = gitSince(input)
         var args = ["log", "--format=%x1e%h|%an|%ai|%s", "--name-only"]
         args.append(since.isEmpty ? "-n\(limit + 1)" : "--since-as-filter=\(since)")
         let pathFilter = input["path"]?.stringValue ?? ""
         if !pathFilter.isEmpty { args += ["--", pathFilter] }
 
-        let run = runGit(args, cwd: cwd, timeout: 15, label: "git log", context: ctx, captureByteLimit: 16 * 1024 * 1024)
+        let run = runGit(args, cwd: cwd, timeout: 15, label: "git log", context: ctx,
+            captureByteLimit: min(16 * 1024 * 1024, reach.room / 2))
         if case .failure(let f) = run { return f }
         guard case .success(let result) = run else { return errResult("git log failed", code: "git_unavailable") }
 
-        var commits: [JSONValue] = []
+        var commits: [GitCommit] = []
         var files: Set<String> = []
         let records = result.stdout.components(separatedBy: "\u{1e}").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         for record in records.prefix(since.isEmpty ? limit : records.count) {
@@ -125,31 +108,17 @@ extension FileSystemActions {
             let changed = lines.dropFirst().filter { !$0.isEmpty }
             files.formUnion(changed)
             if commits.count >= limit { continue }
-            commits.append(.object([
-                "hash": .string(parts.count > 0 ? parts[0] : ""),
-                "author": .string(parts.count > 1 ? parts[1] : ""),
-                "date": .string(parts.count > 2 ? parts[2] : ""),
-                "subject": .string(parts.count > 3 ? parts[3] : ""),
-                "files": .array(changed.map(JSONValue.string)),
-            ]))
+            commits.append(GitCommit(hash: parts.count > 0 ? parts[0] : "", subject: parts.count > 3 ? parts[3] : "",
+                author: parts.count > 1 ? parts[1] : "", date: parts.count > 2 ? parts[2] : "", files: Array(changed)))
         }
-        return .object([
-            "ok": .bool(true),
-            "commits": .array(commits),
-            "cwd": .string(cwd.path),
-            "status": .string("ok"),
-            "count": .int(Int64(commits.count)),
-            "since": since.isEmpty ? .null : .string(since),
-            "files": .array(files.sorted().map(JSONValue.string)),
-            "has_more": .bool(records.count > limit),
-            "history_state": .string(result.historyState ?? "committed"),
-            "coverage": .string(since.isEmpty
+        return told(GitLog(commits: commits, files: files.sorted(), count: commits.count, hasMore: records.count > limit, cwd: cwd.path,
+            since: since.isEmpty ? nil : since, historyState: result.historyState ?? "committed",
+            coverage: since.isEmpty
                 ? "Files across returned commits only; has_more means older commit details and files were omitted. Git quotes unusual filenames."
                 : """
                     Files across every matching commit in the period; has_more means older commit details were omitted, not their files. Git \
                     quotes unusual filenames.
-                    """),
-        ])
+                    """))
     }
 
     static func gitSince(_ input: [String: JSONValue]) -> String {
@@ -170,27 +139,21 @@ extension FileSystemActions {
         switch statusRun {
         case .failure(let f): return f
         case .success(let status):
-            guard var fields = gitStatusFields(status) else { return gitStatusUnreadable }
+            guard var summary = readStatus(status, cwd: cwd) else { return gitStatusUnreadable }
             let logRun = runGit(["log", "-n\(logLimit + 1)", "--format=%h|%s"], cwd: cwd, timeout: 15,
                                 label: "git log", context: ctx)
             if case .failure(let lf) = logRun { return lf }
 
-            var commits: [JSONValue] = []
             if case .success(let log) = logRun {
                 let lines = splitLines(log.stdout)
-                fields["commits_has_more"] = .bool(lines.count > logLimit)
-                for line in lines.prefix(max(0, logLimit)) {
+                summary.commitsHasMore = lines.count > logLimit
+                summary.commits = lines.prefix(max(0, logLimit)).map { line in
                     let parts = line.split(separator: "|", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-                    commits.append(.object([
-                        "hash": .string(parts.count > 0 ? parts[0] : ""),
-                        "subject": .string(parts.count > 1 ? parts[1] : ""),
-                    ]))
+                    return GitCommit(hash: parts.count > 0 ? parts[0] : "", subject: parts.count > 1 ? parts[1] : "", author: nil, date: nil, files: nil)
                 }
+                summary.historyState = log.historyState ?? "committed"
             }
-            fields["commits"] = .array(commits)
-            if case .success(let log) = logRun { fields["history_state"] = .string(log.historyState ?? "committed") }
-            fields["cwd"] = .string(cwd.path)
-            return .object(fields)
+            return told(summary)
         }
     }
 
@@ -237,7 +200,7 @@ extension FileSystemActions {
 
     private static let resolvedGitExecutable = Mutex<String?>(nil)
 
-    static func gitExecutablePath() -> Result<String, ToolFailureError> {
+    package static func gitExecutablePath() -> Result<String, ToolFailureError> {
         resolvedGitExecutable.withLock { cached in
             if let cached { return .success(cached) }
 
@@ -262,7 +225,7 @@ extension FileSystemActions {
         }
     }
 
-    static let gitReadOnlyConfigOverrideArgs: [String] = [
+    package static let gitReadOnlyConfigOverrideArgs: [String] = [
         "--no-pager",
         "-c", "core.fsmonitor=false",
         "-c", "core.hooksPath=/dev/null",
@@ -272,12 +235,12 @@ extension FileSystemActions {
         "-c", "protocol.ext.allow=never",
     ]
 
-    static var gitReadOnlyEnvironment: [String: String] {
+    package static var gitReadOnlyEnvironment: [String: String] {
         ManagedProcess.agentEnvironment()
             .merging(gitReadOnlyEnvironmentOverrides) { _, override in override }
     }
 
-    static func gitReadOnlySandboxProfile(_ ctx: ConnectorActionContext, denyingReadRoots: [URL] = []) -> String {
+    package static func gitReadOnlySandboxProfile(_ ctx: ConnectorActionContext, denyingReadRoots: [URL] = []) -> String {
         func quoted(_ path: String) -> String {
             "\"" + path.replacingOccurrences(of: "\\", with: "\\\\")
                 .replacingOccurrences(of: "\"", with: "\\\"") + "\""
@@ -312,7 +275,8 @@ extension FileSystemActions {
             ]
         }
         let dataRoot = NativeAgentWorkspaceRoot.canonicalFileURL(ctx.dataRoot ?? PersistenceCore.defaultDataRoot())
-        let dataPattern = foldedPattern(dataRoot.path) + "(/" + foldedPattern("backups") + "/[^/]+/" + foldedPattern("data") + ")?"
+        let dataPattern = foldedPattern(dataRoot.path) + "(" + foldedPattern(".next") + "|" + foldedPattern(" Earlier") + "/[^/]+)?"
+            + "(/" + foldedPattern("backups") + "/[^/]+/" + foldedPattern("data") + ")?"
         let fenced = Set(MacControlSensitivePathFence.bannedDataRootSegments.map { $0.joined(separator: "/") }
             + MacControlSensitivePathFence.bannedDataRootFiles)
         for path in fenced.sorted() {

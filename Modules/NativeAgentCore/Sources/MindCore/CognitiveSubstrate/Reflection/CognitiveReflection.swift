@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import SenseCore
 import PersistenceCore
 
@@ -28,6 +29,7 @@ public struct CognitiveReflectionCause: Codable, Sendable, Equatable {
 public struct CognitiveReflectionJudgment: Codable, Sendable, Equatable {
     public var reflection: String
     public var affect: Double?
+    public var view: CognitiveCare.Stance?
     public var takeaway: String?
     public var question: String?
     public var sources: [String]
@@ -45,6 +47,13 @@ public struct CognitiveReflectionJudgment: Codable, Sendable, Equatable {
             .dataCorrupted(.init(codingPath: [], debugDescription: "Invalid reflection judgment: " + why))
         }
         guard affect.map({ $0.isFinite && (-1...1).contains($0) }) ?? true else { throw refuse("affect must be -1...1 or null.") }
+        if let view {
+            guard [view.text, view.because, view.wouldChangeMind].allSatisfy({
+                $0.trimmedNonEmpty != nil && $0.count <= CognitiveCare.stanceCharacters
+            }) else {
+                throw refuse("a view needs its text, because and wouldChangeMind, each at most \(CognitiveCare.stanceCharacters) characters.")
+            }
+        }
         if let takeaway {
             guard !takeaway.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw refuse("the takeaway is blank.") }
             guard takeaway.count <= 240 else { throw refuse("the takeaway is \(takeaway.count) characters; at most 240.") }
@@ -57,8 +66,8 @@ public struct CognitiveReflectionJudgment: Codable, Sendable, Equatable {
         }
         let unknown = Set(sources).subtracting(material.keys).count
         guard unknown == 0 else { throw refuse("\(unknown) of \(sources.count) cited sources were not among the supplied causes.") }
-        guard (takeaway == nil && question == nil) || !sources.isEmpty else {
-            throw refuse("a takeaway or question must cite at least one supplied cause.")
+        guard (view == nil && takeaway == nil && question == nil) || !sources.isEmpty else {
+            throw refuse("a view, takeaway or question must cite at least one supplied cause.")
         }
     }
 }

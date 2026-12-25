@@ -6,14 +6,13 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 import SenseCore
-// Blueprint: | `JobDoors.swift` | Shared job process launch, stop, terminal settlement and recipe checks. |
+// Blueprint: | `JobDoors.swift` | Shared job process launch, what an attempt without its own ending is called, import of an ending found on the other side, delivery of an answer apart from cleanup, and recipe checks. |
 
 public enum JobDoors {
-    static func openProcess(_ job: JobStart, resuming: String?, dataRoot: URL, arguments: @Sendable () -> [String], startFailure: String,
-                            drive: @escaping @Sendable (JobStart, String?, AgentLineProcess, URL, Record, JobDoorOut, JobDoorRun) async -> Void
-    ) async throws -> AsyncThrowingStream<JobEvent, Error> {
+    static func openProcess(_ job: JobStart, dataRoot: URL, arguments: [String], startFailure: String,
+                            drive: @escaping @Sendable (AgentLineProcess, URL, JobDoorOut, JobDoorRun) async -> Void
+    ) async throws -> JobRun {
         let name = job.contact.name
-        let record = try Record.read(job, dataRoot: dataRoot)
         let (host, row) = try recipe(job.contact)
         let approved = try Self.approved(job.contact, row: row, dataRoot: dataRoot)
         let environment: [String: String]
@@ -22,72 +21,64 @@ public enum JobDoors {
         let folder = try await Self.folder(job.folder, contact: job.contact, host: host, dataRoot: dataRoot)
         let process: AgentLineProcess
         do {
-            process = try await AgentLineProcess(executable: approved.path, arguments: arguments(), directory: folder,
+            process = try await AgentLineProcess(executable: approved.path, arguments: arguments, directory: folder,
                                                  environment: environment, approved: approved)
         } catch let failure as AgentLineProcess.Failure {
             throw failure
         } catch AgentACPClient.Failure.executableChanged {
             throw JobRefusal("\(name)'s program changed or is missing since it was approved. Reconnect it (agent.connect) to approve it. Nothing ran.")
         } catch { throw JobRefusal("\(name)\(startFailure): \(error.localizedDescription). Nothing ran.") }
+        return open(job, run: JobDoorRun { _ = await process.stop() }) { out, run in await drive(process, folder, out, run) }
+    }
+
+    static func open(_ job: JobStart, run: JobDoorRun, _ body: @escaping @Sendable (JobDoorOut, JobDoorRun) async -> Void) -> JobRun {
         let (stream, continuation) = AsyncThrowingStream<JobEvent, Error>.makeStream()
-        let out = JobDoorOut(continuation, contact: job.contact, process: process)
-        let run = JobDoorRun()
-        run.drive { await drive(job, resuming, process, folder, record, out, run) }
-        continuation.onTermination = { _ in run.cancel() }
-        return stream
+        let out = JobDoorOut(continuation, contact: job.contact)
+        run.drive { await body(out, run) }
+        continuation.onTermination = { if case .cancelled = $0 { run.halt() } }
+        return JobRun(events: stream, halt: { _ in run.halt() })
     }
 
-    static func stopCancelledProcess(_ process: AgentLineProcess, job: JobStart, dataRoot: URL, live: JobDoorLive,
-                                     key: String?, run: JobDoorRun, out: JobDoorOut, pump: Task<Void, Never>? = nil) async {
-        let unconfirmed = await closeProcess(process, pump: pump)
-        if let unconfirmed {
-            RepairOwed.owe(dataRoot, id: job.job + ":stop", kind: .message, operation: "agent.job:" + job.job + ":stop",
-                owner: job.contact.name, words: "Job \(job.job)'s process termination is unconfirmed: \(unconfirmed)",
-                lever: "Inspect the retained process before starting more work through this contact.")
+    static func unended(_ why: String, job: JobStart, run: JobDoorRun, refused: Bool = false) -> JobOutcome {
+        if run.sent, !refused { return .unknown("\(job.contact.name): \(run.failure ?? why). How it ended is not confirmed.", lost: .gone) }
+        guard let earlier = job.attempt.earlier else {
+            return .notSent(run.halted ? "the app was closing before it went out." : run.failure ?? why)
         }
-        if let key { await live.release(key, run) }
-        out.stopped("the job was stopped")
+        guard earlier.interrupted else {
+            return .unknown("\(job.contact.name)'s earlier turn could not be read: \(run.failure ?? why)", lost: .unreadable)
+        }
+        return run.halted ? .interrupted("Its earlier turn was cut short and nothing was sent after it.")
+            : .stopped("its earlier turn was cut short and it could not be continued. " + (run.failure ?? why))
     }
 
-    private static func closeProcess(_ process: AgentLineProcess, pump: Task<Void, Never>?) async -> String? {
+    static func finishProcess(_ process: AgentLineProcess, job: JobStart, outcome: JobOutcome, theirs: Bool, report: String?, said: String?, model: String?,
+                              out: JobDoorOut, pump: Task<Void, Never>? = nil) async {
         let unconfirmed = await process.stop()
         pump?.cancel()
         await pump?.value
-        return unconfirmed
+        if let unconfirmed {
+            AgentJobs.keep(job.job, store: job.attempt.store) { $0.attempt?.unclosed = unconfirmed }
+        }
+        guard outcome == .finished else {
+            if let partial = JobDeliverable.partial(said, model: model) { out.send(.deliverable(partial)) }
+            return out.send(.ended(outcome, theirs: theirs))
+        }
+        out.send(.ended(await deliver(job, report: report, model: model, out: out)))
     }
 
-    static func finishProcess(_ process: AgentLineProcess, job: JobStart, since: Date, outcome: JobOutcome, report: String?, model: String?,
-                              live: JobDoorLive, key: String?, run: JobDoorRun, out: JobDoorOut,
-                              pump: Task<Void, Never>? = nil, terminalSession: String? = nil) async {
-        let unconfirmed = await closeProcess(process, pump: pump)
-        if let key { await live.release(key, run) }
-        var failures = [out.permissionFailureMessage, unconfirmed.map { "Program termination is unconfirmed: " + $0 }].compactMap { $0 }
-        if !failures.isEmpty, case .failed(let cause) = outcome, !failures.contains(cause) { failures.insert(cause, at: 0) }
-        var ending = failures.isEmpty ? outcome : .failed(failures.joined(separator: " "))
-        if ending == .finished {
-            do {
-                let made = try await JobDoorArtifacts.deliverable(job, since: since, report: report, model: model)
-                out.send(.deliverable(made))
-                if let failure = made.inventoryFailure { ending = .failed(failure) }
-            } catch {
-                out.send(.deliverable(JobDeliverable(artifacts: [], report: report, model: model)))
-                ending = .failed("Its deliverable could not be inventoried: \(error.localizedDescription)")
-            }
+    static func deliver(_ job: JobStart, report: String?, model: String?, out: JobDoorOut) async -> JobOutcome {
+        do {
+            let made = try await JobDoorArtifacts.deliverable(job, since: job.startedAt, report: report, model: model)
+            out.send(.deliverable(made))
+            return made.inventoryFailure.map(JobOutcome.failed) ?? .finished
+        } catch {
+            out.send(.deliverable(JobDeliverable(artifacts: [], report: report, model: model)))
+            return .failed("Its deliverable could not be inventoried: \(error.localizedDescription)")
         }
-        out.send(.ended(ending, session: terminalSession))
     }
 
-    struct Record: Sendable {
-        let startedAt: Date
-        let commission: AgentJob.Commission
-        let codexThread: String?
-
-        static func read(_ job: JobStart, dataRoot: URL) throws -> Record {
-            do {
-                let kept = try AgentJobStore(dataRoot: dataRoot).job(job.job)
-                return Record(startedAt: kept.startedAt, commission: kept.commission, codexThread: kept.codexThread)
-            } catch { throw JobRefusal("Job \(job.job) could not be read before its door opened: \(error.localizedDescription). Nothing ran.") }
-        }
+    static func imported(_ job: JobStart, report: String?, model: String?) -> JobRun {
+        open(job, run: JobDoorRun {}) { out, _ in out.send(.ended(await deliver(job, report: report, model: model, out: out))) }
     }
 
     static func folder(_ explicit: URL?, contact: AgentPeerContact, host: String, dataRoot: URL) async throws -> URL {
@@ -111,15 +102,6 @@ public enum JobDoors {
         let checked = await AgentJobs.place(.string(own.path), dataRoot: dataRoot)
         guard let place = try checked.get() else { throw JobRefusal("No job folder was checked. Nothing ran.") }
         return URL(fileURLWithPath: place.path, isDirectory: true)
-    }
-
-    static func resumed(_ brief: String) -> String {
-        """
-        The app that gave you this job restarted before you finished, so this run ended early. Pick the job up where you left off in this same \
-        session and finish it. The job, as it was given:
-
-        \(brief)
-        """
     }
 
     static func recipe(_ contact: AgentPeerContact) throws -> (host: String, row: AgentHostRow) {
@@ -184,7 +166,7 @@ public enum JobDoors {
 
         func attribute(_ fields: inout [String: JSONValue], to contact: AgentPeerContact, root: URL, turn: Turn) {
             let agent = "peer:" + contact.id
-            if !turn[AgentWorld.IndependentCatalog.self], !PeerTrust.ownerTrusts(agent, dataRoot: root) {
+            if !PeerTrust.ownerTrusts(agent, dataRoot: root) {
                 turn.peerSteering?.mark(dataRoot: root, peer: agent)
             }
             fields["agent"] = .string(agent)

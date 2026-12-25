@@ -9,7 +9,6 @@ extension EnvironmentValues {
     @Entry var quietInspector: InspectorFace? = nil
 
     @Entry var quietRailTab: String? = nil
-    @Entry var quietTranscriptReader: UUID? = nil
     @Entry var quietCaptureSession: QuietCaptureSession? = nil
 }
 
@@ -53,23 +52,6 @@ extension View {
     func liveOnAppear(_ action: @escaping () -> Void) -> some View {
         modifier(LiveAppearModifier(action: action))
     }
-
-    func quietReadTask(
-        @_inheritActorContext _ action: @escaping @Sendable () async -> Void
-    ) -> some View {
-        modifier(QuietReadTaskModifier(action: action))
-    }
-}
-
-private struct QuietReadTaskModifier: ViewModifier {
-    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
-    let action: @Sendable () async -> Void
-    func body(content: Content) -> some View {
-        content.task(id: 0) {
-            guard !quietOffscreenRead else { return }
-            await action()
-        }
-    }
 }
 
 @MainActor
@@ -83,8 +65,9 @@ enum QuietSelfAdminRender {
             if page.id == "home" {
                 AgentScreenView(room: .constant("home"))
             } else if QuietPages.drawOnly.contains(page) {
-                SimpleShellView(pane: .constant(.agent), shown: page.id == QuietPages.simpleSettings ? .item(.settings) : .item(.chat),
-                                choose: { _, _ in }, select: { _ in })
+                ShellWindow(profile: SimpleViewMode.simple, pane: .constant(.agent),
+                            shown: page.id == QuietPages.simpleSettings ? .item(.settings) : .item(.chat),
+                            choose: { _, _ in }, select: { _ in })
             } else {
                 ShellPageContent(item: page.item, ownPage: page.item == .ownPage ? page.id : nil)
             }
@@ -114,12 +97,6 @@ enum QuietSelfAdminRender {
             throw PartCallError(code: "render_page_unavailable", message: "The requested page is absent from this applied frame.")
         }
         try requirePrepared(page: page, tab: request.tab, pageFace: request.pageFace, inspector: request.inspector, appModel: appModel)
-        if page.item == .chat {
-            let session = appModel.activeChatSessionId
-            guard appModel.face.slot(.transcript(session: session)).value(as: TranscriptFace.self)?.readers[request.reader] != nil else {
-                throw PartCallError(code: "render_reader_unavailable", message: "The selected conversation has no matching prepared capture reader.")
-            }
-        }
         let size = CGSize(width: width, height: height)
         let drawsPane = page.item == .chat && !QuietPages.drawOnly.contains(page)
         if drawsPane {
@@ -128,11 +105,13 @@ enum QuietSelfAdminRender {
             }
         }
         let capture = QuietCaptureSession(pane: drawsPane ? request.workPane : nil,
-            session: page.item == .chat ? appModel.activeChatSessionId : nil, reader: request.reader,
+            session: page.item == .chat ? appModel.activeChatSessionId : nil,
             page: page.item == .chat ? nil : SidebarItem.doorPage(page.item) ?? page.id, pageFace: request.pageFace)
         defer { capture.close() }
         return try await withTaskCancellationHandler {
-            try await capture.prepare(appModel: appModel, size: size)
+            let drawsGraph = page.item == .memories && request.tab == "knowledge"
+                && UserDefaults.standard.string(forKey: "knowledgeGraphViewMode") == KGViewMode.graph.rawValue
+            try await capture.prepare(appModel: appModel, size: size, drawsGraph: drawsGraph)
             return try await draw(request, page: page, appModel: appModel, size: size, capture: capture,
                 appliedEpoch: appliedEpoch, appliedBarrier: appliedBarrier, width: width, height: height)
         } onCancel: { Task { @MainActor in capture.close() } }
@@ -143,7 +122,6 @@ enum QuietSelfAdminRender {
                              width: Int, height: Int) async throws -> PageRenderResult {
         let hosting = NSHostingView(rootView: AnyView(
             pageView(for: page, tab: request.tab, appModel: appModel, size: size)
-                .environment(\.quietTranscriptReader, request.reader)
                 .environment(\.quietCaptureSession, capture)
                 .environment(\.quietInspector, request.inspector)
                 .transaction { $0.animation = nil }

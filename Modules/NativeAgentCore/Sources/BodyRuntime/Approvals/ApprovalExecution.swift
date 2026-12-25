@@ -60,7 +60,7 @@ public struct ApprovalExecution: Sendable {
               try !PermissionLaw.humanDecides(action: record.action, payload: record.payload, turn: turn) else { throw refuse() }
         let messageID = try await personMessageID(sessionID: sessionID, turn: turn, dataRoot: dataRoot)
         guard let messageID else { throw refuse() }
-        guard await ChatTurnSteering.shared.canAttributeApprovalToOpeningMessage(sessionId: sessionID, turn: turn, dataRoot: dataRoot) else {
+        guard await ChatTurnSteering.shared.canAttributeToOpeningMessage(sessionId: sessionID, turn: turn, dataRoot: dataRoot) else {
             throw ToolFailureError("The exact message authorizing this decision cannot be established after a message joins a running turn "
                 + "or when its open-turn record is unavailable. Nothing was answered. Read the card first or ask the user to tap it; "
                 + "you can answer in a fresh message.", effects: .none, owner: "approval " + id,
@@ -78,10 +78,15 @@ public struct ApprovalExecution: Sendable {
         guard let kind = try SessionConversation.checkedKind(sessionID, dataRoot: dataRoot),
               kind == .direct || (turn.envelope?.surface == "telegram" && kind == .channel),
               try !SessionConversation.checkedIsHelper(sessionID, dataRoot: dataRoot) else { return nil }
-        let rows = try await DurableFiles.readJSONL(dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl"))
-        let messages = rows.compactMap { $0.objectValue }.filter { $0["role"] == .string("user") && $0["runId"] == .string(turn.run) }
-        guard messages.count == 1, let row = messages.first, let id = row["id"]?.stringValue, !id.isEmpty,
-              case .object(let metadata)? = row["metadata"], metadata["mechanicalKind"] == nil,
+        let saved = try await StandingTranscripts.saved(at: dataRoot.appendingPathComponent("chat/messages/\(sessionID).jsonl"))
+        guard saved.transcript?.replay.missing == nil else {
+            throw ToolFailureError("Part of what was saved in this conversation can't be read, so the user's words here cannot be proven to be the "
+                + "ones deciding this. Nothing was answered. Ask the user to tap the card.", effects: .none, owner: "chat/messages/\(sessionID).jsonl",
+                personDecides: true, code: "owners_call", status: .refused)
+        }
+        let messages = saved.rows.filter { $0.role == "user" && $0.savedRunID == turn.run }
+        guard messages.count == 1, let id = messages[0].savedMessageID,
+              case let metadata = messages[0].facts, metadata["mechanicalKind"] == nil,
               case .object(let envelope)? = metadata["envelope"], envelope["agent"] == nil,
               envelope["surface"] == turn.envelope.map({ .string($0.surface) }),
               metadata["untrusted_sources"] == nil || metadata["untrusted_sources"] == .array([]) else { return nil }
@@ -126,7 +131,8 @@ public struct ApprovalExecution: Sendable {
             _ = try StudioCanonProposal.draft(of: existing)
         }
         do {
-            rec = try await inbox.resolve(id, decision: decisionEnum, provenance: provenance, scope: approvalAction == .approveTask ? "task" : nil)
+            rec = try await inbox.resolve(id, decision: decisionEnum, provenance: provenance,
+                scope: approvalAction == .approveTask ? "task" : nil, shown: turn.shownRequest)
         } catch let error as ApprovalInboxError {
             guard case .alreadyResolved = error else { throw error }
             let resolved = try await inbox.get(id)
@@ -138,7 +144,8 @@ public struct ApprovalExecution: Sendable {
         }
         let deciding = turn.execution == nil ? nil
             : ChatToolSessionInjection.currentSession(turn: turn).flatMap(NativeAgentChatSessionID.normalizedPathComponent)
-        let originSession = Self.chatToolApprovalReplay(from: rec).flatMap { NativeAgentChatSessionID.normalizedPathComponent($0.sessionId) }
+        let replay = Self.chatToolApprovalReplay(from: rec)
+        let originSession = replay.flatMap { NativeAgentChatSessionID.normalizedPathComponent($0.sessionId) }
         let reportInBackground = deciding != nil && deciding == originSession
         var domainExecutionRequested = false
         if repairedExecutionReceipt {
@@ -150,8 +157,8 @@ public struct ApprovalExecution: Sendable {
         }) {
             domainExecutionRequested = true
             try await executor.execute(rec)
-        } else if Self.chatToolApprovalReplay(from: rec) != nil {
-            await self.applyResolvedChatToolApproval(from: rec, dataRoot: dataRoot, reportInBackground: reportInBackground)
+        } else if let replay {
+            await applyResolvedChatToolApproval(from: rec, replay: replay, dataRoot: dataRoot, reportInBackground: reportInBackground)
         } else if rec.action.hasPrefix("connector.action.") {
             _ = await applyResolvedConnectorAction(
                 from: rec,
@@ -166,16 +173,14 @@ public struct ApprovalExecution: Sendable {
                     """
             ])
         }
-        if !Task.isCancelled, Self.chatToolApprovalReplay(from: rec) == nil {
+        if !Task.isCancelled, replay == nil {
             await ensureChatToolApprovalOutcomeReceipt(approvalID: rec.id, dataRoot: dataRoot)
         }
         let finalRecord = try await inbox.get(rec.id)
         if domainExecutionRequested, finalRecord.executedAction == nil {
-            let owed = try await RepairOwed.openDebt(ExperienceStore.at(dataRoot),
-                operation: "approval.application:" + rec.id, owner: "Approval " + rec.id)
-            let detail = owed?.face?.words ?? "The domain owner has not returned a terminal outcome; execution may be deferred."
+            let detail = finalRecord.unfinished ?? "No result has come back yet; it may still run."
             throw NSError(domain: "NativeAgentApprovals", code: 503, userInfo: [
-                NSLocalizedDescriptionKey: "Your decision is saved. Application remains owed: \(detail) No failed effect is inferred."
+                NSLocalizedDescriptionKey: "Your decision is saved. \(detail)"
             ])
         }
         return finalRecord

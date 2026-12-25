@@ -17,9 +17,9 @@ extension AppToolExecutor {
         var already: [(step: Int, words: String)] = []
         var candidates: [[String: JSONValue]] = []
         for (index, entry) in entries.enumerated() {
-            guard case .object(let fields) = entry, fields["cleanup"] != .bool(true) else { return nil }
-            var call = base.filter { $0.key != "expected_version" && !ToolNameAliases.appDeedKeys.contains($0.key) }
-            call.merge(fields.filter { !["expect", "as", "cleanup"].contains($0.key) }) { $1 }
+            guard case .object(let fields) = entry else { return nil }
+            var call = base.filter { $0.key != "expected_version" }
+            call.merge(fields) { $1 }
             guard let normalized = try? Self.doorBatchCall(call) else { return nil }
             call = normalized
             if base["preview"] == .bool(true) { call["preview"] = .bool(true) }
@@ -35,8 +35,7 @@ extension AppToolExecutor {
             guard let action = (try? await AppActions.resolvedAction(requested, dataRoot: root, turn: turn))?.action else { return nil }
             let args = call["args"]?.objectValue ?? [:]
             if action.readOnly(args: args) { continue }
-            guard !Self.doorCarriesFound(.object(args)),
-                  let ask = try await doorAsk(action, args: args, root: root, turn: turn, execution: execution) else { return nil }
+            guard let ask = try await doorAsk(action, args: args, root: root, turn: turn, execution: execution) else { return nil }
             candidates.append(call)
             switch ask {
             case .ask(let words): asks.append((step: index + 1, words: words))

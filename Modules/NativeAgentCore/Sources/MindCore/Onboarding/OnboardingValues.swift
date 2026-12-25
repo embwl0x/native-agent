@@ -54,6 +54,11 @@ public struct OnboardingCompletePayload: Sendable, Equatable {
     public let agentName: String
     public let personaType: String
     public let userName: String
+    var identity: (agent: String, user: String, personaType: String) {
+        (agentName.trimmingCharacters(in: .whitespacesAndNewlines),
+         userName.trimmingCharacters(in: .whitespacesAndNewlines),
+         personaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
     public init(agentName: String, personaType: String, userName: String) {
         self.agentName = agentName
         self.personaType = personaType

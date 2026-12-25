@@ -38,9 +38,7 @@ struct InlineCardSetupPresentation: ViewModifier {
     private var scope: Scope { .init(session: sessionID, active: active && !quietOffscreenRead && !sessionID.isEmpty) }
 
     func body(content: Content) -> some View {
-        let simple = appModel.face.slot(.settings).select("viewMode.simple", as: SettingsFace.self) {
-            $0?.preferences[SimpleViewMode.key] == .string(SimpleViewMode.simple)
-        }
+        let simple = appModel.facePreference(SimpleViewMode.key, as: String.self) == SimpleViewMode.simple
         let panelOpen = simple && active && cards.connectorSheet != nil
         content
             .disabled(panelOpen)

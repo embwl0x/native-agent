@@ -76,12 +76,16 @@ public enum StandingBotSchedule {
                 : seconds.truncatingRemainder(dividingBy: 86400) == 0 ? "Every \((seconds / 86400).formatted(.number.precision(.fractionLength(0)))) days"
                 : "Every \((seconds / 3600).formatted()) hours"
         case .cron:
-            let said = describe(cadence)
+            let said = description(cadence, locale: UserLocale.current)
             return said.prefix(1).uppercased() + said.dropFirst()
         }
     }
 
     public static func describe(_ cadence: BotCadence) -> String {
+        description(cadence, locale: nil)
+    }
+
+    private static func description(_ cadence: BotCadence, locale: Locale?) -> String {
         switch cadence {
         case .manual: return "manual"
         case .interval(let seconds):
@@ -97,10 +101,16 @@ public enum StandingBotSchedule {
             if parts.count == 5, let minute = Int(parts[0]), let hour = Int(parts[1]),
                (0...59).contains(minute), (0...23).contains(hour),
                parts[2] == "*", parts[3] == "*" {
-                let at = " at " + String(format: "%02d:%02d", hour, minute)
+                let time = locale.map { UserLocale.clock(hour: hour, minute: minute, locale: $0) }
+                let at = " at " + (time ?? String(format: "%02d:%02d", hour, minute))
                 if parts[4] == "*" { return "daily" + at }
                 if parts[4] == "1-5" { return "weekdays" + at }
-                if let day = Int(parts[4]), weekdays.indices.contains(day) { return "weekly on \(weekdays[day].capitalized)" + at }
+                if let day = Int(parts[4]), weekdays.indices.contains(day) {
+                    guard let locale, let time else { return "weekly on \(weekdays[day].capitalized)" + at }
+                    var calendar = Calendar(identifier: .gregorian)
+                    calendar.locale = locale
+                    return calendar.standaloneWeekdaySymbols[day] + " · " + time
+                }
             }
             return "cron: " + expression
         }

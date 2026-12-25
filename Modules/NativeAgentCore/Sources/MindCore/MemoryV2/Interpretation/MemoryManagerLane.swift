@@ -16,6 +16,7 @@ public enum MemoryManagerLane {
         return SHA256Hex.of(Data(text.utf8))
     }
     public static let pendingCap = 24
+    static let planCap = 12
     public static let statementCap = 200
     public static let statementFloor = 12
     public static let supersedesKey = "supersedes_memory_id"
@@ -25,37 +26,36 @@ public enum MemoryManagerLane {
 
 
     public static func parse(_ array: [Any]) throws -> [MemoryManagerDecision] {
+        var decisions: [MemoryManagerDecision] = []
         for (index, candidate) in array.enumerated() {
-            if let object = candidate as? [String: Any], let raw = object["statement"] as? String,
-               raw.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines).count > statementCap {
-                throw FoundationModelsError.decodeFailed("memory candidate \(index) exceeds the \(statementCap)-character statement bound")
-            }
-            if let object = candidate as? [String: Any] {
-                do { _ = try contextTopics(object["context_topics"]) } catch {
-                    throw FoundationModelsError.decodeFailed("memory candidate \(index): \(error.localizedDescription)")
-                }
-            }
+            guard let object = candidate as? [String: Any] else { continue }
+            if let decision = try decision(from: object, index: index) { decisions.append(decision) }
         }
-        let decisions = array.map { ($0 as? [String: Any]).flatMap(decision(from:)) }
-        guard !decisions.contains(where: { $0 == nil }) else {
+        guard decisions.count == array.count else {
             throw FoundationModelsError.decodeFailed("a memory candidate did not match the declared shape")
         }
-        return decisions.compactMap { $0 }
+        return decisions
     }
 
-    private static func decision(from object: [String: Any]) -> MemoryManagerDecision? {
-        guard let rawStatement = object["statement"] as? String else {
-            return nil
-        }
-        let normalizedStatement = rawStatement
+    private static func decision(from object: [String: Any], index: Int) throws -> MemoryManagerDecision? {
+        let action = (object["action"] as? String).flatMap(MemoryManagerAction.init(rawValue:))
+        let reference = action == .ended || action == .restate
+        let statement = reference ? "" : ((object["statement"] as? String) ?? "")
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalizedStatement.isEmpty, normalizedStatement.count <= statementCap else { return nil }
-        let statement = normalizedStatement
-        guard let actionRaw = object["action"] as? String,
-              let action = MemoryManagerAction(rawValue: actionRaw),
-              let kindRaw = object["kind"] as? String, allowedKinds.contains(kindRaw) else { return nil }
+        guard statement.count <= statementCap else {
+            throw FoundationModelsError.decodeFailed("memory candidate \(index) exceeds the \(statementCap)-character statement bound")
+        }
+        let topics: [String]?
+        let stated: MemoryManagerPlan?
+        do {
+            topics = try contextTopics(object["context_topics"])
+            stated = try plan(from: object["plan"])
+        } catch {
+            throw FoundationModelsError.decodeFailed("memory candidate \(index): \(error.localizedDescription)")
+        }
+        guard let action, reference || !statement.isEmpty,
+              let kindRaw = reference ? "fact" : object["kind"] as? String, allowedKinds.contains(kindRaw) else { return nil }
         let updatesId = object["updates_id"] as? String
         let evidence = object["standing_evidence"] as? String
         guard let number = object["confidence"] as? NSNumber,
@@ -71,14 +71,14 @@ public enum MemoryManagerLane {
            let eligible = value["eligible"] as? NSNumber, CFGetTypeID(eligible) == CFBooleanGetTypeID(),
            let standing = value["standing"] as? NSNumber, CFGetTypeID(standing) == CFBooleanGetTypeID() {
             grounding = .init(source: source, attribution: attribution, evidence: evidence,
-                              eligible: eligible.boolValue, standing: standing.boolValue)
+                              eligible: eligible.boolValue, standing: standing.boolValue, person: value["person"] as? [String])
         } else {
             guard action == .skip else { return nil }
             grounding = nil
         }
         return MemoryManagerDecision(
             statement: statement,
-            kind: kindRaw,
+            kind: stated == nil ? kindRaw : "schedule",
             whyItMatters: ((object["why_it_matters"] as? String) ?? "")
                 .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -86,9 +86,9 @@ public enum MemoryManagerLane {
             action: action,
             updatesId: (updatesId?.isEmpty == false) ? updatesId : nil,
             correctionSubject: object["subject"] as? String,
-            contextTopics: try? contextTopics(object["context_topics"]),
+            contextTopics: topics,
             standingEvidence: evidence,
-            due: due(from: object["due"]),
+            plan: stated,
             grounding: grounding
         )
     }
@@ -101,19 +101,26 @@ public enum MemoryManagerLane {
         return try MemoryCommitArguments.contextTopics(.array(phrases.map(JSONValue.string)), kind: nil)?.compactMap(\.stringValue)
     }
 
-    private static func due(from value: Any?) -> Date? {
-        guard let raw = value as? String else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = .current
-        let zoned: ISO8601DateFormatter.Options = .withInternetDateTime
-        let local = zoned.subtracting(.withTimeZone)
-        for options in [zoned, zoned.union(.withFractionalSeconds), local, local.union(.withFractionalSeconds)] {
-            formatter.formatOptions = options
-            if let date = formatter.date(from: raw) {
-                return date > Date() ? date : nil
-            }
+    private static func plan(from value: Any?) throws -> MemoryManagerPlan? {
+        guard let value, !(value is NSNull) else { return nil }
+        let fields = value as? [String: Any]
+        func line(_ key: String) -> String? {
+            (fields?[key] as? String)?.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmedNonEmpty
+                .map { MemoryTextClip.wordClip($0, cap: MemoryManagerPlan.wordsCap) }
         }
-        return nil
+        guard let words = line("words"), let ends = line("ends"), let move = line("move") else {
+            throw MemoryV2Error.underlying("'plan' must be null or {\"on\",\"words\",\"ends\",\"move\"}, with no on when no day was given")
+        }
+        func plan(on: String?) -> MemoryManagerPlan { MemoryManagerPlan(on: on, words: words, ends: ends, move: move) }
+        guard let given = fields?["on"], !(given is NSNull) else { return plan(on: nil) }
+        guard let on = (given as? String)?.trimmedNonEmpty else {
+            throw MemoryV2Error.underlying("'plan.on' must be null, a day, YYYY-MM-DD, or an ISO-8601 local date-time with seconds")
+        }
+        if NativeTimestampFormat.parseCalendarDay(on) != nil { return plan(on: on) }
+        guard let at = NativeTimestampFormat.parseISO8601(on, assuming: .current) else {
+            throw MemoryV2Error.underlying("'plan.on' must be null, a day, YYYY-MM-DD, or an ISO-8601 local date-time with seconds")
+        }
+        return plan(on: NativeTimestampFormat.plainZulu(at))
     }
 
     static let allowedKinds = Set(MemoryKindStamp.writerKinds)
@@ -167,6 +174,10 @@ public enum MemoryManagerLane {
         guard (statementFloor...statementCap).contains(text.count), !text.contains("\n") else {
             return "memory sentence is outside its shape bound"
         }
+        return groundingRejectionReason(decision, userMessage: userMessage, assistantMessage: assistantMessage)
+    }
+
+    static func groundingRejectionReason(_ decision: MemoryManagerDecision, userMessage: String, assistantMessage: String) -> String? {
         guard let grounding = decision.grounding, grounding.eligible,
               !grounding.evidence.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return "no eligible attributed grounding from the interpretation"
@@ -189,25 +200,38 @@ public enum MemoryManagerLane {
                                  request: MemoryManagerRequest) -> AfterTurnInterpretation {
         guard let memories = interpretation.memories else { return interpretation }
         let decisions = memories.compactMap { decision -> MemoryManagerDecision? in
-            guard decision.action == .update || decision.action == .extend else { return decision }
+            guard decision.action != .add, decision.action != .skip else { return decision }
             let kept = request.existing.first { $0.id == decision.updatesId }
+            if decision.action == .ended || decision.action == .restate {
+                guard let kept, !request.pendingTargets.contains(where: { $0.id == kept.id }) else { return nil }
+                let kind = kept.kind ?? decision.kind
+                if decision.action == .restate && !MemoryKindStamp.agreementKinds.contains(kind) { return nil }
+                var resolved = MemoryManagerDecision(
+                    statement: decision.action == .ended ? kept.content : "", kind: kind, whyItMatters: decision.whyItMatters,
+                    confidence: decision.confidence, action: decision.action, updatesId: kept.id,
+                    reviewedTarget: .init(id: kept.id, fingerprint: contentFingerprint(kept.content), pending: false), grounding: decision.grounding)
+                if decision.action == .restate { resolved.challenged = decision.challenged }
+                return resolved
+            }
             var kind = decision.kind
             if decision.action == .extend {
                 guard let kept, let heldKind = kept.kind, ContextCorrectionScope.standingMemoryKinds.contains(heldKind),
-                      decision.kind == "preference", decision.due == nil, decision.contextTopics?.isEmpty == false,
+                      decision.kind == "preference", decision.plan == nil, decision.contextTopics?.isEmpty == false,
                       MemoryStorage.contentHash(kept.content) == MemoryStorage.contentHash(decision.statement) else { return nil }
                 kind = heldKind
             }
             let pending = request.pendingTargets.first { $0.id == decision.updatesId }
             let target = kept ?? pending
-            return MemoryManagerDecision(
+            var resolved = MemoryManagerDecision(
                 statement: decision.statement, kind: kind,
                 whyItMatters: decision.whyItMatters, confidence: decision.confidence,
                 action: decision.action, updatesId: decision.updatesId,
                 correctionSubject: decision.correctionSubject, contextTopics: decision.contextTopics,
-                standingEvidence: decision.standingEvidence, due: decision.due,
+                standingEvidence: decision.standingEvidence, plan: decision.plan,
                 reviewedTarget: target.map { .init(id: $0.id, fingerprint: contentFingerprint($0.content),
                                                    pending: kept == nil) }, grounding: decision.grounding)
+            resolved.challenged = decision.challenged
+            return resolved
         }
         var resolved = interpretation
         resolved.memories = decisions
@@ -238,10 +262,15 @@ public enum MemoryManagerLane {
         if MemoryKindStamp.agreementKinds.contains(decision.kind), let topics = decision.contextTopics, !topics.isEmpty {
             meta["context_topics"] = .array(topics.map(JSONValue.string))
         }
-        let now = Date()
-        if let due = decision.due, due > now {
-            meta[MemoryDueDateStamp.dueAtKey] = .string(NativeTimestampFormat.plainZulu(due))
+        if let plan = decision.plan {
             meta[MemoryDueDateStamp.dueSourceKey] = .string("memory_manager")
+            meta[MemoryDueDateStamp.dueWordsKey] = .string(plan.words)
+            meta[MemoryDueDateStamp.endsKey] = plan.ends.map(JSONValue.string)
+            meta[MemoryDueDateStamp.moveKey] = plan.move.map(JSONValue.string)
+            if let on = plan.on, let due = MemoryDueDateStamp.due(on) {
+                meta[MemoryDueDateStamp.dueAtKey] = .string(on)
+                meta["valid_to"] = .string(NativeTimestampFormat.plainZulu(due.dayEnds))
+            }
         }
         if decision.kind == "correction", let subject = decision.correctionSubject {
             meta["correction_subject"] = .string(subject)

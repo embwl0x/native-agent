@@ -10,6 +10,7 @@ public struct CognitiveCapsulePresentationCommit: Sendable, Equatable {
     public let next: CognitiveCapsulePresentationState
     public let feelingFrameShown: Bool
     let soundRutShown: Bool
+    package internal(set) var reminder: CognitiveSubstrate.Reminder?
 
     public init(
         mindEpoch: UInt64,

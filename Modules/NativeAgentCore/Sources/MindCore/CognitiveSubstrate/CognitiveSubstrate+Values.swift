@@ -1,32 +1,9 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+Values.swift` | `CognitiveSubstrate` `isConversationalPresenceStatement` `isOperationalSubconsciousNoise` |
+// Blueprint: | `CognitiveSubstrate+Values.swift` | `CognitiveSubstrate`: the marks the app's own machinery leaves in saved text, stable ids and saved values read back |
 
 extension CognitiveSubstrate {
-
-
-    func isConversationalPresenceStatement(_ lower: String) -> Bool {
-        containsAny(lower, [
-            "i'll take it",
-            "i will take it",
-            "i'll be right here",
-            "i will be right here",
-            "i'll still be here",
-            "i will still be here",
-            "i'll wait",
-            "i will wait",
-            "i'll sit right here",
-            "i will sit right here",
-            "i'll believe it",
-            "i will believe it",
-            "i won't",
-            "i will not",
-            "i'll take the bit",
-            "i will take the bit",
-            "the forgiveness is real",
-        ])
-    }
 
     func isOperationalSubconsciousNoise(_ lower: String) -> Bool {
         containsAny(lower, [
@@ -43,27 +20,6 @@ extension CognitiveSubstrate {
             "bridge-passthrough",
             "provider path is live",
             "re-check high-pressure cognitive state",
-        ])
-    }
-
-    func isRuntimeMetaStatement(_ lower: String) -> Bool {
-        containsAny(lower, [
-            "present-me",
-            "reflective-me",
-            "capsule",
-            "affect line",
-            "social warmth",
-            "low warmth",
-            "working state",
-            "private working",
-            "runtime hint",
-            "runtime state",
-            "cognitive substrate",
-            "the substrate",
-            "reflection pass",
-            "reflective pass",
-            "subconscious context",
-            "provisional runtime",
         ])
     }
 

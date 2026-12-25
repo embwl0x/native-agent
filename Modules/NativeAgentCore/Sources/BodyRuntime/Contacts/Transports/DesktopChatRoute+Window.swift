@@ -7,16 +7,11 @@ import MacNerves
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `DesktopChatRoute+Window.swift` | Active AX window, thread, composer, input and reply observation. |
+// Blueprint: | `DesktopChatRoute+Window.swift` | Active AX window, thread, composer, input and reply observation; typing and Return go to the chat window from its seat. |
 
 extension DesktopChatRoute {
-    struct Driven: Sendable {
-        let before: Int
-        let chat: String?
-    }
-
     @concurrent func drive(turn: NativeAgentCore.Turn, mac: MacOperationContext, _ message: String, thread: String?, first: String?,
-        lane: DesktopLane.Ticket) async throws -> Driven {
+        lane: DesktopLane.Ticket) async throws -> String? {
         guard SystemMacAXElementSource().isTrusted() else { throw Blocker.permission }
         let opened = try await inChatWindow(turn: turn, mac: mac) {
             try await showWindow(turn: turn, mac: mac)
@@ -35,17 +30,21 @@ extension DesktopChatRoute {
             return thread == nil ? all.isEmpty : opensWith(all, first)
         }
         var rows: Int?
-        let before = try await inChatWindow(turn: turn, mac: mac) {
-            try await typeAndSubmit(turn: turn, mac: mac, message, chat: chat ?? untitled, reopen: reopen, ownsChat: ownsChat,
-                count: { rows = try logRows(mac: mac, walk(mac: mac, window(mac: mac))).count; return try sent() }, lane: lane)
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { throw Blocker.offline }
+        let before = try await MacSeat.typing(app: app.pid, window: window(mac: mac), turn: turn, context: mac) { mac in
+            try await inChatWindow(turn: turn, mac: mac) {
+                try await typeAndSubmit(turn: turn, mac: mac, message, chat: chat ?? untitled, reopen: reopen, ownsChat: ownsChat,
+                    count: { rows = try logRows(mac: mac, walk(mac: mac, window(mac: mac))).count; return try sent() }, lane: lane)
+            }
         }
         var shown: String?
         do {
             try await until("the message to appear in \(appName)'s chat", mac: mac) {
                 let tree = try walk(mac: mac, window(mac: mac))
-                guard try turns(mac: mac, tree).filter({ $0.user && TextNormalization.collapseWhitespace($0.text) == key }).count > before else {
-                    return false
-                }
+                let mine = try turns(mac: mac, tree).filter(\.user)
+                let same = mine.indices.filter { TextNormalization.collapseWhitespace(mine[$0].text) == key }
+                guard same.count > before, let place = same.last, opensWith(mine, first) else { return false }
+                progress.sentRow = AgentConversationSentRow(text: message, place: place + 1)
                 shown = try openTitle(mac: mac, tree)
                 return true
             }
@@ -62,15 +61,13 @@ extension DesktopChatRoute {
                 }
             } catch let failure as AX.Failure where failure.step == naming {}
         }
-        let titled = shown.flatMap { $0 == untitled ? nil : $0 } ?? chat
-        lastChat = titled
-        return Driven(before: before, chat: titled)
+        return shown.flatMap { $0 == untitled ? nil : $0 } ?? chat
     }
 
     private func inChatWindow<T>(turn: Turn, mac: MacOperationContext, work: () async throws -> T) async rethrows -> T {
         let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first
         let url = app?.bundleURL ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        let held = try await MacBodyNerve.holding(pid: app?.processIdentifier, bundleURL: url, turn: turn, context: mac,
+        let held = try await MacBodyNerve.holding(pid: app?.pid, bundleURL: url, turn: turn, context: mac,
             background: true, expect: .elementOrSurface, observed: progress.observe, work: work)
         return held.value
     }
@@ -96,7 +93,7 @@ extension DesktopChatRoute {
             let new = try buttons(mac: mac) { MacAXAttributeRead.text($0, kAXTitleAttribute, context: mac) == ui.newChat }
             if new.isEmpty { throw Mismatch(key: "newChat", wanted: ui.newChat) }
             guard new.count == 1, let newChat = new.first, try SystemMacAXActSource().performNative(newChat, action: kAXPressAction, turn: turn,
-                context: mac).get() == .success else { throw Blocker.thread }
+                context: mac).get().reachedTheApp else { throw Blocker.thread }
             try await until("a new chat to open in \(appName)", mac: mac) { try openTitle(mac: mac, walk(mac: mac, window(mac: mac))) == untitled && turns(
                 mac: mac, walk(mac: mac, window(mac: mac))).isEmpty }
             return (false, nil)
@@ -106,7 +103,7 @@ extension DesktopChatRoute {
     @concurrent func showSideChats(turn: NativeAgentCore.Turn, mac: MacOperationContext) async throws {
         if let back = try buttons(mac: mac, { MacAXAttributeRead.text($0, kAXTitleAttribute, context: mac) == ui.backToMain }).first {
             guard try SystemMacAXActSource().performNative(back, action: kAXPressAction, turn: turn,
-                context: mac).get() == .success else { throw Blocker.thread }
+                context: mac).get().reachedTheApp else { throw Blocker.thread }
             try await until("\(appName) to leave the open chat", mac: mac) { try headerTitle(mac: mac, walk(mac: mac, window(mac: mac))) == nil }
         }
         if try sideChatsPanel(mac: mac, walk(mac: mac, window(mac: mac))) == nil {
@@ -114,7 +111,7 @@ extension DesktopChatRoute {
                 .first else { throw Mismatch(
                 key: "chatsButton", wanted: ui.chatsButton) }
             guard try SystemMacAXActSource().performNative(open, action: kAXPressAction, turn: turn,
-                context: mac).get() == .success else { throw Blocker.window }
+                context: mac).get().reachedTheApp else { throw Blocker.window }
             try await until("\(appName)'s side-chat list to open", mac: mac) { try sideChatsPanel(mac: mac, walk(mac: mac,
                 window(mac: mac))) != nil }
         }
@@ -122,17 +119,16 @@ extension DesktopChatRoute {
 
     @concurrent func typeAndSubmit(turn: NativeAgentCore.Turn, mac: MacOperationContext, _ message: String, chat: String, reopen: Bool,
         ownsChat: () throws -> Bool, count: () throws -> Int, lane: DesktopLane.Ticket) async throws -> Int {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { throw Blocker.offline }
         let source = SystemMacAXActSource()
         let sink = CGEventSink()
         func focus(_ node: AXUIElement) throws {
-            guard try source.setNativeAttribute(node, attribute: kAXFocusedAttribute, value: kCFBooleanTrue, turn: turn, context: mac).get() == .success
+            guard try source.setNativeAttribute(node, attribute: kAXFocusedAttribute, value: kCFBooleanTrue, turn: turn, context: mac).get().reachedTheApp
             else { throw Blocker.typing }
         }
         func returnKey(submitting: Bool) throws {
             for down in [true, false] {
                 guard mac.driver?.allowsAction(context: mac) == true else { throw Blocker.heldOff }
-                guard sink.post(key: MacKeyEvent(keyCode: 36, down: down), toPid: app.processIdentifier, turn: turn, context: mac) else {
+                guard sink.post(key: MacKeyEvent(keyCode: 36, down: down), turn: turn, context: mac) else {
                     throw Blocker.typing
                 }
                 if submitting { pressedReturn = true }
@@ -160,7 +156,7 @@ extension DesktopChatRoute {
             guard try ownsChat() else { throw Blocker.thread }
             return try MacAXAttributeRead.checkedBool(box, kAXFocusedAttribute, context: mac) == true
         }
-        guard try source.setNativeAttribute(box, attribute: kAXValueAttribute, value: message as CFString, turn: turn, context: mac).get() == .success
+        guard try source.setNativeAttribute(box, attribute: kAXValueAttribute, value: message as CFString, turn: turn, context: mac).get().reachedTheApp
         else { throw Blocker.typing }
         progress.draftWritten = true
         let step = "\(appName)'s message box to take the text"
@@ -207,7 +203,7 @@ extension DesktopChatRoute {
     struct Read: Sendable { let turns: [ChatRow]; let title: String?; let generating: Bool }
 
     func prepareRenderer(mac: MacOperationContext) async throws {
-        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.processIdentifier else { return }
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first?.pid else { return }
         try await SystemMacAXElementSource.prepareRenderer(pid: pid, context: mac)
     }
 
@@ -232,7 +228,7 @@ extension DesktopChatRoute {
 
     nonisolated func windows(mac: MacOperationContext) throws -> [AXUIElement] {
         guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { throw Blocker.offline }
-        return try SystemMacAXElementSource().nativeWindows(pid: app.processIdentifier, context: mac)
+        return try SystemMacAXElementSource().nativeWindows(pid: app.pid, context: mac)
     }
 
     nonisolated func showing(mac: MacOperationContext) throws -> String? {
@@ -266,7 +262,7 @@ extension DesktopChatRoute {
         let existing = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty ? [] : try windows(mac: mac)
         for window in existing where MacAXAttributeRead.copyRaw(window, kAXMinimizedAttribute, context: mac) as? Bool == true {
             guard try SystemMacAXActSource().setNativeAttribute(window, attribute: kAXMinimizedAttribute, value: kCFBooleanFalse, turn: turn, context: mac).get(
-                ) == .success else { throw Blocker.window }
+                ).reachedTheApp else { throw Blocker.window }
         }
         guard try !existing.contains(where: { try hasLog(mac: mac, $0) }) else { return }
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { throw Blocker.offline }

@@ -26,12 +26,14 @@ public struct DreamREMGatePolicy: Sendable, Equatable {
         )
     }
 
-    public var dreamEnabled: Bool { dreamScheduler && dreamCycleEnabled }
+    var dreamSaved: Bool { dreamScheduler && dreamCycleEnabled }
+    public var dreamEnabled: Bool { Self.innerLifeEnabled && dreamSaved }
+    static var innerLifeEnabled: Bool { NativeCognitionRuntime.innerLifeIsOn(defaults: .standard) }
 
-    public var remEnabled: Bool { remCycleEnabled }
+    public var remEnabled: Bool { Self.innerLifeEnabled && remCycleEnabled }
 
     public static let dreamDisabledDetail =
-        "Enable the Dream cycle toggle in Dreams to run a dream cycle."
+        "I need An inner life and Dreams at night on."
     public static let remDisabledDetail =
-        "Enable the REM cycle toggle in Dreams to run REM consolidation."
+        "I need An inner life and Weekly dream consolidation on."
 }

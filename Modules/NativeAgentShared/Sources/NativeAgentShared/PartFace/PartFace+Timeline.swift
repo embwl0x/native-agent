@@ -8,6 +8,8 @@ extension PartFace {
             public var words: String?
             public var end: String?
             public var tone: String?
+            public var about: String?
+            public var named: [Named]?
 
             public init(time: String? = nil, words: String? = nil, end: String? = nil, tone: String? = nil) {
                 self.time = time; self.words = words; self.end = end; self.tone = tone
@@ -17,12 +19,12 @@ extension PartFace {
         public static let binds: Set<String> = ["time", "words", "end", "tone"]
         public static let needs: Set<String> = ["time", "words"]
         public static let fields: Set<String> = ["events", "bind"]
-        public static let eventFields: Set<String> = ["time", "words", "end", "tone"]
+        public static let eventFields: Set<String> = ["time", "words", "end", "tone", "about"]
         public static let tones = ["good", "warn", "bad"]
         public static let eventLimit = 40
         public static let timeLimit = 40
         public static let wordLimit = 200
-        public static let shape = "A timeline is {kind:\"timeline\", key, timeline:{events?:[{time, words, end?, tone?}], "
+        public static let shape = "A timeline is {kind:\"timeline\", key, timeline:{events?:[{time, words, end?, tone?, about?}], "
             + "bind?:{time, words, end?, tone?}}}: at most "
             + "40 events in the order given, time an ISO 8601 instant (drawn as a short time) or words of at most 40 characters, words "
             + "what happened in at most 200, end when it stopped (the same kind as its time, both ISO 8601 instants or both clock times "

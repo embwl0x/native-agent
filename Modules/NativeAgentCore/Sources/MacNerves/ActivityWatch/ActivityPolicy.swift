@@ -33,19 +33,11 @@ public struct ActivityPolicy: Sendable, Codable, Equatable {
 
     public static let defaultRetentionDays = 30
 
-    public static var alwaysExcludedBundleIDs: Set<String> {
-        var ids: Set<String> = [
-            "com.apple.loginwindow",
-            ActivityPolicy.selfProcessBundleID,
-        ]
-        if let host = Bundle.main.bundleIdentifier, !host.isEmpty {
-            ids.insert(host)
-        }
-        for app in NSWorkspace.shared.runningApplications where PersonOnlyWindows.isOwnProcess(app.processIdentifier) {
-            if let bundle = app.bundleIdentifier { ids.insert(bundle) }
-        }
-        return ids
-    }
+    public static let alwaysExcludedBundleIDs: Set<String> = {
+        let window = Bundle(url: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/NativeAgentFace.app"))
+        let own = [Bundle.main.bundleIdentifier, window?.bundleIdentifier].compactMap { $0 }.filter { !$0.isEmpty }
+        return Set(["com.apple.loginwindow", selfProcessBundleID] + own)
+    }()
 
     public static let selfProcessBundleID = "nativeagent.activity-watch.self"
 
@@ -74,20 +66,24 @@ public struct ActivityPolicy: Sendable, Codable, Equatable {
     }
 
     public func isExcluded(bundleID: String) -> Bool {
-        effectiveExcludedBundleIDs.contains(bundleID)
+        excludedBundleIDs.contains(bundleID) || Self.alwaysExcludedBundleIDs.contains(bundleID)
     }
 
     public func allowsCapture(bundleID: String) -> Bool {
         captureEnabled && !isExcluded(bundleID: bundleID)
     }
 
-    public func allowsTitleCapture(bundleID: String) -> Bool {
-        guard allowsCapture(bundleID: bundleID) else { return false }
-        guard !appNameOnlyMode, captureTitles else { return false }
-        if ActivityPolicy.browserBundleIDs.contains(bundleID) {
-            return browserTitlesEnabled
+    struct TitleFilter: Sendable {
+        private lazy var webHandlers: Set<String> = {
+            let links = ["https://example.org", "http://example.org"].compactMap { URL(string: $0) }
+            return Set(links.flatMap { NSWorkspace.shared.urlsForApplications(toOpen: $0) }
+                .compactMap { Bundle(url: $0)?.bundleIdentifier })
+        }()
+
+        mutating func allows(_ bundleID: String, under policy: ActivityPolicy) -> Bool {
+            guard policy.allowsCapture(bundleID: bundleID), !policy.appNameOnlyMode, policy.captureTitles else { return false }
+            return policy.browserTitlesEnabled || !(ActivityPolicy.browserBundleIDs.contains(bundleID) || webHandlers.contains(bundleID))
         }
-        return true
     }
 }
 

@@ -7,12 +7,13 @@ import NativeAgentShared
 import ProviderRouting
 import DeskCore
 import PersistenceCore
-// Blueprint: | `NativeAgentEngine+Pages.swift` | The pages registered on `engine.pages`: the agent's pages (the part that draws each and its owner's packet read, levers included), the stem's lever pages (their native read), the agent's own pages, and the one way a tap runs a row's call (an ask's to `asked`, the panes told which conversations are answering) |
+// Blueprint: | `NativeAgentEngine+Pages.swift` | The pages registered on `engine.pages`: the agent's pages (the part that draws each and its owner's packet read, levers included), the stem's lever pages (their native read), the Mac's reading of one memory and of a search, the agent's own pages, and the one way a tap runs a row's call (an ask's to `asked`, one on an owner's face drawn in a view as its own page runs it, the panes told which conversations are answering and which page has come into sight) |
 
 extension NativeAgentEngine {
     @MainActor func registerPages() async {
-        let run: PartFaces.Run = { [tools, weak self, weak pages, weak phoneMemoryPages] call, tap in
+        let run: PartFaces.Run = { [tools, weak self, weak pages, weak phoneMemoryPages] call, given in
             guard let self else { throw CancellationError() }
+            let passed = try await self.panes.passed(call, given), tap = passed ?? given
             if let act = ChatTurnSteering.OwnerAct(rawValue: call.action), tap.door == "mac", tap.decided,
                let session = call.args["session"]?.stringValue, let turn = call.args["turn"]?.stringValue,
                let run = call.args["run"]?.stringValue,
@@ -20,20 +21,25 @@ extension NativeAgentEngine {
                 return try await self.liveStepAct(act, identity: .init(sessionId: session, turnId: turn), run: run)
             }
             if call.action == PartFace.Ask.action { return try await self.asked(call, tap: tap) }
+            if call.action == Self.stopWork, tap.page == "desk" { return try await self.stopWork(call, tap) }
+            if call.action == Self.correctAction, tap.page.hasPrefix(Self.memoryReadingPage + "/") {
+                return try await self.correctMemory(call, tap: tap)
+            }
             if ConversationPanes.acts.contains(call.action), tap.door == "mac", tap.page.hasPrefix(PageFaceKey.panes) {
                 return try await self.panes.act(call, tap: tap, engine: self)
             }
             if let outcome = try await self.cognitionPageOutcome(call, page: tap.page) {
-                await pages?.refresh(page: tap.page)
+                if passed != nil { await pages?.changed(page: tap.page) }
                 return outcome
             }
             let result: Result<FaceActOutcome, Error>
             do { result = .success(try await tools.personTap(call, tap)) }
             catch { result = .failure(error) }
-            if tap.page == "memories", ["memories.search", "memories.refresh"].contains(call.action) {
-                await pages?.refresh(page: "memories")
-                await phoneMemoryPages?.refresh(page: "memories")
+            if tap.page == "memories" || tap.page.hasPrefix(Self.memoryReadingPage), ["memories.search", "memories.refresh"].contains(call.action) {
+                await pages?.changed(page: "memories")
+                await phoneMemoryPages?.changed(page: "memories")
             }
+            if passed != nil { await pages?.changed(page: tap.page) }
             return try result.get()
         }
         await pages.runs(run)
@@ -41,7 +47,13 @@ extension NativeAgentEngine {
         Task { [panes, runtime = turns.runtime] in
             await EngineFaceProjection.watch(read: { runtime.busySessions }) { busy in await panes.answering(busy) }
         }
-        await pages.sees { [live] page in await live.sight(page) }
+        await pages.sees { [live, weak pages] page in
+            await live.sight(page)
+            if page == "providers" { await pages?.finishProviderNotice() }
+        }
+        await pages.shows(by: UUID()) { [live] page in await live.places(page) }
+        await pages.shows(by: UUID()) { [weak deviceSync] page in page != "memories" && deviceSync?.phonesLooking.isAny == true }
+        await phoneMemoryPages.shows(by: UUID()) { [weak deviceSync] _ in deviceSync?.phonesLooking.isAny == true }
         await pages.feeds { [live] page, facts in try await live.feed(page: page, facts: facts) }
         let read: PartFaces.DemandRead = { [tools] in try await tools.pageRead($0, envelope: .native("background:page-read")) }
         let document: PartFaces.Call = { [tools] in await tools.face(id: $0, input: $1, version: $2, documentRead: true) }
@@ -58,62 +70,41 @@ extension NativeAgentEngine {
             guard let self else { return }
             await today.start(engine: self)
         }
-        await watch(page: "inbox", paths: [], notifications: [], read: inboxFaceRead())
-        await watch(page: "trust", paths: trustFacePaths, notifications: trustFaceNotifications, read: trustFace)
-        await pages.register(page: "trust", contains: { $0 == Self.trustAsksItem }, item: { [self] _, _ in try await trustAsksFace() })
-        Task { @MainActor [macIntegration] in await macIntegration.refreshWatches() }
+        await watch(page: "inbox", paths: [], notifications: [], sourced: inboxFaceRead())
+        await pages.register(page: "inbox", contains: { $0 == Self.inboxEarlierItem || $0.hasPrefix(Self.inboxPutAwayItem) },
+                             item: { [self] item, _ in try await inboxEarlierFace(item) })
+        await watchTrust()
+        Task { @MainActor [weak self, dataRoot] in
+            await EventDeadlinePhysiology.refreshOnChanges(paths: [], notifications: [CopyKeeper.DidChange], label: "setup") {
+                guard !NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot) else { return }
+                _ = try? await self?.faceActs.readOnboardingFace()
+            }
+        }
+        Task { @MainActor [macIntegration] in await macIntegration.refresh() }
         desk.faceDidChange = { [weak pages, today] in
             Task {
-                await today.waitingChanged()
-                await pages?.refresh(page: "desk")
+                await pages?.changed(page: "desk")
+                await today.piecesChanged(selection: true)
             }
         }
-        await watch(page: "desk", part: Self.deskPart, paths: desk.pageUpdatePaths,
+        await watch(page: "desk", part: Self.deskPart, paths: [], notifications: [AgentPeerStore.TrustDidChange.name],
               read: { try await self.deskPacket() })
-        await pages.register(page: "desk", contains: { [self] item in try await deskItemHandle(item) != nil },
-                             readingItem: { [self] item, _ in try await deskItemFace(item) })
-        Task { [make, pages] in
-            await EngineFaceProjection.watch(read: { (make.allMetadata, make.loaded, make.fault) }) { _ in _ = await pages.refresh(page: "desk") }
-        }
-        await watch(page: "settings", paths: [
-            "trust/policy.json", "config/embeddings.json", "security/mac_integration_permissions.json",
-            "research/config.json",
-        ].map { dataRoot.appendingPathComponent($0) },
-              notifications: [MacIntegrationPermissionStore.DidChange.name, SettingsFaceChange.PlatformDidChange.name, SettingsFaceChange.CognitionDidChange.name,
-                              AbilityStore.DidChange.name],
-              read: { try await self.settingsFace() })
-        Task { [memory, pages] in
-            await memory.observePage(.settings) { await pages.refresh(page: "settings") }
-        }
-        Task { @MainActor [memory, pages] in
-            let changes = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-            defer { changes.continuation.finish() }
-            var iterator = changes.stream.makeAsyncIterator()
-            var previous: [String?]?
-            while !Task.isCancelled {
-                let snapshot = await memory.readEmbeddingSnapshot(onChange: { changes.continuation.yield(()) })
-                let current = [snapshot?.effectiveBackend, snapshot?.lastLoadError, memory.embeddingsError]
-                if previous != current {
-                    previous = current
-                    await pages.refresh(page: "settings")
-                }
-                guard await iterator.next() != nil else { return }
+        await pages.register(page: "desk", contains: { [self] item in
+                                 if item.hasPrefix(Self.workItem) { return true }
+                                 return try await offeredPiece(item) ? true : deskItemHandle(item) != nil
+                             },
+                             readingItem: { [self] item, _ in
+                                 if item.hasPrefix(Self.workItem) { return (try await workPieceFace(item), [:]) }
+                                 if let made = try await madeFace(item) { return made }
+                                 return try await deskItemFace(item)
+                             })
+        Task { [make, pages, today] in
+            await EngineFaceProjection.watch(read: { (make.allMetadata, make.loaded, make.fault, make.incomplete) }) { _ in
+                await pages.changed(page: "desk")
+                await today.piecesChanged(selection: false)
             }
         }
-        Task { @MainActor [cognitionView] in
-            var previous: SettingsInnerLifeStatus.State?
-            for await change in await cognitionView.changes() {
-                guard !Task.isCancelled else { return }
-                guard change.reason == "bootstrap" || change.reason.hasPrefix("mind:") || change.reason.hasPrefix("configuration:")
-                    || change.reason.hasPrefix("provider_lifecycle:") || change.reason.hasPrefix("reflection:") else { continue }
-                await cognitionView.refreshVitals()
-                let current = SettingsInnerLifeStatus.state(runtime: cognitionView.subconsciousRuntime,
-                                                           reflectionRoute: cognitionView.reflectionRoute)
-                guard previous != current else { continue }
-                previous = current
-                NotificationCenter.default.post(SettingsFaceChange.CognitionDidChange())
-            }
-        }
+        await watchSettings()
         await pages.register(page: "memories", part: "native-memories", read: {
             try await self.memory.checkPageObservation(.memories)
             return try await self.memoriesPacket()
@@ -122,36 +113,44 @@ extension NativeAgentEngine {
             try await self.memory.checkPageObservation(.memories)
             return try await self.memoriesPacket(surface: "ios")
         })
-        let refreshMemories: @Sendable () async -> Void = { [pages, phoneMemoryPages] in
-            await pages.refresh(page: "memories")
-            await phoneMemoryPages.refresh(page: "memories")
+        await registerKeptMemories()
+        await registerMemoryReading()
+        let memoriesChanged: @Sendable () async -> Void = { [pages, phoneMemoryPages] in
+            await pages.changed(page: "memories")
+            await phoneMemoryPages.changed(page: "memories")
         }
-        Task { [memory] in await memory.observePage(.memories, changed: refreshMemories) }
+        Task { [memory] in await memory.observePage(.memories, changed: memoriesChanged) }
         Task { [dataRoot] in
             let events = await EventDeadlinePhysiology.readEvents(paths: [dataRoot.appendingPathComponent("memory/profile.json")],
                 notifications: [AgentPeerStore.TrustDidChange.name, .NSCalendarDayChanged])
             for await _ in events.stream {
                 guard !Task.isCancelled else { break }
-                await refreshMemories()
+                await memoriesChanged()
             }
             await events.cancel()
         }
         watchPersonalityAvailability()
         await watch(page: "personality", part: "native-personality", paths: personalityPaths, notifications: [ChatGPTAccountModelRefresh.DidRefresh.name],
               read: { try await self.personalityPacket() })
-        await watch(page: "providers", paths: [], read: providers.faceRead(on: pages))
-        await watch(page: "connectors", paths: connectorsFacePaths, notifications: Self.connectorsFaceNotifications, read: connectorsFaceRead())
-        await pages.register(page: "connectors", body: connectorsFaceBody())
-        await watch(page: "capabilities", paths: [], notifications: CapabilitiesFace.notifications,
-              read: CapabilitiesFace.reader(self))
-        await pages.register(page: "capabilities", body: CapabilitiesFace.body(self))
-        await watch(page: "diagnostics", part: "native-diagnostics", paths: [], notifications: [TranscriptsFacade.SessionIndexDidChange.name],
+        Task(priority: .utility) { [dataRoot] in await PlanUse.restore(dataRoot) }
+        await pages.opens(page: "providers") { [dataRoot] in
+            Task(priority: .utility) { await ProvidersFacade.readPlans(at: dataRoot) }
+        }
+        await watch(page: "providers", title: "Providers", parts: [providers.facePart(on: pages)])
+        await watchConnectors()
+        await CapabilitiesFace.watch(self)
+        await watch(page: "diagnostics", part: "native-diagnostics", signalled: false, paths: [dataRoot.appendingPathComponent("providers")],
+              notifications: [TranscriptsFacade.SessionIndexDidChange.name, BodyAwake.DidChange.name, PlanUse.DidChange.name],
               read: { [self] in try await diagnosticsPacket() })
-        await watch(page: "home", part: "native-home", paths: [], read: homePacketRead())
+        await watch(page: "home", part: "native-home", signalled: false, paths: [], read: homePacketRead())
         await watch(page: "bots", paths: ContactThreadReadouts.helperPaths(dataRoot), notifications: [BotRunQueue.DidChange.name, ShelfStore.DidChange.name,
             ContactThreadReadouts.HelpersDidChange.name, TranscriptsFacade.SessionIndexDidChange.name],
             read: BotsFace.reader(self))
         await pages.register(page: "bots", contains: { BotsFace.isDocument($0) }, body: BotsFace.body(self))
+        await pages.register(page: "bots", contains: { BotsFace.isRun($0) }, readingItem: { [weak self] item, _ in
+            guard let self else { throw CancellationError() }
+            return try await BotsFace.run(item, engine: self)
+        })
         await watch(page: "dreams", part: "native-dreams", paths: [dataRoot.appendingPathComponent("memory/memory.sqlite"),
             dataRoot.appendingPathComponent("memory/memory.sqlite-wal"), TrustCenter.policyURL(dataRoot: dataRoot)], read: { try await self.dreamsPacket() })
         await pages.register(page: "dreams", contains: { _ in true }, item: { [self] item, request in
@@ -166,7 +165,7 @@ extension NativeAgentEngine {
             return try await self.graphPacket()
         })
         Task { [memory, pages] in
-            await memory.observePage(.graph) { await pages.refresh(page: "knowledge") }
+            await memory.observePage(.graph) { await pages.changed(page: "knowledge") }
         }
         await pages.register(page: "knowledge", contains: { _ in true }, item: { [self] item, request in
             let reading = try await graphPresentation(item, request: request)
@@ -183,7 +182,7 @@ extension NativeAgentEngine {
         let session = identity.sessionId
         let turn = identity.turnId
         let runtime = turns.runtime
-        let stale = PartCallError(code: "stale_row", message: "This page changed after it was shown. Read the page again before acting.")
+        let stale = PartCallError(code: "stale_row", message: "The turn moved on before this reached it; nothing changed.")
         switch act {
         case .withdrawUnstarted:
             guard runtime.activeTurnIDsBySession[session] == turn,
@@ -199,22 +198,36 @@ extension NativeAgentEngine {
         }
     }
 
-    @MainActor func watch(page: String, part: String, paths: [URL], notifications: [Notification.Name] = [],
+    @MainActor func watch(page: String, part: String, signalled: Bool = true, paths: [URL], notifications: [Notification.Name] = [],
                           read: @escaping PartFaces.PacketRead) async {
-        await pages.register(page: page, part: part, read: read)
-        let pages = self.pages
-        Task { @MainActor in
-            await EventDeadlinePhysiology.refreshOnChanges(paths: paths, notifications: notifications,
-                directoryFiles: pageDirectoryFiles, label: page) { await pages.refresh(page: page) }
-        }
+        await pages.register(page: page, part: part, signalled: signalled, read: read)
+        arm(page, paths: paths, notifications: notifications)
     }
 
     @MainActor func watch(page: String, paths: [URL], notifications: [Notification.Name] = [], read: @escaping PartFaces.Read) async {
-        await pages.register(page: page, read: read)
+        await watch(page: page, paths: paths, notifications: notifications, sourced: {
+            let (face, epoch) = try await read()
+            return (face, epoch, [:])
+        })
+    }
+
+    @MainActor func watch(page: String, paths: [URL], notifications: [Notification.Name] = [], sourced: @escaping PartFaces.SourcedRead) async {
+        await pages.register(page: page, sourced: sourced)
+        arm(page, paths: paths, notifications: notifications)
+    }
+
+    @MainActor func watch(page: String, title: String, line: String? = nil, parts: [PartFaces.PagePart]) async {
+        await pages.register(page: page, title: title, line: line, parts: parts)
+        for part in parts { arm(page, part: part.id, paths: part.paths, notifications: part.notifications) }
+    }
+
+    @MainActor func arm(_ page: String, part: String? = nil, paths: [URL], notifications: [Notification.Name] = []) {
+        guard !paths.isEmpty || !notifications.isEmpty else { return }
         let pages = self.pages
         Task { @MainActor in
             await EventDeadlinePhysiology.refreshOnChanges(paths: paths, notifications: notifications,
-                directoryFiles: pageDirectoryFiles, label: page) { await pages.refresh(page: page) }
+                directoryFiles: pageDirectoryFiles, label: part.map { page + "/" + $0 } ?? page,
+                armed: { await pages.armed(page: page, part: part) }) { await pages.changed(page: page, part: part) }
         }
     }
 
@@ -233,7 +246,7 @@ extension NativeAgentEngine {
     }
 
     nonisolated func pageFileReading(_ file: URL) throws -> JSONValue? {
-        guard file.standardizedFileURL == dataRoot.appendingPathComponent("abilities/state.json").standardizedFileURL else { return nil }
+        guard file.standardizedFileURL == AbilityStore(dataRoot: dataRoot).runsURL.standardizedFileURL else { return nil }
         return try TrialLevers.reading(dataRoot: dataRoot)
     }
 }

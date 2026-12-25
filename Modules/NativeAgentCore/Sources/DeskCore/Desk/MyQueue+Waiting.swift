@@ -13,8 +13,7 @@ extension MyQueue {
     }
 
     public enum When: Equatable, Sendable {
-        case nextTurn, ownTurn
-        case quiet
+        case ownTurn
         case userWrites(door: Door?)
         case userHere, userAway
         case news(String)
@@ -29,9 +28,7 @@ extension MyQueue {
             let head = parts.first.map { $0.lowercased() } ?? ""
             let rest = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
             switch head {
-            case "", "next_turn": self = .nextTurn
-            case "own_turn": self = .ownTurn
-            case "quiet": self = .quiet
+            case "", "next_turn", "own_turn", "quiet": self = .ownTurn
             case "when_user_messages":
                 guard !rest.isEmpty else { self = .userWrites(door: nil); return }
                 guard let door = Door(rawValue: rest.lowercased()) else { return nil }
@@ -69,7 +66,7 @@ extension MyQueue {
         public static func timeReading(_ raw: String) -> (date: Date?, interpretation: String) {
             let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             func read(_ date: Date) -> String {
-                ISO8601DateFormatter().string(from: date) + " (Mac zone " + TimeZone.current.identifier + ")"
+                NativeTimestampFormat.plainZulu(date) + " (Mac zone " + TimeZone.current.identifier + ")"
             }
             func local(_ date: Date, reading: String) -> (date: Date?, interpretation: String) {
                 var calendar = Calendar.current
@@ -121,9 +118,7 @@ extension MyQueue {
 
         public var stored: String {
             switch self {
-            case .nextTurn: "next_turn"
             case .ownTurn: "own_turn"
-            case .quiet: "quiet"
             case .userWrites(let door): "when_user_messages" + (door.map { " " + $0.rawValue } ?? "")
             case .userHere: "when_user_here"
             case .userAway: "when_user_away"
@@ -172,8 +167,6 @@ extension MyQueue {
         }
     }
 
-    public static let freeAfter: TimeInterval = 30 * 60
-
     public static func shown(_ date: Date) -> String {
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
@@ -190,7 +183,7 @@ extension MyQueue {
     package static func fileWatchSignal(_ step: DeskStep, at now: Date, clearingWait: Bool = false) -> String? {
         guard clearingWait || step.causalWait == nil, step.canRun,
               case .signal(let name)? = When(step.when, card: step.card), name.hasPrefix("file.changed:"),
-              Until(step.until).endsAt.map({ now < $0 }) ?? true else { return nil }
+              step.ends.endsAt.map({ now < $0 }) ?? true else { return nil }
         return name
     }
 
@@ -198,16 +191,15 @@ extension MyQueue {
         case once
         case time(Date)
         case standing
-        case words(String)
 
-        public init(_ raw: String?) {
+        public init?(_ raw: String?) {
             let text = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let lower = text.lowercased()
             if text.isEmpty || lower == "once" { self = .once }
             else if lower == "standing" { self = .standing }
             else if lower.hasPrefix("at "), let date = When.time(String(text.dropFirst(3)).trimmingCharacters(in: .whitespaces)) { self = .time(date) }
             else if let date = When.time(text) { self = .time(date) }
-            else { self = .words(text) }
+            else { return nil }
         }
 
         public var stored: String? {
@@ -215,26 +207,24 @@ extension MyQueue {
             case .once: nil
             case .time(let date): When.storedMoment(date)
             case .standing: "standing"
-            case .words(let words): words
             }
         }
 
         public var endsAt: Date? { if case .time(let date) = self { date } else { nil } }
     }
 
-    public static func until(_ entry: Entry) -> Until { Until(entry.step.until) }
+    public static func until(_ entry: Entry) -> Until { entry.step.ends }
 
     public static func spoken(_ entry: Entry) -> String? {
         guard entry.step.origin == "self" || entry.owedToPerson, let words = entry.step.say,
-              !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        if case .words = until(entry) { return nil }
+              !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, entry.step.aim == nil else { return nil }
         return words
     }
 
     package static func spokeUnderOccurrence(_ entry: Entry, words: String) -> Bool {
         guard let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt) else { return false }
         return entry.item.notes.contains { note in
-            note.author == "agent" && note.text.hasPrefix("Said ") && note.text.hasSuffix(": \"" + words + "\"")
+            note.author == "agent" && (note.text.hasPrefix("Said ") || note.text.hasPrefix("Filed ")) && note.text.hasSuffix(": \"" + words + "\"")
                 && note.carriedOccurrence.flatMap(MyQueueCarried.occurrenceDate).map { $0 >= filed } == true
         }
     }
@@ -251,6 +241,7 @@ extension MyQueue {
         public var presence: @Sendable () -> (here: Bool, since: Date)?
         package var pursuitReturns: [String: PursuitReturn] = [:]
         package var latestOccurrences: [String: String] = [:]
+        package var lastEnded: [String: Date] = [:]
 
         package func lastMoment(_ subject: String) -> Date? {
             latestOccurrences[subject].flatMap(MyQueueCarried.occurrenceDate)
@@ -265,11 +256,14 @@ extension MyQueue {
         }
     }
 
-    public static func releaseNotes(for entry: Entry) -> [DeskNote] {
-        guard let condition = when(entry),
-              let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt) else { return [] }
+    package static func listeningSince(_ entry: Entry) -> Date? {
+        guard let filed = DeskClock.parseISO(entry.step.filedAt ?? entry.item.openedAt) else { return nil }
         let handled = entry.item.notes.compactMap { $0.carriedOccurrence.flatMap(MyQueueCarried.occurrenceDate) }.max()
-        let floor = max(filed, handled ?? filed)
+        return max(filed, handled ?? filed)
+    }
+
+    public static func releaseNotes(for entry: Entry) -> [DeskNote] {
+        guard let condition = when(entry), let floor = listeningSince(entry) else { return [] }
         return entry.item.notes.filter {
             $0.author == "system" && $0.releaseCondition == condition.stored
                 && DeskClock.parseISO($0.ts).map { $0 > floor } == true
@@ -282,7 +276,9 @@ extension MyQueue {
         case .news, .signal: break
         default: return
         }
-        let text = "Came back to me with what was released " + shown(released) + "."
+        let text = entry.step.watch != nil && released == entry.step.filedAt.flatMap(DeskClock.parseISO)
+            ? "I checked the watch " + shown(released) + "."
+            : "Came back to me with what was released " + shown(released) + "."
         try await store.appendNoteIfAbsent(item.handle, marker: text, text: text, author: "agent", carriedOccurrence: once)
     }
 }

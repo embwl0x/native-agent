@@ -24,18 +24,6 @@ package enum ChatWorkspaceBinding {
         await AgentScreen.glance(workspace: operation(turn: turn, invocation: invocation, jobs: jobs), pages: pages, dataRoot: dataRoot, scope: scope, turn: at, message: message)
     }
 
-    package static func breath(turn: Turn, dataRoot: URL, scope: String, peer: Bool, since: Date?,
-                               shown: Set<String>, lineage: Set<String>, at: Date) async -> (text: String?, read: Bool, acts: [String]) {
-        let reading = await AgentScreen.breath(dataRoot: dataRoot, scope: scope, peer: peer,
-                                               since: since, shown: shown, lineage: lineage, now: at)
-        if let text = reading.text {
-            TurnTraceBus.fireFromContext(kind: "context.breath", sessionId: scope,
-                payload: .object(["lines": .array(text.components(separatedBy: "\n").map(JSONValue.string)),
-                                  "read": .bool(reading.read)]), turn: turn)
-        }
-        return reading
-    }
-
     struct Conversations: Sendable {
         let turn: Turn?
         var healthNotifications: [Notification.Name] { [ChatGPTDotIPCTransport.DidChange.name] }
@@ -68,8 +56,7 @@ package enum ChatWorkspaceBinding {
             }
             guard contact.transport == .grokBot else { return }
             for (answer, words) in answers {
-                guard try store.kept(answer, peer: id)?.conversationID == scope else { continue }
-                try store.shown(answer, peer: id, by: "the room") { $0 == words }
+                try store.shown(answer, peer: id, by: "the room", scope: scope) { $0 == words }
             }
         }
     }

@@ -112,13 +112,7 @@ public actor ToolRegistry {
         func sortKey(_ r: ToolRecord) -> String {
             (r.updatedAt?.isEmpty == false ? r.updatedAt : nil) ?? r.createdAt
         }
-        let indexed = records.enumerated().map { (idx: $0.offset, rec: $0.element) }
-        return indexed.sorted { lhs, rhs in
-            let lk = sortKey(lhs.rec)
-            let rk = sortKey(rhs.rec)
-            if lk != rk { return lk > rk }
-            return lhs.idx < rhs.idx
-        }.map(\.rec)
+        return records.sorted { sortKey($0) > sortKey($1) }
     }
 }
 

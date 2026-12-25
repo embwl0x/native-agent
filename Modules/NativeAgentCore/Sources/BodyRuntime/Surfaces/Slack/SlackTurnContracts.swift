@@ -1,6 +1,6 @@
 import NativeAgentShared
 import NativeAgentCore
-// Blueprint: | `SlackTurnContracts.swift` | Slack inbound messages and files, socket replies, progress sinks, helper-event intake and handler contract. |
+// Blueprint: | `SlackTurnContracts.swift` | Slack inbound messages, files and what they share from others with who wrote it, socket replies, progress sinks, helper-event intake and handler contract. |
 
 struct SlackInboundFile: Sendable, Codable, Equatable {
     let downloadURL: String?
@@ -10,11 +10,18 @@ struct SlackInboundFile: Sendable, Codable, Equatable {
 }
 
 
+struct SlackInboundShare: Sendable, Codable, Equatable {
+    let writer: String
+    let words: String
+}
+
+
 struct SlackInboundMessage: Sendable, Codable, Equatable {
     let eventId: String
     let teamId: String
     let channelId: String
     let userId: String
+    let userName: String?
     let eventType: String
     let text: String
     let ts: String
@@ -22,7 +29,8 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
     let channelType: String?
     let isDirectMessage: Bool
     let files: [SlackInboundFile]
-    let attachments: [MultimodalAttachment]
+    let shares: [SlackInboundShare]
+    var attachments: [MultimodalAttachment]
     let opensReplyThread: Bool
 
     init(
@@ -30,6 +38,7 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         teamId: String,
         channelId: String,
         userId: String,
+        userName: String? = nil,
         eventType: String,
         text: String,
         ts: String,
@@ -37,6 +46,7 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         channelType: String?,
         isDirectMessage: Bool,
         files: [SlackInboundFile] = [],
+        shares: [SlackInboundShare] = [],
         attachments: [MultimodalAttachment] = [],
         opensReplyThread: Bool = true
     ) {
@@ -44,6 +54,7 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         self.teamId = teamId
         self.channelId = channelId
         self.userId = userId
+        self.userName = userName
         self.eventType = eventType
         self.text = text
         self.ts = ts
@@ -51,13 +62,14 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         self.channelType = channelType
         self.isDirectMessage = isDirectMessage
         self.files = files
+        self.shares = shares
         self.attachments = attachments
         self.opensReplyThread = opensReplyThread
     }
 
     enum CodingKeys: String, CodingKey {
-        case eventId, teamId, channelId, userId, eventType, text, ts, threadTs
-        case channelType, isDirectMessage, files, opensReplyThread
+        case eventId, teamId, channelId, userId, userName, eventType, text, ts, threadTs
+        case channelType, isDirectMessage, files, shares, opensReplyThread
     }
 
     init(from decoder: Decoder) throws {
@@ -65,6 +77,7 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         eventId = try values.decode(String.self, forKey: .eventId)
         teamId = try values.decode(String.self, forKey: .teamId)
         channelId = try values.decode(String.self, forKey: .channelId)
+        userName = try values.decodeIfPresent(String.self, forKey: .userName)
         userId = try values.decode(String.self, forKey: .userId)
         eventType = try values.decode(String.self, forKey: .eventType)
         text = try values.decode(String.self, forKey: .text)
@@ -73,8 +86,15 @@ struct SlackInboundMessage: Sendable, Codable, Equatable {
         channelType = try values.decodeIfPresent(String.self, forKey: .channelType)
         isDirectMessage = try values.decode(Bool.self, forKey: .isDirectMessage)
         files = try values.decode([SlackInboundFile].self, forKey: .files)
+        shares = try values.decodeIfPresent([SlackInboundShare].self, forKey: .shares) ?? []
         opensReplyThread = try values.decode(Bool.self, forKey: .opensReplyThread)
         attachments = []
+    }
+
+    var isOthers: Bool { text.isEmpty && files.isEmpty && !shares.isEmpty }
+    var words: String { isOthers ? "Shared from Slack." : text }
+    var inHand: InHand? {
+        InHand.handed(shares.map { .init(what: "A Slack message the sender shared", writer: $0.writer, words: $0.words) }, in: "Slack")
     }
 
     var sessionKey: String {
@@ -122,12 +142,5 @@ typealias SlackProgressChat = @Sendable (
     _ message: SlackInboundMessage,
     _ attachmentNotice: String?,
     _ sessionId: String,
-    _ handler: SlackHandler
+    _ turn: Turn
 ) async throws -> SlackSocketModeReply
-
-public struct SlackHandler: Sendable {
-    public let turn: Turn
-    public init(turn: Turn) {
-        self.turn = turn
-    }
-}

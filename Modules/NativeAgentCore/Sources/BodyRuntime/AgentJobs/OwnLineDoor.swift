@@ -6,86 +6,76 @@ import SenseCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `OwnLineDoor.swift` | Run a commissioned line with the current helper assignment, notebook access and saved model choice |
+// Blueprint: | `OwnLineDoor.swift` | Run a commissioned line's attempt as the turn that carries its id, with the current helper assignment, notebook access and saved model choice, and read an earlier attempt's own reply before giving it another |
 
 public struct OwnLineDoor: Sendable {
     private static let surface = "chat"
-    private static let restarted = "The app quit during your line's turn; the line stays open and picks up when the app opens again."
+    static let restarted = "The app quit during your line's turn; the line stays open and picks up when the app opens again."
     let dataRoot: URL
     let engine: NativeAgentEngine.Reference
 
-    func start(_ job: AgentJob, elevated: [String]) async throws -> AsyncThrowingStream<JobEvent, Error> {
+    func start(_ job: AgentJob, elevated: [String]) async throws -> JobRun {
+        let attempt = JobAttempt(job, dataRoot: dataRoot)
+        guard let earlier = attempt.earlier else {
+            if job.continued == nil { try await declare(job) }
+            return run(job, attempt, elevated: elevated)
+        }
+        if !earlier.interrupted, let stands = try await Self.standing(job, dataRoot: dataRoot) { return stands }
+        guard job.request?.card == nil else { throw LostSight(why: .unreadable, detail: "the turn that waits on its card could not be read.") }
+        return run(job, attempt, elevated: [])
+    }
+
+    private func declare(_ job: AgentJob) async throws {
         let first = job.brief.split(whereSeparator: \.isNewline).first.map { String($0.prefix(60)) } ?? job.id
         do { try await SessionConversation.declare(job.id, kind: .builder, title: (job.helper?.name ?? "Line") + ": " + first,
             source: ChatThreadKind.transcriptSource(surface: Self.surface), dataRoot: dataRoot) }
         catch { throw JobRefusal("Your line's conversation could not be opened: \(error.localizedDescription). Nothing was started.") }
-        return run(job, message: job.brief, elevated: elevated)
     }
 
-    func next(_ job: AgentJob, elevated: [String]) -> AsyncThrowingStream<JobEvent, Error> {
-        run(job, message: job.said ?? job.brief, elevated: elevated)
-    }
-
-    public func resume(_ job: AgentJob) async throws -> AsyncThrowingStream<JobEvent, Error> {
-        run(job, message: """
-            The app restarted before you finished this line, so its turn ended early. Pick it up where you left off in this conversation and finish it. \
-            The work, as you last gave it:
-
-            \(job.said ?? job.brief)
-            """, elevated: [])
-    }
-
-    private func run(_ job: AgentJob, message: String, elevated: [String]) -> AsyncThrowingStream<JobEvent, Error> {
-        AsyncThrowingStream { continuation in
-            let task = Task {
-                continuation.yield(.started(session: job.id))
+    private func run(_ job: AgentJob, _ attempt: JobAttempt, elevated: [String]) -> JobRun {
+        let (stream, continuation) = AsyncThrowingStream<JobEvent, Error>.makeStream()
+        let task = Task {
+            let outcome: JobOutcome
+            do {
+                let worn = try Self.worn(job, steered: !PeerTrust.ownerTrustsAll((job.peers ?? []) + (job.elevated ?? []) + elevated, dataRoot: dataRoot), dataRoot: dataRoot)
+                let turnID = Turn.mintID()
+                try attempt.claim(after: attempt.earlier?.id ?? "start", session: job.id, interrupted: attempt.earlier != nil, ran: worn.ran, turn: turnID)
                 do {
-                    if case let (response, sources)? = try await turn(job, message: message, elevated: elevated, progress: { event in
+                    if case let (response, sources)? = try await turn(job, attempt, id: turnID, wearing: worn, elevated: elevated, progress: { event in
                         if let note = Self.progressNote(event) { continuation.yield(.working(note: note)) }
                     }) {
-                        let ending = Self.ending(response, conversation: job.id)
-                        if case .ended = ending {
-                            let answer = ChatResponse.answerOnly(response.output, workingCommentaryCharacters: response.workingCommentaryCharacters)
-                                .trimmingCharacters(in: .whitespacesAndNewlines)
-                            continuation.yield(.deliverable(JobDeliverable(artifacts: [], report: answer.isEmpty ? nil : answer, model: response.model, sources: sources.isEmpty ? nil : sources)))
+                        guard response.terminalState == .waiting else { return Self.settle(.answered(response, sources: sources), into: continuation) }
+                        let held = try attempt.store.job(job.id)
+                        guard let saved = held.attempt, let place = try await Self.place(held, attempt: saved, dataRoot: dataRoot) else {
+                            throw LostSight(why: .unreadable, detail: "it waits for the user, and its card could not be read")
                         }
-                        continuation.yield(ending)
-                    } else {
-                        continuation.yield(.interrupted(Self.restarted))
+                        return Self.settle(place, into: continuation)
                     }
+                    outcome = .interrupted(Self.restarted)
+                } catch let lost as LostSight {
+                    outcome = .unknown(lost.localizedDescription, lost: lost.why)
                 } catch is CancellationError {
-                } catch {
-                    continuation.yield(.ended(.failed("Your line's turn failed: \(error.localizedDescription)")))
-                }
-                continuation.finish()
-            }
-            continuation.onTermination = { _ in task.cancel() }
+                    outcome = Task.isCancelled ? .interrupted("Its turn was cancelled.")
+                        : ChatCancelFlag.isRestarting ? .interrupted(Self.restarted) : .stopped("its turn was cancelled")
+                } catch { outcome = .failed("Your line's turn failed: \(error.localizedDescription)") }
+            } catch { outcome = .notSent(error.localizedDescription) }
+            continuation.yield(.ended(outcome))
+            continuation.finish()
         }
+        continuation.onTermination = { if case .cancelled = $0 { task.cancel() } }
+        return JobRun(events: stream, halt: { if $0 == .stop { task.cancel() } })
     }
 
-    private func turn(_ job: AgentJob, message: String, elevated: [String], progress: @escaping TurnEventSink) async throws -> (ChatResponse, [String])? {
+    private func turn(_ job: AgentJob, _ attempt: JobAttempt, id: String, wearing worn: Worn, elevated: [String], progress: @escaping TurnEventSink) async throws -> (ChatResponse, [String])? {
         let session = job.id
         var origin = ChatMessageOrigin(surface: Self.surface, agent: "self", authored: .agent)
         let sources = Array(Set((job.peers ?? []) + (job.elevated ?? []))).sorted()
         origin.peerSources = sources
         origin.elevatedPeerSources = elevated.isEmpty ? nil : elevated
-        let request = TurnRequest(message: message, sessionID: session, fileAccess: job.fileAccess?.mode ?? "auto", surface: Self.surface,
+        let request = TurnRequest(message: attempt.words, sessionID: session, fileAccess: job.fileAccess?.mode ?? "auto", surface: Self.surface,
             envelope: TurnEnvelope(surface: Self.surface, agent: "self", declaredRemote: false),
-            verifiedSessionID: session, origin: origin, threadKind: .builder)
-        let helper: BotDefinition? = try job.helper.flatMap { saved in
-            let bot = try BotDefinitionStore(dataRoot: dataRoot).get(saved.id)
-            return bot.deleted == true ? nil : bot
-        }
-        let answer: String? = try job.result.map { schema in
-            try "End your answer with one JSON value of this schema, nothing after it: " + String(decoding: schema.serializedData(pretty: false), as: UTF8.self)
-        }
-        let instructions = try helper.map {
-            try BotChatContract.standingInstructions(for: $0, canLearn: sources.isEmpty && elevated.isEmpty)
-        } ?? job.instructions
-        let ingress = request.turn(dataRoot: dataRoot).with(\.fileAccessCeiling, job.fileAccess ?? .init())
-            .with(\.lineInstructions, instructions)
-            .with(\.lineHelper, helper).with(\.lineAnswer, answer)
-            .with(\.providerChoice, job.choice).with(\.lineBirth, job.from.map { (line: job.id, from: $0) })
+            verifiedSessionID: session, origin: origin, pinnedRunID: .some(attempt.id), threadKind: .builder)
+        let ingress = worn.on(request.turn(dataRoot: dataRoot, id: id).with(\.fileAccessCeiling, job.fileAccess ?? .init()), job: job)
         return try await TurnAdmission.admittedAlone(turn: ingress, dataRoot: dataRoot, sessionID: session) { (admitted) -> (ChatResponse, [String])? in
             do {
                 let response = try await request.chat(on: engine.resolve().lineChatClient(), holding: admitted, progress: progress)
@@ -99,19 +89,5 @@ public struct OwnLineDoor: Sendable {
     static func progressNote(_ event: TurnStreamEvent) -> String? {
         guard case .toolUse(_, let name, let input) = event else { return nil }
         return "Running " + TurnTraceRedactor.redactText(ToolNameAliases.shown(name, input: input).name)
-    }
-
-    static func ending(_ response: ChatResponse, conversation: String) -> JobEvent {
-        let detail = response.statusDetail.map { ": " + $0 } ?? ""
-        switch response.terminalState {
-        case .completed?: return .ended(.finished)
-        case nil: return .ended(.failed("Your line's turn returned without a terminal state; inspect its retained run before continuing."))
-        case .failed?: return .ended(.failed("Your line's turn failed" + detail))
-        case .stopped?: return .ended(.stopped("its turn was stopped" + detail))
-        case .interrupted?: return .interrupted(restarted)
-        case .waiting?:
-            let card = response.pendingApprovalID.map { " (card \($0))" } ?? ""
-            return .ended(.stopped("its turn is waiting on you\(card)\(detail); answering it continues the line in its own conversation \(conversation)"))
-        }
     }
 }

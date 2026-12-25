@@ -3,18 +3,16 @@ import AppKit
 import SwiftUI
 import NativeAgentShared
 import os
-// Blueprint: | `AppConnectorPlatform.swift` | Protected account windows requested by the body; an account's window is titled with its name and hugs its sheet |
+// Blueprint: | `AppConnectorPlatform.swift` | Protected account windows requested by the body, each showing its name, that it is being protected and Cancel from its first frame; an account's window is titled with its name and hugs its sheet |
 
 @MainActor enum ProviderSetupWindow {
     private static let windows = ProtectedSetupWindows()
     static func closeAll() { windows.closeAll() }
     static func show(provider: String, operation: UUID, appModel: AppModel) async throws -> NSWindow {
-        let name = appModel.face.slot(.settings).select("providers.account.\(provider)", as: SettingsFace.self) {
-            $0?.providers.snapshot?.providers.first { $0.provider_id == provider }
-        }?.shownName ?? "Account"
+        let name = appModel.accountName(provider)
         return try await windows.show(provider, size: NSSize(width: ShellSheetSize.setup.ideal.width, height: ShellSheetSize.form.minimum.height),
             style: [.titled, .closable, .resizable, .fullSizeContentView],
-            title: name + " · Protected entry", identifier: .init(operation.uuidString)) { window in
+            title: name + " · Protected entry", name: name, identifier: .init(operation.uuidString)) { window in
             let controller = NSHostingController(rootView: ProviderConfigSheet(providerID: provider) { [weak window] in
                 if let window { windows.close(provider, matching: window) }
             }.protectedSetupRoom(hugging: true).environment(appModel))
@@ -24,13 +22,24 @@ import os
     }
 }
 
+extension AppModel {
+    func accountName(_ provider: String) -> String { providerAccount(provider)?.shownName ?? "Account" }
+
+    func providerAccount(_ provider: String) -> ProviderInfo? {
+        face.slot(.settings).select("providers.account.\(provider)", as: SettingsFace.self) {
+            $0?.providers.snapshot?.providers.first { $0.provider_id == provider }
+        }
+    }
+}
+
 @MainActor enum GrokSecureSetupWindow {
+    static let name = "Routine credentials"
     private static let windows = ProtectedSetupWindows()
     static func closeAll() { windows.closeAll() }
     static func close(contact: String) { windows.close(contact) }
     static func show(contact: String, operation: UUID, appModel: AppModel) async throws -> NSWindow {
         try await windows.show(contact, size: NSSize(width: 520, height: 360), style: [.titled, .closable, .resizable, .fullSizeContentView],
-            title: "Routine credentials") { _ in
+            title: name, name: name) { _ in
             NSHostingController(rootView: GrokSecureSetupCard(contact: contact, operation: operation).padding(NativeAgentSpacing.pageInset)
                 .protectedSetupRoom().environment(appModel))
         }
@@ -79,7 +88,8 @@ private extension View {
         host.finish(.failure(CancellationError()))
     }
 
-    func show(_ key: String, size: NSSize, style: NSWindow.StyleMask, title: String, identifier: NSUserInterfaceItemIdentifier? = nil,
+    func show(_ key: String, size: NSSize, style: NSWindow.StyleMask, title: String, name: String,
+              identifier: NSUserInterfaceItemIdentifier? = nil,
               content: @escaping @MainActor (NSWindow) -> NSViewController) async throws -> NSWindow {
         try Task.checkCancellation()
         if let host = hosts[key], host.opening == nil, let window = host.controller.window, window.isVisible {
@@ -105,6 +115,12 @@ private extension View {
                 hosts[key] = host
                 host.waiters[request] = waiter
                 window.isReleasedWhenClosed = false
+                let room = NSHostingController(rootView: ProtectingRoom(name: name) { [weak self, weak window] in
+                    if let window { self?.close(key, matching: window) }
+                }.protectedSetupRoom())
+                room.sizingOptions = []
+                window.contentViewController = room
+                window.setContentSize(size)
                 window.center()
                 window.makeKeyAndOrderFront(nil)
                 NSApp.activate()

@@ -48,17 +48,27 @@ extension AgentScreen {
 
     private static func opening(workspace: WorkspaceOperation, dataRoot: URL, scope: String?, now: Date,
                                 audience: WorkAudience) async -> PreparedWorkspaceGlance {
-        let world: AgentWorld
-        if audience.limited {
-            world = await AgentWorld.checkedWork(workspace: workspace, root: dataRoot, audience: audience, now: now, opening: true)
-        } else {
-            world = await readWorld(workspace: workspace, dataRoot, now: now)
+        var world = audience.limited
+            ? await AgentWorld.checkedWork(workspace: workspace, root: dataRoot, audience: audience, now: now, opening: true)
+            : await readWorld(workspace: workspace, dataRoot, now: now)
+        let trusted = workspace.turn.map { !workspace.previewing && $0.doorPreview == nil && Presences.shown(to: $0) } == true
+        if trusted, let turn = workspace.turn {
+            var reading = await Presences.at(dataRoot).work(refresh: false)
+            if !audience.limited, !world.pending.contains("elsewhere"), let chats = world.today?.asks {
+                reading.presences += chats.presences.filter { $0.session != turn.verifiedSessionID }
+            }
+            world.presences = reading
+            world.lastVisit = OwedAsk.lastVisit(turn)
         }
-        let seen = await lastSeen(dataRoot)
+        let seen = lastSeen(dataRoot)
         let work = WorkReading(world: world, audience: audience, now: now, root: dataRoot, seen: seen, opening: true)
-        let candidates = work.rows
+        let open = audience.limited && trusted
+            ? WorkReading(world: world, audience: audience.opened, now: now, root: dataRoot, seen: seen, opening: true) : work
+        let moving = open.rows.filter { $0.moving != nil }.sorted { ($0.mark.at, $0.key) > ($1.mark.at, $1.key) }
+        let underway = Set(moving.map(\.key))
+        let candidates = work.rows.filter { !underway.contains($0.key) }
         var selected = IndexSet()
-        for kind in [WorkMatter.Priority.returned, .decision, .slipping] {
+        for kind in [WorkMatter.Priority.person, .returned, .decision, .slipping] {
             if let i = candidates.firstIndex(where: { $0.priority == kind }) { selected.insert(i) }
         }
         for (i, row) in candidates.enumerated() where selected.count < 4 && row.changed && !row.needsLook { selected.insert(i) }
@@ -67,7 +77,13 @@ extension AgentScreen {
             let row = candidates[i]
             return WorkRow(key: row.key, mark: row.mark, text: row.line(now, short: !audience.limited))
         }
-        var lines = shown.map(\.text)
+        let told = moving.prefix(4).map { WorkRow(key: $0.key, mark: $0.mark, text: $0.moving ?? "") }
+        var lines: [String] = []
+        if !told.isEmpty {
+            let rest = moving.count > told.count ? ["+\(moving.count - told.count)"] : []
+            lines.append("Moving now · " + (told.map(\.text) + rest).joined(separator: "; "))
+        }
+        lines += shown.map(\.text)
         if candidates.count > shown.count { lines.append("+\(candidates.count - shown.count) more") }
         if work.seenReturns > 0 { lines.append("Seen returns awaiting judgment · \(work.seenReturns)") }
         if !work.gaps.isEmpty {
@@ -79,7 +95,7 @@ extension AgentScreen {
         if !audience.limited, let other = homeNews(workspace: workspace, world: world, seen: seen, dataRoot: dataRoot, scope: scope, now: now) {
             parts.append(other)
         }
-        let pending = shown.filter { seen?.marks[$0.key] != $0.mark }
+        let pending = (told + shown).filter { seen?.marks[$0.key] != $0.mark }
         let canSave = seen?.problem == nil && !workspace.previewing && workspace.turn?.doorPreview == nil
         return PreparedWorkspaceGlance(parts.joined(separator: "\n")) { delivered in
             guard canSave else { return }
@@ -95,24 +111,29 @@ extension AgentScreen {
             let changed = try glanceChanges(workspace: workspace, world, dataRoot: dataRoot, person: person, now: now,
                                             since: seen, excluding: scope)
             var waits: [String] = [], mine: [String] = []
-            if let first = world.approvals.first {
-                waits.append("approval \"" + clip(first.title, 28) + "\""
-                    + (world.approvals.count > 1 ? " +\(world.approvals.count - 1)" : ""))
+            let waiting = world.waiting.matters
+            if let first = waiting.first {
+                waits.append((first.kind == .approval ? "approval " : "") + "\"" + clip(first.glanced(dataRoot: dataRoot), 44) + "\""
+                    + (waiting.count > 1 ? " +\(waiting.count - 1)" : ""))
             }
-            if world.asks > 0 { waits.append("inbox \(world.asks)" + (world.newestAsk.map { " — " + clip($0, 44) } ?? "")) }
+            if let ask = waiting.last(where: { $0.kind == .inbox }), let since = NativeTimestampFormat.parseISO8601FractionalFirst(ask.since),
+               now.timeIntervalSince(since) > 86_400 {
+                waits.append("\"" + clip(ask.glanced(dataRoot: dataRoot), 28) + "\" open since " + String(ask.since.prefix(10)) + ", yours to take back")
+            }
             if world.reviews.count > 0 { mine.append("memories \(world.reviews.count)\(world.reviews.capped ? "+" : "")") }
             try withNames(workspace: workspace, dataRoot) { book in
                 for contact in world.contacts where state(contact, record: latest(contact, records: world.records),
-                                                          chat: nil, answered: world.answered, now: now).asks {
+                                                          chat: nil, answered: world.answered, now: now, dataRoot: dataRoot).asks {
                     mine.append(book.slug(id: contact.id, name: contact.name) + " asks")
                 }
             }
-            let words = ["people": "people", "desk": "desk", "bots": "helpers", "approvals": "approvals",
+            let words = ["people": "people", "desk": "desk", "bots": "helpers", "waiting": "what waits on " + person,
                          "reviews": "memories to review"]
             let unread = world.unread.map { words[$0] ?? $0 }
-            let day = daySoFar(world)
+            let visit = workspace.turn.flatMap(UserTurnStamp.visit)
+            let day = try daySoFar(world, visit: visit, root: dataRoot)
             guard !changed.isEmpty || !waits.isEmpty || !mine.isEmpty || !unread.isEmpty || day != nil else { return nil }
-            var parts = ["Home glance — \(freshness(world))."]
+            var parts = ["Home glance (no calendar, mail or front app) — \(freshness(world))."]
             if let day { parts.append(day) }
             if seen != nil, !changed.isEmpty {
                 let book = try withNames(workspace: workspace, dataRoot) { $0 }
@@ -127,16 +148,19 @@ extension AgentScreen {
         } catch { return nameFailure(error) }
     }
 
-    static func daySoFar(_ world: AgentWorld, pointer: Bool = true) -> String? {
+    private static func daySoFar(_ world: AgentWorld, visit: UserTurnStamp.Visit?, root: URL) throws -> String? {
+        let read = #"app {page:"home",item:"today"}"#
+        let pointer = visit == nil ? read : (visit?.previous == nil ? "Today" : "Since we spoke") + " (sessions, results, trouble): " + read
         guard let rows = world.today?.conversations, let last = rows.first?.activity.last,
-              let first = rows.map({ $0.activity.first }).min() else { return nil }
-        let doors = world.dayDoors
+              let first = rows.map({ $0.activity.first }).min() else {
+            guard visit != nil, try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: root) else { return nil }
+            return pointer
+        }
         let theirs = rows.reduce(0) { $0 + $1.activity.theirs }
         let mine = rows.reduce(0) { $0 + $1.activity.mine }
         let clock = DateFormatter()
-        clock.dateFormat = "h:mm a"
-        return "My day so far: \(rows.count) conversations (\(doors.joined(separator: ", "))), "
-            + "\(theirs) lines to me and \(mine) of mine, from \(clock.string(from: first)) to \(clock.string(from: last))."
-            + (pointer ? " Each one: app {page:\"home\", item:\"today\"}." : "")
+        clock.dateFormat = "HH:mm"
+        return "Today \(clock.string(from: first))–\(clock.string(from: last)): \(rows.count) chats (\(world.dayDoors.joined(separator: ", "))), "
+            + "\(theirs) in, \(mine) mine. " + pointer
     }
 }

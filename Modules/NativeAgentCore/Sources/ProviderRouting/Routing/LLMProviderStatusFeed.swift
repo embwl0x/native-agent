@@ -39,8 +39,6 @@ public enum LLMProviderStatusFeed {
         case failed(String)
     }
 
-    public static let keyRejected = "key rejected"
-
     public static func path(in dataRoot: URL) -> URL {
         dataRoot.appendingPathComponent(relativePath)
     }
@@ -122,7 +120,7 @@ public enum LLMProviderStatusFeed {
     }
 
     public static func fingerprint(_ key: String) -> String {
-        SHA256.hash(data: Data(key.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        SHA256Hex.encode(SHA256.hash(data: Data(key.utf8)).prefix(8))
     }
 
     public struct Receipts: Sendable {

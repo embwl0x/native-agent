@@ -7,7 +7,7 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime+QueueMoments.swift` | Admit and schedule exact occurrences, carry full assignments and settle verified handoffs without reposting |
+// Blueprint: | `NativeCognitionRuntime+QueueMoments.swift` | Admit and schedule exact occurrences, and carry full assignments without reposting |
 
 extension NativeCognitionRuntime {
 
@@ -26,54 +26,105 @@ extension NativeCognitionRuntime {
         guard !isAdmissionClosed, !pursuitRefreshInFlight, !pursuitRefreshQueued, let revision = pursuitReadRevision,
               revision == DeskStore.currentRevision else { return }
         let items = pursuitCandidates
-        let root = dataRoot, at = now(), failures = queueFailures
+        let root = dataRoot, at = now()
         let store = DeskStore(dataRoot: root)
         for entry in items.compactMap(MyQueue.entry) where !entry.step.statusIsUnreadable && MyQueue.isOver(entry, at: at) {
             guard !isAdmissionClosed, !Task.isCancelled else { return }
             do {
-                try await MyQueue.finish(entry, dropped: false, why: "its time ran out (until \(entry.step.until ?? ""))", store: store)
+                try await MyQueue.finish(entry, dropped: entry.item.takesRounds, why: "Expired (until \(entry.step.until ?? ""))", store: store)
             } catch is MyQueue.Superseded {
             } catch is CancellationError {
                 return
             } catch {
-                owe("expiry", entry.item.handle, "Its time ran out, but it could not be closed: " + error.localizedDescription, underlying: error)
+                queueFailed("expiry", entry.item.handle, "Its time ran out, but it could not be closed: " + error.localizedDescription)
             }
         }
+        await openWork(items)
         let owed = await owedMoments()
-        let free = await MyQueueReady.freeState(dataRoot: root, at: now())
+        guard var pass = pursuitQueue, pursuitReadRevision == revision else { return }
+        let saved = pass.times
         var context = read
-        context.now = now()
-        let due = MyQueueReady.due(items: items, context: context, freeState: free, owed: owed)
-        for moment in due.moments {
-            let admission = MomentAdmission(moment: moment, revision: revision)
-            guard currentMomentRead(admission) else { return }
-            if await admits(admission), !(await take(admission, at: now())) { queueUnlanded += 1 }
+        context.now = pass.date
+        let index = pass.index
+        let due = MyQueueReady.due(items: items, index: index, context: context, owed: owed).moments
+        for moment in due {
+            if MyQueueReady.accepted(moment, in: pass.times) { continue }
+            let admission = MomentAdmission(moment: moment, revision: revision, index: index, owed: owed)
+            guard currentMomentRead(admission) else { break }
+            guard await admits(admission) else { continue }
+            let own = moment.item.isOwnWork && moment.pursuitReturn == nil && !MyQueueReady.isReminder(moment.item)
+            if own {
+                guard let owed, !owed.contains("queue:" + moment.item.handle) else { continue }
+            }
+            if own, MyQueueReady.carriesDirectly(moment.item) {
+                do {
+                    try await MyQueueReady.offer(moment.item, occurrence: moment.occurrence, dataRoot: root)
+                    pass.took(moment)
+                } catch { queueFailed("moment", moment.item.handle, error.localizedDescription) }
+            } else if await take(admission, at: now()) { pass.took(moment) }
         }
-        guard !pursuitRefreshInFlight, !pursuitRefreshQueued,
-              pursuitReadRevision == revision, DeskStore.currentRevision == revision else { return }
-        await keepTimes(items, at: at, freeAt: due.waitingForFree && free.deadline > context.now ? free.deadline : nil)
-        if queueFailures == failures { mended(["expiry", "clock"]) }
+        guard !isAdmissionClosed, !Task.isCancelled else { return }
+        pass.settleMissedTimes()
+        if pass.times != saved { await saveQueue(pass, from: saved, revision: revision) }
+    }
+
+    private func openWork(_ items: [DeskItem]) async {
+        let running = ChatTurnSteering.openRuns()
+        for entry in items.compactMap(MyQueue.entry) where entry.step.action == nil && entry.step.say == nil {
+            guard !isAdmissionClosed, !Task.isCancelled else { return }
+            guard let run = entry.step.run, !running.contains(run) else { continue }
+            do {
+                if !WorkConversation.isOpen(entry.item.handle, dataRoot: dataRoot) { try await WorkConversation.open(entry.item, dataRoot: dataRoot) }
+                let laid = entry.item.handle + ":" + run
+                if entry.item.takesRounds, !laidWork.contains(laid) {
+                    try await NativeAgentEngine.forRoot(dataRoot).layWorkRow(entry.item)
+                    laidWork.insert(laid)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                queueFailed("conversation", entry.item.handle, "Its conversation, or its row where it was asked, could not be made: " + error.localizedDescription)
+            }
+        }
     }
 
     struct MomentAdmission {
         let moment: MyQueueReady.Moment
         let revision: UInt64
+        let index: MyQueueReady.Index
+        let owed: Set<String>?
+        var reminderContext: MyQueue.Context?
+        var held: Experience?
+        var hour: Experience?
     }
 
     private func currentMomentRead(_ admission: MomentAdmission) -> Bool {
-        !isAdmissionClosed && !Task.isCancelled && !pursuitRefreshInFlight && !pursuitRefreshQueued
+        !isAdmissionClosed && !Task.isCancelled && (admission.reminderContext != nil || !pursuitRefreshInFlight && !pursuitRefreshQueued)
             && pursuitReadRevision == admission.revision && DeskStore.currentRevision == admission.revision
     }
 
     func admits(_ admission: MomentAdmission) async -> Bool {
-        guard currentMomentRead(admission) else { return false }
-        let owed = await owedMoments()
-        let free = await MyQueueReady.freeState(dataRoot: dataRoot, at: now())
-        guard currentMomentRead(admission), var context = pursuitCarriedContext else { return false }
+        let item = admission.moment.item
+        if admission.held != nil {
+            guard !isAdmissionClosed, !Task.isCancelled, let entry = MyQueue.entry(item), !MyQueue.isOver(entry, at: now()),
+                  await UnattendedWork.allowed(dataRoot: dataRoot) else { return false }
+            if let hour = admission.hour {
+                do { guard try await MindStream.hourStillOffered(hour, dataRoot: dataRoot) else { return false } }
+                catch { queueFailed("hour", item.handle, error.localizedDescription); return false }
+            }
+            let level = OwnWork.current
+            return level != .off && (level == .whenever || admission.hour != nil) && DeskStore.currentRevision == admission.revision
+        }
+        if item.isOwnWork, OwnWork.current != .whenever, admission.moment.pursuitReturn == nil,
+           item.nextMove == .agent, !MyQueueReady.carriesDirectly(item) { return false }
+        guard currentMomentRead(admission), var context = admission.reminderContext ?? pursuitCarriedContext else { return false }
         context.now = now()
-        let due = MyQueueReady.due(items: pursuitCandidates, context: context, freeState: free, owed: owed).moments.contains {
-            $0.item.handle == admission.moment.item.handle && $0.occurrence == admission.moment.occurrence
-                && $0.pursuitReturn?.once == admission.moment.pursuitReturn?.once
+        let due = MyQueueReady.due(items: [admission.moment.item], index: admission.index, context: context, owed: admission.owed)
+            .moments.contains {
+                $0.occurrence == admission.moment.occurrence && $0.pursuitReturn?.once == admission.moment.pursuitReturn?.once
+            }
+        if due, admission.moment.pursuitReturn == nil, !admission.moment.isRevisit, item.step?.following != nil {
+            return await sourceTimeReady(item)
         }
         if !due { await startPursuitRefresh() }
         return due
@@ -81,11 +132,46 @@ extension NativeCognitionRuntime {
 
     private func owedMoments() async -> Set<String>? {
         do {
-            return MyQueueReady.owedMoments(try await Attention.owed(dataRoot: dataRoot))
+            let rows = try await Attention.owed(dataRoot: dataRoot)
+            if ChatTurnSteering.liveSessions(dataRoot: dataRoot).isEmpty {
+                let held = rows.filter { $0.happening.flatMap(MyQueueReady.heldOccurrence) != nil }
+                if !held.isEmpty, OwnWork.current != .off, OwnWork.current == .whenever || MindStream.isHour(rows) { await open(held) }
+            }
+            return MyQueueReady.owedMoments(rows)
         } catch {
-            owe("clock", MyQueueReady.owner + ":owed",
+            queueFailed("clock", MyQueueReady.owner + ":owed",
                 "Queue occurrences that depend on what is still owed are waiting for a read: " + error.localizedDescription)
             return nil
+        }
+    }
+
+    func takeHeld(_ saved: Experience, hour: Experience?, item: DeskItem, index: MyQueueReady.Index, revision: UInt64) async {
+        guard let event = saved.happening, let once = MyQueueReady.heldOccurrence(event),
+              let occurrence = MyQueueCarried.occurrenceDate(once), MyQueueReady.once(item, occurrence) == once,
+              MyQueueReady.carriesDirectly(item), let entry = MyQueue.entry(item) else {
+            await Attention.letGo([saved] + [hour].compactMap { $0 }, reason: .abandoned, dataRoot: dataRoot)
+            return
+        }
+        let moment = MyQueueReady.Moment(item: item, occurrence: occurrence, isRevisit: false)
+        let admission = MomentAdmission(moment: moment, revision: revision, index: index, owed: nil, held: saved, hour: hour)
+        guard await admits(admission) else { return }
+        let root = dataRoot
+        let delivery = MyQueue.spoken(entry).map { MyQueueReady.delivery(entry, words: $0, occurrence: once) } ?? once
+        do {
+            if try await MyQueueCarried.run(once: delivery, dataRoot: root)?.done != true {
+                _ = await take(admission, at: now())
+            }
+        } catch { queueFailed("delivery", item.handle, error.localizedDescription); return }
+        await settle {
+            do {
+                let review = try await ExperienceStore.at(root).experience(Happening.id(once: once))
+                if review == nil {
+                    guard try await MyQueueCarried.run(once: delivery, dataRoot: root)?.done == true else { return }
+                }
+                var spent = [saved]
+                if let hour, review?.isOpen != true { spent.append(hour) }
+                try await Attention.accept(spent, by: .init(source: "desk", id: item.handle), dataRoot: root)
+            } catch { await self.queueFailed("settlement", item.handle, error.localizedDescription) }
         }
     }
 
@@ -95,17 +181,13 @@ extension NativeCognitionRuntime {
             return await offerPursuitReturn(decision, admission: admission)
         }
         let once = MyQueueReady.once(moment.item, moment.occurrence)
-        let landed: Bool
         if let entry = MyQueue.entry(moment.item), entry.step.action != nil {
-            await runHabit(entry, once: once, at: at, admission: admission)
-            return true
+            return await runHabit(entry, once: once, at: at, admission: admission)
         } else if let entry = MyQueue.entry(moment.item), let words = MyQueue.spoken(entry) {
-            landed = await deliverSay(entry, words: words, once: once, at: at, admission: admission)
+            return await deliverSay(entry, words: words, once: once, at: at, admission: admission)
         } else {
-            landed = await post(moment.item, once: once, at: at, admission: admission)
+            return await post(moment.item, once: once, at: at, admission: admission)
         }
-        if landed { return true }
-        return !(await admits(admission))
     }
 
     @discardableResult
@@ -117,23 +199,18 @@ extension NativeCognitionRuntime {
         do {
             prior = try await ExperienceStore.at(root).experience(Happening.id(once: once))
         } catch {
-            owe("moment", once, "Its occurrence record could not be read: " + error.localizedDescription)
+            queueFailed("moment", once, "Its occurrence record could not be read: " + error.localizedDescription)
             return false
         }
         if let prior, let posted = prior.happening, posted.kind == .moment, posted.once == once,
            posted.subject == "queue:" + item.handle, posted.door == posted.subject,
            receipt != nil || prior.owes[posted.destination]?.phase.isSettled == true {
-            if await releaseConsumed(item, once: once) { _ = await settleQueueRepair(operation: "moment", owner: once, id: once) }
+            await releaseConsumed(item, once: once)
             return true
         }
-        let line = MyQueueReady.line(item, at: at, dataRoot: root, speechSpent: speechSpent, hasReceipt: receipt != nil)
-        let usersConversation = step?.session.map { SessionConversation.kind($0, dataRoot: root)?.isPersonConversation == true } ?? false
-        let owed = step?.owedToPerson == true && step?.quietReport != true && usersConversation && !MyQueueReady.held(item, at: at)
-        let delivery = owed ? " What you answer here is sent to the user as the message itself." : ""
-        var shows = line.rest + delivery
-        var reply: String?
+        let line = MyQueueReady.line(item, at: at, dataRoot: root, speechSpent: speechSpent)
+        var shows = line.rest
         do {
-            if owed, let route = step?.replyRoute { reply = try route.serialize(pretty: false) }
             if let (attempt, unknownEffects) = receipt {
                 let header = "already_looked at \(MyQueue.shown(at)). Review this habit attempt. Never repeat it to recover output."
                 let text = try attempt.payload.serialize(pretty: false)
@@ -146,157 +223,44 @@ extension NativeCognitionRuntime {
                     if unknownEffects || attempt.status == "outcome_unknown" { shows += " Uncertain effects need reconciliation." }
                     if let fields = attempt.payload.objectValue, fields["dispatch_receipt_source"] == .string("detail"),
                        let id = fields["dispatch_receipt_id"]?.stringValue, UUID(uuidString: id) != nil {
-                        shows += " Check retained evidence with trace.recent {view:\"receipts\",receipt_id:\"\(id)\",fields:[\"receipt\",\"result_recovery\",\"result\"]}."
+                        shows += " Check retained evidence with trace.receipts {receipt_id:\"\(id)\",fields:[\"receipt\",\"result_recovery\",\"result\"]}."
                     } else {
                         shows += " No dispatch receipt is linked. Check the affected state."
                     }
-                    shows += delivery + "\n" + line.rest + "\n"
+                    shows += "\n" + line.rest + "\n"
                     shows += String(text.prefix(max(0, Happening.showsLimit - shows.count - 1))) + "…"
                 }
             }
         } catch {
-            owe("moment", once, "Its moment could not be written: " + error.localizedDescription)
+            queueFailed("moment", once, "Its moment could not be written: " + error.localizedDescription)
             return false
         }
-        var happening = Happening(.moment, subject: "queue:" + item.handle, door: "queue:" + item.handle, who: "self", words: line.head,
-            once: once, route: owed ? step?.session : nil, reply: reply, peers: step?.peers, elevated: step?.elevated, shows: shows,
-            taskRange: line.taskRange, taskAccess: step?.fileAccessCeiling)
-        if receipt == nil, prior == nil, let suggestion = await CarriedHabits.shared.suggestion(for: item, dataRoot: root, at: at) {
-            happening.shows = String((shows + " " + suggestion).prefix(Happening.showsLimit))
-        }
+        let accepted = Happening(.moment, subject: "queue:" + item.handle, door: "queue:" + item.handle, who: "self", words: line.head,
+            once: once, route: WorkConversation.id(item.handle), peers: step?.peers, elevated: step?.elevated, shows: shows,
+            cause: step?.turn, taskRange: line.taskRange, taskAccess: step?.fileAccessCeiling)
         if receipt == nil { guard await admits(admission) else { return false } }
-        let accepted = happening
         return await settle {
             do {
                 try await Attention.postMoment(accepted, dataRoot: root)
             } catch {
-                await self.owe("moment", once, "Its moment did not reach attention: " + error.localizedDescription)
+                await self.queueFailed("moment", once, "Its moment did not reach attention: " + error.localizedDescription)
                 return false
             }
-            if await self.releaseConsumed(item, once: once) {
-                _ = await self.settleQueueRepair(operation: "moment", owner: once, id: once)
-            }
+            await self.releaseConsumed(item, once: once)
             return true
         }
     }
 
-    func settleCompletedQueuePosts(_ repairs: [Experience]) async {
-        let store = ExperienceStore.at(dataRoot)
-        var pending: [String: [(operation: String, owner: String, at: String)]] = [:]
-        for row in repairs {
-            let repair = RepairDebt(row)
-            guard let owner = repair.owner, let operation = repair.operation else { continue }
-            let id = operation == "queue.moment" ? Happening.id(once: owner) : owner
-            guard id.hasPrefix("happening:queue:desk_"),
-                  operation == "queue.moment" || operation == "attention.post:" + id else { continue }
-            pending[id, default: []].append((operation, owner, row.at))
-        }
-        for (id, debts) in pending {
-            do {
-                guard let saved = try await store.experience(id), let posted = saved.happening,
-                      posted.kind == .moment, posted.id == id, posted.door == posted.subject,
-                      posted.subject.hasPrefix("queue:desk_"), posted.once.hasPrefix(posted.subject + ":"),
-                      let receipt = saved.owes[posted.destination], receipt.phase == .accepted, receipt.evidence != nil,
-                      let done = saved.updatedAt, debts.allSatisfy({ done < $0.at }),
-                      let born = DeskClock.parseISO(saved.at) else { continue }
-                let handle = String(posted.subject.dropFirst("queue:".count))
-                let desk = DeskStore(dataRoot: dataRoot)
-                let refs: [DeskRef]?
-                if let item = try await desk.liveState().items.first(where: { $0.handle == handle }) {
-                    refs = item.refs
-                } else {
-                    refs = try await desk.archivedRecords().first(where: { $0.handle == handle })?.refs
-                }
-                guard refs?.contains(where: { ref in
-                    guard case .step(let step) = ref.kind, step.action == nil, step.say == nil,
-                          let due = IntentionClock.occurrence(step, at: born) else { return false }
-                    return posted.once == posted.subject + ":" + String(due.timeIntervalSince1970)
-                }) == true else { continue }
-                for debt in debts {
-                    try await RepairOwed.settleChecked(dataRoot, operation: debt.operation, owner: debt.owner,
-                        evidence: .init(source: "experiences/experiences.sqlite", id: id))
-                }
-            } catch {
-                nativeLog("MY QUEUE completed post %@ could not be reconciled: %@", id, error.localizedDescription)
-            }
-        }
-    }
-
-    private func releaseConsumed(_ item: DeskItem, once: String) async -> Bool {
+    private func releaseConsumed(_ item: DeskItem, once: String) async {
         do {
             try await MyQueue.consumeRelease(item, once: once, store: DeskStore(dataRoot: dataRoot))
-            return true
         } catch {
-            owe("moment", once, "Its moment was posted, but the release it carried could not be marked handled: " + error.localizedDescription,
-                underlying: error)
-            return false
+            queueFailed("moment", once, "Its moment was posted, but the release it carried could not be marked handled: " + error.localizedDescription)
         }
     }
 
     static func carriedOnce(_ once: String) -> String {
         guard let range = once.range(of: ":after:") else { return once }
         return String(once[..<range.lowerBound])
-    }
-
-    private func keepTimes(_ items: [DeskItem], at: Date, freeAt: Date?) async {
-        let clock = OneClock.at(dataRoot)
-        let zone = TimeZone.current
-        var wanted: [String: OneClock.Time] = [:]
-        var owedUnread = false
-        for item in items {
-            if let entry = MyQueue.causalEntry(item), !MyQueue.isOver(entry, at: at),
-               let time = MyQueue.timeDeclaration(for: entry) {
-                wanted[time.id] = time
-            }
-            if let next = MyQueueReady.next(item, after: at, zone: zone) { wanted[next.id] = next }
-        }
-        if let freeAt { wanted[MyQueueReady.freeTime] = OneClock.Time(id: MyQueueReady.freeTime, next: freeAt) }
-        let owedTime = MyQueueReady.owner + ":owed"
-        do {
-            let parked = Set(items.filter { $0.step?.causalWait != nil }.map { "queue:" + $0.handle })
-            _ = try SchedulerJobNormalizer.checkedEpoch(at.timeIntervalSince1970)
-            let held = try await Set(Attention.openBatches(on: Attention.stream, dataRoot: dataRoot).flatMap(\.batch.members))
-            let offers = try await Attention.owed(dataRoot: dataRoot).filter {
-                guard let happening = $0.happening, !held.contains($0.id) else { return false }
-                return happening.kind == .moment && happening.subject.hasPrefix("queue:")
-                    && !MyQueue.isCausalMoment(happening) && !parked.contains(happening.subject)
-            }.compactMap { row -> Date? in
-                guard let born = NativeTimestampFormat.parseISO8601FractionalFirst(row.at) else {
-                    owe("clock", row.id, "The owed moment's birth timestamp could not be read.")
-                    owedUnread = true
-                    return nil
-                }
-                var offset = [60.0, 120, 240, 480, 960].first { born + $0 > at } ?? 1920
-                if born + offset <= at {
-                    let periods = ((at.timeIntervalSince(born) - 1920) / 1800).rounded(.down)
-                    offset = 1920 + (periods + 1) * 1800
-                    if born + offset <= at { offset += 1800 }
-                    else if born + (offset - 1800) > at { offset -= 1800 }
-                }
-                let next = born + offset
-                guard (try? SchedulerJobNormalizer.checkedEpoch(born.timeIntervalSince1970)) != nil,
-                      (try? SchedulerJobNormalizer.checkedEpoch(next.timeIntervalSince1970)) != nil else {
-                    owe("clock", row.id, "The owed moment's birth or next offer is outside the supported calendar range.")
-                    owedUnread = true
-                    return nil
-                }
-                return next
-            }
-            if let next = offers.min() { wanted[owedTime] = OneClock.Time(id: owedTime, next: next) }
-        } catch {
-            owedUnread = true
-            owe("clock", owedTime, "What is still owed, or which thought holds it, could not be read; its existing re-offer is kept: "
-                + error.localizedDescription)
-        }
-        do {
-            for time in try await clock.times(owner: MyQueueReady.owner) where wanted[time.id] == nil && !(owedUnread && time.id == owedTime) {
-                do { try await clock.withdraw(time.id) }
-                catch { owe("clock", time.id, "Its time could not be withdrawn from the clock: " + error.localizedDescription) }
-            }
-        } catch { owe("clock", MyQueueReady.owner, "MY QUEUE's times could not be read from the clock: " + error.localizedDescription) }
-        for time in wanted.values {
-            do { try await clock.declare(time) }
-            catch { owe("clock", time.id, "Its time could not be kept on the clock, so it would not come: " + error.localizedDescription) }
-        }
     }
 }

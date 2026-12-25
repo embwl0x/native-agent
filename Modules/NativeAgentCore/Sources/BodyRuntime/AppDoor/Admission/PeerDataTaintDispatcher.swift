@@ -111,8 +111,6 @@ public enum PeerDataTaintDispatcher {
         return .object(fields)
     }
 
-    static let provenanceFlags = ["untrusted_remote_data"]
-
     static func containsPeerText(_ value: JSONValue) -> Bool {
         switch value {
         case .object(let fields):
@@ -143,19 +141,19 @@ public enum PeerDataTaintDispatcher {
     }
 
     static func remoteProvenances(in value: JSONValue) -> [String] {
-        var found: [String] = []
+        var found: [String] = [], seen = Set<String>()
         func add(_ peer: String) {
             let peer = peer.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !peer.isEmpty, !found.contains(peer) { found.append(peer) }
+            if !peer.isEmpty, seen.insert(peer).inserted { found.append(peer) }
         }
-        if case .object(let top) = value, let attested = attestedPeerID(top), carriesProvenanceFlag(value, depth: 0) { add(attested) }
+        let top = value.objectValue.flatMap(attestedPeerID)
         func walk(_ value: JSONValue, depth: Int) {
             guard depth < 6 else { return }
             switch value {
             case .object(let object):
-                if provenanceFlags.contains(where: { if case .bool(true)? = object[$0] { return true } else { return false } }) {
-                    if let attested = attestedPeerID(object) { add(attested) }
-                    else if case .string(let agent)? = object["agent"] { add(agent) }
+                if object["untrusted_remote_data"] == .bool(true) {
+                    if found.isEmpty, let top { add(top) }
+                    if let peer = attestedPeerID(object) ?? object["agent"]?.stringValue { add(peer) }
                     if case .array(let steering)? = object["steered_by"] {
                         for case .string(let peer) in steering { add(peer) }
                     }
@@ -175,18 +173,4 @@ public enum PeerDataTaintDispatcher {
         }
         return nil
     }
-
-    private static func carriesProvenanceFlag(_ value: JSONValue, depth: Int) -> Bool {
-        guard depth < 6 else { return false }
-        switch value {
-        case .object(let object):
-            if provenanceFlags.contains(where: { if case .bool(true)? = object[$0] { return true } else { return false } }) { return true }
-            return object.values.contains { carriesProvenanceFlag($0, depth: depth + 1) }
-        case .array(let items):
-            return items.contains { carriesProvenanceFlag($0, depth: depth + 1) }
-        default:
-            return false
-        }
-    }
-
 }

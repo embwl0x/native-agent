@@ -1,22 +1,36 @@
 import Foundation
 import CloudKit
 import OSLog
-// Blueprint: | `CloudKitDeviceTransport+Subscriptions.swift` | Visible alerts, silent chat and exact registration proof |
+// Blueprint: | `CloudKitDeviceTransport+Subscriptions.swift` | Visible alerts and pairing, exact registration proof, and what the old road kept in the account, the mailbox's and the pages' subscriptions and each side's own status copy, taken out once |
 
 extension CloudKitDeviceTransport {
 
-    func subscribeToChatChanges() async throws {
-        try await registerBroadSubscription(
-            recordType: NADeviceSyncRecordType.chatMessage,
-            subscriptionID: DeviceCloudKitSubscriptionID.chat,
-            label: "subscribeToChatChanges"
-        )
+    func leaveOldRoad(pairing secret: Data) async throws {
+        let left = "NativeAgent.oldRoadLeft." + role.rawValue
+        guard !UserDefaults.standard.bool(forKey: left) else { return }
+        try await withDeviceCKOperation("CloudKitDeviceTransport.leaveOldRoad", onFailure: accountFailureReporter) {
+            for subscription in [DeviceCloudKitSubscriptionID.mailbox, DeviceCloudKitSubscriptionID.status] {
+                do { _ = try await self.database.deleteSubscription(withID: subscription) }
+                catch let error as CKError where error.code == .unknownItem {}
+            }
+            for key in self.role == .mac ? ["mobile_snapshot_chat_v1", "mobile_snapshot_faces_v1"] : ["phone.foreground"] {
+                let copy = Self.statusRecordName(role: self.role, key: key, pairingSecret: secret)
+                do { _ = try await self.database.deleteRecord(withID: CKRecord.ID(recordName: copy)) }
+                catch let error as CKError where error.code == .unknownItem {}
+            }
+        }
+        for key in ["NADeviceSync.cursor." + role.rawValue + "." + containerIdentifier, "NativeAgent.iCloud.ckProcessedIDs.v1",
+                    "NativeAgent.pairing.otherKeyRecordsDeletedFor", "NativeAgent.pairing.secretVersionLocal",
+                    "NativeAgent.mailboxLeft." + role.rawValue, "mobile.icloud.letters"] {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        UserDefaults.standard.set(true, forKey: left)
     }
 
     func subscribeToVisibleNotifications() async throws {
         try await withDeviceCKOperation("CloudKitDeviceTransport.subscribeToVisibleNotifications", onFailure: accountFailureReporter) {
             let sub = Self.makeVisibleNotificationSubscription()
-            try await self.ensureSubscription(sub, id: sub.subscriptionID)
+            try await self.ensureSubscription(sub)
         }
     }
 
@@ -46,42 +60,24 @@ extension CloudKitDeviceTransport {
     }
 
     public func subscribeToPairingChanges() async throws {
-        try await registerBroadSubscription(
-            recordType: NADeviceSyncRecordType.pairingDevice,
-            subscriptionID: DeviceCloudKitSubscriptionID.pairing,
-            label: "subscribeToPairingChanges"
-        )
-    }
-
-    public func subscribeToStatusChanges() async throws {
-        try await registerBroadSubscription(
-            recordType: NADeviceSyncRecordType.status,
-            subscriptionID: DeviceCloudKitSubscriptionID.status,
-            label: "subscribeToStatusChanges"
-        )
-    }
-
-    private func registerBroadSubscription(
-        recordType: String,
-        subscriptionID: String,
-        label: String
-    ) async throws {
-        try await withDeviceCKOperation("CloudKitDeviceTransport.\(label)", onFailure: accountFailureReporter) {
+        try await withDeviceCKOperation("CloudKitDeviceTransport.subscribeToPairingChanges", onFailure: accountFailureReporter) {
             let predicate = NSPredicate(value: true)
             let sub = CKQuerySubscription(
-                recordType: recordType,
+                recordType: NADeviceSyncRecordType.pairingDevice,
                 predicate: predicate,
-                subscriptionID: subscriptionID,
+                subscriptionID: DeviceCloudKitSubscriptionID.pairing,
                 options: [.firesOnRecordCreation, .firesOnRecordUpdate]
             )
+            sub.zoneID = CKRecordZone.default().zoneID
             let info = CKSubscription.NotificationInfo()
             info.shouldSendContentAvailable = true
             sub.notificationInfo = info
-            try await self.ensureSubscription(sub, id: subscriptionID)
+            try await self.ensureSubscription(sub)
         }
     }
 
-    private func ensureSubscription(_ subscription: CKSubscription, id: CKSubscription.ID) async throws {
+    func ensureSubscription(_ subscription: CKSubscription) async throws {
+        let id = subscription.subscriptionID
         var verified = false
         defer {
             if verified {
@@ -96,8 +92,7 @@ extension CloudKitDeviceTransport {
                 verified = true
                 return
             }
-            let zoneMatches = (existing as? CKQuerySubscription)?.zoneID
-                == (subscription as? CKQuerySubscription)?.zoneID
+            let zoneMatches = Self.zone(of: existing) == Self.zone(of: subscription)
             devicePushLog.notice("Subscription repair role=\(self.role.rawValue, privacy: .public) id=\(id, privacy: .public) zoneMatches=\(zoneMatches)")
             nativeLog("[ck-device] repairing stale subscription shape for \(id)")
             do { _ = try await database.deleteSubscription(withID: id) }
@@ -128,19 +123,23 @@ extension CloudKitDeviceTransport {
         }
     }
 
+    private static func zone(of subscription: CKSubscription) -> CKRecordZone.ID? {
+        (subscription as? CKRecordZoneSubscription)?.zoneID ?? (subscription as? CKQuerySubscription)?.zoneID
+    }
+
     static func subscription(
         _ existing: CKSubscription,
         matches expected: CKSubscription
     ) -> Bool {
-        guard existing.subscriptionID == expected.subscriptionID,
-              let existingQuery = existing as? CKQuerySubscription,
-              let expectedQuery = expected as? CKQuerySubscription,
-              existingQuery.recordType == expectedQuery.recordType,
-              existingQuery.zoneID == expectedQuery.zoneID,
-              existingQuery.predicate.predicateFormat == expectedQuery.predicate.predicateFormat,
-              existingQuery.querySubscriptionOptions == expectedQuery.querySubscriptionOptions
-        else {
-            return false
+        guard existing.subscriptionID == expected.subscriptionID, zone(of: existing) == zone(of: expected) else { return false }
+        if let expectedQuery = expected as? CKQuerySubscription {
+            guard let existingQuery = existing as? CKQuerySubscription,
+                  existingQuery.recordType == expectedQuery.recordType,
+                  existingQuery.predicate.predicateFormat == expectedQuery.predicate.predicateFormat,
+                  existingQuery.querySubscriptionOptions == expectedQuery.querySubscriptionOptions else { return false }
+        } else {
+            guard let existingZone = existing as? CKRecordZoneSubscription, let expectedZone = expected as? CKRecordZoneSubscription,
+                  existingZone.recordType == expectedZone.recordType else { return false }
         }
 
         switch (existing.notificationInfo, expected.notificationInfo) {

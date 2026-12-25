@@ -51,8 +51,8 @@ public struct MacChatPersistedTurnLifecycle: Codable, Sendable, Equatable {
             presentation = TurnPresentationReducer.recordActivity(
                 presentation,
                 phase: shown,
-                detail: Self.safeText(currentAction),
-                delegateName: Self.safeText(delegateName),
+                detail: currentAction,
+                delegateName: delegateName,
                 at: lastMovementAt,
                 resetStreamLength: shown == .retrying,
                 additionalRedactor: { NativeAppSecretRedactor.redactText($0) }
@@ -66,7 +66,7 @@ public struct MacChatPersistedTurnLifecycle: Codable, Sendable, Equatable {
         )
     }
 
-    private var isValidRecord: Bool {
+    var isValidRecord: Bool {
         guard NativeAgentChatSessionID.normalizedPathComponent(sessionId) == sessionId,
               Self.safeIdentity(turnId, limit: 128) == turnId,
               Self.safeText(currentAction) == currentAction,

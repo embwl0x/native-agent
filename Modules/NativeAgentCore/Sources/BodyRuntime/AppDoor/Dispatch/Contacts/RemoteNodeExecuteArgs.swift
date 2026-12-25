@@ -2,7 +2,7 @@ import PersistenceCore
 // Blueprint: | `RemoteNodeExecuteArgs.swift` | Declared remote-node execution arguments |
 
 struct RemoteNodeExecuteArgs: DoorArgs {
-    static let nodeIDField = DoorFieldDescriptor.string("node_id", "Required node id from node.list.", required: true)
+    static let nodeIDField = DoorFieldDescriptor.thing("node_id", RemoteNode.self, "The node.", required: true)
     static let executableField = DoorFieldDescriptor.string("executable", "Required absolute executable path; must exactly match the node allowlist.", required: true)
     static let argumentsField = DoorFieldDescriptor.strings("arguments", """
         Optional argv values. Values are individually shell-quoted; multiline/NUL arguments are rejected.
@@ -15,7 +15,7 @@ struct RemoteNodeExecuteArgs: DoorArgs {
     let timeoutSeconds: Int?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        nodeID = try door.requiredString(Self.nodeIDField)
+        nodeID = try door.requiredThing(Self.nodeIDField).id
         executable = try door.requiredString(Self.executableField)
         arguments = try door.strings(Self.argumentsField)
         timeoutSeconds = try door.int(Self.timeoutSecondsField)

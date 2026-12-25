@@ -10,7 +10,7 @@ extension NativeAgentEngine {
         do {
             let snapshot = try await providers.routing.checkedProviderSnapshot()
             let connections = try ProvidersFacade.connections(from: snapshot)
-            let surface = NativeCognitionRuntime.studioWanderSurface
+            let surface = "memory"
             let preference = snapshot.routing.preferences[surface]
             let providerID = snapshot.routing.activeProviders[surface]
             var options = try connections.filter { $0.auth_status.eligible }.flatMap { provider in
@@ -45,12 +45,11 @@ extension NativeAgentEngine {
                 control: options.isEmpty ? nil : .choice(options, selected: selected, call: PartFace.Call("personality.mind")))]
             for provider in connections where provider.auth_status.eligible || provider.provider_id == providerID {
                 if let note = provider.models_note, !note.isEmpty {
-                    rows.append(.init(id: "mind-catalog:" + provider.provider_id, title: provider.shownName, detail: note,
-                                      tone: provider.offeredModels.isEmpty ? .attention : nil))
+                    rows.append(.init(id: "mind-catalog:" + provider.provider_id, title: provider.shownName, detail: note, tone: .attention))
                 }
             }
             rows.append(.init(id: "mind-providers", title: "Thinking, Fast and each activity",
-                detail: "Providers holds Memory and mind's thinking level, Fast, Same as Chat, each activity's account and every account's readiness.",
+                detail: "You set these on Providers.",
                 open: "page:providers"))
             return .init(id: "minds", title: "My minds", style: .values, rows: rows)
         } catch { return personalityIssue("minds", title: "My minds", error: error) }
@@ -58,8 +57,9 @@ extension NativeAgentEngine {
 
     func personalityResetLever() -> PartFace.Section {
         .init(id: "reset", title: "Reset identity", style: .list, rows: [
-            .init(id: "reset", title: "Identity documents",
-                detail: "SOUL, VOICE, USER, GROWTH and AGENTS leave mind; what they held stays in its history. The onboarding wizard appears next launch.",
+            .init(id: "reset", title: "Start over",
+                detail: "I let go of Soul, Voice, Growth, About you and my Operating Manual. What they said stays in my history. "
+                    + "The next time I open, I begin by meeting you again.",
                 actions: [.init(id: "reset", label: "Reset identity", role: .destructive, doors: ["mac"], call: PartFace.Call("personality.reset"))])
         ])
     }
@@ -81,7 +81,7 @@ extension NativeAgentEngine {
             throw PartCallError(code: "reset_failed",
                 message: "The identity documents were not reset: " + (result.error ?? "the reset owner gave no reason."))
         }
-        return "Reset complete. The onboarding wizard appears next launch."
+        return "Done. The next time I open, I begin by meeting you again."
     }
 
     @MainActor func personalityMindChoice(_ value: String?) async throws -> @MainActor () async throws -> String {
@@ -93,18 +93,18 @@ extension NativeAgentEngine {
         for provider in connections where provider.auth_status.eligible {
             for model in provider.models where model.supported_reasoning_efforts != nil {
                 guard try personalityMindID(provider.provider_id, model.id) == value else { continue }
-                let slot = NativeCognitionRuntime.studioWanderSurface
+                let slot = "memory"
                 let held = snapshot.routing.activeProviders[slot] == provider.provider_id ? snapshot.routing.preferences[slot]?.model : nil
                 guard ModelSlot.mayHold(model.id, row: model, savedInSlot: held) else {
                     throw PartCallError(code: "model_unavailable",
                         message: ModelSlot.refusal(note: provider.models_note, accountName: provider.display_name))
                 }
-                let preference = snapshot.routing.preferences[NativeCognitionRuntime.studioWanderSurface]
+                let preference = snapshot.routing.preferences[slot]
                 return { [self] in
                     _ = try await saveProviderGroupSelection(group: ProviderSurfaceGroups.mind,
                         providerID: provider.provider_id, model: model.id,
-                        reasoningEffort: ProvidersFacade.normalizedReasoningEffort(providers: connections,
-                            providerID: provider.provider_id, model: model.id, selected: preference?.reasoningEffort ?? ""),
+                        reasoningEffort: ProviderRouting.normalizedReasoningEffort(preferred: model.default_reasoning_effort,
+                            selected: preference?.reasoningEffort ?? ""),
                         serviceTier: preference?.serviceTier)
                     return "Memory and mind → \(model.id) saved"
                 }

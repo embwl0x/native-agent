@@ -45,19 +45,28 @@ extension AnthropicMessagesWire {
         var openToolName: String?
         var openToolInput: Data?
         var openToolJSON = ""
-        var pendingToolCalls: [LLMStreamToolCall] = []
+        var pendingToolCalls: [(thoughts: [LLMReasoning], call: LLMStreamToolCall)] = []
         var openThinkingType: String?
         var openThinkingText = ""
         var openThinkingSignature = ""
         var openThinkingData: String?
-        var thinkingBlocks: [AnthropicThinkingBlock] = []
+        var thoughts: [LLMReasoning] = []
+        var replyThread = thread
+        var replyText = ""
+        let native = if case .native = payload { call.admission?.capabilities?.toolWire != .textMarkers } else { false }
 
-        func commitToolCalls(terminal: Bool, stopReason: String?) async throws -> Bool {
+        func threadReplyText() throws {
+            guard !replyText.isEmpty else { return }
+            try replyThread?.add(["type": "text", "text": replyText], role: "assistant")
+            replyText = ""
+        }
+
+        func commitToolCalls(terminal: Bool, stopReason: String?) throws -> Bool {
             var committed = false
-            while let call = pendingToolCalls.first {
+            while let (thoughts, call) = pendingToolCalls.first {
                 if call.inputJSON.isEmpty && !terminal { break }
                 let json = call.inputJSON.isEmpty ? Data("{}".utf8) : call.inputJSON
-                guard let input = (try? JSONSerialization.jsonObject(with: json)) as? [String: Any] else {
+                guard (try? JSONSerialization.jsonObject(with: json)) is [String: Any] else {
                     if !terminal { break }
                     if stopReason != "max_tokens" { throw LLMError.failure(.malformedResponse) }
                     pendingToolCalls.removeFirst()
@@ -66,15 +75,12 @@ extension AnthropicMessagesWire {
                 pendingToolCalls.removeFirst()
                 if call.inputJSON.isEmpty,
                    !["end_turn", "tool_use", "stop_sequence", "pause_turn"].contains(stopReason ?? "") { continue }
-                let calls = try AnthropicTransport.nativeToolCalls([
-                    ["type": "tool_use", "id": call.id, "name": call.name, "input": input]
-                ])
-                if case .native(let conversation, let thinkingLedger?) = payload, !thinkingBlocks.isEmpty {
-                    await thinkingLedger.record(
-                        AnthropicThinkingRecord(blocks: thinkingBlocks, conversation: conversation), callIDs: calls.map(\.id))
+                guard call.id.trimmedNonEmpty != nil, call.name.trimmedNonEmpty != nil else {
+                    throw LLMError.failure(.malformedResponse)
                 }
                 committed = true
-                for call in calls { continuation.yield(.toolCall(call)) }
+                for thought in thoughts { continuation.yield(.reasoning(thought)) }
+                continuation.yield(.toolCall(LLMStreamToolCall(id: call.id, name: call.name, inputJSON: json)))
             }
             return committed
         }
@@ -82,7 +88,7 @@ extension AnthropicMessagesWire {
         func settleClosedBlock(reason: String, error: Error? = nil) async throws {
             try Task.checkCancellation()
             if call.replyWork?.isStopped == true { throw CancellationError() }
-            await profile.telemetry.record(call: call, requestBody: request.httpBody, provider: providerId, model: model,
+            await profile.telemetry.record(call: call, provider: providerId, model: model,
                 streaming: true, usage: usage.isEmpty ? nil : usage, ttftMs: ttftMs,
                 durationMs: Int((DispatchTime.now().uptimeNanoseconds &- requestStartNs) / 1_000_000), status: "incomplete",
                 substitutedFrom: substitutedFrom, cacheMarkers: cacheMarkers, stopReason: reason, errorDetail: error.map(ProviderFailure.diagnosticDescription))
@@ -93,16 +99,20 @@ extension AnthropicMessagesWire {
                 let finished = try await AnthropicTransport.consumeStreamEvent(
                     sse, usage: &usage, stopReason: &lastStopReason, blocks: &contentBlocks,
                     ttftMs: &ttftMs, semanticOutput: &yieldedSemanticOutput,
-                    requestStartNs: requestStartNs, requestBody: request.httpBody, provider: providerId,
+                    requestStartNs: requestStartNs, provider: providerId,
                     model: model, telemetry: profile.telemetry,
                     malformedFrame: "\(label): malformed stream frame",
                     continuation: continuation, substitutedFrom: substitutedFrom, cacheMarkers: cacheMarkers,
-                    native: type(of: profile).toolWire == .native, markerEnd: &markerEnd, call: call
+                    native: native, markerEnd: &markerEnd, call: call,
+                    beforeText: { text in
+                        if replyThread != nil { replyText += text }
+                        for thought in thoughts { continuation.yield(.reasoning(thought)) }
+                        thoughts = []
+                    }
                 ) { event, obj, stopReason in
-                    guard case .native = payload else { return false }
                     switch event {
                     case "message_stop":
-                        return try await commitToolCalls(terminal: true, stopReason: stopReason)
+                        return try commitToolCalls(terminal: true, stopReason: stopReason)
                     case "content_block_start":
                         guard let block = obj["content_block"] as? [String: Any] else { return false }
                         let type = block["type"] as? String
@@ -111,7 +121,7 @@ extension AnthropicMessagesWire {
                             openThinkingText = block["thinking"] as? String ?? ""
                             openThinkingSignature = block["signature"] as? String ?? ""
                             openThinkingData = block["data"] as? String
-                        } else if type == "tool_use" {
+                        } else if type == "tool_use", native {
                             openToolId = block["id"] as? String ?? ""
                             openToolName = block["name"] as? String ?? ""
                             openToolInput = nil
@@ -129,17 +139,16 @@ extension AnthropicMessagesWire {
                         guard let delta = obj["delta"] as? [String: Any] else { return false }
                         switch delta["type"] as? String {
                         case "input_json_delta":
+                            guard native else { return false }
                             guard let fragment = delta["partial_json"] as? String else {
                                 throw LLMError.providerError(message: "\(label): tool argument fragment is not a string")
                             }
                             openToolJSON += fragment
-                            let input = openToolName.map { LLMStreamCallInput(name: $0, input: openToolJSON.utf8) }
-                            continuation.yield(input.map(LLMMessageStreamEvent.callInput) ?? .keepAlive)
+                            if let openToolName { continuation.yield(.callInput(LLMStreamCallInput(name: openToolName, input: openToolJSON.utf8))) }
                         case "thinking_delta":
                             openThinkingText += delta["thinking"] as? String ?? ""
                         case "signature_delta":
                             openThinkingSignature += delta["signature"] as? String ?? ""
-                            continuation.yield(.keepAlive)
                         default: break
                         }
                     case "content_block_stop":
@@ -148,11 +157,12 @@ extension AnthropicMessagesWire {
                                     signature: openThinkingSignature.isEmpty ? nil : openThinkingSignature, data: openThinkingData) else {
                                 throw LLMError.failure(.malformedResponse)
                             }
-                            let redacted = type == "redacted_thinking"
-                            if redacted || !openThinkingText.isEmpty {
-                                AnthropicOAuthTransport.fireThinkingDeltaEvent(redacted ? "[redacted]" : openThinkingText, redacted: redacted, call: call)
+                            try threadReplyText()
+                            if let replyThread {
+                                thoughts.append(LLMReasoning(provider: providerId, model: model,
+                                    item: try JSONSerialization.data(withJSONObject: block.wireBlock, options: [.sortedKeys]),
+                                    prefix: replyThread.digest))
                             }
-                            thinkingBlocks.append(block)
                             openThinkingType = nil
                             openThinkingText = ""
                             openThinkingSignature = ""
@@ -166,13 +176,19 @@ extension AnthropicMessagesWire {
                                     throw LLMError.providerError(message: "\(label): streamed tool arguments contradict the block's input object")
                                 }
                             }
-                            pendingToolCalls.append(LLMStreamToolCall(
-                                id: openToolId ?? "", name: name, inputJSON: openToolInput ?? streamed))
+                            let input = openToolInput ?? streamed
+                            pendingToolCalls.append((thoughts, LLMStreamToolCall(id: openToolId ?? "", name: name, inputJSON: input)))
+                            thoughts = []
+                            try threadReplyText()
+                            if replyThread != nil, let block = try? AnthropicTransport.anthropicBlock(.toolUse(
+                                id: openToolId ?? "", name: name, inputJSON: input.isEmpty ? Data("{}".utf8) : input)) {
+                                try replyThread?.add(block, role: "assistant")
+                            }
                             openToolId = nil
                             openToolName = nil
                             openToolInput = nil
                             openToolJSON = ""
-                            return try await commitToolCalls(terminal: false, stopReason: stopReason)
+                            return try commitToolCalls(terminal: false, stopReason: stopReason)
                         }
                     default: break
                     }
@@ -196,8 +212,8 @@ extension AnthropicMessagesWire {
                 return
             }
             if case .native = payload, !(error is any ProviderFailureWrapping), cause == .network {
-                pendingToolCalls.removeAll { $0.inputJSON.isEmpty }
-                _ = try await commitToolCalls(terminal: true, stopReason: lastStopReason)
+                pendingToolCalls.removeAll { $0.call.inputJSON.isEmpty }
+                _ = try commitToolCalls(terminal: true, stopReason: lastStopReason)
             }
             if let err = error as? LLMError { throw err }
             if case .markers = payload { throw mapTransportError(error, fallback: profile.connectionError(error, request: request)) }

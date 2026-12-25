@@ -38,12 +38,16 @@ public actor ChatSessionIndexReconciler {
 
     private struct StaleRead: Sendable {
         let bytes: Int64
-        let rows: [[String: JSONValue]]?
+        let rows: Int?
         let version: JSONValue?
 
         let preview: (text: String, stamp: TranscriptRowStamp)?
         let firstSpokenStamp: String?
         let lastSpokenStamp: String?
+        let firstStamp: String?
+        let lastStamp: String?
+        let title: String?
+        let creation: [String: JSONValue]?
     }
 
     private struct StaleRepair: Sendable {
@@ -184,28 +188,21 @@ public actor ChatSessionIndexReconciler {
                 continue
             }
             consumedBytes += read.bytes
-            guard let objectRows = read.rows else {
+            guard let rows = read.rows else {
                 report.corruptTranscripts += 1
                 continue
             }
-            guard !objectRows.isEmpty else { continue }
+            guard rows > 0 else { continue }
 
-            guard let createdAt = (objectRows.first?["createdAt"])?.trimmedString else {
+            guard let createdAt = read.firstStamp else {
                 report.corruptTranscripts += 1
                 continue
             }
-            let updatedAt = (objectRows.last?["createdAt"])?.trimmedString ?? createdAt
-            let firstUserContent = objectRows.first(where: {
-                ($0["role"])?.trimmedString?.lowercased() == "user"
-            }).flatMap { Self.readableSpeech($0)?.text }
-            let title = Self.bounded(firstUserContent ?? "", to: 80)
-            let creation = objectRows.first(where: { row in
-                guard (row["source"])?.trimmedString != nil else { return false }
-                return (row["role"])?.trimmedString?.lowercased() != "system"
-            })
-            let source = creation.flatMap { ($0["source"])?.trimmedString } ?? "app"
-            let kind = SessionConversation.kind(threadKind: creation.flatMap { ($0["threadKind"])?.trimmedString }, source: source,
-                                                sourceKey: creation.flatMap { ($0["sourceKey"])?.trimmedString })
+            let updatedAt = read.lastStamp ?? createdAt
+            let title = Self.bounded(read.title ?? "", to: 80)
+            let source = read.creation?["source"]?.trimmedString ?? "app"
+            let kind = SessionConversation.kind(threadKind: read.creation?["threadKind"]?.trimmedString, source: source,
+                                                sourceKey: read.creation?["sourceKey"]?.trimmedString)
             var recoveredRow: [String: JSONValue] = [
                 "id": .string(sessionID),
                 "title": .string(title.isEmpty ? "Recovered Chat" : title),
@@ -214,7 +211,7 @@ public actor ChatSessionIndexReconciler {
                 "createdAt": .string(createdAt),
                 "updatedAt": .string(updatedAt),
                 "archived": .bool(false),
-                "messageCount": .int(Int64(objectRows.count)),
+                "messageCount": .int(Int64(rows)),
                 "summary": .string(""),
             ]
             recoveredRow["firstMessageAt"] = read.firstSpokenStamp.map(JSONValue.string)
@@ -282,7 +279,7 @@ public actor ChatSessionIndexReconciler {
                       row[Self.transcriptStampKey] == repair.candidate.stamp,
                       row[ChatSessionIndexFile.acknowledgedTranscriptKey] == repair.candidate.version else { continue }
                 var disagreed = false
-                let count = read.rows?.count ?? 0
+                let count = read.rows ?? 0
                 let indexedCount = JSONValue.int(Int64(count))
                 let confirmsTranscript = count > 0 || row["messageCount"] == .int(0)
                 if confirmsTranscript {
@@ -348,19 +345,20 @@ public actor ChatSessionIndexReconciler {
             let attributes = try FileManager.default.attributesOfItem(atPath: transcript.path)
             let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             guard bytes >= 0, bytes <= maximumBytes else { return nil }
-            let scan = try await DurableFiles.readJSONLReporting(transcript)
-            let rows = scan.rows.compactMap { row -> [String: JSONValue]? in
-                guard case .object(let object) = row else { return nil }
-                return object
-            }
-            let valid = scan.report.malformedLineCount == 0 && !scan.report.trailingPartialLine
-                && rowsAreTrustworthy(rows, parsedRowCount: scan.rows.count, sessionID: sessionID)
-            let spoken = rows.filter { ["user", "assistant"].contains($0["role"]?.trimmedString?.lowercased() ?? "") }
-            return StaleRead(bytes: bytes, rows: valid ? rows : nil,
+            let scan = try await StandingTranscripts.saved(at: transcript, keeping: false)
+            let valid = scan.rows.allSatisfy { ($0.row.savedSession ?? sessionID) == sessionID }
+            let spoken = scan.rows.filter { !$0.row.line.isWorkCopy && ["user", "assistant"].contains(role(of: $0) ?? "") }
+            let creation = valid ? scan.rows.first {
+                !$0.row.line.isWorkCopy && $0.row.savedSource.map(JSONValue.string)?.trimmedString != nil && role(of: $0) != "system"
+            } : nil
+            return StaleRead(bytes: bytes, rows: valid ? (scan.transcript?.written ?? 0) : nil,
                              version: ChatSessionIndexFile.transcriptVersion(at: transcript),
                              preview: spoken.last.flatMap(readableSpeech).map { (TurnRunner.previewText($0.text), $0.stamp) },
-                             firstSpokenStamp: spoken.first?["createdAt"]?.trimmedString,
-                             lastSpokenStamp: spoken.last?["createdAt"]?.trimmedString)
+                             firstSpokenStamp: stamp(of: spoken.first),
+                             lastSpokenStamp: stamp(of: spoken.last),
+                             firstStamp: stamp(of: scan.rows.first), lastStamp: stamp(of: scan.rows.last),
+                             title: spoken.first { role(of: $0) == "user" }.flatMap(readableSpeech)?.text,
+                             creation: try creation?.opened())
         } ?? nil
     }
 
@@ -376,29 +374,16 @@ public actor ChatSessionIndexReconciler {
         }
     }
 
-    private nonisolated static func rowsAreTrustworthy(
-        _ objectRows: [[String: JSONValue]],
-        parsedRowCount: Int,
-        sessionID: String
-    ) -> Bool {
-        guard objectRows.count == parsedRowCount else { return false }
-        return !objectRows.contains { object in
-            guard case .string(_)? = object["role"],
-                  contentValue(object) != nil else { return true }
-            if case .string(let storedSession)? = object["sessionId"] {
-                return storedSession != sessionID
-            }
-            return false
-        }
+    private nonisolated static func role(of row: HistoryChatMessage) -> String? {
+        JSONValue.string(row.role).trimmedString?.lowercased()
     }
 
-    private nonisolated static func contentValue(_ object: [String: JSONValue]) -> JSONValue? {
-        if case .string? = object["content"] { return object["content"] }
-        return nil
+    private nonisolated static func stamp(of row: HistoryChatMessage?) -> String? {
+        row.flatMap { JSONValue.string($0.timestamp).trimmedString }
     }
 
-    private nonisolated static func readableSpeech(_ row: [String: JSONValue]) -> ContactThread.Line? {
-        let line = ContactThread.Line(row)
+    private nonisolated static func readableSpeech(_ row: HistoryChatMessage) -> ContactThread.Line? {
+        let line = row.row.line
         return !line.id.isEmpty && line.provenanceFailure == nil ? line : nil
     }
 

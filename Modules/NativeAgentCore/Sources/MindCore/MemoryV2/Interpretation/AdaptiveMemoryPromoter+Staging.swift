@@ -6,29 +6,92 @@ import DeskCore
 import NativeAgentShared
 // Blueprint: | `AdaptiveMemoryPromoter+Staging.swift` | Stage checked memory decisions and settle superseded proposals |
 extension AdaptiveMemoryPromoter {
+    static func reviewedResults(_ meaning: AfterTurnInterpretation, door: LivedMomentDoor, surface: String) async -> AfterTurnInterpretation {
+        guard var memories = meaning.memories else { return meaning }
+        let turns = Set(memories.compactMap(\.challenged?.turn))
+        guard !turns.isEmpty else { return meaning }
+        do {
+            let read = try await TurnTracePersistLane(dataRootOverride: door.dataRoot).events(
+                .init(subjects: Array(turns), kinds: ["mind.delivery", "tool.dispatch", "turn.part.helper"]))
+            for index in memories.indices {
+                guard var target = memories[index].challenged, let turn = target.turn else { continue }
+                let events = read.events.filter { $0.turnId == turn }
+                var through = target.at
+                if let action = target.action {
+                    let calls = events.filter {
+                        let fields = $0.payload.objectValue
+                        let receipt = fields?["receipt"]?.objectValue
+                        return $0.kind == "tool.dispatch" && fields?["phase"] == .string("end")
+                            && receipt?["id"] == .string(target.result) && receipt?["action"] == .string(action)
+                    }
+                    target.part = ToolNameAliases.authoredTool(action)
+                    if calls.count == 1, let event = calls.first {
+                        through = event.ts
+                        let result = event.payload.objectValue?["receipt"]?.objectValue?["resultReceipt"]?.objectValue
+                        let run = (result?["ability_run"] ?? result?["result"]?.objectValue?["ability_run"])?.objectValue
+                        if let part = run?["id"]?.nonblankString, target.part == nil || target.part == part {
+                            target.part = part
+                            target.version = run?["version"]?.nonblankString
+                        }
+                    }
+                } else {
+                    let versions = Set(events.filter { $0.kind == "turn.part.helper" && $0.ts <= through }
+                        .compactMap { $0.payload.objectValue?["version"]?.nonblankString })
+                    if versions.count == 1 { target.version = versions.first }
+                }
+                if let agreement = memories[index].reviewedTarget, !agreement.pending {
+                    let shown = events.filter { $0.kind == "mind.delivery" && $0.ts <= through }.compactMap(\.payload.objectValue)
+                    let versions = shown.compactMap { $0["agreements"]?.objectValue?[agreement.id] }
+                    if !versions.isEmpty {
+                        do {
+                            let records = try versions.map { try $0.decoded(as: RecalledMemory.self) }.filter { $0.recordID == agreement.id }
+                            let verified = try await door.stillShown(records, surface)
+                            if !verified.isEmpty { target.delivered = true }
+                        } catch {
+                            nativeLog("MemoryV2: challenged agreement delivery could not be verified: %@", error.localizedDescription)
+                        }
+                    } else if read.isClean, shown.contains(where: { $0["opening"] == .bool(true) && $0["agreements"]?.objectValue != nil }) {
+                        target.delivered = false
+                    }
+                }
+                memories[index].challenged = target
+            }
+            var resolved = meaning
+            resolved.memories = memories
+            return resolved
+        } catch {
+            nativeLog("MemoryV2: delivery and version of the challenged result unavailable: %@", error.localizedDescription)
+            return meaning
+        }
+    }
+
     func stageFacts(_ run: MemoryInterpretationRun) async {
         let decisions: [MemoryManagerDecision] = run.decisions, memory = run.memory, moment = run.moment
-        let momentID = run.momentID, existing = run.existing, pending: [String] = run.pending
-        run.comparisons = existing.map(\.content) + pending
-        if !decisions.isEmpty {
-            do {
-                for proposal in try await memory.proposalsForSettlement() {
-                    run.proposalsByID[proposal.id] = proposal
-                    if case .object(let metadata)? = proposal.metadata,
-                       case .string(let op)? = metadata[Self.momentOperationKey] { run.priorOps[op] = proposal }
-                }
-            } catch {
-                run.stagingFailed = true
-            }
+        guard !decisions.isEmpty else { return }
+        let momentID = run.momentID
+        run.comparisons = run.existing.map(\.content) + run.pendingRows.map(\.content)
+        let operations = decisions.indices.map { "\(moment.life)|\(momentID)|\($0)" }
+        let targets = decisions.compactMap { decision -> String? in
+            guard decision.action == .update, let target = decision.reviewedTarget, target.pending else { return nil }
+            return target.id
         }
-        for (ordinal, raw) in decisions.enumerated() {
-            let operation = "\(moment.life)|\(momentID)|\(ordinal)"
+        do {
+            for proposal in try await memory.proposalsForSettlement(operations: operations, targets: targets) {
+                run.proposalsByID[proposal.id] = proposal
+                if let op = proposal.metadata?.objectValue?[Self.momentOperationKey]?.stringValue { run.priorOps[op] = proposal }
+            }
+        } catch {
+            run.stagingFailed = true
+            stillOwed(momentID, error.localizedDescription)
+            return
+        }
+        for (decision, operation) in zip(decisions, operations) {
             if run.stagingFailed { break }
-            await stageDecision(run, raw, operation: operation)
+            await stageDecision(run, decision, operation: operation)
         }
         if let failure = run.correctionProfileFailure {
             run.stagingFailed = true
-            oweRecoveryRepair(momentID, cause: failure, door: run.momentDoor, profileUnavailable: true)
+            stillOwed(momentID, failure)
         }
     }
 
@@ -49,6 +112,15 @@ extension AdaptiveMemoryPromoter {
         guard decision.grounding != nil else {
             run.stagingFailed = true
             nativeLog("MemoryV2: decision in moment %@ has no attributed grounding; left meant", momentID)
+            return
+        }
+        if decision.action == .restate {
+            guard let target = decision.reviewedTarget, target.id == decision.updatesId else { return }
+            await recordRestatement(run, decision, target: target, kind: decision.kind)
+            return
+        }
+        if decision.action == .ended {
+            await endFact(run, decision)
             return
         }
         let isCorrection = decision.kind == "correction"
@@ -111,6 +183,7 @@ extension AdaptiveMemoryPromoter {
         if refusal != nil {
             return
         }
+        if let on = decision.plan?.on, let due = MemoryDueDateStamp.due(on), due.dayEnds <= origin?.occurredAt ?? Date() { return }
         if decision.action == .extend {
             guard !isPeer, !fromReply, incoming.trusted, incoming.key == CognitiveCare.ownerKey,
                   let grounding = decision.grounding, grounding.standing, grounding.source == .incoming,
@@ -133,23 +206,63 @@ extension AdaptiveMemoryPromoter {
             return
         }
         if isCorrection, decision.action == .add, let kept = existing.first(where: {
-            $0.correctionSubject == decision.correctionSubject
-                && MemoryStorage.contentHash($0.content) == MemoryStorage.contentHash(decision.statement)
+            MemoryKindStamp.agreementKinds.contains($0.kind ?? "") &&
+                MemoryStorage.contentHash($0.content) == MemoryStorage.contentHash(decision.statement)
         }) {
-            var said = MemoryDataProvenance.turnMetadata(turnId: turnId, origin: origin)
-            if let topics = decision.contextTopics, !topics.isEmpty { said["context_topics"] = .array(topics.map(JSONValue.string)) }
-            do {
-                try await memory.repeatCorrection(id: kept.id, source: "standing-correction:\(sessionId)",
-                    turnMetadata: said,
-                    context: MemoryWriteContext(turn: turn, senseReads: senseReads, telling: run.told(fromReply: decision.grounding?.source == .reply)))
-            } catch {
-                run.stagingFailed = true
-                nativeLog("MemoryV2: repeated standing correction's turn not kept: \(error)")
-            }
+            await recordRestatement(run, decision, target: .init(id: kept.id,
+                fingerprint: MemoryManagerLane.contentFingerprint(kept.content), pending: false), kind: kept.kind ?? decision.kind)
             return
         }
         await proposeDecision(run, decision, operation: operation, isCorrection: isCorrection,
                               supersededPending: supersededPending, updateTarget: updateTarget)
+    }
+
+    private func correctionReview(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision,
+                                  agreement: MemoryManagerReviewedTarget?) -> CorrectionReview? {
+        guard !run.isPeer, !run.fromReply, !run.turn.untrustedSteering, run.incoming.trusted, run.incoming.key == CognitiveCare.ownerKey,
+              run.origin?.occurredAt != nil, run.origin?.sessionId == run.sessionId,
+              let grounding = decision.grounding, grounding.standing, grounding.eligible,
+              grounding.source == .incoming, grounding.attribution == .speaker,
+              grounding.evidence.trimmedNonEmpty != nil, run.personWords.contains(grounding.evidence),
+              MemoryManagerLane.unquotedHumanMessage(run.personWords).contains(grounding.evidence),
+              !ContextSecretContentPolicy.containsSecretLikeContent(grounding.evidence) else { return nil }
+        return CorrectionReview(agreement: agreement, evidence: grounding.evidence, target: decision.challenged)
+    }
+
+    private func recordRestatement(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision,
+                                   target: MemoryManagerReviewedTarget, kind: String) async {
+        guard let review = correctionReview(run, decision, agreement: target) else { return }
+        do {
+            if try await run.memory.repeatCorrection(target, kind: kind, surface: run.surface,
+                turnMetadata: MemoryDataProvenance.turnMetadata(turnId: run.turnId, origin: run.origin), review: review,
+                context: MemoryWriteContext(turn: run.turn, senseReads: run.senseReads, telling: run.told(fromReply: false))) {
+                run.savedCorrections += 1
+            }
+        } catch {
+            run.stagingFailed = true
+            nativeLog("MemoryV2: repeated standing correction's turn not kept: \(error)")
+        }
+    }
+
+    private func endFact(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision) async {
+        let incoming: (key: String, trusted: Bool) = run.incoming, fromReply: Bool = run.fromReply, user: String = run.user
+        guard fromReply || incoming.trusted, let grounding = decision.grounding,
+              let target = decision.reviewedTarget, !target.pending, target.id == decision.updatesId,
+              !MemoryKindStamp.agreementKinds.contains(decision.kind)
+                || (grounding.source == .incoming && incoming.key == CognitiveCare.ownerKey) else { return }
+        let redacted = run.interpretation?.redactedQuotes == true
+        let said = redacted ? TurnSecretRedactor.redactText(user) : user
+        let reply = redacted ? TurnSecretRedactor.redactText(run.assistant) : run.assistant
+        guard MemoryManagerLane.groundingRejectionReason(decision, userMessage: fromReply ? "" : said, assistantMessage: reply ?? "") == nil else { return }
+        do {
+            try await run.memory.endMemory(id: target.id, fingerprint: target.fingerprint, ending: .init(
+                at: run.origin?.occurredAt ?? Date(), by: grounding.source == .reply ? "self" : incoming.key, words: grounding.evidence,
+                session: run.origin?.sessionId ?? run.sessionId, message: run.origin?.messageId),
+                context: MemoryWriteContext(turn: run.turn, senseReads: run.senseReads, telling: nil))
+        } catch {
+            run.stagingFailed = true
+            nativeLog("MemoryV2: a finished memory was not ended: \(error)")
+        }
     }
 
     private func resolveUpdateTarget(_ run: MemoryInterpretationRun, _ decision: MemoryManagerDecision) async
@@ -164,8 +277,8 @@ extension AdaptiveMemoryPromoter {
                 return nil
             }
             if target.pending {
-                guard let old = run.proposalsByID[target.id],
-                      MemoryManagerLane.contentFingerprint(old.content) == target.fingerprint else {
+                guard let old = run.proposalsByID[target.id] else { return nil }
+                guard MemoryManagerLane.contentFingerprint(old.content) == target.fingerprint else {
                     run.stagingFailed = true
                     return nil
                 }
@@ -173,6 +286,7 @@ extension AdaptiveMemoryPromoter {
             } else {
                 do {
                     if let row = try await memory.authorityRecord(id: target.id) {
+                        guard MemoryManagerLane.contentFingerprint(row.text) == target.fingerprint else { return nil }
                         updateTarget = MemoryManagerExistingMemory(id: row.id, content: row.text,
                             correctionSubject: row.extras?.objectValue?["correction_subject"]?.stringValue,
                             kind: row.memoryKind)
@@ -191,19 +305,26 @@ extension AdaptiveMemoryPromoter {
         let assistant = run.interpretation?.redactedQuotes == true ? TurnSecretRedactor.redactText(run.assistant) : run.assistant
         let incoming: (key: String, trusted: Bool) = run.incoming
         let replacedContent = updateTarget?.content ?? supersededPending?.content
-        let screened: [String] = replacedContent.map { target in
-            run.comparisons.filter { $0 != target }
-        } ?? run.comparisons
         do {
             try Task.checkCancellation()
-            if !isCorrection, try await Self.nearDuplicate(
-                decision.statement, of: screened, memory: memory
-            ) != nil {
-                return
-            }
+            let words = MemoryStorage.sameWordsKey(decision.statement)
+            if !isCorrection, run.comparisons.contains(where: {
+                $0 != replacedContent && MemoryStorage.sameWordsKey($0) == words
+            }) { return }
             let keep = fromReply
                 ? MemoryManagerLane.statementRejectionReason(decision, userMessage: "", assistantMessage: assistant ?? "") == nil
                 : incoming.trusted && (!isCorrection || incoming.key == CognitiveCare.ownerKey)
+            var source = MemoryDataProvenance.sourceMetadata(sessionId: origin?.sessionId ?? sessionId,
+                messageId: origin?.messageId, turnId: turnId, at: origin?.occurredAt ?? Date(),
+                speaker: decision.grounding?.source == .reply ? "self" : incoming.key, words: decision.grounding?.evidence)
+            if !fromReply, !run.isPeer, incoming.trusted, incoming.key == CognitiveCare.ownerKey,
+               let grounding = decision.grounding, grounding.source == .incoming, grounding.attribution == .speaker,
+               run.personWords.contains(grounding.evidence), !ContextSecretContentPolicy.containsSecretLikeContent(grounding.evidence),
+               let names = MemoryPersonNames.checked(grounding.person, evidence: source["evidence"]) {
+                source[MemoryPersonNames.key] = .array(names.map(JSONValue.string))
+            }
+            var context = MemoryWriteContext(turn: turn, senseReads: senseReads, telling: run.told(fromReply: decision.grounding?.source == .reply))
+            if isCorrection { context.correctionReview = correctionReview(run, decision, agreement: decision.reviewedTarget) }
             let proposal = try await memory.propose(
                 content: decision.statement,
                 source: "\(isCorrection ? "standing-correction" : MemoryManagerLane.sourcePrefix):\(sessionId)",
@@ -215,12 +336,9 @@ extension AdaptiveMemoryPromoter {
                     for: decision, sessionId: sessionId, surface: surface,
                     observedAt: origin?.occurredAt
                 ).merging(MemoryDataProvenance.turnMetadata(turnId: turnId, origin: origin)) { current, _ in current }
-                    .merging(MemoryDataProvenance.sourceMetadata(sessionId: origin?.sessionId ?? sessionId,
-                        messageId: origin?.messageId, turnId: turnId, at: origin?.occurredAt ?? Date(),
-                        speaker: decision.grounding?.source == .reply ? "self" : incoming.key,
-                        words: decision.grounding?.evidence)) { current, _ in current }
+                    .merging(source) { current, _ in current }
                     .merging([Self.momentOperationKey: .string(operation)]) { current, _ in current },
-                context: MemoryWriteContext(turn: turn, senseReads: senseReads, telling: run.told(fromReply: decision.grounding?.source == .reply))
+                context: context
             )
             run.comparisons.append(decision.statement)
             guard await finishPendingSupersession(supersededPending, by: proposal.id, memory: memory) else {
@@ -269,26 +387,5 @@ extension AdaptiveMemoryPromoter {
             nativeLog("MemoryV2: pending statement \(old.id) not retired by its correction: \(error)")
             return false
         }
-    }
-    static func nearDuplicate(
-        _ statement: String,
-        of others: [String],
-        memory: MemoryStore
-    ) async throws -> Int? {
-        guard !others.isEmpty else { return nil }
-        let fold = TextNormalization.lowercaseWords
-        let needle = fold(statement)
-        if let exact = others.firstIndex(where: {
-            fold($0) == needle && MemoryStorage.sameQuantityAndNegation(statement, $0)
-        }) { return exact }
-        let vectors = try await memory.embedForDerivedContext([statement] + others)
-        guard vectors.count == others.count + 1, let query = vectors.first, !query.isEmpty else {
-            throw MemoryV2Error.underlying("the duplicate check received \(vectors.count) of \(others.count + 1) vectors")
-        }
-        let cosine = VectorMath.CosineQuery(query)
-        for (index, (other, vector)) in zip(others, vectors.dropFirst()).enumerated() {
-            if MemoryStorage.semanticDuplicate(statement, other, similarity: cosine.score(vector)) { return index }
-        }
-        return nil
     }
 }

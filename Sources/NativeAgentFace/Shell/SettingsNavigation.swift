@@ -30,7 +30,7 @@ struct ShellPageFrame<Content: View>: View {
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .aliveTopDissolve()
-                .pageScrollColumn()
+                .pageRoom()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .scrollContentBackground(.hidden)

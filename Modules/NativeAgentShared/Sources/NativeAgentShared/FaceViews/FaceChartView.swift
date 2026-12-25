@@ -1,7 +1,7 @@
 import Charts
 import Foundation
 import SwiftUI
-// Blueprint: | `FaceChartView.swift` | A chart block drawn with Swift Charts in the family's inks on the door's caption type: smooth round-capped lines, each series after the first on its own dash (eight patterns, none repeated), rounded bars stacked, grouped or normalized on a zero baseline in the rule ink (stacked segments on one width parted by a thin seam in the label plate), areas fading down under their line (several stacked at a weight whose every boundary carries its series' line on its dash, grouped ones as a wash under each line), points each series in its own symbol, a series' uncertainty bands drawn behind its marks by `FaceChartBands` on a line, point, single or grouped area chart, a series' last point marked and a lone series' last value labelled on the label plate (the y scale padded to hold it inside the plot, so it never meets the axis name above), a sector ring of parts with its total on the door's figure type over its words in caption type, the pair centred in the ring and scaled down together by one factor when it would not fit inside the hole, its key beside the ring, or beneath it when the block is under 320 points wide so the ring keeps the width, a part worth 0 kept in the legend and the domain without a slice, a cell grid handed to `FaceCellGrid` and a line or point chart's small multiples to `FaceChartMultiples`; one series in the lead ink and several, or a ring's parts, in the inks' series palette, a series' picked ink (1 to 12) its palette place, a highlighted series keeping its hue on the full stroke while every other steps back to the muted greys (alternating two strengths, each 3:1 or more) on the fine stroke, its own dash and seams, drawn last only where nothing stacks, so stacked and grouped data keep their order; `accent` drawing in the lead ink and only good, warn and bad in their status inks; only horizontal gridlines, in the faint grid ink, and the zero line in the rule ink when the values cross it; tick labels with steady digits held off the plot, each given one place finer than the smallest step its axis can take (large numbers in short form only while that keeps them apart, years plain), a numeric x labelled at a round step chosen so its labels (the last x among them) never number more than asked or than one per 56 points of the block's width, a labelled x asking Swift Charts for about that many, each axis's name at its own end of its axis, every secondary word in the quiet ink; several lines (or grouped areas) named at their own ends (`FaceChartEnds`) while every name fits, else, or where the legend is asked, the key (`FaceChartKey`) beneath the plot; a numeric x spanning the data's and its references' extent through `FaceChartScale` (never overflowing) with its last x labelled, reference lines, bands, x ranges and callouts (a dot at the point), their labels set by `FaceChartNotes` so none sits on another and all step aside while the pointer rests; the pointer resting on the nearest x the chart holds, that one x shared through the face's `FaceChartLinks` with every chart naming the same link, each showing a rule there with each series' value and band at that exact x on the plate at the plot's top inside it (or "no reading here"), a chart with no point at that x saying so on the plate; every value a reader asks for the exact value, a ring's parts spoken with their share and a part worth 0 spoken from its legend row; non-finite values left out, and when nothing remains "Nothing to draw yet", inside the plot under the chart's own reference lines and bands when it declares them; changes easing on the door's glide (still under Reduce Motion), one stale note beneath when a bound read is stale; set from the block's top when a levelled row of columns makes the card taller |
+// Blueprint: | `FaceChartView.swift` | A chart block drawn with Swift Charts in the family's inks on the door's caption type: smooth round-capped lines, each series after the first on its own dash (eight patterns, none repeated), rounded bars stacked, grouped or normalized on a zero baseline in the rule ink (stacked segments on one width parted by a thin seam in the label plate), areas fading down under their line (several stacked at a weight whose every boundary carries its series' line on its dash, grouped ones as a wash under each line), points each series in its own symbol, a series' uncertainty bands drawn behind its marks by `FaceChartBands` on a line, point, single or grouped area chart, a series' last point marked and a lone series' last value labelled on the label plate (the y scale padded to hold it inside the plot, so it never meets the axis name above), a sector ring of parts with its total on the door's figure type over its words in caption type, the pair centred in the ring and scaled down together by one factor when it would not fit inside the hole, its key beside the ring, or beneath it when the block is under 320 points wide so the ring keeps the width, a part worth 0 kept in the legend and the domain without a slice, a cell grid handed to `FaceCellGrid` and a line or point chart's small multiples to `FaceChartMultiples`; one series in the lead ink and several, or a ring's parts, in the inks' series palette, a series' picked ink (1 to 12) its palette place, a highlighted series keeping its hue on the full stroke while every other steps back to the muted greys (alternating two strengths, each 3:1 or more) on the fine stroke, its own dash and seams, drawn last only where nothing stacks, so stacked and grouped data keep their order; `accent` drawing in the lead ink and only good, warn and bad in their status inks; only horizontal gridlines, in the faint grid ink, and the zero line in the rule ink when the values cross it; tick labels with steady digits held off the plot, each given one place finer than the smallest step its axis can take (large numbers in short form only while that keeps them apart, years plain), a numeric x labelled at a round step chosen so its labels (the last x among them) never number more than asked or than one per 56 points of the block's width, a labelled x asking Swift Charts for about that many, each axis's name at its own end of its axis, every secondary word in the quiet ink; several lines (or grouped areas) named at their own ends (`FaceChartEnds`) while every name fits, else, or where the legend is asked, the key (`FaceChartKey`) beneath the plot; a numeric x spanning the data's and its references' extent through `FaceChartScale` (never overflowing) with its last x labelled, reference lines, bands, x ranges and callouts (a dot at the point), their labels set by `FaceChartNotes` so none sits on another and only movable labels stay up while the pointer rests; the pointer resting on the nearest x the chart holds, that one x shared through the face's `FaceAttention` with every chart naming the same link, or the x a name pointed at anywhere in the face stands at, what is not about that name receding, each showing a rule there with each series' value and band at that exact x on the plate at the plot's top inside it (or "no reading here"), a chart with no point at that x saying so on the plate; every value a reader asks for the exact value, or, when the chart's source wrote its values and places down (`FaceChartWords`), those very words, its axes in the same unit, its x labelled at the places it holds and a missing value a gap in the line; a ring's parts spoken with their share and a part worth 0 spoken from its legend row; non-finite values left out, and when nothing remains "Nothing to draw yet", inside the plot under the chart's own reference lines and bands when it declares them; changes easing on the door's glide (still under Reduce Motion), one stale note beneath when a bound read is stale; set from the block's top when a levelled row of columns makes the card taller |
 
 struct FaceChartView: View {
     private struct Plot<X: Plottable>: Identifiable {
@@ -12,7 +12,10 @@ struct FaceChartView: View {
         let y: Double
         let low: Double?
         let high: Double?
-        let last: Bool
+        let words: String
+        let run: Int
+        var last = false
+        var alone = false
     }
 
     private struct Edge<X: Plottable>: Identifiable {
@@ -31,7 +34,8 @@ struct FaceChartView: View {
         let to: X?
     }
 
-    private static let height: CGFloat = 200
+    static let height: CGFloat = 200
+    private static let hole: CGFloat = 0.62
     private static let dashes: [[CGFloat]] = [[], [6, 5], [0.01, 4.5], [8, 5, 0.01, 5], [2, 5], [14, 5], [0.01, 4.5, 0.01, 4.5, 8, 5],
                                               [8, 5, 8, 5, 0.01, 5]]
     private static let tickLength: CGFloat = 3
@@ -42,14 +46,20 @@ struct FaceChartView: View {
     private static let symbols: [BasicChartSymbolShape] = [.circle, .square, .triangle, .diamond, .pentagon, .plus, .cross, .asterisk]
 
     let chart: PartFace.Chart
+    var drawing: String? = nil
+    var written: FaceChartWords? = nil
+    var tall: CGFloat = FaceChartView.height
+    @Environment(\.chartHand) private var chartHand
     @Environment(\.faceStyle) private var style
     @Environment(\.faceSecondaryInk) private var quietInk
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
-    @Environment(FaceChartLinks.self) private var links: FaceChartLinks?
+    @Environment(FaceAttention.self) private var attention: FaceAttention?
     @State private var centre: CGSize = .zero
-    @State private var ownX: Double?
-    @State private var ownLabel: String?
+    @State private var own: PartFace.Chart.X?
+    @State private var near: FaceChartSpot?
+    @State private var index = FaceChartIndex()
+    @State private var plot = FaceChartPlot()
     @State private var collide = false
     @State private var width: CGFloat = 0
     @Environment(\.faceFillsRow) private var fills
@@ -71,13 +81,25 @@ struct FaceChartView: View {
     private var highlight: String? { chart.highlight.flatMap { name in names.contains(name) && !single ? name : nil } }
 
     private var pointedXBinding: Binding<Double?> {
-        let held = chart.link.flatMap { link in links?.number(link) } ?? $ownX
-        let xs = self.xs
-        return Binding(get: { held.wrappedValue }, set: { held.wrappedValue = $0.flatMap { FaceChartScale.nearest($0, in: xs) } })
+        Binding(get: { numeric ? pointed?.numeric : nil },
+                set: { own = $0.flatMap { FaceChartScale.nearest($0, in: xs) }.map(PartFace.Chart.X.number) })
     }
 
     private var pointedLabelBinding: Binding<String?> {
-        chart.link.flatMap { link in links?.label(link) } ?? $ownLabel
+        Binding(get: { numeric ? nil : pointed?.words }, set: { own = $0.flatMap { abouts.worded[$0] } })
+    }
+
+    private var pointed: PartFace.Chart.X? {
+        own ?? chart.link.flatMap { attention?.x(on: $0) } ?? attention?.name.flatMap { abouts.places[$0] }
+    }
+
+    private var abouts: FaceChartNames { index.names(of: chart, written: written, drawing: drawing) }
+    private var shade: FaceChartShade { FaceChartShade(abouts, pointed: attention?.name, each: !lined, raised: contrast == .increased) }
+
+    private var layout: FaceChartPlot.Layout {
+        if chart.mark == "point" { return .points }
+        if unstacked { return .lines }
+        return chart.stack == "grouped" ? .grouped : chart.stack == "normalized" ? .normalized : .stacked
     }
 
     private var pointedX: Double? { pointedXBinding.wrappedValue }
@@ -157,11 +179,13 @@ struct FaceChartView: View {
         return min(chart.ticks?.x ?? 5, roomy)
     }
 
-    private var xTicks: [Double] { FaceChartScale.ticks(xs, wanted: xCount) }
+    private var xTicks: [Double] { written?.ticks(within: width) ?? FaceChartScale.ticks(xs, wanted: xCount) }
+
+    private func place(_ x: Double) -> String { written?.place(x) ?? PartFace.amount(x) }
 
     private var pointedNowhere: String? {
         if let x = pointedX, numeric, !chart.series.contains(where: { $0.points.contains { $0.x.numeric == x && $0.y.isFinite } }) {
-            return PartFace.amount(x)
+            return place(x)
         }
         if let x = pointedLabel, !numeric, !chart.series.contains(where: { $0.points.contains { $0.x.words == x && $0.y.isFinite } }) {
             return x
@@ -174,11 +198,13 @@ struct FaceChartView: View {
             Group {
                 if !drawable && !referenced { ink.nothing("Nothing to draw yet", style) }
                 else if chart.mark == "sector" { sectorBlock }
-                else if cells { FaceCellGrid(chart: chart, legend: chart.legend ?? true) }
-                else if multiples { FaceChartMultiples(chart: chart, colours: colours, pointedX: pointedXBinding, pointedLabel: pointedLabelBinding) }
-                else { axes.frame(height: Self.height) }
+                else if cells { FaceCellGrid(chart: chart, names: abouts, legend: chart.legend ?? true, near: $near) }
+                else if multiples { FaceChartMultiples(chart: chart, names: abouts, colours: colours, pointedX: pointedXBinding, pointedLabel: pointedLabelBinding,
+                                                       near: $near) }
+                else { axes.frame(height: tall) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(FaceChartPointing(link: chart.link, names: abouts, x: own, near: near))
             if keyed, drawable {
                 FaceChartKey(labels: names, colours: colours, swatch: swatch, down: false).padding(.top, NativeAgentSpacing.xs)
             }
@@ -187,7 +213,7 @@ struct FaceChartView: View {
         .frame(maxHeight: fills ? .infinity : nil, alignment: .topLeading)
         .padding(style.insets)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
-        .animation(Animation.respecting(.smooth(duration: style.glide), reduceMotion: reduceMotion), value: chart)
+        .animation(chartHand?.hand.holding == true ? nil : Animation.respecting(NativeAgentMotion.glideCurve, reduceMotion: reduceMotion), value: chart)
     }
 
     private var axes: some View {
@@ -198,9 +224,9 @@ struct FaceChartView: View {
                 if numeric {
                     AxisMarks(position: .bottom, values: xTicks) { value in
                         AxisTick(length: Self.tickLength, stroke: StrokeStyle(lineWidth: FaceInk.hairline)).foregroundStyle(ink.rule)
-                        AxisValueLabel(anchor: value.index == value.count - 1 ? .topTrailing : nil, collisionResolution: .disabled,
-                                       verticalSpacing: NativeAgentSpacing.xs) {
-                            Text(value.as(Double.self).map { Self.tick($0, step: xStep) } ?? "").font(small.monospacedDigit())
+                        AxisValueLabel(anchor: value.index == value.count - 1 ? .topTrailing : written != nil && value.index == 0 ? .topLeading : nil,
+                                       collisionResolution: .disabled, verticalSpacing: NativeAgentSpacing.xs) {
+                            Text(value.as(Double.self).map { written?.place($0) ?? Self.tick($0, step: xStep) } ?? "").font(small.monospacedDigit())
                                 .foregroundStyle(ink.quiet)
                         }
                     }
@@ -215,7 +241,7 @@ struct FaceChartView: View {
                 AxisMarks(position: .trailing, values: .automatic(desiredCount: chart.ticks?.y ?? 4)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: FaceInk.hairline)).foregroundStyle(gridded ? ink.grid : .clear)
                     AxisValueLabel(horizontalSpacing: NativeAgentSpacing.xs) {
-                        Text(value.as(Double.self).map { Self.tick($0, step: yStep) } ?? "").font(small.monospacedDigit())
+                        Text(value.as(Double.self).map { written?.tick($0, step: yStep) ?? Self.tick($0, step: yStep) } ?? "").font(small.monospacedDigit())
                             .foregroundStyle(ink.quiet)
                     }
                 }
@@ -233,9 +259,10 @@ struct FaceChartView: View {
                 GeometryReader { geometry in
                     if let frame = proxy.plotFrame {
                         let plot = geometry[frame]
-                        FaceChartNotes(notes: notes(proxy, origin: plot.origin), plot: plot, yielding: pointed)
+                        let _ = self.plot.keep(proxy, plot)
+                        FaceChartNotes(proxy: proxy, notes: notes(proxy, origin: plot.origin), plot: plot, yielding: pointed)
                         if let nowhere = pointedNowhere {
-                            Text("No reading at " + xName + " " + nowhere).font(small.weight(.medium)).foregroundStyle(ink.quiet)
+                            Text("No reading at " + (written == nil ? xName + " " : "") + nowhere).font(small.weight(.medium)).foregroundStyle(ink.quiet)
                                 .lineLimit(1)
                                 .padding(.horizontal, NativeAgentSpacing.xs).padding(.vertical, 1)
                                 .background(ink.plate, in: RoundedRectangle(cornerRadius: FaceInk.chip, style: .continuous))
@@ -255,12 +282,13 @@ struct FaceChartView: View {
                     }
                 }
             }
+            .modifier(FaceChartSense(link: chart.link, near: $near) { plot.spot(under: $0, of: chart, abouts, layout) })
     }
 
     private func notes(_ proxy: ChartProxy, origin: CGPoint) -> [FaceChartNotes.Note] {
-        let given: [PartFace.Chart.Reference] = parted ? [] : chart.references ?? []
-        return numeric ? FaceChartNotes.notes(given, x: { $0.numeric }, proxy: proxy, origin: origin, ink: ink)
-            : FaceChartNotes.notes(given, x: { Optional($0.words) }, proxy: proxy, origin: origin, ink: ink)
+        let given: [PartFace.Chart.Reference] = parted ? [] : chart.references ?? [], shade = self.shade
+        return numeric ? FaceChartNotes.notes(given, x: { $0.numeric }, proxy: proxy, origin: origin, ink: ink, clear: { shade.clear($0) })
+            : FaceChartNotes.notes(given, x: { Optional($0.words) }, proxy: proxy, origin: origin, ink: ink, clear: { shade.clear($0) })
     }
 
     private func ends(_ proxy: ChartProxy, origin: CGPoint) -> [FaceChartEnds.End] {
@@ -279,7 +307,7 @@ struct FaceChartView: View {
     }
 
     private func bands(_ proxy: ChartProxy, origin: CGPoint) -> [FaceChartBands.Run] {
-        guard Self.banding(chart) else { return [] }
+        guard Self.banding(chart), chart.series.contains(where: { $0.points.contains { $0.low != nil && $0.high != nil } }) else { return [] }
         if numeric {
             let numbers: [Plot<Double>] = plots { $0.numeric.flatMap { $0.isFinite ? $0 : nil } }
             return FaceChartBands.runs(numbers.map { (series: $0.index, x: $0.x, low: $0.low, high: $0.high) }, colours: colours, fallback: ink.lead, proxy: proxy, origin: origin)
@@ -292,11 +320,11 @@ struct FaceChartView: View {
         PartFace.Chart.banded.contains(chart.mark) && (chart.mark != "area" || chart.series.count == 1 || chart.stack == "grouped")
     }
 
-    static func tick(_ number: Double, step: Double) -> String {
+    static func tick(_ number: Double, step: Double, short: Bool = true) -> String {
         guard number.isFinite else { return "" }
         let fine = step.isFinite && step > 0 ? step : max(abs(number), 1)
         let finest = Int(log10(fine).rounded(.down)) - 1
-        if abs(number) >= 10_000 {
+        if short, abs(number) >= 10_000 {
             let digits = Int(log10(abs(number)).rounded(.down)) - finest + 1
             if digits <= 4 {
                 return number.formatted(.number.notation(.compactName).precision(.significantDigits(1...max(2, digits))))
@@ -319,51 +347,38 @@ struct FaceChartView: View {
     private var narrow: Bool { width > 0 && width < Self.sideKey }
 
     @ViewBuilder private var sectorBlock: some View {
-        if narrow {
-            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                sector.frame(height: min(Self.height, max(120, width * 0.8)))
-                if chart.legend ?? true { sectorKey }
-            }
-        } else {
-            sector.frame(height: Self.height)
-        }
-    }
-
-    private var sectorParts: (labels: [String], shares: [String], spoken: [String?]) {
         let all: [Plot<String>] = plots { Optional($0.words) }.filter { $0.y >= 0 }
         let parts = all.filter { $0.y > 0 }
         let scale = parts.reduce(0) { max($0, $1.y) }
         let whole = parts.reduce(0) { $0 + $1.y / scale }
         let labels = Self.distinct(all.map(\.x))
-        let sums = labels.map { label in all.filter { $0.x == label }.reduce(0) { $0 + $1.y } }
-        let shares = labels.map { label in Self.percent(all.filter { $0.x == label }.reduce(0) { $0 + $1.y / scale } / whole) }
-        return (labels, shares, labels.indices.map { sums[$0] > 0 ? nil : PartFace.amount(sums[$0]) + ", " + shares[$0] })
+        let sums = parts.reduce(into: [String: Double]()) { $0[$1.x, default: 0] += $1.y / scale }
+        let shares = labels.map { Self.percent((sums[$0] ?? 0) / whole) }
+        let spoken: [String?] = labels.indices.map { sums[labels[$0]] == nil ? PartFace.amount(0) + ", " + shares[$0] : nil }
+        let key = FaceChartKey(labels: labels, colours: ink.series(labels.count), swatch: .dot, shares: shares, spoken: spoken, down: !narrow)
+        let ring = sector(parts, scale: scale, whole: whole, key: key)
+        if narrow {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+                ring.frame(height: min(Self.height, max(120, width * 0.8)))
+                if chart.legend ?? true { key }
+            }
+        } else { ring.frame(height: Self.height) }
     }
 
-    private var sectorKey: some View {
-        let parts = sectorParts
-        return FaceChartKey(labels: parts.labels, colours: ink.series(parts.labels.count), swatch: .dot, shares: parts.shares,
-                            spoken: parts.spoken, down: false)
-    }
-
-    private var sector: some View {
-        let all: [Plot<String>] = plots { Optional($0.words) }.filter { $0.y >= 0 }
-        let parts = all.filter { $0.y > 0 }
+    private func sector(_ parts: [Plot<String>], scale: Double, whole: Double, key: FaceChartKey) -> some View {
         let total = parts.reduce(0) { $0 + $1.y }
-        let scale = parts.reduce(0) { max($0, $1.y) }
-        let whole = parts.reduce(0) { $0 + $1.y / scale }
-        let (labels, shares, spoken) = sectorParts
-        let ink = self.ink, hues = ink.series(labels.count), narrow = self.narrow
+        let ink = self.ink, narrow = self.narrow, abouts = self.abouts, shade = self.shade
         return Chart(parts) { part in
-            SectorMark(angle: .value(yName, part.y), innerRadius: .ratio(0.62), angularInset: 1.5)
+            SectorMark(angle: .value(yName, part.y), innerRadius: .ratio(Self.hole), angularInset: 1.5)
                 .cornerRadius(FaceInk.corner)
                 .foregroundStyle(by: .value(xName, part.x))
                 .accessibilityLabel(part.x)
+                .opacity(shade.clear(part.series, words: part.x))
                 .accessibilityValue(PartFace.amount(part.y) + ", " + Self.percent(part.y / scale / whole))
         }
-        .chartForegroundStyleScale(domain: labels, range: hues)
+        .chartForegroundStyleScale(domain: key.labels, range: key.colours)
         .chartLegend(position: .trailing, alignment: .center, spacing: NativeAgentSpacing.lg) {
-            if chart.legend ?? true, !narrow { FaceChartKey(labels: labels, colours: hues, swatch: .dot, shares: shares, spoken: spoken, down: true) }
+            if chart.legend ?? true, !narrow { key }
         }
         .chartLegend(narrow || chart.legend == false ? .hidden : .automatic)
         .chartBackground { proxy in
@@ -384,9 +399,23 @@ struct FaceChartView: View {
                     .onGeometryChange(for: CGSize.self) { $0.size } action: { centre = $0 }
                     .scaleEffect(across > room && room > 0 ? room / across : 1)
                     .position(x: plot.midX, y: plot.midY)
+                    let _ = self.plot.keep(proxy, plot)
                 }
             }
         }
+        .modifier(FaceChartSense(link: chart.link, near: $near) { point in
+            let from = CGPoint(x: point.x - plot.frame.midX, y: point.y - plot.frame.midY)
+            let radius = min(plot.frame.width, plot.frame.height) / 2, away = hypot(from.x, from.y)
+            guard total > 0, away <= radius, away >= radius * Self.hole else { return nil }
+            var left = (atan2(from.x, -from.y) / (2 * .pi) + 1).truncatingRemainder(dividingBy: 1) * total
+            for part in parts {
+                left -= part.y
+                guard left <= 0 else { continue }
+                guard let x = abouts.worded[part.x] else { return nil }
+                return abouts.spot(part.index, at: x, y: part.y)
+            }
+            return nil
+        })
     }
 
     @ViewBuilder private var drawn: some View {
@@ -402,35 +431,36 @@ struct FaceChartView: View {
     @ViewBuilder private var plotted: some View {
         if numeric {
             let numbers: [Plot<Double>] = ordered(plots { $0.numeric.flatMap { $0.isFinite ? $0 : nil } })
-            let placed: [Placed<Double>] = references { $0.numeric }
+            let placed: [Placed<Double>] = references { $0.numeric }, shade = self.shade
             Chart {
-                ForEach(placed.filter { $0.reference.span != nil }) { reference($0) }
+                ForEach(placed.filter { $0.reference.span != nil }) { reference($0).opacity(shade.clear($0.reference)) }
                 if crossesZero { zeroLine }
-                ForEach(numbers) { mark($0) }
+                ForEach(numbers) { mark($0).opacity(shade.clear($0.series, $0.x)) }
                 if stackedBars || stackedAreas { ForEach(edges(numbers)) { seam($0) } }
-                ForEach(numbers.filter(\.last)) { end($0, alone: numbers.count == 1) }
-                ForEach(placed.filter { $0.reference.span == nil }) { reference($0) }
+                ForEach(numbers.filter(\.last)) { end($0, alone: numbers.count == 1).opacity(shade.clear($0.series, $0.x)) }
+                ForEach(placed.filter { $0.reference.span == nil }) { reference($0).opacity(shade.clear($0.reference)) }
                 if let x = pointedX, pointedNowhere == nil {
-                    crosshair(x, words: PartFace.amount(x), points: numbers.filter { $0.x == x }) { $0.numeric == x }
+                    crosshair(x, words: place(x), points: numbers.filter { $0.x == x }) { $0.numeric == x }
                 }
             }
             .chartXScale(domain: xExtent)
             .chartXSelection(value: pointedXBinding)
         } else {
             let labels: [Plot<String>] = ordered(plots { Optional($0.words) })
-            let placed: [Placed<String>] = references { Optional($0.words) }
-            Chart {
-                ForEach(placed.filter { $0.reference.span != nil }) { reference($0) }
+            let placed: [Placed<String>] = references { Optional($0.words) }, shade = self.shade
+            let drawn = Chart {
+                ForEach(placed.filter { $0.reference.span != nil }) { reference($0).opacity(shade.clear($0.reference)) }
                 if crossesZero { zeroLine }
-                ForEach(labels) { mark($0) }
+                ForEach(labels) { mark($0).opacity(shade.clear($0.series, words: $0.x)) }
                 if stackedBars || stackedAreas { ForEach(edges(labels)) { seam($0) } }
-                ForEach(labels.filter(\.last)) { end($0, alone: labels.count == 1) }
-                ForEach(placed.filter { $0.reference.span == nil }) { reference($0) }
+                ForEach(labels.filter(\.last)) { end($0, alone: labels.count == 1).opacity(shade.clear($0.series, words: $0.x)) }
+                ForEach(placed.filter { $0.reference.span == nil }) { reference($0).opacity(shade.clear($0.reference)) }
                 if let x = pointedLabel, pointedNowhere == nil {
                     crosshair(x, words: x, points: labels.filter { $0.x == x }) { $0.words == x }
                 }
             }
             .chartXSelection(value: pointedLabelBinding)
+            if let order = written?.order { drawn.chartXScale(domain: order) } else { drawn }
         }
     }
 
@@ -440,9 +470,9 @@ struct FaceChartView: View {
 
     @ChartContentBuilder private func crosshair<X: Plottable>(_ x: X, words: String, points: [Plot<X>],
                                                               at: (PartFace.Chart.X) -> Bool) -> some ChartContent {
-        let values = chart.series.map { series in
+        let values = chart.series.enumerated().map { place, series in
             (chart.series.count > 1 ? series.name + " " : "") + (series.points.first { at($0.x) && $0.y.isFinite }.map { point in
-                PartFace.amount(point.y)
+                amount(point, of: place)
                     + (point.low.flatMap { low in point.high.map { " (" + PartFace.amount(low) + "\u{2013}" + PartFace.amount($0) + ")" } } ?? "")
             } ?? "no reading here")
         }
@@ -465,23 +495,37 @@ struct FaceChartView: View {
         }
     }
 
+    private func amount(_ point: PartFace.Chart.Point, of series: Int) -> String {
+        written?.cells[series][point.x] ?? PartFace.amount(point.y)
+    }
+
     private func plots<X: Plottable>(_ pick: (PartFace.Chart.X) -> X?) -> [Plot<X>] {
         var plots: [Plot<X>] = []
-        for series in chart.series {
+        for (place, series) in chart.series.enumerated() {
             let index = names.firstIndex(of: series.name) ?? 0
             let start = plots.count
-            for point in series.points where point.y.isFinite {
+            var run = 0
+            for point in series.points {
+                guard point.y.isFinite else {
+                    if written != nil { run += 1 }
+                    continue
+                }
                 guard let x = pick(point.x) else { continue }
                 let banded = point.low.flatMap { low in point.high.map { low.isFinite && $0.isFinite && low <= $0 } } == true
                 plots.append(Plot(id: plots.count, series: series.name, index: index, x: x, y: point.y,
-                                  low: banded ? point.low : nil, high: banded ? point.high : nil, last: false))
+                                  low: banded ? point.low : nil, high: banded ? point.high : nil,
+                                  words: amount(point, of: place), run: run))
             }
             guard plots.count > start else { continue }
             let tail = numeric
                 ? (start..<plots.count).max { (plots[$0].x as? Double ?? 0) < (plots[$1].x as? Double ?? 0) } ?? plots.count - 1
                 : plots.count - 1
-            let end = plots[tail]
-            plots[tail] = Plot(id: end.id, series: end.series, index: end.index, x: end.x, y: end.y, low: end.low, high: end.high, last: true)
+            plots[tail].last = true
+            guard run > 0 else { continue }
+            for place in start..<plots.count {
+                plots[place].alone = (place == start || plots[place - 1].run != plots[place].run)
+                    && (place == plots.count - 1 || plots[place + 1].run != plots[place].run)
+            }
         }
         return plots
     }
@@ -554,8 +598,10 @@ struct FaceChartView: View {
             PointMark(x: x, y: y).symbolSize(36).foregroundStyle(by: series).symbol(by: series)
                 .accessibilityLabel(plot.series).accessibilityValue(said(plot))
         } else {
-            LineMark(x: x, y: y).interpolationMethod(.monotone).lineStyle(line).foregroundStyle(by: series)
+            LineMark(x: x, y: y, series: .value("Run", "\(plot.index).\(plot.run)")).interpolationMethod(.monotone).lineStyle(line)
+                .foregroundStyle(by: series)
                 .accessibilityLabel(plot.series).accessibilityValue(said(plot))
+            if plot.alone { PointMark(x: x, y: y).symbolSize(24).foregroundStyle(by: series).accessibilityHidden(true) }
         }
     }
 
@@ -568,7 +614,7 @@ struct FaceChartView: View {
             if single {
                 marked.annotation(position: .top, alignment: .trailing, spacing: NativeAgentSpacing.xs,
                                   overflowResolution: .init(x: .fit(to: .plot), y: .fit(to: .plot))) {
-                    Text(PartFace.amount(plot.y)).font(small.weight(.medium).monospacedDigit())
+                    Text(plot.words).font(small.weight(.medium).monospacedDigit())
                         .foregroundStyle(.primary).lineLimit(1)
                         .padding(.horizontal, NativeAgentSpacing.xs).padding(.vertical, 1)
                         .background(ink.plate, in: RoundedRectangle(cornerRadius: FaceInk.chip, style: .continuous))
@@ -617,7 +663,8 @@ struct FaceChartView: View {
     }
 
     private func said<X: Plottable>(_ plot: Plot<X>) -> String {
-        let shown: String = (plot.x as? Double).map(PartFace.amount) ?? (plot.x as? String) ?? ""
+        let shown: String = (plot.x as? Double).map(place) ?? (plot.x as? String) ?? ""
+        if written != nil { return shown + ", " + plot.words }
         let band = plot.low.flatMap { low in plot.high.map { ", from " + PartFace.amount(low) + " to " + PartFace.amount($0) } } ?? ""
         return xName + " " + shown + ", " + yName + " " + PartFace.amount(plot.y) + band
     }
@@ -652,7 +699,7 @@ struct FaceChartView: View {
 
     private static func known(_ mark: String) -> Bool { PartFace.Chart.marks.contains(mark) }
 
-    private static func distinct(_ words: [String]) -> [String] {
+    static func distinct(_ words: [String]) -> [String] {
         var seen = Set<String>()
         return words.filter { seen.insert($0).inserted }
     }

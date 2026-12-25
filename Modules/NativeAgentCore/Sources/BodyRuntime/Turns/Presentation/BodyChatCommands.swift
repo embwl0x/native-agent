@@ -12,6 +12,10 @@ import SenseCore
 extension NativeAgentEngine {
     public var selectedConversationID: String { faceActs.chat.activeChatSessionId }
 
+    public var unsentSpeech: UnsentSpeech { faceActs.chat.unsentSpeech }
+
+    public var readAloud: ReadAloud { faceActs.chat.readAloud }
+
     public func restoreChatSelection(_ choose: @MainActor () async throws -> String) async throws -> String {
         try await faceActs.chat.restoreSelection(choose)
     }
@@ -25,9 +29,13 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
     public var macChatClient: TurnRunner { engine.chatClient(profile: .mac) }
     public var knownChatSessionIDs: Set<String> { Set(engine.transcripts.sessions.map(\.id)) }
     private let selection = LatestRead()
+    let unsentSpeech: UnsentSpeech
+    let readAloud: ReadAloud
 
     public init(engine: NativeAgentEngine) {
         self.engine = engine
+        unsentSpeech = UnsentSpeech(engine: engine)
+        readAloud = ReadAloud(engine: engine)
         Task { await engine.countsStatus.observeToasts(SystemToastCenter.shared) }
     }
 
@@ -49,51 +57,50 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         activeChatSessionId = id
         UserDefaults.standard.set(id, forKey: "activeChatSessionId")
         if userInitiated { MacChatSelectionIntent.noteUserChoice() }
-        MacChatUnreadSessions.shared.markRead(id)
     }
 
     public func handle(_ act: FaceAct, renderer: UUID? = nil, expectedStopRun: String? = nil) async throws -> FaceActReply {
         switch act {
-        case .createConversation:
-            let session = try await engine.transcripts.sessionTransactions.create(store: engine.transcripts)
-            engine.transcripts.setMessages([], for: session.id)
-            selection.write {
-                activeChatSessionId = session.id
-                UserDefaults.standard.set(session.id, forKey: "activeChatSessionId")
+        case .createConversation(let asked):
+            guard UUID(uuidString: asked) != nil else {
+                throw FaceActRouter.failure("invalid_session", "That conversation id is invalid.")
             }
-            engine.deviceSync?.engine.requestChatTranscriptSnapshotPublication()
+            let session = try await selection.read({
+                if let made = try await engine.transcripts.readSessionIdentity(asked) {
+                    guard made.archived != true else {
+                        throw FaceActRouter.failure("session_unavailable", "That conversation is archived.")
+                    }
+                    return made
+                }
+                let made = try await engine.transcripts.sessionTransactions.create(store: engine.transcripts, id: asked)
+                engine.transcripts.setMessages([], for: made.id)
+                return made
+            }, publish: { select($0.id, userInitiated: false) })
             return .accepted(session: session.id, turn: nil, operation: nil)
         case .selectConversation(let session, let userInitiated):
-            let result: Result<String, Error> = await selection.read({
-                do {
-                    var found = try await engine.transcripts.readSessionIdentity(session)
-                    if found == nil, session.count >= 8 {
-                        let matches = try await engine.transcripts.readSessionIndex().filter { $0.id.lowercased().hasPrefix(session.lowercased()) }
-                        if matches.count == 1 { found = matches.first }
-                    }
-                    guard let row = found, row.archived != true else {
-                        throw FaceActRouter.failure("session_unavailable", "That conversation is not in the current index.")
-                    }
-                    return .success(row.id)
-                } catch { return .failure(error) }
-            }, publish: { read in
-                if case .success(let id) = read { select(id, userInitiated: userInitiated) }
-            })
-            return .accepted(session: try result.get(), turn: nil, operation: nil)
+            let selected = try await selection.read({
+                var found = try await engine.transcripts.readSessionIdentity(session)
+                if found == nil, session.count >= 8 {
+                    let matches = try await engine.transcripts.readSessionIndex().filter { $0.id.lowercased().hasPrefix(session.lowercased()) }
+                    if matches.count == 1 { found = matches.first }
+                }
+                guard let row = found, row.archived != true else {
+                    throw FaceActRouter.failure("session_unavailable", "That conversation is not in the current index.")
+                }
+                return row.id
+            }, publish: { select($0, userInitiated: userInitiated) })
+            return .accepted(session: selected, turn: nil, operation: nil)
         case .renameConversation(let session, let title):
             let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { throw FaceActRouter.failure("empty_title", "Enter a conversation title.") }
             let rows = try await engine.transcripts.readSessionIndex()
-            guard let current = rows.first(where: { $0.id == session }) else {
+            guard rows.contains(where: { $0.id == session }) else {
                 throw FaceActRouter.failure("session_unavailable", "That conversation is not in the current index.")
             }
-            if current.title == clean { return try FaceActRouter.committed(current, identities: [session]) }
             let saved = try await engine.transcripts.update(id: session, title: clean)
             return await publishSessionMutation(saved)
         case .archiveConversation(let session):
-            let changed = try await engine.archiveMacChatTranscript(port: self, sessionId: session) { id in
-                _ = self.engine.transcripts.removeMessages(for: id)
-            }
+            let changed = try await engine.archiveMacChatTranscript(port: self, sessionId: session)
             if changed, activeChatSessionId == session {
                 selection.write {
                     activeChatSessionId = ""
@@ -102,26 +109,26 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
             }
             return .result(.bool(changed))
         case .clearConversation(let session):
-            var cleared = false
-            defer { if cleared { engine.deviceSync?.engine.requestChatTranscriptSnapshotPublication() } }
+            var cleared = false, unpublished: WireFailure?
             do { try await engine.clearMacChatTranscript(sessionId: session) { cleared = true } }
             catch {
-                throw WireFailure(code: "clear_conversation", message: "The conversation clear did not fully settle.",
+                let failure = WireFailure(code: "clear_conversation", message: "The conversation clear did not fully settle.",
                     cause: error.localizedDescription, effects: cleared ? .known : .unknown)
+                guard cleared else { throw failure }
+                unpublished = failure
             }
-            return .committed(.init(identities: [session], value: .null, revision: nil, effects: .known, publicationFailure: nil))
+            return .committed(.init(identities: [session], value: .null, revision: nil, effects: .known, publicationFailure: unpublished))
         case .pinConversation(let session):
-            let result = try await engine.transcripts.pinSession(session)
-            return .result(.object(["changed": .bool(result.changed), "shared": .bool(result.shared)]))
+            return .result(.object(["changed": .bool(try await engine.transcripts.pinSession(session))]))
         case .unpinConversation(let session):
             switch try await engine.transcripts.closePinnedTab(session) {
-            case .closed(let encoded):
-                let shared = await engine.transcripts.publishPins(encoded, includeTranscripts: false)
-                return .result(.object(["changed": .bool(true), "shared": .bool(shared)]))
+            case .closed: return .result(.object(["changed": .bool(true)]))
             case .refusedAlreadyUnpinned: return .result(.object(["changed": .bool(false)]))
             case .refusedInvalidSessionID: throw FaceActRouter.failure("invalid_session", "That conversation id is invalid.")
             }
         case .send(let request): return try await send(request, renderer: renderer)
+        case .followMessage(let session, let message, let after):
+            return try await MessageDelivery.follow(message, in: session, after: after, root: engine.dataRoot, recovery: engine.abandonedTurns)
         case .stop(let session, let expected):
             let sessions = try await engine.transcripts.readSessionIndex()
             let flights = await Task.detached { [engine] in engine.turns.inFlightTurns() }.value
@@ -167,6 +174,7 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
             if target.metadata?.providerRefusal == true {
                 throw FaceActRouter.failure("outcome_unknown", "Inspect this rejected turn before sending another request.")
             }
+            await engine.openings.end(in: session)
             var failure: Error?
             let result = await engine.regenerateMacChatResponse(port: self, target: target, sessionId: session, parent: nil,
                 syntheticPrefix: MacChatTurnRuntime.syntheticErrorIDPrefix, client: engine.chatClient(profile: .mac),
@@ -178,26 +186,18 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
                 return .result(.object(["session": .string(identity.sessionId), "turn": .string(identity.turnId),
                     "phase": phase.map { .string($0.rawValue) } ?? .null]))
             }
-        case .revise(let session, let message, let from, let text):
+        case .revise(let session, let message, let from, let text, let inHand):
             let target = try await messageRow(message, session: session)
-            let hers = from.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard target.role == "assistant", !target.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !hers.isEmpty else {
+            let original = from.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard target.role == "assistant", !target.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !original.isEmpty else {
                 throw FaceActRouter.failure("revision_unavailable", "Only the agent's messages with words can be revised.")
             }
-            guard text.trimmingCharacters(in: .whitespacesAndNewlines) != hers else {
+            guard text.trimmingCharacters(in: .whitespacesAndNewlines) != original else {
                 throw FaceActRouter.failure("revision_unchanged", "The words are unchanged. Edit them, then send the revision.")
             }
-            let revision = UserEye.Revision(message: message, hers: hers, theirs: text)
-            try UserEye.hold(revision, dataRoot: engine.dataRoot, sessionID: session)
-            do {
-                let reply = try await send(SendRequest(session: session, text: text, attachments: [],
-                    expectedSelection: nil, options: .init(hideUserBubble: false)), renderer: renderer)
-                if case .refused = reply { UserEye.release(revision, dataRoot: engine.dataRoot, sessionID: session) }
-                return reply
-            } catch {
-                UserEye.release(revision, dataRoot: engine.dataRoot, sessionID: session)
-                throw error
-            }
+            let request = SendRequest(session: session, text: text, attachments: [],
+                expectedSelection: nil, options: .init(hideUserBubble: false), inHand: inHand)
+            return try await send(request, renderer: renderer, draftRevision: DraftRevision(answer: target.id, original: original))
         case .appendSlashHelp(let session):
             engine.transcripts.appendMessage(ChatMessage(sessionId: session, role: "assistant", content: ChatSlashCommandRegistry.helpText()), to: session)
             return .acknowledged
@@ -205,83 +205,96 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         }
     }
 
-    private func send(_ request: SendRequest, renderer: UUID?, stillCurrent: (@MainActor () async throws -> String?)? = nil) async throws -> FaceActReply {
+    private func send(_ request: SendRequest, renderer: UUID?, draftRevision: DraftRevision? = nil,
+                      stillCurrent: (@MainActor () async throws -> String?)? = nil) async throws -> FaceActReply {
+        let sent = ContinuousClock.now
         ModuleLog.app("[face-act] send received")
         let rows = try await engine.transcripts.readSessionIndex()
         let target = request.session ?? activeChatSessionId
         guard rows.contains(where: { $0.id == target && $0.archived != true }) else {
-            throw FaceActRouter.failure("session_unavailable", "Choose an available conversation before sending. The draft is preserved.")
-        }
-        if let expected = request.expectedSelection, expected != activeChatSessionId {
-            throw FaceActRouter.failure("selection_changed", "The selected conversation changed before send. The draft is preserved.")
+            throw FaceActRouter.failure("session_unavailable", "This conversation is not available.")
         }
         guard target != Happening.stream else {
-            throw FaceActRouter.failure("thoughts_are_mine", "This is my Thoughts stream, which only I write in. Choose your conversation to send this. The draft is preserved.")
+            throw FaceActRouter.failure("thoughts_are_mine", "This is my Thoughts stream, which only I write in. Choose your conversation to send this.")
         }
         guard !request.options.hasUnsupportedOptions else {
             throw FaceActRouter.failure("send_options_unavailable", "Save the chat choice before sending; a continuation must enter through its owner.")
         }
-        let attachments = try await Self.readAttachments(request.attachments)
-        let started = await startChatTurn(request.text, attachments: ChatAttachmentTypeResolver.submittingSpeech(attachments, text: request.text),
+        let expectedSelection = request.expectedSelection
+        if let id = request.messageID, !request.options.hideUserBubble,
+           expectedSelection != nil || !request.attachments.isEmpty,
+           let standing = try await MessageDelivery.replay(id, words: request.text, in: target, root: engine.dataRoot) {
+            return .accepted(session: target, turn: standing.turnID, operation: nil)
+        }
+        if let expected = expectedSelection, expected != activeChatSessionId {
+            throw FaceActRouter.failure("selection_changed", "The selected conversation changed before this was sent.")
+        }
+        await engine.openings.end(in: target)
+        let attachments = try await Self.readAttachments(request.attachments, session: target, root: engine.dataRoot)
+        var exchange = attachments.lazy.compactMap { VoiceInputCapture.exchanges[$0.id] }.first
+        exchange?.sent = sent
+        let heardTo = request.options.hideUserBubble ? nil : readAloud.heardTo(in: target)
+        let started = await startChatTurn(request.text, attachments: attachments,
             sessionId: target, hideUserBubble: request.options.hideUserBubble, requireActiveSession: request.session == nil,
-            expectedSelection: request.expectedSelection, renderer: renderer, awaitAdmission: request.options.awaitsAdmission == true,
+            expectedSelection: expectedSelection, renderer: renderer, inHand: await engine.told(request.inHand, in: target),
+            heardTo: heardTo?.withoutSecrets, draftRevision: draftRevision,
+            answerIsHeard: attachments.contains { $0.utterance != nil } && readAloud.isOn(in: target),
+            spokenExchange: exchange, cardShown: request.cardShown,
             stillCurrent: stillCurrent, userMessageID: request.messageID)
         switch started.acceptance {
         case .rejected(let message): return .refused(FaceActRouter.failure("send_refused", message))
         case .accepted(let session):
+            for attachment in attachments { VoiceInputCapture.exchanges[attachment.id] = nil }
+            if let heardTo { readAloud.told(heardTo, in: target) }
+            if let task = started.task {
+                Task { [readAloud] in
+                    await task.value
+                    readAloud.wordsJoined(in: target)
+                }
+            }
             ModuleLog.app("[face-act] send accepted session=\(session)")
-            return try await anchor(session: session, turn: started.turnId)
+            if started.task != nil { publishAnchor(session, at: Date()) }
+            return .accepted(session: session, turn: started.turnId, operation: nil)
         }
     }
 
-    @concurrent public nonisolated static func readAttachments(_ values: [FaceAttachment]) async throws -> [MultimodalAttachment] {
-        try values.map { value in
-            let bytes: Data
-            if let carried = value.bytes { bytes = carried }
-            else if let resource = value.resource {
-                let url: URL
-                do { url = try resource.resolveURL() }
-                catch ResourceGrant.ResolutionError.stale {
-                    throw FaceActRouter.failure("attachment_grant_stale", "Choose the attachment again; its file grant is stale.")
+    @concurrent public nonisolated static func readAttachments(_ values: [FaceAttachment], session: String, root: URL) async throws -> [MultimodalAttachment] {
+        var attachments: [MultimodalAttachment] = []
+        for value in values {
+            if value.local != nil || value.resource != nil {
+                attachments.append(try await MacChatFiles.shared.send(value, session: session, root: root))
+            } else {
+                guard let bytes = value.bytes, value.byteCount == bytes.count else {
+                    throw FaceActRouter.failure("attachment_unavailable", "I couldn’t read that attachment. Attach it again.")
                 }
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                bytes = try Data(contentsOf: url)
-            } else { throw FaceActRouter.failure("attachment_unavailable", "The attachment contains neither bytes nor a file grant.") }
-            guard value.byteCount == bytes.count else { throw FaceActRouter.failure("attachment_changed", "The attachment changed before send.") }
-            var made = MultimodalAttachment(id: value.id, type: value.transcriptType, base64: bytes.base64EncodedString(), mime: value.mimeType,
-                name: value.name, byteSize: bytes.count)
-            made.utterance = value.utterance
-            return made
+                attachments.append(MultimodalAttachment(id: value.id, type: value.transcriptType, base64: bytes.base64EncodedString(),
+                    mime: value.mimeType, name: value.name, byteSize: bytes.count, utterance: value.utterance))
+            }
         }
+        return attachments
     }
 
     private func messageRow(_ id: String, session: String) async throws -> ChatMessage {
-        let messages = try await engine.transcripts.loadMessages(sessionId: session, cached: false)
-        guard let row = messages.first(where: { $0.id == id }) else {
+        guard let row = try await engine.transcripts.savedMessage(id, in: session) else {
             throw FaceActRouter.failure("message_unavailable", "That message is absent from the checked transcript.")
         }
         return row
     }
 
-    private func anchor(session: String, turn: String? = nil) async throws -> FaceActReply {
-        var issue: WireFailure?
-        do {
-            let root = engine.dataRoot
-            try await Task.detached {
-                let checked = try SessionConversation.checkedKind(session, dataRoot: root) ?? .unclassified
-                _ = try await ConversationAnchor.publish(sessionId: session, source: "app", conversationKind: checked, dataRoot: root)
-            }.value
-        } catch {
-            issue = WireFailure(code: "anchor_publication", message: "The conversation was accepted, but its shared anchor could not be published.",
-                cause: error.localizedDescription, effects: .known)
+    private func publishAnchor(_ session: String, at instant: Date) {
+        let root = engine.dataRoot
+        Task {
+            do {
+                _ = try await settle {
+                    let kind = try SessionConversation.checkedKind(session, dataRoot: root) ?? .unclassified
+                    return try await ConversationAnchor.publish(sessionId: session, source: "app", conversationKind: kind,
+                                                                dataRoot: root, now: instant)
+                }
+            } catch {
+                ModuleLog.app("[chat] anchor publication failed: %@", error.localizedDescription)
+                presentMacChatTurn(.status("I accepted your message, but I couldn’t update the conversation shared with other devices."))
+            }
         }
-        if let issue {
-            return .committed(.init(identities: [session], value: .object(["session": .string(session),
-                "turn": turn.map(PartFace.Value.string) ?? .null]), revision: nil, effects: .known, publicationFailure: issue))
-        }
-        engine.deviceSync?.engine.requestChatTranscriptSnapshotPublication()
-        return .accepted(session: session, turn: turn, operation: nil)
     }
 
     private func publishSessionMutation(_ session: NativeAgentShared.ChatSession) async -> FaceActReply {
@@ -289,14 +302,10 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         do { _ = try await engine.transcripts.readSessionIndex(); issue = nil }
         catch { issue = WireFailure(code: "session_publication", message: "The title was saved, but the conversation index could not be read.",
             cause: error.localizedDescription, effects: .known) }
-        engine.deviceSync?.engine.requestChatTranscriptSnapshotPublication()
-        return .committed(.init(identities: [session.id], value: .string(session.title), revision: nil, effects: .known, publicationFailure: issue))
+        let shown = engine.transcripts.sessions.first { $0.id == session.id } ?? session
+        return .committed(.init(identities: [session.id], value: .string(ChatShellConversationRow.faceTitle(shown.displayTitle)), revision: nil, effects: .known, publicationFailure: issue))
     }
 
-    public func chatHasConversationRows(sessionId: String) throws -> Bool {
-        FirstRunWelcomeTransaction.hasConversationRows(try engine.transcripts.completeDisplayedMessages(for: sessionId),
-            syntheticErrorIDPrefix: MacChatTurnRuntime.syntheticErrorIDPrefix)
-    }
     public func captureMacWorkContinuation(_ text: String, taskReference: String) async -> MacWorkContinuation? {
         guard UserMessageIntentSignals.isTakeOver(text) else { return nil }
         guard let capture = MacWorkContinuation.capture else { return .unsupported("continuation_capture_unavailable", taskReference: taskReference) }
@@ -309,7 +318,7 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         }
     }
     public func recordMacControlHandoff(text: String, reply: String, sessionId: String, turn: Turn) async throws {
-        try await engine.chatClient(profile: .mac).recordControlHandoff(message: text, reply: reply, sessionId: sessionId, surface: "chat", turn: turn)
+        try await engine.chatClient(profile: .mac).recordControlHandoff(message: text, reply: reply, sessionId: sessionId, surface: "chat", runId: turn.run, turn: turn)
         _ = try await engine.transcripts.refreshMessages(sessionId: sessionId, cached: false)
     }
     public func cancelICloudChatTurnForControlHandoff(sessionId: String) { _ = engine.deviceSync?.engine.cancelActiveChatTask(for: sessionId) }
@@ -320,6 +329,6 @@ public final class BodyChatCommands: MacChatTurnPresentationPort {
         hideUserBubble: Bool, activityIdentity: MacChatTurnIdentity, turn: Turn) async {
         await engine.runMacChatTurnBody(text, attachments: attachments, sessionId: sessionId, generation: generation,
             hideUserBubble: hideUserBubble, activityIdentity: activityIdentity, turn: turn, port: self, client: macChatClient,
-            missingProviderGuidance: nil, errorAdvice: UserFacingError.advice, finishReplyPresentation: {})
+            errorAdvice: UserFacingError.advice)
     }
 }

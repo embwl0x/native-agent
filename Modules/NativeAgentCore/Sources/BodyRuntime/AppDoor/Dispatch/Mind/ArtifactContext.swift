@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
@@ -7,11 +8,11 @@ import MacNerves
 // Blueprint: | `ArtifactContext.swift` | Score and project historical artifact evidence |
 
 enum ArtifactContext {
-    struct Candidate {
-        var score: Int
+    struct Candidate: Sendable {
+        var score: Double
         var timestamp: String
         var tie: String
-        var value: JSONValue
+        var value: RecordedArtifact
     }
 
     static func object(_ value: JSONValue?) -> [String: JSONValue] {
@@ -25,7 +26,8 @@ enum ArtifactContext {
         String(ChatSecretRedactor.redactText(String(text.prefix(cap + 512))).prefix(cap))
     }
 
-    private static func relevance(query: String, topic: WorkContextQuery, name: String, context: String, locator: String?) -> (score: Int, basis: JSONValue)? {
+    private static func relevance(query: String, topic: WorkContextQuery, name: String, context: String, locator: String?) -> (score: Double, basis: RecordedArtifact.Match)? {
+        if query.isEmpty { return (0, .init(matchedTerms: [], missingTerms: [], filenameOrLabelTerms: [], topicCoverage: "none", basis: "kind")) }
         let filename = locator.map { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
         let title = name.contains("/") ? filename : "\(name) \(filename)"
         let explicitLocator = query.contains("/") ? (locator ?? "") : ""
@@ -33,15 +35,13 @@ enum ArtifactContext {
         let contextTerms = topic.matchedTerms(context)
         let locatorTerms = topic.matchedTerms(explicitLocator)
         let matched = topic.terms.filter { namedTerms.contains($0) || contextTerms.contains($0) || locatorTerms.contains($0) }
-        guard !matched.isEmpty else { return nil }
-        let complete = matched.count == topic.terms.count
-        return ((complete ? 1_000 : 0) + matched.count * 20 + namedTerms.count * 8, .object([
-            "matched_terms": .array(matched.map { .string(safeText($0, cap: 500)) }),
-            "missing_terms": .array(topic.terms.filter { !matched.contains($0) }.map { .string(safeText($0, cap: 500)) }),
-            "filename_or_label_terms": .array(namedTerms.map { .string(safeText($0, cap: 500)) }),
-            "topic_coverage": .string(complete ? "full" : "partial"),
-            "basis": .string(query.contains("/") ? "recorded_name_locator_and_context" : "recorded_name_and_nearby_context; directory names excluded"),
-        ]))
+        let covered = topic.weight(of: matched), complete = covered >= WorkContextQuery.named
+        guard topic.isTouched(by: matched) else { return nil }
+        return ((complete ? 10 : 0) + covered + topic.weight(of: namedTerms) * 0.4, .init(
+            matchedTerms: matched.map { safeText($0, cap: 500) },
+            missingTerms: topic.terms.filter { !matched.contains($0) }.map { safeText($0, cap: 500) },
+            filenameOrLabelTerms: namedTerms.map { safeText($0, cap: 500) }, topicCoverage: complete ? "full" : "partial",
+            basis: query.contains("/") ? "recorded_name_locator_and_context" : "recorded_name_and_exchange"))
     }
 
     private static func locator(_ raw: String, dataRoot: URL, turn: Turn) -> String? {
@@ -68,121 +68,132 @@ enum ArtifactContext {
         return url.path
     }
 
-    private static func metadata(_ message: HistoryChatMessage) -> [String: JSONValue] {
-        object(object(message.extras)["metadata"])
-    }
-
-    private static func evidence(_ message: HistoryChatMessage, sessionID: String, dataRoot: URL) -> JSONValue {
-        let row = object(message.extras)
-        let display = ToolDispatcher.chatHistoryDisplayEvidence(
-            message.role == "tool" ? "Retained call receipt; open source for details." : safeText(message.content),
-            role: message.role, row: row)
-        var value: [String: JSONValue] = [
-            "session_id": .string(sessionID), "role": .string(message.role),
-            "timestamp": .string(message.timestamp), "excerpt": .string(safeText(display)),
-        ]
-        value.merge(ToolDispatcher.historyEvidence(ToolDispatcher.persistedHistoryPeer(role: message.role, row: row),
-                                                        words: display, dataRoot: dataRoot)) { _, new in new }
-        if let id = row["id"]?.stringValue, !id.isEmpty {
-            value["message_id"] = .string(id)
-            value["read"] = .object(["tool": .string("read_chat_message"), "arguments": .object([
-                "message_id": .string(id), "session_id": .string(sessionID),
-            ])])
+    static func references(in metadata: [String: JSONValue], tool: String?, content: String,
+                           catalog: [String: AppActionBinding]) -> [[String: JSONValue]] {
+        var refs: [[String: JSONValue]] = []
+        let fields: Set<String> = ["id", "name", "filename", "path", "file_path", "url", "mime", "type", "version",
+                                   "sha256", "digest", "byteSize", "byte_size"]
+        func collect(_ ref: [String: JSONValue], direct: Bool = false) {
+            if ref["path"] != nil || ref["file_path"] != nil || direct && (ref["id"] != nil || ref["url"] != nil) {
+                refs.append(ref.filter { fields.contains($0.key) && ($0.value.stringValue != nil || $0.value.strictInt != nil) })
+            }
+            for key in ["images", "artifacts", "files", "outputs", "attachments"] {
+                for child in ref[key]?.arrayValue ?? [] { collect(object(child), direct: true) }
+            }
         }
-        return .object(value)
+        for key in ["attachments", "shown", "generatedImages", "outputFiles"] {
+            for ref in metadata[key]?.arrayValue ?? [] { collect(object(ref), direct: true) }
+        }
+        if let tool, tool != "artifact.find" && tool != "artifact_find" {
+            let summary = metadata["resultSummary"] ?? .string(content)
+            let saved: [JSONValue?] = [summary, metadata["resultBody"], metadata["receiptEvidence"]]
+            for value in saved.compactMap({ $0 }) {
+                guard let raw = value.stringValue ?? (try? value.serialize(pretty: false)), raw.utf8.count <= 128 * 1024 else { continue }
+                let safe = ChatToolJSONRedaction.redactedResultJSON(tool: tool, json: raw, turn: nil, catalog: catalog)
+                let receipt = object(.string(ChatSecretRedactor.redactText(safe)))
+                collect(object(ToolResult.stepAnswer(.object(receipt))))
+            }
+        }
+        return refs
     }
 
-    static func chatCandidates(_ messages: [HistoryChatMessage], sessionID: String, query: String, topic: WorkContextQuery,
-                               sampled: Bool, dataRoot: URL, turn: Turn, seenMessages: inout Set<String>) -> [Candidate] {
+    struct File {
+        let name: String
+        let path: String?
+        let id: String?
+        let ref: [String: JSONValue]
+
+        var opener: DoorRead? { path.flatMap { RecordedArtifact.opener($0) } }
+    }
+
+    static func files(_ row: ChatHistorySearchRow, dataRoot: URL, turn: Turn) -> [File] {
+        var seen: Set<String> = []
+        return row.refs.compactMap { ref in
+            let raw = ref["path"]?.nonblankString ?? ref["file_path"]?.nonblankString ?? ref["url"]?.nonblankString
+            let path = raw.flatMap { locator($0, dataRoot: dataRoot, turn: turn) }
+            if raw != nil && path == nil { return nil }
+            let id = ref["id"]?.nonblankString
+            guard let key = path ?? id, seen.insert(key).inserted else { return nil }
+            let name = ref["name"]?.stringValue ?? ref["filename"]?.stringValue
+                ?? path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Recorded attachment"
+            return File(name: safeText(name, cap: 250), path: path, id: id.map { safeText($0, cap: 250) }, ref: ref)
+        }
+    }
+
+    private static func evidence(_ row: ChatHistorySearchRow, sessionID: String, dataRoot: URL) -> NearbyMessage {
+        let display = safeText(row.act ?? row.displayPrefix + row.searchable, cap: 240)
+        var value = NearbyMessage(messageID: row.messageId, sessionID: sessionID, role: row.role ?? "unknown", timestamp: row.timestamp,
+                                  preview: display, readLocator: row.messageId.map { DoorRead.message($0, session: sessionID) })
+        value.hear(ToolDispatcher.heardFrom(row.peer, whose: row.whose, words: display, dataRoot: dataRoot))
+        return value
+    }
+
+    static func chatCandidates(_ picture: HistoryPicture, file: URL, sessionID: String, query: String, topic: WorkContextQuery,
+                               dataRoot: URL, turn: Turn, current: Bool, seenMessages: inout Set<String>, malformed: inout Int) throws -> [Candidate] {
+        guard let manifest = picture.read[file] else { return [] }
+        let links = HistoryExchange(manifest)
+        let sources = try picture.artifactLines(in: manifest)
         var candidates: [Candidate] = []
-        for (index, message) in messages.enumerated() {
-            let meta = metadata(message)
-            var refs: [[String: JSONValue]] = []
-            if case .array(let attachments)? = meta["attachments"] {
-                refs += attachments.prefix(20).map { object($0) }
+        for group in links.groups {
+            try Task.checkCancellation()
+            let spoken = group.lines.compactMap { number -> SaidLines.Line? in
+                guard let place = picture.said.place(of: number) else { return nil }
+                let line = picture.said.lines[place]
+                if !line.isMessage {
+                    if !line.isBlank { malformed += 1 }
+                    return nil
+                }
+                return ["user", "assistant"].contains(line.role) ? line : nil
             }
-            if message.role == "tool" {
-                let row = object(message.extras)
-                let tool = ToolNameAliases.shown(meta["toolName"]?.stringValue ?? "unknown",
-                                                 inputJSON: meta["inputJSON"]?.stringValue).name
-                let raw = meta["resultSummary"]?.stringValue ?? message.content
-                if raw.utf8.count <= 128 * 1024 {
-                    let safe = ChatToolJSONRedaction.redactedResultJSON(tool: tool, json: raw, turn: turn)
-                    refs += receiptReferences(object(.string(ChatSecretRedactor.redactText(safe))))
+            for number in group.lines {
+                guard let peer = sources[number] else { continue }
+                let allowed = query.isEmpty ? [] : spoken.filter { $0.peer == nil || $0.peer == peer }.map(\.number)
+                let rows = try picture.rows(allowed + [number], receipts: false)
+                guard let row = rows[number], !row.isDamaged, let identity = row.messageId,
+                      seenMessages.insert(sessionID + "\u{1F}" + identity).inserted else { continue }
+                if current, let tool = row.tool, ActThings.finders.contains(tool) || tool == "artifact.find" { continue }
+                let words = allowed.compactMap { rows[$0] }
+                let context = words.map { ChatSecretRedactor.redactText($0.searchable) }.joined(separator: " ")
+                for item in files(row, dataRoot: dataRoot, turn: turn) {
+                    guard let match = relevance(query: query, topic: topic, name: item.name, context: context, locator: item.path) else { continue }
+                    let ref = item.ref
+                    func recorded(_ key: String) -> String? {
+                        switch ref[key] {
+                        case .string(let text)?: safeText(text, cap: 250)
+                        case .int(let number)?: String(number)
+                        default: nil
+                        }
+                    }
+                    let timestamp = row.timestamp ?? ""
+                    var value = RecordedArtifact(name: item.name, recordedLocator: item.path,
+                        source: row.isToolRow ? "retained_tool_artifact_reference" : "chat_attachment", recordedAt: timestamp,
+                        versionEvidence: ["version", "sha256", "digest"].contains { ref[$0] != nil }
+                            ? "recorded metadata only; current bytes not compared" : "no immutable version recorded",
+                        approval: "unresolved", matching: match.basis)
+                    value.sourceMessage = evidence(row, sessionID: sessionID, dataRoot: dataRoot)
+                    if current {
+                        value.sourceMessage?.author = row.author
+                        candidates.append(.init(score: match.score, timestamp: timestamp, tie: identity, value: value))
+                        continue
+                    }
+                    let paired = [words.first(where: { $0.role == "user" }), group.answer.flatMap { rows[$0] }]
+                    value.conversationContext = paired.compactMap { other in
+                        guard let other, other.messageId != identity else { return nil }
+                        return evidence(other, sessionID: sessionID, dataRoot: dataRoot)
+                    }
+                    value.incomplete = group.incomplete == true ? true : nil
+                    value.attachmentID = item.id
+                    (value.recordedMime, value.recordedType, value.recordedVersion) = (recorded("mime"), recorded("type"), recorded("version"))
+                    (value.recordedSha256, value.recordedDigest) = (recorded("sha256"), recorded("digest"))
+                    value.recordedByteSize = (ref["byteSize"] ?? ref["byte_size"])?.strictInt
+                    if let path = item.path { value.locate(path) }
+                    else { value.availabilityNote = "Only the attachment identity was recorded." }
+                    candidates.append(.init(score: match.score, timestamp: timestamp, tie: "\(sessionID):\(identity):\(item.path ?? item.id ?? item.name)",
+                        value: value))
                 }
             }
-            guard !refs.isEmpty else { continue }
-            guard let identity = message.historyIdentity() else {
-                nativeLog("Artifact evidence unavailable in session %@: saved message identity is missing", sessionID)
-                continue
-            }
-            let messageKey = sessionID + ":" + identity
-            guard !seenMessages.contains(messageKey) else { continue }
-            let before = candidates.count
-            let neighbors = sampled ? [message] : Array(messages[max(0, index - 2)...min(messages.count - 1, index + 2)])
-            let surrounding = neighbors.map { evidence($0, sessionID: sessionID, dataRoot: dataRoot) }
-            let context = neighbors.filter { $0.role != "tool" }.map { safeText($0.content) }.joined(separator: " ")
-            var seen: Set<String> = []
-            for ref in refs {
-                let rawPath = ref["path"]?.stringValue ?? ref["file_path"]?.stringValue ?? ref["url"]?.stringValue
-                let path = rawPath.flatMap { locator($0, dataRoot: dataRoot, turn: turn) }
-                if rawPath != nil && path == nil { continue }
-                let name = ref["name"]?.stringValue ?? ref["filename"]?.stringValue ?? path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Recorded attachment"
-                let id = ref["id"]?.stringValue
-                guard path != nil || id != nil, seen.insert(path ?? id ?? name).inserted else { continue }
-                guard let match = relevance(query: query, topic: topic, name: name, context: context, locator: path) else { continue }
-                var value: [String: JSONValue] = [
-                    "name": .string(safeText(name, cap: 250)),
-                    "matching": match.basis,
-                    "source": .string(message.role == "tool" ? "retained_tool_artifact_reference" : "chat_attachment"),
-                    "recorded_at": .string(message.timestamp),
-                    "source_message": evidence(message, sessionID: sessionID, dataRoot: dataRoot),
-                    "conversation_context": .array(surrounding),
-                    "context_is_adjacent": .bool(!sampled),
-                    "approval": .string("unresolved; no approval binding inferred"),
-                    "current_availability": .string("not_checked"),
-                ]
-                if let id { value["attachment_id"] = .string(safeText(id, cap: 250)) }
-                for key in ["mime", "type", "version", "sha256", "digest", "byteSize", "byte_size"] {
-                    switch ref[key] {
-                    case .string(let text)?: value["recorded_" + key] = .string(safeText(text, cap: 250))
-                    case .int(let n)?: value["recorded_" + key] = .int(n)
-                    default: break
-                    }
-                }
-                value["version_evidence"] = .string(["version", "sha256", "digest"].contains { ref[$0] != nil }
-                    ? "recorded metadata only; current bytes not compared" : "no immutable version recorded")
-                if let path {
-                    value["recorded_locator"] = .string(path)
-                    if path.hasPrefix("/") {
-                        value["open_current_file"] = .object(["tool": .string("read_file"), "arguments": .object(["path": .string(path)])])
-                    }
-                    if !path.hasPrefix("/"), !path.hasPrefix("http") {
-                        value["locator_note"] = .string("""
-                            Relative reference; original working directory is not established. Open its source context before resolving it.
-                            """)
-                    }
-                } else { value["availability_note"] = .string("""
-                    Attachment identity was recorded without a reusable file path. The source conversation is available; do not invent a path.
-                    """) }
-                candidates.append(.init(score: match.score, timestamp: message.timestamp, tie: "\(sessionID):\(index):\(path ?? id ?? name)",
-                    value: .object(value)))
-            }
-            if candidates.count > before { seenMessages.insert(messageKey) }
         }
         return candidates
-    }
-
-    private static func receiptReferences(_ value: [String: JSONValue], depth: Int = 0) -> [[String: JSONValue]] {
-        guard depth <= 3 else { return [] }
-        var refs: [[String: JSONValue]] = []
-        if value["path"] != nil || value["file_path"] != nil { refs.append(value) }
-        for key in ["images", "artifacts", "files", "outputs", "attachments"] {
-            if case .array(let values)? = value[key] {
-                for child in values.prefix(20) { refs += receiptReferences(object(child), depth: depth + 1) }
-            }
-        }
-        return Array(refs.prefix(20))
     }
 
     static func deskCandidates(_ items: [DeskItem], query: String, topic: WorkContextQuery, dataRoot: URL, turn: Turn) -> [Candidate] {
@@ -195,26 +206,13 @@ enum ArtifactContext {
                 let label = recorded["label"]?.stringValue ?? recorded["title"]?.stringValue ?? path
                 guard let match = relevance(query: query, topic: topic, name: label,
                     context: "\(item.title) \(item.summary ?? "")", locator: path) else { continue }
-                var value: [String: JSONValue] = [
-                    "name": .string(safeText(label, cap: 250)), "recorded_locator": .string(path),
-                    "matching": match.basis,
-                    "source": .string("live_desk_reference"), "desk_handle": .string(item.handle),
-                    "desk_title": .string(safeText(item.title, cap: 250)), "reference_id": .string(ref.refId),
-                    "context": .string(safeText(item.summary ?? "")),
-                    "desk_updated_at": .string(item.updatedAt),
-                    "approval": .string("unresolved; sharing a Desk item with an approval does not bind that approval to this file"),
-                    "current_availability": .string("not_checked"),
-                    "version_evidence": .string("no immutable version recorded on this reference"),
-                    "read_context": .object(["tool": .string("desk_read"), "arguments": .object(["handle": .string(item.handle)])]),
-                ]
-                if path.hasPrefix("/") {
-                    value["open_current_file"] = .object(["tool": .string("read_file"), "arguments": .object(["path": .string(path)])])
-                } else if !path.hasPrefix("http") {
-                    value["locator_note"] = .string("""
-                        Relative reference; original working directory is not established. Open its source context before resolving it.
-                        """)
-                }
-                candidates.append(.init(score: match.score, timestamp: item.updatedAt, tie: item.handle + ref.refId, value: .object(value)))
+                var value = RecordedArtifact(name: safeText(label, cap: 250), recordedLocator: path, source: "live_desk_reference",
+                    recordedAt: item.updatedAt, versionEvidence: "no immutable version recorded on this reference",
+                    approval: "unresolved; sharing a Desk item with an approval does not bind that approval to this file", matching: match.basis)
+                (value.deskHandle, value.deskTitle, value.referenceID) = (item.handle, safeText(item.title, cap: 250), ref.refId)
+                (value.context, value.readContext) = (safeText(item.summary ?? ""), .desk(item.handle))
+                value.locate(path)
+                candidates.append(.init(score: match.score, timestamp: item.updatedAt, tie: item.handle + ref.refId, value: value))
             }
         }
         return candidates

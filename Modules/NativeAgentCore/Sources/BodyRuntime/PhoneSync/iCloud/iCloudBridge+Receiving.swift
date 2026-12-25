@@ -10,180 +10,44 @@ import MacNerves
 import ProviderRouting
 import OSLog
 import Network
-// Blueprint: | `iCloudBridge+Receiving.swift` | Authenticated phone receipt, retained drains and signed inbound delivery. |
+// Blueprint: | `iCloudBridge+Receiving.swift` | What a phone's letter does here, how a taken message is delivered to its turn, the beat that settles what is still owed, and what each read of the conversation says about the link |
 
 extension iCloudBridge {
     public func observeIncomingMessages(onMessage: @escaping (BridgeMessage, ICloudPhoneRoute) async -> Bool) {
         messageHandler = onMessage
-        if let ck = deviceTransport {
-            registerIncomingTransportObserver(ck)
-        }
+        Task { await answerWhatIsHeld() }
     }
-    private func acceptsIncomingObserver(generation: UInt64) -> Bool {
-        isSetUp && generation == incomingObserverGeneration && deviceTransport != nil
+    func receive(_ message: BridgeMessage) async -> Bool {
+        let handled = await handle(message)
+        if !handled { nativeLog("[iCloudBridge] holding phone letter %@ for the next read: %@", message.id, syncStatus) }
+        return handled
     }
-    func registerIncomingTransportObserver(_ transport: CloudKitDeviceTransport) {
-        incomingObserverGeneration &+= 1
-        let observerGeneration = incomingObserverGeneration
-        let previous = incomingObserverTask
-        previous?.cancel()
-        let taskID = UUID()
-        incomingObserverTaskID = taskID
-        transport.setControlAdmission { [weak self] message in
-            guard let self else { return false }
-            return await self.admitsPhoneControl(message, generation: observerGeneration)
-        }
-        incomingObserverTask = Task { [weak self] in
-            defer {
-                if self?.incomingObserverTaskID == taskID { self?.incomingObserverTask = nil }
-            }
-            await previous?.value
-            guard !Task.isCancelled, let self,
-                  self.acceptsIncomingObserver(generation: observerGeneration) else { return }
-            let subscriptionsReady = await transport.observeIncoming { [weak self] message in
-                guard let self,
-                      await self.acceptsIncomingObserver(generation: observerGeneration)
-                else { return false }
-                let handled = await self.handleIncomingFromTransport(message, observerGeneration: observerGeneration)
-                if !handled {
-                    let status = await self.syncStatus
-                    nativeLog("[iCloudBridge] holding iOS msg %@ for the next drain: %@", message.id, status)
-                }
-                guard handled, message.metadata?["kind"] == PhonePlaceEvent.messageKind
-                    || message.metadata?["kind"] == PhoneSenseEvent.messageKind
-                    || message.metadata?["kind"] == PhoneRequestResult.messageKind else { return handled }
-                let secret: Data
-                do { secret = try await self.sync.storage.perform { try PairingSecret.requireExistingSecret() } }
-                catch { return handled }
-                guard await self.acceptsIncomingObserver(generation: observerGeneration),
-                      message.sender == "ios", message.verifySignature(secret: secret) else { return handled }
-                do {
-                    _ = try await self.sendChatMessage(text: "Mac received it", sessionID: message.sessionID,
-                        correlationID: message.id, metadata: ["kind": "progress", "stage": "received"])
-                    await self.recordSendResult(operation: "received progress")
-                    return true
-                } catch {
-                    await self.recordSendResult(operation: "received progress", error: error)
-                    return false
-                }
-            }
-            guard !Task.isCancelled, self.acceptsIncomingObserver(generation: observerGeneration)
-            else { return }
-            if !subscriptionsReady { await self.recordCloudKitPushUnavailable() }
-            guard !Task.isCancelled, self.acceptsIncomingObserver(generation: observerGeneration) else { return }
-            if self.deviceDrainTask != nil {
-                self.deviceDrainQueued = true
-            } else {
-                _ = self.startDeviceDrain(transport, trigger: .coalesced)
-            }
-        }
-    }
-    private func admitsPhoneControl(_ message: BridgeMessage, generation: UInt64) async -> Bool {
-        guard acceptsIncomingObserver(generation: generation) else { return false }
-        if message.metadata?["kind"] == PhoneRequestResult.messageKind {
-            guard let requestID = message.correlationID, phoneRequests.isWaiting(for: requestID) else { return false }
-        }
-        let admitted = await incomingVerifier.admitsControl(message)
-        return admitted && acceptsIncomingObserver(generation: generation)
-    }
-    nonisolated static func isAuthenticatedControlAction(_ message: BridgeMessage, secret: Data) -> Bool {
-        guard case .deliver = ICloudIncomingMessageDisposition.classify(message, secret: secret, now: Date()),
-              message.metadata?["kind"] == "icloud_action",
-              let data = message.text.data(using: .utf8),
-              let action = try? JSONDecoder().decode(InboxAction.self, from: data),
-              ["cancelChat", "steerChat"].contains(action.action),
-              let ids = InboxActionFileBoundary.validatedIDs(for: action),
-              ids.messageID == message.metadata?["actionId"],
-              let signature = action.signature
-        else { return false }
-        return BridgeMessage.innerActionSignatureError(data: data, signature: signature, secret: { secret }) == nil
-    }
-    @MainActor
-    func handleIncomingFromTransport(_ msg: BridgeMessage, observerGeneration: UInt64? = nil) async -> Bool {
+    private func handle(_ msg: BridgeMessage) async -> Bool {
         guard msg.sender == "ios" else {
-            if let observerGeneration, !acceptsIncomingObserver(generation: observerGeneration) { return false }
             syncStatus = "Rejected iPhone message (CloudKit): sender_invalid"
             return true
         }
-        if seenMessageIDs.contains(msg.id) { return true }
-        let disposition: ICloudIncomingMessageDisposition
-        let secret: Data
-        do {
-            (disposition, secret) = try await incomingVerifier.classify(msg)
-        } catch {
+        let generation = setupGeneration
+        let rejection: String?
+        do { rejection = try await incomingVerifier.rejection(msg) }
+        catch {
             syncStatus = "iPhone pairing unavailable — repair the Mac pairing key"
-            nativeLog("[iCloudBridge] deferring iOS→Mac CK msg %@: %@", msg.id, error.localizedDescription)
+            nativeLog("[iCloudBridge] deferring phone letter %@: %@", msg.id, error.localizedDescription)
             return false
         }
-        if let observerGeneration, !acceptsIncomingObserver(generation: observerGeneration) { return false }
-        if disposition == .permanentlyRejected(reason: "signature_invalid") {
-            if !phonePairedElsewhere { await claimPhonePairing() }
-            if phonePairedElsewhere { return true }
-            notePhoneRejected(at: msg.timestamp)
-            if let observerGeneration, !acceptsIncomingObserver(generation: observerGeneration) { return false }
-            syncStatus = "Rejected iPhone message (CloudKit): signature_invalid"
-            await answerUnverifiablePhoneMessage(msg.id)
-            return true
-        }
-        if seenMessageIDs.contains(msg.id) { return true }
-        switch disposition {
-        case .permanentlyRejected(let reason):
+        guard isSetUp, generation == setupGeneration else { return false }
+        if let reason = rejection {
             if reason == "stale_timestamp" {
-                if msg.metadata?["kind"] != PhonePlaceEvent.messageKind,
-                   msg.metadata?["kind"] != PhoneSenseEvent.messageKind,
-                   msg.metadata?["kind"] != PhoneRequestResult.messageKind {
-                    break
-                }
                 guard await sendIncomingRejection(msg, reason: Date() > msg.timestamp ? "request_expired" : "clock_ahead",
                                                   routeKey: nil) else { return false }
             }
-            nativeLog("[iCloudBridge] dropping iOS→Mac CK msg %@: %@", msg.id, reason)
+            nativeLog("[iCloudBridge] dropping phone letter %@: %@", msg.id, reason)
             syncStatus = "Rejected iPhone message (CloudKit): \(reason)"
             return true
-        case .deliver:
-            break
         }
-        let current = await recordPhoneContact(eventID: msg.id, channel: .chat, peerCreatedAt: msg.timestamp) { [self] in
-            guard let observerGeneration else { return true }
-            return acceptsIncomingObserver(generation: observerGeneration)
-        }
-        guard current else { return false }
-        if msg.metadata?["kind"] == PhoneSenseEvent.messageKind {
-            guard let event = try? JSONDecoder().decode(PhoneSenseEvent.self, from: Data(msg.text.utf8)),
-                  event.id == msg.id, event.isValid else {
-                nativeLog("[iCloudBridge] invalid phone sense event %@", msg.id)
-                return true
-            }
-            do {
-                let lastInput = (MacPersonInput.idle()?.seconds).map { Date().addingTimeInterval(-$0) }
-                let root = sync.dataRoot
-                try await sync.storage.perform {
-                    let known = { (reading: PhoneSenseEvent) in reading.value.split(separator: "+").filter { $0 != "unknown" }.joined(separator: "+") }
-                    let previous = try PhoneSenseHistory.read(root).filter { $0.source == event.source && !$0.isSetup && !known($0).isEmpty }
-                        .max { $0.timestamp < $1.timestamp }
-                    try PhoneSenseHistory.record(event, dataRoot: root) { PersonPresence.firstMovement(in: $0, after: lastInput) }
-                    guard !event.isSetup, [.charging, .focus, .headphones, .network, .motion].contains(event.source), !known(event).isEmpty else { return }
-                    if let previous {
-                        guard event.timestamp > previous.timestamp, known(event) != known(previous) else { return }
-                    }
-                    if event.source == .motion, let transition = PersonPresence.read(dataRoot: root).transition,
-                       !transition.here, transition.since == event.timestamp { return }
-                    let fresh = (0...PhoneSenseHistory.freshFor).contains(Date().timeIntervalSince(event.timestamp))
-                    Attention.post(Happening(.world, subject: "phone:" + event.source.rawValue, door: "phone",
-                        words: (fresh ? "" : "Reading at \(event.timestamp.formatted(.iso8601)); current unknown. ")
-                            + PhoneSenseHistory.observationLine(event),
-                        once: "phone:" + event.source.rawValue + ":" + event.value + ":" + String(event.timestamp.timeIntervalSince1970)),
-                        dataRoot: root)
-                }
-                if let observerGeneration, !acceptsIncomingObserver(generation: observerGeneration) { return false }
-                recordSeenMessageID(msg.id)
-                persistCKSeenIDs()
-                return true
-            } catch {
-                syncStatus = "iPhone sense event could not be saved: \(error.localizedDescription)"
-                return false
-            }
-        }
+        guard await recordPhoneContact(eventID: msg.id, channel: .chat, peerCreatedAt: msg.timestamp, isCurrent: { [self] in
+            isSetUp && generation == setupGeneration
+        }) else { return false }
         if msg.metadata?["kind"] == PhonePlaceEvent.messageKind {
             guard let event = try? JSONDecoder().decode(PhonePlaceEvent.self, from: Data(msg.text.utf8)),
                   event.id == msg.id, event.isValid else {
@@ -208,55 +72,38 @@ extension iCloudBridge {
                             + String(event.timestamp.timeIntervalSince1970)),
                         dataRoot: root)
                 }
-                if let observerGeneration, !acceptsIncomingObserver(generation: observerGeneration) { return false }
-                recordSeenMessageID(msg.id)
-                persistCKSeenIDs()
                 return true
             } catch {
                 syncStatus = "iPhone place event could not be saved: \(error.localizedDescription)"
                 return false
             }
         }
+        if let words = KnownWord.words(in: msg) {
+            do { try await sync.phoneKnows(words) }
+            catch {
+                syncStatus = "What the phone opened could not be saved: \(error.localizedDescription)"
+                return false
+            }
+            return true
+        }
         if msg.metadata?["kind"] == PhoneRequestResult.messageKind {
-            do { try await phoneRequests.receive(msg) }
+            do { try await sync.zone.receiveAnswer(msg) }
             catch {
                 syncStatus = "The phone request result could not be read: \(error.localizedDescription)"
                 return false
             }
-            recordSeenMessageID(msg.id)
-            persistCKSeenIDs()
             return true
         }
         if msg.metadata?["kind"] == "icloud_action" {
             let handled = await sync.engine.processCloudKitActionMessage(msg)
             if handled {
-                recordSeenMessageID(msg.id)
-                persistCKSeenIDs()
                 lastSyncAt = Date()
                 syncStatus = "Processed iPhone action (CloudKit)"
             }
             return handled
         }
-        let delivery = await deliverIncomingChat(msg)
-        if delivery != .deferred {
-            if delivery == .delivered || delivery == .handled {
-                guard await Self.appendInboundSuccessReceipt(
-                    msg,
-                    transport: "cloudkit",
-                    secret: secret,
-                    dataRoot: PersistenceCore.defaultDataRoot()
-                ) else {
-                    syncStatus = "iPhone request was handled; its required receipt remains owed. The original message remains pending."
-                    return false
-                }
-            }
-            if delivery != .rejected { recordSeenMessageID(msg.id) }
-            if delivery != .rejected { persistCKSeenIDs() }
-            lastSyncAt = Date()
-            syncStatus = "Processed iPhone request (CloudKit)"
-            return true
-        }
-        return false
+        nativeLog("[iCloudBridge] dropping phone letter %@: no known kind", msg.id)
+        return true
     }
     private func sendIncomingRejection(_ message: BridgeMessage, reason: String, routeKey: String?) async -> Bool {
         let text: String
@@ -285,10 +132,10 @@ extension iCloudBridge {
                                      dataRoot: URL) async -> IncomingChatDelivery {
         nativeLog("[iCloudBridge] refusing iOS chat %@: malformed %@", message.id, malformed.field)
         guard let routeKey = malformed.routeKey else {
-            RepairOwed.owe(dataRoot, id: "phone-chat-route:" + message.id, kind: .run,
-                operation: ICloudPhoneRoute.repairOperation, owner: "iPhone chat",
-                words: malformed.words + " Message \(message.id) was not run and nothing was sent back.",
-                lever: "Update the iPhone app so each chat carries \(malformed.field), then send the message again.")
+            syncStatus = malformed.words + " Update the iPhone app, then send it again."
+            Attention.post(Happening(.world, subject: "phone:chat", door: "phone",
+                words: malformed.words + " It was not run and nothing was sent back. The user needs to update the iPhone app and send it again.",
+                once: "phone:chat:" + message.id), dataRoot: dataRoot)
             return .rejected
         }
         do {
@@ -302,7 +149,7 @@ extension iCloudBridge {
         }
     }
     enum IncomingChatDelivery { case delivered, handled, rejected, deferred }
-    func deliverIncomingChat(_ message: BridgeMessage) async -> IncomingChatDelivery {
+    func deliverIncomingChat(_ message: BridgeMessage, expires: Bool = true) async -> IncomingChatDelivery {
         guard isSetUp, !inFlightIncomingMessageIDs.contains(message.id) else { return .deferred }
         let generation = setupGeneration
         inFlightIncomingMessageIDs.insert(message.id)
@@ -313,11 +160,10 @@ extension iCloudBridge {
         let route: ICloudPhoneRoute
         do throws(ICloudPhoneRoute.Malformed) { route = try ICloudPhoneRoute.read(message.metadata) }
         catch { return await refuseMalformedChat(message, error, dataRoot: dataRoot) }
-        RepairOwed.settle(dataRoot, operation: ICloudPhoneRoute.repairOperation, evidence: .init(source: "phone-chat", id: message.id))
-        let reservation = await Self.reserveChat(message, dataRoot: dataRoot, canDispatch: messageHandler != nil)
+        let reservation = await Self.reserveChat(message, dataRoot: dataRoot, canDispatch: messageHandler != nil, expires: expires)
         guard isSetUp, generation == setupGeneration else { return .deferred }
         switch reservation {
-        case .reserved, .cancelled, .interrupted, .stale:
+        case .reserved, .joined, .cancelled, .interrupted, .stale:
             do {
                 let retained = try await sync.storage.perform {
                     if try Self.retainedPhoneEnding(message.id, route: route, dataRoot: dataRoot) != nil { return true }
@@ -359,6 +205,17 @@ extension iCloudBridge {
                     sessionID: session, route: route) else { return .deferred }
                 return await Self.finishChat(message, dataRoot: dataRoot) ? .handled : .deferred
             } catch { return .deferred }
+        case .joined(let reader, let session):
+            do {
+                _ = try await sendChatMessage(text: "", sessionID: session, correlationID: message.id,
+                    metadata: ["kind": "final", "live": "true", "readBy": reader, "transport": "icloud", "source": "mac",
+                               "replyTo": route.replyTo, "targetSourceKey": route.routeKey],
+                    messageID: Self.noPostPublicationID(message.id))
+                return await Self.finishChat(message, dataRoot: dataRoot) ? .handled : .deferred
+            } catch {
+                syncStatus = "Phone outcome delivery remains owed: \(error.localizedDescription)"
+                return .deferred
+            }
         case .completed:
             return .handled
         case .collision:
@@ -376,6 +233,7 @@ extension iCloudBridge {
                 let session = record.assistantSessionId ?? message.sessionID
                 guard let session else { return .deferred }
                 guard let response = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: session, runId: message.id) else {
+                    if try await Self.putBackInLine(message, session: session, dataRoot: dataRoot) { break }
                     syncStatus = "iPhone reply outcome is unknown — retained request awaits the run owner's terminal evidence."
                     return .deferred
                 }
@@ -397,19 +255,8 @@ extension iCloudBridge {
     }
     @discardableResult
     public func repairReceive() async {
-        _ = await drainDeviceTransport(trigger: .repair)
-    }
-    func drainDeviceTransport(trigger: DrainTrigger) async -> Bool {
-        guard isSetUp, let ck = deviceTransport else { return false }
-        if deviceDrainTask != nil {
-            Self.pushLog.info("Drain coalesced trigger=\(trigger.rawValue, privacy: .public)")
-            deviceDrainQueued = true
-            guard deviceDrainGeneration == setupGeneration else { return false }
-            let dispatched = await ck.drainIncomingControls()
-            Self.pushLog.info("Concurrent receive trigger=\(trigger.rawValue, privacy: .public) dispatched=\(dispatched)")
-            return dispatched > 0
-        }
-        return await startDeviceDrain(ck, trigger: trigger).value
+        await claimPhonePairing()
+        await sync.zone.wake("read")
     }
     func startDeviceReceiveBeat() {
         guard deviceReceiveBeatTask == nil, isSetUp, deviceTransport != nil else { return }
@@ -421,123 +268,37 @@ extension iCloudBridge {
             }
             while !Task.isCancelled, isSetUp, generation == setupGeneration {
                 guard let ck = deviceTransport else { return }
-                if deviceDrainTask == nil { _ = startDeviceDrain(ck, trigger: .beat) }
-                else {
-                    deviceDrainQueued = true
-                    startDeviceMetadataDrainIfIdle(ck)
-                    _ = await ck.drainIncomingControls()
+                var pause = NAMacPresence.receiveInterval
+                if !phonePairingSettled || pairingPublicationOwed {
+                    pause = await claimPhonePairing().flatMap(DeviceSyncError.retryAfter) ?? pause
+                    if !phonePairingSettled {
+                        let why = ["this Mac does not hold the phone's pairing yet", deviceReceiveNote].filter { !$0.isEmpty }
+                        OrganPulse.record("icloud_drain", .held, note: why.joined(separator: "; "), cadence: nil)
+                    }
                 }
-                do { try await Task.sleep(for: .seconds(NAMacPresence.receiveInterval)) }
+                await answerWhatIsHeld()
+                await publishOwedOutcomes()
+                startDeviceRetentionSweepIfIdle(ck)
+                do { try await Task.sleep(for: .seconds(pause)) }
                 catch { return }
             }
         }
     }
 
-    func readWhilePhoneOpen() {
-        guard phoneOpenReadTask == nil, isSetUp, phoneIsOpen else { return }
-        let generation = setupGeneration
-        phoneOpenReadTask = Task {
-            defer { phoneOpenReadTask = nil }
-            while !Task.isCancelled, isSetUp, generation == setupGeneration, speaksToPhone, phoneIsOpen {
-                if let ck = deviceTransport {
-                    if deviceDrainTask == nil { _ = startDeviceDrain(ck, trigger: .phoneOpen) }
-                    else { _ = await ck.drainIncomingControls() }
-                }
-                do { try await Task.sleep(for: .seconds(NAPhoneForegroundPresence.receiveInterval)) }
-                catch { return }
-            }
-        }
+    func noteRead(_ found: Int) async {
+        guard isSetUp, !phonePairedElsewhere else { return }
+        doctorTransportHealth = .available
+        if accountFailure != nil || accountFailureReadError != nil { await clearAccountFailure() }
+        guard found > 0 || lastReadPulseAt.map({ Date().timeIntervalSince($0) >= NAMacPresence.receiveInterval }) ?? true else { return }
+        lastReadPulseAt = Date()
+        OrganPulse.record("icloud_drain", found: found, note: deviceReceiveNote, cadence: nil)
     }
-    var phoneIsOpen: Bool {
-        lastPhoneForegroundAt.map { (0...NAPhoneForegroundPresence.window).contains(Date().timeIntervalSince($0)) } ?? false
-    }
-    private func startDeviceDrain(_ ck: CloudKitDeviceTransport, trigger: DrainTrigger) -> Task<Bool, Never> {
-        let generation = setupGeneration
-        deviceDrainGeneration = generation
-        let task = Task {
-            defer {
-                deviceDrainTask = nil
-                deviceDrainGeneration = nil
-                if isSetUp, deviceDrainQueued, let current = deviceTransport {
-                    deviceDrainQueued = false
-                    _ = startDeviceDrain(current, trigger: .coalesced)
-                }
-                if isSetUp, generation == setupGeneration {
-                    startDeviceRetentionSweepIfIdle(ck)
-                }
-            }
-            return await runDeviceDrain(ck, trigger: trigger, generation: generation)
-        }
-        deviceDrainTask = task
-        return task
-    }
-    private func runDeviceDrain(_ ck: CloudKitDeviceTransport, trigger: DrainTrigger, generation: Int) async -> Bool {
-        guard isSetUp, generation == setupGeneration else { return false }
-        Self.pushLog.info("Drain started trigger=\(trigger.rawValue, privacy: .public)")
-        if !phonePairingSettled || pairingPublicationOwed {
-            await claimPhonePairing()
-        }
-        guard isSetUp, generation == setupGeneration else { return false }
-        let accountGeneration = accountFailureGeneration
-        let doctorGeneration = setupGeneration
-        if trigger != .phoneOpen { startDeviceMetadataDrainIfIdle(ck) }
-        let result = if trigger == .phoneOpen || trigger == .cloudKitPush { await ck.drainBell() } else { await ck.drainIncoming() }
-        guard isSetUp, generation == setupGeneration else { return false }
-        guard !phonePairedElsewhere else { return false }
-        if doctorGeneration == setupGeneration {
-            switch result {
-            case .success(let count):
-                doctorTransportHealth = .available
-                onTransportSucceeded?()
-                let note = ["\(count) drained", deviceReceiveNote].filter { !$0.isEmpty }.joined(separator: "; ")
-                if trigger != .phoneOpen || count > 0 { OrganPulse.record("icloud_drain", found: count, note: note, cadence: nil) }
-            case .skipped:
-                if trigger != .phoneOpen, !ck.holdsPairing || Task.isCancelled {
-                    let why = !ck.holdsPairing ? "this Mac does not hold the phone's pairing yet" : "the read was stopped before it began"
-                    OrganPulse.record("icloud_drain", .held, note: [why, deviceReceiveNote].filter { !$0.isEmpty }.joined(separator: "; "), cadence: nil)
-                }
-            case .failure(let error, _): doctorTransportHealth = Self.transportHealth(error)
-            }
-        }
-        Self.pushLog.info("Incoming drain completed trigger=\(trigger.rawValue, privacy: .public) dispatched=\(result.dispatchedCount)")
-        if case .failure(.account(let failure), _) = result {
-            await recordAccountFailure(failure)
-        }
-        guard isSetUp, generation == setupGeneration else { return false }
-        if case .success = result, accountGeneration == accountFailureGeneration {
-            await clearAccountFailure()
-        }
-        return result.dispatchedCount > 0
-    }
-    func startDeviceMetadataDrainIfIdle(_ ck: CloudKitDeviceTransport) {
-        guard isSetUp else { return }
-        if deviceMetadataDrainTask != nil {
-            deviceMetadataDrainQueued = true
-            return
-        }
-        let generation = setupGeneration
-        deviceMetadataDrainTask = Task {
-            defer {
-                deviceMetadataDrainTask = nil
-                if isSetUp, deviceMetadataDrainQueued, let current = deviceTransport {
-                    deviceMetadataDrainQueued = false
-                    startDeviceMetadataDrainIfIdle(current)
-                }
-            }
-            repeat {
-                deviceMetadataDrainQueued = false
-                do { try await ck.drainPairing() }
-                catch {
-                    guard isSetUp, generation == setupGeneration else { return }
-                    syncStatus = "The iPhone pairing read failed: \(error.localizedDescription)"
-                    await recordSendResult(operation: "pairing read", error: error)
-                }
-                guard !Task.isCancelled, isSetUp, generation == setupGeneration else { return }
-                await ck.drainStatus()
-                guard !Task.isCancelled, isSetUp, generation == setupGeneration else { return }
-                await publishOwedOutcomes()
-            } while deviceMetadataDrainQueued && !Task.isCancelled
-        }
+
+    func noteRead(_ failure: any Error) async {
+        guard isSetUp, !phonePairedElsewhere, !(failure is CancellationError) else { return }
+        nativeLog("[iCloudBridge] conversation read failed: %@", failure.localizedDescription)
+        doctorTransportHealth = Self.transportHealth(failure)
+        if case .account(let account) = failure as? DeviceSyncError { await recordAccountFailure(account) }
     }
 
     nonisolated static func loadAccountFailure(from url: URL) throws -> DeviceSyncAccountFailure? {

@@ -15,6 +15,11 @@ extension ProviderRouter {
             + CodexAccountModelCatalog.observationPaths(dataRoot: dataRoot)
     }
 
+    public nonisolated static func choicePaths(dataRoot: URL) -> [URL] {
+        ["providers", "providers/surfaces.json", "providers/active.json",
+         "providers/pending-surface-configuration.json", LLMProviderStatusFeed.relativePath].map { dataRoot.appendingPathComponent($0) }
+    }
+
     private nonisolated static func snapshotFiles(dataRoot: URL) -> [URL] {
         let directory = dataRoot.appendingPathComponent("providers", isDirectory: true)
         return (["registry.json", "active.json", "surfaces.json", "pending-surface-configuration.json",
@@ -43,8 +48,8 @@ extension ProviderRouter {
     }
 
     func nativeListProviders(
-        openRouterModels: [[String: JSONValue]]? = nil,
-        moonshotModels: [[String: JSONValue]]? = nil,
+        openRouterModels: [ProviderModelInfo]? = nil,
+        moonshotModels: [ProviderModelInfo]? = nil,
         authEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         additionalProviderIDs: Set<String> = [], savedModels: Set<String> = []
     ) throws -> (providers: [Provider], cache: ProviderConfigCache) {
@@ -58,38 +63,41 @@ extension ProviderRouter {
             ids.insert(file.deletingPathExtension().lastPathComponent)
         }
         let cache = providerConfigCache(for: ids.union(additionalProviderIDs), authEnvironment: authEnvironment)
+        let account = CodexAccountModelCatalog(dataRoot: dataRoot, environment: authEnvironment)
+        let moonshotFault = catalogRows("moonshot").fault
         for id in ids {
             var row = byId[id] ?? Provider(id: id)
             row.displayName = builtInIDs.contains(id) ? Self.displayName(for: id) : (row.displayName ?? Self.displayName(for: id))
-            var liveNote: String?
+            var live: FirstPartyModelDiscovery.RouteList?
             if FirstPartyModelDiscovery.isLiveRoute(id) {
                 let list = FirstPartyModelDiscovery.currentList(route: id, dataRoot: dataRoot)
                 let savedDefault = (cache.reads[id]?.object?["default_model"] as? String).map { [$0] } ?? []
                 row.modelCatalog = .array(list.rows(keeping: savedModels.union(savedDefault), route: id).map { .object($0) })
-                liveNote = list.note
-            } else if builtInIDs.contains(id) || row.modelCatalog == nil {
-                row.modelCatalog = .array(modelsForProvider(
-                    id, openRouterModels: openRouterModels, moonshotModels: moonshotModels,
-                    authEnvironment: authEnvironment
-                ).map { .object($0) })
-            }
+                live = list
+            } else if CodexAccountModelCatalog.isAccountBackedProvider(id), builtInIDs.contains(id) {
+                row.modelCatalog = .array(account.providerModels(providerID: id).map { .object($0.providerJSON()) })
+            } else if id == "moonshot" {
+                let models: [ProviderModelInfo] = moonshotFault == nil ? moonshotModels ?? [] : []
+                row.modelCatalog = .array(models.map { .object($0.providerJSON()) })
+            } else if id == "openrouter" {
+                row.modelCatalog = .array((openRouterModels ?? []).map { .object($0.providerJSON()) })
+            } else if builtInIDs.contains(id) {
+                row.modelCatalog = .array(FirstPartyModelCatalog.models(forProviderID: id).map { .object($0.providerJSON()) })
+            } else if row.modelCatalog == nil { row.modelCatalog = .array([]) }
             var extras: [String: JSONValue] = [:]
             if case .object(let saved)? = row.extras { extras = saved }
-            if FirstPartyModelDiscovery.isLiveRoute(id) { extras["models_note"] = liveNote.map(JSONValue.string) }
+            if let live {
+                extras["models_note"] = live.note.map(JSONValue.string)
+                extras["models_fetched"] = live.fetched.map(JSONValue.string)
+            }
             if builtInIDs.contains(id) || extras["auth_modes"] == nil {
-                extras["auth_modes"] = .array(authModes(for: id).map { .string($0) })
+                extras["auth_modes"] = .array(Self.authModes(for: id).map { .string($0) })
             }
             if CodexAccountModelCatalog.isAccountBackedProvider(id) {
-                if let fault = CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot, environment: authEnvironment) {
-                    extras["models_note"] = .string(fault)
-                } else if let refusal = CodexAccountModelCatalog.fullListRefusal(dataRoot: dataRoot, environment: authEnvironment) {
-                    extras["models_note"] = .string(refusal)
-                } else {
-                    extras["models_note"] = nil
-                }
+                extras["models_note"] = account.note.map(JSONValue.string)
             }
             if Self.normalizeProviderId(id) == "moonshot" {
-                extras["models_note"] = MoonshotModelCatalog.cacheFault(dataRoot: dataRoot).map(JSONValue.string)
+                extras["models_note"] = moonshotFault.map(JSONValue.string)
             }
             if !builtInIDs.contains(id), row.modelCatalog == .array([]) {
                 extras["models_note"] = .string("\(id) has no model catalog. Configure its own catalog before choosing or running a model.")
@@ -231,11 +239,8 @@ extension ProviderRouter {
     }
     nonisolated static func displayName(for id: String) -> String {
         switch id {
-        case "openai": return "OpenAI (API key)"
-        case "openai_oauth_direct": return "ChatGPT (OAuth)"
-        case "codex": return "Codex CLI"
-        case "anthropic": return "Anthropic (API key)"
-        case "anthropic_oauth_direct": return "Anthropic (OAuth / Setup-Token)"
+        case "openai", "openai_oauth_direct", "codex", "anthropic", "anthropic_oauth_direct":
+            return ProviderInfo.shownName(id, runtime: id)
         case "xai_oauth_direct":
             return "xAI Grok (OAuth)"
         case "openrouter": return "OpenRouter"
@@ -248,9 +253,9 @@ extension ProviderRouter {
         default: return id.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
-    private nonisolated func authModes(for id: String) -> [String] {
+    nonisolated static func authModes(for id: String) -> [String] {
         if id.contains("oauth") || id == "codex" { return ["oauth"] }
-        if ["openai", "anthropic", "openrouter", "moonshot", "kimi-code", "meta", "google", "deepseek", "amazon_bedrock"].contains(id) { return ["api_key"] }
+        if ProviderRegistry.connectableProviderIds.contains(id) { return ["api_key"] }
         return ["api_key", "oauth"]
     }
     public func botChoiceRejection(
@@ -262,34 +267,25 @@ extension ProviderRouter {
         if routeID == "openrouter" {
             let catalog = catalogRows(routeID)
             if let fault = catalog.fault { return fault }
-            guard let model, let row = catalog.rows.first(where: { $0["id"] == .string(model) }),
-                  case .array(let efforts)? = row["supported_reasoning_efforts"] else {
+            guard let model, let efforts = catalog.rows.first(where: { $0.id == model })?.supported_reasoning_efforts else {
                 return "OpenRouter's model capabilities are unavailable. Reload Providers and choose a model."
             }
             if efforts.isEmpty {
                 guard reasoningEffort == nil || reasoningEffort == "" || reasoningEffort == "default" else {
                     return "This OpenRouter model has no Think selector. Choose provider default in Providers."
                 }
-            } else if !efforts.contains(.string(reasoningEffort ?? "")) {
-                return "Choose one of this OpenRouter model's declared Think levels: \(efforts.compactMap(\.stringValue).joined(separator: ", "))."
+            } else if !efforts.contains(reasoningEffort ?? "") {
+                return "Choose one of this OpenRouter model's declared Think levels: \(efforts.joined(separator: ", "))."
             }
             return providerReadiness(id: routeID).ready ? nil : "OpenRouter is not connected. Connect it in Providers."
         }
-        let accountBacked = CodexAccountModelCatalog.isAccountBackedProvider(provider ?? "")
-        if accountBacked,
-           let fault = CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot) { return fault }
-        if routeID == "moonshot", let fault = MoonshotModelCatalog.cacheFault(dataRoot: dataRoot) { return fault }
-        let moonshotModels = routeID == "moonshot"
-            ? MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot) : nil
-        let accountModels = accountBacked
-            ? CodexAccountModelCatalog.load(
-                providerID: provider ?? "",
-                cacheURL: CodexAccountModelCatalog.chatGPTOAuthCacheCandidate(dataRoot: dataRoot),
-                useDefaultCacheWhenNil: false, dataRoot: dataRoot
-            ) : nil
+        let account = CodexAccountModelCatalog.isAccountBackedProvider(provider ?? "") ? CodexAccountModelCatalog(dataRoot: dataRoot) : nil
+        if let fault = account?.fault { return fault }
+        let moonshot = routeID == "moonshot" ? catalogRows(routeID) : nil
+        if let fault = moonshot?.fault { return fault }
         if let shape = ProviderModelChoice.rejection(
             provider: provider, model: model, reasoningEffort: reasoningEffort,
-            accountModels: accountModels, moonshotModels: moonshotModels,
+            accountModels: account?.models(providerID: provider ?? ""), moonshotModels: moonshot?.rows,
             dataRoot: dataRoot
         ) {
             return shape
@@ -300,39 +296,5 @@ extension ProviderRouter {
             return "\(route) is not connected. Connect it in Providers, or choose an account that is."
         }
         return nil
-    }
-    nonisolated func modelsForProvider(
-        _ id: String,
-        openRouterModels: [[String: JSONValue]]? = nil,
-        moonshotModels: [[String: JSONValue]]? = nil,
-        authEnvironment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false
-    ) -> [[String: JSONValue]] {
-        var moonshot: [[String: JSONValue]] {
-            if MoonshotModelCatalog.cacheFault(dataRoot: dataRoot) != nil { return [] }
-            return moonshotModels ?? []
-        }
-        switch id {
-        case "openai_oauth_direct", "codex":
-            if CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot, environment: authEnvironment, preview: preview) != nil { return [] }
-            let cacheURL = CodexAccountModelCatalog.chatGPTOAuthCacheCandidate(
-                dataRoot: dataRoot, environment: authEnvironment, preview: preview
-            )
-            return CodexAccountModelCatalog.providerModels(
-                providerID: id, cacheURL: cacheURL,
-                useDefaultCacheWhenNil: false, dataRoot: dataRoot, preview: preview
-            ).map { $0.providerJSON() }
-        case "openrouter": return openRouterModels ?? []
-        case "moonshot": return moonshot
-        default:
-            if FirstPartyModelDiscovery.isLiveRoute(id) {
-                let list = FirstPartyModelDiscovery.currentList(route: id, dataRoot: dataRoot)
-                return list.models.map { list.rowJSON($0, route: id) }
-            }
-            let shipped = FirstPartyModelCatalog.models(forProviderID: id)
-            if id == id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !shipped.isEmpty {
-                return shipped.map { $0.providerJSON() }
-            }
-            return []
-        }
     }
 }

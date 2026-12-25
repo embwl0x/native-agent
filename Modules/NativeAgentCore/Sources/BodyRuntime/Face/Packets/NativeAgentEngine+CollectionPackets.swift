@@ -10,15 +10,15 @@ extension NativeAgentEngine {
         let face = try await dreamsPresentation("entries", request: .init(id: UUID(), key: "entries", expectedCall: nil))
         let gate = try await cognitionView.dreamGateChecked()
         let controls = PartFace.Section(id: "commands", style: .list, rows: [
-            .init(id: "dream", title: "Dream pass", actions: [
-                .init(id: "run", label: "Run dream pass", call: .init("mind.dream"),
+            .init(id: "dream", title: "Dream now", actions: [
+                .init(id: "run", label: "Dream now", call: .init("mind.dream"),
                       unavailable: gate.dreamEnabled ? nil : DreamREMGatePolicy.dreamDisabledDetail)
             ]),
-            .init(id: "rem", title: "REM pass", actions: [
-                .init(id: "run", label: "Run REM", call: .init("mind.rem"),
+            .init(id: "rem", title: "Go back over my dreams", actions: [
+                .init(id: "run", label: "Go back over them", call: .init("mind.rem"),
                       unavailable: gate.remEnabled ? nil : DreamREMGatePolicy.remDisabledDetail)
             ])
-        ])
+        ], tools: true)
         return try collectionPacket(face, levers: [controls])
     }
 
@@ -112,24 +112,26 @@ extension NativeAgentEngine {
     }
 
     @concurrent func collectionItemFace(_ face: PartFace, part: String) async throws -> PartFace {
-        let packet = try collectionPacket(face, levers: [])
+        var bound = try await projected(collectionPacket(face, levers: []), part: part)
+        let blocks = face.sections.compactMap(\.block)
+        bound.sections = bound.sections.map { section in
+            guard var block = section.block, let owner = blocks.first(where: { $0.key == block.key }) else { return section }
+            block.revision = owner.revision
+            var section = section
+            section.block = block
+            return section
+        }
+        return bound
+    }
+
+    func projected(_ packet: PartFaces.Packet, part: String) async throws -> PartFace {
         guard let file = try AbilityStore(dataRoot: dataRoot).read(id: part), file.record["status"] == .string("active"),
               let version = file.record["codeFingerprint"]?.stringValue else {
             throw PartCallError(code: "collection_part_unavailable", message: "The collection's part has no active selected projection.")
         }
         switch await tools.face(id: part, input: packet.facts, version: version) {
         case .failure(let error): throw error
-        case .success(let projected):
-            var bound = try projected.bound(to: PartFace.Keys(packet: packet.facts), levers: [])
-            let blocks = face.sections.compactMap(\.block)
-            bound.sections = bound.sections.map { section in
-                guard var block = section.block, let owner = blocks.first(where: { $0.key == block.key }) else { return section }
-                block.revision = owner.revision
-                var section = section
-                section.block = block
-                return section
-            }
-            return bound
+        case .success(let projected): return try projected.bound(to: PartFace.Keys(packet: packet.facts), levers: [])
         }
     }
 
@@ -140,7 +142,7 @@ extension NativeAgentEngine {
                 throw PartCallError(code: "dream_entry_unavailable", message: "The diary owner supplied no text for this entry.")
             }
             let text = NativeAppSecretRedactor.redactText(content)
-            return PartFace(title: item, sections: [.init(id: "entry", rows: [], block: .init(key: "entry:" + item,
+            return PartFace(title: NativeAppSecretRedactor.redactText(entry.nightTitle), sections: [.init(id: "entry", rows: [], block: .init(key: "entry:" + item,
                 text: text.utf8.count <= PartFace.Block.inlineByteLimit ? text : nil, copy: true,
                 read: .init("dream.entry", ["date": .string(item)]), revision: try StableHash.sortedJSONSHA256(text)))])
         }
@@ -151,18 +153,19 @@ extension NativeAgentEngine {
         let entries = Array(diary.entries.dropFirst(cursor).prefix(256))
         let next = cursor + entries.count
         let rows = entries.map { entry in
-            PartFace.Row(id: entry.date, title: entry.date, at: entry.modifiedAt,
+            PartFace.Row(id: entry.date, title: NativeAppSecretRedactor.redactText(entry.nightTitle),
+                         detail: entry.night.latest?.mood.map { NativeAppSecretRedactor.redactText(TodayWords.capitalizedFirst($0)) }, at: entry.modifiedAt,
                          open: "page:dreams/" + entry.date)
         }
         var sections = [PartFace.Section(id: "entries", title: "Dream diary", style: .list,
-            footer: diary.totalEntries.map { "Showing \(next) of \($0) entries" }, rows: rows,
+            rows: rows,
             more: next < diary.entries.count ? .init(next: String(next), total: diary.totalEntries, revision: revision,
                 read: .init("dream.diary")) : nil, filter: "Filter dreams…", revision: revision)]
         if diary.entries.isEmpty {
             sections = sections.map { section in
                 guard section.id == "entries" else { return section }
                 var section = section
-                section.rows = [.init(id: "empty", title: "No diary entries recorded.", tone: .quiet)]
+                section.rows = [.init(id: "empty", title: "I haven't dreamed yet.", tone: .quiet)]
                 return section
             }
         }

@@ -2,31 +2,45 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `WorkContextQuery.swift` | `WorkContextQuery` struct; `matchedTerms`, `score` |
+// Blueprint: | `WorkContextQuery.swift` | `WorkContextQuery`: a topic's words, each weighing what it says: less the more of what was ever said holds it; what a text shares with them |
 
-package struct WorkContextQuery: Sendable {
-    package let terms: [String]
+struct WorkContextQuery: Sendable {
+    static let about = 0.5
+    static let named = 0.8
+
+    let terms: [String]
+    let weights: [String: Double]
+    let telling: Set<String>
+    private let places: [String: [Int]]
     private let includesLocator: Bool
 
-    package init(_ query: String) {
-        let filler: Set<String> = [
-            "a", "an", "the", "and", "or", "to", "of", "for", "with", "on", "in", "at", "from",
-            "it", "its", "this", "that", "those", "these", "our", "my", "your", "we", "i", "me",
-            "you", "us", "let", "lets", "s", "up", "back", "again", "please", "can", "could",
-            "would", "should", "do", "did", "have", "has", "had", "was", "were", "been", "is",
-            "are", "be", "about", "what", "where", "when", "how", "last", "latest", "previous",
-            "continue", "continuing", "resume", "resuming", "pick", "remember", "recall", "work",
-            "working", "worked", "project", "doing", "left", "off", "get", "bring", "find",
-            "open", "show", "discussed"
-        ]
-        includesLocator = query.components(separatedBy: .whitespacesAndNewlines).contains(where: Self.isLocatorToken)
-        var seen: Set<String> = []
-        terms = Self.words(query).filter { !filler.contains($0) && seen.insert($0).inserted }
+    static func topics(_ queries: [String], dataRoot: URL) throws -> [WorkContextQuery] {
+        let said = queries.map { words($0) }, asked = Array(Set(said.joined()))
+        let rarity = try ChatHistoryIndex.shared(dataRoot: dataRoot).picture().rarity(of: asked)
+        return zip(queries, said).map { WorkContextQuery($0, words: $1, rarity: rarity) }
     }
 
-    package var text: String { terms.joined(separator: " ") }
+    private init(_ query: String, words: [String], rarity: [String: Double]) {
+        includesLocator = query.components(separatedBy: .whitespacesAndNewlines).contains(where: Self.isLocatorToken)
+        var seen: Set<String> = []
+        let terms = words.filter { seen.insert($0).inserted }
+        self.terms = terms
+        let whole = terms.reduce(0) { $0 + (rarity[$1] ?? 0) }
+        let weights = Dictionary(uniqueKeysWithValues: terms.map { ($0, (rarity[$0] ?? 0) / whole) })
+        let most = weights.values.max() ?? 0
+        self.weights = weights
+        telling = Set(terms.filter { (weights[$0] ?? 0) * 3 >= most })
+        places = Dictionary(grouping: terms.indices.flatMap { index in Self.spellings(terms[index]).map { (word: $0, index: index) } }, by: \.word)
+            .mapValues { $0.map(\.index) }
+    }
 
-    package func matchedTerms(_ content: String) -> [String] {
+    var text: String { terms.joined(separator: " ") }
+
+    func isTouched(by matched: [String]) -> Bool { matched.contains(where: telling.contains) }
+
+    func weight(of terms: [String]) -> Double { terms.reduce(0) { $0 + (weights[$1] ?? 0) } }
+
+    func matchedTerms(_ content: String) -> [String] {
         let searchable = includesLocator ? content : content.components(separatedBy: .whitespacesAndNewlines)
             .filter { !Self.isLocatorToken($0) }.joined(separator: " ")
         let words = Self.words(searchable, expandCompounds: true)
@@ -34,27 +48,27 @@ package struct WorkContextQuery: Sendable {
         var counts: [Int: Int] = [:]
         var window = Array(repeating: [Int](), count: 64)
         var cursor = 0
-        var best: Set<Int> = []
+        var best: Set<Int> = [], bestWeight = 0.0
         for word in words {
-            let matches = terms.indices.filter { terms[$0] == word || Self.simplePluralPair(terms[$0], word) }
+            let matches = places[word] ?? []
             for index in window[cursor] {
                 if counts[index] == 1 { counts.removeValue(forKey: index) }
                 else { counts[index, default: 0] -= 1 }
             }
             window[cursor] = matches
             cursor = (cursor + 1) % window.count
+            guard !matches.isEmpty else { continue }
             for index in matches { counts[index, default: 0] += 1 }
-            if counts.count > best.count { best = Set(counts.keys) }
+            let held = weight(of: counts.keys.map { terms[$0] })
+            if held > bestWeight { (best, bestWeight) = (Set(counts.keys), held) }
             if best.count == terms.count { break }
         }
         return terms.indices.filter { best.contains($0) }.map { terms[$0] }
     }
 
-    package func score(_ content: String) -> Int {
-        let matches = matchedTerms(content).count
-        let required = max(1, Int(ceil(Double(terms.count) * 0.6)))
-        guard !terms.isEmpty, matches >= required else { return 0 }
-        return matches
+    func score(_ content: String) -> Double {
+        let score = weight(of: matchedTerms(content))
+        return score >= Self.about ? score : 0
     }
 
     private static func isLocatorToken(_ raw: String) -> Bool {
@@ -70,19 +84,18 @@ package struct WorkContextQuery: Sendable {
         return roots.contains(first.lowercased()) || !(String(last) as NSString).pathExtension.isEmpty
     }
 
-    private static func simplePluralPair(_ lhs: String, _ rhs: String) -> Bool {
-        let shorter = lhs.count < rhs.count ? lhs : rhs
-        let longer = lhs.count < rhs.count ? rhs : lhs
-        return shorter.count >= 3 && !shorter.hasSuffix("s")
-            && shorter.utf8.allSatisfy { $0 >= 97 && $0 <= 122 }
-            && longer == shorter + "s"
+    private static func spellings(_ term: String) -> [String] {
+        func hasPlural(_ word: some StringProtocol) -> Bool {
+            word.count >= 3 && !word.hasSuffix("s") && word.utf8.allSatisfy { $0 >= 97 && $0 <= 122 }
+        }
+        if hasPlural(term) { return [term, term + "s"] }
+        return term.hasSuffix("s") && hasPlural(term.dropLast()) ? [term, String(term.dropLast())] : [term]
     }
 
     private static let compoundBoundary = try? NSRegularExpression(pattern: "([a-z0-9])([A-Z])")
 
     private static func words(_ text: String, expandCompounds: Bool = false) -> [String] {
-        let chunks = text.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
-        return chunks.flatMap { chunk -> [String] in
+        RecallLexicalNormalization.words(text).flatMap { chunk -> [String] in
             var spellings = [chunk]
             if expandCompounds, chunk.rangeOfCharacter(from: .uppercaseLetters) != nil,
                let boundary = compoundBoundary {

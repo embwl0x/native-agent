@@ -45,7 +45,7 @@ package final class AgentOpened: Sendable {
     }
 
     private func launched(pid: pid_t, name: String, observation: UUID) {
-        guard let quiet = MacPersonInput.idle()?.seconds else { return }
+        let quiet = MacPersonInput.presence().seconds
         let now = ProcessInfo.processInfo.systemUptime
         state.withLock { state in
             guard !state.stopped, state.observationID == observation else { return }

@@ -29,6 +29,8 @@ extension PartFace {
             public var status: Status?
             public var bind: [String: String]?
             public var stale: [String: String]?
+            public var about: String?
+            public var named: [Named]?
 
             public init(label: String? = nil, value: Value? = nil, status: Status? = nil, bind: [String: String]? = nil,
                         stale: [String: String]? = nil) {
@@ -60,12 +62,12 @@ extension PartFace {
         public static let binds: Set<String> = ["label", "value", "status"]
         public static let fields: Set<String> = ["columns", "rows", "bind"]
         public static let columnLimit = 40
-        public static let rowFields: Set<String> = ["label", "value", "status", "bind"]
+        public static let rowFields: Set<String> = ["label", "value", "status", "bind", "about"]
         public static let rowLimit = 40
         public static let wordLimit = 80
         public static let pathLimit = 1024
         public static let shape = "A status table is {kind:\"table\", key, table:{columns?:[label header, value header?], "
-            + "rows?:[{label, value?, status?, bind?:{label?, value?, status?}}], bind?:{label?, value?, status?}}}: columns heads its "
+            + "rows?:[{label, value?, status?, about?, bind?:{label?, value?, status?}}], bind?:{label?, value?, status?}}}: columns heads its "
             + "label and value columns (one line each, at most 40 characters; a unit belongs there, \"CPU %\"); at most 40 rows, each a "
             + "label and its value (one line each, a value at most \(Stat.valueLimit) characters; a path, which may run to 1024, draws as its file's "
             + "name); "

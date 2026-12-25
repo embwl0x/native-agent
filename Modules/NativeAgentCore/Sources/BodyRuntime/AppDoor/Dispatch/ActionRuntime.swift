@@ -39,7 +39,6 @@ final class ActionRuntime: Sendable {
     let studioJournalBus: StudioJournalCognitiveBus?
     public let macIntegrationBridge: (any ChatMacIntegrationToolBridge)?
     let macIntegrationPermissionStore: MacIntegrationPermissionStore
-    let agentBridgeConfigRoot: URL?
     let a2aPushConfiguration: (@Sendable (AgentPeerContact) async throws -> JSONValue)?
     var rootForRead: URL { dataRoot.deletingLastPathComponent().standardizedFileURL }
 
@@ -53,7 +52,6 @@ final class ActionRuntime: Sendable {
         studioJournalBus: StudioJournalCognitiveBus? = nil,
         macIntegrationBridge: (any ChatMacIntegrationToolBridge)? = nil,
         macIntegrationPermissionStore: MacIntegrationPermissionStore? = nil,
-        agentBridgeConfigRoot: URL? = nil,
         a2aPushConfiguration: (@Sendable (AgentPeerContact) async throws -> JSONValue)? = nil,
         standingBotRunEnqueue: (@Sendable (UUID, String?, Turn, Set<UUID>) throws -> BotRunReceipt)? = nil,
         standingBotRunner: BotRunner? = nil
@@ -75,7 +73,6 @@ final class ActionRuntime: Sendable {
             ?? (dataRoot == PersistenceCore.defaultDataRoot()
                 ? .shared
                 : MacIntegrationPermissionStore(dataRoot: dataRoot))
-        self.agentBridgeConfigRoot = agentBridgeConfigRoot ?? InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot)
         self.a2aPushConfiguration = a2aPushConfiguration
     }
 

@@ -19,14 +19,13 @@ final class OwnedProgramProcess: @unchecked Sendable {
         var stderr = Data()
         var stopping = false
         var tree: ProcessTreeSnapshot?
-        var onFailure: @Sendable (SenseFailure) -> Void
         var terminalFailure: SenseFailure?
-        var execution: (id: Int, progress: ProgramProgressWindow?)?
+        var execution: (id: Int, progress: ProgramProgressWindow?, onFailure: (@Sendable () -> Void)?)?
         var deadlineTask: Task<Void, Never>?
         var resources: Task<Void, Never>?
         var opened = false
     }
-    private let state: Mutex<State>
+    private let state = Mutex(State())
     private let writeQueue = DispatchQueue(label: "nativeagent.program.stdin")
     private var writeSource: DispatchSourceWrite?
     private var writeBuffer = Data()
@@ -40,9 +39,8 @@ final class OwnedProgramProcess: @unchecked Sendable {
     var isRunning: Bool { state.withLock { state in !state.stopping && process.isRunning } }
     var failure: SenseFailure? { state.withLock { state in state.terminalFailure } }
     init(helper: URL, profile: String, scratch: URL, memoryBytes: UInt64 = HelperSenseRunner.Limits().memoryBytes,
-         onFailure: @escaping @Sendable (SenseFailure) -> Void = { _ in },
          onExit: @escaping @Sendable (OwnedProgramProcess) -> Void = { _ in }) throws {
-        self.scratch = scratch; self.state = Mutex(State(onFailure: onFailure))
+        self.scratch = scratch
         self.memoryBytes = memoryBytes
         (events, sink) = AsyncStream<Event>.makeStream(bufferingPolicy: .bufferingOldest(128))
         process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
@@ -77,14 +75,10 @@ final class OwnedProgramProcess: @unchecked Sendable {
             let (tail, reportExit) = state.withLock { state in
                 let tail = String(decoding: state.stderr, as: UTF8.self)
                 let reportExit = !state.stopping
-                if let detail = process.terminationError {
-                    let failure = SenseFailure(code: "termination_incomplete", message: detail)
-                    state.terminalFailure = failure; onFailure(failure)
-                    state.stopping = true; clearExecutionLocked(&state)
-                }
-                if !state.stopping {
-                    let failure = SenseFailure(code: "crashed", message: "Program helper exited (\(process.terminationStatus)): \(tail)")
-                    state.terminalFailure = failure; onFailure(failure)
+                if reportExit || process.terminationError != nil {
+                    state.terminalFailure = process.terminationError.map { SenseFailure(code: "termination_incomplete", message: $0) }
+                        ?? SenseFailure(code: "crashed", message: "Program helper exited (\(process.terminationStatus)): \(tail)")
+                    state.execution?.onFailure?()
                     state.stopping = true; clearExecutionLocked(&state)
                 }
                 return (tail, reportExit)
@@ -184,11 +178,10 @@ final class OwnedProgramProcess: @unchecked Sendable {
             } catch { failLocked(&state, SenseFailure(error, code: "bad_frame")) }
         }
     }
-    func begin(id: Int, seconds: Double?, onFailure: (@Sendable (SenseFailure) -> Void)? = nil) {
+    func begin(id: Int, seconds: Double?, onFailure: (@Sendable () -> Void)? = nil) {
         state.withLock { state in
-            if let onFailure { state.onFailure = onFailure }
             guard !state.stopping else { return }
-            state.execution = (id, seconds.map(ProgramProgressWindow.init(seconds:)))
+            state.execution = (id, seconds.map(ProgramProgressWindow.init(seconds:)), onFailure)
             state.resources?.cancel()
             state.resources = Task.detached(priority: .utility) { [weak self] in
                 while !Task.isCancelled {
@@ -245,7 +238,6 @@ final class OwnedProgramProcess: @unchecked Sendable {
     }
     private func clearExecutionLocked(_ state: inout State) {
         state.execution = nil
-        state.onFailure = { _ in }
         state.deadlineTask?.cancel(); state.deadlineTask = nil
         state.resources?.cancel(); state.resources = nil
     }
@@ -298,7 +290,7 @@ final class OwnedProgramProcess: @unchecked Sendable {
     private func failLocked(_ state: inout State, _ failure: SenseFailure) {
         guard !state.stopping else { return }
         state.terminalFailure = failure
-        state.onFailure(failure)
+        state.execution?.onFailure?()
         stopLocked(&state)
     }
     func stop() {
@@ -314,8 +306,7 @@ final class OwnedProgramProcess: @unchecked Sendable {
         let snapshot = ProcessTreeReaper.snapshot(rootPID: pid, retaining: state.tree)
         state.tree = ProcessTreeReaper.quiesceAndKill(snapshot)
         if let detail = process.terminationError {
-            let failure = SenseFailure(code: "termination_incomplete", message: detail)
-            state.terminalFailure = failure; state.onFailure(failure)
+            state.terminalFailure = SenseFailure(code: "termination_incomplete", message: detail)
         }
         writeQueue.sync { closeWriter() }
     }

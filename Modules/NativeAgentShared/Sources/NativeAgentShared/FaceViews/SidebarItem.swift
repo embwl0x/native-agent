@@ -173,7 +173,7 @@ public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .inboxPolicy: "Notifications"
+        case .inboxPolicy: "Inbox"
         case .bots: "Helpers"
         default: rawValue
         }
@@ -182,7 +182,7 @@ public enum SidebarItem: String, CaseIterable, Identifiable, Sendable {
     public var shellRailTitle: String {
         switch self {
         case .activity: "Today"
-        case .inboxPolicy: "Notifications"
+        case .inboxPolicy: "Inbox"
         case .bots: "Helpers"
         default: rawValue
         }

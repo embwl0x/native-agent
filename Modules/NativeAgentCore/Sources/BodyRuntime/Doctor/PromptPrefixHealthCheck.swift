@@ -4,7 +4,7 @@ import PersistenceCore
 import ProviderRouting
 import SenseCore
 
-// Blueprint: | `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence; Anthropic turns are judged against their marked prefix, every other provider's new turns against the previous turn's first input |
+// Blueprint: | `PromptPrefixHealthCheck.swift` | `PromptPrefixHealthCheck`: measured prefix/cache health from turn and provider evidence; Anthropic turns are judged against the sealed prefix, including when a hidden turn extends the last assistant message, every other provider's new turns against the previous turn's first input |
 
 
 public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
@@ -40,7 +40,8 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         var cacheRead: Int?
         var cacheCreation: Int?
         var historyContextWindow: String?
-        var fingerprint: String?
+        var openingModel: String?
+        var firstDifference: [String: JSONValue]?
         var prefixDigests: [String]? = nil
         var volatileChars: Int?
         var toolFingerprint: String?
@@ -48,6 +49,19 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         var provider: String = "unknown"
         var inputTokens: Int = 0
         var additiveInputCounters: Bool = false
+
+        func extendsOpenTail(of previous: Self) -> Bool {
+            guard let openingModel, !openingModel.isEmpty, openingModel == previous.openingModel,
+                  let historyContextWindow, historyContextWindow == previous.historyContextWindow,
+                  let stableFingerprint, !stableFingerprint.isEmpty, stableFingerprint == previous.stableFingerprint,
+                  let toolFingerprint, !toolFingerprint.isEmpty, toolFingerprint == previous.toolFingerprint,
+                  let now = prefixDigests, let before = previous.prefixDigests, !before.isEmpty, now.count == before.count,
+                  let firstDifference, firstDifference["part"] == .string("messages"),
+                  firstDifference["before"]?.intValue == before.count + 1,
+                  firstDifference["count"]?.intValue == now.count + 1,
+                  firstDifference["index"]?.intValue == before.count - 1 else { return false }
+            return now.dropLast().elementsEqual(before.dropLast()) && now.last != before.last
+        }
     }
 
     private struct ProviderTokens {
@@ -69,9 +83,7 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         let scan = PrefixScan()
 
         guard let window = DoctorWindowFloor.resolve(root: root, now: moment) else {
-            return CheckResult(source: root.appendingPathComponent(NativeAgentBuildIdentity.launchStampFilename).path,
-                id: id, title: title, status: "unmeasured",
-                detail: DoctorWindowFloor.unavailableDetail)
+            return DoctorWindowFloor.unread(root: root, id: id, title: title)
         }
         let summary: TurnTraceScanSummary
         do {
@@ -79,7 +91,7 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
                 root: root,
                 now: moment,
                 floor: window.floor,
-                kinds: ["llm.call", "context.snapshot"]
+                kinds: ["llm.call", "context.snapshot", "turn.bookkeeping.summary"]
             ) { row in
                 observe(row, into: scan)
             }
@@ -100,6 +112,8 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
     private final class PrefixScan {
         var v2FirstCalls: [String: TurnObservation] = [:]
         var callsByTurn: [String: [TurnObservation]] = [:]
+        var hiddenInputs = Set<String>()
+        var openTails = 0
         var toolFingerprints: [String: String] = [:]
         var v2CallCount = 0
         var unshapedCallCount = 0
@@ -127,6 +141,10 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
     private func observe(_ row: TurnTraceEvent, into scan: PrefixScan) {
         let payload = row.payload.objectValue ?? [:]
         switch row.kind {
+        case "turn.bookkeeping.summary":
+            if payload["flags"]?.objectValue?["transcript.skippedHiddenSave"] == .bool(true) {
+                scan.hiddenInputs.insert(row.turnId)
+            }
         case "context.snapshot":
             if let sha = payload["toolSchemaFingerprintSHA256"]?.stringValue,
                !row.turnId.isEmpty {
@@ -169,7 +187,10 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
                 cacheRead: payload["cacheReadInputTokens"]?.intValue,
                 cacheCreation: payload["cacheCreationInputTokens"]?.intValue,
                 historyContextWindow: payload["historyContextWindow"]?.stringValue,
-                fingerprint: payload["prefixFingerprintSHA256"]?.stringValue,
+                openingModel: payload["purpose"] == .string("turn") && payload["status"] == .string("ok")
+                    && payload["prefixBaseline"] != .string("previousAttempt")
+                    && payload["volatileDelivery"] == .string("userLeadingBlock") ? payload["model"]?.stringValue : nil,
+                firstDifference: payload["firstDifference"]?.objectValue,
                 prefixDigests: payload["prefixMessageDigests"]?.arrayValue.map { _ in JSONValue.stringArray(payload["prefixMessageDigests"]) },
                 volatileChars: payload["volatileBlockChars"]?.intValue,
                 toolFingerprint: payload["component.toolsSHA256"]?.stringValue,
@@ -205,10 +226,10 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         }
         guard !scan.v2FirstCalls.isEmpty else {
             return CheckResult(source: TurnTraceWindowReader.source,
-                id: id, title: title, status: "unmeasured",
+                id: id, title: title, status: summary.standing("unmeasured"),
                 detail: "UNMEASURED \(window.describedAs) — \(summary.eventsRead) event(s) read in window, but not"
                     + " one eligible chat call used the current prompt format, so prefix reuse cannot be measured; \(shapeLine)\(coverageDetail).",
-                repair: nil
+                human_action: summary.recovery
             )
         }
 
@@ -298,7 +319,10 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
                 var violated = false
                 let previousLast = (scan.callsByTurn[previous.turnId] ?? [previous]).max { $0.at < $1.at } ?? previous
                 let shared = turn.prefixDigests?.isEmpty == true ? previous : previousLast
-                let cachedBefore = (shared.cacheRead ?? 0) + (shared.cacheCreation ?? 0)
+                let openTail = previous.cacheRead != nil && scan.hiddenInputs.contains(previous.turnId) && scan.hiddenInputs.contains(turn.turnId)
+                    && turn.extendsOpenTail(of: previous)
+                if openTail { scan.openTails += 1 }
+                let cachedBefore = openTail ? (previous.cacheRead ?? 0) : (shared.cacheRead ?? 0) + (shared.cacheCreation ?? 0)
                 let rebuilt = turn.cacheRead.map { $0 == 0 || Double($0) * 100 < Double(cachedBefore) * minimumAnthropicHitPercent } ?? false
                 if rebuilt, turn.at.timeIntervalSince(previousLast.at) > cacheTTLSeconds {
                     scan.exemptExpired += 1
@@ -322,7 +346,7 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
 
                 let prefixMoved: Bool? = {
                     if let now = turn.prefixDigests, let before = previous.prefixDigests {
-                        return !now.starts(with: before)
+                        return !openTail && !now.starts(with: before)
                     }
                     return nil
                 }()
@@ -386,6 +410,9 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
                 : "\(driftTurns.count) unexplained prefix receipt change(s)"
                     + " (\(nameTurns(driftTurns)))"
         )
+        if scan.openTails > 0 {
+            parts.append("\(scan.openTails) hidden turn(s) extended the last assistant message, judged against the preceding opening’s cache read")
+        }
         if !creationBreaks.isEmpty {
             let named = creationBreaks
                 .sorted { $0.tokens > $1.tokens }
@@ -395,10 +422,10 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
             let overflow = creationBreaks.count - min(maximumNamedTurns, creationBreaks.count)
             parts.append(
                 "\(creationBreaks.count) non-first turn(s) read under \(Int(minimumAnthropicHitPercent))% of the prefix"
-                    + " the previous request cached (not reused: \(named)\(overflow > 0 ? ", +\(overflow) more" : ""))"
+                    + " expected from cache (not reused: \(named)\(overflow > 0 ? ", +\(overflow) more" : ""))"
             )
         } else {
-            parts.append("no non-first Anthropic turn rebuilt the prefix")
+            parts.append("no partial Anthropic cache read fell below the expected reuse rate")
         }
         parts.append(volatileLine(scan.volatileSamples))
         parts.append(scan.shapeLine)
@@ -463,18 +490,19 @@ public struct PromptPrefixHealthCheck: TurnEvidenceDoctorCheck {
         } else if !automaticMissing.isEmpty {
             status = "warn"
             humanAction = """
-                Compare wireItemDigests and wireByteLadder on consecutive llm.call rows of the affected provider to find where a new turn's \
-                input parts from the previous turn's first input, and fit the request to that provider's cache rule.
+                Read prefixBaseline and firstDifference on the affected provider's llm.call rows. Compare openings across turns and \
+                later requests with the previous attempt in the same turn. Fit the request to that provider's cache rule there.
                 """
-        } else if !summary.coverageParts.isEmpty || unjudgedFirstCalls > 0 || unmeasuredPrefixPairs > 0 {
+        } else if unjudgedFirstCalls > 0 || unmeasuredPrefixPairs > 0 {
             status = "unmeasured"
         }
+        status = summary.standing(status)
 
         return CheckResult(source: TurnTraceWindowReader.source,
             id: id, title: title, status: status,
             detail: parts.joined(separator: "; ") + ".",
             harm: DoctorSafeRepairPolicy.isAdverse(status) ? "Repeated prompt processing uses extra provider time and tokens." : nil,
-            human_action: humanAction,
+            human_action: humanAction ?? summary.recovery,
             owner: DoctorSafeRepairPolicy.isAdverse(status) ? .builder : nil
         )
     }

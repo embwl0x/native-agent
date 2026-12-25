@@ -174,7 +174,7 @@ struct AliveNoticeLane: View {
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
         }
-        .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: shown?.key)
+        .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: shown?.key)
         .onChange(of: items.map(\.key), initial: true) { _, keys in
             order = newestFirst ? order.filter(keys.contains) + keys.filter { !order.contains($0) } : keys
         }
@@ -219,7 +219,7 @@ struct MacSyncErrorBanner: View {
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
             }
         }
-        .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: message)
+        .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: message)
         .sheet(isPresented: $showsConnection) {
             NavigationStack { SettingsViewFull(presentation: .sheet, opensConnection: true) }
                 .macSyncErrorBanner()

@@ -15,7 +15,7 @@ public struct DeskToolDispatchRouter: Sendable {
     }
 
     public func run(tool: String, input: [String: JSONValue]) async throws -> JSONValue {
-        let act = tool == "desk_note"
+        let act = ["desk_note", "desk_close"].contains(tool)
             ? PersonAct(by: .tap(door: "mac", device: nil, chat: nil, page: "desk", row: input["handle"]?.stringValue ?? tool),
                         tool: tool, input: input) : nil
         let turn = Turn(dataRoot: dataRoot, session: Happening.stream).with(\.verifiedSessionID, Happening.stream).with(\.personAct, act)

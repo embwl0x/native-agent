@@ -83,7 +83,8 @@ struct ComposerContextReceiptBody: View {
                     .clipShape(Capsule())
                     if total > window {
                         Rectangle().fill(NativeAgentShell.text).frame(width: 1, height: 14)
-                            .offset(x: geometry.size.width * Double(window) / Double(scale), y: -2)
+                            .padding(.leading, geometry.size.width * Double(window) / Double(scale))
+                            .offset(y: -2)
                     }
                 }
                 .frame(height: 10)

@@ -55,6 +55,7 @@ public enum AppDoorNames {
             return (first, item, canonical)
         }
         let named = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !action, named.hasPrefix("made:"), ["", "home", "today"].contains(canonical) { return ("desk", named, "desk") }
         guard !action, named.isEmpty, homeItems.contains(canonical) || canonical == "app" else { return nil }
         return canonical == "app" ? ("", nil, "home") : ("home", canonical, "home." + canonical)
     }
@@ -85,7 +86,7 @@ public enum AppDoorNames {
             source/time
             """],
         "diagnostics": ["doctor": "Last saved Doctor summary. For one finding use item doctor:<check ID or exact title>."],
-        "trust": ["backups": "The last local backup of NativeAgent and when each available restore point was created"],
+        "trust": ["copies": "Every copy of the agent newest first: when, where it stands, what it holds, and its id for backup.restore"],
         "connectors": ["secrets": "Which service connections have saved keys or other kept secrets"],
         "capabilities": ["<row id>": "the document a row opens (page:capabilities/<row id>), as its owner answers it on the Mac's page too"],
         "telegram": ["status": "the poller's health, config and log freshness; never tokens or ids"],

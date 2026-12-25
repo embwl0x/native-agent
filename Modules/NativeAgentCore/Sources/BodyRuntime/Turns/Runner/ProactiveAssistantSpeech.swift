@@ -6,13 +6,13 @@ import PersistenceCore
 // Blueprint: | `ProactiveAssistantSpeech.swift` | `speakProactively`; Locked deduplicated speech and destination reconciliation |
 
 public enum ProactiveSpeechCaller: String, Sendable, CaseIterable, Equatable {
-    case morningBrief = "morning_brief"
+    case inboxCard = "morning_brief"
     case reachOut = "reach_out"
 }
 
 public enum ProactiveSpeechOutcome: Sendable, Equatable {
-    case posted(sessionId: String, messageRunId: String)
-    case duplicate(sessionId: String, messageRunId: String)
+    case posted(sessionId: String, messageRunId: String, messageId: String)
+    case duplicate(sessionId: String, messageRunId: String, messageId: String)
 }
 
 public enum ProactiveSpeechError: Error, LocalizedError {
@@ -151,13 +151,11 @@ extension TurnRunner {
                 }
                 let committed = try await Self.readProactiveSpeechCommitment(
                     dataRoot: dataRoot, sessionId: recorded.sessionId
-                ) { object in
-                    guard case .object(let metadata)? = object["metadata"] else { return false }
-                    return object["runId"] == .string(recorded.runId)
-                        && object["source"] == .string(caller.rawValue)
-                        && metadata["proactiveSpeechIdempotencyKey"] == .string(idempotencyKey)
+                ) { row in
+                    guard row.savedRunID == recorded.runId, row.row.savedSource == caller.rawValue else { return false }
+                    return try row.opened()["metadata"]?.objectValue?["proactiveSpeechIdempotencyKey"] == .string(idempotencyKey)
                 }
-                if committed { return .duplicate(sessionId: recorded.sessionId, messageRunId: recorded.runId) }
+                if let committed { return .duplicate(sessionId: recorded.sessionId, messageRunId: recorded.runId, messageId: committed) }
                 destination = recorded
             } else {
                 destination = .init(sessionId: resolvedSession, runId: UUID().uuidString)
@@ -166,6 +164,7 @@ extension TurnRunner {
                 rows[caller.rawValue] = next.jsonValue
                 try await DurableFiles.writeJSON(.object(rows), to: statePath)
             }
+            let messageId = UUID().uuidString
             try await appendMessage(
                 sessionId: destination.sessionId,
                 role: "assistant",
@@ -175,32 +174,38 @@ extension TurnRunner {
                 source: caller.rawValue,
                 mechanicalRow: .attentionNotice,
                 proactiveSpeechIdempotencyKey: idempotencyKey,
-             turn: turn)
-            return .posted(sessionId: destination.sessionId, messageRunId: destination.runId)
+                messageId: messageId,
+                turn: turn)
+            return .posted(sessionId: destination.sessionId, messageRunId: destination.runId, messageId: messageId)
+        }
+    }
+
+    static func reminderCopy(_ key: String, in session: String, dataRoot: URL) async throws -> String? {
+        try await readProactiveSpeechCommitment(dataRoot: dataRoot, sessionId: session) { row in
+            guard row.row.savedSource == ProactiveSpeechCaller.reachOut.rawValue else { return false }
+            return try row.opened()["metadata"]?.objectValue?["proactiveSpeechIdempotencyKey"] == .string(key)
         }
     }
 
     private static func readProactiveSpeechCommitment(
-        dataRoot: URL, sessionId: String, matches: @Sendable ([String: JSONValue]) -> Bool
-    ) async throws -> Bool {
+        dataRoot: URL, sessionId: String, matches: @Sendable (HistoryChatMessage) throws -> Bool
+    ) async throws -> String? {
         let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
         return try await DurableFiles.withFileLock(path) {
             do {
                 _ = try FileManager.default.attributesOfItem(atPath: path.path)
             } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
-                return false
+                return nil
             }
-            let (rows, report) = try await DurableFiles.readJSONLReporting(path)
-            let committed = rows.contains { row in
-                guard case .object(let object) = row else { return false }
-                return object["role"] == .string("assistant")
-                    && object["sessionId"] == .string(sessionId)
-                    && matches(object)
+            let saved = try await StandingTranscripts.saved(at: path)
+            if let match = try saved.rows.last(where: {
+                try $0.role == "assistant" && $0.row.savedSession == sessionId && matches($0)
+            }) {
+                guard let message = match.savedMessageID else { throw ProactiveSpeechError.damagedState }
+                return message
             }
-            guard committed || report.isClean else {
-                throw ChatOrchestrationError.underlying("Message commitment could not be determined.")
-            }
-            return committed
+            if let damage = saved.transcript?.replay.missing { throw damage }
+            return nil
         }
     }
 

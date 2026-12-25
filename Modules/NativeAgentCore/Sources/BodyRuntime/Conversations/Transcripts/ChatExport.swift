@@ -2,13 +2,15 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ChatExport.swift` | Render conversation and message Markdown exports |
+// Blueprint: | `ChatExport.swift` | Render conversation and message Markdown exports, each shown view as its title, time and text or table |
 
 public enum ChatExport {
     public static func export(
         session: ChatSession?,
         sessionId: String,
         messages: [ChatMessage],
+        gap: TranscriptGap?,
+        views: [String: ViewDrawing],
         exportedAt: Date = Date(),
         destinationDirectory: URL? = nil
     ) async throws -> ChatExportResult {
@@ -59,7 +61,7 @@ public enum ChatExport {
                         }
                     }
                 }
-                let markdown = sessionMarkdown(session: session, sessionId: sessionId, messages: messages,
+                let markdown = sessionMarkdown(session: session, sessionId: sessionId, messages: messages, gap: gap, views: views,
                                                exportedAt: exportedAt, imagePaths: imagePaths,
                                                unavailableImages: unavailableImages)
                 try markdown.write(to: fileURL, atomically: true, encoding: .utf8)
@@ -75,18 +77,23 @@ public enum ChatExport {
         session: ChatSession?,
         sessionId: String,
         messages: [ChatMessage],
+        gap: TranscriptGap?,
+        views: [String: ViewDrawing],
         exportedAt: Date,
         imagePaths: [String: String] = [:],
         unavailableImages: [String: String] = [:]
     ) -> String {
         let title = (session?.title ?? "chat").replacingOccurrences(of: "/", with: "-")
         var markdown = "# \(title)\n\n"
-        markdown += "_Session: \(sessionId) - Exported: \(ISO8601DateFormatter().string(from: exportedAt))_\n\n"
+        markdown += "_Session: \(sessionId) - Exported: \(NativeTimestampFormat.plainZulu(exportedAt))_\n\n"
+        let unread = "_\(TranscriptGap.words)_\n\n"
+        if let gap, gap.after == nil { markdown += unread }
         for message in messages {
-            if message.role == "system" && message.content.hasPrefix("[tool:") {
-                continue
+            if message.role != "system" || !message.content.hasPrefix("[tool:") {
+                markdown += messageMarkdown(message, imagePaths: imagePaths, unavailableImages: unavailableImages)
             }
-            markdown += messageMarkdown(message, imagePaths: imagePaths, unavailableImages: unavailableImages)
+            for view in message.metadata?.views ?? [] { markdown += viewMarkdown(view, views[view.showing]) }
+            if let gap, gap.after == message.id { markdown += unread }
         }
         return markdown
     }
@@ -95,9 +102,21 @@ public enum ChatExport {
         _ message: ChatMessage, imagePaths: [String: String] = [:], unavailableImages: [String: String] = [:]
     ) -> String {
         let role = message.role.capitalized
-        var out = "**\(role):** \(message.content)\n\n"
-        if let attachments = message.metadata?.attachments, !attachments.isEmpty {
-            for attachment in attachments {
+        let said = WordlessMessage.spoken(message.content, attached: message.metadata?.attachments?.isEmpty == false)
+        var out = message.metadata?.inHand.map { "> \($0.shown)\n\n" } ?? ""
+        out += "**\(role):**"
+        let attachments = message.metadata?.attachments ?? []
+        let passages = TranscriptPlace.passages(said, places: attachments.map(\.wordsBefore))
+        var isListing = false
+        for (index, passage) in passages.enumerated() {
+            switch passage {
+            case .words(let words):
+                out += (index == 0 ? " " : isListing ? "\n" : "") + words + "\n\n"
+                isListing = false
+            case .thing(let thing):
+                if index == 0 { out += "\n\n" }
+                isListing = true
+                let attachment = attachments[thing]
                 let label = attachment.name ?? attachment.id
                 if attachment.type == "image" {
                     if let detail = unavailableImages[attachment.id] {
@@ -115,9 +134,16 @@ public enum ChatExport {
                     out += "- attachment: \(label) (\(attachment.mime ?? "application/octet-stream"))\n"
                 }
             }
-            out += "\n"
         }
+        if passages.isEmpty { out += "\n\n" } else if isListing { out += "\n" }
         return out
+    }
+
+    private static func viewMarkdown(_ view: ShownView, _ drawing: ViewDrawing?) -> String {
+        guard let drawing else { return ViewDrawing.missing(view) + "\n\n" }
+        let face = PartFace(line: drawing.face.line, sections: drawing.face.sections)
+        return "**\(drawing.view.title)** (as of \(NativeTimestampFormat.plainZulu(drawing.ended ?? drawing.at)))\n\n"
+            + face.text(lineLimit: 4_000).split(separator: "\n").joined(separator: "  \n") + "\n\n"
     }
 
     private static func fileTimestamp(_ date: Date) -> String {

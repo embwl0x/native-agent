@@ -1,6 +1,6 @@
 import CoreGraphics
 import SwiftUI
-// Blueprint: | `FaceBesideOrBeneath.swift` | Placement of a row title beside or above its inline group: each part's own width measured once, its plan for a proposed width (beside or beneath, each part's offer and size) made once and held until the parts change, and each part placed by the plan of the proposal it is placed with, so the offer it was measured with |
+// Blueprint: | `FaceBesideOrBeneath.swift` | Placement of a row title beside or above its inline group or its choice: each part's own width measured once, its plan for a proposed width (beside or beneath, each part's offer and size) made once and held until the parts change, and each part placed by the plan of the proposal it is placed with, so the offer it was measured with |
 
 struct FaceBesideOrBeneath: Layout {
     let spacing: CGFloat

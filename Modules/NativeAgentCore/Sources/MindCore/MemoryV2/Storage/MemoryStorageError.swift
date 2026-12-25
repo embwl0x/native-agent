@@ -12,7 +12,6 @@ public enum MemoryStorageError: Error, LocalizedError {
     case embeddingEpochMismatch(expected: String, actual: String?)
     case embeddingActivationInvalid(EmbeddingActivationRefusal, String)
     case invalidTemporalEvidence(String)
-    case capacityExceeded
     case pinOrderExhausted
 
     public enum EmbeddingActivationRefusal: String, Sendable {
@@ -48,15 +47,10 @@ public enum MemoryStorageError: Error, LocalizedError {
                 nextCall: ToolFailureError.call("app", ["page": .string("memories")]),
                 code: "memory_dates_invalid", status: .refused,
                 instruction: "Correct the named date evidence in the original call.", recovery: .correctArguments)
-        case .capacityExceeded:
-            return ToolFailureError("The active memory limit cannot be met without archiving protected memories.", effects: .none,
-                nextCall: ToolFailureError.call("app", ["action": .string("memory.list")]),
-                code: "memory_capacity_reached", status: .refused,
-                instruction: "Review saved memories; leave this candidate unsaved unless you deliberately choose a memory to forget.", recovery: .inspect)
         case .pinOrderExhausted:
             return ToolFailureError("Memory pin ordering reached its integer limit.", effects: .none, owner: "memory store",
                 tap: "Memories ▸ Upkeep and details ▸ Advanced Diagnostics", code: "memory_pin_order_exhausted",
-                instruction: "Repair pin-order values in their existing order, preserving all memories and pins; freeing memory capacity cannot fix this.")
+                instruction: "Repair pin-order values in their existing order, preserving all memories and pins.")
         }
     }
 

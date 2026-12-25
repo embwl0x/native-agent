@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFaces.swift` | Face page registration, catalog and snapshot publication, with actor-held sources and demands; every snapshot it keeps and sends is marked (`PartFaces+Marks`) by the body's catalog answer once installed (`marks`, which marks what it already holds under new revisions); a reader leaving stops delivery and leaves the slot the Face holds, and only a page its owner removes leaves the feed |
+// Blueprint: | `PartFaces.swift` | Face page registration, catalog and snapshot publication, with actor-held sources and demands (when a page is read: `PartFaces+Looks`); every snapshot it keeps and sends is marked (`PartFaces+Marks`) by the body's catalog answer once installed (`marks`, which marks what it already holds under new revisions); a snapshot's revision only grows, so a reader can tell a reading as new as the one an act answered from; a reader leaving stops delivery and leaves the slot the Face holds, and only a page its owner removes leaves the feed |
 
 public actor PartFaces {
     public typealias Call = @Sendable (_ id: String, _ input: JSONValue, _ version: String) async -> PartCallResult<PartFace>
@@ -16,14 +16,27 @@ public actor PartFaces {
         public let chat: String?
         public let decided: Bool
         public let renderer: UUID?
-        public init(page: String, row: String, action: String, door: String, device: String?, chat: String?, decided: Bool, renderer: UUID? = nil) {
+        public let inHand: InHand?
+        public let shown: ShownRequest?
+        public let showing: String?
+        public init(page: String, row: String, action: String, door: String, device: String?, chat: String?, decided: Bool, renderer: UUID? = nil,
+                    inHand: InHand? = nil, shown: ShownRequest? = nil, showing: String? = nil) {
             self.page = page; self.row = row; self.action = action; self.door = door; self.device = device; self.chat = chat
             self.decided = decided
             self.renderer = renderer
+            self.inHand = inHand
+            self.shown = shown
+            self.showing = showing
         }
     }
     private(set) var run: Run?
-    public typealias Authority = @Sendable (PartFace.Call) -> Bool
+    public struct Mark: Sendable {
+        public let carries: Bool
+        public let looks: Bool
+        public let grants: Bool
+        public init(carries: Bool, looks: Bool, grants: Bool) { self.carries = carries; self.looks = looks; self.grants = grants }
+    }
+    public typealias Authority = @Sendable (PartFace.Call) -> Mark
     private(set) var authority: Authority?
     struct UndoKey: Hashable {
         let page: String; let row: String; let door: String; let device: String?; let renderer: UUID?
@@ -36,6 +49,7 @@ public actor PartFaces {
         let version: String?
     }
     var inverses: [UndoKey: Inverse] = [:]
+    var acts = FaceActLedger<FaceActOutcome>()
 
     public func releaseRenderer(_ renderer: UUID) async {
         inverses = inverses.filter { $0.key.renderer != renderer }
@@ -44,9 +58,24 @@ public actor PartFaces {
         await flush()
     }
 
+    public func layAhead(_ page: String) async {
+        await look(page: page)
+        guard !Task.isCancelled, let snapshot = snapshots[page] ?? reads[page]?.transient else { return }
+        publication.yield(.transient(page, snapshot))
+        await flush()
+    }
+
+    public func observePage(_ page: String, reader: UUID, renderer: UUID, seen: Bool) async {
+        viewers[reader, default: Viewer(renderer: renderer)].page = page
+        await observe(page: page, reader: reader, renderer: renderer, seen: false)
+        guard !Task.isCancelled, viewers[reader]?.renderer == renderer else { return }
+        if seen { _ = await setSeen(true, reader: reader, renderer: renderer) }
+        else { await look(page: page) }
+    }
+
     public func observe(page: String, reader: UUID, renderer: UUID, titleOnly: Bool = false, seen: Bool = true) async {
         publication.yield(.observe(page, snapshots[page] ?? reads[page]?.transient, reader, renderer, titleOnly))
-        if !titleOnly, seen { view(page, reader: reader, renderer: renderer) }
+        view(page, reader: reader, renderer: renderer, titleOnly: titleOnly, seen: seen)
         await flush()
     }
 
@@ -55,11 +84,23 @@ public actor PartFaces {
         unview([reader])
         await flush()
     }
-    var viewers: [UUID: (renderer: UUID, pages: Set<String>)] = [:]
+    struct Viewer {
+        let renderer: UUID
+        var pages: Set<String> = []
+        var visible: Set<String> = []
+        var page: String?
+    }
+    var viewers: [UUID: Viewer] = [:]
+    var looks: [Unit: Look] = [:]
+    var unsignalled: Set<Unit> = []
+    var lookers: [UUID: @Sendable (String) async -> Bool] = [:]
     var sight: (@Sendable (String) async -> Void)?
     var fed: (@Sendable (String, JSONValue) async throws -> JSONValue)?
     public typealias Read = @Sendable () async throws -> (face: PartFace, epoch: UInt64)
-    private var natives: [String: Read] = [:]
+    package typealias SourcedRead = @Sendable () async throws -> (face: PartFace, epoch: UInt64, sources: [String: [String]])
+    private var natives: [String: SourcedRead] = [:]
+    var parted: [String: PartedPage] = [:]
+    private var openings: [String: @Sendable () async -> Void] = [:]
     public struct Packet: Sendable {
         public let facts: JSONValue
         public let epoch: UInt64
@@ -81,6 +122,7 @@ public actor PartFaces {
     private var ownEpochs: [String: UInt64] = [:]
     private var holdsOwnPages = false
     public private(set) var snapshots: [String: PartFaceSnapshot] = [:]
+    private var lastRevision: UInt64 = 0
     private let dataRoot: URL
     private let call: Call
     struct PageRead {
@@ -182,7 +224,7 @@ public actor PartFaces {
         }
     }
 
-    private func observe() {
+    func observe() {
         guard !stopped, observers.isEmpty else { return }
         let changes = StoreChangeBus.shared.changes()
         keyringObservation = Task { [weak self] in
@@ -203,12 +245,14 @@ public actor PartFaces {
         let pages = snapshots.filter { _, snapshot in
             snapshot.drawnFace?.sections.contains { $0.block?.receiver?.hasPrefix("keyring:") == true } == true
         }.map(\.key)
-        for page in pages { await reproject(page: page) }
+        for page in pages {
+            if hasReader(page) { changed(page: page) } else { await reproject(page: page) }
+        }
     }
 
-    private func notebookChanged(_ part: String) async {
+    private func notebookChanged(_ part: String) {
         guard !stopped else { return }
-        for (page, claim) in own where claim == .success(part) { await refresh(page: page) }
+        for (page, claim) in own where claim == .success(part) { changed(page: page) }
     }
 
     isolated deinit {
@@ -216,6 +260,7 @@ public actor PartFaces {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         keyringObservation?.cancel()
         for task in refreshes.values { task.cancel() }
+        for look in looks.values { look.reading?.task.cancel() }
     }
 
     private func changed(_ path: String) async {
@@ -229,6 +274,11 @@ public actor PartFaces {
         if holdsOwnPages { await ownPages() }
         for (id, source) in sources where changedPart == nil || source.part == changedPart {
             guard !source.native else { continue }
+            if packets[id] != nil {
+                gate(id).write { drawnFrom.removeValue(forKey: id) }
+                changed(page: id)
+                continue
+            }
             let previous = refreshes[id]
             previous?.cancel()
             gate(id).write { drawnFrom.removeValue(forKey: id) }
@@ -241,11 +291,11 @@ public actor PartFaces {
     }
 
     func reproject(page id: String) async {
-        if packets[id] != nil { await refresh(page: id) }
+        if hasReader(id) { await refresh(page: id) }
         else if let current = sources[id] {
             _ = await sourceChanged(id: current.part, page: id, epoch: current.epoch, input: current.input,
                 unavailable: current.unavailable, owed: current.owed, levers: current.levers, keyLevers: current.keyLevers,
-                bound: current.bound)
+                bound: current.bound, readingSources: current.readingSources)
         }
     }
 
@@ -256,11 +306,12 @@ public actor PartFaces {
 
     @discardableResult
     public func sourceChanged(id part: String, page: String? = nil, epoch: UInt64, input: JSONValue, unavailable: String? = nil,
-        owed: Bool = false, levers: [PartFace.Section]? = nil, keyLevers: [PartFace.Section]? = nil, bound: Bool = false) async -> PartFaceSnapshot {
+        owed: Bool = false, levers: [PartFace.Section]? = nil, keyLevers: [PartFace.Section]? = nil, bound: Bool = false,
+        readingSources: [String: [String]] = [:]) async -> PartFaceSnapshot {
         observe()
         let id = page ?? part
         let source = Source(part: part, epoch: epoch, input: input, unavailable: unavailable, owed: owed, levers: levers, keyLevers: keyLevers,
-                            bound: bound)
+                            bound: bound, readingSources: readingSources)
         do {
             return try await gate(id).read({ try await projectSource(source, page: id) }, publish: {
                 self.publish($0, page: id, source: source)
@@ -319,7 +370,13 @@ public actor PartFaces {
         return snapshot
     }
 
-    private func publish(_ snapshot: PartFaceSnapshot, page id: String, source: Source? = nil) {
+    private func nextRevision() -> String {
+        lastRevision = max(lastRevision + 1, UInt64(Date().timeIntervalSince1970 * 1000))
+        let digits = String(lastRevision)
+        return String(repeating: "0", count: 20 - digits.count) + digits
+    }
+
+    func publish(_ snapshot: PartFaceSnapshot, page id: String, source: Source? = nil) {
         guard !stopped, !Task.isCancelled else { return }
         var snapshot = Self.marked(snapshot, authority)
         if let source { sources[id] = source }
@@ -329,7 +386,7 @@ public actor PartFaces {
             || last?.owed != snapshot.owed || last?.levers != snapshot.levers
             || last?.keyLevers != snapshot.keyLevers || last?.error != snapshot.error
             || last?.readingSources != snapshot.readingSources else { return }
-        snapshot.pageRevision = UUID().uuidString
+        snapshot.pageRevision = nextRevision()
         snapshots[id] = snapshot
         publication.yield(.snapshot(id, snapshot))
     }
@@ -339,40 +396,52 @@ public actor PartFaces {
         self.authority = authority
         for (id, snapshot) in snapshots where snapshot.face != nil || snapshot.levers != nil || snapshot.keyLevers != nil {
             var marked = Self.marked(snapshot, authority)
-            marked.pageRevision = UUID().uuidString
+            marked.pageRevision = nextRevision()
             snapshots[id] = marked
             publication.yield(.snapshot(id, marked))
         }
     }
 
-    public func register(page id: String, read: @escaping Read) {
+    func hasReader(_ id: String) -> Bool { natives[id] != nil || packets[id] != nil || parted[id] != nil }
+
+    package func register(page id: String, signalled: Bool = true, sourced read: @escaping SourcedRead) {
         natives[id] = read
+        if !signalled { unsignalled.insert(Unit(page: id)) }
         stemPages.insert(id)
     }
 
-    public func register(page id: String, part: String, read: @escaping PacketRead) {
+    public func register(page id: String, part: String, signalled: Bool = true, read: @escaping PacketRead) {
         packets[id] = (part, read)
+        if !signalled { unsignalled.insert(Unit(page: id)) }
         stemPages.insert(id)
     }
 
     public func register(page id: String) {
-        stemPages.insert(id)
+        claimStem(id)
     }
 
+    func claimStem(_ id: String) { stemPages.insert(id) }
+
+    public func opens(page id: String, reading: @escaping @Sendable () async -> Void) { openings[id] = reading }
+
+    func readOpening(page id: String) async { await openings[id]?() }
+
     public func publishTransient(page id: String, subject: String, version: String? = nil, face: PartFace,
-                                 levers: [PartFace.Section], presentingTurn: String? = nil, leaving: Bool = false, glass: GlassLook? = nil) {
+                                 levers: [PartFace.Section], presentingTurn: String? = nil, leaving: Bool = false, glass: GlassLook? = nil,
+                                 host: ViewHost? = nil, line: ViewLine? = nil) {
         guard !stopped, !Task.isCancelled else { return }
         gate(id).write {
             let snapshot = PartFaceSnapshot(part: subject, version: version, sourceEpoch: 0, status: .ready,
                 face: Self.marked(face, authority), error: nil, owed: false, levers: Self.marked(levers, authority),
-                pageRevision: UUID().uuidString, presentingTurn: presentingTurn, leaving: leaving ? true : nil, glass: glass)
+                pageRevision: nextRevision(), presentingTurn: presentingTurn, leaving: leaving ? true : nil, glass: glass,
+                host: host, line: line)
             reads[id]?.transient = snapshot
             publication.yield(.transient(id, snapshot))
         }
     }
 
-    public func retireTransient(page id: String) async {
-        guard let read = reads.removeValue(forKey: id) else { return }
+    public func retireTransient(page id: String, version: String? = nil) async {
+        guard version == nil || reads[id]?.transient?.version == version, let read = reads.removeValue(forKey: id) else { return }
         read.gate.write { publication.yield(.transient(id, nil)) }
         await flush()
     }
@@ -380,7 +449,7 @@ public actor PartFaces {
     public enum Drawer: Sendable, Equatable { case part(String), stem }
 
     public func drawer(page id: String) -> Drawer? {
-        if natives[id] != nil { return .stem }
+        if natives[id] != nil || parted[id] != nil { return .stem }
         if let part = packets[id]?.part { return .part(part) }
         if let source = sources[id], !source.native { return .part(source.part) }
         return nil
@@ -400,35 +469,20 @@ public actor PartFaces {
             bound: true, readingSources: packet.readingSources)
     }
 
-    @discardableResult
-    public func refresh(page id: String) async -> PartFaceSnapshot? {
-        if let demand = itemDemands[id] {
-            let owner = currentSnapshot(demand.page) ?? demand.snapshot
-            do {
-                return try await readPresentation(page: demand.page, item: demand.item, request: demand.request,
-                                                  stampRevision: demand.parentRevision != nil, refreshing: true)
-            } catch is CancellationError {
-                return .init(part: owner.part, version: owner.version, sourceEpoch: owner.sourceEpoch, status: .failed, face: nil,
-                             error: .init(code: "cancelled", message: "The page read was cancelled."), owed: owner.owed)
-            } catch {
-                return .init(part: owner.part, version: owner.version, sourceEpoch: owner.sourceEpoch,
-                    status: .failed, face: nil, error: (error as? PartCallError) ?? .init(code: "read_failed", message: error.localizedDescription),
-                    owed: owner.owed)
-            }
-        }
-        observe()
-        let failure: PartCallError?
+    func refusal(page id: String) -> PartFaceSnapshot? {
+        let failure: PartCallError
         if let inventoryFailure = ownPageFailure, own[id] != nil || !stemPages.contains(id) && reads[id]?.transient == nil {
             failure = inventoryFailure
         }
         else if case .failure(let claimFailure)? = own[id] { failure = claimFailure }
-        else { failure = nil }
-        if let failure {
-            let snapshot = PartFaceSnapshot(part: id, version: nil, sourceEpoch: ownEpochs[id] ?? 0,
-                status: .failed, face: nil, error: failure, owed: true)
-            gate(id).write { publish(snapshot, page: id) }
-            return snapshot
-        }
+        else { return nil }
+        let snapshot = PartFaceSnapshot(part: id, version: nil, sourceEpoch: ownEpochs[id] ?? 0,
+            status: .failed, face: nil, error: failure, owed: true)
+        gate(id).write { publish(snapshot, page: id) }
+        return snapshot
+    }
+
+    func read(page id: String) async -> PartFaceSnapshot? {
         if let read = natives[id] {
             return await readNative(page: id, at: sources[id]?.epoch ?? 0, owed: sources[id]?.owed ?? false, read: read)
         }
@@ -453,10 +507,8 @@ public actor PartFaces {
         } catch let superseded as Superseded {
             return superseded.reading
         } catch is CancellationError {
-            return .init(part: reader.part, version: nil, sourceEpoch: floor, status: .failed, face: nil,
-                         error: .init(code: "cancelled", message: "The page read was cancelled."), owed: owed)
-        }
-        catch {
+            return cancelled(page: id)
+        } catch {
             return .init(part: reader.part, version: nil, sourceEpoch: floor, status: .failed, face: nil,
                          error: (error as? PartCallError) ?? .init(code: "read_failed", message: error.localizedDescription), owed: owed)
         }
@@ -538,8 +590,10 @@ public actor PartFaces {
                     return Packet(facts: try await fed(page, packet.facts), epoch: packet.epoch)
                 })
             }
-            if claimed[page] == nil, !stemPages.contains(page) { publishRemoval(page) }
-            Task { [weak self] in await self?.refresh(page: page) }
+            if claimed[page] == nil, !stemPages.contains(page) {
+                looks[Unit(page: page)]?.moved = true
+                publishRemoval(page)
+            } else { self.changed(page: page) }
         }
     }
 
@@ -565,10 +619,12 @@ public actor PartFaces {
         try await read()
     }
 
-    @concurrent nonisolated private static func project(page id: String, at floor: UInt64, owed: Bool, read: Read) async throws -> PartFaceSnapshot {
+    @concurrent nonisolated private static func project(page id: String, at floor: UInt64, owed: Bool, read: SourcedRead) async throws -> PartFaceSnapshot {
         do {
-            let (face, epoch) = try await readOffMain(read)
-            return .init(part: id, version: "native", sourceEpoch: epoch, status: .ready, face: face, error: nil, owed: owed)
+            let (face, epoch, sources) = try await readOffMain(read)
+            var snapshot = PartFaceSnapshot(part: id, version: "native", sourceEpoch: epoch, status: .ready, face: face, error: nil, owed: owed)
+            snapshot.readingSources = sources
+            return snapshot
         } catch is CancellationError { throw CancellationError() }
         catch {
             return .init(part: id, version: "native", sourceEpoch: floor, status: .failed, face: nil,
@@ -576,8 +632,7 @@ public actor PartFaces {
         }
     }
 
-    private func readNative(page id: String, at floor: UInt64, owed: Bool, read: @escaping Read) async -> PartFaceSnapshot {
-        observe()
+    private func readNative(page id: String, at floor: UInt64, owed: Bool, read: @escaping SourcedRead) async -> PartFaceSnapshot {
         do {
             return try await gate(id).read({
                 let snapshot = try await Self.project(page: id, at: floor, owed: owed, read: read)
@@ -619,7 +674,6 @@ public actor PartFaces {
         let page: String
         let item: String
         let request: FaceReadRequest
-        let parentRevision: String?
         let snapshot: PartFaceSnapshot
     }
     var itemDemands: [String: ItemDemand] = [:]
@@ -636,6 +690,7 @@ public actor PartFaces {
         itemDemands = itemDemands.filter { $0.value.page != id }
         drawnFrom.removeValue(forKey: id)
         gate(id).write { snapshots.removeValue(forKey: id) }
+        looks[Unit(page: id)]?.moved = true
         publishRemoval(id)
         if let task { await settle { await task.value } }
     }
@@ -645,13 +700,17 @@ public actor PartFaces {
         itemDemands.removeAll()
         items.removeAll()
         itemClaims.removeAll()
+        parted.removeAll()
         stopped = true
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
         observers = []
         let tasks = Array(refreshes.values)
             + (keyringObservation.map { [$0] } ?? [])
+        let readings = looks.values.compactMap { $0.reading?.task }
+        looks.removeAll()
         keyringObservation = nil
         for task in tasks { task.cancel() }
+        for reading in readings { reading.cancel() }
         refreshes.removeAll()
         for id in sources.keys { gate(id).write { snapshots.removeValue(forKey: id) } }
         sources.removeAll()
@@ -659,7 +718,10 @@ public actor PartFaces {
         publication.finish()
         let publishing = publishing
         return Task.detached {
-            await settle { for task in tasks { await task.value } }
+            await settle {
+                for task in tasks { await task.value }
+                for reading in readings { _ = await reading.value }
+            }
             await publishing.value
         }
     }

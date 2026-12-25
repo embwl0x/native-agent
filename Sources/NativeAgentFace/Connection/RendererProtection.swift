@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import NativeAgentShared
 import Observation
-// Blueprint: | `RendererProtection.swift` | Whole-renderer protected windows, lifecycle notifications, ordered acknowledged publication and the HUD panels yielding to the agent's pointer until it is done or the panel folds or closes |
+// Blueprint: | `RendererProtection.swift` | Whole-renderer protected windows, lifecycle notifications, ordered acknowledged publication (one report under way and at most one after it, read as it goes, so a window being moved sends where it is and never where it was) and the HUD panels that yield to the agent's pointer, only those it would press on, each put back at its own depth when it is done unless it closed meanwhile |
 
 @MainActor
 @Observable
@@ -22,22 +22,17 @@ final class RendererProtection {
     private var observers: [NSObjectProtocol] = []
     private var submitted: ProtectedWindowsReport?
     private var publication: Task<Void, Error>?
+    private var queued: Task<Void, Error>?
     private var jobs: [UUID: Task<Void, Error>] = [:]
     private var connected = false
     var isConnected: Bool { connected }
     private var pointerPasses: Set<UUID> = []
     private var passing = false
-    private var yielding: [NSWindow] = []
-
-    static let released = Notification.Name("RendererProtection.released")
+    private var yielding: [HUDPanel] = []
 
     func yields(_ window: NSWindow) -> Bool { yielding.contains { $0 === window } }
 
-    func release(_ window: NSWindow) {
-        guard yields(window) else { return }
-        yielding.removeAll { $0 === window }
-        NotificationCenter.default.post(name: Self.released, object: window)
-    }
+    func release(_ window: NSWindow) { yielding.removeAll { $0 === window } }
 
     private static var hudWindows: [NSWindow] {
         NSApp.windows.filter { ($0 is HUDPanel || $0 === HUDGhost.window) && $0.isVisible }
@@ -61,13 +56,13 @@ final class RendererProtection {
         guard point.x.isFinite, point.y.isFinite else { throw FaceWireError.invalidFeedOrder }
         let report = try snapshot()
         if let primary = NSScreen.screens.first {
-            for window in NSApp.windows where window.isVisible && !window.isMiniaturized && !window.ignoresMouseEvents && window !== shotgun
-                && !(window is HUDPanel) {
-                if window.windowNumber == NSWindow.windowNumber(at: NSPoint(x: point.x, y: primary.frame.height - point.y),
-                                                                belowWindowWithWindowNumber: 0) {
-                    throw WireFailure(code: "person_window_at_pointer", message: "A NativeAgent window covers my pointer target.",
-                        cause: "Move that window aside, or enable Shotgun before continuing Mac input.", effects: .none)
-                }
+            let target = NSWindow.windowNumber(at: NSPoint(x: point.x, y: primary.frame.height - point.y), belowWindowWithWindowNumber: 0)
+            if NSApp.windows.contains(where: { window in
+                window.windowNumber == target && window.isVisible && !window.isMiniaturized && !window.ignoresMouseEvents
+                    && window !== shotgun && !(window is HUDPanel)
+            }) {
+                throw WireFailure(code: "person_window_at_pointer", message: "A NativeAgent window covers my pointer target.",
+                    cause: "Move that window aside, or enable Shotgun before continuing Mac input.", effects: .none)
             }
         }
         let hud = Self.hudWindows
@@ -83,7 +78,11 @@ final class RendererProtection {
         shotgun?.ignoresMouseEvents = passing
         if passing, let primary = NSScreen.screens.first {
             let cocoa = NSPoint(x: point.x, y: primary.frame.height - point.y)
-            for panel in hud where panel is HUDPanel && panel.frame.contains(cocoa) {
+            for case let panel as HUDPanel in hud where panel.frame.contains(cocoa) {
+                guard HUDTouch.takes(panel, cocoa) else {
+                    panel.ignoresMouseEvents = true
+                    continue
+                }
                 yielding.append(panel)
                 panel.orderOut(nil)
             }
@@ -101,7 +100,8 @@ final class RendererProtection {
     private func endYield() {
         let passed = yielding
         yielding.removeAll()
-        for panel in passed where HUDController.shared.isOn { panel.orderFrontRegardless() }
+        let hud = HUDController.shared
+        if hud.isOn { passed.sorted { hud.rank($0) < hud.rank($1) }.forEach { hud.layer($0) } }
         HUDTouch.shared.follow()
     }
 
@@ -165,7 +165,7 @@ final class RendererProtection {
     }
 
     func publishAndWait() async throws {
-        let task = try enqueue(snapshot())
+        let task = try enqueue()
         try await task.value
         try Task.checkCancellation()
     }
@@ -179,6 +179,7 @@ final class RendererProtection {
         for job in jobs.values { job.cancel() }
         jobs.removeAll()
         publication = nil
+        queued = nil
         submitted = nil
         for token in observers { NotificationCenter.default.removeObserver(token) }
         observers.removeAll()
@@ -200,7 +201,7 @@ final class RendererProtection {
     func publish() {
         guard connected, client?.connectionID != nil else { return }
         do {
-            _ = try enqueue(snapshot())
+            _ = try enqueue()
         } catch { ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "protect this window") }
     }
 
@@ -236,35 +237,42 @@ final class RendererProtection {
         return .init(connection: connection, windows: report.sorted { $0.number < $1.number })
     }
 
-    private func enqueue(_ report: ProtectedWindowsReport) throws -> Task<Void, Error> {
-        guard connected, let client else { throw FaceWireError.disconnected }
+    private func enqueue() throws -> Task<Void, Error> {
+        let report = try snapshot()
+        if let queued { return queued }
         if submitted == report, let publication { return publication }
         let preceding = publication
         let id = UUID()
-        let task = Task { @MainActor [weak self, weak client] in
+        let task = Task { @MainActor [weak self] in
             defer { self?.jobs.removeValue(forKey: id) }
             if let preceding { _ = await preceding.result }
             try Task.checkCancellation()
-            guard let self, let client, self.connected, self.client === client, client.connectionID == report.connection else {
-                throw FaceWireError.disconnected
-            }
-            do {
-                switch try await client.act(.reportProtectedWindows(report)) {
-                case .acknowledged: return
-                case .failed(let failure), .refused(let failure): throw failure
-                default:
-                    throw WireFailure(code: "window_protection_unconfirmed", message: "I did not acknowledge this window's protection.",
-                        cause: "Keep protected entry closed until its registration is acknowledged.", effects: .unknown)
-                }
-            } catch is CancellationError { throw CancellationError() }
-            catch {
-                ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "protect this window")
-                throw error
-            }
+            try await self?.send()
         }
         jobs[id] = task
-        submitted = report
+        queued = task
         publication = task
         return task
+    }
+
+    private func send() async throws {
+        queued = nil
+        do {
+            let report = try snapshot()
+            guard submitted != report else { return }
+            guard let client else { throw FaceWireError.disconnected }
+            submitted = report
+            switch try await client.act(.reportProtectedWindows(report)) {
+            case .acknowledged: return
+            case .failed(let failure), .refused(let failure): throw failure
+            default:
+                throw WireFailure(code: "window_protection_unconfirmed", message: "I did not acknowledge this window's protection.",
+                    cause: "Keep protected entry closed until its registration is acknowledged.", effects: .unknown)
+            }
+        } catch {
+            submitted = nil
+            if !(error is CancellationError) { ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "protect this window") }
+            throw error
+        }
     }
 }

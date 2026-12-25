@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import MindCore
 import DeskCore
 import SenseCore
@@ -12,28 +13,22 @@ extension NativeCognitionRuntime {
         to: Date,
         dataRoot: URL
     ) async -> CognitiveCueRead<[String]> {
-        async let deskRead = Result { try await DeskStore(dataRoot: dataRoot).liveState() }
-        var items: [String] = []
-        var unreadable: [String] = []
-        let deskState: DeskState?
-        switch await deskRead {
-        case .success(let state): deskState = state
-        case .failure(let error): deskState = nil; unreadable.append("the Desk (\(error.localizedDescription))")
-        }
-        let inGap: (Date?) -> Bool = { date in date.map { $0 > from && $0 <= to } ?? false }
+        let state: DeskState
+        do { state = try await DeskStore(dataRoot: dataRoot).liveState() }
+        catch { return CognitiveCueRead([], unreadable: ["the Desk (\(error.localizedDescription))"]) }
 
-        if let state = deskState {
-            let done = state.items
-                .filter {
-                    $0.status == .done && inGap($0.closedAt.flatMap(DeskClock.parseISO)) && isRealTitle($0.title)
-                        && Self.deskProvenanceTrusted($0, trusts: { PeerTrust.ownerTrusts($0, dataRoot: dataRoot) })
-                }
-                .sorted { ($0.closedAt ?? "") > ($1.closedAt ?? "") }
-            if let first = done.first {
-                items.append("Desk \"\(clipped(first.title, 70))\" done" + (done.count > 1 ? " (+\(done.count - 1) more)" : ""))
-            }
+        var latest: (title: String, at: Date)?
+        var count = 0
+        for item in state.items where item.status == .done {
+            guard let at = item.closedAt.flatMap(DeskClock.parseISO), at > from, at <= to, isRealTitle(item.title),
+                  deskProvenanceTrusted(item, trusts: { PeerTrust.ownerTrusts($0, dataRoot: dataRoot) }) else { continue }
+            count += 1
+            if let latest, latest.at >= at { continue }
+            latest = (item.title, at)
         }
-        return CognitiveCueRead(items, unreadable: unreadable)
+        guard let latest else { return CognitiveCueRead([]) }
+        let more = count > 1 ? " (+\(count - 1) more)" : ""
+        return CognitiveCueRead(["Desk \"\(clipped(latest.title, 70))\" done" + more])
     }
 
     nonisolated static func deskProvenanceTrusted(_ item: DeskItem, trusts: (String) -> Bool) -> Bool {
@@ -44,8 +39,8 @@ extension NativeCognitionRuntime {
     }
 
     nonisolated static func isRealTitle(_ title: String) -> Bool {
-        title.count >= 8
-            && title.range(of: #"peer:|[0-9a-f]{8}-[0-9a-f]{4}|\btest\b|delete me"#,
+        title.utf8.count >= 8
+            && title.range(of: #"peer:|[0-9a-f]{8}-[0-9a-f]{4}"#,
                            options: [.regularExpression, .caseInsensitive]) == nil
     }
 
@@ -53,7 +48,6 @@ extension NativeCognitionRuntime {
     nonisolated static func clipped(_ text: String, _ limit: Int) -> String {
         let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard flat.count > limit else { return flat }
-        let cut = flat.prefix(limit - 1)
-        return (cut.lastIndex(of: " ").map { String(cut[..<$0]) } ?? String(cut)) + "…"
+        return String(TextBoundary.words(flat.prefix(limit - 1))) + "…"
     }
 }

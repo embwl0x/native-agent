@@ -117,7 +117,7 @@ extension MacSyncEngine {
         }
         var payload = skips
         payload["_version"] = "1"
-        payload["_observedAt"] = ISO8601DateFormatter().string(from: Date())
+        payload["_observedAt"] = NativeTimestampFormat.plainZulu(Date())
         do {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .prettyPrinted]

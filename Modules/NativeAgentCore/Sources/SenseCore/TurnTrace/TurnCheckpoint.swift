@@ -1,12 +1,22 @@
+import Darwin
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import Synchronization
-// Blueprint: | `TurnCheckpoint.swift` | Persisted checkpoint and turn identity for interrupted work |
+// Blueprint: | `TurnCheckpoint.swift` | Persisted checkpoint and turn identity for interrupted work; which turns have one is read from disk once in a life and kept by every write, removal and setting aside |
 
 public struct TurnCheckpoint: Codable, Sendable, Equatable {
-    private static let stateDirectoryLock = Mutex(())
+    private struct Standing: Sendable {
+        var turns: [String: Set<String>] = [:]
+        var unread: [String: any Error] = [:]
+    }
+
+    private static let standing = Mutex<[String: Standing]>([:])
+
+    struct Damaged: LocalizedError {
+        let errorDescription: String?
+    }
 
     public struct HiddenInput: Codable, Sendable, Equatable {
         public var persona: String?
@@ -19,24 +29,36 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
         public let ownedSessionID: String?
         public let questionRunID: String?
         public let verifiedSessionID: String?
+        public let inHand: InHand?
+        public let fresh: Bool?
 
         public init(origin: JSONValue?, attachments: [MultimodalAttachment], completion: JSONValue?,
                     queryUserMessage: String?, threadKind: ChatThreadKind?, ownedSessionID: String?,
-                    questionRunID: String?, verifiedSessionID: String?, attribution: MessageAttribution? = nil) {
+                    questionRunID: String?, verifiedSessionID: String?, attribution: MessageAttribution? = nil, inHand: InHand? = nil,
+                    fresh: Bool? = nil) {
             self.attribution = attribution
             self.origin = origin; self.attachments = attachments; self.completion = completion
             self.queryUserMessage = queryUserMessage; self.threadKind = threadKind; self.ownedSessionID = ownedSessionID
             self.questionRunID = questionRunID; self.verifiedSessionID = verifiedSessionID
+            self.inHand = inHand; self.fresh = fresh
         }
     }
 
     public struct ReplyChoice: Codable, Sendable, Equatable {
         public let path: String
         public var fromTurnImage: Bool
+        public let wordsBefore: Int?
+        public package(set) var shape: ThingShape?
+        package var made: Made?
 
-        package init(path: String, fromTurnImage: Bool) {
+        package typealias Made = MadeVersion
+
+        package init(path: String, fromTurnImage: Bool, wordsBefore: Int? = nil, shape: ThingShape? = nil, made: Made? = nil) {
             self.path = path
             self.fromTurnImage = fromTurnImage
+            self.wordsBefore = wordsBefore
+            self.shape = shape
+            self.made = made
         }
 
         public init(from decoder: any Decoder) throws {
@@ -45,7 +67,10 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
                 return
             }
             let fields = try decoder.container(keyedBy: CodingKeys.self)
-            self.init(path: try fields.decode(String.self, forKey: .path), fromTurnImage: try fields.decode(Bool.self, forKey: .fromTurnImage))
+            self.init(path: try fields.decode(String.self, forKey: .path), fromTurnImage: try fields.decode(Bool.self, forKey: .fromTurnImage),
+                      wordsBefore: try fields.decodeIfPresent(Int.self, forKey: .wordsBefore),
+                      shape: try fields.decodeIfPresent(ThingShape.self, forKey: .shape),
+                      made: try fields.decodeIfPresent(Made.self, forKey: .made))
         }
     }
 
@@ -62,10 +87,12 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     public let replyRoute: [String: JSONValue]
     public let fileAccess: String
     public var modelAdmission: ModelAdmission?
+    public var modelSurface: String?
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
     public let capabilityProfile: String?
     public var peerSources: [String]?
     public var answeredPeers: [String]?
+    package var answeringCards: [String: String]?
     public var replyChoices: [ReplyChoice]?
     public let commandSignatureVerified: Bool?
     public let declaredRemote: Bool?
@@ -74,7 +101,11 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     public var replacementUserMessageID: String?
     public var replacementAssistantMessageID: String?
     public var careWakes: JSONValue?
+    package var ownWork: Bool?
     package var attentionBatchID: String?
+    package var outstandingJobs: Set<String>?
+    package var pendingMessageRuns: Set<String>?
+    package var messagesConfirmedAt: Date?
     package var attentionDeliveries: Set<String>?
     public var keptProse = ""
     public var workingCommentaryCharacters = 0
@@ -90,6 +121,14 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
 
     package func canRetire(confirmingProse: Bool = false, savedReply: String? = nil) -> Bool {
         keptProse.isEmpty || confirmingProse || savedReply?.hasPrefix(keptProse) == true
+    }
+
+    package func arrivalTurns(among runs: Set<String>? = nil) -> Set<String> {
+        Set((log ?? []).compactMap { entry -> String? in
+            guard let arrival = entry.objectValue?["arrival"]?.objectValue, let run = arrival["run"]?.stringValue,
+                  runs?.contains(run) != false, arrival["attentionBatch"] == nil else { return nil }
+            return arrival["turn"]?.stringValue
+        })
     }
 
     package func attentionArrivals() throws -> [(id: String, runID: String, turnID: String, words: String)] {
@@ -147,12 +186,16 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
     }
 
     public func write(dataRoot: URL) throws {
-        try Self.stateDirectoryLock.withLock { _ in
+        try Self.standing.withLock { standing in
             let path = try Self.path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
             try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
             var record = self
             record.updatedAt = Date()
-            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(record), to: path)
+            do { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(record), to: path) } catch {
+                standing[Self.key(dataRoot)] = nil
+                throw error
+            }
+            standing[Self.key(dataRoot)]?.turns[sessionId, default: []].insert(turnId)
         }
     }
 
@@ -161,40 +204,87 @@ public struct TurnCheckpoint: Codable, Sendable, Equatable {
         let data: Data
         do { data = try Data(contentsOf: path) }
         catch let error as CocoaError where error.isFileAbsent { return nil }
-        var record = try JSONDecoder().decode(Self.self, from: data)
-        guard record.sessionId == sessionId, record.turnId == turnId else { throw CocoaError(.fileReadCorruptFile) }
+        var record: Self
+        do { record = try JSONDecoder().decode(Self.self, from: data) }
+        catch { throw Damaged(errorDescription: error.localizedDescription) }
+        guard record.sessionId == sessionId, record.turnId == turnId else {
+            throw Damaged(errorDescription: "It holds another turn's identity.")
+        }
         if try !DataRootLife.isCurrent(record.lifeID, in: dataRoot) { record.stoppedReason = DataRootLife.stoppedReason }
         return record
     }
 
     public static func turnIds(dataRoot: URL, sessionId: String) throws -> [String] {
-        let directory = try path(dataRoot: dataRoot, sessionId: sessionId, turnId: "checkpoint").deletingLastPathComponent()
-        let files: [URL]
-        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
-        catch let error as CocoaError where error.isFileAbsent { return [] }
-        return files
-            .filter { $0.lastPathComponent.hasPrefix("turn-") && $0.pathExtension == "json" }
-            .map { String($0.deletingPathExtension().lastPathComponent.dropFirst(5)) }
+        _ = try path(dataRoot: dataRoot, sessionId: sessionId, turnId: "checkpoint")
+        return try standing.withLock { standing in
+            let read = try Self.read(dataRoot, &standing)
+            if let error = read.unread[sessionId] { throw error }
+            return read.turns[sessionId]?.sorted() ?? []
+        }
+    }
+
+    package static func unfinished(dataRoot: URL) throws -> (turns: [(sessionId: String, turnId: String)], unread: [String: any Error]) {
+        let read = try standing.withLock { try Self.read(dataRoot, &$0) }
+        return (read.turns.sorted { $0.key < $1.key }.flatMap { session, turns in turns.sorted().map { (sessionId: session, turnId: $0) } }, read.unread)
+    }
+
+    private static func key(_ dataRoot: URL) -> String { dataRoot.resolvingSymlinksInPath().standardizedFileURL.path }
+
+    private static func read(_ dataRoot: URL, _ standing: inout [String: Standing]) throws -> Standing {
+        let key = key(dataRoot)
+        if let known = standing[key], known.unread.isEmpty { return known }
+        let folder = dataRoot.appendingPathComponent("chat/session_state").path
+        var read = Standing()
+        let sessions: [String]
+        do { sessions = try FileManager.default.contentsOfDirectory(atPath: folder) }
+        catch let error as CocoaError where error.isFileAbsent { sessions = [] }
+        for session in sessions where NativeAgentChatSessionID.normalizedPathComponent(session) == session {
+            do {
+                var info = stat()
+                guard unsafe lstat(folder + "/" + session, &info) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                guard info.st_mode & S_IFMT == S_IFDIR else { continue }
+                let turns = try FileManager.default.contentsOfDirectory(atPath: folder + "/" + session)
+                    .filter { $0.hasPrefix("turn-") && $0.hasSuffix(".json") }.map { String($0.dropFirst(5).dropLast(5)) }
+                if !turns.isEmpty { read.turns[session] = Set(turns) }
+            } catch { read.unread[session] = error }
+        }
+        standing[key] = read
+        return read
     }
 
     static func pruneStateIfNoCheckpoints(dataRoot: URL, sessionId: String, prune: () throws -> Bool) throws -> Bool {
-        try stateDirectoryLock.withLock { _ in
-            guard try turnIds(dataRoot: dataRoot, sessionId: sessionId).isEmpty else { return false }
+        _ = try path(dataRoot: dataRoot, sessionId: sessionId, turnId: "checkpoint")
+        return try standing.withLock { standing in
+            let read = try Self.read(dataRoot, &standing)
+            guard read.turns[sessionId]?.isEmpty != false, read.unread[sessionId] == nil else { return false }
             return try prune()
         }
     }
 
     public func remove(dataRoot: URL) throws {
-        if sessionId == Attention.stream, let current = try Self.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId) {
+        guard pendingMessageRuns == nil else {
+            throw PersistenceCoreError.ioFailure("This turn still holds messages whose delivery has not been saved in the conversation.")
+        }
+        if sessionId == Attention.stream || attentionDeliveries?.isEmpty == false,
+           let current = try Self.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId) {
             guard current.runId == runId, try !Attention.requiresSettlement(current, dataRoot: dataRoot) else {
                 throw PersistenceCoreError.ioFailure("The checkpoint still holds unsettled attention or changed run identity.")
             }
         }
         let path = try Self.path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
-        do { try FileManager.default.removeItem(at: path) }
-        catch let error as CocoaError where error.isFileAbsent {}
-        RepairOwed.settle(dataRoot, operation: AbandonedTurnReconciler.operation(sessionId: sessionId, turnId: turnId),
-            evidence: .init(source: "chat/session_state", id: "retired:" + turnId))
+        try Self.standing.withLock { standing in
+            do { try FileManager.default.removeItem(at: path) }
+            catch let error as CocoaError where error.isFileAbsent {}
+            standing[Self.key(dataRoot)]?.turns[sessionId]?.remove(turnId)
+        }
+    }
+
+    static func setAside(dataRoot: URL, sessionId: String, turnId: String) throws {
+        let path = try path(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
+        try standing.withLock { standing in
+            try FileManager.default.moveItem(at: path, to: path.appendingPathExtension("unreadable"))
+            standing[key(dataRoot)]?.turns[sessionId]?.remove(turnId)
+        }
     }
 
 }

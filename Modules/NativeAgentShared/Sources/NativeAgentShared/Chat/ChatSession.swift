@@ -25,6 +25,26 @@ public struct ChatSession: Identifiable, Codable, Hashable, Sendable {
     public var threadKind: String? = nil
     public var helperID: String? = nil
     public var isWorkingConversation: Bool? = nil
+    public var workOpening: WorkOpening?
+
+    public struct WorkOpening: Codable, Hashable, Sendable {
+        public let session: String
+        public let run: String
+        public let message: String?
+
+        public init(session: String, run: String, message: String?) {
+            (self.session, self.run, self.message) = (session, run, message)
+        }
+    }
+
+    public static func opening(of room: String, among sessions: [ChatSession]) -> TranscriptQuietLine? {
+        guard let link = sessions.first(where: { $0.id == room })?.workOpening else { return nil }
+        guard let id = link.message, !id.isEmpty, !id.contains("/"),
+              sessions.contains(where: { $0.id == link.session && $0.archived != true && $0.helperID == nil && $0.messageCount != 0 }) else {
+            return TranscriptQuietLine(id: "work-opening", words: "I can’t open the original exchange here.")
+        }
+        return TranscriptQuietLine(id: "work-opening", words: "What started this work", place: "message:" + link.session + "/" + id)
+    }
 
     public init(
         id: String, title: String, source: String? = nil, sourceKey: String? = nil,
@@ -81,6 +101,7 @@ public struct ChatSession: Identifiable, Codable, Hashable, Sendable {
         transcriptGeneration = try c.decodeIfPresent(Int.self, forKey: .transcriptGeneration)
         threadKind = try c.decodeIfPresent(String.self, forKey: .threadKind)
         helperID = try c.decodeIfPresent(String.self, forKey: .helperID)
+        workOpening = try c.decodeIfPresent(WorkOpening.self, forKey: .workOpening)
         isWorkingConversation = try c.decodeIfPresent(Bool.self, forKey: .isWorkingConversation)
     }
 }

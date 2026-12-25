@@ -6,7 +6,7 @@ struct DoorDecodeError: Error {
     let accepted: String
 
     var failure: ToolFailureError {
-        ToolFailureError("\(path) must be \(accepted). Nothing ran.", argumentPath: path, accepted: accepted,
+        ToolFailureError("\(path.hasPrefix("$") ? "args" + path.dropFirst() : path) must be \(accepted). Nothing ran.", argumentPath: path, accepted: accepted,
                          effects: .none, code: "invalid_arguments", status: .refused)
     }
 }

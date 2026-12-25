@@ -15,7 +15,7 @@ struct DeskSetCadenceArgs: DoorArgs {
     let refreshSources: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        handle = try door.string(DeskUpdateItemArgs.handleField)!
+        handle = try door.thingID(DeskUpdateItemArgs.handleField)!
         mode = try door.string(Self.modeField)!
         interval = try door.string(Self.intervalField)
         staleAfter = try door.string(Self.staleAfterField)

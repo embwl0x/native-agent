@@ -6,7 +6,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `PartWakeCoordinator+Execution.swift` | Admit and run parts and habits, retain receipts and pass on requests for judgment from held wakes |
+// Blueprint: | `PartWakeCoordinator+Execution.swift` | Admit and run parts and habits, retain receipts and pass on a request for judgment from any wake |
 
 extension PartWakeCoordinator {
     static func run(_ file: AbilityStore.File, input: [String: JSONValue], dataRoot: URL, origin: AbilityStore.WakeOrigin,
@@ -21,16 +21,9 @@ extension PartWakeCoordinator {
             .with(\.abilityRunSource, .wake(part: file.id, origin: origin, delivery: delivery))
         let readOnly: Bool
         do {
-            if taint.hasUnansweredEffectSources(dataRoot: turn.dataRoot) { readOnly = try Self.readsOnly(file, dataRoot: dataRoot) }
-            else { readOnly = false }
+            readOnly = try taint.hasUnansweredEffectSources(dataRoot: turn.dataRoot) && Self.readsOnly(file, dataRoot: dataRoot)
         }
         catch {
-            await RepairOwed.owe(dataRoot, id: "wake-classification:" + wake, kind: .run,
-                operation: "wake.classification:\(file.id)", owner: "abilities/\(file.id)",
-                words: """
-                    Wake admission could not read the action catalog: \(error.localizedDescription). Repair the catalog before this part handles another \
-                    peer-steered wake.
-                    """).value
             let refused: JSONValue = .object(["status": .string(file.kind == .part ? "refused" : "unavailable"),
                 "checker": .string("wake_admission"),
                 "reason": .string("action_catalog_unavailable"), "detail": .string(error.localizedDescription), "effects": .string("none"),
@@ -39,6 +32,7 @@ extension PartWakeCoordinator {
             let result = if file.kind == .part {
                 await receipt(refused, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
             } else { refused }
+            await settleWake(file.id, origin: origin, delivery: delivery, result: result, dataRoot: dataRoot)
             TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake", sessionId: Self.session, surface: "chat",
                 payload: .object(["part": .string(file.id), "result": result]), turn: turn))
             return
@@ -58,6 +52,7 @@ extension PartWakeCoordinator {
             let result = if file.kind == .part {
                 await receipt(refused, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
             } else { refused }
+            await settleWake(file.id, origin: origin, delivery: delivery, result: result, dataRoot: dataRoot)
             TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake",
                 sessionId: Self.session, surface: "chat",
                 payload: .object(["part": .string(file.id), "input": .object(input), "result": result]), turn: turn))
@@ -68,16 +63,16 @@ extension PartWakeCoordinator {
             let call: [String: JSONValue] = ["action": .string("authored." + file.id), "args": .object([:])]
             return try await door.perform("app", call)
         }
+        await settleWake(file.id, origin: origin, delivery: delivery, result: result, dataRoot: dataRoot)
         if file.kind == .part {
             _ = await receipt(result, call: ["action": .string("authored." + file.id)], turn: turn, dataRoot: dataRoot)
-            if file.metadata["resident"] == .bool(true), input["signal"] == .string("held"),
-               let request = PersistedToolReceipt.judgmentRequest(result) {
+            if let request = PersistedToolReceipt.judgmentRequest(result) {
                 let part = "part:" + file.id
-                let key = part + ":held:" + delivery.uuidString.lowercased()
+                let key = part + ":asks:" + delivery.uuidString.lowercased()
                 let shown = try? ProviderToolResultPage.redactedText(request.serialize(pretty: false))
                 let evidence = shown?.replacingOccurrences(of: "``", with: "`\\`", options: .literal)
                 let happening = Happening(.body, subject: part, door: part, who: "self",
-                    words: "\(file.id) needs your judgment on held delivery \(delivery.uuidString.lowercased()). The request grants no permission.",
+                    words: "\(file.id) needs your judgment on what its \(input["signal"]?.stringValue ?? "own") wake found. The request grants no permission.",
                     once: key, peers: turn.peerSteering?.checkpointSources, elevated: turn.peerSteering?.elevatedSources,
                     shows: evidence.map { String($0.prefix(2_600)) })
                 await settle {
@@ -91,27 +86,43 @@ extension PartWakeCoordinator {
             payload: .object(["part": .string(file.id), "input": .object(input), "result": Self.outcome(result)]), turn: turn))
     }
 
-    static func runCarried(_ step: DeskStep, handle: String, engine: NativeAgentEngine) async -> JSONValue {
-        let dataRoot = engine.dataRoot
-        guard let call = DeskStep.plannedAction(step.action)?.objectValue else {
+    static func settleWake(_ part: String, origin: AbilityStore.WakeOrigin, delivery: UUID, result: JSONValue, dataRoot: URL) async {
+        await settle {
+            do { try await AbilityStore(dataRoot: dataRoot).settleWake(part: part, origin: origin, delivery: delivery, receipt: result) }
+            catch { nativeLog("[wake] what %@'s wake came to was not recorded: %@", part, error.localizedDescription) }
+        }
+    }
+
+    static func runCarried(_ entry: MyQueue.Entry, engine: NativeAgentEngine) async -> JSONValue {
+        let dataRoot = engine.dataRoot, step = entry.step, handle = entry.item.handle
+        guard var planned = DeskStep.plannedAction(step.action)?.objectValue else {
             return .object(["status": .string("refused"), "reason": .string("invalid_action"), "effects": .string("none"),
                 "detail": .string("The stored habit is not {action,args?}; repair or drop it with queue.update.")])
         }
+        let watching = planned.removeValue(forKey: "watch") != nil
+        planned["news"] = nil
+        let call = planned
         let action = call["action"]?.stringValue ?? ""
         let part = action.hasPrefix("authored.") ? String(action.dropFirst(9)) : nil
         let taint = PeerDataTaint(dataRoot: dataRoot, restoring: step.peers + step.elevated)
         taint.keep(line: step.words)
         let run = "habit-" + UUID().uuidString.lowercased()
         let work = "carry." + handle
-        let turn = Turn(dataRoot: dataRoot, id: run, run: run, session: Self.session)
+        var turn = Turn(dataRoot: dataRoot, id: run, run: run, session: Self.session)
             .with(\.envelope, .native(work)).with(\.verifiedSessionID, Self.session)
             .with(\.partID, part).with(\.peerSteering, taint)
+            .with(\.ownWork, entry.item.isOwnWork)
             .with(\.fileAccessCeiling, step.fileAccessCeiling ?? .init())
+        turn[Unasked.Scheduled.self] = .init(action: ToolNameAliases.actionKey(action), requested: step.actionRequested ?? step.owedToPerson)
         if let refusal = await UnattendedWork.refusal(dataRoot: dataRoot) {
             return await receipt(refusal, call: call, turn: turn, dataRoot: dataRoot)
         }
         let result = await throughOwnDoor(work: work, turn: turn, engine: engine) { door in
-            try await door.perform("app", call)
+            if watching, let refusal = SchedulerJobNormalizer.watchRefusal(action: action,
+                input: call["args"]?.objectValue ?? [:], turn: door.turn) {
+                throw PartCallError(code: "not_a_read", message: refusal)
+            }
+            return try await door.perform("app", call)
         }
         let retained = await receipt(result, call: call, turn: turn, dataRoot: dataRoot)
         TurnTraceBus.fire(TurnTraceEvent(turnId: run, kind: "habit.run", sessionId: Self.session, surface: "chat",
@@ -152,13 +163,8 @@ extension PartWakeCoordinator {
         if file.kind == .part, let own = try AppActions.authored(dataRoot: dataRoot, turn: nil).first(where: { $0.id == "authored." + file.id }) {
             return own.read
         }
-        var capabilities: [String] = [], actions: [String] = []
-        if case .object(let reach)? = file.metadata["reach"], case .array(let list)? = reach["capabilities"] {
-            capabilities = list.compactMap { if case .string(let s) = $0 { return s }; return nil }
-        }
-        if case .object(let record)? = file.metadata["record"], case .array(let list)? = record["actions"] {
-            actions = list.compactMap { if case .string(let s) = $0 { return s }; return nil }
-        }
+        let capabilities = JSONValue.stringArray(file.metadata["reach"]?.objectValue?["capabilities"])
+        let actions = JSONValue.stringArray(file.metadata["record"]?.objectValue?["actions"])
         let capabilitiesRead = capabilities.allSatisfy { ["app_data_read", "computer_files"].contains($0) || $0.hasPrefix("app_read:") }
         return try capabilitiesRead && actions.allSatisfy { try AppActions.action($0, dataRoot: dataRoot, turn: nil)?.read == true }
     }

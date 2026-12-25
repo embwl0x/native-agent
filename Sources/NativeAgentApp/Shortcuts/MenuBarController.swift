@@ -2,181 +2,112 @@ import SwiftUI
 import AppKit
 import Carbon.HIToolbox
 import NativeAgentShared
+import Observation
 
-// Blueprint: | `MenuBarController.swift` | `GlobalHotkey`: Carbon summon registration and tap/hold push-to-talk state with cancellable voice lifecycle |
+// Blueprint: | `MenuBarController.swift` | `GlobalHotkey`: One Carbon handler for the three global shortcuts and one press from summon to push-to-talk |
 
 @MainActor
-final class GlobalHotkey: NSObject {
-    enum RegistrationTransition: Equatable, Sendable {
-        case none, register, unregister
-    }
-
+@Observable
+final class GlobalHotkey {
     static let shared = GlobalHotkey()
+    static let keys = "⌘⇧J"
+    private(set) var refused: String?
+    @ObservationIgnored private var hotKeyRef: EventHotKeyRef?
+    @ObservationIgnored private var press: Press?
+    @ObservationIgnored var onVoiceStart: (() -> Void)?
+    @ObservationIgnored var onVoiceEnd: (() -> Void)?
+    @ObservationIgnored var onVoiceCancel: (() -> Void)?
+    @ObservationIgnored var onOpenWindow: (() -> Void)?
 
-    private var hotKeyRef: EventHotKeyRef?
-    private var eventHandlerRef: EventHandlerRef?
-    private var pressState = GlobalHotkeyPressState()
-    private var voiceStartTask: Task<Void, Never>?
-    private(set) var isRegistered = false
-
-    var onVoiceStart: (() -> Void)?
-    var onVoiceEnd: (() -> Void)?
-    var onVoiceCancel: (() -> Void)?
-    var onOpenWindow: (() -> Void)?
-
-    private let defaultKeyCode: UInt32 = 38
-    private let defaultModifiers: UInt32 = UInt32(cmdKey | shiftKey)
-
-    private override init() { super.init() }
-
-    static func registrationTransition(enabled: Bool, isRegistered: Bool) -> RegistrationTransition {
-        switch (enabled, isRegistered) {
-        case (true, false): .register
-        case (false, true): .unregister
-        case (true, true), (false, false): .none
-        }
+    private enum Press {
+        case waiting(Task<Void, Never>)
+        case talking
     }
 
     func setEnabled(_ enabled: Bool) {
-        switch Self.registrationTransition(enabled: enabled, isRegistered: isRegistered) {
-        case .register: register()
-        case .unregister: unregister()
-        case .none: break
-        }
-    }
-
-    func register() {
-        unregister()
-        let hotKeyID = EventHotKeyID(signature: fourCharCode("NASP"), id: 1)
-        let keyCode = defaultKeyCode
-        let mods = defaultModifiers
-
-        var ref: EventHotKeyRef?
-        let err = RegisterEventHotKey(keyCode, mods, hotKeyID, GetApplicationEventTarget(), 0, &ref)
-        guard err == noErr else {
-            ModuleLog.app("[GlobalHotkey] RegisterEventHotKey failed: %d", err)
+        refused = nil
+        if !enabled {
+            guard let hotKeyRef else { return }
+            UnregisterEventHotKey(hotKeyRef)
+            self.hotKeyRef = nil
+            if case .waiting(let task)? = press { task.cancel() }
+            press = nil
+            onVoiceCancel?()
             return
         }
-        hotKeyRef = ref
-        installEventHandler()
-        isRegistered = true
-        ModuleLog.app("[GlobalHotkey] Registered ⌘⇧J global hotkey")
-    }
-
-    func unregister() {
-        voiceStartTask?.cancel()
-        voiceStartTask = nil
-        pressState.cancel()
-        onVoiceCancel?()
-        if let ref = hotKeyRef {
-            UnregisterEventHotKey(ref)
-            hotKeyRef = nil
+        guard hotKeyRef == nil else { return }
+        let status = AppHotKey.summon.register(38, modifiers: UInt32(cmdKey | shiftKey), into: &hotKeyRef)
+        guard status == noErr, hotKeyRef != nil else {
+            refused = Self.keys
+            ModuleLog.app("[GlobalHotkey] Registration failed: %d", status)
+            return
         }
-        if let handler = eventHandlerRef {
-            RemoveEventHandler(handler)
-            eventHandlerRef = nil
+        ModuleLog.app("[GlobalHotkey] Registered %@ global hotkey", Self.keys)
+    }
+
+    fileprivate func handle(pressed: Bool) {
+        guard hotKeyRef != nil else { return }
+        if pressed {
+            guard press == nil else { return }
+            press = .waiting(Task { @MainActor in
+                do { try await Task.sleep(nanoseconds: 200_000_000) } catch { return }
+                guard !Task.isCancelled else { return }
+                self.press = .talking
+                self.onVoiceStart?()
+            })
+        } else if let press {
+            self.press = nil
+            switch press {
+            case .waiting(let task):
+                task.cancel()
+                onOpenWindow?()
+            case .talking: onVoiceEnd?()
+            }
         }
-        isRegistered = false
+    }
+}
+
+enum AppHotKey: UInt32, Sendable {
+    case summon = 1, shotgun, pointer
+    @MainActor private static var handler: EventHandlerRef?
+
+    private var signature: FourCharCode {
+        switch self {
+        case .summon: fourCharCode("NASP")
+        case .shotgun: fourCharCode("NASG")
+        case .pointer: fourCharCode("NAWI")
+        }
     }
 
-    func isVoiceHoldCurrent() -> Bool {
-        pressState.isVoiceHoldCurrent
-    }
-
-    private func installEventHandler() {
-        var eventTypes = [
-            EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
-            EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
-        ]
-        let selfPtr = unsafe Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, event, userData -> OSStatus in
-                guard let userData, let event else { return noErr }
-                guard let id = hotKeyID(of: event), id.signature == fourCharCode("NASP"), id.id == 1 else {
+    @MainActor func register(_ key: UInt32, modifiers: UInt32, into ref: inout EventHotKeyRef?) -> OSStatus {
+        let target = GetApplicationEventTarget()
+        if Self.handler == nil {
+            var events = [
+                EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))
+            ]
+            let status = InstallEventHandler(target, { _, event, _ -> OSStatus in
+                guard let event, let id = hotKeyID(of: event), let key = AppHotKey(rawValue: id.id), key.signature == id.signature else {
                     return OSStatus(eventNotHandledErr)
                 }
-                let manager = unsafe Unmanaged<GlobalHotkey>.fromOpaque(userData).takeUnretainedValue()
-                let eventKind = GetEventKind(event)
+                let pressed = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+                guard pressed || key == .summon else { return OSStatus(eventNotHandledErr) }
                 Task { @MainActor in
-                    if eventKind == UInt32(kEventHotKeyPressed) {
-                        manager.handleKeyDown()
-                    } else if eventKind == UInt32(kEventHotKeyReleased) {
-                        manager.handleKeyUp()
+                    switch key {
+                    case .summon: GlobalHotkey.shared.handle(pressed: pressed)
+                    case .shotgun: ShotgunController.shared.toggle()
+                    case .pointer: PointerAsk.shared.ask()
                     }
                 }
                 return noErr
-            },
-            2,
-            &eventTypes,
-            selfPtr,
-            &eventHandlerRef
-        )
-    }
-
-    func handleKeyDown() {
-        guard isRegistered else { return }
-        let token = pressState.keyDown()
-        voiceStartTask?.cancel()
-        voiceStartTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 200_000_000)
-            guard !Task.isCancelled, self.pressState.activateVoice(for: token) else { return }
-            self.onVoiceStart?()
+            }, 2, &events, nil, &Self.handler)
+            guard status == noErr else { return status }
         }
-    }
-
-    func handleKeyUp() {
-        guard isRegistered else { return }
-        guard let action = pressState.keyUp() else { return }
-        voiceStartTask?.cancel()
-        voiceStartTask = nil
-        switch action {
-        case .endVoice:
-            onVoiceEnd?()
-        case .openWindow:
-            onOpenWindow?()
-        }
+        return RegisterEventHotKey(key, modifiers, EventHotKeyID(signature: signature, id: rawValue), target, 0, &ref)
     }
 }
 
-struct GlobalHotkeyPressState: Sendable {
-    enum ReleaseAction: Equatable, Sendable { case openWindow, endVoice }
-
-    private(set) var pressToken: UUID?
-    private(set) var voiceHoldActive = false
-
-    var isVoiceHoldCurrent: Bool {
-        pressToken != nil && voiceHoldActive
-    }
-
-    mutating func keyDown() -> UUID {
-        let token = UUID()
-        pressToken = token
-        voiceHoldActive = false
-        return token
-    }
-
-    mutating func activateVoice(for token: UUID) -> Bool {
-        guard pressToken == token, !voiceHoldActive else { return false }
-        voiceHoldActive = true
-        return true
-    }
-
-    mutating func keyUp() -> ReleaseAction? {
-        guard pressToken != nil else { return nil }
-        let action: ReleaseAction = voiceHoldActive ? .endVoice : .openWindow
-        cancel()
-        return action
-    }
-
-    mutating func cancel() {
-        pressToken = nil
-        voiceHoldActive = false
-    }
-}
-
-
-func hotKeyID(of event: EventRef) -> EventHotKeyID? {
+private func hotKeyID(of event: EventRef) -> EventHotKeyID? {
     var id = EventHotKeyID()
     let status = GetEventParameter(
         event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
@@ -185,7 +116,7 @@ func hotKeyID(of event: EventRef) -> EventHotKeyID? {
     return status == noErr ? id : nil
 }
 
-func fourCharCode(_ string: String) -> FourCharCode {
+private func fourCharCode(_ string: String) -> FourCharCode {
     var result: FourCharCode = 0
     for byte in string.utf8 {
         result = (result << 8) | FourCharCode(byte)

@@ -51,6 +51,8 @@ public struct MemoryManagerRequest: Sendable, Equatable {
     public let occurredAt: Date?
     public let personWords: String
     public let openMoments: [DeskItem]
+    public let openMomentsUnavailable: String?
+    package let promisePopulation: String
     public let completedActs: [MemoryManagerAct]
     public let completedActsUnavailable: String?
     public let replyDelivered: Bool
@@ -59,9 +61,15 @@ public struct MemoryManagerRequest: Sendable, Equatable {
     public let settlesOnly: Bool
     public let judgmentRejections: [AfterTurnPart: String]
     package let blockedJudgments: [AfterTurnPart: String]
+    package let recalled: AskedRecall?
+
+    private var parts: Set<AfterTurnPart> {
+        if settlesOnly { return [.settled] }
+        return careWake ? [.cares, .affect, .settled] : Set(AfterTurnPart.judged)
+    }
 
     package func judges(_ part: AfterTurnPart) -> Bool {
-        blockedJudgments[part] == nil && (judgmentRejections.isEmpty || judgmentRejections[part] != nil)
+        parts.contains(part) && blockedJudgments[part] == nil && (judgmentRejections.isEmpty || judgmentRejections[part] != nil)
     }
 
     public init(
@@ -77,6 +85,8 @@ public struct MemoryManagerRequest: Sendable, Equatable {
         occurredAt: Date? = nil,
         personWords: String = "",
         openMoments: [DeskItem] = [],
+        openMomentsUnavailable: String? = nil,
+        priorSettlements: [MemoryManagerSettlement] = [],
         completedActs: [MemoryManagerAct] = [],
         completedActsUnavailable: String? = nil,
         replyDelivered: Bool = false,
@@ -88,16 +98,24 @@ public struct MemoryManagerRequest: Sendable, Equatable {
         turnId: String? = nil,
         careWake: Bool = false,
         judgmentRejections: [AfterTurnPart: String] = [:],
-        blockedJudgments: [AfterTurnPart: String] = [:]
+        blockedJudgments: [AfterTurnPart: String] = [:],
+        recalled: AskedRecall? = nil
     ) {
         self.userMessage = userMessage
         self.assistantMessage = assistantMessage
-        self.origin = origin
+        switch attribution?.speaker {
+        case .owner, .person: self.origin = .person
+        case .peer, .helper: self.origin = .peer
+        case .myself, .body: self.origin = .agent
+        case .unknown: self.origin = nil
+        case nil: self.origin = origin
+        }
         self.attribution = attribution
         self.turnId = turnId
         self.careWake = careWake
         self.judgmentRejections = judgmentRejections
         self.blockedJudgments = blockedJudgments
+        self.recalled = recalled
         self.existing = existing
         self.standing = standing
         self.pendingTargets = pendingTargets
@@ -108,6 +126,8 @@ public struct MemoryManagerRequest: Sendable, Equatable {
         self.occurredAt = occurredAt
         self.personWords = personWords
         self.openMoments = openMoments
+        self.promisePopulation = MemoryManagerPromise.population(openMoments, including: priorSettlements)
+        self.openMomentsUnavailable = openMomentsUnavailable
         self.completedActs = completedActs
         self.completedActsUnavailable = completedActsUnavailable
         self.replyDelivered = replyDelivered

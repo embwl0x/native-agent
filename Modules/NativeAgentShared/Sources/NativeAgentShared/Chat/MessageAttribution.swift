@@ -42,10 +42,11 @@ public struct MessageAttribution: Codable, Hashable, Sendable {
     public let speaker: Speaker
     public let relay: Relay
     public let evidence: Evidence
+    public let displayName: String?
 
     public static let unknown = Self(.unknown, relay: .init(surface: "unknown"), evidence: .unknown)
 
-    public init(_ speaker: Speaker, relay: Relay, evidence: Evidence = .admitted) {
+    public init(_ speaker: Speaker, relay: Relay, evidence: Evidence = .admitted, displayName: String? = nil) {
         self.relay = relay
         self.evidence = evidence
         switch speaker {
@@ -54,9 +55,10 @@ public struct MessageAttribution: Codable, Hashable, Sendable {
         default:
             self.speaker = evidence == .admitted || evidence == .recorded ? speaker : .unknown
         }
+        self.displayName = self.speaker == .unknown ? nil : InHand.writer(displayName)
     }
 
-    private enum CodingKeys: String, CodingKey { case speaker, relay, evidence }
+    private enum CodingKeys: String, CodingKey { case speaker, relay, evidence, displayName }
 
     public init(from decoder: Decoder) throws {
         guard let fields = try? decoder.container(keyedBy: CodingKeys.self),
@@ -69,6 +71,6 @@ public struct MessageAttribution: Codable, Hashable, Sendable {
             self = Self(.unknown, relay: relay, evidence: .unknown)
             return
         }
-        self = Self(speaker, relay: relay, evidence: evidence)
+        self = Self(speaker, relay: relay, evidence: evidence, displayName: try? fields.decode(String.self, forKey: .displayName))
     }
 }

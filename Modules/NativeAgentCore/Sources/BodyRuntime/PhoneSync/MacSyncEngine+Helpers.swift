@@ -8,7 +8,7 @@ extension MacSyncEngine {
         let root = PersistenceCore.defaultDataRoot()
         let generation = snapshotLifecycleGeneration
         let paths = ["bots/definitions", "bots/shelf-index.json", "bots/run-queue.json",
-                     "agents/peers.json", "agents/conversations.json", "agents/grok-requests", "agents/conversation-live.json",
+                     "agents/peers.json", AgentConversationStore.relativePath, "agents/grok-requests",
                      "ui/layout.json"]
         let watcher = await FileChangeWatcher.armed(paths: paths.map { root.appendingPathComponent($0) }) { [weak self] _ in
             Task { @MainActor in

@@ -3,6 +3,7 @@ import MacNerves
 import MindCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import DeskCore
 import PersistenceCore
 // Blueprint: | `CapabilityLifecycleCommands.swift` | `CapabilityLifecycleCommands`, `ability_manage`, `Parts`, `CapabilityCommandOutcome` |
@@ -42,7 +43,7 @@ public struct CapabilityLifecycleCommands: Sendable {
         return result
     }
 
-    private func runPart(verb: String, input: [String: JSONValue], steer: [String], turn: Turn,
+    func runPart(verb: String, input: [String: JSONValue], steer: [String], turn: Turn,
                          invocation: Parts.Invocation) async -> CapabilityCommandOutcome {
         let fullMac = await AppToolExecutor.freshQuietPosture(dataRoot: dataRoot)?.name == AppToolExecutor.fullMacModeName
         let parts = Parts(root: dataRoot)
@@ -54,6 +55,9 @@ public struct CapabilityLifecycleCommands: Sendable {
         let outcome: Parts.Outcome
         switch verb {
         case "save":
+            if input["repairs"] != nil {
+                return await repair(input, parts: parts, steer: steer, turn: turn, invocation: invocation)
+            }
             let existing = try? parts.row(id)
             if existing == nil, !ToolDispatcher.isAuthorableToolName(Parts.id(id)) {
                 return CapabilityCommandOutcome(false, "\(id) is a built-in action's name. Pick another id; nothing was saved.", ["id": .string(id)])
@@ -110,8 +114,11 @@ public struct CapabilityLifecycleCommands: Sendable {
                         return CapabilityCommandOutcome(false, "Read an exact part with its candidate digest in version.", [:])
                     }
                     read = try parts.readVersion(id, version: version, offset: offset, turn: turn)
+                } else if verb == "list" {
+                    read = try parts.list(offset: offset, limit: ToolArguments.integerArgument(input["limit"]), reach: turn.reach)
                 } else {
-                    read = verb == "list" ? try parts.list(offset: offset) : try await parts.read(id, offset: offset, step: step)
+                    read = try await parts.read(id, offset: offset, step: step,
+                        function: input["function"]?.stringValue, body: input["body"]?.stringValue, reach: turn.reach)
                 }
                 let reply = ToolResult(read)
                 let fields: [String: JSONValue] = if case .object(let fields) = reply.payload { fields } else { [:] }
@@ -125,8 +132,15 @@ public struct CapabilityLifecycleCommands: Sendable {
         case "enable", "restore":
             outcome = await parts.enable(id, version: input["version"]?.scalarText,
                                          fullMac: fullMac, ownerAuthorized: false, preview: preview, invocation: invocation)
-        case "disable": outcome = parts.disable(id, reason: input["reason"]?.scalarText, steer: steer, fullMac: fullMac, ownerAuthorized: false, turn: turn)
-        case "drop": outcome = parts.drop(id, pending: input["pending"] == .bool(true), fullMac: fullMac, ownerAuthorized: false, preview: preview, turn: turn)
+        case "disable" where input["ids"] != nil && input["ids"] != .null:
+            let ids = JSONValue.stringArray(input["ids"]).compactMap(\.trimmedNonEmpty)
+            guard id.isEmpty, !ids.isEmpty else {
+                return CapabilityCommandOutcome(false, "Pass either id for one ability or ids with the ones to put away; nothing was turned off.",
+                    ["reason": .string("invalid_input"), "effects": .string("none")])
+            }
+            outcome = await parts.disable(all: ids, reason: input["reason"]?.scalarText, steer: steer, fullMac: fullMac, turn: turn)
+        case "disable": outcome = await parts.disable(id, reason: input["reason"]?.scalarText, steer: steer, fullMac: fullMac, ownerAuthorized: false, turn: turn)
+        case "drop": outcome = await parts.drop(id, pending: input["pending"] == .bool(true), fullMac: fullMac, ownerAuthorized: false, preview: preview, turn: turn)
         default: return CapabilityCommandOutcome(false, "No ability verb is called \(verb).", [:])
         }
         var fields = outcome.fields
@@ -168,11 +182,14 @@ public struct CapabilityLifecycleCommands: Sendable {
 
     private func decided(_ kept: CapabilityCommandOutcome, input: [String: JSONValue], id: String, turn: Turn) async -> CapabilityCommandOutcome {
         if PeerDataTaint.trustedTurn(turn) { return kept }
-        let decided = await BodyDecidedRow.record(turn: turn,
-            requester: kept.fields["state_before"] == .string("draft") ? "keep ability"
-                : kept.fields["state_before"] == .string("active") ? "update ability" : "re-enable ability",
+        let (requester, act): (String, BodyDecidedRow.Act) = switch kept.fields["state_before"] {
+        case .string("draft")?: ("keep ability", .kept)
+        case .string("active")?: ("update ability", .improved)
+        default: ("re-enable ability", .reenabled)
+        }
+        let decided = await BodyDecidedRow.record(turn: turn, requester: requester,
             tool: kept.fields["name"]?.scalarText ?? id, sessionID: input["__session_id"]?.scalarText,
-            dataRoot: dataRoot, ran: true)
+            dataRoot: dataRoot, act: act)
         guard let decided else {
             return CapabilityCommandOutcome(true, kept.detail + " Your decision did not reach the user's Inbox: the Inbox did not write.", kept.fields)
         }

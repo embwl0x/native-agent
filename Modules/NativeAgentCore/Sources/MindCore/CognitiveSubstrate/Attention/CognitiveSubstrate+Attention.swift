@@ -9,8 +9,15 @@ public enum CareTouchReading: Sendable, Equatable {
         public let standout: Double
         public let bar: Double
     }
-    case touches(care: CognitiveCare, standout: Double?, bar: Double, charge: Double, crossed: Crossing?)
+    public struct Answer: Sendable, Equatable {
+        public let care: CognitiveCare
+        public let question: String
+        public let standout: Double
+        public let bar: Double
+    }
+    case touches(care: CognitiveCare, standout: Double?, bar: Double, charge: Double, crossed: Crossing?, answers: Answer?)
     case unavailable(String)
+    case off
     case none
 }
 
@@ -73,63 +80,18 @@ extension CognitiveSubstrate {
         persistenceRestored && !persistenceHealth.writesBlocked && !forgettingInFlight
     }
 
-    public func careTouch(by line: String) async -> CareTouchReading {
-        guard configuration.enabled else { return .none }
-        let terms = Self.associationTerms(in: line)
-        let live = cares.values.filter { $0.fadedAt == nil && !isSuppressed("care:" + $0.id.uuidString, messageTerms: terms) }
-        guard !live.isEmpty else { return .none }
-        let query = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return .unavailable("the care reading has no words") }
-        var falsifiers: [UUID: String] = [:]
-        for care in live {
-            if let text = care.stance?.wouldChangeMind, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                falsifiers[care.id] = text
-            }
-        }
-        do {
-            guard let lookup = try await careVectorLookup(queries: [query], among: live, falsifiers: falsifiers, turn: nil),
-                  let vector = lookup.queries[query] else { return .unavailable("the embedder is not warm") }
-            let comparison = VectorMath.CosineQuery(vector)
-            func scores(_ vectors: [UUID: [Float]]) -> [(position: Int, cosine: Double)] {
-                live.indices.compactMap { position in
-                    vectors[live[position].id].map { (position, comparison.score($0)) }
-                }
-            }
-            let scored = scores(lookup.cares)
-            let careScores = scored.map(\.cosine)
-            guard lookup.cares.count == live.count,
-                  let index = careScores.indices.max(by: { careScores[$0] < careScores[$1] }) else {
-                return .unavailable("the care reading did not include every live care")
-            }
-            let nearest = live[scored[index].position]
-            let nearestStanding = VectorMath.standout(careScores)[index].flatMap { $0.isFinite ? $0 : nil }
-            var crossed: CareTouchReading.Crossing?
-            let conditions = scores(lookup.falsifiers)
-            if let strongest = conditions.indices.max(by: { conditions[$0].cosine < conditions[$1].cosine }) {
-                let standings = VectorMath.standout(careScores + conditions.map(\.cosine))
-                let bar = VectorMath.chanceBar(among: standings.count)
-                if let standout = standings[careScores.count + strongest], standout.isFinite, standout >= bar {
-                    crossed = .init(care: live[conditions[strongest].position], standout: standout, bar: bar)
-                }
-            }
-            guard nearestStanding != nil || crossed != nil else { return .unavailable("the cares could not be told apart for this line") }
-            return .touches(care: nearest, standout: nearestStanding, bar: VectorMath.chanceBar(among: live.count),
-                            charge: nearest.charge(at: dependencies.now()), crossed: crossed)
-        } catch {
-            oweCareEmbedding(error)
-            return .unavailable(error.localizedDescription)
-        }
-    }
-
     public func attentionNode(care: UUID?, subject: String, words: String) throws -> AttentionNode {
         let landing = try attentionLanding(care: care, subject: subject, words: words)
         return AttentionNode(key: field.key(of: landing), about: landing.summary, care: care)
     }
 
     public func attentionNodeKeys(survivingAs id: UUID) throws -> Set<String> {
+        try Set(careIDs(survivingAs: id).map { field.key(of: try attentionLanding(care: $0, subject: "", words: "")) })
+    }
+
+    public func careIDs(survivingAs id: UUID) -> Set<UUID> {
         let survivor = CognitiveCare.survivorID(for: id, among: cares)
-        return try Set(cares.values.filter { $0.id == id || (survivor != nil && CognitiveCare.survivorID(for: $0.id, among: cares) == survivor) }
-            .map { field.key(of: try attentionLanding(care: $0.id, subject: "", words: "")) })
+        return Set(cares.keys.filter { $0 == id || (survivor != nil && CognitiveCare.survivorID(for: $0, among: cares) == survivor) })
     }
 
     private func attentionLanding(care: UUID?, subject: String, words: String) throws -> ContinuityField.Landing {
@@ -144,14 +106,13 @@ extension CognitiveSubstrate {
     public func land(
         _ weights: [(worth: Double, care: UUID?, subject: String, words: String, happening: String, row: [String: JSONValue])],
         epoch: UInt64
-    ) async throws -> (at: Date, landed: [(node: AttentionNode, drive: Double)])? {
+    ) async throws -> (at: Date, landed: [(node: AttentionNode, drive: Double)], direct: [AttentionLanding.Row]?)? {
         await waitForMaintenanceTransition()
         try requireMindEpoch(epoch)
         let at = dependencies.now()
         guard attentionLanding == nil else { throw CognitivePersistenceError.storeUnavailable }
         guard configuration.enabled, configuration.backgroundMicrocyclesEnabled else { return nil }
         guard !forgettingInFlight, !persistenceHealth.writesBlocked else { throw CognitivePersistenceError.storeUnavailable }
-        guard !weights.isEmpty else { return (at, []) }
         var nextField = field
         let landed = try weights.map { weight -> (node: AttentionNode, drive: Double) in
             let landing = try attentionLanding(care: weight.care, subject: weight.subject, words: weight.words)
@@ -166,10 +127,13 @@ extension CognitiveSubstrate {
             row["drive"] = .double(landed.drive)
             return AttentionLanding.Row(subject: weight.happening, fields: row)
         }
+        if weights.allSatisfy({ $0.worth == 0 }), landed.allSatisfy({ $0.drive < 1 }) {
+            return (at, landed, rows)
+        }
         field = nextField
         attentionLanding = AttentionLanding(id: dependencies.makeUUID(), at: at, rows: rows)
         markDirty(at: at)
-        return (at, landed)
+        return (at, landed, nil)
     }
 
     public func checkpointAttentionLanding() async throws -> AttentionLanding? {

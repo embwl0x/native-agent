@@ -2,7 +2,7 @@ import MindCore
 import NativeAgentCore
 import Foundation
 import SenseCore
-// Blueprint: | `UnreadSenseNews.swift` | `UnreadSenseNews`: bounded `news` from `SenseNewsBoard`; verify unread, acknowledge on output |
+// Blueprint: | `UnreadSenseNews.swift` | `UnreadSenseNews`: bounded `news` from `SenseNewsBoard`; each item names whose words it carries; verify unread, acknowledge on output |
 
 public struct UnreadSenseNews: ContextCompiledProjectionProvider, Sendable {
     public static let maximumItems = 4
@@ -63,7 +63,7 @@ public struct UnreadSenseNews: ContextCompiledProjectionProvider, Sendable {
             let safeAddress = ContextSecretContentPolicy.redactedFragment(item.address)
             let safeSummary = ContextSecretContentPolicy.redactedFragment(item.summary)
             let tag = "[sense \(senseID) v\(item.version)]"
-            let time = ISO8601DateFormatter().string(from: item.at)
+            let time = NativeTimestampFormat.plainZulu(item.at)
             let raw = ContextSecretContentPolicy.redactedFragment(
                 NativeContextProjectionText.clean("\(time) · \(tag) · \(safeAddress) · \(safeSummary)"))
             guard tag.utf8.count <= 160,
@@ -88,6 +88,13 @@ public struct UnreadSenseNews: ContextCompiledProjectionProvider, Sendable {
             let descriptor = ContextSourceDescriptor(id: id, owner: Self.owner, kind: .other,
                 canonicalLocator: locator, authority: .inferred, privacy: .localPrivate,
                 permittedSurfaces: surfaces, injectionPolicy: .always)
+            var entities = [ContextEntity(kind: "sense", id: senseID, label: senseID)]
+            for source in item.sources {
+                entities.append(ContextEntity(kind: "untrusted_source", id: ContextStableID.digest(parts: [source]), label: source))
+            }
+            for name in item.words {
+                entities.append(ContextEntity(kind: WhoseWords.key, id: ContextStableID.digest(parts: [name]), label: name))
+            }
             let atom = ContextAtomDraft(
                 id: Self.atomID(item),
                 sourceID: id, kind: .news, headingPath: [],
@@ -95,7 +102,7 @@ public struct UnreadSenseNews: ContextCompiledProjectionProvider, Sendable {
                 sourceHash: hash, body: body, authority: .inferred, confidence: 0.5,
                 freshness: ContextFreshness(updatedAt: item.at), privacy: .localPrivate,
                 permittedSurfaces: surfaces, injectionPolicy: .always, contentRole: .untrustedExternalData,
-                entities: [ContextEntity(kind: "sense", id: senseID, label: senseID)],
+                entities: entities,
                 triggers: NativeContextProjectionText.triggers(body), activation: 0,
                 recentUsefulness: 0, decayState: 1, embedding: nil)
             sources.append(ContextCompiledSource(descriptor: descriptor, sourceHash: hash, atoms: [atom]))

@@ -18,9 +18,7 @@ enum ContextStageName: String, CaseIterable, Sendable {
     case factsContacts = "context.facts.contacts"
     case factsGlance = "context.facts.glance"
     case factsPlace = "context.facts.place"
-    case factsElsewhereRead = "context.facts.elsewhere_read"
     case factsJoin = "context.facts.join"
-    case factsElsewhere = "context.facts.elsewhere"
     case factsArrivals = "context.facts.arrivals"
     case factsRuntime = "context.facts.runtime"
     case promptRead = "history.prompt_read"
@@ -35,12 +33,15 @@ enum ContextStageName: String, CaseIterable, Sendable {
     case historyEntry = "history.entry"
     case historyBudget = "history.budget"
     case historyQuietHours = "history.quiet_hours"
-    case promptReadReaderHop = "history.prompt_read.reader_hop"
-    case promptReadFile = "history.prompt_read.file"
-    case promptReadLines = "history.prompt_read.lines"
-    case promptReadRowMemo = "history.prompt_read.row_memo"
-    case promptReadSelect = "history.prompt_read.select"
-    case promptReadMemoWrite = "history.prompt_read.memo_write"
+    case promptReadOwn = "history.prompt_read.own"
+    case weaveOwn = "history.weave.own"
+    case weaveRead = "history.weave.read"
+    case weaveTrust = "history.weave.trust"
+    case weaveMoments = "history.weave.moments"
+    case weaveOrder = "history.weave.order"
+    case historyOpening = "history.opening"
+    case historyJoin = "history.join"
+    case historyStrand = "history.strand"
     case historyExchanges = "history.exchanges"
     case contextBaseReturn = "context.base.return"
     case historyAdmission = "history.admission"
@@ -56,6 +57,9 @@ enum ContextStageName: String, CaseIterable, Sendable {
     case intentions = "context.intentions"
     case intentionsAudience = "context.intentions.audience"
     case episodic = "context.episodic"
+    case episodicJoin = "context.episodic.join"
+    case body = "context.body"
+    case openingJoin = "context.opening.join"
     case cognitionJoin = "turn.cognition_join"
     case cognitiveAppend = "turn.cognitive_append"
     case turnPart = "turn.part_open"
@@ -146,13 +150,22 @@ struct ContextStageTrace: Sendable {
         keep(name, nanoseconds: endNs &- startNs, of: parent)
     }
 
-    mutating func record(_ name: ContextStageName, nanoseconds: UInt64, of parent: ContextStageName) {
+    mutating func record(_ name: ContextStageName, nanoseconds: UInt64, of parent: ContextStageName? = nil) {
         keep(name, nanoseconds: nanoseconds, of: parent)
     }
 
     private mutating func keep(_ name: ContextStageName, nanoseconds: UInt64, of parent: ContextStageName?) {
         spanNs[name.rawValue, default: 0] &+= nanoseconds
         if let parent { stepNs[parent.rawValue, default: [:]][name.rawValue, default: 0] &+= nanoseconds }
+    }
+
+    mutating func take(_ other: ContextStageTrace) {
+        for (name, nanoseconds) in other.spanNs { spanNs[name, default: 0] &+= nanoseconds }
+        for (parent, steps) in other.stepNs { stepNs[parent, default: [:]].merge(steps) { $0 &+ $1 } }
+        reportedMs.merge(other.reportedMs) { _, new in new }
+        counts.merge(other.counts) { _, new in new }
+        flags.merge(other.flags) { _, new in new }
+        labels.merge(other.labels) { _, new in new }
     }
 
     mutating func setMicroseconds(_ name: ContextStageName, microseconds: Int64) {

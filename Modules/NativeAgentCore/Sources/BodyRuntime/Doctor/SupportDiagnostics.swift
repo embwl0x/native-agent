@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 // Blueprint: | `SupportDiagnostics.swift` | support diagnostics read model |
 
 public struct SupportDiagnostics: Codable, Hashable, Sendable {
@@ -20,7 +21,7 @@ public struct SupportDiagnostics: Codable, Hashable, Sendable {
             app: "NativeAgent",
             version: version,
             doctorStatus: doctorStatus,
-            generatedAt: ISO8601DateFormatter().string(from: Date())
+            generatedAt: NativeTimestampFormat.plainZulu(Date())
         )
     }
 }

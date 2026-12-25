@@ -1,7 +1,7 @@
 import Foundation
 import CoreGraphics
 import NativeAgentCore
-// Blueprint: | `MacControl+TextAcknowledgment.swift` | Wait for focus and editable text delivery evidence |
+// Blueprint: | `MacControl+TextAcknowledgment.swift` | Wait for focus and editable text delivery evidence; text the app altered as it arrived ends the wait once the app has gone quiet |
 
 extension MacControl {
     func waitForTextFocus(pid: Int32, target: MacAXActTarget?, clickPoint: CGPoint?, signals: MacWaitSignals,
@@ -9,7 +9,7 @@ extension MacControl {
         var editor: MacAXActTarget?
         let end = await macSettle("text_focus", signals: signals, patience: 0.75) {
             guard !Task.isCancelled,
-                  accessibilitySource(context: context).frontmostApp()?.processIdentifier == pid else { return false }
+                  actingPID(context: context) == pid else { return false }
             if let focused = accessibilityActSource(context: context).focusedElement(pid: pid, context: context),
                accessibilityActSource(context: context).acceptsTextInput(focused, context: context) {
                 let related = target.map { accessibilityActSource(context: context).matchesTextInputTarget(focused, target: $0, context: context) } ?? (
@@ -39,13 +39,15 @@ extension MacControl {
         signals: MacWaitSignals, context: MacOperationContext
     ) async -> MacAXTextInput? {
         var observed: MacAXTextInput?
-        let end = await macSettle("text_input", signals: signals, patience: 0.75) {
+        var hasChanged = false
+        let end = await macSettle("text_input", signals: signals, patience: 0.75, quiet: hasChanged ? MacThingWatch.quiet : nil) {
             guard !Task.isCancelled,
-                  accessibilitySource(context: context).frontmostApp()?.processIdentifier == pid else { return false }
-            if let focused = accessibilityActSource(context: context).focusedElement(pid: pid, context: context),
-               target.map({ accessibilityActSource(context: context).matchesTextInputTarget(focused, target: $0, context: context) }) ?? true,
-               let input = accessibilityActSource(context: context).textInput(focused, context: context),
-               !selectedAll || input.selection == NSRange(location: 0, length: input.value.utf16.count),
+                  actingPID(context: context) == pid else { return false }
+            guard let focused = accessibilityActSource(context: context).focusedElement(pid: pid, context: context),
+                  target.map({ accessibilityActSource(context: context).matchesTextInputTarget(focused, target: $0, context: context) }) ?? true,
+                  let input = accessibilityActSource(context: context).textInput(focused, context: context) else { return false }
+            hasChanged = before.map { $0.value != input.value } ?? false
+            if !selectedAll || input.selection == NSRange(location: 0, length: input.value.utf16.count),
                value == nil || input.value == value,
                before.map({ input.value != $0.value || input.selection != $0.selection }) ?? true {
                 observed = input

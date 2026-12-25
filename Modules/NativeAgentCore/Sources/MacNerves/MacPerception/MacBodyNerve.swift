@@ -17,7 +17,7 @@ public final class MacBodyNerve: Sendable {
     package let microphone = BodyFieldMicrophone()
     package var frontmostApplication: NSRunningApplication? {
         let front = NSWorkspace.shared.frontmostApplication
-        guard PersonOnlyWindows.isOwnProcess(front?.processIdentifier),
+        guard PersonOnlyWindows.isOwnProcess(front?.pid),
               UserDefaults.standard.string(forKey: SimpleViewMode.key) == SimpleViewMode.hud,
               let work = state.withLock({ $0.lastWorkApp }), !work.isTerminated, !work.isHidden else { return front }
         return work
@@ -64,7 +64,7 @@ public final class MacBodyNerve: Sendable {
     }
     private func send(_ edge: Edge) { events.post(edge) }
     func windowRaised(pid: pid_t) {
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+        if NSWorkspace.shared.frontmostApplication?.pid == pid {
             send(.raised(pid, uptime: ProcessInfo.processInfo.systemUptime))
         }
     }
@@ -105,7 +105,7 @@ public final class MacBodyNerve: Sendable {
                      NSWorkspace.sessionDidBecomeActiveNotification] {
             let token = workspace.addObserver(forName: name, object: nil, queue: nil) { [weak self] note in
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                let pid = app?.processIdentifier
+                let pid = app?.pid
                 let agentDriven = self?.workspaceAct(pid: pid, bundleURL: app?.bundleURL, notification: name) == true
                 switch name {
                 case NSWorkspace.didActivateApplicationNotification:
@@ -116,7 +116,7 @@ public final class MacBodyNerve: Sendable {
                     self?.send(.activated(pid, bundle: app?.bundleIdentifier, name: app?.localizedName, agentDriven: agentDriven))
                 case NSWorkspace.didTerminateApplicationNotification:
                     if let pid {
-                        self?.state.withLock { if $0.lastWorkApp?.processIdentifier == pid { $0.lastWorkApp = nil } }
+                        self?.state.withLock { if $0.lastWorkApp?.pid == pid { $0.lastWorkApp = nil } }
                         self?.osEdge(pid)
                     }
                     self?.send(.terminated(pid, bundle: app?.bundleIdentifier, agentDriven: agentDriven))
@@ -149,12 +149,12 @@ public final class MacBodyNerve: Sendable {
             tokens.withLock { $0.append(held) }
         }
         state.withLock { state in
-            if let app = NSWorkspace.shared.frontmostApplication, !PersonOnlyWindows.isOwnProcess(app.processIdentifier) { state.lastWorkApp = app }
+            if let app = NSWorkspace.shared.frontmostApplication, !PersonOnlyWindows.isOwnProcess(app.pid) { state.lastWorkApp = app }
         }
     }
 
     private func osEdge(_ pid: pid_t) {
-        let front = frontmostApplication?.processIdentifier
+        let front = frontmostApplication?.pid
         state.withLock { state in
             state.failures[pid] = nil
             if state.worker?.pid == pid || state.worker?.pid != front {
@@ -179,7 +179,7 @@ public final class MacBodyNerve: Sendable {
 
     @discardableResult
     package func observe(_ pid: pid_t?, retry: Bool = false, agentDriven: Bool = false) -> (fields: [String: JSONValue], titleObservedAt: Date?) {
-        let front = frontmostApplication?.processIdentifier
+        let front = frontmostApplication?.pid
         return state.withLock { state in
             if let pid, front != pid { return ([:], nil) }
             let previous = state.bodyPID
@@ -219,7 +219,7 @@ public final class MacBodyNerve: Sendable {
     }
 
     package func captureFocus(_ pid: pid_t) async -> Focus {
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let front = NSWorkspace.shared.frontmostApplication?.pid
         let source: JointObserver? = state.withLock { state in
             guard !Task.isCancelled, !state.stopped, front == pid else { return nil }
             if let worker = state.worker, worker.pid == pid, worker.focusUnavailable { state.retire() }
@@ -290,7 +290,9 @@ public final class MacBodyNerve: Sendable {
         let bundleURL: URL?
         let number: Int?
         let background: Bool
+        let seated: Bool
         let expect: ExpectationKind
+        let began = ProcessInfo.processInfo.systemUptime
         var restoration: Restoration?
         var intervened: String?
         var sheetAppeared = false
@@ -340,7 +342,7 @@ public final class MacBodyNerve: Sendable {
         let termination = notification == NSWorkspace.didTerminateApplicationNotification
         return acts.withLock { acts in
             var restoreAttributed = false
-            var foreignActivation = false
+            var isNotTheActs = false, broughtByAct = false
             for (id, act) in acts {
                 if termination || (activation && act.intervened == nil), act.pid == pid, let restoration = act.restoration {
                     if act.suppresses { restoreAttributed = true }
@@ -350,11 +352,12 @@ public final class MacBodyNerve: Sendable {
                     acts[id]?.pid = pid
                 } else if activation, !act.background, act.expect != .activateOrRaise,
                           let target = act.pid, target != pid {
-                    foreignActivation = true
-                    if act.intervened == nil { acts[id]?.intervened = "focus_stolen" }
+                    let pressed = MacPersonInput.pressed(since: act.began, settle: 0) != nil
+                    if pressed { acts[id]?.intervened = "focus_stolen" }
+                    if pressed || !MacPersonInput.hearsPresses { isNotTheActs = true } else { broughtByAct = true }
                 }
             }
-            return restoreAttributed || !foreignActivation && acts.values.contains { $0.pid == pid && $0.suppresses && (!activation || !$0.background) }
+            return restoreAttributed || !isNotTheActs && (broughtByAct || acts.values.contains { $0.pid == pid && $0.suppresses && (!activation || !$0.background || $0.seated) })
         }
     }
 
@@ -381,12 +384,12 @@ public final class MacBodyNerve: Sendable {
                            expect: ExpectationKind, isolation: isolated (any Actor)? = #isolation,
                            restorationRequested: ((T) -> Bool)? = nil,
                            observed: ([String: JSONValue]) -> Void = { _ in }, work: () async throws(Failure) -> T) async throws(Failure) -> (value: T, receipt: [String: JSONValue]) {
-        let pid = window?.pid ?? pid ?? (bundleURL == nil ? context.requiredFrontPid : nil)
+        let pid = window?.pid ?? pid ?? (bundleURL == nil ? context.seat?.pid : nil)
         guard pid != nil || bundleURL != nil || expect == .hidInput else { return (try await work(), [:]) }
         let key = UUID()
         let act = Act(id: (turn.map { $0.id + ":" } ?? "") + key.uuidString, window: window?.nativeWindow,
-                      pid: pid, bundleURL: bundleURL?.standardizedFileURL, number: context.requiredFrontWindow,
-                      background: background, expect: expect, restoration: restorationRequested == nil ? nil : .requesting)
+                      pid: pid, bundleURL: bundleURL?.standardizedFileURL, number: context.seat?.window,
+                      background: background || context.seat?.behind == true, seated: context.seat != nil, expect: expect, restoration: restorationRequested == nil ? nil : .requesting)
         let nerve = shared
         nerve.acts.withLock { $0[key] = act }
         return try await withSettledScope(EfferenceActLease(key: key), isolation: isolation,

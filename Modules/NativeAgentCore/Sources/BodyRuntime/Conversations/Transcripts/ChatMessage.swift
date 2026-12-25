@@ -93,13 +93,6 @@ public struct ChatMessage: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
-extension ChatMessage {
-    public var isAgentOwnTurnInput: Bool {
-        role == "user" && metadata?.origin?.agent == "self" && metadata?.origin?.authored == "agent"
-            && metadata?.origin?.surface == Happening.stream
-    }
-}
-
 extension ChatMessage: MacChatRetryMessage {
     public var retryAttribution: MessageAttribution? {
         if metadata?.attribution?.speaker == .owner, metadata?.origin != nil { return .unknown }
@@ -119,17 +112,9 @@ extension ChatMessage: MacChatRetryMessage {
         }
         return origin
     }
-    public var retryHasAttachments: Bool { metadata?.attachments?.isEmpty == false }
+    public var retryAttachments: [PersistedAttachment] { metadata?.attachments ?? [] }
     public var retryUserRowPersisted: Bool? { metadata?.syntheticUserRowPersisted }
     public var retryInputHadAttachments: Bool? { metadata?.syntheticInputHadAttachments }
-}
-
-extension ChatMessage: FirstRunWelcomeMessage {
-    public var firstRunMechanicalKind: String? { metadata?.mechanicalKind }
-    public var firstRunTurnCompleted: Bool {
-        (metadata?.completionState == "completed" || metadata?.terminalState == "waiting")
-            && metadata?.partial != true && metadata?.cancelled != true
-    }
 }
 
 extension ChatMessage: ChatTurnFailureMessage {}

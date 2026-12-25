@@ -7,12 +7,6 @@ import SenseCore
 // Blueprint: | `MacChatTurnRuntime+Commands.swift` | Bind native chat turn commands to the runtime |
 
 
-public struct NativeChatTurnOptions: Sendable, Equatable {
-    public static func normalizedPickerPersona(_ raw: String?, fallback: String = "canonical") -> String {
-        raw.trimmedNonEmpty ?? fallback
-    }
-}
-
 public extension MacChatTurnRuntime {
     @concurrent nonisolated func storeMacChatMemoryFact(_ text: String) async throws {
         _ = try await MemoryStore.resolvedOwner(dataRoot: dataRoot)

@@ -63,13 +63,13 @@ public func featureSurfaceRecords(nowISO: String) -> [FeatureSurfaceRecord] {
     return [
         FeatureSurfaceRecord(
             sourceId: "mac_assistant_watch_setup",
-            name: "Mac Assistant Watch Setup",
+            name: "Granted Senses",
             description: """
-                Manifest-routed access map and scheduler templates for email, calendar, reminders, Mac notifications, and iPhone receipts. Rendering \
-                the surface does not create jobs.
+                Calendar, reminders, mail, Messages and shared folders the user granted, followed as they change, and scheduled reads beside them. A \
+                source switched off in Trust or macOS is not read.
                 """,
-            userTitle: "Watching Mail, Calendar and Reminders",
-            userLine: "I can watch Mail, Calendar and Reminders once you allow each one, and tell you what I find by notification.",
+            userTitle: "What you let me follow",
+            userLine: "I follow your calendar, reminders, mail, messages and shared folders as they change, each only while you allow it. A schedule adds a read of your choosing.",
             triggers: ["watch email", "watch calendar", "watch reminders", "monitor inbox", "assistant jobs", "mac assistant"],
             permissions: ["mac_control", "connector_read", "scheduler"],
             riskClass: "manifest_setup",

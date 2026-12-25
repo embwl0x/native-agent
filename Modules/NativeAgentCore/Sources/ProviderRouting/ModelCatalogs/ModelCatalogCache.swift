@@ -17,15 +17,6 @@ public enum ModelCatalogFreshness: String, Sendable, Equatable {
     public var isLive: Bool { self == .live }
 }
 
-func modelCatalogFault(at url: URL, read: Bool, owner: String) -> String? {
-    guard !read else { return nil }
-    do {
-        _ = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
-    } catch CocoaError.fileReadNoSuchFile { return nil }
-    catch { return "Could not inspect \(owner)'s model catalog at \(url.path): \(error.localizedDescription). Refresh its models in Providers." }
-    return "The saved model catalog at \(url.path) could not be decoded for \(owner). Refresh its models in Providers."
-}
-
 final class ModelCatalogDecodeCache: Sendable {
     private struct Entry: Sendable {
         let modifiedAt: Date
@@ -105,8 +96,8 @@ public struct ModelCatalogRead: Sendable {
         case .staleAfterFailedRefresh:
             let when = fetchedAt.map { " from \($0.formatted(date: .abbreviated, time: .shortened))" } ?? ""
             return "Couldn't load models: \(failure ?? "the refresh failed"). The saved list\(when) is still used; refresh to update it."
-        case .live, .liveIncomplete, .cached:
-            return nil
+        case .liveIncomplete: return "I could read only part of the model list."
+        case .live, .cached: return remedy
         }
     }
 }
@@ -128,7 +119,8 @@ struct DecodedModelCatalog: Sendable {
     let isComplete: Bool?
     let fetchedAt: Date?
     let credentialBinding: String?
-    var rowExtras: [String: [String: JSONValue]] = [:]
+    var descriptors: [FirstPartyModelDescriptor] = []
+    var unrunnable: Set<String> = []
     var hasModelList = true
     var refreshFailure: (binding: String, reason: String)?
     var catalogModifiedAt: Date?
@@ -181,18 +173,14 @@ struct ModelCatalogCache: Sendable {
             _ cache: ModelCatalogCache, credential: String, dataRoot: URL,
             load: @Sendable () async throws -> Value,
             decode: @Sendable (Value) async throws -> ModelCatalogFetch?
-        ) async throws -> (Value, (any Error)?) {
+        ) async throws -> (Value, FetchFailure?) {
             let read = UUID()
             activeReads.insert(read)
             defer { activeReads.remove(read) }
-            var failure: (any Error)?
+            var failure: FetchFailure?
             let (value, _) = try await reads.readPublishing({ () async throws -> (value: Value, catalog: ModelCatalogFetch?) in
                 let value = try await load()
-                do { return (value, try await decode(value)) }
-                catch {
-                    failure = error
-                    return (value, nil)
-                }
+                return (value, try await decode(value))
             }, publishIf: { candidate in
                 guard let catalog = candidate.catalog else { return false }
                 let (result, published) = cache.commit(.success(catalog), credential: credential, dataRoot: dataRoot)
@@ -322,7 +310,8 @@ struct ModelCatalogCache: Sendable {
             let refreshFailure = read.refreshFailure
             guard let decoded = read.catalog else { return ModelCatalogRead(models: [], freshness: .unavailable, failure: refreshFailure) }
             return ModelCatalogRead(models: decoded.models, freshness: refreshFailure == nil ? .cached : .staleAfterFailedRefresh,
-                failure: refreshFailure, fetchedAt: fetchedAt)
+                failure: refreshFailure, fetchedAt: fetchedAt,
+                remedy: decoded.isComplete == false ? "I could read only part of the saved model list." : nil)
         }
         switch await self.refresh(dataRoot: dataRoot, session: session) {
         case .success(let live):
@@ -344,7 +333,7 @@ struct ModelCatalogCache: Sendable {
         credential: String, dataRoot: URL,
         load: @Sendable () async throws -> Value,
         decode: @Sendable (Value) async throws -> ModelCatalogFetch?
-    ) async throws -> (Value, (any Error)?) {
+    ) async throws -> (Value, FetchFailure?) {
         try await Self.refreshOwner(key: ownerKey(dataRoot)).probe(self, credential: credential, dataRoot: dataRoot, load: load, decode: decode)
     }
 
@@ -444,7 +433,7 @@ struct ModelCatalogCache: Sendable {
         guard let endpoint else { throw URLError(.badURL) }
         let payload: JSONValue = .object([
             "schema_version": .int(1),
-            "updated_at": .string(ISO8601DateFormatter().string(from: Date())),
+            "updated_at": .string(NativeTimestampFormat.plainZulu(Date())),
             "source": .string(endpoint.absoluteString),
             "credential_binding": .string(credentialBinding(credential)),
             "complete": .bool(isComplete),

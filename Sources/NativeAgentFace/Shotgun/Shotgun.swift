@@ -74,6 +74,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
 
     private(set) var isShown = false
     private(set) var collapsed = false
+    var typing = false
     var driverAllowed: Bool? {
         appModel?.face.slot(.macControl).select("driverAllowed", as: MacControlFace.self) { $0?.driverAllowed }
     }
@@ -118,6 +119,12 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         if isShown { hide() } else { show(from: nil, makeKey: true) }
     }
 
+    func comeForward() -> String? {
+        show(from: nil, makeKey: true)
+        setCollapsed(false)
+        return selectedSessionID
+    }
+
     func unfold() { setCollapsed(false) }
 
     func expand() {
@@ -131,9 +138,9 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         } else {
             ApplicationLifetime.shared.request(.sidebar(.chat))
         }
-        if let appModel, let session = driver?.session ?? selectedSessionID {
+        if let appModel, let session = selectedSessionID {
             if main != nil { ApplicationLifetime.shared.request(.sidebar(.chat)) }
-            if appModel.activeChatSessionId != session { Task { await appModel.selectChatSession(id: session) } }
+            if appModel.activeChatSessionId != session { appModel.openConversation(session) }
         }
     }
 
@@ -147,7 +154,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
     }
 
     func resume() {
-        guard let appModel, let session = driver?.session ?? selectedSessionID else { return }
+        guard let appModel, let session = selectedSessionID else { return }
         guard NativePersonInput.currentActivation else { return }
         guard let generation = appModel.face.slot(.macControl).value(as: MacControlFace.self)?.handoffGeneration else {
             appModel.statusText = "Mac control has no confirmed hand-back generation."
@@ -212,23 +219,21 @@ final class ShotgunController: NSObject, NSWindowDelegate {
     }
 
 
-    private func drivingTurnID() -> String? { drivingSession()?.turn }
-
-    private func drivingSession() -> (session: String, turn: String)? {
+    private func drivingSession() -> DriverIdentity? {
         guard let appModel else { return nil }
         guard let turns = appModel.turnSessionsFace else { return nil }
         let active = appModel.activeChatSessionId
         guard appModel.turnPart("busyWithPreview", for: active, { $0?.isBusy == true && $0?.preview != nil }),
               let id = turns.activeTurnIDs[active] else { return nil }
-        return (active, id)
+        return DriverIdentity(session: active, turn: id)
     }
 
     private func observeTurns() {
         turnChanges?.cancel()
         let changes = Observations { [weak self] () -> (busy: Bool, inFlight: Set<String>)? in
-            _ = self?.drivingTurnID()
+            _ = self?.drivingSession()
             guard let model = self?.appModel, let turns = model.turnSessionsFace else { return nil }
-            let busy = turns.activeTurnIDs.keys.contains { model.turnPart("isBusy", for: $0) { $0?.isBusy == true } }
+            let busy = turns.activeTurnIDs.keys.contains { turns.busySessionIDs?.contains($0) == true }
             return (busy, turns.inFlightTurnIDs)
         }
         turnChanges = Task { [weak self] in
@@ -260,7 +265,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
 
     func stepAsideForScreen(driver named: DriverIdentity?) async throws {
         try Task.checkCancellation()
-        let driving = named ?? drivingSession().map { DriverIdentity(session: $0.session, turn: $0.turn) }
+        let driving = named ?? drivingSession()
         if let driving { driver = driving }
         let hud = HUDController.shared.isOn
         let enabled = appModel?.facePreference(Self.enabledKey, as: Bool.self)
@@ -289,7 +294,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
             stepAsideInFlight = (faded, work)
             if let driving { stepAsideWork[driving.turn] = work }
             displacedMainWork = work
-            stepAside { faded.resume() }
+            stepAside(main) { faded.resume() }
             try await work.value
         }
         try Task.checkCancellation()
@@ -301,7 +306,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         let point = CGPoint(x: presentation.x, y: presentation.y)
         lastAgentPoint = point
         agentMark.dissolve()
-        agentPointer.show(at: point, pressed: presentation.pressed, name: presentation.name ?? appModel?.agentDisplayName ?? "")
+        try agentPointer.show(at: point, pressed: presentation.pressed, name: presentation.name ?? appModel?.agentDisplayName ?? "")
         try await agentPointer.synchronize()
     }
 
@@ -336,11 +341,9 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         { Task { @MainActor in completion() } }
     }
 
-    private func stepAside(completion: @escaping @MainActor @Sendable () -> Void) {
+    private func stepAside(_ main: NSWindow, completion: @escaping @MainActor @Sendable () -> Void) {
         setCollapsed(false)
-        let main = Self.mainWindow().flatMap { $0.isVisible && !$0.isMiniaturized ? $0 : nil }
-        show(from: main.map { Self.composerRect(in: $0.frame) }, makeKey: false)
-        guard let main else { completion(); return }
+        show(from: Self.composerRect(in: main.frame), makeKey: false)
         hiddenMain = main
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = NativeAgentMotion.windowFadeDuration
@@ -381,12 +384,23 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         return panel
     }
 
+    func layAhead() {
+        guard panel == nil, appModel?.facePreference(Self.enabledKey, as: Bool.self) == true else { return }
+        let panel = makePanel()
+        applyAppearance(AppearanceController.shared.appearance)
+        placing = true
+        panel.setFrame(placedFrame(), display: false)
+        placing = false
+        panel.contentView?.layoutSubtreeIfNeeded()
+    }
+
     func applyAppearance(_ appearance: NSAppearance?) {
         panel?.appearance = appearance
     }
 
     private func show(from start: NSRect?, makeKey: Bool) {
-        if !isShown { selectedSessionID = driver?.session ?? appModel?.activeChatSessionId }
+        if makeKey { typing = true }
+        if !isShown { selectedSessionID = driver?.session ?? appModel.flatMap { $0.activeChatSessionId.isEmpty ? nil : $0.activeChatSessionId } }
         let panel = makePanel()
         applyAppearance(AppearanceController.shared.appearance)
         if isShown {
@@ -421,6 +435,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
     private func hide() {
         guard isShown, let panel else { return }
         isShown = false
+        typing = false
         setDone(false)
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -447,10 +462,16 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         publish()
     }
 
+    private func savedPair(_ key: String) -> (Double, Double)? {
+        guard let saved = UserDefaults.standard.string(forKey: key) else { return nil }
+        let parts = saved.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count == 2, let first = Double(parts[0]), first.isFinite,
+              let second = Double(parts[1]), second.isFinite else { return nil }
+        return (first, second)
+    }
+
     private func savedSize() -> NSSize {
-        let parts = (UserDefaults.standard.string(forKey: Self.sizeKey) ?? "")
-            .split(separator: ",").compactMap { Double($0) }
-        guard parts.count == 2, let width = parts.first, let height = parts.dropFirst().first else { return Self.defaultSize }
+        guard let (width, height) = savedPair(Self.sizeKey) else { return Self.defaultSize }
         return NSSize(
             width: min(max(width, ShotgunPanel.minSize.width), ShotgunPanel.maxSize.width),
             height: min(max(height, ShotgunPanel.minSize.height), ShotgunPanel.maxSize.height)
@@ -459,9 +480,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
 
     private func placedFrame() -> NSRect {
         let size = savedSize()
-        let parts = (UserDefaults.standard.string(forKey: Self.cornerKey) ?? "")
-            .split(separator: ",").compactMap { Double($0) }
-        if parts.count == 2, let x = parts.first, let y = parts.dropFirst().first {
+        if let (x, y) = savedPair(Self.cornerKey) {
             let saved = NSRect(x: x - size.width, y: y, width: size.width, height: size.height)
             if let screen = NSScreen.screens.first(where: { $0.visibleFrame.contains(NSPoint(x: x - 1, y: y + 1)) }) {
                 return clampToScreen(saved, screen: screen)
@@ -486,10 +505,7 @@ final class ShotgunController: NSObject, NSWindowDelegate {
     private func clampToScreen(_ frame: NSRect, screen: NSScreen?) -> NSRect {
         guard let visible = (screen ?? drivenScreen())?.visibleFrame.insetBy(dx: Self.margin, dy: Self.margin),
               visible.width > 0, visible.height > 0 else { return frame }
-        var fitted = frame
-        fitted.size.width = min(fitted.width, visible.width)
-        fitted.size.height = min(fitted.height, visible.height)
-        return DetachedChatFramePlacement.clamp(fitted, within: visible)
+        return WindowFrame.fit(frame, in: visible)
     }
 
     private static func composerRect(in frame: NSRect) -> NSRect {
@@ -531,7 +547,9 @@ final class ShotgunController: NSObject, NSWindowDelegate {
         panel?.ignoresMouseEvents = false
         agentPointer.close()
         agentMark.close()
-        hide()
+        let main = yieldHiddenMain()
+        main?.alphaValue = 1
+        main?.orderFront(nil)
         for token in observers { NotificationCenter.default.removeObserver(token) }
         observers.removeAll()
         appModel = nil

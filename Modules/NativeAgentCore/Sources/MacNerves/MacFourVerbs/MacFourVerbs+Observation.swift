@@ -5,12 +5,17 @@ import AppKit
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacFourVerbs+Observation.swift` | `MacFourVerbs`, `screen` (of a window named by its title when asked), `otherWindowsLine`, `ownWindowsLine` (the app's windows the agent opened and those whose origin is not known), `observedReply` (a drag of an identified element says how its frame moved), `visible`, `appBehindMe` |
+// Blueprint: | `MacFourVerbs+Observation.swift` | `MacFourVerbs`, `screen` (of a window named by its title when asked; it reads the window where it stands and moves nothing, and says first what `windowShown` says of it), `otherWindowsLine`, `ownWindowsLine` (the app's windows the agent opened and those whose origin is not known), `observedReply` (a drag of an identified element says how its frame moved), `visible`, `appBehindMe` |
 
 extension MacFourVerbs {
 
     static func windowlessApp(_ observation: [String: JSONValue]) -> Bool {
         observation["running"] == .bool(true) && observation["windows"] == .int(0)
+    }
+
+    static func showsNoWindow(_ observation: [String: JSONValue]) -> Bool {
+        windowlessApp(observation)
+            || ["window_minimized", "no_window_in_app", "no_frontmost_window"].contains(string(observation["error"]) ?? "")
     }
 
     static func runningAppsLine(_ output: [String: JSONValue]) -> String {
@@ -35,7 +40,8 @@ extension MacFourVerbs {
         let titles = MacOwnWindows.shared.titles(pid: pid)
         guard !titles.isEmpty else { return "" }
         return [titles[.agent].map { "Windows you opened in this app: " + $0.joined(separator: ", ") + "." },
-                titles[.unknown].map { "Not known whether you opened: " + $0.joined(separator: ", ") + "." }]
+                titles[.launched].map { "You opened this app. What came up with it, new or restored from before: "
+                    + $0.joined(separator: ", ") + "." }]
             .compactMap { $0 }.joined(separator: " ") + "\n"
     }
 
@@ -81,27 +87,36 @@ extension MacFourVerbs {
             return MacFourVerbsReply(
                 ok: true,
                 text: "\(name)'s menus, read without opening anything (press one with app mac.menu_press, or menu_press where you call it directly)"
-                    + (output["enabled_state"] != nil ? "; which are greyed out is unknown until it's in front" : "")
+                    + (output["enabled_state"] != nil ? "; which are greyed out is not known from here" : "")
                     + ":\n"
                     + rows.joined(separator: "\n") + coverage + (acting.map { "\n" + $0 } ?? ""),
                 detail: detail
             )
         }
-        switch await sight(part: part, app: app, window: window, requiresWindow: false, turn: turn, context: context) {
+        let look = MacSightCaptureBinding(frameID: UUID().uuidString)
+        switch await sight(part: part, app: app, window: window, observed: look, requiresWindow: false, structured: structured, turn: turn, context: context) {
         case .blind(let reply):
             return reply
         case .seen(let sighting):
             if part == nil, window == nil { turn.macActSight?.last = sighting.supplementConfirmed ? sighting : nil }
             let contentRoute = MacIntegrationID.owning(appBundleID: sighting.bundleIdentifier ?? "")
                 .flatMap { [MacIntegrationID.mail: "mail.*", MacIntegrationID.messages: "messages.*", MacIntegrationID.notes: "notes.*"][$0] }
+            let shown = Self.windowShown(look, app: sighting.appName, bundle: sighting.bundleIdentifier, pid: sighting.pid, context: context)
+            var seen = sighting.detail
+            if let pid = sighting.window?.pid { seen["window_pid"] = .int(Int64(pid)) }
+            if !structured { seen["seam"] = nil }
+            if case .object(var page)? = seen["native_page"], case .string(let text)? = page["text"] {
+                page["text"] = .string(shown.words + text)
+                seen["native_page"] = .object(page)
+            }
+            let openers = await onlyOpening(in: sighting, context: context)
+            if !openers.isEmpty { seen["only_opens"] = .array(openers.map(JSONValue.string)) }
             return MacFourVerbsReply(
                 ok: true,
-                text: sighting.render
-                    + (contentRoute.map { "\nUse \($0) for content; this is only the on-screen view." } ?? ""),
-                detail: (structured
-                    ? sighting.detail.merging(["controls": sighting.controls]) { _, new in new }
-                    : sighting.detail.filter { $0.key != "native_page" }
-                ).merging(MacPersonInput.idleDetail) { _, new in new }
+                text: shown.words + sighting.render
+                    + (contentRoute.map { "\nUse \($0) for content; this is only the on-screen view." } ?? "")
+                    + (MacAppAbilities.line(for: sighting.bundleIdentifier, dataRoot: context.dataRoot).map { "\n" + $0 } ?? ""),
+                detail: seen.merging(shown.detail) { _, new in new }.merging(MacPersonInput.idleDetail) { _, new in new }
             )
         }
     }
@@ -121,55 +136,54 @@ extension MacFourVerbs {
         return before.effectRender != after.effectRender ? .changed : .unchanged
     }
 
-    static func sawWords(_ saw: Saw, after: Sighting, confirmed: Bool = false) -> String {
-        switch saw {
-        case .changed: return "The window changed; it now shows:"
-        case .unchanged: return confirmed ? "The rest of the window reads as before:" : "Nothing in the window's reading changed."
-        case .elsewhere: return "Now in front: \(after.place). It shows:"
-        case .now: return "The window now shows:"
-        }
+    static let heldDoubts: Set<String> = ["text_unchanged", "text_differs", "text_lost", "text_write_unverified", "answer_unreadable", "answer_unchanged",
+                                          "dock_unanswered", "opened_behind"]
+    static let sightAnswers: Set<String> = ["scroll_unread", "after_predicate_unobserved", "text_unread"]
+    static let unreadChecks: Set<String> = MacScroller.unprovenReasons.union(sightAnswers)
+        .union(["folder_unread", MacSavedFile.unprovenReason])
+    static let beyondSight = heldDoubts.union(unreadChecks).subtracting(sightAnswers)
+
+    static func judgedBySight(_ detail: inout [String: JSONValue], saw: Saw) -> Bool {
+        detail["saw"] = .string(saw.rawValue)
+        guard detail["verification"] == .string(MotorVerificationState.unverified.rawValue),
+              let status = string(detail["status"]), ["acted", "acted_unobserved"].contains(status) else { return false }
+        let reason = string(detail["status_reason"])
+        if let reason, beyondSight.contains(reason) { return false }
+        let unread = reason.map(sightAnswers.contains) == true
+        guard saw != .elsewhere, !unread || saw == .changed else { return false }
+        detail["status"] = .string("acted")
+        if reason == "after_predicate_unobserved" { return true }
+        detail["verification"] = .string(MotorVerificationState.notRequired.rawValue)
+        for key in ["verified", "verification_evidence"] + (unread ? [] : ["status_note", "status_reason"]) { detail[key] = nil }
+        return true
     }
 
-    static let heldDoubts: Set<String> = ["text_unchanged", "text_differs", "text_write_unverified", "answer_unreadable", "answer_unchanged"]
-    static let unreadChecks: Set<String> = ["after_predicate_unobserved", "text_unread"]
-
-    static func judgedBySight(_ detail: inout [String: JSONValue], saw: Saw) -> (acted: Bool, unread: String?) {
-        detail["saw"] = .string(saw.rawValue)
-        let reason = string(detail["status_reason"])
-        guard detail["verification"] == .string(MotorVerificationState.unverified.rawValue),
-              let status = string(detail["status"]), ["acted", "acted_unobserved"].contains(status),
-              reason.map(heldDoubts.contains) != true else { return (false, nil) }
-        let unread = reason.map(unreadChecks.contains) == true
-        let sentence = unread ? string(detail["status_note"]) : nil
-        detail["status"] = .string("acted")
-        detail["verification"] = .string(MotorVerificationState.notRequired.rawValue)
-        detail["verified"] = nil
-        detail["verification_evidence"] = nil
-        detail["status_note"] = sentence.map(JSONValue.string)
-        if unread { detail["expectation"] = .string("unread") } else { detail["status_reason"] = nil }
-        return (true, sentence)
+    static func blindWords(_ reply: MacFourVerbsReply) -> String {
+        (string(reply.detail["error"]) == "no_window_in_app" ? " " : " I couldn't take the fresh screen look. ") + reply.text
     }
 
     func completedObservation(_ after: Sighted?, before: Sighting?, verified: Bool,
                               imageTargeted: Bool = false, point: MacPointerPosition? = nil,
                               turn: Turn, context: MacOperationContext) {
-        guard !Task.isCancelled, !context.expired, context.driver?.handedBack != true else { return }
+        let handedBack = context.driver?.handedBack == true
+        let sighting: Sighting? = if case .seen(let seen)? = after, !handedBack { seen } else { nil }
+        context.actSight?.last = sighting
+        context.movement?.saw(before, sighting)
+        guard !Task.isCancelled, !context.expired, !handedBack else { return }
         if verified, context.actStepNumber == nil, !context.defersActPicture { supplementalSource?.clearActPicture() }
         switch after {
         case .seen(let seen)?:
-            context.actSight?.last = seen
             turn.macActSight?.last = seen.supplementConfirmed ? seen : nil
-            guard !verified, !context.defersActPicture else { return }
+            guard !verified, !context.defersActPicture, !context.picturedLater else { return }
             let sameWindow = before?.window?.nativeWindow != nil && before?.window?.nativeWindow == seen.window?.nativeWindow
                 && before?.windowFrame == seen.windowFrame
-            let comparable = sameWindow && before?.window?.document == seen.window?.document
+            let comparable = sameWindow && before?.window?.holds(seen.window?.document) == true
             supplementalSource?.actObserved(frameID: seen.frameId, before: comparable ? before?.maskedImage : nil,
                 imageTargeted: imageTargeted, point: sameWindow ? point : nil, step: context.actStepNumber,
                 failure: seen.visualFailure)
         case .blind?, nil:
-            context.actSight?.last = nil
             turn.macActSight?.last = nil
-            if !verified, !context.defersActPicture {
+            if !verified, !context.defersActPicture, !context.picturedLater {
                 let failure: [String: JSONValue]?
                 if case .blind(let reply)? = after {
                     failure = reply.detail.merging(["message": .string(reply.text)]) { current, _ in current }
@@ -192,7 +206,9 @@ extension MacFourVerbs {
         turn: Turn, context: MacOperationContext
     ) async -> MacFourVerbsReply {
         let afterContext = context.with(\.observingActResult, true)
-        let observed = await sight(part: afterPart, turn: turn, context: afterContext)
+        let landing = context.pointerPath?.landing
+        let before = landing ?? before
+        let observed = await sight(part: afterPart, pid: landing?.pid, turn: turn, context: afterContext)
         let sent = context.sentInput?.words
         let unconfirmed = sent.map { $0 + "." } ?? unverifiedDescription ?? description
         switch observed {
@@ -201,12 +217,12 @@ extension MacFourVerbs {
             completedObservation(observed, before: before, verified: Self.hasMechanicalEvidence(output),
                 imageTargeted: imageTargeted, point: point, turn: turn, context: context)
             let verified = output["verified"] == .bool(true)
+            let isMismatch = output["status"] == .string("acted_mismatch")
             return MacFourVerbsReply(
-                ok: output["status"] != .string("acted_mismatch"),
+                ok: !isMismatch,
                 text: (verified ? description : unconfirmed)
-                    + " " + (Self.string(output["status_note"])
-                        ?? "The input went out, but the declared effect could not be read back.")
-                    + (verified ? "" : (Self.string(reply.detail["error"]) == "no_window_in_app" ? " " : " I couldn't take the fresh screen look. ") + reply.text),
+                    + (isMismatch ? Self.string(output["status_note"]).map { " " + $0 } ?? "" : "")
+                    + (verified ? "" : Self.blindWords(reply)),
                 detail: Self.operationDetail(result).merging(["observed_after": .bool(false)]) { current, _ in current }
             )
         case .seen(let after):
@@ -230,12 +246,6 @@ extension MacFourVerbs {
                        let native = before.window?.nativeWindow, again.pid == before.pid, again.window?.nativeWindow == native { return again.percept }
                     return nil
                 }
-            } else if pressed == nil, let before, mechanism["verified"] != .bool(true), mechanism["hit_window_matched"] == .bool(true),
-                      let admitted = context.sentInput?.clickSurface, let native = admitted.window.nativeWindow,
-                      before.window?.nativeWindow == native, before.pid == admitted.window.pid, after.pid == admitted.window.pid,
-                      let change = admitted.change(context: context, observed: MacWindowSurface(admitted.window, context: context)),
-                      change == .attached || change == .popover {
-                verdict = MacActClosedLoop.verify(.surface(nil), transition: change)
             }
             if let verdict { detail.merge(verdict.receipt) { _, new in new } }
             let verified = detail["verified"] == .bool(true)
@@ -246,24 +256,14 @@ extension MacFourVerbs {
             let neutral = mechanism["holding"] != nil && mechanism["holding"] != .null
                 && mechanism["hand_neutral"] == .bool(true)
                 ? " The held keys were released and the hand returned neutral." : ""
-            let said: String
-            if judged.acted {
-                said = (saw == .changed || saw == .elsewhere ? description
-                    : sent.map { $0 + "." } ?? (saw == .unchanged ? unverifiedDescription : nil) ?? description)
-                    + (judged.unread.map { " " + $0 } ?? "")
-            } else if verified {
-                said = description + (Self.string(detail["status_note"]).flatMap { note in
-                    saw == .elsewhere && note.hasSuffix(MacChromeAnswer.frontEnding) ? nil : " " + note
-                } ?? "")
-            } else {
-                said = unconfirmed + " " + (Self.string(detail["status_note"]) ?? "I couldn't confirm the effect.")
-            }
+            let isMismatch = detail["status"] == .string("acted_mismatch")
+            let said = isMismatch ? unconfirmed + (Self.string(detail["status_note"]).map { " " + $0 } ?? "")
+                : verified || judged && saw == .changed || saw == .elsewhere ? description : unconfirmed
             let dragged = Self.dragged(after: after, path: context.pointerPath)
             if let dragged { detail["dragged"] = dragged.detail }
             return MacFourVerbsReply(
-                ok: detail["status"] != .string("acted_mismatch"),
-                text: said + (dragged.map { " " + $0.words } ?? "") + neutral + " " + Self.sawWords(saw, after: after, confirmed: verified)
-                    + "\n" + after.render, detail: detail)
+                ok: !isMismatch,
+                text: said + (dragged.map { " " + $0.words } ?? "") + neutral + "\n" + after.render, detail: detail)
         }
     }
 
@@ -313,7 +313,7 @@ extension MacFourVerbs {
         }
         var held: [String: String] = [:]
         if !diff.modalAppeared, !diff.modalDisappeared, !diff.readoutsChanged.isEmpty,
-           !MacActClosedLoop.pressEvidence(diff, before: frame, pressed: entry, settled: { _ in false }).consequence,
+           MacActClosedLoop.pressEvidence(diff, before: frame, pressed: entry, settled: { _ in true }).readoutOnly,
            let again = await again() {
             let read = texts(afterPercept)
             held = texts(again).filter { read[$0.key] == $0.value }
@@ -342,13 +342,11 @@ extension MacFourVerbs {
         let windowFrame: MacAXFrame?
         let targets: [ActTarget]
         let frameId: String
-        let controls: JSONValue
         let detail: [String: JSONValue]
         var windowKind: String? = nil
         var focusPath: [Int]? = nil
         var editableHandles: Set<String> = []
         var focusSecure: Bool = true
-        var obstructions: [MacAXFrame] = []
         var percept: MacLookPercept? = nil
         var window: MacAXWindowIdentity? = nil
         var maskedImage: CGImage? = nil
@@ -363,6 +361,7 @@ extension MacFourVerbs {
         func isCurrent(app: String?, expectedPid: Int32?, turn: Turn, context: MacOperationContext) async -> Bool {
             guard !Task.isCancelled, !context.expired, supplementConfirmed, let pid, let window, let observation, let inputFocus,
                   let native = window.nativeWindow,
+                  context.actWindow?.holdsWindow(window, savedAs: context.seat?.savedAs) != false,
                   expectedPid == nil || expectedPid == pid,
                   turn.macContinuation?.isPending != true,
                   observation.handoffGeneration == MacAttentionSessionStore.shared.handoffGeneration,
@@ -374,8 +373,8 @@ extension MacFourVerbs {
                 guard case .matched(let resolved) = MacBackgroundSight.resolve(app, among: SystemMacAXElementSource().runningApps()),
                       resolved.processIdentifier == pid else { return false }
             }
-            let nowFront = MacKeyFront.app()?.processIdentifier == pid
-            guard nowFront == isFront, app != nil || nowFront,
+            let nowFront = MacKeyFront.app()?.pid == pid
+            guard nowFront == isFront, app != nil || nowFront || context.seat?.pid == pid,
                   inputFocus.window == native, window.isCurrent(context: context) else { return false }
             return MacAXWindowIdentity.Focus.read(pid: pid, context: context) == inputFocus
                 && observation.handoffGeneration == MacAttentionSessionStore.shared.handoffGeneration
@@ -405,7 +404,10 @@ extension MacFourVerbs {
         let motionUncertain: Bool
         var placeholder: String? = nil
 
+        var isPositional = false
+
         var isSupplemental: Bool { handle.isEmpty }
+        var isPlaced: Bool { isSupplemental || isPositional }
 
         init(
             handle: String,
@@ -535,7 +537,7 @@ extension MacFourVerbs {
 
     private static func motionAppChangedReply(screen: String) -> MacFourVerbsReply {
         MacFourVerbsReply(ok: false,
-            text: "The foreground app changed while I was observing motion. I haven't sent input.\n" + screen,
+            text: "The app changed while I was observing motion. I haven't sent input.\n" + screen,
             detail: ["error": .string("motion_sampling_app_changed")])
     }
 

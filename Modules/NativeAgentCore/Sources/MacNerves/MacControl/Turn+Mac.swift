@@ -1,60 +1,36 @@
 import NativeAgentCore
-import Synchronization
-// Blueprint: | `Turn+Mac.swift` | Per-turn Mac continuation, authority and operation context projection |
+// Blueprint: | `Turn+Mac.swift` | Per-turn Mac continuation, authority and operation context projection, the room the hand found (`MacRoom`) |
 
 private enum MacContinuationPart: TurnPart { static let unset: MacWorkContinuation? = nil }
 private enum FullMacAdmittedPart: TurnPart { static let unset: Bool = false }
 private enum MacActSightPart: TurnPart { static let unset: MacFourVerbs.SightCarry? = nil }
+private enum MacOpenMenusPart: TurnPart { static let unset: MacOpenMenus? = nil }
+private enum MacRoomPart: TurnPart { static let unset: MacRoom? = nil }
 private enum InjectionCapabilityPart: TurnPart { static let unset: MacInjectionCapability? = nil }
 
-final class MacForegroundPart: TurnPart, Sendable {
-    static let unset: MacForegroundPart? = nil
-    typealias Lease = (snapshot: MacForegroundSnapshot, target: Int32, context: MacOperationContext)
-    struct State {
-        var closed = false
-        var lease: Lease?
-    }
-    let state = Mutex(State())
-    let turnID: String
-
-    init(turnID: String) { self.turnID = turnID }
-
-    func hold(_ snapshot: MacForegroundSnapshot, target: Int32, context: MacOperationContext) -> Bool {
-        state.withLock { state in
-            guard !state.closed else { return false }
-            if let held = state.lease, held.target == snapshot.app.processIdentifier,
-               held.context.driver?.generation == context.driver?.generation {
-                state.lease?.target = target
-            } else {
-                let settlement = context.settling().with(\.life, nil).with(\.textDeedStop, nil)
-                state.lease = (snapshot, target, settlement)
-            }
-            return true
-        }
-    }
-}
-
 extension Turn {
-    var macForeground: MacForegroundPart? {
-        guard let part = self[MacForegroundPart.self], part.turnID == id else { return nil }
-        return part
-    }
-
-    package func openingMacForeground() -> Turn {
+    package func openingMacSight() -> Turn {
         var turn = self
-        turn[MacForegroundPart.self] = MacForegroundPart(turnID: id)
         turn[MacActSightPart.self] = MacFourVerbs.SightCarry()
         return turn
     }
 
-    var macActSight: MacFourVerbs.SightCarry? { self[MacActSightPart.self] }
-
-    package var macForegroundAuthority: Turn? {
-        guard macForeground != nil else { return nil }
-        var turn = self
-        turn[MacForegroundPart.self] = nil
-        return turn
+    package mutating func openMacMenus() -> (@Sendable () -> Void)? {
+        guard macMenus?.turnID != id else { return nil }
+        let menus = MacOpenMenus(turnID: id)
+        self[MacOpenMenusPart.self] = menus
+        return { menus.settle(closing: true) }
     }
+
+    package mutating func openMacRoom() {
+        if macRoom?.turnID != id { self[MacRoomPart.self] = MacRoom(turnID: id) }
+    }
+
+    package var macRoom: MacRoom? { self[MacRoomPart.self] }
+
+    var macMenus: MacOpenMenus? { self[MacOpenMenusPart.self] }
+
+    var macActSight: MacFourVerbs.SightCarry? { self[MacActSightPart.self] }
 
     public var macContinuation: MacWorkContinuation? {
         get { self[MacContinuationPart.self] }

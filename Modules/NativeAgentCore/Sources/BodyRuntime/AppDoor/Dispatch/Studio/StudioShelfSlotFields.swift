@@ -4,7 +4,7 @@ import SenseCore
 // Blueprint: | `StudioShelfSlotFields.swift` | Declared arguments for `StudioShelfSlotFields` |
 
 struct StudioShelfSlotFields: DoorObjectSchema {
-    static let entryIDField = DoorFieldDescriptor.string("entry_id", "Exact existing journal entry ID.", required: true)
+    static let entryIDField = DoorFieldDescriptor.thing("entry_id", JournalEntry.self, "The journal entry, or its id.", required: true)
     static let titleField = DoorFieldDescriptor.string("title",
         "Required chosen short title, at most \(StudioWorkingShelf.maximumTitleBytes) UTF-8 bytes on one line.", required: true)
     static let selectedSentenceField = DoorFieldDescriptor.string("selected_sentence", """
@@ -24,7 +24,7 @@ struct StudioShelfSlotFields: DoorObjectSchema {
     let limitation: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        entryID = try door.string(Self.entryIDField)!
+        entryID = try door.thingID(Self.entryIDField) ?? ""
         title = try door.string(Self.titleField)!
         selectedSentence = try door.string(Self.selectedSentenceField)!
         quoteField = try door.string(Self.quoteFieldField)

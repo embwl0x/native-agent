@@ -10,8 +10,7 @@ import SenseCore
 extension ToolDispatcher {
     static func standingBotApprovalReason(input: BotDeleteArgs, dataRoot: URL) -> String {
         let definitions = BotDefinitionStore(dataRoot: dataRoot)
-        guard let id = try? botReference(input.id, definitions: definitions, dataRoot: dataRoot),
-              let bot = try? definitions.get(id) else { return "Delete this bot? Its saved notes stay." }
+        guard let bot = try? botReference(input.id, definitions: definitions, dataRoot: dataRoot) else { return "Delete this bot? Its saved notes stay." }
         return "Delete the bot \(bot.name)? Its saved notes stay."
     }
 
@@ -27,12 +26,12 @@ extension ToolDispatcher {
                 let candidate = try await botCreateCandidate(args)
                 try botCheck(candidate.bot, definitions: definitions, schedule: args.settings.schedule)
             case .update(let args):
-                _ = try botNotebookEdit(args.settings, turn: context.turn, surface: context.surface)
+                _ = try botNotebookEdit(args.settings, turn: context.turn)
                 let candidate = try await botUpdateCandidate(args, definitions: definitions)
                 do { try botCheck(candidate.bot, definitions: definitions, schedule: args.settings.schedule) }
                 catch let error as ToolFailureError { throw botFieldsError(error) }
             case .learn(let args):
-                _ = try botLearning(args, turn: context.turn, surface: context.surface)
+                _ = try botLearning(args, turn: context.turn)
             default: return nil
             }
             return nil
@@ -80,7 +79,7 @@ extension ToolDispatcher {
         let edits = args.settings
         guard edits.hasEdit else { throw botArgumentError("fields must contain at least one setting", field: "fields",
             accepted: "An object containing at least one setting to change.") }
-        var bot = try definitions.get(botReference(args.id, definitions: definitions, dataRoot: dataRoot))
+        var bot = try botReference(args.id, definitions: definitions, dataRoot: dataRoot)
         let saved = bot
         let notes: [String]
         do {
@@ -195,21 +194,20 @@ func botID(_ value: String?) throws -> UUID {
 }
 
 enum BotCorrespondent {
-    case helper(UUID)
+    case helper(BotDefinition)
     case contact(String)
 }
 
-func botCorrespondent(_ reference: String?, definitions: BotDefinitionStore, dataRoot: URL) throws -> BotCorrespondent {
+func botCorrespondent(_ reference: String?, definitions: BotDefinitionStore, dataRoot: URL, showChoices: Bool = false) throws -> BotCorrespondent {
     let text = try botString(reference, field: "id").trimmingCharacters(in: .whitespacesAndNewlines)
     let id = UUID(uuidString: text.hasPrefix("bot:") ? String(text.dropFirst(4)) : text) ?? BotDefinition.id(forSession: text)
     if let id {
-        do { _ = try definitions.get(id); return .helper(id) }
+        do { return .helper(try definitions.get(id)) }
         catch StandingBotsError.notFound { }
     }
-    let matches: [BotDefinition] = if id == nil {
-        try definitions.list().filter { $0.name.caseInsensitiveCompare(text) == .orderedSame }
-    } else { [] }
-    if matches.count == 1, let helper = matches.first { return .helper(helper.id) }
+    let helpers: [BotDefinition] = try (id == nil || showChoices) ? definitions.list() : []
+    let matches = id == nil ? helpers.filter { $0.name.caseInsensitiveCompare(text) == .orderedSame } : []
+    if matches.count == 1, let helper = matches.first { return .helper(helper) }
     if matches.isEmpty {
         let contacts = try AgentPeerStore(dataRoot: dataRoot).references(named: text)
         if contacts.count == 1, let contact = contacts.first { return .contact(contact) }
@@ -219,14 +217,18 @@ func botCorrespondent(_ reference: String?, definitions: BotDefinitionStore, dat
                 nextCall: ToolFailureError.call("app", ["action": .string("agent.contacts")]), recovery: .inspect)
         }
     }
-    throw botArgumentError(matches.isEmpty ? "No helper matches \(text). Use an id from bot.list."
-        : "More than one helper has that name; use its UUID from bot.list.",
-        field: "id", accepted: "A helper UUID or exact name from bot.list.")
+    let choices = matches.isEmpty ? helpers : matches
+    let accepted = showChoices && !choices.isEmpty
+        ? choices.map { "\($0.name) (\($0.id.uuidString))" }.joined(separator: ", ")
+        : "A helper UUID or exact name from bot.list."
+    throw botArgumentError(matches.isEmpty ? "No helper matches \(text)." : "More than one helper has that name. Use its UUID.",
+        field: "id", accepted: accepted)
 }
 
-func botReference(_ reference: String?, definitions: BotDefinitionStore, dataRoot: URL, question: String? = nil) throws -> UUID {
-    switch try botCorrespondent(reference, definitions: definitions, dataRoot: dataRoot) {
-    case .helper(let id): return id
+func botReference(_ reference: String?, definitions: BotDefinitionStore, dataRoot: URL, question: String? = nil,
+                  showChoices: Bool = false) throws -> BotDefinition {
+    switch try botCorrespondent(reference, definitions: definitions, dataRoot: dataRoot, showChoices: showChoices) {
+    case .helper(let bot): return bot
     case .contact(let contact):
         let text = (reference ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let action: String
@@ -308,10 +310,4 @@ private func setBotTiming(_ args: BotSettingsFields, on bot: inout BotDefinition
         }
     }
     if !bot.hasAutomaticWork { bot.automaticUntil = nil }
-}
-
-func botJSON<T: Encodable>(_ value: T) throws -> JSONValue {
-    let encoder = JSONEncoder()
-    encoder.dateEncodingStrategy = .iso8601
-    return try JSONDecoder().decode(JSONValue.self, from: encoder.encode(value))
 }

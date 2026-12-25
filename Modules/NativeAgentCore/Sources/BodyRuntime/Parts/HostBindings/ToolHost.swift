@@ -7,15 +7,17 @@ import DeskCore
 import MacNerves
 import AppKit
 import Synchronization
-// Blueprint: | `ToolHost.swift` | Admitted primitive and nested app-call host |
+// Blueprint: | `ToolHost.swift` | Admitted primitive and nested app-call host; a file an app script carries passes the check a reply's file passes |
 
 struct ToolHost: OwnedProgramHostProfile {
     enum ChildRead: NativeAgentCore.TurnPart { static let unset = false }
     static let primitives = ToolPrimitiveBroker.operations.union(OwnedProgramRunner.hostFilePrimitives)
         .union(["apps.call", "part.call", PartOpenURLRequest.operation])
     static func readOnly(_ candidate: OwnedProgramStore.Candidate, input: JSONValue) -> Bool {
-        guard let verb = input.objectValue?["verb"]?.stringValue else { return false }
-        return candidate.manifest.objectValue?["answers"]?.objectValue?[verb]?.objectValue?["class"] == .string("read")
+        guard var args = input.objectValue, let verb = args.removeValue(forKey: "verb")?.stringValue,
+              let entry = candidate.manifest.objectValue?["answers"]?.objectValue?[verb] else { return false }
+        return entry == AbilityStore.hand ? AppActionBinding.declaredBinding(verb)?.readOnly(args: args) == true
+            : entry.objectValue?["class"] == .string("read")
     }
     let base: any OwnedProgramToolHost
     let candidate: OwnedProgramStore.Candidate
@@ -111,7 +113,7 @@ struct ToolHost: OwnedProgramHostProfile {
     func callArgumentsForEvidence(_ id: String, given: [JSONValue]) throws -> [JSONValue] {
         try base.callArgumentsForEvidence(id, given: given)
     }
-    func secretLine(_ text: String) -> Bool { base.secretLine(text) }
+    func shownScript(_ source: String) -> String { base.shownScript(source) }
     func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence { base.evidence(receipt) }
     func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue? { base.receiptField(key, in: receipt) }
     func answer(_ receipt: JSONValue) -> JSONValue { base.answer(receipt) }
@@ -269,6 +271,7 @@ struct ToolHost: OwnedProgramHostProfile {
                     throw SenseFailure(code: "read_only", message: "A read-declared app refuses modifying or unclassified events.")
                 }
                 try AppleScriptExecution.checkAppScript(args)
+                _ = try await carrying(arguments, execution: execution)
                 if !AuthoredToolEffects.appReadOnly(args), let refusal = MacAppActGate.refusal(bundleID: bundleID, throughAppleEvents: true,
                     context: execution.macOperation(dataRoot: dataRoot)) { throw refusal }
             } else {
@@ -286,6 +289,19 @@ struct ToolHost: OwnedProgramHostProfile {
         } catch {
             return Self.failure(error, effects: "none", execution: "not_run")
         }
+    }
+
+    private func carrying(_ arguments: JSONValue, execution: OwnedProgramExecution) async throws -> JSONValue {
+        guard case .object(var args) = arguments, case .array(let paths)? = args["files"] else { return arguments }
+        var admitted: [JSONValue] = []
+        for path in paths.compactMap(\.trimmedString) {
+            switch await SecurityCenter.fencedAttachment(path, dataRoot: dataRoot, turn: execution.turn) {
+            case .success(let file): admitted.append(.string(file.path))
+            case .failure(let refusal): throw SenseFailure(code: refusal.reason, message: refusal.detail)
+            }
+        }
+        args["files"] = .array(admitted)
+        return .object(args)
     }
 
     private func checkedOpenURL(_ arguments: JSONValue, context: MacOperationContext) async throws -> (PartOpenURLRequest, URL) {
@@ -321,7 +337,7 @@ struct ToolHost: OwnedProgramHostProfile {
             let app = try await NSWorkspace.shared.open([request.url], withApplicationAt: target, configuration: config)
             return receipt(.object(["status": .string("ok"), "bundle_id": .string(request.bundleID), "scheme": .string(request.scheme),
                 "open_url_class": .string(request.classification.rawValue), "activated": .bool(request.activate && app.isActive),
-                "pid": .int(Int64(app.processIdentifier))]), effects: "occurred")
+                "pid": .int(Int64(app.pid))]), effects: "occurred")
         } catch {
             return failure(error, effects: "unknown", execution: "attempted")
         }
@@ -342,6 +358,16 @@ struct ToolHost: OwnedProgramHostProfile {
     }
 
     func primitive(_ operation: String, arguments: JSONValue, preview: Bool, execution: OwnedProgramExecution) async throws -> JSONValue {
+        let answer = try await perform(primitive: operation, arguments: arguments, preview: preview, execution: execution)
+        let fields = Parts.fields(answer), input = Parts.fields(arguments)
+        if !["not_run", "preview"].contains(fields["execution"]?.stringValue), let result = fields["result"], result != .null,
+           let label = AuthoredToolEffects.whose(operation).label(input: input, answer: result) {
+            execution.turn?.wordsRead?.bring([label], text: WhoseWords.text(in: result, besides: input))
+        }
+        return answer
+    }
+
+    private func perform(primitive operation: String, arguments: JSONValue, preview: Bool, execution: OwnedProgramExecution) async throws -> JSONValue {
         if let refused = readRefusal(operation, arguments) { return refused }
         if modelOnly, operation == "part.call" {
             return Self.failure("not_declared", "This part calls only its model.", effects: "none")
@@ -426,12 +452,13 @@ struct ToolHost: OwnedProgramHostProfile {
                 let (request, target) = try await checkedOpenURL(arguments, context: execution.macOperation(dataRoot: dataRoot))
                 return try await Self.openURL(request, at: target)
             }
+            let carried = operation == "apps.call" ? try await carrying(arguments, execution: execution) : arguments
             dispatched = true
             let result = if operation == "apps.call" {
-                try await AppleScriptExecution().callApp(arguments, targets: appTargets, context: execution.macOperation(dataRoot: dataRoot))
+                try await AppleScriptExecution().callApp(carried, targets: appTargets, context: execution.macOperation(dataRoot: dataRoot))
             } else if operation == "files.query" {
                 try PartFileReads.query(try PartFileReads.admitted(Parts.fields(arguments)["path"], readPaths: readPaths,
-                    permissions: broker.permissions, dataRoot: dataRoot), Parts.fields(arguments))
+                    permissions: broker.permissions, dataRoot: dataRoot), Parts.fields(arguments), room: execution.answerRoom ?? Reach.script)
             } else if operation == "files.mime" {
                 try PartFileReads.mime(try PartFileReads.admitted(Parts.fields(arguments)["path"], readPaths: readPaths,
                     permissions: broker.permissions, dataRoot: dataRoot), Parts.fields(arguments), readPaths: readPaths,

@@ -40,23 +40,17 @@ extension FileSystemActions {
         }
         rows.sort { ($0.port, $0.pid, $0.address) < ($1.port, $1.pid, $1.address) }
         let incomplete = diagnostic || unparsed > 0
-        var result: [String: JSONValue] = [
-            "ok": .bool(true), "status": .string(incomplete ? "partial" : "ok"), "complete": .bool(!incomplete), "source": .string("lsof -nP -iTCP -sTCP:LISTEN"),
-            "listeners": .array(rows.map { .object(["port": .int(Int64($0.port)), "address": .string($0.address),
-                "pid": .int($0.pid), "process": .string($0.process), "protocol": .string("tcp")]) }),
-            "note": .string("""
+        var info = SystemInfo()
+        info.listeners = rows.map { SystemInfo.Listener(port: $0.port, process: $0.process, pid: $0.pid, address: $0.address) }
+        info.unparsedRecords = unparsed > 0 ? unparsed : nil
+        info.note = [
+            port.flatMap { rows.isEmpty && !incomplete ? "No process this user can inspect is listening on TCP port \($0)." : nil },
+            diagnostic ? "lsof reported that part of this Mac could not be inspected; a listener may be missing." : nil,
+            """
                 Listening TCP sockets of the processes this user can inspect, read on this Mac without name lookups or any network \
                 request. A process run by another user or by root may be missing; UDP is not read.
-                """),
-        ]
-        if diagnostic {
-            result["incomplete"] = .string("lsof reported that part of this Mac could not be inspected; a listener may be missing.")
-        }
-        if unparsed > 0 { result["unparsed_records"] = .int(Int64(unparsed)) }
-        if let port {
-            result["port"] = .int(Int64(port))
-            if rows.isEmpty && !incomplete { result["answer"] = .string("No process this user can inspect is listening on TCP port \(port).") }
-        }
-        return .object(result)
+                """,
+        ].compactMap { $0 }.joined(separator: " ")
+        return told(info, status: incomplete ? "partial" : "completed")
     }
 }

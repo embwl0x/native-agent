@@ -1,13 +1,220 @@
 (function install(roots, call, settings) {
-    const {optionKeys, requestKeys, files, workspace, dataRoot, home, measurementSystem} = settings;
+    const {optionKeys, requestKeys, files, workspace, dataRoot, home, measurementSystem, locale} = settings;
+    const followed = new WeakMap(), proxies = new WeakMap(), given = new WeakSet(), missed = [], read = [];
+    const quiet = ["form", "more", "again", "then", "toJSON"];
+    let blank = false, touched, turned;
+    const plain = value => followed.get(value) ?? value;
+    const holds = value => value !== null && typeof value === "object";
+    function follow(value, source, path) {
+        if (!holds(value) || followed.has(value) || given.has(value)) return value;
+        if (proxies.has(value)) return proxies.get(value);
+        const list = Array.isArray(value);
+        const proxy = new Proxy(value, {
+            get(target, key, receiver) {
+                const held = Reflect.get(target, key, receiver);
+                if (typeof key !== "string") return held;
+                const own = Reflect.getOwnPropertyDescriptor(target, key), row = list && /^\d+$/.test(key);
+                if (own && !list && !holds(held) || !own && (row || !(key in target) && !quiet.includes(key))) touched = {source, path, key, held};
+                if (own) return holds(held) && (own.configurable || own.writable) ? follow(held, source, [...path, list ? null : key]) : held;
+                if (key === "toString") turned = {source, path};
+                if (key in target || quiet.includes(key) || row || missed.length === 64) return held;
+                const spot = JSON.stringify([path, key]);
+                if (!source.spots.has(spot)) {
+                    source.spots.add(spot);
+                    missed.push({source, path, key});
+                }
+                return held;
+            },
+            defineProperty(target, key, property) {
+                if (holds(property.value) && !followed.has(property.value)) given.add(property.value);
+                return Reflect.defineProperty(target, key, property);
+            }
+        });
+        followed.set(proxy, value);
+        proxies.set(value, proxy);
+        return proxy;
+    }
+    const filled = value => value !== null && value !== undefined && value !== "" && (!holds(value) || Object.keys(value).length > 0);
+    const placed = path => path.reduce((at, step) => step === null ? at + "[]" : typeof step === "number" ? at + "[" + step + "]"
+        : at ? at + "." + step : step, "");
+    const begins = before => !before.trim() || /(?:\n\s*(?:[-*+>#\u2022]+|\d+[.)])?\s*|[.!?:\u2026]["'\u201D\u2019)\]]*\s+|[\u3002\uFF01\uFF1F]["'\u201D\u2019)\]\u300D]*\s*)$/.test(before.slice(-200));
+    const ends = (text, after) => !after.trim() || /^[^\S\n]*\n|^["'\u201D\u2019)\]\u300D]*[.!?\u2026\u3002\uFF01\uFF1F]/.test(after.slice(0, 200))
+        || /[.!?\u2026]["'\u201D\u2019)\]]*$/.test(text) && /^["'\u201D\u2019)\]]*\s/.test(after.slice(0, 200))
+        || /[\u3002\uFF01\uFF1F]["'\u201D\u2019)\]\u300D]*$/.test(text);
+    function whole(box, room, more) {
+        const queue = [{holder: box, key: "returned", path: ["returned"]}], pieces = [], texts = new Set(), seen = new Set();
+        for (const {holder, key, path} of queue) {
+            if (pieces.length === 64) break;
+            const held = holder[key];
+            if (typeof held === "string") {
+                const bare = held.replace(/^\s*(?:\u2026|\.{3})?\s*/, "").replace(/\s*(?:\u2026|\.{3})?\s*$/, "");
+                if (bare.length >= 40 && /\s/.test(bare)) pieces.push({holder, key, path, bare});
+            } else if (holds(held) && queue.length < 20000) {
+                for (const name of Object.keys(held)) {
+                    const step = Array.isArray(held) ? Number(name) : name;
+                    if (holder !== box || name !== "say") queue.push({holder: held, key: step, path: [...path, step]});
+                }
+            }
+        }
+        const kept = {room, completed: false};
+        const unread = pieces.length ? read.map(source => source.value) : [];
+        for (let size = 0; unread.length && size < 8000000;) {
+            const held = unread.pop();
+            if (typeof held === "string" && held.length >= 40) { texts.add(held.trim()); size += held.length; }
+            else if (holds(held) && !seen.has(held)) { seen.add(held); for (const name of Object.keys(held)) unread.push(held[name]); }
+        }
+        if (unread.length) return kept;
+        const cut = [];
+        for (const piece of pieces) {
+            if (texts.has(piece.bare)) continue;
+            let from;
+            for (const text of texts) if (text.includes(piece.bare)) {
+                if (from !== undefined) { from = undefined; break; }
+                from = text;
+            }
+            if (from === undefined) continue;
+            const start = from.indexOf(piece.bare), end = start + piece.bare.length;
+            if (from.indexOf(piece.bare, start + 1) >= 0 || begins(from.slice(0, start)) && ends(piece.bare, from.slice(end))) continue;
+            cut.push({...piece, from, start});
+        }
+        const given = new Set();
+        for (const {holder, key, path, bare, from, start} of cut.sort((one, other) => one.from.length - other.from.length)) {
+            if (given.has(from)) continue;
+            given.add(from);
+            const fits = from.length - bare.length <= room;
+            const text = fits ? from : from.slice(start, start + bare.length + room).toWellFormed();
+            room -= Math.max(0, text.length - bare.length);
+            holder[key] = text;
+            kept.completed = true;
+            if (!fits) more.push({at: placed(path), shown: text.length, of: from.length});
+        }
+        kept.room = room;
+        return kept;
+    }
+    function standing(source, path) {
+        let rows = [source.value];
+        for (const step of path) {
+            rows = rows.flatMap(row => !holds(row) ? [] : step === null ? (Array.isArray(row) ? row : []) : Object.hasOwn(row, step) ? [row[step]] : []);
+        }
+        return rows.filter(holds);
+    }
+    const kind = value => value === null ? "null" : Array.isArray(value) ? "list of " + value.length : typeof value;
+    function nearest(key, names) {
+        const bare = name => name.replace(/_/g, "").toLowerCase(), asked = bare(key);
+        const words = name => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split("_").filter(word => word.length > 3);
+        const apart = name => Math.min(between(bare(name)), ...words(name).map(word => between(word) + 0.05));
+        const between = other => {
+            if (asked === other) return 0;
+            if (Math.min(asked.length, other.length) > 2 && (asked.includes(other) || other.includes(asked))) return 0.1;
+            let past, row = Array.from({length: other.length + 1}, (_, i) => i);
+            for (let i = 1; i <= asked.length; i++) {
+                const next = [i];
+                for (let j = 1; j <= other.length; j++) {
+                    const swapped = i > 1 && j > 1 && asked[i - 1] === other[j - 2] && asked[i - 2] === other[j - 1];
+                    next.push(Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (asked[i - 1] === other[j - 1] ? 0 : 1), swapped ? past[j - 2] + 1 : Infinity));
+                }
+                [past, row] = [row, next];
+            }
+            return row[other.length] / Math.max(asked.length, other.length, 1);
+        };
+        return names.map(name => ({name, far: apart(name)})).filter(({far}) => far <= 0.4).sort((one, other) => one.far - other.far)[0]?.name;
+    }
+    function fault(error) {
+        if (!(error instanceof Error)) return;
+        const text = String(error.message);
+        if (error instanceof SyntaxError && turned && /identifier "object"/.test(text)) {
+            return {read: turned.source.name, field: placed(turned.path) || "the answer", is: "object, not text"};
+        }
+        if (!(error instanceof TypeError) || !/is not (a function|an object|iterable|a constructor)|null or undefined|\((evaluating|near) /i.test(text)) return;
+        const said = new Set(text.match(/[\w$]+/g)), method = /([\w$]+) is not a function/.exec(text)?.[1];
+        const lacks = touched && (touched.held === null || touched.held === undefined || method && typeof touched.held[method] !== "function");
+        const spot = missed.findLast(({key}) => said.has(key)) ?? (lacks ? touched : missed.at(-1));
+        if (!spot) return;
+        const {source, path, key, held} = spot, rows = standing(source, path), lists = rows.filter(Array.isArray), row = lists.length && /^\d+$/.test(key);
+        const field = row ? placed([...path, Number(key)]) : placed([...path, key]);
+        if (row) return {read: source.name, field, is: "missing", on: lists.length > 1 ? "one of " + lists.length + " lists" : kind(lists[0])};
+        if (held !== undefined && held !== null) return {read: source.name, field, is: kind(held)};
+        const fields = new Map();
+        for (const each of (lists.length ? lists.flat() : rows).slice(0, 200)) {
+            if (!holds(each) || Array.isArray(each)) continue;
+            for (const name of Object.keys(each)) if (/^\w{1,32}$/.test(name) && !fields.get(name)) fields.set(name, each[name]);
+        }
+        const names = [...fields.keys()], listed = names.filter(name => Array.isArray(fields.get(name)));
+        const near = lists.length ? fields.has(key) ? placed([...path, null, key]) : undefined
+            : key in Array.prototype ? listed.length === 1 ? placed([...path, listed[0]]) : undefined
+            : fields.has(key) ? undefined : nearest(key, names);
+        const having = rows.filter(row => row[key] !== undefined && row[key] !== null).length;
+        return {read: source.name, field, is: held === null ? "null" : "missing",
+            ...(lists.length ? {on: kind(lists[0])} : having ? {on: having + " of " + rows.length + " rows have it"} : {}),
+            fields: Object.fromEntries(names.slice(0, 24).map(name => [name, kind(fields.get(name))])),
+            ...(near === undefined ? {} : {nearest: near})};
+    }
+    function elsewhere(source, path, key) {
+        const rows = standing(source, path);
+        if (!rows.length || rows.some(row => key in row)) return;
+        for (const start of [{at: path, held: rows}, {at: [], held: [source.value]}]) {
+            let level = [start], left = 20000;
+            while (level.length && left > 0) {
+                const next = new Map();
+                for (const {at, held} of level) {
+                    const values = held.filter(row => !Array.isArray(row) && Object.hasOwn(row, key)).map(row => row[key]).filter(filled);
+                    if (values.length) return {at: placed([...at, key]), value: at.includes(null) ? values : values[0]};
+                    for (const row of held) for (const name of Object.keys(row)) {
+                        if (!holds(row[name]) || --left < 0) continue;
+                        const under = [...at, Array.isArray(row) ? null : name], place = JSON.stringify(under);
+                        if (!next.has(place)) next.set(place, {at: under, held: []});
+                        next.get(place).held.push(row[name]);
+                    }
+                }
+                level = [...next.values()];
+            }
+        }
+    }
+    function fitted(value, room) {
+        const size = JSON.stringify(value).length;
+        if (size <= room) return {value};
+        if (typeof value === "string") return {value: value.slice(0, room).toWellFormed(), shown: room, of: value.length};
+        if (!Array.isArray(value)) return {keys: Object.keys(value).slice(0, 32), of: size};
+        const kept = [];
+        for (const item of value) {
+            if (JSON.stringify([...kept, item]).length > room) break;
+            kept.push(item);
+        }
+        if (!kept.length && typeof value[0] === "string") kept.push(value[0].slice(0, room).toWellFormed());
+        return {value: kept, shown: kept.length, of: value.length};
+    }
+    function view(text, error) {
+        if (!read.length || holds(error) && plain(error).stopped === true) return;
+        const failed = typeof text !== "string", box = {returned: failed ? null : JSON.parse(text)}, more = [], found = [], told = new Set();
+        let {room, completed} = whole(box, 4000, more);
+        if (failed || blank) for (const {source, path, key} of failed ? missed.slice().reverse() : missed.slice()) {
+            if (found.length === 3 || room < 40) break;
+            const there = elsewhere(source, path, key), place = there && source.name + "\n" + there.at;
+            if (!there || told.has(place)) continue;
+            told.add(place);
+            const shown = fitted(there.value, room);
+            room -= JSON.stringify(shown).length;
+            found.push({read: source.name, field: placed([...path, key]), at: there.at, ...shown});
+        }
+        return JSON.stringify({...(completed ? {returned: box.returned} : {}), ...(more.length ? {more: more.length > 8
+            ? [...more.slice(0, 8), {others: more.length - 8}] : more} : {}), ...(found.length ? {found} : {}), holding: failed ? fault(plain(error)) : undefined});
+    }
+    function written(key, value) {
+        if (!filled(value) && !followed.has(this) && !(holds(value) && followed.has(value))) blank = true;
+        return typeof value === "string" ? value.toWellFormed() : value;
+    }
     function invoke(kind, id, args) {
         const sent = JSON.stringify(args);
         const out = call("app_call", kind, id, sent);
         if (!out.ok) throw appError(id, out);
         const value = out.value;
+        const name = kind === "action" ? id : kind === "read" && typeof args[0] === "string" ? "read " + args[0] : kind;
+        const source = {name, value, spots: new Set()};
+        if (settings.follows && holds(value)) read.push(source);
+        const answered = settings.follows ? follow(value, source, []) : value;
         if (out.form && value !== null && typeof value === "object") {
             const form = out.form;
-            const answer = out.form_value_in_result ? value.result : value;
+            const answer = out.form_value_in_result ? answered.result : answered;
             form.value = form.covers === null ? answer : answer[form.covers];
             Object.defineProperty(value, "form", {value: form});
             if (form.next !== null) {
@@ -26,7 +233,7 @@
                 Object.defineProperty(made, "again", {value: changes => invoke("action", made.action, [Object.assign({}, made.args, changes)])});
             }
         }
-        return value;
+        return answered;
     }
     function appError(id, out) {
         const e = new Error(out.detail);
@@ -54,11 +261,12 @@
         .map(operation => [operation, (...args) => invoke("state", operation, args)])));
     const methods = (prefix, verbs) => Object.freeze(Object.fromEntries(verbs.map(verb => [verb, args => primitive(prefix + "." + verb, args)])));
     const fetch = Object.freeze(Object.assign(args => primitive("fetch", args), {sse: methods("fetch.sse", ["open", "next", "close"])}));
-    const host = settings.part ? {call: primitive, state, measurementSystem,
+    const host = settings.part ? {call: primitive, state, measurementSystem, locale,
         paths: Object.freeze({home, workspace}), fetch,
         app: Object.freeze({openURL: args => primitive("app.openURL", args)}),
         ax: Object.freeze({query: args => primitive("ax.query", args)})} : {state};
     const request = request => {
+        request = plain(request);
         if (!request || typeof request !== "object" || Array.isArray(request))
           throw new TypeError("Use app({action:'desk.read',args:{handle:'desk.1'}}) or app.desk.read({handle:'desk.1'}).");
         var batch = null;
@@ -84,6 +292,7 @@
           return invoke("action", request.action, [args, options]);
         }
         function one(request) {
+          request = plain(request);
           if (!request || typeof request !== "object" || Array.isArray(request))
             throw new TypeError("Each app actions entry is one call object: {action, args}, {page, item} or {find}.");
           if (request.action !== undefined) return action(request);
@@ -107,11 +316,11 @@
         find: words => invoke("find", "", [words]),
         past: (action, n) => {
             const answer = invoke("action", settings.pastAction, [{action: String(action), limit: n === undefined ? 1 : n}]);
-            const held = Array.isArray(answer.calls) ? answer : answer.result;
-            const calls = held && Array.isArray(held.calls) ? held.calls : [];
+            const held = "calls" in answer ? answer : "result" in answer ? answer.result : null;
+            const calls = holds(held) && "calls" in held && Array.isArray(held.calls) ? held.calls : [];
             if (n !== undefined || calls.length) return n === undefined ? calls[0] : calls;
             throw appError(settings.pastAction, {reason: "none_kept", stopped: false, effects: "none", line: call("source_line", null),
-                detail: ("No landed call of " + String(action) + " is kept as a value. " + ((held && held.why) || "")).trim()});
+                detail: ("No landed call of " + String(action) + " is kept as a value. " + (holds(held) && "why" in held && held.why || "")).trim()});
         },
         log: (...parts) => call("script_log", parts.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" "))
     });
@@ -171,6 +380,20 @@
     Object.defineProperty(request, "name", {value: ""});
     Object.defineProperty(globalThis, "app", {enumerable: true, configurable: true, get: () => roots.app,
         set(value) { Object.defineProperty(globalThis, "app", {value, writable: true, configurable: true, enumerable: true}); }});
+    if (settings.follows) {
+        const opened = new Map();
+        Object.defineProperty(globalThis, "reads", {writable: true, configurable: true, value: new Proxy(Object.freeze({}), {
+            get(_, handle) {
+                if (typeof handle !== "string" || !/^(o[0-9a-f]{6}-\d+|(receipt-[0-9a-f-]{36}\.)?[0-9a-f]{64})$/.test(handle)) return undefined;
+                if (!opened.has(handle)) {
+                    const kept = invoke("action", "result.page", [{result_handle: handle}]);
+                    opened.set(handle, kept.value === undefined ? kept : kept.value);
+                }
+                return opened.get(handle);
+            },
+            ownKeys() { throw new TypeError("reads opens one earlier read by its name, as reads['o1a2b3c-4']; the receipts name them."); }
+        })});
+    }
     const b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     Object.defineProperty(globalThis, "atob", {configurable: true, writable: true, value: function (text) {
         const clean = String(text).replace(/[\t\n\f\r ]/g, "").replace(/=+$/, "");
@@ -251,16 +474,23 @@
                 const [d0, d1] = domain, [r0, r1] = range, span = d1 - d0 || 1;
                 return value => r0 + (Number(value) - d0) / span * (r1 - r0);
             };
-            const digits = (value, places) => new Intl.NumberFormat("en-US",
-                {minimumFractionDigits: places, maximumFractionDigits: places}).format(value);
+            const digits = (value, places, options) => new Intl.NumberFormat(locale,
+                {minimumFractionDigits: places, maximumFractionDigits: places, ...options}).format(value);
+            const short = (value, options) => new Intl.NumberFormat(locale, {notation: "compact", minimumFractionDigits: 0,
+                maximumFractionDigits: 1, maximumSignificantDigits: 3, roundingPriority: "lessPrecision", ...options}).format(value);
+            const places = n => Math.abs(n) < 10 && !Number.isInteger(n) ? 1 : 0;
             const minus = "−";
-            const sign = (n, words) => (/[1-9]/.test(words) ? (n > 0 ? "+" : n < 0 ? minus : "") : "") + words;
+            const sign = (n, write) => {
+                const words = write(Math.abs(n));
+                return (words === write(0) ? "" : n > 0 ? "+" : minus) + words;
+            };
+            const signed = words => /^[+−]/.test(words);
             const fmt = Object.freeze({
-                number: (value, places) => {
+                number: (value, given) => {
                     const n = Number(value) || 0;
-                    return digits(n, places ?? (Math.abs(n) < 10 && !Number.isInteger(n) ? 1 : 0));
+                    return digits(n, given ?? places(n));
                 },
-                percent: (fraction, places = 0) => digits((Number(fraction) || 0) * 100, places) + "%",
+                percent: (fraction, given = 0) => digits(Number(fraction) || 0, given, {style: "percent"}),
                 bytes: value => {
                     const units = ["B", "KB", "MB", "GB", "TB", "PB"];
                     let n = Math.abs(Number(value) || 0), unit = 0;
@@ -278,28 +508,17 @@
                 },
                 compact: value => {
                     const n = Number(value) || 0, a = Math.abs(n), head = n < 0 ? minus : "";
-                    for (const [size, unit] of [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]]) {
-                        if (a < size * 0.9995) continue;
-                        const v = a / size;
-                        return head + digits(v, v < 99.95 ? 1 : 0).replace(/\.0$/, "") + unit;
-                    }
-                    return head + fmt.number(a);
+                    return head + (a < 999.5 ? fmt.number(a) : short(a));
                 },
                 currency: (value, options = {}) => {
-                    const n = Number(value) || 0, code = String(options.code ?? "USD").toUpperCase(), head = n < 0 ? minus : "";
-                    if (options.compact) {
-                        const symbol = new Intl.NumberFormat("en-US", {style: "currency", currency: code}).formatToParts(0)
-                            .filter(part => part.type === "currency").map(part => part.value).join("");
-                        return head + symbol + fmt.compact(Math.abs(n));
-                    }
-                    const places = Number.isInteger(n) ? 0 : 2;
-                    return head + new Intl.NumberFormat("en-US", {style: "currency", currency: code, minimumFractionDigits: places,
-                        maximumFractionDigits: places}).format(Math.abs(n));
+                    const n = Number(value) || 0, a = Math.abs(n), head = n < 0 ? minus : "";
+                    const money = {style: "currency", currency: String(options.code ?? "USD").toUpperCase()};
+                    if (options.compact) return head + (a < 999.5 ? digits(a, places(a), money) : short(a, money));
+                    return head + digits(a, Number.isInteger(n) ? 0 : 2, money);
                 },
                 signed: (value, options = {}) => {
                     const n = Number(value) || 0;
-                    if (options.percent) return sign(n, digits(Math.abs(n) * 100, options.digits ?? 1)) + "%";
-                    return sign(n, digits(Math.abs(n), options.digits ?? (Math.abs(n) < 10 && !Number.isInteger(n) ? 1 : 0)));
+                    return sign(n, options.percent ? v => fmt.percent(v, options.digits ?? 1) : v => digits(v, options.digits ?? places(n)));
                 },
                 delta: (now, before, options = {}) => {
                     const a = Number(now), b = Number(before);
@@ -307,7 +526,7 @@
                     const change = a - b;
                     const text = b ? fmt.signed(change / Math.abs(b), {percent: true, digits: options.digits})
                         : fmt.signed(change, {digits: options.digits});
-                    const moved = /[1-9]/.test(text) ? change : 0;
+                    const moved = signed(text) ? change : 0;
                     return {text, tone: !moved ? "secondary" : (moved > 0) === (options.better !== "down") ? "good" : "bad"};
                 }
             });
@@ -317,7 +536,7 @@
                 const past = edge => edge !== undefined && (falling ? n <= edge : n >= edge);
                 return past(bad) ? "bad" : past(warn) ? "warn" : "primary";
             };
-            const clock = (when, long) => new Intl.DateTimeFormat("en-US", long
+            const clock = (when, long) => new Intl.DateTimeFormat(locale, long
                 ? {month: "short", day: "numeric", hour: "numeric", minute: "2-digit"} : {hour: "numeric", minute: "2-digit"}).format(when);
             const ageOf = read => {
                 const given = Number(read.age);
@@ -336,7 +555,7 @@
             const space = Object.freeze({xs: 4, s: 8, m: 12, l: 16, xl: 24, xxl: 32});
             const fit = (n, low, high) => r2(Math.min(high, Math.max(low, n)));
             const named = (id, part) => id === undefined || id === null ? undefined : String(id) + ":" + part;
-            const amount = (value, max, text) => String(text ?? (Number(max) === 100 ? fmt.number(value) + "%" : fmt.number(value)));
+            const amount = (value, max, text) => String(text ?? (Number(max) === 100 ? fmt.percent(Number(value) / 100, places(Number(value) || 0)) : fmt.number(value)));
             const missing = value => value === undefined || value === null;
             const room = n => Math.max(1, r2(Math.min(4000, n)));
             const said = (words, limit) => bounded(plain(String(words ?? "")), limit) || "–";
@@ -390,16 +609,13 @@
             };
             const steps = options => {
                 const given = options && typeof options === "object" ? options : {};
-                const {id = "steps", rows, read, show, ended, width = 320, limit = 12, key} = given;
+                const {id = "steps", rows, read, ended, width = 320, limit = 12, key} = given;
                 const state = read === undefined || read === null ? null : fresh(read);
                 const answer = read && read.value && typeof read.value === "object" ? read.value : null;
                 const record = answer && answer.result && typeof answer.result === "object" && Array.isArray(answer.result.steps)
                     ? answer.result : answer;
                 const authored = Array.isArray(rows);
-                const declared = authored || show === "plan";
-                const source = authored ? rows : record ? (show === "plan" ? record.plan : record.steps) : null;
-                const plan = !authored && !declared && show !== "steps" && record && Array.isArray(record.plan) && record.plan.length
-                    ? record.plan : null;
+                const source = authored ? rows : record ? record.steps : null;
                 const over = ended ?? (record ? record.state === "ended" : false);
                 const pitch = space.xl, lead = space.m + space.s + 2, tail = 56;
                 const text = r2(Math.max(1, width - lead - tail));
@@ -416,7 +632,7 @@
                         width: r2(Math.max(1, width - lead - (part === "summary" ? tail : 0)))}));
                     y += high;
                 };
-                if (declared) line("declared", "Declared progress, not receipts", type.caption);
+                if (authored) line("declared", "Declared progress, not receipts", type.caption);
                 if (!Array.isArray(source)) {
                     if (state && state.failed) {
                         items.push(...failure(id, read, 0, r2(y + pitch / 2), width));
@@ -427,7 +643,7 @@
                 const cap = Math.max(1, Math.min(40, Math.round(Number(limit) || 12)));
                 const usable = list => list.map(item => typeof item === "string" ? {text: item, state: "pending"} : item)
                     .filter(item => item && typeof item === "object");
-                const counted = !authored && record && show !== "plan" ? Math.max(0, Number(record.earlier_steps) || 0) : 0;
+                const counted = !authored && record ? Math.max(0, Number(record.earlier_steps) || 0) : 0;
                 const taken = usable(source), total = taken.length + counted;
                 if (total > 1) {
                     const spent = record && typeof record.elapsed === "number" && Number.isFinite(record.elapsed) && record.elapsed >= 0
@@ -441,22 +657,22 @@
                     y += space.xs;
                 }
                 let moving = 0;
-                const listed = (list, marked, prefix, counted) => {
+                const listed = list => {
                     const shown = list.slice(Math.max(0, list.length - cap));
                     const earlier = list.length - shown.length + counted;
-                    if (earlier > 0) line(prefix === "r" ? "earlier" : prefix + "earlier", (counted > 0 ? "At least " : "") + earlier + " earlier",
+                    if (earlier > 0) line("earlier", (counted > 0 ? "At least " : "") + earlier + " earlier",
                         type.caption);
                     if (!shown.length) line("none", over ? "No steps" : "No steps yet", type.body);
                     shown.forEach((item, index) => {
                         const n = Number.isFinite(Number(item.n)) ? Number(item.n) : list.length - shown.length + index + 1;
-                        const part = prefix + n, mid = y + pitch / 2;
+                        const part = "r" + n, mid = y + pitch / 2;
                         const status = Object.prototype.hasOwnProperty.call(stepMarks, item.state) ? item.state : "unconfirmed";
                         const live = status === "running" && !over && !(state && state.stale) && moving < stepsMoving;
                         if (live) moving += 1;
                         const seconds = item.elapsed;
                         const time = status !== "pending" && status !== "dropped" && status !== "running" && typeof seconds === "number"
                             && Number.isFinite(seconds) && seconds >= 0 ? fmt.duration(seconds) : null;
-                        items.push(stepMark(named(id, part), status, live, mid, marked));
+                        items.push(stepMark(named(id, part), status, live, mid, authored));
                         items.push(row({kind: "text", id: named(id, part + ":t"), x: lead, y: r2(mid), text: stepName(item), size: type.body,
                             weight: status === "running" ? "medium" : undefined, color: status === "running" ? "primary" : "secondary",
                             width: text, lines: 2}));
@@ -465,12 +681,7 @@
                         y += pitch;
                     });
                 };
-                if (plan) {
-                    line("plan", "Plan", type.caption);
-                    listed(usable(plan), true, "p", 0);
-                    line("taken", "Steps", type.caption);
-                }
-                listed(taken, declared, "r", counted);
+                listed(taken);
                 if (state && state.failed) {
                     items.push(...failure(id, read, 0, r2(y + 9), width));
                     y += 18;
@@ -486,7 +697,7 @@
                     : parseFloat(String(given).replace(/−/g, "-").replace(/[^0-9.+-]/g, "")) || 0;
                 const words = typeof delta === "object" ? fmt.signed(n, {percent: delta.percent === true, digits: delta.digits})
                     : typeof delta === "number" ? fmt.signed(delta) : String(delta);
-                const moved = /[1-9]/.test(words) ? n : 0;
+                const moved = (typeof given === "number" ? signed(words) : /[1-9]/.test(words)) ? n : 0;
                 return {words, moved, shade: !moved ? "secondary" : (moved > 0) === (better !== "down") ? "good" : "bad"};
             };
             const changed = (id, delta, better, x, y, size, width) => {
@@ -508,6 +719,9 @@
                 if (state && state.failed) return failure(id, read, 0, r2(y + space.l / 2), width);
                 return [draw.skeleton({id: named(id, "wait"), width, height: 3 * space.xl, lines: 3, y})];
             };
+            const aboutFrom = (items, from, about) => {
+                if (!missing(about)) for (let at = from; at < items.length; at += 1) items[at] = {...items[at], about: String(about)};
+            };
             const list = options => {
                 const {id = "list", rows, width = 320, key, read} = object(options);
                 const state = read === undefined || read === null ? null : fresh(read), dim = state && state.stale ? 0.5 : undefined;
@@ -522,7 +736,7 @@
                 }
                 taken.forEach((item, index) => {
                     const part = named(id, item.id ?? index), value = missing(item.value) ? "" : String(item.value);
-                    const pitch = item.detail ? 11 * space.xs : 2 * space.l, top = r2(y + (item.detail ? 15 : space.l));
+                    const from = items.length, pitch = item.detail ? 11 * space.xs : 2 * space.l, top = r2(y + (item.detail ? 15 : space.l));
                     const valueRoom = value ? r2(Math.min(width / 2, graphemes(value).length * 8 + space.xs)) : 0;
                     const words = room(width - lead - valueRoom - (value ? space.s : 0));
                     if (index > 0) items.push(row({kind: "line", id: named(part, "rule"), x1: lead, y1: r2(y), x2: width, y2: r2(y),
@@ -537,6 +751,7 @@
                         size: type.caption, color: "secondary", width: words}));
                     if (value) items.push(row({kind: "text", id: named(part, "value"), x: width, y: top, text: value, size: type.body, mono: true,
                         anchor: "end", color: "secondary", width: room(valueRoom), fit: "shrink"}));
+                    aboutFrom(items, from, item.about);
                     y += pitch;
                 });
                 if (state && state.stale) { items.push(...caption(id, state, 0, r2(y + 9), width)); y += 18; }
@@ -552,7 +767,7 @@
                 if (!taken.length) items.push(row({kind: "text", id: named(id, "none"), x: 0, y: space.l, text: "Nothing yet", size: type.body,
                     color: "secondary", width: room(width)}));
                 taken.forEach((item, index) => {
-                    const part = named(id, item.id ?? index), max = item.max ?? 100, f = clamp(Number(item.value) / (Number(max) || 1));
+                    const from = items.length, part = named(id, item.id ?? index), max = item.max ?? 100, f = clamp(Number(item.value) / (Number(max) || 1));
                     const value = missing(item.value) ? "–" : String(item.text ?? (Number(max) === 100 ? fmt.number(item.value) + "%"
                         : fmt.number(item.value) + " of " + fmt.number(max)));
                     const valueRoom = r2(Math.min(width * 0.4, graphemes(value).length * 7 + space.xs)), long = r2(Math.max(4, width * f));
@@ -563,6 +778,7 @@
                         row({kind: "rect", id: named(part, "track"), x: 0, y: r2(y + 24), w: width, h: 4, r: 2, fill: "primary", opacity: 0.1}),
                         row({kind: "rect", id: named(part, "fill"), x: 0, y: r2(y + 24), w: long, h: 4, r: 2, fill: item.tone ?? "accent",
                             opacity: missing(item.value) || f <= 0 ? 0 : dim ?? 1}));
+                    aboutFrom(items, from, item.about);
                     y += pitch;
                 });
                 y = taken.length ? y - space.m : 2 * space.l;
@@ -603,7 +819,7 @@
                     if (!missing(tile.delta) && !missing(tile.value)) face.push(...changed(part, tile.delta, tile.better, pad, 68, type.caption, inner));
                     if ("points" in tile) face.push(draw.spark({id: named(part, "trace"), points: tile.points, width: inner, height: 7 * space.xs,
                         tone: tile.trace ?? "accent", x: pad, y: traceTop}));
-                    items.push(row({kind: "group", id: part, x, y, items: face, label: said(tile.label, 120)}));
+                    items.push(row({kind: "group", id: part, x, y, items: face, label: said(tile.label, 120), about: tile.about}));
                 });
                 const rows = Math.ceil(taken.length / across), tall = rows * h + (rows - 1) * gap;
                 const held = taken.map(tile => tile.read).filter(entry => entry && typeof entry === "object");
@@ -780,6 +996,7 @@
         Object.defineProperty(globalThis, "turn", {value: Object.freeze(["persona", "pins", "recall", "context", "body", "notebook"]
           .reduce(function (t, name) { t[name] = function () { return invoke("turn", name, []); }; return t; }, {}))});
         Object.defineProperty(globalThis, "run", {value: function (input) {
+          if (input.chooseHour) return typeof chooseHour === "function" ? {care: chooseHour(input.chooseHour, input.notebook)} : {grown: false};
           if (input.weigh) return typeof weigh === "function" ? {worth: weigh(input.weigh.happening, input.weigh.felt)} : {grown: false};
           if (input.hear) return typeof hear === "function" ? {heard: hear(input.hear.happening, input.hear.felt)} : {grown: false};
           var held = input.state && input.state.nerves ? JSON.parse(JSON.stringify(input.state.nerves)) : {};
@@ -830,5 +1047,5 @@
         update(settings.input);
         for (const key of ["input", "args"]) Object.defineProperty(globalThis, key, {get: () => current, enumerable: true});
     }
-    return {member, update, names: Object.keys(verbs)};
+    return {member, update, view, written, names: Object.keys(verbs)};
 })

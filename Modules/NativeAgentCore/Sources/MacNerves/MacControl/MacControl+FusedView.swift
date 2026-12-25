@@ -7,7 +7,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacControl+FusedView.swift` | Anchor and capture a fused view and publish its exact-window evidence; the picture binds to the inspected window with the app's own pop-ups in front of it |
+// Blueprint: | `MacControl+FusedView.swift` | Anchor and capture a fused view and publish its exact-window evidence; the picture binds to the inspected window with the app's own pop-ups in front of it; an act whose answer was read twice alike in its window takes none, unless the user's screen preview asks |
 
 extension MacControl {
     func handleView(_ body: [String: JSONValue], context: MacOperationContext) async -> MacControlResult {
@@ -209,7 +209,7 @@ extension MacControl {
         viewing.sceneSelectionFinishedNs = viewing.sceneSelectionStartedNs
         var thinReason: String?
         var recognizesPixels = false
-        var semanticFocusFrame: MacAXFrame?
+        var visualSurfaces: [MacAXFrame] = []
         var pictured = true
         if semanticRawFrame {
             selectScene(viewing, in: axGeometry, body: body, context: context)
@@ -217,9 +217,9 @@ extension MacControl {
                 .compactMap { $0.attributes.title ?? $0.attributes.value }
                 .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             if semanticFocusVisualSurface, let snapshot, let axGeometry {
-                semanticFocusFrame = MacScreenViewBuilder.dominantVisualSurface(nodes: snapshot.nodes, geometry: axGeometry)
+                visualSurfaces = MacScreenViewBuilder.visualSurfaces(nodes: snapshot.nodes, geometry: axGeometry)
             }
-            let canvas = semanticFocusFrame ?? axGeometry.flatMap { geometry in
+            let canvas = visualSurfaces.first ?? axGeometry.flatMap { geometry in
                 viewing.selection.marks.filter { MacScreenViewBuilder.visualSurfaceRoles.contains($0.role) }
                     .compactMap { MacScreenViewBuilder.clipped($0.frame, to: geometry) }
                     .max { $0.w * $0.h < $1.w * $1.h }
@@ -243,10 +243,10 @@ extension MacControl {
             pictured = body["pixels"] == .string("always") || recognizesPixels
                 || thinReason != nil && body["pixels"] == .string("thin")
             viewing.optionalPicture = context.observingActResult || context.opportunisticActPixels && !pictured
-            pictured = pictured || context.opportunisticActPixels && viewing.screenTrusted
-            viewing.surfaceUndescribed = semanticFocusFrame.map {
-                !MacScreenViewBuilder.describesInterior(of: $0, nodes: snapshot?.nodes ?? [])
-            } ?? false
+            pictured = pictured || context.opportunisticActPixels && context.capture?.answerRead != true && viewing.screenTrusted
+            viewing.describedWords = axGeometry.map {
+                MacScreenViewBuilder.describedWords(in: visualSurfaces, nodes: snapshot?.nodes ?? [], geometry: $0)
+            } ?? []
         }
         let recognizesText = semanticRawFrame && app?.bundleIdentifier != nil
             && context.appCapture != nil
@@ -254,7 +254,7 @@ extension MacControl {
         viewing.axGeometry = axGeometry
         viewing.thinReason = thinReason
         viewing.recognizesPixels = recognizesPixels
-        viewing.semanticFocusFrame = semanticFocusFrame
+        viewing.visualSurfaces = visualSurfaces
         viewing.pictured = pictured
         viewing.recognizesText = recognizesText
         return nil
@@ -266,17 +266,20 @@ extension MacControl {
         viewing.sceneSelectionStartedNs = DispatchTime.now().uptimeNanoseconds
         defer { viewing.sceneSelectionFinishedNs = DispatchTime.now().uptimeNanoseconds }
         guard let snapshot, let geometry else { return }
+        let captions = MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes)
         viewing.selection = MacScreenViewBuilder.select(
             nodes: snapshot.nodes,
             geometry: geometry,
+            context: captions,
             maxMarks: maxMarks,
             settableAttributes: { node in
                 node.element.map { accessibilitySource(context: context).settableAttributes(of: $0, context: context) } ?? []
             }
-        , context: context)
+        )
         viewing.text = MacScreenViewBuilder.visibleText(
             nodes: snapshot.nodes,
             geometry: geometry,
+            context: captions,
             limit: body["max_text_items"]?.integerValue.flatMap(Int.init(exactly:)) ?? MacScreenViewBuilder.hardMaxTextItems
         )
         viewing.marks = viewing.selection.marks.map { $0.toJSON(valueChars: limits.valueChars) }
@@ -340,13 +343,13 @@ extension MacControl {
                 }
                 guard context.seesAsPerson || now() < disclosureDeadline,
                   let provenance = shot.capture, provenance.capturedAt >= capturedAt,
-                  provenance.capturedAt <= now(), let pid = app?.processIdentifier, let windowRect,
-                  let capturedWindow = provenance.inspected(pid: pid, frame: windowRect, within: shot.bounds) else {
+                  provenance.capturedAt <= now(), let windowRect,
+                  let capturedWindow = provenance.inspected(number: windowIdentity?.number, frame: windowRect) else {
                     throw SenseFailure(code: "redaction_coverage_unavailable",
                         message: "The capture cannot be bound to the inspected window and lifetime.")
                 }
                 if pictured { imageTargets = MacImageCapture.pointTargets(nodes: postRedactionNodes,
-                    pid: capturedWindow.pid, deadline: disclosureDeadline, source: accessibilityActSource(context: context), context: context) }
+                    pid: capturedWindow.pid, window: windowIdentity, deadline: disclosureDeadline, source: accessibilityActSource(context: context), context: context) }
             } catch {
                 coverageFailure = (error as? SenseFailure)?.message ?? error.localizedDescription
             }
@@ -377,7 +380,7 @@ extension MacControl {
                 guard AXUIElementGetPid(element, &pid) == .success, pid == window.pid,
                       try MacAXAttributeRead.checkedText(element, kAXRoleAttribute, context: context) == window.role else { return false }
                 return try MacAXAttributeRead.checkedFrame(element, context: context) == frame
-                    && MacAXWindowIdentity.readDocument(element, context: context) == window.document
+                    && window.holds(MacAXWindowIdentity.readDocument(element, context: context))
             }
         } catch { return false }
     }
@@ -471,14 +474,15 @@ extension MacControl {
             ])
         }
         if recognizesText, let bundle = app.bundleIdentifier, let retained = context.appCapture {
-            if coverageFailure == nil, let recognizedWindowText {
-                retained.augment(bundleID: bundle, fields: ["recognized_text": recognizedWindowText.rows,
-                    "recognized_text_body": .string(recognizedWindowText.text), "window_text_unavailable_reason": .null])
+            let fields: [String: JSONValue] = if coverageFailure == nil, let recognizedWindowText {
+                ["recognized_text": recognizedWindowText.rows,
+                    "recognized_text_body": .string(recognizedWindowText.text), "window_text_unavailable_reason": .null]
             } else {
-                retained.augment(bundleID: bundle, fields: ["recognized_text": .null, "recognized_text_body": .null,
+                ["recognized_text": .null, "recognized_text_body": .null,
                     "window_text_unavailable_reason": .string(coverageFailure ?? windowTextFailure
-                        ?? "The app capture has no proven recognized text.")])
+                        ?? "The app capture has no proven recognized text.")]
             }
+            context.recording { retained.augment(bundleID: bundle, fields: fields) }
         }
         output["view"] = .string(viewId)
         output["frame_id"] = .string(binding?.frameID ?? viewId)
@@ -536,7 +540,9 @@ extension MacControl {
         output["view_total_ms"] = .int(elapsedMilliseconds(
             from: viewStartedNs, to: viewFinishedNs
         ))
-        binding?.maskedImage = viewing.maskedImage
+        let capture = hasImage ? shot?.capture?.recordingTargets(viewing.imageTargets) : nil
+        binding?.picture = viewing.maskedImage.map { ($0, capture) }
+        if viewing.maskedImage == nil, let capture { output["image_capture"] = capture.json }
         let ok = coverageFailure != nil ? snapshot != nil
             : pictured ? hasImage || viewing.optionalPicture && snapshot != nil : accessibilityTrusted
         return (MacControlResult(
@@ -603,8 +609,8 @@ final class MacViewCapture {
     var texts: [JSONValue] = []
     var thinReason: String?
     var recognizesPixels = false
-    var semanticFocusFrame: MacAXFrame?
-    var surfaceUndescribed = false
+    var visualSurfaces: [MacAXFrame] = []
+    var describedWords: [MacAXFrame] = []
     var pictured = true
     var recognizesText = false
     var disclosureDeadline = Date.distantPast

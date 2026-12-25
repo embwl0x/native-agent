@@ -2,12 +2,14 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `FaceActRouter+Capture.swift` | Finite native capture reads and checked Diagnostics run presentations |
+// Blueprint: | `FaceActRouter+Capture.swift` | Finite native capture reads, the Make shelf read again for a piece about to open, and checked Diagnostics run presentations |
 
 extension FaceActRouter {
     public func prepareWorkPaneCapture(_ pane: WorkPaneSnapshot) async throws {
         try await EngineFaceWorkProjection.prepareWorkPane(pane, engine: engine)
     }
+
+    public func prepareMake() async throws { try await EngineFaceWorkProjection.prepareMake(engine: engine) }
 
     public func preparePageCapture(page: String, tab: String?, reader: UUID, renderer: UUID,
                                    pageFace: PartFaceSnapshot?) async throws -> InspectorFace? {

@@ -11,9 +11,9 @@ public final class OpenRouterTransport: ChatReasoningProfile {
     public let providerId: String = "openrouter"
     let session = ProviderHTTP.session
     private let endpoint = URL(string: "https://openrouter.ai/api/v1/chat/completions")
+    var address: URL? { endpoint }
     private let dataRootOverride: URL?
     public let telemetry: LLMCallTraceRecorder
-    let reasoningLedger = ToolCallReplayLedger<JSONValue>()
     let reasoningMode = ChatCompletionsStreamDecoder.ReasoningMode.details
 
     func connectionError(_ error: Error, request: URLRequest) -> LLMError {
@@ -25,11 +25,8 @@ public final class OpenRouterTransport: ChatReasoningProfile {
         self.telemetry = LLMCallTraceRecorder(dataRootOverride: dataRootOverride)
     }
 
-    static func applyReasoningControls(to body: inout [String: Any], model: String, dataRoot: URL, call: LLMCall) throws {
-        let catalog = try ProviderRouter(dataRoot: dataRoot).checkedCatalogModels(for: "openrouter", preview: call.preview)
-        guard let row = catalog.first(where: { $0.id == model }) else {
-            throw ProviderRoutingError.configurationFailed("OpenRouter has no current controls for \(model). Refresh its model catalog in Providers.")
-        }
+    private static func applyReasoningControls(to body: inout [String: Any], row: ProviderModelInfo, call: LLMCall) throws {
+        let model = row.id
         if row.supported_reasoning_efforts == [],
            call.admission?.reasoningEffort == nil || call.admission?.reasoningEffort == "" || call.admission?.reasoningEffort == "default" { return }
         guard let requested = call.admission?.reasoningEffort ?? row.default_reasoning_effort else {
@@ -41,14 +38,6 @@ public final class OpenRouterTransport: ChatReasoningProfile {
             supportedReasoningEfforts: row.supported_reasoning_efforts)
         guard effort != "default" else { return }
         body["reasoning"] = effort == "none" ? ["enabled": false] : ["effort": effort]
-    }
-
-    private func resolveKey() throws -> String? {
-        let root = dataRootOverride ?? PersistenceCore.defaultDataRoot()
-        return try LLMCredentialResolver.checkedAPIKey(
-            providerConfigFile: "openrouter.json",
-            dataRoot: root
-        )
     }
 
     var transport: any LLMTransport {
@@ -64,8 +53,21 @@ public final class OpenRouterTransport: ChatReasoningProfile {
         let tools = input.tools
         let call = input.call
         guard let endpoint else { throw URLError(.badURL) }
-        guard let key = try resolveKey(), !key.isEmpty else {
-            throw LLMError.notConfigured(provider: "openrouter")
+        let root = dataRootOverride ?? PersistenceCore.defaultDataRoot()
+        let current = try OpenRouterModelCatalog.cache.boundRead(dataRoot: root)
+        guard let key = current.credential, !key.isEmpty else { throw LLMError.notConfigured(provider: providerId) }
+        guard let row = current.catalog?.models.first(where: { $0.id == model }) else {
+            if current.catalog?.isComplete == true { throw LLMError.modelUnavailable(provider: providerId, model: model) }
+            throw ProviderRoutingError.configurationFailed(current.refreshFailure
+                ?? "OpenRouter has no current controls for \(model). Refresh its model catalog in Providers.")
+        }
+        if !row.supports_tools && tools?.isEmpty == false {
+            throw ProviderRoutingError.configurationFailed("OpenRouter no longer lists native tools for \(model). Refresh Models.")
+        }
+        if !row.supports_vision, input.messages.contains(where: { message in
+            message.content.contains { if case .image = $0 { true } else { false } }
+        }) {
+            throw ProviderRoutingError.configurationFailed("OpenRouter no longer lists picture input for \(model). Refresh Models.")
         }
         var req = URLRequest(url: endpoint)
         req.httpMethod = "POST"
@@ -76,11 +78,12 @@ public final class OpenRouterTransport: ChatReasoningProfile {
             "stream": true,
             "stream_options": ["include_usage": true],
         ]
-        try Self.applyReasoningControls(to: &body, model: model, dataRoot: dataRootOverride ?? PersistenceCore.defaultDataRoot(), call: call)
+        try Self.applyReasoningControls(to: &body, row: row, call: call)
         try OpenAITransport.applyTools(to: &body, tools: tools)
         var provider: [String: Any] = [:]
         if body["tools"] != nil {
             body.removeValue(forKey: "parallel_tool_calls")
+            body.removeValue(forKey: "tool_choice")
             provider["require_parameters"] = true
         }
         if model.hasPrefix("amazon/") {
@@ -89,7 +92,7 @@ public final class OpenRouterTransport: ChatReasoningProfile {
         }
         if !provider.isEmpty { body["provider"] = provider }
         let replay = try await ChatReasoningReplay(self, body: &body, input: input)
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        req.httpBody = try WireBody.encode(body)
         return ChatCompletionsWire(request: req, label: "OpenRouter", model: model, profile: self, call: call, reasoning: replay)
     }
 

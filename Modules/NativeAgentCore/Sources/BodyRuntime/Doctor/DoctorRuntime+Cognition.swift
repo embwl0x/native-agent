@@ -60,10 +60,10 @@ extension DoctorRuntime {
                         """) : nil, health.failureStage == "store"
                 ? "Check that the cognition storage volume is available and writable, then quit and reopen NativeAgent."
                 : retryableRead
-                    ? "Check that the cognition storage volume is available, then press Repair in Diagnostics → Health checks to retry the checked restore."
+                    ? "Check that the cognition storage volume is available, then press Repair in Diagnostics → Checks to retry the checked restore."
                     : """
-                        Open Trust → Advanced → Backups and review a verified backup of cognition/cognition.sqlite before choosing Restore → Restore \
-                        backup for continuity recovery.
+                        Open Trust → Your data → Copies of me, open one from before this, then choose Go back to this. Everything since is set aside, \
+                        not deleted.
                         """].compactMap { $0 }.joined(separator: " "),
             repair_available: retryableRead, automaticRepairEligible: false, ask: health.failureStage == "store" ? .permission : nil
         )
@@ -171,7 +171,7 @@ extension DoctorRuntime {
             detail: "Body observations: \(causes.joined(separator: ", ")).",
             harm: organism.residualRepairOpportunity.ready ? "A due residual repair remains unfinished." : nil,
             human_action: organism.residualRepairOpportunity.ready
-                ? "Press Repair in Diagnostics → Health checks to run the due bounded residual repair; inspect any other named dependency in Status."
+                ? "Press Repair in Diagnostics → Checks to run the due bounded residual repair; inspect any other named dependency in Status."
                 : nil,
             repair_available: organism.residualRepairOpportunity.ready
         )
@@ -256,8 +256,9 @@ extension DoctorRuntime {
         case .off:
             return CheckResult(source: "Context Flow source registrations", id: id, title: title, status: "off", detail: "Context Flow is intentionally off.")
         case .unavailable:
-            return CheckResult(source: "Context Flow source registrations", id: id, title: title, status: "unmeasured",
-                               detail: "Configured Context Flow health is unavailable from its owner.")
+            return CheckResult.unread(source: "Context Flow source registrations", id: id, title: title,
+                               detail: "Configured Context Flow health is unavailable from its owner.",
+                               recovery: "Quit and reopen NativeAgent, then press Run checks in Diagnostics.")
         case .health(let state):
             if state.mode == .off {
                 return CheckResult(source: "Context Flow source registrations", id: id, title: title, status: "off",
@@ -278,7 +279,7 @@ extension DoctorRuntime {
                                detail: "Context Flow: \(causes.joined(separator: ", ")).",
                                harm: canReconcile ? "The conversation may miss current context from the agent's enabled sources." : nil,
                                human_action: canReconcile
-                                   ? "Press Repair in Diagnostics → Health checks to reconcile the derived Context flow sources once."
+                                   ? "Press Repair in Diagnostics → Checks to reconcile the derived Context flow sources once."
                                    : "Open Diagnostics → Cognition → Context flow and inspect the arena pressure.",
                                repair_available: canReconcile)
         }

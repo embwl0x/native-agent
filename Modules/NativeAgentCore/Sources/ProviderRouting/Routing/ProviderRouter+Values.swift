@@ -61,21 +61,11 @@ extension ProviderRouter {
         guard case .object(let obj) = value, !surfaces.isEmpty else { return value }
         return .object(obj.filter { !surfaces.contains($0.key) })
     }
+    private nonisolated static let modelCharacters = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/+-")
+
     nonisolated static func normalizeModelIdStatic(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return "" }
-        if trimmed.count > 100 { return "" }
-        let allowed: Set<Character> = {
-            var s: Set<Character> = []
-            for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:/+-" {
-                s.insert(c)
-            }
-            return s
-        }()
-        for ch in trimmed {
-            if !allowed.contains(ch) { return "" }
-        }
-        return trimmed
+        return trimmed.count <= 100 && trimmed.allSatisfy(modelCharacters.contains) ? trimmed : ""
     }
     nonisolated static func normalizeReasoningEffortStatic(
         _ raw: String,

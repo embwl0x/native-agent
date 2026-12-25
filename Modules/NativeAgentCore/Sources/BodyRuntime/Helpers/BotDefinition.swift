@@ -66,37 +66,3 @@ public struct BotDefinition: Codable, Equatable, Sendable, Identifiable {
         self.updatedAt = createdAt
     }
 }
-
-extension BotDefinition {
-    private enum CodingKeys: String, CodingKey {
-        case id, name, personality, brief, briefVersion, cadence, automaticUntil, budget, paused, createdAt, updatedAt
-        case provider, model, modelPinned, reasoningEffort, fast, dailyTokenCeiling, notificationCondition, briefAgentWhen, deleted
-        case eventTrigger, notebook
-    }
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(UUID.self, forKey: .id)
-        name = try c.decode(String.self, forKey: .name)
-        personality = try c.decodeIfPresent(String.self, forKey: .personality)
-        brief = try c.decode(String.self, forKey: .brief)
-        briefVersion = try c.decode(Int.self, forKey: .briefVersion)
-        cadence = try c.decode(BotCadence.self, forKey: .cadence)
-        automaticUntil = try c.decodeIfPresent(Date.self, forKey: .automaticUntil)
-        budget = try c.decode(BotBudget.self, forKey: .budget)
-        paused = try c.decode(Bool.self, forKey: .paused)
-        createdAt = try c.decode(Date.self, forKey: .createdAt)
-        updatedAt = try c.decode(Date.self, forKey: .updatedAt)
-        provider = try c.decodeIfPresent(String.self, forKey: .provider)
-        model = try c.decodeIfPresent(String.self, forKey: .model)
-        modelPinned = try c.decodeIfPresent(Bool.self, forKey: .modelPinned)
-        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort)
-        fast = try c.decodeIfPresent(Bool.self, forKey: .fast)
-        dailyTokenCeiling = try c.decodeIfPresent(Int.self, forKey: .dailyTokenCeiling)
-        notificationCondition = try c.decodeIfPresent(String.self, forKey: .notificationCondition)
-        briefAgentWhen = try c.decodeIfPresent(String.self, forKey: .briefAgentWhen)
-        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted)
-        eventTrigger = try c.decodeIfPresent(BotEventTrigger.self, forKey: .eventTrigger)
-        notebook = try c.decodeIfPresent([BotNote].self, forKey: .notebook)
-    }
-
-}

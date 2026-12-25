@@ -7,13 +7,10 @@ import PersistenceCore
 import NativeAgentCore
 import ProviderRouting
 import OSLog
-// Blueprint: | `iCloudBridge.swift` | Canonical chat ledger, regular receive beat and timed bell-first reader while the phone is open. |
+// Blueprint: | `iCloudBridge.swift` | The phone link as one published state: account, pairing, what the last read of the conversation said and what each send came to |
 @MainActor
 public final class iCloudBridge: ObservableObject {
     static let pushLog = Logger(subsystem: "NativeAgent.DeviceSync", category: "push")
-    enum DrainTrigger: String {
-        case cloudKitPush, coalesced, repair, wake, network, beat, phoneOpen
-    }
     unowned let sync: DeviceSync
     @Published public internal(set) var available: Bool = false
     @Published public internal(set) var lastSyncAt: Date?
@@ -33,7 +30,10 @@ public final class iCloudBridge: ObservableObject {
     var accountFailureReadError: String? { didSet { refreshPhoneConnection() } }
     @Published public internal(set) var phonePairedElsewhere = false {
         didSet {
-            if phonePairedElsewhere != oldValue { lastPhoneForegroundAt = nil }
+            if phonePairedElsewhere != oldValue {
+                sync.phonesLooking.forget()
+                Task { [root = sync.dataRoot] in await WaitingList.at(root).changed(.phone) }
+            }
             refreshPhoneConnection()
         }
     }
@@ -49,20 +49,19 @@ public final class iCloudBridge: ObservableObject {
     var pairingKeyUnreadable = false { didSet { refreshPhoneConnection() } }
     var pairingConfirmationNote: String? { didSet { refreshPhoneConnection() } }
     var lastPhoneContactAt: Date? { didSet { refreshPhoneConnection() } }
-    var lastPhoneForegroundAt: Date? { didSet { readWhilePhoneOpen() } }
-    var phoneOpenReadTask: Task<Void, Never>?
     var deviceReceiveBeatTask: Task<Void, Never>?
     var phoneContactReadFailure: String? { didSet { refreshPhoneConnection() } }
     let phoneContactRead = LatestRead()
-    var lastPhoneRejectedAt: Date? { didSet { refreshPhoneConnection() } }
     var pairedPhonesSubscription: AnyCancellable?
     var phonePairingRecheckDue = false
+    var macWord = NAMacPresence.Word.here
+    var zoneTransport: CloudKitDeviceTransport? { speaksToPhone ? deviceTransport : nil }
     var speaksToPhone: Bool { deviceTransport != nil && phonePairingSettled && !phonePairedElsewhere }
     nonisolated static let pairedElsewhereStatus =
-        "Your iPhone is paired with another Mac (or an earlier install) on this Apple Account. Choose Use my iPhone with this Mac to move it here."
+        NAPhoneStanding.elsewhere + " Choose Use my iPhone with this Mac to move it here."
     var pairingPublicationOwedKey: String {
         let root = SHA256.hash(data: Data(sync.dataRoot.standardizedFileURL.path.utf8))
-        return "NativeAgent.pairing.cloudKitPublicationOwed.v1." + root.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return "NativeAgent.pairing.cloudKitPublicationOwed.v1." + SHA256Hex.encode(root.prefix(8))
     }
     var messageHandler: ((BridgeMessage, ICloudPhoneRoute) async -> Bool)?
     var deviceTransport: CloudKitDeviceTransport?
@@ -74,35 +73,28 @@ public final class iCloudBridge: ObservableObject {
     }
     var doctorSendMeasured = false
     var doctorSendTransportFailure: ICloudBridgeHealthSnapshot.Health?
-    var onTransportSucceeded: (() -> Void)?
     public lazy var phoneRequests = MacPhoneRequestChannel(bridge: self)
     var usesCloudKitDeviceTransport: Bool {
         isSetUp && deviceTransport != nil
     }
-    var deviceDrainTask: Task<Bool, Never>?
-    var deviceDrainGeneration: Int?
-    var deviceDrainQueued = false
-    var cloudKitPushUnavailable = false
-    var deviceMetadataDrainTask: Task<Void, Never>?
-    var deviceMetadataDrainQueued = false
+    var isPushRefused = false { didSet { refreshPhoneConnection() } }
+    var watchFailure: String? { didSet { refreshPhoneConnection() } }
+    var isPushDown: Bool { isPushRefused || watchFailure != nil }
+    var lastReadPulseAt: Date?
     var deviceNetworkChanges: Task<Void, Never>?
     var deviceRetentionSweepTask: Task<Void, Never>?
     var lastPublishedProviderCatalogStatus: (pairing: Data, value: String)?
     var providerCatalogPublicationTask: Task<Bool, Never>?
     var providerCatalogPublicationQueued = false
     var lastPublishedMobileSnapshotStatus: [NAMobileSnapshotGroup: (pairing: Data, value: String)] = [:]
-    var seenMessageIDs: Set<String> = []
-    var seenMessageIDsOrdered: [String] = []
-    nonisolated static let seenMessageIDsCap = 2000
     var inFlightIncomingMessageIDs: Set<String> = []
+    var takenInFlight: [String: String] = [:]
+    let phoneArrivals = PhoneArrivalOrder()
     var inFlightReplyIDs: Set<String> = []
     var setupTask: Task<Void, Never>?
     var setupGeneration: Int = 0
-    var incomingObserverGeneration: UInt64 = 0
-    var incomingObserverTask: Task<Void, Never>?
     var pendingOutcomePublications: [String: BridgeMessage] = [:]
     var outcomePublicationCursor = ""
-    var incomingObserverTaskID = UUID()
     var transportSetupTask: Task<Void, Never>?
     var transportSetupTaskID = UUID()
     var isSetUp: Bool = false
@@ -177,67 +169,22 @@ public final class iCloudBridge: ObservableObject {
         if let error, case .account(let failure) = error as? DeviceSyncError {
             await recordAccountFailure(failure)
         }
-        if error == nil { onTransportSucceeded?() }
-    }
-    func recordSeenMessageID(_ id: String) {
-        guard !seenMessageIDs.contains(id) else { return }
-        seenMessageIDs.insert(id)
-        seenMessageIDsOrdered.append(id)
-        trimSeenMessageIDsIfNeeded()
-    }
-    func trimSeenMessageIDsIfNeeded() {
-        while seenMessageIDsOrdered.count > Self.seenMessageIDsCap {
-            let oldest = seenMessageIDsOrdered.removeFirst()
-            seenMessageIDs.remove(oldest)
-        }
-    }
-    private static let ckProcessedIDsDefaultsKey = "NativeAgent.iCloud.ckProcessedIDs.v1"
-    func persistCKSeenIDs() {
-        ICloudSeenIDDefaultsStore.save(
-            seenMessageIDsOrdered,
-            defaults: .standard,
-            key: Self.ckProcessedIDsDefaultsKey,
-            cap: Self.seenMessageIDsCap
-        )
-    }
-    @discardableResult
-    func loadCKSeenIDs() -> Bool {
-        let ckIDs: [String]
-        do {
-            ckIDs = try ICloudSeenIDDefaultsStore.load(defaults: .standard,
-                key: Self.ckProcessedIDsDefaultsKey, cap: Self.seenMessageIDsCap)
-        } catch {
-            available = false
-            syncStatus = """
-                The phone message replay window could not be read. Restore NativeAgent.iCloud.ckProcessedIDs.v1 in this app's preferences, then reconnect \
-                the phone.
-                """
-            doctorTransportHealth = .unavailable(syncStatus)
-            return false
-        }
-        for id in ckIDs where seenMessageIDs.insert(id).inserted {
-            seenMessageIDsOrdered.append(id)
-        }
-        trimSeenMessageIDsIfNeeded()
-        return true
     }
     public func tearDown() {
-        phoneOpenReadTask?.cancel()
         deviceReceiveBeatTask?.cancel()
         isSetUp = false
         phoneRequests.stop()
         setupTask?.cancel()
         setupTask = nil
         setupGeneration += 1
-        incomingObserverGeneration &+= 1
-        incomingObserverTask?.cancel()
         transportSetupTask?.cancel()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         deviceNetworkChanges?.cancel()
         deviceNetworkChanges = nil
-        deviceMetadataDrainTask?.cancel()
-        cloudKitPushUnavailable = false
+        isPushRefused = false
+        watchFailure = nil
+        lastReadPulseAt = nil
         messageHandler = nil
         deviceTransport = nil
         phonePairingSettled = false
@@ -246,8 +193,6 @@ public final class iCloudBridge: ObservableObject {
         lastPublishedProviderCatalogStatus = nil
         providerCatalogPublicationQueued = false
         lastPublishedMobileSnapshotStatus = [:]
-        deviceDrainQueued = false
-        deviceMetadataDrainQueued = false
         deviceRetentionSweepTask?.cancel()
         isSetUp = false
         sync.engine.stop()

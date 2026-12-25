@@ -3,7 +3,7 @@ import ImageIO
 import UniformTypeIdentifiers
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `TranscriptAttachmentPreviews.swift` | Prepare and cache attachment thumbnails |
+// Blueprint: | `TranscriptAttachmentPreviews.swift` | Prepare and cache the phone's attachment thumbnails |
 
 public actor TranscriptAttachmentPreviews {
     public static let shared = TranscriptAttachmentPreviews()
@@ -21,7 +21,7 @@ public actor TranscriptAttachmentPreviews {
         oldestFirst.removeAll { $0 == path }
     }
 
-    public func read(_ path: String?) -> TranscriptAttachmentPreview {
+    public func read(_ path: String?) async -> TranscriptAttachmentPreview {
         guard let path, !path.isEmpty else { return .init(png: nil) }
         let url = URL(fileURLWithPath: path)
         guard let identity = SnapshotTailOpLog.fileStamp(url), identity != .absent else {
@@ -34,7 +34,7 @@ public actor TranscriptAttachmentPreviews {
             return entry.preview
         }
         remove(path)
-        let preview = TranscriptAttachmentPreview(path: path)
+        let preview = await TranscriptAttachmentPreview(of: url)
         guard SnapshotTailOpLog.fileStamp(url) == identity else { return .init(png: nil) }
         let cost = preview.png?.count ?? 0
         if cost <= byteLimit {

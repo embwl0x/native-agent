@@ -26,7 +26,6 @@ extension MacControl {
             requestedAction: result.requestedAction,
             error: result.error,
             target: target,
-            postState: result.postState,
             actedHandle: actedHandle,
             extra: extra.merging(result.outcome.receipt) { _, new in new },
             expectedText: result.method == "ax_set_value" ? text : nil
@@ -38,7 +37,6 @@ extension MacControl {
         let verb: MacActVerb
         let handle: String
         let entry: MacLookFrameEntry
-        let frame: MacLookFrame
         let capturedWindow: MacAXNativeElementIdentity?
         let framePid: Int32
         let actWindow: MacAXWindowRef
@@ -47,21 +45,19 @@ extension MacControl {
         let typeMode: MacTypeMode
         let direction: MacActScrollDirection
         let scrollAmount: Int
-        let background: Bool
         let keystrokes: Bool
         var didActuate = false
         var axOutcomes: [JSONValue] = []
         var actuationsAttempted: [String] = []
 
-        init(body: [String: JSONValue], verb: MacActVerb, handle: String, entry: MacLookFrameEntry, frame: MacLookFrame,
+        init(body: [String: JSONValue], verb: MacActVerb, handle: String, entry: MacLookFrameEntry,
              capturedWindow: MacAXNativeElementIdentity?, framePid: Int32,
              actWindow: MacAXWindowRef, target: MacAXActTarget, text: String?, typeMode: MacTypeMode, direction: MacActScrollDirection,
-             scrollAmount: Int, background: Bool, keystrokes: Bool) {
+             scrollAmount: Int, keystrokes: Bool) {
             self.body = body
             self.verb = verb
             self.handle = handle
             self.entry = entry
-            self.frame = frame
             self.capturedWindow = capturedWindow
             self.framePid = framePid
             self.actWindow = actWindow
@@ -70,7 +66,6 @@ extension MacControl {
             self.typeMode = typeMode
             self.direction = direction
             self.scrollAmount = scrollAmount
-            self.background = background
             self.keystrokes = keystrokes
         }
 
@@ -98,9 +93,9 @@ extension MacControl {
             return MacActClosedLoop.KeyWindowRefusal(reason: "window_evidence_unavailable",
                 note: "The original observation cannot confirm this window's identity. Look again before posting input.")
         }
-        let frontmost = accessibilitySource(context: context).frontmostApp()
+        let frontmost = accessibilitySource(context: context).actingApp(context: context)
         let source = accessibilityActSource(context: context)
-        let focused = source.focusedWindow(pid: ledger.framePid, context: context)
+        let focused = source.keyWindow(pid: ledger.framePid, on: ledger.actWindow, context: context)
         let windows: [MacAXWindowRef]
         do { windows = focused == nil ? try source.windows(pid: ledger.framePid, requireList: true, context: context) : [] }
         catch { return MacActClosedLoop.KeyWindowRefusal(reason: "window_evidence_unavailable", note: error.localizedDescription) }
@@ -120,28 +115,10 @@ extension MacControl {
         if let refusal = turn.macContinuation?.refusal(context: context) {
             return MacActPerformed(ok: false, method: "none", requestedAction: requestedAction,
                 error: "continuation_unavailable", target: ledger.target,
-                postState: nil, actedHandle: ledger.handle, extra: ["guidance": .string(refusal)])
+                actedHandle: ledger.handle, extra: ["guidance": .string(refusal)])
         }
         guard let inputRefusal = liveKeyWindowRefusal(ledger, context: context) else { return nil }
 
-        if ledger.background {
-            return MacActPerformed(
-                ok: false,
-                method: ledger.didActuate ? "ax_action" : "none",
-                requestedAction: requestedAction,
-                error: "needs_front",
-                target: ledger.target,
-                postState: ledger.didActuate ? accessibilityActSource(context: context).reread(ledger.target, context: context) : nil,
-                actedHandle: ledger.handle,
-                extra: [
-                    "posted_events": .int(0),
-                    "ax_delivered": .bool(ledger.didActuate),
-                    "actuations_attempted": .array(ledger.actuationsAttempted.map { .string($0) }),
-                    "needs_front_reason": .string(MacActClosedLoop.needsFrontReason(requestedAction)),
-                    "effects": .string(ledger.didActuate ? "unknown" : "none"),
-                ]
-            )
-        }
         guard !ledger.didActuate else {
             return MacActPerformed(
                 ok: true,
@@ -149,7 +126,6 @@ extension MacControl {
                 requestedAction: requestedAction,
                 error: nil,
                 target: ledger.target,
-                postState: accessibilityActSource(context: context).reread(ledger.target, context: context),
                 actedHandle: ledger.handle,
                 extra: [
                     "posted_events": .int(0),
@@ -158,7 +134,7 @@ extension MacControl {
                     "guidance": .string(
                         """
                             The Accessibility action was delivered, but this frame's window is no longer key or could not be confirmed key. No synthetic \
-                            input was posted. Read effect for observed changes; the requested outcome remains unverified.
+                            input was posted. Read effect for observed changes; whether the request worked is not known.
                             """
                     ),
                 ]
@@ -170,7 +146,6 @@ extension MacControl {
             requestedAction: requestedAction,
             error: inputRefusal.reason,
             target: ledger.target,
-            postState: nil,
             actedHandle: ledger.handle,
             extra: [
                 "posted_events": .int(0),
@@ -180,8 +155,8 @@ extension MacControl {
     }
 
     func press(_ pressTarget: MacAXActTarget, actedHandle: String, extra: [String: JSONValue] = [:], ledger: NativeActLedger,
-               turn: Turn, context: MacOperationContext) async -> MacActPerformed {
-        let result = await MacAccessibilityActuator.act(
+               turn: Turn, context: MacOperationContext) -> MacActPerformed {
+        let result = MacAccessibilityActuator.act(
             source: accessibilityActSource(context: context), target: pressTarget,
             action: MacAccessibilityActuator.defaultAction, value: nil
         , turn: turn, context: context)
@@ -194,7 +169,6 @@ extension MacControl {
         body: [String: JSONValue], verb: MacActVerb,
         handle: String,
         entry: MacLookFrameEntry,
-        frame: MacLookFrame,
         capturedWindow: MacAXNativeElementIdentity?,
         framePid: Int32,
         actWindow: MacAXWindowRef,
@@ -203,74 +177,66 @@ extension MacControl {
         typeMode: MacTypeMode,
         direction: MacActScrollDirection,
         scrollAmount: Int,
-        background: Bool = false,
-        keystrokes: Bool = false,
+        keystrokes: Bool = false, folder: URL?,
         turn: Turn, context: MacOperationContext
     ) async -> MacActPerformed? {
-        let ledger = NativeActLedger(body: body, verb: verb, handle: handle, entry: entry, frame: frame, capturedWindow: capturedWindow,
+        let ledger = NativeActLedger(body: body, verb: verb, handle: handle, entry: entry, capturedWindow: capturedWindow,
             framePid: framePid, actWindow: actWindow, target: target, text: text, typeMode: typeMode, direction: direction, scrollAmount: scrollAmount,
-            background: background, keystrokes: keystrokes)
+            keystrokes: keystrokes)
 
-        guard var performed = await performVerb(ledger, turn: turn, context: context) else { return nil }
+        guard var performed = await performVerb(ledger, folder: folder, turn: turn, context: context) else { return nil }
         if !ledger.axOutcomes.isEmpty { performed.extra["ax_outcomes"] = .array(ledger.axOutcomes) }
         return performed
     }
 
-    private func performVerb(_ ledger: NativeActLedger, turn: Turn, context: MacOperationContext) async -> MacActPerformed? {
+    private func performVerb(_ ledger: NativeActLedger, folder: URL?, turn: Turn, context: MacOperationContext) async -> MacActPerformed? {
         let body = ledger.body, verb = ledger.verb, handle = ledger.handle, entry = ledger.entry, framePid = ledger.framePid
-        let actWindow = ledger.actWindow, target = ledger.target, text = ledger.text, typeMode = ledger.typeMode
-        let background = ledger.background, keystrokes = ledger.keystrokes
+        let target = ledger.target, text = ledger.text, typeMode = ledger.typeMode
+        let keystrokes = ledger.keystrokes
         if let refusal = turn.macContinuation?.refusal(context: context) {
             return MacActPerformed(ok: false, method: "none", requestedAction: verb.rawValue,
                 error: "continuation_unavailable", target: target,
-                postState: nil, actedHandle: handle, extra: ["guidance": .string(refusal)])
+                actedHandle: handle, extra: ["guidance": .string(refusal)])
         }
         switch verb {
         case .doubleClick, .rightClick, .hover:
             return await performPointer(ledger, turn: turn, context: context)
         case .focus:
             let outcome = ledgeredSetFocused(target, ledger: ledger, turn: turn, context: context)
-            return MacActPerformed(ok: outcome == .performed, method: outcome == .performed ? "ax_focus" : "none",
-                requestedAction: "AXFocused", error: outcome == .performed ? nil : "focus_refused", target: target,
-                postState: accessibilityActSource(context: context).reread(target, context: context), actedHandle: handle)
+            return MacActPerformed(ok: outcome.isSent, method: outcome.isSent ? "ax_focus" : "none",
+                requestedAction: "AXFocused", error: outcome.isSent ? nil : "focus_refused", target: target,
+                actedHandle: handle)
         case .click, .select, .toggle:
-            if background, ["AXMenuBarItem", "AXMenuButton", "AXPopUpButton"].contains(target.role) {
-                return MacActPerformed(
-                    ok: false, method: "none", requestedAction: MacAccessibilityActuator.defaultAction,
-                    error: "needs_front", target: target,
-                    postState: nil, actedHandle: handle,
-                    extra: [
-                        "posted_events": .int(0),
-                        "needs_front_reason": .string("it opens a menu, and menus need the app in front"),
-                    ]
-                )
-            }
-            return await press(target, actedHandle: handle, ledger: ledger, turn: turn, context: context)
+            return press(target, actedHandle: handle, ledger: ledger, turn: turn, context: context)
 
         case .open:
             guard target.actions.contains("AXOpen") else {
                 return MacActPerformed(ok: false, method: "none", requestedAction: "AXOpen",
                     error: "verb_not_supported_on_element", target: target,
-                    postState: accessibilityActSource(context: context).reread(target, context: context), actedHandle: handle,
+                    actedHandle: handle,
                     extra: ["posted_events": .int(0), "guidance": .string(
                         "This control does not advertise AXOpen. Inspect this app's controls and choose an observed supported action.")])
             }
             let outcome = ledgeredPerform(target, action: "AXOpen", ledger: ledger, turn: turn, context: context)
-            return MacActPerformed(ok: outcome == .performed, method: "ax_action", requestedAction: "AXOpen",
-                error: outcome == .performed ? nil : "ax_open_outcome_unknown",
-                target: target, postState: accessibilityActSource(context: context).reread(target, context: context), actedHandle: handle)
+            return MacActPerformed(ok: outcome.isSent, method: "ax_action", requestedAction: "AXOpen",
+                error: outcome.isSent ? nil : "ax_open_outcome_unknown",
+                target: target, actedHandle: handle)
 
         case .type:
-            return await typeText(body: body, entry: entry, framePid: framePid, actWindow: actWindow, target: target, handle: handle, text: text,
-                typeMode: typeMode, background: background, keystrokes: keystrokes, noteActuation: ledger.noteActuation, recordAXOutcome: ledger.recordAXOutcome,
+            return await typeText(body: body, entry: entry, framePid: framePid, target: target, handle: handle, text: text,
+                typeMode: typeMode, keystrokes: keystrokes, noteActuation: ledger.noteActuation, recordAXOutcome: ledger.recordAXOutcome,
                 refuseInput: { self.refuseInput($0, ledger: ledger, turn: turn, context: context) }, turn: turn, context: context,
                 ledgeredSetFocused: { self.ledgeredSetFocused($0, ledger: ledger, turn: turn, context: context) })
 
         case .dismiss:
-            return await performDismiss(ledger, turn: turn, context: context)
+            return performDismiss(ledger, turn: turn, context: context)
 
         case .scroll:
             return await performScroll(ledger, turn: turn, context: context)
+        case .goToFolder:
+            guard let folder else { return nil }
+            return await goToFolder(folder, target: target, window: ledger.actWindow, pid: framePid, handle: handle, turn: turn,
+                context: context.with(\.sightedHandWindow, nil))
         }
     }
 
@@ -278,23 +244,34 @@ extension MacControl {
         guard ledger.target.enabled == true, eventSink.isAvailable else {
             return MacActPerformed(ok: false, method: "none", requestedAction: ledger.verb.rawValue,
                 error: ledger.target.enabled == true ? "event_injection_unavailable" : "element_disabled",
-                target: ledger.target, postState: nil, actedHandle: ledger.handle,
+                target: ledger.target, actedHandle: ledger.handle,
                 extra: ["posted_events": .int(0)])
         }
         guard let centre = ledger.target.centre, centre.x.isFinite, centre.y.isFinite else {
             return MacActPerformed(ok: false, method: "none", requestedAction: ledger.verb.rawValue,
                 error: "target_geometry_unavailable", target: ledger.target,
-                postState: accessibilityActSource(context: context).reread(ledger.target, context: context), actedHandle: ledger.handle,
+                actedHandle: ledger.handle,
                 extra: ["posted_events": .int(0), "guidance": .string(
                     "This target has no readable frame. Read its window again before a pointer action.")])
         }
-        if let refusal = refuseInput(ledger.verb.rawValue, ledger: ledger, turn: turn, context: context) { return refusal }
+        let hovers = ledger.verb == .hover
+        guard let delivery = context.deliveringInput(toSystem: hovers) else {
+            return MacActPerformed(ok: false, method: "none", requestedAction: ledger.verb.rawValue, error: "outside_window",
+                target: ledger.target, actedHandle: ledger.handle,
+                extra: ["posted_events": .int(0), "effects": .string("none"), "guidance": .string("Hover needs the system pointer.")])
+        }
+        if !hovers, let refusal = refuseInput(ledger.verb.rawValue, ledger: ledger, turn: turn, context: context) { return refusal }
+        if hovers, let refusal = await stepAside(action: "act", turn: turn) {
+            return MacActPerformed(ok: false, method: "none", requestedAction: ledger.verb.rawValue, error: refusal.error,
+                target: ledger.target, actedHandle: ledger.handle, extra: ["posted_events": .int(0)])
+        }
         ledger.noteActuation(ledger.verb.rawValue)
-        let plan = ledger.verb == .hover ? MacHandRepertoire.hover(at: centre, dwellMs: 300)
+        let plan = hovers ? MacHandRepertoire.hover(at: centre, dwellMs: 300)
             : MacHandRepertoire.click(button: ledger.verb == .rightClick ? .right : .left,
                 at: centre, count: ledger.verb == .doubleClick ? 2 : 1)
-        let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn, context: context, target: ledger.target) { _ in
-            if let refusal = self.refuseInput(ledger.verb.rawValue, ledger: ledger, turn: turn, context: context) {
+        let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn,
+                                         context: delivery, target: ledger.target) { _ in
+            if !hovers, let refusal = self.refuseInput(ledger.verb.rawValue, ledger: ledger, turn: turn, context: context) {
                 return self.injectionRefusal(action: "act", error: refusal.error ?? "focus_moved")
             }
             return nil
@@ -302,52 +279,27 @@ extension MacControl {
         return MacActPerformed(ok: emission.refusal == nil,
             method: "cgevent_\(ledger.verb.rawValue)", requestedAction: ledger.verb.rawValue,
             error: emission.refusal?.error, target: ledger.target,
-            postState: accessibilityActSource(context: context).reread(ledger.target, context: context), actedHandle: ledger.handle,
+            actedHandle: ledger.handle,
             extra: ["posted_events": .int(Int64(emission.emitted))])
     }
 
-    func performDismiss(_ ledger: NativeActLedger, turn: Turn, context: MacOperationContext) async -> MacActPerformed {
-        let namedDismiss = MacActClosedLoop.normalizedLabel(ledger.entry.label).map {
-            MacActClosedLoop.dismissLabels.contains($0.lowercased())
-        } ?? false
-        let sameModalDismiss: MacLookFrameEntry? = {
-            if namedDismiss { return ledger.entry }
-            guard let modalPath = ledger.frame.modalPath, ledger.entry.path.starts(with: modalPath) else { return nil }
-            return MacActClosedLoop.dismissTarget(in: ledger.frame)
-        }()
-        if let dismissEntry = sameModalDismiss,
-           case .resolved(let dismissTarget) = accessibilityActSource(context: context).resolve(
-               path: dismissEntry.path,
-               inWindow: ledger.actWindow
-           , context: context),
-           MacActClosedLoop.driftReason(
-               expectedRole: dismissEntry.role,
-               expectedLabel: dismissEntry.label,
-               liveRole: dismissTarget.role,
-               liveTitle: dismissTarget.title,
-               liveValue: dismissTarget.value
-           ) == nil {
-            return await press(
-                dismissTarget,
-                actedHandle: dismissEntry.handle,
-                extra: [
-                    "dismiss_target": .object([
-                        "handle": .string(dismissEntry.handle),
-                        "label": dismissEntry.label.map {
-                            MacScreenViewTextRedaction.redactedLegendString(
-                                $0,
-                                valueChars: MacAXLimits.hardValueChars
-                            )
-                        } ?? .null,
-                    ]),
-                ]
-            , ledger: ledger, turn: turn, context: context)
+    func performDismiss(_ ledger: NativeActLedger, turn: Turn, context: MacOperationContext) -> MacActPerformed {
+        if let button = accessibilityActSource(context: context).closingButton(for: ledger.target,
+            aimedAtSurface: ledger.body["closes_surface"] == .bool(true), context: context) {
+            return press(button.target, actedHandle: ledger.handle, extra: [
+                "dismiss_target": .object([
+                    "marked": .bool(button.isMarked),
+                    "label": button.target.title.map {
+                        MacScreenViewTextRedaction.redactedLegendString($0, valueChars: MacAXLimits.hardValueChars)
+                    } ?? .null,
+                ]),
+            ], ledger: ledger, turn: turn, context: context)
         }
         return MacActPerformed(ok: false, method: "none", requestedAction: "dismiss",
             error: "dismiss_target_unavailable", target: ledger.target,
-            postState: accessibilityActSource(context: context).reread(ledger.target, context: context), actedHandle: ledger.handle,
-            extra: ["posted_events": .int(0), "guidance": .string(
-                "The observed dismiss button is missing, unreadable or changed. Read this modal again before dismissing it.")])
+            actedHandle: ledger.handle,
+            extra: ["posted_events": .int(0), "effects": .string("none"), "guidance": .string(
+                "No button here is marked as the one that closes it, so none was pressed. Name the button that does.")])
     }
 
     func performScroll(_ ledger: NativeActLedger, turn: Turn, context: MacOperationContext) async -> MacActPerformed {
@@ -358,14 +310,13 @@ extension MacControl {
                 requestedAction: "scroll",
                 error: "event_injection_unavailable",
                 target: ledger.target,
-                postState: accessibilityActSource(context: context).reread(ledger.target, context: context),
                 actedHandle: ledger.handle
             )
         }
         guard let centre = ledger.target.centre, centre.x.isFinite, centre.y.isFinite else {
             return MacActPerformed(ok: false, method: "none", requestedAction: "scroll",
                 error: "target_geometry_unavailable", target: ledger.target,
-                postState: accessibilityActSource(context: context).reread(ledger.target, context: context), actedHandle: ledger.handle,
+                actedHandle: ledger.handle,
                 extra: ["posted_events": .int(0), "guidance": .string(
                     "This scroll target has no readable frame. Read its window again before scrolling it.")])
         }
@@ -378,7 +329,7 @@ extension MacControl {
         case .right: (-lines, 0)
         }
         let plan = MacHandRepertoire.move(to: centre)
-            + MacHandRepertoire.scroll(dx: deltaX, dy: deltaY, unit: .line)
+            + MacHandRepertoire.scroll(at: centre, dx: deltaX, dy: deltaY, unit: .line)
         let emission = await executeHand(plan, action: "act", body: ledger.body, turn: turn, context: context, target: ledger.target) { _ in
             if let refusal = self.refuseInput("scroll", ledger: ledger, turn: turn, context: context) {
                 return self.injectionRefusal(action: "act", error: refusal.error ?? "focus_moved")
@@ -391,7 +342,6 @@ extension MacControl {
             requestedAction: "scroll",
             error: emission.refusal?.error,
             target: ledger.target,
-            postState: accessibilityActSource(context: context).reread(ledger.target, context: context),
             actedHandle: ledger.handle,
             extra: [
                 "direction": .string(ledger.direction.rawValue),

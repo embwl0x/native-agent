@@ -6,53 +6,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `APNSSender+Delivery.swift` | Transport-owned APNs fan-out, per-target receipts and confirmed token retirement. |
 extension APNSSender {
-    func sendWorkActivity(
-        _ row: MobileWorkActivity, event: String, token: String,
-        registration: WorkActivityPushRegistration, jwt: String
-    ) async throws -> MacSyncMobileNotificationRelay.WorkActivityRejection? {
-        let content = try JSONValue.parse(JSONEncoder().encode(row.content))
-        var aps: [String: JSONValue] = [
-            "timestamp": .int(Int64(Date().timeIntervalSince1970)), "event": .string(event),
-            "content-state": content, "stale-date": .int(Int64(row.staleDate.timeIntervalSince1970)),
-        ]
-        if event == "start" {
-            aps["attributes-type"] = .string("PhoneTurnAttributes")
-            aps["attributes"] = .object([
-                "workID": .string(row.id), "sessionID": row.sessionID.map(JSONValue.string) ?? .null,
-                "pairingFingerprint": .string(registration.pairing),
-                "agentName": .string(NotificationDefaults.agentDisplayName()),
-                "startedAt": .double(row.startedAt.timeIntervalSinceReferenceDate),
-            ])
-            aps["input-push-token"] = .int(1)
-            aps["alert"] = .object(["title": .string(row.content.title), "body": .string(row.content.status)])
-        } else if event == "end" {
-            aps["dismissal-date"] = .int(Int64(Date().addingTimeInterval(30).timeIntervalSince1970))
-        }
-        let host = try Environment.checked(registration.environment).host
-        guard let url = URL(string: "https://\(host)/3/device/\(token)") else { throw URLError(.badURL) }
-        var request = URLRequest(url: url, timeoutInterval: 5)
-        request.httpMethod = "POST"
-        request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
-        request.setValue(registration.bundleID + ".push-type.liveactivity", forHTTPHeaderField: "apns-topic")
-        request.setValue("liveactivity", forHTTPHeaderField: "apns-push-type")
-        request.setValue(event == "start" ? "10" : "5", forHTTPHeaderField: "apns-priority")
-        request.setValue(String(Int(row.staleDate.timeIntervalSince1970)), forHTTPHeaderField: "apns-expiration")
-        request.httpBody = try JSONValue.object(["aps": .object(aps)]).serializedData(pretty: false)
-        let (data, response) = try await deliverySession.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        let status = response.statusCode
-        guard status == 200 else {
-            let reason = Self.rejectionReason(fromResponseBody: data)
-            var message = "\(event): \(reason ?? "HTTP \(status)")"
-            do { try noteRejection(reason: reason, jwt: jwt) }
-            catch { message += ". Could not retain APNs credential rejection: \(error.localizedDescription)" }
-            return MacSyncMobileNotificationRelay.WorkActivityRejection(
-                message: message,
-                tokenIsInvalid: status == 410 || ["BadDeviceToken", "DeviceTokenNotForTopic", "Unregistered"].contains(reason ?? "")
-            )
-        }
-        return nil
-    }
     public func sendNotificationWake(
         userInfo: [String: String],
         dataRoot: URL = PersistenceCore.defaultDataRoot()
@@ -60,49 +13,46 @@ extension APNSSender {
         let eventID = NativeAgentDeviceEventIdentity.notification(userInfo: userInfo)
         do {
             guard let config = try APNSConfig.loadIfPresent(from: dataRoot) else { return ([], []) }
-            let registrations = try await loadTokens(dataRoot: dataRoot, config: config)
-            let targets = registrations.tokens.map { config.target(for: $0) }
-            guard !targets.isEmpty else {
+            let registrations = try loadTokens(dataRoot: dataRoot, config: config)
+            guard !registrations.tokens.isEmpty else {
                 let errors = registrations.errors + ["No APNS device tokens are registered with enough topic/environment metadata."]
                 return ([], errors)
             }
-            let jwt = try providerToken(keyId: config.keyId, teamId: config.teamId, keyPath: config.keyPath)
+            let jwt = try providerToken(config)
             var eventUserInfo = userInfo
             eventUserInfo["eventId"] = eventID
-            let pushUserInfo = eventUserInfo
-            let admittedTargets = targets
+            let payload = try Self.payload(userInfo: eventUserInfo)
             try Task.checkCancellation()
             return await Task.detached {
-                await self.deliverWake(targets: admittedTargets, jwt: jwt,
-                    userInfo: pushUserInfo, eventID: eventID, registrationErrors: registrations.errors, dataRoot: dataRoot)
+                await self.deliverWake(targets: registrations.tokens, jwt: jwt,
+                    payload: payload, eventID: eventID, registrationErrors: registrations.errors, dataRoot: dataRoot)
             }.value
         } catch { return ([], [error.localizedDescription]) }
     }
 
     private struct WakeAttempt: Sendable {
-        let target: APNSTarget
+        let target: APNSToken
         let apnsID = UUID().uuidString
         let startedAt = Date()
 
         func receipt(status: String, httpStatus: Int? = nil, response: String = "", error: String? = nil) -> APNSReceipt {
-            let token = target.token
-            return APNSReceipt(
-                apnsId: apnsID, createdAt: ISO8601DateFormatter().string(from: startedAt),
+            APNSReceipt(
+                apnsId: apnsID, createdAt: NativeTimestampFormat.plainZulu(startedAt),
                 status: status, httpStatus: httpStatus, response: response,
-                tokenSuffix: String(token.token.suffix(8)), deviceId: token.deviceId,
-                pairedDeviceID: token.pairedDeviceID, tokenSource: token.source,
-                tokenUpdatedAt: token.updatedAt, tokenAgeSeconds: APNSSender.tokenAgeSeconds(token.updatedAt, now: startedAt),
-                environment: target.environment.rawValue, topic: target.topic, error: error)
+                tokenSuffix: String(target.token.suffix(8)), deviceId: target.deviceId,
+                pairedDeviceID: target.pairedDeviceID, tokenSource: "swift_push_tokens",
+                tokenUpdatedAt: target.updatedAt, tokenAgeSeconds: APNSSender.tokenAgeSeconds(target.updatedAt, now: startedAt),
+                environment: target.environment.rawValue, topic: target.bundleId, error: error)
         }
     }
 
-    private func deliverWake(targets: [APNSTarget], jwt: String, userInfo: [String: String],
+    private func deliverWake(targets: [APNSToken], jwt: String, payload: Data,
                              eventID: String, registrationErrors: [String], dataRoot: URL) async -> (receipts: [APNSReceipt], errors: [String]) {
         let attempts = targets.map { WakeAttempt(target: $0) }
         let receipts = await withTaskGroup(of: APNSReceipt.self) { group in
             for attempt in attempts {
                 group.addTask {
-                    await self.sendOne(attempt: attempt, jwt: jwt, userInfo: userInfo, eventID: eventID)
+                    await self.sendOne(attempt: attempt, jwt: jwt, payload: payload, eventID: eventID)
                 }
             }
             var receipts: [APNSReceipt] = []
@@ -110,12 +60,12 @@ extension APNSSender {
             return receipts
         }
         let errors = await pruneUnregisteredTokens(
-            targets: targets, receipts: receipts, errors: registrationErrors + receipts.compactMap(\.error), dataRoot: dataRoot
+            attempts: attempts, receipts: receipts, errors: registrationErrors + receipts.compactMap(\.error), dataRoot: dataRoot
         )
         return (receipts, errors)
     }
     private func pruneUnregisteredTokens(
-        targets: [APNSTarget],
+        attempts: [WakeAttempt],
         receipts: [APNSReceipt],
         errors: [String],
         dataRoot: URL
@@ -124,12 +74,10 @@ extension APNSSender {
         for receipt in receipts where receipt.httpStatus == 410 {
             guard let body = try? JSONSerialization.jsonObject(with: Data(receipt.response.utf8)) as? [String: Any],
                   let millis = (body["timestamp"] as? NSNumber)?.doubleValue,
-                  let target = targets.first(where: {
-                      $0.token.deviceId == receipt.deviceId && $0.token.token.hasSuffix(receipt.tokenSuffix)
-                  }) else { continue }
+                  let attempt = attempts.first(where: { $0.apnsID == receipt.apnsId }) else { continue }
             do {
                 try await MacSyncMobileNotificationRelay.prunePushToken(
-                    target.token.token,
+                    attempt.target.token,
                     unregisteredAt: Date(timeIntervalSince1970: millis / 1000),
                     dataRoot: dataRoot
                 )
@@ -142,13 +90,13 @@ extension APNSSender {
     private func sendOne(
         attempt: WakeAttempt,
         jwt: String,
-        userInfo: [String: String],
+        payload: Data,
         eventID: String
     ) async -> APNSReceipt {
         let target = attempt.target
 
         do {
-            let endpoint = "https://\(target.host)/3/device/\(target.token.token)"
+            let endpoint = "https://\(target.environment.host)/3/device/\(target.token)"
             guard let url = URL(string: endpoint) else {
                 throw NSError(domain: "NativeAgentAPNS", code: -1, userInfo: [
                     NSLocalizedDescriptionKey: "Invalid APNS endpoint."
@@ -157,12 +105,12 @@ extension APNSSender {
             var request = URLRequest(url: url, timeoutInterval: 5)
             request.httpMethod = "POST"
             request.setValue("bearer \(jwt)", forHTTPHeaderField: "authorization")
-            request.setValue(target.topic, forHTTPHeaderField: "apns-topic")
+            request.setValue(target.bundleId, forHTTPHeaderField: "apns-topic")
             request.setValue("background", forHTTPHeaderField: "apns-push-type")
             request.setValue("5", forHTTPHeaderField: "apns-priority")
             request.setValue(attempt.apnsID, forHTTPHeaderField: "apns-id")
             request.setValue(eventID, forHTTPHeaderField: "apns-collapse-id")
-            request.httpBody = try Self.payload(userInfo: userInfo)
+            request.httpBody = payload
 
             let (data, response) = try await deliverySession.data(for: request)
             guard let response = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
@@ -196,7 +144,7 @@ extension APNSSender {
     }
     private static func tokenAgeSeconds(_ updatedAt: String?, now: Date) -> Int? {
         guard let updatedAt,
-              let date = ISO8601DateFormatter().date(from: updatedAt) else {
+              let date = NativeTimestampFormat.parsePlainISO8601(updatedAt) else {
             return nil
         }
         return max(0, Int(now.timeIntervalSince(date)))

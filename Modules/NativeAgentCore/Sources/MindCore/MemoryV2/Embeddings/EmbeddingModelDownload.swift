@@ -208,7 +208,7 @@ public actor EmbeddingModelDownload {
             }
             offset = range.end + 1
         }
-        let actual = hash.finalize().map { String(format: "%02x", $0) }.joined()
+        let actual = SHA256Hex.encode(hash.finalize())
         guard actual == sha256.lowercased() else { throw Failure.digestMismatch }
     }
 

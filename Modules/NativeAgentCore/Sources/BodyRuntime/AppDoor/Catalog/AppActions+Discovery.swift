@@ -13,11 +13,12 @@ extension AppActions {
     public static let guided: Set<String> = ["mac.act", "files.read", "memory.commit", "chat.new", "chat.list"]
 
     private static let guideArgs: [String: Set<String>] = ["files.read": ["offset", "version"],
-        "memory.commit": ["provenance", "provenance_by", "since"]]
+        "memory.commit": ["provenance", "provenance_by", "since", "person"]]
 
     private static func argumentGuide(_ action: AppAction, schema: LLMToolSchema) throws -> [String] {
+        guard guided.contains(action.id) else { return [] }
         let lines = try ToolSignature.params(schema.parametersJSON, limit: .max)
-        guard let names = guideArgs[action.id] else { return guided.contains(action.id) ? lines : [] }
+        guard let names = guideArgs[action.id] else { return lines }
         return lines.filter { names.contains(String($0.prefix { $0 != ":" })) }
     }
 
@@ -40,12 +41,13 @@ extension AppActions {
         ToolDispatcher.nativeToolDescriptors.values.filter { ToolNameAliases.foldedTools[$0.name] != nil }
             .map { ($0.name, $0.schema) } + AppToolExecutor.appToolSchemas(includeDoor: false).map { ($0.name, $0) })
 
+    private static let argumentWords = try! NSRegularExpression(pattern: #"\b[a-z][a-z0-9_]*\b"#)
+
     static func argumentProse(_ text: String, tool: String) -> String {
         if let names = ToolNameAliases.doorArgNames[tool] {
-            let words = try! NSRegularExpression(pattern: #"\b[a-z][a-z0-9_]*\b"#)
             let result = NSMutableString(string: text)
-            for match in words.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
-                let range = Range(match.range, in: text)!
+            for match in argumentWords.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+                guard let range = Range(match.range, in: text) else { continue }
                 let key = String(text[range])
                 if let name = names[key] {
                     let before = text[..<range.lowerBound], after = text[range.upperBound...]
@@ -63,32 +65,66 @@ extension AppActions {
         return text
     }
 
-    public static func about(_ action: AppAction) throws -> String {
-        let warn = action.warn.isEmpty ? "" : "\nBefore running: " + action.warn
-        let answers = action.answers.map { "\nAnswers: " + $0 } ?? ""
-        let declared = action.args.isEmpty ? "" : "\nArgs: " + action.args.joined(separator: ", ")
-        guard let schema = schema(action) else { return action.label + declared + warn + answers }
-        guard action.isFold, action.input.isEmpty || action.args.isEmpty else {
-            let doorNames = Set(action.args.flatMap { arg in
-                String(arg.prefix { $0 != ":" && $0 != "?" }).split(separator: "|").map(String.init)
-            })
-            let doorName = Dictionary(action.rename.map { ($0.value, $0.key) }, uniquingKeysWith: { first, _ in first })
-            let lines = try ToolSignature.params(schema.parametersJSON, limit: .max).compactMap { line -> String? in
-                let host = String(line.prefix { $0 != ":" && $0 != " " })
-                let name = doorName[host] ?? host
-                guard doorNames.isEmpty || doorNames.contains(name) else { return nil }
-                return name + line.dropFirst(host.count)
-            }
-            let args = lines.isEmpty ? declared : "\nArgs:\n" + lines.joined(separator: "\n")
-            return ToolNameAliases.foldedProse(argumentProse(action.label + args, tool: action.tool)) + warn + answers
-        }
-        let lines = try argumentGuide(action, schema: schema)
-        let args = lines.isEmpty ? "" : "\nArgs:\n" + lines.joined(separator: "\n")
-        return ToolNameAliases.foldedProse(argumentProse(schema.description + args, tool: action.tool)) + answers
+    static func guideItem(_ item: String) -> (id: String, topic: String)? {
+        guard item.hasPrefix("guide:") else { return nil }
+        let parts = item.dropFirst(6).split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let id = parts.first, !id.isEmpty else { return nil }
+        return (String(id), parts.count == 2 ? String(parts[1]) : "")
     }
 
-    static func schema(_ action: AppAction) -> LLMToolSchema? {
-        action.schema
+    public static func about(_ action: AppAction, topic: String = "") throws -> String {
+        let answer = action.answerForm.spelled()
+        if topic == "returns" { return answer }
+        var parts = action.topics
+        let label: String
+        var lines: [String] = []
+        func wording(_ text: String) -> String {
+            ToolNameAliases.foldedProse(argumentProse(text, tool: action.tool))
+        }
+        if action.id == "record.read" {
+            label = action.line
+        } else if let schema = action.schema {
+            if action.isFold && (action.input.isEmpty || action.args.isEmpty) {
+                label = wording(schema.description)
+                lines = try argumentGuide(action, schema: schema).map(wording)
+            } else {
+                label = wording(action.label)
+                let names = Set(action.args.flatMap { arg in
+                    String(arg.prefix { $0 != ":" && $0 != "?" }).split(separator: "|").map(String.init)
+                })
+                let renamed = Dictionary(action.rename.map { ($0.value, $0.key) }, uniquingKeysWith: { first, _ in first })
+                lines = try ToolSignature.params(schema.parametersJSON, limit: .max).compactMap { line -> String? in
+                    let host = String(line.prefix { $0 != ":" && $0 != " " })
+                    let name = renamed[host] ?? host
+                    guard names.isEmpty || names.contains(name) else { return nil }
+                    return wording(name + line.dropFirst(host.count))
+                }
+                if lines.isEmpty { lines = action.args }
+            }
+        } else {
+            label = action.label
+            lines = action.args
+        }
+        let args = lines.joined(separator: lines == action.args ? ", " : "\n")
+        let warning = action.warn.isEmpty ? "" : "\nBefore running: " + action.warn
+        let usage = label + warning
+        let whole = ([usage, args.isEmpty ? "" : "Args: " + args] + parts.map(\.words) + ["Returns: " + answer])
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+        if topic == "all" || topic.isEmpty && parts.isEmpty && whole.count <= 3_200 { return whole }
+        parts.append(("usage", usage))
+        if !args.isEmpty { parts.append(("args", args)) }
+        if let part = parts.first(where: { $0.name == topic }) { return part.words }
+        let arguments: [String] = lines == action.args ? [] : lines.compactMap { line -> String? in
+            guard let end = line.firstIndex(of: ":") else { return nil }
+            return String(line[..<end])
+        }
+        if !topic.isEmpty, let line = lines.first(where: { $0 == topic || $0.hasPrefix(topic + ":") || $0.hasPrefix(topic + "?") }) { return line }
+        let lead = action.opening.isEmpty ? (action.reaches == .send ? usage : firstSentence(label) + warning) : action.opening
+        let names = (parts.map(\.name) + ["returns", "all"]).joined(separator: ", ")
+        let keys = arguments.isEmpty ? "" : " Or an argument (" + arguments.joined(separator: ", ") + ")."
+        let missing = topic.isEmpty ? "" : "No such topic. "
+        let menu = "Open item guide:\(action.id):<topic> for " + names + "."
+        return lead + "\n" + missing + menu + keys + action.answering
     }
 
     static func pluralKeys(_ action: AppAction, properties: [String: JSONValue]) -> [String] {
@@ -119,7 +155,7 @@ extension AppActions {
     }
 
     static func project(_ action: AppAction) throws -> DoorActionArguments.Projection {
-        let native = try schema(action).map { try JSONValue.parse($0.parametersJSON) }
+        let native = try action.schema.map { try JSONValue.parse($0.parametersJSON) }
         let properties: [String: JSONValue]
         if let native {
             guard case .object(let root) = native else {
@@ -138,7 +174,6 @@ extension AppActions {
         } else { properties = [:] }
         var props: [String: JSONValue] = [:]
         var required: [JSONValue] = []
-        var alternatives: [JSONValue] = []
         var example: [String: JSONValue] = [:]
         for spec in action.argSpecs {
             for name in spec.names {
@@ -165,37 +200,15 @@ extension AppActions {
                     props[name] = .object(property)
                 }
                 if spec.names.count > 1, name == "ids" {
-                    props[name] = .object(["type": .string("array"), "items": .object(["type": .string("string")])])
+                    let one = action.rename["id"] ?? "id"
+                    props[name] = .object(["type": .string("array"),
+                        "items": (properties[one] ?? spec.shape.schema).flatMap { ThingArgument.kind($0) == nil ? nil : $0 } ?? .object(["type": .string("string")])])
                 }
             }
-            if !spec.optional, let name = spec.names.first {
-                if spec.names.count == 1 { required.append(.string(name)) }
-                else {
-                    alternatives.append(.object(["anyOf": .array(spec.names.map {
-                        .object(["required": .array([.string($0)])])
-                    })]))
-                }
+            if !spec.optional, spec.names.count == 1, let name = spec.names.first {
+                required.append(.string(name))
                 example[name] = ToolSignature.example(props[name] ?? .object([:]), name: name)
             }
-        }
-        if ["mail.read", "mail.triage"].contains(action.id) {
-            var item: [String: JSONValue] = ["name": .string("<observed mail name>")]
-            if action.id == "mail.triage" { item["mark_read"] = .bool(true) }
-            example["items"] = .array([.object(item)])
-        }
-        if ["mail.mark_read", "mail.archive", "mail.delete", "mail.reply", "mail.draft"].contains(action.id) {
-            example["subject"] = .string("<observed subject>")
-        }
-        if action.id == "mac.act", example.isEmpty {
-            example = ["app": .string("<app>"), "steps": .array([.string("<button>"), .object(["verb": .string("type"), "target": .string("<field>"),
-                "text": .string("<text>")]), .string("return")])]
-        }
-        if action.id == "mac.look" { example["app"] = .string("<app name or bundle ID>") }
-        if action.id == "ability.validate", example["input"] == nil { example["input"] = .object([:]) }
-        if action.id == "bot.list" { example["details"] = .bool(true) }
-        if action.id == "schedule.create" {
-            example = ["kind": .string("connector_action"), "payload": .object(["actionId": .string("<a read>"), "input": .object([:])]),
-                "schedule": .object(["type": .string("every"), "minutes": .int(30)])]
         }
         var args: [String: JSONValue] = if action.folded, action.input.isEmpty, let native,
             case .object(let fields) = ToolNameAliases.doorSchema(action.tool, native) { fields }
@@ -205,114 +218,64 @@ extension AppActions {
             "additionalProperties": .bool(action.argSpecs.isEmpty &&
                 (action.partAction || ToolNameAliases.authoredTool(action.id) != nil))] }
         if action.folded, args["additionalProperties"] == nil { args["additionalProperties"] = .bool(false) }
-        if !alternatives.isEmpty {
-            let declared = if case .array(let forms)? = args["allOf"] { forms } else { [JSONValue]() }
-            args["allOf"] = .array(declared + alternatives)
+        let ways = action.arguments.ways
+        if !ways.isEmpty, args["anyOf"] == nil, args["oneOf"] == nil {
+            args["anyOf"] = .array(ways.map(\.rule))
         }
-        if case .array(let variants)? = args["anyOf"],
-           case .object(let first)? = variants.first,
-           case .array(let required)? = first["required"],
-           case .object(let properties)? = args["properties"] {
-            for case .string(let name) in required where example[name] == nil {
-                example[name] = ToolSignature.example(properties[name] ?? .object([:]), name: name)
-            }
-        }
-        let bound = action.input.filter { action.argSpecs.flatMap(\.names).contains($0.key) }
+        let bound = action.input.filter { props[$0.key] != nil }
         func call(_ given: [String: JSONValue]) -> JSONValue {
             var made: [String: JSONValue] = ["action": .string(action.id), "args": .object(given.merging(bound) { _, bound in bound })]
             if action.irreversible { made["preview"] = .bool(true) }
             return .object(made)
         }
-        let forms = action.arguments.examples.isEmpty ? [example] : action.arguments.examples
+        let declared = action.arguments.examples
+        let forms = ways.isEmpty ? (declared.isEmpty ? [example] : declared) : ways.map { $0.example(example, properties: props) }
         let schema = JSONValue.object(args)
-        return .init(schema: schema, form: Result { try ToolSignature.call(action.id, schema.serializedData(pretty: false)) },
+        return .init(schema: schema, form: Result {
+            if action.id == "record.read" { return action.signature }
+            if !ways.isEmpty { return action.id + "(" + action.arguments.parameters(compact: true) + ")" }
+            return try ToolSignature.call(action.id, schema.serializedData(pretty: false))
+        },
                      example: call(forms[0]), examples: forms.count > 1 ? forms.map(call) : [], plural: pluralKeys(action, properties: props))
     }
 
     static let cognitionCapsuleRead: AppAction? = {
         guard let title = AppDoorNames.items["cognition"]?["capsule"] else { return nil }
-        let page = JSONValue.string("cognition"), item = JSONValue.string("capsule")
-        let string = ToolSchema.strSchema(), flag = ToolSchema.boolSchema()
-        let read = resultObject([
-            "status": .object(["const": .string("ok")]), "page": .object(["const": page]), "item": .object(["const": item]),
-            "content": ToolSchema.strSchema("Rendered Thought summary text. It may contain only the heading when there are no rows."),
-            "version": string, "page_read": flag, "page_shown_by_this_call": flag,
-            "page_actions": resultObject(["ids": resultArray(string), "read": resultObject(["page": string, "item": string])]),
-        ])
-        let missing = resultObject([
-            "status": .object(["const": .string("failed")]), "reason": .object(["const": .string("unknown_item")]),
-            "detail": string, "effects": .object(["const": .string("none")]),
-            "remedy": resultObject(["kind": .object(["const": .string("read_page")]), "instruction": string,
-                "next_call": resultObject(["tool": .object(["const": .string("app")]),
-                    "input": resultObject(["page": .object(["const": page])])])]),
-        ])
-        let schema = JSONValue.object([
-            "type": .string("object"), "anyOf": .array([read, missing]), "required": .array([.string("status")]),
-            "description": .string("app.read returns the successful page read. If the section is absent it throws AppError with the unknown_item receipt."),
-        ])
-        return AppAction("cognition/capsule", "cognition", title, tool: "app_page_read", input: ["page": page, "item": item],
-            read: true, resultSchema: schema)
+        return AppAction("cognition/capsule", "cognition", title, answers: OpenAnswer.self, tool: "app_page_read",
+            input: ["page": .string("cognition"), "item": .string("capsule")], read: true)
     }()
 
-    static func resultShapes(_ action: AppAction) -> [String: JSONValue] {
-        var shapes = ["result_schema": action.resultSchema]
-        guard var scriptSchema = action.resultSchema.objectValue,
-              var receiptFields = scriptSchema["properties"]?.objectValue else { return shapes }
-        if var resultFields = receiptFields["result"]?.objectValue?["properties"]?.objectValue {
-            if action.id == "ability.read" {
-                resultFields["status"] = .object(["const": .string("ok")])
-                for key in ["reason", "nearest_ids", "unavailableReason"] { resultFields.removeValue(forKey: key) }
-            }
-            receiptFields["result"] = .object(resultFields)
-        } else if action.id != "memory.commit" { return shapes }
-        guard case .object(var answer) = ToolResult.stepAnswer(.object(receiptFields)) else { return shapes }
-        answer["call"] = ToolSchema.strSchema()
-        answer["effects"] = ToolSchema.strSchema()
-        scriptSchema["properties"] = .object(answer)
-        if let required = scriptSchema["required"]?.arrayValue {
-            scriptSchema["required"] = .array(required.filter { $0.stringValue.flatMap { answer[$0] } != nil }
-                + [.string("call"), .string("effects")])
-        }
-        shapes["script_result_schema"] = .object(scriptSchema)
-        return shapes
-    }
-
-    static func discovery(_ action: AppAction, blocker: String? = nil) throws -> JSONValue {
-        let projection = try action.arguments.projection(action)
-        var result = resultShapes(action).merging(action.effectFields()) { _, value in value }
-        result.merge(["page": .string(action.page), "action": .string(action.line),
-            "args_schema": projection.schema,
-            "read_when": .object(action.readWhen),
-            "example": projection.example]) { _, value in value }
+    static func discovery(_ action: AppAction, projection: DoorActionArguments.Projection, full: Bool) -> [String: JSONValue] {
+        var result = action.effectFields()
+        result["page"] = .string(action.page)
+        result["action"] = .string(full ? action.discoveryLine : action.line)
+        result["example"] = projection.example
+        if !action.readWhen.isEmpty { result["read_when"] = .object(action.readWhen) }
+        guard full else { return result }
+        result["args_schema"] = projection.schema
+        result["returns"] = .string(ActionAnswers.whole(action))
         if !projection.examples.isEmpty { result["examples"] = .array(projection.examples) }
         let plural = projection.plural
         if !plural.isEmpty, action.isFold || action.read || !action.readWhen.isEmpty {
             result["door_expansion"] = .object(["scalar_arguments": .array(plural.map(JSONValue.string)),
                 "max_list_arguments": .int(1),
                 "note": .string("""
-                    For a folded action or read call, one eligible scalar may be a nonempty list: runs once per value with each child's validation and gates. \
-                    After a failure or user wait, only later read values run. Native array arguments stay arrays.
+                    One nonempty list runs once per value. Only reads continue after failure or a user wait.
                     """)])
         }
         if !action.returnedScope.isEmpty { result["scope"] = .string(action.returnedScope) }
-        if !action.read { result["version_note"] = .string("""
-            expected_version is optional. Chain versioned calls with the latest receipt's page_version; a change can replace the prior version.
-            """) }
-        if let blocker {
-            result["availability"] = .string("unavailable")
-            result["blocker"] = .string(blocker)
-        }
-        return .object(result)
+        if !action.read { result["version_note"] = .string("Optional expected_version takes page version.") }
+        return result
     }
 
-    static func boundArguments(_ action: AppAction, _ given: [String: JSONValue], schema: JSONValue?)
+    static func boundArguments(_ action: AppAction, _ given: [String: JSONValue], schema: JSONValue?) throws
         -> (args: [String: JSONValue], understood: [String]) {
-        boundArguments(action, given, schema: schema, known: { $0 }, make: { $0 },
+        try boundArguments(action, given, schema: schema, known: { $0 }, make: { $0 },
             accepts: { $0.schemaProblem(schema: $1) == nil })
     }
 
     static func boundArguments<Value>(_ action: AppAction, _ given: [String: Value], schema: JSONValue?,
-        known: (Value) -> JSONValue?, make: (JSONValue) -> Value, accepts: (Value, JSONValue) -> Bool)
+        known: (Value) -> JSONValue?, make: (JSONValue) -> Value, accepts: (Value, JSONValue) -> Bool) throws
         -> (args: [String: Value], understood: [String]) {
         func named(_ key: String) -> Bool {
             action.argumentReferences[key] != nil || action.argumentNames.values.contains { $0.contains(key) }
@@ -321,15 +284,34 @@ extension AppActions {
             properties["why"] == nil && !named("why") ? args.filter { $0.key != "why" } : args
         }
         guard let schema, case .object(let properties)? = schema.objectValue?["properties"] else { return (reasonFree(given, [:]), []) }
-        let address = ToolArguments.itemAddress(reasonFree(given, properties), schema: schema)
-        let given = address.args
+        let input = reasonFree(given, properties)
+        var address = action.stopRead == nil ? ToolArguments.itemAddress(input, schema: schema) : (args: input, understood: [String]())
+        let said = address.args.compactMapValues(known)
+        if said.count == address.args.count, let whole = ThingArgument.whole(said, in: properties) { address.args = [whole.name: make(whole.thing)] }
+        var given = address.args
+        for (key, value) in address.args {
+            guard let property = properties[key], let word = known(value) else { continue }
+            let handed = try ThingArgument.versioned(word, schema: property, in: properties, arguments: said, read: action.id == "make.read")
+            let reduced = ThingArgument.reduced(handed, schema: property)
+            if reduced != word { given[key] = make(reduced) }
+            for (name, word) in ThingArgument.beside(handed, schema: property, in: properties) where given[name].flatMap(known) ?? .null == .null {
+                given[name] = make(word)
+            }
+        }
+        for (key, value) in given {
+            guard let property = properties[key], let id = known(value), id.scalarText != nil else { continue }
+            let beside = given.filter { properties[$0.key] == nil }.compactMapValues(known)
+            guard let thing = ThingArgument.joined(id, beside, schema: property) else { continue }
+            given[key] = make(.object(thing))
+            for name in thing.keys where name != key { given.removeValue(forKey: name) }
+        }
         if action.id == "ability.save", given.keys.contains(where: Parts.saveAliases.contains) {
             return (given, address.understood)
         }
         let unknown = given.keys.filter { properties[$0] == nil }.sorted { left, right in
             named(left) == named(right) ? left < right : named(left)
         }
-        guard !unknown.isEmpty, schema.objectValue?["additionalProperties"] == .bool(false) else { return (given, address.understood) }
+        guard action.stopRead == nil, !unknown.isEmpty, schema.objectValue?["additionalProperties"] == .bool(false) else { return (given, address.understood) }
         func requiredNames(_ schema: JSONValue, in args: [String: Value]) -> Set<String> {
             let fields = schema.objectValue ?? [:]
             var names = Set((fields["required"]?.arrayValue ?? []).compactMap(\.stringValue))
@@ -397,45 +379,51 @@ extension AppActions {
         return fields
     }
 
-    static func callAdvice(_ action: AppAction, input: [String: JSONValue], discovery: [String: JSONValue],
-                           requiresChange: Bool = false) -> JSONValue {
-        let schema = discovery["args_schema"]
-        let properties = schema?.objectValue?["properties"]?.objectValue ?? [:]
+    static func callAdvice(_ action: AppAction, input: [String: JSONValue]) throws -> JSONValue {
+        let projection = try action.arguments.projection(action)
+        if let read = action.stopRead?(input["args"]?.objectValue ?? [:]) {
+            return .array([.object(["read_with": read, "choices": .string(action.arguments.choices)])])
+        }
+        let schema = projection.schema
+        let properties = schema.objectValue?["properties"]?.objectValue ?? [:]
         if case .object(let given) = input["args"] ?? .object([:]) {
-            var corrected = boundArguments(action, given, schema: schema).args
-            if let schema {
-                corrected = AppToolExecutor.normalizedCallArguments(action, corrected, schema: schema, recordShims: false)
-                if (!requiresChange || corrected != given),
-                   JSONValue.object(AppToolExecutor.doorValidationArgs(action, corrected)).schemaProblem(schema: schema) == nil {
-                    var call: [String: JSONValue] = ["action": .string(action.id), "args": .object(corrected)]
-                    for key in ["preview", "expected_version"] { call[key] = input[key] }
-                    return .object(call)
-                }
+            let bound = try boundArguments(action, given, schema: schema).args
+            let corrected = try AppToolExecutor.normalizedCallArguments(action, bound, schema: schema, recordShims: false)
+            if JSONValue.object(AppToolExecutor.doorValidationArgs(action, corrected)).schemaProblem(schema: schema) == nil {
+                var call: [String: JSONValue] = ["action": .string(action.id), "args": .object(corrected)]
+                for key in ["preview", "expected_version"] { call[key] = input[key] }
+                return .object(call)
             }
         }
-        let supplied = Set((input["args"]?.objectValue ?? [:]).keys)
+        let given = input["args"]?.objectValue ?? [:]
+        let supplied = Set(given.keys)
         func shared(_ form: JSONValue) -> Int { (form.objectValue?["args"]?.objectValue ?? [:]).keys.filter(supplied.contains).count }
-        let example = (discovery["examples"]?.arrayValue ?? []).max { shared($0) < shared($1) } ?? discovery["example"]
-        var shape: [String: JSONValue] = ["action": .string(action.id), "args_schema": schema ?? .null]
-        if !requiresChange { shape["example"] = example ?? .null }
+        let ways = action.arguments.ways
+        let forms = projection.examples
+        let example: JSONValue
+        if !ways.isEmpty, ways.count == forms.count {
+            func score(_ way: DoorActionArguments.Way) -> Int {
+                let matches = way.keys.filter(supplied.contains).count
+                let conflicts = way.without.filter(supplied.contains).count
+                return matches * 2 - conflicts * 3 + way.fixed.filter { given[$0.key] == $0.value }.count
+            }
+            example = ways.indices.max { score(ways[$0]) < score(ways[$1]) }.map { forms[$0] } ?? projection.example
+        } else { example = forms.max { shared($0) < shared($1) } ?? projection.example }
+        var shape: [String: JSONValue] = ["action": .string(action.id), "args_schema": schema, "example": example]
+        if !ways.isEmpty { shape["choices"] = .string(action.arguments.choices) }
         shape["supplied_args"] = input["args"]
-        if var call = example?.objectValue {
+        if var call = example.objectValue {
             var args = call["args"]?.objectValue ?? [:]
             for (key, value) in input["args"]?.objectValue ?? [:] {
-                if let property = properties[key], value.schemaProblem(schema: property) == nil { args[key] = value }
+                guard let property = properties[key], value.schemaProblem(schema: property) == nil else { continue }
+                var proposed = args
+                proposed[key] = value
+                if JSONValue.object(proposed).schemaProblem(schema: schema) == nil { args = proposed }
             }
-            if requiresChange, call["action"] == .string(action.id), args == input["args"]?.objectValue {
-                shape = ["action": .string(action.id), "next_call": .object(["find": .string(action.id)])]
-                shape["instruction"] = .string("""
-                    The schema check found nothing to correct in the supplied arguments: the refusal's own detail names the cause. \
-                    Correct that before calling again.
-                    """)
-            } else {
-                call["args"] = .object(args)
-                for key in ["preview", "expected_version"] { if let value = input[key] { call[key] = value } }
-                shape["proposed_call"] = .object(call)
-                shape["instruction"] = .string("Review this proposed form against supplied_args; fill missing values before sending it. Nothing ran.")
-            }
+            call["args"] = .object(args)
+            for key in ["preview", "expected_version"] { if let value = input[key] { call[key] = value } }
+            shape["proposed_call"] = .object(call)
+            shape["instruction"] = .string("Review this proposed form against supplied_args; fill missing values before sending it. Nothing ran.")
         }
         return .array([.object(shape)])
     }
@@ -443,7 +431,7 @@ extension AppActions {
     static func callAdvice(_ id: String, input: [String: JSONValue], pages: [String: QuietToolPage], dataRoot: URL,
                            memory: MemoryStore, turn: Turn?) async throws -> JSONValue {
         if let action = try action(id, dataRoot: dataRoot, turn: turn) {
-            return callAdvice(action, input: input, discovery: try discovery(action).objectValue ?? [:])
+            return try callAdvice(action, input: input)
         }
         let intent = words(id).joined(separator: " ")
         let ranking = try await ranked(intent, pages: pages, dataRoot: dataRoot, memory: memory, purpose: .advice, turn: turn)
@@ -454,14 +442,11 @@ extension AppActions {
             suggestions.append(.object(["page": .string(page.id), "effects": .string("read"), "summary": .string(page.summary),
                                         "example": .object(["page": .string(page.id)])]))
         }
-        for (id, reason) in ranking.gaps.sorted(by: { $0.key < $1.key }) {
-            gaps.append(.object(["action": .string(id), "ranking_gap": .string(reason)]))
-        }
         for action in nearest {
             do {
-                let contract = try discovery(action).objectValue ?? [:]
+                let projection = try action.arguments.projection(action)
                 suggestions.append(.object(["action": .string(action.id), "effects": .string(action.read ? "read" : "changes something"),
-                    "args_schema": contract["args_schema"] ?? .null, "example": contract["example"] ?? .null]))
+                    "args_schema": projection.schema, "example": projection.example]))
             } catch {
                 gaps.append(.object(["action": .string(action.id),
                     "schema_gap": ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none)]))

@@ -25,7 +25,7 @@ extension AgentScreen {
     static func webTarget(workspace: WorkspaceOperation, _ name: String, verb: String?, dataRoot: URL, scope: String) -> Target? {
         do {
             if name == "browser", verb == "go" {
-                return .action(.perform(tool: "browser.chrome_navigate", input: [:], title: "Open a website", textField: "url", isEffect: true))
+                return .action(AgentWorkspaceApps.website().action)
             }
             guard name.hasPrefix("tab."), let n = Int(name.dropFirst(4)),
                   let saved = try withNames(workspace: workspace, dataRoot, { $0.id("tab:" + scope, n) }),
@@ -54,13 +54,12 @@ extension AgentScreen {
                 verbs: [("browser.go", "open a website (text: its address)")], back: "Back: home · browser.")
         }
         let name = tabName(workspace: workspace, page.tab, dataRoot: dataRoot, scope: scope)
-        let rows = page.text.split(separator: "\n").map(String.init)
-            .filter { $0.range(of: #"^\s*\d+  "#, options: .regularExpression) != nil }
+        let lines = page.text.split(separator: "\n").map(String.init)
+        let rows = lines.filter { $0.range(of: #"^\s*\d+  "#, options: .regularExpression) != nil }
         let cap = 24
         var shown = rows.prefix(cap).map { clip($0, 110) }
         if rows.count > cap { shown.append("+\(rows.count - cap) rows in this snapshot · app {action:\"chrome.snapshot\"} reads a bounded snapshot") }
         if shown.isEmpty { shown = ["no numbered rows in this saved snapshot"] }
-        let lines = page.text.split(separator: "\n").map(String.init)
         let status = lines.dropFirst().first.map { $0.replacingOccurrences(of: #"^snapshot_id \S+ ?·? ?"#, with: "", options: .regularExpression) } ?? ""
         return screen([name, "Chrome", tabTitle(page), "read " + age(now.timeIntervalSince(page.at)) + " ago"],
             [section("AT", [clip(page.url, 100)] + (status.isEmpty ? [] : [clip(status, 100)])), section("PAGE", shown),
@@ -73,8 +72,15 @@ extension AgentScreen {
     }
 
     static func browserRoom(workspace: WorkspaceOperation, dataRoot: URL, scope: String, person: String, now: Date) -> String {
-        let link = BrowserConnectionMirror.connected.map { $0 ? person + "'s Chrome connected" : "Chrome not connected" }
-            ?? "Chrome connection unobserved"
+        guard BrowserConnectionMirror.usesChrome else {
+            return screen(["BROWSER", BrowserConnectionMirror.home ?? "No Chrome"], [
+                section("ON THE MAC", ["mac.look reads the browser actually in use. mac.act works its controls and forms.",
+                    "Search in a new tab. Check the page before typing. mac.go opens links in the default browser.",
+                    "Compare public pages with web.read. queue.add can watch fields of a read on a schedule."])
+            ], verbs: [("mac.look", "read an open window (text: app name)"), ("browser.go", "open in the default browser (text: URL)"),
+                       ("research", "look up a subject or read a link")])
+        }
+        let link = BrowserConnectionMirror.connected == true ? person + "'s Chrome connected" : BrowserConnectionMirror.home ?? "Chrome connection unobserved"
         var verbs: [(String, String)] = [("browser.go", "open a website in my own tab (text: its address)")]
         var tab = ["no page read in this chat · browser.go opens an address"]
         if let page = ChromePageMirror.page(tab: nil, dataRoot: dataRoot, session: scope) {
@@ -83,7 +89,7 @@ extension AgentScreen {
                    pad("", 8) + clip(page.url, 90)]
             verbs.insert((name, "open that page"), at: 0)
         }
-        verbs.append(("research", "search the web or read a page without a tab"))
+        verbs.append(("research", "search the web or read a page"))
         return screen(["BROWSER", link], [section("MY TAB", tab)], verbs: verbs)
     }
 }

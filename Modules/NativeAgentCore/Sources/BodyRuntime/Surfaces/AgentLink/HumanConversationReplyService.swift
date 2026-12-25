@@ -22,7 +22,7 @@ public actor HumanConversationReplies {
 
     public func reply(turn: Turn, input: [String: JSONValue]) async throws -> JSONValue {
         guard let id = input["conversation_session_id"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }),
-              let expected = input["last_message_id"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }),
+              let raw = input["last_message_id"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }),
               let text = input["text"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }),
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.count <= 16000 else {
             return failure("missing_reply", "Open the conversation, then supply the reply text.")
@@ -31,6 +31,16 @@ public actor HumanConversationReplies {
             return failure("current_turn", "This is the active conversation. Reply normally here; no separate send is needed.")
         }
         let snapshot = try await HumanConversationReader.read(sessionID: id, dataRoot: dataRoot)
+        guard let place = HistoryPlace(reference: raw, session: id) else {
+            return failure("conversation_changed", "Name the last message in the opened conversation.")
+        }
+        let expected: String
+        if snapshot.lastMessageID == place.message { expected = place.message }
+        else {
+            let link = try await ChatHistoryIndex.shared(dataRoot: dataRoot).messageTurn(place.reference, exact: true)
+            guard link.issue == nil else { return failure("conversation_changed", "Reopen the conversation for its last message.") }
+            expected = link.message
+        }
         guard snapshot.complete, snapshot.lastMessageID == expected,
               HumanConversationReader.routeAvailable(snapshot.route), let envelope = snapshot.route else {
             return failure("conversation_changed", "The conversation changed or its reply destination is unavailable. Reopen it before replying.")
@@ -89,14 +99,12 @@ public actor HumanConversationReplies {
             case "failed": "Reply saved in the conversation. The delivery route reported a failure."
             default: "Reply saved in the conversation. Recipient delivery is unconfirmed. Do not resend automatically."
             }
-            return .object(["status": .string(delivery.status), "conversation_session_id": .string(id), "delivery_id": .string(deliveryID),
-                "title": .string(snapshot.title), "delivery": .string(delivery.delivery),
-                "message_facts": facts(reached), "message": .string(message),
-                "detail": (delivery.reason ?? evidenceError).map(JSONValue.string) ?? .null])
+            return try ReplySent(sessionID: id, messageID: deliveryID, title: snapshot.title, delivery: delivery.delivery, message: message,
+                                 detail: delivery.reason ?? evidenceError, messageFacts: facts(reached)).answer(status: delivery.status)
         } catch {
             try? await lifecycle.markOutcomeUnknown(deliveryId: deliveryID, requestDigest: requestDigest,
                                                     detail: "explicit_reply_interrupted")
-            return .object(["status": .string("outcome_unknown"), "conversation_session_id": .string(id), "delivery_id": .string(deliveryID),
+            return .object(["status": .string("outcome_unknown"), "session_id": .string(id), "message_id": .string(deliveryID),
                 "message_facts": facts(), "detail": .string(error.localizedDescription), "ok": .bool(false),
                 "message": .string("Reply completion could not be confirmed. Read the conversation before taking further action. Do not resend automatically.")])
         }

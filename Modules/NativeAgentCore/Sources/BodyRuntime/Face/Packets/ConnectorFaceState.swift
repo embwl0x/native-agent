@@ -5,16 +5,14 @@ import NativeAgentShared
 struct ConnectorFaceState {
     private static let failureStatuses = ["failed", "error", "unavailable"]
 
-    enum Readiness: Int {
+    enum Readiness {
         case live, ready, unverified, planned, needsAuth, comingSoon, unknown
     }
 
     let readiness: Readiness
     let readFailed: Bool
-    var needsAttention: Bool { readFailed || readiness == .needsAuth }
     private let auth: String?
     private let health: String?
-    private let lastChecked: Date?
 
     init(_ connector: ConnectorRecord) {
         let auth = connector.authState?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -22,7 +20,6 @@ struct ConnectorFaceState {
         let failed = auth == "failed" || health == "failed"
         self.auth = auth
         self.health = health
-        lastChecked = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(connector.lastCheckedAt)
         readFailed = failed || health.map { Self.failureStatuses.contains($0) } == true
         readiness = Self.readiness(auth: auth, health: health, failed: failed)
     }
@@ -41,30 +38,10 @@ struct ConnectorFaceState {
         return .unknown
     }
 
-    private var checkDueSince: String? {
-        guard !readFailed, health == ConnectorHealthDecay.unverifiedHealth, let lastChecked else { return nil }
-        return lastChecked.formatted(date: .abbreviated, time: .shortened)
-    }
-
-    private var setUp: Bool {
-        !readFailed && readiness == .unverified
-            && auth.map({ [ConnectorHealthDecay.configuredAuth, "connected", "not_required"].contains($0) }) == true
-    }
-
-    var statusDetail: String? {
-        if let checkDueSince { return "Last checked " + checkDueSince + "." }
-        return setUp ? "It's set up." : nil
-    }
-
-    var statusSentence: String {
-        if let checkDueSince { return "Check due; last checked " + checkDueSince + "." }
-        return setUp ? "It's set up; I haven't checked it yet." : statusText + "."
-    }
-
-    var statusText: String {
+    var statusText: String? {
         if readFailed { return "Unavailable" }
         switch readiness {
-        case .unverified: return checkDueSince == nil ? "Not checked" : "Check due"
+        case .unverified: return nil
         case .planned: return "Not available yet"
         case .ready: return "Ready"
         case .comingSoon: return "Coming soon"
@@ -80,7 +57,7 @@ struct ConnectorFaceState {
         }
     }
 
-    static func plainStatus(_ value: String) -> String {
+    static func plainStatus(_ value: String) -> String? {
         let status = value.lowercased()
         if failureStatuses.contains(status) { return "Unavailable" }
         return switch status {
@@ -90,7 +67,7 @@ struct ConnectorFaceState {
         case "connecting", "starting": "Connecting"
         case "disconnected", "offline": "Disconnected"
         case "disabled": "Off"
-        default: "Not checked"
+        default: nil
         }
     }
 }

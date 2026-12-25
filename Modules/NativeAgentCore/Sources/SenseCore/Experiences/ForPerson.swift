@@ -5,6 +5,15 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ForPerson.swift` | Delivery and settlement at the original destination; restore once, share ordered matters, refresh Inbox cards and readers only on row changes and resolve exact matters durably by id |
 
+extension Experience.Notice {
+    package var speaks: Bool {
+        switch self {
+        case .requested, .immediate: true
+        case .inbox, .onReturn: false
+        }
+    }
+}
+
 public actor ForPerson {
     public enum Reading: String, Sendable { case unread, read, archived, dismissed }
     public enum PutAway: String, Sendable { case archived, dismissed, resolved }
@@ -16,6 +25,8 @@ public actor ForPerson {
         public let id: String
     }
 
+    package static let sharedAlert = "alert"
+    package static let phoneReceipts = "icloud/chat_delivery_receipts.sqlite"
     public static let person = "person"
     public struct DidChange: NotificationCenter.AsyncMessage {
         public typealias Subject = ForPerson
@@ -44,6 +55,8 @@ public actor ForPerson {
     private var windows = Windows()
     private var loaded: Task<Result<Void, Error>, Never>?
     private var loadFailed = false
+    var days = Days()
+    var caughtUp: [String: String] = [:]
     private var observers: [UUID: (inboxOnly: Bool, continuation: AsyncStream<Void>.Continuation)] = [:]
 
     private init(root: URL) { self.root = root }
@@ -103,8 +116,21 @@ public actor ForPerson {
         }
     }
 
+    package static func filedQuietly(_ matter: Experience) -> Bool {
+        if matter.notice?.speaks == false { return true }
+        var retired = false
+        for (key, owed) in matter.owes where key.hasPrefix("deliver:") {
+            guard owed.phase == .letGo else { return false }
+            if owed.reason == .retired { retired = true }
+        }
+        return retired
+    }
+
+    package static let finishedPiece = "pursuit_result"
+
     public static func isRow(_ matter: Experience) -> Bool {
-        matter.owes["decide"] != nil || matter.face?.row?.tone == .failed || thread(matter) == nil
+        guard matter.face?.from != finishedPiece else { return false }
+        return matter.isReminder || matter.notice?.speaks == false || matter.owes["decide"] != nil || matter.face?.row?.tone == .failed || thread(matter) == nil
     }
 
     public static func thread(_ matter: Experience) -> Door? {
@@ -138,14 +164,14 @@ public actor ForPerson {
             return outcome.domain == person && outcome.status == Reading.dismissed.rawValue ? .dismissed : .archived
         }
         if matter.owes["decide"]?.phase.isSettled == true { return .archived }
-        return matter.progress == Reading.read.rawValue ? .read : .unread
+        return matter.known == nil && !Matter.ownDecisions.contains(matter.face?.from ?? "") ? .unread : .read
     }
 
 
     @discardableResult
-    public func tell(_ matter: Matter, doors: [Door], steeredBy: [String] = ["unrecorded"]) async throws -> Filed {
+    package func file(_ matter: Matter, doors: [Door], notice: Experience.Notice, steeredBy: [String] = ["unrecorded"]) async throws -> Filed {
         if let open = matter.open, !PartFace.isLink(open) {
-            throw ToolFailureError("A matter's row leads only to a face link (chat:, page:, approval:, card:, dream:, url:https://, url:http://); "
+            throw ToolFailureError("A matter's row leads only to a face link (chat:, message:<chat>/<message>, page:, approval:, card:, dream:, settings:accounts, url:https://, url:http://); "
                 + "\(open) is none.",
                                    effects: .none, owner: "experiences:" + matter.id)
         }
@@ -153,8 +179,17 @@ public actor ForPerson {
         let filed = Mutex(Filed.unchanged)
         try await write(matter.id) { store in
             guard let current = try await store.experience(matter.id) else {
-                try await store.begin(matter.born(doors: doors, steeredBy: steeredBy))
+                var born = matter.born(doors: doors, steeredBy: steeredBy)
+                born.notice = notice
+                try await store.begin(born)
                 filed.withLock { $0 = .born }
+                return
+            }
+            if matter.from == Self.finishedPiece {
+                let added = matter.evidence.filter { !current.evidence.contains($0) }
+                guard !added.isEmpty else { return }
+                try await store.append(added.map(ExperienceStore.Change.evidence), to: matter.id)
+                filed.withLock { $0 = .refreshed }
                 return
             }
             guard Self.reading(current) != .archived, Self.reading(current) != .dismissed else { filed.withLock { $0 = .settled }; return }
@@ -181,13 +216,6 @@ public actor ForPerson {
             filed.withLock { $0 = .refreshed }
         }
         return filed.withLock { $0 }
-    }
-
-    public func read(_ id: String) async throws {
-        try await write(id) { store in
-            guard let current = try await store.experience(id), Self.reading(current) == .unread else { return }
-            try await store.append([.progress(Reading.read.rawValue)], to: id)
-        }
     }
 
     public func mark(_ id: String, progress: String) async throws {
@@ -231,7 +259,7 @@ public actor ForPerson {
     }
 
     static func close(_ id: String, _ close: Close, in store: isolated ExperienceStore) throws {
-        guard let current = try store.experience(id) else { return }
+        guard let current = try store.standing(id) else { return }
         var changes = close.changes
         if current.owes["decide"] != nil || close.outcome != nil {
             if let outcome = close.outcome { changes.append(.outcome(outcome)) }
@@ -246,6 +274,10 @@ public actor ForPerson {
     }
 
     public func reserve(_ id: String, _ door: Door, retrying: Bool) async throws -> Attempt? {
+        if door.surface != "conversation", let current = try await matter(id), isBehind(current) {
+            try await retireNotice(current, because: .cancelled)
+            return nil
+        }
         let held = Mutex<String?>(nil)
         try await write(id) { store in
             let attempt = try await store.reserveDelivery(id, door, retrying: retrying)
@@ -254,22 +286,32 @@ public actor ForPerson {
         return held.withLock { $0.map { Attempt(matter: id, door: door, id: $0) } }
     }
 
-    public func started(_ attempt: Attempt) async throws {
+    public func started(_ attempt: Attempt) async throws -> Bool {
+        let stands = Mutex(false)
         try await write(attempt.matter) { store in
-            try await store.append([.obligation(key: attempt.door.key, phase: .dispatchStarted, attempt: attempt.id)], to: attempt.matter)
+            let key = attempt.door.key
+            guard let owed = try await store.experience(attempt.matter)?.owes[key], owed.phase == .reserved, owed.attempt == attempt.id else { return }
+            let destination = owed.to == attempt.door.address ? nil : attempt.door.address
+            try await store.append([.obligation(key: key, phase: .dispatchStarted, attempt: attempt.id, to: destination)], to: attempt.matter)
+            stands.withLock { $0 = true }
         }
+        return stands.withLock { $0 }
     }
 
-    public func finished(_ attempt: Attempt, _ phase: ObligationPhase) async throws {
+    public func finished(_ attempt: Attempt, _ phase: ObligationPhase, evidence: Experience.Ref? = nil) async throws {
         try await write(attempt.matter) { store in
             let key = attempt.door.key
             guard let current = try await store.experience(attempt.matter), let owed = current.owes[key],
                   !owed.phase.isSettled, owed.attempt == attempt.id else { return }
             let verdict: ExperienceStore.Change = phase == .letGo
-                ? .letGo(key: key, reason: .cancelled) : .obligation(key: key, phase: phase, attempt: attempt.id)
+                ? .letGo(key: key, reason: .cancelled) : .obligation(key: key, phase: phase, attempt: attempt.id, evidence: evidence)
             var changes = [verdict]
             if phase == .rejected, !Self.acceptsReservations(current) { changes.append(.letGo(key: key, reason: .cancelled)) }
             try await store.append(changes, to: attempt.matter)
+        }
+        if attempt.door == .phone, phase == .outcomeUnknown, evidence?.source == Self.sharedAlert,
+           let member = reading[attempt.matter] {
+            try await confirmAlerts([member])
         }
     }
 
@@ -278,14 +320,34 @@ public actor ForPerson {
             guard let owed = try await store.experience(id)?.owes[door.key], !owed.phase.isSettled else { return }
             try await store.append([.obligation(key: door.key, phase: .accepted, attempt: owed.attempt, evidence: evidence)], to: id)
         }
+        if door == .phone {
+            try await confirmAlerts(reading.values.filter { Self.alert($0) == id && $0.id != id })
+        }
+    }
+
+    package static func alert(_ matter: Experience) -> String {
+        matter.owes[Door.phone.key]?.evidence.flatMap { $0.source == sharedAlert ? $0.id : nil } ?? matter.id
+    }
+
+    private func confirmAlerts(_ members: [Experience]) async throws {
+        guard !members.isEmpty else { return }
+        for confirmed in try await Self.confirmAlerts(members, in: ExperienceStore.at(root)) { feed(confirmed) }
+    }
+
+    package func retireNotice(_ matter: Experience, because reason: ObligationPhase.LetGo = .retired) async throws {
+        try await write(matter.id) { store in
+            guard let current = try await store.experience(matter.id) else { return }
+            let changes = Self.deliveryClosures(current, because: reason, keepingConversation: true)
+            if !changes.isEmpty { try await store.append(changes, to: matter.id) }
+        }
     }
 
     @discardableResult
-    public func cancelUnstarted(_ id: String, _ door: Door) async throws -> Bool {
+    public func cancelUnstarted(_ id: String, _ door: Door, because reason: ObligationPhase.LetGo = .cancelled) async throws -> Bool {
         let cancelled = Mutex(false)
         try await write(id) { store in
             guard let owed = try await store.experience(id)?.owes[door.key], Self.canCancelDelivery(owed.phase) else { return }
-            try await store.append([.letGo(key: door.key, reason: .cancelled)], to: id)
+            try await store.append([.letGo(key: door.key, reason: reason)], to: id)
             cancelled.withLock { $0 = true }
         }
         return cancelled.withLock { $0 }
@@ -296,9 +358,12 @@ public actor ForPerson {
         if loaded == nil {
             let store = ExperienceStore.at(root)
             loaded = Task {
+                let rows = await store.rows()
                 let written = await store.written(addressedTo: Self.person)
                 do {
                     let initial = try await Self.initialReading(store)
+                    caughtUp = try await store.caughtUp()
+                    days = initial.days
                     for matter in initial.reading { feed(matter, restoring: true) }
                     publish(initial: !loadFailed)
                     loadFailed = false
@@ -314,6 +379,7 @@ public actor ForPerson {
                     return .failure(error)
                 }
                 Task { for await matter in written { await self.feed(matter) } }
+                Task { await self.hearAnswers(rows) }
                 return .success(())
             }
         }
@@ -339,7 +405,7 @@ public actor ForPerson {
         if !restoring { publish(inboxChanged: Self.isRow(matter) || earlier.map(Self.isRow) == true) }
     }
 
-    private func publish(initial: Bool = false, inboxChanged: Bool = true) {
+    func publish(initial: Bool = false, inboxChanged: Bool = true) {
         cachedMatters = nil
         if inboxChanged { cachedItems = nil }
         if !initial {
@@ -350,7 +416,7 @@ public actor ForPerson {
         NotificationCenter.default.post(ForPerson.DidChange(initial: initial), subject: self)
     }
 
-    private func write(_ id: String, _ body: @escaping @Sendable (ExperienceStore) async throws -> Void) async throws {
+    func write(_ id: String, _ body: @escaping @Sendable (ExperienceStore) async throws -> Void) async throws {
         try await load()
         let failure = Mutex<Error?>(nil)
         await ExperienceStore.record(root, id) { store in
@@ -377,10 +443,14 @@ public actor ForPerson {
         matter.outcome == nil && matter.owes["decide"]?.phase.isSettled != true
     }
 
-    private static func deliveryClosures(_ matter: Experience) -> [ExperienceStore.Change] {
+    static func deliveryClosures(_ matter: Experience, because reason: ObligationPhase.LetGo = .cancelled,
+                                 keepingConversation: Bool = false) -> [ExperienceStore.Change] {
         matter.owes.filter { key, obligation in
-            key.hasPrefix("deliver:") && canCancelDelivery(obligation.phase)
-        }.keys.sorted().map { .letGo(key: $0, reason: .cancelled) }
+            guard key.hasPrefix("deliver:"), canCancelDelivery(obligation.phase) else { return false }
+            if !keepingConversation { return true }
+            guard let door = Door(address: obligation.to) else { return false }
+            return door.surface != "conversation"
+        }.keys.sorted().map { .letGo(key: $0, reason: reason) }
     }
 
 
@@ -402,7 +472,7 @@ public actor ForPerson {
             related_paths: Optional(face.artifacts.filter { $0.source == Matter.files }.map(\.id)).flatMap { $0.isEmpty ? nil : $0 },
             related_groups: nil,
             actions: (row.actions ?? []).map { InboxActionRecord(id: $0.id, label: $0.label, description: nil) },
-            status: reading.rawValue, read_at: reading == .unread ? nil : matter.updatedAt,
+            status: reading.rawValue, read_at: known(matter)?.at ?? (reading == .unread ? nil : matter.updatedAt),
             chat_session_id: conversation,
             presentation: InboxSourcePresentation(icon: row.symbol ?? "bell.fill", badge: row.value ?? from.uppercased(),
                                                   words: words(ask: ask, tone: row.tone), actLabel: nil),

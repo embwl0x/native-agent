@@ -202,10 +202,7 @@ public actor MacControlOperationStore: MotorActionReadModelProviding {
     }
 
     public nonisolated static func validRequestDigest(_ value: String) -> Bool {
-        guard value.utf8.count == 64 else { return false }
-        return value.unicodeScalars.allSatisfy {
-            CharacterSet(charactersIn: "0123456789abcdef").contains($0)
-        }
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     public func begin(

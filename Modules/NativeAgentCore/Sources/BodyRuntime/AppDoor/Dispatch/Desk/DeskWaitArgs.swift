@@ -3,10 +3,10 @@ import DeskCore
 // Blueprint: | `DeskWaitArgs.swift` | Declared arguments for `DeskWaitArgs` |
 
 struct DeskWaitArgs: DoorArgs {
-    static let handleField = DoorFieldDescriptor.string("handle", "The item's handle or visible Desk number.", required: true, subject: true)
+    static let handleField = DoorFieldDescriptor.thing("handle", DeskEntry.self, "The item's handle or visible Desk number.", required: true, subject: true)
     static let onField = DoorFieldDescriptor("on", ToolSchema.obj([
             ("anyOf", .array([
-                ToolSchema.strSchema("agent for my own time, owner for a user answer, another name or description to hold, or a Desk/experience id to return on settlement."),
+                ToolSchema.strSchema("agent, owner, contact, conversation or Desk/experience id."),
                 ToolSchema.obj([("type", .string("array")), ("items", ToolSchema.strSchema("An observed Desk/experience id.")), ("minItems",
                     .int(1))]),
                 AppActions.causeSchema,
@@ -17,18 +17,24 @@ struct DeskWaitArgs: DoorArgs {
 
     let handle: String
     let on: DoorStringOrList?
+    let source: DeskStep.SourceTime.Request?
     let cause: DeskStep.CausalWait.Trigger?
     let note: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        handle = try door.string(Self.handleField)!
+        handle = try door.thingID(Self.handleField)!
         let raw = try door.value(Self.onField)!
+        source = DeskStep.SourceTime.Request(raw)
         switch raw {
+        case .object where source != nil:
+            on = nil
+            cause = nil
         case .object:
             guard let trigger = DeskStep.CausalWait.Trigger(declared: raw) else {
-                throw DoorDecodeError(path: door.path + ".on",
-                                      accepted: "one cause: {at:<ISO 8601 instant>}, {happening:{kind:<kind>,subject:<exact subject>}} or {desk:<id>}; "
-                                          + "a wait in your own words is on:\"<words>\", a plain string")
+                if let misfit = DeskStep.CausalWait.Trigger.misfit(raw) {
+                    throw DoorDecodeError(path: door.path + ".on." + misfit.field, accepted: misfit.takes)
+                }
+                throw DoorDecodeError(path: door.path + ".on", accepted: "one cause: " + DeskStep.CausalWait.Trigger.forms)
             }
             on = nil
             cause = trigger

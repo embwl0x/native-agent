@@ -3,8 +3,6 @@ import Foundation
 
 public struct OrganismPersistentState: Codable, Sendable, Equatable {
     static let maximumDecayHours: Double = 72
-    private static let maximumPersistedNodes = 96
-    private static let maximumPersistedEdges = 192
 
     public var schemaVersion: Int
     public var savedAt: Date
@@ -29,12 +27,6 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         case predictionLedger, dreamRepairState, signalCount, lastSignalAt
         case caringEncounter, epoch, lived, caringLived, reactionLived, dreamCompletions, wakefulnessFatigue
         case caringFoldReceipts, reactionFoldReceipts
-    }
-
-    package static func decodeContinuity(_ data: Data) throws -> Self {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode(Self.self, from: data)
     }
 
     public init(from decoder: Decoder) throws {
@@ -223,31 +215,14 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
             copy.charge = OrganismNode.clamp01(copy.charge * chargeFactor)
             return copy
         }
-        next.edges = field.edges.mapValues { edge in
+        next.edges = field.edges.compactMapValues { edge in
+            guard field.nodes[edge.sourceID] != nil, field.nodes[edge.targetID] != nil else { return nil }
             var copy = edge
             copy.eligibility = OrganismNode.clamp01(copy.eligibility * eligibilityFactor)
             copy.uncertainty = OrganismNode.clamp01(copy.uncertainty + (0.01 * min(hours, 12)))
             return copy
         }
-        next.nodes = Dictionary(next.nodes.values
-            .sorted {
-                if $0.activation != $1.activation { return $0.activation > $1.activation }
-                if $0.charge != $1.charge { return $0.charge > $1.charge }
-                return $0.id < $1.id
-            }
-            .prefix(Self.maximumPersistedNodes)
-            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let keptNodeIDs = Set(next.nodes.keys)
-        next.edges = Dictionary(next.edges.values
-            .filter { keptNodeIDs.contains($0.sourceID) && keptNodeIDs.contains($0.targetID) }
-            .sorted {
-                if $0.weight != $1.weight { return $0.weight > $1.weight }
-                if $0.eligibility != $1.eligibility { return $0.eligibility > $1.eligibility }
-                return $0.id < $1.id
-            }
-            .prefix(Self.maximumPersistedEdges)
-            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return next
+        return OrganismPlasticity.enforcingCapacity(next)
     }
 
     private func decayedPredictions(
@@ -266,19 +241,17 @@ public struct OrganismPersistentState: Codable, Sendable, Equatable {
         OrganismPredictiveBody.expireOverdue(
             at: now, ledger: &next, chemicalState: &chemicalState,
             deferring: deferredIDs, applyingMissEffects: applyingMissEffects)
-        let decayed = next.predictions.values.map { prediction -> OrganismPrediction in
+        let factor = pow(0.94, hours)
+        next.predictions = next.predictions.mapValues { prediction in
             if prediction.status == .expired, ledger.predictions[prediction.id]?.status == .pending {
                 return prediction
             }
             var copy = prediction
-            copy.uncertainty = OrganismBodyConfidence.clamp(copy.uncertainty * pow(0.94, hours))
+            copy.uncertainty = OrganismBodyConfidence.clamp(copy.uncertainty * factor)
             return copy
         }
-        next.predictions = Dictionary(OrganismPredictionRetention
-            .bounded(decayed)
-            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         next.lastUpdatedAt = now
-        return next
+        return OrganismPredictiveBody.enforcingCapacity(next)
     }
 
     private func forgottenOutcomeCounts(

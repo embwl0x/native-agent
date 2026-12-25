@@ -33,7 +33,7 @@ extension TelegramPollLoop {
 
     private func dispatchAuthenticatedModelSelection(_ parsed: TelegramModelSelectionCallback, update: TelegramUpdate, turn: Turn) async -> Bool {
         let menu: TelegramModelMenu
-        do { menu = try await bot.telegramModelMenuForSurface("telegram") }
+        do { menu = try await bot.chatModelMenu() }
         catch {
             await answerRecordedCallback(parsed.callbackId, text: "Model menu unavailable: \(error.localizedDescription)",
                 context: "model_callback_answer", update: update)
@@ -110,9 +110,9 @@ extension TelegramPollLoop {
             do {
                 presentation = try await bot.modelPickerPresentation("selected", menu: menu, providerId: provider.id, modelId: model.id, turn: turn)
                 try Task.checkCancellation()
-                try await bot.saveTelegramModelSelection(surface: "telegram", provider: provider.id, model: model.id, turn: turn)
+                try await bot.saveTelegramModelSelection(provider: provider.id, model: model.id, turn: turn)
             } catch {
-                let reply = "Failed to set Telegram model: \(TurnSecretRedactor.redactText(String(describing: error)))"
+                let reply = "I couldn't set the Chat model. \(TurnSecretRedactor.redactText(String(describing: error)))"
                 await answerRecordedCallback(parsed.callbackId, text: reply, context: "model_callback_answer", update: update)
                 await recordError(context: "model_selection_callback_save", error: String(describing: error), update: update)
                 return true
@@ -136,7 +136,7 @@ extension TelegramPollLoop {
         turn: Turn
     ) async {
         let menu: TelegramModelMenu
-        do { menu = try await bot.telegramModelMenuForSurface("telegram") }
+        do { menu = try await bot.chatModelMenu() }
         catch {
             await sendCommandReply("Model menu unavailable: \(error.localizedDescription)",
                 kind: "model_menu_unavailable", update: update, message: message, text: text)
@@ -149,7 +149,7 @@ extension TelegramPollLoop {
             await recordError(context: "model_menu_part", error: String(describing: error), update: update, message: message, text: text)
             if !Task.isCancelled {
                 await sendCommandReply(
-                    "Telegram model picker failed: \(TurnTraceRedactor.redactText(error.localizedDescription))",
+                    "I couldn't open the Chat model picker. \(TurnTraceRedactor.redactText(error.localizedDescription))",
                     kind: "model_menu_part_failed", update: update, message: message, text: text
                 )
             }
@@ -167,7 +167,7 @@ extension TelegramPollLoop {
                 update: update,
                 message: message,
                 text: text,
-                reply: "telegram model provider menu"
+                reply: "Chat model provider menu"
             )
         } catch {
             FileHandle.standardError.write(

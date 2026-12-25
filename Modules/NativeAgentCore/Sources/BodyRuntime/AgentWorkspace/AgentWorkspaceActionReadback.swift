@@ -40,7 +40,6 @@ enum AgentWorkspaceActionReadback {
         if computerEffects.contains(tool) {
             var arguments: [String: JSONValue] = ["structured": .bool(true)]
             let detail = JSONValue.objectOrEmpty(owner["detail"])
-            let output = JSONValue.objectOrEmpty(owner["output"])
             func recipient(_ fields: [String: JSONValue]) -> String? {
                 let app = JSONValue.objectOrEmpty(fields["app"])
                 return AgentWorkspaceApps.boundedString(fields["bundle_identifier"])
@@ -49,7 +48,7 @@ enum AgentWorkspaceActionReadback {
                     ?? AgentWorkspaceApps.boundedString(app["name"])
                     ?? AgentWorkspaceApps.boundedString(fields["matched_name"])
             }
-            let app = recipient(detail) ?? recipient(output) ?? recipient(owner) ?? AgentWorkspaceApps.boundedString(input["app"])
+            let app = recipient(detail) ?? recipient(owner) ?? AgentWorkspaceApps.boundedString(input["app"])
             if let app { arguments["app"] = .string(app) }
             let computer = AgentWorkspaceLocation.record(tool: "screen", input: arguments, title: "Computer")
             guard app != nil else {
@@ -62,10 +61,9 @@ enum AgentWorkspaceActionReadback {
             source = computer
             failure = "The current screen could not be read: "
             caution = ". The action was not repeated."
-        } else if tool == "mac_reminders_complete", status == "completed",
-           owner["source"] == .string("eventkit"), reply.outcome == .succeeded {
+        } else if tool == "mac_reminders_complete", status == "completed", reply.outcome == .succeeded {
             caution = ". Do not repeat the change."
-            if let id = AgentWorkspaceApps.boundedString(owner["reminderId"]) {
+            if let id = AgentWorkspaceApps.boundedString(owner["id"]) {
                 source = .record(tool: "mac_reminders_read", input: ["id": .string(id)], title: "Reminder")
                 failure = "The change completed, but the exact reminder could not be read: "
             } else {
@@ -118,13 +116,13 @@ enum AgentWorkspaceActionReadback {
         let outcome = AgentWorkspaceApps.boundedString(owner["outcome"]) ?? AgentWorkspaceApps.boundedString(actionReceipt["outcome"])
         let succeeded = outcome == "succeeded"
         guard succeeded,
-              let tab = owner["tabId"]?.nonnegativeInt64 ?? actionReceipt["tabId"]?.nonnegativeInt64 ?? input["tab_id"]?.nonnegativeInt64 else { return nil }
+              let tab = owner["tab_id"]?.nonnegativeInt64 ?? actionReceipt["tab_id"]?.nonnegativeInt64 ?? input["tab_id"]?.nonnegativeInt64 else { return nil }
         if tool != "browser.chrome_navigate", let selected = input["tab_id"]?.nonnegativeInt64, selected != tab { return nil }
-        let sequence = owner["userSequence"]?.nonnegativeInt64 ?? actionReceipt["userSequence"]?.nonnegativeInt64 ?? input["expected_user_sequence"]?.nonnegativeInt64
+        let sequence = owner["user_sequence"]?.nonnegativeInt64 ?? actionReceipt["user_sequence"]?.nonnegativeInt64 ?? input["expected_user_sequence"]?.nonnegativeInt64
         let readInput: [String: JSONValue] = ["tab_id": .int(tab)]
         var requestInput = readInput
         if tool == "browser.chrome_navigate" {
-            requestInput["__chrome_document_id"] = owner["documentId"]
+            requestInput["__chrome_document_id"] = owner["document_id"]
             requestInput["__chrome_page_url"] = owner["url"]
         }
         let location = AgentWorkspaceLocation.record(tool: "browser.chrome_snapshot", input: readInput, title: title)

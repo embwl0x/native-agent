@@ -151,14 +151,6 @@ public enum MacClipboardRead {
         return (String(text.prefix(maxChars)), true)
     }
 
-    public static func typesJSON(_ types: [MacPasteboardType]) -> JSONValue {
-        .array(types.map { type in
-            var row: [String: JSONValue] = ["type": .string(type.identifier)]
-            if let bytes = type.bytes { row["bytes"] = .int(Int64(bytes)) }
-            return .object(row)
-        })
-    }
-
     public static func hasNonTextTypes(_ types: [MacPasteboardType]) -> Bool {
         types.contains { !isTextType($0.identifier) }
     }

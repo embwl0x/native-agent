@@ -12,6 +12,7 @@ extension MacSyncEngine {
             var previous: [Experience]?
             for await _ in await ExperienceStore.at(sync.dataRoot).changes() {
                 guard !Task.isCancelled, generation == snapshotLifecycleGeneration, isActive else { return }
+                guard sync.phonesLooking.isAny else { continue }
                 let scope: SnapshotWriteScope
                 do {
                     let current = try await ExperienceStore.at(sync.dataRoot).projection().map(\.mobile)
@@ -86,7 +87,7 @@ extension MacSyncEngine {
     func requestWorkActivityPublication() {
         guard isActive else { return }
         if snapshotWriteInFlight {
-            snapshotWriteQueuedScope = SnapshotWriteScope.workActivity.including(snapshotWriteQueuedScope)
+            snapshotsOwed = SnapshotRequest(scope: .workActivity).including(snapshotsOwed)
             return
         }
         guard workActivityPublicationTask == nil else { return }
@@ -116,10 +117,7 @@ extension MacSyncEngine {
                 }.prefix(64))
             }
             guard let pairing = try await sync.storage.perform({ try PairingSecret.existingSecretBase64() }) else { return }
-            let configuration = await sync.apns.workActivityConfiguration(dataRoot: sync.dataRoot)
-            var snapshot = MobileWorkActivitySnapshot(activities: rows,
-                pairingFingerprint: WorkActivityPushRegistration.fingerprint(pairing), pushConfigured: configuration.configured,
-                pushConfigurationError: configuration.error)
+            var snapshot = MobileWorkActivitySnapshot(activities: rows, pairingFingerprint: SHA256Hex.of(utf8: pairing))
             snapshot.experiences = await MobileSnapshotBuilder.shared.build { experiences.map(\.mobile) }
             snapshot.unavailable = unavailable
             snapshot.turnSessions = try await sync.owner.turnSessionsFace()
@@ -132,11 +130,6 @@ extension MacSyncEngine {
                 changed: &changed, skipped: &skipped, attempted: &attempted)
             await commitSnapshots(changed, skipped: skipped, attempted: attempted, in: snapshotDir,
                 lifecycleGeneration: generation, readRevision: revision)
-            guard !Task.isCancelled, generation == snapshotLifecycleGeneration, isActive else { return }
-            if configuration.usable, unavailable == nil {
-                let errors = await sync.relay.sendWorkActivities(rows, dataRoot: sync.dataRoot)
-                if !errors.isEmpty { syncError = "Live Activity push failed: \(errors.joined(separator: "; "))" }
-            }
         } catch {
             syncError = "Work activity sync failed: \(error.localizedDescription)"
         }

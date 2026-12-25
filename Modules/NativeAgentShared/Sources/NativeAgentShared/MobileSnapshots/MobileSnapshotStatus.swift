@@ -5,12 +5,10 @@ import Compression
 public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
     case core
     case catalog
-    case chat
     case desk
     case activity
     case advanced
     case work
-    case faces
 
     public var statusKey: String {
         "mobile_snapshot_\(rawValue)_v1"
@@ -26,8 +24,6 @@ public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
                 "voice_preference.json",
                 "health.json",
                 "organism_living_status.json",
-                "sessions.json",
-                "pinned_chat_sessions.json",
                 "connectors.json",
                 "telegram.json",
                 "providers.json",
@@ -40,16 +36,10 @@ public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
             [
                 "tools_snapshot.json",
             ]
-        case .chat:
-            [
-                "chat_transcripts.json",
-            ]
         case .desk:
             ["work_overview.json"]
         case .work:
             ["work_activity.json"]
-        case .faces:
-            ["faces.json"]
         case .activity:
             [
                 "memory_proposals.json",
@@ -67,6 +57,7 @@ public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
 
     public static let retiredFilenames: Set<String> = [
         "desk.json", "desk_bounds.json", "desk_details.json", "memories.json", "skills_snapshot.json", "training_proposals.json",
+        "chat_transcripts.json", "sessions.json", "pinned_chat_sessions.json",
     ]
 
     public static func groups(containingAny filenames: Set<String>) -> Set<Self> {
@@ -84,8 +75,7 @@ public enum NAMobileSnapshotGroup: String, CaseIterable, Codable, Sendable {
             "desk": "Desk", "work_overview": "Desk", "inbox": "Inbox",
             "approvals": "Approvals", "work_activity": "Activity",
             "providers": "Providers", "connectors": "Connectors", "health": "Health", "trust_policy": "Trust",
-            "sessions": "Chat", "chat_sessions": "Chat", "chat_transcripts": "Chat",
-            "pinned_chat_sessions": "Chat", "memory_proposals": "Memory proposals",
+            "memory_proposals": "Memory proposals",
             "organism_living_status": "Status", "helpers_agents": "Helpers and Agents", "telegram": "Telegram",
             "tools_snapshot": "Skills & Tools", "model_preferences": "Providers",
             "ui_layout": "Layout",
@@ -201,7 +191,7 @@ public enum NAMobileSnapshotStatusCodec {
         return files
     }
 
-    private static func zlibCompress(_ data: Data) throws -> Data {
+    static func zlibCompress(_ data: Data) throws -> Data {
         guard !data.isEmpty else { return Data() }
         let destinationCapacity = max(data.count + 64 * 1024, 1024)
         var destination = Data(count: destinationCapacity)
@@ -224,7 +214,7 @@ public enum NAMobileSnapshotStatusCodec {
         return destination
     }
 
-    private static func zlibDecompress(
+    static func zlibDecompress(
         _ data: Data,
         expectedByteCount: Int
     ) throws -> Data {
@@ -234,12 +224,14 @@ public enum NAMobileSnapshotStatusCodec {
             }
             return Data()
         }
-        var destination = Data(count: expectedByteCount)
+        guard !data.isEmpty else { throw DeviceSyncError.underlying(message: "missing mobile snapshot payload") }
+        let capacity = expectedByteCount + 1
+        var destination = Data(count: capacity)
         let decodedCount = unsafe data.withUnsafeBytes { source in
             unsafe destination.withUnsafeMutableBytes { output in
                 unsafe compression_decode_buffer(
                     output.bindMemory(to: UInt8.self).baseAddress!,
-                    expectedByteCount,
+                    capacity,
                     source.bindMemory(to: UInt8.self).baseAddress!,
                     data.count,
                     nil,
@@ -250,6 +242,7 @@ public enum NAMobileSnapshotStatusCodec {
         guard decodedCount == expectedByteCount else {
             throw DeviceSyncError.underlying(message: "mobile snapshot decompression failed")
         }
+        destination.count = decodedCount
         return destination
     }
 }

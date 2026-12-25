@@ -5,7 +5,7 @@ import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
 import DeskCore
-// Blueprint: | `AppToolExecutor+AppDoor.swift` | Resolve mounted visible input and route admitted calls, deeds, actions and undo replay |
+// Blueprint: | `AppToolExecutor+AppDoor.swift` | Resolve mounted visible input and route admitted calls, deeds, actions and undo replay, an undo's ending written on the change it took back before it runs and as it ends (`UndoEndings`) |
 
 extension AppToolExecutor {
     public static let doorToolNames = ToolDispatcher.alwaysOnCoreNames.sorted()
@@ -18,43 +18,40 @@ extension AppToolExecutor {
         return page.isEmpty || page == "home"
     }
     static let doorScriptKey = "__script"
-    static func doorBatchAdvice(_ entries: JSONValue, input: [String: JSONValue]) throws -> JSONValue {
-        func shape() throws -> JSONValue {
-            guard let schema = appToolSchemas().first(where: { $0.name == "app" }) else {
-                throw ToolFailureError("The app input schema is unavailable; repair the door declaration.", effects: .none)
-            }
-            return .array([.object(["input_schema": try JSONValue.parse(schema.parametersJSON),
-                "supplied_input": .object(input.filter { !$0.key.hasPrefix("__") })])])
-        }
+    static func doorRetired(_ keys: [String]) -> JSONValue? {
+        guard !keys.isEmpty else { return nil }
+        return doorRefusal("retired_batch_keys", ToolNameAliases.scriptInstead(of: keys) + " Nothing was run.",
+            remedy: "correct_arguments", "Send a script.", extra: ["unrecognised": .array(keys.map(JSONValue.string))])
+    }
+    static func doorBatchCorrection(_ entries: JSONValue, input: [String: JSONValue]) -> [String: JSONValue]? {
         let list: [JSONValue]
         switch entries {
         case .array(let calls): list = calls
         case .object: list = [entries]
-        default: return try shape()
+        default: return nil
         }
-        guard (1...AppScriptRunner.actionLimit).contains(list.count) else { return try shape() }
+        guard !list.isEmpty else { return nil }
         let shared = input.filter {
-            !$0.key.hasPrefix("__") && !["actions", "preview", "expected_version"].contains($0.key) && !ToolNameAliases.appDeedKeys.contains($0.key)
-                && $0.value != .null
+            !$0.key.hasPrefix("__") && !["actions", "preview", "expected_version", "say"].contains($0.key) && $0.value != .null
         }
         var calls: [JSONValue] = []
         for entry in list {
-            guard case .object(let given) = entry else { return try shape() }
+            guard case .object(let given) = entry else { return nil }
             var call = ToolNameAliases.doorCall("app", given)
-            guard call.keys.allSatisfy({ ToolNameAliases.appDoorKeys.contains($0) || ToolNameAliases.appStepKeys.contains($0) || $0.hasPrefix("__") }),
+            guard call.keys.allSatisfy({ ToolNameAliases.appDoorKeys.contains($0) || $0.hasPrefix("__") }),
                   shared.allSatisfy({ call[$0.key] == nil || call[$0.key] == .null || call[$0.key] == $0.value }) else {
-                return try shape()
+                return nil
             }
             call.merge(shared) { current, supplied in current == .null ? supplied : current }
             if call["args"] != nil, call["args"] != .null,
                !["action", "page", "item", "find", "script"].contains(where: { !JSONValue.trimmedScalarTextOrEmpty(call[$0]).isEmpty }) {
-                return try shape()
+                return nil
             }
             calls.append(.object(call))
         }
         var call: [String: JSONValue] = ["actions": .array(calls)]
-        for key in ["preview", "expected_version", "then_say", "with"] { call[key] = input[key] }
-        return .object(call)
+        for key in ["preview", "expected_version", "say"] { call[key] = input[key] }
+        return call
     }
     static func doorRefusal(_ reason: String, _ detail: String, remedy kind: String, _ instruction: String,
                             next: [String: JSONValue]? = nil, extra: [String: JSONValue] = [:]) -> JSONValue {
@@ -102,7 +99,7 @@ extension AppToolExecutor {
         }
         let args = if case .object(let args)? = input["args"] { args } else { [String: JSONValue]() }
         var call = ["action": JSONValue.string(action.id), "args": input["args"] ?? .object(args)]
-        if action.argSpecs.flatMap(\.names).contains("query") {
+        if action.argSpecs.contains(where: { $0.names.contains("query") }) {
             if call["args"] == .object([:]), case .string(let words)? = input["find"], !words.trimmingCharacters(in: .whitespaces).isEmpty {
                 call["args"] = .object(["query": .string(words)])
             }
@@ -111,10 +108,9 @@ extension AppToolExecutor {
         for key in ["preview", "expected_version"] { if let value = input[key] { call[key] = value } }
         TurnTraceBus.fireFromContext(kind: "shim.fired", payload: .object(["id": .string("T16"), "site": .string(
             "AppToolExecutor+AppDoor.swift:doorActionCorrection")]), turn: turn)
-        let advice = try AppActions.callAdvice(action, input: call,
-            discovery: AppActions.discovery(action).objectValue ?? [:])
+        let advice = try AppActions.callAdvice(action, input: call)
         let instruction = isDefaultRoot ? "Make next_call instead." : "Review try_instead and call the action explicitly."
-        return doorRefusal("action_route", "Use try_instead's app call or declared argument shape. Nothing ran.",
+        return doorRefusal("action_route", "\(action.id) is an action, called as app {action, args}. Nothing ran.",
             remedy: "correct_route", instruction, next: isDefaultRoot ? call : nil,
             extra: ["resolved": call["action"] ?? .null, "try_instead": advice])
     }
@@ -129,9 +125,10 @@ extension AppToolExecutor {
     static func doorButtons(_ note: JSONValue) -> JSONValue {
         guard case .object(var row) = note, case .array(let buttons)? = row["actions"] else { return note }
         row["actions"] = .array(buttons.compactMap { button -> JSONValue? in
-            let text = button.scalarText ?? ""
-            let parts = text.split(separator: ":", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            return noteButton(id: parts[0], label: parts.count > 1 ? parts[1] : parts[0]).map(JSONValue.string)
+            guard let text = button.stringValue else { return nil }
+            let parts = text.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard let id = parts.first, !id.isEmpty else { return nil }
+            return noteButton(id: id, label: parts.count > 1 && !parts[1].isEmpty ? parts[1] : id).map(JSONValue.string)
         })
         return .object(row)
     }
@@ -162,7 +159,7 @@ extension AppToolExecutor {
     @MainActor
     func runAppDoor(input rawInput: [String: JSONValue], surface: String, inProcess: Bool = false, turn: Turn,
         execution: AppActionExecution) async throws -> JSONValue {
-        guard var input = Self.doorVisibleInput(rawInput, visible: presentation.visiblePageInput) else { return Self.unattachedFailure() }
+        guard var input = Self.doorVisibleInput(ToolNameAliases.withoutEmptyScript(rawInput), visible: presentation.visiblePageInput) else { return Self.unattachedFailure() }
         if turn.doorPreview != nil { input["preview"] = .bool(true) }
         let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         let resolved = try await AppActions.resolvedAction(JSONValue.trimmedScalarTextOrEmpty(input["action"]), dataRoot: root, turn: turn)
@@ -235,23 +232,6 @@ extension AppToolExecutor {
         return .object(read)
     }
     @MainActor
-    private func doorUndoReplay(_ saved: JSONValue, input: [String: JSONValue], surface: String, inProcess: Bool, turn: Turn,
-        execution: AppActionExecution) async throws -> JSONValue {
-        let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-        let session = turn.verifiedSessionID ?? input["__session_id"]?.scalarText ?? ""
-        guard !session.isEmpty, case .object(let receipt) = saved, receipt["action"] == input["action"],
-              saved == (await AgentWorkspaceNavigation.shared.undoReceipt(dataRoot: root, scope: session)) else {
-            return Self.failure("stale_undo", "That undo receipt is no longer this conversation's last change. Nothing was written.")
-        }
-        var undoExecution = execution
-        undoExecution.undoReceipt = saved
-        let result = try await runAppDoor(input: input, surface: surface, inProcess: inProcess, turn: turn, execution: undoExecution)
-        if input["preview"] != .bool(true), ChatToolOutcome.outputLooksSuccessful(result), !ChatToolOutcome.isWaitingOnPerson(result) {
-            await AgentWorkspaceNavigation.shared.clearUndo(saved, dataRoot: root, scope: session)
-        }
-        return result
-    }
-    @MainActor
     private func doorRouteByName(_ route: AppDoorRoute) async throws -> JSONValue? {
         var input = route.input
         let action = route.action, workspace = route.workspace, root = route.root, scope = route.scope
@@ -261,7 +241,7 @@ extension AppToolExecutor {
            let page = await AgentWorkspaceNavigation.shared.lastDoorPage(dataRoot: root, scope: scope),
            page == "tools" {
             let item = JSONValue.trimmedScalarTextOrEmpty(input["item"])
-            if try await Self.storedItem(item, root: root) != nil || item.lowercased() == "census" { input["page"] = .string(page) }
+            if try await Self.storedItem(item, root: root) != nil || item.lowercased() == "census" || item.hasPrefix("repairs:") { input["page"] = .string(page) }
         }
         if let step = AppDoorNames.step(page: JSONValue.trimmedScalarTextOrEmpty(input["page"]), item: JSONValue.trimmedScalarTextOrEmpty(input["item"]),
                                         action: !JSONValue.trimmedScalarTextOrEmpty(input["action"]).isEmpty) {
@@ -336,23 +316,13 @@ extension AppToolExecutor {
     private func doorRouteDeed(_ route: AppDoorRoute) async throws -> JSONValue? {
         var input = route.input
         let action = route.action, surface = route.surface, turn = route.turn, execution = route.execution
-        for key in ToolNameAliases.appDeedKeys where input[key] == .null { input.removeValue(forKey: key) }
-        if input["actions"] == nil || input["actions"] == .null, !action.isEmpty,
-           ToolNameAliases.appDeedKeys.contains(where: { input[$0] != nil }) {
-            var step: [String: JSONValue] = [:]
-            for key in ["action", "args", "page", "item", "expect"] {
-                if let value = input.removeValue(forKey: key), key == "expect" || value != .null { step[key] = value }
-            }
-            input["actions"] = .array([.object(step)])
-        }
-        if input["expect"] == .null || input["actions"] == nil || input["actions"] == .null { input.removeValue(forKey: "expect") }
+        for key in ToolNameAliases.retiredAppKeys where input[key] == .null { input.removeValue(forKey: key) }
+        if let refused = Self.doorRetired(ToolNameAliases.retiredKeys(in: input)) { return refused }
         if case .array(let steps)? = input["actions"], let found = input["find"], found != .null {
             input["actions"] = .array(steps + [.object(["find": found])])
             input.removeValue(forKey: "find")
         }
-        let deed = input["actions"] != nil && input["actions"] != .null
-        let scripted = input["script"].map { $0 != .null && $0 != .string("") } ?? false
-        let valid = deed || scripted ? ToolNameAliases.appDoorKeys.union(ToolNameAliases.appDeedKeys) : ToolNameAliases.appDoorKeys
+        let valid = ToolNameAliases.appDoorKeys
         let stray = input.keys.filter { !valid.contains($0) && !$0.hasPrefix("__") }.sorted()
         if !stray.isEmpty {
             if stray.count == 1, action.isEmpty, let key = stray.first, let value = input[key],
@@ -361,38 +331,26 @@ extension AppToolExecutor {
                 return correction
             }
             return Self.doorRefusal("unknown_key",
-                "app takes no \(stray.joined(separator: ", ")). Its keys are page, item, action, args, actions, preview, "
-                + "expected_version, because, find, script and step. then_say and with go beside actions, a script, or an action with its expect; "
-                + "expect goes beside that action or on a step inside actions. "
-                + "For batch closing words, only a read used in a later step's argument or address may omit expect. An action's own arguments go inside args, "
-                + "or beside action when the call has no args. Nothing was read or done.",
-                remedy: "correct_arguments", "Use the keys listed in valid.",
+                "app takes no \(stray.joined(separator: ", ")). Nothing was read or done.",
+                remedy: "correct_arguments", "Use only the keys in valid; an action's own arguments go inside args.",
                 extra: ["unrecognised": .array(stray.map(JSONValue.string)), "valid": .array(valid.sorted().map(JSONValue.string))])
         }
-        if let named = input["step"], named != .null, ToolNameAliases.stepWords("app", input: .object(input)) == nil,
-           ToolNameAliases.doorCall("app", input)["step"] != nil {
-            return Self.doorRefusal("bad_step",
-                "step names this step in your own words, as the user sees it in your steps: one line of at most "
-                + "\(ToolNameAliases.stepLimit) characters. Nothing was read or done.",
-                remedy: "correct_arguments", "Give step a short line, or leave it out.",
-                extra: ["argument_path": .string("step"), "given": .string(String((named.stringValue ?? "").prefix(ToolNameAliases.stepLimit)))])
-        }
         if let entries = input["actions"], entries != .null {
-            let beside = input.filter { $0.key != "actions" && $0.value != .null }
+            let beside = input.filter { !["actions", "say"].contains($0.key) && $0.value != .null }
             guard case .array(let list) = entries,
-                  beside.keys.allSatisfy({ $0.hasPrefix("__") || ["preview", "expected_version", "because", "step"].contains($0)
-                      || ToolNameAliases.appDeedKeys.contains($0) }) else {
-                let found = try Self.doorBatchAdvice(entries, input: input)
-                let advice = found.objectValue.map { JSONValue.object(MacInjectionArgRedaction.redacted(tool: "app", input: $0, turn: turn)) } ?? found
+                  beside.keys.allSatisfy({ $0.hasPrefix("__") || ["preview", "expected_version", "because", "step"].contains($0) }) else {
+                let corrected = Self.doorBatchCorrection(entries, input: input).map {
+                    MacInjectionArgRedaction.redacted(tool: "app", input: $0, turn: turn)
+                }
                 return Self.doorRefusal("invalid_actions",
-                    "actions is a list of app calls ({action, args}, {page[, item]} or {item}, each may add expect, as, cleanup and step) "
-                    + "and takes only preview, expected_version, because, step, then_say and with beside it. Nothing was run.",
-                    remedy: "correct_arguments", "Use try_instead's actions call, or its declared shape with your supplied values.",
-                    next: advice.objectValue, extra: ["try_instead": advice])
+                    "actions is a list of app calls ({action, args}, {page[, item]} or {item}, each may add step and say) "
+                    + "and takes only preview, expected_version, because, step and say beside it. Nothing was run.",
+                    remedy: "correct_arguments", corrected == nil ? "Send the batch again in that form." : "Make next_call instead.",
+                    next: corrected)
             }
             return try await doorMany(list, base: beside, turn: turn, execution: execution)
         }
-        if let value = input["script"], value != .null, value != .string("") {
+        if let value = input["script"] {
             guard action.isEmpty else {
                 return Self.doorRefusal("action_and_script",
                     "app takes an action or a script, not both. Nothing was run.", remedy: "correct_arguments",
@@ -402,7 +360,8 @@ extension AppToolExecutor {
                 return Self.doorRefusal("invalid_script", "script must be a JavaScript function body. Nothing was run.",
                     remedy: "correct_arguments", "Use script:\"return [app.files.list({path:'docs'}), app.desk.read({})];\".")
             }
-            return await doorScriptClosing(script, input: input, surface: surface, turn: turn, execution: execution)
+            return Self.previewApproval(await doorScript(script, input: input, surface: surface, turn: turn, execution: execution),
+                                        preview: input["preview"] == .bool(true))
         }
         route.input = input
         return nil

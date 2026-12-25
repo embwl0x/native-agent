@@ -2,44 +2,26 @@ import Foundation
 import AppKit
 import SwiftUI
 import NativeAgentShared
-import UniformTypeIdentifiers
-// Blueprint: | `ChatClipboardAndAttachmentSupport.swift` | Picker, paste and drop transfers held in the draft while the body validates them; capture acts |
+// Blueprint: | `ChatClipboardAndAttachmentSupport.swift` | Picker, paste, drop and handed-over transfers held in the draft while the body validates them |
 
 extension FaceAttachment {
-    var isPreparing: Bool { bytes == nil && resource == nil }
+    var isPreparing: Bool { local == nil && bytes == nil && resource == nil }
+    var askedBack: String { name + " isn’t attached. Remove it or attach it again to send." }
 }
 
 extension NativeAgentShared.ChatAttachmentTypeResolver {
     static let attachmentTypeIdentifiers = ["public.file-url", "public.image"]
 
-    @MainActor
-    static func sendScreenshot(
-        _ draft: ComposerSnapshot, client: any FaceClient, canSubmit: () -> Bool,
-        submit: @MainActor (String, [FaceAttachment]) async -> AppModel.ChatTurnAcceptance,
-        accepted: (String) -> Void, showToast: (String) -> Void
-    ) async {
-        do {
-            let id = UUID()
-            let attachment = try admittedAttachment(try await client.act(.captureScreen), id: id.uuidString, warning: showToast)
-            guard canSubmit() else { return }
-            let prompt = draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "Look at this screenshot and tell me what you see." : draft.text
-            switch await submit(prompt, draft.attachments + [attachment]) {
-            case .accepted(let session, _): accepted(session)
-            case .rejected(let message): showToast(message)
-            }
-        } catch { showToast(error.localizedDescription) }
-    }
-
-    static func admittedAttachment(_ reply: FaceActReply, id: String, warning: (String) -> Void) throws -> FaceAttachment {
+    static func admittedAttachment(_ reply: FaceActReply, id: String? = nil, warning: (String) -> Void) throws -> FaceAttachment {
         switch reply {
         case .artifact(let artifact):
-            guard artifact.bytes != nil || artifact.resource != nil else {
-                throw WireFailure(code: "attachment_missing", message: "The attachment reply has no bytes or resource.", cause: nil, effects: .unknown)
+            if let local = artifact.local, id == nil || local.id == id, local.local != nil { return local }
+            guard let id, let bytes = artifact.bytes else {
+                throw WireFailure(code: "attachment_missing", message: "I couldn’t prepare that attachment.", cause: nil, effects: .unknown)
             }
             if !artifact.warnings.isEmpty { warning(artifact.warnings.joined(separator: "\n")) }
             return FaceAttachment(id: id, name: artifact.name, mimeType: artifact.mimeType,
-                                  byteCount: artifact.bytes?.count ?? 0, resource: artifact.resource, bytes: artifact.bytes)
+                                  byteCount: bytes.count, resource: nil, bytes: bytes)
         case .refused(let failure), .failed(let failure): throw failure
         default:
             throw WireFailure(code: "attachment_reply_mismatch", message: "I did not return a validated attachment.", cause: nil, effects: .unknown)
@@ -48,45 +30,25 @@ extension NativeAgentShared.ChatAttachmentTypeResolver {
 
     @MainActor
     static func ingest(
-        _ attachment: FaceAttachment, appModel: AppModel, showWarning: (String) -> Void
+        _ attachment: FaceAttachment, appModel: AppModel, sessionId: String
     ) async throws -> FaceAttachment {
-        let reply = try await appModel.chatAct(.ingestAttachment(AttachmentTransfer(attachment: attachment)))
-        return try admittedAttachment(reply, id: attachment.id, warning: showWarning)
+        let reply = try await appModel.checkedFaceAct(.ingestAttachment(AttachmentTransfer(attachment: attachment)))
+        return try admittedAttachment(reply, id: attachment.id, warning: { appModel.composerDraft(for: sessionId).notes.show($0) })
     }
 
     @MainActor
     static func pickFileToAttach(
-        attachFile: @escaping @MainActor (URL) -> Void,
-        showToast: @escaping @MainActor (String) -> Void,
-        emptySelectionMessage: String? = nil
+        for appModel: AppModel, sessionId: String
     ) {
         Task {
-            guard let urls = await pickAttachmentFiles() else { return }
-            if urls.isEmpty, let emptySelectionMessage { showToast(emptySelectionMessage) }
-            for url in urls { attachFile(url) }
+            for url in await pickAttachmentFiles() ?? [] { attachLocalFile(url, to: appModel, sessionId: sessionId) }
         }
-    }
-
-    static func imageType(in identifiers: [String]) -> String? {
-        identifiers.first { imageMIME($0) != nil }
     }
 
     nonisolated static func loadProviderData(
         _ provider: NSItemProvider, type: String, completion: @escaping @Sendable (Data?, String?) -> Void
     ) {
         provider.loadDataRepresentation(forTypeIdentifier: type) { data, error in completion(data, error?.localizedDescription) }
-    }
-
-    static func imageMIME(_ identifier: String) -> String? {
-        switch identifier {
-        case "public.png": "image/png"
-        case "public.jpeg": "image/jpeg"
-        case "public.tiff": "image/tiff"
-        case "public.heic": "image/heic"
-        case "com.compuserve.gif": "image/gif"
-        case "org.webmproject.webp": "image/webp"
-        default: nil
-        }
     }
 
     @MainActor
@@ -102,7 +64,7 @@ extension NativeAgentShared.ChatAttachmentTypeResolver {
 
     @MainActor
     static func attachProviders(
-        _ providers: [NSItemProvider], appModel: AppModel, sessionId: String, showToast: @escaping @MainActor (String) -> Void
+        _ providers: [NSItemProvider], appModel: AppModel, sessionId: String
     ) {
         for provider in providers {
             if provider.hasItemConformingToTypeIdentifier("public.file-url") {
@@ -115,71 +77,82 @@ extension NativeAgentShared.ChatAttachmentTypeResolver {
                             appModel.failChatAttachment(held, because: failure ?? "Couldn't read the attached file")
                             return
                         }
-                        prepareLocalFile(url, held: held, appModel: appModel, showToast: showToast)
+                        prepareLocalFile(url, held: held, appModel: appModel, sessionId: sessionId)
                     }
                 }
             } else if let type = imageType(in: provider.registeredTypeIdentifiers), let mime = imageMIME(type) {
                 let held = appModel.holdChatAttachment(name: "Attached image", mimeType: mime, in: sessionId)
                 loadProviderData(provider, type: type) { data, failure in
                     Task { @MainActor in
-                        do {
-                            guard failure == nil, let data else {
-                                throw WireFailure(code: "attachment_unreadable", message: failure ?? "Couldn't read the attached image",
-                                                  cause: nil, effects: .none)
-                            }
-                            let attachment = FaceAttachment(id: held, name: "Attached image", mimeType: mime,
-                                                            byteCount: data.count, resource: nil, bytes: data)
-                            let ready = try await ingest(attachment, appModel: appModel, showWarning: showToast)
-                            appModel.settleChatAttachment(held, as: ready)
-                        } catch {
-                            appModel.failChatAttachment(held, because: error.localizedDescription)
+                        guard failure == nil, let data else {
+                            appModel.failChatAttachment(held, because: failure ?? "Couldn't read the attached image")
+                            return
                         }
+                        await admit(FaceAttachment(id: held, name: "Attached image", mimeType: mime, byteCount: data.count, resource: nil, bytes: data),
+                                    appModel: appModel, sessionId: sessionId)
                     }
                 }
-            } else { showToast("Attach an image or a supported file") }
+            } else { appModel.composerDraft(for: sessionId).notes.show("I can take a file or folder.") }
         }
+    }
+
+    @MainActor
+    @discardableResult
+    static func attachPicture(_ picture: FaceAttachment, to appModel: AppModel, sessionId: String) -> String {
+        if picture.local != nil {
+            appModel.chatPendingAttachments[sessionId, default: []].append(picture)
+            appModel.picture.keepWords(in: sessionId)
+            return picture.id
+        }
+        var held = picture
+        held.id = appModel.holdChatAttachment(name: picture.name, mimeType: picture.mimeType, in: sessionId)
+        Task { [held] in await admit(held, appModel: appModel, sessionId: sessionId) }
+        return held.id
+    }
+
+    @MainActor
+    private static func admit(_ attachment: FaceAttachment, appModel: AppModel, sessionId: String) async {
+        do {
+            let ready = try await ingest(attachment, appModel: appModel, sessionId: sessionId)
+            appModel.settleChatAttachment(attachment.id, as: ready)
+        } catch { appModel.failChatAttachment(attachment.id, because: error.localizedDescription) }
     }
 
     @MainActor
     static func pickAttachmentFiles() async -> [URL]? {
         let panel = NSOpenPanel()
-        panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.image, .pdf, .plainText, .text, .data]
-        panel.prompt = "Attach"; panel.message = "Choose an image or document to attach to your chat."
+        panel.canChooseFiles = true; panel.canChooseDirectories = true; panel.allowsMultipleSelection = true
+        panel.prompt = "Attach"; panel.message = "Choose files or folders to attach to your chat."
         return (try? await FaceNativePanel.choose(panel)) == .OK ? panel.urls : nil
     }
 
     @MainActor
     static func attachLocalFile(
-        _ url: URL, to appModel: AppModel, sessionId: String, showToast: @escaping @MainActor (String) -> Void
+        _ url: URL, to appModel: AppModel, sessionId: String
     ) {
-        guard let kind = typeAndMime(forExtension: url.pathExtension) else { showToast("Unsupported file type"); return }
+        let kind = anyTypeAndMime(forExtension: url.pathExtension)
         let held = appModel.holdChatAttachment(name: url.lastPathComponent, mimeType: kind.mime, in: sessionId)
-        prepareLocalFile(url, held: held, appModel: appModel, showToast: showToast)
+        prepareLocalFile(url, held: held, appModel: appModel, sessionId: sessionId)
     }
 
     @MainActor
     private static func prepareLocalFile(
-        _ url: URL, held: String, appModel: AppModel, showToast: @escaping @MainActor (String) -> Void
+        _ url: URL, held: String, appModel: AppModel, sessionId: String
     ) {
         Task {
             do {
-                guard let kind = typeAndMime(forExtension: url.pathExtension) else {
-                    throw WireFailure(code: "attachment_unsupported", message: "Unsupported file type", cause: nil, effects: .none)
-                }
+                let kind = anyTypeAndMime(forExtension: url.pathExtension)
                 let (grant, size) = try await Task.detached(priority: .userInitiated) {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                    let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                    let facts = try url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+                    let size = facts.isDirectory == true ? 0 : facts.fileSize ?? 0
                     return (ResourceGrant(id: UUID(), name: url.lastPathComponent,
                                           bookmark: try url.bookmarkData(), writable: false), size)
                 }.value
                 let attachment = FaceAttachment(id: held, name: grant.name, mimeType: kind.mime,
                                                 byteCount: size, resource: grant, bytes: nil)
-                let ready = try await ingest(attachment, appModel: appModel, showWarning: showToast)
-                if appModel.settleChatAttachment(held, as: ready) {
-                    showToast("Attached " + grant.name)
-                }
+                await admit(attachment, appModel: appModel, sessionId: sessionId)
             } catch {
                 appModel.failChatAttachment(held, because: error.localizedDescription)
             }

@@ -40,6 +40,7 @@ public enum MacChatTurnLifecycleReducer {
                 phase: activity.phase,
                 detail: activity.actionSummary,
                 title: activity.title,
+                link: activity.link,
                 delegateName: activity.delegateDisplayName,
                 outcome: activity.outcome,
                 callName: activity.source == .toolUse ? activity.callName : nil,
@@ -62,6 +63,8 @@ public enum MacChatTurnLifecycleReducer {
             nextReplyTextSettled = state.replyTextSettled
             nextPresentation = TurnPresentationReducer.recordMovement(
                 state.presentation, writing: writing, at: input.occurredAt, additionalRedactor: additionalRedactor)
+        case .thinking:
+            nextPresentation = TurnPresentationReducer.recordThinking(state.presentation, at: input.occurredAt)
         case .retrying(let action):
             nextPresentation = lifecycle(
                 state.presentation,

@@ -56,13 +56,6 @@ package enum PersonaTemplates {
 
 ## Working Relationship
 - {{NAME}} is working with {{USER_NAME}}.
-- {{USER_NAME}}'s preferences, habits, and corrections will be recorded here as the relationship develops.
-
-## Known Preferences
-- (Fill in as {{NAME}} learns what {{USER_NAME}} values, how they work, what to watch out for.)
-
-## Corrections to Remember
-- (Populated over time from conversation feedback.)
 
 """
 

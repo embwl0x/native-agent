@@ -77,11 +77,10 @@ public final class MemoryFacade {
     @ObservationIgnored private let statusesRead = LatestRead()
     @ObservationIgnored private let proposalsRead = LatestRead()
 
-    @discardableResult
-    public func refreshMemories() async throws -> [MindCore.MemoryRecord] {
-        try await activeMemories()
+    public func refreshMemories() async throws {
+        let reading = try await MemoryStore.resolvedStorage(dataRoot: dataRoot).searchable()
+        if let issue = reading.unread[.kept] { throw MemoryStorageError.databaseUnavailable(issue) }
     }
-    public var totalCount: Int? { status?.counts?.active }
     public private(set) var diagnostics: MemoryV2NativeStackSnapshot = .empty
     public private(set) var diagnosticsCheckedAt: Date?
     public private(set) var proposals: [ProposalRecord] = [] {
@@ -167,6 +166,15 @@ public final class MemoryFacade {
         }
     }
 
+    @concurrent nonisolated func todayPlans(_ day: Date, calendar: Calendar) async throws -> [MemoryPlan] {
+        try await checkPageObservation(.plans)
+        let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
+        let standing = try await storage.standingPlans(at: day).filter { plan in
+            plan.broke != nil || plan.due.map { calendar.isDate($0.at, inSameDayAs: day) } != false
+        }
+        return try await (standing + storage.plansEnded(on: day, calendar: calendar)).filter { $0.speaker == CognitiveCare.ownerKey }
+    }
+
     public func refreshDiagnostics() async {
         _ = await diagnosticsRead.read {
             await MemoryV2NativeStackSnapshot.load(dataRoot: dataRoot)
@@ -176,23 +184,17 @@ public final class MemoryFacade {
         }
     }
 
-    @concurrent public nonisolated func activeMemories(ids: [String]? = nil, limit: Int? = 200) async throws -> [MindCore.MemoryRecord] {
+    @concurrent public nonisolated func activeMemories(ids: [String]? = nil) async throws -> [MindCore.MemoryRecord] {
         let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
-        let stored: [StoredMemory]
         if let ids {
             let rows = try await storage.memories(ids: ids)
             let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
-            stored = ids.compactMap { byID[$0] }.filter {
-                $0.status == "active" && !MemoryLifecycle.recallExcluded.contains($0.lifecycle)
-            }
-        } else {
-            let newest = try await storage.listMemories(persona: nil, status: "active", limit: limit, keepingGraduated: true)
-            let pinned = try await limit == nil ? [] : storage.listMemories(persona: nil, status: "active", keepingGraduated: true, pinnedOnly: true)
-            let shown = Set(newest.map(\.id))
-            stored = newest + pinned.filter { !shown.contains($0.id) }
+            let now = Date()
+            return ids.compactMap { byID[$0] }.filter { $0.isHeld(at: now) }.map(MindCore.MemoryRecord.init(stored:))
         }
         let now = Date()
-        return stored.filter { MemoryRecallScoring.hasStarted(validFrom: $0.validFrom, at: now) }
+        return try await storage.listMemories(persona: nil, status: "active", keepingGraduated: true)
+            .filter { MemoryRecallScoring.hasStarted(validFrom: $0.validFrom, at: now) }
             .map(MindCore.MemoryRecord.init(stored:))
     }
 
@@ -208,7 +210,7 @@ public final class MemoryFacade {
         })
     }
 
-    @concurrent private nonisolated func readProposals(status: String) async throws -> [ProposalRecord] {
+    @concurrent nonisolated func readProposals(status: String) async throws -> [ProposalRecord] {
         let storage = try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
         return try await storage.listProposals(status: status)
             .filter { status != "pending" || MemoryStore.awaitsReview(content: $0.content, metadata: $0.metadata) }
@@ -292,14 +294,7 @@ public final class MemoryFacade {
         let prior = selected.lastSuccessful
         let reading = await selected.read.read { () -> (String?, [MindCore.MemoryRecord]?, String?, [String]) in
             do {
-                let response = try await recallForSearch(trimmed)
-                var seen = Set<String>()
-                let hitIDs = response.hits.compactMap { hit -> String? in
-                    guard case .object(let obj)? = hit.extras,
-                          case .string(let id)? = obj["id"], seen.insert(id).inserted else { return nil }
-                    return id
-                }
-                let records = try await activeMemories(ids: hitIDs)
+                let records = try await memories(meaning: trimmed)
                 return (trimmed, records, nil, recordingUsage ? records.map(\.id) : [])
             } catch {
                 let retained = prior.map { " Previous results for ‘\($0.query)’ are retained." } ?? ""
@@ -321,8 +316,13 @@ public final class MemoryFacade {
         return MemorySearchReading(query: trimmed, records: reading.2 == nil ? reading.1 : nil, issue: reading.2)
     }
 
-    private nonisolated func recallForSearch(_ query: String) async throws -> MemoryV2RecallResponse {
-        try await resolveOwner().recall(MemoryV2RecallRequest(text: query, topK: 50, persona: nil), recordingUsage: false)
+    @concurrent nonisolated func memories(meaning query: String) async throws -> [MindCore.MemoryRecord] {
+        let response = try await resolveOwner().recall(MemoryV2RecallRequest(text: query, topK: 50, persona: nil, past: true), recordingUsage: false)
+        var seen = Set<String>()
+        return try await activeMemories(ids: response.hits.compactMap { hit -> String? in
+            guard case .object(let fields)? = hit.extras, case .string(let id)? = fields["id"], seen.insert(id).inserted else { return nil }
+            return id
+        })
     }
 
     private nonisolated func recordSearchHits(ids: [String]) async {

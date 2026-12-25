@@ -4,7 +4,7 @@ import GRDB
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MemoryStorage+Dreams.swift` | Dreams held in mind: each dream a row, published with the night's boundary in one transaction, rested in place, and the earlier diary's one Arrival |
+// Blueprint: | `MemoryStorage+Dreams.swift` | Dreams held in mind: each dream a row, published with the night's boundary and how far it read the memories in one transaction, rested in place, and the earlier diary's one Arrival |
 
 extension MemoryStorage {
     public struct Dream: Sendable, Equatable {
@@ -15,13 +15,41 @@ extension MemoryStorage {
         public let rested: Bool
     }
 
-    public func dreamBoundary() async throws -> (lastDreamedAt: Date, materialThrough: Date?)? {
+    public typealias DreamBoundary = (lastDreamedAt: Date, materialThrough: Date?, memoriesThrough: Int64?, exchangesSince: Double?)
+
+    static let boundDreamMemoriesSQL = """
+        UPDATE dream_boundary SET memories_through = COALESCE((
+            SELECT MAX(d.seq) FROM dream_memories d JOIN memories m ON m.id = d.memory_id
+            WHERE julianday(m.updated_at) <= julianday(COALESCE(material_through, last_dreamed_at))), 0)
+        WHERE memories_through IS NULL
+        """
+
+    package func dreamMemories(after seq: Int64) async throws -> [(seq: Int64, memory: MemoryRecord)] {
+        try await dbPool.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT d.seq AS dream_seq, m.* FROM dream_memories d JOIN memories m ON m.id = d.memory_id WHERE d.seq > ? ORDER BY d.seq
+                """, arguments: [seq]).map { row -> (seq: Int64, memory: MemoryRecord) in
+                    (try row.decode(forColumn: "dream_seq"), MemoryRecord(stored: try Self.decodeMemory(row)))
+                }
+        }
+    }
+
+    public func dreamBoundary() async throws -> DreamBoundary? {
         try await dbPool.read { db in try Self.dreamBoundary(in: db) }
+    }
+
+    package func dreamExchanges() async throws -> [String: String] {
+        try await dbPool.read { db in
+            try Row.fetchAll(db, sql: "SELECT source, revision FROM dream_exchanges").reduce(into: [:]) {
+                $0[$1["source"] as String] = $1["revision"] as String
+            }
+        }
     }
 
     public func publishDream(
         name: String, day: String, text: String, previous: String?, identity: String,
-        consumedThrough: Date, materialThrough: Date?
+        consumedThrough: Date, materialThrough: Date?, memoriesThrough: Int64?,
+        exchangesSince: Double? = nil, exchanges: [String: String]? = nil
     ) async throws {
         let written = try await dbPool.write { db -> Bool in
             let published = try String.fetchAll(db, sql: "SELECT text FROM dreams WHERE day = ?", arguments: [day])
@@ -39,16 +67,26 @@ extension MemoryStorage {
                         """,
                     arguments: [name, day, text, NativeTimestampFormat.fractionalZulu(Date())])
             }
+            if !published, let exchanges {
+                let record = try db.cachedStatement(sql: """
+                    INSERT INTO dream_exchanges(source, revision) VALUES (?, ?)
+                    ON CONFLICT(source) DO UPDATE SET revision = excluded.revision
+                    """)
+                for (source, revision) in exchanges { try record.execute(arguments: [source, revision]) }
+            }
             let saved = try Self.dreamBoundary(in: db)
             let mark = saved.map { max($0.lastDreamedAt, consumedThrough) } ?? consumedThrough
             let material = [saved?.materialThrough, materialThrough].compactMap { $0 }.max()
+            let memories = [saved?.memoriesThrough, memoriesThrough].compactMap { $0 }.max()
             try db.execute(
                 sql: """
-                    INSERT INTO dream_boundary (id, last_dreamed_at, material_through) VALUES (1, ?, ?)
+                    INSERT INTO dream_boundary (id, last_dreamed_at, material_through, memories_through, exchanges_since) VALUES (1, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
-                        last_dreamed_at = excluded.last_dreamed_at, material_through = excluded.material_through
+                        last_dreamed_at = excluded.last_dreamed_at, material_through = excluded.material_through,
+                        memories_through = excluded.memories_through, exchanges_since = excluded.exchanges_since
                     """,
-                arguments: [NativeTimestampFormat.fractionalZulu(mark), material.map(NativeTimestampFormat.fractionalZulu)])
+                arguments: [NativeTimestampFormat.fractionalZulu(mark), material.map(NativeTimestampFormat.fractionalZulu), memories,
+                            saved?.exchangesSince ?? exchangesSince])
             return !published
         }
         if written { await Self.publishDreams(name, reason: "dream_published") }
@@ -122,16 +160,13 @@ extension MemoryStorage {
     }
 
     public static func removeDreams(fromCopyAt database: URL) throws {
-        let queue = try DatabaseQueue(path: database.path)
+        let queue = try openCopy(at: database)
         try queue.write { db in
             guard try db.tableExists("dreams") else { return }
-            try db.execute(sql: "DELETE FROM dreams; DELETE FROM dream_boundary")
+            try db.execute(sql: "DELETE FROM dreams; DELETE FROM dream_boundary; DELETE FROM dream_exchanges")
         }
         try queue.writeWithoutTransaction { db in try db.execute(sql: "VACUUM") }
         try queue.close()
-        for suffix in ["-wal", "-shm"] where FileManager.default.fileExists(atPath: database.path + suffix) {
-            try FileManager.default.removeItem(atPath: database.path + suffix)
-        }
     }
 
     static func arriveDreams(in db: Database, dataRoot: URL) throws {
@@ -184,6 +219,7 @@ extension MemoryStorage {
             try db.execute(
                 sql: "INSERT OR IGNORE INTO dream_boundary (id, last_dreamed_at, material_through) VALUES (1, ?, ?)",
                 arguments: [last, material.map(NativeTimestampFormat.fractionalZulu)])
+            try db.execute(sql: boundDreamMemoriesSQL)
         }
         try db.execute(sql: "INSERT INTO memory_metadata (key, value) VALUES ('dreams_arrived', 1)")
     }
@@ -194,8 +230,9 @@ extension MemoryStorage {
         return stem == day || stem.dropFirst(10).first == "_" ? day : nil
     }
 
-    private static func dreamBoundary(in db: Database) throws -> (lastDreamedAt: Date, materialThrough: Date?)? {
-        guard let row = try Row.fetchOne(db, sql: "SELECT last_dreamed_at, material_through FROM dream_boundary WHERE id = 1") else {
+    private static func dreamBoundary(in db: Database) throws -> DreamBoundary? {
+        guard let row = try Row.fetchOne(
+            db, sql: "SELECT last_dreamed_at, material_through, memories_through, exchanges_since FROM dream_boundary WHERE id = 1") else {
             return nil
         }
         let material: String? = row["material_through"]
@@ -204,7 +241,7 @@ extension MemoryStorage {
               material == nil || materialThrough != nil else {
             throw MemoryV2Error.underlying("The dream boundary holds a time that cannot be read.")
         }
-        return (last, materialThrough)
+        return (last, materialThrough, row["memories_through"], row["exchanges_since"])
     }
 
     private static func heldDream(_ row: Row) -> Dream {

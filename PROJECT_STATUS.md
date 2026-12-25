@@ -1,7 +1,7 @@
 # NativeAgent Project Status
 
-This page answers what the checkout implements, which owners to trace, and
-where behavior depends on a live service or surface.
+What the checkout implements, which owners to trace, and where behavior depends on
+a live service or surface.
 
 ## What the checkout does
 
@@ -17,7 +17,7 @@ follows those connections through the Face.
 |---|---|
 | Work and helpers | `DeskStore` holds Desk work. Find helper admission and execution in the [Architecture Blueprint](docs/ARCHITECTURE_BLUEPRINT.md#high-level-flow). See [Desk](docs/DESK.md) and [Session conversations](docs/session-conversations.md). |
 | Growth | `AbilityStore` holds installed executable parts. See the [part contract](docs/skill_manifest_spec.md#the-one-form). |
-| Web search | `WebSearchRoutes` reads the configured SearXNG service. Missing setup returns `searxng_not_configured`. See [One Door](docs/ONE_DOOR.md#extending-the-agents-reach). |
+| Web search | `WebSearchRoutes` asks the configured SearXNG service; without one, Chrome reads the results document. On a Mac with neither, `no_search_route` points to the Mac browser controls. See [One Door](docs/ONE_DOOR.md#extending-the-agents-reach). |
 | Mac presentation | `MainWindowContent` mounts the window shell. See [Where things are](docs/WHERE_THINGS_ARE.md) and [Face Link](Modules/NativeAgentCore/FACE_LINK.md). |
 | iPhone | The companion's `ContentView` presents the phone's places. `iCloudBridge` sends signed requests to the Mac. See [Mobile companion](docs/mobile_companion.md#transport-architecture). |
 | Release inputs | The Mac release reads [`VERSION`](VERSION). The iPhone marketing version is defined in [its project manifest](iOS/NativeAgentMobile/project.yml). See [Release setup](docs/release_setup.md) for signing and distribution. |

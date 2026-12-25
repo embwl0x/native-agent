@@ -9,7 +9,6 @@ import NativeAgentShared
 import SenseCore
 import MindCore
 import MacNerves
-import WidgetKit
 import AppIntents
 import Observation
 import AppKit
@@ -67,39 +66,30 @@ extension AppModel: QuietComposerCommandPort {
     }
     func startQuietSpeech(_ text: String) async -> String? {
         let voice = VoiceOutputController.sharedMessagePlayback
-        await voice.speak(text: text, dataRoot: engine.dataRoot, policy: engine.trust.policy,
-                          loadPolicy: { try await self.engine.trust.load() }, ownerID: "agent.speak")
-        return voice.consumeError(ownerID: "agent.speak")
+        voice.speak(ownerID: "agent.speak", dataRoot: engine.dataRoot, policy: { [engine] in
+            if let policy = engine.trust.policy { return policy }
+            return try await engine.trust.load()
+        }, text: { text })
+        await voice.untilSounding(ownerID: "agent.speak")
+        return voice.failure(ownerID: "agent.speak")
     }
     func writeQuietScratch(key: String, value: String, sessionId: String) async -> (succeeded: Bool, agentMessage: String) {
         let result = await writeScratch(key: key, value: value, sessionId: sessionId)
         return (result.succeeded, result.agentMessage)
     }
-    func quietComposerPresentationState(sessionID: String) async -> [String: JSONValue] {
+    func quietComposerState(sessionID: String, draft: String, attachments: [String], onScreen: Bool, openCard: String?,
+                            paneRows: [String]) async -> ComposerState {
         let projection = await engine.providers.refreshSession(sessionID)
         let routing = QuietComposerCommands.Routing(appModel: self, sessionID: sessionID, presentation: projection.controls)
-        var body: [String: JSONValue] = [
-            "provider": .string(routing.routeChoice?.provider ?? ""),
-            "model": .string(routing.routeChoice?.model ?? ""),
-            "model_word": .string(routing.modelWord),
-            "think": .string(routing.routeChoice?.reasoningEffort ?? ""), "think_word": .string(routing.effortWord),
-            "think_choices": .array(routing.efforts.map { .string($0.id) }), "fast": .bool(routing.fastIsOn),
-            "trust_word": .string(routing.trustWord), "persona": .string(chatPersona),
-            "open_card": .null,
-        ]
-        if !sessionID.isEmpty, let status = projection.context {
-            let usage = ContextFillPresentation.usage(status)
-            body["ring_fraction"] = .double(usage.fillFraction)
-            if let percent = Int64(exactly: usage.percent.rounded()) {
-                body["ring_percent"] = .int(percent)
-            } else {
-                body["ring_percent"] = .string(String(format: "%.0f", usage.percent.rounded()))
-            }
-            body["context_used_tokens"] = .int(Int64(status.used_tokens))
-            body["context_budget_tokens"] = .int(Int64(status.budget))
-            body["context_measurement_source"] = status.context_mode.map(JSONValue.string) ?? .null
-        }
-        return body
+        let status = sessionID.isEmpty ? nil : projection.context
+        return ComposerState(
+            sessionID: sessionID, draft: draft, attachments: attachments, busy: ChatSessionCommands.isRunning(sessionID, self), onScreen: onScreen,
+            openCard: openCard, provider: routing.routeChoice?.provider ?? "", model: routing.routeChoice?.model ?? "", modelWord: routing.modelWord,
+            think: routing.routeChoice?.reasoningEffort ?? "", thinkWord: routing.effortWord, thinkChoices: routing.efforts.map(\.id),
+            fast: routing.fastIsOn, trustWord: routing.trustWord, persona: chatPersona,
+            contextPercent: status.flatMap { Int(exactly: ContextFillPresentation.usage($0).percent.rounded()) },
+            contextUsedTokens: status?.used_tokens, contextBudgetTokens: status?.budget, contextMeasurementSource: status?.context_mode,
+            paneRows: paneRows)
     }
 }
 

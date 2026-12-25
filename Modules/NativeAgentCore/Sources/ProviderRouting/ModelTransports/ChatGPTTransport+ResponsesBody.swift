@@ -42,11 +42,21 @@ extension ChatGPTTransport {
             input.insert(.system(segments.stable), at: 0)
         }
         var inputItems: [[String: Any]] = []
+        var sent = ReasoningTally()
         for m in input {
             let hasImage = m.content.contains { if case .image = $0 { return true }; return false }
-            var content: [[String: Any]] = []
+            var content: [WireBody.Block] = []
+            var thoughts: [(thought: LLMReasoning, item: [String: Any])] = []
+            func flushThoughts() {
+                for held in thoughts {
+                    inputItems.append(held.item)
+                    sent.add(held.thought)
+                }
+                thoughts.removeAll()
+            }
             func flushContent() {
                 guard !content.isEmpty else { return }
+                flushThoughts()
                 inputItems.append([
                     "type": "message",
                     "role": Self.responsesRole(m.role),
@@ -57,10 +67,11 @@ extension ChatGPTTransport {
             for block in m.content {
                 switch block {
                 case .text(let t):
-                    content.append(["type": Self.responsesTextType(m.role), "text": t])
+                    content.append(try WireBody.Block(["type": Self.responsesTextType(m.role), "text": t]))
                     if !hasImage { flushContent() }
                 case .toolUse(let id, let name, let inputJSON):
                     flushContent()
+                    flushThoughts()
                     let argsStr = try checkedProviderJSONText(inputJSON, owner: "Recorded tool call \(name) (\(id))")
                     inputItems.append([
                         "type": "function_call",
@@ -76,14 +87,18 @@ extension ChatGPTTransport {
                         "output": providerToolResultContent(content, isError: isError),
                     ])
                 case .image(let mediaType, let base64, _, _):
-                    content.append([
-                        "type": "input_image",
-                        "image_url": "data:\(mediaType);base64,\(base64)",
-                    ])
+                    content.append(try WireBody.Block(image: .responses, media: mediaType, base64: base64, call: call,
+                        object: ["type": "input_image", "image_url": "data:\(mediaType);base64,\(base64)"]))
+                case .reasoning(let thought):
+                    flushContent()
+                    guard thought.provider == transport.route, thought.model == model,
+                          let item = try JSONSerialization.jsonObject(with: thought.item) as? [String: Any] else { continue }
+                    thoughts.append((thought, item))
                 }
             }
             flushContent()
         }
+        LLMCallTraceRecorder.recordReasoningSent(sent)
         var body: [String: Any] = [
             "model": model,
             "store": false,
@@ -102,6 +117,9 @@ extension ChatGPTTransport {
             supportedEfforts: supportedEfforts, ultraEffort: ultraEffort,
             supportsFast: supportsFast, call: call
         )
+        if supportedEfforts?.isEmpty == false, (body["reasoning"] as? [String: Any])?["effort"] as? String != "none" {
+            body["include"] = ["reasoning.encrypted_content"]
+        }
         OpenAIExecutionControls.applyPromptCacheKey(to: &body, call: call, includesConversationScope: true)
         if let tools, !tools.isEmpty {
             var toolList: [[String: Any]] = []

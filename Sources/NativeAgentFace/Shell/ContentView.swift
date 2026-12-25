@@ -3,30 +3,38 @@ import SwiftUI
 import AppKit
 import NativeAgentShared
 
-// Blueprint: | `ContentView.swift` | `ContentView`: shell, scene navigation, first-run and window navigation |
+// Blueprint: | `ContentView.swift` | `ContentView`: the place the user is at, taken from the window it takes over from (`KeptPlace`), the view it is shown in, first run and window navigation |
+
+private struct KeptPlace: ViewModifier {
+    @Binding var selection: String
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: WindowSuccession.shared.place, initial: true) { _, place in
+                guard let place else { return }
+                selection = place
+                WindowSuccession.shared.place = nil
+            }
+            .onChange(of: selection) { _, place in WindowSuccession.shared.isAt(place) }
+    }
+}
 
 struct ContentView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(AppModel.self) private var appModel
     @SceneStorage("selection") private var selectionRaw = SidebarItem.chat.rawValue
-    @FacePreference("nativeagent.showTour") private var showTour = false
     @FacePreference(SimpleViewMode.key) private var viewModeRaw = ""
     @FacePreference(WorkPaneSnapshot.Preferences.sidebarsHiddenKey) private var sidebarsHidden = false
-    private var displayedViewMode: String {
-        showTour && appModel.shellLayout?.value != nil ? SimpleViewMode.advanced : viewModeRaw
-    }
-    private var showsSimpleView: Bool { displayedViewMode == SimpleViewMode.simple || displayedViewMode == SimpleViewMode.hud }
-    private var showsAgentView: Bool { displayedViewMode == SimpleViewMode.agent }
+    private var showsAdvancedView: Bool { viewModeRaw == SimpleViewMode.advanced }
+    private var showsAgentView: Bool { viewModeRaw == SimpleViewMode.agent }
     @State private var didCheckFirstRunOnboarding = false
-    @State private var showFirstRunOnboarding = false
+    @State private var setup: OnboardingWizardState?
+    private var showFirstRunOnboarding: Bool { setup != nil }
     @State private var onboardingFinished = false
-    @State private var firstRunReadError: String?
-    @State private var showCommandPalette = false
+    @State private var palette: CommandPaletteModel?
     @State private var navigationMountID: UUID?
     @State private var chatShortcut: ChatSlashPage?
-    @State private var simplePane: SimpleShellView.Pane = .agent
+    @State private var pane: ShellPane = .agent
     @State private var agentRoom = "home"
-    @State private var tourID = UUID()
     @State private var reach = ShellReach()
 
     private var ownPageID: String? {
@@ -60,11 +68,11 @@ struct ContentView: View {
 
     var body: some View {
         let windowAction = appModel.windowActions.first
-        FacePreferences(keys: ["nativeagent.showTour", SimpleViewMode.key, WorkPaneSnapshot.Preferences.sidebarsHiddenKey], showsLoading: true) { preferenceContent }
+        ShellRoom {
+            if appModel.preferencesAreRead { window }
+            else { ShellLoadingState(text: "Reading preferences…") }
+        }
             .background(ShellFocusKeeper())
-            .onChange(of: viewModeRaw) { old, new in
-                if new == SimpleViewMode.simple, !old.isEmpty, old != new { selectSidebarItem(.chat) }
-            }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
                     ForEach(appModel.windowActionIssues) { issue in
@@ -88,81 +96,28 @@ struct ContentView: View {
             }
     }
 
-    private var preferenceContent: some View {
-        let tourPresented = showTour && appModel.shellLayout?.value != nil
-        let connectorPresented = showsSimpleView && isShowingChat && CardControls.shared.connectorSheet != nil
+    private var window: some View {
+        let connectorPresented = viewModeRaw == SimpleViewMode.simple && isShowingChat && CardControls.shared.connectorSheet != nil
         return ShellRoom {
             Group {
-            if let failure = appModel.settingsViewModeIssue {
-                VStack(spacing: NativeAgentSpacing.lg) {
-                    Text("View unavailable").font(ShellType.title)
-                    Text(failure).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
-                    HStack {
-                        Button("Choose Simple") { viewModeRaw = SimpleViewMode.simple }
-                        Button("Choose Advanced") { viewModeRaw = SimpleViewMode.advanced }
-                        Button("Choose Agent") { viewModeRaw = SimpleViewMode.agent }
-                    }
-                    .font(ShellType.label)
-                    .buttonStyle(.shellPlain)
-                }.padding(NativeAgentSpacing.xl)
-            } else if showsSimpleView {
-                SimpleShellView(pane: $simplePane, shown: shownRow, choose: { chooseSurface($0, pages: $1) }, select: { selectRow($0) })
-                    .faceStage(\.chatStage, shown: !showFirstRunOnboarding)
-                    .task(id: selectionRaw) { await refreshShownPage() }
+            if viewModeRaw == SimpleViewMode.hud, !showFirstRunOnboarding {
+                BehindHUD()
             } else if showsAgentView {
                 AgentScreenView(room: $agentRoom)
             } else {
-            ShellFrame {
-                if !sidebarsHidden {
-                ShellSidebarRail(surface: shownSurface) { chooseSurface($0, pages: $1) }
-                .navigationTitle("NativeAgent")
-                }
-            } detail: {
-                ShellRoom {
-                ChatView()
-                    .faceStage(\.chatStage, shown: isShowingChat && !showFirstRunOnboarding)
-                    .animation(isShowingChat ? NativeAgentMotion.crossfade : nil) {
-                        $0.opacity(isShowingChat ? 1 : 0)
-                    }
-                    .allowsHitTesting(isShowingChat)
-                    .accessibilityHidden(!isShowingChat)
-                    .accessibilityElement(children: isShowingChat ? .contain : .ignore)
-
-                ShellPlacePage(shown: shownRow) { selectRow($0) }
-                }
-                .task(id: selectionRaw) { await refreshShownPage() }
-            }
+                ShellWindow(profile: showsAdvancedView ? SimpleViewMode.advanced : SimpleViewMode.simple, sidebarHidden: sidebarsHidden,
+                            pane: $pane, shown: shownRow, choose: { chooseSurface($0, pages: $1) }, select: { selectRow($0) })
+                    .faceStage(\.chatStage, shown: !showFirstRunOnboarding)
             }
             }
             .environment(\.shellReach, reach)
             .viewModeSwitch(visible: !connectorPresented)
-            .disabled(tourPresented)
-            .accessibilityHidden(tourPresented || showFirstRunOnboarding)
+            .accessibilityHidden(showFirstRunOnboarding)
             .onChange(of: shownRow, initial: true) {
                 reach.last[shownSurface] = shownRow
                 reach.landed(shownRow)
-                ApplicationLifetime.shared.sceneShown()
             }
 
-            ZStack {
-                if showTour, let layout = appModel.shellLayout?.value {
-                    OnboardingTourOverlay(
-                        layout: layout,
-                        onComplete: {
-                            showTour = false
-                        },
-                        onSelectTab: { item in
-                            selectionRaw = item.rawValue
-                        }
-                    )
-                    .id(tourID)
-                    .transition(NativeAgentMotion.fade)
-                }
-            }
-            .animation(
-                Animation.respecting(NativeAgentMotion.standard, reduceMotion: reduceMotion),
-                value: showTour
-            )
         }
         .safeAreaInset(edge: .top, spacing: 0) {
             if case .unavailable = appModel.shellLayout {
@@ -189,46 +144,45 @@ struct ContentView: View {
             }
         }
         .overlay(alignment: .top) {
-            BodyNoticeLane()
-                .padding(.top, NativeAgentSpacing.md)
+            VStack(spacing: 0) {
+                AwayLine()
+                BodyNoticeLane()
+            }
+            .padding(.top, NativeAgentSpacing.md)
         }
+        .modifier(KeptPlace(selection: $selectionRaw))
         .onAppear {
             guard navigationMountID == nil else { return }
             navigationMountID = ApplicationLifetime.shared.mountMainScene(visiblePageInput: {
-                switch displayedViewMode {
+                switch viewModeRaw {
                 case SimpleViewMode.agent: return ["page": .string("agent_view"), "item": .string(agentRoom)]
                 default:
                     if let page = ownPageID { return ["page": .string(page)] }
                     guard let page = QuietPages.shown(activeContentItem)?.id else { return nil }
                     var input: [String: PartFace.Value] = ["page": .string(page)]
-                    if page == "desk", let face = appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self)?.drawnFace {
-                        if let opened = face.opened, case .page("desk", let handle)? = FaceLink(opened.link), let handle {
-                            input["item"] = .string(handle)
-                        } else if let execution = face.sections.first(where: { $0.id == "selected-execution" })?.rows.first?.id,
-                                  execution.hasPrefix("execution-detail:") {
-                            input["item"] = .string("execution:" + execution.dropFirst("execution-detail:".count))
-                        }
+                    if page == "desk", let opened = appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self)?.drawnFace?.opened,
+                       case .page("desk", let handle?)? = FaceLink(opened.link) {
+                        input["item"] = .string(handle)
                     }
                     return input
                 }
             }, landingVisible: {
-                !showFirstRunOnboarding && !(showTour && appModel.shellLayout?.value != nil)
-                    && appModel.settingsViewModeIssue == nil && chatShortcut == nil
+                !showFirstRunOnboarding && chatShortcut == nil
             }, chatIsVisible: {
-                isShowingChat && !showsAgentView && (!showsSimpleView || simplePane == .agent)
-                    && !showFirstRunOnboarding && !(showTour && appModel.shellLayout?.value != nil)
-                    && appModel.settingsViewModeIssue == nil && chatShortcut == nil
-            }, replayTour: {
-                chatShortcut = nil
-                showFirstRunOnboarding = false
-                tourID = UUID()
+                isShowingChat && !showsAgentView && pane == .agent
+                    && !showFirstRunOnboarding && chatShortcut == nil
             }) { destination in
                 applyNavigationDestination(destination)
             }
+            WindowSuccession.shared.isAt(selectionRaw)
+        }
+        .onChange(of: appModel.activeChatSessionId) { left, _ in
+            if !left.isEmpty { pane = .agent }
         }
         .onDisappear {
             guard let navigationMountID else { return }
             ApplicationLifetime.shared.unmountMainScene(id: navigationMountID)
+            WindowSuccession.shared.isAt(nil)
             self.navigationMountID = nil
         }
         .onChange(of: visibleScene, initial: true) { previous, report in
@@ -245,8 +199,8 @@ struct ContentView: View {
         .onChange(of: greetingCanProceed, initial: true) { _, ready in
             guard ready else { return }
             Task {
-                if let message = await appModel.maybeSendFirstRunGreeting(.resumeGreeting) {
-                    appModel.statusText = "The first greeting did not arrive: \(message)."
+                if let message = await appModel.greet() {
+                    appModel.systemToasts.push(error: "The first greeting did not arrive: \(message).")
                 }
             }
         }
@@ -256,59 +210,33 @@ struct ContentView: View {
             if appModel.manualRefreshRequest == requested { appModel.manualRefreshRequest = nil }
         }
         .modifier(FaceObservation(demand: .key(.sessionNavigation)))
-        .sheet(isPresented: $showFirstRunOnboarding) {
-            OnboardingWizard {
-                showFirstRunOnboarding = false
+        .sheet(item: $setup) { state in
+            OnboardingWizard(state: state) {
+                setup = nil
                 Task {
                     selectionRaw = SidebarItem.chat.rawValue
                     await appModel.reloadPersonality()
                     _ = await appModel.refreshForSidebarItem(.chat)
-                    if let message = await appModel.maybeSendFirstRunGreeting() {
-                        appModel.systemToasts.push(error: "Setup finished, but \(message).")
-                    }
                     onboardingFinished = true
                 }
             }
             .interactiveDismissDisabled(true)
         }
-        .alert("Couldn't read setup", isPresented: Binding(
-            get: { firstRunReadError != nil },
-            set: { if !$0 { firstRunReadError = nil } }
-        )) {
-            Button("Retry") {
-                firstRunReadError = nil
-                didCheckFirstRunOnboarding = false
-                Task { await checkFirstRunOnboardingIfNeeded() }
-            }
-            Button("Dismiss", role: .cancel) { firstRunReadError = nil }
-        } message: {
-            Text(firstRunReadError ?? "")
+        .sheet(item: $palette) { model in
+            CommandPaletteView(model: model, isPresented: Binding(get: { palette === model }, set: {
+                if !$0, palette === model { palette = nil }
+            }))
         }
-        .sheet(isPresented: $showCommandPalette) {
-            CommandPaletteView(isPresented: $showCommandPalette)
-        }
-        .onMessage(OpenCommandPaletteRequest.self) { _ in
-            guard !HUDController.shared.isOn, !DeskWindowPresentation.shared.hasMountedEditor else { return }
-            showCommandPalette = true
+        .onMessage(OpenCommandPaletteRequest.self) { request in
+            guard !HUDController.shared.isOn else { return }
+            if let palette { palette.deskOnly = request.deskOnly }
+            else { palette = CommandPaletteModel(deskOnly: request.deskOnly) }
         }
         .onMessage(SkillBuildRequest.self) { message in
-            selectionRaw = SidebarItem.chat.rawValue
+            showChat()
             guard appModel.activeChatSessionId.isEmpty else { return }
-            Task {
-                await appModel.newChatSession()
-                guard !appModel.activeChatSessionId.isEmpty else { return }
-                _ = appModel.requestSkillBuild(starter: message.starter)
-            }
-        }
-        .onMessage(OpenChatDraftRequest.self) { message in
-            selectionRaw = SidebarItem.chat.rawValue
-            let draft = message.draft
-            guard !draft.isEmpty else { return }
-            if appModel.activeChatSessionId.isEmpty { return }
-            if appModel.chatDraft(for: appModel.activeChatSessionId).isEmpty {
-                appModel.injectChatDraft(draft, sessionId: appModel.activeChatSessionId)
-            }
-            HUDController.shared.showChat(focus: true)
+            appModel.startConversation()
+            _ = appModel.requestSkillBuild(starter: message.starter)
         }
     }
 
@@ -317,10 +245,9 @@ struct ContentView: View {
         return false
     }
 
-    private func refreshShownPage() async {
-        appModel.faceRefreshIssue = nil
-        let model = appModel, item = activeContentItem
-        await model.refreshPlace(item)
+    private func showChat() {
+        pane = .agent
+        selectionRaw = SidebarItem.chat.rawValue
     }
 
     private func windowIssue(_ text: String, dismiss: @escaping () -> Void) -> some View {
@@ -335,21 +262,23 @@ struct ContentView: View {
 
     @MainActor
     private func checkFirstRunOnboardingIfNeeded() async {
-        guard !didCheckFirstRunOnboarding else { return }
-        didCheckFirstRunOnboarding = true
-        guard !Task.isCancelled else { return }
+        guard !didCheckFirstRunOnboarding, !Task.isCancelled else { return }
+        let state: OnboardingWizardState
         do {
             let reading = try await appModel.readOnboarding()
             guard !Task.isCancelled else { return }
+            didCheckFirstRunOnboarding = true
             guard reading.disposition.requiresPresentation else { onboardingFinished = true; return }
+            state = OnboardingWizardState(appModel)
+            state.present(reading)
         } catch {
-            guard !Task.isCancelled else { return }
-            firstRunReadError = error.localizedDescription
-            return
+            guard !Task.isCancelled, !appModel.client.bodyLeft else { return }
+            didCheckFirstRunOnboarding = true
+            state = OnboardingWizardState(appModel)
+            state.failed(error, reading: true)
         }
         selectionRaw = SidebarItem.chat.rawValue
-        showTour = false
-        showFirstRunOnboarding = true
+        setup = state
     }
 
     private var greetingCanProceed: Bool {
@@ -369,17 +298,20 @@ struct ContentView: View {
         }
         chatShortcut = nil
         if appModel.facePreference(SimpleViewMode.key, as: String.self) == SimpleViewMode.agent {
-            if case .sidebar(.chat, _) = destination { viewModeRaw = SimpleViewMode.simple }
-            else { viewModeRaw = SimpleViewMode.advanced }
+            switch destination {
+            case .sidebar(.chat, _), .thread: viewModeRaw = SimpleViewMode.simple
+            default: viewModeRaw = SimpleViewMode.advanced
+            }
         }
         switch destination {
         case .chatShortcut: break
         case .ownPage(let page):
             selectionRaw = SurfaceLayout.pagePrefix + page
+        case .thread(let thread):
+            showChat()
+            pane = appModel.openingRun(of: thread)
         case .savedThing(let saved):
             switch saved {
-            case .botReply(let botID, let entryID):
-                Task { await openHelperReply(botID: botID, entryID: entryID) }
             case .dream:
                 appModel.pendingPaletteDestination = saved
                 selectSidebarItem(.dreams)
@@ -391,7 +323,7 @@ struct ContentView: View {
         case .activity(let section):
             applyActivitySection(section)
         case .sidebar(let target, let tab):
-            if target == .chat { simplePane = .agent }
+            if target == .chat { pane = .agent }
             if target == .activity {
                 applyActivityRoot()
                 return
@@ -404,32 +336,13 @@ struct ContentView: View {
         }
     }
 
-    private func openHelperReply(botID: UUID, entryID: UUID) async {
-        do {
-            let request = DocumentRequest(id: UUID(), subject: .helperEntry(entryID.uuidString))
-            let reply = try FaceWindowReply.value(await appModel.client.act(.requestDocument(request)))
-            guard case .object(let fields) = reply,
-                  case .string(let returnedBot)? = fields["bot_id"], returnedBot == botID.uuidString,
-                  case .string(let session)? = fields["session_id"] else {
-                throw PartCallError(code: "helper_reply_unavailable", message: "This saved reply has no matching helper conversation.")
-            }
-            guard await appModel.selectChatSession(id: session, userInitiated: true) else { return }
-            selectSidebarItem(.chat)
-        } catch { appModel.statusText = error.localizedDescription; appModel.systemToasts.push(error: appModel.statusText) }
-    }
-
     private func chooseSurface(_ surface: ShellSurface, pages: [ShellRailRow]) {
         if let page = reach.opening(surface, pages: pages) { selectRow(page) }
         else { ApplicationLifetime.shared.personChose() }
     }
 
     private func selectRow(_ row: ShellRailRow) {
-        let page: String? = switch row {
-        case .item(let item): SidebarItem.doorPage(item)
-        case .page(let id): id
-        case .divider: nil
-        }
-        ApplicationLifetime.shared.personChose(page: page, byPerson: NativePersonInput.currentActivation)
+        ApplicationLifetime.shared.personChose()
         switch row {
         case .item(let item): selectSidebarItem(item)
         case .page(let page): selectionRaw = SurfaceLayout.pagePrefix + page
@@ -466,22 +379,9 @@ struct ContentView: View {
 }
 
 
-
-
-extension AppModel {
-    func refreshPlace(_ item: SidebarItem) async {
-        if item == .activity {
-        } else if item == .settings || item == .ownPage
-                    || (item == .memories
-                        && ShellRailTabStore.shared.value(for: .memories, default: "memories") != "knowledge") {
-        } else {
-            await refreshForSidebarItem(item)
-        }
-    }
-}
-
 struct OpenCommandPaletteRequest: NotificationCenter.MainActorMessage {
     typealias Subject = NSObject
+    var deskOnly = false
 }
 
 struct OpenActivitySectionRequest: NotificationCenter.MainActorMessage {
@@ -491,9 +391,4 @@ struct OpenActivitySectionRequest: NotificationCenter.MainActorMessage {
 
 struct OpenActivityRootRequest: NotificationCenter.MainActorMessage {
     typealias Subject = NSObject
-}
-
-struct OpenChatDraftRequest: NotificationCenter.MainActorMessage {
-    typealias Subject = NSObject
-    let draft: String
 }

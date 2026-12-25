@@ -21,7 +21,7 @@ public enum ChatWrittenFileArtifacts {
         dispatches.compactMap { dispatch in
             guard dispatch.ranCall.tool == "write_file" else { return nil }
             let input = dispatch.ranCall.input
-            guard case .object(let receipt) = dispatch.result, receipt["ok"] == .bool(true),
+            guard case .object(let receipt) = dispatch.result, receipt["status"] == .string("completed"),
                   receipt["append"] == .bool(false), case .string(let content)? = input["content"],
                   receipt["bytes_written"] == .int(Int64(content.utf8.count)),
                   case .string(let path)? = input["path"], content.utf8.count <= maximumBytes else { return nil }
@@ -128,7 +128,7 @@ public enum ChatWrittenFileArtifacts {
                 }
                 let modified = Date(timeIntervalSince1970: Double(metadata.st_mtimespec.tv_sec) + Double(metadata.st_mtimespec.tv_nsec) / 1e9)
                 guard modified >= since else { continue }
-                var entry: [String: JSONValue] = ["path": .string(path), "modified": .string(ISO8601DateFormatter().string(from: modified))]
+                var entry: [String: JSONValue] = ["path": .string(path), "modified": .string(NativeTimestampFormat.plainZulu(modified))]
                 if metadata.st_mode & S_IFMT == S_IFDIR { entry["folder"] = .bool(true) }
                 else if metadata.st_mode & S_IFMT == S_IFREG { entry["bytes"] = .int(Int64(metadata.st_size)) }
                 changed.append((modified, .object(entry)))

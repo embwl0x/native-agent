@@ -1,13 +1,30 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `SharedChatInbox.swift` | Durable share-to-chat handoff and its receipts |
+// Blueprint: | `SharedChatInbox.swift` | What the user shared, kept until it has gone: what the user typed beside what they shared, the signed message, where it goes and whose pairing it was made for; and what the app tells the share sheet: the open conversation, the agent's name, and whether pictures may say where they were taken |
 
 struct SharedChatItem: Codable, Identifiable, Sendable {
     let id: UUID
     let createdAt: Date
     let text: String
+    var handed: String? = nil
     let attachments: [MultimodalAttachment]
     var pairingFingerprint: String? = nil
+    var place: SharedChatPlace? = nil
+    var message: BridgeMessage? = nil
+
+    var files: [MultimodalAttachment] { message?.attachments ?? attachments }
+
+    func signed(_ message: BridgeMessage) -> SharedChatItem {
+        SharedChatItem(id: id, createdAt: createdAt, text: text, handed: handed, attachments: [], pairingFingerprint: pairingFingerprint,
+                       place: place, message: message)
+    }
+}
+
+struct SharedChatPlace: Codable, Equatable, Sendable {
+    let sessionID: String
+    let title: String
+    let pairing: String
+    var metadata: [String: String]? = nil
 }
 
 enum SharedChatInbox {
@@ -15,6 +32,20 @@ enum SharedChatInbox {
     static let maxTextBytes = 64 * 1024
     static let identityNameKey = "nativeagent.lastAgentName"
     static let identityPairingKey = "nativeagent.lastAgentName.pairing"
+    private static let picturePlaceKey = "nativeagent.sharesPicturePlace"
+    static var sharesPicturePlace: Bool {
+        get { identityDefaults?.bool(forKey: picturePlaceKey) == true }
+        set { identityDefaults?.set(newValue, forKey: picturePlaceKey) }
+    }
+    private static let placeKey = "nativeagent.openConversation"
+    static var openPlace: SharedChatPlace? {
+        get {
+            guard let place = identityDefaults?.data(forKey: placeKey).flatMap({ try? JSONDecoder().decode(SharedChatPlace.self, from: $0) }),
+                  place.pairing == identityDefaults?.string(forKey: identityPairingKey) else { return nil }
+            return place
+        }
+        set { identityDefaults?.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: placeKey) }
+    }
     static var identityDefaults: UserDefaults? {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "NativeAgentAppGroupID") as? String else { return nil }
         return UserDefaults(suiteName: group)
@@ -61,8 +92,11 @@ enum SharedChatInbox {
         return "This shared item had no saved pairing. Its file is in ChatShareInbox/Unbound. Share it again after connecting this iPhone."
     }
 
+    static func file(_ id: UUID) throws -> URL { try directory().appendingPathComponent(id.uuidString + ".json") }
+
     static func retireTransferred(_ url: URL) throws {
-        try FileManager.default.removeItem(at: url)
+        do { try FileManager.default.removeItem(at: url) }
+        catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
     private static func retain(_ url: URL, in folder: String) throws {
@@ -73,24 +107,19 @@ enum SharedChatInbox {
 
     static func save(_ item: SharedChatItem) throws {
         guard try pendingFiles().count < 20 else {
-            throw failure("Open NativeAgent to send your waiting shares before adding more.")
+            throw failure("20 things you shared are still waiting to go. Share this once they have.")
         }
-        guard (!item.text.isEmpty || !item.attachments.isEmpty), item.text.utf8.count <= maxTextBytes,
-              item.attachments.count <= maxItems,
-              item.attachments.allSatisfy({ $0.byteSize > 0 && $0.byteSize <= ChatAttachmentTypeResolver.fileByteLimit }) else {
+        guard (!item.text.isEmpty || item.handed != nil || !item.files.isEmpty),
+              item.text.utf8.count + (item.handed?.utf8.count ?? 0) <= maxTextBytes,
+              item.files.count <= maxItems,
+              item.files.allSatisfy({ $0.byteSize > 0 && $0.byteSize <= ChatAttachmentTypeResolver.fileByteLimit }) else {
             throw failure("This share is too large. Use less text or a smaller file.")
         }
-        let envelope = BridgeMessage.make(
-            id: item.id.uuidString, sender: "ios", text: item.text,
-            metadata: ["shareEnvelopeReserve": String(repeating: "x", count: 16 * 1024)],
-            attachments: item.attachments.isEmpty ? nil : item.attachments
-        )
-        do {
-            _ = try NAChatMessageCodec.encode(envelope)
-        } catch DeviceSyncError.payloadTooLarge {
-            throw failure("This share is too large to send. Use less text or a smaller file.")
-        }
-        let url = try directory().appendingPathComponent(item.id.uuidString + ".json")
+        try write(item)
+    }
+
+    static func write(_ item: SharedChatItem) throws {
+        let url = try file(item.id)
         try JSONEncoder().encode(item).write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 

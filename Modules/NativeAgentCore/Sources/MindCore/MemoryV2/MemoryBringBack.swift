@@ -10,10 +10,9 @@ public enum MemoryBringBack {
     public static let source = "memories.bring_back"
     public static let originKey = "brought_back_from"
     public static let defaultName = "Agent"
-    static let correctionLinkKeys = ["corrected_by", "superseded_by"]
     static let carriedKeys = ["kind", "tags", "importance", "confidence", "pinned", "privacy", "permittedSurfaces",
-                              "correction_subject", "context_topics", MemoryDueDateStamp.dueAtKey, MemoryDueDateStamp.dueSourceKey,
-                              MemoryStorage.explicitValidityKey] + correctionLinkKeys
+                              "correction_subject", "context_topics",
+                              MemoryStorage.explicitValidityKey] + MemoryDueDateStamp.carriedKeys + MemoryReplacement.keys
 
     public struct Memory: Sendable {
         public let id: String
@@ -349,7 +348,7 @@ public enum MemoryBringBack {
             do {
                 var metadata = memory.metadata
                 if case .object(var fields) = metadata {
-                    for key in correctionLinkKeys { fields.removeValue(forKey: key) }
+                    for key in MemoryReplacement.keys { fields.removeValue(forKey: key) }
                     metadata = .object(fields)
                 }
                 let saved = try await owner.store(content: memory.content, source: source, metadata: metadata,
@@ -365,7 +364,7 @@ public enum MemoryBringBack {
         for memory in prepared.memories {
             guard let id = imported[memory.id] else { continue }
             var links: [String: JSONValue] = [:]
-            for key in correctionLinkKeys {
+            for key in MemoryReplacement.keys {
                 if let oldID = memory.metadata.objectValue?[key]?.stringValue, let target = imported[oldID] {
                     links[key] = .string(target)
                 }

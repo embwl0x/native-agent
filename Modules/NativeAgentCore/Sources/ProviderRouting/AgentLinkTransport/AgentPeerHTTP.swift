@@ -178,7 +178,7 @@ public enum AgentPeerHTTP {
             do {
                 for byte in data {
                     if let event = try parser.consume(byte: byte, maximumBytes: maximumResponseBytes) {
-                        let payload = try JSONValue.parse(Data(event.data.utf8))
+                        let payload = try JSONValue.parse(event.payload)
                         if let update = try accumulator?.receive(payload) { liveFeed?.yield(update) }
                     }
                 }

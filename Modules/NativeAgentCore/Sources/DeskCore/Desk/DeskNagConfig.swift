@@ -230,13 +230,16 @@ public struct DeskNagConfigStore: Sendable {
     }
 
     @concurrent public func loadChecked() async throws -> DeskNagConfig {
-        try readConfig()
+        try saved.read()
     }
 
-    private func readConfig() throws -> DeskNagConfig {
+    private var saved: Kept<DeskNagConfig> {
+        .at(configPath, empty: DeskNagConfig(), form: KeptForm(encode: { try $0.toJSON().serializedData(pretty: true) }, decode: Self.config))
+    }
+
+    @Sendable private static func config(_ data: Data) throws -> DeskNagConfig {
         let raw: JSONValue
-        do { raw = try JSONValue.parse(Data(contentsOf: configPath)) }
-        catch let error as CocoaError where error.isFileAbsent { return DeskNagConfig() }
+        do { raw = try JSONValue.parse(data) }
         catch {
             throw UnavailableSettings(cause: error.localizedDescription)
         }
@@ -297,30 +300,24 @@ public struct DeskNagConfigStore: Sendable {
 
     @discardableResult
     public func update(_ transform: @Sendable (DeskNagConfig) -> DeskNagConfig) async throws -> DeskNagConfig {
-        try await updating(replacingUnreadable: true) { (transform($0), ()) }.config
+        try updating(.startOver) { (transform($0), ()) }.config
     }
 
     public func updating<T: Sendable>(
         _ transform: @Sendable (DeskNagConfig) throws -> (DeskNagConfig, T)
     ) async throws -> (config: DeskNagConfig, value: T) {
-        try await updating(replacingUnreadable: false, transform)
+        try updating(.refuse, transform)
     }
 
     private func updating<T: Sendable>(
-        replacingUnreadable: Bool,
-        _ transform: @Sendable (DeskNagConfig) throws -> (DeskNagConfig, T)
-    ) async throws -> (config: DeskNagConfig, value: T) {
-        try await DurableFiles.withFileLock(configPath) {
-            let current: DeskNagConfig?
-            do { current = try readConfig() }
-            catch is UnavailableSettings where replacingUnreadable { current = nil }
-            let (next, value) = try transform(current ?? DeskNagConfig())
+        _ damaged: WhenDamaged,
+        _ transform: (DeskNagConfig) throws -> (DeskNagConfig, T)
+    ) throws -> (config: DeskNagConfig, value: T) {
+        try saved.edit(damaged) { config in
+            let (next, value) = try transform(config)
             try Self.checkWindow(next)
-            if next != current {
-                let bytes = try next.toJSON().serializedData(pretty: true)
-                try DurableFiles.writeDataAtomicDurable(bytes, to: configPath, replacingDamaged: current == nil)
-            }
-            return (next, value)
+            config = next
+            return (config: next, value: value)
         }
     }
 }

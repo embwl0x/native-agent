@@ -2,32 +2,8 @@ import Foundation
 import NativeAgentShared
 import SwiftUI
 import AppKit
-// Blueprint: | `DetachedChatPanel.swift` | `DetachedChatWindowController`: session windows, pins, frames, focus and teardown |
+// Blueprint: | `DetachedChatPanel.swift` | `DetachedChatWindowController`: session windows, pins, frames and focus; those that come back with the window draw what it holds, before the body is there, and leave the keyboard where the user has it |
 
-enum DetachedChatFramePlacement {
-    static func place(
-        _ frame: NSRect,
-        near point: NSPoint,
-        visibleFrames: [NSRect],
-        fallbackFrame: NSRect?
-    ) -> NSRect {
-        let usable = visibleFrames.filter { $0.width > 1 && $0.height > 1 }
-        let fallback = fallbackFrame.flatMap { $0.width > 1 && $0.height > 1 ? $0 : nil }
-        guard let visibleFrame = usable.first(where: { $0.contains(point) }) ?? fallback ?? usable.first else {
-            return frame
-        }
-        return clamp(frame, within: visibleFrame)
-    }
-
-    static func clamp(_ frame: NSRect, within visibleFrame: NSRect) -> NSRect {
-        var clamped = frame
-        if clamped.maxX > visibleFrame.maxX { clamped.origin.x = visibleFrame.maxX - clamped.width }
-        if clamped.minX < visibleFrame.minX { clamped.origin.x = visibleFrame.minX }
-        if clamped.maxY > visibleFrame.maxY { clamped.origin.y = visibleFrame.maxY - clamped.height }
-        if clamped.minY < visibleFrame.minY { clamped.origin.y = visibleFrame.minY }
-        return clamped
-    }
-}
 final class DetachedChatPanel: NSPanel {
     let sessionId: String
 
@@ -65,6 +41,7 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
     private var frames: [String: WindowFrame] = [:]
     private weak var appModel: AppModel?
     private let defaults = UserDefaults.standard
+    private var restored = false
 
     static let persistKey = "NativeAgent.detachedChatSessionIds"
 
@@ -88,12 +65,8 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
     }
 
     private static func clampFrameToScreen(_ frame: NSRect, near point: NSPoint) -> NSRect {
-        DetachedChatFramePlacement.place(
-            frame,
-            near: point,
-            visibleFrames: NSScreen.screens.map(\.visibleFrame),
-            fallbackFrame: NSScreen.main?.visibleFrame
-        )
+        let room = (NSScreen.screens.first { $0.frame.contains(point) } ?? NSScreen.main)?.visibleFrame
+        return room.map { WindowFrame.fit(frame, in: $0) } ?? frame
     }
 
     @discardableResult
@@ -108,16 +81,11 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         }
         let title: String
         do {
-            guard case .result(.object(let fields)) = try await appModel.chatAct(.pinConversation(session: sessionId)),
+            guard case .result(.object(let fields)) = try await appModel.checkedFaceAct(.pinConversation(session: sessionId)),
                   case .bool? = fields["changed"] else {
                 throw appModel.chatProtocolFailure("the pinned conversation result.")
             }
-            if fields["shared"] == .bool(false) {
-                appModel.systemToasts.push(error: "The conversation was pinned, but the pin could not be shared.")
-            }
-            guard let currentTitle = appModel.face.slot(.session(sessionId)).select("detachedTitle", as: SessionRowFace.self, {
-                $0?.title
-            }) else {
+            guard case .available(let currentTitle)? = appModel.chatTitle(sessionId) else {
                 throw appModel.chatProtocolFailure("the pinned conversation's window title.")
             }
             title = currentTitle
@@ -131,7 +99,7 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         return .acknowledged
     }
 
-    private func mount(sessionId: String, origin: NSPoint?, title: String?, appModel: AppModel) {
+    private func mount(sessionId: String, origin: NSPoint?, title: String?, appModel: AppModel, returning: Bool = false) {
         if let existing = panels[sessionId] {
             existing.makeKeyAndOrderFront(nil)
             return
@@ -160,12 +128,13 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         frames[sessionId] = frame
         if !frame.restored, origin == nil {
             panel.center()
+            WindowFrame.fit(panel)
         }
 
         panels[sessionId] = panel
 
         addToPersist(sessionId)
-        panel.makeKeyAndOrderFront(nil)
+        if returning { WindowSuccession.shared.stand(panel) } else { panel.makeKeyAndOrderFront(nil) }
     }
 
     func updateTitle(sessionId: String, title: String) {
@@ -177,33 +146,20 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         panels[sessionId]?.close()
     }
 
-    private var closingForTeardown = false
-    func closeAllKeepingPersisted() {
-        closingForTeardown = true
-        defer { closingForTeardown = false }
-        for session in detachedSessionIDs { close(sessionId: session) }
-    }
-
     func focus(sessionId: String) {
         panels[sessionId]?.makeKeyAndOrderFront(nil)
     }
 
     func restoreFromPersist() {
-        let saved = persistedSet()
-        guard !saved.isEmpty, let appModel else { return }
-        appModel.client.whenConnected { [weak self] in
-            Task { @MainActor in
-                guard let self, let appModel = self.appModel else { return }
-                await appModel.loadChatState()
-                guard appModel.client.isConnected else { return }
-                for sid in saved {
-                    let row = appModel.face.slot(.session(sid)).value(as: SessionRowFace.self)
-                    self.mount(sessionId: sid, origin: nil, title: row?.title, appModel: appModel)
-                }
+        guard !restored, let appModel else { return }
+        restored = true
+        Task { @MainActor in
+            for session in persistedSet() {
+                let row = appModel.face.slot(.session(session)).value(as: SessionRowFace.self)
+                mount(sessionId: session, origin: nil, title: row?.title, appModel: appModel, returning: true)
             }
         }
     }
-
 
     private func persistedSet() -> [String] {
         let raw = defaults.string(forKey: Self.persistKey) ?? ""
@@ -238,6 +194,6 @@ final class DetachedChatWindowController: NSObject, NSWindowDelegate {
         let sessionId = panel.sessionId
         panels.removeValue(forKey: sessionId)
         frames.removeValue(forKey: sessionId)?.end()
-        if !closingForTeardown { removeFromPersist(sessionId) }
+        removeFromPersist(sessionId)
     }
 }

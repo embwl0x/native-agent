@@ -8,13 +8,38 @@ enum PhoneSettingWrite: Sendable {
     case person
     case request(Admission)
 
-    struct Admission: Sendable {
+    @MainActor
+    final class Admission {
+        let request: PhoneRequest
+        var refusal: Error?
+        init(_ request: PhoneRequest, pairing: String, approved: Bool, stillAuthorized: @escaping @MainActor @Sendable () -> Bool) {
+            self.request = request
+            self.pairing = pairing
+            self.approved = approved
+            self.stillAuthorized = stillAuthorized
+        }
         let pairing: String
         let approved: Bool
         let stillAuthorized: @MainActor @Sendable () -> Bool
     }
+    func checkMutation(_ current: String, raising: Bool = false) throws {
+        guard case .request(let admission) = self else { return }
+        do {
+            try check(raising: raising)
+            guard current == admission.request.expected else {
+                throw PhoneLocalSetting.failure("The setting changed since I read it. I left it alone.")
+            }
+        } catch {
+            admission.refusal = error
+            throw error
+        }
+    }
+
     func check(raising: Bool = false) throws {
         guard case .request(let admission) = self else { return }
+        if let session = admission.request.session, session != PhoneRequests.shared.openSession {
+            throw PhoneLocalSetting.failure("That session ended. Read the setting again.")
+        }
         guard admission.stillAuthorized(),
               admission.pairing == AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) else {
             throw PhoneLocalSetting.failure(
@@ -63,19 +88,26 @@ enum PhoneLocalSettings {
     static func controls() async -> [PhoneLocalSetting] {
         await PhoneSenses.shared.restorationTask?.value
         await PhonePlaces.shared.restorationTask?.value
-        return [NativeAgentAppearance.settingControl, HazeColor.settingControl, PhoneTurnActivity.shared.settingControl]
+        return [NativeAgentAppearance.settingControl, HazeColor.settingControl]
             + PhoneSenses.shared.settingControls + PhonePlaces.shared.settingControls
     }
 
     static func validate(_ request: PhoneRequest) -> Bool {
         if request.kind == .settingsRead { return request.params.isEmpty || Set(request.params.keys) == ["id"] }
         if request.kind == .settingsWrite { return Set(request.params.keys) == ["id", "value"] }
+        if request.kind == .withdraw { return Set(request.params.keys) == ["request"] }
         return request.params.isEmpty
     }
 
     static func needsApproval(_ request: PhoneRequest) async throws -> Bool {
         guard request.kind == .settingsWrite, let id = request.params["id"], let value = request.params["value"] else { return false }
         let control = try Self.control(id: id, among: await controls())
+        guard request.session != nil, request.session == PhoneRequests.shared.openSession else {
+            throw PhoneLocalSetting.failure("That session ended. Read the setting again.")
+        }
+        guard try control.read() == request.expected else {
+            throw PhoneLocalSetting.failure("The setting changed since I read it. I left it alone.")
+        }
         return try control.approval(value)
     }
 
@@ -88,22 +120,32 @@ enum PhoneLocalSettings {
     }
 
     static func perform(_ request: PhoneRequest, approved: Bool, pairing: String,
-                        stillAuthorized: @escaping @MainActor @Sendable () -> Bool) async throws -> [String: String] {
-        let authority = PhoneSettingWrite.request(.init(pairing: pairing, approved: approved, stillAuthorized: stillAuthorized))
+                        stillAuthorized: @escaping @MainActor @Sendable () -> Bool) async throws
+        -> (values: [String: String], previous: MobileAppSetting?) {
+        let admission = PhoneSettingWrite.Admission(request, pairing: pairing, approved: approved, stillAuthorized: stillAuthorized)
+        let authority = PhoneSettingWrite.request(admission)
         let controls = await controls()
         try authority.check()
         guard let id = request.params["id"] else {
             guard request.kind == .settingsRead else { throw PhoneLocalSetting.failure("Name the phone setting.") }
-            return ["settings": String(decoding: try JSONEncoder().encode(controls.map { $0.row() }), as: UTF8.self)]
+            return (["settings": String(decoding: try JSONEncoder().encode(controls.map { $0.row() }), as: UTF8.self)], nil)
         }
         let control = try Self.control(id: id, among: controls)
+        var previous: MobileAppSetting?
         if request.kind == .settingsWrite {
             guard let value = request.params["value"], let write = control.write else {
                 throw PhoneLocalSetting.failure("This control is read only. Use its named Settings page.")
             }
-            try authority.check(raising: control.approval(value))
-            try await write(value, authority)
+            let before = control.row()
+            guard request.session != nil, let current = before.value else {
+                throw PhoneLocalSetting.failure(before.unavailableReason ?? "That session ended. Read the setting again.")
+            }
+            try authority.checkMutation(current, raising: control.approval(value))
+            previous = before
+            do { try await write(value, authority) }
+            catch { throw admission.refusal ?? error }
+            if let failure = admission.refusal { throw failure }
         }
-        return ["setting": String(decoding: try JSONEncoder().encode(control.row()), as: UTF8.self)]
+        return (["setting": String(decoding: try JSONEncoder().encode(control.row()), as: UTF8.self)], previous)
     }
 }

@@ -1,4 +1,5 @@
 import Foundation
+import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -47,28 +48,20 @@ public enum CodexCompletionTranscriptEvidence {
         return SHA256Hex.of(bytes)
     }
 
-    public static func recoverRunId(
-        from rows: [JSONValue],
+    static func recoverRunId(
+        from rows: [HistoryChatMessage],
         deliveryId: String,
         requestDigest: String?,
         sessionId: String
     ) throws -> String? {
         var matches: [String] = []
-        for row in rows {
-            guard case .object(let object) = row,
-                  case .string(let role)? = object["role"], role == "assistant",
-                  case .string(let rowSession)? = object["sessionId"], rowSession == sessionId,
-                  case .string(let content)? = object["content"],
-                  case .string(let runId)? = object["runId"],
-                  case .object(let metadata)? = object["metadata"],
-                  case .object(let binding)? = metadata["codexCompletion"],
-                  case .string(let rowDelivery)? = binding["deliveryId"],
-                  rowDelivery == deliveryId,
-                  case .string(let rowRequestDigest)? = binding["requestDigest"],
-                  requestDigest == nil || rowRequestDigest == requestDigest
-            else { continue }
+        for row in rows where row.role == "assistant" && row.row.savedSession == sessionId && row.row.hasWords {
+            guard let runId = row.savedRunID, case .object(let binding)? = row.facts["codexCompletion"],
+                  binding["deliveryId"] == .string(deliveryId), case .string(let rowRequestDigest)? = binding["requestDigest"],
+                  requestDigest == nil || rowRequestDigest == requestDigest,
+                  case .object(let metadata)? = try row.opened()["metadata"] else { continue }
             let attachments = try decodeAttachments(metadata["attachments"])
-            try validateBinding(metadata, sessionId: sessionId, runId: runId, content: content, attachments: attachments,
+            try validateBinding(metadata, sessionId: sessionId, runId: runId, content: row.content, attachments: attachments,
                                 deliveryId: deliveryId, requestDigest: requestDigest)
             matches.append(runId)
         }
@@ -100,55 +93,45 @@ public enum CodexCompletionTranscriptEvidence {
     }
 
     public static func savedTurnInputs(dataRoot: URL, sessionId: String) async throws -> [SavedTurnInput] {
-        let messages = try await SessionHistoryReader(dataRoot: dataRoot).checkedSavedMessages(forSessionId: sessionId)
-        return messages.compactMap { message in
-            guard message.role == "user", let fields = message.extras?.objectValue,
-                  case .string(let run)? = fields["runId"] else { return nil }
-            let metadata: [String: JSONValue] = if case .object(let value)? = fields["metadata"] { value } else { [:] }
-            let awaiting = metadata["awaitingConsumption"] == .bool(true)
-            return SavedTurnInput(runId: run, content: message.content, attribution: .recorded(in: metadata),
-                                  awaitingConsumption: awaiting,
-                                  attachments: awaiting ? Result { try savedAttachments(metadata["attachments"]) } : .success([]))
+        try await SessionHistoryReader(dataRoot: dataRoot).savedLines(forSessionId: sessionId).compactMap { line in
+            guard let message = line.message, message.role == "user", let run = message.savedRunID else { return nil }
+            let awaiting = message.facts["awaitingConsumption"] == .bool(true)
+            return SavedTurnInput(runId: run, content: message.content, attribution: .recorded(in: message.facts),
+                                  awaitingConsumption: awaiting, attachments: !awaiting ? .success([]) : Result {
+                try savedAttachments(message.passing()?.objectValue?["metadata"]?.objectValue?["attachments"], dataRoot: dataRoot)
+            })
         }
     }
 
-    public static func savedAttachments(_ value: JSONValue?) throws -> [MultimodalAttachment] {
-        var attachments = try decodeAttachments(value)
-        for index in attachments.indices {
-            if attachments[index].utterance?.audioReference != nil { continue }
-            guard let path = attachments[index].path else {
-                throw ChatOrchestrationError.underlying("The resumed turn's attachment has no saved file; restore it before resuming.")
+    public static func savedAttachments(_ value: JSONValue?, dataRoot: URL) throws -> [MultimodalAttachment] {
+        try restored(decodeAttachments(value), dataRoot: dataRoot)
+    }
+
+    static func restored(_ attachments: [MultimodalAttachment], dataRoot: URL) throws -> [MultimodalAttachment] {
+        for file in attachments where file.utterance?.audioReference == nil && file.base64.isEmpty {
+            if try MacChatFiles.location(file, root: dataRoot) != nil { continue }
+            guard let path = file.path, let facts = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  facts.isRegularFile == true, facts.fileSize == file.byteSize else {
+                throw ChatOrchestrationError.underlying("I can’t find the saved attachment. Attach it again to retry.")
             }
-            attachments[index].base64 = try Data(contentsOf: URL(fileURLWithPath: path)).base64EncodedString()
         }
         return attachments
+    }
+
+    @concurrent static func replay(_ files: [PersistedAttachment], dataRoot: URL) async throws -> [MultimodalAttachment] {
+        let values = try files.map { file in
+            guard let shown = file.shown else { throw RecoveryError.corruptBinding }
+            return shown
+        }
+        return try restored(values, dataRoot: dataRoot)
     }
 
     static func decodeAttachments(_ value: JSONValue?) throws -> [MultimodalAttachment] {
         guard let value else { return [] }
         guard case .array(let rows) = value else { throw RecoveryError.corruptBinding }
         return try rows.map { row in
-            guard case .object(let object) = row,
-                  case .string(let id)? = object["id"],
-                  case .string(let type)? = object["type"],
-                  case .string(let mime)? = object["mime"],
-                  case .string(let name)? = object["name"],
-                  case .int(let byteSize)? = object["byteSize"],
-                  byteSize >= 0, byteSize <= Int64(Int.max)
-            else { throw RecoveryError.corruptBinding }
-            let path: String?
-            if case .string(let value)? = object["path"], !value.isEmpty { path = value }
-            else { path = nil }
-            return MultimodalAttachment(
-                id: id,
-                type: type,
-                base64: "",
-                mime: mime,
-                name: name.isEmpty ? nil : name,
-                byteSize: Int(byteSize),
-                path: path,
-                utterance: try object["utterance"].map { try JSONDecoder().decode(SpeechUtterance.self, from: $0.serializedData(pretty: false)) }
-            )
+            guard let shown = (try? row.decoded(as: PersistedAttachment.self))?.shown else { throw RecoveryError.corruptBinding }
+            return shown
         }
     }
 }

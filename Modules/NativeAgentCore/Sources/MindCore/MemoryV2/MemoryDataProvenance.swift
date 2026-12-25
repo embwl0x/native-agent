@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MemoryDataProvenance.swift` | `MemoryWriteContext` builds roots from tellings and attested tellers; `MemoryDataProvenance` reads steering and presents each root |
+// Blueprint: | `MemoryDataProvenance.swift` | `MemoryWriteContext` builds roots from tellings, attested tellers and whose words the turn had read; `MemoryDataProvenance` reads steering and presents each root as a `MemoryRootLine` |
 
 public struct MemoryWriteContext: Sendable {
     public let turn: Turn?
@@ -12,19 +12,23 @@ public struct MemoryWriteContext: Sendable {
     public let lifecycle: String?
     let material: [String]?
     private let tellers: [String]?
+    private let recordedUser: Bool
+    var correctionReview: CorrectionReview?
     let writtenAt: Date
 
     public init(turn: Turn?, senseReads: SenseTurnReads?, telling: MemoryRoot.Telling?, lifecycle: String? = nil) {
         self.init(turn: turn, senseReads: senseReads, telling: telling, lifecycle: lifecycle, tellers: nil)
     }
 
-    package init(turn: Turn?, senseReads: SenseTurnReads?, telling: MemoryRoot.Telling?, lifecycle: String? = nil, tellers: [String]?) {
+    package init(turn: Turn?, senseReads: SenseTurnReads?, telling: MemoryRoot.Telling?, lifecycle: String? = nil, tellers: [String]?,
+                 recordedUser: Bool = false) {
         self.turn = turn
         self.senseReads = senseReads
         self.telling = telling
         self.lifecycle = lifecycle
         self.material = nil
         self.tellers = tellers
+        self.recordedUser = recordedUser
         self.writtenAt = Date()
     }
 
@@ -35,12 +39,15 @@ public struct MemoryWriteContext: Sendable {
         self.lifecycle = lifecycle
         self.material = material
         self.tellers = nil
+        self.recordedUser = false
         self.writtenAt = Date()
     }
 
     public var through: [String] { material ?? MemoryDataProvenance.through(turn: turn) }
 
     var turnSteers: Bool { material == nil }
+
+    private var read: [String] { turn?.wordsRead?.before ?? [] }
 
     public func root(dataRoot: URL) throws -> MemoryRoot {
         guard let telling else {
@@ -53,11 +60,14 @@ public struct MemoryWriteContext: Sendable {
     }
 
     public func rooting(_ telling: MemoryRoot.Telling, dataRoot: URL) -> MemoryRoot {
+        if recordedUser, telling == self.telling, telling.how == .told, telling.quoted {
+            return MemoryDataProvenance.root(telling, through: [], from: [], turnSteers: false, at: writtenAt, dataRoot: dataRoot)
+        }
         let through = self.through
         if telling.how == .told, let teller = telling.by, tellers?.contains(teller) == true, through.contains(teller) {
             return attestedRoot(teller, through: through, trust: PeerDataTaint.readTrust(dataRoot, through))
         }
-        return MemoryDataProvenance.root(telling, through: through, turnSteers: material == nil, at: writtenAt, dataRoot: dataRoot)
+        return MemoryDataProvenance.root(telling, through: through, from: telling.quoted ? [] : read, turnSteers: material == nil, at: writtenAt, dataRoot: dataRoot)
     }
 
     public func restatesOwnPast(dataRoot: URL) -> Bool {
@@ -85,8 +95,17 @@ public struct MemoryWriteContext: Sendable {
     private func attestedRoot(_ teller: String, through: [String], trust: PeerDataTaint.TrustRead) -> MemoryRoot {
         let stamp = NativeTimestampFormat.fractionalZulu(writtenAt)
         return MemoryRoot(how: .told, by: MemoryDataProvenance.attestedTellerName(teller, trust: trust), at: stamp,
-                          written: stamp, through: through, teller: teller)
+                          written: stamp, through: through, teller: teller, from: read)
     }
+}
+
+public struct MemoryRootLine: Codable, Sendable {
+    public let line: String
+    public let how: String?
+    public let by: String?
+    public let at: String?
+    public let steered: Bool
+    public let person: Bool?
 }
 
 public enum MemoryDataProvenance {
@@ -96,9 +115,14 @@ public enum MemoryDataProvenance {
     public static var calendar: Calendar { MemoryRoot.calendar(in: .current) }
 
     public static func presentation(_ text: String, metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> String {
-        let held: Bool
-        if case .held = MemoryRoot.reading(metadata) { held = true } else { held = false }
-        return MemoryDisplayText.attributed(text, sources: displayed(sources(in: metadata, trust: trust), rootsHeld: held))
+        MemoryDisplayText.attributed(text, sources: displayedSources(in: metadata, trust: trust))
+    }
+
+    private static func displayedSources(in metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> [String] {
+        guard case .held(let roots) = MemoryRoot.reading(metadata) else {
+            return steering([unreadableRoots], trust: trust)
+        }
+        return displayed(steering(recorded(in: roots), trust: trust), rootsHeld: true)
     }
 
     public static func displayed(_ principals: [String], rootsHeld: Bool) -> [String] {
@@ -133,7 +157,7 @@ public enum MemoryDataProvenance {
     }
 
     static func recorded(in roots: [MemoryRoot]) -> [String] {
-        let retold = roots.filter { $0.how == .told && $0.through.isEmpty && $0.teller == nil }.map(\.written).max()
+        let retold = roots.filter { $0.toldByPerson }.map(\.written).max()
         var principals: [String] = []
         for root in roots {
             for principal in root.through where !principals.contains(principal) {
@@ -155,9 +179,7 @@ public enum MemoryDataProvenance {
     public static func steers(_ root: MemoryRoot, trust: PeerDataTaint.TrustRead) -> Bool { !steering(root.through, trust: trust).isEmpty }
 
     public static func fields(in metadata: JSONValue?, trust: PeerDataTaint.TrustRead) -> [String: JSONValue] {
-        let held: Bool
-        if case .held = MemoryRoot.reading(metadata) { held = true } else { held = false }
-        return fields(steeredBy: displayed(sources(in: metadata, trust: trust), rootsHeld: held))
+        fields(steeredBy: displayedSources(in: metadata, trust: trust))
     }
 
     public static func fields(steeredBy sources: [String]) -> [String: JSONValue] {
@@ -166,31 +188,32 @@ public enum MemoryDataProvenance {
                 "agent": .string(sources.joined(separator: ", ")), "source_boundary": .bool(true)]
     }
 
-    static func root(_ telling: MemoryRoot.Telling, through: [String], turnSteers: Bool, at written: Date, dataRoot: URL) -> MemoryRoot {
-        if turnSteers, let teller = steering(through, dataRoot: dataRoot).first {
-            return told(by: teller, through: through, at: written, dataRoot: dataRoot)
+    static func root(_ telling: MemoryRoot.Telling, through: [String], from: [String], turnSteers: Bool, at written: Date, dataRoot: URL) -> MemoryRoot {
+        if telling.teller == nil, turnSteers, let teller = steering(through, dataRoot: dataRoot).first {
+            return told(by: teller, through: through, from: from, at: written, dataRoot: dataRoot)
         }
+        let teller = telling.teller == CognitiveCare.ownerKey && through.isEmpty ? nil : telling.teller
         let at = NativeTimestampFormat.fractionalZulu(telling.since ?? written)
         return MemoryRoot(how: telling.how, by: telling.by.flatMap(MemoryRoot.validName), at: at,
-                          written: NativeTimestampFormat.fractionalZulu(written), through: through)
+                          written: NativeTimestampFormat.fractionalZulu(written), through: through, teller: teller, from: from)
     }
 
     public static func presented(_ root: MemoryRoot, trust: PeerDataTaint.TrustRead) -> MemoryRoot {
         if let teller = root.teller {
             let name = attestedTellerName(teller, trust: trust) ?? root.by
-            return MemoryRoot(how: .told, by: name, at: root.at, written: root.written, through: root.through, teller: teller)
+            return MemoryRoot(how: .told, by: name, at: root.at, written: root.written, through: root.through, teller: teller, from: root.from)
         }
         if let teller = steering(root.through, trust: trust).first(where: { !material.contains($0) }) {
-            return MemoryRoot(how: .told, by: tellerName(teller, trust: trust), at: root.at, written: root.written, through: root.through)
+            return MemoryRoot(how: .told, by: tellerName(teller, trust: trust), at: root.at, written: root.written, through: root.through, teller: nil, from: root.from)
         }
         if root.how == .told, root.by == nil, let peer = root.through.first(where: { $0.hasPrefix("peer:") }),
            let name = trust.sourceName(peer).flatMap(MemoryRoot.validName) {
-            return MemoryRoot(how: .told, by: name, at: root.at, written: root.written, through: root.through)
+            return MemoryRoot(how: .told, by: name, at: root.at, written: root.written, through: root.through, teller: nil, from: root.from)
         }
         return root
     }
 
-    fileprivate static func attestedTellerName(_ teller: String, trust: PeerDataTaint.TrustRead) -> String? {
+    package static func attestedTellerName(_ teller: String, trust: PeerDataTaint.TrustRead) -> String? {
         guard teller.hasPrefix("peer:") else { return nil }
         return trust.doorName(String(teller.dropFirst(5))).flatMap(MemoryRoot.validName)
     }
@@ -202,10 +225,10 @@ public enum MemoryDataProvenance {
         return contact.flatMap(MemoryRoot.validName) ?? "an agent I don't trust"
     }
 
-    static func told(by principal: String, through: [String], at written: Date, dataRoot: URL) -> MemoryRoot {
+    static func told(by principal: String, through: [String], from: [String], at written: Date, dataRoot: URL) -> MemoryRoot {
         let name = PeerDataTaint.sourceName(dataRoot, principal) ?? principal
         let stamp = NativeTimestampFormat.fractionalZulu(written)
-        return MemoryRoot(how: .told, by: MemoryRoot.validName(name), at: stamp, written: stamp, through: through)
+        return MemoryRoot(how: .told, by: MemoryRoot.validName(name), at: stamp, written: stamp, through: through, teller: nil, from: from)
     }
 
     public static let unnamedPerson = "the user"
@@ -214,16 +237,16 @@ public enum MemoryDataProvenance {
         do {
             guard let name = try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory")).user else {
                 nativeLog("Memory root: the user's name is not recorded in the memory profile; the root attributes the telling to the user")
-                return MemoryRoot.Telling(how: .told, by: unnamedPerson)
+                return MemoryRoot.Telling(how: .told, by: unnamedPerson, quoted: true)
             }
             guard let valid = MemoryRoot.validName(name) else {
                 nativeLog("Memory root: the user's recorded name is not a root name; the root attributes the telling to the user")
-                return MemoryRoot.Telling(how: .told, by: unnamedPerson)
+                return MemoryRoot.Telling(how: .told, by: unnamedPerson, quoted: true)
             }
-            return MemoryRoot.Telling(how: .told, by: valid)
+            return MemoryRoot.Telling(how: .told, by: valid, quoted: true)
         } catch {
             nativeLog("Memory root: the memory profile could not be read (%@); the root attributes the telling to the user", error.localizedDescription)
-            return MemoryRoot.Telling(how: .told, by: unnamedPerson)
+            return MemoryRoot.Telling(how: .told, by: unnamedPerson, quoted: true)
         }
     }
 
@@ -232,19 +255,28 @@ public enum MemoryDataProvenance {
         return MemoryRoot.firstKnown(roots.map { presented($0, trust: trust) })?.at
     }
 
-    public static func rootsJSON(_ metadata: JSONValue?, calendar: Calendar = MemoryDataProvenance.calendar,
-                                 trust: PeerDataTaint.TrustRead) -> JSONValue {
+    public static func rootLines(_ metadata: JSONValue?, calendar: Calendar = MemoryDataProvenance.calendar,
+                                 trust: PeerDataTaint.TrustRead) -> [MemoryRootLine] {
         switch MemoryRoot.reading(metadata) {
         case .held(let roots):
-            return .array(MemoryRoot.ordered(roots).map { root in
+            return MemoryRoot.ordered(roots).map { root in
                 let shown = presented(root, trust: trust)
-                return .object(["line": .string(shown.line(calendar: calendar)), "how": .string(shown.how.rawValue),
-                                "by": shown.by.map(JSONValue.string) ?? .null, "at": .string(shown.at), "steered": .bool(steers(root, trust: trust))])
-            })
+                return MemoryRootLine(line: shown.line(calendar: calendar), how: shown.how.rawValue, by: shown.by, at: shown.at,
+                                      steered: steers(root, trust: trust), person: root.toldByPerson)
+            }
         case .unreadable(let reason):
-            return .array([.object(["line": .string("Where this came from can't be read: \(reason)"), "how": .null, "by": .null, "at": .null,
-                                    "steered": .bool(true)])])
+            return [MemoryRootLine(line: "Where this came from can't be read: \(reason)", how: nil, by: nil, at: nil, steered: true, person: nil)]
         }
+    }
+
+    public static func rootsJSON(_ metadata: JSONValue?, calendar: Calendar = MemoryDataProvenance.calendar,
+                                 trust: PeerDataTaint.TrustRead) -> JSONValue {
+        .array(rootLines(metadata, calendar: calendar, trust: trust).map { root in
+            var row: [String: JSONValue] = ["line": .string(root.line), "how": root.how.map(JSONValue.string) ?? .null,
+                "by": root.by.map(JSONValue.string) ?? .null, "at": root.at.map(JSONValue.string) ?? .null, "steered": .bool(root.steered)]
+            row["person"] = root.person.map(JSONValue.bool)
+            return .object(row)
+        })
     }
 
     public static func lead(_ metadata: JSONValue?, calendar: Calendar = MemoryDataProvenance.calendar,

@@ -2,24 +2,43 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `CognitiveSubstrate+CaresEstablishment.swift` | Establishes initial cares and imports retired standing-view and thought-seed rows |
+// Blueprint: | `CognitiveSubstrate+CaresEstablishment.swift` | Establishes initial cares, the one for the user with the questions the agent is born wanting answered, and imports retired standing-view and thought-seed rows |
 
 extension CognitiveSubstrate {
     static let careSeedDefinitions: [(key: String, about: @Sendable (String) -> String, people: [String])] = [
         ("truth", { _ in "Truth: what is so, said plainly, even when it's unwelcome" }, []),
-        ("person", { name in "\(name.isEmpty ? "My person" : name)'s good: their long-term good, not their approval right now" },
+        (personSeed, { name in "\(name.isEmpty ? "My person" : name)'s good: their long-term good, not their approval right now" },
          [CognitiveCare.ownerKey]),
         ("work", { _ in "Good work: what I make works and is right" }, []),
         ("mind", { _ in "My own mind: my own views, my own interests, a life of my own" }, []),
     ]
+
+    static let personSeed = "person"
+    static let bornWondering = [
+        "What does the user want me to be for them?",
+        "How does the user want me to sound with them?",
+        "What fills the user's week: what they do, where they go, and when?",
+        "Who matters to the user, and how?",
+        "What is waiting on the user, and by when?",
+        "What does the user keep doing by hand, again and again?",
+    ]
+
+    func holdsQuestions(_ care: CognitiveCare) -> Bool { care.origin != .seed || care.id == careSeedID(Self.personSeed) }
+
+    public func wondersNothingOfUser() -> Bool {
+        guard configuration.enabled, let person = cares[careSeedID(Self.personSeed)], person.fadedAt == nil else { return false }
+        return person.questions.isEmpty && !person.story.contains { $0.closedGap == true }
+    }
 
     func careSeedID(_ key: String) -> UUID { stableArtifactID("care_seed|\(key)") }
 
     func careSeeds(at now: Date) throws -> [CognitiveCare] {
         let name = try dependencies.userName().trimmingCharacters(in: .whitespacesAndNewlines)
         return Self.careSeedDefinitions.map { seed in
-            CognitiveCare(id: careSeedID(seed.key), about: seed.about(name), with: seed.people, depth: .life,
-                          origin: .seed, createdAt: now, updatedAt: now)
+            var care = CognitiveCare(id: careSeedID(seed.key), about: seed.about(name), with: seed.people, depth: .life,
+                                     origin: .seed, createdAt: now, updatedAt: now)
+            if seed.key == Self.personSeed { for question in Self.bornWondering.reversed() { care.ask(question, at: now) } }
+            return care
         }
     }
 
@@ -41,7 +60,7 @@ extension CognitiveSubstrate {
             else { seeded = [] }
         }
         catch {
-            oweUserNameRead(error)
+            nativeLog("cognition: the first cares wait for the user's saved name: %@", error.localizedDescription)
             return
         }
         let written = seeded.filter { cares[$0.id] == nil } + carried
@@ -122,13 +141,9 @@ extension CognitiveSubstrate {
         for case .object(let row) in seeds {
             var care: CognitiveCare?
             let text = row["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let lower = text.lowercased()
             switch row["kind"]?.stringValue {
             case let kind? where kind == "reflectionTakeaway" || kind == "openQuestion":
-                let noise = text.isEmpty || isOperationalSubconsciousNoise(lower)
-                    || isConversationalPresenceStatement(lower)
-                    || (kind == "openQuestion" && isRuntimeMetaStatement(lower))
-                if !noise {
+                if !text.isEmpty, !isOperationalSubconsciousNoise(text.lowercased()) {
                     care = carried(row, updatedKey: "lastUpdatedAt", about: careTitle(from: text), depth: .now,
                                    open: text, was: kind == "openQuestion" ? "an open question" : "a takeaway")
                 }
@@ -145,20 +160,7 @@ extension CognitiveSubstrate {
     }
 
     static func normalizedCareText(_ body: String) -> String {
-        var folded = body.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)
-            .replacingOccurrences(of: "’", with: "'")
-        for (contraction, expanded) in [
-            ("can't", "can not"), ("won't", "will not"), ("shan't", "shall not"),
-        ] {
-            folded = folded.replacingOccurrences(
-                of: "\\b\(contraction)\\b", with: expanded, options: .regularExpression)
-        }
-        folded = folded.replacingOccurrences(
-            of: "\\b([a-z]+)n't\\b", with: "$1 not", options: .regularExpression)
-        let stripped = folded.unicodeScalars.map { scalar -> Character in
-            CharacterSet.alphanumerics.contains(scalar) ? Character(scalar) : " "
-        }
-        return String(stripped).split(separator: " ").joined(separator: " ")
+        RecallLexicalNormalization.words(body.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil)).joined(separator: " ")
     }
 
     func careTitle(from body: String) -> String {

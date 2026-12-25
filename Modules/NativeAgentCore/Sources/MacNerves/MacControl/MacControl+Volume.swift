@@ -28,9 +28,7 @@ extension MacControl {
         guard parts.count == 2, let observed = Int(parts[0]), ["true", "false"].contains(parts[1]) else {
             throw MacControlError.malformedResponse("volume readback")
         }
-        return MacControlResult(ok: true, action: "volume",
-            output: .object(["level": .int(Int64(observed)), "muted": .bool(parts[1] == "true"),
-                             "effects": .string(commands.count == 1 ? "none" : "occurred")]),
-            error: nil, durationMs: Int(now().timeIntervalSince(started) * 1000))
+        return MacControlResult(VolumeLevel(level: observed, muted: parts[1] == "true"), action: "volume",
+            durationMs: Int(now().timeIntervalSince(started) * 1000), ["effects": .string(commands.count == 1 ? "none" : "occurred")])
     }
 }

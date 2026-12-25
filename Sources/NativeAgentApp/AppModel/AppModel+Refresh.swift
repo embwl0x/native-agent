@@ -1,3 +1,4 @@
+import NativeAgentCore
 import NativeAgentShared
 import Foundation
 import BodyRuntime
@@ -43,22 +44,18 @@ extension AppModel {
         _ = await decodeLogged("getMemories") {
             try await engine.memory.refreshMemories()
         }
-        let previousName = engine.persona.profile?.name
-        if let profile = await decodeLogged("getPersonality", { try await engine.persona.loadProfile() }), profile.name != previousName {
-            NativeAgentShortcuts.updateAppShortcutParameters()
-        }
+        _ = await decodeLogged("getPersonality", { try await engine.persona.loadProfile() })
         _ = await decodeLogged("getPersonalityDocs", { try await engine.persona.loadDocuments() })
         _ = await decodeLogged("getTools") { try await engine.tools.listAuthored() }
-        for failure in await engine.trust.refreshCapabilityCatalog() { recordRefreshFailure(failure.label, error: failure.error) }
-        _ = await decodeLogged("getApprovals") { try await engine.approvals.list() }
-        _ = await decodeLogged("getInboxItems") { try await engine.inbox.list() }
+        for gap in await engine.waiting.refresh().face.unavailable {
+            recordRefreshFailure("waiting", error: ToolFailureError(gap, effects: .none, owner: "waiting"))
+        }
         await engine.memory.loadGraph()
         for failure in await engine.tools.refreshNativePower() { recordRefreshFailure(failure.label, error: failure.error) }
         for failure in await engine.memory.refreshStatuses() { recordRefreshFailure(failure.label, error: failure.error) }
         _ = await decodeLogged("getConnectorActions") { try await engine.connectors.refreshActions() }
         for failure in await engine.doctor.refreshHardening() { recordRefreshFailure(failure.label, error: failure.error) }
         _ = await decodeLogged("getTrustPolicy") { try await engine.trust.load() }
-        _ = await decodeLogged("getBackups") { try await engine.trust.refreshBackups() }
         _ = await decodeLogged("getConnectors") { try await engine.connectors.refresh().get() }
         _ = await decodeLogged("getWorkspaces") { try await engine.connectors.refreshWorkspaces() }
         _ = await decodeLogged("getWatchdog") { await engine.doctor.refreshWatchdog(manager: backgroundLoopsManager) }
@@ -79,6 +76,5 @@ extension AppModel {
         case nil: healthStatus = "My connection status is unknown"
         }
         setIfChanged(\.statusText, healthStatus)
-        await publishWorkStatus()
     }
 }

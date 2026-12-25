@@ -6,7 +6,7 @@ import DeskCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `NativeAgentChatApprovalFiler.swift` | File chat approval requests and retain exact peer attribution. |
+// Blueprint: | `NativeAgentChatApprovalFiler.swift` | File chat approval requests, with exact peer attribution and the names of the agents they are about as they were known then |
 
 public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
     private let dataRoot: URL
@@ -21,9 +21,10 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
         payload: JSONValue,
         reason: String,
         turn: Turn
-    ) async throws -> String {
-        try await fileRequest(Self.requestPayload(toolName: toolName, surface: surface, payload: payload, turn: turn),
-                              reason: reason, turn: turn).id
+    ) async throws -> FiledApproval {
+        let request = Self.requestPayload(toolName: toolName, surface: surface, payload: payload, turn: turn)
+        let record = try await fileRequest(request, reason: reason, turn: turn)
+        return .pending(id: record.id, location: "Mac chat or on your phone")
     }
 
     nonisolated static func requestPayload(toolName: String, surface: String, payload: JSONValue,
@@ -37,6 +38,7 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
             "input": payload,
             "origin": envelope.persistedApprovalOrigin(sessionID: turn.verifiedSessionID),
         ]
+        if toolName == "move_file", let putBack = turn[TrashReturn.self] { request["undoReceipt"] = .string(putBack.receipt) }
         request["peer"] = PeerDataTaint.carriedRecord(turn: turn, surface: surface)
         request["fileAccess"] = turn.fileAccess.map(JSONValue.string) ?? .null
         request["fileAccessCeiling"] = turn.fileAccessCeiling.jsonValue
@@ -46,13 +48,28 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
     }
 
     func fileRequest(_ requestPayload: JSONValue, reason: String, turn: Turn) async throws -> ApprovalRecord {
-        guard case .object(let request) = requestPayload,
+        guard case .object(var request) = requestPayload,
               case .string(let toolName)? = request["toolName"],
               case .string(let surface)? = request["surface"],
               case .object? = request["origin"] else { preconditionFailure("Invalid chat approval request") }
-        let words = ApprovalWords.call(tool: toolName, input: request["input"])
+        var names = ApprovalWords.agentIDs(in: request["input"]).reduce(into: [String: JSONValue]()) { names, id in
+            names[id] = PeerDataTaint.sourceName(dataRoot, id).map(JSONValue.string)
+        }
+        if ToolActivityPresentation.knownTitle(toolName) == nil, let ability = (try? AbilityStore(dataRoot: dataRoot).selectedPart(toolName))?.row {
+            let purpose = ToolActivityPresentation.acting(ability["description"]?.stringValue ?? "")
+            names[toolName] = .string("Run my ability “\(ability["name"]?.stringValue ?? toolName)”" + (purpose.isEmpty ? "" : " (\(purpose))"))
+        }
+        if !names.isEmpty { request["names"] = .object(names) }
+        if case .object(var peer)? = request["peer"] {
+            let steer = try PeerDataTaint.steer(in: request["peer"])
+            let covers = steer.sources.filter { !steer.elevated.contains($0) && !PeerDataTaint.ownerTrusts(dataRoot, $0) }
+                .map { PeerDataTaint.sourceName(dataRoot, $0) ?? $0 }
+            if !covers.isEmpty { peer["covers"] = .array(covers.map(JSONValue.string)) }
+            request["peer"] = .object(peer)
+        }
+        let words = ApprovalWords.call(tool: toolName, input: request["input"], names: names)
         let inbox = ApprovalInbox(root: dataRoot)
-        let outcome = try await inbox.createOrTouchPending(
+        return try await inbox.create(
             .object([
                 "title": .string(Self.approvalTitle(
                     act: words.act,
@@ -65,14 +82,12 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
                 "action": .string(toolName),
                 "risk": .string("confirm"),
                 "reason": .string(reason),
-                "payload": requestPayload,
+                "payload": .object(request),
                 "payloadPreview": .string(words.says),
                 "remoteResolvable": .bool(true),
                 "localOnly": .bool(false),
             ]),
-            turn: turn, matchesPending: { payload in Self.isSameRequest(payload, requestPayload) }
-        )
-        return outcome.record
+            turn: turn)
     }
 
     public static func peerRequesterName(surface: String, peerID: String?, dataRoot: URL) throws -> String? {
@@ -95,42 +110,5 @@ public actor NativeAgentChatApprovalFiler: NonBlockingApprovalFiler {
         let who = title[title.startIndex..<range.lowerBound]
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return who.isEmpty ? nil : who
-    }
-
-    private static func attributionFree(_ origin: JSONValue?) -> JSONValue? {
-        guard case .object(var fields)? = origin else { return origin }
-        fields["answerExperienceID"] = nil
-        fields["workIdentity"] = nil
-        return .object(fields.filter { $0.value != .null })
-    }
-
-    nonisolated static func isSameRequest(_ lhs: JSONValue, _ rhs: JSONValue) -> Bool {
-        guard case .object(let left) = lhs, case .object(let right) = rhs,
-              left["kind"] == .string("chat_tool_approval") else { return false }
-        return left["kind"] == right["kind"]
-            && left["toolName"] == right["toolName"]
-            && left["surface"] == right["surface"]
-            && left["input"] == right["input"]
-            && left["telegram"] == right["telegram"]
-            && attributionFree(left["origin"]) == attributionFree(right["origin"])
-            && left["peer"] == right["peer"]
-            && left["hostCallID"] == right["hostCallID"]
-            && left["fileAccess"] == right["fileAccess"]
-            && left["fileAccessCeiling"] == right["fileAccessCeiling"]
-    }
-
-    public func pendingApprovalResult(
-        id: String,
-        toolName: String,
-        surface: String,
-        reason: String
-    ) async -> JSONValue {
-        return ToolNotRunStatus.approvalFiled.reporting(.object([
-            "status": .string("waiting_approval"),
-            "approvalId": .string(id),
-            "tool": .string(toolName),
-            "surface": .string(surface),
-            "reason": .string(reason),
-        ]))
     }
 }

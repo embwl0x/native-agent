@@ -6,7 +6,7 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `ProviderRouter.swift` | ProviderRouter checked picker state, routing snapshots and reconstruction |
 public actor ProviderRouter: Sendable {
-    let dataRoot: URL
+    package nonisolated let dataRoot: URL
     let surfacesPath: URL
     let activeProviderPath: URL
     private struct PickerGeneration: Sendable {
@@ -45,14 +45,16 @@ public actor ProviderRouter: Sendable {
     }
     public func reconstructRouting(_ input: JSONValue) async throws {
         guard case .object(let fields) = input,
-              case .object(let surfaces)? = fields["surfaces"],
-              case .object(let active)? = fields["active"],
-              surfaces["chat"] != nil, active["chat"] != nil else {
+              case .object(let choices)? = fields["surfaces"],
+              case .object(let accounts)? = fields["active"],
+              choices["chat"] != nil, accounts["chat"] != nil else {
             throw ProviderRoutingError.configurationFailed(
                 "Reconstruction needs complete surfaces and active objects, including Chat, and the three BaseHash values from providers.routing_repair.")
         }
-        try Self.validateSurfacePreferences(surfaces)
-        let routes = try Self.loadActiveProviderObjectChecked(active)
+        try Self.validateSurfacePreferences(choices)
+        let surfaces = choices.filter { $0.key != "telegram" }
+        let active = accounts.filter { $0.key != "telegram" }
+        let routes = try Self.loadActiveProviderObjectChecked(accounts).filter { $0.key != "telegram" }
         guard Set(surfaces.keys) == Set(routes.keys), surfaces.keys.allSatisfy(MODEL_SURFACES.contains) else {
             throw ProviderRoutingError.configurationFailed("Reconstruction needs an explicit model and account for every selected surface.")
         }
@@ -60,8 +62,8 @@ public actor ProviderRouter: Sendable {
         let savedActive = (try? Self.loadActiveProviderStateChecked(at: activeProviderPath)) ?? [:]
         let soleConnected = soleConnectedProviderID()
         let providers = try nativeListProviders(
-            openRouterModels: OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)?.map { $0.providerJSON() },
-            moonshotModels: MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)?.map { $0.providerJSON() }
+            openRouterModels: OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot),
+            moonshotModels: MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)
         ).providers
         for (surface, value) in surfaces {
             let model: String?
@@ -305,17 +307,15 @@ public actor ProviderRouter: Sendable {
         }
         return SHA256Hex.of(data)
     }
-    nonisolated static func updatedSurfaceRoot(
-        _ root: [String: JSONValue],
+    nonisolated static func updateSurface(
+        _ root: inout [String: JSONValue],
         surface: String,
         model: String?,
         reasoningEffort: String?,
         serviceTier: String?,
         seedMissingControls: Bool
-    ) -> [String: JSONValue] {
-        var updated = root
-        var entry: [String: JSONValue] = [:]
-        if case .object(let existing)? = updated[surface] { entry = existing }
+    ) {
+        var entry = root[surface]?.objectValue ?? [:]
         if let model { entry["model"] = .string(model) }
         if let reasoningEffort {
             entry["reasoningEffort"] = .string(reasoningEffort)
@@ -327,17 +327,7 @@ public actor ProviderRouter: Sendable {
         } else if seedMissingControls, entry["serviceTier"] == nil {
             entry["serviceTier"] = .string("default")
         }
-        updated[surface] = .object(entry)
-        return updated
-    }
-    nonisolated static func updatedActiveRoot(
-        _ root: [String: JSONValue],
-        surface: String,
-        providerId: String
-    ) -> [String: JSONValue] {
-        var updated = root
-        updated[surface] = .string(providerId)
-        return updated
+        root[surface] = .object(entry)
     }
     func reconcilePendingSurfaceConfigurationLocked() async throws {
         guard let data = try ProviderStateValidation.dataIfPresent(at: surfaceTransactionPath) else { return }
@@ -432,12 +422,10 @@ public actor ProviderRouter: Sendable {
     public func checkedRoutingSnapshot(preview: Bool = false) async throws -> ProviderRoutingSnapshot {
         if preview { return try await checkedRoutingSnapshotReadOnly() }
         let pickerState = try await reconciledPickerState()
-        let snapshot = try selectionRoutingSnapshot(
+        return try selectionRoutingSnapshot(
             surfaces: pickerState.surfaces,
             active: pickerState.active, revision: pickerState.revision, preview: false
         )
-        RepairOwed.settle(dataRoot, operation: "provider.routing.read", evidence: .init(source: "provider.routing", id: UUID().uuidString))
-        return snapshot
     }
     public func checkedRoutingSnapshotReadOnly() async throws -> ProviderRoutingSnapshot {
         let transactionPath = surfaceTransactionPath

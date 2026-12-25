@@ -103,11 +103,6 @@ public enum OrganismResolutionFelt {
     ) {
         var stamps = ledger.lastResolutionFeltAt ?? [:]
         stamps[kind.rawValue] = now
-        let valid = Set([
-            OrganismPredictionKind.toolCompletion, .providerCompletion,
-            .phoneDelivery, .approvalResolution, .workflowAdvance,
-            .semanticExpectation,
-        ].map(\.rawValue))
-        ledger.lastResolutionFeltAt = stamps.filter { valid.contains($0.key) }
+        ledger.lastResolutionFeltAt = stamps.filter { OrganismPredictionKind(rawValue: $0.key) != nil }
     }
 }

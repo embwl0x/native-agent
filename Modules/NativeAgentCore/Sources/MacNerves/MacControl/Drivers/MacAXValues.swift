@@ -12,7 +12,7 @@ import SenseCore
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacAXValues.swift` | AX identity, geometry, bounded read evidence and shared window inventory |
+// Blueprint: | `MacAXValues.swift` | AX identity, whether a window still holds the document it was seen with (`holds`: the same one, or the first file of one that had none, as it was saved here or under the name its title showed), geometry, bounded read evidence, shared window inventory and the one order that names an app's window: focused, main, first |
 public struct MacAXFrame: Sendable, Hashable {
     public let x: Double
     public let y: Double
@@ -24,6 +24,8 @@ public struct MacAXFrame: Sendable, Hashable {
         self.w = w
         self.h = h
     }
+    init(_ rect: CGRect) { self.init(x: rect.minX, y: rect.minY, w: rect.width, h: rect.height) }
+    var rect: CGRect { CGRect(x: x, y: y, width: w, height: h) }
     public func toJSON() -> JSONValue {
         .object([
             "x": .double(x),
@@ -54,6 +56,7 @@ public struct MacAXAttributes: Sendable, Equatable {
     public let displayTitle: String?
     var listRead: MacAXAttributeRead.ListRead?
     var queryFields: [String: JSONValue]?
+    var address: String?
     public let listSummary: String?
     public let isHiddenMenuItem: Bool
     public let menuCommandKey: String?
@@ -136,11 +139,6 @@ public struct MacAXAppInfo: Sendable, Equatable {
         ])
     }
 }
-struct MacForegroundSnapshot: Sendable {
-    let app: MacAXAppInfo
-    let window: MacAXWindowIdentity?
-
-}
 public struct MacAXWindowIdentity: Sendable, Equatable {
     public let pid: Int32
     public let index: Int?
@@ -151,15 +149,14 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
     public let attributeGaps: [String]
     package var document: String? = nil
     package var nativeWindow: MacAXNativeElementIdentity?
+    var number: Int? { nativeWindow.flatMap(MacSeat.number) }
     package func retaining(_ window: AXUIElement) -> Self {
         var identity = self
         identity.nativeWindow = MacAXNativeElementIdentity(element: window)
         return identity
     }
-    package var closed: Bool? {
-        guard let element = nativeWindow?.element else { return nil }
-        var role: CFTypeRef?
-        return MacAXExecutionLane.sync { unsafe AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) } == .invalidUIElement
+    func closed(context: MacOperationContext) -> Bool? {
+        nativeWindow.map { !context.liveWindows.stands($0, until: context.readsUntil) }
     }
     func retainingWindow(_ ref: MacAXElementRef, in source: any MacAXElementSource, context: MacOperationContext) -> Self {
         if let source = source as? SystemMacAXElementSource, let window = source.element(ref) {
@@ -195,9 +192,7 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
                 try? MacAXAttributeRead.checked(context: context) { context in
                     let app = AXUIElementCreateApplication(pid)
                     return Focus(
-                        window: (MacAXAttributeRead.copyElement(app, kAXFocusedWindowAttribute, context: context)
-                            ?? MacAXAttributeRead.copyElement(app, kAXMainWindowAttribute, context: context))
-                            .map(MacAXNativeElementIdentity.init(element:)),
+                        window: MacAXWindowInventory.current(of: app, context: context).map(MacAXNativeElementIdentity.init(element:)),
                         element: MacAXAttributeRead.copyElement(app, kAXFocusedUIElementAttribute, context: context)
                             .map(MacAXNativeElementIdentity.init(element:))
                     )
@@ -207,11 +202,25 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
     }
 
     static func readDocument(_ window: AXUIElement, context: MacOperationContext) throws -> String? {
-        for attribute in [kAXDocumentAttribute, kAXFilenameAttribute] {
-            let name = try MacAXAttributeRead.checkedText(window, attribute, context: context)
-            if !name.isEmpty { return name }
+        let keys = [kAXDocumentAttribute, kAXFilenameAttribute]
+        let values = try MacAXAttributeRead.checkedBatch(window, keys, context: context)
+        var label: String?
+        for key in keys {
+            guard let raw = try values[key] else { continue }
+            guard let name = MacWindowPage.address(raw) else {
+                throw MacAccessibilityReader.NativeReadFailure(detail: "Accessibility returned an invalid document address.")
+            }
+            if name.hasPrefix("/") || URL(string: name)?.scheme != nil { return name }
+            if label == nil, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { label = name }
         }
-        return nil
+        return label
+    }
+
+    static func file(of window: AXUIElement, context: MacOperationContext) throws -> URL? {
+        guard let name = try readDocument(window, context: context) else { return nil }
+        if name.hasPrefix("/") { return URL(fileURLWithPath: name) }
+        guard let file = URL(string: name), file.isFileURL, file.path.hasPrefix("/") else { return nil }
+        return file
     }
 
     func isCurrent(context: MacOperationContext) -> Bool {
@@ -219,7 +228,7 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
         return MacAXExecutionLane.sync {
             do {
                 return try MacAXAttributeRead.checkedFrame(element, context: context) == frame
-                    && Self.readDocument(element, context: context) == document
+                    && holdsDocument(context: context)
             } catch { return false }
         }
     }
@@ -227,8 +236,26 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
     func holdsDocument(context: MacOperationContext) -> Bool {
         guard let element = nativeWindow?.element else { return false }
         return MacAXExecutionLane.sync {
-            do { return try Self.readDocument(element, context: context) == document } catch { return false }
+            do {
+                let now = try Self.readDocument(element, context: context)
+                return holds(now, savedAs: context.actWindow?.nativeWindow == nativeWindow ? context.seat?.savedAs : nil)
+            } catch { return false }
         }
+    }
+
+    func holdsWindow(_ other: Self?, savedAs: URL? = nil) -> Bool {
+        guard let other, let nativeWindow, nativeWindow == other.nativeWindow else { return false }
+        return holds(other.document, savedAs: savedAs)
+    }
+
+    func holds(_ now: String?, savedAs: URL? = nil) -> Bool {
+        if now == document { return true }
+        guard document == nil, let file = now.flatMap({ $0.hasPrefix("/") ? URL(filePath: $0) : URL(string: $0) }) else { return false }
+        guard file.isFileURL else { return false }
+        if let savedAs { return NativeAgentWorkspaceRoot.canonicalFileURL(file) == savedAs }
+        if file.pathComponents.contains("Autosave Information") { return true }
+        guard let title = MacWindowThing.documentTitle(title) else { return false }
+        return [file.lastPathComponent, file.deletingPathExtension().lastPathComponent].contains(title)
     }
 
     public static let rectTolerance = 2.0
@@ -297,6 +324,7 @@ public struct MacAXWindowIdentity: Sendable, Equatable {
             "index": index.map { .int(Int64($0)) } ?? .null,
             "role": .string(role),
         ]
+        if let number { object["number"] = .int(Int64(number)) }
         if let subrole { object["subrole"] = .string(subrole) }
         if let title {
             object["title"] = MacScreenViewTextRedaction.redactedLegendString(
@@ -366,21 +394,41 @@ public struct MacAXTreeSnapshot: Sendable, Equatable {
     public let truncationReasons: [String]
     public let skippedAtLeast: Int
     public let readFailures: [String]
+    func rebased(at path: [Int], ancestors: [MacAXNode] = []) -> Self {
+        guard !path.isEmpty else { return self }
+        let descendants = nodes.map { MacAXNode(attributes: $0.attributes, path: path + $0.path, element: $0.element) }
+        return Self(nodes: ancestors + descendants, truncated: truncated, truncationReasons: truncationReasons,
+            skippedAtLeast: skippedAtLeast, readFailures: readFailures)
+    }
+
     var readGapsJSON: [String: JSONValue] {
-        let errors = nodes.compactMap { $0.attributes.actionsUnreadable }
-        let attributeErrors = nodes.flatMap { $0.attributes.attributeGaps }
-        let withheld = nodes.filter { node in
-            node.attributes.labelUnreadable
-                || node.attributes.enabled == nil && node.attributes.attributeGaps.contains { $0.hasPrefix("AXEnabled:") }
+        var controls = 0, actions = 0, gaps = 0, withheld = 0, optional = 0
+        var firstAction: String?, firstGap: String?, firstWithheld: String?
+        for node in nodes {
+            let attributes = node.attributes
+            let errors = attributes.attributeGaps
+            if let failure = attributes.actionsUnreadable {
+                actions += 1
+                firstAction = firstAction ?? failure
+            }
+            gaps += errors.count
+            firstGap = firstGap ?? errors.first
+            let withholds = attributes.labelUnreadable || attributes.enabled == nil && errors.contains { $0.hasPrefix("AXEnabled:") }
+            if withholds {
+                withheld += 1
+                firstWithheld = firstWithheld ?? errors.first
+            } else { optional += errors.count }
+            if withholds || attributes.actionsUnreadable != nil,
+               MacPerceptionCompiler.controlRoles.contains(attributes.role) || MacPerceptionCompiler.isInteractive(attributes) { controls += 1 }
         }
-        let withheldErrors = withheld.flatMap { $0.attributes.attributeGaps }
-        return ["actions_unreadable_count": .int(Int64(errors.count)),
-                "actions_unreadable_first_error": errors.first.map(JSONValue.string) ?? .null,
-                "attribute_gaps_count": .int(Int64(attributeErrors.count)),
-                "attribute_gaps_first_error": attributeErrors.first.map(JSONValue.string) ?? .null,
-                "attribute_gaps_withholding_count": .int(Int64(withheld.count)),
-                "attribute_gaps_withholding_first_error": withheldErrors.first.map(JSONValue.string) ?? .null,
-                "attribute_gaps_optional_count": .int(Int64(attributeErrors.count - withheldErrors.count))]
+        return ["controls_unreadable_count": .int(Int64(controls)),
+                "actions_unreadable_count": .int(Int64(actions)),
+                "actions_unreadable_first_error": firstAction.map(JSONValue.string) ?? .null,
+                "attribute_gaps_count": .int(Int64(gaps)),
+                "attribute_gaps_first_error": firstGap.map(JSONValue.string) ?? .null,
+                "attribute_gaps_withholding_count": .int(Int64(withheld)),
+                "attribute_gaps_withholding_first_error": firstWithheld.map(JSONValue.string) ?? .null,
+                "attribute_gaps_optional_count": .int(Int64(optional))]
     }
     func readGapsJSON(including additionalNodes: [MacAXNode], source: any MacAXElementSource) -> [String: JSONValue] {
         var combined = nodes
@@ -416,6 +464,15 @@ public struct MacAXElementRef: Sendable, Hashable {
     public init(id: Int) { self.id = id }
 }
 enum MacAXWindowInventory {
+    static func current(of app: AXUIElement, prepare: (AXUIElement) -> AXUIElement = { $0 }, context: MacOperationContext) -> AXUIElement? {
+        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            if let window = MacAXAttributeRead.copyElement(app, attribute, context: context).map(prepare),
+               SystemMacAXElementSource.isWindow(window, context: context) { return window }
+        }
+        return MacAXAttributeRead.copyElementArray(app, kAXWindowsAttribute, context: context).map(prepare)
+            .first { SystemMacAXElementSource.isWindow($0, context: context) }
+    }
+
     static func read(pid: Int32, requireList: Bool = false, context: MacOperationContext) -> [AXUIElement] {
         let appElement = AXUIElementCreateApplication(pid)
         return union(

@@ -4,7 +4,7 @@ import NativeAgentShared
 import QuartzCore
 import SwiftUI
 
-// Blueprint: | `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, its running row riding the visible bottom edge while the user reads above it, clear of hover controls, ticking only while its window is on screen or yielding to the agent's pointer |
+// Blueprint: | `TranscriptDocumentController+TurnLine.swift` | The turn line's place in the document: hosted below the last paragraph for the whole running turn, its height part of the document's end, its running row riding the visible bottom edge while the user reads above it or the document does not hold the end, clear of hover controls, ticking only while its window is on screen or yielding to the agent's pointer |
 
 extension TranscriptDocumentController {
     func mountTurnLine(environment: EnvironmentValues) {
@@ -42,7 +42,7 @@ extension TranscriptDocumentController {
     }
 
     func hostsTurnLine(_ view: NSView) -> Bool {
-        view === turnLineHost && turnLineShown
+        view === turnLineHost && turnLineShown && !view.isHidden
     }
 
     func isTurnLine(_ view: NSView) -> Bool {
@@ -79,11 +79,10 @@ extension TranscriptDocumentController {
 
     @objc func stepTurnLine(_ link: CADisplayLink?) {
         guard let ease = turnLineEase, let host = turnLineHost else { return }
-        let elapsed = revealsAtOnce ? 1 : min(1, (CACurrentMediaTime() - ease.start) / NativeAgentMotion.standardDuration)
-        let t = CGFloat(elapsed * elapsed * (3 - 2 * elapsed))
+        let t = revealsAtOnce ? 1 : NativeAgentMotion.eased(since: ease.start)
         host.alphaValue = ease.alpha + ((turnLineShown ? 1 : 0) - ease.alpha) * t
         let height = ease.from + (ease.to - ease.from) * t
-        if elapsed >= 1 {
+        if t >= 1 {
             turnLineEase = nil
             turnLineLink?.invalidate()
             turnLineLink = nil
@@ -99,7 +98,9 @@ extension TranscriptDocumentController {
         let top = lastFragmentFrame(ensuringLayout: false).map { $0.maxY + origin.y } ?? origin.y
         let row = turnLineReport.row
         let edge = readingBottom - floatingLift
-        let rides = turnLineShown && turnLineReport.running && row > 0 && !following && !pendingOpen && top + row > edge
+        let rides = turnLineShown && turnLineReport.running && row > 0 && !following && !pendingOpen && (!holdsEnd || top + row > edge)
+        let away = !holdsEnd && !rides
+        if host.isHidden != away { host.isHidden = away }
         var ride: ClosedRange<CGFloat>?
         if turnLineShown {
             let frame = rides ? NSRect(x: origin.x, y: edge - row, width: containerWidth, height: row + NativeAgentSpacing.xs)
@@ -112,6 +113,7 @@ extension TranscriptDocumentController {
         if let handle, handle.controller === self, handle.turnLineRides != rides { handle.turnLineRides = rides }
         guard ride != turnLineRide else { return }
         turnLineRide = ride
+        noteSight()
         if let ride, let reach = hoverReach, ride.overlaps(reach) { setHover(nil, code: model.codeCopy) }
         if model.hover != nil || model.codeCopy != nil { rehover() }
     }
@@ -125,10 +127,5 @@ extension TranscriptDocumentController {
         let onScreen = window.map { RendererProtection.shared.yields($0) || ($0.isVisible && $0.occlusionState.contains(.visible)) } ?? false
         let active = pageVisible && onScreen && turnLineShown
         if turnLineBox.active != active { turnLineBox.active = active }
-    }
-
-    @objc func turnLineWindowChanged(_ note: Notification) {
-        guard let window = note.object as? NSWindow, window === textView.window else { return }
-        updateTurnLineActivity()
     }
 }

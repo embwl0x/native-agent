@@ -1,9 +1,8 @@
 import CryptoKit
 import Foundation
 import Darwin
-import Synchronization
 import NativeAgentShared
-// Blueprint: | `DurableFiles+JSONL.swift` | Append and read checked JSONL, keeping decoded rows current across confirmed appends and single-row edits |
+// Blueprint: | `DurableFiles+JSONL.swift` | Append and read checked JSONL |
 
 extension DurableFiles {
     @concurrent public static func appendJSONL(_ record: JSONValue, to path: URL) async throws {
@@ -14,8 +13,8 @@ extension DurableFiles {
         try appendRecords(records, to: path, durable: true)
     }
 
-    package struct AppendRevision {
-        let before: SnapshotTailOpLog.FileStamp
+    package struct AppendRevision: Sendable {
+        package let before: SnapshotTailOpLog.FileStamp
         package let after: SnapshotTailOpLog.FileStamp
 
         package func extended(_ stamp: SnapshotTailOpLog.FileStamp) -> Bool {
@@ -32,159 +31,79 @@ extension DurableFiles {
         let dir = path.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let payload = try Self.serializeJSONL(records)
-        let revision = try Self.appendBytes(payload, to: path, durable: durable, privateFile: true, trackingRevision: true)
-        if let revision, jsonlCache.withLock({ entries in
-            entries.contains { $0.path == path && $0.stamp == revision.before && $0.read.endsWithNewline }
-        }) {
-            let added = Self.decodeJSONL(payload) { value, _ in value }
-            jsonlCache.withLock { entries in
-                guard added.report.isClean, let index = entries.firstIndex(where: {
-                    $0.path == path && $0.stamp == revision.before && $0.read.endsWithNewline
-                }) else { return }
-                entries[index].read.rows += added.rows
-                entries[index].read.report.physicalLineCount += added.report.physicalLineCount
-                entries[index].stamp = revision.after
-            }
-        }
-        return trackingRevision ? revision : nil
+        return try Self.appendBytes(payload, to: path, durable: durable, privateFile: true, trackingRevision: trackingRevision)
     }
 
     package static func serializeJSONL(_ records: [JSONValue]) throws -> Data {
-        var payload = Data()
+        var payload: [UInt8] = []
         for record in records {
-            payload.append(try record.serializedData(pretty: false))
+            try record.encode(into: &payload, pretty: false, ascii: true, indentLevel: 0, path: { "" })
             payload.append(0x0A)
         }
-        return payload
+        return Data(payload)
     }
 
     @concurrent public static func readJSONL(_ path: URL) async throws -> [JSONValue] {
-        try readJSONL(path, at: nil, parse: nil).rows
-    }
-
-    package static func readJSONL(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?,
-                                  parse: ((Data) throws -> JSONValue)? = nil) throws -> (rows: [JSONValue], stamp: SnapshotTailOpLog.FileStamp?) {
-        let read = try readJSONLReporting(path, at: stamp, parse: parse)
-        guard read.report.malformedLineCount == 0, !read.report.trailingPartialLine else {
+        let read = try mendingTornTail(path)
+        guard read.report.isClean else {
             throw PersistenceCoreError.ioFailure("""
                 JSONL evidence is incomplete at \(path.path): \(read.report.malformedLineCount) malformed row(s), \
                 trailingPartial=\(read.report.trailingPartialLine). Repair the feed or use the reporting reader to retain its integrity receipt.
                 """)
         }
-        return (read.rows, read.stamp)
-    }
-
-    package typealias JSONLRead = (rows: [JSONValue], report: JSONLReadReport, endsWithNewline: Bool)
-    private static let jsonlCache = Mutex<[(path: URL, stamp: SnapshotTailOpLog.FileStamp, base: SnapshotTailOpLog.FileStamp, read: JSONLRead)]>([])
-
-    package static func cachedJSONL(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?)
-        -> (rows: [JSONValue], report: JSONLReadReport, base: SnapshotTailOpLog.FileStamp)? {
-        guard let stamp else { return nil }
-        return jsonlCache.withLock { entries in
-            guard let index = entries.firstIndex(where: { $0.path == path && $0.stamp == stamp }) else { return nil }
-            let hit = entries.remove(at: index)
-            entries.append(hit)
-            return (hit.read.rows, hit.read.report, hit.base)
-        }
-    }
-
-    package static func cacheJSONL(_ read: JSONLRead, for path: URL, at stamp: SnapshotTailOpLog.FileStamp?) {
-        guard read.report.isClean, let stamp, stamp == SnapshotTailOpLog.fileStamp(path) else { return }
-        jsonlCache.withLock { entries in
-            entries.removeAll { $0.path == path }
-            entries.append((path, stamp, stamp, read))
-            if entries.count > 4 { entries.removeFirst() }
-        }
-    }
-
-    package static func updateCachedJSONL(_ path: URL, from before: SnapshotTailOpLog.FileStamp,
-                                          to written: SnapshotTailOpLog.FileStamp, fromEnd: Int,
-                                          original: JSONValue, replacement: Data) -> Bool {
-        guard let parsed = try? JSONValue.parseUTF8(replacement.bytes) else { return false }
-        return jsonlCache.withLock { entries in
-            guard let i = entries.firstIndex(where: { $0.path == path && $0.stamp == before }),
-                  entries[i].read.report.isClean, entries[i].read.rows.count == entries[i].read.report.physicalLineCount,
-                  entries[i].read.rows.indices.contains(fromEnd) else { return false }
-            let index = entries[i].read.rows.count - 1 - fromEnd
-            guard entries[i].read.rows[index] == original else { return false }
-            entries[i].read.rows[index] = parsed
-            entries[i].stamp = written
-            return true
-        }
+        return read.rows
     }
 
     @concurrent public static func readJSONLReporting(_ path: URL) async throws -> (rows: [JSONValue], report: JSONLReadReport) {
-        let stamp = SnapshotTailOpLog.fileStamp(path)
-        if let hit = cachedJSONL(path, at: stamp) { return (hit.rows, hit.report) }
-        let read = try readJSONLReporting(path, at: nil, parse: nil)
-        cacheJSONL((read.rows, read.report, read.endsWithNewline), for: path, at: stamp)
-        return (read.rows, read.report)
+        try mendingTornTail(path)
     }
 
-    private static func readJSONLReporting(_ path: URL, at stamp: SnapshotTailOpLog.FileStamp?,
-                                           parse: ((Data) throws -> JSONValue)?) throws
-        -> (rows: [JSONValue], report: JSONLReadReport, stamp: SnapshotTailOpLog.FileStamp?, endsWithNewline: Bool) {
-        let data: Data
+    private static func mendingTornTail(_ path: URL) throws -> (rows: [JSONValue], report: JSONLReadReport) {
+        let data: Data, stamp = SnapshotTailOpLog.fileStamp(path)
         do { data = try Data(contentsOf: path) }
         catch CocoaError.fileReadNoSuchFile { data = Data() }
-        let read = Self.decodeJSONL(data, parse: parse) { value, _ in value }
-        if let stamp, stamp != SnapshotTailOpLog.fileStamp(path) {
-            throw PersistenceCoreError.ioFailure("Transcript changed while reading \(path.path)")
-        }
-        if read.report.trailingPartialLine,
-           let repaired = try FileLockScope.withHeldLock(at: path.path + ".lock", {
-               let complete = Data(data[..<(data.lastIndex(of: 0x0A).map { data.index(after: $0) } ?? data.startIndex)])
-               let repairedStamp = try Self.writeDataAtomicDurable(complete, to: path, trackingRevision: stamp != nil)
-               var report = read.report
-               report.trailingPartialLine = false
-               report.physicalLineCount -= 1
-               return (read.rows, report, repairedStamp, complete.last == 0x0A)
-           }) {
-            return repaired
-        }
-        return (read.rows, read.report, stamp, data.last == 0x0A)
+        let read = decodeJSONL(data) { value, _ in value }
+        guard read.report.trailingPartialLine, let stamp,
+              let repaired = try FileLockScope.withHeldLock(on: path, {
+                  let end = data.lastIndex(of: 0x0A).map { $0 + 1 } ?? 0
+                  _ = try cut(path, to: end, from: stamp)
+                  var report = read.report
+                  report.trailingPartialLine = false
+                  report.physicalLineCount -= 1
+                  return (read.rows, report)
+              }) else { return read }
+        return repaired
     }
 
     public static func decodeJSONL<Row>(
         _ data: Data, row: (JSONValue, Int) -> Row?
     ) -> (rows: [Row], report: JSONLReadReport) {
-        decodeJSONL(data, parse: nil, row: row)
-    }
-
-    private static func decodeJSONL<Row>(
-        _ data: Data, parse: ((Data) throws -> JSONValue)?, row: (JSONValue, Int) -> Row?
-    ) -> (rows: [Row], report: JSONLReadReport) {
-        let lines = physicalJSONLLines(data)
-        let endsWithNewline = data.last == 0x0A
+        let bytes = data.bytes
         var rows: [Row] = []
-        rows.reserveCapacity(lines.count)
-        var malformed = 0
+        var malformed = 0, physical = 0, start = 0
         var trailingPartial = false
-        for (index, line) in lines.enumerated() {
+        while start < bytes.byteCount {
+            var end = start
+            while end < bytes.byteCount, bytes[end] != 0x0A { end += 1 }
+            let line = bytes.extracting(start..<end)
+            physical += 1
             do {
-                _ = try UTF8Span(validating: line.span)
-            } catch {
-                malformed += 1
-                continue
-            }
-            do {
-                let parsed = if let parse { try parse(line) } else { try JSONValue.parseUTF8(line.bytes) }
-                if let decoded = row(parsed, line.count + 1) { rows.append(decoded) }
+                let parsed = try JSONValue.parseUTF8(line)
+                if let decoded = row(parsed, end - start + 1) { rows.append(decoded) }
                 else { malformed += 1 }
-            } catch CocoaError.fileReadCorruptFile {
-                malformed += 1
             } catch {
-                if index == lines.count - 1 && !endsWithNewline {
+                if end == bytes.byteCount, let _ = try? UTF8Span(validating: Span<UInt8>(viewing: line)) {
                     trailingPartial = true
                 } else {
                     malformed += 1
                 }
             }
+            start = end + 1
         }
         return (rows, JSONLReadReport(
             malformedLineCount: malformed,
             trailingPartialLine: trailingPartial,
-            physicalLineCount: lines.count
+            physicalLineCount: physical
         ))
     }
 
@@ -247,7 +166,7 @@ extension DurableFiles {
         rows.reserveCapacity(tail.count)
         var malformedJSONRowCount = 0
         for line in tail {
-            if String(data: line, encoding: .utf8) != nil, let row = try? JSONValue.parse(line) {
+            if let _ = try? UTF8Span(validating: line.span), let row = try? JSONValue.parse(line) {
                 rows.append(row)
             } else {
                 malformedJSONRowCount += 1
@@ -281,17 +200,7 @@ extension DurableFiles {
             return ([], 0, false, false)
         }
 
-        let toRead: Int
-        let seekFromEnd: Bool
-        if let maxBytes, size > maxBytes {
-            toRead = maxBytes
-            seekFromEnd = true
-        } else {
-            toRead = size
-            seekFromEnd = false
-        }
-
-        let lowerBound = size - toRead
+        let lowerBound = size - min(size, maxBytes ?? size)
         var offset = size
         var chunks: [Data] = []
         var delimitersNeeded = limit
@@ -341,12 +250,10 @@ extension DurableFiles {
             }
             chunks.append(chunk)
         }
-        var data = Data()
+        var data = chunks.removeLast()
         for chunk in chunks.reversed() { data.append(chunk) }
-        var parts = data.split(separator: 0x0A, omittingEmptySubsequences: false)
-        if parts.last?.isEmpty == true { parts.removeLast() }
-        return (parts.map { Data($0) }, size - offset, seekFromEnd,
+        let parts = physicalJSONLLines(data)
+        return (parts, size - offset, lowerBound > 0,
                 offset > 0 && !foundStart && !parts.isEmpty)
     }
-
 }

@@ -73,10 +73,8 @@ public actor TurnTraceThinkingReader {
             default: throw PersistenceCoreError.ioFailure("Thinking counts have a model call without a readable purpose.")
             }
             let day = calendar.startOfDay(for: event.ts)
-            var counts = buckets[day] ?? Day()
-            counts.calls += 1
-            if purpose == "turn" { counts.turns.insert(event.turnId) }
-            buckets[day] = counts
+            buckets[day, default: Day()].calls += 1
+            if purpose == "turn" { buckets[day, default: Day()].turns.insert(event.turnId) }
         }
     }
 
@@ -90,7 +88,7 @@ public actor TurnTraceThinkingReader {
         let resolvedRoot = lane.resolvedDataRoot()
         let key = resolvedRoot.standardizedFileURL.path
         let store = ExperienceStore.at(resolvedRoot)
-        let currentWatermark = await store.thinkingWatermark()
+        let currentWatermark = store.thinkingWatermark()
         if let cached = cache[key],
            cached.canIncrement,
            cached.timeZone == calendar.timeZone,

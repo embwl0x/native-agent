@@ -43,17 +43,6 @@ public final class SyncFacade {
             .store(in: &subscriptions)
     }
 
-    public func usePhoneHere() async {
-        guard let owner else { return }
-        if !(await owner.bridge.usePhoneHere()) {
-            pairingError = "This Mac could not take the iPhone pairing. Check iCloud and try again."
-        }
-    }
-
-    public func setStatus(_ status: PairedPhoneStore.Phone.Status, id: String) async {
-        _ = await owner?.pairedPhones.setStatus(status, id: id)
-    }
-
     public func checkPairingDelivery() async {
         guard let owner, !isCheckingPairing, !isRotatingSecret else { return }
         isCheckingPairing = true

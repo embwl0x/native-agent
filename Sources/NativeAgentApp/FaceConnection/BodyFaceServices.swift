@@ -8,7 +8,8 @@ import MindCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `BodyFaceServices.swift` | Body-owned contact, Desk, graph and resource acts for the separate window |
+import UniformTypeIdentifiers
+// Blueprint: | `BodyFaceServices.swift` | Body-owned Make saves with picture omissions, contact, Desk, graph and resource acts for the separate window; opening or closing a Desk item answers once the window holds the page that shows it (`showDesk`); `table.words` reads what one card of the saved table says, `piece.told` what the user said of one version of a piece and the files it was made by |
 
 @MainActor
 final class BodyFaceServices {
@@ -16,6 +17,7 @@ final class BodyFaceServices {
     private var connection: UUID?
     lazy var transcripts = BodyFaceTranscripts(engine: engine)
     lazy var voice = BodyFaceVoice(engine: engine)
+    private let works = BodyFaceWorks()
 
     init(engine: NativeAgentEngine) { self.engine = engine }
 
@@ -40,9 +42,11 @@ final class BodyFaceServices {
             _ = await engine.desk.refreshPage()
             return Self.committed(PartFace.Value(result), identities: [handle])
         case .deskCommand(let request):
-            let result = try await desk(request)
-            if request.command == "validate" { return .result(result) }
-            return Self.committed(result, identities: request.handle.map { [$0] } ?? [])
+            return try await works.perform(request.command == "save_piece" ? nil : request.operation) {
+                let result = try await desk(request)
+                if ["validate", "table.words", "piece.told", "work.file"].contains(request.command) { return .result(result) }
+                return Self.committed(result, identities: request.handle.map { [$0] } ?? [])
+            }
         case .sendContactMessage(let request):
             guard let session = request.session, !session.isEmpty else {
                 throw Self.failure("contact_session_required", "Open a conversation before sending this message.")
@@ -54,7 +58,7 @@ final class BodyFaceServices {
             let turn = TurnRequest(message: request.text, sessionID: session, surface: "native_actions",
                 envelope: .personOnMac("mac_ui:contact.send")).turn(dataRoot: engine.dataRoot)
             let send = await engine.sendContactMessage(agent: request.contact, text: request.text, session: session,
-                root: engine.dataRoot, turn: turn)
+                root: engine.dataRoot, turn: turn, messageID: request.messageID)
             return try Self.contactSendResult(send, code: "contact_send_unconfirmed", identities: [request.contact, session])
         case .stopContactMessage(let contact, let record):
             guard let flight = engine.contactThreads.flight(for: contact), flight.recordID == record else {
@@ -67,15 +71,19 @@ final class BodyFaceServices {
         case .resendContactMessage(let contact, let item, let session):
             return try await resend(contact: contact, item: item, session: session)
         case .exportMake(let request):
-            let projectPath: String?
-            if case .project(let session) = request.destination {
-                let sessions = try await engine.transcripts.readSessionIndex()
-                guard let found = sessions.first(where: { $0.id == session }) else {
-                    throw Self.failure("make_export_session_missing", "The originating conversation is absent from the checked index. Nothing was exported.")
-                }
-                projectPath = found.worktreePath
-            } else { projectPath = nil }
-            return try await Self.exportMake(request, projectPath: projectPath, root: engine.dataRoot)
+            if case .place(let session) = request.destination {
+                return .makeExportChoice(.init(name: "", directory: try Self.projectFolder(try await projectPath(session))))
+            }
+            return try await works.perform(request.operation) {
+                let path: String? = if case .project(let session) = request.destination { try await projectPath(session) } else { nil }
+                return try await Self.exportMake(request, projectPath: path, root: engine.dataRoot)
+            }
+        case .readWork(let id, let session?):
+            guard try await engine.transcripts.savedMessage(id.uuidString, in: session) != nil else {
+                throw Self.failure("message_not_sent", "It was not sent: our conversation doesn't hold it.")
+            }
+            return .pageOutcome(FaceActOutcome(effects: .known, accepted: true))
+        case .readWork(let id, nil): return .pageOutcome(works.read(id))
         case .reportProtectedWindows(let report):
             guard report.connection == connection else { throw FaceWireError.invalidFeedOrder }
             await Self.protectedWindows(report)
@@ -84,14 +92,28 @@ final class BodyFaceServices {
             guard let connection else { throw FaceWireError.disconnected }
             await Self.overlays(numbers, connection: connection)
             return .acknowledged
-        case .hudUp:
+        case .hud(let up):
             let acts = engine.faceActs
-            await engine.panes.restore { ask in _ = try? await acts.call(.framePane(ask)) }
+            await engine.panes.hud(up: up) { ask in _ = try? await acts.call(.framePane(ask)) }
             return .acknowledged
         case .quitBody:
-            AppDelegate.terminateFromRunLoop()
+            AppDelegate.quitFromRunLoop()
             return .acknowledged
         default: return nil
+        }
+    }
+
+    private func projectPath(_ session: String) async throws -> String? {
+        let sessions = try await engine.transcripts.readSessionIndex()
+        guard let found = sessions.first(where: { $0.id == session }) else {
+            throw Self.failure("make_export_session_missing", "I couldn't find this conversation's record, so I can't tell its project folder. Nothing was saved.")
+        }
+        return found.worktreePath
+    }
+
+    nonisolated private static func projectFolder(_ path: String?) throws -> ResourceGrant? {
+        try MakeStudio.exportDestination(projectPath: path, name: "").project.map { folder in
+            ResourceGrant(id: UUID(), name: folder.lastPathComponent, bookmark: try folder.bookmarkData(), writable: true)
         }
     }
 
@@ -107,10 +129,10 @@ final class BodyFaceServices {
         return try Self.contactSendResult(send, code: "contact_resend_unconfirmed", identities: [contact, item])
     }
 
-    private static func contactSendResult(_ send: (receipt: JSONValue?, failure: String?), code: String,
+    private static func contactSendResult(_ send: (receipt: JSONValue?, failure: ToolFailureError?), code: String,
                                           identities: [String]) throws -> FaceActReply {
         if let cause = send.failure {
-            throw WireFailure(code: code, message: cause, cause: nil, effects: .unknown, committed: contactMessageFacts(send.receipt))
+            throw WireFailure(code: code, message: cause.message, cause: nil, effects: cause.effects == .none ? .none : .unknown, committed: contactMessageFacts(send.receipt))
         }
         guard let receipt = send.receipt else { throw Self.failure(code, "The send receipt is unavailable.", effects: .unknown) }
         return Self.committed(PartFace.Value(receipt), identities: identities)
@@ -123,54 +145,65 @@ final class BodyFaceServices {
     private func desk(_ request: DeskCommandRequest) async throws -> PartFace.Value {
         guard let asked = request.handle else { throw Self.failure("desk_item_required", "Choose a Desk item for this command.") }
         switch request.command {
-        case "table.put", "table.cross", "table.remove", "open_piece":
+        case "piece.put", "piece.cross", "piece.remove", "open_piece":
             let opening = request.command == "open_piece"
             let call = PartFace.Call(opening ? "pane.show" : request.command,
                 opening ? ["view": .string("make"), "ref": .string(asked)] : request.arguments)
             let outcome = try await engine.tools.personTap(call, PartFaces.Tap(page: "desk", row: asked, action: call.action,
                 door: "mac", device: nil, chat: nil, decided: true))
             return try outcome.wireValue()
+        case "piece_landed":
+            guard MakeStudio.isRef(asked), let act = request.arguments["act"]?.stringValue.flatMap(MakeStudio.Act.init(rawValue:)), [.copied, .opened].contains(act) else {
+                throw Self.failure("desk_command_invalid", "Say which piece, and whether it was copied or opened.")
+            }
+            try await Self.landed(asked, version: request.arguments["version"]?.stringValue.flatMap(Int.init), act, root: engine.dataRoot)
+            return .null
+        case "table.words":
+            guard request.arguments.isEmpty else { throw Self.failure("desk_command_invalid", "Choose the card you want me to read.") }
+            return try await Self.tableWords(asked, root: engine.dataRoot).map(PartFace.Value.string) ?? .null
+        case "piece.told":
+            guard MakeStudio.isRef(asked), let number = request.arguments["version"]?.stringValue.flatMap(Int.init) else {
+                throw Self.failure("desk_command_invalid", "Say which piece, and which version of it.")
+            }
+            return try await Self.pieceTold(asked, version: number, root: engine.dataRoot)
+        case "work.file":
+            return .string(try await engine.workFile(asked).path)
         case "validate":
-            guard request.arguments.isEmpty else { throw Self.failure("desk_command_invalid", "Reading a Desk item takes only its handle.") }
+            guard request.arguments.isEmpty else { throw Self.failure("desk_command_invalid", "Choose the item on the Desk.") }
             _ = try await engine.deskSelection(asked)
             return .string("The Desk item is present.")
         case "make_again":
-            guard case .string(let version)? = request.arguments["version"], request.arguments.count == 1 else {
+            guard case .string(let version)? = request.arguments["version"], request.arguments.keys.allSatisfy(["version", "alone"].contains) else {
                 throw Self.failure("make_version_required", "Choose the image version to make again.")
             }
-            let prompt = try await Self.imagePrompt(asked, version: version, root: engine.dataRoot)
-            let value = try await DeskToolDispatchRouter(dataRoot: engine.dataRoot).run(tool: "image_generate",
-                input: ["prompt": .string(prompt), "__make_ref": .string(asked)])
-            try Self.requireSuccess(value, action: "make_again")
-            return .string("Image made.")
+            return try await makeAgain(asked, version: version, alone: request.arguments["alone"] == .bool(true))
         case "save_piece":
             guard case .string(let from)? = request.arguments["version"], let edited = Int(from),
-                  case .string(let name)? = request.arguments["name"], case .string(let content)? = request.arguments["content"],
-                  request.arguments.count == 3 else {
-                throw Self.failure("piece_save_invalid", "A piece is saved whole, with its file name and the version it was changed from.")
+                  case .string(let content)? = request.arguments["content"], let edit = request.operation, request.arguments.count == 2 else {
+                throw Self.failure("piece_save_invalid", "I’m missing part of this edit. I haven’t saved it.")
             }
-            try await Self.checkPieceSave(asked, edited: edited, name: name, content: content, root: engine.dataRoot)
-            let call = PartFace.Call("make.add", ["ref": .string(asked), "name": .string(name), "content": .string(content)])
+            try await Self.checkPieceSave(asked, edited: edited, content: content, root: engine.dataRoot)
+            if let laid = try await Self.editRecord(asked, edit: edit, root: engine.dataRoot).laid { return Self.pieceSaved(laid) }
+            let call = PartFace.Call("make.add", ["ref": .string(asked), "content": .string(content)])
             let outcome = try await engine.tools.personTap(call, PartFaces.Tap(page: "make", row: asked, action: "make.add", door: "mac",
-                device: nil, chat: nil, decided: true), personEditOf: edited)
-            let after = try await Self.editRecord(asked, of: edited, root: engine.dataRoot)
-            if let failure = outcome.failure {
-                if after.laid == nil, after.newest != edited {
+                device: nil, chat: nil, decided: true), personEdit: .init(of: edited, id: edit))
+            let after = try await Self.editRecord(asked, edit: edit, root: engine.dataRoot)
+            if after.laid == nil, let failure = outcome.failure {
+                if after.newest != edited {
                     throw WireFailure(code: "version_superseded", message: failure.message, cause: failure.cause, effects: .none)
                 }
                 throw failure
             }
-            guard !outcome.unresolved, let laid = after.laid else {
-                throw Self.failure("piece_save_unconfirmed", "I can't confirm the change was saved. Look at its versions in Make before changing it again.",
+            guard let laid = after.laid else {
+                throw Self.failure("piece_save_unconfirmed", "I can't confirm the change was saved. Saving it again never makes two.",
                                    effects: .unknown)
             }
-            return .object(["words": .string("Saved as version \(laid)."), "version": .string(String(laid))])
-        case "close", "defer", "note": return try await paletteCommand(request, handle: try await engine.deskSelection(asked))
+            return Self.pieceSaved(laid)
+        case "close": return try await closeFound(request, handle: try await engine.deskSelection(asked))
         case "select":
             let handle = asked == "board" ? nil : try await engine.deskSelection(asked)
             engine.desk.faceItem = handle
-            _ = await engine.desk.refreshPage()
-            await engine.pages.flush()
+            try await showDesk()
             return handle.map(PartFace.Value.string) ?? .null
         case "open":
             if let opening = try await engine.deskOpening(item: asked) {
@@ -183,9 +216,6 @@ final class BodyFaceServices {
                     case .newTask: request = .newTask
                     case .research: request = .research
                     case .note(let item): request = .note(handle: item)
-                    case .reply(let draft):
-                        try BodyInboxCardActionEffects.requireDraft(try await engine.faceActs.call(.prepareChatDraft(text: draft)))
-                        return .string("Desk reply draft opened.")
                     case .copy(let text): request = .copy(text: text)
                     }
                     let reply = try await engine.faceActs.call(.desk(request))
@@ -196,52 +226,56 @@ final class BodyFaceServices {
                     }
                 }
             } else { engine.desk.faceItem = try await engine.deskSelection(asked) }
-            _ = await engine.desk.refreshPage()
+            try await showDesk()
             return .string("Desk item opened.")
         default:
-            throw Self.failure("desk_command_owner_unmounted", "This Desk command has no mounted body owner.")
+            throw Self.failure("desk_command_owner_unmounted", "I can’t do that from the Desk right now.")
         }
     }
 
-    private func paletteCommand(_ request: DeskCommandRequest, handle: String) async throws -> PartFace.Value {
-        guard let verb = DeskPaletteQuery.Verb(rawValue: request.command) else {
-            throw Self.failure("desk_command_unknown", "This Desk command is not recognized.")
+    @concurrent private static func landed(_ ref: String, version: Int?, _ act: MakeStudio.Act, root: URL) async throws {
+        let studio = MakeStudio(dataRoot: root)
+        guard let version = try version ?? studio.readMeta(ref)?.versions.last?.n else { return }
+        studio.landed(ref, version: version, act)
+    }
+
+    @concurrent private static func tableWords(_ id: String, root: URL) async throws -> String? {
+        let studio = MakeStudio(dataRoot: root)
+        guard let newest = try studio.readMeta(MakeStudio.tableRef)?.versions.last else { return nil }
+        return try studio.board(MakeStudio.tableRef, newest).element(id).map { $0.string("text") ?? "" }
+    }
+
+    @concurrent private static func pieceTold(_ ref: String, version number: Int, root: URL) async throws -> PartFace.Value {
+        let studio = MakeStudio(dataRoot: root)
+        guard let meta = try studio.readMeta(ref), let version = meta.made(number) else {
+            throw failure("make_version_missing", "That version is no longer in Make.")
         }
+        let told = await studio.told(meta, on: number).map { ($0.said.message, PartFace.Value.string($0.words)) }
+        return .object(["said": .object(Dictionary(told) { _, last in last }),
+                        "made_by": .object(studio.madeBy(version, of: ref).mapValues(PartFace.Value.string))])
+    }
+
+    private func showDesk() async throws {
+        _ = await engine.desk.refreshPage()
+        _ = await engine.pages.refresh(page: "desk")
+        await engine.pages.flush()
+        if let connection { _ = try await engine.face.flush(sink: connection) }
+    }
+
+    private func closeFound(_ request: DeskCommandRequest, handle: String) async throws -> PartFace.Value {
         let page = await engine.desk.refreshPage()
         if let issue = page.deskUnavailable { throw Self.failure("desk_unavailable", issue) }
-        let resolution = DeskPaletteCommandApplication.resolve(verb: verb, handle: handle, activeItems: DeskPageContent.active(page.boardItems))
-        switch resolution {
-        case .refused(let cause): throw Self.failure("desk_command_refused", cause)
-        case .dispatch(let action):
-            guard request.arguments.count == 1, let expected = request.arguments["expected_updated_at"],
-                  expected == action.input["expected_updated_at"].map({ PartFace.Value($0) }) else {
-                throw Self.failure("desk_item_changed", "That item changed after the palette showed it. Nothing was closed; find it again.")
-            }
-            let result = try await DeskToolDispatchRouter(dataRoot: engine.dataRoot).run(tool: action.tool, input: action.input)
-            try Self.requireSuccess(result, action: "desk_close")
-            _ = await engine.desk.refreshPage()
-            return PartFace.Value(result)
-        case .beginDefer, .beginNote:
-            guard request.arguments.isEmpty else { throw Self.failure("desk_command_invalid", "This editor command takes only its Desk item.") }
-            engine.desk.faceItem = handle
-            _ = await engine.desk.refreshPage()
-            do {
-                let reply: FaceReply
-                if verb == .note { reply = try await engine.faceActs.call(.desk(.note(handle: handle))) }
-                else { reply = try await engine.faceActs.call(.navigate(.init(
-                    destination: .init(page: "desk", item: nil, session: nil, message: nil), policy: .foreground))) }
-                switch reply {
-                case .acknowledged where verb == .note: return .string("Opened the note editor.")
-                case .navigation(let receipt) where verb == .deferItem && receipt.disposition == .mounted:
-                    return .string("Opened this item's park choices on Desk.")
-                case .failed(let failure), .refused(let failure): throw failure
-                default: throw Self.failure("desk_presentation_unconfirmed", "The Desk editor did not confirm its presentation.")
-                }
-            } catch {
-                throw WireFailure(code: "desk_editor_unavailable", message: "The item was selected, but its editor could not be opened.",
-                    cause: error.localizedDescription, effects: .unknown)
-            }
+        guard let item = DeskPageContent.active(page.boardItems).first(where: { $0.handle == handle }) else {
+            throw Self.failure("desk_command_refused", "That item is no longer active. Nothing was closed.")
         }
+        guard !item.updatedAt.isEmpty, request.arguments == ["expected_updated_at": .string(item.updatedAt)] else {
+            throw Self.failure("desk_item_changed", "That item changed after Find showed it. Nothing was closed; find it again.")
+        }
+        let action = DeskQuickAction.closeIfCurrent(handle: handle, outcome: DeskQuickAction.deskCloseOutcome, expectedUpdatedAt: item.updatedAt)
+        let result = try await DeskToolDispatchRouter(dataRoot: engine.dataRoot).run(tool: action.tool, input: action.input)
+        try Self.requireSuccess(result, action: "desk_close")
+        _ = await engine.desk.refreshPage()
+        return PartFace.Value(result)
     }
 
     nonisolated private static func requireSuccess(_ value: JSONValue, action: String) throws {
@@ -257,89 +291,145 @@ final class BodyFaceServices {
         }
     }
 
-    @concurrent private static func checkPieceSave(_ reference: String, edited: Int, name: String, content: String, root: URL) async throws {
+    @concurrent private static func checkPieceSave(_ reference: String, edited: Int, content: String, root: URL) async throws {
         let studio = MakeStudio(dataRoot: root)
         guard MakeStudio.isRef(reference), let meta = try studio.readMeta(reference) else {
-            throw failure("piece_ref_missing", "No Make ref is called \(reference). Nothing was saved.")
+            throw failure("piece_ref_missing", "I can’t find this item in Make. I haven’t saved the edit.")
         }
         guard let version = meta.versions.first(where: { $0.n == edited }) else {
-            throw failure("piece_version_missing", "\(reference) has no version \(edited). Nothing was saved.")
+            throw failure("piece_version_missing", "I can’t find version \(edited) in Make. I haven’t saved the edit.")
         }
         let type = studio.url(reference, version).pathExtension.lowercased()
-        let board = BoardDocument.isBoard(type: type)
+        let board = BoardDocument.isBoard(type: type) || type == Reel.type
         guard board || SheetTable.delimiter(type: type) != nil else {
-            throw failure("piece_not_changeable", """
-                Version \(edited) of \(reference) is neither a table nor a board, so nothing is saved as its next version from here. Nothing was saved.
-                """)
+            throw failure("piece_not_changeable", "I can only save edits to tables, boards and films here. I haven’t saved this edit.")
         }
-        guard (name as NSString).lastPathComponent == name, (name as NSString).pathExtension.lowercased() == type else {
-            throw failure("piece_type_changed", "A piece changed from a .\(type) version is saved as .\(type). Nothing was saved.")
-        }
-        guard content.utf8.count <= MakePreviewFace.wordsLimit else {
-            throw failure("piece_too_large", "This is over 2 MB, too large to save from here. Nothing was saved.")
+        let limit = board ? MakePreviewFace.wordsLimit : SheetTable.readLimit
+        guard content.utf8.count <= limit else {
+            throw failure("piece_too_large", "This is over \(limit / 1_000_000) MB, too large to save from here. Nothing was saved.")
         }
         if board {
-            do { _ = try BoardDocument(content) }
-            catch { throw failure("board_unreadable", "This is not a board: " + error.localizedDescription + " Nothing was saved.") }
+            do { if type == Reel.type { _ = try Reel(content) } else { _ = try BoardDocument(content) } }
+            catch {
+                throw WireFailure(code: "board_unreadable", message: "I couldn’t read the edited \(type == Reel.type ? "film" : "board"). I haven’t saved it.",
+                                  cause: NativeAppSecretRedactor.redactText(error.localizedDescription), effects: .none)
+            }
+        } else if let delimiter = SheetTable.delimiter(type: type),
+                  SheetTable(try String(contentsOf: studio.url(reference, version), encoding: .utf8), delimiter: delimiter).isCutShort {
+            throw failure("table_cut_short", "I couldn’t save this edit. Version \(edited) ends inside a quoted cell. Check the original table first.")
         }
     }
 
-    @concurrent private static func editRecord(_ reference: String, of edited: Int, root: URL) async throws -> (laid: Int?, newest: Int?) {
+    private static func pieceSaved(_ version: Int) -> PartFace.Value {
+        .object(["words": .string("Saved as version \(version)."), "version": .string(String(version))])
+    }
+
+    @concurrent private static func editRecord(_ reference: String, edit: UUID, root: URL) async throws -> (laid: Int?, newest: Int?) {
         let versions = try MakeStudio(dataRoot: root).readMeta(reference)?.versions ?? []
-        return (versions.first { $0.personEditOf == edited }?.n, versions.last?.n)
+        return (versions.first { $0.personEdit == edit }?.n, versions.last?.n)
     }
 
-    @concurrent private static func imagePrompt(_ reference: String, version: String, root: URL) async throws -> String {
-        let studio = MakeStudio(dataRoot: root)
-        guard MakeStudio.isRef(reference), let meta = try studio.readMeta(reference),
-              let selected = meta.versions.first(where: { String($0.n) == version }),
-              MakeStudio.imageTypes.contains(studio.url(reference, selected).pathExtension.lowercased()), let prompt = selected.prompt else {
-            throw failure("make_image_prompt_missing", "This image version has no saved prompt. Nothing was generated.")
+    private func makeAgain(_ reference: String, version: String, alone: Bool) async throws -> PartFace.Value {
+        let input = try await Self.againInput(reference, version: version, alone: alone, root: engine.dataRoot)
+        let value = try await DeskToolDispatchRouter(dataRoot: engine.dataRoot).run(tool: "image_generate", input: input)
+        let landed = (value.objectValue?["pictures"]?.arrayValue ?? []).compactMap { $0.objectValue?["version"]?.exactIntegerValue }
+        guard let newest = landed.last else {
+            try Self.requireSuccess(value, action: "make_again")
+            throw Self.failure("make_again_unlanded", "The picture was not put in Make.", effects: .unknown)
         }
-        return prompt
+        let words = value.objectValue?["message"]?.stringValue ?? "It's version \(newest)."
+        return .object(["words": .string(words), "version": .string(String(newest))])
+    }
+
+    @concurrent private static func againInput(_ reference: String, version: String, alone: Bool, root: URL) async throws -> [String: JSONValue] {
+        let studio = MakeStudio(dataRoot: root)
+        guard MakeStudio.isRef(reference), let number = Int(version), let selected = try studio.readMeta(reference)?.made(number) else {
+            throw failure("make_version_missing", "That version isn't on my Make shelf any more. Nothing was made.")
+        }
+        guard MakeStudio.imageTypes.contains(MakeStudio.fileType(studio.url(reference, selected))), let prompt = selected.prompt else {
+            throw failure("make_image_prompt_missing", "I don't have the words this picture was made with. Nothing was made.")
+        }
+        var input: [String: JSONValue] = ["prompt": .string(prompt), "__make_ref": .string(reference)]
+        let sources = alone ? [] : selected.making?.sources ?? []
+        var paths: [JSONValue] = [], gone: [String] = []
+        for source in sources {
+            if let file = try studio.file(of: source) { paths.append(.string(file.path)) } else { gone.append(studio.called(source)) }
+        }
+        guard gone.isEmpty else {
+            throw failure("make_source_gone", "I made this from \(gone.formatted(.list(type: .and))), which is gone, so I can't make it the same way again. Nothing was made.")
+        }
+        if !paths.isEmpty { input["referenced_image_paths"] = .array(paths) }
+        let asked = selected.making?.asked
+        for (key, value) in [("size", asked?.size), ("quality", asked?.quality), ("output_format", asked?.format),
+                             ("background", asked?.background), ("action", alone ? nil : asked?.action)] {
+            if let value { input[key] = .string(value) }
+        }
+        return input
     }
 
     @concurrent private static func exportMake(_ request: MakeExportRequest, projectPath: String?, root: URL) async throws -> FaceActReply {
         let studio = MakeStudio(dataRoot: root)
         guard MakeStudio.isRef(request.reference), let meta = try studio.readMeta(request.reference),
-              let version = meta.versions.first(where: { String($0.n) == request.version }) else {
-            throw failure("make_version_missing", "The selected Make version is absent from its checked shelf.")
+              let version = Int(request.version).flatMap(meta.made) else {
+            throw failure("make_version_missing", "That version isn't on my Make shelf any more. Nothing was saved.")
         }
-        let source = studio.url(request.reference, version)
+        var source = studio.url(request.reference, version), warning = ""
         let destination: URL
         let accessURL: URL
         switch request.destination {
         case .chosen(let grant, let name):
-            guard grant.writable else { throw failure("make_export_read_only", "Choose a writable export destination.") }
+            guard grant.writable else { throw failure("make_export_read_only", "I can't write to that folder. Choose another.") }
             guard !name.isEmpty, name != ".", name != "..", (name as NSString).lastPathComponent == name else {
-                throw failure("make_export_filename_invalid", "Choose a single export filename.")
+                throw failure("make_export_filename_invalid", "Choose a single file name.")
+            }
+            let asked = (name as NSString).pathExtension.lowercased(), made = MakeStudio.fileType(source), own = made == Reel.type ? Reel.leavesAs : made
+            if asked != own, UTType(filenameExtension: asked) != UTType(filenameExtension: own) {
+                let formats = LeavingFormat.formats(type: own, picture: own == "svg" || MakeStudio.imageTypes.contains(own))
+                guard let format = LeavingFormat(rawValue: asked), formats.contains(format) else {
+                    let endings = ([own] + formats.map(\.rawValue).filter { $0 != own }).map { "." + $0 }
+                    throw failure("make_export_no_such_format", "I can save this as \(endings.formatted(.list(type: .or))). Nothing was saved.")
+                }
+                do {
+                    let copy = try await studio.leave(request.reference, version: version.n, as: format) { made in
+                        try await NativeAgentEngine.forRoot(root).panes.tabled(request.reference, version: made.n)
+                    }
+                    source = copy.file
+                    if !copy.left.isEmpty {
+                        warning = copy.left.count == 1 ? "I couldn’t include one picture. " : "I couldn’t include \(copy.left.count) pictures. "
+                    } else if copy.note != nil {
+                        warning = "I used an earlier copy. Check the pictures before sharing. "
+                    }
+                }
+                catch let refusal as MakeStudio.Refusal { throw failure("make_export_" + refusal.reason, refusal.message) }
             }
             accessURL = try BodyFaceResources.resolve(grant)
             destination = accessURL.appendingPathComponent(name)
-        case .project:
-            let pathExtension = source.pathExtension
-            let name = request.reference + "-v" + request.version + (pathExtension.isEmpty ? "" : "." + pathExtension)
+        case .project, .place:
+            let name = FaceMakeVersion.fileName(studio.name(meta), type: MakeStudio.fileType(source))
             let plan = MakeStudio.exportDestination(projectPath: projectPath, name: name)
             guard let target = plan.target else {
-                let directory = try plan.project.map { folder in
-                    ResourceGrant(id: UUID(), name: folder.lastPathComponent,
-                        bookmark: try folder.bookmarkData(),
-                        writable: true)
-                }
-                return .makeExportChoice(.init(name: name, directory: directory))
+                return .makeExportChoice(.init(name: name, directory: try projectFolder(projectPath)))
             }
             destination = target
             accessURL = target.deletingLastPathComponent()
         }
+        if MakeStudio.fileType(source) == Reel.type {
+            do { source = try await studio.leaving(meta, version) }
+            catch let refusal as MakeStudio.Refusal { throw failure("make_export_" + refusal.reason, refusal.message) }
+        }
         let access = accessURL.startAccessingSecurityScopedResource()
         defer { if access { accessURL.stopAccessingSecurityScopedResource() } }
-        let result = try MakeStudio.export(source, to: destination, prompt: version.prompt ?? "")
-        switch (result.work, result.prompt) {
-        case (.saved, .saved), (.saved, .notAttempted):
-            return committed(.string(result.message), identities: [request.reference, request.version])
-        default:
-            throw WireFailure(code: "make_export_unconfirmed", message: "The export did not fully complete.",
-                cause: result.message, effects: .unknown)
+        let result: MakeStudio.ExportResult
+        do { result = try MakeStudio.export(source, to: destination) }
+        catch let refusal as MakeStudio.Refusal { throw failure("make_export_" + refusal.reason, refusal.message) }
+        let place = destination.lastPathComponent + " in " + destination.deletingLastPathComponent().lastPathComponent
+        switch result {
+        case .saved:
+            studio.landed(request.reference, version: version.n, .savedOut)
+            return committed(.string(warning + "Saved " + place + "."), identities: [request.reference, request.version])
+        case .unconfirmed(_, let cause):
+            throw WireFailure(code: "make_export_unconfirmed", message: warning + "I couldn’t verify the copy of \(place).",
+                cause: NativeAppSecretRedactor.redactText(cause), effects: .unknown)
         }
     }
 

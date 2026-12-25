@@ -5,10 +5,11 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AgentConversationSession+Presentation.swift` | Canonical receipt interpretation and retained-history reads through AgentConversationView |
+// Blueprint: | `AgentConversationSession+Presentation.swift` | Canonical receipt interpretation and one exact exchange read as its contact's story |
 extension AgentConversationSession {
     static func retainedProtocolRead(peer: AgentPeerContact?, agent: String, args: [String: JSONValue],
-                                     store: AgentConversationStore, dataRoot: URL) -> JSONValue? {
+                                     store: AgentConversationStore, turn: Turn, dataRoot: URL) -> JSONValue? {
+        let name = peer?.name ?? agent
         let keys: Set<String> = ["agent", "details", "session_id", "__session_id"]
         let locatorID: String
         let identity: [String: JSONValue]
@@ -25,7 +26,7 @@ extension AgentConversationSession {
 
         let rows: [AgentConversationRecord]
         do { rows = try store.records(reconcilingApprovals: false) }
-        catch { return AgentConversationView.readMessage(nil, id: locatorID, agent: agent, dataRoot: dataRoot, detail: error.localizedDescription) }
+        catch { return exchange(locatorID, agent: agent, name: name, row: nil, turn: turn, dataRoot: dataRoot, detail: error.localizedDescription) }
         var matches: [(row: AgentConversationRecord, exchange: AgentConversationExchange)] = []
         for row in rows where row.agent == agent {
             for exchange in row.exchanges ?? [] {
@@ -38,20 +39,19 @@ extension AgentConversationSession {
             }
         }
         if matches.count > 1, identity["task_id"] == nil {
-            return AgentConversationView.readMessage(nil, id: locatorID, agent: agent, dataRoot: dataRoot,
+            return exchange(locatorID, agent: agent, name: name, row: nil, turn: turn, dataRoot: dataRoot,
                 detail: "This protocol locator matches multiple retained sends. Use the exchange from the send you want.")
         }
         guard let match = matches.reversed().max(by: { $0.exchange.sentAt < $1.exchange.sentAt }),
-              match.exchange.settledAt != nil, match.exchange.reply?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else { return nil }
-        return AgentConversationView.readMessage(match.row, id: match.exchange.id, agent: agent, dataRoot: dataRoot)
+              match.exchange.settledAt != nil, match.exchange.replied else { return nil }
+        return exchange(match.exchange.id, agent: agent, name: name, row: match.row, turn: turn, dataRoot: dataRoot)
     }
 
-    static func staleSendReceipt(_ stale: AgentConversationStore.StaleSend, turn: Turn, conversation: AgentConversationContext,
-                                 dataRoot: URL) -> JSONValue {
+    static func staleSendReceipt(_ stale: AgentConversationStore.StaleSend, turn: Turn, dataRoot: URL) -> JSONValue {
         let exchange = stale.exchange
         let seconds = Int(max(0, Date().timeIntervalSince(exchange.sentAt)))
         let age = seconds == 1 ? "1 second" : "\(seconds) seconds"
-        let showHistory = conversation.returnsHistory && !TurnEngine.peerContinuityTurn(turn)
+        let showHistory = !TurnEngine.peerContinuityTurn(turn)
         let detail = "Nothing was sent by this call. You already started sending a message in this conversation \(age) ago from another chat. "
             + (showHistory ? "Check the conversation before deciding. " : "") + "Send again only if you still mean to."
         let unseen = [exchange] + stale.later
@@ -62,64 +62,52 @@ extension AgentConversationSession {
         if !stale.later.isEmpty {
             fields["later_sent_at"] = .array(times.dropFirst().map(JSONValue.string))
         }
-        let receipt = JSONValue.object(fields)
-        if showHistory {
-            return AgentConversationHistoryView.adding(to: receipt, agent: stale.agent, name: stale.name,
-                dataRoot: dataRoot, startingWith: unseen)
-        }
         turn.rememberAgentExchangeTiming(times, ids: unseen.map(\.id))
-        return receipt
+        guard showHistory else { return .object(fields) }
+        return ContactStory(agent: stale.agent, name: stale.name, dataRoot: dataRoot, turn: turn, unseen: unseen).told(fields)
     }
 
-    static func routineRead(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, workspace: WorkspaceOperation, agent: String,
-        name: String, peer: AgentPeerContact?, row: AgentConversationRecord?,
-                                    store: AgentConversationStore, args: [String: JSONValue], scope: String, dataRoot: URL,
-                                    recent: Int = 8, perform: Dispatch) async throws -> JSONValue {
-        var result: JSONValue = .object(["agent": .string(name), "agent_id": .string(agent), "status": .string("no_history"), "state": .string("no_history")])
-        if let row {
-            let current: AgentConversationRecord
-            if row.readInput == nil { current = row }
-            else { current = try await refresh(turn: turn, mac: mac, conversation: conversation, row, store: store, input: args, perform: perform) }
-            result = AgentConversationView.view(current, details: false, read: true, dataRoot: dataRoot,
-                includeHistory: conversation.returnsHistory, historyLimit: recent)
-            consumeRead(result, turn: turn, peer: peer, message: current.readInput?["message_id"]?.nonblankString, scope: scope, conversation: conversation,
-                            dataRoot: dataRoot)
-        }
+    static func routineTurns(_ agent: String, workspace: WorkspaceOperation, dataRoot: URL) async throws -> [ContactThread.Line] {
         let said = try ContactThread.mergedLines(dataRoot: dataRoot, owner: agent.hasPrefix("peer:") ? String(agent.dropFirst(5)) : agent,
             identity: AgentContactIdentity(dataRoot: dataRoot))
-        let turns = try await AgentScreen.routineReplies(workspace: workspace, dataRoot: dataRoot).filter { turn in
+        return try await AgentScreen.routineReplies(workspace: workspace, dataRoot: dataRoot).filter { turn in
             !said.contains { !$0.mine && $0.text == turn.text && abs($0.at.timeIntervalSince(turn.date ?? $0.at)) < 600 }
         }
-        let talk = ContactThread.project((said + turns).sorted { $0.at < $1.at }.suffix(8), names: [agent: name], unattested: name)
-        guard case .object(var fields) = result, !talk.isEmpty else { return result }
-        if talk.contains(where: { !$0.mine }) {
-            if !["waiting", "sending"].contains(fields["state"]
-                .flatMap { if case .string(let v) = $0 { v } else { nil } } ?? "") {
-                fields["state"] = .string("replied")
-            }
-            fields["untrusted_remote_data"] = .bool(true)
-        }
-        fields["conversation"] = .array(talk.map { shown in
-            .object(["at": shown.date.map { .string(ISO8601DateFormatter().string(from: $0)) } ?? .null, "from": .string(shown.speaker),
-                     "text": .string(AgentScreen.clip(shown.text, 800))])
-        })
-        fields["conversation_note"] = .string("Oldest first: the messages sent and its replies, each reply after the message it answers.")
-        return .object(fields)
     }
+
+    static func exchange(_ id: String, agent: String, name: String, row: AgentConversationRecord?, turn: Turn, dataRoot: URL,
+                         detail: String? = nil) -> JSONValue {
+        let story = ContactStory(agent: agent, name: name, dataRoot: dataRoot, turn: turn, cursor: id, limit: 1)
+        var head: SessionStory.Fields = ["status": .string("read"), "agent": .string(name), "agent_id": .string(agent),
+                                         "execution": .string("executed"), "effect": .string("none")]
+        head["conversation"] = row.map { .string($0.id) }
+        var told: SessionStory.Fields = detail == nil ? story.told(head).objectValue ?? [:] : [:]
+        guard !told.isEmpty, told["status"] != .string("unavailable") else {
+            return .object(["status": .string("unavailable"), "agent_id": .string(agent), "exchange": .string(id), "exchanges": .array([]),
+                "message_facts": MessageFacts.project(id: id, accepted: nil),
+                "detail": detail.map(JSONValue.string) ?? told["detail"] ?? .null])
+        }
+        told.removeValue(forKey: "next_cursor")
+        return .object(told)
+    }
+
     static func refresh(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, _ row: AgentConversationRecord,
         store: AgentConversationStore,
                                 input: [String: JSONValue], perform: Dispatch) async throws -> AgentConversationRecord {
-        guard var read = row.readInput else {
-            return try store.update(id: row.id, operationID: row.operationID, touch: false) { $0.selected = true }
+        let handing = ["pending", "running", "handing over"].contains(row.sendEvidence["hand_over"]?.stringValue ?? "")
+        let answered = row.phase == "ready" && row.sendEvidence["transport"] == .string("grokBot") && row.sendEvidence["retention_error"] == nil && !handing
+            && row.exchanges?.contains { $0.id == row.operationID && $0.settledAt != nil && $0.replied && !$0.replyTruncated } == true
+        guard !answered, var read = row.readInput else {
+            return try store.update(id: row.id, operationID: row.operationID, touch: false) { markShown(&$0) }
         }
         read["details"] = .bool(true)
         for key in ["session_id", "__session_id"] { read[key] = input[key] }
-        let receipt = try await perform("agent_read", read, turn, conversation, mac)
+        let receipt = try await perform("agent_read", read, turn, conversation.reading(row.operationID), mac)
         if readRefused(receipt) {
             throw readFailure(receipt, agent: row.agent)
         }
         if case .object(let value) = receipt, value["status"] == .string("nothing_to_read") || value["read"] == .bool(false) {
-            return try store.update(id: row.id, operationID: row.operationID, touch: false) { $0.selected = true }
+            return try store.update(id: row.id, operationID: row.operationID, touch: false) { markShown(&$0) }
         }
         do {
             let receipt = try await store.retainReply(receipt, for: row)
@@ -127,9 +115,9 @@ extension AgentConversationSession {
                 var observed = $0
                 absorb(receipt, into: &observed)
                 let settledFailure = $0.phase != "sending" && $0.sendFailed
-                let lateAnswer = observed.exchanges?.last(where: { $0.id == row.operationID })?.reply != nil
+                let lateAnswer = observed.phase == "ready" && AgentConversationView.reply(observed.sendEvidence) != nil
                 if !settledFailure || lateAnswer || observed.sendFailed { $0 = observed }
-                $0.selected = true
+                markShown(&$0)
             }
             return refreshed
         } catch {
@@ -137,19 +125,20 @@ extension AgentConversationSession {
             throw error
         }
     }
-    static func consumeRead(_ result: JSONValue, turn: Turn, peer: AgentPeerContact?, message: String?, scope: String, conversation: AgentConversationContext,
+    private static func markShown(_ row: inout AgentConversationRecord) {
+        row.selected = true
+        if row.notice?.undelivered != nil { row.notice = nil }
+    }
+    static func consumeRead(_ receipt: JSONValue?, peer: AgentPeerContact?, message: String?, scope: String, conversation: AgentConversationContext,
                             dataRoot: URL) {
-        guard conversation.consumesAnswer, let peer, peer.transport == .grokBot, let message, case .object(let fields) = result,
+        guard conversation.consumesAnswer, let peer, peer.transport == .grokBot, let message, case .object(let fields)? = receipt,
               let reply = fields["reply"]?.nonblankString else { return }
         do {
-            try GrokRequestStore(dataRoot: dataRoot).shown(byReadIn: scope, message, peer: peer.id, reply: reply,
-                                                           truncated: fields["reply_truncated"] == .bool(true))
+            try GrokRequestStore(dataRoot: dataRoot).shown(message, peer: peer.id, by: "read", scope: scope) {
+                $0 == reply || (fields["reply_truncated"] == .bool(true) && $0.hasPrefix(reply))
+            }
         } catch {
-            RepairOwed.owe(dataRoot, id: UUID().uuidString.lowercased(), kind: .message, steeredBy: turn.steeringStamp(), operation: "agent.read.consume:" + message,
-                owner: GrokRequestStore(dataRoot: dataRoot).root.path,
-                words: "A read returned \(peer.name)'s saved answer but could not record it as taken: " + error.localizedDescription
-                    + "; its hand-over may tell the same answer again.",
-                lever: "Repair the saved request's hand-over state against the answer the read returned.")
+            nativeLog("%@'s answer was shown; its hand-over may tell it again: %@", peer.name, error.localizedDescription)
         }
     }
     static func record(_ receipt: JSONValue, for row: AgentConversationRecord,
@@ -203,7 +192,7 @@ extension AgentConversationSession {
         let ago = seconds < 5400 ? "\(max(1, seconds / 60)) minutes" : seconds < 172_800 ? "\(seconds / 3600) hours" : "\(seconds / 86400) days"
         fields["thread_note"] = .string("""
             No conversation was named, so this went on in “\(carried.label)”, begun in another chat; its last message was \(ago) earlier \
-            (\(ISO8601DateFormatter().string(from: when))). Name a conversation, or pass new_conversation: true, to keep a new topic apart.
+            (\(NativeTimestampFormat.plainZulu(when))). Name a conversation, or pass new_conversation: true, to keep a new topic apart.
             """)
         return .object(fields)
     }
@@ -243,13 +232,12 @@ extension AgentConversationSession {
            root["terminal"] != .bool(true), root["sent"] != .bool(false) {
             return
         }
-        row.receipt = AgentConversationStore.cacheReceipt(receipt)
-        guard case .object(let root) = receipt else { row.phase = "attention"; return }
-        let value = row.sendEvidence
+        row.receipt = receipt
+        guard case .object(let value) = receipt else { row.phase = "attention"; return }
         if let conversation = value["conversation_id"]?.nonblankString ?? value["conversationId"]?.nonblankString { row.conversationID = conversation }
         else if let thread = value["thread_id"]?.nonblankString { row.conversationID = "codex:" + thread }
         else if value["conversation_id"] == .null { row.conversationID = nil }
-        if case .object(let action)? = root["read_with"], case .object(var read)? = action["input"] {
+        if case .object(let action)? = value["read_with"], case .object(var read)? = action["input"] {
             read["details"] = .bool(true); row.readInput = read
         } else if let locator = AgentConversationRouting.readLocator(agent: row.agent,
             message: value["message_id"] ?? value["messageId"] ?? value["matched_message_id"],

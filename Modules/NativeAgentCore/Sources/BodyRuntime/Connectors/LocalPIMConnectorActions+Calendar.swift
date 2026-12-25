@@ -5,7 +5,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import MacNerves
-// Blueprint: | `LocalPIMConnectorActions+Calendar.swift` | EventKit calendar and free-busy reads, title-only projection and exact date bounds. |
+// Blueprint: | `LocalPIMConnectorActions+Calendar.swift` | EventKit events and availability over exact date windows, distinguishing no matching calendars from no matching events |
 
 extension LocalPIMConnectorActions {
     struct CalendarListWindow: Equatable, Sendable {
@@ -15,54 +15,26 @@ extension LocalPIMConnectorActions {
         let day: String?
     }
 
-    nonisolated static let nextWindowEntryKey = "nextWindowEntry"
-
-    public static func calendarListUpcoming(input: [String: JSONValue], titlesOnly: Bool = false, handsBack: Bool,
-                                            includesNextEntry: Bool) async throws -> JSONValue {
+    public static func calendarListUpcoming(input: [String: JSONValue], handsBack: Bool,
+                                            includesNextEntry: Bool, reach: Reach = .mind) async throws -> JSONValue {
         let window = try calendarListWindow(input: input)
-        let store = LocalPIMStore()
-        let granted = try await store.requestCalendarAccess(.read)
         try Task.checkCancellation()
-        guard granted else {
-            return permissionEnvelope(
-                actionId: "mac.calendar_list_upcoming",
-                source: "calendar",
-                status: calendarAuthorizationState(), handsBack: handsBack
-            )
-        }
-
-        let limit = try ConnectorActions.connectorInputInt(input["limit"], default: 20, min: 1, max: 100)
+        if let refusal = readRefusal(.event, actionId: "mac.calendar_list_upcoming", handsBack: handsBack) { return refusal }
+        let limit = reach.rows(try input["limit"].map { try ConnectorActions.connectorInputInt($0, default: 20) }, usual: 20, most: 100)
         let calendarName = input["calendar_name"]?.scalarText?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let calendarID = input["calendar_id"]?.scalarText
-        if let calendarID, !store.calendars(for: .event).contains(where: { $0.calendarIdentifier == calendarID }) {
-            return .object(["status": .string("failed"), "effects": .string("none"), "reason": .string("Unknown calendar_id.")])
+        let calendarID = ThingArgument.id(input["calendar_id"])
+        guard let answer = try await upcomingEventRows(window: window, calendarName: calendarName, calendarID: calendarID,
+            query: input["query"]?.scalarText ?? "", limit: limit, includesNextEntry: includesNextEntry) else {
+            return noCalendar(calendarID != nil || calendarName?.isEmpty == false)
         }
-        let (events, total, nextEntry) = try await upcomingEventRows(window: window, calendarName: calendarName, calendarID: calendarID,
-            query: input["query"]?.scalarText ?? "", limit: limit, titlesOnly: titlesOnly, includesNextEntry: includesNextEntry)
+        return try answer.answer()
+    }
 
-        var payload: [String: JSONValue] = [
-            "status": .string("completed"),
-            "actionId": .string("mac.calendar_list_upcoming"),
-            "source": .string("eventkit"),
-            "access": .string(calendarAuthorizationState()),
-            "rangeStart": .string(iso(window.start)),
-            "rangeEnd": .string(iso(window.end)),
-            "timeZone": .string(TimeZone.current.identifier),
-            "count": .int(Int64(events.count)),
-            "total": .int(Int64(total)),
-            "truncated": .bool(total > events.count),
-            "events": .array(events),
-        ]
-        if let day = window.day {
-            payload["day"] = .string(day)
-        } else {
-            payload["hoursAhead"] = .int(Int64(window.hoursAhead))
-        }
-        if includesNextEntry {
-            payload[nextWindowEntryKey] = nextEntry.map { .double($0.timeIntervalSinceReferenceDate) } ?? .null
-        }
-        return .object(payload)
+    private static func noCalendar(_ filtered: Bool) -> JSONValue {
+        let problem = filtered ? "I couldn’t match that calendar in Apple Calendar. Check the list of calendars."
+            : GrantedReadings.noCalendars + " Check your calendar app or site."
+        return .object(["status": .string("failed"), "effects": .string("none"), "reason": .string(problem)])
     }
 
     nonisolated private static func upcomingEventRows(
@@ -71,39 +43,44 @@ extension LocalPIMConnectorActions {
         calendarID: String?,
         query: String,
         limit: Int,
-        titlesOnly: Bool,
         includesNextEntry: Bool
-    ) async throws -> (rows: [JSONValue], total: Int, nextEntry: Date?) {
+    ) async throws -> EventsAnswer? {
         try Task.checkCancellation()
-        let read = Task.detached(priority: .userInitiated) { () throws -> ([JSONValue], Int, Date?) in
+        let read = Task.detached(priority: .userInitiated) { () throws -> EventsAnswer? in
             try Task.checkCancellation()
             let calendarMatches: (@Sendable (String) -> Bool)? = calendarName.flatMap { name in
                 guard !name.isEmpty else { return nil }
-                let needle = name.lowercased()
-                return { $0.lowercased().contains(needle) }
+                return { $0.localizedStandardContains(name) }
             }
             let calendarIDs = calendarID.map { [$0] }
             @Sendable func matchesQuery(_ event: EKEvent) -> Bool {
-                query.isEmpty || (event.title ?? "").localizedCaseInsensitiveContains(query)
-                    || (!titlesOnly && (event.notes ?? "").localizedCaseInsensitiveContains(query))
+                query.isEmpty || (event.title ?? "").localizedStandardContains(query)
+                    || (event.notes ?? "").localizedStandardContains(query)
             }
-            let (rows, total, shownLeaves) = LocalPIMStore.withEvents(
-                start: window.start, end: window.end, calendarIDs: calendarIDs, calendarMatches: calendarMatches) { events, _ in
+            let (rows, total, agendaCount, shownLeaves, sources) = LocalPIMStore.withEvents(
+                start: window.start, end: window.end, calendarIDs: calendarIDs, calendarMatches: calendarMatches) { events, ids in
                 let matches = events.filter(matchesQuery)
                 let shown = matches
                     .sorted { ($0.startDate ?? .distantPast) < ($1.startDate ?? .distantPast) }
                     .prefix(limit)
                 let leaves = matches.count > limit ? shown.compactMap(\.endDate).filter { $0 > window.start }.min() : nil
-                return (shown.map { eventJSON($0, titlesOnly: titlesOnly) }, matches.count, leaves)
+                let count = shown.count > 1 && calendarID == nil ? DayAgenda.grouped(shown, now: window.start).count : shown.count
+                let grouped: Int? = count < shown.count ? count : nil
+                return (shown.map(PIMEvent.init), matches.count, grouped, leaves, ids.count)
             }
-            guard includesNextEntry else { return (rows, total, nil) }
+            guard sources > 0 else { return nil }
+            var answer = EventsAnswer(events: rows, count: rows.count, total: total, agendaCount: agendaCount, truncated: total > rows.count,
+                rangeStart: iso(window.start), rangeEnd: iso(window.end), day: window.day, hoursAhead: window.day == nil ? window.hoursAhead : nil,
+                message: total == 0 && !includesNextEntry ? "I found no matches in Apple Calendar." : nil)
+            guard includesNextEntry else { return answer }
             try Task.checkCancellation()
             let nextStart = LocalPIMStore.withEvents(
                 start: window.end, end: .distantFuture, calendarIDs: calendarIDs, calendarMatches: calendarMatches) { events, _ in
                 events.lazy.filter(matchesQuery).compactMap(\.startDate).filter { $0 > window.end }.min()
             }
             let nextEntry = [nextStart?.addingTimeInterval(-window.end.timeIntervalSince(window.start)), shownLeaves].compactMap { $0 }.min()
-            return (rows, total, nextEntry)
+            answer.nextWindowEntry = nextEntry?.timeIntervalSinceReferenceDate
+            return answer
         }
         return try await withTaskCancellationHandler {
             try await settle { try await read.value }
@@ -111,14 +88,9 @@ extension LocalPIMConnectorActions {
     }
 
     public static func calendarCalendars(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+        if let refusal = readRefusal(.event, actionId: "mac.calendar_calendars", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestCalendarAccess(.read) else {
-            return permissionEnvelope(actionId: "mac.calendar_calendars", source: "calendar", status: calendarAuthorizationState(), handsBack: handsBack)
-        }
-        return .object(["status": .string("completed"), "calendars": .array(store.calendars(for: .event).map {
-            .object(["calendarId": .string($0.calendarIdentifier), "title": .string($0.title),
-                     "source": .string($0.source.title), "writable": .bool($0.allowsContentModifications)])
-        })])
+        return try CalendarsAnswer(calendars: store.calendars(for: .event).map(PIMCalendar.init)).answer()
     }
 
     public static func calendarFreeBusy(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
@@ -128,65 +100,54 @@ extension LocalPIMConnectorActions {
         case .array(let given)?: values = given
         default: values = [.null]
         }
-        guard values.count <= 50, values.allSatisfy({ $0.scalarText?.isEmpty == false }),
-              let start = parseInputDate(input["start"]), let end = parseInputDate(input["end"]),
+        let now = Date()
+        guard values.count <= 50, values.allSatisfy({ ThingArgument.id($0)?.isEmpty == false }),
+              let start = parseInputDate(input["start"], now: now), let end = parseInputDate(input["end"], now: now),
               end > start, end.timeIntervalSince(start) <= 31 * 86_400 else {
             return .object(["status": .string(
                 "failed"), "effects": .string("none"), "reason": .string(
                 "Provide a valid start/end window of at most 31 days, and optionally up to 50 exact calendar_ids (omit for all calendars).")])
         }
+        if let refusal = readRefusal(.event, actionId: "mac.calendar_free_busy", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestCalendarAccess(.read) else {
-            return permissionEnvelope(actionId: "mac.calendar_free_busy", source: "calendar", status: calendarAuthorizationState(), handsBack: handsBack)
-        }
         try Task.checkCancellation()
         let calendars = store.calendars(for: .event)
+        guard !calendars.isEmpty else { return noCalendar(false) }
         let titles = Dictionary(calendars.map { ($0.calendarIdentifier, $0.title) }, uniquingKeysWith: { first, _ in first })
         var seen = Set<String>()
-        let calendarIDs = values.isEmpty ? calendars.map(\.calendarIdentifier) : values.compactMap { $0.scalarText }.filter { seen.insert($0).inserted }
+        let calendarIDs = values.isEmpty ? calendars.map(\.calendarIdentifier) : values.compactMap(ThingArgument.id).filter { seen.insert($0).inserted }
         let unknown = calendarIDs.filter { titles[$0] == nil }
         guard unknown.isEmpty else {
             return .object(["status": .string(
                 "failed"), "effects": .string("none"), "reason": .string(
                 "Unknown calendar_id: \(unknown.joined(separator: ", ")). Omit calendar_ids to check every calendar.")])
         }
-        let read = Task.detached(priority: .userInitiated) { () throws -> [JSONValue] in
+        let read = Task.detached(priority: .userInitiated) { () throws -> [FreeBusyAnswer.Calendar] in
             try Task.checkCancellation()
             return LocalPIMStore.withEvents(
-                start: start, end: end, calendarIDs: calendarIDs, calendarMatches: nil) { events, observedCalendarIDs -> [JSONValue] in
+                start: start, end: end, calendarIDs: calendarIDs, calendarMatches: nil) { events, observedCalendarIDs -> [FreeBusyAnswer.Calendar] in
                 let byCalendar = Dictionary(
                     grouping: events.filter { $0.status != .canceled && $0.availability != .free }, by: { $0.calendar.calendarIdentifier })
-                return calendarIDs.map { calendarID -> JSONValue in
+                return calendarIDs.map { calendarID in
                     let intervals = byCalendar[calendarID] ?? []
                     let unknown = !observedCalendarIDs.contains(calendarID)
                         || intervals.contains { eventAvailability($0.availability) == "unknown" || $0.startDate == nil || $0.endDate == nil }
-                    return .object(["calendarId": .string(calendarID), "calendar": .string(titles[calendarID] ?? ""),
-                        "availability": .string(unknown ? "unknown" : intervals.isEmpty ? "free" : "busy"),
-                        "intervals": .array(intervals.map { event in .object([
-                            "start": event.startDate.map { .string(iso(max(start, $0))) } ?? .null,
-                            "end": event.endDate.map { .string(iso(min(end, $0))) } ?? .null,
-                            "timeZone": .string(TimeZone.current.identifier),
-                            "availability": .string(eventAvailability(event.availability))]) })])
+                    return FreeBusyAnswer.Calendar(id: calendarID, name: titles[calendarID] ?? "",
+                        availability: unknown ? "unknown" : intervals.isEmpty ? "free" : "busy",
+                        intervals: intervals.map { event in
+                            .init(startAt: event.startDate.map { iso(max(start, $0)) }, endAt: event.endDate.map { iso(min(end, $0)) },
+                                  availability: eventAvailability(event.availability))
+                        })
                 }
             }
         }
         let rows = try await withTaskCancellationHandler {
             try await settle { try await read.value }
         } onCancel: { read.cancel() }
-        return .object(["status": .string(
-            "completed"), "scope": .string("local_events"), "start": .string(iso(start)), "end": .string(iso(end)), "timeZone": .string(TimeZone.current
-            .identifier), "calendars": .array(rows)])
+        return try FreeBusyAnswer(calendars: rows, rangeStart: iso(start), rangeEnd: iso(end)).answer()
     }
 
-    static func filteredCalendars(_ calendars: [EKCalendar], matching name: String?) -> [EKCalendar]? {
-        guard let name, !name.isEmpty else { return nil }
-        let needle = name.lowercased()
-        let filtered = calendars.filter { $0.title.lowercased().contains(needle) }
-        return filtered.isEmpty ? [] : filtered
-    }
-
-
-    nonisolated private static func eventAvailability(_ availability: EKEventAvailability) -> String {
+    nonisolated static func eventAvailability(_ availability: EKEventAvailability) -> String {
         switch availability {
         case .free: "free"
         case .busy: "busy"
@@ -194,60 +155,6 @@ extension LocalPIMConnectorActions {
         case .unavailable: "unavailable"
         default: "unknown"
         }
-    }
-
-    nonisolated private static func eventJSON(_ event: EKEvent, titlesOnly: Bool = false) -> JSONValue {
-        if titlesOnly {
-            var row: [String: JSONValue] = [
-                "title": .string(NativeAppSecretRedactor.redactText(event.title ?? "(Untitled event)")),
-                "allDay": .bool(event.isAllDay),
-            ]
-            if let start = event.startDate { row["startAt"] = .string(iso(start)) }
-            return .object(row)
-        }
-        let status: String = switch event.status {
-        case .none: "none"
-        case .confirmed: "confirmed"
-        case .tentative: "tentative"
-        case .canceled: "canceled"
-        @unknown default: "unknown"
-        }
-        var obj: [String: JSONValue] = [
-            "id": .string(event.eventIdentifier ?? ""),
-            "title": .string(NativeAppSecretRedactor.redactText(event.title ?? "(Untitled event)")),
-            "calendar": .string(event.calendar.title),
-            "calendarId": .string(event.calendar.calendarIdentifier),
-            "availability": .string(eventAvailability(event.availability)),
-            "status": .string(status),
-            "isRecurring": .bool(event.hasRecurrenceRules || event.isDetached),
-            "allDay": .bool(event.isAllDay),
-            "timeZone": .string(TimeZone.current.identifier),
-        ]
-        if let start = event.startDate { obj["startAt"] = .string(iso(start)) }
-        if let end = event.endDate { obj["endAt"] = .string(iso(end)) }
-        if let modified = event.lastModifiedDate { obj["modifiedAt"] = .string(iso(modified)) }
-        if let location = event.location, !location.isEmpty {
-            obj["location"] = .string(NativeAppSecretRedactor.redactText(location))
-        }
-        if let notes = event.notes, !notes.isEmpty {
-            obj["notesPreview"] = .string(String(NativeAppSecretRedactor.redactText(notes).prefix(300)))
-        }
-        if let url = event.url {
-            obj["url"] = .string(NativeAppSecretRedactor.redactText(url.absoluteString))
-        }
-        if let organizer = event.organizer { obj["organizer"] = participantJSON(organizer) }
-        if let attendees = event.attendees {
-            let page = attendees.prefix(20)
-            obj["attendees"] = .array(page.map(participantJSON))
-            obj["attendeesTruncated"] = .bool(page.count < attendees.count)
-        }
-        return .object(obj)
-    }
-
-    nonisolated private static func participantJSON(_ participant: EKParticipant) -> JSONValue {
-        var row: [String: JSONValue] = ["url": .string(NativeAppSecretRedactor.redactText(participant.url.absoluteString))]
-        if let name = participant.name?.trimmedNonEmpty { row["name"] = .string(NativeAppSecretRedactor.redactText(name)) }
-        return .object(row)
     }
 
     static func calendarListWindow(
@@ -318,14 +225,14 @@ extension LocalPIMConnectorActions {
         return CalendarListWindow(start: now, end: end, hoursAhead: hoursAhead, day: nil)
     }
 
-    private static func calendarDayWindow(
+    static func calendarDayWindow(
         _ raw: String,
         now: Date,
         calendar: Calendar
-    ) -> (label: String, start: Date, end: Date)? {
+    ) -> (label: String, start: Date, end: Date, named: Bool)? {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let window = NativeTimestampFormat.dateWordWindow(lower, now: now, calendar: calendar) {
-            return (lower, window.start, window.end)
+            return (lower, window.start, window.end, true)
         }
         let fields = lower.split(separator: "-", omittingEmptySubsequences: false)
         guard fields.map(\.count) == [4, 2, 2],
@@ -333,10 +240,12 @@ extension LocalPIMConnectorActions {
         let parts = fields.compactMap { Int($0) }
         guard parts.count == 3, (1...9999).contains(parts[0]),
               (1...12).contains(parts[1]), (1...31).contains(parts[2]) else { return nil }
-        let comps = DateComponents(calendar: calendar, timeZone: calendar.timeZone, year: parts[0], month: parts[1], day: parts[2])
-        guard let parsed = calendar.date(from: comps), let window = calendar.dateInterval(of: .day, for: parsed) else { return nil }
-        let actual = calendar.dateComponents([.year, .month, .day], from: parsed)
+        var gregorian = Calendar(identifier: .gregorian)
+        gregorian.timeZone = calendar.timeZone
+        let comps = DateComponents(calendar: gregorian, timeZone: gregorian.timeZone, year: parts[0], month: parts[1], day: parts[2])
+        guard let parsed = gregorian.date(from: comps), let window = gregorian.dateInterval(of: .day, for: parsed) else { return nil }
+        let actual = gregorian.dateComponents([.year, .month, .day], from: parsed)
         guard actual.year == comps.year, actual.month == comps.month, actual.day == comps.day else { return nil }
-        return (lower, window.start, window.end)
+        return (lower, window.start, window.end, false)
     }
 }

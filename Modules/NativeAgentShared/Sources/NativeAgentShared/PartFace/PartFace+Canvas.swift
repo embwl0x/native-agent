@@ -53,6 +53,9 @@ extension PartFace {
             public var opacity: Double?
             public var id: String?
             public var ask: PartFace.Ask?
+            public var about: String?
+            public var named: [PartFace.Named]?
+            public var handle: PartFace.Handle?
             public var items: [Item]?
             public var scale: Double?
             public var rotate: Double?
@@ -98,9 +101,15 @@ extension PartFace {
                 return (saying ?? "group") + " (" + inner.joined(separator: ", ") + ")"
             }
 
+            mutating func breaks(into lines: [String]) {
+                let words = lines.joined(separator: "\n")
+                named = PartFace.Named.carried(named, "text", from: text ?? "", to: words)
+                text = words
+            }
+
             func wrapped(_ wrap: Wrap) -> Item {
                 var item = self
-                if let split = wrap(self) { item.text = split.lines.joined(separator: "\n") }
+                if let split = wrap(self) { item.breaks(into: split.lines) }
                 item.items = items?.map { $0.wrapped(wrap) }
                 return item
             }
@@ -118,7 +127,7 @@ extension PartFace {
             "group": (["items"], ["x", "y", "scale", "rotate", "clip"]),
         ]
         public static let kinds = fields.keys.sorted()
-        public static let shared = ["kind", "label", "opacity", "ask"]
+        public static let shared = ["kind", "label", "opacity", "ask", "about", "handle"]
         public static let sides: ClosedRange<Double> = 1...4000
         public static let itemLimit = 400
         public static let pointLimit = 2...256
@@ -187,7 +196,7 @@ extension PartFace {
                     item.cy = item.cy.map { $0 + by }
                     item.points = item.points?.map { $0.enumerated().map { $0.offset % 2 == 1 ? $0.element + by : $0.element } }
                 }
-                if let split { item.text = split.lines.joined(separator: "\n") }
+                if let split { item.breaks(into: split.lines) }
                 item.items = item.items?.map { $0.wrapped(wrap) }
                 return item
             }

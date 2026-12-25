@@ -2,7 +2,7 @@ import AppKit
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `TranscriptTurnLine.swift` | `TranscriptTurnLine`: for the whole running turn the conversation ends in one line of what the agent is doing (mark, words, elapsed, trail, glimpse, the steps it opens, Stop), its plan beneath; a withdrawal still unsettled when the turn ends stays readable with its Check |
+// Blueprint: | `TranscriptTurnLine.swift` | `TranscriptTurnLine`: for the whole running turn the conversation ends in one line of what the agent is doing (mark, words, elapsed, trail, glimpse, the steps it opens, sign-in while waiting for an account); the model answering is in its help; a withdrawal still unsettled when the turn ends stays readable with its Check |
 
 @MainActor @Observable
 final class TranscriptTurnLineBox {
@@ -116,8 +116,8 @@ struct TranscriptTurnLine: View {
             if reading.running {
                 TranscriptTurnLineRow(reading: reading, session: session, scale: box.scale, opened: $opened)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowHeight = $0 }
-                if !reading.plan.isEmpty {
-                    TranscriptTurnPlan(rows: reading.plan, scale: box.scale)
+                if reading.opens == "page:providers" {
+                    accountWait
                 }
                 if let opened {
                     TranscriptTurnSteps(session: session, turnID: reading.turnID, scale: box.scale, rowsAtOpen: opened,
@@ -142,6 +142,20 @@ struct TranscriptTurnLine: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("What I am doing")
         .accessibilityIdentifier("chat.turn.line")
+    }
+
+    private var accountWait: some View {
+        let readiness = appModel.providerReadiness
+        return VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+            AccountSignInList(offered: readiness == .needsConnection)
+            if readiness == .needsChatModel {
+                Button("Choose a Chat model") { MacFaceLinks.open("page:providers", appModel) }
+                    .buttonStyle(.shellPlain)
+                    .font(ShellType.labelMedium)
+            }
+        }
+        .padding(.leading, TranscriptTurnType.mark + NativeAgentSpacing.sm)
+        .modifier(FaceObservation(demand: .key(.settings)))
     }
 
     private func retire() {
@@ -177,17 +191,9 @@ enum TranscriptTurnType {
 }
 
 struct TranscriptTurnLineReading: Equatable {
-    struct PlanRow: Equatable, Identifiable {
-        enum State: Equatable { case pending, doing, done, dropped }
-        let id: String
-        let text: String
-        let state: State
-    }
-
     struct Mark: Equatable, Identifiable {
-        enum Kind: Equatable { case ok, refused, failed, unconfirmed, pending, doing, dropped }
         let id: String
-        let kind: Kind
+        let outcome: TurnFace.Step.Outcome?
     }
 
     static let trailCap = 12
@@ -196,12 +202,13 @@ struct TranscriptTurnLineReading: Equatable {
     var turnID = ""
     var activity = AgentActivity(.rest)
     var doing = ""
-    var count: String?
     var aside: String?
+    var answering: String?
+    var opens: String?
     var clock: MacChatTurnCardModel.Clock?
-    var plan: [PlanRow] = []
     var trail: [Mark] = []
     var trailHidden = 0
+    var trailSpoken = ""
     var stepCount = 0
 
     init(_ turn: TurnFace?) {
@@ -220,44 +227,23 @@ struct TranscriptTurnLineReading: Equatable {
             aside = card?.approval?.inputSummary
         default:
             doing = Self.words(turn)
-            aside = turn.answering
+            opens = turn.card?.opens
+            answering = turn.answering
         }
-        plan = turn.plan.map { step in
-            let state: PlanRow.State = switch step.state {
-            case .pending: .pending
-            case .doing: .doing
-            case .done: .done
-            case .dropped: .dropped
+        var done = 0, refused = 0, failed = 0, unconfirmed = 0
+        for step in turn.steps where !step.isRunning {
+            switch step.outcome {
+            case .ok?: done += 1
+            case .refused?: refused += 1
+            case .failed?: failed += 1
+            case nil: unconfirmed += 1
             }
-            return PlanRow(id: step.id, text: step.text, state: state)
+            if trail.count < Self.trailCap { trail.append(Mark(id: step.id, outcome: step.outcome)) }
+            else { trailHidden += 1 }
         }
-        guard !plan.isEmpty else {
-            let finished = Array(turn.steps.filter { !$0.isRunning }.reversed())
-            trailHidden = max(0, finished.count - Self.trailCap)
-            trail = finished.suffix(Self.trailCap).map { step in
-                let kind: Mark.Kind = switch step.outcome {
-                case .ok?: .ok
-                case .refused?: .refused
-                case .failed?: .failed
-                case nil: .unconfirmed
-                }
-                return Mark(id: step.id, kind: kind)
-            }
-            return
-        }
-        trail = plan.map { row in
-            let kind: Mark.Kind = switch row.state {
-            case .pending: .pending
-            case .doing: .doing
-            case .done: .ok
-            case .dropped: .dropped
-            }
-            return Mark(id: row.id, kind: kind)
-        }
-        let current = plan.firstIndex { $0.state == .doing }
-        let reached = current.map { $0 + 1 } ?? plan.filter { $0.state != .pending }.count
-        count = "\(reached) of \(plan.count)"
-        if !needsYou, !stopping, let current { doing = plan[current].text }
+        trail.reverse()
+        trailSpoken = [("done", done), ("refused", refused), ("failed", failed), ("unconfirmed", unconfirmed)]
+            .compactMap { $0.1 > 0 ? "\($0.1) \($0.0)" : nil }.joined(separator: ", ")
     }
 
     private static func words(_ turn: TurnFace) -> String {
@@ -270,9 +256,6 @@ struct TranscriptTurnLineReading: Equatable {
         guard let preview, let step = turn.steps.first(where: \.isRunning) else { return false }
         return preview.updatedAt >= step.startedAt
     }
-
-    var needsYou: Bool { activity.kind == .needsYou }
-    var stopping: Bool { activity.kind == .stopping }
 
     func still(at instant: Date) -> Bool {
         activity.kind(at: instant) == .still
@@ -288,7 +271,7 @@ struct TranscriptTurnLineReading: Equatable {
             said = "No movement since " + since.formatted(date: .omitted, time: .standard)
                 + "; the turn began at " + clock.startedAt.formatted(date: .omitted, time: .standard)
         }
-        return [said, count, aside].compactMap { $0 }.joined(separator: " · ")
+        return [said, aside, answering].compactMap { $0 }.joined(separator: " · ")
     }
 
     func elapsed(at instant: Date) -> TimeInterval? {

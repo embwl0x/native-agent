@@ -14,8 +14,10 @@ public struct TelegramMediaAttachment: Sendable, Codable {
     public let captureFilename: String?
     public var utterance: SpeechUtterance?
 
-    public var chatTypeAndMime: (type: String, mime: String)? {
-        if utterance != nil { return ("audio", mimeType ?? "audio/ogg") }
+    public var chatTypeAndMime: (type: String, mime: String) { readableTypeAndMime ?? ChatAttachmentTypeResolver.kept }
+
+    var readableTypeAndMime: (type: String, mime: String)? {
+        if utterance != nil, ["voice", "video_note"].contains(kind) { return ("audio", mimeType ?? "audio/ogg") }
         if let mimeType, mimeType.lowercased().hasPrefix("image/") {
             return ("image", mimeType.lowercased())
         }
@@ -29,6 +31,10 @@ public struct TelegramMediaAttachment: Sendable, Codable {
         case "text/markdown", "text/x-markdown": return ChatAttachmentTypeResolver.typeAndMime(forExtension: "md")
         default: return nil
         }
+    }
+
+    var asFile: TelegramMediaAttachment {
+        TelegramMediaAttachment(kind: "audio", fileId: fileId, mimeType: mimeType, sizeBytes: sizeBytes, captureFilename: captureFilename)
     }
 
     public init(
@@ -67,7 +73,7 @@ public actor TelegramMediaDownloader {
     public func download(
         token: String,
         attachment: TelegramMediaAttachment,
-        maxBytes: Int = 25 * 1024 * 1024
+        maxBytes: Int
     ) async throws -> TelegramMediaAttachment {
         do {
             return try await performDownload(

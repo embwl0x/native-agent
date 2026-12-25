@@ -4,7 +4,7 @@ import QuartzCore
 import Synchronization
 import UIKit
 
-// Blueprint: | `MobileTranscriptBuilder.swift` | Off-main phone rows, the window of them a reader holds, and door inputs; which own bubbles name their device, each own message's sending state as its own line; Shared press and display feed |
+// Blueprint: | `MobileTranscriptBuilder.swift` | Off-main phone rows, the window of them a reader holds, and door inputs; the pictures its rows show, decoded before the rows are drawn; which own bubbles name their device, each own message's sending state as its own line; Shared press and the display frames its steps are laid in; the views' last drawings read off the rows |
 
 struct MobileTranscriptRow: TranscriptRow, Hashable {
     let id: String
@@ -36,17 +36,30 @@ struct MobileTranscriptRow: TranscriptRow, Hashable {
         createdAt = ""
         runId = message.runId
         source = nil
-        if message.attachments.isEmpty {
+        if message.attachments.isEmpty, message.pendingHand == nil {
             metadata = nil
         } else {
             var metadata = ChatMessageMetadata()
+            metadata.inHand = message.pendingHand
             metadata.attachments = message.attachments.map {
-                PersistedAttachment(id: $0.id, type: $0.type, mime: $0.mime ?? "", name: $0.name, byteSize: Int64($0.byteSize ?? 0))
+                PersistedAttachment(id: $0.id, type: $0.type, mime: $0.mime ?? "", name: $0.name, byteSize: Int64($0.byteSize ?? 0),
+                                    utterance: $0.utterance, wordsBefore: $0.wordsBefore, shape: $0.shape, made: $0.made)
             }
             self.metadata = metadata
         }
         face = nil
         isLocal = true
+    }
+
+    func presented(phoneOnly: Bool) -> TranscriptRowFace {
+        var drawn: TranscriptRowFace
+        if isLocal { drawn = .plain(self) }
+        else if let face { drawn = face }
+        else { return TranscriptRowFace(seat: .left, words: content, quiet: true) }
+        guard drawn.seat == .right else { return drawn }
+        if phoneOnly, drawn.tag == MobileTranscriptPreparation.phoneTag { drawn.tag = nil }
+        if !phoneOnly, isLocal { drawn.tag = MobileTranscriptPreparation.phoneTag }
+        return drawn
     }
 
     static func key(_ recordID: String) -> String {
@@ -86,153 +99,182 @@ struct MobileTranscriptRow: TranscriptRow, Hashable {
     }
 }
 
+struct MobileTranscriptInbox: Sendable, Equatable {
+    var rows: [String: PartFace.Row] = [:]
+    var waiting: Set<String>?
+
+    init(_ face: PartFace? = nil, for matters: Set<String>? = nil) {
+        guard let face else { return }
+        waiting = []
+        for section in face.sections {
+            for row in section.rows where matters?.contains(row.id) ?? true {
+                rows[row.id] = row
+                if section.id == "waiting" || section.id == "went-wrong" { waiting?.insert(row.id) }
+            }
+        }
+    }
+}
+
 struct MobileTranscriptInput: Sendable, Equatable {
     var sessionKey: String
+    var opening: TranscriptQuietLine?
     var messages: [ChatMessage]
     var records: [ChatMessageRecord]
     var liveMessageID: UUID?
     var waitingLine: String
     var ownStates: [UUID: OwnMessageState] = [:]
-    var approvals: [ApprovalRequest]
-    var inboxFace: PartFaceSnapshot?
-    var exchanges: [OtherRoomExchange]
-    var cardsAvailable: Bool
+    var since: TranscriptSince? = nil
+    var doings: [AgentDoing] = []
+    var waitingApprovals: Set<String>
+    var inbox: MobileTranscriptInbox
     var canLoadOlder: Bool
+    var hasNewer: Bool
     var isLoadingHistory: Bool
     var expired: Set<UUID>
-    var retries: [UUID: UUID]
+    var retries: Set<UUID>
     var sendsEnabled: Bool
 
-    var isEmpty: Bool {
-        records.isEmpty && messages.isEmpty && !approvals.contains { ConversationApprovals.waitsOnYou($0) }
-    }
+    var isEmpty: Bool { opening == nil && records.isEmpty && messages.isEmpty }
 }
 
 enum MobileTranscriptPreparation {
     private static let log = ModuleLog(category: "MobileTranscriptPress")
-    private static let decodedCards = Mutex<[String: PartFace.Row]>([:])
+    private static let decoded = Mutex(Faces())
+
+    struct Faces: Sendable {
+        private var cards: [String: PartFace.Row] = [:]
+        private var views: [String: [ViewDrawing]] = [:]
+
+        mutating func read(_ record: ChatMessageRecord, into data: inout TranscriptAttachmentData, reusing known: Faces) throws {
+            var cardError: (any Error)?
+            if let json = record.cardFaceJSON {
+                do {
+                    let card = try cards[json] ?? known.cards[json] ?? JSONDecoder().decode(PartFace.Row.self, from: Data(json.utf8))
+                    cards[json] = card
+                    data.cards[card.id] = card
+                } catch { cardError = error }
+            }
+            if let json = record.viewFacesJSON {
+                let drawings = try views[json] ?? known.views[json] ?? JSONDecoder().decode([ViewDrawing].self, from: Data(json.utf8))
+                views[json] = drawings
+                for drawing in drawings { data.views[drawing.view.showing] = drawing }
+            }
+            if let cardError { throw cardError }
+        }
+    }
+
+    private static let decodedPictures = Mutex<[TranscriptAttachmentData.Place: Picture]>([:])
+    private static let picturesDecodedAhead = 12
+    private struct Picture { let base64: String?; let image: UIImage; let isDecoded: Bool }
     static let phoneTag = TranscriptRowFace.Tag(symbol: "iphone", label: "iPhone", automated: false)
     struct Prepared: Sendable {
         var input: TranscriptPressInput<MobileTranscriptRow>
         var attachments: TranscriptAttachmentData
-        var messages: [String: ChatMessage]
         var lastAssistantID: String?
         var held: Set<String>
         var heldRows: Int
         var tailRow: String?
+        var stands: TranscriptStands
     }
 
     @concurrent nonisolated
     static func prepare(_ input: MobileTranscriptInput, openingParagraphs: Int, rowLimit: Int, holding earlier: Set<String>) async -> Prepared {
         let all = MobileTranscriptRow.rows(records: input.records, messages: input.messages)
-        var asked: [String: String] = [:]
-        for record in input.records where record.face?.asks == true {
-            if let matter = record.askedMatter { asked[MobileTranscriptRow.key(record.id)] = matter }
-        }
-        let waitingApprovals = input.approvals.filter { ConversationApprovals.waitsOnYou($0) }.map(\.id)
-        let owedMatters = waitingApprovals.filter { !asked.values.contains($0) }
-        var inbox: [String: PartFace.Row] = [:]
-        var waiting: Set<String>?
-        if let face = input.inboxFace?.drawnFace {
-            for row in face.sections.flatMap(\.rows) { inbox[row.id] = row }
-            waiting = Set(face.sections.filter { ["waiting", "went-wrong"].contains($0.id) }.flatMap(\.rows).map(\.id))
-        }
+        let asked = questions(input.records)
         let start = windowStart(all, input: input, rowLimit: rowLimit, held: earlier, asked: asked,
-                                outstanding: Set(waitingApprovals).union(waiting ?? []))
-        for matter in owedMatters { asked[matter] = matter }
+                                outstanding: input.waitingApprovals.union(input.inbox.waiting ?? []))
         let rows = start > 0 ? Array(all[start...]) : all
         let held = Set(rows.map(\.id))
         let firstHeld = input.messages.lastIndex { !held.contains($0.id.uuidString) }.map { $0 + 1 } ?? input.messages.startIndex
         let shown = input.messages[firstHeld...]
         log("press.prepare rows=%ld held=%ld", all.count, rows.count)
-        let known = decodedCards.withLock { $0 }
-        var decoded: [String: PartFace.Row] = [:]
-        var cardFaces: [String: PartFace.Row] = [:]
-        for record in input.records {
-            guard let json = record.cardFaceJSON else { continue }
-            if let card = decoded[json] ?? known[json] {
-                decoded[json] = card
-                cardFaces[card.id] = card
-                continue
+        let knownPictures = decodedPictures.withLock { $0 }
+        var pictures: [TranscriptAttachmentData.Place: Picture] = [:]
+        for message in shown.reversed() {
+            for (index, attachment) in message.attachments.enumerated() {
+                let place = TranscriptAttachmentData.Place(message: message.id.uuidString, index: index)
+                if let known = knownPictures[place], known.base64 == attachment.base64 { pictures[place] = known; continue }
+                let isDecoded = pictures.count < picturesDecodedAhead
+                guard let image = attachment.picture(decoded: isDecoded) else { continue }
+                pictures[place] = Picture(base64: attachment.base64, image: image, isDecoded: isDecoded)
             }
-            do {
-                let card = try JSONDecoder().decode(PartFace.Row.self, from: Data(json.utf8))
-                decoded[json] = card
-                cardFaces[card.id] = card
-            } catch { log("press.card unreadable row=%@", record.id) }
         }
-        decodedCards.withLock { $0 = decoded }
+        decodedPictures.withLock { $0 = pictures }
         var messages: [String: ChatMessage] = [:]
-        for message in shown { messages[message.id.uuidString] = message }
         var after: [String: [TranscriptBlock]] = [:]
         for message in shown {
             let id = message.id.uuidString
+            messages[id] = message
             if let state = input.ownStates[message.id] { after[id, default: []].append(stateBlock(id: id, state: state)) }
             if input.expired.contains(message.id) {
                 after[id, default: []].append(actionBlock(id: "\(id)@send-now", messageID: id, label: "Send now",
                                                           link: input.sendsEnabled ? .sendNow(message.id) : nil))
             }
-            if message.textExtent == .snapshotExcerpt {
-                after[id, default: []].append(actionBlock(id: "\(id)@whole", messageID: id, label: "Show the whole message",
-                                                          link: input.isLoadingHistory ? nil : .wholeMessage(message.id)))
-            }
-            if !message.isStreaming, let queued = input.retries[message.id] {
+            if !message.isStreaming, input.retries.contains(message.id) {
                 after[id, default: []].append(actionBlock(id: "\(id)@retry", messageID: id, label: "Retry send",
-                                                          link: input.sendsEnabled ? .retrySend(queued) : nil))
+                                                          link: input.sendsEnabled ? .retrySend(message.id) : nil))
             }
         }
         let older = input.canLoadOlder && start == 0 ? [actionBlock(id: "older", messageID: "older",
                                                       label: input.isLoadingHistory ? "Loading earlier messages…" : "Load earlier messages",
                                                       link: input.isLoadingHistory ? nil : .olderHistory)] : []
-        let owed = owedMatters.map { matter in
-            TranscriptBlock(id: TranscriptBlockID.approval(matter), messageID: TranscriptBlockID.approval(matter), role: "system",
-                            kind: .attachment(.approval(rowID: matter)), source: "", lead: .message, foldGroup: nil)
-        }
-        let data = TranscriptAttachmentData(messages: messages,
+        let came = MobileTranscriptSince.came(input.since, rows: rows, messages: messages, doings: input.doings,
+                                                live: input.liveMessageID?.uuidString)
+        for (row, lines) in came.blocks { after[row, default: []] += lines }
+        var data = TranscriptAttachmentData(messages: messages,
             rowContent: Dictionary(rows.map { ($0.id, $0.content) }, uniquingKeysWith: { _, latest in latest }),
-            asked: asked, inbox: inbox, cards: cardFaces, waiting: waiting)
-        let cards = input.cardsAvailable ? messages.compactMapValues { $0.matter.map { [$0] } } : [:]
+            asked: asked, inbox: input.inbox, pictures: pictures.mapValues(\.image),
+            undecoded: Set(pictures.filter { !$0.value.isDecoded }.keys))
+        let known = decoded.withLock { $0 }
+        var faces = Faces()
+        for record in input.records {
+            do { try faces.read(record, into: &data, reusing: known) }
+            catch { log("press.face unreadable row=%@", record.id) }
+        }
+        decoded.withLock { $0 = faces }
         let phoneOnly = isPhoneOnly(all)
-        let pressed = TranscriptPressInput(
-            session: input.sessionKey, presentation: "phone", groups: TranscriptGrouping.groups(rows), exchanges: input.exchanges,
-            cards: cards, faceEpoch: phoneOnly ? "phone" : "", face: { row in
-                var face: TranscriptRowFace
-                if row.isLocal { face = .plain(row) }
-                else if let carried = row.face { face = carried }
-                else {
-                    return TranscriptRowFace(seat: .left,
-                        words: "Presentation unavailable for Mac row \(row.id). Reopen the conversation to inspect its sync status.\n\n" + row.content,
-                        quiet: true, failed: true)
-                }
-                guard face.seat == .right else { return face }
-                if phoneOnly, face.tag == MobileTranscriptPreparation.phoneTag { face.tag = nil }
-                if !phoneOnly, row.isLocal { face.tag = MobileTranscriptPreparation.phoneTag }
-                return face
-            },
-            wanted: { _ in },
-            door: TranscriptDoor(leading: older, after: after, trailing: owed,
+        var pressed = TranscriptPressInput(
+            session: input.sessionKey, presentation: "phone", groups: TranscriptGrouping.groups(rows),
+            cards: data.cardSlots, faceEpoch: phoneOnly ? "phone" : "", face: { $0.presented(phoneOnly: phoneOnly) },
+            door: TranscriptDoor(leading: (input.opening?.blocks ?? []) + older, after: after,
                                  live: input.liveMessageID.map { .init(rowID: $0.uuidString, waiting: input.waitingLine) }),
             liveID: input.liveMessageID?.uuidString,
             liveText: input.liveMessageID.flatMap { messages[$0.uuidString]?.text },
             openingParagraphs: openingParagraphs,
-            useCarriedWords: true,
             hasEarlierMessages: start > 0,
             pageRows: rowLimit
         )
+        for row in rows where row.role == "assistant" {
+            if let ask = row.face?.answers, !ask.line.isEmpty { pressed.door.said[row.id] = .init(answers: ask) }
+        }
+        pressed.readMarks = messages.compactMapValues { message in
+            guard !message.isStreaming else { return nil }
+            let saved = message.matter == nil ? message.savedID : nil
+            return TranscriptReadMark(savedID: saved, complete: message.isWhole)
+        }
         let live = input.liveMessageID.flatMap { id in rows.last { $0.id == id.uuidString } }
         let tailRow = live.flatMap { row in
-            row.metadata?.attachments?.isEmpty != false && pressed.face(row).seat == .left ? row.id : nil
+            pressed.face(row).seat == .left ? row.id : nil
         }
-        return Prepared(input: pressed, attachments: data, messages: messages,
+        return Prepared(input: pressed, attachments: data,
                         lastAssistantID: input.messages.last { $0.role == .assistant }?.id.uuidString,
-                        held: held, heldRows: rows.count, tailRow: tailRow)
+                        held: held, heldRows: rows.count, tailRow: tailRow, stands: came.stands)
+    }
+
+    static func keep(_ image: UIImage, at place: TranscriptAttachmentData.Place, from base64: String?) {
+        decodedPictures.withLock { $0[place] = Picture(base64: base64, image: image, isDecoded: true) }
     }
 
     static func windowStart(_ rows: [MobileTranscriptRow], input: MobileTranscriptInput, rowLimit: Int, held: Set<String>,
                             asked: [String: String], outstanding: Set<String>) -> Int {
+        if input.hasNewer { return 0 }
         var acts = Set(input.ownStates.keys.map(\.uuidString))
         acts.formUnion(input.expired.map(\.uuidString))
-        acts.formUnion(input.retries.keys.map(\.uuidString))
+        acts.formUnion(input.retries.map(\.uuidString))
+        if let since = input.since {
+            acts.insert(since.message)
+            if let first = since.first { acts.insert(first) }
+        }
         acts.formUnion(asked.filter { outstanding.contains($0.value) }.keys)
         for message in input.messages {
             if let matter = message.matter, outstanding.contains(matter) { acts.insert(message.id.uuidString) }
@@ -240,6 +282,14 @@ enum MobileTranscriptPreparation {
         let latest = TranscriptGrouping.windowStart(rows, limit: rowLimit, anchors: [input.liveMessageID?.uuidString])
         let kept = rows[..<latest].firstIndex { held.contains($0.id) || acts.contains($0.id) } ?? latest
         return TranscriptGrouping.runStart(rows, at: kept)
+    }
+
+    static func questions(_ records: [ChatMessageRecord]) -> [String: String] {
+        var asked: [String: String] = [:]
+        for record in records where record.face?.asks == true {
+            if let matter = record.askedMatter { asked[MobileTranscriptRow.key(record.id)] = matter }
+        }
+        return asked
     }
 
     static func isPhoneOnly(_ rows: [MobileTranscriptRow]) -> Bool {
@@ -251,29 +301,32 @@ enum MobileTranscriptPreparation {
     static let stateSuffix = "@state", troubleSuffix = "@state-trouble"
 
     static func stateBlock(id: String, state: OwnMessageState) -> TranscriptBlock {
-        TranscriptBlock(id: id + (state.isTrouble ? troubleSuffix : stateSuffix), messageID: id, role: "system",
-                        kind: .reply(runs: [TranscriptRun(text: state.line)], ink: .quiet), source: state.line, lead: .paragraph, foldGroup: nil)
+        var runs = [TranscriptRun(text: state.line)]
+        if case .waiting(let wait, _) = state, let update = wait.update {
+            runs.append(TranscriptRun(text: " " + MacWait.updateTitle, bold: true, link: update))
+        }
+        return TranscriptBlock(id: id + (state.isTrouble ? troubleSuffix : stateSuffix), messageID: id, role: "system",
+                               kind: .reply(runs: runs, ink: .quiet), source: state.line, lead: .paragraph, foldGroup: nil)
     }
 
     static func paragraph(_ block: TranscriptBlock, renderer: TranscriptRenderer, day: Date) throws -> TranscriptRenderedParagraph {
         var paragraph = try renderer.prepared(block, relativeTo: day)
         let trouble = block.id.hasSuffix(troubleSuffix)
         guard trouble || block.id.hasSuffix(stateSuffix) else { return paragraph }
-        func flushRight(_ text: AttributedString, ink: UIColor?) throws -> AttributedString {
+        func alignWithMessage(_ text: AttributedString, ink: UIColor?) throws -> AttributedString {
             let ns = NSMutableAttributedString(attributedString: try NSAttributedString(text, including: TranscriptAttributes.self))
             let whole = NSRange(location: 0, length: ns.length)
             ns.enumerateAttribute(.paragraphStyle, in: whole) { value, range, _ in
                 let style = NSMutableParagraphStyle()
                 if let rendered = value as? NSParagraphStyle { style.setParagraphStyle(rendered) }
-                style.alignment = .right
+                style.alignment = TranscriptDirection.trailing
                 ns.addAttribute(.paragraphStyle, value: style, range: range)
             }
             if let ink { ns.addAttribute(.foregroundColor, value: ink, range: whole) }
             return try AttributedString(ns, including: TranscriptAttributes.self)
         }
-        paragraph.body = try flushRight(paragraph.body, ink: trouble ? TranscriptInk.trouble : nil)
-        paragraph.separator = try flushRight(paragraph.separator, ink: nil)
-        paragraph.hidden = try flushRight(paragraph.hidden, ink: nil)
+        paragraph.body = try alignWithMessage(paragraph.body, ink: trouble ? TranscriptInk.trouble : nil)
+        paragraph.separator = try alignWithMessage(paragraph.separator, ink: nil)
         return paragraph
     }
 
@@ -294,19 +347,12 @@ enum MobileTranscriptPreparation {
 @MainActor
 final class MobileTranscriptPress {
     static let shared = MobileTranscriptPress()
-    let press: TranscriptPress<MobileTranscriptRow>
-    let face: FaceFeed
-
-    private init() {
-        let source = FaceFeedSource()
-        let frames = MobileTranscriptFrames()
-        press = TranscriptPress(feed: source)
-        face = FaceFeed(source: source) { await frames.next() }
-    }
+    let press = TranscriptPress<MobileTranscriptRow>()
+    let frames = MobileTranscriptFrames()
 }
 
 @MainActor
-private final class MobileTranscriptFrames: NSObject {
+final class MobileTranscriptFrames: NSObject {
     private var link: CADisplayLink?
     private var waiters: [CheckedContinuation<Void, Never>] = []
 
@@ -315,6 +361,7 @@ private final class MobileTranscriptFrames: NSObject {
             waiters.append(waiter)
             if link == nil {
                 let link = CADisplayLink(target: self, selector: #selector(frame(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
                 link.add(to: .main, forMode: .common)
                 self.link = link
             }

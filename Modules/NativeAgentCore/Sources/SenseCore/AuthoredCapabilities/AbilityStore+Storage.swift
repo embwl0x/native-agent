@@ -15,7 +15,7 @@ extension AbilityStore {
             .object(["type": .string("object"), "additionalProperties": value])
         }
         let operation = object(Dictionary(uniqueKeysWithValues:
-            ["completed", "cut", "network", "error", "refused", "last_run"].map { ($0, count) }))
+            (operationOutcomes + ["last_run"]).map { ($0, count) }))
         var evidence = Dictionary(uniqueKeysWithValues: (["count", "reads"] + runOutcomes).map { ($0, count) })
         evidence["operations"] = map(operation)
         evidence["rounds"] = map(count); evidence["surprise"] = map(count)
@@ -79,6 +79,7 @@ extension AbilityStore {
         package let opened: String
         package let openedAt: Date
         package let keptTurns: JSONValue?
+        package let told: String?
     }
 
     package static func openTrial(id: String, row: JSONValue?) throws -> OpenTrial? {
@@ -95,7 +96,7 @@ extension AbilityStore {
             }
         }
         return OpenTrial(version: record.version, kept: record.kept, opened: opening.text, openedAt: opening.date,
-            keptTurns: trial.objectValue?["kept_turns"])
+            keptTurns: trial.objectValue?["kept_turns"], told: trial.objectValue?["told"]?.stringValue)
     }
 
     package static func latestTrial(id: String, row: JSONValue) throws -> TrialRecord? {
@@ -138,13 +139,7 @@ extension AbilityStore {
 
     func readFiles<T>(id: String, _ select: (_ file: (Slot) throws -> File?) throws -> T) throws -> T {
         _ = try Self.fileName(id: id, slot: .current, pathExtension: "js")
-        while true {
-            let reading = try fileSnapshot()
-            do { return try select { try reading.value.file(id: id, slot: $0, in: self) } }
-            catch {
-                if try folderRevision() == reading.revision { throw error }
-            }
-        }
+        return try readSettled { reading in try select { try reading.value.file(id: id, slot: $0, in: self) } }
     }
     static func checkPath(_ url: URL) throws {
         var parent = url
@@ -209,9 +204,20 @@ extension AbilityStore {
         }
     }
 
+    func readSettled<T>(_ read: (Stamped<[EntryStamp], FileSnapshot>) throws -> T) throws -> T {
+        while true {
+            try Task.checkCancellation()
+            let files = try fileSnapshot()
+            do { return try read(files) }
+            catch {
+                if try fileSnapshot().revision == files.revision { throw error }
+            }
+        }
+    }
+
     func fileSnapshot() throws -> Stamped<[EntryStamp], FileSnapshot> {
-        try checked(\.files, stamp: folderRevision, publishable: { _, files in files.hasCheckedSources }) { stamps in
-            let inventory = try allFiles(stamps)
+        try checked(\.files, stamp: folderRevision, publishable: \.hasCheckedSources) { stamps, known in
+            let inventory = try allFiles(stamps, known: known)
             let retained = Dictionary(grouping: inventory.files, by: \.slot).mapValues {
                 Dictionary(uniqueKeysWithValues: $0.map { ($0.file.id, $0.file) })
             }
@@ -225,7 +231,12 @@ extension AbilityStore {
         }
     }
 
-    private func allFiles(_ stamps: [EntryStamp]) throws -> Inventory {
+    private func allFiles(_ stamps: [EntryStamp], known: Stamped<[EntryStamp], FileSnapshot>?) throws -> Inventory {
+        let unmoved = Set(known?.revision ?? []).intersection(stamps)
+        var decoded: [String: File] = [:]
+        for (file, slot) in known?.value.inventory.files ?? [] {
+            decoded[try Self.fileName(id: file.id, slot: slot, pathExtension: file.pathExtension)] = file
+        }
         try Self.checkPath(root)
         if try Self.fileStatus(root) != nil { try VerifiedPath.confirmNoSymlink(root) }
         var inventory = Inventory(), seen: Set<String> = []
@@ -243,11 +254,17 @@ extension AbilityStore {
                     try VerifiedPath.confirmNoSymlink(url)
                     throw NSError(domain: NSPOSIXErrorDomain, code: error)
                 }
-                try Self.checkItem(url)
-                let (bytes, stamp) = try Self.checkedBytes(url)
-                guard stamp == entry.stamp else { throw ReadingChanged() }
-                verified = stamp
-                let file = try Self.decodeContents(bytes, at: url)
+                let file: File
+                if unmoved.contains(entry), let held = decoded[entry.name] {
+                    file = held
+                    verified = entry.stamp
+                } else {
+                    try Self.checkItem(url)
+                    let (bytes, stamp) = try Self.checkedBytes(url)
+                    guard stamp == entry.stamp else { throw ReadingChanged() }
+                    verified = stamp
+                    file = try Self.decodeContents(bytes, at: url)
+                }
                 guard try Self.fileName(id: file.id, slot: slot, pathExtension: file.pathExtension) == url.lastPathComponent else { throw Self.failure(
                     "Ability header id differs from its file: \(url.lastPathComponent).") }
                 guard seen.insert("\(slot.rawValue):\(file.id.lowercased())").inserted else {
@@ -272,7 +289,11 @@ extension AbilityStore {
         writing()
         let other = try path(id: file.id, slot: slot, pathExtension: file.pathExtension == "js" ? "md" : "js")
         try DurableFiles.writeDataAtomicDurable(data, to: destination)
-        if FileManager.default.fileExists(atPath: other.path) { try FileManager.default.removeItem(at: other) }
+        folder.moved()
+        if FileManager.default.fileExists(atPath: other.path) {
+            try FileManager.default.removeItem(at: other)
+            folder.moved()
+        }
         _ = try? fileSnapshot()
         if slot == .current { Self.DidChange(path: root.appendingPathComponent(file.id).path).post() }
     }
@@ -335,21 +356,12 @@ extension AbilityStore {
         return file
     }
     private static func validate(_ file: File, header: [String: JSONValue]) throws {
-        if let key = header.keys.sorted().first(where: { !partKeys.union(["id", "kind", "version", "record", "candidate", "proof"]).contains($0) }) {
-            throw headerFailure(key, accepted: partKeys.union(["id", "kind", "version", "record", "candidate", "proof"]).sorted().joined(separator: ", "),
+        let allowed = partKeys.union(["id", "kind", "version", "record", "candidate", "proof"])
+        if let key = header.keys.filter({ !allowed.contains($0) }).min() {
+            throw headerFailure(key, accepted: allowed.sorted().joined(separator: ", "),
                 detail: "Unknown ability header key: \(key). Remove it or use an accepted key.", code: "unknown_ability_header_key")
         }
-        _ = try partHeader(header)
         guard file.body.utf8.count <= sourceLimit else { throw failure("Part source exceeds \(sourceLimit) bytes.") }
-    }
-    func stateRevision() throws -> String {
-        let url = root.appendingPathComponent("state.json")
-        do {
-            let revision = try Self.fileRevision(url)
-            if revision == "missing" { try Self.checkPath(url) }
-            else { try VerifiedPath.confirmNoSymlink(url) }
-            return revision
-        } catch { throw stateRepairFailure(error) }
     }
     func readState() throws -> [String: JSONValue] {
         try accountingSnapshot().value.rows
@@ -357,61 +369,40 @@ extension AbilityStore {
     struct Accounting: Sendable {
         let rows: [String: JSONValue]
         private let redacted = Projection<[String: JSONValue]>()
-        private let carried: (rows: [String: JSONValue], redacted: [String: JSONValue])?
+        private let carried: (redacted: [String: JSONValue], changed: Set<String>)?
 
-        init(rows: [String: JSONValue], previous: Accounting? = nil) {
+        init(rows: [String: JSONValue]) { self.init(rows: rows, carried: nil) }
+
+        private init(rows: [String: JSONValue], carried: (redacted: [String: JSONValue], changed: Set<String>)?) {
             self.rows = rows
-            if let previous, let priorRedacted = previous.redacted.peek() {
-                carried = (previous.rows, priorRedacted)
-            } else if let previous, let priorCarried = previous.carried {
-                carried = priorCarried
-            } else {
-                carried = nil
-            }
+            self.carried = carried
+        }
+
+        func changing(_ changed: [String: JSONValue], removing gone: [String]) -> Accounting {
+            var next = rows
+            for id in gone { next[id] = nil }
+            for (id, row) in changed { next[id] = row }
+            let ids = Set(changed.keys).union(gone)
+            return Accounting(rows: next, carried: redacted.peek().map { (redacted: $0, changed: ids) }
+                ?? carried.map { (redacted: $0.redacted, changed: $0.changed.union(ids)) })
         }
 
         func redactedRows() throws -> [String: JSONValue] {
             try redacted.read {
-                var result = Dictionary<String, JSONValue>(minimumCapacity: rows.count)
-                for (id, value) in rows {
-                    if let carried, carried.rows[id] == value, let prior = carried.redacted[id] {
-                        result[id] = prior
-                    } else {
-                        result[id] = AbilityStore.publishedStatistics(AbilityStore.redactedEvidence(value))
-                    }
+                var result = carried?.redacted ?? [:]
+                for id in carried?.changed ?? Set(rows.keys) {
+                    result[id] = rows[id].map { AbilityStore.publishedStatistics(AbilityStore.redactedEvidence($0)) }
                 }
                 return result
             }
         }
     }
     func accountingSnapshot() throws -> Stamped<String, Accounting> {
-        try checked(\.accounting, stamp: stateRevision) { Accounting(rows: try loadState($0)) }
+        try checked(\.accounting, of: Self.stateFile, stamp: stateRevision) { revision, _ in Accounting(rows: try loadState(revision)) }
     }
     package func accountingRevisionAndRows() throws -> (revision: String, rows: [String: JSONValue]) {
         let snapshot = try accountingSnapshot()
         return (snapshot.revision, snapshot.value.rows)
-    }
-    private func loadState(_ revision: String) throws -> [String: JSONValue] {
-        guard revision != "missing" else { return [:] }
-        let url = root.appendingPathComponent("state.json")
-        let bytes: Data
-        do {
-            let read = try Self.checkedBytes(url)
-            guard read.1 == revision else { throw ReadingChanged() }
-            bytes = read.0
-        } catch is ReadingChanged { throw ReadingChanged() }
-        catch { throw stateRepairFailure(error) }
-        do {
-            return try Self.decodeState(bytes)
-        }
-        catch { throw stateRepairFailure(error) }
-    }
-    static func decodeState(_ bytes: Data) throws -> [String: JSONValue] {
-        guard case .object(let values) = try JSONValue.parse(bytes), values.values.allSatisfy({ $0.objectValue != nil }) else {
-            throw failure("Ability run state must be an object of accounting rows.")
-        }
-        try validateCounters(values)
-        return values
     }
     private static func counter(_ value: JSONValue?, field: String) throws -> Int64 {
         guard let value else { return 0 }
@@ -428,6 +419,8 @@ extension AbilityStore {
         guard let fields = value.objectValue else { throw failure("Invalid accounting object at \(field).") }
         return fields
     }
+    package static let trialOutcomes = ["ok", "error", "cut"]
+    static let operationOutcomes = ["completed"] + runOutcomes.dropFirst()
     static func outcomeCount(_ evidence: [String: JSONValue], at path: String, names: [String] = runOutcomes) throws -> Int64 {
         var total: Int64 = 0
         for name in names {
@@ -437,11 +430,6 @@ extension AbilityStore {
             total = sum
         }
         return total
-    }
-    static func validateCounters(_ values: [String: JSONValue]) throws {
-        for (id, value) in values {
-            try validateCounterRow(id: id, value: value)
-        }
     }
     static func validateCounterRow(id: String, value: JSONValue) throws {
         let field = "state.\(id)"
@@ -461,11 +449,14 @@ extension AbilityStore {
             if let end = evidence["surprise_through"], end.stringValue.flatMap(NativeTimestampFormat.parseISO8601) == nil {
                 throw failure("Invalid accounting time at \(path).surprise_through.")
             }
+            for (input, rounds) in try accountingObject(evidence["input_rounds"], field: path + ".input_rounds") {
+                _ = try roundHistogram(rounds, at: path + ".input_rounds." + input, uses: count)
+            }
             for (key, value) in try accountingObject(evidence["operations"], field: path + ".operations") {
                 guard let operation = value.objectValue else { throw failure("Invalid accounting scope at \(path).operations.\(key).") }
-                let total = try outcomeCount(operation, at: path + ".operations.\(key)", names: ["completed", "cut", "network", "error", "refused"])
+                let total = try outcomeCount(operation, at: path + ".operations.\(key)", names: operationOutcomes)
                 guard total <= count else { throw failure("Invalid accounting total at \(path).operations.\(key).") }
-                for name in ["completed", "cut", "network", "error", "refused", "last_run"] {
+                for name in operationOutcomes + ["last_run"] {
                     let n = try counter(operation[name], field: path + ".operations.\(key)." + name)
                     guard n <= count else { throw failure("Invalid accounting relationship at \(path).operations.\(key).\(name).") }
                 }
@@ -480,8 +471,8 @@ extension AbilityStore {
             return sum
         }
         guard evidence["count"] != nil else { throw failure("Missing accounting counter at \(path).count.") }
-        let uses = try counter(evidence["count"], field: path + ".count")
-        guard try outcomeCount(evidence, at: path) == uses else { throw failure("Accounting outcomes disagree with \(path).count.") }
+        let count = try counter(evidence["count"], field: path + ".count")
+        guard try outcomeCount(evidence, at: path) == count else { throw failure("Accounting outcomes disagree with \(path).count.") }
         var hours: Int64 = 0, hourOutcomes: [String: Int64] = [:]
         for (hour, value) in try accountingObject(evidence["hours"], field: path + ".hours") {
             let hourPath = path + ".hours." + hour
@@ -489,7 +480,7 @@ extension AbilityStore {
             guard NativeTimestampFormat.parseISO8601(hour + ":00:00Z") != nil,
                   Set(bucket.keys).isSubset(of: Set(runOutcomes)) else { throw failure("Invalid accounting hour at \(hourPath).") }
             hours = try add(hours, outcomeCount(bucket, at: hourPath), path + ".hours")
-            guard hours <= uses else { throw failure("Accounting hour totals exceed \(path).count.") }
+            guard hours <= count else { throw failure("Accounting hour totals exceed \(path).count.") }
             for outcome in runOutcomes {
                 let total = try add(hourOutcomes[outcome] ?? 0, counter(bucket[outcome], field: hourPath + "." + outcome), hourPath + "." + outcome)
                 guard total <= (try counter(evidence[outcome], field: path + "." + outcome)) else {
@@ -499,13 +490,13 @@ extension AbilityStore {
             }
         }
         let misses = try outcomeCount(evidence, at: path, names: ["error", "cut"])
-        guard misses <= uses else { throw failure("Accounting misses exceed \(path).count.") }
+        let uses = try outcomeCount(evidence, at: path, names: trialOutcomes)
         var surprises = misses
         for (kind, value) in try accountingObject(evidence["surprise"], field: path + ".surprise") {
             guard surpriseKinds.contains(kind) else { throw failure("Unknown accounting surprise at \(path).surprise.\(kind).") }
             surprises = try add(surprises, counter(value, field: path + ".surprise." + kind), path + ".surprise")
         }
-        let rounds = try roundHistogram(evidence["rounds"], at: path, uses: uses)
+        let rounds = try roundHistogram(evidence["rounds"], at: path, uses: count)
         guard let uses = Int(exactly: uses), let misses = Int(exactly: misses), let surprises = Int(exactly: surprises) else {
             throw failure("Accounting tally exceeds the integer range at \(path).")
         }

@@ -71,15 +71,16 @@ extension CognitiveSubstrate {
                     || identities["\(node.subjectReference.type):\(node.subjectReference.id)"].map(sources.contains) == true
             }.map(\.id))).sorted { $0.uuidString < $1.uuidString }
         }
-        let sourceExcerpts = causes.sorted { $0.key < $1.key }.map { "[\($0.key)]\n\($0.value.text)" }
+        let ordered = causes.sorted { $0.key < $1.key }
+        let sourceExcerpts = ordered.map { "[\($0.key)]\n\($0.value.text)" }
         let sourcePeers = CognitiveReflectionCause.unionPeerIds(causes.values.map(\.sourcePeerIds)
             + (capsule.combined.isEmpty ? [] : [capsule.sourcePeerIds]))
         let shownCares: [CognitiveCareLine]
         do {
             shownCares = try await caresShown(
-                for: ([reason] + causes.keys.sorted().compactMap { causes[$0]?.text }).joined(separator: "\n"))
+                for: ([reason] + ordered.map { $0.value.text }).joined(separator: "\n"))
         } catch {
-            oweCareEmbedding(error)
+            careMeaningUnread(error)
             var refused = admission
             refused.admitted = false
             refused.reason = "Reflection care evidence unavailable: \(error.localizedDescription)"
@@ -93,7 +94,8 @@ extension CognitiveSubstrate {
             ]))
             prompt = try completionPolicy("reflection", arguments: [
                 TextClipping.prefixOrWhole(reason, maxCharacters: 200), careKey,
-                sourceExcerpts.joined(separator: "\n\n"), capsule.combined, caresSection
+                sourceExcerpts.joined(separator: "\n\n"),
+                capsule.combined.isEmpty ? "" : "\n\nState preview:\n" + capsule.combined, caresSection
             ])
         } catch {
             var refused = admission
@@ -150,6 +152,8 @@ extension CognitiveSubstrate {
         let integrationEnabled = configuration.enabled && configuration.reflectiveCallsEnabled
         guard consumeReflectionReservation(request) else { return nil }
         let boundedResult = TextClipping.prefixOrWhole(resultSummary, maxCharacters: 600)
+        let promptTokens = estimatedTokens(request.prompt)
+        let resultTokens = estimatedTokens(resultSummary)
         var receipt = CognitiveReflectionReceipt(
             id: dependencies.makeUUID(),
             request: request,
@@ -157,9 +161,9 @@ extension CognitiveSubstrate {
             provider: TextClipping.prefixOrWhole(provider, maxCharacters: 80),
             createdAt: dependencies.now(),
             cancelled: cancelled,
-            estimatedPromptTokens: estimatedTokens(request.prompt),
-            estimatedResultTokens: estimatedTokens(resultSummary),
-            estimatedCostUnits: reflectionCostUnits(prompt: request.prompt, result: resultSummary),
+            estimatedPromptTokens: promptTokens,
+            estimatedResultTokens: resultTokens,
+            estimatedCostUnits: (Double(promptTokens) + Double(resultTokens) * 3) / 1_000,
             judgment: judgment
         )
         receipt.journalPending = journalPending
@@ -297,12 +301,12 @@ extension CognitiveSubstrate {
     static let reflectionCostWindow: TimeInterval = 24 * 60 * 60
 
     func reflectionCallsInCostWindow(at now: Date) -> Int {
-        Self.wakingReflectionsSpent(Array(reflectionReceipts.values), at: now)
+        Self.wakingReflectionsSpent(reflectionReceipts.values, at: now)
     }
 
-    public static func wakingReflectionsSpent(_ receipts: [CognitiveReflectionReceipt], at now: Date) -> Int {
+    public static func wakingReflectionsSpent(_ receipts: some Sequence<CognitiveReflectionReceipt>, at now: Date) -> Int {
         let cutoff = now.addingTimeInterval(-reflectionCostWindow)
-        return receipts.filter { $0.createdAt > cutoff && !isDream($0.request.reason) }.count
+        return receipts.count { $0.createdAt > cutoff && !isDream($0.request.reason) }
     }
 
     static func isDream(_ reason: String?) -> Bool { reason?.hasPrefix("dream:") == true }
@@ -365,36 +369,21 @@ extension CognitiveSubstrate {
             return
         }
         let generation = caringAppraisalGeneration
-        var view: String?, because = "", unless = ""
-        for raw in judgment.reflection.split(whereSeparator: \.isNewline) {
-            let line = Self.normalizedProposalLine(raw).replacingOccurrences(of: "**", with: "")
-            let lower = line.lowercased()
-            func rest(_ prefix: String) -> String {
-                String(line.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines))
-            }
-            if lower.hasPrefix("view:"), view == nil { view = rest("view:") }
-            else if lower.hasPrefix("because:") { because = rest("because:") }
-            else if lower.hasPrefix("unless:") { unless = rest("unless:") }
-        }
         let key = receipt.judgment?.care?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let named = key.flatMap { key in receipt.request.cares.first { $0.key.lowercased() == key }?.id }
         var judgments: [CognitiveCareJudgment] = []
-        let stance = view.flatMap { text -> CognitiveCare.Stance? in
-            guard !text.isEmpty, !judgment.sources.isEmpty else { return nil }
-            return .init(text: text, because: because, wouldChangeMind: unless)
-        }
         var candidates: [(String, CognitiveCare.Stance?, String?, String?)] = []
-        if let stance { candidates.append((stance.text, stance, nil, nil)) }
+        if let stance = judgment.view { candidates.append((stance.text, stance, nil, nil)) }
         if let takeaway = judgment.takeaway { candidates.append((takeaway, nil, nil, takeaway)) }
         if let question = judgment.question { candidates.append((question, nil, question, nil)) }
         for (text, stance, open, understood) in candidates {
             let target: CognitiveCareJudgment.Target
-            if let key, key != "new" {
-                guard let named, let care = cares[named], care.fadedAt == nil,
-                      open == nil || care.origin != .seed else {
+            let root = open != nil && named.flatMap { cares[$0]?.origin } == .seed
+            if let key, key != "new", !root {
+                guard let named, let care = cares[named], care.fadedAt == nil else {
                     await recordReceipt(kind: "reflection.care_refused", payload: .object([
                         "reflectionId": .string(receipt.id.uuidString), "care": .string(key),
-                        "cause": .string(named == nil ? "target was not offered" : "target is absent, faded or cannot hold an open question"),
+                        "cause": .string(named == nil ? "target was not offered" : "target is absent or faded"),
                     ]))
                     continue
                 }
@@ -412,20 +401,7 @@ extension CognitiveSubstrate {
             joinReflectionTakeaway: key == nil || key == "new")
     }
 
-    static func normalizedProposalLine(_ rawLine: Substring) -> String {
-        rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "-*0123456789. )\t"))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     private func estimatedTokens(_ text: String) -> Int {
         max(0, Int(ceil(Double(text.count) / 4.0)))
     }
-
-    private func reflectionCostUnits(prompt: String, result: String) -> Double {
-        let promptUnits = Double(estimatedTokens(prompt))
-        let resultUnits = Double(estimatedTokens(result)) * 3
-        return (promptUnits + resultUnits) / 1_000
-    }
-
 }

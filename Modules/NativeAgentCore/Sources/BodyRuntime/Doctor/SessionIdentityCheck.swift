@@ -16,14 +16,18 @@ public struct SessionIdentityCheck: DoctorCheck {
     }
 
     public func run() async -> CheckResult {
-        await run(checked: ChatMessagesIntegrityCheck.sharedScanCache.entries, paired: false)
-    }
-
-    func run(checked: [String: ChatMessagesScanCache.Entry], paired: Bool) async -> CheckResult {
         let sessionsPath = DataRootPaths.chatSessionIndex(in: root)
-        let report = await SessionIdentityLedger.flappingReport(dataRoot: root, paired: paired) { path in
-            checked[path].map { ($0.stamp, $0.identity) }
+        let checked: [String: ChatHistoryIndex.Integrity]
+        do {
+            let hasTranscripts = FileManager.default.fileExists(atPath: DataRootPaths.chatDirectory(in: root).appendingPathComponent("messages").path)
+            let transcripts = try hasTranscripts ? ChatMessagesIntegrityCheck.transcripts(in: root) : []
+            let held = try await ChatHistoryIndex.shared(dataRoot: root).integrity(of: transcripts)
+            checked = Dictionary(held.map { ($0.standardizedFileURL.path, $1) }, uniquingKeysWith: { first, _ in first })
+        } catch {
+            return .unread(source: "chat/index/history.sqlite", id: id, title: title,
+                           detail: "The transcripts could not be read through the history index: \(error.localizedDescription)")
         }
+        let report = SessionIdentityLedger.flappingReport(dataRoot: root) { path in checked[path].map { ($0.stamp, $0.identity) } }
         let tally = await SessionIdentityLedger.mintTally(dataRoot: root, now: Date())
         if tally.readIssue != nil || tally.unreadable > 0 {
             let cause = tally.readIssue.map { "the record could not be read: \($0)" }
@@ -107,7 +111,7 @@ public struct SessionIdentityCheck: DoctorCheck {
                 "\(report.unreadableSessionCount) transcript(s) UNREAD (missing, damaged, empty,"
                     + " changed, unavailable, or over the scan budget) and therefore unjudged"
             )
-            if status == "ok" { status = "unmeasured" }
+            if status == "ok" { status = "unread" }
         } else {
             parts.append("0 unread transcripts")
         }
@@ -116,6 +120,7 @@ public struct SessionIdentityCheck: DoctorCheck {
             id: id, title: title, status: status,
             detail: parts.joined(separator: "; ") + ".",
             harm: status == "warn" ? "Conversation messages cannot be reliably matched to their saved session and surface." : nil,
+            human_action: status == "unread" ? "Open the conversations that will not load, then press Run checks in Diagnostics." : nil,
             owner: status == "warn" ? .builder : nil
         )
     }

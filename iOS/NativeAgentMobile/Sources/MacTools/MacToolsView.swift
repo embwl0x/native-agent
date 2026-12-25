@@ -50,7 +50,7 @@ struct MacToolsView: View {
                 .init(id: "percent", label: "Volume target (%)", kind: "number", required: true,
                       min: Double(volumeRange.lowerBound), max: Double(volumeRange.upperBound), step: 5)
             ], label: "Set", footer: MacVolumeControlPresentation.currentVolumeDisclosure),
-            form(.spotlight, title: "Search the Mac", fields: [
+            form(.spotlight, title: "Search Home and Applications", fields: [
                 .init(id: "query", label: "Spotlight", value: .string(""), required: true)
             ], label: "Search")
         ]
@@ -62,7 +62,8 @@ struct MacToolsView: View {
                         ["receipt": .string(card.id.uuidString)]), unavailable: restriction(card.kind.privilege)))
                 }
                 if card.state == .waitingApproval {
-                    actions.append(.init(id: "approval", label: "Review Approval", call: .init("phone.reviewApproval")))
+                    actions.append(.init(id: "approval", label: "Review Approval", call: .init("phone.reviewApproval",
+                        card.approvalID.map { ["approval": .string($0)] } ?? [:])))
                 }
                 return .init(id: card.id.uuidString, title: card.title,
                     value: card.subtitle + " · " + card.state.rawValue, at: card.updatedAt.ISO8601Format(), actions: actions)
@@ -84,8 +85,8 @@ struct MacToolsView: View {
             return await ledger.read(operation: submission.id)
         }
         if submission.expectedCall.action == "phone.reviewApproval" {
-            NativeAgentNotificationLaunchIntent.stage(screen: "approvals")
-            NotificationCenter.default.post(NativeAgentNotificationLaunchIntent.Staged())
+            let approval = submission.expectedCall.args["approval"]?.stringValue
+            PhoneDestinations.shared.open(PhoneDestination(approval.map { .request($0) } ?? .page("approvals")))
             return .init(effects: .none, accepted: true)
         }
         guard let privilege = PhoneMacControlAction(rawValue: submission.expectedCall.action) else {

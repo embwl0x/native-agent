@@ -37,7 +37,7 @@ extension AgentScreen {
 
     private static func checkedSendTrouble(workspace: WorkspaceOperation, agents: [String], dataRoot: URL, now: Date) throws -> [String: String] {
         let records: [AgentConversationRecord] = try AgentMemo.shared.cached(dataRoot.standardizedFileURL.path + "\u{0}sendTrouble.records", stamp: [stamp(
-            dataRoot.appendingPathComponent("agents/conversations.json"))]) {
+            dataRoot.appendingPathComponent(AgentConversationStore.relativePath))]) {
             try workspace.ports.conversations.records(dataRoot: dataRoot, locked: true).filter { !$0.agent.hasPrefix("bot") }
         }
         let chats = try bridgeChats(dataRoot: dataRoot)
@@ -58,14 +58,15 @@ extension AgentScreen {
             let inbound = chats.filter { $0.who == contact.id || contact.agents.contains($0.who) || $0.who == record.name.lowercased() }
                 .compactMap(\.heard).max()
             if max(heard ?? .distantPast, inbound ?? .distantPast) > record.updatedAt { continue }
-            let what = receipt["status"] == .string("outcome_unknown") ? "unconfirmed" : "failed"
-            out[agent] = "⚠ last send \(what) \(age(now.timeIntervalSince(record.updatedAt)))"
+            let what = AgentMessageStanding.current(record, contact: record.name, root: dataRoot)?.word
+                ?? (receipt["status"] == .string("outcome_unknown") ? "unconfirmed" : "failed")
+            out[agent] = "⚠ last send: \(what) \(age(now.timeIntervalSince(record.updatedAt)))"
         }
         return out
     }
 
 
-    static func roomCounts(_ content: [String: JSONValue], fine: Bool, status: String, listed: Int, unreadRows: Int, page: Int) -> [String] {
+    static func roomCounts(_ content: [String: JSONValue], fine: Bool, status: String, listed: Int, unreadRows: Int, page: Int, continued: Bool) -> [String] {
         guard fine else { return [status] }
         let number = NumberFormatter()
         number.numberStyle = .decimal
@@ -74,7 +75,10 @@ extension AgentScreen {
         var parts: [String]
         if let unread = content["inbox_unread"]?.strictInt { parts = ["\(grouped(unread)) unread of \(grouped(total))"] }
         else { parts = [total == 0 ? "ready" : grouped(total)] + (unreadRows > 0 ? ["\(unreadRows) unread"] : []) }
-        if listed > 0, listed > 8 || total > listed { parts.append("\(page * 8 + 1)–\(min(listed, page * 8 + 8)) shown") }
+        if listed > 0, listed > textPageSize || total > listed {
+            let first = page * textPageSize, last = min(listed, first + textPageSize)
+            parts.append(continued ? "\(last - first) shown" : "\(first + 1)–\(last) shown")
+        }
         return parts
     }
 
@@ -99,7 +103,7 @@ extension AgentScreen {
                 .object(root.filter { $0.key != "message" || root["status"] == .string("partial") })
             } else { content }
             return .init(title: "Notes", content: noteContent, items: rows("notes").compactMap { row in
-                guard let name = text(row["name"]) else { return nil }
+                guard let name = text(row["title"]) else { return nil }
                 guard case .string(let id)? = row["id"], id.trimmedNonEmpty != nil, id != "missing value" else {
                     return .init(title: name, content: .object([
                         "status": .string("unavailable"), "reason": .string("note_identity_unavailable"),
@@ -121,12 +125,12 @@ extension AgentScreen {
             ])
         case "contacts_search":
             return .init(title: "Contacts", content: content, items: rows("contacts").compactMap { row in
-                guard let id = text(row["identifier"]), let name = text(row["name"]) ?? text(row["organizationName"]) else { return nil }
+                guard let id = text(row["identifier"]), let name = text(row["name"]) ?? text(row["organization"]) else { return nil }
                 let phones = values(row["phones"]).count, emails = values(row["emails"]).count
                 let holds = phones + emails == 0 ? "no phone or email"
                     : [phones > 0 ? "\(phones) phone\(phones == 1 ? "" : "s")" : nil, emails > 0 ? "\(emails) email\(emails == 1 ? "" : "s")" : nil]
                         .compactMap { $0 }.joined(separator: ", ")
-                var about: [String: JSONValue] = ["kind": row["organizationName"] ?? .null, "summary": .string(holds)]
+                var about: [String: JSONValue] = ["kind": row["organization"] ?? .null, "summary": .string(holds)]
                 if let detail = contactDetails(row).first { about["snippet"] = .string(detail) }
                 return .init(title: name, content: .object(about),
                     actions: [.init(label: "Open", action: .open(.record(tool: "contacts_search",
@@ -239,7 +243,7 @@ extension AgentScreen {
                 let body = if case .string(let value)? = note["body"] ?? note["body_preview"] { value } else { "" }
                 let (lines, used) = bodyLines(body)
                 let start = note["body_offset"]?.strictInt ?? 0
-                sections = [section("TITLE", [clip(text(note["name"]) ?? title, 100)]), section("TEXT", lines.isEmpty ? ["(no text on this page)"] : lines)]
+                sections = [section("TITLE", [clip(text(note["title"]) ?? title, 100)]), section("TEXT", lines.isEmpty ? ["(no text on this page)"] : lines)]
                 if let total = object["total"]?.strictInt, total > 1 {
                     sections.append(["\(total) notes have this title; this is one · notes.find (text) to pick another"])
                 }
@@ -254,7 +258,7 @@ extension AgentScreen {
             case "contacts_search":
                 guard let card = JSONValue.objectArray(object["contacts"]).first else { return nil }
                 let phones = values(card["phones"]), emails = values(card["emails"])
-                header += [clip(text(card["name"]) ?? title, 40)] + (text(card["organizationName"]).map { [$0] } ?? [])
+                header += [clip(text(card["name"]) ?? title, 40)] + (text(card["organization"]).map { [$0] } ?? [])
                 sections = [section("PHONES", phones.isEmpty ? ["none"] : phones.prefix(4).map { clip($0, 40) }),
                             section("EMAILS", emails.isEmpty ? ["none"] : emails.prefix(4).map { clip($0, 60) }),
                             section("DETAILS", contactDetails(card))]
@@ -412,7 +416,7 @@ extension AgentScreen {
             let cells = rows.flatMap { $0.filter { !$0.isEmpty } }
             let shown = out.map(TextNormalization.collapseWhitespace)
             guard cells.count >= 4, cells.count <= shown.count,
-                  let at = (0...(shown.count - cells.count)).first(where: { Array(shown[$0..<($0 + cells.count)]) == cells }) else { continue }
+                  let at = (0...(shown.count - cells.count)).first(where: { shown[$0..<($0 + cells.count)].elementsEqual(cells) }) else { continue }
             let head = rows[0], data = rows.dropFirst()
             let laid: [String]
             if table["header"] == .bool(true) || (width > 2 && rows.count == 2) {
@@ -451,8 +455,9 @@ extension AgentScreen {
     }
 
     private static func contactDetails(_ card: [String: JSONValue]) -> [String] {
-        var details = text(card["birthday"]).map { ["Birthday " + $0] } ?? []
-        for (key, label) in [("postalAddresses", "Address"), ("contactRelations", "Relation"), ("urlAddresses", "URL")] {
+        var details = text(card["nickname"]).map { ["Nickname " + $0] } ?? []
+        if let day = text(card["birthday"]) { details.append("Birthday " + day) }
+        for (key, label) in [("social_profiles", "Profile"), ("postal_addresses", "Address"), ("relations", "Relation"), ("urls", "URL")] {
             details += values(card[key]).prefix(4).map { label + " " + clip($0, 100) }
         }
         return details

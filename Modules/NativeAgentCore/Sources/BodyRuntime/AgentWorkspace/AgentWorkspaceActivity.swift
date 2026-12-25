@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `AgentWorkspaceActivity.swift` | Owner work, calendar, reminder and reply reads; existing app actions and paging |
 
@@ -6,17 +7,17 @@ enum AgentWorkspaceActivity {
     static let destinations: [AgentWorkspaceDestination] = [
         .init(id: "ongoing", title: "Ongoing work", summary: "The live Desk and delegated work.", tool: "desk_read", input: [:],
             tools: ["delegation_status", "desk_add_item"]),
-        .init(id: "today", title: "Today", summary: "Today's appointments and reminders, with overdue work clearly marked.", tool: nil,
+        .init(id: "today", title: "Today", summary: "Apple Calendar and Reminders today, including overdue work.", tool: nil,
             tools: ["mac_calendar_list_upcoming", "mac_reminders_list_due_today"]),
         .init(id: "helpers", title: "My helpers", summary: "Talk to a helper, run its job, or adjust its settings.", tool: "bot_list", tools: ["bot_create",
             "shelf_read"]),
         .init(id: "replies", title: "Saved replies", summary: "Read helpers' newest saved answers and actual outcomes, including answers already read.",
             tool: "shelf_read", input: ["limit": .int(16), "include_read": .bool(true), "sort": .string("newest_first")]),
-        .init(id: "calendar", title: "Calendar", summary: "Upcoming events and appointments.", tool: "mac_calendar_list_upcoming", input: ["limit": .int(16)],
+        .init(id: "calendar", title: "Calendar", summary: "Events in Apple Calendar.", tool: "mac_calendar_list_upcoming", input: ["limit": .int(16)],
             tools: ["mac_calendar_create_event"]),
         .init(id: "reminders", title: "Reminders", summary: "Open tasks across all dates, including undated reminders.", tool: "mac_reminders_query",
             input: ["limit": .int(16)], tools: ["mac_reminders_create", "mac_reminders_query"]),
-        .init(id: "mail", title: "Mail", summary: "Recent email, search, and compose.", tool: "mail.recent", input: ["limit": .int(16)],
+        .init(id: "mail", title: "Mail", summary: "Read and write in Apple Mail.", tool: "mail.recent", input: ["limit": .int(Int64(AgentScreen.textPageSize))],
             tools: ["mail.search", "mail.send"]),
         .init(id: "messages", title: "Messages", summary: "Recent messages and a new message to a chosen recipient.", tool: "messages.recent",
             input: ["limit": .int(16)], tools: ["messages.send"]),
@@ -42,8 +43,8 @@ enum AgentWorkspaceActivity {
                 read("Calendars", tool: "mac_calendar_calendars"),
                 read("Check availability", tool: "app", input: ["find": .string("mac_calendar_free_busy"), "args": .object([:])])
             ]) { row in
-                guard let id = row["calendarId"]?.nonblankString else {
-                    return .init(title: row["title"]?.nonblankString
+                guard let id = row["id"]?.nonblankString else {
+                    return .init(title: row["name"]?.nonblankString
                         ?? "Calendar", content: .object(row), actions: [])
                 }
                 var actions = [read("Events", tool: "mac_calendar_list_upcoming", input: ["calendar_id": .string(id)]),
@@ -51,12 +52,12 @@ enum AgentWorkspaceActivity {
                 if row["writable"] == .bool(true) {
                     actions.append(read("Create an event", tool: "app", input: ["find": .string("mac_calendar_create_event"), "args": .object(["calendar_id": .string(id)])]))
                 }
-                return .init(title: row["title"]?.nonblankString ?? id,
+                return .init(title: row["name"]?.nonblankString ?? id,
                     content: .object(row), actions: actions)
             }
         case "mac_reminders_list_due_today", "mac_reminders_query", "mac_reminders_read", "mac_reminders_lists":
             return reminders(tool: tool, input: input, result)
-        case "mail.recent", "mail.search": return AgentWorkspaceMail.project(input: input, result: result)
+        case "mail.recent", "mail.search": return AgentWorkspaceMail.project(tool: tool, input: input, result: result)
         case "messages.recent": return AgentWorkspaceMessages.project(input: input, result: result)
         default: return nil
         }
@@ -100,7 +101,7 @@ enum AgentWorkspaceActivity {
                     let keys=item.actions.enumerated().map { offset,button -> JSONValue in
                         let id=key+":"+String(offset); actions[id]=button; return .string(id)
                     }
-                    let due=row["dueAt"]?.stringValue.flatMap { ISO8601DateFormatter().date(from:$0) }
+                    let due=row["due_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
                     let month=DateFormatter()
                     month.dateFormat=due.map { Calendar.current.isDate($0,equalTo:Date(),toGranularity:.year) } == true ? "MMMM" : "MMMM yyyy"
                     facts.append(.object(["key":.string(key),"area":.string(area),"title":.string(item.title),
@@ -123,7 +124,7 @@ enum AgentWorkspaceActivity {
 
     private static func replies(input: [String: JSONValue], result: JSONValue) -> WorkspacePage {
         var actions: [AgentWorkspaceButton] = []
-        if let cursor = (result.objectValue ?? [:])["nextCursor"]?.nonblankString {
+        if let cursor = (result.objectValue ?? [:])["next_cursor"]?.nonblankString {
             let allowed: Set<String> = ["id", "since", "topic", "limit", "include_read", "sort"]
             var next = input.filter { allowed.contains($0.key) }
             next["cursor"] = .string(cursor)
@@ -132,7 +133,7 @@ enum AgentWorkspaceActivity {
         return list(title: "Saved replies", result: result, key: "entries", actions: actions) { row in
             let name = AgentWorkspaceSavedReply.title(.object(row))
             var buttons: [AgentWorkspaceButton] = []
-            if let id = uuid(row["id"]), let bot = uuid(row["bot"]) {
+            if let id = uuid(row["id"]), let bot = uuid(row["bot_id"]) {
                 buttons.append(read("Read reply", tool: "shelf_entry", input: ["id": .string(id), "bot_id": .string(bot)],
                                     title: AgentWorkspaceSavedReply.title(.object(row), now: nil)))
                 buttons.append(.init(label: "Follow up", action: .followUpSavedReply(.init(
@@ -183,39 +184,24 @@ enum AgentWorkspaceActivity {
         }
         let day = AgentWorkspaceButton(label: "One day", action: .perform(tool: "mac_calendar_list_upcoming", input: ["limit": .int(16)],
             title: "One day", textField: "day", isEffect: false), needsText: true)
-        var projection = list(title: "Calendar", result: result, key: "events", actions: [read("Create an event", tool: "app", input: ["find": .string("mac_calendar_create_event"), "args": .object([:])]),
+        return list(title: "Calendar", result: result, key: "events", actions: [read("Create an event", tool: "app", input: ["find": .string("mac_calendar_create_event"), "args": .object([:])]),
             read("Calendars", tool: "mac_calendar_calendars"), read("Check availability", tool: "app", input: ["find": .string("mac_calendar_free_busy"), "args": .object([:])]), day]) { row in
             let title = row["title"]?.nonblankString ?? "Calendar event"
             let rowID = row["id"]?.nonblankString
-            var actions: [AgentWorkspaceButton] = rowID.map { id in
-                var input: [String: JSONValue] = ["id": .string(id)]
-                if let start = row["startAt"] { input["expected_start"] = start }
-                return [read("Edit event", tool: "app", input: ["find": .string("mac_calendar_modify_event"), "args": .object(input)])]
-            } ?? []
-            if let id = rowID,
-                row["title"]?.nonblankString != nil,
-                let start = row["startAt"]?.nonblankString {
-                actions.append(read("Delete this event", tool: "app", input: ["find": .string("mac_calendar_delete_event"), "args": .object([
-                    "id": .string(id), "expected_title": .string(title), "expected_start": .string(start)])]))
-            }
+            let event: [String: JSONValue] = ["id": .object(row.filter { ([PIMEvent.identity] + PIMEvent.seen).contains($0.key) })]
+            let actions: [AgentWorkspaceButton] = rowID == nil ? [] : [
+                read("Edit event", tool: "app", input: ["find": .string("mac_calendar_modify_event"), "args": .object(event)]),
+                read("Delete this event", tool: "app", input: ["find": .string("mac_calendar_delete_event"), "args": .object(event)]),
+            ]
             var content = row
-            if row["status"] == .string("canceled") { content["summary"] = .string("Canceled") }
+            if row["event_status"] == .string("canceled") { content["summary"] = .string("Canceled") }
             return .init(title: title, content: .object(content), actions: actions)
         }
-        if projection.items.isEmpty, ["completed", "ok"].contains(result.objectValue?["status"]?.stringValue ?? ""), case .object(var content) = projection
-            .content {
-            let hours: Int64 = if case .int(let n)? = (result.objectValue ?? [:])["hoursAhead"] { n } else { 24 }
-            let span = (result.objectValue ?? [:])["day"]?.nonblankString
-                ?? "in the next \(hours)h"
-            content["message"] = .string("no events \(span) (calendar access ok)")
-            projection.content = .object(content)
-        }
-        return projection
     }
 
     private static func reminders(tool: String, input: [String: JSONValue], _ result: JSONValue) -> WorkspacePage {
         var source = (result.objectValue ?? [:])
-        if tool == "mac_reminders_read", let reminder = source["reminder"] { source["reminders"] = .array([reminder]) }
+        if tool == "mac_reminders_read", source["id"] != nil { source = ["status": source["status"] ?? .null, "reminders": .array([.object(source)])] }
         var buttons = [read("Create a reminder", tool: "app", input: ["find": .string("mac_reminders_create"), "args": .object([:])]),
             read("Find reminders", tool: "app", input: ["find": .string("mac_reminders_query"), "args": .object([:])]),
             read("Due today and overdue", tool: "mac_reminders_list_due_today", input: ["limit": .int(16)])]
@@ -228,8 +214,8 @@ enum AgentWorkspaceActivity {
             var row = row
             let title = row["title"]?.nonblankString ?? "Reminder"
             if tool != "mac_reminders_list_due_today" {
-                if let due = row["dueAt"]?.nonblankString,
-                    let date = ISO8601DateFormatter().date(from: due) {
+                if let due = row["due_at"]?.nonblankString,
+                    let date = NativeTimestampFormat.parsePlainISO8601(due) {
                     let today = Calendar.current.startOfDay(for: Date())
                     row["due_status"] = .string(date < today ? "overdue" : Calendar.current.isDateInToday(date) ? "due_today" : "future")
                 } else { row["due_status"] = .string("undated") }

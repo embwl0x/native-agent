@@ -30,7 +30,7 @@ extension AppQuietSettingsHost {
     func configureQuietTelegram(chats: [String], users: [String], mention: Bool, enabled: Bool) async throws {
         try await appModel.engine.telegram.configureTelegram(
             token: "", allowedChatIds: chats, allowedUserIds: users, requireMention: mention,
-            model: "", reasoningEffort: "", enabled: enabled)
+            enabled: enabled)
     }
     func refreshQuietTelegram() async { _ = await appModel.refreshTelegram() }
     func slackIsEnabled() async throws -> Bool {
@@ -63,7 +63,7 @@ extension AppQuietToolHost {
         return await appModel.engine.connectionsFence(verb, input: input, turn: turn)
     }
 
-    private func prepareConnections(verb: String, input: [String: JSONValue], turn: Turn) async throws -> (@MainActor () async -> JSONValue)? {
+    private func prepareConnections(verb: String, input: [String: JSONValue], turn: Turn) async throws -> (@MainActor () async throws -> JSONValue)? {
         func decided(_ tool: String) {
             BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: tool, sessionID: input["__session_id"]?.scalarText,
                                    dataRoot: appModel.engine.dataRoot)
@@ -74,8 +74,8 @@ extension AppQuietToolHost {
             let connector = try await namedSwitch(verb: verb, input: input).get()
             return { [self] in
                 guard connector.enabled != on else {
-                    return .object(["status": .string("ok"), "changed": .bool(false), "id": .string(connector.id),
-                                    "detail": .string("\(connector.name) is already \(on ? "on" : "off").")])
+                    return try ConnectorEntry(connector, enabled: on, changed: false,
+                                              detail: "\(connector.name) is already \(on ? "on" : "off").").answer(status: "ok")
                 }
                 switch await appModel.updateConnector(connector, enabled: on) {
                 case .verified:
@@ -84,9 +84,8 @@ extension AppQuietToolHost {
                                                sessionID: input["__session_id"]?.scalarText,
                                                dataRoot: appModel.engine.dataRoot)
                     }
-                    return .object(["status": .string("ok"), "changed": .bool(true), "id": .string(connector.id),
-                                    "detail": .string(on ? "\(connector.name) is on."
-                                        : "\(connector.name) is off. Below Full Mac, only the user can turn it back on.")])
+                    return try ConnectorEntry(connector, enabled: on, changed: true, detail: on ? "\(connector.name) is on."
+                        : "\(connector.name) is off. Below Full Mac, only the user can turn it back on.").answer(status: "ok")
                 case .failed(let detail):
                     let line = appModel.statusCause == nil ? detail : appModel.statusForAgent
                     return AppToolExecutor.failure("\(verb)_failed",
@@ -104,13 +103,13 @@ extension AppQuietToolHost {
                 }
                 _ = await appModel.refreshForSidebarItem(.connectors)
                 decided("connector.disconnect \(connector.id)")
-                return .object(["status": .string("ok"), "changed": .bool(true), "id": .string(connector.id),
-                                "detail": .string("\(connector.name) is disconnected and off. Signing back in is the owner's.")])
+                return try ConnectorEntry(connector, enabled: false, changed: true,
+                                          detail: "\(connector.name) is disconnected and off. Signing back in is the owner's.").answer(status: "ok")
             }
         case "pairing_remove":
             let (store, phone) = try await namedPhone(input).get()
             return {
-                guard await store.setStatus(.removed, id: phone.id) else {
+                guard await self.appModel.engine.removePhone(id: phone.id) else {
                     return AppToolExecutor.failure(
                         "pairing_remove_failed",
                         (store.message ?? "The removal did not save.") + " The phone is as it was.",
@@ -118,8 +117,8 @@ extension AppQuietToolHost {
                     )
                 }
                 decided("pairing.remove \(phone.id)")
-                return .object(["status": .string("ok"), "changed": .bool(true), "id": .string(phone.id),
-                                "detail": .string("Removed the phone: it no longer decides approvals. Only the user can pair it again.")])
+                return try PhoneEntry(id: phone.id, changed: true,
+                                      detail: "Removed the phone: it no longer decides approvals. Only the user can pair it again.").answer(status: "ok")
             }
         default: return nil
         }
@@ -151,8 +150,11 @@ extension AppQuietToolHost {
         guard let store = appModel.engine.sync.owner?.pairedPhones else {
             return .failure(QuietArgumentRefusal(AppToolExecutor.failure("pairing_unavailable", "Pairing is unavailable, so nothing was removed.")))
         }
-        await store.reload()
-        let phones = store.phones.filter { $0.status != .removed }
+        guard let kept = await store.checkedPhones() else {
+            return .failure(QuietArgumentRefusal(AppToolExecutor.failure("pairing_unavailable",
+                (store.message ?? "The paired phones could not be read.") + " Nothing was removed.")))
+        }
+        let phones = kept.filter { $0.status != .removed }
         let wanted = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard let phone = phones.first(where: { $0.id == wanted }) else {
             return .failure(QuietArgumentRefusal(AppToolExecutor.failure("unknown_phone",
@@ -162,20 +164,21 @@ extension AppQuietToolHost {
         return .success((store, phone))
     }
 
-    func connections(verb: String, input: [String: JSONValue], turn: Turn) async -> JSONValue {
+    func connections(verb: String, input: [String: JSONValue], turn: Turn) async throws -> JSONValue {
         func text(_ key: String) -> String {
             JSONValue.trimmedScalarTextOrEmpty(input[key])
         }
-        func outcome(_ result: AppMutationResult) -> JSONValue {
-            .object(["status": .string(result.succeeded ? "ok" : "failed"), "detail": .string(result.agentMessage)])
+        func outcome(_ result: AppMutationResult) throws -> JSONValue {
+            try HostWords(result.agentMessage).answer(status: result.succeeded ? "ok" : "failed")
         }
         func decided(_ tool: String) {
             BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: tool, sessionID: input["__session_id"]?.scalarText,
                                    dataRoot: appModel.engine.dataRoot)
         }
-        do {
-            if let effect = try await prepareConnections(verb: verb, input: input, turn: turn) { return await effect() }
-        } catch { return NativeAgentEngine.prepareRefusal(error, verb: verb) }
+        let effect: (@MainActor () async throws -> JSONValue)?
+        do { effect = try await prepareConnections(verb: verb, input: input, turn: turn) }
+        catch { return NativeAgentEngine.prepareRefusal(error, verb: verb) }
+        if let effect { return try await effect() }
         switch verb {
         case "telegram_disconnect":
             let result = await appModel.clearTelegramToken()
@@ -186,7 +189,7 @@ extension AppQuietToolHost {
                 }
             }
             if result.succeeded { decided("telegram.disconnect") }
-            return outcome(result)
+            return try outcome(result)
         case "telegram_repair":
             do {
                 return try await TelegramUpdateInbox.repair(dataRoot: appModel.engine.dataRoot, inbox: text("inbox"))
@@ -194,13 +197,12 @@ extension AppQuietToolHost {
                 return ChatToolOutcome.failure(error: error, tool: "app")
             }
         case "telegram_test":
-            return outcome(await appModel.testTelegram())
+            return try outcome(await appModel.testTelegram())
         case "telegram_clear_logs":
             await appModel.clearTelegramLogs()
             switch appModel.telegramClearLogsOutcome {
             case .completed(let receipt)?:
-                return .object(["status": .string("ok"), "detail": .string(appModel.statusForAgent),
-                                "removed_rows": .int(Int64(receipt.removedRowCount))])
+                return try HostRemoval(appModel.statusForAgent, removedRows: receipt.removedRowCount).answer(status: "ok")
             case .failed(let detail)?:
                 let line = appModel.statusCause == nil ? detail : appModel.statusForAgent
                 return AppToolExecutor.failure(

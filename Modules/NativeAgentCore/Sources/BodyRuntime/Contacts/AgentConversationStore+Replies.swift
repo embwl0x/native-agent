@@ -5,9 +5,7 @@ import PersistenceCore
 import MacNerves
 import MindCore
 import SenseCore
-import os
-import CryptoKit
-// Blueprint: | `AgentConversationStore+Replies.swift` | Locked replies, ordered pickup, inline delivery and exact acceptance receipts for changed or owed sends |
+// Blueprint: | `AgentConversationStore+Replies.swift` | Locked replies, ordered pickup, inline delivery and exact acceptance receipts for changed sends |
 
 extension AgentConversationStore {
     private static let pendingReplyWrites = WorkDrain()
@@ -26,14 +24,12 @@ extension AgentConversationStore {
     func noteReplies(was before: AgentConversationRecord, now row: AgentConversationRecord, wake: Bool = true,
                      from: String, steeredBy: [String] = [], answer: (id: String, text: String, respondent: String?)? = nil,
                      attribution: MessageAttribution? = nil, retained: String? = nil) {
-        guard row.agent.hasPrefix("peer:") else { return }
-        let receipt: [String: JSONValue] = if case .object(let fields)? = row.receipt { fields } else { [:] }
+        guard row.agent.hasPrefix("peer:"), row.exchanges != before.exchanges else { return }
+        let receipt = row.sendEvidence
         guard receipt["retention_error"] == nil else { return }
-        let earlier = Dictionary((before.exchanges ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
+        let earlier = Set((before.exchanges ?? []).lazy.filter { $0.replied && $0.settledAt != nil }.map(\.id))
         for exchange in row.exchanges ?? [] {
-            guard let reply = exchange.reply, let at = exchange.settledAt,
-                  earlier[exchange.id].map({ $0.reply == nil || $0.settledAt == nil }) ?? true,
+            guard let reply = exchange.reply, let at = exchange.settledAt, !earlier.contains(exchange.id),
                   exchange.id != row.operationID || (row.deliveryState != "delivering" && row.deliveryRunID == nil) else { continue }
             if exchange.id != retained, exchange.id != row.operationID || receipt["reply_location"] == nil {
                 let original = exchange.id == row.operationID ? AgentConversationExchange.answer(receipt) : (text: nil, truncated: false)
@@ -47,8 +43,9 @@ extension AgentConversationStore {
                     let evidence = (exact ? attribution : nil) ?? .reply(from: exact ? answer?.respondent : respondent,
                         through: owner, conversationID: exchange.protocolConversationID ?? row.conversationID,
                         to: replyID, identity: try? AgentContactIdentity(dataRoot: root))
-                    let entry = ContactThread.Entry.reply(owner: owner, conversation: row.conversationID, name: row.name,
-                        text: source.0, replyID: replyID, at: at, from: from, steeredBy: steeredBy, attribution: evidence)
+                    let frame = AgentContacts.savedReply(owner: owner, name: row.name, text: source.0)
+                    let entry = ContactThread.Entry.reply(owner: owner, conversation: row.conversationID, frame: frame,
+                        replyID: replyID, at: at, from: from, steeredBy: steeredBy, attribution: evidence)
                     Self.retainReplyWrite { await ContactThread.write(entry, dataRoot: root) }
                 }
             }
@@ -56,7 +53,7 @@ extension AgentConversationStore {
             guard wake, exchange.byPerson != true, !current || row.personInitiated != true,
                   !current || row.shownInline != row.operationID + ":" + row.phase,
                   !(current && AgentConversationRunning.shared.watched(row.id)) else { continue }
-            Self.returnNews(row, scope: Self.askedIn(exchange.id, row: row, dataRoot: root), once: "reply:" + exchange.id,
+            Self.returnNews(row, scope: Self.askedIn(exchange.id, row: row, dataRoot: root), once: "reply:" + exchange.id, answering: exchange.id,
                 words: row.name + " replied in \"" + String(row.label.prefix(60)) + "\"", dataRoot: root)
         }
     }
@@ -78,39 +75,35 @@ extension AgentConversationStore {
     }
 
     @discardableResult
-    package static func returnNews(_ row: AgentConversationRecord, scope: String, once: String, words: String,
+    package static func returnNews(_ row: AgentConversationRecord, scope: String, once: String, answering send: String, words: String,
                                    dataRoot: URL, deliveryReceipt: Bool = false) -> Task<Void, Never> {
-        let happening = returnHappening(row, scope: scope, once: once, words: words)
+        let happening = returnHappening(row, scope: scope, once: once, answering: send, words: words)
         return retainReplyWrite { _ = await ContactReturns.shared.post(happening, dataRoot: dataRoot, deliveryReceipt: deliveryReceipt) }
     }
 
-    private static func returnHappening(_ row: AgentConversationRecord, scope: String, once: String, words: String) -> Happening {
+    private static func returnHappening(_ row: AgentConversationRecord, scope: String, once: String, answering send: String, words: String) -> Happening {
         let door = row.agent.hasPrefix("peer:") ? "contact:" + String(row.agent.dropFirst(5)) : row.agent
-        return Happening(.returned, subject: "conversation:" + row.id, door: door, words: words, once: once, route: scope)
+        var news = Happening(.returned, subject: "conversation:" + row.id, door: door, words: words, once: once, route: scope, cause: send)
+        news.ownWork = row.exchanges?.last { $0.id == send }?.ownWork
+        return news
     }
 
-    static func noteHeldDeliveries(_ rows: [AgentConversationRecord], sends: Set<String>?, dataRoot: URL) async {
-        guard sends?.isEmpty != true else { return }
+    static func noteHeldDeliveries(_ rows: [AgentConversationRecord], sends: Set<String>?, in store: ExperienceStore, dataRoot: URL) async throws -> Bool {
+        guard sends?.isEmpty != true else { return true }
+        let told = try await store.recorded(rows.flatMap { row in (row.settledObligations ?? [:]).keys.filter { sends?.contains($0) != false }.map { Happening.id(once: deliveredOnce + $0) } })
+        var published = true
         for row in rows where row.agent.hasPrefix("peer:") {
             let accepted = row.heldAcceptance
-            for (send, obligations) in row.settledObligations ?? [:] where sends?.contains(send) != false && obligations["accept"] == accepted {
-                let once = deliveredOnce + send
-                let news = returnHappening(row, scope: askedIn(send, row: row, dataRoot: dataRoot), once: once,
+            for (send, obligations) in row.settledObligations ?? [:] where sends?.contains(send) != false && obligations["accept"] == accepted
+                && !told.contains(Happening.id(once: deliveredOnce + send)) {
+                let exchange = row.exchanges?.last { $0.id == send }
+                guard (exchange?.byPerson ?? HeldSends(dataRoot: dataRoot).read(send).sent?.byPerson) != true else { continue }
+                let news = returnHappening(row, scope: askedIn(send, row: row, dataRoot: dataRoot), once: deliveredOnce + send, answering: send,
                     words: row.name + " has your note")
-                do {
-                    if try await ContactReturns.shared.confirm(news, dataRoot: dataRoot, deliveryReceipt: true) { continue }
-                    let messages = try ContactThread.lines(dataRoot: dataRoot, owner: String(row.agent.dropFirst(5)))
-                        .filter { $0.sendID == send && $0.mine }
-                    guard messages.count == 1, let message = messages.first else {
-                        throw Failure(message: "Delivered message \(send) has no unique canonical send row; restore its contact transcript.")
-                    }
-                    guard !message.byPerson else { continue }
-                    await retainReplyWrite { _ = await ContactReturns.shared.post(news, dataRoot: dataRoot, deliveryReceipt: true) }.value
-                } catch {
-                    await ContactReturns.oweDelivery(news, dataRoot: dataRoot, error: error)
-                }
+                if await !ContactReturns.shared.post(news, dataRoot: dataRoot, deliveryReceipt: true) { published = false }
             }
         }
+        return published
     }
 
     package func offerReplyToInlineWait(_ row: AgentConversationRecord, receipt: JSONValue) throws -> Bool {
@@ -125,7 +118,7 @@ extension AgentConversationStore {
             guard rows[i].phase != "waiting" else { return false }
             rows[i].automaticRead = false; rows[i].nextReadAt = nil; rows[i].deliveryState = nil
             rows[i].updatedAt = Date()
-            try Self.absorbExchange(into: &rows[i], file: fileURL)
+            Self.absorbExchange(into: &rows[i])
             try save(rows, committed: committed)
             noteReplies(was: before, now: rows[i], wake: false, from: rows[i].agent)
             return true
@@ -135,7 +128,7 @@ extension AgentConversationStore {
     public func offerBridgeReplyToInlineWait(agent: String, messageID: String, answerID: String, text: String,
                                              from: String, steeredBy: [String], attribution: MessageAttribution? = nil) throws -> Bool {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        let identity = try AgentContactIdentity(dataRoot: fileURL.deletingLastPathComponent().deletingLastPathComponent())
+        let identity = try AgentContactIdentity(dataRoot: root)
         return try locked { rows, committed in
             let matches = rows.indices.filter {
                 identity.canonical(rows[$0].agent) == identity.canonical(agent) && rows[$0].readInput?["message_id"] == .string(messageID)
@@ -149,7 +142,7 @@ extension AgentConversationStore {
             }
             guard AgentConversationRunning.shared.watched(before.id),
                   before.phase == "waiting" else { return false }
-            try answer(&rows[index], id: answerID, text: text, from: from, steeredBy: steeredBy)
+            answer(&rows[index], id: answerID, text: text, from: from, steeredBy: steeredBy)
             rows[index].shownInline = before.operationID + ":ready"
             rows[index].deliveryState = nil
             try save(rows, committed: committed)
@@ -177,31 +170,33 @@ extension AgentConversationStore {
         try Self.validateHeldText(text)
         try locked { rows, committed in
             let agent = "peer:" + peer.id
-            let existing = rows.filter { (($0.exchanges ?? []) + ($0.releasing ?? [])).contains { $0.id == sendID } }
+            let existing = rows.filter { $0.exchanges?.contains { $0.id == sendID } == true }
             if !existing.isEmpty {
                 guard existing.count == 1, existing[0].agent == agent else {
                     throw Failure(message: "The held answer's exchange identity is ambiguous; repair its saved record.")
                 }
                 return
             }
-            let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
             let messages = try ContactThread.lines(dataRoot: root, owner: peer.id).filter { $0.sendID == sendID && $0.mine }
             guard messages.count == 1, let message = messages.first, try Self.heldText(message) == text else {
                 throw Failure(message: "The held answer has no unique matching contact send row; repair its transcript.")
             }
             if message.sendState != nil { return }
+            guard let at = message.date else {
+                throw Failure(message: "The held answer's contact send row has no readable time; repair its transcript.")
+            }
             let conversation = Self.heldThread(session: session, peerID: peer.id)
-            guard rows.count < 512 else { throw Failure(message: "The saved conversation limit has been reached; the answer stays saved.") }
             var row = AgentConversationRecord(id: sendID, scopeSessionID: session, agent: agent, name: peer.name,
                 label: Self.heldName(conversation, agent: agent, contact: peer.name, in: rows), conversationID: conversation, phase: "ready",
-                operationID: sendID, updatedAt: message.at,
-                sourceSurface: "agent-bridge", operationStartedAt: message.at, expectsReply: false)
+                operationID: sendID, updatedAt: at,
+                sourceSurface: "agent-bridge", operationStartedAt: at, expectsReply: false)
+            row.takenName = Self.takenName(conversation, agent: agent, in: rows) == nil ? nil : true
             let life = try DataRootLife.current(in: root)
-            var exchange = AgentConversationExchange.started(operationID: sendID, at: message.at, message: text)
+            var exchange = AgentConversationExchange.started(operationID: sendID, at: at, message: text)
             exchange.scopeSessionID = session
             exchange.lifeID = life
             exchange.phase = "ready"; exchange.status = "held"; exchange.expectsReply = false
-            row.exchanges = try AgentConversationExchange.bounded([exchange], file: fileURL)
+            row.exchanges = [exchange]
             row.updatedAt = Date()
             row.lifeID = life
             row.peerRouteFingerprint = Self.routeFingerprint(peer)
@@ -212,12 +207,14 @@ extension AgentConversationStore {
         }
     }
 
+    package static let heldTextLimit = 8 * 1024
+
     package static func validateHeldText(_ text: String) throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw Failure(message: "The answer has no words or files to hold; nothing was held.")
         }
-        guard text.utf8.count <= AgentConversationExchange.textLimit else {
-            throw Failure(message: "Nothing was held: a contact's held message keeps at most \(AgentConversationExchange.textLimit / 1024) KiB. "
+        guard text.utf8.count <= heldTextLimit else {
+            throw Failure(message: "Nothing was held: a contact's held message keeps at most \(heldTextLimit / 1024) KiB. "
                 + "The answer was not truncated.")
         }
     }
@@ -269,6 +266,8 @@ extension AgentConversationStore {
             for i in rows.indices {
                 for j in rows[i].exchanges?.indices ?? 0..<0 where rows[i].exchanges?[j].id == send && rows[i].exchanges?[j].status == "held" {
                     rows[i].exchanges?[j].status = "cancelled"
+                    rows[i].exchanges?[j].left = false
+                    rows[i].exchanges?[j].why = "The held message was withdrawn before its contact took it."
                     if rows[i].operationID == send, case .object(var receipt)? = rows[i].receipt {
                         receipt["status"] = .string("cancelled"); receipt["sent"] = .bool(false); receipt["terminal"] = .bool(true)
                         receipt["detail"] = .string("The held message was withdrawn before its contact took it. Nothing was sent.")
@@ -317,14 +316,6 @@ extension AgentConversationStore {
             func waiting(_ exchange: AgentConversationExchange) -> Bool { exchange.status == "held" }
             let held = rows.filter { $0.agent == agent && ($0.exchanges ?? []).contains(where: waiting) }
             guard !held.isEmpty else { return ([], 0) }
-            let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
-            func owe(_ row: AgentConversationRecord, _ exchange: AgentConversationExchange, _ error: Error) {
-                RepairOwed.owe(root, id: exchange.id, kind: .message,
-                    evidence: [.init(source: "agents/conversations", id: row.id)],
-                    operation: "agent.held.drain:" + exchange.id, owner: fileURL.path,
-                    words: "Held message \(exchange.id) remains undelivered: " + error.localizedDescription,
-                    lever: "Repair this send's named payload, caller evidence or response capacity; do not resend it.")
-            }
             let writing = Set(rows.filter { row in
                 row.agent == agent && row.exchanges?.contains(where: { $0.status == "delivering" }) == true
             }.map { $0.conversationID ?? "" })
@@ -339,12 +330,13 @@ extension AgentConversationStore {
                     reached[key] = found
                     return found
                 } catch {
-                    for exchange in row.exchanges ?? [] where waiting(exchange) && self.held.read(exchange.id).owed { owe(row, exchange, error) }
+                    nativeLog("Held messages in %@ wait: %@", row.id, error.localizedDescription)
                     return false
                 }
             }
             guard !pending.isEmpty else { return ([], 0) }
-            let lines = try ContactThread.lines(dataRoot: root, owner: String(agent.dropFirst(5)))
+            let sends = Set(pending.flatMap { row in (row.exchanges ?? []).filter(waiting).map(\.id) })
+            let lines = try ContactThread.lines(dataRoot: root, owner: String(agent.dropFirst(5)), reaching: sends)
             var remaining = 0
             let all = pending.flatMap { row in
                 (row.exchanges ?? []).compactMap { exchange -> Held? in
@@ -352,23 +344,9 @@ extension AgentConversationStore {
                     let record = self.held.read(exchange.id)
                     guard record.owed else { return nil }
                     remaining += 1
-                    do {
-                        let expects = exchange.expectsReply ?? (row.operationID == exchange.id ? row.expectsReply : nil)
-                        if let damage = record.unreadable, !record.missing || expects == true {
-                            throw Failure(message: "Held message \(exchange.id) needs repair: " + damage)
-                        }
-                        if let sent = record.sent, sent.contact != agent || sent.row != row.id {
-                            throw Failure(message: "The answer record for \(exchange.id) belongs to a different contact or conversation.")
-                        }
-                        let messages = lines.filter { $0.sendID == exchange.id && $0.mine }
-                        guard messages.count == 1, let message = messages.first else {
-                            throw Failure(message: "Held message \(exchange.id) has no unique canonical payload; repair its contact transcript.")
-                        }
-                        let replyTo = expects != false && record.sent != nil ? exchange.id : nil
-                        return Held(row: row.id, exchange: exchange.id, at: exchange.sentAt,
-                            text: try Self.heldText(message), conversation: row.conversationID, name: row.label, replyTo: replyTo)
-                    } catch {
-                        owe(row, exchange, error)
+                    do { return try Self.heldItem(exchange, in: row, record: record, lines: lines) }
+                    catch {
+                        nativeLog("Held message %@ waits: %@", exchange.id, error.localizedDescription)
                         return nil
                     }
                 }
@@ -376,10 +354,7 @@ extension AgentConversationStore {
             var taken: [Held] = []
             for item in all {
                 guard fits([item]) else {
-                    if let row = pending.first(where: { $0.id == item.row }),
-                       let exchange = row.exchanges?.first(where: { $0.id == item.exchange }) {
-                        owe(row, exchange, Failure(message: "The full message exceeds this host's response capacity."))
-                    }
+                    nativeLog("Held message %@ waits: it is larger than one response to this host.", item.exchange)
                     continue
                 }
                 guard fits(taken + [item]) else { break }
@@ -392,12 +367,24 @@ extension AgentConversationStore {
                 receipt?["status"] = .string("delivering")
             }
             try save(rows, committed: loadCommitted())
-            for item in taken {
-                RepairOwed.settle(root, operation: "agent.held.drain:" + item.exchange,
-                    evidence: .init(source: "agents/conversations", id: item.row))
-            }
             return (taken, remaining - taken.count)
         }
+    }
+
+    static func heldItem(_ exchange: AgentConversationExchange, in row: AgentConversationRecord, record: HeldSend,
+                         lines: [ContactThread.Line]) throws -> Held {
+        let expects = exchange.expectsReply ?? (row.operationID == exchange.id ? row.expectsReply : nil)
+        if let damage = record.unreadable, !record.missing {
+            throw Failure(message: "Held message \(exchange.id) needs repair: " + damage)
+        }
+        if let sent = record.sent, sent.contact != row.agent || sent.row != row.id {
+            throw Failure(message: "The answer record for \(exchange.id) belongs to a different contact or conversation.")
+        }
+        guard let message = lines.last(where: { $0.sendID == exchange.id && $0.mine }) else {
+            throw Failure(message: "Held message \(exchange.id) is not in its contact's saved conversation.")
+        }
+        return Held(row: row.id, exchange: exchange.id, at: exchange.sentAt, text: try heldText(message), conversation: row.conversationID,
+                    name: row.label, replyTo: expects != false && record.sent != nil ? exchange.id : nil)
     }
 
     public struct HeldDrain: Sendable {
@@ -411,16 +398,12 @@ extension AgentConversationStore {
         let held = try takeHeld(agent: "peer:" + peer, caller: conversation, fits: fits)
         guard !held.taken.isEmpty else { return HeldDrain(taken: [], remaining: held.remaining, settle: { _ in }) }
         let taken = held.taken
-        let dataRoot = fileURL.deletingLastPathComponent().deletingLastPathComponent()
-        let file = fileURL
+        let dataRoot = root
         let settle: @Sendable (Bool) -> Void = { written in
             do { try AgentConversationStore(dataRoot: dataRoot).settleHeld(taken, written: written, to: name, via: door) }
             catch {
-                let words = "Held message settlement failed: " + error.localizedDescription
-                    + "; response written: \(written); exchanges: " + taken.map(\.exchange).joined(separator: ", ")
-                RepairOwed.owe(dataRoot, id: UUID().uuidString.lowercased(), kind: .message, operation: "agent.held.settle:" + peer, owner: file.path,
-                    words: words, lever: "Repair the saved delivery transition against its original response outcome before any resend.",
-                    nextCall: ToolFailureError.call("app", ["action": .string("agent.read"), "args": .object(["agent": .string("peer:" + peer)])]))
+                nativeLog("Held messages %@ stay in delivery, written: %@: %@", taken.map(\.exchange).joined(separator: ", "),
+                    String(written), error.localizedDescription)
             }
         }
         return HeldDrain(taken: taken, remaining: held.remaining, settle: settle)
@@ -447,9 +430,14 @@ extension AgentConversationStore {
             if written {
                 for item in taken {
                     guard let i = rows.firstIndex(where: { $0.id == item.row }),
-                          let exchange = ((rows[i].exchanges ?? []) + (rows[i].releasing ?? [])).first(where: { $0.id == item.exchange }),
-                          exchange.status == "delivered" || exchange.reply != nil else { continue }
+                          let exchange = rows[i].exchanges?.first(where: { $0.id == item.exchange }),
+                          exchange.status == "delivered" || exchange.replied else { continue }
                     let accepted = rows[i].heldAcceptance
+                    if rows[i].heldDeliveredAt?[item.exchange] == nil {
+                        rows[i].heldDeliveredAt = rows[i].heldDeliveredAt ?? [:]
+                        rows[i].heldDeliveredAt?[item.exchange] = exchange.deliveredAt ?? now
+                        changed = true
+                    }
                     if rows[i].settledObligations?[item.exchange]?["accept"] == accepted { continue }
                     rows[i].settledObligations = rows[i].settledObligations ?? [:]
                     rows[i].settledObligations?[item.exchange, default: [:]]["accept"] = accepted
@@ -484,16 +472,19 @@ extension AgentConversationStore {
 
     @discardableResult public func settleReply(agent: String, messageID: String, answerID: String, text: String,
                                                landedIn: String? = nil, from: String, steeredBy: [String], attribution: MessageAttribution? = nil) throws -> Bool {
-        let identity = try AgentContactIdentity(dataRoot: fileURL.deletingLastPathComponent().deletingLastPathComponent())
+        let identity = try AgentContactIdentity(dataRoot: root)
         return try locked { rows, committed in
             guard !messageID.isEmpty, let index = rows.firstIndex(where: {
                 identity.canonical($0.agent) == identity.canonical(agent) && $0.phase == "waiting" && $0.readInput?["message_id"] == .string(messageID)
             }) else { return false }
             let before = rows[index]
-            try answer(&rows[index], id: answerID, text: text, from: from, steeredBy: steeredBy)
+            answer(&rows[index], id: answerID, text: text, from: from, steeredBy: steeredBy)
+            let landed = landedIn.map { session in
+                identity.owners(String(rows[index].agent.dropFirst(5))).contains { session.hasPrefix(ContactThread.prefix(owner: $0)) }
+            } ?? false
+            if landed, let j = rows[index].exchanges?.firstIndex(where: { $0.id == rows[index].operationID }) { rows[index].exchanges?[j].words = .look }
             try save(rows, committed: committed)
-            let reader = identity.owners(String(rows[index].agent.dropFirst(5))).map { ContactThread.prefix(owner: $0) }
-            if !(landedIn.map { session in reader.contains { session.hasPrefix($0) } } ?? false) {
+            if !landed {
                 noteReplies(was: before, now: rows[index], wake: false, from: from, steeredBy: steeredBy,
                             answer: (rows[index].operationID, text, from), attribution: attribution)
             }
@@ -501,36 +492,18 @@ extension AgentConversationStore {
         }
     }
 
-    func answer(_ row: inout AgentConversationRecord, id: String, text: String, from: String, steeredBy: [String]) throws {
+    func answer(_ row: inout AgentConversationRecord, id: String, text: String, from: String, steeredBy: [String]) {
         var receipt: [String: JSONValue] = if case .object(let fields)? = row.receipt { fields } else { [:] }
         receipt["reply"] = .string(text)
         receipt["reply_evidence_id"] = .string(id)
         receipt["status"] = .string("answered")
         receipt["reply_from"] = .string(from)
         receipt["reply_steered_by"] = .array(steeredBy.map(JSONValue.string))
-        row.receipt = Self.cacheReceipt(.object(receipt))
+        row.receipt = .object(receipt)
         row.phase = "ready"
         row.automaticRead = false; row.nextReadAt = nil
         row.updatedAt = Date()
-        try Self.absorbExchange(into: &row, file: fileURL)
-    }
-
-    @discardableResult public func noteDelegationEvent(agent: String, messageIDs: [String],
-                                                     notice: (AgentConversationRecord) -> AgentConversationNotice?) throws -> Int {
-        try locked { rows, _ in
-            var changed = 0
-            for index in rows.indices {
-                let row = rows[index]
-                guard row.agent == agent, case .string(let messageID)? = row.readInput?["message_id"],
-                      messageIDs.contains(messageID) else { continue }
-                let next = ["waiting", "attention", "ready"].contains(row.phase) && row.personInitiated != true ? notice(row) : nil
-                guard row.notice != next, next == nil || row.notice?.event != next?.event else { continue }
-                rows[index].notice = next
-                changed += 1
-            }
-            if changed > 0 { try save(rows, committed: loadCommitted()) }
-            return changed
-        }
+        Self.absorbExchange(into: &row)
     }
 
     package func retainReply(_ receipt: JSONValue, for row: AgentConversationRecord,
@@ -542,25 +515,16 @@ extension AgentConversationStore {
         var outcome = row
         AgentConversationSession.absorb(receipt, into: &outcome)
         guard outcome.phase != "waiting", outcome.phase != "sending" else { return receipt }
-        let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
         let owner = String(row.agent.dropFirst(5)), id = exchange ?? row.operationID
         let identity = try AgentContactIdentity(dataRoot: root)
+        let frame = AgentContacts.savedReply(owner: owner, name: row.name, text: text)
         func savedReply() throws -> ContactThread.Line? {
             try ContactThread.mergedLines(dataRoot: root, owner: owner, identity: identity)
-                .last(where: { $0.answers == id && ContactThread.bridgedText($0.text) == ContactThread.bridgedText(text) })
+                .last(where: { $0.answers == id && !$0.mine && $0.speech == frame.body })
         }
         var line = try savedReply()
         if line == nil {
-            let from: String = if case .string(let source)? = fields["reply_from"] { source } else { row.agent }
-            let steering: [String] = if case .array(let values)? = fields["reply_steered_by"] {
-                values.compactMap { if case .string(let peer) = $0 { peer } else { nil } }
-            } else { [] }
-            let replyID = "agent-conversation:" + id
-            let attribution = MessageAttribution.reply(from: fields["reply_from"]?.stringValue, through: owner,
-                conversationID: row.exchanges?.last { $0.id == id }?.protocolConversationID ?? outcome.conversationID,
-                to: replyID, identity: identity)
-            let entry = ContactThread.Entry.reply(owner: owner, conversation: row.conversationID, name: row.name, text: text,
-                replyID: replyID, at: Date(), from: from, steeredBy: steering, attribution: attribution)
+            let entry = Self.reply(frame, to: id, in: row, receipt: fields, conversation: outcome.conversationID, at: Date(), identity: identity)
             try await Task.detached { try await ContactThread.attempt(entry, dataRoot: root) }.value
             line = try savedReply()
         }
@@ -569,56 +533,14 @@ extension AgentConversationStore {
         }
         fields["reply_location"] = .object(["tool": .string("app"), "input": .object([
             "action": .string("agent.read"), "args": .object(["agent": .string(row.agent),
-                "conversation": .string(row.id), "history_exchange": .string(line.id)])])])
+                "conversation": .string(row.id), "cursor": .string(line.id), "limit": .int(1)])])])
         return .object(fields)
     }
 
-    public static func cacheReceipt(_ value: JSONValue) -> JSONValue {
-        if let data = try? JSONEncoder().encode(value), data.count <= 96 * 1024 { return value }
-        guard case .object(let root) = value else { return value }
-        func excerpt(_ fields: [String: JSONValue], textLimit: Int, remaining: inout Int) -> [String: JSONValue] {
-            var result: [String: JSONValue] = ["receipt_truncated": .bool(true)]
-            for key in ["status", "run_status", "state", "conversation_id", "conversationId", "thread_id", "task_id",
-                        "message_id", "messageId", "matched_message_id", "entry_id", "completed", "terminal", "sent",
-                        "accepted", "read", "needs_input", "needs_authentication", "reply_state", "reason", "error",
-                        "execution_error", "detail", "untrusted_remote_data", "background_send", "delivery", "reply_observation",
-                        "reply_from", "reply_evidence_id", "replied_at", "ended_at", "approvalId", "filePath", "effects", "agent", "transport", "retention_error"] {
-                guard var field = fields[key] else { continue }
-                if ["detail", "error", "execution_error", "retention_error"].contains(key), case .string(let text) = field {
-                    field = .string(AgentConversationExchange.clipped(text, limit: min(2048, textLimit)).text)
-                }
-                if let bytes = try? JSONEncoder().encode(field), bytes.count <= remaining {
-                    result[key] = field; remaining -= bytes.count
-                } else {
-                    var omitted: [JSONValue] = if case .array(let values)? = result["omitted_fields"] { values } else { [] }
-                    omitted.append(.string(key)); result["omitted_fields"] = .array(omitted)
-                }
-            }
-            for key in ["reply_location", "read_with", "reply_steered_by", "recipient_evidence"] {
-                if let locator = fields[key], let bytes = try? JSONEncoder().encode(locator), bytes.count <= 8192 { result[key] = locator }
-            }
-            let answer = AgentConversationExchange.answer(fields)
-            if let text = answer.text {
-                let clipped = AgentConversationExchange.clipped(text, limit: textLimit)
-                result["reply"] = .string(clipped.text)
-                result["reply_truncated"] = .bool(clipped.truncated || answer.truncated)
-            }
-            return result
-        }
-        var limit = AgentConversationExchange.textLimit
-        while true {
-            var remaining = 40 * 1024
-            let result = excerpt(root, textLimit: limit, remaining: &remaining)
-            let receipt = JSONValue.object(result)
-            if limit == 0 || ((try? JSONEncoder().encode(receipt).count) ?? 0) <= 96 * 1024 { return receipt }
-            limit /= 2
-        }
-    }
-
-    static func absorbExchange(into row: inout AgentConversationRecord, file: URL) throws {
-        guard row.phase != "sending", var history = row.exchanges,
-              let index = history.firstIndex(where: { $0.id == row.operationID }) else { return }
-        history[index].absorb(row)
-        row.exchanges = try AgentConversationExchange.bounded(history, file: file)
+    static func absorbExchange(into row: inout AgentConversationRecord) {
+        guard row.phase != "sending", let index = row.exchanges?.firstIndex(where: { $0.id == row.operationID }) else { return }
+        var exchange = row.exchanges![index]
+        exchange.absorb(row)
+        row.exchanges![index] = exchange
     }
 }

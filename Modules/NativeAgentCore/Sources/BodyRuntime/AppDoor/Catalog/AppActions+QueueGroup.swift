@@ -12,98 +12,88 @@ import MindCore
 extension AppActions {
     static func queueGroup() throws -> [AppAction] {
         try [
-        AppAction("undo", "desk", "Undo this conversation's last layout, recipe or setting change",
+        AppAction("undo", "desk", "Undo by receipt, or the last change here", [.optional("receipt")], answers: ReceiptAnswer.self,
                   tool: "undo", versionExempt: true),
         AppAction("queue.add", "desk", """
-            Put a step on my own list for later (an intention, reminder, check-in or habit of mine, not the user's Reminders app): it comes \
-            back at its moment, in your own words. This is how I wait for something to happen: a time, a rhythm, the user coming or \
-            going, a message arriving, a file or folder changing, news
-            """, ToolSignature.doorArgs(queueAddSchema.parametersJSON).map { ["until?", "action?"].contains($0) ? $0 + ":any" : $0 }.map(DoorActionArguments.Field.init(admitted:)),
-                 warn: "when is own_turn (my free time, the default), next_turn, when_user_messages with an optional door (\(MyQueue.Door.listed)), "
-                      + """
-                          when_user_here, when_user_away, on_news <words>, on <signal> (e.g. \"on file.changed:~/Downloads\", \"on message.arrived:telegram\"; \
-                          use rhythms for schedule:),\u{20}
-                          """
-                      + """
-                          after_card <card id>, at <ISO time>, a local date/time with optional weekday (Sun Nov 1 at 06:00), \"in 20 minutes\" or \
-                          {seconds:120}, or a rhythm that brings it back each time:\u{20}
-                          """
-                      + "\"every 0 9,16 * * *\" (cron, Mac clock), \"every 2 hours\", or a schedule object {type: daily|weekly|cron|…}. "
-                      + """
-                          until takes a moment as when does: at <ISO time>, in N minutes|hours|days, {at:\"<ISO time>\"} or {seconds:N} (it ends itself \
-                          then); also words you check when it comes up, or standing (a rhythm's default).\u{20}
-                          """
-                      + """
-                          On a user-requested watch, report:"quiet" keeps routine results on the Desk for your own judgment. Omit it for a promised reply. \
-                          say is fixed words said to the user as they are at its moment, and the step still comes back to me. \
-                          action:{action:\"authored.<id>\",args:{…}} binds a habit: it runs through the app \
-                          door at its moment, waking you only for needs_me or an unfinished/refused run. An action id string also works. With say, the habit \
-                          runs first. A read as action (action:{action:\"agent.read\",args:{…}}, desk.read, files.read…) has already run when the \
-                          step comes back: the step wakes me with that read's receipt and when it ran, so I start from it.\u{20}
-                          """
-                      + """
-                          pursuit:{title, why, done, abandon} takes up the care my own unsteered thought is about as a pursuit of my own, \
-                          while the user's Autonomy allows unattended work: text is its first step, on my own turn or at the one time when names; why is what it is to me, \
-                          done is what finished looks like, abandon is when I let it go. Filing the same pursuit again reuses it. It opens on \
-                          the Desk, where the user can veto it; a canceled care is not taken up again.\u{20}
-                          """
-                      + "The receipt shows the next times the clock heard",
+            Watch a file with when:"on file.changed:<path>". Set a Desk reminder, habit or step for a field change, job, reply, time, \
+            event, message, presence or news.
+            """, ToolSignature.doorArgs(queueAddSchema.parametersJSON).map { ["until?", "action?", "best?", "wait_for?"].contains($0) ? $0 + ":any" : $0 }.map(DoorActionArguments.Field.init(admitted:)),
+                 answers: QueueReceipt.self, topics: [("wait_for", """
+                          With text and optional aim or best, wait_for takes a desk.wait cause like {row:{kind:"result",about:job}} or {row:{kind:"message",about:exchange}}.
+                          """),
+                      ("when", """
+                          when takes when_user_messages with optional door (\(MyQueue.Door.listed)), \
+                          when_user_here, when_user_away, on_news <words>, on <signal> (on file.changed:~/Downloads, on message.arrived:telegram), \
+                          after_card <id>, \(DeskStep.SourceTime.form), at <ISO time>, local date/time, "in 20 minutes", {seconds:120}, \
+                          or a rhythm ("every 0 9,16 * * *" on the Mac clock, "every 2 hours", {type: daily|weekly|cron|…}). \
+                          The receipt shows upcoming rhythm times. until takes once, standing (default for rhythms), or a time \
+                          (at <ISO time>, in N minutes|hours|days, {at:"<ISO time>"}, {seconds:N}). Goals go in aim.met.\u{20}
+                          """),
+                      ("action", """
+                          say delivers fixed words. A habit runs first. action takes an id or {action:"authored.<id>",args:{…}}. Ordinary reads wake me with receipts. Other habits wake me for needs_me or unfinished work. \
+                          Watch on a rhythm or signal with action:{action:"web.read",args:{url},watch:["text"]}. First read sets a baseline. Changes to named fields (dots enter JSON) wake me with the difference. Add news:true inside action for next-turn news or say outside for fixed words. \
+                          Try on project.changed:<name>, on session.changed:<id>, on source.changed:mail.\u{20}
+                          """),
+                      ("aim", """
+                          aim:{met, against, unless} belongs on every piece of work that will need more than one look: a likeness, a page, a fix that must \
+                          hold, a number to reach. File it as you take the work on. met is what the user would call finished, in their words; against is what it \
+                          is held up to (a picture, a page, a number, a path); unless is what would end it unmet. An aimed piece goes on by itself, round after \
+                          round in its own conversation: each opens by looking at the best so far and the newest beside what it is held up to, and only then \
+                          makes. best names the version this aim chose: {ref, version} of a made thing, which is then the one its row opens and its answer \
+                          carries, however many come after; words for work that has none. Close it when it is met; the row says what was \
+                          made and not opened since. One left open after a round that made something gets a fresh look. A round that \
+                          lands nothing leaves it as the user's question. Ask now, while the user is here, for whatever it will need.\u{20}
+                          """),
+                      ("pursuit", """
+                          pursuit:{title, why} requires aim:{met, unless}. I can take up the care of my own unsteered thought when Autonomy allows \
+                          unattended work. why says what it means to me, met what finishes it, unless when I let it go. text is my first step. \
+                          Omit when or give one time. Filing the same pursuit reuses it. The user can veto it on the Desk. A canceled care stays closed.
+                          """)],
+                  opening: "Put a watch, reminder, habit or intention on the Desk. Without when or wait_for it starts now.",
                   tool: "my_queue", input: verb("add"), versionExempt: true,
                   schema: queueAddSchema, answer: ["id"], whole: ["id": [:]]),
-        AppAction("queue.update", "desk", "Edit a carried step, bind its habit, or declare what a pursuit waits for", [.required("id"), .optional("text"), .optional("action", .any), .optional("say", .any), .optional("when", .any), .optional("until", .any), .optional("report"), .optional("wait_for", .any)],
-            subject: ["id"],
+        AppAction("queue.update", "desk", "Change a step on my own list, bind its habit, or declare what a pursuit waits for", [.required("id", .thing(QueueEntry.self)), .optional("text"), .optional("action", .any), .optional("say", .any), .optional("when", .any), .optional("until", .any), .optional("aim", .any), .optional("best", .any), .optional("wait_for", .any)],
+            answers: QueueReceipt.self,
+                  ways: [.init("", ["text"]), .init("", ["action"], sample: ["action": .string("time.now")]),
+                         .init("", ["say"]), .init("", ["when"], sample: ["when": .string("tomorrow")]),
+                         .init("", ["until"], sample: ["until": .null]), .init("", ["aim"], sample: ["aim": .object(["met": .string("<goal>")])]),
+                         .init("", ["best"]), .init("", ["wait_for"], sample: ["wait_for": .object(["desk": .string("<handle>")])])], subject: ["id"],
                   warn: """
-                      Only named fields change. text replaces the step's words whole. action:{action:\"authored.<id>\",args:{…}} binds a habit; action:null drops it. \
-                      say is said at its moment and the step still comes back to me; say:null clears it. \
-                      when and until use queue.add's grammar. report:"quiet" or "reply" changes future watch reports in the user's conversation. The receipt names the stored habit.
-                      With id and wait_for alone, park an open pursuit, queue step or Desk item of mine until {at:"<ISO 8601 instant>"},
-                      {happening:{kind:"returned",subject:"<exact subject>"}}, or {desk:"<desk.N or exact handle>"}.
-                      The cause comes back once in Thoughts. wait_for:null clears the declaration.
+                      queue.add forms. Omitted fields stay. text replaces the step’s words. \
+                      null clears action, say, aim or best. until:null means standing for rhythms, once otherwise. when:null means now.
+                      With text, aim or best I can set wait_for to \(DeskStep.CausalWait.Trigger.forms) or clear it with null.
                       """,
                   tool: "my_queue", input: verb("update"), versionExempt: true, schema: queueUpdateSchema),
-        AppAction("queue.done", "desk", "Mark a MY QUEUE step done; put why it is done in reason", [.required("id"), .optional("reason")], subject: ["id"],tool: "my_queue",
-                  input: verb("done"), argumentNames: ["reason": ["evidence", "summary"]], versionExempt: true),
-        AppAction("queue.drop", "desk", "Drop a MY QUEUE step", [.required("id"), .optional("reason")], subject: ["id"],tool: "my_queue",
+        AppAction("queue.drop", "desk", "Drop a step from my own list", [.required("id", .thing(QueueEntry.self)), .optional("reason")], answers: QueueReceipt.self, subject: ["id"], tool: "my_queue",
                   input: verb("drop"), versionExempt: true),
-        .fold("desk_read", "desk", id: "queue.list", """
-            Read MY QUEUE: one row per open step with its name, words, what it waits on and what brings it back; \
+        .hosted("desk_read", "desk", id: "queue.list", """
+            Read my own list; MY QUEUE: one row per open step; \
             desk.read {handle} reads one whole
             """,
               [.optional("limit", .integer), .optional("offset", .integer), .optional("updated_on"), .optional("waiting_on_user", .boolean)],
-              input: ["query": .string(MyQueue.project)], read: true),
-        AppAction("repair.let_go", "desk", """
-            Let go of something I owe (a repair on Home's OWED line, or a reply no door can carry), saying why. \
-            operation_prefix instead of id lets go of every open repair whose operation starts with it, each through the same checks
-            """, [.optional("id"), .optional("operation_prefix"), .required("reason")],
-                  examples: [["id": .string("<id from Home's OWED line>"), "reason": .string("<why>")],
-                             ["operation_prefix": .string("<operation prefix>"), "reason": .string("<why>")]],
-                  subject: ["id"], tool: "repair_let_go", versionExempt: true),
+              answers: QueueList.self, input: ["query": .string(MyQueue.project)], read: true),
+        AppAction("reply.let_go", "desk", "Let go of a reply no door can carry, saying why", [.required("id"), .required("reason")],
+                  answers: ReplyLetGo.self, examples: [["id": .string("<the reply's id>"), "reason": .string("<why>")]],
+                  subject: ["id"], tool: "reply_let_go", versionExempt: true),
         AppAction("repair.report", "desk", "Report what needs fixing before a helper or scheduled run can proceed",
-                  [.required("problem")],
+                  [.required("problem")], answers: DetailAnswer.self,
                   warn: "Describe the blocker, what you checked, and what would unblock the work. Leave out credentials and other secrets.",
                   tool: "repair_report", versionExempt: true),
         AppAction("record.read", "desk", """
-            Read my own committed experiences or details, newest first. of selects experiences or details; filters combine. \
-            Experiences take id, id_prefix, kind, open_only (default false) and since (inclusive ISO 8601 time); an exact id adds history, each obligation's phases in order \
-            with at and attempt, and the outcome's at. Details take subject, subject_prefix, kind, source and \
-            since (inclusive local date word or ISO 8601 time). action selects trace tool.dispatch rows by exact receipt action, including begin and end. \
-            Prefixes are literal. limit defaults to 20, at most 200 a page, and a page also stops \
-            at 256 KiB but always holds one row; a detail too large for one answer comes clipped, with clipped and its row_bytes. matched_total counts \
-            the matches from this page on; when more remain, next is the same read continued (before and skip), and reading on covers each match once. \
-            Unreadable rows name gaps. For recurring work use of:details with review_for (open Desk handle), exact trace kind and optional limit alone. \
-            Oldest first after the last acknowledged page. Use next in this turn. Only after checking the rows, desk.note with reviewed:review_id saves progress
-            """, [.required("of", .options("experiences", "details")), .optional("id"), .optional("id_prefix"), .optional("kind"), .optional("open_only", .boolean), .optional("subject"), .optional("subject_prefix"), .optional("source"), .optional("action"), .optional("since", .dateTime),
-                  .optional("limit", .integer), .optional("before", .any), .optional("skip", .integer), .optional("review_for"), .optional("review_page")],
-            capabilities: [.appDataRead], tool: "record_read", read: true),
+            My attention notebook now, or history. Counts by facet, first/last. by:kind names the kinds, such as happening. since/until days or ISO. limit gives rows, 1 whole. \
+            next continues. Short message_id for calls
+            """, RecordQuestion.fields,
+            answers: RecordReading.self, ways: RecordQuestion.ways, capabilities: [.appDataRead],
+            brief: "Turn notebook, or history by id and receipts by message_id", tool: "record_read", read: true),
         AppAction("abilities.restore_state", "diagnostics",
-            "Inspect or restore ability run state, preserving damaged bytes and existing authority", [.optional("state", .fromOwner), .optional("expected_digest")],
+            "Read or restore an ability's saved runs, preserving damaged bytes and existing authority", [.optional("state", .fromOwner), .optional("expected_digest")], answers: AbilityStateRepair.self,
                   warn: """
                       Call with no arguments for recoverable accounting rows and the current digest. Supply both state and expected_digest to restore; \
                       keep readable rows unchanged and recover damaged rows only from established run evidence.
                       """,
                   tool: "abilities_restore_state", versionExempt: true, lifecycle: .change,
                   schema: arguments("abilities_restore_state", ["state": AbilityStore.recoveryStateSchema, "expected_digest": ToolSchema.strSchema()])),
-        AppAction("turn.reconcile", "chat", "Reconcile a saved turn without repeating completed effects", [.required("session_id"), .optional("turn_id")], subject: ["session_id"],
+        AppAction("turn.reconcile", "chat", "Finish a turn that was cut short; repeats no completed effect", [.required("session_id", .thing(ConversationEntry.self)), .optional("turn_id")], answers: DetailAnswer.self, subject: ["session_id"],
             tool: "turn_reconcile", versionExempt: true),
         ]
     }

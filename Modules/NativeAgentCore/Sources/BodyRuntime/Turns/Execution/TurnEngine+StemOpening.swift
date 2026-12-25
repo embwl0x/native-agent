@@ -50,13 +50,9 @@ extension TurnEngine {
            !relay.isEmpty, relay != "unknown" {
             message["relayed_through"] = .string(relay)
         }
-        let said = opening.userMessage.split(separator: "\n", omittingEmptySubsequences: false)
-            .filter { line in
-                let line = line.trimmingCharacters(in: .whitespaces)
-                return !(line.hasPrefix("[") && line.hasSuffix("]"))
-            }
-            .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-        if said != opening.userMessage { message["said"] = .string(said) }
+        if let said = turn[FramedReply.Held.self]?.body.value ?? turn.queryUserMessage, said != opening.userMessage {
+            message["said"] = .string(said)
+        }
         if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !build.isEmpty {
             message["build"] = .string(build)
         }
@@ -69,18 +65,21 @@ extension TurnEngine {
            let happenings = turn.attended?.objectValue?["happenings"]?.arrayValue, happenings.count == 1,
            let kind = happenings.first?.objectValue?["kind"]?.stringValue,
            kind == Happening.Kind.moment.rawValue || kind == Happening.Kind.returned.rawValue {
-            var wake: [String: JSONValue] = ["kind": .string(kind)]
-            if let trigger = turn[MindStream.CausalThoughtAdmission.self]?.step.causalWait?.trigger {
+            message["wake"] = .object(["kind": .string(kind)])
+        }
+        if let woken = turn[WorkConversation.Wake.self] {
+            var wake: [String: JSONValue] = ["kind": .string(woken.kind.rawValue)]
+            if let trigger = woken.trigger {
                 let reason = switch trigger {
                 case .at: "at"
                 case .happening: "happening"
                 case .desk: "desk"
+                case .row: "row"
                 }
                 wake["trigger"] = .string(reason)
             }
             message["wake"] = .object(wake)
-        }
-        if !isThought, message["door"] == .string(Attention.stream) {
+        } else if !isThought, message["door"] == .string(Attention.stream) {
             message["wake"] = .object(["kind": .string(Happening.Kind.returned.rawValue)])
         }
         if let answer = opening.answerObligation, !isThought { message["answer"] = .string(answer.phase.rawValue) }
@@ -98,18 +97,17 @@ extension TurnEngine {
         try Task.checkCancellation()
         dispatchTrace.record(.turnPart, since: startNs)
         var replayedArrivals: Set<String> = []
-        if restarted != nil, let sessionId {
+        if let restarted, let sessionId {
             replayedArrivals = Set(try part.arrivalIDs().keys)
+            if sessionId != Attention.stream {
+                for arrival in try restarted.attentionArrivals() where replayedArrivals.contains(arrival.runID) {
+                    try await MindStream.readWork(arrival.id, run: arrival.runID, words: arrival.words, on: sessionId, reader: turn)
+                }
+            }
             await ChatTurnSteering.shared.restoreReadings(replayedArrivals, sessionId: sessionId)
         }
         let codecStart = DispatchTime.now().uptimeNanoseconds
-        let toolCallCodec = try ToolCallCodec.forProvider(
-            try await holding(turn.admitting(model: .some(gathered.modelId))) { turn in
-                try await holding(turn.admitting(provider: .some(gathered.providerId ?? turn.admission?.provider))) { turn in
-                    try await llm.servingProviderID(model: gathered.modelId,call: call.with(\.turn, turn))
-                }
-            }
-        )
+        let toolCallCodec = try ToolCallCodec.admitted(turn)
         dispatchTrace.record(.toolCodec, since: codecStart)
         let preparedDispatchTrace = dispatchTrace
         let remainderStart = DispatchTime.now().uptimeNanoseconds
@@ -126,12 +124,10 @@ extension TurnEngine {
         guard let turnWindowTokens = turnBudget.windowTokens else {
             throw ProviderRoutingError.configurationFailed("The admitted model's default window is unavailable.")
         }
-        let providerFailurePending = part.log.reversed().compactMap { row -> String? in
-            guard case .object(let entry) = row, case .object(let event)? = entry["event"],
-                  case .string(let type)? = event["type"], ["model", "provider_failure"].contains(type) else { return nil }
-            return type
-        }.first == "provider_failure"
-        let tally = TurnStem.Tally(providerFailurePending: providerFailurePending)
+        let lastRound = part.log.last { row in
+            ["model", "provider_failure"].contains(row.objectValue?["event"]?.objectValue?["type"]?.stringValue ?? "")
+        }?.objectValue?["event"]?.objectValue
+        let tally = TurnStem.Tally(providerFailure: lastRound?["type"] == .string("provider_failure") ? lastRound?["text"]?.stringValue ?? "" : nil)
         tally.counters = TurnEngineResult.LoopCounters(restoring: part.log)
         return TurnStem(surface: surface, userMessage: userMessage, sessionId: sessionId, toolSessionId: toolSessionId, runId: runId,
             llm: llm, tools: tools, progress: progress, onDelivery: onDelivery, cancelFlagPath: cancelFlagPath,
@@ -139,23 +135,23 @@ extension TurnEngine {
             partRounds: partRounds, toolCallCodec: toolCallCodec, turnBudget: turnBudget, turnWindowTokens: turnWindowTokens,
             prefixSink: work.prefixTelemetry, requestDispatched: requestDispatched,
             dataRoot: remPinsDataRoot, part: part,
-            wire: TurnStem.Wire(opening: gathered),
-            owed: TurnStem.Owed(commitInstructionDelivery: nil, commitPartsDelivery: nil,
-                replayedArrivals: replayedArrivals, breathActs: []),
+            wire: TurnStem.Wire(opening: gathered, resuming: restarted != nil || lastRound != nil),
+            owed: TurnStem.Owed(replayedArrivals: replayedArrivals),
             voice: TurnStem.Voice(), tally: tally)
     }
 
-    static func savedDispatch(_ row: HistoryChatMessage) throws
-        -> (name: String, invocationID: String?, isError: Bool, record: TurnEngineResult.ToolDispatchRecord) {
+    typealias SavedDispatch = (name: String, invocationID: String?, isError: Bool, record: TurnEngineResult.ToolDispatchRecord)
+
+    static func savedDispatch(_ row: HistoryChatMessage) throws -> SavedDispatch {
         var metadata: [String: JSONValue] = [:]
-        if case .object(let fields)? = row.extras, case .object(let saved)? = fields["metadata"] { metadata = saved }
+        if case .object(let fields)? = try row.passing(), case .object(let saved)? = fields["metadata"] { metadata = saved }
         let name = if case .string(let saved)? = metadata["toolName"] { saved } else { "unknown" }
         let invocationID = metadata["toolInvocationId"]?.nonemptyString
         let result = TurnRunner.replayToolResult(in: metadata)
         let input: [String: JSONValue]
         if case .string(let raw)? = metadata["inputJSON"],
            case .object(let saved)? = try? JSONValue.parse(Data(raw.utf8)) { input = saved }
-        else { input = [:] }
+        else { input = ["_transcript_input": .string("Tool input truncated in transcript.")] }
         let ranCall: (tool: String, input: [String: JSONValue])
         if case .object(let saved)? = metadata["ranCall"],
            case .string(let tool)? = saved["tool"], case .object(let args)? = saved["input"] {
@@ -173,39 +169,33 @@ extension TurnEngine {
     }
 
     func replayRestart(_ stem: TurnStem, _ restarted: TurnCheckpoint, inFlight: Bool) async throws {
-        let rows = stem.work.resumedRows
-        guard restarted.hiddenInput != nil || rows.contains(where: { $0.role == "user" }) else {
+        guard restarted.hiddenInput != nil || stem.work.resumed.asked else {
             throw ChatOrchestrationError.underlying("The resumed turn's saved user message is missing; repair its transcript.")
         }
-        let receipts = rows.filter { SessionHistoryPromptRenderer.renderable($0)?.isTool == true }
         var replay: [LLMMessage] = []
         var invocationIDs: [String?] = []
-        stem.tally.dispatches = try receipts.map { row in
-            let saved = try Self.savedDispatch(row)
+        stem.tally.dispatches = try stem.work.resumed.dispatches.map { receipt in
+            let saved = try receipt.get()
             invocationIDs.append(saved.invocationID)
             let id = saved.record.id ?? ""
             let providerName = stem.wire.providerTools.providerName(forInternalName: saved.name) ?? ProviderToolNameMap.providerName(for: saved.name)
             replay.append(try stem.toolCallCodec.replayedCall(id: id, name: providerName, input: saved.record.input))
             let result = Self.modelReceipt(saved.record.result, name: saved.name, input: saved.record.input)
-            let body = try result.stringValue ?? result.serialize(pretty: false)
+            let body = try result.stringValue ?? result.receiptText(first: ActCame.key)
             replay.append(contentsOf: LocalToolImage.continuation([
                 .toolResult(toolUseId: id, content: body, isError: saved.isError),
             ]))
             return saved.record
         }
-        stem.tally.practiceNoted = stem.part.log.contains { row in
-            let event = row.objectValue?["event"]?.objectValue
-            return event?["type"] == .string("result") && event?["practice"]?.objectValue != nil
-        }
-        let routes = try Self.practiceRoutes(stem.tally.dispatches, repeated: stem.tally.repeated)
-        stem.tally.practiceChecked.formUnion(routes.map(\.signature))
         for choice in restarted.replyChoices ?? [] {
-            guard case .success(let file) = await SecurityCenter.fencedAttachment(
-                choice.path, dataRoot: remPinsDataRoot ?? defaultDataRoot(), turn: stem.turn) else { continue }
-            if choice.fromTurnImage {
-                guard await ChatGeneratedImageArtifacts.matchesSavedReplyImage(file, selectedPath: choice.path) else { continue }
+            let root = remPinsDataRoot ?? defaultDataRoot()
+            if await ChatGeneratedImageArtifacts.replyCopyStands(choice, dataRoot: root) {
+                stem.turn.replyChoices?.restore(choice)
+                continue
             }
-            stem.turn.replyChoices?.choose(file.path, fromTurnImage: choice.fromTurnImage)
+            guard case .success(let file) = await SecurityCenter.fencedAttachment(choice.path, dataRoot: root, turn: stem.turn),
+                  let copy = try? await ChatGeneratedImageArtifacts.replyCopy(of: file, dataRoot: root) else { continue }
+            stem.turn.replyChoices?.restore(.init(path: copy.path, fromTurnImage: false, wordsBefore: choice.wordsBefore, shape: choice.shape, made: choice.made))
         }
         stem.voice.visibleText = restarted.keptProse
         stem.voice.retainedProse = restarted.keptProse
@@ -238,7 +228,6 @@ extension TurnEngine {
         var unknownReceipt: Int?
         for var call in stem.part.uncertain.reversed() {
             if call.held != nil, call.invocationID != nil { continue }
-            if AppToolExecutor.isTurnPlanCall(call.name, input: .object(call.input)) { continue }
             let match: Int?
             if let id = call.invocationID {
                 match = invocationIDs.firstIndex { $0 == id }
@@ -257,8 +246,8 @@ extension TurnEngine {
                 let reply = ToolResult(result)
                 guard result.objectValue?["reason"] == .string("interrupted_after_start")
                     || ((reply.outcome == .cancelled || reply.outcome == .unknown) && !ChatToolOutcome.neverRan(result)
-                        && Self.landedEffect(result) == nil) else { continue }
-                if reply.effects == .unknown && Self.landedEffect(result) == nil { unknownReceipt = match + 1 }
+                        && ActDid.inOrder(result).isEmpty) else { continue }
+                if reply.effects == .unknown && ActDid.inOrder(result).isEmpty { unknownReceipt = match + 1 }
                 call.invocationID = invocationIDs[match]
             }
             uncertain.append(call)
@@ -266,21 +255,20 @@ extension TurnEngine {
         let catalog = try? await AppActions.inventory(dataRoot: stem.turn.dataRoot, turn: stem.turn)
         let names = TurnObservation.ActionNames(actions: catalog?.actions ?? [])
         let landedNames = records.compactMap { record -> String? in
-            guard Self.landedEffect(record.result) != nil else { return nil }
+            guard !ActDid.inOrder(record.result).isEmpty else { return nil }
             guard record.name == "app" else { return names.tool(record.name) }
             if let action = record.input["action"] { return names.action(action.stringValue) }
             if record.input["script"] != nil, let calls = record.result.objectValue?["calls"]?.arrayValue {
                 let landed = calls.compactMap { call -> String? in
-                    guard Self.landedEffect(call) != nil else { return nil }
+                    guard !ActDid.inOrder(call).isEmpty else { return nil }
                     return names.action(call.objectValue?["call"]?.stringValue)
                 }
                 if !landed.isEmpty { return landed.joined(separator: " + ") }
             }
             let actions = record.input["actions"]?.arrayValue ?? []
             let steps = (record.result.objectValue?["receipts"]?.arrayValue ?? []).compactMap { receipt -> String? in
-                guard Self.landedEffect(receipt) != nil, case .int(let step)? = receipt.objectValue?["step"],
-                      actions.indices.contains(Int(step) - 1) else { return nil }
-                guard let action = actions[Int(step) - 1].objectValue?["action"] else { return nil }
+                guard !ActDid.inOrder(receipt).isEmpty,
+                      let action = ReceiptSteps.request(receipt.objectValue?["step"], in: actions)?["action"] else { return nil }
                 return names.action(action.stringValue)
             }
             if !steps.isEmpty { return steps.joined(separator: " + ") }
@@ -291,13 +279,15 @@ extension TurnEngine {
         let runningLanded = !stem.part.uncertain.isEmpty && uncertain.isEmpty
         stem.wire.conversation.append(contentsOf: replay)
         if !unsettledHolds.isEmpty {
-            try await capture(stem, turn: stem.turn, work: stem.work)
-            _ = try await runToolDispatchRound(
+            try await capture(stem)
+            stem.turn.replyChoices?.wrote(Self.joinedProse(stem.voice.retainedProse, stem.part.answered))
+            try await runToolDispatchRound(
                 providerCalls: unsettledHolds.map(\.call), invocationIDs: unsettledHolds.map(\.invocationID), holds: unsettledHolds.map(\.words),
                 iterationRawText: "", ctx: stem.wire.ctx, surface: stem.surface, sessionId: stem.toolSessionId ?? stem.sessionId,
                 arrivalSessionId: nil, tools: stem.tools, progress: stem.progress, conversation: &stem.wire.conversation,
                 dispatches: &stem.tally.dispatches, providerTools: stem.wire.providerTools, cancelFlagPath: stem.cancelFlagPath,
                 toolCallCodec: stem.toolCallCodec, turn: stem.turn, work: stem.work)
+            stem.wire.boundPictures(surface: stem.surface, sessionID: stem.sessionId, turn: stem.turn)
         }
         if let lastRound = stem.part.log.lastIndex(where: {
             let event = $0.objectValue?["event"]?.objectValue
@@ -310,7 +300,8 @@ extension TurnEngine {
             }
         }
         let settled = stem.tally.dispatches.count
-        let resumed = TurnObservation.Kind.restarted(stepsDone: settled,
+        let moved = stem.work.resumed.moved
+        let resumed = TurnObservation.Kind.restarted(moved: moved, stepsDone: settled,
             unknownStep: restarted.runningStep == nil || runningLanded ? unknownReceipt : settled + 1,
             landed: landedNames, started: started)
         TurnObservation.apply(resumed, kept: restarted.keptProse, to: &stem.wire.conversation, surface: stem.surface, turn: stem.turn)
@@ -318,30 +309,45 @@ extension TurnEngine {
             Self.appendStructuredUserNudge("This turn already dropped an oversized draft. Keep each new tool input under \(ModelRoundKernel.DraftLimit.bytes) bytes.",
                                            to: &stem.wire.conversation)
         }
-        for reading in try stem.part.arrivalReadings() { ConversationPrefixSeeding.appendUser(reading, to: &stem.wire.conversation) }
-        if !stem.voice.visibleText.isEmpty { await live(stem, stem.voice.visibleText) }
-        if !stem.part.answered.isEmpty { await live(stem, stem.part.answered) }
-        if !stem.owed.replayedArrivals.isEmpty { stem.voice.spoken = false; stem.voice.arrivalMark = stem.voice.visibleText.count }
+        for reading in try stem.part.arrivalReadings() {
+            let blocks = try await reading.blocks(for: stem.turn)
+            ConversationPrefixSeeding.appendUser(blocks, to: &stem.wire.conversation)
+        }
+        if !moved, !stem.voice.visibleText.isEmpty { await live(stem, stem.voice.visibleText) }
+        if !stem.part.answered.isEmpty {
+            stem.voice.liveBreakOwed = true
+            if !moved { await live(stem, stem.part.answered) }
+        }
+        await stem.turn.replyChoices?.show(for: stem.turn)
+        stem.voice.awaitAnswer()
         if inFlight {
             var event: [String: JSONValue] = ["type": .string("resumed"),
                 "text": .string(TurnObservation.text(resumed)), "steps": .int(Int64(settled))]
-            event["effect"] = Self.landedEffect(.object(["receipts": .array(stem.tally.dispatches.map(\.result))])).map(JSONValue.string)
+            event["effect"] = Self.effect(.object(["receipts": .array(stem.tally.dispatches.map(\.result))])).map(JSONValue.string)
             try await stem.part.deliver([.object(event)], turn: stem.turn)
         }
     }
 
+    private func recordContextDelivery(_ stem: TurnStem, _ opened: TurnContext, input: String) {
+        let preceding = stem.wire.bookkeeping, workspace = remPinsDataRoot
+        let onDelivery = stem.owed.cognitiveContextDelivered ? stem.onDelivery : nil
+        let sessionId = stem.sessionId, standing = stem.part.system?.stable ?? ""
+        stem.wire.bookkeeping = Task {
+            await preceding.value
+            await opened.fluidContextTurn?.recordDelivery(standing: standing)
+            await onDelivery?()
+            if let workspace, let sessionId { await AgentWorkspaceNavigation.shared.markAnnounced(dataRoot: workspace, scope: sessionId, in: input) }
+        }
+    }
+
     func commitDelivery(_ stem: TurnStem, round: ModelRound? = nil) async throws {
-        if !stem.owed.familiarOwed.isEmpty, let root = remPinsDataRoot {
-            let lines = stem.owed.familiarOwed
-            stem.owed.familiarOwed = []
-            do { try FamiliarLines.firstMet(lines, dataRoot: root) }
-            catch { familiarityFailure(error, root: root, turn: stem.turn) }
+        if let round, !round.readings.isEmpty {
+            let delivered = round.readings
+            round.readings.removeAll()
+            stem.owed.resultsDelivered = stem.tally.dispatches.count
+            try await commitReadings(delivered, in: stem)
         }
         if stem.tally.providerCallCount > 0 {
-            if let round, let reading = round.elsewhere {
-                stem.owed.agentNow = reading
-                round.elsewhere = nil
-            }
             if let round, !round.workShown.isEmpty {
                 stem.turn[AgentScreen.WorkDelivery.self]?.commit(round.workShown, root: stem.turn.dataRoot)
                 round.workShown.removeAll()
@@ -349,41 +355,52 @@ extension TurnEngine {
             if let round, !round.deliveredReminders.isEmpty {
                 let delivered = round.deliveredReminders
                 round.deliveredReminders.removeAll()
-                for reminder in delivered { await reminder.owner.recordSelectionDelivery(reminder.ids) }
+                for reminder in delivered {
+                    reminder.owner.recordSelectionDelivery(reminder.ids)
+                    try Self.recordDelivery(reminder.ids, in: reminder.owner, turn: stem.turn)
+                    stem.hold(MemoryContext.lessons(among: reminder.ids, in: reminder.owner.generation))
+                    stem.owed.missesAnswered.formUnion(reminder.misses)
+                }
+                try stem.part.show(delivered.flatMap(\.recalled))
             }
-            if let round, !round.associationPageReceipts.isEmpty {
-                let delivered = round.associationPageReceipts
-                round.associationPageReceipts.removeAll()
-                await stem.wire.resolvedTurnContext.fluidContextTurn?.recordAssociationDelivery(delivered)
+            if let round, !round.expansionPageReceipts.isEmpty {
+                let delivered = round.expansionPageReceipts
+                round.expansionPageReceipts.removeAll()
+                if let prepared = stem.wire.resolvedTurnContext.fluidContextTurn {
+                    try openedMemories(prepared.recordPageDelivery(delivered), in: prepared, stem: stem)
+                }
             }
-            if let acknowledge = stem.owed.commitPartsDelivery {
-                stem.owed.commitPartsDelivery = nil
-                acknowledge(Self.deliveredInput(stem.wire.resolvedTurnContext))
-            }
-            try await stem.owed.commitInstructionDelivery?()
-            stem.owed.commitInstructionDelivery = nil
             if stem.owed.contextDeliveryOwed {
                 stem.owed.contextDeliveryOwed = false
-                await stem.wire.bookkeeping.value
                 let opened = stem.wire.resolvedTurnContext
                 let input = Self.deliveredInput(opened)
+                opened.accountReading?.delivered(in: input)
+                opened.partsDelivery?(input)
+                await stem.owed.commitInstructionDelivery?()
+                stem.owed.commitInstructionDelivery = nil
                 stem.owed.cognitiveContextDelivered = opened.cognitiveRuntimeContext.map { input.contains($0) } == true
-                stem.owed.agentNow = opened.agentNow?.delivered(in: input)
-                stem.owed.actsThrough = opened.recentActsRead?.delivered(in: input).at
-                await opened.fluidContextTurn?.recordDelivery(standing: opened.systemSegments?.stable ?? "")
-                await stem.onDelivery?()
-                creditDeliveredMemories(stem.wire.resolvedTurnContext)
-                await announceDeliveredArrivals(in: stem.wire.resolvedTurnContext, sessionID: stem.sessionId)
-                let lifeShown = stem.wire.resolvedTurnContext.lifeShown
-                if !lifeShown.isEmpty, let sessionId = stem.sessionId, let runId = stem.runId {
-                    do {
-                        try await SentTurnContext.recordLifeShown(lifeShown, sessionID: sessionId, runID: runId,
-                            userMessageID: stem.replacementUserMessageID, dataRoot: stem.dataRoot)
-                    } catch {
-                        TurnTraceBus.fireFromContext(kind: "context.episodic", sessionId: sessionId, payload: .object([
-                            "status": .string("delivery_unrecorded"), "cause": .string(error.localizedDescription)]), turn: stem.turn)
-                    }
+                if stem.owed.cognitiveContextDelivered, let reminder = opened.cognitiveReminder {
+                    stem.owed.cameToMindHeld.formUnion(reminder.atoms)
                 }
+                if let short = opened.settledMessage, let run = stem.runId, let whole = try stem.wire.prefixSeed.sentContext.userText {
+                    stem.turn[SettledDocuments.self]?.deliver(.init(runID: run, whole: whole, short: short))
+                }
+                let shown = stem.part.recalled(in: input)
+                try stem.part.show(shown)
+                if let prepared = opened.fluidContextTurn {
+                    let threshold = prepared.need.packetAtomExpandThresholdChars
+                    var ids = Set(shown.map(\.id))
+                    for item in prepared.packet.selectedItems {
+                        let line = Self.renderPacketAtom(item, thresholdChars: threshold, clock: prepared.renderClock)
+                        if item.expansionLead(thresholdChars: threshold)?.isEmpty != true, !line.isEmpty, input.contains(line) {
+                            ids.insert(item.pointer.atomID)
+                        }
+                    }
+                    try Self.recordDelivery(ids, in: prepared, turn: stem.turn, opening: true)
+                }
+                creditDeliveredMemories(opened)
+                opened.met?.delivered(in: input)
+                recordContextDelivery(stem, opened, input: input)
             }
         }
         guard let sessionId = stem.sessionId else { return }
@@ -400,5 +417,20 @@ extension TurnEngine {
             throw ChatOrchestrationError.underlying("Couldn't commit steering delivery; the message runs as its own turn.")
         }
         stem.owed.steeringOffers = []
+        keepDocuments(offers.compactMap(\.document), stem, sessionId: sessionId)
+    }
+
+    private func keepDocuments(_ documents: [SettledDocuments.Document], _ stem: TurnStem, sessionId: String) {
+        guard !documents.isEmpty else { return }
+        for document in documents { stem.turn[SettledDocuments.self]?.deliver(document) }
+        let preceding = stem.wire.bookkeeping, dataRoot = stem.dataRoot
+        let model = stem.wire.ctx.modelId, provider = stem.wire.ctx.providerId
+        stem.wire.bookkeeping = Task {
+            await preceding.value
+            for document in documents {
+                await SentTurnContext(model: model, provider: provider, userText: document.whole)
+                    .persist(sessionID: sessionId, runID: document.runID, replaying: nil, dataRoot: dataRoot)
+            }
+        }
     }
 }

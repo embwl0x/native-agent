@@ -125,7 +125,7 @@ extension ToolPrimitiveBroker {
             if let marker = received.range(of: Self.headerEnd) {
                 let length = marker.upperBound - received.startIndex
                 guard length <= Self.headLimit, let head = HTTPHead(received, length: length) else { break }
-                if head.status >= 200 { return (head, Data(received.dropFirst(length)), eof) }
+                if head.status >= 200 { return (head, received.dropFirst(length), eof) }
                 guard head.status != 101 else { throw Self.upgradeUnsupported }
                 guard interim < 8 else { break }
                 interim += 1
@@ -164,7 +164,7 @@ extension ToolPrimitiveBroker {
                     guard case .bytes(let chunk, _, let eof) = try await receive(connection, maximum: Self.headLimit, onActivity: onActivity) else {
                         throw CancellationError()
                     }
-                    body.wire.append(chunk); body.eof = eof
+                    body.append(chunk, eof: eof)
                 }
             }
             if binary { data = try cleanBinary(data, limit: Self.byteLimit) }
@@ -174,9 +174,9 @@ extension ToolPrimitiveBroker {
 
     final class HTTPBody {
         enum Framing { case eof, fixed(Int), chunkSize, chunk(Int), chunkEnd, trailers, done }
-        var wire: Data
-        var eof: Bool
-        var framing: Framing
+        private var wire: Data
+        private var eof: Bool
+        private var framing: Framing
         private static var lengthMismatch: SenseFailure {
             .init(code: "http_body_length_mismatch", message: "Fetch body length does not match Content-Length.")
         }
@@ -198,6 +198,11 @@ extension ToolPrimitiveBroker {
                 guard !length.isEmpty, length.utf8.allSatisfy({ (48...57).contains($0) }), let count = Int(length) else { throw Self.lengthMismatch }
                 framing = .fixed(count)
             } else { framing = .eof }
+        }
+
+        func append(_ chunk: Data, eof: Bool) {
+            if wire.isEmpty { wire = chunk } else { wire.append(chunk) }
+            self.eof = eof
         }
 
         func take() throws -> Data? {
@@ -249,7 +254,7 @@ extension ToolPrimitiveBroker {
         }
 
         private func remove(_ count: Int) -> Data {
-            let data = Data(wire.prefix(count))
+            let data = wire.prefix(count)
             wire.removeFirst(count)
             return data
         }
@@ -345,7 +350,7 @@ extension ToolPrimitiveBroker {
                 let count = min(bytes.count, limit - events.total)
                 events.total += count
                 events.limited = events.total == limit
-                events.frames.lines.append(events.redacting.characters(Data(bytes.prefix(count)), end: false, redactor))
+                events.frames.lines.append(events.redacting.characters(bytes.prefix(count), end: false, redactor))
             } else if events.body.done {
                 if events.flushed { return .object(["done": .bool(true), "reason": .string("eof")]) }
                 events.flushed = true
@@ -356,7 +361,7 @@ extension ToolPrimitiveBroker {
                 }
                 events.transportBytes += chunk.count
                 if events.transportBytes > 2 * limit { events.limited = true; continue }
-                events.body.wire.append(chunk); events.body.eof = eof
+                events.body.append(chunk, eof: eof)
             }
         }
     }

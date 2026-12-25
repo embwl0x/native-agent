@@ -33,11 +33,20 @@ extension MobileTrustAction.Preset {
         fullMacConfirmed: Bool,
         guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)? = nil
     ) async throws -> TrustPolicy {
-        let plan = plan
         guard !plan.requiresFullMacConfirmation || fullMacConfirmed else {
             throw TrustCenterError.invalidRequest
         }
-        let destructive = plan.agentAccessMode == "full" && plan.developerMode
+        return try await TrustCenter(dataRoot: dataRoot).applyPresetPatchChecked(
+            patch.mapValues { JSONValue(fromFoundation: $0) }, guardedByLockedPolicy: guardedByLockedPolicy)
+    }
+
+    var patch: [String: Any] {
+        let plan = plan, full = plan.agentAccessMode == "full"
+        var mac = TrustPolicyActions.macControlPolicyForAccessMode(
+            plan.agentAccessMode, remoteFromIosAllowed: full, developerMode: full && plan.developerMode)
+        if plan.agentAccessMode == "workspace" {
+            mac.removeValue(forKey: MacControlPolicyWireSnapshot.CodingKeys.remoteFromIosAllowed.rawValue)
+        }
         var body: [String: Any] = [
             "permissionLevel": plan.permissionLevel,
             "autonomyDefault": plan.autonomyDefault,
@@ -46,16 +55,10 @@ extension MobileTrustAction.Preset {
                 "requireBackupBeforeWrite": plan.requireBackups,
                 "outsideWorkspaceDefault": plan.outsideDefault,
             ],
-            "macControlPolicy": TrustPolicyActions.macControlPolicyForAccessMode(
-                plan.agentAccessMode, remoteFromIosAllowed: plan.agentAccessMode == "full", developerMode: destructive
-            ),
+            "macControlPolicy": mac,
         ]
         if let enablesAutonomy = plan.enablesAutonomy { body["enableAutonomy"] = enablesAutonomy }
-        return try await TrustCenter(dataRoot: dataRoot).applyPresetPatchChecked(
-            body.mapValues { JSONValue(fromFoundation: $0) },
-            preservingRemoteFromIOS: plan.agentAccessMode == "workspace",
-            guardedByLockedPolicy: guardedByLockedPolicy
-        )
+        return body
     }
 
     public var plan: TrustPolicyPresetPlan {

@@ -43,12 +43,12 @@ struct AppInboxCardActionEffects: InboxCardActionEffects {
                     NSLocalizedDescriptionKey: "This request is unavailable. Refresh Activity and try again."
                 ])
             }
-            _ = ApplicationLifetime.shared.request(.sidebar(.chat))
+            AppDelegate.requestFaceWindowIfInstalled(destination: .chat)
         }
     }
 
     @MainActor func openApprovals() async {
-        ApplicationLifetime.shared.request(.activity(.approvals))
+        AppDelegate.requestFaceWindowIfInstalled(destination: .approvals)
     }
 
     @MainActor func openChatDraft(_: String) async throws {
@@ -67,14 +67,6 @@ extension InboxCardActionEffects {
             dataRoot: dataRootOverride ?? PersistenceCore.defaultDataRoot())
         _ = try await ApprovalExecution.app()
             .resolveApproval(id: id, decision: decision, provenance: provenance, turn: turn)
-    }
-
-    func inboxItems(dataRoot: URL) async throws -> [InboxItemRecord] {
-        try await ForPerson.at(dataRoot).inbox()
-    }
-
-    func cleanUpDiskHygiene(dataRoot: URL) async throws -> String {
-        try await NativeAgentEngine.cleanUpDiskHygiene(dataRoot: dataRoot)
     }
 
     func chatClient(dataRoot: URL) -> TurnRunner {

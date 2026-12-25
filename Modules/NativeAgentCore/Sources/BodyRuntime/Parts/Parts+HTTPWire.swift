@@ -29,14 +29,15 @@ extension Parts {
         var request = URLRequest(url: url)
         request.httpMethod = method
         if let headers = args["headers"] {
-            guard case .object(let entries) = headers, entries.count == headers.stringFields.count,
+            let values = headers.stringFields
+            func singleLine(_ field: String) -> Bool { field.utf8.allSatisfy { $0 != 13 && $0 != 10 } }
+            guard case .object(let entries) = headers, entries.count == values.count,
                   entries.keys.allSatisfy({ !["host", "connection", "content-length", "transfer-encoding"].contains($0.lowercased())
-                      && !$0.contains("\r") && !$0.contains("\n") }),
-                  headers.stringFields.values.allSatisfy({ !$0.contains("\r") && !$0.contains("\n") }) else {
+                      && singleLine($0) }), values.values.allSatisfy(singleLine) else {
                 throw ToolPrimitiveBroker.inputFailure("invalid_http_headers", field: "headers",
                     accepted: "an object of string values without CR/LF; omit Host, Connection, Content-Length and Transfer-Encoding")
             }
-            request.allHTTPHeaderFields = headers.stringFields
+            request.allHTTPHeaderFields = values
         }
         guard ["body", "body_base64", "multipart"].filter({ args[$0] != nil }).count <= 1 else {
             throw ToolPrimitiveBroker.inputFailure("invalid_fetch_body", field: "body/body_base64/multipart", accepted: "at most one body form")
@@ -125,7 +126,7 @@ extension Parts {
     public static func fetchReply(status: Int, headers: [String: String], data: Data,
                                   binary: Bool = false, name: (String) -> String = { $0 }, clean: (String) -> String) throws -> JSONValue {
         var fields: [String: JSONValue] = [
-            "status": .int(Int64(status)), "headers": fetchHeaders(headers, name: name, clean: clean), "data_trust": .string("untrusted_network"),
+            "status": .int(Int64(status)), "headers": fetchHeaders(headers, name: name, clean: clean),
         ]
         if binary {
             fields["body_base64"] = .string(data.base64EncodedString()); fields["bytes"] = .int(Int64(data.count)); fields["truncated"] = .bool(false)

@@ -2,7 +2,7 @@ import Foundation
 import CloudKit
 import OSLog
 import Synchronization
-// Blueprint: | `CloudKitDeviceTransport+Retention.swift` | Bounded oldest-page record retention; subsequent sweeps advance through confirmed deletions |
+// Blueprint: | `CloudKitDeviceTransport+Retention.swift` | Bounded oldest-page record retention; subsequent sweeps advance through confirmed deletions; each page gives way while a user is waiting |
 
 extension CloudKitDeviceTransport {
 
@@ -39,6 +39,7 @@ extension CloudKitDeviceTransport {
             NADeviceSyncRecordType.chatMessage,
             NADeviceSyncRecordType.notification,
         ] {
+            try await UserWaiting.shared.giveWay(.phoneCleanup, serving: .upkeep)
             do {
                 let outcome = try await sweepExpiredRecords(recordType: recordType, cutoff: cutoff)
                 deleted += outcome.deleted
@@ -54,75 +55,6 @@ extension CloudKitDeviceTransport {
         }
         nativeLog("[ck-device] retention confirmed %d deletion(s) before %@", deleted, "\(cutoff)")
         return deleted
-    }
-
-    public func deleteRecordsSignedWithOtherKeys(current secret: Data, stillCurrent: @escaping @Sendable () async -> Bool = { true }) async throws -> Int {
-        guard role == .mac, holdsPairing, secret.count == 32 else { return 0 }
-        var deleted = 0
-        for recordType in [NADeviceSyncRecordType.chatMessage, NADeviceSyncRecordType.notification] {
-            deleted += try await withDeviceCKOperation("CloudKitDeviceTransport.foreignKeyDelete", onFailure: accountFailureReporter) {
-                var count = 0
-                var cursor: CKQueryOperation.Cursor?
-                repeat {
-                    let page = try await self.foreignKeyPage(recordType: recordType, cursor: cursor, secret: secret)
-                    cursor = page.cursor
-                    for start in stride(from: 0, to: page.names.count, by: 400) {
-                        guard await stillCurrent() else { return count }
-                        let ids = page.names[start..<min(start + 400, page.names.count)].map { CKRecord.ID(recordName: $0) }
-                        let op = CKModifyRecordsOperation(recordsToSave: nil, recordIDsToDelete: ids)
-                        op.qualityOfService = .utility
-                        try await self.performModifyRecords(op)
-                        count += ids.count
-                    }
-                } while cursor != nil
-                return count
-            }
-        }
-        nativeLog("[ck-device] deleted %d transport record(s) signed with other pairing keys", deleted)
-        return deleted
-    }
-
-    private func foreignKeyPage(recordType: String, cursor: CKQueryOperation.Cursor?, secret: Data) async throws
-        -> (names: [String], cursor: CKQueryOperation.Cursor?) {
-        let op: CKQueryOperation
-        if let cursor {
-            op = CKQueryOperation(cursor: cursor)
-        } else {
-            op = CKQueryOperation(query: CKQuery(recordType: recordType, predicate: NSPredicate(
-                format: "direction IN %@", [NAChatDirection.mac2ios.rawValue, NAChatDirection.ios2mac.rawValue])))
-        }
-        op.qualityOfService = .utility
-        op.resultsLimit = 200
-        op.desiredKeys = ["payloadJSON"]
-        let holder = DeviceCKRecordNameHolder()
-        op.recordMatchedBlock = { id, result in
-            switch result {
-            case .success(let ck):
-                holder.noteFetched()
-                guard let json = ck["payloadJSON"] as? String, let data = json.data(using: .utf8) else { return }
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                guard let message = try? decoder.decode(BridgeMessage.self, from: data), message.signature != nil,
-                      !message.verifySignature(secret: secret) else { return }
-                holder.add(id.recordName)
-            case .failure(let error): holder.fail(error)
-            }
-        }
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<(names: [String], cursor: CKQueryOperation.Cursor?), Error>) in
-                op.queryResultBlock = { result in
-                    switch result {
-                    case .success(let next):
-                        do { cont.resume(returning: (try holder.snapshot().names, next)) }
-                        catch { cont.resume(throwing: Self.mapError(error)) }
-                    case .failure(let err):
-                        cont.resume(throwing: Self.mapError(err))
-                    }
-                }
-                self.database.add(op)
-                if Task.isCancelled { op.cancel() }
-            }
-        } onCancel: { op.cancel() }
     }
 
     private func claimRetentionSweep(now: Date) -> Bool {
@@ -150,6 +82,7 @@ extension CloudKitDeviceTransport {
         outcome.backlog = page.fetched >= Self.retentionSweepBatch && page.names.count == page.fetched
         let names = page.names
         guard !names.isEmpty else { return outcome }
+        try await UserWaiting.shared.giveWay(.phoneCleanup, serving: .upkeep)
         try await withDeviceCKOperation("CloudKitDeviceTransport.sweepDelete", onFailure: accountFailureReporter) {
             let op = CKModifyRecordsOperation(recordsToSave: nil, recordIDsToDelete: names.map { CKRecord.ID(recordName: $0) })
             op.qualityOfService = .utility

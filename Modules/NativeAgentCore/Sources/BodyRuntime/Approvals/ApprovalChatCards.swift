@@ -28,9 +28,14 @@ public enum ApprovalChatCards {
         dataRoot: URL
     ) async -> Outcome {
         guard record.status == "pending", !record.isAgentsOwnDecision else { return .skipped }
-        return await mirror(record.id, rowID: "approval-card-" + record.id, dataRoot: dataRoot) { sessionID in
+        let outcome = await mirror(record.id, rowID: "approval-card-" + record.id, dataRoot: dataRoot) { sessionID in
             try cardRow(record, sessionID: sessionID, dataRoot: dataRoot)
         }
+        if case .posted = outcome {
+            do { try await takeBack(record.id, dataRoot: dataRoot) }
+            catch { nativeLog("[approval-chat-card] a card posted as its ask was taken back still shows: %@", error.localizedDescription) }
+        }
+        return outcome
     }
 
     static func mirror(_ matterID: String, rowID: String, dataRoot: URL,
@@ -55,10 +60,6 @@ public enum ApprovalChatCards {
         }
     }
 
-    public static func promptPending(dataRoot: URL, telegram: TelegramApprovalFiler) async {
-        await promptPendingInteractions(dataRoot: dataRoot, telegram: telegram)
-    }
-
     static func ownerDM(dataRoot: URL) throws -> Int? {
         guard let config = try TelegramConfig.loadSavedConfiguration(dataRoot: dataRoot, resolveCredential: false), config.tokenConfigured,
               let owner = config.ownerUserId.flatMap({ Int(exactly: $0) })
@@ -72,7 +73,7 @@ public enum ApprovalChatCards {
             return await deliverInteractionAttentionPrompt(id: String(id.dropFirst("interaction:".count)), chatId: chatId, interactions: interactions)
         }
         let inbox = ApprovalInbox(root: dataRoot)
-        let receipt = "telegram_prompt_delivered:\(chatId)"
+        let receipt = TelegramApprovalFiler.promptReceipt + String(chatId)
         do {
             let record = try await inbox.get(id)
             if record.chatCard?.objectValue?[receipt] == .bool(true) { return .delivered }
@@ -104,7 +105,7 @@ public enum ApprovalChatCards {
             "sessionId": .string(sessionID),
             "role": .string("tool"),
             "content": .string(content),
-            "createdAt": .string(ISO8601DateFormatter().string(from: Date())),
+            "createdAt": .string(NativeTimestampFormat.plainZulu(Date())),
             "source": .string("approval"),
             "runId": .string("approval-card-\(record.id)"),
             "metadata": .object([
@@ -125,10 +126,8 @@ public enum ApprovalChatCards {
 
     static func publishTranscriptChanges(sessionID: String, mirrorID: String? = nil, dataRoot: URL) async {
         do {
-            try await ChatSessionIndexFile.recordTranscriptRewrite(sessionID: sessionID, mirrorID: mirrorID, dataRoot: dataRoot) { path in
-                if let read = DurableFiles.cachedJSONL(path, at: ContactThread.regularFileRevision(at: path)) { return read.rows.count }
-                return try ChatTranscriptLineCountCache.shared.count(at: path, recount: TurnRunner.countJSONLLines(at:))
-            }
+            try await ChatSessionIndexFile.recordTranscriptRewrite(sessionID: sessionID, mirrorID: mirrorID, dataRoot: dataRoot,
+                                                                   countMessages: StandingTranscripts.count(at:))
         } catch {
             nativeLog("[approval-chat-card] transcript generation bump failed: %@", error.localizedDescription)
         }

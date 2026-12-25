@@ -18,7 +18,7 @@ extension TranscriptFragment {
 
 final class TranscriptUserFragment: TranscriptFragment {
     private lazy var tag: (text: NSAttributedString, symbol: NSImage?)? = {
-        guard let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
+        guard beginsBubble, let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
         let automated = (paragraphAttributes[TranscriptKey.tagAutomated] as? NSNumber)?.boolValue == true
         let color = automated ? TranscriptInk.trouble : TranscriptLook.Mac.secondary
         let font = ShellType.appKit(ShellType.captionSize, weight: .medium)
@@ -30,28 +30,28 @@ final class TranscriptUserFragment: TranscriptFragment {
         return (text, symbol)
     }()
 
-    private lazy var note: NSAttributedString? = (paragraphAttributes[TranscriptKey.note] as? String).map {
+    private lazy var note: NSAttributedString? = ((endsBubble ? paragraphAttributes[TranscriptKey.note] : nil) as? String).map {
         NSAttributedString(string: $0, attributes: [.font: ShellType.appKit(ShellType.captionSize, weight: .medium),
                                                     .foregroundColor: TranscriptLook.Mac.secondary])
     }
 
-    override var topMargin: CGFloat { topGap + (tag == nil ? 0 : TranscriptLook.provenanceHeight) + TranscriptMetrics.bubblePadV }
-    override var bottomMargin: CGFloat { TranscriptMetrics.bubblePadV + (note == nil ? 0 : TranscriptLook.provenanceHeight) }
+    override var topMargin: CGFloat { beginsBubble ? topGap + (tag == nil ? 0 : TranscriptLook.provenanceHeight) + TranscriptMetrics.bubblePadV : 0 }
+    override var bottomMargin: CGFloat { endsBubble ? TranscriptMetrics.bubblePadV + (note == nil ? 0 : TranscriptLook.provenanceHeight) : 0 }
 
-    private var bubbleRect: CGRect { paddedInkRect(horizontal: TranscriptMetrics.bubblePadH, vertical: TranscriptMetrics.bubblePadV) }
+    private var bubbleRect: CGRect { bubble(horizontal: TranscriptMetrics.bubblePadH, vertical: TranscriptMetrics.bubblePadV) }
 
     private var tagRect: CGRect {
         guard let tag, bubbleRect != .zero else { return .zero }
         let size = tag.text.size()
         let symbolWidth = tag.symbol.map { $0.size.width + 4 } ?? 0
         let width = ceil(size.width + symbolWidth)
-        return CGRect(x: bubbleRect.maxX - width, y: bubbleRect.minY - TranscriptLook.provenanceHeight, width: width, height: ceil(size.height))
+        return CGRect(x: bubbleLabelX(bubbleRect, width: width), y: bubbleRect.minY - TranscriptLook.provenanceHeight, width: width, height: ceil(size.height))
     }
 
     private var noteRect: CGRect {
         guard let note, bubbleRect != .zero else { return .zero }
         let size = note.size()
-        return CGRect(x: bubbleRect.maxX - ceil(size.width), y: bubbleRect.maxY + 2, width: ceil(size.width), height: ceil(size.height))
+        return CGRect(x: bubbleLabelX(bubbleRect, width: ceil(size.width)), y: bubbleRect.maxY + 2, width: ceil(size.width), height: ceil(size.height))
     }
 
     override var renderingSurfaceBounds: CGRect {
@@ -60,9 +60,9 @@ final class TranscriptUserFragment: TranscriptFragment {
 
     override func draw(at point: CGPoint, in context: CGContext) {
         let corners = TranscriptMetrics.userCorners
-        fillBackground(bubbleRect, color: TranscriptInk.userBubble, stroke: TranscriptInk.contrastRim, at: point, in: context) {
-            TranscriptShapes.rounded($0, topLeft: corners.topLeading, topRight: corners.topTrailing,
-                                     bottomRight: corners.bottomTrailing, bottomLeft: corners.bottomLeading)
+        fillBubble(bubbleRect, color: TranscriptInk.userBubble, stroke: TranscriptInk.contrastRim, at: point, in: context) {
+            TranscriptShapes.rounded($0, topLeft: beginsBubble ? corners.topLeading : 0, topRight: beginsBubble ? corners.topTrailing : 0,
+                                     bottomRight: endsBubble ? corners.bottomTrailing : 0, bottomLeft: endsBubble ? corners.bottomLeading : 0)
         }
         if let tag {
             let rect = tagRect

@@ -8,13 +8,11 @@ import PersistenceCore
 public enum ApprovalActionText {
     public static func isInternalField(_ key: String) -> Bool {
         let key = key.lowercased()
-        return key.hasPrefix("__") || key == "id" || key == "ids"
-            || key.hasSuffix("_id") || key.hasSuffix("_ids")
-            || key.hasSuffix("id") || key.hasSuffix("ids")
+        return key.hasPrefix("__") || key.hasSuffix("id") || key.hasSuffix("ids")
     }
 
     public static func sentence(tool: String, input: [String: JSONValue] = [:]) -> String {
-        "Allow this: \(ApprovalWords.call(tool: tool, input: .object(input)).act)?"
+        "Allow this: \(ApprovalWords.act(tool: tool, input: .object(input)))?"
     }
 
     public static func reason(_ reason: String?, tool: String, input: [String: JSONValue] = [:]) -> String {

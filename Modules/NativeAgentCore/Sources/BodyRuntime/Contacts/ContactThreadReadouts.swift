@@ -7,7 +7,7 @@ import NativeAgentCore
 import Synchronization
 import ProviderRouting
 import os
-// Blueprint: | `ContactThreadReadouts.swift` | Root-scoped contact and independent helper watches; checked in-memory publication feeds the Helpers face |
+// Blueprint: | `ContactThreadReadouts.swift` | Root-scoped contact and independent helper watches: an act is read for only when it names a contact or is a helper's run, a saved conversation only when it is a contact's, its newest page only while someone looks at that contact's thread, and all of it once they read further back; checked in-memory publication feeds the Helpers face |
 
 @MainActor @Observable
 final class ContactFlightReadout {
@@ -88,10 +88,10 @@ public final class ContactThreadReadouts {
 
     public private(set) var contacts: [AgentContactPresentation] = []
     public private(set) var lines: [String: [AgentContactThreadLine]] = [:]
-    public private(set) var otherRooms: [OtherRoomExchange] = []
-    public private(set) var otherRoomFailures: [String] = []
     public private(set) var waiting: Set<String> = []
-    public private(set) var status: [String: AgentConversationDelivery] = [:]
+    public private(set) var unread: [String: String] = [:]
+    public private(set) var ledgerIssue: String?
+    var latestFlights: [String: AgentContactFlight] { flights }
     @ObservationIgnored private var flights: [String: AgentContactFlight] = [:]
     @ObservationIgnored private var flightSlots: [String: ContactFlightReadout] = [:]
     public private(set) var helpers: [BotsShelfRecord] = [] {
@@ -99,7 +99,10 @@ public final class ContactThreadReadouts {
             if contactsWatch != nil, oldValue.map(\.id) != helpers.map(\.id) { restartContacts() }
         }
     }
-    public private(set) var helperRuns: [UUID: Result<AgentContactThreads.HelperResults, WireFailure>] = [:]
+    private var reach: [String: AgentContactThreads.Reach] = [:]
+    @ObservationIgnored private var further: Set<String> = []
+    @ObservationIgnored private var looks: [UUID: String] = [:]
+    @ObservationIgnored private var looked: @MainActor () -> Void = {}
     public private(set) var loaded = false
     public private(set) var contactRefreshError: String?
     public private(set) var running: Set<UUID> = []
@@ -136,7 +139,7 @@ public final class ContactThreadReadouts {
                 }
                 var unattended: Bool?
                 var records = try await engine.botsShelfRead { unattended = $0 }
-                var checkedModels: [[String?]: Result<String, Error>] = [:]
+                var checkedModels: [[String?]: Result<ProviderTurnChoice, Error>] = [:]
                 for index in records.indices {
                     let bot = records[index].definition
                     if let problem = bot.modelChoiceProblem {
@@ -144,16 +147,16 @@ public final class ContactThreadReadouts {
                         continue
                     }
                     let key: [String?] = bot.modelPinned == true ? [bot.provider, bot.model, bot.reasoningEffort] : []
-                    let result: Result<String, Error>
+                    let result: Result<ProviderTurnChoice, Error>
                     if let checked = checkedModels[key] {
                         result = checked
                     } else {
-                        do { result = .success(try await BotChatContract.choice(for: bot, dataRoot: root).model) }
+                        do { result = .success(try await BotChatContract.choice(for: bot, dataRoot: root)) }
                         catch { result = .failure(error) }
                         checkedModels[key] = result
                     }
                     switch result {
-                    case .success(let model): records[index].followingModel = model
+                    case .success(let choice): records[index].choice = choice
                     case .failure(let error): records[index].modelChoiceIssue = String(describing: error)
                     }
                 }
@@ -181,7 +184,9 @@ public final class ContactThreadReadouts {
     }
 
     private typealias Snapshot = AgentContactThreads.Snapshot
-    private typealias ContactRead = (Snapshot, AgentContactThreads.Delta?, [UUID: Result<AgentContactThreads.HelperResults, WireFailure>]?)
+    private typealias ContactRead = (Snapshot, AgentContactThreads.Delta?)
+
+    public func issue(for id: String) -> String? { unread[id] ?? (id.hasPrefix("bot:") ? ledgerIssue : nil) }
 
     public nonisolated static func key(_ helper: UUID) -> String { AgentContactThreads.key(helper) }
 
@@ -201,36 +206,59 @@ public final class ContactThreadReadouts {
 
     public func partial(for id: String) -> String? { slot(id).partial }
 
-    func mobileThreads() throws -> [MobileAgentThread] {
-        if let issue = contactRefreshError { throw PartCallError(code: "contacts_unavailable", message: issue) }
-        guard loaded else { throw PartCallError(code: "contacts_unread", message: "Agent conversations are still being read.") }
-        return try AgentContactThreads.mobileThreads(snapshot: Snapshot(contacts: contacts, lines: lines, waiting: waiting,
-            status: status, flights: flights, helpers: helpers, otherRooms: otherRooms))
+    public func look(at contact: String, by looker: UUID) {
+        looks[looker] = contact
+        if !isRead(contact) { looked() }
+    }
+
+    func lookFurther(at contact: String) {
+        further.insert(contact)
+        if !isWhole(contact) { looked() }
+    }
+
+    public func lookAway(_ looker: UUID) {
+        guard let contact = looks.removeValue(forKey: looker) else { return }
+        if !looks.values.contains(contact) { further.remove(contact) }
+    }
+
+    func isRead(_ contact: String) -> Bool { reached(contact, .page) }
+
+    func isWhole(_ contact: String) -> Bool { reached(contact, .whole) }
+
+    private func reached(_ contact: String, _ wanted: AgentContactThreads.Reach) -> Bool {
+        loaded && (reach[contact].map { $0 >= wanted } == true || !contacts.contains { $0.id == contact })
+    }
+
+    func thread<Reading: Sendable>(_ contact: String, whole: Bool = false, _ read: @MainActor () -> Reading) async -> Reading {
+        start()
+        let looker = UUID()
+        look(at: contact, by: looker)
+        if whole { lookFurther(at: contact) }
+        defer { lookAway(looker) }
+        for await settled in Observations({ (whole ? self.isWhole(contact) : self.isRead(contact)) || self.contactRefreshError != nil }) where settled { break }
+        return read()
     }
 
     private static func watch(root: URL, helpers ids: [UUID], projection: @MainActor () -> ContactThreadReadouts?) async {
         var last: Snapshot
         do {
             guard let owner = projection() else { return }
-            last = Snapshot(contacts: owner.contacts, lines: owner.lines, waiting: owner.waiting, status: owner.status,
-                            flights: owner.flights, helpers: owner.helpers,
-                            otherRooms: owner.otherRooms, otherRoomFailures: owner.otherRoomFailures)
+            last = Snapshot(contacts: owner.contacts, lines: owner.lines, waiting: owner.waiting, unread: owner.unread, ledgerIssue: owner.ledgerIssue,
+                            flights: owner.flights)
         }
-        let paths = ["agents/peers.json", "agents/conversations.json", "agents/discovery.json", "agents/recipes/", "chat/sessions.json", "bots/definitions",
-                     "bots/shelf-index.json", "bots/run-queue.json", "agents/conversation-live.json",
-                     "agents/local-health.json", "agents/reply-reads.json"]
+        let paths = ["agents/peers.json", AgentConversationStore.relativePath, "agents/discovery.json", "agents/recipes/", "bots/definitions",
+                     "bots/shelf-index.json", "bots/run-queue.json", "agents/local-health.json"]
             + ids.map { "bots/\($0.uuidString)/run.lock" }
-        let liveFile = root.appendingPathComponent("agents/conversation-live.json").standardizedFileURL
-        let events = await EventDeadlinePhysiology.readEvents(paths: paths.map { root.appendingPathComponent($0) }.filter { $0 != liveFile },
+        let events = await EventDeadlinePhysiology.readEvents(paths: paths.map { root.appendingPathComponent($0) },
             directoryFiles: { directory in
                 if directory.standardizedFileURL == root.appendingPathComponent("bots/definitions", isDirectory: true).standardizedFileURL {
                     return try BotDefinitionStore(dataRoot: root).definitionFiles()
                 }
                 return try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).filter { $0.pathExtension == "json" }
             })
-        let liveEvents = await EventDeadlinePhysiology.readEvents(paths: [liveFile])
+        let talkEvents = await EventDeadlinePhysiology.readEvents(paths: [DataRootPaths.chatSessionIndex(in: root)])
         let (ticks, tick) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
-        let pending = Mutex((full: true, live: false, doors: true))
+        let pending = Mutex((full: true, live: false, doors: true, talked: false))
         let files = Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
@@ -239,18 +267,22 @@ public final class ContactThreadReadouts {
                         tick.yield()
                     }
                 }
-                for await _ in liveEvents.stream {
-                    pending.withLock { $0.live = true }
+                for await _ in talkEvents.stream {
+                    pending.withLock { $0.talked = true }
                     tick.yield()
                 }
                 group.cancelAll()
             }
         }
         let experienceChanges = Task {
-            for await _ in await ExperienceStore.at(root).changes() {
+            for await experience in await ExperienceStore.at(root).rows() where Self.namesContact(experience) {
                 pending.withLock { $0.full = true }
                 tick.yield()
             }
+        }
+        let moved = NotificationCenter.default.observeSynchronously(for: AgentConversationLives.DidChange.self) {
+            pending.withLock { $0.live = true }
+            tick.yield()
         }
         let ended = NotificationCenter.default.observeSynchronously(for: BotRunQueue.DidChange.self) {
             pending.withLock { $0.full = true; $0.doors = true }
@@ -264,56 +296,51 @@ public final class ContactThreadReadouts {
             pending.withLock { $0.full = true; $0.doors = true }
             tick.yield()
         }
+        projection()?.looked = {
+            pending.withLock { $0.full = true }
+            tick.yield()
+        }
         tick.yield()
         await withTaskCancellationHandler {
             for await _ in ticks {
                 guard let owner = projection() else { break }
                 guard !Task.isCancelled else { break }
-                guard pending.withLock({ $0.full || $0.live }) else { continue }
+                guard pending.withLock({ $0.full || $0.live || $0.talked }) else { continue }
                 let first = !owner.loaded
                 let retry = owner.contactRefreshError != nil
-                let (full, doors) = pending.withLock { state in
-                    defer { state = (false, false, false) }
-                    return (state.full || first || retry, state.doors || first || retry)
+                let (wasFull, wereDoors, live, talked) = pending.withLock { state in
+                    defer { state = (false, false, false, false) }
+                    return (state.full || first || retry, state.doors || first || retry, state.live, state.talked)
+                }
+                var full = wasFull, doors = wereDoors
+                if talked, !doors {
+                    let now = await Task.detached { try? AgentContactThreads.standing(root: root) }.value
+                    if now == nil || now != last.standing { (full, doors) = (true, true) }
+                    guard full || live else { continue }
                 }
                 let result = await owner.contactRead.read {
-                    do { return Result<ContactRead, Error>.success(try await Task.detached(priority: .userInitiated) { [last, contactOwner = owner
-                        .contactOwner, helpers = owner.helpers] in
+                    do { return Result<ContactRead, Error>.success(try await Task.detached(priority: .userInitiated) { [last, full, doors, contactOwner = owner
+                        .contactOwner,
+                        looked = Dictionary(owner.looks.values.map { ($0, owner.further.contains($0)) }, uniquingKeysWith: { $1 })] in
                         if !full, let flights = try AgentContactThreads.readFlights(root: root, last: last) {
                             var next = last
                             next.flights = flights
-                            let unread: [UUID: Result<AgentContactThreads.HelperResults, WireFailure>]? = nil
-                            return (next, AgentContactThreads.changes(from: last, to: next), unread)
+                            return (next, AgentContactThreads.changes(from: last, to: next))
                         }
-                        let snapshot = try await AgentContactThreads.read(root: root, contacts: contactOwner,
-                            refreshDoors: doors || !full)
-                        let next = snapshot
-                        let delta = AgentContactThreads.changes(from: last, to: next)
-                        var runs: [UUID: Result<AgentContactThreads.HelperResults, WireFailure>] = [:]
-                        for helper in helpers {
-                            do {
-                                runs[helper.id] = .success(try await AgentContactThreads.helperResults(helper, root: root,
-                                    representedResults: Set((next.lines[Self.key(helper.id)] ?? []).compactMap(\.resultID))))
-                            } catch {
-                                runs[helper.id] = .failure(WireFailure(code: "helper_history_unavailable",
-                                    message: "Could not read results for helper \(helper.definition.name) (\(helper.id.uuidString)).",
-                                    cause: error.localizedDescription, effects: .none))
-                            }
-                        }
-                        return (next, delta, runs)
+                        let next = try await AgentContactThreads.read(root: root, contacts: contactOwner,
+                            refreshDoors: doors || !full, extent: .looked(looked), last: last)
+                        return (next, AgentContactThreads.changes(from: last, to: next))
                     }.value) }
                     catch { return .failure(error) }
                 } publish: { result in
                     switch result {
-                    case .success(let (next, delta, runs)):
-                    let changed = delta != nil || runs.map { owner.helperRuns != $0 } == true || !owner.loaded || owner.contactRefreshError != nil
+                    case .success(let (next, delta)):
+                    let changed = delta != nil || !owner.loaded || owner.contactRefreshError != nil
                     if let delta {
-                        if let value = delta.otherRooms { owner.otherRooms = value }
-                        if let value = delta.otherRoomFailures { owner.otherRoomFailures = value }
                         if let value = delta.contacts { owner.contacts = value }
                         if let value = delta.lines { owner.lines = value }
                         if let value = delta.waiting { owner.waiting = value }
-                        if let value = delta.status { owner.status = value }
+                        if let value = delta.unread { (owner.unread, owner.ledgerIssue) = (value.contacts, value.ledger) }
                         if let value = delta.flights {
                             for id in Set(owner.flights.keys).union(value.keys) where owner.flights[id] != value[id] {
                                 owner.slot(id).update(value[id])
@@ -321,8 +348,9 @@ public final class ContactThreadReadouts {
                             owner.flights = value
                         }
                     }
-                    if let runs, owner.helperRuns != runs { owner.helperRuns = runs }
+                    if owner.reach != next.reach { owner.reach = next.reach }
                     if !owner.loaded { owner.loaded = true }
+                    if owner.looks.values.contains(where: { !(owner.further.contains($0) ? owner.isWhole($0) : owner.isRead($0)) }) { owner.looked() }
                     owner.contactRefreshError = nil
                     if changed { ContactsDidChange(root: root).post() }
                     case .failure(let error):
@@ -332,18 +360,23 @@ public final class ContactThreadReadouts {
                         ContactsDidChange(root: root).post()
                     }
                 }
-                if case .success(let (next, _, _)) = result {
+                if case .success(let (next, _)) = result {
                     last = next
                 }
             }
         } onCancel: { tick.finish() }
         files.cancel()
         await events.cancel()
-        await liveEvents.cancel()
+        await talkEvents.cancel()
         experienceChanges.cancel()
+        NotificationCenter.default.removeObserver(moved)
         NotificationCenter.default.removeObserver(ended)
         NotificationCenter.default.removeObserver(helpersChanged)
         NotificationCenter.default.removeObserver(dotChanged)
+    }
+
+    private nonisolated static func namesContact(_ experience: Experience) -> Bool {
+        experience.addressedTo.contains { $0.hasPrefix("bot:") || $0.hasPrefix("agent:") && $0 != "agent:self" }
     }
 
     public nonisolated static func firstLine(_ text: String) -> String {

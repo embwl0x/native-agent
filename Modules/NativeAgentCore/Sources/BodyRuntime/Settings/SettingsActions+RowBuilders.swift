@@ -1,4 +1,5 @@
 import MindCore
+import ProviderRouting
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
@@ -17,8 +18,8 @@ extension SettingsActions {
             read: { _ in .bool(try checkedBool(key, defaultOn, label: label)) },
             write: { _, value, context in
                 UserDefaults.standard.set(try boolValue(value, label), forKey: key)
-                if key == "voiceAutoRead" {
-                    NotificationCenter.default.post(TrustVoicePreferenceDidChange())
+                if key == "voiceAutoRead" || key == VoicePreference.quietKey {
+                    NotificationCenter.default.post(TrustVoicePreferenceDidChange(affectsPhone: key == VoicePreference.quietKey))
                 }
             }
         ).watchingDefaults(key)
@@ -44,7 +45,7 @@ extension SettingsActions {
         return value
     }
 
-    static func checkedBool(_ key: String, _ defaultOn: Bool, label: String) throws -> Bool {
+    public static func checkedBool(_ key: String, _ defaultOn: Bool, label: String) throws -> Bool {
         try checkedPreference(key, label: label, kind: "a Boolean",
             repair: "Choose on or off on its Settings page to repair it; the damaged value is kept aside then.") ?? defaultOn
     }
@@ -55,14 +56,14 @@ extension SettingsActions {
     ) -> QuietSetting {
         liveBool(
             id: id, page: page, label: label, key: key, defaultOn: defaultOn,
-            note: "Part of my inner life, so it runs only while that is on.",
+            note: "",
             apply: { appModel, enabled, context in
                 await appModel.setCognitionLane(lane, enabled: enabled)
-                if !NativeCognitionRuntime.innerLifeIsOn(defaults: .standard) {
+                if enabled, id != ReplyInfluence.voice.key, !NativeCognitionRuntime.innerLifeIsOn(defaults: .standard) {
                     context.detail.record("suspended", .string("Saved; it waits while settings.inner_life is off and resumes as set."))
                 }
             }
-        ).ownedByMind()
+        ).userRaises()
     }
 
     @MainActor
@@ -79,15 +80,6 @@ extension SettingsActions {
             throw QuietSettingError.unavailable(
                 "\(label) was not saved: the memory policy write did not take. Check \(AppToolExecutor.doorDoctor), then try again.")
         }
-    }
-
-    @MainActor
-    static func notificationsMasterOn(_ appModel: any SettingsHost) async -> Bool? {
-        let root = appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-        guard let raw = try? await TrustCenter(dataRoot: root).loadTrustPolicyChecked() else {
-            return nil
-        }
-        return TrustCenter.inboxEnabled(in: raw)
     }
 
     static func posture(
@@ -110,7 +102,7 @@ extension SettingsActions {
         write: @escaping @MainActor @Sendable (any SettingsHost, JSONValue, QuietSettingWrite) async throws -> Void
     ) -> QuietSetting {
         let users: @MainActor @Sendable (any SettingsHost, JSONValue, Turn) async -> QuietSettingError? = { host, value, turn in
-            raises(host, await read(host), value) ? await usersCall("Changing \(label) to \(value.scalarText ?? "that")", "Trust → \(label)", setting: id,
+            raises(host, await read(host), value) ? await usersCall("Changing \(label) to \(value.scalarText ?? "that")", trustPlace(id), setting: id,
                 value: value, dataRoot: host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: turn) : nil
         }
         return QuietSetting(
@@ -126,13 +118,6 @@ extension SettingsActions {
 
 
     static func macControlVerb(
-        id: String, label: String, field: MacControlPolicyWireSnapshot.CodingKeys,
-        get: @escaping @Sendable (MacControlPolicyWireSnapshot) -> Bool
-    ) -> QuietSetting {
-        macControlVerbRow(id: id, label: label, field: field, get: get).onTab("mac")
-    }
-
-    private static func macControlVerbRow(
         id: String, label: String, field: MacControlPolicyWireSnapshot.CodingKeys,
         get: @escaping @Sendable (MacControlPolicyWireSnapshot) -> Bool
     ) -> QuietSetting {
@@ -152,7 +137,7 @@ extension SettingsActions {
                         + "cannot be changed.")
                 }
                 let setting = "trust.mac_control_\(id)"
-                let raise = await usersCall("Turning \(label) on", "Trust → Mac → \(label)", setting: setting, value: value,
+                let raise = await usersCall("Turning \(label) on", trustPlace(setting), setting: setting, value: value,
                                             dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: context.turn)
                 try await saveMacControl(appModel, field: field, enabled: enabled, label, guardedByLockedPolicy: { locked in
                     let policy = locked["macControlPolicy"]?.objectValue
@@ -160,7 +145,13 @@ extension SettingsActions {
                     if enabled, let raise, policy?[master] != .bool(true) || policy?[field.rawValue] != .bool(true) { throw raise }
                 })
             }
-        )
+        ).onTab("mac")
+    }
+
+    static func macControlPatch(_ field: MacControlPolicyWireSnapshot.CodingKeys, enabled: Bool) -> [String: Any] {
+        var block: [String: Any] = [field.rawValue: enabled]
+        if enabled, field != .enabled { block[MacControlPolicyWireSnapshot.CodingKeys.enabled.rawValue] = true }
+        return ["macControlPolicy": block]
     }
 
     @MainActor
@@ -168,11 +159,9 @@ extension SettingsActions {
         _ appModel: any SettingsHost, field: MacControlPolicyWireSnapshot.CodingKeys, enabled: Bool, _ label: String,
         guardedByLockedPolicy: (@Sendable ([String: JSONValue]) throws -> Void)?
     ) async throws {
-        var block: [String: Any] = [field.rawValue: enabled]
-        if enabled, field != .enabled { block[MacControlPolicyWireSnapshot.CodingKeys.enabled.rawValue] = true }
         do {
             let saved = try await TrustPolicyToolWriter.applyTrustPolicyPatch(
-                body: ["macControlPolicy": block],
+                body: macControlPatch(field, enabled: enabled),
                 dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
                 guardedByLockedPolicy: guardedByLockedPolicy)
             guard saved.macControlPolicy != nil else {

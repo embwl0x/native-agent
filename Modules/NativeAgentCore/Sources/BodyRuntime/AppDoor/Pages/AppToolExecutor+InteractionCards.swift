@@ -39,9 +39,7 @@ extension AppToolExecutor {
         let dataRoot: URL
         let sessionID: String
         let current: InlineInteraction
-        let posture: QuietPosture
         let route: InteractionControlRoute?
-        let value: String
         let choice: String
     }
 
@@ -80,7 +78,7 @@ extension AppToolExecutor {
         var found: InlineInteraction?
         do {
             found = openSession.isEmpty ? nil
-                : try await self.interactions.interaction(id: id, sessionID: openSession)
+                : try? await self.interactions.interaction(id: id, sessionID: openSession)
             if found == nil {
                 let raisedIn = try await InlineInteractionDelivery.pointer(id: "interaction:\(id)", dataRoot: dataRoot).sessionID
                 sessionID = raisedIn
@@ -164,11 +162,10 @@ extension AppToolExecutor {
             ))
         }
 
-        let value = JSONValue.trimmedStringOrEmpty(input["value"])
         let choice = JSONValue.trimmedStringOrEmpty(input["choice"])
         if action == "decline" {
             return .success(CardPlan(appModel: appModel, dataRoot: dataRoot, sessionID: sessionID, current: current,
-                                     posture: posture, route: nil, value: value, choice: choice))
+                                     route: nil, choice: choice))
         }
         let descriptor = await InlineInteractionCoordinator.descriptor(for: current, dataRoot: dataRoot)
         let route = Self.route(
@@ -177,8 +174,7 @@ extension AppToolExecutor {
         )
         if case .needsGlass(let reason) = route {
             return refuse(await interactionReceipt(
-                current, action: action, status: "needs_glass",
-                posture: posture, surface: surface, dataRoot: dataRoot,
+                current, status: "needs_glass", dataRoot: dataRoot,
                 extra: ["reason": .string(reason)]
             ))
         }
@@ -190,7 +186,7 @@ extension AppToolExecutor {
                 """))
         }
         return .success(CardPlan(appModel: appModel, dataRoot: dataRoot, sessionID: sessionID, current: current,
-                                 posture: posture, route: route, value: value, choice: choice))
+                                 route: route, choice: choice))
     }
 
     @MainActor
@@ -202,20 +198,14 @@ extension AppToolExecutor {
         case .success(let ready): plan = ready
         }
         let (appModel, dataRoot, sessionID, current) = (plan.appModel, plan.dataRoot, plan.sessionID, plan.current)
-        let (value, choice) = (plan.value, plan.choice)
+        let choice = plan.choice
         let id = Self.cardID(input)
-        let rawAction = JSONValue.trimmedStringOrEmpty(input["action"]).lowercased()
-        let action = rawAction.isEmpty ? "primary" : rawAction
-        var effective = plan.posture
         guard let route = plan.route else {
             do {
                 let declined = try await self.interactions.decline(
                     id: id, sessionID: sessionID,
                     expectedRevision: current.revision, byAgent: true, turn: turn)
-                return await interactionReceipt(
-                    declined, action: action, status: "ok",
-                    posture: effective, surface: surface, dataRoot: dataRoot
-                )
+                return await interactionReceipt(declined, status: "ok", dataRoot: dataRoot)
             } catch {
                 return Self.cardTransitionFailure("not_settled", error, id: id)
             }
@@ -261,12 +251,10 @@ extension AppToolExecutor {
                     + "\(authority) was not changed. The user answers this card on the glass."
                 )
                 return await interactionReceipt(
-                    pending, action: action, status: "needs_glass",
-                    posture: atMutation ?? effective, surface: surface, dataRoot: dataRoot,
+                    pending, status: "needs_glass", dataRoot: dataRoot,
                     extra: ["reason": .string(reason)]
                 )
             }
-            effective = atMutation ?? effective
         }
 
         var selection: String? = current.target
@@ -315,11 +303,8 @@ extension AppToolExecutor {
                 note: note,
                 byAgent: true, turn: turn)
             return await interactionReceipt(
-                settled, action: action,
-                status: settled.state.failureReason == nil ? "ok" : "failed",
-                posture: effective, surface: surface, dataRoot: dataRoot,
-                extra: (value.isEmpty ? [:] : ["value": JSONValue.string("[redacted]")])
-                    .merging(grant.map { ["grant_outcome": $0.receipt] } ?? [:]) { a, _ in a }
+                settled, status: settled.state.failureReason == nil ? "ok" : "failed", dataRoot: dataRoot,
+                extra: grant.map { ["grant_outcome": $0.receipt] } ?? [:]
             )
         } catch {
             return Self.interactionFailure(
@@ -368,8 +353,8 @@ extension AppToolExecutor {
             }
             let failure = after.continuationFailure ?? after.state.failureReason
             let words = failure ?? after.state.words
-            return .object(["status": .string(failure == nil ? "ok" : "failed"), "interaction_id": .string(id),
-                            "state": .string(after.state.name), "answered_by": .string("person"), "detail": .string(words)])
+            return try ApprovalCard(interactionID: id, cardState: after.state.name, detail: words)
+                .answer(status: failure == nil ? "ok" : "failed", ["decided_by": .string("person")])
         } catch {
             return Self.cardTransitionFailure("not_settled", error, id: id)
         }

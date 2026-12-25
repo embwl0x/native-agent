@@ -4,7 +4,7 @@ import OSLog
 import Foundation
 import Observation
 import NativeAgentShared
-// Blueprint: | `TranscriptDocumentController+Interactions.swift` | Reading line and offset across conversation switches, hit testing, hover, reveal, find and message actions |
+// Blueprint: | `TranscriptDocumentController+Interactions.swift` | Reading line and offset across conversation switches, hit testing, hover, reveal and message actions |
 
 extension TranscriptDocumentController {
     private func hit(atViewPoint point: NSPoint) -> (fragment: NSTextLayoutFragment, block: Int)? {
@@ -15,11 +15,12 @@ extension TranscriptDocumentController {
         return (fragment, block)
     }
 
+    func block(atViewPoint point: NSPoint) -> Int? { hit(atViewPoint: point)?.block }
+
     private func actionable(_ block: TranscriptBlock) -> TranscriptMessageReference? {
         guard block.allowsMessageActions else { return nil }
         guard ["user", "assistant", "system"].contains(block.role) else { return nil }
-        return TranscriptMessageReference(session: sessionID, id: block.messageID, role: block.role,
-            action: data.actions.first { $0.message == block.messageID })
+        return TranscriptMessageReference(session: sessionID, id: block.messageID, role: block.role)
     }
 
     func menuTarget(atViewPoint point: NSPoint) -> TranscriptMenuTarget? {
@@ -27,7 +28,7 @@ extension TranscriptDocumentController {
         let block = shown.blocks[hit.block]
         var code: String?
         if case .code = block.kind { code = block.id }
-        return TranscriptMenuTarget(message: actionable(block), codeBlockID: code)
+        return TranscriptMenuTarget(message: actionable(block), codeBlockID: code, thing: hand == nil ? nil : thing(hit.block))
     }
 
     func toggleFold(atViewPoint point: NSPoint) -> Bool {
@@ -38,57 +39,116 @@ extension TranscriptDocumentController {
     }
 
 
+    func block(of asked: TranscriptReveal) -> String? { asked.spot?.block ?? asked.held.flatMap { standing(for: $0) } }
+
     func reveal(_ asked: TranscriptReveal) {
         guard asked.session == sessionID else { return }
+        var asked = asked
+        if asked.readAnswer {
+            guard holdsConversation else { pendingReveal = nil; return }
+            if let turn = asked.answerTurn, let said = held?.notice?.said, said.id == turn { asked.message = said.message }
+            guard isActive, isDrawn else { pendingReveal = asked; return }
+        }
         pendingPlace = nil
-        if completeDocument, shown.blocks.isEmpty { revealMissing(); return }
-        guard !pendingOpen, holdsWhole(asked.message) else { pendingReveal = asked; return }
+        guard !pendingOpen, holdsWhole(asked.message) else {
+            pendingReveal = asked
+            reachHistory()
+            return
+        }
         pendingReveal = nil
-        let positions = shown.blocks.indices.filter { shown.blocks[$0].messageID == asked.message }
-        guard let first = positions.first else {
-            if completeDocument { revealMissing() }
-            else {
+        let sought = self.block(of: asked)
+        guard sought.map({ holdBlock($0) }) ?? holdMessage(asked.message, saying: asked.passage) else {
+            if knowsMessage(asked.message) {
+                showToast("That message couldn’t be shown.")
+                handle?.above.stay()
+            } else {
                 pendingReveal = asked
-                requestEarlier()
+                reachHistory()
             }
             return
         }
-        let text = storage.string as NSString
-        var position = first
-        var landing = NSRange(location: start(first), length: lengths[first])
-        if let passage = asked.passage, !passage.isEmpty {
-            for candidate in positions {
-                let found = text.range(of: passage, options: .caseInsensitive,
-                                       range: NSRange(location: start(candidate), length: lengths[candidate]))
-                if found.location != NSNotFound { position = candidate; landing = found; break }
-            }
+        if asked.readAnswer { return readAnswer(asked) }
+        guard let position = sought.map({ index[$0] }) ?? shown.blocks.firstIndex(where: { block in
+            if case .hand = block.kind { return false }
+            return block.messageID == asked.message
+        }) else {
+            handle?.above.stay()
+            return
         }
-        if let group = shown.blocks[position].foldGroup, !folds.openFolds.contains(group) { setFold(group, open: true) }
-        guard let location = location(at: landing.location) else { pendingReveal = asked; return }
+        let spoken = asked.passage.flatMap(FindWords.init).flatMap { said(asked.message, $0) }
+        let landing = asked.spot.flatMap { self.landing(on: $0, at: position) }
+            ?? asked.held.flatMap { self.landing(on: $0, at: position) }
+            ?? spoken ?? FindLanding(range: NSRange(location: start(position), length: lengths[position]), depth: 0.5, passage: "")
+        guard let block = block(atCharacter: landing.range.location) else { return }
+        if let group = shown.blocks[block].foldGroup, !folds.openFolds.contains(group) { setFold(group, open: true) }
+        guard let location = location(at: landing.range.location) else { pendingReveal = asked; return }
         layout.ensureLayout(for: NSTextRange(location: location))
         guard let frame = layout.textLayoutFragment(for: location)?.layoutFragmentFrame else { pendingReveal = asked; return }
-        readerMove {
-            let reading = clip.bounds.height - scrollView.contentInsets.top - scrollView.contentInsets.bottom
-            scroll(toOriginY: frame.midY + textView.textContainerOrigin.y - scrollView.contentInsets.top - reading / 2)
-            layout.textViewportLayoutController.layoutViewport()
+        if let depth = asked.depth {
+            readerMove { shiftScroll(by: frame.minY + textView.textContainerOrigin.y - readingTop - depth) }
+            handle?.above.opened()
+            return
         }
-        if textView.window != nil { textView.showFindIndicator(for: landing) }
+        handle?.above.land()
+        var middle = frame.minY + frame.height * landing.depth
+        if case .attachment = shown.blocks[block].kind {
+            finding.corrects = asked.spot
+            if let landed = finding.landed, landed.spot == asked.spot { middle = frame.minY + landed.frame.midY }
+        } else if let line = rects(of: landing.range).first { middle = line.midY }
+        middle += textView.textContainerOrigin.y
+        let there = shown.blocks[block]
+        if let spot = asked.spot {
+            findMove(middle)
+            handle?.find.landed(on: spot, saying: landing.passage)
+        } else {
+            readerMove { center(middle) }
+            if let held = asked.held { seekRow(of: held, in: there) }
+            if textView.window != nil { textView.showFindIndicator(for: landing.range) }
+        }
+    }
+
+    private func said(_ message: String, _ words: FindWords) -> FindLanding? {
+        for position in shown.blocks.indices where shown.blocks[position].messageID == message {
+            let block = NSRange(location: start(position), length: lengths[position])
+            if let found = words.first(in: (storage.string as NSString).substring(with: block)) {
+                return FindLanding(range: NSRange(location: block.location + found.location, length: found.length), depth: 0.5, passage: "")
+            }
+        }
+        return nil
     }
 
     func restorePlace() {
         guard let place = pendingPlace, !pendingOpen else { return }
-        guard let position = index[place.line.id], shown.blocks[position].messageID == place.message,
-              shown.blocks[position].foldGroup.map({ folds.openFolds.contains($0) }) != false,
-              !hiddenLive.contains(place.line.id), let location = location(at: start(position)) else { return }
+        let arrived = isDrawnWhole && held?.seeks(place.openingMessageID) != true
+        guard let stand = block(standingFor: place.line.id) ?? (arrived ? firstVisible(of: place.message) : nil) else {
+            if arrived { leavePlace() }
+            return
+        }
+        guard !hiddenLive.contains(stand.id) else { return }
+        guard holdBlock(stand.id), let position = index[stand.id], let location = location(at: start(position)) else {
+            if arrived { pendingPlace = nil }
+            return
+        }
         layout.ensureLayout(for: NSTextRange(location: location))
         guard restore(place.line, at: position) else { return }
         following = false
         moving { layout.textViewportLayoutController.layoutViewport() }
-        guard !historyHeightOwed, pageRows != nil || completeDocument else { return }
+        guard !historyHeightOwed, arrived else { return }
         pendingPlace = nil
         following = reachesEnd ?? false
         positionLog.debug("restored block=\(position) top=\(self.readingTop) height=\(self.textView.frame.height) following=\(self.following)")
         if following { landAtEnd() }
+        didMove()
+    }
+
+    private func firstVisible(of message: String) -> TranscriptBlock? {
+        knownBlocks(ofMessage: message).first { block in block.foldGroup.map { folds.openFolds.contains($0) } != false }
+    }
+
+    private func leavePlace() {
+        pendingPlace = nil
+        handle?.places[sessionID] = nil
+        following = reachesEnd ?? false
         didMove()
     }
 
@@ -100,57 +160,83 @@ extension TranscriptDocumentController {
     }
 
     func revealMissing() {
+        if let asked = pendingReveal, asked.readAnswer { Aloud.answers.dismiss(asked.message, in: sessionID) }
         pendingReveal = nil
+        handle?.above.stay()
         showToast("That message is no longer in this conversation.")
     }
 
     func revealIfAsked() {
-        if let asked = pendingReveal, !pendingOpen, shown.blocks.contains(where: { $0.messageID == asked.message }) {
+        guard let asked = pendingReveal else { return }
+        if let turn = asked.answerTurn, let said = held?.notice?.said, turn == said.id, said.message != asked.message {
             reveal(asked)
-        }
+        } else if !pendingOpen, knowsMessage(asked.message) { reveal(asked) } else { reachHistory() }
+    }
+
+    func standAtNewest(on message: String?) {
+        pendingPlace = nil
+        seeksUnread = false
+        following = true
+        goToLatest()
+        answer = message
+        guard message != nil, !pendingOpen else { return }
+        landAtEnd()
+        didMove()
     }
 
     func goToLatest() {
-        guard !pendingOpen else { return }
+        guard !pendingOpen, reaches(holdLatest(), or: "The newest message couldn’t be shown") else { return }
         following = true
+        answer = nil
         readerMove { landAtEnd() }
+        handle?.above.land()
     }
 
-    func find(_ action: NSTextFinder.Action) {
-        withCompleteDocument { [weak self] in
-            guard let self, self.pageVisible else { return }
-            if action == .showFindInterface { self.textView.window?.makeFirstResponder(self.textView) }
-            self.textView.findInCompleteDocument(action)
-        }
+    func reaches(_ held: Bool, or failure: String) -> Bool {
+        if held { return true }
+        showToast(failure + ".")
+        return false
+    }
+
+    func endConversation(startingWith session: String) {
+        speechChanges?.cancel()
+        speechChanges = nil
+        model.take(session)
     }
 
     func withCompleteDocument(_ action: @escaping @MainActor () -> Void) {
         if completeDocument { action(); return }
         completeActions.append(action)
         model.waitingForCompleteDocument = true
-        requestEarlier()
+        reachAll()
+    }
+
+    func withStart(_ action: @escaping @MainActor () -> Void) {
+        if isDrawnWhole, !missesStart { action(); return }
+        startActions.append(action)
+        model.waitingForCompleteDocument = true
+        held?.reach(.row(0))
     }
 
     var hasPendingDocumentCommand: Bool { !completeActions.isEmpty }
-
-    func requestEarlier() {
-        guard !quiet, !completeDocument, let pageRows, requestedPage == nil, model.pressIssue == nil else { return }
-        requestedPage = pageRows
-        let command = hasPendingDocumentCommand || pendingReveal != nil
-        model.waitingForCompleteDocument = command
-        send(.transcriptReceipt(reader: readerID, receipt: .earlier(forCommand: command)))
-    }
+    var asksForMore: Bool { hasPendingDocumentCommand || !startActions.isEmpty || unreadRow != nil }
+    var asksForHistory: Bool { asksForMore || pendingReveal != nil }
 
     func cancelHistoryCommands() {
-        requestedPage = nil
         openingActions.removeAll()
+        startActions.removeAll()
         completeActions.removeAll()
         pendingReveal = nil
+        unreadRow = nil
+        handle?.above.stay()
         model.waitingForCompleteDocument = false
     }
 
     func hover(atViewPoint point: NSPoint?) {
         guard !model.barHovered else { return }
+        let point = handle?.above.isOpen == true ? nil : point
+        let open = point.flatMap { hint(atViewPoint: $0) }
+        if model.openWords != open { model.openWords = open }
         if let point, let reach = hoverReach, model.hover != nil, reach.contains(point.y), !meetsTurnLine(reach) { return }
         guard let point, let hit = hit(atViewPoint: point) else {
             setHover(nil, code: nil)
@@ -173,7 +259,8 @@ extension TranscriptDocumentController {
         }
         var last = hit.block
         while last + 1 < shown.blocks.count, shown.blocks[last + 1].messageID == message.id { last += 1 }
-        guard let location = location(at: start(last)), let fragment = layout.textLayoutFragment(for: location) else {
+        while last > hit.block, let group = shown.blocks[last].foldGroup, !folds.openFolds.contains(group) { last -= 1 }
+        guard let frame = blockFrame(last) else {
             setHover(nil, code: code)
             return
         }
@@ -181,9 +268,10 @@ extension TranscriptDocumentController {
             setHover(nil, code: code)
             return
         }
-        var seatsRight = false
-        if case .user = shown.blocks[hit.block].kind { seatsRight = true }
-        let bottom = fragment.layoutFragmentFrame.maxY + origin.y
+        let seatsRight: Bool
+        if case .user = shown.blocks[hit.block].kind { seatsRight = !TranscriptDirection.rightToLeft }
+        else { seatsRight = TranscriptDirection.rightToLeft }
+        let bottom = frame.maxY + origin.y
         guard !meetsTurnLine(bottom...(bottom + NativeAgentShellLayout.hoverBarStrip)) else {
             setHover(nil, code: code)
             return
@@ -200,7 +288,7 @@ extension TranscriptDocumentController {
         hover(atViewPoint: textView.visibleRect.contains(point) ? point : nil)
     }
 
-    private func hostPoint(_ point: NSPoint) -> CGPoint {
+    func hostPoint(_ point: NSPoint) -> CGPoint {
         let converted = textView.convert(point, to: scrollView)
         return CGPoint(x: converted.x, y: scrollView.isFlipped ? converted.y : scrollView.bounds.height - converted.y)
     }
@@ -212,31 +300,64 @@ extension TranscriptDocumentController {
     }
 
 
-    func canRegenerate(_ message: TranscriptMessageReference) -> Bool { message.action?.canRetry == true }
+    func canRegenerate(_ message: TranscriptMessageReference) -> Bool { data.retries.contains(message.id) }
 
     func isReading(_ message: TranscriptMessageReference) -> Bool {
-        guard let id = model.speechOperation else { return false }
-        return appModel?.face.slot(.voice(id)).select("speaking", as: VoiceFace.self) {
-            $0?.message == message.id && $0?.phase == .speaking
-        } == true
+        model.speechStarting == message.id || speechOperations(message.id).contains { operation in
+            appModel?.face.slot(.voice(operation)).select("speaking", as: VoiceFace.self) {
+                $0?.message == message.id && $0?.phase == .speaking
+            } == true
+        }
     }
 
-    private func holdsWhole(_ id: String) -> Bool { completeDocument || pageRows != nil || shown.blocks.first?.messageID != id }
+    private var spokenReply: String? {
+        for operation in [model.speechOperation, held?.rows.last.flatMap { UUID(uuidString: $0.id) }].compactMap(\.self) {
+            if let message = appModel?.face.slot(.voice(operation)).select("spoken", as: VoiceFace.self, {
+                $0?.phase == .speaking ? $0?.message : nil
+            }) { return message }
+        }
+        return nil
+    }
 
-    private func messageText(_ id: String, markdown: Bool) -> String? {
+    private func speechOperations(_ message: String) -> [UUID] {
+        [UUID(uuidString: message), model.speechOperation].compactMap(\.self)
+    }
+
+    func stepThings(_ message: String) async throws -> [FaceResolvedAttachment] {
+        try await things(.readStepThings(session: sessionID, message: message))
+    }
+
+    func things(_ act: FaceAct) async throws -> [FaceResolvedAttachment] {
+        guard let client = appModel?.client else {
+            throw PartCallError(code: "window_connecting", message: "This window is still connecting. Try again in a moment.")
+        }
+        switch try await client.act(act) {
+        case .attachments(let things): return things
+        case .failed(let failure), .refused(let failure): throw failure
+        default: throw TranscriptFaceReply.unexpected
+        }
+    }
+
+    func holdsWhole(_ id: String) -> Bool { completeDocument || pageRows != nil || oldestKnown?.messageID != id }
+
+    private func messageText(_ id: String, markdown: Bool, to use: String) -> String? {
+        guard reaches(holdWholeMessage(id), or: "The whole message couldn’t be drawn, so there is nothing to " + use)
+        else { return nil }
         let positions = shown.blocks.indices.filter { shown.blocks[$0].messageID == id }
-        return text(for: positions.map { NSRange(location: start($0), length: lengths[$0]) }, markdown: markdown)
+        if let text = text(for: positions.map { NSRange(location: start($0), length: lengths[$0]) }, markdown: markdown) { return text }
+        showToast("No visible message text to " + use + ".")
+        return nil
     }
 
     func copyMessage(_ id: String) {
         guard holdsWhole(id) else { openingActions.append { [weak self] in self?.copyMessage(id) }; return }
-        guard let text = messageText(id, markdown: false) else { showToast("No visible message text to copy."); return }
+        guard let text = messageText(id, markdown: false, to: "copy") else { return }
         showToast(MacClipboard.copy(text) ? "Copied" : MacClipboard.copyFailure)
     }
 
     func copyMarkdown(_ id: String) {
         guard holdsWhole(id) else { openingActions.append { [weak self] in self?.copyMarkdown(id) }; return }
-        guard let text = messageText(id, markdown: true) else { showToast("No visible message text to copy."); return }
+        guard let text = messageText(id, markdown: true, to: "copy") else { return }
         showToast(MacClipboard.copy(text) ? "Copied as Markdown" : MacClipboard.copyFailure)
     }
 
@@ -245,24 +366,59 @@ extension TranscriptDocumentController {
         showToast(MacClipboard.copy(text.replacingOccurrences(of: "\u{2028}", with: "\n")) ? "Copied" : MacClipboard.copyFailure)
     }
 
-    func readAloud(_ id: String) {
-        guard let client = appModel?.client else { return }
-        let operation = UUID(), session = sessionID
-        model.speechOperation = operation
-        observeSpeech(operation)
-        Task {
-            do {
-                try TranscriptFaceReply.success(try await client.act(.voice(.speak(
-                    id: operation, session: session, message: id, text: ""))))
-            } catch { showToast(error.localizedDescription) }
+    func codeCopyActions() -> [NSAccessibilityCustomAction] {
+        let codes = shown.blocks[viewportPositions].filter { block in
+            if case .code = block.kind { return true }
+            return false
+        }
+        return codes.enumerated().map { place, block in
+            NSAccessibilityCustomAction(name: codes.count == 1 ? "Copy code" : "Copy code \(place + 1) of \(codes.count)") { [weak self] in
+                self?.copyCode(block.id)
+                return self != nil
+            }
         }
     }
 
-    func stopReading() {
-        guard let client = appModel?.client, let operation = model.speechOperation else { return }
+    func replyReadingActions() -> [NSAccessibilityCustomAction] {
+        let session = sessionID
+        guard isActive, let held else { return [] }
+        var targets = readingActions(above: readingBottom) { id in
+            id != held.live?.id && held.rows.last(where: { $0.id == id })?.content.trimmedNonEmpty != nil
+        }
+        if let spoken = model.speechStarting ?? spokenReply, !targets.contains(where: { $0.id == spoken }) { targets.append((spoken, "Stop reading")) }
+        return targets.map { id, name in
+            let message = TranscriptMessageReference(session: session, id: id, role: "assistant")
+            let reading = isReading(message)
+            return NSAccessibilityCustomAction(name: reading ? "Stop reading" : name) { [weak self] in
+                guard let self, sessionID == session, isActive, isReading(message) == reading else { return false }
+                if reading { stopReading(id) } else { readAloud(id) }
+                return true
+            }
+        }
+    }
+
+    func readAloud(_ id: String) {
+        guard let client = appModel?.client else { return }
+        let operation = UUID(uuidString: id) ?? UUID(), session = sessionID
+        model.speechOperation = operation
+        model.speechStarting = id
+        observeSpeech(operation)
+        Task {
+            defer { if model.speechStarting == id { model.speechStarting = nil } }
+            do {
+                try TranscriptFaceReply.success(try await client.act(.voice(.speak(
+                    id: operation, session: session, message: id, text: ""))))
+            } catch { showToast(error.localizedDescription, from: session) }
+        }
+    }
+
+    func stopReading(_ id: String) {
+        guard let client = appModel?.client, let operation = speechOperations(id).first else { return }
+        let session = sessionID
+        model.speechStarting = nil
         Task {
             do { try TranscriptFaceReply.success(try await client.act(.voice(.stopSpeech(id: operation)))) }
-            catch { showToast(error.localizedDescription) }
+            catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
@@ -289,44 +445,40 @@ extension TranscriptDocumentController {
         let session = sessionID
         Task {
             do { try TranscriptFaceReply.success(try await client.act(.regenerate(session: session, message: id, choice: choice))) }
-            catch { showToast(error.localizedDescription) }
+            catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
     func remember(_ id: String) {
         guard holdsWhole(id) else { openingActions.append { [weak self] in self?.remember(id) }; return }
-        guard let client = appModel?.client, let text = messageText(id, markdown: false) else {
-            showToast("No visible message text to remember.")
-            return
-        }
+        guard let client = appModel?.client, let text = messageText(id, markdown: false, to: "remember") else { return }
+        let session = sessionID
         Task {
             do {
                 let reply = try await client.act(.remember(text: text))
                 try TranscriptFaceReply.success(reply)
                 guard case .acknowledged = reply else { throw TranscriptFaceReply.unexpected }
-                showToast("Remembered")
-            } catch { showToast(error.localizedDescription) }
+                showToast("Remembered", from: session)
+            } catch { showToast(error.localizedDescription, from: session) }
         }
     }
 
     func revise(_ id: String) {
         guard holdsWhole(id) else { openingActions.append { [weak self] in self?.revise(id) }; return }
-        guard let text = messageText(id, markdown: true) else { showToast("No visible message text to revise."); return }
+        guard let text = messageText(id, markdown: true, to: "revise") else { return }
         model.revising = TranscriptRevision(session: sessionID, id: id, text: text)
     }
 
     func sendRevision(_ revision: TranscriptRevision, text: String) async throws {
         guard let appModel else { throw WireFailure(code: "face_unavailable", message: "The app is not connected.", cause: nil, effects: .none) }
-        _ = try await appModel.chatAct(.revise(session: revision.session, message: revision.id, from: revision.text, text: text))
+        let held = appModel.hands[revision.session].reserve()
+        _ = try await appModel.checkedFaceAct(.revise(session: revision.session, message: revision.id, from: revision.text, text: text, inHand: held?.thing))
+        held?.went()
     }
 
     func showData(_ id: String) {
-        model.dataMessage = TranscriptMessageReference(session: sessionID, id: id, role: "", action: nil)
+        model.dataMessage = TranscriptMessageReference(session: sessionID, id: id, role: "")
     }
 
-    func showToast(_ text: String) { model.show(text) }
-
-    func openExchange(_ exchange: OtherRoomExchange) {
-        model.openedContact = exchange.contactID
-    }
+    func showToast(_ text: String, from session: String? = nil) { model.toasts.show(text, from: session ?? sessionID) }
 }

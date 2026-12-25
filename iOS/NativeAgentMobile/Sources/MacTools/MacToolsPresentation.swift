@@ -78,9 +78,9 @@ enum MacToolsSpotlightPresentation {
         var statusText: String {
             switch self {
             case .noResults:
-                "No Spotlight results."
+                "I found no matches in the Mac’s home folder or Applications."
             case .results(let results, let partial):
-                partial ? "Partial Spotlight results (\(results.count) captured)." : "\(results.count) Spotlight result(s)."
+                partial ? "I could only check part of the results (\(results.count) shown)." : "\(results.count) Spotlight \(results.count == 1 ? "result" : "results")."
             }
         }
 

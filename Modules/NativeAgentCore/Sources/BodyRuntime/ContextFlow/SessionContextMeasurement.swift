@@ -5,17 +5,17 @@ import PersistenceCore
 import ProviderRouting
 import SenseCore
 import MindCore
-// Blueprint: | `SessionContextMeasurement.swift` | Size the built request with the route's observed calibration and check its physical input limit |
+// Blueprint: | `SessionContextMeasurement.swift` | `SessionContextMeasurement`: the built request's text at the density the route last observed and its pictures at what they cost by size, checked against the physical input limit |
 
 public struct SessionContextMeasurement: Sendable {
 
     public let tokens: Int
     public let outputTokens: Int
     public let requestCharacters: Int
+    public let pictureTokens: Int
     public let renderedCharacters: Int
     public let charactersPerToken: Double
     public let source: String
-    package let previousHistoryContextWindow: String?
 
     static func outputAllowance(model: String, providerID: String?, dataRoot: URL, call: LLMCall) async throws -> Int {
         guard let providerID, !providerID.isEmpty else {
@@ -42,62 +42,49 @@ public struct SessionContextMeasurement: Sendable {
         return output
     }
 
-    public static func measure(_ request: SessionContextRequest, sessionId: String,
-                               model: String, providerID: String?, dataRoot: URL,
-                               call: LLMCall) async throws -> Self {
-        let receipt = try LLMCallTraceRecorder.readSessionUsage(sessionId: sessionId, model: model, providerID: providerID, dataRoot: dataRoot)
-        let ratio: Double
-        let source: String
-        if let receipt, receipt.lastRequestInputTokens > 0, let characters = receipt.requestCharacters, characters > 0 {
-            ratio = Double(characters) / Double(receipt.lastRequestInputTokens)
-            source = "provider_calibrated_request"
-        } else {
-            ratio = ContextBudgetPolicy.transcriptCharactersPerToken
-            source = "rendered_history_estimate"
-        }
+    package static func measure(_ request: SessionContextRequest, usage: LLMCallTraceRecorder.RouteUsage,
+                                model: String, providerID: String?, dataRoot: URL,
+                                call: LLMCall) async throws -> Self {
+        let observed = usage.density?.charactersPerToken
+        let ratio = observed ?? ContextBudgetPolicy.transcriptCharactersPerToken
+        let source = observed == nil ? "rendered_history_estimate" : "provider_calibrated_request"
         let output = try await outputAllowance(model: model, providerID: providerID, dataRoot: dataRoot, call: call)
         let value = Double(request.characters) / ratio
         guard request.characters >= 0, request.historyCharacters >= 0,
-              let tokens = Int(exactly: value.rounded(.up)), tokens >= 0 else {
+              let textTokens = Int(exactly: value.rounded(.up)), textTokens >= 0,
+              case let (tokens, overflow) = textTokens.addingReportingOverflow(request.pictureTokens), !overflow else {
             throw ProviderRoutingError.configurationFailed("The built request size is not representable; repair its context measurement.")
         }
         return Self(tokens: tokens, outputTokens: output, requestCharacters: request.characters,
-            renderedCharacters: request.historyCharacters, charactersPerToken: ratio, source: source,
-            previousHistoryContextWindow: receipt?.historyContextWindow)
+            pictureTokens: request.pictureTokens, renderedCharacters: request.historyCharacters, charactersPerToken: ratio, source: source)
     }
 
-    public static func requireFits(_ request: SessionContextRequest, sessionId: String,
-                                   model: String, providerID: String?, dataRoot: URL,
-                                   windowTokens: Int?, call: LLMCall, pointerChecks: Int = 0) async throws {
+    func requireFits(sessionId: String, windowTokens: Int?, call: LLMCall, pointerChecks: Int = 0) throws {
         guard let windowTokens, windowTokens > 0 else {
             throw ProviderRoutingError.configurationFailed(
                 "The selected model's context window is unavailable. Refresh its catalog in Providers before sending this request.")
         }
-        let measurement = try await measure(request, sessionId: sessionId, model: model,
-            providerID: providerID, dataRoot: dataRoot, call: call)
-        let inputBudget = ContextBudgetPolicy.inputTokens(windowTokens: windowTokens, outputTokens: measurement.outputTokens)
-        let physicalInputLimit = ContextBudgetPolicy.physicalInputTokens(windowTokens: windowTokens, outputTokens: measurement.outputTokens)
-        let fits = measurement.tokens <= physicalInputLimit
+        let inputBudget = ContextBudgetPolicy.inputTokens(windowTokens: windowTokens, outputTokens: outputTokens)
+        let physicalInputLimit = ContextBudgetPolicy.physicalInputTokens(windowTokens: windowTokens, outputTokens: outputTokens)
+        let fits = tokens <= physicalInputLimit
         TurnTraceBus.fireFromContext(kind: "context.request.fit", sessionId: sessionId,
             surface: call.surface, payload: .object([
                 "status": .string(fits ? "ready" : "refused"),
                 "pointerChecks": .int(Int64(pointerChecks)),
-                "inputTokens": .int(Int64(measurement.tokens)),
-                "outputTokens": .int(Int64(measurement.outputTokens)),
+                "inputTokens": .int(Int64(tokens)),
+                "outputTokens": .int(Int64(outputTokens)),
                 "windowTokens": .int(Int64(windowTokens)),
                 "inputBudgetTokens": .int(Int64(inputBudget)),
                 "physicalInputLimitTokens": .int(Int64(physicalInputLimit)),
-                "requestCharacters": .int(Int64(request.characters)),
-                "source": .string(measurement.source)
+                "requestCharacters": .int(Int64(requestCharacters)),
+                "pictureTokens": .int(Int64(pictureTokens)),
+                "source": .string(source)
             ]), turn: call.turn)
         guard fits else {
-            throw ToolFailureError(
-                """
-                    The built request still exceeds its physical input limit after fitting (\(measurement.tokens) measured input; \
-                    \(physicalInputLimit) available, \(measurement.outputTokens) output allowance; \(windowTokens) model window). This request was not sent. Reduce the \
-                    current input or inspect its retained tool results before continuing.
-                    """,
-                effects: .none, owner: "chat/messages/\(sessionId).jsonl", code: "context_window_exceeded", status: .refused, recovery: .repair)
+            throw ToolFailureError("I didn’t send this request. " + ProviderFailure.contextTooLong.localizedDescription,
+                effects: .none, owner: "chat/messages/\(sessionId).jsonl", code: "context_window_exceeded", status: .refused,
+                instruction: "Measured \(tokens) input tokens, \(physicalInputLimit) available after reserving \(outputTokens) of \(windowTokens) for output.",
+                recovery: .repair)
         }
     }
 }

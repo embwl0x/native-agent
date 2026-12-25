@@ -87,108 +87,44 @@ public extension StudioStore {
     @concurrent func noteRecallPulls(
         titles: [(title: String, creator: String?)],
         now: Date = Date()
-    ) async -> JSONValue? {
-        guard !titles.isEmpty else { return nil }
+    ) async {
+        guard !titles.isEmpty else { return }
         let maximumTrackedWorks = 256
         let stamp = NativeTimestampFormat.sixDigitUTCOffset(now)
-        let path = canonRecallHitsPath
-        return await settle { () async -> JSONValue? in
-            var committed = false
-            do {
-                try FileManager.default.createDirectory(at: canonDirectory, withIntermediateDirectories: true)
-                try await DurableFiles.withFileLock(path) {
-                    let current = try Self.readRecallCounter(at: path)
-                    let counts = try Self.checkedRecallCounts(current)
-                    guard case .object(let obj) = current, case .object(var table)? = obj["works"] else {
-                        throw StudioCanonError.unavailableRecallCounts
-                    }
-                    var seen = Set<String>()
-                    for entry in titles {
-                        let cleaned = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !cleaned.isEmpty else { continue }
-                        let key = StudioCanonLaw.workKey(title: cleaned, creator: entry.creator)
-                        guard seen.insert(key).inserted else { continue }
-                        let count = Int64(counts[key]?.count ?? 0)
-                        let (next, overflow) = count.addingReportingOverflow(1)
-                        guard !overflow else { throw StudioCanonError.unavailableRecallCounts }
-                        let row: [String: JSONValue] = [
-                            "count": .int(next),
-                            "last_at": .string(stamp),
-                        ]
-                        table[key] = .object(row)
-                    }
-                    if table.count > maximumTrackedWorks {
-                        let updated = try Self.checkedRecallCounts(.object(["works": .object(table)]))
-                        let keep = Set(updated.sorted { $0.value.lastAt > $1.value.lastAt }.prefix(maximumTrackedWorks).map(\.key))
-                        table = table.filter { keep.contains($0.key) }
-                    }
-                    try await DurableFiles.writeJSON(
-                        .object(["works": .object(table)]),
-                        to: path
-                    )
+        do {
+            try savedRecalls.edit { file in
+                var counts = Self.recallCounts(file)
+                var seen = Set<String>()
+                for entry in titles {
+                    let cleaned = entry.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !cleaned.isEmpty else { continue }
+                    let key = StudioCanonLaw.workKey(title: cleaned, creator: entry.creator)
+                    guard seen.insert(key).inserted else { continue }
+                    let (next, overflow) = (counts[key]?.count ?? 0).addingReportingOverflow(1)
+                    counts[key] = (overflow ? .max : next, stamp)
                 }
-                committed = true
-                try await requireRecallCountingAvailable()
-                return nil
-            } catch {
-                let words = "Recall returned its entries, but production-pull counting at \(path.path) is unavailable: \(error.localizedDescription). "
-                    + (committed ? "This pull was counted; earlier counting remains unreconciled. Pull at " : "Unconfirmed pull at ")
-                    + "\(stamp) for work keys: "
-                    + titles.map { StudioCanonLaw.workKey(title: $0.title, creator: $0.creator) }.joined(separator: ", ")
-                let instruction = ToolFailureError.fileRepairInstruction(path,
-                    shape: """
-                        Reconcile the unconfirmed pull in this repair's evidence against the existing counter before restoring counting; a later successful pull \
-                        cannot prove this one was counted. Do not repeat the completed recall.
-                        """)
-                if !committed {
-                    let operation = Self.recallCountingOperation
-                    var owing = RepairOwed.owing(id: "studio-recall-count:" + UUID().uuidString,
-                        kind: .act, evidence: [.init(source: "studio/canon/recall_hits.json", id: stamp)],
-                        operation: operation, owner: path.path, words: words, tap: path.path)
-                    owing.also = [.claim(.init(claim: words, evidence: []))]
-                    await ExperienceStore.record(dataRoot, "repair:" + operation, [.repair(.owe(owing))]).value
-                }
-                return .object(["status": .string("unavailable"), "reason": .string(words),
-                    "remedy": Repair.remedy(owner: path.path, nextCall: nil, tap: path.path, instruction: instruction)])
+                let kept = counts.sorted { $0.value.lastAt > $1.value.lastAt }.prefix(maximumTrackedWorks)
+                file = ["works": .object(Dictionary(uniqueKeysWithValues: kept.map { key, row in
+                    (key, JSONValue.object(["count": .int(Int64(row.count)), "last_at": .string(row.lastAt)]))
+                }))]
             }
-        }
-    }
-
-    private static var recallCountingOperation: String { "studio.recall_counting" }
-
-    private func requireRecallCountingAvailable() async throws {
-        let experiences = try await ExperienceStore.at(dataRoot).projection()
-        if let owed = experiences.first(where: { RepairOwed.isOwed($0)
-            && RepairDebt($0).matches(operation: Self.recallCountingOperation, owner: canonRecallHitsPath.path) }) {
-            throw StudioCanonError.recallCountingRepairOwed(owed.id)
-        }
+        } catch { nativeLog("[StudioCanon] A recall was not counted: %@", error.localizedDescription) }
     }
 
     @concurrent func recallPullCounts() async throws -> [String: (count: Int, lastAt: String)] {
-        try await requireRecallCountingAvailable()
-        let value = try Self.readRecallCounter(at: canonRecallHitsPath)
-        return try Self.checkedRecallCounts(value)
+        Self.recallCounts(try savedRecalls.read())
     }
 
-    private static func readRecallCounter(at path: URL) throws -> JSONValue {
-        do { return try JSONValue.parse(Data(contentsOf: path)) }
-        catch CocoaError.fileReadNoSuchFile { return .object(["works": .object([:])]) }
+    private var savedRecalls: Kept<[String: JSONValue]> {
+        Kept.at(canonRecallHitsPath, empty: [:], form: .object(pretty: true))
     }
 
-    private static func checkedRecallCounts(_ value: JSONValue) throws -> [String: (count: Int, lastAt: String)] {
-        guard case .object(let obj) = value else { throw StudioCanonError.unavailableRecallCounts }
-        guard case .object(let works)? = obj["works"] else { throw StudioCanonError.unavailableRecallCounts }
-        var result: [String: (count: Int, lastAt: String)] = [:]
-        for (key, row) in works {
-            guard case .object(let fields) = row,
-                  case .int(let value)? = fields["count"], value >= 0,
-                  let count = Int(exactly: value),
-                  case .string(let lastAt)? = fields["last_at"], !lastAt.isEmpty else {
-                throw StudioCanonError.unavailableRecallCounts
-            }
-            result[key] = (count, lastAt)
+    private static func recallCounts(_ file: [String: JSONValue]) -> [String: (count: Int, lastAt: String)] {
+        (file["works"]?.objectValue ?? [:]).compactMapValues { row in
+            guard let count = row.objectValue?["count"]?.exactIntegerValue, count >= 0,
+                  let lastAt = row.objectValue?["last_at"]?.nonblankString else { return nil }
+            return (count, lastAt)
         }
-        return result
     }
 }
 
@@ -198,21 +134,12 @@ public enum StudioCanonError: Error, LocalizedError, Sendable, Equatable {
     case missingWorkTitle
     case unknownProposal(String)
     case unreadableHistory
-    case unavailableRecallCounts
-    case recallCountingRepairOwed(String)
 
     public var errorDescription: String? {
         switch self {
-        case .recallCountingRepairOwed(let id):
-            return """
-                studio canon: production-pull counting has unconfirmed evidence in Experience \(id); reconcile that repair before treating the stored counts \
-                as complete. A later successful pull cannot settle it.
-                """
-        case .unavailableRecallCounts:
-            return "studio canon: recall counts are invalid or exhausted; counting is unavailable and stored bytes were preserved."
         case .approvalNotFromAgentSeat(let seat):
             return "studio canon: '\(seat)' is not the agent seat. The canon is the agent's to tend — "
-                + "only the agent may promote or demote a work, through studio_canon_resolve. "
+                + "only the agent may promote or demote a work, through studio.canon_resolve. "
                 + "Nothing was written."
         case .decisionHasNoLiveTurn:
             return "studio canon: a canon decision has to be made IN a turn — yours, on a local "

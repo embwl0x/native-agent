@@ -1,6 +1,6 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ShellStates.swift` | The Mac's two waiting faces: `NativeEmptyState` (a title, a line and at most one `ShellStateAction`, which may carry the own-control name the agent rings it by, at an inset its column chooses) and `ShellLoadingState` (a small spinner, still while its page is hidden, and what is being read), both in the word inks the HUD turns to its own |
+// Blueprint: | `ShellStates.swift` | The Mac's two waiting faces: `NativeEmptyState` (a title, a line, at most one `ShellStateAction` and one way back, which may carry the own-control name the agent rings it by, at an inset its column chooses) and `ShellLoadingState` (a small spinner, still while its page is hidden, and what is being read), both in the word inks the HUD turns to its own |
 
 struct ShellStateAction {
     let title: String
@@ -13,6 +13,7 @@ struct NativeEmptyState: View {
     var title: String
     var detail: String
     var action: ShellStateAction? = nil
+    var way: ShellStateAction? = nil
     var inset: CGFloat = NativeAgentSpacing.xl
 
     var body: some View {
@@ -28,15 +29,19 @@ struct NativeEmptyState: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let action {
-                Button(action.title, action: action.perform)
-                    .buttonStyle(.shellProminent)
-                    .ownControl(action.own)
-                    .disabled(action.disabled)
+            if action != nil || way != nil {
+                HStack(spacing: NativeAgentSpacing.sm) {
+                    if let action { button(action).buttonStyle(.nativeAgentMain) }
+                    if let way { button(way).buttonStyle(.shellPlain) }
+                }
             }
         }
         .padding(inset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func button(_ action: ShellStateAction) -> some View {
+        Button(action.title, action: action.perform).ownControl(action.own).disabled(action.disabled)
     }
 }
 

@@ -99,6 +99,19 @@ public struct ShelfStore: Sendable {
         return try reconciling(entries, persist: false)
     }
 
+    func entriesSnapshot(botIDs: Set<UUID>) throws -> [UUID: [ShelfEntry]] {
+        let entries: [ShelfEntry] = try disk.locked {
+            let (_, pending) = try checkedIndex()
+            var stored: [UUID: ShelfEntry] = [:]
+            for path in try disk.files(at: indexedDirectory, extension: "json") {
+                if let entry = try disk.read(Book.self, at: path)?.entry { stored[entry.id] = entry }
+            }
+            if let pending { stored[pending.entry.id] = pending.entry }
+            return try stored.values.filter { botIDs.contains($0.botId) }.map { try validate($0); return $0 }
+        }
+        return Dictionary(grouping: try reconciling(entries, persist: false), by: \.botId)
+    }
+
     var latestEntriesPaths: [URL] { [indexPath, pendingPath] }
 
     private func latestEntries(botIDs: Set<UUID>, index: Index, pending: Book?) throws -> [ShelfEntry] {
@@ -115,7 +128,7 @@ public struct ShelfStore: Sendable {
     public func shelfRead(bot: UUID? = nil, since: Date? = nil, topic: String? = nil,
                           limit: Int = 20, cursor: String? = nil, readerId: String? = nil,
                           newestFirst: Bool = false, offset: Int = 0) throws -> ShelfReadPage {
-        guard (1...Self.maximumPageSize).contains(limit) else { throw StandingBotsError.invalidValue("limit must be 1...100") }
+        guard limit >= 1 else { throw StandingBotsError.invalidValue("limit must be 1 or more") }
         guard offset >= 0, cursor == nil || offset == 0 else {
             throw StandingBotsError.invalidValue("offset must be nonnegative; use offset or cursor, not both")
         }
@@ -133,27 +146,27 @@ public struct ShelfStore: Sendable {
         let selected = try disk.locked {
             let seen = try readerId.map { try readerState($0).readEntryIds } ?? []
             let all = try books()
-            let ordered = newestFirst ? Array(all.reversed()) : all
-            let matching = ordered.filter { book in
+            var start = 0, hasMore = false
+            var page: [Book] = []
+            for index in all.indices {
+                let book = all[newestFirst ? all.count - 1 - index : index]
                 let entry = book.entry
-                return !seen.contains(entry.id)
-                    && (bot == nil || entry.botId == bot)
-                    && (since == nil || entry.runAt > since!)
-                    && matches(entry, topic: query.topic)
+                guard !seen.contains(entry.id), bot == nil || entry.botId == bot,
+                      since.map({ entry.runAt > $0 }) ?? true, matches(entry, topic: query.topic) else { continue }
+                if cursor == nil ? start < offset : (newestFirst ? book.sequence >= after : book.sequence <= after) {
+                    start += 1
+                    continue
+                }
+                if page.count == limit { hasMore = true; break }
+                page.append(book)
             }
-            let start = cursor == nil ? offset : matching.prefix(while: {
-                newestFirst ? $0.sequence >= after : $0.sequence <= after
-            }).count
-            let candidates = Array(matching.dropFirst(start).prefix(limit + 1))
-            let page = Array(candidates.prefix(limit))
             let entries = page.map(\.entry)
             let hasWaits = entries.contains { $0.runtimeStatus == .waitingForApproval }
             let approvals = hasWaits ? try Self.approvalStates(dataRoot: dataRoot) : [:]
-            let hasMore = candidates.count > limit
             let next = try page.last.map { try disk.encode(PageCursor(version: 1, query: query, after: $0.sequence)).base64EncodedString() }
             let continuation = newestFirst && !hasMore ? nil : (next ?? cursor)
             return (entries: entries, approvals: approvals, cursor: continuation, hasMore: hasMore,
-                    nextOffset: hasMore && start <= Int.max - page.count ? start + page.count : nil)
+                    nextOffset: hasMore ? start + page.count : nil)
         }
         var approvalDecisions: [ShelfEntry] = []
         let entries = try selected.entries.map { stored in
@@ -201,12 +214,37 @@ public struct ShelfStore: Sendable {
         }
     }
 
+    func coverageGap(bot: UUID, assignment: Int) throws -> (gap: ShelfCoverageGap?, unread: Bool) {
+        try disk.locked {
+            let index = try loadIndex()
+            func counts(_ book: Book) -> Bool {
+                book.entry.botId == bot && book.entry.briefVersion == assignment && book.entry.asked != true && book.sequence <= index.sequence
+                    && (book.entry.completedWithIncompleteCoverage || book.entry.coverageComplete == true)
+            }
+            if let latest = index.latestByBot[bot].flatMap({ try? disk.read(Book.self, at: indexedPath($0)) }), counts(latest),
+               latest.entry.coverageComplete == true || latest.entry.coverageGap != nil { return (latest.entry.coverageGap, false) }
+            var checks: [Book] = []
+            for path in try disk.files(at: indexedDirectory, extension: "json") {
+                guard let book = try? disk.read(Book.self, at: path) else { return (nil, true) }
+                if counts(book) { checks.append(book) }
+            }
+            var found: ShelfCoverageGap?
+            for entry in checks.sorted(by: { $0.sequence > $1.sequence }).map(\.entry) {
+                guard entry.completedWithIncompleteCoverage else { break }
+                let gap = entry.coverageGap
+                found = ShelfCoverageGap(since: gap?.since ?? entry.runAt, checks: (gap?.checks ?? 1) + (found?.checks ?? 0),
+                                         reason: nil, earlierUnread: gap?.earlierUnread)
+                if gap != nil { break }
+            }
+            return (found, false)
+        }
+    }
+
     public func entriesByBot() throws -> [UUID: [ShelfEntry]] {
         let stored = try disk.locked { try books().map(\.entry) }
-        var grouped: [UUID: [ShelfEntry]] = [:]
-        for entry in try reconciling(stored) { grouped[entry.botId, default: []].append(entry) }
+        let grouped = Dictionary(grouping: try reconciling(stored), by: \.botId)
         for entries in grouped.values {
-            if let latest = entries.filter({ $0.runtimeStatus == .completed }).max(by: { $0.runAt < $1.runAt }) {
+            if let latest = entries.lazy.filter({ $0.runtimeStatus == .completed }).max(by: { $0.runAt < $1.runAt }) {
                 recordExperience(latest)
             }
         }

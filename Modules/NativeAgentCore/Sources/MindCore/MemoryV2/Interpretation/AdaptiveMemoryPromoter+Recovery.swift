@@ -16,18 +16,6 @@ extension AdaptiveMemoryPromoter {
 
     enum OwedCause: String, Codable, Sendable { case provider, judgment, desk, record, memory, profile, embedding, trust }
 
-    enum RepairDirection {
-        case retry, journal, inspectJournal
-
-        func words(for moment: String) -> String {
-            switch self {
-            case .retry: return "After-turn memory will retry on a drain when the saved input is valid and its recorded dependencies allow it."
-            case .journal: return "Repair the saved input for moment \(moment) in cognition/cognition.sqlite before replay."
-            case .inspectJournal: return "Inspect moment \(moment) in cognition/cognition.sqlite for the cause."
-            }
-        }
-    }
-
     struct OwedBasis: Codable, Equatable, Sendable {
         var route: String? = nil
         var answered: String? = nil
@@ -78,17 +66,21 @@ extension AdaptiveMemoryPromoter {
         }
     }
 
-    func checkpoint(_ moment: CognitiveLivedMoment) throws -> RecoveryCheckpoint {
-        if let kept = recoveries[moment.id] { return kept }
+    func checkpoint(_ moment: CognitiveLivedMoment) -> RecoveryCheckpoint {
+        if let kept = recoveries[moment.id] { return kept.value }
         guard let value = moment.recovery else { return RecoveryCheckpoint() }
-        let decoded = try JSONDecoder().decode(RecoveryCheckpoint.self, from: JSONEncoder().encode(value))
-        return decoded
+        do { return try JSONDecoder().decode(RecoveryCheckpoint.self, from: JSONEncoder().encode(value)) }
+        catch {
+            nativeLog("memory: moment %@ is judged from the start, its saved progress does not read: %@", moment.id, error.localizedDescription)
+            return RecoveryCheckpoint()
+        }
     }
 
-    func keepCheckpoint(_ id: String, _ value: RecoveryCheckpoint, door: LivedMomentDoor) async throws {
-        recoveries[id] = value
+    func keepCheckpoint(_ id: String, _ value: RecoveryCheckpoint, door: LivedMomentDoor, answered route: String? = nil) async throws {
+        recoveries[id] = (value, route)
+        Fault.moved(.mind)
         let json = try JSONDecoder().decode(JSONValue.self, from: JSONEncoder().encode(value))
-        try await door.saveRecovery(id, json)
+        try await door.saveRecovery(id, json, route)
         recoveries[id] = nil
     }
 
@@ -126,7 +118,7 @@ extension AdaptiveMemoryPromoter {
         case .judgment:
             if let admitted { basis.route = admitted } else { basis.route = (try? await judgmentRoute())?.key }
             let identity = NativeAgentBuildIdentity.current
-            let selected = try AbilityStore(dataRoot: door.dataRoot).selectedPart("native-turn-digest")?.row
+            let selected = try AbilityStore(dataRoot: door.dataRoot).selectedPart(AbilityStore.turnDigestID)?.row
             basis.build = MemoryManagerLane.fingerprint([identity.version, identity.build, identity.sourceContentID ?? "",
                 selected?["codeFingerprint"]?.stringValue ?? "", selected?["status"]?.stringValue ?? ""])
         case .desk:
@@ -164,7 +156,7 @@ extension AdaptiveMemoryPromoter {
                    route admitted: String?? = nil) async -> OwedBasis? {
         do { return try await owedBasis(moment, cause: cause, door: door, route: admitted) }
         catch {
-            oweRecoveryRepair(moment.id, cause: "The \(cause.rawValue) dependency could not be read: \(error.localizedDescription)", door: door)
+            stillOwed(moment.id, "The \(cause.rawValue) dependency could not be read: \(error.localizedDescription)")
             return nil
         }
     }
@@ -178,15 +170,18 @@ extension AdaptiveMemoryPromoter {
         return judgment.promises?.isEmpty == false
     }
 
-    func answered(_ id: String, route: String?, door: LivedMomentDoor) async {
-        guard let route else { return }
-        do { try await door.recordAnswer(id, route) }
-        catch { oweRecoveryRepair(id, cause: "The route's answer could not be recorded: \(error.localizedDescription)", door: door) }
-    }
-
     public func owedMomentCount(dataRoot: URL) async -> Int? {
         guard let door, door.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL else { return nil }
-        return await door.unlived()?.count
+        return await door.waiting()?.count
+    }
+
+    public func heldMoments(dataRoot: URL) async -> (count: Int, since: Date, why: String, steeredBy: [String]?)? {
+        guard let door, door.dataRoot.standardizedFileURL == dataRoot.standardizedFileURL, let rows = await door.waiting() else { return nil }
+        let held = rows.compactMap { row in checkpoint(row).wait.map { (row: row, why: $0.words) } }
+        guard let first = held.min(by: { $0.row.acceptedAt < $1.row.acceptedAt }) else { return nil }
+        let turns = held.map(\.row.input?.turn), known = turns.allSatisfy { $0?.carriedSources != nil }
+        return (held.count, first.row.acceptedAt, first.why,
+                known ? Set(turns.flatMap { ($0?.carriedSources ?? []) + ($0?.elevatedSources ?? []) }).sorted() : nil)
     }
 
     public func drainHeldAtIdle(isIdle: @escaping @Sendable () async -> Bool) async {
@@ -256,20 +251,29 @@ extension AdaptiveMemoryPromoter {
         let rows = unlived.filter { !inFlightMoments.contains($0.id) && !attempted.contains($0.id) }
         var due: [(moment: CognitiveLivedMoment, promiseMatchingHeld: Bool)] = []
         for row in rows {
-            var matchingHeld = false
-            do {
-                let saved = try checkpoint(row)
-                if let wait = saved.wait, needsModelWait(wait.cause, moment: row, saved: saved) {
-                    let basis = await readBasis(row, cause: wait.cause, door: door)
-                    if basis.map({ wait.changed(to: $0) }) != true {
-                        guard row.meaning != nil,
-                              AfterTurnPart.allCases.contains(where: { $0 != .promises && row.partProgress[$0]?.settled != true })
-                        else { continue }
-                        matchingHeld = true
-                    }
+            let saved = checkpoint(row)
+            if let route = recoveries[row.id]?.route {
+                do {
+                    try await keepCheckpoint(row.id, saved, door: door, answered: route)
+                    return true
+                } catch {
+                    attempted.insert(row.id)
+                    stillOwed(row.id, error.localizedDescription)
+                    continue
                 }
-            } catch {
-                oweRecoveryRepair(row.id, cause: error.localizedDescription, door: door)
+            }
+            var matchingHeld = false
+            if let wait = saved.wait, needsModelWait(wait.cause, moment: row, saved: saved) {
+                let basis = await readBasis(row, cause: wait.cause, door: door)
+                if basis.map({ wait.changed(to: $0) }) != true {
+                    guard row.meaning != nil,
+                          AfterTurnPart.allCases.contains(where: {
+                              $0 != .promises && row.partProgress[$0]?.settled != true
+                                  && ($0 != .leaned || row.meaning.flatMap(Self.decodedMeaning)?.accepted(.leaned) == true)
+                          })
+                    else { continue }
+                    matchingHeld = true
+                }
             }
             due.append((row, matchingHeld))
         }
@@ -277,54 +281,47 @@ extension AdaptiveMemoryPromoter {
             guard !Task.isCancelled, !stopped else { return false }
             guard moment.kind == "turn", let turn = moment.input?.turn else {
                 attempted.insert(moment.id)
-                oweRecoveryRepair(moment.id, cause: "The owed moment has no recorded turn input.", door: door, direction: .journal)
+                stillOwed(moment.id, "The owed moment has no recorded turn input.")
                 continue
             }
-            var saved: RecoveryCheckpoint
-            do {
-                saved = try checkpoint(moment)
-            } catch {
-                attempted.insert(moment.id)
-                oweRecoveryRepair(moment.id, cause: error.localizedDescription, door: door, direction: .journal)
-                continue
-            }
+            var saved = checkpoint(moment)
             if saved.wait != nil, !matchingHeld {
                 if moment.meaning != nil, saved.matchingRejection == nil { saved.matchingRejection = saved.priorMatchingRejection }
                 saved.wait = nil
                 do { try await keepCheckpoint(moment.id, saved, door: door) }
                 catch {
                     attempted.insert(moment.id)
-                    oweRecoveryRepair(moment.id, cause: error.localizedDescription, door: door, direction: .retry)
+                    stillOwed(moment.id, error.localizedDescription)
                     continue
                 }
             }
             if let judgment = saved.judgment {
                 attempted.insert(moment.id)
                 guard let value = Self.encodedMeaning(judgment) else {
-                    oweRecoveryRepair(moment.id, cause: "The retained judgment could not be encoded.", door: door, direction: .journal)
+                    stillOwed(moment.id, "The retained judgment could not be encoded.")
                     continue
                 }
-                if await door.meant(moment.id, value) {
+                if await door.meant(moment.id, value, nil) {
                     var kept = saved
                     kept.judgment = nil
                     kept.wait = nil
                     do { try await keepCheckpoint(moment.id, kept, door: door) }
-                    catch { oweRecoveryRepair(moment.id, cause: error.localizedDescription, door: door, direction: .retry) }
+                    catch { stillOwed(moment.id, error.localizedDescription) }
                     attempted.remove(moment.id)
                     return true
                 }
-                oweRecoveryRepair(moment.id, cause: "The retained judgment could not be written.", door: door, direction: .retry)
+                stillOwed(moment.id, "The retained judgment could not be written.")
                 continue
             }
             let stored = moment.meaning.flatMap(Self.decodedMeaning)
             if moment.meaning != nil, stored == nil {
                 attempted.insert(moment.id)
-                oweRecoveryRepair(moment.id, cause: "The recorded meaning is unreadable.", door: door, direction: .journal)
+                stillOwed(moment.id, "The recorded meaning is unreadable.")
                 continue
             }
             attempted.insert(moment.id)
             if stored == nil, memoryManager == nil {
-                oweRecoveryRepair(moment.id, cause: "The memory judgment owner is unavailable.", door: door)
+                stillOwed(moment.id, "The memory judgment owner is unavailable.")
                 continue
             }
             await settleOwed(moment, turn: turn, meaning: stored, memory: memory, door: door, promiseMatchingHeld: matchingHeld)
@@ -337,7 +334,7 @@ extension AdaptiveMemoryPromoter {
         guard let door else { return }
         do {
             guard let moment = await door.moment(id) else { return }
-            var saved = try checkpoint(moment)
+            var saved = checkpoint(moment)
             if !needsModelWait(cause, moment: moment, saved: saved) {
                 if let prior = saved.wait, !needsModelWait(prior.cause, moment: moment, saved: saved) {
                     saved.wait = nil
@@ -346,12 +343,12 @@ extension AdaptiveMemoryPromoter {
                 return
             }
             guard let basis else {
-                oweRecoveryRepair(id, cause: "\(words) No readable \(cause.rawValue) repair basis was recorded; the work remains due.", door: door)
+                stillOwed(id, "\(words) No readable \(cause.rawValue) repair basis was recorded; the work remains due.")
                 return
             }
             saved.wait = OwedDependence(cause: cause, words: words, basis: basis)
             try await keepCheckpoint(id, saved, door: door)
-        } catch { oweRecoveryRepair(id, cause: error.localizedDescription, door: door) }
+        } catch { stillOwed(id, error.localizedDescription) }
     }
 
     private func settleOwed(_ moment: CognitiveLivedMoment, turn: CognitiveMomentTurn,
@@ -365,34 +362,21 @@ extension AdaptiveMemoryPromoter {
         let after = await door.moment(moment.id)
         let unfinished = after.map { $0.state != .lived && $0.state != .refused } ?? true
         if meaning == nil || meaning?.rejections?.isEmpty == false {
+            let judged = after?.meaning.flatMap(Self.decodedMeaning) ?? result.interpretation
             Self.whyInterpretation(turn: turn.turnId ?? turn.runId ?? turn.messageId ?? moment.id, session: turn.sessionId,
                 surface: turn.surface, route: TurnEnvelope.fromPersistedMetadata(turn.envelope)?.replyRoute,
                 outcome: !unfinished ? ([.skipped, .emptyInput].contains(result.extraction.semanticStatus)
                         ? "settled with nothing to judge" : "judged while the agent was idle")
                     : after?.meaning != nil ? "judged while the agent was idle; some parts remain owed"
                     : "left owed: " + (result.extraction.failure?.localizedDescription ?? "no judgment was made; due on the next drain"),
-                heldTurn: nil, meaning: after?.meaning ?? result.interpretation.flatMap(Self.encodedMeaning))
+                heldTurn: nil, decided: judged,
+                recalled: !unfinished || after?.partProgress[.leaned]?.settled == true ? judged?.recalled : nil)
         }
         guard result.extraction.failure != nil || result.stagingFailed || unfinished else {
             recoveries[moment.id] = nil
-            RepairOwed.settle(door.dataRoot, operation: "memory.moment_recovery:" + moment.id,
-                evidence: .init(source: "cognition/cognition.sqlite", id: moment.id))
             return
         }
-        if meaning == nil, let after, after.meaning == nil, let saved = try? checkpoint(after),
-           saved.wait != nil || saved.judgment != nil { return }
-        guard !result.correctionProfileUnavailable else { return }
-        if result.extraction.failure == nil, !result.stagingFailed,
-           let after, let judgment = after.meaning.flatMap(Self.decodedMeaning),
-           judgment.rejections?.isEmpty == false || (try? checkpoint(after).matchingRejection) != nil
-            || promiseMatchingHeld { return }
-        let direction: RepairDirection
-        if let row = after, row.state == .owed || row.state == .meant {
-            if row.input?.turn?.carriedSources == nil || (try? checkpoint(row)) == nil { direction = .journal }
-            else { direction = row.meaning != nil || memoryManager != nil ? .retry : .inspectJournal }
-        } else { direction = .inspectJournal }
-        oweRecoveryRepair(moment.id, cause: result.extraction.failure?.localizedDescription ?? "The fold remains owed.",
-            door: door, direction: direction)
+        stillOwed(moment.id, result.extraction.failure?.localizedDescription ?? "The fold remains owed.")
     }
 
     func replayRecorded(_ moment: CognitiveLivedMoment, turn: CognitiveMomentTurn, dataRoot: URL,
@@ -401,16 +385,7 @@ extension AdaptiveMemoryPromoter {
                                 promiseMatchingHeld: Bool = false) async -> AdaptiveMemoryObservation {
         let id = turn.turnId.flatMap { $0.isEmpty ? nil : $0 } ?? moment.id
         let run = turn.runId.flatMap { $0.isEmpty ? nil : $0 } ?? moment.id
-        guard let carriers = turn.carriedSources else {
-            if let door {
-                oweRecoveryRepair(moment.id, cause: "The recorded turn has no carriedSources provenance.", door: door, direction: .journal)
-            }
-            let failure = AfterTurnMemoryFailure(reason: .invalidJSON,
-                recovery: "The recorded turn has no carriedSources provenance. Repair that journal row; it remains owed.",
-                model: nil, surface: turn.surface)
-            return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .failed, failure: failure))
-        }
-        let checkpoint = PeerDataTaint(dataRoot: dataRoot, restoring: carriers,
+        let checkpoint = PeerDataTaint(dataRoot: dataRoot, restoring: turn.carriedSources ?? [PeerDataTaint.unrecorded],
                                        elevated: turn.elevatedSources ?? [])
         var held = Turn(admitting: dataRoot, id: id, run: run, session: turn.sessionId)
         held.peerSteering = checkpoint
@@ -440,17 +415,8 @@ extension AdaptiveMemoryPromoter {
         }
     }
 
-    func oweRecoveryRepair(_ id: String, cause: String, door: LivedMomentDoor, direction: RepairDirection = .inspectJournal,
-                           profileUnavailable: Bool = false) {
-        let owner = profileUnavailable ? "memory/profile.json" : "LivedMomentDoor"
-        let repair = profileUnavailable ? PersonaCompiler.profileRepairInstruction
-            : direction.words(for: id)
-        var evidence: [Experience.Ref] = [.init(source: "cognition/cognition.sqlite", id: id)]
-        if profileUnavailable { evidence.append(.init(source: owner, id: "checked-read")) }
-        RepairOwed.owe(door.dataRoot, id: "memory-moment:" + id, kind: .act,
-            evidence: evidence, operation: "memory.moment_recovery:" + id,
-            owner: owner, words: "\(repair) Moment \(id). \(cause)",
-            nextCall: profileUnavailable ? PersonaCompiler.profileRepairCall : nil, status: "owed")
+    func stillOwed(_ id: String, _ why: String) {
+        nativeLog("memory: moment %@ is still to be judged: %@", id, why)
     }
 
 }

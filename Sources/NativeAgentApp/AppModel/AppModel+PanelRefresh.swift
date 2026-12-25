@@ -5,7 +5,6 @@ import NativeAgentCore
 import BodyRuntime
 import MindCore
 import PersistenceCore
-import WidgetKit
 import AppIntents
 import Observation
 import ProviderRouting
@@ -40,7 +39,6 @@ extension AppModel {
 
     private func readPanelEndpoints(_ item: SidebarItem) async -> PanelFreshnessOwner.ReadOutcome {
         let persona = engine.persona
-        let previousName = persona.profile?.name
         let memory = engine.memory
         let toolStore = engine.tools
         var failedEndpoints: [String] = []
@@ -71,7 +69,6 @@ extension AppModel {
                     _ = fresh("personality profile", NativeAppSecretRedactor.redactText(error.localizedDescription))
                 }
             }
-            refreshPersonaPresentation(previousName: previousName)
             do {
                 try await persona.loadDocuments()
             } catch PersonaEngineError.missingRequiredDocument(_) where isFirstRun {
@@ -84,7 +81,7 @@ extension AppModel {
             performedRead = false
             break
         case .memories, .knowledge:
-            async let nextMemories = panelRead { _ = try await memory.refreshMemories() }
+            async let nextMemories = panelRead { try await memory.refreshMemories() }
             async let nextMemoryProposals = panelRead { _ = try await memory.proposals(status: "pending") }
             async let nextMemoryStatus = memory.refreshStatuses()
             async let nextGraph: Void = memory.loadGraph()
@@ -104,7 +101,6 @@ extension AppModel {
             _ = fresh("memory proposals", proposalFailure)
             failedEndpoints += memory.statusRefresh?.failedEndpoints ?? []
             _ = fresh("personality", personalityFailure)
-            refreshPersonaPresentation(previousName: previousName)
             _ = fresh("trust policy", trustFailure)
         case .connectors:
             _ = fresh("connectors", await panelRead { _ = try await engine.connectors.refresh().get() })
@@ -132,26 +128,22 @@ extension AppModel {
             let badgeReceipt = await refreshSidebarActivityBadge()
             failedEndpoints += badgeReceipt.failedEndpoints
         case .capabilities:
-            async let nextCatalog = engine.trust.refreshCapabilityCatalog()
             async let nextNativePower = toolStore.refreshNativePower()
             async let nextHardening = engine.doctor.refreshHardening()
             async let nextConnectorActions = panelRead { _ = try await engine.connectors.refreshActions() }
             async let nextTrust = panelRead { _ = try await engine.trust.load() }
-            let (_, _, _, connectorFailure, trustFailure) = await (
-                nextCatalog, nextNativePower, nextHardening, nextConnectorActions, nextTrust)
-            failedEndpoints += engine.trust.catalogRefresh?.failedEndpoints ?? []
+            let (_, _, connectorFailure, trustFailure) = await (
+                nextNativePower, nextHardening, nextConnectorActions, nextTrust)
             failedEndpoints += toolStore.nativePowerRefresh?.failedEndpoints ?? []
             failedEndpoints += engine.doctor.productionExportRefresh?.failedEndpoints ?? []
             _ = fresh("connector actions", connectorFailure)
             _ = fresh("trust policy", trustFailure)
-            await engine.pages.refresh(page: "capabilities")
         case .dreams:
             _ = fresh("trust policy", await panelRead { _ = try await engine.trust.load() })
         case .cognition, .inboxPolicy:
             performedRead = false
         case .diagnostics:
             await refreshLiveDoctorCoverage()
-            await engine.refreshDiagnosticsLivingStatus()
             async let nextActivity = panelRead { try await engine.doctor.refreshActivity() }
             async let nextRuns = panelRead { _ = try await engine.runs.refresh(dataRoot: engine.dataRoot) }
             async let nextWatchdog = engine.doctor.refreshWatchdog(manager: backgroundLoopsManager)
@@ -171,18 +163,15 @@ extension AppModel {
                 nextDocs
             )
             _ = fresh("personality", personalityFailure)
-            refreshPersonaPresentation(previousName: previousName)
             if case .failed(let detail, _) = docsResponse { failedEndpoints.append("personality docs: " + detail) }
         case .trust:
             async let nextTrust = panelRead { _ = try await engine.trust.load() }
             async let nextConnectors = panelRead { _ = try await engine.connectors.refresh().get() }
             async let nextWorkspaces = panelRead { _ = try await engine.connectors.refreshWorkspaces() }
-            async let nextBackups = panelRead { _ = try await engine.trust.refreshBackups() }
-            let (trustFailure, connectorFailure, workspaceFailure, backupFailure) = await (nextTrust, nextConnectors, nextWorkspaces, nextBackups)
+            let (trustFailure, connectorFailure, workspaceFailure) = await (nextTrust, nextConnectors, nextWorkspaces)
             _ = fresh("trust policy", trustFailure)
             _ = fresh("connectors", connectorFailure)
             _ = fresh("workspaces", workspaceFailure)
-            _ = fresh("backups", backupFailure)
         case .inspector:
             performedRead = false
         case .ownPage:
@@ -202,28 +191,18 @@ extension AppModel {
     @MainActor
     @discardableResult
     func refreshSidebarActivityBadge() async -> PanelRefreshStatus {
-        let receipt = await engine.panelFreshness.refreshSidebar { [self] in
+        await engine.panelFreshness.refreshSidebar { [self] in
             await readSidebarEndpoints()
         }
-        await publishWorkStatus()
-        return receipt
     }
 
     private func readSidebarEndpoints() async -> [String] {
-        let approvalStore = engine.approvals
-        let inbox = engine.inbox
+        let list = engine.waiting
         let memory = engine.memory
-        async let nextApprovals = panelRead { _ = try await approvalStore.list() }
-        async let nextInbox = panelRead { _ = try await inbox.list() }
+        async let waiting = list.refresh()
         async let nextMemoryProposals = panelRead { _ = try await memory.proposals(status: "pending") }
-        let (approvalFailure, inboxFailure, proposalFailure) = await (
-            nextApprovals,
-            nextInbox,
-            nextMemoryProposals
-        )
-        var failed: [String] = []
-        if let approvalFailure { failed.append("approvals: " + approvalFailure) }
-        if let inboxFailure { failed.append("inbox: " + inboxFailure) }
+        let (reading, proposalFailure) = await (waiting, nextMemoryProposals)
+        var failed = reading.face.unavailable
         if let proposalFailure { failed.append("memory proposals: " + proposalFailure) }
         return failed
     }

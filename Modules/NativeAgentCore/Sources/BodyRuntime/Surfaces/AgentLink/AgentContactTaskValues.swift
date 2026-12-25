@@ -107,6 +107,7 @@ struct AgentContactTurn: Sendable {
     let principal: AgentBridgePrincipal
     let parts: [AgentContactPart]
     let attribution: MessageAttribution?
+    var footer = ""
     var bindRun: @Sendable (String, String) async throws -> Void = { _, _ in }
     var inputCommitted: @Sendable () async -> Void = {}
     var accepted: EnqueuedUserMessage? = nil
@@ -159,7 +160,8 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
             includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey])
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
         var parts = report
-        var size = try JSONSerialization.data(withJSONObject: parts.map(\.wire03)).count
+        var budget = AgentContactPart.ReplyBudget()
+        try budget.measure(report)
         var failures: [String] = []
         for entry in entries where !entry.lastPathComponent.hasPrefix(".") {
             do {
@@ -172,13 +174,8 @@ public struct AgentContactJob: Codable, Sendable, Equatable {
                 let mime = UTType(filenameExtension: entry.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
                 let attachment = MultimodalAttachment(type: "file", base64: "", mime: mime, name: entry.lastPathComponent, path: entry.path)
                 let part = try AgentContactPart.output(attachment, taskID: taskID)
-                let added = try JSONSerialization.data(withJSONObject: part.wire03).count + (parts.isEmpty ? 0 : 1)
-                guard size + added <= AgentContactPart.maximumOutputBytes else {
-                    throw AgentContactFailure(code: -32603, message: "File exceeds the remaining reply limit")
-                }
-                parts.append(part)
-                size += added
-            } catch { failures.append(entry.path + ": " + ((error as? AgentContactFailure)?.message ?? error.localizedDescription)) }
+                parts.append(try budget.fitting(part, at: nil))
+            } catch { failures.append(entry.path + ": " + error.localizedDescription) }
         }
         return (parts, failures)
     }

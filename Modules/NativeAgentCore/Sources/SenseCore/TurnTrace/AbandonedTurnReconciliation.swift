@@ -10,7 +10,17 @@ package final class AbandonedTurnReconciliation {
     private var generation: UUID?
     private var sweepTask: Task<Void, Never>?
     private var resuming: Set<String> = []
-    private var prepare: (@Sendable (TurnCheckpoint) async throws -> Void)?
+    private var recoveringSessions: Set<String> = []
+
+    package struct RecoveryChanged: NotificationCenter.AsyncMessage {
+        package typealias Subject = NSObject
+    }
+
+    package func recovering(_ session: String) -> Bool {
+        generation == nil || sweepTask != nil || recoveringSessions.contains(session)
+    }
+
+    private var prepare: (@Sendable (TurnCheckpoint) async throws -> Bool)?
     private var saveStoppedReply: (@Sendable (TurnCheckpoint) async throws -> Void)?
     private var resume: (@Sendable (TurnCheckpoint, Bool) async throws -> Void)?
 
@@ -21,7 +31,7 @@ package final class AbandonedTurnReconciliation {
 
     private func inFlight() -> Set<String> { Set(ChatCancelFlag.inFlightTurns(dataRoot: dataRoot).map(\.turnId)) }
 
-    package func arm(prepare: @escaping @Sendable (TurnCheckpoint) async throws -> Void,
+    package func arm(prepare: @escaping @Sendable (TurnCheckpoint) async throws -> Bool,
                      saveStoppedReply: @escaping @Sendable (TurnCheckpoint) async throws -> Void,
                      resume: @escaping @Sendable (TurnCheckpoint, Bool) async throws -> Void) {
         guard generation == nil else { return }
@@ -53,16 +63,13 @@ package final class AbandonedTurnReconciliation {
         defer { resuming.remove(recoveryID) }
         do {
             if sessionId.isEmpty {
-                let root = dataRoot.appendingPathComponent("chat/session_state")
-                for session in try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                    where try session.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true
-                    && session.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true {
+                let found = try TurnCheckpoint.unfinished(dataRoot: dataRoot)
+                if let error = found.unread.values.first { throw error }
+                for session in Set(found.turns.map(\.sessionId)).sorted() {
                     try Task.checkCancellation()
-                    try await reconcile(sessionId: session.lastPathComponent, turnId: "", userAuthorized: userAuthorized)
+                    try await reconcile(sessionId: session, turnId: "", userAuthorized: userAuthorized)
                 }
                 try Task.checkCancellation()
-                await RepairOwed.settle(dataRoot, operation: AbandonedTurnReconciler.operation(sessionId: sessionId, turnId: turnId),
-                    evidence: .init(source: "chat/session_state", id: "reconciled")).value
                 return
             }
             if turnId.isEmpty {
@@ -73,16 +80,30 @@ package final class AbandonedTurnReconciliation {
                 }
                 if let failed { throw failed }
                 try Task.checkCancellation()
-                await RepairOwed.settle(dataRoot, operation: AbandonedTurnReconciler.operation(sessionId: sessionId, turnId: turnId),
-                    evidence: .init(source: AbandonedTurnReconciler.owner(sessionId: sessionId, turnId: turnId), id: sessionId)).value
                 return
             }
-            let checkpoint = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
+            var checkpoint: TurnCheckpoint?
+            do { checkpoint = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId) }
+            catch is TurnCheckpoint.Damaged {
+                return try await AbandonedTurnReconciler(dataRoot: dataRoot).endUnreadable(turnId: turnId, sessionId: sessionId, at: Date())
+            }
             let lane = TurnTracePersistLane(dataRootOverride: dataRoot)
-            let evidence = try await lane.terminalEvidence(forTurn: turnId, acceptedAt: checkpoint?.acceptedAt)
+            var evidence: (hasTerminal: Bool, hasReplyTerminal: Bool, confirmsCheckpointProse: Bool,
+                           hasTrace: Bool, state: TurnTraceEvent.TerminalState?) = (false, false, false, false, nil)
+            let waiting = if let checkpoint { try await prepare(checkpoint) } else { false }
+            do { evidence = try await lane.terminalEvidence(forTurn: turnId, acceptedAt: waiting ? nil : checkpoint?.acceptedAt) }
+            catch is TurnTracePersistLane.TraceExpired { checkpoint?.stoppedReason = "trace_expired" }
             try Task.checkCancellation()
-            if let checkpoint {
-                try await prepare(checkpoint)
+            if var checkpoint {
+                if checkpoint.pendingMessageRuns != nil {
+                    guard let current = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId),
+                          current.runId == checkpoint.runId, current.pendingMessageRuns == nil else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    let reason = checkpoint.stoppedReason
+                    checkpoint = current
+                    checkpoint.stoppedReason = reason ?? current.stoppedReason
+                }
                 let settlingAttention = try Attention.requiresSettlement(checkpoint, dataRoot: dataRoot)
                 let retired = try await AbandonedTurnReconciler(dataRoot: dataRoot).settleCheckpoint(
                     checkpoint, evidence: evidence, saveStoppedReply: saveStoppedReply)
@@ -95,18 +116,17 @@ package final class AbandonedTurnReconciliation {
                 }
             } else {
                 guard evidence.hasTrace else { throw UnknownTurn() }
-                guard evidence.hasTerminal else { throw CocoaError(.fileNoSuchFile) }
+                if !evidence.hasTerminal {
+                    try await AbandonedTurnReconciler(dataRoot: dataRoot).endCutOff(
+                        turnId: turnId, sessionId: sessionId, at: Date(), reason: "no_checkpoint")
+                }
             }
-            await RepairOwed.settle(dataRoot, operation: "turn.reconcile:" + turnId,
-                evidence: .init(source: "experiences/experiences.sqlite", id: turnId)).value
         } catch is CancellationError {
             throw CancellationError()
         } catch is UnknownTurn {
             throw ToolFailureError("No checkpoint or retained trace was found for turn \(turnId). "
-                + "An owed repair names its own turn in its next call; make that call as written.", effects: .none)
+                + "What Home shows as wrong names its own turn in its next call; make that call as written.", effects: .none)
         } catch {
-            AbandonedTurnReconciler.owe(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId,
-                detail: error.localizedDescription)
             throw ToolFailureError("Turn \(turnId) still needs recovery: \(error.localizedDescription)", effects: .unknown,
                 owner: AbandonedTurnReconciler.owner(sessionId: sessionId, turnId: turnId),
                 nextCall: AbandonedTurnReconciler.repairCall(sessionId: sessionId, turnId: turnId))
@@ -121,7 +141,7 @@ package final class AbandonedTurnReconciliation {
         }
         let evidence = try await lane.terminalEvidence(forTurn: checkpoint.turnId, acceptedAt: checkpoint.acceptedAt)
         if evidence.hasReplyTerminal || (settlingAttention && evidence.hasTerminal) { return }
-        throw ToolFailureError("The resumed turn has no confirmed completed or waiting terminal; recovery remains owed.", effects: .unknown)
+        throw ToolFailureError("The resumed turn has no confirmed completed or waiting terminal, so its checkpoint is kept.", effects: .unknown)
     }
 
     private func sweepAtLaunch() {
@@ -130,21 +150,33 @@ package final class AbandonedTurnReconciliation {
         sweepTask = Task(priority: .utility) { [self] in
             defer {
                 sweepTask = nil
+                NotificationCenter.default.post(RecoveryChanged())
                 if self.generation != generation { sweepAtLaunch() }
             }
             let outcome = await AbandonedTurnReconciler(dataRoot: dataRoot).sweep(inFlightTurnIds: active)
             guard self.generation == generation, !Task.isCancelled else { return }
             let bySession = Dictionary(grouping: outcome.resumable.filter { !inFlight().contains($0.turnId) }, by: \.sessionId)
-            for (_, checkpoints) in bySession {
+            for (session, checkpoints) in bySession {
+                recoveringSessions.insert(session)
                 Task { [self] in
-                    for checkpoint in checkpoints.sorted(by: { $0.acceptedAt < $1.acceptedAt }) {
+                    defer {
+                        recoveringSessions.remove(session)
+                        NotificationCenter.default.post(RecoveryChanged())
+                    }
+                    let offers = Set(checkpoints.flatMap { $0.arrivalTurns() })
+                    let ordered = checkpoints.sorted {
+                        if offers.contains($0.turnId) != offers.contains($1.turnId) { return offers.contains($1.turnId) }
+                        return $0.acceptedAt < $1.acceptedAt
+                    }
+                    for checkpoint in ordered {
                         guard self.generation == generation, !Task.isCancelled else { return }
                         do {
-                            try await reconcile(sessionId: checkpoint.sessionId, turnId: checkpoint.turnId)
+                            if offers.contains(checkpoint.turnId),
+                               try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: session, turnId: checkpoint.turnId) == nil { continue }
+                            try await reconcile(sessionId: session, turnId: checkpoint.turnId)
                         } catch {
                             guard self.generation == generation, !Task.isCancelled else { return }
-                            OrganPulse.record("abandoned_turns", .failed,
-                                note: "Turn \(checkpoint.turnId) still owes recovery: \(error.localizedDescription)")
+                            nativeLog("[turns] turn %@ could not be finished: %@", checkpoint.turnId, error.localizedDescription)
                         }
                     }
                 }
@@ -153,15 +185,8 @@ package final class AbandonedTurnReconciliation {
                 OrganPulse.record("abandoned_turns", .failed, note: failure)
             } else {
                 OrganPulse.record("abandoned_turns", found: outcome.reconciled.count,
-                                  note: "\(outcome.resumable.count) resuming, \(outcome.reconciled.count) without a checkpoint owe recovery")
+                                  note: "\(outcome.resumable.count) resuming, \(outcome.reconciled.count) ended as cut off")
             }
-            guard !outcome.reconciled.isEmpty else { return }
-            FileHandle.standardError.write(
-                Data(
-                    ("AbandonedTurnReconciler: wrote \(outcome.reconciled.count) unfinished"
-                        + " repair obligation(s) across \(outcome.acceptedScanned) accepted turn(s)\n").utf8
-                )
-            )
         }
     }
 

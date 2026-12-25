@@ -9,7 +9,6 @@ final class SwiftOpenAIImageGenerationClient: Sendable {
     static let endpoint = URL(string: "https://api.openai.com/v1/images/generations")!
     static let userAgent = "NativeAgent/0.2.0"
     static let timeoutSeconds: TimeInterval = 180
-    static let maxImageCount = 4
 
     private let dataRoot: URL
 
@@ -33,7 +32,7 @@ final class SwiftOpenAIImageGenerationClient: Sendable {
         var body: [String: Any] = [
             "model": request.model,
             "prompt": ImageGenerationAdmission.clippedPrompt(trimmedPrompt),
-            "n": max(1, min(Self.maxImageCount, request.count)),
+            "n": request.count,
             "output_format": request.outputFormat,
         ]
         if let size = request.size?.trimmingCharacters(in: .whitespacesAndNewlines), !size.isEmpty {

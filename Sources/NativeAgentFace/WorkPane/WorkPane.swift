@@ -4,266 +4,7 @@ import Foundation
 import SwiftUI
 import NativeAgentShared
 
-// Blueprint: | `WorkPane.swift` | Pane state and native Make/Sense hosts; shared Steps, Screen facts and read documents; the Pane tab while the conversation holds a pane, showing the one the agent showed last; the thing the user looks at, held with the conversation whose transcript drew it and shown only in that one (on the Look tab, or in place in Simple), let go with the Look tab falling back to Steps once that conversation is no longer the open one, and never read or changed by an offscreen drawing |
-
-
-enum WorkPaneTab: Hashable {
-    case steps
-    case screen
-    case make(ref: String?)
-    case sense
-    case look(id: String)
-    case pane
-
-    enum Kind: String, Hashable { case steps, screen, make, sense, look, pane }
-
-    var kind: Kind {
-        switch self {
-        case .steps: .steps
-        case .screen: .screen
-        case .make: .make
-        case .sense: .sense
-        case .look: .look
-        case .pane: .pane
-        }
-    }
-}
-
-@MainActor
-@Observable
-final class WorkPaneState {
-    static let shared = WorkPaneState()
-
-    var tab: WorkPaneTab = .steps {
-        didSet {
-            endPreviewChoice()
-            if case .make(let ref) = tab { makeRef = ref }
-            guard tab.kind != .look, tab.kind != .pane else { return }
-            durableTab = tab.kind
-            saveSelection()
-        }
-    }
-    struct Look: Equatable {
-        let session: String
-        let thing: FaceResolvedAttachment
-    }
-
-    private(set) var makeRef: String?
-    private(set) var look: Look?
-    private(set) var looksInPlace = false
-    var panes: [String: String] = [:]
-    var selectedMakeVersions: [String: String] = [:] { didSet { saveSelection() } }
-    private(set) var hasInvalidSavedSelection = false
-    @ObservationIgnored private var canSaveSelection = false
-    @ObservationIgnored private var durableTab: WorkPaneTab.Kind = .steps
-    @ObservationIgnored private var closedByUser: Set<String> = []
-    @ObservationIgnored private var closedWithoutTurnRoster = false
-    @ObservationIgnored private var autoOpened: Set<String> = []
-    private struct PreviewChoice {
-        let session: String
-        let turn: String
-        let occurrence: PresentationOccurrence
-        var mount: UUID?
-    }
-    @ObservationIgnored private var previewChoice: PreviewChoice?
-    @ObservationIgnored private var mountedGeometry: (id: UUID, width: Double)?
-
-    private init() {
-        defer { canSaveSelection = !hasInvalidSavedSelection }
-        guard let raw = UserDefaults.standard.object(forKey: WorkPaneSnapshot.Preferences.selectionKey) else { return }
-        guard let saved = raw as? [String: Any],
-              let name = saved["tab"] as? String, let kind = WorkPaneTab.Kind(rawValue: name),
-              kind != .look, kind != .pane, let versions = saved["versions"] as? [String: String],
-              saved["reference"] == nil || saved["reference"] is String else {
-            hasInvalidSavedSelection = true
-            return
-        }
-        makeRef = saved["reference"] as? String
-        selectedMakeVersions = versions
-        tab = switch kind {
-        case .screen: .screen
-        case .make: .make(ref: makeRef)
-        case .sense: .sense
-        default: .steps
-        }
-        durableTab = tab.kind
-    }
-
-    private func saveSelection() {
-        guard canSaveSelection else { return }
-        var saved: [String: Any] = ["tab": durableTab.rawValue, "versions": selectedMakeVersions]
-        saved["reference"] = makeRef
-        UserDefaults.standard.set(saved, forKey: WorkPaneSnapshot.Preferences.selectionKey)
-    }
-
-    private(set) var isOpen: Bool {
-        get { UserDefaults.standard.bool(forKey: WorkPaneSnapshot.Preferences.openKey) }
-        set {
-            guard isOpen != newValue else { return }
-            UserDefaults.standard.set(newValue, forKey: WorkPaneSnapshot.Preferences.openKey)
-        }
-    }
-
-    private var transient: Bool {
-        get { UserDefaults.standard.bool(forKey: WorkPaneSnapshot.Preferences.transientKey) }
-        set {
-            guard transient != newValue else { return }
-            UserDefaults.standard.set(newValue, forKey: WorkPaneSnapshot.Preferences.transientKey)
-        }
-    }
-
-    var mountedWidth: Double? { mountedGeometry?.width }
-
-    func endPreviewChoice() { previewChoice = nil }
-
-    static func visibleChat(_ appModel: AppModel) -> Bool {
-        guard let window = ShotgunController.mainWindow(), window.isVisible, !window.isMiniaturized,
-              window.occlusionState.contains(.visible), window.alphaValue > 0,
-              !HUDController.shared.isOn, ApplicationLifetime.shared.chatIsVisible == true else { return false }
-        return appModel.facePreference(SimpleViewMode.key, as: String.self) == SimpleViewMode.advanced
-    }
-
-    private func live(_ choice: PreviewChoice, _ appModel: AppModel) -> Bool {
-        guard choice.session == appModel.activeChatSessionId, Self.visibleChat(appModel),
-              let turn = appModel.turnFace(for: choice.session), turn.activeTurnID == choice.turn,
-              turn.turnID == choice.turn, turn.isRunning, turn.preview?.isShowable == true else { return false }
-        return choice.occurrence.current(appModel)
-    }
-
-    func setMountedWidth(_ width: Double?, for id: UUID, appModel: AppModel) {
-        if let width {
-            mountedGeometry = (id, width)
-            guard let choice = previewChoice else { return }
-            guard isOpen, choice.mount == nil || choice.mount == id, live(choice, appModel),
-                  choice.occurrence.withheld ? tab != .screen : tab == .screen else { return endPreviewChoice() }
-            previewChoice?.mount = id
-        } else if mountedGeometry?.id == id {
-            mountedGeometry = nil
-            if previewChoice?.mount == id { endPreviewChoice() }
-        }
-    }
-
-    func snapshot(appModel: AppModel) -> WorkPaneSnapshot {
-        let name: String
-        let reference: String?
-        switch tab {
-        case .steps: name = "steps"; reference = nil
-        case .screen: name = "screen"; reference = nil
-        case .make(let ref):
-            name = "make"
-            reference = ref ?? appModel.face.slot(.makeShelf).value(as: MakeShelfFace.self)?.newest
-        case .sense: name = "sense"; reference = nil
-        case .look: name = "look"; reference = looked(in: appModel.activeChatSessionId)?.title
-        case .pane: name = "pane"; reference = nil
-        }
-        return .init(isVisible: isOpen, tab: name, reference: reference, version: reference.flatMap { selectedMakeVersions[$0] })
-    }
-
-    func closeIfIdle() {
-        endPreviewChoice()
-        guard transient else { return }
-        transient = false
-        isOpen = false
-    }
-
-    func userToggle(appModel: AppModel, byPerson: Bool) {
-        let choice = previewChoice
-        endPreviewChoice()
-        if isOpen {
-            if byPerson, let choice, !choice.occurrence.withheld, let mount = choice.mount,
-               mount == mountedGeometry?.id, tab == .screen, live(choice, appModel) {
-                choice.occurrence.displaced(byPerson: byPerson, appModel: appModel)
-            }
-            if let turns = appModel.turnSessionsFace { closedByUser.formUnion(turns.activeTurnIDs.values) }
-            else { closedWithoutTurnRoster = true }
-            if let turn = appModel.turnFace(for: appModel.activeChatSessionId)?.activeTurnID { closedByUser.insert(turn) }
-            transient = false
-            isOpen = false
-        } else {
-            userShow(tab)
-            if byPerson, let choice, choice.occurrence.withheld, isOpen, live(choice, appModel) {
-                if tab == .screen { choice.occurrence.displaced(byPerson: byPerson, appModel: appModel) }
-                else { previewChoice = choice }
-            }
-        }
-    }
-
-    func selectScreen(appModel: AppModel, mount: UUID, byPerson: Bool) {
-        let choice = previewChoice
-        tab = .screen
-        guard let choice, choice.occurrence.withheld, isOpen, choice.mount == mount,
-              mountedGeometry?.id == mount, live(choice, appModel) else { return }
-        choice.occurrence.displaced(byPerson: byPerson, appModel: appModel)
-    }
-
-    func userShow(_ tab: WorkPaneTab) {
-        closedByUser = []
-        closedWithoutTurnRoster = false
-        self.tab = tab
-        transient = false
-        isOpen = true
-    }
-
-    func looked(in session: String) -> FaceResolvedAttachment? {
-        look?.session == session ? look?.thing : nil
-    }
-
-    func userLook(_ thing: FaceResolvedAttachment, in session: String, inPlace: Bool) {
-        look = Look(session: session, thing: thing)
-        looksInPlace = inPlace
-    }
-
-    func endLookInPlace() { looksInPlace = false }
-
-    func follow(_ session: String) {
-        guard let look, look.session != session else { return }
-        self.look = nil
-        looksInPlace = false
-        if tab.kind == .look { tab = .steps }
-    }
-
-    func userClosed(turnID: String) -> Bool {
-        closedWithoutTurnRoster || closedByUser.contains(turnID)
-    }
-
-    func agentShow(_ tab: WorkPaneTab) {
-        self.tab = tab
-        if !isOpen || transient { transient = tab.kind != .make && tab.kind != .pane }
-        isOpen = true
-    }
-
-    func agentHide() {
-        endPreviewChoice()
-        transient = false
-        isOpen = false
-    }
-
-    func keep() { transient = false }
-
-    func autoOpenMake(turnID: String) {
-        guard !userClosed(turnID: turnID) else { return }
-        tab = .make(ref: nil)
-        transient = false
-        isOpen = true
-    }
-
-    func autoOpen(session: String, turnID: String, appModel: AppModel) {
-        guard !userClosed(turnID: turnID), !autoOpened.contains(turnID),
-              session == appModel.activeChatSessionId, Self.visibleChat(appModel) else { return }
-        if let running = appModel.turnSessionsFace?.activeTurnIDs { autoOpened.formIntersection(running.values) }
-        autoOpened.insert(turnID)
-        guard !isOpen, let occurrence = PresentationOccurrence(.screen, appModel: appModel) else { return }
-        let choice = PreviewChoice(session: session, turn: turnID, occurrence: occurrence)
-        guard live(choice, appModel) else { return }
-        if !occurrence.withheld {
-            tab = .screen
-            transient = true
-            isOpen = true
-        }
-        previewChoice = choice
-    }
-}
-
+// Blueprint: | `WorkPane.swift` | The Work pane beside the talk: its tabs and native Make/Sense hosts, shared Steps, Screen facts and read documents, the page the agent works on under that page's own name, the Pane tab while a pane of the conversation is out to the Work pane, showing the one the user last took out, the others reached from its title, and one closed let go; its width moved by its divider or VoiceOver; any press in it said to its state as the user's hand; the button that opens it, and the piece or live preview that does |
 
 struct WorkPane: View {
     static let minimumWidth = 320.0
@@ -278,41 +19,34 @@ struct WorkPane: View {
     @State private var dragStart: Double?
     @State private var mountID = UUID()
     private var sense: SenseViewFace? { appModel.face.slot(.senseView).value(as: SenseViewFace.self) }
-    private var holdsPane: Bool {
-        let session = appModel.activeChatSessionId
-        guard let pane = WorkPaneState.shared.panes[session] else { return false }
-        return appModel.face.slot(.page(PageFaceKey.pane(session, pane)))
-            .select("workPane.holdsPane", as: PartFaceSnapshot.self) { $0 != nil }
-    }
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.chatStage) private var chatStage
     private var chatPageIsVisible: Bool { chatStage.shown }
 
     var body: some View {
-        FacePreferences(keys: [WorkPaneSnapshot.Preferences.widthKey]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         let state = WorkPaneState.shared
         let width = quietOffscreenRead ? Self.floorWidth : min(dragWidth ?? storedWidth, maximumWidth)
         let sessionId = appModel.activeChatSessionId
         let looked = quietOffscreenRead ? nil : state.looked(in: sessionId)
+        let held = state.here(in: sessionId, appModel: appModel)
+        let heldPage = held.last.map { PageFaceKey.pane(sessionId, $0) }
         HStack(spacing: 0) {
             seam(width: width)
             VStack(alignment: .leading, spacing: 0) {
-                ShellTabs(tabs: tabs(looked: looked != nil), selection: Binding(
+                ShellTabs(tabs: tabs(looked: looked != nil, hasPane: heldPage != nil, place: state.place(in: sessionId)), selection: Binding(
                     get: { state.tab.kind },
                     set: { kind in
                         guard !quietOffscreenRead else { return }
                         let byPerson = NativePersonInput.currentActivation
-                        state.keep()
+                        state.take()
                         switch kind {
                         case .steps: state.tab = .steps
                         case .screen: state.selectScreen(appModel: appModel, mount: mountID, byPerson: byPerson)
-                        case .make: state.tab = .make(ref: state.makeRef)
+                        case .make: state.tab = .make(ref: nil)
                         case .sense: state.tab = .sense
                         case .look: state.tab = .look(id: looked?.id ?? "")
                         case .pane: state.tab = .pane
+                        case .page: if let place = state.place(in: sessionId) { state.tab = .page(place) }
                         }
                     }
                 ), label: "Work")
@@ -321,6 +55,9 @@ struct WorkPane: View {
                 .padding(.horizontal, Self.inset.leading)
                 .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
                 .padding(.bottom, NativeAgentSpacing.xs)
+
+                FacePreferenceIssue(key: WorkPaneSnapshot.Preferences.widthKey)
+                    .padding(.horizontal, Self.inset.leading)
 
                 if state.hasInvalidSavedSelection {
                     Text("I couldn't read the saved Work pane selection. Tab and Make choices you pick now last until the app quits.")
@@ -335,23 +72,24 @@ struct WorkPane: View {
                     switch state.tab {
                     case .steps: WorkPaneSteps(sessionId: sessionId)
                     case .screen: WorkPaneScreen(sessionId: sessionId)
-                    case .make(let ref): WorkPaneMakeView(ref: ref)
+                    case .make(let ref): WorkPaneMakeView(ref: ref).modifier(MadeSightHeard(hud: false))
                     case .sense:
                         if let sense {
                             WorkPaneSenseView(presentation: sense)
                         } else { FaceReadStatus(state: nil) }
                     case .look: WorkPaneLookView(thing: looked)
                     case .pane:
-                        let page = PageFaceKey.pane(sessionId, state.panes[sessionId] ?? "")
-                        ConversationPaneView(page: page, ended: { kept in
-                            guard !HUDController.shared.isOn else { return }
-                            state.tab = .steps
-                            if let kept { ApplicationLifetime.shared.request(.ownPage(kept)) }
-                        })
-                        .id(page)
+                        if let heldPage {
+                            VStack(alignment: .leading, spacing: 0) {
+                                WorkPaneOthers(session: sessionId, held: held)
+                                ConversationPaneView(page: heldPage, host: .work).id(heldPage)
+                            }
+                        } else { WorkPaneSteps(sessionId: sessionId) }
+                    case .page(let place): BesidePage(place: place).id(place)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .simultaneousGesture(TapGesture().onEnded { if !quietOffscreenRead { state.take() } })
             }
         }
         .frame(minWidth: Self.floorWidth, idealWidth: width, maxWidth: width)
@@ -365,6 +103,13 @@ struct WorkPane: View {
         .onChange(of: sessionId, initial: true) { _, now in
             if !quietOffscreenRead { state.follow(now) }
         }
+        .onChange(of: heldPage) { was, now in
+            guard !quietOffscreenRead, state.tab.kind == .pane else { return }
+            if now == nil { state.tab = .steps }
+            guard let was, let gone = PageFaceKey.paneParts(was), gone.session == sessionId, !HUDController.shared.isOn,
+                  let kept = PaneLook.kept(gone.id, of: was, appModel: appModel) else { return }
+            ApplicationLifetime.shared.request(.ownPage(kept))
+        }
         .onChange(of: storedWidth) { if dragStart == nil { dragWidth = nil } }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Work pane")
@@ -372,7 +117,7 @@ struct WorkPane: View {
         .modifier(FaceObservation(demand: .key(.senseView)))
     }
 
-    private func tabs(looked: Bool) -> [ShellTab<WorkPaneTab.Kind>] {
+    private func tabs(looked: Bool, hasPane: Bool, place: BesidePlace?) -> [ShellTab<WorkPaneTab.Kind>] {
         let state = WorkPaneState.shared
         var tabs: [ShellTab<WorkPaneTab.Kind>] = [
             ShellTab(key: .steps, title: "Steps"),
@@ -381,7 +126,8 @@ struct WorkPane: View {
         ]
         if sense?.html != nil || state.tab == .sense { tabs.append(ShellTab(key: .sense, title: "Sense")) }
         if looked { tabs.append(ShellTab(key: .look, title: "Look")) }
-        if holdsPane { tabs.append(ShellTab(key: .pane, title: "Pane")) }
+        if hasPane { tabs.append(ShellTab(key: .pane, title: "Pane")) }
+        if let place { tabs.append(ShellTab(key: .page, title: place.title)) }
         return tabs
     }
 
@@ -409,8 +155,42 @@ struct WorkPane: View {
                                 if dragWidth == storedWidth { self.dragWidth = nil } else { storedWidth = dragWidth }
                             }
                     )
-                    .accessibilityHidden(true)
+                    .accessibilityElement()
+                    .accessibilityLabel("Work pane width")
+                    .accessibilityValue("\(Int(width)) points")
+                    .accessibilityAdjustableAction { direction in
+                        let step = direction == .increment ? 40.0 : -40.0
+                        storedWidth = min(max(width + step, min(Self.minimumWidth, maximumWidth)), maximumWidth)
+                    }
             }
+    }
+}
+
+private struct WorkPaneOthers: View {
+    let session: String
+    let held: [String]
+    @Environment(AppModel.self) private var appModel
+
+    var body: some View {
+        let state = WorkPaneState.shared
+        if held.count > 1, let shown = held.last {
+            Menu {
+                ForEach(held.dropLast().reversed(), id: \.self) { pane in
+                    Button(title(pane)) { state.hold(pane, in: session) }
+                }
+            } label: {
+                Text(title(shown)).font(ShellType.labelSemibold).foregroundStyle(ShellInk.quiet).lineLimit(1)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Show another of this conversation's panes")
+            .padding(.horizontal, WorkPane.inset.leading)
+            .padding(.bottom, NativeAgentSpacing.xs)
+        }
+    }
+
+    private func title(_ pane: String) -> String {
+        appModel.face.slot(.page(PageFaceKey.pane(session, pane))).select("workPane.title", as: PartFaceSnapshot.self) { $0?.face?.title } ?? pane
     }
 }
 
@@ -476,7 +256,7 @@ private struct WorkPaneStepRows: View {
     var body: some View {
         let steps = appModel.turnPart("steps", for: sessionId) { $0?.steps ?? [] }
         if !steps.isEmpty {
-            FaceView(face: WorkPaneFace.steps(steps), door: ReadOnlyFaceDoor(), session: session)
+            FaceView(face: WorkPaneFace.steps(steps), door: ReadOnlyFaceDoor { MacFaceLinks.open($0, appModel) }, session: session)
         }
     }
 }
@@ -579,11 +359,16 @@ struct WorkPaneAutoOpen: View {
     @Environment(\.chatStage) private var chatStage
     private var chatPageIsVisible: Bool { chatStage.shown }
     @Environment(AppModel.self) private var appModel
-    @State private var lastMake: String?? = .none
-    private var makeSignal: String?? {
+    private struct MakeSignal: Equatable {
+        let reference: String?
+        let version: String?
+    }
+    @State private var lastMake: MakeSignal?
+    private var makeSignal: MakeSignal? {
         appModel.face.slot(.makeShelf).select("newest", as: MakeShelfFace.self) {
-            guard let value = $0, value.state == .ready else { return nil }
-            return .some(value.newest.map { ref in ref + " " + String(value.versions.filter { $0.reference == ref }.count) })
+            guard let shelf = $0, shelf.state == .ready else { return nil }
+            let version = shelf.newest.flatMap { ref in shelf.versions.last { $0.reference == ref }?.version }
+            return MakeSignal(reference: shelf.newest, version: version)
         }
     }
 
@@ -619,11 +404,11 @@ struct WorkPaneAutoOpen: View {
             .modifier(FaceObservation(demand: .key(.makeShelf)))
             .onChange(of: makeSignal, initial: true) { _, signal in
                 guard let newest = signal else { return }
-                defer { lastMake = .some(newest) }
-                guard let lastMake, newest != lastMake,
+                defer { lastMake = newest }
+                guard let lastMake, newest != lastMake, let reference = newest.reference, newest.version != nil,
                       let turnID = appModel.turnFace(for: appModel.activeChatSessionId)?.activeTurnID
                 else { return }
-                WorkPaneState.shared.autoOpenMake(turnID: turnID)
+                WorkPaneState.shared.autoOpenMake(reference, turnID: turnID)
             }
     }
 }
@@ -631,20 +416,20 @@ struct WorkPaneAutoOpen: View {
 
 struct ShellViewCommands: Commands {
     let appModel: AppModel
-    private var sidebarsHidden: Bool? { appModel.facePreference(WorkPaneSnapshot.Preferences.sidebarsHiddenKey, as: Bool.self) }
+    private var sidebarsHidden: Bool { appModel.facePreference(WorkPaneSnapshot.Preferences.sidebarsHiddenKey, as: Bool.self) ?? false }
     @AppStorage(WorkPaneSnapshot.Preferences.openKey) private var workPaneOpen = false
     private var viewMode: String? { appModel.facePreference(SimpleViewMode.key, as: String.self) }
     private var shotgunShortcut: String? { appModel.facePreference(ShotgunShortcut.storageKey, as: String.self) }
-    private var warmth: Bool? { appModel.facePreference("uiMoodTint", as: Bool.self) }
+    private var warmth: Bool { appModel.facePreference("uiMoodTint", as: Bool.self) ?? true }
 
     var body: some Commands {
         CommandGroup(after: .sidebar) {
-            if let sidebarsHidden {
-                Button(sidebarsHidden ? "Show sidebar" : "Hide sidebar") {
-                    appModel.setFacePreference(.bool(!sidebarsHidden), for: WorkPaneSnapshot.Preferences.sidebarsHiddenKey)
-                }
-                .keyboardShortcut("0", modifiers: .command)
-            } else { Button("Reading the sidebar preference…") {}.disabled(true) }
+            Button(sidebarsHidden ? "Show sidebar" : "Hide sidebar") {
+                appModel.setFacePreference(.bool(!sidebarsHidden), for: WorkPaneSnapshot.Preferences.sidebarsHiddenKey)
+            }
+            .keyboardShortcut("0", modifiers: .command)
+            .disabled(![SimpleViewMode.simple, SimpleViewMode.advanced].contains(viewMode))
+            unsaved(WorkPaneSnapshot.Preferences.sidebarsHiddenKey)
             Button(workPaneOpen ? "Hide Work pane" : "Show Work pane") {
                 WorkPaneState.shared.userToggle(appModel: appModel, byPerson: NativePersonInput.currentActivation)
             }
@@ -657,11 +442,20 @@ struct ShellViewCommands: Commands {
                 .map { KeyboardShortcut(.space, modifiers: $0) })
             if AppearanceController.shared.isDark {
                 Divider()
-                if let warmth {
-                    Toggle("Warmth in the glass", isOn: Binding(get: { warmth }, set: { value in
-                        appModel.setFacePreference(.bool(value), for: "uiMoodTint")
-                    }))
-                } else { Button("Reading the warmth preference…") {}.disabled(true) }
+                Toggle("Warmth in the glass", isOn: Binding(get: { warmth }, set: { value in
+                    appModel.setFacePreference(.bool(value), for: "uiMoodTint")
+                }))
+                unsaved("uiMoodTint")
+            }
+        }
+    }
+
+    @ViewBuilder private func unsaved(_ key: String) -> some View {
+        if let issue = appModel.preferenceIssue(key) {
+            Text(issue)
+            if appModel.lookEdits[key]?.issue != nil {
+                Button("Try saving it again") { appModel.retryPreference(key) }
+                Button("Put it back") { appModel.putBackPreference(key) }
             }
         }
     }

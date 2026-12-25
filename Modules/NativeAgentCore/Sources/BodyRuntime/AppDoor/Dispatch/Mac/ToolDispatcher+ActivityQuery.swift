@@ -24,18 +24,21 @@ extension ToolDispatcher {
         switch error {
         case .captureDisabled:
             return ToolFailureError(error.description, effects: .none, owner: file.path,
-                tap: "Trust > Features > Activity capture > Record which apps you use", personDecides: true,
+                tap: "Trust > Activity capture > Record which apps you use", personDecides: true,
                 code: "activity_capture_disabled", status: .refused,
                 instruction: "Only the user can enable activity capture; enabling cannot recover activity from while it was off.")
         case .modelAccessDisabled:
             return ToolFailureError(error.description, effects: .none, owner: file.path,
-                tap: "Trust > Features > My access > Let me answer from activity history", personDecides: true,
+                tap: "Trust > Activity capture > Let me answer from activity history", personDecides: true,
                 code: "activity_model_access_disabled", status: .refused,
                 instruction: "Only the user can enable activity model access.")
         case .remoteSurfaceRefused:
             return ToolFailureError(error.description, effects: .none, owner: "Full Mac authority for this request",
                 tap: "NativeAgent > Chat", personDecides: true, code: "activity_surface_denied", status: .refused,
                 instruction: "Ask in NativeAgent's Mac chat; activity model access is required there without admitted Full Mac.")
+        case .policyChanged:
+            return ToolFailureError(error.description, effects: .none, owner: file.path,
+                code: "activity_policy_changed", status: .refused, instruction: "Check the current Activity capture settings.")
         case .policyUnavailable:
             return ToolFailureError(error.description, effects: .none, owner: file.path,
                 tap: "Finder > Go > Go to Folder > \(file.deletingLastPathComponent().path) > activity_policy.json > Open With > TextEdit",
@@ -124,7 +127,7 @@ extension ToolDispatcher {
                 to: range.to,
                 bundleID: input["bundle_id"]?.trimmedString,
                 timezone: timezone,
-                rowCap: ToolArguments.integerArgument(input["limit"]) ?? ActivityQueries.maxRows
+                rowCap: turn.reach.rows(ToolArguments.integerArgument(input["limit"]), usual: ActivityQueries.maxRows, most: ActivityQueries.maxRows)
             ), fullMacAdmitted: fullMacAdmitted)
         } catch let error as ActivityQueries.QueryError {
             throw activityQueryFailure(error)

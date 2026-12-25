@@ -1,5 +1,6 @@
+import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ProviderPrimaryButtonStyle.swift` | `ProviderPrimaryButtonStyle`: the setup sheet's primary on the house `.shellProminent` fill, which, while it cannot act yet, keeps its fill at half strength so it still reads as the button that will act |
+// Blueprint: | `ProviderPrimaryButtonStyle.swift` | `ProviderPrimaryButtonStyle`: the setup sheet's primary on the one main button (`NativeAgentMainButton`) fill, which, while it cannot act yet, keeps its fill at half strength so it still reads as the button that will act |
 
 struct ProviderPrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
@@ -12,7 +13,7 @@ private struct ProviderPrimaryButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        ShellProminentButtonStyle().makeBody(configuration: configuration)
+        NativeAgentMainButton().makeBody(configuration: configuration)
             .environment(\.isEnabled, true)
             .opacity(isEnabled ? 1 : 0.45)
     }

@@ -15,7 +15,7 @@ extension NativeAgentEngine {
         guard let face = snapshot?.drawnFace else {
             throw snapshot?.error ?? PartCallError(code: "inbox_unread", message: "The Inbox has not been read yet.")
         }
-        return face.sections.flatMap(\.allRows).first { $0.id == matter }
+        return face.sections.lazy.flatMap(\.allRows).first { $0.id == matter }
     }
 
     public static let telegramUnconfiguredReason =
@@ -104,7 +104,7 @@ extension NativeAgentEngine {
         let telegramBot = TelegramBot(
             dataRoot: dataRoot,
             completenessDeps: TelegramBotCompletenessDeps(
-                routing: TelegramProviderRoutingBridge(routing: providerRouting, dataRoot: dataRoot, choose: { setting, value, turn in
+                routing: TelegramProviderRoutingBridge(routing: providerRouting, choose: { setting, value, turn in
                     let sender = try TelegramCommandSender(turn: turn, dataRoot: dataRoot)
                     try sender.requireOwner()
                     guard let envelope = sender.turn.envelope else { throw TelegramBotError.invalidRequest }
@@ -164,16 +164,13 @@ extension NativeAgentEngine {
             bot: telegramBot,
             dataRoot: dataRoot,
             partFace: telegramFace,
-            offsetURL: dataRoot
-                .appendingPathComponent("telegram", isDirectory: true)
-                .appendingPathComponent("last_offset.json"),
             approvalHandler: approvalFiler,
             attachmentChatHandler: handler,
-            voiceTranscriber: makeTelegramVoiceTranscriber(cfg: cfg),
+            hearsVoice: cfg.voiceTranscriptionEnabled,
+            openings: engine.openings,
             onCapabilityDenied: { capability in
                 await fileSystemPermissionNotice(capability: capability, dataRoot: dataRoot)
-            },
-            voiceMaxBytes: cfg.voiceMaxBytes
+            }
         )
     }
 
@@ -194,11 +191,6 @@ extension NativeAgentEngine {
         await ChatSurfaceBackgroundWork.retireSystemPermissionCardIfGranted(
             dataRoot: dataRoot,
             permissionStatus: { NativeAgentEngine.live.ports.backgroundWork.speechPermission })
-    }
-
-    public static func makeTelegramVoiceTranscriber(cfg: TelegramConfig) -> SwiftAppleSpeechTranscriber? {
-        guard cfg.voiceTranscriptionEnabled else { return nil }
-        return SwiftAppleSpeechTranscriber(contextualStrings: { [NativeAgentEngine.live.ports.backgroundWork.voiceName] })
     }
 
 }

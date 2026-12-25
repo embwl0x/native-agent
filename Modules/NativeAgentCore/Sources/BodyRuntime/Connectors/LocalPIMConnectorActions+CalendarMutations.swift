@@ -9,14 +9,11 @@ import MacNerves
 
 extension LocalPIMConnectorActions {
     public static func calendarCreateEvent(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
-        let store = LocalPIMStore()
-        let granted = try await store.requestCalendarAccess(.write)
-        guard granted else {
-            return permissionEnvelope(
-                actionId: "mac.calendar_create_event",
-                source: "calendar",
-                status: calendarAuthorizationState(), mode: .write, handsBack: handsBack
-            )
+        let access = currentEventKitAuthorization(for: .event)
+        let isWriteOnly = access == .limited
+        guard access == .granted || isWriteOnly else {
+            return permissionEnvelope(actionId: "mac.calendar_create_event", source: "calendar", authorization: access,
+                                      mode: .write, handsBack: handsBack)
         }
 
         guard let title = input["title"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -28,24 +25,28 @@ extension LocalPIMConnectorActions {
                 "reason": .string("Missing required field: title"),
             ])
         }
-        guard let startDate = parseInputDate(input["start"]) else {
-            return .object([
-                "status": .string("failed"),
-                "effects": .string("none"),
-                "actionId": .string("mac.calendar_create_event"),
-                "reason": .string("start needs a time like 2026-09-25T15:00 (local), one with Z or an offset, or epoch seconds."),
-            ])
+        let now = Date()
+        guard let start = inputTime(input["start"], now: now) else {
+            return CalendarArgumentError(action: "mac.calendar_create_event", reason: "Give start as a local day, ISO time or epoch seconds.").result
         }
-        let endDate = parseInputDate(input["end"]) ?? startDate.addingTimeInterval(3600)
-        guard endDate > startDate, input["end"] == nil || parseInputDate(input["end"]) != nil else {
-            return .object(["status": .string("failed"), "effects": .string("none"), "reason": .string("end must be a valid time after start.")])
+        let allDay: Bool
+        do { allDay = try inputBool(input, key: "all_day", defaultValue: start.allDay, action: "mac.calendar_create_event") }
+        catch { return error.result }
+        let end = inputTime(input["end"], now: now)
+        guard input["end"] == nil || end != nil, !allDay || (start.allDay && end?.allDay != false) else {
+            return CalendarArgumentError(action: "mac.calendar_create_event", reason: "Give a valid end. All-day events take local dates.").result
+        }
+        let startDate = start.at
+        let endDate = end?.at ?? (allDay ? Calendar.current.dateInterval(of: .day, for: startDate)?.end : startDate.addingTimeInterval(3600))
+        guard let endDate, endDate > startDate else {
+            return CalendarArgumentError(action: "mac.calendar_create_event", reason: "Give an exclusive end after start.").result
         }
         let notes = input["notes"]?.scalarText
         let location = input["location"]?.scalarText
         let calendarNameField = input["calendar_name"]
         let calendarName = calendarNameField?.scalarText?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if input["calendar_id"] != nil, input["calendar_id"]?.scalarText?.isEmpty != false {
+        if input["calendar_id"] != nil, ThingArgument.id(input["calendar_id"])?.isEmpty != false {
             return .object(["status": .string("failed"), "effects": .string("none"), "reason": .string("Unknown calendar_id.")])
         }
         let calendarNameSupplied: Bool = {
@@ -62,9 +63,9 @@ extension LocalPIMConnectorActions {
             ])
         }
 
-        let isWriteOnly = LocalPIMStore.calendarIsWriteOnly
+        let store = LocalPIMStore()
         let pickedCalendar: EKCalendar?
-        if let calendarID = input["calendar_id"]?.scalarText, !calendarID.isEmpty {
+        if let calendarID = ThingArgument.id(input["calendar_id"]), !calendarID.isEmpty {
             let calendars = isWriteOnly ? store.defaultCalendarForNewEvents.map { [$0] } ?? [] : store.calendars(for: .event)
             guard let matched = calendars.first(where: { $0.calendarIdentifier == calendarID }),
                   calendarName == nil || matched.title.caseInsensitiveCompare(calendarName!) == .orderedSame else {
@@ -73,10 +74,6 @@ extension LocalPIMConnectorActions {
             }
             pickedCalendar = matched
         } else if isWriteOnly {
-            guard input["calendar_id"] == nil || input["calendar_id"] == .null else {
-                return .object(["status": .string(
-                    "failed"), "effects": .string("none"), "reason": .string("calendar_id is unavailable or does not match calendar_name.")])
-            }
             if let calendarName, !calendarName.isEmpty {
                 return .object([
                     "status": .string("failed"),
@@ -99,7 +96,7 @@ extension LocalPIMConnectorActions {
                     "effects": .string("none"),
                     "actionId": .string("mac.calendar_create_event"),
                     "reason": .string("Calendar name is missing or ambiguous; choose an exact calendar_id."),
-                    "available": .array(calendars.map { .object(["title": .string($0.title), "calendarId": .string($0.calendarIdentifier)]) }),
+                    "available": .array(calendars.map { .object(["id": .string($0.calendarIdentifier), "name": .string($0.title)]) }),
                 ])
             }
             pickedCalendar = matched
@@ -111,7 +108,7 @@ extension LocalPIMConnectorActions {
                 "status": .string("failed"),
                 "effects": .string("none"),
                 "actionId": .string("mac.calendar_create_event"),
-                "reason": .string("No calendar available to write to"),
+                "reason": .string("I can’t find a calendar to write to in Apple Calendar. Check the calendar app or site you use."),
             ])
         }
 
@@ -121,6 +118,7 @@ extension LocalPIMConnectorActions {
 
         let event = store.makeEvent()
         event.title = title
+        event.isAllDay = allDay
         event.startDate = startDate
         event.endDate = endDate
         if let notes, !notes.isEmpty { event.notes = notes }
@@ -139,56 +137,24 @@ extension LocalPIMConnectorActions {
             ])
         }
 
-        return .object([
-            "status": .string("completed"),
-            "actionId": .string("mac.calendar_create_event"),
-            "source": .string("eventkit"),
-            "eventId": .string(event.eventIdentifier ?? ""),
-            "title": .string(NativeAppSecretRedactor.redactText(title)),
-            "start": event.startDate.map { .string(iso($0)) } ?? .null,
-            "end": event.endDate.map { .string(iso($0)) } ?? .null,
-            "timeZone": .string(TimeZone.current.identifier),
-            "calendar": .string(targetCalendar.title),
-            "calendarId": .string(targetCalendar.calendarIdentifier),
-            "usedDefaultCalendar": .bool(input["calendar_id"] == nil && !calendarNameSupplied),
-            "invitations": .string("not_sent"),
-        ])
+        return try PIMEvent(event).answer()
     }
 
     struct CalendarModifyArguments {
-        let id: String
-        var expectedStart: Date?
+        let event: ExpectedEvent
         var title: String?
-        var start: Date?
-        var end: Date?
+        var start: Time?
+        var end: Time?
         var notes: String?
         var location: String?
         var fields: [String] = []
-    }
-
-    private static func calendarEventID(input: [String: JSONValue]) -> String? {
-        for key in ["id", "event_id", "eventId"] {
-            if let id = input[key]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty {
-                return id
-            }
-        }
-        return nil
     }
 
     static func calendarModifyArguments(input: [String: JSONValue]) throws(CalendarArgumentError) -> CalendarModifyArguments {
         func invalid(_ reason: String) -> CalendarArgumentError {
             CalendarArgumentError(action: "mac.calendar_modify_event", reason: reason)
         }
-        guard let id = calendarEventID(input: input) else {
-            throw invalid("Missing required field: id")
-        }
-        var arguments = CalendarModifyArguments(id: id)
-        if input.keys.contains("expected_start") {
-            guard let start = parseInputDate(input["expected_start"]) else {
-                throw invalid("expected_start must be the observed startAt from calendar.upcoming, as ISO-8601 or epoch seconds.")
-            }
-            arguments.expectedStart = start
-        }
+        var arguments = CalendarModifyArguments(event: try expectedEvent(input, action: "mac.calendar_modify_event"))
         if input.keys.contains("title") {
             guard case .string(let raw) = input["title"] else {
                 throw invalid("Invalid field: title (must be a non-empty string)")
@@ -198,15 +164,16 @@ extension LocalPIMConnectorActions {
             arguments.title = title
             arguments.fields.append("title")
         }
+        let now = Date()
         if input.keys.contains("start") {
-            guard let start = parseInputDate(input["start"]) else {
+            guard let start = inputTime(input["start"], now: now) else {
                 throw invalid("start needs a time like 2026-09-25T15:00 (local), one with Z or an offset, or epoch seconds.")
             }
             arguments.start = start
             arguments.fields.append("start")
         }
         if input.keys.contains("end") {
-            guard let end = parseInputDate(input["end"]) else {
+            guard let end = inputTime(input["end"], now: now) else {
                 throw invalid("end needs a time like 2026-09-25T16:00 (local), one with Z or an offset, or epoch seconds.")
             }
             arguments.end = end
@@ -236,17 +203,10 @@ extension LocalPIMConnectorActions {
         let arguments: CalendarModifyArguments
         do { arguments = try calendarModifyArguments(input: input) }
         catch { return error.result }
+        if let refusal = readRefusal(.event, actionId: "mac.calendar_modify_event", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        let granted = try await store.requestCalendarAccess(.read)
-        guard granted else {
-            return permissionEnvelope(
-                actionId: "mac.calendar_modify_event",
-                source: "calendar",
-                status: calendarAuthorizationState(), handsBack: handsBack
-            )
-        }
 
-        guard let found = store.event(withIdentifier: arguments.id) else {
+        guard let found = store.event(withIdentifier: arguments.event.id) else {
             return .object([
                 "status": .string("failed"),
                 "effects": .string("none"),
@@ -255,23 +215,37 @@ extension LocalPIMConnectorActions {
                 "detail": .string("No calendar event has that id, so nothing changed. List the calendar for current ids."),
             ])
         }
-        guard let event = try await store.occurrence(of: found, expectedStart: arguments.expectedStart) else {
-            return CalendarArgumentError(action: "mac.calendar_modify_event", reason:
-                "event_changed: occurrence unavailable; refresh calendar.upcoming and pass its id and startAt as expected_start.").result
+        guard let event = try await store.occurrence(of: found, expectedStart: arguments.event.start) else {
+            return occurrenceNeeded("mac.calendar_modify_event", arguments.event)
         }
+        guard !changed(event, since: arguments.event) else { return eventChanged("mac.calendar_modify_event") }
 
         guard event.calendar.allowsContentModifications else {
             return CalendarArgumentError(action: "mac.calendar_modify_event", reason: "calendar_read_only").result
         }
         if arguments.start != nil || arguments.end != nil {
-            guard let start = arguments.start ?? event.startDate, let end = arguments.end ?? event.endDate, end > start else {
+            guard let oldStart = event.startDate, let oldEnd = event.endDate,
+                  !event.isAllDay || (arguments.start?.allDay != false && arguments.end?.allDay != false) else {
+                return CalendarArgumentError(action: "mac.calendar_modify_event", reason: "An all-day span needs local dates.").result
+            }
+            let start = arguments.start?.at ?? oldStart
+            let end: Date?
+            if let given = arguments.end {
+                end = given.at
+            } else if event.isAllDay {
+                let days = PIMEvent.days(from: oldStart, to: oldEnd)
+                end = days.flatMap { Calendar.current.date(byAdding: .day, value: $0, to: start) }.map { Calendar.current.startOfDay(for: $0) }
+            } else {
+                end = start.addingTimeInterval(oldEnd.timeIntervalSince(oldStart))
+            }
+            guard let end, end > start else {
                 return CalendarArgumentError(action: "mac.calendar_modify_event", reason: "end must be after start.").result
             }
+            if arguments.start != nil { event.startDate = start }
+            event.endDate = end
         }
 
         if let title = arguments.title { event.title = title }
-        if let start = arguments.start { event.startDate = start }
-        if let end = arguments.end { event.endDate = end }
         if let notes = arguments.notes { event.notes = notes }
         if let location = arguments.location { event.location = location }
 
@@ -287,29 +261,17 @@ extension LocalPIMConnectorActions {
             ])
         }
 
-        var receipt: [String: JSONValue] = [
-            "status": .string("completed"),
-            "actionId": .string("mac.calendar_modify_event"),
-            "source": .string("eventkit"),
-            "eventId": .string(event.eventIdentifier ?? arguments.id),
-            "start": event.startDate.map { .string(iso($0)) } ?? .null,
-            "end": event.endDate.map { .string(iso($0)) } ?? .null,
-            "timeZone": .string(TimeZone.current.identifier),
-            "fields_updated": .array(arguments.fields.map { .string($0) }),
-        ]
-        if arguments.title != nil { receipt["title"] = event.title.map { .string(NativeAppSecretRedactor.redactText($0)) } ?? .null }
-        if arguments.location != nil { receipt["location"] = event.location.map { .string(NativeAppSecretRedactor.redactText($0)) } ?? .null }
-        if arguments.notes != nil { receipt["notesPreview"] = event.notes.map { .string(String(NativeAppSecretRedactor.redactText($0).prefix(300))) } ?? .null }
-        return .object(receipt)
+        return try PIMEvent(event).answer()
     }
 
-    static func calendarDeleteExpectation(input: [String: JSONValue]) throws(CalendarArgumentError) -> (id: String, title: String, start: Date) {
-        guard let id = calendarEventID(input: input), let title = input["expected_title"]?.scalarText,
-              let start = parseInputDate(input["expected_start"]) else {
-            throw CalendarArgumentError(action: "mac.calendar_delete_event",
-                reason: "Provide exact id, expected_title, and expected_start from mac_calendar_list_upcoming.")
-        }
-        return (id, title, start)
+    private static func eventChanged(_ action: String) -> JSONValue {
+        CalendarArgumentError(action: action, reason: "event_changed: it is not as you saw it; read the calendar again before retrying").result
+    }
+
+    private static func occurrenceNeeded(_ action: String, _ expected: ExpectedEvent) -> JSONValue {
+        guard expected.start == nil else { return eventChanged(action) }
+        return CalendarArgumentError(action: action,
+            reason: "occurrence_needed: the event recurs; give the event itself from calendar.upcoming as id, or {id, start_at}.").result
     }
 
     public static func calendarDeleteEvent(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
@@ -317,23 +279,18 @@ extension LocalPIMConnectorActions {
         func failed(_ reason: String, effects: String = "none") -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string(effects), "reason": .string(reason)])
         }
-        let expected: (id: String, title: String, start: Date)
-        do { expected = try calendarDeleteExpectation(input: input) }
+        let expected: ExpectedEvent
+        do { expected = try expectedEvent(input, action: actionId) }
         catch { return error.result }
+        if let refusal = readRefusal(.event, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestCalendarAccess(.read) else {
-            return permissionEnvelope(actionId: actionId, source: "calendar", status: calendarAuthorizationState(), handsBack: handsBack)
-        }
         guard let found = store.event(withIdentifier: expected.id) else {
             return failed("event_not_found")
         }
         guard let event = try await store.occurrence(of: found, expectedStart: expected.start) else {
-            return failed("event_changed: occurrence unavailable; refresh the event and confirm its id and start before retrying")
+            return occurrenceNeeded(actionId, expected)
         }
-        guard NativeAppSecretRedactor.redactText(event.title ?? "(Untitled event)") == expected.title,
-              LocalPIMStore.startMatches(event.startDate, expected.start) else {
-            return failed("event_changed: refresh the event and confirm the intended occurrence before retrying")
-        }
+        guard !changed(event, since: expected) else { return eventChanged(actionId) }
         guard event.calendar.allowsContentModifications else { return failed("calendar_read_only") }
         do {
             try store.remove(event)
@@ -342,10 +299,6 @@ extension LocalPIMConnectorActions {
         } catch {
             return failed(error.localizedDescription, effects: "unknown")
         }
-        return .object([
-            "status": .string("completed"), "actionId": .string(actionId),
-            "source": .string("eventkit"), "eventId": .string(expected.id),
-            "scope": .string("this_event"),
-        ])
+        return try ReceiptAnswer().answer()
     }
 }

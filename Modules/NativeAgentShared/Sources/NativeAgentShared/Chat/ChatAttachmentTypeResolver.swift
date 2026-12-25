@@ -1,22 +1,35 @@
 import Foundation
-// Blueprint: | `ChatAttachmentTypeResolver.swift` | Chat file types and byte limits, speech correction in attachments, and voice-draft joining |
+// Blueprint: | `ChatAttachmentTypeResolver.swift` | Chat file types, the kept kind of any other file, picture types by pasteboard identifier and byte limits |
 
 public enum ChatAttachmentTypeResolver {
     public static let fileByteLimit = 10_000_000
+    public static let folderMIME = "inode/directory"
+    public static let kept = (type: "file", mime: "application/octet-stream")
 
-    public static func voiceDraft(base: String, transcript: String) -> String {
-        let base = base.trimmingCharacters(in: .whitespacesAndNewlines)
-        let spoken = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.isEmpty { return spoken }
-        if spoken.isEmpty { return base }
-        return base + " " + spoken
+    public static func anyTypeAndMime(forExtension ext: String) -> (type: String, mime: String) {
+        switch ext.lowercased() {
+        case "tif", "tiff": ("image", "image/tiff")
+        case "heif": ("image", "image/heif")
+        case "bmp": ("image", "image/bmp")
+        case "docx": ("file", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        case "csv": ("file", "text/csv")
+        default: typeAndMime(forExtension: ext) ?? kept
+        }
     }
 
-    public static func submittingSpeech(_ attachments: [MultimodalAttachment], text: String) -> [MultimodalAttachment] {
-        attachments.map {
-            var attachment = $0
-            if attachment.utterance != nil { attachment.utterance?.correctedText = text }
-            return attachment
+    public static func imageType(in identifiers: [String]) -> String? {
+        identifiers.first { imageMIME($0) != nil }
+    }
+
+    public static func imageMIME(_ identifier: String) -> String? {
+        switch identifier {
+        case "public.png": "image/png"
+        case "public.jpeg": "image/jpeg"
+        case "public.tiff": "image/tiff"
+        case "public.heic": "image/heic"
+        case "com.compuserve.gif": "image/gif"
+        case "org.webmproject.webp": "image/webp"
+        default: nil
         }
     }
 

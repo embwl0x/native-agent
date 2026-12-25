@@ -4,7 +4,6 @@
 public protocol QuietComposerCommandPort: QuietChatSessionCommandPort {
     associatedtype ComposerModel: QuietComposerModel
     associatedtype ComposerEffort: QuietComposerEffort
-    var chatPersona: String { get set }
     var chatReasoningEffort: String { get set }
     var chatFastMode: Bool { get set }
     var isSavingChatBrain: Bool { get }

@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
@@ -16,11 +15,9 @@ public enum ChatCancelFlag {
         public let acceptedAt: Date
         public let stop: URL
         fileprivate let modelPresentation: TurnPresentationModelCall.InFlight?
-        fileprivate let planPresentation: TurnPresentationPlan
         fileprivate let token: UUID
 
         package var modelCall: TurnPresentationModelCall? { modelPresentation?.current }
-        package var plan: [TurnFace.PlanStep] { planPresentation.current }
     }
 
     private enum Intent: Sendable, Equatable { case requested, delivered }
@@ -54,7 +51,7 @@ public enum ChatCancelFlag {
     }
 
     private static func stopRecord(_ sessions: URL, runId: String) -> URL {
-        let digest = SHA256.hash(data: Data(runId.utf8)).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256Hex.of(utf8: runId)
         return sessions.appendingPathComponent(".stop/\(digest)")
     }
 
@@ -65,9 +62,8 @@ public enum ChatCancelFlag {
             throw ToolFailureError("A turn needs one Stop registration for a valid conversation.", effects: .none)
         }
         let stop = tagged(marker(dataRoot: turn.dataRoot, sessionId: session), runId: turn.run)
-        let plan = TurnPresentationPlan()
         let entry = InFlightTurn(runId: turn.run, sessionId: session, turnId: turn.id, acceptedAt: Date(), stop: stop,
-            modelPresentation: turn[TurnPresentationModelCall.InFlight.self], planPresentation: plan, token: UUID())
+            modelPresentation: turn[TurnPresentationModelCall.InFlight.self], token: UUID())
         let accepted = registry.withLock { runs in
             let key = sessionKey(stop)
             let root = sessions(in: turn.dataRoot).path
@@ -85,7 +81,6 @@ public enum ChatCancelFlag {
         NotificationCenter.default.post(InFlightDidChange())
         var held = turn
         held[Registration.self] = entry
-        held[TurnPresentationPlan.self] = plan
         return held
     }
 
@@ -113,8 +108,7 @@ public enum ChatCancelFlag {
             let key = sessionKey(entry.stop)
             guard runs.inFlight[key]?[entry.runId]?.turn.token == entry.token else { return false }
             runs.inFlight[key]?[entry.runId]?.settled = true
-            let clearedPlan = entry.planPresentation.finish()
-            return runs.releaseSettled(key: key, runId: entry.runId) || clearedPlan
+            return runs.releaseSettled(key: key, runId: entry.runId)
         }
         if changed { NotificationCenter.default.post(InFlightDidChange()) }
     }
@@ -152,6 +146,10 @@ public enum ChatCancelFlag {
         interruptedForRestart(tagged(marker(dataRoot: dataRoot, sessionId: sessionId), runId: runId))
     }
 
+    package static func hasStopIntent(dataRoot: URL, sessionId: String, runId: String) -> Bool {
+        hasStopIntent(tagged(marker(dataRoot: dataRoot, sessionId: sessionId), runId: runId))
+    }
+
     public static func inFlightRunIDs() -> Set<String> {
         registry.withLock { Set($0.inFlight.values.flatMap { $0.keys }) }
     }
@@ -178,16 +176,30 @@ public enum ChatCancelFlag {
         let path = marker(dataRoot: dataRoot, sessionId: session)
         return registry.withLock { runs in
             let key = sessionKey(path)
-            let targets = runIDs.isEmpty ? runs.inFlight[key].map { Array($0.keys) } ?? runs.latest[key].map { [$0] } ?? [] : runIDs
+            let going = Array(runs.inFlight[key, default: [:]].keys) + runs.commands[key, default: [:]].values
+            let targets = !runIDs.isEmpty ? runIDs : going.isEmpty ? runs.latest[key].map { [$0] } ?? [] : going
             let ids = Array(Set(targets)).sorted()
             let writeID = UUID()
-            var live = false
+            var live = runs.commands[key, default: [:]].values.contains(where: ids.contains)
             for id in ids where runs.inFlight[key]?[id] != nil {
                 live = true
                 if runs.inFlight[key]?[id]?.intent == nil { runs.inFlight[key]?[id]?.intent = .requested }
                 runs.inFlight[key]?[id]?.pendingWrites.insert(writeID)
             }
             return Request(marker: path, sessionId: session, runIDs: ids, writeID: writeID, hasLiveTarget: live)
+        }
+    }
+
+    package static func hold(command id: String, under flag: URL) {
+        guard let run = flag.fragment else { return }
+        registry.withLock { $0.commands[sessionKey(flag), default: [:]][id] = run }
+    }
+
+    package static func release(command id: String, under flag: URL) {
+        registry.withLock { runs in
+            let key = sessionKey(flag)
+            runs.commands[key]?[id] = nil
+            if runs.commands[key]?.isEmpty == true { runs.commands[key] = nil }
         }
     }
 
@@ -317,6 +329,7 @@ public enum ChatCancelFlag {
     private struct Runs {
         var inFlight: [String: [String: Entry]] = [:]
         var latest: [String: String] = [:]
+        var commands: [String: [String: String]] = [:]
         var recent: [String] = []
         var restarting = false
 

@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import os
 import PersistenceCore
 // Blueprint: | `AgentACPExecutable.swift` | `AgentACPExecutable` struct; `capture`, `verify` |
@@ -49,7 +50,7 @@ public struct AgentACPExecutable: Codable, Sendable, Equatable {
               info.st_ctimespec.tv_nsec == after.st_ctimespec.tv_nsec else { throw AgentACPClient.Failure.unavailable }
         try handle.seek(toOffset: 0)
         return Self(path: path, device: info.st_dev, inode: info.st_ino,
-                    digest: hash.finalize().map { String(format: "%02x", $0) }.joined())
+                    digest: SHA256Hex.encode(hash.finalize()))
     }
 
     public func verify() throws {

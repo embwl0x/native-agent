@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceRowView+Kit.swift` | `FaceRowView`'s house-look parts, for a row `FaceFence.keepsMain` does not keep on a page that draws it (`look`): the title with its marks that a tap focuses and opens (`FaceRowKitTitle`), and a tool strip's pill (`FaceRowKitPill`) as the lead chip or a quiet word with its wait and Cancel beside it |
+// Blueprint: | `FaceRowView+Kit.swift` | `FaceRowView`'s house-look parts, for a row `FaceFence.keepsMain` does not keep on a page that draws it (`look`): the title with its marks (`FaceRowKitTitle`), and a tool strip's pill (`FaceRowKitPill`) as the lead chip or a quiet word with its wait and Cancel beside it |
 
 struct FaceRowKitTitle: View {
     let plan: FaceRowPlan
@@ -10,8 +10,7 @@ struct FaceRowKitTitle: View {
             FaceRowMarks(plan: plan, act: act)
             FaceRowTitle(plan).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .contentShape(Rectangle())
-        .onTapGesture { act.tapped() }
+        .modifier(FaceRowPress(act: act, whole: false))
     }
 }
 
@@ -19,20 +18,18 @@ struct FaceRowKitPill: View {
     let plan: FaceRowPlan
     let act: FaceRowAct
     let leads: Bool
-    @Environment(\.faceStyle) private var style
 
     var body: some View {
         HStack(spacing: NativeAgentSpacing.sm) {
-            Button { _ = act.activate() } label: {
+            Button { act.press() } label: {
                 Text(plan.row.title).lineLimit(1)
-                    .opacity(plan.pending ? 0 : 1)
-                    .overlay { if plan.pending { ProgressView().controlSize(.mini) } }
             }
             .buttonStyle(FaceActionButtonStyle(fill: nil, quiet: !leads))
+            .focused(act.focus, equals: act.buttonFocus)
             .disabled(act.pillDisabled)
             .accessibilityHint(Text(plan.row.detail ?? ""))
             .faceHelp(plan.row.detail)
-            if plan.pending { act.cancelButton(cancelling: plan.cancelling).font(style.detail) }
+            if plan.works { FaceRowPending(act: act, plan: plan) }
         }
     }
 }

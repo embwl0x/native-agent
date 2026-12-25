@@ -40,7 +40,8 @@ enum AgentWorkspaceMessages {
         guard let id = text(row["thread_id"]), requested == id, case .array(let participants)? = row["participants"] else { return nil }
         let handles = participants.compactMap { $0.objectValue.flatMap { text($0["handle"]) } }
         guard !handles.isEmpty, handles.count == participants.count, Set(handles).count == handles.count else { return nil }
-        return .perform(tool: "messages.send", input: ["thread_id": .string(id), "expected_participants": .array(handles.map(JSONValue.string))],
+        return .perform(tool: "messages.send", input: ["thread_id": .object(["thread_id": .string(id),
+            "participants": .array(handles.map { .object(["handle": .string($0)]) })])],
             title: "Reply to \(title)", textField: "body", isEffect: true)
     }
 

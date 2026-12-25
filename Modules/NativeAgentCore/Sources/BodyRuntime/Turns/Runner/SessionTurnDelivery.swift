@@ -6,7 +6,7 @@ import PersistenceCore
 import MindCore
 import SenseCore
 import DeskCore
-// Blueprint: | `SessionTurnDelivery.swift` | Session-owned live delivery and exact-run repair debt |
+// Blueprint: | `SessionTurnDelivery.swift` | Session-owned live delivery; a run with nobody to deliver to live says so in its trace, and its answer is in the transcript |
 
 public enum SessionTurnDelivery {
     public struct Context: Sendable {
@@ -100,13 +100,6 @@ public enum SessionTurnDelivery {
         catch {
             recipient = nil
             unavailable = TurnTraceRedactor.redactText(String(describing: error))
-        }
-        if recipient == nil && needsDelivery && owesLiveDelivery(SessionConversation.kind(sessionID, dataRoot: dataRoot)) {
-            RepairOwed.owe(dataRoot, id: "session-delivery:" + sessionID + ":" + runID, kind: .run,
-                operation: "session.delivery:" + sessionID + ":" + runID, owner: "Conversation delivery",
-                words: "Live delivery is still owed for run \(runID) in conversation \(sessionID). "
-                    + (unavailable ?? "The recorded destination or its recipient is unavailable; the transcript remains saved."),
-                lever: "A saved answer or verified silence for run \(runID), including one saved by recovery, settles this, and the run releases it if it fails or stops without an answer; the recorded route owns any outstanding delivery, so do not invent a route or repeat the run's work.")
         }
         do {
             let turnID = turn.id

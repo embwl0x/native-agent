@@ -55,6 +55,11 @@ struct DoorFieldDescriptor: Sendable {
         Self(name, ActionDescriptor.stringArraySchema(description, minItems: minItems, maxItems: maxItems, maxItemLength: maxItemLength), required: required)
     }
 
+    static func numbers(_ name: String, _ description: String, count: Int) -> Self {
+        Self(name, .object(["type": .string("array"), "description": .string(description), "items": ActionDescriptor.numSchema(nil),
+                            "minItems": .int(Int64(count)), "maxItems": .int(Int64(count))]), required: false)
+    }
+
     static func object<T: DoorObjectSchema>(_ name: String, _ type: T.Type, description: String? = nil, declaresRequired: Bool = true, required: Bool = false) -> Self {
         var constraints = T.constraints
         if let description { constraints["description"] = .string(description) }

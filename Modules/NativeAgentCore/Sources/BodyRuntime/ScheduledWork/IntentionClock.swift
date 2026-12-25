@@ -3,31 +3,39 @@ import NativeAgentShared
 import DeskCore
 import PersistenceCore
 
-// Blueprint: | `IntentionClock.swift` | `IntentionClock`: a MY QUEUE rhythm's occurrences from its own anchors, grace and end |
+// Blueprint: | `IntentionClock.swift` | `IntentionClock`: a MY QUEUE rhythm's occurrences from its own anchors and end |
 
 public enum IntentionClock {
-    public static let grace: TimeInterval = 2 * 3_600
-
     public static func occurrence(_ step: DeskStep, at now: Date) -> Date? {
         guard let rhythm = step.rhythm, let filed = filed(step) else { return nil }
         let first = firstOccurrence(step, rhythm: rhythm)
         guard step.clockStart == nil || first != nil else { return nil }
-        let ends = MyQueue.Until(step.until).endsAt
-        var latest: Date?
+        if let end = step.ends.endsAt, now >= end { return nil }
+        var latest: Date? = step.watch != nil && filed <= now ? filed : nil
         if let interval = SchedulerJobNormalizer.rhythmInterval(rhythm) {
             let anchor = first ?? filed.addingTimeInterval(interval)
             let count = (now.timeIntervalSince(anchor) / interval).rounded(.down)
             if count >= 0 { latest = anchor.addingTimeInterval(count * interval) }
         } else {
             if let first, first <= now { latest = first }
-            var cursor = SchedulerJobNormalizer.nextOccurrence(rhythm, after: max(first ?? filed, now.addingTimeInterval(-grace)))
-            for _ in 0..<512 {
-                guard let at = cursor, at <= now else { break }
-                latest = at
-                cursor = SchedulerJobNormalizer.nextOccurrence(rhythm, after: at)
+            var lower = first ?? filed, upper = now
+            guard lower <= now else { return nil }
+            guard let earliest = SchedulerJobNormalizer.nextOccurrence(rhythm, after: lower) else { return nil }
+            if earliest > now { return latest }
+            latest = earliest
+            lower = earliest
+            while upper.timeIntervalSince(lower) >= 60 {
+                let middle = lower.addingTimeInterval(upper.timeIntervalSince(lower) / 2)
+                let probe = upper.timeIntervalSince(lower) < 120 ? lower : middle
+                guard let next = SchedulerJobNormalizer.nextOccurrence(rhythm, after: probe) else { return nil }
+                if next <= now {
+                    latest = next
+                    lower = next
+                } else {
+                    upper = probe
+                }
             }
         }
-        guard let latest, now.timeIntervalSince(latest) <= grace, ends.map({ latest < $0 }) ?? true else { return nil }
         return latest
     }
 
@@ -43,7 +51,7 @@ public enum IntentionClock {
         } else {
             next = SchedulerJobNormalizer.nextOccurrence(rhythm, after: max(first ?? filed, date), zone: zone)
         }
-        guard let next, MyQueue.Until(step.until).endsAt.map({ next < $0 }) ?? true else { return nil }
+        guard let next, step.ends.endsAt.map({ next < $0 }) ?? true else { return nil }
         return next
     }
 

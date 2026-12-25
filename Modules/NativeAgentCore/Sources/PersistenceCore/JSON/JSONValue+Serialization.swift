@@ -1,19 +1,23 @@
 import NativeAgentShared
 import Foundation
-// Blueprint: | `JSONValue+Serialization.swift` | Encode canonical JSON bytes, escaping and serialized digests |
+// Blueprint: | `JSONValue+Serialization.swift` | Readable JSON text, compact model receipts with the verdict first, and plain ASCII bytes for files, digests and signatures |
 
 extension JSONValue {
     public func serialize(pretty: Bool) throws(PersistenceCoreError) -> String {
-        try String(decoding: encodedBytes(pretty: pretty), as: UTF8.self)
+        try String(decoding: encodedBytes(pretty: pretty, ascii: false), as: UTF8.self)
+    }
+
+    package func receiptText(first key: String? = nil, compact: Bool = true) throws(PersistenceCoreError) -> String {
+        try String(decoding: encodedBytes(pretty: false, ascii: false, compact: compact, first: key), as: UTF8.self)
     }
 
     public func serializedData(pretty: Bool) throws(PersistenceCoreError) -> Data {
-        try Data(encodedBytes(pretty: pretty))
+        try Data(encodedBytes(pretty: pretty, ascii: true))
     }
 
-    private func encodedBytes(pretty: Bool) throws(PersistenceCoreError) -> [UInt8] {
+    private func encodedBytes(pretty: Bool, ascii: Bool, compact: Bool = false, first: String? = nil) throws(PersistenceCoreError) -> [UInt8] {
         var out: [UInt8] = []
-        try encode(into: &out, pretty: pretty, indentLevel: 0, path: "")
+        try encode(into: &out, pretty: pretty, ascii: ascii, indentLevel: 0, compact: compact, first: first, path: { "" })
         return out
     }
 
@@ -21,7 +25,8 @@ extension JSONValue {
         SHA256Hex.of(try serializedData(pretty: false))
     }
 
-    private func encode(into out: inout [UInt8], pretty: Bool, indentLevel: Int, path: String) throws(PersistenceCoreError) {
+    func encode(into out: inout [UInt8], pretty: Bool, ascii: Bool, indentLevel: Int,
+                compact: Bool = false, first: String? = nil, path: () -> String) throws(PersistenceCoreError) {
         switch self {
         case .null:
             out.append(contentsOf: "null".utf8)
@@ -31,36 +36,40 @@ extension JSONValue {
             out.append(contentsOf: String(i).utf8)
         case .double(let d):
             if d.isNaN || d.isInfinite {
-                throw PersistenceCoreError.nonFiniteFloat(d, path: path)
+                throw PersistenceCoreError.nonFiniteFloat(d, path: path())
             }
             out.append(contentsOf: String(d).utf8)
         case .string(let s):
-            JSONValue.encodeString(s, into: &out)
+            JSONValue.encodeString(s, ascii: ascii, into: &out)
         case .array(let arr):
             if arr.isEmpty { out.append(contentsOf: "[]".utf8); return }
             let inner = pretty ? String(repeating: " ", count: (indentLevel + 1) * 2) : ""
             out.append(contentsOf: (pretty ? "[\n" : "[").utf8)
             for (idx, v) in arr.enumerated() {
-                if idx > 0 { out.append(contentsOf: (pretty ? ",\n" : ", ").utf8) }
+                if idx > 0 { out.append(contentsOf: (pretty ? ",\n" : compact ? "," : ", ").utf8) }
                 out.append(contentsOf: inner.utf8)
-                try v.encode(into: &out, pretty: pretty, indentLevel: pretty ? indentLevel + 1 : 0, path: "\(path)[\(idx)]")
+                try v.encode(into: &out, pretty: pretty, ascii: ascii, indentLevel: pretty ? indentLevel + 1 : 0, compact: compact, path: { "\(path())[\(idx)]" })
             }
             if pretty { out.append(contentsOf: ("\n" + String(repeating: " ", count: indentLevel * 2)).utf8) }
             out.append(93)
         case .object(let dict):
             if dict.isEmpty { out.append(contentsOf: "{}".utf8); return }
-            let keys = dict.keys.sorted { lhs, rhs in
-                lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
+            var keys = dict.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
+            if let first, case .string? = dict[first], let index = keys.firstIndex(of: first), index != 0 {
+                keys.remove(at: index)
+                keys.insert(first, at: 0)
             }
             let inner = pretty ? String(repeating: " ", count: (indentLevel + 1) * 2) : ""
             out.append(contentsOf: (pretty ? "{\n" : "{").utf8)
             for (idx, k) in keys.enumerated() {
-                if idx > 0 { out.append(contentsOf: (pretty ? ",\n" : ", ").utf8) }
+                if idx > 0 { out.append(contentsOf: (pretty ? ",\n" : compact ? "," : ", ").utf8) }
                 out.append(contentsOf: inner.utf8)
-                JSONValue.encodeString(k, into: &out)
-                out.append(contentsOf: ": ".utf8)
-                let childPath = path.isEmpty ? k : "\(path).\(k)"
-                try dict[k]!.encode(into: &out, pretty: pretty, indentLevel: pretty ? indentLevel + 1 : 0, path: childPath)
+                JSONValue.encodeString(k, ascii: ascii, into: &out)
+                out.append(contentsOf: (compact ? ":" : ": ").utf8)
+                try dict[k]!.encode(into: &out, pretty: pretty, ascii: ascii, indentLevel: pretty ? indentLevel + 1 : 0, compact: compact) {
+                    let parent = path()
+                    return parent.isEmpty ? k : "\(parent).\(k)"
+                }
             }
             if pretty { out.append(contentsOf: ("\n" + String(repeating: " ", count: indentLevel * 2)).utf8) }
             out.append(125)
@@ -69,11 +78,11 @@ extension JSONValue {
 
     package static func encodeString(_ s: String, into out: inout String) {
         var bytes: [UInt8] = []
-        encodeString(s, into: &bytes)
+        encodeString(s, ascii: true, into: &bytes)
         out += String(decoding: bytes, as: UTF8.self)
     }
 
-    private static func encodeString(_ s: String, into out: inout [UInt8]) {
+    private static func encodeString(_ s: String, ascii: Bool, into out: inout [UInt8]) {
         let hex: InlineArray<16, UInt8> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
         func escape(_ unit: UInt32, into out: inout [UInt8]) {
             out.append(contentsOf: [92, 117])
@@ -92,6 +101,7 @@ extension JSONValue {
             case 12: out.append(contentsOf: [92, 102])
             case 13: out.append(contentsOf: [92, 114])
             case 32..<127: out.append(UInt8(scalar.value))
+            case 127... where !ascii && scalar.isReadable: out.append(contentsOf: scalar.utf8)
             case 0...0xffff: escape(scalar.value, into: &out)
             default:
                 let offset = scalar.value - 0x10000
@@ -100,5 +110,23 @@ extension JSONValue {
             }
         }
         out.append(34)
+    }
+}
+
+extension Unicode.Scalar {
+    package var jsonTextBytes: Int {
+        switch value {
+        case 8, 9, 10, 12, 13, 34, 92: 2
+        case 32..<127: 1
+        default: isReadable ? utf8.count : value > 0xffff ? 12 : 6
+        }
+    }
+
+    fileprivate var isReadable: Bool {
+        switch properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: false
+        case .format: value == 0x200c || value == 0x200d
+        default: true
+        }
     }
 }

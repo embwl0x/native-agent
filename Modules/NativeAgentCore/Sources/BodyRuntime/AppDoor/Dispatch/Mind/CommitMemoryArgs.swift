@@ -16,8 +16,7 @@ struct CommitMemoryArgs: DoorArgs {
         provenance_by to where it was kept).
         """)
     static let provenanceByField = DoorFieldDescriptor.string("provenance_by", """
-        Who told you (told), e.g. \"Sam\", or where my own past was kept (remembered), e.g. \"my backup\" or the app name.
-        Use \(MemoryRoot.nameForm), or the exact peer:<id> of an untrusted peer steering this ask.
+        Teller or source of remembered words: \(MemoryRoot.nameForm), peer:<id>, or history:<session>/<id> for the user's exact whole message.
         """)
     static let sinceField = DoorFieldDescriptor.string("since", """
         When you first knew this, as an ISO-8601 date-time such as 2026-10-20T00:16:38Z or a date; never after now. For my own past \
@@ -35,16 +34,19 @@ struct CommitMemoryArgs: DoorArgs {
         What it is about. Correction is a standing correction; instruction is an agreement. Omit when none fits. Unsupported \
         supplied kinds are refused.
         """)
+    static let personField = DoorFieldDescriptor.strings("person", """
+        With verified, list one person's names, logins, handles, emails or numbers exactly as in text. Say what links them in text.
+        """, minItems: 2, maxItemLength: 80)
     static let tagsField = DoorFieldDescriptor.strings("tags", "Optional free-form tags.")
     static let confidenceField = DoorFieldDescriptor.number("confidence", "How confident this fact is true, 0..1. Default 0.8.")
     static let importanceField = DoorFieldDescriptor.number("importance", "How important this fact is to retain, 0..1. Default 0.5.")
-    static let correctsField = DoorFieldDescriptor.string("corrects", """
+    static let correctsField = DoorFieldDescriptor.thing("corrects", MemoryEntry.self, """
         Optional id of an existing memory this new fact corrects (e.g. from memory.recall). The old memory is marked \
         lifecycle=corrected with a lineage link to this one and drops out of recall and context. A correction or \
         instruction saved without a target can return possible_matches from recall. Supply an ID only if you judge \
         that the new wording explicitly replaces that memory.
         """)
-    static let supersedesField = DoorFieldDescriptor.strings("supersedes", "Optional memory ids this replaces; kept in history, excluded from recall.")
+    static let supersedesField = DoorFieldDescriptor.things("supersedes", MemoryEntry.self, "Optional memory ids this replaces; kept in history, excluded from recall.")
     static let correctionReasonField = DoorFieldDescriptor.string("correction_reason", """
         Optional one-line reason the old memory was wrong (stored on the corrected row's lineage).
         """)
@@ -52,8 +54,8 @@ struct CommitMemoryArgs: DoorArgs {
         A correction, instruction or preference names here when it applies: the situations, tasks, destinations or people \
         where it makes a difference, worded as a message or task about them would name them. Up to 8 phrases of at most 120 \
         characters, for correction, instruction, preference, note or an omitted kind; invalid scope is refused. Your own name and \
-        the user's do nothing as a scope. A correction is brought in when a message names one of its topics or, for a personal topic, \
-        asks a personal question. A preference or instruction is brought in when the message names two of its distinct topics or one \
+        the user's do nothing as a scope. A correction is brought in when a message, or the last exchange before it, names one of its \
+        topics. A preference or instruction is brought in when they name two of its distinct topics or one \
         topic of more than one word: a single named word is not enough, so word each topic as specifically as its situation. Either \
         is brought into that turn without competing on similarity, a bounded few a turn: one that does not fit is held back and \
         mind.why says why. A message that only comes close to its words lets it compete like any memory. An agreement with no saved \
@@ -63,7 +65,7 @@ struct CommitMemoryArgs: DoorArgs {
         """, maxItems: MemoryCommitArguments.topicLimit, maxItemLength: MemoryCommitArguments.topicCharacterLimit)
     static let doorFields = [
         textField, provenanceField, provenanceByField, sinceField, validFromField, validToField, rootsField, kindField, tagsField, confidenceField,
-        importanceField, correctsField, supersedesField, correctionReasonField, contextTopicsField,
+        importanceField, correctsField, supersedesField, correctionReasonField, contextTopicsField, personField,
     ]
     let text: String
     let provenance: String?
@@ -73,11 +75,12 @@ struct CommitMemoryArgs: DoorArgs {
     let validTo: String?
     let roots: [MemoryRootArguments]?
     let kind: String?
+    let person: [String]?
     let tags: [String]?
     let confidence: Double?
     let importance: Double?
-    let corrects: String?
-    let supersedes: [String]?
+    let corrects: ThingGiven?
+    let supersedes: [ThingGiven]?
     let correctionReason: String?
     let contextTopics: [String]?
 
@@ -90,11 +93,12 @@ struct CommitMemoryArgs: DoorArgs {
         validTo = try door.string(Self.validToField)
         roots = try door.objects(Self.rootsField, as: MemoryRootArguments.self)
         kind = try door.string(Self.kindField)
+        person = try door.strings(Self.personField)
         tags = try door.strings(Self.tagsField)
         confidence = try door.number(Self.confidenceField)
         importance = try door.number(Self.importanceField)
-        corrects = try door.string(Self.correctsField)
-        supersedes = try door.strings(Self.supersedesField)
+        corrects = try door.thing(Self.correctsField)
+        supersedes = try door.things(Self.supersedesField)
         correctionReason = try door.string(Self.correctionReasonField)
         contextTopics = try door.strings(Self.contextTopicsField)
     }

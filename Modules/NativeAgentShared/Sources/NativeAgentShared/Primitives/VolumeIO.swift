@@ -1,12 +1,21 @@
 import Darwin
 import Foundation
-// Blueprint: | `VolumeIO.swift` | Serial off-pool filesystem work, with whole-archive hashing on its own lane; issued writes own physical completion |
+// Blueprint: | `VolumeIO.swift` | Serial off-pool filesystem work, with whole-archive hashing and the listing of copies each on its own lane; issued writes own physical completion |
 
 public enum VolumeIO {
-    public enum Lane: Sendable { case shared, archives }
+    public enum Lane: Sendable { case shared, archives, copies }
 
     private static let shared = DispatchQueue(label: "NativeAgent.volume-io", qos: .utility)
     private static let archives = DispatchQueue(label: "NativeAgent.volume-io.archives", qos: .utility)
+    private static let copies = DispatchQueue(label: "NativeAgent.volume-io.copies", qos: .utility)
+
+    private static func queue(_ lane: Lane) -> DispatchQueue {
+        switch lane {
+        case .shared: shared
+        case .archives: archives
+        case .copies: copies
+        }
+    }
 
     public static func run<T: Sendable>(
         on lane: Lane = .shared,
@@ -18,7 +27,7 @@ public enum VolumeIO {
         if Task.isCancelled || budget.expired {
             result.resume(.failure(budget.cancellationError))
         }
-        (lane == .shared ? shared : archives).async {
+        queue(lane).async {
             defer { onFinish() }
             guard result.isPending else { return }
             let outcome = Result { try body() }
@@ -33,6 +42,20 @@ public enum VolumeIO {
     public static func result<T: Sendable>(budget: OperationWaitBudget = .init(), _ body: @escaping @Sendable () throws -> T) async -> Result<T, Error> {
         do { return .success(try await run(budget: budget, body)) }
         catch { return .failure(error) }
+    }
+
+    public static func isFull(_ error: any Error, including matches: (any Error) -> Bool = { _ in false }) -> Bool {
+        var cause: (any Error)? = error
+        var seen = Set<ObjectIdentifier>()
+        while let current = cause {
+            if matches(current) { return true }
+            let ns = current as NSError
+            if ns.domain == NSCocoaErrorDomain, ns.code == NSFileWriteOutOfSpaceError { return true }
+            if ns.domain == NSPOSIXErrorDomain, ns.code == Int(ENOSPC) || ns.code == Int(EDQUOT) { return true }
+            guard seen.insert(ObjectIdentifier(ns)).inserted else { break }
+            cause = ns.userInfo[NSUnderlyingErrorKey] as? any Error
+        }
+        return false
     }
 
     public static func requireReadyForReading(_ url: URL) throws {

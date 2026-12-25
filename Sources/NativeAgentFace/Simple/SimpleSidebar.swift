@@ -4,7 +4,7 @@ import NativeAgentShared
 // Blueprint: | `SimpleSidebar.swift` | The agent's card, the places, and the folded Agents and Helpers lists in the layout's order, all on the place words' one left edge, the fold lines (and in the HUD their rows) on the shared row button (`.shellRow`); `SimplePlaces` is shared with the HUD presence dropdown, which peeks a place's page on hover and unfolds and folds Agents and Helpers on the glide (`HUDPlacesFold`) |
 
 struct SimpleSidebar: View {
-    @Binding var pane: SimpleShellView.Pane
+    @Binding var pane: ShellPane
     let shown: ShellRailRow
     let choose: (ShellSurface, [ShellRailRow]) -> Void
     let select: (ShellRailRow) -> Void
@@ -19,14 +19,11 @@ struct SimpleSidebar: View {
     private var selectedPlace: ShellSurface? { inChat && pane != .agent ? nil : shown.surface }
 
     var body: some View {
-        List(selection: Binding<SimpleShellView.Pane?>(get: { inChat && pane != .agent ? pane : nil },
+        List(selection: Binding<ShellPane?>(get: { inChat && pane != .agent ? pane : nil },
             set: { if let value = $0 { showInChat(value) } })) {
             SimpleAgentCard(selected: inChat && pane == .agent, chat: { showInChat(.agent) }, asks: !quietOffscreenRead)
                 .selectionDisabled().padding(.bottom, NativeAgentSpacing.xl)
-            SimplePlaces(selectedPlace: selectedPlace) { surface, pages in
-                pane = .agent
-                choose(surface, pages)
-            }
+            SimplePlaces(selectedPlace: selectedPlace, choose: choose)
             if let version = availableUpdateVersion {
                 Button("Install version \(version)", systemImage: "arrow.down.circle") {
                     Task {
@@ -47,8 +44,7 @@ struct SimpleSidebar: View {
         .faceObservation(.key(.layout))
     }
 
-    private func showInChat(_ next: SimpleShellView.Pane) {
-        if next != .agent { FaceFollows.shared.endChoice() }
+    private func showInChat(_ next: ShellPane) {
         pane = next
         if !inChat { select(.item(.chat)) }
     }
@@ -57,7 +53,7 @@ struct SimpleSidebar: View {
 struct SimplePlaces: View {
     let selectedPlace: ShellSurface?
     let choose: (ShellSurface, [ShellRailRow]) -> Void
-    var open: ((SimpleShellView.Pane) -> Void)?
+    var open: ((ShellPane) -> Void)?
     var peek: ((ShellSurface, [ShellRailRow]) -> Void)?
     @Environment(AppModel.self) private var appModel
     @Environment(\.layoutProfile) private var layoutProfile
@@ -68,7 +64,7 @@ struct SimplePlaces: View {
     private var contacts: FaceSlot { appModel.face.slot(.contacts) }
     private var helpers: FaceSlot { appModel.face.slot(.helpers) }
 
-    init(selectedPlace: ShellSurface?, open: ((SimpleShellView.Pane) -> Void)? = nil,
+    init(selectedPlace: ShellSurface?, open: ((ShellPane) -> Void)? = nil,
          peek: ((ShellSurface, [ShellRailRow]) -> Void)? = nil, choose: @escaping (ShellSurface, [ShellRailRow]) -> Void) {
         self.selectedPlace = selectedPlace
         self.open = open
@@ -112,14 +108,8 @@ struct SimplePlaces: View {
         let state = contacts.select("state", as: ContactsFace.self) { $0?.state }
         let ids = contacts.select("ids", as: ContactsFace.self) { $0?.contacts.map(\.id) ?? [] }
         let needsYou = contacts.select("needsYou", as: ContactsFace.self) { $0?.contacts.contains(where: \.needsYou) == true }
-        fold(SimpleFoldLine(title: "Agents", count: state == .ready ? ids.count : nil, needsYou: needsYou, isOpen: $agentsOpen)
-            .onChange(of: agentsOpen) { _, open in
-                guard open else { return }
-                Task {
-                    do { try await appModel.client.act(.refresh(.page("connectors"))).checkedAcknowledgement() }
-                    catch { appModel.systemToasts.push(error: error.localizedDescription) }
-                }
-            }, isOpen: agentsOpen) {
+        fold(SimpleFoldLine(title: "Agents", count: state == .ready ? ids.count : nil, needsYou: needsYou, isOpen: $agentsOpen),
+             isOpen: agentsOpen) {
             FaceReadStatus(state: state).placeEdge()
             if let open {
                 ForEach(ids, id: \.self) { id in
@@ -130,11 +120,12 @@ struct SimplePlaces: View {
                 ForEach(ids, id: \.self) { id in
                     SimpleContactSidebarRow(contacts: contacts, id: id)
                         .placeEdge()
-                        .tag(SimpleShellView.Pane.contact(id))
+                        .tag(ShellPane.contact(id))
                 }
             }
             if ids.isEmpty, state == .ready {
-                Text("None connected yet.").font(ShellType.label).foregroundStyle(ShellInk.quiet).placeEdge()
+                Button("Connect an agent") { _ = ApplicationLifetime.shared.request(.sidebar(.connectors)) }
+                    .buttonStyle(.shellPlain).font(ShellType.label).selectionDisabled().placeEdge()
             }
         }
     }
@@ -155,7 +146,7 @@ struct SimplePlaces: View {
                 ForEach(ids, id: \.self) { id in
                     SimpleHelperSidebarRow(helpers: helpers, id: id)
                         .placeEdge()
-                        .tag(SimpleShellView.Pane.helper(id))
+                        .tag(ShellPane.helper(id))
                 }
             }
             if ids.isEmpty, state == .ready {
@@ -168,7 +159,9 @@ struct SimplePlaces: View {
         if open != nil {
             VStack(alignment: .leading, spacing: 0) {
                 line
-                HUDPlacesFold(open: isOpen, content: rows)
+                HUDPlacesFold(open: isOpen) {
+                    VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) { rows() }.padding(.top, NativeAgentSpacing.xs)
+                }
             }
         } else {
             line
@@ -237,6 +230,7 @@ private struct SimpleFoldLine: View {
                 Image(systemName: "chevron.right")
                     .font(ShellType.captionSemibold)
                     .rotationEffect(.degrees(isOpen ? 90 : 0))
+                    .flipsForRightToLeftLayoutDirection(true)
                     .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: isOpen)
                     .accessibilityHidden(true)
                 Text(title).font(ShellType.labelSemibold)

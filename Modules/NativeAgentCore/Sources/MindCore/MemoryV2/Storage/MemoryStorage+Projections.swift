@@ -5,11 +5,12 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `MemoryStorage+Projections.swift` | Page regions, Today moments, projection hooks and pin-first reads for the user picture |
+import Synchronization
+// Blueprint: | `MemoryStorage+Projections.swift` | Page regions, Today moments, projection hooks and ordered pin reads for the user picture |
 
 extension MemoryStorage {
     public enum PageProjection: Sendable, Hashable {
-        case memories, graph, settings, moments
+        case memories, graph, moments, plans
 
         var regions: [any DatabaseRegionConvertible] {
             switch self {
@@ -26,10 +27,10 @@ extension MemoryStorage {
                  SQLRequest<Row>(sql: "SELECT * FROM correction_ledger_state")]
             case .graph:
                 [SQLRequest<Row>(sql: "SELECT * FROM kg_entities"), SQLRequest<Row>(sql: "SELECT * FROM kg_relationships")]
-            case .settings:
-                [SQLRequest<Row>(sql: "SELECT * FROM proposals"), SQLRequest<Row>(sql: "SELECT content_hash FROM tombstones")]
             case .moments:
                 [SQLRequest<Row>(sql: "SELECT id, content, created_at, metadata_json, lifecycle FROM memories")]
+            case .plans:
+                [SQLRequest<Row>(sql: "SELECT id, content, observed_at, evidence_json, metadata_json, status, lifecycle, valid_from, valid_to FROM memories")]
             }
         }
     }
@@ -102,72 +103,29 @@ extension MemoryStorage {
         }
     }
 
-    public func attachUserMDGenerator(_ generator: UserMDGenerator) async {
-        guard !projectionsClosed else { await generator.shutdown(); return }
-        guard userMDGenerator !== generator else { return }
-        let previous = self.userMDGenerator
-        self.userMDGenerator = generator
-        if let previous {
-            let retirement = enqueueUserMDProjection { await previous.shutdown() }
-            await retirement?.value
-        }
-        guard !projectionsClosed, self.userMDGenerator === generator else { return }
-        if !replayedStartupUserProjection {
-            replayedStartupUserProjection = true
-            if !startupBoundEvictions.isEmpty { pokeUserMDRegen() }
-        }
-    }
-
     public func attachSpotlightHook(
         _ hook: @escaping @Sendable (StoredMemory, Bool) async -> Void
     ) {
         guard !projectionsClosed else { return }
         self.spotlightHook = hook
-        if !replayedStartupSpotlightProjection {
-            replayedStartupSpotlightProjection = true
-            for evicted in startupBoundEvictions { pokeSpotlight(evicted) }
-        }
     }
 
-    public func attachKnowledgeGraphHook(
-        _ hook: @escaping @Sendable (String) async -> Void
-    ) {
+    func attachKnowledgeGraphHook(_ hook: @escaping @Sendable (Bool) async -> Void) {
         guard !projectionsClosed else { return }
-        self.knowledgeGraphHook = hook
-        if !replayedStartupKnowledgeGraphProjection {
-            replayedStartupKnowledgeGraphProjection = true
-            for evicted in startupBoundEvictions { pokeKnowledgeGraph(evicted.id) }
-        }
+        knowledgeGraphHook = hook
+        scheduleKnowledgeGraph()
     }
 
-    func pokeUserMDRegen() {
-        guard !projectionsClosed, let gen = userMDGenerator else { return }
-        _ = enqueueUserMDProjection {
-            do { try await gen.requestRegeneration() }
-            catch { await self.recordUserProjectionFailure(error) }
+    private func scheduleKnowledgeGraph() {
+        guard let hook = knowledgeGraphHook, knowledgeGraphProjectionTail == nil else { return }
+        knowledgeGraphProjectionTail = Task {
+            repeat {
+                let changed = knowledgeGraphChanged
+                knowledgeGraphChanged = false
+                await hook(changed)
+            } while knowledgeGraphChanged
+            knowledgeGraphProjectionTail = nil
         }
-    }
-
-    private func recordUserProjectionFailure(_ error: Error) {
-        let dataRoot = path.deletingLastPathComponent().deletingLastPathComponent()
-        RepairOwed.owe(dataRoot, id: "user-projection:" + UUID().uuidString, kind: .act, operation: "memory.user_projection",
-            owner: "USER", words: "Regenerating the USER document could not be asked for: \(error)")
-    }
-
-    private func enqueueUserMDProjection(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never>? {
-        guard !projectionsClosed else { return nil }
-        let prior = userMDProjectionTail
-        let id = UUID()
-        userMDProjectionID = id
-        let task = Task {
-            defer {
-                if userMDProjectionID == id { userMDProjectionTail = nil; userMDProjectionID = nil }
-            }
-            await prior?.value
-            await operation()
-        }
-        userMDProjectionTail = task
-        return task
     }
 
     func pokeSpotlight(_ stored: StoredMemory) {
@@ -198,13 +156,6 @@ extension MemoryStorage {
         return task
     }
 
-    func pokeKnowledgeGraph(_ id: String) {
-        guard let hook = knowledgeGraphHook else { return }
-        enqueueKnowledgeGraphProjection {
-            await hook(id)
-        }
-    }
-
     private func currentProjection(_ hint: StoredMemory) -> (StoredMemory, Bool)? {
         do {
             let current = try dbPool.read { db in
@@ -221,27 +172,10 @@ extension MemoryStorage {
         }
     }
 
-    func enqueueKnowledgeGraphProjection(_ operation: @escaping @Sendable () async -> Void) {
-        guard !projectionsClosed else { return }
-        let prior = knowledgeGraphProjectionTail
-        let id = UUID()
-        knowledgeGraphProjectionID = id
-        knowledgeGraphProjectionTail = Task {
-            defer {
-                if knowledgeGraphProjectionID == id { knowledgeGraphProjectionTail = nil; knowledgeGraphProjectionID = nil }
-            }
-            await prior?.value
-            await operation()
-        }
-    }
-
     public func shutdownProjections() async {
         projectionsClosed = true
         spotlightHook = nil
         knowledgeGraphHook = nil
-        await userMDProjectionTail?.value
-        await userMDGenerator?.shutdown()
-        userMDGenerator = nil
         await spotlightProjectionTail?.value
         await knowledgeGraphProjectionTail?.value
     }
@@ -266,68 +200,44 @@ extension MemoryStorage {
             && MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: stored.validTo, at: Date())
     }
 
-    func pokeProjectionHooks(_ rows: [StoredMemory], deleted: Bool = false, regenerateUserMD: Bool = true) async {
+    func pokeProjectionHooks(_ rows: [StoredMemory], deleted: Bool = false) async {
         guard !rows.isEmpty else { return }
         invalidateRecallCache()
-        if regenerateUserMD {
-            pokeUserMDRegen()
-        }
-        for row in rows {
-            pokeSpotlight(row)
-            pokeKnowledgeGraph(row.id)
+        for row in rows { pokeSpotlight(row) }
+        if !projectionsClosed {
+            knowledgeGraphChanged = true
+            scheduleKnowledgeGraph()
         }
         await Self.publishMemoryChanges(rows.map(\.id), at: path,
                                         removed: deleted || rows.allSatisfy { !Self.projectionEligible($0) },
                                         reason: deleted ? Self.forgottenMemoryInvalidationReason : nil)
     }
 
-    static func publishStartupBoundEvictions(
-        _ evicted: [StoredMemory],
-        memoryPath: URL
-    ) {
-        guard !evicted.isEmpty else { return }
-        nativeLog("MemoryV2 bound: archived %d active overflow row(s) while opening %@",
-              evicted.count, memoryPath.lastPathComponent)
-        Task {
-            await publishMemoryChanges(evicted.map(\.id), at: memoryPath, removed: true, reason: "memory_capacity_evicted_on_open")
-        }
-    }
-
     private static let userPictureSQL = """
         SELECT \(memoryProjectionColumns) FROM memories
         WHERE status = 'active' AND persona_id = ? AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
-            AND (json_type(metadata_json, '$.pinned') IS 'true') = ?
+            AND json_type(metadata_json, '$.pinned') IS 'true'
         """
 
-    func userDocumentPins(persona: String) async throws -> [StoredMemory] {
-        try await dbPool.read { db in
-            try Row.fetchAll(db, sql: Self.userPictureSQL + " ORDER BY created_at DESC", arguments: [persona, true])
-                .map(Self.decodeMemoryProjection)
-        }
-    }
-
-    public func userPromptCore(surface: String, rehearsing: Bool = false) async throws -> (facts: [String], established: Bool) {
+    public func userPromptCore(surface: String, includePins: Bool = true) async throws -> UserPicture {
         let now = Date()
         return try await dbPool.read { db in
+            let selected = PersonaSelection.active
+            let held = SelfInMind.texts(try Self.presentSelf(in: db, persona: nil, document: "USER"))
+            guard let document = held[selected]?["USER"] ?? held[SelfInMind.canonical]?["USER"] else {
+                throw PersonaEngineError.missingRequiredDocument(document: "USER")
+            }
+            guard includePins else { return UserPicture(document: document) }
             func visible(_ row: Row) throws -> StoredMemory? {
                 let memory = try Self.decodeMemoryProjection(row)
                 guard MemoryRecordDisclosurePolicy.classify(MemoryRecord(stored: memory), at: now)?
                     .permits(surface: surface, personaID: nil) == true else { return nil }
-                if rehearsing, !MemoryDataProvenance.recorded(in: memory.metadata).isEmpty {
-                    throw MemoryV2Error.underlying("Reading these facts requires live contact trust.")
-                }
                 return memory
             }
             let order = " ORDER BY COALESCE(json_extract(metadata_json, '$.pinned_order'), 0), created_at, id"
-            let pins = try Row.fetchAll(db, sql: Self.userPictureSQL + order, arguments: [MemoryV2Defaults.personaID, true])
+            let pins = try Row.fetchAll(db, sql: Self.userPictureSQL + order, arguments: [MemoryV2Defaults.personaID])
                 .compactMap(visible)
-            let facts = Array(UserMDGenerator.userFacts(dataRoot: self.dataRoot, memories: pins, now: now))
-            if !facts.isEmpty { return (facts, true) }
-            let others = try Row.fetchCursor(db, sql: Self.userPictureSQL, arguments: [MemoryV2Defaults.personaID, false])
-            while let row = try others.next() {
-                if let memory = try visible(row), UserMDGenerator.userFactText(memory, now: now) != nil { return ([], true) }
-            }
-            return ([], false)
+            return UserPicture(document: document, pins: UserPicture.userFacts(dataRoot: self.dataRoot, memories: pins, now: now))
         }
     }
 }

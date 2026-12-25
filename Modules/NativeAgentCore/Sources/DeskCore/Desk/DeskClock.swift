@@ -62,7 +62,8 @@ public enum DeskClock {
         NativeTimestampFormat.calendarDay(date)
     }
 
-    public static func newHandle() -> String { "desk_" + UUID().uuidString.lowercased() }
+    public static func newHandle() -> String { handle(UUID()) }
+    package static func handle(_ id: UUID) -> String { "desk_" + id.uuidString.lowercased() }
     public static func newRefId() -> String { "deskref_" + UUID().uuidString.lowercased() }
     public static func newOpId() -> String { "deskop_" + UUID().uuidString.lowercased() }
 }

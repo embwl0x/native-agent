@@ -45,9 +45,9 @@ extension QuietInboxHost {
         guard !ids.isEmpty else {
             return refuse(AppToolExecutor.failure("missing_id", "Pass id (or ids). app {page:\"inbox\"} lists them."))
         }
-        let byID = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(items.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for (index, given) in ids.enumerated() where byID[given] == nil {
-            let matches = items.map(\.id).filter { $0.hasPrefix(given) }
+            let matches = items.compactMap { $0.id.hasPrefix(given) ? $0.id : nil }
             if matches.count == 1 { ids[index] = matches[0]; continue }
             if matches.count > 1 {
                 return refuse(.object(["status": .string("refused"), "reason": .string("ambiguous_id"), "id": .string(given),
@@ -89,6 +89,8 @@ extension QuietInboxHost {
                     do {
                         let record = try await ApprovalInbox(root: self.dataRootOverride ?? inboxDataRoot).get(approvalID)
                         if record.status == "pending", let refusal = await decisionAuthority(item) { return refuse(refusal) }
+                    } catch ApprovalInboxError.notFound {
+                        continue
                     } catch {
                         return refuse(AppToolExecutor.failure("approval_unreadable",
                             "Approval \(approvalID) did not read; nothing was put away. \(error.localizedDescription)"))
@@ -101,29 +103,20 @@ extension QuietInboxHost {
                     "That note carries no approval. withdraw takes one note whose read shows approval_id."))
             }
             let root = self.dataRootOverride ?? ApprovalInbox.defaultDataRoot()
-            guard let record = try? await ApprovalInbox(root: root).get(approvalID) else {
-                return refuse(AppToolExecutor.failure("approval_unreadable",
-                    "Approval \(approvalID) didn't read, so nothing was withdrawn. Try again; read \(AppToolExecutor.doorDoctor) if it keeps failing."))
+            do { target.approval = (approvalID, try await ApprovalInbox(root: root).ownWaitingAsk(approvalID).title) } catch {
+                return refuse(AppToolExecutor.failure((error as? ToolFailureError)?.code ?? "approval_unreadable", error.localizedDescription))
             }
-            guard record.status == "pending" else {
-                return refuse(AppToolExecutor.failure("not_pending",
-                    "That approval is \(record.status), not waiting, so there is nothing to withdraw. Archive the note with a reason if it is stale."))
-            }
-            if case .object(let payload) = record.payload, payload["peer_id"] != nil {
-                return refuse(AppToolExecutor.failure("owners_call",
-                    "That approval is another agent's ask, not yours, so answering it is the user's. Leave it for them."))
-            }
-            target.approval = (approvalID, record.title)
         default:
             guard ids.count == 1, let item = byID[ids[0]] else {
                 return refuse(AppToolExecutor.failure("one_id", "\(verb) takes one id."))
             }
-            let actionIDs = inboxPresentation(item).actions.map { InboxActionVocabulary.normalizedAction($0.id) }
-            let shown = inboxPresentation(item).actions.compactMap { AppToolExecutor.noteButton(id: $0.id, label: $0.label) }
+            let actions = inboxPresentation(item).actions
+            let actionIDs = actions.map { InboxActionVocabulary.normalizedAction($0.id) }
+            let shown = actions.compactMap { AppToolExecutor.noteButton(id: $0.id, label: $0.label) }
             let requested = verb == "repair" ? "repair" : verb == "not_now" ? "reject" : text("action").lowercased()
             if verb == "act", requested == ApprovalExecution.saveDeskReceiptAction {
-                guard target.person, case .tap("mac", _, _, "inbox", let row)? = turn.personAct?.by,
-                      row == item.id, item.related_approval_id != nil else {
+                guard target.person, case .tap("mac", _, _, let page, let row)? = turn.personAct?.by,
+                      page == "inbox" || page.hasPrefix("inbox/"), row == item.id, item.related_approval_id != nil else {
                     return refuse(AppToolExecutor.failure("owners_call", "Save the retained Desk receipt from its Inbox row on the Mac."))
                 }
                 target.press = (item, requested)
@@ -174,14 +167,14 @@ extension QuietInboxHost {
         return .success(target)
     }
 
-    public func quietInbox(verb: String, input: [String: JSONValue], turn: Turn) async -> JSONValue {
+    public func quietInbox(verb: String, input: [String: JSONValue], turn: Turn) async throws -> JSONValue {
         let target: QuietInboxTarget
         switch await inboxGate(verb: verb, input: input, turn: turn) {
         case .failure(let refusal): return refusal.json
         case .success(let ready): target = ready
         }
         if verb == "list" {
-            return inboxList(target.items, filter: JSONValue.trimmedScalarTextOrEmpty(input["filter"]), limit: input["limit"])
+            return try await inboxList(target.items, filter: JSONValue.trimmedScalarTextOrEmpty(input["filter"]), limit: input["limit"], turn: turn)
         }
         let (ids, byID) = (target.ids, target.byID)
         let selected = ids.compactMap { id in byID[id].map { (id: id, item: $0) } }
@@ -189,9 +182,11 @@ extension QuietInboxHost {
         switch verb {
         case "read":
             var notes: [JSONValue] = []
+            let waiting = await inboxWaiting(), needsYou = waiting.records
+            waiting.mark(selected.map(\.id), turn: turn, dataRoot: dataRootOverride ?? inboxDataRoot)
             for (_, item) in selected {
-                var row = inboxRow(item, full: true)
-                if item.source == "rem_cycle", case .object(var fields) = row {
+                var row = inboxRow(item, needsYou: needsYou.contains(item.id), full: true)
+                if item.source == "rem_cycle" {
                     do {
                         guard let id = item.related_approval_id else {
                             throw ToolFailureError("The linked REM approval is unavailable.", effects: .none)
@@ -200,34 +195,33 @@ extension QuietInboxHost {
                         guard record.action == "rem.proposal" else {
                             throw ToolFailureError("The linked approval is not a REM proposal.", effects: .none)
                         }
-                        fields["proposal_review"] = .string(record.payloadPreview)
+                        row.proposalReview = record.payloadPreview
                     } catch {
-                        fields["proposal_review_unavailable"] = .string(error.localizedDescription)
+                        row.proposalReviewUnavailable = error.localizedDescription
                     }
-                    row = .object(fields)
                 }
-                notes.append(row)
+                notes.append(.object(try row.fields()))
             }
             return .object(["status": .string("ok"), "notes": .array(notes)])
         case "archive", "dismiss", "mark_read":
-            let reason = String(JSONValue.trimmedScalarTextOrEmpty(input["reason"]).prefix(280))
             let action = verb == "mark_read" ? "read" : verb
-            var done: [JSONValue] = []
-            var skipped: [JSONValue] = []
-            for (id, item) in selected {
+            var done: [InboxSettled.Row] = []
+            var skipped: [InboxSettled.Settled] = []
+            var seen = Set<String>()
+            for (id, item) in selected where seen.insert(id).inserted {
                 if action == "read", !item.isActivityPending {
-                    skipped.append(.object(["id": .string(id), "status": .string(item.status)]))
+                    skipped.append(.init(id: id, status: item.status))
                     continue
                 }
                 do {
                     try await self.performInboxAction(id, action: action, quiet: !target.person,
                         dataRootOverride: self.dataRootOverride, turn: turn)
-                    done.append(.object(["id": .string(id), "was": .string(item.status)]))
+                    done.append(.init(id: id, was: item.status))
                 } catch {
                     await self.refreshInboxSurfaces()
                     return AppToolExecutor.failure("write_failed",
                         "\(error.localizedDescription) Nothing after \(id) was touched; retry with the ids not in done.",
-                        extra: ["done": .array(done), "id": .string(id), "effects": .string(done.isEmpty ? "unknown" : "partial")])
+                        extra: ["done": .array(done.map { .string($0.id) }), "id": .string(id), "effects": .string(done.isEmpty ? "unknown" : "partial")])
                 }
             }
             await self.refreshInboxSurfaces()
@@ -235,68 +229,59 @@ extension QuietInboxHost {
             let after: [InboxItemRecord]
             do { after = try await self.readInbox() }
             catch {
-                return .object([
-                    "status": .string("ok"), "verb": .string(verb), "effects": .string(done.isEmpty ? "none" : "occurred"),
-                    "verification": .string("unknown"), "readback_error": .string(error.localizedDescription),
-                    "reason_given": .string(reason), "done": .array(done),
-                    "skipped_already_settled": .array(skipped),
-                    "detail": .string("The actions in done completed. Their current state could not be read; do not repeat them on that evidence."),
-                ])
+                return try InboxSettled(
+                    detail: "The actions in done completed. Their current state could not be read; do not repeat them on that evidence.",
+                    done: done, skippedAlreadySettled: skipped, verification: "unknown", readbackError: error.localizedDescription)
+                    .answer(status: "ok", ["effects": .string(done.isEmpty ? "none" : "occurred")])
             }
             var unstuck: [String] = []
             var unobserved: [String] = []
+            let statuses = Dictionary(after.lazy.map { ($0.id, $0.status) }, uniquingKeysWith: { first, _ in first })
             done = done.map { row in
-                guard case .object(var fields) = row, case .string(let id)? = fields["id"] else { return row }
-                guard let now = after.first(where: { $0.id == id })?.status else {
-                    fields["verification"] = .string("unknown")
-                    unobserved.append(id)
-                    return .object(fields)
+                var row = row
+                guard let now = statuses[row.id] else {
+                    row.verification = "unknown"
+                    unobserved.append(row.id)
+                    return row
                 }
-                fields["now"] = .string(now)
-                if now != expected { unstuck.append(id) }
-                return .object(fields)
+                row.now = now
+                if now != expected { unstuck.append(row.id) }
+                return row
             }
-            var receipt: [String: JSONValue] = [
-                "status": .string(unstuck.isEmpty ? "ok" : "did_not_stick"), "verb": .string(verb),
-                "reason_given": .string(reason), "done": .array(done), "skipped_already_settled": .array(skipped),
-                "verification": .string(unobserved.isEmpty ? "observed" : "unknown"),
-            ]
+            var settled = InboxSettled(done: done, skippedAlreadySettled: skipped, verification: unobserved.isEmpty ? "observed" : "unknown")
             if !unobserved.isEmpty {
-                receipt["unobserved_ids"] = .array(unobserved.map(JSONValue.string))
-                receipt["detail"] = .string("""
+                settled.unobservedIds = unobserved
+                settled.detail = """
                     Completed actions remain in done; cards absent from this live read have unknown verification and may have moved to the archive.
-                    """)
+                    """
             }
-            if !unstuck.isEmpty {
-                receipt["ok"] = .bool(false)
-                receipt["effects"] = .string("occurred")
-                receipt["detail"] = .string("""
+            guard unstuck.isEmpty else {
+                settled.detail = """
                     Written, but \(unstuck.joined(separator: ", ")) now read as not \(expected). See now on each; the readback does not establish why the \
                     state changed.
-                    """)
+                    """
+                return try settled.answer(status: "did_not_stick", ["ok": .bool(false), "effects": .string("occurred")])
             }
-            return .object(receipt)
+            return try settled.answer(status: "ok")
         case "withdraw":
             let (approvalID, title) = target.approval!
             do {
-                try await self.withdrawApproval(id: approvalID, decidedBy: "agent_withdraw")
+                try await ApprovalInbox(root: self.dataRootOverride ?? ApprovalInbox.defaultDataRoot()).withdraw(approvalID)
             } catch {
                 return AppToolExecutor.ownedFailure(error, code: "withdraw_failed", owner: "approval \(approvalID)",
                     instruction: "Read this approval note before another change; withdrawal was not verified.",
                     next: ["page": .string("inbox"), "item": .string(ids[0])], effects: .unknown)
             }
             await self.refreshInboxSurfaces()
-            return .object(["status": .string("ok"), "verb": .string(verb), "id": .string(ids[0]),
-                            "approval_id": .string(approvalID),
-                            "detail": .string("Withdrew \(title). Nothing it asked for will run.")])
+            return try InboxActed(id: ids[0], detail: "Withdrew \(title). Nothing it asked for will run.", approvalId: approvalID).answer(status: "ok")
         default:
             let (item, action) = target.press!
+            let acted: InboxActed
             do {
                 if action == ApprovalExecution.saveDeskReceiptAction, let approvalID = item.related_approval_id {
                     try await ApprovalExecution.saveRetainedDeskClickReceipt(approvalID, dataRoot: dataRootOverride ?? inboxDataRoot)
-                    return .object(["status": .string("ok"), "effects": .string("occurred"), "detail": .string("Desk approval receipt saved.")])
-                }
-                if let provenance = target.provenance, let approvalID = item.related_approval_id {
+                    acted = InboxActed(id: item.id, detail: "Desk approval receipt saved.", action: action, approvalId: approvalID)
+                } else if let provenance = target.provenance, let approvalID = item.related_approval_id {
                     let record = try await self.resolveApproval(id: approvalID, decision: action, provenance: provenance)
                     await self.refreshInboxSurfaces()
                     let said = record.detail ?? "no words came back"
@@ -310,78 +295,83 @@ extension QuietInboxHost {
                     }
                     let decided = (record.decision ?? action).capitalized
                     let words = (record.title.count <= 60 ? "\(decided): \(record.title)." : "\(decided).") + ran
-                    var receipt: [String: JSONValue] = ["status": .string("ok"), "id": .string(item.id), "action": .string(action),
-                                                        "approval_id": .string(approvalID), "did": .string(words), "detail": .string(words)]
-                    if record.outcomeUnconfirmed { receipt["verification"] = .string("unknown") }
-                    return .object(receipt)
+                    acted = InboxActed(id: item.id, detail: words, action: action, approvalId: approvalID,
+                                       verification: record.outcomeUnconfirmed ? "unknown" : nil)
+                } else {
+                    try await self.performInboxAction(item.id, action: action, quiet: !target.person,
+                        dataRootOverride: self.dataRootOverride, turn: turn)
+                    await self.refreshInboxSurfaces()
+                    if target.decided {
+                        BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: "inbox.\(action)",
+                                               sessionID: input["__session_id"]?.scalarText,
+                                               dataRoot: self.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+                    }
+                    acted = InboxActed(id: item.id, detail: self.inboxActDescription(item, action: action), action: action)
                 }
-                try await self.performInboxAction(item.id, action: action, quiet: !target.person,
-                    dataRootOverride: self.dataRootOverride, turn: turn)
             } catch {
                 return AppToolExecutor.ownedFailure(error, code: "inbox_act_failed", owner: "inbox \(item.id) action \(action)",
                     instruction: "Read this note's current state and resolve the reported cause before acting again.",
                     next: ["page": .string("inbox"), "item": .string(item.id)], effects: .unknown)
             }
-            await self.refreshInboxSurfaces()
-            if target.decided {
-                BodyDecidedRow.post(turn: turn, requester: "Full Mac", tool: "inbox.\(action)",
-                                       sessionID: input["__session_id"]?.scalarText,
-                                       dataRoot: self.dataRootOverride ?? PersistenceCore.defaultDataRoot())
-            }
-            let did = self.inboxActDescription(item, action: action)
-            return .object(["status": .string("ok"), "id": .string(item.id), "action": .string(action), "did": .string(did),
-                            "detail": .string(did)])
+            return try acted.answer(status: "ok")
         }
     }
 
-    private func inboxNeedsYou(_ item: InboxItemRecord) -> Bool {
-        item.requiresOwnerInput
+    private func inboxWaiting() async -> WaitingFace {
+        await WaitingList.at(dataRootOverride ?? PersistenceCore.defaultDataRoot()).refresh().face
     }
 
-    private func inboxList(_ items: [InboxItemRecord], filter: String, limit: JSONValue?) -> JSONValue {
+    private func inboxList(_ items: [InboxItemRecord], filter: String, limit: JSONValue?, turn: Turn) async throws -> JSONValue {
+        let waiting = await inboxWaiting(), leads = Set(waiting.matters.compactMap(\.card)), folded = waiting.records.subtracting(leads)
+        let note = { (item: InboxItemRecord) in
+            (id: item.id, says: JSONValue.object(try self.inboxRow(item, needsYou: leads.contains(item.id), full: false).fields()))
+        }
         let filter = filter.isEmpty ? "active" : filter.lowercased()
-        let kept: [InboxItemRecord]
-        switch filter {
-        case "active": kept = items.filter { !inboxPresentation($0).hidden }
-        case "unread": kept = items.filter { $0.normalizedStatus == "unread" }
-        case "needs_you": kept = items.filter(inboxNeedsYou)
-        case "all": kept = items
-        default:
-            return AppToolExecutor.failure("unknown_filter", "filter is active, unread, needs_you or all.")
+        let maximum = turn.reach.rows(limit?.integerValue.flatMap(Int.init(exactly:)), usual: 30, most: 200)
+        let count: Int
+        let shown: [(id: String, says: JSONValue)]
+        if filter == "needs_you" {
+            let byID = Dictionary(items.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            count = waiting.matters.count
+            shown = try waiting.matters.prefix(maximum).map { matter in
+                try matter.card.flatMap { byID[$0] }.map(note) ?? (id: matter.rowID, says: matter.facts)
+            }
+        } else {
+            let kept: [InboxItemRecord]
+            switch filter {
+            case "active": kept = items.filter { !folded.contains($0.id) && !inboxPresentation($0).hidden }
+            case "unread": kept = items.filter { $0.normalizedStatus == "unread" && !folded.contains($0.id) }
+            case "all": kept = items
+            default: return AppToolExecutor.failure("unknown_filter", "filter is active, unread, needs_you or all.")
+            }
+            count = kept.count
+            shown = try kept.prefix(maximum).map(note)
         }
-        let cap: Int
-        switch limit {
-        case .int(let n)?: cap = Int(n)
-        case .double(let d)?: cap = d.isFinite ? Int(max(1, min(d, 200))) : 30
-        default: cap = 30
-        }
-        let shown = kept.prefix(max(1, min(cap, 200)))
-        return .object([
-            "status": .string("ok"), "filter": .string(filter),
-            "count": .int(Int64(kept.count)), "shown": .int(Int64(shown.count)),
-            "needs_you_count": .int(Int64(items.filter(inboxNeedsYou).count)),
-            "notes": .array(shown.map { inboxRow($0, full: false) }),
-        ])
+        waiting.mark(shown.map(\.id), turn: turn, dataRoot: dataRootOverride ?? inboxDataRoot)
+        var listed: [String: JSONValue] = [
+            "status": .string("ok"), "count": .int(Int64(count)), "shown": .int(Int64(shown.count)),
+            "needs_you_count": waiting.count.map { JSONValue.int(Int64($0)) } ?? .null,
+            "notes": .array(shown.map(\.says)),
+        ]
+        if !waiting.isWhole { listed["needs_you_unread"] = .string(waiting.issue ?? "What waits on the user could not be read.") }
+        return .object(listed)
     }
 
-    private func inboxRow(_ item: InboxItemRecord, full: Bool) -> JSONValue {
-        var row: [String: JSONValue] = [
-            "id": .string(item.id), "title": .string(item.title), "source": .string(item.source),
-            "severity": .string(item.severity), "status": .string(item.status),
-            "created_at": .string(item.created_at), "lane": .string(item.isSystemLane ? "system" : "for_you"),
-            "needs_you": .bool(inboxNeedsYou(item)),
-            "actions": .array(inboxPresentation(item).actions.map { .string("\($0.id): \($0.label)") }),
-        ]
-        if full {
-            let detail = String((item.detail ?? "").prefix(4_000))
-            if detail.isEmpty || !detail.hasPrefix(item.summary) { row["summary"] = .string(item.summary) }
-            if !detail.isEmpty { row["detail"] = .string(detail) }
-            if let readAt = item.read_at { row["read_at"] = .string(readAt) }
-            if let approval = item.related_approval_id, !approval.isEmpty { row["approval_id"] = .string(approval) }
-        } else {
-            row["summary"] = .string(String(item.summary.prefix(160)))
+    private func inboxRow(_ item: InboxItemRecord, needsYou: Bool, full: Bool) -> InboxNote {
+        var row = InboxNote(id: item.id, title: item.title, source: item.source, severity: item.severity, status: item.status,
+            createdAt: item.created_at, lane: item.isSystemLane ? "system" : "for_you", needsYou: needsYou,
+            actions: inboxPresentation(item).actions.map { "\($0.id): \($0.label)" })
+        guard full else {
+            row.summary = String(item.summary.prefix(160))
+            return row
         }
-        return .object(row)
+        let detail = String((item.detail ?? "").prefix(4_000))
+        if detail.isEmpty || !detail.hasPrefix(item.summary) { row.summary = item.summary }
+        if !detail.isEmpty { row.detail = detail }
+        row.readAt = item.read_at
+        if let approval = item.related_approval_id, !approval.isEmpty { row.approvalId = approval }
+        if let files = item.related_paths, !files.isEmpty { row.files = files }
+        return row
     }
 
     private func inboxFloor(_ item: InboxItemRecord, action: String, dataRoot: URL) async -> String? {

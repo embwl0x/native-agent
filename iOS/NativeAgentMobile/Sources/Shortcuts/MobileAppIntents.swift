@@ -1,7 +1,7 @@
 import AppIntents
 import Foundation
 import NativeAgentShared
-// Blueprint: | `MobileAppIntents.swift` | Named-agent Siri/Shortcuts actions, including authenticated foreground talk entry and ordinary Ask replies |
+// Blueprint: | `MobileAppIntents.swift` | Named-agent Siri and Shortcuts actions: Ask and its reply, approving a request, the agent's status and the voice press |
 
 struct MobileAgentEntity: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Agent"
@@ -49,37 +49,8 @@ struct MobileAskIntent: AppIntent {
     }
 }
 
-struct MobileRememberIntent: AppIntent {
-    static let title: LocalizedStringResource = "Remember with Your Agent"
-    static let description = IntentDescription("Send your agent a memory note and return the agent's reply.")
-    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
-    @available(iOS 27, *)
-    static var allowedExecutionTargets: IntentExecutionTargets { .main }
-    @Parameter(title: "Agent") var agent: MobileAgentEntity
-    @Parameter(title: "Note") var note: String
-    static var parameterSummary: some ParameterSummary { Summary("Tell \(\.$agent) to remember \(\.$note)") }
-
-    func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        let agent = self.agent
-        try await MobileIntentRuntime.validate(agent)
-        guard !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw $note.needsValueError("Enter a memory note.")
-        }
-        let text = "Please remember this: \(note)"
-        let reply: String
-        if #available(iOS 27, *) {
-            reply = try await performBackgroundTask {
-                try await MobileIntentRuntime.reply(to: text, expectedPairing: agent.id)
-            }
-        } else { reply = try await MobileIntentRuntime.reply(to: text, expectedPairing: agent.id) }
-        return .result(value: reply, dialog: IntentDialog(stringLiteral: reply))
-    }
-}
-
 @available(iOS 27, *)
 extension MobileAskIntent: LongRunningIntent {}
-@available(iOS 27, *)
-extension MobileRememberIntent: LongRunningIntent {}
 
 struct MobileApprovalEntity: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Pending Approval"
@@ -96,9 +67,7 @@ struct MobileApprovalQuery: EntityQuery {
     @available(iOS 27, *)
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
     func suggestedEntities() async throws -> [MobileApprovalEntity] {
-        try await MobileIntentRuntime.pendingApprovals(requireCurrentRead: true).filter {
-            $0.remoteResolvable == true && $0.localOnly == false && ActivityScreenPresentation.canDecideRemotely(action: $0.action)
-        }.map {
+        try await MobileIntentRuntime.pendingApprovals(requireCurrentRead: true).filter(\.canDecideOnPhone).map {
             MobileApprovalEntity(id: $0.id, title: $0.title,
                 detail: $0.reason ?? $0.action)
         }
@@ -122,16 +91,13 @@ struct MobileApproveIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         try await MobileIntentRuntime.validate(agent)
         let pending = try await MobileIntentRuntime.pendingApprovals(requireCurrentRead: false)
-        guard pending.contains(where: { $0.id == approval.id && ActivityScreenPresentation.canDecideRemotely(action: $0.action) }) else {
+        guard pending.contains(where: { $0.id == approval.id && $0.canDecideOnPhone }) else {
             throw MobileIntentRuntime.failure("This request is no longer pending.")
         }
-        let (row, submission) = try await iCloudSyncEngine.shared.inboxDecision(id: approval.id, approve: true)
-        guard submission.expectedPageRevision != nil else {
-            throw MobileIntentRuntime.failure("Read the page again before acting.")
-        }
+        let (row, submission) = try await iCloudSyncEngine.shared.inboxDecision(id: approval.id, approve: true, pairing: agent.id)
         let detail = row.detail.map { " " + $0 } ?? ""
         try await requestConfirmation(dialog: "Approve \(row.title)?\(detail)")
-        try await MobileIntentRuntime.decide(submission)
+        try await MobileIntentRuntime.decide(submission, pairing: agent.id)
         return .result(dialog: "Approved \(row.title).")
     }
 }
@@ -148,7 +114,6 @@ struct MobileStatusIntent: AppIntent {
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         try await MobileIntentRuntime.validate(agent)
-        await iCloudSyncEngine.shared.refreshLightweightSnapshots()
         guard let status = iCloudSyncEngine.shared.organismLivingStatus, status.availabilityState == .live else {
             throw MobileIntentRuntime.failure("Your agent's status is unavailable in the synced snapshot.")
         }
@@ -158,34 +123,15 @@ struct MobileStatusIntent: AppIntent {
     }
 }
 
-struct MobileTalkIntent: AppIntent {
-    static let title: LocalizedStringResource = "Talk to Your Agent"
-    static let description = IntentDescription("Open a hands-free conversation with your paired agent in the current chat.")
-    static let openAppWhenRun = true
-    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
-    @Parameter(title: "Agent") var agent: MobileAgentEntity
-    static var parameterSummary: some ParameterSummary { Summary("Talk to \(\.$agent)") }
-    @available(iOS 27, *)
-    static var allowedExecutionTargets: IntentExecutionTargets { .main }
-    @MainActor func perform() async throws -> some IntentResult {
-        try await MobileIntentRuntime.validate(agent)
-        try MobileTalkRoute.request()
-        return .result()
-    }
-}
-
 struct NativeAgentMobileShortcuts: AppShortcutsProvider {
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: MobileAskIntent(), phrases: ["Ask \(\.$agent) in \(.applicationName)", "Ask my agent in \(.applicationName)"],
             shortTitle: "Ask Your Agent", systemImageName: "person.bubble")
-        AppShortcut(intent: MobileRememberIntent(), phrases: ["Tell \(\.$agent) to remember in \(.applicationName)", "Remember in \(.applicationName)"],
-            shortTitle: "Remember", systemImageName: "brain")
         AppShortcut(intent: MobileApproveIntent(), phrases: ["Approve a request for \(\.$agent) in \(.applicationName)", "Approve in \(.applicationName)"],
             shortTitle: "Approve", systemImageName: "checkmark.shield")
         AppShortcut(intent: MobileStatusIntent(), phrases: ["Check on \(\.$agent) in \(.applicationName)", "Status in \(.applicationName)"],
             shortTitle: "Status", systemImageName: "waveform.path.ecg")
-        AppShortcut(intent: MobileQuickAskIntent(), phrases: ["Quick Ask in \(.applicationName)"], shortTitle: "Quick Ask", systemImageName: "bubble.left")
-        AppShortcut(intent: MobileTalkIntent(), phrases: ["Talk to \(\.$agent) in \(.applicationName)", "Talk to my agent in \(.applicationName)"],
-            shortTitle: "Talk", systemImageName: "phone.fill")
+        AppShortcut(intent: VoicePressIntent(), phrases: ["Talk in \(.applicationName)", "Talk to my agent in \(.applicationName)"],
+            shortTitle: "Talk", systemImageName: "waveform")
     }
 }

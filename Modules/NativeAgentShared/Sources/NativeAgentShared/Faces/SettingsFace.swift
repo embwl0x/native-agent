@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `SettingsFace.swift` | Finished settings groups, preference scalars and permission-dock words at the settings feed key |
+// Blueprint: | `SettingsFace.swift` | Finished settings groups, preference scalars and permission-guide steps at the settings feed key |
 
 public struct SettingsFace: FaceValue {
     public struct Window: FaceValue {
@@ -31,18 +31,12 @@ public struct SettingsFace: FaceValue {
 }
 
 public struct SoftwareUpdateSettingsFace: FaceValue {
+    public static let checkTitle = "Check for updates…"
+
     public enum Unavailability: FaceValue {
         case feedNotPublished, notConfigured
-        public var detail: String {
-            switch self {
-            case .feedNotPublished:
-                "This build has no published update feed, so NativeAgent can’t check for new versions. "
-                    + "Install newer builds by downloading the latest release disk image and dragging it to Applications."
-            case .notConfigured:
-                "This is a locally-built copy of NativeAgent, which ships without updater configuration. "
-                    + "Rebuild from source to update, or install a signed release build."
-            }
-        }
+        public var message: String { "I can’t check for updates in this copy." }
+        public var detail: String { "To update, download the latest release and drag it to Applications." }
     }
     public struct Source: FaceValue {
         public let availableVersion: String?
@@ -94,9 +88,11 @@ public struct ConnectorSettingsFace: FaceValue {
 
 public struct PermissionSettingsFace: FaceValue {
     public struct Dock: FaceValue {
+        public enum Step: String, Codable, Sendable { case drag, turnOn, allowed, notice }
+        public let step: Step
         public let line: String
         public let highlight: String?
-        public init(line: String, highlight: String?) { self.line = line; self.highlight = highlight }
+        public init(step: Step, line: String, highlight: String? = nil) { self.step = step; self.line = line; self.highlight = highlight }
     }
     public var docks: [String: Dock] = [:]
     public init() {}

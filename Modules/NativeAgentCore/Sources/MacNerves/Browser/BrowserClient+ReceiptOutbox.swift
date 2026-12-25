@@ -6,7 +6,6 @@ import SenseCore
 // Blueprint: | `BrowserClient+ReceiptOutbox.swift` | Stage, deliver and acknowledge browser transition receipts |
 
 struct PendingBrowserReceipt: Sendable {
-    let runID: String
     let projectionID: String
     let publicRun: JSONValue
 }
@@ -152,7 +151,7 @@ extension BrowserClient {
                   let snapshot = fields["run"], case .object = snapshot else {
                 throw BrowserOperationStoreError.invalidCanonicalRun(runID: runID, field: "projectionOutbox entry")
             }
-            return PendingBrowserReceipt(runID: runID, projectionID: id, publicRun: snapshot)
+            return PendingBrowserReceipt(projectionID: id, publicRun: snapshot)
         }
     }
 }

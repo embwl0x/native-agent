@@ -1,7 +1,7 @@
 import Foundation
 // Blueprint: | `DocumentRequest.swift` | Session or document subject and requested presentation |
 
-public struct DocumentRequest: Codable, Sendable, Equatable {
+public struct DocumentRequest: Codable, Sendable, Equatable, Identifiable {
     public var id: UUID
     public var subject: DocumentSubject
     public var expectedCall: PartFace.Call?

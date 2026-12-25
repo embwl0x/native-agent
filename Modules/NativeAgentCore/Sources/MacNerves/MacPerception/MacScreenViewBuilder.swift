@@ -18,13 +18,13 @@ public enum MacScreenViewBuilder {
     public static let hardMaxTextItems = 80
     public static let visualSurfaceRoles: Set<String> = ["AXImage", "AXCanvas"]
     private static let minimumVisualSurfaceAreaFraction = 0.03
-    public static func dominantVisualSurface(
+    public static func visualSurfaces(
         nodes: [MacAXNode],
         geometry: MacScreenViewGeometry
-    ) -> MacAXFrame? {
+    ) -> [MacAXFrame] {
         let captureArea = geometry.bounds.w * geometry.bounds.h
-        guard captureArea > 0 else { return nil }
-        return nodes.compactMap { node -> MacAXFrame? in
+        guard captureArea > 0 else { return [] }
+        let found = nodes.compactMap { node -> MacAXFrame? in
             let emptyWebSurface = node.attributes.role == "AXWebArea"
                 && !nodes.contains { child in
                     guard child.path.count > node.path.count,
@@ -42,7 +42,12 @@ public enum MacScreenViewBuilder {
                   let visible = clipped(frame, to: geometry),
                   visible.w * visible.h / captureArea >= Self.minimumVisualSurfaceAreaFraction else { return nil }
             return visible
-        }.max { lhs, rhs in lhs.w * lhs.h < rhs.w * rhs.h }
+        }.sorted { lhs, rhs in lhs.w * lhs.h > rhs.w * rhs.h }
+        return found.reduce(into: []) { kept, surface in
+            let held = kept.contains { surface.x >= $0.x && surface.y >= $0.y
+                && surface.x + surface.w <= $0.x + $0.w && surface.y + surface.h <= $0.y + $0.h }
+            if !held { kept.append(surface) }
+        }
     }
     public static func clipped(_ frame: MacAXFrame, to geometry: MacScreenViewGeometry) -> MacAXFrame? {
         let bounds = geometry.bounds
@@ -51,15 +56,20 @@ public enum MacScreenViewBuilder {
         guard frame.w > 0, frame.h > 0, w > 0, h > 0 else { return nil }
         return MacAXFrame(x: x, y: y, w: w, h: h)
     }
-    public static func describesInterior(of surface: MacAXFrame, nodes: [MacAXNode]) -> Bool {
-        let area = surface.w * surface.h
-        return nodes.contains { node in
+    public static func describedWords(in surfaces: [MacAXFrame], nodes: [MacAXNode], geometry: MacScreenViewGeometry) -> [MacAXFrame] {
+        let pictureArea = geometry.bounds.w * geometry.bounds.h * minimumVisualSurfaceAreaFraction
+        return nodes.compactMap { node in
             let attributes = node.attributes
-            guard let frame = attributes.frame, frame.w > 0, frame.h > 0, frame.w * frame.h < area else { return false }
-            let midX = frame.x + frame.w / 2, midY = frame.y + frame.h / 2
-            guard midX > surface.x, midX < surface.x + surface.w, midY > surface.y, midY < surface.y + surface.h,
-                  MacPerceptionCompiler.readoutRoles.contains(attributes.role) || isMarkable(attributes) else { return false }
-            return [attributes.title, attributes.value].contains { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            guard let frame = attributes.frame, frame.w > 0, frame.h > 0,
+                  MacPerceptionCompiler.readoutRoles.contains(attributes.role)
+                      || MacPerceptionCompiler.controlRoles.contains(attributes.role) && frame.w * frame.h < pictureArea,
+                  [attributes.title, attributes.value].contains(where: { !($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+                  surfaces.contains(where: { surface in
+                      let midX = frame.x + frame.w / 2, midY = frame.y + frame.h / 2
+                      return midX > surface.x && midX < surface.x + surface.w && midY > surface.y && midY < surface.y + surface.h
+                          && frame.w * frame.h < surface.w * surface.h / 2
+                  }) else { return nil }
+            return frame
         }
     }
     public static func thinAccessibilityReason(
@@ -135,12 +145,19 @@ public enum MacScreenViewBuilder {
         public let offscreen: Int
         public var truncated: Bool { omitted > 0 }
     }
+    private static func precedes(_ lhs: MacAXFrame, _ rhs: MacAXFrame, paths: ([Int], [Int])) -> Bool {
+        let left = (lhs.y / 8).rounded(.down), right = (rhs.y / 8).rounded(.down)
+        if left != right { return left < right }
+        if lhs.x != rhs.x { return lhs.x < rhs.x }
+        return MacPerceptionCompiler.pathIsBefore(paths.0, paths.1)
+    }
     public static func select(
         nodes: [MacAXNode],
         geometry: MacScreenViewGeometry,
+        context: MacScreenViewTextRedaction.NodeSecretContext,
         maxMarks: Int = hardMaxMarks,
         settableAttributes: (MacAXNode) -> [String] = { _ in [] }
-    , context: MacOperationContext) -> Selection {
+    ) -> Selection {
         let cap = max(1, min(maxMarks, hardMaxMarks))
         var candidates: [(frame: MacAXFrame, node: MacAXNode)] = []
         var offscreen = 0
@@ -156,42 +173,30 @@ public enum MacScreenViewBuilder {
             }
             candidates.append((frame, node))
         }
-        candidates.sort { lhs, rhs in
-            let lhsBand = (lhs.frame.y / 8.0).rounded(.down)
-            let rhsBand = (rhs.frame.y / 8.0).rounded(.down)
-            if lhsBand != rhsBand { return lhsBand < rhsBand }
-            if lhs.frame.x != rhs.frame.x { return lhs.frame.x < rhs.frame.x }
-            return MacPerceptionCompiler.pathIsBefore(lhs.node.path, rhs.node.path)
-        }
+        candidates.sort { precedes($0.frame, $1.frame, paths: ($0.node.path, $1.node.path)) }
         let kept = candidates.prefix(cap)
         var marks: [MacScreenViewMark] = []
         marks.reserveCapacity(kept.count)
-        let context = MacScreenViewTextRedaction.nodeSecretContext(nodes)
         let names = LabelIndex(nodes)
         for (index, candidate) in kept.enumerated() {
             let attributes = candidate.node.attributes
             let named = labelEvidence(for: candidate.node, in: names)
-            let label = named.label
-            let enclosing = MacScreenViewTextRedaction.enclosingKinds(
-                forNodeAt: candidate.frame,
-                path: candidate.node.path,
-                among: context.enclosingCaptions
-            )
+            let label = named.label, ownLabel = named.source == "value" ? nil : label
+            let caption = context.caption(at: candidate.node.path)
             func withheld(_ result: JSONValue?) -> JSONValue? {
                 if case .object = result { return result }
                 return nil
             }
             let valueDisclosure = MacScreenViewTextRedaction.redactedNodeValue(
-                attributes, valueChars: .max, enclosing: enclosing, context: context, inferredCaption: label)
-            let labelValueRedaction = named.valueNode.flatMap { node in
+                attributes, valueChars: .max, caption: caption, inferredCaption: ownLabel)
+            let labelValueRedaction = named.node.flatMap { node -> JSONValue? in
                 if node.path == candidate.node.path { return withheld(valueDisclosure) }
-                let childEnclosing = MacScreenViewTextRedaction.enclosingKinds(
-                    forNodeAt: node.attributes.frame, path: node.path, among: context.enclosingCaptions)
-                return withheld(MacScreenViewTextRedaction.redactedNodeValue(node.attributes, enclosing: childEnclosing, context: context))
+                guard node.attributes.title == nil else { return nil }
+                return withheld(MacScreenViewTextRedaction.redactedNodeValue(node.attributes, caption: context.caption(at: node.path)))
             }
             let labelRedaction = labelValueRedaction ?? label.flatMap { text in
-                withheld(MacScreenViewTextRedaction.redactedNodeString(text, valueChars: MacAXLimits.hardValueChars,
-                    frame: candidate.frame, under: nil, enclosing: enclosing, context: context))
+                withheld(MacScreenViewTextRedaction.redactedLegendString(text, valueChars: MacAXLimits.hardValueChars,
+                    caption: context.caption(for: text, of: named.node ?? candidate.node)))
             }
             marks.append(MacScreenViewMark(
                 mark: index + 1,
@@ -203,7 +208,7 @@ public enum MacScreenViewBuilder {
                 secret: isSecretField(
                     role: attributes.role,
                     subrole: attributes.subrole,
-                    label: label
+                    label: ownLabel
                 ),
                 enabled: attributes.enabled,
                 frame: candidate.frame,
@@ -212,7 +217,7 @@ public enum MacScreenViewBuilder {
                 actionsUnreadable: attributes.actionsUnreadable,
                 attributeGaps: attributes.attributeGaps,
                 settableAttributes: settableAttributes(candidate.node),
-                enclosingCaption: enclosing,
+                caption: caption,
                 labelRedaction: labelRedaction,
                 valueDisclosure: valueDisclosure
             ))
@@ -244,7 +249,7 @@ public enum MacScreenViewBuilder {
     }
     private static func labelEvidence(
         for node: MacAXNode, in index: LabelIndex
-    ) -> (label: String?, source: String, valueNode: MacAXNode?) {
+    ) -> (label: String?, source: String, node: MacAXNode?) {
         let nodes = index.nodes
         if node.attributes.labelUnreadable { return (nil, "unreadable", nil) }
         if let title = node.attributes.title, !title.isEmpty { return (title, "title", nil) }
@@ -256,21 +261,21 @@ public enum MacScreenViewBuilder {
         }
         if MacLookHandle.contentIdentityRoles.contains(node.attributes.role) {
             var budget = 3
-            func descendantText(path: [Int], depth: Int) -> (text: String, valueNode: MacAXNode?)? {
+            func descendantText(path: [Int], depth: Int) -> (text: String, node: MacAXNode)? {
                 guard depth < 2 else { return nil }
                 for child in (index.children[path] ?? []).map({ nodes[$0] }) {
                     guard budget > 0 else { return nil }
                     budget -= 1
                     if let text = child.attributes.title ?? child.attributes.value {
                         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty { return (trimmed, child.attributes.title == nil ? child : nil) }
+                        if !trimmed.isEmpty { return (trimmed, child) }
                     }
                     if let deeper = descendantText(path: child.path, depth: depth + 1) { return deeper }
                 }
                 return nil
             }
             if let evidence = descendantText(path: node.path, depth: 0) {
-                return (evidence.text, "descendant_text", evidence.valueNode)
+                return (evidence.text, "descendant_text", evidence.node)
             }
         }
         return (nil, "none", nil)
@@ -304,6 +309,7 @@ public enum MacScreenViewBuilder {
     public static func visibleText(
         nodes: [MacAXNode],
         geometry: MacScreenViewGeometry,
+        context: MacScreenViewTextRedaction.NodeSecretContext,
         limit: Int = hardMaxTextItems
     ) -> TextSelection {
         let cap = max(1, min(limit, hardMaxTextItems))
@@ -320,14 +326,7 @@ public enum MacScreenViewBuilder {
             guard seen.insert(key).inserted else { continue }
             candidates.append((frame, text, node))
         }
-        candidates.sort { lhs, rhs in
-            let lhsBand = (lhs.frame.y / 8.0).rounded(.down)
-            let rhsBand = (rhs.frame.y / 8.0).rounded(.down)
-            if lhsBand != rhsBand { return lhsBand < rhsBand }
-            if lhs.frame.x != rhs.frame.x { return lhs.frame.x < rhs.frame.x }
-            return MacPerceptionCompiler.pathIsBefore(lhs.node.path, rhs.node.path)
-        }
-        let context = MacScreenViewTextRedaction.nodeSecretContext(nodes)
+        candidates.sort { precedes($0.frame, $1.frame, paths: ($0.node.path, $1.node.path)) }
         return TextSelection(
             items: candidates.prefix(cap).map {
                 MacScreenViewTextRedaction.applied(to: VisibleText(text: $0.text, frame: $0.frame), from: $0.node, context: context)

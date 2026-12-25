@@ -30,28 +30,53 @@ extension AgentWorld {
             let invocation = receipts[id]?["invocationID"]?.stringValue ?? id
             if let parent = receipts[id]?["parentId"]?.stringValue, let above = receipts[parent],
                (above["invocationID"]?.stringValue ?? parent) == invocation {
-                children[parent, default: []].insert(id, at: 0)
+                children[parent, default: []].append(id)
                 continue
             }
             if tops[invocation] == nil { invocations.append(invocation) }
             tops[invocation, default: []].append(id)
         }
         return invocations.flatMap { invocation -> [Consequence] in
-            let standing = TurnEngine.standingReceipts(under: tops[invocation] ?? [], children: children, acts: acts)
+            let standing = Self.standingReceipts(under: tops[invocation] ?? [], children: children, acts: acts)
             var named: [Consequence] = [], seen: Set<String> = []
             for change in standing {
                 let action = receipts[change.act.id]?["receipt"]?.objectValue?["action"]?.stringValue ?? change.outcome.domain
                 for id in change.subtree {
                     guard let act = acts[id], act.outcome?.status == "ok", act.outcome?.effects == .occurred else { continue }
                     for handle in handles(act, receipts[id]) where seen.insert(handle).inserted {
-                        named.append(Consequence(action: action, handle: handle, disclosed: AgentScreen.disclosesRecentLifeWords(act)))
+                        named.append(Consequence(action: action, handle: handle, disclosed: Self.disclosesWords(act)))
                     }
                 }
             }
             guard named.isEmpty, let first = standing.first else { return named }
             let action = receipts[first.act.id]?["receipt"]?.objectValue?["action"]?.stringValue ?? first.outcome.domain
-            return [Consequence(action: action, handle: nil, disclosed: AgentScreen.disclosesRecentLifeWords(first.act))]
+            return [Consequence(action: action, handle: nil, disclosed: Self.disclosesWords(first.act))]
         }
+    }
+
+    private static func standingReceipts(under roots: [String], children: [String: [String]], acts: [String: Experience])
+        -> [(act: Experience, outcome: Experience.Outcome, subtree: [String])] {
+        var queue = roots, index = 0, found: [(act: Experience, outcome: Experience.Outcome, subtree: [String])] = []
+        while index < queue.count {
+            let id = queue[index]
+            index += 1
+            guard let act = acts[id], let done = act.outcome, done.status == "ok", done.effects == .occurred else {
+                queue += children[id] ?? []
+                continue
+            }
+            var subtree = [id], walked = 0
+            while walked < subtree.count {
+                subtree += children[subtree[walked]] ?? []
+                walked += 1
+            }
+            found.append((act: act, outcome: done, subtree: subtree))
+        }
+        return found
+    }
+
+    private static func disclosesWords(_ row: Experience) -> Bool {
+        if row.kind != .act, let happening = row.happening { return (happening.peers ?? []).isEmpty && (happening.elevated ?? []).isEmpty }
+        return row.steeredBy == []
     }
 
     private static func handles(_ act: Experience, _ payload: [String: JSONValue]?) -> [String] {

@@ -63,7 +63,7 @@ extension KnowledgeGraphIndexer {
 
     private static func primaryUserAliases(
         name: String,
-        existingRows: [Row] = []
+        existingRows: [Row]
     ) throws -> [String] {
         var aliases: [String] = ["the user", "User"]
         for row in existingRows {
@@ -90,27 +90,43 @@ extension KnowledgeGraphIndexer {
 
     static func consolidatePrimaryUserEntities(
         _ db: Database,
-        primaryUserName: String
-    ) throws {
-        let configuredLower = primaryUserName.lowercased()
+        primaryUserName: String, rebuildEntityIDs: RebuildEntityIDs,
+        mentions: Int, firstSeen: String, lastSeen: String
+    ) throws -> (id: String, names: Set<String>) {
+        let configuredLower = identityKey(primaryUserName)
         let rows = try Row.fetchAll(db, sql: """
             SELECT id, name, type, summary, aliases_json, mention_count,
                    first_seen, last_seen, provenance, metadata_json
             FROM kg_entities
             WHERE (
-                lower(type) = 'person'
+                lower(type) = 'person' AND id NOT GLOB '\(Self.memoryPersonIDPrefix)*'
                 AND (
-                    lower(name) IN ('user', 'the user', ?)
+                    kg_identity(name) IN ('user', 'the user', ?)
                     OR json_extract(metadata_json, '$.role') = 'primary_user'
                 )
             ) OR (
                 lower(type) = 'concept'
-                AND lower(name) = ?
+                AND kg_identity(name) = ?
                 AND json_extract(metadata_json, '$.indexer') LIKE 'swift-memory-kg-%'
             )
             ORDER BY mention_count DESC, last_seen DESC
             """, arguments: [configuredLower, configuredLower])
-        guard let first = rows.first else { return }
+        let aliases = try primaryUserAliases(name: primaryUserName, existingRows: rows)
+        let aliasJSON = String(decoding: try JSONEncoder().encode(aliases), as: UTF8.self)
+        var names = Set(aliases.map { $0.lowercased() })
+        names.insert(primaryUserName.lowercased())
+        names.insert(MemoryDataProvenance.unnamedPerson)
+        guard let first = rows.first else {
+            let id = try entityIDForInsert(db, name: primaryUserName, type: "person", rebuildEntityIDs: rebuildEntityIDs)
+            try db.execute(sql: """
+                INSERT INTO kg_entities
+                  (id, name, type, summary, aliases_json, mention_count,
+                   first_seen, last_seen, provenance, metadata_json)
+                VALUES (?, ?, 'person', ?, ?, ?, ?, ?, NULL, ?)
+                """, arguments: [id, primaryUserName, "NativeAgent's primary user.", aliasJSON,
+                                 mentions, firstSeen, lastSeen, metadataJSON(primaryUserMetadata())])
+            return (id, names)
+        }
 
         func role(_ row: Row) throws -> String? {
             let raw: String? = row["metadata_json"]
@@ -202,25 +218,24 @@ extension KnowledgeGraphIndexer {
         }
 
         let metadata = primaryUserMetadata(existing: try metadataObject(canonical["metadata_json"]))
-        let aliases = try primaryUserAliases(name: primaryUserName, existingRows: rows)
-        let aliasData = try JSONEncoder().encode(aliases)
-        let aliasJSON = String(decoding: aliasData, as: UTF8.self)
         try db.execute(sql: """
             UPDATE kg_entities SET
               name = ?,
               type = 'person',
               summary = ?,
               aliases_json = ?,
-              mention_count = 0,
+              mention_count = ?,
+              last_seen = MAX(COALESCE(last_seen, ''), ?),
               metadata_json = ?
             WHERE id = ?
             """, arguments: [
                 primaryUserName,
                 "NativeAgent's primary user.",
-                aliasJSON,
+                aliasJSON, mentions, lastSeen,
                 metadataJSON(metadata),
                 canonicalID,
             ])
+        return (canonicalID, names)
     }
 
     static func removeUnreferencedPrimaryUserRole(
@@ -252,77 +267,5 @@ extension KnowledgeGraphIndexer {
         metadata["role"] = .string("primary_user")
         metadata["indexer"] = .string(indexVersion)
         return metadata
-    }
-
-    static func upsertPrimaryUserEntity(
-        _ db: Database,
-        primaryUserName: String,
-        now: String,
-        rebuildEntityIDs: RebuildEntityIDs?
-    ) throws -> String {
-        if let row = try Row.fetchOne(db, sql: """
-            SELECT id, aliases_json, metadata_json, mention_count
-            FROM kg_entities
-            WHERE lower(type) = 'person'
-              AND (
-                json_extract(metadata_json, '$.role') = 'primary_user'
-                OR lower(name) IN (lower(?), 'user', 'the user')
-              )
-            ORDER BY
-              CASE WHEN json_extract(metadata_json, '$.role') = 'primary_user'
-                   THEN 0 ELSE 1 END,
-              mention_count DESC
-            LIMIT 1
-            """, arguments: [primaryUserName]) {
-            let id: String = try row.decode(forColumn: "id")
-            let count: Int64? = try row.decode(forColumn: "mention_count")
-            let (nextCount, overflow) = (count ?? 0).addingReportingOverflow(1)
-            guard !overflow else {
-                throw MemoryStorageError.databaseUnavailable("kg_entities mention_count overflow for row \(id)")
-            }
-            let metadata = primaryUserMetadata(existing: try metadataObject(row["metadata_json"]))
-            let aliases = try primaryUserAliases(name: primaryUserName, existingRows: [row])
-            let aliasData = try JSONEncoder().encode(aliases)
-            try db.execute(sql: """
-                UPDATE kg_entities SET
-                  name = ?,
-                  type = 'person',
-                  summary = ?,
-                  aliases_json = ?,
-                  mention_count = ?,
-                  last_seen = MAX(COALESCE(last_seen, ''), ?),
-                  metadata_json = ?
-                WHERE id = ?
-                """, arguments: [
-                    primaryUserName,
-                    "NativeAgent's primary user.",
-                    String(decoding: aliasData, as: UTF8.self),
-                    nextCount,
-                    now,
-                    metadataJSON(metadata),
-                    id,
-                ])
-            return id
-        }
-
-        let id = try entityIDForInsert(db, name: primaryUserName, type: "person", rebuildEntityIDs: rebuildEntityIDs)
-        let aliases = try primaryUserAliases(name: primaryUserName)
-        let aliasData = try JSONEncoder().encode(aliases)
-        let metadata = primaryUserMetadata()
-        try db.execute(sql: """
-            INSERT INTO kg_entities
-              (id, name, type, summary, aliases_json, mention_count,
-               first_seen, last_seen, provenance, metadata_json)
-            VALUES (?, ?, 'person', ?, ?, 1, ?, ?, NULL, ?)
-            """, arguments: [
-                id,
-                primaryUserName,
-                "NativeAgent's primary user.",
-                String(decoding: aliasData, as: UTF8.self),
-                now,
-                now,
-                metadataJSON(metadata),
-            ])
-        return id
     }
 }

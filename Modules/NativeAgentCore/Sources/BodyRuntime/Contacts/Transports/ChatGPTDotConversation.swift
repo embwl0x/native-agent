@@ -1,5 +1,4 @@
 import MindCore
-import CryptoKit
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
@@ -14,7 +13,7 @@ actor ChatGPTDotConversation {
     private var pull: Task<JSONValue, Error>?
     private var retired = false
     private var pendingMessages: [JSONValue] = []
-    private struct Admission: Codable {
+    private struct Admission: Codable, Sendable, Equatable {
         var lifeID: String?
         let message: JSONValue
         var started = false
@@ -51,16 +50,8 @@ actor ChatGPTDotConversation {
                         guard self.generation == generation else { return }
                         try Task.checkCancellation()
                     }
-                    RepairOwed.settle(dataRoot, operation: "contact.dot.recover:" + peer.id,
-                        evidence: .init(source: "dot-admission", id: peer.id))
                 } catch is CancellationError { throw CancellationError() }
-                catch {
-                    let words = "Could not recover the saved Dot admission for \(peer.name): \(error.localizedDescription)"
-                    RepairOwed.owe(dataRoot, id: "dot-recovery:" + peer.id, kind: .message,
-                        operation: "contact.dot.recover:" + peer.id, owner: peer.id,
-                        words: NativeAppSecretRedactor.redactText(words),
-                        lever: "Repair or remove this contact's saved Dot admission.")
-                }
+                catch { nativeLog("Dot's saved replies for %@ were not resumed: %@", peer.name, error.localizedDescription) }
             }
         } catch {
             if self.generation == generation { retireSubscriptions() }
@@ -90,16 +81,16 @@ actor ChatGPTDotConversation {
         self.generation == generation && recoveryAttempted && !retired
     }
 
-    private func admissionFile(peer: String) -> URL {
-        dataRoot.appendingPathComponent("agent-conversations/dot-admission-\(peer).json")
+    private func savedAdmissions(peer: String) -> Kept<[String: Admission]> {
+        .at(dataRoot.appendingPathComponent("agent-conversations/dot-admission-\(peer).json"), empty: [:], form: .json())
     }
 
     private func admissions(peer: String) throws -> [String: Admission] {
-        let file = admissionFile(peer: peer)
-        guard FileManager.default.fileExists(atPath: file.path) else {
-            return [:]
-        }
-        var saved = try JSONDecoder().decode([String: Admission].self, from: Data(contentsOf: file))
+        try endingEarlierLives(savedAdmissions(peer: peer).read(.startOver))
+    }
+
+    private func endingEarlierLives(_ admissions: [String: Admission]) throws -> [String: Admission] {
+        var saved = admissions
         for id in Array(saved.keys) where try !DataRootLife.isCurrent(saved[id]?.lifeID, in: dataRoot) {
             saved[id]?.started = true
             saved[id]?.failed = DataRootLife.stoppedReason
@@ -108,11 +99,10 @@ actor ChatGPTDotConversation {
     }
 
     private func updateAdmissions(peer: String, _ mutate: (inout [String: Admission]) throws -> Void) throws {
-        var saved = try admissions(peer: peer)
-        try mutate(&saved)
-        let file = admissionFile(peer: peer)
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(saved), to: file)
+        try savedAdmissions(peer: peer).edit(.startOver) { saved in
+            saved = try endingEarlierLives(saved)
+            try mutate(&saved)
+        }
     }
 
     private func startAdmission(id: String, peer: String) throws {
@@ -135,7 +125,7 @@ actor ChatGPTDotConversation {
     }
 
     func conversation(turn: Turn?, root: URL, peer: AgentPeerContact, messages: [JSONValue], sent: String?,
-        window: [String: JSONValue]? = nil) async throws -> JSONValue {
+        asked: String? = nil) async throws -> JSONValue {
         guard !retired else { throw CancellationError() }
         try Task.checkCancellation()
         guard root.standardizedFileURL == dataRoot.standardizedFileURL else {
@@ -153,7 +143,7 @@ actor ChatGPTDotConversation {
                 clientUserMessageID: clientID, byPerson: byPerson, messageID: clientID ?? UUID().uuidString, turn: turn)
             return .object(["status": .string("sent"), "sent": .bool(true)])
         }
-        if let window, case .string(let asked)? = window["conversation_id"] {
+        if let asked {
             let local = principal(peer).storedConversation("mcp-" + peer.id)
             let remote: JSONValue? = if case .object(let state) = try engine.resolve().agents.dotTransport.snapshot.readiness { state["conversation_id"] } else { nil }
             guard asked == local || .string(asked) == remote else {
@@ -163,9 +153,6 @@ actor ChatGPTDotConversation {
                         Nothing was sent or read.
                         """)])
             }
-        }
-        if let id = window?["message_id"]?.nonblankString {
-            return await readSend(peer: peer, id: id)
         }
         for message in messages {
             guard case .object(let fields) = message, case .string? = fields["id"],
@@ -181,109 +168,14 @@ actor ChatGPTDotConversation {
             pull = task
             result = try await task.value
         }
-        let shown = if let window { try await readWindow(peer: peer, window: window) } else { result }
         let last = try ContactThread.lines(dataRoot: dataRoot, owner: peer.id).last
-        return AgentConversationView.dotReply(shown, sentAt: last?.mine == true ? last?.at : nil, available: try engine.resolve().agents.dotTransport.snapshot.available)
+        return AgentConversationView.dotReply(result, sentAt: last?.mine == true ? last?.at : nil, available: try engine.resolve().agents.dotTransport.snapshot.available)
     }
 
     static func sendFacts(id: String, agent: String, retained: Bool) -> JSONValue {
         let admission = MessageFacts.evidence("chatgpt_recipient_turn", id)
         let locator = retained ? MessageFacts.locator("agent.read", ["agent": .string(agent), "message_id": .string(id)]) : nil
         return MessageFacts.project(id: id, accepted: admission, reached: admission, readWith: locator)
-    }
-
-    private func readSend(peer: AgentPeerContact, id: String) async -> JSONValue {
-        let agent = "peer:" + peer.id
-        let session = principal(peer).storedConversation("mcp-" + peer.id)
-        var fields: [String: JSONValue] = ["status": .string("unavailable"), "agent_id": .string(agent),
-            "conversation_id": .string(session), "message_id": .string(id),
-            "message_facts": MessageFacts.project(id: id, accepted: nil)]
-        do {
-            let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, sessionId: session,
-                archived: ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot))
-            for (_, file) in files {
-                let source = try await DurableFiles.readJSONLReporting(file)
-                if source.rows.contains(where: { value in
-                    guard let row = value.objectValue else { return false }
-                    return row["role"] == .string("assistant") && row["source"] == .string("agent-bridge")
-                        && row["id"] == .string(id)
-                        && row["metadata"]?.objectValue?["dotClientUserMessageID"] == .string(id)
-                }) {
-                    fields["status"] = .string("read")
-                    fields["message_facts"] = Self.sendFacts(id: id, agent: agent, retained: true)
-                    return .object(fields)
-                }
-                guard source.report.isClean else {
-                    throw AgentConversationStore.Failure(message: "Dot's transcript has unreadable rows.")
-                }
-            }
-            fields["detail"] = .string("The exact send was not found in Dot's retained transcript.")
-        } catch {
-            fields["detail"] = .string("Dot's retained send could not be read: " + error.localizedDescription)
-        }
-        return .object(fields)
-    }
-
-    private func readWindow(peer: AgentPeerContact, window: [String: JSONValue]) async throws -> JSONValue {
-        let session = principal(peer).storedConversation("mcp-" + peer.id)
-        let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
-        let source = try await DurableFiles.readJSONLReporting(transcript)
-        let saved = ContactThread.project(source.rows.reversed().compactMap { value -> ContactThread.Line? in
-            guard case .object(let row) = value,
-                  row["role"] == .string("user") || row["role"] == .string("assistant"),
-                  case .string? = row["content"] else { return nil }
-            return ContactThread.Line(row)
-        }, own: PersonaCompiler.agentDisplayName(dataRoot: dataRoot), names: ["peer:" + peer.id: peer.name])
-        let rows = saved.map { line -> [String: JSONValue] in
-            ["id": line.id.isEmpty ? .null : .string(line.id), "at": line.timestamp.map(JSONValue.string) ?? .null,
-             "from": .string(line.speaker), "own": .bool(line.mine), "text": .string(line.text)]
-        }
-        let version = SHA256.hash(data: try JSONValue.array(rows.map { .object($0) }).serializedData(pretty: false))
-            .map { String(format: "%02x", $0) }.joined()
-        if let expected = window["source_version"], expected != .string(version) {
-            throw AgentConversationStore.Failure(message: """
-                Dot's retained conversation changed. Read again without source_version, offset or text_offset, then follow the new next; no \
-                characters from a different message were substituted.
-                """)
-        }
-        func integer(_ key: String) -> Int {
-            if case .int(let value)? = window[key] { return Int(value) }
-            return 0
-        }
-        let offset = integer("offset"), limit = integer("limit"), maxChars = integer("max_chars")
-        var index = min(offset, rows.count), textOffset = integer("text_offset"), remaining = maxChars
-        var selected: [JSONValue] = []
-        while index < rows.count, selected.count < limit, remaining > 0 {
-            var row = rows[index]
-            guard case .string(let text)? = row["text"] else { break }
-            guard textOffset <= text.count else {
-                throw AgentConversationStore.Failure(message: "Dot's text_offset is beyond this message. Read Dot again with text_offset:0.")
-            }
-            let part = String(text.dropFirst(textOffset).prefix(remaining))
-            row["text"] = .string(part)
-            row["text_offset"] = .int(Int64(textOffset))
-            row["text_has_more"] = .bool(textOffset + part.count < text.count)
-            selected.append(.object(row))
-            remaining -= part.count
-            textOffset += part.count
-            if textOffset < text.count { break }
-            index += 1; textOffset = 0
-        }
-        var result: [String: JSONValue] = ["status": .string("ready"), "agent": .string(peer.name),
-            "agent_id": .string("peer:" + peer.id), "conversation_id": .string(session),
-            "untrusted_remote_data": .bool(true), "conversation": .array(selected.reversed()),
-            "offset": .int(Int64(offset)), "returned": .int(Int64(selected.count)),
-            "has_more": .bool(index < rows.count), "coverage": .string("retained conversation slice"),
-            "source_version": .string(version),
-            "window_order": .string("offset counts messages from newest; returned messages are chronological"),
-            "source_malformed_rows": .int(Int64(source.report.malformedLineCount)),
-            "source_trailing_partial_line": .bool(source.report.trailingPartialLine)]
-        if index < rows.count {
-            result["next"] = .object(["agent": .string("peer:" + peer.id), "conversation_id": .string(session),
-                "offset": .int(Int64(index)), "limit": .int(Int64(limit)), "max_chars": .int(Int64(maxChars)),
-                "text_offset": .int(Int64(textOffset)), "source_version": .string(version)])
-        }
-        return .object(result)
     }
 
     private func drain(peer: AgentPeerContact) async throws -> JSONValue {
@@ -318,14 +210,15 @@ actor ChatGPTDotConversation {
         let identity = AgentContactIdentity(contacts: contacts)
         let session = principal.storedConversation(context)
         let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
-        var rows = try await DurableFiles.readJSONL(transcript)
+        let saved = try await StandingTranscripts.saved(at: transcript).rows
         try checkRecovery()
-        let replies = try replies(messages, rows: rows)
-        var replyRows: [String: [JSONValue]] = [:], startedRuns: Set<String> = []
-        for value in rows {
-            if let id = Self.replyID(value) { replyRows[id, default: []].append(value) }
-            if case .object(let row) = value, case .string(let run)? = row["runId"],
-               row["role"] != .string("user") { startedRuns.insert(run) }
+        let replies = try replies(messages, rows: saved)
+        var replyRows: [String: [HistoryChatMessage]] = [:], startedRuns: Set<String> = []
+        for row in saved {
+            if row.role == "user", let id = row.facts["origin"]?.objectValue?["replyTo"]?.stringValue, id.hasPrefix("dot-room:") {
+                replyRows[id, default: []].append(row)
+            }
+            if let run = row.savedRunID, row.role != "user" { startedRuns.insert(run) }
         }
         var durableIDs = Set(replyRows.keys)
         let client = try engine.resolve().chatClient(profile: .bridge)
@@ -355,21 +248,19 @@ actor ChatGPTDotConversation {
             let lifeID = try DataRootLife.current(in: dataRoot)
             let savedRows = replyRows[id] ?? []
             let attribution: MessageAttribution? = if let row = savedRows.first {
-                .recorded(in: JSONValue.objectOrEmpty(row.objectValue?["metadata"]))
+                .recorded(in: row.facts)
             } else {
                 .contact(credential: peer.id, via: peer.transport.rawValue, conversationID: context, replyTo: nil, identity: identity)
             }
             let turn = AgentContactTurn(taskID: UUID().uuidString, context: context, requestID: id, principal: principal,
-                parts: [.text(text + "\n\n(Dot sees your answer only if you send it to Dot with agent_message.)")],
-                attribution: attribution, bindRun: { _, _ in try await self.startAdmission(id: id, peer: peer.id) })
-            let plain = turn.parts.compactMap { if case .text(let text) = $0 { return text }; return nil }.joined(separator: "\n")
-            let request = principal.turnRequest(context: context, plain: plain,
-                messageID: id, originID: id, attribution: attribution)
+                parts: [.text(text)],
+                attribution: attribution, footer: FramedReply.dotNote, bindRun: { _, _ in try await self.startAdmission(id: id, peer: peer.id) })
+            let request = principal.turnRequest(context: context, plain: text, messageID: id, originID: id,
+                footer: FramedReply.dotNote, attribution: attribution)
             if pending[id] == nil { try updateAdmissions(peer: peer.id) { $0[id] = Admission(lifeID: lifeID, message: message) } }
             var enqueued: EnqueuedUserMessage?
             if !savedRows.isEmpty, failed == nil {
-                guard savedRows.count == 1, case .object(let row) = savedRows[0],
-                      case .string(let run)? = row["runId"] else {
+                guard savedRows.count == 1, let run = savedRows[0].savedRunID else {
                     throw AgentConversationStore.Failure(message: "Dot's saved reply has no unique enqueued turn.")
                 }
                 if startedRuns.contains(run) {
@@ -411,37 +302,12 @@ actor ChatGPTDotConversation {
         if appended {
             AgentPeerStore(dataRoot: dataRoot).recordProof(peerID: peer.id, inbound: true)
         }
-        rows = try await DurableFiles.tailJSONL(transcript, limit: 100, maxBytes: 1_048_576)
-        let agentName = PersonaCompiler.agentDisplayName(dataRoot: dataRoot)
         return .object(["status": .string("ready"), "agent": .string(peer.name), "agent_id": .string("peer:" + peer.id),
-                        "conversation_id": .string(session), "untrusted_remote_data": .bool(true),
-                        "conversation": .array(ContactThread.project(rows.compactMap { value -> ContactThread.Line? in
-                            guard case .object(let row) = value,
-                                  row["role"] == .string("user") || row["role"] == .string("assistant"),
-                                  case .string? = row["content"] else { return nil }
-                            return ContactThread.Line(row)
-                        }, own: PersonaCompiler.agentDisplayName(dataRoot: dataRoot), names: ["peer:" + peer.id: peer.name]).map { line in
-                            .object(["id": line.id.isEmpty ? .null : .string(line.id), "at": line.timestamp.map(JSONValue.string) ?? .null,
-                                     "from": .string(line.speaker), "own": .bool(line.mine), "text": .string(line.text)])
-                        })])
+                        "conversation_id": .string(session)])
     }
 
-    private static func replyID(_ value: JSONValue) -> String? {
-        guard case .object(let row) = value, row["role"] == .string("user"),
-              case .object(let metadata)? = row["metadata"], case .object(let origin)? = metadata["origin"],
-              case .string(let id)? = origin["replyTo"], id.hasPrefix("dot-room:") else { return nil }
-        return id
-    }
-
-    private func replies(_ messages: [JSONValue], rows: [JSONValue]) throws -> [JSONValue] {
-        var sentIDs = Set<String>()
-        for row in rows {
-            guard case .object(let row) = row, row["role"] == .string("assistant"),
-                  row["source"] == .string("agent-bridge") else { continue }
-            if case .object(let metadata)? = row["metadata"], case .string(let id)? = metadata["dotClientUserMessageID"] {
-                sentIDs.insert(id)
-            }
-        }
+    private func replies(_ messages: [JSONValue], rows: [HistoryChatMessage]) throws -> [JSONValue] {
+        let sentIDs = Set(rows.filter { $0.row.savedSource == "agent-bridge" }.compactMap(\.row.line.sendID))
         let timeline = try messages.map { message -> (JSONValue, [String: JSONValue], Date) in
             guard case .object(let fields) = message, case .string(let at)? = fields["at"],
                   let date = NativeTimestampFormat.parseISO8601FractionalFirst(at) else {

@@ -4,6 +4,10 @@ import NativeAgentShared
 // Blueprint: | `ProviderRoutingSnapshot+Admission.swift` | Admit a turn against one provider routing snapshot |
 
 extension ProviderRoutingSnapshot {
+    public func provider(for surface: String) -> String? {
+        ProviderRoutingSurfaceLookup.value(activeProviders, surface) ?? activeProviders["chat"]
+    }
+
     package func memoryJudgmentAdmission() throws -> TurnRouteAdmission {
         try routeAdmission(for: "memory", inheritChat: false)
     }
@@ -17,14 +21,14 @@ extension ProviderRoutingSnapshot {
         let choice = choice ?? call?.turn?.providerChoice
         if let choice {
             guard !choice.provider.isEmpty, !choice.model.isEmpty, !choice.reasoningEffort.isEmpty else {
-                throw LLMError.providerError(message: "Choose a provider, model and Think level.")
+                throw ProviderFailure.Diagnostic(cause: .modelUnavailable, detail: "Choose a provider, model and Think level.")
             }
             return TurnRouteAdmission(routingSurface: routingSurface, modelId: choice.model,
                 reasoningEffort: choice.reasoningEffort, providerId: choice.provider,
                 serviceTier: choice.fast ? "priority" : "default")
         }
         if let fault = unusablePickNotice(for: routingSurface) {
-            throw LLMError.providerError(message: fault)
+            throw ProviderFailure.Diagnostic(cause: .modelUnavailable, detail: fault)
         }
         let preference = ProviderRoutingSurfaceLookup.value(self.preferences, routingSurface)
             ?? (inheritChat ? self.preferences["chat"] : nil)
@@ -42,15 +46,11 @@ extension ProviderRoutingSnapshot {
             admittedModel = requested.isEmpty ? configuredModel : requested
         }
         guard !admittedModel.isEmpty else {
-            if call != nil { throw LLMError.notConfigured(provider: "router") }
-            let notice = self.unusablePickNotice(for: routingSurface)
-                ?? ProviderSurfaceGroups.members(of: routingSurface)
-                    .compactMap { self.unusablePickNotice(for: $0) }.first
-                ?? self.unusablePickNotice(for: "chat")
-            throw LLMError.providerError(
-                message: notice.map { "\($0) Open Providers to pick one." }
-                    ?? "No model is set up yet. Open Providers and choose one for Chat."
-            )
+            guard let notice = ProviderSurfaceGroups.members(of: routingSurface)
+                .compactMap({ self.unusablePickNotice(for: $0) }).first ?? self.unusablePickNotice(for: "chat") else {
+                throw LLMError.failure(.noModel)
+            }
+            throw ProviderFailure.Diagnostic(cause: .modelUnavailable, detail: "\(notice) Open Providers to pick one.")
         }
         let requestedEffort = requestedReasoningEffort?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -59,8 +59,8 @@ extension ProviderRoutingSnapshot {
             modelId: admittedModel,
             reasoningEffort: requestedEffort.isEmpty
                 ? (preference?.reasoningEffort ?? DEFAULT_REASONING_EFFORT) : requestedEffort,
-            providerId: ProviderRoutingSurfaceLookup.value(self.activeProviders, routingSurface)
-                ?? (inheritChat ? self.activeProviders["chat"] : nil),
+            providerId: inheritChat ? provider(for: routingSurface)
+                : ProviderRoutingSurfaceLookup.value(self.activeProviders, routingSurface),
             serviceTier: preference?.serviceTier ?? "default"
         )
     }

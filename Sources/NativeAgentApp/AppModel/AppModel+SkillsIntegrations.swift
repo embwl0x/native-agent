@@ -118,29 +118,20 @@ extension AppModel {
 
     @MainActor
     @discardableResult
-    func runDoctor(repair: Bool, repairScope: DoctorRepairScope = .automatic, checkID: String? = nil, turn: Turn? = nil) async -> DoctorFacade.RunOutcome {
-        let doctor = engine.doctor
-        guard doctor.admitRun() else {
-            return .unavailable("Health checks are already running.")
-        }
-        statusText = repair ? "Running repair…" : "Running health checks…"
-        do {
+    func runDoctor(repair: Bool, repairScope: DoctorRepairScope = .automatic, checkID: String? = nil,
+                   turn: Turn? = nil) async throws -> DoctorFacade.Measurement {
+        try await engine.doctor.run(repair: repair, checkID: checkID, turn: turn, refresh: { await self.refreshAll() }) { [self] in
+            statusText = repair ? "Running repair…" : "Running health checks…"
             let port = AppDoctorPort(dataRoot: engine.dataRoot, backgroundLoopsManager: backgroundLoopsManager)
-            let report = try await DoctorRuntime(dataRoot: engine.dataRoot, port: port, turn: turn)
-                .runDoctor(repair: repair, repairScope: repairScope, checkID: checkID)
-            doctor.finishRun(report)
-            statusText = repair
-                ? DoctorFacade.repairCompletionMessage(report: report)
-                : "Health checks finished"
-            await refreshAll()
-            let failing = report.checks.filter {
-                ["fail", "error"].contains($0.status.lowercased())
+            do {
+                let report = try await DoctorRuntime(dataRoot: engine.dataRoot, port: port, turn: turn)
+                    .runDoctor(repair: repair, repairScope: repairScope, checkID: checkID)
+                statusText = repair ? DoctorFacade.repairCompletionMessage(report: report) : "Health checks finished"
+                return report
+            } catch {
+                setFailureStatus(error, action: "run the health checks")
+                throw error
             }
-            return .completed(status: report.status, failingChecks: failing)
-        } catch {
-            doctor.finishRun(nil, failure: UserFacingError.message(error, action: "run the health checks"))
-            setFailureStatus(error, action: "run the health checks")
-            return .unavailable(statusText)
         }
     }
 
@@ -152,15 +143,11 @@ extension AppModel {
             .runtime.liveDoctorCoverageChecks()
         let statusChecks = try await DoctorFacade.statusChecks(
             dataRoot: engine.dataRoot,
-            approvals: engine.approvals,
             repairDesk: false,
             stuckReason: DeskPageContent.stuckReason,
             safeDetail: DoctorRuntime<AppDoctorPort>.safeDetail
         ).checks
-        var refreshed = DoctorRuntime<AppDoctorPort>.mergeReport(current, liveChecks: liveChecks + statusChecks)
-        refreshed.checks = await DoctorReadout.repairProjection(refreshed.checks, dataRoot: engine.dataRoot)
-        refreshed.status = DoctorReadout.doctorRollup(refreshed.checks.map(\.status))
-        return refreshed
+        return DoctorRuntime<AppDoctorPort>.mergeReport(current, liveChecks: liveChecks + statusChecks)
         }, publish: { engine.doctor.report = $0 })
     }
 

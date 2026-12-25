@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `VoiceFace.swift` | Voice operation, transcript and phase |
+// Blueprint: | `VoiceFace.swift` | Voice operation, transcript with live speech segments, phase and how loud the voice is, in quarters |
 
 public struct VoiceFace: FaceValue {
     public var operation: UUID
@@ -7,8 +7,10 @@ public struct VoiceFace: FaceValue {
     public var message: String?
     public var phase: FaceVoicePhase
     public var text: String?
+    public var segments: [SpeechUtterance.Hypothesis.Segment]?
     public var attachment: FaceAttachment?
     public var state: FaceReadState
+    public var loudness = 0.0
     public init(operation: UUID, session: String?, message: String?, phase: FaceVoicePhase, text: String?,
                 attachment: FaceAttachment?, state: FaceReadState) {
         self.operation = operation

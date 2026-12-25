@@ -9,6 +9,7 @@ import Synchronization
 // Blueprint: | `HumanConversationIndex.swift` | bounded human index; unavailable source/revision never invents provenance |
 
 package enum HumanConversationIndex {
+    private static let sources = Set(MyQueue.Door.allCases.map { ChatThreadKind.transcriptSource(surface: $0.rawValue) })
     private static let cachedRows = Mutex<[String: (stamp: SnapshotTailOpLog.FileStamp, rows: [[String: JSONValue]])]>([:])
 
     package static func rows(dataRoot: URL) throws -> [[String: JSONValue]] {
@@ -26,12 +27,10 @@ package enum HumanConversationIndex {
         let filtered = snapshot.rows
             .filter { row in
                 guard let source = row["source"]?.stringValue else { return false }
-                return MyQueue.Door.allCases.contains { ChatThreadKind.transcriptSource(surface: $0.rawValue) == source }
-                    && row["archived"] != .bool(true)
-                    && row["id"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }).flatMap(NativeAgentChatSessionID.normalizedPathComponent) != nil
+                return sources.contains(source) && row["archived"] != .bool(true)
+                    && NativeAgentChatSessionID.normalizedPathComponent(row["id"]?.stringValue) != nil
             }
-            .sorted { ($0["updatedAt"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0 }) ?? "") > ($1["updatedAt"]?.stringValue.flatMap({ $0.isEmpty ? nil : $0
-                }) ?? "") }
+            .sorted { ($0["updatedAt"]?.stringValue ?? "") > ($1["updatedAt"]?.stringValue ?? "") }
         if let presentStamp = snapshot.stamp, case .present = presentStamp {
             cachedRows.withLock { entries in
                 if entries.count >= 8 && entries[key] == nil, let evicted = entries.keys.first {
@@ -49,11 +48,11 @@ package enum HumanConversationIndex {
         let offset = min(rows.count, max(0, input["offset"]?.strictInt ?? 0))
         let selected = rows.dropFirst(offset).prefix(limit)
         let conversations = selected.map { row -> JSONValue in
-            .object(["conversation_session_id": row["id"] ?? .null, "title": row["title"] ?? .string("Conversation"),
+            let revision: JSONValue = ChatSessionIndexFile.transcriptGeneration(in: row).map { .string(String($0)) } ?? .null
+            return .object(["session_id": row["id"] ?? .null, "title": row["title"] ?? .string("Conversation"),
                 "surface": row["source"]?.stringValue.map { JSONValue.string(ChatThreadKind.surface(transcriptSource: $0)) } ?? .null,
                 "updated_at": row["updatedAt"] ?? .null,
-                "revision": ChatSessionIndexFile.transcriptGeneration(in: row).map { .string(String($0)) } ?? .null,
-                "source_revision": ChatSessionIndexFile.transcriptGeneration(in: row).map { .string(String($0)) } ?? .null,
+                "revision": revision, "source_revision": revision,
                 "preview": .string(String((shownPreview(row) ?? "").prefix(400)))])
         }
         let next = offset + selected.count

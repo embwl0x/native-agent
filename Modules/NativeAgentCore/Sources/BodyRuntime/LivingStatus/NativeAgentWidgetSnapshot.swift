@@ -33,7 +33,7 @@ public struct NativeAgentWidgetSnapshot: Codable, Equatable, Sendable {
         return container.appendingPathComponent(filename)
     }
 
-    public static func read() throws -> Self {
-        try JSONDecoder().decode(Self.self, from: Data(contentsOf: fileURL()))
+    public static func read(from url: URL? = nil) throws -> Self {
+        try JSONDecoder().decode(Self.self, from: Data(contentsOf: url ?? fileURL()))
     }
 }

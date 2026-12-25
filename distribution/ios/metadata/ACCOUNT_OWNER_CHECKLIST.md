@@ -88,8 +88,7 @@ and cannot be completed or truthfully verified from source alone.
 - [ ] Install the processed build on the physical phone and check chat,
   background and tapped notifications, and approval cards with the current Mac.
 - [ ] Submit the ready `0.5.0` App Store draft for review after the physical
-  check. Existing App Store screenshots still show the older UI; refresh them
-  from the installed release when feasible.
+  check.
 - The Mac's proposal-approval action needs the next Mac DMG. Older Mac builds
   show “Answer on your Mac” on those cards; do not claim remote proposal
   decisions are available before that Mac release.

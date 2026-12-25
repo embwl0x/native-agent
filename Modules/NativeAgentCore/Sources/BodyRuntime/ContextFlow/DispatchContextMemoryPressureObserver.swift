@@ -1,6 +1,7 @@
 import Synchronization
 import MindCore
 import NativeAgentCore
+import NativeAgentShared
 // Blueprint: | `DispatchContextMemoryPressureObserver.swift` | `DispatchContextMemoryPressureObserver`: cancellable shared memory-pressure subscription; ContextFlow retains policy |
 
 

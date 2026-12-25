@@ -6,7 +6,7 @@ import SenseCore
 import DeskCore
 import MacNerves
 import MindCore
-// Blueprint: | `TurnRunner+InteractionTranscript.swift` | `TurnRunner`; Locked card deduplication and redacted receipts (a turn.record receipt saved without its declared plan) |
+// Blueprint: | `TurnRunner+InteractionTranscript.swift` | `TurnRunner`; Card rows and redacted receipts, and the views the call showed, named on its row |
 
 extension TurnRunner {
     private static let persistedToolInputMaximumCharacters = 4_000
@@ -23,7 +23,7 @@ extension TurnRunner {
         let isError = metadata["ok"] == .bool(false) || ToolResult(payload).carriesFailureEvidence
         guard case .object(var fields) = payload else { return (payload, isError) }
         if let images = metadata["generatedImages"] { fields["generatedImages"] = images }
-        if let landed = metadata["landedEffect"] { fields["landedEffect"] = landed }
+        for key in [ActDid.key, "landedEffect"] { if let said = metadata[key] { fields[key] = said } }
         return (.object(fields), isError)
     }
 
@@ -34,14 +34,13 @@ extension TurnRunner {
         toolName: String,
         invocationID: String,
         input: JSONValue,
-        ranCall: (tool: String, input: [String: JSONValue])?,
+        ranCall: (tool: String, input: [String: JSONValue]),
         result: JSONValue,
         ok: Bool,
         cognitiveResult: ChatToolOutcome.CognitiveResult? = nil,
         source: String,
         turn: Turn
     ) async throws -> Bool {
-        guard !AppToolExecutor.isTurnPlanCall(toolName, input: input) else { return false }
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
             throw ChatOrchestrationError.underlying("invalid chat session id")
         }
@@ -49,22 +48,13 @@ extension TurnRunner {
         let messageSurface = ChatThreadKind.surface(transcriptSource: messageSource)
         let originalResult = result
         let reply = ToolResult(originalResult)
-        let inputJSON = try input.serialize(pretty: false)
+        let redactedInput = MacInjectionArgRedaction.redactedPayload(tool: toolName, payload: input, turn: turn)
         let safeInputJSON = Self.boundedRedactedToolReceipt(
-            try MacInjectionArgRedaction.redactedPayload(tool: toolName, payload: input, turn: turn).serialize(pretty: false),
+            try redactedInput.serialize(pretty: false),
             maximumCharacters: Self.persistedToolInputMaximumCharacters, label: "tool input")
-        let ranTool = ranCall?.tool ?? ToolNameAliases.shown(toolName, input: input).name
-        var safeResult = MacInjectionResultRedaction.redacted(tool: ranTool,
-            result: MacScreenViewResultRedaction.redacted(tool: ranTool,
-                result: AppToolExecutor.transcribedTurnRecord(toolName, result: result)), turn: turn)
-        if ranTool.hasPrefix("authored."), var fields = safeResult.objectValue {
-            fields.removeValue(forKey: "dependencySnapshot")
-            if var run = fields["result"]?.objectValue {
-                run.removeValue(forKey: "dependencySnapshot")
-                fields["result"] = .object(run)
-            }
-            safeResult = .object(fields)
-        }
+        let ranTool = ranCall.tool
+        let safeResult = MacInjectionResultRedaction.redacted(tool: ranTool,
+            result: MacScreenViewResultRedaction.redacted(tool: ranTool, result: result), turn: turn)
         let safeResultJSON = try safeResult.serialize(pretty: false)
         let safeResultSummary = PersistedToolReceipt.project(tool: ranTool, value: safeResult, json: safeResultJSON,
             maximumCharacters: Self.persistedToolResultMaximumCharacters)
@@ -94,13 +84,15 @@ extension TurnRunner {
         ]
         if let runId { record["runId"] = .string(runId) }
         let pendingApprovalID = ChatTranscriptToolMessageKind.pendingApprovalID(in: originalResult)
+        let askTakenBack = pendingApprovalID.flatMap { id in
+            try? ApprovalInbox(root: dataRoot).recordsUnlocked().contains { $0.id == id && $0.takenBack }
+        } ?? false
         if pendingApprovalID != nil,
            let asked = ChatTranscriptToolMessageKind.pendingApprovalReason(in: originalResult) {
             record["content"] = .string(asked)
         }
         let requestedInteraction = InlineInteractionNeed.interaction(in: originalResult)
         let raisedInteraction = requestedInteraction.map { Self.scrubbedCardDisplay($0) }
-        var stampedInteraction: InlineInteraction?
         let origin = TurnEnvelope.current(turn: turn, surface: messageSurface)
         var metadata: [String: JSONValue] = [
             "kind": .string(
@@ -108,7 +100,7 @@ extension TurnRunner {
                     ? InlineInteractionWire.transcriptKind
                     : pendingApprovalID == nil
                         ? ChatTranscriptToolMessageKind.toolUse
-                        : ChatTranscriptToolMessageKind.approvalPending
+                        : askTakenBack ? ChatTranscriptToolMessageKind.approvalTakenBack : ChatTranscriptToolMessageKind.approvalPending
             ),
             "toolName": .string(toolName),
             "toolInvocationId": .string(invocationID),
@@ -117,24 +109,24 @@ extension TurnRunner {
             "ok": .bool(ok),
             "envelope": origin.persistedMetadata(),
         ]
-        if let ranCall {
-            let ranInput = JSONValue.object(ranCall.input)
-            let savedInput: JSONValue
-            if PersistedToolReceipt.isNerveRefusal(result) {
-                let redacted = ChatSecretRedactor.redactValue(
-                    MacInjectionArgRedaction.redactedPayload(tool: ranCall.tool, payload: ranInput, turn: turn))
-                savedInput = try redacted.serialize(pretty: false).count <= Self.persistedToolInputMaximumCharacters
-                    ? redacted : .object(["_transcript_input": .string("Tool input truncated in transcript.")])
-            } else {
-                let raw = try ranInput.serialize(pretty: false)
-                let safe = Self.redactedPersistedToolInput(tool: ranCall.tool, json: raw, turn: turn)
-                savedInput = try JSONValue.parse(Data(safe.utf8))
-            }
-            metadata["ranCall"] = .object(["tool": .string(ranCall.tool), "input": savedInput])
+        let ranInput = ChatSecretRedactor.redactValue(
+            MacInjectionArgRedaction.redactedPayload(tool: ranTool, payload: .object(ranCall.input), turn: turn))
+        let encodedInput = try ranInput.serialize(pretty: false)
+        let savedInput: JSONValue
+        if encodedInput.count > Self.persistedToolInputMaximumCharacters {
+            savedInput = .object(["_transcript_input": .string("Tool input truncated in transcript.")])
+        } else if ChatSecretRedactor.redactText(encodedInput) != encodedInput {
+            savedInput = .object(["_transcript_input": .string("Tool input redacted in transcript.")])
+        } else {
+            savedInput = ranInput
         }
-        let generated = ChatGeneratedImageArtifacts.generatedImages(ranTool, ranCall?.input ?? callInput, originalResult)
+        metadata["ranCall"] = .object(["tool": .string(ranTool), "input": savedInput])
+        let generated = ChatGeneratedImageArtifacts.generatedImages(ranTool, ranCall.input, originalResult)
         if !generated.isEmpty { metadata["generatedImages"] = .array(generated) }
-        if let landed = TurnEngine.landedEffect(originalResult) { metadata["landedEffect"] = .string(landed) }
+        let shown = StepSights.shown(turn: turn, step: invocationID, tool: ranTool, input: ranCall.input,
+            result: originalResult, generated: generated)
+        if !shown.isEmpty { metadata["shown"] = .array(shown) }
+        metadata[ActDid.key] = originalResult.objectValue.flatMap { ActDid(in: $0) }.map { .string($0.rawValue) }
         if let id = ChatTranscriptEvidenceRendering.returnedIdentifier(originalResult) {
             metadata["resultReturnedID"] = .string(ChatSecretRedactor.redactText(id))
         }
@@ -143,19 +135,15 @@ extension TurnRunner {
                 String(ChatTranscriptEvidenceRendering.receiptValue(effects).prefix(512))
             ))
         }
-        var call = toolName
-        if toolName == "app" {
-            if case .string(let action)? = callInput["action"] { call += " " + action }
-            else if callInput["script"] != nil { call += " script" }
-            else if case .array(let list)? = callInput["actions"], !list.isEmpty { call += " actions" }
-            else if case .string(let page)? = callInput["page"] { call += " page=" + page }
-            else if case .string(let find)? = callInput["find"] { call += " find=" + find }
-            else if case .string(let item)? = callInput["item"] { call += " item=" + item }
-        }
-        var evidence = ChatTranscriptEvidenceRendering.receiptEvidence(call: call, result: safeResult)
-        if call == "app script", case .object(var fields) = evidence {
-            fields["peer_sources"] = .array((turn.peerSteering?.checkpointSources ?? [])
-                .map { .string(ChatSecretRedactor.redactText($0)) })
+        let call = ChatTranscriptEvidenceRendering.callName(toolName, callInput)
+        let steps = ReceiptSteps(call: call, input: redactedInput.objectValue ?? [:], result: safeResult.objectValue ?? [:])
+        var evidence = ChatTranscriptEvidenceRendering.receiptEvidence(call: call, result: safeResult, steps: steps)
+        let steered = call == "app script" || originalResult.objectValue?["ability_run"] != nil
+        let sources = steered ? turn.peerSteering?.checkpointSources ?? [] : PeerDataTaintDispatcher.remoteProvenances(in: originalResult)
+        if case .object(var fields) = evidence {
+            let whose = WhoseWords.labels(originalResult.objectValue?[WhoseWords.key]).map { JSONValue.string(ChatSecretRedactor.redactText($0)) }
+            fields[WhoseWords.key] = whose.isEmpty && steered && ToolResult(originalResult).outcome != .succeeded ? .string(WhoseWords.notRecorded) : .array(whose)
+            if steered || !sources.isEmpty { fields["peer_sources"] = .array(sources.map { .string(ChatSecretRedactor.redactText($0)) }) }
             evidence = .object(ChatTranscriptEvidenceRendering.restoringReceiptBoundaries(fields))
         }
         metadata["receiptEvidence"] = evidence
@@ -163,6 +151,7 @@ extension TurnRunner {
             metadata["choiceSubject"] = try requestedInteraction.flatMap { try Self.choiceSubject($0) }
             var stamped = raisedInteraction
             if stamped.continuation == nil {
+                let inputJSON = try input.serialize(pretty: false)
                 let exactArguments = safeInputJSON == inputJSON ? inputJSON : nil
                 stamped.continuation = try InlineInteraction.Continuation.stamped(
                     for: stamped, sessionID: sessionId, originRunId: runId,
@@ -176,11 +165,8 @@ extension TurnRunner {
                     peerSurface: messageSurface, originEnvelope: origin, dataRoot: dataRoot,
                  turn: turn)
             }
-            if let encoded = InlineInteractionNeed.encode(stamped) {
-                metadata[InlineInteractionWire.metadataKey] = encoded
-            }
+            metadata[InlineInteractionWire.metadataKey] = try Self.encoded(stamped)
             metadata["interactionId"] = .string(stamped.id)
-            stampedInteraction = stamped
         }
         if let pendingApprovalID {
             metadata["approvalId"] = .string(pendingApprovalID)
@@ -190,11 +176,27 @@ extension TurnRunner {
             metadata["resultClass"] = .string(reply.outcome.rawValue)
             metadata["resultStatus"] = .string(recordedStatus)
         }
+        let views = turn.shownViews?.take(session: sessionId) ?? []
+        if !views.isEmpty {
+            metadata["views"] = .array(views.map(\.view).map {
+                .object(["pane": .string($0.pane), "showing": .string($0.showing), "title": .string($0.title)])
+            })
+        }
+        let receipts = steps?.rows.compactMap(\.receipt) ?? [safeResult.objectValue?["undo"]?.objectValue?["args"]?.objectValue?["receipt"]?.stringValue].compactMap { $0 }
+        try UndoEndings.attach(receipts, to: &metadata, session: sessionId, root: dataRoot, turn: turn)
         record["metadata"] = .object(metadata)
         let toolRow: JSONValue = .object(record)
-        let filed = try await Self.appendTranscriptRow(toolRow,
-            raisedBy: originalResult.objectValue?["dispatch_receipt_id"]?.stringValue ?? turn.act, to: path)
-        if stampedInteraction != nil, filed.changed {
+        let filed: (card: InlineInteraction?, changed: Bool)
+        do {
+            filed = try await Self.appendTranscriptRow(toolRow,
+                raisedBy: originalResult.objectValue?["dispatch_receipt_id"]?.stringValue ?? turn.act, to: path, turn: turn)
+        } catch {
+            await NativeAgentCore.settle {
+                if !views.isEmpty, !(await Self.mayHold(messageId, at: path)) { for view in views { await view.end() } }
+            }
+            throw error
+        }
+        if raisedInteraction != nil, filed.changed {
             InlineInteractionDelivery.notify(sessionID: sessionId, dataRoot: dataRoot)
         }
         await observeCognitiveTool(
@@ -213,6 +215,11 @@ extension TurnRunner {
             messageId: messageId
         )
         return safeResultJSON.count <= Self.persistedToolResultMaximumCharacters
+    }
+
+    private static func mayHold(_ row: String, at path: URL) async -> Bool {
+        guard let read = try? await DurableFiles.withFileLock(path, { try await StandingTranscripts.saved(at: path) }) else { return true }
+        return read.rows.contains { $0.savedMessageID == row }
     }
 
     public enum InlineInteractionResolveError: LocalizedError {
@@ -243,27 +250,19 @@ extension TurnRunner {
         try InlineInteractionWire.checkedCard(in: row, lifeID: lifeID)
     }
 
+    @discardableResult
     @concurrent package static func persistInlineInteraction(
         _ interaction: InlineInteraction, at file: URL,
         ifRevision expected: Int? = nil, expecting: (@Sendable (InlineInteraction) -> Bool)? = nil
-    ) async throws {
+    ) async throws -> InlineInteraction {
         let lifeID = try DataRootLife.current(in: file.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
-        try await DurableFiles.withFileLock(file) {
-            let read = try await DurableFiles.readJSONLReporting(file)
-            guard read.report.isClean else {
-                throw PersistenceCoreError.ioFailure(
-                    "This conversation has damaged rows. Nothing was changed."
-                )
+        return try await DurableFiles.withFileLock(file) { () async throws -> InlineInteraction in
+            let read = try await StandingTranscripts.saved(at: file)
+            guard let row = read.rows.first(where: { $0.isCard && $0.row.interactionID == interaction.id }) else {
+                throw read.cardMayBeUnread ?? InlineInteractionResolveError.notFound
             }
-            var rows = read.rows
-            guard let index = rows.firstIndex(where: {
-                guard case .object(let row) = $0,
-                      case .object(let metadata)? = row["metadata"],
-                      metadata["kind"] == .string(InlineInteractionWire.transcriptKind),
-                      case .object(let raw)? = metadata[InlineInteractionWire.metadataKey] else { return false }
-                return raw["id"] == .string(interaction.id)
-            }) else { throw InlineInteractionResolveError.notFound }
-            guard let persisted = try checkedInlineInteraction(in: rows[index], lifeID: lifeID) else {
+            let object = try row.opened()
+            guard let persisted = try checkedInlineInteraction(in: .object(object), lifeID: lifeID) else {
                 throw InlineInteractionResolveError.notFound
             }
             if let expected {
@@ -280,33 +279,33 @@ extension TurnRunner {
                     )
                 }
             }
-            guard case .object(var object) = rows[index],
-                  case .object(var metadata)? = object["metadata"]
-            else { throw InlineInteractionResolveError.notFound }
+            guard case .object(let metadata)? = object["metadata"] else { throw InlineInteractionResolveError.notFound }
             var written = interaction
+            if persisted.state == .running, let newest = persisted.continuation, newest.askedBy != written.continuation?.askedBy {
+                let letGo = written.continuation?.state == .invalidated
+                written.continuation = newest
+                written.declineConsequence = persisted.declineConsequence
+                if letGo { written.continuation?.state = .invalidated }
+            }
             let saved = persisted.receiptIDs ?? []
             let joined = saved + (written.receiptIDs ?? []).filter { !saved.contains($0) }
             written.receiptIDs = joined.isEmpty ? nil : joined
-            if let encoded = InlineInteractionNeed.encode(written) {
-                metadata[InlineInteractionWire.metadataKey] = encoded
-            }
-            let envelope = inlineInteractionReceiptEnvelope(written)
-            let reply = ToolResult(envelope)
-            metadata["resultSummary"] = .string(
-                try reply.payload.serialize(pretty: false)
-            )
-            metadata["resultStatus"] = .string(written.state.name)
-            metadata["resultClass"] = .string(
-                reply.outcome.rawValue
-            )
-            if let summary = written.state.outcome?.summary, !summary.isEmpty {
-                metadata["resultBody"] = .string(summary)
-            }
-            metadata["ok"] = .bool(written.state.outcome != nil)
-            object["metadata"] = .object(metadata)
-            rows[index] = .object(object)
-            try ContactThread.replace(rows, to: file)
+            let receipt = try receipted(written, in: metadata)
+            try await read.note(over: row) { $0["metadata"] = .object(receipt) }
+            return written
         }
+    }
+
+    static func receipted(_ card: InlineInteraction, in metadata: [String: JSONValue]) throws -> [String: JSONValue] {
+        var metadata = metadata
+        metadata[InlineInteractionWire.metadataKey] = try encoded(card)
+        let reply = ToolResult(inlineInteractionReceiptEnvelope(card))
+        metadata["resultSummary"] = .string(try reply.payload.serialize(pretty: false))
+        metadata["resultStatus"] = .string(card.state.name)
+        metadata["resultClass"] = .string(reply.outcome.rawValue)
+        if let summary = card.state.outcome?.summary, !summary.isEmpty { metadata["resultBody"] = .string(summary) }
+        metadata["ok"] = .bool(card.state.outcome != nil)
+        return metadata
     }
 
     package static func inlineInteractionReceiptEnvelope(_ interaction: InlineInteraction) -> JSONValue {
@@ -335,7 +334,7 @@ extension TurnRunner {
         case .superseded:
             return [
                 "status": .string("cancelled"),
-                "detail": .string("A newer identical request replaced this one."),
+                "detail": .string("I asked this again, and the newer card took this one's place. This call did not run."),
             ]
         case .failed(let reason):
             return [
@@ -352,7 +351,7 @@ extension TurnRunner {
     }
 
     @concurrent package static func fileInlineInteraction(
-        _ interaction: InlineInteraction, sessionID: String, resumeText: String? = nil,
+        _ interaction: InlineInteraction, sessionID: String,
         resumable: Bool = true, toolName: String? = nil, toolArgumentsJSON: String? = nil,
         toolCallId: String? = nil, requestingTool: String? = nil,
         origin: TurnEnvelope, dataRoot: URL,
@@ -367,11 +366,8 @@ extension TurnRunner {
                 for: stamped, sessionID: sessionID, originRunId: turn.run, toolCallId: toolCallId,
                 toolName: toolName, toolArgumentsJSON: toolArgumentsJSON,
                 mode: toolName == nil ? .continueTurn : .retryBlockedTool,
-                state: resumable ? .waiting : .invalidated, resumeText: resumeText,
+                state: resumable ? .waiting : .invalidated,
                 peerSurface: origin.surface, originEnvelope: origin, dataRoot: dataRoot, turn: turn)
-        }
-        guard let encoded = InlineInteractionNeed.encode(stamped) else {
-            throw ChatOrchestrationError.underlying("The interaction card could not be encoded; no card was filed.")
         }
         let envelope = inlineInteractionReceiptEnvelope(stamped)
         var metadata: [String: JSONValue] = [
@@ -379,14 +375,14 @@ extension TurnRunner {
             "toolName": .string(requestingTool ?? toolName ?? InlineInteractionWire.toolName),
             "inputJSON": .string("{}"), "resultSummary": .string(try envelope.serialize(pretty: false)),
             "resultStatus": .string(stamped.state.name), "ok": .bool(false),
-            InlineInteractionWire.metadataKey: encoded, "interactionId": .string(stamped.id),
+            InlineInteractionWire.metadataKey: try encoded(stamped), "interactionId": .string(stamped.id),
             "envelope": origin.persistedMetadata(),
         ]
         metadata["choiceSubject"] = try choiceSubject(interaction)
         let row: JSONValue = .object([
             "id": .string(UUID().uuidString.lowercased()), "sessionId": .string(sessionID),
             "role": .string("tool"), "content": .string(""),
-            "createdAt": .string(ISO8601DateFormatter().string(from: Date())),
+            "createdAt": .string(NativeTimestampFormat.plainZulu(Date())),
             "source": .string(ChatThreadKind.transcriptSource(surface: origin.surface)),
             "runId": .string(stamped.continuation?.resumeRunId ?? stamped.id),
             "metadata": .object(metadata),
@@ -397,188 +393,6 @@ extension TurnRunner {
             throw ChatOrchestrationError.underlying("The interaction append returned no card.")
         }
         return (retained, filed.changed)
-    }
-
-    @discardableResult
-    @concurrent package static func appendTranscriptRow(_ row: JSONValue, raisedBy receipt: String? = nil,
-                                            to path: URL) async throws -> (card: InlineInteraction?, changed: Bool) {
-        let lifeID: String?
-        if row.objectValue?["metadata"]?.objectValue?["kind"] == .string(InlineInteractionWire.transcriptKind) {
-            lifeID = try DataRootLife.current(in: path.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent())
-        } else { lifeID = nil }
-        if let card = try checkedInlineInteraction(in: row, lifeID: lifeID), card.kind == .apiKey, card.state.isOpen {
-            let root = path.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            return try await DurableFiles.withFileLock(root.appendingPathComponent("chat/provider-asks")) {
-                let retained = try await appendLockedTranscriptRow(row, raisedBy: receipt, to: path, lifeID: lifeID)
-                if let card = retained.card {
-                    await settle { await Self.supersedeProviderAsks(card, except: path, root: root, lifeID: lifeID) }
-                }
-                return retained
-            }
-        }
-        return try await appendLockedTranscriptRow(row, raisedBy: receipt, to: path, lifeID: lifeID)
-    }
-
-    private static func supersedeProviderAsks(_ incoming: InlineInteraction, except path: URL, root: URL, lifeID: String?) async {
-        let directory = path.deletingLastPathComponent()
-        let files: [URL]
-        do { files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) }
-        catch CocoaError.fileReadNoSuchFile { return }
-        catch {
-            RepairOwed.owe(root, id: "provider-ask-directory:" + directory.path, kind: .run, operation: "provider-asks", owner: directory.path,
-                words: "The replacement request is saved, but previous requests could not be enumerated: \(error.localizedDescription)")
-            return
-        }
-        for file in files where file.pathExtension == "jsonl" {
-            let read: (rows: [JSONValue], report: JSONLReadReport)
-            do { read = try await DurableFiles.readJSONLReporting(file) }
-            catch {
-                RepairOwed.owe(root, id: "provider-ask-file:" + file.path, kind: .run, operation: "provider-asks", owner: file.path,
-                    words: "Saved requests could not be read; their identities remain unknown: \(error.localizedDescription)")
-                continue
-            }
-            if !read.report.isClean {
-                RepairOwed.owe(root, id: "provider-ask-file:" + file.path, kind: .run, operation: "provider-asks", owner: file.path,
-                    words: "This conversation has damaged or incomplete rows. "
-                        + "Its requests are preserved until the transcript is repaired; the replacement request is saved.")
-                continue
-            }
-            let cards = read.rows.enumerated().compactMap { index, row -> InlineInteraction? in
-                do { return try checkedInlineInteraction(in: row, lifeID: lifeID) }
-                catch {
-                    RepairOwed.owe(root, id: "provider-ask-row:\(file.path):\(index + 1)", kind: .run,
-                        operation: "provider-asks", owner: file.path,
-                        words: "Saved request row \(index + 1) could not be read; its identity remains unknown: \(error.localizedDescription)")
-                    return nil
-                }
-            }.filter { $0.kind == .apiKey && $0.target == incoming.target }
-            let retained = file == path ? cards.last(where: { $0.state.isOpen })?.id : nil
-            for prior in cards {
-                guard prior.id != incoming.id, prior.id != retained, prior.state.isOpen || prior.state.isRetryable else { continue }
-                var replaced = prior
-                replaced.state = .superseded
-                replaced.revision += 1
-                replaced.continuation?.state = .invalidated
-                do { try await persistInlineInteraction(replaced, at: file, ifRevision: prior.revision) }
-                catch {
-                    RepairOwed.owe(root, id: "provider-ask-settle:" + prior.id, kind: .run, operation: "provider-asks", owner: file.path,
-                        words: "The replacement request is saved, but request \(prior.id) could not be superseded: \(error.localizedDescription)")
-                    continue
-                }
-                let session = file.deletingPathExtension().lastPathComponent
-                await ForPerson.recordAnswer(root, "interaction:" + prior.id, evidence: nil, letGo: .cancelled).value
-                InlineInteractionDelivery.notify(sessionID: session, dataRoot: root)
-            }
-        }
-    }
-
-    private static func appendLockedTranscriptRow(_ row: JSONValue, raisedBy receipt: String?, to path: URL,
-                                                  lifeID: String?) async throws -> (card: InlineInteraction?, changed: Bool) {
-        return try await DurableFiles.withFileLock(path) { () async throws -> (card: InlineInteraction?, changed: Bool) in
-            let incoming = try checkedInlineInteraction(in: row, lifeID: lifeID)
-            if let incoming {
-                let read = try await DurableFiles.readJSONLReporting(path)
-                guard read.report.isClean else {
-                    throw PersistenceCoreError.ioFailure("This conversation has damaged rows. No new card was filed.")
-                }
-                func tool(_ card: InlineInteraction, _ row: JSONValue) -> String? {
-                    card.continuation?.toolName ?? row.objectValue?["metadata"]?.objectValue?["toolName"]?.stringValue
-                }
-                func retainReceipt(pointingTo card: InlineInteraction) async throws -> Bool {
-                    guard case .object(var receipt) = row,
-                          case .object(var metadata)? = receipt["metadata"],
-                          metadata["toolInvocationId"] != nil else { return false }
-                    metadata["kind"] = .string(ChatTranscriptToolMessageKind.toolUse)
-                    metadata.removeValue(forKey: InlineInteractionWire.metadataKey)
-                    metadata["interactionId"] = .string(card.id)
-                    receipt["metadata"] = .object(metadata)
-                    try await ContactThread.append(.object(receipt), to: path)
-                    return true
-                }
-                func linking(_ card: InlineInteraction, at index: Int) throws -> InlineInteraction {
-                    guard let receipt, !receipt.isEmpty, !(card.receiptIDs ?? []).contains(receipt),
-                          case .object(var fields) = read.rows[index], case .object(var metadata)? = fields["metadata"] else { return card }
-                    var linked = card
-                    linked.receiptIDs = (card.receiptIDs ?? []) + [receipt]
-                    guard let encoded = InlineInteractionNeed.encode(linked) else {
-                        throw ChatOrchestrationError.underlying("The re-asked card could not be encoded; nothing was filed.")
-                    }
-                    metadata[InlineInteractionWire.metadataKey] = encoded
-                    fields["metadata"] = .object(metadata)
-                    var rows = read.rows
-                    rows[index] = .object(fields)
-                    try ContactThread.replace(rows, to: path)
-                    return linked
-                }
-                for (index, prior) in read.rows.enumerated().reversed() {
-                    let card: InlineInteraction
-                    do {
-                        guard let decoded = try checkedInlineInteraction(in: prior, lifeID: lifeID) else { continue }
-                        card = decoded
-                    } catch {
-                        let rowID = prior.objectValue?["id"]?.stringValue ?? "row-\(index + 1)"
-                        let operation = "interaction-row:" + path.path + ":" + rowID
-                        let dataRoot = path.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-                        RepairOwed.owe(dataRoot, id: operation, kind: .run,
-                            operation: operation, owner: path.path + " row " + rowID,
-                            words: "Saved interaction row \(rowID) is unreadable and was skipped when matching asks: \(error.localizedDescription)",
-                            tap: ToolFailureError.fileRepairInstruction(path,
-                                shape: """
-                                    Repair only interaction row \(rowID)'s payload to the current InlineInteraction contract, retaining its actual \
-                                    identity and continuation.
-                                    """))
-                        continue
-                    }
-                    if card.id == incoming.id {
-                        let linked = try linking(card, at: index)
-                        return (linked, try await retainReceipt(pointingTo: linked))
-                    }
-                    if card.state.isOpen,
-                       (card.kind == .apiKey && card.secret == nil || tool(card, prior) == tool(incoming, row)),
-                       card.kind == incoming.kind,
-                       card.allTargets.sorted() == incoming.allTargets.sorted(),
-                       card.mode == incoming.mode, card.secret == incoming.secret,
-                       ({ () -> Bool in
-                           let asker: (JSONValue) -> String? = { $0.objectValue?["metadata"]?.objectValue?["envelope"]?.objectValue?["workIdentity"]?.stringValue }
-                           let a = asker(prior), b = asker(row)
-                           return a == b || ![a, b].contains { $0?.hasPrefix("carry.") == true || $0?.hasPrefix("wake:") == true }
-                       })(),
-                       (card.kind != .choose || (row.objectValue?["metadata"]?.objectValue?["choiceSubject"] != nil
-                        && prior.objectValue?["metadata"]?.objectValue?["choiceSubject"] == row.objectValue?["metadata"]?.objectValue?["choiceSubject"])),
-                       card.options.sorted(by: { $0.id < $1.id }) == incoming.options.sorted(by: { $0.id < $1.id }) {
-                        let linked = try linking(card, at: index)
-                        return (linked, try await retainReceipt(pointingTo: linked))
-                    }
-                }
-            }
-            guard var born = incoming, born.receiptIDs == nil, let receipt, !receipt.isEmpty,
-                  case .object(var fields) = row, case .object(var metadata)? = fields["metadata"] else {
-                try await ContactThread.append(row, to: path)
-                return (incoming, true)
-            }
-            born.receiptIDs = [receipt]
-            guard let encoded = InlineInteractionNeed.encode(born) else {
-                throw ChatOrchestrationError.underlying("The interaction card could not be encoded; no card was filed.")
-            }
-            metadata[InlineInteractionWire.metadataKey] = encoded
-            metadata["raisingDispatchReceiptId"] = .string(receipt)
-            fields["metadata"] = .object(metadata)
-            try await ContactThread.append(.object(fields), to: path)
-            return (born, true)
-        }
-    }
-
-    private static func choiceSubject(_ card: InlineInteraction) throws -> JSONValue? {
-        guard card.kind == .choose else { return nil }
-        struct Subject: Encodable {
-            let question: String
-            let options: [InlineInteraction.Option]
-        }
-        let encoder = InlineInteractionWire.encoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let bytes = try encoder.encode(Subject(question: card.title,
-            options: card.options.sorted { $0.id < $1.id }))
-        return .string(SHA256Hex.of(bytes))
     }
 
     nonisolated static func redactedProgressEvent(_ event: TurnStreamEvent) -> TurnStreamEvent {

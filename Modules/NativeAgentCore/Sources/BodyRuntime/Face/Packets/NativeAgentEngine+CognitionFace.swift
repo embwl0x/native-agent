@@ -1,3 +1,4 @@
+import DeskCore
 import SenseCore
 import MindCore
 import Foundation
@@ -53,19 +54,14 @@ extension NativeAgentEngine {
         Task { [weak self] in
             guard let self else { return }
             let changes = await cognitionView.changes()
-            await pages.refresh(page: "cognition")
             for await _ in changes {
                 guard !Task.isCancelled else { return }
-                await pages.refresh(page: "cognition")
+                await pages.changed(page: "cognition")
             }
         }
         let database = dataRoot.appendingPathComponent("memory/memory.sqlite")
-        Task { [weak self] in
-            guard let self else { return }
-            await EventDeadlinePhysiology.refreshOnChanges(paths: [database, URL(fileURLWithPath: database.path + "-wal")]) {
-                await self.pages.refresh(page: "memory-upkeep")
-            }
-        }
+        arm("cognition", paths: [TrustCenter.policyURL(dataRoot: dataRoot)])
+        arm("memory-upkeep", paths: [database, URL(fileURLWithPath: database.path + "-wal")])
     }
 
     @concurrent func cognitionPacket() async throws -> PartFaces.Packet {
@@ -86,41 +82,42 @@ extension NativeAgentEngine {
         let configuration = detail.configuration
         let enabled = configuration.enabled
         let blocked = enabled ? nil : "An inner life is off in Settings."
-        func command(_ id: String, _ title: String, button: String, _ action: String, unavailable: String? = nil,
+        func command(_ id: String, _ title: String, _ action: String, unavailable: String? = nil,
                      role: PartFace.Action.Role? = nil) -> PartFace.Row {
-            .init(id: id, title: title, detail: unavailable, actions: [.init(id: "run", label: button, role: role,
+            .init(id: id, title: title, detail: unavailable, actions: [.init(id: "run", label: title, role: role,
                 call: .init(action), unavailable: unavailable)])
         }
-        func setting(_ id: String, _ label: String, _ value: Bool, _ setting: String) -> PartFace.Row {
-            .init(id: id, title: label, detail: blocked,
-                control: .toggle(value, call: .init("setting.set", ["setting": .string(setting)])))
-        }
         let commands = [
-            command("think", "Think now", button: "Run", "mind.think_now", unavailable: blocked),
-            command("reflect", "Reflect", button: "Run", "mind.reflect", unavailable: blocked
+            command("think", "Think now", "mind.think_now", unavailable: blocked),
+            command("reflect", "Reflect", "mind.reflect", unavailable: blocked
                 ?? (!configuration.reflectiveCallsEnabled ? "Reflection is off in Settings." : nil)
                 ?? (configuration.dailyReflectionCallBudget == 0 ? "The reflection budget is zero." : nil)),
-            command("clear", "Clear thinking", button: "Clear", "mind.clear", unavailable: blocked, role: .destructive),
-            command("settle", "Settle body", button: "Settle", "mind.settle_body", unavailable: blocked
+            command("clear", "Clear thinking", "mind.clear", unavailable: blocked, role: .destructive),
+            command("settle", "Settle body", "mind.settle_body", unavailable: blocked
                 ?? (!detail.organism.enabled ? "Body signals are off in Settings." : nil)),
-            command("reset", "Reset body", button: "Reset", "mind.reset_body", unavailable: blocked
+            command("reset", "Reset body", "mind.reset_body", unavailable: blocked
                 ?? (!detail.organism.enabled ? "Body signals are off in Settings." : nil), role: .destructive)
         ]
-        var controls = [
-            setting("capsule", "Give me a thought summary", configuration.capsuleInjectionEnabled, "settings.inner_life_capsule"),
-            setting("background", "Keep thinking in the background", configuration.backgroundMicrocyclesEnabled, "settings.inner_life_background")
-        ]
+        var inner = try await settingsInnerLife()
+        var controls: [PartFace.Row] = []
         let spent = CognitiveSubstrate.wakingReflectionsSpent(detail.reflections, at: Date())
-        controls.append(.init(id: "budget", title: "Reflections in 24 hours",
-            detail: blocked ?? "\(spent) of \(configuration.dailyReflectionCallBudget) used in the last 24 hours; the night's dream is not counted.",
-            control: .init(call: .init("setting.set", ["setting": .string("settings.daily_reflection_budget")]),
-                number: .init(value: Double(configuration.dailyReflectionCallBudget), min: 0, max: 8, step: 1))))
-        controls.append(.init(id: "include-workspace", title: "Include workspace", detail: blocked,
+        if let section = inner.firstIndex(where: { $0.id == "inner_parts" }),
+           let index = inner[section].rows.firstIndex(where: { $0.id == "settings.daily_reflection_budget" }) {
+            let saved = inner[section].rows[index]
+            if let text = saved.value, let budget = Double(text) {
+                let detail = [saved.detail, spent > 0 ? "I've reflected \(spent) times in the last 24 hours, excluding dreams." : nil]
+                    .compactMap { $0 }.joined(separator: " ")
+                inner[section].rows[index] = .init(id: saved.id, title: saved.title, detail: detail,
+                    control: .init(call: settingSetCall(saved.id), number: .init(value: budget, min: 0, max: 8, step: 1)))
+            }
+        }
+        controls.append(.init(id: "include-workspace", title: "Include workspace",
             control: .toggle(detail.summary.ablations["workspace"] != false, call: .init("mind.workspace"))))
         var sections = [
             PartFace.Section(id: "commands", title: "Controls", style: .flow, rows: commands),
-            PartFace.Section(id: "controls", rows: controls)
+            PartFace.Section(id: "controls", footer: blocked, rows: controls)
         ]
+        sections += inner
         sections += face.sections.enumerated().flatMap { index, face in
             face.sections.map { section in
                 var section = section
@@ -130,7 +127,7 @@ extension NativeAgentEngine {
         }
         sections += [.init(id: "organism", title: "Body signals", rows: face.organism, folded: true),
             .init(id: "receipts", title: "Loop activity", rows: face.receipts, folded: true),
-            .init(id: "capsule", title: "Thought summary", rows: face.capsule, folded: true),
+            .init(id: "capsule", title: "Reply cues", rows: face.capsule, folded: true),
             .init(id: "proposals", title: "How I have grown", rows: face.proposals, folded: true)]
         sections = try sections.map { section in
             var section = section
@@ -189,7 +186,8 @@ extension NativeAgentEngine {
 
     nonisolated private static func pagePacket(_ face: PartFace, readAction: String) throws -> PartFaces.Packet {
         var keys: [String: JSONValue] = [:]
-        let levers = face.sections.filter { $0.id == "controls" || $0.id == "commands" }
+        let controls: Set<String> = ["controls", "commands", "inner", "inner_parts", "influences"]
+        let levers = face.sections.filter { controls.contains($0.id) }
         func encodeSection(_ section: PartFace.Section) throws -> CognitionSectionPacketEntry {
             var sectionKeys: [String: JSONValue] = [:]
             func row(_ original: PartFace.Row) throws -> JSONValue {
@@ -233,7 +231,7 @@ extension NativeAgentEngine {
             }
             return CognitionSectionPacketEntry(section: .object(fields), keys: sectionKeys)
         }
-        let sections = try face.sections.filter { $0.id != "controls" && $0.id != "commands" }.map { section -> JSONValue in
+        let sections = try face.sections.filter { !controls.contains($0.id) }.map { section -> JSONValue in
             let cacheKey: CognitionSectionPacketKey?
             if section.block == nil, section.more == nil, let revision = section.revision {
                 cacheKey = CognitionSectionPacketKey(
@@ -378,6 +376,7 @@ extension NativeAgentEngine {
     @MainActor func cognitionPageOutcome(_ call: PartFace.Call, page: String) async throws -> FaceActOutcome? {
         guard let root = page.split(separator: "/", maxSplits: 1).first,
               root == "cognition" || root == "memory-upkeep" else { return nil }
+        if call.action == "setting.set" { return nil }
         let act: FaceAct
         if root == "memory-upkeep" {
             switch call.action {
@@ -405,30 +404,6 @@ extension NativeAgentEngine {
                     throw PartCallError(code: "workspace_value_invalid", message: "Include workspace takes a Boolean value.")
                 }
                 command = .setAblation(name: "workspace", enabled: value)
-            case "setting.set":
-                guard case .string(let setting)? = call.args["setting"] else { return nil }
-                switch setting {
-                case "settings.inner_life_capsule", "settings.inner_life_background":
-                    guard case .bool(let value)? = call.args["value"] else {
-                        throw PartCallError(code: "cognition_value_invalid", message: "This cognition switch takes a Boolean value.")
-                    }
-                    command = setting == "settings.inner_life_capsule" ? .setCapsuleEnabled(value) : .setBackgroundEnabled(value)
-                case "settings.daily_reflection_budget":
-                    guard state.reflectionEnabled else {
-                        throw PartCallError(code: "reflection_disabled", message: "Reflection is off in Settings.")
-                    }
-                    let number: Double
-                    switch call.args["value"] {
-                    case .int(let value)?: number = Double(value)
-                    case .double(let value)?: number = value
-                    default: throw PartCallError(code: "reflection_budget_invalid", message: "Choose a reflection budget from 0 through 8.")
-                    }
-                    guard let budget = Int(exactly: number), (0...8).contains(budget) else {
-                        throw PartCallError(code: "reflection_budget_invalid", message: "Choose a reflection budget from 0 through 8.")
-                    }
-                    command = .setReflectionBudget(budget)
-                default: return nil
-                }
             default: return nil
             }
             act = .cognition(command)

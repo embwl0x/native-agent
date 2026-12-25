@@ -12,25 +12,9 @@ struct ChatView: View {
     @Environment(\.layoutProfile) var layoutProfile
     var inSimple: Bool { layoutProfile == SimpleViewMode.simple }
     @FacePreference(WorkPaneSnapshot.Preferences.sidebarsHiddenKey) var sidebarsHidden = false
-    @AppStorage(WorkPaneSnapshot.Preferences.openKey) var workPaneOpen = false
+    var workPaneOpen: Bool { WorkPaneState.shared.isOpen }
     var inlineCards: CardControls { CardControls.shared }
     var draft: ChatComposerDraft { appModel.composerDraft(for: appModel.activeChatSessionId) }
-
-    var draftSessionId: String {
-        get { draft.sessionId }
-    }
-    var draftEditedAt: Date {
-        get { draft.editedAt }
-    }
-
-    var text: String {
-        get { draft.text }
-        nonmutating set { draft.edit(newValue) }
-    }
-    var pendingAttachments: [FaceAttachment] {
-        get { appModel.chatPendingAttachments[appModel.activeChatSessionId] ?? [] }
-        nonmutating set { appModel.chatPendingAttachments[appModel.activeChatSessionId] = newValue }
-    }
 
     @State var sessionSearch = ""
     @State var sessionSearchID = UUID()
@@ -39,12 +23,10 @@ struct ChatView: View {
     @Environment(\.quietOffscreenRead) var quietOffscreenRead
 
     @State var voiceOwner = UUID()
-    @State var isCapturing = false
-    @State var toasts = ChatToastQueue()
     @FocusState var inputFocused: Bool
     @State var transcriptLatestRequest = 0
-    @State var transcriptHandle = TranscriptDocumentHandle()
-    var isSubmittingSend: Bool { appModel.chatSubmittingSessions.contains(appModel.activeChatSessionId) }
+    @State var transcriptRooms = ChatTranscriptRooms()
+    var transcriptHandle: TranscriptDocumentHandle { transcriptRooms.handle(for: appModel.activeChatSessionId) }
     @State var clearConfirmation = ChatClearConfirmationState()
 
     var clearConfirmationBinding: Binding<Bool> {
@@ -65,33 +47,29 @@ struct ChatView: View {
     }
 
     var body: some View {
-        FacePreferences(keys: [WorkPaneSnapshot.Preferences.sidebarsHiddenKey, "voiceAutoRead"]) { preferenceContent }
-    }
-
-    private var preferenceContent: some View {
         GeometryReader { geometry in
-            let conversationsWidth = layoutAvailability.map {
-                !$0.contentNames("chat", profile: layoutProfile).isEmpty && !sidebarsHidden
-                    ? NativeAgentShellLayout.conversationsWidth : 0
-            } ?? 0
+            let showsWork = !inSimple && workPaneOpen
+            let available = geometry.size.width - (showsWork ? CGFloat(WorkPane.floorWidth) : 0)
+            let showsList = !sidebarsHidden && layoutAvailability?.contentNames("chat", profile: layoutProfile).isEmpty == false
+            let listRoom = max(0, available - NativeAgentShellLayout.minimumChatWidth)
+            let conversationsWidth = showsList ? min(NativeAgentShellLayout.conversationsWidth, listRoom) : 0
             let roomWidth = NativeAgentShellLayout.roomColumn
                 + NativeAgentShellLayout.roomLeadingInset + NativeAgentShellLayout.roomTrailingInset
+            let beside = geometry.size.width - conversationsWidth - roomWidth
             HStack(spacing: 0) {
-                if let layoutAvailability, !layoutAvailability.contentNames("chat", profile: layoutProfile).isEmpty && !sidebarsHidden {
+                if let layoutAvailability, showsList {
                     ChatConversationsColumn(
                         layout: layoutAvailability,
                         sessionSearch: $sessionSearch,
-                        sessionSearchID: $sessionSearchID,
-                        onPin: { pinSession($0, selectAfterPin: false) },
-                        onUnpin: { unpinSession($0) },
-                        onRename: { renameSession($0, $1) }
+                        sessionSearchID: sessionSearchID
                     )
+                    .frame(width: conversationsWidth)
                 }
                 chatColumn
-                    .frame(minWidth: 380)
+                    .frame(minWidth: NativeAgentShellLayout.minimumChatWidth)
                     .modifier(ChatAttachmentDropTarget(
                         isEnabled: chatPageIsVisible,
-                        contentTypes: ChatAttachmentTypeResolver.attachmentTypeIdentifiers + chatSessionDropTypes,
+                        contentTypes: ChatAttachmentTypeResolver.attachmentTypeIdentifiers + [chatSessionDragType],
                         onDrop: { providers in
                             let attachments = providers.filter { provider in
                                 ChatAttachmentTypeResolver.attachmentTypeIdentifiers.contains {
@@ -105,19 +83,20 @@ struct ChatView: View {
                             return true
                         }
                     ))
-                if !inSimple && workPaneOpen {
-                    WorkPane(maximumWidth: Double(max(CGFloat(WorkPane.floorWidth), geometry.size.width - conversationsWidth - roomWidth)))
+                if showsWork {
+                    WorkPane(maximumWidth: Double(max(CGFloat(WorkPane.floorWidth), beside)))
                         .layoutPriority(1)
                         .transition(NativeAgentMotion.fade)
                 }
                 if !inSimple && !quietOffscreenRead { WorkPaneAutoOpen() }
-                if !quietOffscreenRead { FaceFollowsWatcher() }
+                if !quietOffscreenRead { BesideWatcher(room: !inSimple && beside >= CGFloat(WorkPane.minimumWidth)) }
             }
         }
         .navigationTitle("Chat")
         .modifier(FaceObservation(demand: .key(.sessions)))
+        .environment(\.layoutDirection, TranscriptDirection.layout)
         .modifier(FaceObservation(demand: .key(.layout)))
-        .observeDictation(draft, owner: voiceOwner, showToast: showToast)
+        .observeDictation(draft, owner: voiceOwner)
         .inlineCardSetup(inlineCards, sessionID: appModel.activeChatSessionId, active: chatPageIsVisible)
         .liveOnAppear {
             DispatchQueue.main.async { if chatPageIsVisible { inputFocused = true } }
@@ -133,7 +112,7 @@ struct ChatView: View {
         .onChange(of: HUDController.shared.isOn ? nil : appModel.pendingChatReveal, initial: true) { _, asked in
             guard let asked else { return }
             appModel.pendingChatReveal = nil
-            transcriptHandle.reveal(asked)
+            transcriptRooms.handle(for: asked.session).reveal(asked)
         }
     }
 
@@ -141,12 +120,12 @@ struct ChatView: View {
 
 extension View {
     @MainActor
-    func observeDictation(_ draft: ChatComposerDraft, owner: UUID, showToast: @escaping @MainActor (String) -> Void) -> some View {
+    func observeDictation(_ draft: ChatComposerDraft, owner: UUID) -> some View {
         modifier(FaceDictationObservation(draft: draft, owner: owner))
             .onChange(of: draft.voiceInput.errorMessage) { _, message in
                 guard let message, draft.voiceInput.errorMessage == message,
                       !draft.dictating || draft.ownsDictation(owner) else { return }
-                showToast(message)
+                draft.notes.show(message)
                 draft.voiceInput.errorMessage = nil
             }
     }

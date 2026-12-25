@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import NativeAgentCore
 import ProviderRouting
 import MindCore
@@ -35,13 +36,13 @@ public struct TelegramMemoryWriterBridge: Sendable {
         var metadata = extra
         metadata["surface"] = .string("telegram")
         metadata["command"] = .string(command)
+        let author = turn.messageAttribution ?? .unknown
+        metadata["evidence"] = .object(["speaker": .string(author.speakerKey)])
         let record = try await memory.store(
             content: trimmed,
             source: source,
             metadata: .object(metadata),
-            context: MemoryWriteContext(turn: sender.turn, senseReads: nil, telling: sender.isOwner
-                ? MemoryDataProvenance.toldByPerson(dataRoot: dataRoot)
-                : .init(how: .told, by: "Telegram user " + sender.sender))
+            context: MemoryWriteContext(turn: sender.turn, senseReads: nil, telling: author.telling(dataRoot: dataRoot))
         )
         return record.id
     }

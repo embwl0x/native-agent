@@ -24,14 +24,28 @@ extension MacSyncActionRouter {
             let opening = payload["openingText"]
             guard replacingText == (opening != nil), payload.count == (replacingText ? 3 : 2) else { return invalid }
             fields = decoded
-            fields["if_text"] = opening.map(PartFace.Value.string)
         } else {
-            guard payload.count == 1 else { return invalid }
+            guard Set(payload.keys).isSubset(of: verb == .cross ? ["id", "crossed", "openingText"] : ["id", "openingText"]) else { return invalid }
             fields = [:]
+            if let meant = payload["crossed"] {
+                guard let crossed = Bool(meant) else { return invalid }
+                fields["crossed"] = .bool(crossed)
+            } else if verb == .cross {
+                let dataRoot = sync.dataRoot
+                do {
+                    guard try await !sync.storage.perform({ try Self.isMark(id, dataRoot: dataRoot) }) else {
+                        return ["status": "error", "ok": "false", "code": "mark_state_missing", "effects": FaceEffects.none.rawValue,
+                                "message": "Update NativeAgent on your iPhone to cross off a mark from there. Nothing changed."]
+                    }
+                } catch {
+                    return ["status": "error", "ok": "false", "code": "table_unavailable", "effects": FaceEffects.none.rawValue,
+                            "message": "The table could not be read, so nothing changed: \(error.localizedDescription)"]
+                }
+            }
         }
-        let edit = TableElementEdit(verb, id, fields)
+        let edit = TableElementEdit(verb, id, fields, opening: payload["openingText"])
         let call = PartFace.Call(verb.rawValue, edit.arguments)
-        let act = FaceAct.deskCommand(.init(command: verb.rawValue, handle: BoardDocument.tableRef, arguments: fields))
+        let act = FaceAct.deskCommand(.init(command: verb.rawValue, handle: BoardDocument.tableRef, arguments: edit.arguments))
         let outcome: FaceActOutcome
         do {
             outcome = try await sync.owner.tools.personTap(call, PartFaces.Tap(page: "desk", row: id,
@@ -51,5 +65,11 @@ extension MacSyncActionRouter {
             settled["version"] = String(version)
         }
         return settled
+    }
+
+    private nonisolated static func isMark(_ id: String, dataRoot: URL) throws -> Bool {
+        let studio = MakeStudio(dataRoot: dataRoot)
+        guard let version = try studio.readMeta(MakeStudio.tableRef)?.versions.last else { return false }
+        return try studio.board(MakeStudio.tableRef, version).element(id).map { $0.string("item") == nil } ?? false
     }
 }

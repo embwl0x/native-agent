@@ -204,7 +204,7 @@ public extension DeskPage {
     static func renderRecord(
         _ item: DeskItem,
         in state: DeskState,
-        noteCap: Int = 30,
+        plans: DeskSequencing.Plan,
         dataRoot: URL, peerName: (String) -> String?
     ) throws -> String {
         var lines: [String] = []
@@ -221,7 +221,7 @@ public extension DeskPage {
         lines.append("record \(item.alias) · \(item.kind.rawValue) · \(item.statusDescription)")
         lines.append("  project: \(item.project)")
         if !item.status.isTerminal {
-            let plan = DeskSequencing.compute(state).byHandle[item.handle]
+            let plan = plans.byHandle[item.handle]
             let move = DeskNextMove(item, in: state, plan: plan, dataRoot: dataRoot)
             lines.append("  next move: " + move.condition)
             if let parent = plan?.heldBy { lines.append("  held by: \(alias(parent)) \(titleOf(parent))") }
@@ -267,7 +267,7 @@ public extension DeskPage {
                 lines.append("    \(dep.alias) \(dep.statusDescription) \(dep.displayTitle(dataRoot: dataRoot, peerName: peerName))")
             }
         }
-        let kids = state.children(of: item.handle)
+        let kids = (plans.children[item.handle] ?? [])
             .sorted { DeskStore.aliasSeq($0.alias) < DeskStore.aliasSeq($1.alias) }
         if !kids.isEmpty {
             lines.append("  parts:")
@@ -284,12 +284,8 @@ public extension DeskPage {
         }
 
         if !item.notes.isEmpty {
-            let shown = item.notes.suffix(max(0, noteCap))
-            let hidden = item.notes.count - shown.count
-            var header = "  notes (\(item.notes.count), oldest first"
-            if hidden > 0 { header += "; \(hidden) earlier not shown" }
-            lines.append(header + "):")
-            for note in shown {
+            lines.append("  notes (\(item.notes.count), oldest first):")
+            for note in item.notes {
                 lines.append("    \(note.ts) \(note.text)")
             }
         }
@@ -321,11 +317,14 @@ public extension DeskPage {
         case let .note(text):
             return "note \(text)"
         case let .step(step):
+            let unverified = step.prove && !step.hasProofSubject
+            let binding = step.watch == nil ? "habit" : "watch"
+            let source = step.source.map { " · \(unverified ? "unverified" : "inferred from") \"\($0)\"" }
             return (step.causalWait.map { "waits for " + $0.trigger.words } ?? "filed \(step.when)" + (step.card.map { " \($0)" } ?? ""))
                 + (step.words.isEmpty ? "" : ": \(step.words)")
                 + (step.statusIsUnreadable ? " · saved step status unreadable" : "")
-                + (step.actionText.map { " · habit \($0)" } ?? "")
-                + (step.source.map { " · inferred from \"\($0)\"" } ?? "")
+                + (step.actionText.map { " · \(binding) \($0)" } ?? "")
+                + (source ?? (unverified ? " · unverified" : ""))
                 + (step.heardIn.map { " · heard in turn \($0.turn) in session \($0.session)" } ?? "")
                 + (step.peers + step.elevated).map { " · from \($0)'s turn" }.joined()
         }

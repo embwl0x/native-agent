@@ -5,12 +5,6 @@ import PersistenceCore
 // Blueprint: | `DeskJournal+Compaction.swift` | Publish and replay one checked previous Desk compaction generation |
 
 extension DeskStore {
-    struct RetainedCompaction {
-        let seed: DeskCompactionBase?
-        let base: DeskCompactionBase
-        let journal: [DeskOp]
-    }
-
     private static let pendingCompactionRelativePath = "desk/desk_compaction_pending"
     private static let stagedPreviousOpsRelativePath = "desk/desk_ops.prev.pending.jsonl"
     var pendingCompactionPath: URL { dataRoot.appendingPathComponent(Self.pendingCompactionRelativePath) }
@@ -23,22 +17,22 @@ extension DeskStore {
     package static let journalBackupRelativePaths = [baseRelativePath, opsRelativePath, previousBaseRelativePath, previousOpsRelativePath,
                                                      stagedPreviousOpsRelativePath, pendingCompactionRelativePath]
 
-    package func withJournalLock<T: Sendable>(_ operation: @Sendable () async throws -> T) async throws -> T {
-        try await DurableFiles.withFileLock(opsPath, operation)
-    }
-
-    func compactIfNeededUnlocked(state: DeskState, retentionDay: String?, feed: DeskFeed) async throws {
+    func compactIfNeededUnlocked(_ feed: DeskFeed, life: String) async throws {
+        guard !feed.reduction.hasUnread else { return }
         guard let pending = SnapshotTailOpLog.fileStamp(pendingCompactionPath) else {
             throw DeskError.journalUnavailable(path: pendingCompactionPath.path, reason: "Cannot check pending compaction.")
         }
         guard pending != .absent || feed.compactionRowCount >= opsCompactionThreshold else { return }
-        guard let base = Self.compactionBase(state: state, feed: feed, at: DeskClock.nowISO()) else { return }
+        guard let base = Self.compactionBase(state: feed.state, feed: feed, at: DeskClock.nowISO()) else { return }
+        let baseJSON = base.toJSON()
+        guard let saved = DeskCompactionBase.fromJSON(baseJSON) else { throw DeskError.invalidOperation(token: "compaction") }
+        if feed.integrity.malformedLineCount > 0 { _ = try DurableFiles.preserveDamagedFile(at: opsPath) }
         let journal = try Data(contentsOf: opsPath)
         let previous: JSONValue = .object([
             "base": feed.base?.toJSON() ?? .null,
             "journalSHA256": .string(SHA256Hex.of(journal)),
             "compactedAt": .string(base.compactedAt),
-            "retentionDay": retentionDay.map(JSONValue.string) ?? .null,
+            "retentionDay": feed.reduction.retentionDay.map(JSONValue.string) ?? .null,
         ])
         if pending == .absent {
             try await DurableFiles.writeDataAtomicDurableAsync(Data(), to: pendingCompactionPath)
@@ -47,29 +41,12 @@ extension DeskStore {
         try await DurableFiles.writeDataAtomicDurableAsync(journal, to: stagedPreviousOpsPath)
         try await DurableFiles.writeDataAtomicDurableAsync(try previous.serializedData(pretty: true), to: previousBasePath)
         try publishRetainedJournalUnlocked()
+        held.takeOut()
         try await SnapshotTailOpLog.commitCompaction(
-            baseJSON: base.toJSON(), tailRows: [], basePath: basePath, opsPath: opsPath
+            baseJSON: baseJSON, tailRows: [], basePath: basePath, opsPath: opsPath
         )
         try clearPendingCompactionUnlocked()
-    }
-
-    func finishPendingCompactionUnlocked() async throws -> Bool {
-        guard let pending = SnapshotTailOpLog.fileStamp(pendingCompactionPath) else {
-            throw DeskError.journalUnavailable(path: pendingCompactionPath.path, reason: "Cannot check pending compaction.")
-        }
-        guard pending != .absent else { return false }
-        let feed = try await readFeedUnlocked()
-        if feed.ops.isEmpty {
-            guard let base = feed.base, let retained = try? retainedCompactionUnlocked(), base.toJSON() == retained.base.toJSON() else {
-                throw DeskError.compactionBoundaryUnavailable
-            }
-            try finishRetainedPublicationUnlocked()
-            try clearPendingCompactionUnlocked()
-        } else {
-            let reduction = Reduction(base: feed.base, feed.ops)
-            try await compactIfNeededUnlocked(state: reduction.state, retentionDay: reduction.retentionDay, feed: feed)
-        }
-        return true
+        holdFolded(DeskFeed(base: saved, ops: [], fileOpCount: 0), life: life, journal: SnapshotTailOpLog.fileStamp(opsPath))
     }
 
     private func clearPendingCompactionUnlocked() throws {
@@ -98,7 +75,18 @@ extension DeskStore {
         try DurableFiles.syncDirectory(deskDir)
     }
 
-    func retainedCompactionUnlocked() throws -> RetainedCompaction {
+    func retainedBaseUnlocked() throws -> DeskCompactionBase {
+        let (seed, journal, _, retentionDay, compactedAt) = try retainedJournalUnlocked()
+        let feed = Self.feed(base: seed, ops: journal)
+        guard !feed.reduction.hasUnread else { throw DeskError.compactionRebuildUnavailable }
+        let state = feed.reduction.state(retainingWorkOn: retentionDay)
+        guard let base = Self.compactionBase(state: state, feed: feed, at: compactedAt) else {
+            throw DeskError.compactionRebuildUnavailable
+        }
+        return base
+    }
+
+    func retainedJournalUnlocked() throws -> (seed: DeskCompactionBase?, ops: [DeskOp], clean: Bool, retentionDay: String?, compactedAt: String) {
         let previous = try JSONValue.parse(Data(contentsOf: previousBasePath)).objectValue
         guard let seedJSON = previous?["base"], let compactedAt = previous?["compactedAt"]?.stringValue,
               let digest = previous?["journalSHA256"]?.stringValue else {
@@ -116,27 +104,19 @@ extension DeskStore {
         }
         let seed = DeskCompactionBase.fromJSON(seedJSON)
         guard seed != nil || seedJSON == .null else { throw DeskError.compactionRebuildUnavailable }
-        let (journal, report) = DurableFiles.decodeJSONL(data) { row, _ in DeskOp.fromJSON(row) }
-        guard report.malformedLineCount == 0, !report.trailingPartialLine else {
-            throw DeskError.compactionRebuildUnavailable
-        }
-        try Self.validateAliasDomain(base: seed, ops: journal)
-        let feed = Self.feed(base: seed, ops: journal)
-        let state = Reduction(base: seed, feed.ops).state(retainingWorkOn: retentionDay)
-        guard let base = Self.compactionBase(state: state, feed: feed, at: compactedAt) else {
-            throw DeskError.compactionRebuildUnavailable
-        }
-        return RetainedCompaction(seed: seed, base: base, journal: journal)
+        let decoded = DurableFiles.decodeJSONL(data) { row, _ in DeskOp.reading(row) }
+        return (seed, decoded.rows, decoded.report.isClean, retentionDay, compactedAt)
     }
 
     private static func compactionBase(state: DeskState, feed: DeskFeed, at compactedAt: String) -> DeskCompactionBase? {
-        guard let lastOpId = feed.ops.last?.opId, !lastOpId.isEmpty else { return nil }
+        guard let lastOpId = feed.reduction.lastOpId, !lastOpId.isEmpty else { return nil }
         let liveHandles = Set(state.items.map(\.handle))
-        let aliasHighWater = Self.foldAliasHighWater(seed: feed.base?.aliasHighWater ?? [:], ops: feed.ops)
+        let aliasHighWater = feed.reduction.aliasHighWater
             .filter { $0.key.isEmpty || liveHandles.contains($0.key) }
-        let lastNonTerminal = Self.foldLastNonTerminal(seed: feed.base?.lastNonTerminal ?? [:], ops: feed.ops)
+        let lastNonTerminal = feed.reduction.lastNonTerminal
             .filter { liveHandles.contains($0.key) }
         return DeskCompactionBase(
+            writers: feed.reduction.writers.filter { liveHandles.contains($0.key) },
             state: state, aliasHighWater: aliasHighWater, lastNonTerminal: lastNonTerminal,
             lastCompactedOpId: lastOpId, compactedAt: compactedAt, compactedOpCount: feed.fileOpCount
         )

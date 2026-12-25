@@ -1,12 +1,7 @@
 # NativeAgent Project Direction
 
-This is the durable project compass. [NORTHSTAR.md](NORTHSTAR.md) holds the
-design intent. [The documentation guide](README.md) routes readers to current details.
-
-## North Star
-
-[NORTHSTAR.md](NORTHSTAR.md) defines the aim, the standing test and each clause's Reach above what is built;
-[AGENT_IS_THE_APP.md](AGENT_IS_THE_APP.md) describes the direction and phases.
+The product principles every change is held to, and who owns each contract behind them.
+[NORTHSTAR.md](NORTHSTAR.md) holds the design intent; [the documentation guide](README.md) routes to details.
 
 ## Product Principles
 
@@ -34,8 +29,8 @@ The Mac and remote conversation surfaces use the shared core:
 - [BodyRuntime/Engine/NativeAgentEngine.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/Engine/NativeAgentEngine.swift)
   composes chat clients, tool chains and runtime services from one data root
   and the app's platform ports.
-- [ChatTurnRuntime](../Modules/NativeAgentCore/Sources/BodyRuntime/ChatTurnRuntime/)
-  owns turn orchestration.
+- [Turns](../Modules/NativeAgentCore/Sources/BodyRuntime/Turns/)
+  admits, runs, recovers and settles the turns.
 - [AppActions.swift](../Modules/NativeAgentCore/Sources/BodyRuntime/AppDoor/Catalog/AppActions.swift)
   defines the actions exposed through `app`.
 - [TrustCenter](../Modules/NativeAgentCore/Sources/DeskCore/TrustCenter/) owns policy;
@@ -51,16 +46,9 @@ abilities.
 
 ## Authority
 
-Retired safe-tool and completion-guard settings are saved metadata only.
-Trust neither manufactures defaults for them nor coerces them on reads;
-the checked raw policy preserves existing unknown keys.
-
-Trust's skill descriptions come from the skill's own metadata through the
-shared description projection, without skill-handle-specific replacement prose.
-
-Under Full Mac, the agent acts autonomously on admitted surfaces without routine
-approval cards. Explicit blocks and security checks still apply; macOS grants
-remain separate. **A shell command that starts with a macOS privacy permission reset asks the user.**
+Under Full Mac the agent acts on admitted surfaces without approval cards, what cannot be undone
+included: its judgment is the guard. A turn an agent the user has not trusted steers still asks.
+Explicit blocks and security checks still apply; macOS grants remain separate.
 
 Peer cards offer **Just this** for one call or **For this task**, which
 elevates the card's peers for that task, through its checkpoint resume and the receipt
@@ -79,12 +67,7 @@ authenticated turns; ordinary Trust and domain checks still apply.
   release artifacts.
 - Check the current code and git history before treating an old plan as work.
 
-## Verification Baseline
-
-Follow the [repository validation rules](../AGENTS.md#how-we-work).
-
 ## Update Rule
 
 Follow [NORTHSTAR's first law](NORTHSTAR.md#first-law--one-structure) and the
-[documentation guide](README.md). Keep this compass for direction, with history
-in git and CHANGELOG rather than release receipts or a backlog here.
+[repository rules](../AGENTS.md#how-we-work). This page holds direction; history is in git and CHANGELOG.

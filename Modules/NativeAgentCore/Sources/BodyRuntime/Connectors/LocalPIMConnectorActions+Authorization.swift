@@ -33,33 +33,9 @@ extension LocalPIMConnectorActions {
         }
     }
 
-    public enum CalendarAuthorizationAction: Equatable {
-        case ready
-        case requestFull
-        case requestWriteOnly
-        case unavailable
-    }
-
-    public static func calendarAuthorizationAction(
-        for status: EKAuthorizationStatus,
-        intent: LocalPIMCalendarAccess
-    ) -> CalendarAuthorizationAction {
-        switch (intent, EventKitAuthorization(status)) {
-        case (_, .granted), (.write, .limited): .ready
-        case (.read, .notDetermined), (.read, .limited): .requestFull
-        case (.write, .notDetermined): .requestWriteOnly
-        case (_, .denied), (_, .restricted), (_, .unknown): .unavailable
-        }
-    }
-
     public static func authorizationAllowsRead(_ status: EKAuthorizationStatus) -> Bool {
         EventKitAuthorization(status) == .granted
     }
-
-    public static func authorizationState(_ status: EKAuthorizationStatus) -> String {
-        EventKitAuthorization(status).readState
-    }
-
 
     public nonisolated static func currentCalendarAuthorizationStatus() -> String {
         currentEventKitAuthorization(for: .event).rawValue
@@ -70,8 +46,8 @@ extension LocalPIMConnectorActions {
     }
 
     public static func requestCalendarAccess() async throws -> String {
-        let store = EKEventStore()
-        _ = try await requestCalendarReadAccess(store: store)
+        let access = currentEventKitAuthorization(for: .event)
+        if access == .notDetermined || access == .limited { _ = try await EKEventStore().requestFullAccessToEvents() }
         return currentCalendarAuthorizationStatus()
     }
 
@@ -86,27 +62,10 @@ extension LocalPIMConnectorActions {
     }
 
     public static func requestCalendarWriteAccessIfNeeded(store: EKEventStore) async throws -> Bool {
-        let status = EKEventStore.authorizationStatus(for: .event)
-        switch calendarAuthorizationAction(for: status, intent: .write) {
-        case .ready:
-            return true
-        case .requestWriteOnly:
-            return try await store.requestWriteOnlyAccessToEvents()
-        case .requestFull, .unavailable:
-            return false
+        switch currentEventKitAuthorization(for: .event) {
+        case .granted, .limited: return true
+        case .notDetermined: return try await store.requestWriteOnlyAccessToEvents()
+        case .denied, .restricted, .unknown: return false
         }
     }
-
-    public static func requestCalendarReadAccess(store: EKEventStore) async throws -> Bool {
-        let status = EKEventStore.authorizationStatus(for: .event)
-        switch calendarAuthorizationAction(for: status, intent: .read) {
-        case .ready:
-            return true
-        case .requestFull:
-            return try await store.requestFullAccessToEvents()
-        case .requestWriteOnly, .unavailable:
-            return false
-        }
-    }
-
 }

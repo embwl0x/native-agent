@@ -20,9 +20,12 @@ public protocol LLMClient: Sendable {
     func servingProviderID(model: String?, call: LLMCall) async throws -> String
 
     func requestOutputTokens(model: String, call: LLMCall) async throws -> Int
+
+    func openConnection(call: LLMCall) async
 }
 
 extension LLMClient {
+    public func openConnection(call: LLMCall) async {}
     public func requestOutputTokens(model: String, call: LLMCall) async throws -> Int {
         throw LLMErrorForOutputMeasurement.unavailable
     }
@@ -52,7 +55,7 @@ extension LLMClient {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let flattened = try llmCompatibilityPrompt(messages: messages) { role in
+                    let flattened = llmCompatibilityPrompt(messages: messages) { role in
                         switch role {
                         case .user: "USER:"
                         case .assistant: "ASSISTANT:"

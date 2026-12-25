@@ -101,8 +101,8 @@ final class AgentMark {
         activation = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
-            let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
-            MainActor.assumeIsolated { self?.activated(pid) }
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.activated(app) }
         }
     }
 
@@ -113,8 +113,8 @@ final class AgentMark {
         activation = nil
     }
 
-    private func activated(_ pid: Int32?) {
-        if markedPID == nil || pid != markedPID { dissolve() }
+    private func activated(_ app: NSRunningApplication?) {
+        guard let markedPID, let app, NSRunningApplication(processIdentifier: markedPID) == app else { return dissolve() }
     }
 
     private static func layout(_ mark: MarkPresentation, name: String, font: NSFont) -> (frame: NSRect, ring: CGRect, label: CGRect) {
@@ -141,22 +141,7 @@ final class AgentMark {
     private func makePanel() -> NSPanel? {
         if let panel { return panel }
         guard let appModel = ApplicationLifetime.shared.appModel else { return nil }
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 1, height: 1),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.animationBehavior = .none
-        panel.sharingType = .readOnly
+        let panel = AgentOverlayReport.panel(size: NSSize(width: 1, height: 1))
         let host = NSHostingView(rootView: AgentMarkView(model: model).environment(appModel))
         host.sizingOptions = []
         panel.contentView = host
@@ -182,10 +167,6 @@ private struct AgentMarkView: View {
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.storageKey]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         let haze = HazeColor(stored: hazeRaw)
         let ring = RoundedRectangle(cornerRadius: min(10, min(model.ring.width, model.ring.height) / 2), style: .continuous)
         ZStack(alignment: .topLeading) {

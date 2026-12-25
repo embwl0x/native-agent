@@ -11,7 +11,6 @@ struct ShotgunView: View {
 
     @Environment(AppModel.self) private var appModel
     @State private var watching = false
-    @State private var notice: String?
     private var inlineCards: CardControls { CardControls.shared }
 
     var body: some View {
@@ -29,13 +28,13 @@ struct ShotgunView: View {
             if isCollapsed {
                 pill
             } else {
-                full(sessionId: sessionId, running: running, isShown: isShown)
+                full(sessionId: sessionId, isShown: isShown)
             }
         }
         .faceStage(\.chatStage, shown: isShown)
+        .environment(\.layoutDirection, TranscriptDirection.layout)
         .preferredColorScheme(AppearanceController.shared.colorScheme)
         .onChange(of: done && isShown, initial: true) { _, now in controller.setDone(now) }
-        .onChange(of: sessionId) { _, _ in notice = nil }
         .inlineCardSetup(inlineCards, sessionID: sessionId, active: isShown)
         .modifier(FaceObservation(demand: sessionId.isEmpty ? nil : .key(.conversation(session: sessionId))))
         .modifier(FaceObservation(demand: isShown ? .key(.macControl) : nil))
@@ -44,13 +43,16 @@ struct ShotgunView: View {
         .accessibilityIdentifier("shotgun")
     }
 
-    private func full(sessionId: String, running: Bool, isShown: Bool) -> some View {
+    private func full(sessionId: String, isShown: Bool) -> some View {
         VStack(alignment: .leading, spacing: NativeAgentShellLayout.plateGap) {
             ShotgunHeader(sessionId: sessionId, isShown: isShown, watching: $watching)
             if watching {
                 ShotgunPreview(sessionId: sessionId)
             }
-            if isShown {
+            if let place = appModel.chatPlaces[sessionId], let reason = place.refusal {
+                ChatPlaceRefusal(session: sessionId, reason: reason, back: place.back)
+                    .frame(maxHeight: .infinity)
+            } else if isShown {
                 VStack(alignment: .leading, spacing: 0) {
                     TranscriptDocumentView(sessionID: sessionId, presentation: "shotgun")
                         .environment(\.transcriptOpenSettings) { [inlineCards] in inlineCards.openPage(.settings) }
@@ -59,7 +61,7 @@ struct ShotgunView: View {
                         .id(sessionId)
                 }
             }
-            ShotgunComposer(sessionId: sessionId, running: running, notice: $notice)
+            ShotgunComposer(sessionId: sessionId)
         }
         .padding(NativeAgentShellLayout.plateInsets.leading)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -259,33 +261,19 @@ private struct ShotgunPreview: View {
 
 private struct ShotgunComposer: View {
     let sessionId: String
-    let running: Bool
-    @Binding var notice: String?
-
     @Environment(AppModel.self) private var appModel
     @FocusState private var composerFocused: Bool
     @State private var voiceOwner = UUID()
 
     var body: some View {
         let draft = appModel.composerDraft(for: sessionId)
-        let text = draft.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachments = appModel.chatPendingAttachments[sessionId] ?? []
-        let shownTurn = appModel.turnPart("turnID", for: sessionId) { $0?.turnID }
-        VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
-            MacChatOtherSessionsBanner(sessionID: sessionId)
+        VStack(spacing: 0) {
             HStack(alignment: .bottom, spacing: NativeAgentSpacing.sm) {
-                TextField("Message me…", text: draft.textBinding, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(ShellType.body)
-                    .lineLimit(1...4)
-                    .focused($composerFocused)
-                    .onSubmit { send() }
-                ShotgunSendButton(
-                    canSend: running ? draft.hasVisibleText : canSend(text, attachments: attachments),
-                    running: running,
-                    onStop: { appModel.stopTurn(shownTurn, in: sessionId) },
-                    onSend: { send() }
-                )
+                ComposerHand(session: sessionId, files: sessionId, focused: composerFocused) {
+                    ComposerField(draft: draft, placeholder: ChatShellCopy.composerPlaceholder, lines: 1...4, focused: $composerFocused, onSend: send)
+                }
+                    .frame(maxWidth: .infinity, minHeight: NativeAgentShellLayout.sendButtonSize, alignment: .leading)
+                ComposerSend(stop: appModel.shownStop(in: sessionId), readiness: readiness, onSend: send)
             }
             .padding(.horizontal, NativeAgentSpacing.md)
             .padding(.vertical, NativeAgentSpacing.sm)
@@ -293,13 +281,12 @@ private struct ShotgunComposer: View {
                 NativeAgentShell.softFill,
                 in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
             )
-            if let notice {
-                Text(notice)
-                    .font(ShellType.caption)
-                    .foregroundStyle(ShellInk.quiet)
-                    .lineLimit(2)
-                    .onChange(of: draft.text) { _, _ in self.notice = nil }
-            }
+            ComposerFoot(draft: draft, readiness: readiness) { MacChatOtherSessionsBanner(sessionID: sessionId) }
+        }
+        .task(id: ShotgunController.shared.typing) {
+            guard ShotgunController.shared.typing else { return }
+            composerFocused = true
+            ShotgunController.shared.typing = false
         }
         .onDisappear { draft.endDictation(owner: voiceOwner) }
         .onChange(of: sessionId) { previous, _ in
@@ -307,68 +294,12 @@ private struct ShotgunComposer: View {
         }
     }
 
-    private func canSend(_ text: String, attachments: [FaceAttachment]) -> Bool {
-        !text.isEmpty || !attachments.isEmpty
-    }
+    private func readiness() -> ComposerReadiness { appModel.readiness(in: sessionId) }
 
     private func send() {
-        let draft = appModel.composerDraft(for: sessionId)
-        if draft.settleDictation(owner: voiceOwner, model: appModel, toast: { notice = $0 }, then: {
-            if ShotgunController.shared.selectedSessionID == sessionId { send() }
-        }) { return }
-        let submitted = appModel.readFaceComposer(session: sessionId)
-        let text = submitted.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSend(text, attachments: submitted.attachments) else { return }
         let session = sessionId
-        appModel.sendComposer(submitted, text: text) { message in
-            if ShotgunController.shared.selectedSessionID == session { notice = message }
-        }
-        if ShotgunController.shared.selectedSessionID == session { ShotgunController.shared.giveKeyboardBack() }
-    }
-}
-
-private struct ShotgunSendButton: View {
-    let canSend: Bool
-    let running: Bool
-    let onStop: () -> Void
-    let onSend: () -> Void
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let lit = running || canSend
-        let stops = running && !canSend
-        Button {
-            if stops { onStop() }
-            else { onSend() }
-        } label: {
-            ZStack {
-                if stops {
-                    Image(systemName: "stop.fill")
-                        .font(ShellType.label)
-                        .transition(glyphSwap)
-                } else {
-                    Image(systemName: "arrow.right")
-                        .font(ShellType.body)
-                        .transition(glyphSwap)
-                }
-            }
-            .animation(Animation.respecting(NativeAgentMotion.arrivalCurve, reduceMotion: reduceMotion), value: stops)
-            .frame(width: 36, height: 36)
-            .background(lit ? NativeAgentShell.pressedFill : NativeAgentShell.quietFill, in: Circle())
-            .foregroundStyle(lit ? ShellInk.text : ShellInk.faint)
-            .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(!lit)
-        .help(stops ? "Stop what I am doing" : running ? "Send into what I am doing; I take it at my next step" : "Send")
-        .accessibilityLabel(stops ? "Stop" : running ? "Send into reply in progress" : "Send")
-        .contextMenu {
-            if running, canSend { Button("Stop what I am doing", action: onStop) }
-        }
-    }
-
-    private var glyphSwap: AnyTransition {
-        reduceMotion ? .identity : .scale(scale: 0.5).combined(with: .opacity)
+        let isDriving: @MainActor () -> Bool = { ShotgunController.shared.selectedSessionID == session }
+        appModel.submitComposer(in: session, owner: voiceOwner, literal: true, while: isDriving,
+                                sent: { if isDriving() { ShotgunController.shared.giveKeyboardBack() } })
     }
 }

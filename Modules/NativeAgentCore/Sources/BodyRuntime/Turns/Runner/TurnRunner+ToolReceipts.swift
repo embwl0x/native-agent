@@ -11,7 +11,7 @@ struct ToolReceipt: Sendable {
     let invocationID: String
     let toolName: String
     let input: JSONValue
-    let ranCall: (tool: String, input: [String: JSONValue])?
+    let ranCall: (tool: String, input: [String: JSONValue])
     let output: JSONValue
     let ok: Bool
     let cognitiveOutput: JSONValue
@@ -31,26 +31,13 @@ public struct ToolProgress: Sendable {
     }
 }
 
-struct ToolReceiptWriter: Sendable {
-    let client: TurnRunner
-    let sessionId: String
-    let runId: String
-    let surface: String
-    let laneLabel: String
-    let onNotice: @Sendable (String, String) async -> Void
-
-    func write(_ receipt: ToolReceipt) async {
-        await client.persistToolReceipt(receipt, writer: self)
-    }
-
-}
-
 extension TurnRunner {
-    func persistToolReceipt(_ receipt: ToolReceipt, writer: ToolReceiptWriter) async {
+    func persistToolReceipt(_ receipt: ToolReceipt, sessionId: String, runId: String, surface: String,
+                            onNotice: @escaping @Sendable (String, String) async -> Void) async {
         do {
             let whole = try await appendToolMessage(
-                sessionId: writer.sessionId,
-                runId: writer.runId,
+                sessionId: sessionId,
+                runId: runId,
                 toolName: receipt.toolName,
                 invocationID: receipt.invocationID,
                 input: receipt.input,
@@ -58,24 +45,24 @@ extension TurnRunner {
                 result: receipt.output,
                 ok: receipt.ok,
                 cognitiveResult: ChatToolOutcome.cognitiveResult(
-                    tool: receipt.ranCall?.tool ?? ToolNameAliases.shown(receipt.toolName, input: receipt.input).name,
+                    tool: receipt.ranCall.tool,
                     output: receipt.cognitiveOutput
                 ),
-                source: ChatThreadKind.transcriptSource(surface: receipt.turn.arrivalSurface(authorizing: writer.surface)), turn: receipt.turn
+                source: ChatThreadKind.transcriptSource(surface: receipt.turn.arrivalSurface(authorizing: surface)), turn: receipt.turn
             )
             let kept = await receipt.checkpoint?.receiptWritten(turn: receipt.turn) == true
             AgentJobs.received(receipt.turn, invocation: receipt.invocationID, kept: whole && kept && receipt.ok,
-                session: writer.sessionId, surface: writer.surface, dataRoot: dataRoot)
+                session: sessionId, surface: surface, dataRoot: dataRoot)
             await HeldSends.received(receipt.turn, invocation: receipt.invocationID, kept: whole && kept && receipt.ok,
-                session: writer.sessionId, dataRoot: dataRoot)
+                session: sessionId, dataRoot: dataRoot)
         } catch {
             await Self.reportTranscriptWriteFailure(
-                label: "appendToolMessage(\(receipt.toolName))\(writer.laneLabel)",
+                label: "appendToolMessage(\(receipt.toolName))",
                 path: dataRoot,
                 error: error,
                 userText: "Couldn't save the receipt or restart checkpoint for tool '\(receipt.toolName)'; inspect the saved transcript before repeating it.",
-                onNotice: writer.onNotice,
-             turn: receipt.turn)
+                onNotice: onNotice,
+                turn: receipt.turn)
         }
     }
 }

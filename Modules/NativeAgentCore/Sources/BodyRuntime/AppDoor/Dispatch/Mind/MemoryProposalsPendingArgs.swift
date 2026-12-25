@@ -4,7 +4,7 @@ struct MemoryProposalsPendingArgs: DoorArgs {
     typealias Status = ToolDispatcher.ProposalListStatus
     static let statusField = DoorFieldDescriptor.choice("status", Status.allCases.map(\.rawValue),
         "pending (default) waits on the agent; rejected is the history of what was let go.")
-    static let limitField = DoorFieldDescriptor.int("limit", "Rows, default 10, at most 50.", minimum: 1, maximum: 50)
+    static let limitField = DoorFieldDescriptor.int("limit", "Rows, default 10, at most 50.", minimum: 1)
     static let doorFields: [DoorFieldDescriptor] = [statusField, limitField]
     let status: Status
     let limit: Int?

@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import UIKit
 // Blueprint: | `NativeAgentMobilePushDelegate.swift` | APNs registration and remote transport recovery |
 
@@ -7,7 +8,7 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
     ) {
-        let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+        let token = SHA256Hex.encode(deviceToken)
         let bundleId = Bundle.main.bundleIdentifier ?? "io.github.embwl0x.nativeagent.ios"
         NSLog("[NativeAgentMobile] APNS token registered suffix=%@", String(token.suffix(8)))
         Task { @MainActor in
@@ -25,10 +26,7 @@ final class NativeAgentMobilePushDelegate: NSObject, UIApplicationDelegate {
             }
             let deviceId = UIDevice.current.identifierForVendor?.uuidString
                 ?? UIDevice.current.name
-            let pairing = NativeAgentPushTokenSyncCache.pairingIdentity(
-                secret: pairingStore.iCloudPairingSecret,
-                secretVersion: pairingStore.knownSecretVersion
-            )
+            let pairing = NativeAgentPushTokenSyncCache.pairingIdentity(secret: pairingStore.iCloudPairingSecret)
             let fingerprint = NativeAgentPushTokenSyncCache.fingerprint(
                 token: token,
                 environment: environment,

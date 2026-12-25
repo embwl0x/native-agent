@@ -46,8 +46,7 @@ extension BrowserActionRoutes {
         _ effect: @escaping @MainActor () async throws -> Void
     ) async throws -> [String: Any] {
         let run = try BrowserRun(row: try await BrowserActionRoutes(effects: effects).executePageEffect(name, detail: detail, effect))
-        let receipt = (run.sourceReceipt.flatMap { try? $0.serializedData(pretty: false) })
-            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        let receipt = run.sourceReceipt?.objectValue?.mapValues(\.foundationObject) ?? [:]
         return ["ok": run.status == "succeeded", "runId": run.id, "status": run.status,
                 "error": receipt["error"] ?? NSNull(), "outcomeKind": receipt["outcomeKind"] ?? NSNull()]
     }
@@ -78,8 +77,7 @@ extension BrowserActionRoutes {
             let run = try BrowserRun(row: try await routes.executeVisibleBrowserRun(
                 parsed: parsed, runID: runID, approvalId: nil,
                 captureSource: false, captureScreenshot: false, imageSink: nil, retainRead: nil))
-            let receipt = (run.sourceReceipt.flatMap { try? $0.serializedData(pretty: false) })
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+            let receipt = run.sourceReceipt?.objectValue?.mapValues(\.foundationObject) ?? [:]
             return ["ok": run.status == "succeeded", "runId": run.id, "status": run.status,
                     "outcomeKind": receipt["outcomeKind"] ?? NSNull(),
                     "url": receipt["ipcUrl"] ?? NSNull(), "title": receipt["ipcTitle"] ?? NSNull(),
@@ -105,7 +103,7 @@ extension BrowserActionRoutes {
         case "/browser/read_links":
             return try await owningPage(effects) {
                 let links = try await effects.readLinks()
-                return ["ok": true, "links": try JSONSerialization.jsonObject(with: JSONEncoder().encode(links))]
+                return ["ok": true, "links": links.map { ["url": $0.url, "text": $0.text] }]
             }
 
         case "/browser/show":

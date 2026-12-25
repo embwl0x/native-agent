@@ -232,6 +232,10 @@ public struct OwnedProgramStore: Sendable {
         return cases
     }
 
+    package static func awaitsRehearsal(_ candidate: Candidate, proof: JSONValue?) -> Bool {
+        candidate.fixtures.arrayValue?.isEmpty == false && proof?.objectValue?["receipts"]?.arrayValue?.isEmpty != false
+    }
+
     public func kept(_ candidate: Candidate, key: SymmetricKey, turn: Turn?) throws {
         try CapabilityLifecycle.requireWrite(turn: turn)
         try AbilityStore.withLock {
@@ -243,8 +247,8 @@ public struct OwnedProgramStore: Sendable {
     public func follow(_ candidate: Candidate, key: SymmetricKey, turn: Turn?) throws {
         try CapabilityLifecycle.requireWrite(turn: turn)
         try AbilityStore.withLock {
-            if try existingProof(candidate, key: key)?.objectValue?["domain"] == .string("owned-program-seed") { return }
-            _ = try seal(candidate, evidence: ["domain": .string("owned-program-seed")], key: key, turn: turn)
+            if try existingProof(candidate, key: key)?.objectValue?["whole"] == .bool(true) { return }
+            _ = try seal(candidate, evidence: ["domain": .string("owned-program-seed"), "whole": .bool(true)], key: key, turn: turn)
         }
     }
 
@@ -258,9 +262,22 @@ public struct OwnedProgramStore: Sendable {
             return try AbilityStore.partHeader(fields)
         }
         let sameHeader = try header(a) == header(b)
-        return sameHeader && a.id == b.id && sameCode(a.program.source, b.program.source) && a.program.entry == b.program.entry
+        return sameHeader && a.fixtures == b.fixtures && sameWords(a.manifest.objectValue ?? [:], b.manifest.objectValue ?? [:]) && a.id == b.id && sameCode(a.program.source, b.program.source) && a.program.entry == b.program.entry
             && Set(a.program.dependencies) == Set(b.program.dependencies)
             && Set(a.program.permissions) == Set(b.program.permissions) && a.program.isResident == b.program.isResident
+    }
+
+    package static func sameWords(_ a: [String: JSONValue], _ b: [String: JSONValue]) -> Bool {
+        func words(_ fields: [String: JSONValue]) -> [String: JSONValue] {
+            var words = fields.filter { ["name", "description", "triggers", "params", "inputSchema"].contains($0.key) }
+            if words["name"] == fields["id"] { words["name"] = nil }
+            if var schema = words["inputSchema"]?.objectValue {
+                if schema["properties"] == .object([:]) { schema["properties"] = nil }
+                words["inputSchema"] = schema == ["type": .string("object")] ? nil : .object(schema)
+            }
+            return words.filter { $0.value != .null && $0.value != .array([]) && $0.value != .object([:]) }
+        }
+        return words(a) == words(b)
     }
 
     public static func sameCode(_ a: String, _ b: String) -> Bool {
@@ -382,9 +399,6 @@ public struct OwnedProgramStore: Sendable {
             let interceptor = OwnedProgramFixtures(base: host(input), calls: recording ? nil : fields["calls"]?.arrayValue ?? [],
                                                    decisions: recording || captured != nil)
             let answers = fields["answers"]?.arrayValue ?? []
-            guard answers.count <= OwnedProgramRunner.stepLimit else {
-                throw SenseFailure(code: "bad_input", message: "A fixture has more than 50 decision answers.")
-            }
             var replay: OwnedProgramRunner.Replay?
             var final: [String: JSONValue] = [:]
             for pass in 0...answers.count {
@@ -404,7 +418,7 @@ public struct OwnedProgramStore: Sendable {
                       let journal = held else {
                     let failure = (final["stopped"] ?? final["error"])?.objectValue ?? [:]
                     throw SenseFailure(code: "validation_failed", message: """
-                        Fixture \(index + 1) stopped: \(failure["reason"]?.stringValue ?? "runtime") — \
+                        Example \(index + 1) stopped: \(failure["reason"]?.stringValue ?? "runtime") — \
                         \(failure["detail"]?.stringValue ?? failure["message"]?.stringValue ?? "Fix the candidate or supply exact fixtures.")
                         """)
                 }
@@ -413,12 +427,16 @@ public struct OwnedProgramStore: Sendable {
             guard final["status"] == .string("ok"), await interceptor.finished,
                   try (recording || replaying || JSONValue.fromEncodable(final["returned"] ?? .null)
                       == JSONValue.fromEncodable(fields["expected"] ?? .null)) else {
-                throw SenseFailure(code: "fixture_mismatch", message: replaying
-                    ? """
+                guard !replaying else {
+                    throw SenseFailure(code: "fixture_mismatch", message: """
                         Its calls differ from recorded example \(index + 1): a call the tape does not hold, in another order or with other arguments, or \
                         one it holds left unmade. No effect ran.
-                        """
-                    : "Returned JSON or intercepted calls differ from fixture \(index + 1). No effect ran.")
+                        """)
+                }
+                let difference = try JSONValue.firstDifference(expected: .fromEncodable(fields["expected"] ?? .null),
+                                                               returned: .fromEncodable(final["returned"] ?? .null))
+                throw SenseFailure(code: "fixture_mismatch",
+                    message: "Example \(index + 1) differs: \(difference ?? "a call it supplies was never made"). No effect ran.")
             }
             if recording {
                 let fixture: JSONValue = .array([.object(["input": input, "calls": .array(await interceptor.recorded),
@@ -639,8 +657,7 @@ public struct OwnedProgramStore: Sendable {
     }
 
     private static func seal(_ value: JSONValue, key: SymmetricKey) throws -> String {
-        HMAC<SHA256>.authenticationCode(for: try value.serializedData(pretty: false), using: key)
-            .map { String(format: "%02x", $0) }.joined()
+        SHA256Hex.encode(HMAC<SHA256>.authenticationCode(for: try value.serializedData(pretty: false), using: key))
     }
 
     private func bytesEqual(_ a: Data, _ b: Data) -> Bool {

@@ -28,6 +28,10 @@ extension DreamCycleRunner {
         for (_, work) in records {
             if let night = work.night { presented[night, default: []].formUnion(work.presented ?? []) }
         }
+        let done = Set(records.filter { $0.1.isSettled }.map { $0.1.id })
+        progress.unfinished = Set(files.compactMap { UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }).subtracting(done)
+        do { try await MemoryStore.resolvedStorage(dataRoot: dataRoot).keepDreamLessons(of: progress.unfinished) }
+        catch { progress.errors.append((nil, "finished dreams' lesson marks could not be cleared: \(error)")) }
         var revisited: Set<URL?> = [nil]
         for (file, saved) in records.sorted(by: {
             $0.1.date == $1.1.date ? $0.0.path < $1.0.path : $0.1.date < $1.1.date
@@ -80,6 +84,7 @@ extension DreamCycleRunner {
         var busy: [String] = []
         var settled = 0
         var lessonsSaved = 0
+        var unfinished: Set<UUID> = []
         var publicationUnavailable = false
         var dreamt: [DreamReport.Dreamt] = []
     }
@@ -132,10 +137,18 @@ extension DreamCycleRunner {
         for index in work.lessons.indices.reversed() {
             try Task.checkCancellation()
             let lesson = work.lessons[index]
-            let savedID: String?
+            let outcome: DreamPendingWork.LessonOutcome
             do {
-                savedID = try await commitLesson(lesson, dateKey: work.date, sourcePeerIds: work.sourcePeerIds)
-                progress.lessonsSaved += 1
+                outcome = try await commitLesson(lesson, of: work)
+                if outcome.state == .pending {
+                    let held = DreamBusy("saved as \(outcome.memoryId ?? "a memory"); its vector is still owed")
+                    work.note("lessons", error: held)
+                    progress.busy.append("lesson for \(work.date): \(held.words)")
+                    continue
+                }
+                if outcome.state == .archived {
+                    progress.errors.append((file, "\(file.path) lesson \(lesson.from) archived: \(outcome.reason ?? "no reason recorded")"))
+                } else { progress.lessonsSaved += 1 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -148,9 +161,9 @@ extension DreamCycleRunner {
                 let input = JSONValue.array([.string(lesson.lesson), .string(lesson.from), .string(lesson.kind)])
                 work.finish("lesson:" + (try input.serialize(pretty: false)), result: "refused: \(failure.message)")
                 progress.errors.append((file, "\(file.path) lesson \(lesson.from) refused: \(failure.message)"))
-                savedID = nil
+                outcome = .init(lesson: work.lessonKey(lesson), state: .refused, unresolved: lesson.replaces ?? [], reason: failure.message)
             }
-            work.finishLesson(at: index, savedID: savedID, epoch: epoch)
+            work.finishLesson(at: index, outcome: outcome, epoch: epoch)
             try work.save(in: dataRoot)
         }
         if !work.lessons.isEmpty { try work.save(in: dataRoot) }
@@ -174,7 +187,7 @@ extension DreamCycleRunner {
             try Task.checkCancellation()
             do {
                 guard !material.isEmpty else { throw PersistenceCoreError.ioFailure("captured dream reflection material is empty") }
-                let result = try await deliver(.reflectionJudgment(material), work: work, epoch: epoch, sink: delivery)
+                let result = try await deliver(.reflectionJudgment(material), work: work, epoch: epoch, unfinished: progress.unfinished, sink: delivery)
                 switch result {
                 case .reflection(let receipt):
                     guard receipt.request.reason == "dream:\(work.id.uuidString)", receipt.judgment != nil else {
@@ -203,7 +216,7 @@ extension DreamCycleRunner {
         if let receipt = work.reflectionReceipt {
             try Task.checkCancellation()
             do {
-                let result = try await deliver(.reflectionIntegration(receipt), work: work, epoch: epoch, sink: delivery)
+                let result = try await deliver(.reflectionIntegration(receipt), work: work, epoch: epoch, unfinished: progress.unfinished, sink: delivery)
                 try finishDelivery(result, step: "reflection.integration", work: &work)
                 work.reflectionAcknowledgment = receipt.id
                 work.reflectionReceipt = nil
@@ -218,7 +231,7 @@ extension DreamCycleRunner {
         if let id = work.reflectionAcknowledgment {
             try Task.checkCancellation()
             do {
-                let result = try await deliver(.reflectionAcknowledgment(id), work: work, epoch: epoch, sink: delivery)
+                let result = try await deliver(.reflectionAcknowledgment(id), work: work, epoch: epoch, unfinished: progress.unfinished, sink: delivery)
                 try finishDelivery(result, step: "reflection.acknowledgment", work: &work)
                 work.reflectionAcknowledgment = nil
             } catch is CancellationError {
@@ -235,10 +248,26 @@ extension DreamCycleRunner {
     private func retryRemainingDreamEffects(_ pending: DreamPendingWork, epoch: UInt64, file: URL, delivery: DreamEffectSink?,
                                             progress: DreamRetryProgress) async throws -> DreamPendingWork {
         var work = pending
+        while let goal = work.goals?.first {
+            try Task.checkCancellation()
+            do {
+                try await QuietGoals.settle(goal, night: work.date, dataRoot: dataRoot)
+                work.goals?.removeFirst()
+                if work.goals?.isEmpty == true { work.finish("goals") }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                work.note("goals", error: error)
+                progress.errors.append((file, "\(file.path) goals reviewed this night are owed: \(error)"))
+                try work.save(in: dataRoot)
+                break
+            }
+            try work.save(in: dataRoot)
+        }
         if let care = work.care {
             try Task.checkCancellation()
             do {
-                let result = try await deliver(.care(care.night), work: work, epoch: epoch, sink: delivery)
+                let result = try await deliver(.care(care.night), work: work, epoch: epoch, unfinished: progress.unfinished, sink: delivery)
                 try finishDelivery(result, step: "care", work: &work)
                 work.care = nil
             } catch is CancellationError {
@@ -284,7 +313,7 @@ extension DreamCycleRunner {
             do {
                 let result = try await deliver(.completion(occurredAt: completion.occurredAt,
                     feltSummary: completion.feltSummary, droppedOptionalItems: completion.droppedOptionalItems),
-                    work: work, epoch: epoch, sink: delivery)
+                    work: work, epoch: epoch, unfinished: progress.unfinished, sink: delivery)
                 try finishDelivery(result, step: DreamPendingWork.completionStep, work: &work)
             } catch is CancellationError {
                 throw CancellationError()
@@ -297,11 +326,12 @@ extension DreamCycleRunner {
         return work
     }
 
-    private func deliver(_ effect: DreamEffect, work: DreamPendingWork, epoch: UInt64, sink: DreamEffectSink?) async throws -> DreamEffectResult {
+    private func deliver(_ effect: DreamEffect, work: DreamPendingWork, epoch: UInt64, unfinished: Set<UUID>,
+                         sink: DreamEffectSink?) async throws -> DreamEffectResult {
         guard let sink else { throw PersistenceCoreError.ioFailure("dream effect delivery is unavailable") }
         return try await sink(DreamDelivery(id: work.id, mindEpoch: epoch, date: work.date, trigger: work.trigger,
             force: work.force, sessionsProcessed: work.sessionsProcessed, night: work.night ?? work.id, weight: work.weight ?? 1,
-            effect: effect))
+            unfinished: unfinished, effect: effect))
     }
 
     private func finishDelivery(_ result: DreamEffectResult, step: String, work: inout DreamPendingWork) throws {

@@ -6,14 +6,14 @@ struct MacChromeAnswer: Sendable {
     let windows: [MacVisualWindowRecord]
 
     static func read() -> MacChromeAnswer {
-        MacChromeAnswer(front: MacKeyFront.app()?.processIdentifier, windows: SystemMacVisualObstructionProbe.windows())
+        MacChromeAnswer(front: MacKeyFront.app()?.pid, windows: SystemMacVisualObstructionProbe.windows())
     }
 
-    static let frontEnding = " is in front now."
+    static let cameForward = " came forward"
 
     func change(to now: MacChromeAnswer) -> String? {
         if let pid = now.front, pid != front {
-            return (NSRunningApplication(processIdentifier: pid)?.localizedName ?? "Another app") + Self.frontEnding
+            return (NSRunningApplication(processIdentifier: pid)?.localizedName ?? "Another app") + Self.cameForward + "."
         }
         let before = Set(windows.map(\.number)), after = Set(now.windows.map(\.number))
         func answers(_ window: MacVisualWindowRecord) -> Bool {

@@ -1,5 +1,6 @@
 import NativeAgentShared
 import NativeAgentCore
+import DeskCore
 import PersistenceCore
 // Blueprint: | `TurnEnvelope.swift` | Turn provenance, transport-bound delivery and persisted attribution |
 
@@ -16,6 +17,7 @@ public struct TurnEnvelope: Sendable, Equatable {
     public let workIdentity: String?
     public var answerExperienceID: String?
     public private(set) var senderIsNotOwner: Bool?
+    package private(set) var approvedReplay: SecurityOriginContext.Replay?
 
     public init(
         surface: String,
@@ -73,6 +75,14 @@ public struct TurnEnvelope: Sendable, Equatable {
         return copy
     }
 
+    package func replaying(_ replay: SecurityOriginContext.Replay) -> TurnEnvelope {
+        var copy = replacing(commandSignatureVerified: .some(true))
+        copy.approvedReplay = replay
+        return copy
+    }
+
+    private var senderSigned: Bool? { approvedReplay == nil ? commandSignatureVerified : approvedReplay?.senderSigned }
+
     public var otherSender: String? {
         guard senderIsNotOwner == true else { return nil }
         return [surface, verifiedUserId].compactMap { $0 }.joined(separator: ":")
@@ -89,6 +99,7 @@ public struct TurnEnvelope: Sendable, Equatable {
     package func persistedApprovalOrigin(sessionID: String?) -> JSONValue {
         var fields = persistedFields(approvalOrigin: true)
         fields["sessionId"] = sessionID.trimmedNonEmpty.map(JSONValue.string)
+        fields["senderSigned"] = senderSigned.map(JSONValue.bool)
         return .object(fields)
     }
 

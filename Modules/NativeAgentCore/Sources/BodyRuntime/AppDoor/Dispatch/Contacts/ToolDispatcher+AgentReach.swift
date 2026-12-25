@@ -22,15 +22,11 @@ extension ToolDispatcher {
         }
         guard operation == "program.launch" else { return .object([:]) }
         let cwd = JSONValue.object(args).stringFields["cwd"] ?? Self.builderWorkspaceRoot(dataRoot: dataRoot).path
-        guard case .string(let executable)? = args["executable"], case .array(let rows)? = args["args"] ?? .array([]),
-              let launch = try await Self.builderLaunch(turn: turn, executable: executable, args: rows.compactMap { if case .string(
-                  let text) = $0 { text } else { nil } },
-                                                    cwd: cwd, dataRoot: dataRoot) else {
-            throw SenseFailure(code: "bad_input", message: """
-                cwd must be a folder a command may start in: inside \(Self.builderWorkspaceRoot(dataRoot: dataRoot).path) unless Full Mac lifts \
-                the sandbox.
-                """)
+        guard case .string(let executable)? = args["executable"], case .array(let rows)? = args["args"] ?? .array([]) else {
+            throw SenseFailure(code: "bad_input", message: "Supply an executable and an array of arguments.")
         }
+        let launch = try await Self.builderLaunch(turn: turn, executable: executable, args: rows.compactMap(\.stringValue),
+                                                  cwd: cwd, dataRoot: dataRoot)
         return .object(["executable": .string(launch.executable), "arguments": .array(launch.arguments.map(JSONValue.string)),
                         "cwd": .string(launch.cwd), "path_prefix": launch.pathPrefix.map(JSONValue.string) ?? .null])
     }

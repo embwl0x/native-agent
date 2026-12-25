@@ -1,10 +1,10 @@
 import NativeAgentCore
 import Foundation
-import Synchronization
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `SecurityCenter.swift` | Origin-aware checked decisions and retained audit evidence: every decision is kept, except that an allowed read with no effects, identical in everything but its id and time to one kept within the last hour, is not kept again. |
+import os
+// Blueprint: | `SecurityCenter.swift` | Origin-aware checked decisions and retained audit evidence: an act with effects or an approval is on disk before it runs, a read's row rides the trace's next batch |
 
 struct OriginAssessment: Sendable {
     var trusted: Bool
@@ -42,7 +42,7 @@ struct TelegramSecurityAllowlist: Sendable {
 
 public actor SecurityCenter {
     private struct AuditHistory: Sendable {
-        var receipts: [SecurityReceiptSummary] = []
+        var entries = 0
         var issues: [String] = []
     }
 
@@ -80,8 +80,8 @@ public actor SecurityCenter {
             var reading = AuditHistory()
             for detail in details.reversed() {
                 do {
-                    let receipt = try Self.receiptSummary(JSONValue.parse(detail.row))
-                    reading.receipts.append(receipt)
+                    _ = try Self.receiptSummary(JSONValue.parse(detail.row))
+                    reading.entries += 1
                 } catch {
                     reading.issues.append("Consent detail \(detail.seq): \(error.localizedDescription)")
                 }
@@ -89,11 +89,6 @@ public actor SecurityCenter {
             history = .success(reading)
         }
         catch { history = .failure(error) }
-        let recent: [SecurityReceiptSummary]
-        switch history {
-        case .success(let reading): recent = reading.receipts
-        case .failure: recent = []
-        }
         let policy: [String: JSONValue]
         do {
             policy = try checkedPolicy.get()
@@ -112,8 +107,7 @@ public actor SecurityCenter {
                     status: "blocked",
                     detail: "Saved authority state is unavailable: \(error.localizedDescription)",
                     enabled: false
-                ), Self.auditFlag(enabled: nil, history: history)],
-                recentReceipts: recent
+                ), Self.auditFlag(enabled: nil, history: history, limit: limit)]
             )
         }
         let security = JSONValue.objectOrEmpty(policy["securityPolicy"])
@@ -124,7 +118,7 @@ public actor SecurityCenter {
         let killSwitch = PermissionLaw.pauseEnabled(policy: policy)
         let signingRequired = Self.bool(security["signedRemoteCommandsRequired"], default: true)
         let trustedSigningWaiver = Self.bool(security["trustedRemoteHighRiskAllowed"], default: true)
-        let audit = Self.auditFlag(enabled: Self.bool(security["auditReceiptsEnabled"], default: true), history: history)
+        let audit = Self.auditFlag(enabled: Self.bool(security["auditReceiptsEnabled"], default: true), history: history, limit: limit)
         let flags = [
             SecurityStatusFlag(
                 id: "security_center",
@@ -163,12 +157,11 @@ public actor SecurityCenter {
             killSwitchEnabled: killSwitch,
             trustedOrigins: trustedOrigins,
             auditReceiptsPath: auditReceiptsPath.path,
-            flags: flags,
-            recentReceipts: recent
+            flags: flags
         )
     }
 
-    private static func auditFlag(enabled: Bool?, history: Result<AuditHistory, any Error>) -> SecurityStatusFlag {
+    private static func auditFlag(enabled: Bool?, history: Result<AuditHistory, any Error>, limit: Int) -> SecurityStatusFlag {
         var detail: String
         let status: String
         switch enabled {
@@ -187,7 +180,8 @@ public actor SecurityCenter {
         case .failure(let error):
             detail += " Consent details could not be read: \(error.localizedDescription)"
         case .success(let reading):
-            detail += " \(reading.receipts.count) \(reading.receipts.count == 1 ? "entry" : "entries") in the log so far."
+            let shown = reading.entries + reading.issues.count
+            detail += shown == 0 ? " Nothing is in the log yet." : shown < limit ? " \(shown) in the log so far." : " Showing the latest \(shown)."
             if !reading.issues.isEmpty { detail += " " + reading.issues.joined(separator: " ") }
         }
         return SecurityStatusFlag(id: "audit_receipts", title: "Security log", status: status, detail: detail, enabled: enabled == true)
@@ -279,6 +273,14 @@ public actor SecurityCenter {
         var reasons: [SecurityReason] = []
         reasons.append(.init(.autonomy, autonomyReason))
         var remedy = autonomyRemedy
+        let persons = PermissionLaw.personDecided(tool: tool, input: input, turn: turn) ? turn?.personAct?.by : nil
+        var why = SecurityWhy.standing
+        switch persons {
+        case .tap?: why = .yourTap
+        case .word?: why = .yourWord
+        case .card?: why = .yourCard
+        case nil: break
+        }
         if !originAssessment.trusted {
             reasons.append(.init(.origin, originAssessment.reason))
         }
@@ -286,6 +288,7 @@ public actor SecurityCenter {
         if let paused = PermissionLaw.workRefusal(policy: policy, for: .toolCall(tool: tool, input: input, turn: turn)) {
             decision = .block
             reasons.append(.init(.cause, paused.detail))
+            why = .paused
             remedy = paused.remedy
         }
 
@@ -293,6 +296,7 @@ public actor SecurityCenter {
             switch autonomyLevel {
             case .blocked:
                 decision = .block
+                why = .standing
                 reasons.append(.init(.cause, autonomyReason))
             case .confirm where enforceAutonomy:
                 decision = .ask
@@ -305,8 +309,9 @@ public actor SecurityCenter {
         let signatureMissing = !(originAssessment.trusted && Self.bool(security["trustedRemoteHighRiskAllowed"], default: true))
             && Self.bool(security["signedRemoteCommandsRequired"], default: true) && origin.commandSignatureVerified != true
         if decision != .block, originAssessment.isRemote, !originAssessment.trusted || signatureMissing, toolClass != .read,
-           !PermissionLaw.personDecided(tool: tool, input: input, turn: turn), !PermissionLaw.voice(tool: tool, input: input, turn: turn) {
+           persons == nil, !PermissionLaw.voice(tool: tool, input: input, turn: turn) {
             decision = .ask
+            why = originAssessment.trusted ? .unsigned : .uncleared
             reasons.append(.init(.cause, originAssessment.trusted
                 ? "This remote request has no verified signature, so it needs the user."
                 : "\(originAssessment.reason): this request is not authenticated, so it needs the user."))
@@ -332,7 +337,10 @@ public actor SecurityCenter {
             redactedInputPreview: redacted,
             auditReceiptsEnabled: auditEnabled,
             autonomyReason: autonomyReason,
-            remedy: remedy
+            remedy: remedy,
+            why: why,
+            overruled: persons != nil && PermissionLaw.pauseEnabled(policy: policy) ? .paused : nil,
+            card: persons.flatMap { by -> String? in if case .card(let id) = by { id } else { nil } }
         )
     }
 
@@ -373,42 +381,26 @@ public actor SecurityCenter {
                 : Repair.remedy(owner: failure?.owner ?? (cancelled ? canonicalTool : "trust/policy.json"), nextCall: nil,
                 tap: failure?.tap,
                 instruction: failure?.instruction ?? (cancelled ? "Call it again. No policy needs repair."
-                    : "Preserve the unavailable source and repair the reported cause before retrying."))
+                    : "Preserve the unavailable source and repair the reported cause before retrying.")),
+            why: failure?.code == "unknown_action" ? .misnamed : cancelled ? .stopped : .unavailable
         )
     }
-
-    private static let standingReads = Mutex<[Data: Date]>([:])
-    private static let standingReadRestated: TimeInterval = 3_600
 
     public func record(_ envelope: SecurityToolEnvelope) async throws {
         guard envelope.auditReceiptsEnabled else { return }
         guard let at = NativeTimestampFormat.parseISO8601(envelope.createdAt) else {
             throw PersistenceCoreError.ioFailure("Consent decision \(envelope.id) has an unreadable created_at timestamp")
         }
-        var reserved: Data?
-        if envelope.allowed, !envelope.requiresApproval, !envelope.hasSideEffects {
-            var same = envelope
-            same.id = ""
-            same.createdAt = ""
-            let decision = Data(dataRoot.path.utf8) + (try same.toJSONValue().serializedData(pretty: false))
-            let restated = Self.standingReadRestated
-            let standing = Self.standingReads.withLock { reads in
-                if let kept = reads[decision], at.timeIntervalSince(kept) < restated { return true }
-                if reads.count >= 512 { reads = reads.filter { at.timeIntervalSince($0.value) < restated } }
-                reads[decision] = at
-                return false
+        let row = ExperienceStore.Detail(source: "trust", at: at, subject: "", kind: "consent",
+                                         row: try envelope.toJSONValue().serializedData(pretty: false))
+        if !envelope.hasSideEffects, !envelope.requiresApproval, TurnTraceBus.shared.join(row, in: dataRoot, written: { outcome in
+            switch outcome {
+            case .success: NotificationCenter.default.post(ConsentDidWrite())
+            case .failure(let error):
+                ModuleLog(category: "SecurityCenter")("the consent row of a read was not written: \(error.localizedDescription)", level: .error)
             }
-            if standing { return }
-            reserved = decision
-        }
-        do {
-            try await ExperienceStore.at(dataRoot).note([
-                .init(source: "trust", at: at, subject: "", kind: "consent", row: try envelope.toJSONValue().serializedData(pretty: false))
-            ], durable: true)
-        } catch {
-            if let reserved { Self.standingReads.withLock { reads in if reads[reserved] == at { reads[reserved] = nil } } }
-            throw error
-        }
+        }) { return }
+        try await ExperienceStore.at(dataRoot).note([row], durable: true)
         NotificationCenter.default.post(ConsentDidWrite())
     }
 

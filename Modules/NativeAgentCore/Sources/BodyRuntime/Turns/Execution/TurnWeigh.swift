@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `TurnWeigh.swift` | Invoke checked CPU weighing and read its shipped seed |
+// Blueprint: | `TurnWeigh.swift` | Run the turn’s effect-free weighing and choice of a free hour |
 
 public enum TurnWeigh {
     public enum Weighed: Sendable, Equatable {
@@ -24,14 +24,13 @@ public enum TurnWeigh {
     private static func run(_ file: AbilityStore.File, happening: JSONValue, felt: JSONValue, dataRoot: URL) async -> Weighed {
         guard file.kind == .turn else { return .failed(program: file.bodyDigest, why: "The turn slot does not hold a turn part.") }
         let runner = OwnedProgramRunner(dataRoot: dataRoot)
-        let program = OwnedProgram(kind: .turn, id: file.id, version: file.bodyDigest, source: file.body, entry: .run, resident: true)
         let held: OwnedProgramRunner.Held
-        do { held = try runner.holdTurn(program) } catch {
+        do { held = try runner.holdTurn(file) } catch {
             return .unavailable(why: "Its helper did not start: \(error.localizedDescription)")
         }
         let input: JSONValue = .object(["weigh": .object(["happening": happening, "felt": felt])])
-        let receipt = await runner.run(program, input: input, host: Host(),
-            execution: .init(turn: nil, surface: "attention", deadlines: OperationDeadlines(), input: input), on: held)
+        let receipt = await held.step(input: input, host: Host(),
+            execution: .init(turn: nil, surface: "attention", deadlines: OperationDeadlines()))
         guard case .object(let out) = receipt, out["status"] == .string("ok") else {
             if case .object(let fields) = receipt, case .object(let error)? = fields["error"], error["origin"] == .string("javascript") {
                 return .failed(program: file.bodyDigest, why: error["message"]?.stringValue ?? "Its weigh threw.")
@@ -61,6 +60,27 @@ public enum TurnWeigh {
         }
     }
 
+    static func chooseHour(_ cares: [JSONValue], free: Bool, dataRoot: URL) async throws -> UUID {
+        let runner = OwnedProgramRunner(dataRoot: dataRoot)
+        let input: JSONValue = .object(["chooseHour": .array(cares), "notebook": .object(try AttentionNotebook.read(dataRoot: dataRoot))])
+        func ask(_ file: AbilityStore.File) async throws -> [String: JSONValue]? {
+            try await runner.holdTurn(file).step(input: input, host: Host(),
+                execution: .init(turn: nil, surface: "attention", deadlines: OperationDeadlines())).objectValue
+        }
+        var out: [String: JSONValue]?, grown = false
+        if free, let current = try AbilityStore(dataRoot: dataRoot).read(id: TurnProgram.id) {
+            out = try await ask(current)
+            grown = out?["returned"]?.objectValue?["grown"] != .bool(false)
+        }
+        if !grown { out = try await ask(seed()) }
+        guard out?["status"] == .string("ok"), let raw = out?["returned"]?.objectValue?["care"]?.stringValue,
+              let id = UUID(uuidString: raw) else {
+            let why = out?["error"]?.objectValue?["message"]?.stringValue ?? out?["detail"]?.stringValue
+            throw PersistenceCoreError.ioFailure(why ?? "chooseHour did not return a care ID.")
+        }
+        return id
+    }
+
     public static func seed() throws -> AbilityStore.File {
         try AbilityStore.decode(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/abilities/turn.js"))
     }
@@ -71,10 +91,10 @@ public enum TurnWeigh {
 
     final class Host: NoEffectsTurnHost {
         func reach(_ name: String, execution: OwnedProgramExecution) async throws -> JSONValue {
-            throw SenseFailure(code: "unknown_reach", message: "weigh and hear receive everything they read; turn.\(name)() belongs to step.")
+            throw SenseFailure(code: "unknown_reach", message: "chooseHour, weigh and hear receive everything they read. turn.\(name)() belongs to step.")
         }
         func doorInput(id: String, given: [JSONValue]) -> Result<[String: JSONValue], OwnedProgramRunner.ScriptError> {
-            .failure(.init(reason: "effects_only", detail: "weigh and hear act on nothing; they return judgment."))
+            .failure(.init(reason: "effects_only", detail: "chooseHour, weigh and hear can only return a judgment."))
         }
     }
 }

@@ -11,7 +11,6 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
     case nonTerminalStatusRefusedTerminalAncestor(handle: String, ancestorHandle: String)
     case directArchiveRequiresGuardedPath(handle: String)
     case queueCreationRequiresQueuePath
-    case pursuitCapReached(open: [String])
     case pursuitCareCanceled(handle: String)
     case pursuitFieldMissing(reason: String)
     case pursuitDossierInvalid(reason: String)
@@ -19,7 +18,6 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
     case notAPursuit(handle: String)
     case vetoRefusedTerminal(handle: String, status: DeskStatus)
     case closeRefusedTerminal(handle: String, status: DeskStatus)
-    case workSessionCapReached(scope: String, limit: Int, handle: String)
     case unknownReservation(reservationId: String, handle: String)
     case reservationAlreadyComplete(reservationId: String, handle: String)
     case workReservationNotReady(handle: String)
@@ -31,20 +29,16 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
     case liveActivityMetadataEmpty(field: String)
     case laneOfUnknown(handle: String, laneOf: String)
     case laneOfSelf(handle: String)
-    case compactionBaseCorrupt(path: String)
     case compactionBaseUnreadable(path: String)
     case compactionRebuildUnavailable
-    case compactionBoundaryUnavailable
     case journalUnavailable(path: String, reason: String)
     case invalidOperation(token: String)
 
-    public static let repairAction = "desk.repair"
-    public static let repairInstruction = "Call desk.repair to recover the readable Desk records."
-    public static let backupInstruction = "Use a verified iCloud Drive → NativeAgent-Backups snapshot. If it contains snapshot.aar, extract it to a new local folder first. Quit NativeAgent, move the current desk folder aside, copy data/desk into the active data root and reopen NativeAgent."
+    public static let backupInstruction = "The user can go back to a copy from before this: Trust → Your data → Copies of me → the copy → Go back to this. Everything since is set aside, not deleted."
 
-    public var needsJournalRepair: Bool {
+    public var closesDesk: Bool {
         switch self {
-        case .compactionBaseCorrupt, .compactionBaseUnreadable, .journalUnavailable: true
+        case .compactionBaseUnreadable, .compactionRebuildUnavailable, .journalUnavailable: true
         default: false
         }
     }
@@ -65,11 +59,8 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
             return "desk: cannot append archive op directly for \(handle)"
         case .queueCreationRequiresQueuePath:
             return "desk: use queue.add to add a step to my queue so its readiness and origin are preserved"
-        case .pursuitCapReached(let open):
-            return "desk: cap reached — \(open.count) open self-pursuits already (max \(DeskStore.maxOpenAgentPursuits)): "
-                + open.joined(separator: ", ") + "; close or abandon one before opening or reopening another"
         case .pursuitCareCanceled(let handle):
-            return "desk: \(handle), a pursuit of this care, was canceled (the user's veto or let go); a canceled care is not taken up again"
+            return "desk: \(handle), a pursuit of this care, was refused by the user; a refused care is not taken up again"
         case .pursuitFieldMissing(let reason):
             return "desk: pursuit refused — \(reason)"
         case .pursuitDossierInvalid(let reason):
@@ -83,8 +74,6 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
         case let .closeRefusedTerminal(handle, status):
             return "desk: cannot close \(handle) — it is already terminal (status \(status.rawValue)); "
                 + "reopen it first if the recorded outcome is wrong"
-        case let .workSessionCapReached(scope, limit, handle):
-            return "desk: work-session cap reached — \(scope) limit \(limit) for \(handle) already met today"
         case let .unknownReservation(reservationId, handle):
             return "desk: no reservation \(reservationId) on \(handle); reserve the slot before completing it"
         case let .reservationAlreadyComplete(reservationId, handle):
@@ -112,16 +101,12 @@ public enum DeskError: Error, LocalizedError, Sendable, Equatable {
             return "desk: cannot link \(handle) to laneOf \(laneOf) — no live item has that handle"
         case .laneOfSelf(let handle):
             return "desk: \(handle) cannot be its own laneOf parent"
-        case .compactionBaseCorrupt(let path):
-            return "The Desk's compacted state at \(path) could not be decoded. " + Self.repairInstruction
         case .compactionBaseUnreadable(let path):
-            return "The Desk's compacted state at \(path) could not be read. " + Self.repairInstruction
+            return "The Desk's compacted state at \(path) could not be read."
         case .compactionRebuildUnavailable:
             return "The Desk's compacted state cannot be read or rebuilt. " + Self.backupInstruction
-        case .compactionBoundaryUnavailable:
-            return "Desk repair cannot determine which journal records were already folded into the compacted state. " + Self.backupInstruction
         case let .journalUnavailable(path, reason):
-            return "The Desk journal at \(path) is unavailable. \(reason) " + Self.repairInstruction
+            return "The Desk journal at \(path) is unavailable. \(reason)"
         case .invalidOperation(let token):
             return "desk: \(token) does not encode a complete current operation; no journal row was written. Repair its arguments at the mutation owner."
         }

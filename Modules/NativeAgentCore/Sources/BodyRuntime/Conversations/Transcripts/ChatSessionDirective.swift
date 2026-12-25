@@ -52,8 +52,7 @@ public enum ChatSessionDirective {
               record.deliveredAt == nil else { return nil }
         let directive = record.directive.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !directive.isEmpty else { return nil }
-        let formatter = ISO8601DateFormatter()
-        guard let created = formatter.date(from: record.createdAt) else {
+        guard let created = NativeTimestampFormat.parsePlainISO8601(record.createdAt) else {
             throw SessionTranscriptError(
                 errorDescription: "The session directive's creation time is invalid. Repair the saved directive before delivery.")
         }
@@ -73,7 +72,7 @@ public enum ChatSessionDirective {
               var record = try load(dataRoot: dataRoot, sessionID: sessionID),
               record.deliveredAt == nil else { return }
         if let expectedDirective, record.directive.trimmingCharacters(in: .whitespacesAndNewlines) != expectedDirective { return }
-        record.deliveredAt = ISO8601DateFormatter().string(from: now)
+        record.deliveredAt = NativeTimestampFormat.plainZulu(now)
         let data = try JSONEncoder().encode(record)
         try DurableFiles.writeDataAtomicDurable(data, to: url)
     }

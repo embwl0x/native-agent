@@ -14,23 +14,6 @@ public struct BotEventRouter: Sendable {
 
     @discardableResult
     public func deliver(_ event: BotIncomingEvent, scope: BotRunScope) async throws -> [UUID] {
-        do { return try await deliverChecked(event, scope: scope) }
-        catch {
-            RepairOwed.owe(dataRoot, id: "bot-event-admission:" + event.id, kind: .run,
-                evidence: [.init(source: "slack/inbound_delivery_journal.json", id: event.id)],
-                operation: "bots.event.admission:" + event.id,
-                owner: "bots/definitions, run-queue.json and last-events.json",
-                words: """
-                    Helper event \(event.id) from \(event.source.label) in \(event.target) was not fully recorded: \(error). Its accepted \
-                    input remains in slack/inbound_delivery_journal.json. Inspect accepted run-queue requests before repairing the wake \
-                    record; do not admit the event again to replace missing evidence.
-                    """,
-                lever: "Repair the named helper storage and reconcile its retained queue receipt.")
-            throw error
-        }
-    }
-
-    private func deliverChecked(_ event: BotIncomingEvent, scope: BotRunScope) async throws -> [UUID] {
         let definitions = try BotDefinitionStore(dataRoot: dataRoot).list()
         let matched = definitions.filter { bot in
             guard bot.automaticHold == nil, let trigger = bot.eventTrigger else { return false }
@@ -40,51 +23,38 @@ public struct BotEventRouter: Sendable {
         let store = BotEventStore(dataRoot: dataRoot)
         let queue = BotRunQueue(dataRoot: dataRoot)
         let refusal = await unattendedRefusal()
+        let context = "\(event.source.label) message from \(event.verifiedUserID) in \(event.target):\n\(event.text)"
+        let summary = event.summary
         var woken: [UUID] = []
+        var failures: [String] = []
         for bot in matched {
+            try Task.checkCancellation()
+            var record = BotEventRecord(source: event.source, target: event.target, summary: summary, outcome: .held)
             if let refusal {
-                try store.record(BotEventRecord(source: event.source, target: event.target,
-                    summary: event.summary, outcome: .held,
-                    detail: refusal.objectValue?["detail"]?.stringValue), bot: bot.id)
-                continue
-            }
-            let context = Self.context(event)
-            let receipt: BotRunReceipt
-            do {
-                receipt = try queue.enqueue(bot: bot.id, context: context, origin: .event,
-                                            provenance: event.provenance, eventID: event.id, steeringSources: [], scope: scope)
-            } catch {
-                let admissionError = error
+                record.detail = refusal.objectValue?["detail"]?.stringValue
+            } else {
                 do {
-                    try store.record(BotEventRecord(source: event.source, target: event.target,
-                        summary: event.summary, outcome: .notRun,
-                        detail: "Helper admission failed: \(admissionError)"), bot: bot.id)
-                } catch {
-                    throw StandingBotsError.corruptStore("""
-                        Helper admission failed for \(bot.id): \(admissionError). Its wake record also failed: \(error). Inspect the queue and \
-                        repair the named storage before reconciling this event.
-                        """)
+                    let receipt = try queue.enqueue(bot: bot.id, context: context, origin: .event,
+                        provenance: event.provenance, eventID: event.id, steeringSources: [], scope: scope)
+                    let held = receipt.accepted || receipt.joined
+                    record.outcome = held ? .queued : .notRun
+                    record.requestID = held ? receipt.runID : nil
+                    record.detail = receipt.accepted ? nil : receipt.joined ? "Held for the run already waiting, with the events before it." : receipt.reason
+                    if receipt.accepted { woken.append(bot.id) }
+                } catch is CancellationError { throw CancellationError() }
+                catch {
+                    record.outcome = .notRun
+                    record.detail = "Helper admission failed: \(error)"
+                    failures.append("Helper admission failed for \(bot.id): \(error)")
                 }
-                throw admissionError
             }
-            let held = receipt.accepted || receipt.joined
-            do {
-                try store.record(BotEventRecord(source: event.source, target: event.target,
-                    summary: event.summary, outcome: held ? .queued : .notRun,
-                    detail: receipt.accepted ? nil : receipt.joined ? "Held for the run already waiting, with the events before it." : receipt.reason,
-                    requestID: held ? receipt.runID : nil), bot: bot.id)
-            } catch {
-                throw StandingBotsError.corruptStore("""
-                    Helper wake record unavailable for \(bot.id), request \(receipt.runID): \(error). The queue retains any accepted \
-                    request; repair last-events.json without repeating admission.
-                    """)
+            do { try store.record(record, bot: bot.id) }
+            catch {
+                let request = record.requestID.map { ", request \($0)" } ?? ""
+                failures.append("Helper wake record unavailable for \(bot.id)\(request): \(error). Repair last-events.json without repeating admission.")
             }
-            if receipt.accepted { woken.append(bot.id) }
         }
+        if !failures.isEmpty { throw StandingBotsError.corruptStore(failures.joined(separator: "\n")) }
         return woken
-    }
-
-    static func context(_ event: BotIncomingEvent) -> String {
-        "\(event.source.label) · \(event.target)\n\(event.summary)\nFrom \(event.verifiedUserID) in \(event.target):\n\(event.text)"
     }
 }

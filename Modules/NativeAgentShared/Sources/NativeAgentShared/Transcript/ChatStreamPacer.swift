@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `ChatStreamPacer.swift` | Shared timing, reveal and settlement of streaming paragraphs |
+// Blueprint: | `ChatStreamPacer.swift` | How much of a growing answer stands: at the Mac's word rate, or, where words come some at a time (`TranscriptArrival`), what has come spread evenly until the next is due |
 
 @MainActor
 public final class ChatStreamPacer {
@@ -13,8 +13,18 @@ public final class ChatStreamPacer {
     private var budget = 0.0
     private var lastTick: TimeInterval?
     private var waitingAtLastTick = false
+    private var spread = Spread()
+
+    private struct Spread {
+        var target = 0
+        var from = 0
+        var since: TimeInterval = 0
+        var lasts: TimeInterval = 1
+    }
 
     public init() {}
+
+    init(shown: Int) { self.shown = shown }
 
     static func multiplier(backlog: Int) -> Double {
         let buffered = Double(backlog)
@@ -49,6 +59,29 @@ public final class ChatStreamPacer {
             budget = 0
         }
         if gap > 0 { waitingAtLastTick = shown < target }
+        return shown
+    }
+
+    func advance(_ text: String, now: TimeInterval, maxLagBytes: Int, arrival: TranscriptArrival) -> Int {
+        let utf8 = text.utf8
+        let target = utf8.count
+        guard shown >= 0 else {
+            shown = target
+            spread = Spread(target: target, from: target, since: now, lasts: arrival.due.lowerBound)
+            return shown
+        }
+        shown = min(shown, target)
+        if target != spread.target {
+            if target - shown > maxLagBytes {
+                shown = Self.boundary(utf8, atOrAfter: target - Self.bufferBytes, limit: target)
+            }
+            let due = arrival.due
+            let gap = spread.target == 0 ? due.lowerBound : min(max(now - spread.since, due.lowerBound), due.upperBound)
+            spread = Spread(target: target, from: shown, since: now, lasts: gap)
+        }
+        let part = min(1, max(0, now - spread.since) / spread.lasts)
+        let reach = min(target, max(spread.from + 1, spread.from + Int((Double(target - spread.from) * part).rounded(.up))))
+        while shown < reach { shown = Self.wordEnd(utf8, from: shown, limit: target) }
         return shown
     }
 

@@ -4,7 +4,7 @@ import SenseCore
 import Synchronization
 import NativeAgentShared
 import MacNerves
-// Blueprint: | `DoctorRuntime.swift` | Frozen repair admission, cancellation, rechecks and obligations |
+// Blueprint: | `DoctorRuntime.swift` | Frozen repair admission, cancellation and rechecks |
 
 public protocol EngineDoctorPlatformPort: Sendable {
     var doctorEngine: NativeAgentEngine { get }
@@ -65,71 +65,54 @@ public struct DoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
                 liveRepairs[check.id] = action
             }
         }
-        var repairReceipts: [CheckResult] = []
-        var settledRepairIDs: Set<String> = []
+        var attempts: [String: DoctorRepairAttempt] = [:]
         if ownsRepair {
             try Task.checkCancellation()
-            let coreIDs = DoctorSafeRepairPolicy.executableCoreIDs(for: checks)
-            await DoctorReadout.recordReadings(checks.filter { DoctorSafeRepairPolicy.isAdverse($0.status) }.map {
-                $0.settled(liveAvailable: liveRepairs[$0.id] != nil, coreAvailable: coreIDs.contains($0.id))
-            }, dataRoot: self.dataRoot)
             for id in DoctorSafeRepairPolicy.checkIDs(for: checks, executableLiveIDs: Set(liveRepairs.keys), scope: repairScope)
                 where checkID == nil || checkID == id {
                 try Task.checkCancellation()
                 guard let index = checks.firstIndex(where: { $0.id == id }) else { continue }
-                let before = checks[index]
-                var receipt: String
-                var actionCompleted = true
-                do {
-                    if let action = liveRepairs[id] {
-                        if id == "icloud_bridge_state" {
-                            _ = await impl.runCheck(id: id, repair: true, scope: repairScope)
-                        }
-                        let attempt = try await action.run()
-                        receipt = attempt.detail
-                        actionCompleted = attempt.completed
-                    } else if let result = await impl.runCheck(id: id, repair: true, scope: repairScope) {
-                        actionCompleted = result.repairApplied == true
-                        receipt = result.receipt ?? (id == "oauth_token_expiry"
-                            ? result.detail : result.repair ?? "Repair attempted; no completion receipt returned.")
-                        if id == "oauth_token_expiry" {
-                            checks[index] = result
-                        } else {
-                            checks[index] = await impl.runCheck(id: id, repair: false, scope: repairScope) ?? result
-                        }
-                    } else {
-                        continue
-                    }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    receipt = "Repair failed: \(safeDoctorDetail(error.localizedDescription))"
-                    actionCompleted = false
-                }
-                if liveRepairs[id] != nil {
+                if let action = liveRepairs[id] {
+                    do { attempts[id] = try await action.run() }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { attempts[id] = .unverified("Repair failed: \(error.localizedDescription)") }
                     if id == "icloud_bridge_state" {
                         if let verified = await impl.runCheck(id: id, repair: false, scope: repairScope) { checks[index] = verified }
                     } else if let verified = await liveDoctorCheck(id: id) { checks[index] = verified }
+                } else if let result = await impl.runCheck(id: id, repair: true, scope: repairScope) {
+                    let receipt = result.receipt ?? (id == "oauth_token_expiry"
+                        ? result.detail : result.repair ?? "Repair attempted; no completion receipt returned.")
+                    attempts[id] = result.repairApplied == true ? .completed(receipt) : .unverified(receipt)
+                    if id == "oauth_token_expiry" {
+                        checks[index] = result
+                    } else {
+                        checks[index] = await impl.runCheck(id: id, repair: false, scope: repairScope) ?? result
+                    }
                 }
-                let verified = checks[index]
-                let text = safeDoctorDetail(receipt)
-                nativeLog("[Doctor repair] %@: %@; recheck=%@", id, text, verified.status)
-                checks[index].receipt = text
-                checks[index].repairApplied = actionCompleted
-                var repairReceipt = checks[index]
-                repairReceipt.title = before.title
-                repairReceipt.detail = text
-                repairReceipt.repair = nil
-                repairReceipts.append(repairReceipt)
-                if ["ok", "off", "not needed"].contains(verified.status) {
-                    await settle { await DoctorReadout.recordReadings([verified], dataRoot: dataRoot) }
-                    settledRepairIDs.insert(id)
+            }
+            let prefix = DoctorLoopRecovery.checkPrefix
+            if attempts.keys.contains(where: { $0 == DoctorLoopHealth.doctorCheckID || $0.hasPrefix(prefix) }) {
+                let reading = await doctorBackgroundLoopReadings()
+                if let index = checks.firstIndex(where: { $0.id == DoctorLoopHealth.doctorCheckID }) { checks[index] = reading.aggregate }
+                var fresh = reading.details
+                let first = checks.firstIndex { $0.id.hasPrefix(prefix) } ?? checks.endIndex
+                for row in checks where row.id.hasPrefix(prefix) && attempts[row.id] != nil && !fresh.contains(where: { $0.id == row.id }) {
+                    fresh.append(.unread(source: "Background loops", id: row.id, title: row.title,
+                        detail: "I couldn't verify this loop after repair. " + reading.aggregate.detail))
                 }
+                checks.removeAll { $0.id.hasPrefix(prefix) }
+                checks.insert(contentsOf: fresh, at: first)
             }
         }
         let executable = DoctorSafeRepairPolicy.executableCoreIDs(for: checks)
         for index in checks.indices {
-            let row = checks[index]
+            var row = checks[index]
+            if let attempt = attempts[row.id] {
+                let text = safeDoctorDetail(attempt.detail)
+                nativeLog("[Doctor repair] %@: %@; recheck=%@", row.id, text, row.status)
+                row.receipt = text
+                row.repairApplied = attempt.completed
+            }
             var liveAvailable = false
             if row.id.hasPrefix("live.") || row.id == "icloud_bridge_state", DoctorSafeRepairPolicy.isAdverse(row.status) {
                 if ownsRepair {
@@ -141,22 +124,16 @@ public struct DoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
             checks[index] = row.settled(liveAvailable: liveAvailable, coreAvailable: executable.contains(row.id))
         }
         try Task.checkCancellation()
-        await DoctorReadout.recordReadings(checks.filter { !settledRepairIDs.contains($0.id) }, dataRoot: dataRoot)
-        let status = try await DoctorFacade.statusChecks(dataRoot: dataRoot, approvals: port.doctorEngine.approvals,
+        let status = try await DoctorFacade.statusChecks(dataRoot: dataRoot,
             repairDesk: ownsRepair && repairScope == .button && (checkID == nil || checkID == "status.desk_attention"),
             stuckReason: DeskPageContent.stuckReason, safeDetail: Self.safeDetail)
         checks += status.checks
-        let repaired = status.repaired || DoctorSafeRepairPolicy.appliedRepairCount(in: repairReceipts) > 0
+        let repaired = status.repaired || attempts.values.contains(where: \.completed)
         do {
             try Task.checkCancellation()
-            let rows = await DoctorReadout.repairProjection(checks, dataRoot: dataRoot)
+            _ = await MaintenanceBackgroundWork(port: EngineBackgroundWorkPort()).fileDoctorAsk(dataRoot: dataRoot, rows: checks)
             try Task.checkCancellation()
-            if !rows.contains(where: { $0.id == "doctor.repair_store" }) {
-                _ = await MaintenanceBackgroundWork(port: EngineBackgroundWorkPort())
-                    .fileDoctorAsk(dataRoot: dataRoot, rows: rows)
-            }
-            try Task.checkCancellation()
-            return DoctorReport(status: DoctorReadout.doctorRollup(rows.map(\.status)), repaired: repaired, checks: rows)
+            return DoctorReport(status: DoctorReadout.doctorRollup(checks.map(\.status)), repaired: repaired, checks: checks)
         } catch is CancellationError where status.repaired {
             return DoctorReport(status: "unmeasured", repaired: true, checks: checks)
         }
@@ -172,17 +149,12 @@ public struct DoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
         case "live.providers": return await providerDoctorCoverageCheck()
         case "live.search": return await searchDoctorCoverageCheck(probe: true)
         case "live.telegram": return await telegramDoctorCoverageCheck()
-        case "live.background_loops": return await self.doctorBackgroundLoopsCheck()
         case "live.bridges": return await bridgesDoctorCoverageCheck()
         case "live.agent_connections": return await self.doctorAgentConnectionsCheck(refresh: true)
         case "live.memory": return await memoryDoctorCoverageCheck()
         case "live.inspector_feed": return await self.doctorInspectorCheck()
         case "live.embedding_download": return await self.doctorEmbeddingDownloadCheck()
-        default:
-            if id.hasPrefix("live.background_loop.") {
-                return await self.doctorBackgroundLoopChecks().first { $0.id == id }
-            }
-            return nil
+        default: return nil
         }
     }
 
@@ -191,12 +163,11 @@ public struct DoctorRuntime<Port: EngineDoctorPlatformPort>: Sendable {
         for index in checks.indices where DoctorSafeRepairPolicy.isAdverse(checks[index].status) {
             let row = checks[index]
             let available = await self.doctorLiveRepair(for: row, scope: .button)?.checkID == row.id
-            checks[index].repair = available ? "Press Repair in Diagnostics → Health checks to retry this live service." : nil
+            checks[index].repair = available ? "Press Repair in Diagnostics → Checks to retry this live service." : nil
             checks[index].human_action = row.recoveryAction()
             checks[index].repair_available = available
             checks[index].owner = DoctorOwner.of(row, repairAvailable: available)
         }
-        await DoctorReadout.recordReadings(checks, dataRoot: dataRoot)
         return checks
     }
 

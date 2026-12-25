@@ -10,19 +10,25 @@ struct MobileDemandFacePage: View {
     private let sync = iCloudSyncEngine.shared
 
     var body: some View {
-        AlivePage(title: item) {
+        AlivePage(title: title) {
             FaceItemView(item: item, door: door.scoped(to: item), reader: door, session: sync.pageSessions.page(page + "/" + item), leaf: { block in
-                if block.isTableSlice { AnyView(MobileTableSlice(block: block) { pushed = $0 }) }
-                else { AnyView(Text(block.alt ?? PartFace.Block.updateNote).foregroundStyle(AlivePalette.secondary)) }
+                MobileFaceRows.leaf(block) { pushed = $0 }
             })
         }
         .navigationDestination(item: $pushed) { $0.view }
     }
 
-    private var door: ClosureFaceDoor {
-        MobileRemoteFaceDoor.make(page: page) { link in
-            if let target = MobileFaceDestination(link) { pushed = target }
-            else if let words = router.follow(link) { SystemToastCenter.shared.push(info: words) }
+    private var title: String {
+        let link = "page:" + page + "/" + item
+        if let row = sync.faces[page]?.face?.allRows.first(where: { $0.open == link || $0.id == item }) { return row.title }
+        let cards = page == "desk" ? MobileDeskBoard.standingTable?.cards ?? [:] : [:]
+        for case .object(let facts) in cards.values where facts["alias"]?.stringValue == item {
+            if let title = facts["title"]?.stringValue { return title }
         }
+        return sync.faces[page]?.face?.title ?? QuietToolPage.page(named: page)?.title ?? "On your Mac"
+    }
+
+    private var door: ClosureFaceDoor {
+        MobileRemoteFaceDoor.make(page: page) { link in router.open(link) { pushed = $0 } }
     }
 }

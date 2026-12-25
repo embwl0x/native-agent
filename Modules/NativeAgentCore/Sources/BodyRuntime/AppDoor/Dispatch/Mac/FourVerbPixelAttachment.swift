@@ -2,8 +2,6 @@ import Foundation
 import Synchronization
 import MacNerves
 import CoreGraphics
-import ImageIO
-import UniformTypeIdentifiers
 import MindCore
 import PersistenceCore
 import NativeAgentCore
@@ -12,12 +10,9 @@ import DeskCore
 import NativeAgentShared
 import SenseCore
 import CoreFoundation
-// Blueprint: | `FourVerbPixelAttachment.swift` | Crop before deduplication; bounded JPEGs retain capture provenance; a requested picture ends in one `Verdict`: attached, unchanged or unavailable with its reason; an act's comparable pictures say where the picture changed (its nearest clear change from the act's point), or that it differs only faintly or not at all at the sampled resolution, and crop the picture to a clear change, as evidence, never verification |
+// Blueprint: | `FourVerbPixelAttachment.swift` | Crop before deduplication; a picture retains its capture provenance; a requested picture ends in one `Verdict`: attached, unchanged or unavailable with its reason; an act's comparable pictures say where the picture changed (its nearest clear change from the act's point), or that it differs only faintly or not at all at the sampled resolution, and crop the picture to a clear change, as evidence, never verification |
 
 final class FourVerbPixelAttachment: Sendable {
-    static let maxLongSide = 1024
-    static let maxBytes = 150_000
-
     let turn: Turn
     let invocation: ChatToolInvocation
     let part: String?
@@ -262,7 +257,7 @@ final class FourVerbPixelAttachment: Sendable {
                 The text read above retains its stated coverage. \(recovery)
                 """)
         }
-        guard invocation.imageSink != nil else {
+        guard let sink = invocation.imageSink else {
             return .unavailable("image_delivery_unavailable", """
                 Pixels (\(why)): image_delivery_unavailable. This call cannot carry an image. The text read above retains its stated coverage; \
                 request pixels from a model turn's call if an image is needed.
@@ -288,12 +283,11 @@ final class FourVerbPixelAttachment: Sendable {
         let key = state.window + "|" + (region?.name ?? "")
         let geometryKey = [source.origin.x, source.origin.y, source.logicalSize.width, source.logicalSize.height]
             .map { String($0) }.joined(separator: "|")
-        let size = Self.rasterSize(source.image, longSide: Self.maxLongSide)
-        guard var fingerprintBytes = Self.pixelBytes(source.image, width: size.width, height: size.height) else {
-            return .unavailable("image_undecodable", "Pixels (\(why)): the masked region could not be read.")
+        guard let picture = LocalToolImage.picture(source.image, points: max(source.logicalSize.width, source.logicalSize.height),
+                                                   within: sink.limit) else {
+            return .unavailable("image_undecodable", "Pixels (\(why)): the picture could not be drawn; none was attached.")
         }
-        fingerprintBytes.append(contentsOf: "|\(source.image.width)x\(source.image.height)|\(geometryKey)".utf8)
-        let fingerprint = SHA256Hex.of(fingerprintBytes)
+        let fingerprint = SHA256Hex.of(picture.data + Data("|\(source.image.width)x\(source.image.height)|\(geometryKey)".utf8))
         let execution = forced ? nil : turn.execution
         if let attached = execution?.attachedPixelFrame(window: key, fingerprint: fingerprint),
            let previous = MacImageFrames.frame(attached.frameID, turn: turn) {
@@ -309,31 +303,29 @@ final class FourVerbPixelAttachment: Sendable {
             return .delivered("Pixels (\(why)): \(scope) is unchanged. " + LocalToolImage.replyHint(attached.imageID) + " " + frame.words,
                 unchanged: true)
         }
-        guard let jpeg = Self.boundedJPEG(source.image) else {
-            return .unavailable("image_too_large", "Pixels (\(why)): the image could not be fitted under \(Self.maxBytes / 1000) KB; none was attached.")
-        }
         let parts = state.window.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
         let app = parts.count > 1 && !parts[1].isEmpty ? parts[1] : parts.first ?? "the window"
         let title = parts.count > 2 && !parts[2].isEmpty && parts[2] != app ? " “" + parts[2] + "”" : ""
         let name = LocalToolImage.screenshotName(of: app + title + (region.map { ", " + $0.name } ?? ""), source: key)
-        let delivered = LocalToolImage.deliverPNG(jpeg.data, name: name, id: state.frameID,
-            width: jpeg.width, height: jpeg.height, mediaType: "image/jpeg", sink: invocation.imageSink)
+        let delivered = LocalToolImage.deliver(picture, name: name, id: state.frameID, sink: sink)
         let reply = ToolResult(delivered)
         guard case .object(let result) = delivered, reply.said("ok"), reply.status == result["status"]?.stringValue else {
             if let cause = reply.failure { return .unavailable("image_delivery_failed", "Pixels (\(why)): \(cause) No image was attached.") }
             return .unavailable("image_delivery_unconfirmed", "Pixels (\(why)): the image delivery verdict was unreadable. No attachment was confirmed.")
         }
+        guard result["image_pixels"] == .bool(true) else {
+            return .unavailable("no_vision", result["note"]?.stringValue ?? "Picture kept as \(state.frameID).")
+        }
         let placement = state.background ? "captured where it sits, nothing raised" : "the front window as shown"
         let attached = """
-            Pixels attached (\(why)): one \(jpeg.width)×\(jpeg.height) JPEG, \(max(1, jpeg.data.count / 1000)) KB, of \(scope) (\(placement)). \
-            It follows this result. \(LocalToolImage.replyHint(state.frameID))
+            Pixels attached (\(why)): \(scope) (\(placement)). \(LocalToolImage.replyHint(state.frameID))
             """
         let bounds = MacAXFrame(x: source.origin.x, y: source.origin.y, w: source.logicalSize.width, h: source.logicalSize.height)
-        let said = forAct ? Self.actClause(state.frameID, width: jpeg.width, height: jpeg.height, area: region?.name,
+        let said = forAct ? Self.actClause(state.frameID, width: picture.width, height: picture.height, area: region?.name,
             bounds: bounds) : attached
         guard source.logicalSize.width > 0, source.logicalSize.height > 0 else { return .delivered(said) }
         let frame = MacImageFrames.remember(MacScreenViewGeometry(bounds: bounds,
-            pixelWidth: jpeg.width, pixelHeight: jpeg.height, capture: state.capture), id: state.frameID, turn: turn, makeDefault: !forAct)
+            pixelWidth: picture.width, pixelHeight: picture.height, capture: state.capture), id: state.frameID, turn: turn, makeDefault: !forAct)
         state.imageFrame = frame.fields
         turn.execution?.notePixelsAttached(window: key, fingerprint: fingerprint, frameID: state.frameID, image: name)
         return .delivered(forAct ? said : attached + " " + frame.words)
@@ -346,12 +338,6 @@ final class FourVerbPixelAttachment: Sendable {
         func n(_ value: Double) -> String { value == value.rounded() ? String(Int(value)) : String(format: "%.1f", value) }
         let scale = Double(width) / b.w
         return said + ", screen (\(n(b.x)), \(n(b.y))) \(n(b.w))×\(n(b.h))" + (abs(scale - 1) < 0.01 ? "" : ", \(n(scale)) px per point") + "."
-    }
-
-    private static func rasterSize(_ image: CGImage, longSide: Int) -> (width: Int, height: Int) {
-        let scale = min(1, Double(longSide) / Double(max(image.width, image.height)))
-        return (max(1, Int((Double(image.width) * scale).rounded())),
-                max(1, Int((Double(image.height) * scale).rounded())))
     }
 
     private static func pixelBytes(_ image: CGImage, width: Int, height: Int) -> Data? {
@@ -406,33 +392,5 @@ final class FourVerbPixelAttachment: Sendable {
         }
         if clear.left <= clear.right { return .changed(area(clear), nearest: nearest?.cell) }
         return faint.left <= faint.right ? .faint(area(faint)) : .unchanged
-    }
-
-    static func boundedJPEG(_ image: CGImage) -> (data: Data, width: Int, height: Int)? {
-        let longest = max(image.width, image.height)
-        guard longest > 0, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        var side = min(maxLongSide, longest)
-        while side > 0 {
-            let (width, height) = rasterSize(image, longSide: side)
-            guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
-                                          bytesPerRow: 0, space: space,
-                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-            context.interpolationQuality = .high
-            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-            guard let scaled = context.makeImage() else { return nil }
-            for quality in [0.8, 0.65, 0.5, 0.4] {
-                let encoded = NSMutableData()
-                guard let destination = CGImageDestinationCreateWithData(
-                    encoded, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
-                CGImageDestinationAddImage(destination, scaled,
-                    [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
-                if CGImageDestinationFinalize(destination), encoded.length > 0, encoded.length <= maxBytes {
-                    return (encoded as Data, width, height)
-                }
-            }
-            guard side >= 128 else { return nil }
-            side = side * 3 / 4
-        }
-        return nil
     }
 }

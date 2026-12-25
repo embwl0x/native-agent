@@ -13,9 +13,8 @@ import AVFAudio
 extension MacSyncEngine {
     func readSnapshotSources(
         _ pass: MacSyncSnapshotPass, api: NativeAgentEngine,
-        includeHeavySnapshots: Bool, includeTranscriptSnapshots: Bool
-    ) async throws -> MacSyncSnapshotReads {
-        async let sessionsTask = api.transcripts.list()
+        includeHeavySnapshots: Bool
+    ) async -> MacSyncSnapshotReads {
         async let healthTask = api.doctor.readHealth()
         async let memProposalsTask = api.pendingMemoryProposals()
         async let organismTask = self.organismLivingStatusSnapshot()
@@ -33,23 +32,12 @@ extension MacSyncEngine {
             return try await api.providers.list()
         }()
 
-        func recordFetchFailure(_ label: String, _ error: Error) { pass.recordFetchFailure(label, error) }
-        func recordGroupSkip(_ label: String, _ reason: String) { pass.recordGroupSkip(label, reason) }
-
         var connectors: [MobileConnectorSnapshot]?
         var toolCatalog: [MobileToolCatalogRecord]?
-        var sessions: [ChatSession]?
-        do { sessions = try await sessionsTask } catch {
-            recordFetchFailure("sessions", error)
-            recordGroupSkip("pinned_chat_sessions", "sessions unavailable: \(error.localizedDescription)")
-            if includeTranscriptSnapshots {
-                recordGroupSkip("chat_transcripts", "sessions unavailable: \(error.localizedDescription)")
-            }
-        }
         var health: RuntimeHealth?
-        do { health = try await healthTask } catch { recordFetchFailure("health", error) }
+        do { health = try await healthTask } catch { pass.recordFetchFailure("health", error) }
         var memProposals: DeviceSyncSnapshotRows?
-        do { memProposals = try await memProposalsTask } catch { recordFetchFailure("memory_proposals", error) }
+        do { memProposals = try await memProposalsTask } catch { pass.recordFetchFailure("memory_proposals", error) }
         var organismLivingStatus = await organismTask
         let (overview, deskItems, approvals, inbox) = await overviewTask
         if let deskItems, overview.unavailable.isEmpty {
@@ -65,28 +53,23 @@ extension MacSyncEngine {
         )
         var providers: (providers: DeviceSyncSnapshotRows, routing: ProviderRoutingSnapshot)?
         if includeHeavySnapshots {
-            do { connectors = try await connectorsTask } catch { recordFetchFailure("connectors", error) }
+            do { connectors = try await connectorsTask } catch { pass.recordFetchFailure("connectors", error) }
             do { toolCatalog = try await toolCatalogTask } catch {
-                recordFetchFailure("tools_snapshot", error)
+                pass.recordFetchFailure("tools_snapshot", error)
             }
-            do { providers = try await providersTask } catch { recordFetchFailure("providers", error) }
+            do { providers = try await providersTask } catch { pass.recordFetchFailure("providers", error) }
         }
-        return MacSyncSnapshotReads(sessions: sessions, health: health, memProposals: memProposals,
-            organismLivingStatus: organismLivingStatus, overview: overview, deskItems: deskItems,
+        return MacSyncSnapshotReads(health: health, memProposals: memProposals,
+            organismLivingStatus: organismLivingStatus, overview: overview,
             approvals: approvals, inbox: inbox, connectors: connectors, toolCatalog: toolCatalog, providers: providers)
     }
 
     func writeWorkSnapshots(
-        _ reads: MacSyncSnapshotReads, _ pass: MacSyncSnapshotPass, api: NativeAgentEngine, repairFiles: Set<String>
-    ) async throws {
+        _ reads: MacSyncSnapshotReads, _ pass: MacSyncSnapshotPass, api: NativeAgentEngine
+    ) async {
         let snapshotDir = pass.snapshotDir
         let (overview, toolCatalog) = (reads.overview, reads.toolCatalog)
         let (approvals, inbox) = (reads.approvals, reads.inbox)
-        func recordFetchFailure(_ label: String, _ error: Error) { pass.recordFetchFailure(label, error) }
-        func recordGroupSkip(_ label: String, _ reason: String) { pass.recordGroupSkip(label, reason) }
-        func writeData(_ data: Data, to filename: String) async {
-            await publish(.built(data), to: filename)
-        }
         func write<T: Encodable & Sendable>(_ value: T, to filename: String) async { await passWrite(value, to: filename, pass) }
         func publish(_ build: SnapshotGroupBuild, to filename: String) async { await passPublish(build, to: filename, pass) }
 
@@ -94,7 +77,7 @@ extension MacSyncEngine {
         do {
             let mobileOverview = try await MobileSnapshotBuilder.shared.state(
                 overview, storedAt: snapshotDir.appendingPathComponent("work_overview.json"),
-                rebuilding: repairFiles.contains("work_overview.json"), clock: MobileSnapshotBuilder.CapturedClock.self,
+                rebuilding: pass.repairFiles.contains("work_overview.json"), clock: MobileSnapshotBuilder.CapturedClock.self,
                 retainingClocks: {
                     $0.capturedAt = $1.capturedAt
                 }, stamp: { value, previous, now in
@@ -108,7 +91,7 @@ extension MacSyncEngine {
                     value.capturedAt = NativeTimestampFormat.fractionalZulu(changedAt)
                 })
             await publish(await MobileSnapshotBuilder.shared.encodeOverview(mobileOverview), to: "work_overview.json")
-        } catch { recordFetchFailure("work_overview", error) }
+        } catch { pass.recordFetchFailure("work_overview", error) }
         if let toolCatalog { await write(toolCatalog, to: "tools_snapshot.json") }
         async let personalityFetch: PersonalityProfile? = {
             do { return try await api.persona.loadProfile() } catch {
@@ -123,23 +106,26 @@ extension MacSyncEngine {
             approvalsData,
             inboxData
         )
-        do { await writeData(try await api.trust.snapshotData(), to: "trust_policy.json") }
-        catch { recordFetchFailure("trust_policy", error) }
+        do { await publish(.built(try await api.trust.snapshotData()), to: "trust_policy.json") }
+        catch { pass.recordFetchFailure("trust_policy", error) }
         do {
             await write(try await api.macIntegration.macIntegrationPermissionsSnapshot(), to: "mac_integration_permissions.json")
         } catch {
-            recordFetchFailure("mac_integration_permissions", error)
+            pass.recordFetchFailure("mac_integration_permissions", error)
         }
         await write(api.layout.availability, to: "ui_layout.json")
-        let voiceName = VoicePreference.name()
-        let nativeVoice = VoicePreference.nativeVoice(identifier: voiceName)
-        await write(MobileVoicePreference(name: voiceName, quiet: VoicePreference.quiet(),
+        if VoicePreference.hasSharedName(), let policy = try? await api.trust.load() {
+            VoicePreference.separateSharedName(readsWithCloud: VoiceOutputModeSelection.resolve(for: policy) == .openAI)
+        }
+        let voiceName = VoicePreference.nativeName()
+        let nativeVoice = voiceName.flatMap { VoicePreference.nativeVoice(identifier: $0) }
+        await write(MobileVoicePreference(name: voiceName ?? "", quiet: VoicePreference.quiet(),
                     nativeIdentifier: nativeVoice?.identifier, nativeName: nativeVoice?.name, nativeLanguage: nativeVoice?.language),
                     to: "voice_preference.json")
         if let personalityProfile {
             await write(personalityProfile, to: "personality.json")
         } else {
-            recordGroupSkip("personality", "native personality snapshot unavailable")
+            pass.recordGroupSkip("personality", "native personality snapshot unavailable")
         }
         await publish(approvalsRaw, to: "approvals.json")
         await publish(inboxRaw, to: "inbox.json")
@@ -147,21 +133,19 @@ extension MacSyncEngine {
 
     func writeRuntimeSnapshots(
         _ reads: MacSyncSnapshotReads, _ pass: MacSyncSnapshotPass, api: NativeAgentEngine,
-        includeHeavySnapshots: Bool, includeTranscriptSnapshots: Bool, repairFiles: Set<String>
-    ) async throws {
+        includeHeavySnapshots: Bool
+    ) async {
         let snapshotDir = pass.snapshotDir
-        let (connectors, sessions, health) = (reads.connectors, reads.sessions, reads.health)
+        let (connectors, health) = (reads.connectors, reads.health)
         let (organismLivingStatus, memProposals, providers) = (reads.organismLivingStatus, reads.memProposals, reads.providers)
-        func recordFetchFailure(_ label: String, _ error: Error) { pass.recordFetchFailure(label, error) }
-        func recordGroupSkip(_ label: String, _ reason: String) { pass.recordGroupSkip(label, reason) }
-        func writeData(_ data: Data, to filename: String) async {
-            await publish(.built(data), to: filename)
-        }
         func write<T: Encodable & Sendable>(_ value: T, to filename: String) async { await passWrite(value, to: filename, pass) }
         func publish(_ build: SnapshotGroupBuild, to filename: String) async { await passPublish(build, to: filename, pass) }
 
         if includeHeavySnapshots {
-            async let turnSummariesData: Data? = api.trace.summaryData()
+            async let turnSummariesData: SnapshotGroupBuild = {
+                do { return .built(try await api.trace.summaryData()) }
+                catch { return .skipped("turn traces unreadable: \(error.localizedDescription)") }
+            }()
             async let knowledgeGraphData: SnapshotGroupBuild = self.nativeKnowledgeGraphSnapshotData()
             async let runsFetch: [RunRecord]? = {
                 let rows = try? await api.runs.refresh(dataRoot: api.dataRoot)
@@ -170,14 +154,12 @@ extension MacSyncEngine {
                 }
                 return rows
             }()
-            let (turnSummariesRaw, knowledgeGraphRaw, runsAll) = await (
+            let (turnSummaries, knowledgeGraphRaw, runsAll) = await (
                 turnSummariesData,
                 knowledgeGraphData,
                 runsFetch
             )
-            await publish(
-                turnSummariesRaw.map(SnapshotGroupBuild.built) ?? .skipped("turn traces unreadable or incomplete"),
-                to: Self.turnSummariesSnapshotFilename)
+            await publish(turnSummaries, to: Self.turnSummariesSnapshotFilename)
             await publish(knowledgeGraphRaw, to: "knowledge_graph.json")
             if let runsAll {
                 @Sendable func clip(_ raw: String?, _ cap: Int) -> String? {
@@ -209,43 +191,29 @@ extension MacSyncEngine {
                 }
                 await publish(runsData, to: "runs.json")
             } else {
-                recordGroupSkip("runs", "run ledger unavailable or unreadable")
+                pass.recordGroupSkip("runs", "run ledger unavailable or unreadable")
             }
         }
         if let connectors { await write(connectors, to: "connectors.json") }
-        if let sessions {
-            await write(sessions, to: "sessions.json")
-            let navigation = api.transcripts.navigation(for: sessions)
-            await write(navigation, to: "pinned_chat_sessions.json")
-            if includeTranscriptSnapshots {
-                do {
-                    let transcriptSessions = try transcriptSnapshotSessions(from: sessions, navigation: navigation)
-                    let transcripts = try await chatTranscriptSnapshots(for: transcriptSessions, api: api)
-                    await passPublish(.built(transcripts), to: "chat_transcripts.json", pass, alreadyWireBytes: true)
-                } catch {
-                    recordGroupSkip("chat_transcripts", error.localizedDescription)
-                }
-            }
-        }
         if let health {
             do {
                 let mobileHealth = try await MobileSnapshotBuilder.shared.health(
                     health, storedAt: snapshotDir.appendingPathComponent("health.json"),
-                    rebuilding: repairFiles.contains("health.json"))
-                await writeData(mobileHealth, to: "health.json")
-            } catch { recordFetchFailure("health", error) }
+                    rebuilding: pass.repairFiles.contains("health.json"))
+                await publish(.built(mobileHealth), to: "health.json")
+            } catch { pass.recordFetchFailure("health", error) }
         }
-        await publish(await telegramSnapshotData(in: snapshotDir, rebuilding: repairFiles.contains("telegram.json")), to: "telegram.json")
+        await publish(await telegramSnapshotData(in: snapshotDir, rebuilding: pass.repairFiles.contains("telegram.json")), to: "telegram.json")
         do {
             let mobileOrganism = try await MobileSnapshotBuilder.shared.state(
                 organismLivingStatus, storedAt: snapshotDir.appendingPathComponent(Self.organismLivingStatusSnapshotFilename),
-                rebuilding: repairFiles.contains(Self.organismLivingStatusSnapshotFilename),
+                rebuilding: pass.repairFiles.contains(Self.organismLivingStatusSnapshotFilename),
                 clock: MobileSnapshotBuilder.GeneratedClock.self,
                 retainingClocks: { $0.generatedAt = $1.generatedAt }, stamp: { value, previous, now in
                     value.generatedAt = previous.map { max(now, $0.generatedAt.addingTimeInterval(1)) } ?? now
                 })
             await write(mobileOrganism, to: Self.organismLivingStatusSnapshotFilename)
-        } catch { recordFetchFailure("organism_living_status", error) }
+        } catch { pass.recordFetchFailure("organism_living_status", error) }
         if let memProposals { await write(memProposals, to: "memory_proposals.json") }
         if let providers { await write(providers.providers, to: "providers.json") }
 
@@ -265,23 +233,19 @@ extension MacSyncEngine {
     }
 
     private func passPublish(
-        _ build: SnapshotGroupBuild, to filename: String, _ pass: MacSyncSnapshotPass,
-        alreadyWireBytes: Bool = false
+        _ build: SnapshotGroupBuild, to filename: String, _ pass: MacSyncSnapshotPass
     ) async {
         await writeSnapshot(build, to: filename, in: pass.snapshotDir,
             lifecycleGeneration: pass.lifecycleGeneration, readRevision: pass.readRevision,
             changed: &pass.committedSnapshots, skipped: &pass.skippedSnapshotGroups,
-            attempted: &pass.attemptedSnapshotGroups, alreadyWireBytes: alreadyWireBytes,
-            rebuilding: pass.repairFiles.contains(filename))
+            attempted: &pass.attemptedSnapshotGroups, rebuilding: pass.repairFiles.contains(filename))
     }
 
     struct MacSyncSnapshotReads {
-        let sessions: [ChatSession]?
         let health: RuntimeHealth?
         let memProposals: DeviceSyncSnapshotRows?
         let organismLivingStatus: OrganismLivingStatusFile
         let overview: WorkOverview
-        let deskItems: [DeskItem]?
         let approvals: Result<[ApprovalRequest], Error>
         let inbox: Result<[InboxItemRecord], Error>
         let connectors: [MobileConnectorSnapshot]?

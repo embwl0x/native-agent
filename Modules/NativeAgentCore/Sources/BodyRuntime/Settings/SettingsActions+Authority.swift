@@ -11,6 +11,7 @@ import AVFoundation
 extension SettingsActions {
     struct TrustVoicePreferenceDidChange: NotificationCenter.MainActorMessage {
         typealias Subject = NSObject
+        var affectsPhone = true
     }
     public static let fullMacRefusal =
         "Below Full Mac, turning Full Mac on is the user's: it is made when they ask for it in their own turn, or on their card. The agent's "
@@ -33,9 +34,11 @@ extension SettingsActions {
         PermissionLaw.personDecided(setting: id, value: value, turn: turn)
     }
 
+    static func trustPlace(_ id: String) -> String { id.hasPrefix("trust.mac_") ? "Trust → This Mac" : "Trust → What I may do" }
+
     static func raiseLock(setting id: String, label: String, value: JSONValue, dataRoot: URL, turn: Turn,
                           raises: @escaping @Sendable ([String: JSONValue]) throws -> Bool) async -> (@Sendable ([String: JSONValue]) throws -> Void)? {
-        guard let refused = await usersCall("Changing \(label) to \(value.scalarText ?? "that")", "Trust → \(label)", setting: id, value: value,
+        guard let refused = await usersCall("Changing \(label) to \(value.scalarText ?? "that")", trustPlace(id), setting: id, value: value,
                                             dataRoot: dataRoot, turn: turn) else { return nil }
         return { locked in if try raises(locked) { throw refused } }
     }
@@ -78,7 +81,7 @@ extension SettingsActions {
                 try await write(host, wanted, context)
                 guard try await read(host) == wanted else {
                     throw QuietSettingError.unavailable(
-                        "\(label) did not turn \(way): the page's own setter did not take. "
+                        "\(label) did not turn \(wanted ? "on" : "off"): the page's own setter did not take. "
                         + "Check \(AppToolExecutor.doorDoctor), then try again.")
                 }
             },
@@ -97,7 +100,7 @@ extension SettingsActions {
         read: @escaping @MainActor @Sendable (any SettingsHost) async throws -> [String],
         write: @escaping @MainActor @Sendable (any SettingsHost, [String], QuietSettingWrite) async throws -> Void
     ) -> QuietSetting {
-        let users: @Sendable ([String], [String], JSONValue, URL, Turn) async -> QuietSettingError? = { wanted, current, value, root, turn in
+        let users: @Sendable ([String], Set<String>, JSONValue, URL, Turn) async -> QuietSettingError? = { wanted, current, value, root, turn in
             let added = wanted.filter { !current.contains($0) }
             return added.isEmpty ? nil : await usersCall("Adding \(added.joined(separator: ", ")) to \(label)", whereUserDoesIt,
                                                         setting: id, value: value, dataRoot: root, turn: turn)
@@ -110,13 +113,14 @@ extension SettingsActions {
             read: { .array(try await read($0).map { .string($0) }) },
             write: { host, value, context in
                 let wanted = try listValue(value, label)
-                let current = try await read(host)
+                let current = Set(try await read(host))
                 if let refused = await users(wanted, current, value, host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), context.turn) {
                     throw refused
                 }
-                guard Set(wanted) != Set(current) else { return }
+                let requested = Set(wanted)
+                guard requested != current else { return }
                 try await write(host, wanted, context)
-                guard Set(try await read(host)) == Set(wanted) else {
+                guard Set(try await read(host)) == requested else {
                     throw QuietSettingError.unavailable(
                         "\(label) did not change: the page's own save did not take. Check \(AppToolExecutor.doorDoctor), then try again.")
                 }
@@ -124,7 +128,7 @@ extension SettingsActions {
             check: { host, value, turn in
                 let wanted: [String]
                 do { wanted = try listValue(value, label) } catch { return error as? QuietSettingError }
-                do { return await users(wanted, try await read(host), value, host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn) }
+                do { return await users(wanted, Set(try await read(host)), value, host.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn) }
                 catch { return .unavailable("\(label) could not be read: \(error.localizedDescription). Repair its settings owner before changing it.") }
             }
         )
@@ -204,12 +208,18 @@ extension SettingsActions {
     }
 
     @MainActor
+    static func readsWithCloudVoice(_ host: any SettingsHost) throws -> Bool {
+        let readsWithCloud = VoiceOutputModeSelection.resolve(for: try loadedTrustPolicy(host, "Read-aloud voice")) == .openAI
+        VoicePreference.separateSharedName(readsWithCloud: readsWithCloud)
+        return readsWithCloud
+    }
+
+    @MainActor
     static func readAloudVoiceValue(_ value: JSONValue, host: any SettingsHost) throws -> String {
         let name = try stringValue(value, "Read-aloud voice")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { return "" }
-        let policy = try loadedTrustPolicy(host, "Read-aloud voice")
-        if VoiceOutputModeSelection.resolve(for: policy) == .openAI { return name }
+        if try readsWithCloudVoice(host) { return name }
         guard let voice = VoicePreference.nativeVoice(identifier: name) else {
             throw QuietSettingError.badValue(
                 """

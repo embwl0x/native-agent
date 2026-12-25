@@ -5,7 +5,6 @@ import NativeAgentShared
 
 struct ResearchView: View {
     @Environment(AppModel.self) private var appModel
-    @Environment(\.openURL) private var openURL
     @State private var submittedQuery = ""
     @State private var response: ResearchReplyFace?
     private var session: FacePageSession { appModel.pageSessions.page("research") }
@@ -44,15 +43,19 @@ struct ResearchView: View {
     }
 
     private func link(_ value: String) -> String? {
-        guard let url = URL(string: value), let scheme = url.scheme?.lowercased(),
-              ["https", "http"].contains(scheme), url.host != nil else { return nil }
-        return "url:" + value
+        let link = "url:" + value
+        return FaceLink(link) == nil ? nil : link
     }
 
     private var door: ClosureFaceDoor {
         ClosureFaceDoor(open: { value in
-            guard value.hasPrefix("url:"), let url = URL(string: String(value.dropFirst(4))) else { return }
-            openURL(url)
+            let touched = session.takeTouched()
+            do {
+                guard case .url(let url)? = FaceLink(value) else {
+                    throw PartCallError(code: "bad_link", message: "This result has no web address I can open.")
+                }
+                try MacOpening.open(url)
+            } catch { session.refuse(touched, error) }
         }, waitingOn: "research results", perform: { submission in
             guard !submission.checking else {
                 return .interrupted(WireFailure(code: "research_reply_unconfirmed",

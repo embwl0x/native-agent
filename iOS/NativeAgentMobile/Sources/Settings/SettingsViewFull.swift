@@ -15,6 +15,7 @@ enum SettingsMacHealthPresentation {
         case "ok": "OK"
         case "warn": "Needs a look"
         case "fail": "Needs fixing"
+        case "unread": "Part of it couldn't be read"
         case "unavailable": "Unavailable"
         case nil, "unmeasured": "Not checked yet"
         default: "Unrecognized verdict"
@@ -44,48 +45,30 @@ enum SettingsLegalLinksPresentation {
 }
 
 struct SettingsViewFull: View {
-    enum Presentation {
-        case root
-        case pushed
-        case sheet
-    }
+    enum Presentation { case page, sheet }
 
-    let presentation: Presentation
+    var presentation = Presentation.page
     var opensConnection = false
-    var showAdvanced: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.faceRouter) private var router
     @Environment(PairingStore.self) private var pairingStore
     @Environment(PairedMacClient.self) private var bridgeClient
     @State private var store = SettingsStore()
-    private let turnActivity = PhoneTurnActivity.shared
     @State private var showRePairSheet = false
     @State private var pushedFace: MobileFaceDestination?
-    @State private var refusedSetting: String?
     @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
     @AppStorage(HazeColor.key) private var hazeRawValue = HazeColor.defaultValue.rawValue
     private var session: FacePageSession { store.sync.pageSessions.page("phone-settings") }
     private var localControls: [PhoneLocalSetting] {
-        [NativeAgentAppearance.settingControl, HazeColor.settingControl, turnActivity.settingControl]
+        [NativeAgentAppearance.settingControl, HazeColor.settingControl]
     }
 
     var body: some View {
         ScrollViewReader { proxy in
-            AlivePage(
-                title: presentation == .root ? ShellSurface.control.title(agentName: "") : "Settings",
-                line: presentation == .root ? nil : "This iPhone, its link to the Mac, and the Mac's own settings.",
-                style: presentation == .root ? .root : .pushed
-            ) {
-                if let showAdvanced {
-                    Section {
-                        NavigationLink("Trust") { MobileFacePage(page: "trust") }
-                        NavigationLink("Providers") { MobileFacePage(page: "providers") }
-                        NavigationLink("Connectors") { MobileFacePage(page: "connectors") }
-                        Button("Advanced", action: showAdvanced)
-                    }
-                    .listRowInsets(AliveMetrics.rowInsets)
-                }
+            AlivePage(title: "Settings", line: "This iPhone, its link to the Mac, and the Mac's own settings.") {
                 FaceView(face: appearanceFace, door: localDoor, session: session)
-                FaceView(face: connectionFace, door: localDoor, session: session).id("connection")
+                Section("Connection") { MacStatusDetail().aliveListRow().id("connection") }
+                FaceView(face: connectionFace, door: localDoor, session: session)
                 MobileFaceRows(page: "settings") { pushedFace = $0 }
                 PhonePlacesSettings()
                 PhoneSensesSettings()
@@ -101,7 +84,10 @@ struct SettingsViewFull: View {
             }
             .onAppear { if opensConnection { proxy.scrollTo("connection", anchor: .top) } }
         }
-        .task { await store.refresh() }
+        .task {
+            await PhoneAlerts.shared.readPermission()
+            await store.refresh()
+        }
         .refreshable { await store.refresh() }
         .fullScreenCover(isPresented: $showRePairSheet) {
             PairingView(onSkip: { showRePairSheet = false }, onPaired: {
@@ -114,10 +100,6 @@ struct SettingsViewFull: View {
             }, showsSystemToasts: true)
             .environment(pairingStore)
         }
-    }
-
-    private var activityError: String? {
-        turnActivity.errorMessage.flatMap { $0 == refusedSetting ? nil : $0 }
     }
 
     private var appearanceFace: PartFace {
@@ -135,11 +117,7 @@ struct SettingsViewFull: View {
         }
         return .init(sections: [
             .init(id: "appearance", title: "Appearance", footer: "System follows this iPhone's appearance. Haze is the light behind every screen.",
-                rows: Array(rows.prefix(2))),
-            .init(id: "live-activities", title: "Live Activities", footer: """
-                Task names include work from Mac, Telegram, helpers and bridges and may be visible while this iPhone is locked. \
-                Unless your Mac can wake this iPhone directly, Lock Screen tasks appear when NativeAgent opens or wakes and can lag while it sleeps.
-                """, rows: Array(rows.dropFirst(2)) + (activityError.map { [.init(id: "activity-error", title: $0, tone: .failed)] } ?? []))
+                rows: rows)
         ])
     }
 
@@ -155,30 +133,24 @@ struct SettingsViewFull: View {
                 healthRows.append(.init(id: "health-read", title: "The latest health snapshot could not be read.", detail: "Showing the last known report."))
             }
         } else { healthRows = [.init(id: "waiting", title: store.isLoading ? "Loading health snapshot…" : "No health report has reached this iPhone.")] }
-        var rows = bridgeClient.connection.facts.map { item in
-            PartFace.Row(id: item.label, title: item.label, detail: item.fact.lever, value: item.fact.line)
-        }
-        let presence = StatusConnectionPresentation.syncState(lastSyncedAt: bridgeClient.lastSeenAt, staleAfter: NAMacPresence.phoneWindow)
-        rows.append(.init(id: "last-seen", title: "Mac last seen", value: StatusConnectionPresentation.cardValue(for: presence),
-            tone: StatusConnectionPresentation.needsAttention(presence) ? .attention : .plain))
-        if pairingStore.isICloudSigned, let detail = StatusConnectionPresentation.presenceDetail(for: presence) {
-            rows.append(.init(id: "presence", title: detail, tone: .quiet))
-        }
-        rows += [.init(id: "refresh", title: "Mac updates", actions: [.init(id: "check", label: "Check for Mac updates",
+        let rows: [PartFace.Row] = [.init(id: "refresh", title: "Connection", actions: [.init(id: "check", label: "Refresh connection",
             call: .init("phone.connection.refresh"))]),
             .init(id: "pair", title: pairingStore.isICloudSigned ? "Pair with Mac" : "Set up Mac connection", actions: [
                 .init(id: "pair", label: "Pair with Mac", call: .init("phone.connection.pair"))]),
             .init(id: "repair", title: "Connection repair", actions: [.init(id: "repair", label: "Repair connection",
                 call: .init("phone.connection.repair"), unavailable: pairingStore.isRepairingConnection ? "Repair is already running." : nil)])]
-        var sections: [PartFace.Section] = [.init(id: "mac", title: "Mac", rows: healthRows),
-            .init(id: "connection", title: "Connection", footer: "Keep NativeAgent open on the Mac so a current report can reach this iPhone.", rows: rows),
+        var sections: [PartFace.Section] = [.init(id: "connection", rows: rows),
+            .init(id: "mac", title: "Mac", rows: healthRows),
+            PhoneAlerts.shared.section,
         ]
-        if presentation != .root {
-            sections.append(.init(id: "on-mac", title: "On your Mac", rows: [
-                .init(id: "connectors", title: "Connectors", detail: "Telegram and the other services I can reach", open: "page:connectors"),
-                .init(id: "providers", title: "Providers", detail: "The models I think with", open: "page:providers")
-            ]))
-        }
+        sections.append(.init(id: "on-mac", title: "On your Mac", rows: [
+            .init(id: "trust", title: "Trust", detail: "What I may do on my own", open: "page:trust"),
+            .init(id: "connectors", title: "Connectors", detail: "Telegram and the other services I can reach", open: "page:connectors"),
+            .init(id: "providers", title: "Providers", detail: "The models I think with", open: "page:providers")
+        ]))
+        sections.append(.init(id: "tools", title: "How I work", rows: PhoneTool.allCases.map { tool in
+            PartFace.Row(id: "tool-" + tool.rawValue, title: tool.title, open: "page:" + PhoneReach.localPage + "/" + tool.rawValue)
+        }))
         return .init(sections: sections)
     }
 
@@ -196,8 +168,7 @@ struct SettingsViewFull: View {
 
     private var localDoor: ClosureFaceDoor {
         ClosureFaceDoor(open: { link in
-            if let destination = MobileFaceDestination(link) { pushedFace = destination }
-            else if link.hasPrefix("url:"), let url = URL(string: String(link.dropFirst(4))) { UIApplication.shared.open(url) }
+            if case .page(let page, nil)? = FaceLink(link) { pushedFace = .page(page) } else { router.open(link) { pushedFace = $0 } }
         }, waitingOn: "this iPhone's settings or the Mac connection") { submission in
             do {
                 if submission.expectedCall.action == "phone.setting" {
@@ -217,11 +188,9 @@ struct SettingsViewFull: View {
                         } catch where (try? control.read()) == before {
                             let words: String
                             if case DeviceSyncError.underlying(message: let reason) = error { words = reason } else { words = error.localizedDescription }
-                            refusedSetting = words
                             return .init(failure: WireFailure(code: "phone_setting_refused", message: words,
                                                               cause: nil, effects: .none), effects: .none)
                         }
-                        refusedSetting = nil
                     }
                     let saved = try control.read()
                     let readback = control.type == "boolean" ? (saved == "true" ? "on" : "off") : saved
@@ -242,7 +211,7 @@ struct SettingsViewFull: View {
                         throw SyncError.unsupported(errors.joined(separator: " "))
                     }
                     if let error = result.feedbackMessage { throw SyncError.unsupported(error) }
-                    let words = pairing.materialChanged ? "Updated from your Mac." : "Already up to date."
+                    let words = pairing.materialChanged ? "I updated the pairing key." : "I checked the pairing key."
                     return .init(words: words, effects: .known, accepted: true)
                 default: throw PhoneLocalSetting.refusal("This Settings action is unavailable.")
                 }

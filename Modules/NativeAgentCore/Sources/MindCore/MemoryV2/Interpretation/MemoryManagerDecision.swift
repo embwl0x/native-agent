@@ -5,8 +5,10 @@ import PersistenceCore
 
 public enum MemoryManagerAction: String, Codable, Sendable, Equatable {
     case add
+    case restate
     case extend
     case update
+    case ended
     case skip
 }
 
@@ -24,6 +26,38 @@ public struct MemoryManagerGrounding: Codable, Sendable, Equatable {
     public let evidence: String
     public let eligible: Bool
     public let standing: Bool
+    public let person: [String]?
+}
+
+public struct MemoryManagerPlan: Codable, Sendable, Equatable {
+    public static let wordsCap = 60
+    public let on: String?
+    public let words: String
+    public let ends: String?
+    public let move: String?
+}
+
+package struct CorrectionTarget: Codable, Sendable, Equatable {
+    package let turn: String?
+    package let result: String
+    package let at: Date
+    package let action: String?
+    package var part: String?
+    package var version: String?
+    package var delivered: Bool?
+
+    package init(turn: String?, result: String, at: Date, action: String?) {
+        self.turn = turn
+        self.result = result
+        self.at = at
+        self.action = action
+    }
+}
+
+struct CorrectionReview: Codable, Sendable {
+    let agreement: MemoryManagerReviewedTarget?
+    let evidence: String
+    let target: CorrectionTarget?
 }
 
 public struct MemoryManagerDecision: Codable, Sendable, Equatable {
@@ -36,9 +70,10 @@ public struct MemoryManagerDecision: Codable, Sendable, Equatable {
     public let correctionSubject: String?
     public let contextTopics: [String]?
     public let standingEvidence: String?
-    public let due: Date?
+    public let plan: MemoryManagerPlan?
     public let reviewedTarget: MemoryManagerReviewedTarget?
     public let grounding: MemoryManagerGrounding?
+    package var challenged: CorrectionTarget?
 
     public init(
         statement: String,
@@ -50,7 +85,7 @@ public struct MemoryManagerDecision: Codable, Sendable, Equatable {
         correctionSubject: String? = nil,
         contextTopics: [String]? = nil,
         standingEvidence: String? = nil,
-        due: Date? = nil,
+        plan: MemoryManagerPlan? = nil,
         reviewedTarget: MemoryManagerReviewedTarget? = nil,
         grounding: MemoryManagerGrounding? = nil
     ) {
@@ -63,7 +98,7 @@ public struct MemoryManagerDecision: Codable, Sendable, Equatable {
         self.correctionSubject = correctionSubject
         self.contextTopics = contextTopics
         self.standingEvidence = standingEvidence
-        self.due = due
+        self.plan = plan
         self.reviewedTarget = reviewedTarget
         self.grounding = grounding
     }

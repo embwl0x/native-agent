@@ -20,15 +20,6 @@ extension AgentScreen {
         return "\(info.st_ino).\(info.st_size).\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec)"
     }
 
-    static func stamps(_ dir: URL) throws -> [String] {
-        let names: [String]
-        do { names = try FileManager.default.contentsOfDirectory(atPath: dir.path).sorted() }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { names = [] }
-        return [stamp(dir)] + names.map { name in
-            stamp(dir.appendingPathComponent(name))
-        }
-    }
-
     static func readWorld(workspace: WorkspaceOperation, _ dataRoot: URL, now: Date = Date()) async -> AgentWorld {
         world(workspace: workspace, dataRoot, now: now, observing: true, home: false)
     }
@@ -106,7 +97,7 @@ extension AgentScreen {
 
         typealias People = (records: [AgentConversationRecord], chats: [BridgeChat], answered: [String: Date],
                             handed: Set<String>)
-        if let people: People = reading.part("people", [at("agents/conversations.json"), at("chat/sessions.json")]
+        if let people: People = reading.part("people", [at(AgentConversationStore.relativePath), at("chat/sessions.json")]
                 + files(at("agents/grok-requests")), notifications: [ChatTranscriptDidChange.name], {
             let all = try workspace.ports.conversations.records(dataRoot: dataRoot, locked: false)
             let handed = Set(all.compactMap { row -> String? in
@@ -128,7 +119,7 @@ extension AgentScreen {
                 InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot).appendingPathComponent("claude-bridge"),
                 InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot).appendingPathComponent("claude-bridge/bridge.json"),
                 InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot).appendingPathComponent("claude-bridge/token"),
-                at("chat/messages"), ContactReplyReads.url(dataRoot)],
+                at("chat/messages"), at(AgentConversationStore.relativePath)],
                 notifications: [ChatTranscriptDidChange.name],
                 accept: { notification in
                     guard let session = notification.object as? String else { return true }
@@ -144,19 +135,6 @@ extension AgentScreen {
         }) {
             (reading.world.identity, reading.world.contacts, reading.world.routes, reading.world.threads) = people
         }
-        if let jobs: (jobs: [DelegationReadout], allStoresReadable: Bool) = reading.part("delegations",
-                DelegationStatusProjector(configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot).watchedPaths, {
-            DelegationStatusProjector(configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot).allJobsWithAvailability()
-        }) {
-            reading.world.jobs = jobs.jobs
-            if !jobs.allStoresReadable {
-                reading.world.unread.append("delegations")
-                reading.world.failures["delegations"] = """
-                    Delegation evidence unavailable: inspect the sources from app agent.jobs and repair the unreadable bridge records; retained jobs are only \
-                    partial.
-                    """
-            }
-        }
         reading.world.health = reading.part("health", [AgentLocalHealth.url(dataRoot), at("agents/peers.json")],
                 notifications: workspace.ports.conversations.healthNotifications, {
             try AgentContactHealth.read(dataRoot: dataRoot)
@@ -169,30 +147,34 @@ extension AgentScreen {
             try workspace.jobs.glances()
         } ?? []
         let sends = HeldSends(dataRoot: dataRoot)
-        reading.world.exchanges = reading.part("held", sends.workPaths) { try sends.work(includingQuestions: false) }
+        reading.world.exchanges = reading.part("held", sends.workPaths) { try sends.work() }
+        if let waiting: WaitingFace = reading.part("waiting", [], notifications: [WaitingList.DidChange.name], {
+            await WaitingList.at(dataRoot).current().face
+        }) {
+            reading.world.waiting = waiting
+            reading.world.failures["waiting"] = waiting.issue
+            reading.world.unread += waiting.unavailable.map { String($0.prefix { $0 != ":" }) }
+        }
         if let circulation: DeskCirculation = reading.part("desk", [at("desk/desk_ops.jsonl"), at("desk/desk_ops_base.json")], {
-            try await DeskStore(dataRoot: dataRoot).readCirculation(at: Date(), locked: false)
+            try await DeskStore(dataRoot: dataRoot).readCirculation(at: Date())
         }) {
             reading.world.take(circulation, now: now)
         }
 
         let shelf = ShelfStore(dataRoot: dataRoot)
-        if let bots: ([BotDefinition], [UUID: ShelfEntry]) = reading.part("bots",
+        if let bots: ([BotDefinition], [UUID: ShelfEntry], [UUID: HelperStanding]) = reading.part("bots",
                 files(at("bots/definitions")) + shelf.latestEntriesPaths, {
             let definitions = BotDefinitionStore(dataRoot: dataRoot)
             let bots = try definitions.listUnlocked()
             let entries = try (bots.isEmpty ? [] : shelf.latestEntriesSnapshot(botIDs: Set(bots.map(\.id))))
-            return (bots, Dictionary(entries.map { ($0.botId, $0) }, uniquingKeysWith: { a, _ in a }))
-        }) { (reading.world.bots, reading.world.latest) = bots }
+            let runs = try (bots.isEmpty ? [:] : shelf.entriesSnapshot(botIDs: Set(bots.map(\.id))))
+            let standings = bots.map { ($0.id, HelperStanding(runs[$0.id] ?? [], assignment: $0.briefVersion)) }
+            return (bots, Dictionary(entries.map { ($0.botId, $0) }, uniquingKeysWith: { a, _ in a }),
+                    Dictionary(standings, uniquingKeysWith: { a, _ in a }))
+        }) { (reading.world.bots, reading.world.latest, reading.world.standings) = bots }
 
-        reading.world.approvals = reading.part("approvals", [at("workflows/approvals/requests.json")]) {
-            let inbox = ApprovalInbox(root: dataRoot)
-            let rows = try inbox.pendingUnlocked()
-            return rows.filter { OwnerAttentionPolicy.approvalWaits(status: $0.status, agentOwned: $0.isAgentsOwnDecision) }
-                .sorted { ($0.lastRequestedAt ?? $0.createdAt) > ($1.lastRequestedAt ?? $1.createdAt) }
-        } ?? []
-        reading.world.trials = reading.part("trials", [at("abilities/state.json")]) { try TrialLevers.read(dataRoot: dataRoot) } ?? []
-        reading.world.abilityRuns = reading.part("ability runs", [at("abilities/state.json")]) { try AbilityStore(dataRoot: dataRoot).states() } ?? [:]
+        reading.world.trials = reading.part("trials", [at(AbilityStore.runsPath)]) { try TrialLevers.read(dataRoot: dataRoot) } ?? []
+        reading.world.abilityRuns = reading.part("ability runs", [at(AbilityStore.runsPath)]) { try AbilityStore(dataRoot: dataRoot).states() } ?? [:]
         if let reviews: (count: Int, capped: Bool) = reading.part("reviews",
                 [at("memory/memory.sqlite"), at("memory/memory.sqlite-wal")], {
             guard MemoryStore.usesDefaultDataRoot(dataRoot) else { return (0, false) }
@@ -201,10 +183,6 @@ extension AgentScreen {
             return (pending.filter { MemoryStore.awaitsReview(content: $0.content, metadata: $0.metadata) }.count,
                     pending.count == 100)
         }) { reading.world.reviews = reviews }
-        if let asks: [InboxItemRecord] = reading.part("asks", [], notifications: [HomeFace.ExperiencesChanged.name, ForPerson.DidChange.name], {
-            try await ForPerson.at(dataRoot).inbox().filter { $0.id != $0.related_approval_id && $0.requiresOwnerInput }
-        }) { reading.world.asksToOpen = asks; reading.world.asks = asks.count; let dayAgo = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-86_400))
-            reading.world.newestAsk = asks.first.map { $0.created_at < dayAgo ? "open since " + String($0.created_at.prefix(10)) + ", yours to take back" : $0.title } }
         reading.world.running = reading.part("running helpers", [at("bots/run-queue.json")], notifications: [BotRunQueue.DidChange.name]) {
             try BotRunQueue(dataRoot: dataRoot).activeOrQueuedIDs(locked: false)
         } ?? []
@@ -217,7 +195,10 @@ extension AgentScreen {
                 + files(at("skills"), file: "state.json"),
                 notifications: [AbilityStore.DidChange.name, SenseNewsBoard.PresentationDidChange.name, SensesHub.DidBecomeReady.name], {
             await sensesReading(workspace: workspace, dataRoot: dataRoot, now: Date())
-        }) { reading.world.senses = senses.rows; reading.world.senseFailures = senses.failures }
+        }) {
+            reading.world.senses = senses.rows; reading.world.senseSources = senses.sources
+            reading.world.senseFailures = senses.failures
+        }
     }
 
     private static func readWorldHome(bodyField: BodyField?, dataRoot: URL, at: @escaping @Sendable (String) -> URL, reading: WorldReading) {
@@ -227,10 +208,14 @@ extension AgentScreen {
         reading.world.windows = reading.part("windows", [], notifications: [BodyField.WindowsChanged.name]) {
             try await BodyField.require(bodyField).recentWindows(dataRoot)
         } ?? []
-        reading.world.repairs = reading.part("owed", [], notifications: [HomeFace.ExperiencesChanged.name]) {
-            try await ExperienceStore.at(dataRoot).committedProjection()
-        } ?? []
-        reading.world.thoughts = reading.part("thoughts", [], notifications: [HomeFace.ExperiencesChanged.name]) {
+        reading.world.faults.faults = Faults.joined(Fault.Owner.allCases.compactMap { owner in
+            reading.part(owner.reading, owner.files(dataRoot), notifications: owner.signals, accept: { owner.hears($0) }) {
+                try await owner.faults(dataRoot)
+            }
+        })
+        reading.world.thoughts = reading.part("thoughts", [], notifications: [ExperienceStore.Moved.name], accept: { notification in
+            ExperienceStore.Moved.touches(notification) { [.thought, .answer, .heard, .happening].contains($0.kind) }
+        }) {
             let store = ExperienceStore.at(dataRoot)
             var lines: [AgentWorld.MindLine] = []
             for thought in try await Attention.thoughts(dataRoot: dataRoot).suffix(6).reversed() {
@@ -241,20 +226,28 @@ extension AgentScreen {
                 var consequences: [AgentWorld.Consequence] = []
                 do { consequences = try await AgentWorld.consequences(of: thought, store: store, dataRoot: dataRoot) }
                 catch { if error is CancellationError { throw error } }
-                lines.append(.init(thought: thought, attended: attended, consequences: consequences))
+                lines.append(.init(thought: thought, attended: attended, consequences: consequences,
+                    exchange: try await NativeCognitionRuntime.exchange(of: thought, dataRoot: dataRoot)))
             }
             return lines
         } ?? []
-        reading.world.owedToMe = reading.part("owed to me", [], notifications: [HomeFace.ExperiencesChanged.name]) {
+        reading.world.owedToMe = reading.part("owed to me", [], notifications: [ExperienceStore.Moved.name], accept: { notification in
+            ExperienceStore.Moved.touches(notification) { $0.kind == .happening }
+        }) {
             try await Attention.owed(dataRoot: dataRoot).sorted { $0.at > $1.at }
         } ?? []
         reading.world.queueEvidence = reading.part("queue evidence", [at("desk/desk_ops.jsonl"), at("desk/desk_ops_base.json"),
-            at("workflows/approvals/requests.json"), at("chat/sessions.json"), at("chat/messages"),
-            PhonePlaceHistory.url(dataRoot), PhoneSenseHistory.url(dataRoot)],
-            notifications: [HomeFace.ExperiencesChanged.name, ChatTranscriptDidChange.name, MacPersonInput.PresenceChanged.name]) {
-            let state = try await DeskStore(dataRoot: dataRoot).liveStateUnlocked()
+            OneClock.savedTimesURL(dataRoot: dataRoot), at("workflows/approvals/requests.json"), at("chat/sessions.json"), at("chat/messages"),
+            PhonePlaceHistory.url(dataRoot), PhoneSenseHistory.url(dataRoot), PhoneSenseHistory.setupCheckURL(dataRoot)],
+            notifications: [ExperienceStore.Moved.name, ChatTranscriptDidChange.name, MacPersonInput.PresenceChanged.name],
+            accept: { notification in
+                notification.name != ExperienceStore.Moved.name || ExperienceStore.Moved.touches(notification) {
+                    $0.kind == .happening || $0.kind == .decision || !$0.owes.isEmpty
+                }
+            }) {
+            let state = try await DeskStore(dataRoot: dataRoot).now
             return (state.generatedTs, try await queueContext(items: state.items, dataRoot: dataRoot, now: Date()),
-                    try await MyQueueReady.conditions(items: state.items, dataRoot: dataRoot))
+                    try await MyQueueReady.conditions(items: state.items, dataRoot: dataRoot), try await OneClock.at(dataRoot).queueTimes())
         }
         let _: Void? = reading.part("mail preview", [at("security/mac_integration_permissions.json")],
             notifications: [MacIntegrationPermissionStore.DidChange.name]) {

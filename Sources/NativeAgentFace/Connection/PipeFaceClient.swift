@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import Observation
 import Synchronization
-// Blueprint: | `PipeFaceClient.swift` | Renderer act correlation, frame application and body-call dispatch over the inherited pipes |
+// Blueprint: | `PipeFaceClient.swift` | Renderer act correlation, an act made before the pipe is open sent once it is, frame application and body-call dispatch over the inherited pipes; the body's last word (`leaving`) and its end, after which what it last said stays drawn, every act in flight ends with its effects as they are known and a new one is answered at once that the body is away |
 
 @MainActor
 @Observable
@@ -13,6 +13,8 @@ final class PipeFaceClient: FaceClient {
     let face = FaceFeed()
     private(set) var state = State.connecting
     var isConnected: Bool { !ended && state == .connected }
+    private(set) var bodyLeft = false
+    @ObservationIgnored private var leaving: BodyLeaving?
     private var afterConnect: [() -> Void] = []
     func whenConnected(_ work: @escaping () -> Void) {
         if isConnected { work() } else if !ended { afterConnect.append(work) }
@@ -21,12 +23,13 @@ final class PipeFaceClient: FaceClient {
     @ObservationIgnored private var link: FaceLink.Connection?
     @ObservationIgnored private weak var router: FaceCallRouter?
     @ObservationIgnored private var ended = false
-    @ObservationIgnored private var waiting: [UInt64: CheckedContinuation<FaceActReply, Error>] = [:]
+    @ObservationIgnored private var waiting: [UInt64: (act: PendingAct, reply: CheckedContinuation<FaceActReply, Error>)] = [:]
     @ObservationIgnored private var abandoned: Set<UInt64> = []
     @ObservationIgnored private var receipts: [UInt64: FaceAct] = [:]
     @ObservationIgnored var onReceiptFailure: ((WireFailure) -> Void)?
     @ObservationIgnored private var calls: [UInt64: Task<Void, Never>] = [:]
-    @ObservationIgnored private var epoch: UUID?
+    private var epoch: UUID?
+    @ObservationIgnored private var linkWaiters: [CheckedContinuation<Void, Never>] = []
     @ObservationIgnored private var appliedBarriers: Set<UUID> = []
     @ObservationIgnored private var batches: [FaceBatch] = []
     @ObservationIgnored private var frameTask: Task<Void, Never>?
@@ -82,15 +85,35 @@ final class PipeFaceClient: FaceClient {
     func connectionFailed(_ error: any Error) async { await end(error) }
 
     func act(_ act: FaceAct) async throws -> FaceActReply {
-        if case .voice(.finishDictation) = act { return try await protectedAct(act) }
-        return try await self.act(act, retainingReply: false)
+        switch act {
+        case .voice(.finishDictation), .beginOAuth: return try await protectedAct(act)
+        default: return try await self.act(act, retainingReply: false)
+        }
     }
 
     func protectedAct(_ act: FaceAct) async throws -> FaceActReply {
         try await self.act(act, retainingReply: true)
     }
 
+    private func linked() async {
+        guard link == nil, !ended else { return }
+        await withCheckedContinuation { linkWaiters.append($0) }
+    }
+
+    private func linkSettled() {
+        let waiters = linkWaiters
+        linkWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private static let away = WireFailure(code: "face_body_away", message: "I'm not running just now, so I can't do that yet.", cause: nil, effects: .none)
+
     private func act(_ act: FaceAct, retainingReply: Bool) async throws -> FaceActReply {
+        await linked()
+        if bodyLeft {
+            if case .unobserve = act { return .acknowledged }
+            throw Self.away
+        }
         if FaceLinkLog.during == nil { FaceLinkLog.during = .act(FaceLinkLog.act(act)) }
         let pending = PendingAct()
         return try await withTaskCancellationHandler {
@@ -105,10 +128,10 @@ final class PipeFaceClient: FaceClient {
                     return
                 }
                 pending.id = id
-                waiting[id] = continuation
+                waiting[id] = (pending, continuation)
                 Task {
                     do { try await write.value }
-                    catch { await end(error) }
+                    catch { await broke(error) }
                 }
             }
         } onCancel: {
@@ -118,18 +141,18 @@ final class PipeFaceClient: FaceClient {
                 if withdrawn {
                     self.requestNames.removeValue(forKey: id)
                     self.log?.record("withdrawn request=\(id)")
-                    self.waiting.removeValue(forKey: id)?.resume(throwing: WireFailure(code: "face_act_cancelled",
+                    self.waiting.removeValue(forKey: id)?.reply.resume(throwing: WireFailure(code: "face_act_cancelled",
                         message: "Cancelled before sending the request.", cause: "Request \(id).", effects: .none))
                     return
                 }
-                if !retainingReply, let continuation = self.waiting.removeValue(forKey: id) {
+                if !retainingReply, let continuation = self.waiting.removeValue(forKey: id)?.reply {
                     self.abandoned.insert(id)
                     continuation.resume(throwing: WireFailure(code: "face_act_cancelled", message: "Stopped waiting for my reply.",
                         cause: "Request \(id); its effects are unknown. Reconcile before repeating it.", effects: .unknown))
                 }
                 guard !self.ended, let link = self.link else { return }
                 do { try await self.receipt(.cancelRequest(id), link: link) }
-                catch { await self.end(error) }
+                catch { await self.broke(error) }
             }
         }
     }
@@ -142,11 +165,13 @@ final class PipeFaceClient: FaceClient {
         guard self.link == nil, state == .connecting else { return }
         self.link = link
         self.router = router
+        linkSettled()
         var incoming = link.incoming.makeAsyncIterator()
         do {
-            try await receipt(.attach(protocolVersion: FaceEnvelope.protocolVersion), link: link)
+            do { try await receipt(.attach(protocolVersion: FaceEnvelope.protocolVersion), link: link) }
+            catch { await broke(error) }
             while let envelope = try await incoming.next() {
-                if await link.reachedEOF { continue }
+                if !Self.outlasts(envelope), await link.reachedEOF { continue }
                 switch envelope {
                 case .feed(let batch):
                     log?.record { FaceLinkLog.feed(batch) }
@@ -155,7 +180,7 @@ final class PipeFaceClient: FaceClient {
                 case .actReply(let id, let reply):
                     let name = requestNames.removeValue(forKey: id) ?? "unknown"
                     log?.record("reply request=\(id) act=\(name) result=\(FaceLinkLog.reply(reply))")
-                    if let continuation = waiting.removeValue(forKey: id) { continuation.resume(returning: reply) }
+                    if let act = waiting.removeValue(forKey: id) { act.reply.resume(returning: reply) }
                     else if abandoned.remove(id) != nil { continue }
                     else if let receipt = receipts.removeValue(forKey: id) {
                         switch reply {
@@ -172,13 +197,22 @@ final class PipeFaceClient: FaceClient {
                         default: throw FaceWireError.invalidFeedOrder
                         }
                     } else { throw FaceWireError.invalidFeedOrder }
+                case .call(let id, .leaving(let word)):
+                    log?.record("call request=\(id) name=leaving kind=\(word.rawValue)")
+                    guard id > lastCall else { throw FaceWireError.invalidFeedOrder }
+                    lastCall = id
+                    leaving = word
+                    bodyLeft = true
+                    if word == .quit { FaceAppDelegate.go() }
                 case .call(let id, .cancelCall(let target)):
                     log?.record("call request=\(id) name=cancelCall target=\(target)")
                     guard id > lastCall else { throw FaceWireError.invalidFeedOrder }
                     lastCall = id
                     calls[target]?.cancel()
-                    try await link.send(.reply(id: id, .acknowledged))
-                    log?.record("replied request=\(id) result=acknowledged")
+                    do {
+                        try await link.send(.reply(id: id, .acknowledged))
+                        log?.record("replied request=\(id) result=acknowledged")
+                    } catch { await broke(error) }
                 case .call(let id, let call):
                     log?.record("call request=\(id) name=\(FaceLinkLog.name(call))")
                     guard id > lastCall else { throw FaceWireError.invalidFeedOrder }
@@ -191,7 +225,7 @@ final class PipeFaceClient: FaceClient {
                             try await link.send(.reply(id: id, reply))
                             log?.record("replied request=\(id) result=\(FaceLinkLog.reply(reply))")
                         } catch {
-                            if !Task.isCancelled { await end(error) }
+                            if !Task.isCancelled { await broke(error) }
                         }
                         calls.removeValue(forKey: id)
                     }
@@ -199,15 +233,18 @@ final class PipeFaceClient: FaceClient {
                 }
             }
             await end(FaceWireError.disconnected, bodyGone: true)
-        } catch {
-            let eof = await link.reachedEOF
-            let bodyGone = eof || Self.bodyIsGone(error)
-            if bodyGone {
-                do { while let _ = try await incoming.next() {} }
-                catch { await end(error, bodyGone: true); return }
-            }
-            await end(error, bodyGone: bodyGone)
+        } catch { await end(error) }
+    }
+
+    private static func outlasts(_ envelope: FaceEnvelope) -> Bool {
+        switch envelope {
+        case .feed, .actReply, .call(_, .leaving): true
+        default: false
         }
+    }
+
+    private func broke(_ error: any Error) async {
+        if !Self.bodyIsGone(error) { await end(error) }
     }
 
     private func draw(link: FaceLink.Connection) async {
@@ -221,12 +258,12 @@ final class PipeFaceClient: FaceClient {
                 batches.removeAll()
                 if FaceLinkLog.during == nil {
                     let pages = frame.flatMap { batch in
-                        batch.values.compactMap { key, value -> String? in
+                        batch.values.compactMap { key, value -> (now: PartFaceSnapshot, was: PartFaceSnapshot?)? in
                             guard case .page = key, let next = value.base as? PartFaceSnapshot else { return nil }
-                            return next.changes(since: face.slot(key).value(as: PartFaceSnapshot.self))
+                            return (next, face.slot(key).value(as: PartFaceSnapshot.self))
                         }
                     }
-                    FaceLinkLog.during = .feed(frame.flatMap { Array($0.values.keys) + $0.removals }, changed: pages)
+                    FaceLinkLog.during = .feed(frame.flatMap { Array($0.values.keys) + $0.removals }, pages: pages)
                 }
                 try face.applyRemoteFrame(frame)
                 for batch in frame {
@@ -234,19 +271,23 @@ final class PipeFaceClient: FaceClient {
                     if batch.replacesAll { self.epoch = epoch; appliedBarriers.removeAll() }
                     appliedBarriers.formUnion(batch.barriers)
                 }
+                let barriers = frame.flatMap(\.barriers)
+                guard !barriers.isEmpty else { continue }
                 guard let last = frame.last, let epoch = last.epoch else { throw FaceWireError.invalidFeedOrder }
-                try await receipt(.frameApplied(epoch: epoch, sequence: last.sequence,
-                                                barriers: frame.flatMap(\.barriers)), link: link)
+                try await receipt(.frameApplied(epoch: epoch, sequence: last.sequence, barriers: barriers), link: link)
             }
-        } catch { await end(error) }
+        } catch { await broke(error) }
     }
 
     private func end(_ error: any Error, bodyGone: Bool = false) async {
         guard !ended else { return }
+        let eof = await link?.reachedEOF == true
+        guard !ended else { return }
         ended = true
-        let eof: Bool
-        if let link { eof = await link.reachedEOF } else { eof = false }
-        let bodyGone = bodyGone || eof || Self.bodyIsGone(error)
+        let finished = state == .connected
+        let bodyGone = bodyGone || eof || bodyLeft || Self.bodyIsGone(error)
+        if bodyGone { bodyLeft = true }
+        linkSettled()
         var detail = error.localizedDescription
         if let log {
             do {
@@ -257,6 +298,9 @@ final class PipeFaceClient: FaceClient {
         log = nil
         requestNames.removeAll()
         frameTask?.cancel()
+        if bodyGone, !batches.isEmpty {
+            do { try face.applyRemoteFrame(batches) } catch { ModuleLog.app("[face] the body's last frame was not drawn: %@", error.localizedDescription) }
+        }
         batches.removeAll()
         face.disconnect()
         epoch = nil
@@ -265,9 +309,10 @@ final class PipeFaceClient: FaceClient {
         waiting.removeAll()
         abandoned.removeAll()
         receipts.removeAll()
-        for (id, continuation) in pending {
-            continuation.resume(throwing: WireFailure(code: "face_reply_lost", message: "Lost connection while doing that. It may or may not have gone through.",
-                cause: "Request \(id): \(error.localizedDescription). Its effects are unknown.", effects: .unknown))
+        for (id, (act, reply)) in pending {
+            if act.claim(), bodyGone { reply.resume(throwing: Self.away) }
+            else { reply.resume(throwing: WireFailure(code: "face_reply_lost", message: "Lost connection while doing that. It may or may not have gone through.",
+                cause: "Request \(id): \(error.localizedDescription). Its effects are unknown.", effects: .unknown)) }
         }
         for task in calls.values { task.cancel() }
         calls.removeAll()
@@ -275,12 +320,14 @@ final class PipeFaceClient: FaceClient {
         router = nil
         if let link { await link.close() }
         link = nil
+        if case .failed = state { return }
         state = bodyGone ? .closed : .failed(detail)
-        if bodyGone { FaceAppDelegate.endWithBody() }
+        if bodyGone { WindowAway.shared.bodyLeft(leaving, finished: finished) }
     }
 
     private static func bodyIsGone(_ error: any Error) -> Bool {
         if case FaceWireError.io(let code) = error, code == POSIXErrorCode.EPIPE.rawValue { return true }
+        if case FaceWireError.truncatedFrame = error { return true }
         var cause: NSError? = error as NSError
         while let current = cause {
             if current.domain == NSPOSIXErrorDomain, current.code == Int(POSIXErrorCode.EPIPE.rawValue) { return true }

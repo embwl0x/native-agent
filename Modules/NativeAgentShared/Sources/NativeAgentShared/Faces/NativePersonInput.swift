@@ -4,7 +4,7 @@ import AppKit
 import CoreGraphics
 import Darwin
 #endif
-// Blueprint: | `NativePersonInput.swift` | Shared user-input provenance for body input and renderer hand-back controls |
+// Blueprint: | `NativePersonInput.swift` | Shared user-input provenance for body input, renderer hand-back controls and what a press or key on screen may take in the user's hand |
 
 public enum NativePersonInput {
     #if os(macOS)
@@ -21,5 +21,16 @@ public enum NativePersonInput {
         guard let event = NSApp.currentEvent, [.leftMouseUp, .keyDown].contains(event.type), let input = event.cgEvent else { return false }
         return isPerson(input)
     }
+
+    private static let presses: Set<NSEvent.EventType> = [.leftMouseDown, .leftMouseUp, .leftMouseDragged, .rightMouseDown, .rightMouseUp, .keyDown]
+
+    @MainActor public static func isPress(_ event: NSEvent?) -> Bool {
+        guard let event, presses.contains(event.type), let input = event.cgEvent else { return false }
+        return isPerson(input)
+    }
+
+    @MainActor public static var isPressing: Bool { isPress(NSApp.currentEvent) }
+    #else
+    @MainActor public static var isPressing: Bool { true }
     #endif
 }

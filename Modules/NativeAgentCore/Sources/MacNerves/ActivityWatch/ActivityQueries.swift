@@ -10,6 +10,7 @@ public struct ActivityQueries: Sendable {
     public enum QueryError: Error, CustomStringConvertible, Equatable {
         case captureDisabled
         case modelAccessDisabled
+        case policyChanged
         case policyUnavailable(String)
         case historyCorrupt(detail: String)
         case remoteSurfaceRefused(surface: String)
@@ -20,15 +21,17 @@ public struct ActivityQueries: Sendable {
             case .captureDisabled:
                 return """
                 activity_capture_disabled: Activity capture is off. Only the user can enable \
-                Trust > Features > Activity capture > Record which apps you use. This action \
+                Trust > Activity capture > Record which apps you use. This action \
                 cannot read history while capture is off; enabling cannot recover activity \
                 from when it was off.
                 """
             case .modelAccessDisabled:
                 return """
                     activity_model_access_disabled: This request has neither activity model access nor admitted Full Mac authority. \
-                    Only the user can enable Trust > Features > My access > Let me answer from activity history.
+                    Only the user can enable Trust > Activity capture > Let me answer from activity history.
                     """
+            case .policyChanged:
+                return "Activity settings changed while I was reading. I left out the old results."
             case .policyUnavailable(let detail):
                 return """
                     activity_policy_unavailable: \(detail). Ask the user to repair the saved activity policy from its retained bytes, \
@@ -81,7 +84,7 @@ public struct ActivityQueries: Sendable {
         }
     }
 
-    @concurrent public func run(_ request: Request, fullMacAdmitted: Bool = false) async throws -> JSONValue {
+    private func admittedPolicy(fullMacAdmitted: Bool) throws -> ActivityPolicy {
         let policy: ActivityPolicy
         do {
             policy = try ActivityPolicyStore(dataRoot: dataRoot).loadChecked()
@@ -90,6 +93,11 @@ public struct ActivityQueries: Sendable {
         }
         guard policy.captureEnabled else { throw QueryError.captureDisabled }
         guard policy.allowModelAccess || fullMacAdmitted else { throw QueryError.modelAccessDisabled }
+        return policy
+    }
+
+    @concurrent public func run(_ request: Request, fullMacAdmitted: Bool = false) async throws -> JSONValue {
+        let policy = try admittedPolicy(fullMacAdmitted: fullMacAdmitted)
         guard request.from.isFinite, request.to.isFinite, request.to > request.from else {
             throw QueryError.badRange("the end of the range must be after its start")
         }
@@ -99,104 +107,24 @@ public struct ActivityQueries: Sendable {
 
         let store = try await ActivitySpanStore.acquire(dataRoot: dataRoot)!
         let rollups = ActivityRollups(store: store, policy: policy)
-        let rowCap = min(max(3, request.rowCap), Self.maxRows)
-        let bundle: ActivityAnswerBundle
         do {
-            bundle = try await rollups.answerBundle(
-                from: request.from,
-                to: request.to,
-                timezone: request.timezone,
-                rowCap: rowCap,
-                bundleID: request.bundleID
-            )
+            let answer = try await rollups.answerBundle(request)
+            let result = try answer.answer()
+            guard try admittedPolicy(fullMacAdmitted: fullMacAdmitted) == policy else { throw QueryError.policyChanged }
+            return result
         } catch let error as ActivitySpanStore.InvalidStoredSpan {
             throw QueryError.historyCorrupt(
                 detail: "A stored activity span has an invalid \(error.field). Retained history was left unchanged."
             )
         } catch let error as ActivityRollups.RollupError {
             switch error {
-            case .sourceRowsExceeded:
+            case .sourceRowsExceeded, .unreadableInterval:
                 throw QueryError.badRange(error.localizedDescription)
             case .invalidEventCount:
                 throw QueryError.historyCorrupt(detail: error.localizedDescription)
             }
         }
-        return Self.encode(bundle, bundleIDFilter: request.bundleID, rowCap: rowCap, policy: policy)
     }
-
-
-    static func encode(
-        _ bundle: ActivityAnswerBundle,
-        bundleIDFilter: String?,
-        rowCap: Int,
-        policy: ActivityPolicy
-    ) -> JSONValue {
-        let topJSON: [JSONValue] = bundle.topApps.rows.map { row in
-            var out: [String: JSONValue] = [:]
-            out["bundle_id"] = .string(row.bundleId)
-            out["app_name"] = .string(row.appName)
-            out["seconds"] = .double(row.seconds)
-            out["span_count"] = .int(Int64(row.spanCount))
-            out["event_count"] = .int(Int64(row.eventCount))
-            return .object(out)
-        }
-        let bucketJSON: [JSONValue] = bundle.buckets.map { bucket in
-            var out: [String: JSONValue] = [:]
-            out["start"] = .double(bucket.start)
-            out["end"] = .double(bucket.end)
-            out["bundle_id"] = .string(bucket.bundleId)
-            out["app_name"] = .string(bucket.appName)
-            out["seconds"] = .double(bucket.seconds)
-            out["span_count"] = .int(Int64(bucket.spanCount))
-            out["event_count"] = .double(bucket.eventCount)
-            return .object(out)
-        }
-        let exemplarJSON: [JSONValue] = bundle.exemplars.map { span in
-            var out: [String: JSONValue] = [:]
-            out["started_at"] = .double(span.startedAt)
-            out["ended_at"] = span.endedAt.map { JSONValue.double($0) } ?? .null
-            out["bundle_id"] = .string(span.bundleId)
-            out["app_name"] = .string(span.appName)
-            let title = policy.allowsTitleCapture(bundleID: span.bundleId) ? span.titleRedacted : nil
-            out["title_redacted"] = title.map { JSONValue.string($0) } ?? .null
-            out["seconds"] = .double(span.duration)
-            out["event_count"] = .int(Int64(span.eventCount))
-            out["close_reason"] = span.closeReason.map { JSONValue.string($0.rawValue) } ?? .null
-            return .object(out)
-        }
-
-        var limits: [String: JSONValue] = [:]
-        let titlesOn = policy.captureTitles && !policy.appNameOnlyMode
-        limits["titles_recorded"] = .bool(titlesOn)
-        limits["browser_titles_recorded"] = .bool(titlesOn && policy.browserTitlesEnabled)
-        limits["app_name_only_mode"] = .bool(policy.appNameOnlyMode)
-        limits["excluded_app_count"] = .int(Int64(policy.effectiveExcludedBundleIDs.count))
-        limits["retention_days"] = .int(Int64(policy.retentionDays))
-        limits["note"] = .string(
-            "Excluded apps are filtered on read as well as at capture time, so this "
-            + "answer omits them even for days when they were still being recorded. "
-            + "Window titles, where recorded, are secret-redacted only — redaction "
-            + "catches shaped secrets such as tokens and codes, it does not make a "
-            + "title private."
-        )
-
-        var out: [String: JSONValue] = [:]
-        out["status"] = .string("ok")
-        out["from"] = .double(bundle.from)
-        out["to"] = .double(bundle.to)
-        out["timezone"] = .string(bundle.timezoneIdentifier)
-        out["total_seconds"] = .double(bundle.totalSeconds)
-        out["bundle_id_filter"] = bundleIDFilter.map { JSONValue.string($0) } ?? .null
-        out["top_apps"] = .array(topJSON)
-        out["buckets"] = .array(bucketJSON)
-        out["exemplars"] = .array(exemplarJSON)
-        out["truncated"] = .array(bundle.truncatedSections.map { JSONValue.string($0) })
-        out["row_count"] = .int(Int64(topJSON.count + bucketJSON.count + exemplarJSON.count))
-        out["row_cap"] = .int(Int64(rowCap))
-        out["recording_limits"] = .object(limits)
-        return .object(out)
-    }
-
 
     private enum RollingRange: String, CaseIterable {
         case lastHour = "last_hour"

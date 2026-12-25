@@ -19,6 +19,7 @@ public enum MacControlSensitivePathFence {
     static let jevCredential = ["jev", "credential.json"]
     static let peerAccounts = ["agents", "peers.json"]
     static let peerClaims = ["agents", "peer-claims"]
+    static let asked = ["asked"]
     static let approvals = ["workflows", "approvals"]
     static let memoryVault = ["memory", "vault"]
     static let remoteIdentities = ["nextgen", "remote"]
@@ -81,6 +82,7 @@ public enum MacControlSensitivePathFence {
         ["security"],
         peerAccounts,
         peerClaims,
+        asked,
         approvals,
         remoteIdentities,
         memoryVault,
@@ -88,6 +90,7 @@ public enum MacControlSensitivePathFence {
         ["codex_child_home"],
         ["senses", "ledger"],
         ["senses", "news"],
+        ["senses", "granted"],
         jevCredential,
     ]
 
@@ -119,6 +122,7 @@ public enum MacControlSensitivePathFence {
     public static func credentialRoots(dataRoot: URL) -> [URL] {
         SenseSandboxProfile.credentialRoots + [ManifestSigner(dataRoot: dataRoot).keyPath]
             + ["providers", "codex_home", "codex_child_home"].map { dataRoot.appendingPathComponent($0, isDirectory: true) }
+            + [DataRootLives.next(beside: dataRoot), DataRootLives.earlier(beside: dataRoot)]
     }
 
     public static func isCredentialPath(_ path: URL, dataRoot: URL = PersistenceCore.defaultDataRoot()) throws -> Bool {
@@ -139,20 +143,21 @@ public enum MacControlSensitivePathFence {
         return checkSingle(path: expanded, includingProtectedDescendants: true)
     }
 
-    public static func protectedSystemMutationReason(forPath rawPath: String, write: Bool = true) -> String? {
+    public static func protectedSystemMutationReason(forPath rawPath: String, write: Bool = true, includingProtectedDescendants: Bool = true) -> String? {
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { return "protected_system_path_denied: empty path" }
         let expanded = (trimmed as NSString).expandingTildeInPath
         let path = normalizedPath(expanded)
         let ownedStores = ["mac_control", "her_screen", "activity_watch", "experiences",
-                           "mac_control_audit.jsonl", "mac_control_audit.jsonl.lock"]
+                           "mac_control_audit.jsonl"]
         let roots = [swiftDataRootPath, NSHomeDirectory() + "/Library/Application Support/NativeAgent"]
         let prefixes = (protectedSystemMutationPrefixes + (write ? roots.flatMap { root in
             ownedStores.map { (root as NSString).appendingPathComponent($0) }
+                + [DataRootLives.next(beside: URL(fileURLWithPath: root)).path, DataRootLives.earlier(beside: URL(fileURLWithPath: root)).path]
         } : [])).map { (raw: $0, normalized: normalizedPath($0)) }
         if let prefix = prefixes.first(where: {
             NativeAgentWorkspaceRoot.relativePath(path, under: $0.normalized) != nil
-                || NativeAgentWorkspaceRoot.relativePath($0.normalized, under: path) != nil
+                || (includingProtectedDescendants && NativeAgentWorkspaceRoot.relativePath($0.normalized, under: path) != nil)
         }) {
             return "protected_system_path_denied: \(prefix.raw)"
         }
@@ -191,6 +196,10 @@ public enum MacControlSensitivePathFence {
                 }
             }
             let root = normalizedPath(rootRaw)
+            if let relative = DataRootLives.relativePath(target, inLivesBeside: root),
+               let reason = checkSingle(path: root + "/" + relative, includingProtectedDescendants: includingProtectedDescendants) {
+                return reason
+            }
             if let relative = NativeAgentWorkspaceRoot.relativePath(target, under: root), !relative.isEmpty {
                 if let payload = relative.range(of: "^backups/[^/]+/data/", options: .regularExpression),
                    let reason = checkSingle(path: root + "/" + relative[payload.upperBound...], includingProtectedDescendants: includingProtectedDescendants) {

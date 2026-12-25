@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AbandonedTurnReconciler.swift` | Discovers earlier or stopped turns, verifies terminals, retires checkpoints and advances the cursor |
+// Blueprint: | `AbandonedTurnReconciler.swift` | Discovers earlier or stopped turns, verifies terminals, retires checkpoints, ends as cut off a turn that kept nothing to finish it from, and advances the cursor |
 
 public struct AbandonedTurnReconciler: Sendable {
     public static let maximumAcceptedPerPass = 2_000
@@ -50,20 +50,19 @@ public struct AbandonedTurnReconciler: Sendable {
             try checkpoint.stoppedReason ?? ChatCancelFlag.stoppedReason(dataRoot: dataRoot, sessionId: checkpoint.sessionId, runId: checkpoint.runId)
         } else { nil }
         if let reason {
-            let needsReply = needsProse && checkpoint.stoppedReason == nil
-            if needsReply && saveStoppedReply == nil { return false }
+            if needsProse && saveStoppedReply == nil { return false }
             return try await settle { [self] in
-                if needsReply, let saveStoppedReply { try await saveStoppedReply(checkpoint) }
+                if needsProse, let saveStoppedReply { try await saveStoppedReply(checkpoint) }
                 if evidence.hasTerminal {
                     if attentionOwed { return false }
                     return try await retireUnlessRedelivering(checkpoint, hasReplyTerminal: evidence.hasReplyTerminal,
-                        confirmsCheckpointProse: evidence.confirmsCheckpointProse || needsReply)
+                        confirmsCheckpointProse: evidence.confirmsCheckpointProse || needsProse)
                 }
                 var terminal = TurnTraceEvent(turnId: checkpoint.turnId, ts: checkpoint.updatedAt, kind: "turn.cancelled",
                     sessionId: checkpoint.sessionId, surface: checkpoint.surface, destinationId: nil, threadId: nil,
                     payload: .object(["status": .string("stopped"), "terminalReason": .string(reason),
                         "observedBy": .string("terminal_reconciliation")]), turn: nil)
-                if needsReply { terminal = terminal.confirmingCheckpointProse() }
+                if needsProse { terminal = terminal.confirmingCheckpointProse() }
                 if try await lane.appendGuarded(terminal) {
                     if attentionOwed { return false }
                     return try await retireUnlessRedelivering(checkpoint, hasReplyTerminal: terminal.isReplyTerminal,
@@ -71,11 +70,11 @@ public struct AbandonedTurnReconciler: Sendable {
                 }
                 let winner = try await lane.terminalEvidence(forTurn: checkpoint.turnId, acceptedAt: checkpoint.acceptedAt)
                 guard winner.hasTerminal else {
-                    throw PersistenceCoreError.ioFailure("The settled terminal is no longer available. The checkpoint is still owed.")
+                    throw PersistenceCoreError.ioFailure("The settled terminal is no longer available. The checkpoint is kept.")
                 }
                 if attentionOwed { return false }
                 return try await retireUnlessRedelivering(checkpoint, hasReplyTerminal: winner.hasReplyTerminal,
-                    confirmsCheckpointProse: winner.confirmsCheckpointProse || needsReply)
+                    confirmsCheckpointProse: winner.confirmsCheckpointProse || needsProse)
             }
         }
         guard evidence.hasTerminal, !attentionOwed else { return false }
@@ -133,46 +132,43 @@ public struct AbandonedTurnReconciler: Sendable {
         var resumable: [TurnCheckpoint] = []
         var checkpoints: [String: TurnCheckpoint] = [:]
         var unreadable: Set<String> = []
+        let waits: (String) -> Bool = { inFlightTurnIds.contains($0) || accepted[$0].map { $0.ts >= Self.processEpoch } == true }
         do {
-            let root = dataRoot.appendingPathComponent("chat/session_state")
-            if FileManager.default.fileExists(atPath: root.path) {
-                for session in try FileManager.default.contentsOfDirectory(at: root,
-                    includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
-                    let sessionId = session.lastPathComponent
+            let found = try TurnCheckpoint.unfinished(dataRoot: dataRoot)
+            for (sessionId, error) in found.unread {
+                unreadable.insert(sessionId)
+                persistenceFailures.append("\(Self.owner(sessionId: sessionId, turnId: "")) could not be read: \(error.localizedDescription)")
+            }
+            for (sessionId, turnId) in found.turns {
+                do {
+                    guard let checkpoint = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
+                    else { continue }
+                    checkpoints[turnId] = checkpoint
+                    if accepted[turnId] == nil {
+                        accepted[turnId] = Accepted(ts: checkpoint.acceptedAt, sessionId: checkpoint.sessionId)
+                    }
+                } catch is TurnCheckpoint.Damaged where !waits(turnId) {
                     do {
-                        let values = try session.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                        guard values.isDirectory == true, values.isSymbolicLink != true else { continue }
-                        for turnId in try TurnCheckpoint.turnIds(dataRoot: dataRoot, sessionId: sessionId) {
-                            do {
-                                guard let checkpoint = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
-                                else { continue }
-                                checkpoints[turnId] = checkpoint
-                                if accepted[turnId] == nil {
-                                    accepted[turnId] = Accepted(ts: checkpoint.acceptedAt, sessionId: checkpoint.sessionId)
-                                }
-                            } catch {
-                                unreadable.insert(turnId)
-                                let detail = """
-                                    Turn checkpoint is unreadable; repair chat/session_state/\(sessionId)/turn-\(turnId).json before \
-                                    resuming: \(error)
-                                    """
-                                persistenceFailures.append(detail)
-                                Self.owe(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId, detail: detail)
-                            }
-                        }
+                        try await endUnreadable(turnId: turnId, sessionId: sessionId, at: accepted[turnId]?.ts ?? today)
+                        accepted[turnId] = nil
+                        written.append(turnId)
                     } catch {
                         unreadable.insert(sessionId)
-                        let detail = "Turn checkpoint is unreadable; repair chat/session_state/\(sessionId) before resuming: \(error)"
-                        persistenceFailures.append(detail)
-                        Self.owe(dataRoot: dataRoot, sessionId: sessionId, turnId: "", detail: detail)
+                        persistenceFailures.append("\(Self.owner(sessionId: sessionId, turnId: "")) could not be read: \(error.localizedDescription)")
                     }
+                } catch {
+                    unreadable.insert(turnId)
+                    deferred = true
+                    nativeLog("[turns] %@ could not be read: %@", Self.owner(sessionId: sessionId, turnId: turnId), error.localizedDescription)
                 }
             }
         } catch {
-            let detail = "Turn checkpoint is unreadable; repair chat/session_state before resuming: \(error)"
-            Self.owe(dataRoot: dataRoot, sessionId: "", turnId: "", detail: detail)
-            return Outcome(acceptedScanned: accepted.count, reconciled: [], failure: detail)
+            return Outcome(acceptedScanned: accepted.count, reconciled: written, failure: "chat/session_state could not be read: \(error.localizedDescription)")
         }
+        let delivered = Set(checkpoints.values.flatMap { checkpoint -> Set<String> in
+            guard let pending = checkpoint.pendingMessageRuns else { return [] }
+            return checkpoint.arrivalTurns(among: pending)
+        })
         let candidates = accepted
             .filter { !inFlightTurnIds.contains($0.key)
                 && !unreadable.contains($0.key) && !unreadable.contains($0.value.sessionId ?? "") }
@@ -188,13 +184,22 @@ public struct AbandonedTurnReconciler: Sendable {
                 continue
             }
             let checkpoint = checkpoints[turnId]
+            if let checkpoint {
+                if delivered.contains(turnId) { continue }
+                if checkpoint.pendingMessageRuns != nil { resumable.append(checkpoint); continue }
+            }
             let evidence: (hasTerminal: Bool, hasReplyTerminal: Bool, confirmsCheckpointProse: Bool,
                            hasTrace: Bool, state: TurnTraceEvent.TerminalState?)
             do { evidence = try await lane.terminalEvidence(forTurn: turnId, acceptedAt: checkpoint?.acceptedAt) }
-            catch {
-                let detail = "Cannot check turn \(turnId)'s terminal: \(error)"
-                persistenceFailures.append(detail)
-                Self.owe(dataRoot: dataRoot, sessionId: row.sessionId ?? "unknown", turnId: turnId, detail: detail)
+            catch is TurnTracePersistLane.TraceExpired {
+                if let checkpoint { resumable.append(checkpoint) }
+                continue
+            } catch {
+                if checkpoint == nil { persistenceFailures.append("Cannot check turn \(turnId)'s terminal: \(error)") }
+                else {
+                    deferred = true
+                    nativeLog("[turns] turn %@'s ending could not be read: %@", turnId, error.localizedDescription)
+                }
                 continue
             }
             if let checkpoint {
@@ -205,41 +210,18 @@ public struct AbandonedTurnReconciler: Sendable {
                         resumable.append(checkpoint)
                     }
                 } catch {
-                    let detail = "Cannot reconcile checkpoint \(turnId): \(error)"
-                    persistenceFailures.append(detail)
-                    Self.owe(dataRoot: dataRoot, sessionId: checkpoint.sessionId, turnId: turnId, detail: detail)
+                    deferred = true
+                    nativeLog("[turns] turn %@ could not be settled: %@", turnId, error.localizedDescription)
                 }
                 continue
             }
             guard !evidence.hasTerminal else { continue }
-            let id = "turn-recovery:" + turnId
-            let owedSession = row.sessionId ?? "unknown"
-            let kept: @Sendable () async throws -> Bool = { [dataRoot] in
-                let store = ExperienceStore.at(dataRoot)
-                if try await store.experience(id) != nil { return true }
-                return try await RepairOwed.openDebt(store, operation: Self.operation(sessionId: owedSession, turnId: turnId),
-                                                     owner: Self.owner(sessionId: owedSession, turnId: turnId)) != nil
-            }
-            do {
-                if try await kept() {
-                    written.append(turnId)
-                    continue
-                }
-            } catch {
-                persistenceFailures.append("Turn \(turnId)'s recovery obligation is unreadable: \(error)")
-                continue
-            }
             guard writeAttempts < Self.maximumWritesPerPass else { deferred = true; break }
             writeAttempts += 1
-            await Self.owe(dataRoot: dataRoot, sessionId: owedSession, turnId: turnId,
-                detail: """
-                    The accepted turn has no saved checkpoint or confirmed terminal. Restore its checkpoint from retained evidence before resuming; do not \
-                    repeat uncertain effects.
-                    """, id: id).value
             do {
-                guard try await kept() else { throw CocoaError(.fileWriteUnknown) }
+                try await endCutOff(turnId: turnId, sessionId: row.sessionId, at: row.ts, reason: "no_checkpoint")
                 written.append(turnId)
-            } catch { persistenceFailures.append("Turn recovery could not keep its repair obligation: \(error)") }
+            } catch { persistenceFailures.append("Turn \(turnId) could not be ended as cut off: \(error)") }
         }
         if persistenceFailures.isEmpty, !deferred, let scannedSeq {
             do { try await writeCursor(seq: scannedSeq, at: today) }
@@ -249,25 +231,24 @@ public struct AbandonedTurnReconciler: Sendable {
                        failure: persistenceFailures.isEmpty ? nil : persistenceFailures.joined(separator: "\n"))
     }
 
-    static func operation(sessionId: String, turnId: String) -> String {
-        "turn.reconcile:" + (turnId.isEmpty ? "session:" + sessionId : turnId)
+    func endCutOff(turnId: String, sessionId: String?, at: Date, reason: String) async throws {
+        _ = try await lane.appendGuarded(TurnTraceEvent(turnId: turnId, ts: at, kind: "turn.failed", sessionId: sessionId, surface: nil,
+            destinationId: nil, threadId: nil, payload: .object(["status": .string(TurnTraceEvent.TerminalState.interrupted.rawValue),
+                "terminalReason": .string(reason), "observedBy": .string("terminal_reconciliation")]), turn: nil))
     }
 
-    static func owner(sessionId: String, turnId: String) -> String {
+    func endUnreadable(turnId: String, sessionId: String, at: Date) async throws {
+        try await endCutOff(turnId: turnId, sessionId: sessionId, at: at, reason: "unreadable_checkpoint")
+        try TurnCheckpoint.setAside(dataRoot: dataRoot, sessionId: sessionId, turnId: turnId)
+    }
+
+    package static func owner(sessionId: String, turnId: String) -> String {
         "chat/session_state/" + sessionId + (turnId.isEmpty ? "" : "/turn-\(turnId).json")
     }
 
     public static func repairCall(sessionId: String, turnId: String) -> String {
         ToolFailureError.call("app", ["action": .string("turn.reconcile"),
             "args": .object(["session_id": .string(sessionId), "turn_id": .string(turnId)])])
-    }
-
-    @discardableResult
-    static func owe(dataRoot: URL, sessionId: String, turnId: String, detail: String, id: String = UUID().uuidString) -> Task<Void, Never> {
-        RepairOwed.owe(dataRoot, id: id, kind: .run,
-            evidence: [.init(source: "experiences/experiences.sqlite", id: turnId)], operation: operation(sessionId: sessionId, turnId: turnId),
-            owner: owner(sessionId: sessionId, turnId: turnId), words: detail,
-            nextCall: repairCall(sessionId: sessionId, turnId: turnId))
     }
 
     private func persistedCursor() async throws -> Int64? {

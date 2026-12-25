@@ -10,12 +10,12 @@ public struct MemoryRecaller: Sendable {
     public init(memory: MemoryStore = .shared) {
         self.memory = memory
     }
-    public func recallRepairRequired(for _: Error) async -> Bool { true }
     public func recall(
         _ query: String,
         k: Int,
         persona: String? = nil,
-        surface: String? = nil
+        surface: String? = nil,
+        associationsEnabled: Bool
     ) async throws -> [MemoryRecallHit] {
         let request = MemoryV2RecallRequest(
             text: query,
@@ -24,6 +24,7 @@ public struct MemoryRecaller: Sendable {
             surface: surface
         )
         let response = try await memory.recall(request, recordingUsage: false)
+        guard associationsEnabled else { return response.hits }
         return try await annotatedWithRelatedEntities(response, query: request)
     }
 

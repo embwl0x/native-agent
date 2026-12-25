@@ -34,8 +34,7 @@ extension AgentWorkspace {
                 refused["binding_error"] = .string(Set(row.keys).isSubset(of: edits)
                     ? "name must be a currently observed mail.N home item name; refresh page:mail to obtain one."
                     : """
-                        A home item name cannot be combined with exact locator fields. Omit name to use message_id, expected_message_id and expected_account, \
-                        or use only the observed mail.N name plus edits.
+                        A home item name cannot be combined with a mail. Give one of them, plus edits.
                         """)
                 return .object(refused)
             }

@@ -17,7 +17,7 @@ public extension MaintenanceBackgroundWork {
         replacementLoop: @escaping @Sendable (String) -> LoopRegistration?
     ) async -> LoopRestartOutcome {
         guard hotReloadableLoopIDs.contains(id) else {
-            let registered = await manager.registered().contains(id)
+            let registered = await manager.registered(id)
             return registered ? .requiresRelaunch(loopId: id) : .unknown(loopId: id)
         }
         switch await manager.restartLoop(id: id, newLoop: { replacementLoop(id) }) {
@@ -28,14 +28,6 @@ public extension MaintenanceBackgroundWork {
         case .deferred: return .unavailable(loopId: id, reason: "Its configuration is queued for startup.")
         case .interrupted: return .unavailable(loopId: id, reason: "The replacement did not complete.")
         }
-    }
-
-    static func fileLoopFailureNotice(dataRoot: URL, loopId: String, error: String) async {
-        let fix = loopSettingFix(loopId: loopId, error: error)
-        await DoctorReadout.recordReadings([CheckResult(source: fix?.step ?? "Background loop registration: " + loopId,
-            id: DoctorLoopRecovery.checkPrefix + loopId, title: "Background loop: " + DoctorPlainCopy.friendlyLoopName(loopId),
-            status: fix?.ask == nil ? "unmeasured" : "fail", detail: loopFailureCause(error),
-            human_action: fix?.step, ask: fix?.ask, owner: nil)], dataRoot: dataRoot)
     }
 
     static func loopFailureCause(_ error: String) -> String {
@@ -73,16 +65,5 @@ public extension MaintenanceBackgroundWork {
             return ("Give this user read and write access to NativeAgent's data folder in Finder → Get Info → Sharing & Permissions.", .permission)
         }
         return nil
-    }
-
-    @discardableResult
-    static func resolveLoopFailureNotice(
-        dataRoot: URL, loopId: String, healthyAt: Date
-    ) async -> Bool {
-        let checkID = DoctorLoopRecovery.checkPrefix + loopId
-        do {
-            return try await ExperienceStore.at(dataRoot).settleRepairsIfOlder(operation: "doctor.check:" + checkID, olderThan: healthyAt,
-                evidence: .init(source: "doctor", id: UUID().uuidString + ":" + checkID))
-        } catch { return false }
     }
 }

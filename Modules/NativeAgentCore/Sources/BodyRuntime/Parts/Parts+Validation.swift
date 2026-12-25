@@ -17,11 +17,13 @@ extension Parts {
             guard let candidate = try latest(row), row["candidateDigest"] != nil || row["status"] != .string("active") else {
                 if row["status"] == .string("active") {
                     let detail = "\(id)'s saved version is already active and has no waiting draft. " + SavePolicy.rehearsalGuidance
+                    var preview = Self.runs(row) ? Self.runCall(id, row, input: input ?? .object([:]))?.objectValue : nil
+                    preview?["preview"] = .bool(true)
                     return (false, detail, ["id": .string(id), "reason": .string("already_active"), "effects": .string("none"),
                         "remedy": .object(["kind": .string("inspect"),
-                            "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("authored." + id),
-                                "args": input ?? .object([:]), "preview": .bool(true)])]),
-                            "instruction": .string("Preview the active version. " + SavePolicy.rehearsalGuidance)])])
+                            "next_call": preview.map { .object(["tool": .string("app"), "input": .object($0)]) } ?? Self.readCall(id),
+                            "instruction": .string((preview == nil ? "Read the active version. " : "Preview the active version. ")
+                                + SavePolicy.rehearsalGuidance)])])
                 }
                 return (false, "\(id) has no waiting version to rehearse. " + SavePolicy.rehearsalGuidance, ["id": .string(id),
                     "reason": .string("no_waiting_version"), "effects": .string("none"),

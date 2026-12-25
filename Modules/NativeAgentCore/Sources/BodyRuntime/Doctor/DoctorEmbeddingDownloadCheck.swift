@@ -11,9 +11,9 @@ public enum DoctorEmbeddingDownloadCheck {
 
     public static func read(dataRoot: URL = PersistenceCore.defaultDataRoot()) async -> (check: CheckResult, epochMismatch: Bool, resumableTransfer: Bool) {
         guard let runtime = await MemoryStore.shared.embeddingRuntimeSnapshot() else {
-            return (CheckResult(source: "extras/coreml and extras/.coreml-download", id: id, title: title, status: "unmeasured",
+            return (CheckResult.unread(source: "extras/coreml and extras/.coreml-download", id: id, title: title,
                                detail: "The embedding runtime is unavailable, so the need for a model download cannot be checked.",
-                               human_action: "Restart NativeAgent, then run Doctor again to check the memory model download."), false, false)
+                               recovery: "Restart NativeAgent, then run Doctor again to check the memory model download."), false, false)
         }
         guard runtime.requestedBackend != ManagedEmbeddingProvider.mockBackend else {
             return (CheckResult(source: "extras/coreml and extras/.coreml-download", id: id, title: title, status: "not needed",
@@ -47,16 +47,16 @@ public enum DoctorEmbeddingDownloadCheck {
         let installation: EmbeddingModelDownload.Installation
         do { installation = try EmbeddingModelDownload.inspectInstallation(at: target) }
         catch {
-            return (CheckResult(source: target.path, id: id, title: title, status: "unmeasured",
+            return (CheckResult.unread(source: target.path, id: id, title: title,
                                detail: "Installation could not be inspected: \(error.localizedDescription)"), false, false)
         }
         if case .unknown(let reason) = installation.ownership {
-            return (CheckResult(source: target.path, id: id, title: title, status: "unmeasured",
+            return (CheckResult.unread(source: target.path, id: id, title: title,
                                detail: """
                                    Installation is unverified: ownership is unknown; bytes are preserved. \(reason) \
                                    \(installation.modelFailure ?? "The manifest and model artifacts passed inspection; Core ML Embedder checks loading.")
                                    """,
-                               human_action: EmbeddingModelDownload.ownershipRepairInstruction(at: target)), false, false)
+                               recovery: EmbeddingModelDownload.ownershipRepairInstruction(at: target)), false, false)
         }
         if case .downloader(let installedRelease) = installation.ownership, installedRelease == descriptor.sha256 {
             if let failure = installation.modelFailure {
@@ -67,18 +67,18 @@ public enum DoctorEmbeddingDownloadCheck {
             do {
                 let state = try await MemoryStore.shared.memoryEmbeddingEpochState()
                 guard let epoch = try await MemoryStore.shared.embeddingEpoch() else {
-                    return (CheckResult(source: "extras/coreml and memory/memory.sqlite: embedding epoch", id: id, title: title, status: "unmeasured",
+                    return (CheckResult.unread(source: "extras/coreml and memory/memory.sqlite: embedding epoch", id: id, title: title,
                                        detail: "The installed memory model's embedding epoch is unavailable."), false, false)
                 }
                 if state.activeEpoch != epoch.rawValue || state.dimensions != runtime.dimensions {
                     return (CheckResult(source: "extras/coreml and memory/memory.sqlite: embedding epoch", id: id, title: title, status: "warn",
                                        detail: "The installed memory model and memory search have different embedding epochs.",
                                        harm: "The agent cannot reliably find memories using the installed model.",
-                                       human_action: "Press Repair in Diagnostics → Health checks to retry memory search reconciliation.",
+                                       human_action: "Press Repair in Diagnostics → Checks to retry memory search reconciliation.",
                                            repair_available: true), true, false)
                 }
             } catch {
-                return (CheckResult(source: "extras/coreml and memory/memory.sqlite: embedding epoch", id: id, title: title, status: "unmeasured",
+                return (CheckResult.unread(source: "extras/coreml and memory/memory.sqlite: embedding epoch", id: id, title: title,
                                    detail: "The installed memory model's memory search epoch could not be checked: \(error.localizedDescription)"), false,
                                        false)
             }
@@ -114,7 +114,7 @@ public enum DoctorEmbeddingDownloadCheck {
         let userPause: EmbeddingModelDownload.UserPause
         do { userPause = try await EmbeddingModelDownloadController.shared.doctorUserPause() }
         catch {
-            return (CheckResult(source: "extras/.coreml-download", id: id, title: title, status: "unmeasured",
+            return (CheckResult.unread(source: "extras/.coreml-download", id: id, title: title,
                                detail: "Download pause state could not be read: \(error.localizedDescription)"), false, false)
         }
         if userPause == .paused {
@@ -142,7 +142,7 @@ public enum DoctorEmbeddingDownloadCheck {
                                    digest before installation.
                                    """,
                                harm: "Memory search cannot use the required model until its transfer finishes.",
-                               human_action: "Press Repair in Diagnostics → Health checks to resume the saved transfer.",
+                               human_action: "Press Repair in Diagnostics → Checks to resume the saved transfer.",
                                repair_available: true), false, true)
         }
         if bytes == descriptor.byteLength {

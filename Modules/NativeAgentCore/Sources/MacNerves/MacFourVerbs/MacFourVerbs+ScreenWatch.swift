@@ -12,10 +12,10 @@ extension MacFourVerbs {
             throw SenseFailure(code: Self.string(reply.detail["error"]) ?? "blind", message: reply.text, remedy: reply.detail["remedy"])
         case .seen(let sighting): seen = sighting
         }
-        guard let pid = seen.pid, let frame = seen.windowFrame else {
+        guard let pid = seen.pid, let number = seen.window?.number else {
             throw SenseFailure(code: "window_unavailable", message: "\(request.app) shows no window I can name to watch.")
         }
-        return try await MacScreenWatch.start(app: seen.appName ?? request.app, dataRoot: dataRoot, pid: pid, window: frame, sighting: seen, request: request,
+        return try await MacScreenWatch.start(app: seen.appName ?? request.app, dataRoot: dataRoot, pid: pid, window: number, sighting: seen, request: request,
             verbs: hands, turn: turn, context: context, authority: authority)
     }
 }

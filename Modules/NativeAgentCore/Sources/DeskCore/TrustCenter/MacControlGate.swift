@@ -74,6 +74,19 @@ package enum MacControlCategory: String, Sendable {
         case .spotlight: ("Spotlight search", "Kinds of control > Spotlight search")
         }
     }
+
+    package var letsMe: String {
+        switch self {
+        case .shell: "run commands on your Mac"
+        case .fileOps: "read, change and move files on your Mac"
+        case .accessibility: "read what is on your screen, and click and type there"
+        case .applescript: "work in your apps through AppleScript"
+        case .jxa: "work in your apps through JavaScript"
+        case .system: "use your Mac's system controls, like the volume"
+        case .notifications: "show notifications on your Mac"
+        case .spotlight: "search your Mac with Spotlight"
+        }
+    }
 }
 
 public func categoryPolicyKey(_ category: String) -> String? {
@@ -148,7 +161,7 @@ public enum MacControlGate {
         let policy = "trust/policy.json macControlPolicy"
         let owner = key.map { "\(policy).\($0)" } ?? policy
         if let control {
-            let tap = "Trust > Mac > Advanced Mac control > \(control); then Mac control > Save"
+            let tap = "Trust > This Mac > \(control)"
             return MacControlGateDecision(allowed: false,
                 reason: "mac_control_policy_disabled: \(owner)=false blocks this action. Only the owner can enable it at \(tap).",
                 remedy: Repair.why(owner: owner, tap: tap, instruction: "Only the user can enable this Mac control switch."))

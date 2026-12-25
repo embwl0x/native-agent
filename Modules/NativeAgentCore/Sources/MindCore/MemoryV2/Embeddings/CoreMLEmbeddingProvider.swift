@@ -6,7 +6,7 @@ import NativeAgentCore
 import PersistenceCore
 import Accelerate
 import CoreML
-// Blueprint: | `CoreMLEmbeddingProvider.swift` | Loads checked Core ML assets and serves corpus and query embeddings |
+// Blueprint: | `CoreMLEmbeddingProvider.swift` | Loads checked Core ML assets, keeps the model's digest across launches while its files are unchanged, and serves corpus and query embeddings |
 
 public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendable {
     public static let allowedModelExtensions: Set<String> = ["mlpackage", "mlmodelc", "mlmodel"]
@@ -15,13 +15,12 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
     private static func extrasFingerprint(_ installed: InstalledExtrasModel) throws -> String {
         let fm = FileManager.default
         func stamp(_ url: URL, relativeTo base: URL) throws -> String {
-            let attrs = try fm.attributesOfItem(atPath: url.path)
-            guard let size = (attrs[.size] as? NSNumber)?.int64Value,
-                  let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 else {
+            var info = stat()
+            guard unsafe lstat(url.path, &info) == 0, let print = SnapshotTailOpLog.FileStamp(info).print else {
                 throw EmbeddingError.invalidModelURL(reason: "Artifact size or modification time unavailable: \(url.path)")
             }
             let rel = NativeAgentWorkspaceRoot.relativePath(url.path, under: base.path).map { $0.isEmpty || base.path == "/" ? $0 : "/" + $0 } ?? url.path
-            return "\(rel)|\(size)|\(mtime)"
+            return "\(rel)|\(print)"
         }
         var lines: [String] = [try stamp(installed.vocabURL, relativeTo: installed.modelURL.deletingLastPathComponent()),
                                try stamp(installed.modelURL.deletingLastPathComponent().appendingPathComponent("embedding.json"),
@@ -75,16 +74,16 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
             throw EmbeddingError.modelNotFound(path: modelURL.path)
         }
         let modelArtifactDigest: String
-        let fingerprint = try vocabURL.map { try Self.extrasFingerprint(InstalledExtrasModel(
-            modelURL: modelURL, vocabURL: $0, modelID: modelId, dimensions: dimensions)) }
+        let installed = vocabURL.map { InstalledExtrasModel(modelURL: modelURL, vocabURL: $0, modelID: modelId, dimensions: dimensions) }
+        let fingerprint = try installed.map(Self.extrasFingerprint)
         let cachedDigest = Self.cachedExtrasEpoch.withLock { $0.flatMap { $0.fingerprint == fingerprint ? $0.digest : nil } }
         if let cachedDigest {
             modelArtifactDigest = cachedDigest
+        } else if let installed, let fingerprint {
+            modelArtifactDigest = try Self.keptArtifactDigest(installed, fingerprint: fingerprint)
+            Self.cachedExtrasEpoch.withLock { $0 = (fingerprint, modelArtifactDigest, nil) }
         } else {
             modelArtifactDigest = try Self.modelArtifactDigest(modelURL: modelURL)
-            if let fingerprint {
-                Self.cachedExtrasEpoch.withLock { $0 = (fingerprint, modelArtifactDigest, nil) }
-            }
         }
         self.embeddingEpoch = try Self.epoch(
             vocabURL: vocabURL,
@@ -142,6 +141,15 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
             dimensions: dimensions,
             maximumSequenceLength: maximumSequenceLength
         )
+    }
+
+    private static func keptArtifactDigest(_ installed: InstalledExtrasModel, fingerprint: String) throws -> String {
+        let kept = try KeptReadings(compileCacheRoot().appendingPathComponent("artifact-digests.json"), form: "1")
+        let print = SHA256Hex.of(Data(fingerprint.utf8))
+        if let digest = kept.read()[print] { return digest }
+        let digest = try modelArtifactDigest(modelURL: installed.modelURL)
+        if try extrasFingerprint(installed) == fingerprint { kept.keep([print: digest]) }
+        return digest
     }
 
     private static func modelArtifactDigest(modelURL: URL) throws -> String {
@@ -373,7 +381,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
         let fingerprint = try extrasFingerprint(installed)
         let cached = cachedExtrasEpoch.withLock { $0.flatMap { $0.fingerprint == fingerprint ? $0 : nil } }
         if let epoch = cached?.epoch { return epoch }
-        let digest = try cached?.digest ?? modelArtifactDigest(modelURL: installed.modelURL)
+        let digest = try cached?.digest ?? keptArtifactDigest(installed, fingerprint: fingerprint)
         let resolvedEpoch = try epoch(
             vocabURL: installed.vocabURL,
             dimensions: installed.dimensions,
@@ -385,16 +393,19 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
         return resolvedEpoch
     }
 
-    public func embed(_ texts: [String]) async throws -> [[Float]] {
-        try await embedItemsWithEpoch(texts).requireVectors()
+    @concurrent public func embed(_ texts: [String]) async throws -> [[Float]] {
+        try await embed(texts.map { tokenizer.encode($0, maxLength: maxSeqLength) })
     }
 
-    @concurrent public func embedItemsWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch {
-        let items = try await embed(texts.map { tokenizer.encode($0, maxLength: maxSeqLength) })
-        return MemoryEmbeddingItemBatch(epoch: embeddingEpoch, items: items)
+    public func passages(of text: String) -> MemoryPassageSplit? {
+        tokenizer.passages(of: text, maxLength: maxSeqLength).map { MemoryPassageSplit(epoch: embeddingEpoch, ranges: $0) }
     }
 
-    private func embed(_ encoded: [(inputIds: [Int], attentionMask: [Int])]) async throws -> [MemoryEmbeddingItem] {
+    func passages(of text: String, behind instruction: String) -> [Range<String.Index>] {
+        tokenizer.passages(of: text, maxLength: maxSeqLength - tokenizer.length(of: instruction, maxLength: maxSeqLength)) ?? []
+    }
+
+    private func embed(_ encoded: [(inputIds: [Int], attentionMask: [Int])]) async throws -> [[Float]] {
         var inputs: [MLFeatureProvider] = []
         var masks: [[Int]] = []
         inputs.reserveCapacity(encoded.count)
@@ -423,7 +434,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
         guard outputs.count == inputs.count else {
             throw EmbeddingError.modelNotLoaded(reason: "CoreML returned \(outputs.count) predictions for \(inputs.count) inputs")
         }
-        var results: [MemoryEmbeddingItem] = []
+        var results: [[Float]] = []
         results.reserveCapacity(encoded.count)
         for index in 0..<outputs.count {
             let out = outputs.features(at: index)
@@ -458,7 +469,7 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
         return array
     }
 
-    private static func meanPoolAndNormalize(_ array: MLMultiArray, mask: [Int], dim: Int) throws -> MemoryEmbeddingItem? {
+    private static func meanPoolAndNormalize(_ array: MLMultiArray, mask: [Int], dim: Int) throws -> [Float]? {
         let shape = array.shape.map(\.intValue)
         let pooled = shape == [1, dim] || shape == [dim]
         guard dim > 0, pooled || shape == [1, mask.count, dim] else { return nil }
@@ -479,8 +490,8 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
             guard bytes.count / elementSize / dim >= tokens, let base = unsafe bytes.baseAddress else {
                 throw EmbeddingError.modelNotLoaded(reason: "embedding output buffer is too short for its shape")
             }
-            func pool(_ elements: UnsafeBufferPointer<Float>) -> MemoryEmbeddingItem {
-                if pooled { return normalizedItem(Array(elements.prefix(dim))) }
+            func pool(_ elements: UnsafeBufferPointer<Float>) throws -> [Float] {
+                if pooled { return try l2norm(Array(elements.prefix(dim))) }
                 var sum = [Float](repeating: 0, count: dim)
                 var count: Float = 0
                 sum.withUnsafeMutableBufferPointer { result in
@@ -493,9 +504,9 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
                 if count > 0 {
                     for component in sum.indices { sum[component] /= count }
                 }
-                return normalizedItem(sum)
+                return try l2norm(sum)
             }
-            if array.dataType == .float32 { return unsafe pool(bytes.bindMemory(to: Float.self)) }
+            if array.dataType == .float32 { return try unsafe pool(bytes.bindMemory(to: Float.self)) }
             var floats = [Float](repeating: 0, count: dim * tokens)
             if array.dataType == .float16 {
                 let status = floats.withUnsafeMutableBytes { dest in
@@ -511,21 +522,16 @@ public final class CoreMLEmbeddingProvider: EmbeddingProvider, @unchecked Sendab
             } else {
                 unsafe vDSP_vdpsp(bytes.bindMemory(to: Double.self).baseAddress!, 1, &floats, 1, vDSP_Length(dim * tokens))
             }
-            return floats.withUnsafeBufferPointer { unsafe pool($0) }
+            return try floats.withUnsafeBufferPointer { try unsafe pool($0) }
         }
     }
 
     private static func l2norm(_ v: [Float]) throws -> [Float] {
-        try VectorMath.requireUsable(v)
         let wide = vDSP.floatToDouble(v)
-        let norm = vDSP.sumOfSquares(wide).squareRoot()
-        let normalized = vDSP.doubleToFloat(vDSP.divide(wide, norm))
-        try VectorMath.requireUsable(normalized, dimensions: v.count)
+        let normalized = vDSP.doubleToFloat(vDSP.divide(wide, vDSP.sumOfSquares(wide).squareRoot()))
+        do { try VectorMath.requireUsable(normalized) } catch {
+            throw EmbeddingError.modelNotLoaded(reason: "CoreML returned numbers that are not an embedding: \(error.localizedDescription)")
+        }
         return normalized
-    }
-
-    private static func normalizedItem(_ vector: [Float]) -> MemoryEmbeddingItem {
-        do { return .vector(try l2norm(vector)) }
-        catch { return .unembeddable(reason: error.localizedDescription) }
     }
 }

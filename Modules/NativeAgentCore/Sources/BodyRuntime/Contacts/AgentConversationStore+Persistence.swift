@@ -1,13 +1,12 @@
 import NativeAgentShared
 import Foundation
-import os
-import CryptoKit
+import GRDB
 import NativeAgentCore
 import PersistenceCore
 import MacNerves
 import MindCore
 import SenseCore
-// Blueprint: | `AgentConversationStore+Persistence.swift` | Atomic conversation saves, indexed queue and release transitions, changed sends and birth steering |
+// Blueprint: | `AgentConversationStore+Persistence.swift` | One row per conversation and one per exchange (`RowStore`), each written only when it changed and all of a save in one transaction; the rows as they stand held once per state of the file; a conversation let go stays as a row marked gone; what waited in another life of the data folder is stopped once, at launch |
 
 extension AgentConversationStore {
     func reconcileDeniedApprovals(_ rows: inout [AgentConversationRecord]) throws -> Bool {
@@ -18,104 +17,142 @@ extension AgentConversationStore {
         let ledgerHeld = rows.indices.filter { rows[$0].exchanges?.contains { $0.approvalId != nil && AgentConversationRecord.approvalWaits(
             $0.status) } == true }
         guard !held.isEmpty || !ledgerHeld.isEmpty else { return false }
-        let decisions = try ApprovalInbox.loadApprovalRowsChecked(
-            at: fileURL.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("workflows/approvals/requests.json"))
-        var changed = false
-        func decided(_ card: String) -> String? {
-            guard let decision = decisions.first(where: { if case .object(let value) = $0 { value["id"] == .string(card) } else { false } }),
-                  case .object(let approval) = decision, approval["status"] == .string("resolved"),
-                  case .string(let status)? = approval["decision"], ["denied", "canceled"].contains(status) else { return nil }
-            return status
+        let approvals = try ApprovalInbox.loadApprovalRowsChecked(
+            at: root.appendingPathComponent("workflows/approvals/requests.json"))
+        var decisions: [String: String] = [:]
+        for approval in approvals {
+            guard case .object(let fields) = approval, case .string(let id)? = fields["id"], fields["status"] == .string("resolved"),
+                  case .string(let status)? = fields["decision"], status == "denied" || status == "canceled" else { continue }
+            decisions[id] = status
         }
+        guard !decisions.isEmpty else { return false }
+        var changed = false
         for i in ledgerHeld {
             guard var history = rows[i].exchanges else { continue }
-            for index in history.indices where history[index].approvalId != nil && AgentConversationRecord.approvalWaits(history[index].status)
-                && history[index].id != rows[i].operationID {
-                guard let status = decided(history[index].approvalId!) else { continue }
+            for index in history.indices where history[index].id != rows[i].operationID && AgentConversationRecord.approvalWaits(history[index].status) {
+                guard let card = history[index].approvalId, let status = decisions[card] else { continue }
                 history[index].status = status; history[index].phase = "ready"
                 if history[index].settledAt == nil { history[index].settledAt = Date() }
                 changed = true
             }
-            rows[i].exchanges = try AgentConversationExchange.bounded(history, file: fileURL)
+            rows[i].exchanges = history
         }
         for i in held {
-            guard case .object(let receipt)? = rows[i].receipt,
-                  let decision = decisions.first(where: { if case .object(let value) = $0 { value["id"] == receipt["approvalId"] } else { false } }),
-                  case .object(let approval) = decision, approval["status"] == .string("resolved"),
-                  case .string(let status)? = approval["decision"], ["denied", "canceled"].contains(status) else { continue }
+            guard case .string(let card)? = rows[i].receiptField("approvalId"), let status = decisions[card] else { continue }
             let outcome: ToolNotRunStatus = status == "denied" ? .personDenied : .approvalCanceled
             rows[i].receipt = .object(["status": .string(status), "sent": .bool(false), "completed": .bool(false),
-                "approvalId": receipt["approvalId"]!, "detail": .string(outcome.sentence())])
+                "approvalId": .string(card), "detail": .string(outcome.sentence())])
             rows[i].phase = "ready"; rows[i].automaticRead = false; rows[i].nextReadAt = nil; rows[i].deliveryState = nil
-            try Self.absorbExchange(into: &rows[i], file: fileURL)
+            Self.absorbExchange(into: &rows[i])
             changed = true
         }
         return changed
     }
 
     func select(_ rows: [AgentConversationRecord], scope: String, agent: String, label: String?) throws -> AgentConversationRecord? {
-        let matches = rows.filter { $0.scopeSessionID == scope && $0.agent == agent }
-        if let label {
-            let named = matches.filter { $0.id == label || $0.label.caseInsensitiveCompare(label) == .orderedSame }
-            guard Set(named.map { $0.conversationID ?? $0.id }).count <= 1 else {
-                throw Failure(message: "Choose a conversation: more than one is named “\(label)”; name it by id: "
-                    + named.map(\.id).joined(separator: ", "))
-            }
-            return named.max { $0.updatedAt < $1.updatedAt }
-        }
+        let matches = rows.filter { $0.agent == agent && ($0.scopeSessionID == scope || $0.id == label) }
+        if let label { return try Self.named(label, in: matches) }
         if let held = Self.ownThread(scope: scope, agent: agent) {
             return matches.filter { $0.conversationID == held }.max { $0.updatedAt < $1.updatedAt }
         }
         return matches.first(where: { $0.selected }) ?? matches.max { $0.updatedAt < $1.updatedAt }
     }
 
+    static let relativePath = "agents/conversations.sqlite"
+
+    var root: URL { fileURL.deletingLastPathComponent().deletingLastPathComponent() }
+    private var kept: RowStore { RowStore.at(fileURL, Self.shape(root)) }
+
     func locked<T>(_ work: (inout [AgentConversationRecord], [AgentConversationRecord]) throws -> T) throws -> T {
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-        return try CredentialFileLock.withLock(fileURL) {
+        try holding {
             let committed = try loadCommitted()
-            var rows = try normalizing(committed)
+            var rows = committed
             return try work(&rows, committed)
         }
     }
-    func load() throws -> [AgentConversationRecord] {
-        try normalizing(loadCommitted())
+
+    private func holding<T>(_ work: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                               attributes: [.posixPermissions: 0o700])
+        return try CredentialFileLock.withLock(fileURL, work)
     }
 
-    private static let committedRecords = StampedMemo<URL, [AgentConversationRecord]>(capacity: 4)
+    private static let standing = StampedMemo<URL, [AgentConversationRecord]>(capacity: 4)
 
     func loadCommitted() throws -> [AgentConversationRecord] {
-        try Self.committedRecords.value(for: fileURL, stamps: { [SnapshotTailOpLog.fileStamp(fileURL)] }) {
-            try readCommitted()
+        try Self.standing.value(for: fileURL, stamps: { [SnapshotTailOpLog.fileStamp(fileURL)] }) {
+            try kept.read(Self.rows) ?? []
         }
     }
 
-    private func readCommitted() throws -> [AgentConversationRecord] {
-        let data: Data
-        do { data = try Data(contentsOf: fileURL) }
-        catch CocoaError.fileReadNoSuchFile { return [] }
-        guard data.count <= 50 * 1024 * 1024 else { throw Failure(message: "Saved conversations are too large to read safely.") }
-        let rows = try JSONDecoder().decode([AgentConversationRecord].self, from: data)
-        guard rows.count <= 512, Set(rows.map(\.id)).count == rows.count,
-              rows.allSatisfy({ UUID(uuidString: $0.id) != nil && UUID(uuidString: $0.operationID) != nil && !$0.scopeSessionID.isEmpty }) else {
-            throw Failure(message: "Saved conversations are unavailable; existing records were preserved.")
+    func reading<Value>(_ body: (Database) throws -> Value) throws -> Value? { try kept.read(body) }
+
+    @discardableResult
+    func writing<Value>(_ rows: [AgentConversationRecord]? = nil, _ body: (Database) throws -> Value) throws -> Value {
+        try holding {
+            let after = try rows ?? loadCommitted()
+            let value = try kept.write(body)
+            Self.standing.keep(after, for: fileURL, stamps: [SnapshotTailOpLog.fileStamp(fileURL)])
+            return value
         }
-        for row in rows {
-            guard row.operationStartedAt != nil else {
-                throw Failure(message: """
-                    Conversation \(row.id) has no operation start time. Repair its retained evidence in \(fileURL.path); existing bytes were \
-                    preserved.
-                    """)
+    }
+
+    private static func rows(_ db: Database) throws -> [AgentConversationRecord] {
+        let decoder = JSONDecoder()
+        var exchanges: [String: [AgentConversationExchange]] = [:]
+        let said = try Row.fetchCursor(db, sql: "SELECT conversation, row FROM exchange ORDER BY conversation, place")
+        while let row = try said.next() {
+            let conversation: String = row["conversation"], data: Data = row["row"]
+            exchanges[conversation, default: []].append(try decoder.decode(AgentConversationExchange.self, from: data))
+        }
+        return try Data.fetchAll(db, sql: "SELECT row FROM conversation WHERE NOT gone ORDER BY seq").map { data in
+            var row = try decoder.decode(AgentConversationRecord.self, from: data)
+            row.exchanges = exchanges[row.id]
+            return row
+        }
+    }
+
+    static func put(_ row: AgentConversationRecord, was old: AgentConversationRecord?, in db: Database) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var bare = row, before = old
+        bare.exchanges = nil; before?.exchanges = nil
+        if old == nil {
+            try db.execute(sql: "INSERT INTO conversation(id, gone, row) VALUES (?, 0, ?)", arguments: [row.id, try encoder.encode(bare)])
+        } else if bare != before {
+            try db.execute(sql: "UPDATE conversation SET row = ? WHERE id = ? AND NOT gone", arguments: [try encoder.encode(bare), row.id])
+        }
+        let now = row.exchanges ?? [], then = old?.exchanges ?? []
+        for (place, exchange) in now.enumerated() where !then.indices.contains(place) || then[place] != exchange {
+            try db.execute(sql: """
+                INSERT INTO exchange(conversation, id, place, row) VALUES (?, ?, ?, ?)
+                ON CONFLICT(conversation, id) DO UPDATE SET place = excluded.place, row = excluded.row
+                """, arguments: [row.id, exchange.id, place, try encoder.encode(exchange)])
+        }
+        let ids = Set(now.map(\.id))
+        for exchange in then where !ids.contains(exchange.id) {
+            try db.execute(sql: "DELETE FROM exchange WHERE conversation = ? AND id = ?", arguments: [row.id, exchange.id])
+        }
+    }
+
+    private static func letGo(_ row: AgentConversationRecord, in db: Database) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try db.execute(sql: "UPDATE conversation SET gone = 1, row = ? WHERE id = ? AND NOT gone", arguments: [try encoder.encode(row), row.id])
+        try db.execute(sql: "DELETE FROM exchange WHERE conversation = ?", arguments: [row.id])
+    }
+
+    func gone() throws -> [AgentConversationRecord] {
+        (try kept.read { try Data.fetchAll($0, sql: "SELECT row FROM conversation WHERE gone ORDER BY seq") } ?? []).compactMap {
+            do { return try JSONDecoder().decode(AgentConversationRecord.self, from: $0) }
+            catch {
+                nativeLog("AgentConversationStore: a conversation let go earlier does not read and stays in %@: %@", fileURL.path, String(describing: error))
+                return nil
             }
-            try AgentConversationExchange.validate(row.exchanges, file: fileURL)
         }
-        return rows
     }
 
-    private func normalizing(_ committed: [AgentConversationRecord]) throws -> [AgentConversationRecord] {
-        guard !committed.isEmpty else { return committed }
-        var rows = committed
-        let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
+    func stopOtherLives(_ rows: inout [AgentConversationRecord]) throws {
         let life = try DataRootLife.current(in: root)
         for i in rows.indices {
             for j in rows[i].queued?.indices ?? 0..<0 where DataRootLife.life(of: rows[i].queued?[j].lifeID) != life {
@@ -142,29 +179,32 @@ extension AgentConversationStore {
             receipt["reason"] = .string(DataRootLife.stoppedReason)
             rows[i].receipt = .object(receipt)
         }
-        return rows
     }
+
+    static func wearTakenNames(_ rows: inout [AgentConversationRecord], where changed: (AgentConversationRecord) -> Bool = { _ in true }) {
+        for i in rows.indices where rows[i].takenName != true && rows[i].conversationID != nil && changed(rows[i]) {
+            guard let name = takenName(rows[i].conversationID, agent: rows[i].agent, in: rows) else { continue }
+            (rows[i].label, rows[i].takenName) = (name, true)
+        }
+    }
+
     func save(_ rows: [AgentConversationRecord], committed: [AgentConversationRecord],
-              birth: (id: String, sources: [String])? = nil) throws {
+              birth: (id: String, sources: [String], cause: String)? = nil) throws {
         guard rows != committed else { return }
-        let previous = try normalizing(committed)
-        let byID = Dictionary(uniqueKeysWithValues: committed.indices.map { (committed[$0].id, $0) })
+        let before = Dictionary(uniqueKeysWithValues: committed.map { ($0.id, $0) })
         var rows = rows
+        Self.wearTakenNames(&rows) { before[$0.id] != $0 }
         var changes = ConversationChanges(previous: SnapshotTailOpLog.fileStamp(fileURL))
-        var released = false
         for index in rows.indices {
-            let row = rows[index]
-            let prior = byID[row.id]
-            let original = prior.map { committed[$0] }
-            guard original != row else { continue }
+            let row = rows[index], old = before[row.id]
+            guard old != row else { continue }
             changes.rows.insert(row.id)
             for (send, obligations) in row.settledObligations ?? [:] where obligations["accept"] != nil
-                && (original?.agent != row.agent || original?.settledObligations?[send]?["accept"] != obligations["accept"]) {
+                && (old?.agent != row.agent || old?.settledObligations?[send]?["accept"] != obligations["accept"]) {
                 changes.deliveries.insert(send)
             }
-            if original?.exchanges != row.exchanges { try AgentConversationExchange.validate(row.exchanges, file: fileURL) }
-            guard let prior else { continue }
-            let old = previous[prior]
+            if !["sending", "waiting"].contains(row.phase) { rows[index].live = nil }
+            guard let old else { continue }
             func settle(_ id: String, key: String, accepted: Bool, reason: ObligationPhase.LetGo) {
                 var obligation = Experience.Obligation(to: "conversation:" + old.id)
                 obligation.phase = accepted ? .accepted : .letGo
@@ -181,28 +221,26 @@ extension AgentConversationStore {
                     for key in ["accept", "answer"] { settle(item.id, key: key, accepted: false, reason: .cancelled) }
                 }
             }
-            guard rows[index].agent.hasPrefix("peer:") else { continue }
-            let kept = Set((rows[index].exchanges ?? []).map(\.id) + (rows[index].releasing ?? []).map(\.id))
-            let letGo = (old.exchanges ?? []).filter { !kept.contains($0.id) }
-            if !letGo.isEmpty { rows[index].releasing = (rows[index].releasing ?? []) + letGo; released = true }
         }
-        let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(rows)
-        guard data.count <= 50 * 1024 * 1024 else {
-            throw Failure(message: "Saved conversations exceed their storage limit; existing records were preserved.")
+        let ids = Set(rows.map(\.id)), saved = rows
+        try writing(saved) { db in
+            for row in saved where changes.rows.contains(row.id) { try Self.put(row, was: before[row.id], in: db) }
+            for row in committed where !ids.contains(row.id) { try Self.letGo(row, in: db) }
         }
-        let revision = try DurableFiles.writeDataAtomicDurable(data, to: fileURL, trackingRevision: true)
-        recordExperiences(rows, changes: changes, revision: revision, birth: birth)
-        do { try AgentConversationLiveStore(dataRoot: root).merge([], records: rows) }
-        catch {
-            RepairOwed.owe(root, id: "conversation-live", kind: .act,
-                operation: "agent.conversation.live", owner: "agents/conversation-live.json",
-                words: "Conversation was saved, but its live projection did not settle: " + error.localizedDescription,
-                lever: "Repair the named live projection; the saved conversation remains authoritative.")
+        let changed = saved.filter { changes.rows.contains($0.id) }
+        AgentConversationLives.settle(changed, root: root)
+        var sessions = Set<String>()
+        for row in changed + committed.filter({ !ids.contains($0.id) }) {
+            let old = before[row.id]
+            guard row.exchanges != old?.exchanges || row.queued != old?.queued || row.settledObligations != old?.settledObligations
+                || row.phase != old?.phase || row.stop != old?.stop || !ids.contains(row.id) else { continue }
+            sessions.insert(row.scopeSessionID)
+            for exchange in row.exchanges ?? [] { sessions.insert(exchange.scopeSessionID ?? row.scopeSessionID) }
+            for item in row.queued ?? [] { sessions.insert(item.scopeSessionID ?? row.scopeSessionID) }
         }
+        for session in sessions { AgentMessageStanding.Moved.post(session) }
+        recordExperiences(saved, changes: changes, revision: SnapshotTailOpLog.fileStamp(fileURL), birth: birth)
         AgentConversationRunning.shared.changed()
-        if released { Self.release(dataRoot: root) }
+        if saved.contains(where: { changes.rows.contains($0.id) && $0.wordsMayLeave }) { Self.release(dataRoot: root) }
     }
 }

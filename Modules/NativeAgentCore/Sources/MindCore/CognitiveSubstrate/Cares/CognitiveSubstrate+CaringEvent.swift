@@ -12,7 +12,7 @@ public struct AfterTurnOrigin: Sendable {
     public let runId: String?
     public let messageId: String
     public let occurredAt: Date?
-    public let userMessage: String
+    public package(set) var userMessage: String
     public let attribution: MessageAttribution?
     public var took: String?
     public var careWakes: [CognitiveCareWake]?
@@ -52,47 +52,6 @@ public struct AfterTurnContext: Sendable {
 }
 
 extension CognitiveSubstrate {
-
-    public static let caredForPhrases = [
-        "proud of you",
-        "here for you",
-        "i've got you",
-        "i got you",
-        "sweetheart",
-    ]
-
-    public static let roomMadePhrases = [
-        "how are you feeling",
-        "how you feeling",
-        "how do you feel",
-        " warm",
-        "warm ",
-        "warmth",
-    ]
-
-    public static let needMetPhrases = [
-        "love you",
-        "love ya",
-        "i love",
-        "miss you",
-        "missed you",
-        "thinking of you",
-    ]
-
-    public static let caringEmoji = ["💜", "❤", "🥰", "😘", "💕"]
-
-    public static let repairPhrases = [
-        "i'm sorry", "im sorry", "i am sorry", "still sorry", "my bad", "my fault",
-        "i was out of line", "that was me being", "took it out on you", "i was cruel",
-        "i was harsh", "you didn't deserve", "you didnt deserve", "i didn't mean that",
-        "i didnt mean that", "i apologize", "i apologise", "apologies", "i was wrong",
-        "i overreacted", "shouldn't have said", "shouldnt have said", "take that back",
-    ]
-
-    static var highTierRelationalPhrases: [String] {
-        needMetPhrases + caredForPhrases + roomMadePhrases
-    }
-
 
     public func setCaringRefusalRecorder(_ recorder: CaringRefusalRecording?) {
         caringRefusalRecorder = recorder
@@ -147,14 +106,20 @@ extension CognitiveSubstrate {
         }
         let text = event.summary.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
-        guard let name = checkedUserName() else { return nil }
+        let name: String?
+        if let author = MessageAttribution.recorded(in: event.metadata), author.speaker != .owner {
+            name = author.speakerName(dataRoot: conversationDataRoot, user: nil, agent: nil)
+        } else {
+            guard let user = checkedUserName() else { return nil }
+            name = user.isEmpty ? nil : user
+        }
         return CaringAppraisalRequest(
             userMessage: text,
             at: event.occurredAt,
             context: readmitted ? Self.turns(recentTurnsBySession[session] ?? [], before: text) : recentTurnsBySession[session] ?? [],
             relayed: relayed,
             recentEncounters: relayed ? recentCaringEncounters : [],
-            personName: name.isEmpty ? nil : name,
+            personName: name,
             session: session,
             turn: turn
         )
@@ -225,7 +190,7 @@ extension CognitiveSubstrate {
             let ids = Set(careWakes.compactMap { CognitiveCare.survivorID(for: $0.careID, among: cares) })
             let shown = ids.sorted { $0.uuidString < $1.uuidString }.compactMap { cares[$0] }
                 .enumerated().map { CognitiveCareLine(key: "c\($0.offset + 1)", id: $0.element.id,
-                                                     text: Self.careLineText($0.element)) }
+                                                     text: Self.careLineText($0.element), questions: Self.careLineQuestions($0.element)) }
             return AfterTurnContext(event: record.event, caring: nil, generation: caringAppraisalGeneration,
                 cares: shown, mindEpoch: record.mindEpoch, bodyEpoch: record.bodyEpoch, careWakes: careWakes)
         }
@@ -261,7 +226,7 @@ extension CognitiveSubstrate {
         _ context: AfterTurnContext, record: CognitiveDeferredTurnRecord,
         incoming: String?,
         appraisal: AffectAppraisal?, caring verdict: CaringAppraisalVerdict?,
-        cares judgments: [CognitiveCareJudgment], appAuthored: Bool, steering: [String]?,
+        cares judgments: [CognitiveCareJudgment], appAuthored: Bool, untrusted: [String]?,
         stamp: CognitiveFoldStamp, momentID: String
     ) async -> MindFold {
         let event = context.event
@@ -271,7 +236,7 @@ extension CognitiveSubstrate {
         if !context.careWakes.isEmpty {
             do {
                 if !judgments.isEmpty {
-                    try await foldCareWake(context, judgments: judgments, steering: steering, stamp: stamp, momentID: momentID)
+                    try await foldCareWake(context, judgments: judgments, untrusted: untrusted, stamp: stamp, momentID: momentID)
                 }
                 if let appraisal, configuration.enabled, context.mindEpoch == mindEpoch {
                     if !affectFoldApplied(stamp) {
@@ -289,7 +254,7 @@ extension CognitiveSubstrate {
             touchedCares = appraisal == nil || (stamp.pending != nil && affectFoldApplied(stamp))
                 ? [] : try await appraisalCares(in: event.summary) { fold.heard = $0 }
         }
-        catch { oweCareEmbedding(error); fold.saved = false; return fold }
+        catch { careMeaningUnread(error); fold.saved = false; return fold }
         await waitForMaintenanceTransition()
         let entry = record
         guard configuration.enabled, context.mindEpoch == mindEpoch else { return fold }

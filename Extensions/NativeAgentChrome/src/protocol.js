@@ -14,10 +14,13 @@ export const ACTIONS = Object.freeze([
   "attach",
   "extension.reload",
   "tab.close",
+  "tab.hand_over",
   "navigate",
   "page.snapshot.read",
   "page.look",
   "page.preview",
+  "page.form.hold",
+  "page.form.release",
   "page.element.click",
   "page.element.fill",
   "page.element.type",
@@ -161,22 +164,32 @@ function validatePayload(action, payload) {
     case "page.look":
       requireInteger(payload.tabId, "tabId", 0);
       optionalInteger(payload.expectedUserSequence, "expectedUserSequence", 0, Number.MAX_SAFE_INTEGER);
-      if (action === "page.look") optionalInteger(payload.screenPreviewMaxWidth, "screenPreviewMaxWidth", 1, 4096);
+      return;
+    case "tab.hand_over":
+      requireInteger(payload.tabId, "tabId", 0);
+      optionalInteger(payload.expectedUserSequence, "expectedUserSequence", 0, Number.MAX_SAFE_INTEGER);
+      requireId(payload.wallId, "wallId");
+      requireHttpURL(payload.url);
       return;
     case "page.preview":
       requireInteger(payload.tabId, "tabId", 0);
       optionalInteger(payload.expectedUserSequence, "expectedUserSequence", 0, Number.MAX_SAFE_INTEGER);
       requireInteger(payload.maxWidth, "maxWidth", 1, 4096);
-      optionalBoolean(payload.hasReadText, "hasReadText");
       return;
     case "navigate":
       optionalInteger(payload.tabId, "tabId", 0, Number.MAX_SAFE_INTEGER);
       optionalInteger(payload.expectedUserSequence, "expectedUserSequence", 0, Number.MAX_SAFE_INTEGER);
       optionalBoolean(payload.newTab, "newTab");
+      optionalBoolean(payload.forRead, "forRead");
       if (payload.newTab === true && (payload.tabId !== undefined || ["back", "forward"].includes(payload.url))) {
         throw new ProtocolError("invalid_payload", "newTab opens a destination in a new tab; omit tabId and do not use back/forward.");
       }
-      if (payload.url !== "back" && payload.url !== "forward") requireNavigationURL(payload.url);
+      if (payload.search !== undefined) {
+        optionalString(payload.search, "search", 2048);
+        if (payload.url !== undefined || !payload.search.trim()) {
+          throw new ProtocolError("invalid_payload", "search is words, in place of a url; nothing was dispatched.");
+        }
+      } else if (payload.url !== "back" && payload.url !== "forward") requireNavigationURL(payload.url);
       return;
     case "page.snapshot.read":
       requireInteger(payload.tabId, "tabId", 0);
@@ -186,7 +199,6 @@ function validatePayload(action, payload) {
       optionalString(payload.expectedDocumentId, "expectedDocumentId", 128);
       if (payload.expectedURL !== undefined) requireNavigationURL(payload.expectedURL);
       optionalInteger(payload.expectedUserSequence, "expectedUserSequence", 0, Number.MAX_SAFE_INTEGER);
-      optionalInteger(payload.screenPreviewMaxWidth, "screenPreviewMaxWidth", 1, 4096);
       if (payload.readCursor !== undefined) {
         const cursor = requireObject(payload.readCursor, "readCursor");
         requireInteger(cursor.tabId, "readCursor.tabId", 0);
@@ -241,11 +253,28 @@ function validatePayload(action, payload) {
         throw new ProtocolError("invalid_payload", "Snapshot scope must be page or main_content.");
       }
       return;
+    case "page.form.hold":
+      requireTabAndSequence(payload);
+      requireInteger(payload.frameId, "frameId", 0);
+      requireId(payload.documentId, "documentId");
+      requireId(payload.holdId, "holdId");
+      if (!Array.isArray(payload.fields) || payload.fields.length > 100) {
+        throw new ProtocolError("invalid_payload", "fields must be a list of at most 100 controls.");
+      }
+      for (const field of payload.fields) requireHeldControl(field, ["fill", "set_checked", "select"]);
+      if (payload.submit !== undefined) requireHeldControl(payload.submit, ["click"]);
+      if (!payload.fields.length && payload.submit === undefined) throw new ProtocolError("invalid_payload", "A hold names at least one control.");
+      return;
+    case "page.form.release":
+      requireTabAndSequence(payload);
+      requireId(payload.holdId, "holdId");
+      return;
     case "page.element.click":
       requireTabAndSequence(payload);
       requireId(payload.snapshotId, "snapshotId");
       requireId(payload.nodeId, "nodeId");
       optionalString(payload.button, "button", 16);
+      optionalBoolean(payload.onlyInside, "onlyInside");
       return;
     case "page.element.fill":
       requireSnapshotNodeAction(payload);
@@ -263,6 +292,7 @@ function validatePayload(action, payload) {
     case "page.element.keypress":
       requireSnapshotNodeAction(payload);
       requireKeySpec(payload.key);
+      optionalBoolean(payload.onlyInside, "onlyInside");
       return;
     case "page.element.set_checked":
       requireSnapshotNodeAction(payload);
@@ -270,6 +300,7 @@ function validatePayload(action, payload) {
       return;
     case "page.element.double_click":
       requireSnapshotNodeAction(payload);
+      optionalBoolean(payload.onlyInside, "onlyInside");
       return;
     case "page.element.drag":
       requireSnapshotNodeAction(payload);
@@ -280,14 +311,21 @@ function validatePayload(action, payload) {
       if (payload.condition === "element_state") {
         requireId(payload.snapshotId, "snapshotId");
         requireId(payload.nodeId, "nodeId");
-        if (!["visible", "hidden", "enabled", "disabled"].includes(payload.state)) {
+        if (!["visible", "hidden", "enabled", "disabled", "changed", "settled"].includes(payload.state)) {
           throw new ProtocolError("invalid_payload", "page.wait state is unsupported.");
         }
+      } else if (payload.condition === "text") {
+        requireBoundedText(payload.text, "text", 2_048);
+        if (!payload.text.trim()) throw new ProtocolError("invalid_payload", "Waiting for text needs the text.");
       } else if (payload.condition !== "navigation_settled") {
         throw new ProtocolError("invalid_payload", "page.wait condition is unsupported.");
       }
       optionalInteger(payload.timeoutMs, "timeoutMs", 100, 10_000);
       optionalInteger(payload.settleMs, "settleMs", 0, 2_000);
+      if (payload.snapshot !== undefined) {
+        validatePayload("page.snapshot.read", { ...requireObject(payload.snapshot, "snapshot"),
+          tabId: payload.tabId, expectedUserSequence: payload.expectedUserSequence });
+      }
       return;
     case "page.media":
       requireTabAndSequence(payload);
@@ -306,6 +344,17 @@ function validatePayload(action, payload) {
     default:
       throw new ProtocolError("unknown_action", `Unknown action '${action}'.`);
   }
+}
+
+function requireHeldControl(value, acts) {
+  const control = requireObject(value, "control");
+  requireId(control.id, "control.id");
+  requireId(control.element, "control.element");
+  requireBoundedText(control.label, "control.label", 2_048);
+  if (!acts.includes(control.act)) throw new ProtocolError("invalid_payload", `control.act must be ${acts.join(", ")}.`);
+  if (control.act === "fill") requireBoundedText(control.value, "control.value", 50_000);
+  if (control.act === "set_checked") requireBoolean(control.checked, "control.checked");
+  if (control.act === "select") requireStringArray(control.choices, "control.choices", 1, 100, 1_024);
 }
 
 function requireSnapshotNodeAction(payload) {
@@ -366,16 +415,15 @@ function requireObject(value, field) {
   return value;
 }
 
-function requireInteger(value, field, minimum) {
-  if (!Number.isInteger(value) || value < minimum) {
-    throw new ProtocolError("invalid_payload", `${field} must be an integer >= ${minimum}.`);
+function requireInteger(value, field, minimum, maximum) {
+  if (!Number.isInteger(value) || value < minimum || (maximum !== undefined && value > maximum)) {
+    const range = maximum === undefined ? `>= ${minimum}` : `from ${minimum} through ${maximum}`;
+    throw new ProtocolError("invalid_payload", `${field} must be an integer ${range}.`);
   }
 }
 
 function optionalInteger(value, field, minimum, maximum) {
-  if (value !== undefined && (!Number.isInteger(value) || value < minimum || value > maximum)) {
-    throw new ProtocolError("invalid_payload", `${field} must be an integer from ${minimum} through ${maximum}.`);
-  }
+  if (value !== undefined) requireInteger(value, field, minimum, maximum);
 }
 
 function requireFiniteNumber(value, field, minimum, maximum) {

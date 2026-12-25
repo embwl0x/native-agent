@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import MacNerves
-// Blueprint: | `Parts+Save.swift` | Inherited reviews, staging and trials |
+// Blueprint: | `Parts+Save.swift` | `ability.save`: its declared arguments, checks and the exact candidate they make |
 
 extension Parts {
     static let descriptionLimit = 500
@@ -16,7 +16,8 @@ extension Parts {
     enum SavePolicy {
         static let rehearsalGuidance = """
             With no recorded tape or supplied origin, the user's save can keep the version immediately. So can the agent's own save under Full Mac \
-            when Trust permits it. This includes trial saves. Use ability.validate when ability.save returns a draft and names it as the next call.
+            when Trust permits it. This includes trial saves. A version that brings examples (fixtures) is rehearsed on them first; one that does not hold \
+            leaves it a draft, and the version that works stays. Use ability.validate when ability.save returns a draft and names it as the next call.
             """
 
         static func keepsImmediately(fixtures: JSONValue, suppliedOrigin: JSONValue?, origin: JSONValue, name: String,
@@ -60,7 +61,7 @@ extension Parts {
             ])])])
         return object(AbilityStore.partArgumentSchemas.merging([
             "id": text(
-                "Required: a new id, or an existing ability's id or name. New ids normalize to 2–64 lowercase letters, digits, - and _, a letter first."),
+                "Except with repairs, name one ability. New ids start with a letter, then letters, digits, - or _ (2–64 total)."),
             "description": text("""
                 Required for a new ability; omitted on revision it inherits. Nonempty after trimming. Save keeps the first line within \
                 \(descriptionLimit) characters, ending at its last sentence when possible, and says when it shortened it; details belong in params \
@@ -98,20 +99,19 @@ extension Parts {
                 "Original source SHA-256 digests from the conversion census."),
             "create_only": .object(["type": .string("boolean"), "description": .string("Refuse an occupied id or name instead of revising it.")]),
             "trial": .object(["type": .string("boolean"), "description": .string("""
-                Revise a kept ability as a trial: code or edits, and why, are required. The stem records the trial (learned.trial) and judges it \
-                against the kept version from its runs; one open trial per ability. A later save without trial supersedes an open trial. \
-                \(SavePolicy.rehearsalGuidance) For your turn program (id: "turn") every revision is a trial and needs why; trial may be omitted, \
-                and a revision supersedes its open trial.
+                Revise with code or edits and why. One open trial per ability, judged against kept runs. An ordinary save supersedes it. \
+                Every turn revision starts a trial and replaces any open one.
                 """)]),
             "set_aside": .object(["type": .string("boolean"), "description": .string("""
-                Set aside an open trial whose version is current: the kept version's code and declarations are saved forward as a new version, \
-                under the same Trust as any save. Send only id, and why if any. For your turn program (id: "turn"), turn.prev.js is saved forward.
+                Send id and optional why. Save the kept version forward under the same Trust or discard a waiting trial draft.
                 """)]),
-            "why": .object(["type": .string("string"), "pattern": .string(#"\S"#), "maxLength": .int(Int64(whyLimit)), "description": .string("""
-                With trial or set_aside: the reason in a sentence, at most \(whyLimit) characters after trimming. Shown, never scored. Required with \
-                every revision of your turn program (id: "turn"), since each one is a trial: what it changes and the surprise it answers.
-                """)])
-        ]) { _, value in value }, required: ["id"])
+            "measure": text("Turn revision only. Track this notebook key through the trial."),
+            "repairs": list(.object([:]), """
+                With why alone, one {id,version,edits} per ability from Tools item repairs:<action>[:field]. Each saves independently.
+                """),
+            "why": .object(["type": .string("string"), "pattern": .string(#"\S"#), "maxLength": .int(Int64(whyLimit)),
+                "description": .string("Reason kept with the revision. Required for trials, turn edits and repairs.")])
+        ]) { _, value in value })
     }()
 
     public func save(_ input: [String: JSONValue], steer: [String], fullMac: Bool, origin given: JSONValue? = nil,
@@ -119,7 +119,7 @@ extension Parts {
         try await save(input, steer: steer, fullMac: fullMac, origin: given, invocation: invocation, keptSelf: nil)
     }
 
-    private func save(_ input: [String: JSONValue], steer: [String], fullMac: Bool, origin given: JSONValue?,
+    func save(_ input: [String: JSONValue], steer: [String], fullMac: Bool, origin given: JSONValue?,
         invocation: Invocation, keptSelf: (kept: OwnedProgramStore.Candidate, why: String?)?) async throws -> [String: JSONValue] {
         let started = ContinuousClock.now
         let timing = SaveTiming(started: started)
@@ -268,6 +268,7 @@ extension Parts {
                 throw repair.syntaxFailure(failure, instruction: instruction + " A turn program defines function step(state, event) { ... }.")
             }
         }
+        if input["measure"] != nil { throw PartError.saveRefusal("measure belongs to a turn revision.") }
         if existing == nil, let shipped = try AbilityStore.reservedPart(id) {
             throw PartError.saveRefusal("\(shipped) is reserved for the app's own part. Choose another id.")
         }
@@ -284,9 +285,6 @@ extension Parts {
             guard !text.isEmpty else { throw PartError.saveRefusal("why is nonempty text after trimming.") }
             guard text.count <= Self.whyLimit else { throw PartError.saveRefusal("why is at most \(Self.whyLimit) characters after trimming; this one has \(text.count).") }
             why = text
-            if !trial && !settingAside && !firstTrial {
-                timing.whyNote = "The reason was not kept because only trials and setting a trial aside have a saved reason record"
-            }
         }
         if trial || settingAside { try abilities.changeTrial(id: id, .reconcile(by: "stem"), turn: invocation.execution.turn) }
         let accounting = try trial || settingAside ? abilities.states()[id]?.objectValue ?? [:] : [:]
@@ -315,6 +313,9 @@ extension Parts {
     }
 
     private func savedCode(_ input: [String: JSONValue], base: OwnedProgramStore.Candidate?, id: String) throws -> String {
+        if let expected = input["__repair_version"], expected.stringValue != base?.digest {
+            throw PartError.saveRefusal("\(id) changed. Read the selected version before revising it.")
+        }
         var code = Self.string(input, "code")
         if let edits = input["edits"] {
             guard code == nil else { throw PartError.saveRefusal("Send code or edits, not both.") }
@@ -416,11 +417,27 @@ extension Parts {
         var header = input.filter { AbilityStore.partKeys.contains($0.key) }
         for key in AbilityStore.partKeys where header[key] == nil { header[key] = was[key] }
         let part = try AbilityStore.partHeader(header)
+        do { _ = try Self.checkedWakes(JSONValue.stringArray(part["wake"])) }
+        catch { throw PartError.saveRefusal(error.localizedDescription) }
         if let answered = AbilityStore.answeredInputSchema(part["answers"]) {
             if let declared = input["params"], declared != .null {
                 throw repair.failure("params_beside_answers", "answers declares this part's inputs. Clear params with null.", patch: ["params": .null])
             }
             params = nil; schema = answered
+        }
+        for (verb, entry) in (part["answers"]?.objectValue ?? [:]).sorted(by: { $0.key < $1.key }) {
+            if entry == AbilityStore.hand {
+                guard try Hand.bodyAction(verb) != nil else {
+                    throw repair.failure("answer_undeclared", "\(verb) is not one of the body's own actions, so declare its description, class and args in answers.")
+                }
+                if let refusal = try Hand.refusal(verb) { throw repair.failure("no_hand_there", "No hand stands there: \(refusal). Leave \(verb) out of answers.") }
+                if let first = try Hand.at(verb, root: root), first.id != id { throw repair.failure("hand_taken", first.taken) }
+            } else if input["answers"] != nil, try Hand.bodyAction(verb) != nil {
+                var answers = Self.fields(part["answers"] ?? .null)
+                answers[verb] = AbilityStore.hand
+                throw repair.failure("answer_is_the_bodys", "\(verb) is the body's own action, so its description, class and args are the body's too. Write {} for it.",
+                    patch: ["answers": .object(answers)])
+            }
         }
         if let answers = part["answers"]?.objectValue, !answers.isEmpty, input["answers"] != nil {
             let floors = try ToolDispatcher.shippedAnswerFloor.get()
@@ -520,12 +537,8 @@ extension Parts {
         }
         var actions: [String] = []
         for id in declared + called + reached where !actions.contains(id) { actions.append(id) }
-        guard actions.count <= OwnedProgramRunner.actionLimit else { throw PartError.saveRefusal("An ability calls at most \(OwnedProgramRunner.actionLimit) app actions.") }
         let shapes = try await checkedCallShapes(calls, id: id, actions: actions, selfSchema: schema, invocation: invocation) { args, instruction in
             let merged = Set(JSONValue.stringArray(args["actions"]) + retainedActions).sorted()
-            guard merged.count <= OwnedProgramRunner.actionLimit else {
-                return repair.failure("undeclared_dependency", instruction + " Keep at most \(OwnedProgramRunner.actionLimit) app actions.")
-            }
             return repair.failure("undeclared_dependency", instruction, patch: ["actions": .array(merged.map(JSONValue.string))], dependency: true)
         }
         let suppliedFixtures = input["fixtures"]
@@ -536,6 +549,8 @@ extension Parts {
         guard case .array(let cases) = fixtures, cases.count <= 16, try fixtures.serializedData(pretty: false).count <= 256 * 1024 else {
             throw PartError.saveRefusal("fixtures is a list of at most 16 {input, expected} cases in 256 KiB; omit it to capture during ability.validate.")
         }
+        if let problem = try Self.returnsProblem(part["answers"], cases: cases) { throw repair.failure("returns_mismatch", problem) }
+        if let problem = try AppActions.unreadWords(in: analysis, dataRoot: root, turn: invocation.execution.turn) { throw repair.failure("answer_field_unknown", problem) }
         let name = Self.string(input, "name") ?? existing.flatMap { Self.string($0, "name") } ?? Self.referenceID(named)
         let origin = saveOrigin()
         var manifest: [String: JSONValue] = [
@@ -570,6 +585,7 @@ extension Parts {
                     "detail": .string("\(name) already has this authored content; its versions and trial were left as they are.")])
             }
         }
+        if let why = Self.string(input, "why") { manifest["why"] = .string(why.trimmingCharacters(in: .whitespacesAndNewlines)) }
         let entry = try analysis.partEntry(header: part)
         let candidate = try OwnedProgramStore.Candidate(
             program: OwnedProgram(kind: .part, id: id, version: "candidate", source: source,
@@ -584,134 +600,15 @@ extension Parts {
         let signals = keepNow && !person && !staysOff ? JSONValue.stringArray(manifest["wake"]) : []
         do {
             let (receipt, watches) = try await PartWakeCoordinator.withFileWatches(signals, dataRoot: root, declaration: .part(id),
-                isDeclared: { $0["ability_status"] == .string("active") }) {
+                isDeclared: { $0["status"] == .string("kept") && $0["ability_status"] == .string("active") }) {
                 try await stageSaveCandidate(candidate, id: id, name: name, manifest: manifest, actions: actions, calls: calls,
                     opening: opening, keptSelf: keptSelf, keepNow: keepNow, fullMac: fullMac, invocation: invocation, timing: timing)
             }
-            return PartWakeCoordinator.fileWatchReceipt(watches, in: receipt)
+            let on = receipt["status"] == .string("kept") && receipt["ability_status"] == .string("active")
+            return await PartWakeCoordinator.fileWatchReceipt(watches, in: on
+                ? Self.scheduleReceipt(id, JSONValue.stringArray(manifest["wake"]), in: receipt, dataRoot: root) : receipt)
         } catch let failure as SenseFailure where failure.code == "file_watch_unavailable" {
             throw SaveRefusal(failure: failure)
         }
-    }
-
-    private func stageSaveCandidate(_ candidate: OwnedProgramStore.Candidate, id: String, name: String, manifest: [String: JSONValue],
-        actions: [String], calls: OwnedProgram.Calls, opening: (kept: String, why: String)?,
-        keptSelf: (kept: OwnedProgramStore.Candidate, why: String?)?, keepNow: Bool, fullMac: Bool,
-        invocation: Invocation, timing: SaveTiming) async throws -> [String: JSONValue] {
-        var timing = timing
-        let stamp = Self.now()
-        enum Staging { case none, attempted, committed }
-        var staged = Staging.none
-        timing.validateMS = timing.milliseconds(since: timing.started)
-        do {
-            try mutate(id, turn: invocation.execution.turn) { current in
-                guard OwnedProgramStore.selection(current.map(JSONValue.object)) == candidate.prior else {
-                    throw PartError.invalid("\(id) changed while it was being saved; save against its current version.")
-                }
-                try store.stage(candidate, turn: invocation.execution.turn, writing: { staged = .attempted })
-                staged = .committed
-                var row = current ?? manifest.merging(["status": .string("draft"), "createdAt": .string(stamp)]) { $1 }
-                row["updatedAt"] = .string(stamp)
-                row["candidateDigest"] = .string(candidate.digest); row["candidatePrior"] = candidate.prior
-                row["candidateValidation"] = .string("invalid")
-                row["proposalPath"] = .string(try abilities.path(id: id, slot: .next).path)
-                row = try CapabilityLifecycle.preservingOwnerOff(row, before: current, turn: invocation.execution.turn)
-                row["candidateSelection"] = OwnedProgramStore.selection(.object(row))
-                return row
-            }
-            var receipt: [String: JSONValue] = ["status": .string("saved"), "id": .string(id), "name": .string(name),
-                "candidate_digest": .string(candidate.digest), "actions": .array(actions.map(JSONValue.string))]
-            if !calls.warnings.isEmpty { receipt["warnings"] = .array(calls.warnings.map(JSONValue.string)) }
-            let change = opening.map { AbilityStore.TrialChange.open(version: candidate.digest, kept: $0.kept, why: $0.why) }
-                ?? keptSelf.map { AbilityStore.TrialChange.settingAside(version: candidate.digest, why: $0.why) } ?? .reconcile(by: "agent")
-            do {
-                if let trial = try abilities.changeTrial(id: id, change, turn: invocation.execution.turn) { receipt["trial"] = trial }
-                else if opening != nil || keptSelf != nil {
-                    receipt["accounting_error"] = .string("\(id)'s trial changed meanwhile, so this version was saved without a trial change.")
-                }
-            } catch { receipt["accounting_error"] = .string(error.localizedDescription) }
-            let person = invocation.execution.turn?.personAct != nil
-            if keepNow {
-                let wasOff = try keptSelf != nil && row(id)?["status"] == .string("disabled")
-                let proving = ContinuousClock.now
-                try store.kept(candidate, key: try await ManifestSigner(dataRoot: root).loadOrCreateSigningKey(), turn: invocation.execution.turn)
-                timing.proofMS = timing.milliseconds(since: proving)
-                if let closed = try await admit(id: id, digest: candidate.digest, by: person ? "user" : "agent", ownerAuthorized: person,
-                    invocation: invocation) {
-                    receipt["trial"] = closed
-                }
-                receipt["status"] = .string("kept"); receipt["ability_status"] = .string("active")
-                if wasOff {
-                    let off = disable(id, reason: "It was off before its trial was set aside.", fullMac: fullMac, ownerAuthorized: person,
-                                      turn: invocation.execution.turn)
-                    guard off.0 else { throw PartError.saveRefusal("\(name)'s trial was set aside, but it could not be left off as it was: \(off.1)") }
-                    receipt["ability_status"] = .string("disabled")
-                    receipt["next_call"] = .object(["action": .string("ability.enable"), "args": .object(["id": .string(id)])])
-                    receipt["detail"] = .string("\(name) is kept and still off, as it was before its trial was set aside.")
-                    return timing.timed(receipt)
-                }
-                if candidate.program.entry.callable, let run = Self.runCall(id, manifest) {
-                    receipt["next_call"] = run
-                    receipt["detail"] = .string("\(name) is kept and on: run it as authored.\(id); its first real run is its proof.")
-                } else if candidate.program.entry.callable {
-                    let required = JSONValue.stringArray(manifest["inputSchema"]?.objectValue?["required"])
-                    if !required.isEmpty, manifest["answers"]?.objectValue?.isEmpty != false {
-                        let action = manifest["face"]?.objectValue?["action"]?.stringValue ?? ToolNameAliases.authoredAction(id)
-                        let args = Dictionary(uniqueKeysWithValues: Set(required).map { ($0, JSONValue.null) })
-                        receipt["next_call"] = .object(["action": .string(action), "args": .object(args)])
-                        receipt["detail"] = .string("\(name) is kept and on. Replace each null in next_call.args with the required input before calling \(action).")
-                    } else {
-                        receipt["detail"] = .string("\(name) is kept and on: \(Self.runWords(id, manifest)); its first real run is its proof.")
-                    }
-                } else {
-                    receipt["next_call"] = .object(["action": .string("ability.read"), "args": .object(["id": .string(id)])])
-                    receipt["detail"] = .string("\(name) is kept and on. It is a page, drawn by face(input), never called; it defines no run(input).")
-                }
-                return timing.timed(receipt)
-            }
-            receipt["ability_status"] = try row(id)?["status"] ?? .null
-            receipt["next_call"] = .object(["action": .string("ability.validate"), "args": .object(["id": .string(id)])])
-            receipt["detail"] = .string("\(name) is saved as a draft. ability.validate rehearses it; ability.enable keeps it "
-                + (fullMac ? "(yours when it is your own work)." : "(below Full Mac, the user's card)."))
-            return timing.timed(receipt)
-        } catch {
-            switch staged {
-            case .none: throw error
-            case .attempted, .committed:
-                throw PartError.stagedButFailed(digest: candidate.digest, committed: staged == .committed, why: error.localizedDescription)
-            }
-        }
-    }
-
-    private func setAside(_ id: String, accounting: [String: JSONValue], why: String?, steer: [String], fullMac: Bool, origin given: JSONValue?,
-        invocation: Invocation) async throws -> [String: JSONValue] {
-        guard let open = accounting["trial"] else { throw PartError.saveRefusal("\(id) has no open trial to set aside. To stop it running: ability.disable {id:\"\(id)\"}.") }
-        guard case .object(let trial) = open, let version = Self.string(trial, "version"), let keptKey = Self.string(trial, "kept") else {
-            throw PartError.saveRefusal("\(id)'s open trial is unreadable in abilities/state.json; repair that record before setting it aside.")
-        }
-        guard let current = try abilities.read(id: id), abilities.identity(current) == version else {
-            let waiting = try abilities.read(id: id, slot: .next).flatMap(abilities.identity) == version
-            throw PartError.saveRefusal(waiting
-                ? "\(id)'s trial version \(version.prefix(12)) is a waiting draft, never kept; ability.drop {id:\"\(id)\", pending:true} discards it."
-                : "\(id)'s trial of \(version.prefix(12)) was superseded: the current version is neither it nor its waiting draft.")
-        }
-        guard let keptFile = try abilities.read(id: id, slot: .previous), abilities.versionKey(keptFile) == keptKey,
-              let keptDigest = abilities.identity(keptFile) else {
-            throw PartError.saveRefusal("The kept version \(keptKey) is no longer \(id)'s retained previous version, so it cannot be saved forward.")
-        }
-        let kept = try store.load(id: id, digest: keptDigest)
-        var receipt = try await save(["id": .string(id)], steer: steer, fullMac: fullMac, origin: given, invocation: invocation,
-            keptSelf: (kept, why))
-        receipt["detail"] = .string("The earlier version \(keptKey) was saved forward as a new version. " + (Self.string(receipt, "detail") ?? ""))
-        return receipt
-    }
-
-    func declaredActions(_ manifest: [String: JSONValue], program: OwnedProgram?) async throws -> [String] {
-        let earlier = JSONValue.stringArray(manifest["declaredActions"] ?? manifest["actions"])
-        guard manifest["declaredActions"] == nil, let program else { return earlier }
-        let calls = try await OwnedProgramRunner(dataRoot: root).analyze(program).calls
-        let derived = Set(AbilityStore.reachActions(try Self.declaredStrings(Self.fields(manifest["reach"] ?? .null)["capabilities"],
-            name: "reach.capabilities")) + calls.literal.filter { $0.inferred && !$0.primitive }.map(\.id))
-        return earlier.filter { !derived.contains($0) }
     }
 }

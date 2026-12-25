@@ -7,6 +7,7 @@ import NativeAgentShared
 // Blueprint: | `AbilityStore.swift` | Sealed ability files, lifecycle, selection and state publication |
 
 public struct AbilityStore: Sendable {
+    package static let turnDigestID = "native-turn-digest"
     public static func fileReachAllows(_ path: URL, write: Bool = false, turn: Turn?) -> Bool {
         guard let reach = turn?.fileReach, !write || reach.write else { return false }
         let root = reach.root.standardizedFileURL.resolvingSymlinksInPath().path
@@ -51,6 +52,7 @@ public struct AbilityStore: Sendable {
     }
     struct Stamped<Key: Equatable & Sendable, Value: Sendable>: Sendable {
         let revision: Key
+        let place: UInt64
         let value: Value
     }
     struct Published: Sendable {
@@ -76,33 +78,44 @@ public struct AbilityStore: Sendable {
         Self.walk?.changed[root.path] ?? Self.published.withLock { $0[root.path] ?? Published() }
     }
     struct ReadingChanged: Error {}
+    var folder: FolderPlace { FolderPlace.at(root, apart: [Self.stateFile, Self.stateFile + "-journal"]) }
+    func publishAccounting(_ accounting: Accounting, revision: String, place: UInt64) {
+        guard let walk = Self.walk else { return }
+        var current = held
+        current.accounting = Stamped(revision: revision, place: place, value: accounting)
+        walk.changed[root.path] = current
+    }
     func checkPaths(_ urls: some Sequence<URL>) throws {
         let walk = Self.walk ?? PathWalk()
         for url in urls { try walk.check(url, under: root) }
     }
 
-    func checked<Key, Value>(_ field: WritableKeyPath<Published, Stamped<Key, Value>?>,
-        stamp: () throws -> Key, publishable: (Key, Value) -> Bool = { _, _ in true },
-        load: (Key) throws -> Value) throws -> Stamped<Key, Value> {
-        let revision = try stamp()
-        if let known = held[keyPath: field], known.revision == revision { return known }
+    func checked<Key, Value>(_ field: WritableKeyPath<Published, Stamped<Key, Value>?>, of file: String? = nil,
+        stamp: () throws -> Key, publishable: (Value) -> Bool = { _ in true },
+        load: (Key, Stamped<Key, Value>?) throws -> Value) throws -> Stamped<Key, Value> {
+        let folder = self.folder
+        if let known = held[keyPath: field], known.place == folder.now(file) { return known }
         return try Self.withPathWalk { walk in
-            var before = try stamp()
+            func publish(_ reading: Stamped<Key, Value>) -> Stamped<Key, Value> {
+                var current = held
+                current[keyPath: field] = reading
+                walk.changed[root.path] = current
+                return reading
+            }
             while true {
                 try Task.checkCancellation()
-                if let known = held[keyPath: field], known.revision == before { return known }
-                let loaded = Result { try load(before) }
-                let after = try stamp()
-                if before == after {
-                    if case .failure(let error) = loaded, error is ReadingChanged { continue }
-                    let reading = Stamped(revision: before, value: try loaded.get())
-                    guard publishable(before, reading.value) else { return reading }
-                    var current = held
-                    current[keyPath: field] = reading
-                    walk.changed[root.path] = current
-                    return reading
+                let place = folder.now(file)
+                let known = held[keyPath: field]
+                if let known, known.place == place { return known }
+                let before = try stamp()
+                if let known, known.revision == before {
+                    return publish(Stamped(revision: before, place: place, value: known.value))
                 }
-                before = after
+                let loaded = Result { try load(before, known) }
+                if case .failure(let error) = loaded, error is ReadingChanged { continue }
+                guard try stamp() == before else { continue }
+                let reading = Stamped(revision: before, place: place, value: try loaded.get())
+                return publishable(reading.value) ? publish(reading) : reading
             }
         }
     }
@@ -113,7 +126,8 @@ public struct AbilityStore: Sendable {
     static let pending: Set<String> = ["candidateDigest", "candidatePrior", "candidateSelection", "candidateValidation", "candidateOrigin", "validationErrors"]
     public init(dataRoot: URL) { self.dataRoot = dataRoot.standardizedFileURL }
     public func revision() throws -> [String] {
-        try folderRevision().map { try $0.key() }
+        let files = try fileSnapshot()
+        return try files.value.revisionKeys.read { try files.revision.map { try $0.key() } }
     }
     struct FileIdentity: Equatable, Hashable, Sendable {
         let device: dev_t
@@ -229,7 +243,7 @@ public struct AbilityStore: Sendable {
         guard start >= offset, end > start + 1, end <= fixedEnd, unsafe bytes[end - 1] == 0 else { throw POSIXError(.EIO) }
         if unsafe bytes[start] == 0x2e { return nil }
         guard let name = unsafe String(bytes: bytes[start..<(end - 1)], encoding: .utf8) else { throw POSIXError(.EILSEQ) }
-        if name == "state.json" { return nil }
+        if isRunStorage(name) { return nil }
         fixedEnd = start
         if error == UInt32(ENOENT) { return EntryStamp(name: name, state: .missing) }
         if error != 0 { return EntryStamp(name: name, state: .failed(Int(error))) }
@@ -321,8 +335,8 @@ public struct AbilityStore: Sendable {
         return id + suffix + "." + pathExtension
     }
     public func pageParts() throws -> [(part: String, page: String)] {
-        try files(kind: .part, includeProposals: false).sorted { $0.id < $1.id }.compactMap { file in
-            guard file.record["status"] == .string("active"), let face = file.part["face"]?.objectValue, face["projection"] == .bool(true),
+        try files(kind: .part, includeProposals: false).compactMap { file in
+            guard file.record["status"] == .string("active"), let face = file.metadata["face"]?.objectValue, face["projection"] == .bool(true),
                   case .string(let page)? = face["page"], AppDoorNames.ownPageRefusal(page) == nil else { return nil }
             return (file.id, page)
         }
@@ -334,6 +348,12 @@ public struct AbilityStore: Sendable {
         let snapshot = try fileSnapshot().value
         let files = includeProposals ? snapshot.selected : snapshot.current
         return files.filter { kind == nil || $0.kind == kind }
+    }
+    package func stamps() throws -> [String: String] {
+        let read = try fileSnapshot(), stamps = Dictionary(uniqueKeysWithValues: read.revision.map { ($0.name, $0.stamp) })
+        return Dictionary(uniqueKeysWithValues: try read.value.current.map { file in
+            (file.id, stamps[try Self.fileName(id: file.id, slot: .current, pathExtension: file.pathExtension)] ?? "")
+        })
     }
     public func inventory() throws -> Inventory {
         try fileSnapshot().value.inventory
@@ -374,10 +394,12 @@ public struct AbilityStore: Sendable {
         try FileManager.default.contentsOfDirectory(at: resources.appendingPathComponent("abilities"),
             includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]).filter { $0.pathExtension == "js" }
     }
+    package static func seedURL(_ id: String) throws -> URL? {
+        try seedCatalog().first { $0.deletingPathExtension().lastPathComponent == id }
+    }
     public static func reservedPart(_ id: String) throws -> String? {
         if id.hasPrefix("native-") { return id }
-        for url in try seedCatalog() where try decode(url).id == id { return id }
-        return nil
+        return try seedURL(id) == nil ? nil : id
     }
     package func isCurrentSeed(_ file: File) throws -> Bool {
         guard let current = try readFile(id: file.id, slot: .current), Self.isSeed(current) else { return false }
@@ -416,7 +438,8 @@ public struct AbilityStore: Sendable {
         ])
     }
     public static func isSeed(_ file: File) -> Bool {
-        file.metadata["proof"]?.objectValue?["domain"] == .string("owned-program-seed")
+        guard let proof = file.metadata["proof"]?.objectValue, proof["domain"] == .string("owned-program-seed") else { return false }
+        return proof["whole"] == .bool(true) || file.metadata["candidate"]?.objectValue?["manifest"]?.objectValue?["declaredActions"] == nil
     }
     public func remove(id: String, slot: Slot, turn: Turn?) throws {
         try Self.withLock {
@@ -425,6 +448,7 @@ public struct AbilityStore: Sendable {
                 let url = try path(id: id, slot: slot, pathExtension: ext)
                 if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
             }
+            folder.moved()
             _ = try? fileSnapshot()
             if slot == .current { Self.DidChange(path: root.appendingPathComponent(id).path).post() }
         }
@@ -440,8 +464,7 @@ public struct AbilityStore: Sendable {
             let notebook = Self.notebookPath(dataRoot: dataRoot, id: id)
             try Self.checkPath(notebook)
             for slot in Slot.allCases { try remove(id: id, slot: slot, turn: turn) }
-            var stats = try readState(); stats.removeValue(forKey: id)
-            try writeState(stats, changedIDs: [id])
+            try writeRow(id, nil)
             if FileManager.default.fileExists(atPath: notebook.path) { try FileManager.default.removeItem(at: notebook) }
         }
     }
@@ -472,6 +495,7 @@ public struct AbilityStore: Sendable {
                 try FileManager.default.moveItem(at: selected, to: path(id: id, slot: .previous, pathExtension: current.pathExtension))
                 try FileManager.default.moveItem(at: retained, to: path(id: id, pathExtension: previous.pathExtension))
             }
+            folder.moved()
             _ = try? fileSnapshot()
             Self.DidChange(path: root.appendingPathComponent(id).path).post()
         }
@@ -481,37 +505,6 @@ public struct AbilityStore: Sendable {
         return file.metadata["candidate"]?.objectValue?["program"]?.objectValue?["version"]?.stringValue
             ?? file.metadata["record"]?.objectValue?["codeFingerprint"]?.stringValue
             ?? (file.kind == .sense ? file.record["version"]?.integer.map(String.init) : nil)
-    }
-    func writeState(_ state: [String: JSONValue], changedIDs: Set<String>? = nil) throws {
-        let url = root.appendingPathComponent("state.json")
-        let previous = held.accounting
-        let previousCurrent: Accounting? = if let known = previous, known.revision != "missing", try known.revision == stateRevision() {
-            known.value
-        } else { nil }
-        if let previousCurrent, previousCurrent.rows == state { return }
-        if let previousCurrent, let changedIDs, Self.onlyKeysChanged(changedIDs, from: previousCurrent.rows, to: state) {
-            for id in changedIDs {
-                if let value = state[id] { try Self.validateCounterRow(id: id, value: value) }
-            }
-        } else {
-            try Self.validateCounters(state)
-        }
-        let bytes = try JSONValue.object(state).serializedData(pretty: false)
-        let written = try DurableFiles.writeDataAtomicDurable(bytes, to: url, trackingRevision: true)
-        if let walk = Self.walk, let written, let info = try Self.fileStatus(url), SnapshotTailOpLog.FileStamp(info) == written {
-            var current = held
-            current.accounting = Stamped(revision: Self.fileRevision(info), value: Accounting(rows: state, previous: previousCurrent))
-            walk.changed[root.path] = current
-        }
-    }
-    private static func onlyKeysChanged(_ changedIDs: Set<String>, from before: [String: JSONValue], to after: [String: JSONValue]) -> Bool {
-        for (id, value) in after where !changedIDs.contains(id) {
-            guard before[id] == value else { return false }
-        }
-        for id in before.keys where !changedIDs.contains(id) {
-            guard after[id] != nil else { return false }
-        }
-        return true
     }
     static func failure(_ detail: String) -> NSError {
         NSError(domain: "AbilityStore", code: 1, userInfo: [NSLocalizedDescriptionKey: detail])

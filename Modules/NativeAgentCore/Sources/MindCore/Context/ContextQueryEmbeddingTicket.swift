@@ -10,9 +10,9 @@ public final class ContextQueryEmbeddingTicket: Sendable {
 
     public init() {}
 
-    public convenience init(unavailable cause: String, repairRequired: Bool = true) {
+    public convenience init(unavailable cause: String) {
         self.init()
-        fail(cause, repairRequired: repairRequired)
+        fail(cause)
     }
 
     public func checkedValue() async throws -> ContextQueryEmbeddingValue {
@@ -32,25 +32,16 @@ public final class ContextQueryEmbeddingTicket: Sendable {
         }
     }
 
-    public func fail(_ cause: String, repairRequired: Bool = true) {
+    public func fail(_ cause: String) {
         let settled = result.withLock { result in
             guard result == nil else { return false }
-            result = .failure(NativeSemanticQueryError(detail: cause, repairRequired: repairRequired))
+            result = .failure(NativeSemanticQueryError(detail: cause))
             return true
         }
         if settled { ready.resume() }
     }
 
-    public func publish(
-        _ embedding: [Float],
-        alternate: [Float]? = nil,
-        ownWords: [[Float]] = [],
-        participants: [String] = [],
-        modelFingerprint: String,
-        modelID: String
-    ) {
-        let value = ContextQueryEmbeddingValue(values: embedding, alternateValues: alternate,
-            ownWordsValues: ownWords, participants: participants, modelFingerprint: modelFingerprint, modelID: modelID)
+    public func publish(_ value: ContextQueryEmbeddingValue) {
         guard value.isUsable else { fail("The semantic reader returned malformed readings."); return }
         let settled = result.withLock { result in
             guard result == nil else { return false }
@@ -63,43 +54,29 @@ public final class ContextQueryEmbeddingTicket: Sendable {
 
 public struct NativeSemanticQueryError: Error, LocalizedError, Sendable {
     public let detail: String
-    public let repairRequired: Bool
-    public init(detail: String, repairRequired: Bool = true) {
+    public init(detail: String) {
         self.detail = detail
-        self.repairRequired = repairRequired
     }
     public var errorDescription: String? { "Context semantic read unavailable: " + detail }
 }
 
 public struct ContextQueryEmbeddingValue: Sendable, Equatable {
-    public let values: [Float]
-    public fileprivate(set) var alternateValues: [Float]?
-    public fileprivate(set) var ownWordsValues: [[Float]]
+    public let readings: ContextQueryReadings
     public let participants: [String]
     public let modelFingerprint: String
     public let modelID: String
 
-    public init(
-        values: [Float],
-        alternateValues: [Float]? = nil,
-        ownWordsValues: [[Float]] = [],
-        participants: [String] = [],
-        modelFingerprint: String,
-        modelID: String
-    ) {
-        self.values = values
-        self.alternateValues = alternateValues
-        self.ownWordsValues = ownWordsValues
+    public init(readings: ContextQueryReadings, participants: [String] = [], modelFingerprint: String, modelID: String) {
+        self.readings = readings
         self.participants = participants
         self.modelFingerprint = modelFingerprint
         self.modelID = modelID
     }
 
+    package var ask: [Float]? { readings.ownWords.first ?? readings.message.first }
+
     public var isUsable: Bool {
         !modelFingerprint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !values.isEmpty
-            && ([values] + (alternateValues.map { [$0] } ?? []) + ownWordsValues)
-                .allSatisfy { $0.count == values.count && $0.allSatisfy(\.isFinite) }
+            && !modelID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && readings.areUsable
     }
 }

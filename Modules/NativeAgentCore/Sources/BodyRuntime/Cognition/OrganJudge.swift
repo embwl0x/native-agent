@@ -58,9 +58,8 @@ extension NativeCognitionRuntime {
     }
 
     func clockOffReason(explicit: Bool) -> String? {
-        let configuration = Self.loadConfiguration(defaults: preferenceDefaults, environment: configurationEnvironment)
-        if !configuration.enabled { return "inner life is off" }
-        if !explicit && !configuration.backgroundMicrocyclesEnabled { return "background thinking is off" }
+        if !Self.innerLifeIsOn(defaults: preferenceDefaults) { return "inner life is off" }
+        if !explicit && !Self.backgroundIsOn(preferenceDefaults) { return "background thinking is off" }
         return nil
     }
 }

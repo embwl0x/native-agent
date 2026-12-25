@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import CoreLocation
 import PersistenceCore
-// Blueprint: | `MacLocationReader.swift` | Held fixes and bounded waits for CoreLocation replies |
+// Blueprint: | `MacLocationReader.swift` | Held fixes, bounded waits for CoreLocation replies, and the ask that waits for its answer |
 
 @MainActor
 public final class MacLocationReader: NSObject, @preconcurrency CLLocationManagerDelegate {
@@ -11,6 +11,7 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
     private let manager = CLLocationManager()
     private var waiters: [UUID: ScopedWaiter] = [:]
     private var results: [UUID: JSONValue] = [:]
+    private var asking: [UUID: ScopedWaiter] = [:]
     private var requesting = false
     private var heard: CLAuthorizationStatus?
     private var awaitingAuthorization = false
@@ -24,10 +25,13 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
         manager.desiredAccuracy = kCLLocationAccuracyKilometer
     }
 
-    public static func requestAuthorization() {
-        if shared.manager.authorizationStatus == .notDetermined {
-            shared.manager.requestWhenInUseAuthorization()
-        }
+    public static func requestAuthorization() async {
+        guard shared.manager.authorizationStatus == .notDetermined else { return }
+        let id = UUID(), answered = ScopedWaiter()
+        shared.asking[id] = answered
+        shared.manager.requestWhenInUseAuthorization()
+        await answered.park()
+        shared.asking[id] = nil
     }
 
     public static func read(context: MacOperationContext) async throws -> JSONValue { try await shared.read(context: context) }
@@ -41,7 +45,7 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
         guard !Task.isCancelled, !context.expired else { throw context.cancellationError }
         if let held {
             if !requesting { request() }
-            return Self.fix(held)
+            return try Self.fix(held)
         }
         let id = UUID(), done = ScopedWaiter()
         waiters[id] = done
@@ -86,6 +90,7 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
 
     public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         heard = manager.authorizationStatus
+        if manager.authorizationStatus != .notDetermined { for answered in asking.values { answered.resume() } }
         NotificationCenter.default.post(MacIntegrationPermissionStore.DidChange.permissionsChanged(root: nil))
         switch manager.authorizationStatus {
         case .denied, .restricted:
@@ -103,20 +108,19 @@ public final class MacLocationReader: NSObject, @preconcurrency CLLocationManage
                 "detail": .string("CoreLocation answered without a valid location fix.")]))
             return
         }
-        finish(Self.fix(fix))
+        do { finish(try Self.fix(fix)) }
+        catch { finish(Self.noFix(error.localizedDescription)) }
     }
 
     public func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
         finish(Self.noFix(error.localizedDescription))
     }
 
-    private static func fix(_ location: CLLocation) -> JSONValue {
+    private static func fix(_ location: CLLocation) throws -> JSONValue {
         NotificationCenter.default.post(MacIntegrationPermissionStore.DidChange.permissionsChanged(root: nil))
-        return .object(["status": .string("ok"), "effects": .string("none"),
-            "latitude": .double(location.coordinate.latitude), "longitude": .double(location.coordinate.longitude),
-            "accuracy_m": .double(location.horizontalAccuracy),
-            "at": .string(NativeTimestampFormat.plainZulu(location.timestamp)),
-            "age_seconds": .int(Int64(max(0, -location.timestamp.timeIntervalSinceNow))), "source": .string("this Mac")])
+        return try PlaceFix(latitude: location.coordinate.latitude, longitude: location.coordinate.longitude, accuracyM: location.horizontalAccuracy,
+            source: "this Mac", at: NativeTimestampFormat.plainZulu(location.timestamp),
+            ageSeconds: Int64(max(0, -location.timestamp.timeIntervalSinceNow))).read()
     }
 
     private static func noFix(_ why: String) -> JSONValue {

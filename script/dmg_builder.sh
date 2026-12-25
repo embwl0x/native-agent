@@ -32,14 +32,6 @@ DMG_OUT="$DMG_OUT_DIR/$APP_NAME-$VERSION.dmg"
 # the same (possibly quarantined) output dir and is removed by the EXIT trap.
 TMP_DMG="$DMG_OUT_DIR/$APP_NAME-tmp.dmg"
 VOLUME_NAME="NativeAgent $VERSION"
-# Mount to a private mktemp dir (mirrors verify_release_artifact.sh) instead of
-# /Volumes/<name>: a stale prior mount with a colliding volume name under
-# /Volumes would otherwise be force-detached without confirming it's actually
-# ours. A unique temp mountpoint can't collide with an unrelated volume.
-MOUNT_BASE="$(mktemp -d "${TMPDIR:-/tmp}/nativeagent-dmg-build.XXXXXX")"
-MOUNT_POINT="$MOUNT_BASE/mount"
-mkdir -p "$MOUNT_POINT"
-
 echo "==> Building DMG: $DMG_OUT"
 
 if [[ ! -d "$BUNDLE" ]]; then
@@ -72,16 +64,16 @@ hdiutil create \
 
 # RELEASE-2026-05-06: step 2 — mount and populate
 echo "  Mounting temp DMG..."
-hdiutil attach "$TMP_DMG" -mountpoint "$MOUNT_POINT" -nobrowse -noverify
+ATTACHED="$(hdiutil attach "$TMP_DMG" -readwrite -noverify -noautoopen)"
+DEVICE="$(awk 'NR==1 {print $1}' <<<"$ATTACHED")"
+MOUNT_POINT="$(awk -F'\t' '$NF ~ /^\/Volumes\// {print $NF}' <<<"$ATTACHED")"
 
-# Ensure unmount + temp-dir removal on exit/error
 cleanup() {
-  hdiutil detach "$MOUNT_POINT" -force 2>/dev/null || true
-  rm -rf "$MOUNT_BASE" 2>/dev/null || true
-  # Never leave a mountable, fully-populated temp image on disk.
+  [[ -z "$DEVICE" ]] || hdiutil detach "$DEVICE" -force >/dev/null 2>&1 || true
   rm -f "$TMP_DMG" 2>/dev/null || true
 }
 trap cleanup EXIT
+[[ -n "$DEVICE" && -d "$MOUNT_POINT" ]] || { echo "ERROR: the temp disk image did not mount: $ATTACHED" >&2; exit 1; }
 
 # RELEASE-2026-05-06: step 3 — copy app and create Applications symlink
 echo "  Copying $APP_NAME.app..."
@@ -90,11 +82,11 @@ cp -R "$BUNDLE" "$MOUNT_POINT/$APP_NAME.app"
 echo "  Creating /Applications symlink..."
 ln -sf /Applications "$MOUNT_POINT/Applications"
 
-# RELEASE-2026-05-06: step 4 — set window layout via osascript (best-effort)
+# RELEASE-2026-05-06: step 4 — set window layout via Finder
 echo "  Setting DMG window layout..."
-osascript <<APPLESCRIPT 2>/dev/null || echo "  (osascript layout skipped — non-critical)"
+osascript <<APPLESCRIPT || { echo "ERROR: Finder did not arrange the disk window. Allow this terminal to control Finder in System Settings, Privacy & Security, Automation, then run again." >&2; exit 1; }
 tell application "Finder"
-  tell disk "$VOLUME_NAME"
+  tell disk "$(basename "$MOUNT_POINT")"
     open
     set current view of container window to icon view
     set toolbar visible of container window to false
@@ -112,14 +104,14 @@ tell application "Finder"
 end tell
 APPLESCRIPT
 
-# RELEASE-2026-05-06: step 5 — detach (trap fires but we do it explicitly first for clean unmount)
+for _ in {1..20}; do [[ -s "$MOUNT_POINT/.DS_Store" ]] && break; sleep 1; done
+[[ -s "$MOUNT_POINT/.DS_Store" ]] || { echo "ERROR: Finder kept no layout for the disk window." >&2; exit 1; }
+
+# RELEASE-2026-05-06: step 5 — detach
 sync
 echo "  Detaching temp DMG..."
-# The trap deliberately stays ARMED here (it used to be disarmed): the temp
-# image is still on disk until `hdiutil convert` succeeds, and a failure in
-# between must not leave it behind. cleanup() is idempotent.
-hdiutil detach "$MOUNT_POINT" -force
-rm -rf "$MOUNT_BASE" 2>/dev/null || true
+hdiutil detach "$DEVICE" -force
+DEVICE=""
 
 # RELEASE-2026-05-06: step 6 — convert to compressed read-only DMG
 echo "  Converting to read-only compressed DMG..."

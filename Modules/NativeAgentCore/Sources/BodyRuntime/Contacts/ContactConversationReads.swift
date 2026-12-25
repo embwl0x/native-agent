@@ -5,7 +5,7 @@ import NativeAgentShared
 import PersistenceCore
 import SenseCore
 import Darwin
-// Blueprint: | `ContactConversationReads.swift` | Canonical contact history, helper results and isolated live flights |
+// Blueprint: | `ContactConversationReads.swift` | Contact history read one contact at a time, one unbroken page of the newest for a contact whose thread is looked at, all of it once that thread is read further back, and the last of it for the others, a contact whose sources are as they were keeping the lines already read, each message with its standing and one line for a message the user sent again; a conversation that cannot be read makes only its own contact say so; live flights |
 
 public struct AgentContactPresentation: Identifiable, Equatable, Sendable {
     public let id: String
@@ -18,44 +18,8 @@ public struct AgentContactPresentation: Identifiable, Equatable, Sendable {
     public var link: Link? = nil
     public var dot = false
     public var health: AgentLocalHealth? = nil
-    public var recoveredFailure = false
     public var owedExperiences: [Experience] = []
     public var initial: String { name.first.map { String($0).uppercased() } ?? "?" }
-
-    public func status(flight: AgentContactFlight?, waiting: Bool, delivery: AgentConversationDelivery?) -> String? {
-        if let flight, !flight.inFlight, flight.queued.contains(where: { $0.waitingForMac }) {
-            return "Waiting for the Mac to be free"
-        }
-        if !owedExperiences.isEmpty {
-            return owedExperiences.count == 1 ? "1 of my messages is unanswered" : "\(owedExperiences.count) of my messages are unanswered"
-        }
-        if let problem = health?.problem { return problem }
-        if let flight {
-            if let stop = flight.stop, stop.outcome == .stopping || (stop.outcome == .stopped && !flight.inFlight) { return stop.title }
-            if flight.working { return flight.partial != nil ? "Typing…" : "Working…" }
-            if flight.queued.contains(where: { $0.state == .sending }) { return "Sending…" }
-            if !flight.inFlight {
-                if flight.queued.contains(where: { $0.state == .queued }) { return "Queued" }
-                if flight.queued.contains(where: { if case .notSent = $0.state { true } else { false } }) { return "Not sent" }
-            }
-        }
-        if waiting { return "Waiting for reply" }
-        if recoveredFailure, delivery == nil { return "Ready" }
-        switch delivery {
-        case .sending?, .waiting?: return "Waiting for reply"
-        case .delivered?: return "Delivered"
-        case .read?: return "Read"
-        case .answered?: return "Replied"
-        case .failed?: return "No reply"
-        case .notDelivered?: return "Not delivered"
-        case .unanswered?: return "No reply"
-        case nil: return health?.word
-        }
-    }
-
-    public func latestLine(in lines: [AgentContactThreadLine]) -> AgentContactThreadLine? {
-        lines.last { !recoveredFailure || !AgentLocalHealth.authenticationFailure(.string($0.text)) }
-    }
 
     public enum Link: Equatable, Sendable {
         case desktopApp, routine
@@ -72,6 +36,12 @@ public struct AgentContactThreadLine: Identifiable, Equatable, Sendable {
     public var door: String? = nil
     public var fetched = false
     public var resultID: UUID? = nil
+    public var session: String? = nil
+    public var views: [ShownView] = []
+    public var sendID: String? = nil
+    public var answers: String? = nil
+    public var standing: AgentMessageStanding? = nil
+    public var turn: String? = nil
 }
 
 public struct AgentContactFlight: Equatable, Sendable {
@@ -83,6 +53,7 @@ public struct AgentContactFlight: Equatable, Sendable {
     public var live: AgentConversationLive?
     public var queued: [Queued]
     public var stop: AgentConversationStop?
+    public let unsettled: Bool
 
     public struct Queued: Identifiable, Equatable, Sendable {
         public enum State: Equatable, Sendable { case queued, sending, held(String), notSent(String) }
@@ -92,7 +63,18 @@ public struct AgentContactFlight: Equatable, Sendable {
         public let byPerson: Bool
         public let state: State
         public var waitingForMac = false
-        public var isPending: Bool { if case .notSent = state { false } else { true } }
+        public var message: String? = nil
+
+        public func standing(contact: String) -> AgentMessageStanding {
+            var standing = AgentMessageStanding(departure: .queued, heard: false, answer: .none, contact: contact)
+            switch state {
+            case .queued: if waitingForMac { standing.why = "It goes once the Mac is free." }
+            case .sending: standing.departure = .going
+            case .held(let reason): standing.why = reason
+            case .notSent(let reason): standing.departure = .stayed; standing.why = reason
+            }
+            return standing
+        }
     }
 
     public init?(_ record: AgentConversationRecord, live: AgentConversationLive?) {
@@ -100,13 +82,14 @@ public struct AgentContactFlight: Equatable, Sendable {
             Queued(id: item.id, text: item.text, at: item.queuedAt, byPerson: item.byPerson == true,
                    state: item.notSentReason.map { .notSent($0) }
                        ?? item.held.map { .held($0) } ?? (item.id == record.queueReservation ? .sending : .queued),
-                   waitingForMac: item.waitingForMac == true)
+                   waitingForMac: item.waitingForMac == true, message: item.personMessageID)
         }
         let stop = record.stop?.operationID == record.operationID ? record.stop : nil
         let inFlight = ["sending", "waiting"].contains(record.phase)
         guard live != nil || !queued.isEmpty || stop != nil else { return nil }
         (recordID, agent, label, scope) = (record.id, record.agent, record.label, record.scopeSessionID)
         (self.inFlight, self.live, self.queued, self.stop) = (inFlight, live, queued, stop)
+        unsettled = AgentConversationSession.unsettledAttention(record)
     }
 
     public var working: Bool { inFlight && live?.state == "working" }
@@ -118,86 +101,69 @@ public struct AgentContactFlight: Equatable, Sendable {
 }
 
 public enum AgentContactThreads {
-    public struct HelperResult: Identifiable, Equatable, Sendable {
-        public let entry: ShelfEntry
-        public let preview: String?
-        public var id: UUID { entry.id }
-        public var line: String {
-            switch entry.runtimeStatus {
-            case .completed: return preview ?? "Result unavailable"
-            case .waitingForApproval: return "Waiting for approval"
-            case .waitingOnPerson: return entry.statusDetail.map { "Waiting on you — \($0)" } ?? "Waiting on you"
-            case .failed: return "Failed: " + (entry.statusDetail ?? "cause not recorded")
-            case .stopped: return "Stopped" + (entry.statusDetail.map { ": " + $0 }
-                ?? preview.map { ": " + ContactThreadReadouts.firstLine($0) } ?? "")
-            case .interrupted: return "Interrupted" + (entry.statusDetail.map { ": " + $0 }
-                ?? preview.map { ": " + ContactThreadReadouts.firstLine($0) } ?? "")
+    enum Reach: Int, Comparable, Sendable {
+        case last, page, whole
+
+        static func < (one: Self, other: Self) -> Bool { one.rawValue < other.rawValue }
+    }
+
+    public enum Extent: Sendable {
+        case newest, one(String)
+        case looked([String: Bool])
+
+        func takes(_ contact: String) -> Bool { if case .one(let id) = self { id == contact } else { true } }
+        func reach(_ contact: String) -> Reach {
+            switch self {
+            case .newest: .last
+            case .one(let id): id == contact ? .page : .last
+            case .looked(let whole): whole[contact].map { $0 ? .whole : .page } ?? .last
             }
         }
     }
 
-    public struct HelperResults: Equatable, Sendable {
-        public let history: [HelperResult]
-        public let latestCompleted: HelperResult?
-    }
-
-    public static func helperResults(_ helper: BotsShelfRecord, root: URL, historyLimit: Int = 40,
-                                     representedResults: Set<UUID> = []) async throws -> HelperResults {
-        let history = Array(helper.sortedEntries.filter { !representedResults.contains($0.id) }.prefix(historyLimit))
-        let latest = helper.sortedEntries.first { $0.runtimeStatus == .completed }
-        var results: [UUID: HelperResult] = [:]
-        for entry in history + (latest.map { [$0] } ?? []) where results[entry.id] == nil {
-            results[entry.id] = HelperResult(entry: entry,
-                preview: try await ExperienceStore.at(root).experience(entry.id.uuidString)?.face?.words)
-        }
-        return HelperResults(history: history.compactMap { results[$0.id] }, latestCompleted: latest.flatMap { results[$0.id] })
-    }
+    static let pageLines = TranscriptsFacade.pageRows
 
     public struct Snapshot: Sendable {
-        public var otherRooms: [OtherRoomExchange] = []
-        var otherRoomFailures: [String]
         public var contacts: [AgentContactPresentation]
         public var lines: [String: [AgentContactThreadLine]]
         public var waiting: Set<String>
-        public var status: [String: AgentConversationDelivery]
+        public var unread: [String: String]
+        public var ledgerIssue: String?
         public var flights: [String: AgentContactFlight]
-        public var helpers: [BotsShelfRecord]
         public var flightRecords: [String: String] = [:]
-        public var recordsStamp: [SnapshotTailOpLog.FileStamp?] = []
+        var reach: [String: Reach] = [:]
+        var standing: Standing?
+        var sources: [String: ContactReadingSource] = [:]
         public init(contacts: [AgentContactPresentation], lines: [String: [AgentContactThreadLine]],
-                    waiting: Set<String>, status: [String: AgentConversationDelivery],
-                    flights: [String: AgentContactFlight], helpers: [BotsShelfRecord],
-                    flightRecords: [String: String] = [:], recordsStamp: [SnapshotTailOpLog.FileStamp?] = [],
-                    otherRooms: [OtherRoomExchange] = [], otherRoomFailures: [String] = []) {
-            self.otherRooms = otherRooms
-            self.otherRoomFailures = otherRoomFailures
-            (self.contacts, self.lines, self.waiting, self.status, self.flights) = (contacts, lines, waiting, status, flights)
-            (self.helpers, self.flightRecords, self.recordsStamp) = (helpers, flightRecords, recordsStamp)
+                    waiting: Set<String>, unread: [String: String], ledgerIssue: String? = nil,
+                    flights: [String: AgentContactFlight],
+                    flightRecords: [String: String] = [:]) {
+            (self.contacts, self.lines, self.waiting, self.unread, self.flights) = (contacts, lines, waiting, unread, flights)
+            (self.ledgerIssue, self.flightRecords) = (ledgerIssue, flightRecords)
         }
     }
 
+    struct Standing: Equatable, Sendable {
+        let records: SnapshotTailOpLog.FileStamp
+        let talks: [String: SnapshotTailOpLog.FileStamp]
+    }
+
     public struct Delta: Sendable {
-        public var otherRooms: [OtherRoomExchange]?
-        var otherRoomFailures: [String]?
         public var contacts: [AgentContactPresentation]?
         public var lines: [String: [AgentContactThreadLine]]?
         public var waiting: Set<String>?
-        public var status: [String: AgentConversationDelivery]?
+        public var unread: (contacts: [String: String], ledger: String?)?
         public var flights: [String: AgentContactFlight]?
-        public var helpers: [BotsShelfRecord]?
     }
 
     public static func changes(from old: Snapshot, to new: Snapshot) -> Delta? {
-        let delta = Delta(otherRooms: old.otherRooms == new.otherRooms ? nil : new.otherRooms,
-                          otherRoomFailures: old.otherRoomFailures == new.otherRoomFailures ? nil : new.otherRoomFailures,
-                          contacts: old.contacts == new.contacts ? nil : new.contacts,
+        let delta = Delta(contacts: old.contacts == new.contacts ? nil : new.contacts,
                           lines: old.lines == new.lines ? nil : new.lines,
                           waiting: old.waiting == new.waiting ? nil : new.waiting,
-                          status: old.status == new.status ? nil : new.status,
-                          flights: old.flights == new.flights ? nil : new.flights,
-                          helpers: old.helpers == new.helpers ? nil : new.helpers)
-        let unchanged = delta.otherRooms == nil && delta.otherRoomFailures == nil && delta.contacts == nil && delta.lines == nil && delta.waiting == nil
-            && delta.status == nil && delta.flights == nil && delta.helpers == nil
+                          unread: old.unread == new.unread && old.ledgerIssue == new.ledgerIssue ? nil : (contacts: new.unread, ledger: new.ledgerIssue),
+                          flights: old.flights == new.flights ? nil : new.flights)
+        let unchanged = delta.contacts == nil && delta.lines == nil && delta.waiting == nil
+            && delta.unread == nil && delta.flights == nil
         return unchanged ? nil : delta
     }
 
@@ -224,102 +190,9 @@ public enum AgentContactThreads {
         return bundle.flatMap { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) == nil ? nil : $0 }
     }
 
-    private static func sendRestriction(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot,
-                                        recipes: AgentRecipeStore.Snapshot) -> String? {
-        guard let contact = row.contact else { return nil }
-        if ChatGPTDotIPCTransport.owns(contact, recipes: recipes), !dot.available { return dot.detail }
-        if needsApproval(row, dot: dot, recipes: recipes) { return "Reconnect to approve its program before sending a message." }
-        if !contact.canStartTurn(dotAvailable: dot.available, recipes: recipes) { return "Replies only" }
-        if !row.credentialAvailable { return "This connection is unavailable for sending." }
-        return contact.unavailableAt == nil ? nil : contact.unavailableStep ?? "This connection is unavailable for sending."
-    }
-
-    private static func needsApproval(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot,
-                                      recipes: AgentRecipeStore.Snapshot) -> Bool {
-        guard let contact = row.contact else { return false }
-        return contact.transport != .mcpHost
-            && !ChatGPTDotIPCTransport.owns(contact, recipes: recipes)
-            && !contact.canStartTurn(dotAvailable: dot.available, recipes: recipes)
-    }
-
-    public static func mobileThreads(root: URL, contacts: ContactListFacade) async throws -> [MobileAgentThread] {
-        let snapshot = try await read(root: root, contacts: contacts, refreshDoors: false)
-        return try mobileThreads(snapshot: snapshot)
-    }
-
-    static func mobileThreads(snapshot: Snapshot) throws -> [MobileAgentThread] {
-        return try snapshot.contacts.map { contact in
-            let lines = snapshot.lines[contact.id] ?? []
-            let status = contact.status(flight: snapshot.flights[contact.id],
-                waiting: snapshot.waiting.contains(contact.id), delivery: snapshot.status[contact.id]) ?? ""
-            let last = contact.latestLine(in: lines)
-            var row = MobileAgentRow(id: contact.id, name: contact.name, via: contact.via,
-                                     lastExchange: String((last?.text ?? "").prefix(240)), status: status,
-                                     sendRestriction: contact.sendRestriction)
-            row.experiences = contact.owedExperiences.map(\.mobile)
-            row.lastActivityAt = [contact.lastActivityAt, last?.at].compactMap { $0 }.max()?.timeIntervalSince1970
-            let flight = snapshot.flights[contact.id]
-            let delivery = snapshot.status[contact.id]
-            if flight?.inFlight == true || flight?.queued.contains(where: \.isPending) == true
-                || snapshot.waiting.contains(contact.id) || !contact.owedExperiences.isEmpty {
-                row.stateLine = "Waiting"
-            } else if flight?.queued.contains(where: { !$0.isPending }) == true {
-                row.stateLine = "Not sent"
-            } else if contact.health?.problem != nil {
-                row.stateLine = "Connection needs attention"
-            } else {
-                switch delivery {
-                case .sending?, .waiting?: row.stateLine = "Waiting"
-                case .failed?, .notDelivered?: row.stateLine = "Couldn’t reach"
-                case .unanswered?: row.stateLine = "No reply yet"
-                case .answered?: row.stateLine = "Replied"
-                case .delivered?: row.stateLine = "Delivered"
-                case .read?: row.stateLine = "Read"
-                case nil:
-                    row.stateLine = last.map { $0.fromAgent ? "Last message sent" : "Replied" }
-                        ?? (contact.lastActivityAt == nil ? "No exchanges recorded" : "Last active")
-                }
-            }
-            let tail = lines.suffix(32)
-            return MobileAgentThread(agent: row, lines: try tail.map {
-                guard let at = $0.at else {
-                    throw ToolFailureError("This contact message has no recorded time; preserve and repair its transcript.", effects: .none)
-                }
-                return MobileAgentLine(id: $0.id, speaker: $0.byPerson ? "You" : $0.fromAgent ? "Agent" : contact.name,
-                                text: String($0.text.prefix(2_000)), at: at.timeIntervalSince1970)
-            }, truncated: lines.count > tail.count || tail.contains { $0.text.count > 2_000 })
-        }
-    }
-
-    public static func otherRooms(root: URL, contacts contactOwner: ContactListFacade) async throws -> [OtherRoomExchange] {
-        let doors: [AgentContactRow]
-        if await contactOwner.loaded, await contactOwner.loadError == nil {
-            doors = await contactOwner.doors
-        } else {
-            (doors, _) = try await contactOwner.refreshDoors()
-        }
-        let primaryIDs = doors.filter { $0.primary && $0.contact != nil }.map(\.id)
-        let identity = try AgentContactIdentity(dataRoot: root)
-        let displayed = Dictionary(primaryIDs.map { (identity.canonical($0), $0) }, uniquingKeysWith: { first, _ in first })
-        let ids = Set(primaryIDs)
-        func owner(_ agent: String) -> String? {
-            if ids.contains(agent) { return agent }
-            if let id = displayed[identity.canonical(agent)] { return id }
-            if agent.hasPrefix("bot:") { return UUID(uuidString: String(agent.dropFirst(4))).map(key) }
-            return nil
-        }
-        let reading = try AgentScreen.otherRoomExchanges(dataRoot: root, identity: identity, since: .distantPast)
-        for failure in reading.failures { nativeLog("Other Rooms transcript unavailable: %@", failure) }
-        return reading.exchanges.map {
-            var event = $0
-            event.contactID = owner(event.contactID) ?? event.contactID
-            return event
-        }
-    }
-
     public static func read(root: URL, contacts contactOwner: ContactListFacade,
-                            refreshDoors: Bool = true) async throws -> Snapshot {
-        let recordsStamp = try threadStamp(root: root)
+                            refreshDoors: Bool = true, extent: Extent, last: Snapshot? = nil) async throws -> Snapshot {
+        let standing = try standing(root: root)
         let doors: [AgentContactRow]
         let recordRead: Result<[AgentConversationRecord], Error>
         if !refreshDoors, await contactOwner.loaded, await contactOwner.loadError == nil {
@@ -328,27 +201,31 @@ public enum AgentContactThreads {
         } else {
             (doors, recordRead) = try await contactOwner.refreshDoors()
         }
-        let rows = doors.filter { $0.primary && $0.contact != nil }
         let dot = ChatGPTDotIPCTransport.snapshot(at: root)
         let recipes = AgentRecipeStore.snapshot()
-        let restrictions = rows.map { sendRestriction($0, dot: dot, recipes: recipes) }
-        let grouped = rows.indices.sorted { a, b in
-            return restrictions[a] == nil && restrictions[b] != nil
-        }
-        var contacts = grouped.map { index in
-            let row = rows[index]
+        var contacts = doors.compactMap { row -> AgentContactPresentation? in
+            guard row.primary, let contact = row.contact, extent.takes(row.id) else { return nil }
+            let isDot = ChatGPTDotIPCTransport.owns(contact, recipes: recipes)
+            let canStart = contact.canStartTurn(dotAvailable: dot.available, recipes: recipes)
+            let needsApproval = contact.transport != .mcpHost && !canStart
+            let restriction: String?
+            if isDot && !dot.available { restriction = dot.detail }
+            else if needsApproval { restriction = "Reconnect to approve its program before sending a message." }
+            else if !canStart { restriction = "Replies only" }
+            else if !row.credentialAvailable { restriction = "This connection is unavailable for sending." }
+            else { restriction = contact.unavailableAt == nil ? nil : contact.unavailableStep ?? "This connection is unavailable for sending." }
             return AgentContactPresentation(id: row.id,
                                  name: row.name,
-                                 via: via(row, dot: dot, recipes: recipes),
-                                 sendRestriction: restrictions[index],
-                                 needsYou: needsApproval(row, dot: dot, recipes: recipes),
-                                 lastActivityAt: [row.contact?.provenInboundAt, row.contact?.provenOutboundAt]
+                                 via: isDot ? dot.detail : via(contact, canStart: canStart),
+                                 sendRestriction: restriction,
+                                 needsYou: needsApproval,
+                                 lastActivityAt: [contact.provenInboundAt, contact.provenOutboundAt]
                                    .compactMap { $0.flatMap(NativeTimestampFormat.parseISO8601) }.max(),
                                  appBundleID: appBundleID(row, recipes: recipes),
                                  link: link(row),
-                                 dot: row.contact.map { ChatGPTDotIPCTransport.owns($0, recipes: recipes) } ?? false,
+                                 dot: isDot,
                                  health: row.health)
-        }
+        }.sorted { $0.sendRestriction == nil && $1.sendRestriction != nil }
         let identity = try AgentContactIdentity(dataRoot: root)
         let displayed = Dictionary(contacts.map { (identity.canonical($0.id), $0.id) }, uniquingKeysWith: { first, _ in first })
         let ids = Set(contacts.map(\.id))
@@ -360,153 +237,147 @@ public enum AgentContactThreads {
             return nil
         }
 
-        let records = try recordRead.get()
-        var lines: [String: [AgentContactThreadLine]] = [:]
-        var replies: [String: [AgentContactThreadLine]] = [:]
+        var ledgerIssue: String?
+        let records: [AgentConversationRecord]
+        switch recordRead {
+        case .success(let rows): records = rows
+        case .failure(let error):
+            try Task.checkCancellation()
+            records = []
+            ledgerIssue = "My record of what I sent couldn’t be read, so I can’t say what happened to those messages. Nothing in it was changed. "
+                + NativeAgentSecretRedactor.redactText(error.localizedDescription)
+        }
         var latest: [String: AgentConversationRecord] = [:]
         var lastActive = Dictionary(contacts.compactMap { contact in
             contact.lastActivityAt.map { (contact.id, $0) }
         }, uniquingKeysWith: { first, _ in first })
+        var grouped: [String: [AgentConversationRecord]] = [:]
+        let live = AgentConversationLives(root: root)
+        var activity: [String: AgentConversationLive] = [:]
+        var atWork: Set<String> = []
         for record in records {
-            guard let id = owner(record.agent), !dots.contains(id) else { continue }
+            guard let id = owner(record.agent), extent.takes(id) else { continue }
+            grouped[id, default: []].append(record)
+            if let current = live.current(for: record) {
+                activity[record.id] = current
+                if current.firstActivityAt != nil { atWork.insert(record.operationID) }
+            }
+            guard !dots.contains(id) else { continue }
             lastActive[id] = max(lastActive[id] ?? .distantPast, record.updatedAt)
             if record.updatedAt >= (latest[id]?.updatedAt ?? .distantPast) { latest[id] = record }
-            guard id.hasPrefix("bot:") else { continue }
-            let history = record.exchanges ?? []
-            let receipt = record.retainedReply
-            for exchange in history {
-                if let prompt = exchange.prompt, !prompt.isEmpty {
-                    lines[id, default: []].append(.init(id: exchange.id + ":sent", fromAgent: true,
-                        text: prompt, at: exchange.sentAt, byPerson: exchange.byPerson == true))
-                }
-                var reply = exchange.reply
-                if reply == nil, exchange.id == record.operationID, record.phase != "sending" {
-                    reply = receipt?.text
-                }
-                if let reply, !reply.isEmpty {
-                    replies[id, default: []].append(.init(id: exchange.id + ":reply", fromAgent: false,
-                        text: reply, at: exchange.settledAt,
-                        resultID: exchange.id == record.operationID ? receipt?.resultID : exchange.resultID))
-                }
-            }
-            if history.isEmpty, let receipt {
-                replies[id, default: []].append(.init(id: record.id + ":reply", fromAgent: false,
-                    text: receipt.text, at: record.sendEvidence["replied_at"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst),
-                    resultID: receipt.resultID))
-            }
         }
+        var lines: [String: [AgentContactThreadLine]] = [:]
+        for (id, rows) in grouped where id.hasPrefix("bot:") { lines[id] = helperLines(rows, working: atWork) }
         let transcripts = contacts.isEmpty ? [] : try ChatSessionRetention.transcriptFiles(dataRoot: root,
-            archived: ChatSessionRetention.archivedTranscripts(dataRoot: root))
+            archived: contacts.contains { extent.reach($0.id) > .last } ? ChatSessionRetention.archivedTranscripts(dataRoot: root) : [:])
+        let hot = root.appendingPathComponent("chat/messages", isDirectory: true).standardizedFileURL.path + "/"
+        var sources: [String: ContactReadingSource] = [:]
+        var unread: [String: String] = [:], reached: [String: Reach] = [:]
         for contact in contacts {
-            let said = try ContactThread.mergedLines(dataRoot: root, owner: String(contact.id.dropFirst(5)),
-                                                    identity: identity, transcripts: transcripts)
-            if !said.isEmpty {
-                lines[contact.id] = said.map { AgentContactThreadLine(id: $0.id, fromAgent: $0.mine, text: $0.text, at: $0.at, byPerson: $0.byPerson,
-                                                             door: $0.door, fetched: $0.fetched) }
+            let wanted = extent.reach(contact.id)
+            let stamps: Bool = if case .looked = extent { wanted > .last } else { false }
+            let owners = identity.owners(String(contact.id.dropFirst(5))), prefixes = owners.map(ContactThread.prefix(owner:))
+            let files = transcripts.filter { file in
+                (wanted > .last || file.1.standardizedFileURL.path.hasPrefix(hot)) && prefixes.contains { file.0.hasPrefix($0) }
+            }
+            let stamped = stamps ? files : files.filter { $0.1.standardizedFileURL.path.hasPrefix(hot) }
+            let theirs = grouped[contact.id] ?? []
+            let heldAnswers = Set(theirs.flatMap { row in
+                (row.exchanges ?? []).filter { $0.heldAnswerID(in: row, root: root) != nil }.map(\.id)
+            })
+            let source = ContactReadingSource(name: contact.name, owners: owners, doors: identity.doors, dotAvailable: contact.dot ? dot.available : nil,
+                transcripts: Dictionary(stamped.map { ($0.1.path, SnapshotTailOpLog.fileStamp($0.1)) }, uniquingKeysWith: { first, _ in first }),
+                fetched: try? ContactReplyReads.finalRuns(root, sessions: Set(stamped.map(\.0))),
+                records: theirs, issue: ledgerIssue, working: atWork.intersection(theirs.map(\.operationID)), heldAnswers: heldAnswers)
+            sources[contact.id] = source
+            if let last, last.unread[contact.id] == nil, last.sources[contact.id] == source, let had = last.reach[contact.id], had >= wanted {
+                lines[contact.id] = last.lines[contact.id]
+                reached[contact.id] = had
+                continue
+            }
+            reached[contact.id] = wanted
+            do {
+                let sends = ContactSends(ledger: AgentMessageStanding.ledger(theirs), issue: ledgerIssue, working: atWork, dotAvailable: dot.available)
+                let said = try contactLines(contact, root: root, identity: identity, transcripts: files, to: wanted,
+                                            reaching: out(theirs, heldAnswers: heldAnswers, working: atWork), sends: sends, heldAnswers: heldAnswers)
+                if !said.lines.isEmpty { lines[contact.id] = said.lines }
+                reached[contact.id] = said.reach
+            } catch {
+                try Task.checkCancellation()
+                unread[contact.id] = "I can’t read my conversation with \(contact.name). "
+                    + NativeAgentSecretRedactor.redactText(error.localizedDescription)
+                    + " Nothing in it was changed. Ask me to repair that file and keep its lines."
             }
         }
-        for (id, said) in replies { lines[id, default: []] += said }
         for key in lines.keys {
-            lines[key] = lines[key]?.enumerated().sorted { lhs, rhs in
-                switch (lhs.element.at, rhs.element.at) {
-                case let (a?, b?): return a == b ? lhs.offset < rhs.offset : a < b
-                case (_?, nil): return true
-                case (nil, _?): return false
-                case (nil, nil): return lhs.offset < rhs.offset
-                }
-            }.map(\.element)
             if let at = lines[key]?.compactMap(\.at).max() { lastActive[key] = max(lastActive[key] ?? .distantPast, at) }
         }
 
-        var waiting: Set<String> = []
-        var status: [String: AgentConversationDelivery] = [:]
         let experiences = try await ExperienceStore.at(root).projection()
+        var owed: [String: [Experience]] = [:]
+        for experience in experiences where experience.isOpen {
+            var seen: Set<String> = []
+            for address in experience.addressedTo where address.hasPrefix("agent:") {
+                let agent = identity.canonical(String(address.dropFirst(6)))
+                if displayed[agent] != nil, seen.insert(agent).inserted { owed[agent, default: []].append(experience) }
+            }
+        }
         for index in contacts.indices {
-            contacts[index].owedExperiences = experiences.filter { experience in
-                experience.isOpen && experience.addressedTo.contains {
-                    $0.hasPrefix("agent:") && identity.canonical(String($0.dropFirst(6))) == identity.canonical(contacts[index].id)
-                }
-            }
+            let agent = identity.canonical(contacts[index].id)
+            contacts[index].owedExperiences = owed[agent] ?? []
         }
-        for (id, record) in latest {
-            if let index = contacts.firstIndex(where: { $0.id == id }),
-               contacts[index].health?.resolves(record) == true {
-                contacts[index].recoveredFailure = true
-                if lines[id]?.last?.fetched == true { status[id] = .read }
-                continue
-            }
-            if let last = lines[id]?.last, let at = last.at, at > record.updatedAt {
-                if last.fromAgent, last.fetched { status[id] = .read }
-                continue
-            }
-            if record.phase != "attention", !id.hasPrefix("bot:"), lines[id]?.last.map({ !$0.fromAgent }) == true { continue }
-            switch AgentConversationDelivery.of(record) {
-            case .sending, .waiting: waiting.insert(id)
-            case .answered: break
-            case let state: status[id] = state
-            }
-        }
-        for contact in contacts where latest[contact.id] == nil && lines[contact.id]?.last?.fetched == true {
-            status[contact.id] = .read
-        }
-        for id in dots where dot.available {
-            guard let last = lines[id]?.last, last.fromAgent, let at = last.at else { continue }
-            if case .object(let reply) = AgentConversationView.dotReply(.object([:]), sentAt: at, available: dot.available), reply["terminal"] == .bool(true) {
-                status[id] = .failed
-            } else { waiting.insert(id) }
-        }
-        let live = latest.values.contains { ["sending", "waiting"].contains($0.phase) }
-            ? try AgentConversationLiveStore(dataRoot: root).all() : [:]
+        var waiting: Set<String> = []
         var flights: [String: AgentContactFlight] = [:]
-        for (id, record) in latest { flights[id] = AgentContactFlight(record, live: AgentConversationLiveStore.current(for: record, in: live)) }
-        let ordered = contacts.enumerated().sorted { a, b in
-            switch (lastActive[a.element.id], lastActive[b.element.id]) {
-            case let (x?, y?): return x != y ? x > y : a.offset < b.offset
-            case (_?, nil): return true
-            case (nil, _?): return false
-            case (nil, nil): return a.offset < b.offset
-            }
-        }.map(\.element)
-        let rooms: (exchanges: [OtherRoomExchange], failures: [String])
-        do {
-            rooms = try AgentScreen.otherRoomExchanges(dataRoot: root, identity: identity, since: .distantPast)
-        } catch {
-            try Task.checkCancellation()
-            rooms = ([], [ChatSecretRedactor.redactText(error.localizedDescription)])
+        for (id, record) in latest {
+            flights[id] = AgentContactFlight(record, live: activity[record.id])
+            let answered = lines[id]?.contains { $0.answers == record.operationID } == true
+            if let standing = AgentMessageStanding.current(record, contact: record.name, root: root, answered: answered,
+                                                         working: atWork.contains(record.operationID)) {
+                if standing.awaited { waiting.insert(id) }
+            } else if ["sending", "waiting"].contains(record.phase) { waiting.insert(id) }
         }
-        return Snapshot(contacts: ordered, lines: lines, waiting: waiting, status: status, flights: flights,
-                         helpers: [], flightRecords: latest.mapValues(\.id),
-                         recordsStamp: recordsStamp,
-                         otherRooms: rooms.exchanges.map {
-                             var event = $0
-                             event.contactID = owner(event.contactID) ?? event.contactID
-                             return event
-                         }, otherRoomFailures: rooms.failures)
+        for id in dots where lines[id]?.last?.standing?.awaited == true { waiting.insert(id) }
+        let ordered = contacts.sorted { a, b in
+            switch (lastActive[a.id], lastActive[b.id]) {
+            case let (x?, y?): x > y
+            case (_?, nil): true
+            default: false
+            }
+        }
+        var snapshot = Snapshot(contacts: ordered, lines: lines, waiting: waiting, unread: unread, ledgerIssue: ledgerIssue, flights: flights,
+                         flightRecords: latest.mapValues(\.id))
+        snapshot.reach = reached
+        snapshot.standing = standing
+        snapshot.sources = sources
+        return snapshot
     }
 
-    private static func threadStamp(root: URL) throws -> [SnapshotTailOpLog.FileStamp?] {
-        [try stamp(root.appendingPathComponent("agents/conversations.json").path),
-         try stamp(DataRootPaths.chatSessionIndex(in: root).path)]
+    static func standing(root: URL) throws -> Standing {
+        let folder = root.appendingPathComponent("chat/messages", isDirectory: true)
+        var talks: [String: SnapshotTailOpLog.FileStamp] = [:]
+        do {
+            for name in try FileManager.default.contentsOfDirectory(atPath: folder.path) where name.hasPrefix("agent-") {
+                talks[name] = try stamp(folder.appendingPathComponent(name).path)
+            }
+        } catch CocoaError.fileReadNoSuchFile {}
+        return Standing(records: try stamp(root.appendingPathComponent(AgentConversationStore.relativePath).path), talks: talks)
     }
 
     public static func readFlights(root: URL, last: Snapshot) throws -> [String: AgentContactFlight]? {
-        let stamp = try threadStamp(root: root)
-        guard stamp == last.recordsStamp else { return nil }
+        guard try standing(root: root) == last.standing else { return nil }
         let records = try AgentConversationStore(dataRoot: root).records()
         let byID = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
-        let live = last.flightRecords.values.contains { byID[$0].map { ["sending", "waiting"].contains($0.phase) } == true }
-            ? try AgentConversationLiveStore(dataRoot: root).all() : [:]
+        let live = AgentConversationLives(root: root)
         var flights: [String: AgentContactFlight] = [:]
         for (contact, id) in last.flightRecords {
-            if let record = byID[id] { flights[contact] = AgentContactFlight(record, live: AgentConversationLiveStore.current(for: record, in: live)) }
+            if let record = byID[id] { flights[contact] = AgentContactFlight(record, live: live.current(for: record)) }
         }
+        let heard = { (flight: AgentContactFlight?) in flight?.live?.firstActivityAt != nil }
+        guard last.flightRecords.keys.allSatisfy({ heard(flights[$0]) == heard(last.flights[$0]) }) else { return nil }
         return flights
     }
 
-    private static func via(_ row: AgentContactRow, dot: ChatGPTDotIPCTransport.Snapshot,
-                            recipes: AgentRecipeStore.Snapshot) -> String {
-        guard let contact = row.contact else { return "On this Mac" }
-        if ChatGPTDotIPCTransport.owns(contact, recipes: recipes) { return dot.detail }
+    private static func via(_ contact: AgentPeerContact, canStart: Bool) -> String {
         switch contact.transport {
         case .grokBot: return "Routine · replies come back here"
         case .acp: return "Runs on this Mac"
@@ -515,7 +386,7 @@ public enum AgentContactThreads {
         case .desktop: return "Desktop app on this Mac"
         case .desktopChat: return "Desktop app · through its chat window"
         case .mcpHost:
-            return contact.canStartTurn(dotAvailable: dot.available, recipes: recipes)
+            return canStart
                 ? "Through its settings on this Mac (MCP)"
                 : "Replies only · Through its settings on this Mac (MCP)"
         }

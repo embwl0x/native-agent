@@ -35,8 +35,7 @@ public enum ToolArguments {
         try MacContactsExecutor.validateArguments(tool: canonical, input: input)
         let input = ToolNameAliases.hostArgs(canonical, ToolNameAliases.doorArgs(canonical, ToolNameAliases.doorCall(canonical, input)))
         try ToolDispatcher.validateDeskMutationArguments(canonical, input: input)
-        let preserving: Set<String> = if canonical == "app" { ["expect"] }
-            else if canonical == "ability_manage", input["verb"] == .string("save") { ["learned", "choices", "params"] }
+        let preserving: Set<String> = if canonical == "ability_manage", input["verb"] == .string("save") { ["learned", "choices", "params"] }
             else if canonical == "sense_make" { ["learned", "choices"] }
             else { [] }
         let normalized: [String: JSONValue]

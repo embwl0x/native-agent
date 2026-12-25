@@ -91,13 +91,41 @@ public struct DeskItem: Sendable, Equatable {
     public var origin: DeskOrigin
     public var pursuit: Pursuit?
     public var workAttempts: [DeskWorkAttempt]
-
-    public var isPursuit: Bool { origin == .agent && kind == .project && pursuit != nil }
-
-    public var pursuitExpiresAt: Date? {
-        guard isPursuit, let pursuit, let opened = DeskClock.parseISO(openedAt) else { return nil }
-        return opened.addingTimeInterval(TimeInterval(pursuit.maxDays) * 86_400)
+    package var handledThrough: String?
+    package var round: DeskRound?
+    public var aim: DeskAim? { step?.aim ?? pursuit?.aim }
+    package var workSession: String { Self.workPrefix + handle }
+    package static let workPrefix = "work-"
+    package var goesOn: Bool { takesRounds && [.made, .looked].contains(round?.outcome) }
+    package var opensLook: Bool { takesRounds && round?.outcome == .made }
+    package var takesRounds: Bool {
+        aim != nil && step.map { $0.action == nil && $0.say == nil && $0.rhythm == nil } != false
     }
+    package var isStopped: Bool { takesRounds && round?.outcome == .stopped }
+    package var opensRound: Bool { goesOn || takesRounds && round?.outcome == .resumed }
+    package func stands(as seen: DeskItem) -> Bool { updatedAt == seen.updatedAt && round == seen.round }
+    func handsBack(directed: Date?) -> Bool {
+        guard isStopped else { return rests }
+        guard let directed else { return false }
+        return round.flatMap { DeskClock.parseISO($0.at) }.map { directed > $0 } ?? true
+    }
+    var rests: Bool { takesRounds && [.nothing, .stopped].contains(round?.outcome) }
+    var handBack: DeskOpBody { .markHandled(through: handledThrough ?? openedAt, round: DeskRound(.resumed)) }
+    func aimQuestion(in dataRoot: URL) -> String? {
+        guard let aim else { return nil }
+        let chosen = (try? step?.best?.standing(in: dataRoot))?.words ?? step?.best.map { "The best version is " + $0.words }
+        let shown = (chosen ?? round?.newest.map { "The newest is " + $0 }).map { $0 + ". " } ?? ""
+        guard let why = round?.behind else {
+            return Self.notThere(aim) + "My last round changed nothing. " + shown + "Is it good as it is, or what should I do differently?"
+        }
+        return Self.notThere(aim) + why + (why.last.map { ".!?".contains($0) } == true ? " " : ". ") + shown + "Tell me when to go on."
+    }
+
+    package var asksAboutAim: Bool { status == .blocked && aim.map { blockedReason?.hasPrefix(Self.notThere($0)) == true } == true }
+    private static func notThere(_ aim: DeskAim) -> String { "This is not there yet: \(aim.met). " }
+
+    package var isOwnWork: Bool { step?.ownWork ?? isPursuit }
+    public var isPursuit: Bool { origin == .agent && kind == .project && pursuit != nil }
 
     package var nextMove: DeskNextMove { DeskNextMove(self) }
     package var waitsOnParty: Bool { DeskNextMove.party(self) != nil }
@@ -163,8 +191,13 @@ public struct DeskItem: Sendable, Equatable {
         self.workAttempts = workAttempts
     }
 
+    package var currentRefs: [DeskRef] {
+        let newestStep = refs.lastIndex { $0.kind.token == "step" }
+        return refs.indices.filter { refs[$0].kind.token != "step" || $0 == newestStep }.map { refs[$0] }
+    }
+
     public func liveRefs(limit: Int = 3) -> [DeskRef] {
-        Array(refs.sorted { $0.priority < $1.priority }.prefix(limit))
+        Array(currentRefs.sorted { $0.priority < $1.priority }.prefix(limit))
     }
 
     public func toJSON() -> JSONValue {
@@ -198,6 +231,8 @@ public struct DeskItem: Sendable, Equatable {
         if !workAttempts.isEmpty { obj["workAttempts"] = .array(workAttempts.map { $0.toJSON() }) }
         if let continuation { obj["continuation"] = continuation.toJSON() }
         if let findingKey { obj["findingKey"] = .string(findingKey) }
+        if let handledThrough { obj["handledThrough"] = .string(handledThrough) }
+        if let round { obj["round"] = round.json }
         return .object(obj)
     }
 
@@ -215,23 +250,13 @@ public struct DeskItem: Sendable, Equatable {
               let cadenceValue = obj["cadence"], let cadence = Cadence.fromJSON(cadenceValue),
               let notifyValue = obj["notify"], let notify = NotifyPolicy.fromJSON(notifyValue),
               DeskJSON.optionalStringsAreValid(obj, keys: ["parent", "summary", "assignee", "laneOf", "closedAt", "blockedReason", "waitingOn", "origin",
-                  "deferUntil", "findingKey"]),
+                  "deferUntil", "findingKey", "handledThrough"]),
               let refs = deskStoredCollection(obj["refs"], decode: DeskRef.fromJSON),
               let notes = deskStoredCollection(obj["notes"], decode: DeskNote.fromJSON),
               let blockedOn = DeskJSON.strings(obj["blockedOn"]) else { return nil }
         guard let workAttempts = DeskWorkAttempt.readAttempts(obj) else { return nil }
         let pursuit = obj["pursuit"].flatMap(Pursuit.fromJSON)
-        if let pursuitValue = obj["pursuit"] {
-            guard case .object(let pursuitObj) = pursuitValue else { return nil }
-            guard let pursuit else { return nil }
-            if let evidenceValue = pursuitObj["evidence"] {
-                guard case .object(let evidenceObj) = evidenceValue else { return nil }
-                if let citationsValue = evidenceObj["citations"] {
-                    guard case .array(let citationRows) = citationsValue,
-                          pursuit.evidence.citations.count == citationRows.count else { return nil }
-                }
-            }
-        }
+        if obj["pursuit"] != nil && pursuit == nil { return nil }
         if let pursuit,
            pursuit.retiredSessions.addingReportingOverflow(workAttempts.count).overflow { return nil }
         let continuation = obj["continuation"].flatMap(DeskContinuation.fromJSON)
@@ -244,7 +269,7 @@ public struct DeskItem: Sendable, Equatable {
             origin = decoded
         } else { origin = .owner }
         if let until = obj["deferUntil"]?.stringValue, DeskSequencing.parseDeferStamp(until) == nil { return nil }
-        return DeskItem(
+        var item = DeskItem(
             handle: handle, alias: alias, parent: obj["parent"]?.stringValue,
             kind: kind, status: status, project: project, title: title,
             summary: obj["summary"]?.stringValue,
@@ -267,5 +292,9 @@ public struct DeskItem: Sendable, Equatable {
             continuation: continuation,
             findingKey: obj["findingKey"]?.stringValue
         )
+        item.handledThrough = obj["handledThrough"]?.stringValue
+        item.round = obj["round"].flatMap(DeskRound.init)
+        if obj["round"] != nil, item.round == nil { return nil }
+        return item
     }
 }

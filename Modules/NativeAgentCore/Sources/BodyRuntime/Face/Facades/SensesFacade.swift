@@ -49,7 +49,7 @@ public final class SensesFacade {
     public func observe(dataRoot: URL) async {
         let root = AbilityStore(dataRoot: dataRoot).root
         await EventDeadlinePhysiology.refreshOnChanges(
-            paths: [root, root.appendingPathComponent("state.json")],
+            paths: [root, AbilityStore(dataRoot: dataRoot).runsURL],
             notifications: [AbilityStore.DidChange.name, SenseNewsBoard.PresentationDidChange.name],
             debounceDelay: .zero
         ) { await self.refresh() }

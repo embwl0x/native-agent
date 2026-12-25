@@ -5,30 +5,9 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `LocalPIMStore.swift` | `LocalPIMStore`: main-actor mutations, queue-confined reads and nonisolated callbacks |
 
-public enum LocalPIMCalendarAccess { case read, write }
-
 @MainActor
 final class LocalPIMStore {
     private let store = EKEventStore()
-
-    static func authorizationState(for entity: EKEntityType) -> String {
-        LocalPIMConnectorActions.authorizationState(EKEventStore.authorizationStatus(for: entity))
-    }
-
-    static var calendarIsWriteOnly: Bool {
-        EKEventStore.authorizationStatus(for: .event) == .writeOnly
-    }
-
-    func requestCalendarAccess(_ intent: LocalPIMCalendarAccess) async throws -> Bool {
-        switch intent {
-        case .read: return LocalPIMConnectorActions.authorizationAllowsRead(EKEventStore.authorizationStatus(for: .event))
-        case .write: return LocalPIMConnectorActions.calendarAuthorizationAction(for: EKEventStore.authorizationStatus(for: .event), intent: .write) == .ready
-        }
-    }
-
-    func requestReminderAccess() async throws -> Bool {
-        LocalPIMConnectorActions.authorizationAllowsRead(EKEventStore.authorizationStatus(for: .reminder))
-    }
 
     func calendars(for entity: EKEntityType) -> [EKCalendar] {
         store.calendars(for: entity)
@@ -92,22 +71,29 @@ final class LocalPIMStore {
     func save(_ event: EKEvent) throws {
         try Task.checkCancellation()
         try store.save(event, span: .thisEvent, commit: true)
+        OwnPIMWrites.note(event.calendarItemIdentifier, versions: GrantedSenses.versions(event), in: .calendar)
     }
     func save(_ reminder: EKReminder) throws {
         try Task.checkCancellation()
         try store.save(reminder, commit: true)
+        OwnPIMWrites.note(reminder.calendarItemIdentifier, versions: [GrantedSenses.version(reminder)], in: .reminders)
     }
     func remove(_ event: EKEvent) throws {
         try Task.checkCancellation()
+        let id: String = event.calendarItemIdentifier
         try store.remove(event, span: .thisEvent, commit: true)
+        OwnPIMWrites.note(id, versions: [OwnPIMWrites.gone], in: .calendar)
     }
     func remove(_ reminder: EKReminder) throws {
         try Task.checkCancellation()
+        let id: String = reminder.calendarItemIdentifier
         try store.remove(reminder, commit: true)
+        OwnPIMWrites.note(id, versions: [OwnPIMWrites.gone], in: .reminders)
     }
 
     func fetchReminders(in calendars: [EKCalendar]?, incompleteOnly: Bool,
                         completion: @escaping @Sendable ([EKReminder]?) -> Void) {
+        if calendars?.isEmpty == true { completion([]); return }
         let predicate = incompleteOnly
             ? store.predicateForIncompleteReminders(withDueDateStarting: nil, ending: nil, calendars: calendars)
             : store.predicateForReminders(in: calendars)
@@ -125,11 +111,11 @@ final class LocalPIMStore {
         read: @Sendable ([EKEvent], [String]) -> Result
     ) -> Result {
         let store = EKEventStore()
-        let available = store.calendars(for: .event)
-        let calendars = available.filter { calendar in
-            (calendarIDs == nil || calendarIDs!.contains(calendar.calendarIdentifier))
-                && (calendarMatches == nil || calendarMatches!(calendar.title))
+        let ids = calendarIDs.map { Set($0) }
+        let calendars = store.calendars(for: .event).filter { calendar in
+            (ids?.contains(calendar.calendarIdentifier) ?? true) && (calendarMatches?(calendar.title) ?? true)
         }
+        guard !calendars.isEmpty else { return read([], []) }
         let predicate = store.predicateForEvents(withStart: start, end: end, calendars: calendars)
         return read(store.events(matching: predicate), calendars.map(\.calendarIdentifier))
     }

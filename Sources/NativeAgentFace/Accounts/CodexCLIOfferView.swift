@@ -17,8 +17,8 @@ struct CodexCLIOfferView: View {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
                 switch offer {
                 case .available(let email, let alreadyDeclined):
-                    Text(email.map { "I found a Codex CLI sign-in on this Mac (\($0)). I can use it instead of a new sign-in." }
-                        ?? "I found a Codex CLI sign-in on this Mac (~/.codex). I can use it instead of a new sign-in.")
+                    Text(email.map { "I can use the ChatGPT sign-in saved by Codex on this Mac (\($0))." }
+                        ?? "I can use the ChatGPT sign-in saved by Codex on this Mac.")
                         .font(ShellType.label)
                         .foregroundStyle(ShellInk.quiet)
                         .fixedSize(horizontal: false, vertical: true)
@@ -33,7 +33,7 @@ struct CodexCLIOfferView: View {
                     }
                     .font(ShellType.labelMedium)
                 case .unavailable(let reason):
-                    Text("I can't use the Codex CLI sign-in on this Mac.")
+                    Text("I can’t use the ChatGPT sign-in saved by Codex on this Mac.")
                         .font(ShellType.labelMedium)
                         .foregroundStyle(ShellInk.trouble)
                     Text(reason)
@@ -50,7 +50,7 @@ struct CodexCLIOfferView: View {
                 }
             }
             .disabled(flow.busy)
-            .confirmationDialog("Repair saved Codex CLI consent?", isPresented: $confirmingRepair, titleVisibility: .visible) {
+            .confirmationDialog("Reset my permission to use the Codex sign-in?", isPresented: $confirmingRepair, titleVisibility: .visible) {
                 Button("Back up and reset") {
                     flow.act(.repairCodexCLIConsent, appModel) {
                         repaired = "I backed up and reset the saved consent. Choose Use it or Ignore again."
@@ -58,10 +58,7 @@ struct CodexCLIOfferView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("""
-                    I'll keep the unreadable bytes in a backup, then reset only this consent decision. I won't change \
-                    or delete your Codex CLI sign-in.
-                    """)
+                Text("I’ll back up your previous choice and ask again. Your Codex sign-in stays as it is.")
             }
         }
     }

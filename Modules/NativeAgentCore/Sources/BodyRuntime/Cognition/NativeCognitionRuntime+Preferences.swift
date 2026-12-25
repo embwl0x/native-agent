@@ -18,9 +18,7 @@ extension NativeCognitionRuntime {
     }
 
     var backgroundThinkingEnabled: Bool {
-        let configuration = Self.loadConfiguration(
-            defaults: preferenceDefaults, environment: configurationEnvironment)
-        return !isAdmissionClosed && configuration.enabled && configuration.backgroundMicrocyclesEnabled
+        !isAdmissionClosed && clockOffReason(explicit: false) == nil
     }
 
     public func refreshConfiguration() async {
@@ -41,10 +39,7 @@ extension NativeCognitionRuntime {
                 }
             }
         }
-        var configuration = Self.loadConfiguration(
-            defaults: preferenceDefaults,
-            environment: configurationEnvironment
-        )
+        var configuration = Self.loadConfiguration(defaults: preferenceDefaults)
         do {
             let routing = ProviderRouter(dataRoot: dataRoot)
             _ = try await routing.checkedRoutingSnapshot()
@@ -93,21 +88,25 @@ extension NativeCognitionRuntime {
         }
         guard attention.opened, await substrate.hasRestoredAttention() else { return }
         await igniteReady(mode: "awake")
-        await weighWaiting(mode: "awake")
+        await hearOwed()
     }
 
-    public func setEnabled(_ enabled: Bool) async {
-        preferenceDefaults.set(enabled, forKey: Self.enabledKey)
-        await refreshConfiguration()
-        if enabled { await bootstrap() }
-        await resumeAttentionIfEnabled()
-        publishRuntimeChange(reason: "configuration:enabled")
+    private func masterChanged(_ enabled: Bool) async {
+        NotificationCenter.default.post(OwnWork.Changed())
+        guard attention.opened, !isAdmissionClosed else { return }
+        if enabled { considerRhythm(runNow: true) }
+        do {
+            let owed = try await Attention.owed(dataRoot: dataRoot).filter {
+                $0.happening?.route == nil || $0.happening?.route == Attention.stream
+            }
+            if enabled { await open(owed) } else { _ = await currentNightInvitations(owed) }
+        } catch { attentionFailed("opening", subject: "owed", error: error) }
     }
 
-    public func setCapsuleEnabled(_ enabled: Bool) async {
-        preferenceDefaults.set(enabled, forKey: Self.capsuleKey)
+    func setReplyInfluence(_ part: ReplyInfluence, enabled: Bool) async {
+        preferenceDefaults.set(enabled, forKey: part.key)
         await refreshConfiguration()
-        publishRuntimeChange(reason: "configuration:capsule")
+        publishRuntimeChange(reason: "configuration:reply")
     }
 
     public func setBackgroundEnabled(_ enabled: Bool) async {
@@ -122,8 +121,6 @@ extension NativeCognitionRuntime {
         publishRuntimeChange(reason: "configuration:reflection")
     }
 
-
-
     public func setReflectionBudget(_ budget: Int) async {
         preferenceDefaults.set(max(0, budget), forKey: Self.reflectionBudgetKey)
         await refreshConfiguration()
@@ -136,33 +133,20 @@ extension NativeCognitionRuntime {
         let alreadyBootstrapped = bootstrapTask != nil
         await refreshConfiguration()
         if enabled {
+            await bootstrap()
             if alreadyBootstrapped {
-                await bootstrap()
                 await enterDoor()
                 defer { leaveDoor() }
-                do {
-                    if let cognitiveStoreOpeningFailure {
-                        throw PersistenceCoreError.ioFailure(cognitiveStoreOpeningFailure)
-                    }
-                    try await substrate.restorePersistentState()
-                    bootstrapFailure = nil
-                } catch {
-                    bootstrapFailure = "cognitive restore failed: \(error.localizedDescription)"
-                    await substrate.recordReceipt(
-                        kind: "lifecycle.restore_failed",
-                        payload: .object(["error": .string(String(describing: error))])
-                    )
-                }
+                await restoreSubstrate()
                 await refreshOrganismBodySchema()
                 await persistOrganismContinuity(reason: "subconscious enabled")
                 await startPursuitRefresh()
-            } else {
-                await bootstrap()
             }
         }
         await resumeAttentionIfEnabled()
         await rescheduleResidualRepairDeadline()
         await rescheduleCognitionMaintenanceDeadline()
+        await masterChanged(enabled)
         publishRuntimeChange(reason: "configuration:subconscious_master")
         return await subconsciousRuntimeState()
     }
@@ -189,7 +173,7 @@ extension NativeCognitionRuntime {
         guard NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot),
               defaults.object(forKey: enabledKey) == nil else { return }
         NativeContextFlowConfiguration.initializeMissingInnerLifeMode(defaults: defaults)
-        for key in [capsuleKey, backgroundKey, reflectionKey, organismKernelEnabledKey] where defaults.object(forKey: key) == nil {
+        for key in [backgroundKey, reflectionKey, organismKernelEnabledKey] where defaults.object(forKey: key) == nil {
             defaults.set(true, forKey: key)
         }
         if defaults.object(forKey: reflectionBudgetKey) == nil {
@@ -198,44 +182,47 @@ extension NativeCognitionRuntime {
         defaults.set(true, forKey: enabledKey)
     }
 
-    nonisolated static func innerLifeIsOn(
-        defaults: UserDefaults, environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> Bool {
+    nonisolated static func innerLifeIsOn(defaults: UserDefaults) -> Bool {
         defaults.object(forKey: enabledKey) == nil || defaults.bool(forKey: enabledKey)
-            || environment["NATIVE_AGENT_COGNITION_ENABLED"] == "1"
     }
 
-    nonisolated static func suspendedActivities(defaults: UserDefaults) -> [String] {
-        [(capsuleKey, "thought summary"), (backgroundKey, "background thinking"), (reflectionKey, "reflection"),
-         (organismKernelEnabledKey, "moods and energy"), (StudioWanderLane.enabledDefaultsKey, "my hour")]
-            .filter { defaults.object(forKey: $0.0) as? Bool ?? true }
-            .map { $0.1 }
+    func suspendedActivities(defaults: UserDefaults) -> [String] {
+        var parts = [(Self.backgroundKey, "background thinking"), (Self.reflectionKey, "reflection"),
+                     (Self.organismKernelEnabledKey, "energy and body clock"), ("selfImprovementEnabled", "overnight revision")]
+            .filter { defaults.object(forKey: $0.0) as? Bool ?? true }.map { $0.1 }
+        if OwnWork.saved(defaults) != .off { parts.append("my own work") }
+        for part in [ReplyInfluence.feelings, .associations] where part.enabled(defaults) { parts.append(part.title.lowercased()) }
+        do {
+            let policy = try DreamREMGatePolicy(policy: TrustCenter(dataRoot: dataRoot).loadSavedPolicyChecked())
+            if policy.dreamSaved { parts.append("dreams") }
+            if policy.remCycleEnabled { parts.append("weekly consolidation") }
+        } catch { parts.append("night settings unreadable") }
+        return parts
     }
 
-    static func loadConfiguration(
-        defaults: UserDefaults = .standard,
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> CognitiveConfiguration {
-        let env = environment
-        let enabled = innerLifeIsOn(defaults: defaults, environment: env)
-        let capsuleEnabled = enabled && (
-            defaults.object(forKey: capsuleKey) as? Bool ?? true
-        )
-        let backgroundEnabled = enabled && (
-            defaults.object(forKey: backgroundKey) as? Bool ?? true
-        )
+    static func replySettings(_ defaults: UserDefaults = .standard) -> (enabled: Bool, associations: Bool) {
+        let enabled = innerLifeIsOn(defaults: defaults)
+        return (enabled, enabled && ReplyInfluence.associations.enabled(defaults))
+    }
+
+    static func backgroundIsOn(_ defaults: UserDefaults) -> Bool {
+        defaults.object(forKey: backgroundKey) as? Bool ?? true
+    }
+
+    static func loadConfiguration(defaults: UserDefaults) -> CognitiveConfiguration {
+        let (enabled, associations) = replySettings(defaults)
+        let feelings = ReplyInfluence.feelings.enabled(defaults)
         let reflectionEnabled = enabled && (
             defaults.object(forKey: reflectionKey) as? Bool ?? true
-                || env["NATIVE_AGENT_COGNITION_REFLECTION_ENABLED"] == "1"
         )
         let budgetDefault = reflectionEnabled ? 2 : 0
         let storedBudget = defaults.object(forKey: reflectionBudgetKey) as? Int
         let budget = max(0, storedBudget ?? budgetDefault)
-        return CognitiveConfiguration(
+        var configuration = CognitiveConfiguration(
             enabled: enabled,
             persistenceEnabled: enabled,
-            capsuleInjectionEnabled: capsuleEnabled,
-            backgroundMicrocyclesEnabled: backgroundEnabled,
+            capsuleInjectionEnabled: enabled && (feelings || associations),
+            backgroundMicrocyclesEnabled: enabled && backgroundIsOn(defaults),
             reflectiveCallsEnabled: reflectionEnabled,
             maximumActiveNodes: 256,
             defaultDecayHalfLife: CognitiveConfiguration.turnHalfLife,
@@ -244,6 +231,10 @@ extension NativeCognitionRuntime {
             dailyReflectionCallBudget: budget,
             reflectionSurface: "cognition_reflection"
         )
+        configuration.replyVoice = ReplyInfluence.voice.enabled(defaults)
+        configuration.replyFeelings = feelings
+        configuration.replyAssociations = associations
+        return configuration
     }
 
     nonisolated static func organismConfigurationForLaunch(
@@ -254,14 +245,12 @@ extension NativeCognitionRuntime {
         if NativeAgentPublicSafety.shouldForceNeutralOrganism(dataRoot: dataRoot, environment: environment) {
             return .disabled
         }
-        let enabled = innerLifeIsOn(defaults: defaults, environment: environment)
-            && ((defaults.object(forKey: organismKernelEnabledKey) as? Bool ?? true)
-                || environment["NATIVE_AGENT_ORGANISM_KERNEL_ENABLED"] == "1")
+        let enabled = innerLifeIsOn(defaults: defaults)
+            && (defaults.object(forKey: organismKernelEnabledKey) as? Bool ?? true)
         return OrganismConfiguration(enabled: enabled)
     }
 
     private static let enabledKey = "cognitiveSubstrateEnabled"
-    private static let capsuleKey = "cognitiveSubstrateCapsuleEnabled"
     private static let backgroundKey = "cognitiveSubstrateBackgroundEnabled"
     private static let reflectionKey = "cognitiveSubstrateReflectionEnabled"
     private static let reflectionBudgetKey = "cognitiveSubstrateDailyReflectionBudget"

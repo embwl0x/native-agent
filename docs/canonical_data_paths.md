@@ -1,7 +1,7 @@
 # Canonical data paths
 
-This answers which root an operation belongs to, where to find its durable
-record, and what a local restore carries into the next data-root life.
+Which root an operation belongs to, where its durable record is, and what going back
+to a copy carries into the next data-root life.
 
 ## Durable replacement
 
@@ -10,6 +10,17 @@ file with checked `F_FULLFSYNC`, renames it, then checks `fsync` on the parent
 directory. A directory-sync failure after rename can leave the replacement
 visible with durability unproven. The writing owner reconciles that exact
 destination before retrying.
+
+### A kept value
+
+A small value that only the app writes, whole, is a `Kept<Value>` at its path, one for
+each path in the process. It is read from the file once and from memory after that. Edits
+run one at a time, and one that leaves the value as it was writes nothing. A missing file
+is the empty value. Damaged bytes are never remembered or written over: the owner either
+refuses them, and reads the file again next time, or starts over, and its next write keeps
+them beside it as `<name>.damaged-<unix seconds>`. A change made to the file from outside
+is seen at the next start, so a file the user, the agent or another program edits is not
+kept this way. `changes()` hands each new value to whoever listens.
 
 ## Root resolution
 
@@ -26,12 +37,29 @@ in place. Startup logs an unreadable or unsupported marker and continues with
 the selected root. Doctor reports the fault, and the marker stays on disk for
 repair.
 
+### One app holds a root
+
+One running NativeAgent holds a data root. `RootHold` takes an exclusive lock on the folder
+itself before anything in it is opened, and the kernel lets it go when that process ends, so
+an update's new version starts as soon as the old one has settled and exited. A NativeAgent
+that is quitting turns its lock into a shared one: the next launch sees that, waits without a
+word, and opens when it is gone. One that finds the root held by a NativeAgent that is staying
+says so, offers Quit, and opens by itself when the other one ends. A build that is not the
+public release asks before it starts on a root that is missing, and nothing is made until then.
+Going back to a copy holds the life it brings in before the two folders change places.
+Inside the held root `DurableFiles.withFileLock` and `CredentialFileLock` are one line per
+file in memory, in order of arrival, and write no lock file. A file outside the root, such as a
+sign-in another program shares, still gets a `.lock` file beside it.
+The window writes its own log and presentation journal, the browser relay its refusal note, and
+the installer helper its audit and one experience; none of them uses a lock file in the root.
+
+### Persona and workspace
+
 `defaultPersonaRoot(dataRoot:)` puts checkout persona beside checkout data
 and other persona inside their supplied data root.
 [The self the agent holds in mind](AGENT_IS_THE_APP.md#the-self) lives only in
-`memory/memory.sqlite`, and persona documents an earlier version kept there are
-read once, at Arrival, and never again; no other file there is read as the
-self or as guidance. Backup, export and the privacy map carry the folder as files.
+`memory/memory.sqlite`; persona documents left in that folder are taken in once, at Arrival, and
+no file there is read as the self or as guidance. A copy of the agent, export and the privacy map carry the folder as files.
 `NativeAgentWorkspaceRoot`
 resolves the workspace from a trimmed, tilde-expanded
 `NATIVE_AGENT_WORKSPACE_ROOT`, checkout `workspace/`, or data-root
@@ -45,44 +73,60 @@ authority and path fences.
 
 `files.trash` coordinates access to iCloud Drive items so macOS can make
 the item available before moving it to the Trash. If macOS cannot make
-a recoverable move, the action reports the cause and stops.
+a recoverable move, the action reports the cause and stops. The saved chat step
+pairs the original path with the destination macOS returned and the entry's identity.
+Put back checks that entry again, moves it without replacement and verifies the result.
+It never searches the Trash by name. Without verified identity there is no Put back.
 
 ## Conversation transcripts
 
 `ChatSessionIndexFile` owns `chat/sessions.json`; [session conversations](session-conversations.md)
-owns the meaning of its rows. `ContactThread` appends or replaces JSONL
+owns the meaning of its rows. `ContactThread` adds to the JSONL
 transcripts in `chat/messages/<sessionId>.jsonl`. New empty rows start with
 generation zero; transcript transactions advance the stored generation.
-`ChatSessionRetention` saves the archived transcript and its locator before
+
+A conversation goes through one door, `NativeAgentEngine.letGo`, whether the user
+archives it or `ChatSessionRetention` says it is past its time, so its panes, its views'
+stills and its standing transcript go with it. `ChatSessionRetention` saves the archived transcript and its locator before
 removing the hot index row, then removes hot bytes. Every archival reason reads
 the transcript through the same check: an index that records messages with
-missing, empty or unreadable bytes prevents archival, keeps the hot row and owes
-`chat.archive` repair under a digest of the conversation, and a manual archive
-also fails. An indexed empty conversation can be archived with an empty transcript. An interrupted manual archive can reuse
+missing or empty bytes prevents archival and keeps the hot row, and a manual archive
+also fails. A line that does not read is archived and restored byte for byte. An indexed empty conversation can be archived with an empty transcript. An interrupted manual archive can reuse
 its matching archive row and identical cold bytes before removing the hot
-index row. On restore, a locator-free row with `messageCount: 0` contributes
-no cold bytes and preserves any hot transcript. Other locator-free rows
-require repair before opening.
+index row.
 
 `SessionHistoryReader` defaults to the hot transcript and checks a supplied
 transcript URL against the resolved `chat/messages` and `chat/archive/messages`
 directories. `ChatSessionRetention` owns the archive locators that callers
 resolve before passing an archived URL. Exact `chat.message` coverage reports a
 gap when an indexed archive transcript is missing. A readable matching row can
-still be returned with incomplete coverage. `ChatHistoryIndex` owns the derived
+still be returned with incomplete coverage. The stills of the views shown in a
+conversation are `chat/views/<conversation>/<showing>.json`, moved one by one to
+`chat/archive/views/<archived transcript stem>` when it is archived, copied back when it is
+reopened (regular files of that name and at most 2 MB only) and deleted when it is cleared.
+
+`ChatHistoryIndex` owns the derived
 SQLite history projection in `chat/index/history.sqlite`. The projection keeps
-each message’s recorded attribution with its searchable words. On first write
-access to a version 3 index, the app recreates the derived tables together
-as version 4. Launch repair and on-demand reads populate them from the
-unchanged transcripts. After committing an append or replacement, `TurnRunner`
-queues that transcript for indexing. At launch the
+each message’s recorded attribution with its searchable words, files what was said under those
+words, and holds where every row of a transcript ends. Each line keeps its visible text when different,
+the recorded action and outcome, and references to attachments, files in receipts and things shown.
+The file revision binds the lines to their opening and closing reply. Membership, new rows,
+receipts, places, words and file revision land in one commit. The index's version is a fingerprint of its
+tables, its projector, and what the word and passage rules make of a fixed sample. When that differs,
+or any read or write finds the file damaged, the app deletes the index, builds it again from the unchanged transcripts,
+and says so in the launch pulse (`history_index`). A rule change the sample does not show
+takes a new projector number. After committing an append or replacement, `TurnRunner`
+queues that transcript for indexing. It asks for the conversation [as it stands](conversation-context-history.md#a-conversation-stands),
+its notes laid on their rows, keeps the rows whose line and notes are the ones it has and projects the rest; a note
+that changes words changes what is found. A conversation nobody holds is read whole for this. A revision is the
+file's device, inode, size, modification time and change time. At launch the
 session and history indexes share one inventory of hot files and archive
-locators. History compares inode, byte count and modification time with a
-single read of the manifests and their projection checks. Only new, changed
-or invalid entries need absorption. A missing projected line, outdated
-projector or missing tool receipt invalidates its entry. Paths absent from
-the inventory release their references, and shared rows remain until the
-last reference goes.
+locators, and only files whose revision differs are read. Paths absent from
+the inventory release their references; shared rows remain until the
+last reference goes, and their words go with them. The Doctor's chat checks read the same rows
+instead of the transcripts. The index tells apart a row that does not read, an empty one, a blank one and
+a last line without its end. The launch pulse counts rows projected, bytes hashed and words
+counted; a launch with nothing changed counts none.
 
 The [context history contract](conversation-context-history.md) owns replay
 selection; the [Face](../Modules/NativeAgentCore/FACE_LINK.md) draws bounded
@@ -94,7 +138,7 @@ transcript readings without changing the stored conversation.
 lock. A missing file reads empty. A malformed file fails its read. The private
 `__private_working_memory` field holds up to 1,200 characters for the serving
 conversation and is omitted by public scratch reads. Empty text explicitly
-releases it. Off-disk backup includes scratch; local restore, production export
+releases it. A copy of the agent includes scratch; production export
 and phone transcript sync skip it.
 
 ## Other durable owners
@@ -104,71 +148,85 @@ All paths below are relative to the selected data root.
 | Path | Owner and purpose |
 |---|---|
 | `life-id` | `DataRootLife`, the restore boundary for resumable work |
-| `chat/pinned_session_ids.json` | `ChatSessionRetention`, ordered conversation pins and any phone snapshot request still owed for a saved pin |
+| `chat/pinned_session_ids.json` | `ChatSessionRetention`, ordered conversation pins |
+| `chat/unsent_speech.json` | `UnsentSpeech`, spoken messages that could not be sent, each with its conversation, recording, reason, corrections and the identity it is sent with, until the user sends or discards it. Removed when none are left. One that cannot be read is moved to `chat/unsent_speech.unreadable-<time>.json`. |
 | `chat/proactive_speech.json` | `ProactiveSpeechState`, [proactive speech claims](#proactive-speech-claims) |
-| `chat/hand.json` | `AppToolExecutor.Hand`, the drawn hand kept across launches: its data root and life, its verbs, the drawn `app` schema's digest, each ability's content digest and the authored actions at the drawing, and its use stamp. Unreadable or foreign means the next launch draws afresh; when a kept drawing survives relaunch is [One door](ONE_DOOR.md#one-door-every-action)'s rule. |
+| `chat/hand.json` | `AppToolExecutor.Hand`, the drawn hand kept across launches: its data root and life, its verbs, the IDs with answer forms, the drawn `app` schema's digest, each ability's file stamp and the authored actions at the drawing, and its use stamp. Unreadable, foreign or of another form means the next launch draws afresh; when a kept drawing survives relaunch is [One door](ONE_DOOR.md#one-door-every-action)'s rule. |
 | `memory/memory.sqlite` | `MemoryV2`, [durable memory](MEMORY_SYSTEM_MAP.md) including optional presentation choices, [the self](AGENT_IS_THE_APP.md#the-self) with its history, and [the agent's dreams](AGENT_IS_THE_APP.md#dreams-in-mind) with the night's boundary |
-| `dream_diary/work/*.json`, `dream_diary/.dream_run.lock` | `DreamCycleRunner`, pending dream work journals and the dream run reservation. Dreams are not here: any `*.md` or `archive/` the earlier form left was read once on [Arrival](AGENT_IS_THE_APP.md#dreams-in-mind) and is never opened again. |
-| `presentation-pending.json` | Face answers awaiting a committed memory receipt. Replaces `follow-pending.json` and the independent `mind/follow.json` history after adoption. |
+| `dream_diary/work/*.json`, `dream_diary/.dream_run.lock` | `DreamCycleRunner`, pending dream work journals and the dream run reservation. [Dreams are not here](AGENT_IS_THE_APP.md#dreams-in-mind). |
+| `presentation-pending.json` | Face answers awaiting a committed memory receipt. |
 | `memory/profile.json` | `PersonaCompiler`, saved identity. `persona.recheck_profile` checks the saved values, preserves damaged bytes beside the live file and refuses repair that would require choosing profile content. |
 | `her_screen/names.json` | `AgentScreen`, stable workspace slugs and numbers. A page resolves aliases together. When issuing item numbers, keep the current page and its aliases alongside the newest 200. A changed save retires titles for evicted numbers. `workspace.repair_names` keeps readable entries and reports those set aside. A damaged numbering counter makes repair preserve the file and refuse the rewrite, because retained rows cannot establish every number already assigned. |
+| `window_picture/` | The window (`HeldPicture`), what it last held, drawn as it opens; the body removes a cleared or archived conversation's file. Nothing else reads it, and a damaged file is not drawn. |
+| `chat/held/<id>/` | `MacChatFiles` keeps the file selected on this Mac and its source location, or the clean screen capture and any pointer fractions, until the last draft or message lets go. |
+| `chat/folders/<id>/` | `MacChatFiles` keeps only a local folder reference. Its grant stays on this Mac, outside life copies. |
+| `window_words/` | The window (`HeldPicture`), what the user has not sent, one folder a place, until the user sends or removes it; an archived conversation keeps its own. |
 | `agents/jobs.json` | `AgentJobStore`, retained jobs. `agent.repair_jobs` keeps readable records and reports those set aside. |
+| `agents/commands/` | `BodyCommands`, one file per command handed back as `running`. Holds the interruption notice until replaced by the actual ending. Removed once posted. |
+| `agents/commands/` | `BodyCommands`, one file for each command still running after its call: an unknown ending while it runs, then its actual ending, quiet on Stop. Removed once that end is told. |
 | `experiences/experiences.sqlite` | `ExperienceStore`, [what happened, its evidence and obligations](EXPERIENCE.md#storage). Its storage owner reports the file's size and its reusable free pages, both from page counts; Clean Up keeps it. |
-| `clock/times.json` | `OneClock`, declarations, civil projection, delivery and end records, owed instants until their owner accepts, EventKit bindings and baselines, Calendar window entry. Use `schedule.create` to redeclare a watch or scan after damage. |
+| `llm/provider_holds.json` | `ProviderHolds`, [what each account waits on](TURN_RESILIENCE.md#provider-liveness), which models it covers and when it is asked again. An answer clears the hold for that model. A timed plan limit follows the account across model choices. Damaged or missing, the accounts are asked. |
+| `clock/times.json` | `OneClock`, declarations, civil projection, delivery and end records, exact owed and accepted instants, zones of accepted local queue rhythms and cancellation by declaration, EventKit bindings and baselines, Calendar window entry. Use `schedule.create` to redeclare a watch or scan after damage. |
 | `experiences/owed_writes.jsonl` | `ExperienceStore`, [queued writes storage refused, owed until they land](EXPERIENCE.md#storage) |
 | `experiences/owed_writes.held.jsonl` | `ExperienceStore`, [writes waiting behind an unreadable owed file](EXPERIENCE.md#storage) |
 | `desk/desk_ops.jsonl`, `desk/desk_ops_base.json`, `desk/desk_archive.jsonl` | `DeskStore`, active work and archive |
 | `desk/desk_ops_base.prev.json`, `desk/desk_ops.prev.jsonl`, `desk/desk_ops.prev.pending.jsonl` | `DeskStore`, one generation retained before compaction publishes a new base. The previous base file binds the seed base, compaction timestamp and work-retention day by digest to the retained or staged journal. |
-| `desk/desk_ops_base.json.damaged-*`, `desk/desk_ops.jsonl.damaged-*` | `desk.repair` preserves the full original of each rewritten file in a sibling `<name>.damaged-<unix seconds>` file. |
+| `desk/desk_ops.jsonl.damaged-*` | `DeskStore`, the whole journal kept before a [compaction folds past a line that is not JSON](DESK.md). |
 | `desk/nag_config.json` | `DeskNagConfigStore`, reminder settings and delivery ledger. Use `desk.nag` with enable, disable or mute to set reminders again after damage. |
-| `desk/desk_compaction_pending` | `DeskStore`, compaction owed on the next append or explicit `desk.repair` when the boundary can be checked. Local restore points capture and restore the journal, base, retained generation and any pending compaction files under the journal lock. |
-| `agents/peers.json`, `agents/conversations.json` | `AgentPeerStore` and `AgentConversationStore`, contact identity and retained exchanges |
+| `desk/desk_compaction_pending` | `DeskStore`, a compaction begun and not finished; the next append finishes it. A copy of the agent takes the journal, base, retained generation and any pending compaction files under the journal lock. |
+| `agents/peers.json` | `AgentPeerStore`, contact identity |
+| `agents/conversations.sqlite` | `AgentConversationStore`, one row for each conversation, exchange and fetched reply. Made once from `agents/conversations.json`, `agents/conversations-dropped.jsonl`, `agents/conversation-live.json` and `agents/reply-reads.json`, which stay where they were and are never read or written again. |
 | `workflows/approvals/requests.json` | `ApprovalInbox`, [approval authority and outcomes](approval-schema.md) |
+| `body/sound_abilities.json` | `Parts`, the abilities this build was found to have everything for, each with its file's stamp, so a launch reads only the others against it. Derived: missing, damaged or of another build means every standing ability is read again. |
 | `abilities/` | `AbilityStore`, [authored source and accounting](skill_manifest_spec.md#storage-and-package-metadata) |
-| `abilities/state.json` | `AbilityStore`, run accounting. `abilities.restore_state` without arguments returns the readable rows and checked digest when row boundaries can be checked. Restore takes recovered state and that digest, keeps readable rows intact and reports damaged records. Uncheckable boundaries make repair refuse the rewrite. |
-| `telegram/update_inbox/<update-id>.json`, `telegram/bots/*/*.inbox/<update-id>.json`, sibling `claims_index.json` | `TelegramUpdateInbox`, durable claims and admission index. Each index entry carries its claim's runs, conversation and chat, so reply recovery, session delivery and `/retry` read only the claim files that match; an entry from an older index without them is read until recovery backfills them. A claim is read per claim: one that is malformed or missing is set aside in the index, keeping its run, conversation and chat keys, and owes repair; one that cannot be read right now (permission, I/O) owes repair and stays as it is. A lookup returns the readable claims and whether it is complete. It is incomplete when it sets a matching claim aside itself, while a matching set-aside claim's file is still present unrepaired, or when a matching claim cannot be read right now; once repair has archived the file, that entry no longer makes it incomplete. While incomplete, `/retry` gives its unreadable answer and reply recovery creates no new claim; unrelated lookups keep working. Recovery saves its backfilled keys even when one entry is unreadable. `telegram.repair` takes the inbox path, keeps readable claims and preserves their admission fences. It quarantines named unavailable claims and refuses a rewrite if it cannot identify every index entry it fences. A set-aside claim blocks a new reply claim unless it is known to belong to a different conversation and chat. |
-| `cognition/cognition.sqlite` | `CognitiveSQLiteStore`, including the lived-moment journal. A batch read fails if any selected row is unreadable. Wake retention keeps damaged rows for `doctor.repair` with `live.cognition.journal`, which preserves a consistent SQLite snapshot before setting those rows aside. |
+| `abilities/state.sqlite` | `AbilityStore`, run accounting, one row for each ability. `abilities.restore_state` without arguments returns the readable rows and checked digest when row boundaries can be checked. Restore takes recovered state and that digest, keeps readable rows intact and reports damaged records. Uncheckable boundaries, or a file without its table, make repair refuse the rewrite. |
+| `asked/asked.sqlite` | `Asked`, one row per request, including contacts' messages and tasks, replies owed, the phone's messages and actions, and requests of the phone with their pairing, origin, steering, delivery state and answer. The answer of something finished goes 30 days after its row was last written, when the table is next written; the row stays. It belongs to this Mac and is in no copy. |
+| `mobile/sense-events.json`, `mobile/sense-setup-check.json` | `PhoneSenseHistory` keeps [bounded readings and setup reports](data-bounds.md), including shared coordinates, and when the phone confirmed the setup. Trust lists both files. |
+| `mobile/place-events.json` | `PhonePlaceHistory` keeps up to 64 arrivals and departures at named places. Trust lists this history separately from location readings. |
+| `icloud/chat_delivery_receipts.sqlite` | `PhoneReceipts`, one row for each message or alert to or from a phone. |
+| `telegram/update_inbox/<update-id>.json`, `telegram/bots/*/*.inbox/<update-id>.json`, sibling `claims_index.json` | `TelegramUpdateInbox`, durable claims and admission index. Each index entry carries its claim's runs, conversation and chat, so reply recovery, session delivery and `/retry` read only the claim files that match; an entry without those keys is read until recovery backfills them. A claim is read per claim: one that is malformed or missing is set aside in the index, keeping its run, conversation and chat keys, and names its repair; one that cannot be read right now (permission, I/O) stays as it is. A lookup returns the readable claims and whether it is complete. It is incomplete when it sets a matching claim aside itself, while a matching set-aside claim's file is still present unrepaired, or when a matching claim cannot be read right now; once repair has archived the file, that entry no longer makes it incomplete. While incomplete, `/retry` gives its unreadable answer and reply recovery creates no new claim; unrelated lookups keep working. Recovery saves its backfilled keys even when one entry is unreadable. `telegram.repair` takes the inbox path, keeps readable claims and preserves their admission fences. It quarantines named unavailable claims and refuses a rewrite if it cannot identify every index entry it fences. A set-aside claim blocks a new reply claim unless it is known to belong to a different conversation and chat. |
+| `cognition/cognition.sqlite` | `CognitiveSQLiteStore`, including the lived-moment journal. A moment row that does not read is marked `refused` with its payload kept, and the readable ones go on. |
 | `mac_control/trusted_remote_nodes.json` | `TrustedRemoteEffectNodeStore`, user-provisioned execution authority. A damaged file disables remote execution. The door directs the user to Finder to preserve the damaged declaration and restore a verified copy or redeclare the nodes they trust. |
 | `senses/<id>/state.json` | `AbilityStore`, [the part's notebook](skill_manifest_spec.md#part-notebook) |
-| `attention/notebook.json` | `AttentionNotebook`, the turn program's notebook |
+| `attention/notebook.json` | `AttentionNotebook`, the turn program's values and measured trial changes, read together (older objects contain values alone) |
 | `user_prefs.json` | `TurnQuietHoursWindow`, quiet-hours policy. Use `quiet_hours.set` or `quiet_hours.clear`. |
-| `research/config.json` | `ResearchClient`, optional SearXNG base URL. Use `setting.set` for `research.search_url`. Missing configuration leaves search unconfigured. |
+| `jev/credential.json` | The Jev credential. `MacControlSensitivePathFence` and `FileSystemActions` keep it from the file and Mac actions. Anything else under `jev/` can hold the user's words: treat it as private. |
+| `research/config.json` | `ResearchClient`, optional SearXNG base URL. Use `setting.set` for `research.search_url`. Without an address, `web.search` uses Chrome; a Mac without Chrome reports `no_search_route`. |
 | `auto_doctor/config.json` | `DoctorReadout`, [Automatic Doctor settings](SETTINGS.md#automatic-doctor-and-search-service). |
 | `cognition/user_turn.json` | `UserTurnStamp`, latest verified user turn and its preceding timestamp. The next verified user turn repairs a damaged stamp. |
+| `logs/lives.log` | `AppLife`, one line for each start and each goodbye of the app. A run with no goodbye is read beside the reports macOS keeps in `~/Library/Logs/DiagnosticReports` and `/Library/Logs/DiagnosticReports`, which stay macOS's. |
 | `mind/body_said.json`, `mind/body_nerve.json` | `BodyFelt` and `BodyNerve`, what the agent's turns were told and what its body has felt. A delivered body line and a body beat respectively repair damage. |
 | `mind/rhythm.json` | `PersonRhythm`, [the user's day](RHYTHM.md). Use `mind.rhythm` to refresh it. |
 | `mind/self.json` | `CognitiveSelfKnowledge`, the self reading. Use `mind.sleep` to run the next nightly write. |
 | `research/` | `ResearchClient` keeps the newest 200 mixed fetch receipts by checked file metadata, across UUID and `source-` JSON files. |
-| `backups/index.json` | `TrustBackupPersistence`, the checked array catalog with optional row pins. `createdAt` is capture start and `completedAt`, when recorded, is when the snapshot finished capture and validation. Absence starts empty. Malformed or unreadable bytes block catalog operations. |
-| `backups/restore-receipt-<transaction UUID>.json` | `TrustBackupPersistence` writes one durable completion receipt per restore transaction before removing its intent. The receipt records the restored scopes, the scopes kept as they were, what was not kept and the raw `notCarried` reasons. |
+| `backups/copies.json` | `CopyHome`, which iCloud Drive folder holds this root's copies and which copies at the top of NativeAgent-Backups are not its own. Unreadable bytes stop a capture; copies on this Mac still list. |
+| `<data root>.next/next-life.json` | `NextLife`, the copy being made ready, whether it is whole, and why the last try failed. It is removed once the earlier life is put away and told. |
+| `<data root> Earlier/<date>/` | `EarlierLives`, each life set aside when the agent went back, whole |
 | `tool_results/` and `diagnostics/` | [Runtime storage limits](runtime-storage-limits.md) names the result and diagnostic owners |
 
 Store repairs preserve original bytes in sibling `<name>.damaged-<unix seconds>`
-files before changing live records. The SQLite journal repair preserves the full
-database including committed WAL data in a consistent snapshot under that name.
+files before changing live records.
 
-`PrivacyMap` inventories data by scope. Backup scope, privacy inventory and
-phone projection have their own readers. Use each path's owner when interpreting
+`PrivacyMap` inventories data by scope, and Trust adds what `CopyLaw` says a copy holds.
+Privacy inventory and phone projection have their own readers. Use each path's owner when interpreting
 missing, unreadable or partially published state.
 
-These settings and small state files preserve damaged bytes beside the replacement as
-`<name>.damaged-<unix seconds>`. Checked reads report unreadable data until the owner
-saves a replacement.
+Small settings and state files follow [a kept value](#a-kept-value). Where the owner refuses
+damage, checked reads report the unreadable file until it is repaired or replaced.
 
 `ChatSessionRetention` reads the pin list with checked decoding. A missing
 file reads empty. A failed read blocks retention and `TranscriptsFacade`
-keeps the last published pins. Off-disk capture includes the pin file. Local
-backup, export and raw phone sync exclude it. See [phone pins](mobile_companion.md#what-the-mobile-app-exposes).
+keeps the last published pins. A copy of the agent includes the pin file. Export
+and raw phone sync exclude it. See [phone pins](mobile_companion.md#what-the-mobile-app-exposes).
 
 ## Proactive speech claims
 
 `TurnRunner` holds the claim lock across reconciliation
 and append. A duplicate requires an exact assistant row at the recorded
 session and run, with the caller source and idempotency key. `chat.post` claims
-include the resolved conversation. Retained claims from earlier builds use their
-recorded conversation. Checked absence lets a pending claim finish at the same
+include the resolved conversation. Checked absence lets a pending claim finish at the same
 destination and run. A damaged read
-without that positive match, or a legacy claim without a recorded destination,
+without that positive match, or a claim without a recorded destination,
 leaves the outcome unknown and blocks another append.
 
 ## Restore law
@@ -180,185 +238,226 @@ checkpoints with a malformed life stamp read stopped with reason
 `malformed_life_stamp`. Resume refuses such a checkpoint before passing Desk
 holds or replaying the journal. An explicit new run starts in the new life.
 
-`TrustBackupPersistence` capture checks each scope's bytes and is sequential.
-It holds the conversation index lock across the index, hot transcripts and
-archive, and uses SQLite's read-only backup path for live memory. Local capture
-records the resolved persona destination for validation. Off-disk recovery
-copies exclude credential stores. Off-disk capture takes the experience record,
-its `owed_writes.jsonl` and the cognition database at one instant: `ExperienceStore`
-holds its writes only while capture opens read-only SQLite snapshots of both
-databases and reads the owed writes as a regular file without following a link.
-What that instant finds present or absent is what the backup carries; a database
-that appears later is not copied. The agent keeps writing while both databases are
-copied from their snapshots, and concurrent committed writes no longer invalidate an
-established snapshot. The record's copy keeps experiences, events, addresses and the
-attention records it retains during pruning; the owed writes are restored with it in
-the `experiences` scope. Other detail rows stay on the Mac. Local backup, export and
-raw phone sync exclude the record.
+### A copy of the agent
+
+#### What it holds, and who may touch it
+
+A copy is the agent's whole life at one moment, without keys. `CopyLaw` is the one
+answer to what a copy holds, what stays on this Mac (`trust/`, approvals, keys and
+sign-ins, paired phones, trusted remote nodes, what it allows each contact, the claims and
+task evidence that a peer's request was already done, logs, caches), what is rebuilt, and which logs alone may stay
+behind when the agent goes back. `CopyMaker` is the only writer, `CopyShelf` the only reader,
+`CopyStanding` the only word on whether a copy can be used, and `GoingBack` the only
+way back. **Back up now** and the daily copy are the same copy. The daily copy is upkeep: while
+a user is waiting on a turn (`UserWaiting`) it is not started, packed or moved into iCloud
+Drive, where macOS begins to upload it, and it goes on from where it was when nobody waits.
+**Back up now** never waits, and a daily copy it stands behind stops giving way.
+
+#### Where copies are
+
+With iCloud Drive on, a data root keeps its copies in its own folder,
+iCloud Drive → NativeAgent-Backups → `<agent's name> <short id>`. `backups/copies.json`
+in the data root records which folder that is, and `about.json` in the folder says which
+agent, Mac and copy it holds last. Freshness and retention look only inside that folder. A new copy leans only on packs
+from the same history there. Folders of other roots are listed under their own names
+and never changed. A folder in NativeAgent-Backups without `about.json` is the user's.
+Each other folder lists independently. Its copy ID is a stable UUID from the folder name and
+copy name separated by a slash (empty folder name for loose copies). The same timestamp in two
+folders names two choices. A bare copy name still identifies a local copy or a unique match
+elsewhere only after a complete scan. Folder-specific IDs still work if another folder cannot be read.
+Manifest dates and pack references use the physical copy name.
+With iCloud Drive off, **Back up now** makes the copy in `backups/` and says it is only
+on this Mac; the daily copy waits.
+
+Copies standing at the top of NativeAgent-Backups are read at each capture, while this root is in its first
+data-root life. One belongs to this root when its own manifest is of the first life and
+it names conversations, at least half of them here. Going back before the first capture
+uses that same check on the chosen manifest, respecting a copy already identified as
+belonging elsewhere. It moves into the root's folder only
+together with every copy it leans on and every copy that leans on it, so one bound to a copy
+that is not this root's, or that could not be read, stays with it. While any packed copy there
+gives no record of what it needs, none move.
+
+#### How one is taken
+
+`copy-history.json` at the data root names a history, a branch and the last published snapshot.
+The first capture uses the existing nonzero life UUID or starts a unique history and branch.
+The copy records both and its parent in
+the manifest and `completion.json`. Publication advances the parent under the capture lock.
+A move keeps the chosen history, starts a new branch and makes the chosen snapshot the parent.
+A set-aside life retains its own record. A partial restore keeps the history of the mind that
+stays. The initial, all-zero life ID cannot establish kinship across roots.
+
+`LifeCapture` takes the experience record, `owed_writes.jsonl`, `owed_writes.held.jsonl`
+and the cognition database at one instant: `ExperienceStore` holds its writes only while
+capture opens read-only SQLite snapshots of both databases and reads the owed writes.
+The agent keeps writing while both are copied from their snapshots. The record's copy
+keeps experiences with their events and addresses, what was met and served, how far the user has caught up, and the
+attention records retained during pruning; other detail rows stay on the Mac. Conversations, agent jobs, the clock, the Desk and Make
+are each read under their owner's lock. The chat index lock is held only while
+`chat/sessions.json`, `chat/messages/` and `chat/archive/` are cloned; the rest of `chat/`
+is taken after it, and every file is hashed after all locks are released.
+
+The contacts go as who they are: `agents/people.json`, in the copy only, holds each one's name,
+address and how it is reached. What this Mac approved, proved or trusts, and the keys in its
+Keychain, stay with `agents/peers.json` on this Mac.
+
+Each file's row in the manifest carries its size, SHA-256, mode, stamp (inode, size,
+modification and change time) and, when an earlier copy already holds its bytes, that
+copy's folder in `pack`. A matching stamp in a verified pack from the same history lets capture
+skip reading and staging that file. When present, `memory/profile.json` travels in each new
+copy so the name and identity come from the captured profile. Databases and what was held at one instant have no stamp
+and are read every time. A file outside the core stores that cannot be read, or a database that
+does not pass its own check, is left out with its reason in `withheld`, and the page lists
+it, as is one whose name a manifest cannot carry. Outside the core stores a folder its own tools
+make again (`node_modules`, `.venv`, `.build`, `DerivedData` and their like, one marked with
+`CACHEDIR.TAG`, or a Python environment by what it holds) is left out as one line, so a big project
+cannot carry a manifest past its 512 MiB. Memory, chat, cognition, experiences, the
+clock or the Desk failing to read stops the copy. The
+manifest passes the reader's own check before anything is published.
+
+#### Packs, and how many stay
+
+`completion.json` names the archive's digest, the manifest's digest, the packs the copy
+needs and what the page shows. Beyond the thirteen most recent copies, an older pack is
+leaned on only while the current files in it come to at least the size of its archive;
+otherwise they are sent again and the pack can retire. NativeAgent builds the archive
+outside iCloud Drive, streams every file in it back through SHA-256 against the manifest,
+reads the completion record back, and publishes both by one rename. The completion record
+says whether the copy is a daily one; without that field it counts as one. The newest fourteen daily copies stay, and so
+does any copy another one names. A copy the user asked for stays until the user deletes it.
+At most one older daily folder holding only the two expected files is retired per capture;
+when every one holds something else, Doctor names up to three. Nothing is retired while the record
+of any copy in the folder is still in iCloud or cannot be read.
+
+#### Its standing
+
+A copy's standing is the worst of its own archive and every pack it names: in iCloud,
+still uploading, only on this Mac, missing a part, unreadable, or not known while the
+record of a part has not come down from iCloud. It says verified only
+when every pack's digest was read since the app opened, which a capture does before it
+leans on them. The daily rhythm, Doctor, `backup_now` and Copies of me read that one answer.
+
+The daily deadline and identity notifications share one running tick. The app compares the
+current profile (excluding `updatedAt`) and ordered self text with the newest usable copy's
+identity digest, and a difference supplies its observation time to `backup-cadence`.
+
+Two other forms load: an `auto-…` folder with `manifest.json` and `data/`, and a local
+restore point `backups/<id>/`. A restore point covers only the scopes in its `copied`
+list. It keeps the current cognition and experience records, but can replace memory and
+the clock. For the stores it replaces, the point’s saved life ID identifies the running or
+set-aside life in this root. Even the first life can be identified within this root because
+local points stay here through a move. Its history supplies evidence for forgets and settled
+work independently of the history the agent keeps. The list counts only continuations
+available on disk. Preparation verifies them without downloading archives and restart checks
+the running branch if it belongs to that history. The Inbox reports any branch still
+unchecked, even when another branch was checked. Other stores carry across unchanged.
+When an update interrupts a restore, the Inbox links to the requested point
+before replacement began, or to the safety copy once it began, only if the manifest
+matches the saved request. `backups/index.json` is read only by the disk clean-up:
+a point it pins or does not name is never offered, and none are while it cannot be read.
+
+### Going back
+
+Going back never edits the running life. `GoingBack.prepare` checks that the volume can
+exchange two folders in one rename. `CrossingPlan` charges downloads where they land, the
+prepared files and local carry on the data volume, temporary extraction on its own volume,
+and space for the database journal, changes and atomic rewrites. It groups by device and
+keeps a margin of five percent plus 256 MiB per volume. It checks each stage before writing,
+checks what remains before offering restart and measures again at launch. A shortage says
+how much more room is needed. After a write runs out of space, the reader measures again
+after removing the partial preparation or carry. Downloads already on disk cost no further
+space in that estimate. The local carry uses the same walk for sizing and writing.
+
+The copy is prepared in `<data root>.next` beside the data root. Each file is checked against
+the manifest. For a set-aside life the walk skips excluded trees at their source.
+`next-life.json` says which copy is being prepared, how far later evidence reaches and
+whether it is whole. Once whole, the matching ID selects the prepared copy even if the source
+is no longer available. A failure during preparation or **Stop** removes this folder.
+
+The reader seeks the newest verified evidence on each branch of the same history across
+local and iCloud folders. Only the chosen branch uses the copy date as a cutoff. Another
+Mac can hold a forget or settlement that predates the chosen copy and never reached it.
+A packed continuation must pass the archive checks and its manifest must agree with the
+receipt. Only memory and clock files are extracted for the check. A set-aside life supplies
+those stores directly. The running branch is read at restart.
+
+Older copies still open. One without ancestry in this root's own folders is this root's own
+history. Elsewhere its manifest can name the life that made it by an exact nonzero life UUID,
+or else only that snapshot's own UUID can anchor a new history. The list of copies opens no
+archive: its row says something only when the checks can't reach the present. The arrival uses
+the stores actually checked.
+When evidence ends at different times, the earlier date gives the extent common to the
+checked branches. Missing stores are named. Without a match the dates bound the unchecked interval.
+
+At the next launch, before any owner opens a store, `GoingBack.takeUpAtLaunch`:
+
+- checks for newer evidence available on disk and brings across local files as they stand
+  at restart. A failed carry stops the exchange except for logs, traces and picture caches,
+  which are named instead. A repeated crossing clears the previous partial carry first.
+- refuses a link where a store belongs or above one, so nothing below writes outside the
+  prepared life; a copy whose manifest holds such a link is refused when it is read;
+- applies evidence to the prepared life alone. `MemoryStorage` reads forgotten IDs, deleted-memory
+  tombstones and [presentation memory](MEMORY_SYSTEM_MAP.md#what-my-hands-learned) owner
+  replacements in a read-only transaction. It removes covered memories. A presentation
+  owner changes only when that owner's ID was forgotten. `ClockRestoreFence` matches
+  declarations from the chosen clock and the staged Desk before any reminder can ring.
+  It combines delivery progress and outstanding instants, subtracting explicit acceptances
+  and cancellations even after an ID was reused. Later conversations, preferences and
+  new schedules stay out. Conversation versions rise above any a phone has seen, and an
+  acknowledgment for the same transcript bytes stands.
+- begins the new data-root life and exchanges the two folders with one `RENAME_SWAP`;
+- takes `agents/people.json` into `agents/peers.json` and removes it: on a new Mac the copy's
+  contact holds a route, and going back on the same Mac keeps each present contact and adds only
+  those missing. One taken in is trusted with nothing and asks for its own sign-in when first
+  needed; one that cannot be read or placed is named to the user;
+- moves the life from before, whole, into `<data root> Earlier/<date>`.
+
+A failure before the exchange leaves the current life as it was: the app opens as usual, the
+reason is kept in `next-life.json`, one Inbox row says it, and Copies of me offers to try
+again or let it go. It is not tried again on its own. After the exchange the marker stays
+until the earlier life is put away and the agent and the user are told once; a crash between
+those steps finishes them at the next launch. The user and the agent see the copy date and the
+last date both checks reached. A missing source store is named and the other still counts for
+its own purpose. An error reading a matched store or writing the result stops the exchange.
+
+The life from before is itself a copy to go back to. The newest two stay; older ones, and
+restore points past the newest two that `backups/index.json` names and nobody pinned, are
+offered by the disk clean-up, which moves them to the Trash. `.next` and `Earlier` are
+fenced like the data root, because they hold its keys.
+
+Fresh setup reads copies again when the user returns to it. It offers the newest candidate in
+each folder, says when newer copies cannot be used and shows a folder with no usable copy.
+A record still in iCloud can be fetched during preparation. The same checks apply before restart.
+The setup form stays out of the way until restart or Stop.
+
+Bringing a copy here follows the same exchange. The destination keeps its own permissions,
+sign-ins and pairing. Links under the recorded data root point into the new root. External
+projects stay outside the copy and saved absolute paths still name the same locations. Watches
+and helper schedules can run independently on both Macs. [Moving Macs](GETTING_STARTED.md#bring-your-agent-to-another-mac)
 
 ### Off-disk recovery
 
-The existing daily deadline and identity notifications share one running tick.
-A pending check reads the newest verified capture again. For an archive,
-the app compares the current profile (excluding `updatedAt`) and ordered
-self text across all personas and documents with what actually reached the
-staged copy. A missing profile has its own value. Damaged profile bytes
-are distinguished by digest. A difference supplies its observation time
-to `backup-cadence`. Unchanged content leaves the daily deadline in force.
-Older folders lack a content fingerprint and use the earlier profile and
-self change times until the first archive.
-
-New `auto-yyyy-MM-dd-HHmmss-SSS` folders in iCloud Drive → NativeAgent-Backups
-contain `snapshot.aar` and `completion.json`. NativeAgent creates the archive
-locally from the same credential-filtered snapshot. Before publication it
-streams every file back through SHA-256, checking membership, sizes, the
-manifest and its 64 MiB limit. Only a directory without file data can denote
-the archive root. Every regular file must match a unique manifest member or
-the manifest itself. The app checks the finished archive's size and digest
-through a regular file descriptor before writing and reading back the
-completion record, all outside iCloud Drive. File identity, size and modification time must remain
-stable during hashing. A metadata-only change while hashing is permitted.
-A later metadata change invalidates the cached check. One rename publishes
-the pair, so Finder never sees a partial or hidden folder. Completion and
-retention settle together once publishing starts.
-A retention error leaves the completed copy intact.
-
-Freshness looks newest first and stops at the first verified capture.
-A changed archive or receipt requires a new checksum check. The app skips
-unreadable, undownloaded and invalid archives and leaves them in place.
-Only a verified new archive can retire an older archive. Fourteen archives
-whose completion record is valid and whose size matches it must remain; older
-ones are not hashed again, and one that iCloud has evicted still counts. At
-most one surplus archive holding only the expected two files (and Finder's
-`.DS_Store`) is retired per capture. When every surplus folder holds something
-else, Doctor reports retention as failed and names them. Legacy `auto-yyyy-MM-dd-HHmmss` folders
-are left in place. Their completion record, manifest digest, snapshot ID,
-capture time and data paths and sizes still establish coverage.
-
-Use a fully downloaded copy. For a new archive, compare the two digest values
-below in its folder. Stop on a mismatch. Extract to a new, empty local directory
-outside the active data root. macOS supplies both tools.
+To open a copy without the app, use fully downloaded copies. Run this in the copy's own
+folder; the packs it needs stand beside it. It checks the digest of every archive the copy
+needs, stops on a mismatch, and extracts them oldest first, this copy's own last, into a
+new local directory outside the active data root. macOS supplies the tools.
 
 ```sh
-/usr/bin/plutil -extract archiveSHA256 raw -o - completion.json
-/usr/bin/shasum -a 256 snapshot.aar
-destination="$(mktemp -d)" && /usr/bin/aa extract -i snapshot.aar -d "$destination"
+destination="$(mktemp -d)"
+for folder in $(/usr/bin/plutil -extract packs json -o - completion.json 2>/dev/null | /usr/bin/tr ',' '\n' | /usr/bin/tr -d '[]"') "$(basename "$PWD")"; do
+  wanted="$(/usr/bin/plutil -extract archiveSHA256 raw -o - "../$folder/completion.json")"
+  [ -n "$wanted" ] && [ "$(/usr/bin/shasum -a 256 "../$folder/snapshot.aar" | /usr/bin/cut -d' ' -f1)" = "$wanted" ] || { echo "mismatch: $folder"; break; }
+  /usr/bin/aa extract -i "../$folder/snapshot.aar" -d "$destination" || break
+done
 printf '%s\n' "$destination"
 ```
 
-For a legacy folder, use its existing `manifest.json` and `data/` directly.
+The result holds every file the manifest lists, and can also hold files an earlier
+copy had and this one does not. The manifest is the authority on what belongs.
+
+For a folder with `manifest.json` and `data/`, use those directly.
 In either case check the manifest's SHA-256 against `manifestSHA256` in
 `completion.json` and verify the required files against `files` before
-moving any live state. Link targets are recorded separately under `links`.
-Use the relevant owner's recovery procedure, such as [Desk](DESK.md).
-These are off-disk recovery copies. Trust's local restore points have their
-own catalog, credentials and restore checks.
-
-Backup cleanup considers only registered snapshots that pass restore
-verification. A snapshot proven invalid (a missing manifest or member, malformed
-contents, a failed check) stays in place and is reported as a verification
-failure. A snapshot or staged dependency that cannot be read stops reclamation.
-
-Local restore points capture the Desk's six-path membership under the journal
-lock: the base, the journal, their two retained `.prev` files, the staged
-previous journal and the pending compaction marker. Restoring a captured Desk
-uses the file membership of that point, including which of the six were absent.
-Older local points without Desk files leave the Desk where it is. Off-disk
-capture includes the Desk folder. See [Desk recovery](DESK.md).
-
-Before staging, `TrustBackupPersistence` checks `integrityVersion: 2`,
-`scopeVersion: 4`, canonical `lifeID`, declared links, file membership and
-SHA-256. The saved `personaRoot` must match the live canonical
-destination. The snapshot must include the persona folder, `memory/memory.sqlite`,
-current abilities and a checked `chat/sessions.json`. Staging validates the
-captured Trust policy, capability authority and transcript generations, checks
-the live transcript generation floor and writes `backups/restore-intent.json` as
-`staged`, with the persona destination it resolved. Launch restores into that
-recorded destination only while it is this data root's own: its live persona
-destination, or the checkout persona beside it, found by the checkout's
-markers, none of which is under the persona. A restore interrupted after it removed a
-checkout's persona so still finds where the persona goes, and a recorded
-destination anywhere else is refused. An intent without one uses the live
-resolution. Current data is unchanged until launch.
-
-The backup owner tells confirmed absence from an entry it cannot read. Only
-confirmed absence of a restore intent lets launch open without one; an unreadable
-intent stops launch with the reason. An unreadable scope, catalog entry or restore
-dependency stops the capture, cleanup or restore that met it and keeps every
-byte. Capture never omits a scope it could not read, and catalog cleanup and
-rewriting never drop an entry or a staged dependency they could not read.
-
-Launch reads the data root's life record before anything else; if it cannot,
-launch stops, and no restore can be withdrawn past it. Launch then finishes a
-staged intent before it opens the stores. While the intent is `staged`, launch
-keeps a safety backup of the current life: the one the intent names, while the
-live captured scopes still hold exactly its files and links and none changed
-after it was taken, otherwise a fresh one whose identity it saves on the staged
-intent. It then checks, inspects and reads everything it can before any
-replacement:
-
-- The target and safety snapshots match their manifests and the safety backup
-  is the one taken for this target. An unavailable safety backup prevents
-  replacement.
-- Transcript generations advance from the checked maximum across the target and
-  safety indexes, their archives and the retained restore epoch. Missing required
-  indexes, malformed generations and exhaustion stop the restore.
-- Before replacing `workflows`, `ApprovalInbox` prepares approval decisions and
-  spend fences from both snapshots. Unreadable evidence or conflicting approval
-  identities keep the current scope as it was, and the receipt names why. When
-  that scope's replacement may have begun, it is kept only if its files still
-  match the safety backup by SHA-256; otherwise the restore stops.
-- The clock merge reads the sealed safety clock and the approved target clock,
-  or the retained live clock when the target omits the clock scope.
-  `ClockRestoreFence` keeps delivery evidence for the same declaration, so its
-  recorded occurrence stays consumed, and carries the union of both sides' owed
-  instants, so an occurrence no owner had accepted is still offered. A pending
-  occurrence at or before the recorded delivery is excluded. When both pending
-  times share the declaration, rhythm and calendar day, the current zone decides
-  which is later, and the chosen instant keeps its saved projection zone. A clock
-  ID present only in the current state survives as an ended time if it has
-  delivery evidence and stays out without it. An unreadable clock stops the
-  restore.
-- When the target captures memory, `MemoryStorage` merges forgotten IDs and
-  anti-relearning tombstones from the safety copy into the target database and
-  removes rows matching a forgotten ID or a Forget tombstone. It carries forward
-  [presentation memory](MEMORY_SYSTEM_MAP.md#what-my-hands-learned) owner replacements
-  and drops the retired answers and pending reflection lines. Unreadable
-  forgetting evidence stops the restore.
-- Each destination is inspected and every sealed Desk file is read.
-
-The approved target supplies the saved work. Immediately before a scope's own
-first mutation, the intent becomes `applying` and records that scope in `begun`;
-a Desk file is recorded under the journal lock just before it is written or
-removed. An older `applying` intent with no `begun` list keeps "everything may
-have begun" for its whole life: no later checkpoint narrows it. Each replaced
-scope is verified against the target's SHA-256 membership. Telegram then
-validates the merged settings before saving them: a disconnected installation
-stays disabled when the backup carries enabled settings, and a current credential
-grant that cannot be read is not kept; if Telegram then does not connect, the
-user enters the bot token again in the Telegram row. The prepared evidence is reapplied, the
-intent's transaction begins the new data-root life, transcript generations are
-re-stamped and the receipt `backups/restore-receipt-<transaction UUID>.json` is
-written, with the raw reasons in `notCarried`.
-
-Before the intent is removed, the finished restore is told once per transaction
-UUID: a settled body happening to the agent and one Inbox row to the user, both
-checked into the record. They are written by the restore owner over known scope
-names only: restored, kept as it was (with the reason that its evidence could not
-be merged) and not kept (with what the user does to set it up again). Raw errors
-and identifiers stay in the receipt and the log. A crash before the intent is
-removed tells them again from the receipt without repeating the replacement; the
-same identity makes that a no-op. The Inbox row is plain when anything was kept
-or not kept, never a failure; nothing is owed, because no work remains.
-
-A restore that cannot finish stops launch before live state opens, and the alert
-names the obstruction and the action. A `staged` intent with nothing in `begun`
-has replaced nothing: the user can withdraw it there. Withdrawal is bound to the
-transaction the alert showed, re-reads the intent and refuses if it changed,
-tells the agent with a settled happening, removes only the intent and syncs the
-backup folder, then launch opens on the current data. An `applying` intent only
-goes forward: the next launch continues it from the verified target and never
-puts the earlier life back. A readable receipt at the applying intent's
-transaction UUID settles the intent with its saved result. An unreadable receipt
-stops launch and keeps the intent. The older unkeyed
-`backups/restore-receipt.json` remains a historical record.
+moving any live state. Links are recorded separately under `links`, and what was left
+out under `withheld`.

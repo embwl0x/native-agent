@@ -160,7 +160,7 @@ extension AppToolExecutor {
     }
 
     @MainActor
-    func runSenseAct(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async -> JSONValue {
+    func runSenseAct(input: [String: JSONValue], turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         let id = JSONValue.trimmedScalarTextOrEmpty(input["sense_id"]), verb = JSONValue.trimmedScalarTextOrEmpty(input["verb"])
         let address = JSONValue.trimmedScalarTextOrEmpty(input["address"])
         let scope = turn.verifiedSessionID ?? ""
@@ -283,9 +283,10 @@ extension AppToolExecutor {
             let captured: SenseMaterial? = if case .site = view.page.corner {
                 try? await freshSource.material(for: view.page.corner, address: nil, operation: execution.senseOperation(turn: turn))
             } else { nil }
-            SenseDoorViews.shared.remember(page, record: record, source: freshSource, scope: scope,
+            SenseDoorViews.shared.remember(page, record: record, scope: scope,
                 materialRef: view.materialRef, readInput: view.readInput, capturedMaterial: captured, turn: turn)
-            return .string(SenseDoor.render(page, provenance: provenance, readContent: execution.invocation.readContent))
+            return try SenseActed(page: SenseDoor.render(page, provenance: provenance, readContent: execution.invocation.readContent), provenance: nil)
+                .answer(status: "ok")
         case .failed(let failure):
             return Self.senseAttributed(Self.failure(failure.code, failure.message + " Check the corner before repeating the act.", extra: ["effects": .string(
                 "unknown")]), record: record)

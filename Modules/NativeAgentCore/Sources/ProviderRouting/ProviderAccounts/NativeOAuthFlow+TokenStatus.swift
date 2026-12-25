@@ -36,17 +36,14 @@ extension NativeOAuthFlow {
     private static func clearTokensAfterRetiringSignIn(authority: OAuthSignInAttempts.Authority, dataRoot root: URL) -> Bool {
         switch authority {
         case .chatGPT:
-            var removed = true
-            let path = openAIAppOwnedAuthPath(dataRoot: root)
-            if !ChatGPTTransport.isUserCodexPath(path) {
-                if !removeCredentialFile(at: path) { removed = false }
-                do { try ChatGPTTransport.syncCodexChildCopy(from: path) } catch { removed = false }
-            }
             if ChatGPTTransport.cliAdoptionConsent(dataRoot: root) == .allowed,
                !persistCodexCLISessionDecision(allow: false, source: "sign_out", dataRoot: root) {
-                removed = false
+                return false
             }
-            return removed
+            let path = openAIAppOwnedAuthPath(dataRoot: root)
+            guard !ChatGPTTransport.isUserCodexPath(path) else { return true }
+            do { try ChatGPTTransport.removeCodexChildCopy(of: path) } catch { return false }
+            return removeCredentialFile(at: path)
         case .anthropic:
             return removeCredentialFile(at: anthropicTokenPath(dataRoot: root))
         case .xAI:
@@ -245,7 +242,7 @@ extension NativeOAuthFlow {
 
     public static func signInControl(providerID: String) -> String? {
         guard ["openai_oauth_direct", "codex", "anthropic_oauth_direct", "xai_oauth_direct"].contains(providerID) else { return nil }
-        return "Providers → Accounts or Add a provider → "
+        return "Providers → Accounts → "
             + ProviderInfo.shownName(providerID, runtime: ProviderRouter.displayName(for: providerID)) + " → Sign in"
     }
 

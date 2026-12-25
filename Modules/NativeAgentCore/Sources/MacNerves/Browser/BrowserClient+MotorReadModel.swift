@@ -1,55 +1,28 @@
 import NativeAgentCore
 import Foundation
-import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `BrowserClient+MotorReadModel.swift` | `BrowserClient.motorActionReadModel`: canonical payload-free projection |
 
 public enum BrowserMotorReadModelError: Error, Sendable, Equatable {
     case invalidRunsDocument
     case invalidMatchingRun
-    case duplicateActionIdentity
-    case invalidStatusToken
     case invalidTimestamp
-    case invalidDeadline
 }
 
 extension BrowserClient: MotorActionReadModelProviding {
     @concurrent public func motorActionReadModel(actionId: String) async throws -> MotorActionReadModel? {
         let runID = actionId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !runID.isEmpty else { return nil }
-        let rows: [JSONValue]
+        let snapshot: CanonicalRuns
         do {
-            rows = try await Self.readCanonicalRuns(at: runsPath).rows
+            snapshot = try await Self.readCanonicalSnapshot(at: runsPath)
         } catch {
             throw BrowserMotorReadModelError.invalidRunsDocument
         }
-
-        var matching: [String: JSONValue]?
-        for row in rows {
-            guard case .object(let object) = row else { continue }
-            guard case .string(let candidateID)? = object["id"], candidateID == runID else {
-                continue
-            }
-            if object["status"] == .string("unavailable") {
-                throw PersistenceCoreError.ioFailure(object["error"]?.stringValue ?? "Browser run \(runID) unavailable")
-            }
-            guard matching == nil else {
-                throw BrowserMotorReadModelError.duplicateActionIdentity
-            }
-            matching = object
-        }
-        guard let run = matching else {
-            try Self.requireIdentifiableRuns(rows)
-            return nil
-        }
-        guard case .string(let persistedStatus)? = run["status"] else {
+        guard let run = try snapshot.run(id: runID)?.objectValue else { return nil }
+        guard let persistedStatus = run["status"]?.stringValue, let state = RunState(run) else {
             throw BrowserMotorReadModelError.invalidMatchingRun
         }
-
-        guard Self.isBoundedMotorToken(persistedStatus), let state = RunState(run) else {
-            throw BrowserMotorReadModelError.invalidStatusToken
-        }
-        let normalized = persistedStatus
         let phase: MotorActionPhase
         let verification: MotorVerificationState
         let expectedEvidence: String?
@@ -64,13 +37,8 @@ extension BrowserClient: MotorActionReadModelProviding {
             expectedEvidence = "approval_resolution"
         case .terminal(.succeeded):
             phase = .succeeded
-            if case .bool(true)? = run["opened"] {
-                verification = .satisfied
-                expectedEvidence = nil
-            } else {
-                verification = .notRequired
-                expectedEvidence = nil
-            }
+            verification = run["opened"] == .bool(true) ? .satisfied : .notRequired
+            expectedEvidence = nil
         case .terminal(.failed):
             phase = .failed
             verification = .failed
@@ -82,12 +50,6 @@ extension BrowserClient: MotorActionReadModelProviding {
         }
 
         let opaqueID = CausalTransitionEvidence.opaqueIdentity(runID)
-        if normalized == "running", let raw = run["deadlineSeconds"] {
-            guard case .int(let seconds) = raw,
-                  seconds > 0, seconds <= 86_400 else {
-                throw BrowserMotorReadModelError.invalidDeadline
-            }
-        }
         return MotorActionReadModel(
             domain: "browser",
             actionIdentity: opaqueID,
@@ -95,7 +57,7 @@ extension BrowserClient: MotorActionReadModelProviding {
             domainState: persistedStatus,
             verification: verification,
             expectedNextEvidence: expectedEvidence,
-            updatedAt: try canonicalMotorTimestamp(run: run, status: normalized)
+            updatedAt: try canonicalMotorTimestamp(run: run, status: persistedStatus)
         )
     }
 
@@ -117,16 +79,9 @@ extension BrowserClient: MotorActionReadModelProviding {
         return value
     }
 
-    private static func isBoundedMotorToken(_ value: String) -> Bool {
-        guard !value.isEmpty, value.utf8.count <= 64 else { return false }
-        return value.utf8.allSatisfy { byte in
-            (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95 || byte == 45
-        }
-    }
-
     private static func isBoundedISOTimestamp(_ value: String) -> Bool {
         guard !value.isEmpty, value.utf8.count <= 64 else { return false }
-        guard value.utf8.allSatisfy({ byte in
+        return value.utf8.allSatisfy { byte in
             (byte >= 48 && byte <= 57)
                 || byte == 84
                 || byte == 90
@@ -134,8 +89,6 @@ extension BrowserClient: MotorActionReadModelProviding {
                 || byte == 45
                 || byte == 58
                 || byte == 46
-        }) else { return false }
-
-        return NativeTimestampFormat.parseISO8601FractionalFirst(value) != nil
+        }
     }
 }

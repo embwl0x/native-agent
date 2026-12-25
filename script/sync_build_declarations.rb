@@ -79,3 +79,12 @@ dependencies.each do |dependency|
   end
 end
 replace_generated('project.yml', 'package requirements', packages)
+
+if ARGV[0] == '--generate'
+  project = { 'host' => 'project.yml', 'host-with-widget' => 'project.widget.yml' }.fetch(ARGV.fetch(1))
+  begin
+    exec 'xcodegen', '--spec', File.join(ROOT, project)
+  rescue Errno::ENOENT
+    abort 'XcodeGen is required. Install it with brew install xcodegen.'
+  end
+end

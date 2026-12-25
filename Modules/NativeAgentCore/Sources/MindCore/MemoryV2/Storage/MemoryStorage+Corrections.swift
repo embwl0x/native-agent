@@ -2,11 +2,12 @@ import Foundation
 import NativeAgentShared
 import GRDB
 import PersistenceCore
-// Blueprint: | `MemoryStorage+Corrections.swift` | `MemoryStorage`, `correctionMoments`: idempotent canonical correction occurrences; session-and-time read |
+// Blueprint: | `MemoryStorage+Corrections.swift` | `MemoryStorage`, `correctionMoments`: idempotent canonical correction occurrences; reviewed agreements and challenged results |
 
 public struct CorrectionMoment: Sendable, Equatable {
     public let session: String?
     public let at: Date
+    package let target: CorrectionTarget?
 }
 
 extension MemoryStorage {
@@ -21,7 +22,7 @@ extension MemoryStorage {
 
     @discardableResult
     static func recordCorrectionOccurrence(metadata: JSONValue?, rowID: String, createdAt: String, on id: String,
-                                           proposal: Bool = false, in db: Database) throws -> Bool {
+                                           proposal: Bool = false, review: CorrectionReview? = nil, in db: Database) throws -> Bool {
         guard case .object(let metadata)? = metadata, metadata["kind"] == .string("correction") else { return false }
         let at: String
         if let supplied = metadata["turn_at"] {
@@ -66,34 +67,51 @@ extension MemoryStorage {
             }
             return false
         }
+        let details = try review.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
         try db.execute(sql: """
-            INSERT INTO \(table) (\(owner), origin_id, at, occurred_at, session_id, history)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """, arguments: [id, origin, at, date.timeIntervalSince1970, session, history])
+            INSERT INTO \(table) (\(owner), origin_id, at, occurred_at, session_id, history, review)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, arguments: [id, origin, at, date.timeIntervalSince1970, session, history, details])
         return true
     }
 
-    static func recordProposedCorrection(_ proposal: StoredProposal, on id: String, in db: Database) throws {
+    static func recordProposedCorrection(_ proposal: StoredProposal, on id: String, review: CorrectionReview? = nil, in db: Database) throws {
         try recordCorrectionOccurrence(metadata: proposal.metadata, rowID: proposal.id, createdAt: proposal.stagedAt,
-                                       on: id, proposal: true, in: db)
+                                       on: id, proposal: true, review: review, in: db)
     }
 
-    func repeatCorrection(id: String, source: String, metadata: JSONValue, context: MemoryWriteContext) async throws {
-        let metadata = try context.stamping(metadata, dataRoot: dataRoot)
-        let tombstones = tombstoneIndex
-        let saved = try await dbPool.write { db -> StoredMemory? in
-            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [id])
-                .map(Self.decodeMemory), row.metadata?.objectValue?["kind"] == .string("correction") else {
-                throw MemoryV2Error.recordNotFound
-            }
-            guard try Self.recordCorrectionOccurrence(metadata: metadata, rowID: id, createdAt: row.createdAt, on: id, in: db) else { return nil }
-            var incoming = row
-            incoming.source = source
-            incoming.metadata = metadata
-            return try Self.foldDuplicate(dataRoot: self.dataRoot, incoming, into: row, in: db, tombstones: tombstones)
+    func repeatCorrection(_ target: MemoryManagerReviewedTarget, kind: String, surface: String, metadata: JSONValue,
+                          review: CorrectionReview) async throws -> Bool {
+        try await dbPool.write { db in
+            guard let row = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [target.id]).map(Self.decodeMemory),
+                  !target.pending, row.isHeld(), !row.isReplaced, !Self.metadataFlag(row.metadata, Self.pendingAdmissionKey),
+                  MemoryKindStamp.agreementKinds.contains(kind), MemoryKindStamp.kind(of: row.metadata) == kind,
+                  MemoryManagerLane.contentFingerprint(row.content) == target.fingerprint,
+                  MemoryRecordDisclosurePolicy.classify(MemoryRecord(stored: row))?.permits(surface: surface, personaID: nil) == true,
+                  let raw = metadata.objectValue?["turn_at"]?.stringValue, let at = MemoryRecallScoring.parseTimestamp(raw),
+                  let created = MemoryRecallScoring.parseTimestamp(row.createdAt), created <= at,
+                  MemoryRecallScoring.hasStarted(validFrom: row.validFrom, at: at) else { return false }
+            return try Self.recordCorrectionOccurrence(metadata: metadata, rowID: row.id, createdAt: row.createdAt,
+                                                       on: row.id, review: review, in: db)
         }
-        guard let saved else { return }
-        await pokeProjectionHooks([saved])
+    }
+
+    package func challenges() async throws -> [String: Date] {
+        try await dbPool.read { db in
+            var after: [String: Date] = [:]
+            let rows = try Row.fetchCursor(db, sql: """
+                SELECT json_extract(review, '$.target.result') AS result, MAX(occurred_at) AS corrected
+                FROM correction_occurrences c JOIN memories m ON m.id = c.memory_id
+                WHERE review IS NOT NULL AND m.status != 'deleted' AND json_extract(review, '$.target.action') IS NOT NULL
+                GROUP BY json_extract(review, '$.target.result')
+                """)
+            while let row = try rows.next() {
+                let result: String = try row.decode(forColumn: "result")
+                let at: Double = try row.decode(forColumn: "corrected")
+                after[result] = Date(timeIntervalSince1970: at)
+            }
+            return after
+        }
     }
 
     private static func requireCorrectionCoverage(from start: Date, in db: Database) throws {
@@ -114,7 +132,7 @@ extension MemoryStorage {
         try await dbPool.read { db in
             try Self.requireCorrectionCoverage(from: start, in: db)
             return try Row.fetchAll(db, sql: """
-                SELECT c.session_id AS correction_session, c.occurred_at AS correction_date
+                SELECT c.session_id AS correction_session, c.occurred_at AS correction_date, c.review
                 FROM correction_occurrences c JOIN memories ON memories.id = c.memory_id
                 WHERE c.occurred_at > ? AND c.occurred_at <= ? AND memories.status != 'deleted'
                 ORDER BY c.occurred_at, c.memory_id, c.origin_id
@@ -124,7 +142,9 @@ extension MemoryStorage {
                         throw MemoryStorageError.invalidTemporalEvidence("correction occurrence time is not finite")
                     }
                     let session: String? = try row.decode(forColumn: "correction_session")
-                    return CorrectionMoment(session: session, at: Date(timeIntervalSince1970: instant))
+                    let details: String? = try row.decode(forColumn: "review")
+                    let review = try details.map { try JSONDecoder().decode(CorrectionReview.self, from: Data($0.utf8)) }
+                    return CorrectionMoment(session: session, at: Date(timeIntervalSince1970: instant), target: review?.target)
                 }
         }
     }
@@ -150,12 +170,13 @@ extension MemoryStorage {
             return try rows.compactMap { row in
                 let record = try MemoryRecord(stored: Self.decodeMemoryProjection(row))
                 let speaker = record.evidence?.objectValue?["speaker"]?.stringValue
+                let count: Int = try row.decode(forColumn: "occurrences")
                 guard MemoryLifecycle.isRecallEligible(record.lifecycle),
                       !Self.metadataFlag(record.extras, Self.pendingAdmissionKey),
                       speaker == CognitiveCare.ownerKey || speaker == "user",
-                      MemoryRecallScoring.isCorrection(record, tags: record.tags ?? [])
+                      count > 0 || MemoryRecallScoring.isCorrection(record, tags: record.tags ?? [])
                         || record.extras?.objectValue?[MemoryManagerLane.supersedesKey] != nil else { return nil }
-                return (record, try row.decode(forColumn: "occurrences"))
+                return (record, count)
             }
         }
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, candidates.map { $0.record.extras })
@@ -193,11 +214,13 @@ extension MemoryStore {
         try await resolvedStorage(dataRoot: dataRoot).correctionMoments(from: since, to: through)
     }
 
-    func repeatCorrection(id: String, source: String, turnMetadata: [String: JSONValue], context: MemoryWriteContext) async throws {
+    func repeatCorrection(_ target: MemoryManagerReviewedTarget, kind: String, surface: String,
+                          turnMetadata: [String: JSONValue], review: CorrectionReview, context: MemoryWriteContext) async throws -> Bool {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
+        guard MemoryDataProvenance.steering(context.through, dataRoot: storage.dataRoot).isEmpty else { return false }
         var metadata = turnMetadata
         metadata["kind"] = .string("correction")
-        try await storage.repeatCorrection(id: id, source: source, metadata: .object(metadata), context: context)
+        return try await storage.repeatCorrection(target, kind: kind, surface: surface, metadata: .object(metadata), review: review)
     }
 }

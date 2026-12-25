@@ -4,7 +4,7 @@ import NativeAgentShared
 import NativeAgentCore
 import SenseCore
 import MindCore
-// Blueprint: | `TurnEngine+AfterTurn.swift` | Record owed turns and queue interpretation with sense reads and dispatch count |
+// Blueprint: | `TurnEngine+AfterTurn.swift` | Record owed turns with what recall showed them and queue interpretation with sense reads and dispatch count |
 
 extension TurnEngine {
     private struct PendingMemoryPromotion: Sendable {
@@ -15,6 +15,7 @@ extension TurnEngine {
         let surface: String
         let repliedAt: Date?
         let took: String?
+        let recalled: ShownRecall?
         let senseReads: SenseTurnReads?
         let bus: TurnTraceBus?
     }
@@ -26,14 +27,16 @@ extension TurnEngine {
         sessionId: String?,
         surface: String,
         took: String? = nil,
+        recalled: ShownRecall? = nil,
         replied: Bool = true,
         turn: Turn,
         work: ChatTurnWork
     ) -> AfterReply {
+        let words = turn.rows.draftRevision?.additions(in: userMessage) ?? userMessage
         let pending = PendingMemoryPromotion(
-            userMessage: userMessage, assistantMessage: assistantMessage,
+            userMessage: words, assistantMessage: assistantMessage,
             toolDispatchCount: toolDispatches.count, sessionId: sessionId, surface: surface,
-            repliedAt: replied ? Date() : nil, took: took, senseReads: work.senseReads, bus: TurnTraceContext.bus)
+            repliedAt: replied ? Date() : nil, took: took, recalled: recalled, senseReads: work.senseReads, bus: TurnTraceContext.bus)
         let held = afterReply {}
         held.beforeStart { _ = await self.recordMemoryPromotion(pending, turn: turn) }
         return held
@@ -43,15 +46,16 @@ extension TurnEngine {
                                   repliedAt: Date?, turn: Turn, work: ChatTurnWork) async throws {
         let pending = PendingMemoryPromotion(userMessage: userMessage, assistantMessage: assistantMessage,
             toolDispatchCount: 0, sessionId: sessionId, surface: surface, repliedAt: repliedAt,
-            took: nil, senseReads: work.senseReads, bus: turnTraceBus)
+            took: nil, recalled: nil, senseReads: work.senseReads, bus: turnTraceBus)
         guard await recordMemoryPromotion(pending, turn: turn) != nil else {
             throw ChatOrchestrationError.underlying("The saved care reply's moment could not be recorded.")
         }
     }
 
     private func recordMemoryPromotion(_ pending: PendingMemoryPromotion, turn original: Turn) async -> String? {
-        var prepared = TurnTraceBus.releasingDispatchCoverage(original)
+        var prepared = original
         var origin = prepared.afterTurnOrigin
+        if prepared.rows.draftRevision != nil { origin?.userMessage = pending.userMessage }
         origin?.took = pending.took
         if pending.sessionId == Happening.stream, !prepared.careWakes.isEmpty {
             origin?.careWakes = prepared.careWakes
@@ -66,7 +70,7 @@ extension TurnEngine {
                     sessionId: pending.sessionId ?? "swift-turn-engine",
                     surface: pending.surface,
                     standingAgentName: turn.standingBot?.name,
-                    repliedAt: pending.repliedAt, turn: turn)
+                    repliedAt: pending.repliedAt, recalled: pending.recalled, turn: turn)
                 let previous = deferredMemoryPromotion
                 let id = UUID()
                 deferredMemoryPromotionID = id

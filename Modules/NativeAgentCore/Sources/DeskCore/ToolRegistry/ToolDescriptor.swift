@@ -16,34 +16,6 @@ public enum ChatToolCatalogBucket: String, CaseIterable, Sendable {
     case browser
     case core
     case unclassified
-
-    public var title: String {
-        switch self {
-        case .shell: return "Shell / Build"
-        case .system: return "System"
-        case .macControl: return "Mac Control"
-        case .macIntegration: return "Mac Integration"
-        case .fileOps: return "File Ops"
-        case .alwaysOn: return "Always-on"
-        case .browser: return "Browser"
-        case .core: return "Core & Connectors"
-        case .unclassified: return "Unclassified Runtime Tools"
-        }
-    }
-
-    public var systemImage: String {
-        switch self {
-        case .shell: return "terminal"
-        case .system: return "cpu"
-        case .macControl: return "macwindow"
-        case .macIntegration: return "app.badge"
-        case .fileOps: return "doc.text"
-        case .alwaysOn: return "bolt.circle"
-        case .browser: return "safari"
-        case .core: return "bolt.circle"
-        case .unclassified: return "exclamationmark.triangle"
-        }
-    }
 }
 
 public struct ToolDescriptor: Sendable {
@@ -92,15 +64,18 @@ public struct AppActionBinding: Sendable {
     public let page: String
     public let declaredArguments: Set<String>
     public let voice: Bool
+    package let whose: WhoseWords?
 
     public init(lever: Lever?, irreversible: Bool, read: Bool, secretArgs: [String],
                 boundArguments: @escaping @Sendable ([String: JSONValue]) throws -> [String: JSONValue], readWhen: [String: JSONValue] = [:],
                 lifecycle: CapabilityLifecycle.Action? = nil, subject: [String] = [], page: String = "",
                 tool: String = "", fixedInput: [String: JSONValue] = [:], rename: [String: String] = [:],
                 folded: Bool = false, bundled: Bool = false, descriptor: ToolDescriptor? = nil, toolClass: ToolClass = .write,
-                reach: ToolReach = .agent, capabilities: CapabilitySet? = nil, declaredArguments: Set<String> = [], voice: Bool = false) {
+                reach: ToolReach = .agent, capabilities: CapabilitySet? = nil, declaredArguments: Set<String> = [], voice: Bool = false,
+                whose: WhoseWords? = nil) {
         self.tool = tool; self.fixedInput = fixedInput; self.rename = rename; self.folded = folded; self.bundled = bundled; self.descriptor = descriptor
         self.voice = voice
+        self.whose = whose
         self.lever = lever; self.irreversible = irreversible; self.read = read
         self.secretArgs = secretArgs; self.readWhen = readWhen
         self.boundArguments = boundArguments
@@ -111,12 +86,6 @@ public struct AppActionBinding: Sendable {
         self.toolClass = toolClass
         self.reach = reach
         self.capabilities = capabilities ?? (toolClass == .read ? toolClass.baseCapabilities : toolClass.baseCapabilities.union(.appDataWrite))
-    }
-
-    public static func repairOperation(_ action: String, _ args: [String: JSONValue]) -> String {
-        let binding = declaredBinding(action)
-        let subject = (binding?.subject ?? []).compactMap { (args[$0] ?? binding?.rename[$0].flatMap { args[$0] })?.stringValue }
-        return ([action] + subject).joined(separator: ":")
     }
 
     public static func faceLink(_ tool: String, input: JSONValue) -> String? {
@@ -133,10 +102,15 @@ public struct AppActionBinding: Sendable {
         return link(page: binding.page, item: binding.subject.lazy.compactMap(value).first)
     }
 
-    private static func link(page: String?, item: String?) -> String? {
+    package static func link(page: String?, item: String?) -> String? {
         guard let page = page?.trimmingCharacters(in: .whitespacesAndNewlines), !page.isEmpty, page != "*" else { return nil }
         let item = item?.trimmingCharacters(in: .whitespacesAndNewlines)
         return "page:" + page + (item.map { $0.isEmpty ? "" : "/" + $0 } ?? "")
+    }
+
+    package var isOwnKeeping: Bool {
+        voice || ["desk", "agents", "personality"].contains(page) && tool != "piece_change" || page == "inbox" && !irreversible
+            || !CapabilitySet([.ledgerWrite, .memoryWrite, .organismStateWrite]).isDisjoint(with: descriptor?.schema.capabilities ?? capabilities)
     }
 
     public var mayRead: Bool { toolClass == .read || (!readWhen.isEmpty && Self.builtInToolName(tool)) }
@@ -150,14 +124,36 @@ public struct AppActionBinding: Sendable {
         package static let unset: PartLookup? = nil
     }
 
+    private struct Index: Sendable {
+        let actions: [String: AppActionBinding]
+        let byTool: [String: [String]]
+        let argumentNames: (all: Set<String>, secret: Set<String>)
+        let secretActionIDs: [String]
+
+        init(_ actions: [String: AppActionBinding]) {
+            self.actions = actions
+            var grouped: [String: [String]] = [:]
+            var names = Set<String>(), secrets = Set<String>(), ids: [String] = []
+            for (id, binding) in actions {
+                grouped[binding.tool.lowercased(), default: []].append(id)
+                names.formUnion(binding.declaredArguments)
+                secrets.formUnion(binding.secretArgs)
+                if !binding.secretArgs.isEmpty { ids.append(id) }
+            }
+            byTool = grouped
+            argumentNames = (names, secrets)
+            secretActionIDs = ids
+        }
+    }
+
     private struct Declarations: Sendable {
-        let actions: Result<[String: AppActionBinding], any Error>
+        let index: Result<Index, any Error>
         let tool: @Sendable (String) -> ToolDescriptor?
     }
     private static let namespace = Mutex<Declarations?>(nil)
 
     package static func bind(actions: Result<[String: AppActionBinding], any Error>, tool: @escaping @Sendable (String) -> ToolDescriptor?) {
-        let declarations = Declarations(actions: actions, tool: tool)
+        let declarations = Declarations(index: actions.map(Index.init), tool: tool)
         namespace.withLock {
             precondition($0 == nil, "The executable's tool declarations were already bound.")
             $0 = declarations
@@ -192,7 +188,7 @@ public struct AppActionBinding: Sendable {
 
     public static func bindsTool(_ tool: String) -> Bool {
         let name = tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return projected { try declarations.actions.get().values.contains { $0.tool.lowercased() == name } } == true
+        return projected { try declarations.index.get().byTool[name] } != nil
     }
 
     public static func action(tool: String = "app", input: [String: JSONValue], turn: Turn?,
@@ -226,13 +222,13 @@ public struct AppActionBinding: Sendable {
     }
 
     public static func declaredBinding(_ id: String) -> AppActionBinding? {
-        projected { try declarations.actions.get()[ToolNameAliases.currentAction(id)] }
+        projected { try declarations.index.get().actions[ToolNameAliases.actionKey(id)] }
     }
 
     public static func binding(_ id: String, turn: Turn?, catalog: [String: AppActionBinding]? = nil, parts: PartLookup? = nil) throws -> AppActionBinding? {
-        let key = ToolNameAliases.currentAction(id)
+        let key = ToolNameAliases.actionKey(id)
         guard !key.isEmpty else { return nil }
-        if let saved = try declarations.actions.get()[key] { return saved }
+        if let saved = try declarations.index.get().actions[key] { return saved }
         if let catalog { return catalog[key] }
         guard let read = turn?[Parts.self] ?? parts else {
             throw ToolFailureError("This call has no action catalog for its data root.", effects: .none, owner: "action catalog",
@@ -242,16 +238,23 @@ public struct AppActionBinding: Sendable {
     }
 
     static func actionID(tool: String, input: [String: JSONValue]) -> String? {
-        guard let actions = projected({ try declarations.actions.get() }) else { return nil }
-        let matches = actions.filter { _, binding in
-            binding.tool == tool && binding.fixedInput.allSatisfy { input[$0.key] == $0.value }
+        guard let index = projected({ try declarations.index.get() }), let ids = index.byTool[tool.lowercased()] else { return nil }
+        var selected: String?
+        var most = -1
+        for id in ids {
+            guard let binding = index.actions[id], binding.tool == tool, binding.fixedInput.count >= most,
+                  binding.fixedInput.allSatisfy({ input[$0.key] == $0.value }) else { continue }
+            selected = binding.fixedInput.count == most ? nil : id
+            most = binding.fixedInput.count
         }
-        guard let count = matches.values.map({ $0.fixedInput.count }).max() else { return nil }
-        let selected = matches.filter { $0.value.fixedInput.count == count }
-        return selected.count == 1 ? selected.first?.key : nil
+        return selected
+    }
+
+    static var argumentNames: (all: Set<String>, secret: Set<String>) {
+        get throws { try declarations.index.get().argumentNames }
     }
 
     static var secretActionIDs: [String] {
-        get throws { try declarations.actions.get().compactMap { $0.value.secretArgs.isEmpty ? nil : $0.key } }
+        get throws { try declarations.index.get().secretActionIDs }
     }
 }

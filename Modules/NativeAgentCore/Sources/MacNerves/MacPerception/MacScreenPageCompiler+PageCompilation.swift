@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacScreenPageCompiler+PageCompilation.swift` | One compile's indexes and output across its stages: captions, editors, control folding, composite rows, sections and the reading-order render; the focused text shows what is selected in it |
+// Blueprint: | `MacScreenPageCompiler+PageCompilation.swift` | One compile's indexes and output across its stages: captions, editors, control folding, composite rows, sections and the reading-order render; a selection is shown only from a disclosed value |
 
 extension MacScreenPageCompiler {
     final class PageCompilation {
@@ -35,6 +35,7 @@ extension MacScreenPageCompiler {
         var ancestorsByPath: [[Int]: [MacAXNode]] = [:]
         var captions: [[Int]: String] = [:]
         var captionPaths: [[Int]: Set<[Int]>] = [:]
+        var captionText: Set<[Int]> = []
         let activationActions: Set<String> = ["AXPress", "AXOpen", "AXShowMenu"]
         let labelOwners = MacPerceptionCompiler.controlRoles.union(["AXSwitch"])
         let checkableRoles: Set<String> = ["AXCheckBox", "AXRadioButton", "AXSwitch"]
@@ -77,7 +78,7 @@ extension MacScreenPageCompiler {
                 }
                 open.append(index)
             }
-            var controls = Dictionary(percept.affordances.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
+            let controls = Dictionary(percept.affordances.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
             let webAreas = ordered.filter { $0.attributes.role == "AXWebArea" }
             let webPaths = webAreas.map(\.path)
             self.bundle = bundle
@@ -263,9 +264,8 @@ extension MacScreenPageCompiler {
                let kind = MacPerceptionCompiler.landmarkKinds[landmark.attributes.role] { return kind.capitalized }
             return "Page \(number)"
         }
-        func rowStates(_ node: MacAXNode) throws -> [String] {
+        func rowStates(_ node: MacAXNode, label: String?) throws -> [String] {
             guard ["AXButton", "AXLink"].contains(node.attributes.role) else { return [] }
-            let label = try controlLabel(node)
             var states = try descendants(node).filter { child in
                 guard ["AXImage", "AXGroup"].contains(child.attributes.role), controls[child.path] == nil else { return false }
                 if try child.attributes.role == "AXImage" || staticRuns(child).isEmpty { return true }
@@ -278,10 +278,9 @@ extension MacScreenPageCompiler {
             if !node.attributes.valueIsHelp, let value = display(controls[node.path]?.valueJSON), !same(value, label) { states.append(value) }
             return states
         }
-        func identity(_ node: MacAXNode) throws -> String {
+        func identity(_ node: MacAXNode, states: [String]) -> String {
             if let name = rowIdentities[node.path] { return name }
             var name = controlNames[node.path] ?? MacScreenRender.kindName(role: node.attributes.role)
-            let states = try rowStates(node)
             if node.attributes.role == "AXLink" { name = name.trimmingCharacters(in: CharacterSet(charactersIn: ",")) }
             guard !states.isEmpty else { return name }
             for state in states {
@@ -298,8 +297,9 @@ extension MacScreenPageCompiler {
             let a = node.attributes
             let kind = MacScreenRender.kindName(role: a.role)
             let label = try controlLabel(node)
-            let name = try identity(node)
-            var details = try extraDetails + rowStates(node)
+            let states = try rowStates(node, label: label)
+            let name = identity(node, states: states)
+            var details = extraDetails + states
             if includeValue, !a.valueIsHelp, let value = display(control.valueJSON), !same(value, label) { details.append(value) }
             if let state = control.state { details.append(state) }
             if control.enabled == false { details.append("disabled") }
@@ -307,7 +307,9 @@ extension MacScreenPageCompiler {
             if control.selected == true { details.append("selected") }
             if percept.focus?.path == node.path {
                 details.append("focused")
-                if !control.secret, let range = a.selectionRange, range.length > 0, let text = a.value, let span = Range(range, in: text),
+                let disclosure = control.labelSource == "value" ? control.labelJSON : control.valueJSON
+                if !control.secret, case .string? = disclosure, let range = a.selectionRange, range.length > 0,
+                   let text = a.value, let span = Range(range, in: text),
                    let shown = display(MacScreenViewTextRedaction.redactedLegendString(String(text[span]), valueChars: 120)) {
                     details.append("selected \u{201C}" + shown + "\u{201D}")
                 }
@@ -380,20 +382,16 @@ extension MacScreenPageCompiler {
             self.ancestorsByPath = ancestorsByPath
         }
         func ownCaptions() throws {
-            var captionRuns: [[Int]: [MacAXNode]] = [:]
-            var checkableCounts: [[Int]: Int] = [:]
-            for node in ordered where checkableRoles.contains(node.attributes.role) && controls[node.path] != nil {
-                for scope in try ancestors(node.path) where ["AXGroup", "AXListItem", "AXParagraph"].contains(scope.attributes.role) {
-                    guard checkableCounts[scope.path] == nil else { continue }
-                    let count = descendants(scope).filter { checkableRoles.contains($0.attributes.role) }.count
-                    checkableCounts[scope.path] = count
-                    if count == 1 { captionRuns[scope.path] = try staticRuns(scope) }
-                }
-            }
+            var sharedScopes: Set<[Int]> = []
             for node in ordered where checkableRoles.contains(node.attributes.role) && controls[node.path] != nil {
                 for scope in try ancestors(node.path) where ["AXGroup", "AXListItem", "AXParagraph"].contains(scope.attributes.role) {
                     let children = descendants(scope)
-                    guard checkableCounts[scope.path] == 1, let scopeRuns = captionRuns[scope.path] else { break }
+                    guard !sharedScopes.contains(scope.path) else { break }
+                    if children.contains(where: { $0.path != node.path && checkableRoles.contains($0.attributes.role) }) {
+                        sharedScopes.insert(scope.path)
+                        break
+                    }
+                    let scopeRuns = try staticRuns(scope)
                     if let label = try controlLabel(node) {
                         let matches = scopeRuns.filter { same(ownName($0), label) }
                         if !matches.isEmpty {
@@ -426,6 +424,7 @@ extension MacScreenPageCompiler {
                     captionPaths[node.path, default: []].formUnion(descendants(sibling).map(\.path))
                 }
             }
+            for paths in captionPaths.values { captionText.formUnion(paths) }
         }
         func classifyEditors() {
             for node in ordered where ["AXTextArea", "AXDocument"].contains(node.attributes.role) {
@@ -694,7 +693,7 @@ extension MacScreenPageCompiler {
                 let states = descendants(node).filter { $0.attributes.role == "AXImage" && controls[$0.path] == nil }
                     .compactMap(ownName).map { $0.lowercased() }
                 let related = descendants(node).filter { controls[$0.path] != nil && $0.path != primary.path }
-                let row = try controlRow(primary, extraDetails: Array(NSOrderedSet(array: states).array.compactMap { $0 as? String }), related: related)
+                let row = try controlRow(primary, extraDetails: states, related: related)
                 consumed.formUnion(descendants(node).map(\.path))
                 append(row, at: node.path)
                 return true
@@ -799,8 +798,9 @@ extension MacScreenPageCompiler {
                     var handles: [String] = []
                     for unit in units {
                         if unit.attributes.role == "AXLink" {
-                            let name = try identity(unit)
-                            let comma = try controlLabel(unit)?.hasSuffix(",") == true ? "," : ""
+                            let label = try controlLabel(unit)
+                            let name = try identity(unit, states: rowStates(unit, label: label))
+                            let comma = label?.hasSuffix(",") == true ? "," : ""
                             parts.append(name + " (link)" + comma)
                             handles.append(try controlRow(unit, inlineName: ""))
                         }
@@ -821,19 +821,25 @@ extension MacScreenPageCompiler {
                 let states = composite ? descendants(node).filter {
                     $0.attributes.role == "AXImage" && controls[$0.path] == nil
                 }.compactMap(ownName).map { $0.lowercased() } : []
-                var row = try controlRow(node, extraDetails: Array(NSOrderedSet(array: states).array.compactMap { $0 as? String }))
+                var row = try controlRow(node, extraDetails: states)
+                let ownerLabel = try controlLabel(node)
+                var labels = Set<String>()
+                if let ownerLabel { labels.insert(TextNormalization.collapseWhitespace(ownerLabel)) }
                 for child in children {
                     consumed.insert(child.path)
-                    let repeatsOwner = try same(controlLabel(child), controlLabel(node))
+                    let label = try controlLabel(child)
+                    if let label { labels.insert(TextNormalization.collapseWhitespace(label)) }
+                    let repeatsOwner = same(label, ownerLabel)
                     let inlineName = repeatsOwner ? "" : nil
                     row += " · " + (try controlRow(child, inlineName: inlineName))
                 }
+                let runPaths = Set(try staticRuns(node).map(\.path))
                 for child in descendants(node) where try !ancestors(child.path).prefix(while: { $0.path != node.path })
                     .contains(where: { $0.attributes.role == "AXWebArea" }) {
                     if controls[child.path] == nil,
                        let text = words[child.path]?.value ?? words[child.path]?.title,
-                       try same(text, controlLabel(node)) || children.contains(where: { try same(text, controlLabel($0)) })
-                        || staticRuns(node).contains(where: { $0.path == child.path }) || child.attributes.role == "AXImage" {
+                       runPaths.contains(child.path) || child.attributes.role == "AXImage"
+                        || labels.contains(TextNormalization.collapseWhitespace(text)) {
                         consumed.insert(child.path)
                     }
                 }
@@ -893,7 +899,7 @@ extension MacScreenPageCompiler {
             if a.role == "AXGroup", controls[node.path] == nil, own?.value == nil { return }
             guard !["AXListMarker", "AXSeparator", "AXSplitter"].contains(a.role),
                   !a.liveRegion, let text = own?.value ?? own?.title, readable(text), text != a.role else { return }
-            if captionPaths.values.contains(where: { $0.contains(node.path) }) { return }
+            if captionText.contains(node.path) { return }
             if try same(text, windowTitle) || representedByControl(text, path: node.path) { return }
             let leaves = subtree.filter { child in
                 guard (words[child.path]?.value ?? words[child.path]?.title) != nil else { return false }

@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 // Blueprint: | `ProviderRoutingSurfaceLookup.swift` | Routing surface and preference vocabulary and normalized surface lookup |
 
-public let MODEL_SURFACES: [String] = ProviderSurfaceGroups.all.flatMap(\.surfaces)
+public let MODEL_SURFACES: [String] = ProviderSurfaceGroups.routing.flatMap(\.surfaces)
 
 public func canonicalRoutingSurface(_ surface: String) -> String {
     TextNormalization.trimmedLowercased(surface)

@@ -8,7 +8,7 @@ import NativeAgentCore
 import ProviderRouting
 import OSLog
 import DeskCore
-// Blueprint: | `iCloudBridge+Connection.swift` | Checked CloudKit/account setup; push and lifecycle events own drains. |
+// Blueprint: | `iCloudBridge+Connection.swift` | Checked CloudKit/account setup; a push, a wake and a regained network read the conversation at once; a phone's own signed word says it is looking. |
 extension iCloudBridge {
     public func setup() {
         guard !isSetUp else { return }
@@ -16,8 +16,11 @@ extension iCloudBridge {
         if pairedPhonesSubscription == nil {
             pairedPhonesSubscription = sync.pairedPhones.$phones.sink { [weak self] phones in
                 Task { @MainActor in
-                    self?.refreshPhoneConnection()
-                    if phones.contains(where: \.confirmationOwed) { self?.deliverOwedPairingConfirmations() }
+                    guard let self else { return }
+                    self.sync.phonesLooking.know(phones)
+                    self.refreshPhoneConnection()
+                    if phones.contains(where: \.confirmationOwed) { self.deliverOwedPairingConfirmations() }
+                    await self.sync.zone.wake()
                 }
             }
         }
@@ -28,9 +31,8 @@ extension iCloudBridge {
         syncStatus = "iCloud connecting…"
         setupTask?.cancel()
         setupGeneration += 1
-        lastPhoneForegroundAt = nil
+        sync.phonesLooking.forget()
         let generation = setupGeneration
-        guard loadCKSeenIDs() else { return }
         setupTask = Task {
             let root = sync.dataRoot
             await phoneContactRead.read({
@@ -80,25 +82,13 @@ extension iCloudBridge {
         deviceTransport = transport
         startDeviceReceiveBeat()
         OrganPulse.recordStarting("presence_beat", cadence: NAMacPresence.beat)
-        transport.useAssetSecret {
-            guard let encoded = try? PairingSecret.existingSecretBase64() else { return nil }
-            return Data(base64Encoded: encoded)
-        }
         transport.observeAccountFailures { [weak self] failure in
             await self?.recordAccountFailure(failure)
         }
         available = true
         syncStatus = "CloudKit connecting…"
         nativeLog("[iCloudBridge] device transport: CloudKit ACTIVE (role=mac)")
-        registerIncomingTransportObserver(transport)
         let generation = setupGeneration
-        transport.observeStatus(key: NAPhoneForegroundPresence.statusKey, pairingSecret: {
-            guard let encoded = try? PairingSecret.existingSecretBase64() else { return nil }
-            return Data(base64Encoded: encoded)
-        }) { [weak self] value, writtenAt, originatingPairing, _ in
-            await self?.acceptPhoneForegroundPresence(value, writtenAt: writtenAt,
-                originatingPairing: originatingPairing, generation: generation) ?? false
-        }
         let previous = transportSetupTask
         previous?.cancel()
         let taskID = UUID()
@@ -108,11 +98,6 @@ extension iCloudBridge {
             await previous?.value
             guard !Task.isCancelled, isSetUp, generation == setupGeneration else { return }
             await claimPhonePairing()
-            guard !Task.isCancelled, isSetUp, generation == setupGeneration else { return }
-            do { try await transport.subscribeToStatusChanges() }
-            catch { nativeLog("[iCloudBridge] phone presence subscription failed: %@", error.localizedDescription) }
-            guard !Task.isCancelled, isSetUp, generation == setupGeneration else { return }
-            await transport.drainStatus()
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(deviceDidWake),
             name: NSWorkspace.didWakeNotification, object: nil)
@@ -127,23 +112,26 @@ extension iCloudBridge {
                       self.setupGeneration == generation else { return }
                 let regained = receivedState && up
                 receivedState = true
-                if regained {
-                    self.sync.engine.requestPresencePublication()
-                    _ = await self.drainDeviceTransport(trigger: .network)
-                }
+                if regained { await self.reconnectPhone() }
             }
         }
         NSApplication.shared.registerForRemoteNotifications(matching: [])
     }
     @objc private func deviceDidWake() {
-        sync.engine.requestPresencePublication()
-        Task { _ = await self.drainDeviceTransport(trigger: .wake) }
+        macWord = .here
+        Task { await reconnectPhone() }
+    }
+    private func reconnectPhone() async {
+        await claimPhonePairing()
+        if speaksToPhone { sync.engine.requestPresencePublication() }
     }
     @objc private func deviceActivityChanged() {
         sync.engine.requestPresencePublication()
     }
-    private func acceptPhoneForegroundPresence(_ value: String, writtenAt: Date?, originatingPairing: Data, generation: Int) async -> Bool {
-        guard isSetUp, generation == setupGeneration, !phonePairedElsewhere else { return false }
+    func acceptPhoneForegroundPresence(_ value: String, writtenAt: Date?, originatingPairing: Data, device: String, isLooking: Bool,
+                                       isPress: Bool) async -> Bool {
+        let generation = setupGeneration
+        guard isSetUp, !phonePairedElsewhere else { return false }
         let secret: Data
         do {
             secret = try await sync.storage.perform { try PairingSecret.requireExistingSecret() }
@@ -155,10 +143,14 @@ extension iCloudBridge {
             return false
         }
         guard isSetUp, generation == setupGeneration, !phonePairedElsewhere, secret == originatingPairing else { return false }
-        let contact: Date
+        let contact: (at: Date, conversation: String?, session: String?)
         do {
+            let root = sync.dataRoot
             contact = try await sync.storage.perform {
-                try NAPhoneForegroundPresence.activityDate(value: value, writtenAt: writtenAt, secret: secret)
+                let presence = try NAPhoneForegroundPresence.read(value: value, writtenAt: writtenAt, secret: secret)
+                do { try PhoneSenseHistory.confirmSetup(presence.facts, dataRoot: root) }
+                catch { nativeLog("[iCloudBridge] phone sense setup check was not kept: %@", error.localizedDescription) }
+                return (presence.at, presence.facts[KnownWord.conversationKey], presence.facts[NAPhoneForegroundPresence.sessionKey])
             }
         } catch {
             guard isSetUp, generation == setupGeneration else { return false }
@@ -166,11 +158,11 @@ extension iCloudBridge {
             return false
         }
         guard isSetUp, generation == setupGeneration, !phonePairedElsewhere else { return false }
-        notePhoneForeground(at: contact)
+        hearPhone(device, isLooking: isLooking, conversation: contact.conversation, session: contact.session, isPress: isPress, at: contact.at)
         return true
     }
     var deviceReceiveNote: String {
-        cloudKitPushUnavailable ? "push unavailable — repair APNs registration; incoming reads continue independently" : ""
+        isPushDown ? "push unavailable — repair APNs registration; incoming reads continue independently" : ""
     }
     func recordTransportOrgansOff(_ reason: String) {
         for organ in ["icloud_drain", "presence_beat"] { OrganPulse.recordOff(organ, because: reason) }
@@ -188,8 +180,12 @@ extension iCloudBridge {
         await recordCloudKitPushUnavailable()
     }
     func recordCloudKitPushUnavailable() async {
-        cloudKitPushUnavailable = true
+        isPushRefused = true
         OrganPulse.record("icloud_drain", .held, note: deviceReceiveNote)
+    }
+    func noteWatch(_ failure: String?) {
+        watchFailure = failure
+        if failure != nil { OrganPulse.record("icloud_drain", .held, note: deviceReceiveNote) }
     }
     public func recognizesCloudKitRemoteNotification(_ userInfo: [AnyHashable: Any]) -> Bool {
         let recognized = CloudKitDeviceTransport.isDeviceSyncNotification(userInfo)
@@ -204,12 +200,8 @@ extension iCloudBridge {
             await claimPhonePairing()
         }
         guard isSetUp, generation == setupGeneration, !phonePairedElsewhere else { return }
-        if CloudKitDeviceTransport.isStatusNotification(userInfo), let ck = deviceTransport {
-            startDeviceMetadataDrainIfIdle(ck)
-        }
-        if CloudKitDeviceTransport.isChatNotification(userInfo) {
-            cloudKitPushUnavailable = false
-        }
-        _ = await drainDeviceTransport(trigger: .cloudKitPush)
+        guard CloudKitDeviceTransport.isConversationNotification(userInfo) else { return }
+        isPushRefused = false
+        await sync.zone.wake("read")
     }
 }

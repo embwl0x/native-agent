@@ -9,7 +9,7 @@ extension ApprovalInbox {
     package static let unknownContinuationOutcome = "outcome_unknown"
 
     public func annotateChatContinuation(
-        _ id: String, done: Bool, settlement: String? = nil
+        _ id: String, done: Bool, settlement: String? = nil, reason: String? = nil
     ) async throws -> Bool {
         let now = Date()
         return try await updateChatContinuation(id) { record, state in
@@ -17,6 +17,7 @@ extension ApprovalInbox {
                 guard state["done"] != .bool(true) else { return false }
                 state["done"] = .bool(true)
                 if let settlement { state["settlement"] = .string(settlement) }
+                if let reason { state["reason"] = .string(reason) }
                 return true
             }
             guard Self.continuationIsPending(record, now: now),

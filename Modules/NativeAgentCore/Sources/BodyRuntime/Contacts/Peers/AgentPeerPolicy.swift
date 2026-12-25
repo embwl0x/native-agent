@@ -85,8 +85,52 @@ package enum AgentPeerPolicy {
 }
 
 package enum AgentCommunicationError: Error, LocalizedError {
-    case invalid(String)
+    package enum Code: String, Sendable {
+        case answerMissing = "contact_answer_missing"
+        case answerUnreadable = "contact_answer_unreadable"
+        case appNotInstalled = "contact_app_not_installed"
+        case approvalRequired = "contact_approval_required"
+        case argumentInvalid = "contact_argument_invalid"
+        case argumentMissing = "contact_argument_missing"
+        case bundleMissing = "contact_bundle_missing"
+        case cardUnsupported = "contact_card_unsupported"
+        case connectByName = "contact_connect_by_name"
+        case conversationIDInvalid = "contact_conversation_id_invalid"
+        case conversationMismatch = "contact_conversation_mismatch"
+        case credentialCleanupFailed = "contact_credential_cleanup_failed"
+        case credentialMissing = "contact_credential_missing"
+        case credentialsUnavailable = "contact_credentials_unavailable"
+        case endpointInvalid = "contact_endpoint_invalid"
+        case fieldsConflict = "contact_fields_conflict"
+        case filterMisplaced = "contact_filter_misplaced"
+        case idTooLong = "contact_id_too_long"
+        case idsUnsupported = "contact_ids_unsupported"
+        case inboundUnavailable = "contact_inbound_unavailable"
+        case labelFixed = "contact_label_fixed"
+        case labelInvalid = "contact_label_invalid"
+        case labelUnsupported = "contact_label_unsupported"
+        case messageMismatch = "contact_message_mismatch"
+        case noCommandLine = "contact_no_command_line"
+        case noLocalChat = "contact_no_local_chat"
+        case notSaved = "contact_not_saved"
+        case oneConversation = "contact_one_conversation"
+        case originMismatch = "contact_origin_mismatch"
+        case programChanged = "contact_program_changed"
+        case receiptMismatch = "contact_receipt_mismatch"
+        case replyPlaceMissing = "contact_reply_place_missing"
+        case setupUnavailable = "contact_setup_unavailable"
+        case standaloneMessages = "contact_standalone_messages"
+        case taskListUnavailable = "contact_task_list_unavailable"
+        case textInvalid = "contact_text_invalid"
+    }
+
+    case invalid(Code, String)
+
+    package var code: String {
+        switch self { case .invalid(let code, _): code.rawValue }
+    }
+
     package var errorDescription: String? {
-        switch self { case .invalid(let detail): return "Agent communication: \(detail)." }
+        switch self { case .invalid(_, let detail): return "Agent communication: \(detail)." }
     }
 }

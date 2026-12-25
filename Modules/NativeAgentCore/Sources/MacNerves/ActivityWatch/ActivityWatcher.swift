@@ -78,7 +78,7 @@ public final class ActivityWatcher: @unchecked Sendable {
 
 
     public var isCaptureEnabled: Bool {
-        withLock { _captureEnabled && _policyAvailable }
+        capturePolicy.captureEnabled
     }
 
     public var isCapturing: Bool {
@@ -347,7 +347,17 @@ public final class ActivityWatcher: @unchecked Sendable {
         }
     }
 
+    var capturePolicy: ActivityPolicy {
+        withLock {
+            var policy = _lastKnownPolicy
+            policy.captureEnabled = _captureEnabled && _policyAvailable
+            return policy
+        }
+    }
+
     func feed(_ event: ActivityInputEvent) {
+        let policy = capturePolicy
+        if engine.policy != policy { emit(engine.updatePolicy(policy, at: safeNow())) }
         emit(engine.process(event))
     }
 

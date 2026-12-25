@@ -1,10 +1,10 @@
 import Foundation
-// Blueprint: | `ContextSelector+Eligibility.swift` | Shared context admission predicates for selection and expansion |
+// Blueprint: | `ContextSelector+Eligibility.swift` | Shared context admission predicates for selection and expansion; with no moment given, what stands whatever the hour |
 
 extension ContextSelector {
     static func commonEligibilityFailure(
         for atom: ContextStoredAtom, generationID: Int64,
-        source: ContextStoredSource, need: NeedSignal, now: Date
+        source: ContextStoredSource, need: NeedSignal, now: Date?
     ) -> (reason: ContextEligibilityReason, expansionError: ContextExpansionError)? {
         let id = atom.draft.id, sourceID = source.descriptor.id
         guard atom.validFromGeneration <= generationID,
@@ -34,8 +34,8 @@ extension ContextSelector {
         }
         if atom.draft.injectionPolicy == .neverInject { return (.neverInject, .atomNotExpandable(policy: .neverInject)) }
         if source.descriptor.injectionPolicy == .neverInject { return (.neverInject, .sourceInjectionDenied(sourceID)) }
-        if let startsAt = atom.draft.freshness.startsAt, startsAt > now { return (.notYetValid, .notYetValid(id)) }
-        if atom.draft.freshness.isExpired(at: now) { return (.expired, .expired(id)) }
+        if let now, let startsAt = atom.draft.freshness.startsAt, startsAt > now { return (.notYetValid, .notYetValid(id)) }
+        if let now, atom.draft.freshness.isExpired(at: now) { return (.expired, .expired(id)) }
         if need.staleRuntimeAtomIDs.contains(id) { return (.staleRuntime, .staleRuntime(id)) }
         if need.secretBearingAtomIDs.contains(id) { return (.secretBearing, .secretBearing(id)) }
         return nil

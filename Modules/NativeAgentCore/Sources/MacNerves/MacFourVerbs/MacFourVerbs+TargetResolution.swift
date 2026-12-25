@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `MacFourVerbs+TargetResolution.swift` | `MacFourVerbs`: Exact names, ordinals and visible main-content scroll targets; nested matches of one name are one thing, the innermost; a press that still matches several controls asks among the controls alone |
+// Blueprint: | `MacFourVerbs+TargetResolution.swift` | `MacFourVerbs`: Exact names, ordinals and visible main-content scroll targets; a dismiss with no name, or aimed at a region, is aimed at the surface in front; nested matches of one name are one thing, the innermost; a press that still matches several controls asks among the controls alone; part of a name finds a thing for scroll, hover and move, and every other verb needs the whole name; `nearest` orders what is offered for a name by shared words, wherever it stands, and never chooses |
 
 extension MacFourVerbs {
 
@@ -10,7 +10,10 @@ extension MacFourVerbs {
         case none(nearest: [String])
     }
 
-    static func resolve(_ target: String, among targets: [ActTarget], actionable: Bool = true, pressing: Bool = false) -> Resolution {
+    static func resolve(_ target: String, among targets: [ActTarget], actionable: Bool = true, pressing: Bool = false,
+                        physical: Bool = false) -> Resolution {
+        func miss(_ name: String) -> Resolution { .none(nearest: physical ? nearest(to: name, among: targets) : []) }
+
         if let words = symbolAliasWords(target) {
             let raw = target.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if !targets.contains(where: { !$0.isSupplemental && ($0.label ?? "").lowercased() == raw }) {
@@ -20,12 +23,12 @@ extension MacFourVerbs {
             }
         }
         let asHandle = target.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !asHandle.isEmpty, let byHandle = targets.first(where: { $0.handle == asHandle }) { return .hit(byHandle) }
+        if !asHandle.isEmpty, let byHandle = targets.first(where: { $0.handle == asHandle && !$0.isPositional }) { return .hit(byHandle) }
         let hint = roleHint(in: target)
         let identityTarget = stripWithinTargetAimQualifier(target)
         let qualifier = trailingRoleQualifier(in: identityTarget)
         let needle = qualifier?.label ?? normalize(stripRoleWords(identityTarget))
-        guard !needle.isEmpty || hint != nil else { return .none(nearest: nearest(to: "", among: targets)) }
+        guard !needle.isEmpty || hint != nil else { return miss("") }
 
         let controlKinds: Set<String> = ["button", "link", "radio", "tab", "checkbox", "menu item"]
 
@@ -72,7 +75,7 @@ extension MacFourVerbs {
                     guard candidate != window else { return true }
                     guard normalize(candidate.label ?? "") == title else { return false }
                     guard let root = window.sourceAXPath, let path = candidate.sourceAXPath else { return true }
-                    return path.count > root.count && Array(path.prefix(root.count)) == root
+                    return path.count > root.count && path.starts(with: root)
                 }
                 if !title.isEmpty, repeats { return window }
             }
@@ -103,15 +106,9 @@ extension MacFourVerbs {
         }
 
         func ordinalHit() -> Resolution? {
-            guard let ordinal = ordinalAddress(in: target) else { return nil }
-            if hint == nil || hint == "row" || hint == "item",
-               let hit = narrow(targets.filter { $0.ordinal == ordinal }) {
-                return hit
-            }
-            if let hint, let hit = narrow(targets.filter { $0.kind == hint && $0.roleOrdinal == ordinal }) {
-                return hit
-            }
-            return nil
+            guard let address = ordinalAddress(in: target), address.label == nil else { return nil }
+            return narrow(targets.filter { isNumbered(address, $0) })
+                ?? narrow(targets.filter { $0.kind == address.kind && $0.roleOrdinal == address.ordinal })
         }
         let words = needle.split(separator: " ")
         if words.count == 2, ordinalNouns.contains(String(words[0])), Int(words[1]) != nil,
@@ -125,9 +122,10 @@ extension MacFourVerbs {
         }
 
         let normalizedTarget = normalize(identityTarget)
+        let exactTarget = exactName(target)
         if let hit = narrow(targets.filter {
             let label = exactName($0.label ?? "")
-            return !label.isEmpty && label == exactName(target)
+            return !label.isEmpty && label == exactTarget
         }, respectingQualifier: false) { return hit }
         if let hit = narrow(targets.filter { candidate in
             candidate.aliases.contains { normalize($0) == normalizedTarget }
@@ -135,21 +133,9 @@ extension MacFourVerbs {
             return hit
         }
 
-        if let address = labeledOrdinalAddress(in: identityTarget) {
-            let matches = targets.filter { candidate in
-                let ordinalMatches = address.kind == "row"
-                    ? candidate.ordinal == address.ordinal
-                    : candidate.kind == address.kind && candidate.roleOrdinal == address.ordinal
-                let label = candidate.label.map(normalize) ?? ""
-                let raw = (candidate.label ?? "").lowercased()
-                    .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-                let suffix = raw.hasPrefix(address.label) ? raw.dropFirst(address.label.count) : ""
-                let valueSuffix = [" - ", " (", ":"].contains { suffix.hasPrefix($0) }
-                    || suffix.first?.isNumber == true
-                return ordinalMatches && (label == address.label || valueSuffix)
-            }
-            return narrow(matches, respectingQualifier: false)
-                ?? .none(nearest: nearest(to: address.label, among: targets))
+        if let address = ordinalAddress(in: identityTarget), let label = address.label {
+            if let hit = narrow(targets.filter { isNumbered(address, $0) && isLabeled(address, $0) }, respectingQualifier: false) { return hit }
+            if address.leads { return miss(label) }
         }
 
         if let hit = narrow(targets.filter { normalize($0.label ?? "") == needle && !needle.isEmpty && answers(target, $0) }) {
@@ -159,30 +145,37 @@ extension MacFourVerbs {
             return hit
         }
         if isExactOnlyName(needle) {
-            return .none(nearest: nearest(to: needle, among: targets))
+            return miss(needle)
         }
         if let hit = ordinalHit() { return hit }
         let name = askedName(target)
         if let hit = narrow(targets.filter { containsName(name, $0) }) { return hit }
-        return .none(nearest: nearest(to: needle, among: targets))
+        return miss(needle)
+    }
+
+    static func resolve(_ target: String, among targets: [ActTarget], exactly: Bool) -> Resolution {
+        let resolution = resolve(target, among: targets, physical: true)
+        guard exactly, case .hit(let hit) = resolution, !hit.regionOnly, !answers(target, hit, exact: true) else { return resolution }
+        return .none(nearest: [recoveryName(hit)])
     }
 
     static func answers(_ target: String, _ candidate: ActTarget, exact: Bool = false) -> Bool {
-        if candidate.handle == target.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
+        if !candidate.isPositional, candidate.handle == target.trimmingCharacters(in: .whitespacesAndNewlines) { return true }
         if let words = symbolAliasWords(target), words.contains(normalize(candidate.label ?? "")) { return true }
         let identity = stripWithinTargetAimQualifier(target)
-        if let address = labeledOrdinalAddress(in: identity) {
-            return !exact || normalize(candidate.label ?? "") == address.label
-        }
-        let asked = trailingRoleQualifier(in: identity)?.label ?? normalize(stripRoleWords(identity))
-        if !isExactOnlyName(asked), ordinalAddress(in: identity) != nil { return true }
-        if let number = Int(asked), candidate.ordinal == number { return true }
         let whole = normalize(identity)
         if candidate.aliases.contains(where: { normalize($0) == whole }) || candidate.kind == whole { return true }
         let label = exactName(candidate.label ?? "")
+        if !label.isEmpty, label == exactName(target) { return true }
+        if let address = ordinalAddress(in: identity) {
+            let numbered = isNumbered(address, candidate) || candidate.kind == address.kind && candidate.roleOrdinal == address.ordinal
+            if numbered, isLabeled(address, candidate, exact: exact) { return true }
+            if address.label == nil || address.leads { return false }
+        }
+        let qualifier = trailingRoleQualifier(in: identity)
+        if let qualifier, candidate.kind != qualifier.kind { return false }
+        let asked = qualifier?.label ?? normalize(stripRoleWords(identity))
         if asked.isEmpty { return roleHint(in: identity) == candidate.kind }
-        let literal = exactName(target)
-        if !label.isEmpty, label == literal { return true }
         let name = askedName(target)
         return !name.isEmpty && (label == name || candidate.placeholder.map(exactName) == name
             || (!exact && !isExactOnlyName(asked) && containsName(name, candidate)))
@@ -221,7 +214,7 @@ extension MacFourVerbs {
             """
     }
 
-    static let committingVerbs: Set<MacActVerb> = [.click, .select, .toggle]
+    static let committingVerbs = Set(MacActVerb.allCases).subtracting([.scroll, .hover])
 
     static let symbolAliases: [String: Set<String>] = [
         "=": ["equals", "equal"],
@@ -316,19 +309,34 @@ extension MacFourVerbs {
         return Array(Set(aliases)).sorted()
     }
 
+    static func resolveDismissTarget(_ target: String, among targets: [ActTarget], modal: MacLookModal?) -> Resolution {
+        let unnamed = target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let named = unnamed ? Resolution.none(nearest: []) : resolve(target, among: targets)
+        let aimsAtSurface = switch named {
+        case .none: unnamed || matches(normalize(target), modal?.displayLabel, kind: nil)
+        case .hit(let hit): hit.regionOnly
+        case .ambiguous: false
+        }
+        guard aimsAtSurface, let modal, let inside = targets.first(where: {
+            !$0.handle.isEmpty && !$0.isSupplemental && $0.sourceAXPath?.starts(with: modal.path) == true
+        }) else { return named }
+        return .hit(ActTarget(handle: inside.handle, label: modal.displayLabel ?? "what stands in front", kind: "sheet or dialog", ordinal: nil,
+            enabled: true, frame: nil, regionOnly: true, sourceAXPath: modal.path))
+    }
+
     static func resolveScrollTarget(_ target: String, among targets: [ActTarget], viewport: MacAXFrame? = nil) -> Resolution {
         if target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let contents = targets.filter {
-                $0.enabled == true && $0.kind != "scroll bar" && physicalScrollKinds.contains($0.kind)
-                    && visiblePortion(of: $0.frame, within: viewport) != nil
-            }.sorted {
-                func area(_ target: ActTarget) -> Double {
-                    guard let frame = visiblePortion(of: target.frame, within: viewport) else { return 0 }
-                    return frame.w * frame.h
+            var main: ActTarget?
+            var largest = 0.0
+            for target in targets where target.enabled == true && target.kind != "scroll bar" && physicalScrollKinds.contains(target.kind) {
+                guard let frame = visiblePortion(of: target.frame, within: viewport) else { continue }
+                let area = frame.w * frame.h
+                if main == nil || area > largest {
+                    main = target
+                    largest = area
                 }
-                return area($0) > area($1)
             }
-            if let main = contents.first { return .hit(main) }
+            if let main { return .hit(main) }
             if let viewport {
                 return .hit(ActTarget(handle: "", label: "main content", kind: "window", ordinal: nil,
                     enabled: true, frame: viewport, regionOnly: true))
@@ -353,25 +361,52 @@ extension MacFourVerbs {
 
     public static func isScrollVerb(_ raw: String) -> Bool { parseVerb(raw).0 == "scroll" }
 
-    static func nearest(to needle: String, among targets: [ActTarget], limit: Int = 8) -> [String] {
-        let wantsScrollBar = needle.contains("scroll")
-        let named = targets.compactMap { candidate -> (String, Int)? in
-            guard let label = candidate.label, !label.isEmpty else { return nil }
-            if !wantsScrollBar, isScrollBarPart(candidate) { return nil }
-            let normalized = normalize(label)
-            var score = 0
-            if !needle.isEmpty {
-                let shared = Set(needle.split(separator: " ")).intersection(normalized.split(separator: " "))
-                score = shared.count * 10
-                if let first = needle.first, normalized.hasPrefix(String(first)) { score += 1 }
+    struct Offer {
+        let said: String
+        let words: String
+        var place: MacKnownControl.Place? = nil
+
+        func shared(with asked: [Substring]) -> Int {
+            let own = words.split(separator: " ")
+            return asked.reduce(0) { sum, word in
+                if own.contains(word) { return sum + word.count }
+                let stems = own.filter { $0.hasPrefix(word) || word.hasPrefix($0) }.map { min($0.count, word.count) }
+                return sum + (stems.filter { $0 > 3 }.max() ?? 0)
             }
-            return (recoveryName(candidate), score)
         }
-        let ranked = named.enumerated()
-            .sorted { ($0.element.1, -$0.offset) > ($1.element.1, -$1.offset) }
-            .map(\.element.0)
+    }
+
+    static func offerWords(_ target: String) -> String {
+        let identity = stripWithinTargetAimQualifier(target)
+        return trailingRoleQualifier(in: identity)?.label ?? normalize(stripRoleWords(identity))
+    }
+
+    static func nearest(to needle: String, among targets: [ActTarget], ways: MacControlWays? = nil, beyond: [Offer] = [], limit: Int = 8) -> [String] {
+        let wantsScrollBar = needle.contains("scroll")
+        let here = targets.compactMap { candidate -> Offer? in
+            guard let label = candidate.label, !label.isEmpty, wantsScrollBar || !isScrollBarPart(candidate) else { return nil }
+            return Offer(said: recoveryName(candidate), words: normalize(label))
+        }
+        let asked = needle.split(separator: " ")
+        let hidden = ways?.places.map { Offer(said: $0.name, words: normalize($0.name), place: $0) } ?? []
+        var scored: [(offer: Offer, order: (Int, Int, Int, Int))] = []
+        for (at, offer) in (here + hidden + beyond).enumerated() {
+            let shared = offer.shared(with: asked)
+            guard asked.isEmpty || shared > (at < here.count ? 0 : 2) else { continue }
+            let initial = offer.words.first == needle.first ? 0 : 1
+            scored.append((offer, (-shared, initial, shared > 0 ? offer.words.count : 0, scored.count)))
+        }
         var seen: Set<String> = []
-        return ranked.filter { seen.insert($0).inserted }.prefix(limit).map { $0 }
+        var result: [String] = []
+        for (offer, _) in scored.sorted(by: { $0.order < $1.order }) {
+            if let place = offer.place, let ways {
+                result.append(ways.direction(ways.way(to: place)))
+            } else if seen.insert(offer.said).inserted {
+                result.append(offer.said)
+            }
+            if result.count == limit { break }
+        }
+        return result
     }
 
     static func isScrollBarPart(_ candidate: ActTarget) -> Bool {
@@ -476,35 +511,46 @@ extension MacFourVerbs {
 
     static let ordinalNouns: Set<String> = ["row", "item", "cell", "line", "no", "number", "#"]
 
-    static func labeledOrdinalAddress(in phrase: String) -> (kind: String, ordinal: Int, label: String)? {
-        let normalized = normalize(phrase)
-        for role in trailingRolePhrases where normalized.hasPrefix(role + " ") {
-            let remainder = normalized.dropFirst(role.count + 1)
-            let parts = remainder.split(separator: " ", maxSplits: 1)
-            guard parts.count == 2, let ordinal = Int(parts[0]),
-                  let kind = roleWords[role] else { continue }
-            let label = normalize(String(parts[1]))
-            guard !label.isEmpty else { continue }
-            return (kind, ordinal, label)
+    struct OrdinalAddress {
+        let kind: String?
+        let ordinal: Int
+        let label: String?
+        let leads: Bool
+    }
+
+    static func ordinalAddress(in phrase: String) -> OrdinalAddress? {
+        let marks: Set<String> = ["#", "no", "number"]
+        let words = normalize(phrase).replacingOccurrences(of: "#", with: "# ").split(separator: " ").map(String.init)
+        func address(_ noun: ArraySlice<String>, _ number: String, label: ArraySlice<String>, leads: Bool) -> OrdinalAddress? {
+            guard let ordinal = Int(number) else { return nil }
+            let named = noun.count > 1 && marks.contains(noun.last ?? "") ? noun.dropLast() : noun
+            let phrase = named.joined(separator: " ")
+            guard noun.isEmpty || ordinalNouns.contains(phrase) || roleWords[phrase] != nil else { return nil }
+            return OrdinalAddress(kind: roleWords[phrase], ordinal: ordinal, label: label.isEmpty ? nil : label.joined(separator: " "), leads: leads)
+        }
+        guard let last = words.last else { return nil }
+        if let whole = address(words.dropLast(), last, label: [], leads: false) { return whole }
+        for length in stride(from: min(4, words.count - 2), through: 1, by: -1) {
+            if let leading = address(words[..<length], words[length], label: words[(length + 1)...], leads: true) { return leading }
+        }
+        for start in 1..<max(1, words.count - 1) {
+            if let trailing = address(words[start..<(words.count - 1)], last, label: words[..<start], leads: false) { return trailing }
         }
         return nil
     }
 
-    static func ordinalAddress(in phrase: String) -> Int? {
-        let words = normalize(phrase)
-            .replacingOccurrences(of: "#", with: "# ")
-            .split(separator: " ").map(String.init)
-        if words.count == 1, let only = Int(words[0]) { return only }
-        if words.count > 1,
-           let last = words.last,
-           let value = Int(last),
-           roleHint(in: words.dropLast().joined(separator: " ")) != nil {
-            return value
-        }
-        for (index, word) in words.enumerated() where ordinalNouns.contains(word) {
-            if index + 1 < words.count, let value = Int(words[index + 1]) { return value }
-        }
-        return nil
+    static func isNumbered(_ address: OrdinalAddress, _ candidate: ActTarget) -> Bool {
+        address.kind == nil || address.kind == "row" ? candidate.ordinal == address.ordinal
+            : candidate.kind == address.kind && candidate.roleOrdinal == address.ordinal
+    }
+
+    static func isLabeled(_ address: OrdinalAddress, _ candidate: ActTarget, exact: Bool = false) -> Bool {
+        guard let asked = address.label else { return true }
+        if normalize(candidate.label ?? "") == asked { return true }
+        let label = exactName(candidate.label ?? "")
+        guard !exact, label.hasPrefix(asked) else { return false }
+        let suffix = label.dropFirst(asked.count)
+        return [" - ", " (", ":"].contains { suffix.hasPrefix($0) } || suffix.first?.isNumber == true
     }
 
     static func nextRoleOrdinal(for kind: String, among targets: [ActTarget]) -> Int {

@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import MacNerves
-// Blueprint: | `MacChatTurnPresentationPort.swift` | `MacChatTurnPresentationPort` protocol; `chatHasConversationRows`, `captureMacWorkContinuation` |
+// Blueprint: | `MacChatTurnPresentationPort.swift` | `MacChatTurnPresentationPort` protocol; `captureMacWorkContinuation` |
 
 public enum MacChatTurnPresentationEvent: Sendable {
     case status(String)
@@ -14,7 +14,6 @@ public protocol MacChatTurnPresentationPort: AnyObject, Sendable {
     var macChatClient: TurnRunner { get }
     var activeChatSessionId: String { get }
     var knownChatSessionIDs: Set<String> { get }
-    func chatHasConversationRows(sessionId: String) throws -> Bool
     func captureMacWorkContinuation(_ text: String, taskReference: String) async -> MacWorkContinuation?
     func animateMacChatMutation(_ mutation: () -> Void)
     func presentMacChatTurn(_ event: MacChatTurnPresentationEvent)

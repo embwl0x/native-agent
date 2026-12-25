@@ -21,12 +21,11 @@ public final class InlineInteractionCoordinator {
     private let traceBus: TurnTraceBus
     let engine: NativeAgentEngine.Reference
     public let platform: any InlineInteractionPlatformPort
-    var shownPanes: [String: Set<String>] = [:]
+    var presentedPanes: [String: String] = [:]
     var grantWatches: [String: (id: String, sessionID: String)] = [:]
     var refreshers: [String: @MainActor () async -> Void] = [:]
     var generation: UUID?
     var wake: AsyncStream<Void>.Continuation?
-    var permissionSource: Task<Void, Never>?
 
     nonisolated init(dataRoot: URL, engine: NativeAgentEngine.Reference, platform: any InlineInteractionPlatformPort) {
         self.dataRoot = dataRoot
@@ -43,7 +42,7 @@ public final class InlineInteractionCoordinator {
     func fileMatter(_ card: InlineInteraction, sessionID: String, descriptor control: InlineInteractionDescriptor,
                     readOrigin: @MainActor () async throws -> TurnEnvelope?) async throws -> ForPerson.Filed {
         guard !card.id.hasPrefix("unavailable:") else { throw ResolveError.notFound }
-        let model = InlineCards.model(card, descriptor: control)
+        let model = await sensing(InlineCards.model(card, descriptor: control), card, control: control)
         let owner = ForPerson.at(dataRoot)
         let existing = try await owner.matter("interaction:" + card.id)
         guard !card.state.isUnknown || existing != nil else { return .unchanged }
@@ -83,26 +82,12 @@ public final class InlineInteractionCoordinator {
         if continuationFailed || (!providerEntry && model.canRetry && model.fields.isEmpty && [.failed, .stopped].contains(model.state)) {
             answers.append(.init(id: "try_again", label: "Try again", role: .primary, doors: mac, call: .init("card.try_again", id)))
         }
-        let summary: String
-        if !card.state.isOpen {
-            let retryScope = model.needsAttention && !unfinished
-                ? model.scopeLines + [model.persistenceNote, "Not now: " + card.declineConsequence].compactMap { $0 } : []
-            summary = ([model.outcome, model.outcomeMeta].compactMap { $0 } + retryScope)
-                .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        } else {
-            summary = ([card.state.failureReason ?? card.why, await grantsNow(card, control: control)].compactMap { $0 }
-                + [card.state == .running ? model.busyNote : nil].compactMap { $0 }
-                + model.scopeLines + [model.persistenceNote, "Not now: " + card.declineConsequence].compactMap { $0 })
-                .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        }
         let form: Matter.Form = card.state.isUnknown ? .words
             : unfinished ? .wentWrong : model.needsAttention ? .ask : .done
         let matter = Matter(id: "interaction:" + card.id, form: form,
             from: InlineInteractionDelivery.source,
             title: NativeAppSecretRedactor.redactText(card.title),
-            summary: NativeAppSecretRedactor.redactText(summary)
-                + (providerEntry ? " Enter the key or sign in in the protected entry on the Mac."
-                    + " This request waits until the saved connection is verified." : ""),
+            summary: NativeAppSecretRedactor.redactText(model.words),
             symbol: "hand.raised.fill", badge: "REQUEST", open: "card:" + card.id,
             choices: !model.needsAttention ? [] : unfinished ? answers : answers + (providerEntry ? [] : [
                 .init(id: "act", label: "Open request", doors: mac, call: .init("inbox.open_on_mac", ["id": .string("interaction:" + card.id)]),
@@ -110,27 +95,13 @@ public final class InlineInteractionCoordinator {
             ]) + [
                 .init(id: "reject", label: "Not now", role: .destructive, call: .init("card.not_now", id)),
             ],
-            evidence: [.init(source: Matter.messages(sessionID), id: card.id)])
+            evidence: [.init(source: Matter.messages(sessionID), id: card.id)],
+            artifacts: (card.grant.map { [.init(source: Matter.grants, id: $0)] } ?? [])
+                + (card.pairingPhone.map { [.init(source: Matter.phones, id: $0)] } ?? []), requested: true)
         if let existing, [.archived, .dismissed].contains(ForPerson.reading(existing)) {
             return try await owner.updateFace(matter)
         }
         return try await owner.tell(matter, doors: doors)
-    }
-    public func grantsNow(_ card: InlineInteraction, control: InlineInteractionDescriptor) async -> String? {
-        guard card.kind == .permission, card.state.isOpen, control.control == .macPermissionGrant else { return nil }
-        var on: [String] = [], off: [String] = [], unknown: [String] = []
-        for (target, reading) in await SystemPermissionPreflight.cardReadings(card.allTargets, mode: card.mode) {
-            let name = InlineInteractionRegistry.macCapabilityDisplayName(target)
-            switch reading.status {
-            case .granted: on.append(name)
-            case .unknown: unknown.append(name)
-            default: off.append(name)
-            }
-        }
-        guard !(on + off + unknown).isEmpty else { return nil }
-        return "On now: " + (on.isEmpty ? "none" : InlineInteractionRegistry.englishList(on))
-            + (off.isEmpty ? "." : ". Still off: " + InlineInteractionRegistry.englishList(off) + ".")
-            + (unknown.isEmpty ? "" : " Unconfirmed: " + InlineInteractionRegistry.englishList(unknown) + ".")
     }
     public enum ReplayOutcome: Sendable {
         case dispatched(String?)
@@ -140,15 +111,28 @@ public final class InlineInteractionCoordinator {
     var waitingHosts: Set<String> = []
     var replayedResumeRunIds: Set<String> = []
     var begunHere: Set<String> = []
+    private var grantsAnswering: Set<String> = []
     public typealias ResolveError = TurnRunner.InlineInteractionResolveError
     private var loggedReadFailures: Set<String> = []
-    func checkedRows(_ sessionID: String) async throws -> (rows: [JSONValue], lifeID: String) {
+
+    struct SavedCard: Sendable {
+        let card: Result<InlineInteraction?, any Error>
+        let origin: Result<Origin?, any Error>
+    }
+
+    struct Origin: Sendable {
+        let envelope: TurnEnvelope
+        let raisingReceipt: String?
+    }
+
+    private func read<Chosen: Sendable>(
+        _ sessionID: String, _ choose: @escaping @Sendable (_ read: StandingTranscripts.Saved, _ lifeID: String) throws -> Chosen
+    ) async throws -> Chosen {
         do {
             let file = Self.path(sessionID, dataRoot)
-            let read = try await Task.detached(priority: .userInitiated) {
-                let lifeID = try DataRootLife.current(in: self.dataRoot)
-                let rows = try await DurableFiles.readJSONL(file)
-                return (rows: rows, lifeID: lifeID)
+            let read = try await Task.detached(priority: .userInitiated) { [dataRoot] in
+                let lifeID = try DataRootLife.current(in: dataRoot)
+                return try choose(await StandingTranscripts.saved(at: file), lifeID)
             }.value
             loggedReadFailures.remove(sessionID)
             return read
@@ -159,30 +143,41 @@ public final class InlineInteractionCoordinator {
             throw error
         }
     }
+
+    func savedCard(_ id: String, sessionID: String) async throws -> SavedCard {
+        try await read(sessionID) { read, lifeID in
+            func matches(_ row: HistoryChatMessage) -> Bool { row.isCard && row.row.interactionID == id }
+            guard let first = read.rows.firstIndex(where: matches) else {
+                if let unread = read.cardMayBeUnread { throw unread }
+                return SavedCard(card: .success(nil), origin: .success(nil))
+            }
+            func checked(_ index: Int) throws -> (card: InlineInteraction?, metadata: [String: JSONValue]) {
+                let row = try read.rows[index].opened()
+                return (try TurnRunner.checkedInlineInteraction(in: .object(row), lifeID: lifeID), JSONValue.objectOrEmpty(row["metadata"]))
+            }
+            let saved = Result { try checked(first) }
+            return SavedCard(card: saved.map { $0.card }, origin: Result {
+                let metadata: [String: JSONValue]
+                if let last = read.rows[(first + 1)...].lastIndex(where: matches) { metadata = try checked(last).metadata }
+                else { metadata = try saved.get().metadata }
+                return TurnEnvelope.fromPersistedMetadata(metadata["envelope"]).map {
+                    Origin(envelope: $0, raisingReceipt: metadata["raisingDispatchReceiptId"]?.stringValue)
+                }
+            })
+        }
+    }
+
     public func interaction(
         id: String,
         sessionID: String) async throws -> InlineInteraction? {
-        try await interaction(id: id, in: checkedRows(sessionID))
-    }
-    func interaction(id: String, in read: (rows: [JSONValue], lifeID: String)) async throws -> InlineInteraction? {
-        return try await Task.detached(priority: .userInitiated) { () throws -> InlineInteraction? in
-            for row in read.rows {
-                guard case .object(let object) = row,
-                      case .object(let metadata)? = object["metadata"],
-                      metadata["kind"] == .string(InlineInteractionWire.transcriptKind),
-                      case .object(let raw)? = metadata[InlineInteractionWire.metadataKey],
-                      raw["id"] == .string(id) else { continue }
-                return try TurnRunner.checkedInlineInteraction(in: row, lifeID: read.lifeID)
-            }
-            return nil
-        }.value
+        try await savedCard(id, sessionID: sessionID).card.get()
     }
     public func checkedInteractionsByRow(
         sessionID: String) async -> Result<[(rowID: String, interaction: InlineInteraction)], any Error> {
         do {
-            let read = try await checkedRows(sessionID)
-            let pairs = await Task.detached { Self.interactionsByRow(in: read.rows, lifeID: read.lifeID) }.value
-            return .success(pairs)
+            return .success(try await read(sessionID) { read, lifeID in
+                Self.interactionsByRow(in: try read.rows.filter(\.isCard).map { .object(try $0.opened()) }, lifeID: lifeID)
+            })
         } catch {
             return .failure(error)
         }
@@ -251,11 +246,6 @@ public final class InlineInteractionCoordinator {
             NotificationCenter.default.removeObserver(observation)
             feed.finish()
         }
-        var card = interaction
-        if let requester = turn.requester,
-           try await self.interaction(id: interaction.id, sessionID: sessionID) == nil {
-            card.title = "\(requester) wants to ask: \(card.title)"
-        }
         let blocked = InlineInteractionNeed.blocksTurn(interaction)
             && ToolNameAliases.ranTool(tool, input: input) != InlineInteractionWire.toolName
         let arguments = try? JSONValue.object(input).serialize(pretty: false)
@@ -268,7 +258,7 @@ public final class InlineInteractionCoordinator {
                     secret or run past 4,000 characters. Nothing was asked; call again with no secret in the arguments and under that length.
                     """)])
         }
-        guard let raised = await raise(card, sessionID: sessionID, resumable: InlineInteractionNeed.blocksTurn(interaction),
+        guard let raised = await raise(interaction, sessionID: sessionID, resumable: InlineInteractionNeed.blocksTurn(interaction),
             toolName: blocked ? tool : nil, toolArgumentsJSON: blocked ? arguments : nil,
             toolCallId: blocked ? UUID().uuidString : nil,
             requestingTool: tool,
@@ -276,13 +266,13 @@ public final class InlineInteractionCoordinator {
             return .object(["status": .string("failed"), "reason": .string("card_unavailable"),
                 "detail": .string("The card could not be saved; nothing was answered.")])
         }
-        if raised.id != card.id || !InlineInteractionNeed.blocksTurn(raised) {
+        if raised.id != interaction.id || !InlineInteractionNeed.blocksTurn(raised) {
             return InlineInteractionNeed.envelope(invocation: invocation, raised)
         }
+        func askedAgain(_ card: InlineInteraction) -> Bool { card.continuation?.askedBy != raised.continuation?.askedBy }
         func answer() async throws -> InlineInteraction? {
-            guard let current = try await self.interaction(id: raised.id, sessionID: sessionID),
-                  current.state.isTerminal, current.state.failureReason == nil else { return nil }
-            return current
+            guard let current = try await self.interaction(id: raised.id, sessionID: sessionID) else { return nil }
+            return askedAgain(current) || (current.state.isTerminal && current.state.failureReason == nil) ? current : nil
         }
         let current: InlineInteraction? = try await deadlines.withHumanWait {
             if let result = try await answer() { return result }
@@ -290,6 +280,15 @@ public final class InlineInteractionCoordinator {
                 if let result = try await answer() { return result }
             }
             return InlineInteraction?.none
+        }
+        var taken = current
+        if taken == nil { taken = try await self.interaction(id: raised.id, sessionID: sessionID) }
+        if let taken, askedAgain(taken) {
+            waitingHosts.remove(raised.id)
+            if taken.state.isTerminal { await resumeOnce(taken, sessionID: sessionID, turn: nil) }
+            var gone = taken
+            gone.state = .superseded
+            return .object(TurnRunner.inlineInteractionReceiptFields(gone).merging(["effects": .string("none")]) { $1 })
         }
         guard let current, !Task.isCancelled else {
             try await invalidateContinuation(id: raised.id, sessionID: sessionID, dataRoot: turn.dataRoot, to: .stopped)
@@ -300,6 +299,9 @@ public final class InlineInteractionCoordinator {
             return await resumeUnderPeerProvenance(current, sessionID: sessionID, turn: turn)
                 ?? .object(["status": .string("failed"), "reason": .string("continuation_refused"),
                     "detail": .string("The blocked call could not resume; check its card before continuing.")])
+        }
+        if case .superseded = current.state {
+            return .object(TurnRunner.inlineInteractionReceiptFields(current).merging(["effects": .string("none")]) { $1 })
         }
         let queued = await AgentScreen.resume(card: current.id, decision: current.state.outcome != nil ? "approved" : "declined",
             completed: current.state.outcome != nil, handOff: true, fileAccessCeiling: turn.fileAccessCeiling, dataRoot: dataRoot)
@@ -327,7 +329,6 @@ public final class InlineInteractionCoordinator {
     public func raise(
         _ interaction: InlineInteraction,
         sessionID: String,
-        resumeText: String? = nil,
         resumable: Bool = true,
         toolName: String? = nil,
         toolArgumentsJSON: String? = nil,
@@ -344,19 +345,16 @@ public final class InlineInteractionCoordinator {
         var changed: Bool
         do {
             let filed = try await TurnRunner.fileInlineInteraction(
-                interaction, sessionID: sessionID, resumeText: resumeText, resumable: resumable,
+                interaction, sessionID: sessionID, resumable: resumable,
                 toolName: toolName, toolArgumentsJSON: toolArgumentsJSON, toolCallId: toolCallId,
                 requestingTool: requestingTool, origin: origin, dataRoot: dataRoot, turn: turn)
             stamped = filed.card
             changed = filed.changed
         } catch is CancellationError { return nil }
         catch {
-            await RepairOwed.owe(dataRoot, id: interaction.id, kind: .decision, operation: "interaction.raise:" + interaction.id, owner: "interaction",
-                words: "The request could not be filed: " + TurnSecretRedactor.redactText(error.localizedDescription),
-                lever: "Repair the request's transcript filing and raise this same request again.").value
+            nativeLog("[interaction] request %@ could not be filed: %@", interaction.id, TurnSecretRedactor.redactText(error.localizedDescription))
             return nil
         }
-        let operation = "interaction.raise:" + stamped.id
         do {
             let descriptor = await Self.descriptor(for: stamped, dataRoot: dataRoot)
             let matter = try await fileMatter(stamped, sessionID: sessionID, descriptor: descriptor) {
@@ -365,13 +363,9 @@ public final class InlineInteractionCoordinator {
             changed = changed || matter == .born || matter == .refreshed
         }
         catch {
-            await RepairOwed.owe(dataRoot, id: stamped.id, kind: .decision, operation: operation, owner: "interaction",
-                words: "The transcript retained the request, but its matter could not be filed: "
-                    + TurnSecretRedactor.redactText(error.localizedDescription),
-                lever: "Repair matter filing and raise the retained request again; its transcript and continuation remain intact.").value
-            return nil
+            nativeLog("[interaction] the Inbox row of \(stamped.id) follows from its saved request; not filed yet: \(error)")
+            changed = true
         }
-        await RepairOwed.settle(dataRoot, operation: operation, evidence: .init(source: Matter.messages(sessionID), id: stamped.id)).value
         guard changed else { return stamped }
         await ApprovalChatCards.publishInteractionChange(id: stamped.id, sessionID: sessionID, dataRoot: dataRoot)
         InlineInteractionDelivery.notify(sessionID: sessionID, dataRoot: dataRoot)
@@ -441,7 +435,7 @@ public final class InlineInteractionCoordinator {
             verification = .success(outcome)
         }
         return try await finish(current, verification: verification, sessionID: sessionID,
-                                attribution: attribution, continuesStopped: !byAgent, door: door, turn: turn)
+                                attribution: attribution, continuesStopped: !byAgent, door: byAgent ? "agent" : door, turn: turn)
     }
     func continuingStopped(_ card: InlineInteraction) async throws -> InlineInteraction {
         guard card.continuation?.state == .stopped else { return card }
@@ -456,13 +450,12 @@ public final class InlineInteractionCoordinator {
     }
     func finish(
         _ current: InlineInteraction, verification: Verification, sessionID: String,
-        attribution: String? = nil, continuesStopped: Bool = true, door: String? = nil, turn: Turn?) async throws -> InlineInteraction {
+        attribution: String? = nil, continuesStopped: Bool, door: String? = nil, turn: Turn?) async throws -> InlineInteraction {
         switch verification {
         case .failure(let reason):
-            let failed = current.failed(reason: String(TurnSecretRedactor.redactText(reason).prefix(1_000)))
-            try await persist(
-                failed, sessionID: sessionID, ifRevision: current.revision)
-            return failed
+            return try await persist(
+                current.failed(reason: String(TurnSecretRedactor.redactText(reason).prefix(1_000))),
+                sessionID: sessionID, ifRevision: current.revision)
         case .success(let outcome):
             var stamped = outcome
             if let attribution = attribution?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -471,25 +464,16 @@ public final class InlineInteractionCoordinator {
                     ? attribution
                     : "\(stamped.summary) \u{2014} \(attribution)"
             }
-            let settled = try await continuesStopped
-                ? continuingStopped(current.settled(stamped)) : current.settled(stamped)
-            try await persist(
-                settled, sessionID: sessionID, ifRevision: current.revision)
-            traceSettled(settled, sessionID: sessionID, by: continuesStopped ? door ?? "person" : "agent")
-            try await settleMatter(settled.id, evidence: .init(source: Matter.messages(sessionID), id: settled.id))
-            if [.permission, .capability].contains(settled.kind) {
-                for target in settled.allTargets {
-                    guard let id = SystemPermissionPreflight.grantTarget(target) else { continue }
-                    let asks: [[String: JSONValue]] = [["capability": .string(id)]]
-                        + (settled.mode.map { [["capability": .string(id), "mode": .string($0.rawValue)]] } ?? [])
-                    for args in asks {
-                        RepairOwed.settle(dataRoot, operation: AppActionBinding.repairOperation("permissions.request", args),
-                                         evidence: .init(source: "interaction", id: settled.id))
-                    }
-                }
-            }
+            let settled = try await persist(
+                try await continuesStopped ? continuingStopped(current.settled(stamped)) : current.settled(stamped),
+                sessionID: sessionID, ifRevision: current.revision)
+            traceSettled(settled, sessionID: sessionID, by: door ?? "person")
+            try await settleMatter(settled.id, evidence: .init(source: door == "agent" ? "agent" : Matter.messages(sessionID), id: settled.id))
             await resumeOnce(settled, sessionID: sessionID, turn: turn)
             await releaseAfterCardWithoutContinuation(settled)
+            await everyAsking(of: settled) { card, session in
+                _ = await self.completeIfVerified(id: card, sessionID: session, includeRetryable: true, checkMail: false)
+            }
             return settled
         }
     }
@@ -509,13 +493,32 @@ public final class InlineInteractionCoordinator {
         }
         var declined = current.declined()
         if !resume || current.continuation?.state == .stopped { declined.continuation?.state = .invalidated }
-        try await persist(
-            declined, sessionID: sessionID, ifRevision: current.revision)
+        declined = try await persist(declined, sessionID: sessionID, ifRevision: current.revision)
         traceSettled(declined, sessionID: sessionID, by: byAgent ? "agent" : door ?? "person")
-        try await settleMatter(declined.id, evidence: nil, reason: resume ? .cancelled : .expired)
+        try await settleMatter(declined.id, evidence: resume && !byAgent ? .init(source: Matter.messages(sessionID), id: declined.id) : nil,
+            reason: resume ? .cancelled : .expired)
         if resume { await resumeOnce(declined, sessionID: sessionID, turn: turn) }
         await releaseAfterCardWithoutContinuation(declined)
+        if !byAgent {
+            await everyAsking(of: declined) { card, session in
+                _ = try await self.decline(id: card, sessionID: session, resume: resume, door: door, turn: nil)
+            }
+        }
         return declined
+    }
+
+    private func everyAsking(of answered: InlineInteraction, _ answer: @MainActor (_ card: String, _ session: String) async throws -> Void) async {
+        guard let grant = answered.grant, grantsAnswering.insert(grant).inserted else { return }
+        defer { grantsAnswering.remove(grant) }
+        do {
+            for open in try await platform.openInteractionCards() where open.id != answered.id {
+                do {
+                    guard let card = try await interaction(id: open.id, sessionID: open.sessionID), card.grant == grant,
+                          card.state.isOpen || card.state.isRetryable else { continue }
+                    try await answer(open.id, open.sessionID)
+                } catch { recordControlFailure(open.id, error: error) }
+            }
+        } catch { recordControlFailure(answered.id, error: error) }
     }
 
     func releaseAfterCardWithoutContinuation(_ card: InlineInteraction, excluding handoff: [MyQueue.Entry] = []) async {
@@ -563,6 +566,7 @@ public final class InlineInteractionCoordinator {
         reverted.state = .pending
         reverted.revision += 1
         reverted.waitingOn = nil
+        reverted.answeredGrants = nil
         try await persist(
             reverted, sessionID: sessionID,
             expecting: { current in
@@ -592,8 +596,7 @@ public final class InlineInteractionCoordinator {
                 let found: InlineInteraction?
                 do { found = try await interaction(id: id, sessionID: sessionID) }
                 catch {
-                    RepairOwed.owe(dataRoot, id: "interaction-stop-\(id)", kind: .act,
-                        operation: "interaction.stop", owner: "transcript", words: error.localizedDescription)
+                    nativeLog("[interaction] card \(id) could not be read to stop it: \(error)")
                     return nil
                 }
                 guard var current = found,

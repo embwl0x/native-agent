@@ -1,6 +1,7 @@
 import DeskCore
 import NativeAgentCore
 import NativeAgentShared
+import PersistenceCore
 import SenseCore
 // Blueprint: | `ChatActions.swift` | Register workspace and chat history actions |
 
@@ -9,7 +10,7 @@ enum ChatActions {}
 extension ChatActions {
     static let historyActions: [ActionDescriptor] = {
         [
-            ActionDescriptor(WorkContextArgs.self, name: "work_context",
+            ActionDescriptor(WorkContextArgs.self, name: "work_context", answers: WorkContext.self,
                 run: { context, input in
                     try await context.client.impl_work_context(turn: context.turn, invocation: context.invocation, input: input)
                 }, toolClass: .read,
@@ -21,44 +22,35 @@ extension ChatActions {
                     verification; nothing is restarted.
                     """
             ),
-            ActionDescriptor(ArtifactFindArgs.self, name: "artifact_find",
+            ActionDescriptor(ArtifactFindArgs.self, name: "artifact_find", answers: Either<ArtifactSearch, CurrentArtifacts>.self,
                 run: { context, input in
-                    try await context.client.impl_artifact_find(turn: context.turn, input: input)
+                    try await context.client.impl_artifact_find(turn: context.turn, invocation: context.invocation, input: input, surface: context.surface)
                 }, toolClass: .read,
                 description: """
-                    Find a document, image, mockup or handoff by what it was for or the conversation around it. Searches recorded chat attachments, \
-                    structured artifact references in call results and current Desk links; returns exact references with source conversation and version \
-                    evidence when recorded. Does not crawl disk, open files, infer approval from filenames, or prove current file availability. Use \
-                    the returned evidence to distinguish approved work from a later draft.
+                    Find a file, picture, video or sound by name or purpose in Chat and Desk. current:true gives the newest made or changed \
+                    on this Mac, from Make, jobs, projects and Spotlight. \
+                    Filter by source or time, or use thread or session for changed files. Page with next, else next_session_offset.
                     """
             ),
-            ActionDescriptor(SearchChatHistoryArgs.self, name: "search_chat_history",
+            ActionDescriptor(SearchChatHistoryArgs.self, name: "search_chat_history", answers: ChatSearch.self,
                 run: { context, input in
-                    try await context.client.impl_search_chat_history(input: input, invokedAs: context.tool, turn: context.turn,
+                    try await context.client.impl_search_chat_history(input: input, turn: context.turn,
+                        searchHits: context.invocation[SessionHistoryReader.SearchHits.self], reach: context.turn.reach)
+                }, toolClass: .read,
+                description: """
+                    Search saved messages by words, speaker or delivery. full:true gives text and recorded answer turn_id. Otherwise previews \
+                    (preview_is_text marks complete ones), time alone gives digests. Titles match separately. Pass hits to chat.message. \
+                    mode "quotes" gives earlier drafts. A quote alone cannot prove posting. Disclose gaps.
+                    """
+            ),
+            ActionDescriptor(ReadChatMessageArgs.self, name: "read_chat_message", answers: SavedMessage.self,
+                run: { context, input in
+                    try await context.client.impl_read_chat_message(input: input, turn: context.turn,
                         searchHits: context.invocation[SessionHistoryReader.SearchHits.self])
                 }, toolClass: .read,
                 description: """
-                    Search saved messages by words, recorded speaker, relay or missing attribution. \
-                    Set speaker to owner for the user's own words, or use peer:<id>, myself, helper:<id> or unknown. Match relay details \
-                    with or without a speaker. A time bound across conversations without a query or message filters gives one digest per conversation; with session_id it gives messages. \
-                    Search includes this conversation. Narrow it with scope or session_id. Message hits give snippets, conversation ids, \
-                    titles, roles, timestamps, recorded attribution and is_current_session when known. For work status/resumption, start at \
-                    app {} for Desk state, original evidence and document discovery. Background reads never show/detach a \
-                    conversation: resolve with chat.list, then session_id, no query, sort:newest, limit:12 messages (not exchanges). Follow \
-                    next_call for older pages and chat.message for truncated bodies; order collected messages chronologically and disclose \
-                    coverage/truncation.
-                    """
-            ),
-            ActionDescriptor(ReadChatMessageArgs.self, name: "read_chat_message",
-                run: { context, input in
-                    try await context.client.impl_read_chat_message(input: input, invokedAs: context.tool, turn: context.turn,
-                        searchHits: context.invocation[SessionHistoryReader.SearchHits.self])
-                }, toolClass: .read,
-                description: """
-                    Page a full persisted message using the exact work.context/chat.search locator, rather than rephrasing a query for another \
-                    preview fragment. Call-result messages contain retained receipt metadata, not fresh reads or unabridged original output. Coverage \
-                    distinguishes missing evidence from unreadable history; incomplete lookups prove neither absence nor permission to replay \
-                    actions.
+                    Read one saved message by id, unique prefix or hit. An answer’s turn_id opens trace.usage and trace.calls. \
+                    Tool rows hold saved receipts, possibly cut. Incomplete coverage proves neither absence nor permission to replay.
                     """
             ),
         ]

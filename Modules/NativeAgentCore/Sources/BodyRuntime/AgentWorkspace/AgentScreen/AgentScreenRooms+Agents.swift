@@ -1,21 +1,30 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-import DeskCore
-// Blueprint: | `AgentScreenRooms+Agents.swift` | `AgentScreen`, `agentsTarget`, `delegationsRoom`: exact owner liveness; crews are the agent's lines |
+import NativeAgentCore
+import MindCore
+// Blueprint: | `AgentScreenRooms+Agents.swift` | `AgentScreen`, `agentsTarget`, `delegationsRoom`: commissions and their checks apart from outgoing replies |
 
 extension AgentScreen {
 
-    static func agentsTarget(workspace: WorkspaceOperation, _ name: String, dataRoot: URL) async -> Target? {
+    static func agentsTarget(workspace: WorkspaceOperation, _ name: String, dataRoot: URL, scope: String) -> Target? {
         do {
             switch name {
             case "crews": return .page(crewsRoom(store: workspace.jobs))
-            case "delegations": return .page(delegationsRoom(workspace: workspace, dataRoot: dataRoot))
+            case "delegations": return .page(try delegationsRoom(workspace: workspace, dataRoot: dataRoot, scope: scope))
             default: break
             }
-            if name.hasPrefix("job."), let n = Int(name.dropFirst(4)), let id = try withNames(workspace: workspace, dataRoot, { $0.id("job", n) }) {
-                return .page(await jobRoom(id: id, name: name, dataRoot: dataRoot)
-                    ?? "\(name) has no matching record in the available delegation sources; this does not establish removal.\nBack: home · delegations.")
+            if name.hasPrefix("job."), let n = Int(name.dropFirst(4)) {
+                let (receipt, job) = try withNames(workspace: workspace, dataRoot) { ($0.id("job", n), $0.id("commission", n)) }
+                let audience = WorkAudience(workspace, scope: scope, root: dataRoot)
+                if let receipt {
+                    let (rows, sources) = WorkGiven.receipts(root: dataRoot, audience: audience, id: receipt)
+                    let lines = rows.map { "to " + clip($0.agent, 60) + " · " + $0.standing.rawValue + " · " + $0.updated }
+                    return .page(screen([name, "REPLY"] + (rows.isEmpty ? [] : [receipt]), [lines.isEmpty ? ["No matching reply visible."] : lines,
+                        gaps(sources, audience: audience)], verbs: [("delegations", "jobs and replies")]))
+                }
+                guard let job else { return .page("No saved binding for \(name). Open delegations.") }
+                return .page(try jobRoom(workspace: workspace, id: job, name: name, dataRoot: dataRoot, audience: audience))
             }
             for (verb, paused) in [(".pause", true), (".resume", false)] where name.hasSuffix(verb) {
                 let slug = String(name.dropLast(verb.count))
@@ -27,102 +36,66 @@ extension AgentScreen {
         } catch { return .page(nameFailure(error)) }
     }
 
-
-    private static func jobs(dataRoot: URL, jobID: String? = nil) -> DelegationStatusReadSnapshot {
-        DelegationStatusProjector(configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
-            .readSnapshot(limit: jobID == nil ? 12 : nil, jobID: jobID)
+    private static func gaps(_ sources: [WorkGiven.Source], audience: WorkAudience) -> [String] {
+        guard audience.limited else { return sources.compactMap(\.detail) }
+        return sources.contains { $0.status != "available" } ? ["Some reply records could not be read."] : []
     }
 
-    private static func sourceRows(_ snapshot: DelegationStatusReadSnapshot) -> [String] {
-        snapshot.sources.map { source in
-            source.source + ": " + source.status + (source.detail.map { " · " + $0 } ?? "")
-        }
-    }
-
-    static func jobState(_ job: DelegationReadout, now: Date) -> String {
-        let state = job.runStatus ?? job.status ?? job.state ?? "not recorded"
-        var parts = ["execution: " + state]
-        if job.executionError != nil {
-            parts.append(state == "observation_unavailable" ? "completion observation unavailable" : "execution error recorded")
-        }
-        if let delivery = job.deliveryOutcome { parts.append("delivery: " + delivery) }
-        if job.completedAt == nil { parts.append("completion time not recorded") }
-        if let at = (job.completedAt ?? job.startedAt ?? job.claimedAt ?? job.createdAt).flatMap(NativeTimestampFormat.parseISO8601FractionalFirst) {
-            parts.append(age(now.timeIntervalSince(at)))
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    private static func jobTitle(_ job: DelegationReadout) -> String {
-        job.requestTextHead.trimmedNonEmpty.map(firstLine) ?? job.topicSlug.trimmedNonEmpty ?? "work for \(job.agent)"
-    }
-
-    static func delegationsRoom(workspace: WorkspaceOperation, dataRoot: URL, now: Date = Date()) -> String {
-        do {
-            let snapshot = jobs(dataRoot: dataRoot)
-            let all = snapshot.jobs
-            let list = all.prefix(12)
-            let lines: [String] = try withNames(workspace: workspace, dataRoot) { book in
-                try list.map { job in
-                    let n = try book.number("job", id: job.id) {
-                        Set(all.map(\.id))
-                    }
-                    return pad("job.\(n)", 8) + pad(job.agent, 9) + clip(jobTitle(job), 44) + " · " + jobState(job, now: now)
-                }
+    private static func delegationsRoom(workspace: WorkspaceOperation, dataRoot: URL, scope: String) throws -> String {
+        let audience = WorkAudience(workspace, scope: scope, root: dataRoot)
+        let page = try WorkGiven.read(store: workspace.jobs, dataRoot: dataRoot, turn: workspace.turn, audience: audience, limit: 8)
+        let jobs = page.jobs ?? []
+        let lines: [String] = try withNames(workspace: workspace, dataRoot) { book in
+            if !jobs.isEmpty, book.next["commission"] == nil { book.next["commission"] = book.next["job"] ?? 1 }
+            return try jobs.map { job in
+                let n = try book.number("commission", id: job.job) { Set(jobs.map(\.job)) }
+                let who = job.as?.name ?? job.name ?? job.agent ?? ""
+                let facts = [job.standing, job.check?.verdict, job.judgment].compactMap { $0 }
+                return "job.\(n) " + clip(who, 20) + " · " + clip(job.brief ?? "", 46) + " · " + facts.joined(separator: " · ")
             }
-            let complete = snapshot.sources.allSatisfy { ["available", "absent"].contains($0.status) }
-            return screen(["DELEGATIONS", complete ? "available sources" : "partial sources",
-                           "\(list.count) newest of \(snapshot.matchedCount) observed"],
-                [lines.isEmpty ? [complete ? "no jobs found in the available sources" : "job census unavailable; no empty verdict"] : lines,
-                 section("SOURCES", sourceRows(snapshot)),
-                 ["Replies come back to you by themselves; there is nothing to poll."]],
-                verbs: [("job.N", "open one: what you asked, its reply, its Desk item"), ("<agent>", "that agent's conversation"),
-                        ("<agent>.say", "sends it new work now; queues behind a pending reply (text)")])
-        } catch { return nameFailure(error) }
+        }
+        for peer in Set(jobs.flatMap { $0.steeredBy ?? [] }) { workspace.turn?.peerSteering?.mark(dataRoot: dataRoot, peer: peer) }
+        let replies = page.deliveries.map { "to " + clip($0.agentName ?? $0.agent, 32) + " · " + $0.deliveryOutcome }
+        let count = page.jobsUnavailable == nil ? "\(jobs.count) of \(page.jobsTotal ?? 0) jobs · \(page.jobsOpen ?? 0) open" : "Jobs unavailable"
+        let heading = "REPLIES · \(replies.count) of \(page.deliveriesTotal) · \(page.openCount) owed"
+        let missing = [page.jobsUnavailable].compactMap { $0 } + gaps(page.sourceAvailability, audience: audience)
+        return screen(["DELEGATIONS", count], [lines, [heading] + replies, section("GAPS", missing)],
+            verbs: [("job.N", "question, result and check"), ("agent.jobs", "more jobs and reply IDs")])
     }
 
-    static func jobRoom(id: String, name: String, dataRoot: URL, now: Date = Date()) async -> String? {
-        do {
-            let snapshot = jobs(dataRoot: dataRoot, jobID: id)
-            guard let job = snapshot.jobs.first(where: { $0.id == id }) else {
-                return screen([name,
-                    "record not observed"], [["""
-                        An exact lookup found no matching record in the readable sources. Absence does not establish removal; the recent list \
-                        is only a page.
-                        """],
-                    section("SOURCES", sourceRows(snapshot))], verbs: [("delegations", "newest observed jobs")])
-            }
-            let asked = job.requestTextHead.trimmedNonEmpty.map { plainLines($0).prefix(3).map { clip($0, 100) } } ?? [clip(jobTitle(job), 100)]
-            let replyText = job.agentReplyText.trimmedNonEmpty ?? job.agentReplyTextHead.trimmedNonEmpty ?? job.completionTextHead.trimmedNonEmpty
-            var reply = replyText.map { plainLines($0).prefix(5).map { clip($0, 100) } }
-                ?? ["no reply text retained; read the recorded execution and delivery state"]
-            if job.agentReplyTruncated { reply.append("(reply cut; the full text: app agent.read agent \(job.agent))") }
-            var about: [String] = []
-            if let error = job.executionError.trimmedNonEmpty { about.append(jobFailure(job, error: error)) }
-            if let handle = job.deskHandle, let desk = try? await DeskStore(dataRoot: dataRoot).liveState(),
-               let item = desk.items.first(where: { $0.handle == handle }) {
-                about.append("desk." + item.alias + " " + clip(item.plainTitle, 60))
-            }
-            let took = job.elapsedSeconds.flatMap { $0 > 0 ? $0 : nil }.map { "observed elapsed " + age(TimeInterval($0)) }
-            return screen([name, job.agent, jobState(job, now: now)] + (took.map { [$0] } ?? []),
-                [section("STATUS", [jobState(job, now: now)]), section("ASKED", asked), section("REPLY", reply), section("ABOUT", about), section("SOURCES",
-                    sourceRows(snapshot))],
-                verbs: [(job.agent + ".say", "follow up (text)"), (job.agent, "the whole conversation"), ("delegations", "newest observed jobs")],
-                back: "Back: home · delegations.")
-        } catch { return nameFailure(error) }
-    }
-
-    private static func jobFailure(_ job: DelegationReadout, error: String) -> String {
-        var args: [String: JSONValue] = ["agent": .string(job.agent)]
-        args["message_id"] = job.acceptedMessageIDs.sorted().first.map(JSONValue.string)
-        let observationUnavailable = job.runStatus == "observation_unavailable"
-        return failureFace(.object(["status": .string(job.runStatus ?? job.status ?? "failed"), "reason": .string(observationUnavailable
-            ? "agent_observation_unavailable" : "agent_execution_error"),
-            "detail": .string(error), "effects": .string("unknown"),
-            "remedy": Repair.reconcile(instruction: observationUnavailable
-                ? "Repair the completion evidence source and inspect the existing turn; do not interrupt or replay it from silence."
-                : "Read execution and delivery evidence before sending more work.",
-                nextCall: .object(["tool": .string("app"), "input": .object(["action": .string("agent.jobs"),
-                    "args": .object(args)])]))]))
+    private static func jobRoom(workspace: WorkspaceOperation, id: String, name: String, dataRoot: URL, audience: WorkAudience) throws -> String {
+        guard let turn = workspace.turn, turn.verifiedSessionID?.isEmpty == false else {
+            return "Open \(name) in a verified conversation."
+        }
+        guard let job = try workspace.jobs.jobs().first(where: { $0.id == id && audience.allows($0.commission.session) }) else {
+            return "No matching job visible for \(name). Open delegations."
+        }
+        job.observed(by: turn)
+        let entry = AgentJobs.view(job, jobs: nil, dataRoot: dataRoot, reading: turn)
+        var lines = [clip(entry.said ?? entry.brief ?? "", 240)]
+        if let needs = entry.needs {
+            let question = [needs.title, needs.subject].compactMap { $0 }.joined(separator: " · ")
+            let origin = needs.untrustedRemoteData == true ? " · untrusted data" : ""
+            lines.append("Waiting on " + (needs.from ?? "a decision") + origin + " · " + clip(question, 140))
+        }
+        if let sources = entry.steeredBy, !sources.isEmpty {
+            for source in sources { turn.peerSteering?.mark(dataRoot: dataRoot, peer: source) }
+            lines.append("Steered by " + clip(sources.joined(separator: ", "), 100))
+        }
+        var result: [String] = []
+        if let report = entry.report {
+            let origin = report.untrustedRemoteData ? " · untrusted data" : ""
+            let partial = report.partial == true ? " · partial" : ""
+            result.append(clip(report.by, 50) + origin + partial + (report.truncated ? " · excerpt" : ""))
+            result.append(clip(report.text, 320))
+        } else if let words = entry.agentDetail ?? entry.agentNote {
+            result.append(clip(words.by, 50) + (words.untrustedRemoteData ? " · untrusted data" : ""))
+            result.append(clip(words.text, 140))
+        } else if let detail = entry.detail ?? entry.progress ?? entry.workingNote { result.append(clip(detail, 140)) }
+        let check = entry.check.map { "Check " + $0.verdict } ?? "No check recorded"
+        let judgment = entry.judgment.map { "Judgment " + $0 }
+        return screen([name, job.name, entry.standing], [section("ASKED", lines), section("RESULT", result),
+            [check, judgment, entry.desk.map { "Desk " + $0 }].compactMap { $0 }],
+            verbs: [("agent.read", "{job:\"\(id)\"} · full record"), ("delegations", "jobs and replies")])
     }
 }

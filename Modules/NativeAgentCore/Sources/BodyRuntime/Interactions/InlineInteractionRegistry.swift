@@ -20,12 +20,16 @@ public enum InlineInteractionRegistry {
         case .connector:
             let id = ConnectorSetup.canonicalID(target)
             if id == "mail" {
-                return InlineInteractionDescriptor(kind: .connector, target: id, displayName: "Mail",
+                return InlineInteractionDescriptor(kind: .connector, target: id, displayName: "Apple Mail",
                     icon: "envelope", control: .internetAccounts, location: .macRequired)
+            }
+            if id == "chrome", let issue = ChromeExtensionFolder.setupIssue {
+                return InlineInteractionDescriptor(kind: .connector, target: id, displayName: "Chrome", icon: "globe",
+                    control: .unavailable, location: .macRequired, unavailableReason: issue)
             }
             if id == "chrome" || id == "iphone" {
                 return InlineInteractionDescriptor(kind: .connector, target: id,
-                    displayName: connectorDisplayName(id, dataRoot: dataRoot),
+                    displayName: id == "chrome" ? "Chrome" : "iPhone",
                     icon: id == "chrome" ? "globe" : "iphone",
                     control: id == "chrome" ? .chromeSetup : .pairDevice, location: .macRequired)
             }
@@ -203,10 +207,10 @@ public enum InlineInteractionRegistry {
             let path = TrustCenter.policyURL(dataRoot: dataRoot).path
             throw ToolFailureError("""
                 Saved Trust policy at \(path) could not be read or validated. Preserve the damaged file and ask the user to repair it in Trust > \
-                Access and policy.
+                What I may do.
                 """,
                 effects: .none, owner: path,
-                tap: "Trust > Access and policy > Preserve damaged policy and authorize Safe",
+                tap: "Trust > What I may do > My saved permissions > Authorize Safe",
                 code: "trust_policy_unavailable",
                 instruction: "Ask the owner to preserve the damaged policy and authorize Safe.")
         }
@@ -291,10 +295,10 @@ public enum InlineInteractionRegistry {
         ),
         "tts": CapabilityFlag(
             id: "tts",
-            displayName: "Speech",
+            displayName: "Cloud voice",
             policyBlock: "multimodalPolicy",
             policyKey: "tts_openai",
-            why: "Speaking out loud " + InlineInteraction.ConsequenceCopy.trustSwitchedOff
+            why: "I can read with the Mac voice. Cloud voice needs OpenAI API for Chat and its own key."
         ),
     ]
 
@@ -308,17 +312,18 @@ public enum InlineInteractionRegistry {
         let id = ConnectorSetup.canonicalID(rawID)
         let descriptor = descriptor(kind: .connector, target: id, dataRoot: dataRoot)
         let name = descriptor.displayName
+        let act = id == "chrome" && BrowserConnectionMirror.wasConnected ? "Reconnect \(name)" : "Connect \(name)"
         return InlineInteraction(
             kind: .connector,
             target: id,
-            title: "Connect \(name)",
+            title: act,
             why: why,
-            primaryActionLabel: "Connect \(name)",
+            primaryActionLabel: act,
             declineConsequence: declineConsequence
                 ?? "Without \(name) I can't do this part, and " + InlineInteraction.ConsequenceCopy.connectorCarryOn,
             persistenceNote: id == "chrome"
-                ? "Stays on until you turn Chrome control off in Trust."
-                : "Stays connected until you disconnect it in Connectors.",
+                ? "It stays on until you turn Chrome control off in Trust."
+                : "It stays connected until you disconnect it in Connectors.",
             cardProse: "I need \(name) for this \u{2014} connect it below, "
                 + InlineInteraction.ConsequenceCopy.keepGoingSuffix
         )
@@ -347,8 +352,8 @@ public enum InlineInteractionRegistry {
             persistenceNote: capabilities.allSatisfy { !MacIntegrationID.all.contains($0) && !isMacControlCategory($0)
                 && SystemPermissionPreflight.cardSettingsCapability($0) != nil }
                 ? "macOS keeps your decision until you change it in System Settings."
-                : "Stays on until you turn it off in Trust.",
-            cardProse: "I need your go-ahead for \(grantPhrase) \u{2014} allow it below, "
+                : "It stays on until you turn it off in Trust.",
+            cardProse: "I need your go-ahead for \(grantPhrase) \u{2014} the card below has the way, "
                 + InlineInteraction.ConsequenceCopy.keepGoingSuffix
         )
     }
@@ -440,8 +445,8 @@ public enum InlineInteractionRegistry {
             primaryActionLabel: "Use this model",
             declineConsequence: declineConsequence
                 ?? InlineInteraction.ConsequenceCopy.modelStopHere,
-            cardProse: "I need to know which model \(title) should use \u{2014} pick one below, "
-                + InlineInteraction.ConsequenceCopy.keepGoingSuffix,
+            cardProse: options.isEmpty ? "Choose a model for \(title) in Providers."
+                : "I need to know which model \(title) should use \u{2014} pick one below, " + InlineInteraction.ConsequenceCopy.keepGoingSuffix,
             options: options,
             primaryScope: .persistent,
             state: .pending
@@ -463,7 +468,7 @@ public enum InlineInteractionRegistry {
             primaryActionLabel: "Connect \(name)",
             declineConsequence: declineConsequence
                 ?? "Without a key I can't reach \(name)" + InlineInteraction.ConsequenceCopy.apiKeyNothingChanges,
-            persistenceNote: "Saved on this Mac until you remove it.",
+            persistenceNote: "It is saved on this Mac until you remove it.",
             cardProse: (providerSignIn(for: provider) == nil
                 ? "I need a key for \(name)" : "I need \(name) connected")
                 + " \u{2014} enter it in the protected entry on the Mac, "
@@ -491,7 +496,7 @@ public enum InlineInteractionRegistry {
             primaryActionLabel: "Connect \(name)",
             declineConsequence: declineConsequence
                 ?? "Without it I can't use \(name)" + InlineInteraction.ConsequenceCopy.apiKeyNothingChanges,
-            persistenceNote: "Kept in this Mac's Keychain.",
+            persistenceNote: "It is kept in this Mac's Keychain.",
             cardProse: "I need \(name) \u{2014} add it below, " + InlineInteraction.ConsequenceCopy.keepGoingSuffix,
             secret: ask
         )
@@ -511,7 +516,7 @@ public enum InlineInteractionRegistry {
             primaryActionLabel: "Turn on \(flag.displayName.lowercased())",
             declineConsequence: declineConsequence
                 ?? InlineInteraction.ConsequenceCopy.capabilityStaysOff,
-            persistenceNote: "Stays on until you turn it off in Trust.",
+            persistenceNote: "It stays on until you turn it off in Trust.",
             cardProse: "I need \(flag.displayName.lowercased()) switched on \u{2014} "
                 + "turn it on below, " + InlineInteraction.ConsequenceCopy.keepGoingSuffix
         )

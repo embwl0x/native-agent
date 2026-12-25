@@ -9,8 +9,7 @@ public enum PairingSecret {
     private static let secretService = "NativeAgent.icloud-pairing"
 
     private static func secretAccount(for url: URL) -> String {
-        SHA256.hash(data: Data(url.standardizedFileURL.path.utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        SHA256Hex.of(utf8: url.standardizedFileURL.path)
     }
     private static func secretURL(_ root: URL = PersistenceCore.defaultDataRoot()) -> URL {
         root.appendingPathComponent("icloud_pairing_secret.bin")
@@ -70,12 +69,6 @@ public enum PairingSecret {
             if let current, current.count != 32 { throw DeviceSecretKeychain.Failure.unavailable }
             return current
         }
-    }
-
-    private static let secretVersionKey = "NativeAgent.pairing.secretVersionLocal"
-
-    static func currentSecretVersion() -> Int {
-        UserDefaults.standard.integer(forKey: secretVersionKey)
     }
 
     @discardableResult

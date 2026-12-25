@@ -33,7 +33,7 @@ package actor AgentLineProcess {
     private var stopping: Task<String?, Never>?
 
     package init(executable: String, arguments: [String], directory: URL, environment: [String: String],
-                 approved: AgentACPExecutable, singleJSON: Bool = false) async throws {
+                 approved: AgentACPExecutable) async throws {
         let input = Pipe(), output = Pipe()
         let pid = try AgentACPProcess.spawn(executable: executable, arguments: arguments, directory: directory,
             environment: environment, input: input, output: output, approvedExecutable: approved)
@@ -78,11 +78,6 @@ package actor AgentLineProcess {
                 for try await chunk in reader.chunks {
                     try Task.checkCancellation()
                     reader.consumed()
-                    if singleJSON {
-                        line.append(chunk)
-                        guard line.count <= Self.lineLimit else { throw Failure.tooLarge }
-                        continue
-                    }
                     var rest = chunk[...]
                     while let end = rest.firstIndex(of: 10) {
                         line.append(contentsOf: rest[..<end])

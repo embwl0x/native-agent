@@ -4,133 +4,32 @@ import CoreGraphics
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `MakeBoardView.swift` | Mac board host: inline editor and wheel navigation, element-scoped Table writes, versioned Make saves; one text-edit contract on both boards: a card's words are laid only over the text the editor opened on, and when another writer changed it first the user's wording is kept per card, shown beside the wording that won (Use yours, Keep theirs), until a save of it is confirmed or the user discards it |
+// Blueprint: | `MakeBoardView.swift` | Mac board host: wheel navigation, and element-scoped Table writes held over the saved table; a Make board's own changes, by drag, menu, key or VoiceOver, go through `MakeEdits`, and the card chosen on it is what "Ask about this" points at, and on both a card's words are laid only over the text the editor opened on, and a table write that fails leaves them on the card (`TableRefusals`) |
 
 extension EnvironmentValues {
     @Entry var boardFillsWindow = false
     @Entry var boardPage: String? = nil
 }
 
-struct BoardArrival: Equatable {
-    let document: BoardDocument
-    let version: String
+typealias BoardArrival = MakeArrival<BoardDocument>
+
+extension BoardDocument: MakePiece {
+    static var noun: String { "board" }
+    static var spotChanged: String { "A card's text changed while you wrote, so yours was not saved." }
+
+    private func words(_ id: String) -> String? { element(id).map { $0.string("text") ?? "" } }
+    func place(_ spot: BoardSpot) -> BoardSpot? { words(spot.id) == spot.opening ? spot : nil }
+    func holds(_ spot: BoardSpot, _ words: String) -> Bool { self.words(spot.id) == words }
+    func nearest(_ spot: BoardSpot) -> (spot: BoardSpot, words: String, name: String?)? {
+        words(spot.id).map { (BoardSpot(id: spot.id, opening: $0), $0, nil) }
+    }
+    static func opened(_ spot: BoardSpot) -> String? { spot.opening.isEmpty ? nil : "It read \u{201C}" + spot.opening + "\u{201D}." }
+    mutating func write(_ spot: BoardSpot, _ words: String) -> Bool { setText(spot.id, words) }
 }
 
-@MainActor @Observable final class MakeBoardState {
-    private static var boards: [String: MakeBoardState] = [:]
-    static func of(_ reference: String) -> MakeBoardState {
-        if let held = boards[reference] { return held }
-        let made = MakeBoardState(reference)
-        boards[reference] = made
-        return made
-    }
-    static func number(_ version: String) -> Int { Int(version) ?? 0 }
-
-    let reference: String
-    private(set) var latest: BoardArrival?
-    private(set) var read = 0
-    private(set) var isSaving = false
-    private(set) var newer = 0
-    private var laying: [Pending] = []
-    private var layingOn: String?
-    private var refusedOn: String?
-    private var waiting: [Pending] = []
-    private var laid: Set<String> = []
-    private var onNewer = false
-
-    private struct Pending {
-        let edit: BoardEdit
-        var writing: (element: String, opening: String, words: String)?
-    }
-
-    private init(_ reference: String) { self.reference = reference }
-
-    var current: BoardDocument? {
-        guard let latest else { return nil }
-        var document = latest.document
-        for pending in (latest.version == layingOn ? laying : []) + waiting { _ = pending.edit.apply(&document) }
-        return document
-    }
-
-    func arrive(_ arrival: BoardArrival, appModel: AppModel) {
-        read = max(read, Self.number(arrival.version))
-        if let latest, Self.number(arrival.version) < Self.number(latest.version) { return }
-        if arrival.version != latest?.version, !laid.contains(arrival.version) { newer += 1 }
-        latest = arrival
-        lay(appModel)
-    }
-
-    func change(_ edit: BoardEdit, seen: Int, appModel: AppModel) {
-        enqueue(Pending(edit: edit), seen: seen, appModel: appModel)
-    }
-
-    func write(_ element: String, _ words: String, opening: String, seen: Int, appModel: AppModel) {
-        enqueue(Pending(edit: BoardEdit { $0.setText(element, words) }, writing: (element: element, opening: opening, words: words)), seen: seen,
-                        appModel: appModel)
-    }
-
-    private func enqueue(_ pending: Pending, seen: Int, appModel: AppModel) {
-        if seen != newer { onNewer = true }
-        waiting.append(pending)
-        lay(appModel)
-    }
-
-    private func lay(_ appModel: AppModel) {
-        guard !isSaving, !waiting.isEmpty, let base = latest, base.version != refusedOn else { return }
-        refusedOn = nil
-        var document = base.document
-        var changed = false
-        var conflicted = false
-        var kept: [Pending] = []
-        for pending in waiting {
-            if let writing = pending.writing, (document.element(writing.element)?.string("text") ?? "") != writing.opening {
-                MakePieceWords.shared.conflict(reference, writing.element, mine: writing.words)
-                conflicted = true
-                continue
-            }
-            if pending.edit.apply(&document) { changed = true }
-            kept.append(pending)
-        }
-        let told = onNewer
-        laying = kept
-        waiting = []
-        onNewer = false
-        guard changed else {
-            laying = []
-            if !conflicted {
-                MakePieceWords.shared.said[reference] = "What you changed is not on the newest version of this board any more, so nothing was saved."
-            }
-            return
-        }
-        isSaving = true
-        layingOn = base.version
-        MakePieceWords.shared.said[reference] = nil
-        Task {
-            var words: String?
-            do {
-                let saved = try await MakePieceSave.save(appModel, reference: reference, version: base.version,
-                                                         name: reference + "." + BoardDocument.type, content: document.text)
-                laid.insert(saved.version)
-                for case let writing? in laying.map(\.writing) { MakePieceWords.shared.conflict(reference, writing.element, mine: nil) }
-                if Self.number(saved.version) > Self.number(latest?.version ?? "0") {
-                    latest = BoardArrival(document: document, version: saved.version)
-                }
-                words = told ? "This board changed while you were changing it, so your change is saved on top of the newer version." : saved.words
-            } catch let failure as WireFailure where failure.code == "version_superseded" {
-                waiting = laying + waiting
-                onNewer = true
-                if latest?.version == base.version { refusedOn = base.version }
-                words = Self.number(latest?.version ?? "0") > Self.number(base.version) ? nil
-                    : "This board changed while you were changing it. Your change goes onto the newer version once it is here."
-            } catch { words = error.localizedDescription }
-            laying = []
-            layingOn = nil
-            isSaving = false
-            if let words { MakePieceWords.shared.said[reference] = words }
-            WorkPaneState.shared.selectedMakeVersions[reference] = nil
-            lay(appModel)
-        }
-    }
+struct BoardSpot: Equatable {
+    let id: String
+    let opening: String
 }
 
 struct MacTableSlice: View {
@@ -162,31 +61,59 @@ struct MacTableSlice: View {
     }
 }
 
+struct MakeReading: Equatable {
+    let preview: MakePreviewFace?
+    let asked: Int
+}
+
+struct MakeTold: Equatable {
+    let version: String
+    let issue: String?
+}
+
 struct PageMakeBoard: View {
     let reference: String
     let version: String
     var cards: [String: PartFace.Value] = [:]
     var choices: [[String: PartFace.Value]] = []
     let slice: (block: PartFace.Block, textScale: CGFloat)?
+    let report: @MainActor (String?) -> Void
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietCaptureSession) private var capture
     @Environment(\.boardFillsWindow) private var fillsWindow
     @State private var arrival: BoardArrival?
-    @State private var issue: String?
+    @State private var failed: (version: String, words: String)?
     @State private var observed: String?
+    @State private var tries = 0
     init(reference: String, version: String, cards: [String: PartFace.Value] = [:], choices: [[String: PartFace.Value]] = [],
-         slice: (block: PartFace.Block, textScale: CGFloat)? = nil) {
+         slice: (block: PartFace.Block, textScale: CGFloat)? = nil, report: @escaping @MainActor (String?) -> Void = { _ in }) {
         self.reference = reference; self.version = version; self.cards = cards; self.choices = choices
         self.slice = slice
+        self.report = report
         let empty = reference == BoardDocument.tableRef && version == "0"
         _arrival = State(initialValue: empty ? BoardArrival(document: BoardDocument(), version: "0") : nil)
     }
     private var key: FaceKey { .makePreview(reference: reference, version: version) }
     private var preview: MakePreviewFace? { appModel.face.slot(key).value(as: MakePreviewFace.self) }
+    private var issue: String? { failed?.version == version ? failed?.words : nil }
+    private var told: MakeTold? {
+        if shown?.version == version { return MakeTold(version: version, issue: nil) }
+        return issue.map { MakeTold(version: version, issue: $0) }
+    }
+    private var shown: BoardArrival? {
+        guard reference != BoardDocument.tableRef, arrival?.version != version, let latest = MakePieces.board(reference).latest,
+              latest.version == version else { return arrival }
+        return latest
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            if let issue { Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
+            if let issue {
+                MakeUndrawn(words: issue) {
+                    failed = nil
+                    tries += 1
+                }
+            }
             if let observed { Text(observed).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
             if let slice {
                 if let arrival, arrival.version == version {
@@ -201,24 +128,29 @@ struct PageMakeBoard: View {
                 if let preview, let board = capture.held(preview)?.board {
                     MakeBoardView(reference: reference, arrival: BoardArrival(document: board, version: version), cards: cards, choices: choices, still: true)
                 } else { MakeReadStatus(state: preview?.state, reading: "Reading the board…") }
-            } else if let arrival {
-                MakeBoardView(reference: reference, arrival: arrival, cards: cards, choices: choices)
-            } else if let state = preview?.state, state != .ready {
-                MakeReadStatus(state: state)
-            } else if issue == nil, observed == nil { ShellLoadingState(text: "Reading the board…") }
+            } else {
+                let current = shown.map { reference == BoardDocument.tableRef || $0.version == version } == true
+                if !current {
+                    if let state = preview?.state, state != .ready { MakeReadStatus(state: state) }
+                    else if issue == nil, observed == nil { ShellLoadingState(text: "Reading the board…") }
+                }
+                if let shown { MakeBoardView(reference: reference, arrival: shown, cards: cards, choices: choices).makeHeld(!current) }
+            }
         }
-        .frame(minHeight: slice == nil && capture == nil && arrival == nil && !fillsWindow ? MakeBoardView.height : nil, alignment: .top)
-        .task(id: preview) {
+        .frame(minHeight: slice == nil && capture == nil && shown == nil && !fillsWindow ? MakeBoardView.height : nil, alignment: .top)
+        .task(id: MakeReading(preview: preview, asked: MakePieces.board(reference).asked + tries)) {
             guard capture == nil, let preview, preview.state == .ready, preview.reference == reference, preview.version == version,
                   let grant = preview.resources.first else { return }
             do {
-                let read = try await BoardFile.read(grant)
+                var read = try await BoardFile.read(grant)
+                if reference != BoardDocument.tableRef { for index in read.elements.indices { read.elements[index].fields["item"] = nil } }
                 try Task.checkCancellation()
                 arrival = BoardArrival(document: read, version: version)
-                issue = nil
+                failed = nil
             } catch is CancellationError {
-            } catch { issue = "I couldn't read this board: " + error.localizedDescription }
+            } catch { failed = (version, "I couldn't read this board: " + error.localizedDescription) }
         }
+        .onChange(of: told, initial: true) { _, now in if let now { report(now.issue) } }
         .modifier(FaceObservation(demand: reference == BoardDocument.tableRef && version == "0" ? nil : .key(key), reported: $observed))
         .onDisappear { if slice == nil { MakePieceWords.shared.said[reference] = nil } }
     }
@@ -288,37 +220,24 @@ struct MakeBoardView: View {
     }
 
     var body: some View {
-        let state = MakeBoardState.of(reference)
+        let state = MakePieces.board(reference)
         let still = self.still || (reference == BoardDocument.tableRef && boardPage != "desk")
-        let older = !still && state.read > MakeBoardState.number(arrival.version)
+        let older = !still && state.read > MakePieces.number(arrival.version)
         let changeable = !still && !older && state.latest != nil
         let table = reference == BoardDocument.tableRef
-        let base = table ? picture : changeable ? (state.current ?? arrival.document) : arrival.document
+        let base = table ? picture : changeable ? state.drawn(over: arrival) : arrival.document
         let pristine = isPristineIdleInline(base)
         let tableFocus = fillsWindow && !still && reference == BoardDocument.tableRef ? appModel.tableFocus : nil
         let focusID = tableFocus.flatMap { focus in
-            MakeBoardState.number(arrival.version) >= MakeBoardState.number(focus.version) ? focus.id : nil
+            MakePieces.number(arrival.version) >= MakePieces.number(focus.version) ? focus.id : nil
         }
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            if !still, let said = MakePieceWords.shared.said[reference] {
-                Text(said).font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
-            }
             if !still {
-                ForEach((MakePieceWords.shared.conflicts[reference] ?? [:]).sorted { $0.key < $1.key }, id: \.key) { entry in
-                    let element = entry.key, mine = entry.value
-                    let theirs = base.element(element).map { $0.string("text") ?? "" }
-                    VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
-                        Text("A card's text changed while you wrote, so yours was not saved.")
-                        Text("Theirs: " + (theirs.map { "\u{201C}" + $0 + "\u{201D}" } ?? "the card is gone"))
-                        Text("Yours: \u{201C}" + mine + "\u{201D}")
-                        HStack(spacing: NativeAgentSpacing.sm) {
-                            if theirs != nil { Button("Use yours") { useMine(element, mine, state) } }
-                            Button(theirs == nil ? "Discard yours" : "Keep theirs") { MakePieceWords.shared.conflict(reference, element, mine: nil) }
-                        }
-                        .buttonStyle(.shellPlain)
-                    }
-                    .font(ShellType.label).foregroundStyle(ShellInk.quiet).textSelection(.enabled)
+                MakeEditsNotice(edits: state, shown: base) { held, now in
+                    if table { commit([.init(.put, now.id, ["text": .string(held.words)])], openingText: now.opening, for: held.id) }
+                    else { state.write(now, held.words, for: held.id, seen: state.newer, appModel: appModel) }
                 }
+                if table { TableRefusalsNotice { commit([$0]) } }
             }
             if older {
                 Text("This is version \(arrival.version). Changes by hand go on the newest, version \(state.read).")
@@ -338,8 +257,8 @@ struct MakeBoardView: View {
                         palette: BoardPalette.paint(textScale: textScale), table: table, changeable: changeable, behind: older, seen: state.newer,
                         camera: camera, size: geometry.size, placementSize: placementSize, cameraOverride: $camera,
                         tool: $tool, chosen: $chosen, connectFrom: $connectFrom, writing: writing, focus: $focused,
-                        failed: $failed, hidden: Set(held.keys.filter { held[$0]?.fields == nil }), edit: { commit($0) },
-                        save: { state.change($0, seen: $1, appModel: appModel) }, canOpen: canOpen, open: open,
+                        failed: $failed, hidden: Set(held.keys.filter { held[$0]?.fields == nil }), edit: { act($0, state) },
+                        save: { change, seen in state.change(Self.change(change), seen: seen, appModel: appModel) }, canOpen: canOpen, open: open,
                         writeNote: { writeNote($0, state) }, pointAt: { dot, inside in
                             guard inside else { NSCursor.arrow.set(); return }
                             (dot || tool == .connect || tool == .pen ? NSCursor.crosshair : tool == .note ? .iBeam : .arrow).set()
@@ -348,16 +267,17 @@ struct MakeBoardView: View {
                         if let drawing {
                             BoardContextMenu { point in
                                 guard let element = self.geometry.hit(drawing, at: camera.board(point), scale: camera.scale) else { return nil }
-                                return NSHostingMenu(rootView: menuItems(element))
+                                return NSHostingMenu(rootView: menuItems(element, state))
                             }
                         }
                     }
                     if let writing, let element = base.element(writing), let frame = self.geometry.frame(element) {
                         let shown = table ? camera.view(frame) : camera.view(frame).insetBy(dx: element.type == "shape" ? 6 * camera.scale : 0, dy: 0)
                         BoardWordsEditor(text: element.string("text") ?? "",
-                                         font: BoardGeometry.editorFont(element, zoom: camera.scale, table: table && element.type == "shape",
-                                                                        textScale: textScale), table: table,
-                                         scale: camera.scale, keepOnEscape: newNote?.id == writing) { words, opening in
+                                         font: element.boardEditorFont(table: table && element.type == "shape", textScale: textScale, zoom: camera.scale),
+                                         table: table,
+                                         scale: camera.scale, keepOnEscape: newNote?.id == writing,
+                                         opens: { if !table { state.finishOpen = $0 } }) { words, opening in
                             self.writing = nil
                             focused = true
                             let fields: [String: PartFace.Value] = words.map { ["text": .string($0)] } ?? [:]
@@ -370,14 +290,14 @@ struct MakeBoardView: View {
                             }
                             guard let words else { return }
                             if table { commit([.init(.put, writing, fields)], openingText: opening) }
-                            else { state.write(writing, words, opening: opening, seen: state.newer, appModel: appModel) }
+                            else { state.write(BoardSpot(id: writing, opening: opening), words, seen: state.newer, appModel: appModel) }
                         }
                         .foregroundStyle(reference == BoardDocument.tableRef ? BoardPalette.words(element.string("color"), table: true) : NativeAgentShell.text)
                         .id(reference == BoardDocument.tableRef ? writing : "")
                         .frame(width: table ? shown.width : max(shown.width, 160), height: table ? shown.height : nil, alignment: .topLeading)
                         .position(x: (table ? shown.width : max(shown.width, 160)) / 2 + shown.minX, y: shown.midY)
                     }
-                    if changeable, !table { controls(state, camera: camera, size: geometry.size, changeable: changeable) }
+                    if changeable, !table { controls(state, camera: camera, size: geometry.size) }
                 }
                 .overlayPreferenceValue(BoardCanvasDrawing.self, alignment: .topLeading) { drawing in
                     if let drawing {
@@ -404,8 +324,11 @@ struct MakeBoardView: View {
         }
         .onChange(of: arrival, initial: true) { _, now in
             readHolds(now.version)
-            if !still { state.arrive(now, appModel: appModel) }
+            guard !still else { return }
+            if table { TableRefusals.shared.arrive(now.document) }
+            state.arrive(now, appModel: appModel)
         }
+        .onChange(of: table ? nil : pointed(chosen, in: base)) { _, now in if !still { state.pointed = now } }
         .onChange(of: held.mapValues { $0.calls == 0 ? $0.until ?? 0 : -1 }) { _, _ in
             readHolds(arrival.version)
         }
@@ -417,29 +340,55 @@ struct MakeBoardView: View {
             textScale = BoardGeometry.macTextScale
         }
         .onChange(of: dynamicTypeSize, initial: true) { _, _ in textScale = BoardGeometry.macTextScale }
-        .onDisappear { if reference == BoardDocument.tableRef { NSCursor.arrow.set() } }
-    }
-
-    private func useMine(_ id: String, _ mine: String, _ state: MakeBoardState) {
-        let table = reference == BoardDocument.tableRef
-        guard let element = (table ? arrival.document : state.current ?? arrival.document).element(id) else { return }
-        let theirs = element.string("text") ?? ""
-        if table { commit([.init(.put, id, ["text": .string(mine)])], openingText: theirs) }
-        else { state.write(id, mine, opening: theirs, seen: state.newer, appModel: appModel) }
+        .onDisappear { if reference == BoardDocument.tableRef { NSCursor.arrow.set() } else { state.pointed = nil } }
     }
 
     private func readHolds(_ version: String) {
-        held = held.filter { $0.value.calls > 0 || ($0.value.until.map { $0 > MakeBoardState.number(version) } ?? false) }
+        held = held.filter { $0.value.calls > 0 || ($0.value.until.map { $0 > MakePieces.number(version) } ?? false) }
     }
 
-    @ViewBuilder private func menuItems(_ element: BoardDocument.Element) -> some View {
+    @ViewBuilder private func menuItems(_ element: BoardDocument.Element, _ state: MakeEdits<BoardDocument>) -> some View {
         if canOpen(element) { Button("Open") { open(element) } }
-        Button("Cross off") { commit([.init(.cross, element.id)]) }
+        if let crossing = TableElementEdit.crossing(element, facts: geometry.cardFacts(element)) {
+            Button(crossing.title) { act([crossing.edit], state) }
+        }
         Button("Remove", role: .destructive) {
             if chosen == element.id { chosen = nil }
             if connectFrom == element.id { connectFrom = nil }
-            commit([.init(.remove, element.id)])
+            act([.init(.remove, element.id)], state)
         }
+    }
+
+    private static func change(_ edit: BoardEdit) -> MakeEdits<BoardDocument>.Change {
+        .init(words: edit.words, stands: { document in edit.needs.allSatisfy { document.element($0) != nil } }, apply: edit.apply)
+    }
+
+    private func act(_ edits: [TableElementEdit], _ state: MakeEdits<BoardDocument>) {
+        guard reference != BoardDocument.tableRef else { return commit(edits) }
+        for edit in edits {
+            let id = edit.id, called = BoardEdit.called(id, in: state.latest?.document ?? arrival.document)
+            let change = if edit.verb == .remove { BoardEdit("Removing " + called) { $0.remove(id) } } else if edit.fields["type"] != nil {
+                BoardEdit("Adding to the board") { document in
+                    guard document.element(id) == nil else { return false }
+                    document.add(edit.arguments)
+                    return true
+                }
+            } else {
+                BoardEdit("Changing " + called, needs: [id]) { document in
+                    guard let index = document.elements.firstIndex(where: { $0.id == id }) else { return false }
+                    let before = document.elements[index]
+                    document.elements[index].fields.merge(edit.fields) { _, new in new }
+                    return document.elements[index] != before
+                }
+            }
+            state.change(Self.change(change), seen: state.newer, appModel: appModel)
+        }
+    }
+
+    private func pointed(_ id: String?, in document: BoardDocument) -> MakePointed? {
+        guard let id, let element = document.element(id) else { return nil }
+        let words = PartFace.oneLine(element.string("text") ?? "", limit: 400), called = BoardEdit.called(id, in: document)
+        return MakePointed(place: called, words: words.isEmpty ? "\(called) (\(id)) on the board" : "The card \(id) on the board, which reads: \(words)")
     }
 
     private var picture: BoardDocument {
@@ -449,19 +398,33 @@ struct MakeBoardView: View {
             if let text = hold.pendingText.last?.value { end["text"] = text }
             if let index = document.elements.firstIndex(where: { $0.id == id }) {
                 document.elements[index].fields.merge(end) { _, new in new }
-            } else if end["type"] != nil, hold.added.map({ MakeBoardState.number(arrival.version) < $0 }) ?? true {
+            } else if end["type"] != nil, hold.added.map({ MakePieces.number(arrival.version) < $0 }) ?? true {
                 document.elements.append(BoardDocument.Element(end.merging(["id": .string(id)]) { _, new in new }))
             }
         }
+        if !still, boardPage == "desk" { TableRefusals.shared.lay(on: &document, except: Set(held.keys.filter { held[$0]?.fields == nil })) }
         if let newNote { document.elements.append(newNote) }
         return document
     }
 
-    private func commit(_ edits: [TableElementEdit], openingText: String? = nil) {
-        for edit in edits {
-            let id = edit.id
+    private func commit(_ edits: [TableElementEdit], openingText: String? = nil, for conflict: UUID? = nil) {
+        let state = MakePieces.board(reference), refusals = TableRefusals.shared
+        state.lays(conflict, true)
+        for asked in edits {
+            let id = asked.id, refused = refusals.refused(id), words = asked.verb == .put ? asked.fields["text"]?.stringValue : nil
+            let saved = arrival.document.element(id)
+            if asked.verb == .put, words == nil, let refused, refused.adds, !refused.trying, saved == nil {
+                refusals.join(asked)
+                continue
+            }
+            let edit = if let refused, asked.verb != .put {
+                refused.checked(asked, holdsTask: saved.map { TableElementEdit.holdsTask($0, facts: geometry.cardFacts($0)) } ?? false)
+            } else if let refused, words != nil { refused.with(asked) } else { asked }
+            let opening = if let refused, words != nil, conflict == nil, !refused.trying { refused.opening } else { openingText }
+            let keepsWords = conflict == nil && words != nil
+            if keepsWords { refusals.sends(edit) }
             var fields = edit.verb == .remove ? nil : edit.fields
-            let pendingText = openingText == nil ? nil : fields?.removeValue(forKey: "text")
+            let pendingText = opening == nil ? nil : fields?.removeValue(forKey: "text")
             let textID = pendingText.map { _ in UUID() }
             let addsElement = fields?["type"] != nil
             var hold = held[id] ?? Hold(fields: fields)
@@ -472,20 +435,31 @@ struct MakeBoardView: View {
             let previous = chains[id], generation = hold.generation
             let previousIssue = MakePieceWords.shared.said[reference]
             chains[id] = Task {
+                defer { state.lays(conflict, false) }
                 await previous?.value
-                guard held[id]?.generation == generation else { return }
+                guard held[id]?.generation == generation else {
+                    if keepsWords { refusals.keep(edit, opening: opening, why: "The change to it before this one didn't go through.") }
+                    else if asked.verb == .put, words == nil, refusals.refused(id) != nil { commit([asked]) }
+                    return
+                }
+                var sent: (edit: TableElementEdit, opening: String?)? = (edit, opening)
                 do {
-                    var arguments = edit.arguments
-                    if let openingText { arguments["if_text"] = .string(openingText) }
-                    if let version = try await tableCall(edit.verb.rawValue, arguments) {
-                        held[id]?.until = max(held[id]?.until ?? version, version)
-                        if addsElement { held[id]?.added = version }
-                        if let pendingText { held[id]?.fields?["text"] = pendingText }
+                    if let refused, asked.verb == .remove || words != nil { sent = refused.next(edit, opening: opening, over: try await savedWords(id)) }
+                    if let sent {
+                        var arguments = sent.edit.arguments
+                        if let opening = sent.opening { arguments["if_text"] = .string(opening) }
+                        if let version = try await tableCall(sent.edit.verb.rawValue, arguments) {
+                            held[id]?.until = max(held[id]?.until ?? version, version)
+                            if addsElement { held[id]?.added = version }
+                            if let pendingText { held[id]?.fields?["text"] = pendingText }
+                        }
                     }
-                    if pendingText != nil { MakePieceWords.shared.conflict(reference, id, mine: nil) }
+                    if asked.verb == .remove { refusals.letGo(id) } else if let words { refusals.laid(words, on: id) }
+                    state.letGo(conflict)
                     if MakePieceWords.shared.said[reference] == previousIssue { MakePieceWords.shared.said[reference] = nil }
-                } catch let conflict as WireFailure where textID != nil && conflict.code == "table_text_changed" && conflict.effects == .none {
-                    MakePieceWords.shared.conflict(reference, id, mine: pendingText?.stringValue ?? "")
+                } catch let changed as WireFailure where words != nil && changed.code == "table_text_changed" && changed.effects == .none {
+                    state.stands(BoardSpot(id: id, opening: sent?.opening ?? ""), words ?? "", for: conflict)
+                    if keepsWords, refusals.refused(id)?.words == words { refusals.letGo(id) }
                 } catch {
                     held[id] = nil
                     chains[id] = nil
@@ -493,7 +467,8 @@ struct MakeBoardView: View {
                     if writing == id { writing = nil }
                     if chosen == id { chosen = nil }
                     if connectFrom == id { connectFrom = nil }
-                    MakePieceWords.shared.said[reference] = error.localizedDescription
+                    if keepsWords { refusals.keep(edit, opening: opening, why: error.localizedDescription) }
+                    else { MakePieceWords.shared.said[reference] = error.localizedDescription }
                     return
                 }
                 if let textID { held[id]?.pendingText.removeAll { $0.id == textID } }
@@ -501,6 +476,10 @@ struct MakeBoardView: View {
                 if held[id]?.calls == 0 { chains[id] = nil }
             }
         }
+    }
+
+    private func savedWords(_ id: String) async throws -> String? {
+        try FaceWindowReply.value(await appModel.client.act(.deskCommand(.init(command: "table.words", handle: id, arguments: [:])))).stringValue
     }
 
     @discardableResult private func tableCall(_ action: String, _ arguments: [String: PartFace.Value]) async throws -> Int? {
@@ -516,20 +495,20 @@ struct MakeBoardView: View {
         return nil
     }
 
-    private func controls(_ state: MakeBoardState, camera: BoardCamera, size: CGSize, changeable: Bool) -> some View {
+    private func controls(_ state: MakeEdits<BoardDocument>, camera: BoardCamera, size: CGSize) -> some View {
         let middle = CGPoint(x: size.width / 2, y: size.height / 2)
         return HouseGlassContainer(spacing: 0) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: NativeAgentSpacing.xs) {
-                    addCard(state, camera: camera, middle: middle, changeable: changeable)
+                    addCard(state, camera: camera, middle: middle)
                     cameraButtons(camera, middle: middle)
                 }.fixedSize()
                 VStack(alignment: .trailing, spacing: NativeAgentSpacing.sm) {
-                    HStack(spacing: NativeAgentSpacing.xs) { addCard(state, camera: camera, middle: middle, changeable: changeable) }.fixedSize()
+                    HStack(spacing: NativeAgentSpacing.xs) { addCard(state, camera: camera, middle: middle) }.fixedSize()
                     HStack(spacing: NativeAgentSpacing.xs) { cameraButtons(camera, middle: middle) }.fixedSize()
                 }
                 VStack(alignment: .trailing, spacing: NativeAgentSpacing.sm) {
-                    HStack(spacing: NativeAgentSpacing.xs) { addCard(state, camera: camera, middle: middle, changeable: changeable) }.fixedSize()
+                    HStack(spacing: NativeAgentSpacing.xs) { addCard(state, camera: camera, middle: middle) }.fixedSize()
                     HStack(spacing: NativeAgentSpacing.xs) { cameraButtons(camera, middle: middle) }.labelStyle(.iconOnly).fixedSize()
                 }
             }
@@ -542,19 +521,17 @@ struct MakeBoardView: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    @ViewBuilder private func addCard(_ state: MakeBoardState, camera: BoardCamera, middle: CGPoint, changeable: Bool) -> some View {
-        if changeable {
-            Menu {
-                ForEach(BoardPalette.names, id: \.self) { name in
-                    Button(name.prefix(1).uppercased() + name.dropFirst()) {
-                        let note = SharedBoardCanvasView.note(color: name, at: camera.board(middle),
-                                                              in: arrival.document, geometry: geometry)
-                        writeNote(note, state)
-                    }
+    private func addCard(_ state: MakeEdits<BoardDocument>, camera: BoardCamera, middle: CGPoint) -> some View {
+        Menu {
+            ForEach(BoardPalette.names, id: \.self) { name in
+                Button(name.prefix(1).uppercased() + name.dropFirst()) {
+                    let note = SharedBoardCanvasView.note(color: name, at: camera.board(middle),
+                                                          in: arrival.document, geometry: geometry)
+                    writeNote(note, state)
                 }
-            } label: { Label("Add a card", systemImage: "plus") }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-        }
+            }
+        } label: { Label("Add a card", systemImage: "plus") }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
     }
 
     @ViewBuilder private func cameraButtons(_ camera: BoardCamera, middle: CGPoint) -> some View {
@@ -587,15 +564,18 @@ struct MakeBoardView: View {
         if let chosen, let element = document.element(chosen), writing == nil,
            let frame = geometry.elementFrame(element, in: document) {
             let shown = camera.view(frame)
-            let x = min(max(shown.midX, barSize.width / 2 + 8), size.width - barSize.width / 2 - 8) - barSize.width / 2
+            let room = CGRect(x: 8, y: toolsHeight + 8, width: max(0, size.width - 16), height: max(0, size.height - toolsHeight - 16))
+            let x = shown.midX - barSize.width / 2
             let above = CGRect(x: x, y: shown.minY - barSize.height - 8, width: barSize.width, height: barSize.height)
             let below = CGRect(x: x, y: shown.maxY + 8, width: barSize.width, height: barSize.height)
             let others = document.elements.filter { $0.id != chosen }.compactMap(geometry.frame).map { camera.view($0) }
-            let place = [above, below].first { candidate in
-                candidate.minY >= toolsHeight + 8 && candidate.maxY <= size.height - 8 && !others.contains { $0.intersects(candidate) }
-            } ?? above
-            elementTools(element).fixedSize()
+            let candidates = [above, below].map { WindowFrame.fit($0, in: room) }
+            let place = candidates.first { candidate in
+                !candidate.intersects(shown) && !others.contains { $0.intersects(candidate) }
+            } ?? candidates[shown.midY > room.midY ? 0 : 1]
+            elementTools(element).fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGSize.self) { $0.size } action: { barSize = $0 }
+                .padding(.horizontal, 8)
                 .position(x: place.midX, y: place.midY)
         }
     }
@@ -603,12 +583,11 @@ struct MakeBoardView: View {
     private func elementTools(_ element: BoardDocument.Element) -> some View {
         let id = element.id
         let pointer = element.string("item") != nil || element.string("piece") != nil
+        let crossing = TableElementEdit.crossing(element, facts: geometry.cardFacts(element))
         return TableElementTools(starting: connectFrom == id, connectable: element.type == "shape", colours: element.type == "shape" && !pointer,
                                  color: element.string("color"), recolor: { color in
             commit([.init(.put, id, ["color": .string(color)])])
-        }, cross: {
-            commit([.init(.cross, id)])
-        }, connect: { tool = .connect; connectFrom = id }, remove: {
+        }, cross: crossing.map { crossing in (title: crossing.title, act: { commit([crossing.edit]) }) }, connect: { tool = .connect; connectFrom = id }, remove: {
             chosen = nil
             if connectFrom == id { connectFrom = nil }
             commit([.init(.remove, id)])
@@ -641,13 +620,13 @@ struct MakeBoardView: View {
         } else { writing = element.id }
     }
 
-    private func writeNote(_ note: BoardDocument.Element, _ state: MakeBoardState) {
+    private func writeNote(_ note: BoardDocument.Element, _ state: MakeEdits<BoardDocument>) {
         if reference == BoardDocument.tableRef { newNote = note }
         else {
-            state.change(BoardEdit { document in
+            state.change(.init(words: "Adding a card", apply: { document in
                 document.add(note.fields)
                 return true
-            }, seen: state.newer, appModel: appModel)
+            }), seen: state.newer, appModel: appModel)
         }
         chosen = note.id
         writing = note.id
@@ -705,55 +684,5 @@ private struct BoardScrollPan: NSViewRepresentable {
         func removeMonitor() {
             if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
         }
-    }
-}
-
-private struct BoardWordsEditor: View {
-    let text: String
-    let font: Font
-    var table = false
-    var scale: CGFloat = 1
-    var keepOnEscape = false
-    let end: (String?, String) -> Void
-    @State private var draft = ""
-    @State private var opening = ""
-    @State private var ended = false
-    @FocusState private var focused: Bool
-
-    var body: some View {
-        Group {
-            if table {
-                TextEditor(text: $draft).textEditorStyle(.plain).scrollContentBackground(.hidden)
-                    .onKeyPress(.return, phases: [.down, .repeat]) { key in
-                        if key.modifiers.contains(.shift) { return .ignored }
-                        settle(draft); return .handled
-                    }
-                    .padding(.horizontal, 12 * scale).padding(.vertical, 8 * scale)
-            } else { TextField("", text: $draft, axis: .vertical).textFieldStyle(.plain) }
-        }
-            .faceInput()
-            .font(font)
-            .focused($focused)
-            .frame(maxWidth: .infinity, maxHeight: table ? .infinity : nil, alignment: .topLeading)
-            .contentShape(Rectangle())
-            .simultaneousGesture(TapGesture().onEnded { if table { focused = true } })
-            .onSubmit { settle(draft) }
-            .onKeyPress(.escape) {
-                settle(keepOnEscape ? draft : nil)
-                return .handled
-            }
-            .onExitCommand { settle(keepOnEscape ? draft : nil) }
-            .onChange(of: focused) { _, now in if !now { settle(draft) } }
-            .onAppear {
-                opening = text
-                draft = opening
-                DispatchQueue.main.async { focused = true }
-            }
-    }
-
-    private func settle(_ words: String?) {
-        guard !ended else { return }
-        ended = true
-        end(words == opening ? nil : words, opening)
     }
 }

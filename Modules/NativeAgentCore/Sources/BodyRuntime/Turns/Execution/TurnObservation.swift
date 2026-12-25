@@ -15,7 +15,8 @@ enum TurnObservation {
         case boundary(LLMToolBoundaryReason)
         case malformedCall(why: String)
         case helperReport(fields: String)
-        case restarted(stepsDone: Int, unknownStep: Int?, landed: [String], started: [String])
+        case unanswered
+        case restarted(moved: Bool, stepsDone: Int, unknownStep: Int?, landed: [String], started: [String])
         case healed(from: String, to: String, why: String)
     }
 
@@ -30,13 +31,11 @@ enum TurnObservation {
         let happened: String
         switch kind {
         case .arrival:
-            happened = "New messages arrived while you were replying. Whatever you had said is kept above; read the new messages and answer them next."
+            happened = "Answer the new messages above together."
         case .cut(let arrivalRead, _):
-            happened = """
-                Hearing an arriving message ended that round before it finished. Any words you had said are kept above and none of its calls ran.
-                """ + (arrivalRead
-                    ? " Read the new messages above and answer them next."
-                    : " No new message was read at the boundary; continue from the conversation you have.")
+            happened = "A message cut this round short. None of its calls ran." + (arrivalRead
+                ? " Answer the new messages above together."
+                : " No new message was read. Continue from what you have.")
         case .draftLimit(let bytes):
             happened = """
                 One unfinished tool input reached \(bytes) bytes. No calls from this round ran. Use results you have, answer now if done, \
@@ -56,8 +55,8 @@ enum TurnObservation {
                     """
             case .interrupted:
                 happened = """
-                    The provider stream was interrupted; complete calls were kept and the unfinished suffix discarded. Read their results before \
-                    continuing the unfinished work.
+                    The provider stream was interrupted and its unfinished end discarded. Read the results of any calls that ran, then continue \
+                    the unfinished work.
                     """
             case .fabricatedResult:
                 happened = "Your reply invented a result and was cut before it. Use only returned results; call the action if evidence is still needed."
@@ -69,14 +68,18 @@ enum TurnObservation {
             }
         case .helperReport(let fields):
             happened = "The report needs a correction. Use the evidence above. No tools. " + fields
+        case .unanswered:
+            happened = """
+                That round came back empty, and whoever asked is still waiting. Words said before the last step only opened the answer: say what came of it.
+                """
         case .malformedCall(let why):
             happened = "The call was malformed: \(line(why)); no calls from that reply ran. Correct the call using this conversation's format."
-        case .restarted(let steps, let unknown, let landed, let started):
-            happened = "The app restarted after step \(steps)."
+        case .restarted(let moved, let steps, let unknown, let landed, let started):
+            happened = (moved ? "The account or model you think with changed after step \(steps); you go on from there." : "The app restarted after step \(steps).")
                 + (landed.isEmpty ? "" : " I already ran " + summary(landed) + " (landed).")
                 + (unknown.map { " Step \($0)'s effect is unknown." } ?? "")
                 + (started.isEmpty ? "" : "\n" + started.joined(separator: "\n"))
-                + "\nOversize results from before the restart still read through result.page."
+                + "\nOversize results from before that still read through result.page."
                 + " Calls without receipts may have taken effect; inspect their affected state before repeating them."
         case .healed(let from, let to, let why):
             happened = "The agent's turn part \(from) failed (\(line(why))); the stem swapped in \(to) and replayed this turn's log through it."
@@ -243,7 +246,8 @@ enum TurnObservation {
             }
         case .malformedCall: "malformed_call"
         case .helperReport: "helper_report"
-        case .restarted: "turn_restarted"
+        case .unanswered: "unanswered"
+        case .restarted(let moved, _, _, _, _): moved ? "turn_moved" : "turn_restarted"
         case .healed: "turn_part_healed"
         }
     }

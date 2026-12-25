@@ -5,10 +5,10 @@ import NativeAgentCore
 import ScreenCaptureKit
 import CoreGraphics
 import AppKit
-// Blueprint: | `NativeScreenCapture.swift` | Screen vision owner; NativeScreenCapture encoding and capture error mapping |
+// Blueprint: | `NativeScreenCapture.swift` | The main display at physical resolution for chat and lossless PNG bytes for both kinds of screen capture |
 
 public enum NativeScreenCapture {
-    @concurrent private static func captureScreen() async throws -> CGImage {
+    @concurrent public static func captureScreen() async throws -> Data {
         guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
             throw CaptureError.permissionRequired
         }
@@ -56,15 +56,14 @@ public enum NativeScreenCapture {
         guard image.width == configuration.width, image.height == configuration.height else {
             throw CaptureError.geometryUnavailable
         }
-        return image
+        return try png(image)
     }
+
     public enum CaptureError: LocalizedError {
         case permissionRequired
         case noDisplay
         case geometryUnavailable
-        case resizeFailed
         case encodingFailed
-        case tooLarge
         case captureFailed(String)
 
         public var errorDescription: String? {
@@ -75,64 +74,17 @@ public enum NativeScreenCapture {
                 return "NativeAgent could not find a display to capture."
             case .geometryUnavailable:
                 return "NativeAgent could not establish the screen's physical pixel dimensions."
-            case .resizeFailed:
-                return "NativeAgent captured the screen but could not resize it for chat."
             case .encodingFailed:
                 return "NativeAgent captured the screen but could not encode it as an image."
-            case .tooLarge:
-                return "NativeAgent captured the screen, but the image was too large to send."
             case .captureFailed:
                 return "NativeAgent couldn't capture the screen. Try again in a moment."
             }
         }
     }
 
-    public static let maxCaptureDimension = 1600
-    public static let maxCaptureBytes = 6 * 1024 * 1024
-
-    @concurrent public static func captureImageBase64() async throws -> (base64: String, mime: String, name: String, byteSize: Int) {
-        let image = try await captureScreen()
-        let encoded = try encodeForChat(image)
-        return (
-            encoded.data.base64EncodedString(),
-            encoded.mime,
-            encoded.name,
-            encoded.data.count
-        )
-    }
-
-    public static func encodeForChat(_ source: CGImage) throws -> (data: Data, mime: String, name: String) {
-        let image = try resizedForChat(source)
+    static func png(_ image: CGImage) throws -> Data {
         let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.78]),
-              !data.isEmpty else { throw CaptureError.encodingFailed }
-        guard data.count <= maxCaptureBytes else { throw CaptureError.tooLarge }
-        return (data, "image/jpeg", "screen.jpg")
+        guard let data = bitmap.representation(using: .png, properties: [:]), !data.isEmpty else { throw CaptureError.encodingFailed }
+        return data
     }
-
-    private static func resizedForChat(_ source: CGImage) throws -> CGImage {
-        let width = source.width
-        let height = source.height
-        let largest = max(width, height)
-        guard largest > maxCaptureDimension else { return source }
-        let scale = CGFloat(maxCaptureDimension) / CGFloat(largest)
-        let targetWidth = max(1, Int(CGFloat(width) * scale))
-        let targetHeight = max(1, Int(CGFloat(height) * scale))
-        guard let context = CGContext(
-            data: nil,
-            width: targetWidth,
-            height: targetHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            throw CaptureError.resizeFailed
-        }
-        context.interpolationQuality = .high
-        context.draw(source, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
-        guard let image = context.makeImage() else { throw CaptureError.resizeFailed }
-        return image
-    }
-
 }

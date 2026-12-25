@@ -17,6 +17,17 @@ struct AttentionState {
     var returns: [AttentionReturn] = []
     var handoffs: [UUID: Task<Void, Never>] = [:]
     var weighing: Task<TurnWeigh.Weighed, Never>?
+    var hearings: [String: Task<HappeningHearing, Never>] = [:]
+    var lastHearing: Task<HappeningHearing, Never>?
+    var newsOwed = false
+    var caresMoved = false
+    var waitsForHello = false
+    var waitsToThink: Set<String> = []
+
+    func cancelAsking() {
+        weighing?.cancel()
+        for hearing in hearings.values { hearing.cancel() }
+    }
 }
 
 struct AttentionBatch {

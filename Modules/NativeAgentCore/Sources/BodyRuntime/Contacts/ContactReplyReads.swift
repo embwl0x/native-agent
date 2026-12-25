@@ -1,18 +1,18 @@
-import Synchronization
 import Foundation
-import PersistenceCore
-import NativeAgentShared
-import SenseCore
+import GRDB
 import NativeAgentCore
-// Blueprint: | `ContactReplyReads.swift` | Retain checked acknowledgments of contact replies |
+import NativeAgentShared
+import PersistenceCore
+import SenseCore
+// Blueprint: | `ContactReplyReads.swift` | Which replies a contact has fetched and how much of each, one row for each run beside the conversations, found by its session |
 
 public enum ContactReplyReads {
-    public struct Read: Codable, Sendable {
-        public let session: String
-        public let request: String
-        public let run: String
-        public let at: Date
-        public let final: Bool?
+    struct Read: Codable, Sendable, Equatable {
+        let session: String
+        let request: String
+        let run: String
+        let at: Date
+        let final: Bool?
         let textDigest: String?
         let delivered: [Range<Int>]?
         let deliveredBytes: [Range<Int>]?
@@ -28,74 +28,57 @@ public enum ContactReplyReads {
             return RangeSet(ranges)
         }
     }
-    private struct CachedReads: Sendable {
-        let stamp: SnapshotTailOpLog.FileStamp
-        let rows: [Read]
-        let finalRunsBySession: [String: Set<String>]
+
+    static func finalRuns(_ root: URL, sessions: Set<String>) throws -> [String: Set<String>] {
+        guard !sessions.isEmpty else { return [:] }
+        return try AgentConversationStore(dataRoot: root).reading { db in
+            let marks = try db.makeStatement(sql: "SELECT run FROM fetched WHERE session = ? AND final = 1")
+            return try sessions.reduce(into: [:]) { found, session in
+                let runs = Set(try String.fetchAll(marks, arguments: [session]))
+                if !runs.isEmpty { found[session] = runs }
+            }
+        } ?? [:]
     }
-    private static let lock = Mutex(())
-    private static let cache = Mutex<[String: CachedReads]>([:])
-    public static func url(_ root: URL) -> URL { root.appendingPathComponent("agents/reply-reads.json") }
-    public static func read(_ root: URL) throws -> [Read] {
-        try loadCached(root).rows
+
+    static func put(_ read: Read, in db: Database) throws {
+        func ranges(_ value: [Range<Int>]?) throws -> String? {
+            try value.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        }
+        try db.execute(sql: """
+            INSERT OR REPLACE INTO fetched(session, request, run, at, final, digest, bytes, characters) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, arguments: [read.session, read.request, read.run, read.at.timeIntervalSinceReferenceDate, read.final, read.textDigest,
+                             try ranges(read.deliveredBytes), try ranges(read.delivered)])
     }
-    package static func finalRunsBySession(_ root: URL) throws -> [String: Set<String>] {
-        try loadCached(root).finalRunsBySession
+
+    private static func kept(_ session: String, _ request: String, _ run: String, in db: Database) throws -> Read? {
+        guard let row = try Row.fetchOne(db, sql: "SELECT * FROM fetched WHERE session = ? AND request = ? AND run = ?",
+                                         arguments: [session, request, run]) else { return nil }
+        func ranges(_ column: String) throws -> [Range<Int>]? {
+            let text: String? = row[column]
+            return try text.map { try JSONDecoder().decode([Range<Int>].self, from: Data($0.utf8)) }
+        }
+        return Read(session: session, request: request, run: run, at: Date(timeIntervalSinceReferenceDate: row["at"]), final: row["final"],
+                    textDigest: row["digest"], delivered: try ranges("characters"), deliveredBytes: try ranges("bytes"))
     }
-    private static func loadCached(_ root: URL) throws -> (rows: [Read], finalRunsBySession: [String: Set<String>]) {
-        let file = url(root)
-        let key = file.standardizedFileURL.path
-        let before = SnapshotTailOpLog.fileStamp(file)
-        if let before, case .present = before, let hit = cache.withLock({ $0[key] }), hit.stamp == before {
-            return (hit.rows, hit.finalRunsBySession)
-        }
-        if before == .absent {
-            cache.withLock { _ = $0.removeValue(forKey: key) }
-            return ([], [:])
-        }
-        let rows: [Read]
-        do { rows = try JSONDecoder().decode([Read].self, from: Data(contentsOf: file)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-            cache.withLock { _ = $0.removeValue(forKey: key) }
-            return ([], [:])
-        }
-        var bySession: [String: Set<String>] = [:]
-        for row in rows where row.final == true {
-            bySession[row.session, default: []].insert(row.run)
-        }
-        if let before, case .present = before, before == SnapshotTailOpLog.fileStamp(file) {
-            cache.withLock { $0[key] = CachedReads(stamp: before, rows: rows, finalRunsBySession: bySession) }
-        }
-        return (rows, bySession)
-    }
+
     public static func record(dataRoot: URL, session: String, request: String, run: String,
                               text: String, delivered: RangeSet<Int>) {
         guard !session.isEmpty, !request.isEmpty, !run.isEmpty else { return }
         let digest = SHA256Hex.of(Data(text.utf8))
         let complete = 0..<text.utf8.count
-        lock.withLock { _ in
-            do {
-                let file = url(dataRoot)
-                var rows = try read(dataRoot)
-                let index = rows.lastIndex { $0.session == session && $0.request == request && $0.run == run }
-                let previous = index.map { rows[$0] }.flatMap { $0.textDigest == digest ? $0 : nil }
+        do {
+            try AgentConversationStore(dataRoot: dataRoot).writing { db in
+                let previous = try kept(session, request, run, in: db).flatMap { $0.textDigest == digest ? $0 : nil }
                 if previous?.final == true { return }
                 let merged = (previous?.byteCoverage(in: text) ?? RangeSet()).union(delivered)
                 let final = complete.isEmpty || merged.ranges.first == complete
                 let coverage = final ? nil : Array(merged.ranges)
                 if previous?.deliveredBytes == coverage, previous?.final == final { return }
-                if let index { rows.remove(at: index) }
-                rows.append(Read(session: session, request: request, run: run, at: Date(),
-                                 final: final, textDigest: digest, delivered: nil, deliveredBytes: coverage))
-                try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(Array(rows.suffix(2048))), to: file)
-            } catch {
-                RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "contacts.reply_read", owner: url(dataRoot).path,
-                    words: """
-                        The reply was fetched, but its read record could not be saved: \(error.localizedDescription). Do not fetch it again to repair this \
-                        record.
-                        """,
-                    tap: ToolFailureError.fileRepairInstruction(url(dataRoot), shape: "Preserve the Read array and repair its read/write access."))
+                try put(Read(session: session, request: request, run: run, at: Date(), final: final, textDigest: digest,
+                             delivered: nil, deliveredBytes: coverage), in: db)
             }
+        } catch {
+            nativeLog("ContactReplyReads: a fetched reply was not marked read; it may be told again: %@", error.localizedDescription)
         }
     }
 }

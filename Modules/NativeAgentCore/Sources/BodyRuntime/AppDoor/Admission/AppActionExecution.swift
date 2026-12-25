@@ -49,6 +49,7 @@ public struct AppActionExecution: Sendable {
     public var verifyingActCorner: SenseCorner?
     public var senseAct = false
     public var retainBrowserRead: (@Sendable (BrowserVisibleCapture) -> Void)?
+    var paneDesign: AppToolExecutor.HeldDesigns.Design?
     public var localImageSink: LocalToolImage.Sink?
     var anatomyScrub: (@Sendable () async -> OwnedProgramExecution.AnatomyScrub)?
     public init(invocation: ChatToolInvocation, deadlines: OperationDeadlines, turnWork: ChatTurnWork) {

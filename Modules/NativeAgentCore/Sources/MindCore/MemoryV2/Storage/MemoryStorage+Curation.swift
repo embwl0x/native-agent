@@ -5,7 +5,7 @@ import PersistenceCore
 // Blueprint: | `MemoryStorage+Curation.swift` | Paged memory curation, standing candidates, filtering and status counts |
 
 extension MemoryStorage {
-    private static let missingRoots = "coalesce(json_array_length(metadata_json, '$.\(MemoryRoot.key)'), 0) = 0"
+    static let missingRoots = "coalesce(json_array_length(metadata_json, '$.\(MemoryRoot.key)'), 0) = 0"
 
     func listMemoryRecords(kind: String?, standingOnly: Bool = false) async throws -> [MemoryRecord] {
         try await dbPool.read { db in
@@ -27,28 +27,11 @@ extension MemoryStorage {
         }
     }
 
-    package func activeMemoryDueDates() async throws -> [Date] {
-        try await dbPool.read { db in
-            try Row.fetchAll(db, sql: """
-                SELECT \(Self.memoryProjectionColumns) FROM memories
-                WHERE status = 'active' AND CASE WHEN json_valid(metadata_json) THEN
-                    \(Self.missingRoots) OR json_type(metadata_json, '$.\(MemoryDueDateStamp.dueAtKey)') IS NOT NULL
-                ELSE 1 END
-                ORDER BY created_at DESC
-                """).compactMap { row in
-                let memory = try Self.decodeMemoryProjection(row)
-                guard MemoryLifecycle.isRecallEligible(memory.lifecycle) else { return nil }
-                return MemoryDueDateStamp.dueAt(in: memory.metadata)
-            }
-        }
-    }
-
     public func listMemories(
         persona: String? = nil,
         status: String? = "active",
         limit: Int? = nil,
-        keepingGraduated: Bool = false,
-        pinnedOnly: Bool = false
+        keepingGraduated: Bool = false
     ) async throws -> [StoredMemory] {
         try await dbPool.read { db in
             var sql = "SELECT * FROM memories WHERE 1=1"
@@ -59,7 +42,6 @@ extension MemoryStorage {
                 sql += " AND (lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)"
                     + (keepingGraduated ? " OR lifecycle = '\(MemoryLifecycle.graduated)')" : ")")
             }
-            if pinnedOnly { sql += " AND json_extract(metadata_json, '$.pinned') = 1" }
             sql += " ORDER BY created_at DESC"
             if let limit { sql += " LIMIT ?"; args.append(limit) }
             let rows = try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
@@ -70,7 +52,7 @@ extension MemoryStorage {
     public static func isRecoverable(_ record: MemoryRecord) -> Bool {
         let lifecycle = MemoryLifecycle.normalized(record.lifecycle)
         return lifecycle == MemoryLifecycle.corrected || lifecycle == MemoryLifecycle.graduated
-            || (record.status == "archived" && MemoryLifecycle.isRecallEligible(lifecycle))
+            || (record.status == "archived" && MemoryLifecycle.isRecallEligible(lifecycle)) || record.hasEnded()
     }
 
     public func curationPage(
@@ -83,23 +65,14 @@ extension MemoryStorage {
             let order = "created_at COLLATE memory_curation_order \(direction), id COLLATE memory_curation_order \(direction)"
             let pinFilter = pinned == true ? "WHERE json_type(metadata_json, '$.pinned') = 'true'" : ""
             let cursor = try Row.fetchCursor(db, sql: """
-                SELECT id, persona_id, created_at, status, lifecycle, metadata_json, valid_from, valid_to
+                SELECT \(Self.memoryListingColumns)
                 FROM memories \(pinFilter) ORDER BY \(order)
                 """)
-            var ids: [String] = []
+            var chosen: [StoredMemory] = []
             var total = 0
             var start = afterKey == nil ? offset : 0
             while let row = try cursor.next() {
-                let stored = try StoredMemory(
-                    id: row.decode(forColumn: "id"), content: "",
-                    personaId: row.decode(forColumn: "persona_id"),
-                    createdAt: row.decode(forColumn: "created_at"),
-                    status: row.decode(forColumn: "status"),
-                    lifecycle: row.decode(forColumn: "lifecycle") ?? MemoryLifecycle.confirmed,
-                    validFrom: row.decode(forColumn: "valid_from"),
-                    validTo: row.decode(forColumn: "valid_to"),
-                    metadata: Self.decodeMetadata(row.decode(forColumn: "metadata_json"))
-                )
+                let stored = try Self.decodeMemoryListing(row)
                 try Self.validateTemporalEvidence(stored)
                 let record = MemoryRecord(stored: stored)
                 guard archived ? Self.isRecoverable(record)
@@ -120,15 +93,21 @@ extension MemoryStorage {
                     start += 1
                     continue
                 }
-                if index >= start, ids.count < limit { ids.append(record.id) }
+                if index >= start, chosen.count < limit { chosen.append(stored) }
             }
-            let records = try ids.isEmpty ? [] : Row.fetchAll(db,
-                sql: """
-                    SELECT \(Self.memoryProjectionColumns) FROM memories
-                    WHERE id IN (\(ids.map { _ in "?" }.joined(separator: ","))) ORDER BY \(order)
-                    """,
-                arguments: StatementArguments(ids)
-            ).map(Self.decodeMemoryProjection).map(MemoryRecord.init(stored:))
+            guard !chosen.isEmpty else { return ([], total, start) }
+            let ids = String(decoding: try JSONEncoder().encode(chosen.map(\.id)), as: UTF8.self)
+            let selected = try Row.fetchCursor(db, sql: """
+                WITH page AS (SELECT key AS position, value AS chosen_id FROM json_each(?))
+                SELECT position, \(Self.memoryDetailColumns)
+                FROM page CROSS JOIN memories ON memories.id = page.chosen_id ORDER BY position
+                """, arguments: [ids])
+            var records: [MemoryRecord] = []
+            while let row = try selected.next() {
+                let position = try row.decode(Int.self, forColumn: "position")
+                let result = try Self.decodeMemoryWithRoots(row, listing: chosen[position])
+                records.append(MemoryRecord(stored: result.memory))
+            }
             return (records, total, start + records.count)
         }
     }

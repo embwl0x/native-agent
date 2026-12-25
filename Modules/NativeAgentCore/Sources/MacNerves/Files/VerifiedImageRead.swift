@@ -1,65 +1,78 @@
-import CoreFoundation
 import Foundation
 import CoreGraphics
 import ImageIO
+import NativeAgentShared
 import PersistenceCore
 import UniformTypeIdentifiers
 import NativeAgentCore
-import Darwin
-// Blueprint: | `VerifiedImageRead.swift` | `VerifiedImageRead`: verified file/Chrome bytes; metadata never claims pixel delivery |
+// Blueprint: | `VerifiedImageRead.swift` | `VerifiedImageRead`: verified file/Chrome bytes and the same locally recognized words for files and chat without vision |
 
 
 public enum VerifiedImageRead {
 
-    static let imageExtensions: Set<String> = [
-        "png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "tif", "tiff", "bmp",
-    ]
+    package static func imageMIME(forExtension ext: String) -> String? {
+        let kind = ChatAttachmentTypeResolver.anyTypeAndMime(forExtension: ext)
+        return kind.type == "image" ? kind.mime : nil
+    }
 
     static func isImagePath(_ url: URL) -> Bool {
-        imageExtensions.contains(url.pathExtension.lowercased())
+        imageMIME(forExtension: url.pathExtension) != nil
+    }
+
+    private static func sequence(_ data: Data) -> (count: Int, unit: String)? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return Sight.sequence(source)
+    }
+
+    package static func attachment(_ data: Data, within limit: PictureLimit) async throws -> LocalToolImage.Picture? {
+        guard sequence(data) != nil else { return LocalToolImage.picture(data, within: limit) }
+        let sight = try await Sight.look(image: data, at: nil, area: Sight.whole, side: limit.side, interval: nil,
+                                         maximumPixels: LocalToolImage.sourceMaximumPixels)
+        return LocalToolImage.picture(sight.image, points: .infinity, within: limit)
+    }
+
+    static func recognized(_ image: CGImage) async throws -> (text: String, redacted: Bool, truncated: Bool, status: String) {
+        let lines = try await MacAppWindowText.recognize(image: image)
+        let text = lines.map { $0.text.display ?? "[redacted]" }.joined(separator: "\n")
+        return (String(text.prefix(connectorResultMaxChars)), lines.contains { $0.text.secret }, text.count > connectorResultMaxChars,
+                lines.isEmpty ? "no recognized text" : "recognized text")
+    }
+
+    package static func attachmentWords(_ data: Data) async throws -> String? {
+        guard let drawn = LocalToolImage.thumbnail(data) else { return nil }
+        let read = try await recognized(drawn.pixels)
+        let scope = drawn.sequence.map { ", \($0.unit) 1 of \($0.count) only" } ?? ""
+        let heading = "Picture unseen, \(read.status)\(scope)" + (read.truncated ? ", excerpt" : "")
+        return read.text.isEmpty ? heading : EvidenceFrame.framed(heading + " (data)", read.text)
     }
 
     public static func deliver(data: Data, name: String, sink: LocalToolImage.Sink?,
-                               readText: ((CGImage, [String: JSONValue]) -> JSONValue)?) -> JSONValue {
-        guard !data.isEmpty, data.count <= LocalToolImage.maximumBytes else {
-            return LocalToolImage.failure("Image must be a nonempty regular file of at most 8 MiB.")
+                               sequence: (() -> JSONValue)? = nil, readText: ((CGImage, [String: JSONValue]) -> JSONValue)?) -> JSONValue {
+        guard !data.isEmpty, data.count <= LocalToolImage.sourceMaximumBytes else {
+            return LocalToolImage.failure("Image must be a nonempty regular file of at most \(LocalToolImage.sourceMaximumBytes / (1024 * 1024)) MiB.")
         }
-        guard let thumbnail = LocalToolImage.thumbnail(data, maxPixelSize: 2048) else {
-            return LocalToolImage.failure("Image is unreadable, unsupported, or exceeds the 40-megapixel limit.")
-        }
-        guard sink != nil else {
-            guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let type = CGImageSourceGetType(source) else {
-                return LocalToolImage.failure("Could not read the image's encoded type.")
+        if let sink {
+            if Self.sequence(data) != nil {
+                return sequence?() ?? LocalToolImage.failure("This sequence needs a files.read turn to show its frames or pages.")
             }
-            var metadata: [String: JSONValue] = [
-                "status": .string("ok"), "image_pixels": .bool(false), "read_only": .bool(true),
-                "name": .string(name), "bytes": .int(Int64(data.count)),
-                "type": .string(type as String),
-                "source_width": .int(Int64(thumbnail.sourceWidth)),
-                "source_height": .int(Int64(thumbnail.sourceHeight)),
-            ]
-            if let readText { return readText(thumbnail.pixels, metadata) }
-            metadata["note"] = .string("Verified image metadata only; this call has no image slot. To see the pixels, use files.read on this file from a turn.")
-            return .object(metadata)
+            return LocalToolImage.deliver(data, name: name, sink: sink)
         }
-        let encoded = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-                encoded, UTType.png.identifier as CFString, 1, nil) else {
-            return LocalToolImage.failure("Could not encode image pixels.")
+        guard let drawn = LocalToolImage.thumbnail(data) else {
+            return LocalToolImage.failure(
+                "Image is unreadable, unsupported, or exceeds the \(LocalToolImage.sourceMaximumPixels / 1_000_000)-megapixel limit.")
         }
-        CGImageDestinationAddImage(destination, thumbnail.pixels, nil)
-        guard CGImageDestinationFinalize(destination), encoded.length <= LocalToolImage.maximumBytes else {
-            return LocalToolImage.failure("Encoded image exceeds the 8 MiB delivery limit.")
+        var metadata: [String: JSONValue] = [
+            "status": .string("ok"), "image_pixels": .bool(false), "read_only": .bool(true),
+            "name": .string(name), "bytes": .int(Int64(data.count)),
+            "type": .string(drawn.type.identifier),
+            "source_width": .int(Int64(drawn.sourceWidth)),
+            "source_height": .int(Int64(drawn.sourceHeight)),
+        ]
+        if let sequence = drawn.sequence {
+            metadata["shows"] = .string("Only \(sequence.unit) 1 of \(sequence.count) \(sequence.unit)s is available for OCR.")
         }
-        let reply = ToolResult(LocalToolImage.deliverPNG(
-            encoded as Data, name: name, width: thumbnail.pixels.width, height: thumbnail.pixels.height, sink: sink))
-        guard reply.said("ok"), case .object(var fields) = reply.payload else { return reply.payload }
-        fields["source_width"] = .int(Int64(thumbnail.sourceWidth))
-        fields["source_height"] = .int(Int64(thumbnail.sourceHeight))
-        if let note = fields["note"]?.stringValue {
-            fields["note"] = .string(note + " First frame, oriented and bounded to 2048 pixels.")
-        }
-        return .object(fields)
+        if let readText { return readText(drawn.pixels, metadata) }
+        metadata["note"] = .string("Verified image metadata only; this call has no image slot. To see the pixels, use files.read on this file from a turn.")
+        return .object(metadata)
     }
 }

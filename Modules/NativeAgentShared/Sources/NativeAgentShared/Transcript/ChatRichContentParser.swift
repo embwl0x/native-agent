@@ -36,7 +36,7 @@ public enum ChatRichContentParser {
     }
 
     private static let listMarker = try! NSRegularExpression(
-        pattern: #"^( *)([-+*]|[0-9]{1,9}[.)])[ \t]+(.*)$"#
+        pattern: #"^( *)([-+*]|\p{Nd}{1,9}[.)])[ \t]+(.*)$"#
     )
 
     public static func listRows(_ content: String) -> [ProseRow] {
@@ -44,21 +44,19 @@ public enum ChatRichContentParser {
         for line in content.components(separatedBy: "\n") {
             let expanded = line.replacingOccurrences(of: "\t", with: "    ")
             let ns = expanded as NSString
-            let compact = expanded.filter { !$0.isWhitespace }
-            let isRule = compact.count >= 3 && Set(compact).count == 1
-                && compact.first.map { "-*".contains($0) } == true
+            let trimmed = rows.last?.marker == nil ? "" : expanded.trimmingCharacters(in: .whitespaces)
+            let marks = expanded.lazy.filter { !$0.isWhitespace }
+            let isRule = marks.first.map { mark in
+                (mark == "-" || mark == "*") && marks.prefix(3).count == 3 && marks.allSatisfy { $0 == mark }
+            } ?? false
             if !isRule, let match = listMarker.firstMatch(
                 in: expanded, range: NSRange(location: 0, length: ns.length)
             ) {
                 let token = ns.substring(with: match.range(at: 2))
                 rows.append(ProseRow(marker: "-+*".contains(token) ? "•" : token,
                     indent: match.range(at: 1).length, text: ns.substring(with: match.range(at: 3))))
-            } else if let last = rows.last, last.marker != nil,
-                      !expanded.trimmingCharacters(in: .whitespaces).isEmpty,
-                      !isRule,
-                      !expanded.trimmingCharacters(in: .whitespaces).hasPrefix("#"),
-                      !expanded.trimmingCharacters(in: .whitespaces).hasPrefix(">") {
-                rows[rows.count - 1].text += "\n" + expanded.trimmingCharacters(in: .whitespaces)
+            } else if rows.last?.marker != nil, !trimmed.isEmpty, !isRule, !trimmed.hasPrefix("#"), !trimmed.hasPrefix(">") {
+                rows[rows.count - 1].text += "\n" + trimmed
             } else if rows.last?.marker == nil, !rows.isEmpty {
                 rows[rows.count - 1].text += "\n" + line
             } else {

@@ -6,7 +6,7 @@ import NativeAgentCore
 import NativeAgentShared
 import DeskCore
 import PersistenceCore
-// Blueprint: | `ConnectorFace+Agents.swift` | Connectors' agent rows: contact doors, their threads and the user's send; Connect, Test and Disconnect ask in a new Mac chat; a read never discovers; each row is a door call, and the agent verbs no other verb runs run here |
+// Blueprint: | `ConnectorFace+Agents.swift` | Connectors' agent rows: each agent once, whether we can reach each other, what was last said and what became of it if it was mine (or that this one's history could not be read, and why), opening its live thread (`page:home/agent/<id>`), its route and proof in `agent-connection:<id>`, and the user's send; Connect, Test and Disconnect ask in a new Mac chat; a read never discovers; each row is a door call, and the agent verbs no other verb runs run here |
 
 @MainActor public protocol AgentContactsFaceHost {
     func askInNewChat(_ words: String) async throws -> String
@@ -14,62 +14,77 @@ import PersistenceCore
 
 extension NativeAgentEngine {
     var agentFacePaths: [URL] {
-        ["agents/peers.json", "agents/conversations.json", "agents/discovery.json", "agents/recipes/", "agents/local-health.json", "chat/sessions.json"]
+        ["agents/peers.json", AgentConversationStore.relativePath, "agents/discovery.json", "agents/recipes/", "agents/local-health.json", "chat/sessions.json"]
             .map { dataRoot.appendingPathComponent($0) }
+    }
+
+    static let agentConnection = "agent-connection:"
+
+    @MainActor func agentConnectionText(_ item: String) throws -> String? {
+        guard item.hasPrefix(Self.agentConnection) else { return nil }
+        let row = try contactRow(String(item.dropFirst(Self.agentConnection.count)))
+        return row.connection(historyFailure: contactThreads.contactRefreshError
+            .map { "Our history could not be read: " + NativeAppSecretRedactor.redactText($0) } ?? contactThreads.unread[row.id])
     }
 
     static let agentFaceNotifications = [ChatGPTDotIPCTransport.DidChange.name, ContactThreadReadouts.ContactsDidChange.name]
 
-    @concurrent func agentFace() async -> (rows: [PartFace.Row], sections: [PartFace.Section]) {
-        let root = dataRoot
-        let threads: [MobileAgentThread]?
-        let threadsFailure: String?
-        do {
-            threads = try await contactThreads.mobileThreads()
-            threadsFailure = nil
-        } catch {
-            threads = nil
-            threadsFailure = error.localizedDescription
+    @concurrent func agentFace() async throws -> [PartFace.Section] {
+        let state = await MainActor.run {
+            (error: contacts.loadError, loaded: contacts.loaded, doors: contacts.doors,
+             threads: (contacts: contactThreads.contacts, lines: contactThreads.lines, unread: contactThreads.unread,
+                       flights: contactThreads.latestFlights, waiting: contactThreads.waiting, failure: contactThreads.contactRefreshError))
         }
-        let state = await MainActor.run { (error: contacts.loadError, loaded: contacts.loaded, doors: contacts.doors) }
+        if let error = state.error {
+            throw PartCallError(code: "contacts_unavailable", message: AgentPeerStore(dataRoot: dataRoot).fileURL.path + ": " + error)
+        }
+        guard state.loaded else { throw PartFaces.StillReading() }
         let primary = state.doors.filter(\.primary)
-        var rows: [PartFace.Row] = []
-        if let error = state.error ?? (state.loaded ? nil : threadsFailure) {
-            rows.append(.init(id: "agents.unavailable", title: "The agent address book could not load",
-                detail: AgentPeerStore(dataRoot: root).fileURL.path + ": " + error, tone: .failed,
-                actions: [.init(id: "refresh", label: "Try again", call: .init("agent.refresh"))]))
-        }
-        if state.loaded && state.error == nil && primary.isEmpty {
-            rows.append(.init(id: "agents.none", title: "No agent contacts or supported apps found on this Mac.", tone: .quiet))
-        }
-        rows += primary.map { agentDoorRow($0) }
-        rows.append(.init(id: "agents.look", title: "Look for agents",
-            detail: "Finds A2A cards, MCP settings and ACP programs on this Mac; it may run a program's --help or initialize.",
-            symbol: "magnifyingglass", actions: [.init(id: "discover", label: "Look for agents", call: .init("agent.look"))]))
-        var sections: [PartFace.Section] = []
-        if let threads {
-            if !threads.isEmpty {
-                sections.append(.init(id: "agent-threads", title: "Agent conversations", style: .list, rows: threads.map { agentThreadRow($0) }))
-            }
+        let quiet = primary.isEmpty
+            ? [PartFace.Row(id: "agents.none", title: "No agent contacts or supported apps found on this Mac.", tone: .quiet)] : []
+        let history: AgentHistory = if let failure = state.threads.failure {
+            .unread(NativeAppSecretRedactor.redactText(failure))
         } else {
-            sections.append(.init(id: "agent-threads", title: "Agent conversations", style: .list, rows: [.init(id: "agents.threads-error",
-                title: "Agent conversations could not be read", detail: threadsFailure, tone: .failed)]))
+            .last(state.threads.contacts.reduce(into: [:]) { last, contact in
+                if let reason = state.threads.unread[contact.id] {
+                    last[contact.id] = (reason, nil, nil)
+                    return
+                }
+                let lines = state.threads.lines[contact.id] ?? []
+                guard let line = lines.last else { return }
+                let words = ContactThreadReadouts.firstLine(line.text)
+                guard !words.isEmpty else { return }
+                let speaker = line.byPerson ? "You" : line.fromAgent ? "Me" : contact.name
+                last[contact.id] = (NativeAppSecretRedactor.redactText(speaker + ": " + TodayWords.bounded(words, limit: 160)),
+                                    contact.newest(in: lines, flight: state.threads.flights[contact.id],
+                                                   waiting: state.threads.waiting.contains(contact.id))?.word, line.at)
+            })
         }
-        return (rows, sections)
+        return [.init(id: ConnectorReadiness.connectionsSection, title: ConnectorReadiness.connectionsTitle, style: .list,
+                      rows: quiet + primary.map { agentDoorRow($0, history: history) } + [.init(id: "agents.look", title: "More agents on this Mac",
+            detail: "I look for agents and AI apps I could talk with. I may start one briefly to ask what it can do.",
+            symbol: "magnifyingglass", actions: [.init(id: "discover", label: "Look for agents", call: .init("agent.look"))])])]
     }
 
-    private func agentDoorRow(_ row: AgentContactRow) -> PartFace.Row {
-        var detail = [row.route, row.status]
-        if let contact = row.contact { detail.append("Trusted switch: " + (contact.elevationAllowed ? "on" : "off")) }
-        if row.contact?.readsDesk == true { detail.append("Reads my Desk") }
-        if let last = row.lastExchange { detail.append("Last exchange · " + last) }
-        if let at = row.contact?.provenInboundAt { detail.append("Received a message · " + at) }
-        if let at = row.contact?.provenOutboundAt { detail.append("Sent a message · " + at) }
+    private enum AgentHistory {
+        case last([String: (words: String, standing: String?, at: Date?)])
+        case unread(String)
+    }
+
+    private func agentDoorRow(_ row: AgentContactRow, history: AgentHistory) -> PartFace.Row {
+        var detail = [row.reach], at: String?
+        if row.contact != nil {
+            switch history {
+            case .unread(let reason): detail.append("I couldn't read our history. " + reason)
+            case .last(let said):
+                if let last = said[row.id] { detail += [last.words, last.standing].compactMap { $0 }; at = last.at.map(NativeTimestampFormat.plainZulu) }
+            }
+        }
         func ask(_ ask: String) -> PartFace.Call { .init("agent.ask_in_chat", ["agent": .string(row.id), "ask": .string(ask)]) }
         var actions = [PartFace.Action(id: "connect", label: "Connect", role: .primary, doors: ["mac"], call: ask("connect"))]
         if row.contact != nil {
             actions = row.repliesOnly ? [] : [PartFace.Action(id: "test", label: "Send a test message", doors: ["mac"], call: ask("test"))]
-            if let contact = row.contact, AgentPeerStore.hostRowID(contact.endpoint) != nil {
+            if row.reconnects {
                 actions.insert(.init(id: "reconnect", label: "Reconnect", doors: ["mac"], call: ask("connect")), at: 0)
             }
             actions.append(PartFace.Action(id: "disconnect", label: "Disconnect agent", doors: ["mac"], call: ask("disconnect")))
@@ -95,44 +110,19 @@ extension NativeAgentEngine {
         var table: [PartFace.Row] = []
         if let contact = row.contact, contact.canReadTable {
             let on = contact.readsDesk == true
-            let about = "At my table, \(row.displayName) reads my Desk and the pieces on it through its own connection. It changes nothing; it asks me."
+            let about = "It can look at my Desk and the pieces on it. It changes nothing itself; it asks me."
             table.append(.init(id: "agent-desk:" + contact.id, title: "Reads my Desk",
                 detail: contact.lastRead.map { about + "\nLast " + $0.words(desk: "my Desk") } ?? about,
                 control: .toggle(on, confirm: on ? nil : "Let \(row.displayName) read my Desk and the pieces on it?",
                                  call: settingSetCall("agent.reads_desk_" + contact.id))))
         }
-        let nested = setup + table
-        return .init(id: "agent:" + row.id, title: row.displayName, detail: detail.joined(separator: "\n"), value: row.pillWord,
-            symbol: "person.2", tone: row.state == .connected ? .live : setup.isEmpty ? nil : .attention, actions: actions,
-            rows: nested.isEmpty ? nil : nested)
-    }
-
-    private func agentThreadRow(_ thread: MobileAgentThread) -> PartFace.Row {
-        let agent = thread.agent
-        let when = agent.lastActivityAt.flatMap { $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
-        var detail = [agent.via]
-        if !agent.status.isEmpty { detail.append(agent.status) }
-        if !agent.lastExchange.isEmpty { detail.append(agent.lastExchange) }
-        if let restriction = agent.sendRestriction { detail.append(restriction) }
-        return PartFace.Row(id: "agent-send:" + agent.id, title: agent.name, detail: detail.joined(separator: "\n"),
-            value: agent.stateLine ?? "State not reported", at: when.map { $0.formatted(.iso8601) }, symbol: "bubble.left.and.bubble.right",
-            open: "page:connectors/agent-thread:" + agent.id,
-            control: agent.sendRestriction == nil
-                ? .field("", placeholder: "Message " + agent.name, call: .init("agent.send", ["agent": .string(agent.id)])) : nil)
-    }
-
-    @MainActor func agentThreadDocument(_ agent: String) async throws -> String {
-        let threads = try contactThreads.mobileThreads()
-        guard let thread = threads.first(where: { $0.agent.id == agent }) else {
-            throw PartCallError(code: "stale_row", message: "That conversation is no longer listed. Read Connectors again.")
+        var nested = setup + table
+        if row.contact != nil || row.address != nil {
+            nested.append(.init(id: Self.agentConnection + row.id, title: row.contact == nil ? "Where it is" : "How we're connected", open: "page:connectors/" + Self.agentConnection + row.id))
         }
-        var lines = [thread.agent.name + " · " + thread.agent.via]
-        if thread.lines.isEmpty { lines.append("No exchanges yet.") }
-        lines += thread.lines.map { line in
-            Date(timeIntervalSince1970: line.at).formatted(date: .abbreviated, time: .shortened) + " · " + line.speaker + "\n" + line.text
-        }
-        if thread.truncated { lines.append("Showing recent excerpts. The full conversation remains on the Mac.") }
-        return lines.joined(separator: "\n\n")
+        return .init(id: "agent:" + row.id, title: row.displayName, detail: detail.joined(separator: "\n"), value: row.pillWord, at: at,
+            symbol: "person.2", tone: row.state == .connected ? .live : setup.isEmpty ? nil : .attention,
+            open: row.contact == nil ? nil : "page:home/agent/" + row.id, actions: actions, rows: nested.isEmpty ? nil : nested)
     }
 
     @MainActor func agentsRefresh() async throws -> String? {
@@ -165,6 +155,10 @@ extension NativeAgentEngine {
         let agent = JSONValue.trimmedScalarTextOrEmpty(input["agent"])
         let text = JSONValue.trimmedScalarTextOrEmpty(input["value"])
         let named = JSONValue.trimmedScalarTextOrEmpty(input["session"])
+        let message = JSONValue.trimmedScalarTextOrEmpty(input["message_id"])
+        guard message.isEmpty || ContactThread.isMessageID(message) else {
+            throw PartCallError(code: "bad_value", message: "message_id is 1 to 128 letters, numbers and dashes. Nothing was sent.")
+        }
         guard !text.isEmpty, text.count <= 16_000 else {
             throw PartCallError(code: "bad_value", message: "A message to an agent is between 1 and 16,000 characters. Nothing was sent.")
         }
@@ -182,17 +176,22 @@ extension NativeAgentEngine {
         }
         return { [self] in
             let sent = await sendContactMessage(agent: row.id, text: text, session: session, root: dataRoot,
-                                                turn: turn.with(\.session, session))
-            let response = if let reason = sent.failure {
-                Self.connectionsFailure(PartCallError(code: "send_failed", message: reason), verb: "agent_send")
-            } else { JSONValue.object(["status": .string("ok"), "detail": .string("Message accepted.")]) }
-            guard case .object(var result) = response else { return response }
-            if let facts = sent.receipt?.objectValue?["message_facts"] {
+                                                turn: turn.with(\.session, session), messageID: message.isEmpty ? nil : message)
+            var receipt = sent.receipt?.objectValue
+            if receipt?["exchange"] == nil, let message = receipt?["message_facts"]?.objectValue?["id"] { receipt?["exchange"] = message }
+            let facts = receipt?["message_facts"]
+            var result: [String: JSONValue]
+            if let failure = sent.failure {
+                result = Self.connectionsFailure(failure, verb: "agent_send").objectValue ?? [:]
                 result["message_facts"] = facts
-                result["pageSettlement"] = .object(["committed": .array([
-                    .object(["id": .string("message_facts"), "value": facts])
-                ])])
+            } else {
+                do { result = try SentToAgent(detail: "Message accepted.", messageFacts: facts).answer(status: "ok").objectValue ?? [:] }
+                catch { return Self.connectionsFailure(error, verb: "agent_send") }
             }
+            let kept = ["message_facts", "exchange"].compactMap { id in
+                receipt?[id].map { JSONValue.object(["id": .string(id), "value": $0]) }
+            }
+            if !kept.isEmpty { result["page_settlement"] = .object(["committed": .array(kept)]) }
             return .object(result)
         }
     }
@@ -242,4 +241,9 @@ extension NativeAgentEngine {
         }
         return session
     }
+}
+
+struct SentToAgent: DoorAnswer {
+    let detail: String
+    let messageFacts: JSONValue?
 }

@@ -1,32 +1,31 @@
 import NativeAgentCore
 import SenseCore
 import MindCore
-import MacNerves
 import DeskCore
 import Foundation
 import Observation
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `DeskFacade.swift` | Publish checked Desk board revisions, live updates and waiting counts |
+// Blueprint: | `DeskFacade.swift` | Publish checked Desk board revisions and live updates; the face is told of each it did not itself ask for (`facePage`); a change of what waits on the user reads only the overview again |
 
 @MainActor
 @Observable
 public final class DeskFacade {
+    struct PageRead: BodySignal {}
+
     public nonisolated let dataRoot: URL
     public nonisolated let vetoHandler: PursuitVeto
-    private nonisolated let inbox: InboxFacade
-    private nonisolated let approvals: ApprovalsFacade
+    private nonisolated let waiting: WaitingList
     private nonisolated let bots: BotRunnerScheduler
 
     public private(set) var times: [OneClock.Time] = []
     public private(set) var timesFeedState: ClockFeedState?
     @ObservationIgnored private lazy var timesRead = LatestRead()
 
-    public nonisolated init(dataRoot: URL, inbox: InboxFacade, approvals: ApprovalsFacade, bots: BotRunnerScheduler) {
+    public nonisolated init(dataRoot: URL, waiting: WaitingList, bots: BotRunnerScheduler) {
         self.dataRoot = dataRoot
         self.vetoHandler = PursuitVeto(dataRoot: dataRoot)
-        self.inbox = inbox
-        self.approvals = approvals
+        self.waiting = waiting
         self.bots = bots
     }
 
@@ -36,9 +35,8 @@ public final class DeskFacade {
 
 
     public var board: DeskBoardRead { page.board ?? DeskBoardRead() }
-    public var paletteSearch: (items: [DeskItem], error: String?) {
-        let board = self.board
-        return (Array(board.items.sorted { $0.updatedAt > $1.updatedAt }.prefix(40)), board.deskError)
+    public var paletteSearch: (items: [DeskItem], active: Set<String>, error: String?) {
+        (page.items, Set(DeskPageContent.active(page.boardItems).map(\.handle)), page.deskUnavailable ?? liveUpdateError)
     }
     public private(set) var page = DeskPageSnapshot.empty
     public var faceItem: String? {
@@ -49,12 +47,7 @@ public final class DeskFacade {
     }
     @ObservationIgnored public private(set) var faceSelectionRevision = UUID()
     @ObservationIgnored var faceDidChange: (@MainActor () -> Void)?
-    private var availableOverview: WorkOverview? {
-        guard let overview = page.overview, overview.unavailable.isEmpty else { return nil }
-        return overview
-    }
-    public var ownerWaitingCount: Int? { availableOverview?.needsYouCount }
-    public var ownerWaitingKinds: [WorkOverviewReference.Kind: Int]? { availableOverview?.needsYouCounts }
+    @ObservationIgnored private var faceAsks = 0
     public private(set) var readCount = 0
     public private(set) var liveUpdateError: String?
     private struct RefreshSlot: Sendable {
@@ -70,7 +63,9 @@ public final class DeskFacade {
     @ObservationIgnored private var watcher: FileChangeWatcher?
     @ObservationIgnored private var busTask: Task<Void, Never>?
     @ObservationIgnored private var experienceTask: Task<Void, Never>?
-    @ObservationIgnored private var inboxTask: Task<Void, Never>?
+    @ObservationIgnored private var waitingTask: Task<Void, Never>?
+    @ObservationIgnored private var overviewOwed = false
+    @ObservationIgnored private var readingOverview = false
     @ObservationIgnored private var clockTask: Task<Void, Never>?
     @ObservationIgnored private var watchedPaths: Set<URL> = []
 
@@ -87,11 +82,18 @@ public final class DeskFacade {
         return await refreshPage()
     }
 
+    func facePage() async -> DeskPageSnapshot {
+        faceAsks += 1
+        defer { faceAsks -= 1 }
+        _ = await loadPage()
+        return page
+    }
+
     private nonisolated func readBoard() async -> (read: DeskBoardRead, circulation: DeskCirculation?) {
         var read = DeskBoardRead()
         read.revision = DeskStore.currentRevision
         let circulation: DeskCirculation?
-        async let deskCirculation = store.readCirculation(at: Date(), locked: true)
+        async let deskCirculation = store.readCirculation(at: Date())
         do {
             let loaded = try await deskCirculation
             read.deskState = loaded.state
@@ -102,53 +104,46 @@ public final class DeskFacade {
         }
         do { read.agentJobs = .rows(try AgentJobStore(dataRoot: dataRoot).jobs()) }
         catch { read.agentJobs = .failed(error) }
-        let overview = await loadOverview(read)
-        read.overview = overview.overview
-        read.approvals = overview.approvals
-        read.inbox = overview.inbox
-        return (read, circulation)
+        return (await overviewed(read), circulation)
     }
 
-    private nonisolated func loadOverview(_ board: DeskBoardRead) async -> (
-        overview: WorkOverview,
-        approvals: Result<[ApprovalRecord], Error>,
-        inbox: Result<[NativeAgentShared.InboxItemRecord], Error>
-    ) {
-        async let approvalsRead = self.approvals.list()
-        async let inboxRead = self.inbox.list()
+    @concurrent private nonisolated func overviewed(_ board: DeskBoardRead) async -> DeskBoardRead {
+        var board = board
+        let waiting = await self.waiting.current()
         var unavailable: [String] = []
         if let reason = board.deskError { unavailable.append("Desk: \(reason)") }
         if let reason = board.agentJobs.unavailableReason { unavailable.append("Jobs: \(reason)") }
-        var approvalRows: [ApprovalRecord] = []
-        var inboxRows: [NativeAgentShared.InboxItemRecord] = []
-        let approvals: Result<[ApprovalRecord], Error>
-        let inbox: Result<[NativeAgentShared.InboxItemRecord], Error>
         var experiences: [Experience] = []
         do { experiences = try await ExperienceStore.at(dataRoot).projection() }
         catch { unavailable.append("Experiences: \(Self.loadFailure(error))") }
-        do {
-            approvalRows = try await approvalsRead
-            approvals = .success(approvalRows)
-        } catch {
-            approvals = .failure(error)
-            unavailable.append("Approvals: \(Self.loadFailure(error))")
+        let named = unavailable.map { $0.prefix { $0 != ":" } }
+        unavailable += waiting.face.unavailable.filter { gap in !named.contains(gap.prefix { $0 != ":" }) }
+        board.waiting = waiting
+        board.overview = WorkOverviewRead.project(board: board, waiting: waiting, experiences: experiences, unavailable: unavailable, now: Date())
+        return board
+    }
+
+    private func overviewChanged() async {
+        overviewOwed = true
+        guard !readingOverview else { return }
+        readingOverview = true
+        defer { readingOverview = false }
+        while overviewOwed, activeRefresh == nil, let board = page.board {
+            overviewOwed = false
+            let base = page.id, plan = page.plan
+            let next = await overviewed(board)
+            let out = await whatIsOut(next, plan: plan)
+            guard page.id == base else { overviewOwed = true; continue }
+            page = page.reading(next, out: out)
+            faceDidChange?()
         }
-        do {
-            inboxRows = try await inboxRead
-            inbox = .success(inboxRows)
-        } catch {
-            inbox = .failure(error)
-            unavailable.append("Inbox: \(Self.loadFailure(error))")
-        }
-        return (WorkOverviewRead.project(board: board, approvals: approvalRows,
-            inbox: inboxRows, experiences: experiences, unavailable: unavailable, now: Date()), approvals, inbox)
     }
 
     deinit {
         watcher?.cancel()
         busTask?.cancel()
         experienceTask?.cancel()
-        inboxTask?.cancel()
+        waitingTask?.cancel()
         clockTask?.cancel()
         activeRefresh?.task.cancel()
         queuedRefresh?.task.cancel()
@@ -180,7 +175,6 @@ extension DeskFacade {
         [
             DeskStore(dataRoot: dataRoot).opsPath,
             DeskStore(dataRoot: dataRoot).basePath,
-            ApprovalInbox(root: dataRoot).approvalsPath,
             dataRoot.appendingPathComponent("clock/times.json"),
             PersonRhythm.path(dataRoot),
             UserTurnStamp.url(dataRoot),
@@ -296,6 +290,7 @@ extension DeskFacade {
     private func finishRefresh(_ id: UUID) {
         if activeRefresh?.id == id { activeRefresh = nil }
         if queuedRefresh?.id == id { queuedRefresh = nil }
+        if overviewOwed { Task { await overviewChanged() } }
     }
 
     private func readRevision() async -> DeskPageSnapshot {
@@ -303,9 +298,10 @@ extension DeskFacade {
             await buildRevision()
         } publish: { snapshot in
             page = snapshot
-            faceDidChange?()
+            NotificationCenter.default.post(PageRead())
+            if faceAsks == 0 { faceDidChange?() }
             deadlineTask?.cancel()
-            deadlineTask = snapshot.rows.deadline.map { deadline in
+            deadlineTask = [snapshot.rows.deadline, snapshot.out.next].compactMap { $0 }.min().map { deadline in
                 Task { [weak self] in
                     do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
                     catch { return }
@@ -335,28 +331,27 @@ extension DeskFacade {
             snapshot.nagConfigError = "Reminder settings are unavailable: \(error.localizedDescription). "
                 + "Repair the saved reminder settings before changing them."
         }
-        do {
-            let hour = try await Self.residentHour(dataRoot: dataRoot)
-            snapshot.wanderHour = DeskWanderHourPresentation.state(entry: hour)
-        } catch {
-            snapshot.wanderHour = .line(text: "My hour’s thought record is unavailable. " + error.localizedDescription, symbol: "exclamationmark.triangle")
-        }
         if let circulation = loaded.circulation {
             snapshot.plan = circulation.sequencingPlan(at: snapshot.now)
         }
         snapshot.rows = DeskPageContent.project(snapshot: snapshot, now: snapshot.now)
+        snapshot.out = await whatIsOut(loaded.read, plan: snapshot.plan)
         return snapshot
+    }
+
+    @concurrent private nonisolated func whatIsOut(_ board: DeskBoardRead, plan: DeskSequencing.Plan) async -> WhatIsOut {
+        WhatIsOut.read(board, plan: plan, dataRoot: dataRoot, at: Date())
     }
 
     public func signalRefresh() async { _ = await refresh() }
 
     private func bindLiveUpdates() async -> Bool {
-        if inboxTask == nil {
-            let changes = await ForPerson.at(dataRoot).changes(inboxOnly: true, emitInitial: false)
-            inboxTask = Task { [weak self] in
+        if waitingTask == nil {
+            let changes = await waiting.changes()
+            waitingTask = Task { [weak self] in
                 for await _ in changes {
                     guard !Task.isCancelled else { return }
-                    await self?.signalRefresh()
+                    await self?.overviewChanged()
                 }
             }
         }
@@ -376,7 +371,7 @@ extension DeskFacade {
             experienceTask = Task { [weak self] in
                 for await _ in changes {
                     guard !Task.isCancelled else { return }
-                    await self?.signalRefresh()
+                    await self?.overviewChanged()
                 }
             }
         }
@@ -405,11 +400,4 @@ extension DeskFacade {
         }
     }
 
-}
-
-extension DeskFacade {
-    public nonisolated static func residentHour(dataRoot: URL) async throws -> StudioWanderLane.ThoughtReading? {
-        guard await NativeCognitionRuntime.studioWanderIsInstalled(dataRoot: dataRoot) else { return nil }
-        return try await StudioWanderLane.latestThought(dataRoot: dataRoot)
-    }
 }

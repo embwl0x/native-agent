@@ -14,6 +14,9 @@ public struct SheetTable: Sendable, Equatable {
     public var rows: [Row]
     public let delimiter: Unicode.Scalar
     public let lineEnd: String
+    public let isCutShort: Bool
+
+    public static let readLimit = 24_000_000
 
     private static let delimiters: [String: Unicode.Scalar] = ["csv": ",", "tsv": "\t"]
 
@@ -73,6 +76,7 @@ public struct SheetTable: Sendable, Equatable {
         self.rows = rows
         self.delimiter = delimiter
         self.lineEnd = firstEnd ?? "\n"
+        self.isCutShort = quoted && !quoteRead
     }
 
     public var text: String {
@@ -80,16 +84,39 @@ public struct SheetTable: Sendable, Equatable {
         return rows.map { row in row.fields.map(\.raw).joined(separator: separator) + row.end }.joined()
     }
 
-    public var width: Int { rows.map(\.fields.count).max() ?? 0 }
+    public var width: Int { rows.lazy.map(\.fields.count).max() ?? 0 }
+
+    public static func letters(_ column: Int) -> String {
+        var rest = column, letters = ""
+        repeat {
+            letters = String(UnicodeScalar(UInt8(65 + rest % 26))) + letters
+            rest = rest / 26 - 1
+        } while rest >= 0
+        return letters
+    }
+
+    public func heading(_ column: Int) -> String {
+        let named = rows.first.flatMap { $0.fields.indices.contains(column) ? $0.fields[column].value : nil }?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return named.isEmpty ? "Column " + Self.letters(column) : PartFace.oneLine(named, limit: 40)
+    }
+
+    public func place(row: Int, column: Int) -> String {
+        row == 0 ? "the heading of column " + Self.letters(column) : heading(column) + ", row \(row + 1)"
+    }
 
     public mutating func set(row: Int, column: Int, to value: String) {
         guard rows.indices.contains(row), column >= 0 else { return }
         if rows[row].fields.count <= column {
             rows[row].fields += Array(repeating: Field(value: "", raw: ""), count: column + 1 - rows[row].fields.count)
         }
-        let needsQuotes = value.unicodeScalars.contains { $0 == delimiter || $0 == "\"" || $0 == "\n" || $0 == "\r" }
-            || value.isEmpty && rows[row].fields.count == 1
-        rows[row].fields[column] = Field(value: value, raw: needsQuotes ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value)
+        let raw = Self.encoded(value, delimiter: delimiter, alone: rows[row].fields.count == 1)
+        rows[row].fields[column] = Field(value: value, raw: raw)
+    }
+
+    static func encoded(_ value: String, delimiter: Unicode.Scalar, alone: Bool) -> String {
+        let needsQuotes = value.isEmpty && alone || value.unicodeScalars.contains { $0 == delimiter || $0 == "\"" || $0 == "\n" || $0 == "\r" }
+        return needsQuotes ? "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\"" : value
     }
 
     public mutating func addRow() {
@@ -101,9 +128,8 @@ public struct SheetTable: Sendable, Equatable {
 
     public mutating func addColumn() {
         guard !rows.isEmpty else { return addRow() }
-        let wide = width + 1
-        for index in rows.indices {
-            rows[index].fields += Array(repeating: Field(value: "", raw: ""), count: wide - rows[index].fields.count)
-        }
+        let full = width, blank = Field(value: "", raw: "")
+        for index in rows.indices where rows[index].fields.count == full { rows[index].fields.append(blank) }
+        if rows[0].fields.count <= full { rows[0].fields += Array(repeating: blank, count: full + 1 - rows[0].fields.count) }
     }
 }

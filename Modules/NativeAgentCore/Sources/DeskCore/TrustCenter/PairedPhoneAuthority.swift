@@ -2,10 +2,10 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PairedPhoneAuthority.swift` | Read and check stored phone pairing authority |
+// Blueprint: | `PairedPhoneAuthority.swift` | The paired phones, one kept value, and the check its bytes must pass |
 
 public enum PairedPhoneAuthority {
-    public struct Phone: Codable, Identifiable, Sendable {
+    public struct Phone: Codable, Identifiable, Sendable, Equatable {
         public enum Status: String, Codable, Sendable { case pending, paired, removed }
         public let id: String
         public let publicKey: Data
@@ -21,6 +21,7 @@ public enum PairedPhoneAuthority {
             self.acceptance = acceptance
         }
 
+        public var code: String { NAPairingConfirmation.code(for: id) }
         public var confirmationOwed: Bool { status == .paired && confirmed != true }
     }
 
@@ -28,28 +29,15 @@ public enum PairedPhoneAuthority {
         try read(at: url).filter { $0.status == .paired }.count
     }
 
-    public static func read(at url: URL) throws -> [Phone] {
-        let fm = FileManager.default
-        let attributes: [FileAttributeKey: Any]
-        do { attributes = try fm.attributesOfItem(atPath: url.path) }
-        catch let error as NSError {
-            if error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return [] }
-            throw error
-        }
-        guard attributes[.type] as? FileAttributeType == .typeRegular else { throw unavailable }
-        guard let size = attributes[.size] as? NSNumber, size.int64Value <= 128 * 1024 else {
-            throw unavailable
-        }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: 128 * 1024 + 1) ?? Data()
-        guard data.count <= 128 * 1024 else { throw unavailable }
-        let rows = try JSONDecoder().decode([Phone].self, from: data)
-        guard Set(rows.map(\.id)).count == rows.count,
-              rows.allSatisfy({ $0.publicKey.count == 32 && $0.id == DeviceApprovalSignature.deviceID(publicKey: $0.publicKey) }) else {
-            throw unavailable
-        }
-        return rows
+    public static func read(at url: URL) throws -> [Phone] { try saved(at: url).read() }
+
+    package static func saved(at url: URL) -> Kept<[Phone]> {
+        .at(url, empty: [], form: .json { phones in
+            guard Set(phones.map(\.id)).count == phones.count,
+                  phones.allSatisfy({ $0.publicKey.count == 32 && $0.id == DeviceApprovalSignature.deviceID(publicKey: $0.publicKey) }) else {
+                throw unavailable
+            }
+        })
     }
 
     private static var unavailable: NSError {

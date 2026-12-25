@@ -4,10 +4,9 @@ import NativeAgentCore
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MemoryContext.swift` | `MemoryContext`: canonical records, immutable untrusted-source entities and hashes |
+// Blueprint: | `MemoryContext.swift` | `MemoryContext`: canonical records, untrusted-source entities, and the stamp of what the compiled memories were made from, so only what changed since is read |
 
 private enum NativeMemoryContextProjectionLimits {
-    static let maximumRecords = memoryStoredRowCap
     static let maximumTextUTF8Bytes = 16 * 1_024
     static let maximumTagsPerRecord = 32
     static let maximumTagUTF8Bytes = 128
@@ -65,7 +64,6 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
     let invalidationSourceURL: URL?
     private let dataRoot: URL
 
-    private static let schemaVersion = "memory-context-projection-v6"
     private let memory: MemoryStore
     private let provenanceIndex: MemoryAtomRecordIndex
 
@@ -88,40 +86,74 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
         return source.standardizedFileURL == URL(fileURLWithPath: locator).standardizedFileURL
     }
 
+    private struct MadeFrom: Codable {
+        let build: String
+        let names: [String?]?
+        let trust: String
+        let revision: Int64
+        let unread: [String]
+    }
+
     func compiledProjection(
         previousSources: ContextCompiledSources, touchedMemoryIDs: Set<String>?
     ) async throws -> ContextCompiledProjectionResult {
         guard let storage = await memory.underlyingStorage() else { throw MemoryV2Error.storageUnavailable }
-        let touched = storage.memoryLimit <= NativeMemoryContextProjectionLimits.maximumRecords
-            ? touchedMemoryIDs.map { Set($0.map(Self.normalizedID)) } : nil
-        let records: [StoredMemory]
-        if let touched {
-            records = try await storage.memories(ids: Array(touched), matchingContextIDs: true)
-        } else {
-            records = try await storage.listMemories(persona: nil, status: "active", limit: nil)
-        }
-        let listed = records.filter { $0.status == "active" && MemoryLifecycle.isRecallEligible($0.lifecycle) }
-        let prepared = try Self.prepareUnique(listed, dataRoot: dataRoot)
-        let selected = Array(prepared.sources.prefix(NativeMemoryContextProjectionLimits.maximumRecords))
-        let selectedIDs = Set(selected.map(\.descriptor.id))
-        let checked = touched.map { Set($0.map(Self.sourceID)) }
-        let previousOwnedIDs = checked.map { Set($0.filter { previousSources[$0] != nil }) } ?? Set(previousSources.ids(owner: Self.owner))
-        let removed = previousOwnedIDs.subtracting(selectedIDs).subtracting(prepared.failures.keys)
+        let build = NativeAgentBuildIdentity.current.sourceContentID
+        let names = Result { try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory")) }
+        let namesRead = (try? names.get()).map { [$0.agent, $0.user] }
+        let made = previousSources.madeFrom[Self.owner].flatMap { try? JSONDecoder().decode(MadeFrom.self, from: Data($0.utf8)) }
+            .flatMap { $0.build == build && $0.names == namesRead ? $0 : nil }
+        let previousIDs = Set(previousSources.ids(owner: Self.owner))
+        var principals: [ContextSourceID: Set<String>] = [:]
+        for id in previousIDs { principals[id] = previousSources[id].map(Self.principals) }
+        let owed = Set(made?.unread ?? []).union(previousSources.owed.intersection(previousIDs).compactMap {
+            previousSources[$0].flatMap { Self.recordID(inLocator: $0.descriptor.canonicalLocator) }
+        })
 
-        let changedSources = selected.compactMap { item -> ContextCompiledSource? in
-            if let previous = previousSources[item.descriptor.id],
-               previous.sourceHash == item.sourceHash,
-               previous.descriptor == item.descriptor,
-               previous.atoms.count == 1, previous.atoms[0].embedding == item.atoms[0].embedding { return nil }
-            return item
+        let heldPrincipals = principals.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+        var read = try await storage.contextReading(since: made?.revision, also: owed)
+        var trust = MemoryDataProvenance.reading(dataRoot: dataRoot, read.records.map(\.metadata), principals: Array(heldPrincipals))
+        if let made, made.trust != Self.fingerprint(trust, of: heldPrincipals) {
+            read = try await storage.contextReading(since: nil)
+            trust = MemoryDataProvenance.reading(dataRoot: dataRoot, read.records.map(\.metadata), principals: Array(heldPrincipals))
         }
+        let prepared = try Self.prepareUnique(read.records, passages: read.passages, names: names, trust: trust)
+        let selected = prepared.sources
+        let failures = Dictionary(uniqueKeysWithValues: prepared.failures.map { (Self.sourceID($0.key), $0.value) })
+        let checked = read.ids.map { Set($0.map(Self.sourceID)) }
+        let removed = (checked?.intersection(previousIDs) ?? previousIDs).subtracting(selected.map(\.descriptor.id)).subtracting(failures.keys)
+        for id in removed { principals[id] = nil }
+        for source in selected { principals[source.descriptor.id] = Self.principals(source) }
+
         var result = ContextCompiledProjectionResult(
-            changedSources: changedSources,
+            changedSources: selected.filter { item in
+                guard let previous = previousSources[item.descriptor.id] else { return true }
+                return previous.sourceHash != item.sourceHash || previous.descriptor != item.descriptor
+                    || previous.atoms.count != 1 || previous.atoms[0].embedding != item.atoms[0].embedding
+                    || previous.atoms[0].passages != item.atoms[0].passages
+            },
             removedSourceIDs: removed,
-            sourceFailures: prepared.failures, verifiedSources: selected
+            sourceFailures: failures, verifiedSources: selected
         )
         result.checkedSourceIDs = checked
+        let standing = Self.fingerprint(trust, of: principals.values.reduce(into: Set<String>()) { $0.formUnion($1) })
+        result.madeFrom = try build.map { build in
+            String(decoding: try Self.canonicalEncoder.encode(MadeFrom(build: build, names: namesRead, trust: standing,
+                revision: read.revision, unread: prepared.failures.keys.sorted())), as: UTF8.self)
+        }
         return result
+    }
+
+    private static func principals(_ source: ContextCompiledSource) -> Set<String> {
+        Set(source.atoms.flatMap { $0.memoryRoots ?? [] }.flatMap(\.through)).subtracting([MemoryDataProvenance.unreadableRoots])
+    }
+
+    private static func fingerprint(_ trust: MemoryDataProvenance.TrustRead, of sources: Set<String>) -> String {
+        ContextStableID.digest(parts: sources.sorted().flatMap { source in
+            let principal = trust.principal(source)
+            return [source, principal, String(trust.ownerTrusts(principal)), trust.sourceName(source) ?? "", trust.sourceName(principal) ?? "",
+                    trust.doorName(source.hasPrefix("peer:") ? String(source.dropFirst(5)) : source) ?? ""]
+        })
     }
 
     func verify(_ chosen: [ContextStoredAtom], in generation: ContextStoredGeneration,
@@ -196,6 +228,16 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
         return extras[MemoryStorage.pendingAdmissionKey] == .bool(true)
     }
 
+    static func lessons(among ids: Set<ContextAtomID>, in generation: ContextStoredGeneration) -> Set<String> {
+        Set(ids.compactMap { generation.atoms(id: $0).first }.filter { $0.draft.injectionPolicy == .withAct }.compactMap { atom in
+            recordID(of: atom.draft, in: generation).map { KnowHow.mark($0, text: atom.draft.body) }
+        })
+    }
+
+    static func recordID(of atom: ContextAtomDraft, in generation: ContextStoredGeneration) -> String? {
+        generation.sources(id: atom.sourceID).first.flatMap { recordID(inLocator: $0.descriptor.canonicalLocator) }
+    }
+
     static func recordID(inLocator locator: String) -> String? {
         ContextPersonaSourceNaming.memoryRecord(in: locator).map { String($0.id) }
     }
@@ -212,28 +254,27 @@ struct MemoryContext: ContextCompiledProjectionProvider, Sendable {
 private extension MemoryContext {
     static func prepareUnique(
         _ records: [StoredMemory],
-        dataRoot: URL
-    ) throws -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
+        passages: [String: [MemoryPassage]],
+        names: Result<MemoryRecallQueryExpansion.Names, any Error>,
+        trust: MemoryDataProvenance.TrustRead
+    ) throws -> (sources: [ContextCompiledSource], failures: [String: String]) {
         let grouped = Dictionary(grouping: records, by: { normalizedID($0.id) })
-        let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, records.map(\.metadata))
         var sources: [ContextCompiledSource] = []
-        var failures: [ContextSourceID: String] = [:]
+        var failures: [String: String] = [:]
         for key in grouped.keys.sorted() {
             guard !key.isEmpty, let group = grouped[key], group.count == 1 else { continue }
             do {
-                if let source = try prepare(group[0], dataRoot: dataRoot, trust: trust) { sources.append(source) }
+                if let source = try prepare(group[0], passages: passages[group[0].id] ?? [], names: names, trust: trust) { sources.append(source) }
             } catch is CancellationError { throw CancellationError() }
-            catch {
-                let id = sourceID(key)
-                failures[id] = "Memory projection unavailable: \(error.localizedDescription)"
-            }
+            catch { failures[key] = "Memory projection unavailable: \(error.localizedDescription)" }
         }
         return (sources, failures)
     }
 
     static func prepare(
         _ stored: StoredMemory,
-        dataRoot: URL,
+        passages: [MemoryPassage],
+        names: Result<MemoryRecallQueryExpansion.Names, any Error>,
         trust: MemoryDataProvenance.TrustRead
     ) throws -> ContextCompiledSource? {
         let record = MindCore.MemoryRecord(stored: stored)
@@ -262,9 +303,9 @@ private extension MemoryContext {
         let recallSeedAt = try NativeContextProjectionText.requiredDate(
             record.extras?.objectValue?[MemoryBringBack.originKey] == nil ? first.at : record.createdAt, owner: "memory \(recordID) recall encoding")
         let tags = normalizedTags(record.tags)
-        let provenanceJSON = try String(decoding: canonicalEncoder.encode(roots), as: UTF8.self)
+        let person = MemoryPersonNames.read(metadata: record.extras, evidence: record.evidence, text: record.text)
         let body = presentationBody(
-            embeddingText, record: record, maximumUTF8Bytes: NativeMemoryContextProjectionLimits.maximumTextUTF8Bytes
+            embeddingText, person: person, record: record, maximumUTF8Bytes: NativeMemoryContextProjectionLimits.maximumTextUTF8Bytes
         )
 
         let correction = MemoryRecallScoring.isCorrection(record, tags: tags)
@@ -317,16 +358,18 @@ private extension MemoryContext {
             id: locatorDigest,
             label: record.memoryKind ?? record.layer ?? "memory"
         )]
+        let acts = correction || pinned ? [] : KnowHow.acts(in: record).sorted()
+        entities += acts.map { ContextEntity(kind: ContextEntity.actKind, id: $0, label: $0) }
         for source in MemoryDataProvenance.sources(in: record.extras, trust: trust) {
             entities.append(ContextEntity(kind: "untrusted_source", id: ContextStableID.digest(parts: [source]), label: source))
         }
         entities.append(ContextEntity(
-            kind: "memory_authority",
+            kind: authorityKind,
             id: correction ? "correction" : (pinned ? "pinned" : "adaptive"),
             label: correction ? "explicit correction" : (pinned ? "pinned memory" : "adaptive memory")
         ))
         if case .array(let values)? = record.extras?.objectValue?["context_topics"] {
-            let names = try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory"))
+            let names = try names.get()
             let identities = Set([names.agent, names.user].compactMap { $0 }.map(TextNormalization.lowercaseWords))
             for case .string(let topic) in values.prefix(8) {
                 let clean = topic.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -341,33 +384,6 @@ private extension MemoryContext {
         let confidence = finite(record.confidence) ?? 1
         let importance = finite(record.importance) ?? 0
         let decayState: Double = 1
-        let sourceHash = ContextStableID.digest(parts: [
-            schemaVersion,
-            body,
-            atomKind.rawValue,
-            contentRole.rawValue,
-            authority.rawValue,
-            privacy.rawValue,
-            surfaces.sorted().map(\.rawValue).joined(separator: ","),
-            disclosure.personaID?.trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased() ?? "",
-            String(confidence.bitPattern),
-            String(importance.bitPattern),
-            String(decayState.bitPattern),
-            String(updatedAt.timeIntervalSince1970.bitPattern),
-            String(createdAt.timeIntervalSince1970.bitPattern),
-            String(recallSeedAt.timeIntervalSince1970.bitPattern),
-            tags.joined(separator: "\u{1f}"),
-            provenanceJSON,
-            record.validFrom ?? "",
-            record.validTo ?? "",
-            record.observedAt ?? "",
-            canonicalJSONString(record.evidence) ?? "",
-            canonicalJSONString(record.extras?.objectValue?["context_topics"]) ?? "",
-            entities.filter { $0.kind == ContextCorrectionScope.entityKind }.map(\.label).joined(separator: "\u{1f}"),
-            canonicalJSONString(.object(MemoryDataProvenance.fields(in: record.extras, trust: trust))) ?? "",
-        ] + (body == embeddingText ? [] : [embeddingText]) + (record.validFrom == nil ? [] : ["validity-start"]))
-
         let embedding: ContextEmbedding?
         if let epoch = stored.embeddingEpoch, !epoch.isEmpty,
            let vector = stored.embedding, !vector.isEmpty, vector.allSatisfy(\.isFinite) {
@@ -375,13 +391,15 @@ private extension MemoryContext {
         } else {
             embedding = nil
         }
-        let atom = ContextAtomDraft(
+        let parts = passages.filter { $0.epoch == embedding?.modelFingerprint && $0.content == stored.content }
+            .map { ContextPassage(text: normalizedText($0.text), embedding: ContextEmbedding(modelFingerprint: $0.epoch, values: $0.vector)) }
+        let atom = try ContextAtomDraft(
             id: atomID,
             sourceID: sourceID,
             kind: atomKind,
             headingPath: [],
             sourceRange: ContextSourceRange(utf8Start: 0, utf8End: body.utf8.count),
-            sourceHash: sourceHash,
+            sourceHash: "",
             body: body,
             authority: authority,
             confidence: confidence,
@@ -389,19 +407,20 @@ private extension MemoryContext {
                 createdAt: createdAt, recallSeedAt: recallSeedAt, startsAt: record.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)),
             privacy: descriptor.privacy,
             permittedSurfaces: descriptor.permittedSurfaces,
-            injectionPolicy: .adaptive,
+            injectionPolicy: acts.isEmpty ? .adaptive : .withAct,
             contentRole: contentRole,
             entities: entities,
             memoryRoots: roots,
             triggers: tags,
+            heard: MemoryRecallScoring.heard(in: record.evidence),
+            personSpellings: person,
             activation: importance,
             recentUsefulness: 0,
-            decayState: decayState,
-            embedding: embedding
-        )
+            decayState: decayState
+        ).sealed(embedding: embedding, passages: parts.isEmpty ? nil : parts)
         return ContextCompiledSource(
             descriptor: descriptor,
-            sourceHash: sourceHash,
+            sourceHash: atom.sourceHash,
             atoms: [atom]
         )
     }
@@ -423,12 +442,6 @@ private extension MemoryContext {
         ContextStableID.source(owner: owner, locator: "memory-v2/records/\(ContextStableID.digest(parts: [normalizedID]))")
     }
 
-    static func normalizedText(_ value: String) -> String {
-        value.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     static func normalizedTags(_ values: [String]?) -> [String] {
         let valid = (values ?? []).compactMap { raw -> String? in
             let value = raw.precomposedStringWithCanonicalMapping
@@ -445,7 +458,7 @@ private extension MemoryContext {
     }
 
     static func presentationBody(
-        _ text: String, record: MindCore.MemoryRecord, maximumUTF8Bytes: Int
+        _ text: String, person: [String]?, record: MindCore.MemoryRecord, maximumUTF8Bytes: Int
     ) -> String {
         let warning = MemorySenseProvenance.warning(in: record.extras)
         func day(_ raw: String?) -> String? {
@@ -459,8 +472,9 @@ private extension MemoryContext {
             until.map { "until " + $0 },
             observed.flatMap { $0 == from ? nil : "observed " + $0 },
         ].compactMap { $0 }
-        guard !fields.isEmpty || warning != nil else { return text }
-        let prefix = MemorySenseProvenance.presentation("", metadata: record.extras)
+        let names = MemoryPersonNames.additionalNames(person, in: text, evidence: record.evidence)
+        guard !fields.isEmpty || warning != nil || !names.isEmpty else { return text }
+        let prefix = MemorySenseProvenance.presentation("", metadata: record.extras) + names
             + (fields.isEmpty ? "" : "[" + fields.joined(separator: ", ") + "]\n")
         let prefixBytes = prefix.utf8.count
         guard maximumUTF8Bytes >= prefixBytes else { return text }
@@ -483,12 +497,6 @@ private extension MemoryContext {
         return prefix + excerpt + suffix
     }
 
-    static func canonicalJSONString(_ value: JSONValue?) -> String? {
-        guard let value,
-              let data = try? canonicalEncoder.encode(value) else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
     static var canonicalEncoder: JSONEncoder {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
@@ -504,7 +512,21 @@ private extension MemoryContext {
 }
 
 extension MemoryContext {
+    static func normalizedText(_ value: String) -> String {
+        value.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static let authorityKind = "memory_authority"
+
+    static func isPinned(_ draft: ContextAtomDraft) -> Bool {
+        draft.entities.contains { $0.kind == authorityKind && $0.id == "pinned" }
+    }
+
     static func normalizedRecordID(_ value: String) -> String {
         normalizedID(value)
     }
+
+    static func source(ofRecord id: String) -> ContextSourceID { sourceID(normalizedID(id)) }
 }

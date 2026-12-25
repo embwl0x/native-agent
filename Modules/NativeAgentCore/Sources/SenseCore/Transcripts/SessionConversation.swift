@@ -1,9 +1,8 @@
-import Synchronization
 import Foundation
 import NativeAgentShared
 import PersistenceCore
 
-// Blueprint: | `SessionConversation.swift` | `SessionConversation`: Row-backed kind and stamped index reads |
+// Blueprint: | `SessionConversation.swift` | `SessionConversation`: A conversation's kind and helper, from the live and archived indexes |
 
 public struct SessionConversation: Sendable {
     private let kinds: [String: ChatThreadKind]
@@ -72,7 +71,7 @@ public struct SessionConversation: Sendable {
     package static func checkedRow(_ id: String, dataRoot: URL, matchingTitle: Bool = false) throws -> [String: JSONValue]? {
         let hot = try ChatSessionIndexFile.snapshot(at: dataRoot.appendingPathComponent("chat/sessions.json"))
         if let row = hot.byID[id] { return row }
-        if let row = try ChatSessionRetention.archiveIndexRows(dataRoot: dataRoot).last(where: { $0["id"] == .string(id) }) { return row }
+        if let row = try ArchivedConversations.now(dataRoot: dataRoot).latest[id] { return row }
         guard matchingTitle else { return nil }
         let named = hot.rows.filter { $0["title"]?.stringValue?.caseInsensitiveCompare(id) == .orderedSame }
         return named.count == 1 ? named[0] : nil
@@ -89,64 +88,38 @@ public struct SessionConversation: Sendable {
     }
 
     public static func kind(_ sessionID: String?, dataRoot: URL = defaultDataRoot(), includingArchived: Bool = false) -> ChatThreadKind? {
-        guard let sessionID else { return nil }
-        guard let hot = hotIndex(dataRoot) else { return nil }
-        if let kind = hot.kind(sessionID) { return kind }
-        guard includingArchived, let cold = archivedIndex(dataRoot) else { return nil }
-        return cold.kind(sessionID)
+        try? checkedKind(sessionID, dataRoot: dataRoot, includingArchived: includingArchived)
     }
 
-    private static let parsed = Mutex<[String: (stamp: SnapshotTailOpLog.FileStamp, value: SessionConversation)]>([:])
+    package static func personLink(_ sessionID: String?, dataRoot: URL) -> String? {
+        guard let sessionID, let talks = try? Self(dataRoot: dataRoot), talks.kind(sessionID)?.isPersonConversation == true,
+              !talks.isHelper(sessionID) else { return nil }
+        return "chat:" + sessionID
+    }
 
     private static func checkedHotIndex(_ dataRoot: URL) throws -> SessionConversation {
         try ChatSessionIndexFile.snapshot(at: dataRoot.appendingPathComponent("chat/sessions.json")).sessionConversation
     }
 
     private static func checkedArchivedIndex(_ dataRoot: URL) throws -> SessionConversation {
-        try checkedCached(dataRoot.appendingPathComponent("chat/archive/sessions.jsonl")) { _ in
-            Self(rows: try ChatSessionRetention.archiveIndexRows(dataRoot: dataRoot))
-        }
-    }
-
-    private static func hotIndex(_ dataRoot: URL) -> SessionConversation? {
-        do { return try checkedHotIndex(dataRoot) }
-        catch { return nil }
-    }
-
-    private static func archivedIndex(_ dataRoot: URL) -> SessionConversation? {
-        do { return try checkedArchivedIndex(dataRoot) }
-        catch { return nil }
-    }
-
-    private static func checkedCached(_ file: URL, _ load: (URL) throws -> SessionConversation) throws -> SessionConversation {
-        let key = file.standardizedFileURL.path
-        let before = SnapshotTailOpLog.fileStamp(file)
-        if let before, case .present = before, let hit = parsed.withLock({ $0[key] }), hit.stamp == before {
-            return hit.value
-        }
-        if before == .absent {
-            parsed.withLock { _ = $0.removeValue(forKey: key) }
-        }
-        let value = try load(file)
-        if let before, case .present = before, before == SnapshotTailOpLog.fileStamp(file) {
-            parsed.withLock { $0[key] = (before, value) }
-        }
-        return value
+        try ArchivedConversations.now(dataRoot: dataRoot).conversations
     }
 
     public static func declare(_ sessionID: String, kind: ChatThreadKind, title: String, source: String,
-                               dataRoot: URL, createIfMissing: Bool = true) async throws {
+                               dataRoot: URL, createIfMissing: Bool = true, workOpening: ChatSession.WorkOpening? = nil) async throws {
         let path = dataRoot.appendingPathComponent("chat/sessions.json")
         try await ChatSessionIndexFile.mutate(at: path) { rows in
             if let index = rows.firstIndex(where: { $0["id"] == .string(sessionID) }) {
                 rows[index]["threadKind"] = .string(kind.rawValue)
                 if createIfMissing { rows[index]["source"] = .string(source) }
             } else if createIfMissing {
-                rows.append(["id": .string(sessionID), "title": .string(title), "source": .string(source),
-                             "threadKind": .string(kind.rawValue),
-                             "createdAt": .string(ISO8601DateFormatter().string(from: Date())),
-                             "archived": .bool(false), "messageCount": .int(0),
-                             ChatSessionIndexFile.transcriptGenerationKey: .int(0)])
+                var row: [String: JSONValue] = [
+                    "id": .string(sessionID), "title": .string(title), "source": .string(source), "threadKind": .string(kind.rawValue),
+                    "createdAt": .string(NativeTimestampFormat.plainZulu(Date())), "archived": .bool(false),
+                    "messageCount": .int(0), ChatSessionIndexFile.transcriptGenerationKey: .int(0)
+                ]
+                if let workOpening { row["workOpening"] = try JSONValue.fromEncodable(workOpening) }
+                rows.append(row)
             }
         }
     }

@@ -10,8 +10,7 @@ import AppKit
 
 extension MacSyncEngine {
     func recordProcessed(_ msgId: String) {
-        guard !processedMsgIds.contains(msgId) else { return }
-        processedMsgIds.insert(msgId)
+        guard processedMsgIds.insert(msgId).inserted else { return }
         processedMsgIdsOrdered.append(msgId)
         while processedMsgIdsOrdered.count > processedIdsCap {
             let oldest = processedMsgIdsOrdered.removeFirst()
@@ -27,7 +26,7 @@ extension MacSyncEngine {
 
     func restoreState(generation: UInt64) async -> Bool {
         let dataRoot = sync.dataRoot
-        let inMemory = processedMsgIdsOrdered
+        let inMemory = processedMsgIdsOrdered, startingIDs = processedMsgIds
         let inMemoryDigests = snapshotFileDigests
         let retiringWriter = snapshotWriteInFlight || workActivityPublicationTask != nil
         let cap = processedIdsCap
@@ -51,9 +50,12 @@ extension MacSyncEngine {
             return (processed, digests, digestFailure)
         }
         guard generation == snapshotLifecycleGeneration, !Task.isCancelled else { return false }
-        let completed = processedMsgIdsOrdered.filter { !inMemory.contains($0) }
+        let completed = processedMsgIds.subtracting(startingIDs)
         var ids = restored.0.ids
-        ids.append(contentsOf: completed.filter { !ids.contains($0) })
+        if !completed.isEmpty {
+            let added = completed.subtracting(ids)
+            ids.append(contentsOf: processedMsgIdsOrdered.filter { added.contains($0) })
+        }
         processedMsgIdsOrdered = Self.cappedPreservingMarkers(
             ids, cap: cap, markerIds: restored.0.markerIds.union(completed))
         processedMsgIds = Set(processedMsgIdsOrdered)
@@ -86,12 +88,9 @@ extension MacSyncEngine {
 
     nonisolated static func restoreProcessedIds(
         dataRoot: URL,
-        inMemory: [String] = []
+        inMemory: [String]
     ) -> (ids: [String], unreadable: Bool, message: String?, markerIds: Set<String>) {
-        var ids = inMemory
         var messages: [String] = []
-        func add(_ id: String) { if !ids.contains(id) { ids.append(id) } }
-
         let markers: [String]
         do { markers = try ICloudSyncStatePaths.completedUnarchivedMsgIds(dataRoot: dataRoot) }
         catch {
@@ -100,10 +99,9 @@ extension MacSyncEngine {
                 icloud/completed-unarchived and reconnect the phone.
                 """
             nativeLog("[MacSyncEngine] %@", message)
-            return (ids, true, message, [])
+            return (inMemory, true, message, [])
         }
         if !markers.isEmpty {
-            for id in markers { add(id) }
             messages.append(
                 "\(markers.count) iPhone command(s) completed but could not be filed; they will not be run again."
             )
@@ -112,28 +110,23 @@ extension MacSyncEngine {
         }
 
         let url = ICloudSyncStatePaths.processedIds(dataRoot: dataRoot)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            return (ids, false, messages.isEmpty ? nil : messages.joined(separator: " "), Set(markers))
-        }
+        var stored: [String] = []
+        var unreadable = false
         do {
-            let data = try Data(contentsOf: url)
-            let stored = try JSONDecoder().decode([String].self, from: data)
-            var merged = stored
-            for id in ids where !stored.contains(id) { merged.append(id) }
-            return (merged, false, messages.isEmpty ? nil : messages.joined(separator: " "), Set(markers))
+            stored = try JSONDecoder().decode([String].self, from: Data(contentsOf: url))
+        } catch where isNoSuchFileError(error) {
         } catch {
-            nativeLog("[MacSyncEngine] processed_ids.json UNREADABLE (%@) — keeping %d in-memory id(s); not trusting the empty read",
-                  error.localizedDescription, ids.count)
+            unreadable = true
+            messages.append("I paused iPhone commands because I couldn’t read processed_ids.json (\(error.localizedDescription)).")
             let backup = ICloudSyncStatePaths.processedIdsCorruptBackup(dataRoot: dataRoot)
-            if !FileManager.default.fileExists(atPath: backup.path) {
-                try? FileManager.default.copyItem(at: url, to: backup)
-            }
-            messages.append(
-                "Could not read the processed-command list (\(error.localizedDescription)); "
-                + "iPhone commands may be re-run. The unreadable file was kept as processed_ids.corrupt.json."
-            )
-            return (ids, true, messages.joined(separator: " "), Set(markers))
+            do { try FileManager.default.copyItem(at: url, to: backup) }
+            catch CocoaError.fileWriteFileExists {}
+            catch { messages.append("I couldn’t save a separate copy (\(error.localizedDescription)).") }
+            nativeLog("[MacSyncEngine] %@", messages.joined(separator: " "))
         }
+        var seen = Set<String>()
+        let ids = (stored + inMemory + markers).filter { seen.insert($0).inserted }
+        return (ids, unreadable, messages.isEmpty ? nil : messages.joined(separator: " "), Set(markers))
     }
 
     @discardableResult
@@ -164,7 +157,7 @@ extension MacSyncEngine {
         let url = ICloudSyncStatePaths.completedUnarchivedMarker(dataRoot: dataRoot, msgId: msgId)
         let payload: [String: String] = [
             "msgId": msgId,
-            "completedAt": ISO8601DateFormatter().string(from: Date()),
+            "completedAt": NativeTimestampFormat.plainZulu(Date()),
             "reason": reason,
         ]
         do {
@@ -248,27 +241,38 @@ extension MacSyncEngine {
     }
 
     func readTransaction(id: String) async -> InboxTransactionLookup {
-        guard let transactionDir,
-              let url = InboxActionFileBoundary.jsonURL(
-                in: transactionDir,
-                validatedID: id
-              ) else {
-            return .unreadable
-        }
-        return await Task.detached(priority: .utility) { [url] () -> InboxTransactionLookup in
-            switch Self.coordinatedReadOutcome(at: url) {
-            case .missing:
-                return .absent
-            case .failed:
+        guard InboxActionFileBoundary.isCanonicalUUID(id) else { return .unreadable }
+        return await sync.storage.perform {
+            do { return try Self.savedAct(id).map(InboxTransactionLookup.present) ?? .absent }
+            catch {
+                nativeLog("[MacSyncEngine] Phone action %@ could not be read: %@", id, error.localizedDescription)
                 return .unreadable
-            case .data(let data):
-                guard let record = try? JSONDecoder().decode(
-                    ICloudTransactionRecord.self,
-                    from: data
-                ), Self.isReadableInboxRecord(record, transactionID: id) else { return .unreadable }
-                return .present(record)
             }
-        }.value
+        }
+    }
+
+    private nonisolated static func savedAct(_ id: String) throws -> ICloudTransactionRecord? {
+        guard let row = try Asked.at(PersistenceCore.defaultDataRoot()).row(.act, id.uppercased()) else { return nil }
+        var record: ICloudTransactionRecord = try Asked.value(row.facts)
+        if let answer = row.answer, !answer.isEmpty { record.response = try Asked.value(answer) }
+        guard isReadableInboxRecord(record, transactionID: id) else { throw CocoaError(.fileReadCorruptFile) }
+        return record
+    }
+
+    private nonisolated static func kept(_ record: ICloudTransactionRecord) throws -> Asked.Kept {
+        var facts = record
+        facts.response = nil
+        return Asked.Kept(key: record.id.uppercased(), digest: record.actionDigest, state: record.state,
+                          at: NativeTimestampFormat.parseISO8601FractionalFirst(record.updatedAt) ?? Date(), ages: record.response != nil,
+                          facts: try Asked.text(facts), answer: try record.response.map { try Asked.text($0) })
+    }
+
+    nonisolated static func earlierAct(_ name: String, _ bytes: Data) throws -> Asked.Kept {
+        let record = try JSONDecoder().decode(ICloudTransactionRecord.self, from: bytes)
+        guard record.id.uppercased() == name.uppercased(), isReadableInboxRecord(record, transactionID: record.id) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return try kept(record)
     }
 
     nonisolated static func inboxActionDigest(envelope: Data) -> String? {
@@ -296,13 +300,8 @@ extension MacSyncEngine {
         return record.msgId == msgId && record.actionDigest == digest && record.action == action
     }
 
-    static func inboxActionDidExecute(_ state: String) -> Bool {
+    nonisolated static func inboxActionDidExecute(_ state: String) -> Bool {
         InboxTransactionState(rawValue: state) != .received
-    }
-
-    struct InboxTransactionWrite: Sendable {
-        let url: URL
-        let contents: Data
     }
 
     @discardableResult
@@ -315,133 +314,43 @@ extension MacSyncEngine {
         response: [String: String]? = nil,
         msgId: String? = nil,
         actionDigest: String? = nil,
-        directory: URL? = nil
-    ) async -> InboxTransactionWrite? {
-        guard let transactionDir = directory ?? transactionDir,
-              let url = InboxActionFileBoundary.jsonURL(
-                in: transactionDir,
-                validatedID: id
-              ) else {
-            nativeLog("[MacSyncEngine] Refused transaction write for invalid remote id")
-            return nil
-        }
-        let now = ISO8601DateFormatter().string(from: Date())
-        let written = await Task.detached(priority: .utility) { [id, action, state, attempts, error, response, msgId, actionDigest, url, now] () -> Data? in
-            let existing: ICloudTransactionRecord?
-            switch Self.coordinatedReadOutcome(at: url) {
-            case .missing:
-                existing = nil
-            case .failed:
-                nativeLog("[MacSyncEngine] Ledger row for %@ unreadable; left intact rather than overwritten", id)
-                return nil
-            case .data(let data):
-                guard let decoded = try? JSONDecoder().decode(
-                    ICloudTransactionRecord.self,
-                    from: data
-                ), Self.isReadableInboxRecord(decoded, transactionID: id) else {
-                    nativeLog("[MacSyncEngine] Ledger row for %@ unreadable or unbound; left intact rather than overwritten", id)
-                    return nil
-                }
-                existing = decoded
-            }
-            if let existing {
-                guard existing.action == action,
-                      msgId == nil || msgId == existing.msgId,
-                      actionDigest == nil || actionDigest == existing.actionDigest else {
-                    nativeLog("[MacSyncEngine] Ledger binding collision for %@; existing evidence left intact", id)
-                    return nil
-                }
-            }
-            let record = ICloudTransactionRecord(
-                id: id,
-                direction: "ios_to_mac",
-                action: action,
-                state: state,
-                createdAt: existing?.createdAt ?? now,
-                updatedAt: now,
-                attempts: max(attempts, existing?.attempts ?? 0),
-                lastError: error ?? existing?.lastError,
-                response: response ?? existing?.response,
-                msgId: msgId ?? existing?.msgId,
-                actionDigest: actionDigest ?? existing?.actionDigest
-            )
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-            guard Self.isReadableInboxRecord(record, transactionID: id),
-                  let data = try? encoder.encode(record),
-                  Self.coordinatedWriteReturningError(data: data, to: url) == nil else { return nil }
-            return data
-        }.value
-        guard let written else {
-            nativeLog("[MacSyncEngine] Transaction ledger write failed for %@ (state %@)", id, state)
-            return nil
-        }
-        return InboxTransactionWrite(url: url, contents: written)
-    }
-
-    func releaseUndispatchedInboxAction(_ reservation: InboxTransactionWrite) async {
-        await sync.storage.perform {
-            var coordinationError: NSError?
-            NSFileCoordinator(filePresenter: nil).coordinate(
-                writingItemAt: reservation.url, options: .forReplacing, error: &coordinationError
-            ) { url in
-                do {
-                    guard try Data(contentsOf: url) == reservation.contents else { return }
-                    var record = try JSONDecoder().decode(ICloudTransactionRecord.self, from: reservation.contents)
-                    guard Self.isReadableInboxRecord(record, transactionID: url.deletingPathExtension().lastPathComponent),
-                          record.state == "running" else { return }
-                    record.state = "received"
-                    let encoder = JSONEncoder()
-                    encoder.outputFormatting = [.sortedKeys, .prettyPrinted]
-                    try encoder.encode(record).write(to: url, options: .atomic)
-                } catch {
-                    nativeLog("[MacSyncEngine] Could not release undispatched action reservation: %@", error.localizedDescription)
-                }
-            }
-            if let coordinationError {
-                nativeLog("[MacSyncEngine] Could not coordinate undispatched action release: %@", coordinationError.localizedDescription)
-            }
-        }
-    }
-
-    enum CoordinatedReadOutcome: Sendable {
-        case data(Data)
-        case missing
-        case failed
-    }
-
-    nonisolated static func coordinatedReadOutcome(at url: URL) -> CoordinatedReadOutcome {
-        var outcome: CoordinatedReadOutcome = .failed
-        let coordinator = NSFileCoordinator(filePresenter: nil)
-        var coordError: NSError?
-        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readURL in
+        onlyFrom: String? = nil
+    ) async -> Bool {
+        let now = NativeTimestampFormat.plainZulu(Date())
+        return await sync.storage.perform {
             do {
-                let fd = unsafe Darwin.open(readURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
-                guard fd >= 0 else {
-                    outcome = errno == ENOENT ? .missing : .failed
-                    return
+                let existing = try Self.savedAct(id)
+                guard onlyFrom == nil || onlyFrom == existing?.state else { return false }
+                if let existing {
+                    if state == "running", Self.inboxActionDidExecute(existing.state) { return false }
+                    guard existing.action == action,
+                          msgId == nil || msgId == existing.msgId,
+                          actionDigest == nil || actionDigest == existing.actionDigest else {
+                        nativeLog("[MacSyncEngine] Ledger binding collision for %@; existing evidence left intact", id)
+                        return false
+                    }
                 }
-                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                defer { try? handle.close() }
-                let maximumBytes = 64 * 1_048_576
-                var metadata = stat()
-                guard unsafe fstat(fd, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
-                      metadata.st_size <= maximumBytes else { return }
-                var data = Data()
-                while let chunk = try handle.read(upToCount: min(65_536, maximumBytes + 1 - data.count)),
-                      !chunk.isEmpty {
-                    data.append(chunk)
-                    guard data.count <= maximumBytes else { return }
-                }
-                outcome = .data(data)
+                let record = ICloudTransactionRecord(
+                    id: id,
+                    direction: "ios_to_mac",
+                    action: action,
+                    state: state,
+                    createdAt: existing?.createdAt ?? now,
+                    updatedAt: now,
+                    attempts: max(attempts, existing?.attempts ?? 0),
+                    lastError: error ?? existing?.lastError,
+                    response: response ?? existing?.response,
+                    msgId: msgId ?? existing?.msgId,
+                    actionDigest: actionDigest ?? existing?.actionDigest
+                )
+                guard Self.isReadableInboxRecord(record, transactionID: id) else { throw CocoaError(.fileWriteUnknown) }
+                try Asked.at(PersistenceCore.defaultDataRoot()).save(.act, Self.kept(record))
+                return true
             } catch {
-                outcome = Self.isNoSuchFileError(error) ? .missing : .failed
+                nativeLog("[MacSyncEngine] Phone action %@ could not be saved as %@: %@", id, state, error.localizedDescription)
+                return false
             }
         }
-        if let coordError {
-            outcome = Self.isNoSuchFileError(coordError) ? .missing : .failed
-        }
-        return outcome
     }
 
     public nonisolated static func isNoSuchFileError(_ error: Error) -> Bool {
@@ -457,11 +366,6 @@ extension MacSyncEngine {
             return isNoSuchFileError(underlying)
         }
         return false
-    }
-
-    nonisolated static func coordinatedRead(at url: URL) -> Data? {
-        guard case .data(let data) = coordinatedReadOutcome(at: url) else { return nil }
-        return data
     }
 
     nonisolated static func coordinatedWriteReturningError(data: Data, to url: URL) -> String? {

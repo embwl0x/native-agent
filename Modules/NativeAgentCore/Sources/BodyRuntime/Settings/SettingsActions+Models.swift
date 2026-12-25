@@ -17,25 +17,10 @@ extension SettingsActions {
         }
     }
 
-    @MainActor
-    private static func writeGroupSelection(
-        _ appModel: any SettingsHost,
-        group: ProviderSurfaceGroup,
-        providerID: String,
-        model: String,
-        reasoningEffort: String,
-        serviceTier: String,
-        context: QuietSettingWrite
-    ) async throws {
-        let result = try await writeProviderGroup(appModel, group: group, providerID: providerID,
-            model: model, reasoningEffort: reasoningEffort, serviceTier: serviceTier, clearOverride: false, context: context)
-        context.detail.record("surfaces_changed", .array(result.surfacesChanged.map { .string($0) }))
-    }
-
     @MainActor private static func writeProviderGroup(
         _ appModel: any SettingsHost, group: ProviderSurfaceGroup, providerID: String?,
-        model: String?, reasoningEffort: String?, serviceTier: String?, clearOverride: Bool, context: QuietSettingWrite
-    ) async throws -> ProviderGroupWriteResult {
+        model: String?, reasoningEffort: String?, serviceTier: String?, clearOverride: Bool = false, context: QuietSettingWrite
+    ) async throws {
         do {
             let result = try await appModel.saveProviderGroupSelection(
                 group: group, providerID: providerID, model: model, reasoningEffort: reasoningEffort,
@@ -44,7 +29,7 @@ extension SettingsActions {
             context.detail.record("undo_unavailable", .string("""
                 This receipt's old value does not contain the group's previous model choices; set those choices explicitly to restore them.
                 """))
-            return result
+            context.detail.record("surfaces_changed", .array(result.surfacesChanged.map { .string($0) }))
         } catch let failure as ProviderGroupWriteFailure {
             context.detail.record("surfaces_changed", .null)
             context.detail.record("forward_intent", failure.forwardIntent)
@@ -68,15 +53,12 @@ extension SettingsActions {
             label: label,
             kind: .boolean,
             note: "true: every \(group.title) activity but Chat follows Chat's model; providers.\(group.id)_model gives it its own.",
-            read: { _ in
-                let snapshot = try await ProviderRouter(
-                    dataRoot: PersistenceCore.defaultDataRoot()).checkedRoutingSnapshot()
+            read: { host in
+                let snapshot = try await routingSnapshot(host)
                 return .bool(!hasOwnChoice(snapshot))
             },
             write: { appModel, value, context in
-                let before = try await ProviderRouter(
-                    dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-                ).checkedRoutingSnapshot()
+                let before = try await routingSnapshot(appModel)
                 guard try boolValue(value, label) else {
                     guard hasOwnChoice(before) else {
                         throw QuietSettingError.badValue(
@@ -85,21 +67,13 @@ extension SettingsActions {
                     }
                     return
                 }
-                let result = try await writeProviderGroup(
+                try await writeProviderGroup(
                     appModel, group: group, providerID: nil, model: nil,
                     reasoningEffort: nil, serviceTier: nil, clearOverride: true, context: context
                 )
-                context.detail.record("surfaces_changed", .array(result.surfacesChanged.map { .string($0) }))
             }
         )
     }
-
-    private static let surfacePins: [ProviderSurfaceGroup] = [
-        ProviderSurfaceGroup(id: "telegram", title: "Telegram", members: [.init("telegram", "Telegram")]),
-        ProviderSurfaceGroup(
-            id: "wander_hour", title: "My hour",
-            members: [.init(NativeCognitionRuntime.studioWanderSurface, "My hour")]),
-    ]
 
     private static func providerGroupModel(_ group: ProviderSurfaceGroup) -> QuietSetting {
         QuietSetting(
@@ -108,16 +82,15 @@ extension SettingsActions {
             label: "\(group.title) model",
             kind: .text,
             liveChoices: { host in
-                let held = try await currentPreference(surface: group.surfaces.first ?? group.id)?.model
-                return try await offeredModels(host(), providerID: try await leadProvider(group))
+                let appModel = host()
+                let snapshot = try await routingSnapshot(appModel)
+                let held = snapshot.preferences[group.surfaces.first ?? group.id]?.model
+                return try await offeredModels(appModel, providerID: leadProvider(group, in: snapshot))
                     .filter { ModelSlot.mayHold($0.id, rowOffered: $0.offered, savedInSlot: held) }.map(\.id)
             },
             note: "Covers \(group.surfaces.joined(separator: ", ")). Another account's models need providers.\(group.id)_account first.",
-            read: { _ in
-                guard let preference = try await currentPreference(surface: group.surfaces.first ?? group.id) else {
-                    return .string("")
-                }
-                return .string(preference.model)
+            read: { host in
+                .string(try await routingSnapshot(host).preferences[group.surfaces.first ?? group.id]?.model ?? "")
             },
             write: { appModel, value, context in
                 let model = try stringValue(value, "\(group.title) model")
@@ -126,27 +99,27 @@ extension SettingsActions {
                     throw QuietSettingError.badValue("\(group.title) model takes a model id.")
                 }
                 let lead = group.surfaces.first ?? group.id
-                guard let preference = try await currentPreference(surface: lead) else {
+                let snapshot = try await routingSnapshot(appModel)
+                guard let preference = snapshot.preferences[lead] else {
                     throw QuietSettingError.unavailable("""
                         \(group.title)'s current choice is unavailable. Choose its account, model and controls together in Providers.
                         """)
                 }
-                let providerID = try await leadProvider(group)
+                let providerID = try leadProvider(group, in: snapshot)
                 let effort = preference.reasoningEffort
                 let tier = preference.serviceTier
                 let offered = try await offeredModels(appModel, providerID: providerID)
                 guard !offered.isEmpty else {
                     throw QuietSettingError.unavailable("\(providerID)'s model catalog is unavailable. Refresh it in Providers before changing models.")
                 }
-                if let row = offered.first(where: { $0.id == model }),
-                   !ModelSlot.mayHold(model, rowOffered: row.offered, savedInSlot: preference.model) {
-                    throw QuietSettingError.unavailable(row.refusal ?? ModelSlot.refusal(note: nil, accountName: providerID))
-                }
                 guard let choice = offered.first(where: { $0.id == model }) else {
                     throw QuietSettingError.badValue(
                         "\(model) is not a model \(providerID) offers. \(group.title) model takes one "
                         + "of: \(offered.filter(\.offered).map(\.id).joined(separator: ", ")). For another account's "
                         + "models, set providers.\(group.id)_account first.")
+                }
+                guard ModelSlot.mayHold(model, rowOffered: choice.offered, savedInSlot: preference.model) else {
+                    throw QuietSettingError.unavailable(choice.refusal ?? ModelSlot.refusal(note: nil, accountName: providerID))
                 }
                 guard choice.reasoningCapabilitiesKnown else {
                     throw QuietSettingError.unavailable("""
@@ -164,7 +137,7 @@ extension SettingsActions {
                         \(model) does not support the saved Fast choice. Choose model and controls together in Providers; no setting changed.
                         """)
                 }
-                try await writeGroupSelection(
+                try await writeProviderGroup(
                     appModel, group: group, providerID: providerID, model: model,
                     reasoningEffort: effort, serviceTier: tier, context: context
                 )
@@ -178,23 +151,22 @@ extension SettingsActions {
             page: "providers",
             label: "\(group.title) thinking",
             kind: .choice,
-            liveChoices: { try await groupEfforts(group, $0()) },
-            read: { _ in .string(try await currentPreference(surface: group.surfaces.first ?? group.id)?.reasoningEffort ?? "") },
+            liveChoices: { try await groupEfforts(group, $0()).levels },
+            read: { host in .string(try await routingSnapshot(host).preferences[group.surfaces.first ?? group.id]?.reasoningEffort ?? "") },
             write: { appModel, value, context in
-                let lead = group.surfaces.first ?? group.id
-                guard let preference = try await currentPreference(surface: lead), !preference.model.isEmpty else {
+                let (model, levels) = try await groupEfforts(group, appModel)
+                guard !model.isEmpty else {
                     throw QuietSettingError.unavailable(
                         "\(group.title) has no model chosen yet, so there is no thinking level to set. "
                         + "Set providers.\(group.id)_model first.")
                 }
                 let effort = try effortValue(
-                    value, "\(group.title) thinking", try await groupEfforts(group, appModel),
-                    model: preference.model, modelSetting: "providers.\(group.id)_model")
-                let result = try await writeProviderGroup(
+                    value, "\(group.title) thinking", levels,
+                    model: model, modelSetting: "providers.\(group.id)_model")
+                try await writeProviderGroup(
                     appModel, group: group, providerID: nil, model: nil,
-                    reasoningEffort: effort, serviceTier: nil, clearOverride: false, context: context
+                    reasoningEffort: effort, serviceTier: nil, context: context
                 )
-                context.detail.record("surfaces_changed", .array(result.surfacesChanged.map { .string($0) }))
             }
         )
     }
@@ -206,8 +178,8 @@ extension SettingsActions {
             label: "\(group.title) fast",
             kind: .boolean,
             note: "Only a model with a fast tier can be fast; others read false.",
-            read: { _ in
-                .bool(try await currentPreference(surface: group.surfaces.first ?? group.id)?
+            read: { host in
+                .bool(try await routingSnapshot(host).preferences[group.surfaces.first ?? group.id]?
                     .serviceTier == "priority")
             },
             write: { appModel, value, context in
@@ -233,12 +205,11 @@ extension SettingsActions {
                             """)
                     }
                 }
-                let result = try await writeProviderGroup(
+                try await writeProviderGroup(
                     appModel, group: group, providerID: nil, model: nil,
                     reasoningEffort: nil, serviceTier: enabled ? "priority" : "default",
-                    clearOverride: false, context: context
+                    context: context
                 )
-                context.detail.record("surfaces_changed", .array(result.surfacesChanged.map { .string($0) }))
             }
         )
     }
@@ -260,9 +231,8 @@ extension SettingsActions {
             kind: .choice,
             liveChoices: { try await connectedAccountIDs($0()) },
             note: "Keeps the chosen model, Think and Fast only if the new account supports that exact choice; otherwise choose the full choice in Providers.",
-            read: { _ in
-                let providers = try await ProviderRouter(dataRoot: PersistenceCore.defaultDataRoot())
-                    .activeProvidersForSurfacesChecked()
+            read: { host in
+                let providers = try await routingSnapshot(host).activeProviders
                 return .string(providers[group.surfaces.first ?? group.id] ?? "")
             },
             write: { appModel, value, context in
@@ -300,7 +270,7 @@ extension SettingsActions {
                         Fast is unsupported or unknown for \(preference.model) on \(account). Choose a supported tier in Providers; no setting changed.
                         """)
                 }
-                try await writeGroupSelection(
+                try await writeProviderGroup(
                     appModel, group: group, providerID: account, model: preference.model,
                     reasoningEffort: preference.reasoningEffort, serviceTier: preference.serviceTier, context: context
                 )
@@ -308,10 +278,8 @@ extension SettingsActions {
         )
     }
 
-    private static func leadProvider(_ group: ProviderSurfaceGroup) async throws -> String {
-        let providers = try await ProviderRouter(dataRoot: PersistenceCore.defaultDataRoot())
-            .activeProvidersForSurfacesChecked()
-        guard let provider = providers[group.surfaces.first ?? group.id], !provider.isEmpty else {
+    private static func leadProvider(_ group: ProviderSurfaceGroup, in snapshot: ProviderRoutingSnapshot) throws -> String {
+        guard let provider = snapshot.activeProviders[group.surfaces.first ?? group.id], !provider.isEmpty else {
             throw QuietSettingError.unavailable("\(group.title)'s account is unavailable. Choose it in Providers.")
         }
         return provider
@@ -332,14 +300,15 @@ extension SettingsActions {
     @MainActor
     private static func groupEfforts(
         _ group: ProviderSurfaceGroup, _ appModel: (any SettingsHost)?
-    ) async throws -> [String] {
-        guard let preference = try await currentPreference(surface: group.surfaces.first ?? group.id),
-              !preference.model.isEmpty else { return [] }
-        let offered = try await offeredModels(appModel, providerID: try await leadProvider(group))
+    ) async throws -> (model: String, levels: [String]) {
+        let snapshot = try await routingSnapshot(appModel)
+        guard let preference = snapshot.preferences[group.surfaces.first ?? group.id],
+              !preference.model.isEmpty else { return ("", []) }
+        let offered = try await offeredModels(appModel, providerID: leadProvider(group, in: snapshot))
         guard let model = offered.first(where: { $0.id == preference.model }), model.reasoningCapabilitiesKnown else {
             throw QuietSettingError.unavailable("\(preference.model)'s capabilities are unavailable. Refresh its provider catalog before changing thinking.")
         }
-        return model.efforts
+        return (preference.model, model.efforts)
     }
 
     @MainActor
@@ -364,10 +333,9 @@ extension SettingsActions {
         }
     }
 
-    private static func currentPreference(surface: String) async throws -> SurfacePreference? {
-        let routing = ProviderRouter(dataRoot: PersistenceCore.defaultDataRoot())
-        let snapshot = try await routing.checkedRoutingSnapshot()
-        return snapshot.preferences[surface]
+    @MainActor
+    private static func routingSnapshot(_ host: (any SettingsHost)?) async throws -> ProviderRoutingSnapshot {
+        try await ProviderRouter(dataRoot: host?.dataRootOverride ?? PersistenceCore.defaultDataRoot()).checkedRoutingSnapshot()
     }
 
     static let chatModelRows: [QuietSetting] = {
@@ -435,7 +403,7 @@ extension SettingsActions {
             id: "providers.routing_repair", page: "providers", label: "Reconstruct provider routing", kind: .text,
             note: """
                 Read the three BaseHash values and preserved source bytes (base64). Set JSON text with those same hashes and complete surfaces and active \
-                objects, including Chat. Choose every model/account explicitly and use supported Thinking and Fast settings. Omitted overrides are \
+                objects including Chat. Telegram always uses Chat. Choose supported models, accounts, Thinking and Fast. Omitted overrides are \
                 removed. Original bytes are retained by digest.
                 """,
             read: { host in
@@ -459,11 +427,9 @@ extension SettingsActions {
             rows.append(providerGroupAccount(group))
             rows.append(providerGroupUseChat(group))
         }
-        for pin in surfacePins {
-            rows.append(providerGroupModel(pin))
-            rows.append(providerGroupEffort(pin))
-            rows.append(providerGroupAccount(pin))
-        }
+        rows.append(providerGroupModel(ProviderSurfaceGroups.hour))
+        rows.append(providerGroupEffort(ProviderSurfaceGroups.hour))
+        rows.append(providerGroupAccount(ProviderSurfaceGroups.hour))
         return rows
     }()
 
@@ -474,10 +440,9 @@ extension SettingsActions {
             + "from whichever account the Work group runs on, and a route that serves no "
             + "image model refuses image generation rather than substituting one. Change it "
             + "by changing providers.work_account.",
-        read: { _ in
-            let routing = ProviderRouter(dataRoot: PersistenceCore.defaultDataRoot())
-            let active = try await routing.activeProvidersForSurfacesChecked()
-            let provider = ProviderSurfaceGroups.work.surfaces
+        read: { host in
+            let active = try await routingSnapshot(host).activeProviders
+            let provider = ProviderSurfaceGroups.work.surfaces.lazy
                 .compactMap { active[$0] }
                 .first { !$0.isEmpty }
             guard let provider,

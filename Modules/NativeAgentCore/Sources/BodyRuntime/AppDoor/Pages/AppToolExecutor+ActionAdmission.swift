@@ -22,21 +22,24 @@ extension AppToolExecutor {
             return stamped(try await doorDoBound(id, resolved: nil, input: input, surface: surface, inProcess: inProcess, turn: turn,
                 execution: execution))
         }
-        var binding = AppActions.boundArguments(resolved.action, input["args"]?.objectValue ?? [:], schema: resolved.schema)
+        var binding = try AppActions.boundArguments(resolved.action, input["args"]?.objectValue ?? [:], schema: resolved.schema)
         var input = input
         if !binding.understood.isEmpty { input["args"] = .object(binding.args) }
-        var unmended: JSONValue?
-        if resolved.action.id == "pane.show", binding.args["repair"] != nil {
-            switch mendedFaceCall(binding.args, session: JSONValue.trimmedStringOrEmpty(input["__session_id"]), turn: turn) {
-            case .failure(let refusal): unmended = refusal.answer
-            case .success(let mended):
-                binding.args = mended
-                input["args"] = .object(mended)
+        var execution = execution
+        execution.paneDesign = nil
+        var unheld: JSONValue?
+        if resolved.action.id == "pane.show", binding.args["repair"] != nil || binding.args["tried"] != nil {
+            switch heldDesignCall(binding.args, session: JSONValue.trimmedStringOrEmpty(input["__session_id"]), turn: turn) {
+            case .failure(let refusal): unheld = refusal.answer
+            case .success(let held):
+                execution.paneDesign = held.design
+                binding.args = held.args
+                input["args"] = .object(held.args)
             }
         }
         let result: JSONValue
-        if let unmended {
-            result = unmended
+        if let unheld {
+            result = unheld
         } else if input[Self.doorScriptKey] == .bool(true), let refusal = AppScriptRunner.secretRefusal(resolved.action, binding.args) {
             result = Self.doorRefusal(refusal.reason, refusal.detail, remedy: "correct_route",
                 "Pass credentials in a single app action outside a script.")
@@ -53,13 +56,23 @@ extension AppToolExecutor {
                 result = failed
             }
         }
-        let advised = Self.advisedRefusal(result, action: resolved.action, args: binding.args)
+        let advised = Self.advisedRefusal(result, action: resolved.action)
         let reply = ToolResult(advised)
         var receipt = advised.objectValue ?? ["result": advised, "action": .string(resolved.action.id),
             "status": .string(ChatToolOutcome.statusWord(advised, verdict: reply.outcome)),
             "execution": .string(reply.outcome == .succeeded ? "executed" : "attempted")]
         if receipt["would_refuse"] != nil || !ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome) {
             Self.projectArgumentPaths(&receipt, action: resolved.action)
+        }
+        if let read = resolved.action.stopRead?(binding.args) {
+            let fields = receipt["result"]?.objectValue ?? receipt
+            if reply.outcome != .succeeded || fields["stopped"] == .bool(false) && fields["withdrawn"] != .bool(true)
+                || ["no_change", "not_found", "not_here", "cannot_stop", "stopping", "unchanged", "stop_unconfirmed"].contains(fields["status"]?.stringValue ?? "") {
+                receipt["stop_target"] = .object(binding.args.filter { resolved.schema.objectValue?["properties"]?.objectValue?[$0.key] != nil })
+                if (fields["read_with"] ?? .null) == .null {
+                    receipt["read_with"] = read
+                }
+            }
         }
         if !binding.understood.isEmpty { receipt["understood"] = .string(binding.understood.joined(separator: "; ")) }
         return stamped(.object(receipt))
@@ -96,7 +109,7 @@ extension AppToolExecutor {
 
     @MainActor
     private func doorUnknownAction(_ id: String, input: [String: JSONValue], root: URL, turn: Turn) async throws -> JSONValue {
-        if let partID = ToolNameAliases.authoredTool(id), let row = try Parts(root: root).row(partID),
+        if let partID = ToolNameAliases.authoredTool(id), let row = try await Self.savedPart(partID, root: root),
            let status = row["status"]?.scalarText, status != "active" {
             let name = row["name"]?.scalarText ?? partID
             if status == "disabled" {
@@ -134,13 +147,9 @@ extension AppToolExecutor {
         }
         let advice = try await AppActions.callAdvice(id, input: input, pages: doorPageIndex, dataRoot: root,
                                                     memory: await actionIndex, turn: turn)
-        return Self.doorRefusal("unknown_action", """
-            No action is called \(id). try_instead names current actions and their argument shapes. actions is a top-level array of calls. A home \
-            name or ref (desk.4, mail.find, an agent's name) opens with item.
-            """,
-            remedy: "find", """
-                Choose a try_instead action using its schema and your values. Read a page's action list with {page, item:\"actions\"}; batch calls with \
-                {actions:[{action,args}]}. Nothing was done.
+        return Self.doorRefusal("unknown_action", "No action is called \(id). Nothing was done.", remedy: "find", """
+                Take one of the actions here with your values. {page, item:\"actions\"} lists a page's; a home name or ref (desk.4, an agent's name) \
+                opens with item.
                 """,
             next: AppActions.determinedCall(advice),
             extra: ["requested": .string(id), "try_instead": advice])
@@ -159,6 +168,12 @@ extension AppToolExecutor {
         let args: [String: JSONValue]
         switch input["args"] {
         case .object(let given)?:
+            if action.stopRead != nil, let name = given.keys.sorted().first(where: {
+                guard properties[$0] != nil, let value = given[$0] else { return false }
+                return value == .null || value.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
+            }) {
+                return badArgs("bad_input", "I can't stop a blank \(name). Nothing ran.", "args." + name, accepted: action.arguments.choices)
+            }
             args = try Self.resolvingConversationPrefix(Self.normalizedCallArguments(action,
                 properties["why"] == nil ? given.filter { $0.key != "why" } : given,
                 schema: schema, recordShims: door.turn.doorPreview == nil), dataRoot: door.turn.dataRoot)
@@ -170,16 +185,16 @@ extension AppToolExecutor {
         let validationArgs = Self.doorValidationArgs(action, args)
         let woken = action.authored && execution.wake != nil
         if !woken {
-            do throws(DoorAdmissionError) {
+            do {
                 if execution.argumentPreflightOnly, action.isFold || read,
                    let (key, values) = Self.doorPlural(action, args, schema: schema) {
                     for value in values {
-                        let scalar = Self.normalizedCallArguments(action, args.merging([key: value]) { $1 },
+                        let scalar = try Self.normalizedCallArguments(action, args.merging([key: value]) { $1 },
                             schema: schema, recordShims: false)
                         try DoorDecoder.check(Self.doorValidationArgs(action, scalar), schema: schema, path: "args")
                     }
                 } else { try DoorDecoder.check(validationArgs, schema: schema, path: "args") }
-            } catch {
+            } catch let error as DoorAdmissionError {
                 switch error {
                 case .schemaUnavailable(let failure): throw failure
                 case .badArguments(let problem):
@@ -188,6 +203,17 @@ extension AppToolExecutor {
                         let path = "args." + name
                         let code = action.id == "ability.save" ? "unknown_save_argument" : "bad_input"
                         return badArgs(code, "\(path) is not accepted. Nothing ran.", path, accepted: acceptedNames)
+                    }
+                    if problem.path == "args", ["anyOf", "oneOf"].contains(problem.keyword), !action.arguments.ways.isEmpty {
+                        let choices = action.arguments.choices
+                        let near = action.arguments.ways.filter { way in
+                            !way.keys.isEmpty && way.keys.allSatisfy { validationArgs[$0] != nil } && way.fixed.allSatisfy { validationArgs[$0.key] == $0.value }
+                        }.map { way in (way, way.without.filter { validationArgs[$0] != nil }) }.filter { !$0.1.isEmpty }.min { $0.1.count < $1.1.count }
+                        if let (way, extra) = near {
+                            return badArgs("bad_input", "\(action.id) with \(way.form) takes no \(extra.joined(separator: " or ")). Leave it out. Nothing ran.",
+                                           "args." + extra[0], accepted: choices)
+                        }
+                        return badArgs("bad_input", "I need one form of \(action.id): \(choices). Nothing ran.", "args", accepted: choices)
                     }
                     let takes = problem.expected.trimmingCharacters(in: .whitespacesAndNewlines)
                     return badArgs("bad_input", "\(problem.keyword == "required" ? "\(problem.path) is missing" : "Correct \(problem.path)")\(takes.isEmpty ? "" : ": it takes " + takes). Nothing ran.",
@@ -216,14 +242,15 @@ extension AppToolExecutor {
             case "inbox.open_on_mac": tap = "Inbox → \(target) → Open on Mac"
             case "inbox.approve": tap = "Today → \(target) → Approve"
             case "inbox.deny": tap = "Today → \(target) → Decline"
-            case "provider.sign_in": tap = "Mac → Providers → Accounts or Add a provider → choose the account → Add key or Sign in → protected entry"
+            case "provider.sign_in": tap = "Mac → Providers → Accounts → choose the account → Add key or Sign in → protected entry"
             case "provider.disconnect": tap = "Providers → Accounts → \(target) → More actions (…) → Disconnect → confirm Disconnect"
             case "connector.on": tap = target.lowercased() == "telegram"
-                ? "Connectors → Telegram → Enable Telegram" : "iPhone → Connectors → \(target) → Enabled"
+                ? "Connectors → Telegram" : "iPhone → Connectors → \(target) → Enabled"
             case "connector.disconnect": tap = "iPhone → Connectors → \(target) → Disconnect"
-            case "telegram.disconnect": tap = "Connectors → Telegram → Disconnect Telegram"
+            case "telegram.disconnect": tap = "Connectors → Telegram → Bot token → Disconnect Telegram"
             case "pairing.remove": tap = "Connectors → iPhone → \(target) → Remove"
-            case "backup.restore": tap = "Trust → Advanced → Backups → \(target) → Restore"
+            case "backup.restore": tap = "Trust → Your data → Copies of me → \(target) → Go back to this"
+            case "backup.withdraw": tap = "Trust → Your data → Copies of me → Not now"
             default: return .null
             }
             return Repair.why(owner: action.id, tap: tap)
@@ -272,7 +299,7 @@ extension AppToolExecutor {
         return nil
     }
 
-    private static func receiptEcho(_ value: JSONValue) -> JSONValue {
+    nonisolated static func receiptEcho(_ value: JSONValue) -> JSONValue {
         guard let text = try? value.serialize(pretty: false), text.utf8.count > 2048 else { return value }
         return .string(String(text.prefix(512)) + "… [\(text.utf8.count) bytes, as sent]")
     }
@@ -282,12 +309,11 @@ extension AppToolExecutor {
         let action = door.action, args = door.args, read = door.read, input = door.input, surface = door.surface
         let inProcess = door.inProcess, turn = door.turn, execution = door.execution, root = door.root
         if let reason = args["reason"]?.scalarText { door.receipt["reason_given"] = .string(String(reason.prefix(280))) }
-        var call = action.binding.arguments(args)
-        if action.binding.declaredArguments.contains("because"), args["because"] == nil, let because = input["because"] {
+        let binding = action.binding
+        var call = binding.arguments(args)
+        if binding.declaredArguments.contains("because"), args["because"] == nil, let because = input["because"] {
             call["__because"] = because
         }
-        if input[Self.doorScriptKey] == .bool(true), call["structured"] == nil,
-           action.argSpecs.flatMap(\.names).contains("structured") { call["structured"] = .bool(true) }
         if action.id == "mac.look", args["__sense_screen_frame"] != nil {
             let cursor = args.filter { ["app", "__sense_screen_frame", "__sense_text_offset"].contains($0.key) }
             call["__sense_address"] = .string(try JSONValue.object(cursor).serialize(pretty: false))
@@ -298,7 +324,7 @@ extension AppToolExecutor {
         }
         door.receipt[ToolResult.receiptUnderlyingCall] = .object(["input": .object(shown.mapValues(Self.receiptEcho))])
         let expected = JSONValue.trimmedScalarTextOrEmpty(input["expected_version"])
-        let scope = expected.split(separator: "@", maxSplits: 1).first.map(String.init) ?? action.page
+        let scope = expected.lastIndex(of: "@").map { String(expected[..<$0]) } ?? expected
         let returnsVersion = !read && !expected.isEmpty
         if !expected.isEmpty {
             let scopeName = scope.split(separator: "/", maxSplits: 1).first.map(String.init)
@@ -347,16 +373,16 @@ extension AppToolExecutor {
         let operations = preview ? nil : turn[DoorOperations.self].flatMap { $0.turnID == turn.id ? $0 : nil }
         let ran: (receipt: JSONValue, result: JSONValue)
         do { ran = try await doorRun(door) } catch {
-            operations?.record(action, args: args, thrown: error, root: turn.dataRoot)
+            operations?.record(action, args: args, thrown: error, turn: turn)
             throw error
         }
-        operations?.record(action, args: args, result: ran.result, root: turn.dataRoot)
+        operations?.record(action, args: args, result: ran.result, turn: turn)
         return ran.receipt
     }
 
     @MainActor
     private func doorPreview(_ door: DoorBoundCall) async throws -> JSONValue {
-        let action = door.action, args = door.args, input = door.input, surface = door.surface, turn = door.turn
+        let action = door.action, input = door.input, surface = door.surface, turn = door.turn
         let execution = door.execution, ownerRemedy = door.ownerRemedy, ownersOnly = door.ownersOnly
         var call = door.call
         if !execution.argumentPreflightOnly, action.tool == "mind_run",
@@ -394,7 +420,7 @@ extension AppToolExecutor {
         if let refused = refusal {
             let tool = delegated?.tool ?? action.tool
             refusal = Self.advisedRefusal(Self.foldedResult(ChatToolOutcome.normalizedFailure(refused, tool: tool),
-                guide: nil, tool: tool), action: action, args: args)
+                guide: nil, tool: tool), action: action)
         }
         if refusal == nil, ownersOnly, let why = action.lever?.why {
             door.receipt[ToolResult.receiptOwner] = .string("person")

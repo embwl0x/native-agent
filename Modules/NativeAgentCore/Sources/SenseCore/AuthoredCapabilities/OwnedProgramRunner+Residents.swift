@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `OwnedProgramRunner+Residents.swift` | Warm helper pool, selected resident lifetimes and held process leases |
+// Blueprint: | `OwnedProgramRunner+Residents.swift` | Exact program bindings, warm helper pool and selected resident lifetimes |
 
 extension OwnedProgramRunner {
     private struct Domain: Equatable, Sendable {
@@ -15,11 +15,26 @@ extension OwnedProgramRunner {
     private var domain: Domain { Domain(root: dataRoot.standardizedFileURL, helper: helperURL, profile: profileIdentity) }
 
     final class HelperSupervisor: Sendable {
+        enum Idle: Sendable {
+            case analyzer(OwnedProgramProcess)
+            case bound(Channel)
+
+            var process: OwnedProgramProcess {
+                switch self {
+                case .analyzer(let process): process
+                case .bound(let channel): channel.process
+                }
+            }
+            var program: OwnedProgram? {
+                if case .bound(let channel) = self { return channel.program }
+                return nil
+            }
+        }
         private struct State {
             var closed = false
             var filling = 0
             var standby: [(Domain, OwnedProgramProcess)] = []
-            var idle: [(Domain, OwnedProgram?, OwnedProgramProcess)] = []
+            var idle: [(Domain, Idle)] = []
         }
         private let state = Mutex(State())
 
@@ -74,21 +89,30 @@ extension OwnedProgramRunner {
             return process
         }
 
-        func take(_ runner: OwnedProgramRunner, program: OwnedProgram?) throws -> Held {
+        private func take(_ runner: OwnedProgramRunner, program: OwnedProgram?) throws -> Idle? {
             let domain = runner.domain
-            let kept: OwnedProgramProcess? = try state.withLock { state in
+            return try state.withLock { state in
                 guard !state.closed else { throw CancellationError() }
-                state.idle.removeAll { !$0.2.isRunning }
-                guard let i = state.idle.lastIndex(where: { $0.0 == domain && $0.1 == program }) else { return nil }
-                return state.idle.remove(at: i).2
+                state.idle.removeAll { !$0.1.process.isRunning }
+                guard let i = state.idle.lastIndex(where: { $0.0 == domain && $0.1.program == program }) else { return nil }
+                return state.idle.remove(at: i).1
             }
-            let process = try kept ?? pristine(runner)
-            return Held(process, reused: kept != nil) { [self] process in
-                state.withLock { state in
-                    guard !state.closed, process.isRunning else { process.stop(); return }
-                    if state.idle.count == 8 { state.idle.removeFirst().2.stop() }
-                    state.idle.append((domain, program, process))
-                }
+        }
+        func analyzer(_ runner: OwnedProgramRunner) throws -> OwnedProgramProcess {
+            if case .analyzer(let process)? = try take(runner, program: nil) { return process }
+            return try pristine(runner)
+        }
+        func hold(_ runner: OwnedProgramRunner, program: OwnedProgram) throws -> Held {
+            if case .bound(let channel)? = try take(runner, program: program) {
+                return Held(runner, channel: channel, release: .pool, reused: true)
+            }
+            return try Held(runner, channel: Channel(runner, program: program), release: .pool)
+        }
+        func recycle(_ helper: Idle, for runner: OwnedProgramRunner) {
+            state.withLock { state in
+                guard !state.closed, helper.process.isRunning else { helper.process.stop(); return }
+                if state.idle.count == 8 { state.idle.removeFirst().1.process.stop() }
+                state.idle.append((runner.domain, helper))
             }
         }
 
@@ -96,7 +120,7 @@ extension OwnedProgramRunner {
             state.withLock { state in
                 state.closed = true
                 state.standby.forEach { $0.1.stop() }
-                state.idle.forEach { $0.2.stop() }
+                state.idle.forEach { $0.1.process.stop() }
                 state.standby.removeAll()
                 state.idle.removeAll()
             }
@@ -105,10 +129,10 @@ extension OwnedProgramRunner {
     final class Residents: Sendable {
         private struct Slot {
             let program: OwnedProgram
-            var process: OwnedProgramProcess?
+            var channel: Channel?
             var held: (value: any AnyObject & Sendable, end: @Sendable () async -> Void)?
             var busy = false
-            func stop() -> (@Sendable () async -> Void)? { process?.stop(); return held?.end }
+            func stop() -> (@Sendable () async -> Void)? { channel?.process.stop(); return held?.end }
         }
         private struct State {
             var closed = false
@@ -221,7 +245,7 @@ extension OwnedProgramRunner {
             }
             for flight in flights { await flight.value }
         }
-        func take(_ store: AbilityStore, program: OwnedProgram, create: () throws -> OwnedProgramProcess) throws -> OwnedProgramProcess {
+        func take(_ store: AbilityStore, program: OwnedProgram, runner: OwnedProgramRunner) throws -> Channel {
             try AbilityStore.withLock {
                 try selected(store, program)
                 return try state.withLock { pool in
@@ -231,17 +255,17 @@ extension OwnedProgramRunner {
                         guard !slot.busy else {
                             throw SenseFailure(code: "busy", message: "Resident ability \(program.id) is already running; wait for its call to finish.")
                         }
-                        if slot.program == program, let process = slot.process, process.isRunning, process.failure == nil {
+                        if slot.program == program, let channel = slot.channel, channel.process.isRunning, channel.process.failure == nil {
                             pool.slots[key]?.busy = true
-                            return process
+                            return channel
                         }
-                        slot.process?.stop(); pool.slots[key]?.process = nil
+                        slot.channel?.process.stop(); pool.slots[key]?.channel = nil
                         if slot.program != program { retire(key, in: &pool); throw CancellationError() }
                     }
-                    let process = try create()
-                    pool.slots[key, default: Slot(program: program)].process = process
+                    let channel = try Channel(runner, program: program, resident: true)
+                    pool.slots[key, default: Slot(program: program)].channel = channel
                     pool.slots[key]?.busy = true
-                    return process
+                    return channel
                 }
             }
         }
@@ -262,36 +286,135 @@ extension OwnedProgramRunner {
         func unlease(_ key: String, program: OwnedProgram) {
             state.withLock { pool in if pool.slots[key]?.program == program { pool.slots[key]?.busy = false } }
         }
-        func release(_ key: String, process: OwnedProgramProcess, keep: Bool) {
+        func release(_ key: String, channel: Channel) {
             state.withLock { pool in
-                guard pool.slots[key]?.process === process else { return }
+                guard pool.slots[key]?.channel === channel else { return }
                 pool.slots[key]?.busy = false
-                if keep { return }
-                process.stop(); pool.slots[key]?.process = nil
+                if channel.process.isRunning { return }
+                pool.slots[key]?.channel = nil
                 if pool.slots[key]?.held == nil { pool.slots.removeValue(forKey: key) }
             }
         }
     }
 
     public func warmHelpers() { Self.helpers.warm(self) }
-    public final class Held: Sendable {
+    final class Channel: Sendable {
+        let program: OwnedProgram
         let process: OwnedProgramProcess
-        public let reused: Bool
-        private let release: (@Sendable (OwnedProgramProcess) -> Void)?
-        fileprivate init(_ process: OwnedProgramProcess, reused: Bool = false,
-                         release: (@Sendable (OwnedProgramProcess) -> Void)? = nil) {
-            self.process = process; self.reused = reused; self.release = release
+        private let binding = UUID().uuidString
+        private let resident: Bool
+        private enum Phase { case new, running, ready }
+        private let phase = Mutex(Phase.new)
+
+        init(_ runner: OwnedProgramRunner, program: OwnedProgram, resident: Bool = false) throws {
+            try program.validate()
+            guard program.kind != .sense else {
+                throw SenseFailure(code: "bad_input", message: "Persistent senses require their source-bound runner adapter.")
+            }
+            self.program = program
+            self.resident = resident
+            process = try OwnedProgramRunner.helpers.pristine(runner)
         }
-        deinit { if let release { release(process) } else { process.stop() } }
+
+        func claim() throws -> Bool {
+            try phase.withLock { phase in
+                guard phase != .running else {
+                    throw SenseFailure(code: "busy", message: "The program helper is already running a step.")
+                }
+                guard process.isRunning else {
+                    throw process.failure ?? SenseFailure(code: "crashed", message: "The bound program helper stopped.")
+                }
+                defer { phase = .running }
+                return phase == .new
+            }
+        }
+
+        func send(first: Bool, input: Data?, dataRoot: URL, actions: ActionTasks) throws {
+            var message: [String: JSONValue] = [
+                "id": .int(1), "type": .string(first ? "bind" : "step"), "binding": .string(binding),
+            ]
+            if first {
+                message["program"] = try .fromEncodable(program)
+                message["freshContext"] = .bool(!resident)
+            }
+            if program.isPart {
+                message["home"] = .string(FileManager.default.homeDirectoryForCurrentUser.path)
+                message["workspace"] = .string(try NativeAgentWorkspaceRoot.prepare(dataRoot: dataRoot).path)
+                message["dataRoot"] = .string(dataRoot.path)
+                message["measurementSystem"] = .string(Locale.autoupdatingCurrent.measurementSystem == .us
+                    ? "us"
+                    : Locale.autoupdatingCurrent.measurementSystem == .metric ? "metric" : "other")
+                message["locale"] = .string(UserLocale.current.identifier(.bcp47))
+            }
+            process.begin(id: 1, seconds: program.seconds, onFailure: { actions.cancel() })
+            try process.send(.object(message), flags: input == nil ? 0 : 2, payload: input ?? Data())
+        }
+
+        func finish(keep: Bool) {
+            process.end(1)
+            if !keep { process.stop() }
+            phase.withLock { $0 = .ready }
+        }
     }
-    public func hold() throws -> Held { Held(try Self.helpers.pristine(self)) }
-    public func holdTurn(_ program: OwnedProgram) throws -> Held {
+
+    public final class Held: Sendable {
+        let runner: OwnedProgramRunner
+        let channel: Channel
+        enum Release: Sendable {
+            case pool, stop, resident(String), replay(String)
+        }
+        private let release: Release
+        public let reused: Bool
+
+        init(_ runner: OwnedProgramRunner, channel: Channel, release: Release = .stop, reused: Bool = false) {
+            self.runner = runner
+            self.channel = channel
+            self.release = release
+            self.reused = reused
+        }
+        deinit {
+            switch release {
+            case .pool: OwnedProgramRunner.helpers.recycle(.bound(channel), for: runner)
+            case .resident(let key): OwnedProgramRunner.residents.release(key, channel: channel)
+            case .replay(let key):
+                channel.process.stop()
+                OwnedProgramRunner.residents.unlease(key, program: channel.program)
+            case .stop: channel.process.stop()
+            }
+        }
+    }
+
+    func hold(_ program: OwnedProgram, live: Bool, replay: Bool) async throws -> Held {
         try Task.checkCancellation()
-        guard program.kind == .turn, program.isResident else {
+        if live && program.isResident {
+            let store = AbilityStore(dataRoot: dataRoot)
+            try await Self.residents.settle(store, program: program)
+            if replay {
+                let key = try Self.residents.lease(store, program: program)
+                do { return try Held(self, channel: Channel(self, program: program), release: .replay(key)) }
+                catch {
+                    Self.residents.unlease(key, program: program)
+                    throw error
+                }
+            }
+            let channel = try Self.residents.take(store, program: program, runner: self)
+            let key = store.root.appendingPathComponent(program.id).path
+            return Held(self, channel: channel, release: .resident(key))
+        }
+        if live && !replay && (program.isPart || program.entry == .face) {
+            return try Self.helpers.hold(self, program: program)
+        }
+        return try Held(self, channel: Channel(self, program: program))
+    }
+
+    public func holdTurn(_ file: AbilityStore.File) throws -> Held {
+        try Task.checkCancellation()
+        guard file.kind == .turn else {
             throw SenseFailure(code: "bad_input", message: "Only a resident turn program can lease a turn helper.")
         }
+        let program = OwnedProgram(kind: .turn, id: file.id, version: file.bodyDigest, source: file.body, entry: .run, resident: true)
         do {
-            return try Self.helpers.take(self, program: program)
+            return try Self.helpers.hold(self, program: program)
         } catch let failure as SenseFailure where failure.code == "spawn_busy" {
             throw SenseFailure(code: "resource_unavailable",
                 message: "Turn helper admission could not obtain process resources; no retry was started. \(failure.message)",

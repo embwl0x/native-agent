@@ -51,17 +51,7 @@ public struct MaintenanceBackgroundWork: Sendable {
             nativeLog("Disk hygiene accounting incomplete; prior notice preserved: %@", report.readFailures.joined(separator: "; "))
             return false
         }
-        let partial = report.truncated || report.depthTruncated
-        guard report.tripped else {
-            if partial { return true }
-            do {
-                try await BodyNotice.resolve(key: diskHygieneCardId, from: "disk_hygiene", dataRoot: dataRoot)
-                return true
-            } catch {
-                nativeLog("Disk hygiene: resolved notice could not be archived: %@", String(describing: error))
-                return false
-            }
-        }
+        guard report.tripped else { return await resolveDiskNotice(dataRoot: dataRoot) }
         var plans: [DiskStorageOwner.Plan] = []
         var planReads: [JSONValue] = []
         for owner in diskStorageOwners(dataRoot: dataRoot) {
@@ -87,6 +77,9 @@ public struct MaintenanceBackgroundWork: Sendable {
         let reclaimable = plans.reduce(Int64(0)) { sum, plan in
             sum + plan.candidates.values.reduce(0) { $0 + $1.sizeBytes }
         }
+        guard reclaimable > 0 else {
+            return plans.count == planReads.count ? await resolveDiskNotice(dataRoot: dataRoot) : false
+        }
         let finding = (usage.filter { $0.value > DataRootDiskHygiene.defaultDirectoryThreshold }
             .keys.sorted() + (report.totalOverBudget ? ["dynamic"] : [])
             + report.largeFiles.map { "file:\($0.relativePath)" }.sorted()
@@ -101,9 +94,8 @@ public struct MaintenanceBackgroundWork: Sendable {
                             "reclaimSize": .string(DataRootDiskHygiene.humanSize(reclaim)),
                             "policy": plan.map { .string($0.policy) } ?? .null])
         }
-        var actions: [PartFace.Action] = []
-        if reclaimable > 0 { actions.append(.init(id: "act", label: "Clean Up", role: .primary)) }
-        actions += [.init(id: "archive", label: "Archive"), .init(id: "dismiss", label: "Dismiss")]
+        let actions: [PartFace.Action] = [.init(id: "act", label: "Clean Up", role: .primary), .init(id: "archive", label: "Archive"),
+                                          .init(id: "dismiss", label: "Dismiss")]
         do {
             let content = try await port.assistanceCard(dataRoot: dataRoot, input: .object([
                 "kind": .string("storage"), "usage": .array(usageRows), "planReads": .array(planReads),
@@ -113,8 +105,8 @@ public struct MaintenanceBackgroundWork: Sendable {
                 "budgetSize": .string(DataRootDiskHygiene.humanSize(DataRootDiskHygiene.defaultTotalThreshold)),
                 "modelSize": .string(DataRootDiskHygiene.humanSize(report.staticModelBytes)),
                 "reclaimSize": .string(DataRootDiskHygiene.humanSize(reclaimable)),
-                "accounting": .object(["status": .string(report.truncated || report.depthTruncated || report.readFailed ? "partial" : "available"),
-                    "truncated": .bool(report.truncated), "depthTruncated": .bool(report.depthTruncated), "readFailed": .bool(report.readFailed)])
+                "accounting": .object(["status": .string(report.readFailed ? "partial" : "available"),
+                    "readFailed": .bool(report.readFailed)])
             ]))
             let forPerson = ForPerson.at(dataRoot)
             let latest = try await forPerson.matters().first { $0.face?.from == "disk_hygiene" }
@@ -135,7 +127,6 @@ public struct MaintenanceBackgroundWork: Sendable {
             }
             let findingID = episodeFinding
             let offer = DiskCleanupOffer(finding: episodeFinding, plans: plans)
-            let choices = actions
             try await BodyNotice.tell(key: diskHygieneCardId, from: "disk_hygiene",
                 finding: findingID, dataRoot: dataRoot) { id in
                 if let cleaned = try await forPerson.matters().first(where: {
@@ -156,15 +147,25 @@ public struct MaintenanceBackgroundWork: Sendable {
                         throw diskFailure(409, "Disk cleanup settled this offer; fresh accounting is required.")
                     }
                     try JSONEncoder().encode(offer).write(to: path, options: .atomic)
-                    try await port.tell(Matter(id: id, form: reclaimable > 0 ? .ask : .words, from: "disk_hygiene",
-                        title: content.title, summary: content.summary, words: content.detail, choices: choices,
+                    try await port.tell(Matter(id: id, form: .ask, from: "disk_hygiene",
+                        title: content.title, summary: content.summary, words: content.detail, choices: actions,
                         artifacts: [.init(source: Matter.files, id: path.path)]),
-                        dataRoot: dataRoot, reach: reclaimable > 0 ? .person(from: nil) : .inbox, turn: nil)
+                        dataRoot: dataRoot, reach: .person(from: nil), turn: nil)
                 }
             }
             return true
         } catch {
             nativeLog("Disk hygiene: plan could not be saved: %@", String(describing: error))
+            return false
+        }
+    }
+
+    private func resolveDiskNotice(dataRoot: URL) async -> Bool {
+        do {
+            try await BodyNotice.resolve(key: diskHygieneCardId, from: "disk_hygiene", dataRoot: dataRoot)
+            return true
+        } catch {
+            nativeLog("Disk hygiene: resolved notice could not be archived: %@", String(describing: error))
             return false
         }
     }
@@ -198,17 +199,15 @@ public struct MaintenanceBackgroundWork: Sendable {
         try JSONDecoder().decode(DiskCleanupOffer.self, from: Data(contentsOf: diskOfferPath(matter)))
     }
 
-    public func cleanUpDiskHygiene(dataRoot: URL = PersistenceCore.defaultDataRoot(), matterID: String? = nil) async throws -> String {
+    func cleanUpDiskHygiene(dataRoot: URL, matterID: String) async throws -> String {
         let forPerson = ForPerson.at(dataRoot)
-        let selected: Experience?
-        if let matterID { selected = try await forPerson.matter(matterID) }
-        else { selected = try await forPerson.matters().first { $0.face?.from == "disk_hygiene" } }
-        guard let selected, selected.face?.from == "disk_hygiene" else {
+        guard let selected = try await forPerson.matter(matterID), selected.face?.from == "disk_hygiene" else {
             throw diskFailure(409, "No saved cleanup offer. Refresh the disk finding before cleaning up.")
         }
         let path = try diskOfferPath(selected)
         return try await DurableFiles.withFileLock(path) {
-            guard let current = try await forPerson.matter(selected.id),
+            guard let current = try await forPerson.matter(matterID), current.face?.from == "disk_hygiene",
+                  try diskOfferPath(current) == path,
                   ForPerson.reading(current) == .unread || ForPerson.reading(current) == .read,
                   current.face?.row?.tone == .attention else {
                 throw diskFailure(409, "This cleanup offer is already settled; no files were moved.")

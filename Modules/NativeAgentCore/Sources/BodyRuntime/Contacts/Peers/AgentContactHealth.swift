@@ -177,19 +177,18 @@ public actor AgentContactHealth {
 
     private struct ReplyEvidence {
         var good: Date?
-        var newest: AgentConversationRecord?
         var failure: AgentConversationRecord?
         var unsent: AgentConversationRecord?
         var interrupted: Date?
         var stalled: Date?
     }
 
-    private nonisolated static func replyEvidence(_ history: [AgentConversationRecord], peer: AgentPeerContact?,
+    private nonisolated static func replyEvidence(_ history: [AgentConversationRecord], peer: AgentPeerContact,
                                                   recipes: AgentRecipeStore.Snapshot) -> ReplyEvidence {
-        let pullReplyProof = peer.flatMap { Self.checkIn($0, recipes: recipes) } == nil ? nil : peer?.provenOutboundAt
-        let good = (history.flatMap { $0.exchanges ?? [] }.filter { $0.reply != nil }.map { $0.settledAt ?? $0.sentAt }
-            + [peer?.roundTripProof?.at, peer?.mcpReturnProof?.at,
-               pullReplyProof].compactMap { $0.flatMap(NativeTimestampFormat.parseISO8601) }).max()
+        let pullReplyProof = Self.checkIn(peer, recipes: recipes) == nil ? nil : peer.provenOutboundAt
+        let proofs = [peer.roundTripProof?.at, peer.mcpReturnProof?.at, pullReplyProof]
+            .compactMap { $0.flatMap(NativeTimestampFormat.parseISO8601) }
+        let good = (history.compactMap(\.lastReplyAt) + proofs).max()
         let newest = history.max { $0.updatedAt < $1.updatedAt }
         let failed = history.filter { row in
             row.stop == nil && row.phase == "attention" && !row.peerRefused && !AgentConversationSession.awaitingApproval(row)
@@ -206,10 +205,10 @@ public actor AgentContactHealth {
         let stalled = newest.flatMap { row -> Date? in
             guard row.stop == nil, row.phase == "attention", !sentNothing(row.sendEvidence),
                   AgentConversationSession.mayHaveReached(row.sendEvidence) else { return nil }
-            let at = row.exchanges?.last { $0.id == row.operationID }?.settledAt ?? row.updatedAt
+            let at = row.currentSettledAt ?? row.updatedAt
             return (good ?? .distantPast) < at ? at : nil
         }
-        return ReplyEvidence(good: good, newest: newest, failure: failure,
+        return ReplyEvidence(good: good, failure: failure,
                              unsent: unsent, interrupted: interrupted, stalled: stalled)
     }
 
@@ -220,16 +219,16 @@ public actor AgentContactHealth {
             """
     }
 
-    private nonisolated static func notReached(_ row: AgentConversationRecord, peer: AgentPeerContact?, good: Date?,
+    private nonisolated static func notReached(_ row: AgentConversationRecord, peer: AgentPeerContact, good: Date?,
                                                recipes: AgentRecipeStore.Snapshot) -> AgentLocalHealth {
         let receipt = row.sendEvidence
         let reason = receipt["detail"]?.stringValue ?? receipt["error"]?.stringValue ?? receipt["execution_error"]?.stringValue
             ?? receipt["reason"]?.stringValue ?? "The send did not run."
         var detail = "Not reached yet: \(reason) (\(NativeTimestampFormat.plainZulu(row.updatedAt)))."
         let code = receipt["reason"]?.stringValue
-        if peer?.transport == .desktopChat {
+        if peer.transport == .desktopChat {
             let trusted = SystemMacAXElementSource().isTrusted()
-            let installed = peer?.appBundleIDs(recipes: recipes).contains { AgentHostRow.applicationURL($0) != nil } == true
+            let installed = peer.appBundleIDs(recipes: recipes).contains { AgentHostRow.applicationURL($0) != nil }
             if trusted && installed && (code == nil || code == "accessibility_permission_missing") {
                 detail += code == nil
                     ? " Accessibility is granted and the app is installed now; the next send may try."
@@ -273,29 +272,28 @@ public actor AgentContactHealth {
         let peers: [AgentPeerContact], records: [AgentConversationRecord]
         var previous: [String: AgentLocalHealth]
         do {
-            (peers, records, previous) = try RepairOwed.attempt(dataRoot, operation: "agent.health.read",
-                owner: "Contact health source storage",
-                lever: "Repair the named contact, conversation or health file; saved health is preserved.",
-                words: { "Contact health cannot be refreshed: " + $0.localizedDescription }) {
-                (try AgentPeerStore(dataRoot: dataRoot).list(),
-                 try AgentConversationStore(dataRoot: dataRoot).recordsUnlocked(),
-                 try AgentLocalHealth.checkedRead(dataRoot))
-            }
-        } catch { return false }
+            peers = try AgentPeerStore(dataRoot: dataRoot).list()
+            records = try AgentConversationStore(dataRoot: dataRoot).recordsUnlocked()
+            previous = try AgentLocalHealth.checkedRead(dataRoot)
+        } catch {
+            nativeLog("AgentContactHealth: contacts were not checked: %@", error.localizedDescription)
+            return false
+        }
         let recipes = AgentRecipeStore.snapshot()
-        let probes: [(String, Probe)] = peers.map { ("peer:" + $0.id, probe($0, recipes: recipes)) }
+        let histories = Dictionary(grouping: records, by: \.agent)
         var observations: [Probe: AgentLocalHealth] = [:]
-        var repairs: [(String, Probe, AgentPeerContact?, String)] = []
-        for (agent, probe) in probes {
-            let history = records.filter { $0.agent == agent }
-            let peer = peers.first { "peer:" + $0.id == agent }
+        var repairs: [(String, Probe, AgentPeerContact, String)] = []
+        var active: Set<String> = []
+        for peer in peers {
+            let agent = "peer:" + peer.id, probe = self.probe(peer, recipes: recipes)
+            active.insert(agent)
+            let history = histories[agent] ?? []
             let evidence = Self.replyEvidence(history, peer: peer, recipes: recipes)
             let good = evidence.good, failure = evidence.failure
             let interrupted = evidence.interrupted, stalled = evidence.stalled
             let operation = failure?.operationID
-            let inboundOnly = peer.map {
-                ChatGPTDotIPCTransport.owns($0, recipes: recipes) && ChatGPTDotIPCTransport.snapshot(at: dataRoot).inboundOnly
-            } == true
+            let dot = probe == .dot ? ChatGPTDotIPCTransport.snapshot(at: dataRoot) : nil
+            let inboundOnly = dot?.inboundOnly == true
             let broken = inboundOnly ? nil : failure?.updatedAt
             if !inboundOnly, broken == nil, interrupted == nil, stalled == nil,
                let unsent = evidence.unsent {
@@ -308,12 +306,12 @@ public actor AgentContactHealth {
                 }
                 continue
             }
-            let proof = peer?.roundTripProof ?? peer?.mcpReturnProof
-            let appBundleIDs = peer?.appBundleIDs(recipes: recipes) ?? []
+            let proof = peer.roundTripProof ?? peer.mcpReturnProof
+            let appBundleIDs = peer.appBundleIDs(recipes: recipes)
             let appVersion = appBundleIDs.compactMap(AgentHostRow.applicationURL).first
                 .flatMap { AgentPeerContact.appVersion(at: $0.path) }
-            let recipe = peer?.recipeID(recipes: recipes).flatMap(recipes.recipe)
-            if let peer, peer.transport == .a2a, recipe?.host.a2a?.read == nil, cardsRead.insert(peer.id).inserted {
+            let recipe = peer.recipeID(recipes: recipes).flatMap(recipes.recipe)
+            if peer.transport == .a2a, recipe?.host.a2a?.read == nil, cardsRead.insert(peer.id).inserted {
                 Task {
                     do { _ = try await Self.cardCheck(peer) }
                     catch { nativeLog("AgentContactHealth: %@'s card was not checked: %@", peer.name, error.localizedDescription) }
@@ -331,11 +329,11 @@ public actor AgentContactHealth {
             }
             let recipeChanged = (proof?.recipeVersion != nil || proof?.recipeDigest != nil)
                 && (proof?.recipeVersion != recipe?.recipeVersion || proof?.recipeDigest != recipeDigest)
-            let programVersion = peer?.acpExecutable?.version
+            let programVersion = peer.acpExecutable?.version
             let programChanged = programVersion != nil && proof?.version.map { $0 != programVersion } == true
             let programShown = programVersion.map(Self.shortVersion)
             let unverified = recipeChanged || programChanged
-                || (peer?.transport == .desktopChat && proof != nil && (proof?.appVersion == nil || appVersion == nil))
+                || (peer.transport == .desktopChat && proof != nil && (proof?.appVersion == nil || appVersion == nil))
                 || (!appBundleIDs.isEmpty && proof?.appVersion.map { $0 != appVersion } == true)
             if !inboundOnly, broken != nil || interrupted != nil || stalled != nil || unverified {
                 var observed = previous[agent] ?? AgentLocalHealth(status: "broken", detail: "", checkedAt: Date(), authenticated: false)
@@ -344,9 +342,8 @@ public actor AgentContactHealth {
                 observed.brokenSince = broken
                 observed.lastGoodAt = good
                 observed.failureOperation = operation
-                let dotWords: String? = if let peer, ChatGPTDotIPCTransport.owns(peer, recipes: recipes),
-                    !ChatGPTDotIPCTransport.snapshot(at: dataRoot).available,
-                    case .object(let state) = ChatGPTDotIPCTransport.snapshot(at: dataRoot).readiness, let why = state["detail"]?.stringValue, !why.isEmpty {
+                let dotWords: String? = if let dot, !dot.available, case .object(let state) = dot.readiness,
+                    let why = state["detail"]?.stringValue, !why.isEmpty {
                     """
                         Sends to \(peer.name) cannot be delivered: \(why) \(peer.name) can still reach the agent by running the local message \
                         command on this Mac (nativeagent-link message, with its contact file); a reply typed in its own chat no longer arrives. Last good send \
@@ -354,22 +351,22 @@ public actor AgentContactHealth {
                         """
                 } else { nil }
                 observed.detail = dotWords ?? broken.map {
-                    Self.brokenDetail(since: $0, good: good, name: peer?.name ?? agent)
+                    Self.brokenDetail(since: $0, good: good, name: peer.name)
                 } ?? (interrupted ?? stalled).map { at in
                     let clock = DateFormatter()
                     clock.dateFormat = "HH:mm"
                     return interrupted != nil
-                        ? "Last send to \(peer?.name ?? agent) was interrupted by a relaunch at \(clock.string(from: at)); the next message proves the path."
-                        : "A send broke in flight at \(clock.string(from: at)) and may have reached \(peer?.name ?? agent); the next message proves the path."
+                        ? "Last send to \(peer.name) was interrupted by a relaunch at \(clock.string(from: at)); the next message proves the path."
+                        : "A send broke in flight at \(clock.string(from: at)) and may have reached \(peer.name); the next message proves the path."
                 } ?? "Unverified since " + (recipeChanged ? "the recipe changed"
-                    : programChanged ? "\(peer?.name ?? agent) updated to \(programShown ?? "")"
-                    : appVersion.map { "\(peer?.name ?? agent) updated to \($0)" } ?? "\(peer?.name ?? agent)'s app could not be found")
+                    : programChanged ? "\(peer.name) updated to \(programShown ?? "")"
+                    : appVersion.map { "\(peer.name) updated to \($0)" } ?? "\(peer.name)'s app could not be found")
                 if ["interrupted", "stalled", "unverified"].contains(observed.status) {
                     observed.repairFor = nil
                     observed.repairDetail = nil
                 } else if let reason = operation ?? broken.map(NativeTimestampFormat.plainZulu), observed.repairFor != reason,
                    Date().timeIntervalSince(observed.repairAttemptedAt ?? .distantPast) >= 3600,
-                   peer?.transport != .grokBot || grokVerifiers[key] != nil {
+                   peer.transport != .grokBot || grokVerifiers[key] != nil {
                     observed.repairFor = reason
                     observed.repairAttemptedAt = Date()
                     if case .object(let repair)? = failure?.sendEvidence["repair"],
@@ -397,23 +394,23 @@ public actor AgentContactHealth {
             }
             observed.repairAttemptedAt = observed.status == "inbound_only" ? nil : previous[agent]?.repairAttemptedAt
             observed.repairFor = observed.status == "inbound_only" ? nil : previous[agent]?.repairFor
-            if let old = previous[agent] { arrive(agent, from: old, to: observed, peers: peers, dataRoot: dataRoot) }
+            if let old = previous[agent] { arrive(agent, from: old, to: observed, name: peer.name, dataRoot: dataRoot) }
             previous[agent] = observed
         }
-        for (agent, _) in probes {
-            previous[agent]?.retainReplyEvidence()
-        }
-        let active = Set(probes.map(\.0))
+        for agent in active { previous[agent]?.retainReplyEvidence() }
         previous = previous.filter { active.contains($0.key) }
-        guard !Task.isCancelled, let savedHealth = try? AgentLocalHealth.checkedRead(dataRoot) else { return false }
-        for (agent, saved) in savedHealth where previous[agent]?.replyStatus != "not_reached"
-            && saved.repairFor == previous[agent]?.repairFor {
-            previous[agent]?.repairDetail = saved.repairDetail
-        }
-        let checkedAt = Date()
-        for agent in previous.keys { previous[agent]?.checkedAt = checkedAt }
-        do { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(previous), to: AgentLocalHealth.url(dataRoot)) }
-        catch { nativeLog("AgentContactHealth: could not save local observations: %@", error.localizedDescription); return false }
+        guard !Task.isCancelled else { return false }
+        do {
+            try AgentLocalHealth.saved(dataRoot).edit(.startOver) { health in
+                for (agent, saved) in health where previous[agent]?.replyStatus != "not_reached"
+                    && saved.repairFor == previous[agent]?.repairFor {
+                    previous[agent]?.repairDetail = saved.repairDetail
+                }
+                let checkedAt = Date()
+                for agent in previous.keys { previous[agent]?.checkedAt = checkedAt }
+                health = previous
+            }
+        } catch { nativeLog("AgentContactHealth: could not save local observations: %@", error.localizedDescription); return false }
         for (agent, probe, peer, operation) in repairs {
             Task { await verify(agent, probe: probe, peer: peer, operation: operation, dataRoot: dataRoot) }
         }
@@ -425,20 +422,20 @@ public actor AgentContactHealth {
         if refreshWaiters[key]?.isEmpty == true { refreshWaiters.removeValue(forKey: key) }
     }
 
-    private func verify(_ agent: String, probe: Probe, peer: AgentPeerContact?, operation: String, dataRoot: URL) async {
+    private func verify(_ agent: String, probe: Probe, peer: AgentPeerContact, operation: String, dataRoot: URL) async {
         let conversation = AgentConversationContext()
-        let name = peer?.name ?? agent
+        let name = peer.name
         let detail: String
         do {
-            if let peer, peer.transport == .grokBot, let verify = grokVerifiers[dataRoot.standardizedFileURL.path] {
+            if peer.transport == .grokBot, let verify = grokVerifiers[dataRoot.standardizedFileURL.path] {
                 try await verify(peer.id)
                 detail = "Its routine's webhook is saved; an actual reply is still unproven. Approve its reply command in Grok Bot if asked."
-            } else if let peer, peer.transport == .a2a {
+            } else if peer.transport == .a2a {
                 let found = try await Self.cardCheck(peer)
                 detail = (found["detail"]?.stringValue ?? "") + (Self.passed(.object(found))
                     ? " An actual reply is still unproven; run agent.verify for \(name)."
                     : " Fix its recipe with agent.recipe_write, or ask the operator of \(name) to restore its card, then run agent.verify.")
-            } else if let peer, peer.transport == .nativeAgent {
+            } else if peer.transport == .nativeAgent {
                 let result = try await AgentPeerDiscovery.resolve(conversation: conversation, peer.endpoint.appendingPathComponent("agent/card"),
                     bearerToken: AgentPeerCredentials.read(peerID: peer.id))
                 detail = result.transport == peer.transport
@@ -452,19 +449,18 @@ public actor AgentContactHealth {
                     : "Restore \(name)'s installation or sign-in, then run agent.verify.")
             }
         } catch {
-            detail = peer?.transport == .grokBot
+            detail = peer.transport == .grokBot
                 ? String(error.localizedDescription.split(separator: "\n").first ?? "Routine verification failed.")
                     + " Connect \(name) again for its setup steps, then run agent.verify for \(name)."
                 : "Restore \(name)'s reply endpoint or sign-in, then run agent.verify."
         }
-        guard var health = try? AgentLocalHealth.checkedRead(dataRoot) else { return }
-        guard health[agent]?.repairFor == operation, health[agent]?.brokenSince != nil else { return }
-        let saved = health
-        health[agent]?.repairDetail = detail
-        for key in health.keys { health[key]?.retainReplyEvidence() }
-        guard health != saved else { return }
-        do { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(health), to: AgentLocalHealth.url(dataRoot)) }
-        catch { nativeLog("AgentContactHealth: could not save verification: %@", error.localizedDescription) }
+        do {
+            try AgentLocalHealth.saved(dataRoot).edit(.startOver) { health in
+                guard health[agent]?.repairFor == operation, health[agent]?.brokenSince != nil else { return }
+                health[agent]?.repairDetail = detail
+                for key in health.keys { health[key]?.retainReplyEvidence() }
+            }
+        } catch { nativeLog("AgentContactHealth: could not save verification: %@", error.localizedDescription) }
     }
 
     private static func cardCheck(_ peer: AgentPeerContact) async throws -> [String: JSONValue] {
@@ -475,9 +471,8 @@ public actor AgentContactHealth {
     }
 
     private func arrive(_ agent: String, from old: AgentLocalHealth, to new: AgentLocalHealth,
-                        peers: [AgentPeerContact], dataRoot: URL) {
+                        name: String, dataRoot: URL) {
         let problems: Set<String> = ["signed_out", "unavailable"]
-        let name = peers.first { "peer:" + $0.id == agent }?.name ?? agent.prefix(1).uppercased() + agent.dropFirst()
         let key = "health:" + agent, stamp = String(Int(new.checkedAt.timeIntervalSince1970))
         if problems.contains(new.status), new.status != old.status {
             Attention.post(Happening(.body, subject: "contact:" + agent, door: "contact:" + agent, who: "self",
@@ -487,7 +482,7 @@ public actor AgentContactHealth {
             evidence.retainReplyEvidence()
             Attention.post(Happening(.body, subject: "contact:" + agent, door: "contact:" + agent, who: "self",
                 words: name + ": " + old.status.replacingOccurrences(of: "_", with: " ") + " cleared at "
-                    + ISO8601DateFormatter().string(from: evidence.checkedAt) + "; " + evidence.detail,
+                    + NativeTimestampFormat.plainZulu(evidence.checkedAt) + "; " + evidence.detail,
                 once: key + ":recovery:" + stamp), dataRoot: dataRoot)
         }
     }

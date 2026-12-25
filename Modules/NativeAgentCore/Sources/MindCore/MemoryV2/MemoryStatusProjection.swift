@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `MemoryStatusProjection.swift` | `MemoryV2NativeStackSnapshot`: memory and embedding health, recent misses |
 
@@ -60,7 +61,7 @@ public enum MemoryRecoveryReadout {
                 pendingProposals: pendingProposals
             ),
             afterTurn: await afterTurnRecovery(dataRoot: dataRoot),
-            createdAt: ISO8601DateFormatter().string(from: Date()),
+            createdAt: NativeTimestampFormat.plainZulu(Date()),
             storageFailure: storageFailure
         )
     }

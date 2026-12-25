@@ -15,18 +15,19 @@ function face(input) {
     const keys = input.keys;
     const {row} = kit;
     const open = id => (keys[id] || {}).open;
-    const LABEL = {"queue.done": "Done", "queue.drop": "Drop", "desk.close": "Close", "agent.read": "Read job",
+    const LABEL = {"queue.drop": "Drop", "desk.close": "Close", "agent.read": "Read job",
         "chat.search": "Read conversation"};
     const actions = id => {
         const held = (keys[id] || {}).actions || [];
-        return held.length ? held.map(a => row({id: a.id, label: LABEL[a.id] || a.id,
-            role: a.id === "queue.done" ? "primary" : a.role,
+        const done = a => a.id === "desk.close" && held.some(other => other.id === "queue.drop");
+        return held.length ? held.map(a => row({id: a.id, label: done(a) ? "Done" : LABEL[a.id] || a.id,
+            role: done(a) ? "primary" : a.role,
             aside: a.id === "queue.drop" ? true : undefined})) : undefined;
     };
     const person = input.person;
     const capital = text => text.replace(/(^|\s)(\S)/g, (_, space, first) => space + first.toUpperCase());
 
-    // My mind: whether I am awake, what I last thought about, and what is owed to me.
+    // My mind: whether I am awake, the work I am in the middle of, what I last thought about, and what is owed to me.
     const ATTENTION = {
         awake: {title: "Awake", detail: "Last read", tone: "plain"},
         asleep: {title: "Asleep", detail: "Last read", tone: "quiet"},
@@ -37,6 +38,9 @@ function face(input) {
     const said = h => h.words + (h.quoted ? " (from an agent's turn)" : "");
     const attention = ATTENTION[input.attention.state] || {title: "Attention: " + input.attention.state, tone: "attention"};
     const mind = [row({id: "attention", title: attention.title, detail: attention.detail, tone: attention.tone, at: input.attention.at})];
+    const hand = input.hand;
+    if (hand) mind.push(row({id: hand.key, title: hand.line, value: hand.going ? hand.words : null, detail: hand.going ? null : hand.words,
+        at: hand.at, tone: hand.going ? "live" : "plain", open: open(hand.key)}));
     for (const t of input.thoughts) {
         const first = t.attended[0];
         const outcome = OUTCOME[t.outcome] || [t.outcome || "Open", "attention"];
@@ -65,9 +69,7 @@ function face(input) {
         send_failed: c => ["Send failed", "failed"], problem: c => [c.problem, "failed"], ready: c => ["Ready", "plain"],
         replied_in_chat: c => ["Replied in chat", "done"], replied: c => ["Replied", "done"], waiting: c => ["Waiting", "attention"],
         asks_input: c => ["Asks for input", "attention"], send_unconfirmed: c => ["Send unconfirmed", "attention"],
-        needs_attention: c => ["Needs attention", "attention"], sent: c => ["Sent", "plain"], none: c => ["No recorded exchange", "quiet"],
-        execution: c => ["Execution: " + c.execution.run + (c.execution.delivery ? " · delivery: " + c.execution.delivery : "")
-            + (c.execution.failed ? " · execution error recorded" : ""), c.execution.failed ? "failed" : "plain"]
+        needs_attention: c => ["Needs attention", "attention"], sent: c => ["Sent", "plain"], none: c => ["No recorded exchange", "quiet"]
     };
     const HELPER = {unread: ["Run queue not read", "attention"], running: ["Running or queued", "attention"], never: ["Never run", "quiet"]};
     const QUEUE_STATE = {
@@ -76,15 +78,15 @@ function face(input) {
         cycle: "Blocked by cycle", waits: "Waiting", unread: "Not read yet", unavailable: "Unavailable"
     };
     const BODY_OWNER = {agent: "Upkeep", builder: "Builder", owner: "Waits on " + person};
-    const repair = r => row({id: r.key, title: r.title, detail: r.detail, value: r.state, at: r.at, tone: "attention", open: open(r.key)});
+    const fault = f => row({id: f.key, title: f.title, detail: f.detail, value: "Wrong", at: f.at, tone: "attention", open: open(f.key)});
 
     const draw = {
         notable: () => input.mail ? [row({id: input.mail.key, title: "Last Mail read", detail: input.mail.words, at: input.mail.at,
             open: open(input.mail.key)})] : [],
-        waits: () => input.waits.map(w => w.kind === "repair" ? repair(w)
+        waits: () => input.waits.map(w => w.kind === "fault" ? fault(w)
             : w.kind === "desk" ? row({id: w.key, title: w.title, value: "Waits on " + person, at: w.at, tone: "attention", open: open(w.key)})
             : row({id: w.key, title: w.title, detail: w.detail, at: w.at, tone: "attention", open: open(w.key)})),
-        queue: () => input.queue.filter(q => q.kind !== "repair").map(q => {
+        queue: () => input.queue.filter(q => q.kind !== "fault").map(q => {
             if (q.kind === "step" || q.kind === "blocked" || q.kind === "body") {
                 const value = q.when || (q.state ? (QUEUE_STATE[q.state] || q.state)
                     : q.kind === "blocked" ? "Blocked" : BODY_OWNER[q.assignee] || "Upkeep");
@@ -95,9 +97,7 @@ function face(input) {
             }
             if (q.kind === "reviews") return row({id: q.key, title: "Memories to review", detail: "Waiting for Keep or Don't keep",
                 value: q.count + (q.capped ? "+" : ""), open: open(q.key)});
-            if (q.kind === "input") return row({id: q.key, title: q.name, value: "Asks for input", at: q.at, tone: "attention",
-                open: open(q.key)});
-            return repair(q);
+            return row({id: q.key, title: q.name, value: "Asks for input", at: q.at, tone: "attention", open: open(q.key)});
         }),
         working: () => input.working.map(j => row({id: j.key, title: j.title, detail: j.name, value: j.state, at: j.at, tone: "live",
             actions: actions(j.key)})),
@@ -130,7 +130,7 @@ function face(input) {
     };
     const COVERAGE = {
         notable: "Prior Mail previews, not a current inbox scan.",
-        waits: "Desk, inbox asks and repairs; approvals stand above, yours to decide; no fresh calendar, reminders or Mail read.",
+        waits: "Desk, inbox asks and what only " + person + " can put right; approvals stand above, yours to decide; no fresh calendar, reminders or Mail read.",
         queue: "Queued Desk steps, reviews and handoffs; not all of my own activity.",
         working: "Jobs and lines at work; agent.jobs lists them all.",
         people: "Contacts, exchanges, discovery offers and local health; no full Doctor check.",
@@ -158,10 +158,10 @@ function face(input) {
         if (!body.length) body = [{id: name + ":empty", title: EMPTY[name] || "Nothing here yet.", tone: "quiet"}];
         sections.push({id: name, title: TITLE[name], style: "list", footer: COVERAGE[name], rows: body.slice(0, 256)});
         if (name === "queue") {
-            const repairs = input.queue.filter(q => q.kind === "repair").map(repair);
-            if (repairs.length) {
-                sections.push({id: "repairs", title: "Owed repairs", style: "list",
-                    footer: "Unfinished repair obligations filed from prior failures.", rows: repairs.slice(0, 256)});
+            const faults = input.queue.filter(q => q.kind === "fault").map(fault);
+            if (faults.length) {
+                sections.push({id: "faults", title: "What is wrong", style: "list",
+                    footer: "Each is read from the thing that has it and is gone when that thing is well.", rows: faults.slice(0, 256)});
             }
         }
     }

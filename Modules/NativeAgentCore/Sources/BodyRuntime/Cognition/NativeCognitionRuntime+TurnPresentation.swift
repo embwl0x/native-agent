@@ -19,24 +19,29 @@ extension NativeCognitionRuntime {
 
     public func prepareTurnProjection(_ request: CognitiveCapsuleRequest, turn: Turn) async -> CognitionAtTurn {
         await bootstrap()
-        let (bodySample, fixedAt, sample) = await organismBodySample()
-        let canonicalAffect = await substrate.canonicalAffectProjection(at: fixedAt)
-        let organism = await organismKernel.refreshBodySchemaAndFrozenRead(
-            bodySample,
-            sample: sample,
-            canonicalAffect: canonicalAffect,
-            fixedAt: fixedAt
-        )
-        var request = request
-        if let last = request.previousUserTurnAt {
-            request.usualQuietSincePreviousUserTurn = usualQuiet(from: last, to: fixedAt)
+        let configuration = await substrate.configurationSnapshot()
+        guard configuration.enabled, configuration.capsuleInjectionEnabled else {
+            return .init(fixedAt: now(), capsule: nil, posture: nil)
         }
-        let capsuleRequest = requestWithOrganismProjection(
-            request,
-            projection: organism.projection,
-            toward: organism.toward,
-            at: fixedAt
-        )
+        var capsuleRequest = request
+        let fixedAt: Date
+        let posture: OrganismBehaviorPosture?
+        if configuration.replyFeelings {
+            let (bodySample, date, sample) = await organismBodySample()
+            fixedAt = date
+            let canonicalAffect = await substrate.canonicalAffectProjection(at: date)
+            let organism = await organismKernel.refreshBodySchemaAndFrozenRead(
+                bodySample, sample: sample, canonicalAffect: canonicalAffect, fixedAt: date)
+            capsuleRequest = requestWithOrganismProjection(
+                request, projection: organism.projection, toward: organism.toward, at: date)
+            posture = organism.posture
+        } else {
+            fixedAt = now()
+            posture = nil
+        }
+        if configuration.replyAssociations, let last = request.previousUserTurnAt {
+            capsuleRequest.usualQuietSincePreviousUserTurn = usualQuiet(from: last, to: fixedAt)
+        }
         let preparedCapsule = await substrate.prepareFrozenCapsulePresentation(
             capsuleRequest,
             at: fixedAt,
@@ -45,7 +50,7 @@ extension NativeCognitionRuntime {
         return CognitionAtTurn(
             fixedAt: fixedAt,
             capsule: preparedCapsule?.nonEmptyCapsule,
-            posture: organism.posture,
+            posture: posture,
             capsulePresentationCommit: preparedCapsule?.presentationCommit,
             why: preparedCapsule?.why
         )

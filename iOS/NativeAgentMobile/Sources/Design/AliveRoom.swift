@@ -27,6 +27,7 @@ struct AliveRoom: View {
 }
 
 struct AliveChatRoom: View {
+    @Environment(PairedMacClient.self) private var client
     var store: ChatStore
 
     var body: some View {
@@ -34,7 +35,7 @@ struct AliveChatRoom: View {
     }
 
     private var mood: HazeMood {
-        guard store.isLoading else { return .idle }
+        guard PhoneTurnActivity.shared.display(for: client).working else { return .idle }
         guard let last = store.messages.last, last.role == .assistant, last.isStreaming, !last.text.isEmpty
         else { return .busy }
         return .replying

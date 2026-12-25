@@ -128,7 +128,7 @@ extension CognitiveSubstrate {
             cares = decoded.cares.merging(cares) { _, live in live }
             careMigration = careMigration ?? decoded.migration
         }
-        for (id, care) in cares where care.origin == .seed { cares[id]?.open = nil }
+        for (id, care) in cares where !holdsQuestions(care) { cares[id]?.questions = [] }
         applyRestoreBundle(reconciled, at: reconciledAt)
         _ = removeForgottenRefeelEntries(forgottenIDs)
         if !residentRestoreIsAuthoritative {
@@ -273,43 +273,23 @@ extension CognitiveSubstrate {
 
     private func restoreArtifactFamilyLoads() -> [CognitiveArtifactFamilyLoad] {
         [
-            CognitiveArtifactFamilyLoad(key: Self.ablationArtifactKind, kindPrefix: Self.ablationArtifactKind, limit: 1, whole: true),
-            CognitiveArtifactFamilyLoad(key: "affect", kindPrefix: "affect", limit: 1),
-            CognitiveArtifactFamilyLoad(key: "attention_landing", kindPrefix: "attention_landing", limit: 1, whole: true),
-            CognitiveArtifactFamilyLoad(
-                key: "capsule_presentation",
-                kindPrefix: "capsule_presentation",
-                limit: 1
-            ),
-            CognitiveArtifactFamilyLoad(key: "disposition", kindPrefix: "disposition", limit: 1),
-            CognitiveArtifactFamilyLoad(key: "dream_residue", kindPrefix: "dream_residue", limit: 1),
-            CognitiveArtifactFamilyLoad(
-                key: "emotional_consolidation",
-                kindPrefix: "emotional_consolidation",
-                limit: 1
-            ),
-            CognitiveArtifactFamilyLoad(key: "episode", kindPrefix: "episode", limit: 120),
-            CognitiveArtifactFamilyLoad(key: "schema_proposal", kindPrefix: "schema_proposal", limit: 120),
-            CognitiveArtifactFamilyLoad(key: "care", kindPrefix: "care", limit: 0, whole: true),
-            CognitiveArtifactFamilyLoad(key: "care_migration", kindPrefix: "care_migration", limit: 1),
-            CognitiveArtifactFamilyLoad(
-                key: "care_retired_migration",
-                kindPrefix: "care_retired_migration",
-                limit: 1
-            ),
-            CognitiveArtifactFamilyLoad(key: "standing_view", kindPrefix: "standing_view", limit: 0, whole: true),
-            CognitiveArtifactFamilyLoad(key: "thought_seed", kindPrefix: "thought_seed", limit: 0, whole: true),
-            CognitiveArtifactFamilyLoad(
-                key: "developmental_timeline",
-                kindPrefix: "developmental_timeline",
-                limit: 160
-            ),
-            CognitiveArtifactFamilyLoad(
-                key: "reflection_receipt",
-                kindPrefix: "reflection_receipt",
-                limit: reflectionReceiptCap
-            ),
-            CognitiveArtifactFamilyLoad(key: "mind_ledger", kindPrefix: "mind_ledger", limit: 1),
+            .init(key: Self.ablationArtifactKind, limit: nil),
+            .init(key: "affect", limit: 1),
+            .init(key: "attention_landing", limit: nil),
+            .init(key: "capsule_presentation", limit: 1),
+            .init(key: "disposition", limit: 1),
+            .init(key: "dream_residue", limit: 1),
+            .init(key: "emotional_consolidation", limit: 1),
+            .init(key: "episode", limit: 120),
+            .init(key: "schema_proposal", limit: 120),
+            .init(key: "care", limit: nil),
+            .init(key: "care_migration", limit: 1),
+            .init(key: "care_retired_migration", limit: 1),
+            .init(key: "standing_view", limit: nil),
+            .init(key: "thought_seed", limit: nil),
+            .init(key: "developmental_timeline", limit: 160),
+            .init(key: "reflection_receipt", limit: reflectionReceiptCap),
+            .init(key: "mind_ledger", limit: 1),
         ]
     }
 
@@ -339,13 +319,10 @@ extension CognitiveSubstrate {
                 throw CognitivePersistenceError.invalidRestoreArtifact(family: family.key, index: 1, detail: "multiple ablation records")
             }
             for (index, payload) in payloads.enumerated() {
-                if ["episode", "schema_proposal", "developmental_timeline", "reflection_receipt", "capsule_presentation",
-                    "affect", "disposition", "dream_residue", "mind_ledger", "emotional_consolidation"].contains(family.key) {
-                    do { try CognitiveArtifactCodec.validate(payload, family: family.key) }
-                    catch {
-                        throw CognitivePersistenceError.invalidRestoreArtifact(
-                            family: family.key, index: index, detail: String(describing: error))
-                    }
+                do { try CognitiveArtifactCodec.validate(payload, family: family.key) }
+                catch {
+                    throw CognitivePersistenceError.invalidRestoreArtifact(
+                        family: family.key, index: index, detail: String(describing: error))
                 }
                 let valid: Bool
                 switch family.key {
@@ -362,7 +339,12 @@ extension CognitiveSubstrate {
                     if let value { timeline[value.id] = value }
                     valid = value != nil
                 case "reflection_receipt":
-                    let value = CognitiveReflectionReceipt(payload: payload)
+                    let value: CognitiveReflectionReceipt?
+                    do { value = try CognitiveReflectionReceipt(payload: payload) }
+                    catch {
+                        throw CognitivePersistenceError.invalidRestoreArtifact(
+                            family: family.key, index: index, detail: String(describing: error))
+                    }
                     if let value { reflections[value.id] = value }
                     valid = value != nil
                 case "care":
@@ -397,9 +379,7 @@ extension CognitiveSubstrate {
         case "attention_landing":
             guard let pending = object["pending"] else { return false }
             return pending == .null || AttentionLanding(payload: pending) != nil
-        case "affect":
-            return dateValue(object["updatedAt"]) != nil
-        case "capsule_presentation":
+        case "affect", "capsule_presentation", "mind_ledger":
             return dateValue(object["updatedAt"]) != nil
         case "disposition":
             return dateValue(object["updatedAt"]) != nil
@@ -409,8 +389,6 @@ extension CognitiveSubstrate {
             return validDreamClaims(object["claimKeys"])
         case "emotional_consolidation":
             return dateValue(object["ranAt"]) != nil
-        case "mind_ledger":
-            return dateValue(object["updatedAt"]) != nil
         case "care_retired_migration":
             return uuidValue(object["id"]) != nil && dateValue(object["migratedAt"]) != nil
         case "standing_view", "thought_seed":

@@ -33,8 +33,8 @@ enum ExistingCornersReaders {
                     """)
             }
             if input["__sense_action"] == .string("web.read") {
-                guard input["url"]?.nonemptyString != nil else {
-                    throw SenseFailure(code: "source_unavailable", message: "A fetched site read needs its requested URL.")
+                guard input["url"]?.nonemptyString != nil || input["source_id"]?.nonemptyString != nil else {
+                    throw SenseFailure(code: "source_unavailable", message: "A web read needs a URL or this turn’s HTTP source_id with find.")
                 }
                 return ("read_page", input)
             }
@@ -89,7 +89,6 @@ enum ExistingCornersReaders {
             throw SenseFailure(code: "source_unavailable", message: try outputText(reply.payload))
         }
         if case .string(let text)? = object["text"] { return text }
-        if case .object(let output)? = object["output"], case .string(let text)? = output["text"] { return text }
         throw SenseFailure(code: "bad_output", message: "The document reader returned no text.")
     }
 }

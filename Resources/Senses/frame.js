@@ -1,7 +1,7 @@
 var NativeKit = (() => {
     const maximumTextBytes = 40000; // NativePage.maximumTextBytes
     const maximumItems = 100000;
-    let lastFileBytes, lastPage, lastRows;
+    let fileVersion, lastFileVersion, lastPage, lastRows;
     function fail(message) { throw new Error(message); }
     function utf8Length(s) {
         let n = 0;
@@ -25,7 +25,7 @@ var NativeKit = (() => {
         if (material.kind !== "file" || !material.data) fail("This sense needs file bytes from sense.source.read");
         const data = material.data instanceof Uint8Array ? material.data : Uint8Array.from(material.data);
         if (data.length > 128 * 1024 * 1024) fail("File exceeds the 128 MiB reader limit");
-        lastFileBytes = data;
+        fileVersion = material.version;
         return data;
     }
     function root(material, corner) {
@@ -42,21 +42,19 @@ var NativeKit = (() => {
         return { name: String(name), kind, address: at, text: paragraphs(text), verbs };
     }
     function paragraphs(text) { return String(text).replace(/\r\n|[\r\u2028\u2029]/g, "\n"); }
-    // Compare source-owned structural rows, not a clipped published page.
     function deltaRows(before, after) {
         const old = new Map(before.map(row => [row.address, row]));
-        const next = new Map(after.map(row => [row.address, row]));
+        const next = new Set(after.map(row => row.address));
         let added = 0, removed = 0, changed = 0; const details = [];
         const show = value => prefix(sense.redactText(String(value || "")).replace(/\s+/g, " ").trim(), 100);
-        function detail(text) { if (details.length < 3) details.push(text); }
         for (const row of after) {
             const prior = old.get(row.address);
-            if (!prior) { added++; detail("added " + show(row.kind) + " “" + show(row.name) + "”: " + show(row.text)); }
+            if (!prior) { added++; if (details.length < 3) details.push("added " + show(row.kind) + " “" + show(row.name) + "”: " + show(row.text)); }
             else if (prior.name !== row.name || prior.kind !== row.kind || prior.text !== row.text || prior.deltaKey !== row.deltaKey) {
-                changed++; detail("changed " + show(row.kind) + " “" + show(row.name) + "”: " + show(prior.text || prior.name) + " → " + show(row.text || row.name));
+                changed++; if (details.length < 3) details.push("changed " + show(row.kind) + " “" + show(row.name) + "”: " + show(prior.text || prior.name) + " → " + show(row.text || row.name));
             }
         }
-        for (const row of before) if (!next.has(row.address)) { removed++; detail("removed " + show(row.kind) + " “" + show(row.name) + "”"); }
+        for (const row of before) if (!next.has(row.address)) { removed++; if (details.length < 3) details.push("removed " + show(row.kind) + " “" + show(row.name) + "”"); }
         if (!added && !removed && !changed) return "";
         return sense.redactText(added + " added, " + removed + " removed, " + changed + " changed" + (details.length ? "; " + details.join("; ") : ""));
     }
@@ -68,7 +66,6 @@ var NativeKit = (() => {
     // A request for a thing includes that thing and its descendants. A part
     // cursor resumes both item and UTF-8-safe text offset; nothing disappears.
     function publish(corner, base, title, items, request = {}, sourceNote = "") {
-        lastRows = items;
         if (items.length > maximumItems) fail("Document exceeds the 100,000 thing limit");
         const identities = new Set();
         for (const item of items) {
@@ -116,18 +113,17 @@ var NativeKit = (() => {
         // sense.publish supplies the record's corner; the JS page contract does
         // not encode Swift's associated-value SenseCorner enum.
         sense.publish(page);
+        lastFileVersion = fileVersion;
+        lastRows = items;
         lastPage = page;
     }
     function changed(material) {
         if (material.kind !== "file" || !material.data) fail("File watching needs file bytes");
-        const next = material.data;
-        if (lastFileBytes && next.length === lastFileBytes.length && next.every((b, i) => b === lastFileBytes[i])) return;
-        // The changed entry supplies these bytes to source.read(). Use the root,
-        // even if the preceding read selected a folded part of the document.
+        if (lastFileVersion && material.version === lastFileVersion) return;
         const previous = lastRows;
         read({});
         if (!lastPage) fail("A changed file must publish its page");
-        if (!previous) return; // registration-race read establishes a baseline
+        if (!previous) return;
         const delta = deltaRows(previous, lastRows);
         if (delta) sense.notify({ address: lastPage.address, summary: prefix(delta, 900) });
     }

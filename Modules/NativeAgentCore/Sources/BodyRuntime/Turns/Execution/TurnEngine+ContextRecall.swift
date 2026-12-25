@@ -1,4 +1,5 @@
 import Dispatch
+import DeskCore
 import Foundation
 import NativeAgentCore
 import MindCore
@@ -10,10 +11,9 @@ extension TurnEngine {
     func awaitQueryEmbedding(_ gathering: ContextGathering, semanticQuery: String,
         queryEmbeddingTicket: ContextQueryEmbeddingTicket?, contextFlowMode: ContextFlowMode, crossSessionRecall: Bool) async throws
         -> (readyQueryEmbedding: ContextQueryEmbeddingValue?, semanticRecallEnabled: Bool) {
-        let recallRepairRoot = gathering.recallRepairRoot
         let readyQueryEmbedding: ContextQueryEmbeddingValue?
         let embeddingWaitStartNs = DispatchTime.now().uptimeNanoseconds
-        if !gathering.rehearsing, contextFlowMode == .active, crossSessionRecall,
+        if contextFlowMode == .active, crossSessionRecall,
            !semanticQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             do {
                 guard let queryEmbeddingTicket else {
@@ -24,83 +24,66 @@ extension TurnEngine {
                 if error is CancellationError { throw error }
                 try Task.checkCancellation()
                 readyQueryEmbedding = nil
-                gathering.noteRecallUnavailable(error, input: "semantic recall", operation: "context.semantic_query", owner: "memory.embedding")
+                gathering.noteRecallUnavailable(error, input: "semantic recall", operation: "context.semantic_query")
             }
         } else {
             readyQueryEmbedding = nil
         }
         gathering.trace.setFlag("contextFlow.semanticQueryReady", readyQueryEmbedding != nil)
-        if let readyQueryEmbedding {
-            RepairOwed.settle(recallRepairRoot, operation: "context.semantic_query",
-                evidence: .init(source: "memory.embedding", id: readyQueryEmbedding.modelFingerprint))
-        }
         gathering.trace.record(.queryEmbeddingWait, since: embeddingWaitStartNs, of: .contextBase)
         let semanticRecallEnabled = crossSessionRecall && (contextFlowMode != .active
             || semanticQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || readyQueryEmbedding != nil)
         return (readyQueryEmbedding, semanticRecallEnabled)
     }
-    func readUserCore(_ gathering: ContextGathering, surface: String, crossSessionRecall: Bool) async throws
-        -> (userMemoryCore: [String], userEstablished: JSONValue) {
-        let recallRepairRoot = gathering.recallRepairRoot
-        let userMemoryCore: [String]
-        var userEstablished: JSONValue = .null
+    func readUserCore(surface: String, crossSessionRecall: Bool, turn: Turn) async throws
+        -> (userMemoryCore: UserPicture?, notes: ContextStageNotes) {
+        var notes = ContextStageNotes(turn: turn)
+        var userMemoryCore: UserPicture?
         var userCoreUnavailable = false
         let userCoreStartNs = DispatchTime.now().uptimeNanoseconds
-        if !crossSessionRecall {
-            userMemoryCore = []
-        } else if let dataRoot = remPinsDataRoot {
-            do {
-                if gathering.rehearsing && !MemoryStore.usesDefaultDataRoot(dataRoot) { throw MemoryV2Error.storageUnavailable }
-                let core = try await MemoryStore.resolvedOwner(dataRoot: dataRoot)
-                    .userPromptCoreTimed(surface: surface, rehearsing: gathering.rehearsing)
-                userMemoryCore = core.facts
-                userEstablished = .bool(core.established)
-                gathering.trace.setCount("memory.userCoreWorkMs", Int(core.workNanoseconds / 1_000_000))
-            } catch {
-                if error is CancellationError { throw error }
-                try Task.checkCancellation()
-                gathering.trace.setLabel("memory.userCoreErrorType", String(reflecting: type(of: error)))
+        if crossSessionRecall {
+            if let dataRoot = remPinsDataRoot {
+                do {
+                    let core = try await MemoryStore.resolvedOwner(dataRoot: dataRoot).userPromptCoreTimed(surface: surface)
+                    userMemoryCore = core.facts
+                    notes.trace.setCount("memory.userCoreWorkMs", Int(core.workNanoseconds / 1_000_000))
+                } catch {
+                    if error is CancellationError { throw error }
+                    try Task.checkCancellation()
+                    notes.trace.setLabel("memory.userCoreErrorType", String(reflecting: type(of: error)))
+                    userCoreUnavailable = true
+                    notes.recallUnavailable(error, input: "user memory", operation: "memory.user_core")
+                }
+            } else {
                 userCoreUnavailable = true
-                userMemoryCore = []
-                gathering.noteRecallUnavailable(error, input: "user memory", operation: "memory.user_core", owner: "memory/memory.sqlite")
+                notes.recallUnavailable(
+                    ToolFailureError("The user memory data root is unavailable.", effects: .none,
+                        owner: "memory/memory.sqlite", code: "memory_user_core_unavailable", recovery: .repair),
+                    input: "user memory", operation: "memory.user_core")
             }
-        } else {
-            userMemoryCore = []
-            userCoreUnavailable = true
-            gathering.noteRecallUnavailable(
-                ToolFailureError("The user memory data root is unavailable.", effects: .none,
-                    owner: "memory/memory.sqlite", code: "memory_user_core_unavailable", recovery: .repair),
-                input: "user memory", operation: "memory.user_core", owner: "memory/memory.sqlite"
-            )
         }
-        gathering.trace.setFlag("memory.userCoreUnavailable", userCoreUnavailable)
-        if !gathering.rehearsing, crossSessionRecall, remPinsDataRoot != nil, !userCoreUnavailable {
-            RepairOwed.settle(recallRepairRoot, operation: "memory.user_core",
-                evidence: .init(source: "memory/memory.sqlite", id: "userPromptCore"))
-        }
-        gathering.trace.record(.userCore, since: userCoreStartNs, of: .contextBase)
-        gathering.trace.setCount("memory.userCoreFacts", userMemoryCore.count)
-        return (userMemoryCore, userEstablished)
+        notes.trace.setFlag("memory.userCoreUnavailable", userCoreUnavailable)
+        notes.trace.record(.userCore, since: userCoreStartNs)
+        notes.trace.setCount("memory.userCoreFacts", userMemoryCore?.carried.count ?? 0)
+        return (userMemoryCore, notes)
     }
 
     func recallMemories(_ gathering: ContextGathering, surface: String, sessionID: String?, recallQueryOverride: String?,
         recallHistory: [SessionHistoryPromptRenderer.Renderable]?, preparedContextTurn: ContextPreparedTurn?, crossSessionRecall: Bool)
         async throws -> (remPins: [REMPin], recalled: [MemoryRecallHit], servedContextMemoryIDs: [String], contextFlowMemoryAtomCount: Int?) {
-        let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget, recallRepairRoot = gathering.recallRepairRoot
+        let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget
         let remStartNs = DispatchTime.now().uptimeNanoseconds
         var remPins: [REMPin] = []
-        if let dataRoot = remPinsDataRoot {
+        if ReplyInfluence.voice.enabled(), let dataRoot = remPinsDataRoot {
             do {
                 if let index = try await REMPinsReader.read(dataRoot: dataRoot) {
                     remPins = REMPinsReader.latest(index, latestN: 3)
-                    RepairOwed.settle(dataRoot, operation: "rem_pins.read",
-                        evidence: .init(source: "rem_pins.json", id: "turn_pins"))
                 }
             } catch {
                 if error is CancellationError { throw error }
                 try Task.checkCancellation()
-                gathering.noteRecallUnavailable(error, input: "REM pins", operation: "rem_pins.read", owner: "rem_pins.json")
+                gathering.noteRecallUnavailable(error, input: "REM pins", operation: "rem_pins.read")
             }
         }
         gathering.trace.record(.remPinsRead, since: remStartNs, of: .contextBase)
@@ -146,21 +129,17 @@ extension TurnEngine {
                     effectiveRecallQuery,
                     k: turnBudget.recallRowLimit,
                     persona: MemoryV2Defaults.personaID,
-                    surface: surface
+                    surface: surface,
+                    associationsEnabled: gathering.associations
                 )
                 gathering.trace.setMemoryRecallOutcome(.succeeded(hitCount: recalled.count))
-                RepairOwed.settle(recallRepairRoot, operation: "memory.turn_recall",
-                    evidence: .init(source: "memory/memory.sqlite", id: "recall"))
             } catch {
                 if error is CancellationError { throw error }
                 try Task.checkCancellation()
                 gathering.trace.setMemoryRecallOutcome(.failed(
                     errorType: String(reflecting: type(of: error))
                 ))
-                let repairRequired = await memory.recallRepairRequired(for: error)
-                try Task.checkCancellation()
-                gathering.noteRecallUnavailable(error, input: "memory recall", operation: "memory.turn_recall", owner: "memory/memory.sqlite",
-                    repairRequired: repairRequired)
+                gathering.noteRecallUnavailable(error, input: "memory recall", operation: "memory.turn_recall")
             }
         } else {
             gathering.trace.setMemoryRecallOutcome(.notConfigured)

@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 import os
-// Blueprint: | `TurnTraceBus.swift` | Bounded live/disk queues; durable terminals and scoped flush; dispatch ordinals sealed at closure |
+// Blueprint: | `TurnTraceBus.swift` | Bounded live/disk queues; durable terminals and scoped flush |
 
 public actor TurnTraceBus {
     public static let shared = TurnTraceBus()
@@ -24,7 +24,7 @@ public actor TurnTraceBus {
     private var sinks: [UUID: AsyncStream<TurnTraceEvent>.Continuation] = [:]
 
     private nonisolated let persistLane: TurnTracePersistLane
-    private nonisolated let persistQueue = _FIFO<TrackedEvent>(capacity: 4096)
+    private nonisolated let persistQueue = _FIFO<Queued>(capacity: 4096)
     private nonisolated let flushes = TurnFlushes()
 
     public init(persistLane: TurnTracePersistLane = TurnTracePersistLane()) {
@@ -66,6 +66,17 @@ public actor TurnTraceBus {
     private struct TrackedEvent: Sendable {
         let event: TurnTraceEvent
         let ticket: UUID
+    }
+
+    private enum Queued: Sendable {
+        case event(TrackedEvent)
+        case detail(JoinedDetail)
+    }
+
+    private struct JoinedDetail: Sendable {
+        let row: ExperienceStore.Detail
+        let store: ExperienceStore
+        let written: @Sendable (Result<Void, any Error>) -> Void
     }
 
     private final class TurnFlushes: Sendable {
@@ -246,21 +257,12 @@ public actor TurnTraceBus {
         try Task.checkCancellation()
         let marker = flushes.capture(turnId)
         defer { flushes.remove(marker) }
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { try await marker.wait() }
-            group.addTask {
-                try await Task.sleep(nanoseconds: 5_000_000_000)
-                throw ToolFailureError("Turn \(turnId)'s trace flush did not finish within five seconds; recovery remains unconfirmed.", effects: .unknown)
-            }
-            defer { group.cancelAll() }
-            try await group.next()
-        }
+        try await marker.wait()
         try Task.checkCancellation()
     }
 
-    public nonisolated static func fire(_ event: TurnTraceEvent, on bus: TurnTraceBus = .shared, turn: Turn? = nil) {
+    public nonisolated static func fire(_ event: TurnTraceEvent, on bus: TurnTraceBus = .shared) {
         guard bus !== silent else { return }
-        let event = sequencingDispatch(event, turn: turn)
         let tracked = TrackedEvent(event: event, ticket: bus.flushes.begin(event.turnId))
         if !emissionPump.enqueue(.init(tracked: tracked, bus: bus), deliver: { pending in
             await pending.bus.deliver(pending.tracked)
@@ -287,7 +289,7 @@ public actor TurnTraceBus {
             payload: payload,
             turn: turn
         )
-        fire(event, on: TurnTraceContext.bus ?? .shared, turn: turn)
+        fire(event, on: TurnTraceContext.bus ?? .shared)
     }
 
     public func deliver(_ event: TurnTraceEvent) {
@@ -298,17 +300,43 @@ public actor TurnTraceBus {
     private func deliver(_ tracked: TrackedEvent) {
         let event = tracked.event
         if event.turnId != "unknown" || event.diagnostic.isEmpty { deliverToSubscribers(event) }
-        if !persistQueue.enqueue(tracked, limit: 256, deliverBatch: { [persistLane, flushes] batch in
-            do {
-                try await persistLane.appendBatch(batch.map(\.event))
-                for next in batch { flushes.end(next) }
-            } catch {
-                ModuleLog(category: "TurnTracePersistLane")("append of \(batch.count) events failed: \(error)", level: .error)
-                for next in batch { flushes.end(next, error: error) }
-            }
-        }) {
+        if !persist(.event(tracked)) {
             flushes.end(tracked, error: ToolFailureError("Trace persistence queue was full; the turn's evidence is incomplete.", effects: .unknown))
         }
+    }
+
+    package nonisolated func join(_ row: ExperienceStore.Detail, in dataRoot: URL,
+                                  written: @escaping @Sendable (Result<Void, any Error>) -> Void) -> Bool {
+        guard self !== Self.silent, row.row.count <= ExperienceStore.maxRowBytes else { return false }
+        return persist(.detail(JoinedDetail(row: row, store: .at(dataRoot), written: written)))
+    }
+
+    private nonisolated func persist(_ queued: Queued) -> Bool {
+        persistQueue.enqueue(queued, limit: 256, deliverBatch: { [persistLane, flushes] batch in
+            var events: [TrackedEvent] = [], riding: [JoinedDetail] = [], apart: [JoinedDetail] = []
+            let store = persistLane.store
+            for next in batch {
+                switch next {
+                case .event(let tracked): events.append(tracked)
+                case .detail(let joined): if joined.store === store { riding.append(joined) } else { apart.append(joined) }
+                }
+            }
+            do {
+                try await persistLane.appendBatch(events.map(\.event), with: riding.map(\.row))
+                for next in events { flushes.end(next) }
+                for next in riding { next.written(.success(())) }
+            } catch {
+                ModuleLog(category: "TurnTracePersistLane")("append of \(batch.count) rows failed: \(error)", level: .error)
+                for next in events { flushes.end(next, error: error) }
+                for next in riding { next.written(.failure(error)) }
+            }
+            for next in apart {
+                do {
+                    try await next.store.note([next.row])
+                    next.written(.success(()))
+                } catch { next.written(.failure(error)) }
+            }
+        })
     }
 
     public func deliverDurably(_ event: TurnTraceEvent) async throws {
@@ -321,42 +349,6 @@ public actor TurnTraceBus {
         if try await persistLane.appendChecked(event, transitionId: transitionId, durable: true) {
             deliverToSubscribers(event)
         }
-    }
-
-    private final class DispatchCoverage: TurnPart, Sendable {
-        static let unset: DispatchCoverage? = nil
-        let turnID: String
-        let sequence = Mutex<(life: String, next: Int64?)>((life: UUID().uuidString, next: 0))
-
-        init(turnID: String) { self.turnID = turnID }
-    }
-
-    package nonisolated static func holdingDispatchCoverage(_ turn: Turn) -> Turn {
-        if turn[DispatchCoverage.self]?.turnID == turn.id { return turn }
-        var held = turn
-        held[DispatchCoverage.self] = DispatchCoverage(turnID: turn.id)
-        return held
-    }
-
-    package nonisolated static func releasingDispatchCoverage(_ turn: Turn) -> Turn {
-        var released = turn
-        released[DispatchCoverage.self] = nil
-        return released
-    }
-
-    private nonisolated static func sequencingDispatch(_ event: TurnTraceEvent, turn: Turn?) -> TurnTraceEvent {
-        guard event.kind == "tool.dispatch" || event.kind == "tool.dispatch.closed", event.payload.objectValue != nil,
-              let coverage = turn?[DispatchCoverage.self], coverage.turnID == event.turnId,
-              let mark = coverage.sequence.withLock({ row -> JSONValue? in
-                  guard let ordinal = row.next else { return nil }
-                  let mark: JSONValue = .object(["life": .string(row.life), "ordinal": .int(ordinal)])
-                  if event.kind == "tool.dispatch" {
-                      let (next, overflow) = ordinal.addingReportingOverflow(1)
-                      row = overflow ? (life: UUID().uuidString, next: 0) : (life: row.life, next: next)
-                  } else { row.next = nil }
-                  return mark
-              }) else { return event }
-        return event.addingBoundedPayloadField("dispatchCoverage", mark)
     }
 
     func deliverToSubscribers(_ event: TurnTraceEvent) {

@@ -1,9 +1,10 @@
 import CryptoKit
 import Foundation
+import MacNerves
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ResponseOutcomeObservationV2.swift` | Versioned outcome evidence and tool and motor references |
+// Blueprint: | `ResponseOutcomeObservationV2.swift` | Versioned outcome evidence and tool and motor references, saved with the reply |
 
 public enum OutcomeEvidenceState: String, Codable, Sendable, Equatable, CaseIterable {
     case observed
@@ -48,7 +49,7 @@ public struct ResponseOutcomeMotorReference: Codable, Sendable, Equatable {
 public struct ResponseOutcomeObservationV2: Codable, Sendable, Equatable {
     public static let schema = "response.outcome-observation.v2"
     public static let requiredDimensionKeys: Set<String> = [
-        "responsePersistence", "context", "provider", "tools", "motor", "reaction",
+        "responsePersistence", "context", "provider", "tools", "motor",
     ]
 
     public let schema: String
@@ -66,7 +67,7 @@ public struct ResponseOutcomeObservationV2: Codable, Sendable, Equatable {
     public let turnElapsedMs: Int?
     public let tools: [ResponseOutcomeToolReference]
     public let motorActions: [ResponseOutcomeMotorReference]
-    public private(set) var dimensionStates: [String: OutcomeEvidenceState]
+    public let dimensionStates: [String: OutcomeEvidenceState]
 
     public init(
         turnID: String,
@@ -124,7 +125,7 @@ public struct ResponseOutcomeObservationV2: Codable, Sendable, Equatable {
               decoded.contextGenerationID.map({ $0 >= 0 }) ?? true,
               decoded.providerID.map({ Self.closedToken($0, maximum: 128) != nil }) ?? true,
               decoded.providerModel.map({ Self.closedToken($0, maximum: 256) != nil }) ?? true,
-              Set(decoded.dimensionStates.keys) == Self.requiredDimensionKeys,
+              Self.requiredDimensionKeys.isSubset(of: decoded.dimensionStates.keys),
               decoded.dimensionStates.keys.allSatisfy({ Self.closedToken($0, maximum: 64) != nil }),
               decoded.tools.allSatisfy(Self.validTool),
               decoded.motorActions.allSatisfy(Self.validMotor)
@@ -137,12 +138,6 @@ public struct ResponseOutcomeObservationV2: Codable, Sendable, Equatable {
               let observation = Self(jsonValue: raw), observation.sessionID == sessionID,
               row["id"] == .string(observation.messageID) else { return nil }
         return observation
-    }
-
-    func promotingReactionEvidence() -> Self {
-        var copy = self
-        copy.dimensionStates["reaction"] = .observed
-        return copy
     }
 
     package static func aggregateMotorEvidence(
@@ -164,7 +159,7 @@ public struct ResponseOutcomeObservationV2: Codable, Sendable, Equatable {
     private static func validTool(_ value: ResponseOutcomeToolReference) -> Bool {
         closedToken(value.callID, maximum: 128) != nil
             && closedToken(value.tool, maximum: 128) != nil
-            && ["succeeded", "failed", "refused", "cancelled", "timeout", "unknown"].contains(value.resultClass)
+            && ChatToolOutcome.ExactResultClass(rawValue: value.resultClass) != nil
     }
 
     private static func validMotor(_ value: ResponseOutcomeMotorReference) -> Bool {

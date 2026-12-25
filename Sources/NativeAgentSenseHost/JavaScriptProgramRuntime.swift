@@ -5,7 +5,7 @@ import JavaScriptCore
 import SenseCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `JavaScriptProgramRuntime.swift` | JavaScriptCore context lifetime, source leases and bounded execution |
+// Blueprint: | `JavaScriptProgramRuntime.swift` | JavaScriptCore context lifetime, source leases, bounded execution and the view of what a script returned, its calls closed first and only its own fields taken into the ending written here: the whole text behind a piece cut in the middle of a sentence, the value behind a field read in the wrong place |
 
 @safe final class JavaScriptProgramRuntime {
     private typealias ShouldTerminate = @convention(c) (JSContextRef?, UnsafeMutableRawPointer?) -> Bool
@@ -131,16 +131,46 @@ import PersistenceCore
     }()
 
     let io: PlugIO
-    private let parser: ProgramAnalyzer
-    var callLines: [String: Int]?
+    private struct Binding {
+        let id: String
+        let program: OwnedProgram
+        let fresh: Bool
+        let source: String
+        let kit: String
+        let callLines: [String: Int]
+
+        init(id: String, program: OwnedProgram, fresh: Bool) throws {
+            self.id = id
+            self.program = program
+            self.fresh = fresh
+            source = program.entry == .functionBody ? "(function () {" + program.source + "\n})" : program.source
+            kit = try JavaScriptProgramRuntime.resource(SenseSandboxProfile.partLibrary)
+            if let sealed = program.analysis?.callLines {
+                callLines = sealed
+            } else {
+                let analyzer = try ProgramAnalyzer().function()
+                let locations = analyzer.invokeMethod("locations", withArguments: [source])
+                guard analyzer.context.exception == nil, let lines = locations?.toDictionary() as? [String: Int] else {
+                    throw SenseFailure(code: "analysis_failed", message: "Could not read program call locations.")
+                }
+                callLines = lines
+            }
+        }
+    }
+    private var binding: Binding?
+    private var syntaxPassed = false
+    private var sense: OwnedProgram?
+    var program: OwnedProgram? { binding?.program ?? sense }
+    var callLines: [String: Int]? { binding?.callLines }
     let progress: ProgressWindow
     private var progressCell: UnsafeMutableRawPointer { unsafe Unmanaged.passUnretained(progress).toOpaque() }
     private var context: JSContext?
     private var body: JSValue?
     private var callProgram: JSValue?
     private var updateInput: JSValue?
+    private var view: JSValue?
+    private var written: JSValue?
     private var record: SenseRecord?
-    private(set) var program: OwnedProgram?
     var id = 0
     var callID = 0
     private var entryProgress = SenseEntryProgress()
@@ -158,8 +188,8 @@ import PersistenceCore
     private var thrown: JSValue?
     private var latched: SenseFailure?
 
-    init(io: PlugIO, parser: ProgramAnalyzer) {
-        self.io = io; self.parser = parser; progress = ProgressWindow(io: io)
+    init(io: PlugIO) {
+        self.io = io; progress = ProgressWindow(io: io)
     }
 
     deinit {
@@ -171,19 +201,44 @@ import PersistenceCore
         acceptingCalls = true
         defer { acceptingCalls = false }
         if let failure = Self.memoryFailure() { throw failure }
-        if message["type"] as? String != "changed" {
-            guard let raw = message["program"] as? [String: Any] else {
-                throw failure("bad_input", "JavaScript run requires its exact owned program.")
+        switch message["type"] as? String {
+        case "bind":
+            guard program == nil, let id = message["binding"] as? String, !id.isEmpty,
+                  let fresh = message["freshContext"] as? Bool else {
+                throw failure("bad_input", "A program binds once on an unused helper.")
             }
-            let decoded = try JSONDecoder().decode(OwnedProgram.self, from: JSONValue(fromFoundation: raw).serializedData(pretty: false))
-            try decoded.validate()
-            if let program, program != decoded {
-                throw failure("bad_input", "A helper cannot switch its program identity or source.")
+            let decoded = try definition(message)
+            guard decoded.kind != .sense, fresh || decoded.isResident && decoded.kind != .turn else {
+                throw failure("bad_input", "Invalid program or realm for this binding.")
             }
-            program = decoded
-            if decoded.kind != .sense { try runProgram(decoded, message: message); return }
+            let bound = try autoreleasepool { try Binding(id: id, program: decoded, fresh: fresh) }
+            binding = bound
+            try runProgram(bound, message: message)
+        case "step":
+            guard let binding, syntaxPassed, message["binding"] as? String == binding.id,
+                  message["program"] == nil, message["freshContext"] == nil else {
+                throw failure("bad_input", "A step requires its existing program binding.")
+            }
+            try runProgram(binding, message: message)
+        case "run":
+            let decoded = try definition(message)
+            guard binding == nil, decoded.kind == .sense, sense == nil || sense == decoded else {
+                throw failure("bad_input", "A sense helper cannot switch its program identity or source.")
+            }
+            sense = decoded
+            try runSense(message)
+        case "changed": try runSense(message)
+        default: throw failure("bad_input", "Unknown program request.")
         }
-        try runSense(message)
+    }
+
+    private func definition(_ message: [String: Any]) throws -> OwnedProgram {
+        guard let raw = message["program"] as? [String: Any] else {
+            throw failure("bad_input", "JavaScript run requires its exact owned program.")
+        }
+        let decoded = try JSONDecoder().decode(OwnedProgram.self, from: JSONValue(fromFoundation: raw).serializedData(pretty: false))
+        try decoded.validate()
+        return decoded
     }
 
     private func runSense(_ message: [String: Any]) throws {
@@ -285,7 +340,8 @@ import PersistenceCore
         home: String? = nil,
         workspace: String? = nil,
         dataRoot: String? = nil,
-        measurementSystem: String? = nil
+        measurementSystem: String? = nil,
+        locale: String? = nil
     ) throws -> JSContext {
         guard let created = JSContext(virtualMachine: JSVirtualMachine()),
               let group = unsafe JSContextGetGroup(created.jsGlobalContextRef) else {
@@ -307,29 +363,20 @@ import PersistenceCore
             created.globalObject.deleteProperty("__senseCall")
         } else {
             var settings: [String: Any] = ["part": program.isPart, "strict": program.isStrict, "turn": kind == .turn,
+                "follows": kind == .script && program.entry == .functionBody && !program.isPart,
                 "optionKeys": OwnedProgram.Calls.optionKeys, "requestKeys": OwnedProgram.Calls.requestKeys,
                 "files": OwnedProgramRunner.hostFilePrimitives.sorted(), "pastAction": OwnedProgramRunner.pastCallsAction]
             if program.isPart {
-                guard let home, let workspace, let dataRoot, let measurementSystem else {
-                    throw failure("bad_input", "An ability requires its home, workspace, data paths and measurement system from the app.")
+                guard let home, let workspace, let dataRoot, let measurementSystem, let locale else {
+                    throw failure("bad_input", "An ability requires its home, workspace, data paths, measurement system and locale from the app.")
                 }
                 settings["home"] = home; settings["workspace"] = workspace
                 settings["dataRoot"] = dataRoot; settings["measurementSystem"] = measurementSystem
+                settings["locale"] = locale
             }
             if let inputJSON { settings["input"] = inputJSON }
-            if callLines == nil {
-                if let sealed = program.analysis?.callLines { callLines = sealed }
-                else {
-                    let source = program.entry == .functionBody ? "(function () {" + program.source + "\n})" : program.source
-                    let analyzer = try parser.function()
-                    let locations = analyzer.invokeMethod("locations", withArguments: [source])
-                    guard analyzer.context.exception == nil, let lines = locations?.toDictionary() as? [String: Int] else {
-                        throw failure("analysis_failed", "Could not read program call locations.")
-                    }
-                    callLines = lines
-                }
-            }
-            let installer = created.evaluateScript(try Self.resource(SenseSandboxProfile.partLibrary), withSourceURL: URL(string: "part-kit.js"))
+            guard let binding else { throw failure("bad_input", "Missing program binding.") }
+            let installer = created.evaluateScript(binding.kit, withSourceURL: URL(string: "part-kit.js"))
             if thrown == nil {
                 let installed = installer?.call(withArguments: [namespace("", created), call, settings])
                 guard let names = installed?.objectForKeyedSubscript("names")?.toArray() as? [String],
@@ -338,6 +385,8 @@ import PersistenceCore
                 }
                 builtinNames = Set(names)
                 bindingFactory = factory
+                view = installed?.objectForKeyedSubscript("view")
+                written = installed?.objectForKeyedSubscript("written")
                 if inputJSON != nil { updateInput = installed?.objectForKeyedSubscript("update") }
                 if program.isPart, let host = try member(in: "", named: "host", context: created) {
                     created.globalObject.defineProperty("host", descriptor: ["value": host])
@@ -380,20 +429,21 @@ import PersistenceCore
         return created
     }
 
-    private func runProgram(_ program: OwnedProgram, message: [String: Any]) throws {
-        guard let fresh = message["freshContext"] as? Bool, !fresh || context == nil else {
+    private func runProgram(_ bound: Binding, message: [String: Any]) throws {
+        let fresh = bound.fresh
+        guard !fresh || context == nil else {
             throw failure("bad_input", "A pooled run requires an empty realm.")
         }
         weak var retired: JSContext?
         weak var retiredVM: JSVirtualMachine?
         let done = try autoreleasepool {
-            let result = try evaluate(program, message: message)
+            let result = try evaluate(bound, message: message)
             acceptingCalls = false
             _ = CFRunLoopRunInMode(.defaultMode, 0, false)
             if fresh {
                 retired = context
                 retiredVM = context?.virtualMachine
-                body = nil; callProgram = nil; updateInput = nil; thrown = nil; latched = nil
+                body = nil; callProgram = nil; updateInput = nil; view = nil; written = nil; thrown = nil; latched = nil
                 bindings.removeAll(); bindingFactory = nil
                 admittedNames.removeAll()
             }
@@ -401,7 +451,7 @@ import PersistenceCore
             if fresh {
                 context = nil
                 id = 0; callID = 0; logBytes = 0
-                progress.begin(id: 0, seconds: nil, kind: program.kind)
+                progress.begin(id: 0, seconds: nil, kind: bound.program.kind)
             }
             return result
         }
@@ -410,15 +460,24 @@ import PersistenceCore
         try io.send(done)
     }
 
-    private func evaluate(_ program: OwnedProgram, message: [String: Any]) throws -> [String: Any] {
+    private func evaluate(_ bound: Binding, message: [String: Any]) throws -> [String: Any] {
+        let program = bound.program
         guard (context == nil || program.isResident), let runID = message["id"] as? Int else {
             throw failure("bad_input", "Program requires an available helper and an integer id.")
         }
         id = runID; callID = 0; logBytes = 0; thrown = nil; latched = nil
         progress.begin(id: id, seconds: program.seconds, kind: program.kind)
-        let inputJSON = try message["input"].map {
-            try JSONValue(fromFoundation: $0).serialize(pretty: false)
-        } ?? ([.run, .verbs, .face].contains(program.entry) ? "{}" : nil)
+        let inputJSON: String?
+        if let payload = message["payload"] {
+            guard let data = payload as? Data, data.count <= program.inputLimit, data.first == UInt8(ascii: "{"),
+                  let text = String(data: data, encoding: .utf8) else {
+                throw failure("invalid_input", "Program input requires a bounded JSON object.")
+            }
+            inputJSON = text
+        } else {
+            guard program.kind != .turn else { throw failure("invalid_input", "A turn step requires input.") }
+            inputJSON = [.run, .verbs, .face].contains(program.entry) ? "{}" : nil
+        }
         let fresh = context == nil
         if fresh {
             _ = try createContext(
@@ -427,7 +486,8 @@ import PersistenceCore
                 home: message["home"] as? String,
                 workspace: message["workspace"] as? String,
                 dataRoot: message["dataRoot"] as? String,
-                measurementSystem: message["measurementSystem"] as? String
+                measurementSystem: message["measurementSystem"] as? String,
+                locale: message["locale"] as? String
             )
         }
         guard let context, let group = unsafe JSContextGetGroup(context.jsGlobalContextRef), let setTimeLimit = unsafe Self.setTimeLimit else {
@@ -440,13 +500,12 @@ import PersistenceCore
         if let thrown {
             throw failure("engine_start_failed", "The script engine did not start: \(thrown)")
         }
-        let programReused = body != nil
-        let compiled = program.entry == .functionBody ? "(function () {" + program.source + "\n})" : program.source
-        let unparsed = body == nil && !parses(compiled)
+        let reused = syntaxPassed
+        if !syntaxPassed { syntaxPassed = try parses(bound.source) }
         if body == nil, program.entry == .functionBody {
-            body = context.evaluateScript(compiled, withSourceURL: URL(string: "app-script.js"))
+            body = context.evaluateScript(bound.source, withSourceURL: URL(string: "app-script.js"))
         } else if body == nil {
-            context.evaluateScript(program.source, withSourceURL: URL(string: "app-script.js"))
+            context.evaluateScript(bound.source, withSourceURL: URL(string: "app-script.js"))
             let entry = program.entry == .face ? "face" : "run"
             if program.entry == .verbs {
                 body = context.evaluateScript("""
@@ -470,13 +529,14 @@ import PersistenceCore
         } else { settled = nil }
         try checkExecution()
         var done: [String: Any] = ["id": id, "type": "program_done"]
-        if program.kind == .turn { done["programReused"] = programReused }
+        if program.kind == .turn { done["programReused"] = reused }
         if thrown == nil, settled?.objectForKeyedSubscript("status")?.toInt32() == 2 {
             thrown = settled?.objectForKeyedSubscript("error")
         }
         if let thrown {
+            done.merge(viewed(nil)) { _, shown in shown }
             var report = exception(thrown)
-            if unparsed { report["syntax"] = true }
+            if !syntaxPassed { report["syntax"] = true }
             done["exception"] = report
             return done
         }
@@ -486,9 +546,9 @@ import PersistenceCore
             return done
         }
         let value = settled.objectForKeyedSubscript("value")
+        var returned: String?
         if let value, !value.isUndefined {
-            let wellFormed = context.evaluateScript("(function (key, value) { return typeof value === 'string' ? value.toWellFormed() : value })")
-            let json = context.objectForKeyedSubscript("JSON")?.invokeMethod("stringify", withArguments: [value, wellFormed].compactMap { $0 })
+            let json = context.objectForKeyedSubscript("JSON")?.invokeMethod("stringify", withArguments: [value, written].compactMap { $0 })
             try checkExecution()
             if thrown != nil || json?.isString != true {
                 let detail = thrown != nil ? "The returned value could not be read: \((thrown?.toString() ?? "").prefix(300))"
@@ -498,13 +558,28 @@ import PersistenceCore
             }
             if let json, json.isString, let text = json.toString() {
                 done["returned"] = try JSONValue.parse(Data(text.utf8)).foundationObject
+                returned = text
             }
         }
+        done.merge(viewed(returned)) { _, shown in shown }
         return done
     }
 
-    private func parses(_ source: String) -> Bool {
-        guard let context, let script = unsafe JSStringCreateWithCFString(source as CFString) else { return true }
+    private func viewed(_ returned: String?) -> [String: Any] {
+        let cause = thrown
+        acceptingCalls = false
+        defer { thrown = cause }
+        let sent: Any = returned.map { $0 as Any } ?? NSNull()
+        guard let shown = view?.call(withArguments: [sent, cause ?? NSNull()]), shown.isString,
+              let text = shown.toString(), case .object(let fields)? = try? JSONValue.parse(Data(text.utf8)) else { return [:] }
+        let own: Set<String> = returned == nil ? ["more", "found", "holding"] : ["returned", "more", "found"]
+        return fields.filter { own.contains($0.key) }.mapValues(\.foundationObject)
+    }
+
+    private func parses(_ source: String) throws -> Bool {
+        guard let context, let script = unsafe JSStringCreateWithCFString(source as CFString) else {
+            throw failure("engine_start_failed", "Could not check program syntax.")
+        }
         defer { unsafe JSStringRelease(script) }
         return unsafe JSCheckScriptSyntax(context.jsGlobalContextRef, script, nil, 1, nil)
     }

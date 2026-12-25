@@ -1,30 +1,21 @@
 import Foundation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `SlashCommandMenu.swift` | Filtered selection from the shared slash command registry |
+// Blueprint: | `SlashCommandMenu.swift` | The slash commands the leading word matches, the marked row kept in view |
 
 struct SlashCommandMenu: View {
     @State private var hoveredCommand: String?
-    var filter: String
-    var selectedCommand: String?
-    var onSelect: (String) -> Void
-    var onDismiss: (() -> Void)? = nil
-
-    static func commands(filter: String) -> [ChatSlashCommandDescriptor] {
-        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return ChatSlashCommandRegistry.all.filter { query.isEmpty || $0.command.hasPrefix(query) }
-    }
-
-    private var filtered: [ChatSlashCommandDescriptor] { Self.commands(filter: filter) }
+    let suggestions: SlashSuggestions
+    let onSelect: (ChatSlashCommandDescriptor) -> Void
 
     var body: some View {
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
-                ForEach(filtered) { cmd in
-                    let selected = selectedCommand == cmd.id
+                ForEach(suggestions.commands) { cmd in
+                    let selected = suggestions.marked == cmd.id
                     Button {
-                        onSelect(cmd.selection)
+                        onSelect(cmd)
                     } label: {
                         HStack(spacing: NativeAgentSpacing.sm) {
                             Text(cmd.displayedInvocation)
@@ -57,14 +48,7 @@ struct SlashCommandMenu: View {
         }
         .frame(minWidth: NativeAgentShellLayout.menuWidth, maxHeight: NativeAgentShellLayout.menuMaxHeight)
         .padding(.vertical, NativeAgentSpacing.xs)
-        .onChange(of: selectedCommand, initial: true) { _, command in
-            if let command { proxy.scrollTo(command) }
-        }
-        .background(
-            Button("") { onDismiss?() }
-                .keyboardShortcut(.escape, modifiers: [])
-                .hidden()
-        )
+        .onChange(of: suggestions.marked, initial: true) { _, command in proxy.scrollTo(command) }
         }
     }
 }

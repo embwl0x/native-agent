@@ -23,7 +23,7 @@ public struct MacIntegrationPermissionReadiness: Sendable {
         let hands = mode == .write && !MacIntegrationID.appBundleIDs(for: integration).isEmpty
             ? " You can look but not act in \(name)." : ""
         return """
-            operator_permission_off: \(name) \(mode.rawValue.capitalized) is off.\(hands) Only the owner can enable Trust > Mac > Apps and features > \(name) \
+            operator_permission_off: \(name) \(mode.rawValue.capitalized) is off.\(hands) Only the owner can enable Trust > Apps and features > \(name) \
             > \(mode.rawValue.capitalized).
             """
     }
@@ -65,7 +65,6 @@ public struct MacIntegrationPermissionMutationProvenance: Sendable, Equatable {
 }
 
 public enum MacIntegrationPermissionStoreError: Error, Sendable, Equatable, LocalizedError {
-    case unreadableStore
     case malformedStore
     case invalidRoot
     case invalidKnownEntry(String)
@@ -74,8 +73,6 @@ public enum MacIntegrationPermissionStoreError: Error, Sendable, Equatable, Loca
 
     public var errorDescription: String? {
         switch self {
-        case .unreadableStore:
-            return "The saved Mac Integration permissions are unreadable."
         case .malformedStore:
             return "The saved Mac Integration permissions are malformed."
         case .invalidRoot:

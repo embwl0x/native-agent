@@ -10,7 +10,7 @@ extension ApprovalInbox {
         approvalID: String, sessionID: String, toolName: String, surface: String,
         summary: String, resultClass: String, resultStatus: String?, ok: Bool?, resultPreview: String?,
         returnedID: String? = nil, effects: String? = nil,
-        recoveredAt: String? = nil
+        undoSteps: JSONValue? = nil, recoveredAt: String? = nil
     ) async throws {
         guard !sessionID.isEmpty, sessionID != ".", sessionID != "..",
               !sessionID.contains("/"), !sessionID.contains("\\") else {
@@ -19,7 +19,7 @@ extension ApprovalInbox {
         let path = root.appendingPathComponent("chat/messages")
             .appendingPathComponent("\(sessionID).jsonl")
         try await ContactThread.upsertApprovalReceipt(at: path, approvalID: approvalID, recoveredAt: recoveredAt) { priorObject in
-            let now = ISO8601DateFormatter().string(from: Date())
+            let now = NativeTimestampFormat.plainZulu(Date())
             let inputJSON = try JSONValue.object([
                 "approvalId": .string(approvalID),
             ]).serialize(pretty: false)
@@ -31,6 +31,8 @@ extension ApprovalInbox {
                 "approvalId": .string(approvalID),
                 "postApproval": .bool(true),
             ]
+            metadata["undoSteps"] = undoSteps ?? priorObject?["metadata"]?.objectValue?["undoSteps"]
+            metadata[UndoEnding.key] = priorObject?["metadata"]?.objectValue?[UndoEnding.key]
             if let ok { metadata["ok"] = .bool(ok) }
             metadata["resultClass"] = .string(resultClass)
             if let resultStatus { metadata["resultStatus"] = .string(resultStatus) }

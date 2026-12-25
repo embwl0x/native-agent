@@ -1,12 +1,13 @@
 import Foundation
 import MindCore
+import NativeAgentShared
 // Blueprint: | `MacChatRetrySnapshot.swift` | `MacChatRetrySnapshot` struct; `capture`, `stillMatchesLocal` |
 
 public protocol MacChatRetryMessage {
     var id: String { get }
     var role: String { get }
     var content: String { get }
-    var retryHasAttachments: Bool { get }
+    var retryAttachments: [PersistedAttachment] { get }
     var retryUserRowPersisted: Bool? { get }
     var retryInputHadAttachments: Bool? { get }
     var retryOrigin: ChatMessageOrigin? { get }
@@ -21,7 +22,7 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
     public let predecessorRelevantMessageId: String?
     public let isSyntheticNotice: Bool
     public let userRowPersisted: Bool
-    public let inputHadAttachments: Bool
+    public let attachments: [PersistedAttachment]
 
     public static func capture<Message: MacChatRetryMessage>(
         target: Message,
@@ -39,7 +40,9 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
         else { return nil }
         let priorUser = messages[priorUserIndex]
         let priorText = priorUser.content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !priorText.isEmpty else { return nil }
+        let attachments = priorUser.retryAttachments
+        guard !priorText.isEmpty || !attachments.isEmpty,
+              !attachments.isEmpty || target.retryInputHadAttachments != true else { return nil }
         let predecessor = messages[..<priorUserIndex]
             .last(where: { $0.role == "user" || $0.role == "assistant" })?.id
         return Self(
@@ -53,8 +56,7 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
             userRowPersisted: isSyntheticNotice
                 ? (target.retryUserRowPersisted ?? true)
                 : true,
-            inputHadAttachments: priorUser.retryHasAttachments
-                || target.retryInputHadAttachments == true
+            attachments: attachments
         )
     }
 
@@ -79,7 +81,7 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
                       user.id == priorUserMessageId,
                       user.role == "user" else { return false }
                 return user.content.trimmingCharacters(in: .whitespacesAndNewlines) == priorUserText
-                    && user.retryOrigin == priorUserOrigin
+                    && user.retryOrigin == priorUserOrigin && user.retryAttachments == attachments
             }
             guard !relevant.contains(where: { $0.id == priorUserMessageId }) else { return false }
             return relevant.last?.id == predecessorRelevantMessageId
@@ -91,6 +93,6 @@ public struct MacChatRetrySnapshot: Equatable, Sendable {
               let user = relevant[..<assistantIndex].last(where: { $0.role == "user" }),
               user.id == priorUserMessageId else { return false }
         return user.content.trimmingCharacters(in: .whitespacesAndNewlines) == priorUserText
-            && user.retryOrigin == priorUserOrigin
+            && user.retryOrigin == priorUserOrigin && user.retryAttachments == attachments
     }
 }

@@ -13,9 +13,11 @@ enum NativeAgentMCPWire {
         case message(body: [String: Any], replayBody: Data, callerName: String?, reportedThread: UUID?,
                      wait: (seconds: Int, progressToken: ID?),
                      project: MessageProjection)
+        case relay(address: String, request: String, text: String, project: @Sendable (String?, Held) -> [String: Any])
         case reply(requestID: String, sessionID: String, offset: Int, waitSeconds: Int, artifactID: String?,
                    project: @Sendable ([String: Any], Held) -> [String: Any])
         case table(arguments: [String: JSONValue], project: @Sendable ([String: Any], Bool, Held) -> [String: Any])
+        case opened(client: String?, body: [String: Any])
         case immediate(status: Int, body: [String: Any])
         case acceptedNotification
     }
@@ -62,20 +64,19 @@ enum NativeAgentMCPWire {
         switch method {
         case "initialize":
             guard let requested = params["protocolVersion"] as? String,
-                  params["capabilities"] is [String: Any], params["clientInfo"] is [String: Any] else {
+                  params["capabilities"] is [String: Any], let client = params["clientInfo"] as? [String: Any] else {
                 return failure(id, code: -32602, message: "Initialization requires protocolVersion, capabilities and clientInfo.")
             }
-            return success(id, result: [
+            let name = ["title", "name"].lazy.compactMap { client[$0] as? String }.first { !$0.isEmpty }
+            return .opened(client: name, body: ["jsonrpc": "2.0", "id": id.value, "result": [
                 "protocolVersion": versions.contains(requested) ? requested : versions[0],
                 "capabilities": ["tools": [:]],
                 "serverInfo": ["name": "NativeAgent", "version": "1.0"],
                 "instructions": """
-                    Talk with \(PeerFacingIdentity.agentName) through persistent full chat sessions. agent_message waits for the reply (up to \
-                    wait_seconds) and returns it; status enqueued means queued, not finished, so read the rest with agent_reply. Keep the returned \
-                    session and request IDs. Never resend solely because a reply is missing. agent_desk reads \(PeerFacingIdentity.agentName)'s \
-                    Desk once the user brings you to the table. \(heldNote)
+                    Talk with \(PeerFacingIdentity.agentName) via agent_message. If enqueued, keep both IDs for agent_reply. Never resend for a missing reply. \
+                    Use a relay's ask reply_to one question at a time and report once. agent_desk reads the shared Desk. \(heldNote)
                     """
-            ])
+            ] as [String: Any]])
         case "ping": return success(id, result: [:])
         case "tools/list":
             guard params["cursor"] == nil else {
@@ -148,6 +149,17 @@ enum NativeAgentMCPWire {
                 number.stringValue == String(number.int64Value) { token = .number(number.int64Value) }
         var message: [String: Any] = ["text": text, "sessionId": session, "request_id": request]
         if let supplied = args["reply_to"] {
+            if let address = supplied as? String, address.hasPrefix("q.") || address.hasPrefix("r.") {
+                guard exactUUID(String(address.dropFirst(2))), session == defaultSession, name == nil else {
+                    return failure(id, code: -32602, message: "Use the relay's exact reply_to from its own session without as.")
+                }
+                return .relay(address: address, request: request, text: text, project: { problem, held in
+                    var fields: [String: Any] = ["status": problem == nil ? "completed" : "rejected", "request_id": request,
+                        "session_id": session, "reply_to": address]
+                    fields["detail"] = problem
+                    return toolResult(id, fields: fields, failed: problem != nil, held: held)
+                })
+            }
             guard let named = supplied as? String, exactUUID(named) else {
                 return failure(id, code: -32602, message: "reply_to is the reply_to of a held message you were given.")
             }
@@ -424,8 +436,7 @@ enum NativeAgentMCPWire {
         table["properties"] = .object(properties)
         return [
             ["name": "agent_message", "description": """
-                Talk with \(agent). This session of yours has its own conversation with \(agent): every message goes on in it, and its mcp- \
-                session_id comes back with each result. Give it a name with as, and \(agent) reaches you by that name, whichever session of \
+                Talk with \(agent). Each session has its own conversation and gets its mcp- session_id back. Relay replies go straight to the job. Give it a name with as, and \(agent) reaches you by that name, whichever session of \
                 yours holds it now. The call waits up to wait_seconds and returns the reply (status answered). If it is still \
                 in progress, the status is enqueued. Keep the returned IDs and read the reply with agent_reply. A reply_to that settles a \
                 held message returns completed. \(heldNote)
@@ -443,8 +454,7 @@ enum NativeAgentMCPWire {
                     Once the name is taken, what \(agent) sends to it after its session has ended waits for the next session that takes it.
                     """],
                 "reply_to": ["type": "string", "description": """
-                    Optional. A held message's reply_to: this message is that message's answer (the first one that names it). Without it, a \
-                    message answers nothing.
+                    Answer a held reply_to once. For a relay use ask for each question and report once at the end.
                     """],
                 "request_id": ["type": "string", "description": """
                     Required canonical UUID you generate. It is this message's replay key: a retry of the SAME message must carry the same \

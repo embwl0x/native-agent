@@ -4,32 +4,27 @@ import MindCore
 import BodyRuntime
 import NativeAgentShared
 import NativeAgentCore
+import SenseCore
 
 // Blueprint: | `InlinePreviewCards.swift` | Notification approval resolution, approval refresh and durable-decision toasts |
 
 enum ApprovalDecisionAction {
     @MainActor static func resolve(
-        id: String,
+        _ shown: ShownRequest,
         decision: String,
         appModel: AppModel
     ) async -> String? {
         do {
-            let resolvedApproval = try await appModel.resolveApproval(id: id, decision: decision)
+            let resolvedApproval = try await appModel.resolveApproval(shown, decision: decision)
             let toast = ApprovalDecisionToastPresentation.toast(
                 for: resolvedApproval,
-                requestedID: id
+                requestedID: shown.id
             )
             ApprovalDecisionToastPresentation.publish(toast, to: appModel.systemToasts)
-            await appModel.engine.approvals.refresh()
-            if !Task.isCancelled {
-                do {
-                    _ = try await appModel.engine.approvals.list()
-                } catch {
-                    if !Task.isCancelled {
-                        print("[NativeAgent] getApprovals failed: \(error)")
-                        appModel.setFailureStatus(error, action: "load approvals")
-                    }
-                }
+            let reading = await appModel.engine.waiting.refresh()
+            if !Task.isCancelled, case .failure(let error) = reading.approvals {
+                print("[NativeAgent] getApprovals failed: \(error)")
+                appModel.setFailureStatus(error, action: "load approvals")
             }
             return toast.kind == .error ? toast.text : nil
         } catch {

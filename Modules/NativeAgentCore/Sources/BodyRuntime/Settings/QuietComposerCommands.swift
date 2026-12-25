@@ -1,4 +1,5 @@
 import SenseCore
+import DeskCore
 import ProviderRouting
 import MindCore
 import Foundation
@@ -134,7 +135,7 @@ public enum QuietComposerCommands {
             }
         case "show_browser", "check_updates":
             return await appModel.quietComposerPresentation(verb: verb)
-        case "set_persona": return setPersona(value, appModel: appModel)
+        case "set_persona": return await setPersona(value, turn: turn)
         case "speak": return await speak(value, appModel: appModel)
         case "write_scratch":
             return await writeScratch(key: choice, value: value, sessionID: sessionID, appModel: appModel)
@@ -240,14 +241,16 @@ public enum QuietComposerCommands {
     }
 
     @MainActor
-    private static func setPersona<Host: QuietComposerCommandPort>(_ raw: String, appModel: Host) -> Outcome {
+    private static func setPersona(_ raw: String, turn: Turn) async -> Outcome {
         let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
-            return .refuse("/persona", "missing_persona", "Pass the persona name in value. It is now \(appModel.chatPersona).")
+            return .refuse("/persona", "missing_persona", "Pass the persona name in value.")
         }
-        let changed = appModel.chatPersona != name
-        appModel.chatPersona = name
-        return .done("/persona", "Chat persona is now \(appModel.chatPersona).", changed: changed)
+        let changed = PersonaSelection.active != name
+        do {
+            let saved = try await NativeAgentEngine.forRoot(turn.dataRoot).personaCommand(name)
+            return .done("/persona", "My persona is \(saved).", changed: changed)
+        } catch { return .refuse("/persona", "persona_unavailable", error.localizedDescription) }
     }
 
     @MainActor

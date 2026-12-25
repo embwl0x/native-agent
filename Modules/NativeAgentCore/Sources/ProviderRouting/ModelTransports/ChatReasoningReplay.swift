@@ -2,11 +2,10 @@ import CryptoKit
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ChatReasoningReplay.swift` | Call-bound reasoning replay, request sizing and required assistant reasoning fields |
+// Blueprint: | `ChatReasoningReplay.swift` | Chat Completions rows with each reply's own reasoning put back, required reasoning fields and the whole request a cache holds |
 
 protocol ChatReasoningProfile: HTTPProviderProfile {
     var reasoningMode: ChatCompletionsStreamDecoder.ReasoningMode { get }
-    var reasoningLedger: ToolCallReplayLedger<JSONValue> { get }
     var extendsWholeRequest: Bool { get }
     var owesReasoningOnEveryAssistantRow: Bool { get }
 }
@@ -16,97 +15,83 @@ extension ChatReasoningProfile {
     var owesReasoningOnEveryAssistantRow: Bool { false }
 }
 
-package enum AdmittedReasoningCharacters: LLMCallPart { package static let unset: Int? = nil }
-
 struct ChatReasoningReplay: Sendable {
     let mode: ChatCompletionsStreamDecoder.ReasoningMode
-    private let ledger: ToolCallReplayLedger<JSONValue>
-    private var prefix: Data?
+    private let provider: String
+    private let model: String
+    private let prefix: Data?
     private var sent: (key: String, next: SentConversation, root: URL)?
-    private(set) var characters = 0
+    private(set) var grown = 0
+    var keepsReply: Bool { sent != nil }
 
     init(_ profile: any ChatReasoningProfile, body: inout [String: Any], input: ProviderStreamInput) async throws {
         mode = profile.reasoningMode
-        ledger = profile.reasoningLedger
-        let owesReasoning = profile.owesReasoningOnEveryAssistantRow && mode == .content
-        let call = input.call
-        let session = call.cacheScope ?? call.session
-        let localTurn = call.turn?.session == nil ? call.turn?.id : nil
-        guard session?.isEmpty == false || localTurn?.isEmpty == false else {
-            var rows = try OpenAITransport.chatMessages(messages: input.messages, system: input.system)
-            if owesReasoning { Self.fillMissingReasoning(in: &rows) }
-            body["messages"] = rows
-            return
-        }
-        let messages = try OpenAITransport.chatMessages(messages: [], system: input.system)
-        let identity: [String: Any] = ["provider": profile.providerId, "session": session ?? "", "localTurn": localTurn ?? "",
-            "verified": call.cacheScope ?? call.turn?.verifiedSessionID ?? "", "scope": session ?? "", "root": call.turn?.dataRoot.path ?? "",
-            "model": input.model, "tools": body["tools"] ?? [], "system": messages]
-        var hash = SHA256()
-        let identityBytes = try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys])
-        hash.update(data: identityBytes)
-        var perMessage: [[[String: Any]]] = []
-        var unsigned: [[[String: Any]]] = []
-        for message in input.messages {
-            var rows = try chatCompletionsMessages(from: message)
-            unsigned.append(rows)
-            if message.role == .assistant, rows.first?["tool_calls"] != nil {
-                let calls = message.content.compactMap { block -> LLMStreamToolCall? in
-                    guard case .toolUse(let id, let name, let args) = block else { return nil }
-                    return .init(id: id, name: name, inputJSON: args)
-                }
-                let keys = try Self.keys(Data(hash.finalize()), calls)
-                if mode == .callExtra {
-                    let kept = await ledger.payload(forAny: keys)?.objectValue ?? [:]
-                    var toolCalls = rows[0]["tool_calls"] as? [[String: Any]] ?? []
-                    for index in toolCalls.indices {
-                        let id = toolCalls[index]["id"] as? String ?? ""
-                        if let extra = kept[id] {
-                            toolCalls[index]["extra_content"] = extra.foundationObject
-                            characters += try extra.serializedData(pretty: false).count
-                        } else if index == 0 {
-                            toolCalls[index]["extra_content"] = Self.unsignedCall
-                        }
-                    }
-                    if let limit = call[AdmittedReasoningCharacters.self], characters > limit {
-                        throw ProviderFailure.Diagnostic(cause: .requestRejected, detail: "Reasoning replay grew after admission. Fit the request again.")
-                    }
-                    rows[0]["tool_calls"] = toolCalls
-                } else if let value = await ledger.payload(forAny: keys) {
-                    let field = [mode.rawValue: value.foundationObject]
-                    let bytes = try JSONSerialization.data(withJSONObject: field, options: [.sortedKeys])
-                    characters += String(decoding: bytes, as: UTF8.self).count - 1
-                    if let limit = call[AdmittedReasoningCharacters.self], characters > limit {
-                        throw ProviderFailure.Diagnostic(cause: .requestRejected, detail: "Reasoning replay grew after admission. Fit the request again.")
-                    }
-                    rows[0][mode.rawValue] = field[mode.rawValue]
+        provider = profile.providerId
+        model = input.model
+        let system = try OpenAITransport.chatMessages(messages: [], system: input.system)
+        let plain = try input.messages.map { try chatCompletionsMessages(from: $0) }
+        var thread = try ReasoningThread(opening: ["system": system, "tools": body["tools"] ?? []])
+        var thoughts: [(row: Int, thought: LLMReasoning, value: JSONValue, agrees: Bool)] = []
+        for (index, message) in input.messages.enumerated() {
+            if plain[index].first?["tool_calls"] != nil {
+                for case .reasoning(let thought) in message.content {
+                    thoughts.append((index, thought, try JSONValue.parse(thought.item), thought.provider == profile.providerId
+                        && thought.model == input.model && (thought.prefix == nil || thought.prefix == thread.digest)))
                 }
             }
-            if owesReasoning { Self.fillMissingReasoning(in: &rows) }
-            for row in rows { hash.update(data: try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])) }
-            perMessage.append(rows)
+            for row in plain[index] { try thread.add(row, role: message.role.rawValue) }
         }
-        prefix = Data(hash.finalize())
-        guard profile.extendsWholeRequest, session?.isEmpty == false else {
-            body["messages"] = messages + perMessage.flatMap { $0 }
+        prefix = mode == .content ? nil : thread.digest
+        var signed = plain
+        var run = ReasoningRun()
+        for held in thoughts.reversed() {
+            guard run.admits(held.thought, agrees: held.agrees) else { break }
+            if mode == .callExtra {
+                Self.sign(&signed[held.row][0], with: held.value.objectValue ?? [:])
+            } else {
+                signed[held.row][0][mode.rawValue] = held.value.foundationObject
+            }
+        }
+        LLMCallTraceRecorder.recordReasoningSent(run.sent)
+        for index in signed.indices {
+            if mode == .callExtra, signed[index].first?["tool_calls"] != nil { Self.sign(&signed[index][0], with: [:]) }
+            if mode == .content, profile.owesReasoningOnEveryAssistantRow { Self.fillMissingReasoning(in: &signed[index]) }
+        }
+        let call = input.call
+        let session = call.cacheScope ?? call.session ?? ""
+        guard profile.extendsWholeRequest, !session.isEmpty else {
+            body["messages"] = system + signed.flatMap { $0 }
             return
         }
-        let key = Data(SHA256.hash(data: identityBytes)).base64EncodedString()
-        let rendered = try perMessage.map { try $0.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } }
-        let agreed = try unsigned.map { try $0.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } }
+        let localTurn = call.turn?.session == nil ? call.turn?.id : nil
+        let identity: [String: Any] = ["provider": profile.providerId, "session": session, "localTurn": localTurn ?? "",
+            "verified": call.cacheScope ?? call.turn?.verifiedSessionID ?? "", "scope": session, "root": call.turn?.dataRoot.path ?? "",
+            "model": input.model, "tools": body["tools"] ?? [], "system": system]
+        let key = Data(SHA256.hash(data: try JSONSerialization.data(withJSONObject: identity, options: [.sortedKeys]))).base64EncodedString()
+        let rendered = try signed.map { try $0.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } }
+        let agreed = try plain.map { try $0.map { try JSONSerialization.data(withJSONObject: $0, options: [.sortedKeys]) } }
         let root = call.turn?.dataRoot ?? PersistenceCore.defaultDataRoot()
         let window = FirstPartyModelCatalog.descriptor(for: input.model, providerID: profile.providerId, dataRoot: root)?.contextLength ?? 0
-        let prior = try await SentConversation.ledger.read(key, root: root)
+        let prior = input.thoughtsRefused ? nil : try await SentConversation.ledger.read(key, root: root)
         let plan = SentConversation.plan(after: prior, rendered: rendered, agreed: agreed,
                                          messages: input.messages, limit: window)
-        characters += plan.grown
-        if let limit = call[AdmittedReasoningCharacters.self], characters > limit {
-            throw ProviderFailure.Diagnostic(cause: .requestRejected, detail: "Reasoning replay grew after admission. Fit the request again.")
-        }
-        var rows: [Any] = messages
+        grown = plan.grown
+        var rows: [Any] = system
         for row in plan.next.wire { rows.append(try JSONSerialization.jsonObject(with: row)) }
         body["messages"] = rows
         sent = (key, plan.next, root)
+    }
+
+    private static func sign(_ row: inout [String: Any], with extras: [String: JSONValue]) {
+        var calls = row["tool_calls"] as? [[String: Any]] ?? []
+        for index in calls.indices where calls[index]["extra_content"] == nil {
+            if let extra = extras[calls[index]["id"] as? String ?? ""] {
+                calls[index]["extra_content"] = extra.foundationObject
+            } else if index == 0, extras.isEmpty {
+                calls[index]["extra_content"] = unsignedCall
+            }
+        }
+        row["tool_calls"] = calls
     }
 
     private static func fillMissingReasoning(in rows: inout [[String: Any]]) {
@@ -117,13 +102,6 @@ struct ChatReasoningReplay: Sendable {
 
     private static let unsignedCall: [String: [String: String]] = ["google": ["thought_signature": "skip_thought_signature_validator"]]
 
-    private static func keys(_ prefix: Data, _ calls: [LLMStreamToolCall]) throws -> [String] {
-        let siblings: [[Any]] = try calls.map { [$0.id, $0.name, try JSONSerialization.jsonObject(with: $0.inputJSON)] }
-        let bytes = prefix + (try JSONSerialization.data(withJSONObject: siblings, options: [.sortedKeys]))
-        let group = Data(SHA256.hash(data: bytes)).base64EncodedString()
-        return calls.map { group + ":" + $0.id }
-    }
-
     func settle(reply: String?) async {
         guard let sent else { return }
         var kept = sent.next
@@ -132,10 +110,7 @@ struct ChatReasoningReplay: Sendable {
         await SentConversation.ledger.write(sent.key, kept, root: sent.root)
     }
 
-    func record(_ value: JSONValue?, calls: [LLMStreamToolCall]) async throws {
-        guard let prefix, !calls.isEmpty else { return }
-        let keys = try Self.keys(prefix, calls)
-        if let value { await ledger.record(value, callIDs: keys) }
-        else { await ledger.forget(callIDs: keys) }
+    func thought(_ value: JSONValue) throws -> LLMReasoning {
+        LLMReasoning(provider: provider, model: model, item: try value.serializedData(pretty: false), prefix: prefix)
     }
 }

@@ -11,8 +11,8 @@ import NativeAgentShared
 package final class AgentMemo: @unchecked Sendable {
     package static let shared = AgentMemo()
     private let lock = Mutex(())
-    private var store: [String: (stamp: [String], value: Any, generation: Int, identity: UUID, used: Date, at: Date)] = [:]
-    private var generation = 0
+    private var store: [String: (stamp: [String], value: Any, identity: UUID, used: Date, at: Date)] = [:]
+    private var reads: [String: (order: LatestRead, count: Int)] = [:]
     private var observations: [String: (id: UUID, revision: Int, used: Date, task: Task<Void, Never>)] = [:]
     private var stopped = false
     private var heldRoots: [String: Int] = [:]
@@ -63,42 +63,36 @@ package final class AgentMemo: @unchecked Sendable {
 
     private func keep(_ key: String, stamp: [String], value: Any) {
         guard !stopped else { return }
-        generation += 1
         let now = Date()
-        store[key] = (stamp, value, generation, UUID(), now, now)
+        store[key] = (stamp, value, UUID(), now, now)
         prune(now)
-    }
-
-    func value<T>(_ key: String, stamp: [String], compute: () async throws -> T) async rethrows -> T {
-        var hit: T?
-        let generation = lock.withLock { _ in
-            let now = Date()
-            prune(now)
-            store[key]?.used = now
-            observations[key]?.used = now
-            hit = store[key].flatMap { $0.stamp == stamp ? $0.value as? T : nil }
-            return store[key]?.generation ?? 0
-        }
-        if let hit { return hit }
-        let value = try await compute()
-        lock.withLock { _ in
-            if (store[key]?.generation ?? 0) == generation { keep(key, stamp: stamp, value: value) }
-        }
-        return value
     }
 
     func cached<T>(_ key: String, stamp: [String], compute: () throws -> T) rethrows -> T {
         var hit: T?
-        lock.withLock { _ in
+        let ticket = lock.withLock { _ -> LatestRead.Ticket? in
             let now = Date()
             prune(now)
             store[key]?.used = now
             observations[key]?.used = now
             hit = store[key].flatMap { $0.stamp == stamp ? $0.value as? T : nil }
+            guard hit == nil else { return nil }
+            reads[key, default: (LatestRead(), 0)].count += 1
+            return reads[key]?.order.begin()
         }
         if let hit { return hit }
+        defer {
+            lock.withLock { _ in
+                if let ticket, let order = reads[key]?.order {
+                    if let hit { order.publish(ticket) { keep(key, stamp: stamp, value: hit) } }
+                    order.retire(ticket)
+                    reads[key]?.count -= 1
+                    if reads[key]?.count == 0 { reads[key] = nil }
+                }
+            }
+        }
         let value = try compute()
-        lock.withLock { _ in keep(key, stamp: stamp, value: value) }
+        hit = value
         return value
     }
 
@@ -116,7 +110,10 @@ package final class AgentMemo: @unchecked Sendable {
     }
 
     func put(_ key: String, _ value: Any, stamp: [String] = []) {
-        lock.withLock { _ in keep(key, stamp: stamp, value: value) }
+        lock.withLock { _ in
+            if let order = reads[key]?.order { order.write { keep(key, stamp: stamp, value: value) } }
+            else { keep(key, stamp: stamp, value: value) }
+        }
     }
 
     func observe<T>(_ key: String, paths: @escaping @Sendable () -> [URL], notifications: [Notification.Name],
@@ -198,8 +195,6 @@ package final class AgentMemo: @unchecked Sendable {
             if glanceOrder.count > 32 { glances.removeValue(forKey: glanceOrder.removeFirst()) }
         }
     }
-
-    let seenLock = Mutex(())
 
     private var homes: [String: (rows: String, at: Double)] = [:]
     func shownHome(_ key: String, rows: String, now: Double, within: Double) -> Double? {

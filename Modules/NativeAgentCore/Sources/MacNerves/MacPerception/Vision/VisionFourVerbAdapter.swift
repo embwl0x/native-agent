@@ -6,21 +6,20 @@ extension VisionPercept {
     public func fourVerbSupplement(
         geometry: MacScreenViewGeometry,
         viewId: String? = nil,
-        globalRegionOfInterest: MacAXFrame? = nil,
+        regionsOfInterest: [MacAXFrame] = [],
         liveRegionIdentities: [VisionRect: VisionLiveRegionIdentity] = [:],
         liveOccludedRegions: [VisionLiveOccludedRegion] = []
     ) -> MacFourVerbsSupplement {
         let origin = (x: geometry.bounds.x, y: geometry.bounds.y)
         let logicalSize = (width: geometry.bounds.w, height: geometry.bounds.h)
         func insideRegionOfInterest(_ rect: VisionRect) -> Bool {
-            guard let globalRegionOfInterest else { return true }
+            guard !regionsOfInterest.isEmpty else { return true }
             let translated = geometry.screenRect(rect)
             let centerX = translated.x + translated.w / 2
             let centerY = translated.y + translated.h / 2
-            return centerX >= globalRegionOfInterest.x
-                && centerX <= globalRegionOfInterest.x + globalRegionOfInterest.w
-                && centerY >= globalRegionOfInterest.y
-                && centerY <= globalRegionOfInterest.y + globalRegionOfInterest.h
+            return regionsOfInterest.contains {
+                centerX >= $0.x && centerX <= $0.x + $0.w && centerY >= $0.y && centerY <= $0.y + $0.h
+            }
         }
         let perceivedRows = rows.filter { insideRegionOfInterest($0.rect) }
         let physicalRows = Self.physicalRowSelection(in: perceivedRows, frameSize: frameSize)
@@ -46,7 +45,8 @@ extension VisionPercept {
             .prefix(8)
             .map(\.offset))
         let supplement = VisionSupplementState(geometry: geometry, viewId: viewId,
-            globalRegionOfInterest: globalRegionOfInterest, liveRegionIdentities: liveRegionIdentities,
+            mainRegion: regionsOfInterest.first, pictures: regionsOfInterest.map(geometry.imageRect),
+            liveRegionIdentities: liveRegionIdentities,
             origin: origin, logicalSize: logicalSize, perceivedRows: perceivedRows, spatialIndexes: spatialIndexes)
 
         for (rowIndex, row) in perceivedRows.enumerated() {
@@ -318,7 +318,7 @@ extension VisionPercept {
     }
 
     private func fourVerbSurface(_ supplement: VisionSupplementState) -> [MacScreenRender.Content] {
-        let (geometry, viewId, globalRegionOfInterest) = (supplement.geometry, supplement.viewId, supplement.globalRegionOfInterest)
+        let (geometry, viewId, mainRegion) = (supplement.geometry, supplement.viewId, supplement.mainRegion)
         let summarizedCount = supplement.summarizedFragments.values.reduce(0, +)
         if summarizedCount > 0 {
             let categories = supplement.summarizedFragments.keys.sorted().map {
@@ -343,7 +343,7 @@ extension VisionPercept {
         }
         let canvasConfidence = 1.0
         let fullCanvasRect = VisionRect(x: 0, y: 0, w: frameSize.width, h: frameSize.height)
-        let canvasFrame = globalRegionOfInterest ?? geometry.screenRect(fullCanvasRect)
+        let canvasFrame = mainRegion ?? geometry.screenRect(fullCanvasRect)
         contents.append(MacScreenRender.Content(
             kind: .canvas,
             canvas: MacScreenRender.Canvas(
@@ -386,7 +386,7 @@ extension VisionPercept {
             )
         }
         var valueKeys = Set(values.compactMap { $0.text.display?.lowercased() })
-        for recognized in recognizedText {
+        for recognized in Self.sharedAcrossPictures(recognizedText, pictures: supplement.pictures) {
             guard values.count < 16,
                   let label = supplement.screenText(recognized.text),
                   let display = label.display else { continue }
@@ -429,12 +429,24 @@ extension VisionPercept {
         return values
     }
 
+    private static func sharedAcrossPictures(_ texts: [VisionRecognizedText], pictures: [VisionRect]) -> [VisionRecognizedText] {
+        var taken: [Int: Int] = [:]
+        let turns = texts.enumerated().map { offset, text -> (turn: Int, offset: Int, text: VisionRecognizedText) in
+            let picture = text.rect.flatMap { rect in pictures.firstIndex { $0.intersection(rect).area > 0 } } ?? -1
+            let turn = taken[picture, default: 0]
+            taken[picture] = turn + 1
+            return (turn: turn, offset: offset, text: text)
+        }
+        return turns.sorted { ($0.turn, $0.offset) < ($1.turn, $1.offset) }.map(\.text)
+    }
+
 }
 
 private final class VisionSupplementState {
     let geometry: MacScreenViewGeometry
     let viewId: String?
-    let globalRegionOfInterest: MacAXFrame?
+    let mainRegion: MacAXFrame?
+    let pictures: [VisionRect]
     let liveRegionIdentities: [VisionRect: VisionLiveRegionIdentity]
     let origin: (x: Double, y: Double)
     let logicalSize: (width: Double, height: Double)
@@ -450,13 +462,14 @@ private final class VisionSupplementState {
     var summarizedFragmentConfidence = 0.0
 
     init(
-        geometry: MacScreenViewGeometry, viewId: String?, globalRegionOfInterest: MacAXFrame?,
+        geometry: MacScreenViewGeometry, viewId: String?, mainRegion: MacAXFrame?, pictures: [VisionRect],
         liveRegionIdentities: [VisionRect: VisionLiveRegionIdentity], origin: (x: Double, y: Double),
         logicalSize: (width: Double, height: Double), perceivedRows: [VisionAffordanceRow], spatialIndexes: Set<Int>
     ) {
         self.geometry = geometry
         self.viewId = viewId
-        self.globalRegionOfInterest = globalRegionOfInterest
+        self.mainRegion = mainRegion
+        self.pictures = pictures
         self.liveRegionIdentities = liveRegionIdentities
         self.origin = origin
         self.logicalSize = logicalSize

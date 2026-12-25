@@ -78,12 +78,14 @@ extension InboxItemRecord {
         "inbox_digest",
     ]
 
-    public var isSystemLane: Bool {
+    public var isSystemLane: Bool { Self.isSystemLane(source) }
+
+    public static func isSystemLane(_ source: String) -> Bool {
         let lower = source.lowercased()
-        if Self.systemLaneSources.contains(lower) { return true }
+        if systemLaneSources.contains(lower) { return true }
         if lower.hasPrefix("proactive_autonomy:") {
             let parts = lower.split(separator: ":", omittingEmptySubsequences: false)
-            if parts.count >= 2, Self.systemLaneProactiveKinds.contains(String(parts[1])) {
+            if parts.count >= 2, systemLaneProactiveKinds.contains(String(parts[1])) {
                 return true
             }
         }

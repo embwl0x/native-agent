@@ -14,8 +14,7 @@ struct NativeAgentMobileApp: App {
     @State private var pairingStore: PairingStore
     @State private var bridgeClient: PairedMacClient
     @State private var chatStore = ChatStore.shared
-    @State private var voiceInput = VoiceInputController()
-    @State private var voiceOutput = VoiceOutputController()
+    @State private var voiceOutput = VoiceLine.shared.output
     private let notificationDelegate = NativeAgentNotificationDelegate()
     @State private var didApplyPairingSecretLaunchArgument = false
     @State private var didScheduleTestNotificationLaunchArgument = false
@@ -23,16 +22,10 @@ struct NativeAgentMobileApp: App {
     @AppStorage(NativeAgentAppearance.storageKey) private var appearanceRawValue = NativeAgentAppearance.system.rawValue
 
     init() {
-        PhoneTalkCommands.handle = { callID, command in
-            let talk = TalkModeController.shared
-            guard talk.acceptsCommand(callID: callID) else { return false }
-            switch command {
-            case .setMuted(let muted): talk.setMuted(muted)
-            case .end: talk.end()
-            }
-            return true
-        }
-        Task { await TalkModeController.endTalkActivities(callID: nil) }
+        PhoneLaunch.began()
+        let line = VoiceLine.shared
+        VoicePress.perform = { await line.pressFromOutside($0) }
+        VoiceEnd.perform = { line.endFromOutside(line: $0, take: $1, operation: $2) }
         ChatRuntimeControls.primeDeviceSourceKey()
         MobileNotificationRouting.register()
         NativeAgentMobileShortcuts.updateAppShortcutParameters()
@@ -40,10 +33,15 @@ struct NativeAgentMobileApp: App {
         _pairingStore = State(initialValue: pairing)
         iCloudBridge.shared.pairingStore = pairing
         iCloudSyncEngine.shared.pairingStore = pairing
-        _bridgeClient = State(initialValue: PairedMacClient())
+        let client = PairedMacClient()
+        client.pairingStore = pairing
+        _bridgeClient = State(initialValue: client)
+        line.client = client
         UNUserNotificationCenter.current().delegate = notificationDelegate
         if pairing.usesICloudTransport { iCloudBridge.shared.setup() }
         PhonePlaces.shared.resume()
+        PhoneGlanceFacts.shared.follow()
+        VoiceActivity.endLeftOver()
     }
 
     private var shouldShowMainApp: Bool {
@@ -56,7 +54,7 @@ struct NativeAgentMobileApp: App {
     @State private var foregroundRefreshPairing: Data?
 
     private func refreshOnForeground() {
-        PhoneTurnActivity.shared.resumeWorkActivities()
+        PhoneTurnActivity.shared.resume()
         guard pairingStore.usesICloudTransport else { return }
         let pairing = pairingStore.iCloudPairingSecret
         guard foregroundRefreshTask == nil || foregroundRefreshPairing != pairing else { return }
@@ -80,6 +78,8 @@ struct NativeAgentMobileApp: App {
             let sync = iCloudSyncEngine.shared
             await sync.refreshLightweightSnapshots()
             guard !Task.isCancelled, pairing == pairingStore.iCloudPairingSecret else { return }
+            await chatStore.sendWhatWasShared()
+            guard !Task.isCancelled, pairing == pairingStore.iCloudPairingSecret else { return }
             let group = sync.foregroundSnapshotGroup
             await sync.refreshSnapshotGroup(group)
         }
@@ -93,15 +93,20 @@ struct NativeAgentMobileApp: App {
                         .environment(pairingStore)
                         .environment(bridgeClient)
                         .environment(chatStore)
-                        .environment(voiceInput)
                         .environment(voiceOutput)
                         .onAppear {
                             bridgeClient.onNetworkPathRestored = { [weak chatStore = chatStore] in
-                                chatStore?.recoverQueuedSendTransport()
-                                PhoneTurnActivity.shared.resumeWorkActivities()
+                                chatStore?.outgoingCauseEnded(.path)
+                                Task { await chatStore?.sendWhatWasShared() }
+                                Task { await iCloudBridge.shared.registerFailedPush() }
+                                PhoneTurnActivity.shared.resume()
                             }
                             iCloudBridge.shared.onTransportSucceeded = { [weak chatStore = chatStore] in
-                                chatStore?.recoverQueuedSendTransport()
+                                chatStore?.outgoingCauseEnded(.contact)
+                                PhoneDestinations.shared.contactSucceeded()
+                            }
+                            iCloudBridge.shared.onAccountRecovered = {
+                                Task { await iCloudBridge.shared.registerFailedPush() }
                             }
                             configureNotifications()
                             configureTransport()
@@ -127,10 +132,7 @@ struct NativeAgentMobileApp: App {
                                 VoiceNoteBubble.stopPlayback()
                             }
                             if newPhase != .active {
-                                Task {
-                                    do { try await chatStore.storage.flush() }
-                                    catch { chatStore.errorBanner = error.localizedDescription }
-                                }
+                                Task { await chatStore.saveChat() }
                             }
                             if newPhase == .active { refreshOnForeground() }
                         }
@@ -151,26 +153,33 @@ struct NativeAgentMobileApp: App {
                     }
                 }
             }
+            .onOpenURL { url in
+                if let destination = PhoneDestination(link: url) { PhoneDestinations.shared.open(destination) }
+            }
             .task { announcePhoneToMac() }
             .onChange(of: pairingStore.iCloudPairingSecret) { _, _ in announcePhoneToMac() }
             .preferredColorScheme(NativeAgentAppearance.resolved(appearanceRawValue).colorScheme)
         }
+        .commands { PhoneCommands() }
     }
 
     private func announcePhoneToMac() {
-        guard pairingStore.iCloudPairingSecret != nil,
+        guard shouldShowMainApp, let secret = pairingStore.iCloudPairingSecret, pairingStore.request == .closed,
               !pairingStore.connectionRepairPending, !pairingStore.isRepairingConnection else { return }
         iCloudSyncEngine.shared.pairingStore = pairingStore
         Task {
-            guard !pairingStore.connectionRepairPending, !pairingStore.isRepairingConnection else { return }
+            guard secret == pairingStore.iCloudPairingSecret, pairingStore.request == .closed,
+                  !pairingStore.connectionRepairPending, !pairingStore.isRepairingConnection else { return }
             do {
-                _ = try await iCloudSyncEngine.shared.sendAction(.make(action: "pairDevice", payload: [:]), intentionalNewRequest: true)
+                _ = try await iCloudSyncEngine.shared.sendAction(.make(action: "pairDevice", payload: [:]),
+                                                                 intentionalNewRequest: true, showUnconfirmedNotice: false)
             } catch {
-                iCloudSyncEngine.shared.syncError = PhoneNoticeCauses.shared.noted(
-                    "I couldn't confirm your Mac heard from this iPhone. Check Connectors → iPhone on your Mac.",
-                    cause: "Phone announcement: \(error.localizedDescription)")
-                iCloudBridge.shared.syncStatus = "Phone announcement: \(error.localizedDescription)"
-                NSLog("[NativeAgentMobile] Phone announcement failed: %@", error.localizedDescription)
+                guard secret == pairingStore.iCloudPairingSecret, pairingStore.request == .closed else { return }
+                let notice = PhoneNoticeCauses.shared.noted("I couldn’t confirm your Mac heard from this iPhone.",
+                                                            cause: "Phone announcement: \(error.localizedDescription)")
+                let stop = OutgoingStop(error)
+                let covered = stop.cause == .conversation || (bridgeClient.interruption != nil && (stop.isCloudBlock || stop.cause == .connection))
+                if !pairingStore.isPaired || !covered { iCloudSyncEngine.shared.syncError = notice }
             }
         }
     }
@@ -184,31 +193,33 @@ struct NativeAgentMobileApp: App {
             return
         }
 
-        let register: @Sendable () -> Void = {
-            Task { @MainActor in
-                UIApplication.shared.registerForRemoteNotifications()
-            }
-        }
-
-        UNUserNotificationCenter.current().getNotificationSettings { settings in
-            switch settings.authorizationStatus {
+        Task {
+            switch await Self.notificationPermission() {
             case .authorized, .provisional, .ephemeral:
                 NSLog("[NativeAgentMobile] notification authorization granted=true")
-                register()
+                UIApplication.shared.registerForRemoteNotifications()
             case .notDetermined:
-                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { granted, error in
-                    if let error {
-                        NSLog("[NativeAgentMobile] notification authorization error: %@", error.localizedDescription)
-                    }
-                    NSLog("[NativeAgentMobile] notification authorization granted=%@", granted ? "true" : "false")
-                    guard granted else { return }
-                    register()
+                await PhoneAsk.notifications.say()
+                let granted: Bool
+                do { granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) }
+                catch {
+                    granted = false
+                    NSLog("[NativeAgentMobile] notification authorization error: %@", error.localizedDescription)
                 }
+                NSLog("[NativeAgentMobile] notification authorization granted=%@", granted ? "true" : "false")
+                await PhoneAlerts.shared.readPermission()
+                if granted { UIApplication.shared.registerForRemoteNotifications() }
             case .denied:
                 NSLog("[NativeAgentMobile] notification authorization granted=false")
             @unknown default:
                 NSLog("[NativeAgentMobile] notification authorization status unknown")
             }
+        }
+    }
+
+    private nonisolated static func notificationPermission() async -> UNAuthorizationStatus {
+        await withCheckedContinuation { answer in
+            UNUserNotificationCenter.current().getNotificationSettings { answer.resume(returning: $0.authorizationStatus) }
         }
     }
 
@@ -218,7 +229,7 @@ struct NativeAgentMobileApp: App {
         iCloudBridge.shared.pairingStore = pairingStore
         bridgeClient.pairingStore = pairingStore
         PhonePlaces.shared.resume()
-        PhoneTurnActivity.shared.resumeWorkActivities()
+        PhoneTurnActivity.shared.resume()
         if pairingStore.usesICloudTransport {
             bridgeClient.configureICloud()
         } else if pairingStore.connectionRepairPending {
@@ -244,7 +255,7 @@ struct NativeAgentMobileApp: App {
         Task { @MainActor in
             guard pairingStore.applyCloudKitPairingSecret(data) else { return }
             do {
-                try pairingStore.applyICloudPairing(acceptance: nil, secret: data)
+                try pairingStore.applyICloudPairing(acceptance: nil, secret: data, answersThisRequest: true)
                 NSLog("[NativeAgentMobile] -pairingSecretBase64: installed through PairingStore; isICloudPaired=true")
             } catch {
                 NSLog("[NativeAgentMobile] -pairingSecretBase64: confirmation could not be saved: %@", error.localizedDescription)
@@ -259,28 +270,10 @@ struct NativeAgentMobileApp: App {
         Task { @MainActor in
             let sync = iCloudSyncEngine.shared
             sync.snapshotDir = URL.documentsDirectory.appendingPathComponent("fixture", isDirectory: true)
-            for group in [NAMobileSnapshotGroup.core, .chat, .faces] { _ = await sync.refreshSnapshotGroup(group) }
-            let main = sync.chatTranscripts.max { a, b in
-                a.value.messages.filter { $0.role == .user }.count < b.value.messages.filter { $0.role == .user }.count
-            }?.key
-            ChatStore.shared.setSelectedSessionID(main)
-            NSLog("[NativeAgentMobile] -snapshotFixture: read %d conversations, opened one of %d rows", sync.chatTranscripts.count,
-                  main.flatMap { sync.chatTranscripts[$0]?.messages.count } ?? 0)
-            guard ProcessInfo.processInfo.arguments.contains("-replayOldLive"), let main,
-                  let saved = sync.chatTranscripts[main]?.records.first(where: { $0.role == "assistant" && $0.runId != nil && !$0.content.isEmpty }),
-                  let savedRun = saved.runId
-            else { return }
-            let hourAgo = Date().addingTimeInterval(-3600)
-            for run in [savedRun, "replayed-older-run"] {
-                for seq in 1...12 {
-                    let text = String(saved.content.prefix(saved.content.count * seq / 12))
-                    await ChatStore.shared.receiveICloudReply(BridgeMessage.make(
-                        id: "live-\(run)-\(seq)", sender: "mac", text: text, sessionID: main, correlationID: run,
-                        metadata: ["live": "true", "kind": "text_delta", "seq": String(seq), "source": "mac"],
-                        timestamp: hourAgo.addingTimeInterval(Double(seq))))
-                }
-            }
-            NSLog("[NativeAgentMobile] -replayOldLive: replayed 24 old live deltas")
+            await sync.refreshSnapshotGroup(.core)
+            if let fixture = sync.snapshotDir { sync.faces.showKept(in: fixture.appendingPathComponent("faces.json")) }
+            await sync.faces.settled()
+            NSLog("[NativeAgentMobile] -snapshotFixture: read the saved pages")
         }
         #endif
     }
@@ -288,9 +281,10 @@ struct NativeAgentMobileApp: App {
     private func checkLaunchArgsForTestNotification() {
         let args = ProcessInfo.processInfo.arguments
         guard !didScheduleTestNotificationLaunchArgument,
-              let notification = NativeAgentLaunchArgumentPresentation.testNotification(from: args)
+              args.contains("-sendTestNotification")
         else { return }
         didScheduleTestNotificationLaunchArgument = true
+        let name = iCloudSyncEngine.shared.agentDisplayName
         Task.detached {
             let center = UNUserNotificationCenter.current()
             let granted = (try? await center.requestAuthorization(options: [.alert, .badge, .sound])) ?? false
@@ -300,11 +294,8 @@ struct NativeAgentMobileApp: App {
                 settings.alertSetting.rawValue)
             guard granted || settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
 
-            let content = UNMutableNotificationContent()
-            content.title = notification.title
-            content.body = notification.body
+            let content = MobileNotificationRouting.plain("launch_test", name: name)
             content.sound = .default
-            content.userInfo = ["screen": "activity", "source": "launch_test"]
             let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 5, repeats: false)
             let request = UNNotificationRequest(
                 identifier: "nativeagent.launch-test.\(UUID().uuidString)",

@@ -53,6 +53,10 @@ extension ToolDispatcher {
         value["detail"] = .string(probeReason(probe))
         value["restart_required"] = nil
     }
+    private static func reconnectCall(_ peer: AgentPeerContact) -> JSONValue {
+        .object(["tool": .string("app"), "input": .object(["action": .string("agent.connect"),
+            "args": .object(["name": .string("peer:" + peer.id)])])])
+    }
     static func hostPull(invocation: ChatToolInvocation, row: AgentHostRow?, contact: AgentPeerContact, text: String?, conversation: String,
         peers: [AgentPeerContact] = [], dataRoot: URL) throws -> JSONValue {
         let name = row?.displayName ?? contact.name
@@ -70,15 +74,13 @@ extension ToolDispatcher {
         if try currentPeerState(contact, credentials: AgentPeerCredentials.credentialReads(peers)) == .unavailable {
             result["status"] = .string("unavailable"); result["sent"] = .bool(false)
             result["detail"] = .string(AgentPeerCredentials.unavailableDetail + " Nothing was held: \(name) cannot call in without its key.")
-            result["remedy"] = Repair.remedy(owner: "Keychain peer:" + contact.id, nextCall: .object([
-                "tool": .string("app"), "input": .object(["action": .string("agent.connect"), "args": .object(["name": .string("peer:" + contact.id)])])]),
-                    tap: nil)
+            result["remedy"] = Repair.remedy(owner: "Keychain peer:" + contact.id, nextCall: reconnectCall(contact), tap: nil)
             return .object(result)
         }
-        guard text.utf8.count <= AgentConversationExchange.textLimit else {
+        guard text.utf8.count <= AgentConversationStore.heldTextLimit else {
             result["status"] = .string("invalid_arguments"); result["sent"] = .bool(false); result["argument_path"] = .string("text")
             result["detail"] = .string("""
-                Nothing was held: a message held for \(name) keeps at most \(AgentConversationExchange.textLimit / 1024) KiB. Send it in parts.
+                Nothing was held: a message held for \(name) keeps at most \(AgentConversationStore.heldTextLimit / 1024) KiB. Send it in parts.
                 """)
             return .object(result)
         }
@@ -100,28 +102,13 @@ extension ToolDispatcher {
         result["conversation_id"] = .string(conversation)
         let door = openDoor(contact, conversation: conversation, dataRoot: dataRoot)
         if let open = door.open { result["connected"] = .bool(open) }
-        switch (door.open, door.name) {
-        case (false?, let taken?):
-            result["detail"] = .string("""
-                Held for \(taken): the session of \(name) that holds that name is not connected, so this reaches no one yet. It goes out \
-                in the result of the next call of whichever session holds the name, that one or the next to take it; nothing is lost. Do not \
-                resend.
-                """)
-        case (true?, _):
-            result["detail"] = .string("""
-                Held, not sent yet: \(name) is connected (the relay of a session of it that called in still runs) and gets this in the result \
-                of its next call; its answer comes as a message of its own. Do not resend.
-                """)
-        case (false?, _):
-            result["detail"] = .string("""
-                Held: \(name) is not connected right now (no session of it that called in still has its relay running), so this reaches no one \
-                yet. It gets this when it next connects and calls in; nothing is lost. Do not resend.
-                """)
-        case (nil, _):
-            result["detail"] = .string("""
-                Held, not sent: it waits for \(name)'s next check-in and goes out in the result of that call; nothing is lost. Do not resend.\u{20}
-                """ + presence)
+        let why: String = switch (door.open, door.name) {
+        case (false?, let taken?): "The next session to call in as \(taken) gets it."
+        case (true?, _): "\(name) is connected and gets it on the next call."
+        case (false?, _): "\(name) gets it on the next check-in."
+        case (nil, _): presence.isEmpty ? "It goes on the next check-in." : presence
         }
+        result["detail"] = .string("I kept it here. Not sent yet. \(why) Do not resend.")
         return .object(result)
     }
     static func openDoor(_ contact: AgentPeerContact, conversation: String, dataRoot: URL) -> (open: Bool?, name: String?) {
@@ -149,24 +136,37 @@ extension ToolDispatcher {
         + "A message to it is held in the conversation and goes out in the result of its next call through this app's entry "
         + "(any agent_message or agent_reply call); its own messages arrive as ordinary inbound turns."
     static func agentLaneContacts(peers: [AgentPeerContact], selectedPeers: [AgentPeerContact], dot: ChatGPTDotIPCTransport.Snapshot,
-                                  recipes: AgentRecipeStore.Snapshot, details: Bool,
-                                  readCredential: (String) throws -> String? = { try AgentPeerCredentials.read(peerID: $0) }) -> [JSONValue] {
-        let selected = Set(selectedPeers.map { peer in (peers.first { $0.id == peer.who } ?? peer).id })
-        let credentials = AgentPeerCredentials.credentialReads(peers, readCredential: readCredential)
+                                  recipes: AgentRecipeStore.Snapshot, view: AgentContactEntry.View) -> [JSONValue] {
+        guard !selectedPeers.isEmpty else { return [] }
+        let ids = Set(peers.map(\.id))
+        func owner(_ peer: AgentPeerContact) -> String {
+            if let who = peer.who, ids.contains(who) { return who }
+            return peer.id
+        }
+        let selected = Set(selectedPeers.map(owner))
+        let doors = Dictionary(grouping: peers.filter { owner($0) != $0.id }, by: owner)
+        let credentials = AgentPeerCredentials.credentialReads(peers)
         func project(_ peer: AgentPeerContact) -> JSONValue {
             let contact = peerProjection(peer, credentials: credentials, dot: dot, recipes: recipes)
-            guard details, let lastRead = peer.lastRead, case .object(var row) = contact else { return contact }
-            row["last_table_activity"] = .string(lastRead.words(desk: "your Desk"))
+            guard view != .summary, case .object(var row) = contact else { return contact }
+            row["trust_enabled"] = .bool(peer.elevationAllowed)
+            row["at_table"] = .bool(peer.atTable)
+            row["last_table_activity"] = peer.lastRead.map { .string($0.words(desk: "your Desk")) }
             return .object(row)
         }
         return peers.filter { selected.contains($0.id) }.map { who in
             let primary = project(who)
-            guard details, case .object(var projection) = primary else { return primary }
-            projection["handles"] = .array((who.handles ?? []).map(JSONValue.string))
-            projection["doors"] = .array(peers.filter { $0.id == who.id || $0.who == who.id }.map {
-                $0.id == who.id ? primary : project($0)
-            })
-            return .object(projection)
+            guard view != .summary, case .object(var row) = primary else { return primary }
+            row["handles"] = .array((who.handles ?? []).map(JSONValue.string))
+            let others = doors[who.id] ?? []
+            if view == .connection {
+                row["connection_state"] = row["state"]
+                row["connection_detail"] = row["state_detail"]
+                if !others.isEmpty { row["doors"] = .array(others.map(project)) }
+            } else {
+                row["connection_count"] = .int(Int64(1 + others.count))
+            }
+            return .object(row)
         }
     }
     static func currentPeerState(_ peer: AgentPeerContact, credentials: [AgentPeerCredentials.CredentialRead]) throws -> AgentPeerContactState {
@@ -182,11 +182,6 @@ extension ToolDispatcher {
         }
         let x = bare(a), y = bare(b)
         return !x.isEmpty && x == y
-    }
-    static func compactContact(_ value: JSONValue) -> JSONValue {
-        guard case .object(let row) = value else { return value }
-        let keys: Set<String> = ["agent", "name", "state", "last_answered", "capabilities", "can_start_turn", "state_failure", "supports_new_conversation"]
-        return .object(row.filter { keys.contains($0.key) })
     }
     static func peerProjection(_ peer: AgentPeerContact, credentials: [AgentPeerCredentials.CredentialRead], dot: ChatGPTDotIPCTransport.Snapshot,
                                recipes: AgentRecipeStore.Snapshot = AgentRecipeStore.snapshot()) -> JSONValue {
@@ -206,9 +201,7 @@ extension ToolDispatcher {
             value["state_detail"] = .string(AgentPeerCredentials.unavailableDetail)
             value["readiness"] = .string("unavailable")
             if peer.transport == .mcpHost {
-                value["remedy"] = Repair.remedy(owner: "Keychain peer:" + peer.id, nextCall: .object([
-                    "tool": .string("app"), "input": .object(["action": .string("agent.connect"), "args": .object(["name": .string("peer:" + peer.id)])])]),
-                        tap: nil)
+                value["remedy"] = Repair.remedy(owner: "Keychain peer:" + peer.id, nextCall: reconnectCall(peer), tap: nil)
             }
         }
         return .object(value)
@@ -230,8 +223,7 @@ extension ToolDispatcher {
                     """)]
             if !["set up", "disconnected"].contains(peer.grokSetup ?? "set up") {
                 value["setup_owed"] = .bool(true)
-                value["next_call"] = .object(["tool": .string("app"), "input": .object(["action": .string("agent.connect"),
-                    "args": .object(["agent": .string(peer.name)])])])
+                value["next_call"] = reconnectCall(peer)
             }
             if let proof = peer.roundTripProof {
                 value["round_trip_proof"] = .object([
@@ -336,8 +328,7 @@ extension ToolDispatcher {
                 value["readiness"] = dot.readiness
                 value["can_start_turn"] = .bool(dot.available)
                 value["capabilities"] = .array(dot.available ? [.string("message"), .string("read")] : [.string("read")])
-                value["read_inputs"] = .array([.string("conversation_id"), .string("limit"), .string("offset"), .string("max_chars"),
-                    .string("text_offset"), .string("source_version")])
+                value["read_inputs"] = .array([.string("conversation_id"), .string("limit"), .string("cursor"), .string("exchange")])
                 value["setup"] = .string(dot.available
                     ? """
                         NativeAgent messages Dot in-house after a read-only route check. Unknown delivery is read by its original receipt, never \

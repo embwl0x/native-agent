@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceActionButtonStyle.swift` | SwiftUI action button appearance and press state: a filled one, the plain chip a row's lead action wears, or a quiet word (secondary ink, the door's hover wash on hover and the chip's wash on press) for the rest, all one height; an unfilled one takes the style's `lever` look when the door supplies one; `faceQuietButton()` gives a face's own quiet control that look on the Mac and leaves the phone's automatic button, so a tap on its List row still fires it |
+// Blueprint: | `FaceActionButtonStyle.swift` | SwiftUI action button appearance and press state, each giving under the press like every button (`gives`): a filled one, the plain chip a row's lead action wears, or a quiet word (secondary ink, the door's hover wash on hover and the chip's wash on press) for the rest, wrapping at accessibility text sizes; an unfilled one takes the style's `lever` look when the door supplies one; `faceQuietButton()` gives a face's own quiet control that look on the Mac and leaves the phone's automatic button, so a tap on its List row still fires it |
 
 struct FaceActionButtonStyle: ButtonStyle {
     let fill: Color?
@@ -17,6 +17,7 @@ private struct FaceActionButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @Environment(\.faceStyle) private var style
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
     @State private var hovering = false
 
     var body: some View {
@@ -32,20 +33,21 @@ private struct FaceActionButtonBody: View {
     private var filled: some View {
         configuration.label
             .font(.callout)
-            .lineLimit(1)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
             .foregroundStyle(fill == nil ? AnyShapeStyle(.primary) : AnyShapeStyle(Color.white))
             .padding(.horizontal, 10)
             .padding(.vertical, NativeAgentSpacing.xs)
             .background { if let fill { shape.fill(fill) } else { shape.fill(.foreground.opacity(Self.wash)) } }
             .contentShape(shape)
             .opacity(isEnabled ? (configuration.isPressed ? 0.7 : 1) : 0.45)
+            .gives(isEnabled && configuration.isPressed)
     }
 
     private var word: some View {
         let lifted = isEnabled && (hovering || configuration.isPressed)
         return configuration.label
             .font(.callout)
-            .lineLimit(1)
+            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
             .foregroundStyle(lifted ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
             .padding(.horizontal, NativeAgentSpacing.sm)
             .padding(.vertical, NativeAgentSpacing.xs)
@@ -54,8 +56,9 @@ private struct FaceActionButtonBody: View {
             }
             .contentShape(shape)
             .opacity(isEnabled ? 1 : 0.45)
+            .gives(isEnabled && configuration.isPressed)
             .onHover { hovering = $0 }
-            .animation(Animation.respecting(.faceHover, reduceMotion: reduceMotion), value: lifted)
+            .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: lifted)
     }
 }
 

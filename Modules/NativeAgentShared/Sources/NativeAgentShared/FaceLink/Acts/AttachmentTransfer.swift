@@ -11,16 +11,10 @@ public struct AttachmentTransfer: Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        if values.contains(.payload) {
-            guard !values.contains(.attachment), !values.contains(.id), !values.contains(.session) else {
-                throw DecodingError.dataCorruptedError(forKey: .payload, in: values, debugDescription: "Mixed attachment transfer formats.")
-            }
-            attachment = try values.decode(FaceAttachment.self, forKey: .payload)
-        } else {
-            _ = try values.decode(UUID.self, forKey: .id)
-            _ = try values.decodeIfPresent(String.self, forKey: .session)
-            attachment = try values.decode(FaceAttachment.self, forKey: .attachment)
+        guard !values.contains(.attachment), !values.contains(.id), !values.contains(.session) else {
+            throw DecodingError.dataCorruptedError(forKey: .payload, in: values, debugDescription: "Unexpected attachment transfer fields.")
         }
+        attachment = try values.decode(FaceAttachment.self, forKey: .payload)
     }
 
     public func encode(to encoder: any Encoder) throws {

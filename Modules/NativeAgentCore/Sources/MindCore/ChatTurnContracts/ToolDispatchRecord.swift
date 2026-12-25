@@ -1,6 +1,6 @@
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolDispatchRecord.swift` | Pre-execution call identity, result and whether a thought can read it back |
+// Blueprint: | `ToolDispatchRecord.swift` | Pre-execution call identity, result and whether an intact bot check was returned |
 
 public struct ToolDispatchRecord: Sendable {
     public let id: String?

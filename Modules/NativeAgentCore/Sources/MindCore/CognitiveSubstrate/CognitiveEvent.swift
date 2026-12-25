@@ -134,21 +134,4 @@ public struct CognitiveEvent: Codable, Sendable, Equatable {
             summary,
         ].joined(separator: "|")
     }
-
-    var terminalOutcomePolarity: Int {
-        switch kind {
-        case .toolSucceeded:
-            return 1
-        case .toolFailed, .providerFailure, .userCorrection:
-            return -1
-        default:
-            return 0
-        }
-    }
-
-    var isPositiveTerminalOutcome: Bool { terminalOutcomePolarity > 0 }
-    var isNegativeTerminalOutcome: Bool { terminalOutcomePolarity < 0 }
-
-
-
 }

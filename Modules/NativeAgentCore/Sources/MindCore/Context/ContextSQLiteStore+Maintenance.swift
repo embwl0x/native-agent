@@ -16,54 +16,62 @@ extension ContextSQLiteStore {
         _ sourceID: ContextSourceID,
         error: String
     ) async throws {
-        let boundedError = Self.bounded(error, maxUTF8Bytes: 2_048, fallback: "compile failed")
-        try await dbPool.write { db in
-            try db.execute(
-                sql: """
-                UPDATE context_sources
-                SET health = 'degraded'
-                WHERE id = ? AND health != 'removed'
-                """,
-                arguments: [sourceID.rawValue]
-            )
-            try db.execute(
-                sql: """
-                UPDATE context_source_versions
-                SET health = 'degraded', last_error = ?
-                WHERE source_id = ? AND valid_to_generation IS NULL AND health != 'removed'
-                """,
-                arguments: [boundedError, sourceID.rawValue]
-            )
-        }
+        try await dbPool.write { db in try Self.markDegraded(sourceID, error: error, in: db) }
     }
 
-    func recordFeedbackEvent(_ makeEvent: @Sendable (Int64) -> ContextFeedbackEvent) async throws -> ContextStoredFeedbackEvent {
+    static func markDegraded(_ sourceID: ContextSourceID, error: String, in db: Database) throws {
+        let boundedError = bounded(error, maxUTF8Bytes: 2_048, fallback: "compile failed")
+        try db.execute(
+            sql: """
+            UPDATE context_sources
+            SET health = 'degraded'
+            WHERE id = ? AND health != 'removed'
+            """,
+            arguments: [sourceID.rawValue]
+        )
+        try db.execute(
+            sql: """
+            UPDATE context_source_versions
+            SET health = 'degraded', last_error = ?
+            WHERE source_id = ? AND valid_to_generation IS NULL AND health != 'removed'
+            """,
+            arguments: [boundedError, sourceID.rawValue]
+        )
+    }
+
+    func recordFeedbackEvents(_ makeEvents: @Sendable (Int64) -> [ContextFeedbackEvent]) async throws -> [ContextStoredFeedbackEvent] {
         try await dbPool.write { db in
             let previous = try Self.feedbackOrdinal(in: db)
-            guard previous < Int64.max else {
+            guard previous < Int64.max - 1 else {
                 throw ContextFlowStoreError.malformedStoredValue("context feedback ordinal exhausted")
             }
-            let ordinal = previous + 1
-            let event = makeEvent(ordinal)
-            try db.execute(
-                sql: """
-                INSERT INTO context_feedback_events (
-                    sequence, id, atom_ids_json, signal_json, time_bucket, evidence_ids_json, created_at,
-                    session_id, history_message_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                arguments: [
-                    ordinal,
-                    event.id,
-                    try Self.encodeJSON(event.atomIDs),
-                    try Self.encodeJSON(event.signal),
-                    event.timeBucket,
-                    try Self.encodeJSON(event.evidenceIDs),
-                    Date().timeIntervalSince1970,
-                    event.sessionID,
-                    event.historyMessageFingerprint,
-                ]
-            )
+            let events = makeEvents(previous + 1)
+            for event in events {
+                if try Bool.fetchOne(db, sql: "SELECT EXISTS(SELECT 1 FROM context_feedback_events WHERE id = ?)", arguments: [event.id]) == true {
+                    return []
+                }
+            }
+            var saved: [ContextStoredFeedbackEvent] = []
+            for (place, event) in events.enumerated() {
+                let ordinal = previous + 1 + Int64(place)
+                try db.execute(
+                    sql: """
+                    INSERT INTO context_feedback_events (
+                        sequence, id, atom_ids_json, signal_json, time_bucket, evidence_ids_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    arguments: [
+                        ordinal,
+                        event.id,
+                        try Self.encodeJSON(event.atomIDs),
+                        try Self.encodeJSON(event.signal),
+                        event.timeBucket,
+                        try Self.encodeJSON(event.evidenceIDs),
+                        event.at.timeIntervalSince1970,
+                    ]
+                )
+                saved.append(ContextStoredFeedbackEvent(ordinal: ordinal, event: event))
+            }
             try db.execute(sql: """
                 DELETE FROM context_feedback_events
                 WHERE sequence < COALESCE((
@@ -72,7 +80,7 @@ extension ContextSQLiteStore {
                     LIMIT 1 OFFSET 4095
                 ), 0)
                 """)
-            return ContextStoredFeedbackEvent(ordinal: ordinal, event: event)
+            return saved
         }
     }
 
@@ -81,8 +89,7 @@ extension ContextSQLiteStore {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT sequence, id, atom_ids_json, signal_json, time_bucket, evidence_ids_json,
-                       session_id, history_message_fingerprint
+                SELECT sequence, id, atom_ids_json, signal_json, time_bucket, evidence_ids_json, created_at
                 FROM context_feedback_events
                 ORDER BY sequence DESC
                 LIMIT 4096

@@ -53,7 +53,6 @@ public final class NativeAgentEngine: Sendable {
     public let settingsFeed: SettingsFeedProjection
     public let panelFreshness: PanelFreshnessOwner
     public let countsStatus: CountsStatusProjection
-    @MainActor var countSources: CountSources?
     public let layout: SurfaceLayoutLive
     public let interactions: InlineInteractionCoordinator
     public let ports: NativeAgentEnginePorts
@@ -70,10 +69,12 @@ public final class NativeAgentEngine: Sendable {
     public let memory: MemoryFacade
     public let graphUpkeep: GraphUpkeepOwner
     public let persona: PersonaFacade
+    public let waiting: WaitingList
     public let approvals: ApprovalsFacade
     public let inbox: InboxFacade
     public let chrome: ChromeControlRuntime
     public let trust: TrustFacade
+    public let copies: CopyKeeper
     public let macIntegration: MacIntegrationFacade
     public let providers: ProvidersFacade
     public let configuration = RuntimeReadouts.Configuration()
@@ -96,11 +97,13 @@ public final class NativeAgentEngine: Sendable {
     public let bots: BotRunnerScheduler
     public let transcripts: TranscriptsFacade
     public let turns: TurnsFacade
+    public let openings: HeldOpenings
     let sessionDelivery: SessionTurnDelivery.Resolver?
     private let actionRuntime: ActionRuntime
     public let agents: AgentContacts
     public let agentJobs: AgentJobService
     public let contactThreads: ContactThreadReadouts
+    public let out = OutReadout()
     public let contextFlow: NativeContextFlowRuntime
 
     private init(dataRoot: URL, ports: NativeAgentEnginePorts, body: Body?) {
@@ -125,8 +128,10 @@ public final class NativeAgentEngine: Sendable {
         self.memory = MemoryFacade(dataRoot: dataRoot)
         self.graphUpkeep = GraphUpkeepOwner(dataRoot: dataRoot)
         self.persona = PersonaFacade(dataRoot: dataRoot, isolated: !hasBody)
-        self.approvals = ApprovalsFacade(dataRoot: dataRoot, counts: counts)
-        self.inbox = InboxFacade(dataRoot: dataRoot, counts: counts)
+        let waiting = WaitingList.at(dataRoot)
+        self.waiting = waiting
+        self.approvals = waiting.approvals
+        self.inbox = InboxFacade(dataRoot: dataRoot)
         let interactions = InlineInteractionCoordinator(dataRoot: dataRoot, engine: engine,
             platform: ports.interactionPlatform { try engine.resolve() })
         self.interactions = interactions
@@ -149,7 +154,8 @@ public final class NativeAgentEngine: Sendable {
         self.chrome = ChromeControlRuntime(dataRoot: dataRoot, signatureFailureNote: { id, message in
             try await ForPerson.at(dataRoot).tell(Matter(id: id, form: .wentWrong, from: "chrome",
                 title: "Chrome link blocked by browser signature validation", summary: message), doors: Door.person(thread: nil))
-        })
+        }, wallsMoved: { await ChromeWall.settlePassed($0, dataRoot: dataRoot) })
+        self.copies = CopyKeeper(dataRoot: dataRoot)
         self.trust = TrustFacade(dataRoot: dataRoot, connectorActionStatuses: {
             try await ConnectorActionRecord.checkedStatuses(root: dataRoot, platform: ports.connectorStatus)
         })
@@ -157,17 +163,11 @@ public final class NativeAgentEngine: Sendable {
         self.connectors = ConnectorReadiness(root: dataRoot, platform: ports.connectorStatus, interactions: interactions)
         self.telegram = TelegramFacade(dataRoot: dataRoot)
         self.tools = ToolsFacade(dataRoot: dataRoot) { try engine.resolve() }
-        self.desk = DeskFacade(dataRoot: dataRoot, inbox: self.inbox, approvals: self.approvals, bots: self.bots)
+        self.desk = DeskFacade(dataRoot: dataRoot, waiting: waiting, bots: self.bots)
         self.contacts = ContactListFacade(dataRoot: dataRoot)
         self.contactThreads = ContactThreadReadouts(dataRoot: dataRoot, contacts: self.contacts)
         self.senses = SensesFacade()
-        self.make = MakeStudio.Shelf(dataRoot: dataRoot, feed: face) { id, input, version in
-            do {
-                return try await engine.resolve().withPartDoor(envelope: .personOnMac("mac_ui:make.preview")) { door in
-                    await Parts(root: dataRoot).face(id: id, input: input, version: version, invocation: door.invocation)
-                }
-            } catch { return .failure(.init(code: "door_unavailable", message: error.localizedDescription)) }
-        }
+        self.make = MakeStudio.Shelf(dataRoot: dataRoot)
         self.today = TodayReadout()
         let faceTools = self.tools
         self.pages = PartFaces(dataRoot: dataRoot, feed: face) { id, input, version in
@@ -181,6 +181,7 @@ public final class NativeAgentEngine: Sendable {
         self.panes = ConversationPanes(dataRoot: dataRoot, pages: pages, live: live, tools: faceTools)
         let turns = TurnsFacade(dataRoot: dataRoot, pages: pages, jobStore: jobStore, bodyField: body?.field)
         self.turns = turns
+        self.openings = HeldOpenings(engine: engine)
         self.transcripts = TranscriptsFacade(turns: turns, feed: face, interactions: interactions, tools: tools)
         self.sessionDelivery = Self.makeSessionDelivery(deviceSync: body?.deviceSync, turns: turns, transcripts: transcripts)
         self.doctor = DoctorFacade(dataRoot: dataRoot, launchedAt: launchedAt)
@@ -193,7 +194,7 @@ public final class NativeAgentEngine: Sendable {
         let deviceSync = body?.deviceSync
         self.deviceSync = deviceSync
         self.sync = SyncFacade(owner: deviceSync)
-        self.macIntegration = MacIntegrationFacade(dataRoot: dataRoot, deviceSync: deviceSync, platform: ports.connectorStatus)
+        self.macIntegration = MacIntegrationFacade(dataRoot: dataRoot)
         self.agentJobs = Self.makeAgentJobs(dataRoot: dataRoot, store: jobStore, own: self.agents.ownLineDoor())
         self.actionRuntime = ActionRuntime(
             dataRoot: dataRoot,
@@ -203,7 +204,6 @@ public final class NativeAgentEngine: Sendable {
             providerLifecycleObserver: mind,
             studioJournalBus: mind?.journal,
             macIntegrationBridge: hasBody ? ports.macIntegration : nil,
-            agentBridgeConfigRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot),
             a2aPushConfiguration: (hasBody ? ports : nil).map { $0.a2aPushConfiguration },
             standingBotRunEnqueue: (hasBody ? ports : nil).map { ports in { @Sendable id, question, turn, ancestry in
                 try ports.standingBotQueue.enqueue(bot: id, context: question, steeringSources: PeerDataTaint.carried(turn: turn).sources,
@@ -213,8 +213,6 @@ public final class NativeAgentEngine: Sendable {
         )
         engine.bind(self)
         if hasBody {
-            Task { await trace.start() }
-            _ = AppToolExecutor.appToolSchemas()
             CapabilityLifecycle.keepAuthority = { root in
                 do { return AppToolExecutor.lockedPolicyIsFullMac(try TrustCenter(dataRoot: root).loadSavedPolicyChecked()) }
                 catch { return false }
@@ -231,7 +229,9 @@ public final class NativeAgentEngine: Sendable {
         }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            countSources = CountSources(engine: self)
+            self.transcripts.lettingGo = { [weak self] in await self?.letGoOfPast() }
+            bindWaiting()
+            if hasBody { out.start(self) }
             bindCountStatusSources()
             await trust.bindSettingsFeed(settingsFeed)
             await persona.bindSettingsFeed(settingsFeed)
@@ -283,7 +283,6 @@ public final class NativeAgentEngine: Sendable {
     public func bridgeToolDispatchClient(
         fileAccess: String = "read_only",
         approvalFiler: (any ApprovalFiler)? = nil,
-        approvalTimeoutSeconds: Double = 30,
         verifiedSessionId: String? = nil,
         conversation: AgentConversationContext = .init()
     ) -> any ToolDispatchClient {
@@ -292,7 +291,6 @@ public final class NativeAgentEngine: Sendable {
             tools: tools, jobStore: agentJobs.store,
             fileAccess: fileAccess,
             approvalFiler: approvalFiler,
-            approvalTimeoutSeconds: approvalTimeoutSeconds,
             dataRoot: dataRoot,
             verifiedSessionId: verifiedSessionId, conversation: conversation
         )

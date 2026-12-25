@@ -7,7 +7,7 @@ public final class URLSessionResearchHTTPClient: Sendable {
     public init() {}
 
     public func getBounded(
-        url: URL, timeout: TimeInterval, maxBytes: Int, pdfMaxBytes: Int? = nil, publicOrigin: Bool? = nil
+        url: URL, timeout: TimeInterval, maxBytes: Int, publicOrigin: Bool? = nil, resourceTimeout: TimeInterval? = nil
     ) async throws -> ResearchHTTPResponse {
         try Task.checkCancellation()
         var request = URLRequest(url: url)
@@ -16,11 +16,11 @@ public final class URLSessionResearchHTTPClient: Sendable {
         request.setValue("NativeAgent/0.1", forHTTPHeaderField: "User-Agent")
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = timeout
-        configuration.timeoutIntervalForResource = timeout
+        configuration.timeoutIntervalForResource = resourceTimeout ?? timeout
         let origin = if let publicOrigin { publicOrigin }
             else { try await BoundedResearchDownload.resolving { try BoundedResearchDownload.publicAddress(url) } }
         try Task.checkCancellation()
-        let collector = BoundedResearchDownload(limit: max(0, maxBytes), pdfLimit: pdfMaxBytes.map { max(0, $0) }, publicOrigin: origin)
+        let collector = BoundedResearchDownload(limit: max(0, maxBytes), publicOrigin: origin)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 collector.start(request: request, configuration: configuration, continuation: continuation)

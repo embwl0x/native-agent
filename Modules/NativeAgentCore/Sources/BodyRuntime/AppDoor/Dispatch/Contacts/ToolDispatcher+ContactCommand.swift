@@ -14,7 +14,7 @@ extension ToolDispatcher {
         row: AgentHostRow, contact: AgentPeerContact, message: String, session: String?,
         resuming: Bool = false, store: AgentPeerStore, surface: String, probe: Bool = false
     ) async throws -> JSONValue {
-        guard let line = row.commandLine else { throw AgentCommunicationError.invalid("\(row.displayName) has no command line to run") }
+        guard let line = row.commandLine else { throw AgentCommunicationError.invalid(.noCommandLine, "\(row.displayName) has no command line to run") }
         if let failure = row.installation.failure { throw failure }
         let recipe = AgentRecipeStore.recipe(row.id)
         if invocation.dryRun {
@@ -306,7 +306,7 @@ extension ToolDispatcher {
             }
         } else if !line.capturesThreadID, let stdout {
             reply = stdout
-            truncated = envelope["_truncated"] == .bool(true)
+            truncated = envelope["truncated"] == .bool(true)
         }
         reply = reply.trimmingCharacters(in: .whitespacesAndNewlines)
         return (reply, truncated, replyFailure)

@@ -19,20 +19,19 @@ public struct OpLogHealthCheck: DoctorCheck {
             health = try await DeskStore(dataRoot: root, changeBus: StoreChangeBus()).opLogHealth()
         } catch {
             let file = root.appendingPathComponent("desk/desk_ops.jsonl")
-            return CheckResult(source: file.path, nextCall: DeskRepairAction.nextCall,
+            return CheckResult(source: file.path,
                 id: id, title: title, status: "fail",
                 detail: "An op-log feed is unreadable: DeskStore: unreadable — \(error)",
-                harm: "Saved work may be unreadable and its history will keep growing.",
-                repair: DeskError.repairInstruction)
+                harm: "The Desk cannot be opened while its journal cannot be read.")
         }
 
         switch health.status {
-        case .blocked:
-            return CheckResult(source: health.path.path, nextCall: DeskRepairAction.nextCall,
-                id: id, title: title, status: "fail",
-                detail: "Op-log compaction is blocked: \(health.detailLine)",
-                harm: "Saved work may be unreadable and its history will keep growing.",
-                repair: DeskError.repairInstruction
+        case .unread:
+            return CheckResult(source: health.path.path,
+                id: id, title: title, status: "warn",
+                detail: health.detailLine,
+                harm: "The Desk items those rows belong to may be out of date. Each says so in its notes.",
+                owner: .builder
             )
         case .warn:
             return CheckResult(source: "desk/desk_ops.jsonl",

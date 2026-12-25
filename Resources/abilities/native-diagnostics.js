@@ -4,7 +4,7 @@
   "reach":{"capabilities":[],"readPaths":[],"hosts":[],"apps":[]},
   "face":{"projection":true},
   "record":{
-    "description":"My Diagnostics page from Doctor's measured verdicts, and my words for Desk and Activity checks, Doctor asks, storage and speech cards.",
+    "description":"My Diagnostics page: what needs attention first and every other check folded beneath, from Doctor's measured verdicts, and my words for Desk and Activity checks, Doctor asks, storage and speech cards.",
     "actions":[], "inputSchema":{"type":"object","readOnly":true,"properties":{},"additionalProperties":true}
   }
 }
@@ -41,7 +41,7 @@ function run(input) {
         if (contradictions.count > 0) {
             parts.push(count(contradictions.count, "terminal parent") + (contradictions.count === 1 ? " contains" : " contain")
                 + " open descendants: " + labels(contradictions) + ".");
-            actions.push("press Repair in Diagnostics → Health checks to reconcile "
+            actions.push("press Repair in Diagnostics → Checks to reconcile "
                 + (contradictions.count === 1 ? "terminal parent " : "terminal parents ") + labels(contradictions));
         }
         return {detail: parts.join("\n"), humanAction: "For the named work, " + actions.join("; ") + "."};
@@ -64,24 +64,21 @@ function run(input) {
     }
     if (input.kind === "storage") {
         const lines = [
-            "Measured dynamic storage: " + input.dynamicSize + " / " + input.budgetSize + " budget (includes backups and derived data).",
-            "Required embedding model: " + input.modelSize + ", outside that budget."
+            "I try to stay under " + input.budgetSize + ", backups included. The model I remember with takes another " + input.modelSize + "."
         ];
         input.usage.slice().sort((a, b) => b.bytes - a.bytes).filter(row => row.bytes > 0).forEach(row => {
-            lines.push("• " + row.owner + ": " + row.size + "; reclaimable " + row.reclaimSize + ". " +
-                (row.policy === null ? "Kept: app state without a recoverable cleanup policy." : row.policy));
+            lines.push("• " + row.owner + ": " + row.size + (row.policy === null ? "." : ", of which I can clear " + row.reclaimSize + ". " + row.policy));
         });
         input.plans.forEach(plan => lines.push(...plan.notes));
         input.planReads.filter(row => row.status === "unavailable").forEach(row => lines.push(row.owner + " kept: " + row.error));
         if (input.accounting.status === "partial") {
-            lines.push("Storage accounting is incomplete; usage may be undercounted or required assets unclassified. " +
-                "Cleanup amounts come from complete owner plans.");
+            lines.push("I couldn't measure all of it, so I may be using more than this.");
         }
         lines.push(input.reclaimable > 0
-            ? "Clean Up will move " + input.reclaimSize + " out of app storage to Trash, recoverably. Disk space remains occupied until you empty the Trash."
-            : "Nothing is safely reclaimable. All storage above is kept for the reasons shown; no Clean Up is offered.");
-        return {title: "Disk usage is piling up", summary: (input.accounting.status === "partial" ? "Partial count of dynamic storage " : "Dynamic storage ")
-                + input.dynamicSize + ", reclaimable " + input.reclaimSize,
+            ? "Clean Up moves " + input.reclaimSize + " to the Trash, where you can get it back. The space is free once you empty the Trash."
+            : "I still need all of it, so there is nothing to clear.");
+        return {title: "I'm taking up " + input.dynamicSize + " on this Mac",
+            summary: input.reclaimable > 0 ? "I can clear " + input.reclaimSize + " of it." : "I still need all of it.",
             detail: lines.join("\n")};
     }
     if (input.kind === "speech") {
@@ -97,135 +94,59 @@ function run(input) {
     throw new Error("Unknown diagnostics input kind: " + input.kind);
 }
 
-// A status reads by the stem's bucket for it: running work is live, queued work and readings are quiet.
 function tone(status, bucket) {
     const word = status.toLowerCase();
     if (word === "running" || word === "active") return "live";
     if (word === "queued" || word === "pending" || word === "info") return "quiet";
     if (bucket === "healthy") return "done";
     if (bucket === "failing") return "failed";
-    if (bucket === "off" || bucket === "not needed") return "quiet";
-    return "attention";
+    return ["off", "not needed", "reading"].includes(bucket) ? "quiet" : "attention";
 }
 
-// Counts of the stem's per-check buckets, and the one word they add up to.
-function summarize(checks) {
-    const s = {healthy: 0, warning: 0, failing: 0, unclear: 0, reading: 0, off: 0, notNeeded: 0};
-    for (const check of checks) {
-        if (check.bucket === "healthy") s.healthy++;
-        else if (check.bucket === "warning") s.warning++;
-        else if (check.bucket === "failing") s.failing++;
-        else if (check.bucket === "off") s.off++;
-        else if (check.bucket === "not needed") s.notNeeded++;
-        else if (check.bucket === "reading") s.reading++;
-        else s.unclear++;
-    }
-    s.total = s.healthy + s.warning + s.failing + s.unclear + s.reading + s.off + s.notNeeded;
-    s.status = s.failing > 0 ? "failed" : s.warning > 0 ? "warn" : s.total === 0 || s.unclear > 0 ? "unknown"
-        : s.reading > 0 ? "info" : "ok";
-    s.tone = {failed: "failed", warn: "attention", unknown: "attention", info: "quiet", ok: "done"}[s.status];
-    return s;
+function standing(status, bucket) {
+    if (bucket === "healthy") return "Healthy";
+    if (bucket === "off") return "Off";
+    if (bucket === "not needed") return "Not needed";
+    if (bucket === "reading") return "Nothing to measure yet";
+    if (bucket === "unread") return "Couldn't read it";
+    return {warn: "Needs attention", warning: "Needs attention", fail: "Not working", failed: "Not working", error: "Not working",
+        timeout: "Timed out"}[status.toLowerCase()] || status;
+}
+function needy(row) {
+    return row.tone === "attention" || row.tone === "failed";
 }
 
-function word(status) {
-    return {ok: "Healthy", passed: "Healthy", valid: "Healthy", warn: "Needs attention", warning: "Needs attention",
-        fail: "Not working", failed: "Not working", error: "Not working", timeout: "Timed out", unmeasured: "Not measured",
-        off: "Off"}[status.toLowerCase()] || status;
-}
-
-function namedChecks(checks, bucket) {
-    const titles = checks.filter(c => c.bucket === bucket).map(c => c.title).filter(Boolean);
-    if (titles.length === 0) return "";
-    if (titles.length <= 2) return titles.join(", ");
-    return titles.slice(0, 2).join(", ") + " and " + (titles.length - 2) + " more";
-}
-
-function headline(s, checks) {
-    if (s.total === 0) return "No checks have run yet.";
-    if (s.failing > 0) {
-        const failing = namedChecks(checks, "failing");
-        const warning = namedChecks(checks, "warning");
-        const parts = [failing ? "Not working: " + failing : "Some parts of the app are not working"];
-        if (warning) parts.push("needs attention: " + warning);
-        return parts.join("; ") + ".";
-    }
-    if (s.warning > 0) {
-        const warning = namedChecks(checks, "warning");
-        return warning ? "Needs attention: " + warning + "." : "The app is running, but some parts need attention.";
-    }
-    if (s.unclear > 0) {
-        const unclear = namedChecks(checks, "unclear");
-        return unclear ? "Unclear: " + unclear + "." : "The app is running. Some checks came back unclear.";
-    }
-    if (s.reading > 0) return s.reading === 1 ? "The app is running. One check only reports a reading." : "The app is running. Some checks only report a reading.";
-    const inactive = [[s.off, "off"], [s.notNeeded, "not needed"]].filter(p => p[0] > 0).map(p => p[0] + " " + p[1]);
-    return inactive.length === 0 ? "Everything looks healthy." : "Healthy; " + inactive.join(", ") + ".";
-}
-
-function statusBadge(s) {
-    if (s.failing > 0) return s.failing + " not working";
-    if (s.warning > 0) return s.warning + (s.warning === 1 ? " needs attention" : " need attention");
-    if (s.total === 0) return "Not checked";
-    return {unknown: "Unclear", ok: "Healthy", info: "Healthy"}[s.status] || s.status;
-}
-
-function pageLine(doctor, s, checks, issue) {
+function pageLine(doctor, rows) {
     if (doctor.running) return "I'm running my health checks now.";
     if (doctor.runFailure !== null) return "My last health check didn't finish.";
-    if (issue !== undefined) return "I can't read my last health check.";
-    if (s.total === 0) return "I haven't checked my health yet.";
-    if (s.failing > 0) return "Something in me isn't working: " + namedChecks(checks, "failing") + ".";
-    if (s.warning > 0) {
-        const names = namedChecks(checks, "warning");
-        return "I'm running, but " + names + (s.warning === 1 ? " needs" : " need") + " attention.";
-    }
-    if (s.unclear > 0) return "I'm running; some checks came back unclear.";
-    if (s.reading > 0) return s.reading === 1 ? "I'm running; one check only reports a reading." : "I'm running; some checks only report a reading.";
-    return "I'm healthy.";
+    if (doctor.reportIssue !== null) return "I can't read my last health check.";
+    if ((doctor.checks || []).length === 0) return "I haven't checked my health yet.";
+    const wrong = rows.filter(needy);
+    if (wrong.length === 0) return doctor.checks.some(c => c.bucket === "healthy") ? "I'm healthy." : "I've had nothing to measure yet.";
+    if (wrong.length === 1) return wrong[0].title + (wrong[0].tone === "failed" ? " isn't working."
+        : /^\d/.test(wrong[0].title) ? " need attention." : " needs attention.");
+    if (wrong.length === 2) return wrong[0].title + " and " + wrong[1].title + " need attention.";
+    return wrong[0].title + ", " + wrong[1].title + " and " + (wrong.length - 2) + " more need attention.";
 }
 
-function summaryDetail(s) {
-    if (s.total === 0) return "Press Run checks to see how everything is doing.";
-    const parts = [s.healthy + " working"];
-    if (s.warning > 0) parts.push(s.warning + (s.warning === 1 ? " needs attention" : " need attention"));
-    if (s.failing > 0) parts.push(s.failing + " not working");
-    if (s.unclear > 0) parts.push(s.unclear + " unclear");
-    if (s.reading > 0) parts.push(s.reading + (s.reading === 1 ? " reading" : " readings"));
-    if (s.off > 0) parts.push(s.off + " off");
-    if (s.notNeeded > 0) parts.push(s.notNeeded + " not needed");
-    return (s.total === 1 ? "1 area checked" : s.total + " areas checked") + ": " + parts.join(", ") + ".";
+const order = ["codex_login", "llm", "codex_login_helper", "live.providers",
+    "live.background_loops", "live.bridges", "prompt_prefix_health", "model.shims",
+    "subconscious_vitals",
+    "searxng", "telegram", "connectors", "live.telegram", "live.search",
+    "storage", "chat_sessions", "session_identity", "persona_engine", "backups", "write_test", "live.memory",
+    "tools", "live.tools",
+    "autonomy", "live.autonomy"];
+function place(checkID) {
+    const at = order.indexOf(checkID);
+    return at < 0 ? order.length : at;
 }
 
-function counts(s) {
-    return [[s.healthy, "healthy"], [s.warning, s.warning === 1 ? "needs attention" : "need attention"], [s.failing, "not working"],
-        [s.off, "off"], [s.notNeeded, "not needed"], [s.reading, s.reading === 1 ? "reading" : "readings"], [s.unclear, "unclear"]]
-        .filter(p => p[0] > 0).map(p => p[0] + " " + p[1]).join(", ");
-}
-
-// Where a check belongs on the page, in the order the groups read.
-const groups = [
-    ["Provider", "AI provider", ["codex_login", "llm", "codex_login_helper", "live.providers"]],
-    ["Runtime", "The app itself", ["live.background_loops", "live.bridges", "prompt_prefix_health", "model.shims"]],
-    ["Cognition", "Inner state", ["subconscious_vitals"]],
-    ["Connectors", "Connected services", ["searxng", "telegram", "connectors", "live.telegram", "live.search"]],
-    ["Data", "Your data", ["storage", "chat_sessions", "session_identity", "persona_engine", "backups", "write_test", "live.memory"]],
-    ["Tools", "Tools", ["tools", "live.tools"]],
-    ["Autonomy", "Actions I take on my own", ["autonomy", "live.autonomy"]],
-    ["Release", "Stored data health", null]
-];
-function group(checkID) {
-    const found = groups.find(g => g[2] !== null && g[2].includes(checkID));
-    return found ? found[0] : "Release";
-}
-
-// A time the stem could not read is named beside the detail rather than dropped.
 function dated(detail, at, readable) {
     if (readable) return detail === null ? undefined : detail;
     const evidence = at === "" ? "Time was not recorded." : "Unreadable time: " + at;
     return detail === null ? evidence : detail + "\n" + evidence;
 }
 
-// A run's recorded status in words; an unknown word stays visibly distinct.
 function runBadge(raw) {
     const trimmed = raw.trim();
     const key = trimmed.toLowerCase().split("-").join("_").split(" ").join("_");
@@ -241,7 +162,7 @@ function runBadge(raw) {
         blocked: ["Blocked", "attention"],
         waiting_approval: ["Waiting for approval", "attention"],
         rolled_back: ["Rolled back", "attention"],
-        skipped: ["Skipped", "attention"],
+        skipped: ["Skipped", "quiet"],
         disabled: ["Disabled", "attention"],
         unknown: ["Outcome unknown", "attention"],
         "": ["Status unavailable", "attention"]
@@ -260,9 +181,8 @@ function runKind(kind) {
 }
 
 function duration(seconds) {
-    if (!Number.isFinite(seconds) || seconds < 0) return "";
+    if (!Number.isFinite(seconds) || seconds < 0.05) return "";
     if (seconds < 10) {
-        // An exact tie rounds to even, as the stem's formatter does.
         const quarters = seconds * 4;
         if (Number.isInteger(quarters) && quarters % 2 === 1) {
             const tenths = Math.floor(seconds * 10);
@@ -281,161 +201,166 @@ function duration(seconds) {
     return m === 0 ? Math.floor(total / 3600) + "h" : Math.floor(total / 3600) + "h " + m + "m";
 }
 
+function said(...parts) {
+    const words = parts.filter(t => t !== null && t !== undefined && t !== "");
+    return words.length > 0 ? words.join("\n") : undefined;
+}
+
+function wrongRow(c, keys, beneath = []) {
+    const key = keys[c.id];
+    const repair = key !== undefined && (key.actions || []).some(a => a.id === "doctor.repair");
+    const harm = c.adverse && c.harm ? c.harm : null;
+    const found = said(harm !== null ? c.detail : null, c.receipt);
+    const rows = beneath.concat(found === undefined ? [] : [{id: c.id + ".found", title: "What I found", detail: found, tone: "quiet"}]);
+    return {id: c.id, title: c.title, detail: said(harm !== null ? harm : c.detail, c.recovery),
+        value: standing(c.status, c.bucket), tone: tone(c.status, c.bucket), open: key !== undefined ? key.open : undefined,
+        actions: repair ? [{id: "doctor.repair", label: "Repair"}] : undefined, rows: rows.length > 0 ? rows : undefined};
+}
+function quietRow(c, keys, words) {
+    const key = keys[c.id];
+    return {id: c.id, title: c.title, detail: words ? said(c.detail, c.recovery) : undefined, tone: "quiet",
+        open: key !== undefined ? key.open : undefined, rows: c.rows};
+}
+function wrong(c) {
+    return ["attention", "failed"].includes(tone(c.status, c.bucket));
+}
+
+function loopChecks(input, own) {
+    const loops = input.loops.map(l => {
+        const c = own.get(l.loopId);
+        own.delete(l.loopId);
+        const measured = c !== undefined && !(l.fault && !wrong(c));
+        return measured ? {...c, title: l.name}
+            : {id: c !== undefined ? c.id : "loop." + l.loopId, title: l.name, detail: l.detail, status: l.status, bucket: l.bucket};
+    });
+    return loops.concat([...own.values()]);
+}
+
+function withLoops(check, loops, keys) {
+    const bad = loops.filter(wrong), of = bucket => loops.filter(l => l.bucket === bucket);
+    const names = rows => rows.map(l => l.title).join(", ");
+    const running = of("healthy"), idle = of("not needed"), rest = loops.filter(l => !bad.includes(l) && !running.includes(l) && !idle.includes(l));
+    const counts = [running.length > 0 ? running.length + " running" : null, idle.length > 0 ? idle.length + " not needed now" : null,
+        rest.length > 0 ? rest.length + " off or not measured" : null].filter(w => w !== null).join(", ");
+    const calm = [];
+    if (running.length > 0) calm.push({id: "loops.running", title: "Running", detail: names(running), tone: "quiet"});
+    if (idle.length > 0) calm.push({id: "loops.idle", title: "Not needed now", detail: names(idle), tone: "quiet"});
+    rest.forEach(l => calm.push({...quietRow(l, keys, true), value: standing(l.status, l.bucket)}));
+    if (bad.length === 0 && !wrong(check)) return {...check, detail: counts, rows: calm};
+    const row = wrongRow(wrong(check) ? check : {...check, status: bad[0].status, bucket: bad[0].bucket, detail: names(bad)}, keys,
+        bad.map(l => wrongRow(l, keys)));
+    if (calm.length > 0) row.rows = (row.rows || []).concat([{id: "loops.calm", title: counts, tone: "quiet", rows: calm}]);
+    return {...check, wrong: row};
+}
+
+function checkRows(input) {
+    const doctor = input.doctor, keys = input.keys || {}, one = "live.background_loop.", all = "live.background_loops";
+    const reading = input.backgroundCheck, own = new Map();
+    let checks = [];
+    (doctor.checks || []).forEach(c => {
+        if (c.checkID.startsWith(one)) own.set(c.checkID.slice(one.length), c);
+        else checks.push(reading && c.checkID === reading.id
+            ? {...c, status: reading.status, bucket: reading.bucket, detail: reading.detail} : c);
+    });
+    if (reading && !checks.some(c => c.checkID === reading.id)) checks.push({...reading, checkID: reading.id});
+    const loops = loopChecks(input, own);
+    if (loops.length > 0) {
+        if (!checks.some(c => c.checkID === all)) checks.push({id: all, checkID: all, title: "Background Loops", status: "ok", bucket: "healthy"});
+        checks = checks.map(c => c.checkID === all ? withLoops(c, loops, keys) : c);
+    }
+    if (input.watchdog !== null) checks.push({id: "background.runtime", checkID: "background.runtime", title: "Background scheduling",
+        detail: input.watchdog.detail, status: input.watchdog.badge, bucket: input.watchdog.badgeBucket});
+    checks = checks.map((c, at) => [place(c.checkID), at, c]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(([, , c]) => c);
+
+    const bad = c => c.wrong !== undefined || wrong(c), of = (...buckets) => checks.filter(c => !bad(c) && buckets.includes(c.bucket));
+    const rows = checks.filter(bad).map(c => c.wrong !== undefined ? c.wrong : wrongRow(c, keys));
+    const unmeasured = of("reading"), well = of("healthy"), idle = of("off", "not needed");
+    const faults = (input.faults || []).map(f => ({id: f.id, title: f.title, detail: said(f.words, f.tap), at: f.since ?? undefined,
+        open: keys[f.id] !== undefined ? keys[f.id].open : undefined, tone: "attention"}))
+        .concat(Object.entries(input.faultsUnread || {}).map(([owner, why]) => ({id: "faults.unread." + owner, title: owner + " can't say what is wrong",
+            detail: why, tone: "attention"})));
+    if (faults.length > 0) rows.push({id: "faults", title: "Wrong elsewhere", value: String(faults.length),
+        detail: "Each is read from the thing that has it and is gone when that thing is well.", tone: "attention", rows: faults});
+    if (unmeasured.length > 0) rows.push({id: "checks.unmeasured", title: "Nothing to measure yet", value: String(unmeasured.length), tone: "quiet",
+        detail: "That isn't trouble.", rows: unmeasured.map(c => quietRow(c, keys, true))});
+    if (well.length > 0) rows.push({id: "checks.well", title: rows.length > 0 ? "Everything else I checked is healthy" : "Everything I checked is healthy",
+        value: String(well.length), tone: "quiet", rows: well.map(c => quietRow(c, keys, c.rows !== undefined))});
+    if (idle.length > 0) rows.push({id: "checks.idle", title: "Off or not needed", value: String(idle.length), tone: "quiet",
+        rows: idle.map(c => quietRow(c, keys, c.bucket === "off"))});
+    return rows;
+}
+
+function stepsRow(steps) {
+    if (steps.unread !== null) return {id: "steps", title: "Steps I take in a turn", detail: "I can't read this right now. " + steps.unread, tone: "quiet"};
+    const ratio = counts => (counts.calls / counts.turns).toFixed(1);
+    if (steps.week.turns === 0) return null;
+    const today = steps.today.turns > 0;
+    return {id: "steps", title: "Steps I take in a turn", value: ratio(today ? steps.today : steps.week) + (today ? " today" : " this week"),
+        detail: today ? "Over " + count(steps.today.turns, "turn") + "; " + ratio(steps.week) + " this week." : undefined};
+}
+
+function planRows(plan) {
+    const rows = [];
+    if (plan.words) rows.push({id: "plan." + plan.id, title: plan.name, detail: plan.words});
+    if (plan.balance) rows.push({id: "plan.balance." + plan.id, title: plan.name + " credits", detail: plan.balance});
+    return rows;
+}
+
+function awakeRow(awake) {
+    const held = awake.for !== null, changes = awake.changes.map((c, at) => ({id: "mac.awake." + at, title: c.words, at: c.at}));
+    return {id: "mac.awake", title: held ? "Keeping this Mac awake" : "This Mac may sleep", detail: held ? "For " + awake.for + "." : undefined,
+        at: held ? awake.since : awake.changes.length > 0 ? awake.changes[0].at : undefined, rows: changes.length > 0 ? changes : undefined};
+}
+
 function face(input) {
     const doctor = input.doctor, keys = input.keys || {};
-    const issue = doctor.reportIssue === null ? undefined : doctor.reportIssue;
-    const checks = doctor.checks || [];
-    const summary = summarize(checks);
-    const line = doctor.running ? "Running health checks." : doctor.runFailure !== null ? doctor.runFailure : headline(summary, checks);
-    const sections = [{id: "doctor", style: "list", footer: issue !== undefined ? issue : summaryDetail(summary), rows: [{
-        id: "doctor", title: "Health checks", detail: line, value: issue === undefined ? statusBadge(summary) : "Unavailable",
-        at: doctor.completedAt === null ? undefined : doctor.completedAt,
-        tone: doctor.running ? "live" : doctor.runFailure === null ? summary.tone : "attention",
+    const checks = checkRows(input);
+    const measured = (doctor.checks || []).length > 0;
+    const sections = [{id: "doctor", style: "list", rows: [{
+        id: "doctor", title: "Health checks",
+        detail: doctor.running ? (measured ? "What is below is from the last run until this one finishes." : undefined)
+            : doctor.runFailure !== null ? doctor.runFailure : doctor.reportIssue !== null ? doctor.reportIssue
+            : measured ? undefined : "Run checks to read this Mac's health.",
+        value: doctor.running ? "Running" : undefined,
+        at: (doctor.running ? doctor.runStartedAt : doctor.completedAt) ?? undefined,
+        tone: doctor.running ? "live" : doctor.runFailure !== null || doctor.reportIssue !== null ? "attention" : undefined,
         actions: doctor.running ? [] : [
             {id: "doctor.run", label: "Run checks", role: "primary"},
             {id: "doctor.repair", label: "Repair safe issues"},
             {id: "doctor.support_report", label: "Support report", aside: true}
         ]
-    }]}];
-    if (doctor.running) {
-        sections.push({id: "running", title: "Running health checks", style: "waiting", rows: [{
-            id: "doctor.running", title: "Running health checks", detail: doctor.runStartedAt === null
-                ? "The run's start time is unavailable. Retained checks are not current until it finishes."
-                : "Retained checks are not current until this run finishes.",
-            at: doctor.runStartedAt === null ? undefined : doctor.runStartedAt, tone: "live"
-        }]});
-    }
+    }]}, {id: "checks", title: "Checks", style: "list", filter: "Find a check", rows: checks}];
 
-    // Readings are counted in Checks; only what is wrong or about to be stands in Needs attention.
-    let attention = checks.filter(c => ["warning", "failing", "unclear"].includes(c.bucket)).map(c => {
-        const key = keys[c.id];
-        const repair = key !== undefined && (key.actions || []).some(a => a.id === "doctor.repair");
-        return {id: c.id, title: c.title,
-            detail: [c.detail, c.adverse ? c.harm : null, c.recovery, c.receipt].filter(t => t !== null && t !== "").join("\n"),
-            value: word(c.status), tone: tone(c.status, c.bucket), open: key !== undefined ? key.open : undefined,
-            actions: repair ? [{id: "doctor.repair", label: "Repair"}] : undefined};
-    });
-    if (attention.length === 0) {
-        attention = [{id: "attention.empty", title: summary.total === 0 ? "No measured checks yet" : "No measured checks need attention",
-            detail: issue !== undefined ? issue : summary.total === 0 ? "Run checks to read this Mac's health." : undefined,
-            tone: issue === undefined && summary.total > 0 ? "quiet" : "attention"}];
-    }
-    sections.push({id: "attention", title: "Needs attention", style: "list", footer: issue, rows: attention});
-
-    let background = input.loops.filter(l => l.fault).map(l => ({id: "loop." + l.loopId, title: l.name, detail: l.detail,
-        value: word(l.status), tone: tone(l.status, l.bucket)}));
-    const loopCheck = input.backgroundCheck;
-    if (loopCheck && !["healthy", "off", "not needed"].includes(loopCheck.bucket)) {
-        background.push({id: "background.check." + loopCheck.id, title: loopCheck.title, detail: loopCheck.detail,
-            value: word(loopCheck.status), tone: tone(loopCheck.status, loopCheck.bucket)});
-    }
-    const watchdog = input.watchdog;
-    if (watchdog !== null && watchdog.status !== "ok") {
-        background.push({id: "background.runtime", title: "Background scheduling", detail: watchdog.detail, value: watchdog.status,
-            tone: tone(watchdog.badge, watchdog.badgeBucket)});
-    }
-    // What is healthy folds under one row at the end of Checks, so what needs attention reads first.
-    const healthy = [];
-    if (background.length === 0) {
-        if (input.loops.length === 0) {
-            background = [{id: "background.unmeasured", title: "Background work has not been measured", tone: "attention"}];
-        } else if (input.loops.some(l => l.ok)) {
-            healthy.push({id: "background.healthy", title: issue === undefined
-                ? "All background work is healthy" : "Last measured background work was healthy",
-                detail: "Off and unneeded work is excluded from this health verdict.", tone: "done"});
-        } else {
-            background = [{id: "background.inactive", title: "Background work is off or not needed", tone: "quiet"}];
-        }
-    }
-    if (background.length > 0) sections.push({id: "background", title: "Background work", style: "list", footer: issue, rows: background});
-
-    const checkGroups = groups.map(g => [g, checks.filter(c => group(c.checkID) === g[0])]).filter(p => p[1].length > 0);
-    const hasHealthyGroup = checkGroups.some(p => summarize(p[1]).tone === "done");
-    const extra = (healthy.length > 0 || hasHealthyGroup ? 1 : 0) + healthy.length;
-    let childrenLeft = Math.max(0, 256 - checkGroups.length - extra);
-    const grouped = checkGroups.map((p, index) => {
-        const s = summarize(p[1]);
-        const notable = p[1].filter(c => c.bucket !== "healthy" && c.bucket !== "not needed");
-        const shown = notable.slice(0, Math.floor(childrenLeft / (checkGroups.length - index)));
-        childrenLeft -= shown.length;
-        const detail = notable.length === 0 ? undefined
-            : [["failing", "Not working"], ["warning", "Needs attention"], ["unclear", "Unclear"], ["off", "Off"], ["reading", "Reading"]]
-                .map(([bucket, label]) => { const names = namedChecks(p[1], bucket); return names ? label + ": " + names : ""; })
-                .concat(notable.length > shown.length ? ["Showing " + shown.length + " of " + notable.length] : [])
-                .filter(Boolean).join(" · ");
-        const childRows = shown.length === 0 ? undefined
-            : shown.map(c => ({id: "checks." + p[0][0] + "." + c.id, title: c.title, value: word(c.status), tone: tone(c.status, c.bucket)}));
-        return kit.row({id: "checks." + p[0][0], title: p[0][1], detail, value: counts(s), tone: s.tone, rows: childRows});
-    });
-    healthy.unshift(...grouped.filter(row => row.tone === "done"));
-    const checkRows = grouped.length === 0 ? [{id: "checks.empty", title: "No measured checks yet", tone: "attention"}]
-        : grouped.filter(row => row.tone !== "done");
-    if (healthy.length > 0) {
-        checkRows.push({id: "checks.healthy", title: "Nothing else needs attention", value: String(healthy.length), tone: "done", rows: healthy});
-    }
-    sections.push({id: "checks", title: "Checks", style: "values", footer: issue, rows: checkRows});
-
-    const mac = [];
-    if (input.mac !== null) {
-        mac.push({id: "mac.version", title: "Version", value: input.mac.version},
-            {id: "mac.started", title: "Running since", value: input.mac.started},
-            {id: "mac.data", title: "Data folder", value: input.mac.dataDir});
-    } else {
-        mac.push({id: "mac.unmeasured", title: "This Mac has not published its status", tone: "attention"});
-    }
-    mac.push({id: "mac.runs", title: "Runs", value: input.runs.read === true ? String(input.runs.count) : "Unavailable"});
-    mac.push({id: "mac.sessions", title: "Sessions", detail: input.sessions.error === null ? undefined : input.sessions.error,
-        value: input.sessions.error !== null ? "Unavailable" : input.sessions.count === null ? "Being read" : input.sessions.count + " loaded"});
-    sections.push({id: "mac", title: "This Mac", style: "values", rows: mac});
-
-    const living = input.living, snapshot = living.snapshot;
-    const observed = snapshot?.at ?? undefined;
-    const livingRows = snapshot !== null ? [
-        {id: "living.posture", title: "Posture", value: snapshot.posture, at: observed, tone: tone(snapshot.postureStatus, snapshot.postureBucket)},
-        {id: "living.body", title: "Body", value: snapshot.bodyState, detail: observed ? "Last read" : "Reading time unavailable", at: observed},
-        {id: "living.behavior", title: "Behavior", value: snapshot.behaviorLine, at: observed},
-        {id: "living.desk", title: "Desk", value: snapshot.deskSummary},
-        {id: "living.approvals", title: "Approvals", value: snapshot.approvalsSummary},
-        {id: "living.dream", title: "Dream", value: snapshot.lastDreamSummary}
-    ] : [{id: "living.unmeasured", title: "Living status is unavailable", tone: "attention"}];
-    const notices = [];
-    if (living.failedEndpoints !== null && living.failedEndpoints.length > 0) {
-        notices.push("Current state could not be read: " + living.failedEndpoints.join(", ")
-            + (snapshot !== null ? ". Showing the last known state." : "."));
-    }
-    if (living.watchUnavailable !== null) notices.push("Live status updates are unavailable: " + living.watchUnavailable);
-    sections.push({id: "living", title: "Living status", style: "values",
-        footer: notices.length === 0 ? undefined : notices.join("\n"), rows: livingRows});
+    const mac = input.mac !== null ? [{id: "mac.started", title: "Running since", at: input.mac.startedAt,
+        rows: [{id: "mac.version", title: "Version", value: input.mac.version}, {id: "mac.data", title: "Data folder", value: input.mac.dataDir}]}] : [];
+    const steps = stepsRow(input.steps);
+    if (steps !== null) mac.push(steps);
+    mac.push(...(input.plans || []).flatMap(planRows), awakeRow(input.awake));
+    if (input.sessions.error !== null) mac.push({id: "mac.sessions", title: "Conversation list", detail: input.sessions.error, tone: "failed"});
+    sections.push({id: "mac", title: "How I'm running", style: "values", rows: mac});
 
     const activity = input.activity;
-    let events = activity.tail.slice().reverse().map(e => ({id: "activity." + e.id, title: e.title,
-        detail: dated(e.detail, e.createdAt, e.timeReadable), value: e.status, at: e.createdAt, tone: tone(e.status, e.bucket)}));
-    if (events.length > 0 || activity.failed || !activity.refreshed) {
-        if (events.length === 0) {
-            events = [{id: "activity.empty", title: activity.failed ? "Recent activity is unavailable"
-                : "Recent activity has not been read", tone: "quiet"}];
-        }
-        sections.push({id: "activity", title: "Recent activity", style: "timeline",
-            footer: activity.failed ? "The activity log could not refresh. Any displayed events are the last loaded reading." : undefined, rows: events});
-    }
+    const events = activity.tail.slice().reverse().map(e => ({id: "activity." + e.id, title: e.title,
+        detail: dated(e.detail, e.createdAt, e.timeReadable), value: e.bucket === "healthy" ? undefined : e.status, at: e.createdAt,
+        tone: tone(e.status, e.bucket)}));
+    if (events.length === 0 && activity.failed) events.push({id: "activity.empty", title: "I can't read my recent activity", tone: "quiet"});
+    if (events.length > 0) sections.push({id: "activity", title: "Recent activity", style: "timeline",
+        footer: activity.failed && activity.tail.length > 0 ? "I couldn't refresh this; it's what I last read." : undefined, rows: events});
 
-    const runs = input.runs;
-    let runRows = runs.recent.map(r => {
-        const badge = runBadge(r.status), kind = runKind(r.kind);
-        // A run with no model simply used none; its row says how long it took and, when it did not finish, why.
-        const took = r.durationSeconds !== null ? duration(r.durationSeconds) : "Duration unavailable";
-        const words = [r.model !== null && r.model !== "" ? r.model : null, took,
-            r.cause !== undefined && r.cause !== null && r.cause !== "" ? r.cause : null].filter(w => w !== null).join(" · ");
-        return {id: r.id, title: typeof r.name === "string" && r.name !== "" ? r.name : kind.name,
-            detail: dated(words, r.createdAt, r.timeReadable), value: badge.label,
-            at: r.createdAt, symbol: kind.symbol, tone: badge.tone, open: keys[r.id] !== undefined ? keys[r.id].open : undefined};
+    const runs = input.runs, runRows = [], skipped = [];
+    runs.recent.forEach(r => {
+        const badge = runBadge(r.status), kind = runKind(r.kind), skip = badge.label === "Skipped";
+        const words = [r.model, r.durationSeconds !== null ? duration(r.durationSeconds) : null, skip ? null : r.cause]
+            .filter(w => w !== undefined && w !== null && w !== "").join(" · ");
+        (skip ? skipped : runRows).push({id: r.id, title: typeof r.name === "string" && r.name !== "" ? r.name : kind.name,
+            detail: dated(words === "" ? null : words, r.createdAt, r.timeReadable), value: skip ? undefined : badge.label,
+            at: r.createdAt, symbol: kind.symbol, tone: badge.tone, open: keys[r.id] !== undefined ? keys[r.id].open : undefined});
     });
-    if (runRows.length === 0) {
-        runRows = [{id: "runs.empty", title: runs.read === false ? "Run history is unavailable"
-            : runs.read === null ? "Run history has not been read" : "No runs recorded yet", tone: "quiet"}];
-    }
-    sections.push({id: "runs", title: "Runs", style: "timeline",
-        footer: runs.read === false ? "The run history could not refresh. Any displayed runs are the last loaded reading." : undefined, rows: runRows});
+    if (skipped.length > 0) runRows.push({id: "runs.skipped", title: count(skipped.length, "run") + " I skipped",
+        detail: [...new Set(skipped.map(r => r.title))].join(", "), tone: "quiet", rows: skipped});
+    if (runRows.length === 0 && runs.read === false) runRows.push({id: "runs.empty", title: "I can't read my run history", tone: "quiet"});
+    if (runRows.length > 0) sections.push({id: "runs", title: "Runs", style: "timeline",
+        footer: runs.read === false && runs.recent.length > 0 ? "I couldn't refresh this; it's what I last read." : undefined, rows: runRows});
 
-    return {title: "Diagnostics", line: pageLine(doctor, summary, checks, issue), sections};
+    return {title: "Diagnostics", line: pageLine(doctor, checks), sections};
 }

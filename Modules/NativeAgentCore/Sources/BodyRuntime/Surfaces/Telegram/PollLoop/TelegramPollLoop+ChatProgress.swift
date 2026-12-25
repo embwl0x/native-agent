@@ -5,7 +5,7 @@ import PersistenceCore
 import ProviderRouting
 // Blueprint: | `TelegramPollLoop+ChatProgress.swift` | `TelegramPollLoop`, `makeTurnProgressCard`, `makeAssistantDelivery`, `makeProgressSink` |
 
-private actor TelegramTypingHeartbeat {
+actor TelegramTypingHeartbeat {
     let start: @Sendable () -> Task<Void, Never>
     private var task: Task<Void, Never>?
     private var stopped = false
@@ -32,7 +32,7 @@ private actor TelegramTypingHeartbeat {
 }
 
 extension TelegramPollLoop {
-    private func startTypingHeartbeat(destination: TelegramDestination) async -> TelegramTypingHeartbeat {
+    func startTypingHeartbeat(destination: TelegramDestination) async -> TelegramTypingHeartbeat {
         let token = self.token
         let heartbeat = TelegramTypingHeartbeat { Task {
             while !Task.isCancelled {
@@ -130,17 +130,16 @@ extension TelegramPollLoop {
                     session = claim.assistantSessionId
                     run = claim.assistantRunId
                 } else { throw TelegramBotError.underlying("Assistant answer has no durable delivery owner.") }
-                return try !CodexCompletionReadout.permitsDelivery(sessionId: session, runId: run,
-                    configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+                return try !ReplyCompletionLedger.permitsDelivery(sessionId: session, runId: run, dataRoot: dataRoot)
             },
-            sendGeneratedImage: { path, bytes in
-                do { try await Self.defaultSendChatAction(token, destination, "upload_photo") }
+            sendFile: { path, bytes in
+                do { try await Self.defaultSendChatAction(token, destination, SentFile(path, bytes).action) }
                 catch {
                     FileHandle.standardError.write(Data(
-                        "TelegramPollLoop: upload_photo action failed: \(TurnSecretRedactor.redactText(String(describing: error)))\n".utf8))
+                        "TelegramPollLoop: upload action failed: \(TurnSecretRedactor.redactText(String(describing: error)))\n".utf8))
                 }
-                try await Self.sendPhoto(token: token, destination: destination, imagePath: path,
-                    imageData: bytes, silent: silent)
+                return try await Self.sendFile(token: token, destination: destination, path: path,
+                    data: bytes, silent: silent)
             }
         )
     }
@@ -162,12 +161,12 @@ extension TelegramPollLoop {
         guard let sessionId = claim.assistantSessionId, let runId = claim.assistantRunId else { return claim.assistantDelivery }
         var saved: TelegramAssistantDeliveryState?
         if let response = try await TurnRunner.savedReply(dataRoot: dataRoot, sessionId: sessionId, runId: runId) {
-            saved = TelegramAssistantDeliveryState(reply: TelegramRichMessageRenderer.sanitize(
-                TelegramRichMessageRenderer.stripBoldMarkers(Self.replyText(response))), imagePaths: Self.replyImagePaths(response))
+            saved = TelegramAssistantDeliveryState(answer: Self.replyText(response), files: Self.replyFiles(response))
         }
         var delivery = claim.assistantDelivery ?? saved
         if delivery?.previewPending == true, let saved {
             delivery?.reply = saved.reply
+            delivery?.runs = saved.runs
             delivery?.previewPending = false
         }
         if delivery?.imagePaths == nil { delivery?.imagePaths = saved?.imagePaths }
@@ -177,8 +176,11 @@ extension TelegramPollLoop {
         )
     }
 
-    public static func replyImagePaths(_ response: ChatResponse) -> [String] {
-        (response.attachments ?? []).compactMap { $0.type == "image" ? $0.path : nil }
+    public static func replyFiles(_ response: ChatResponse) -> [TelegramReplyFile] {
+        (response.attachments ?? []).compactMap { shown in
+            guard ["image", "file"].contains(shown.type), let path = shown.path else { return nil }
+            return TelegramReplyFile(path: path, wordsBefore: shown.wordsBefore)
+        }
     }
 
     func repairInterruptedTurnCardsIfNeeded() async {
@@ -197,18 +199,20 @@ extension TelegramPollLoop {
         destination: TelegramDestination,
         text: String,
         attachments: [TelegramMediaAttachment] = [],
+        typing: TelegramTypingHeartbeat,
         progress: @escaping TelegramChatProgressSink,
         context: TelegramChatAttemptContext
-    ) async throws -> (reply: String, imagePaths: [String], readBy: String?) {
+    ) async throws -> (reply: String, files: [TelegramReplyFile], readBy: String?) {
         guard let sessionID = context.turn.session else {
             throw TelegramBotError.underlying(
                 "The admitted Telegram turn has no resolved session. Repair its ingress before answering; no reply was generated.")
         }
         let runID = context.turn.run
-        let typing = await startTypingHeartbeat(destination: destination)
         let displayProgress: TelegramChatProgressSink = { event in
             if case .replyTextSettled(let settled) = event {
                 await typing.setSettled(settled)
+            } else if case .notice(kind: "account.waiting", text: _) = event {
+                await typing.setSettled(true)
             } else {
                 await typing.setSettled(false)
             }
@@ -239,7 +243,7 @@ extension TelegramPollLoop {
         text: String,
         attachments: [TelegramMediaAttachment],
         context: TelegramChatAttemptContext
-    ) async throws -> (reply: String, imagePaths: [String], readBy: String?) {
+    ) async throws -> (reply: String, files: [TelegramReplyFile], readBy: String?) {
         if let attachmentChatHandler {
             return try await attachmentChatHandler(destination.chatId, text, attachments, context)
         }

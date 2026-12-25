@@ -6,7 +6,8 @@ import PersistenceCore
 
 extension OwnedProgramRunner {
     final class Journal {
-        let lines: [Substring]
+        private let source: String
+        private lazy var lines = OwnedProgram.Analysis.lines(host.shownScript(source))
         let preview: Bool
         var strict: Bool
         let part: Bool
@@ -24,8 +25,6 @@ extension OwnedProgramRunner {
         var ledgerBytes = 0
         var log: [String] = []
         var logBytes = 0
-        var actions = 0
-        var reads = 0
         var notebookChanged = false
         var notebookChangeKnown = true
         var notebookEffect: ToolFailureError.Effects = .none
@@ -35,11 +34,13 @@ extension OwnedProgramRunner {
         var stopped: [String: JSONValue]?
         var refusals: [Int: [String: JSONValue]] = [:]
         var unconfirmedAnswers: [Int: JSONValue] = [:]
+        var nextResults: [Int: JSONValue] = [:]
         var refusedAfterStop = 0
         var unjournaled = false
         var returned: JSONValue = .null
         var observations: [JSONValue] = []
         var lastShape: (n: Int, shape: JSONValue)?
+        var beyond: [String: JSONValue] = [:]
         var error: [String: JSONValue]?
         var timedOut = false
         var steps: [(label: String, guidance: String)] = []
@@ -62,7 +63,7 @@ extension OwnedProgramRunner {
         var liveRun: Bool { !preview && !(host is OwnedProgramFixtures) }
         init(source: String, preview: Bool, program: OwnedProgram, replay: Replay?,
              host: any OwnedProgramHostProfile, execution: OwnedProgramExecution, actionsInFlight: ActionTasks, notebookRoot: URL, partID: String) {
-            self.lines = source.split(separator: "\n", omittingEmptySubsequences: false)
+            self.source = source
             self.preview = preview; self.strict = program.isStrict
             self.part = program.isPart
             self.programEntry = program.entry
@@ -122,21 +123,19 @@ extension OwnedProgramRunner {
                 if report.removeValue(forKey: "syntax") == .bool(true) {
                     report["reason"] = .string("script_syntax")
                     report["rule"] = .string(programEntry == .functionBody ? "javascript_function_body" : "javascript_entry")
-                    report["instruction"] = .string(part ? "Fix the reported JavaScript syntax in \(partID) with ability.save."
-                        : "Fix the JavaScript syntax reported in message at line. "
-                        + """
-                            Top-level await is not supported: app.* calls return synchronously. Use const result = app.read(\"inbox\"); return result; \
-                            without await.
-                            """)
+                    let instruction = part ? "Fix the reported syntax in \(partID) with ability.save."
+                        : message.range(of: #"\bawait\b"#, options: .regularExpression) != nil
+                        ? "Remove top-level await. app.* calls return synchronously."
+                        : "Fix the reported JavaScript syntax at the indicated line."
+                    report["instruction"] = .string(instruction)
                 }
                 if let name = message.range(of: #"(?<=Can't find variable: )\w+"#, options: .regularExpression).map({ String(message[$0]) }) {
                     do {
-                    let actionIDs = try host.actionIDs
-                    if actionIDs.contains(where: { $0.hasPrefix(name + ".") }) {
+                    if let example = try host.actionIDs.first(where: { $0.hasPrefix(name + ".") }) {
                         report["reason"] = .string("script_name")
                         report["instruction"] = .string("""
                             Inside a script, actions live under app: use app.\(name).… (for example \
-                            app.\(name).\(actionIDs.first { $0.hasPrefix(name + ".") }.map { String($0.dropFirst(name.count + 1)) } ?? "…")()).
+                            app.\(example)()).
                             """)
                     } else if name == "host" {
                         report["reason"] = .string("script_name")
@@ -154,14 +153,18 @@ extension OwnedProgramRunner {
                     report["call"] = row["call"] ?? .null
                     for key in ["try_instead", "remedy", "argument_path"] { report[key] = row[key] }
                 }
-                if case .int(let n)? = report["n"], let kept = unconfirmedAnswers[Int(n)] { report["answer"] = kept }
+                if case .int(let n)? = report["n"] {
+                    if let kept = unconfirmedAnswers[Int(n)] { report["answer"] = kept }
+                    if let read = nextResults[Int(n)] { report["next_result"] = read }
+                }
                 if report["reason"] == nil, report["n"] == nil, message.hasPrefix("TypeError") || message.contains("JSON Parse error") {
                     let root = message.range(of: #"(?<=evaluating ')[A-Za-z_$][A-Za-z0-9_$]*"#, options: .regularExpression)
                         .map { String(message[$0]) }
                     let read: (what: String, shape: JSONValue)? = root == "input"
                         ? execution.input.map { (what: "the invocation's input", shape: CallLedger.shape($0)) }
                         : lastShape.map { (what: "call \($0.n)'s result", shape: $0.shape) }
-                    if let read { report["holding"] = .object(["read": .string(read.what), "shape": read.shape]) }
+                    if let field = fields["holding"], root != "input" { report["holding"] = field }
+                    else if let read { report["holding"] = .object(["read": .string(read.what), "shape": read.shape]) }
                 }
                 if part {
                     report["ability"] = .string(partID)
@@ -185,6 +188,7 @@ extension OwnedProgramRunner {
                                 "origin": .string("javascript")] }
             }
             returned = fields["returned"] ?? .null
+            if !preview { beyond = fields.filter { ["more", "found"].contains($0.key) && $0.value.arrayValue?.isEmpty == false } }
             if stopped == nil, error == nil, !timedOut, replayed < replay.count {
                 stopped = ["reason": .string("diverged"), "detail": .string(
                     "This resumed run returned after matching \(replayed) of \(replay.count) saved calls. "
@@ -218,11 +222,7 @@ extension OwnedProgramRunner {
         }
         func sourceLine(_ line: Int) -> JSONValue {
             guard line >= 1, line <= lines.count else { return .null }
-            let text = lines[line - 1].trimmingCharacters(in: .whitespaces)
-            if host.secretLine(text) {
-                return .string("[redacted: this line names an action that takes a key or token]")
-            }
-            return .string(String(text.prefix(160)))
+            return .string(String(lines[line - 1].trimmingCharacters(in: .whitespaces).prefix(160)))
         }
         func call(kind: String, id: String, args: Data, line: Int) async -> String {
             guard case .array(let given)? = try? JSONValue.parse(args) else {
@@ -255,8 +255,13 @@ extension OwnedProgramRunner {
                 }
             } else { notebookCall = nil }
             do {
-            let binding: ScriptActionBinding? = if kind == "action", programEntry == .functionBody, !strict, !preview,
-                                                  replay.isEmpty, stopped == nil, let script = host as? any ScriptActionHost {
+            let live = programEntry == .functionBody && !strict && !preview && replay.isEmpty && stopped == nil
+            if live, !part, kind == "read", given.count == 2, given[0].trimmedString?.lowercased() == "home",
+               let name = given[1].nonblankString, !isCancelled, ledgerBytes < OwnedProgramRunner.ledgerLimit,
+               let resolve = execution.homeRecord, let (reader, args) = try await resolve(name) {
+                return await dispatch(kind: "action", id: reader.id, given: [args], line: line, binding: reader)
+            }
+            let binding: ScriptActionBinding? = if live, kind == "action", let script = host as? any ScriptActionHost {
                 try script.bindScriptAction(id)
             } else { nil }
             let id = try binding?.id ?? (kind == "action" ? host.canonicalAction(id) : id)
@@ -363,7 +368,6 @@ extension OwnedProgramRunner {
             if case .object(let fields) = row {
                 append(row)
                 if (try? JSONValue.parse(Data(out.utf8)))?.objectValue?["ok"] == .bool(true) { _ = held(OwnedProgramRunner.readValue(out), n: n) }
-                if kind == "action" || kind == "primitive" { actions += 1 } else { reads += 1 }
                 if expectFail != nil {
                     expectFailSeen = true
                     if fields["expected"] == .bool(true) { expectFailMatched = true }
@@ -444,7 +448,7 @@ extension OwnedProgramRunner {
                 if fields["effects"] == .string("partial"), uncertainWriteEffects == nil { uncertainWriteEffects = .partial }
             }
             guard !unjournaled else { return }
-            if part { account(row) }
+            account(row)
             ledger.append(row)
         }
         private func deliver(_ out: String, kind: String, id: String, given: [JSONValue], row: JSONValue?) -> String {
@@ -477,8 +481,9 @@ extension OwnedProgramRunner {
             return true
         }
         func retain(_ entry: [String: JSONValue]) {
+            guard part else { return }
             let value = JSONValue.object(entry)
-            if part { account(value) }
+            account(value)
             journal.append(value)
         }
         private func account(_ value: JSONValue) {
@@ -492,14 +497,21 @@ extension OwnedProgramRunner {
                            receipt before continuing.
                            """)]
         }
-        func record(_ receipt: JSONValue, envelope: JSONValue, into row: inout [String: JSONValue]) {
+        func record(_ receipt: JSONValue, into row: inout [String: JSONValue]) {
             guard case .object(let fields) = receipt else { return }
-            for key in ["try_instead", "remedy", "argument_path", "irreversible", "effect", "execution", "captured", "card_id",
-                        "argument_form", "understood", "next_call"] { row[key] = fields[key] }
+            for key in ["try_instead", "remedy", "argument_path", "irreversible", "did", "execution", "captured", "card_id",
+                        "argument_form", "understood", "next_call", "undo"] { row[key] = fields[key] }
+            if let came = fields["came"]?.stringValue, came != "done" {
+                row["came"] = .string(came.hasPrefix("done") ? came : String(came.prefix { $0 != ":" }))
+            }
+            if let facts = host.receiptField("message_facts", in: receipt)?.objectValue,
+               let exchange = facts["id"]?.stringValue, let word = facts["standing"]?.stringValue, fields["did"] != .string("looked") {
+                row["message_facts"] = .object(["id": .string(exchange), "standing": .string(word)])
+                if fields["did"] == .string("kept"), row["came"] == .string("not done") { row["execution"] = .string("held") }
+            }
             if let read = fields["read_only"] { row["read_only"] = read }
             if let changed = fields["changed"] { row["changed"] = changed }
-            if case .object(let envelope) = envelope, let effects = OwnedProgramRunner.effects(envelope) { row["effects"] = .string(effects.rawValue) }
-            else if case .array(let children)? = fields["receipts"] {
+            if row["effects"] == nil, case .array(let children)? = fields["receipts"] {
                 let said = children.compactMap { if case .object(let child) = $0 { OwnedProgramRunner.effects(child) } else { nil } }
                 if let effects = ToolFailureError.Effects.merge(said) { row["effects"] = .string(effects.rawValue) }
             }
@@ -508,7 +520,7 @@ extension OwnedProgramRunner {
                 if !ids.isEmpty { row["ids"] = .object(ids) }
             } else {
                 var ids: [String: JSONValue] = [:]
-                for key in ["approval_id", "message_id", "run_id", "request_id", "id", "version", "page_version"] {
+                for key in OwnedProgramRunner.returnedNames {
                     guard let value = host.receiptField(key, in: receipt) else { continue }
                     switch value {
                     case .string(let id) where !id.isEmpty: ids[key] = value
@@ -586,11 +598,12 @@ extension OwnedProgramRunner {
             ]
             if preview {
                 out["preview"] = .bool(true)
-                out["would_card"] = .bool(card)
+                out["would_card"] = card ? .bool(true) : withheld || status != "ok" ? .null : .bool(false)
                 out["approver"] = card ? .string("owner") : .null
                 out["preview_scope"] = .string("calls_reached")
             }
             if !observations.isEmpty { out["observations"] = .array(observations) }
+            out.merge(beyond) { own, _ in own }
             if !log.isEmpty { out["log"] = .array(log.map(JSONValue.string)) }
             if var stopped {
                 if refusedAfterStop > 0 { stopped["refused_after"] = .int(Int64(refusedAfterStop)) }
@@ -645,20 +658,26 @@ extension OwnedProgramRunner {
                     + (at?["answer"] == nil ? "read the page to check" : "error.answer is what call \(n ?? "?") returned; check it")
                     + " before running it again, then do only what is left."
                 let nothing = landed.isEmpty ? "Nothing landed. " : "Nothing changed. "
+                let took = changed.isEmpty ? "" : "The calls in changed took effect; don't run them again. "
+                let ended = ledger.isEmpty ? "" : "Nothing after call \(ledger.count) ran. "
                 out["remedy"] = .object([
                     "kind": .string(users ? "drop_owners_line" : asked ? "decide"
                         : cardPreview ? "request_approval" : "read_ledger"),
                     "instruction": .string(changed.isEmpty && !notebookTook && !notebookUnknown
                         ? (!unknown.isEmpty || !unsure.isEmpty ? check
                             : users ? nothing + drop : asked ? nothing + ask
-                            : cardPreview ? cardInstruction : nothing + (at?["instruction"]?.scalarText
+                            : cardPreview ? cardInstruction : nothing + ended + (at?["instruction"]?.scalarText
                                 ?? "Fix what stopped it, then run it again."))
-                        : (changed.isEmpty ? "" : "The calls in changed took effect; don't run them again. ")
+                        : took
                             + (!unknown.isEmpty || !unsure.isEmpty ? check : users ? drop : asked ? ask
-                                : "Inspect the recorded effects, then do only what is left.")),
+                                : ended + "Inspect the recorded effects, then do only what is left.")),
                     "next_call": .null,
                 ])
-                if let recovery = at?["remedy"], recovery != .null {
+                if var recovery = at?["remedy"], recovery != .null {
+                    if !users, !asked, !cardPreview, case .object(var fields) = recovery {
+                        fields["instruction"] = .string(took + ended + (fields["instruction"]?.stringValue ?? ""))
+                        recovery = .object(fields)
+                    }
                     out["remedy"] = recovery
                 }
                 out["try_instead"] = at?["try_instead"]
@@ -682,8 +701,13 @@ extension OwnedProgramRunner {
                 }
                 if case .object(let holding)? = error?["holding"], let what = holding["read"]?.stringValue,
                    var remedy = out["remedy"]?.objectValue, let instruction = remedy["instruction"]?.stringValue {
-                    remedy["instruction"] = .string(instruction + " The failing line read \(what); holding.shape is its shape, where an empty "
-                        + "list or an object read as a list shows. Check the line against it.")
+                    remedy["instruction"] = .string(instruction + (holding["field"]?.stringValue.map { field in
+                        " The code read \(field) of \(what), and that is \(holding["is"]?.stringValue ?? "missing")"
+                            + (holding["on"]?.stringValue.map { " (\($0))" } ?? "")
+                            + (holding["nearest"]?.stringValue.map { "; the nearest that is there is \($0)" } ?? "")
+                            + (holding["fields"] == nil ? "." : "; error.holding.fields lists what is there.")
+                    } ?? (" The failing line read \(what); holding.shape is its shape, where an empty "
+                        + "list or an object read as a list shows. Check the line against it.")))
                     out["remedy"] = .object(remedy)
                 }
                 if strict {

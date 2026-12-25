@@ -6,10 +6,13 @@ import { ACTIONS, HOST_ID, PROTOCOL_VERSION, errorResponse, eventEnvelope, succe
 import { ProtocolError } from "./protocol-error.js";
 import { navigateOwnedTab, cancelTabWaits } from "./background+navigation.js";
 import { readStructuredSnapshot, persistPageViews, lookAtTab, invalidateTabSnapshots, invalidateSubframeSnapshots, invalidateFrameSnapshots } from "./background+snapshots.js";
-import { clickSnapshotNode, fillSnapshotNode, typeIntoSnapshotNode, selectSnapshotNode, keypressSnapshotNode, setCheckedSnapshotNode, doubleClickSnapshotNode, dragSnapshotNode, waitForPage, performSnapshotMutation, scrollPage } from "./background+page-actions.js";
+import { followedAct, forgetAct } from "./background+act-watch.js";
+import { holdForm, releaseForm, releaseHeldForms, clickSnapshotNode, fillSnapshotNode, typeIntoSnapshotNode, selectSnapshotNode, keypressSnapshotNode, setCheckedSnapshotNode, doubleClickSnapshotNode, dragSnapshotNode, performSnapshotMutation, scrollPage } from "./background+page-actions.js";
 import { retainCleanup, debuggerSessions, keepOwnedTabRendering, endRendering, debuggerDetached, withDebuggerSession } from "./background+debugger.js";
 import { installPageReader, readDocument, observeOwnedPage, acceptPageReady, reportPageObservationFailure } from "./background+page-reader.js";
 import { queueSiteChange, drainSiteChanges } from "./background+page-changes.js";
+import { waitForPage } from "./background+waits.js";
+import { handOver, readWalls, tellWalls, wallTabClosed, wallTabMoved, wallTabReplaced } from "./background+walls.js";
 // Blueprint: | `background.js` | Native messaging service-worker entry, listener registration and dispatch |
 
 let nativePort = null;
@@ -70,10 +73,10 @@ async function retryUnacceptedReload() {
 // reload receipt can say whether the running code is the folder's code even
 // when the version did not change.
 const CODE_IMPORT_PATTERN = /from\s*["'](\.{1,2}\/[^"']+\.js)["']|import\s*["'](\.{1,2}\/[^"']+\.js)["']/g;
-export const PAGE_READER = "src/page-agent.js";
+export const PAGE_READER = ["src/page-agent+fields.js", "src/page-agent+survey.js", "src/page-agent+order.js", "src/page-agent+form.js", "src/page-agent+access.js", "src/page-agent+input.js", "src/page-agent+waits.js", "src/page-agent.js"];
 const codeDigest = (async () => {
   const manifest = chrome.runtime.getManifest();
-  const queue = ["manifest.json", manifest.background?.service_worker, PAGE_READER].filter(Boolean);
+  const queue = ["manifest.json", manifest.background?.service_worker, ...PAGE_READER].filter(Boolean);
   const files = new Map();
   while (queue.length > 0) {
     const path = queue.shift();
@@ -124,8 +127,6 @@ export const activeRequestWaits = new Map();
 export const pageChangeStreams = new Map();
 export const pageChangeGenerations = new Map();
 export const pageSnapshotViews = new Map();
-// Actual document edges, never a retry clock. A frame's old ready signal
-// cannot authorize a capture of its replacement document.
 export const readyPageFrames = new Map();
 export const pageReadinessObservers = new Map();
 export const READABLE_DOCUMENT = /^https?:/;
@@ -142,6 +143,7 @@ export const workspace = new BrowserWorkspace(chrome, tabOwnershipEnded, tabs =>
   for (const tab of tabs) void installPageReader(tab);
 });
 const tabsReady = workspace.refresh();
+void readWalls();
 export const changesReady = tabsReady.then(async () => {
   const stored = await chrome.storage.session.get([PAGE_CHANGE_STORAGE_KEY, PAGE_VIEW_STORAGE_KEY]);
   for (const [id, generation] of Object.entries(stored[PAGE_CHANGE_STORAGE_KEY] ?? {})) {
@@ -199,6 +201,11 @@ chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     void publishActiveTab();
   }
   workspace.tabUpdated(tabId, change, tab);
+  if (change.discarded && workspace.tabForId(tabId)) {
+    cancelTabWaits(tabId, new ProtocolError("page_changed", "Chrome discarded the document."));
+    invalidateTabSnapshots(tabId, true);
+    forgetReaders(tabId);
+  }
   if (change.groupId !== undefined) void workspace.refresh().catch(recordOwnershipFailure);
 });
 chrome.tabGroups.onUpdated.addListener(group => {
@@ -207,18 +214,20 @@ chrome.tabGroups.onUpdated.addListener(group => {
 });
 chrome.tabGroups.onRemoved.addListener(group => workspace.groupRemoved(group));
 chrome.tabs.onRemoved.addListener((tabId) => {
-  readyPageFrames.delete(tabId);
+  forgetReaders(tabId);
   const owned = workspace.tabForId(tabId) !== undefined;
   workspace.tabRemoved(tabId);
   if (owned) sendEvent("tab.closed", { tabId });
+  wallTabClosed(tabId);
 });
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
   if (activeTabRead || lastActiveTab?.tabId === removedTabId) void publishActiveTab();
-  readyPageFrames.delete(removedTabId);
+  forgetReaders(removedTabId);
   workspace.tabRemoved(removedTabId);
+  wallTabReplaced(addedTabId, removedTabId);
   void workspace.refresh().then(async () => {
     const tab = workspace.tabForId(addedTabId);
-    if (tab) await observeOwnedPage(tab, 0);
+    if (tab) await installPageReader(tab);
   }).catch(recordOwnershipFailure);
 });
 
@@ -228,12 +237,12 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentId, url,
     // custody even if the already-active tab emitted no activation event.
     const userNavigation = transitionQualifiers?.includes("from_address_bar") === true;
     if (userNavigation) void workspace.yieldForTab(tabId, "user_navigation").catch(recordOwnershipFailure);
-    readyPageFrames.delete(tabId);
+    forgetReaders(tabId);
     const stream = pageChangeStreams.get(tabId);
     if (stream) { stream.waitingFrameId = undefined; stream.restUntil = 0; }
     invalidateTabSnapshots(tabId, true);
+    wallTabMoved(tabId, url);
   } else {
-    // An ad or tracker iframe loading replaces only that frame's rows.
     readyPageFrames.get(tabId)?.delete(frameId);
     invalidateSubframeSnapshots(tabId, frameId);
   }
@@ -249,18 +258,8 @@ chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, documentId, url,
   queueSiteChange({ tabId: ownedTab.tabId, userSequence: ownedTab.userSequence }, { tab: { id: tabId }, frameId });
 });
 
-chrome.webNavigation.onCompleted.addListener(({ tabId, frameId, documentId, url }) => {
-  void changesReady.then(async () => {
-    if (!await acceptPageReady(tabId, frameId, documentId, url)) return;
-    const ownedTab = workspace.tabForId(tabId);
-    if (ownedTab) {
-      await observeOwnedPage(ownedTab, frameId, { documentId });
-      queueSiteChange({ tabId: ownedTab.tabId, userSequence: ownedTab.userSequence }, { tab: { id: tabId }, frameId });
-    }
-  }).catch((error) => reportPageObservationFailure(tabId, error));
-});
-
 const pageRouteChanged = ({ tabId, frameId, documentId, url }) => {
+  if (frameId === 0) wallTabMoved(tabId, url);
   void changesReady.then(async () => {
     const ownedTab = workspace.tabForId(tabId);
     if (ownedTab) {
@@ -279,7 +278,7 @@ const pageRouteChanged = ({ tabId, frameId, documentId, url }) => {
           persistPageViews(ownedTab);
         }
       }
-      await observeOwnedPage(ownedTab, frameId, { documentId });
+      if (readyPageFrames.get(tabId)?.get(frameId)?.documentId === documentId) await observeOwnedPage(ownedTab, frameId, { documentId });
       queueSiteChange({ tabId: ownedTab.tabId, userSequence: ownedTab.userSequence }, { tab: { id: tabId }, frameId });
     }
   }).catch((error) => reportPageObservationFailure(tabId, error));
@@ -318,12 +317,10 @@ function connectNativeHost() {
       // lastError exists only inside this callback. Retain it before returning.
       const error = chrome.runtime.lastError?.message;
       if (error) recordNativeError(error);
-      const reason = error ?? "The native host disconnected.";
-      retireNativePort(port, reason);
+      retireNativePort(port);
     });
   } catch (error) {
     recordNativeError(error.message ?? String(error));
-    console.warn("NativeAgent Chrome connection failed:", error);
     nativePort = null;
     nativeReady = false;
     reconcileNativeReconnectAlarm();
@@ -356,14 +353,14 @@ function reconcileNativeReconnectAlarm() {
   }).catch((error) => console.error("NativeAgent Chrome reconnect alarm failed:", error));
 }
 
-function retireNativePort(port, reason) {
+function retireNativePort(port) {
   if (nativePort !== port) return;
   for (const requestId of activeNativeRequests) cancelNativeRequest(requestId);
+  releaseHeldForms();
   nativePort = null;
   nativeReady = false;
   activeTabRead = undefined;
   lastActiveTab = undefined;
-  console.warn("NativeAgent Chrome connection ended:", reason);
   port.disconnect();
   reconcileNativeReconnectAlarm();
 }
@@ -375,7 +372,7 @@ function postNativeMessage(port, message) {
     return true;
   } catch (error) {
     recordNativeError(error.message ?? String(error));
-    retireNativePort(port, error.message ?? String(error));
+    retireNativePort(port);
     return false;
   }
 }
@@ -424,15 +421,10 @@ async function handleNativeMessage(rawRequest, port) {
     reloadStarted = request.action === "extension.reload";
     if (reloadStarted) reloadingExtension = "requested";
     const result = await dispatch(request);
-    let response = successResponse(request, result);
-    if (result?.format === "jpeg" && Object.hasOwn(result, "geometry")
-        && utf8Encoder.encode(JSON.stringify(response)).byteLength > MAX_NATIVE_MESSAGE_BYTES) {
-      // Optional local geometry cannot invalidate the original picture's transport budget.
-      const { geometry, ...picture } = result;
-      response = successResponse(request, picture);
-    }
-    if (result?.format === "jpeg" && utf8Encoder.encode(JSON.stringify(response)).byteLength > MAX_NATIVE_MESSAGE_BYTES) {
-      throw retainCleanup(new ProtocolError("picture_too_large", "Chrome's encoded picture and response metadata exceed the relay's 1 MiB frame limit; the picture was not delivered."), result.cleanupError);
+    const response = successResponse(request, result);
+    const picture = result?.page ?? result;
+    if (picture?.format === "jpeg" && utf8Encoder.encode(JSON.stringify(response)).byteLength > MAX_NATIVE_MESSAGE_BYTES) {
+      throw retainCleanup(new ProtocolError("picture_too_large", "Chrome's encoded picture and response metadata exceed the relay's 1 MiB frame limit; the picture was not delivered."), picture.cleanupError);
     }
     if (postNativeMessage(port, response)) {
       if (request.action === "attach") {
@@ -462,11 +454,12 @@ async function handleNativeMessage(rawRequest, port) {
     }
     postNativeMessage(port, errorResponse(request, error));
   } finally {
-    activePageActions.delete(request?.id);
-    activeNativeRequests.delete(request?.id);
-    cancelledRequests.delete(request?.id);
+    if (requestValidated) {
+      activePageActions.delete(request?.id);
+      activeNativeRequests.delete(request?.id);
+      cancelledRequests.delete(request?.id);
+    }
     nativeRequestsInFlight -= 1;
-    // Finish accepted work and queue its replies before replacing the worker.
     if (reloadingExtension && nativeRequestsInFlight === 0) {
       if (reloadingExtension === "retry" && nativeReady) reloadingExtension = null;
       else chrome.runtime.reload();
@@ -477,20 +470,20 @@ async function handleNativeMessage(rawRequest, port) {
 async function dispatch(request) {
   await changesReady;
   requireActiveRequest(request.id);
-  // Reads await their own document; unrelated tabs cannot hold their arrival.
-  if (!["attach", "extension.reload", "navigate", "page.snapshot.read", "page.look"].includes(request.action)) await Promise.all(installingReaders.values());
+  if (!["attach", "extension.reload", "navigate", "page.snapshot.read", "page.look"].includes(request.action)) await installingReaders.get(request.payload.tabId);
   switch (request.action) {
     case "attach":
       await reloadRecoveryReady;
       await nativeErrorWrites;
       await workspace.refresh();
+      await tellWalls();
       return {
         hostId: HOST_ID, protocolVersion: PROTOCOL_VERSION,
         extensionVersion: chrome.runtime.getManifest().version,
         codeDigest: await codeDigest,
         extensionId: chrome.runtime.id, connected: true,
         tabs: [...workspace.tabs.values()].map(tab => ({ ...tab })),
-        lastExtensionError, capabilities: ACTIONS,
+        lastExtensionError, capabilities: [...ACTIONS, "receipts.observed", "forms.held", "presses.inside_only", "reads.document"],
         ...(reloadRecovery ? { reloadEvidence: { reloadId: reloadRecovery.id, attempts: reloadRecovery.attempts,
           runningVersion: chrome.runtime.getManifest().version } } : {}),
       };
@@ -504,11 +497,15 @@ async function dispatch(request) {
       };
     case "tab.close":
       return workspace.closeTab(request.payload, () => requireActiveRequest(request.id));
+    case "tab.hand_over":
+      return handOver(request.payload, request.id);
     case "navigate":
       return navigateOwnedTab(request.payload, request.id);
     case "page.snapshot.read": {
       await keepOwnedTabRendering(request.payload, request.id);
       const result = await readStructuredSnapshot(request.payload, request.id);
+      const followed = await followedAct(request.payload.tabId);
+      if (followed) result.followed = followed;
       if (request.payload.navigationStartedAtMs !== undefined) {
         result.navigationReadReturnedMs = pageLoads.now() - request.payload.navigationStartedAtMs;
       }
@@ -522,6 +519,10 @@ async function dispatch(request) {
         await workspace.requireForPageAction(request.payload);
         requireActiveRequest(request.id);
       }, withDebuggerSession);
+    case "page.form.hold":
+      return holdForm(request.payload, request.id);
+    case "page.form.release":
+      return releaseForm(request.payload);
     case "page.element.click":
       return clickSnapshotNode(request.payload, request.id);
     case "page.element.fill":
@@ -557,15 +558,23 @@ async function dispatch(request) {
 
 chrome.debugger.onDetach.addListener(debuggerDetached);
 
+function forgetReaders(tabId) {
+  const port = readyPageFrames.get(tabId)?.get(0)?.port;
+  readyPageFrames.delete(tabId);
+  port?.disconnect();
+}
+
 function tabOwnershipEnded(tab, reason) {
   const route = pageLoads.documents.get(tab.tabId);
-  if (route) pageLoads.documents.set(tab.tabId, { ...route, occurrence: null, anchor: null });
+  if (route) pageLoads.documents.set(tab.tabId, { ...route, occurrence: null });
   endRendering(debuggerSessions.get(tab.tabId), true);
   installingReaders.delete(tab.tabId);
+  forgetReaders(tab.tabId);
   pageChangeStreams.delete(tab.tabId);
   pageChangeGenerations.delete(tab.tabId);
   pageSnapshotViews.delete(tab.tabId);
   invalidateTabSnapshots(tab.tabId, true);
+  forgetAct(tab.tabId);
   pageDocumentGenerations.delete(tab.tabId);
   activeNavigations.delete(tab.tabId);
   cancelTabWaits(tab.tabId, tabNotOwnedError(tab.tabId, reason));

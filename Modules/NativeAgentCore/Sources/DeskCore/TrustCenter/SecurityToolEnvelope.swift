@@ -23,6 +23,11 @@ public struct SecurityToolEnvelope: Codable, Sendable, Equatable, Identifiable {
     public var auditReceiptsEnabled: Bool
     public var autonomyReason: String? = nil
     public var remedy: JSONValue? = nil
+    public var why: SecurityWhy? = nil
+    public var overruled: SecurityWhy? = nil
+    public var overruledStanding: String? = nil
+    public var card: String? = nil
+    public var cardUnavailable: Bool? = nil
 
     public var hasSideEffects: Bool {
         !capabilities.isDisjoint(with: .sideEffecting)

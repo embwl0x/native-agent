@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import NativeAgentShared
 import Foundation
-// Blueprint: | `ProviderConfigSheet.swift` | One setup sheet for every account, filled by its `ProviderSetupWords`: one sentence, the one field or Sign in button, an optional Chat model, other ways in and the account's care folded away, and one primary action at the bottom trailing edge that becomes Done once connected; the sheet hugs what it shows; protected drafts and committed account readbacks |
+// Blueprint: | `ProviderConfigSheet.swift` | One setup sheet for every account, filled by its `ProviderSetupWords`: one sentence, the one field or Sign in button, the Chat model choice, other ways in and the account's care folded away, and one primary action at the bottom trailing edge that becomes Done once connected; the sheet hugs what it shows and scrolls above its buttons when space runs out; protected drafts and committed account readbacks |
 
 struct ProviderConfigSheet: View {
     let providerID: String
@@ -10,13 +10,13 @@ struct ProviderConfigSheet: View {
 
     @Environment(AppModel.self) private var appModel
 
-    var body: some View { ProtectedFaceEntry { entry } }
+    var body: some View {
+        ProtectedFaceEntry(name: appModel.accountName(providerID), cancel: onDone) { entry }
+    }
 
     @ViewBuilder
     private var entry: some View {
-        if let provider = appModel.face.slot(.settings).select("providers.account.\(providerID)", as: SettingsFace.self, {
-            $0?.providers.snapshot?.providers.first { $0.provider_id == providerID }
-        }) {
+        if let provider = appModel.providerAccount(providerID) {
             ProviderConfigEditor(provider: provider, onDone: onDone).id(provider.provider_id)
         } else {
             VStack(alignment: .leading, spacing: 0) {
@@ -34,13 +34,17 @@ private struct ProviderConfigEditor: View {
     let provider: ProviderInfo
     let onDone: () -> Void
     @Environment(AppModel.self) private var appModel
+    @Environment(\.pageSheetRoom) private var room
     @State private var baseline: ProviderInfo
     @State private var session = FacePageSession()
     @State private var tokenSession = FacePageSession()
     @State private var form = FaceProtectedFormHandle()
     @State private var token = FaceProtectedFormHandle()
-    @State private var flow: OAuthSignInFlow?
+    private var flow: OAuthSignInFlow? {
+        ProviderSetupWords.signInProvider(for: provider.provider_id).map { appModel.signInFlow(for: $0) }
+    }
     @State private var chosenMode: String?
+    @State private var usesToken = false
     @State private var askingMode: String?
     @State private var showsModel = false
     @State private var showsOtherWays = false
@@ -54,7 +58,6 @@ private struct ProviderConfigEditor: View {
     init(provider: ProviderInfo, onDone: @escaping () -> Void) {
         self.provider = provider; self.onDone = onDone
         _baseline = State(initialValue: provider)
-        _flow = State(initialValue: ProviderSetupWords.signInProvider(for: provider.provider_id).map { OAuthSignInFlow(provider: $0) })
     }
 
     private var modes: ProviderAuthModePicker {
@@ -70,7 +73,7 @@ private struct ProviderConfigEditor: View {
         return savedMode
     }
     private var modePending: Bool { mode != savedMode }
-    private var words: ProviderSetupWords { .of(provider.provider_id, mode: mode, supported: modes.supportedModes) }
+    private var words: ProviderSetupWords { .of(provider.provider_id, mode: mode, supported: modes.supportedModes, token: usesToken) }
     private var savedWords: ProviderSetupWords { .of(provider.provider_id, mode: savedMode, supported: modes.supportedModes) }
     private var entryIssue: String? {
         if modes.supportedModes.isEmpty { return "This account offers no way to connect. Read it again." }
@@ -124,25 +127,32 @@ private struct ProviderConfigEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: NativeAgentSpacing.xl) {
-                heading
-                step
-                if provider.auth_status.eligible && !modePending { chatModel }
-                if hasOtherWays { otherWays }
-                if hasCare { care }
+        let height = room?.size?.height ?? NSScreen.main?.visibleFrame.height ?? ShellSheetSize.setup.ideal.height
+        UpTo(height: height) {
+            VStack(alignment: .leading, spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: NativeAgentSpacing.xl) {
+                        heading
+                        step
+                        if provider.auth_status.eligible && !modePending { chatModel }
+                        if hasOtherWays { otherWays }
+                        if hasCare { care }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, NativeAgentSpacing.xl)
+                    .padding(.top, NativeAgentSpacing.xl)
+                    .padding(.bottom, NativeAgentSpacing.sm)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                footer.fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, NativeAgentSpacing.xl)
-            .padding(.top, NativeAgentSpacing.xl)
-            .padding(.bottom, NativeAgentSpacing.sm)
-            footer
         }
-        .fixedSize(horizontal: false, vertical: true)
         .frame(minWidth: ShellSheetSize.setup.minimum.width, idealWidth: ShellSheetSize.setup.ideal.width, alignment: .top)
         .animation(NativeAgentMotion.glide, value: phase)
         .onExitCommand { if !writing { close() } }
-        .onDisappear { flow?.cancel() }
+        .onChange(of: provider) { _, current in
+            if flow != nil, !typed, !writing { baseline = current }
+        }
         .task { if entryIssue != nil { await refreshBaseline() } }
         .confirmationDialog(words.removeLabel + "?", isPresented: $confirmingRemove, titleVisibility: .visible) {
             Button(words.removeLabel, role: .destructive) { form.run("remove") }
@@ -170,15 +180,13 @@ private struct ProviderConfigEditor: View {
 
     private func signIn() {
         guard let flow else { return }
+        usesToken = false
         lastConnect = nil
-        flow.start(appModel) {
-            lastConnect = "Signed in"
-            await refreshBaseline()
-        }
+        flow.start(appModel)
     }
 
     private var phase: String {
-        [connected ? "connected" : "open", flow?.running == true ? "running" : "", typed ? "typed" : "", mode ?? "",
+        [connected ? "connected" : "open", flow?.running == true ? "running" : "", typed ? "typed" : "", mode ?? "", usesToken ? "token" : "",
          showsModel ? "model" : "", showsOtherWays ? "ways" : "", showsCare ? "care" : "", staleNote ?? "",
          session.operation(for: key)?.outcome?.words ?? "", tokenSession.operation(for: "anthropic.setup")?.outcome?.words ?? ""]
             .joined(separator: ".")
@@ -203,7 +211,9 @@ private struct ProviderConfigEditor: View {
 
     private var status: (words: String, ink: ShellInk)? {
         let state = provider.auth_status
-        if ["ready", "saved"].contains(state.state), lastConnect == nil, case .setupToken = savedWords.way { return (state.detail, .calm) }
+        if let check = session.operation(for: key), check.submission.action == "test", let words = check.outcome?.words,
+           !typed, state.detail.contains(words) { return nil }
+        if ["ready", "saved"].contains(state.state), lastConnect == nil, flow?.provider == .anthropic { return (state.detail, .calm) }
         let done = lastConnect ?? savedWords.connected
         switch state.state {
         case "ready": return (done + " and working.", .calm)
@@ -253,7 +263,7 @@ private struct ProviderConfigEditor: View {
             FaceProtectedForm(face: PartFace(sections: [.init(id: key, rows: [], block: connectionBlock)]), receiver: .saveProviderConnection,
                 session: session, validationFree: ["read", "remove"], close: onDone, handle: form, perform: perform)
             if words.way == .key {
-                Text(showsTest ? "I keep the key on this Mac. Saving doesn't check it; Test connection does." : "I keep the key on this Mac.")
+                Text("I keep the key on this Mac. Your provider may charge for my work, including work I start on my own.")
                     .font(ShellType.caption)
                     .foregroundStyle(ShellInk.quiet)
             }
@@ -295,9 +305,8 @@ private struct ProviderConfigEditor: View {
                 .textSelection(.enabled)
             Spacer(minLength: 0)
             Button(copied ? "Copied" : "Copy") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(command, forType: .string)
-                copied = true
+                copied = MacClipboard.copy(command)
+                if !copied { appModel.systemToasts.push(error: MacClipboard.copyFailure) }
             }
             .font(ShellType.labelMedium)
             .buttonStyle(.shellPlain)
@@ -309,16 +318,13 @@ private struct ProviderConfigEditor: View {
     }
 
     private var chatModel: some View {
-        let row = modelRow
+        let routing = appModel.face.slot(.settings).select("providers.chatRouting", as: SettingsFace.self) { $0?.providers.snapshot?.routing }
+        let current = currentModel(for: provider, in: routing)
+        let needsModel = routing?.preferences["chat"]?.model.isEmpty != false
         return VStack(alignment: .leading, spacing: NativeAgentSpacing.eyebrowGap) {
-            fold(usedForChat ? "Chat model" : "Use for Chat (optional)", open: $showsModel)
-            if showsModel {
-                Text(usedForChat ? "Chat uses this account. Pick another of its models if you like."
-                    : "I keep using Chat's current account. Pick a model here only if you want Chat to switch to this one.")
-                    .font(ShellType.caption)
-                    .foregroundStyle(ShellInk.quiet)
-                    .fixedSize(horizontal: false, vertical: true)
-                FaceView(face: .init(sections: [.init(id: "provider.chat_model", rows: [row])]),
+            if !needsModel { fold(current == nil ? "Use for Chat (optional)" : "Chat model", open: $showsModel) }
+            if needsModel || showsModel {
+                FaceView(face: .init(sections: [.init(id: "provider.chat_model", rows: [modelRow(current)])]),
                     door: ClosureFaceDoor(open: { _ in }, waitingOn: "the Chat model", perform: chooseModel), session: session)
             }
         }
@@ -329,6 +335,7 @@ private struct ProviderConfigEditor: View {
             switch way {
             case .signIn(let account) where flow?.provider == account && !signedIn:
                 return ("Sign in with \(account.displayShort) in the browser", signIn)
+            case .setupToken where !connected: return ("Paste a setup token instead", { usesToken = true })
             case .key: return ("Use an API key instead", { switchMode(to: "api_key") })
             case .savedSignIn: return ("Use the sign-in saved in its provider file instead", { switchMode(to: "oauth") })
             default: return nil
@@ -366,13 +373,13 @@ private struct ProviderConfigEditor: View {
         provider.provider_id == OAuthProvider.chatgpt.id && !signedIn && CodexCLIOfferView.offer(in: appModel) != nil
     }
 
-    private var careButtons: [(title: String, destructive: Bool, action: () -> Void)] {
-        var buttons: [(title: String, destructive: Bool, action: () -> Void)] = []
+    private var careButtons: [(title: String, destructive: Bool, disabled: Bool, action: () -> Void)] {
+        var buttons: [(title: String, destructive: Bool, disabled: Bool, action: () -> Void)] = []
         if let flow, signedIn {
-            if case .signIn = words.way { buttons.append(("Sign in again", false, signIn)) }
-            buttons.append(("Sign out of \(flow.provider.displayShort)", false, { flow.act(.signOutProvider(id: flow.provider.id), appModel) }))
+            if case .signIn = words.way { buttons.append(("Sign in again", false, busy, signIn)) }
+            buttons.append(("Sign out of \(flow.provider.displayShort)", false, writing || flow.acting, { flow.act(.signOutProvider(id: flow.provider.id), appModel) }))
         }
-        if hasSavedSetup { buttons.append((words.removeLabel, true, { confirmingRemove = true })) }
+        if hasSavedSetup { buttons.append((words.removeLabel, true, busy, { confirmingRemove = true })) }
         return buttons
     }
     private var hasCare: Bool { !careButtons.isEmpty }
@@ -384,12 +391,12 @@ private struct ProviderConfigEditor: View {
                 HStack(spacing: NativeAgentSpacing.sm) {
                     ForEach(Array(careButtons.enumerated()), id: \.offset) { _, button in
                         Button(button.title, role: button.destructive ? .destructive : nil, action: button.action)
+                            .disabled(button.disabled)
                     }
                     Spacer(minLength: 0)
                 }
                 .font(ShellType.labelMedium)
                 .buttonStyle(.shellPlain)
-                .disabled(busy)
                 .padding(.leading, ShellPlainButtonStyle.wordPad)
             }
         }
@@ -398,7 +405,9 @@ private struct ProviderConfigEditor: View {
     private var footer: some View {
         HStack(spacing: NativeAgentSpacing.sm) {
             if showsTest {
-                Button { form.run("test") } label: { footerLabel("Test connection") }
+                let check = session.operation(for: key)
+                let testing = check?.submission.action == "test" && check?.outcome == nil
+                Button { form.run("test") } label: { footerLabel(testing ? "Checking…" : "Test connection") }
                     .buttonStyle(.shellPlain)
                     .disabled(busy || entryIssue != nil)
                     .help(entryIssue ?? "Check the connection with the provider. Not needed before Done.")
@@ -460,29 +469,22 @@ private struct ProviderConfigEditor: View {
         else { onDone() }
     }
 
-    private var usedForChat: Bool {
-        let routing = appModel.face.slot(.settings).select("providers.chatRouting", as: SettingsFace.self) { $0?.providers.snapshot?.routing }
-        return currentModel(for: provider, in: routing) != nil
-    }
-    private var modelRow: PartFace.Row {
-        let routing = appModel.face.slot(.settings).select("providers.chatRouting", as: SettingsFace.self) { $0?.providers.snapshot?.routing }
-        let current = currentModel(for: provider, in: routing)
+    private func modelRow(_ current: String?) -> PartFace.Row {
+        let split = ChatComposerModelGroup.splitsByVendor(provider.models.map(\.id))
         let options = provider.models.compactMap { row -> PartFace.Control.Option? in
             guard row.id == current || (ModelSlot.mayHold(row.id, row: row, savedInSlot: current)
                 && chatChoice(for: row, providerID: provider.provider_id) != nil) else { return nil }
-            return .init(id: row.id, label: row.offer_note.map { "\(row.name) (\($0))" } ?? row.name)
+            let label = row.offer_note.map { "\(row.name) (\($0))" } ?? row.menuName
+            let path = ChatComposerModelGroup.menuPath(account: provider.shownName, modelID: row.id, name: label, splitByVendor: split)
+            return .init(id: row.id, label: label, path: split ? Array(path.dropFirst()) : nil)
         }
-        let detail: String?
-        if !provider.auth_status.eligible {
-            detail = "Connect this account before choosing a model for Chat."
-        } else if options.isEmpty {
-            detail = provider.offeredModels.isEmpty ? ModelSlot.refusal(note: provider.models_note, accountName: provider.display_name)
-                : "This account has no models with a usable thinking default. Refresh its models in Providers."
-        } else {
-            detail = nil
+        if options.isEmpty {
+            let issue = provider.offeredModels.isEmpty ? ModelSlot.refusal(note: provider.models_note, accountName: provider.shownName)
+                : "I couldn't read the thinking choices. Refresh the models in Providers."
+            return .init(id: "provider.chat_model", title: "Model for Chat", detail: issue)
         }
-        return .init(id: "provider.chat_model", title: "Model for Chat", detail: detail,
-            control: detail == nil ? .choice(options, selected: current, call: .init("provider.chat_model")) : nil)
+        return .init(id: "provider.chat_model", title: "Model for Chat", detail: provider.models.first { $0.id == current }?.listedRates,
+            control: .choice(options, selected: current, call: .init("provider.chat_model")))
     }
     private func currentModel(for account: ProviderInfo, in routing: ProviderRoutingSnapshot?) -> String? {
         guard let routing, routing.activeProviders["chat"] == account.provider_id else { return nil }
@@ -538,7 +540,7 @@ private struct ProviderConfigEditor: View {
                 }
                 try Task.checkCancellation()
                 writeBaseline = routing
-                let reply = try await appModel.chatAct(.saveChatChoice(.init(choice: requested, expectedBaseline: read.chatChoice,
+                let reply = try await appModel.checkedFaceAct(.saveChatChoice(.init(choice: requested, expectedBaseline: read.chatChoice,
                     expectedRevision: routing.revision)))
                 guard case .provider(let readback) = reply, let snapshot = readback.snapshot else { throw unconfirmed() }
                 routing = snapshot.routing
@@ -609,19 +611,12 @@ private struct ProviderConfigEditor: View {
                 return try FaceActOutcome.reply(await appModel.protectedFormAct(.readCredential(.provider(request))))
             }
             if submission.action == "test" {
-                let request = { (revision: String) in
-                    ProviderTestRequest(id: provider.provider_id, authMode: mode, secret: secret, displayedRevision: revision)
-                }
+                let request = ProviderTestRequest(id: provider.provider_id, authMode: mode, secret: secret, displayedRevision: try revision())
                 do {
-                    return .init(words: try await testConnection(request(try revision())), effects: .none, accepted: true)
+                    return .init(words: try await testConnection(request), effects: .none, accepted: true)
                 } catch let failure as WireFailure where failure.code == "provider_conflict" {
-                    await refreshBaseline()
-                    do {
-                        return .init(words: try await testConnection(request(try revision())), effects: .none, accepted: true)
-                    } catch let again as WireFailure where again.code == "provider_conflict" {
-                        staleNote = "This account changed while I was testing it. Read it again, then test."
-                        throw again
-                    }
+                    staleNote = "Read this account again to continue."
+                    throw failure
                 }
             }
             let sent = try revision()
@@ -640,32 +635,29 @@ private struct ProviderConfigEditor: View {
             guard case .provider(let committed) = reply,
                   let saved = committed.snapshot?.providers.first(where: { $0.provider_id == provider.provider_id }) else { throw unconfirmed() }
             baseline = saved
+            if saved.auth_status.eligible, committed.snapshot?.chatCanBegin == false { showsModel = true }
             chosenMode = nil
             var fields: [FaceCommittedField] = [.init(id: "authMode", value: saved.auth_mode.map(PartFace.Value.string))]
             if mode == "api_key" { fields.append(.init(id: "key")) }
-            return .init(words: mode == "api_key" ? "Key saved on this Mac. Test connection checks it, if you like." : "Saved on this Mac.",
-                effects: .known, accepted: true, committed: fields)
+            return .init(effects: .known, accepted: true, committed: fields)
         } catch { return .interrupted(error) }
     }
-    private func testConnection(_ request: ProviderTestRequest) async throws -> String {
+    private func testConnection(_ request: ProviderTestRequest) async throws -> String? {
         let reply = try await appModel.protectedFormAct(.testProvider(request))
         guard case .providerTest(let probe) = reply else {
             throw PartCallError(code: "provider_test_unconfirmed", message: "The provider did not return a connection test result.")
         }
         let result = probe.result
-        let words: String
         switch result.verdict {
         case .passed:
-            let draft = request.secret.map { !String(decoding: $0, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } == true
-            if draft { words = "The typed key works. It isn't saved yet; Save keeps it." }
-            else if probe.credentialReady && probe.credentialMatches { words = "It works." }
-            else { words = "The check didn't reach the saved credential. Open this account again, then test it." }
-        case .failed: words = "The connection test failed."
-        case .missingCredential: words = "Paste a key first, then test it."
-        case .unsupported: words = "This way of connecting has no test. It stays unchecked."
-        case .unrecognized: words = "The test came back with a result I don't recognize."
+            if request.secret?.isEmpty == false { return "That key passed the check. Choose Save to keep it." }
+            guard probe.credentialReady && probe.credentialMatches else { return "The account changed. Read it again before checking." }
+            return result.error
+        case .failed: return result.error ?? "I couldn’t check the connection."
+        case .missingCredential: return "Paste a key first, then test it."
+        case .unsupported: return "This way of connecting has no test. It stays unchecked."
+        case .unrecognized: return "I couldn't read the result of that check."
         }
-        return [words, result.detail, result.error].compactMap { $0 }.joined(separator: " ")
     }
     private func unconfirmed() -> WireFailure {
         .init(code: "provider_reply_unconfirmed", message: "Not sure that saved. Check the account again.", cause: nil, effects: .unknown)

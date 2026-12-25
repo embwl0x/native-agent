@@ -8,6 +8,7 @@ public struct ResearchHTTPResponse: Sendable {
     public let finalURL: URL?
     public let observedBytes: Int
     public let truncated: Bool
+    var partial: Bool { truncated || status == 206 }
 
     public init(status: Int, body: Data, contentType: String?, finalURL: URL?, observedBytes: Int, truncated: Bool) {
         self.status = status; self.body = body; self.contentType = contentType

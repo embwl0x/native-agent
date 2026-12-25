@@ -97,6 +97,10 @@ package struct VectorMatrix<ID: Hashable & Sendable>: Sendable, Equatable {
         pages[row / capacity]!.ids[row % capacity]
     }
 
+    package var ids: [ID] {
+        (0..<pages.count).flatMap { pages[$0]!.ids }
+    }
+
     package static func grouped(_ rows: [(ID, VectorReading)], centering: Bool) -> [Int: Self] {
         Dictionary(grouping: rows, by: { $0.1.width }).mapValues {
             Self($0, width: $0[0].1.width, centering: centering)

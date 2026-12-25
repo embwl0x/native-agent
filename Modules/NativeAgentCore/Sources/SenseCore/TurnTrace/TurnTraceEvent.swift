@@ -1,6 +1,6 @@
 import Foundation
-import CryptoKit
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `TurnTraceEvent.swift` | Bound canonical events using UTF-8 limits and JSON escape bounds, retaining receipt evidence and a dispatch's kept call (`called`) whole |
 
@@ -34,6 +34,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
     public let destinationId: String?
     public let threadId: String?
     public let payload: JSONValue
+    package var planReading: JSONValue?
     package var actAccount: JSONValue?
     internal var diagnostic: [String: JSONValue] = [:]
 
@@ -47,7 +48,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
 
     func checkedTerminalVerdict() throws -> TerminalVerdict? {
         guard Self.isTerminalKind(kind) else { return nil }
-        let unreadable = PersistenceCoreError.ioFailure("Turn \(turnId)'s terminal verdict is unreadable. Its checkpoint remains owed.")
+        let unreadable = PersistenceCoreError.ioFailure("Turn \(turnId)'s terminal verdict is unreadable. Its checkpoint is kept.")
         guard let fields = payload.objectValue else { throw unreadable }
         let pending = fields["repairPending"]
         let prose = fields[Self.checkpointProseSavedKey]
@@ -79,6 +80,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
         var event = Self(canonicalTurnId: turnId, ts: ts, canonicalKind: kind, canonicalSessionId: sessionId,
             canonicalSurface: surface, canonicalDestinationId: destinationId, canonicalThreadId: threadId, boundedPayload: bounded)
         event.diagnostic = diagnostic
+        event.planReading = planReading
         event.actAccount = actAccount
         return event
     }
@@ -232,15 +234,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
         var summary: [String: JSONValue] = [
             "_truncated": .bool(true),
             "_originalBytes": .int(Int64(serialized.count)),
-            "_sha256": .string(
-                SHA256.hash(data: serialized)
-                    .map { String(format: "%02x", $0) }
-                    .joined()
-            ),
-            "_preview": .string(
-                String(decoding: serialized.prefix(oversizedPreviewBytes), as: UTF8.self)
-                + "…[payload byte limit]"
-            ),
+            "_sha256": .string(SHA256Hex.of(serialized)),
         ]
         if case .object(let object) = leafBound {
             if kind == "tool.dispatch" {
@@ -263,7 +257,7 @@ public struct TurnTraceEvent: Sendable, Equatable {
                 "schema", "phase", "status", "name", "tool", "stage", checkpointProseSavedKey, "repairPending",
                 "milestone", "provider", "model", "resultClass",
                 "durationMs", "elapsedMs", "inputTokens", "outputTokens",
-                "argKeys", "shown", "step", "receipt", "result_recovery", "parentId", "automaticOrigin", "cacheMarkers", "dispatchCoverage",
+                "argKeys", "shown", "ran", "step", "receipt", "result_recovery", "parentId", "automaticOrigin", "cacheMarkers", "firstDifference", "openRouterCredits",
                 "invocationID", "callID", "result_retention_failed",
                 "containsCognitiveSubstrate", "cognitiveCapsuleBytes", "cognitiveCue",
                 "toolSchemaCount", "toolSchemaParameterBytes",
@@ -274,14 +268,14 @@ public struct TurnTraceEvent: Sendable, Equatable {
                 "userBlockBytes", "preparationMs",
                 "promptTextBytes", "imagePayloadBytes", "segmented",
                 "historyMessageBytes", "historyMessageCount",
-                "volatileBlockBytes", "personaSourceBytes", "memoryRecall",
+                "volatileDelivery", "volatileBlockBytes", "personaSourceBytes", "memoryRecall",
                 "toolCatalogSystemBytes", "toolCatalogBriefBytes", "toolCatalogMeasurementError",
             ]
             for key in stableKeys {
-                guard let field = object[key],
-                      let bytes = try? field.serializedData(pretty: false),
-                      bytes.count <= (["receipt", "toolCatalogMeasurementError"].contains(key) ? 8_192 : 1_024) else { continue }
-                summary[key] = field
+                guard let field = object[key], let bytes = try? field.serializedData(pretty: false) else { continue }
+                let large = key == "receipt" || key == "toolCatalogMeasurementError" || (kind == "tool.dispatch" && key == "result_recovery")
+                if bytes.count <= (large ? 8_192 : 1_024) { summary[key] = field }
+                else if kind == "tool.dispatch", key == "argKeys", let keys = field.arrayValue { summary["argKeyCount"] = .int(Int64(keys.count)) }
             }
         }
         var previewBytes = min(oversizedPreviewBytes, serialized.count)
@@ -416,38 +410,17 @@ public struct TurnTraceEvent: Sendable, Equatable {
         return "…[+\(source.count) bytes]"
     }
 
-    public init?(jsonRow value: JSONValue) {
-        self.init(persistedJSONRow: value, physicalByteCount: 0)
-    }
-
-    public init?(persistedJSONRow value: JSONValue, physicalByteCount: Int, at: Date? = nil) {
+    init?(persistedJSONRow value: JSONValue, physicalByteCount: Int, at ts: Date) {
         guard case .object(let obj) = value,
               case .string(let recordedTurnId)? = obj["turnId"],
               case .string(let kind)? = obj["kind"],
-              case .string(let tsString)? = obj["ts"],
-              let ts = at ?? Self.parseISO8601(tsString)
+              case .string? = obj["ts"]
         else { return nil }
         let turnId = kind == SessionIdentityTrace.kind && recordedTurnId == "unbound" ? "unknown" : recordedTurnId
-        let sessionId: String? = if case .string(let value)? = obj["sessionId"] {
-            value
-        } else {
-            nil
-        }
-        let surface: String? = if case .string(let value)? = obj["surface"] {
-            value
-        } else {
-            nil
-        }
-        let destinationId: String? = if case .string(let value)? = obj["destinationId"] {
-            value
-        } else {
-            nil
-        }
-        let threadId: String? = if case .string(let value)? = obj["threadId"] {
-            value
-        } else {
-            nil
-        }
+        let sessionId = obj["sessionId"]?.stringValue
+        let surface = obj["surface"]?.stringValue
+        let destinationId = obj["destinationId"]?.stringValue
+        let threadId = obj["threadId"]?.stringValue
         let payload = obj["payload"] ?? .object([:])
         let boundedTurnID = Self.boundEnvelopeString(turnId)
         let boundedKind = Self.boundEnvelopeString(kind)

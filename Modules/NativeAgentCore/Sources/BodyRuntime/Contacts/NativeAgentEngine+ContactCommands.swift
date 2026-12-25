@@ -7,12 +7,13 @@ import PersistenceCore
 
 extension NativeAgentEngine {
     public func sendContactMessage(agent: String, text: String, session: String, root: URL, conversation: String? = nil,
-                                   turn: Turn) async -> (receipt: JSONValue?, failure: String?) {
-        await sendContactMessage(agent: agent, text: text, session: session, root: root, conversation: conversation, turn: turn, resend: nil)
+                                   turn: Turn, messageID: String? = nil) async -> (receipt: JSONValue?, failure: ToolFailureError?) {
+        await sendContactMessage(agent: agent, text: text, session: session, root: root, conversation: conversation, turn: turn,
+                                 messageID: messageID, resend: nil)
     }
 
     private func sendContactMessage(agent: String, text: String, session: String, root: URL, conversation: String?,
-                                    turn: Turn, resend: UserInitiatedSend.Resend?) async -> (receipt: JSONValue?, failure: String?) {
+                                    turn: Turn, messageID: String? = nil, resend: UserInitiatedSend.Resend?) async -> (receipt: JSONValue?, failure: ToolFailureError?) {
         let tools = toolDispatchClient(enforceAppAutonomy: false)
         let chain = makeGatedToolDispatchClient(tools: tools, jobStore: agentJobs.store, fileAccess: "auto", dataRoot: root, verifiedSessionId: session)
         var input: [String: JSONValue] = ["agent": .string(agent), "text": .string(text)]
@@ -20,29 +21,48 @@ extension NativeAgentEngine {
         let sendInput = input
         var turn = turn
         turn.verifiedSessionID = session
-        turn.userInitiatedSend = UserInitiatedSend(agent: agent, text: text, resend: resend)
+        turn.userInitiatedSend = UserInitiatedSend(agent: agent, text: text, messageID: messageID, resend: resend)
         do {
             let result = try await chain.dispatch(tool: "agent_message", input: sendInput, surface: "chat", turn: turn, invocation: .init())
-            guard case .object(let fields) = result else { return (nil, "Nothing came back from the send.") }
-            if fields["queued"] == .bool(true) { return (result, nil) }
-            if fields["sent"] == .bool(true), fields["state"] != .string("attention") { return (result, nil) }
-            if case .string(let detail)? = fields["detail"], !detail.isEmpty { return (result, detail) }
-            return (result, "The send wasn't confirmed.")
+            guard case .object(let fields) = result else { return (nil, Self.sendFailure("Nothing came back from the send.", .unknown)) }
+            if let exchange = fields["exchange"]?.nonblankString,
+               let known = try? AgentMessageStanding.find(message: nil, exchange: exchange, root: root) {
+                return (result, Self.sendFailure(known.standing))
+            }
+            if fields["queued"] == .bool(true) || fields["sent"] == .bool(true) && fields["state"] != .string("attention") { return (result, nil) }
+            return (result, Self.sendFailure(fields["detail"]?.nonblankString ?? "The send wasn't confirmed.",
+                                             fields["sent"] == .bool(false) ? .none : .unknown))
         } catch {
-            return (nil, error.localizedDescription)
+            if let messageID, let known = try? AgentMessageStanding.find(message: messageID, exchange: nil, root: root) {
+                return (.object(["exchange": .string(known.exchange)]), Self.sendFailure(known.standing))
+            }
+            if let failure = error as? ToolFailureError { return (nil, failure) }
+            return (nil, Self.sendFailure(error.localizedDescription, (error as? AgentConversationStore.Failure)?.effects ?? .unknown))
         }
     }
 
+    static func sendFailure(_ standing: AgentMessageStanding) -> ToolFailureError? {
+        switch standing.departure {
+        case .stayed: sendFailure(standing.detail ?? standing.word, .none)
+        case .unknown, .unread: sendFailure(standing.detail ?? standing.word, .unknown)
+        case .queued, .going, .left, .held, .unclaimed, .approval: nil
+        }
+    }
+
+    private static func sendFailure(_ words: String, _ effects: ToolFailureError.Effects) -> ToolFailureError {
+        ToolFailureError(words, effects: effects, code: "send_failed")
+    }
+
     @concurrent public func resendContactMessage(agent: String, record: String, item: String, displayedScope: String) async throws
-        -> (receipt: JSONValue?, failure: String?) {
+        -> (receipt: JSONValue?, failure: ToolFailureError?) {
         let root = dataRoot
         let store = AgentConversationStore(dataRoot: root)
         guard let row = try store.records(reconcilingApprovals: false).first(where: { $0.id == record && $0.agent == agent }) else {
             throw AgentConversationStore.Failure.movedOn
         }
         if let id = row.replacement(of: item) {
-            return (AgentConversationView.readMessage(row, id: id, agent: agent, dataRoot: root),
-                "This held message already has a replacement. Read its receipt before taking another action.")
+            return (AgentConversationView.sent(row, id: id, dataRoot: root),
+                Self.sendFailure("This held message already has a replacement. Read its receipt before taking another action.", .none))
         }
         let held = try row.heldForResend(item)
         guard held.scopeSessionID != nil || row.scopeSessionID == displayedScope else { throw AgentConversationStore.Failure.movedOn }
@@ -55,14 +75,14 @@ extension NativeAgentEngine {
         guard send.failure != nil, send.receipt?.objectValue?["message_facts"] == nil,
               let current = try? store.records(reconcilingApprovals: false).first(where: { $0.id == record && $0.agent == agent }),
               let id = current.replacement(of: item) else { return send }
-        return (AgentConversationView.readMessage(current, id: id, agent: agent, dataRoot: root), send.failure)
+        return (AgentConversationView.sent(current, id: id, dataRoot: root), send.failure)
     }
 
     public func stopContactMessage(agent: String, record: String, session: String, root: URL) async -> String? {
         let tools = toolDispatchClient(enforceAppAutonomy: false)
         let chain = makeGatedToolDispatchClient(tools: tools, jobStore: agentJobs.store, fileAccess: "auto", dataRoot: root, verifiedSessionId: session)
         var turn = Turn(dataRoot: root, session: session)
-        turn.envelope = .personOnMac("mac_ui:contact.stop")
+        turn.envelope = .personOnMac(AgentConversationSession.contactStop)
         turn.verifiedSessionID = session
         do {
             let result = try await chain.dispatch(tool: "agent_cancel",

@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `ChatView+SlashCommands.swift` | Draft-preserving sends and slash command dispatch |
+// Blueprint: | `ChatView+SlashCommands.swift` | The main chat's send, and what each slash command does |
 
 enum ChatSlashPage: Equatable, Sendable {
     case page(SidebarItem)
@@ -10,57 +10,41 @@ enum ChatSlashPage: Equatable, Sendable {
 }
 
 extension ChatView {
-    var isSavingComposerChoice: Bool { appModel.providerSavingChatBrain || composerCardState.savingChoice }
-
     func send() {
-        guard draft.hasVisibleText || !pendingAttachments.isEmpty || draft.dictating else { return }
-        guard !isCapturing else { showToast("Screen capture is still in progress"); return }
-        guard !isSavingComposerChoice else { showToast("The Chat model choice is still being saved"); return }
-        if settleDictation(before: send) { return }
-        let message = text
-        switch ChatSlashCommandRouting.decide(text: message, supportsDispatch: true) {
-        case .dispatch(let command): handleSlashCommand(command); return
-        case .unknownCommand(let command): showToast(ChatSlashCommandRouting.unknownMessage(command: command)); return
-        case .unsupportedHere(let command): showToast(ChatSlashCommandRouting.unsupportedMessage(command: command)); return
-        case .sendAsMessage: break
-        }
         let session = appModel.activeChatSessionId
-        let submitted = appModel.readFaceComposer(session: session)
-        appModel.sendComposer(submitted, text: message) { showToast($0) }
-        transcriptLatestRequest &+= 1
+        appModel.submitComposer(in: session, owner: voiceOwner,
+                                while: { appModel.activeChatSessionId == session && chatPageIsVisible },
+                                command: { handleSlashCommand($0) }, sent: { transcriptLatestRequest &+= 1 })
     }
 
     func handleSlashCommand(_ raw: String) {
-        guard !isSubmittingSend else { return }
-        guard !isCapturing else { showToast("Screen capture is still in progress"); return }
-        if settleDictation(before: { handleSlashCommand(raw) }) { return }
-        let parts = raw.split(whereSeparator: \.isWhitespace)
+        let parts = raw.split(maxSplits: 1, whereSeparator: \.isWhitespace)
         guard let name = parts.first.map(String.init), let route = ChatSlashCommandRegistry.descriptor(named: name)?.route else {
-            showToast(ChatSlashCommandRouting.unknownMessage(command: raw))
+            draft.hold(because: ChatSlashCommandRouting.unknownMessage(command: raw))
             return
         }
-        let argument = String(raw.drop { $0.isWhitespace }.drop { !$0.isWhitespace }.drop { $0.isWhitespace })
-        switch route {
-        case .settings, .helpers, .agents, .today, .desk, .forget, .voice, .context:
-            guard argument.isEmpty else { showToast("/" + name + " takes no arguments"); return }
-        default: break
+        let argument = parts.count == 2 ? String(parts[1].drop { $0.isWhitespace }) : ""
+        if let usage = AppModel.slashUsage(route, argument: argument) {
+            draft.hold(because: usage)
+            return
         }
-        let captured = text, session = appModel.activeChatSessionId, editedAt = draftEditedAt
+        let captured = draft.text, session = appModel.activeChatSessionId, editedAt = draft.editedAt
+        func clearDraft() { appModel.clearChatDraftAfterSend(captured, sessionId: session, editedAt: editedAt) }
         switch route {
         case .voice:
-            clearSuccessfulSlashCommandDraft(captured, sessionId: session, editedAt: editedAt)
+            clearDraft()
             toggleVoice()
             return
         case .context:
-            guard composerCardState.open(.context) else { showToast("Context receipt isn't available in this composer."); return }
-            clearSuccessfulSlashCommandDraft(captured, sessionId: session, editedAt: editedAt)
+            guard composerCardState.open(.context) else { draft.hold(because: "Context receipt isn't available in this composer."); return }
+            clearDraft()
             return
         case .clear:
             clearConfirmation.request(sessionId: session)
-            clearSuccessfulSlashCommandDraft(captured, sessionId: session, editedAt: editedAt)
+            clearDraft()
             return
         case .export:
-            exportCurrentChat { clearSuccessfulSlashCommandDraft(captured, sessionId: session, editedAt: editedAt) }
+            exportCurrentChat(onCommitted: clearDraft)
             return
         case .tools:
             ApplicationLifetime.shared.request(.sidebar(.capabilities))
@@ -79,7 +63,7 @@ extension ChatView {
                 case "", "telegram", "iphone": page = .page(.connectors)
                 default:
                     guard ConnectorWizardSetupRoute.resolve(provider: service) != .unavailable else {
-                        showToast("Setup for ‘" + argument + "’ isn't available through /connect. Use /connect to see connections.")
+                        draft.hold(because: "/connect can't set up ‘" + argument + "’. Use /connect to see connections.")
                         return
                     }
                     page = .connector(service)
@@ -89,23 +73,10 @@ extension ChatView {
             composerCardState.dismiss()
             ApplicationLifetime.shared.request(.chatShortcut(page))
         default:
-            performSlashMutation(route, argument: argument, captured: captured, session: session, editedAt: editedAt)
+            appModel.sendCommand(route, argument: argument, in: session)
             return
         }
-        clearSuccessfulSlashCommandDraft(captured, sessionId: session, editedAt: editedAt)
-    }
-
-    private func performSlashMutation(_ route: ChatSlashCommandRoute, argument: String, captured: String, session: String, editedAt: Date) {
-        guard appModel.beginChatSubmission(session) else { return }
-        Task { @MainActor in
-            defer { appModel.endChatSubmission(session) }
-            await appModel.performSlashMutation(route, argument: argument, session: session, sent: captured, editedAt: editedAt) { showToast($0) }
-        }
-    }
-
-    func clearSuccessfulSlashCommandDraft(_ command: String, sessionId: String, editedAt: Date) {
-        guard appModel.composerDraft(for: sessionId).text == command else { return }
-        appModel.clearChatDraftAfterSend(command, sessionId: sessionId, editedAt: editedAt)
+        clearDraft()
     }
 }
 

@@ -6,6 +6,15 @@ import PersistenceCore
 // Blueprint: | `TurnPresentationReducer+Stream.swift` | `TurnPresentationReducer`: a turn's stream events folded into its one presentation, for every door that renders it |
 
 extension TurnPresentationReducer {
+    static func noticePhase(kind: String) -> TurnPresentationPhase {
+        let lower = kind.lowercased()
+        if lower == "provider.reconnecting" || lower.contains("retry") || lower.contains("recovery") { return .retrying }
+        if lower.contains("waiting") { return .waiting }
+        if lower.contains("blocked") || lower.contains("approval") { return .blocked }
+        if lower.contains("timeout") || lower.contains("stall") { return .stalled }
+        return .working
+    }
+
     public static func reduce(
         _ state: TurnPresentationState,
         progress event: TurnStreamEvent,
@@ -15,7 +24,7 @@ extension TurnPresentationReducer {
         guard !state.isTerminal else { return state }
 
         switch event {
-        case .replyTextSettled, .final, .error, .unstartedStep:
+        case .replyTextSettled, .proseKept, .shown, .final, .error, .unstartedStep:
             return state
         case .toolUse(let id, let name, let input):
             return reduce(
@@ -27,12 +36,14 @@ extension TurnPresentationReducer {
 
         case .toolResult(let id, let name, let output):
             let reply = ToolResult(output)
+            let running = ProcessRun.underWay(reply)
+            let detail = [ChatToolOutcome.explanation(reply.payload), ChatToolOutcome.remedy(reply.payload)].compactMap { $0 }.joined(separator: " · ")
             let next = recordActivity(
                 state,
                 phase: .working,
                 detail: ToolActivityPresentation.finished(name,
-                    outcome: reply.activityVerdict.wireValue,
-                    detail: [ChatToolOutcome.explanation(reply.payload), ChatToolOutcome.remedy(reply.payload)].compactMap { $0 }.joined(separator: " · ")),
+                    outcome: (running ? ToolResult.ActivityVerdict.underWay : reply.activityVerdict).wireValue,
+                    detail: running ? nil : detail),
                 delegateName: nil,
                 callID: id,
                 endsCall: true,
@@ -42,25 +53,16 @@ extension TurnPresentationReducer {
             return recordWaitingOnUser(next, step: ToolActivityPresentation.title(name))
 
         case .notice(let kind, let text):
-            let lowerKind = kind.lowercased()
-            if lowerKind.contains("timeout") || lowerKind.contains("stall") {
-                return recordActivity(state, phase: .stalled, detail: text, delegateName: nil, at: instant)
-            }
-            if lowerKind.contains("retry") || lowerKind.contains("recovery") {
-                return reduce(state, lifecycle: .retrying(action: text), at: instant)
-            }
-            if lowerKind.contains("waiting") {
-                return reduce(state, lifecycle: .waiting(action: text), at: instant)
-            }
-            if lowerKind.contains("blocked") || lowerKind.contains("approval") {
-                return reduce(state, lifecycle: .blocked(reason: text), at: instant)
-            }
-            return reduce(state, lifecycle: .working(action: text), at: instant)
+            let phase = noticePhase(kind: kind)
+            return recordActivity(state, phase: phase, detail: text, delegateName: nil, at: instant,
+                                  resetStreamLength: phase == .retrying)
 
         case .delta:
             return recordStreamProgress(state, accumulatedUTF16Length: accumulatedUTF16Length, at: instant)
         case .writing(let writing):
             return recordMovement(state, writing: writing, at: instant)
+        case .thinking:
+            return recordThinking(state, at: instant)
         }
     }
 }

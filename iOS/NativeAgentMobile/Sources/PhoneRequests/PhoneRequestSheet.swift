@@ -17,6 +17,8 @@ struct PhoneRequestSheet: View {
     @State private var camera = false
     @State private var settingTarget: SettingTarget = .loading
 
+    private var isWorking: Bool { working || coordinator.isLocating(request) }
+
     private var hasNamedSetting: Bool {
         if case .named = settingTarget { true } else { false }
     }
@@ -43,6 +45,13 @@ struct PhoneRequestSheet: View {
                     .foregroundStyle(AlivePalette.text)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
+                if let why = request.why {
+                    Text(why)
+                        .font(.callout)
+                        .foregroundStyle(AlivePalette.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if coordinator.isInterrupted(request) {
                     Text("This request was running when the app closed, and it may not have finished. Cancel clears it without running it again.")
                         .font(.callout)
@@ -65,8 +74,7 @@ struct PhoneRequestSheet: View {
                             } label: { Self.consentLabel("Allow change") }
                         } else if request.kind == .currentLocation {
                             Button {
-                                working = true
-                                Task { working = await coordinator.locate(request) }
+                                Task { await coordinator.locate(request) }
                             } label: { Self.consentLabel("Share location") }
                         } else if request.kind == .capturePhoto {
                             Button {
@@ -82,14 +90,22 @@ struct PhoneRequestSheet: View {
                                 }
                         }
                     }
-                    .alivePrimaryButton()
-                    .disabled(working || (request.kind.isSettings && !hasNamedSetting))
+                    .buttonStyle(.nativeAgentMain)
+                    .disabled(isWorking || (request.kind.isSettings && !hasNamedSetting))
                 }
-                if working { ProgressView() }
+                if let trouble = coordinator.troubles[request.id] {
+                    Text(trouble)
+                        .font(.callout)
+                        .foregroundStyle(AlivePalette.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if isWorking { ProgressView() }
                 Button(role: .cancel) {
-                    Task { await coordinator.complete(request.id, status: .cancelled) }
+                    if request.staysUntilAnswered { coordinator.decline(request) }
+                    else { Task { await coordinator.complete(request.id, status: .cancelled) } }
                 } label: {
-                    Text("Cancel")
+                    Text(request.staysUntilAnswered ? "Don't share" : "Cancel")
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -109,7 +125,10 @@ struct PhoneRequestSheet: View {
                 }
             }.ignoresSafeArea()
         }
-        .interactiveDismissDisabled()
+        .interactiveDismissDisabled(!request.staysUntilAnswered)
+        .onChange(of: coordinator.troubles[request.id]) { _, trouble in
+            if trouble != nil { working = false }
+        }
         .task(id: request.id) {
             settingTarget = .loading
             guard request.kind.isSettings else { return }

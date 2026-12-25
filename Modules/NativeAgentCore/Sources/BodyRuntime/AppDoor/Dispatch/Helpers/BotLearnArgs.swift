@@ -1,4 +1,4 @@
-// Blueprint: | `BotLearnArgs.swift` | Helper learning action with its enforced note length |
+// Blueprint: | `BotLearnArgs.swift` | Helper learning action with the note length it asks for |
 
 struct BotLearnArgs: StandingBotArgs {
     static let textField = DoorFieldDescriptor.string("text", """

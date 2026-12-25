@@ -1,8 +1,7 @@
-// Blueprint: | `FaceSendOptions.swift` | Chat send bubble presentation, waiting for the turn that receives the send, and legacy option validation |
+// Blueprint: | `FaceSendOptions.swift` | Chat send bubble presentation and option validation |
 
 public struct FaceSendOptions: Codable, Sendable, Equatable {
     public var hideUserBubble: Bool
-    public var awaitsAdmission: Bool?
     private var choice: ProviderTurnChoice?
     private var continuationReference: String?
 

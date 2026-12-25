@@ -1,6 +1,6 @@
 import Foundation
 
-// Blueprint: | `StoreReloadDebouncer.swift` | `StoreReloadDebouncer`, `Timer`: one reload in flight until actual exit |
+// Blueprint: | `StoreReloadDebouncer.swift` | `StoreReloadDebouncer`, `Timer`: the first signal sets the reload, later ones ride along, and one is in flight until actual exit |
 
 public actor StoreReloadDebouncer {
     public struct Timer: Sendable {
@@ -44,8 +44,9 @@ public actor StoreReloadDebouncer {
     }
 
     public func signal() {
+        let waiting = dirty
         dirty = true
-        if visible && activeReload == nil { schedule() }
+        if visible && activeReload == nil && !waiting { schedule() }
     }
 
     public func setVisible(_ value: Bool) {

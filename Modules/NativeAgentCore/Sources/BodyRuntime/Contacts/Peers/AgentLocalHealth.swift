@@ -1,7 +1,7 @@
 import Foundation
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AgentLocalHealth.swift` | Keep exact local contact-health evidence and checked updates |
+// Blueprint: | `AgentLocalHealth.swift` | Each contact's exact local health evidence, one kept value |
 
 public struct AgentLocalHealth: Codable, Sendable, Equatable {
     public static func isRecent(_ at: Date) -> Bool { Date().timeIntervalSince(at) < 600 }
@@ -63,11 +63,8 @@ public struct AgentLocalHealth: Codable, Sendable, Equatable {
     }
 
     public static func url(_ root: URL) -> URL { root.appendingPathComponent("agents/local-health.json") }
-    public static func checkedRead(_ root: URL) throws -> [String: Self] {
-        do {
-            return try JSONDecoder().decode([String: Self].self, from: Data(contentsOf: url(root)))
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return [:] }
-    }
+    static func saved(_ root: URL) -> Kept<[String: Self]> { .at(url(root), empty: [:], form: .json()) }
+    public static func checkedRead(_ root: URL) throws -> [String: Self] { try saved(root).read(.startOver) }
     public var sticky: Bool { brokenSince != nil || ["not_reached", "unverified", "interrupted", "stalled", "no_reply_by_deadline"].contains(observedStatus
         ?? "") }
     public var current: Bool { presenceStatus != nil || sticky || Self.isRecent(checkedAt) }
@@ -89,21 +86,17 @@ public struct AgentLocalHealth: Codable, Sendable, Equatable {
     }
 
     public var projection: JSONValue {
-        let iso = ISO8601DateFormatter()
-        return .object(["status": .string(replyStatus), "detail": .string(problem ?? replyDetail),
-            "since": brokenSince.map { .string(iso.string(from: $0)) } ?? .null,
-            "last_good": lastGoodAt.map { .string(iso.string(from: $0)) } ?? .null,
-            "repair_at": repairAttemptedAt.map { .string(iso.string(from: $0)) } ?? .null,
+        .object(["status": .string(replyStatus), "detail": .string(problem ?? replyDetail),
+            "since": brokenSince.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
+            "last_good": lastGoodAt.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
+            "repair_at": repairAttemptedAt.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null,
             "repair": repairDetail.map(JSONValue.string) ?? .null])
     }
 
     public func resolves(_ record: AgentConversationRecord) -> Bool {
         guard current, authenticated, checkedAt >= record.updatedAt, record.phase == "attention",
               failureOperation == record.operationID else { return false }
-        return Self.authenticationFailure(record.receipt)
-    }
-    public static func authenticationFailure(_ receipt: JSONValue?) -> Bool {
-        AgentConversationRecord.sendEvidence(receipt)["needs_authentication"] == .bool(true)
+        return record.sendEvidence["needs_authentication"] == .bool(true)
     }
 
 }

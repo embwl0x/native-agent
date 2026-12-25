@@ -18,28 +18,34 @@ struct ActionDescriptor: Sendable {
         let run: @Sendable (ActionContext) async throws -> JSONValue
     }
 
+    enum ThingAct { case makes, removes }
+
     let args: DoorArgsContract
-    let schema: LLMToolSchema
+    let answers: any DoorAnswer.Type
+    fileprivate(set) var schema: LLMToolSchema
     let courier: DesktopConversationTools.Operation?
     let availability: Availability
     typealias Bind = @Sendable ([String: JSONValue]) -> Bound
     let bind: Bind
     var toolDescriptor: ToolDescriptor { ToolDescriptor(schema: schema, bucket: ToolDispatcher.nativeBucket(schema)) }
 
-    init<Args: DoorArgs>(_ type: Args.Type, name: String, fields: [DoorFieldDescriptor] = Args.doorFields,
+    init<Args: DoorArgs>(_ type: Args.Type, name: String, answers: any DoorAnswer.Type, fields: [DoorFieldDescriptor] = Args.doorFields,
         availability: Availability = .always, courier: DesktopConversationTools.Operation? = nil,
         preflight: (@Sendable (ActionContext, Args) async -> JSONValue?)? = nil,
         approvalReason: (@Sendable (URL, Bool, Args) async -> String?)? = nil,
         run: @escaping @Sendable (ActionContext, Args) async throws -> JSONValue, toolClass: ToolClass,
         reach: ToolReach = .agent, capabilities: CapabilitySet? = nil,
         effectInputPolicy: ToolEffectInputPolicy = .fixed, macIntegration: MacIntegrationAccess? = nil,
-        makes: String? = nil, removes: String? = nil, description: String) {
+        thing: ThingAct? = nil, whose: WhoseWords? = nil, description: String) {
         let builder = DoorSchemaBuilder<Args>(fields: fields)
         args = builder.contract
+        self.answers = answers
         self.availability = availability
         self.courier = courier
         schema = LLMToolSchema(name: name, toolClass: toolClass, reach: reach, capabilities: capabilities,
-            effectInputPolicy: effectInputPolicy, macIntegration: macIntegration, makes: makes, removes: removes,
+            effectInputPolicy: effectInputPolicy, macIntegration: macIntegration,
+            makes: thing == .makes ? (answers as? any DoorThing.Type)?.identity : nil,
+            removes: thing == .removes ? fields.first { ThingArgument.kind($0.schema) != nil }?.name : nil, whose: whose,
             description: description, parametersJSON: args.bytes)
         bind = { input in
             let cached = Mutex<Result<Args, any Error>?>(nil)
@@ -128,5 +134,15 @@ struct ActionDescriptor: Sendable {
         ]
         if let desc { props.append(("description", .string(desc))) }
         return ToolSchema.obj(props)
+    }
+}
+
+extension [ActionDescriptor] {
+    func holding(_ whose: WhoseWords, writes: WhoseWords? = nil) -> Self {
+        map { action in
+            var action = action
+            action.schema.whose = action.schema.whose ?? (action.schema.toolClass == .read ? whose : writes ?? whose)
+            return action
+        }
     }
 }

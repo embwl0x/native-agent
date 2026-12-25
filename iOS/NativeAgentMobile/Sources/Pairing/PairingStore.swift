@@ -4,7 +4,7 @@ import Observation
 import Security
 import CryptoKit
 import UIKit
-// Blueprint: | `PairingStore.swift` | Sole phone identity/Keychain transaction owner; checked pairing evidence governs sense/delivery retention |
+// Blueprint: | `PairingStore.swift` | Phone identity, Keychain transactions and the current Pair screen request; checked pairing evidence governs sense/delivery retention |
 
 actor PhoneSigningIdentity {
     static let shared = PhoneSigningIdentity()
@@ -83,25 +83,7 @@ final class PairingStore {
     }
 
 
-    private static let keychainAccount = "iCloudPairingSecret"
-    private static let keychainService = "com.nativeagent.mobile"
-
     private static let unconfirmed = Data([0])
-
-    private func readSecretFromKeychain() -> (status: OSStatus, data: Data?, confirmation: Data?) {
-        let q: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-            kSecReturnData as String: true,
-            kSecReturnAttributes as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(q as CFDictionary, &item)
-        let attributes = item as? [String: Any]
-        return (status, attributes?[kSecValueData as String] as? Data, attributes?[kSecAttrGeneric as String] as? Data)
-    }
 
     static func persistSecretTransaction(
         _ data: Data,
@@ -133,32 +115,18 @@ final class PairingStore {
         Self.persistSecretTransaction(
             data,
             confirmation: confirmation,
-            read: { self.readSecretFromKeychain() },
-            update: { value in
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: Self.keychainService,
-                    kSecAttrAccount as String: Self.keychainAccount,
-                ]
-                let attributes: [String: Any] = [
-                    kSecValueData as String: value,
-                    kSecAttrGeneric as String: confirmation,
-                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                ]
-                return SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-            },
-            add: { value in
-                let query: [String: Any] = [
-                    kSecClass as String: kSecClassGenericPassword,
-                    kSecAttrService as String: Self.keychainService,
-                    kSecAttrAccount as String: Self.keychainAccount,
-                    kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                    kSecValueData as String: value,
-                    kSecAttrGeneric as String: confirmation,
-                ]
-                return SecItemAdd(query as CFDictionary, nil)
-            }
+            read: { SharedPairingKey.held() },
+            update: { SharedPairingKey.update(Self.attributes($0, confirmation)) },
+            add: { SharedPairingKey.add(Self.attributes($0, confirmation)) }
         )
+    }
+
+    private static func attributes(_ key: Data, _ confirmation: Data) -> [String: Any] {
+        [
+            kSecValueData as String: key,
+            kSecAttrGeneric as String: confirmation,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
     }
 
     private var confirmedFingerprint: Data?
@@ -175,22 +143,20 @@ final class PairingStore {
         confirmedFingerprint = confirmed ? fingerprint : nil
         material = .installed(secret)
     }
+    @ObservationIgnored private var lastSecret: Data?
     private(set) var material: Material = .unavailable {
         didSet {
-            if oldValue.secret != iCloudPairingSecret, iCloudSyncEngine.shared.pairingStore === self {
+            if material != .unavailable, iCloudSyncEngine.shared.pairingStore === self {
+                ChatStore.shared.pairingDidChange()
                 iCloudSyncEngine.shared.invalidateSnapshots(pairing: iCloudPairingSecret)
             }
-            if iCloudBridge.shared.pairingStore === self {
-                switch material {
-                case .unavailable: break
-                case .removed:
-                    iCloudBridge.shared.deliveryPairingDidChange()
-                case .installed(let secret):
-                    if !iCloudBridge.shared.deliveryPairingMatches(secret) {
-                        iCloudBridge.shared.deliveryPairingDidChange()
-                    }
+            if material != .unavailable, material.secret != lastSecret {
+                lastSecret = material.secret
+                if material.secret != nil, iCloudBridge.shared.pairingStore === self {
+                    iCloudBridge.shared.clearMacConfirmationForConnectionRepair()
                 }
             }
+            if oldValue != material, request != .closed { openPairing() }
             if oldValue != material, iCloudBridge.shared.pairingStore === self {
                 PhonePlaces.shared.resume()
             }
@@ -221,24 +187,20 @@ final class PairingStore {
         NSLog("[PairingStore] %@", detail)
     }
     private(set) var macAcceptances = 0
+    @ObservationIgnored private var acceptancesRead = 0
     private(set) var confirmationStep: String?
     private(set) var connectionRepairPending = UserDefaults.standard.bool(forKey: "mobile.pairing.connectionRepairPending")
     var isRepairingConnection = false
     private(set) var secretStorageError: String?
 
     func clearPairingForConnectionRepair() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.keychainService,
-            kSecAttrAccount as String: Self.keychainAccount,
-        ]
-        let status = SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(SharedPairingKey.anywhere as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             pairingUnavailable("Couldn\u{2019}t remove the pairing from this iPhone. Unlock it and try again.",
                                detail: "Pairing removal could not be verified (Keychain status \(status)). Retained sense state is unchanged.")
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
         }
-        let verified = readSecretFromKeychain()
+        let verified = SharedPairingKey.held()
         guard verified.status == errSecItemNotFound else {
             pairingUnavailable("Couldn\u{2019}t remove the pairing from this iPhone. Unlock it and try again.",
                                detail: "Pairing removal could not be verified (Keychain status \(verified.status)). Retained sense state is unchanged.")
@@ -247,7 +209,6 @@ final class PairingStore {
         connectionRepairPending = true
         UserDefaults.standard.set(true, forKey: "mobile.pairing.connectionRepairPending")
         UserDefaults.standard.removeObject(forKey: Keys.iCloudPairingSecretLegacy)
-        UserDefaults.standard.removeObject(forKey: Self.knownSecretVersionKey)
         UserDefaults.standard.removeObject(forKey: Keys.lastMacConfirmation)
         confirmedFingerprint = nil
         confirmationStep = nil
@@ -272,17 +233,10 @@ final class PairingStore {
         iCloudPairingSecret != nil || (material == .unavailable && UserDefaults.standard.bool(forKey: Keys.lastMacConfirmation))
     }
 
-    private static let knownSecretVersionKey = "mobile.pairing.knownSecretVersion"
-
-    var knownSecretVersion: Int64 {
-        get { Int64(UserDefaults.standard.integer(forKey: Self.knownSecretVersionKey)) }
-        set { UserDefaults.standard.set(Int(newValue), forKey: Self.knownSecretVersionKey) }
-    }
-
     init() {
-        let keychainRead = readSecretFromKeychain()
+        let keychainRead = SharedPairingKey.held()
         if keychainRead.status == errSecSuccess,
-           let keychainData = keychainRead.data, keychainData.count == 32 {
+           let keychainData = keychainRead.key, keychainData.count == 32 {
             restorePairing(keychainData, confirmation: keychainRead.confirmation)
         } else if keychainRead.status == errSecItemNotFound,
                   let b64 = UserDefaults.standard.string(forKey: Keys.iCloudPairingSecretLegacy),
@@ -336,8 +290,8 @@ final class PairingStore {
     @objc private nonisolated func protectedDataBecameAvailable() {
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let result = self.readSecretFromKeychain()
-            if result.status == errSecSuccess, let data = result.data, data.count == 32 {
+            let result = SharedPairingKey.held()
+            if result.status == errSecSuccess, let data = result.key, data.count == 32 {
                 self.secretStorageError = nil
                 self.restorePairing(data, confirmation: result.confirmation)
             } else if result.status == errSecItemNotFound,
@@ -354,13 +308,6 @@ final class PairingStore {
         }
     }
 
-    nonisolated static func synchronizeKVS() async throws {
-        let synchronized = await Task.detached(priority: .utility) {
-            NSUbiquitousKeyValueStore.default.synchronize()
-        }.value
-        guard synchronized else { throw SyncError.persistence("iCloud key-value synchronization was not accepted.") }
-    }
-
     @discardableResult
     func applyCloudKitPairingSecret(_ data: Data) -> Bool {
         guard !isRepairingConnection, data.count == 32, iCloudPairingSecret != data else { return false }
@@ -372,8 +319,8 @@ final class PairingStore {
             NSLog("[PairingStore] \(source) pairing rejected: expected 32 bytes, received \(data.count)")
             return false
         }
-        let existing = readSecretFromKeychain()
-        if existing.status == errSecSuccess, existing.data == data {
+        let existing = SharedPairingKey.held()
+        if existing.status == errSecSuccess, existing.key == data {
             secretStorageError = nil
             restorePairing(data, confirmation: existing.confirmation)
             return true
@@ -403,6 +350,109 @@ final class PairingStore {
         return (iCloudPairingSecret != previousSecret, read.map { _ in () })
     }
 
+    enum Request: Equatable {
+        case closed, ready, checking, preparing, asking(String), pending(String), missing, failed(String)
+    }
+
+    private(set) var request = Request.closed
+    @ObservationIgnored private var connectionTask: Task<Void, Never>?
+
+    var comparison: (code: String, fact: NAPhoneConnection.Fact)? {
+        switch request {
+        case .asking(let code):
+            let mac = PhoneHand.shared.macName ?? "your Mac"
+            return (code, .init(.waiting, "I have the key for \(mac). I’m asking to pair.", owner: .network, lever: NAPairingConfirmation.noAnswer))
+        case .pending(let code):
+            let line = PhoneHand.shared.macName.map { "Your request is waiting on \($0)." } ?? "Your request is waiting."
+            return (code, .init(.waiting, line, owner: .personOnMac, lever: NAPairingConfirmation.pending))
+        default: return nil
+        }
+    }
+
+    func openPairing() {
+        stopWaiting()
+        iCloudBridge.shared.setup()
+        if connectionRepairPending || (isICloudSigned && !isICloudPaired) { connect() }
+    }
+
+    func stopWaiting(closing: Bool = false) {
+        connectionTask?.cancel()
+        connectionTask = nil
+        request = closing ? .closed : .ready
+    }
+
+    var canAsk: Bool {
+        let bridge = iCloudBridge.shared
+        return isICloudSigned && bridge.usesCloudKitDeviceTransport && ![.account, .installation].contains(bridge.pairingKeyRead)
+    }
+
+    func connect() {
+        guard connectionTask == nil, !isRepairingConnection else { return }
+        let bridge = iCloudBridge.shared
+        bridge.setup()
+        guard let secret = iCloudPairingSecret, canAsk else {
+            request = .checking
+            let hadKey = iCloudPairingSecret != nil
+            connectionTask = Task {
+                guard !Task.isCancelled else { return }
+                await refreshFromCloudKit()
+                guard !Task.isCancelled else { return }
+                stopWaiting()
+                if hadKey, canAsk { connect() }
+            }
+            return
+        }
+        request = .preparing
+        connectionTask = Task { await askToPair(secret) }
+    }
+
+    private func askToPair(_ secret: Data) async {
+        defer { if !Task.isCancelled { connectionTask = nil } }
+        do {
+            try Task.checkCancellation()
+            let key = try await PhoneSigningIdentity.shared.key()
+            try Task.checkCancellation()
+            let code = NAPairingConfirmation.code(for: DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation))
+            request = .asking(code)
+            await iCloudBridge.shared.pollIncomingNow()
+            try Task.checkCancellation()
+            let sync = iCloudSyncEngine.shared
+            sync.pairingStore = self
+            if connectionRepairPending {
+                isRepairingConnection = true
+                defer { isRepairingConnection = false }
+                let mailboxes = sync.connectionRepairMailboxes()
+                try await iCloudSyncEngine.reconcileActionsForConnectionRepair(
+                    transactions: mailboxes.transactions, responses: mailboxes.responses, currentSecret: secret
+                )
+            }
+            try Task.checkCancellation()
+            let action = InboxAction.make(action: "pairDevice", payload: [:])
+            let result = try await sync.sendActionAndWait(action, intentionalNewRequest: true)
+            try Task.checkCancellation()
+            guard result["transactionId"] == action.transactionId else {
+                throw SyncError.persistence("The Mac answered a different pairing request.")
+            }
+            if result["status"] == "pending" {
+                request = .pending(code)
+                return
+            }
+            let response = try sync.requireSuccessfulActionResponse(result)
+            guard response["ok"] == "true" else { throw SyncError.macRejected("I couldn’t confirm this pairing. Tap Connect to try again.") }
+            try applyICloudPairing(acceptance: response[NAPairingConfirmation.acceptanceField], secret: secret, answersThisRequest: true)
+        } catch {
+            guard !Task.isCancelled else { return }
+            switch error {
+            case ZoneFailure.missing: request = .missing
+            case SyncError.macRejected(let reason): request = .failed(reason)
+            default:
+                await refreshFromCloudKit()
+                guard !Task.isCancelled else { return }
+                request = !canAsk ? .ready : .failed(PhoneNoticeCauses.shared.noted(IOSPairingPresentation.unfinishedPairing, cause: error.localizedDescription))
+            }
+        }
+    }
+
     enum ConfirmationDisposition {
         case confirmed
         case notAddressedToThisPhone
@@ -413,15 +463,59 @@ final class PairingStore {
         guard isCurrent(), !isRepairingConnection, secret == iCloudPairingSecret else { throw CancellationError() }
         let deviceID = DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation)
         guard message.metadata?[NAPairingConfirmation.deviceField] == deviceID else { return .notAddressedToThisPhone }
-        try applyICloudPairing(acceptance: message.metadata?[NAPairingConfirmation.acceptanceField], secret: secret)
-        finishConnectionRepair()
+        try applyICloudPairing(acceptance: message.metadata?[NAPairingConfirmation.acceptanceField], secret: secret, answersThisRequest: false)
         return .confirmed
     }
 
-    func applyICloudPairing(acceptance: String?, secret: Data, alreadyAcknowledged: Bool = false) throws {
+    func applyICloudPairing(acceptance: String?, secret: Data, answersThisRequest: Bool) throws {
         guard secret == iCloudPairingSecret else { throw CancellationError() }
-        let existing = readSecretFromKeychain()
-        guard existing.status == errSecSuccess, existing.data == secret else {
+        if answersThisRequest { try pairingLanded(secret) }
+        acceptancesRead &+= 1
+        let accepted = acceptancesRead
+        confirmationStep = "Finishing pairing with your Mac\u{2026}"
+        Task {
+            guard secret == iCloudPairingSecret, accepted == acceptancesRead else { return }
+            let refusal: String?
+            do { refusal = try await pairingAcknowledgementRefusal(acceptance: acceptance) }
+            catch is CancellationError { return }
+            catch {
+                guard secret == iCloudPairingSecret, accepted == acceptancesRead else { return }
+                confirmationStep = """
+                    This phone\u{2019}s confirmation did not reach your Mac: \(error.localizedDescription) Your Mac sends its acceptance again \
+                    when it next hears from this phone.
+                    """
+                NSLog("[PairingStore] pairing acknowledgement not sent; the Mac asks again: %@", error.localizedDescription)
+                if !answersThisRequest, case .pending = request { connect() }
+                return
+            }
+            guard secret == iCloudPairingSecret, accepted == acceptancesRead else { return }
+            if let reason = refusal {
+                NSLog("[PairingStore] pairing acknowledgement refused by the Mac: %@", reason)
+                if answersThisRequest {
+                    let status = saveSecretToKeychain(secret, confirmation: Self.unconfirmed)
+                    if status != errSecSuccess { NSLog("[PairingStore] the refused confirmation stays in the Keychain (status %d)", status) }
+                    UserDefaults.standard.removeObject(forKey: Keys.lastMacConfirmation)
+                    confirmedFingerprint = nil
+                }
+                confirmationStep = isICloudPaired ? nil : "Your Mac did not take this phone\u{2019}s confirmation: \(reason)"
+                return
+            }
+            confirmationStep = nil
+            guard !answersThisRequest else { return }
+            do { try pairingLanded(secret) }
+            catch {
+                NSLog("[PairingStore] the confirmed pairing could not be saved: %@", error.localizedDescription)
+                guard comparison != nil else { return }
+                stopWaiting()
+                request = .failed(PhoneNoticeCauses.shared.noted("I couldn’t save your Mac’s confirmation. Unlock this iPhone and try again.",
+                                                               cause: error.localizedDescription))
+            }
+        }
+    }
+
+    private func pairingLanded(_ secret: Data) throws {
+        let existing = SharedPairingKey.held()
+        guard existing.status == errSecSuccess, existing.key == secret else {
             throw NSError(domain: NSOSStatusErrorDomain, code: Int(existing.status == errSecSuccess ? errSecDecode : existing.status))
         }
         let fingerprint = Data(SHA256.hash(data: secret))
@@ -431,39 +525,15 @@ final class PairingStore {
         }
         UserDefaults.standard.set(true, forKey: Keys.lastMacConfirmation)
         confirmedFingerprint = fingerprint
+        finishConnectionRepair()
+        if request != .closed { stopWaiting() }
         macAcceptances &+= 1
-        if alreadyAcknowledged {
-            confirmationStep = nil
-            return
-        }
-        confirmationStep = "Finishing pairing with your Mac\u{2026}"
-        Task {
-            guard secret == iCloudPairingSecret else { return }
-            do {
-                let refusal = try await pairingAcknowledgementRefusal(acceptance: acceptance)
-                guard secret == iCloudPairingSecret else { return }
-                if let reason = refusal {
-                    confirmationStep = "Your Mac did not take this phone\u{2019}s confirmation: \(reason)"
-                    NSLog("[PairingStore] pairing acknowledgement refused by the Mac: %@", reason)
-                } else {
-                    confirmationStep = nil
-                }
-            } catch is CancellationError {
-            } catch {
-                guard secret == iCloudPairingSecret else { return }
-                confirmationStep = """
-                    This phone\u{2019}s confirmation did not reach your Mac: \(error.localizedDescription) Your Mac sends its acceptance again \
-                    when it next hears from this phone.
-                    """
-                NSLog("[PairingStore] pairing acknowledgement not sent; the Mac asks again: %@", error.localizedDescription)
-            }
-        }
     }
 
-    func pairingAcknowledgementRefusal(acceptance: String?) async throws -> String? {
+    private func pairingAcknowledgementRefusal(acceptance: String?) async throws -> String? {
         let answer = try await iCloudSyncEngine.shared.sendActionAndWait(.make(action: NAPairingConfirmation.acknowledgement,
             payload: [NAPairingConfirmation.acceptanceField: acceptance ?? ""]), intentionalNewRequest: true)
-        if answer["ok"] == "true" || answer["message"] == "Unknown action: \(NAPairingConfirmation.acknowledgement)" { return nil }
+        if answer["ok"] == "true" { return nil }
         return answer["message"] ?? answer["error"] ?? "it gave no reason"
     }
 }

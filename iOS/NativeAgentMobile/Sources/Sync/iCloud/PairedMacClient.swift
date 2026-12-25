@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import NativeAgentShared
 import UIKit
-// Blueprint: | `PairedMacClient.swift` | Signed iCloud chat transport, pairing and connection observation |
+// Blueprint: | `PairedMacClient.swift` | Pairing, transport and exchange, the one next step for an interrupted conversation, and stopping a turn on the Mac |
 
 @MainActor
 @Observable
@@ -11,7 +11,6 @@ final class PairedMacClient {
     var lastSeenAt: Date? { bridge.lastMacConfirmationAt }
     @ObservationIgnored private var presenceExpiryTask: Task<Void, Never>?
     private var macContactIsCurrent = false
-    @ObservationIgnored private var connectionGeneration = 0
     @ObservationIgnored private var bridgeChanges: Task<Void, Never>?
     @ObservationIgnored private var pathRestoration: NotificationCenter.ObservationToken?
     private let pathObserver = NetworkPathObserver.shared
@@ -23,9 +22,6 @@ final class PairedMacClient {
         }
     }
     @ObservationIgnored private var missedPathRestore = false
-    var offlineBannerMessage: String? {
-        NetworkPathObserver.offlineBannerMessage(isOffline: pathObserver.isOffline)
-    }
     var isConnecting = false
     weak var pairingStore: PairingStore?
 
@@ -74,46 +70,71 @@ final class PairedMacClient {
             return .init(.waiting, failure, owner: .network,
                          lever: "Refresh the connection when iCloud is available to read your Mac's current key.")
         }
+        if let comparison = pairingStore.comparison { return comparison.fact }
         guard pairingStore.isICloudPaired else {
-            return .init(.waiting, "Waiting for you to pair on your Mac", owner: .personOnMac,
-                         lever: "On your Mac, open Connectors \u{203A} iPhone, match the code and choose Pair.")
+            return .init(.waiting, AliveConnection.unpaired, owner: .personOnPhone, lever: "Tap Pair with Mac to connect.")
         }
+        let mac = PhoneHand.shared.macName ?? "your Mac"
         if let step = pairingStore.confirmationStep { return .init(.waiting, step) }
-        return .init(.holds, "Paired with your Mac")
+        return .init(.holds, "Paired with \(mac)")
+    }
+
+    var interruption: MacWait? {
+        if bridge.accountFailure != nil || bridge.pairingKeyRead == .account { return .account }
+        if pathObserver.isOffline == true { return .offline }
+        guard let pairingStore, pairingStore.isPaired, !pairingStore.isRepairingConnection else { return nil }
+        if pairingFact.state == .broken { return nil }
+        if !bridge.usesCloudKitDeviceTransport { return .unavailable }
+        let store = ChatStore.shared
+        let pairing = store.currentPairing
+        var cloud: MacWait?
+        for send in store.outgoing where send.pull == nil && send.pairingFingerprint == pairing {
+            switch send.stopped?.cause {
+            case .account: return .account
+            case .connection: cloud = .cloud
+            default: break
+            }
+        }
+        if PhoneHand.shared.cloudFull { return .storage }
+        if PhoneHand.shared.standing == .missing { return .missing }
+        if let cloud { return cloud }
+        switch bridge.macWord {
+        case .asleep: return .asleep
+        case .closed: return .closed
+        case .restarting: return .restarting
+        case .here: return macContactIsCurrent || isConnecting ? nil : .silent
+        }
     }
 
     var connection: NAPhoneConnection {
+        let wait = interruption
         var transport = NAPhoneConnection.Fact(.holds, "iCloud is carrying our messages")
-        var exchange = NAPhoneConnection.Fact(.waiting, "Not heard from your Mac yet")
-        if pathObserver.isOffline == true {
-            transport = .init(.broken, "You\u{2019}re offline. I\u{2019}ll send when you\u{2019}re back", owner: .network,
-                         lever: "Reconnect this iPhone to Wi-Fi or cellular data.")
-        } else if bridge.accountFailure != nil {
-            transport = .init(.broken, DeviceSyncAccountFailure.phoneMessage, owner: .iCloudAccount,
-                         lever: "Open Settings \u{203A} Apple Account on this iPhone and finish signing in to iCloud.")
-        } else if bridge.available, let lastSeenAt, macContactIsCurrent {
-            exchange = .init(.holds, "Heard from your Mac \(lastSeenAt.formatted(date: .omitted, time: .shortened))")
-        } else if isConnecting {
-            transport = .init(.waiting, "Finding your Mac\u{2026}")
-        } else if bridge.available || pairingStore?.isPaired == true {
-            let heard = lastSeenAt.map { " Last heard \($0.formatted(date: .abbreviated, time: .shortened))." } ?? ""
-            exchange = .init(.waiting, "Waiting to hear from your Mac", owner: .personOnMac,
-                         lever: "Open NativeAgent on your Mac and keep it awake." + heard)
-            if !bridge.available {
-                transport = .init(.waiting, "iCloud isn\u{2019}t connecting", owner: .network,
-                                 lever: "Check this iPhone\u{2019}s connection, then refresh.")
-            }
-        } else if pairingStore?.isICloudSigned == true {
-            transport = .init(.broken, AliveConnection.noICloud, owner: .iCloudAccount,
-                             lever: "Sign in to iCloud in Settings on this iPhone, with the same Apple Account as your Mac.")
-        } else {
-            transport = .init(.waiting, "Not connected yet; pairing starts it")
+        var exchange = NAPhoneConnection.Fact(.waiting, "I haven’t heard from your Mac yet")
+        if let left = bridge.macWord.line {
+            exchange = .init(.waiting, left, owner: .personOnMac)
+        } else if let lastSeenAt {
+            exchange = .init(macContactIsCurrent ? .holds : .waiting,
+                             "I heard from your Mac \(lastSeenAt.formatted(date: .abbreviated, time: .shortened))")
         }
-        if bridge.pushSubscriptionsReady == false, transport.state == .holds {
-            transport = .init(.waiting, "iCloud can\u{2019}t wake this phone for your Mac\u{2019}s messages; I read them whenever the app opens",
-                         owner: .network, lever: "Nothing to do here: the app registers the wake again each time it opens.")
+        switch wait {
+        case .asleep, .closed, .restarting: exchange.lever = wait?.line
+        case .silent: exchange = MacWait.silent.fact
+        case .some(let wait): transport = wait.fact
+        case nil:
+            if isConnecting && !macContactIsCurrent { transport = .init(.waiting, "Finding your Mac…") }
+            else if !bridge.usesCloudKitDeviceTransport { transport = .init(.waiting, "Pair with your Mac to connect") }
+        }
+        if PhoneAlerts.shared.failed.contains(.messages), transport.state == .holds {
+            transport = .init(.waiting, "iCloud can’t wake this phone for your Mac’s messages. I read them whenever the app opens.",
+                              owner: .network, lever: "I register for alerts each time the app opens.")
         }
         return NAPhoneConnection(pairing: pairingFact, transport: transport, exchange: exchange)
+    }
+
+    var line: String {
+        if let interruption { return interruption.line }
+        let state = connection
+        return state.holds ? "Here" : state.headline.line
     }
 
     func configureICloud() {
@@ -122,7 +143,6 @@ final class PairedMacClient {
     }
 
     func disconnect() {
-        connectionGeneration += 1
         isConnecting = false
         bridge.tearDown()
         refreshConnection()
@@ -141,7 +161,6 @@ final class PairedMacClient {
             transactions: mailboxes.transactions, responses: mailboxes.responses
         )
         try pairingStore.clearPairingForConnectionRepair()
-        connectionGeneration += 1
         isConnecting = false
         bridge.clearMacConfirmationForConnectionRepair()
         bridge.tearDown()
@@ -151,69 +170,19 @@ final class PairedMacClient {
         refreshConnection()
     }
 
-
-    func sendMessage(
-        _ text: String,
-        sessionID: String?,
-        controls: ChatRuntimeControls = .defaults,
-        attachments: [MultimodalAttachment] = [],
-        suppressRemoteUserAppend: Bool = false,
-        replacementAssistantMessageID: UUID? = nil,
-        messageID: String = UUID().uuidString,
-        preparedMessage: BridgeMessage? = nil,
-        expectedPairing: String? = nil,
-        onPrepared: ((BridgeMessage) async throws -> Void)? = nil
-    ) async throws -> String {
-        let metadata = try Self.chatSendMetadata(
-            controls: controls,
-            suppressRemoteUserAppend: suppressRemoteUserAppend,
-            replacementAssistantMessageID: replacementAssistantMessageID
-        )
-        let references = try await Task.detached(priority: .utility) {
-            try attachments.map { attachment in
-                var reference = attachment
-                if reference.type == "audio", reference.utterance != nil {
-                    guard reference.byteSize > 0, reference.byteSize <= ChatAttachmentTypeResolver.fileByteLimit,
-                          let bytes = Data(base64Encoded: reference.base64), bytes.count == reference.byteSize else {
-                        throw NSError(domain: "VoiceNote", code: 3, userInfo: [NSLocalizedDescriptionKey:
-                            "The voice recording is missing or exceeds the 10 MB limit. Record a shorter note."])
-                    }
-                    _ = try MobileLocalStorage.retainRecording(reference)
-                    reference.utterance?.audioReference = nil
-                    reference.path = nil
-                }
-                return reference
-            }
-        }.value
-        let msg = try await bridge.sendChatMessage(
-            id: messageID,
-            text: text,
-            sessionID: sessionID,
-            metadata: metadata,
-            attachments: references,
-            preparedMessage: preparedMessage,
-            expectedPairing: expectedPairing,
-            onPrepared: onPrepared
-        )
-        Task { _ = await self.pollICloudRepliesNow() }
-        return msg.id
-    }
-
     static func chatSendMetadata(
         controls: ChatRuntimeControls,
         suppressRemoteUserAppend: Bool,
-        replacementAssistantMessageID: UUID?
+        replacementAssistantMessageID: UUID?,
+        inHand: InHand? = nil
     ) throws -> [String: String] {
         var metadata = try controls.metadata(transport: "icloud")
+        try inHand?.send(in: &metadata)
         if suppressRemoteUserAppend, let replacementAssistantMessageID {
             metadata["suppressUserAppend"] = "true"
             metadata["replacementAssistantMessageId"] = replacementAssistantMessageID.uuidString
         }
         return metadata
-    }
-
-    func steerChat(sessionID: String, runID: String, text: String) async throws -> Bool {
-        try await iCloudSyncEngine.shared.steerChat(sessionId: sessionID, runId: runID, text: text)
     }
 
     func cancelChat(sessionID: String?, runIDs: [String] = []) async throws {
@@ -227,37 +196,10 @@ final class PairedMacClient {
     }
 
     @discardableResult
-    func observeICloudReplies(onMessage: @escaping (BridgeMessage) -> Void) -> UUID? {
-        return bridge.observeIncomingMessages { [weak self] msg in
-            let generation = self?.connectionGeneration
-            Task { @MainActor in
-                guard self?.connectionGeneration == generation else { return }
-                self?.recordMacConfirmation(at: msg.timestamp)
-            }
-            onMessage(msg)
-        }
-    }
-
-    @discardableResult
-    func observeICloudReplyRejections(onReject: @escaping (ICloudBridgeRejectedMessage) -> Void) -> UUID? {
-        bridge.observeRejectedMessages(onReject: onReject)
-    }
-
-    @discardableResult
-    func observeICloudResyncHints(onHint: @escaping (BridgeMessage) -> Void) -> UUID? {
-        bridge.observeResyncHints(onResync: onHint)
-    }
-
-    @discardableResult
     func pollICloudRepliesNow() async -> Bool {
         let delivered = await bridge.pollIncomingNow()
         refreshConnection()
         return delivered
-    }
-
-    func recordMacConfirmation(at timestamp: Date) {
-        bridge.recordMacConfirmation(at: timestamp)
-        refreshConnection()
     }
 
     func refreshConnection() {
@@ -280,17 +222,35 @@ final class PairedMacClient {
             self?.refreshConnection()
         }
     }
+}
 
+enum MacWait: Equatable, Sendable {
+    case missing, asleep, closed, restarting, silent, offline, account, storage, cloud, unavailable
 
-    func readChatTranscript(sessionID: String?) async -> MacTranscriptRead {
-        let engine = iCloudSyncEngine.shared
-        let sid: String
-        if let sessionID, !sessionID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            sid = sessionID
-        } else {
-            return .unavailable
+    static let updateTitle = "Get the Mac update"
+    var update: URL? { self == .missing ? URL(string: ProductLinks.macApp) : nil }
+
+    var line: String {
+        switch self {
+        case .missing: "I can’t find our chat yet — open NativeAgent 0.6.31 on your Mac while it’s awake and online."
+        case .asleep: "Wake your Mac so I can continue."
+        case .closed: "Open NativeAgent on your Mac so I can continue."
+        case .restarting: "I’ll continue when NativeAgent finishes restarting on your Mac."
+        case .silent: "I’m waiting for your Mac — keep it awake and online with NativeAgent open."
+        case .offline: "I’m offline — reconnect this iPhone to Wi-Fi or cellular data."
+        case .account: DeviceSyncAccountFailure.phoneMessage
+        case .unavailable: "I can’t use iCloud here — check this iPhone’s iCloud settings."
+        case .storage: "I can’t save to iCloud until you free some space."
+        case .cloud: "I’ll check delivery when I can reach iCloud again."
         }
-        await engine.refreshChatTranscriptsSnapshot()
-        return engine.transcriptRead(for: sid)
+    }
+
+    var fact: NAPhoneConnection.Fact {
+        switch self {
+        case .offline: .init(.broken, line, owner: .network)
+        case .account, .storage, .unavailable: .init(.broken, line, owner: .iCloudAccount)
+        case .cloud: .init(.waiting, line, owner: .network)
+        default: .init(.waiting, line, owner: .personOnMac)
+        }
     }
 }

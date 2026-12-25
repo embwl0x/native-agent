@@ -45,7 +45,6 @@ final class ResidentAttention: Sendable {
             return base?.unresolvedQuestion
         }()
         let signals = CognitiveAttentionSignals(
-            terms: base?.terms ?? [:],
             unresolvedQuestion: unresolvedQuestion,
             completionWindow: base?.completionWindow,
             activeTask: snapshot.pursuit?.activeTask ?? base?.activeTask,

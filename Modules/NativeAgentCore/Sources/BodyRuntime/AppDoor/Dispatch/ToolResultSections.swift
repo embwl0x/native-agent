@@ -6,8 +6,11 @@ package enum ToolResultSections {
     package static let pageBudget = 12_000
     package static let largestValue = 24_000
 
-    package static func projection(content: String, value: JSONValue?, budget: Int) throws -> (sections: [Search.Section], textPreviews: [JSONValue]) {
+    package static func projection(content: String, value: JSONValue?, budget: Int) throws -> (sections: [Search.Section], pageStarts: [Int], textPreviews: [JSONValue]) {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
         var sections: [Search.Section] = []
+        var pageStarts = [0], pageBytes = 2
         var textPreviews: [JSONValue] = []
         var previewRoom = budget - 2
         let wholeValueBudget = max(budget, largestValue) - 1_024
@@ -33,7 +36,7 @@ package enum ToolResultSections {
                 if line == nil { try preview(text, path: path, encodedBytes: encoded.utf8.count) }
                 var piece = "", bytes = 2
                 for scalar in text.unicodeScalars {
-                    let cost = ProviderToolResultRecoveryStore.jsonEscapedByteCount(scalar.value)
+                    let cost = scalar.jsonTextBytes
                     if bytes + cost > budget - 1_024, !piece.isEmpty {
                         try append(.string(piece), path: path, line: line)
                         piece = ""; bytes = 2
@@ -60,14 +63,20 @@ package enum ToolResultSections {
             }
             let searchable: String
             if case .string(let text) = value { searchable = text }
-            else { searchable = String(decoding: try JSONEncoder().encode(value), as: UTF8.self) }
-            sections.append((.object(row), searchable, rowBytes + 1))
+            else { searchable = String(decoding: try encoder.encode(value), as: UTF8.self) }
+            if pageBytes + rowBytes + 1 > budget, pageBytes > 2 {
+                pageStarts.append(sections.count)
+                pageBytes = 2
+            }
+            sections.append((.object(row), searchable, pageStarts.count - 1, nil))
+            pageBytes += rowBytes + 1
         }
         func visit(_ value: JSONValue, path: [JSONValue]) throws {
             switch value {
             case .string(let text):
                 try preview(text, path: path, encodedBytes: value.serialize(pretty: false).utf8.count)
                 var start = text.startIndex
+                let first = sections.count
                 var line = 1
                 while let range = text.rangeOfCharacter(from: .newlines, range: start..<text.endIndex) {
                     let end = text[range] == "\r" && range.upperBound < text.endIndex && text[range.upperBound] == "\n"
@@ -79,6 +88,8 @@ package enum ToolResultSections {
                 if start < text.endIndex || line == 1 {
                     try append(.string(String(text[start...])), path: path, line: line)
                 }
+                let total = start < text.endIndex || line == 1 ? line : line - 1
+                for index in first..<sections.count { sections[index].lineCount = total }
             case .array(let values):
                 if values.isEmpty { try append(value, path: path) }
                 for (index, item) in values.enumerated() {
@@ -100,30 +111,16 @@ package enum ToolResultSections {
             }
         }
         try visit(value ?? .string(content), path: [])
-        return (sections, textPreviews)
+        pageStarts.append(sections.count)
+        return (sections, pageStarts, textPreviews)
     }
-
-    package static func queryTerms(_ query: String) -> [String] { query.split(whereSeparator: \.isWhitespace).map(String.init) }
 
     static let matchWindow = 400
     static let contextWindow = 200
     static let pointerFields = 96
 
-    package static func pages(sections projection: [(value: JSONValue, text: String, bytes: Int)], budget: Int) -> [[JSONValue]] {
-        var pages: [[JSONValue]] = [[]]
-        var bytes = 2
-        for section in projection {
-            if bytes + section.bytes > budget, !pages[pages.count - 1].isEmpty {
-                pages.append([]); bytes = 2
-            }
-            pages[pages.count - 1].append(section.value)
-            bytes += section.bytes
-        }
-        return pages
-    }
-
     package struct Search: Sendable {
-        package typealias Section = (value: JSONValue, text: String, bytes: Int)
+        package typealias Section = (value: JSONValue, text: String, page: Int, lineCount: Int?)
         package enum Reading: String, Sendable { case phrase, words }
         package let query: String
         package private(set) var reading = Reading.phrase
@@ -135,11 +132,10 @@ package enum ToolResultSections {
         package private(set) var complete = false
         private var bytes = 2
         private var lastRow: JSONValue?
-        private var wholePage = 0, wholeBytes = 2, wholeHeld = 0
 
         package init(query: String, budget: Int) {
             self.query = query
-            self.words = ToolResultSections.queryTerms(query)
+            self.words = query.split(whereSeparator: \.isWhitespace).map(String.init)
             self.terms = [query.trimmingCharacters(in: .whitespacesAndNewlines)]
             self.budget = budget
         }
@@ -150,7 +146,6 @@ package enum ToolResultSections {
             reading = .words
             terms = words
             pages = [[]]; searched = 0; complete = false; bytes = 2; lastRow = nil
-            wholePage = 0; wholeBytes = 2; wholeHeld = 0
             while !complete, pages.count - 1 <= page { step(projection) }
         }
 
@@ -160,13 +155,7 @@ package enum ToolResultSections {
             var end = start + 1
             while end < projection.count, ToolResultSections.continues(end, projection) { end += 1 }
             searched = end
-            var whole: [Int] = []
-            for index in start..<end {
-                if wholeBytes + projection[index].bytes > budget, wholeHeld > 0 { wholePage += 1; wholeBytes = 2; wholeHeld = 0 }
-                whole.append(wholePage)
-                wholeBytes += projection[index].bytes; wholeHeld += 1
-            }
-            guard let row = ToolResultSections.firstMatch(in: start..<end, projection, terms: terms, sectionPages: whole, budget: budget),
+            guard let row = ToolResultSections.firstMatch(in: start..<end, projection, terms: terms, budget: budget),
                   row.value != lastRow else { return }
             lastRow = row.value
             if bytes + row.bytes > budget, !pages[pages.count - 1].isEmpty {
@@ -185,83 +174,71 @@ package enum ToolResultSections {
         return field(index, "line", in: projection) == field(index - 1, "line", in: projection)
     }
 
-    private static func firstMatch(in unit: Range<Int>, _ projection: [Search.Section], terms: [String], sectionPages: [Int],
+    private static func firstMatch(in unit: Range<Int>, _ projection: [Search.Section], terms: [String],
                                    budget: Int) -> (value: JSONValue, bytes: Int)? {
-        func seam(_ left: Int, _ term: String) -> Bool {
-            guard left >= 0, left + 1 < projection.count, term.count > 1,
-                  let shared = field(left, "path", in: projection), shared == field(left + 1, "path", in: projection)
-            else { return false }
-            let joined = String(projection[left].text.suffix(term.count - 1)) + String(projection[left + 1].text.prefix(term.count - 1))
-            return joined.localizedCaseInsensitiveContains(term)
-        }
-        var lineOffset = 0, previous = 0
-        for index in unit {
-            let text = projection[index].text, count = text.unicodeScalars.count
-            defer { previous = count; lineOffset += count }
-            guard terms.allSatisfy({ text.localizedCaseInsensitiveContains($0) || seam(index - 1, $0) || seam(index, $0) }) else { continue }
-            guard let path = field(index, "path", in: projection) else {
-                return (value: projection[index].value, bytes: size(projection[index].value.objectValue ?? [:], budget) + pointerFields)
-            }
-            let line = field(index, "line", in: projection)
-            let lower = index > unit.lowerBound ? index - 1 : index, upper = min(unit.upperBound - 1, index + 1)
-            var scalars: [Unicode.Scalar] = []
-            for piece in lower...upper { scalars.append(contentsOf: projection[piece].text.unicodeScalars) }
-            if line != nil { while let end = scalars.last, CharacterSet.newlines.contains(end) { scalars.removeLast() } }
-            let base = lineOffset - (lower < index ? previous : 0)
-            let pieceStart = lower < index ? previous : 0
-            let pieceEnd = pieceStart + count
-            let back = lower < index ? terms.map { projection[lower].text.suffix(max(0, $0.count - 1)).unicodeScalars.count }.max() ?? 0 : 0
-            let from = min(pieceStart - back, scalars.count)
-            guard let match = earliest(of: terms, in: scalars, from: from, overlapping: pieceStart..<pieceEnd) else { continue }
-            let window = unit.count == 1 && cost(scalars[...]) <= matchWindow ? 0..<scalars.count : around(match, in: scalars)
-            let piece = match.lowerBound < pieceStart ? lower : match.lowerBound >= pieceEnd ? upper : index
-            var row: [String: JSONValue] = ["path": path, "text": .string(string(scalars[window])),
-                                            "section_page": .int(Int64(sectionPages[piece - unit.lowerBound]))]
-            if let line { row["line"] = line }
-            if line == nil || window != 0..<scalars.count || unit.count > 1 { row["offset"] = .int(Int64(base + window.lowerBound)) }
-            if case .int(let number)? = line {
-                let before = unit.lowerBound - 1
-                if before >= 0, field(before, "path", in: projection) == path, field(before, "line", in: projection) == .int(number - 1) {
-                    let head = before > 0 && continues(before, projection) ? before - 1 : before
-                    row["before"] = .string(edge(lines(head...before, projection), tail: true, budget: contextWindow))
-                }
-                let after = unit.upperBound
-                if after < projection.count, field(after, "path", in: projection) == path, field(after, "line", in: projection) == .int(number + 1) {
-                    row["after"] = .string(edge(lines(after...after, projection), tail: false, budget: contextWindow))
-                }
-            }
-            var bytes = size(row, budget)
-            if bytes > budget - 2 {
-                row["before"] = nil; row["after"] = nil
-                bytes = size(row, budget)
-            }
-            if bytes > budget - 2 {
-                row["path"] = nil
-                row["detail"] = .string("This match's path is too large to show here; section_page reads its whole section.")
-                bytes = size(row, budget)
-            }
-            return (value: .object(row), bytes: bytes)
-        }
-        return nil
-    }
-
-    private static func earliest(of terms: [String], in scalars: [Unicode.Scalar], from: Int, overlapping piece: Range<Int>) -> Range<Int>? {
-        let text = string(scalars[max(0, from)...])
-        var best: Range<Int>?
+        let index = unit.lowerBound
+        let text: String = unit.count == 1 ? projection[index].text : projection[unit].map { $0.text }.joined()
+        var earliest: Range<String.Index>?
         for term in terms {
-            var cursor = text.startIndex, at = max(0, from)
-            while cursor < text.endIndex,
-                  let range = text.range(of: term, options: .caseInsensitive, range: cursor..<text.endIndex, locale: .current),
-                  !range.isEmpty {
-                let lower = at + text.unicodeScalars.distance(from: cursor, to: range.lowerBound)
-                if lower >= min(piece.upperBound, best?.lowerBound ?? piece.upperBound) { break }
-                let upper = lower + text.unicodeScalars.distance(from: range.lowerBound, to: range.upperBound)
-                if upper > piece.lowerBound { best = lower..<max(upper, lower + 1); break }
-                cursor = text.index(after: range.lowerBound)
-                at = lower + text.unicodeScalars.distance(from: range.lowerBound, to: cursor)
+            guard let hit = text.range(of: term, options: .caseInsensitive, locale: .current), !hit.isEmpty else { return nil }
+            if earliest.map({ hit.lowerBound < $0.lowerBound }) ?? true { earliest = hit }
+        }
+        guard let match = earliest else { return nil }
+        guard let path = field(index, "path", in: projection) else {
+            return (value: projection[index].value, bytes: size(projection[index].value.objectValue ?? [:], budget) + pointerFields)
+        }
+        let line = field(index, "line", in: projection)
+        let scalars = text.unicodeScalars
+        var end = scalars.endIndex
+        if line != nil {
+            while end > scalars.startIndex, CharacterSet.newlines.contains(scalars[scalars.index(before: end)]) {
+                end = scalars.index(before: end)
             }
         }
-        return best
+        let window = around(match, in: scalars, end: end)
+        var piece = index
+        if unit.count > 1 {
+            var offset = scalars.distance(from: scalars.startIndex, to: match.lowerBound)
+            while piece + 1 < unit.upperBound {
+                let count = projection[piece].text.unicodeScalars.count
+                guard offset >= count else { break }
+                offset -= count
+                piece += 1
+            }
+        }
+        var row: [String: JSONValue] = ["path": path, "text": .string(String(scalars[window])),
+                                        "section_page": .int(Int64(projection[piece].page))]
+        row["section"] = .int(Int64(piece + 1))
+        if let line {
+            row["line"] = line
+            row["line_count"] = projection[piece].lineCount.map { .int(Int64($0)) }
+        }
+        if line == nil || window != scalars.startIndex..<end || unit.count > 1 {
+            row["offset"] = .int(Int64(scalars.distance(from: scalars.startIndex, to: window.lowerBound)))
+            row["length"] = .int(Int64(scalars.count))
+        }
+        if case .int(let number)? = line {
+            let before = unit.lowerBound - 1
+            if before >= 0, field(before, "path", in: projection) == path, field(before, "line", in: projection) == .int(number - 1) {
+                let head = before > 0 && continues(before, projection) ? before - 1 : before
+                row["before"] = .string(edge(lines(head...before, projection), tail: true, budget: contextWindow))
+            }
+            let after = unit.upperBound
+            if after < projection.count, field(after, "path", in: projection) == path, field(after, "line", in: projection) == .int(number + 1) {
+                row["after"] = .string(edge(lines(after...after, projection), tail: false, budget: contextWindow))
+            }
+        }
+        var bytes = size(row, budget)
+        if bytes > budget - 2 {
+            row["before"] = nil; row["after"] = nil
+            bytes = size(row, budget)
+        }
+        if bytes > budget - 2 {
+            row["path"] = nil
+            row["detail"] = .string("This match's path is too large to show here; section_page reads its whole section.")
+            bytes = size(row, budget)
+        }
+        return (value: .object(row), bytes: bytes)
     }
 
     private static func lines(_ pieces: ClosedRange<Int>, _ projection: [Search.Section]) -> [Unicode.Scalar] {
@@ -270,10 +247,6 @@ package enum ToolResultSections {
         while let end = scalars.last, CharacterSet.newlines.contains(end) { scalars.removeLast() }
         return scalars
     }
-
-    private static func cost(_ scalar: Unicode.Scalar) -> Int { ProviderToolResultRecoveryStore.jsonEscapedByteCount(scalar.value) }
-
-    private static func cost(_ scalars: ArraySlice<Unicode.Scalar>) -> Int { scalars.reduce(0) { $0 + cost($1) } }
 
     private static func string(_ scalars: ArraySlice<Unicode.Scalar>) -> String {
         var view = String.UnicodeScalarView()
@@ -285,20 +258,21 @@ package enum ToolResultSections {
         ((try? JSONValue.object(row).serialize(pretty: false))?.utf8.count ?? budget) + 2
     }
 
-    private static func around(_ match: Range<Int>, in scalars: [Unicode.Scalar]) -> Range<Int> {
+    private static func around(_ match: Range<String.Index>, in scalars: String.UnicodeScalarView,
+                               end: String.Index) -> Range<String.Index> {
         var lower = match.lowerBound, upper = match.lowerBound, spent = 0
-        func take(_ index: Int) -> Bool {
-            let next = spent + cost(scalars[index])
+        func take(_ index: String.Index) -> Bool {
+            let next = spent + scalars[index].jsonTextBytes
             guard next <= matchWindow else { return false }
             spent = next
             return true
         }
-        while upper < min(match.upperBound, scalars.count), take(upper) { upper += 1 }
+        while upper < min(match.upperBound, end), take(upper) { upper = scalars.index(after: upper) }
         var growing = true
         while growing {
             growing = false
-            if lower > 0, take(lower - 1) { lower -= 1; growing = true }
-            if upper < scalars.count, take(upper) { upper += 1; growing = true }
+            if lower > scalars.startIndex, take(scalars.index(before: lower)) { lower = scalars.index(before: lower); growing = true }
+            if upper < end, take(upper) { upper = scalars.index(after: upper); growing = true }
         }
         return lower..<upper
     }
@@ -306,7 +280,7 @@ package enum ToolResultSections {
     private static func edge(_ scalars: [Unicode.Scalar], tail: Bool, budget: Int) -> String {
         var kept = 0, spent = 0
         while kept < scalars.count {
-            let next = spent + cost(scalars[tail ? scalars.count - 1 - kept : kept])
+            let next = spent + scalars[tail ? scalars.count - 1 - kept : kept].jsonTextBytes
             guard next <= budget else { break }
             spent = next; kept += 1
         }

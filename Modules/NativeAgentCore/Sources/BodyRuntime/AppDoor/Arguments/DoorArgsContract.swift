@@ -19,7 +19,7 @@ struct DoorArgsContract: Sendable {
         self.names = names
         self.references = references
         bytes = try! schema.serializedData(pretty: false)
-        self.schema = try! JSONValue.parse(bytes)
+        self.schema = schema
     }
 
     init(fields: [DoorFieldDescriptor], constraints: [String: JSONValue],

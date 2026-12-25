@@ -9,8 +9,6 @@ public final class SenseDoorViews: Sendable {
     public struct View: Sendable {
         public let page: NativePage
         public let record: SenseRecord
-        fileprivate let makeSource: @Sendable () -> any SenseSourceProvider
-        public var source: any SenseSourceProvider { makeSource() }
         public let scope: String
         public let materialRef: String?
         public let readInput: [String: JSONValue]
@@ -36,21 +34,15 @@ public final class SenseDoorViews: Sendable {
         views.withLock { views in views.removeAll { $0.page.corner == corner && $0.scope == scope } }
     }
 
-    public func remember(_ page: NativePage, record: SenseRecord, source: any SenseSourceProvider, scope: String,
+    public func remember(_ page: NativePage, record: SenseRecord, scope: String,
                          materialRef: String?, readInput: [String: JSONValue], capturedMaterial: SenseMaterial? = nil,
                          fullPage: NativePage? = nil, growthCheck: (@Sendable () -> String?)? = nil, turn: Turn?) {
         let turnCheck = CapabilityLifecycle.turnWriteCheck(turn)
-        let source: any SenseSourceProvider = (source as? DoorSource)?.fresh() ?? source
-        let makeSource: @Sendable () -> any SenseSourceProvider = {
-            if let door = source as? DoorSource { return door.fresh() }
-            return source
-        }
         views.withLock { views in
             views.removeAll { $0.page.address == page.address && $0.record.id == record.id && $0.scope == scope }
             views.append(View(
                 page: page,
                 record: record,
-                makeSource: makeSource,
                 scope: scope,
                 materialRef: materialRef,
                 readInput: readInput,

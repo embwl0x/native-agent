@@ -15,7 +15,7 @@ struct BotRunOnceArgs: StandingBotArgs {
     }
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        id = try door.string(Self.idField)!
+        id = try door.thingID(Self.idField) ?? ""
         question = try door.string(Self.questionField)
     }
 }

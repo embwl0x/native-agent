@@ -2,6 +2,7 @@ import Synchronization
 import Foundation
 import Darwin
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `NativeOAuthFlow.swift` | Checked sign-in ownership and setup-token persistence off the UI actor; browser presentation uses its platform port |
 
@@ -14,10 +15,7 @@ public struct OAuthFlowResult: Sendable {
 
 public enum NativeOAuthFlow {
     public static func normalizedSetupToken(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: " ", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\t", with: "")
+        raw.filter { !$0.isWhitespace }
     }
     @concurrent public nonisolated static func saveAnthropicSetupToken(_ raw: String, dataRoot: URL) async -> String? {
         let t = normalizedSetupToken(raw)
@@ -28,7 +26,7 @@ public enum NativeOAuthFlow {
             let providersDir = dataRoot.appendingPathComponent("providers", isDirectory: true)
             let path = providersDir.appendingPathComponent("anthropic_oauth_direct.json")
             try FileManager.default.createDirectory(at: providersDir, withIntermediateDirectories: true)
-            let now = ISO8601DateFormatter().string(from: Date())
+            let now = NativeTimestampFormat.plainZulu(Date())
             let payload: [String: Any] = [
                 "access_token": t,
                 "auth_mode": "oauth",
@@ -54,24 +52,21 @@ public enum NativeOAuthFlow {
     ) async throws -> OAuthFlowResult {
         try Task.checkCancellation()
         let root = dataRoot ?? PersistenceCore.defaultDataRoot()
-        if normalizedOAuthProviderId(providerId) == "xai_oauth_direct" {
-            return try await startXAIOAuthFlow(platform: platform, dataRoot: root)
+        guard let authority = OAuthSignInAttempts.Authority(providerId: providerId) else {
+            return OAuthFlowResult(ok: false, error: "Unknown OAuth provider id: \(providerId)")
         }
-
-        if providerId == "openai_oauth_direct" {
-            return try await startOpenAILoopbackFlow(platform: platform, dataRoot: root)
+        return try await signInAttempts.run(authority: authority, dataRoot: root) { attempt in
+            switch authority {
+            case .xAI: return try await startXAIOAuthFlow(platform: platform, dataRoot: root, attempt: attempt)
+            case .chatGPT: return try await startOpenAILoopbackFlow(platform: platform, dataRoot: root, attempt: attempt)
+            case .anthropic: return try await startAnthropicFlow(platform: platform, dataRoot: root, attempt: attempt)
+            }
         }
+    }
 
-        let config: ProviderOAuthConfig
-        switch providerId {
-        case "anthropic_oauth_direct": config = .anthropic
-        default:
-            return OAuthFlowResult(ok: false,
-                error: "Unknown OAuth provider id: \(providerId)")
-        }
-
-        let attempt = signInAttempts.begin(authority: .anthropic, dataRoot: root)
-        defer { signInAttempts.finish(attempt) }
+    private static func startAnthropicFlow(platform: any NativeOAuthPlatformPort.Type, dataRoot root: URL,
+                                           attempt: OAuthSignInAttempts.Attempt) async throws -> OAuthFlowResult {
+        let config = ProviderOAuthConfig.anthropic
         let pkce = PKCE.generate()
         let state = pkce.verifier
 
@@ -90,7 +85,7 @@ public enum NativeOAuthFlow {
         do {
             callbackURL = try await platform.runAuthSession(
                 authURL: authURL,
-                providerId: providerId
+                providerId: "anthropic_oauth_direct"
             )
         } catch where platform.isCanceledLogin(error) {
             throw CancellationError()
@@ -169,41 +164,52 @@ final class OAuthSignInAttempts: Sendable {
         }
     }
 
-    struct Attempt {
+    struct Attempt: Sendable {
         let key: Key
         let id: UUID
     }
 
-    private let current = Mutex<[Key: UUID]>([:])
+    private typealias Run = (id: UUID, task: Task<OAuthFlowResult, Error>)
+    private let current = Mutex<[Key: Run]>([:])
 
-    func begin(authority: Authority, dataRoot: URL) -> Attempt {
+    func run(authority: Authority, dataRoot: URL,
+             operation: @escaping @Sendable (Attempt) async throws -> OAuthFlowResult) async throws -> OAuthFlowResult {
         let attempt = Attempt(key: Key(authority: authority, dataRoot: dataRoot), id: UUID())
-        current.withLock { current in current[attempt.key] = attempt.id }
-        return attempt
-    }
-
-    func finish(_ attempt: Attempt) {
-        current.withLock { current in
-            if current[attempt.key] == attempt.id { current[attempt.key] = nil }
+        let task = current.withLock { current -> Task<OAuthFlowResult, Error>? in
+            guard current[attempt.key] == nil else { return nil }
+            let task = Task {
+                try Task.checkCancellation()
+                return try await operation(attempt)
+            }
+            current[attempt.key] = (attempt.id, task)
+            return task
         }
+        guard let task else { return OAuthFlowResult(ok: false, error: "Sign-in is already in progress.") }
+        defer {
+            current.withLock { current in
+                if current[attempt.key]?.id == attempt.id { current[attempt.key] = nil }
+            }
+        }
+        return try await withTaskCancellationHandler {
+            let result = try await task.value
+            if !result.ok, task.isCancelled { throw CancellationError() }
+            return result
+        } onCancel: { task.cancel() }
     }
 
     func commit(_ attempt: Attempt, write: () throws -> Void) throws {
         try current.withLock { current in
-            guard current[attempt.key] == attempt.id, !Task.isCancelled else {
-                throw NSError(domain: "NativeOAuthFlow", code: -23, userInfo: [
-                    NSLocalizedDescriptionKey: "Sign-in was canceled or superseded. Start sign-in again."
-                ])
-            }
+            guard current[attempt.key]?.id == attempt.id, !Task.isCancelled else { throw CancellationError() }
             try write()
         }
     }
 
     func clear(authority: Authority, dataRoot: URL, remove: () -> Bool) -> Bool {
         let key = Key(authority: authority, dataRoot: dataRoot)
-        return current.withLock { current in
-            current[key] = nil
-            return remove()
+        let (pending, cleared) = current.withLock { current in
+            (current.removeValue(forKey: key)?.task, remove())
         }
+        pending?.cancel()
+        return cleared
     }
 }

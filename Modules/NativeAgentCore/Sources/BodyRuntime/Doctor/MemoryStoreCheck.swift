@@ -77,8 +77,7 @@ public struct MemoryStoreCheck: DoctorCheck {
                 status: "fail",
                 detail: "Memory store warning(s): \(warnings.joined(separator: ", ")).",
                 human_action: """
-                    Open Trust → Advanced → Backups, select a verified backup containing memory/memory.sqlite, then choose Restore → Restore \
-                    backup.
+                    Open Trust → Your data → Copies of me, open one from before this, then choose Go back to this.
                     """,
                 ask: .permission
             )

@@ -1,9 +1,8 @@
 import Foundation
-import CryptoKit
-import zlib
 import Darwin
 import PersistenceCore
 import NativeAgentCore
+import NativeAgentShared
 // Blueprint: | `SenseHelperProcess+Material.swift` | Bounded file and package material conversion for the existing sense helper |
 
 extension SenseHelperProcess {
@@ -49,7 +48,7 @@ extension SenseHelperProcess {
                     sourceBytes = data.count
                 }
             }
-            let version = "sha256:" + SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let version = "sha256:" + SHA256Hex.of(data)
             return (.object(["kind": .string("file"), "path": .string(url.path), "bytes": .int(Int64(data.count)),
                 "version": .string(version)]),
                 (path: url.path, bytes: sourceBytes, version: version, data: data))
@@ -91,44 +90,20 @@ extension SenseHelperProcess {
 
     private nonisolated static func packageArchive(_ root: URL, dataRoot: URL) throws -> (data: Data, bytes: Int) {
         let files = try ExistingCornersSourceProvider.packageManifest(root).filter(\.isFile).map(\.url)
-        func word<T: FixedWidthInteger>(_ number: T, into data: inout Data) {
-            var value = number.littleEndian
-            withUnsafeBytes(of: &value) { unsafe data.append(contentsOf: $0) }
-        }
-        var archive = Data(), directory = Data(), totalBytes = 0
+        var archive = StoredZip(), totalBytes = 0
         for url in files.sorted(by: { $0.path < $1.path }) {
-            let name = Data(NativeAgentWorkspaceRoot.relativePath(url.path, under: root.path)!.utf8)
-            guard name.count <= Int(UInt16.max), !name.isEmpty,
+            let name = NativeAgentWorkspaceRoot.relativePath(url.path, under: root.path)!
+            guard name.utf8.count <= Int(UInt16.max), !name.isEmpty,
                   url.resolvingSymlinksInPath().path == url.path else {
                 throw SenseFailure(code: "source_denied", message: "Sense document package member changed while reading.")
             }
             let bytes = try boundedFile(url, dataRoot: dataRoot)
             totalBytes += bytes.count
-            let crc = unsafe bytes.withUnsafeBytes {
-                UInt32(unsafe zlib.crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt(bytes.count)))
-            }
-            let offset = UInt32(archive.count), count = UInt32(bytes.count)
-            word(UInt32(0x04034b50), into: &archive)
-            for value in [UInt16(20), 0x0800, 0, 0, 0] { word(value, into: &archive) }
-            word(crc, into: &archive); word(count, into: &archive); word(count, into: &archive)
-            word(UInt16(name.count), into: &archive); word(UInt16(0), into: &archive)
-            archive.append(name); archive.append(bytes)
-            word(UInt32(0x02014b50), into: &directory)
-            for value in [UInt16(20), 20, 0x0800, 0, 0, 0] { word(value, into: &directory) }
-            word(crc, into: &directory); word(count, into: &directory); word(count, into: &directory)
-            word(UInt16(name.count), into: &directory)
-            for _ in 0..<4 { word(UInt16(0), into: &directory) }
-            word(UInt32(0), into: &directory); word(offset, into: &directory); directory.append(name)
-            guard archive.count + directory.count + 22 <= 16 * 1_024 * 1_024 else {
+            archive.add(name, bytes)
+            guard archive.count <= 16 * 1_024 * 1_024 else {
                 throw SenseFailure(code: "input_limit", message: "Sense document package exceeds 16 MiB of ZIP material.")
             }
         }
-        let offset = UInt32(archive.count)
-        archive.append(directory)
-        word(UInt32(0x06054b50), into: &archive)
-        word(UInt16(0), into: &archive); word(UInt16(0), into: &archive)
-        word(UInt16(files.count), into: &archive); word(UInt16(files.count), into: &archive)
-        word(UInt32(directory.count), into: &archive); word(offset, into: &archive); word(UInt16(0), into: &archive)
-        return (archive, totalBytes)
+        return (archive.closed(), totalBytes)
     }
 }

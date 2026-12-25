@@ -97,10 +97,9 @@ public enum NativeAgentWorkspaceRoot {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try fileManager.setAttributes(
-            [.posixPermissions: 0o700],
-            ofItemAtPath: root.path
-        )
+        if (try fileManager.attributesOfItem(atPath: root.path)[.posixPermissions] as? NSNumber)?.intValue != 0o700 {
+            try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
+        }
         return root
     }
 }

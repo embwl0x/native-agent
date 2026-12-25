@@ -42,6 +42,8 @@ public struct ShelfEntry: Codable, Equatable, Sendable, Identifiable {
     public var asked: Bool? = nil
     public var scheduled: Bool? = nil
     public var coverageComplete: Bool? = nil
+    public var coverageGap: ShelfCoverageGap? = nil
+    public var coverageRestoredFrom: Date? = nil
     public var conditionMet: Bool? = nil
     public var conditionNotificationTitle: String? = nil
     struct AgentBrief: Codable, Equatable, Sendable {
@@ -52,8 +54,6 @@ public struct ShelfEntry: Codable, Equatable, Sendable, Identifiable {
     public var sources: [String]? = nil
     public var actualReply: String { reply ?? findings }
     public var runtimeStatus: BotRunStatus { status ?? (runHealth == .failed ? .failed : runHealth == .partial ? .interrupted : .completed) }
-    var completedWithIncompleteCoverage: Bool { runtimeStatus == .completed && runHealth == .partial }
-
 
     public init(id: UUID = UUID(), botId: UUID, briefVersion: Int, runAt: Date,
                 coverageStart: Date, coverageEnd: Date, headline: String, findings: String,

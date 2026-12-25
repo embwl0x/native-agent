@@ -114,15 +114,8 @@ extension CognitiveSubstrate {
 
         _ = decayAffectInMemory(to: now)
 
-        var artifacts = affectCheckpoint()
-        var receipts: [CognitiveReceiptWrite] = []
-        var stagedTimelineEvents: [CognitiveDevelopmentalTimelineEvent] = []
-        if let consolidation = consolidateEmotionalArousalIfDueInMemory(reason: reason, at: now, satisfyWait: satisfyWait) {
-            artifacts.append(contentsOf: consolidation.artifacts)
-            receipts.append(contentsOf: consolidation.receipts)
-            stagedTimelineEvents.append(contentsOf: consolidation.timelineEvents)
-        }
-
+        let consolidation = consolidateEmotionalArousalInMemory(reason: reason, at: now)
+        var receipts = consolidation.receipts
         let nodes = field.snapshot(at: now, configuration: configuration)
         publishAttentionProjection(at: now)
         receipts.append(CognitiveReceiptWrite(
@@ -137,7 +130,7 @@ extension CognitiveSubstrate {
         do {
             try await persistMaintenanceTransition(
                 epoch: mindEpoch, nodes: nodes,
-                artifacts: artifacts,
+                artifacts: affectCheckpoint() + consolidation.artifacts,
                 receipts: receipts,
                 at: now
             )
@@ -154,7 +147,7 @@ extension CognitiveSubstrate {
             await notingPersistence("maintenance") { throw error }
             throw error
         }
-        publishTimelineEvents(stagedTimelineEvents)
+        publishTimelineEvents(consolidation.timelineEvents)
         if persistenceEnabled { await notingPersistence("maintenance") { } }
         return .ran
     }
@@ -163,24 +156,9 @@ extension CognitiveSubstrate {
         guard configuration.enabled else {
             return CognitiveMaintenanceOpportunity(generatedAt: now)
         }
-        var dueReasons: [String] = []
-        var futureDeadlines: [Date] = []
-
-        if configuration.enabled {
-            let consolidationAt = lastEmotionalConsolidationAt?
-                .addingTimeInterval(Self.emotionalConsolidationInterval) ?? now
-            if consolidationAt <= now {
-                dueReasons.append("emotional_consolidation")
-            } else {
-                futureDeadlines.append(consolidationAt)
-            }
-        }
-
-        return CognitiveMaintenanceOpportunity(
-            generatedAt: now,
-            dueReasons: dueReasons,
-            nextMaintenanceAt: dueReasons.isEmpty ? futureDeadlines.min() : now
-        )
+        let due = lastEmotionalConsolidationAt?.addingTimeInterval(Self.emotionalConsolidationInterval) ?? now
+        return CognitiveMaintenanceOpportunity(generatedAt: now,
+            dueReasons: due <= now ? ["emotional_consolidation"] : [], nextMaintenanceAt: max(due, now))
     }
 
     private struct EmotionalConsolidationTransition {
@@ -189,16 +167,7 @@ extension CognitiveSubstrate {
         var timelineEvents: [CognitiveDevelopmentalTimelineEvent]
     }
 
-    private func consolidateEmotionalArousalIfDueInMemory(
-        reason: String,
-        at now: Date,
-        satisfyWait: Bool = false
-    ) -> EmotionalConsolidationTransition? {
-        guard configuration.enabled else { return nil }
-        if !satisfyWait, let last = lastEmotionalConsolidationAt,
-           now.timeIntervalSince(last) < Self.emotionalConsolidationInterval {
-            return nil
-        }
+    private func consolidateEmotionalArousalInMemory(reason: String, at now: Date) -> EmotionalConsolidationTransition {
         let previousTick = lastEmotionalConsolidationAt
         let counts = field.consolidateEmotionalArousal(at: now)
         lastEmotionalConsolidationAt = now

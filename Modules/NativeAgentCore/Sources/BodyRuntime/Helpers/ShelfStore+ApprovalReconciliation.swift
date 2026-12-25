@@ -37,7 +37,7 @@ extension ShelfStore {
     private func reconciling(_ entries: [ShelfEntry], approvals: [String: ApprovalRecord.State], persist: Bool) throws -> [ShelfEntry] {
         return try entries.map { stored in
             let entry = try Self.reconciled(stored, approvals: approvals)
-            if persist, entry != stored { try settleApproval(stored.id, detail: entry.statusDetail ?? "") }
+            if persist, entry.runtimeStatus != stored.runtimeStatus { try settleApproval(stored.id, detail: entry.statusDetail ?? "") }
             return entry
         }
     }

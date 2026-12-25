@@ -122,7 +122,7 @@ public enum AgentBridgeCompletionRouter {
     default: throw DeliveryError.emptyCompletion
     }
     var notificationDiagnostic: String?
-    if verdict != "owed", notifyRequestedResult {
+    if verdict != "owed", notifyRequestedResult, route.kind?.announcesItself != true {
       do { try await deliverRequestedResult() }
       catch {
         notificationDiagnostic = error.localizedDescription
@@ -145,7 +145,7 @@ public enum AgentBridgeCompletionRouter {
       switch artifact.payload {
       case .text(let text): part = .text(text)
       case .attachment(let attachment):
-        part = try AgentContactPart.output(attachment, taskID: "na3.\(route.threadId ?? "").\(route.correlationId ?? "")")
+        part = try AgentContactPart.output(attachment, taskID: "na3.\(route.threadId ?? "").\(route.correlationId ?? "")", here: true)
       }
       return try await tasks().appendCallerResult(part, artifactID: idempotencyKey, route: route)
         ? .accepted : .alreadyAccepted
@@ -227,6 +227,7 @@ public enum AgentBridgeCompletionRouter {
     askingChatClient: (TurnRunner)? = nil
   ) async -> AgentBridgeCompletionDelivery {
     let surface = route.surface.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let notifyRequestedResult = notifyRequestedResult && WorkConversation.handle(route.sessionId) == nil
     let admission: (response: ChatResponse?, priorVerdict: String?, letGo: AgentBridgeCompletionDelivery?)
     do {
       admission = try await lifecycle.deliveryAdmission(deliveryId: deliveryId, requestDigest: requestDigest)
@@ -330,9 +331,9 @@ public enum AgentBridgeCompletionRouter {
     if notifyRequestedResult {
       do {
         guard let response,
-              let session = route.turnSessionId ?? response.sessionId else { throw ReplyCompletionLedger.LifecycleError.responseMissing }
+              let session = (surface == "chat" ? route.sessionId : route.turnSessionId) ?? response.sessionId else { throw ReplyCompletionLedger.LifecycleError.responseMissing }
         try await TurnRunner.retainRequestedResult(dataRoot: lifecycle.dataRoot,
-          sessionId: session, runId: response.runId, deliveryId: "requested-result:" + deliveryId)
+          sessionId: session, runId: response.runId, deliveryId: deliveryId)
       } catch {
         return lifecycleUnavailable(surface: surface, delivery: delivery,
           reason: "requested_result_intent_not_durable:\(error.localizedDescription)")
@@ -415,10 +416,8 @@ public enum AgentBridgeCompletionRouter {
 
     var acceptedCount = 0
     var attempts = 0
-    var rejectedReasons: [String] = []
-    var unknownReasons: [String] = []
-    var preDispatchReasons: [String] = []
-    var lifecycleFailureReason: String?
+    var status = "completed"
+    var failure: String?
     artifactLoop: for artifact in artifacts {
       let verdict: AgentBridgeTransportResult
       do {
@@ -431,8 +430,8 @@ public enum AgentBridgeCompletionRouter {
             idempotencyKey: stableUUID("\(deliveryId):\(artifact.id)"), surface: surface, route: route)
         }
       } catch {
-        lifecycleFailureReason = "\(artifact.kind):delivery_admission_failed:\(error)"
-        break artifactLoop
+        return lifecycleUnavailable(surface: surface, delivery: delivery, acceptedCount: acceptedCount,
+          attempts: attempts, reason: "\(artifact.kind):delivery_admission_failed:\(error)")
       }
       switch verdict {
       case .settled(let delivery):
@@ -444,46 +443,27 @@ public enum AgentBridgeCompletionRouter {
         acceptedCount += artifact.logicalCount
       case .rejected(let reason):
         attempts += 1
-        rejectedReasons.append("\(artifact.kind):\(reason)")
+        status = "rejected"
+        failure = "\(artifact.kind):\(reason)"
         break artifactLoop
       case .preDispatchFailed(let reason):
-        preDispatchReasons.append("\(artifact.kind):\(reason)")
+        status = "failed_pre_dispatch"
+        failure = "\(artifact.kind):\(reason)"
         break artifactLoop
       case .outcomeUnknown(let reason):
-        unknownReasons.append("\(artifact.kind):\(reason)")
+        status = "outcome_unknown"
+        failure = "\(artifact.kind):\(reason)"
         break artifactLoop
       }
     }
 
-    if let lifecycleFailureReason {
-      return lifecycleUnavailable(
-        surface: surface,
-        delivery: delivery,
-        acceptedCount: acceptedCount,
-        attempts: attempts,
-        reason: lifecycleFailureReason
-      )
-    }
-
-    let status: String
-    if !unknownReasons.isEmpty {
-      status = "outcome_unknown"
-    } else if !preDispatchReasons.isEmpty {
-      status = "failed_pre_dispatch"
-    } else if !rejectedReasons.isEmpty {
-      status = "rejected"
-    } else {
-      status = "completed"
-    }
     let result = AgentBridgeCompletionDelivery(
       status: status,
       surface: surface,
       delivery: delivery,
       artifactCount: acceptedCount,
       attempts: attempts,
-      reason: (unknownReasons + preDispatchReasons + rejectedReasons).isEmpty
-        ? nil
-        : (unknownReasons + preDispatchReasons + rejectedReasons).joined(separator: " | ")
+      reason: failure
     )
     do {
       try await lifecycle.recordDelivery(

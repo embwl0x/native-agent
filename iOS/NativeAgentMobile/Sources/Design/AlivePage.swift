@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 import NativeAgentShared
-// Blueprint: | `AlivePage.swift` | The one header law (a tab's root: one row pinned at the top, its title, its line beside it when it fits and under it when not, its controls trailing, the sync notice under it, the list starting a small step below; a pushed page: its title in the list under the navigation bar, the sync notice pinned under the bar), the native list page, its list environment, the shared faces' insets, inks (a failure in the trouble ink) and answer fill, and scroll-edge fades |
+// Blueprint: | `AlivePage.swift` | The one header law (a tab's root: one row pinned at the top, its title, its line beside it when it fits and under it when not, its controls trailing, the sync notice under it, the list starting a small step below; a pushed page: its title in the list under the navigation bar, the sync notice pinned under the bar), the native list page, its list environment, the shared faces' insets and answer fill over the one table of materials, and scroll-edge fades |
 
 
 private struct AliveInListKey: EnvironmentKey { static let defaultValue = false }
@@ -115,15 +115,27 @@ private struct AliveHeaderLine: View {
 
 private struct AliveConnectionLine: View {
     let line: String?
-    @Environment(PairedMacClient.self) private var bridgeClient
+    @Environment(PairedMacClient.self) private var client
+    @State private var showDetail = false
 
     var body: some View {
-        if bridgeClient.connection.holds {
+        if client.connection.holds {
             AliveHeaderLine(line: line, reservesRow: true)
         } else {
-            MacStatusChip(speaksAsAgent: true)
-                .frame(minHeight: AliveMetrics.titleRow, alignment: .leading)
-                .padding(.vertical, (AliveMetrics.lineRow - AliveMetrics.titleRow) / 2)
+            Button { showDetail = true } label: {
+                AliveHeaderLine(line: client.line)
+                    .multilineTextAlignment(.leading)
+                    .frame(minHeight: AliveMetrics.titleRow, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Mac connection: \(client.line)")
+            .padding(.vertical, (AliveMetrics.lineRow - AliveMetrics.titleRow) / 2)
+            .popover(isPresented: $showDetail) {
+                ScrollView { MacStatusDetail().padding(NativeAgentSpacing.lg) }
+                    .frame(minWidth: 240, idealWidth: 300, maxWidth: 300, idealHeight: 360)
+                    .presentationCompactAdaptation(.popover)
+            }
         }
     }
 }
@@ -138,22 +150,6 @@ struct AliveTitleControlLabel: View {
             .frame(width: AliveMetrics.titleRow, height: AliveMetrics.titleRow)
             .aliveGlass(in: Circle(), interactive: true)
             .contentShape(Circle())
-    }
-}
-
-struct AliveTitleControlWord: View {
-    let title: String
-    init(_ title: String) { self.title = title }
-
-    var body: some View {
-        Text(title)
-            .font(.subheadline.weight(.semibold))
-            .foregroundStyle(AlivePalette.text)
-            .lineLimit(1)
-            .padding(.horizontal, NativeAgentSpacing.lg)
-            .frame(minHeight: AliveMetrics.titleRow)
-            .aliveGlass(in: Capsule(), interactive: true)
-            .contentShape(Capsule())
     }
 }
 
@@ -227,6 +223,7 @@ struct AlivePage<Trailing: View, Content: View>: View {
         .scrollContentBackground(.hidden)
         .environment(\.aliveInList, true)
         .faceList()
+        .environment(\.facePage, true)
         .phoneFaceStyle()
     }
 }
@@ -237,11 +234,9 @@ extension FaceStyle {
         return FaceStyle(
             insets: AliveMetrics.rowInsets,
             minimumHeight: NativeAgentMobileTheme.Layout.controlHeight,
-            title: .body.weight(.medium), detail: .subheadline, value: .subheadline.monospacedDigit(),
-            elevation: surface, actionSurface: surface, answer: AlivePalette.needsYouFill,
-            inks: .init(calm: AlivePalette.calm, trouble: AlivePalette.trouble, needsYou: AlivePalette.needsYou,
-                        bad: AlivePalette.trouble),
-            card: { AnyView($0.background(surface, in: RoundedRectangle(cornerRadius: AliveMetrics.faceCardRadius, style: .continuous))) })
+            title: NativeAgentMaterial.rowTitle, detail: NativeAgentMaterial.rowDetail, value: NativeAgentMaterial.rowValue,
+            elevation: surface, actionSurface: surface, answer: NativeAgentMaterial.answer,
+            card: { AnyView($0.background(surface, in: RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous))) })
     }
 }
 

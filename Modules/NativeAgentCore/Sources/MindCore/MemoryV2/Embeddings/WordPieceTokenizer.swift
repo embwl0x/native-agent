@@ -1,6 +1,6 @@
 import Foundation
 
-// Blueprint: | `WordPieceTokenizer.swift` | `WordPieceTokenizer`: bge BERT vocabulary tokenization, greedy subwords and encoded token IDs |
+// Blueprint: | `WordPieceTokenizer.swift` | `WordPieceTokenizer`: bge BERT vocabulary tokenization, greedy subwords, encoded token IDs and the passages a text longer than the model sees is read in |
 
 public final class WordPieceTokenizer: Sendable {
     public let vocab: [String: Int]
@@ -40,6 +40,56 @@ public final class WordPieceTokenizer: Sendable {
     public func encode(_ text: String, maxLength: Int) -> (inputIds: [Int], attentionMask: [Int]) {
         let maxLength = max(0, maxLength)
         let bodyMax = max(0, maxLength - 2)
+        let ids = pieces(text, upTo: bodyMax + 1)
+        var inputIds: [Int] = [clsID] + ids.prefix(bodyMax) + [sepID]
+        var mask = [Int](repeating: 1, count: inputIds.count)
+        while inputIds.count < maxLength {
+            inputIds.append(padID)
+            mask.append(0)
+        }
+        if inputIds.count > maxLength {
+            inputIds = Array(inputIds.prefix(maxLength))
+            mask = Array(mask.prefix(maxLength))
+        }
+        return (inputIds, mask)
+    }
+
+    func length(of text: String, maxLength: Int) -> Int { pieces(text, upTo: maxLength).count }
+
+    func passages(of text: String, maxLength: Int) -> [Range<String.Index>]? {
+        let window = max(1, maxLength - 2), room = max(1, window / 2)
+        guard text.utf8.count > window, pieces(text, upTo: window + 1).count > window else { return [] }
+        var parts: [(range: Range<String.Index>, count: Int)] = []
+        text.enumerateSubstrings(in: text.startIndex..<text.endIndex, options: [.bySentences, .substringNotRequired]) { _, sentence, _, _ in
+            let count = self.pieces(String(text[sentence]), upTo: window + 1).count
+            guard count > window else {
+                if count > 0 { parts.append((sentence, count)) }
+                return
+            }
+            var from = sentence.lowerBound, held = 0
+            text.enumerateSubstrings(in: sentence, options: [.byWords, .substringNotRequired]) { _, _, word, _ in
+                let size = self.pieces(String(text[word]), upTo: window).count
+                if held + size > window, from < word.lowerBound {
+                    parts.append((from..<word.lowerBound, held))
+                    from = word.lowerBound
+                    held = 0
+                }
+                held += size
+            }
+            if held > 0, from < sentence.upperBound { parts.append((from..<sentence.upperBound, held)) }
+        }
+        var passages: [(range: Range<String.Index>, count: Int)] = []
+        for part in parts {
+            if let last = passages.last, last.count + part.count <= room {
+                passages[passages.count - 1] = (last.range.lowerBound..<part.range.upperBound, last.count + part.count)
+            } else {
+                passages.append(part)
+            }
+        }
+        return passages.isEmpty ? nil : passages.map(\.range)
+    }
+
+    private func pieces(_ text: String, upTo limit: Int) -> [Int] {
         var s = String(String.UnicodeScalarView(text.unicodeScalars.compactMap { scalar in
             if CharacterSet.whitespacesAndNewlines.contains(scalar) { return UnicodeScalar(0x20) }
             if scalar.value == 0 || scalar.value == 0xFFFD { return nil }
@@ -57,32 +107,22 @@ public final class WordPieceTokenizer: Sendable {
         func appendWord(_ word: String) {
             guard !word.isEmpty else { return }
             let pieces = word.unicodeScalars.count > 100 ? [unkID] : wordpieceGreedy(word)
-            ids.append(contentsOf: pieces.prefix(bodyMax + 1 - ids.count))
+            ids.append(contentsOf: pieces.prefix(max(0, limit - ids.count)))
         }
         var word = ""
         for scalar in s.unicodeScalars {
             if CharacterSet.whitespacesAndNewlines.contains(scalar) || isPunctuation(scalar) || isChineseCharacter(scalar) {
                 appendWord(word)
                 word = ""
-                if ids.count > bodyMax { break }
+                if ids.count >= limit { break }
                 if !CharacterSet.whitespacesAndNewlines.contains(scalar) { appendWord(String(scalar)) }
-                if ids.count > bodyMax { break }
+                if ids.count >= limit { break }
             } else {
                 word.unicodeScalars.append(scalar)
             }
         }
-        if ids.count <= bodyMax { appendWord(word) }
-        var inputIds: [Int] = [clsID] + ids.prefix(bodyMax) + [sepID]
-        var mask = [Int](repeating: 1, count: inputIds.count)
-        while inputIds.count < maxLength {
-            inputIds.append(padID)
-            mask.append(0)
-        }
-        if inputIds.count > maxLength {
-            inputIds = Array(inputIds.prefix(maxLength))
-            mask = Array(mask.prefix(maxLength))
-        }
-        return (inputIds, mask)
+        if ids.count < limit { appendWord(word) }
+        return ids
     }
 
     private func isPunctuation(_ scalar: Unicode.Scalar) -> Bool {

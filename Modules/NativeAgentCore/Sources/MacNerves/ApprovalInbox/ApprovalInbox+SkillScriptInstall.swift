@@ -29,9 +29,8 @@ extension ApprovalInbox {
                 + "approving installs nothing. Decline leaves it drafted."),
             "payloadPreview": .string(script),
             "payload": .object(["skill": .string(skillID), "name": .string(skill), "digest": .string(digest)]),
-        ]), turn: turn, handsBack: handsBack) { payload in
-            guard case .object(let bound) = payload else { return false }
-            return bound["skill"] == .string(skillID) && bound["digest"] == .string(digest)
+        ]), turn: turn, handsBack: handsBack) { standing in
+            Self.skillScriptInstallBinding(standing).map { $0.skill == skillID && $0.digest == digest } ?? false
         }.record
     }
 

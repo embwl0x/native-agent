@@ -21,6 +21,10 @@ public enum PresentationChoice: Codable, Hashable, Sendable {
     }
 
     public func owner(in replacements: [String: UUID]) -> UUID {
+        Self.owner(of: key, in: replacements)
+    }
+
+    public static func owner(of key: String, in replacements: [String: UUID]) -> UUID {
         replacements[key] ?? StableHash.sha256UUID(utf8: key)
     }
 

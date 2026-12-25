@@ -29,6 +29,7 @@ extension OwnedProgramRunner {
         }
         func normalize(_ value: JSONValue) -> JSONValue {
             let declarations = self.declarations.withLock { $0 }
+            guard !declarations.isEmpty else { return value }
             func project(_ value: JSONValue) -> JSONValue {
                 switch value {
                 case .object(var fields):

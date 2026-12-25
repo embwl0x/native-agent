@@ -26,13 +26,13 @@ extension AgentScreen {
             let wanted = normalized.hasSuffix(".app") ? String(normalized.dropLast(4)) : normalized
             own = await MainActor.run {
                 NSWorkspace.shared.runningApplications.contains { app in
-                    PersonOnlyWindows.isOwnProcess(app.processIdentifier)
+                    PersonOnlyWindows.isOwnProcess(app.pid)
                         && [app.localizedName, app.bundleIdentifier, app.executableURL?.lastPathComponent]
                             .compactMap { $0?.lowercased() }.contains(wanted)
                 }
             }
         } else if tool != "go" {
-            own = await MainActor.run { PersonOnlyWindows.isOwnProcess(NSWorkspace.shared.frontmostApplication?.processIdentifier) }
+            own = await MainActor.run { PersonOnlyWindows.isOwnProcess(NSWorkspace.shared.frontmostApplication?.pid) }
         }
         return own ? WorkspaceMacCall.refusal : nil
     }

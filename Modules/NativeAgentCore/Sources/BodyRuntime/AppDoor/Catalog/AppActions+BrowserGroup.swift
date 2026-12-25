@@ -12,15 +12,25 @@ import MindCore
 extension AppActions {
     static func browserGroup() throws -> [AppAction] {
         try [
-        .fold("browser.status", "browser", read: true),
-        .fold("browser.open_url", "browser"),
-        .fold("browser.read_text", "browser", read: true),
-        .fold("browser.read_links", "browser", read: true),
-        .fold("browser.screenshot", "browser"),
-        .fold("browser.chrome_setup", "browser"),
-        .fold("browser.chrome_status", "browser", read: true),
-        .fold("browser.chrome_snapshot", "browser", read: true),
-    ] + ToolNameAliases.chromeVerbs.filter { $0 != "snapshot" }.map { try AppAction.fold("browser.chrome_" + $0, "browser", read: $0 == "wait"
-        || $0 == "look") }
+        .hosted("browser.status", "browser", answers: BrowserStatus.self, read: true),
+        .hosted("browser.open_url", "browser", answers: BrowserRead.self),
+        .hosted("browser.read_text", "browser", answers: BrowserRead.self, read: true),
+        .hosted("browser.read_links", "browser", answers: BrowserRead.self, read: true),
+        .hosted("browser.screenshot", "browser", answers: BrowserRead.self),
+        .hosted("browser.chrome_setup", "browser", answers: ChromeStatus.self),
+        .hosted("browser.chrome_status", "browser", answers: ChromeStatus.self, read: true),
+        .hosted("browser.chrome_snapshot", "browser", answers: ChromePage.self, read: true, looked: ["captured_at", "snapshot_id"]),
+    ] + ToolNameAliases.chromeVerbs.filter { $0 != "snapshot" }.map {
+        try AppAction.hosted("browser.chrome_" + $0, "browser", answers: chromeAnswers($0), read: $0 == "wait" || $0 == "look")
+    }
+    }
+
+    private static func chromeAnswers(_ verb: String) -> any DoorAnswer.Type {
+        switch verb {
+        case "look": ChromePage.self
+        case "hand_over": TabHandedOver.self
+        case "reload_extension": ChromeReloaded.self
+        default: ChromeActed.self
+        }
     }
 }

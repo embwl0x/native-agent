@@ -1,18 +1,5 @@
 import PersistenceCore
-// Blueprint: | `TelegramStatus.swift` | Telegram connection and voice health, with extensible status coding. |
-
-public struct TelegramVoiceTranscriptionStatus: Codable, Hashable, Sendable {
-    public var enabled: Bool
-    public var backend: String
-    public var model: String
-    public var maxBytes: Int
-    public init(enabled: Bool, backend: String, model: String, maxBytes: Int) {
-        self.enabled = enabled
-        self.backend = backend
-        self.model = model
-        self.maxBytes = maxBytes
-    }
-}
+// Blueprint: | `TelegramStatus.swift` | Telegram connection health, with extensible status coding. |
 
 public struct TelegramStatus: Sendable, Codable, Equatable {
     public var enabled: Bool?

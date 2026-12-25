@@ -8,6 +8,7 @@ extension BrowserClient {
         at runsPath: URL, malformed: any Error = BrowserOperationStoreError.corruptRunsDocument, regularFileOnly: Bool = false
     ) async throws -> (rows: [JSONValue], sourcePresent: Bool) {
         let snapshot = try await readCanonicalSnapshot(at: runsPath, malformed: malformed, regularFileOnly: regularFileOnly)
+        if snapshot.failures.isEmpty { return (snapshot.rows, snapshot.sourcePresent) }
         let rows: [JSONValue] = snapshot.rows.enumerated().map { index, value in
             guard let issue = snapshot.failures[index] else { return value }
             return .object([
@@ -35,6 +36,16 @@ extension BrowserClient {
         func requireValid(_ index: Int) throws {
             if let issue = failures[index] { throw PersistenceCoreError.ioFailure(issue) }
         }
+        func run(id: String) throws -> JSONValue? {
+            if let index = rows.firstIndex(where: { $0.objectValue?["id"]?.stringValue == id }) {
+                try requireValid(index)
+                return rows[index]
+            }
+            for index in failures.keys.sorted() where rows[index].objectValue?["id"]?.stringValue?.isEmpty != false {
+                try requireValid(index)
+            }
+            return nil
+        }
         func isDamaged(_ row: JSONValue) -> Bool { failures.keys.contains { rows[$0] == row } }
         var admissionIssue: String? {
             let issues = uncertainRows.sorted().compactMap { failures[$0] }
@@ -59,7 +70,6 @@ extension BrowserClient {
         do { raw = try JSONValue.parse(data) }
         catch { throw PersistenceCoreError.ioFailure("Cannot decode \(path.path): \(error.localizedDescription); original bytes retained.") }
         guard case .array(var rows) = raw else { throw malformed }
-        let rawRows = try rawArrayRows(data, count: rows.count)
         var identityCounts: [String: Int] = [:]
         var projectionCounts: [String: Int] = [:]
         for value in rows {
@@ -108,15 +118,16 @@ extension BrowserClient {
                 }
             }
         }
+        let rawRows: [Data] = failures.isEmpty ? [] : try rawArrayRows(data, count: rows.count)
         return CanonicalRuns(rows: rows, rawRows: rawRows, failures: failures, uncertainRows: uncertainRows)
     }
 
     private static func rawArrayRows(_ data: Data, count: Int) throws -> [Data] {
-        let bytes = Array(data)
         var rows: [Data] = []
         var depth = 0, start: Int?
         var quoted = false, escaped = false
-        for (index, byte) in bytes.enumerated() {
+        for index in data.indices {
+            let byte = data[index]
             if quoted {
                 if escaped { escaped = false }
                 else if byte == 92 { escaped = true }
@@ -124,7 +135,7 @@ extension BrowserClient {
                 continue
             }
             if depth == 1, byte == 44 || byte == 93 {
-                if let begin = start { rows.append(Data(bytes[begin..<index])); start = nil }
+                if let begin = start { rows.append(data[begin..<index]); start = nil }
                 if byte == 93 { depth -= 1 }
                 continue
             }
@@ -149,7 +160,8 @@ extension BrowserClient {
             }
         }
         guard damaged.isEmpty else { throw BrowserOperationStoreError.corruptRunsDocument }
-        data.append(contentsOf: "\n]\n".utf8)
+        if data.last != 10 { data.append(10) }
+        data.append(contentsOf: "]\n".utf8)
         try DurableFiles.atomicWrite(data, to: runsPath)
     }
 
@@ -222,24 +234,7 @@ extension BrowserClient {
 
     static func canonicalRun(id: String, at path: URL) async throws -> JSONValue? {
         guard !id.isEmpty else { return nil }
-        let rows = try await readCanonicalRuns(at: path).rows
-        guard let row = rows.first(where: { $0.objectValue?["id"]?.stringValue == id }),
-              let status = row.objectValue?["status"]?.stringValue else {
-            try requireIdentifiableRuns(rows)
-            return nil
-        }
-        if status == "unavailable" {
-            throw PersistenceCoreError.ioFailure(row.objectValue?["error"]?.stringValue ?? "Browser run \(id) unavailable")
-        }
-        return row
-    }
-
-    static func requireIdentifiableRuns(_ rows: [JSONValue]) throws {
-        for row in rows where row.objectValue?["status"] == .string("unavailable") {
-            if row.objectValue?["id"]?.stringValue?.isEmpty != false {
-                throw PersistenceCoreError.ioFailure(row.objectValue?["error"]?.stringValue ?? "An unidentified browser run is unavailable")
-            }
-        }
+        return try await readCanonicalSnapshot(at: path).run(id: id)
     }
 
     func withCanonicalRunsLock<T: Sendable>(

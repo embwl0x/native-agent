@@ -2,32 +2,32 @@ import Foundation
 import MindCore
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ToolDispatcher+BotNotebook.swift` | Determine notebook writing access for helper instructions and check it again when writing |
+// Blueprint: | `ToolDispatcher+BotNotebook.swift` | Notes for a helper's notebook, refused only in a turn an untrusted agent steers; a note longer than asked is kept and the answer says so |
 
 extension ToolDispatcher {
-    func standingBotLearn(turn: Turn, surface: String, args: BotLearnArgs, definitions: BotDefinitionStore,
+    func standingBotLearn(turn: Turn, args: BotLearnArgs, definitions: BotDefinitionStore,
                           progress: BotCallProgress) throws -> JSONValue {
-        let (helper, assignment, edit) = try botLearning(args, turn: turn, surface: surface)
+        let (helper, assignment, edit) = try botLearning(args, turn: turn)
         progress.writeStarted = true
         let notes = try definitions.notebook(helper, edit, learnedUnder: assignment).notebook ?? []
-        return .object(["status": .string("ok"), "operation": .string("learned"), "notes": .int(Int64(notes.count)),
-            "detail": .string("Kept. Your notebook holds \(notes.count) notes and is in front of you every time you work.")])
+        let said = ["Kept. Your notebook holds \(notes.count) notes and is in front of you every time you work.", botNoteLong(args.text)]
+        return try BotLearned(detail: said.compactMap { $0 }.joined(separator: " "), noteCount: notes.count).answer(status: "ok")
     }
 }
 
-func botLearning(_ args: BotLearnArgs, turn: Turn, surface: String) throws -> (helper: UUID, assignment: Int, edit: BotNotebookEdit) {
+func botLearning(_ args: BotLearnArgs, turn: Turn) throws -> (helper: UUID, assignment: Int, edit: BotNotebookEdit) {
     guard let helper = turn.workingHelper else {
         throw ToolFailureError("""
             Nothing was kept: bot.learn keeps a note in a helper's own notebook, and only a helper at work calls it. To give a helper a \
             note, use bot.update with fields.notebook.
             """, effects: .none, code: "not_a_helper")
     }
-    try botNotebookUnsteered(turn: turn, surface: surface)
+    try botNotebookUnsteered(turn: turn)
     let note = try botNote(args.text, field: "text")
     return (helper.id, helper.briefVersion, .keep(note, run: turn.run, conversation: turn.session))
 }
 
-func botNotebookEdit(_ settings: BotSettingsFields, turn: Turn, surface: String) throws -> BotNotebookEdit? {
+func botNotebookEdit(_ settings: BotSettingsFields, turn: Turn) throws -> BotNotebookEdit? {
     guard let text = settings.notebook else { return nil }
     guard turn.workingHelper == nil else {
         throw ToolFailureError("""
@@ -36,33 +36,32 @@ func botNotebookEdit(_ settings: BotSettingsFields, turn: Turn, surface: String)
             nextCall: ToolFailureError.call("app", ["action": .string("bot.learn"), "args": .object(["text": .string("<what you learned>")])]),
             code: "helper_keeps_its_own")
     }
-    try botNotebookUnsteered(turn: turn, surface: surface)
+    try botNotebookUnsteered(turn: turn)
     if text.isEmpty { return .clear }
     let note = try botNote(text, field: "fields.notebook")
     return .keep(note, run: turn.run, conversation: turn.session)
 }
 
-func botNotebookWritable(turn: Turn, surface: String) -> Bool {
-    let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-    return steer.sources.isEmpty && steer.elevated.isEmpty
-}
-
-func botNotebookUnsteered(turn: Turn, surface: String) throws {
-    guard botNotebookWritable(turn: turn, surface: surface) else {
+private func botNotebookUnsteered(turn: Turn) throws {
+    guard !turn.untrustedSteering else {
         throw ToolFailureError("""
-            Nothing was kept: this turn carries another agent's steering, and a helper's notebook keeps only what came from work no other \
-            agent steered. Try again from a conversation no other agent is steering.
+            Nothing was kept: an agent the user has not trusted steers this turn, and a helper's notebook keeps nothing from such a turn. \
+            Try again from a conversation it is not steering.
             """, effects: .none, code: "steered_turn")
     }
 }
 
 func botNote(_ text: String?, field: String) throws -> String {
     let note = try botString(text, field: field).trimmingCharacters(in: .whitespacesAndNewlines)
-    guard note.count <= BotDefinition.noteBound else {
-        throw botArgumentError("""
-            A note holds at most \(BotDefinition.noteBound) characters and this one has \(note.count). Keep what would make the next run \
-            better in a sentence or two.
-            """, field: field, accepted: "A nonblank note of at most \(BotDefinition.noteBound) characters.")
+    guard note.count <= BotDefinition.longestNote else {
+        throw botArgumentError("I can’t fit this note (\(note.count) characters) with its date in the notebook.",
+            field: field, accepted: "A nonblank note of at most \(BotDefinition.longestNote) characters.")
     }
     return note
+}
+
+func botNoteLong(_ text: String?) -> String? {
+    let count = text?.trimmingCharacters(in: .whitespacesAndNewlines).count ?? 0
+    return count <= BotDefinition.noteBound ? nil
+        : "This note has \(count) characters where \(BotDefinition.noteBound) are asked for; I kept it whole, and it pushes older notes out sooner."
 }

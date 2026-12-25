@@ -2,84 +2,45 @@ import Foundation
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `SessionRow.swift` | `SessionRenameRow`, `ChatRenameStateMachine`: exactly-once rename settlement |
-
-struct ChatRenameStateMachine: Equatable {
-    enum EndResult: Equatable {
-        case ignored
-        case cancelled
-        case committed(String)
-    }
-
-    var draftTitle = ""
-    private(set) var isRenaming = false
-    private var ended = false
-
-    mutating func begin(title: String) {
-        draftTitle = title
-        isRenaming = true
-        ended = false
-    }
-
-    mutating func submit(currentTitle: String) -> EndResult {
-        let cleaned = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, cleaned != currentTitle else { return finish(.cancelled) }
-        return finish(.committed(cleaned))
-    }
-
-    mutating func cancel() -> EndResult {
-        finish(.cancelled)
-    }
-
-    mutating func focusChanged(isFocused: Bool, currentTitle: String) -> EndResult {
-        guard !isFocused, isRenaming else { return .ignored }
-        return submit(currentTitle: currentTitle)
-    }
-
-    private mutating func finish(_ result: EndResult) -> EndResult {
-        guard !ended else { return .ignored }
-        ended = true
-        isRenaming = false
-        return result
-    }
-}
+// Blueprint: | `SessionRow.swift` | One finish for a conversation rename on submission, focus loss, Escape or disappearance |
 
 struct SessionRenameRow: View {
     let sessionID: String
     let title: String
     let onRenameEnd: (String?) -> Void
-    @State private var renameState = ChatRenameStateMachine()
+    @State private var draftTitle = ""
+    @State private var renaming = false
     @FocusState private var titleFocused: Bool
 
     var body: some View {
-        TextField("Chat name", text: $renameState.draftTitle)
+        TextField("Chat name", text: $draftTitle)
             .textFieldStyle(.plain)
             .font(ShellType.labelSemibold)
             .lineLimit(1)
             .focused($titleFocused)
             .accessibilityIdentifier("chat.sidebar.session.rename.\(sessionID)")
             .faceInput()
-            .onSubmit { endRename(renameState.submit(currentTitle: title)) }
+            .onSubmit { endRename(commit: true) }
             .onKeyPress(.escape) {
-                endRename(renameState.cancel())
+                endRename(commit: false)
                 return .handled
             }
-            .onExitCommand { endRename(renameState.cancel()) }
+            .onExitCommand { endRename(commit: false) }
             .onChange(of: titleFocused) { _, focused in
-                endRename(renameState.focusChanged(isFocused: focused, currentTitle: title))
+                if !focused { endRename(commit: true) }
             }
             .onAppear {
-                renameState.begin(title: title)
+                draftTitle = title
+                renaming = true
                 DispatchQueue.main.async { titleFocused = true }
             }
-            .onDisappear { endRename(renameState.cancel()) }
+            .onDisappear { endRename(commit: false) }
     }
 
-    private func endRename(_ result: ChatRenameStateMachine.EndResult) {
-        switch result {
-        case .ignored: return
-        case .cancelled: onRenameEnd(nil)
-        case .committed(let title): onRenameEnd(title)
-        }
+    private func endRename(commit: Bool) {
+        guard renaming else { return }
+        renaming = false
+        let cleaned = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        onRenameEnd(commit && !cleaned.isEmpty && cleaned != title ? cleaned : nil)
     }
 }

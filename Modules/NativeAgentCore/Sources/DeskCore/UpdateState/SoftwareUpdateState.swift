@@ -3,21 +3,7 @@ import NativeAgentShared
 // Blueprint: | `SoftwareUpdateState.swift` | checked update-notice persistence by offered build: absent, available, stale or byte-preserved unreadable evidence |
 
 public enum SoftwareUpdateState {
-    public enum Unavailability: Equatable, Sendable {
-        case feedNotPublished
-        case notConfigured
-
-        public var message: String { "Automatic updates aren’t available in this build." }
-
-        public var detail: String {
-            switch self {
-            case .feedNotPublished:
-                return SoftwareUpdateSettingsFace.Unavailability.feedNotPublished.detail
-            case .notConfigured:
-                return SoftwareUpdateSettingsFace.Unavailability.notConfigured.detail
-            }
-        }
-    }
+    public typealias Unavailability = SoftwareUpdateSettingsFace.Unavailability
 
     private struct PersistedNotice: Codable, Equatable, Sendable {
         static let schemaVersion = 2
@@ -138,25 +124,15 @@ public enum SoftwareUpdateState {
 
     @concurrent private static func readNotice() async -> NoticeReading {
         guard let value = UserDefaults.standard.object(forKey: persistedNoticeKey) else { return .absent }
-        guard let data = value as? Data else {
-            return .unreadable("Saved update notice has the wrong preference type; preserved unchanged. Run Check for Updates to obtain fresh evidence.")
-        }
-        let notice: PersistedNotice
-        do { notice = try JSONDecoder().decode(PersistedNotice.self, from: data) }
-        catch {
-            return .unreadable(
-                "Saved update notice could not be read: \(error.localizedDescription) Preserved unchanged. Run Check for Updates to obtain fresh evidence.")
-        }
+        let unreadable = NoticeReading.unreadable("I couldn’t read the saved update notice. Check again for the latest version.")
+        guard let data = value as? Data, let notice = try? JSONDecoder().decode(PersistedNotice.self, from: data) else { return unreadable }
         if notice.schemaVersion == 1 { return .legacy }
         guard notice.schemaVersion == PersistedNotice.schemaVersion,
               notice.availableBuild?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false,
               !notice.availableVersion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let url = URL(string: notice.feedURL), url.scheme?.lowercased() == "https",
               let host = url.host, !host.isEmpty,
-              let key = Data(base64Encoded: notice.publicKey), key.count == 32 else {
-            return .unreadable(
-                "Saved update notice has an unsupported or incomplete shape; preserved unchanged. Run Check for Updates to obtain fresh evidence.")
-        }
+              let key = Data(base64Encoded: notice.publicKey), key.count == 32 else { return unreadable }
         return .notice(notice)
     }
 
@@ -183,7 +159,7 @@ public enum SoftwareUpdateState {
             if preferences.data(forKey: persistedNoticeKey) != data { preferences.set(data, forKey: persistedNoticeKey) }
             return .available(label)
         } catch {
-            return .unreadable("Update notice could not be saved: \(error.localizedDescription) Previous evidence preserved.")
+            return .unreadable("I couldn’t save the update notice. Check again for the latest version.")
         }
     }
 

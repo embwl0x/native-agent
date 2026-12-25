@@ -6,11 +6,11 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `AppScriptRunner.swift` | Gated JavaScript host and live argument contracts |
+import Synchronization
+// Blueprint: | `AppScriptRunner.swift` | Gated JavaScript host and live argument contracts, a check reading one view of the door (`viewed`) |
 
 enum AppScriptRunner {
     static let sourceLimit = OwnedProgramRunner.sourceLimit
-    static let actionLimit = OwnedProgramRunner.actionLimit
     typealias Perform = @Sendable ([String: JSONValue], Turn, AppActionExecution) async -> JSONValue
     typealias ScriptError = OwnedProgramRunner.ScriptError
 
@@ -41,27 +41,54 @@ enum AppScriptRunner {
         return nil
     }
 
-    static func run(source: String, preview: Bool, dataRoot: URL, jobStore: AgentJobStore, surface: String, turn: Turn, execution: AppActionExecution,
+    static func run(source: String, preview: Bool, dataRoot: URL, jobStore: AgentJobStore, surface: String, scope: String?, turn: Turn, execution: AppActionExecution,
         perform: @escaping Perform) async -> JSONValue {
         guard source.utf8.count <= sourceLimit else {
             return AppToolExecutor.doorRefusal("script_too_long",
                 "The script is \(source.utf8.count) bytes; the limit is \(sourceLimit). Nothing ran.",
                 remedy: "shorten", "Split it, or read first and act in a shorter script.")
         }
+        if let problem = await unreadField(source: source, dataRoot: dataRoot, turn: turn) {
+            return AppToolExecutor.doorRefusal("answer_field_unknown", problem + " Nothing ran.",
+                remedy: "correct_script", "Read the field the action returns, then send the script again.")
+        }
         let program = OwnedProgram(kind: .script, id: "app-script", version: "1", source: source, entry: .functionBody)
         var run = execution.programExecution(turn: turn, surface: surface, preview: preview)
-        if !preview, turn.partID == nil, let observations = turn[ScriptObservations.self], observations.turnID == turn.id {
-            run.beginScriptRead = { observations.begin(turn: $0, surface: surface) }
+        if !preview, turn.partID == nil {
+            if let observations = turn[ScriptObservations.self], observations.turnID == turn.id {
+                run.beginScriptRead = { observations.begin(turn: $0, surface: surface) }
+            }
+            run.homeRecord = { name in
+                guard let scope else { return nil }
+                let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: execution.invocation, jobs: jobStore)
+                guard case .action(.open(.record(let tool, let input, _))) = await AgentScreen.resolve(
+                    workspace: workspace, name, dataRoot: dataRoot, scope: scope, browserPages: [], locating: true),
+                    let (action, args) = try AppToolExecutor.homeReader(tool, input: input,
+                        catalogue: ActionCatalogue.read(dataRoot: dataRoot, turn: turn)),
+                    action.readOnly(args: args.objectValue ?? [:]) else { return nil }
+                return (Host.binding(action.id, registered: action, checked: action), args)
+            }
         }
         return await OwnedProgramRunner(dataRoot: dataRoot).run(program, input: nil, preview: preview, replay: nil,
             host: Host(call: perform, dataRoot: dataRoot, jobStore: jobStore, execution: execution, catalogTurn: turn),
             execution: run)
     }
 
+    private static func unreadField(source: String, dataRoot: URL, turn: Turn) async -> String? {
+        do {
+            let analysis = try await OwnedProgramRunner(dataRoot: dataRoot).analyze("(function () {" + source + "\n})")
+            return try AppActions.unreadWords(in: analysis, dataRoot: dataRoot, turn: turn)
+        } catch { return nil }
+    }
+
     static func doorInput(id: String, given: [JSONValue], dataRoot: URL = PersistenceCore.defaultDataRoot(),
                           turn: Turn?) -> Result<[String: JSONValue], ScriptError> {
+        doorInput(id: id, given: given) { try AppActions.namedAction(id, dataRoot: dataRoot, turn: turn) }
+    }
+
+    private static func doorInput(id: String, given: [JSONValue], named: () throws -> AppAction?) -> Result<[String: JSONValue], ScriptError> {
         let checked: AppAction?
-        do { checked = try AppActions.namedAction(id, dataRoot: dataRoot, turn: turn) }
+        do { checked = try named() }
         catch { return .failure(ScriptError(reason: "action_catalog_unavailable", detail: """
             The action catalog could not be read: \(error.localizedDescription). Repair its owner before running this call.
             """)) }
@@ -75,9 +102,8 @@ enum AppScriptRunner {
         }
         func argumentFailure(_ reason: String, _ detail: String) -> ScriptError {
             do {
-                let contract = try AppActions.discovery(action).objectValue ?? [:]
                 return ScriptError(reason: reason, detail: detail,
-                    tryInstead: AppActions.callAdvice(action, input: ["args": .null], discovery: contract))
+                    tryInstead: try AppActions.callAdvice(action, input: ["args": .null]))
             } catch {
                 return ScriptError(reason: "action_schema_unavailable", detail: "\(detail) \(error.localizedDescription)")
             }
@@ -121,6 +147,19 @@ enum AppScriptRunner {
     }
 
 
+    final class DoorView: Sendable {
+        private let held = Mutex<ActionCatalogue?>(nil)
+
+        func catalogue(_ read: () throws -> ActionCatalogue) throws -> ActionCatalogue {
+            try held.withLock { held in
+                if let known = held { return known }
+                let made = try read()
+                held = made
+                return made
+            }
+        }
+    }
+
     struct Host: OwnedProgramToolHost, ScriptActionHost {
         static let unwiredReach: @Sendable (String, JSONValue, Turn) async throws -> JSONValue = { operation, _, _ in
             throw SenseFailure(code: "unavailable", message: "The app has not wired reach \(operation).")
@@ -132,6 +171,16 @@ enum AppScriptRunner {
         let jobStore: AgentJobStore
         var execution: AppActionExecution
         var catalogTurn: Turn?
+        var view: DoorView?
+        func viewed() -> any OwnedProgramToolHost {
+            var host = self
+            host.view = DoorView()
+            return host
+        }
+        private func catalogue() throws -> ActionCatalogue {
+            let read = { try ActionCatalogue.read(dataRoot: dataRoot, turn: catalogTurn) }
+            return try view?.catalogue(read) ?? read()
+        }
         func admitModel(turn: Turn?) async throws -> Turn {
             if let admit = execution.admitModel { return try await admit(turn) }
             guard let turn, turn.client != nil, turn.admission != nil else {
@@ -181,10 +230,10 @@ enum AppScriptRunner {
                 entries.sorted().joined(separator: ","),
                 AbilityStore.fileRevision(ManifestSigner(dataRoot: dataRoot).keyPath)]
         }
-        var actionIDs: [String] { get throws { try AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions.map(\.id) } }
+        var actionIDs: [String] { get throws { try ActionCatalogue.read(dataRoot: dataRoot, turn: catalogTurn).actions.map(\.id) } }
         func bindingNames() throws -> @Sendable (String) -> [String] {
-            let actions = try AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions
-            return { AppActions.scriptActionIDs(in: actions, space: $0) }
+            let catalogue = try ActionCatalogue.read(dataRoot: dataRoot, turn: catalogTurn)
+            return { catalogue.scriptActionIDs(space: $0) }
         }
         var floorReasons: Set<String> { AppToolExecutor.doorFloorReasons }
         var scriptKey: String { AppToolExecutor.doorScriptKey }
@@ -192,8 +241,7 @@ enum AppScriptRunner {
             var input: [String: JSONValue] = ["args": .null]
             if let given, given.count == 1 { input["args"] = given[0].value ?? .null }
             if let action = try resolved(id) {
-                return try AppActions.callAdvice(action, input: input,
-                    discovery: AppActions.discovery(action).objectValue ?? [:])
+                return try AppActions.callAdvice(action, input: input)
             }
             let pages = Dictionary(([QuietToolPage.inbox] + QuietToolPage.all).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return try await AppActions.callAdvice(id, input: input, pages: pages, dataRoot: dataRoot,
@@ -208,24 +256,27 @@ enum AppScriptRunner {
             try resolved(id).map(Self.programAction)
         }
         func bindScriptAction(_ id: String) throws -> ScriptActionBinding {
-            let actions: [AppAction] = try id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? []
-                : AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions
-            let lookup = AppActions.actionLookup(id, in: actions)
+            let catalogue = try id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil
+                : ActionCatalogue.read(dataRoot: dataRoot, turn: catalogTurn)
+            let lookup = catalogue?.lookup(id) ?? (registered: nil, checked: nil)
             let name = lookup.checked?.id ?? id
-            let (registered, checked) = name == id ? lookup : AppActions.actionLookup(name, in: actions)
-            return (name, registered.map(Self.programAction), { AppScriptRunner.doorInput(id: name, given: $0, checked: checked) })
+            let (registered, checked) = name == id ? lookup : catalogue?.lookup(name) ?? (registered: nil, checked: nil)
+            return Self.binding(name, registered: registered, checked: checked)
+        }
+        static func binding(_ name: String, registered: AppAction?, checked: AppAction?) -> ScriptActionBinding {
+            (name, registered.map(Self.programAction), { AppScriptRunner.doorInput(id: name, given: $0, checked: checked) })
         }
         func actionAnswerForm(_ value: JSONValue, id: String, given: [JSONValue], read: Bool, flatContinuation: JSONValue?) -> OwnedProgramAnswerForm? {
-            guard let actions = try? AppActions.checkedInventory(dataRoot: dataRoot, turn: catalogTurn).actions else { return nil }
-            let action = AppActions.actionLookup(id, in: actions).checked
+            guard let catalogue = try? ActionCatalogue.read(dataRoot: dataRoot, turn: catalogTurn) else { return nil }
+            let action = catalogue.lookup(id).checked
             guard case .success(let input) = AppScriptRunner.doorInput(id: id, given: given, checked: action) else { return nil }
             return answerForm(value, action: action, input: input, read: read, flatContinuation: flatContinuation)
         }
         func canonicalAction(_ id: String) throws -> String {
-            try AppActions.namedAction(id, dataRoot: dataRoot, turn: catalogTurn)?.id ?? id
+            try catalogue().lookup(id).checked?.id ?? id
         }
         func doorInput(id: String, given: [JSONValue]) -> Result<[String: JSONValue], ScriptError> {
-            AppScriptRunner.doorInput(id: id, given: given, dataRoot: dataRoot, turn: catalogTurn)
+            AppScriptRunner.doorInput(id: id, given: given) { try catalogue().lookup(id).checked }
         }
         func callArgumentsForEvidence(_ id: String, given: [JSONValue]) throws -> [JSONValue] {
             let input = try doorInput(id: id, given: given).get()
@@ -239,7 +290,7 @@ enum AppScriptRunner {
             return kept
         }
         func opensHomeItem(_ input: [String: JSONValue]) -> Bool { AppToolExecutor.opensHomeItem(input) }
-        func secretLine(_ text: String) -> Bool { MacInjectionArgRedaction.namesAppDoorSecretAction(text) }
+        func shownScript(_ source: String) -> String { MacInjectionArgRedaction.shownScript(source) }
         func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence {
             let reply = ToolResult(receipt)
             let fields: [String: JSONValue] = if case .object(let fields) = reply.payload { fields } else { [:] }
@@ -259,7 +310,20 @@ enum AppScriptRunner {
         func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue? {
             ChatTranscriptEvidenceRendering.receiptField(key, in: receipt)
         }
-        func answer(_ receipt: JSONValue) -> JSONValue { ToolResult.stepAnswer(receipt) }
+        func answer(_ receipt: JSONValue) -> JSONValue {
+            let answer = told(ToolResult.stepAnswer(receipt), by: receipt.objectValue?["action"]?.stringValue)
+            guard case .object(var fields) = answer, fields["ability_run"] != nil, ToolResult(receipt).outcome == .succeeded else { return answer }
+            for key in ["ability_run", "calls", "changed", "runs"] { fields[key] = nil }
+            if fields["returned"] != nil { for key in ["landed", "observations"] { fields[key] = nil } }
+            return .object(fields)
+        }
+        private func told(_ answer: JSONValue, by id: String?) -> JSONValue {
+            guard case .object(var fields) = answer, ToolResult.bodyReceiptFields.contains(where: { fields[$0] != nil }),
+                  let form = id.flatMap({ try? resolved($0) })?.answerForm, !form.isOpen else { return answer }
+            let declared = Set(form.names)
+            for key in ToolResult.bodyReceiptFields where !declared.contains(key) { fields[key] = nil }
+            return .object(fields)
+        }
         func perform(_ input: [String: JSONValue], execution program: OwnedProgramExecution) async -> JSONValue {
             guard let turn = program.turn else {
                 return AppToolExecutor.failure("door_unavailable", "An app action needs its originating turn.")
@@ -271,9 +335,8 @@ enum AppScriptRunner {
             }
             execution.valueCall = program.valueIdentity
             execution.valueReach = program.valueReach
-            guard !execution.handsBack else { return await call(input, turn, execution) }
-            let requester = turn.partID.map { "\(PersonaCompiler.agentDisplayName(dataRoot: dataRoot))'s \($0)" }
-            return await call(input, turn.with(\.requester, requester), execution)
+            let reach = program.toolInvocation == nil ? Reach.code(room: program.answerRoom ?? Reach.script) : .mind
+            return await call(input, turn.with(\.reach, reach), execution)
         }
         func recordRefusal(_ result: JSONValue, input: [String: JSONValue], turn: Turn, surface: String) async -> JSONValue {
             await settle {
@@ -286,7 +349,7 @@ enum AppScriptRunner {
             return await fixture.reply(input, execution: execution)
         }
         func resolved(_ id: String) throws -> AppAction? {
-            try AppActions.action(id, dataRoot: dataRoot, turn: catalogTurn)
+            try catalogue().action(id)
         }
         func dependencyShape(_ id: String) throws -> JSONValue? {
             if let action = try resolved(id) { return try AppActions.dependencyContract(action) }
@@ -295,14 +358,13 @@ enum AppScriptRunner {
         func callProblem(_ id: String, given: [OwnedProgram.Calls.Argument], schema ownSchema: JSONValue?) throws -> String? {
             if let problem = AppScriptRunner.namedCallProblem(given) { return problem.detail }
             let action = try resolved(id)
-            guard let schema = try ownSchema ?? action.flatMap({ try AppActions.discovery($0)
-                .objectValue?["args_schema"] }) else { return nil }
+            guard let schema = try ownSchema ?? action.map({ try $0.arguments.projection($0).schema }) else { return nil }
             typealias Argument = OwnedProgram.Calls.Argument
-            func normalize(_ argument: Argument, schema: JSONValue, root: Bool = false) -> Argument {
+            func normalize(_ argument: Argument, schema: JSONValue, root: Bool = false) throws -> Argument {
                 switch argument {
                 case .object(let fields):
                     let fields = if root, ownSchema == nil, let action {
-                        AppActions.boundArguments(action, fields, schema: schema, known: { $0.value }, make: Argument.value,
+                        try AppActions.boundArguments(action, fields, schema: schema, known: { $0.value }, make: Argument.value,
                             accepts: { $0.problem(schema: $1) == nil }).args
                     } else if root { ToolArguments.itemAddress(fields, schema: schema).args }
                     else { fields }
@@ -316,12 +378,12 @@ enum AppScriptRunner {
                     let properties = schema.objectValue?["properties"]?.objectValue ?? [:]
                     for (key, value) in fields where value.value == nil {
                         if root, ownSchema == nil, let action, AppToolExecutor.retainsRawArgumentValues(action) { result[key] = value }
-                        else { result[key] = properties[key].map { normalize(value, schema: $0) } ?? value }
+                        else { result[key] = try properties[key].map { try normalize(value, schema: $0) } ?? value }
                     }
                     return .object(result)
                 case .array(let items):
                     guard let itemSchema = schema.objectValue?["items"], itemSchema.arrayValue == nil else { return argument }
-                    return .array(items.map { normalize($0, schema: itemSchema) })
+                    return .array(try items.map { try normalize($0, schema: itemSchema) })
                 case .value(let value):
                     let wrapper: JSONValue = .object(["type": .string("object"), "properties": .object(["value": schema]), "required": .array([.string(
                         "value")])])
@@ -357,7 +419,7 @@ enum AppScriptRunner {
                     return nil
                 }
             }
-            let checked = normalize(.object(corrected), schema: schema, root: true)
+            let checked = try normalize(.object(corrected), schema: schema, root: true)
             return checked.problem(schema: schema)
         }
         func admitTool(_ id: String, input: [String: JSONValue], execution: OwnedProgramExecution,
@@ -372,6 +434,14 @@ enum AppScriptRunner {
                 throw SenseFailure(code: "unavailable", message: "Program reach needs its originating turn.")
             }
             return try await reach(operation, arguments, turn)
+        }
+        func picture(_ id: String, execution program: OwnedProgramExecution) throws -> LLMContentBlock {
+            guard let shown = program.turn?.execution?.shownPicture(id),
+                  let kept = ProviderToolResultRecoveryStore.picture(shown, dataRoot: dataRoot) else {
+                throw SenseFailure(code: "no_such_picture", message: "No picture \(id) was shown in this turn.")
+            }
+            if execution.localImageSink?.release(shown) == true { program.turn?.execution?.forgetPixels(shown) }
+            return .image(mediaType: kept.mediaType, base64: kept.bytes.base64EncodedString(), name: shown, byteSize: kept.bytes.count)
         }
         func think(messages: [LLMMessage], tools: [String], surface: String?, host: any OwnedProgramHostProfile,
                    execution program: OwnedProgramExecution, purpose: String) async -> OwnedProgramThought {

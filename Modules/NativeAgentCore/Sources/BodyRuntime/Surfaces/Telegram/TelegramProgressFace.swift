@@ -23,7 +23,7 @@ final class TelegramProgressFace {
         let snapshot = await faces.sourceChanged(id: "telegram-progress", epoch: epoch, input: input)
         switch snapshot.status {
         case .ready:
-            if let text = snapshot.face?.sections.flatMap(\.rows).first(where: { $0.id == row })?.title,
+            if let text = snapshot.face?.sections.lazy.flatMap(\.rows).first(where: { $0.id == row })?.title,
                !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return TurnTraceRedactor.redactText(String(text.prefix(3_500)))
             }
@@ -41,7 +41,7 @@ final class TelegramProgressFace {
         return .object([
             "kind": .string("progress"), "phase": .string(state.phase.rawValue),
             "terminal": .bool(state.phase.isTerminal), "replyTextSettled": .bool(replyTextSettled),
-            "action": (state.writing?.line ?? state.currentAction).map(JSONValue.string) ?? .null,
+            "action": (state.writing?.line ?? state.currentAction ?? (state.phase == .working ? state.words : nil)).map(JSONValue.string) ?? .null,
             "delegate": state.delegateName.map(JSONValue.string) ?? .null,
             "elapsed": .double(max(0, (state.endedAt ?? max(now, state.startedAt)).timeIntervalSince(state.startedAt))),
             "sinceMovement": .double(sinceMovement)

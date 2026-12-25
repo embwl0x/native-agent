@@ -5,10 +5,11 @@ import MacNerves
 import NativeAgentCore
 import PersistenceCore
 import MindCore
+import DeskCore
 import CryptoKit
 import ProviderRouting
 import os
-// Blueprint: | `AgentDiscoverySession.swift` | `AgentDiscoveryCandidate`, `AgentDiscoverySession`, `app.installed` |
+// Blueprint: | `AgentDiscoverySession.swift` | `AgentDiscoveryCandidate`, `AgentDiscoverySession`, `app.installed`; nothing is connected before setup is finished |
 
 public struct AgentDiscoveryCandidate: Sendable, Equatable, Identifiable {
     public let name: String
@@ -204,25 +205,25 @@ public actor AgentDiscoverySession {
     }
 
     private func arrived(_ bundles: [AgentPeerDiscovery.Bundle], dataRoot: URL) {
-        let url = dataRoot.appendingPathComponent("agents/installed-apps.json")
-        let baseline = FileManager.default.fileExists(atPath: url.path)
-        guard var seen = baseline ? (try? JSONDecoder().decode(Set<String>.self, from: Data(contentsOf: url))) : [] else {
-            return nativeLog("AgentDiscoverySession: %@ does not read; no app arrivals until it is fixed or removed", url.path)
+        let saved = Kept<Set<String>?>.at(dataRoot.appendingPathComponent("agents/installed-apps.json"), empty: nil, form: .json())
+        let before: Set<String>?
+        do { before = try saved.read() } catch {
+            return nativeLog("AgentDiscoverySession: %@ does not read; no app arrivals until it is fixed or removed", saved.url.path)
         }
-        let before = seen
+        var seen = before ?? []
         for app in MacAppIndex.installed(bundles) {
             guard let id = app.bundleID, let info = app.info else { continue }
             if let sdef = info["OSAScriptingDefinition"] as? String,
                !FileManager.default.fileExists(atPath: app.url.appendingPathComponent("Contents/Resources/" + sdef).path) { continue }
-            guard seen.insert(id + " " + app.version).inserted, baseline else { continue }
-            if case .object(let payload) = app.json { AbilityStore(dataRoot: dataRoot).signal("app.installed", payload) }
+            guard seen.insert(id + " " + app.version).inserted, before != nil else { continue }
+            do { AbilityStore(dataRoot: dataRoot).signal("app.installed", try InstalledApp(app).fields()) }
+            catch { nativeLog("AgentDiscoverySession: %@ arrived, but its record could not be written out: %@", app.name, error.localizedDescription) }
             Attention.post(Happening(.world, subject: "app:" + id, door: "mac:installed",
                 words: id == Bundle.main.bundleIdentifier ? app.name + " installed a new version: " + app.version + "."
                     : app.name + " " + app.version + " arrived on this Mac" + (app.scriptable == true ? "; it can be scripted." : "."),
                 once: "app.installed:" + id + ":" + app.version, signal: "app.installed"), dataRoot: dataRoot)
         }
-        guard seen != before || !baseline else { return }
-        do { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(seen), to: url) }
+        do { try saved.edit { $0 = seen } }
         catch { nativeLog("AgentDiscoverySession: could not keep installed apps: %@", error.localizedDescription) }
     }
 
@@ -302,14 +303,15 @@ public actor AgentDiscoverySession {
         for index in (cached ?? []).indices where ids.contains(cached![index].id) {
             cached![index].setupFailure = detail
         }
-        let failure = SHA256.hash(data: Data(detail.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined()
+        let failure = SHA256Hex.encode(SHA256.hash(data: Data(detail.utf8)).prefix(8))
         for candidate in found {
-            Attention.post(Happening(.body, subject: "agent:" + candidate.id, door: "agents:discovery", who: "self", words: detail,
+            Attention.post(Happening(.world, subject: "agent:" + candidate.id, door: "agents:discovery", words: detail,
                 once: "agent.setup:" + candidate.id + ":" + failure), dataRoot: dataRoot)
         }
     }
 
     private func offer(_ found: [AgentDiscoveryCandidate], dataRoot: URL) {
+        guard NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot) else { return }
         do { try CredentialFileLock.withLock(AgentDiscoveryOffer.url(dataRoot)) {
             let peers = try AgentPeerStore(dataRoot: dataRoot).list()
             var hosts = Set(peers.compactMap { AgentPeerStore.hostRowID($0.endpoint) })
@@ -365,7 +367,7 @@ public actor AgentDiscoverySession {
                         entry.connectedAt = now
                         if let row, row.settingsSupported, row.restartRequired,
                            candidate.foundBy.contains(where: { $0.hasPrefix("process: ") }) {
-                            told.append(Happening(.body, subject: "agent:" + candidate.id, door: "agents:discovery", who: "self",
+                            told.append(Happening(.world, subject: "agent:" + candidate.id, door: "agents:discovery",
                                 words: "\(row.displayName): connector added. Restart: \(row.restartNote)",
                                 once: "agent.restart:" + candidate.id + ":" + (candidate.version ?? "")))
                         }
@@ -373,7 +375,7 @@ public actor AgentDiscoverySession {
                 } else if entry.connectedAt == nil, entry.declinedAt == nil, entry.offeredAt == nil {
                     entry.offeredAt = now; entry.version = candidate.version
                     let place = candidate.foundBy.joined(separator: "; ")
-                    told.append(Happening(.body, subject: "agent:" + candidate.id, door: "agents:discovery", who: "self",
+                    told.append(Happening(.world, subject: "agent:" + candidate.id, door: "agents:discovery",
                         words: "Found \"\(candidate.name)\" on this Mac (\(place)), not connected. Connect: "
                             + (candidate.draft.map { _ in """
                                 agent.recipe_write with the recipe_draft agent.contacts {discover: \"\(candidate.name)\"} shows, then agent.connect
@@ -426,8 +428,8 @@ public actor AgentDiscoverySession {
             }
             offers[id]?.declinedAt = Date()
             try AgentDiscoveryOffer.write(offers, dataRoot)
-            return .object(["status": .string("declined"), "changed": .bool(true), "name": .string(offers[id]!.name),
-                "detail": .string("Decline saved. This agent will not be offered or connected automatically again.")])
+            return try AgentDeclined(name: offers[id]!.name, detail: "Decline saved. This agent will not be offered or connected automatically again.",
+                                     changed: true).answer(status: "declined")
         } } catch { return failed("discovery_decision_save_failed",
             "Discovery decision save failed at \(file.path): \(error.localizedDescription). The decline may have been saved.", effects: "unknown") }
     }

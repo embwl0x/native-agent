@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `TranscriptDocumentView.swift` | `TranscriptDocumentView`: any run of a conversation as one document, telling the things it shows which conversation they belong to; hover bar, sheets, host handle |
+// Blueprint: | `TranscriptDocumentView.swift` | `TranscriptDocumentView`: any run of a conversation as one document, telling the things it shows which conversation they belong to; hover bar, host handle, why the conversation could not be read over what is held of it, with Try again, the talk from above over it, what Escape lets go of once find is closed, and the notices, sheets and speech that end with the conversation they began in |
 
 struct TranscriptDocumentView: View {
     var sessionID: String
@@ -14,32 +14,24 @@ struct TranscriptDocumentView: View {
     var handle: TranscriptDocumentHandle?
 
     @Environment(AppModel.self) private var appModel
-    @Environment(\.sheetRoom) private var room
     @Environment(\.chatStage) private var chatStage
     @State private var model = TranscriptDocumentModel()
 
     var body: some View {
         TranscriptDocumentRepresentable(
             sessionID: sessionID, presentation: presentation, topInset: topInset, bottomInset: bottomInset,
-            floatingLift: floatingLift, pageVisible: chatStage.shown, handle: handle, model: model, appModel: appModel, sent: appModel.chatSent[sessionID] ?? []
+            floatingLift: floatingLift, pageVisible: chatStage.shown, pageLeft: chatStage.left, handle: handle, model: model,
+            appModel: appModel, sent: appModel.chatSent[sessionID] ?? []
         )
+        .modifier(TranscriptSeenFromAbove(above: handle?.above, topInset: topInset, bottomInset: bottomInset))
         .environment(\.transcriptSession, sessionID)
+        .background { TranscriptEscape(sessionID: sessionID, find: handle?.find, above: handle?.above) }
         .overlay(alignment: .topLeading) { TranscriptHoverLayer(model: model) }
         .overlay(alignment: .bottom) {
             TranscriptToastLayer(model: model, handle: handle, bottomInset: bottomInset, floatingLift: floatingLift)
         }
         .overlay(alignment: .top) {
-            if let issue = model.conversationIssue ?? model.commandIssue ?? model.pressIssue {
-                Text(issue).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled)
-                    .padding(NativeAgentShellLayout.plateInsets)
-                    .chatNotice()
-                    .padding(.horizontal, NativeAgentSpacing.md)
-                    .padding(.top, NativeAgentSpacing.md)
-            } else if model.waitingForScript {
-                ChatWaitingLine(text: "Waiting on the transcript… Close this conversation to stop viewing it.")
-            } else if model.waitingForCompleteDocument {
-                ChatWaitingLine(text: "Reading earlier messages… Close this conversation to cancel.")
-            }
+            notices.padding(.top, handle?.find.isOpen == true ? TranscriptFindStrip.room : 0)
         }
         .pageSheet(item: $model.dataMessage) { MessageJSONSheet(message: $0) }
         .pageSheet(item: $model.revising) { revision in
@@ -49,22 +41,40 @@ struct TranscriptDocumentView: View {
                 try await controller.sendRevision(revision, text: text)
             }
         }
-        .sheet(isPresented: Binding(get: { model.openedContact != nil }, set: { if !$0 { model.openedContact = nil } })) {
-            if let contact = model.openedContact {
-                SimpleContactThread(contactID: contact) { model.openedContact = nil }
-                    .frame(minWidth: min(600, room?.width ?? 600), minHeight: min(500, room?.height ?? 500))
-                    .closable { model.openedContact = nil }
-                    .environment(\.pageSheetStage, nil)
-            }
-        }
         .confirmationDialog("Retry this reply?", isPresented: Binding(
-            get: { model.retryRequested }, set: { model.retryRequested = $0 }
+            get: { model.retryRequested && chatStage.shown }, set: { if !chatStage.folded { model.retryRequested = $0 } }
         ), titleVisibility: .visible) {
             Button("Continue from results") { retry(.continueFromResults) }
             Button("Restart turn") { retry(.restartConfirmed) }
             Button("Cancel", role: .cancel) { model.retryRequested = false }
         } message: {
             Text("Restarting can repeat this turn’s effects. Continue uses its recorded results.")
+        }
+    }
+
+    @ViewBuilder private var notices: some View {
+        if let issue = model.conversationIssue {
+            HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.md) {
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
+                    Text(ChatShellCopy.unreadableTitle).font(ShellType.labelSemibold).foregroundStyle(ShellInk.text)
+                    Text(issue).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled)
+                }
+                Button("Try again") { model.controller?.held?.askAgain() }.buttonStyle(.shellPlain).font(ShellType.label)
+            }
+            .padding(NativeAgentShellLayout.plateInsets)
+            .chatNotice()
+            .padding(.horizontal, NativeAgentSpacing.md)
+            .padding(.top, NativeAgentSpacing.md)
+        } else if let issue = model.pressIssue {
+            Text(issue).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled)
+                .padding(NativeAgentShellLayout.plateInsets)
+                .chatNotice()
+                .padding(.horizontal, NativeAgentSpacing.md)
+                .padding(.top, NativeAgentSpacing.md)
+        } else if model.waitingForScript {
+            ChatWaitingLine(text: "Waiting on the transcript… Close this conversation to stop viewing it.")
+        } else if model.waitingForCompleteDocument {
+            ChatWaitingLine(text: "Reading earlier messages… Close this conversation to cancel.")
         }
     }
 
@@ -81,16 +91,23 @@ final class TranscriptDocumentHandle {
     var isAtEnd = true
     var turnLineRides = false
     var latestShown = false
-    @ObservationIgnored weak var controller: TranscriptDocumentController?
+    let find = TranscriptFind()
+    let above = TranscriptFromAbove()
+    @ObservationIgnored weak var controller: TranscriptDocumentController? {
+        didSet { (find.controller, above.controller) = (controller, controller) }
+    }
     @ObservationIgnored var pendingReveal: TranscriptReveal?
     @ObservationIgnored var places: [String: TranscriptPlace] = [:]
 
     init() {}
 
-    func showFind() { controller?.find(.showFindInterface) }
-    func findNext() { controller?.find(.nextMatch) }
-    func findPrevious() { controller?.find(.previousMatch) }
     func goToLatest() { controller?.goToLatest() }
+    func goTo(_ held: InHand) { controller?.goTo(held) }
+
+    func standAtNewest(in session: String, on message: String? = nil) {
+        places[session] = nil
+        if let controller, controller.sessionID == session { controller.standAtNewest(on: message) }
+    }
 
     func reveal(_ asked: TranscriptReveal) {
         pendingReveal = asked
@@ -106,25 +123,30 @@ final class TranscriptDocumentHandle {
 final class TranscriptDocumentModel {
     var conversationIssue: String?
     var pressIssue: String?
-    var commandIssue: String?
-    @ObservationIgnored var commandOperation: String?
     var waitingForScript = true
     var waitingForCompleteDocument = false
     var hover: TranscriptHover?
     var codeCopy: TranscriptCodeCopy?
-    let toasts = ChatToastQueue(displayDuration: 2.5)
+    var openWords: TranscriptOpenHint?
+    let toasts = ChatToastQueue(displayDuration: 2.5, aloud: true)
     var dataMessage: TranscriptMessageReference?
     var revising: TranscriptRevision?
-    var openedContact: String?
     var retryRequested = false
     @ObservationIgnored var retryMessage: String?
     @ObservationIgnored var barHovered = false
     var speechOperation: UUID?
+    var speechStarting: String?
     var ridingHeight: CGFloat = 0
     @ObservationIgnored weak var controller: TranscriptDocumentController?
 
-    func show(_ text: String) {
-        toasts.show(text)
+    func take(_ session: String) {
+        toasts.take(session)
+        dataMessage = nil
+        revising = nil
+        retryRequested = false
+        retryMessage = nil
+        speechOperation = nil
+        speechStarting = nil
     }
 }
 
@@ -140,6 +162,12 @@ struct TranscriptCodeCopy: Equatable {
     var anchor: CGPoint
 }
 
+struct TranscriptOpenHint: Equatable {
+    var says: String
+    var waits: Bool
+    var anchor: CGPoint
+}
+
 private struct TranscriptHoverLayer: View {
     let model: TranscriptDocumentModel
 
@@ -147,6 +175,7 @@ private struct TranscriptHoverLayer: View {
         GeometryReader { _ in
             layers
         }
+        .environment(\.layoutDirection, .leftToRight)
     }
 
     @ViewBuilder private var layers: some View {
@@ -155,12 +184,14 @@ private struct TranscriptHoverLayer: View {
                 BubbleHoverBar(
                     message: hover.message,
                     canRetry: hover.canRetry,
+                    onAsk: model.controller?.hand == nil ? nil : { askAbout(hover.message.id) },
                     onCopy: { model.controller?.copyMessage(hover.message.id) },
                     onRegenerate: { model.controller?.regenerate(hover.message.id) },
                     isReading: model.controller?.isReading(hover.message) == true,
                     onReadAloud: { model.controller?.readAloud(hover.message.id) },
-                    onStopReading: { model.controller?.stopReading() }
+                    onStopReading: { model.controller?.stopReading(hover.message.id) }
                 )
+                .environment(\.layoutDirection, TranscriptDirection.layout)
                 .onHover { hovering in
                     model.barHovered = hovering
                     if !hovering { model.controller?.rehover() }
@@ -170,6 +201,21 @@ private struct TranscriptHoverLayer: View {
             .frame(width: 0, height: 0, alignment: hover.seatsRight ? .topTrailing : .topLeading)
             .offset(x: hover.anchor.x, y: hover.anchor.y)
             .transition(.opacity)
+        }
+        if let open = model.openWords {
+            HStack(spacing: NativeAgentShellLayout.dotGap) {
+                if open.waits { NeedsYouDot() }
+                Text(open.says).font(ShellType.label).foregroundStyle(ShellInk.quiet).lineLimit(1)
+            }
+            .padding(.horizontal, NativeAgentSpacing.sm)
+            .padding(.vertical, NativeAgentSpacing.xs)
+            .houseSurface(in: RoundedRectangle(cornerRadius: NativeAgentRadius.control, style: .continuous))
+            .fixedSize()
+            .frame(width: 0, height: 0, alignment: .topLeading)
+            .offset(x: open.anchor.x, y: open.anchor.y)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(NativeAgentMotion.fade)
         }
         if let code = model.codeCopy {
             Button {
@@ -184,10 +230,39 @@ private struct TranscriptHoverLayer: View {
             .fixedSize()
             .frame(width: 0, height: 0, alignment: .trailing)
             .offset(x: code.anchor.x, y: code.anchor.y)
+            .transition(NativeAgentMotion.fade)
         }
     }
 
+    private func askAbout(_ message: String) {
+        guard let controller = model.controller else { return }
+        controller.askAbout(controller.message(message))
+    }
+}
 
+private struct TranscriptEscape: View {
+    let sessionID: String
+    let find: TranscriptFind?
+    let above: TranscriptFromAbove?
+    @Environment(AppModel.self) private var appModel
+    @Environment(\.chatStage) private var chatStage
+    @Environment(\.pageSheetStage) private var sheets
+
+    var body: some View {
+        if chatStage.shown, sheets?.top == nil {
+            ZStack {
+                if let find, find.isOpen { FaceEscape(holder: find) { hears(in: $0) || find.hasKeys } }
+                if let above, above.isOpen { FaceEscape(holder: above) { hears(in: $0) || above.hasKeys } }
+                if let hand = appModel.hand(in: sessionID), hand.thing != nil { FaceEscape(holder: hand) { hears(in: $0) } }
+            }
+            .accessibilityHidden(true)
+        }
+    }
+
+    private func hears(in window: NSWindow) -> Bool {
+        guard let text = window.firstResponder as? NSTextView, text.isEditable else { return true }
+        return ComposerEditor.standing(in: window, for: sessionID)?.isTypedIn == true
+    }
 }
 
 private struct TranscriptToastLayer: View {
@@ -205,7 +280,7 @@ private struct TranscriptToastLayer: View {
                     NoticePill(text: toast)
                 }
                 .padding(.bottom, bottomInset + NativeAgentSpacing.sm + floating)
-                .transition(NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottom))
+                .transition(NativeAgentMotion.pop(reduceMotion: reduceMotion, anchor: .bottom))
             }
         }
         .animation(Animation.respecting(NativeAgentMotion.crossfade, reduceMotion: reduceMotion), value: toast)
@@ -225,10 +300,11 @@ private struct TranscriptDocumentRepresentable: NSViewRepresentable {
     let bottomInset: CGFloat
     let floatingLift: CGFloat
     let pageVisible: Bool
+    let pageLeft: Bool
     let handle: TranscriptDocumentHandle?
     let model: TranscriptDocumentModel
     let appModel: AppModel
-    let sent: [SendRequest]
+    let sent: [SentMessage]
 
     func makeCoordinator() -> TranscriptDocumentController {
         TranscriptDocumentController(model: model)
@@ -245,7 +321,8 @@ private struct TranscriptDocumentRepresentable: NSViewRepresentable {
     func updateNSView(_ view: TranscriptDocumentScrollView, context: Context) {
         context.coordinator.update(
             sessionID: sessionID, presentation: presentation, topInset: topInset, bottomInset: bottomInset,
-            floatingLift: floatingLift, pageVisible: pageVisible, environment: context.environment, appModel: appModel, handle: handle, sent: sent
+            floatingLift: floatingLift, pageVisible: pageVisible, pageLeft: pageLeft, environment: context.environment, appModel: appModel,
+            handle: handle, sent: sent
         )
     }
 
@@ -258,9 +335,14 @@ struct TranscriptReveal: Equatable {
     var session: String
     var message: String
     var passage: String?
+    var spot: TranscriptFindSpot? = nil
+    var held: InHand? = nil
+    var depth: CGFloat? = nil
+    var readAnswer = false
+    var answerTurn: String? = nil
 }
 
-struct TranscriptPlace: Equatable {
+struct TranscriptPlace: Equatable, Codable {
     var message: String
     var line: TranscriptReaderCore.Place
     var openingMessageID: String
@@ -298,7 +380,7 @@ struct TranscriptReviseSheet: View {
                             do { try await send(text); close() } catch { failure = error.localizedDescription }
                         }
                     }
-                        .buttonStyle(.shellProminent)
+                        .buttonStyle(.nativeAgentMain)
                         .keyboardShortcut(.defaultAction)
                         .disabled(sending || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             || text.trimmingCharacters(in: .whitespacesAndNewlines) == revision.text.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -313,5 +395,4 @@ struct TranscriptMessageReference: Identifiable, Equatable {
     var session: String
     var id: String
     var role: String
-    var action: MessageActionFace?
 }

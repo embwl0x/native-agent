@@ -1,3 +1,4 @@
+import NativeAgentShared
 import MindCore
 import Foundation
 import NativeAgentCore
@@ -30,11 +31,10 @@ public actor TurnAdmission {
     }
     private var active: [String: UUID] = [:]
     private var waiting: [String: [Waiter]] = [:]
+    private var registering: [String: [ScopedWaiter]] = [:]
     private var capacityWaiters: [UUID: ScopedWaiter] = [:]
     private var backlog: [String: [String]] = [:]
     private var restoring = true
-    private var restorationFailure: String?
-    private var sessionRestorationFailures: [String: String] = [:]
     private var heldWhileRestoring: [UUID: ScopedWaiter] = [:]
     private var executingRoots: [UUID: String] = [:]
     private var residentTransitions: Set<String> = []
@@ -91,10 +91,6 @@ public actor TurnAdmission {
     public struct Full: LocalizedError {
         public var errorDescription: String? { "This chat has too many waiting turns. No new turn was started." }
     }
-    public struct RestorationUnavailable: LocalizedError {
-        public let detail: String
-        public var errorDescription: String? { detail }
-    }
 
     public func run<T>(dataRoot: URL, sessionID: String?, arrival: TurnArrival, runID: String? = nil, waitForCapacity: Bool = false,
                        isolation: isolated (any Actor)? = #isolation,
@@ -107,7 +103,7 @@ public actor TurnAdmission {
                 completion: try turn.rows.codexCompletion.map { try JSONValue.fromEncodable($0) },
                 queryUserMessage: turn.queryUserMessage, threadKind: turn.rows.threadKind, ownedSessionID: turn.rows.ownedSessionID,
                 questionRunID: turn.rows.questionRunID, verifiedSessionID: turn.verifiedSessionID,
-                attribution: turn.messageAttribution)
+                attribution: turn.messageAttribution, inHand: turn.rows.inHand, fresh: arrival.fresh ? true : nil)
         } else { turn.rows.hiddenInput = nil }
         switch try await admit(dataRoot: dataRoot, sessionID: sessionID, runID: runID, waitForCapacity: waitForCapacity, arrival: arrival, turn: turn) {
         case .steered(let reading): return .steered(reading)
@@ -180,23 +176,12 @@ public actor TurnAdmission {
     }
 
     public func restore(sessionID: String, runs: [String]) {
-        sessionRestorationFailures[sessionID] = nil
-        let known = backlog[sessionID] ?? []
-        let added = known + runs.filter { !known.contains($0) }
-        backlog[sessionID] = added.isEmpty ? nil : added
+        var known = Set(backlog[sessionID] ?? [])
+        for run in runs where known.insert(run).inserted { backlog[sessionID, default: []].append(run) }
     }
 
     public func restorationComplete() {
         restoring = false
-        restorationFailure = nil
-        let held = heldWhileRestoring.values
-        heldWhileRestoring.removeAll()
-        for continuation in held { continuation.resume() }
-    }
-
-    public func restorationFailed(_ detail: String, sessionID: String? = nil) {
-        if let sessionID { sessionRestorationFailures[sessionID] = detail }
-        else { restorationFailure = detail }
         let held = heldWhileRestoring.values
         heldWhileRestoring.removeAll()
         for continuation in held { continuation.resume() }
@@ -223,17 +208,22 @@ public actor TurnAdmission {
     private func acquire(_ key: String, id: UUID, runID: String?, waitForCapacity: Bool,
                          arrival: TurnArrival?, turn: Turn, dataRoot: URL) async throws -> Steered? {
         try Task.checkCancellation()
-        if let detail = sessionRestorationFailures[key] { throw RestorationUnavailable(detail: detail) }
+        let ticket = arrival?.registered.map { _ in ScopedWaiter() }
+        if let ticket {
+            let first = registering[key] == nil
+            registering[key, default: []].append(ticket)
+            arrival?.registered?.resume()
+            if !first { await ticket.park() }
+        }
+        defer { if let ticket { registered(ticket, in: key) } }
+        try Task.checkCancellation()
         while restoring, !(runID.map { backlog[key]?.contains($0) == true } ?? false) {
-            if let detail = restorationFailure { throw RestorationUnavailable(detail: detail) }
-            if let detail = sessionRestorationFailures[key] { throw RestorationUnavailable(detail: detail) }
             let done = ScopedWaiter()
             heldWhileRestoring[id] = done
             await done.park()
             heldWhileRestoring.removeValue(forKey: id)
             try Task.checkCancellation()
         }
-        if let detail = sessionRestorationFailures[key] { throw RestorationUnavailable(detail: detail) }
         try Task.checkCancellation()
         let rides = runID.map { backlog[key]?.contains($0) != true } ?? true
         while true {
@@ -246,8 +236,9 @@ public actor TurnAdmission {
             let done = ScopedWaiter()
             if hasCapacity {
                 waiting[key, default: []].append(Waiter(id: id, runID: runID, done: done))
+                if let ticket { registered(ticket, in: key) }
                 let steering = ChatTurnSteering.shared
-                let reading = rides ? arrival : nil
+                let reading = rides && arrival?.fresh != true && arrival?.needsOwnAnswer != true ? arrival : nil
                 if reading != nil { steering.beginPreparation(done, in: key) }
                 let verdict: ChatTurnSteering.Withdrawal = await withTaskGroup(of: Void.self) { group in
                     if let reading {
@@ -274,6 +265,13 @@ public actor TurnAdmission {
         active[key] = id
         admitted(key, runID: runID)
         return nil
+    }
+
+    private func registered(_ ticket: ScopedWaiter, in key: String) {
+        guard let index = registering[key]?.firstIndex(where: { $0 === ticket }) else { return }
+        registering[key]?.remove(at: index)
+        if registering[key]?.isEmpty == true { registering[key] = nil }
+        else if index == 0 { registering[key]?.first?.resume() }
     }
 
     private func leaveLine(_ key: String, id: UUID) {

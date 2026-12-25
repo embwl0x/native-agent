@@ -17,7 +17,7 @@ extension AppScriptRunner.Host {
         guard let action else {
             return OwnedProgramAnswerForm(covers: nil, coverage: .unknown)
         }
-        let key = action.answerKeys.first { fields[$0] != nil } ?? Self.shownKey(fields)
+        let key = Self.coveredKey(fields, action: action)
         let unknown = OwnedProgramAnswerForm(covers: key, coverage: .unknown)
         guard key != nil || !action.answerKeys.isEmpty else { return unknown }
         if fields["pages_read"] == .int(0), fields["reading_complete"] == .bool(false) {
@@ -56,13 +56,12 @@ extension AppScriptRunner.Host {
             (["partial", "incomplete"].contains(status), "The owner reports its status as \(status)."),
             (heldCoverage == .string("partial") && ![envelope, covered].contains(where: Self.complete), "The held result is partial."),
         ]
-        let shortfall = Self.reason([envelope, covered], rows, Self.short) ?? named.first { $0.said }?.why
         let coverage: OwnedProgramAnswerForm.Coverage
         if let clipping {
             coverage = .partial(clipping)
         } else if next != nil {
             coverage = .partial("More of this answer remains.")
-        } else if let shortfall {
+        } else if let shortfall = Self.reason([envelope, covered], rows, Self.short) ?? named.first(where: { $0.said })?.why {
             coverage = .partial(shortfall)
         } else if [envelope, covered].contains(where: Self.complete) || namedHasMore.contains(.bool(false)) || action.saysWhole(key, in: fields) {
             coverage = .complete
@@ -72,9 +71,13 @@ extension AppScriptRunner.Host {
         return .init(covers: key, coverage: coverage, continuation: next)
     }
 
-    private static let envelope = ActionAnswers.receipt.union(["next", "next_call", "next_read", "read_more", "coverage", "held", "argument_notes",
+    static let envelope = ActionAnswers.receipt.union(["next", "next_call", "next_read", "read_more", "coverage", "held", "argument_notes",
         ToolResult.receiptSideEffects, ToolResult.receiptUnderlyingCall] + AppToolExecutor.doorPaging + AppToolExecutor.doorWhole
         + AppToolExecutor.partRunReceipt)
+
+    static func coveredKey(_ fields: [String: JSONValue], action: AppAction) -> String? {
+        action.answerKeys.first { fields[$0] != nil } ?? shownKey(fields)
+    }
 
     private static func shownKey(_ fields: [String: JSONValue]) -> String? {
         let rows = fields.filter { name, value in
@@ -86,8 +89,9 @@ extension AppScriptRunner.Host {
 
     private static func reason(_ scopes: [[String: JSONValue]], _ rows: [[String: JSONValue]],
                                _ read: ([String: JSONValue]) -> String?) -> String? {
-        if let clause = scopes.compactMap(read).first { return sentence(clause) }
-        return rows.compactMap(read).first.map { sentence($0 + ", in one of its rows") }
+        for scope in scopes { if let clause = read(scope) { return sentence(clause) } }
+        for row in rows { if let clause = read(row) { return sentence(clause + ", in one of its rows") } }
+        return nil
     }
 
     private static func sentence(_ clause: String) -> String {
@@ -106,7 +110,6 @@ extension AppScriptRunner.Host {
             return "the owner gave a \(words(position.field)) to read on"
         }
         if fields["sense_more"]?.nonblankString != nil { return "the sense has more to read" }
-        if scrollbackBoundary(fields) != nil { return "earlier messages remain before this read" }
         if let offset = fields["offset"]?.integerValue, let total = fields["total_chars"]?.integerValue,
            let code = fields["code"]?.stringValue, offset >= 0, total >= offset, total - offset > Int64(code.count) {
             return "the source goes on past character \(offset + Int64(code.count)) of \(total)"
@@ -119,18 +122,10 @@ extension AppScriptRunner.Host {
         return value
     }
 
-    private static func scrollbackBoundary(_ fields: [String: JSONValue]) -> JSONValue? {
-        guard fields["selected_message"] == nil else { return nil }
-        return fields["earlier_before"]?.nonblankString.map(JSONValue.string)
-    }
-
     private func continuation(action: String, args: [String: JSONValue], envelope: [String: JSONValue], covered: [String: JSONValue],
                               singleRow: [String: JSONValue]?, flat: JSONValue?) -> [String: JSONValue]? {
         if let more = envelope["sense_more"]?.stringValue, let next = try? JSONValue.parse(Data(more.utf8)).objectValue {
             return next
-        }
-        if let before = Self.scrollbackBoundary(covered) {
-            return args.merging(["history_before": before]) { _, next in next }
         }
         let scopes: [(fields: [String: JSONValue], flat: JSONValue?, row: Bool)] =
             [(covered, envelope["next_call"] ?? flat, false), (envelope, flat, false)] + (singleRow.map { [($0, nil, true)] } ?? [])
@@ -163,7 +158,7 @@ extension AppScriptRunner.Host {
         return input["args"]?.objectValue
     }
 
-    private static func cut(_ fields: [String: JSONValue]) -> String? {
+    static func cut(_ fields: [String: JSONValue]) -> String? {
         let bytes = fields["omitted_bytes"]?.integerValue ?? 0
         if fields["full_result_retained"] == .bool(false) {
             return "only the head of a larger result was retained" + (bytes > 0 ? "; \(bytes) bytes were cut" : "")
@@ -177,8 +172,6 @@ extension AppScriptRunner.Host {
                 if value == .bool(true) { return shortened(key, "_truncated") }
             } else if value == .bool(true), key == "clipped" || key.hasSuffix("_clipped") {
                 return shortened(key, "_clipped")
-            } else if value == .bool(true), key == "text_has_more" {
-                return "the text goes on past what was read"
             }
         }
         return nil
@@ -199,7 +192,7 @@ extension AppScriptRunner.Host {
             return "the owner's coverage is \(coverage)"
         }
         if let coverage = fields["coverage"]?.objectValue, (coverage["complete_in_declared_scope"] ?? coverage["complete"]) == .bool(false) {
-            return gaps(coverage)
+            return cut(coverage) ?? gaps(coverage)
         }
         if fields["more_matches_in_page"] == .bool(true) { return "more matches remain in this page" }
         if fields["at_limit"] == .bool(true) || fields["limit_reached"] == .bool(true) { return "the read stopped at its limit, so more may exist" }
@@ -207,7 +200,7 @@ extension AppScriptRunner.Host {
             return "more \(words(String(extra.dropFirst("additional_".count)))) exist than are shown"
         }
         if let images = fields["more_images"]?.arrayValue, !images.isEmpty { return "\(images.count) more images remain to read" }
-        if let field = AppToolExecutor.doorOnward.first(where: { !["earlier_before", "continuation"].contains($0) && cursor(fields[$0]) != nil }) {
+        if let field = AppToolExecutor.doorOnward.first(where: { $0 != "continuation" && cursor(fields[$0]) != nil }) {
             return "the owner gave a \(words(field)) to read on"
         }
         return nil

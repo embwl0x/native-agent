@@ -11,29 +11,23 @@ enum MobileInbox {
 
     static func data(
         from items: [InboxItemRecord],
-        encoder: JSONEncoder,
-        alreadyNewestFirst: Bool = false
+        encoder: JSONEncoder
     ) throws -> (data: Data, included: Int) {
-        let sorted = alreadyNewestFirst ? items : items.sorted {
-            if $0.created_at != $1.created_at { return $0.created_at > $1.created_at }
-            return $0.id > $1.id
-        }
-
         var active: [InboxItemRecord] = []
         var resolved: [InboxItemRecord] = []
-        active.reserveCapacity(min(maximumActiveRows, sorted.count))
-        resolved.reserveCapacity(min(maximumRows, sorted.count))
-        for item in sorted {
+        active.reserveCapacity(min(maximumActiveRows, items.count))
+        resolved.reserveCapacity(min(maximumRows, items.count))
+        for item in items {
+            if active.count == maximumActiveRows && active.count + resolved.count >= maximumRows { break }
             if item.isActivityPending {
                 if active.count < maximumActiveRows { active.append(item) }
-            } else if resolved.count < maximumRows {
+            } else if active.count + resolved.count < maximumRows {
                 resolved.append(item)
             }
         }
-        resolved = Array(resolved.prefix(max(0, maximumRows - active.count)))
-        let projection = active + resolved
+        active.append(contentsOf: resolved.prefix(maximumRows - active.count))
         return try EncodedPrefix.largestPrefix(
-            count: projection.count, maximumEncodedBytes: maximumEncodedBytes
-        ) { try encoder.encode(Array(projection.prefix($0))) }
+            count: active.count, maximumEncodedBytes: maximumEncodedBytes
+        ) { try encoder.encode(Array(active.prefix($0))) }
     }
 }

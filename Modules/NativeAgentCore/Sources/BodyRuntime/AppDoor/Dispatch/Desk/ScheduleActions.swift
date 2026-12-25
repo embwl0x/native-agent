@@ -6,7 +6,7 @@ import MacNerves
 // Blueprint: | `ScheduleActions.swift` | Register scheduler actions and their private input shapes |
 
 enum ScheduleActions {
-    private struct SchedulerCreateJobArgs: PersonalIntegrationArgs {
+    private struct SchedulerCreateJobArgs: ForwardedIntegrationArgs {
         static let kindField = DoorFieldDescriptor("kind", ToolSchema.enumStringSchema(["connector_action", "proactive_scan"], """
             connector_action (a watch) or proactive_scan. Use queue.add for something you mean to do later, with say for fixed \
             reminder words.
@@ -30,83 +30,43 @@ enum ScheduleActions {
         static let intervalSecondsField = DoorFieldDescriptor("interval_seconds", ToolSchema.nullable(ToolSchema.intSchema("Repeating interval in seconds when schedule is omitted or null. Example: 86400.",
             minimum: 60)), required: false)
         static let doorFields = [kindField, payloadField, nameField, idField, inMinutesField, scheduleField, intervalSecondsField]
-        let kind: String
-        let payload: [String: JSONValue]?
-        let name: String?
-        let id: String?
-        let inMinutes: DoorNumberLiteral?
-        let schedule: DoorStringOrObject?
-        let intervalSeconds: DoorNumberLiteral?
-
-        init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-            kind = try door.requiredString(Self.kindField)
-            payload = try door.objectValue(Self.payloadField)
-            name = try door.string(Self.nameField)
-            id = try door.string(Self.idField)
-            inMinutes = try door.numberLiteral(Self.inMinutesField)
-            schedule = try door.stringOrObject(Self.scheduleField)
-            intervalSeconds = try door.numberLiteral(Self.intervalSecondsField)
-        }
-
-        var wire: [String: JSONValue] {
-            [
-                Self.kindField.name: .string(kind),
-                Self.payloadField.name: payload.map(JSONValue.object),
-                Self.nameField.name: name.map(JSONValue.string),
-                Self.idField.name: id.map(JSONValue.string),
-                Self.inMinutesField.name: inMinutes?.wire,
-                Self.scheduleField.name: schedule?.wire,
-                Self.intervalSecondsField.name: intervalSeconds?.wire,
-            ].compactMapValues { $0 }
-        }
+        let wire: [String: JSONValue]
     }
 
-    private struct SchedulerCancelJobArgs: PersonalIntegrationArgs {
-        static let jobIDField = DoorFieldDescriptor.string("job_id", "The read's id from schedule.list, with or without its watch: or scan: prefix.", required: true)
+    private struct SchedulerCancelJobArgs: ForwardedIntegrationArgs {
+        static let jobIDField = DoorFieldDescriptor.thing("job_id", ScheduleEntry.self, "The read, or its id from schedule.list, with or without its watch: or scan: prefix.", required: true)
         static let doorFields = [jobIDField]
-        let jobID: String
-
-        init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-            jobID = try door.requiredString(Self.jobIDField)
-        }
-
-        var wire: [String: JSONValue] {
-            [
-                Self.jobIDField.name: .string(jobID),
-            ]
-        }
+        let wire: [String: JSONValue]
     }
 
     static let schedulerActions: [ActionDescriptor] = {
         [
-            ActionDescriptor(EmptyPersonalIntegrationArgs.self, name: "scheduler_list_jobs",
+            ActionDescriptor(EmptyPersonalIntegrationArgs.self, name: "scheduler_list_jobs", answers: ScheduleList.self,
                 run: EmptyPersonalIntegrationArgs.run, toolClass: .read, reach: .person,
                 macIntegration: .init(MacIntegrationID.scheduler, .read),
                 description: """
-                    List pending scheduled reads and reads awaiting their owner's result. oldest_owed gives the oldest outstanding \
-                    occurrence. next is null when there is no next scheduled time. A watch's last_fire shows when it fired (at) and \
+                    List scheduled reads; pending ones and those awaiting their owner's result. oldest_owed gives the oldest outstanding \
+                    occurrence. next is missing when there is no next scheduled time. A watch's last_fire shows when it fired (at) and \
                     what woke it (wake: change or clock). EventKit \
                     watches show delivery on_change. Calendar's next time is its next window entry when known. The Scheduler has only a \
                     Write switch, so this read needs no switch.
                     """
             ),
-            ActionDescriptor(SchedulerCreateJobArgs.self, name: "scheduler_create_job",
+            ActionDescriptor(SchedulerCreateJobArgs.self, name: "scheduler_create_job", answers: ScheduleCreated.self,
                 run: SchedulerCreateJobArgs.run,
                 toolClass: .write, reach: .person, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 macIntegration: .init(MacIntegrationID.scheduler, .write),
                 description: """
-                    Schedule a connector_action watch or a proactive_scan. A watch reads through the app door and brings you new rows as news. \
-                    Intentions, check-ins, reports and reminders go through queue.add {text, when, until?, \
-                    say?}; a part wakes on a schedule:<cron> in its own header; a recurring helper uses bot.create/bot.update with \
-                    schedule/cadence. Repeating intervals: ≥60 seconds. Requires Scheduler → Write (defaults on).
+                    Schedule connector_action for new rows as news or proactive_scan. To watch selected fields, wake or tell the user on change, use queue.add with action.watch. \
+                    Parts take schedule:<cron>, helpers take schedule/cadence. Intervals ≥60 seconds. Requires Scheduler → Write (defaults on).
                     """
             ),
-            ActionDescriptor(SchedulerCancelJobArgs.self, name: "scheduler_cancel_job",
+            ActionDescriptor(SchedulerCancelJobArgs.self, name: "scheduler_cancel_job", answers: ScheduleCanceled.self,
                 run: SchedulerCancelJobArgs.run,
                 toolClass: .write, reach: .person, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 macIntegration: .init(MacIntegrationID.scheduler, .write),
                 description: """
-                    Cancel a pending or unsettled scheduled read by its id from schedule.list. Drop an intention with queue.drop. \
+                    Cancel a scheduled read; a pending or unsettled one, by its id from schedule.list. Drop an intention with queue.drop. \
                     Requires Scheduler → Write permission (defaults on).
                     """
             ),

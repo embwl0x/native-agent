@@ -21,7 +21,7 @@ extension SlackSocketModeLoop {
         var notice: String {
             switch self {
             case .missingMetadata:
-                return "attachment_metadata_missing: Slack did not provide a MIME type or download URL. Upload the file again with complete metadata."
+                return "attachment_metadata_missing: Slack did not provide the file's kind or download URL. Upload the file again."
             case .unsupported:
                 return "attachment_unsupported: Slack attachments support JPEG, PNG, GIF, WebP, PDF, TXT and Markdown. Send a supported file."
             case .typeMismatch:
@@ -53,21 +53,21 @@ extension SlackSocketModeLoop {
     }
 
     func attachmentAwareReply(_ hydration: AttachmentHydration, original: SlackInboundMessage, sessionId: String,
-                              handler: SlackHandler) async throws -> SlackSocketModeReply {
+                              turn: Turn) async throws -> SlackSocketModeReply {
         let inbound = hydration.inbound
         let notice = hydration.notice
-        if inbound.text.isEmpty && inbound.attachments.isEmpty {
+        if inbound.text.isEmpty && inbound.attachments.isEmpty && inbound.shares.isEmpty {
             if let notice { return SlackSocketModeReply(text: notice) }
             throw SlackSocketModeError.api("No readable message was received. Send text or a supported attachment.")
         }
         let preview = replyPreview(for: original, sessionId: sessionId)
-        let runID = handler.turn.run
+        let runID = turn.run
         let lease = SessionTurnDelivery.mount(dataRoot: dataRoot, sessionID: sessionId, runID: runID,
             recipient: .init(progress: noticeSink(for: original, preview: preview)))
         defer { SessionTurnDelivery.unmount(dataRoot: dataRoot, sessionID: sessionId, runID: runID, lease: lease) }
         let reply: SlackSocketModeReply
         do {
-            reply = try await generateReply(inbound, attachmentNotice: notice, sessionId: sessionId, handler: handler)
+            reply = try await progressChatHandler(inbound, notice, sessionId, turn)
         } catch {
             await settle { await preview.finish() }
             throw error
@@ -77,7 +77,7 @@ extension SlackSocketModeLoop {
     }
 
     func hydratingAttachments(_ inbound: SlackInboundMessage) async -> AttachmentHydration {
-        var attachments = inbound.attachments
+        var hydrated = inbound
         var failures: [(index: Int, cause: AttachmentFailure)] = []
         var remainingBytes = 20 * 1_024 * 1_024
         for (index, file) in inbound.files.enumerated() {
@@ -85,10 +85,11 @@ extension SlackSocketModeLoop {
             do {
                 let attachment = try await downloadInboundFile(
                     file,
+                    anyKind: config.ingressPolicy.allowedUserIds.contains(inbound.userId),
                     maximumBytes: min(ChatAttachmentTypeResolver.fileByteLimit, remainingBytes)
                 )
                 remainingBytes -= attachment.byteSize
-                attachments.append(attachment)
+                hydrated.attachments.append(attachment)
             } catch {
                 if Task.isCancelled || error is CancellationError { break }
                 failures.append((index, (error as? AttachmentFailure) ?? .transient(Self.redact(error.localizedDescription))))
@@ -98,31 +99,10 @@ extension SlackSocketModeLoop {
                 ])
             }
         }
-        let hydrated = SlackInboundMessage(
-            eventId: inbound.eventId,
-            teamId: inbound.teamId,
-            channelId: inbound.channelId,
-            userId: inbound.userId,
-            eventType: inbound.eventType,
-            text: inbound.text,
-            ts: inbound.ts,
-            threadTs: inbound.threadTs,
-            channelType: inbound.channelType,
-            isDirectMessage: inbound.isDirectMessage,
-            files: inbound.files,
-            attachments: attachments,
-            opensReplyThread: inbound.opensReplyThread
-        )
         return AttachmentHydration(inbound: hydrated, failures: failures)
     }
 
-    private func downloadInboundFile(
-        _ file: SlackInboundFile,
-        maximumBytes: Int
-    ) async throws -> MultimodalAttachment {
-        guard let mimeType = file.mimeType, !mimeType.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              let downloadURL = file.downloadURL, !downloadURL.isEmpty else { throw AttachmentFailure.missingMetadata }
-        let mime = mimeType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    private static func readableKind(of file: SlackInboundFile, mime: String) throws(AttachmentFailure) -> (type: String, mime: String) {
         let canonicalMIME = ["text/markdown", "text/x-markdown"].contains(mime) ? "text/plain" : mime
         let supported = ["jpg", "png", "gif", "webp", "pdf", "txt"].compactMap { ChatAttachmentTypeResolver.typeAndMime(forExtension: $0) }
         guard let resolved = supported.first(where: { $0.mime == canonicalMIME }) else { throw AttachmentFailure.unsupported }
@@ -132,6 +112,22 @@ extension SlackSocketModeLoop {
             if let named = ChatAttachmentTypeResolver.typeAndMime(forExtension: ext == "markdown" ? "md" : ext), named != resolved {
                 throw AttachmentFailure.typeMismatch
             }
+        }
+        return resolved
+    }
+
+    private func downloadInboundFile(
+        _ file: SlackInboundFile,
+        anyKind: Bool,
+        maximumBytes: Int
+    ) async throws -> MultimodalAttachment {
+        let mime = file.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard anyKind || !mime.isEmpty, let downloadURL = file.downloadURL, !downloadURL.isEmpty else { throw AttachmentFailure.missingMetadata }
+        let resolved: (type: String, mime: String)
+        do { resolved = try Self.readableKind(of: file, mime: mime) }
+        catch {
+            guard anyKind else { throw error }
+            resolved = ChatAttachmentTypeResolver.kept
         }
         guard let url = SlackWebAPI.trustedFileURL(downloadURL) else { throw AttachmentFailure.untrustedURL }
         if let declared = file.byteSize, declared < 0 || declared > maximumBytes {
@@ -153,7 +149,7 @@ extension SlackSocketModeLoop {
             }
             throw AttachmentFailure.transient("Slack download returned HTTP \(http.statusCode)")
         }
-        if http.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "text/html" { throw AttachmentFailure.unexpectedContent }
+        if mime != "text/html", http.mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "text/html" { throw AttachmentFailure.unexpectedContent }
         if response.expectedContentLength > Int64(maximumBytes) {
             throw AttachmentFailure.oversized
         }
@@ -173,6 +169,15 @@ extension SlackSocketModeLoop {
             name: file.name,
             byteSize: data.count
         )
+    }
+
+    static func inboundShares(_ value: JSONValue?) -> [SlackInboundShare] {
+        (value?.arrayValue ?? []).compactMap { value in
+            guard let share = value.objectValue, share["is_share"] == .bool(true) || share["is_msg_unfurl"] == .bool(true),
+                  let words = share["text"]?.stringValue.trimmedNonEmpty ?? share["fallback"]?.stringValue.trimmedNonEmpty else { return nil }
+            return SlackInboundShare(writer: InHand.writer(share["author_name"]?.stringValue)
+                ?? InHand.writer(share["author_id"]?.stringValue) ?? "someone whose name Slack did not give", words: words)
+        }
     }
 
     static func inboundFiles(_ value: JSONValue?) -> [SlackInboundFile] {
@@ -195,11 +200,9 @@ extension SlackSocketModeLoop {
         }
     }
 
-    static func uploadableImageAttachments(
-        _ attachments: [MultimodalAttachment]
-    ) -> [MultimodalAttachment] {
+    static func uploadable(_ attachments: [MultimodalAttachment]) -> [MultimodalAttachment] {
         attachments.filter { attachment in
-            attachment.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image"
+            ["image", "file"].contains(attachment.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
         }
     }
 }

@@ -4,12 +4,12 @@ import NativeAgentShared
 // Blueprint: | `ExperienceStore+AttentionSettlement.swift` | Checked attention membership, reading claims and atomic terminal settlement. |
 
 extension ExperienceStore {
-    func attentionBatch(_ id: String, on route: String) throws -> Attention.BatchState? {
-        try database().read { try Self.attentionBatch(id, on: route, in: $0) }
+    @concurrent nonisolated func attentionBatch(_ id: String, on route: String) async throws -> Attention.BatchState? {
+        try await reading { try Self.attentionBatch(id, on: route, in: $0) }
     }
 
-    func attentionBatches(on route: String, openOnly: Bool = false) throws -> [Attention.BatchState] {
-        try database().read { db in
+    @concurrent nonisolated func attentionBatches(on route: String, openOnly: Bool = false) async throws -> [Attention.BatchState] {
+        try await reading { db in
             let ids = try Self.attentionBatchIDs(on: route, openOnly: openOnly, in: db)
             guard !ids.isEmpty else { return [] }
             let records = try Self.attentionRecords(ids, in: db)
@@ -37,7 +37,7 @@ extension ExperienceStore {
 
     func acceptAttentionBatch(_ batch: Attention.Batch) throws -> Attention.Batch {
         let row = try Self.attentionDetail(batch, kind: Attention.batchKind, key: batch.deliveryID, on: batch.route)
-        return try write(durable: true, changesExperiences: false) { db in
+        return try write(durable: true) { db in
             if let existing = try Self.attentionBatch(batch.deliveryID, on: batch.route, in: db) {
                 guard existing.batch == batch else { throw LawError.reused(batch.deliveryID) }
                 return existing.batch
@@ -48,47 +48,29 @@ extension ExperienceStore {
             }
             if !batch.members.isEmpty {
                 try Self.requireUnclaimed(Set(batch.members), on: batch.route, in: db)
-                for id in batch.members {
-                    let (member, key) = try Self.attentionMember(id, on: batch.route, in: db)
-                    guard member.owes[key]?.phase.isSettled != true else { throw LawError.otherAttempt(id, batch.route) }
-                }
+                try Self.checkUnsettled(batch, in: db)
             }
             _ = try Self.insert(row, db)
             return batch
         }
     }
 
-    func claimAttentionBatch(_ batch: Attention.Batch, reader: String, spending: (id: String, evidence: Experience.Ref)?) throws -> Bool {
+    func claimAttentionBatch(_ batch: Attention.Batch, reader: String) throws -> Bool {
         let row = try Self.attentionDetail(reader, kind: Attention.batchClaimKind,
             key: Self.attentionKey(Attention.batchClaimKind, batch.deliveryID), on: batch.route)
-        let result = try write(durable: true) { db -> (Bool, Experience?) in
+        return try write(durable: true) { db in
             let state = try Self.requireAttentionBatch(batch.deliveryID, on: batch.route, in: db)
             guard state.batch == batch, !reader.isEmpty else { throw LawError.reused(batch.deliveryID) }
-            guard state.end == nil else { return (false, nil) }
-            if let held = state.reader { return (held == reader, nil) }
-            var moved: Experience?
-            if let spending, !batch.members.contains(spending.id) { throw LawError.unknown(spending.id) }
-            for id in batch.members {
-                let (member, key) = try Self.attentionMember(id, on: batch.route, in: db)
-                if let spending, id == spending.id {
-                    guard member.owes[key]?.phase == .owed else { return (false, nil) }
-                    moved = try Self.acceptAttention(member, key: key, evidence: spending.evidence, in: db)
-                } else if member.owes[key]?.phase.isSettled == true {
-                    throw LawError.otherAttempt(id, batch.route)
-                }
-            }
+            guard state.end == nil else { return false }
+            if let held = state.reader { return held == reader }
+            try Self.checkUnsettled(batch, in: db)
             _ = try Self.insert(row, db)
-            return (true, moved)
+            return true
         }
-        if let moved = result.1 {
-            changed()
-            wrote(moved)
-        }
-        return result.0
     }
 
     func releaseAttentionClaim(_ batch: Attention.Batch, reader: String) throws {
-        try write(durable: true, changesExperiences: false) { db in
+        try write(durable: true) { db in
             let state = try Self.requireAttentionBatch(batch.deliveryID, on: batch.route, in: db)
             guard state.batch == batch, state.reader == reader, state.end == nil, state.verdict == nil else {
                 throw LawError.otherAttempt(batch.deliveryID, reader)
@@ -99,7 +81,7 @@ extension ExperienceStore {
     }
 
     func retainAttentionVerdict(_ batch: Attention.Batch, reader: String, end: Attention.BatchEnd) throws {
-        try write(durable: true, changesExperiences: false) { db in
+        try write(durable: true) { db in
             let state = try Self.requireAttentionBatch(batch.deliveryID, on: batch.route, in: db)
             guard state.batch == batch, state.reader == reader, end.deliveryID == batch.deliveryID else {
                 throw LawError.otherAttempt(batch.deliveryID, reader)
@@ -113,9 +95,52 @@ extension ExperienceStore {
         }
     }
 
+    package static let readingKind = "attention.read"
+    package static let readClaim = "read"
+    package static let comparedClaim = "read:compared"
+    package static let unavailableClaim = "read:unavailable"
+
+    private static func releaseReading(_ id: String, in db: Database) throws {
+        try db.execute(sql: "DELETE FROM detail WHERE source = ? AND subject = ? AND kind = ?",
+                       arguments: [Attention.detailSource, id, readingKind])
+    }
+
+    package func forgetReadings(before epoch: UInt64) throws {
+        _ = try write(durable: true, moved: { $0 }) { db -> [Experience] in
+            let ids = try String.fetchAll(db, sql: """
+                SELECT DISTINCT subject FROM detail WHERE source = ? AND kind = ?
+                AND (CASE WHEN json_valid(row, 5) THEN row ->> '$.epoch' END) IS NOT ?
+                """, arguments: [Attention.detailSource, Self.readingKind, String(epoch)])
+            return try Self.abandonReadings(ids, in: db)
+        }
+    }
+
+    static func abandonReadings(_ ids: [String], in db: Database) throws -> [Experience] {
+        try ids.compactMap { id in
+            try releaseReading(id, in: db)
+            guard let thought = try fold(db, matching: "experience.id = ?", arguments: [id]).first else { return nil }
+            return try endReading(thought, compared: false, in: db)
+        }
+    }
+
+    private static func endReading(_ thought: Experience, compared: Bool, in db: Database) throws -> Experience? {
+        guard thought.kind == .thought, thought.claims.contains(where: { $0.claim == readClaim }),
+              !thought.claims.contains(where: { $0.claim == comparedClaim || $0.claim == unavailableClaim }) else { return nil }
+        let claim = Experience.Claim(claim: compared ? comparedClaim : unavailableClaim, evidence: [])
+        return try append([.claim(claim)], to: thought.id, from: thought, in: db)
+    }
+
+    package func settleReading(_ id: String, compared: Bool) throws {
+        _ = try write(durable: true, moved: { $0.map { [$0] } ?? [] }) { db -> Experience? in
+            guard let current = try Self.fold(db, matching: "experience.id = ?", arguments: [id]).first else { throw LawError.unknown(id) }
+            try Self.releaseReading(id, in: db)
+            return try Self.endReading(current, compared: compared, in: db)
+        }
+    }
+
     func finishAttention(_ ids: [String], by evidence: Experience.Ref, batch: Attention.Batch? = nil, reader: String? = nil,
                          status: Attention.BatchEnd.Status = .completed, terminal: Experience? = nil) throws {
-        let moved = try write(durable: true) { db -> [Experience] in
+        let settled = try write(durable: true, moved: { $0.moved }) { db -> (moved: [Experience], ended: Bool) in
             let detail: Detail?
             if let batch {
                 let state = try Self.requireAttentionBatch(batch.deliveryID, on: batch.route, in: db)
@@ -126,32 +151,34 @@ extension ExperienceStore {
                 if let saved = state.end {
                     guard saved == end else { throw LawError.secondOutcome(batch.deliveryID) }
                     if let terminal { _ = try Self.begin(terminal, in: db, requireExisting: true) }
-                    return []
+                    return ([], false)
                 }
                 guard status == .stopped || reader != nil else { throw LawError.otherAttempt(batch.deliveryID, batch.route) }
                 if let verdict = state.verdict, verdict != end { throw LawError.secondOutcome(batch.deliveryID) }
+                if batch.route == Attention.stream, terminal?.claims.contains(where: { $0.claim == Self.readClaim }) != true {
+                    try Self.releaseReading(batch.deliveryID, in: db)
+                }
                 detail = try Self.attentionDetail(end, kind: Attention.batchEndKind,
                     key: Self.attentionKey(Attention.batchEndKind, batch.deliveryID), on: batch.route)
             } else { detail = nil }
             var moved: [Experience] = []
-            if var born = try terminal.flatMap({ try Self.begin($0, in: db) }) {
-                born.updatedAt = born.at
-                born.sequence = 0
-                moved.append(born)
+            if let born = try terminal.flatMap({ try Self.begin($0, in: db) }) { moved.append(born) }
+            var seen = Set<String>(), unclaimed: [String: Set<String>] = [:]
+            var pending: [(Experience, Change)] = []
+            for member in try Self.happenings(ids, on: batch?.route, in: db) where seen.insert(member.id).inserted {
+                let key = try Self.destination(of: member)
+                guard status == .completed, let obligation = member.owes[key], !obligation.phase.isSettled else { continue }
+                if batch == nil { unclaimed[member.happening?.route ?? Attention.stream, default: []].insert(member.id) }
+                pending.append((member, .obligation(key: key, phase: .accepted, attempt: obligation.attempt, evidence: evidence)))
             }
-            for id in ids {
-                let (member, key) = try Self.attentionMember(id, on: batch?.route, in: db)
-                guard status == .completed else { continue }
-                if batch == nil, member.owes[key]?.phase.isSettled == false {
-                    try Self.requireUnclaimed([id], on: member.happening?.route ?? Attention.stream, in: db)
-                }
-                if let accepted = try Self.acceptAttention(member, key: key, evidence: evidence, in: db) { moved.append(accepted) }
+            for (route, members) in unclaimed { try Self.requireUnclaimed(members, on: route, in: db) }
+            for (member, change) in pending {
+                if let accepted = try Self.append([change], to: member.id, from: member, in: db) { moved.append(accepted) }
             }
             if let detail { _ = try Self.insert(detail, db) }
-            return moved
+            return (moved, detail != nil)
         }
-        if !moved.isEmpty { changed() }
-        for experience in moved { wrote(experience) }
+        if settled.ended, settled.moved.isEmpty { tell([]) }
     }
 
     private static func requireUnclaimed(_ members: Set<String>, on route: String, in db: Database) throws {
@@ -161,19 +188,18 @@ extension ExperienceStore {
         }
     }
 
-    private static func attentionMember(_ id: String, on route: String?, in db: Database) throws -> (Experience, String) {
-        guard let member = try fold(db, matching: "experience.id = ?", arguments: [id]).first,
-              member.kind == .happening, let happening = member.happening,
-              route == nil || (happening.route ?? Attention.stream) == route else { throw Attention.RecordError.missingHappening(id) }
-        let key = happening.destination
-        if happening.owed, member.owes[key] == nil { throw LawError.unknownObligation(id, key) }
-        return (member, key)
+    private static func checkUnsettled(_ batch: Attention.Batch, in db: Database) throws {
+        for member in try happenings(batch.members, on: batch.route, in: db) {
+            let key = try destination(of: member)
+            if member.owes[key]?.phase.isSettled == true { throw LawError.otherAttempt(member.id, batch.route) }
+        }
     }
 
-    private static func acceptAttention(_ member: Experience, key: String, evidence: Experience.Ref, in db: Database) throws -> Experience? {
-        guard let obligation = member.owes[key], !obligation.phase.isSettled else { return nil }
-        return try append([.obligation(key: key, phase: .accepted, attempt: obligation.attempt, evidence: evidence)],
-            to: member.id, from: member, in: db)
+    private static func destination(of member: Experience) throws -> String {
+        guard let happening = member.happening else { throw Attention.RecordError.missingHappening(member.id) }
+        let key = happening.destination
+        if happening.owed, member.owes[key] == nil { throw LawError.unknownObligation(member.id, key) }
+        return key
     }
 
     private static func attentionKey(_ kind: String, _ id: String) -> String { kind + ":" + id }

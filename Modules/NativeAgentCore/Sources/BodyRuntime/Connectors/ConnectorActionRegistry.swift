@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ConnectorActionRegistry.swift` | Stored connector action registration and dispatch receipts |
 
@@ -28,7 +29,7 @@ public struct ConnectorActionRegistry: Codable, Hashable, Sendable {
             actions: actions,
             receiptCount: receipts.count,
             latestReceipt: receipts.first,
-            createdAt: ISO8601DateFormatter().string(from: Date())
+            createdAt: NativeTimestampFormat.plainZulu(Date())
         )
     }
 }

@@ -1,15 +1,17 @@
 import SenseCore
 import DeskCore
 import Foundation
+import MacNerves
+import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `NativeAgentEngine+DeskFace.swift` | The Desk packet `native-desk` draws: its facts, its rows' keys, Reminders levers, Veto key levers, Needs you's answers |
+// Blueprint: | `NativeAgentEngine+DeskFace.swift` | The Desk packet `native-desk` draws: its facts (a job with the day and the way it ended, whether anything is made), its rows' keys (no Reply where an approval owns the question), what waits on the user with its answers, Reminders levers, Veto key levers; names on saved handoffs checked against contacts. File links resolve against the current results and file access |
 
 extension NativeAgentEngine {
     static let deskPart = "native-desk"
 
     @concurrent func deskPacket() async throws -> PartFaces.Packet {
-        let snapshot = await desk.loadPage()
+        let snapshot = await desk.facePage()
         return try await deskPacket(opening: desk.faceItem, from: snapshot)
     }
 
@@ -24,31 +26,44 @@ extension NativeAgentEngine {
         guard let board = snapshot.board else {
             throw PartCallError(code: "desk_unavailable", message: "The Desk has not returned a board reading.")
         }
-        let pieces = await MainActor.run { [make] in
-            make.start()
-            return DeskPieceShelf(loaded: make.loaded, fault: make.fault,
-                                  metadata: Dictionary(uniqueKeysWithValues: make.allMetadata.map { ($0.ref, $0) }))
-        }
-        var names: [String: String] = [:], answers: [String: [PartFace.Action]] = [:]
-        var contactsIssue: String?, inboxIssue: String?
-        do { names = try AgentPeerStore(dataRoot: dataRoot).list().reduce(into: [:]) { $0["peer:" + $1.id] = $1.name } }
-        catch { contactsIssue = "Contacts could not be read: " + error.localizedDescription }
-        do { answers = try await inboxAnswers() }
-        catch { inboxIssue = "Answers could not be read: " + error.localizedDescription }
-        var readingSources: [String: [String]] = [:]
+        let pieces = await DeskPieceShelf.read(make, items: snapshot.items + snapshot.boardItems, dataRoot: dataRoot)
+        var readingSources = snapshot.board?.waiting.face.readingSources ?? [:]
         var facts = deskFacts(snapshot, pieces: pieces, liveError: state.liveError, scheduleError: state.scheduleError,
-                              scheduleRead: state.scheduleRead, scheduleCurrent: state.scheduleCurrent,
-                              contactsIssue: contactsIssue, inboxIssue: inboxIssue, readingSources: &readingSources)
+                              scheduleRead: state.scheduleRead, scheduleCurrent: state.scheduleCurrent, readingSources: &readingSources)
         facts["night"] = .object(await nextNightReading())
-        facts["selected"] = deskSelectedFacts(snapshot, selected: state.selected, pieces: pieces, readingSources: &readingSources)
-        facts["keys"] = deskKeys(snapshot, selected: state.selected)
-        if !names.isEmpty { facts = facts.mapValues { Self.named($0, names) } }
+        let chosen = state.selected.flatMap { handle in
+            snapshot.items.first { $0.handle == handle }.flatMap { TodaySource.chosenRow($0, dataRoot: dataRoot) }
+        }
+        facts["selected"] = deskSelectedFacts(snapshot, selected: state.selected, pieces: pieces, chosen: chosen?.title, readingSources: &readingSources)
+        facts["keys"] = deskKeys(snapshot, selected: state.selected, chosen: chosen?.open)
+        if facts.values.contains(where: { Self.namesPeer($0) }) {
+            do {
+                let names = try AgentPeerStore(dataRoot: dataRoot).list().reduce(into: [String: String]()) { $0["peer:" + $1.id] = $1.name }
+                facts = facts.mapValues { Self.named($0, names) }
+            } catch {
+                var unavailable = facts["unavailable"]?.objectValue ?? [:]
+                unavailable["contacts"] = .string("Contacts could not be read: " + error.localizedDescription)
+                facts["unavailable"] = .object(unavailable)
+            }
+        }
         let selection = facts["selected"]?.objectValue
         let selectedItem = selection?["found"] == .bool(true) ? selection?["handle"]?.stringValue : nil
-        facts["table"] = pieces.standingTable(snapshot.board?.deskState?.items, dataRoot: dataRoot, displayNames: names, selectedItem: selectedItem)
-        let levers = deskLevers(snapshot, selected: state.selected, answers: answers)
+        facts["table"] = pieces.standingTable(snapshot.board?.deskState?.items, dataRoot: dataRoot, selectedItem: selectedItem)
+        let levers = deskLevers(snapshot, selected: state.selected)
         return PartFaces.Packet(facts: .object(facts), epoch: board.revision, levers: levers.page, keyLevers: levers.keyed,
                                 readingSources: readingSources)
+    }
+
+    @concurrent public func workFile(_ named: String) async throws -> URL {
+        let handle = String(named.prefix { $0 != "/" })
+        guard let item = try await desk.store.liveState().items.first(where: { $0.isPursuit && $0.handle == handle }),
+              let path = item.results.map(\.words).first(where: { $0.hasPrefix("/") && item.fileResult($0) == named }) else {
+            throw PartCallError(code: "output_unavailable", message: "I no longer have that file among the results.")
+        }
+        switch await SecurityCenter.fencedAttachment(path, dataRoot: dataRoot, turn: nil) {
+        case .success(let file): return file
+        case .failure(let refusal): throw PartCallError(code: refusal.reason, message: refusal.detail)
+        }
     }
 
     @concurrent public func deskSelection(_ named: String) async throws -> String {
@@ -57,7 +72,8 @@ extension NativeAgentEngine {
         do { found = try state.matching(named).first }
         catch { throw WireFailure(code: "desk_item_ambiguous", message: error.localizedDescription, cause: nil, effects: .none) }
         guard let handle = found?.handle else {
-            let message = "No Desk item is named \(named). Name it as desk.read does: desk.<number>, its handle or its exact title."
+            let message = PageFaceKey.madeRef(named).map { "\(named) is a piece in Make. make.read opens it with ref \($0); only a Desk item opens here." }
+                ?? "No Desk item is named \(named). Name it as desk.read does: desk.<number>, its handle or its exact title."
             throw WireFailure(code: "desk_item_missing", message: message, cause: nil, effects: .none)
         }
         return handle
@@ -107,6 +123,15 @@ extension NativeAgentEngine {
         }
     }
 
+    static func namesPeer(_ value: JSONValue, shown: Bool = false) -> Bool {
+        switch value {
+        case .object(let fields): fields.contains { namesPeer($0.value, shown: $0.key == "title" || $0.key == "summary") }
+        case .array(let items): items.contains { namesPeer($0) }
+        case .string(let words): shown && words.contains("peer:")
+        default: false
+        }
+    }
+
     static func named(_ value: JSONValue, _ names: [String: String], shown: Bool = false) -> JSONValue {
         switch value {
         case .object(let fields):
@@ -118,30 +143,30 @@ extension NativeAgentEngine {
         }
     }
 
+    private static func closeAction(_ item: DeskItem) -> PageKeyAction {
+        .calls("close", role: .destructive, "desk.close", ["handle": .string(item.handle), "reason": .string(DeskQuickAction.deskCloseOutcome),
+            "expected_updated_at": .string(item.updatedAt)])
+    }
+
     static func deskItemActions(_ item: DeskItem) -> [PageKeyAction] {
         guard !item.status.isTerminal else { return [] }
-        let handle = PartFace.Value.string(item.handle)
         var actions: [PageKeyAction] = [
-            .mac("reply", opens: DeskMacPlace.reply(item.handle).link),
-            .calls("close", role: .destructive, "desk.close", ["handle": handle, "reason": .string(DeskQuickAction.deskCloseOutcome),
-                "expected_updated_at": .string(item.updatedAt)]),
+            .mac("reply", opens: DeskReply(handle: item.handle).link),
+            closeAction(item),
             .mac("note", opens: DeskMacPlace.note(item.handle).link),
         ]
-        if item.deferUntil != nil { actions.append(.calls("unpark", "desk.defer", ["handle": handle, "until": .string("")])) }
-        if DeskBoardLayout.isPursuitLaneItem(item), item.pursuit != nil {
-            actions.append(.calls("veto", role: .destructive, "desk.veto", ["handle": handle]))
-        }
+        if item.deferUntil != nil { actions.append(.calls("unpark", "desk.defer", ["handle": .string(item.handle), "until": .string("")])) }
         return actions
     }
 
-    static func deskPieceActions(_ made: String) -> [PageKeyAction] {
-        [PageKeyAction(id: "open-piece", doors: ["mac"], call: PartFace.Call("pane.show", ["view": .string("make"), "ref": .string(made)]))]
+    static func vetoable(_ item: DeskItem) -> Bool {
+        !item.status.isTerminal && DeskBoardLayout.isPursuitLaneItem(item) && item.pursuit != nil
     }
 
-    func deskLevers(_ snapshot: DeskPageSnapshot, selected: String?,
-                    answers: [String: [PartFace.Action]] = [:]) -> (page: [PartFace.Section], keyed: [PartFace.Section]) {
+    func deskLevers(_ snapshot: DeskPageSnapshot, selected: String?) -> (page: [PartFace.Section], keyed: [PartFace.Section]) {
         func veto(_ item: DeskItem) -> PartFace.Action? {
-            Self.deskItemActions(item).first { $0.id == "veto" }.map { PartFace.Action(id: "veto", label: "Veto", role: .destructive, call: $0.call) }
+            guard Self.vetoable(item) else { return nil }
+            return .init(id: "veto", label: "Veto", role: .destructive, call: .init("desk.veto", ["handle": .string(item.handle)]))
         }
         var rows: [PartFace.Row] = snapshot.boardItems.compactMap { item in
             veto(item).map { PartFace.Row(id: item.handle, title: item.title, actions: [$0]) }
@@ -149,13 +174,9 @@ extension NativeAgentEngine {
         if let handle = selected, let item = snapshot.boardItems.first(where: { $0.handle == handle }), let action = veto(item) {
             rows.append(.init(id: "item-action:veto", title: "Veto", actions: [action]))
         }
-        let needs: [PartFace.Row] = (snapshot.overview?.needsYou ?? []).compactMap { row in
-            guard [WorkOverviewReference.Kind.approval, .inbox].contains(row.reference.kind), let actions = answers[row.reference.id] else { return nil }
-            return PartFace.Row(id: row.id, title: row.title, actions: actions)
-        }
-        var keyed: [PartFace.Section] = rows.isEmpty ? [] : [.init(id: "veto", title: "Pursuits", rows: rows)]
-        if !needs.isEmpty { keyed.append(.init(id: "needs-you", title: "Needs you", rows: needs)) }
-        return ([deskReminders(snapshot, selected: selected)], keyed)
+        let keyed: [PartFace.Section] = rows.isEmpty ? [] : [.init(id: "veto", title: "Pursuits", rows: rows)]
+        let needs = snapshot.board?.waiting.face.section(id: "needs-you", title: "Needs you")
+        return ([needs, deskReminders(snapshot, selected: selected)].compactMap { $0 }, keyed)
     }
 
     private func deskReminders(_ snapshot: DeskPageSnapshot, selected: String?) -> PartFace.Section {
@@ -218,7 +239,7 @@ extension NativeAgentEngine {
                 : DeskNagPanelModel.summary(config, items: snapshot.boardItems, now: snapshot.now)), rows: rows, folded: true)
     }
 
-    func deskKeys(_ snapshot: DeskPageSnapshot, selected: String?) -> JSONValue {
+    private func deskKeys(_ snapshot: DeskPageSnapshot, selected: String?, chosen: String?) -> JSONValue {
         var keys: [String: JSONValue] = [:]
         func key(_ id: String, open: String? = nil, _ actions: [PageKeyAction] = []) {
             var entry: [String: JSONValue] = [:]
@@ -231,40 +252,44 @@ extension NativeAgentEngine {
             call: PartFace.Call("pane.show", ["view": .string("table")]))])
         key("desk:find-item", [.mac("find-item", opens: DeskMacPlace.findItem.link)])
         key("desk:new-task", [.mac("new-task", opens: DeskMacPlace.newTask.link)])
+        key("desk:made", [PageKeyAction(id: "made", doors: ["phone"], open: PageFaceKey.madeLinks)])
         key("desk:research", [.mac("research", opens: DeskMacPlace.research.link)])
-        for item in snapshot.boardItems {
-            key(item.handle, open: "page:desk/" + item.handle, Self.deskItemActions(item).filter { $0.id != "veto" })
+        let waiting = snapshot.board?.waiting.face ?? WaitingFace()
+        func acts(_ item: DeskItem) -> [PageKeyAction] {
+            Self.deskItemActions(item).filter { $0.id != "reply" || waiting.approval(over: item.handle) == nil }
         }
-        for item in snapshot.boardItems where !item.status.isTerminal {
-            for ref in item.refs {
-                if let made = DeskPiece.makeRef(ref) { key("table:" + ref.refId, open: "page:desk/" + item.handle, Self.deskPieceActions(made)) }
-            }
+        let rooms = WorkConversation.opened(snapshot.boardItems.map(\.handle), dataRoot: dataRoot)
+        for item in snapshot.boardItems {
+            let page = "page:desk/" + item.handle
+            if let room = rooms[item.handle] { key(item.handle, open: "chat:" + room, acts(item) + [PageKeyAction(id: "details", open: page)]) }
+            else { key(item.handle, open: page, acts(item)) }
         }
         if let overview = snapshot.overview {
-            for row in overview.now + overview.needsYou + overview.recentlyDone {
-                switch row.reference.kind {
-                case .approval: key(row.id, open: "approval:" + row.reference.id)
-                case .inbox: key(row.id, open: "card:" + row.reference.id)
-                case .desk: key(row.id, open: "page:desk/" + row.reference.id)
-                case .execution: break
-                }
+            for row in overview.now + overview.recentlyDone {
+                if row.reference.kind == .desk { key(row.id, open: "page:desk/" + row.reference.id) }
             }
         }
         for job in snapshot.agentJobs.items {
-            let row = WorkOverviewRead.row(for: job).id
+            let row = WorkOverviewRead.executionID(job)
             key(row, [.mac("inspect", opens: DeskMacPlace.inspect(row).link)])
         }
-        for bot in snapshot.timedBots { key("timer-bot:" + bot.id.uuidString, open: "page:bots") }
-        for bot in snapshot.missedBots { key("missed-bot:" + bot.id.uuidString, open: "page:bots") }
+        for bot in snapshot.timedBots { key("timer-bot:" + bot.id.uuidString, open: "page:bots/" + bot.id.uuidString) }
+        for bot in snapshot.missedBots { key("missed-bot:" + bot.id.uuidString, open: "page:bots/" + bot.id.uuidString) }
         guard let handle = selected else { return .object(keys) }
         key("desk-selection", [.mac("board", opens: DeskMacPlace.board.link)])
-        guard !handle.hasPrefix("execution:"), let item = snapshot.items.first(where: { $0.handle == handle }) else { return .object(keys) }
+        if handle.hasPrefix("execution:") {
+            guard let job = snapshot.agentJobs.items.first(where: { WorkOverviewRead.executionID($0) == handle }) else { return .object(keys) }
+            return .object(keys.merging(deskWorkKeys(job)) { _, new in new })
+        }
+        guard let item = snapshot.items.first(where: { $0.handle == handle }) else { return .object(keys) }
+        key("chosen", open: chosen)
+        if let room = WorkConversation.opened([handle], dataRoot: dataRoot)[handle] { key("work-conversation", open: "chat:" + room) }
         for blocker in snapshot.plan.byHandle[item.handle]?.effectiveBlockers ?? [] where snapshot.items.contains(where: { $0.handle == blocker }) {
             key("blocker:" + blocker, open: "page:desk/" + blocker)
         }
         for ref in item.refs {
             if let made = DeskPiece.makeRef(ref) {
-                key("ref:" + ref.refId, Self.deskPieceActions(made) + [.mac("copy-reference", opens: DeskMacPlace.copy(ref.refId).link)])
+                key("ref:" + ref.refId, open: PageFaceKey.madeLink(made), [.mac("copy-reference", opens: DeskMacPlace.copy(ref.refId).link)])
                 continue
             }
             switch DeskRefAffordance.action(for: ref) {
@@ -273,7 +298,7 @@ extension NativeAgentEngine {
             }
         }
         guard snapshot.boardItems.contains(where: { $0.handle == handle }) else { return .object(keys) }
-        let actions = Self.deskItemActions(item).filter { $0.id != "veto" }
+        let actions = acts(item)
         key("item-action:work", actions)
         for action in actions { key("item-action:" + action.id, [action]) }
         if !item.status.isTerminal {
@@ -291,19 +316,23 @@ extension NativeAgentEngine {
             if !step.status.isTerminal, step.status != .now {
                 moves.append(.calls("start", "desk.set_status", ["handle": .string(step.handle), "status": .string(DeskStatus.now.rawValue)]))
             }
-            moves += Self.deskItemActions(step).filter { $0.id == "close" }
+            if !step.status.isTerminal { moves.append(Self.closeAction(step)) }
             key("step:" + step.handle, open: "page:desk/" + step.handle, moves)
         }
         return .object(keys)
     }
 
     private func deskFacts(_ snapshot: DeskPageSnapshot, pieces: DeskPieceShelf, liveError: String?, scheduleError: String?,
-                           scheduleRead: Bool, scheduleCurrent: Bool, contactsIssue: String?, inboxIssue: String?,
+                           scheduleRead: Bool, scheduleCurrent: Bool,
                            readingSources: inout [String: [String]]) -> [String: JSONValue] {
         let now = snapshot.now
-        let evidence = DeskMovementPresentation.evidence(snapshot.agentJobs.items)
+        let evidence = DeskMovementPresentation.evidence(snapshot.agentJobs.items, on: snapshot.board?.deskState)
         let studio = MakeStudio(dataRoot: dataRoot)
+        let onUser = snapshot.board?.onUser ?? []
+        let live = Set(ChatTurnSteering.liveSessions(dataRoot: dataRoot))
         let items: [JSONValue] = snapshot.boardItems.map { item -> JSONValue in
+            let rest = live.contains(item.workSession) ? nil : OwnWork.rest(item)
+            let timing = MyQueueReady.deskTiming(item, at: snapshot.now)
             let closed = item.closedAt.flatMap(UserDisplayFormatters.parseISOTimestamp)
             var plan = JSONValue.null
             if let sequenced = snapshot.plan.byHandle[item.handle] {
@@ -314,13 +343,13 @@ extension NativeAgentEngine {
             return .object([
                 "handle": .string(item.handle), "alias": .string(item.alias), "kind": .string(item.kind.rawValue),
                 "status": .string(item.status.rawValue), "project": .string(item.project), "title": .string(item.title),
-                "summary": faceText(item.summary), "origin": .string(item.origin.rawValue), "parent": faceText(item.parent),
+                "summary": faceText(timing ?? rest ?? item.summary), "origin": .string(item.origin.rawValue), "parent": faceText(item.parent),
                 "laneOf": faceText(item.laneOf), "updatedAt": .string(item.updatedAt), "openedAt": .string(item.openedAt),
                 "closedToday": .bool(closed.map { Calendar.current.isDate($0, inSameDayAs: now) } ?? false),
                 "closedDay": faceText(closed.map(DeskClock.dayStamp)), "upkeep": .bool(item.project == BodyQueue.project),
-                "requiresOwnerInput": .bool(item.requiresOwnerInput), "deferred": .bool(DeskSequencing.isDeferred(item, now: now)),
+                "requiresOwnerInput": .bool(onUser.contains(item.handle)), "deferred": .bool(DeskSequencing.isDeferred(item, now: now)),
                 "activity": .string(DeskMovementPresentation.activity(item, evidence: evidence[item.handle], now: now).rawValue),
-                "waitingOn": faceText(item.waitingOn), "blockedReason": faceText(item.blockedReason),
+                "waitingOn": faceText(item.waitingOn), "waitIssue": faceText(DeskWaitReading.waitIssue(item, dataRoot: dataRoot)), "blockedReason": faceText(item.blockedReason),
                 "blockedOn": .array(item.blockedOn.map(JSONValue.string)), "lastNote": faceText(item.notes.last?.text),
                 "parked": .bool(snapshot.rows.parked.contains(item.handle)), "plan": plan,
                 "pieces": .array(item.refs.compactMap { pieces.facts($0, studio: studio, opened: false) }),
@@ -335,27 +364,24 @@ extension NativeAgentEngine {
             .object(["omitted": .int(Int64(omitted)), "rows": .array(rows.map { row -> JSONValue in
                 .object(["id": .string(row.id), "kind": .string(row.reference.kind.rawValue), "ref": .string(row.reference.id),
                          "title": .string(row.title), "summary": .string(row.summary), "state": .string(row.stateLabel(at: now)),
-                         "at": .string(row.updatedAt)])
+                         "at": .string(row.updatedAt),
+                         "day": faceText(UserDisplayFormatters.parseISOTimestamp(row.updatedAt).map(DeskClock.dayStamp))])
             })])
         }
         let overview: JSONValue = snapshot.overview.map { reading -> JSONValue in
             .object(["now": overviewRows(reading.now, omitted: reading.omittedNow),
-                     "needsYou": overviewRows(reading.needsYou, omitted: reading.omittedNeedsYou),
                      "recentlyDone": overviewRows(reading.recentlyDone, omitted: reading.omittedRecentlyDone)])
         } ?? .null
         let jobs: [JSONValue] = snapshot.agentJobs.items.map { job -> JSONValue in
             let row = WorkOverviewRead.row(for: job)
-            if job.state.isTerminal, !row.summary.isEmpty {
-                let sources = job.reportSources
+            if !row.summary.isEmpty {
+                let sources = WorkOverviewRead.sources(for: job, within: 360)
                 if !sources.isEmpty { readingSources[row.id] = sources }
             }
             return .object(["id": .string(row.id), "title": .string(row.title), "summary": .string(row.summary),
                             "state": .string(row.stateLabel(at: now)), "at": .string(row.updatedAt),
-                            "terminal": .bool(job.state.isTerminal), "needsYou": .bool(job.state == .needsYou)])
-        }
-        let wander: JSONValue = switch snapshot.wanderHour {
-        case .absent: .null
-        case .line(let text, let symbol, let at): .object(["text": .string(text), "symbol": .string(symbol), "at": faceText(at)])
+                            "terminal": .bool(job.state.isTerminal), "ending": faceText(Self.jobEnding(job)),
+                            "day": .string(DeskClock.dayStamp(job.endedAt ?? job.updatedAt)), "needsYou": .bool(WorkOverviewRead.needsUser(job))])
         }
         let timed: [JSONValue] = snapshot.timedBots.map { bot -> JSONValue in
             .object(["id": .string(bot.id.uuidString), "name": .string(bot.name), "line": .string(bot.line),
@@ -385,7 +411,7 @@ extension NativeAgentEngine {
                 "desk": faceText(snapshot.deskUnavailable), "jobs": faceText(snapshot.agentJobs.unavailableReason),
                 "reminders": faceText(snapshot.nagConfigError), "helpers": faceText(snapshot.botScheduleError),
                 "liveUpdates": faceText(liveError), "schedule": faceText(scheduleError),
-                "contacts": faceText(contactsIssue), "inbox": faceText(inboxIssue),
+                "contacts": .null, "inbox": .null,
                 "overview": .array((snapshot.overview?.unavailable ?? []).map(JSONValue.string)),
             ]),
             "scheduleRead": .bool(scheduleRead),
@@ -393,13 +419,23 @@ extension NativeAgentEngine {
             "activity": activity,
             "items": .array(items),
             "overview": overview,
+            "waiting": (snapshot.board?.waiting.face ?? .init()).facts,
             "jobs": .array(jobs),
+            "made": .bool(pieces.made),
             "timedHelpers": .array(timed),
             "missedHelpers": .array(missed),
             "timers": .array(timers),
             "deferPresets": .array(presets),
-            "wanderHour": wander,
         ]
+    }
+
+    private static func jobEnding(_ job: AgentJob) -> String? {
+        switch job.state {
+        case .working, .needsYou: nil
+        case .done, .delivered: "done"
+        case .failed: job.outcomeUnknown ? "unknown" : "failed"
+        case .stopped: "stopped"
+        }
     }
 
     static func timerName(_ time: OneClock.Time) -> String {

@@ -76,13 +76,18 @@ let package = Package(
             ]
         ),
         .target(
+            name: "CZstd",
+            exclude: ["LICENSE"],
+            cSettings: [.define("ZSTD_DISABLE_ASM")]
+        ),
+        .target(
             name: "ProviderRouting",
             dependencies: [
+                .target(name: "CZstd"),
                 .target(name: "NativeAgentCore"),
                 .target(name: "PersistenceCore"),
                 .target(name: "SenseCore"),
                 .target(name: "DeskCore"),
-                .target(name: "MacNerves"),
                 .product(name: "NativeAgentShared", package: "NativeAgentShared"),
             ]
         ),

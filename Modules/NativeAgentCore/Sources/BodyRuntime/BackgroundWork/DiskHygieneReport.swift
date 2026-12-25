@@ -21,8 +21,6 @@ public struct DiskHygieneReport: Sendable, Equatable {
     public let staticModelBytes: Int64
     public var dynamicBytes: Int64 { totalBytes - staticModelBytes }
     public let totalOverBudget: Bool
-    public let truncated: Bool
-    public let depthTruncated: Bool
     public let readFailed: Bool
     public let readFailures: [String]
 
@@ -34,8 +32,6 @@ public struct DiskHygieneReport: Sendable, Equatable {
         largeFiles: [DiskHygieneOffender],
         totalBytes: Int64,
         totalOverBudget: Bool,
-        truncated: Bool = false,
-        depthTruncated: Bool = false,
         readFailed: Bool = false,
         readFailures: [String] = [],
         largeDirectories: [DiskHygieneOffender] = [],
@@ -50,8 +46,6 @@ public struct DiskHygieneReport: Sendable, Equatable {
         self.storageBytes = storageBytes
         self.startedAt = startedAt
         self.totalOverBudget = totalOverBudget
-        self.truncated = truncated
-        self.depthTruncated = depthTruncated
         self.readFailed = readFailed || !readFailures.isEmpty
         self.readFailures = readFailures
     }

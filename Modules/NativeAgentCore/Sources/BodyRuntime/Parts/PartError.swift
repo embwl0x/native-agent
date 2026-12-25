@@ -4,6 +4,7 @@ import Foundation
 public enum PartError: Error, LocalizedError {
     case invalid(String)
     case notFound(String)
+    case examplesFailed(String)
     case stagedButFailed(digest: String, committed: Bool, why: String)
 
     static func saveRefusal(_ why: String) -> PartError {
@@ -12,7 +13,7 @@ public enum PartError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalid(let why): return why
+        case .invalid(let why), .examplesFailed(let why): return why
         case .notFound(
             let name): return "No ability has id or name \(name). Use app {action:\"ability.list\"} to choose an exact id, or ability.save to create one."
         case .stagedButFailed(_, let committed, let why): return "\(committed ? "staged" : "staging attempted"), the call did not complete: \(why)"

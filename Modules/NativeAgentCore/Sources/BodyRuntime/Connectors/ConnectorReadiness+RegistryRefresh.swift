@@ -11,7 +11,7 @@ extension ConnectorReadiness {
     @discardableResult
     public func refreshWorkspaces() async throws -> [WorkspaceRecord] {
         let result: Result<[WorkspaceRecord], Error> = await workspacesRead.read({
-            do { return .success(try await ConnectorRegistryActions.listWorkspaces(root: root)) }
+            do { return .success(try ConnectorRegistryActions.listWorkspaces(root: root)) }
             catch { return .failure(error) }
         }, publish: { result in
             switch result {
@@ -19,7 +19,7 @@ extension ConnectorReadiness {
             case .failure(let error): workspacesReadError = error.localizedDescription
             }
         })
-        await refreshFace()
+        await refreshFace("folders")
         return try result.get()
     }
 
@@ -46,7 +46,7 @@ extension ConnectorReadiness {
             workspaceSnapshot = result.refreshed
             workspacesReadError = nil
         }
-        await refreshFace()
+        await refreshFace("folders")
         return result
     }
 

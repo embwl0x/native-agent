@@ -2,24 +2,30 @@ import AppIntents
 import Foundation
 import Observation
 import NativeAgentShared
+import UserNotifications
 // Blueprint: | `iCloudSyncEngine.swift` | Published phone snapshots, pairing lifecycle and delivery clocks |
 
 @MainActor
 @Observable
 final class iCloudSyncEngine {
     static let shared = iCloudSyncEngine()
-    let pageSessions = FacePageSessions()
-
+    private(set) var pageSessions = FacePageSessions()
 
     var workOverview: WorkOverview?
     var agentThreads: [String: MobileAgentThread] = [:]
+    var agentSent: [String: [MobileAgentLine]] = [:]
+    @ObservationIgnored var agentNewest: [String: MobileAgentRow] = [:]
+    @ObservationIgnored var agentUnplaced: [String: (id: String, text: String)] = [:]
     var knowledgeGraph: KGEntityResponse?
-    var memoryProposals: [MemoryProposalRecord] = []
     var snapshotReadRevisions: [String: Double] = [:]
     var trustPolicy: TrustPolicy?
     private(set) var personality: PersonalityProfile?
-    var voicePreference: MobileVoicePreference?
-    private var personalityPairing: String?
+    var voicePreference: MobileVoicePreference? {
+        didSet {
+            if voicePreference != oldValue { VoiceLine.shared.voicePreferenceChanged() }
+        }
+    }
+    private(set) var agentName: String?
     private var snapshotPairing: String?
 
     static func cachedSnapshotDirectory(in directory: URL, pairing secret: Data?) -> URL {
@@ -28,22 +34,31 @@ final class iCloudSyncEngine {
     }
 
     func applyPersonality(_ profile: PersonalityProfile, pairing secret: Data?) {
-        guard let fingerprint = AgentNameCache.fingerprint(secret),
-              secret == pairingStore?.iCloudPairingSecret else { return }
+        guard AgentNameCache.fingerprint(secret) != nil, secret == pairingStore?.iCloudPairingSecret else { return }
         let previousName = personality?.name
-        personalityPairing = fingerprint
         personality = profile
         let name = NativeAgentIdentity.displayName(profile.name, fallback: "")
-        if !name.isEmpty { AgentNameCache.remember(name, pairing: secret) }
+        if !name.isEmpty {
+            AgentNameCache.remember(name, pairing: secret)
+            agentName = name
+        }
         if previousName != profile.name { NativeAgentMobileShortcuts.updateAppShortcutParameters() }
     }
 
     func invalidateSnapshots(pairing secret: Data?) {
         let fingerprint = AgentNameCache.fingerprint(secret)
         guard snapshotPairing != fingerprint else { return }
+        if let snapshotPairing {
+            ActionResponseWaiters.shared.close()
+            for words in pageSessions.draftWords {
+                ChatStore.shared.leave(ChatDraft(pairing: snapshotPairing, session: ChatStore.nilQueueSessionKey, text: words,
+                                                 attachments: [], controls: .defaults))
+            }
+            pageSessions = FacePageSessions()
+            showBadge(0)
+        }
         snapshotPairing = fingerprint
-        if fingerprint == nil { AgentNameCache.forget() }
-        else { _ = AgentNameCache.name(pairing: secret) }
+        agentName = AgentNameCache.recalled(pairing: secret)
         lifecycleGeneration &+= 1
         refreshInFlight = false
         refreshQueued = false
@@ -51,31 +66,25 @@ final class iCloudSyncEngine {
             snapshotDir = cloudKitSnapshotCacheDirectory(pairing: secret)
         }
         workOverview = nil
-        faces = [:]
         agentThreads = [:]
+        agentSent = [:]
+        agentNewest = [:]
+        agentUnplaced = [:]
         PhoneTurnActivity.shared.workCorrelations = [:]
         graphRead.write { knowledgeGraph = nil }
-        memoryProposals = []
         snapshotReadRevisions = [:]
         snapshotHealth = [:]
         availableSettingsFields = []
         trustRead.write { trustPolicy = nil }
         personalityRead.write {
-            personalityPairing = nil
             personality = nil
         }
         voicePreference = nil
-        roomWindows = [:]
-        acceptedOtherRooms = []
-        sessions = []
         helpersSnapshot = nil
         surfaceLayout = nil
-        sessionNavigation = nil
-        chatTranscripts = [:]
         healthRead.write { health = nil }
         organismLivingStatus = nil
         runs = []
-        connectorsRead.write { connectors = [] }
         providers = []
         surfaceModels = [:]
         surfaceModelRevisions = [:]
@@ -92,39 +101,34 @@ final class iCloudSyncEngine {
         approvalsSnapshotLoaded = false
         NativeAgentMobileShortcuts.updateAppShortcutParameters()
     }
-    var sessions: [ChatSession] = [] {
-        didSet { refreshRoomEligibility() }
+    func showBadge(_ count: Int) {
+        Task {
+            do { try await UNUserNotificationCenter.current().setBadgeCount(count) }
+            catch { NSLog("[Activity] badge update failed: %@", error.localizedDescription) }
+        }
     }
-    var snapshotPairingIsCurrent: Bool {
-        guard let snapshotPairing else { return false }
-        return snapshotPairing == AgentNameCache.fingerprint(pairingStore?.iCloudPairingSecret)
-    }
+    var sessions: [ChatSession] { ConversationShelf.shared.sessions }
     var helpersSnapshot: MobileHelpersSnapshot?
     var surfaceLayout: SurfaceLayoutAvailability?
-    var sessionNavigation: ChatSessionNavigation?
-    var pinnedChatSessions: [ChatSession] { sessionNavigation?.rows.filter(\.isPinned).map(\.session) ?? [] }
+    var sessionNavigation: ChatSessionNavigation? { ConversationShelf.shared.navigation }
     var chatAnchor: ConversationAnchorPin? { sessionNavigation?.anchor }
     var availableChatAnchorID: String? {
         guard let id = chatAnchor?.cleanSessionId,
               sessions.contains(where: { $0.id == id && $0.archived != true }) else { return nil }
         return id
     }
-    var chatTranscripts: [String: PublishedTranscript] = [:]
-    @ObservationIgnored var roomWindows: [String: RoomWindow] = [:]
-    @ObservationIgnored var acceptedOtherRooms: [OtherRoomExchange] = []
     var health: RuntimeHealth?
     var organismLivingStatus: OrganismLivingStatusFile?
     var runs: [RunRecord] = []
-    var connectors: [MobileConnectorSnapshot] = []
     var providers: [ProviderInfo] = []
     var surfaceModels: [String: NAProviderSurfaceSelection] = [:]
     var surfaceModelRevisions: [String: Double] = [:]
     var approvals: [ApprovalRequest] = []
     var inboxItems: [InboxItemRecord] = []
-    var faces: [String: PartFaceSnapshot] = [:]
+    let faces = PhonePages()
     var turnSummaries: TurnSummaryFile?
     var lastSyncAt: Date?
-    var foregroundSnapshotGroup: NAMobileSnapshotGroup = .chat
+    var foregroundSnapshotGroup: NAMobileSnapshotGroup?
     var groupTransportDeliveryAt: [String: Date] = [:]
 
     private static let groupDeliveryDefaultsKey = "na.sync.groupTransportDeliveryAt.v1"
@@ -187,23 +191,23 @@ final class iCloudSyncEngine {
         displayName(fallback: "NativeAgent")
     }
 
-    func displayName(fallback: String) -> String {
-        let secret = pairingStore?.iCloudPairingSecret
-        let lastKnown = AgentNameCache.name(pairing: secret)
-        let currentName = personalityPairing == AgentNameCache.fingerprint(secret) ? personality?.name : nil
-        return NativeAgentIdentity.displayName(currentName, fallback: NativeAgentIdentity.displayName(lastKnown, fallback: fallback))
-    }
+    func displayName(fallback: String) -> String { NativeAgentIdentity.displayName(agentName, fallback: fallback) }
 
 
     var snapshotDir: URL?
     var responsesDir: URL?
     var transactionDir: URL?
-    var isSetUp = false
     var refreshInFlight = false
     var refreshQueued = false
     var lifecycleGeneration: UInt64 = 0
     @ObservationIgnored let snapshotRead = LatestRead()
     @ObservationIgnored let organismRead = LatestRead()
+    @ObservationIgnored let runsRead = LatestRead()
+    @ObservationIgnored let helpersRead = LatestRead()
+    @ObservationIgnored let summariesRead = LatestRead()
+    @ObservationIgnored let stalenessRead = LatestRead()
+    @ObservationIgnored let workActivityRead = LatestRead()
+    @ObservationIgnored let catalogRead = LatestRead()
     @ObservationIgnored let telegramRead = LatestRead()
     @ObservationIgnored let trustRead = LatestRead()
     @ObservationIgnored let personalityRead = LatestRead()
@@ -215,12 +219,13 @@ final class iCloudSyncEngine {
     @ObservationIgnored let inboxRead = LatestRead()
     @ObservationIgnored let deskRead = LatestRead()
     @ObservationIgnored let graphRead = LatestRead()
-    @ObservationIgnored let facesRead = LatestRead()
     @ObservationIgnored let approvalsRead = LatestRead()
-    @ObservationIgnored let transcriptsRead = LatestRead()
-    @ObservationIgnored let sessionListRead = LatestRead()
     var pairingStore: PairingStore? {
-        didSet { invalidateSnapshots(pairing: pairingStore?.iCloudPairingSecret) }
+        didSet {
+            ChatStore.shared.pairingDidChange()
+            guard pairingStore?.material != .unavailable else { return }
+            invalidateSnapshots(pairing: pairingStore?.iCloudPairingSecret)
+        }
     }
 
     var sendingTransactions: Set<String> = []

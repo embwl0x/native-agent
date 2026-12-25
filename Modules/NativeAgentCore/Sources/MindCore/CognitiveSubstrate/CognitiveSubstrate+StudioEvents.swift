@@ -3,7 +3,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `CognitiveSubstrate+StudioEvents.swift` | Studio journal event and felt projections, ingestion and cognitive delivery bus |
+// Blueprint: | `CognitiveSubstrate+StudioEvents.swift` | Studio journal event, felt as the agent feels while writing it, its ingestion and cognitive delivery bus |
 
 public extension CognitiveEvent {
     static let feltValenceMetadataKey = "feltValence"
@@ -34,10 +34,8 @@ public extension CognitiveSubstrate {
         guard entry.stance.kind != .abstained else { return .still }
         let response = (entry.response ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !response.isEmpty else { return .still }
-        let appraised = studioValence(in: response)
-        guard appraised != 0 else { return .still }
-
-        var value = appraised
+        let feeling = projectedAffect(at: dependencies.now(), dynamics: dynamics)
+        var value = feeling.socialWarmth - 0.5 * feeling.uncertainty - 0.3 * feeling.taskPressure
         if entry.stance.kind == .open { value *= 0.5 }
         if entry.artifactRefs.isEmpty { value *= 0.5 }
         let ceiling = Self.studioJournalFeltCeiling

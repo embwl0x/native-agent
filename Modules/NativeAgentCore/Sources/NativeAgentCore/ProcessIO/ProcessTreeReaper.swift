@@ -79,6 +79,13 @@ public enum ProcessTreeReaper {
         return snapshot
     }
 
+    package static func name(of member: ProcessTreeIdentity) -> String? {
+        var bytes = [UInt8](repeating: 0, count: 256)
+        let size = proc_name(member.pid, &bytes, UInt32(bytes.count))
+        guard size > 0, (try? currentIdentity(for: member.pid)) == member else { return nil }
+        return String(decoding: bytes.prefix(Int(size)), as: UTF8.self)
+    }
+
     private static func currentIdentity(for pid: Int32) throws -> ProcessTreeIdentity? {
         var info = proc_bsdinfo()
         let expected = Int32(MemoryLayout<proc_bsdinfo>.size)

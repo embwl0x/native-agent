@@ -3,7 +3,7 @@ import Network
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AgentContactRoutes+MCP.swift` | Authenticated MCP transport and retained contact message responses. |
+// Blueprint: | `AgentContactRoutes+MCP.swift` | Authenticated MCP transport and retained contact message responses; a session that calls is told to where the agents' sessions stand. |
 
 extension AgentContactRoutes {
     public static func mcpTransportRejection(headers: [String: String], port: UInt16) -> Int? {
@@ -47,7 +47,12 @@ extension AgentContactRoutes {
                 return nil
             }
         }
-        switch NativeAgentMCPWire.parse(body, defaultSession: session) {
+        let action = NativeAgentMCPWire.parse(body, defaultSession: session)
+        if let peer = principal.peerID, let caller {
+            let client: String? = if case .opened(let name, _) = action { name } else { nil }
+            Task { await Presences.at(dataRoot).arrived(peer: peer, caller: caller, client: client) }
+        }
+        switch action {
         case .message(let message, let replayBody, let callerName, let reportedThread, let wait, let project):
             guard let held = heldResponse("agent_message") else { return }
             let mcpWait = (seconds: wait.seconds,
@@ -55,6 +60,18 @@ extension AgentContactRoutes {
             handleContactMessage(conn: conn, json: message, tasks: self.tasks(),
                 peer: peerTurnContext(principal: principal, protocolName: "mcp", requestBody: replayBody), held: held,
                 mcp: (callerName.map { (session, $0) }, caller == nil ? nil : reportedThread, mcpWait, project))
+        case .relay(let address, let request, let text, let project):
+            guard let held = heldResponse("agent_message") else { return }
+            Task {
+                let problem: String?
+                do {
+                    try await AgentJobs.receiveRelay(address, request: request, text: text, peer: principal.peerID, caller: caller, root: dataRoot)
+                    problem = nil
+                } catch { problem = "Relay reply not recorded. Check the address and session." }
+                let response = project(problem, held.mcp)
+                let carriedHeld = response["error"] == nil
+                BridgeCore.writeJSON(conn, status: 200, obj: response, onSent: { held.settle(carriedHeld) }, onFailed: { held.settle(false) })
+            }
         case .reply(let request, let session, let offset, let waitSeconds, let artifactID, let project):
             guard let held = heldResponse("agent_reply") else { return }
             Task {
@@ -75,6 +92,8 @@ extension AgentContactRoutes {
                 let carriedHeld = response["error"] == nil
                 BridgeCore.writeJSON(conn, status: 200, obj: response, onSent: { held.settle(carriedHeld) }, onFailed: { held.settle(false) })
             }
+        case .opened(_, let response):
+            BridgeCore.writeJSON(conn, status: 200, obj: response)
         case .immediate(let status, let response):
             BridgeCore.writeJSON(conn, status: status, obj: response)
         case .acceptedNotification:

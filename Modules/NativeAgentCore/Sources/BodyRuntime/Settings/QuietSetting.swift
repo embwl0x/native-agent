@@ -7,7 +7,7 @@ import DeskCore
 import ProviderRouting
 import MindCore
 import NativeAgentShared
-// Blueprint: | `QuietSetting.swift` | Checked setting declaration, read and write |
+// Blueprint: | `QuietSetting.swift` | Checked setting declaration, read and write, with the page that draws its row where that is not its own (`shownOn`) |
 
 public struct QuietSetting: Sendable {
     public enum Kind: String, Sendable {
@@ -18,6 +18,7 @@ public struct QuietSetting: Sendable {
     public let id: String
     public let page: String
     public private(set) var tab: String?
+    public private(set) var shownOn: String?
     public let label: String
     public let kind: Kind
     public let choices: [String]
@@ -25,13 +26,15 @@ public struct QuietSetting: Sendable {
     public let note: String
     public let ownerOnly: Bool
     public private(set) var mindOwned = false
+    private var directional = false
+    var independentOfTrust: Bool { mindOwned || directional }
     private var canReplaceUnreadableValue = false
     public private(set) var defaultsKey: String?
     public let readsAnotherDevice: Bool
     public let read: @MainActor @Sendable (any SettingsHost) async throws -> JSONValue
     public private(set) var storedRead: StoredRead?
-    public let write: (@MainActor @Sendable (any SettingsHost, JSONValue, QuietSettingWrite) async throws -> Void)?
-    public let check: (@MainActor @Sendable (any SettingsHost, JSONValue, Turn) async -> QuietSettingError?)?
+    public private(set) var write: (@MainActor @Sendable (any SettingsHost, JSONValue, QuietSettingWrite) async throws -> Void)?
+    public private(set) var check: (@MainActor @Sendable (any SettingsHost, JSONValue, Turn) async -> QuietSettingError?)?
 
     public init(
         id: String,
@@ -158,7 +161,7 @@ public struct QuietSetting: Sendable {
                 return .bool((policy.memoryPolicy ?? TrustMemoryPolicy())[keyPath: key])
             case .dreams:
                 let policy = try TrustCenter(dataRoot: dataRoot).loadSavedPolicyChecked()
-                return .bool(try DreamREMGatePolicy(policy: policy).dreamEnabled)
+                return .bool(try DreamREMGatePolicy(policy: policy).dreamSaved)
             case .remCycle:
                 let policy = try await SettingsActions.readMindPolicy(root: dataRoot)
                 return .bool(policy.trainingPolicy?.rem_cycle_enabled ?? true)
@@ -187,9 +190,62 @@ public struct QuietSetting: Sendable {
         return row
     }
 
+    func shown(on page: String) -> QuietSetting {
+        var row = self
+        row.shownOn = page
+        return row
+    }
+
     public func watchingDefaults(_ key: String) -> QuietSetting {
         var row = self
         row.defaultsKey = key
+        return row
+    }
+
+    static func mayRaise(_ id: String, _ value: JSONValue, _ turn: Turn) -> Bool {
+        if SettingsActions.personDecided(setting: id, value: value, turn: turn) { return true }
+        return userOpened(turn)
+    }
+
+    static func userOpened(_ turn: Turn?) -> Bool {
+        guard let turn, turn.rows.hiddenInput == nil, turn.rows.questionRunID == nil, let session = turn.session, let surface = turn.envelope?.surface else { return false }
+        return TurnRunner.isUsersTurn(surface: surface, sessionId: session, dataRoot: turn.dataRoot, turn: turn)
+    }
+
+    static func refusal(_ label: String) -> QuietSettingError {
+        .badValue("I can raise \(label) only in a turn you started. You can also change it in Settings.")
+    }
+
+    private func level(_ value: JSONValue) throws -> Int {
+        switch kind {
+        case .boolean: return try SettingsActions.boolValue(value, label) ? 1 : 0
+        case .number: return try SettingsActions.intValue(value, label)
+        case .choice:
+            if let raw = value.stringValue, let rank = choices.firstIndex(of: raw) { return rank }
+        default: break
+        }
+        throw QuietSettingError.badValue("Choose one of the levels for \(label).")
+    }
+
+    func userRaises() -> QuietSetting {
+        var row = self
+        row.directional = true
+        let verify: @MainActor @Sendable (any SettingsHost, JSONValue, Turn) async -> QuietSettingError? = { host, value, turn in
+            if let refusal = await check?(host, value, turn) { return refusal }
+            do {
+                let wanted = try level(value)
+                guard wanted > 0, !Self.mayRaise(id, value, turn) else { return nil }
+                guard let saved = try? await read(host), wanted <= (try level(saved)) else { return Self.refusal(label) }
+                return nil
+            } catch { return .badValue(error.localizedDescription) }
+        }
+        row.check = verify
+        if let write {
+            row.write = { host, value, context in
+                if let refusal = await verify(host, value, context.turn) { throw refusal }
+                try await write(host, value, context)
+            }
+        }
         return row
     }
 
@@ -267,7 +323,7 @@ public struct QuietSetting: Sendable {
         ]
         let offered = try await (liveChoices?(host) ?? choices)
         if !offered.isEmpty { row["choices"] = .array(offered.map { .string($0) }) }
-        let guidance = mindOwned ? "Yours to set in either direction; no request needed." : ""
+        let guidance = directional ? "Raise only in the user’s turn." : mindOwned ? "Yours to set in either direction; no request needed." : ""
         let notes = [guidance, note].filter { !$0.isEmpty }
         if !notes.isEmpty { row["note"] = .string(notes.joined(separator: " ")) }
         if ownerOnly && !writable {

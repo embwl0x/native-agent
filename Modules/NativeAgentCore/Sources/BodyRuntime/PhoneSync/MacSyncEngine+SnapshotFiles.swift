@@ -15,7 +15,7 @@ extension MacSyncEngine {
         rebuilding: Bool = false
     ) async {
         let build: SnapshotGroupBuild
-        do { build = .built(try await encodeSnapshot(value)) }
+        do { build = .built(try await MobileSnapshotBuilder.shared.encode(value)) }
         catch { build = .skipped("encoding failed: \(error.localizedDescription)") }
         await writeSnapshot(build, to: filename, in: snapshotDir,
             lifecycleGeneration: lifecycleGeneration, readRevision: readRevision,
@@ -26,7 +26,7 @@ extension MacSyncEngine {
         _ build: SnapshotGroupBuild, to filename: String, in snapshotDir: URL,
         lifecycleGeneration: UInt64, readRevision: Double,
         changed: inout [String: SnapshotCommit], skipped: inout [String: String], attempted: inout Set<String>,
-        alreadyWireBytes: Bool = false, rebuilding: Bool = false
+        rebuilding: Bool = false
     ) async {
         guard lifecycleGeneration == snapshotLifecycleGeneration, isActive else { return }
         let group = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
@@ -36,7 +36,7 @@ extension MacSyncEngine {
         case .built(let data):
             switch await writeSnapshotData(data, to: filename, in: snapshotDir,
                 lifecycleGeneration: lifecycleGeneration, readRevision: readRevision,
-                alreadyWireBytes: alreadyWireBytes, rebuilding: rebuilding) {
+                rebuilding: rebuilding) {
             case .changed(let bytes, let digest): changed[filename] = (bytes, digest)
             case .failed(let reason): skipped[group] = "write failed: \(reason)"
             case .unchanged: break
@@ -51,9 +51,6 @@ extension MacSyncEngine {
         var committedSnapshots = changed
         var skippedSnapshotGroups = skipped
         var attemptedSnapshotGroups = attempted
-        let faceInputs = await writeFaceSnapshots(in: snapshotDir, lifecycleGeneration: lifecycleGeneration, readRevision: readRevision,
-            changed: &committedSnapshots, skipped: &skippedSnapshotGroups, attempted: &attemptedSnapshotGroups)
-        guard lifecycleGeneration == snapshotLifecycleGeneration, isActive else { return }
         let digests = snapshotFileDigests
         let prunedDigests = await MobileSnapshotBuilder.shared.build { Self.digestsPrunedToExistingFiles(digests, in: snapshotDir) }
         guard lifecycleGeneration == snapshotLifecycleGeneration, isActive else { return }
@@ -71,18 +68,10 @@ extension MacSyncEngine {
             guard lifecycleGeneration == snapshotLifecycleGeneration, isActive else { return }
         } else { publication = [:] }
         if let publication {
-            var publicationSkips = Self.publishFailureSkips(publication, changed: Set(committedSnapshots.keys))
-            if let omissions = skippedSnapshotGroups["faces"], let failure = publicationSkips["faces"] {
-                publicationSkips["faces"] = omissions + "; " + failure
-            }
-            skippedSnapshotGroups.merge(publicationSkips) { _, publish in publish }
+            skippedSnapshotGroups.merge(Self.publishFailureSkips(publication, changed: Set(committedSnapshots.keys))) { _, publish in publish }
         }
         if publication == nil || !sync.bridge.speaksToPhone {
             attemptedSnapshotGroups.formIntersection(skippedSnapshotGroups.keys)
-        }
-        if let faceInputs, skippedSnapshotGroups["faces"] == nil, !Task.isCancelled,
-           lifecycleGeneration == snapshotLifecycleGeneration, isActive, let digest = snapshotFileDigests[Self.facesSnapshotFilename] {
-            Self.lastFaceBuild = (snapshotDir, lifecycleGeneration, faceInputs, digest)
         }
         let currentSkips = skippedSnapshotGroups
         let currentAttempts = attemptedSnapshotGroups
@@ -198,59 +187,42 @@ extension MacSyncEngine {
         in snapshotDir: URL,
         lifecycleGeneration expectedLifecycleGeneration: UInt64,
         readRevision: Double,
-        alreadyWireBytes: Bool = false,
         rebuilding: Bool = false
     ) async -> SnapshotFileWriteResult {
-        var data = data
-        if let cap = Self.rowFileByteCaps[filename] {
-            let bounded = await MobileSnapshotBuilder.shared.build { [data] in Self.newestRows(data, maxBytes: cap) }
-            if bounded.dropped > 0 {
-                nativeLog("[MacSyncEngine] %@ over %d bytes — kept the newest rows, dropped %d", filename, cap, bounded.dropped)
-            }
-            data = bounded.data
-        }
-        if !alreadyWireBytes || Self.rowFileByteCaps[filename] != nil {
-            do {
-                data = try await MobileSnapshotBuilder.shared.build { [data] in
-                    try MobileSnapshotBuilder.wireBytes(data)
-                }
-            } catch { return .failed("Snapshot state could not be compared: \(error.localizedDescription)") }
-        }
-        let digest = await MobileSnapshotBuilder.shared.build { [data] in MacSyncSnapshotIntegrity.digest(data) }
-        guard expectedLifecycleGeneration == snapshotLifecycleGeneration, isActive else { return .unchanged }
-        let url = snapshotDir.appendingPathComponent(filename)
-        if let prior = snapshotFileDigests[filename], prior.payload == digest, prior.publicationConfirmed == true { return .unchanged }
-        if Self.revisionedSnapshotFiles.contains(filename) {
-            do {
-                data = try await VolumeIO.run { [data, url] in
-                    let committed: Data?
-                    do { committed = try VolumeIO.contents(of: url) }
-                    catch {
-                        guard Self.isNoSuchFileError(error) || rebuilding else { throw error }
-                        committed = nil
-                    }
-                    return try Self.revisionedSnapshotData(data, after: committed, readRevision: readRevision, rebuilding: rebuilding)
-                }
-            } catch { return .failed("its committed revision could not be read: \(error.localizedDescription)") }
-        }
-        let wireDigest = await MobileSnapshotBuilder.shared.build { [data] in MacSyncSnapshotIntegrity.digest(data) }
+        let payload: Data, digest: String
         do {
-            let equal = try await VolumeIO.run { [data] in
-                do { return try VolumeIO.contents(of: url) == data }
-                catch { if Self.isNoSuchFileError(error) { return false }; throw error }
+            (payload, digest) = try await MobileSnapshotBuilder.shared.build {
+                let bytes = try MobileSnapshotBuilder.wireBytes(data)
+                return (bytes, MacSyncSnapshotIntegrity.digest(bytes))
             }
-            guard expectedLifecycleGeneration == snapshotLifecycleGeneration, isActive else { return .unchanged }
-            if equal {
-                snapshotFileDigests.removeValue(forKey: filename)
-                return .changed(data, SnapshotFileDigest(payload: digest, wire: wireDigest))
+        } catch { return .failed("Snapshot state could not be compared: \(error.localizedDescription)") }
+        guard expectedLifecycleGeneration == snapshotLifecycleGeneration, isActive else { return .unchanged }
+        if !rebuilding, let prior = snapshotFileDigests[filename], prior.payload == digest, prior.publicationConfirmed == true { return .unchanged }
+        let url = snapshotDir.appendingPathComponent(filename)
+        let wire: Data, wireDigest: String, equal: Bool
+        do {
+            (wire, wireDigest, equal) = try await VolumeIO.run {
+                let revisioned = Self.revisionedSnapshotFiles.contains(filename)
+                let committed: Data?
+                do { committed = try VolumeIO.contents(of: url) }
+                catch {
+                    if !Self.isNoSuchFileError(error) {
+                        guard !revisioned || rebuilding else { throw error }
+                        nativeLog("[MacSyncEngine] Rebuilding unreadable snapshot %@: %@", filename, error.localizedDescription)
+                    }
+                    committed = nil
+                }
+                guard revisioned else { return (payload, digest, committed == payload) }
+                let bytes = try Self.revisionedSnapshotData(payload, after: committed, readRevision: readRevision, rebuilding: rebuilding)
+                return (bytes, MacSyncSnapshotIntegrity.digest(bytes), committed == bytes)
             }
-        } catch {
-            nativeLog("[MacSyncEngine] Rebuilding unreadable snapshot %@: %@", filename, error.localizedDescription)
-        }
+        } catch { return .failed("its committed revision could not be read: \(error.localizedDescription)") }
         guard expectedLifecycleGeneration == snapshotLifecycleGeneration, isActive, !Task.isCancelled else { return .unchanged }
         snapshotFileDigests.removeValue(forKey: filename)
-        let writeResult = await VolumeIO.result { [data, url] in
-            Self.coordinatedWriteReturningError(data: data, to: url)
+        let change = SnapshotFileWriteResult.changed(wire, SnapshotFileDigest(payload: digest, wire: wireDigest))
+        if equal { return change }
+        let writeResult = await VolumeIO.result {
+            Self.coordinatedWriteReturningError(data: wire, to: url)
         }
         let writeError: String?
         switch writeResult {
@@ -267,30 +239,7 @@ extension MacSyncEngine {
             syncError = "Snapshot write failed for \(filename): \(writeError)"
             return .failed(writeError)
         }
-        return .changed(data, SnapshotFileDigest(payload: digest, wire: wireDigest))
-    }
-
-    nonisolated static let rowFileByteCaps: [String: Int] = [
-        "sessions.json": 1_048_576,
-    ]
-
-    nonisolated static func newestRows(_ data: Data, maxBytes: Int) -> (data: Data, dropped: Int) {
-        guard data.count > maxBytes,
-              let rows = (try? JSONSerialization.jsonObject(with: data)) as? [Any] else { return (data, 0) }
-        func stamp(_ row: Any) -> String {
-            let object = row as? [String: Any]
-            return object?["updatedAt"] as? String ?? object?["createdAt"] as? String ?? ""
-        }
-        let newestFirst = rows.indices.sorted { stamp(rows[$0]) > stamp(rows[$1]) }
-        guard let bounded = try? EncodedPrefix.largestPrefix(
-            count: max(0, rows.count - 1), maximumEncodedBytes: maxBytes,
-            encode: { count in
-                let kept = Set(newestFirst.prefix(count))
-                return try JSONSerialization.data(withJSONObject: rows.indices.filter(kept.contains).map { rows[$0] },
-                                                  options: [.sortedKeys])
-            }
-        ) else { return (data, 0) }
-        return (bounded.data, rows.count - bounded.included)
+        return change
     }
 
     nonisolated static func digestsPrunedToExistingFiles(_ digests: [String: SnapshotFileDigest], in dir: URL) -> [String: SnapshotFileDigest] {

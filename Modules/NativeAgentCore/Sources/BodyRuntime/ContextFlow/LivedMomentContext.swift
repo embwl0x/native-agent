@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `LivedMomentContext.swift` | Admit and recheck live stories and steering, reuse exact usable vectors and withhold only cares with damaged evidence |
+// Blueprint: | `LivedMomentContext.swift` | Admit and recheck live stories and steering, reuse the vectors of unchanged moments and bring the request’s ranked exchanges outside replay and ordinary recall to the felt cares |
 
 struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
     static let owner = "nativeagent.lived-moments"
@@ -29,8 +29,15 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         }
 
         private let current = Mutex<Held>(.pending)
+        private let unsettled = Mutex<Set<UUID>>([])
+
+        var owed: Set<UUID> { unsettled.withLock { $0 } }
+
+        func settle(_ read: Set<UUID>, owing: Set<UUID>) { unsettled.withLock { $0 = $0.subtracting(read).union(owing) } }
 
         func read() -> Held { current.withLock { $0 } }
+
+        func letGo() { current.withLock { $0 = .pending } }
 
         func replace(_ cares: [CognitiveCare]?) -> Set<UUID>? {
             let next = cares.map { Held.live(Dictionary($0.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })) } ?? .cleared
@@ -47,61 +54,34 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         }
     }
 
-    final class Unembeddable: Sendable {
-        private let marks = Mutex<[ContextAtomID: [String]]>([:])
-
-        func holds(_ id: ContextAtomID, words: String, epoch: String?) -> Bool {
-            marks.withLock { marks in
-                guard let mark = marks[id], mark.count == 2 else { return false }
-                return mark[1] == words && (epoch == nil || mark[0] == epoch)
-            }
-        }
-
-        func mark(_ id: ContextAtomID, words: String, epoch: String) {
-            marks.withLock { $0[id] = [epoch, words] }
-        }
-    }
-
     struct Moment {
         let id: ContextAtomID
         let at: Date
         let source: String
         let exchange: String?
+        let opening: String?
         let words: String
+        let detail: String
         let moved: Double
     }
 
     var projectionIdentifier: String { Self.owner }
     var invalidationNamespaces: Set<String> { [Self.namespace, Self.embedderNamespace] }
     var invalidationSourceURL: URL? { nil }
+    var readsAllAfterFailure: Bool { true }
     let stories: Stories
-    private let unembeddable = Unembeddable()
     private let memory: MemoryStore
-    private let store: ContextSQLiteStore
     private let dataRoot: URL
 
-    init(stories: Stories, memory: MemoryStore, store: ContextSQLiteStore, dataRoot: URL) {
+    init(stories: Stories, memory: MemoryStore, dataRoot: URL) {
         self.stories = stories
         self.memory = memory
-        self.store = store
         self.dataRoot = dataRoot
     }
 
     func isInvalidated(by change: DerivedSourceChange) -> Bool {
         change.semantic && (invalidationNamespaces.contains(change.namespace)
             || change.namespace == "memory-v2" && change.stableID == "embedding-epoch")
-    }
-
-    private func restoredVectors(_ admitted: [(CognitiveCare, [Moment])], epoch: String) async throws
-        -> [ContextAtomID: ContextEmbedding] {
-        let active = try await memory.memoryEmbeddingEpochState()
-        guard active.activeEpoch == epoch, let width = active.dimensions, width > 0 else { return [:] }
-        var wanted: [ContextAtomID: (source: ContextSourceID, body: String)] = [:]
-        for (care, moments) in admitted {
-            let source = Self.sourceID(care.id)
-            for moment in moments { wanted[moment.id] = (source, moment.words) }
-        }
-        return try await store.retainedEmbeddings(for: wanted, owner: Self.owner, epoch: epoch, dimensions: width)
     }
 
     func compiledProjection(
@@ -113,11 +93,16 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         case .cleared: cares = [:]
         case .live(let live): cares = live
         }
-        let lived = cares.values.sorted { $0.id.uuidString < $1.id.uuidString }.map { ($0, Self.moments($0)) }
+        let told = touchedMemoryIDs.map { Set($0.compactMap(UUID.init(uuidString:))).union(stories.owed) }
+        let lived = (told.map { $0.compactMap { cares[$0] } } ?? Array(cares.values)).sorted { $0.id.uuidString < $1.id.uuidString }.map { ($0, Self.moments($0)) }
+        let checked = told.map { told in
+            Set(told.map(Self.sourceID))
+                .union(Set(previousSources.ids(owner: Self.owner)).subtracting(cares.keys.map(Self.sourceID)))
+        }
         var clean: Set<String> = []
         var failures: [ContextSourceID: String] = [:]
         do {
-            clean = try await ExperienceStore.at(dataRoot).ownersCleanExchanges(Set(lived.flatMap { $0.1 }.compactMap(\.exchange)))
+            clean = try await ChatHistoryIndex.shared(dataRoot: dataRoot).cleanExchanges(Set(lived.flatMap { $0.1 }.compactMap(\.exchange)))
         } catch is CancellationError { throw CancellationError() }
         catch {
             for (care, moments) in lived where moments.contains(where: { $0.exchange != nil }) {
@@ -133,33 +118,19 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         var vectors: [ContextAtomID: ContextEmbedding] = [:]
         var batch: [Moment] = []
         if let epoch, !admitted.isEmpty {
-            let previousIDs = Set(previousSources.ids(owner: Self.owner))
-            if previousIDs.isEmpty {
-                do {
-                    vectors = try await restoredVectors(admitted, epoch: epoch)
-                } catch is CancellationError { throw CancellationError() }
-                catch {
-                    for (care, _) in admitted {
-                        failures[Self.sourceID(care.id)] = "Lived moment vectors could not be verified (\(error.localizedDescription))"
-                    }
-                    return ContextCompiledProjectionResult(owner: Self.owner, currentSources: [], previousSources: previousSources,
-                                                           sourceFailures: failures, verifiedSources: [])
-                }
-            }
             var held: [ContextAtomID: (body: String, vector: ContextEmbedding)] = [:]
-            for id in previousIDs {
-                for atom in previousSources[id]?.atoms ?? [] {
+            for (care, _) in admitted {
+                for atom in previousSources[Self.sourceID(care.id)]?.atoms ?? [] {
                     if let vector = atom.embedding, vector.modelFingerprint == epoch {
                         held[atom.id] = (atom.body, vector)
                     }
                 }
             }
-            for (care, moments) in admitted where failures.isEmpty || failures[Self.sourceID(care.id)] == nil {
+            for (_, moments) in admitted {
                 for moment in moments {
                     if let prior = held[moment.id], prior.body.utf8.elementsEqual(moment.words.utf8) {
                         vectors[moment.id] = prior.vector
-                    } else if batch.count < Self.vectorBatch, vectors[moment.id] == nil,
-                              !unembeddable.holds(moment.id, words: moment.words, epoch: epoch) {
+                    } else if batch.count < Self.vectorBatch {
                         batch.append(moment)
                     }
                 }
@@ -167,20 +138,9 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         }
         if let epoch, !batch.isEmpty {
             do {
-                if let read = try await memory.embedItemsIfWarmWithEpoch(batch.map(\.words)), read.epoch.rawValue == epoch {
-                    guard read.items.count == batch.count else {
-                        throw NSError(domain: "LivedMoments", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                            "the embedder returned \(read.items.count) outcomes for \(batch.count) moments"])
-                    }
-                    for (moment, item) in zip(batch, read.items) {
-                        switch item {
-                        case .vector(let values):
-                            if !values.isEmpty, values.allSatisfy(\.isFinite) {
-                                vectors[moment.id] = ContextEmbedding(modelFingerprint: epoch, values: values)
-                            }
-                        case .unembeddable:
-                            unembeddable.mark(moment.id, words: moment.words, epoch: epoch)
-                        }
+                if let read = try await memory.embedIfWarmWithEpoch(batch.map(\.words)), read.epoch.rawValue == epoch {
+                    for (moment, values) in zip(batch, read.vectors) {
+                        vectors[moment.id] = ContextEmbedding(modelFingerprint: epoch, values: values)
                     }
                 }
             } catch is CancellationError { throw CancellationError() }
@@ -192,8 +152,23 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
             }
         }
         let sources = admitted.filter { failures[Self.sourceID($0.0.id)] == nil }.map { Self.source($0.0, $0.1, vectors: vectors) }
-        return ContextCompiledProjectionResult(owner: Self.owner, currentSources: sources, previousSources: previousSources,
-                                               sourceFailures: failures, verifiedSources: sources)
+        let settled = Set(sources.filter { source in
+            previousSources[source.descriptor.id]?.sourceHash == source.sourceHash && source.atoms.allSatisfy { $0.embedding != nil }
+        }.map(\.descriptor.id))
+        let keptCounts = Dictionary(admitted.map { ($0.0.id, $0.1.count) }, uniquingKeysWith: { first, _ in first })
+        stories.settle(told ?? Set(cares.keys), owing: Set(lived.lazy.filter { care, moments in
+            !moments.isEmpty && (keptCounts[care.id] != moments.count || !settled.contains(Self.sourceID(care.id)))
+        }.map { $0.0.id }))
+        guard let checked else {
+            return ContextCompiledProjectionResult(owner: Self.owner, currentSources: sources, previousSources: previousSources,
+                                                   sourceFailures: failures, verifiedSources: sources)
+        }
+        var result = ContextCompiledProjectionResult(
+            changedSources: sources.filter { previousSources[$0.descriptor.id]?.sourceHash != $0.sourceHash },
+            removedSourceIDs: checked.filter { previousSources[$0] != nil }.subtracting(sources.map(\.descriptor.id)).subtracting(failures.keys),
+            sourceFailures: failures, verifiedSources: sources)
+        result.checkedSourceIDs = checked
+        return result
     }
 
     func didPublish(generation: ContextStoredGeneration, replacedSourceIDs: Set<ContextSourceID>?, previous: ContextStoredGeneration?) {
@@ -203,9 +178,7 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
                   previous.sources(id: prior.sourceID).contains(where: { $0.descriptor.owner == Self.owner }) else { return true }
             return prior.embedding?.modelFingerprint != vector.modelFingerprint || prior.body != atom.body
         }
-        guard progressed, generation.containsAtom(owner: Self.owner, where: {
-            $0.embedding == nil && !unembeddable.holds($0.id, words: $0.body, epoch: nil)
-        }) else { return }
+        guard progressed, generation.containsAtom(owner: Self.owner, where: { $0.embedding == nil }) else { return }
         Task {
             await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
                 namespace: Self.namespace, stableID: "lived-moment-vectors", operation: .changed, reason: "lived_moment_vectors"))
@@ -222,7 +195,7 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         let exchanges = Dictionary(mine.compactMap { atom in Self.exchange(of: atom.draft).map { (atom.draft.id, $0) } },
                                    uniquingKeysWith: { first, _ in first })
         let clean: Set<String>
-        do { clean = try await ExperienceStore.at(dataRoot).ownersCleanExchanges(Set(exchanges.values)) }
+        do { clean = try await ChatHistoryIndex.shared(dataRoot: dataRoot).cleanExchanges(Set(exchanges.values)) }
         catch {
             return ContextTurnExclusion(atomIDs: Set(mine.map(\.draft.id)), unverified: Set(mine.map(\.draft.sourceID)).sorted().map {
                 ContextDegradedSourceNotice(sourceID: $0, reason: "who spoke and steered its exchange could not be confirmed (\(error.localizedDescription))")
@@ -242,6 +215,49 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         return ContextTurnExclusion(atomIDs: Set(mine.filter { atom in
             !Self.surfaces.contains(surface) || live[atom.draft.id] != atom.draft.body || steered.contains(atom.draft.id)
         }.map(\.draft.id)))
+    }
+
+    static func reminders(in context: TurnContext, among cares: [CognitiveCare]) async -> CognitiveReminderRead.Result {
+        guard let prepared = context.fluidContextTurn, let epoch = prepared.need.queryEmbeddingModelFingerprint else { return ([], []) }
+        let packet = prepared.packet, generation = prepared.generation
+        let held = Set(packet.selectedItems.compactMap { item in
+            generation.atoms(id: item.pointer.atomID).first.flatMap { origin(of: $0.draft)?.source }
+        })
+        let ranks = Dictionary(packet.receipt.memoryRecall.compactMap { score -> (ContextAtomID, Double)? in
+            guard !score.passed, score.associationSeed == nil, score.reading != nil,
+                  let rank = score.rank, rank.isFinite else { return nil }
+            return (score.atomID, rank)
+        }, uniquingKeysWith: max)
+        guard !ranks.isEmpty else { return ([], []) }
+        let unavailable = Set(packet.degradedSources.map(\.sourceID))
+        var candidates: [(atom: ContextStoredAtom, match: CognitiveReminderRead.Match)] = []
+        for care in cares {
+            let source = sourceID(care.id)
+            guard prepared.need.authorization.allowedSourceIDs.contains(source), !unavailable.contains(source) else { continue }
+            for moment in moments(care) where moment.moved != 0 && !held.contains(moment.source) {
+                guard let rank = ranks[moment.id], let exchange = moment.exchange,
+                      let atom = generation.atoms(id: moment.id).first(where: { $0.validToGeneration == nil }),
+                      atom.draft.sourceID == source, atom.draft.body == moment.words,
+                      atom.draft.embedding?.modelFingerprint == epoch,
+                      let original = origin(of: atom.draft), original.source == moment.source, let message = original.message,
+                      let place = HistoryPlace(reference: "history:" + exchange, session: message.session),
+                      place.message == message.id, !place.isHeld(in: context.historyIdentities),
+                      context.historyReplaySpec?.currentUser.map({ place.answers($0.place) }) != true else { continue }
+                let match: CognitiveReminderRead.Match = (
+                    care: care.id, source: moment.source, pointer: place.locator, atom: moment.id,
+                    at: moment.at, positive: moment.moved > 0, detail: moment.detail, rank: rank)
+                candidates.append((atom, match))
+            }
+        }
+        guard !candidates.isEmpty else { return ([], []) }
+        let leads = context.historyReplaySpec?.historyLeads?.select(excluding: context.historyIdentities)
+        let check = await prepared.verify(candidates.map(\.atom))
+        let failed = Set(check.unverified.map(\.sourceID))
+        let matches = candidates.filter { atom, match in
+            !failed.contains(atom.draft.sourceID) && !check.atomIDs.contains(match.atom)
+                && leads?.passages.contains(where: { $0.place.locator == match.pointer }) != true
+        }.map(\.match)
+        return (matches, check.unverified.map(\.reason))
     }
 
     static func origin(of draft: ContextAtomDraft) -> (source: String, message: (session: String, id: String)?)? {
@@ -265,7 +281,7 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
         let about = NativeContextProjectionText.clean(care.about)
         var positions: [[String]: Int] = [:]
         var moments: [Moment] = []
-        for moment in care.story {
+        for moment in care.recalledStory {
             let key = [moment.source, String(moment.at.timeIntervalSince1970.bitPattern), moment.felt]
             let position = positions[key, default: 0]
             positions[key] = position + 1
@@ -280,12 +296,14 @@ struct LivedMomentContext: ContextCompiledProjectionProvider, Sendable {
             let said = NativeContextProjectionText.clean(moment.understood ?? moment.note)
             let felt = NativeContextProjectionText.clean(moment.felt)
             guard !about.isEmpty, !said.isEmpty else { continue }
-            let words = about + ": " + said + (felt.isEmpty ? "" : " (felt \(felt))")
+            let pointer = moment.project.map { " · " + $0.pointer } ?? ""
+            let words = about + ": " + said + (felt.isEmpty ? "" : " (felt \(felt))") + pointer
             guard !NativeContextProjectionText.containsDisallowedControl(words),
                   !ContextSecretContentPolicy.containsSecretLikeContent(words) else { continue }
             let id = ContextStableID.atom(sourceID: sourceID, kind: .memory, headingPath: [], blockAnchor: "lived-"
                 + ContextStableID.digest(parts: key + [String(position)]))
-            moments.append(Moment(id: id, at: moment.at, source: moment.source, exchange: exchange, words: words,
+            moments.append(Moment(id: id, at: moment.at, source: moment.source, exchange: exchange,
+                                  opening: moment.project?.opening, words: words, detail: said,
                                   moved: moment.moved.isFinite ? moment.moved : 0))
         }
         return moments

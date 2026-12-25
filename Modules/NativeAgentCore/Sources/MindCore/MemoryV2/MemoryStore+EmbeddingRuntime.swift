@@ -76,7 +76,7 @@ extension MemoryStore {
 
     public static let actionIndexMissesEmbeddedWithAsk = 16
 
-    public func indexedActionVectors(_ texts: [String], turn: Turn?) async throws -> (epoch: MemoryEmbeddingEpoch, vectors: [[Float]?], unembeddable: [Int: String]) {
+    public func indexedActionVectors(_ texts: [String], turn: Turn?) async throws -> (epoch: MemoryEmbeddingEpoch, vectors: [[Float]?]) {
         try await ensureCanonicalAttachment(preview: turn?.doorPreview != nil)
         guard let storage else { throw MemoryV2Error.storageUnavailable }
         guard let epoch = try residentEmbeddingEpoch() else {
@@ -85,19 +85,12 @@ extension MemoryStore {
         }
         let index = try await storage.actionEmbeddingIndex(epoch: epoch)
         let dimensions = embedder?.dimensions
-        var vectors: [[Float]?] = []
-        vectors.reserveCapacity(texts.count)
-        var unembeddable: [Int: String] = [:]
-        var misses = 0
-        for (offset, text) in texts.enumerated() {
-            let hash = Self.actionTextHash(text)
-            let vector = index.vectors[hash].flatMap { $0.count == dimensions ? $0 : nil }
-            vectors.append(vector)
-            if let reason = index.failures[hash] { unembeddable[offset] = reason }
-            else if vector == nil { misses += 1 }
+        let vectors = texts.map { text in
+            index.vectors[Self.actionTextHash(text)].flatMap { $0.count == dimensions ? $0 : nil }
         }
+        let misses = vectors.count { $0 == nil }
         if misses > 0, turn?.doorPreview == nil { requestActionIndexUpdate() }
-        guard misses > Self.actionIndexMissesEmbeddedWithAsk else { return (epoch, vectors, unembeddable) }
+        guard misses > Self.actionIndexMissesEmbeddedWithAsk else { return (epoch, vectors) }
         if let actionIndexFailure {
             throw MemoryV2Error.underlying("Action search index could not be built: \(actionIndexFailure)\nEpoch evidence: \(epoch.rawValue)")
         }
@@ -119,9 +112,8 @@ extension MemoryStore {
             let dimensions = embedder.dimensions
             let index = try await disk.actionEmbeddingIndex(epoch: epoch)
             let indexed = index.vectors.filter { $0.value.count == dimensions }
-            let failures = index.failures
             try await self.checkEmbeddingConvergence()
-            let missing = byHash.keys.filter { indexed[$0] == nil && failures[$0] == nil }.sorted()
+            let missing = byHash.keys.filter { indexed[$0] == nil }.sorted()
             for start in stride(from: 0, to: missing.count, by: 8) {
                 let hashes = Array(missing[start..<min(start + 8, missing.count)])
                 let texts = try hashes.map { hash in
@@ -130,25 +122,16 @@ extension MemoryStore {
                     }
                     return text
                 }
-                let batch = try await embedder.embedItemsWithEpoch(texts)
+                let batch = try await embedder.embedWithEpoch(texts)
                 try await self.checkEmbeddingConvergence()
                 guard batch.epoch == epoch, try embedder.embeddingEpoch == epoch else {
                     await self.requestActionIndexUpdate()
                     throw MemoryV2Error.underlying("The MemoryV2 action index changed epoch while updating.")
                 }
-                guard batch.items.count == hashes.count else {
-                    throw MemoryV2Error.underlying("Action search received unusable vectors from the memory search model.")
-                }
-                for (hash, item) in zip(hashes, batch.items) {
-                    switch item {
-                    case .vector(let vector): try VectorMath.requireUsable(vector, dimensions: dimensions)
-                    case .unembeddable(let reason): nativeLog("[action-index] unembeddable %@: %@", hash, reason)
-                    }
-                }
-                try await disk.writeActionEmbeddings(Dictionary(uniqueKeysWithValues: zip(hashes, batch.items)), epoch: epoch)
+                try await disk.writeActionEmbeddings(Dictionary(uniqueKeysWithValues: zip(hashes, batch.vectors)), epoch: epoch)
                 try await self.checkEmbeddingConvergence()
             }
-            try await disk.writeActionEmbeddings([:], epoch: epoch, retaining: Set(indexed.keys).union(failures.keys).union(byHash.keys))
+            try await disk.writeActionEmbeddings([:], epoch: epoch, retaining: Set(indexed.keys).union(byHash.keys))
         }
         try await withTaskCancellationHandler {
             try await fill.value
@@ -159,34 +142,21 @@ extension MemoryStore {
 
     public func warmUpEmbeddingsAtLaunch() async {
         defer { requestActionIndexUpdate() }
-        guard let snapshot = embeddingRuntimeSnapshot() else {
-            nativeLog("[embedding-warmup] SKIP: embeddingRuntimeSnapshot() returned nil — memoryV2 actor not initialized yet?")
-            OrganPulse.record("embedding_warmup", .held, note: "memory store not attached")
-            return
-        }
-        nativeLog("""
-            [embedding-warmup] snapshot: mode=\(snapshot.mode) backend=requested:\(snapshot.requestedBackend)/effective:\(snapshot.effectiveBackend) \
-            coreMLLoaded=\(snapshot.coreMLLoaded) modelLoadable=\(snapshot.modelLoadable) resourcesAvailable=\(snapshot.coreMLResourcesAvailable) \
-            modelId=\(snapshot.modelId)
-            """)
-        if snapshot.coreMLLoaded {
-            nativeLog("[embedding-warmup] SKIP: already loaded by another path")
-            OrganPulse.record("embedding_warmup", .nothing, note: "already loaded")
-            return
-        }
-        nativeLog("[embedding-warmup] attempting load — modelLoadable=\(snapshot.modelLoadable)")
         do {
             try await warmUpEmbedder()
-            nativeLog("[embedding-warmup] SUCCESS: bge-large-en-v1.5 eagerly warmed for Fast mode")
-            OrganPulse.record("embedding_warmup", .worked, note: "embedder loaded")
-            let after = embeddingRuntimeSnapshot()
-            nativeLog("""
-                [embedding-warmup] post-load snapshot: coreMLLoaded=\(after?.coreMLLoaded ?? false) effectiveBackend=\(after?.effectiveBackend ?? "nil")
-                """)
+            OrganPulse.record("embedding_warmup", .worked, note: "provider ready")
         } catch {
             nativeLog("[embedding-warmup] FAILED: \(error.localizedDescription)")
             OrganPulse.record("embedding_warmup", error is CancellationError ? .stopped : .failed, note: error.localizedDescription)
         }
+    }
+
+    package func measureEmbeddingProvider() async throws -> MemoryEmbeddingBatch {
+        guard let embedder else { throw MemoryV2Error.storageUnavailable }
+        if let managed = embedder as? ManagedEmbeddingProvider {
+            return try await managed.activationProbe(fresh: true)
+        }
+        return try await embedder.embedWithEpoch([MemoryEmbeddingEpoch.activationProbeText])
     }
 
     public func configureEmbeddingBackendAndReindex(enabled: Bool) async throws {
@@ -194,9 +164,10 @@ extension MemoryStore {
         guard let managed = embedder as? ManagedEmbeddingProvider else {
             throw MemoryV2Error.underlying("embedding runtime is not configurable")
         }
-        let candidate = try managed.prepareBackend(enabled: enabled)
-        _ = try await reindexMemoryEmbeddings(using: candidate)
+        let candidate = try await managed.prepareBackend(enabled: enabled)
+        _ = try await reindexMemoryEmbeddings(using: candidate.provider, preparedProbe: candidate.probe)
         try await managed.setBackend(enabled: enabled)
+        if enabled { requestEmbeddingEpochReconcile() }
         requestActionIndexUpdate()
     }
 }

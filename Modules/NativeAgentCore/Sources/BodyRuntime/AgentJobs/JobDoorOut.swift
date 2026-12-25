@@ -1,53 +1,59 @@
 import Synchronization
 import NativeAgentCore
 import ProviderRouting
-// Blueprint: | `JobDoorOut.swift` | Job event publication, terminal output and permission failures. |
+// Blueprint: | `JobDoorOut.swift` | One owner of a job's open requests and its published events: a question, its answer and the one ending go out in the order they became true |
 
 final class JobDoorOut: Sendable {
+    private struct Said {
+        var ended = false
+        var accepted = false
+        var asking: [JobPermissionRequest] = []
+    }
+
     private let continuation: AsyncThrowingStream<JobEvent, Error>.Continuation
-    let organ: String
-    private let ended = Atomic(false)
-    private let process: AgentLineProcess?
-    private let permissionFailure = Mutex<JobDoorFailure?>(nil)
+    private let organ: String
+    private let said = Mutex(Said())
 
-    var permissionFailureMessage: String? { permissionFailure.withLock { $0?.message } }
-
-    init(_ continuation: AsyncThrowingStream<JobEvent, Error>.Continuation, contact: AgentPeerContact,
-         process: AgentLineProcess? = nil) {
+    init(_ continuation: AsyncThrowingStream<JobEvent, Error>.Continuation, contact: AgentPeerContact) {
         self.continuation = continuation
-        self.process = process
         organ = "agent:" + contact.name.lowercased()
     }
 
     func send(_ event: JobEvent) {
-        let ending: Bool = if case .ended = event { true } else { false }
-        let wasEnded = ending ? ended.exchange(true, ordering: .acquiringAndReleasing) : ended.load(ordering: .acquiring)
-        guard !wasEnded else { return }
+        said.withLock { publish(event, &$0) }
+    }
+
+    func ask(_ request: JobPermissionRequest) {
+        said.withLock {
+            $0.asking.append(request)
+            publish(.needsYou(request), &$0)
+        }
+    }
+
+    func answered(_ id: String) {
+        said.withLock { said in
+            said.asking.removeAll { $0.id == id }
+            publish(said.asking.first.map(JobEvent.needsYou) ?? .answered(id), &said)
+        }
+    }
+
+    private func publish(_ event: JobEvent, _ said: inout Said) {
+        guard !said.ended else { return }
         switch event {
-        case .working(let note): OrganPulse.record(organ, .worked, note: String(note.prefix(200)))
-        case .ended(.finished, _): OrganPulse.record(organ, .worked, note: "finished the job")
-        case .ended(.failed(let why), _): OrganPulse.record(organ, .failed, note: String(why.prefix(300)))
-        case .ended(.stopped(let why), _): OrganPulse.record(organ, .stopped, note: String(why.prefix(300)))
-        case .started, .needsYou, .deliverable, .interrupted: break
+        case .accepted:
+            guard !said.accepted else { return }
+            said.accepted = true
+        case .working(let note, _): OrganPulse.record(organ, .worked, note: String(note.prefix(200)))
+        case .ended(let outcome, _):
+            said.ended = true
+            switch outcome {
+            case .finished: OrganPulse.record(organ, .worked, note: "finished the job")
+            case .stopped(let why), .interrupted(let why): OrganPulse.record(organ, .stopped, note: String(why.prefix(300)))
+            case .failed(let why), .unknown(let why, _), .notSent(let why): OrganPulse.record(organ, .failed, note: String(why.prefix(300)))
+            }
+        case .needsYou, .suspended, .answered, .deliverable, .stopUnconfirmed: break
         }
         continuation.yield(event)
-        if ending { continuation.finish() }
+        if said.ended { continuation.finish() }
     }
-
-    func fail(_ failure: JobDoorFailure) {
-        if let process {
-            permissionFailure.withLock { if $0 == nil { $0 = failure } }
-            process.failOutput(failure)
-            return
-        }
-        guard !ended.exchange(true, ordering: .acquiringAndReleasing) else { return }
-        OrganPulse.record(organ, .failed, note: String(failure.message.prefix(300)))
-        continuation.finish(throwing: failure)
-    }
-
-    func stopped(_ why: String) {
-        guard !ended.exchange(true, ordering: .acquiringAndReleasing) else { return }
-        OrganPulse.record(organ, .stopped, note: why)
-    }
-
 }

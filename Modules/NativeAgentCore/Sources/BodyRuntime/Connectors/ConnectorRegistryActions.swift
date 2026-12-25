@@ -101,38 +101,17 @@ public enum ConnectorRegistryActions {
             throw workspaceValidationError("Workspace paths cannot use symlinks.")
         }
 
-        let wsPath = workspaceRegistryPath(root: root)
-        let now = ISO8601DateFormatter().string(from: Date())
         let record = WorkspaceRecord(
             id: UUID().uuidString,
             name: cleanedName,
             path: requestedURL.path,
             permissions: permissions,
-            createdAt: now
+            createdAt: NativeTimestampFormat.plainZulu(Date())
         )
-        let added = try await DurableFiles.withFileLock(wsPath) {
-            let fm = FileManager.default
-            try fm.createDirectory(at: wsPath.deletingLastPathComponent(), withIntermediateDirectories: true)
-            var rows: [[String: Any]] = []
-            let exists: Bool
-            do {
-                _ = try fm.attributesOfItem(atPath: wsPath.path)
-                exists = true
-            } catch CocoaError.fileReadNoSuchFile {
-                exists = false
-            }
-            if exists {
-                let data = try Data(contentsOf: wsPath)
-                guard let arr = try JSONSerialization.jsonObject(with: data, options: []) as? [[String: Any]] else {
-                    throw workspaceValidationError("Saved workspaces must be an array of objects.")
-                }
-                rows = arr
-            }
-            for existing in rows {
-                guard let existingPath = existing["path"] as? String, !existingPath.isEmpty else { continue }
-                let existingURL = URL(fileURLWithPath: existingPath).standardizedFileURL
+        let refreshed = try workspaces(at: workspaceRegistryPath(root: root)).edit { rows in
+            for existing in rows where !existing.path.isEmpty {
                 let candidate = requestedURL.path
-                let prior = existingURL.path
+                let prior = URL(fileURLWithPath: existing.path).standardizedFileURL.path
                 let tail = NativeAgentWorkspaceRoot.relativePath(candidate, under: prior)
                 if tail == "" {
                     throw workspaceValidationError("That workspace is already registered.")
@@ -141,15 +120,10 @@ public enum ConnectorRegistryActions {
                     throw workspaceValidationError("Workspace folders cannot overlap.")
                 }
             }
-            let rowData = try JSONEncoder().encode(record)
-            let row = try JSONSerialization.jsonObject(with: rowData, options: []) as? [String: Any] ?? [:]
-            rows.append(row)
-            let out = try JSONSerialization.data(withJSONObject: rows, options: [.sortedKeys, .prettyPrinted])
-            try DurableFiles.writeDataAtomicDurable(out, to: wsPath)
-            return record
+            rows.append(record)
+            return rows
         }
-        let refreshed = try await listWorkspaces(root: root)
-        return (added, refreshed, refreshed.contains { $0.id == added.id })
+        return (record, refreshed, refreshed.contains { $0.id == record.id })
     }
 
     private static func workspaceValidationError(_ message: String) -> NSError {
@@ -160,17 +134,14 @@ public enum ConnectorRegistryActions {
         root.appendingPathComponent("connectors/workspaces.json")
     }
 
-    public static func listWorkspaces(root: URL) async throws -> [WorkspaceRecord] {
-        let path = workspaceRegistryPath(root: root)
-        let raw = try await DurableFiles.readJSON(path, ifMissing: .array([]))
-        return try decodeWorkspaces(raw, at: path)
+    static func workspaces(at path: URL) -> Kept<[WorkspaceRecord]> {
+        .at(path, empty: [], form: .json([.sortedKeys, .prettyPrinted]).namingDamage { _ in
+            PersistenceCoreError.ioFailure("\(path.path) is not a list of workspaces; repair it before using workspaces")
+        })
     }
 
-    static func decodeWorkspaces(_ raw: JSONValue, at path: URL) throws -> [WorkspaceRecord] {
-        guard case .array = raw else {
-            throw PersistenceCoreError.ioFailure("\(path.path) is not a list of workspaces; repair it before using workspaces")
-        }
-        return try JSONDecoder().decode([WorkspaceRecord].self, from: raw.serializedData(pretty: false))
+    public static func listWorkspaces(root: URL) throws -> [WorkspaceRecord] {
+        try workspaces(at: workspaceRegistryPath(root: root)).read()
     }
 }
 

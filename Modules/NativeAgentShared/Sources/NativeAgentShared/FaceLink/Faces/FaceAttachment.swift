@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `FaceAttachment.swift` | Attachment identity, bytes or granted resource, and the transcript type its kind is saved as |
+// Blueprint: | `FaceAttachment.swift` | Attachment identity, local preview, bytes or granted resource, and the transcript type its kind is saved as |
 
 public struct FaceAttachment: Codable, Sendable, Equatable {
     public var id: String
@@ -8,6 +8,7 @@ public struct FaceAttachment: Codable, Sendable, Equatable {
     public var byteCount: Int
     public var resource: ResourceGrant?
     public var bytes: Data?
+    public var local: LocalPreview?
     public var utterance: SpeechUtterance?
     public init(id: String, name: String, mimeType: String, byteCount: Int, resource: ResourceGrant?, bytes: Data?,
                 utterance: SpeechUtterance? = nil) {
@@ -18,6 +19,12 @@ public struct FaceAttachment: Codable, Sendable, Equatable {
         self.resource = resource
         self.bytes = bytes
         self.utterance = utterance
+    }
+
+    public struct LocalPreview: Codable, Equatable, Sendable {
+        public let png: Data?
+        public let items: Int?
+        public init(png: Data?, items: Int?) { self.png = png; self.items = items }
     }
 
     public var transcriptType: String {

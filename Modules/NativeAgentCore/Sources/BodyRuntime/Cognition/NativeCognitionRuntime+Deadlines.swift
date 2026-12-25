@@ -12,17 +12,12 @@ struct CoalescingDeadline {
     let id = UUID().uuidString
     private(set) var generation: UInt64 = 0
     var scheduledAt: Date?
-    var armed: Bool { scheduledAt != nil }
 
     @discardableResult
     mutating func invalidate() -> UInt64 {
         generation &+= 1
         scheduledAt = nil
         return generation
-    }
-
-    mutating func consumeForFire() {
-        scheduledAt = nil
     }
 }
 
@@ -249,11 +244,7 @@ extension NativeCognitionRuntime {
             await OneClock.at(dataRoot).release(held: maintenanceDeadlineID, order: generation)
             return
         }
-        if !force,
-           cognitionDeadline.scheduledAt == deadline,
-           cognitionDeadline.armed {
-            return
-        }
+        if !force, cognitionDeadline.scheduledAt == deadline { return }
         let generation = cognitionDeadline.invalidate()
         cognitionDeadline.scheduledAt = deadline
         await OneClock.at(dataRoot).hold(maintenanceDeadlineID, until: deadline, order: generation) { [weak self] _, _ in
@@ -269,7 +260,7 @@ extension NativeCognitionRuntime {
         scheduledAt: Date
     ) async {
         guard generation == cognitionDeadline.generation else { return }
-        cognitionDeadline.consumeForFire()
+        cognitionDeadline.scheduledAt = nil
         guard now() >= scheduledAt else {
             await rescheduleCognitionMaintenanceDeadline()
             return
@@ -300,6 +291,7 @@ extension NativeCognitionRuntime {
         sourceWakes.canonDirty = true
         sourceWakes.horizonDirty = true
         sourceWakes.clockDirty = true
+        await sourceTimesChanged(force: true)
         await rescheduleCognitionMaintenanceDeadline(force: true)
         await rescheduleResidualRepairDeadline()
     }

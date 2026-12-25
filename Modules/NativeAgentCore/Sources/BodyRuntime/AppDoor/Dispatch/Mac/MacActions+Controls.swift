@@ -1,4 +1,5 @@
 import Foundation
+import MacNerves
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MacActions+Controls.swift` | Clipboard, menus and Mac navigation |
@@ -106,23 +107,23 @@ private struct MacGoArgs: MacWireArgs {
     static let nameField = DoorFieldDescriptor.string("name", """
         An app name, a file/folder path (~ allowed), an http/https URL, or an x-apple.systempreferences: pane link.
         """, required: true)
-    static let frontField = DoorFieldDescriptor.bool("front", """
-        Only when the task explicitly asks to bring it forward: switch the screen to this destination. Defaults to false, \
-        which opens it behind.
-        """)
-    static let doorFields: [DoorFieldDescriptor] = [nameField, frontField]
+    static let appField = DoorFieldDescriptor.string("app", "Use this exact installed app instead of the default for a file or URL.")
+    static let frontField = DoorFieldDescriptor.bool("front", "Only when asked to show it. Otherwise open behind.")
+    static let doorFields: [DoorFieldDescriptor] = [nameField, appField, frontField]
 
     let name: String
+    let app: String?
     let front: Bool?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         name = try door.requiredString(Self.nameField)
+        app = try door.string(Self.appField)
         front = try door.bool(Self.frontField)
     }
 
     var wire: [String: JSONValue] {
-        var fields: [String: JSONValue] = [:]
-        fields[Self.nameField.name] = JSONValue.string(name)
+        var fields: [String: JSONValue] = [Self.nameField.name: .string(name)]
+        fields[Self.appField.name] = app.map(JSONValue.string)
         fields[Self.frontField.name] = front.map(JSONValue.bool)
         return fields
     }
@@ -132,11 +133,11 @@ extension MacActions {
     static func controlReads() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacClipboardReadArgs.self,
-                name: "clipboard_read",
+                name: "clipboard_read", answers: ClipboardContents.self,
                 availability: .accessibility, run: MacClipboardReadArgs.control,
-                toolClass: .read, reach: .person,
+                toolClass: .read, reach: .person, whose: .others("clipboard"),
                 description: """
-                    Read what is on this Mac's clipboard right now, as text. Read-only: it leaves the clipboard and the screen unchanged.Lines \
+                    Read what is on this Mac's clipboard right now, as text. Read-only: it leaves the clipboard and the screen unchanged. Lines \
                     that are themselves a secret — a password, an API key, a one-time code, a card number, a recovery phrase — come back as \
                     \"[redacted: <reason>]\" and are listed under `redactions`; that is redaction, not an empty clipboard, and re-reading will \
                     not reveal them. Non-text contents (an image, a file, an app's own flavor) are reported by type and size under `types` — \
@@ -146,11 +147,11 @@ extension MacActions {
                     """
             ),
             ActionDescriptor(MacMenuArgs.self,
-                name: "menu",
+                name: "menu", answers: MenuListing.self,
                 availability: .accessibility, run: MacMenuArgs.control,
                 toolClass: .read, reach: .person,
                 description: """
-                    List an app's menu bar as nameable paths — \"File › Export › PDF…\", \"Edit › Find › Find Next\". This is the cheapest \
+                    List an app's menus; the menu bar as nameable paths: \"File › Export › PDF…\", \"Edit › Find › Find Next\". This is the cheapest \
                     deterministic route to anything an app can do: no coordinates, no scrolling, no guessing which toolbar icon means export. \
                     Read-only, and it does not open any menu — the paths come from the app's published accessibility tree whether or not a menu \
                     is drawn. Bounded: three levels deep, capped in item count, one walk (the result says if a bound cut it). Items that are \
@@ -164,7 +165,7 @@ extension MacActions {
     static func controlWrites() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacMenuPressArgs.self,
-                name: "menu_press",
+                name: "menu_press", answers: MenuPressed.self,
                 availability: .accessibility, run: MacMenuPressArgs.control,
                 toolClass: .write, reach: .person, capabilities: [.axInjection, .toolCall],
                 description: """
@@ -172,34 +173,28 @@ extension MacActions {
                     This runs the app's own menu handler — the same thing that happens when a person picks it — so it can save, close, quit, or \
                     delete depending on what you name. A known path needs no `menu` read first, since the press reads the menu bar itself: \
                     an unknown path refuses and lists what is actually there, an ambiguous one refuses and names the candidates, and a disabled \
-                    item refuses; use the cause and supplied remedy. Returns the screen after the press, so you see whether the intended thing \
-                    happened. Needs active Full Mac Accessibility app control; there is no per-call approval.
+                    item refuses; use the cause and supplied remedy. came says what was seen of it. Needs active Full Mac Accessibility app control; there is no per-call approval.
                     """
             ),
             ActionDescriptor(MacClipboardWriteArgs.self,
-                name: "clipboard_write",
+                name: "clipboard_write", answers: ClipboardWritten.self,
                 availability: .accessibility, run: MacClipboardWriteArgs.control,
-                toolClass: .write, reach: .person, capabilities: [.clipboardWrite, .toolCall],
+                toolClass: .write, reach: .person, capabilities: [.clipboardWrite, .toolCall], whose: .own,
                 description: """
                     Put text on this Mac's clipboard, replacing whatever was there. The next paste (⌘V) in any app will produce this text, and \
                     what was on the clipboard before is gone. It types nothing and clicks nothing by itself — to get the text into a document, \
-                    paste it afterwards. Bounded at 100000 characters. The result reports how many characters were written and whether reading \
-                    the clipboard back matched; the text itself is never echoed. Needs active Full Mac Accessibility app control; there is no \
+                    paste it afterwards. Bounded at 100000 characters. The text itself is never echoed. Needs active Full Mac Accessibility app control; there is no \
                     per-call approval.
                     """
             ),
             ActionDescriptor(MacGoArgs.self,
-                name: "go",
+                name: "go", answers: MacActed.self,
                 availability: .accessibility, courier: .go, run: MacGoArgs.verbs,
                 toolClass: .write, reach: .person, capabilities: [.macControl, .toolCall],
                 description: """
-                    Get to an app, file, folder, http/https URL, or System Settings pane link \
-                    (x-apple.systempreferences:com.apple.wifi-settings-extension) through the canonical Mac-control owner, then read the fresh \
-                    screen. Without front it opens or launches behind, activating nothing, and reads that app's window; act with app works \
-                    there. While Shotgun is up it always goes in front. With front:true, only when the task explicitly asks to bring it \
-                    forward, it switches the screen and activation is independently verified. File/URL opening is reported only as an accepted \
-                    request unless the screen proves where it landed. Needs active Full Mac Accessibility app control; there is no per-call \
-                    approval.
+                    Open an app, file, folder, http/https URL or System Settings pane and read its window. For a file or web URL, app names the \
+                    handler by exact name, bundle ID or .app path. Open behind unless Shotgun is up or asked to show it (front:true). \
+                    Check document_arrival and presentation. Needs Full Mac Accessibility.
                     """
             ),
         ]

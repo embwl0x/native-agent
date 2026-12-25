@@ -1,9 +1,9 @@
 import Foundation
-// Blueprint: | `PartFace+Chart.swift` | A chart block's mark (line, bar, area, point, a sector's parts of a whole or a cell grid's rows), axis labels, series of points (given, or bound to one list of its reads, x counting the elements only when it is not bound, a bound point whose x misses or is not the chart's one axis kind (the given points' kind, else its references' x kind) left out and named with its row; its x numeric when every point's x is a number, or with no points every reference's x), how several bar or area series stack, its grid, legend and tick hints, its reference lines and bands, the stale freshness its binds took, and its reading as a compact table, a sector's parts with their shares and total, with each reference named and its staleness said; what newer renderers draw and older ones ignore as unknown keys: a point's uncertainty band (`[x, y, low, high]`, both or neither, low at most high, bindable as low and high, a bound row whose low lies above its high drawing no band there and named among the misses, one whose low or high misses (named by the bind) none either), a series' palette ink (1 to 12), the one highlighted series, a link name shared by charts whose pointed x moves together, small multiples (line and point charts only, since an older renderer stacks bar and area series it would draw together), a callout at a point (`at`) and a shaded x range (`span`) among its references |
+// Blueprint: | `PartFace+Chart.swift` | A chart block's mark (line, bar, area, point, a sector's parts of a whole or a cell grid's rows), axis labels, series of points (given, or bound to one list of its reads, x counting the elements only when it is not bound, a bound point whose x misses or is not the chart's one axis kind (the given points' kind, else its references' x kind) left out and named with its row; its x numeric when every point's x is a number, or with no points every reference's x), how several bar or area series stack, its grid, legend and tick hints, its reference lines (a numeric line may hold a slider by row id) and bands, the stale freshness its binds took, and its reading as a compact table, a sector's parts with their shares and total, with each reference named and its staleness said; what newer renderers draw and older ones ignore as unknown keys: a point's uncertainty band (`[x, y, low, high]`, both or neither, low at most high, bindable as low and high, a bound row whose low lies above its high drawing no band there and named among the misses, one whose low or high misses (named by the bind) none either), a series' palette ink (1 to 12), the one highlighted series, a link name shared by charts whose pointed x moves together, small multiples (line and point charts only, since an older renderer stacks bar and area series it would draw together), a callout at a point (`at`) and a shaded x range (`span`) among its references |
 
 extension PartFace {
     public struct Chart: Codable, Sendable, Equatable {
-        public enum X: Codable, Sendable, Equatable {
+        public enum X: Codable, Sendable, Hashable {
             case number(Double), label(String)
 
             public init(from decoder: any Decoder) throws {
@@ -72,11 +72,41 @@ extension PartFace {
             public let points: [Point]
             public let bind: [String: String]?
             public let ink: Int?
-            public init(name: String, points: [Point], bind: [String: String]? = nil, ink: Int? = nil) {
-                self.name = name; self.points = points; self.bind = bind; self.ink = ink
+            public let about: About?
+            public init(name: String, points: [Point], bind: [String: String]? = nil, ink: Int? = nil, about: About? = nil) {
+                self.name = name; self.points = points; self.bind = bind; self.ink = ink; self.about = about
             }
 
-            private enum CodingKeys: String, CodingKey { case name, points, bind, ink }
+            public enum About: Codable, Sendable, Equatable {
+                case whole(String)
+                case points([String: X])
+
+                public init(from decoder: any Decoder) throws {
+                    let container = try decoder.singleValueContainer()
+                    if let name = try? container.decode(String.self) { self = .whole(name) }
+                    else { self = .points(try container.decode([String: X].self)) }
+                }
+
+                public func encode(to encoder: any Encoder) throws {
+                    var container = encoder.singleValueContainer()
+                    switch self {
+                    case .whole(let name): try container.encode(name)
+                    case .points(let points): try container.encode(points)
+                    }
+                }
+            }
+
+            var abouts: [String] {
+                switch about {
+                case .whole(let name)?: return [name]
+                case .points(let named)?:
+                    let drawn = Set(points.map(\.x))
+                    return named.filter { drawn.contains($0.value) }.keys.sorted()
+                case nil: return []
+                }
+            }
+
+            private enum CodingKeys: String, CodingKey { case name, points, bind, ink, about }
 
             public init(from decoder: any Decoder) throws {
                 let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -84,6 +114,7 @@ extension PartFace {
                 points = try fields.decodeIfPresent([Point].self, forKey: .points) ?? []
                 bind = try fields.decodeIfPresent([String: String].self, forKey: .bind)
                 ink = try fields.decodeIfPresent(Int.self, forKey: .ink)
+                about = try fields.decodeIfPresent(About.self, forKey: .about)
             }
         }
 
@@ -93,18 +124,30 @@ extension PartFace {
         }
 
         public struct Reference: Codable, Sendable, Equatable {
-            public let x: X?
-            public let y: Double?
+            public var x: X?
+            public var y: Double?
+            public var control: String?
+            public var grip: Handle.Grip?
+
+            func placed(_ value: Double) -> Self {
+                var rule = self
+                if y != nil { rule.y = value }
+                else if x?.numeric != nil { rule.x = .number(value) }
+                return rule
+            }
+
             public let from: Double?
             public let to: Double?
             public let at: Point?
             public let span: [X]?
             public let label: String?
             public let tone: String?
+            public let about: String?
 
             public init(x: X? = nil, y: Double? = nil, from: Double? = nil, to: Double? = nil, at: Point? = nil, span: [X]? = nil,
-                        label: String? = nil, tone: String? = nil) {
+                        label: String? = nil, tone: String? = nil, about: String? = nil) {
                 self.x = x; self.y = y; self.from = from; self.to = to; self.at = at; self.span = span; self.label = label; self.tone = tone
+                self.about = about
             }
 
             var said: String {
@@ -138,7 +181,7 @@ extension PartFace {
         public let grid: Bool?
         public let legend: Bool?
         public let ticks: Ticks?
-        public let references: [Reference]?
+        public var references: [Reference]?
         public let stack: String?
         public let highlight: String?
         public let link: String?
@@ -161,8 +204,8 @@ extension PartFace {
         }
 
         var numeric: Bool {
-            let points = series.flatMap(\.points)
-            return points.isEmpty ? marked.allSatisfy { $0.numeric != nil } : points.allSatisfy { $0.x.numeric != nil }
+            if series.allSatisfy({ $0.points.isEmpty }) { return marked.allSatisfy { $0.numeric != nil } }
+            return series.allSatisfy { $0.points.allSatisfy { $0.x.numeric != nil } }
         }
 
         func bound(_ binder: inout Binder) -> Chart {
@@ -174,8 +217,10 @@ extension PartFace {
             for entry in series {
                 guard let bind = entry.bind, let upPath = bind["y"] else { drawn.append(entry); continue }
                 var points: [Point] = []
+                let seriesPlace = place + " " + entry.name
+                binder.at(seriesPlace)
                 for (index, row) in (binder.rows(bind, limit: Self.pointLimit) ?? []).enumerated() {
-                    binder.at(place + " " + entry.name + " row \(index + 1)")
+                    binder.at(seriesPlace + " row \(index + 1)")
                     guard let up = binder.number("y", upPath, from: row["y"]) else { continue }
                     let across: X
                     if let acrossPath = bind["x"] {
@@ -203,7 +248,7 @@ extension PartFace {
                     }
                     points.append(Point(x: across, y: up, low: low, high: high))
                 }
-                drawn.append(Series(name: entry.name, points: points, bind: bind, ink: entry.ink))
+                drawn.append(Series(name: entry.name, points: points, bind: bind, ink: entry.ink, about: entry.about))
             }
             binder.at(place)
             var chart = Chart(mark: mark, x: x, y: y, series: drawn, grid: grid, legend: legend, ticks: ticks, references: references,

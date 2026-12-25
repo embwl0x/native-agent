@@ -9,7 +9,7 @@ import CoreFoundation
 import CryptoKit
 import SQLite3
 import SenseCore
-// Blueprint: | `AgentContactTaskCallbacks.swift` | Durable callbacks retain per-task recovery debt. |
+// Blueprint: | `AgentContactTaskCallbacks.swift` | Durable callbacks, each with its own last failure on its task's row, and the pickup at launch of what was accepted before a restart, one task at a time |
 extension AgentContactTasks {
     func push(operation: String, owner: String, parameters: JSONValue) async throws -> JSONValue {
         guard let params = parameters.foundationObject as? [String: Any],
@@ -66,7 +66,7 @@ extension AgentContactTasks {
     func notifyPush(_ task: AgentContactTask, only owed: Set<String>? = nil) {
         guard bridgeIsActive else { return }
         do { guard try DataRootLife.isCurrent(task.lifeID, in: dataRoot) else { return } }
-        catch { callbackRepair(task.id, operation: "life", error: error); return }
+        catch { callbackFailed(task.id, "life", error); return }
         guard let configs = pushConfigs[task.id]?.filter({ owed?.contains($0.key) ?? true }), !configs.isEmpty else { return }
         let event: [String: Any] = ["taskId": task.id, "contextId": task.context,
                                    "status": ["state": task.state.rawValue]]
@@ -74,7 +74,7 @@ extension AgentContactTasks {
         do {
             let canonical = try NativeAgentA2AWire.project(event, version: "1.0")
             payload = try JSONSerialization.data(withJSONObject: ["statusUpdate": canonical])
-        } catch { callbackRepair(task.id, operation: "encode", error: error); return }
+        } catch { callbackFailed(task.id, "encoding", error); return }
         for config in configs.values {
             let key = task.id + ":" + config.id
             let previous = pushDeliveries[key]
@@ -91,7 +91,7 @@ extension AgentContactTasks {
                 guard self.bridgeIsActive, !Task.isCancelled, self.pushConfigs[task.id]?[config.id]?.generation == config.generation else { return }
                 let failure: String?
                 do { try await config.deliver(payload); failure = nil }
-                catch { failure = (error as? AgentContactFailure)?.message ?? error.localizedDescription }
+                catch { failure = error.localizedDescription }
                 guard self.bridgeIsActive, !Task.isCancelled, self.pushConfigs[task.id]?[config.id]?.generation == config.generation else { return }
                 self.recordCallback(task, config: config, failure: failure)
             })
@@ -109,7 +109,7 @@ extension AgentContactTasks {
             records[sent.id]?.task = task
             if failure == nil, sent.state.terminal { try AgentPeerCredentials.deleteSecret(account: config.account) }
         }
-        catch { callbackRepair(sent.id, operation: "outcome", error: error) }
+        catch { callbackFailed(sent.id, "outcome", error) }
     }
     private func updateCallbacks(_ taskID: String, owner: String, _ change: (inout [String: AgentContactCallback]) -> Void) throws {
         var task = try get(taskID, owner: owner)
@@ -123,7 +123,7 @@ extension AgentContactTasks {
         var owed: Set<String> = []
         guard bridgeIsActive else { return }
         do { guard try DataRootLife.isCurrent(task.lifeID, in: dataRoot) else { return } }
-        catch { callbackRepair(task.id, operation: "life", error: error); return }
+        catch { callbackFailed(task.id, "life", error); return }
         for (id, callback) in task.callbacks ?? [:] where pushConfigs[task.id]?[id] == nil {
             if task.state.terminal, callback.delivered == task.state.rawValue { continue }
             do {
@@ -139,9 +139,9 @@ extension AgentContactTasks {
 
     private func recordRestorationFailure(_ sent: AgentContactTask, id: String, account: String, error: Error) {
         do {
-            guard var task = try records[sent.id]?.task ?? retainedTasks(id: sent.id, owner: sent.owner).first,
+            guard var task = try records[sent.id]?.task ?? retainedTask(id: sent.id, owner: sent.owner),
                   var callback = task.callbacks?[id], callback.account == account else { return }
-            let cause = (error as? AgentContactFailure)?.message ?? error.localizedDescription
+            let cause = error.localizedDescription
             let failure = "Callback restoration failed: \(cause). Repair its Keychain entry, then read the task or activate the bridge to restore it."
             guard callback.failure != failure else { return }
             callback.failure = failure
@@ -149,83 +149,48 @@ extension AgentContactTasks {
             try retain(task)
             records[task.id]?.task = task
         } catch {
-            callbackRepair(sent.id, operation: "restore", error: error)
+            callbackFailed(sent.id, "restoration", error)
         }
     }
 
-    private func callbackRepair(_ taskID: String, operation: String, error: Error) {
-        RepairOwed.owe(dataRoot, id: "callback:" + taskID, kind: .message,
-            operation: "contact.callback." + operation + ":" + taskID, owner: taskID,
-            words: "The retained callback's \(operation) failed: " + error.localizedDescription + ". Its update remains owed.",
-            lever: "Repair the named callback or retained task, then read this task to resume its owed update.")
+    private func callbackFailed(_ taskID: String, _ stage: String, _ error: Error) {
+        nativeLog("Contact task %@: its callback %@ was not saved: %@", taskID, stage, error.localizedDescription)
     }
 
-    func retainedTasksAwaitingRecovery() throws -> [AgentContactTask] {
-        let tasks = try retainedTasks(requireComplete: true)
-        guard let life = tasks.isEmpty ? nil : try DataRootLife.current(in: dataRoot) else { return [] }
-        return tasks.filter { DataRootLife.life(of: $0.lifeID) == life && (!$0.state.terminal || $0.owesCallbacks) }
-    }
     public func redeliverOwedCallbacks() async {
-        let open: [AgentContactTask]
-        let source = dataRoot.appendingPathComponent("agents/a2a-receipts/outcomes.sqlite").path
+        var open: [AgentContactTask] = []
         do { open = try retainedTasksAwaitingRecovery() }
         catch {
-            let detail = """
-                Contact backlog restoration could not read \(source): \(error.localizedDescription). Repair this retained task store, then restart \
-                recovery; do not resend accepted messages.
-                """
-            RepairOwed.owe(dataRoot, id: "contact-backlog", kind: .message, operation: "contact.backlog.restore",
-                owner: source, words: detail, lever: "Repair the named retained task store and restart NativeAgent to resume recovery.")
-            await TurnAdmission.shared.restorationFailed(detail)
-            return
+            nativeLog("Contact tasks accepted before the restart could not be read: %@",
+                error.localizedDescription)
         }
-        RepairOwed.settle(dataRoot, operation: "contact.backlog.restore", evidence: .init(source: source, id: "contact-backlog"))
         var backlog: [AgentContactTask] = []
-        var unavailableSessions: Set<String> = []
         for (session, tasks) in Dictionary(grouping: open.filter { !$0.state.terminal && $0.canonicalRunID != nil }, by: { $0.canonicalSession ?? "" })
             where !session.isEmpty {
             let inputs: [CodexCompletionTranscriptEvidence.SavedTurnInput]
             do { inputs = try await CodexCompletionTranscriptEvidence.savedTurnInputs(dataRoot: dataRoot, sessionId: session) }
             catch {
-                let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl").path
-                let detail = """
-                    Contact backlog restoration could not read \(transcript): \(error.localizedDescription). Repair this conversation and restart \
-                    recovery; do not resend its messages.
-                    """
-                RepairOwed.owe(dataRoot, id: session, kind: .message, operation: "contact.backlog.restore:" + session,
-                    owner: transcript, words: detail, lever: "Repair the named conversation transcript and restart NativeAgent.")
-                await TurnAdmission.shared.restorationFailed(detail, sessionID: session)
-                unavailableSessions.insert(session)
+                let detail = "The app restarted before the turn finished, and its conversation could not be read: \(error.localizedDescription) "
+                    + "How far it got is not known. Do not resend automatically."
+                for task in tasks { unrestored[task.id] = detail }
                 continue
             }
             let place = Dictionary(inputs.enumerated().map { ($1.runId, $0) }, uniquingKeysWith: { first, _ in first })
             let said = tasks.filter { place[$0.canonicalRunID ?? ""] != nil }.sorted { place[$0.canonicalRunID!]! < place[$1.canonicalRunID!]! }
             var queued: [String: AgentContactTurn] = [:]
-            do {
-                for task in said {
-                    let input = inputs[place[task.canonicalRunID!]!]
-                    guard input.awaitingConsumption else { continue }
-                    _ = try input.attachments.get()
-                    guard let turn = queuedTurn(task, input: input) else {
-                        throw AgentContactFailure(code: -32603, message: "Queued task \(task.id) could not recover its exact sender, words or files.")
+            for task in said {
+                let input = inputs[place[task.canonicalRunID!]!]
+                guard input.awaitingConsumption else { continue }
+                do {
+                    guard let turn = try queuedTurn(task, input: input) else {
+                        throw AgentContactFailure(code: -32603, message: "Its exact sender, words or files are not there.")
                     }
                     queued[task.id] = turn
+                } catch {
+                    unrestored[task.id] = "The app restarted before this message was taken up, and it could not be picked up again: "
+                        + error.localizedDescription + " Nothing ran. Send it again."
                 }
-            } catch {
-                let transcript = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl").path
-                let detail = """
-                    Contact backlog restoration could not recover \(transcript): \(error.localizedDescription). Repair the exact queued input, then \
-                    restart recovery; nothing was resent.
-                    """
-                RepairOwed.owe(dataRoot, id: session, kind: .message, operation: "contact.backlog.restore:" + session,
-                    owner: transcript, words: detail,
-                        lever: "Repair the queued sender, transcript or attachment named by this failure, then restart NativeAgent.")
-                await TurnAdmission.shared.restorationFailed(detail, sessionID: session)
-                unavailableSessions.insert(session)
-                continue
             }
-            RepairOwed.settle(dataRoot, operation: "contact.backlog.restore:" + session,
-                evidence: .init(source: "chat/messages/\(session).jsonl", id: session))
             await TurnAdmission.shared.restore(sessionID: session, runs: said.compactMap(\.canonicalRunID))
             restoredInput.merge(queued) { _, current in current }
             backlog += said
@@ -235,17 +200,19 @@ extension AgentContactTasks {
         for (id, record) in records where record.worker == nil && record.task.detail == Self.recovering {
             records.removeValue(forKey: id); order.removeAll { $0 == id }
         }
-        for task in open where !unavailableSessions.contains(task.canonicalSession ?? "") {
+        for task in open {
             do { _ = try get(task.id, owner: task.owner) }
             catch {
-                RepairOwed.owe(dataRoot, id: task.id, kind: .message, operation: "contact.task.restore:" + task.id,
-                    owner: source, words: "Task \(task.id) could not be restored: \(error.localizedDescription). Its saved evidence was preserved.",
-                    lever: "Repair this task's exact retained receipt or transcript and read it again; do not resend the work.")
+                let why = error.localizedDescription
+                nativeLog("Contact task %@ is not picked up yet: %@", task.id, why)
+                if records[task.id] == nil { waitingPickup[task.id] = why }
             }
         }
         for task in backlog where !resuming.contains(task.id) {
             await TurnAdmission.shared.withdraw(sessionID: task.canonicalSession!, runID: task.canonicalRunID!)
         }
-        restoredInput.removeAll()
+        restoredInput = restoredInput.filter { waitingPickup[$0.key] != nil }
+        unrestored = unrestored.filter { waitingPickup[$0.key] != nil }
+        Fault.moved(.contacts)
     }
 }

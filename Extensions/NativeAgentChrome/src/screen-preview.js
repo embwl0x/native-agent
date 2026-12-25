@@ -1,6 +1,9 @@
-// Blueprint: | `screen-preview.js` | Screen pane capture, geometry and secure-field masking |
+import { ProtocolError } from "./protocol-error.js";
+// Blueprint: | `screen-preview.js` | Every picture of a tab: what is protected in any frame, painted over before the picture goes anywhere |
 
-// Embedded surfaces are painted out: their secrets cannot be judged from the parent document.
+const FIELDS = "src/page-agent+fields.js";
+const NOTHING = { areas: [], embeds: null };
+
 export async function captureScreenPreview(payload, workspace, admit, withDebuggerSession) {
   const owned = await workspace.requireForPageAction(payload);
   const receipt = { tabId: owned.tabId, url: owned.url, title: owned.title, userSequence: owned.userSequence };
@@ -10,50 +13,40 @@ export async function captureScreenPreview(payload, workspace, admit, withDebugg
     await admit();
     const tab = await chrome.tabs.get(owned.tabId);
     background = !tab.active;
-    let before, blob;
-    const inspectBeforeCapture = async () => {
-      stage = "secure-field inspection";
-      before = await inspect(tab.id);
-      await admit();
-      stage = "tab capture";
+    const covered = (target, capture) => {
+      stage = "covered tab capture";
+      return coveredPicture(tab.id, target, async () => {
+        await admit();
+        const data = await capture();
+        if (typeof data !== "string" || !data.length) throw new Error("Chrome returned no tab picture");
+        return { data, type: "image/png" };
+      }, { maxWidth: payload.maxWidth, quality: 0.75 });
     };
+    let picture;
     if (background) {
-      if (payload.hasReadText) {
-        return { ...receipt, state: "background", reason: "background tab; showing the returned read" };
-      }
       stage = "debugger session admission";
-      const result = await withDebuggerSession(tab.id, admit, async target => {
-        await inspectBeforeCapture();
-        return chrome.debugger.sendCommand(target(), "Page.captureScreenshot", {
+      const result = await withDebuggerSession(tab.id, admit, target => covered(target, async () => (
+        await chrome.debugger.sendCommand(target(), "Page.captureScreenshot", {
           format: "png", fromSurface: true, captureBeyondViewport: false,
-        });
-      }, { existingOnly: true });
+        }))?.data), { existingOnly: true });
       if (!result) return { ...receipt, state: "background", reason: "tab is in the background without a NativeAgent debugger session" };
       if (result.cleanupError) receipt.cleanupError = result.cleanupError;
-      const capture = result.value;
-      if (typeof capture?.data !== "string" || !capture.data.length) throw new Error("Chrome returned no tab picture");
-      blob = new Blob([Uint8Array.from(atob(capture.data), byte => byte.charCodeAt(0))], { type: "image/png" });
+      picture = result.value;
     } else {
-      await inspectBeforeCapture();
-      // This window's selected tab must remain the exact target; never select a tab to capture it.
-      const selected = await chrome.tabs.query({ windowId: tab.windowId, active: true });
-      if (selected.length !== 1 || selected[0].id !== tab.id) throw new Error("The visible tab changed before capture");
-      const data = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-      const encoded = data.split(",")[1];
-      if (!encoded) throw new Error("Chrome returned no visible tab picture");
-      blob = new Blob([Uint8Array.from(atob(encoded), byte => byte.charCodeAt(0))], { type: "image/png" });
+      picture = await covered(null, async () => {
+        // This window's selected tab must remain the exact target; never select a tab to capture it.
+        const selected = await chrome.tabs.query({ windowId: tab.windowId, active: true });
+        if (selected.length !== 1 || selected[0].id !== tab.id) throw new Error("The visible tab changed before capture");
+        return (await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" })).split(",")[1];
+      });
     }
-    stage = "secure-field geometry verification";
-    const after = await inspect(tab.id);
+    stage = "tab identity check";
+    if (picture.data.length * 3 / 4 > 650_000) throw new Error("The covered picture exceeds the preview transport bound");
     await admit();
     const current = await chrome.tabs.get(tab.id);
-    if (current.active !== tab.active || current.windowId !== tab.windowId || current.url !== tab.url
-        || before.documentId !== after.documentId || JSON.stringify(before.result) !== JSON.stringify(after.result)) {
-      return { ...receipt, state: "unavailable", reason: "tab or secure-field geometry changed during capture; picture withheld" };
+    if (current.active !== tab.active || current.windowId !== tab.windowId || current.url !== tab.url) {
+      return { ...receipt, state: "unavailable", reason: "the tab changed during capture; picture withheld" };
     }
-    stage = "secure-field painting and resizing";
-    const picture = await maskCapturedPicture(blob, before.result, payload.maxWidth);
-    await admit();
     return { ...receipt, state: "frame", ...picture };
   } catch (error) {
     if (error.details?.cleanupError) receipt.cleanupError = error.details.cleanupError;
@@ -61,149 +54,73 @@ export async function captureScreenPreview(payload, workspace, admit, withDebugg
   }
 }
 
-async function inspect(tabId) {
-  const readings = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: secureFieldGeometry });
-  const reading = readings[0];
-  if (readings.length !== 1 || !reading?.documentId || !reading.result || reading.result.error) {
-    throw new Error(reading?.result?.error ?? "Secure fields could not be inspected");
+export async function coveredPicture(tabId, target, capture, { maxWidth = Infinity, quality }) {
+  const before = await protectedAreas(tabId, target);
+  const picture = await capture();
+  const after = await protectedAreas(tabId, target);
+  const embedded = before.embedded || after.embedded;
+  const standing = ({ documentId, view, areas, embeds }) => JSON.stringify([documentId, view, areas, embedded ? embeds : null]);
+  if (standing(before) !== standing(after)) {
+    throw withheld("The page moved while its picture was taken, so what is protected on it could not be placed. Look again once it is still.");
   }
-  return reading;
+  return painted(picture, after.view, [...after.areas, ...(embedded ? after.embeds : [])], { maxWidth, quality });
 }
 
-// Injected in the isolated extension world. Never reads a field's value, including in closed shadow roots.
-function secureFieldGeometry() {
-  const viewport = window.visualViewport;
-  if (!viewport || viewport.width <= 0 || viewport.height <= 0
-      || ![viewport.width, viewport.height, viewport.offsetLeft, viewport.offsetTop, scrollX, scrollY].every(Number.isFinite)) {
-    return { error: "The tab has no readable viewport" };
-  }
-  const rects = [], roots = [document];
-  let count = 0;
-  while (roots.length) {
-    for (const element of roots.pop().querySelectorAll("*")) {
-      if (++count > 50_000) return { error: "Secure-field inspection exceeded its bounded document walk" };
-      if (element instanceof HTMLElement) {
-        const shadow = chrome.dom.openOrClosedShadowRoot(element);
-        if (shadow) roots.push(shadow);
-      }
-      const autocomplete = (element.getAttribute("autocomplete") ?? "").toLowerCase();
-      const secure = element.matches('input[type="password" i]') || autocomplete.includes("password") || autocomplete.includes("cc-");
-      const embedded = element.matches("iframe, frame, object, embed, fencedframe");
-      if (secure || embedded) {
-        const rect = element.getBoundingClientRect();
-        if (![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width < 0 || rect.height < 0) {
-          return { error: "Secure-field bounds could not be read" };
-        }
-        if (rect.width > 0 && rect.height > 0) rects.push({ x: rect.x, y: rect.y, width: rect.width, height: rect.height });
-      }
+function withheld(message) { return new ProtocolError("picture_withheld", `${message} No picture was delivered; the page can still be read as text.`); }
+
+async function protectedAreas(tabId, target) {
+  const everyFrame = { target: { tabId, allFrames: true }, injectImmediately: true };
+  const frames = await chrome.webNavigation.getAllFrames({ tabId }) ?? [];
+  await chrome.scripting.executeScript({ ...everyFrame, files: [FIELDS] }).catch(() => []);
+  const answers = await chrome.scripting.executeScript({ ...everyFrame, func: () => globalThis.__nativeAgentFields().protectedAreas() }).catch(() => []);
+  const answered = new Map(answers.filter(({ result }) => result).map(({ documentId, result }) => [documentId, result]));
+  const top = frames.find(({ frameId }) => frameId === 0);
+  const own = top && (answered.get(top.documentId) ?? (top.errorOccurred ? NOTHING
+    : target && !/^https?:/.test(top.url) ? await areasThroughDebugger(target) : null));
+  if (!own) throw withheld("Chrome let no reader check this page for protected fields.");
+  let embedded = false;
+  if (own.embeds?.length) {
+    embedded = answers.some(({ frameId, result }) => frameId !== 0 && result?.areas.length);
+    for (const { frameId, documentId, errorOccurred } of embedded ? [] : frames) {
+      if (frameId === 0 || answered.has(documentId) || errorOccurred) continue;
+      if (await chrome.webNavigation.getFrame({ tabId, frameId })) { embedded = true; break; }
     }
   }
-  return { width: viewport.width, height: viewport.height, offsetLeft: viewport.offsetLeft, offsetTop: viewport.offsetTop,
-    scrollX, scrollY, url: location.href, rects };
+  return { documentId: top.documentId, ...own, embedded };
 }
 
-async function maskCapturedPicture(blob, masks, maxWidth) {
-  const bitmap = await createImageBitmap(blob);
+async function areasThroughDebugger(target) {
+  const source = await (await fetch(chrome.runtime.getURL(FIELDS))).text();
+  const { frameTree } = await chrome.debugger.sendCommand(target(), "Page.getFrameTree");
+  const { executionContextId } = await chrome.debugger.sendCommand(target(), "Page.createIsolatedWorld",
+    { frameId: frameTree.frame.id, worldName: "nativeagent" });
+  const { result } = await chrome.debugger.sendCommand(target(), "Runtime.evaluate",
+    { expression: `${source}\n;globalThis.__nativeAgentFields().protectedAreas()`, contextId: executionContextId, returnByValue: true });
+  return result?.value ?? null;
+}
+
+async function painted({ data, type, extent }, view, areas, { maxWidth, quality }) {
+  const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(data), character => character.charCodeAt(0))], { type }));
   try {
+    if (!areas.length && type === "image/jpeg" && bitmap.width <= maxWidth) return { format: "jpeg", width: bitmap.width, height: bitmap.height, data };
     if (bitmap.width <= 0 || bitmap.height <= 0 || bitmap.width * bitmap.height > 32_000_000) {
-      throw new Error("The tab picture is empty or exceeds the bounded painter");
-    }
-    // Mask at source resolution before downscaling, just like the Mac path.
-    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("The secure-field painter is unavailable");
-    context.drawImage(bitmap, 0, 0);
-    context.fillStyle = "#181818";
-    const scaleX = bitmap.width / masks.width, scaleY = bitmap.height / masks.height;
-    for (const rect of masks.rects) {
-      const x = Math.floor((rect.x - masks.offsetLeft) * scaleX) - 2;
-      const y = Math.floor((rect.y - masks.offsetTop) * scaleY) - 2;
-      context.fillRect(x, y, Math.ceil(rect.width * scaleX) + 4, Math.ceil(rect.height * scaleY) + 4);
+      throw withheld("The picture is empty or too large to cover.");
     }
     const scale = Math.min(1, maxWidth / bitmap.width);
-    const width = Math.max(1, Math.round(bitmap.width * scale));
-    const height = Math.max(1, Math.round(bitmap.height * scale));
-    const small = new OffscreenCanvas(width, height);
-    const painter = small.getContext("2d");
-    if (!painter) throw new Error("The preview resizer is unavailable");
-    painter.drawImage(canvas, 0, 0, width, height);
-    const jpeg = await small.convertToBlob({ type: "image/jpeg", quality: 0.75 });
-    if (jpeg.size > 650_000) throw new Error("The masked picture exceeds the preview transport bound");
-    const bytes = new Uint8Array(await jpeg.arrayBuffer());
+    const width = Math.max(1, Math.round(bitmap.width * scale)), height = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = new OffscreenCanvas(width, height), context = canvas.getContext("2d");
+    context.drawImage(bitmap, 0, 0, width, height);
+    context.fillStyle = "#181818";
+    const shown = extent ?? view?.window;
+    for (const area of areas) {
+      const left = Math.floor((area.x - view.x) / shown.width * width) - 2, top = Math.floor((area.y - view.y) / shown.height * height) - 2;
+      const right = Math.ceil((area.x + area.width - view.x) / shown.width * width) + 2;
+      const bottom = Math.ceil((area.y + area.height - view.y) / shown.height * height) + 2;
+      context.fillRect(left, top, right - left, bottom - top);
+    }
+    const bytes = new Uint8Array(await (await canvas.convertToBlob({ type: "image/jpeg", quality })).arrayBuffer());
     let binary = "";
     for (let start = 0; start < bytes.length; start += 8192) binary += String.fromCharCode(...bytes.subarray(start, start + 8192));
     return { format: "jpeg", width, height, data: btoa(binary) };
   } finally { bitmap.close(); }
-}
-
-// A look's existing lease reads geometry once, immediately before its one capture.
-// Missing geometry belongs only to the pane, never to the agent's read or its failures.
-export async function readPicturePreviewGeometry(target, viewport) {
-  try { return await pictureFieldGeometry(target, viewport); }
-  catch { return null; }
-}
-
-// Read the exact DOM (with shadow trees), without attaching again or injecting into a PDF.
-async function pictureFieldGeometry(target, viewport) {
-  const snapshot = await chrome.debugger.sendCommand(target, "DOMSnapshot.captureSnapshot", { computedStyles: [] });
-  const document = snapshot.documents?.at(0);
-  const strings = snapshot.strings;
-  if (!document || !Array.isArray(strings) || !Array.isArray(document.nodes?.attributes)
-      || !Array.isArray(document.nodes?.nodeName) || !Array.isArray(document.layout?.nodeIndex) || !Array.isArray(document.layout?.bounds)
-      || !(viewport?.clientWidth > 0) || !(viewport?.clientHeight > 0)
-      || ![viewport.clientWidth, viewport.clientHeight, viewport.pageX, viewport.pageY].every(Number.isFinite)
-      || document.nodes.attributes.length > 50_000) {
-    throw new Error("The picture's secure-field geometry is unavailable");
-  }
-  const rects = [];
-  // A 24 KiB metadata allowance at 192 JSON bytes per four-number rect permits 128 masks.
-  // More masks cover the whole capture rather than growing the response or dropping a secret.
-  const maxRects = Math.floor(24 * 1024 / 192);
-  // DOMSnapshot uses -1 for an empty string, including boolean attribute values.
-  const stringAt = index => {
-    if (index === -1) return "";
-    if (!Number.isSafeInteger(index) || index < 0) return undefined;
-    const value = strings.at(index);
-    return typeof value === "string" ? value : undefined;
-  };
-  // The snapshot's attribute and layout tables are parallel, with indexes into strings/nodes.
-  for (const [position, nodeIndex] of document.layout.nodeIndex.entries()) {
-    const validNodeIndex = Number.isSafeInteger(nodeIndex) && nodeIndex >= 0;
-    const attributes = validNodeIndex ? document.nodes.attributes.at(nodeIndex) : undefined;
-    const tag = validNodeIndex ? stringAt(document.nodes.nodeName.at(nodeIndex))?.toLowerCase() : undefined;
-    let readable = !!tag && Array.isArray(attributes) && attributes.length % 2 === 0;
-    const attrs = new Map();
-    if (readable) {
-      for (let index = 0; index < attributes.length; index += 2) {
-        const name = stringAt(attributes.at(index)), value = stringAt(attributes.at(index + 1));
-        if (name === undefined || value === undefined) { readable = false; break; }
-        attrs.set(name.toLowerCase(), value.toLowerCase());
-      }
-    }
-    const autocomplete = attrs.get("autocomplete") ?? "";
-    const secure = (tag === "input" && attrs.get("type") === "password") || autocomplete.includes("password") || autocomplete.includes("cc-");
-    if (!readable) throw new Error("The picture's node identity or attributes could not be read");
-    const embedded = ["iframe", "frame", "object", "embed", "fencedframe"].includes(tag);
-    if (!secure && !embedded) continue;
-    const bounds = document.layout.bounds.at(position);
-    const [x, y, width, height] = Array.isArray(bounds) ? bounds : [];
-    if (!Array.isArray(bounds) || bounds.length !== 4 || ![x, y, width, height].every(Number.isFinite) || width < 0 || height < 0) {
-      throw new Error("The picture's secure-field bounds could not be read");
-    }
-    const localX = x - viewport.pageX, localY = y - viewport.pageY;
-    const farX = localX + width, farY = localY + height;
-    if (![localX, localY, farX, farY].every(Number.isFinite)) {
-      throw new Error("The picture's capture-relative bounds could not be read");
-    }
-    const left = Math.max(0, localX), top = Math.max(0, localY);
-    const right = Math.min(viewport.clientWidth, farX), bottom = Math.min(viewport.clientHeight, farY);
-    if (right > left && bottom > top) {
-      if (rects.length === maxRects) {
-        return { width: viewport.clientWidth, height: viewport.clientHeight,
-          rects: [{ x: 0, y: 0, width: viewport.clientWidth, height: viewport.clientHeight }] };
-      }
-      rects.push({ x: left, y: top, width: right - left, height: bottom - top });
-    }
-  }
-  return { width: viewport.clientWidth, height: viewport.clientHeight, rects };
 }

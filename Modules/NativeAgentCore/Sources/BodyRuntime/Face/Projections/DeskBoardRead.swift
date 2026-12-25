@@ -3,8 +3,7 @@ import Foundation
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-import MacNerves
-// Blueprint: | `DeskBoardRead.swift` | Checked Desk snapshot and independent source failures |
+// Blueprint: | `DeskBoardRead.swift` | Checked Desk snapshot, what waits on the user as it stood, and independent source failures |
 
 public struct DeskBoardRead: Sendable {
     public var revision: UInt64 = 0
@@ -13,10 +12,10 @@ public struct DeskBoardRead: Sendable {
     public var agentJobs: DeskLaneState<AgentJob> = .rows([])
     public var overview: WorkOverview?
 
-    public var approvals: Result<[ApprovalRecord], Error> = .success([])
-    public var inbox: Result<[InboxItemRecord], Error> = .success([])
+    public var waiting = WaitingList.Reading()
 
     public var items: [DeskItem] { deskState?.items ?? [] }
+    var onUser: Set<String> { waiting.face.records }
     public init(
         deskState: DeskState? = nil,
         deskError: String? = nil,

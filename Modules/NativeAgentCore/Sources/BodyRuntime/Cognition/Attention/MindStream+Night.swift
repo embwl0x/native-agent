@@ -4,6 +4,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
+import ProviderRouting
 // Blueprint: | `MindStream+Night.swift` | Night and rest admission, cognition settlement and handoff; every night runs on the mind's own turn, whoever asked for it; its dreams reach the mind through the record, as the owed happenings their publication posts, never handed over in memory. |
 
 extension MindStream {
@@ -13,11 +14,9 @@ extension MindStream {
     }
 
     private func restHeld(_ attended: Attended) async {
-        guard !closed, !Task.isCancelled else { await giveBack(attended); return }
+        guard !closed, !Task.isCancelled, NativeCognitionRuntime.innerLifeIsOn(defaults: .standard) else { await giveBack(attended); return }
         guard let nightWork else {
             await giveBack(attended)
-            await RepairOwed.owe(dataRoot, id: "night-owner", kind: .run, operation: "night", owner: "attention",
-                words: "The night owner is not installed; the happening remains owed.", tap: "Restore the mind stream's night owner.").value
             return
         }
         await nightWork(attended)
@@ -59,6 +58,10 @@ extension MindStream {
             if let attended { await giveBack(attended) }
             return .failed(cause: "The sleep request stopped before admission.")
         }
+        guard DreamREMGatePolicy.innerLifeEnabled else {
+            if let attended { await giveBack(attended) }
+            return .failed(cause: "My inner life is off.")
+        }
         if let began = nightBegan {
             if let attended { await giveBack(attended) }
             return .alreadyRunning(since: began)
@@ -66,16 +69,26 @@ extension MindStream {
         let admission = ScopedWaiter()
         nightAdmission = admission
         defer { nightAdmission = nil; admission.resume() }
+        guard let owner = cognition else {
+            if let attended { await giveBack(attended) }
+            return .failed(cause: "The night has no cognition owner.")
+        }
+        let choice = await owner.readiness(for: "dream")
         let beganAt = Date()
-        let parent = Turn(dataRoot: dataRoot, id: attended?.happeningIDs.first ?? Turn.mintID(), session: Attention.stream)
-        let owner: NativeCognitionRuntime
+        var opening = Turn(dataRoot: dataRoot, id: attended?.happeningIDs.first ?? Turn.mintID(), session: Attention.stream)
+        opening.modelSurface = "dream"
+        switch choice {
+        case .ready(let route): opening.admission = route
+        case .held(let reason):
+            if let attended { await giveBack(attended) }
+            return .failed(cause: reason)
+        }
+        let parent = opening
         var batch: Attention.Batch?
         do {
-            guard let cognition else { throw PersistenceCoreError.ioFailure("The night has no cognition owner.") }
-            owner = cognition
             if let attended {
                 await recoverNightSettlements()
-                if let refusal = try await cognition.admitNight(attended, at: beganAt) {
+                if let refusal = try await owner.admitNight(attended, at: beganAt) {
                     await giveBack(attended)
                     return .failed(cause: refusal)
                 }
@@ -88,7 +101,7 @@ extension MindStream {
                     throw ExperienceStore.LawError.otherAttempt(id, parent.id)
                 }
             } else {
-                try await cognition.recordRequestedNight(at: beganAt)
+                try await owner.recordRequestedNight(at: beganAt)
             }
         } catch is CancellationError {
             if let batch { await settle { await self.stopUnstartedNight(batch, reader: parent.id) } }
@@ -99,9 +112,8 @@ extension MindStream {
             await settle {
                 if let accepted { await self.stopUnstartedNight(accepted, reader: parent.id) }
                 if let attended { await self.giveBack(attended) }
-                await RepairOwed.owe(self.dataRoot, id: "night-admission", kind: .run, operation: "night", owner: "attention",
-                    words: error.localizedDescription, tap: "Repair the night admission record; no night ran.").value
             }
+            nativeLog("MindStream: no night began: %@", error.localizedDescription)
             return .failed(cause: error.localizedDescription)
         }
         nightBegan = beganAt
@@ -135,10 +147,10 @@ extension MindStream {
                 do {
                     try await Attention.retainVerdict(batch, reader: parent.id, status: status, by: evidence, dataRoot: self.dataRoot)
                     try await self.settleNight(batch, reader: parent.id, status: status, evidence: evidence)
-                } catch { await self.oweNightSettlement(batch, error: error) }
+                } catch { nativeLog("MindStream: %@ could not be ended: %@", batch.deliveryID, error.localizedDescription) }
             }
         }
-        if case .object(let read) = night, read["attend"] == .bool(true) {
+        if EngineSleep.revision, case .object(let read) = night, read["attend"] == .bool(true) {
             await think(Attended(node: nil, drive: nil, happenings: [], readings: nil, mode: "night", night: .object(read)))
         }
         await settle {
@@ -153,15 +165,11 @@ extension MindStream {
             let states = try await Attention.openBatches(on: Attention.stream, dataRoot: dataRoot)
             for state in states where state.batch.deliveryID.hasPrefix("night:") {
                 do {
-                    if let verdict = state.verdict, let reader = state.reader {
-                        try await settleNight(state.batch, reader: reader, status: verdict.status, evidence: verdict.evidence)
-                    } else if state.reader == nil {
-                        try await settleNight(state.batch, reader: nil, status: .stopped,
-                            evidence: .init(source: "attention", id: state.batch.deliveryID))
-                    } else { throw PersistenceCoreError.ioFailure("The night has no recorded verdict for its claimed work.") }
-                } catch { await oweNightSettlement(state.batch, error: error) }
+                    try await settleNight(state.batch, reader: state.reader, status: state.verdict?.status ?? .stopped,
+                        evidence: state.verdict?.evidence ?? .init(source: "attention", id: state.batch.deliveryID))
+                } catch { nativeLog("MindStream: %@ could not be ended: %@", state.batch.deliveryID, error.localizedDescription) }
             }
-        } catch { oweRead(Attention.stream, error: error) }
+        } catch { nativeLog("MindStream: the open nights could not be read: %@", error.localizedDescription) }
     }
 
     private func stopUnstartedNight(_ batch: Attention.Batch, reader: String) async {
@@ -169,17 +177,11 @@ extension MindStream {
             guard let state = try await Attention.batch(batch.deliveryID, on: batch.route, dataRoot: dataRoot), state.batch == batch,
                   state.reader == nil || state.reader == reader else { throw ExperienceStore.LawError.otherAttempt(batch.deliveryID, reader) }
             try await settleNight(batch, reader: state.reader, status: .stopped, evidence: .init(source: "attention", id: reader))
-        } catch { await oweNightSettlement(batch, error: error) }
+        } catch { nativeLog("MindStream: %@ could not be ended: %@", batch.deliveryID, error.localizedDescription) }
     }
 
     private func settleNight(_ batch: Attention.Batch, reader: String?, status: Attention.BatchEnd.Status, evidence: Experience.Ref) async throws {
         try await Attention.finish(batch, reader: reader, status: status, by: evidence, dataRoot: dataRoot)
-        await RepairOwed.settle(dataRoot, operation: "night.attention:" + batch.deliveryID, evidence: evidence).value
-    }
-
-    private func oweNightSettlement(_ batch: Attention.Batch, error: any Error) async {
-        await RepairOwed.owe(dataRoot, id: batch.deliveryID, kind: .run, operation: "night.attention:" + batch.deliveryID, owner: batch.deliveryID,
-            words: error.localizedDescription, lever: "Repair the night's retained settlement evidence.").value
     }
 
     private func releaseNight() {

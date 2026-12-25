@@ -11,7 +11,7 @@ import SenseCore
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacAXElementSource.swift` | Read-only AX contracts preserve gaps and observation-bound focus |
+// Blueprint: | `MacAXElementSource.swift` | Read-only AX contracts preserve gaps and observation-bound focus; `actingApp` is the app the act's seat is on, else the one the keys go to |
 public protocol MacAXElementSource: Sendable {
     func isTrusted() -> Bool
     func frontmostApp() -> MacAXAppInfo?
@@ -39,4 +39,11 @@ public protocol MacAXElementSource: Sendable {
     func focusedElementPath(in snapshot: MacAXTreeSnapshot, relativeTo root: MacAXElementRef, context: MacOperationContext) -> [Int]?
     func elementHash(_ ref: MacAXElementRef) -> Int?
     func sameElement(_ lhs: MacAXElementRef, _ rhs: MacAXElementRef) -> Bool
+}
+
+extension MacAXElementSource {
+    func actingApp(context: MacOperationContext) -> MacAXAppInfo? {
+        guard let seat = context.seat else { return frontmostApp() }
+        return appInfo(pid: seat.pid)
+    }
 }

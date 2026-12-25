@@ -1,7 +1,6 @@
 import NativeAgentShared
 import ProviderRouting
 import Foundation
-import CryptoKit
 import NativeAgentCore
 import Security
 import PersistenceCore
@@ -292,7 +291,7 @@ public enum AgentHostConnection {
             }
             func enableClaudeInbound(_ contact: AgentPeerContact) -> Result<Bool, any Error>? {
                 guard proposal.row.isClaudeCodeLine else { return nil }
-                if claudeInboundPath(proposal.row) == nil { return .failure(AgentCommunicationError.invalid(claudeInboundUnavailable)) }
+                if claudeInboundPath(proposal.row) == nil { return .failure(AgentCommunicationError.invalid(.inboundUnavailable, claudeInboundUnavailable)) }
                 guard claudeInboundApproved else { return nil }
                 return Result {
                     try ensureMessagingPermissions(configuration: configuration, contact: contact, store: store, claudeInboundRow: proposal.row)
@@ -305,7 +304,7 @@ public enum AgentHostConnection {
                 if let existing = proposal.existing {
                     guard let grokConversationLabel else { return (existing, .init(path: "", backupPath: nil, removed: false), false, nil) }
                     guard existing.grokConversation == nil else {
-                        throw AgentCommunicationError.invalid("""
+                        throw AgentCommunicationError.invalid(.labelFixed, """
                             The routine request already went to a Bot, so the Bot cannot be changed here. Disconnect Grok Bot (disconnect true, name \
                             peer:\(existing.id)) and connect again with conversation_label.
                             """)
@@ -317,7 +316,7 @@ public enum AgentHostConnection {
                             current.conversationLabel = grokConversationLabel
                         }
                     } catch {
-                        throw AgentCommunicationError.invalid("""
+                        throw AgentCommunicationError.invalid(.labelInvalid, """
                             conversation_label was not saved: it must be the Bot's exact sidebar name on one line, and the routine request must not \
                             have gone out yet
                             """)
@@ -613,13 +612,11 @@ public enum AgentHostConnection {
         }
         return try CredentialFileLock.withLock(configurationLock(row: row, store: store)) {
             try AgentPeerCredentials.delete(peerID: contact.id)
-            let operation = "peer.cleanup:" + contact.id
             let outcome: AgentHostConfigWriter.Outcome
             do {
                 try removeMessagingPermissions(configuration: configuration, contact: contact, store: store)
                 outcome = try removeEntry(configuration: configuration, row: row, store: store, peerID: contact.id)
             } catch {
-                let id = "peer-cleanup:" + UUID().uuidString.lowercased()
                 let detail = "Credential revoked for peer:\(contact.id). Configuration removal failed: \(error.localizedDescription)."
                 let repair = ToolFailureError.fileRepairInstruction(URL(fileURLWithPath: row.expandedConfigPath),
                     shape: """
@@ -627,8 +624,6 @@ public enum AgentHostConnection {
                         \(backupRecordURL(row: row, store: store).path) and named displaced paths. Preserve every displaced version, other \
                         contact's entry and secret value; never print secrets, invent ownership or delete an unproven file.
                         """)
-                RepairOwed.owe(root, id: id, kind: .act, operation: operation,
-                    owner: row.expandedConfigPath, words: detail, tap: repair)
                 throw ToolFailureError(detail, effects: .partial, owner: row.expandedConfigPath,
                     tap: repair,
                     code: "agent_configuration_removal_failed",
@@ -639,7 +634,6 @@ public enum AgentHostConnection {
                 try AgentHostConfigWriter.removeBackups(path: row.expandedConfigPath,
                     recordURL: backupRecordURL(row: row, store: store))
             }
-            RepairOwed.settle(root, operation: operation, evidence: .init(source: row.expandedConfigPath, id: contact.id))
             return outcome
         }
     }
@@ -647,7 +641,7 @@ public enum AgentHostConnection {
     private static func ensureMessagingPermissions(configuration: AgentHostConfigWriter.Operation, contact: AgentPeerContact,
         store: AgentPeerStore, claudeInboundRow: AgentHostRow? = nil) throws -> Bool {
         if let row = claudeInboundRow {
-            guard let path = claudeInboundPath(row) else { throw AgentCommunicationError.invalid(claudeInboundUnavailable) }
+            guard let path = claudeInboundPath(row) else { throw AgentCommunicationError.invalid(.inboundUnavailable, claudeInboundUnavailable) }
             let outcome = try AgentHostConfigWriter.grantClaudeSessionInbound(configuration: configuration, path: path,
                 peerID: contact.id, recordURL: claudeInboundRecord(contact, store))
             return outcome.backupPath != nil
@@ -686,13 +680,12 @@ public enum AgentHostConnection {
     private static func configurationLock(row: AgentHostRow, store: AgentPeerStore) -> URL {
         let identity = row.expandedConfigPath.isEmpty ? row.id
             : URL(fileURLWithPath: row.expandedConfigPath).standardizedFileURL.resolvingSymlinksInPath().path
-        let key = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
+        let key = SHA256Hex.of(utf8: identity)
         return store.fileURL.deletingLastPathComponent().appendingPathComponent("host-config-" + key)
     }
 
     private static func backupRecordURL(row: AgentHostRow, store: AgentPeerStore) -> URL {
-        let scope = row.requiresWorkspace ? "-" + SHA256.hash(data: Data(row.expandedConfigPath.utf8))
-            .map { String(format: "%02x", $0) }.joined() : ""
+        let scope = row.requiresWorkspace ? "-" + SHA256Hex.of(utf8: row.expandedConfigPath) : ""
         return store.fileURL.deletingLastPathComponent().appendingPathComponent("\(row.id)\(scope)-config-backups.json")
     }
 

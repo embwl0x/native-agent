@@ -11,7 +11,7 @@ extension PartFace {
                 refused(place[unknown], "is not a field of " + what + ", which holds only: " + allowed.sorted().joined(separator: ", ") + ".")
             }
         }
-        stray(block, ["kind", "key", "canvas"], path, "a canvas block")
+        stray(block, ["kind", "key", "about", "canvas"], path, "a canvas block")
         guard case .object(let canvas)? = block["canvas"] else { return refused(path["canvas"], "canvas is {width, height, items:[…]}.") }
         let at = path["canvas"]
         stray(canvas, ["width", "height", "items", "stretch"], at, "canvas")
@@ -29,7 +29,7 @@ extension PartFace {
             return refused(at["items"], "canvas.items is a list of at most \(Canvas.itemLimit) items, drawn in order.")
         }
         var tally = CanvasTally()
-        validateCanvasItems(items, at: at["items"], depth: 1, tally: &tally, refused: refused, stray: stray)
+        validateCanvasItems(items, at: at["items"], depth: 1, tally: &tally, faults, refused: refused, stray: stray)
         var over: [String] = []
         if tally.leaves > Canvas.itemLimit { over.append("canvas holds at most \(Canvas.itemLimit) items, counting each group's items; it holds \(tally.leaves).") }
         if tally.moving > Canvas.movingLimit { over.append("at most \(Canvas.movingLimit) items of a canvas carry a motion; it has \(tally.moving).") }
@@ -38,7 +38,7 @@ extension PartFace {
         if !over.isEmpty { refused(at["items"], over.joined(separator: " ")) }
     }
 
-    private static func validateCanvasItems(_ items: [JSONValue], at path: Path, depth: Int, tally: inout CanvasTally,
+    private static func validateCanvasItems(_ items: [JSONValue], at path: Path, depth: Int, tally: inout CanvasTally, _ faults: Faults,
                                             refused: (Path, String) -> Void,
                                             stray: ([String: JSONValue], [String], Path, String) -> Void) {
         for (index, value) in items.enumerated() {
@@ -55,10 +55,15 @@ extension PartFace {
             for field in shape.needs where item[field] == nil {
                 refused(at[field], "is missing: a \(kind) needs " + shape.needs.joined(separator: ", ") + ".")
             }
-            for field in item.keys.sorted() where field != "kind" && field != "items" && field != "ask" {
+            for field in item.keys.sorted() where !["kind", "items", "ask", "about", "handle"].contains(field) {
                 if let problem = canvasProblem(field, item[field] ?? .null, kind: kind) {
                     refused(at[field], problem.hasPrefix(".") ? field + problem : problem)
                 }
+            }
+            walkAbout(item["about"], at: at["about"], faults)
+            walkHandle(item["handle"], at: at["handle"], faults)
+            if item["handle"] != nil, item["ask"] != nil {
+                refused(at["ask"], "is on a mark that has a handle: a mark in the user's hand never asks. Put the ask on another mark, or take the handle off.")
             }
             if let from = canvasNumber(item["from"]), let to = canvasNumber(item["to"]), abs(to - from) > 360 {
                 refused(at["to"], "from and to lie at most 360 degrees apart.")
@@ -82,7 +87,7 @@ extension PartFace {
                     refused(at["items"], "is a list of 1 to \(Canvas.itemLimit) items, drawn in order in the group's space.")
                     continue
                 }
-                validateCanvasItems(children, at: at["items"], depth: depth + 1, tally: &tally, refused: refused, stray: stray)
+                validateCanvasItems(children, at: at["items"], depth: depth + 1, tally: &tally, faults, refused: refused, stray: stray)
             } else {
                 tally.leaves += 1
                 if kind == "image" { tally.images += 1 }

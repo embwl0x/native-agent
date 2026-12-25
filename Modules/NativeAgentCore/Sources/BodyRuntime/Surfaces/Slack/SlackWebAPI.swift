@@ -61,7 +61,7 @@ public enum SlackWebAPI {
         if updatingMessageTs == nil, let threadTs, !threadTs.isEmpty {
             body["thread_ts"] = threadTs
         }
-        if let metadata = try messageMetadata(input: input) {
+        if let metadata = input["metadata"]?.objectValue?.mapValues(\.foundationObject) {
             body["metadata"] = metadata
         }
         if updatingMessageTs == nil, let idempotencyKey = input["client_msg_id"]?.scalarText?
@@ -86,7 +86,13 @@ public enum SlackWebAPI {
         )
     }
 
+    static func deleteMessage(_ ts: String, channel: String, dataRoot: URL, tokenOverride: String?) async throws -> JSONValue {
+        envelope(action: "slack.delete_message", response: try await callForm(method: "chat.delete",
+            form: ["channel": channel, "ts": ts], dataRoot: dataRoot, tokenOverride: tokenOverride))
+    }
+
     static func messageParts(_ text: String) -> [String] {
+        guard text.utf16.count > 35_000 else { return text.isEmpty ? [] : [text] }
         var parts: [String] = [], part = ""
         var units = 0
         func append(_ piece: String, width: Int) {
@@ -196,6 +202,7 @@ public enum SlackWebAPI {
                 response: [
                     "ok": false,
                     "error": "upload_http_\(uploadStatus)",
+                    "httpStatus": uploadStatus,
                     "rawPreview": String(data: uploadData.prefix(300), encoding: .utf8) ?? "",
                 ]
             )
@@ -282,7 +289,7 @@ public enum SlackWebAPI {
                 actionId: "slack.http", connectorId: "slack", name: nil,
                 status: response["ok"] as? Bool == true ? "completed" : "failed",
                 ok: response["ok"] as? Bool == true,
-                dryRun: false, approvalId: nil, createdAt: ISO8601DateFormatter().string(from: Date()),
+                dryRun: false, approvalId: nil, createdAt: NativeTimestampFormat.plainZulu(Date()),
                 output: redactReceipt(.object([
                     "error": .string(response["error"] as? String ?? ""),
                     "httpStatus": (response["httpStatus"] as? Int).map { .int(Int64($0)) } ?? .null,
@@ -290,11 +297,6 @@ public enum SlackWebAPI {
         } catch {
             ModuleLog(category: "SlackBot")("Could not record transport proof: %@", error.localizedDescription)
         }
-    }
-
-    static func messageMetadata(input: [String: JSONValue]) throws -> [String: Any]? {
-        guard case .object? = input["metadata"], let metadata = input["metadata"] else { return nil }
-        return try JSONSerialization.jsonObject(with: Data(metadata.serialize(pretty: false).utf8)) as? [String: Any]
     }
 
     static func resolvedToken(override: String?, dataRoot: URL) throws -> String {

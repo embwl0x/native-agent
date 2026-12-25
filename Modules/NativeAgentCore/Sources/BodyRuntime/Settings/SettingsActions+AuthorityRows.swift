@@ -35,24 +35,30 @@ extension SettingsActions {
             id: "chat.read_replies_aloud", page: "chat",
             label: "Read replies aloud", key: "voiceAutoRead",
             note: "Speaks new replies through the speakers."
-        ))
+        ).shown(on: "trust"))
         rows.append(defaultsBool(
             id: "chat.quiet_mode", page: "chat",
             label: "Quiet mode (no audio out)", key: VoicePreference.quietKey,
-            note: "On, nothing is ever spoken through the speakers, whatever else is set. "
-                + "It is enforced at the one place both voice routes pass through, so it holds "
-                + "for read-aloud and for anything added later."
+            note: "On, I stop speaking on the Mac and, once synced, on the phone too. You can still dictate."
         ))
         rows.append(QuietSetting(
             id: "chat.voice_name", page: "chat", label: "Read-aloud voice",
             kind: .text,
-            note: "Empty means the Mac's chosen system voice locally and \(VoicePreference.cloudDefaultName) "
+            note: "The voice of the read-aloud route in use; each route keeps its own choice. "
+                + "Empty means the Mac's chosen system voice locally and \(VoicePreference.cloudDefaultName) "
                 + "on the cloud route. Locally this takes an installed AVSpeechSynthesisVoice identifier; "
-                + "display names and language codes are not accepted. On the cloud route it is the route's own voice name.",
-            read: { _ in .string(VoicePreference.name()) },
+                + "display names and language codes are not accepted. A sentence in a language that voice does not speak "
+                + "is read by the best voice this Mac has for it. On the cloud route it is the route's own voice name. "
+                + "The iPhone speaks with the Mac's own voice, whichever route the Mac reads with.",
+            read: { host in
+                .string(try readsWithCloudVoice(host) ? VoicePreference.cloudName() : VoicePreference.nativeName() ?? "")
+            },
             write: { host, value, context in
                 let name = try readAloudVoiceValue(value, host: host)
-                UserDefaults.standard.set(name, forKey: VoicePreference.nameKey)
+                if try readsWithCloudVoice(host) { VoicePreference.setCloudName(name) } else {
+                    VoicePreference.setNativeName(name)
+                    NotificationCenter.default.post(TrustVoicePreferenceDidChange())
+                }
             },
             check: { host, value, turn in
                 do {
@@ -227,13 +233,13 @@ extension SettingsActions {
         ))
         for (id, label, field, keyPath, note) in [
             ("cloud_voice", "Use the cloud voice for reading aloud", "tts_openai", \TrustMultimodalPolicy.tts_openai,
-             "Off reads with the Mac voice. This is the route, not whether anything is spoken."),
+             "Off uses the Mac voice. On needs OpenAI API for Chat and its own key."),
             ("screen_capture", "Allow screen capture", "screen_capture", \TrustMultimodalPolicy.screen_capture, ""),
             ("image_generation", "Allow image generation", "image_generation_openai", \TrustMultimodalPolicy.image_generation_openai, ""),
         ] as [(String, String, String, KeyPath<TrustMultimodalPolicy, Bool> & Sendable, String)] {
             rows.append(lowerOnly(
                 id: "trust.\(id)", page: "trust", label: label,
-                whereUserDoesIt: "Trust → Features → \(label)", note: note,
+                whereUserDoesIt: "Trust → In chat → \(label)", note: note,
                 read: { host in
                     guard let policy = host.trustPolicy?.multimodalPolicy else {
                         throw QuietSettingError.unavailable(
@@ -246,7 +252,7 @@ extension SettingsActions {
                         throw QuietSettingError.unavailable(
                             "The Trust policy has not loaded yet, so this setting cannot be changed. Try again in a moment.")
                     }
-                    let raise = await usersCall("Turning \(label) on", "Trust → Features → \(label)", setting: "trust.\(id)", value: .bool(enabled),
+                    let raise = await usersCall("Turning \(label) on", "Trust → In chat → \(label)", setting: "trust.\(id)", value: .bool(enabled),
                                                 dataRoot: appModel.dataRootOverride ?? PersistenceCore.defaultDataRoot(), turn: context.turn)
                     let saved = try await appModel.saveMultimodalPolicy(
                         field: field, enabled: enabled,

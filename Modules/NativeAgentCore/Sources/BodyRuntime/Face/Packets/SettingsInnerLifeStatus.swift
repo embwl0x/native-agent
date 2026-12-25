@@ -16,7 +16,6 @@ enum SettingsInnerLifeStatus {
     }
 
     struct State: Equatable {
-        let text: String
         let detail: String?
         let tone: Tone
         var recovery: Recovery? = nil
@@ -27,23 +26,23 @@ enum SettingsInnerLifeStatus {
         reflectionRoute: NativeReflectionRouteStatus?
     ) -> State {
         guard let runtime else {
-            return State(text: "Unavailable", detail: "I can't read my inner life right now.", tone: .unavailable)
+            return State(detail: "I can't read my inner life right now.", tone: .unavailable)
         }
 
         guard runtime.enabled else {
             let held = runtime.suspended.isEmpty ? nil
                 : "Each part stays as you set it: " + runtime.suspended.joined(separator: ", ") + ". Turning this on resumes them."
-            return State(text: "Off", detail: held, tone: .neutral, recovery: .reapply)
+            return State(detail: held, tone: .neutral, recovery: .reapply)
         }
 
         let inactiveLanes = inactiveLaneNames(runtime)
         let offAsSet = inactiveLanes.isEmpty ? nil : "Off as you set them: " + inactiveLanes.joined(separator: ", ") + "."
         guard runtime.reflectionEnabled, runtime.reflectionBudget > 0 else {
-            return State(text: "On", detail: lines("I'm running without reflection, as you set it.", offAsSet), tone: .healthy)
+            return State(detail: lines("I'm running without reflection, as you set it.", offAsSet), tone: .healthy)
         }
 
         guard let reflectionRoute else {
-            return State(text: "Unavailable", detail: "I can't tell which model I reflect with right now.", tone: .unavailable)
+            return State(detail: "I can't tell which model I reflect with right now.", tone: .unavailable)
         }
 
         guard reflectionRoute.isReady else {
@@ -51,7 +50,6 @@ enum SettingsInnerLifeStatus {
             let isUnavailable = detail.localizedCaseInsensitiveContains("unavailable")
                 || detail.localizedCaseInsensitiveContains("failed")
             return State(
-                text: reflectionRoute.providerReady ? "Needs attention" : isUnavailable ? "Unavailable" : "Needs setup",
                 detail: lines(reflectionRoute.providerReady
                     ? "The model I reflect with is no longer available. Choose another on Personality."
                     : isUnavailable ? "I can't reach the account I reflect with." : "I need a working provider account to reflect.", detail),
@@ -60,7 +58,7 @@ enum SettingsInnerLifeStatus {
             )
         }
 
-        return State(text: "On", detail: lines("I reflect with " + bounded(reflectionRoute.model) + ".", offAsSet), tone: .healthy)
+        return State(detail: lines("I reflect with " + bounded(reflectionRoute.modelName ?? reflectionRoute.model) + ".", offAsSet), tone: .healthy)
     }
 
     private static func lines(_ first: String, _ second: String?) -> String {
@@ -69,11 +67,11 @@ enum SettingsInnerLifeStatus {
 
     private static func inactiveLaneNames(_ runtime: NativeSubconsciousRuntimeState) -> [String] {
         var lanes: [String] = []
-        if !runtime.capsuleEnabled { lanes.append("reflection context") }
-        if !runtime.backgroundEnabled { lanes.append("between-conversation activity") }
+        if !runtime.capsuleEnabled { lanes.append("reply cues") }
+        if !runtime.backgroundEnabled { lanes.append("background thinking") }
         if !runtime.reflectionEnabled { lanes.append("reflection") }
         if runtime.reflectionBudget <= 0 { lanes.append("daily reflection allowance") }
-        if !runtime.organismEnabled { lanes.append("moods and energy") }
+        if !runtime.organismEnabled { lanes.append("energy and body clock") }
         return lanes
     }
 

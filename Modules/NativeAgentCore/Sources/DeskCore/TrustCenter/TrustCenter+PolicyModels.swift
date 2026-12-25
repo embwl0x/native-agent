@@ -30,8 +30,8 @@ public enum TrustCenterError: Error, LocalizedError {
             request.
             """
         case .policyConflict: return """
-            trust_policy_conflict: Mac control settings changed while you edited. Review current settings at Trust > Mac > Advanced Mac control, \
-            reapply your edits, then Save.
+            trust_policy_conflict: Mac control settings changed while you edited. Review current settings at Trust > This Mac, \
+            then make your change again.
             """
         case .underlying(let m): return m
         }

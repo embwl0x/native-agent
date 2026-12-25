@@ -43,8 +43,6 @@ extension REMConsolidator {
         var boundProposals = 0
         var tombstoneSkips = 0
         var parseErrors: [String] = []
-        var targetMismatchDrops = 0
-        var evidenceDateDrops = 0
         var passageDrops = 0
     }
 
@@ -70,23 +68,23 @@ extension REMConsolidator {
     }
 
     private struct LLMProposalDTO: Decodable, Sendable {
-        let targetDoc: String
+        let targetDoc: JSONValue?
+        let evidenceDates: JSONValue?
         let proposalText: String
-        let evidenceDates: [String]
         let confidence: Double
         let supportingPassages: [LLMPassageDTO]?
         let whatChanged: String?
         let replaced: REMReplacement?
 
         private enum CodingKeys: String, CodingKey {
-            case targetDoc, proposalText, evidenceDates, confidence, supportingPassages, whatChanged, replaced
+            case targetDoc, evidenceDates, proposalText, confidence, supportingPassages, whatChanged, replaced
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            targetDoc = try c.decode(String.self, forKey: .targetDoc)
+            targetDoc = try c.decodeIfPresent(JSONValue.self, forKey: .targetDoc)
+            evidenceDates = try c.decodeIfPresent(JSONValue.self, forKey: .evidenceDates)
             proposalText = try c.decode(String.self, forKey: .proposalText)
-            evidenceDates = try c.decode([String].self, forKey: .evidenceDates)
             confidence = try c.decode(Double.self, forKey: .confidence)
             guard confidence.isFinite, (0...1).contains(confidence) else {
                 throw DecodingError.dataCorruptedError(forKey: .confidence, in: c,
@@ -156,12 +154,12 @@ extension REMConsolidator {
         var partEvidence = [
             "dates": entryDateSet.sorted().joined(separator: ", "), "whatChangedCap": String(REMConstants.whatChangedCap),
             "passageBound": REMProposalStore.growthPassageBoundSentence, "textCap": String(REMConstants._REM_PROPOSAL_TEXT_CAP),
-            "proposalCap": String(REMConstants._REM_MAX_PROPOSALS),
+            "proposalCap": String(REMConstants._REM_MAX_PROPOSALS), "minimum": String(REMConstants.minimumEvidenceCount),
         ]
         if system == nil || systemGrowthBody != growthBody { partEvidence["growth"] = DreamPart.redact(growthBody) }
         let part = DreamPart(mode: .rem, evidence: partEvidence, required: ["growth", "dates"], remEntries: entriesJSON + excerpts) { prompt in
             let reply = try await Self.readREMReply(llm: llm, prompt: prompt, system: system, model: model, surface: surface)
-            var distilled = Self.bindProposals(reply.proposals, entries: sourcePairs, dates: entryDateSet,
+            var distilled = Self.bindProposals(reply.proposals, entries: sourcePairs,
                 evidence: material, growthBody: growthBody, identities: identities)
             let eligible = distilled.proposals.filter {
                 max($0.supportingExperienceCount(identities: identities) ?? 0, $0.dreamDateCount) >= REMConstants.minimumEvidenceCount
@@ -230,20 +228,13 @@ extension REMConsolidator {
         }
     }
 
-    private static func bindProposals(_ rows: [LLMProposalDTO], entries: [(DreamEntry, DreamEntry)], dates: Set<String>,
+    private static func bindProposals(_ rows: [LLMProposalDTO], entries: [(DreamEntry, DreamEntry)],
         evidence: SupportEvidence, growthBody: String,
         identities: [String: String]) -> Distillation {
         var diagnostics = Distillation()
-        let proposals = proposalRows(rows, diagnostics: &diagnostics)
+        let proposals = proposalRows(rows, dates: Set(entries.map(\.0.date)), diagnostics: &diagnostics)
         var kept: [REMProposalRow] = []
         for p in proposals {
-            let bad = p.evidenceDates.contains { d in
-                !Self.isValidDate(d) || !dates.contains(d)
-            }
-            if bad {
-                diagnostics.evidenceDateDrops += 1
-                continue
-            }
             var bound = bindSupport(p, evidence: evidence, identities: identities, diagnostics: &diagnostics)
             if let replaced = p.replaced {
                 if replaced.source == "GROWTH.md", !replaced.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -321,17 +312,21 @@ extension REMConsolidator {
         return bound
     }
 
-    private static func proposalRows(_ dtos: [LLMProposalDTO], diagnostics: inout Distillation) -> [REMProposalRow] {
-        let createdAt = ISO8601DateFormatter().string(from: Date())
+    private static func proposalRows(_ dtos: [LLMProposalDTO], dates: Set<String>, diagnostics: inout Distillation) -> [REMProposalRow] {
+        let createdAt = NativeTimestampFormat.plainZulu(Date())
         var result: [REMProposalRow] = []
         for dto in dtos {
-            let dtoTarget = REMProposalStore.normalizedTargetDoc(dto.targetDoc)
-            if dtoTarget != "GROWTH.md" {
-                diagnostics.targetMismatchDrops += 1
+            if let target = dto.targetDoc, target != .null, target.stringValue.map(REMProposalStore.supportsProposalTarget) != true {
+                diagnostics.parseErrors.append("proposal named a document other than GROWTH.md")
+                continue
+            }
+            if let named = dto.evidenceDates, named != .null,
+               named.arrayValue?.allSatisfy({ $0.stringValue.map { Self.isValidDate($0) && dates.contains($0) } == true }) != true {
+                diagnostics.parseErrors.append("proposal named a date that was not among the supplied entries")
                 continue
             }
             let redacted = DreamPart.redact(dto.proposalText)
-            let normalized = Self.normalizeProposalText(redacted, targetDoc: dtoTarget)
+            let normalized = Self.normalizeProposalText(redacted)
             guard normalized.unicodeScalars.count <= REMConstants._REM_PROPOSAL_TEXT_CAP else {
                 diagnostics.parseErrors.append("proposal text exceeds \(REMConstants._REM_PROPOSAL_TEXT_CAP) characters")
                 continue
@@ -348,9 +343,9 @@ extension REMConsolidator {
             }
             result.append(REMProposalRow(
                 id: UUID().uuidString,
-                targetDoc: dtoTarget,
+                targetDoc: "GROWTH.md",
                 proposalText: normalized,
-                evidenceDates: dto.evidenceDates,
+                evidenceDates: [],
                 confidence: dto.confidence,
                 createdAt: createdAt,
                 supportingPassages: (dto.supportingPassages ?? []).map {
@@ -363,8 +358,7 @@ extension REMConsolidator {
         return result
     }
 
-    public nonisolated static func normalizeProposalText(_ raw: String, targetDoc: String) -> String {
-        guard REMProposalStore.normalizedTargetDoc(targetDoc) == "GROWTH.md" else { return "" }
+    public nonisolated static func normalizeProposalText(_ raw: String) -> String {
         let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.range(of: #"(?m)^ {0,3}#{1,6}(?:[ \t]|$)"#, options: .regularExpression) == nil else { return "" }

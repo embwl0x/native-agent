@@ -1,9 +1,8 @@
-import CryptoKit
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AnthropicTransport+NativeTools.swift` | Anthropic native tool schemas, request encoding and replay-bound stream preparation |
+// Blueprint: | `AnthropicTransport+NativeTools.swift` | Anthropic native tool schemas, request encoding and stream preparation |
 
 extension AnthropicTransport {
     static func nativeToolsArray(
@@ -12,7 +11,6 @@ extension AnthropicTransport {
         cacheBreakpoint: Bool
     ) throws -> [[String: Any]] {
         var out: [[String: Any]] = try tools.map { schema in
-            _ = try schema.checkedParameters()
             var inputSchema = try checkedProviderJSONObject(schema.parametersJSON, owner: "Tool schema \(schema.name)")
             var tool: [String: Any] = [
                 "name": schema.name,
@@ -70,25 +68,9 @@ extension AnthropicTransport {
                 "content": providerToolResultContent(content, isError: isError)]
             if isError { result["is_error"] = true }
             return result
+        case .reasoning:
+            throw LLMError.providerError(message: "A thought is encoded only as part of its conversation.")
         }
-    }
-
-    static func nativeAnthropicMessages(_ messages: [LLMMessage]) throws -> [[String: Any]] {
-        var out: [[String: Any]] = []
-        for m in messages {
-            var blocks: [[String: Any]] = []
-            for block in m.content {
-                if case .text(let text) = block, text.isEmpty { continue }
-                blocks.append(try Self.anthropicBlock(block))
-            }
-            guard !blocks.isEmpty else { continue }
-            let entry: [String: Any] = [
-                "role": AnthropicOAuthTransport.wireRole(m.role),
-                "content": blocks,
-            ]
-            out.append(entry)
-        }
-        return out
     }
 
     func makeNativeToolsBody(
@@ -97,7 +79,7 @@ extension AnthropicTransport {
         model: String,
         tools: [LLMToolSchema],
         call: LLMCall
-    ) async throws -> (body: [String: Any], conversation: Data) {
+    ) throws -> (body: [String: Any], thread: ReasoningThread) {
         let wireTools = tools.isEmpty ? [] : try Self.nativeToolsArray(
             tools,
             strict: firstPartyAnthropicToolContract,
@@ -111,66 +93,24 @@ extension AnthropicTransport {
             systemBlocks = Self.makeSystemBlocks(system, segments: call.memoryPolicyScope == nil ? call.systemSegments : nil,
                 cacheEligible: call.session != nil, cacheControl: systemCacheControl)
         }
-        var conversation = SHA256()
-        conversation.update(data: try JSONSerialization.data(withJSONObject: [
-            "model": model,
-            "system": (systemBlocks ?? []).compactMap { $0["text"] as? String },
-            "tools": wireTools.map { $0.filter { $0.key != "cache_control" } },
-        ] as [String: Any], options: [.sortedKeys]))
-        var encoded: [(Int, [String: Any])] = []
-        var forgotten = 0
-        for (index, message) in messages.enumerated() {
-            guard var wire = try Self.nativeAnthropicMessages([message]).first else { continue }
-            let plain = try JSONSerialization.data(withJSONObject: wire, options: [.sortedKeys])
-            let ids = message.role == .assistant && replaysThinking ? message.content.compactMap { block -> String? in
-                if case .toolUse(let id, _, _) = block { return id }
-                return nil
-            } : []
-            if let record = await thinkingLedger.payload(forAny: ids) {
-                if Data(conversation.finalize()) == record.conversation {
-                    wire["content"] = record.blocks.map(\.wireBlock) + (wire["content"] as? [[String: Any]] ?? [])
-                } else {
-                    await thinkingLedger.forget(callIDs: ids)
-                    forgotten += 1
-                }
-            }
-            conversation.update(data: plain)
-            encoded.append((index, wire))
-        }
-        if forgotten > 0 {
-            nativeLog("%@", "\(providerId) thinking: \(forgotten) recorded round(s) left behind; the conversation before them changed (\(model))")
-        }
+        let conversation = try AnthropicConversation(messages, system: systemBlocks ?? [], tools: wireTools,
+            model: model, provider: replaysThinking ? providerId : nil, call: call)
         var body: [String: Any] = [
             "model": model,
             "max_tokens": try requestOutputTokens(model: model, call: call),
-            "messages": encoded.map { $0.1 },
+            "messages": conversation.messages,
         ]
         body["stream"] = true
         if !wireTools.isEmpty { body["tools"] = wireTools }
         if let systemBlocks { body["system"] = systemBlocks }
         if firstPartyAnthropicToolContract {
             AnthropicOAuthTransport.cacheConversationPrefix(&body, sourceMessages: messages,
-                wireSourceIndices: encoded.map { $0.0 },
+                wireSourceIndices: conversation.sources,
                 usesPrefixShape: system.map { call.systemSegments?.reassembles(into: $0) == true } ?? false, call: call)
             try FirstPartyExecutionControls.applyAnthropicControls(to: &body, model: model, call: call, providerID: providerId, dataRoot: credentialRoot)
         }
         try applyThinkingControls(to: &body, model: model, call: call)
-        return (body, Data(conversation.finalize()))
-    }
-
-
-    static func nativeToolCalls(_ content: [[String: Any]]) throws -> [LLMStreamToolCall] {
-        try content.filter { ($0["type"] as? String) == "tool_use" }.map { block in
-            guard let id = block["id"] as? String,
-                  !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let name = block["name"] as? String,
-                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  let input = block["input"] as? [String: Any] else {
-                throw LLMError.failure(.malformedResponse)
-            }
-            let data = try JSONSerialization.data(withJSONObject: input)
-            return LLMStreamToolCall(id: id, name: name, inputJSON: data)
-        }
+        return (body, conversation.thread)
     }
 
 
@@ -184,16 +124,16 @@ extension AnthropicTransport {
         let model = input.model
         let tools = input.tools
         let call = input.call
-        let (made, conversation) = try await makeNativeToolsBody(
+        let (made, thread) = try makeNativeToolsBody(
             messages: messages, system: system, model: model, tools: tools ?? [], call: call
         )
         var body = made
-        if firstPartyAnthropicToolContract { AnthropicOAuthTransport.markStandingMemories(&body, call: call) }
+        if firstPartyAnthropicToolContract { try AnthropicOAuthTransport.markStandingMemories(&body, call: call) }
         var req = try self.request(body: body)
         req.setValue("text/event-stream", forHTTPHeaderField: "accept")
 
         return AnthropicMessagesWire(request: req, profile: self, model: model, call: call,
-            payload: .native(conversation: conversation, ledger: replaysThinking ? thinkingLedger : nil),
+            payload: .native, thread: replaysThinking ? thread : nil,
             cacheMarkers: AnthropicOAuthTransport.cacheMarkers(in: body))
     }
 }

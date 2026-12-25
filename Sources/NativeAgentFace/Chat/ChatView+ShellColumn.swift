@@ -1,89 +1,82 @@
 import AppKit
 import Foundation
+import Observation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `ChatView+ShellColumn.swift` | `ChatView`: identity-only conversation sections, archive and row commands |
+// Blueprint: | `ChatView+ShellColumn.swift` | `ChatView`: conversation sections that hold their rows and folds, narrowed in the window as the search is typed, by words made ready off main when a row changes, with the body’s matches folded in, archive and row commands |
 
-let chatSessionDragType = "com.nativeagent.chat-session"
-let chatSessionDropTypes = [chatSessionDragType]
+private struct ShellConversationSections: Equatable {
+    var rows: [String] = []
+    var working: [String] = []
+    var briefs: [String] = []
+    var ids: [String] { rows + briefs + working }
+    var isEmpty: Bool { rows.isEmpty && briefs.isEmpty && working.isEmpty }
 
-private struct SidebarSessionSections: Equatable {
-    var rows: [String]
-    var working: [String]
-    var briefs: [String]
-    var empty: [String]
-    var navigation: [String]
+    init(_ face: SessionListFace) { rows = face.rows; working = face.working; briefs = face.briefs }
 
-    init(rows: [String], working: [String], briefs: [String], empty: [String], navigation: [String]) {
-        self.rows = rows; self.working = working; self.briefs = briefs; self.empty = empty; self.navigation = navigation
-    }
-
-    init(_ face: SessionListFace) {
-        rows = face.rows; working = face.working; briefs = face.briefs
-        empty = face.emptyIDs; navigation = face.navigationIDs
+    mutating func keep(_ kept: (String) -> Bool) {
+        rows.removeAll { !kept($0) }; working.removeAll { !kept($0) }; briefs.removeAll { !kept($0) }
     }
 }
 
 struct ChatConversationsColumn: View {
     let layout: SurfaceLayoutAvailability
     @Binding var sessionSearch: String
-    @Binding var sessionSearchID: UUID
-    let onPin: (String) -> Void
-    let onUnpin: (String) -> Void
-    let onRename: (String, String) -> Void
+    let sessionSearchID: UUID
 
     @Environment(AppModel.self) private var appModel
     @Environment(\.layoutProfile) private var layoutProfile
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
 
     @State private var renamingSessionId: String? = nil
+    @State private var folds: [String: Bool] = [:]
+    @State private var words: [String: SearchWords]?
 
-    private var chatSessionIDs: Set<String> {
-        appModel.face.slot(.sessions).select("membership", as: SessionListFace.self) { Set($0?.allIDs ?? []) }
+    private var list: SessionListFace {
+        appModel.face.slot(.sessions).value(as: SessionListFace.self) ?? SessionListFace()
     }
 
     private var sessionSearchQuery: String {
         sessionSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
-    private var sidebarSessionSections: SidebarSessionSections? {
-        if sessionSearchQuery.isEmpty {
-            return appModel.face.slot(.sessions).select("sidebarSections", as: SessionListFace.self) {
-                $0.map(SidebarSessionSections.init)
-            }
-        }
-        let answer = appModel.face.slot(.sessionSearch(sessionSearchID)).select("sidebarSearch", as: SessionSearchFace.self) { $0 }
-        guard let answer, answer.query == sessionSearchQuery else { return nil }
-        return SidebarSessionSections(answer.sections)
+    private var searchAnswer: SessionListFace? {
+        let answer = appModel.face.slot(.sessionSearch(sessionSearchID)).value(as: SessionSearchFace.self)
+        return answer?.query == sessionSearchQuery ? answer?.sections : nil
     }
 
-    private var shellConversationSections: (rows: [String], working: [String], briefs: [String]) {
-        guard let sections = sidebarSessionSections else { return ([], [], []) }
-        let empty = Set(sections.empty), pinned = Set(sections.navigation)
-        let visible: (String) -> Bool = { id in
-            !empty.contains(id) || pinned.contains(id) || id == appModel.activeChatSessionId || shellSessionHasUnsentWork(id)
-        }
-        let active = appModel.activeChatSessionId
-        let activeBrief = sections.briefs.contains(active) ? [active] : []
-        return (sections.rows.filter(visible) + activeBrief, sections.working.filter(visible),
-                sections.briefs.filter { $0 != active && visible($0) })
+    private var sections: ShellConversationSections {
+        let list = self.list, query = sessionSearchQuery
+        let started = appModel.unlistedConversations(list)
+        let empty = Set(list.emptyIDs + started), pinned = Set(list.navigationIDs)
+        var sections = ShellConversationSections(list)
+        sections.rows = started + sections.rows
+        sections.keep { !empty.contains($0) || pinned.contains($0) || $0 == appModel.activeChatSessionId || appModel.holdsUnsentWork($0) }
+        guard !query.isEmpty, let words else { return sections }
+        let found = Set(searchAnswer.map { ShellConversationSections($0).ids } ?? []), typed = SearchWords.each(in: query)
+        sections.keep { id in found.contains(id) || words[id].map { row in typed.allSatisfy { row.contains($0) } } == true }
+        return sections
     }
 
-    private func shellSessionHasUnsentWork(_ sessionId: String) -> Bool {
-        !appModel.chatDraft(for: sessionId).isEmpty
-            || !(appModel.chatPendingAttachments[sessionId] ?? []).isEmpty
+    private func readyWords() async {
+        words = nil
+        guard !sessionSearchQuery.isEmpty else { return }
+        for await rows in Observations({ [appModel] in appModel.conversationWords() }) {
+            let ready = await SearchWords.prepared(rows)
+            guard !Task.isCancelled else { return }
+            words = ready
+        }
     }
 
     var body: some View {
         ShellRoom { column }
-            .frame(width: NativeAgentShellLayout.conversationsWidth)
             .padding(.top, NativeAgentShellLayout.columnHeaderTopInset)
             .padding(.bottom, NativeAgentSpacing.lg)
-            .onChange(of: chatSessionIDs) {
-                if let id = renamingSessionId, !chatSessionIDs.contains(id) {
-                    renamingSessionId = nil
-                }
+            .onChange(of: list.allIDs) { _, ids in
+                if let id = renamingSessionId, !ids.contains(id) { renamingSessionId = nil }
             }
+            .onChange(of: layout) { folds = [:] }
+            .task(id: sessionSearchQuery.isEmpty) { await readyWords() }
     }
 
     private var column: some View {
@@ -92,16 +85,19 @@ struct ChatConversationsColumn: View {
                 Text(failure.localizedDescription).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
             }
             HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
-                Text(ChatShellCopy.conversationsTitle)
-                    .font(ShellType.columnTitle)
-                    .foregroundStyle(ShellInk.text)
-                    .lineLimit(1)
+                ViewThatFits(in: .horizontal) {
+                    Text(ChatShellCopy.conversationsTitle).fixedSize()
+                    Image(systemName: "bubble.left.and.bubble.right").accessibilityLabel(ChatShellCopy.conversationsTitle)
+                }
+                .font(ShellType.columnTitle)
+                .foregroundStyle(ShellInk.text)
                 Spacer(minLength: NativeAgentSpacing.xs)
                 ChatSidebarArchiveButton()
 
-                Button("New") {
-                    Task {
-                        await appModel.newChatSession()
+                Button { appModel.startConversation() } label: {
+                    ViewThatFits(in: .horizontal) {
+                        Text("New").fixedSize()
+                        Image(systemName: "plus")
                     }
                 }
                 .buttonStyle(.shellPlain)
@@ -124,7 +120,7 @@ struct ChatConversationsColumn: View {
             PanelStaleNoticeView(item: .chat)
             SessionNavigationNotice()
 
-            let sections = shellConversationSections
+            let sections = self.sections
             List(selection: Binding<String?>(
                 get: { quietOffscreenRead ? nil : appModel.activeChatSessionId },
                 set: { id in
@@ -133,18 +129,12 @@ struct ChatConversationsColumn: View {
                             && ProcessInfo.processInfo.systemUptime - event.timestamp < 2
                     } ?? false
                     guard let id, id != appModel.activeChatSessionId, renamingSessionId == nil, hand || appModel.activeChatSessionId.isEmpty,
-                          (sections.rows + sections.briefs + sections.working).contains(id) else { return }
-                    Task { await appModel.selectChatSession(id: id) }
+                          sections.ids.contains(id) else { return }
+                    appModel.openConversation(id)
                 }
             )) {
-                if sections.rows.isEmpty && sections.briefs.isEmpty && sections.working.isEmpty {
-                    Group {
-                        if !sessionSearchQuery.isEmpty, sidebarSessionSections == nil {
-                            Text("Searching conversations…").font(ShellType.label).foregroundStyle(ShellInk.quiet)
-                        } else {
-                            SessionListEmptyNotice(searchQuery: sessionSearch)
-                        }
-                    }.selectionDisabled()
+                if sections.isEmpty, sessionSearchQuery.isEmpty || searchAnswer != nil {
+                    SessionListEmptyNotice(searchQuery: sessionSearch).selectionDisabled()
                 }
                 ForEach(layout.contentNames("chat", profile: layoutProfile), id: \.self) { block in
                     switch block {
@@ -153,26 +143,9 @@ struct ChatConversationsColumn: View {
                             shellSessionRow(sessionID).tag(sessionID)
                         }
                     case "briefs" where !sections.briefs.isEmpty:
-                        Section(isExpanded: shellFold("briefs", layout: layout)) {
-                            ForEach(sections.briefs, id: \.self) { sessionID in
-                                shellSessionRow(sessionID).tag(sessionID)
-                            }
-                        } header: {
-                            Text("\(ChatShellCopy.briefsRowTitle)  \(sections.briefs.count)")
-                                .font(ShellType.captionSemibold)
-                                .foregroundStyle(ShellInk.quiet)
-                        }
+                        group("briefs", ChatShellCopy.briefsRowTitle, sections.briefs)
                     case "working" where !sections.working.isEmpty:
-                        Section(isExpanded: shellFold("working", layout: layout,
-                            openWhile: sections.working.contains(appModel.activeChatSessionId))) {
-                            ForEach(sections.working, id: \.self) { sessionID in
-                                shellSessionRow(sessionID).tag(sessionID)
-                            }
-                        } header: {
-                            Text("\(ChatShellCopy.workingRowTitle(agentName: appModel.agentAddressName))  \(sections.working.count)")
-                                .font(ShellType.captionSemibold)
-                                .foregroundStyle(ShellInk.quiet)
-                        }
+                        group("working", ChatShellCopy.workingRowTitle(agentName: appModel.agentAddressName), sections.working)
                     default:
                         EmptyView()
                     }
@@ -185,25 +158,40 @@ struct ChatConversationsColumn: View {
         .padding(.horizontal, NativeAgentShellLayout.conversationsInset)
     }
 
-    private func shellFold(_ block: String, layout: SurfaceLayoutAvailability, openWhile forced: Bool = false) -> Binding<Bool> {
+    private func group(_ block: String, _ title: String, _ sessions: [String]) -> some View {
+        let open = fold(block)
+        let holdsPlace = !open.wrappedValue && sessions.contains(appModel.activeChatSessionId)
+        return Section(isExpanded: open) {
+            ForEach(sessions, id: \.self) { sessionID in
+                shellSessionRow(sessionID).tag(sessionID)
+            }
+        } header: {
+            Text("\(title)  \(sessions.count)")
+                .font(ShellType.captionSemibold)
+                .foregroundStyle(holdsPlace ? ShellInk.text : ShellInk.quiet)
+                .accessibilityValue(holdsPlace ? "Holds the open conversation" : "")
+        }
+    }
+
+    private func fold(_ block: String) -> Binding<Bool> {
         guard case .available(let document) = layout else { return .constant(true) }
-        return Binding(get: { forced || document.expanded("chat", block) },
-                set: { open in Task {
-                    let result = await appModel.performChatMutation(.setSurfaceExpanded(surface: "chat", block: block, open: open),
-                        success: "Conversation section saved")
-                    if !result.succeeded { appModel.systemToasts.push(error: appModel.statusText) }
-                } })
+        return Binding(get: { folds[block] ?? document.expanded("chat", block) }, set: { open in
+            folds[block] = open
+            Task {
+                await appModel.performChatMutation(.setSurfaceExpanded(surface: "chat", block: block, open: open),
+                    success: "Conversation section saved")
+            }
+        })
     }
 
     private func shellSessionRow(_ sessionID: String) -> some View {
         ShellSessionFaceRow(sessionID: sessionID, selected: sessionID == appModel.activeChatSessionId,
             renaming: renamingSessionId == sessionID,
             quietSelection: quietOffscreenRead && sessionID == appModel.activeChatSessionId,
-            onPin: { onPin(sessionID) }, onUnpin: { onUnpin(sessionID) },
             onRenameBegin: { renamingSessionId = sessionID },
             onRenameEnd: { title in
-                renamingSessionId = nil
-                if let title { onRename(sessionID, title) }
+                if renamingSessionId == sessionID { renamingSessionId = nil }
+                if let title { appModel.renameConversation(sessionID, to: title) }
             })
             .equatable()
     }
@@ -215,20 +203,21 @@ extension ChatView {
     }
 
     var latestPillTransition: AnyTransition {
-        NativeAgentMotion.reveal(reduceMotion: reduceMotion, anchor: .bottom)
+        NativeAgentMotion.pop(reduceMotion: reduceMotion, anchor: .bottom)
     }
 
     var latestPillOverlay: some View {
         ChatLatestPillGate(handle: transcriptHandle, animation: latestPillAnimation) {
             ChatLatestPill(sessionID: appModel.activeChatSessionId) { transcriptLatestRequest &+= 1 }
                 .padding(.top, NativeAgentSpacing.lg)
-                .padding(.bottom, composerClearance.clearance(floor: NativeAgentSpacing.lg))
+                .padding(.bottom, NativeAgentSpacing.lg)
                 .frame(maxWidth: NativeAgentShellLayout.roomColumn, alignment: .bottom)
                 .padding(.leading, NativeAgentShellLayout.roomLeadingInset)
                 .padding(.trailing, NativeAgentShellLayout.roomTrailingInset)
                 .frame(maxWidth: .infinity, alignment: .bottom)
                 .transition(latestPillTransition)
         }
+        .id(ObjectIdentifier(transcriptHandle))
     }
 }
 
@@ -246,8 +235,8 @@ struct ChatLatestPill: View {
                     .symbolEffect(
                         .bounce,
                         options: .nonRepeating,
-                        value: reduceMotion ? 0 : appModel.face.slot(.conversation(session: sessionID))
-                            .select("messageCount", as: ConversationFace.self) { $0?.actions.count ?? 0 }
+                        value: reduceMotion ? nil : appModel.face.slot(.conversation(session: sessionID))
+                            .select("latest", as: ConversationFace.self) { $0?.said?.message }
                     )
                     .padding(.horizontal, NativeAgentSpacing.md)
                     .frame(minHeight: NativeAgentShellLayout.controlHeight)
@@ -283,18 +272,25 @@ struct ChatSidebarArchiveButton: View {
 
     var body: some View {
         Button {
+            let session = appModel.activeChatSessionId
             isArchiving = true
             Task {
-                let result = await appModel.archiveActiveChat()
-                if !result.succeeded { failure = result.userMessage }
+                do { try await appModel.archiveChat(session) }
+                catch {
+                    appModel.setFailureStatus(error, action: "archive this chat")
+                    failure = appModel.statusText
+                }
                 isArchiving = false
             }
         } label: {
-            Text("Archive")
-                .font(ShellType.labelSemibold)
+            ViewThatFits(in: .horizontal) {
+                Text("Archive").fixedSize()
+                Image(systemName: "archivebox")
+            }
+            .font(ShellType.labelSemibold)
         }
         .buttonStyle(.shellPlain)
-        .disabled(appModel.activeChatSessionId.isEmpty || isArchiving)
+        .disabled(appModel.activeChatSessionId.isEmpty || isArchiving || !appModel.conversationIsOpen(appModel.activeChatSessionId))
         .help("Archive active chat")
         .accessibilityLabel("Archive active chat")
         .alert("Couldn’t archive conversation", isPresented: Binding(

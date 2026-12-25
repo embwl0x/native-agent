@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `DoctorReadings.swift` | Checked findings and recovery; explicit human_action; CheckResult report/experience projection |
+// Blueprint: | `DoctorReadings.swift` | Checked findings and recovery; explicit human_action; a failed check's remedy |
 
 public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
     public var id: String
@@ -20,7 +20,6 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
     public var owner: DoctorOwner?
     public var source: String?
     public var nextCall: String?
-    public var repairExperience: Experience?
 
     public init(
         source: String? = nil,
@@ -37,8 +36,7 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
         repair_available: Bool? = nil,
         automaticRepairEligible: Bool? = nil,
         ask: DoctorAskKind? = nil,
-        owner: DoctorOwner? = nil,
-        repairExperience: Experience? = nil
+        owner: DoctorOwner? = nil
     ) {
         self.id = id
         self.title = title
@@ -55,7 +53,11 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
         self.owner = owner
         self.source = source
         self.nextCall = nextCall
-        self.repairExperience = repairExperience
+    }
+
+    public static func unread(source: String, id: String, title: String, detail: String,
+                              recovery: String = "Press Run checks in Diagnostics to read it again.") -> CheckResult {
+        CheckResult(source: source, id: id, title: title, status: "unread", detail: detail, human_action: recovery)
     }
 
     public func recoveryAction() -> String? {
@@ -67,67 +69,33 @@ public struct CheckResult: Sendable, Codable, Equatable, Identifiable {
 }
 
 extension CheckResult {
-    public var checkID: String {
-        if let domain = repairExperience?.outcome?.domain, domain.hasPrefix("doctor.check:") { return String(domain.dropFirst("doctor.check:".count)) }
-        return id
-    }
-
-    public var repairOwner: String? {
-        if let repairExperience { return RepairDebt(repairExperience).readout(repairExperience).owner }
-        return owner == .builder ? "NativeAgent code: " + checkID : source
-    }
-
-    public var repairCall: String? {
-        if let repairExperience { return nextCall ?? RepairDebt(repairExperience).readout(repairExperience).nextCall?.recorded }
-        guard DoctorSafeRepairPolicy.isAdverse(status), ask == nil else { return nil }
-        if let nextCall { return nextCall }
-        if repair_available == true {
-            return ToolFailureError.call("app", ["action": .string("doctor.repair"), "args": .object(["check_id": .string(id)])])
-        }
-        return nil
-    }
-
-    public var repairTap: String? {
-        if repairExperience != nil { return human_action }
-        guard DoctorSafeRepairPolicy.isAdverse(status), ask != nil || repairCall == nil else { return nil }
-        if owner == .builder {
-            return "Ask the user to resolve \(repairOwner ?? checkID). " + (recoveryAction()
-                ?? """
-                    Report this app defect and failed check \(checkID) to NativeAgent's maintainer; preserve saved data and all Trust, sign-in \
-                    and privacy decisions.
-                    """)
-        }
-        return recoveryAction()
-    }
+    public var repairOwner: String? { owner == .builder ? "NativeAgent code: " + id : source }
 
     public var remedy: JSONValue? {
-        guard repairExperience != nil || DoctorSafeRepairPolicy.isAdverse(status), let repairOwner else { return nil }
-        let repairTap = self.repairTap
-        if ask != nil { return repairTap.map { Repair.why(owner: repairOwner, tap: $0) } }
-        let call = if let nextCall { RepairDebt.readCall(nextCall) }
-            else if let repairExperience { RepairDebt(repairExperience).readout(repairExperience).nextCall }
-            else { repairCall.map(RepairDebt.readCall) }
-        guard call != nil || repairTap != nil else { return nil }
-        let instruction: String? = if let call, call.value == nil {
-            call.words
-        } else if repair_available == true {
-            "Press Repair in Diagnostics → Health checks to retry this check."
-        } else {
-            call == nil ? repairTap : repair ?? human_action ?? "Use the native repair action for \(repairOwner), preserving the original bytes."
+        guard DoctorSafeRepairPolicy.isAdverse(status), let repairOwner else { return nil }
+        let check = JSONValue.object(["action": .string("doctor.repair"), "args": .object(["check_id": .string(id)])])
+        let call = ask != nil ? nil : Repair.call(nextCall)
+            ?? (repair_available == true ? .object(["tool": .string("app"), "input": check]) : nil)
+        if let call {
+            return Repair.remedy(owner: repairOwner, nextCall: call, tap: nil, instruction: repair_available == true
+                ? "Press Repair in Diagnostics → Checks to retry this check."
+                : repair ?? human_action ?? "Use the native repair action for \(repairOwner), preserving the original bytes.")
         }
-        return Repair.remedy(owner: repairOwner, nextCall: call?.value, tap: repairTap, instruction: instruction)
-    }
-
-    public var repairFace: String {
-        detail
+        let tap = owner != .builder ? recoveryAction() : "Ask the user to resolve \(repairOwner). " + (recoveryAction()
+            ?? """
+                Report this app defect and failed check \(id) to NativeAgent's maintainer; preserve saved data and all Trust, sign-in \
+                and privacy decisions.
+                """)
+        return tap.map { ask != nil ? Repair.why(owner: repairOwner, tap: $0)
+            : Repair.remedy(owner: repairOwner, nextCall: nil, tap: $0, instruction: $0) }
     }
 
     public func settled(liveAvailable: Bool, coreAvailable: Bool) -> CheckResult {
         let humanAction = recoveryAction() ?? (liveAvailable
-            ? "Press Repair in Diagnostics → Health checks to retry this live service."
+            ? "Press Repair in Diagnostics → Checks to retry this live service."
             : nil)
         var reading = self
-        reading.repair = liveAvailable ? "Press Repair in Diagnostics → Health checks to retry this live service." : (coreAvailable ? repair : nil)
+        reading.repair = liveAvailable ? "Press Repair in Diagnostics → Checks to retry this live service." : (coreAvailable ? repair : nil)
         reading.human_action = humanAction
         reading.repair_available = liveAvailable || coreAvailable
         reading.owner = DoctorOwner.of(self, repairAvailable: liveAvailable || coreAvailable)

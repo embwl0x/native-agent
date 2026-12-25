@@ -25,11 +25,7 @@ public struct NativeMessagingFramer: Sendable {
         guard let header = try readExactly(4, allowCleanEOF: true, read: read) else {
             return nil
         }
-        let bytes = Array(header)
-        let length = UInt32(bytes[0])
-            | (UInt32(bytes[1]) << 8)
-            | (UInt32(bytes[2]) << 16)
-            | (UInt32(bytes[3]) << 24)
+        let length = header.reversed().reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         guard length > 0 else {
             throw NativeMessagingFramingError.emptyMessage
         }
@@ -121,13 +117,11 @@ public struct NativeMessagingFramer: Sendable {
         read: (Int) throws -> Data
     ) throws -> Data? {
         var result = Data()
-        result.reserveCapacity(count)
         while result.count < count {
             let chunk = try read(count - result.count)
+            if result.isEmpty && chunk.count == count { return chunk }
             if chunk.isEmpty {
-                if allowCleanEOF && result.isEmpty {
-                    return nil
-                }
+                if allowCleanEOF && result.isEmpty { return nil }
                 throw NativeMessagingFramingError.unexpectedEndOfFile
             }
             guard chunk.count <= count - result.count else {
@@ -136,6 +130,7 @@ public struct NativeMessagingFramer: Sendable {
                     maximum: count
                 )
             }
+            if result.isEmpty { result.reserveCapacity(count) }
             result.append(chunk)
         }
         return result

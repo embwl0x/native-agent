@@ -1,67 +1,52 @@
 import MindCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import SenseCore
 // Blueprint: | `NativeCognitionRuntime+Why.swift` | Read checked explanation evidence and disclose it at its permitted scope |
 
 extension NativeCognitionRuntime {
-    private static func whyEvents(dataRoot: URL, session: String, wanted: String?) async throws -> (events: [TurnTraceEvent], traceGaps: [JSONValue]) {
+    private static func whyEvents(dataRoot: URL, session: String, wanted: String?) async throws -> (events: [TurnTraceEvent], traceGaps: [WhyTraceGap]) {
         let reader = TurnTraceRecentReader(dataRootOverride: dataRoot)
         let now = Date()
         let kinds = ["turn.accepted", "mind.why"] + Array(TurnTraceEvent.terminalKinds)
         var events: [TurnTraceEvent] = []
-        var traceGaps: [JSONValue] = []
+        var traceGaps: [WhyTraceGap] = []
         for offset in 0..<2 {
             guard let day = TurnTracePersistLane.dayCalendar.date(byAdding: .day, value: -offset, to: now) else {
                 throw PersistenceCoreError.ioFailure("Could not resolve the record day.")
             }
             let snapshot = try await reader.read(now: day, kinds: kinds, sessionID: session,
                 includeFirstRetainedAt: false, includeUnreadableScope: true)
-            if snapshot.limitReached, let wanted, !wanted.isEmpty,
+            if snapshot.limitReached, let wanted,
                let bounds = TurnTracePersistLane.dayCalendar.dateInterval(of: .day, for: day) {
                 let exact = try await reader.read(now: bounds.end.addingTimeInterval(-0.001), since: bounds.start,
                     trace: wanted, kinds: kinds, sessionID: session, includeFirstRetainedAt: false)
                 events += snapshot.events.filter { $0.turnId != wanted } + exact.events
             } else { events += snapshot.events }
             if snapshot.limitReached || snapshot.unreadable > 0 {
-                traceGaps.append(.object([
-                    "source": .string("detail"),
-                    "day": .string(TurnTracePersistLane.dayString(from: day)),
-                    "limit_reached": .bool(snapshot.limitReached),
-                    "unreadable_rows": .int(Int64(snapshot.unreadable)),
-                    "detail": .string(
-                        "These gaps may hide other records; their turn ids cannot be established. They do not invalidate the rows read for a known turn."),
-                ]))
+                traceGaps.append(WhyTraceGap(day: TurnTracePersistLane.dayString(from: day), limitReached: snapshot.limitReached,
+                    unreadableRows: snapshot.unreadable))
             }
         }
         return (events.sorted { $0.ts > $1.ts }, traceGaps)
     }
 
-    private static func whyGap(turn: String, events: [TurnTraceEvent], whyAvailable: (TurnTraceEvent) -> Bool) -> JSONValue? {
+    private static func whyGap(turn: String, events: [TurnTraceEvent], whyAvailable: (TurnTraceEvent) -> Bool) -> WhyTurnGap? {
         var missing: [String] = []
         if !events.contains(where: { TurnTraceEvent.isTerminalKind($0.kind) }) { missing.append("terminal") }
         let why = events.filter { $0.kind == "mind.why" }
         if why.isEmpty { missing.append("mind.why") }
         for event in why where !whyAvailable(event) {
-            let label: String
-            if let lane = whyLane(event.payload) { label = "mind.why." + lane }
-            else { label = "mind.why" }
+            let label = whyLane(event.payload).map { "mind.why." + $0 } ?? "mind.why"
             if !missing.contains(label) { missing.append(label) }
         }
-        guard !missing.isEmpty else { return nil }
-        return .object([
-            "turn": .string(turn), "missing": .array(missing.map(JSONValue.string)),
-            "detail": .string("""
-                Some evidence is unavailable for this turn in the retained conversation trace: \(missing.joined(separator: ", ")). Evidence may be unreadable, \
-                may still arrive, may not have been emitted or retained, or may be withheld by current disclosure. This does not establish the turn's outcome.
-                """),
-        ])
+        return missing.isEmpty ? nil : WhyTurnGap(turn: turn, missing: missing)
     }
 
     private static func whyLane(_ payload: JSONValue) -> String? {
-        guard case .object(let fields) = payload,
-              case .string(let lane)? = fields["lane"],
+        guard let lane = payload.objectValue?["lane"]?.stringValue,
               ["cue", "memory", "outreach", "interpretation"].contains(lane) else { return nil }
         return lane
     }
@@ -84,30 +69,23 @@ extension NativeCognitionRuntime {
         return (lane, sources)
     }
 
-    public func why(turn wantedTurn: String?, callerTurn turn: Turn) async -> JSONValue {
+    public func why(turn wantedTurn: String?, callerTurn turn: Turn) async throws -> QuietMindOutcome {
         guard let caller = turn.runtime,
               let session = turn.verifiedSessionID,
-              !session.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !caller.surface.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return .object(["status": .string("unavailable"),
-                            "detail": .string("This read needs a verified conversation.")])
+              session.trimmedNonEmpty != nil, caller.surface.trimmedNonEmpty != nil else {
+            return (false, "This read needs a verified conversation.", ["status": .string("unavailable")])
         }
         let envelope = TurnEnvelope.current(turn: turn, surface: caller.surface)
-        let surface = MemoryRecordDisclosurePolicy.canonicalSurface(
-            envelope.agent == nil ? envelope.replyRoute.surface : "bridge")
-        let destination = envelope.replyRoute.destinationId
-        let thread = envelope.replyRoute.threadId
-        let wanted = wantedTurn?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let route = envelope.replyRoute
+        let surface = MemoryRecordDisclosurePolicy.canonicalSurface(envelope.agent == nil ? route.surface : "bridge")
+        let wanted = wantedTurn.trimmedNonEmpty
         let traced: [TurnTraceEvent]
-        let traceGaps: [JSONValue]
-        do {
-            (traced, traceGaps) = try await Self.whyEvents(dataRoot: dataRoot, session: session, wanted: wanted)
-        } catch {
-            return .object(["status": .string("unavailable"), "detail": .string(error.localizedDescription)])
-        }
+        let traceGaps: [WhyTraceGap]
+        do { (traced, traceGaps) = try await Self.whyEvents(dataRoot: dataRoot, session: session, wanted: wanted) }
+        catch { return (false, error.localizedDescription, ["status": .string("unavailable")]) }
         let events = traced.filter {
             $0.sessionId == session && $0.surface == caller.surface
-                && $0.destinationId == destination && $0.threadId == thread
+                && $0.destinationId == route.destinationId && $0.threadId == route.threadId
         }
         let byTurn = Dictionary(grouping: events, by: \.turnId)
         var recent: [String] = []
@@ -115,61 +93,43 @@ extension NativeCognitionRuntime {
             recent.append(event.turnId)
             if recent.count == 5 { break }
         }
-        let completed = events.first {
-            guard $0.kind == "turn.terminal", $0.turnId != turn.id,
-                  case .object(let payload) = $0.payload else { return false }
-            return payload["status"] == .string("completed")
-        }
-        let target = (wanted?.isEmpty == false ? wanted : nil) ?? completed?.turnId
+        let target = wanted ?? events.first {
+            $0.kind == "turn.terminal" && $0.turnId != turn.id && $0.payload.objectValue?["status"] == .string("completed")
+        }?.turnId
         var rows: [(event: TurnTraceEvent, payload: JSONValue, lane: String)] = []
-        if let target {
-            for event in events where event.kind == "mind.why" && event.turnId == target {
-                if let disclosed = await disclosedWhyPayload(event.payload, surface: surface) {
-                    rows.append((event, disclosed.payload, disclosed.lane))
-                }
+        let recorded = target.flatMap { byTurn[$0] } ?? []
+        for event in recorded where event.kind == "mind.why" {
+            if let disclosed = await disclosedWhyPayload(event.payload, surface: surface) {
+                rows.append((event, disclosed.payload, disclosed.lane))
             }
         }
-        var gaps: [JSONValue] = []
-        for (id, recorded) in byTurn.sorted(by: { $0.key < $1.key }) where id != turn.id && id != target {
-            if let gap = Self.whyGap(turn: id, events: recorded, whyAvailable: {
-                Self.whyEvidence($0.payload) != nil
-            }) {
-                gaps.append(gap)
-            }
-        }
-        var out: [String: JSONValue] = [
-            "status": .string("ok"),
-            "recent_turns": .array(recent.map(JSONValue.string)),
-            "trace_gaps": .array(traceGaps),
-        ]
+        var gaps = byTurn.compactMap { id, events -> WhyTurnGap? in
+            guard id != turn.id, id != target else { return nil }
+            return Self.whyGap(turn: id, events: events) { Self.whyEvidence($0.payload) != nil }
+        }.sorted { $0.turn < $1.turn }
+        let recordStatus: String
+        var detail: String
         if let target {
-            let recorded = events.filter { $0.turnId == target }
-            let gap = Self.whyGap(turn: target, events: recorded, whyAvailable: { event in
-                rows.contains { $0.event == event }
-            })
+            let gap = Self.whyGap(turn: target, events: recorded) { event in rows.contains { $0.event == event } }
             if let gap { gaps.append(gap) }
-            out["turn"] = .string(target)
-            out["selection"] = .string(wanted?.isEmpty == false ? "requested" : "latest_recorded_completed")
-            out["record_status"] = .string(recorded.isEmpty ? "unrecorded" : gap == nil ? "recorded" : "incomplete")
-            out["detail"] = .string(rows.isEmpty
-                ? """
-                    No currently disclosable why record is available for turn \(target) in the retained conversation trace. This does not establish that none \
-                    was produced; it may still arrive.
-                    """
-                : "Why it surfaced on turn \(target), from its recorded evidence. Any missing evidence is named separately in turn_gaps and trace_gaps.")
+            recordStatus = recorded.isEmpty ? "unrecorded" : gap == nil ? "recorded" : "incomplete"
+            detail = rows.isEmpty ? "I have no evidence I can show for this turn yet." : "Here’s what came to mind."
         } else {
-            out["record_status"] = .string("unrecorded")
-            out["detail"] = .string("""
-                No completed turn can be established from the retained records in this conversation. Pass turn explicitly to read the evidence available for \
-                it. This does not establish that no turn completed.
-                """)
+            recordStatus = "unrecorded"
+            detail = "I can’t identify a completed turn here. Give me a turn ID to check."
         }
-        for row in rows where out[row.lane] == nil {
-            out[row.lane] = row.payload
-            out["at"] = out["at"] ?? .string(ISO8601DateFormatter().string(from: row.event.ts))
+        if !gaps.isEmpty {
+            detail += " Missing evidence may be late, unreadable, withheld or absent from the record. I can’t infer a turn’s outcome from a gap."
         }
-        out["turn_gaps"] = .array(gaps)
-        return .object(out)
+        if !traceGaps.isEmpty {
+            detail += " Gaps in a day’s record may hide other turns. They leave the evidence shown here intact."
+        }
+        func lane(_ name: String) -> JSONValue? { rows.first { $0.lane == name }?.payload }
+        return try WhyAnswer(detail: detail, turn: target,
+            selection: target.map { _ in wanted != nil ? "requested" : "latest_recorded_completed" },
+            recordStatus: recordStatus, at: rows.first.map { NativeTimestampFormat.plainZulu($0.event.ts) },
+            memory: lane("memory"), cue: lane("cue"), outreach: lane("outreach"), interpretation: lane("interpretation"),
+            week: await Self.recallWeek(dataRoot: dataRoot), recentTurns: recent, turnGaps: gaps, traceGaps: traceGaps).outcome()
     }
 
     private func disclosedWhyPayload(_ payload: JSONValue, surface: String) async -> (lane: String, payload: JSONValue)? {
@@ -204,4 +164,31 @@ extension NativeCognitionRuntime {
         }
         return (evidence.lane, redactGapText(payload))
     }
+}
+
+struct WhyAnswer: DoorAnswer {
+    let detail: String
+    let turn: String?
+    let selection: String?
+    let recordStatus: String
+    let at: String?
+    let memory: JSONValue?
+    let cue: JSONValue?
+    let outreach: JSONValue?
+    let interpretation: JSONValue?
+    let week: RecallWeek
+    let recentTurns: [String]
+    let turnGaps: [WhyTurnGap]
+    let traceGaps: [WhyTraceGap]
+}
+
+struct WhyTurnGap: Codable, Sendable {
+    let turn: String
+    let missing: [String]
+}
+
+struct WhyTraceGap: Codable, Sendable {
+    let day: String
+    let limitReached: Bool
+    let unreadableRows: Int
 }

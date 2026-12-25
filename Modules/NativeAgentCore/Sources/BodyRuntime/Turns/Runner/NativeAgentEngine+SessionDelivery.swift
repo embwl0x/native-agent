@@ -1,6 +1,7 @@
 import SenseCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import DeskCore
 // Blueprint: | `NativeAgentEngine+SessionDelivery.swift` | Bound-route reply delivery through canonical transcript and transport journals |
 
@@ -25,7 +26,8 @@ extension NativeAgentEngine {
                       loop.dataRoot.standardizedFileURL == context.dataRoot.standardizedFileURL else { return nil }
                 return try await loop.sessionDelivery(context)
             case "chat":
-                let reply = await MacSessionReply(turns: turns, transcripts: transcripts, sessionID: context.sessionID, runID: context.runID)
+                let reply = await MacSessionReply(turns: turns, transcripts: transcripts, sessionID: context.sessionID, runID: context.runID,
+                                                  turnID: turn.id)
                 return .init(progress: { await reply.receive($0) }, finish: { _ in await reply.finish() })
             default: return nil
             }
@@ -39,28 +41,39 @@ private final class MacSessionReply {
     let transcripts: TranscriptsFacade
     let sessionID: String
     let runID: String
+    let turnID: String
     var bubble: String?
     var text = ""
 
-    init(turns: TurnsFacade, transcripts: TranscriptsFacade, sessionID: String, runID: String) {
+    init(turns: TurnsFacade, transcripts: TranscriptsFacade, sessionID: String, runID: String, turnID: String) {
         self.turns = turns
         self.transcripts = transcripts
         self.sessionID = sessionID
         self.runID = runID
+        self.turnID = turnID
     }
 
     func receive(_ event: TurnStreamEvent) {
-        guard case .delta(let delta) = event, !delta.isEmpty else { return }
-        if bubble == nil {
-            let row = ChatMessage(sessionId: sessionID, runId: runID)
-            bubble = row.id
-            transcripts.appendMessage(row, to: sessionID)
-            turns.streamingSessions.insert(sessionID)
-            turns.setStreamingBubbleID(row.id, for: sessionID)
+        switch event {
+        case .delta(let delta) where !delta.isEmpty:
+            let bubble = openBubble()
+            text += delta
+            transcripts.updateMessageContent(id: bubble, in: sessionID, content: text)
+        case .shown(let things) where bubble != nil || !things.isEmpty: transcripts.show(things, id: openBubble(), in: sessionID)
+        default: break
         }
-        text += delta
-        turns.streamingTexts[sessionID] = text
-        if let bubble { transcripts.updateMessageContent(id: bubble, in: sessionID, content: text) }
+    }
+
+    private func openBubble() -> String {
+        if let bubble { return bubble }
+        var metadata = ChatMessageMetadata()
+        metadata.turnTraceId = turnID
+        let row = ChatMessage(sessionId: sessionID, runId: runID, metadata: metadata)
+        bubble = row.id
+        transcripts.appendMessage(row, to: sessionID)
+        turns.streamingSessions.insert(sessionID)
+        turns.setStreamingBubbleID(row.id, for: sessionID)
+        return row.id
     }
 
     func finish() async {
@@ -68,7 +81,6 @@ private final class MacSessionReply {
             if let bubble, turns.streamingBubbleID(for: sessionID) == bubble {
                 turns.streamingSessions.remove(sessionID)
                 turns.setStreamingBubbleID(nil, for: sessionID)
-                turns.streamingTexts[sessionID] = nil
             }
         }
         defer {
@@ -76,9 +88,10 @@ private final class MacSessionReply {
             if let bubble { transcripts.settleLive(sessionID, only: bubble) }
         }
         do {
-            let rows = try await transcripts.loadMessages(sessionId: sessionID, cached: false)
+            _ = try await transcripts.refreshDisplayedMessages(sessionId: sessionID, cached: false)
+            let rows = try await transcripts.savedMessages(in: sessionID) { $0.savedRunID == runID }
             let shown = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard rows.contains(where: { $0.runId == runID && $0.role == "assistant"
+            guard rows.contains(where: { $0.role == "assistant"
                 && (shown.isEmpty || $0.content.contains(shown)) }) else { return }
             releasePresentation()
             if let bubble { transcripts.removeMessage(id: bubble, from: sessionID) }

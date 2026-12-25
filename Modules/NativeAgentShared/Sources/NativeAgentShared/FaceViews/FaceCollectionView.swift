@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import SwiftUI
 import Accessibility
-// Blueprint: | `FaceCollectionView.swift` | Session-held collection continuations, nested item reads and adaptive selection |
+// Blueprint: | `FaceCollectionView.swift` | Session-held collection continuations, nested item reads (an item read again keeps the reading it has on screen until the new one is here, and releases it then, or when that read fails or is stopped, so an older reading never answers for it; asked with other words it stays drawn, lit by the words it was read for, until theirs is here; the first reading of a collection goes on to the row the user's place names when its first part does not hold it; a collection whose source changed and could not be read again keeps only what the new source says) and a page's list with the item chosen from it (`FaceSelectionView`, in `FaceBeside`): the choice is the session's own (`FaceRecord.open`) unless the page supplies it, a row's link to its own page chooses that row, a chosen row that leaves a whole list gives way to its neighbour, and what a page's search found covers the list, which stays built and in its place beneath it |
 
 @MainActor @Observable public final class FaceCollectionReads {
     struct Collection {
@@ -16,11 +16,17 @@ import Accessibility
         var rowScopes: [String: String] = [:]
         var leases: [(request: FaceReadRequest, door: any FaceDoor)] = []
     }
+    struct Reading {
+        let face: PartFace
+        let request: FaceReadRequest
+        let door: any FaceDoor
+        @MainActor var scoped: any FaceDoor { door.scoped(to: request.scope) }
+    }
     struct Item {
         let identity: FaceReadRequest
         let request: FaceReadRequest
         let door: any FaceDoor
-        var face: PartFace?
+        var reading: Reading?
         var failure: String?
         var cancelled = false
         var task: Task<Void, Never>?
@@ -29,6 +35,8 @@ import Accessibility
     private(set) var items: [String: Item] = [:]
     private var holders: [UUID: Set<String>] = [:]
     public init() {}
+
+    public func read(_ item: String) -> PartFace? { items[item]?.reading?.face }
 
     func section(_ source: PartFace.Section) -> PartFace.Section {
         guard let held = collections[source.id], held.source == source else { return source }
@@ -41,12 +49,15 @@ import Accessibility
     }
 
     func hold(_ sources: [PartFace.Section], items demands: [FaceReadRequest], by viewer: UUID, door: any FaceDoor,
-              anchor: String? = nil, itemDoor: ((FaceReadRequest) -> any FaceDoor)? = nil) {
+              anchor: FaceItemID? = nil, itemDoor: ((FaceReadRequest) -> any FaceDoor)? = nil) {
         holders[viewer] = Set(demands.map(\.key) + sources.map(\.id))
         for source in sources {
             if let held = collections[source.id], held.source == source { continue }
             guard var held = collections[source.id] else {
                 collections[source.id] = Collection(source: source, section: source)
+                if let anchor, anchor.section == source.id, let more = source.more, !source.containsRow(where: { $0.id == anchor.row }) {
+                    load(source, cursor: more.next, anchor: anchor.row, door: door, starting: source)
+                }
                 continue
             }
             if let revision = source.revision, held.section.revision == revision {
@@ -68,33 +79,47 @@ import Accessibility
                 held.task?.cancel()
                 held.source = source
                 held.latest.write { collections[source.id] = held }
-                load(source, cursor: source.more?.next, anchor: anchor, door: door,
+                load(source, cursor: source.more?.next, anchor: anchor?.section == source.id ? anchor?.row : nil, door: door,
                      minimumRows: held.section.rows.count, starting: source)
             }
         }
         for identity in demands {
             if items[identity.key]?.identity == identity { continue }
-            if let previous = items.removeValue(forKey: identity.key) { release(previous) }
-            let reader = itemDoor?(identity) ?? door
-            let request = FaceReadRequest(id: UUID(), key: identity.key, expectedCall: identity.expectedCall, revision: identity.revision,
-                                          cursor: identity.cursor, anchor: identity.anchor, query: identity.query)
-            items[request.key] = Item(identity: identity, request: request, door: reader)
-            let task = Task {
-                do {
-                    let face = try await reader.readFace(request)
-                    try Task.checkCancellation()
-                    guard items[request.key]?.request == request else { return }
-                    items[request.key]?.face = face
-                } catch {
-                    guard items[request.key]?.request == request else { return }
-                    if error is CancellationError || Task.isCancelled { items[request.key]?.cancelled = true }
-                    else { items[request.key]?.failure = error.localizedDescription }
-                }
-                if items[request.key]?.request == request { items[request.key]?.task = nil }
-            }
-            items[request.key]?.task = task
+            let previous = items[identity.key]
+            let kept = previous?.identity.expectedCall == identity.expectedCall ? previous?.reading : nil
+            if let previous { release(previous, keeping: kept) }
+            read(identity, door: itemDoor?(identity) ?? door, keeping: kept)
         }
         releaseUnheld()
+    }
+
+    private func read(_ identity: FaceReadRequest, door reader: any FaceDoor, keeping kept: Reading? = nil) {
+        let request = FaceReadRequest(id: UUID(), key: identity.key, expectedCall: identity.expectedCall, revision: identity.revision,
+                                      cursor: identity.cursor, anchor: identity.anchor, query: identity.query)
+        items[request.key] = Item(identity: identity, request: request, door: reader, reading: kept)
+        let task = Task {
+            do {
+                let face = try await reader.readFace(request)
+                try Task.checkCancellation()
+                guard items[request.key]?.request == request else { return }
+                items[request.key]?.reading = Reading(face: face, request: request, door: reader)
+                if let kept { await kept.door.releaseFace(kept.request) }
+            } catch {
+                guard items[request.key]?.request == request else { return }
+                if error is CancellationError || Task.isCancelled { items[request.key]?.cancelled = true }
+                else { items[request.key]?.failure = error.localizedDescription }
+                items[request.key]?.reading = nil
+                if let kept { await kept.door.releaseFace(kept.request) }
+            }
+            if items[request.key]?.request == request { items[request.key]?.task = nil }
+        }
+        items[request.key]?.task = task
+    }
+
+    func again(_ key: String) {
+        guard let item = items[key], item.task == nil else { return }
+        release(item)
+        read(item.identity, door: item.door)
     }
 
     func release(_ viewer: UUID) { holders.removeValue(forKey: viewer); releaseUnheld() }
@@ -117,11 +142,12 @@ import Accessibility
         }
     }
 
-    private func release(_ item: Item) {
+    private func release(_ item: Item, keeping kept: Reading? = nil) {
         item.task?.cancel()
         Task {
             await item.task?.value
-            await item.door.releaseFace(item.request)
+            if kept?.request != item.request { await item.door.releaseFace(item.request) }
+            if let shown = item.reading, shown.request != item.request, shown.request != kept?.request { await shown.door.releaseFace(shown.request) }
         }
     }
 
@@ -131,6 +157,11 @@ import Accessibility
         if let held = collections[source.id], held.source != source || held.task != nil { return }
         if collections[source.id] == nil { collections[source.id] = Collection(source: source, section: source) }
         load(source, cursor: more.next, anchor: anchor, door: door)
+    }
+
+    func follow(_ source: PartFace.Section, door: any FaceDoor) {
+        if let held = collections[source.id], held.failure != nil || held.cancelled { return }
+        more(source, anchor: nil, door: door)
     }
 
     private func load(_ source: PartFace.Section, cursor: String?, anchor: String?, door: any FaceDoor,
@@ -155,7 +186,7 @@ import Accessibility
             guard collections[source.id]?.source == source else { return }
             var toRelease: [(request: FaceReadRequest, door: any FaceDoor)] = []
             do {
-                _ = try await previous.latest.read({ () async throws -> (PartFace.Section, [String: String], Bool) in
+                _ = try await previous.latest.read({ () async throws -> (PartFace.Section, [String: String], Bool, String?) in
                     var face: PartFace
                     var completed = request
                     var replacing = starting != nil
@@ -194,13 +225,14 @@ import Accessibility
                             }
                             if accumulated == nil { scopes = collections[source.id]?.rowScopes ?? [:] }
                         }
+                        let scope = completed.scope
                         for row in added {
-                            for descendant in row.descendants { scopes[descendant.id] = completed.scope }
+                            for descendant in row.descendants { scopes[descendant.id] = scope }
                         }
                         accumulated = next
-                        let needsAnchor = starting != nil && anchor.map { id in !next.rows.contains { $0.id == id } } == true
+                        let needsAnchor = starting != nil && anchor.map { id in !next.containsRow { $0.id == id } } == true
                         guard next.rows.count < restoring || needsAnchor, let more = next.more else {
-                            return (next, scopes, replacing)
+                            return (next, scopes, replacing, nil)
                         }
                         guard let revision = next.revision ?? more.revision, more.next != completed.cursor else {
                             throw PartCallError(code: "collection_unconfirmed", message: "The collection owner did not advance its continuation.")
@@ -208,9 +240,12 @@ import Accessibility
                         completed = .init(id: UUID(), key: source.id, expectedCall: more.read, revision: revision,
                                           cursor: more.next, anchor: anchor)
                         toRelease.append((completed, door))
-                        face = try await door.readFace(completed)
+                        do { face = try await door.readFace(completed) }
+                        catch where !(error is CancellationError) && !Task.isCancelled && (error as? PartCallError)?.code != "collection_changed" {
+                            return (next, scopes, replacing, error.localizedDescription)
+                        }
                     }
-                }, publish: { next, scopes, replacing in
+                }, publish: { next, scopes, replacing, issue in
                     guard var held = collections[source.id], held.request == request, held.source == source else { return }
                     let visibleScopes = Set(scopes.values)
                     let retained = toRelease.filter { visibleScopes.contains($0.request.scope) }
@@ -221,12 +256,18 @@ import Accessibility
                     } else { held.leases.append(contentsOf: retained) }
                     held.rowScopes = scopes
                     held.section = next
+                    held.failure = issue
                     collections[source.id] = held
                 })
             } catch {
                 if collections[source.id]?.request == request, collections[source.id]?.source == source {
                     if error is CancellationError || Task.isCancelled { collections[source.id]?.cancelled = true }
                     else { collections[source.id]?.failure = error.localizedDescription }
+                    if let starting, var held = collections[source.id] {
+                        toRelease.append(contentsOf: held.leases)
+                        (held.section, held.rowScopes, held.leases) = (starting, [:], [])
+                        collections[source.id] = held
+                    }
                 }
             }
             if !toRelease.isEmpty {
@@ -239,9 +280,9 @@ import Accessibility
     }
 
     func cancel(_ key: String) {
-        items[key]?.cancelled = true
+        if items[key]?.task != nil { items[key]?.cancelled = true }
         items[key]?.task?.cancel()
-        collections[key]?.cancelled = true
+        if collections[key]?.task != nil { collections[key]?.cancelled = true }
         collections[key]?.task?.cancel()
     }
 }
@@ -255,21 +296,30 @@ public struct FaceItemView: View {
     private let leaf: ((PartFace.Block) -> AnyView)?
     private let observation: UUID?
     private let onRead: ((String?) -> Void)?
+    private let query: String?
+    private let filters: Bool
+    private let frame: FacePageFrame?
+    private let shows: ((PartFace) -> PartFace)?
     @State private var viewer = UUID()
     @Environment(\.faceHoldsDocuments) private var holdsDemands
     @Environment(\.faceStyle) private var style
-    public init(item: String, readCall: PartFace.Call? = nil, revision: String? = nil, door: any FaceDoor,
+    public init(item: String, readCall: PartFace.Call? = nil, revision: String? = nil, query: String? = nil, door: any FaceDoor,
                 reader: (any FaceDoor)? = nil, session: FacePageSession, leaf: ((PartFace.Block) -> AnyView)? = nil,
-                observation: UUID? = nil, onRead: ((String?) -> Void)? = nil) {
+                shows: ((PartFace) -> PartFace)? = nil, filters: Bool = true, observation: UUID? = nil, frame: FacePageFrame? = nil,
+                onRead: ((String?) -> Void)? = nil) {
         self.item = item; self.readCall = readCall; self.revision = revision; self.reader = reader ?? door
-        self.session = session; self.leaf = leaf
-        self.observation = observation; self.onRead = onRead
+        self.session = session; self.leaf = leaf; self.query = query; self.filters = filters
+        self.observation = observation; self.onRead = onRead; self.frame = frame; self.shows = shows
     }
-    private var request: FaceReadRequest { .init(id: viewer, key: item, expectedCall: readCall, revision: revision) }
+    private var request: FaceReadRequest { .init(id: viewer, key: item, expectedCall: readCall, revision: revision, query: query) }
     public var body: some View {
         Group {
             if let held = session.collections.items[item] {
-                if let face = held.face { FaceView(face: face, door: held.door.scoped(to: held.request.scope), session: session, leaf: leaf) }
+                if let reading = held.reading {
+                    FaceView(face: shows?(reading.face) ?? reading.face, door: reading.scoped, session: session, leaf: leaf, filters: filters, frame: frame)
+                        .environment(\.faceLights, reading.request.query.map(FaceFound.lights) ?? "")
+                        .environment(\.faceRowsPage, nil)
+                }
                 else if let failure = held.failure { Text(failure).foregroundStyle(style.inks.bad).textSelection(.enabled) }
                 else if held.cancelled { Text("Stopped waiting for this item.").foregroundStyle(.secondary) }
                 else { FaceWaitingLine(words: "Waiting on " + reader.waitingOn + "…", cancel: { session.collections.cancel(item) }) }
@@ -285,39 +335,37 @@ public struct FaceItemView: View {
     private func hold() { session.collections.hold([], items: holdsDemands ? [request] : [], by: viewer, door: reader) }
     private var completedRead: UUID? {
         guard holdsDemands, let held = session.collections.items[item], held.identity == request,
-              held.face != nil || held.failure != nil || held.cancelled else { return nil }
+              held.reading?.request == held.request || held.failure != nil || held.cancelled else { return nil }
         return held.request.id
     }
     private func reportRead() {
         guard completedRead != nil, let held = session.collections.items[item] else { return }
-        onRead?(held.face != nil ? nil : held.failure ?? "The mounted item read was cancelled.")
+        onRead?(held.reading?.request == held.request ? nil : held.failure ?? "The mounted item read was cancelled.")
     }
 }
 
 public struct FaceSelectionView: View {
     private let face: PartFace
-    private let page: String?
+    private let page: String
     private let session: FacePageSession
     @Binding private var selection: String?
     private let door: any FaceDoor
-    private let leaf: ((PartFace.Block) -> AnyView)?
+    private let listing: (any FaceDoor) -> FaceView
     private let detail: (String, PartFace.Row?) -> AnyView
     private let selectionRows: [PartFace.Row]?
-    private let rowFilter: ((PartFace.Row) -> Bool)?
+    private let cover: (() -> AnyView)?
+    private let covered: Bool
     @State private var retainedSelection: PartFace.Row?
-    @State private var viewer = UUID()
-    @Environment(\.faceHoldsDocuments) private var holdsDemands
-    #if os(macOS)
-    @State private var splits = false
-    #endif
-    public init(face: PartFace, session: FacePageSession, selection: Binding<String?>, door: any FaceDoor, page: String? = nil,
-                leaf: ((PartFace.Block) -> AnyView)? = nil, selectionRows: [PartFace.Row]? = nil,
-                rowFilter: ((PartFace.Row) -> Bool)? = nil,
+    public init(snapshot: PartFaceSnapshot? = nil, drawn: PartFace?, title: String, header: Bool = false, session: FacePageSession,
+                selection: Binding<String?>? = nil, door: any FaceDoor, page: String, leaf: ((PartFace.Block) -> AnyView)? = nil,
+                selectionRows: [PartFace.Row]? = nil, rowFilter: ((PartFace.Row) -> Bool)? = nil, filters: Bool = true,
+                cover: (() -> AnyView)? = nil, covered: Bool = false, frame: FacePageFrame,
                 detail: @escaping (String, PartFace.Row?) -> AnyView) {
-        self.face = face; self.session = session; _selection = selection; self.door = door; self.leaf = leaf; self.detail = detail
-        self.page = page
-        self.selectionRows = selectionRows
-        self.rowFilter = rowFilter
+        face = drawn ?? PartFace(sections: [])
+        self.session = session; self.door = door; self.detail = detail; self.page = page; self.selectionRows = selectionRows; self.cover = cover; self.covered = covered
+        _selection = selection ?? Binding(get: { session.open }, set: { session.open = $0 })
+        listing = { FaceView(snapshot: snapshot, drawn: drawn, title: title, header: header, door: $0, session: session, leaf: leaf,
+                             rowFilter: rowFilter, filters: filters, frame: frame) }
     }
     private var rows: [PartFace.Row] {
         guard let source = face.sections.first(where: { $0.id == face.detail?.of }) else { return [] }
@@ -331,32 +379,29 @@ public struct FaceSelectionView: View {
     }
     private var selectingDoor: ClosureFaceDoor {
         ClosureFaceDoor(open: { link in
-            if case .page(let target, item: _?)? = FaceLink(link), page == nil || target == page,
+            if case .page(let target, item: _?)? = FaceLink(link), target == page,
                let row = (selectionRows ?? rows).first(where: { $0.open == link }) { selection = row.id }
             else { door.open(link) }
         }, read: { try await door.read($0) }, pageRead: { try await door.readFace($0) },
-                        releaseFace: { await door.releaseFace($0) }, scope: { door.scoped(to: $0) }, perform: { await door.act($0) })
+                        releaseFace: { await door.releaseFace($0) }, scope: { door.scoped(to: $0) }, hand: door.hand, perform: { await door.act($0) })
     }
     public var body: some View {
-        Group {
-            #if os(macOS)
-            if splits {
-                HSplitView {
-                    list.frame(minWidth: 240, idealWidth: 320)
-                    reading.frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+        FaceBeside(open: selection, takesFocus: { session.takeTouched() != nil }, close: {
+            selection = nil
+            session.recall()
+        }) {
+            ZStack(alignment: .topLeading) {
+                listing(selectingDoor)
+                    .opacity(covered ? 0 : 1).disabled(covered).accessibilityHidden(covered)
+                if let cover {
+                    cover()
+                        .opacity(covered ? 1 : 0).allowsHitTesting(covered).accessibilityHidden(!covered)
                 }
-            } else { pushed }
-            #else
-            pushed
-            #endif
+            }
+        } reading: {
+            if let selection { detail(selection, selectedRow).id(selection) }
         }
-        #if os(macOS)
-        .onGeometryChange(for: Bool.self) { $0.size.width >= 900 } action: { splits = $0 }
-        #endif
-        .onAppear { session.attach(viewer); retainedSelection = selectedRow; hold() }
-        .onDisappear { session.collections.release(viewer); session.detach(viewer) }
-        .onChange(of: face.sections) { _, _ in hold() }
-        .onChange(of: holdsDemands) { _, _ in hold() }
+        .onAppear { retainedSelection = selectedRow }
         .onChange(of: selection) { _, _ in retainedSelection = selectedRow }
         .onChange(of: (selectionRows ?? rows).map(\.id)) { old, new in
             guard let selection, old.contains(selection), !new.contains(selection) else { return }
@@ -364,36 +409,6 @@ public struct FaceSelectionView: View {
             let index = old.firstIndex(of: selection) ?? 0
             self.selection = old.dropFirst(index + 1).first { new.contains($0) } ?? new.first
             AccessibilityNotification.Announcement(rows.first { $0.id == self.selection }?.title ?? "No items in this collection.").post()
-        }
-    }
-    private func hold() {
-        session.collections.hold(holdsDemands ? face.sections.filter { $0.more != nil } : [], items: [], by: viewer, door: door,
-                                 anchor: session.scrollAnchor?.row)
-    }
-    private var list: some View {
-        List {
-            FaceView(face: face, door: selectingDoor, session: session, leaf: leaf, rowFilter: rowFilter)
-        }
-            .faceList()
-            .listStyle(.plain)
-            #if os(macOS)
-            .scrollContentBackground(.hidden)
-            .transformEnvironment(\.faceListColumnWidth) { $0 = $0 ?? .infinity }
-            #endif
-            .scrollPosition(id: Binding(get: { session.scrollAnchor }, set: { session.scrollAnchor = $0 }), anchor: .top)
-    }
-    @ViewBuilder private var reading: some View {
-        if let selection { detail(selection, selectedRow).id(selection) }
-        else { Text("Choose an item.").foregroundStyle(.secondary) }
-    }
-    private var pushed: some View {
-        Group {
-            if let selection {
-                VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-                    Button("Back") { self.selection = nil }.faceQuietButton()
-                    detail(selection, selectedRow).id(selection)
-                }
-            } else { list }
         }
     }
 }

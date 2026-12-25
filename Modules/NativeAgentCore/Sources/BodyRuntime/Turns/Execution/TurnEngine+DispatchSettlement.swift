@@ -30,11 +30,13 @@ extension TurnEngine {
         if let show = turn.notices { notice = { await show("call.stalled", $0) } }
         return try await CallBound.run(name: watchName, declared: CallBound.declaredSeconds(input: prepared.ranCall.input),
             deadlines: work.deadlines, enclosing: turn.enclosingCall, notice: notice) { deadlines, watch in
-            let callTurn = turn.with(\.enclosingCall, watch).with(\.invocationID, prepared.invocationID)
+            let callTurn = StepSights.watching(turn.with(\.enclosingCall, watch).with(\.invocationID, prepared.invocationID).with(\.reach, .mind)
+                .with(\.outerInvocationID, prepared.invocationID))
             let invocation = work.with(\.deadlines, deadlines).with(\.imageSink, imageSink).invocation
             return try await executing(callTurn) {
-                return try await tools.dispatch(tool: prepared.requestedName, input: prepared.dispatchInput,
+                let result = try await tools.dispatch(tool: prepared.requestedName, input: prepared.dispatchInput,
                     surface: surface, turn: callTurn, invocation: invocation)
+                return callTurn.macRoom?.telling(result, turn: callTurn) ?? result
             }
         }
     }
@@ -47,19 +49,19 @@ extension TurnEngine {
         cancelFlagPath: URL? = nil,
         turn: Turn,
         work: ChatTurnWork
-    ) async -> (PreparedToolCall, JSONValue, Bool) {
+    ) async -> (JSONValue, Bool) {
         if Self.dispatchCancelSignalled(cancelFlagPath) {
-            return (prepared, Self.cancelledToolResult(Self.spokenName(prepared)), true)
+            return (Self.cancelledToolResult(Self.spokenName(prepared)), true)
         }
         turn[HeldSends.Carries.self]?.admit(prepared.invocationID)
-        let outcomes = ContinuationOnce<Result<(PreparedToolCall, JSONValue, Bool), Error>>()
-        let body = TurnBodyLifetime<(PreparedToolCall, JSONValue, Bool)>()
+        let outcomes = ContinuationOnce<Result<(JSONValue, Bool), Error>>()
+        let body = TurnBodyLifetime<(JSONValue, Bool)>()
         let committedID = Mutex<String?>(nil)
-        let stopped: @Sendable () -> (PreparedToolCall, JSONValue, Bool) = {
-            (prepared, Self.interruptedToolResult(Self.spokenName(prepared), turn: turn,
+        let stopped: @Sendable () -> (JSONValue, Bool) = {
+            (Self.interruptedToolResult(Self.spokenName(prepared), turn: turn,
                 committedID: committedID.withLock { $0 }, abandonedCall: prepared), true)
         }
-        let dispatchTool = ToolNameAliases.ranTool(prepared.internalName, input: prepared.dispatchInput)
+        let dispatchTool = prepared.ranCall.tool
         var invocation = work.toolInvocation
         invocation.reportCommittedID = { tool, id in
             if tool == dispatchTool { committedID.withLock { $0 = id } }
@@ -102,7 +104,7 @@ extension TurnEngine {
                     fields["callID"] = .string(prepared.pairedId)
                     receipt = .object(fields)
                 }
-                outcomes.resume(.success((prepared, receipt, true)))
+                outcomes.resume(.success((receipt, true)))
                 return false
             }
         }
@@ -113,7 +115,7 @@ extension TurnEngine {
                 let finished = await body.finish()
                 watcher?.cancel()
                 if !delivered, case .success(let actual)? = finished {
-                    await TurnSettle.recordDispatch(actual.0, result: actual.1, surface: surface, turn: turn)
+                    await TurnSettle.recordDispatch(prepared, result: actual.0, surface: surface, turn: turn)
                 }
                 Self.dispatchSettlements.withLock { $0[settlementID] = nil }
             })
@@ -132,7 +134,7 @@ extension TurnEngine {
         defer { turn[HeldSends.Carries.self]?.finish(prepared.invocationID, result: returned) }
         switch result {
         case .success(let actual):
-            returned = actual.1
+            returned = actual.0
             return actual
         case .failure(let error) where error is CancellationError:
             return stopped()
@@ -143,7 +145,7 @@ extension TurnEngine {
                 fields["callID"] = .string(prepared.pairedId)
                 result = .object(fields)
             }
-            return (prepared, result, true)
+            return (result, true)
         }
     }
 
@@ -151,13 +153,11 @@ extension TurnEngine {
         prepared: PreparedToolCall,
         cancelFlagPath: URL?, turn: Turn, journal: DeskContinuationTurn?,
         dispatch: @Sendable () async throws -> JSONValue, committedID: @Sendable () -> String?
-    ) async -> (PreparedToolCall, JSONValue, Bool) {
-        var prepared = prepared
-        prepared.ranCall = ToolNameAliases.ranCall(prepared.internalName, input: prepared.dispatchInput)
+    ) async -> (JSONValue, Bool) {
         var step: DeskContinuation.Step
         do { step = try Self.checkpointStep(prepared, turn: turn) }
         catch {
-            return (prepared, ChatToolOutcome.failure(error: ToolFailureError(
+            return (ChatToolOutcome.failure(error: ToolFailureError(
                 """
                     The action's input cannot be encoded for its continuation: \(error.localizedDescription). Correct its producing call before \
                     execution.
@@ -167,7 +167,7 @@ extension TurnEngine {
         do {
             step = try await journal?.begin(step, peerSources: turn.peerSteering?.checkpointSources ?? []) ?? step
         } catch {
-            return (prepared, .object(["status": .string("failed"), "effects": .string("none"),
+            return (.object(["status": .string("failed"), "effects": .string("none"),
                 "not_run_status": .string("continuation_refused"), "reason": .string("continuation_begin_failed"),
                 "stage": .string("begin"), "proposed_step_id": .string(step.id),
                 "detail": .string("The continuation journal could not admit this call: \(error.localizedDescription). The action did not start."),
@@ -177,17 +177,16 @@ extension TurnEngine {
         }
         var outcome = await runCheckpointedDispatchBody(prepared: prepared, cancelFlagPath: cancelFlagPath,
             turn: turn, dispatch: dispatch)
-        let dispatched = ToolResult(outcome.0)
-        if dispatched.outcome == .cancelled, dispatched.effects == .unknown, let id = committedID() {
+        var reply = ToolResult(outcome.0)
+        if reply.outcome == .cancelled, reply.effects == .unknown, let id = committedID() {
             outcome = (Self.interruptedToolResult(Self.spokenName(prepared), turn: turn, committedID: id), true)
+            reply = ToolResult(outcome.0)
         }
-        guard let journal else { return (prepared, outcome.0, outcome.1) }
-        let reply = ToolResult(outcome.0)
-        let object: [String: JSONValue]
-        if case .object(let fields) = outcome.0 { object = fields } else { object = [:] }
+        guard let journal else { return outcome }
+        let object = outcome.0.objectValue ?? [:]
         let owner: String?
         let ran = prepared.ranCall.tool
-        if ran == "bot_run_once", object["requestId"]?.stringValue != nil { owner = "helper" }
+        if ran == "bot_run_once", object["bot_id"]?.stringValue != nil, object["id"]?.stringValue != nil { owner = "helper" }
         else { owner = nil }
         let settled = ChatToolOutcome.neverRan(reply.payload) || reply.effects == ToolFailureError.Effects.none
             || (owner == nil && !ChatToolOutcome.isWaitingOnPerson(reply.payload, verdict: reply.outcome)
@@ -196,14 +195,14 @@ extension TurnEngine {
         do {
             let json = try outcome.0.serialize(pretty: false)
             let savedResult = String(TurnRunner.redactedPersistedToolResult(tool: ran, json: json, turn: turn).prefix(512))
-            let savedStep = step, ownerID = object["id"]?.stringValue, requestID = object["requestId"]?.stringValue
+            let savedStep = step, ownerID = object[owner == nil ? "id" : "bot_id"]?.stringValue, requestID = owner == nil ? nil : object["id"]?.stringValue
             let peerSources = turn.peerSteering?.checkpointSources ?? []
             try await settle {
                 try await journal.settle(savedStep, result: savedResult, settled: settled,
                     owner: owner, ownerID: ownerID, requestID: requestID, peerSources: peerSources)
             }
         } catch {
-            return (prepared, .object(["status": .string("failed"),
+            return (.object(["status": .string("failed"),
                 "effects": object["effects"] ?? .string(ChatToolOutcome.neverRan(outcome.0) ? "none" : "unknown"),
                 "reason": .string("continuation_settlement_failed"), "stage": .string("settlement"),
                 "step_id": .string(step.id), "receipt": outcome.0,
@@ -217,7 +216,7 @@ extension TurnEngine {
                     """,
                     nextCall: .object(["tool": .string("app"), "input": .object(["page": .string("desk")])]))]), true)
         }
-        return (prepared, outcome.0, outcome.1)
+        return outcome
     }
 
     nonisolated private static func checkpointStep(_ prepared: PreparedToolCall, turn: Turn) throws -> DeskContinuation.Step {
@@ -233,9 +232,9 @@ extension TurnEngine {
             reference = ["path": .string(path), "bytes": .int(Int64(content.utf8.count)),
                          "sha256": .string(SHA256Hex.of(Data(content.utf8)))]
         }
-        let exact = try JSONValue.object(ranInput).serialize(pretty: false)
+        let exact = try JSONValue.object(ranInput).serializedData(pretty: false)
         return DeskContinuation.Step(id: UUID().uuidString, tool: ran, input: input, reference: reference,
-            effect: SHA256Hex.of(Data((ran + "\n" + exact).utf8)))
+            effect: SHA256Hex.of(Data((ran + "\n").utf8) + exact))
     }
 
     nonisolated static func runCheckpointedDispatchBody(

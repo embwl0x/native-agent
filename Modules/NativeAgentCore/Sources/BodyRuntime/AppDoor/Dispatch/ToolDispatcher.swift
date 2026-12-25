@@ -28,7 +28,6 @@ public struct ToolDispatcher: ToolDispatchClient {
     var studioJournalBus: StudioJournalCognitiveBus? { runtime.studioJournalBus }
     public var macIntegrationBridge: (any ChatMacIntegrationToolBridge)? { runtime.macIntegrationBridge }
     var macIntegrationPermissionStore: MacIntegrationPermissionStore { runtime.macIntegrationPermissionStore }
-    var agentBridgeConfigRoot: URL? { runtime.agentBridgeConfigRoot }
     var a2aPushConfiguration: (@Sendable (AgentPeerContact) async throws -> JSONValue)? { runtime.a2aPushConfiguration }
     var usesCanonicalBody: Bool { runtime.usesCanonicalBody }
     public var includeAppOwnedTools: Bool { appEnvironment?.includeAppOwnedTools ?? usesCanonicalBody }
@@ -36,7 +35,7 @@ public struct ToolDispatcher: ToolDispatchClient {
 
     let runtime: ActionRuntime
     let appTools: AppToolExecutor?
-    private let executorDescriptors: [String: ToolDescriptor]
+    let executorDescriptors: [String: ToolDescriptor]
     let appEnvironment: AppActionEnvironment?
 
     public init(
@@ -50,7 +49,6 @@ public struct ToolDispatcher: ToolDispatchClient {
         macIntegrationBridge: (any ChatMacIntegrationToolBridge)? = nil,
         macIntegrationPermissionStore: MacIntegrationPermissionStore? = nil,
         appTools: AppToolExecutor? = nil,
-        agentBridgeConfigRoot: URL? = nil,
         a2aPushConfiguration: (@Sendable (AgentPeerContact) async throws -> JSONValue)? = nil,
         standingBotRunEnqueue: (@Sendable (UUID, String?, Turn, Set<UUID>) throws -> BotRunReceipt)? = nil,
         standingBotRunner: BotRunner? = nil
@@ -65,7 +63,6 @@ public struct ToolDispatcher: ToolDispatchClient {
             studioJournalBus: studioJournalBus,
             macIntegrationBridge: macIntegrationBridge,
             macIntegrationPermissionStore: macIntegrationPermissionStore,
-            agentBridgeConfigRoot: agentBridgeConfigRoot,
             a2aPushConfiguration: a2aPushConfiguration,
             standingBotRunEnqueue: standingBotRunEnqueue,
             standingBotRunner: standingBotRunner), appTools: appTools)
@@ -150,17 +147,13 @@ public struct ToolDispatcher: ToolDispatchClient {
 
     private func withContributedSchemas(_ native: [LLMToolSchema], hand: [LLMToolSchema], named names: Set<String>?) -> [LLMToolSchema] {
         guard appTools != nil else { return native }
-        precondition(Set(native.map(\.name)).isDisjoint(with: contributedToolNames), "Tool ownership collision in catalog.")
-        return native + hand.filter { contributedToolNames.contains($0.name) && names?.contains($0.name) != false }
+        precondition(!native.contains { contributes($0.name) }, "Tool ownership collision in catalog.")
+        return native + hand.filter { contributes($0.name) && names?.contains($0.name) != false }
             .sorted { $0.name < $1.name }
     }
 
-    var contributedToolNames: Set<String> {
-        executorOwnedToolNames.subtracting(Self.nativeCanonicalToolNames)
-    }
-
-    var executorOwnedToolNames: Set<String> {
-        appTools == nil ? [] : Set(executorDescriptors.keys)
+    func contributes(_ name: String) -> Bool {
+        executorDescriptors[name] != nil && !Self.nativeCanonicalToolNames.contains(name)
     }
 
     public func listAvailableTools(turn: Turn?, surface: String) async throws -> [String] {
@@ -183,26 +176,15 @@ public struct ToolDispatcher: ToolDispatchClient {
     private func readRegistryRecords() throws -> [ToolRecord] { try Self.authoredRegistry(dataRoot: dataRoot).get() }
 
     static func authoredRegistry(dataRoot: URL, snapshot: AbilityStore.CatalogSnapshot? = nil) -> Result<[ToolRecord], any Error> {
-        do {
-            let rows = try AbilityStore(dataRoot: dataRoot).checkedToolRecords(snapshot: snapshot)
-            RepairOwed.settle(dataRoot, operation: "abilities.tool_registry", evidence: .init(source: "abilities", id: UUID().uuidString))
-            return .success(rows)
-        } catch {
-            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .act, operation: "abilities.tool_registry", owner: "abilities",
-                           words: "The agent's tool registry did not read (\(error.localizedDescription)); the agent's own tools"
-                               + " are not offered until it reads again.")
-            return .failure(error)
-        }
+        Result { try AbilityStore(dataRoot: dataRoot).checkedToolRecords(snapshot: snapshot) }
     }
 
-    static let nativeCanonicalToolNames = Set(nativeToolDescriptors.keys)
+    static let nativeCanonicalToolNames = catalogRegisteredToolNames
 
     package static let reservedBuiltInNames = nativeCanonicalToolNames.union(alwaysOnCoreNames)
 
-    static let registryReservedNames: Set<String> = reservedBuiltInNames
-
     public static func isAuthorableToolName(_ id: String) -> Bool {
-        !registryReservedNames.contains(id) && AppToolExecutor.buckets[id] == nil
+        !reservedBuiltInNames.contains(id) && AppToolExecutor.buckets[id] == nil
             && CanonicalToolNameDispatcher.canonical(id) == id
     }
 
@@ -220,33 +202,18 @@ public struct ToolDispatcher: ToolDispatchClient {
     package struct AuthoredCatalog: Sendable {
         package let tools: [AuthoredTool]
         package let aliases: [String: String]
+        let hands: [String: Hand]
     }
 
     package static func checkedAuthoredCatalog(dataRoot: URL) -> Result<AuthoredCatalog, any Error> {
         let store = AbilityStore(dataRoot: dataRoot)
-        let revision: [String]
-        do { revision = try store.revision() } catch {
-            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .act, operation: "abilities.tool_registry", owner: "abilities",
-                           words: """
-                               The agent's tool registry's revision did not read (\(error.localizedDescription)); the agent's own tools are not offered \
-                               until it reads again.
-                               """)
-            return .failure(error)
-        }
-        return checkedAuthoredCatalog(dataRoot: dataRoot, store: store, revision: revision, snapshot: nil)
+        return Result { try store.revision() }.flatMap { checkedAuthoredCatalog(dataRoot: dataRoot, store: store, revision: $0, snapshot: nil) }
     }
 
     package static func checkedAuthoredCatalog(dataRoot: URL, snapshot: AbilityStore.CatalogSnapshot) -> Result<AuthoredCatalog, any Error> {
-        let revision: [String]
-        do { revision = try snapshot.filesRevisionKeys() } catch {
-            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .act, operation: "abilities.tool_registry", owner: "abilities",
-                           words: """
-                               The agent's tool registry's revision did not read (\(error.localizedDescription)); the agent's own tools are not offered \
-                               until it reads again.
-                               """)
-            return .failure(error)
+        Result { try snapshot.filesRevisionKeys() }.flatMap {
+            checkedAuthoredCatalog(dataRoot: dataRoot, store: AbilityStore(dataRoot: dataRoot), revision: $0, snapshot: snapshot)
         }
-        return checkedAuthoredCatalog(dataRoot: dataRoot, store: AbilityStore(dataRoot: dataRoot), revision: revision, snapshot: snapshot)
     }
 
     private static func checkedAuthoredCatalog(
@@ -261,7 +228,8 @@ public struct ToolDispatcher: ToolDispatchClient {
             Result {
                 var aliases: [String: String] = [:]
                 for record in records { aliases[record.id] = record.id }
-                let catalog = try AuthoredCatalog(tools: authoredTools(records: records), aliases: aliases)
+                let catalog = try AuthoredCatalog(tools: authoredTools(records: records), aliases: aliases,
+                    hands: Hand.standing(offered(records)))
                 let clean = try snapshot?.isClean ?? store.inventory().damaged.isEmpty
                 if clean {
                     try store.publishCatalogProjection(revision: revision) {
@@ -285,17 +253,20 @@ public struct ToolDispatcher: ToolDispatchClient {
         package let bundled: Bool
     }
 
+    static func offered(_ records: [ToolRecord], named names: Set<String>? = nil) -> [ToolRecord] {
+        records.filter { row in
+            guard row.fields["status"] == .string("active"), row.fields["disabledBy"] != .string("owner"),
+                  names?.contains(row.id) != false, isAuthorableToolName(row.id), row.fields["language"] == .string("javascript"),
+                  row.fields["callable"] == .bool(true), let digest = row.codeFingerprint, !digest.isEmpty,
+                  case .object(let admission)? = row.fields["admission"] else { return false }
+            return admission["candidate"] == .string(digest)
+        }
+    }
+
     static func authoredTools(records: [ToolRecord], named names: Set<String>? = nil) throws -> [AuthoredTool] {
-        let active = records
-            .filter { $0.fields["status"] == .string("active") && $0.fields["disabledBy"] != .string("owner") }
         var tools: [AuthoredTool] = []
-        for row in active {
+        for row in offered(records, named: names) {
             let id = row.id
-            guard names?.contains(id) != false, isAuthorableToolName(id) else { continue }
-            guard row.fields["language"] == .string("javascript") else { continue }
-            guard row.fields["callable"] == .bool(true) else { continue }
-            guard let digest = row.codeFingerprint, !digest.isEmpty,
-                  case .object(let admission)? = row.fields["admission"], admission["candidate"] == .string(digest) else { continue }
             guard case .object(let schemaObject)? = row.fields["inputSchema"], schemaObject["type"] == .string("object") else {
                 throw ToolFailureError("The admitted ability \(id) has no valid object inputSchema.", effects: .none,
                     owner: "abilities/\(id).js", instruction: "Repair and validate this ability's parameter declaration before offering it as an action.")
@@ -313,7 +284,7 @@ public struct ToolDispatcher: ToolDispatchClient {
                                                             parametersJSON: schemaData),
                                       permissions: permissions, actions: row.actions ?? [], page: page, action: action, answer: nil,
                                       answering: !answers.isEmpty, bundled: bundled))
-            for (verb, entry) in answers.sorted(by: { $0.key < $1.key }) {
+            for (verb, entry) in answers.sorted(by: { $0.key < $1.key }) where entry != AbilityStore.hand {
                 tools.append(try answeredTool(part: id, verb: verb, entry: entry, permissions: permissions, actions: row.actions ?? [], page: page,
                                               reach: reach, bundled: bundled))
             }

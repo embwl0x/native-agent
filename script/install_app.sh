@@ -8,9 +8,14 @@
 #      no launch).
 #   2. Copy the signed dist/NativeAgent.app → temp bundle next to ~/Applications.
 #   3. Verify the transferred signature (--deep --strict).
-#   4. Quit the running NativeAgent.app.
+#   4. Ask the running NativeAgent.app to quit and wait until it has settled and
+#      gone. It is never killed; the wait names what it still owes. Its window
+#      stays up, and runs from the previous bundle until the new one relieves it.
 #   5. Atomically swap the temp bundle into ~/Applications/NativeAgent.app.
-#   6. Launch and prove authenticated chat/source readiness; only then delete
+#      Between the old app being gone and the new one opening there are only
+#      the renames, the registering and the opening.
+#   6. Launch, read how the old app said it quit, and prove authenticated
+#      chat/source readiness; only then, and once no window runs from it, delete
 #      the previous bundle. Failed readiness retains the selected app and evidence.
 #
 # After this, you double-click ~/Applications/NativeAgent.app to start. The
@@ -54,6 +59,8 @@ finish_install() {
     if [[ -n "${TEMP_BUNDLE:-}" ]]; then
         if [[ -d "$APP_OLD" && ! -d "$APP_DEST" ]]; then
             echo "[install_app.sh] installation incomplete; previous artifact retained at $APP_OLD. Fix the selected install forward." >&2
+        elif [[ -n "${KEEP_STAGED:-}" ]]; then
+            echo "[install_app.sh] verified replacement kept at $TEMP_BUNDLE" >&2
         else
             rm -rf "$TEMP_BUNDLE" || true
         fi
@@ -71,7 +78,6 @@ trap 'finish_install "$?"' EXIT
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/script/lib/development_bundle_validation.sh"
-source "$ROOT/script/lib/release_symbols.sh"
 source "$ROOT/script/lib/build_source_inventory.sh"
 
 APP_NAME="NativeAgent"
@@ -113,54 +119,6 @@ xattr -dr com.apple.quarantine "$TEMP_BUNDLE" 2>/dev/null || true
 # Preserve the builder's version and provenance, including its internal-build
 # suffix. Readiness must compare against those bytes, never a later Git HEAD.
 INSTALL_SOURCE_REVISION="$(/usr/libexec/PlistBuddy -c 'Print :NativeAgentSourceRevision' "$TEMP_BUNDLE/Contents/Info.plist")"
-# Keep each product/UUID set once; revisions retain references for symbolication.
-DSYM_ARCHIVE="$HOME/Library/Logs/NativeAgent-dsyms"
-case "$NATIVEAGENT_BUILD_CONFIG" in
-    debug) DSYM_PRODUCTS="$ROOT/DerivedData/Build/Products/Debug" ;;
-    release) DSYM_PRODUCTS="$ROOT/DerivedData/Build/Products/Release" ;;
-esac
-DSYM_MANIFEST="$TEMP_BUNDLE/.symbols.tsv"
-: > "$DSYM_MANIFEST"
-for dsym in "$DSYM_PRODUCTS"/*.dSYM; do
-    [[ -d "$dsym" ]] || continue
-    for dwarf in "$dsym/Contents/Resources/DWARF/"*; do
-        binary="$(find "$TEMP_BUNDLE/Contents" -type f -name "$(basename "$dwarf")" -print -quit)"
-        [[ -n "$binary" ]] || continue 2
-        symbol_uuids="$(release_executable_uuids "$dwarf")"
-        binary_uuids="$(release_executable_uuids "$binary")"
-        if [[ -z "$symbol_uuids" || "$symbol_uuids" != "$binary_uuids" ]]; then
-            echo "[install_app.sh] ERROR: symbols do not match staged $binary; rebuild $NATIVEAGENT_BUILD_CONFIG." >&2
-            exit 1
-        fi
-    done
-    uuid_set="$(release_executable_uuids "$dsym")"
-    uuid_key="$(printf '%s\n' "$uuid_set" | shasum -a 256 | awk '{print $1}')"
-    retained="$DSYM_ARCHIVE/objects/$(basename "$dsym")/$uuid_key/$(basename "$dsym")"
-    symbol_ref="${retained#"$DSYM_ARCHIVE/"}"
-    if [[ -e "$retained" ]]; then
-        if ! diff -qr "$dsym/Contents/Resources/DWARF" "$retained/Contents/Resources/DWARF"; then
-            echo "[install_app.sh] ERROR: retained symbols differ for $uuid_set; inspect $retained before installing." >&2
-            exit 1
-        fi
-        echo "[symbols] reused $symbol_ref"
-    else
-        mkdir -p "$(dirname "$retained")"
-        ditto "$dsym" "$TEMP_BUNDLE/.symbols.dSYM"
-        mv "$TEMP_BUNDLE/.symbols.dSYM" "$retained"
-        echo "[symbols] archived $symbol_ref"
-    fi
-    printf '%s\t%s\n' "$(basename "$dsym")" "$symbol_ref" >> "$DSYM_MANIFEST"
-done
-if [[ ! -s "$DSYM_MANIFEST" ]]; then
-    echo "[install_app.sh] ERROR: no symbols match the staged app; rebuild $NATIVEAGENT_BUILD_CONFIG with dSYMs." >&2
-    exit 1
-fi
-mkdir -p "$DSYM_ARCHIVE/$INSTALL_SOURCE_REVISION"
-if [[ -f "$DSYM_ARCHIVE/$INSTALL_SOURCE_REVISION/manifest.tsv" ]]; then
-    cat "$DSYM_ARCHIVE/$INSTALL_SOURCE_REVISION/manifest.tsv" >> "$DSYM_MANIFEST"
-fi
-LC_ALL=C sort -u "$DSYM_MANIFEST" -o "$DSYM_MANIFEST"
-mv "$DSYM_MANIFEST" "$DSYM_ARCHIVE/$INSTALL_SOURCE_REVISION/manifest.tsv"
 INSTALL_SOURCE_CONTENT_ID="$(/usr/libexec/PlistBuddy -c 'Print :NativeAgentSourceContentID' "$TEMP_BUNDLE/Contents/Info.plist")"
 if [[ "$INSTALL_SOURCE_CONTENT_ID" != "$(nativeagent_source_content_id "$ROOT")" ]] || \
    [[ "$(cat "$TEMP_BUNDLE/Contents/Resources/VERSION_SHA")" != "$INSTALL_SOURCE_REVISION" ]]; then
@@ -173,59 +131,116 @@ nativeagent_assert_no_python_artifacts "$TEMP_BUNDLE" "[install_app.sh]" present
 # 3. Verify the builder's sealed bundle before atomic swap.
 codesign --verify --deep --strict --verbose=2 "$TEMP_BUNDLE"
 
-# ─── POINT OF NO RETURN ────────────────────────────────────────────────────
+# A copy an earlier, interrupted install kept is superseded only now. Only this
+# installer's own names, ending in its process number, are removed.
+for staged in "$(dirname "$APP_DEST")"/.NativeAgent.app.tmp.*; do
+    [[ -d "$staged" && "$staged" != "$TEMP_BUNDLE" && "${staged##*.}" =~ ^[0-9]+$ ]] || continue
+    kill -0 "${staged##*.}" 2>/dev/null || rm -rf "$staged"
+done
+
 # Everything above operates on the temp bundle only; any failure up there
 # exits nonzero with the running app untouched. The replacement bundle is now
-# built, signed, and codesign-verified — only now is it safe to take the
-# running app down.
+# built, signed, and codesign-verified.
 
 # 4. Quit any running app
-# Allow 30s for the app's 20s turn wait and 3s shutdown drain before force-stop.
+# The app decides when it has settled. This waits for its process to go, however
+# long that takes, and names what it still owes. Ctrl-C stops the wait and leaves
+# the app and the staged replacement alone.
 APP_EXECUTABLE_PATTERN="$(printf '%s' "$APP_DEST/Contents/MacOS/NativeAgentApp" | sed 's/[][\.^$*+?(){}|]/\\&/g')"
 APP_PROCESS_PATTERN="$APP_EXECUTABLE_PATTERN([[:space:]].*)?"
 APP_HELPER_PATTERN="^[0-9]+[[:space:]]+${APP_EXECUTABLE_PATTERN}[[:space:]]+--nativeagent-(install-helper|relaunch-after-exit)([[:space:]]|$)"
 # The same executable also hosts detached helpers. They own installation or
 # relaunch across app exit, so every quit/wait/stop selects only app-mode PIDs.
 _nativeagent_app_pids() {
-  pgrep -flx "$APP_PROCESS_PATTERN" 2>/dev/null \
-    | grep -Ev "$APP_HELPER_PATTERN" \
-    | awk '{ print $1 }'
+  local listed status=0
+  listed="$(pgrep -flx "$APP_PROCESS_PATTERN")" || status=$?
+  if (( status > 1 )); then
+    echo "[install_app.sh] ERROR: the running processes could not be listed (pgrep exit $status)." >&2
+    return 2
+  fi
+  { grep -Ev "$APP_HELPER_PATTERN" <<<"$listed" || true; } | awk 'NF { print $1 }'
 }
-# Quit by PID so LaunchServices cannot resolve the request to a different bundle.
-_quit_nativeagent() {
-  local pid
-  for pid in $(_nativeagent_app_pids); do
-    osascript -l JavaScript -e "ObjC.import('AppKit'); \$.NSRunningApplication.runningApplicationWithProcessIdentifier($pid).terminate" >/dev/null 2>&1 || true
-  done
+APP_WINDOW="$APP_DEST/Contents/Helpers/NativeAgentFace.app/Contents/MacOS/NativeAgentFace"
+_window_pids() { # the windows this user has open from the installed app
+  pgrep -U "$(id -u)" -fx "$(printf '%s' "$APP_WINDOW" | sed 's/[][\.^$*+?(){}|]/\\&/g')([[:space:]].*)?" || [[ $? == 1 ]]
 }
-_stop_nativeagent() {
-  local pid
-  for pid in $(_nativeagent_app_pids); do
-    kill -TERM "$pid" 2>/dev/null || true
-  done
-}
-_quit_nativeagent
-quit_deadline=$((SECONDS + 30))
-while _nativeagent_app_pids >/dev/null 2>&1 && (( SECONDS < quit_deadline )); do
-  sleep 0.1
-done
-if _nativeagent_app_pids >/dev/null 2>&1; then
-  echo "[install_app.sh] graceful quit exceeded 30s; forcing NativeAgentApp stop"
-  # Stop only this bundle's app-mode processes.
-  _stop_nativeagent
-fi
-# Wait for app-mode processes to exit before swapping bundles or launching a new instance.
-_wait_for_nativeagent_exit() {
-  local gone_deadline=$((SECONDS + 15))
-  while _nativeagent_app_pids >/dev/null 2>&1 && (( SECONDS < gone_deadline )); do
-    sleep 0.2
-  done
-  ! _nativeagent_app_pids >/dev/null 2>&1
-}
-if ! _wait_for_nativeagent_exit; then
-  echo "[install_app.sh] ERROR: NativeAgentApp still running after forced stop; refusing to launch a duplicate." >&2
+_replace_nothing() { # $1 = why
+  KEEP_STAGED=1
+  echo "[install_app.sh] ERROR: $1 Nothing was replaced; run the installer again." >&2
   exit 1
-fi
+}
+_started() { ps -o lstart= -p "$1" 2>/dev/null || true; } # $1 = pid
+# Quit by PID so LaunchServices cannot resolve the request to a different bundle.
+_request_quit() { # $1 = pid
+  osascript -l JavaScript -e "ObjC.import('AppKit'); const app = \$.NSRunningApplication.runningApplicationWithProcessIdentifier($1); app.isNil() ? 'gone' : String(app.terminate)" || true
+}
+_quit_lines() { # $1 = pid, $2 = when it was asked
+  /usr/bin/log show --start "$2" --style compact \
+    --predicate "processIdentifier == $1 AND eventMessage BEGINSWITH \"[quit] \"" 2>/dev/null \
+    | sed -n 's/^.*\[quit\] //p' || true
+}
+_still_owed() { # $1 = pid, $2 = when it was asked
+  _quit_lines "$1" "$2" | awk '
+    /^waiting on / { held[substr($0, 12)] = 1; next }
+    /^drained / { delete held[substr($0, 9)] }
+    END { for (name in held) { list = list (list ? ", " : "") name }; print list }'
+}
+_tell_owed() { # $1 = pid, $2 = when it was asked, $3 = when it started
+  local owed
+  owed="$(_still_owed "$1" "$2")"
+  [[ "$(_started "$1")" == "$3" ]] || return 0
+  echo "[install_app.sh] waiting for NativeAgent (pid $1) to settle: ${owed:-it has not said what it is waiting on}. Ctrl-C stops waiting and leaves it alone."
+}
+_tell_quits() { # reads the unified log, which takes seconds, so only once the new app is open
+  local pid asked
+  while read -r pid asked; do
+    [[ -n "$pid" ]] || continue
+    if _quit_lines "$pid" "$asked" </dev/null | grep -q '^resident work retired'; then
+      echo "[install_app.sh] The previous NativeAgent (pid $pid) had settled when it quit."
+    else
+      echo "[install_app.sh] The previous NativeAgent (pid $pid) did not say it had settled. What it left open is read as the new one launches." >&2
+    fi
+  done <<<"$quits"
+}
+_leave_app_alone() {
+  KEEP_STAGED=1
+  echo >&2
+  echo "[install_app.sh] stopped waiting. Nothing was replaced. NativeAgent (pid $app_pid) was asked to quit and is still settling; it closes by itself." >&2
+  exit 1
+}
+quits=""
+telling=""
+app_pids="$(_nativeagent_app_pids)" || _replace_nothing "Whether NativeAgent is running is unknown."
+for app_pid in $app_pids; do
+  app_started="$(_started "$app_pid")"
+  [[ -n "$app_started" ]] || continue
+  trap _leave_app_alone INT TERM HUP
+  quit_asked="$(date '+%Y-%m-%d %H:%M:%S')"
+  taken="$(_request_quit "$app_pid")"
+  if [[ "$taken" != true && "$(_started "$app_pid")" == "$app_started" ]]; then
+    _replace_nothing "NativeAgent (pid $app_pid) did not take the request to quit (${taken:-no answer})."
+  fi
+  waited=0
+  while [[ "$(_started "$app_pid")" == "$app_started" ]]; do
+    sleep 0.2
+    waited=$((waited + 1))
+    if (( waited % 50 == 0 )) && ! { [[ -n "$telling" ]] && kill -0 "$telling" 2>/dev/null; }; then
+      _tell_owed "$app_pid" "$quit_asked" "$app_started" &
+      telling=$!
+    fi
+  done
+  quits+="$app_pid $quit_asked"$'\n'
+done
+trap 'exit 1' INT TERM HUP
+app_pids="$(_nativeagent_app_pids)" || _replace_nothing "Whether NativeAgent was opened again is unknown."
+[[ -z "$app_pids" ]] || _replace_nothing "NativeAgent was opened again while this waited."
+windows=""
+window_pids="$(_window_pids)" || _replace_nothing "The windows of the installed app could not be listed."
+for window_pid in $window_pids; do
+  window_started="$(_started "$window_pid")"
+  [[ -n "$window_started" ]] || continue
+  windows+="$window_pid $window_started"$'\n'
+done
 
 # 5. Atomic swap.
 if [ -d "$APP_DEST" ]; then
@@ -246,20 +261,22 @@ LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchS
 
 _wait_for_nativeagent_launch() { # $1 = bounded seconds
   local deadline=$((SECONDS + $1))
-  while ! _nativeagent_app_pids >/dev/null 2>&1 \
-      && (( SECONDS < deadline )); do
+  while [[ -z "$(_nativeagent_app_pids)" ]] && (( SECONDS < deadline )); do
     sleep 0.25
   done
-  _nativeagent_app_pids >/dev/null 2>&1
+  [[ -n "$(_nativeagent_app_pids)" ]]
 }
 
 _launch_nativeagent_bundle() {
+  local open=(/usr/bin/open)
+  # A window that still stands keeps the keys: the new one takes its place where it is.
+  if [[ -n "$windows" ]]; then open+=(-g); fi
   "$LSREGISTER" -f "$APP_DEST" || return $?
   if [[ -n "$launch_receipt" ]]; then
     launch_requested=1
-    /usr/bin/open "$APP_DEST" --args --nativeagent-launch-receipt "$launch_receipt" || return $?
+    "${open[@]}" "$APP_DEST" --args --nativeagent-launch-receipt "$launch_receipt" || return $?
   else
-    /usr/bin/open "$APP_DEST" || return $?
+    "${open[@]}" "$APP_DEST" || return $?
   fi
   _wait_for_nativeagent_launch 30
 }
@@ -280,6 +297,7 @@ _verify_ready() {
 # No further launch or executable-version substitution follows failed readiness.
 INSTALL_READY=0
 if _verify_ready; then INSTALL_READY=1; fi
+_tell_quits
 if [[ "$INSTALL_READY" == "1" ]]; then
   APP_PID="$(_nativeagent_app_pids | tail -n 1 || true)"
   echo "OK — NativeAgentApp ready (pid=$APP_PID)."
@@ -294,6 +312,13 @@ if [[ "$INSTALL_READY" == "1" ]]; then
 build $INSTALL_SOURCE_REVISION is running as pid $APP_PID." --arg s install_app.sh '{text:$t,sender:$s}')" \
       >/dev/null 2>&1 || true
   fi
+  while IFS= read -r window; do
+    window_pid="${window%% *}"
+    window_started="${window#* }"
+    [[ -n "$window_pid" && "$(_started "$window_pid")" == "$window_started" ]] || continue
+    echo "[install_app.sh] waiting for the previous window (pid $window_pid) to hand over to the new one. Ctrl-C stops waiting and leaves $APP_OLD in place."
+    while [[ "$(_started "$window_pid")" == "$window_started" ]]; do sleep 0.2; done
+  done <<<"$windows"
   rm -rf "$APP_OLD" 2>/dev/null || true
   exit 0
 fi

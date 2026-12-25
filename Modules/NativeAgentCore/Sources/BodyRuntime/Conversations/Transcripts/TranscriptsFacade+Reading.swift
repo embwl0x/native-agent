@@ -8,15 +8,9 @@ import MindCore
 import MacNerves
 import Darwin
 import Observation
-// Blueprint: | `TranscriptsFacade+Reading.swift` | Read Chat counts, folds and saved cards together without publishing a display or decoding thumbnails for text |
+import Synchronization
+// Blueprint: | `TranscriptsFacade+Reading.swift` | Read Chat counts, folds and saved cards together without publishing a display or decoding thumbnails for text, single saved messages without opening the rest, and one saved row as the agent is told it with whoever else wrote it |
 extension TranscriptsFacade {
-    private struct DecodedRowsKey: Hashable, Sendable {
-        let path: URL
-        let limit: Int?
-    }
-
-    private nonisolated static let decodedRows = StampedMemo<DecodedRowsKey, [ChatMessage]>(capacity: 32)
-
     @concurrent public nonisolated func readSessionIdentity(_ id: String) async throws -> NativeAgentShared.ChatSession? {
         let path = DataRootPaths.chatSessionIndex(in: dataRoot)
         return try await DurableFiles.withFileLock(path) {
@@ -26,14 +20,9 @@ extension TranscriptsFacade {
         }
     }
 
-    @concurrent nonisolated func sessionIdentities(enforcingRetention: Bool) async throws -> [NativeAgentShared.ChatSession] {
-        let dataRoot = self.dataRoot
+    @concurrent nonisolated func sessionIdentities() async throws -> [NativeAgentShared.ChatSession] {
         let url = DataRootPaths.chatSessionIndex(in: self.dataRoot)
-        let rows = try await DurableFiles.withFileLock(url) {
-            let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: url)
-            guard enforcingRetention else { return rows }
-            return try ChatSessionRetention.enforce(dataRoot: dataRoot, rows: rows, now: Date())
-        }
+        let rows = try await DurableFiles.withFileLock(url) { try ChatSessionIndexFile.loadObjectRowsForMutation(at: url) }
         let sessions = try rows.map(NativeAgentShared.ChatSession.init(row:))
         await refreshNavigationIdentity()
         return sessions
@@ -68,223 +57,77 @@ extension TranscriptsFacade {
 
     struct PhoneTranscriptPage: Sendable {
         var messages: [ChatMessage] = []
-        var folds: [PhoneToolFold] = []
-        var tools: [Int: [ChatMessage]] = [:]
         var cards = InlineInteractionCoordinator.CollapsedCards(pairs: [], counts: [:], foldedCount: 0)
-        var hasOlder = false
-        var missingAnchor = false
     }
 
-    struct PhoneToolFold: Sendable {
-        let id: String
-        var count = 0
-        var failed = 0
-        var needsYou = 0
-        var selectedIDs: [String] = []
-    }
-
-    private nonisolated static let phonePositions = StampedMemo<URL, PhonePositions>(capacity: 32)
-
-    private actor PhonePositions {
-        private var count = 0
-        private var damaged = 0
-        private var anchors: [String: (before: Int, through: Int)] = [:]
-        private var visible: [Int] = []
-        private var lastReply: [String: Int] = [:]
-        private var tools: [String: [Int]] = [:]
-        private var groupStart: [Int: Int] = [:]
-        private var groupEnd: [Int: Int] = [:]
-        private var openGroup: Int?
-        private var summaries: [Int: (end: Int, fold: PhoneToolFold?)] = [:]
-        private var receiptTitle: String?
-        private var cardIDs: [String: Int] = [:]
-        private var cardRows: [Int] = []
-        private var cardIndex: [Int: Int] = [:]
-
-        func include(_ rows: [JSONValue]) throws {
-            for position in count..<rows.count {
-                if position.isMultiple(of: 64) { try Task.checkCancellation() }
-                count += 1
-                guard let row = rows[position].objectValue, let id = row["id"]?.stringValue, !id.isEmpty,
-                      let role = row["role"]?.stringValue, !role.isEmpty, let content = row["content"]?.stringValue,
-                      row["createdAt"]?.stringValue?.isEmpty == false,
-                      ContactThread.Line.provenanceFailure(in: row, metadata: JSONValue.objectOrEmpty(row["metadata"])) == nil
-                else { damaged += 1; continue }
-                let metadata = row["metadata"]?.objectValue
-                let before = visible.count
-                let ownInput = metadata?["origin"]?.objectValue?["agent"] == .string("self")
-                    && (try? ChatMessage(row: row).isAgentOwnTurnInput) == true
-                if !ownInput { visible.append(position) }
-                let anchor = NativeAgentEngine.phoneMessageID(id).lowercased()
-                if anchors[anchor] == nil { anchors[anchor] = (before, visible.count) }
-                let kind = metadata?["kind"]
-                if kind == .string(InlineInteractionWire.transcriptKind) {
-                    if case .string(let key)? = metadata?[InlineInteractionWire.metadataKey]?.objectValue?["id"],
-                       cardIDs[key] == nil { cardIDs[key] = position }
-                    cardIndex[position] = cardRows.count
-                    cardRows.append(position)
-                }
-                guard metadata?["origin"] == nil else { openGroup = nil; continue }
-                if let run = row["runId"]?.stringValue {
-                    if role == "assistant" { lastReply[run] = position }
-                    if role == "tool", kind == .string("tool_use") { tools[run, default: []].append(position) }
-                }
-                if role == "system", content.hasPrefix("[tool:") { continue }
-                let mirror = kind == .string("interaction_mirror") && metadata?["interactionId"]?.stringValue != nil
-                    && metadata?["interactionSessionId"]?.stringValue != nil
-                if role == "tool", !mirror {
-                    let start = openGroup ?? position
-                    openGroup = start
-                    groupStart[position] = start
-                    groupEnd[start] = position + 1
-                } else { openGroup = nil }
-            }
-            if damaged > 0 { throw TranscriptsFacade.phoneDamage(damaged) }
-        }
-
-        func mirror(_ id: String, rows: [JSONValue], lifeID: String) throws -> InlineInteraction? {
-            guard let position = cardIDs[id] else { return nil }
-            return try TurnRunner.checkedInlineInteraction(in: rows[position], lifeID: lifeID)
-        }
-
-        func page(_ rows: [JSONValue], sessionID: String, lifeID: String, limit: Int, beforeID: String?, throughID: String?,
-                  title: String?) throws -> PhoneTranscriptPage {
-            var end = visible.count
-            if let anchor = (beforeID ?? throughID)?.lowercased() {
-                guard let cursor = anchors[anchor] else { return .init(missingAnchor: true) }
-                end = beforeID == nil ? cursor.through : cursor.before
-            }
-            let start = max(0, end - limit)
-            var page = PhoneTranscriptPage(hasOlder: start > 0)
-            var selected: [Int: [String]] = [:]
-            var decoded: [Int: ChatMessage] = [:]
-            func message(_ position: Int) throws -> ChatMessage {
-                if let hit = decoded[position] { return hit }
-                guard let fields = rows[position].objectValue else { throw CocoaError(.fileReadCorruptFile) }
-                var message = try ChatMessage(row: fields)
-                message.sessionId = sessionID
-                decoded[position] = message
-                return message
-            }
-            func repeatKey(_ index: Int) -> String? {
-                guard cardRows.indices.contains(index),
-                      let card = try? TurnRunner.checkedInlineInteraction(in: rows[cardRows[index]], lifeID: lifeID) else { return nil }
-                return InlineInteractionCoordinator.answeredRepeatKey(card)
-            }
-            for (index, position) in visible[start..<end].enumerated() {
-                let row = try message(position)
-                page.messages.append(row)
-                if let group = groupStart[position] { selected[group, default: []].append(row.id) }
-                if let run = row.runId, lastReply[run] == position {
-                    page.tools[index] = try (tools[run] ?? []).map(message)
-                }
-                guard let card = cardIndex[position],
-                      let pair = InlineInteractionCoordinator.interactionsByRow(in: [rows[position]], lifeID: lifeID).first else { continue }
-                if let key = InlineInteractionCoordinator.answeredRepeatKey(pair.interaction) {
-                    if repeatKey(card + 1) == key { continue }
-                    var first = card
-                    while first > 0, repeatKey(first - 1) == key { first -= 1 }
-                    if first < card { page.cards.counts[pair.interaction.id] = card - first + 1 }
-                }
-                page.cards.pairs.append(pair)
-            }
-            if receiptTitle != title {
-                summaries.removeAll()
-                receiptTitle = title
-            }
-            for (group, ids) in selected {
-                guard let end = groupEnd[group] else { continue }
-                var fold = summaries[group]?.fold
-                for position in (summaries[group]?.end ?? group)..<end where groupStart[position] == group {
-                    let tool = try message(position)
-                    let face = TranscriptRowFace.read(tool, receiptTitle: title)
-                    guard face.asks != true, face.receipt == nil else { continue }
-                    if fold == nil { fold = PhoneToolFold(id: tool.id) }
-                    let status = ChatShellToolSummary.status(kind: tool.metadata?.kind, ok: tool.metadata?.ok,
-                        resultSummary: tool.metadata?.resultSummary, resultStatus: tool.metadata?.resultStatus,
-                        interactionState: tool.metadata?.interactionState)
-                    fold?.count += 1
-                    if status == .failed { fold?.failed += 1 }
-                    if status == .needsYou { fold?.needsYou += 1 }
-                }
-                summaries[group] = (end, fold)
-                if var fold {
-                    fold.selectedIDs = ids
-                    page.folds.append(fold)
-                }
-            }
-            return page
-        }
-    }
-
-    private nonisolated static func withPhoneRows<T: Sendable>(
-        sessionID: String, root: URL,
-        read: @Sendable (PhonePositions, [JSONValue], JSONValue?) async throws -> T
-    ) async throws -> T {
+    private nonisolated static func phonePositions<Beside: Sendable>(
+        sessionID: String, root: URL, keeping: Bool = true, beside: @Sendable (SnapshotTailOpLog.FileStamp) -> Beside
+    ) async throws -> (positions: PhonePositions?, beside: Beside) {
         guard NativeAgentChatSessionID.normalizedPathComponent(sessionID) == sessionID else { throw CocoaError(.fileReadInvalidFileName) }
         let path = try SessionHistoryReader(dataRoot: root).transcriptPath(for: sessionID, transcriptURL: nil)
-        return try await DurableFiles.withFileLock(path) {
-            guard let stamp = ContactThread.regularFileRevision(at: path) else {
-                guard SnapshotTailOpLog.fileStamp(path) == .absent else { throw CocoaError(.fileReadUnknown) }
-                return try await read(PhonePositions(), [], nil)
-            }
-            let (rows, base) = try ContactThread.lockedRows(at: path, matching: stamp)
-            let positions = Self.phonePositions.value(for: path, stamps: { [base] }) { PhonePositions() }
-            try await positions.include(rows)
-            return try await read(positions, rows, ChatSessionIndexFile.transcriptVersion(stamp))
+        let read = try await DurableFiles.withFileLock(path) {
+            let transcript = try await StandingTranscripts.now(sessionID, at: path, keeping: keeping).value
+            return (transcript: transcript, beside: beside(transcript?.stamp ?? .absent))
         }
+        return (read.transcript?.positions, read.beside)
     }
 
-    @concurrent nonisolated func readPhoneTranscript(safeSessionId: String, limit: Int, beforeID: String?, throughID: String?,
-        receiptTitle: String?) async throws -> (PhoneTranscriptPage, PhoneTranscriptRevision) {
-        do {
-            let root = dataRoot
-            let lifeID = try DataRootLife.current(in: root)
-            let index = DataRootPaths.chatSessionIndex(in: root)
-            let (selection, revision) = try await Self.withPhoneRows(sessionID: safeSessionId, root: root) {
-                positions, rows, version in
-                guard let row = try ChatSessionIndexFile.snapshot(at: index).byID[safeSessionId] else {
-                    throw DeviceSyncError.underlying(message: "The saved conversation is unavailable.")
-                }
-                let revision = Self.phoneRevision(row, version: version)
-                guard !rows.isEmpty || row["messageCount"] == .int(0) else {
-                    throw DeviceSyncError.underlying(message: "The saved conversation is empty, but the index does not confirm it.")
-                }
-                let page = try await positions.page(rows, sessionID: safeSessionId, lifeID: lifeID, limit: limit, beforeID: beforeID,
-                                                    throughID: throughID, title: receiptTitle)
-                return (page, revision)
-            }
-            guard !selection.messages.isEmpty else { return (selection, revision) }
-            var page = selection
-            page.messages = try await prepareTranscriptProjection(TranscriptReadout(messages: selection.messages),
-                sessionID: safeSessionId, collapsedCards: selection.cards, mirrorLookup: { id, sessionID in
-                    do {
-                        return try await Self.withPhoneRows(sessionID: sessionID, root: root) { positions, rows, _ in
-                            try await positions.mirror(id, rows: rows, lifeID: lifeID)
-                        }
-                    } catch {
-                        throw DeviceSyncError.underlying(message: "The saved request in the other conversation could not be read.")
-                    }
-                }).messages
-            return (page, revision)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as ContactThread.DamagedRows {
-            throw Self.phoneDamage(error.count)
-        } catch let error as DeviceSyncError {
-            throw error
-        } catch {
-            nativeLog("[phone history] transcript read failed: %@", error.localizedDescription)
-            throw DeviceSyncError.underlying(message: "The saved conversation could not be read. Its data was left unchanged.")
-        }
+    private nonisolated static func phoneCard(_ id: String, sessionID: String, root: URL, lifeID: String) async throws -> InlineInteraction? {
+        guard let card = try await phonePositions(sessionID: sessionID, root: root, beside: { _ in true }).positions?.card(id) else { return nil }
+        return try TurnRunner.checkedInlineInteraction(in: .object(try card.opened()), lifeID: lifeID)
     }
 
-    private nonisolated static func phoneDamage(_ count: Int) -> DeviceSyncError {
-        .underlying(message: "The saved conversation is unavailable (\(count) damaged rows). Repair the rejected rows to see the complete history.")
+    struct PhoneReading: Sendable {
+        let session: String
+        let lifeID: String
+        let positions: PhonePositions
+        let revision: PhoneTranscriptRevision
+    }
+
+    @concurrent nonisolated func phoneReading(safeSessionId: String, keeping: Bool = true) async throws -> PhoneReading {
+        let root = dataRoot, index = DataRootPaths.chatSessionIndex(in: root)
+        let read = try await Self.phonePositions(sessionID: safeSessionId, root: root, keeping: keeping) { stamp in
+            (row: Result { try ChatSessionIndexFile.snapshot(at: index).byID[safeSessionId] },
+             version: stamp == .absent ? nil : ChatSessionIndexFile.transcriptVersion(stamp))
+        }
+        guard let row = try read.beside.row.get() else {
+            throw DeviceSyncError.underlying(message: "The saved conversation is unavailable.")
+        }
+        guard read.positions?.isEmpty == false || row["messageCount"] == .int(0) else {
+            throw DeviceSyncError.underlying(message: "The saved conversation is empty, but the index does not confirm it.")
+        }
+        return PhoneReading(session: safeSessionId, lifeID: try DataRootLife.current(in: root), positions: read.positions ?? PhonePositions([], of: safeSessionId),
+                            revision: Self.phoneRevision(row, version: read.beside.version))
+    }
+
+    nonisolated func stands(_ reading: PhoneReading) -> Bool {
+        guard let now = SnapshotTailOpLog.fileStamp(SessionHistoryReader.liveTranscript(reading.session, in: dataRoot)) else { return false }
+        return (now == .absent ? nil : ChatSessionIndexFile.transcriptVersion(now)) == reading.revision.version
+    }
+
+    @concurrent nonisolated func readPhoneRows(_ rows: [Int], of reading: PhoneReading) async throws -> PhoneTranscriptPage {
+        try await prepared(try reading.positions.rows(rows, sessionID: reading.session, lifeID: reading.lifeID, keeping: false),
+                           of: reading.session)
+    }
+
+    private nonisolated func prepared(_ read: PhoneTranscriptPage, of session: String) async throws -> PhoneTranscriptPage {
+        guard !read.messages.isEmpty else { return read }
+        let root = dataRoot, lifeID = try DataRootLife.current(in: root)
+        var page = read
+        page.messages = try await prepareTranscriptProjection(TranscriptReadout(messages: read.messages),
+            sessionID: session, collapsedCards: read.cards, mirrorLookup: { id, sessionID in
+                do {
+                    return try await Self.phoneCard(id, sessionID: sessionID, root: root, lifeID: lifeID)
+                } catch {
+                    throw DeviceSyncError.underlying(message: "The saved request in the other conversation could not be read.")
+                }
+            }).messages
+        return page
     }
 
     @concurrent public nonisolated func list() async throws -> [NativeAgentShared.ChatSession] {
-        let sessions = try await sessionIdentities(enforcingRetention: true)
+        let sessions = try await sessionIdentities()
+        await letGoOfPast()
         let projections = try await openingLines.prepareProjections(sessions)
         try Task.checkCancellation()
         let sources = sessions.map { session in
@@ -329,6 +172,33 @@ extension TranscriptsFacade {
     public nonisolated func loadMessages(sessionId: String, cached: Bool = false) async throws -> [ChatMessage] {
         try await loadTranscript(sessionId: sessionId, cached: cached).messages
     }
+    public nonisolated func savedMessage(_ id: String, in sessionId: String) async throws -> ChatMessage? {
+        try await savedMessages(in: sessionId) { $0.savedMessageID == id }.first
+    }
+    typealias LaidRow = (row: SessionHistoryPromptRenderer.Renderable, sender: String?, metadata: [String: JSONValue])
+
+    @concurrent nonisolated func laidRow(_ id: String, in sessionId: String, phone: Bool = false) async throws -> LaidRow? {
+        guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return nil }
+        let root = dataRoot
+        let rows = try await checkedTranscript(safeSessionId, cached: true).messages
+        let found: HistoryChatMessage?
+        if phone {
+            let matches = rows.filter { row in
+                guard let message = row.savedMessageID else { return false }
+                return (UUID(uuidString: message) ?? TranscriptMessageID.derived(message)).uuidString == id
+            }
+            found = matches.count == 1 ? matches.first : nil
+        } else { found = rows.last { $0.savedMessageID == id } }
+        guard let message = found, let row = try SessionHistoryPromptRenderer.renderable(message, dataRoot: root) else { return nil }
+        let saved = try message.extras?.objectValue ?? [:]
+        let sender = row.role == "user" ? ChatTranscriptEvidenceRendering.recordedOriginLabel(saved, role: row.role,
+            names: ChatTranscriptEvidenceRendering.contactNames(dataRoot: root)) : nil
+        return (row, sender, saved["metadata"]?.objectValue ?? [:])
+    }
+    @concurrent nonisolated func savedMessages(in sessionId: String, where chosen: @Sendable (HistoryChatMessage) -> Bool) async throws -> [ChatMessage] {
+        guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return [] }
+        return try await checkedTranscript(safeSessionId, cached: true).messages.filter(chosen).map { try Self.shown($0, from: $0.extras, in: safeSessionId) }
+    }
     public nonisolated func loadTranscript(sessionId: String, cached: Bool = false) async throws -> TranscriptReadout {
         guard let safeSessionId = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
             return .empty
@@ -336,40 +206,42 @@ extension TranscriptsFacade {
         return try await readPublishedTranscript(safeSessionId: safeSessionId, cached: cached).projection
     }
     @concurrent nonisolated internal func readTranscriptProjection(safeSessionId: String, cached: Bool,
-        extent: TranscriptExtent? = nil, deferMirrors: Bool = false) async throws -> TranscriptReadout {
-        _ = await readFirstConversationReceiptTitle()
+        extent: TranscriptExtent? = nil) async throws -> TranscriptReadout {
         let path = dataRoot.appendingPathComponent("chat/messages/\(safeSessionId).jsonl")
         while true {
             try Task.checkCancellation()
             let stamp = SnapshotTailOpLog.fileStamp(path)
             let raw = try await readTranscript(safeSessionId: safeSessionId, cached: cached, extent: extent)
-            let projection: TranscriptReadout
-            if deferMirrors, extent != nil {
-                projection = try await prepareTranscriptProjection(raw, sessionID: safeSessionId, mirrorLookup: { _, _ in nil })
-            } else {
-                projection = try await prepareTranscriptProjection(raw, sessionID: safeSessionId)
-            }
+            let projection = try await prepareTranscriptProjection(raw, sessionID: safeSessionId)
             if extent == nil || SnapshotTailOpLog.fileStamp(path) == stamp { return projection }
         }
     }
 
-    @concurrent public nonisolated func chatPage(sessionID: String) async throws -> (count: Int, folds: [String], cards: TranscriptReadout) {
+    @concurrent public nonisolated func wholeTranscript(sessionID: String, cached: Bool = true) async throws
+        -> (saved: TranscriptReadout, rows: [ChatMessage]) {
         guard let id = NativeAgentChatSessionID.normalizedPathComponent(sessionID) else { throw CocoaError(.fileReadInvalidFileName) }
-        _ = await readFirstConversationReceiptTitle()
-        let raw = try await readTranscript(safeSessionId: id, cached: false)
-        let saved = try await prepareTranscriptProjection(raw, sessionID: id, previews: false)
+        let raw = try await readTranscript(safeSessionId: id, cached: cached)
+        let saved = try await prepareTranscriptProjection(raw, sessionID: id)
         var live = await liveRows(for: id)
-        let rows = Self.projectedRows(saved.messages, live: &live)
-        var folds: [String] = []
-        for group in MessageGrouper.projection(for: rows) where group.isToolGroup {
-            try Task.checkCancellation()
-            folds.append(await prepareToolFold(group.messages))
-        }
-        return (rows.count, folds, saved)
+        return (saved, Self.projectedRows(saved.messages, live: &live))
     }
 
-    @concurrent private nonisolated func prepareTranscriptProjection(
-        _ raw: TranscriptReadout, sessionID: String, previews: Bool = true,
+    @concurrent public nonisolated func chatPage(sessionID: String) async throws -> (count: Int, changed: [String], cards: TranscriptReadout) {
+        let (saved, rows) = try await wholeTranscript(sessionID: sessionID, cached: false)
+        let tools = rows.filter { $0.role == "tool" }
+        let sends: [String: String]? = tools.contains(where: AgentMessageStanding.mentionsSend)
+            ? try? AgentMessageStanding.words(in: sessionID, root: dataRoot) : [:]
+        let changed = tools.flatMap { message in
+            TranscriptRowFace.read(message, sendWord: { id in
+                guard let sends else { return "I can’t read the current status" }
+                return sends[id]
+            }).changes ?? []
+        }.map(\.line)
+        return (rows.count, changed, saved)
+    }
+
+    @concurrent nonisolated func prepareTranscriptProjection(
+        _ raw: TranscriptReadout, sessionID: String,
         collapsedCards: InlineInteractionCoordinator.CollapsedCards? = nil,
         mirrorLookup: (@Sendable (String, String) async throws -> InlineInteraction?)? = nil
     ) async throws -> TranscriptReadout {
@@ -381,14 +253,23 @@ extension TranscriptsFacade {
             projection.messages[index].inlineCards = cards.cardsByRow[projection.messages[index].id] ?? []
         }
         projection.cardsHeading = cards.heading
-        if previews { return await projection.attachmentPreviews() }
         return projection
     }
-    @concurrent nonisolated func readTranscript(safeSessionId: String, cached: Bool = true, extent: TranscriptExtent? = nil) async throws -> TranscriptReadout {
-        let path = dataRoot.appendingPathComponent("chat/messages/\(safeSessionId).jsonl")
-        let stamp = ContactThread.regularFileRevision(at: path)
-        let read = try await cache.history(at: path, cached: cached, extent: extent)
-        let history = read.history
+    nonisolated func checkedTranscript(_ safeSessionId: String, cached: Bool, extent: TranscriptExtent? = nil,
+                                               taking: StandingTranscript.Taking? = nil) async throws
+        -> (messages: [HistoryChatMessage], stats: SessionHistoryReadStats, cacheHit: Bool) {
+        let path = try SessionHistoryReader(dataRoot: dataRoot).transcriptPath(for: safeSessionId, transcriptURL: nil)
+        let read: StandingTranscripts.Reading
+        if let extent {
+            read = try StandingTranscripts.end(safeSessionId, at: path, newest: 0, taking: StandingTranscript.opening) { end in
+                let messages = end.lines.compactMap(\.message)
+                var demand = extent
+                demand.locate(in: messages)
+                return demand.covered(by: messages.count)
+            }
+        } else { read = try await StandingTranscripts.now(safeSessionId, at: path, keeping: cached, taking: taking) }
+        let history = read.value?.evidence(bytesRead: read.brought?.bytes ?? 0)
+            ?? SessionHistoryReadResult(messages: [], stats: .init(mode: "missing"))
         if history.stats.mode == "missing" {
             let index = DataRootPaths.chatSessionIndex(in: dataRoot)
             let declaredEmpty = try await DurableFiles.withFileLock(index) {
@@ -402,54 +283,58 @@ extension TranscriptsFacade {
                 ])
             }
         }
-        guard history.stats.mode != "read_failed" else {
-            throw NSError(
-                domain: "NativeClient.ChatHistory", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "The saved conversation could not be read. Its data was left unchanged."]
-            )
+        return (history.messages, history.stats, read.brought == nil)
+    }
+
+    nonisolated static func shown(_ saved: HistoryChatMessage, from value: JSONValue?, in sessionId: String) throws -> ChatMessage {
+        guard case .object(let row)? = value else {
+            throw NSError(domain: "NativeAgent.ChatHistory", code: 422, userInfo: [
+                NSLocalizedDescriptionKey: "A saved message has no source row. Repair the transcript before displaying unverifiable history."
+            ])
         }
-        let rejectedRows = history.stats.malformedRowCount + history.stats.invalidShapeRowCount
-        guard rejectedRows == 0 else {
-            throw NSError(
-                domain: "NativeClient.ChatHistory", code: 2,
-                userInfo: [NSLocalizedDescriptionKey: """
-                    The saved conversation is unavailable (\(rejectedRows) damaged rows). Its data was left unchanged; repair the rejected rows before \
-                    displaying a complete history.
-                    """]
-            )
+        var message = try ChatMessage(row: row)
+        message.sessionId = sessionId
+        message.content = saved.content
+        if !saved.timestamp.isEmpty { message.createdAt = saved.timestamp }
+        return message
+    }
+
+    private final class FreshRows: Sendable {
+        private let shown = Mutex<[UInt64: ChatMessage]>([:])
+
+        func take(_ message: ChatMessage, as mark: UInt64) { shown.withLock { $0[mark] = message } }
+        func message(_ mark: UInt64) -> ChatMessage? { shown.withLock { $0[mark] } }
+    }
+
+    @concurrent nonisolated func readTranscript(safeSessionId: String, cached: Bool = true, extent: TranscriptExtent? = nil) async throws -> TranscriptReadout {
+        let lifeID = try DataRootLife.current(in: dataRoot)
+        let fresh = FreshRows(), whole = extent == nil
+        let taking: StandingTranscript.Taking = { row, value in
+            if let message = try? Self.shown(row, from: row.row.bound(value), in: safeSessionId) { fresh.take(message, as: row.mark) }
         }
-        let checked = try history.checkedMessages()
+        let (checked, stats, cacheHit) = try await checkedTranscript(safeSessionId, cached: cached, extent: extent, taking: whole ? taking : nil)
         var demand = extent
         demand?.locate(in: checked)
-        guard !history.stats.truncated || demand?.covered(by: checked.count) == true else {
+        guard !stats.truncated || demand?.covered(by: checked.count) == true else {
             throw CocoaError(.fileReadCorruptFile)
         }
-        let coMessages = checked.suffix(demand?.rows ?? checked.count)
-        let key = DecodedRowsKey(path: path, limit: extent == nil ? nil : coMessages.count)
-        let messages = try Self.decodedRows.value(for: key, stamps: {
-            let current = ContactThread.regularFileRevision(at: path)
-            return [current == stamp && history.stats.mode != "missing" ? current : nil]
-        }) {
-            try coMessages.map { co -> ChatMessage in
-                guard case .object(let row)? = co.extras else {
-                    throw NSError(domain: "NativeAgent.ChatHistory", code: 422, userInfo: [
-                        NSLocalizedDescriptionKey: "A saved message has no source row. Repair the transcript before displaying unverifiable history."
-                    ])
-                }
-                var message = try ChatMessage(row: row)
-                message.sessionId = safeSessionId
-                message.content = co.content
-                if !co.timestamp.isEmpty { message.createdAt = co.timestamp }
-                return message
-            }
+        let rows = Array(checked.suffix(demand?.rows ?? checked.count))
+        let read = try rows.inParallel { row -> ChatMessage? in
+            if let message = fresh.message(row.mark) { return message }
+            let saved = try whole ? row.passing() : row.extras
+            return try? Self.shown(row, from: saved, in: safeSessionId)
         }
+        let messages = read.compactMap { $0 }
         var projection = TranscriptReadout(messages: messages)
-        projection.isComplete = !history.stats.truncated && coMessages.count == checked.count
-        ModuleLog.app("[transcript-read] session=%@ scope=%@ cache=%@ bytes=%lld source=%lld rows=%ld", safeSessionId,
-            projection.isComplete ? "complete" : "tail", read.cacheHit ? "hit" : "miss",
-            read.cacheHit ? Int64(0) : history.stats.bytesRead, history.stats.sourceBytes, messages.count)
-        projection.interactions = InlineInteractionCoordinator.interactionsByRow(in: coMessages.compactMap(\.extras),
-            lifeID: try DataRootLife.current(in: dataRoot))
+        let unread = [stats.rowsSinceUnread.map { rows.count - $0 }, read.lastIndex { $0 == nil }].compactMap { $0 }.max()
+        if let unread, unread >= 0 { projection.gap = TranscriptGap(after: read[..<unread].compactMap { $0 }.last?.id) }
+        projection.isComplete = !stats.truncated && rows.count == checked.count
+        ModuleLog.app("[transcript-read] session=%@ scope=%@ cache=%@ bytes=%lld source=%lld rows=%ld unread=%ld", safeSessionId,
+            projection.isComplete ? "complete" : "tail", cacheHit ? "hit" : "miss",
+            cacheHit ? Int64(0) : stats.bytesRead, stats.sourceBytes, messages.count,
+            stats.malformedRowCount + stats.invalidShapeRowCount + rows.count - messages.count)
+        projection.interactions = InlineInteractionCoordinator.interactionsByRow(in: try rows.filter(\.isCard).compactMap { try $0.extras },
+            lifeID: lifeID)
         return projection
     }
 }

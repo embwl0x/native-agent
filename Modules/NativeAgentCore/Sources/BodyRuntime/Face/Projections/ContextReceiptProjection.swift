@@ -4,7 +4,7 @@ import PersistenceCore
 import SenseCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `ContextReceiptProjection.swift` | Context receipt from turn evidence and the checked session selection, independent of composer refresh |
+// Blueprint: | `ContextReceiptProjection.swift` | Context receipt from the recorded request and its model window, independent of composer refresh |
 
 public struct ComposerContextReceiptRow: Identifiable, Equatable, Sendable {
     public let kind: ContextReceiptFace.Part.ID
@@ -21,15 +21,13 @@ public struct ComposerContextReceiptRow: Identifiable, Equatable, Sendable {
 public struct ComposerContextReceipt: Equatable, Sendable {
     public var turnId: String? = nil
     public let model: String?
+    let provider: String?
     public let ranAt: Date
     public let rows: [ComposerContextReceiptRow]
     public let assembledBytes: Int?
     public let lastRequestTokens: Int?
     public let bytesPerToken: Double?
     public var windowTokens: Int? = nil
-    public var nativeWindowTokens: Int? = nil
-    public var windowModelName: String? = nil
-
     public func share(_ row: ComposerContextReceiptRow) -> Double? { share(tokens: row.tokens) }
 
     public func share(tokens: Int?) -> Double? {
@@ -109,7 +107,7 @@ public enum ContextReceipts {
             return int(previous, "historyMessageBytes")
         }
         let pointed = events.contains {
-            $0.kind == pointerKind && $0.turnId == turnId
+            $0.kind == pointerKind && $0.turnId == turnId && ($0.payload.objectValue?["replacedBodies"]?.integerValue ?? 0) > 0
         }
         if let failure = payload["toolCatalogMeasurementError"]?.nonemptyString {
             return .unavailable("Tool catalog measurement is unavailable: " + failure)
@@ -227,7 +225,7 @@ public enum ContextReceipts {
             ComposerContextReceiptRow(
                 kind: .fed,
                 label: "Fed this turn",
-                detail: fedBytes == nil ? "volatileBlockBytes unavailable" : "pinned facts, recalled memories, inner state and the clock",
+                detail: fedBytes == nil ? "volatileBlockBytes unavailable" : "recalled memories, current activity, inner state and the clock",
                 bytes: fedBytes
             ),
             ComposerContextReceiptRow(
@@ -240,7 +238,7 @@ public enum ContextReceipts {
             ComposerContextReceiptRow(
                 kind: .tools,
                 label: "Tools",
-                detail: toolDetail(payload, asText: toolsAsText, measured: toolBytes != nil),
+                detail: toolDetail(payload, asText: toolsAsText),
                 bytes: toolBytes
             ),
             ComposerContextReceiptRow(
@@ -295,7 +293,8 @@ public enum ContextReceipts {
         }
 
         return ComposerContextReceipt(
-            model: payload["model"]?.nonemptyString,
+            model: calls.last?["model"]?.nonemptyString ?? model,
+            provider: calls.last?["provider"]?.nonemptyString,
             ranAt: ranAt,
             rows: rows,
             assembledBytes: assembled,
@@ -305,7 +304,7 @@ public enum ContextReceipts {
     }
 
     private static func inputTokens(_ call: [String: JSONValue]) -> Int? {
-        guard let provider = call["provider"]?.nonemptyString,
+        guard call["provider"]?.nonemptyString != nil,
               case .bool(let additive)? = call["additiveInputCounters"] else { return nil }
         return LLMUsage(
             inputTokens: int(call, "inputTokens"),
@@ -327,15 +326,9 @@ public enum ContextReceipts {
         return "including \(size) of persona"
     }
 
-    private static func toolDetail(
-        _ payload: [String: JSONValue],
-        asText: Bool,
-        measured: Bool
-    ) -> String? {
-        guard let count = int(payload, "toolSchemaCount") else { return nil }
-        let tools = count == 1 ? "1 tool" : "\(count) tools"
-        guard asText else { return "\(tools) on the wire" }
-        return measured ? "\(tools), one text line each; no schemas sent" : "\(tools) as text lines, inside the rows above"
+    private static func toolDetail(_ payload: [String: JSONValue], asText: Bool) -> String? {
+        if asText { return "Tool catalog in the prompt" }
+        return count(payload, "toolSchemaCount", one: "tool", many: "tools")
     }
 
     private static func recallDetail(_ payload: [String: JSONValue]) -> String? {
@@ -425,16 +418,9 @@ extension ContextReceipts {
             let dataRoot = providers.dataRoot
             let reading = try await load(sessionId: sessionId, dataRoot: dataRoot)
             guard case .receipt(var receipt) = reading else { return reading }
-            let selection = await providers.sessionSelection(sessionId)
-            guard let choice = selection.choice else {
-                if let issue = selection.error { return .unavailable(NativeAppSecretRedactor.redactText(issue)) }
-                return reading
-            }
-            receipt.nativeWindowTokens = ProviderRouting.verifiedContextLength(
-                forModel: choice.model, providerID: choice.provider, dataRoot: dataRoot)
-            receipt.windowTokens = receipt.nativeWindowTokens
-            receipt.windowModelName = FirstPartyModelCatalog.descriptor(for: choice.model, providerID: choice.provider, dataRoot: dataRoot)?.name
-                ?? choice.model
+            guard let model = receipt.model, let provider = receipt.provider else { return reading }
+            receipt.windowTokens = ProviderRouting.verifiedContextLength(
+                forModel: model, providerID: provider, dataRoot: dataRoot)
             return .receipt(receipt)
         } catch {
             return .unavailable(UserFacingError.message(error, action: "read the turn trace"))
@@ -458,11 +444,6 @@ public enum ComposerContextReceiptPresentation {
         return "\(whole)%"
     }
 
-    public static func value(_ row: ComposerContextReceiptRow) -> String? {
-        if let count = row.tokens { return ContextReceipts.formatTokens(count, approximate: !row.measured) }
-        return row.bytes.map { "\(exact($0)) bytes" }
-    }
-
     public static func ranAt(_ date: Date, now: Date = Date()) -> String {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
@@ -479,9 +460,6 @@ public enum ComposerContextReceiptPresentation {
     public static func window(_ receipt: ComposerContextReceipt) -> String? {
         guard let window = receipt.windowTokens, window > 0 else { return nil }
         var line = "of your \(exact(window))-token window"
-        if let native = receipt.nativeWindowTokens, native != window {
-            line += " · \(receipt.windowModelName ?? "the model") allows \(exact(native))"
-        }
         if let perToken = receipt.bytesPerToken {
             line += String(format: " · ~ split by size at %.1f B/token", perToken)
         }

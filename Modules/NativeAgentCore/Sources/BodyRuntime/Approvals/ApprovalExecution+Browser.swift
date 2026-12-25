@@ -21,6 +21,7 @@ extension ApprovalExecution {
             if retained.action.objectValue?["error"] != nil { throw BrowserError.badRequest(retained.detail) }
             return
         }
+        try? await ApprovalInbox(root: dataRoot).markRunning(rec.id)
         let settlement: ApprovalExecutionOwners.Settlement
         var executionFailure: (any Error)?
         do {

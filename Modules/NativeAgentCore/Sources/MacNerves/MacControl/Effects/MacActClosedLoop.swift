@@ -3,7 +3,7 @@ import ApplicationServices
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacActClosedLoop.swift` | Closed-loop Mac read identity, focus gates, wait evidence and modal targeting |
+// Blueprint: | `MacActClosedLoop.swift` | Closed-loop Mac read identity, focus gates, and wait evidence |
 
 public enum MacActClosedLoop {
     public static let notificationKinds: [String] = [
@@ -40,18 +40,6 @@ public enum MacActClosedLoop {
     static func replacesTextValue(role: String) -> Bool {
         ["AXTextField", "AXComboBox", "AXSearchField"].contains(role)
     }
-
-    public static func needsFrontReason(_ requestedAction: String) -> String {
-        switch requestedAction {
-        case "AXPress": return "that control doesn't answer an accessibility press, so it needs a real click"
-        case "AXOpen": return "opening it needs a double-click or the app's Open command"
-        case "type": return "the field takes neither inserted text nor keys sent to the app while it's in the back"
-        case "scroll": return "scrolling it needs the wheel over the window"
-        default: return "it needs real input to the window in front"
-        }
-    }
-
-    public static let dismissLabels: [String] = ["cancel", "close", "dismiss", "done", "ok"]
 
     public static func clampedWaitMs(_ requested: Int?) -> Int {
         guard let requested else { return defaultWaitMs }
@@ -192,7 +180,10 @@ public enum MacActClosedLoop {
                 found: foundJSON("a different control now renders at that path")
             )
         }
-        guard entry.ambiguous else { return nil }
+        guard entry.ambiguous else {
+            return live.handleAmbiguous ? IdentityDrift(on: "no_longer_unique",
+                found: foundJSON("other controls now read exactly like it, so the handle no longer names one of them")) : nil
+        }
         if let was = entry.ambiguityNote, was != live.handleAmbiguity {
             return IdentityDrift(
                 on: "positional_cohort",
@@ -264,31 +255,4 @@ public enum MacActClosedLoop {
     ]
 
     public static let navigationWaitMs = 1500
-
-    static func effectWait(collector: MacAXEffectCollector, startedAt: Date) -> EffectWait {
-        EffectWait(observed: collector.count() > 0,
-            firstNotificationMs: collector.first().map { max(0, Int($0.at.timeIntervalSince(startedAt) * 1000)) },
-            notifications: collector.kinds(), notificationCount: collector.count())
-    }
-
-
-
-    public static func dismissTarget(
-        in frame: MacLookFrame
-    ) -> MacLookFrameEntry? {
-        guard let modalPath = frame.modalPath else { return nil }
-        let candidates = frame.entries.values.filter { entry in
-            entry.path.count > modalPath.count
-                && Array(entry.path.prefix(modalPath.count)) == modalPath
-        }
-        for label in dismissLabels {
-            let matches = candidates.filter {
-                normalizedLabel($0.label)?.lowercased() == label
-            }
-            if let best = matches.min(by: { MacPerceptionCompiler.pathIsBefore($0.path, $1.path) }) {
-                return best
-            }
-        }
-        return nil
-    }
 }

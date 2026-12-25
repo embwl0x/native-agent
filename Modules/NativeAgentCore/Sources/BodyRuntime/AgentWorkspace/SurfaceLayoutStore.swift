@@ -51,15 +51,9 @@ public enum SurfaceLayoutStore {
             if let failure = state.availability.failure { return failureResult(failure) }
             do {
             let layout = try state.availability.get()
-            var result: [String: JSONValue] = [
-                "status": .string("ok"), "layout": try JSONValue.fromEncodable(layout),
-                "version": .string(try version(layout)), "showing": profile.map(JSONValue.string) ?? .null,
-                "path": .string(file(state.root).path), "profiles": .string(SurfaceLayout.profilesAbout),
-                "blocks": blockVocabulary,
-            ]
-            if let previous = try? readDocument(previous(state.root)) { result["previous"] = previous }
-            result["layout_source"] = .string("validated_file")
-            return .object(result)
+            return try LayoutAnswer(layout: JSONValue.fromEncodable(layout), version: version(layout), showing: profile,
+                                    blocks: blockVocabulary, profiles: SurfaceLayout.profilesAbout,
+                                    previous: try? readDocument(previous(state.root)), path: file(state.root).path).answer(status: "ok")
             } catch { return failureResult(storageFailure(file(state.root), error)) }
         }
     }
@@ -78,14 +72,20 @@ public enum SurfaceLayoutStore {
                     if let failure = state.availability.failure { return failureResult(failure) }
                     let layout = try state.availability.get()
                     let currentVersion = try version(layout)
+                    if let held = receipt?.objectValue {
+                        guard try version(validated(file: file)) == currentVersion, held["version"] == .string(currentVersion) else {
+                            return refused("stale_layout", "The layout changed after that receipt.")
+                        }
+                        guard let prior = try? validated(file: previous(state.root)),
+                              held["before"] == .string(try version(prior)), try validated(document) == prior else {
+                            return refused("undo_unavailable", "I no longer have that layout.")
+                        }
+                    }
                     guard expectedVersion == currentVersion else {
                         return refused("stale_layout", """
                             That layout was read at version \(expectedVersion.isEmpty ? "(none given)" : expectedVersion); it is at \(currentVersion) now, by \
                             a write or a hand edit. Read it again with layout.read.
                             """)
-                    }
-                    if case .object(let receipt) = receipt, receipt["version"] != .string(currentVersion) {
-                        return refused("stale_layout", "The layout changed after that receipt. Read it again with layout.read.")
                     }
                     guard case .object(var merged) = try JSONValue.fromEncodable(layout) else { return refused("write_failed", "The layout could not be read.")
                         }
@@ -96,7 +96,7 @@ public enum SurfaceLayoutStore {
                         } else { merged[key] = value }
                     }
                     let given: SurfaceLayout
-                    do { given = try validated(.object(merged)) }
+                    do { given = try validated(receipt == nil ? .object(merged) : document) }
                     catch { return refused("invalid_layout",
                         "layout doesn't match a layout's shape: \(error). Start from layout.read's layout and change only what you mean to.") }
                     let placed = SurfaceLayout.pageSurfaces.sorted().flatMap { surface -> [String] in
@@ -122,19 +122,17 @@ public enum SurfaceLayoutStore {
                     } else { restored = nil }
                     let changed = try JSONValue.differences(content(layout), givenContent)
                     guard !changed.isEmpty else {
-                        return .object(["status": .string("no_change"), "changed": .bool(false), "version": .string(currentVersion),
-                                        "detail": .string("That is the layout as it is. Nothing was written.")])
+                        return try LayoutWritten(changed: false, version: currentVersion, fieldsChanged: [],
+                                                 detail: "That is the layout as it is. Nothing was written.").answer(status: "no_change")
                     }
                     let saved = try commit(given, over: &state, source: "agent")
-                    var receipt: [String: JSONValue] = ["status": .string("updated"), "changed": .bool(true),
-                        "layout_version": .int(Int64(saved.layoutVersion)), "version": .string(try version(saved)),
-                        "fields_changed": .array(changed.map(JSONValue.string)), "path": .string(file.path),
-                        "previous": .string(previous(state.root).path),
-                        "detail": .string((restored.map { "Restored layout version \($0) as version \(saved.layoutVersion). " }
+                    guard try version(validated(file: file)) == version(saved) else {
+                        throw ToolFailureError("I couldn't confirm the saved layout.", effects: .unknown)
+                    }
+                    return try LayoutWritten(changed: true, version: version(saved), fieldsChanged: changed,
+                        detail: (restored.map { "Restored layout version \($0) as version \(saved.layoutVersion). " }
                             ?? "The layout is version \(saved.layoutVersion) now. ")
-                            + "The window shows it now. One call undoes it: app {action: undo}.")]
-                    if let restored { receipt["restored_version"] = .int(Int64(restored)) }
-                    return .object(receipt)
+                            + "The window shows it now.").answer(status: "updated", ["_before": .string(currentVersion)])
                 }
             } catch {
                 let failure = error as? ToolFailureError
@@ -183,7 +181,7 @@ public enum SurfaceLayoutStore {
         }
         saved.layoutVersion = version
         saved.seededFrom = current.seededFrom
-        saved.updatedAt = ISO8601DateFormatter().string(from: Date())
+        saved.updatedAt = NativeTimestampFormat.plainZulu(Date())
         saved.source = source
         saved.digest = try content(saved).digest
         let file = file(state.root)
@@ -225,6 +223,16 @@ public enum SurfaceLayoutStore {
             "remedy": .object(["kind": .string("correct_arguments"), "instruction": .string(instruction), "next_call": next])])
     }
 
+    static func undoState(_ root: URL, _ step: UndoStep) throws -> UndoState {
+        let live = try validated(file: file(root))
+        if try content(live).digest == step.before.split(separator: "@").last.map(String.init) { return .back(nil) }
+        guard try version(live) == step.after else { return .unavailable("The layout changed again.") }
+        guard let prior = try? validated(file: previous(root)), try version(prior) == step.before else {
+            return .unavailable("I no longer have that layout.")
+        }
+        return .ready(["layout": try JSONValue.fromEncodable(prior), "layout_version": .string(step.after)])
+    }
+
     private static func ownPages(dataRoot: URL) throws -> Set<String> {
         do { return Set(try AbilityStore(dataRoot: dataRoot).pageParts().map(\.page)) }
         catch {
@@ -244,15 +252,15 @@ public enum SurfaceLayoutStore {
     public static func failureResult(_ failure: SurfaceLayoutFailure) -> JSONValue {
         .object(["status": .string("failed"), "reason": .string("invalid_file"), "effects": .string("none"),
             "path": .string(failure.path), "detail": .string(failure.localizedDescription),
-            "blocks": blockVocabulary, "profiles": .string(SurfaceLayout.profilesAbout),
+            "blocks": .object(blockVocabulary.mapValues(JSONValue.string)), "profiles": .string(SurfaceLayout.profilesAbout),
             "remedy": Repair.remedy(owner: failure.path, nextCall: nil, tap: nil, instruction: failure.instruction)])
     }
 
-    private static var blockVocabulary: JSONValue {
-        .object(Dictionary(uniqueKeysWithValues: SurfaceLayout.vocabulary.map { surface, about, blocks in
-            (surface, .string(about + ". Blocks: " + blocks.map { $0.shows.isEmpty ? $0.name : "\($0.name) (\($0.shows))" }.joined(separator: ", ")
-                + (SurfaceLayout.pageSurfaces.contains(surface) ? ". " + SurfaceLayout.pageBlockAbout : "")))
-        }))
+    private static var blockVocabulary: [String: String] {
+        Dictionary(uniqueKeysWithValues: SurfaceLayout.vocabulary.map { surface, about, blocks in
+            (surface, about + ". Blocks: " + blocks.map { $0.shows.isEmpty ? $0.name : "\($0.name) (\($0.shows))" }.joined(separator: ", ")
+                + (SurfaceLayout.pageSurfaces.contains(surface) ? ". " + SurfaceLayout.pageBlockAbout : ""))
+        })
     }
 
     private static func validated(_ document: JSONValue) throws -> SurfaceLayout {
@@ -360,7 +368,7 @@ public enum SurfaceLayoutStore {
 
     private static func seed(_ file: URL, from build: String) throws {
         let helpersOff = UserDefaults.standard.object(forKey: "uiBotsShelfPreview") as? Bool == false
-        var fresh = SurfaceLayout.seed(from: build, at: ISO8601DateFormatter().string(from: Date()), hidden: helpersOff ? ["rail.bots"] : [])
+        var fresh = SurfaceLayout.seed(from: build, at: NativeTimestampFormat.plainZulu(Date()), hidden: helpersOff ? ["rail.bots"] : [])
         fresh.digest = try content(fresh).digest
         try CredentialFileLock.withLock(file) {
             guard let identity = entryStamp(file) else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }

@@ -6,7 +6,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import Synchronization
-// Blueprint: | `ChatToolDispatchTracer+ActAccount.swift` | Account for declared reads, effects and nested steps at completion |
+// Blueprint: | `ChatToolDispatchTracer+ActAccount.swift` | The account of an act at completion: what it did and came to, what it was about, what it answered and its steps in order |
 
 extension ChatToolDispatchTracer {
     final class ActSteps: NativeAgentCore.TurnPart, Sendable {
@@ -14,6 +14,7 @@ extension ChatToolDispatchTracer {
         let turnID: String
         let id: String
         let script: Bool
+        let command = Mutex<ActThings.Launch?>(nil)
         let accounts = Mutex<[(account: JSONValue, digest: JSONValue?)]>([])
 
         init(turnID: String, id: String, script: Bool) {
@@ -22,11 +23,12 @@ extension ChatToolDispatchTracer {
             self.script = script
         }
 
-        func include(_ account: JSONValue, result: JSONValue, receiptID: String) {
+        func include(_ account: JSONValue, result: JSONValue, act: ActSaid, receiptID: String) {
             var digest: JSONValue?
             if script, var fields = result.objectValue {
                 fields["dispatch_receipt_id"] = .string(receiptID)
                 fields["dispatch_receipt_source"] = .string("detail")
+                act.write(on: &fields)
                 digest = (try? CallLedger.measured(.object(fields)))?["result_digest"]
             }
             accounts.withLock { $0.append((account, digest)) }
@@ -34,19 +36,21 @@ extension ChatToolDispatchTracer {
     }
 
     static func actAccount(tool: String, input: [String: JSONValue], turn: Turn,
-                           evidence: [String: JSONValue], retained: JSONValue?, steps: ActSteps?) -> JSONValue? {
+                           evidence: [String: JSONValue], retained: JSONValue?, act: ActSaid, steps: ActSteps?,
+                           started: Date, dataRoot: URL) -> JSONValue? {
         guard let retained, let id = evidence["id"], let action = evidence["action"] else { return nil }
         let masked = MacInjectionArgRedaction.redacted(tool: tool, input: input, turn: turn)
         let arguments = tool == "app" ? masked["args"]?.objectValue ?? masked : masked
         let target = arguments.filter { key, _ in
-            !key.hasPrefix("__") && !["reason", "then_say", "preview", "body", "content", "data", "attachments"].contains(key)
-                && !(tool == "app" && masked["args"] == nil && ["action", "step", "script", "actions"].contains(key))
+            !key.hasPrefix("__") && !["reason", "preview", "body", "content", "data", "attachments"].contains(key)
+                && !(tool == "app" && masked["args"] == nil && ["action", "step", "say", "script", "actions"].contains(key))
         }
         var account: [String: JSONValue] = ["id": id, "action": action]
+        act.write(on: &account)
         let children = steps?.accounts.withLock { $0 } ?? []
         let program = tool == "app" && (input["script"] != nil || input["actions"] != nil)
         var outcome = actOutcome(retained, program: program)
-        let aimed = outcome["read_only"] != .bool(true) ? target : target.filter { _, value in
+        let aimed = act.did != .looked ? target : target.filter { _, value in
             switch value {
             case .string(let text): text.utf8.count <= 512
             case .bool, .int, .double: true
@@ -59,10 +63,6 @@ extension ChatToolDispatchTracer {
             account["target"] = safe
         }
         if outcome["dispatch_receipt_id"] == id { outcome["dispatch_receipt_id"] = nil }
-        if outcome["coverage"] == nil, let verdict = evidence["resultReceipt"]?.objectValue?["verdict"]?.objectValue {
-            let distinct = verdict.filter { outcome[$0.key] != $0.value && target[$0.key] != $0.value }
-            if !distinct.isEmpty { outcome["verdict"] = .object(distinct) }
-        }
         if program, let fields = retained.objectValue {
             let observed = Set(children.compactMap { $0.digest })
             let ids = Set(children.compactMap { $0.account.objectValue?["id"] })
@@ -79,6 +79,18 @@ extension ChatToolDispatchTracer {
                 }
                 if !unmatched.isEmpty { outcome[key] = .array(unmatched) }
             }
+        }
+        if !program {
+            let opened = tool == "app" && masked["action"] == nil && masked["item"] != nil
+                ? AppActionBinding.link(page: masked["page"]?.stringValue, item: masked["item"]?.stringValue) : nil
+            let command = steps?.command.withLock { $0 }
+            if let folders = command?.paths.folders, !folders.isEmpty {
+                account["folders"] = .array(folders.sorted().map(JSONValue.string))
+            }
+            let things = ActThings.named(action: action.stringValue ?? tool, arguments: target, opened: opened, result: retained,
+                readOnly: act.did == nil || act.did == .looked,
+                started: started, dataRoot: dataRoot, command: command)
+            if !things.isEmpty { account[MemoryManagerAct.aboutKey] = .array(things.map(\.json)) }
         }
         account["outcome"] = .object(outcome)
         guard var safe = MemoryManagerAct.redactDigestEvidence(.object(account)).objectValue else { return nil }
@@ -109,7 +121,7 @@ extension ChatToolDispatchTracer {
         if !program, (fields["read_only"] ?? result?["read_only"]) == .bool(true),
            marks.allSatisfy({ ($0["effects"] ?? .string("none")) == .string("none") }) {
             let partial = marks.contains {
-                AppToolExecutor.doorReadsOn($0, list: nil) == true
+                AppToolExecutor.doorReadsOn($0) == true
                     || !ChatToolOutcome.hasReadEvidence(.object($0), completeOnly: true, verdict: .succeeded)
             }
             let declared = fields["coverage"] ?? result?["coverage"]

@@ -1,12 +1,11 @@
 import Foundation
 import NativeAgentCore
 import SenseCore
-// Blueprint: | `BotDefinitionStore.swift` | Atomic definition/audit persistence, exact session ownership, typed edits and the helper's notebook beside its audit; a note learned at work is refused once the helper was deleted or its assignment rewritten |
+// Blueprint: | `BotDefinitionStore.swift` | Atomic definition/audit persistence, exact session ownership, typed edits and the helper's notebook beside its audit, every helper that reads listed beside the ids of those that do not; a note learned at work is refused once the helper was deleted or its assignment rewritten |
 
 public struct BotDefinitionStore: Sendable {
     private let disk: StandingBotsDisk
-    private let dataRoot: URL
-    public init(dataRoot: URL) { self.dataRoot = dataRoot; disk = StandingBotsDisk(dataRoot: dataRoot) }
+    public init(dataRoot: URL) { disk = StandingBotsDisk(dataRoot: dataRoot) }
 
     @discardableResult
     public func create(_ definition: BotDefinition) throws -> BotDefinition {
@@ -48,15 +47,17 @@ public struct BotDefinitionStore: Sendable {
     }
 
     public func listUnlocked(includeDeleted: Bool = false) throws -> [BotDefinition] {
-        let definitions = try definitionFiles().map { path -> BotDefinition in
-            guard let id = UUID(uuidString: path.deletingPathExtension().lastPathComponent) else {
-                throw StandingBotsError.corruptStore("invalid definition filename")
-            }
-            return try disk.definition(id).definition
-        }.filter { includeDeleted || $0.deleted != true }.sorted { $0.id.uuidString < $1.id.uuidString }
-        RepairOwed.settle(dataRoot, operation: "bot.event.definitions",
-            evidence: .init(source: "bots/definitions", id: UUID().uuidString.lowercased()))
-        return definitions
+        try readUnlocked().definitions.filter { includeDeleted || $0.deleted != true }
+    }
+
+    func read() throws -> (definitions: [BotDefinition], unread: Set<UUID>) { try disk.locked { try readUnlocked() } }
+
+    private func readUnlocked() throws -> (definitions: [BotDefinition], unread: Set<UUID>) {
+        var definitions: [BotDefinition] = [], unread: Set<UUID> = []
+        for id in try definitionFiles().compactMap({ UUID(uuidString: $0.deletingPathExtension().lastPathComponent) }) {
+            if let document = try? disk.definition(id) { definitions.append(document.definition) } else { unread.insert(id) }
+        }
+        return (definitions.sorted { $0.id.uuidString < $1.id.uuidString }, unread)
     }
 
     @discardableResult

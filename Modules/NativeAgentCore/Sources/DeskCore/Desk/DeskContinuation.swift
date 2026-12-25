@@ -56,6 +56,7 @@ public struct DeskContinuation: Codable, Sendable, Equatable {
     public var commandSignatureVerified: Bool?
     public var declaredRemote: Bool?
     public var helperDefinition: JSONValue?
+    package var ownWork: Bool?
 
     public init(runID: String, sessionID: String?, surface: String,
                 envelope: [String: JSONValue], replyRoute: [String: JSONValue], remainingWork: String,

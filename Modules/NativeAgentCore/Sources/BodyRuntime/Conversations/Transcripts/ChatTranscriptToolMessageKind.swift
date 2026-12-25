@@ -6,6 +6,7 @@ import MacNerves
 public enum ChatTranscriptToolMessageKind {
     public static let toolUse = "tool_use"
     public static let approvalPending = "approval_pending"
+    public static let approvalTakenBack = "approval_taken_back"
 
     public static func pendingApprovalID(in resultSummary: String) -> String? {
         guard let value = try? JSONValue.parse(Data(resultSummary.utf8)) else { return nil }

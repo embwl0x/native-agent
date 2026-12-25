@@ -1,8 +1,6 @@
 import Synchronization
-import CryptoKit
 import Foundation
 import MindCore
-import SenseCore
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
@@ -34,7 +32,7 @@ public struct GrokInboundReply: Sendable {
         guard let text = answered.reply else { throw GrokLinkCredential.Failure.invalid }
         let conversations = AgentConversationStore(dataRoot: dataRoot)
         let rows = try conversations.records().filter { $0.agent == "peer:" + answered.peerID }
-        func owed(_ exchange: AgentConversationExchange) -> Bool { exchange.reply == nil && GrokBotRoute.messageID(for: exchange) == answered.messageID }
+        func owed(_ exchange: AgentConversationExchange) -> Bool { !exchange.replied && GrokBotRoute.messageID(for: exchange) == answered.messageID }
         func owes(_ row: AgentConversationRecord) -> Bool { row.exchanges?.contains { $0.id == row.operationID && owed($0) } == true }
         if let row = rows.first(where: owes) {
             _ = try conversations.update(id: row.id, operationID: row.operationID) {
@@ -61,7 +59,7 @@ public struct GrokInboundReply: Sendable {
                         user in the conversation it was asked from.
                         """)
                 }
-                let digest = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+                let digest = SHA256Hex.of(utf8: text)
                 let answered = try await continuation.answer("grok-reply:" + id, digest: digest, session: pending.conversationID,
                                                              route: route, principal: "peer:" + peer.id) { runID, binding in
                     let request = try request(pending, text: text, peer: peer, route: route, runID: runID, binding: binding, dataRoot: dataRoot)
@@ -82,7 +80,7 @@ public struct GrokInboundReply: Sendable {
                 terminal = "stopped: the answer is saved; any admitted turn keeps what it produced, and no second turn will be started"
             } catch {
                 terminal = "not handed over: " + error.localizedDescription
-                nativeLog("Grok handover %@ remains owed: %@", id, error.localizedDescription)
+                nativeLog("Grok handover %@ did not run: %@", id, error.localizedDescription)
             }
             let result = terminal
             await settle {
@@ -116,38 +114,24 @@ public struct GrokInboundReply: Sendable {
         }
         let contacts = try AgentPeerStore(dataRoot: dataRoot).list()
         var failed: [URL: String] = [:]
-        var restored: [String: String] = [:]
-        var debtWrites: [Task<Void, Never>] = []
+        var restored = false
         for file in files where file.pathExtension == "json" {
             try Task.checkCancellation()
             let id = file.deletingPathExtension().lastPathComponent
-            let operation = GrokRequestStore.restorationOperation(for: id)
             do {
                 try restoreHandOver(store.readReceipt(id), store: store, contacts: contacts, dataRoot: dataRoot, continuation: continuation)
-                restored[operation] = file.path
+                restored = true
             } catch is CancellationError { throw CancellationError() }
             catch {
                 let reason = error.localizedDescription
                 failed[file] = reason
                 if reason != previousFailures?[file] {
-                    debtWrites.append(RepairOwed.owe(dataRoot, id: id, kind: .message, operation: operation, owner: file.path,
-                        words: "Grok receipt \(file.lastPathComponent) could not be restored: \(reason)",
-                        lever: "Repair the named receipt or conversation evidence so the next contact reconciliation can restore the saved answer."))
+                    nativeLog("Grok receipt %@ could not be restored: %@", file.lastPathComponent, reason)
                 }
             }
         }
         running.retainRestorationFailures(failed)
-        await settle { [debtWrites, restored] in
-            for write in debtWrites { await write.value }
-            if !restored.isEmpty {
-                let settlements = restored.sorted { $0.key < $1.key }.map { restore in
-                    ExperienceStore.Write.repair(.settle(operation: restore.key, evidence: .init(source: restore.value, id: "restored"),
-                                                         owedBy: restore.value))
-                }
-                await ExperienceStore.record(dataRoot, "grok.receipt.restore", settlements).value
-            }
-        }
-        if previousFailures == nil || !restored.isEmpty {
+        if previousFailures == nil || restored {
             do { try await store.pruneSettled(keeping: Set(failed.keys)) }
             catch { nativeLog("Grok receipt retention failed: %@", error.localizedDescription) }
         }
@@ -177,6 +161,8 @@ public struct GrokInboundReply: Sendable {
             displayName: contact.name), dataRoot: dataRoot, continuation: continuation)
     }
 
+    func unrestored() -> [URL: String] { running.failures() }
+
     private final class Running: Sendable {
         private struct State {
             var tasks: [String: Task<Void, Never>] = [:]
@@ -192,10 +178,15 @@ public struct GrokInboundReply: Sendable {
             }
         }
 
+        func failures() -> [URL: String] { state.withLock { $0.restorationFailures ?? [:] } }
+
         func retainRestorationFailures(_ failures: [URL: String]) {
-            state.withLock { state in
-                if !state.closed { state.restorationFailures = failures }
+            let moved = state.withLock { state in
+                guard !state.closed else { return false }
+                defer { state.restorationFailures = failures }
+                return (state.restorationFailures ?? [:]) != failures
             }
+            if moved { Fault.moved(.contacts) }
         }
 
         func contains(_ id: String) -> Bool { state.withLock { state in state.tasks[id] != nil } }
@@ -239,18 +230,21 @@ public struct GrokInboundReply: Sendable {
             contacts.first { $0.id == destination || "peer:" + $0.id == destination }.flatMap { $0.name }
         } ?? AgentScreen.names(dataRoot).person
         let answerer = peer.displayName ?? "the other agent"
-        let message = AgentBridgeSurface.turnHeader(peerName: peer.displayName, elevated: peer.elevated)
+        let header = AgentBridgeSurface.turnHeader(peerName: peer.displayName)
             + """
                 [This is \(answerer)'s answer to \
                 \(asked ?? "your message identified by " + pending.messageID + "; its original text is absent from the saved conversation") in this \
                 conversation. The exchange is complete: do not send the question again. Your reply here goes to \(asker), not to \(answerer): tell \
                 \(asker) what is worth telling, or end the turn without words if nothing is. Anything for \(answerer) goes in a message to \(answerer).]\n
-                """ + text
-        return TurnRequest(message: message, sessionID: pending.conversationID, surface: peer.surface, envelope: envelope,
+                """
+        let frame = FramedReply(header: header, body: ReplyText(AgentBridgeSurface.quotingImpersonation(text)))
+        var request = TurnRequest(message: frame.content, sessionID: pending.conversationID, surface: peer.surface, envelope: envelope,
                            replyRoute: route.chatToolReplyRoute, origin: origin,
                            attribution: .contact(credential: peer.id, via: contact.transport.rawValue,
                                conversationID: GrokBotRoute.conversation(peer: peer.id), replyTo: pending.messageID,
                                identity: AgentContactIdentity(contacts: contacts)),
                            pinnedRunID: runID, codexCompletion: binding)
+        request.contactFrame = frame
+        return request
     }
 }

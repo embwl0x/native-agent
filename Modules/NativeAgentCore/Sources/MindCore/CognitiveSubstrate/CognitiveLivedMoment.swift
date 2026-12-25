@@ -12,9 +12,10 @@ public enum CognitiveMomentState: String, Codable, Sendable, Equatable {
 }
 
 public enum AfterTurnPart: String, Codable, Sendable, CaseIterable, Hashable {
-    case caring, affect, cares, promises, settled, memories
+    case caring, affect, cares, promises, settled, memories, leaned
 
     package static let cognition: [Self] = [.caring, .affect, .cares]
+    package static let judged = allCases.filter { $0 != .leaned }
 }
 
 public struct CognitiveMomentPartProgress: Codable, Sendable {
@@ -72,12 +73,14 @@ public struct CognitiveMomentTurn: Codable, Sendable, Equatable {
     public var envelope: JSONValue?
     public var elevatedSources: [String]?
     public var originPrincipal: String?
+    package var ownWork: Bool?
     public var userSpeakerAttested: Bool?
     public var attribution: MessageAttribution?
     public var carriedSources: [String]?
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling?
     public var careWakes: [CognitiveCareWake]?
     public var settlesOnly: Bool?
+    public var recalled: ShownRecall?
 
     public var isCareWake: Bool {
         sessionId == Happening.stream && careWakes?.isEmpty == false
@@ -228,44 +231,50 @@ public enum LivedMomentPreparationFailure: Error, LocalizedError, Sendable {
 }
 
 public struct LivedMomentDoor: Sendable {
-    public var saveRecovery: @Sendable (String, JSONValue) async throws -> Void
+    public var saveRecovery: @Sendable (String, JSONValue, String?) async throws -> Void
     public var routeAnswer: @Sendable (String) async throws -> String?
-    public var recordAnswer: @Sendable (String, String) async throws -> Void
     public var dataRoot: URL
     public var recordOwed: @Sendable (CognitiveMomentTurn) async -> String?
     public var prepare: @Sendable (_ moment: String, _ origin: AfterTurnOrigin, _ reply: String, _ judging: Set<AfterTurnPart>) async throws
         -> AfterTurnContext
-    public var meant: @Sendable (_ moment: String, _ meaning: JSONValue) async -> Bool
+    public var meant: @Sendable (_ moment: String, _ meaning: JSONValue, _ answered: String?) async -> Bool
     public var settlePart: @Sendable (_ moment: String, _ part: AfterTurnPart) async throws -> Void
+    public var stillShown: @Sendable (_ memories: [RecalledMemory], _ surface: String) async throws -> [ContextAtomID: String]
+    public var markRecalled: @Sendable (_ moment: String, _ turn: String?, _ session: String, _ surface: String, _ use: RecalledUse) async throws -> Void
     public var lived: @Sendable (_ moment: String) async -> Void
     public var refuse: @Sendable (_ moment: String, _ reason: String) async -> Void
+    public var waiting: @Sendable () async -> [CognitiveLivedMoment]?
     public var unlived: @Sendable () async -> [CognitiveLivedMoment]?
     public var moment: @Sendable (_ moment: String) async -> CognitiveLivedMoment?
 
     public init(
         dataRoot: URL,
-        saveRecovery: @escaping @Sendable (String, JSONValue) async throws -> Void,
+        saveRecovery: @escaping @Sendable (String, JSONValue, String?) async throws -> Void,
         routeAnswer: @escaping @Sendable (String) async throws -> String?,
-        recordAnswer: @escaping @Sendable (String, String) async throws -> Void,
         recordOwed: @escaping @Sendable (CognitiveMomentTurn) async -> String?,
         prepare: @escaping @Sendable (String, AfterTurnOrigin, String, Set<AfterTurnPart>) async throws -> AfterTurnContext,
-        meant: @escaping @Sendable (String, JSONValue) async -> Bool,
+        meant: @escaping @Sendable (String, JSONValue, String?) async -> Bool,
         settlePart: @escaping @Sendable (String, AfterTurnPart) async throws -> Void,
+        stillShown: @escaping @Sendable ([RecalledMemory], String) async throws -> [ContextAtomID: String],
+        markRecalled: @escaping @Sendable (String, String?, String, String, RecalledUse) async throws -> Void,
         lived: @escaping @Sendable (String) async -> Void,
         refuse: @escaping @Sendable (String, String) async -> Void,
+        waiting: @escaping @Sendable () async -> [CognitiveLivedMoment]?,
         unlived: @escaping @Sendable () async -> [CognitiveLivedMoment]?,
         moment: @escaping @Sendable (String) async -> CognitiveLivedMoment?
     ) {
         self.saveRecovery = saveRecovery
         self.routeAnswer = routeAnswer
-        self.recordAnswer = recordAnswer
         self.dataRoot = dataRoot
         self.recordOwed = recordOwed
         self.prepare = prepare
         self.meant = meant
         self.settlePart = settlePart
+        self.stillShown = stillShown
+        self.markRecalled = markRecalled
         self.lived = lived
         self.refuse = refuse
+        self.waiting = waiting
         self.unlived = unlived
         self.moment = moment
     }

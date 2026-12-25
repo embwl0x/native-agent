@@ -30,8 +30,8 @@ public enum MacContactsExecutor {
                 Search text: @ selects email, phone-shaped text selects phone, otherwise name. When several fields are supplied, selection order is \
                 identifier, name, phone, email, query; only one lookup runs.
                 """),
-            "limit": .object(["type": .string("integer"), "minimum": .int(1), "maximum": .int(100),
-                "description": .string("Maximum contacts (1–100; omit for 20).")]),
+            "limit": .object(["type": .string("integer"), "minimum": .int(1),
+                "description": .string("Maximum contacts, at most 100; omit for 20.")]),
         ]),
         "anyOf": .array((searchKinds.map(\.rawValue) + ["query"]).map { .object(["required": .array([.string($0)])]) }),
     ])
@@ -93,16 +93,17 @@ public enum MacContactsExecutor {
     }
 
 
-    @concurrent public static func search(input: [String: JSONValue], context: MacOperationContext) async throws -> JSONValue {
+    @concurrent public static func search(input: [String: JSONValue], context: MacOperationContext, reach: Reach = .mind) async throws -> JSONValue {
         try validateArguments(tool: "contacts_search", input: input)
         let selected = try selectedSearch(input)
-        let limit = input["limit"]?.exactIntegerValue ?? 20
+        let limit = reach.rows(input["limit"]?.exactIntegerValue, usual: 20, most: 100)
         let store = CNContactStore()
         guard SystemPermissionPreflight.status(.contacts) == .granted else {
             return permissionDeniedEnvelope(context: context)
         }
 
-        let readDetails = [CNContactPostalAddressesKey, CNContactBirthdayKey, CNContactRelationsKey, CNContactUrlAddressesKey] as [CNKeyDescriptor]
+        let readDetails = [CNContactPostalAddressesKey, CNContactBirthdayKey, CNContactRelationsKey, CNContactUrlAddressesKey,
+                           CNContactNicknameKey, CNContactSocialProfilesKey] as [CNKeyDescriptor]
         let keys = contactKeys + readDetails
         do {
             let matches: [CNContact]
@@ -118,20 +119,10 @@ public enum MacContactsExecutor {
                 matches = try store.unifiedContacts(matching: CNContact.predicateForContacts(matchingName: selected.text), keysToFetch: keys)
             }
             let bounded = Array(matches.prefix(limit))
-            let serialized = bounded.map { contactJSON($0, includeReadDetails: true) }
-            var result: [String: JSONValue] = [
-                "status": .string("completed"),
-                "count": .int(Int64(serialized.count)),
-                "total": .int(Int64(matches.count)),
-                "contacts": .array(serialized),
-                "lookup": .string(selected.kind.rawValue),
-            ]
-            if matches.isEmpty {
-                result["message"] = .string("No contact matches \"\(selected.text)\" by \(selected.kind.rawValue).")
-            } else if matches.count > bounded.count {
-                result["message"] = .string("Showing \(bounded.count) of \(matches.count); narrow the query.")
-            }
-            return .object(result)
+            let message = matches.isEmpty ? "I found no match in the Mac contacts I can read."
+                : matches.count > bounded.count ? "Showing \(bounded.count) of \(matches.count); narrow the query." : nil
+            return try ContactsAnswer(contacts: bounded.map { ContactCard($0) }, count: bounded.count, total: matches.count,
+                lookup: selected.kind.rawValue, message: message).answer()
         } catch {
             return failedEnvelope(error: error, context: context)
         }
@@ -210,17 +201,10 @@ public enum MacContactsExecutor {
         }
         try store.execute(saveRequest)
 
-        var result: [String: JSONValue] = [
-            "status": .string("completed"),
-            "identifier": .string(mutable.identifier),
-            "action": .string(action),
-            "contact": contactJSON(mutable),
-        ]
-        if identifier.isEmpty, action == "updated" { result["message"] = .string("Updated the one existing contact with this name.") }
-        if sameName.count > 1 { result["message"] = .string("""
-            \(sameName.count) contacts already had this name, so a new one was made; pass identifier to update one.
-            """) }
-        return .object(result)
+        let message: String? = if identifier.isEmpty, action == "updated" { "Updated the one existing contact with this name." }
+            else if sameName.count > 1 { "\(sameName.count) contacts already had this name, so a new one was made; pass identifier to update one." }
+            else { nil }
+        return try ContactCard(mutable).answer(message.map { ["message": .string($0)] } ?? [:])
         } catch {
             return failedEnvelope(error: error, context: context)
         }
@@ -266,12 +250,7 @@ public enum MacContactsExecutor {
             let req = CNSaveRequest()
             req.delete(mutable)
             try store.execute(req)
-            return .object([
-                "status": .string("completed"),
-                "action": .string("deleted"),
-                "identifier": .string(existing.identifier),
-                "name": .string([existing.givenName, existing.familyName].filter { !$0.isEmpty }.joined(separator: " ")),
-            ])
+            return try ReceiptAnswer().answer()
         } catch {
             return failedEnvelope(error: error, context: context)
         }
@@ -282,7 +261,7 @@ public enum MacContactsExecutor {
         let wanted = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !wanted.isEmpty else { return [] }
         return try store.unifiedContacts(matching: CNContact.predicateForContacts(matchingName: wanted), keysToFetch: keys).filter {
-            [$0.givenName, $0.familyName].filter { !$0.isEmpty }.joined(separator: " ").caseInsensitiveCompare(wanted) == .orderedSame
+            ContactCard.name($0).caseInsensitiveCompare(wanted) == .orderedSame
         }
     }
 
@@ -295,54 +274,6 @@ public enum MacContactsExecutor {
             "integration": .string("contacts"),
             "remedy": SystemPermissionPreflight.remedy("contacts") ?? .null,
         ])
-    }
-
-
-    private static func contactJSON(_ contact: CNContact, includeReadDetails: Bool = false) -> JSONValue {
-        let phones: [JSONValue] = contact.phoneNumbers.map { labeled in
-            .object([
-                "label": .string(labelString(labeled.label)),
-                "value": .string(labeled.value.stringValue),
-            ])
-        }
-        let emails: [JSONValue] = contact.emailAddresses.map { labeled in
-            .object([
-                "label": .string(labelString(labeled.label)),
-                "value": .string(labeled.value as String),
-            ])
-        }
-        var row: [String: JSONValue] = [
-            "name": .string([contact.givenName, contact.familyName].filter { !$0.isEmpty }.joined(separator: " ")),
-            "identifier": .string(contact.identifier),
-            "givenName": .string(contact.givenName),
-            "familyName": .string(contact.familyName),
-            "organizationName": .string(contact.organizationName),
-            "phones": .array(phones),
-            "emails": .array(emails),
-        ]
-        guard includeReadDetails else { return .object(row) }
-        func labeled(_ label: String?, _ raw: String) -> JSONValue? {
-            let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !value.isEmpty else { return nil }
-            return .object(["label": .string(labelString(label)), "value": .string(value)])
-        }
-        if contact.isKeyAvailable(CNContactPostalAddressesKey) {
-            let addresses = contact.postalAddresses.compactMap { labeled($0.label, CNPostalAddressFormatter.string(from: $0.value, style: .mailingAddress)) }
-            if !addresses.isEmpty { row["postalAddresses"] = .array(addresses) }
-        }
-        if contact.isKeyAvailable(CNContactBirthdayKey), let birthday = contact.birthday, let month = birthday.month, let day = birthday.day {
-            let year = birthday.year.map { String(format: "%04d", $0) } ?? "-"
-            row["birthday"] = .string(year + String(format: "-%02d-%02d", month, day))
-        }
-        if contact.isKeyAvailable(CNContactRelationsKey) {
-            let relations = contact.contactRelations.compactMap { labeled($0.label, $0.value.name) }
-            if !relations.isEmpty { row["contactRelations"] = .array(relations) }
-        }
-        if contact.isKeyAvailable(CNContactUrlAddressesKey) {
-            let urls = contact.urlAddresses.compactMap { labeled($0.label, NativeAppSecretRedactor.redactText($0.value as String)) }
-            if !urls.isEmpty { row["urlAddresses"] = .array(urls) }
-        }
-        return .object(row)
     }
 
 
@@ -412,10 +343,5 @@ public enum MacContactsExecutor {
         case "icloud": return CNLabelEmailiCloud
         default: return label
         }
-    }
-
-    private static func labelString(_ raw: String?) -> String {
-        guard let raw, !raw.isEmpty else { return "other" }
-        return CNLabeledValue<NSString>.localizedString(forLabel: raw)
     }
 }

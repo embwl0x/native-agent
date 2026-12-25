@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentShared
 import SwiftUI
 import UIKit
-// Blueprint: | `PhonePlaces.swift` | Opt-in places and pairing-bound outbox; per-observation admission errors and receipt-driven delivery |
+// Blueprint: | `PhonePlaces.swift` | Opt-in places and the letters of arriving and leaving; each is kept until the zone no longer holds it, which is the Mac having taken it |
 
 @MainActor
 @Observable
@@ -59,6 +59,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         let event: PhonePlaceEvent
         let pairing: String
         var envelope: BridgeMessage?
+        var laid: Date?
     }
     private struct State: Codable, Sendable, Equatable {
         var places: [Place] = []
@@ -70,9 +71,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     private(set) var alwaysAllowed = false
     private var state = State()
     private let storage = MobileLocalStorage()
-    @ObservationIgnored private var mutationTask: Task<State, Error>?
-    @ObservationIgnored private var mutationGeneration = 0
-    @ObservationIgnored private var appliedMutationGeneration = 0
+    @ObservationIgnored private var mutationTask: Task<Void, Error>?
     private var available = false
     @ObservationIgnored private(set) var restorationTask: Task<Void, Never>?
     private let file = URL.applicationSupportDirectory.appendingPathComponent("phone-places.json")
@@ -137,27 +136,17 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
     private func save(_ change: @escaping (inout State) throws -> Void) async throws {
         guard available else { throw DeviceSyncError.underlying(message: "Places storage is unavailable.") }
         let previous = mutationTask
-        let base = state
-        mutationGeneration += 1
-        let generation = mutationGeneration
         let task = Task {
-            var next = try await previous?.value ?? base
-            let before = next
+            _ = await previous?.result
+            var next = state
             try change(&next)
-            if next == before { return next }
+            guard next != state else { return }
             try await storage.checkpoint(next, to: file)
-            return next
+            state = next
+            if places != next.places { places = next.places }
         }
         mutationTask = task
-        defer { if mutationGeneration == generation { mutationTask = nil } }
-        let next = try await task.value
-        guard generation > appliedMutationGeneration else { return }
-        appliedMutationGeneration = generation
-        guard next != state else { return }
-        for pending in state.pending where !next.pending.contains(where: { $0.event.id == pending.event.id }) {
-            iCloudBridge.shared.retireDelivery(for: pending.event.id)
-        }
-        state = next; places = next.places
+        try await task.value
     }
 
     func addHere(name: String, id: UUID) async throws -> Place {
@@ -232,7 +221,7 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         do {
             try await save { state in
                 guard let index = state.places.firstIndex(where: { $0.id == id }) else { throw PhoneLocalSetting.failure("This place is no longer saved.") }
-                try authority.check(raising: enabled && !state.places[index].enabled)
+                try authority.checkMutation(String(state.places[index].enabled), raising: enabled && !state.places[index].enabled)
                 state.places[index].enabled = enabled
                 state.places[index].inside = nil
                 state.places[index].pairing = enabled ? pairing : nil
@@ -260,11 +249,11 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         guard available else { return }
         guard reconcileTask == nil else { return }
         reconcileTask = Task {
-            defer { reconcileTask = nil }
             while reconcileAgain {
                 reconcileAgain = false
                 await reconcile()
             }
+            reconcileTask = nil
             PhoneSenses.shared.wake()
             await publish()
         }
@@ -350,10 +339,13 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
         publishing = true
         defer { publishing = false }
-        for pending in state.pending.filter({ !iCloudBridge.shared.isAwaitingMacAcceptance($0.event.id) }).prefix(8) {
+        var blocked: Set<String> = []
+        while let pending = state.pending.first(where: { $0.laid == nil && !blocked.contains($0.event.placeID) }) {
             guard pending.pairing == AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) else { return }
-            guard state.pending.contains(where: { $0.event.id == pending.event.id }),
-                  state.places.contains(where: { $0.id == pending.event.placeID && $0.enabled }) else { continue }
+            guard state.places.contains(where: { $0.id == pending.event.placeID && $0.enabled }) else {
+                blocked.insert(pending.event.placeID)
+                continue
+            }
             do {
                 _ = try await iCloudBridge.shared.sendChatMessage(id: pending.event.id,
                     text: String(decoding: try JSONEncoder().encode(pending.event), as: UTF8.self),
@@ -370,28 +362,33 @@ final class PhonePlaces: NSObject, @preconcurrency CLLocationManagerDelegate {
                             }
                         }
                     })
+                let laid = Date()
+                try await save { state in
+                    if let index = state.pending.firstIndex(where: { $0.event.id == pending.event.id }) { state.pending[index].laid = laid }
+                }
             } catch {
-                if error is DeviceSyncSendOutcomeUnknown { iCloudBridge.shared.retireDelivery(for: pending.event.id) }
-                errorMessage = "Place events are waiting to sync: \(error.localizedDescription)"; return
+                blocked.insert(pending.event.placeID)
+                errorMessage = "Place events are waiting to sync: \(error.localizedDescription)"
             }
         }
     }
 
-    func ownsDelivery(_ id: String) -> Bool {
-        state.pending.contains { $0.event.id == id }
+    func settle(_ held: PhoneHand.Hold, readFrom began: Date) async {
+        let pairing = AgentNameCache.fingerprint(held.secret)
+        do {
+            let taken = Set(try state.pending.filter { pending in
+                guard pending.pairing == pairing, let laid = pending.laid, laid < began else { return false }
+                return try held.store.thing(ZoneName.letter(pending.event.id)) == nil
+            }.map(\.event.id))
+            guard !taken.isEmpty else { return }
+            try await save { $0.pending.removeAll { taken.contains($0.event.id) } }
+        } catch { errorMessage = "What the Mac took could not be saved: \(error.localizedDescription)" }
     }
 
-    func acceptDelivery(_ id: String) async -> Bool {
-        await restorationTask?.value
-        guard ownsDelivery(id) else { return true }
-        do {
-            try await save { $0.pending.removeAll { $0.event.id == id } }
-            Task { await publish() }
-            return true
-        } catch {
-            errorMessage = "Place acceptance could not be saved: \(error.localizedDescription)"
-            return false
-        }
+    func lettersAreGone() async {
+        guard state.pending.contains(where: { $0.laid != nil }) else { return }
+        do { try await save { state in for index in state.pending.indices { state.pending[index].laid = nil } } }
+        catch { errorMessage = "Place events are waiting to sync: \(error.localizedDescription)" }
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {

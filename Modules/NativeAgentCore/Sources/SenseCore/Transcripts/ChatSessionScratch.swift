@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ChatSessionScratch.swift` | Locked conversation scratch and one private working-memory slot; off-disk backup only |
+// Blueprint: | `ChatSessionScratch.swift` | Locked conversation scratch and one private working-memory slot; a damaged file is kept beside the next write; off-disk backup only |
 
 public enum ChatSessionScratch {
     private static let workingMemoryKey = "__private_working_memory"
@@ -22,8 +22,7 @@ public enum ChatSessionScratch {
         let bytes: Data
         do { bytes = try Data(contentsOf: path(dataRoot: dataRoot, sessionID: sessionID)) }
         catch CocoaError.fileReadNoSuchFile { return [:] }
-        let raw = try JSONValue.parse(bytes)
-        guard case .object(let scratch) = raw else { throw CocoaError(.fileReadCorruptFile) }
+        guard case .object(let scratch)? = try? JSONValue.parse(bytes) else { throw CocoaError(.fileReadCorruptFile) }
         return scratch
     }
 
@@ -51,10 +50,13 @@ public enum ChatSessionScratch {
         guard NativeAgentChatSessionID.isSafePathComponent(sessionID) else { throw CocoaError(.fileWriteInvalidFileName) }
         let path = path(dataRoot: dataRoot, sessionID: sessionID)
         let changed = try CredentialFileLock.tryWithLock(path) {
-            var root = try contents(dataRoot: dataRoot, sessionID: sessionID)
-            guard root[key] != value else { return false }
+            var root: [String: JSONValue] = [:], damaged = false
+            do { root = try contents(dataRoot: dataRoot, sessionID: sessionID) }
+            catch CocoaError.fileReadCorruptFile { damaged = true }
+            guard damaged || root[key] != value else { return false }
             root[key] = value
-            try DurableFiles.writeDataAtomicDurable(try JSONValue.object(root).serializedData(pretty: true), to: path)
+            try DurableFiles.writeDataAtomicDurable(try JSONValue.object(root).serializedData(pretty: true), to: path,
+                replacingDamaged: damaged)
             return true
         }
         guard changed != nil else {

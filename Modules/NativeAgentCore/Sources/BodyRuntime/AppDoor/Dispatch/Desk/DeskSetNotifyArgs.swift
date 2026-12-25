@@ -16,7 +16,7 @@ struct DeskSetNotifyArgs: DoorArgs {
     let cooldown: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        handle = try door.string(DeskUpdateItemArgs.handleField)!
+        handle = try door.thingID(DeskUpdateItemArgs.handleField)!
         level = try door.string(Self.levelField)!
         on = try door.string(Self.onField)
         cooldown = try door.string(Self.cooldownField)

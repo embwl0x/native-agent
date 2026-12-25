@@ -25,6 +25,22 @@ extension DoorPipeline {
         if turn.doorPreview == nil, try !CanonicalToolNameDispatcher.readsInboxOrAnswersApproval(tool: tool, input: input, turn: turn) {
             turn.messageDecisionCalls?.noteOtherCallStarted()
         }
+        var invocation = invocation
+        if CanonicalToolNameDispatcher.canonical(tool) == "app" {
+            if let run = turn[Hand.Run.self], input["action"]?.stringValue.map(ToolNameAliases.actionKey) == run.hand.verb {
+                let body = run.reachingBody(input, turn: turn)
+                invocation[Hand.Body.self] = true
+                do {
+                    let receipt = try await dispatchWithWorkspacePorts(turn: body.turn, invocation: invocation, tool: tool, input: body.call, surface: surface)
+                    run.reached(body.call, receipt)
+                    return receipt
+                } catch {
+                    run.reached(body.call, ChatToolOutcome.failure(error: error, tool: tool))
+                    throw error
+                }
+            }
+            invocation[Hand.Run.self] = try hand(before: input, turn: turn, invocation: invocation)
+        }
         return try await dispatchWithWorkspacePorts(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
     }
 
@@ -38,13 +54,20 @@ extension DoorPipeline {
             var turn = turn
             if CanonicalToolNameDispatcher.canonical(tool) == "app", let id = input["action"]?.stringValue,
                let resolved = try await AppActions.resolvedAction(id, dataRoot: dataRoot, turn: turn) {
+                if invocation[Hand.Run.self] != nil {
+                    invocation[BoundDoorAction.self] = .init(submitted: submitted, requested: id, actionID: resolved.action.id, tool: resolved.action.tool,
+                        understood: [], plural: nil, previewRead: nil)
+                    return try await dispatchNormalized(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
+                }
                 let schema = resolved.schema
                 guard case .object = schema else {
                     throw ToolFailureError("The action’s argument contract is unavailable.", effects: .none, code: "tool_schema_unavailable")
                 }
                 let given = input["args"]?.objectValue ?? [:]
-                let binding = AppActions.boundArguments(resolved.action, given, schema: schema)
-                let args = AppToolExecutor.normalizedBoundArguments(resolved.action, binding.args, schema: schema, recordShims: false)
+                let binding = try AppActions.boundArguments(resolved.action, given, schema: schema)
+                let pinned = try jobStore.pinningAttempt(resolved.action,
+                    AppToolExecutor.normalizedBoundArguments(resolved.action, binding.args, schema: schema, recordShims: false))
+                let args = try await Projects.resolving(pinned, action: resolved.action, dataRoot: dataRoot, turn: turn, surface: surface)
                 if input["args"]?.objectValue != nil { input["args"] = .object(args) }
                 let plural = !invocation.argumentPreflightOnly && (resolved.action.isFold || resolved.action.readOnly(args: args))
                     ? AppToolExecutor.doorPlural(resolved.action, args, schema: schema) : nil
@@ -58,14 +81,13 @@ extension DoorPipeline {
                     previewRead = resolved.action
                     input.removeValue(forKey: "preview")
                 } else { previewRead = nil }
-                invocation[BoundDoorAction.self] = .init(submitted: submitted, requested: id, actionID: resolved.action.id,
+                invocation[BoundDoorAction.self] = .init(submitted: submitted, requested: id, actionID: resolved.action.id, tool: resolved.action.tool,
                     understood: binding.understood, plural: plural, previewRead: previewRead)
             }
             return try await dispatchNormalized(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
         }
         if case .object(let fields) = result,
-           fields["tool"] == .string("browser.chrome_close_tab"), fields["tabClosed"] == .bool(true),
-           case .int(let tab)? = fields["tabId"],
+           fields["tab_closed"] == .bool(true), case .int(let tab)? = fields["tab_id"],
            let scope = turn.verifiedSessionID ?? policy.verifiedSessionId, !scope.isEmpty {
             await AgentWorkspaceNavigation.shared.forgetTab(tab: tab,
                 key: dataRoot.standardizedFileURL.path + "\u{0}" + scope)
@@ -102,14 +124,7 @@ extension DoorPipeline {
                                              parametersJSON: tool.schema.parametersJSON)
                     }
                     let verbs = Set(answered.map(\.name))
-                    var operation = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: self.jobStore)
-                    operation.readWorkCatalog = { arguments in
-                        if let refusal = await AgentScreen.ownAppRefusal(tool: "app", input: arguments) { return refusal }
-                        let scoped = ChatToolSessionInjection.apply(toolName: "app", input: arguments, sessionId: scope)
-                        var look = turn
-                        look[AgentWorld.IndependentCatalog.self] = true
-                        return try await self.dispatch(tool: "app", input: scoped, surface: surface, turn: look, invocation: invocation)
-                    }
+                    let operation = ChatWorkspaceBinding.operation(turn: turn, invocation: invocation, jobs: self.jobStore)
                     let result = try await AgentWorkspaceReadiness.withSnapshot(workspace: operation,
                         dataRoot: dataRoot) { workspace in
                       try await AgentWorkspace.dispatch(workspace: workspace, input: arguments, scope: scope, dataRoot: dataRoot,
@@ -182,9 +197,10 @@ extension DoorPipeline {
         if CanonicalToolNameDispatcher.canonical(tool) == "wait" {
             for key in ["agent", "conversation"] where input[key].map(blank) == true { input.removeValue(forKey: key) }
         }
-        let awaitsLines = tool == "agent_read" && input["await_jobs"].map(blank) == false
-        let readWait = tool == "agent_read" && !awaitsLines ? input.removeValue(forKey: "wait_seconds") : nil
-        let waitsOnRead: Bool = switch readWait { case .int(let n)?: (1...300).contains(n); default: false }
+        let awaitsJobs = tool == "agent_read" && (input["await_jobs"].map(blank) == false
+            || input["job"].map(blank) == false && input["wait_seconds"].map(blank) == false)
+        let readWait = tool == "agent_read" && !awaitsJobs ? input.removeValue(forKey: "wait_seconds") : nil
+        let asked = AskedWait(readWait, least: 1, longest: 300), waitsOnRead = asked != nil
         if let readWait, readWait != .null, !waitsOnRead {
             throw ToolFailureError("wait_seconds must be an integer from 1 to 300.", argumentPath: "wait_seconds",
                                    accepted: "app {action:\"agent.read\",args:{agent:\"<contact>\",wait_seconds:60}}", effects: .none)
@@ -208,12 +224,13 @@ extension DoorPipeline {
                 return try await dispatchExact(turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
             }
             var named = try namingSavedContact(invocation: invocation, "agent_read", input)
-            if waitsOnRead { named["seconds"] = readWait }
-            return try await AgentConversationSession.waitForReply(turn: turn, mac: invocation.macContext(dataRoot: dataRoot),
+            if let asked { named["seconds"] = .int(Int64(asked.seconds)) }
+            let answer = try await AgentConversationSession.waitForReply(turn: turn, mac: invocation.macContext(dataRoot: dataRoot),
                 conversation: invocation.conversation, input: named, scope: scope, dataRoot: dataRoot, admit: waitsOnRead) { tool, input, turn, conversation, mac in
                 try await self.dispatchNormalized(turn: turn, invocation: invocation.serving(conversation: conversation).serving(mac: mac),
                     tool: tool, input: input, surface: surface)
             }
+            return asked?.telling(answer) ?? answer
         }
         let exactExchange = tool == "agent_read" && input["exchange"]?.nonblankString != nil
         let contactCall = (!invocation.internalRead || exactExchange) && !invocation.dryRun
@@ -228,8 +245,8 @@ extension DoorPipeline {
                         invocation: invocation.serving(conversation: conversation.internalRead).serving(mac: mac))
                 }
         }
-        if contactCall, awaitsLines || (tool != "agent_message" && input["job"]?.nonblankString != nil) {
-            let scope = awaitsLines ? "the conversation that started these lines" : "a verified conversation"
+        if contactCall, awaitsJobs || (tool != "agent_message" && input["job"]?.nonblankString != nil) {
+            let scope = awaitsJobs ? "the conversation that gave out the work" : "a verified conversation"
             throw ToolFailureError("This call has no conversation. Retry from \(scope). No job was read, changed or stopped.",
                 argumentPath: "context", accepted: scope, effects: .none, code: "conversation_required", status: .refused)
         }

@@ -17,5 +17,4 @@ public struct SecurityCenterStatus: Codable, Sendable, Equatable {
     public var trustedOrigins: Int
     public var auditReceiptsPath: String
     public var flags: [SecurityStatusFlag]
-    public var recentReceipts: [SecurityReceiptSummary]
 }

@@ -80,7 +80,7 @@ public enum AgentConversationRouting {
         let sending = tool == "agent_message"
         let allowed: Set<String> = sending
             ? ["agent", "text", "conversation_id", "message_id", "expects_reply", "session_id", "__session_id"]
-            : ["agent", "conversation_id", "message_id", "limit", "offset", "session_id", "__session_id"]
+            : ["agent", "conversation_id", "message_id", "limit", "offset", "cursor", "session_id", "__session_id"]
         let agent = try string(input["agent"], field: "agent", maximum: 180)
         if agent.hasPrefix("peer:") {
             guard UUID(uuidString: String(agent.dropFirst(5))) != nil else { throw invalid("peer reference must contain a UUID.") }
@@ -106,17 +106,19 @@ public enum AgentConversationRouting {
             args["question"] = .string(text)
             return Route(tool: "bot_ask", input: args, agent: canonical)
         }
-        guard input["offset"] == nil else { throw invalid("Bot shelf pagination uses an opaque cursor; offset is unsupported.") }
+        guard input["offset"] == nil else { throw invalid("A helper's replies read on with cursor; offset is unsupported.") }
         if let message {
             guard let id = UUID(uuidString: message) else { throw invalid("A bot message_id must be the exact returned shelf entry UUID.") }
-            guard input["limit"] == nil else { throw invalid("limit does not apply to an exact bot message.") }
+            guard input["limit"] == nil, input["cursor"] == nil else { throw invalid("limit and cursor do not apply to an exact bot message.") }
             args["id"] = .string(id.uuidString)
             args["bot_id"] = .string(botID.uuidString)
             return Route(tool: "shelf_entry", input: args, agent: canonical)
         }
-        if let limit = input["limit"] {
+        let cursor = try optionalString(input["cursor"], field: "cursor", maximum: 4_096)
+        if input["limit"] != nil || cursor != nil {
             args["id"] = .string(botID.uuidString)
-            args["limit"] = try integer(limit, field: "limit", range: 1...100)
+            args["limit"] = try input["limit"].map { try integer($0, field: "limit", range: 1...Int64(Int32.max)) }
+            args["cursor"] = cursor.map(JSONValue.string)
             return Route(tool: "shelf_read", input: args, agent: canonical)
         }
         args["bot_id"] = .string(botID.uuidString)
@@ -128,8 +130,9 @@ public enum AgentConversationRouting {
         if case .object(let receipt) = result { object = receipt }
         else { object = ["result": result] }
         if object["agent"] == nil { object["agent"] = .string(route.agent) }
-        if route.tool == "bot_ask", object["reply"] == nil {
-            object["reply"] = object["answer"]
+        if route.tool == "bot_ask" {
+            if object["reply"] == nil { object["reply"] = object["answer"] }
+            object["entry_id"] = object.removeValue(forKey: "id")
         }
         if object["conversation_id"] == nil {
             if route.agent.hasPrefix("bot:") { object["conversation_id"] = .string(route.agent) }

@@ -21,23 +21,29 @@ private enum QueryUserMessagePart: NativeAgentCore.TurnPart { static let unset: 
 private enum RequestedServiceTierPart: NativeAgentCore.TurnPart { static let unset: String? = nil }
 private enum AdmissionTokenPart: NativeAgentCore.TurnPart { static let unset: UUID? = nil }
 
+struct ResumedRows: Sendable {
+    var asked = false
+    var moved = false
+    var dispatches: [Result<TurnEngine.SavedDispatch, any Error>] = []
+}
+
 public struct ChatTurnWork: Sendable {
     package var deadlines: OperationDeadlines {
         get { toolInvocation.deadlines }
         set { toolInvocation.deadlines = newValue }
     }
     var checkpoint: TurnCheckpointWriter?
-    var resumedRows: [HistoryChatMessage] = []
+    var resumed = ResumedRows()
     var journal: DeskContinuationTurn? {
         get { toolInvocation.deskContinuation }
         set { toolInvocation.deskContinuation = newValue }
     }
     var senseReads: SenseTurnReads?
     var preparedContext: ContextPreparedTurn?
+    var imageRound: LocalToolImage.Round?
     var imageSink: LocalToolImage.Sink?
     var handsBack = false
     var admissionOnly = false
-    var rehearsingContext = false
     var authoredCall: (tool: String, perform: @Sendable () async throws -> JSONValue)? {
         get { toolInvocation.authoredCall }
         set { toolInvocation.authoredCall = newValue }
@@ -99,14 +105,6 @@ extension Turn {
         set { self[RequestedServiceTierPart.self] = newValue }
     }
 
-    func admitting(model: String?? = nil, provider: String?? = nil,
-        reasoningEffort: String?? = nil, serviceTier: String?? = nil) -> Turn {
-        guard let model = model ?? admission?.model,
-              let provider = provider ?? admission?.provider else { return with(\.admission, nil) }
-        return with(\.admission, ModelAdmission(provider: provider, model: model,
-            reasoningEffort: reasoningEffort ?? admission?.reasoningEffort,
-            serviceTier: serviceTier ?? admission?.serviceTier))
-    }
     public var resumingCheckpoint: TurnCheckpoint? {
         get { self[ResumingCheckpointPart.self] }
         set { self[ResumingCheckpointPart.self] = newValue }

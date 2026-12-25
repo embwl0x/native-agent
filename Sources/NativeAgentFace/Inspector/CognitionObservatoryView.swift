@@ -5,6 +5,7 @@ import NativeAgentShared
 struct CognitionObservatoryView: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+    @Environment(\.pageHeadScrolls) private var headScrolls
     @State private var feedback: String?
     @State private var activityTarget: ActivityTarget?
     private var session: FacePageSession { appModel.pageSessions.page("cognition") }
@@ -17,11 +18,12 @@ struct CognitionObservatoryView: View {
 
     var body: some View {
         let face = snapshot?.status == .ready ? snapshot?.face : nil
+        let header = AlivePageHeader(title: face?.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Cognition", line: face?.line, wrapsLine: true)
         VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
-            AlivePageHeader(title: face?.title.flatMap { $0.isEmpty ? nil : $0 } ?? "Cognition", line: face?.line, wrapsLine: true)
-                .pageColumn()
+            if !headScrolls { header.pageColumn() }
             ScrollView {
                 VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
+                    if headScrolls { header }
                     if let snapshot {
                         FaceView(snapshot: snapshot, title: "Cognition", header: false,
                                  door: appModel.pageDoor(page: "cognition", open: open), session: session)
@@ -33,10 +35,10 @@ struct CognitionObservatoryView: View {
                 .padding(.bottom, quietOffscreenRead ? NativeAgentSpacing.section : NativeAgentSpacing.pageTop)
                 .pageColumn()
             }
-            .pageScrollColumn()
+            .pageRoom()
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: [.top, .bottom])
         }
-        .padding(.top, TodayMetrics.topPadding)
+        .padding(.top, headScrolls ? NativeAgentSpacing.sm : TodayMetrics.topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .faceObservation(.key(.page("cognition")))
         .pageSheet(item: $activityTarget) { target in

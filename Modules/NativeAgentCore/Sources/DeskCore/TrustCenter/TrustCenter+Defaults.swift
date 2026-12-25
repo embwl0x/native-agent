@@ -12,11 +12,6 @@ extension TrustCenter {
         policy.filePolicy?.requireBackupBeforeWrite ?? defaultRequireBackupBeforeWrite
     }
 
-    package nonisolated static func inboxEnabled(in policy: [String: JSONValue]) -> Bool {
-        if case .bool(let enabled)? = policy["inboxPolicy"]?.objectValue?["enabled"] { return enabled }
-        return defaultInboxEnabled
-    }
-
     nonisolated func loadTypedPolicyChecked() throws -> TrustPolicy {
         try TrustPolicy(policyObject: loadAuthorizationSnapshotChecked().policy)
     }
@@ -64,7 +59,7 @@ extension TrustCenter {
             "vault_enabled": .bool(true),
             "vault_require_encryption": .bool(true),
         ])
-        policy["inboxPolicy"] = .object(["enabled": .bool(Self.defaultInboxEnabled)])
+        policy["inboxPolicy"] = .object(["enabled": .bool(Self.defaultInboxEnabled), "onReturn": .bool(false), "revision": .string("")])
         policy["macControlPolicy"] = .object(Self.defaultMacControlPolicy)
         policy["securityPolicy"] = .object([
             "signedRemoteCommandsRequired": .bool(true),

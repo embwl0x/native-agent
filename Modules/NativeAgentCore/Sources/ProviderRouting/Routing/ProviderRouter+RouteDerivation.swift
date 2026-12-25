@@ -13,12 +13,20 @@ extension ProviderRouter {
         configCache: ProviderConfigCache?,
         revision: Double = 0, preview: Bool = false
     ) throws -> ProviderRoutingSnapshot {
+        var choices = surfaces, accounts = activeProviders
+        let pin = choices.removeValue(forKey: "telegram")?.objectValue
+        let account = accounts.removeValue(forKey: "telegram")
         let inputs = prepareRoutingSnapshot(
-            surfaces: surfaces, activeProviders: activeProviders, soleConnectedRoute: soleConnectedRoute,
+            surfaces: choices, activeProviders: accounts, soleConnectedRoute: soleConnectedRoute,
             configCache: configCache, preview: preview
         )
         let groups = resolveRoutingGroups(inputs)
-        return resolveSurfaceRoutes(inputs, groups: groups, revision: revision)
+        let chat = groups.chatTuple
+        let model = pin?["model"]?.stringValue.trimmedNonEmpty ?? chat.model
+        let effort = pin?["reasoningEffort"]?.stringValue.trimmedNonEmpty?.lowercased() ?? chat.effort
+        let tier = pin?["serviceTier"]?.stringValue.trimmedNonEmpty?.lowercased() ?? chat.serviceTier
+        let previous = CanonicalTuple(model: model, effort: effort, serviceTier: tier, provider: account ?? chat.provider)
+        return resolveSurfaceRoutes(inputs, groups: groups, revision: revision, telegramPinDiffers: previous != chat)
     }
 
     private final class RoutingSnapshotInputs {
@@ -28,15 +36,14 @@ extension ProviderRouter {
         let retiredPickSurfaces: Set<String>
         let unusablePicks: [String: String]
         let chatRoute: String?
-        let savedDefaults: [String: SavedProviderDefault]
-        let offeredModels: [String: [String]]
+        let savedDefaults: [String: String]
 
         init(
             saved: (JSONValue, JSONValue, JSONValue, [String: String]),
             effective: (JSONValue, JSONValue, JSONValue, [String: String]),
             catalogs: ([String: [CodexAccountModelCatalog.Model]], [ProviderModelInfo]?, [String: String]),
             retiredPickSurfaces: Set<String>, unusablePicks: [String: String], chatRoute: String?,
-            savedDefaults: [String: SavedProviderDefault], offeredModels: [String: [String]]
+            savedDefaults: [String: String]
         ) {
             self.saved = saved
             self.effective = effective
@@ -45,7 +52,6 @@ extension ProviderRouter {
             self.unusablePicks = unusablePicks
             self.chatRoute = chatRoute
             self.savedDefaults = savedDefaults
-            self.offeredModels = offeredModels
         }
     }
 
@@ -55,42 +61,44 @@ extension ProviderRouter {
     ) -> RoutingSnapshotInputs {
         let surfacesFile = JSONValue.object(surfaces)
         let (parsedSurfaceModels, parsedSurfaceEfforts, parsedSurfaceServiceTiers) = Self.parseSurfacesFile(surfacesFile)
+        let account = CodexAccountModelCatalog(dataRoot: dataRoot, preview: preview)
+        let accountCatalogs = ["codex": account.models(providerID: "codex"), "openai_oauth_direct": account.models(providerID: "openai_oauth_direct")]
+        let moonshot = catalogRows("moonshot")
+        let openRouter = catalogRows("openrouter")
         var catalogFaults: [String: String] = [:]
         for route in Set(activeProviders.values).union(soleConnectedRoute.map { [$0] } ?? []) {
             if CodexAccountModelCatalog.isAccountBackedProvider(route),
-               let fault = CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot, preview: preview) {
+               let fault = account.fault {
                 catalogFaults[route] = fault
             }
-            if Self.normalizeProviderId(route) == "moonshot", let fault = MoonshotModelCatalog.cacheFault(dataRoot: dataRoot) {
+            if Self.normalizeProviderId(route) == "moonshot", let fault = moonshot.fault {
                 catalogFaults[route] = fault
             }
-            if Self.normalizeProviderId(route) == "openrouter", let fault = OpenRouterModelCatalog.cacheFault(dataRoot: dataRoot) {
+            if Self.normalizeProviderId(route) == "openrouter", let fault = openRouter.fault {
                 catalogFaults[route] = fault
             }
         }
-        let accountCatalogs = CodexAccountModelCatalog.chatGPTOAuthCatalogs(dataRoot: dataRoot, preview: preview)
-        let openRouterCatalog = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)
+        let openRouterCatalog = openRouter.fault == nil ? openRouter.rows : nil
         var cachedModelIDs = accountCatalogs.mapValues { Set($0.map { $0.id.lowercased() }) }
-        if let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot) {
-            cachedModelIDs["moonshot"] = Set(moonshotModels.map { $0.id.lowercased() })
+        if moonshot.fault == nil {
+            cachedModelIDs["moonshot"] = Set(moonshot.rows.map { $0.id.lowercased() })
         }
         let retiredCandidates = Self.surfacesWithRetiredPicks(
             parsedSurfaceModels, accountModels: cachedModelIDs, dataRoot: dataRoot
         ) {
             [weak self] surface, model in
-            activeProviders[surface]
-                ?? activeProviders["chat"]
+            ProviderSurfaceGroups.savedProvider(for: surface, in: activeProviders)
                 ?? self?.inferProviderForModel(model)
         }
         let retiredPickSurfaces = Set(retiredCandidates.filter {
-            let route = activeProviders[$0] ?? activeProviders["chat"] ?? soleConnectedRoute
+            let route = ProviderSurfaceGroups.savedProvider(for: $0, in: activeProviders) ?? soleConnectedRoute
             return route.flatMap { catalogFaults[$0] } == nil
         })
         var unusablePicks: [String: String] = [:]
         if case .object(let parsed) = parsedSurfaceModels {
             for surface in retiredPickSurfaces {
                 guard case .string(let unusable)? = parsed[surface] else { continue }
-                let route = activeProviders[surface] ?? activeProviders["chat"]
+                let route = ProviderSurfaceGroups.savedProvider(for: surface, in: activeProviders)
                 if let route, FirstPartyModelCatalog.routeListsUnrunnable(unusable, providerID: route, dataRoot: dataRoot) {
                     unusablePicks[surface] = """
                         \(FirstPartyModelDiscovery.providerName(route)) lists \(unusable), but this build does not know how to run it, so an \
@@ -113,29 +121,33 @@ extension ProviderRouter {
             $0.key == "chat" || !retiredPickSurfaces.contains($0.key)
         }
         let chatRoute = activeProviders["chat"] ?? soleConnectedRoute
-        let savedDefaults = savedProviderDefaults(
-            for: Set(activeProviders.values).union(chatRoute.map { [$0] } ?? []),
-            cache: configCache
-        )
-        let offeredModels = Dictionary(uniqueKeysWithValues:
-            Set(routesBeforeRetirement.values).union(chatRoute.map { [$0] } ?? []).map { route in
-                (route, modelsForProvider(route, openRouterModels: openRouterCatalog?.map { $0.providerJSON() }, preview: preview)
-                    .compactMap { $0["id"]?.stringValue })
-            })
-        for (surface, route) in activeProviders.merging(chatRoute.map { ["chat": $0] } ?? [:], uniquingKeysWith: { first, _ in first }) {
-            guard Self.stringFrom(parsedSurfaceModels, key: surface) == nil,
-                  case .model(let saved)? = savedDefaults[route] else { continue }
-            let offered = offeredModels[route] ?? []
-            if !offered.isEmpty, !offered.contains(saved), FirstPartyModelCatalog.listedSpelling(saved, providerID: route, dataRoot: dataRoot) == nil {
-                unusablePicks[surface] = "\(saved) isn't offered on \(Self.displayName(for: route)), so an available model must be chosen in Providers."
+        var savedDefaults: [String: String] = [:]
+        var unavailable: [String: String] = [:]
+        for route in Set(routesBeforeRetirement.values).union(chatRoute.map { [$0] } ?? []) {
+            guard let saved = configuredDefaultModel(route, cache: configCache) else { continue }
+            let missing: Bool
+            if let models = accountCatalogs[route] {
+                missing = !models.isEmpty && !models.contains { $0.id == saved }
+            } else if route == "moonshot" {
+                missing = !moonshot.rows.isEmpty && !moonshot.rows.contains { $0.id.caseInsensitiveCompare(saved) == .orderedSame }
+            } else {
+                let models = route == "openrouter" ? openRouter.rows : catalogRows(route, preview: preview).rows
+                missing = !models.isEmpty && !models.contains { $0.id == saved }
+                    && FirstPartyModelCatalog.listedSpelling(saved, providerID: route, dataRoot: dataRoot) == nil
             }
+            if missing { unavailable[route] = saved }
+            else { savedDefaults[route] = saved }
+        }
+        for (surface, route) in activeProviders.merging(chatRoute.map { ["chat": $0] } ?? [:], uniquingKeysWith: { first, _ in first }) {
+            guard Self.stringFrom(parsedSurfaceModels, key: surface) == nil, let saved = unavailable[route] else { continue }
+            unusablePicks[surface] = "\(saved) isn't offered on \(Self.displayName(for: route)), so an available model must be chosen in Providers."
         }
         return RoutingSnapshotInputs(
             saved: (parsedSurfaceModels, parsedSurfaceEfforts, parsedSurfaceServiceTiers, routesBeforeRetirement),
             effective: (surfaceModels, surfaceEfforts, surfaceServiceTiers, activeProviders),
             catalogs: (accountCatalogs, openRouterCatalog, catalogFaults),
             retiredPickSurfaces: retiredPickSurfaces, unusablePicks: unusablePicks, chatRoute: chatRoute,
-            savedDefaults: savedDefaults, offeredModels: offeredModels
+            savedDefaults: savedDefaults
         )
     }
 
@@ -159,11 +171,10 @@ extension ProviderRouter {
         let unusablePicks = inputs.unusablePicks
         let chatRoute = inputs.chatRoute
         let savedDefaults = inputs.savedDefaults
-        let offeredModels = inputs.offeredModels
         let chatModelRaw = Self.stringFrom(surfaceModels, key: "chat")
             ?? (unusablePicks["chat"] != nil
                 ? nil
-                : chatRoute.flatMap { defaultModelForProvider($0, offered: offeredModels[$0] ?? [], savedDefaults: savedDefaults) })
+                : chatRoute.flatMap { savedDefaults[$0] })
             ?? ""
         let chatModel = Self.normalizeModelIdStatic(chatModelRaw)
         let chatEffortRaw = Self.stringFrom(surfaceEfforts, key: "chat")
@@ -187,41 +198,49 @@ extension ProviderRouter {
             models: JSONValue,
             efforts: JSONValue,
             tiers: JSONValue,
-            routes: [String: String]
+            routes: [String: String], base: CanonicalTuple
         ) -> CanonicalTuple? {
             let saved = Self.stringFrom(models, key: surface)
             guard saved != nil || routes[surface] != nil
                 || Self.stringFrom(efforts, key: surface) != nil
                 || Self.stringFrom(tiers, key: surface) != nil else { return nil }
-            let provider = routes[surface] ?? chatRoute
+            let provider = routes[surface] ?? base.provider
             let model = Self.normalizeModelIdStatic(
-                saved ?? (routes[surface] == nil ? chatModel : provider.flatMap { defaultModelForProvider($0, offered: offeredModels[$0] ?? [],
-                    savedDefaults: savedDefaults) } ?? "")
+                saved ?? (routes[surface] == nil ? base.model : provider.flatMap { savedDefaults[$0] } ?? "")
             )
             return CanonicalTuple(
                 model: model,
-                effort: TextNormalization.trimmedLowercased(Self.stringFrom(efforts, key: surface) ?? chatEffort),
+                effort: TextNormalization.trimmedLowercased(Self.stringFrom(efforts, key: surface) ?? base.effort),
                 serviceTier: TextNormalization.trimmedLowercased(
-                    Self.stringFrom(tiers, key: surface) ?? chatServiceTier
+                    Self.stringFrom(tiers, key: surface) ?? base.serviceTier
                 ),
                 provider: provider
             )
         }
-        func savedTuple(for surface: String) -> CanonicalTuple? {
-            tuple(for: surface, models: parsedSurfaceModels, efforts: parsedSurfaceEfforts,
-                  tiers: parsedSurfaceServiceTiers, routes: routesBeforeRetirement)
-        }
         var retiredOverrideSurfaces: Set<String> = []
         var canonicalByGroup: [String: CanonicalTuple] = [:]
         var inconsistentGroups: [String: String] = [:]
-        for group in ProviderSurfaceGroups.all {
+        for group in ProviderSurfaceGroups.routing {
             if group.id == ProviderSurfaceGroups.chat.id {
                 canonicalByGroup[group.id] = chatTuple
                 continue
             }
-            let members = group.surfaces.map(savedTuple)
+            guard let lead = group.surfaces.first else { continue }
+            let parent = ProviderSurfaceGroups.parent(of: lead)
+            if let fault = inconsistentGroups[parent.id], routesBeforeRetirement[lead] == nil {
+                inconsistentGroups[group.id] = fault
+                continue
+            }
+            let base = canonicalByGroup[parent.id] ?? chatTuple
+            let members = group.surfaces.map {
+                tuple(for: $0, models: parsedSurfaceModels, efforts: parsedSurfaceEfforts,
+                      tiers: parsedSurfaceServiceTiers, routes: routesBeforeRetirement, base: base)
+            }
             if members.allSatisfy({ $0 == nil }) {
-                canonicalByGroup[group.id] = chatTuple
+                canonicalByGroup[group.id] = base
+                if parent.surfaces.contains(where: retiredOverrideSurfaces.contains) {
+                    retiredOverrideSurfaces.formUnion(group.surfaces)
+                }
             } else if let first = members.first ?? nil, members.allSatisfy({ $0 == first }) {
                 canonicalByGroup[group.id] = first
                 if group.surfaces.contains(where: retiredPickSurfaces.contains) {
@@ -239,14 +258,13 @@ extension ProviderRouter {
     }
 
     private func resolveSurfaceRoutes(
-        _ inputs: RoutingSnapshotInputs, groups: RoutingGroups, revision: Double
+        _ inputs: RoutingSnapshotInputs, groups: RoutingGroups, revision: Double, telegramPinDiffers: Bool
     ) -> ProviderRoutingSnapshot {
         let (surfaceModels, _, _, activeProviders) = inputs.effective
         let (accountCatalogs, openRouterCatalog, catalogFaults) = inputs.catalogs
         let (chatTuple, retiredOverrideSurfaces, canonicalByGroup, inconsistentGroups) = groups
         let chatRoute = inputs.chatRoute
         let savedDefaults = inputs.savedDefaults
-        let offeredModels = inputs.offeredModels
         var unusablePicks = inputs.unusablePicks
         func supportedEfforts(model: String, route: String?) -> [String]? {
             if Self.normalizeProviderId(route ?? "") == "openrouter" {
@@ -276,7 +294,7 @@ extension ProviderRouter {
                 ? (unusableBlocksFallback
                     ? ""
                     : Self.normalizeModelIdStatic(
-                        route.flatMap { defaultModelForProvider($0, offered: offeredModels[$0] ?? [], savedDefaults: savedDefaults) } ?? ""
+                        route.flatMap { savedDefaults[$0] } ?? ""
                     ))
                 : canonical.model
             var effectiveModel = retiredOverrideSurfaces.contains(surface) ? "" : model
@@ -293,7 +311,7 @@ extension ProviderRouter {
             }
             var effort = canonical.effort
             do {
-                if let route, let fault = catalogFaults[route] {
+                if !effectiveModel.isEmpty, let route, let fault = catalogFaults[route] {
                     throw ProviderRoutingError.configurationFailed(fault)
                 }
                 effort = try Self.normalizeReasoningEffortStatic(
@@ -331,10 +349,13 @@ extension ProviderRouter {
                 pinnedModels[surface] = model
             }
         }
+        unusablePicks["telegram"] = unusablePicks["chat"]
         return ProviderRoutingSnapshot(
             preferences: out,
             activeProviders: resolvedProviders,
             pinnedModels: pinnedModels,
+            pinnedProviders: inputs.saved.routes,
+            telegramPinDiffers: telegramPinDiffers ? true : nil,
             unusablePicks: unusablePicks.merging(mismatchedPicks) { saved, _ in saved },
             revision: revision
         )
@@ -352,29 +373,29 @@ extension ProviderRouter {
     public nonisolated func inferProviderForModel(_ modelId: String) -> String? {
         Self.inferredProviderID(forModel: modelId, dataRoot: dataRoot)
     }
-    public func catalogContextLength(forModel modelID: String, providerID: String) async
-        -> (contextLength: Int?, catalogFailure: String?) {
-        let openRouter = providerID == "openrouter"
-            ? await OpenRouterModelCatalog.modelsWithFreshness(dataRoot: dataRoot) : nil
-        let catalog = catalogRows(providerID, openRouterModels: openRouter?.models)
-        let listed = FirstPartyModelCatalog.listedSpelling(modelID, providerID: providerID, dataRoot: dataRoot) ?? modelID
-        let length = Self.contextLength(of: listed, in: catalog.rows)
-        return (length, catalog.fault ?? openRouter?.failure)
-    }
-    nonisolated func catalogRows(_ providerID: String, openRouterModels: [ProviderModelInfo]? = nil, preview: Bool = false)
-        -> (rows: [[String: JSONValue]], fault: String?) {
-        let fault = switch providerID {
-        case "codex", "openai_oauth_direct": CodexAccountModelCatalog.cacheFault(dataRoot: dataRoot, preview: preview)
-        case "openrouter" where openRouterModels == nil: OpenRouterModelCatalog.cacheFault(dataRoot: dataRoot)
-        case "moonshot": MoonshotModelCatalog.cacheFault(dataRoot: dataRoot)
-        default: String?.none
+    nonisolated func catalogRows(_ providerID: String, preview: Bool = false)
+        -> (rows: [ProviderModelInfo], fault: String?) {
+        if providerID == "openrouter" || providerID == "moonshot" {
+            let openRouter = providerID == "openrouter"
+            let cache = openRouter ? OpenRouterModelCatalog.cache : MoonshotModelCatalog.cache
+            do {
+                guard let catalog = try cache.currentCache(dataRoot: dataRoot) else {
+                    let name = openRouter ? "OpenRouter" : "Moonshot"
+                    return ([], "\(name) model catalog is not available. Refresh its models in Providers.")
+                }
+                return (catalog.models, nil)
+            } catch { return ([], error.localizedDescription) }
         }
-        if let fault { return ([], fault) }
-        let openRouter = providerID == "openrouter"
-            ? openRouterModels ?? OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot) : nil
-        let moonshot = providerID == "moonshot" ? MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot) : nil
-        return (modelsForProvider(providerID, openRouterModels: openRouter?.map { $0.providerJSON() },
-                                  moonshotModels: moonshot?.map { $0.providerJSON() }, preview: preview), nil)
+        if providerID == "codex" || providerID == "openai_oauth_direct" {
+            let account = CodexAccountModelCatalog(dataRoot: dataRoot, preview: preview)
+            return (account.providerModels(providerID: providerID), account.fault)
+        }
+        if FirstPartyModelDiscovery.isLiveRoute(providerID) {
+            let list = FirstPartyModelDiscovery.currentList(route: providerID, dataRoot: dataRoot)
+            return (list.models.map { list.modelInfo($0, route: providerID) }, nil)
+        }
+        guard providerID == TextNormalization.trimmedLowercased(providerID) else { return ([], nil) }
+        return (FirstPartyModelCatalog.models(forProviderID: providerID).map(\.providerModelInfo), nil)
     }
     public nonisolated func checkedCatalogModels(for providerID: String, preview: Bool = false) throws -> [ProviderModelInfo] {
         let catalog = catalogRows(providerID, preview: preview)
@@ -382,24 +403,9 @@ extension ProviderRouter {
         guard !catalog.rows.isEmpty else {
             throw ProviderRoutingError.configurationFailed("\(providerID)'s model catalog is unavailable. Refresh its models in Providers.")
         }
-        return try catalog.rows.map { row in
-            do {
-                return try JSONDecoder().decode(ProviderModelInfo.self, from: JSONEncoder().encode(JSONValue.object(row)))
-            } catch {
-                throw ProviderRoutingError.configurationFailed(
-                    "\(providerID)'s model catalog could not be decoded: \(error.localizedDescription). Refresh its models in Providers.")
-            }
-        }
+        return catalog.rows
     }
 
-    nonisolated static func contextLength(of modelID: String, in rows: [[String: JSONValue]]) -> Int? {
-        let id = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard let row = rows.first(where: {
-            guard case .string(let rowID)? = $0["id"] else { return false }
-            return rowID.lowercased() == id
-        }), case .int(let length)? = row["context_length"], length > 0 else { return nil }
-        return Int(exactly: length)
-    }
     public nonisolated static func inferredProviderID(forModel modelId: String, dataRoot: URL? = nil) -> String? {
         let lower = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower.isEmpty { return nil }
@@ -420,60 +426,15 @@ extension ProviderRouter {
         }
         return nil
     }
-    private nonisolated func defaultModelForProvider(
-        _ providerId: String,
-        offered: [String],
-        savedDefaults: [String: SavedProviderDefault]? = nil
-    ) -> String? {
-        switch savedDefaults?[providerId] ?? configuredDefaultModel(providerId) {
-        case .model(let saved):
-            if offered.isEmpty || offered.contains(saved)
-                || FirstPartyModelCatalog.listedSpelling(saved, providerID: providerId, dataRoot: dataRoot) != nil { return saved }
-            FileHandle.standardError.write(Data(
-                "[provider-routing] \(providerId) no longer offers saved default '\(saved)'; choose a model in the picker\n".utf8
-            ))
+    private nonisolated func configuredDefaultModel(_ providerId: String, cache: ProviderConfigCache?) -> String? {
+        let id = providerId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !id.contains("/") else { return nil }
+        let read = cache?.reads[id] ?? readProviderConfig(id)
+        if let reason = read.unreadable {
+            FileHandle.standardError.write(Data("[provider-routing] keeping the current model: \(reason)\n".utf8))
             return nil
-        case .unreadable(let reason):
-            FileHandle.standardError.write(Data(
-                "[provider-routing] keeping the current model: \(reason)\n".utf8
-            ))
-            return nil
-        case .absent:
-            break
         }
-        return nil
-    }
-    enum SavedProviderDefault {
-        case absent
-        case model(String)
-        case unreadable(String)
-    }
-    private nonisolated func configuredDefaultModel(
-        _ providerId: String,
-        cache: ProviderConfigCache? = nil
-    ) -> SavedProviderDefault {
-        let trimmedId = providerId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedId.isEmpty, !trimmedId.contains("/") else { return .absent }
-        let read = cache?.reads[trimmedId] ?? readProviderConfig(trimmedId)
-        if let reason = read.unreadable { return .unreadable(reason) }
-        guard let object = read.object else { return .absent }
-        for key in ["default_model"] {
-            if let value = object[key] as? String {
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty { return .model(trimmed) }
-            }
-        }
-        return .absent
-    }
-    private nonisolated func savedProviderDefaults(
-        for providerIds: Set<String>,
-        cache: ProviderConfigCache? = nil
-    ) -> [String: SavedProviderDefault] {
-        var out: [String: SavedProviderDefault] = [:]
-        for id in providerIds {
-            out[id] = configuredDefaultModel(id, cache: cache)
-        }
-        return out
+        return (read.object?["default_model"] as? String).trimmedNonEmpty
     }
     nonisolated static func providerCanServeModel(
         _ activeProvider: String,
@@ -490,8 +451,7 @@ public func verifiedContextLength(
     providerID: String?,
     dataRoot: URL? = nil
 ) -> Int? {
-    let model = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    guard !model.isEmpty else { return nil }
+    guard let model = modelId.trimmedNonEmpty else { return nil }
     guard let provider = providerID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
           !provider.isEmpty else { return nil }
     guard provider == "openrouter" || CodexAccountModelCatalog.isAccountBackedProvider(provider)
@@ -499,5 +459,7 @@ public func verifiedContextLength(
     let root = dataRoot ?? PersistenceCore.defaultDataRoot()
     let rows = ProviderRouter(dataRoot: root).catalogRows(provider).rows
     let listed = FirstPartyModelCatalog.listedSpelling(model, providerID: provider, dataRoot: root) ?? model
-    return ProviderRouter.contextLength(of: listed, in: rows)
+    let row = ProviderRouter.listed(listed, provider: provider, in: rows)
+    guard let length = row?.context_length, length > 0 else { return nil }
+    return length
 }

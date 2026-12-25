@@ -1,12 +1,11 @@
 import AppKit
-// Blueprint: | `HUDController+Places.swift` | The places' hold: the card, its places and their peek are one held thing, judged from live state each time something that can change it happens (a pointer move, any press or release, a panel resigning key, the app resigning active, a Space change, a popover, sheet or window closing, a field ending editing, the card or the peek moving, resizing or closing, a display change, the unfold finishing): held while the pointer is on them or on a window, popover or sheet of theirs, and judged afresh at once; otherwise one 0.3 s grace deadline is armed, which on firing closes the places unless the pointer came back, a press is in flight, a field in the peek is being edited, a popover or sheet of theirs or a destination in place on one of them is up, or the pointer is still moving on its way from one toward the other (then it is armed again); places opened with the pointer off the card (an accessibility press) are kept (`placesKept`): no judgment or grace closes them, a place chosen from them becomes the page and folds them; a press outside closes them at once, as does Escape sent to the peek or to a HUD pane with no text in focus and no sheet, never marked text; the controller keeps one stage per pane (`sheets(_:)`): while one holds a destination in place a hover cannot replace the page under it, Escape from any HUD pane but the command palette, which closes itself (never marked text), closes the most recently drawn destination before anything else, and a pane departing closes its destinations first (`departing`); they unfold out of the card and fold back into it on the glide, the peek leaving from the same frame; while Agents or Helpers glide open or shut inside them, the card's window is held at one height owned here (`holdPlaces`): never lower than the surface now plus every moving fold's remaining growth, released only when no fold is moving, so the surface grows and shrinks from the card's edge and the window settles once; inside means inside the surface as drawn (`placesGlass`: the reported frame cut to the card and the unfold), never the room a held window keeps, and any change to that surface clears the Presence pane's cached hit area (`placesReshaped`) |
+import NativeAgentShared
+// Blueprint: | `HUDController+Places.swift` | The places' hold: the card, its places and their peek are one held thing, judged from live state each time something that can change it happens (a pointer move, any press or release, a panel resigning key, the app resigning active, a Space change, a popover, sheet or window closing, a field ending editing, the card or the peek moving, resizing or closing, a display change, the unfold finishing): held while the pointer is on them or on a window, popover or sheet of theirs, and judged afresh at once; otherwise one 0.3 s grace deadline is armed, which on firing closes the places unless the pointer came back, a press is in flight, a field in the peek is being edited, a popover or sheet of theirs or a destination in place on one of them is up, or the pointer is still moving on its way from one toward the other (then it is armed again); places opened with the pointer off the card (an accessibility press) are kept (`placesKept`): no judgment or grace closes them, a place chosen from them becomes the page and folds them; a press outside closes them at once, as does Escape in its turn (`HUDController+Folding.swift`); the controller keeps one stage per pane (`sheets(_:)`), gone with its window: while one holds a destination in place, or the page is folded, a hover cannot replace the page under it, and only a pane that closes ends them; they unfold out of the card and fold back into it on the glide, the peek leaving from the same frame; while Agents or Helpers glide open or shut inside them, or the card's own lines come and go, the card's window is held at one height owned here (`holdPlaces`): never lower than the surface now plus every moving fold's remaining growth, released only when no fold is moving, so the surface grows and shrinks from the card's edge and the window settles once; inside means inside the surface as drawn (`placesGlass`: the reported frame cut to the card and the unfold), never the room a held window keeps, and any change to that surface settles the clicks again in that frame (`placesReshaped`) |
 
 extension HUDController {
-    private static let escapeKey: UInt16 = 53
-    @MainActor private static var stages: [HUDPane: PageSheetStage] = [:]
-
     func togglePlaces() {
         if placesOpen { return closePlaces() }
+        restChat()
         placesKept = over(NSEvent.mouseLocation) == nil
         placesOpen = true
         placesShown = true
@@ -32,7 +31,7 @@ extension HUDController {
             placesShown = placesOpen
             return
         }
-        let animator = HUDPresenceAnimator(on: presence, from: placesUnfold, to: target, apply: { HUDController.shared.placesUnfold = $0 }) {
+        let animator = HUDPresenceAnimator(on: presence, moving: .fold, from: placesUnfold, to: target, apply: { HUDController.shared.placesUnfold = $0 }) {
             let hud = HUDController.shared
             hud.unfolding = nil
             hud.placesUnfold = target
@@ -44,17 +43,20 @@ extension HUDController {
     }
 
     func holdPlaces(_ fold: UUID, growing grow: CGFloat) {
+        let first = placesHolds.isEmpty
         placesHolds[fold] = grow
+        if first { judgeLines() }
         placesHeld = max(placesHeld ?? 0, placesFrame.height + placesHolds.values.reduce(0, +))
     }
 
     func releasePlaces(_ fold: UUID) {
         guard placesHolds.removeValue(forKey: fold) != nil, placesHolds.isEmpty else { return }
         placesHeld = nil
+        judgeLines()
     }
 
     func placesGlass(on panel: HUDPanel) -> NSRect? {
-        guard panel.pane == .presence, placesFrame.height > 0 else { return nil }
+        guard panel.pane == .presence, !panel.lift.away, placesFrame.height > 0 else { return nil }
         var drawn = placesFrame
         if placesShown, placesCard > 0, !HUDMotion.reduceMotion {
             let height = placesCard + (drawn.height - placesCard) * min(max(placesUnfold, 0), 1)
@@ -65,7 +67,8 @@ extension HUDController {
     }
 
     func judgePlaces() {
-        guard placesOpen, !placesKept else { return endGrace() }
+        judgePointer()
+        guard placesOpen, !placesKept, !paletteOpen else { return endGrace() }
         let point = NSEvent.mouseLocation
         if let pane = over(point) {
             lastInside = (point, pane)
@@ -75,37 +78,28 @@ extension HUDController {
     }
 
     func pressed(at point: NSPoint, in window: NSWindow?) {
-        guard placesOpen else { return }
+        guard placesOpen, !paletteOpen else { return }
         guard over(point, in: window) != nil else { return closePlaces() }
         judgePlaces()
     }
 
-    func escape(_ key: UInt16, in window: NSWindow?) -> Bool {
-        guard key == Self.escapeKey, let panel = window as? HUDPanel, panel.pane != .palette, panel.attachedSheet == nil else { return false }
-        let text = panel.firstResponder as? NSTextView
-        if text?.hasMarkedText() == true { return false }
-        if let top = Self.stages.values.compactMap({ $0.top }).max(by: { $0.order < $1.order }) {
-            top.close()
-            return true
-        }
-        guard placesOpen, (panel.pane == .page && peek != nil) || text == nil else { return false }
-        closePlaces()
-        return true
-    }
-
     func sheets(_ pane: HUDPane) -> PageSheetStage {
-        if let stage = Self.stages[pane] { return stage }
+        if let stage = stages[pane] { return stage }
         let stage = PageSheetStage.hud()
-        Self.stages[pane] = stage
+        if pane == .chat { stage.changed = {
+            HUDController.shared.judgeReading()
+        } }
+        if case .own = pane { stage.changed = { HUDController.shared.judgeVisit() } }
+        stages[pane] = stage
         return stage
     }
 
-    func staging(_ pane: HUDPane) -> Bool { Self.stages[pane]?.top != nil }
-
-    func departing(_ pane: HUDPane) { Self.stages[pane]?.closeAll() }
+    func staging(_ pane: HUDPane) -> Bool { stages[pane]?.top != nil }
 
     func placesReshaped() {
-        if let presence = panels[.presence] { presence.touchRect = nil }
+        guard let presence = panels[.presence] else { return }
+        presence.touchRect = nil
+        HUDTouch.shared.sense()
     }
 
     func placesMoved() {
@@ -171,7 +165,7 @@ extension HUDController {
         return [presence, pagePanel]
     }
 
-    private func over(_ point: NSPoint, in window: NSWindow? = nil) -> HUDPane? {
+    func over(_ point: NSPoint, in window: NSWindow? = nil) -> HUDPane? {
         let panes = heldPanels()
         if let panel = panes.first(where: { HUDTouch.solid($0).contains(point) }) { return panel.pane }
         for panel in panes {

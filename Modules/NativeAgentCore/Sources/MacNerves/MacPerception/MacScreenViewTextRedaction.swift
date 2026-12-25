@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacScreenViewTextRedaction.swift` | Shared AX field, legend and caption redaction decisions |
+// Blueprint: | `MacScreenViewTextRedaction.swift` | Shared AX field, legend and label redaction decisions |
 
 public enum MacScreenViewTextRedaction {
     public static let secretFieldLabelTokens: [String] = [
@@ -14,10 +14,10 @@ public enum MacScreenViewTextRedaction {
     public static let secretLabelTokens = secretFieldLabelTokens.filter {
         $0 != "pin code" && $0 != "one-time code"
     } + [
-        "two-factor", "two factor", "one-time", "one time", "otp", "apikey",
+        "two-factor", "two factor", "one-time", "one time", "otp", "totp", "apikey",
         "recovery", "verification code",
         "auth code", "authentication code", "access key", "private key",
-        "pin", "code",
+        "pin", "code", "pincode", "authcode",
         "cvv", "cvc", "csc", "card verification", "card security",
         "seed phrase", "recovery phrase", "seed words", "recovery words",
         "mnemonic", "backup phrase", "secret phrase", "card number",
@@ -96,24 +96,21 @@ public enum MacScreenViewTextRedaction {
     public static func looksLikeSecretLabel(_ raw: String) -> Bool {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !text.isEmpty, text.count <= maxLabelChars else { return false }
-        guard secretLabelTokens.contains(where: { text.contains($0) }) else { return false }
-        let matchedOnlyCode = !secretLabelTokens.contains {
-            $0 != "code" && $0 != "pin" && text.contains($0)
-        }
-        if matchedOnlyCode, codeDisqualifiers.contains(where: { text.contains($0) }) {
-            return false
-        }
-        return true
+        let present = secretLabelTokens.filter { text.contains($0) }
+        guard !present.isEmpty else { return false }
+        let words = captionWords(text)
+        let named = present.filter { $0.count > 4 || captionContainsWord(words, anyOf: [$0, $0 + "s"]) }
+        guard named.allSatisfy({ $0 == "code" || $0 == "pin" }) else { return true }
+        return !named.isEmpty && !codeDisqualifiers.contains { text.contains($0) }
     }
     static func applied(
         to item: MacScreenViewBuilder.VisibleText,
         from node: MacAXNode,
         context: NodeSecretContext
     ) -> MacScreenViewBuilder.VisibleText {
-        let enclosing = enclosingKinds(forNodeAt: item.frame, path: node.path, among: context.enclosingCaptions)
         let verdict: JSONValue? = node.attributes.title != nil
-            ? redactedNodeString(item.text, valueChars: .max, frame: item.frame, under: nil, enclosing: enclosing, context: context)
-            : redactedNodeValue(node.attributes, valueChars: .max, enclosing: enclosing, context: context)
+            ? redactedLegendString(item.text, valueChars: .max, caption: context.caption(for: item.text, of: node))
+            : redactedNodeValue(node.attributes, valueChars: .max, caption: context.caption(at: node.path))
         guard case .object(let object)? = verdict else { return item }
         let reason = object["reason"]?.stringValue ?? "protected_value"
         return MacScreenViewBuilder.VisibleText(text: item.text, frame: item.frame, redactionReason: reason)
@@ -122,116 +119,31 @@ public enum MacScreenViewTextRedaction {
         _ text: String,
         valueChars: Int,
         under label: String? = nil,
-        enclosing: EnclosingCaptionKinds = .none
+        caption: CaptionKinds = .none
     ) -> JSONValue {
-        if let reason = standaloneSecretReason(text) {
+        if let reason = standaloneSecretReason(text) ?? caption.merged(with: CaptionKinds(caption: label)).reason(for: text) {
             return redactedText(text, reason: reason)
-        }
-        if let reason = enclosingSecretReason(text, kinds: enclosing) {
-            return redactedText(text, reason: reason)
-        }
-        if let label {
-            if isCardVerificationLabel(label), isShortCodeValue(text) {
-                return redactedText(text, reason: "labeled_cvv")
-            }
-            if isSeedPhraseLabel(label), isRecoveryPhrase(text, labeled: true) {
-                return redactedText(text, reason: "labeled_recovery_phrase")
-            }
-            if looksLikeSecretLabel(label), isLabeledSecretValue(text) {
-                return redactedText(text, reason: "labeled_secret_nearby")
-            }
         }
         return .string(MacAccessibilityReader.truncate(text, to: valueChars))
     }
     public static func redactedElementJSON(
         _ value: JSONValue,
         valueChars: Int = MacAXLimits.hardValueChars,
-        under caption: String? = nil,
-        enclosing: EnclosingCaptionKinds = .none
+        under ownLabel: String? = nil,
+        caption: CaptionKinds = .none
     ) -> JSONValue {
         guard case .object(var object) = value else { return value }
         let nameKeys = ["label", "title"]
-        var label = caption
+        var label = ownLabel
         for key in nameKeys {
             guard case .string(let raw)? = object[key] else { continue }
             label = label ?? raw
-            object[key] = redactedLegendString(raw, valueChars: valueChars, enclosing: enclosing)
+            object[key] = redactedLegendString(raw, valueChars: valueChars)
         }
         if case .string(let raw)? = object["value"] {
-            object["value"] = redactedLegendString(raw, valueChars: valueChars, under: label, enclosing: enclosing)
+            object["value"] = redactedLegendString(raw, valueChars: valueChars, under: label, caption: caption)
         }
         return .object(object)
-    }
-    public struct NodeSecretContext: Sendable {
-        public let secretLabelFrames: [MacAXFrame]
-        public let cvvLabelFrames: [MacAXFrame]
-        public let seedLabelFrames: [MacAXFrame]
-        public let enclosingCaptions: [EnclosingCaption]
-        public init(
-            secretLabelFrames: [MacAXFrame],
-            cvvLabelFrames: [MacAXFrame],
-            seedLabelFrames: [MacAXFrame],
-            enclosingCaptions: [EnclosingCaption] = []
-        ) {
-            self.secretLabelFrames = secretLabelFrames
-            self.cvvLabelFrames = cvvLabelFrames
-            self.seedLabelFrames = seedLabelFrames
-            self.enclosingCaptions = enclosingCaptions
-        }
-        public static let empty = NodeSecretContext(
-            secretLabelFrames: [], cvvLabelFrames: [], seedLabelFrames: []
-        )
-    }
-    public static func nodeSecretContext(_ nodes: [MacAXNode]) -> NodeSecretContext {
-        var secret: [MacAXFrame] = []
-        var cvv: [MacAXFrame] = []
-        var seed: [MacAXFrame] = []
-        for node in nodes {
-            guard let frame = node.attributes.frame else { continue }
-            if node.attributes.queryFields?["redacted"] == .bool(true) {
-                secret.append(frame)
-                cvv.append(frame)
-                seed.append(frame)
-                continue
-            }
-            for candidate in [node.attributes.title, node.attributes.value].compactMap({ $0 }) {
-                if looksLikeSecretLabel(candidate) { secret.append(frame) }
-                if isCardVerificationLabel(candidate) { cvv.append(frame) }
-                if isSeedPhraseLabel(candidate) { seed.append(frame) }
-            }
-        }
-        return NodeSecretContext(
-            secretLabelFrames: secret,
-            cvvLabelFrames: cvv,
-            seedLabelFrames: seed,
-            enclosingCaptions: enclosingCaptions(nodes)
-        )
-    }
-    static func redactedNodeString(
-        _ text: String,
-        valueChars: Int,
-        frame: MacAXFrame?,
-        under label: String?,
-        enclosing: EnclosingCaptionKinds = .none,
-        context: NodeSecretContext
-    ) -> JSONValue {
-        let redacted = redactedLegendString(text, valueChars: valueChars, under: label, enclosing: enclosing)
-        guard case .string = redacted else { return redacted }
-        if let frame {
-            func near(_ frames: [MacAXFrame]) -> Bool {
-                frames.contains { $0 != frame && labelDistance($0, forValueAt: frame, proximity: proximityPoints) != nil }
-            }
-            if isShortCodeValue(text), near(context.cvvLabelFrames) {
-                return redactedText(text, reason: "labeled_cvv")
-            }
-            if isRecoveryPhrase(text, labeled: true), near(context.seedLabelFrames) {
-                return redactedText(text, reason: "labeled_recovery_phrase")
-            }
-            if isLabeledSecretValue(text), near(context.secretLabelFrames) {
-                return redactedText(text, reason: "labeled_secret_nearby")
-            }
-        }
-        return redacted
     }
     static func strictSecretField(_ attributes: MacAXAttributes, fieldHints: [String?]) -> Bool {
         MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole,
@@ -302,15 +214,14 @@ public enum MacScreenViewTextRedaction {
             object["value"] = attributes.value.map(JSONValue.string)
             object["selected"] = attributes.selected.map(JSONValue.bool)
             object["frame"] = frame.toJSON()
-            let enclosing = enclosingKinds(forNodeAt: frame, path: node.path, among: context.enclosingCaptions)
             var readable = true
             for (key, field) in object {
                 guard case .string(let raw) = field else { continue }
                 guard raw.utf8.prefix(16_385).count <= 16_384, scrub(raw) == raw, readable,
                       (try? protectedPath(raw, dataRoot: dataRoot)) == false,
-                      case .string(let text) = redactedNodeString(
-                          raw, valueChars: valueChars, frame: frame, under: key == "title" ? nil : attributes.title,
-                          enclosing: enclosing, context: context) else {
+                      case .string(let text) = redactedLegendString(
+                          raw, valueChars: valueChars, under: key == "title" ? nil : attributes.title,
+                          caption: context.caption(for: raw, of: node)) else {
                     readable = false
                     continue
                 }
@@ -333,46 +244,37 @@ public enum MacScreenViewTextRedaction {
         if let state = attributes.state { object["state"] = .string(state) }
         if let frame = attributes.frame { object["frame"] = frame.toJSON() }
         if let summary = attributes.listSummary { object["list_summary"] = .string(summary) }
-        let frame = node.attributes.frame
-        let enclosing = enclosingKinds(
-            forNodeAt: frame,
-            path: node.path,
-            among: context.enclosingCaptions
-        )
-        if let title = node.attributes.title {
-            object["title"] = redactedNodeString(
-                title,
-                valueChars: valueChars,
-                frame: frame,
-                under: nil,
-                enclosing: enclosing,
-                context: context
-            )
+        if let title = attributes.title {
+            object["title"] = redactedLegendString(title, valueChars: valueChars, caption: context.caption(for: title, of: node))
         }
-        object["value"] = redactedNodeValue(attributes, valueChars: valueChars, enclosing: enclosing, context: context)
+        object["value"] = redactedNodeValue(attributes, valueChars: valueChars, caption: context.caption(at: node.path))
         return object
     }
 
     static func redactedNodeValue(
         _ attributes: MacAXAttributes, valueChars: Int = MacAXLimits.hardValueChars,
-        enclosing: EnclosingCaptionKinds, context: NodeSecretContext, inferredCaption: String? = nil
+        caption: CaptionKinds, inferredCaption: String? = nil
     ) -> JSONValue? {
         guard let value = attributes.value else { return nil }
+        if withholdsValue(attributes, inferredCaption: inferredCaption) {
+            return MacInjectionResultRedaction.redactedSecret(value)
+        }
+        return redactedLegendString(value, valueChars: valueChars, under: attributes.title,
+                                    caption: caption.merged(with: CaptionKinds(caption: inferredCaption)))
+    }
+    static func withholdsValue(_ attributes: MacAXAttributes, inferredCaption: String? = nil) -> Bool {
+        guard let value = attributes.value else { return false }
         let editable = ["AXTextField", "AXTextArea", "AXComboBox"].contains(attributes.role)
         let secrecyUnread = (editable && attributes.labelUnreadable) || attributes.attributeGaps.contains { gap in
             [kAXTitleAttribute, "caption read"].contains { gap.hasPrefix($0 + ":") }
                 || (editable && gap.hasPrefix(kAXSubroleAttribute + ":"))
                 || (gap.hasPrefix(kAXDescriptionAttribute + ":") && couldBeCaptionedSecret(value))
         }
-        if secrecyUnread || [attributes.title, inferredCaption].contains(where: {
+        return secrecyUnread || MacScreenViewBuilder.isSecretField(
+            role: attributes.role, subrole: attributes.subrole, label: attributes.title
+        ) || inferredCaption.map {
             MacScreenViewBuilder.isSecretField(role: attributes.role, subrole: attributes.subrole, label: $0)
-        }) {
-            return MacInjectionResultRedaction.redactedSecret(value)
-        }
-        let redacted = redactedNodeString(value, valueChars: valueChars, frame: attributes.frame,
-                                         under: attributes.title, enclosing: enclosing, context: context)
-        guard case .string = redacted, let inferredCaption, inferredCaption != attributes.title else { return redacted }
-        return redactedLegendString(value, valueChars: valueChars, under: inferredCaption, enclosing: enclosing)
+        } == true
     }
     public static func redactedNodesJSON(
         _ nodes: [MacAXNode],
@@ -380,35 +282,6 @@ public enum MacScreenViewTextRedaction {
     ) -> [JSONValue] {
         let context = nodeSecretContext(nodes)
         return nodes.map { .object(redactedNodeFields($0, valueChars: valueChars, context: context)) }
-    }
-    public struct EnclosingCaptionKinds: Sendable, Equatable {
-        public let secret: Bool
-        public let cvv: Bool
-        public let seed: Bool
-        public init(secret: Bool = false, cvv: Bool = false, seed: Bool = false) {
-            self.secret = secret
-            self.cvv = cvv
-            self.seed = seed
-        }
-        public var any: Bool { secret || cvv || seed }
-        public static let none = EnclosingCaptionKinds()
-        public func merged(with other: EnclosingCaptionKinds) -> EnclosingCaptionKinds {
-            EnclosingCaptionKinds(
-                secret: secret || other.secret,
-                cvv: cvv || other.cvv,
-                seed: seed || other.seed
-            )
-        }
-    }
-    public struct EnclosingCaption: Sendable, Equatable {
-        public let frame: MacAXFrame
-        public let path: [Int]
-        public let kinds: EnclosingCaptionKinds
-        public init(frame: MacAXFrame, path: [Int], kinds: EnclosingCaptionKinds) {
-            self.frame = frame
-            self.path = path
-            self.kinds = kinds
-        }
     }
     static func captionWords(_ raw: String) -> String {
         let words = raw.lowercased().split { !$0.isLetter && !$0.isNumber }
@@ -421,71 +294,11 @@ public enum MacScreenViewTextRedaction {
             return normalized.contains(needle)
         }
     }
-    public static func enclosingCaptionKinds(forCaption raw: String) -> EnclosingCaptionKinds {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, text.count <= maxLabelChars else { return .none }
-        let normalized = captionWords(text)
-        let cvv = captionContainsWord(normalized, anyOf: cardVerificationLabelTokens)
-        let seed = captionContainsWord(normalized, anyOf: seedPhraseLabelTokens)
-        var secret = captionContainsWord(normalized, anyOf: secretLabelTokens)
-        if secret {
-            let matchedOnlyCode = !secretLabelTokens.contains {
-                $0 != "code" && $0 != "pin"
-                    && captionContainsWord(normalized, anyOf: [$0])
-            }
-            if matchedOnlyCode,
-               codeDisqualifiers.contains(where: { text.lowercased().contains($0) }) {
-                secret = false
-            }
-        }
-        return EnclosingCaptionKinds(secret: secret, cvv: cvv, seed: seed)
-    }
-    public static func enclosingCaptions(_ nodes: [MacAXNode]) -> [EnclosingCaption] {
-        var captions: [EnclosingCaption] = []
-        for node in nodes {
-            guard !node.path.isEmpty else { continue }
-            guard let frame = node.attributes.frame, frame.w > 0, frame.h > 0 else { continue }
-            guard let title = node.attributes.title else { continue }
-            let kinds = enclosingCaptionKinds(forCaption: title)
-            guard kinds.any else { continue }
-            captions.append(EnclosingCaption(frame: frame, path: node.path, kinds: kinds))
-        }
-        return captions
-    }
-    public static func enclosingKinds(
-        forNodeAt frame: MacAXFrame?,
-        path: [Int],
-        among captions: [EnclosingCaption]
-    ) -> EnclosingCaptionKinds {
-        guard let frame, frame.w > 0, frame.h > 0, !captions.isEmpty else { return .none }
-        var kinds = EnclosingCaptionKinds.none
-        for caption in captions where isStrictAncestor(caption.path, of: path) {
-            guard frameContains(caption.frame, frame) else { continue }
-            kinds = kinds.merged(with: caption.kinds)
-        }
-        return kinds
-    }
     static func isStrictAncestor(_ ancestor: [Int], of path: [Int]) -> Bool {
         guard !ancestor.isEmpty, ancestor.count < path.count else { return false }
         for (index, component) in ancestor.enumerated() where path[index] != component {
             return false
         }
         return true
-    }
-    static func frameContains(_ outer: MacAXFrame, _ inner: MacAXFrame) -> Bool {
-        let slack = 1.0
-        return outer.x <= inner.x + slack
-            && outer.y <= inner.y + slack
-            && outer.x + outer.w >= inner.x + inner.w - slack
-            && outer.y + outer.h >= inner.y + inner.h - slack
-    }
-    static func enclosingSecretReason(_ text: String, kinds: EnclosingCaptionKinds) -> String? {
-        guard kinds.any else { return nil }
-        if kinds.cvv, isShortCodeValue(text) { return "enclosing_cvv" }
-        if kinds.seed, isRecoveryPhrase(text, labeled: true) {
-            return "enclosing_recovery_phrase"
-        }
-        if kinds.secret, looksLikeRedactableValue(text) { return "enclosing_secret_caption" }
-        return nil
     }
 }

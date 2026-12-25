@@ -63,7 +63,7 @@ extension AgentWorkspaceNavigation {
                             title: "Helper result"),
                         eventID: AgentWorkspaceArrivals.helperEvent(bot: entry.botId.uuidString, entry: entry.id.uuidString),
                         preview: AgentWorkspaceArrivals.preview(entry.runtimeStatus == .completed ? entry.actualReply : entry.statusDetail ?? entry.actualReply,
-                            source: "Saved helper result"), status: entry.runtimeStatus.rawValue)
+                            source: "Saved helper result", whose: WhoseWords.line("private helper " + (entry.agentBrief?.name ?? ""))), status: entry.runtimeStatus.rawValue)
                 }
                 state.accept(candidates, owner: "bots")
             } catch { state.unavailable.insert("bots") }

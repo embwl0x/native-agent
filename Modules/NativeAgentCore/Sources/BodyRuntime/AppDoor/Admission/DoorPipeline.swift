@@ -12,7 +12,6 @@ import ProviderRouting
 public struct DoorPolicy: Sendable {
     let fileAccess: String
     let approvalFiler: (any ApprovalFiler)?
-    let approvalTimeoutSeconds: Double
     let verifiedSessionId: String?
     let approvedReplay: ApprovedChatToolReplay?
     let traceOnlyAbilities: Bool
@@ -37,7 +36,6 @@ public struct DoorPipeline: ToolDispatchClient {
     let endpoint: any ToolDispatchClient
     let jobStore: AgentJobStore
     let securityCenter: SecurityCenter
-    let gate: AutonomyGate
     let injectionApprovalVerifier: ApprovalInboxInjectionApprovalVerifier
     let approvedReplayVerifier: ApprovalInboxApprovedReplayVerifier
     public var includeAppOwnedTools: Bool { policy.includeAppOwnedTools }
@@ -75,17 +73,25 @@ public struct DoorPipeline: ToolDispatchClient {
         guard let requestedMode = ICloudChatFileAccessPolicy.Mode(requested) else { return "invalid request fileAccess: \(requested)" }
         if savedMode == .none || requestedMode == .none { return "none" }
         if requestedMode == .readOnly { return "read_only" }
-        return savedMode == .readOnly ? "auto" : saved
+        return savedMode == .full ? saved : "auto"
     }
 
     public func dispatch(tool: String, input: [String: JSONValue], surface: String, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
+        if let run = invocation[Hand.Run.self], run.hand.id == tool, let call = invocation.authoredCall, call.tool == tool {
+            return try await call.perform()
+        }
         var invocation = invocation
+        invocation[Hand.Run.self] = nil
+        invocation[Hand.Body.self] = false
         invocation[AdmittingDoor.self] = nil
         invocation[BoundDoorAction.self] = nil
         invocation[ActionDescriptor.Bound.self] = nil
+        invocation[ChatToolDispatchTracer.OwnCall.self] = ChatToolDispatchTracer.isOwnCall(tool, input, turn: turn)
         var turn = turn.with(\.fileAccess, policy.fileAccess)
         var input = input
+        if policy.approvedReplay == nil { input[PagePress.key] = nil }
         if tool == "app" {
+            input = ToolNameAliases.withoutEmptyScript(input)
             if turn.doorPreview != nil { input["preview"] = .bool(true) }
             else if input["preview"] == .bool(true) { turn.doorPreview = .request }
         }
@@ -104,25 +110,23 @@ public struct DoorPipeline: ToolDispatchClient {
 
     func audit(_ envelope: SecurityToolEnvelope, turn: Turn) async {
         guard turn.doorPreview == nil else { return }
-        do { try await securityCenter.record(envelope) } catch {
-            let file = securityCenter.dataRoot.appendingPathComponent("experiences/experiences.sqlite").path
-            RepairOwed.owe(securityCenter.dataRoot, id: "security-audit:" + UUID().uuidString, kind: .run,
-                operation: "security.audit", owner: file,
-                words: "The consent detail for \(envelope.tool) (\(envelope.decision.rawValue)) was not written: \(error.localizedDescription)",
-                nextCall: ToolFailureError.call("app", ["action": .string("files.info"), "args": .object(["path": .string(file)])]))
-        }
+        do { try await securityCenter.record(envelope) }
+        catch { nativeLog("[consent] %@ (%@) was not written: %@", envelope.tool, envelope.decision.rawValue, error.localizedDescription) }
     }
 
     func admitEffect(tool: String, input: [String: JSONValue], surface: String, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
         try Task.checkCancellation()
         if StandingBotContinuity.isHelperTurn(turn: turn), let pending = turn.execution?.pendingApproval { return pending }
+        if let run = invocation[Hand.Run.self] {
+            return try await serve(run, input: input, surface: surface, turn: turn, invocation: invocation)
+        }
         var result = try await dispatchHeld(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
         if turn.doorPreview == nil, ToolResult(result).outcome == .succeeded, let schema = AppActionBinding.declaredSchema(tool) {
             do {
                 if let key = schema.makes, let id = ChatTranscriptEvidenceRendering.receiptField(key, in: result)?.stringValue {
                     try AgentMade.note(id, madeBy: tool, root: securityCenter.dataRoot)
                 }
-                if let key = schema.removes, let id = input[key]?.stringValue { try AgentMade.forget(id, root: securityCenter.dataRoot) }
+                if let key = schema.removes, let id = ThingArgument.id(input[key]) { try AgentMade.forget(id, root: securityCenter.dataRoot) }
             } catch {
                 if case .object(var fields) = result {
                     fields["made_record_unavailable"] = .string("trust/made.json was not updated (\(error.localizedDescription)), so removing "
@@ -186,6 +190,7 @@ public struct DoorPipeline: ToolDispatchClient {
         }
         var judged = try decideCall(tool: tool, input: input, surface: surface, turn: turn, work: work, namedConnect: namedConnect,
             envelope: envelope, approvedReplayAuthorizes: approvedReplayAuthorizes, injectionReplayApprovalID: injectionReplayApprovalID)
+        await recordWhatItStoodOn(&judged)
         if let refusal = try await settleWhoDecides(&judged) { return refusal }
         try Task.checkCancellation()
         while true {
@@ -216,9 +221,20 @@ public struct DoorPipeline: ToolDispatchClient {
     static func securityEnvelope(
         _ envelope: SecurityToolEnvelope,
         decision: SecurityToolDecision,
-        reason: String
+        reason: String,
+        why: SecurityWhy? = nil,
+        over objection: SecurityWhy? = nil,
+        card: String? = nil,
+        cardUnavailable: Bool = false
     ) -> SecurityToolEnvelope {
         var copy = envelope
+        if let why { copy.why = why }
+        if let objection {
+            copy.overruled = objection
+            copy.overruledStanding = objection == .standing ? envelope.autonomyReason : nil
+        }
+        if let card { copy.card = card }
+        if cardUnavailable { copy.cardUnavailable = true }
         copy.decision = decision
         copy.allowed = decision == .allow
         copy.requiresApproval = decision == .ask

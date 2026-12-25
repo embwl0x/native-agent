@@ -4,15 +4,14 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import MacNerves
+import SenseCore
 // Blueprint: | `ToolDispatcher+ImageGeneration.swift` | Work-owned image generation and per-file settlement |
 
 extension ToolDispatcher {
-    func impl_image_generate(turn: Turn, invocation: ChatToolInvocation, input: ImageGenerateArgs, surface: String = "unknown") async -> JSONValue {
+    func impl_image_generate(turn: Turn, invocation: ChatToolInvocation, input: ImageGenerateArgs, surface: String)
+        async -> (JSONValue, [MakeStudio.Making.Source]) {
         let admitted = await fullMacYoloAdmitted(turn: turn, surface: surface)
-        return await impl_admitted_image_generate(turn: turn.with(\.imageGenerationFullMac, admitted), invocation: invocation, input: input, surface: surface)
-    }
-
-    private func impl_admitted_image_generate(turn: Turn, invocation: ChatToolInvocation, input: ImageGenerateArgs, surface: String) async -> JSONValue {
+        let turn = turn.with(\.imageGenerationFullMac, admitted)
         let prompt = input.prompt
         var admittedRoute: (providerID: String, controllerModel: String,
             route: FirstPartyModelCatalog.FirstPartyImageRoute?, snapshot: ProviderRoutingSnapshot)?
@@ -29,12 +28,8 @@ extension ToolDispatcher {
             let provider = route.backend
             let controllerModel = resolved.controllerModel
             let model = route.model
-            if provider != "codex" {
-                let controls = [("referenced_image_paths", input.referencedImagePaths?.isEmpty == false),
-                                ("action", input.action != nil), ("background", input.background != nil)]
-                if let (key, _) = controls.first(where: { $0.1 }) {
-                    throw ImageGenerationToolError.unsupportedControl("\(key) is not implemented for provider=\(provider).")
-                }
+            if provider != "codex", let control = input.codexControl {
+                throw ImageGenerationToolError.unsupportedControl("\(control) needs ChatGPT with Codex.")
             }
             switch provider {
             case "codex":
@@ -47,7 +42,7 @@ extension ToolDispatcher {
                     size: input.size,
                     quality: input.quality,
                     outputFormat: outputFormat,
-                    count: input.n ?? CodexImageGenerationRequest.defaultImageCount,
+                    count: input.n,
                     timeoutSeconds: input.timeoutSeconds ?? CodexImageGenerationRequest.defaultTimeoutSeconds,
                     action: input.action ?? "auto",
                     references: references,
@@ -57,12 +52,14 @@ extension ToolDispatcher {
                     dataRoot: dataRoot,
                     controllerModel: controllerModel
                 )
+                let studio = MakeStudio(dataRoot: dataRoot)
+                let sources = studio.sources(references.map { (file: $0.file, bytes: $0.data) })
                 let result = try await client.generate(turn: turn, request)
                 let receipt = try await settle { [self] in
                     try await persistCodexImageGenerationResult(
-                        result, request: request, prompt: prompt, provider: provider)
+                        result, request: request)
                 }
-                return showGeneratedImages(invocation: invocation, in: receipt)
+                return (showGeneratedImages(invocation: invocation, in: receipt), sources)
             case "openai_api":
                 let request = OpenAIImageGenerationRequest(
                     prompt: prompt,
@@ -70,22 +67,22 @@ extension ToolDispatcher {
                     size: input.size,
                     quality: input.quality,
                     outputFormat: outputFormat,
-                    count: input.n ?? 1
+                    count: input.n
                 )
                 let client = SwiftOpenAIImageGenerationClient(dataRoot: dataRoot)
                 let result = try await client.generate(turn: turn, request)
                 let receipt = try await settle { [self] in
                     try await persistOpenAIImageGenerationResult(
-                        result, request: request, prompt: prompt)
+                        result, request: request)
                 }
-                return showGeneratedImages(invocation: invocation, in: receipt)
+                return (showGeneratedImages(invocation: invocation, in: receipt), [])
             default:
                 throw ImageGenerationToolError.unsupportedProvider(provider)
             }
         } catch {
-            if let need = imageGenerationNeedEnvelope(invocation: invocation, error, providerID: admittedRoute?.providerID,
-                                                      snapshot: admittedRoute?.snapshot) { return need }
-            return imageGenerationErrorEnvelope(error)
+            if let need = imageGenerationNeedEnvelope(invocation: invocation, error, input: input, providerID: admittedRoute?.providerID,
+                                                      snapshot: admittedRoute?.snapshot) { return (need, []) }
+            return (imageGenerationErrorEnvelope(error), [])
         }
     }
 
@@ -106,20 +103,15 @@ extension ToolDispatcher {
             )
             imageRow["shownToModel"] = .bool(outcome.shown)
             imageRow["visionNote"] = .string(outcome.note)
-            if let width = outcome.width, let height = outcome.height {
-                imageRow["thumbnailWidth"] = .int(Int64(width))
-                imageRow["thumbnailHeight"] = .int(Int64(height))
-            }
             if outcome.shown { shown += 1 }
             updated.append(.object(imageRow))
         }
         object["images"] = .array(updated)
-        object["imagesShownToModel"] = .int(Int64(shown))
         object["visionNote"] = .string(shown > 0
-            ? "\(shown) of \(rows.count) generated image(s) follow this result as thumbnails —"
-                + " look at them before you describe or ship them. The thumbnails are for checking;"
+            ? "\(shown) of \(rows.count) generated image(s) follow this result —"
+                + " look at them before you describe or ship them. They are for checking;"
                 + " the full-size files are at images[].path and already go to the user with your reply."
-            : "No generated image could be shown inline this turn — each row's visionNote says why."
+            : "No generated image could be shown inline this turn — each row's vision_note says why."
                 + " Do NOT describe what you have not seen; read the path if you need to look.")
         return .object(object)
     }
@@ -171,6 +163,12 @@ extension ToolDispatcher {
         return directory
     }
 
+    private func imageGenerationStatus(requested: Int, saved: Int, failures: [JSONValue], stopped: Bool = false) -> JSONValue {
+        if !failures.isEmpty { return .string("partial") }
+        if stopped { return .string("stopped") }
+        return .string(saved < requested ? "partial" : "completed")
+    }
+
     private func finalizeImageGenerationReceipt(_ receipt: [String: JSONValue], message: String) async throws -> JSONValue {
         let id = try JSONRow(.object(receipt)).string("id")
         let path = dataRoot.appendingPathComponent("generated_images/receipts/\(id).json")
@@ -178,15 +176,10 @@ extension ToolDispatcher {
         do {
             try await DurableFiles.writeJSON(.object(receipt), to: path)
             response["receiptPath"] = .string(path.path)
-            response["receiptPersistence"] = .string("committed")
         } catch {
             if response["status"] != .string("failed") { response["status"] = .string("partial") }
-            response["receiptPersistence"] = .string("failed")
-            response["receiptWriteFailure"] = .object([
-                "path": .string(path.path), "error": .string(error.localizedDescription)
-            ])
             response["detail"] = .string("""
-                \(message) The terminal receipt write reported an error: \(error.localizedDescription). Inspect receiptWriteFailure.path for its \
+                \(message) The terminal receipt write reported an error: \(error.localizedDescription). Inspect \(path.path) for its \
                 current state. Committed image paths remain in images; do not repeat generation to repair the receipt.
                 """)
         }
@@ -197,11 +190,10 @@ extension ToolDispatcher {
 
     private func persistOpenAIImageGenerationResult(
         _ result: OpenAIImageGenerationResult,
-        request: OpenAIImageGenerationRequest,
-        prompt: String
+        request: OpenAIImageGenerationRequest
     ) async throws -> JSONValue {
         let runId = UUID().uuidString.lowercased()
-        let createdAt = ISO8601DateFormatter().string(from: Date())
+        let createdAt = NativeTimestampFormat.plainZulu(Date())
         let baseDir = dataRoot.appendingPathComponent("generated_images", isDirectory: true)
 
         var imageRows: [JSONValue] = []
@@ -218,18 +210,13 @@ extension ToolDispatcher {
                 path = destination
                 try image.data.write(to: destination, options: .withoutOverwriting)
                 _ = chmod(destination.path, 0o600)
-                var row: [String: JSONValue] = [
+                var row = raster.evidence(size: request.size, format: request.outputFormat)
+                row.merge([
                     "index": .int(Int64(image.index)),
                     "path": .string(destination.path),
                     "filename": .string(filename),
                     "byteSize": .int(Int64(image.data.count)),
-                    "actualFormat": .string(raster.format),
-                    "actualWidth": .int(Int64(raster.width)),
-                    "actualHeight": .int(Int64(raster.height)),
-                    "actualHasAlpha": .bool(raster.hasAlpha),
-                    "requestedOutputFormat": .string(request.outputFormat),
-                    "formatFulfillment": .string(raster.format == request.outputFormat ? "fulfilled" : "not_fulfilled"),
-                ]
+                ]) { _, value in value }
                 if let revised = image.revisedPrompt, !revised.isEmpty {
                     row["revisedPrompt"] = .string(String(ChatSecretRedactor.redactText(revised).prefix(1_000)))
                 }
@@ -242,16 +229,17 @@ extension ToolDispatcher {
 
         var receipt: [String: JSONValue] = [
             "id": .string(runId),
-            "status": .string(failures.isEmpty ? "completed" : "partial"),
+            "status": imageGenerationStatus(requested: request.count, saved: imageRows.count, failures: failures),
             "tool": .string("image_generate"),
             "provider": .string("openai_api"),
             "model": .string(result.model),
             "createdAt": .string(createdAt),
-            "promptPreview": .string(String(ChatSecretRedactor.redactText(prompt).prefix(1_000))),
+            "promptPreview": .string(String(ChatSecretRedactor.redactText(request.prompt).prefix(1_000))),
             "size": request.size.map { .string($0) } ?? .null,
             "quality": request.quality.map { .string($0) } ?? .null,
             "outputFormat": .string(request.outputFormat),
             "count": .int(Int64(imageRows.count)),
+            "requestedCount": .int(Int64(request.count)),
             "images": .array(imageRows),
             "failures": .array(failures),
         ]
@@ -266,13 +254,11 @@ extension ToolDispatcher {
                 """)
     }
 
-    func persistCodexImageGenerationResult(
+    private func persistCodexImageGenerationResult(
         _ result: CodexImageGenerationResult,
-        request: CodexImageGenerationRequest,
-        prompt: String,
-        provider: String = "codex"
+        request: CodexImageGenerationRequest
     ) async throws -> JSONValue {
-        let createdAt = ISO8601DateFormatter().string(from: Date())
+        let createdAt = NativeTimestampFormat.plainZulu(Date())
         let baseDir = dataRoot.appendingPathComponent("generated_images", isDirectory: true)
 
         var imageRows: [JSONValue] = []
@@ -305,17 +291,18 @@ extension ToolDispatcher {
 
         var receipt: [String: JSONValue] = [
             "id": .string(result.runId),
-            "status": .string(failures.isEmpty ? (result.stopped ? "stopped" : "completed") : "partial"),
+            "status": imageGenerationStatus(requested: request.count, saved: imageRows.count, failures: failures, stopped: result.stopped),
             "generationStopped": .bool(result.stopped),
             "tool": .string("image_generate"),
-            "provider": .string(provider),
+            "provider": .string("codex"),
             "model": .string(result.model),
             "createdAt": .string(createdAt),
-            "promptPreview": .string(String(ChatSecretRedactor.redactText(prompt).prefix(1_000))),
+            "promptPreview": .string(String(ChatSecretRedactor.redactText(request.prompt).prefix(1_000))),
             "size": request.size.map { .string($0) } ?? .null,
             "quality": request.quality.map { .string($0) } ?? .null,
             "outputFormat": .string(request.outputFormat),
             "count": .int(Int64(imageRows.count)),
+            "requestedCount": .int(Int64(request.count)),
             "durationMs": .int(Int64(result.durationMs)),
             "exitCode": .int(Int64(result.exitCode)),
             "output_path": .string(result.outputPath.path),
@@ -324,58 +311,52 @@ extension ToolDispatcher {
             "providerToolReceipts": .array(result.evidence),
             "requestedAction": .string(request.action),
             "referenceCount": .int(Int64(request.references.count)),
+            "references": .array(request.references.map { .string($0.file.path) }),
         ]
         if let failure = result.terminalFailure {
             receipt.merge(imageGenerationErrorFields(failure)) { _, failure in failure }
             receipt["detail"] = .string(failure.localizedDescription)
             return try await finalizeImageGenerationReceipt(receipt, message: failure.localizedDescription)
         }
-        if provider == "codex" {
-            func uniformEvidence(_ key: String) -> String {
-                let values = result.evidence.map { value -> String in
-                    guard case .object(let row) = value, case .string(let text)? = row[key], !text.isEmpty else { return "unknown" }
-                    return text
-                }
-                return Set(values).count == 1 ? values[0] : "unknown"
+        func uniformEvidence(_ key: String, reportMiss: Bool = false) -> String {
+            let values = result.evidence.map { value -> String in
+                guard case .object(let row) = value, case .string(let text)? = row[key], !text.isEmpty else { return "unknown" }
+                return text
             }
-            receipt["imageModel"] = .string(result.model)
-            receipt["transport"] = .string(uniformEvidence("transport"))
-            receipt["sourceTool"] = .string(uniformEvidence("tool"))
-            receipt["codexThreadId"] = .string(uniformEvidence("codexThreadId"))
-            receipt["backendToolModel"] = .string("unknown")
-            receipt["backendToolModelEvidenceSource"] = .string("not_exposed_by_builtin")
-            receipt["responseModel"] = .string("not_applicable")
-            receipt["modelVersion"] = .string("unverified")
-            receipt["modelExplanation"] = .string("""
-                Executed through Codex's built-in image_gen.imagegen tool. Its exposed result has no image-model identifier or quality selector; \
-                those remain unknown. Quality/size/format/background requests are prompt preferences, not native control guarantees.
-                """)
-            receipt["requestedQuality"] = request.quality.map { .string($0) } ?? .string("medium")
-            receipt["outboundQuality"] = .string("not_exposed")
-            receipt["qualityRequestForwarding"] = .string("prompt_preference")
-            for key in ["outboundQualityEvidenceSource", "returnedToolQuality", "returnedToolQualityEvidenceSource",
-                        "observedQuality", "observedQualityEvidenceSource", "qualityFulfillment", "actionFulfillment"] {
-                receipt[key] = .string("unknown")
-            }
-            var controlWarnings: [JSONValue] = []
-            for key in ["sizeFulfillment", "formatFulfillment"] {
-                let values = result.evidence.map { value -> String in
-                    guard case .object(let row) = value, case .string(let text)? = row[key] else { return "unknown" }
-                    return text
-                }
-                let fulfillment = values.contains("not_fulfilled") ? "not_fulfilled"
-                    : (values.contains("unknown") ? "unknown"
-                       : (Set(values).count == 1 ? values.first! : "unknown"))
-                receipt[key] = .string(fulfillment)
-                if fulfillment == "not_fulfilled" {
-                    controlWarnings.append(.string("""
-                        \(key): at least one image differs from the requested setting; inspect providerToolReceipts for requested and actual \
-                        values.
-                        """))
-                }
-            }
-            receipt["controlWarnings"] = .array(controlWarnings)
+            if reportMiss, values.contains("not_fulfilled") { return "not_fulfilled" }
+            return Set(values).count == 1 ? values[0] : "unknown"
         }
+        receipt["imageModel"] = .string(result.model)
+        receipt["transport"] = .string(uniformEvidence("transport"))
+        receipt["sourceTool"] = .string(uniformEvidence("tool"))
+        receipt["codexThreadId"] = .string(uniformEvidence("codexThreadId"))
+        receipt["backendToolModel"] = .string("unknown")
+        receipt["backendToolModelEvidenceSource"] = .string("not_exposed_by_builtin")
+        receipt["responseModel"] = .string("not_applicable")
+        receipt["modelVersion"] = .string("unverified")
+        receipt["modelExplanation"] = .string("""
+            Executed through Codex's built-in image_gen.imagegen tool. Its exposed result has no image-model identifier or quality selector; \
+            those remain unknown. Quality/size/format/background requests are prompt preferences, not native control guarantees.
+            """)
+        receipt["requestedQuality"] = .string(request.quality ?? "auto")
+        receipt["outboundQuality"] = .string("not_exposed")
+        receipt["qualityRequestForwarding"] = .string("prompt_preference")
+        for key in ["outboundQualityEvidenceSource", "returnedToolQuality", "returnedToolQualityEvidenceSource",
+                    "observedQuality", "observedQualityEvidenceSource", "qualityFulfillment", "actionFulfillment"] {
+            receipt[key] = .string("unknown")
+        }
+        var controlWarnings: [JSONValue] = []
+        for key in ["sizeFulfillment", "formatFulfillment"] {
+            let fulfillment = uniformEvidence(key, reportMiss: true)
+            receipt[key] = .string(fulfillment)
+            if fulfillment == "not_fulfilled" {
+                controlWarnings.append(.string("""
+                    \(key): at least one image differs from the requested setting; inspect providerToolReceipts for requested and actual \
+                    values.
+                    """))
+            }
+        }
+        receipt["controlWarnings"] = .array(controlWarnings)
         if !result.reply.isEmpty {
             receipt["codexReply"] = .string(String(ChatSecretRedactor.redactText(result.reply).prefix(2_000)))
         }
@@ -384,7 +365,7 @@ extension ToolDispatcher {
         }
 
         let message: String
-        let providerName = "Codex OAuth"
+        let providerName = "Codex"
         if !failures.isEmpty {
             message = """
                 Saved \(imageRows.count) image(s) with \(failures.count) collection, worker, audit or commit failure(s). \
@@ -404,7 +385,7 @@ extension ToolDispatcher {
     }
 
     private func imageGenerationNeedEnvelope(invocation: ChatToolInvocation,
-        _ error: Error, providerID: String?, snapshot: ProviderRoutingSnapshot?
+        _ error: Error, input: ImageGenerateArgs, providerID: String?, snapshot: ProviderRoutingSnapshot?
     ) -> JSONValue? {
         guard let typed = error as? ImageGenerationToolError else { return nil }
         switch typed {
@@ -431,22 +412,30 @@ extension ToolDispatcher {
         case .routeCannotGenerateImages:
             guard let providerID, let snapshot else { return nil }
             let options: [InlineInteraction.Option]
-            let route: String
+            let why: String
+            let needsCodex = input.codexControl != nil
             do {
-                options = try InlineInteractionRegistry.imageCapableModelOptions(
-                    providerIDs: imageCandidateProviderIDs(snapshot: snapshot), dataRoot: dataRoot
-                )
-                route = try providerID.isEmpty ? "The model your Work tasks use"
-                    : ProviderRouter(dataRoot: dataRoot).providerDisplayName(providerID)
+                let candidates = Set(snapshot.activeProviders.values).filter {
+                    !needsCodex || FirstPartyModelCatalog.imageRoute(forProviderID: $0)?.backend == "codex"
+                }
+                options = try InlineInteractionRegistry.imageCapableModelOptions(providerIDs: candidates.sorted(), dataRoot: dataRoot)
+                if options.isEmpty {
+                    why = needsCodex ? "I need ChatGPT with Codex for this picture."
+                        : "I need ChatGPT with Codex or a separate OpenAI key to draw."
+                } else {
+                    let route = try providerID.isEmpty ? "the current Work model"
+                        : ProviderRouter(dataRoot: dataRoot).providerDisplayName(providerID)
+                    why = "I can’t draw with \(route)."
+                }
             } catch {
                 return imageGenerationErrorEnvelope(error)
             }
             return InlineInteractionNeed.envelope(invocation: invocation,
                 InlineInteractionRegistry.modelChoice(
                     group: ProviderSurfaceGroups.work.id,
-                    why: "\(route) can't make pictures.",
+                    why: why,
                     options: options,
-                    scopedToThisRequest: "this image",
+                    scopedToThisRequest: options.isEmpty ? nil : "this image",
                     declineConsequence: "I'll skip the picture and leave your Work models alone."
                 )
             )
@@ -524,16 +513,4 @@ extension ToolDispatcher {
         }
         return (providerID, controllerModel, nil, snapshot)
     }
-
-    func imageCandidateProviderIDs(snapshot: ProviderRoutingSnapshot) -> [String] {
-        var ids: [String] = []
-        var seen: Set<String> = []
-        func add(_ raw: String?) {
-            guard let raw, !raw.isEmpty, seen.insert(raw.lowercased()).inserted else { return }
-            ids.append(raw)
-        }
-        for active in snapshot.activeProviders.values { add(active) }
-        return ids
-    }
-
 }

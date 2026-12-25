@@ -6,7 +6,7 @@ import MacNerves
 import DeskCore
 import MindCore
 import PersistenceCore
-// Blueprint: | `NativeAgentEngine+ScheduledWork.swift` | Attention's night (as many dreams as the day needs, one matter for them all; each dream written reaches the mind through the record, as the owed happening its publication posts; a dream pass asked for by day runs the same way) and the clock's part schedules, watches, scans and helpers |
+// Blueprint: | `NativeAgentEngine+ScheduledWork.swift` | Attention's night (as many dreams as the day needs, one matter for them all; each dream written reaches the mind through the record, as the owed happening its publication posts; a dream pass asked for by day runs the same way) and the clock's owners: part schedules, watches, scans and helpers |
 
 extension NativeAgentEngine {
     static let calendarWatchWork = "scheduler:watch:" + ScheduledReads.calendarAction + ":on_change"
@@ -20,9 +20,9 @@ extension NativeAgentEngine {
         await NativeAgentEngine.live.bots.attach()
         await handleClockOwners(dataRoot: root)
         let changes = NotificationCenter.default.invalidations(for: AbilityStore.DidChange.self)
-        await declarePartTimes(dataRoot: root)
+        await Parts.declareTimes(dataRoot: root)
         await retainLaunchWork {
-            for await _ in changes { await declarePartTimes(dataRoot: root) }
+            for await _ in changes { await Parts.declareTimes(dataRoot: root) }
         }
     }
 
@@ -47,10 +47,10 @@ extension NativeAgentEngine {
             await wake.value
             guard try await store.scheduledWakeClaimed(part: part, clock: time.id, at: instant) else { throw CancellationError() }
         }
-        await clock.handle("scan") { time, _ in try await scan(time, dataRoot: root) }
+        await clock.handle("scan") { time, at in try await scan(time, at: at, dataRoot: root) }
         guard !Task.isCancelled else { return }
         let attached = ContinuousClock.now
-        await clock.handle("watch", attached: attached) { time, _ in try await watch(time, dataRoot: root) }
+        await clock.handle("watch", attached: attached) { time, at in try await watch(time, at: at, dataRoot: root) }
         await retainLaunchWork {
             await deliverEventKitWatches(dataRoot: root, signalledAt: attached)
         }
@@ -85,9 +85,11 @@ extension NativeAgentEngine {
     static func sleep(dataRoot: URL, attended: Attended? = nil, on stream: MindStream) async -> MindStream.NightOutcome {
         let root = dataRoot.standardizedFileURL
         return await stream.night(attended: attended) { parent, beganAt in
+            guard DreamREMGatePolicy.innerLifeEnabled else { return .object([:]) }
             let evidence = await captureNightEvidence(dataRoot: root, at: beganAt)
             await dreamTheNight(dataRoot: root, parent: parent, beganAt: beganAt, evidence: evidence)
-            await nightREM(dataRoot: root)
+            if DreamREMGatePolicy.innerLifeEnabled { await nightREM(dataRoot: root) }
+            guard DreamREMGatePolicy.innerLifeEnabled else { return .object([:]) }
             return await EngineSleep.night(dataRoot: root, evidence: evidence)
         }
     }
@@ -99,14 +101,7 @@ extension NativeAgentEngine {
             let cutoff = try await DreamDiary(dataRoot: root).readCutoff()
             let mark = cutoff?.lastDreamedAt ?? beganAt.addingTimeInterval(-86_400)
             let retentionFloor = beganAt.addingTimeInterval(-14 * 86_400)
-            let dreamLower: Date
-            if let materialMark = cutoff?.materialThrough, materialMark > mark,
-               !DreamCycleRunner.mayHaveRecentMessages(since: mark, dataRoot: root) {
-                dreamLower = materialMark
-            } else {
-                dreamLower = max(mark, retentionFloor)
-            }
-            lowers.append(dreamLower)
+            lowers.append(max(mark, cutoff?.materialThrough ?? mark, retentionFloor))
         } catch {
             ModuleLog.app("[night] dream consolidation window unavailable: %@", error.localizedDescription)
         }
@@ -150,6 +145,7 @@ extension NativeAgentEngine {
         do {
             var response: [String: Any]
             repeat {
+                guard DreamREMGatePolicy.innerLifeEnabled else { break }
                 response = try await runDream(
                     dataRoot: root, parent: parent, beganAt: beganAt, surface: false, evidence: evidence, night: share
                 )
@@ -158,7 +154,7 @@ extension NativeAgentEngine {
                 share.covered += response["nightCovered"] as? Int ?? 0
             } while response["status"] as? String != "stopped" && response["remedy"] == nil
                 && response["moreMessagesRemain"] as? Bool == true && response["entriesWritten"] as? Int ?? 0 > 0
-            if response["remedy"] == nil, (response["skipReason"] as? String) == "already_running" {
+            if let last = dreams.last, last["remedy"] == nil, (last["skipReason"] as? String) == "already_running" {
                 detail = "another dream run held the reservation while the night began"
             }
         } catch DreamREMCycleError.cycleDisabled(_, _) {
@@ -175,35 +171,25 @@ extension NativeAgentEngine {
             do { _ = try await surfaceDream(night, dataRoot: root) } catch { detail = detail ?? JSONValue.describe(error) }
         }
         guard let detail else { return }
-        await RepairOwed.owe(root, id: "night-dream-repair:" + UUID().uuidString, kind: .run, steeredBy: [],
-            operation: "dream", owner: "attention > night",
-            words: "The night's dream remains owed: " + detail, nextCall: ToolFailureError.call("app", ["action": .string("mind.dream")])).value
+        ModuleLog.app("[night] the dream did not finish: %@", detail)
     }
 
     private static func nightREM(dataRoot root: URL) async {
         do {
-            let result = try await runRemWithEvidence(dataRoot: root, force: false)
-            _ = try await clockWork(dataRoot: root).surfaceREMResult(result.response)
-            if let evidence = result.completionEvidence {
-                await RepairOwed.settle(root, operation: "rem", evidence: evidence).value
-            }
+            _ = try await clockWork(dataRoot: root).surfaceREMResult(runRem(dataRoot: root, force: false))
         } catch DreamREMCycleError.cycleDisabled(_, _) {
             return
         } catch is CancellationError {
             return
         } catch {
-            await RepairOwed.owe(root, id: "night-rem-repair:" + UUID().uuidString, kind: .run, steeredBy: [],
-                operation: "rem", owner: "attention > night",
-                words: "The night's REM pass did not complete: " + error.localizedDescription,
-                nextCall: ToolFailureError.call("app", ["action": .string("mind.rem")])).value
+            ModuleLog.app("[night] the REM pass did not finish: %@", error.localizedDescription)
         }
     }
 
 
-    private static func watch(_ time: OneClock.Time, dataRoot root: URL) async throws {
+    private static func watch(_ time: OneClock.Time, at instant: Date, dataRoot root: URL) async throws {
         let payload = time.payload?.objectValue ?? [:]
         let name = payload["name"]?.stringValue ?? time.id
-        let operation = "clock:" + time.id
         do {
             guard let action = payload["actionId"]?.stringValue else {
                 throw PersistenceCoreError.ioFailure("The watch \(time.id) names no action to read.")
@@ -216,19 +202,17 @@ extension NativeAgentEngine {
                 sourceDriven: time.isSourceDriven, dataRoot: root)
             let seen = payload["seen"]?.arrayValue?.compactMap(\.stringValue)
             try await ScheduledReads.checkCurrent(time, dataRoot: root)
-            let read = try await ClockWork.watch(id: time.id, name: name, actionId: action, seen: seen, output: output, complete: complete)
+            let read = try await ClockWork.watch(id: time.id, name: name, actionId: action, seen: seen, output: output, complete: complete, dataRoot: root)
             if time.isSourceDriven, action == ScheduledReads.calendarAction {
                 try Task.checkCancellation()
                 try await ScheduledReads.remember(seen: read.seen, read: time, sourceDeadline: next, dataRoot: root)
             } else {
                 try await ScheduledReads.remember(seen: read.seen, read: time, dataRoot: root)
             }
-            await RepairOwed.settle(root, operation: operation, evidence: .init(source: "clock", id: time.id)).value
+            try await OneClock.at(root).answered(time, failing: nil)
         } catch {
             if Task.isCancelled || error is CancellationError { throw error }
-            try await RepairOwed.oweChecked(root, id: "watch-read:" + time.id + ":" + UUID().uuidString, kind: .run, operation: operation,
-                owner: "clock/times.json > " + time.id, words: "The watch \(name) did not read: \(error.localizedDescription)",
-                nextCall: ToolFailureError.call("app", ["action": .string("schedule.list")]))
+            try await failed(time, at: instant, "The watch \(name) did not read: \(error.localizedDescription)", dataRoot: root)
             if time.isSourceDriven, payload["actionId"]?.stringValue == ScheduledReads.calendarAction {
                 let retry = Date().addingTimeInterval(900)
                 if time.sourceDeadline.map({ $0 <= Date() || $0 > retry }) ?? true {
@@ -238,8 +222,15 @@ extension NativeAgentEngine {
         }
     }
 
-    private static func scan(_ time: OneClock.Time, dataRoot root: URL) async throws {
-        let operation = "clock:" + time.id
+    private static func failed(_ time: OneClock.Time, at instant: Date, _ words: String, dataRoot root: URL) async throws {
+        ModuleLog.app("[clock] %@: %@", time.id, words)
+        guard !time.isPending else { return try await OneClock.at(root).answered(time, failing: words) }
+        try await Attention.postChecked(Happening(.world, subject: time.id, door: "clock",
+            words: words + " It was to read once and won't read again.",
+            once: "clock-failed:" + time.id + "@" + String(instant.timeIntervalSince1970)), dataRoot: root)
+    }
+
+    private static func scan(_ time: OneClock.Time, at instant: Date, dataRoot root: URL) async throws {
         do {
             var payload = try ScheduledReads.checkedPayload(time)
             let seen = payload.removeValue(forKey: "seen")?.arrayValue?.compactMap(\.stringValue) ?? []
@@ -248,20 +239,18 @@ extension NativeAgentEngine {
             try await ScheduledReads.checkCurrent(time, dataRoot: root)
             let posted = try await clockWork(dataRoot: root).scan(id: time.id, payload: payload, seen: seen)
             try await ScheduledReads.remember(seen: posted, read: time, dataRoot: root)
-            await RepairOwed.settle(root, operation: operation, evidence: .init(source: "clock", id: time.id)).value
+            try await OneClock.at(root).answered(time, failing: nil)
         } catch {
             if Task.isCancelled || error is CancellationError { throw error }
-            try await RepairOwed.oweChecked(root, id: "scan:" + time.id + ":" + UUID().uuidString, kind: .run, operation: operation,
-                owner: "clock/times.json > " + time.id, words: "The proactive scan \(time.id) did not complete: \(error.localizedDescription)",
-                nextCall: ToolFailureError.call("app", ["action": .string("schedule.list")]))
+            try await failed(time, at: instant, "The proactive scan \(time.id) did not complete: \(error.localizedDescription)", dataRoot: root)
         }
     }
 
     private static func read(action: String, input: [String: JSONValue], sourceDriven: Bool, dataRoot: URL) async throws
         -> (JSONValue, Date?, Bool) {
         let calendar = sourceDriven && action == ScheduledReads.calendarAction
-        return try await NativeAgentEngine.live.withPartDoor(envelope: .native(calendar ? calendarWatchWork : "scheduler:watch:" + action),
-            traced: true) { door in
+        return try await NativeAgentEngine.live.withPartDoor(
+            envelope: .native(calendar ? calendarWatchWork : "scheduler:watch:" + action)) { door in
             if let refusal = SchedulerJobNormalizer.watchRefusal(action: action, input: input, turn: door.turn) {
                 throw PartCallError(code: "not_a_read", message: refusal)
             }
@@ -291,51 +280,16 @@ extension NativeAgentEngine {
                 }
             }
             guard sourceDriven else { return (reply.payload, nil, false) }
-            guard answer?["status"] == .string("completed"), answer?["source"] == .string("eventkit"),
+            guard answer?["status"] == .string("completed"),
                   case .array(let rows)? = answer?[calendar ? "events" : "reminders"],
                   rows.allSatisfy({ $0.objectValue?["id"]?.stringValue?.isEmpty == false }) else {
                 throw PartCallError(code: "watch_read_unknown",
                     message: "The observation is unknown because \(action) supplied no checked EventKit rows.")
             }
             let complete = calendar ? answer?["truncated"] == .bool(false)
-                : answer?["next_offset"] == .null && (answer?["offset"] ?? .int(0)) == .int(0)
+                : answer?["next_offset"]?.exactIntegerValue == nil && (answer?["offset"] ?? .int(0)) == .int(0)
             guard calendar else { return (.array(rows), nil, complete) }
-            let entry = answer?[LocalPIMConnectorActions.nextWindowEntryKey]
-            if entry == .null { return (.array(rows), nil, complete) }
-            guard let seconds = entry?.finiteDoubleValue else {
-                throw PartCallError(code: "watch_read_unknown", message: "Calendar supplied no checked window-entry reading.")
-            }
-            return (.array(rows), Date(timeIntervalSinceReferenceDate: seconds), complete)
+            return (.array(rows), answer?["next_window_entry"]?.finiteDoubleValue.map(Date.init(timeIntervalSinceReferenceDate:)), complete)
         }
     }
-
-
-    private static func declarePartTimes(dataRoot root: URL) async {
-        let clock = OneClock.at(root)
-        do {
-            let files = try AbilityStore(dataRoot: root).files(includeProposals: false)
-            let declared = try await clock.times(owner: "part")
-            var wanted: Set<String> = []
-            for file in files {
-                for signal in file.wakes where signal.hasPrefix("schedule:") {
-                    let id = "part:\(file.id):\(signal.dropFirst("schedule:".count))"
-                    let zone = TimeZone.current
-                    let fields: JSONValue = .object(["type": .string("cron"), "expression": .string(String(signal.dropFirst("schedule:".count)))])
-                    guard let rhythm = SchedulerJobNormalizer.rhythm(fields, zone: zone),
-                          let next = SchedulerJobNormalizer.nextOccurrence(rhythm, after: Date(), zone: zone) else {
-                        ModuleLog.app("[clock] %@ wakes on %@, which is not a five-field cron; it is not on the clock", file.id, signal)
-                        continue
-                    }
-                    wanted.insert(id)
-                    if declared.contains(where: { $0.id == id }) { continue }
-                    try await clock.declare(.init(id: id, rhythm: rhythm, next: next, zone: zone,
-                                                  payload: .object(["part": .string(file.id), "signal": .string(signal)])))
-                }
-            }
-            for time in declared where !wanted.contains(time.id) { try await clock.withdraw(time.id) }
-        } catch {
-            ModuleLog.app("[clock] part schedules were left as they are: %@", error.localizedDescription)
-        }
-    }
-
 }

@@ -9,7 +9,7 @@ extension DoctorRuntime {
 
     public static func mergeReport(_ current: DoctorReport, liveChecks: [CheckResult]) -> DoctorReport {
         let liveIDs = Set(liveChecks.map(\.id))
-        let checks = current.checks.filter { !liveIDs.contains($0.checkID) } + liveChecks
+        let checks = current.checks.filter { !liveIDs.contains($0.id) } + liveChecks
         return DoctorReport(status: DoctorReadout.doctorRollup(checks.map(\.status)), repaired: current.repaired, checks: checks)
     }
 

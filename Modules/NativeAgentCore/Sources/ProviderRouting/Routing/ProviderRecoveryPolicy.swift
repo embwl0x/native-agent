@@ -3,25 +3,9 @@ import NativeAgentCore
 // Blueprint: | `ProviderRecoveryPolicy.swift` | `ProviderRecoveryPolicy`: typed failure classification and descriptions |
 
 public enum ProviderRecoveryPolicy {
-    enum Reconnect: Sendable {
-        case network
-        case provider
-    }
-
-    static func reconnect(_ error: Error) -> Reconnect? {
+    static func unanswered(_ error: Error) -> Bool {
         switch ProviderFailure.classify(error) {
-        case .network?, .offline?: return .network
-        case .overloaded?: return .provider
-        default: return nil
-        }
-    }
-
-    public static func isRecoverable(_ error: Error) -> Bool {
-        if let wrapped = error as? any ProviderFailureWrapping {
-            return isRecoverable(wrapped.providerFailureCause)
-        }
-        switch ProviderFailure.classify(error) {
-        case .network, .offline, .noReply, .overloaded, .rateLimited: return true
+        case .network?, .offline?, .overloaded?: return true
         default: return false
         }
     }
@@ -31,7 +15,6 @@ public enum ProviderRecoveryPolicy {
     }
 
     public static func userMessage(_ error: Error) -> String? {
-        if let stopped = error as? ProviderRecovery.Stopped { return stopped.errorDescription }
         if let repair = (error as? ProviderFailure.Diagnostic)?.repair { return repair.message }
         if let report = error as? ProviderFailure.Report { return report.userDescription }
         if let wrapped = error as? any ProviderFailureWrapping { return userMessage(wrapped.providerFailureCause) }

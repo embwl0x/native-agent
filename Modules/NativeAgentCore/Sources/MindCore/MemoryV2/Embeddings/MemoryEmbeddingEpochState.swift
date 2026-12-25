@@ -24,24 +24,17 @@ public struct MemoryEmbeddingCorpusRow: Sendable, Equatable {
 
 public struct MemoryEmbeddingStagedRow: Sendable {
     public let row: MemoryEmbeddingCorpusRow
-    public let result: MemoryEmbeddingItem
+    public let vector: [Float]
 
-    public init(row: MemoryEmbeddingCorpusRow, result: MemoryEmbeddingItem) {
+    public init(row: MemoryEmbeddingCorpusRow, vector: [Float]) {
         self.row = row
-        self.result = result
+        self.vector = vector
     }
-}
-
-public struct MemoryEmbeddingActivationFailure: Sendable, Equatable {
-    public let epoch: String
-    public let reason: String
-    public let recordedAt: String
 }
 
 public struct MemoryEmbeddingEpochState: Sendable, Equatable {
     public let activeEpoch: String?
     public let dimensions: Int?
-    public let activationFailure: MemoryEmbeddingActivationFailure?
 
     public var protected: Bool { activeEpoch != nil }
 }
@@ -51,7 +44,6 @@ public struct MemoryEmbeddingEpochActivationReport: Sendable, Equatable {
     public let memories: Int
     public let proposals: Int
     public let tombstones: Int
-    public let unembeddable: Int
 
     public var total: Int { memories + proposals + tombstones }
 }

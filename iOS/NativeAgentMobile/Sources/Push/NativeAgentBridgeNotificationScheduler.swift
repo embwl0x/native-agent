@@ -9,16 +9,7 @@ enum NativeAgentBridgeNotificationScheduler {
             await reportFailure(cause: "The Mac's notification has no title or body. Refresh Activity on the Mac to repair its notification publication.")
             return false
         }
-        var userInfo: [String: Any] = [:]
-        for (key, value) in metadata where key.hasPrefix("userInfo.") {
-            let cleanKey = String(key.dropFirst("userInfo.".count))
-            guard !cleanKey.isEmpty else { continue }
-            userInfo[cleanKey] = value
-        }
-        if userInfo["screen"] == nil {
-            userInfo["screen"] = "activity"
-        }
-        guard let eventID = userInfo["eventId"] as? String,
+        guard let eventID = metadata["userInfo.eventId"],
               NativeAgentDeviceEventIdentity.isCanonical(eventID) else {
             await reportFailure(cause: "The Mac's notification has no canonical event identity. Refresh Activity on the Mac to repair its notification publication.")
             return false

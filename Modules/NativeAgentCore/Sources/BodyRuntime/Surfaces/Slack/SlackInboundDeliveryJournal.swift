@@ -29,12 +29,25 @@ struct SlackPreparedUpload: Codable, Equatable, Sendable {
     let path: String
     let name: String
     let mime: String
+    var wordsBefore: Int? = nil
+    var ending: CarriedFile? = nil
 }
 
 struct SlackPreparedReply: Codable, Equatable, Sendable {
+    enum Part: Sendable {
+        case words(String)
+        case file(Int)
+
+        var text: String? {
+            if case .words(let words) = self { return words }
+            return nil
+        }
+    }
+
     let text: String
-    let uploads: [SlackPreparedUpload]
+    var uploads: [SlackPreparedUpload]
     let fingerprint: String
+    var notes: [String]? = nil
 
     static func make(text raw: String, uploads: [SlackPreparedUpload]) -> SlackPreparedReply {
         let text = TurnSecretRedactor.redactText(raw)
@@ -45,14 +58,36 @@ struct SlackPreparedReply: Codable, Equatable, Sendable {
         return SlackPreparedReply(
             text: text,
             uploads: uploads,
-            fingerprint: digest.map { String(format: "%02x", $0) }.joined()
+            fingerprint: SHA256Hex.encode(digest)
         )
     }
 
-    var textParts: [String] { SlackWebAPI.messageParts(text) }
-    func partFingerprint(_ index: Int) -> String {
-        if textParts.count == 1 { return fingerprint }
-        return SHA256.hash(data: Data("\(fingerprint):\(index)".utf8)).map { String(format: "%02x", $0) }.joined()
+    var parts: [Part] {
+        TranscriptPlace.passages(text, places: uploads.map(\.wordsBefore)).flatMap { passage -> [Part] in
+            switch passage {
+            case .words(let words): SlackWebAPI.messageParts(words).map(Part.words)
+            case .thing(let index): [.file(index)]
+            }
+        } + (notes ?? []).map(Part.words)
+    }
+
+    var textParts: [String] { parts.compactMap(\.text) }
+    var hasUnconfirmedFile: Bool { uploads.contains { $0.ending?.isUnconfirmed == true } }
+
+    mutating func sendAgain() {
+        for index in uploads.indices where uploads[index].ending?.isUnconfirmed == true { uploads[index].ending = nil }
+    }
+
+    func ended(_ index: Int, _ ending: CarriedFile) -> SlackPreparedReply {
+        var reply = self
+        reply.uploads[index].ending = ending
+        if let note = ending.note(uploads[index].name, door: "Slack") { reply.notes = (notes ?? []) + [TurnSecretRedactor.redactText(note)] }
+        return reply
+    }
+
+    func partFingerprint(_ index: Int, count: Int) -> String {
+        if count == 1 { return fingerprint }
+        return SHA256Hex.of(utf8: "\(fingerprint):\(index)")
     }
 }
 
@@ -87,10 +122,32 @@ struct SlackInboundDeliveryRecord: Codable, Equatable, Sendable {
 
     var confirmedTextCount: Int { confirmedText == true ? (prepared?.textParts.count ?? 0) : (confirmedTextPartCount ?? 0) }
 
+    var nextWordFingerprint: String? {
+        guard let prepared, confirmedText != true else { return nil }
+        let parts = prepared.parts
+        let next = confirmedTextPartCount ?? 0
+        var words = 0
+        for part in parts {
+            switch part {
+            case .words:
+                if words == next { return prepared.partFingerprint(next, count: parts.count { $0.text != nil }) }
+                words += 1
+            case .file(let index):
+                if prepared.uploads[index].ending == nil { return nil }
+            }
+        }
+        return nil
+    }
+
+    mutating func readUploads() {
+        for index in 0..<(confirmedUploadCount ?? 0) { prepared?.uploads[index].ending = .went }
+        confirmedUploadCount = nil
+    }
+
     var hasValidUploadProgress: Bool {
-        (0...(prepared?.uploads.count ?? 0)).contains(confirmedUploadCount ?? 0)
-            && (0...(prepared?.textParts.count ?? 0)).contains(confirmedTextCount)
-            && (confirmedTextPartCount == nil || (confirmedText != true && confirmedTextPartCount == confirmedTextCount))
+        guard (0...(prepared?.uploads.count ?? 0)).contains(confirmedUploadCount ?? 0) else { return false }
+        guard let count = confirmedTextPartCount else { return true }
+        return confirmedText != true && (0...(prepared?.textParts.count ?? 0)).contains(count)
     }
 
     var awaitsResend: Bool {
@@ -174,18 +231,17 @@ public actor SlackInboundDeliveryJournal {
         let path = path(dataRoot: dataRoot)
         guard let file = try loadFile(path: path) else { return nil }
         return RecoverySummary(
-            pendingCount: file.records.filter(\.holdsAdmission).count,
-            unknownCount: file.records.filter { $0.phase == .outcomeUnknown }.count,
+            pendingCount: file.records.count(where: \.holdsAdmission),
+            unknownCount: file.records.count { $0.phase == .outcomeUnknown },
             pendingLimit: max(1, file.pendingLimit ?? 100)
         )
     }
 
     public nonisolated static func failedReplyClaims(dataRoot: URL) throws -> [(path: URL, at: String)] {
         let path = path(dataRoot: dataRoot)
-        let formatter = ISO8601DateFormatter()
         guard let file = try loadFile(path: path) else { return [] }
         return file.records.filter { $0.phase == .failedBeforeAnswer }.map {
-            (path: path, at: formatter.string(from: $0.updatedAt))
+            (path: path, at: NativeTimestampFormat.plainZulu($0.updatedAt))
         }
     }
 
@@ -195,7 +251,7 @@ public actor SlackInboundDeliveryJournal {
             if let existing = file.records.first(where: { $0.inbound.eventId == inbound.eventId }) {
                 return existing.phase.isTerminal ? .alreadyDelivered : .claimed(existing)
             }
-            guard file.records.filter(\.holdsAdmission).count < pendingCap || inbound.text == "/retry resend" else {
+            guard file.records.count(where: \.holdsAdmission) < pendingCap || inbound.text == "/retry resend" else {
                 throw SlackInboundJournalError.saturated(pendingCap)
             }
             let record = SlackInboundDeliveryRecord(
@@ -234,11 +290,11 @@ public actor SlackInboundDeliveryJournal {
             var file = try load()
             if let record = file.records.first(where: { $0.inbound.eventId == inbound.eventId }) {
                 guard record.assistantRunId == runId, record.assistantSessionId == sessionId,
-                      record.prepared == reply, record.inbound.channelId == inbound.channelId,
+                      record.prepared?.fingerprint == reply.fingerprint, record.inbound.channelId == inbound.channelId,
                       record.inbound.threadTs == inbound.threadTs else { throw SlackInboundJournalError.malformed }
                 return record
             }
-            guard file.records.filter(\.holdsAdmission).count < pendingCap else { throw SlackInboundJournalError.saturated(pendingCap) }
+            guard file.records.count(where: \.holdsAdmission) < pendingCap else { throw SlackInboundJournalError.saturated(pendingCap) }
             let record = SlackInboundDeliveryRecord(lifeID: try DataRootLife.current(in: dataRoot), inbound: inbound,
                 phase: .prepared,
                 prepared: reply, dispatchStartedAt: nil, updatedAt: Date(),
@@ -359,23 +415,25 @@ public actor SlackInboundDeliveryJournal {
         }
     }
 
-    func confirmReplyPart(eventId: String, isText: Bool) throws -> SlackInboundDeliveryRecord {
-        try mutate(eventId: eventId) {
-            if isText {
-                let count = $0.confirmedTextCount
-                guard count < ($0.prepared?.textParts.count ?? 0) else { throw SlackInboundJournalError.malformed }
-                let next = count + 1
-                let complete = next == $0.prepared?.textParts.count
-                $0.confirmedText = complete
-                $0.confirmedTextPartCount = complete ? nil : next
-            }
-            else {
-                let count = $0.confirmedUploadCount ?? 0
-                guard count < ($0.prepared?.uploads.count ?? 0) else { throw SlackInboundJournalError.malformed }
-                $0.confirmedUploadCount = count + 1
-            }
+    func confirmWords(eventId: String) throws {
+        _ = try mutate(eventId: eventId) {
+            let next = $0.confirmedTextCount + 1, count = $0.prepared?.textParts.count ?? 0
+            guard next <= count else { throw SlackInboundJournalError.malformed }
+            $0.confirmedText = next == count
+            $0.confirmedTextPartCount = next == count ? nil : next
             $0.phase = .prepared
             $0.dispatchStartedAt = nil
+            $0.updatedAt = Date()
+        }
+    }
+
+    func keepReply(eventId: String, _ reply: SlackPreparedReply) throws {
+        _ = try mutate(eventId: eventId) {
+            guard $0.prepared?.fingerprint == reply.fingerprint else { throw SlackInboundJournalError.malformed }
+            let said = $0.confirmedTextCount
+            $0.prepared = reply
+            $0.confirmedText = nil
+            $0.confirmedTextPartCount = said
             $0.updatedAt = Date()
         }
     }
@@ -482,6 +540,7 @@ public actor SlackInboundDeliveryJournal {
                 file.records[original].phase = .prepared
                 file.records[original].dispatchStartedAt = nil
                 file.records[original].previewCreationUnknown = nil
+                file.records[original].prepared?.sendAgain()
                 file.records[command].phase = file.records[command].failedBeforeAnswer == true ? .failedBeforeAnswer : .delivered
                 file.records[command].outcomeDetail = nil
             }
@@ -549,6 +608,7 @@ public actor SlackInboundDeliveryJournal {
                             || $0.phase == .delivered || $0.phase == .completedWithoutPost
                             || $0.phase == .outcomeUnknown || $0.phase == .failedBeforeAnswer || $0.phase == .stopped || $0.prepared != nil)
                   }) else { throw SlackInboundJournalError.malformed }
+            for i in file.records.indices { file.records[i].readUploads() }
             let life = try DataRootLife.current(in: path.deletingLastPathComponent().deletingLastPathComponent())
             for i in file.records.indices where file.records[i].phase != .delivered && file.records[i].phase != .completedWithoutPost
                 && DataRootLife.life(of: file.records[i].lifeID) != life {
@@ -568,8 +628,7 @@ public actor SlackInboundDeliveryJournal {
             .filter { $0.phase.isTerminal }
             .sorted { $0.updatedAt > $1.updatedAt }
         if terminal.count > terminalCap {
-            let referenced = try CodexCompletionReadout.unsettledAnswerRuns(
-                configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+            let referenced = try ReplyCompletionLedger.unsettledAnswerRuns(dataRoot: dataRoot)
             let protected = terminal.filter { record in
                 !Set(record.settledAssistantRuns?.keys.map { $0 } ?? [])
                     .union([record.assistantRunId, record.assistantOriginRunId].compactMap { $0 }).isDisjoint(with: referenced)

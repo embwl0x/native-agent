@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import Observation
 import NativeAgentShared
-// Blueprint: | `ManagedEmbeddingProvider.swift` | Serving backend selection, model attachment announced to derived readers once resident, and embedding observation |
+// Blueprint: | `ManagedEmbeddingProvider.swift` | Serving backend selection, one shared activation probe per load and notification after verified attachment |
 
 @Observable
 public final class ManagedEmbeddingProvider: EmbeddingProvider {
@@ -13,18 +13,31 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
     public static let failClosedBackend = "fail-closed"
     public static let performanceMode = "performance"
 
+    private struct Activation: Sendable {
+        let provider: CoreMLEmbeddingProvider
+        let probe: MemoryEmbeddingBatch
+    }
+
     private struct State {
+        var load: Task<Activation, Error>?
         var coreMLProvider: CoreMLEmbeddingProvider?
         var lastLoadedAt: Date?
         var lastLoadError: String?
         var loadCount: Int = 0
         var unloadCount: Int = 0
         var loadGeneration: UInt64 = 0
+
+        mutating func invalidateLoad() {
+            loadGeneration &+= 1
+            load?.cancel()
+            load = nil
+            if coreMLProvider != nil { unloadCount += 1 }
+            coreMLProvider = nil
+        }
     }
 
     private let dataRoot: URL
     private let mock: MockEmbeddingProvider
-    private let loadLock = Mutex(())
     private let state = Mutex<State>(State())
 
     public init(dataRoot: URL, dimensions: Int = 384) {
@@ -83,38 +96,48 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
 
     @concurrent public func warmUp() async throws {
         let config = try Self.readBackendChecked(dataRoot: dataRoot)
-        guard config != Self.mockBackend else { return }
-        if state.withLock({ $0.coreMLProvider != nil }) { return }
-        let provider = try loadCoreMLProvider(config: config)
-        _ = try await provider.embed(["warmup"])
+        guard config != Self.mockBackend, !state.withLock({ $0.coreMLProvider != nil }) else { return }
+        _ = try await loadCoreMLProvider(config: config)
+    }
+
+    @concurrent func activationProbe(fresh: Bool) async throws -> MemoryEmbeddingBatch {
+        let config = try Self.readBackendChecked(dataRoot: dataRoot)
+        let texts = [MemoryEmbeddingEpoch.activationProbeText]
+        if config == Self.mockBackend { return try await mock.embedWithEpoch(texts) }
+        if fresh, let provider = state.withLock({ $0.coreMLProvider }) {
+            return try await provider.embedWithEpoch(texts)
+        }
+        return try await loadCoreMLProvider(config: config).probe
     }
 
     @concurrent public func embedIfResidentWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch? {
         let config = try Self.readBackendChecked(dataRoot: dataRoot)
         guard config != Self.mockBackend, !texts.isEmpty else { return nil }
         guard let provider = state.withLock({ $0.coreMLProvider }) else { return nil }
-        return try await provider.embedWithEpoch(texts)
-    }
-
-    @concurrent public func embedItemsIfResidentWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch? {
-        let config = try Self.readBackendChecked(dataRoot: dataRoot)
-        guard config != Self.mockBackend, !texts.isEmpty else { return nil }
-        guard let provider = state.withLock({ $0.coreMLProvider }) else { return nil }
         let sliceSize = 8
-        var items: [MemoryEmbeddingItem] = []
-        items.reserveCapacity(texts.count)
-        try Task.checkCancellation()
+        var vectors: [[Float]] = []
+        vectors.reserveCapacity(texts.count)
         for start in stride(from: 0, to: texts.count, by: sliceSize) {
-            let slice = Array(texts[start...].prefix(sliceSize))
-            let batch = try await provider.embedItemsWithEpoch(slice)
             try Task.checkCancellation()
-            items.append(contentsOf: batch.items)
+            vectors += try await provider.embed(Array(texts[start...].prefix(sliceSize)))
         }
-        return MemoryEmbeddingItemBatch(epoch: provider.embeddingEpoch, items: items)
+        return MemoryEmbeddingBatch(epoch: provider.embeddingEpoch, vectors: vectors)
     }
 
     public func embedWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch {
         try await embedWithEpoch(texts, asQueries: false)
+    }
+
+    public func passages(of text: String) -> MemoryPassageSplit? {
+        state.withLock { $0.coreMLProvider }?.passages(of: text)
+    }
+
+    public func queryPassages(of text: String) -> [String] {
+        guard let provider = state.withLock({ $0.coreMLProvider }) else { return [text] }
+        let instruction = Self.queryInstruction(forModel: provider.modelId) ?? ""
+        let passages = provider.passages(of: text, behind: instruction)
+            .map { text[$0].trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return passages.isEmpty ? [text] : passages
     }
 
     static func queryInstruction(forModel modelID: String) -> String? {
@@ -126,17 +149,12 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
     }
 
     @concurrent private func embedWithEpoch(_ texts: [String], asQueries: Bool) async throws -> MemoryEmbeddingBatch {
-        let provider = try predictionProvider()
+        let provider = try await predictionProvider()
         let instruction = asQueries ? Self.queryInstruction(forModel: provider.modelId) : nil
         return try await provider.embedWithEpoch(instruction.map { prefix in texts.map { prefix + $0 } } ?? texts)
     }
 
-    @concurrent public func embedItemsWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch {
-        let provider = try predictionProvider()
-        return try await provider.embedItemsWithEpoch(texts)
-    }
-
-    private func predictionProvider() throws -> any EmbeddingProvider {
+    private func predictionProvider() async throws -> any EmbeddingProvider {
         let config = try Self.readBackendChecked(dataRoot: dataRoot)
         guard config != Self.mockBackend else {
             return mock
@@ -144,7 +162,7 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
 
         let provider: any EmbeddingProvider
         do {
-            provider = try loadCoreMLProvider(config: config)
+            provider = try await loadCoreMLProvider(config: config).provider
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -221,9 +239,10 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
         }
     }
 
-    func prepareBackend(enabled: Bool) throws -> any EmbeddingProvider {
-        if !enabled { return mock }
-        return try loadCoreMLProvider(config: Self.readBackendChecked(dataRoot: dataRoot))
+    func prepareBackend(enabled: Bool) async throws -> (provider: any EmbeddingProvider, probe: MemoryEmbeddingBatch?) {
+        if !enabled { return (mock, nil) }
+        let active = try await loadCoreMLProvider(config: Self.readBackendChecked(dataRoot: dataRoot))
+        return (active.provider, active.probe)
     }
 
     func setBackend(enabled: Bool) async throws {
@@ -235,57 +254,67 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
         )
         if previous != (enabled ? Self.coreMLBackend : Self.mockBackend) {
             withMutation(keyPath: \.runtimeSnapshot) {
-                state.withLock { $0.loadGeneration &+= 1 }
+                state.withLock { state in
+                    if state.coreMLProvider == nil { state.invalidateLoad() }
+                }
             }
         }
     }
 
     public func release() {
         withMutation(keyPath: \.runtimeSnapshot) {
-            state.withLock { state in
-                if state.coreMLProvider != nil {
-                    state.unloadCount += 1
-                }
-                state.coreMLProvider = nil
-                state.loadGeneration &+= 1
-            }
+            state.withLock { $0.invalidateLoad() }
         }
     }
 
-    private func loadCoreMLProvider(config: String) throws -> any EmbeddingProvider {
-        return try loadLock.withLock { _ in
-            let (existing, generation) = try state.withLock { state in
-                guard try Self.readBackendChecked(dataRoot: dataRoot) == config else { throw CancellationError() }
-                return (state.coreMLProvider, state.loadGeneration)
+    private func loadCoreMLProvider(config: String) async throws -> Activation {
+        try Task.checkCancellation()
+        let load = try state.withLock { state -> Task<Activation, Error> in
+            guard try Self.readBackendChecked(dataRoot: dataRoot) == config else { throw CancellationError() }
+            if let load = state.load { return load }
+            let generation = state.loadGeneration
+            let load = Task.detached { try await self.activate(config: config, generation: generation) }
+            state.load = load
+            return load
+        }
+        let active = try await load.value
+        try Task.checkCancellation()
+        guard state.withLock({ $0.coreMLProvider === active.provider }) else { throw CancellationError() }
+        return active
+    }
+
+    private func activate(config: String, generation: UInt64) async throws -> Activation {
+        do {
+            try Task.checkCancellation()
+            let provider = try CoreMLEmbeddingProvider.bundled(extrasRoot: dataRoot)
+            try Task.checkCancellation()
+            let probe = try await provider.embedWithEpoch([MemoryEmbeddingEpoch.activationProbeText])
+            guard probe.vectors.count == 1, let vector = probe.vectors.first else {
+                throw MemoryV2Error.underlying("The memory search model did not return its activation probe vector.")
             }
-            if let existing { return existing }
-            let provider: CoreMLEmbeddingProvider
-            do {
-                provider = try CoreMLEmbeddingProvider.bundled(extrasRoot: dataRoot)
-            } catch {
-                recordLoadFailure(error, generation: generation)
-                throw error
-            }
-            let installed: Result<Bool, Error> = withMutation(keyPath: \.runtimeSnapshot) {
+            try VectorMath.requireUsable(vector, dimensions: provider.dimensions)
+            let installed: Result<Void, Error> = withMutation(keyPath: \.runtimeSnapshot) {
                 state.withLock { state in
                     Result {
                         guard state.loadGeneration == generation,
-                              try Self.readBackendChecked(dataRoot: dataRoot) == config else { return false }
+                              try Self.readBackendChecked(dataRoot: dataRoot) == config else { throw CancellationError() }
                         state.coreMLProvider = provider
                         state.lastLoadedAt = Date()
                         state.lastLoadError = nil
                         state.loadCount += 1
-                        return true
                     }
                 }
             }
-            guard try installed.get() else { throw CancellationError() }
+            try installed.get()
             let root = dataRoot.standardizedFileURL.path
             Task {
                 await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
                     namespace: "embedder", stableID: "resident", operation: .changed, canonicalLocator: root, reason: "embedder_warmed"))
             }
-            return provider
+            return Activation(provider: provider, probe: probe)
+        } catch {
+            recordLoadFailure(error, generation: generation)
+            throw error
         }
     }
 
@@ -294,7 +323,7 @@ public final class ManagedEmbeddingProvider: EmbeddingProvider {
             state.withLock { state in
                 guard state.loadGeneration == generation else { return }
                 state.lastLoadError = String(describing: error)
-                state.coreMLProvider = nil
+                state.load = nil
             }
         }
     }

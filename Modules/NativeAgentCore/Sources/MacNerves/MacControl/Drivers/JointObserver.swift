@@ -266,7 +266,7 @@ final class JointObserver: @unchecked Sendable {
         focusedWindow = window
         windowNumber = nil
         try subscribe(window: window, focus: focus)
-        let windowValues = try values(window, [kAXTitleAttribute, kAXDocumentAttribute, "AXSheets", kAXRoleAttribute, kAXPositionAttribute, kAXSizeAttribute])
+        let windowValues = try values(window, [kAXTitleAttribute, kAXDocumentAttribute, kAXRoleAttribute])
         let title = try windowValues[kAXTitleAttribute] as? String
         let titleObservedAt = title.map { _ in Date() }
         let focusValues = try values(focus, [kAXRoleAttribute, kAXSelectedTextRangeAttribute])
@@ -284,26 +284,11 @@ final class JointObserver: @unchecked Sendable {
             }
             fields["focus"] = .object(focused)
         }
-        if let sheets = try windowValues["AXSheets"] as? [AXUIElement] { fields["has_sheet"] = .bool(!sheets.isEmpty) }
         if try windowValues[kAXRoleAttribute] as? String == kAXSheetRole { fields["has_sheet"] = .bool(true) }
         if let window, let sheetWindow, CFEqual(window, sheetWindow) { fields["has_sheet"] = .bool(true) }
-        if let position = try windowValues[kAXPositionAttribute], CFGetTypeID(position) == AXValueGetTypeID() {
-            let size: CFTypeRef?
-            do { size = try windowValues[kAXSizeAttribute] }
-            catch {
-                fields["attribute_gaps"] = .array([.string(error.localizedDescription)])
-                size = nil
-            }
-            var point = CGPoint.zero, extent = CGSize.zero
-            if let size, CFGetTypeID(size) == AXValueGetTypeID(),
-               unsafe AXValueGetValue(position as! AXValue, .cgPoint, &point), unsafe AXValueGetValue(size as! AXValue, .cgSize, &extent) {
-                let frame = MacAXFrame(x: point.x, y: point.y, w: extent.width, h: extent.height)
-                let matches = SystemMacVisualObstructionProbe.windows().filter { $0.ownerPID == pid && MacAXWindowIdentity.rectsMatch($0.frame, frame) }
-                if matches.count == 1 {
-                    windowNumber = matches[0].number
-                    fields["window_id"] = .int(Int64(matches[0].number))
-                }
-            }
+        if let window {
+            windowNumber = try bounded(window, "Window number") { MacSeat.number(of: window) }
+            fields["window_id"] = windowNumber.map { .int(Int64($0)) }
         }
         owner?.published(fields, by: self, agentDriven: agentDriven, titleObservedAt: titleObservedAt)
     }

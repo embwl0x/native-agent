@@ -3,16 +3,8 @@ import NativeAgentShared
 // Blueprint: | `ContextSecretContentPolicy.swift` | Shared credential redaction and nested URL decoding |
 
 public enum ContextSecretContentPolicy {
-    private static let wholeFieldMemo = TextMemo<Bool>(byteBound: 4 << 20) { _ in MemoryLayout<Bool>.size }
-
-    private static func matchesWholeFieldPattern(_ candidate: String) -> Bool {
-        wholeFieldPatterns.contains { pattern in
-            candidate.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
-        }
-    }
-
     public static func containsSecretLikeContent(_ source: String) -> Bool {
-        wholeFieldMemo.value(for: source, compute: matchesWholeFieldPattern) || TurnSecretRedactor.redactText(source) != source
+        wholeFieldPatterns.matches(source) || TurnSecretRedactor.redactText(source) != source
     }
 
     public static func containsLiteralSecretLikeContent(_ source: String) -> Bool {
@@ -65,6 +57,7 @@ public enum ContextSecretContentPolicy {
         let full = NSRange(location: 0, length: text.length)
         let detected: [NSRange] = links.matches(in: source, range: full).map(\.range)
         let explicit: [NSRange] = authorities.matches(in: source, range: full).map(\.range)
+        guard !detected.isEmpty || !explicit.isEmpty else { return source }
         var candidates: [NSRange] = [], detectedIndex = 0, explicitIndex = 0
         candidates.reserveCapacity(detected.count + explicit.count)
         while detectedIndex < detected.count || explicitIndex < explicit.count {
@@ -93,18 +86,15 @@ public enum ContextSecretContentPolicy {
     }
 
     private static func uncachedText(_ source: String, memo: Memo) -> String {
-        let withholdField = memo.useGlobalMemo
-            ? wholeFieldMemo.value(for: source, compute: matchesWholeFieldPattern)
-            : matchesWholeFieldPattern(source)
-        if withholdField { return "[redacted]" }
+        if wholeFieldPatterns.matches(source) { return "[redacted]" }
         return memo.useGlobalMemo
             ? TurnSecretRedactor.redactText(source)
             : TurnSecretRedactor.redactText(source) { kind, _ in "[REDACTED_\(kind)]" }
     }
 
     private static func decodedFragment(_ source: String) -> String? {
+        guard source.utf8.contains(37) else { return source }
         let bytes = Array(source.utf8)
-        guard bytes.contains(37) else { return source }
         func hex(_ byte: UInt8) -> UInt8? {
             switch byte {
             case 48...57: return byte - 48
@@ -223,14 +213,16 @@ public enum ContextSecretContentPolicy {
         catch { preconditionFailure("Context URL detector failed: \(error)") }
     }()
 
-    private static let wholeFieldPatterns = [
-        #"-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----"#,
-        #"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b"#,
-        #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#,
-        #"\b(?:ABSK[A-Za-z0-9+/]{20,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=%]{20,})"#,
-        #"\bgh[pousr]_[A-Za-z0-9]{20,}\b"#,
-        #"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{20,}"#,
-        #"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#,
-        #"(?m)^\s*(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|password|passwd|client[_ -]?secret)\s*[:=]\s*[\"']?[A-Za-z0-9_./+~=-]{12,}"#,
-    ]
+    private static let wholeFieldPatterns = SecretPatterns([
+        .init("PRIVATE_KEY", #"-----BEGIN(?: [A-Z0-9]+)? PRIVATE KEY-----"#, signs: [["-----begin "], ["private key-----"]]),
+        .init("OPENAI_KEY", #"\bsk-(?:ant-)?[A-Za-z0-9_-]{20,}\b"#, signs: [["sk-"]]),
+        .init("AWS_ACCESS_KEY", #"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"#, signs: [["akia", "asia"]]),
+        .init("AWS_BEDROCK_API_KEY", #"\b(?:ABSK[A-Za-z0-9+/]{20,}={0,2}|bedrock-api-key-[A-Za-z0-9+/=%]{20,})"#,
+              signs: [["absk", "bedrock-api-key-"]]),
+        .init("GITHUB_TOKEN", #"\bgh[pousr]_[A-Za-z0-9]{20,}\b"#, signs: [["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]]),
+        .init("BEARER_TOKEN", #"\bBearer[ \t]+[A-Za-z0-9._~+/=-]{20,}"#, signs: [["bearer"]]),
+        .init("JWT", #"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#, signs: [["eyj"], ["."]]),
+        .init("NAMED_SECRET", #"(?m)^\s*(?:api[_ -]?key|access[_ -]?token|auth[_ -]?token|password|passwd|client[_ -]?secret)"#
+            + #"\s*[:=]\s*[\"']?[A-Za-z0-9_./+~=-]{12,}"#, signs: [["key", "token", "password", "passwd", "secret"], [":", "="]]),
+    ])
 }

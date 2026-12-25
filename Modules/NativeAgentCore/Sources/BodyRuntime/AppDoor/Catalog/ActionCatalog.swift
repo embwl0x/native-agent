@@ -12,22 +12,22 @@ struct ActionCatalog: Sendable {
 
     init(minimumInterval: TimeInterval?) {
         self.minimumInterval = minimumInterval
-        var rows = BrowserActions.webActions
-        rows += FileActions.fileActions
-        rows += MemoryActions.memoryReadActions
-        rows += ChatActions.historyActions
-        rows += QuietAdminActions.personaActions
-        rows += ChatActions.turnActions
+        var rows = BrowserActions.webActions.holding(.page)
+        rows += FileActions.fileActions.holding(.file, writes: .own)
+        rows += MemoryActions.memoryReadActions.holding(.own)
+        rows += ChatActions.historyActions.holding(.own)
+        rows += QuietAdminActions.personaActions.holding(.own)
+        rows += ChatActions.turnActions.holding(.own)
         rows += PersonalAppActions.personalAppActions
-        rows += ScheduleActions.schedulerActions
-        rows += MemoryActions.memoryWriteActions
-        rows += DeskActions.collaborationActions
-        rows += MemoryActions.innerStateActions
-        rows += DeskActions.deskActions
-        rows += StudioActions.studioActions
-        rows += MemoryActions.memoryReviewActions
-        rows += BotActions.standingBotActions(minimumInterval: minimumInterval)
-        rows += AgentCommsActions.agentCommunicationActions
+        rows += ScheduleActions.schedulerActions.holding(.own)
+        rows += MemoryActions.memoryWriteActions.holding(.own)
+        rows += DeskActions.collaborationActions.holding(.own)
+        rows += MemoryActions.innerStateActions.holding(.own)
+        rows += DeskActions.deskActions.holding(.own)
+        rows += StudioActions.studioActions.holding(.own)
+        rows += MemoryActions.memoryReviewActions.holding(.own)
+        rows += BotActions.standingBotActions(minimumInterval: minimumInterval).holding(.own)
+        rows += AgentCommsActions.agentCommunicationActions.holding(.own)
         rows += MacActions.macActions
         ordered = rows
         tools = Dictionary(uniqueKeysWithValues: rows.map { ($0.schema.name, $0) })

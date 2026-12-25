@@ -12,7 +12,7 @@ import PersistenceCore
 import OSLog
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `AppDelegate+Launch.swift` | `AppDelegate`: Launch, turn-safe quit, ingress retirement and shared sleep settlement |
+// Blueprint: | `AppDelegate+Launch.swift` | `AppDelegate`: Launch, the Services provider among it, turn-safe quit that tells the window whether the user quit or this app is being replaced, ingress retirement and shared sleep settlement |
 
 extension AppDelegate {
     @MainActor private static var launchTask: Task<Void, Never>?
@@ -28,6 +28,7 @@ extension AppDelegate {
         UNUserNotificationCenter.current().delegate = self
         NativeAgentEngine.installActionLabelsAtLaunch()
         NativeAgentNotificationActions.register()
+        AskService.register()
         Self.launchTask = Task {
             defer { Self.launchTask = nil }
             await finishLaunching()
@@ -39,7 +40,7 @@ extension AppDelegate {
         do { try await ApplicationLifetime.shared.prepare() }
         catch {
             guard !Task.isCancelled else { return }
-            Self.terminateFromRunLoop()
+            Self.quitFromRunLoop()
             return
         }
         guard !Task.isCancelled else { return }
@@ -74,6 +75,7 @@ extension AppDelegate {
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
+        MacSleep.shared.watch { _ = await NativeAgentEngine.liveDeviceSync.bridge.sayGoodbye(.asleep)?.value }
         await NativeAgentEngine.startContextFlowAtLaunch(dataRoot: PersistenceCore.defaultDataRoot())
         guard !Task.isCancelled else { return }
 
@@ -113,7 +115,6 @@ extension AppDelegate {
         DispatchQueue.global(qos: .userInitiated).async(execute: bridgeWork)
         let forwarder = ICloudIncomingTurnForwarder(sync: NativeAgentEngine.liveDeviceSync, port: EngineICloudIncomingTurnPort(
             engine: .live, client: { AppDelegate.residentIOSChatClient },
-            received: { MacChatUnreadSessions.shared.received(in: $0) },
             presentation: {
                 guard let appModel = ApplicationLifetime.shared.appModel else {
                     throw NSError(domain: "NativeAgentControlHandoff", code: 1,
@@ -121,9 +122,7 @@ extension AppDelegate {
                 }
                 return appModel
             }))
-        NativeAgentEngine.startDeviceSyncAtLaunch(
-            forward: { await forwarder.forwardToSwiftRuntime($0, route: $1) },
-            registerLoginItem: AppDelegate.registerLoginItemInBackground)
+        NativeAgentEngine.startDeviceSyncAtLaunch { await forwarder.forwardToSwiftRuntime($0, route: $1) }
         ModuleLog.app("[launch] body ready, resident startup dispatched")
     }
 
@@ -182,21 +181,25 @@ extension AppDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if Self.quitWaitingForTurns { return .terminateLater }
         Self.quitWaitingForTurns = true
+        RootHold.leave()
         let lifetime = ApplicationLifetime.shared
         lifetime.stopPreparation()
         ChatCancelFlag.interruptForRestart()
+        let leaving = Self.leavingAsked ?? (Self.installerWaits ? .replaced : .quit)
+        let goodbye = lifetime.appModel == nil ? nil
+            : NativeAgentEngine.liveDeviceSync.bridge.sayGoodbye(leaving == .replaced ? .restarting : .closed)
         closeQuitIngress()
         let browserDrain = BrowserWindowController.shared.stopIPCServer()
-        let faceClose = Task { await Self.closeFaceProcess() }
+        let faceClose = Task { await Self.closeFaceProcess(leaving) }
         if lifetime.appModel != nil {
-            settleQuit(after: faceClose, browserDrain: browserDrain)
+            settleQuit(after: faceClose, browserDrain: browserDrain, goodbye: goodbye)
         } else {
             Task { @MainActor in
                 await faceClose.value
                 await lifetime.joinPreparation()
                 if lifetime.appModel != nil {
                     closeQuitIngress()
-                    settleQuit(after: faceClose, browserDrain: browserDrain)
+                    settleQuit(after: faceClose, browserDrain: browserDrain, goodbye: nil)
                 } else {
                     await browserDrain.value
                     NSApp.reply(toApplicationShouldTerminate: true)
@@ -207,7 +210,7 @@ extension AppDelegate {
     }
 
     @MainActor
-    private func settleQuit(after faceClose: Task<Void, Never>, browserDrain: Task<Void, Never>) {
+    private func settleQuit(after faceClose: Task<Void, Never>, browserDrain: Task<Void, Never>, goodbye: Task<Void, Never>?) {
         let producerDrain = NativeAgentEngine.beginQuitProducerSettlement(appLaunch: Self.launchTask,
             appObservers: [approvalNotificationTask].compactMap { $0 })
         let settlement = NativeAgentEngine.beginQuitSleep(after: producerDrain, browserDrain: browserDrain)
@@ -215,8 +218,10 @@ extension AppDelegate {
             await NativeAgentEngine.quitDrained("Face window") { await faceClose.value }
             let slept = await NativeAgentEngine.sleepMind(after: settlement)
             ModuleLog.app("[quit] the agent's sleep: %@", slept)
-            await NativeAgentEngine.retireResidentWork(after: settlement, shutdownSenses: { await SensesAssembly.shutdown() })
-            ModuleLog.app("[quit] resident work retired")
+            if await NativeAgentEngine.retireResidentWork(after: settlement, shutdownSenses: { await SensesAssembly.shutdown() }) {
+                ModuleLog.app("[quit] resident work retired")
+            }
+            await NativeAgentEngine.quitDrained("the goodbye to the phone") { await goodbye?.value }
             do { try MacPersonInput.remember() } catch { ModuleLog.app("[quit] the user's last input not remembered: %@", error.localizedDescription) }
             let main = CFRunLoopGetMain()
             CFRunLoopPerformBlock(main, CFRunLoopMode.commonModes.rawValue) {

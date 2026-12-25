@@ -21,9 +21,9 @@ struct ImageGenerateArgs: DoorArgs {
         Codex only: auto, opaque or transparent prompt preference; transparency requires PNG/WebP. Inspect alpha. Omit on \
         OpenAI API.
         """)
+    private static let counts = 1...4
     static let nField = DoorFieldDescriptor.int("n", """
-        Codex requests are independent. Count defaults to \(CodexImageGenerationRequest.defaultImageCount) and is clamped to \
-        \(CodexImageGenerationRequest.imageCounts.lowerBound)–\(CodexImageGenerationRequest.imageCounts.upperBound). OpenAI API receives n.
+        Both routes clamp n to \(counts.lowerBound)–\(counts.upperBound) (default \(counts.lowerBound)). Codex requests are independent.
         """)
     static let timeoutSecondsField = DoorFieldDescriptor.int("timeout_seconds", """
         Codex only: whole run timeout, \
@@ -44,10 +44,16 @@ struct ImageGenerateArgs: DoorArgs {
     let quality: String?
     let outputFormat: String?
     let background: String?
-    let n: Int?
+    let n: Int
     let timeoutSeconds: Int?
     let referencedImagePaths: [String]?
     let action: String?
+
+    var codexControl: String? {
+        if referencedImagePaths?.isEmpty == false { return "referenced_image_paths" }
+        if action != nil { return "action" }
+        return background == nil ? nil : "background"
+    }
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         prompt = try door.requiredString(Self.promptField)
@@ -55,7 +61,8 @@ struct ImageGenerateArgs: DoorArgs {
         quality = try door.string(Self.qualityField)
         outputFormat = try door.string(Self.outputFormatField)
         background = try door.string(Self.backgroundField)
-        n = try door.int(Self.nField)
+        let counts = Self.counts
+        n = max(counts.lowerBound, min(counts.upperBound, try door.int(Self.nField) ?? counts.lowerBound))
         timeoutSeconds = try door.int(Self.timeoutSecondsField)
         referencedImagePaths = try door.strings(Self.referencedImagePathsField)
         action = try door.string(Self.actionField)

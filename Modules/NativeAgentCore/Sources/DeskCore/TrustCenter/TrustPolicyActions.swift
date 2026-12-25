@@ -52,9 +52,13 @@ public struct TrustPolicyActions: Sendable {
     }
 
     public func saveMacIntegrationPreset(_ preset: String) async throws -> TrustPolicy {
+        try await postTrustWrite(body: Self.macIntegrationPatch(preset))
+    }
+
+    package static func macIntegrationPatch(_ preset: String) -> [String: Any] {
         let normalized = preset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "-", with: "_")
         if normalized == "full" || normalized == "full_mac" {
-            return try await postTrustWrite(body: [
+            return [
                 "permissionLevel": "full_mac_os",
                 "autonomyDefault": "workspace_autonomous",
                 "developerMode": true,
@@ -63,7 +67,7 @@ public struct TrustPolicyActions: Sendable {
                     "outsideWorkspaceDefault": "allow",
                 ],
                 "macControlPolicy": Self.macControlPolicyForAccessMode("full", remoteFromIosAllowed: true, developerMode: true),
-            ])
+            ]
         }
 
         let filePolicy: [String: Any] = [
@@ -71,10 +75,9 @@ public struct TrustPolicyActions: Sendable {
             "outsideWorkspaceDefault": "deny",
         ]
 
-        let body: [String: Any]
-        switch normalized {
+        return switch normalized {
         case "off", "disable", "disabled", "read_only":
-            body = [
+            [
                 "permissionLevel": "strict",
                 "autonomyDefault": "supervised",
                 "developerMode": false,
@@ -82,7 +85,7 @@ public struct TrustPolicyActions: Sendable {
                 "macControlPolicy": Self.macControlPolicyForAccessMode("read_only", remoteFromIosAllowed: false),
             ]
         case "watch", "watch_only":
-            body = [
+            [
                 "permissionLevel": "balanced",
                 "autonomyDefault": "supervised",
                 "developerMode": false,
@@ -90,7 +93,7 @@ public struct TrustPolicyActions: Sendable {
                 "macControlPolicy": MacControlPolicyWireSnapshot(enabled: true, remoteFromIosAllowed: true).wireValue,
             ]
         default:
-            body = [
+            [
                 "permissionLevel": "balanced",
                 "autonomyDefault": "workspace_autonomous",
                 "developerMode": false,
@@ -98,7 +101,6 @@ public struct TrustPolicyActions: Sendable {
                 "macControlPolicy": Self.macControlPolicyForAccessMode("workspace", remoteFromIosAllowed: true),
             ]
         }
-        return try await postTrustWrite(body: body)
     }
 
     public static func macControlPolicyForAccessMode(_ mode: String, remoteFromIosAllowed: Bool = false, developerMode: Bool = false) -> [String: Any] {

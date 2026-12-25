@@ -7,29 +7,46 @@ import MacNerves
 import SenseCore
 // Blueprint: | `FileActions+FileContracts.swift` | Declared file read, metadata and mutation forms |
 
-enum FileActions {}
+enum FileActions {
+    static func present(_ fields: inout [String: JSONValue], action: String) {
+        guard action == "files.list" || action == "files.read" || action == "files.excerpt" else { return }
+        if fields["has_more"] == .bool(false), fields["truncated"] == .bool(false) { fields["truncated"] = nil }
+        if fields["sense_place"] == fields["path"] { fields["sense_place"] = nil }
+        if fields["returned_bytes"] == fields["bytes"] { fields["returned_bytes"] = nil }
+        if action == "files.read", fields["image_pixels"] == .bool(true) {
+            if fields["read_mode"] == .string("sheet"), let files = fields["files"]?.arrayValue {
+                fields["files"] = .array(files.map { file in
+                    guard var row = file.objectValue, var result = row["result"]?.objectValue, result["image_pixels"] == .bool(true) else { return file }
+                    result["image_pixels"] = nil
+                    row["result"] = .object(result)
+                    return .object(row)
+                })
+            } else if fields["kind"] == nil, let id = fields["name"]?.stringValue, fields["note"] == .string("Below. " + LocalToolImage.replyHint(id)) {
+                fields["note"] = .string("Only you see it. reply.attach {image:\"\(id)\"}. Compare via paths.")
+            }
+        }
+        if fields["name_contains"] == .string("") {
+            fields["name_contains"] = nil
+            fields["case_sensitive"] = nil
+        }
+    }
+}
 
 struct ReadFileArgs: DoorArgs {
-    static let pathField = DoorFieldDescriptor.string("path", """
-        Workspace-relative path such as 'project/file.txt', a repo-relative path only when a verified source checkout exists, \
-        or an absolute/~/ path under a Trust workspace root. Persona files must use app persona.doc or persona.read. Absolute \
-        paths are literal; use ~/Documents/<name> for the user's Documents folder.
-        """, required: true)
-    static let matchField = DoorFieldDescriptor.string("match", """
-        Glob for a folder path, e.g. '*-r4-*.png'. With query, searches the matching files' text instead of reading them.
-        """)
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, "Workspace, project://Name/file, docs/, approved absolute, ~/, or sheet original.")
+    static let pathsField = DoorFieldDescriptor.strings("paths", "Pictures side by side in order, named and numbered.", minItems: 1)
+    static let sheetField = DoorFieldDescriptor.bool("sheet", "Compare pictures in a folder, optionally filtered by match.")
+    static let matchField = DoorFieldDescriptor.string("match", "Folder glob like *.png. Add query to search text.")
     static let queryField = DoorFieldDescriptor.string("query", """
-        Search the whole text source for complete lines containing every whitespace-separated term, case-insensitively. Returns \
-        records with line positions and full-source coverage, in source order. Pages fit 24000 serialized bytes; a larger \
-        single record is refused, never split. Every search returns a position. Continue only with next; max_bytes and offset are \
-        byte-mode arguments.
+        Lines holding every word. With none, nearest gives the closest by meaning. PDF and Word name the page or paragraph. Check coverage, nearest and next. \
+        A record over 24000 bytes needs a direct read.
         """)
+    static let tailField = DoorFieldDescriptor.bool("tail", "Last max_lines complete text lines. Follow with position alone.")
     static let startLineField = DoorFieldDescriptor.int("start_line", """
-        1-based source line. Without query it reads lines from here instead of a byte window; with query it is the search \
-        continuation, omitted initially. Continue either with next unchanged.
+        First line, PDF page or Word paragraph, from 1. Continue with next unchanged.
         """)
     static let maxLinesField = DoorFieldDescriptor.int("max_lines", """
-        Lines per read without query, or matching lines per search page with query; default 80, capped at 240.
+        Lines, pages or paragraphs to read, or matching lines to return (usually 80, up to 240).
         """)
     static let maxBytesField = DoorFieldDescriptor.int("max_bytes", """
         Optional source byte window defaults to 200,000 bytes and is capped there. Large results are delivered through result.page. UTF-8 characters \
@@ -43,21 +60,26 @@ struct ReadFileArgs: DoorArgs {
         (search); never combine versions.
         """)
     static let positionField = DoorFieldDescriptor.string("position", """
-        A position a previous line read or search returned; next carries it. Alone, reads only the lines completed after it, with \
-        query only the matching ones, and returns the next position; a replaced, shrunk or rewritten file reports lineage broken \
-        and reads from its beginning.
+        Copy next unchanged. A plain text position alone follows appended lines, restarting on broken lineage. A document position holds its version.
         """)
     static let afterField = DoorFieldDescriptor.string("after", "Folder search continuation; copy next unchanged.")
+    static let atField = DoorFieldDescriptor.number("at", "Second from 0, page or screen from 1, or model angle in degrees.")
+    static let intervalField = DoorFieldDescriptor.numbers("interval", "Video, GIF or audio seconds [start,end].", count: 2)
+    static let cropField = DoorFieldDescriptor.numbers("crop", "Full-detail [x,y,width,height] in fractions from top left. Add at for sequences.", count: 4)
     static let rawField = DoorFieldDescriptor.bool("raw", "Read the original view instead of its sense.")
     static let wrongField = DoorFieldDescriptor.bool("wrong", "Read the original view and offer sense repair after a successful read.")
     static let whyField = DoorFieldDescriptor.string("why", "Optional explanation of what is wrong with the sense view.")
     static let doorFields = [
-        pathField, matchField, queryField, startLineField, maxLinesField, maxBytesField, offsetField,
-        versionField, positionField, afterField, rawField, wrongField, whyField,
+        pathField, pathsField, sheetField, matchField, queryField, tailField, startLineField, maxLinesField, maxBytesField, offsetField,
+        versionField, positionField, afterField, atField, intervalField, cropField, rawField, wrongField, whyField,
     ]
-    let path: String
+    let path: String?
+    let paths: [String]?
+    let sheet: Bool?
+    let interval: [Double]?
     let match: String?
     let query: String?
+    let tail: Bool?
     let startLine: DoorNumberLiteral?
     let maxLines: DoorNumberLiteral?
     let maxBytes: DoorNumberLiteral?
@@ -65,14 +87,21 @@ struct ReadFileArgs: DoorArgs {
     let version: String?
     let position: String?
     let after: String?
+    let at: Double?
+    let crop: [Double]?
     let raw: Bool?
     let wrong: Bool?
     let why: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.thing(Self.pathField)?.id
+        paths = try door.strings(Self.pathsField)
+        interval = try door.numbers(Self.intervalField)
+        let asked = try door.bool(Self.sheetField)
+        sheet = interval == nil ? asked : nil
         match = try door.string(Self.matchField)
         query = try door.string(Self.queryField)
+        tail = try door.bool(Self.tailField)
         startLine = try door.numberLiteral(Self.startLineField)
         maxLines = try door.numberLiteral(Self.maxLinesField)
         maxBytes = try door.numberLiteral(Self.maxBytesField)
@@ -80,16 +109,40 @@ struct ReadFileArgs: DoorArgs {
         version = try door.string(Self.versionField)
         position = try door.string(Self.positionField)
         after = try door.string(Self.afterField)
+        at = try door.number(Self.atField)
+        crop = try door.numbers(Self.cropField)
         raw = try door.bool(Self.rawField)
         wrong = try door.bool(Self.wrongField)
         why = try door.string(Self.whyField)
+        guard (path != nil) != (paths != nil) else {
+            throw DoorDecodeError(path: door.path, accepted: "path or ordered picture paths")
+        }
+        if tail == true, !wire.keys.allSatisfy({ ["path", "tail", "max_lines", "version"].contains($0) }) {
+            throw DoorDecodeError(path: door.path, accepted: "tail:true with path and optional max_lines and version")
+        }
+        if paths != nil || sheet == true {
+            guard paths == nil ? match?.isEmpty != true : match == nil && sheet != false && after == nil,
+                  wire.keys.allSatisfy({ ["path", "paths", "match", "sheet", "after"].contains($0) }) else {
+                throw DoorDecodeError(path: door.path, accepted: "picture paths or folder path with sheet:true and optional match")
+            }
+        }
+        if interval != nil || path?.hasPrefix(FileSystemActions.Original.prefix) == true {
+            let extra = Set(wire.keys).subtracting(["path", "at", "crop", "interval"]).sorted()
+            guard extra.isEmpty else {
+                throw DoorDecodeError(path: door.path, accepted: "path and optional at, crop or interval, without " + extra.joined(separator: " or "))
+            }
+        }
     }
 
     var wire: [String: JSONValue] {
         var fields: [String: JSONValue] = [:]
-        fields[Self.pathField.name] = .string(path)
+        fields[Self.pathField.name] = path.map(JSONValue.string)
+        fields[Self.pathsField.name] = paths.map { .array($0.map(JSONValue.string)) }
+        fields[Self.sheetField.name] = sheet.map(JSONValue.bool)
+        fields[Self.intervalField.name] = interval.map { .array($0.map(JSONValue.double)) }
         fields[Self.matchField.name] = match.map(JSONValue.string)
         fields[Self.queryField.name] = query.map(JSONValue.string)
+        fields[Self.tailField.name] = tail.map(JSONValue.bool)
         fields[Self.startLineField.name] = startLine?.wire
         fields[Self.maxLinesField.name] = maxLines?.wire
         fields[Self.maxBytesField.name] = maxBytes?.wire
@@ -97,6 +150,8 @@ struct ReadFileArgs: DoorArgs {
         fields[Self.versionField.name] = version.map(JSONValue.string)
         fields[Self.positionField.name] = position.map(JSONValue.string)
         fields[Self.afterField.name] = after.map(JSONValue.string)
+        fields[Self.atField.name] = at.map(JSONValue.double)
+        fields[Self.cropField.name] = crop.map { .array($0.map(JSONValue.double)) }
         fields[Self.rawField.name] = raw.map(JSONValue.bool)
         fields[Self.wrongField.name] = wrong.map(JSONValue.bool)
         fields[Self.whyField.name] = why.map(JSONValue.string)
@@ -120,49 +175,44 @@ extension FileMutationArgs {
 }
 
 struct ListDirArgs: FileMetadataArgs {
-    static let pathField = DoorFieldDescriptor.string("path", """
-        Directory path; omitted or empty lists the folder relative paths start from, as '.' does. Absolute paths are literal; \
-        use ~/Documents/<name> for the user's Documents folder; a file_not_found result is a path miss, not a trust denial.
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, """
+        Folder or project://Name. Empty or omitted means the workspace.
         """)
-    static let nameContainsField = DoorFieldDescriptor.string("name_contains", "Optional literal filename substring, not glob or regex; empty means all names.")
+    static let recursiveField = DoorFieldDescriptor.bool("recursive", FileSystemActions.recursiveListingRule)
+    static let picturesField = DoorFieldDescriptor.bool("pictures", "Regular files with recognized picture extensions.")
+    static let nameContainsField = DoorFieldDescriptor.string("name_contains", "Literal basename substring.")
     static let sortField = DoorFieldDescriptor.choice("sort", ["name", "newest", "added", "size"], """
-        Ordering: name (default, folders first), newest (added then modified date), added (date added only to this folder, for \
-        install/download recency, including app bundles; rows include added_at; unknown dates sort last), or size (observed \
-        allocated bytes descending). Size scans return total allocated_bytes, size_complete, per-child sizes and partial_paths; \
-        incomplete sizes are lower bounds. Size scans cannot be paged; narrow path for more detail.
+        name (default, folders first), newest (file creation), added (to folder), size (allocated bytes, no paging). Latest or largest first, unknown last.
         """)
-    static let timeBudgetSecondsField = DoorFieldDescriptor.int("time_budget_seconds", """
-        Disk usage scan budget for sort:size, default 5, range 1–20 seconds; checked between metadata reads.
-        """)
-    static let caseSensitiveField = DoorFieldDescriptor.bool("case_sensitive", "Whether filename matching is case-sensitive; default false (case-insensitive).")
-    static let maxEntriesField = DoorFieldDescriptor.int("max_entries", "Entries per page, default and maximum 200; minimum 1.")
-    static let offsetField = DoorFieldDescriptor.int("offset", "Start at 0. For continuation pass the returned next arguments unchanged.")
-    static let snapshotField = DoorFieldDescriptor.string("snapshot", """
-        Omit or empty on first page. Required with positive offset; copied from next. directory_changed means restart at offset \
-        0 without snapshot.
-        """)
+    static let timeBudgetSecondsField = DoorFieldDescriptor.int("time_budget_seconds", "Size scan only, 1–20 seconds, default 5.")
+    static let caseSensitiveField = DoorFieldDescriptor.bool("case_sensitive", "Match case. Default false.")
+    static let maxEntriesField = DoorFieldDescriptor.int("max_entries", "Rows per page, 1–200 for chat.")
+    static let afterField = DoorFieldDescriptor.string("after", "Copy next for the same list this turn. Omit for a fresh read.")
     static let doorFields = [
-        pathField, nameContainsField, sortField, timeBudgetSecondsField, caseSensitiveField, maxEntriesField,
-        offsetField, snapshotField,
+        pathField, recursiveField, nameContainsField, sortField, timeBudgetSecondsField, caseSensitiveField, maxEntriesField,
+        afterField, picturesField,
     ]
     let path: String?
+    let recursive: Bool?
+    let pictures: Bool?
     let nameContains: String?
     let sort: String?
     let timeBudgetSeconds: DoorNumberLiteral?
     let caseSensitive: Bool?
     let maxEntries: DoorNumberLiteral?
-    let offset: DoorNumberLiteral?
-    let snapshot: String?
+    let after: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.string(Self.pathField)
+        let folder = try door.value(Self.pathField)
+        path = ThingArgument.id(folder.map { ThingArgument.reduced($0, schema: Self.pathField.schema) })
+        recursive = try door.bool(Self.recursiveField)
+        pictures = try door.bool(Self.picturesField)
         nameContains = try door.string(Self.nameContainsField)
         sort = try door.string(Self.sortField)
         timeBudgetSeconds = try door.numberLiteral(Self.timeBudgetSecondsField)
         caseSensitive = try door.bool(Self.caseSensitiveField)
         maxEntries = try door.numberLiteral(Self.maxEntriesField)
-        offset = try door.numberLiteral(Self.offsetField)
-        snapshot = try door.string(Self.snapshotField)
+        after = try door.string(Self.afterField)
     }
 
     var filePath: String { path.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 } ?? "." }
@@ -170,24 +220,25 @@ struct ListDirArgs: FileMetadataArgs {
     var wire: [String: JSONValue] {
         var fields: [String: JSONValue] = [:]
         fields[Self.pathField.name] = .string(filePath)
+        fields[Self.recursiveField.name] = recursive.map(JSONValue.bool)
+        fields[Self.picturesField.name] = pictures.map(JSONValue.bool)
         fields[Self.nameContainsField.name] = nameContains.map(JSONValue.string)
         fields[Self.sortField.name] = sort.map(JSONValue.string)
         fields[Self.timeBudgetSecondsField.name] = timeBudgetSeconds?.wire
         fields[Self.caseSensitiveField.name] = caseSensitive.map(JSONValue.bool)
         fields[Self.maxEntriesField.name] = maxEntries?.wire
-        fields[Self.offsetField.name] = offset?.wire
-        fields[Self.snapshotField.name] = snapshot.map(JSONValue.string)
+        fields[Self.afterField.name] = after.map(JSONValue.string)
         return fields
     }
 }
 
 struct FileInfoArgs: FileMetadataArgs {
-    static let pathField = DoorFieldDescriptor.string("path", "File or folder path, under the same approved roots as files.list.", required: true)
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, "File or folder path, under the same approved roots as files.list.", required: true)
     static let doorFields: [DoorFieldDescriptor] = [pathField]
     let path: String
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.requiredThing(Self.pathField).id
     }
 
     var filePath: String { path }
@@ -200,7 +251,7 @@ struct FileInfoArgs: FileMetadataArgs {
 }
 
 struct WriteFileArgs: FileMutationArgs {
-    static let pathField = DoorFieldDescriptor.string("path", """
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, """
         A relative path such as project/file.txt (resolved inside the canonical NativeAgent workspace), \
         workspace/project/file.txt, or an absolute/~/ path inside another Trust workspace root. Full Mac mode also accepts \
         broader Mac paths, but intentional build/project artifacts belong in the canonical workspace rather than /tmp.
@@ -218,7 +269,7 @@ struct WriteFileArgs: FileMutationArgs {
     let expectedContentSHA256: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.requiredThing(Self.pathField).id
         content = try door.requiredString(Self.contentField)
         append = try door.bool(Self.appendField)
         expectedContentSHA256 = try door.string(Self.expectedContentSHA256Field)
@@ -235,14 +286,14 @@ struct WriteFileArgs: FileMutationArgs {
 }
 
 struct TrashFileArgs: FileMutationArgs {
-    static let pathField = DoorFieldDescriptor.string("path", """
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, """
         File or folder path; relative paths use NativeAgent's workspace. Full Mac also accepts absolute/~/ paths.
         """, required: true)
     static let doorFields: [DoorFieldDescriptor] = [pathField]
     let path: String
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.requiredThing(Self.pathField).id
     }
 
     var wire: [String: JSONValue] {
@@ -253,7 +304,7 @@ struct TrashFileArgs: FileMutationArgs {
 }
 
 struct MoveFileArgs: FileMutationArgs {
-    static let pathField = DoorFieldDescriptor.string("path", """
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, """
         Existing file or folder path; relative paths use NativeAgent's workspace. Full Mac also accepts absolute/~/ paths.
         """, required: true)
     static let destinationField = DoorFieldDescriptor.string("destination", """
@@ -266,7 +317,7 @@ struct MoveFileArgs: FileMutationArgs {
     let overwrite: Bool?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.requiredThing(Self.pathField).id
         destination = try door.requiredString(Self.destinationField)
         overwrite = try door.bool(Self.overwriteField)
     }
@@ -283,7 +334,7 @@ struct MoveFileArgs: FileMutationArgs {
 }
 
 struct CopyFileArgs: FileMutationArgs {
-    static let pathField = DoorFieldDescriptor.string("path", """
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, """
         Existing regular file path; relative paths use NativeAgent's workspace. Full Mac also accepts absolute/~/ paths.
         """, required: true)
     static let destinationField = DoorFieldDescriptor.string("destination", "Complete new file path including the filename. Missing parent folders are created.", required: true)
@@ -294,7 +345,7 @@ struct CopyFileArgs: FileMutationArgs {
     let overwrite: Bool?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.requiredThing(Self.pathField).id
         destination = try door.requiredString(Self.destinationField)
         overwrite = try door.bool(Self.overwriteField)
     }
@@ -312,11 +363,11 @@ struct CopyFileArgs: FileMutationArgs {
 
 extension FileActions {
     private static let canonicalContextExpand = ActionDescriptor(ContextExpandArgs.self,
-        name: "context_expand",
+        name: "context_expand", answers: Either<ContextExpansion, OpenAnswer>.self,
         run: { context, input in
             try await context.client.impl_context_expand(turn: context.turn, invocation: context.invocation, input: input)
         },
-        toolClass: .read, capabilities: [.toolCall],
+        toolClass: .read, capabilities: [.toolCall], whose: .own,
         description: """
             Read an offered atom, a history: message id, a live body: joint (front, browser, files, threads, somatic), a memory: id, \
             a retained result: handle, or a kg: entity id. Atoms, history: and memory: page by characters \
@@ -327,54 +378,50 @@ extension FileActions {
 
     static let fileActions: [ActionDescriptor] = {
         [
-            ActionDescriptor(ReadFileArgs.self, name: "read_file",
+            ActionDescriptor(ReadFileArgs.self, name: "read_file", answers: FileReading.self,
                 run: { context, input in
                     try await context.client.dispatchNormalizedFileRead(turn: context.turn, invocation: context.invocation, tool: context.tool, input: input, metadata: context.transportMetadata, surface: context.surface)
                 }, toolClass: .read,
                 description: """
-                    Read a regular workspace/user-approved file; pipes/devices/sockets return unsupported_file_type. Text: byte windows \
-                    (bytes=source size; offset/returned_bytes=current window; max_bytes=limit); follow next/has_more. PDFs: text and page coverage when Read PDFs is on. \
-                    Images: PNG/JPEG/WebP/GIF/HEIC/TIFF/BMP pixels with an image slot, recognized text without one; ≤8 MiB/40 MP, first frame oriented/resized to 2048 px. Folder+match: ≤8 files; with query, \
-                    the matching lines of up to 8 matching files inside it, at most 50 lines and 30,000 characters, each with its line numbers, version and position. \
-                    Read image paths to view; names/consult refs are not viewing. Relative paths use the canonical workspace; verified development \
-                    checkouts also allow repo-relative paths. Full Mac file access admits absolute Mac paths except NativeAgent \
-                    trust/secrets/provider paths; Absolute paths are literal; use ~/Documents/... for Documents. The default byte window is 200,000 bytes.
+                    Read a file. Follow next for text (200,000 bytes), next_call for pending pictures. PDF text needs Read PDFs. \
+                    Image size and pixels, or OCR without vision. Compare paths or folder path + sheet:true. Video and audio give duration, size, speech, sounds and levels. \
+                    Sheets show film and GIF frames, document pages, offline HTML screens or model sides. interval:[start,end] samples seconds, at opens one, crop a part. \
+                    Folder match reads pictures and up to 8 other files. Add query to search all matches, up to 50 hits per page, gaps in unread. \
+                    Relative to workspace, docs/ to app. Full Mac admits absolute paths except private stores.
                     """
             ),
             canonicalContextExpand,
-            ActionDescriptor(ListDirArgs.self, name: "list_dir",
+            ActionDescriptor(ListDirArgs.self, name: "list_dir", answers: FolderListing.self,
                 run: { context, args in
                     try await context.client.dispatchNormalizedFileMetadata(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
                 }, toolClass: .read,
                 description: """
-                    List/filter immediate names in an approved folder. sort:size reads allocated disk usage for the folder and its children within \
-                    a time budget, naming partial paths and lower bounds. Ordinary listings return bounded pages and next arguments; read selected \
-                    text with files.excerpt. Public/app-only relative paths use the canonical workspace; verified development checkouts also accept \
-                    repo-relative paths. Full Mac permits absolute paths except NativeAgent trust/secrets/provider paths.
+                    List children or search a tree, hidden names included. See total_matching. \
+                    Follow next this turn. See partial_paths for gaps. sort:size measures disk usage. \
+                    Relative paths use the workspace, docs/ the app. Full Mac admits absolute paths except private stores.
                     """
             ),
-            ActionDescriptor(FileInfoArgs.self, name: "file_info",
+            ActionDescriptor(FileInfoArgs.self, name: "file_info", answers: FileEntry.self,
                 run: { context, args in
                     try await context.client.dispatchNormalizedFileMetadata(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
                 }, toolClass: .read,
                 description: """
-                    Read one approved path's name, directory and regular flags, size in bytes and modified ISO 8601 date. Does not follow the final \
-                    symbolic link. Uses the same file access as files.list.
+                    Read one approved path's details. Does not follow the final symbolic link. Uses the same file access as files.list.
                     """
             ),
-            ActionDescriptor(WriteFileArgs.self, name: "write_file",
+            ActionDescriptor(WriteFileArgs.self, name: "write_file", answers: FileWritten.self,
                 run: { context, args in
                     try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Create or write a UTF-8 file, creating missing parent folders automatically; append is optional. Ordinary project work belongs \
+                    Create or write a file; UTF-8, creating missing parent folders automatically; append is optional. Ordinary project work belongs \
                     in NativeAgent's canonical workspace/ (public installs: ~/Library/Application Support/NativeAgent/workspace). Without Full Mac, \
                     stay within that workspace or a user-added Trust workspace root. Active Full Mac file access permits broader Mac writes except \
                     NativeAgent trust/secrets/provider paths and protected system mutations.
                     """
             ),
-            ActionDescriptor(TrashFileArgs.self, name: "trash_file",
+            ActionDescriptor(TrashFileArgs.self, name: "trash_file", answers: FileTrashed.self,
                 run: { context, args in
                     try await withTaskExecutorPreference(DispatchQueue.global(qos: .utility)) {
                         try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation,
@@ -383,29 +430,28 @@ extension FileActions {
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Move a file or folder to the Trash for delete, remove or clean-up requests. Reversible: returns the original path and \
-                    trash_path; restore from the Trash if needed. Uses the same workspace or Full Mac file access as writing files. \
+                    Trash a file or folder for deletion or cleanup. Put back with undo by receipt. Same file access as writing. \
                     If a recoverable move fails, tell the user why and leave the item in place.
                     """
             ),
-            ActionDescriptor(MoveFileArgs.self, name: "move_file",
+            ActionDescriptor(MoveFileArgs.self, name: "move_file", answers: FileMoved.self,
                 run: { context, args in
                     try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Move or rename a file or folder on the same filesystem, creating missing destination parent folders. Uses the same writable \
+                    Move or rename a file or folder; same filesystem, creating missing destination parent folders. Uses the same writable \
                     roots and guards as files.write. Refuses an existing destination unless overwrite:true was explicitly requested; no screen or \
                     Finder interaction needed.
                     """
             ),
-            ActionDescriptor(CopyFileArgs.self, name: "copy_file",
+            ActionDescriptor(CopyFileArgs.self, name: "copy_file", answers: FileMoved.self,
                 run: { context, args in
                     try await context.client.dispatchNormalizedFileMutation(turn: context.turn, invocation: context.invocation, tool: context.tool, input: args, surface: context.surface)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Copy a regular file, preserving its data and metadata and creating missing destination parent folders. Uses the same writable \
+                    Copy a file; a regular one, preserving its data and metadata and creating missing destination parent folders. Uses the same writable \
                     roots and guards as files.write. Refuses an existing destination unless overwrite:true was explicitly requested; folder copies \
                     are not supported. No screen or Finder interaction needed.
                     """

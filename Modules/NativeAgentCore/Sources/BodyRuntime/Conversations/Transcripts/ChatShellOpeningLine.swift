@@ -4,6 +4,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import MacNerves
+import SenseCore
 // Blueprint: | `ChatShellOpeningLine.swift` | Read and cache revision-keyed opening speech and last turns |
 
 @MainActor
@@ -39,7 +40,7 @@ public final class ChatShellOpeningLine {
 
     func prepareProjections(_ sessions: [NativeAgentShared.ChatSession]) async throws -> [String: OpeningLine] {
         try await warmRead.read({
-            let projections = try await ChatTranscriptCache.shared.shellProjections(for: sessions, dataRoot: dataRoot, cached: cache)
+            let projections = try await Self.projections(for: sessions, dataRoot: dataRoot, cached: cache)
             try Task.checkCancellation()
             return projections
         }, publish: { projections in
@@ -47,6 +48,35 @@ public final class ChatShellOpeningLine {
             cache = projections
             revision &+= 1
         })
+    }
+
+    @concurrent nonisolated private static func projections(
+        for sessions: [NativeAgentShared.ChatSession], dataRoot: URL,
+        cached: [String: OpeningLine]
+    ) async throws -> [String: OpeningLine] {
+        var projections: [String: OpeningLine] = [:]
+        for session in sessions {
+            try Task.checkCancellation()
+            let revision = Self.revision(for: session)
+            if let hit = cached[session.id], hit.revision == revision, hit.issue == nil {
+                projections[session.id] = hit
+            } else {
+                do {
+                    var projection = session.workOpening == nil ? try read(
+                        sessionID: session.id, expectsMessages: (session.messageCount ?? 0) > 0, dataRoot: dataRoot) : OpeningLine()
+                    if session.messageCount == 0 { projection.issue = nil }
+                    projection.revision = revision
+                    projection.lastTurn = try readLastTurn(sessionID: session.id, dataRoot: dataRoot)
+                    projections[session.id] = projection
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    projections[session.id] = .init(revision: revision,
+                        issue: UserFacingError.cause(error, action: "read this conversation's transcript"))
+                }
+            }
+        }
+        return projections
     }
 
     nonisolated static func revision(for session: NativeAgentShared.ChatSession) -> String {
@@ -85,7 +115,7 @@ public final class ChatShellOpeningLine {
                 scan = start
                 guard !line.isEmpty else { continue }
                 rows += 1
-                guard let message = try checkedMessage(line) else { continue }
+                guard let message = message(in: line) else { continue }
                 hasMessage = true
                 guard let spoken = spokenLine(message) else { continue }
                 if !ChatShellConversationRow.hasBridgePrefix(spoken) {
@@ -111,8 +141,8 @@ public final class ChatShellOpeningLine {
         let role = message.role
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        guard role == "user" else { return nil }
-        let trimmed = message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard role == "user", !message.row.line.isWorkCopy else { return nil }
+        let trimmed = WordlessMessage.spoken(message.content, attached: message.row.hasAttachments).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         if trimmed.hasPrefix("["), trimmed.hasSuffix("]"), !trimmed.contains("\n") {
             return nil
@@ -121,15 +151,9 @@ public final class ChatShellOpeningLine {
     }
 
     nonisolated static func readLastTurn(sessionID: String, dataRoot: URL) throws -> String? {
-        let url = try transcriptPath(sessionID: sessionID, dataRoot: dataRoot)
-        guard let read = try DurableFiles.tailPhysicalLines(url, limit: .max, maxBytes: tailBytes)
-        else { return nil }
-        for line in read.lines.dropFirst(read.leadingFragment ? 1 : 0).reversed() {
-            guard let message = try checkedMessage(Data(line)) else { continue }
-            guard !message.timestamp.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
-            return message.timestamp
-        }
-        return nil
+        func isDated(_ line: StandingTranscript.Line) -> Bool { line.message?.timestamp.isEmpty == false }
+        return try StandingTranscripts.end(sessionID, at: transcriptPath(sessionID: sessionID, dataRoot: dataRoot), newest: tailBytes,
+                                           enough: { $0.lines.contains(where: isDated) }).value?.lines.last(where: isDated)?.message?.timestamp
     }
 
     nonisolated private static func transcriptPath(sessionID: String, dataRoot: URL) throws -> URL {
@@ -139,10 +163,7 @@ public final class ChatShellOpeningLine {
         return try SessionHistoryReader(dataRoot: dataRoot).transcriptPath(for: safeID, transcriptURL: nil)
     }
 
-    nonisolated private static func checkedMessage(_ line: Data) throws -> HistoryChatMessage? {
-        guard let text = String(data: line, encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        guard let message = SessionHistoryReader.decodeRow(text).message else { throw CocoaError(.fileReadCorruptFile) }
-        return message
+    nonisolated private static func message(in line: Data) -> HistoryChatMessage? {
+        String(data: line, encoding: .utf8).flatMap { SessionHistoryReader.decodeRow($0).message }
     }
 }

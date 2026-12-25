@@ -1,99 +1,73 @@
+import ApplicationServices
 import Foundation
 import CoreGraphics
-import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacFourVerbs+ScreenFusion.swift` | Call-local AX/pixel fusion binds window identity, targets and read gaps; empty looks grant no act window; `sight` runs in stages over one call's `SightState`; its reading names the app's other titled windows and which of them the agent opened |
-
-final class MacSightCaptureBinding: Sendable {
-
-    struct Observation: Sendable {
-        let capturedAt: Date
-        let inputFocus: MacAXWindowIdentity.Focus?
-        let handoffGeneration: UInt64
-    }
-
-    let frameID: String
-    private struct State {
-        var validate: (@Sendable () async -> Bool)?
-        var read: (read: MacAXRead, seam: [String: JSONValue])?
-        var compiledPercept: MacLookPercept?
-        var capturedForeground: MacForegroundSnapshot?
-        var axSessions: [ObjectIdentifier: MacControl.AXSession] = [:]
-        var sightedWindow: MacAXWindowIdentity?
-        var maskedImage: CGImage?
-        var viewID: String?
-        var observation: Observation?
-        var nativeTargets: [[Int]: MacFourVerbs.NativeTarget] = [:]
-    }
-    private let state = Mutex(State())
-    var foreground: MacForegroundSnapshot? {
-        get { state.withLock { $0.capturedForeground } }
-        set { state.withLock { $0.capturedForeground = newValue } }
-    }
-    func axSession(for owner: ObjectIdentifier) -> MacControl.AXSession? {
-        state.withLock { $0.axSessions[owner] }
-    }
-    func retainAXSession(_ session: MacControl.AXSession) -> MacControl.AXSession {
-        state.withLock { state in
-            if let held = state.axSessions[session.owner] { return held }
-            state.axSessions[session.owner] = session
-            return session
-        }
-    }
-    init(frameID: String) { self.frameID = frameID }
-    var walked: (read: MacAXRead, seam: [String: JSONValue])? {
-        get { state.withLock { $0.read } }
-        set { state.withLock { $0.read = newValue; $0.compiledPercept = nil } }
-    }
-    var percept: MacLookPercept? {
-        get { state.withLock { $0.compiledPercept } }
-        set { state.withLock { $0.compiledPercept = newValue } }
-    }
-    var window: MacAXWindowIdentity? {
-        get { state.withLock { $0.sightedWindow } }
-        set { state.withLock { $0.sightedWindow = newValue } }
-    }
-    var nativeTargets: [[Int]: MacFourVerbs.NativeTarget] {
-        get { state.withLock { $0.nativeTargets } }
-        set { state.withLock { $0.nativeTargets = newValue } }
-    }
-    var observation: Observation? {
-        get { state.withLock { $0.observation } }
-        set { state.withLock { $0.observation = newValue } }
-    }
-    var viewID: String? {
-        get { state.withLock { $0.viewID } }
-        set { state.withLock { $0.viewID = newValue } }
-    }
-    var maskedImage: CGImage? {
-        get { state.withLock { $0.maskedImage } }
-        set { state.withLock { $0.maskedImage = newValue } }
-    }
-    func confirm(validate: @escaping @Sendable () async -> Bool = { true }) {
-        state.withLock { $0.validate = validate }
-    }
-    func isCurrent() async -> Bool {
-        let check = state.withLock { $0.validate }
-        return await check?() ?? false
-    }
-}
+// Blueprint: | `MacFourVerbs+ScreenFusion.swift` | Call-local AX/pixel fusion binds window identity, targets and read gaps; empty looks grant no act window; `sight` runs in stages over one call's `SightState`, and publishes nothing of a window that left meanwhile: it sets that read aside and reads what stands, or says there is no window to see when the same one comes back; what a look records is recorded once its window has passed; its reading names the app's other titled windows and which of them the agent opened |
 
 extension MacFourVerbs {
     @concurrent func sight(part: String?, app: String? = nil, pid: Int32? = nil, window: String? = nil, seek: String? = nil,
-               observed: MacSightCaptureBinding? = nil, requiresWindow: Bool = true, turn: Turn, context: MacOperationContext) async -> Sighted {
+               observed: MacSightCaptureBinding? = nil, requiresWindow: Bool = true, structured: Bool = false, turn: Turn, context: MacOperationContext) async -> Sighted {
         let captureBinding = observed ?? MacSightCaptureBinding(frameID: UUID().uuidString)
+        var left: [MacAXNativeElementIdentity] = []
+        while true {
+            captureBinding.root = nil
+            captureBinding.window = nil
+            let read = await readSight(part: part, app: app, pid: pid, window: window, seek: seek, captureBinding: captureBinding,
+                requiresWindow: requiresWindow, turn: turn, context: context)
+            let root = captureBinding.root, sighted = captureBinding.window?.nativeWindow
+            if let gone = [root, sighted == root ? nil : sighted].compactMap({ $0 })
+                .first(where: { !context.liveWindows.stands($0, until: context.readsUntil) }) {
+                await setAside(captureBinding)
+                guard !left.contains(gone) else {
+                    return .blind(MacFourVerbsReply(ok: false,
+                        text: "The window I was reading has closed and no other stands in its place, so there is no window to see.",
+                        detail: ["error": .string("no_window_in_app")]))
+                }
+                left.append(gone)
+                continue
+            }
+            if let bound = context.actWindow, context.seat != nil, case .next = read,
+               !bound.holdsWindow(captureBinding.window, savedAs: context.seat?.savedAs) {
+                await setAside(captureBinding)
+                return .blind(.init(ok: false, text: "I can no longer confirm the same window and document.",
+                    detail: ["error": .string("sighted_window_changed")]))
+            }
+            captureBinding.publish()
+            switch read {
+            case .done(let sighted): return sighted
+            case .next(let (sighting, scoped)):
+                let result = renderSighting(sighting, scoped: scoped, structured: structured, context: context)
+                if context.observingActResult, case .seen(let seen) = result {
+                    context.actAfter?.last = captureBinding
+                    context.actAfter?.lastRender = seen.render
+                }
+                return result
+            }
+        }
+    }
+
+    private func setAside(_ captureBinding: MacSightCaptureBinding) async {
+        supplementalSource?.rejected()
+        await MacLookFrameStore.shared.discard(frameId: captureBinding.frameID)
+        if let view = captureBinding.viewID { await MacScreenViewStore.shared.invalidate(viewId: view) }
+        captureBinding.startOver()
+    }
+
+    private func readSight(part: String?, app: String?, pid: Int32?, window: String?, seek: String?, captureBinding: MacSightCaptureBinding,
+                           requiresWindow: Bool, turn: Turn, context: MacOperationContext) async -> SightStep<(SightState, SightPage)> {
         let continuation = turn.macContinuation.flatMap { $0.isPending ? $0 : nil }
         let app = continuation?.app?.bundleIdentifier ?? continuation?.app?.name ?? app
+        let pid = pid ?? (app == nil && context.seat?.named == true ? context.seat?.pid : nil)
         let sighting: SightState
         switch await lookForSight(captureBinding: captureBinding, app: app, pid: continuation == nil ? pid : nil, window: window, part: part, seek: seek,
             requiresWindow: requiresWindow, turn: turn, context: context) {
         case .next(let looked): sighting = looked
-        case .done(let sighted): return sighted
+        case .done(let sighted): return .done(sighted)
         }
         collectSightTargets(sighting)
-        if !context.structuralOnlyActRead, let sighted = await mergeSupplement(sighting, app: app, turn: turn, context: context) { return sighted }
+        if !context.structuralOnlyActRead, let sighted = await mergeSupplement(sighting, app: app, turn: turn, context: context) { return .done(sighted) }
         focusSightTarget(sighting)
         let scoped: SightPage
         switch nativeSightPage(sighting, part: part) {
@@ -101,17 +75,12 @@ extension MacFourVerbs {
         case .done(let sighted):
             let diagnostics = sighting.supplementalDiagnostics
             if diagnostics["remedy"] != nil {
-                return .blind(.init(ok: false, text: Self.string(diagnostics["message"]) ?? "The screen capture failed.",
-                    detail: diagnostics))
+                return .done(.blind(.init(ok: false, text: Self.string(diagnostics["message"]) ?? "The screen capture failed.",
+                    detail: diagnostics)))
             }
-            return sighted
+            return .done(sighted)
         }
-        let result = renderSighting(sighting, scoped: scoped)
-        if context.observingActResult, case .seen(let seen) = result {
-            context.actAfter?.last = captureBinding
-            context.actAfter?.lastRender = seen.render
-        }
-        return result
+        return .next((sighting, scoped))
     }
 
     private func lookForSight(captureBinding: MacSightCaptureBinding, app: String?, pid: Int32?, window: String?, part: String?, seek: String?,
@@ -186,7 +155,7 @@ extension MacFourVerbs {
 
     private func collectSightTargets(_ sighting: SightState) {
         let percept = sighting.percept
-        let (rows, controls) = Self.partition(percept)
+        let rows = sighting.rows, controls = sighting.controls
         var targets: [ActTarget] = []
         var rowRoleOrdinals: [String: Int] = [:]
         for (index, row) in rows.enumerated() {
@@ -207,6 +176,7 @@ extension MacFourVerbs {
                 sourceAXPath: row.path
             ))
             targets[targets.count - 1].placeholder = MacPerceptionCompiler.displayText(row.placeholder, json: row.placeholderJSON)
+            targets[targets.count - 1].isPositional = row.handleAmbiguous
         }
         let controlOrdinals = MacScreenRender.controlRoleOrdinals(for: controls)
         for control in controls {
@@ -227,6 +197,7 @@ extension MacFourVerbs {
                 sourceAXPath: control.path
             ))
             targets[targets.count - 1].placeholder = MacPerceptionCompiler.displayText(control.placeholder, json: control.placeholderJSON)
+            targets[targets.count - 1].isPositional = control.handleAmbiguous
         }
 
         var landmarkRoleOrdinals: [String: Int] = [:]
@@ -250,7 +221,6 @@ extension MacFourVerbs {
                 sourceAXPath: landmark.path
             ))
         }
-        sighting.rows = rows
         sighting.targets = targets
     }
 
@@ -318,6 +288,7 @@ extension MacFourVerbs {
                         settableAttributes: sameAXElement ? candidate.settableAttributes : existing.settableAttributes
                     )
                     enriched.placeholder = existing.placeholder
+                    enriched.isPositional = existing.isPositional
                     targets[duplicateIndex] = enriched
                     continue
                 }
@@ -347,7 +318,7 @@ extension MacFourVerbs {
                 ))
             }
         } else if let supplement {
-            supplementalSource?.rejected()
+            if let supplementalSource { captureBinding.hold { supplementalSource.rejected() } }
             if Self.sameApp(percept: percept, supplement: supplement), let why = supplement.diagnostics["image_withheld_reason"] {
                 supplementalDiagnostics["image_withheld_reason"] = why
             }
@@ -415,7 +386,7 @@ extension MacFourVerbs {
         let mergedAXPaths = sighting.mergedAXPaths
         let focusedControl = sighting.focusedControl
         var targets = sighting.targets
-        let zoom = Self.zoom(percept, supplement: nativeAXSupplement,
+        let zoom = Self.zoom(percept, rows: sighting.rows, controls: sighting.controls, supplement: nativeAXSupplement,
                              mergedAXPaths: mergedAXPaths, focusedControl: focusedControl, part: part)
         let pointerLine: String? = {
             guard let pointer else { return nil }
@@ -438,10 +409,14 @@ extension MacFourVerbs {
                 text: "raw view · accessibility · The look reader did not return a native screen page.",
                 detail: ["error": .string("screen_page_unavailable")])))
         }
+        var indexByHandle: [String: Int] = [:]
+        for index in targets.indices where indexByHandle[targets[index].handle] == nil {
+            indexByHandle[targets[index].handle] = index
+        }
         for thing in nativePage.things {
             guard let address = try? JSONValue.parse(Data(thing.address.utf8)),
                   let handle = Self.string(Self.object(address)["handle"]),
-                  let index = targets.firstIndex(where: { $0.handle == handle }) else { continue }
+                  let index = indexByHandle[handle] else { continue }
             targets[index].label = thing.name
             if thing.verbs.contains("press") { targets[index].actions = ["AXPress"] }
         }
@@ -500,8 +475,17 @@ extension MacFourVerbs {
                     nativePage = page
                     nativeZoomNote = "Read the observed visual surface; its existing name and region targets are unchanged."
                 } else {
+                    var names = Set<String>()
+                    let sections = blocks.compactMap { block -> String? in
+                        guard let text = Self.string(block["text"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              text.hasPrefix("## ") || text.hasPrefix("### ") else { return nil }
+                        let name = text.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+                        return !name.isEmpty && names.insert(name).inserted ? name : nil
+                    }
+                    let choices = sections.isEmpty ? page.things.map(\.name).filter { names.insert($0).inserted } : sections
+                    let available = choices.isEmpty ? "Use mac.look without part for the window." : "Names I read: " + choices.joined(separator: " · ")
                     return .done(.blind(MacFourVerbsReply(ok: false,
-                        text: "No readable native section is named \"\(part)\". Read mac.look without a section to discover its current names.",
+                        text: "I couldn't find a section named \"\(part)\". " + available,
                         detail: ["error": .string("section_not_found"), "section": .string(part)])))
                 }
             }
@@ -511,7 +495,7 @@ extension MacFourVerbs {
             nativePage: nativePage, fullNativeText: fullNativeText, nativeZoomNote: nativeZoomNote))
     }
 
-    private func renderSighting(_ sighting: SightState, scoped: SightPage) -> Sighted {
+    private func renderSighting(_ sighting: SightState, scoped: SightPage, structured: Bool, context: MacOperationContext) -> Sighted {
         let captureBinding = sighting.captureBinding
         let output = sighting.output
         let frameId = sighting.frameId
@@ -548,7 +532,7 @@ extension MacFourVerbs {
             + (Self.string(supplementalDiagnostics["image_withheld_reason"]).map { "\nPixels withheld: \($0)\n" } ?? "")
             + (cutLine.map { "\n" + $0 + "\n" } ?? "") + (pointerLine.map { "\n" + $0 } ?? "")
         var pageDetail: [String: JSONValue] = [:]
-        do {
+        if structured || context.appCapture != nil {
             var page = nativePage
             page.text = renderedText
             do { pageDetail["native_page"] = try JSONValue.parse(JSONEncoder().encode(page)) }
@@ -558,16 +542,28 @@ extension MacFourVerbs {
                     detail: ["error": .string("screen_page_unavailable")]))
             }
         }
+        if structured {
+            let eligibleReadouts: [JSONValue] = Self.array(output["readouts"]).compactMap { raw in
+                let row = Self.object(raw)
+                guard case .string? = row["handle"], row["handle_ambiguous"] == nil, case .string(let text)? = row["text"] else { return nil }
+                let clipped = text.count > MacPerceptionCompiler.affordanceValueChars
+                    ? String(text.prefix(MacPerceptionCompiler.affordanceValueChars)) + "…" : text
+                return .object(["handle": row["handle"] ?? .null, "role": row["role"] ?? .null, "text": .string(clipped)])
+            }
+            let shown = Array(eligibleReadouts.prefix(MacPerceptionCompiler.maxReadouts))
+            var controls: [String: JSONValue] = ["frame_id": .string(frameId), "readouts": .array(shown)]
+            controls["app"] = output["app"] ?? .null
+            controls["front"] = output["front"] ?? .bool(false)
+            controls["affordances"] = output["affordances"] ?? .array([])
+            controls["affordances_truncated"] = output["affordances_truncated"] ?? .bool(false)
+            controls["affordances_omitted"] = output["affordances_omitted"] ?? .int(0)
+            controls["readouts_omitted"] = .int(Int64(eligibleReadouts.count - shown.count))
+            pageDetail["controls"] = .object(controls)
+        }
         if let name = percept.app?.name {
             sawWindow?(name, windowKind, percept.displayReadouts().rows.filter { $0.role != "AXValueIndicator" }.compactMap(\.displayText))
         }
-        let eligibleReadouts: [JSONValue] = Self.array(output["readouts"]).compactMap { raw in
-            let row = Self.object(raw)
-            guard case .string? = row["handle"], row["handle_ambiguous"] == nil, case .string(let text)? = row["text"] else { return nil }
-            let clipped = text.count > MacPerceptionCompiler.affordanceValueChars
-                ? String(text.prefix(MacPerceptionCompiler.affordanceValueChars)) + "…" : text
-            return .object(["handle": row["handle"] ?? .null, "role": row["role"] ?? .null, "text": .string(clipped)])
-        }
+        let windowNumber: JSONValue = captureBinding.window?.number.map { JSONValue.int(Int64($0)) } ?? .null
         return .seen(Sighting(
             render: renderedText,
             effectRender: ([MacScreenPageCompiler.actLine(frameID: frameId), SenseScreenThings.accessibilityReadLine]
@@ -584,32 +580,19 @@ extension MacFourVerbs {
             windowFrame: Self.frame(output["window_frame"]),
             targets: targets,
             frameId: frameId,
-            controls: .object([
-                "frame_id": .string(frameId),
-                "app": output["app"] ?? .null,
-                "front": output["front"] ?? .bool(false),
-                "affordances": output["affordances"] ?? .array([]),
-                "affordances_truncated": output["affordances_truncated"] ?? .bool(false),
-                "affordances_omitted": output["affordances_omitted"] ?? .int(0),
-                "readouts": .array(Array(eligibleReadouts.prefix(MacPerceptionCompiler.maxReadouts))),
-                "readouts_omitted": .int(Int64(max(0, eligibleReadouts.count - MacPerceptionCompiler.maxReadouts))),
-            ]),
             detail: [
                 "frame_id": .string(frameId),
+                "window_id": windowNumber,
                 "partial": .bool(coverage.partial),
                 "coverage": coverage.detail,
                 "truncation_reasons": .array(percept.truncationReasons.map(JSONValue.string)),
                 "read_failures": .array(percept.readFailures.map(JSONValue.string)),
-                "bytes": .int(Int64(renderedText.utf8.count)),
-                "rows_dropped": .int(0),
-                "controls_dropped": .int(0),
                 "semantic_targets_omitted": .int(Int64(percept.affordancesOmitted)),
-                "renderer_activation": Self.object(output["seam"])["renderer_activation"] ?? .null,
                 "seam": output["seam"] ?? .null,
             ].merging(pageDetail) { _, new in new }
                 .merging(rendererNote.map { ["renderer_wait_note": JSONValue.string($0)] } ?? [:]) { current, _ in current }
                 .merging(supplementalDiagnostics) { current, _ in current },
-            windowKind: windowKind,
+            windowKind: windowKind.map { $0 + Self.windowMark(captureBinding.window, context: context) },
             focusPath: percept.focus?.path,
             editableHandles: {
                 let fieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
@@ -632,7 +615,6 @@ extension MacFourVerbs {
                         $0.secret || MacScreenViewBuilder.isSecretField(role: $0.role, subrole: $0.subrole, label: $0.label)
                     } == true
             }(),
-            obstructions: nativeAXSupplement?.obstructions ?? [],
             percept: percept,
             window: captureBinding.window,
             maskedImage: sighting.nativeAXSupplement == nil ? nil : captureBinding.maskedImage,
@@ -643,6 +625,13 @@ extension MacFourVerbs {
             nativeTargets: captureBinding.nativeTargets,
             observedText: Self.observedText(percept, supplement: nativeAXSupplement)
         ))
+    }
+
+    private static func windowMark(_ window: MacAXWindowIdentity?, context: MacOperationContext) -> String {
+        guard let window, let native = window.nativeWindow, !PersonOnlyWindows.isOwnProcess(window.pid) else { return "" }
+        let context = context.with(\.evidence, nil).with(\.attributeGaps, nil)
+        let identifier = MacAXExecutionLane.sync { MacAXAttributeRead.copyString(native.element, kAXIdentifierAttribute, context: context) }
+        return identifier.map { "#" + MacLookHandle.token(fingerprint: $0) } ?? ""
     }
 
     static func sameApp(percept: MacLookPercept, supplement: MacFourVerbsSupplement) -> Bool {
@@ -666,7 +655,8 @@ extension MacFourVerbs {
         let frameId: String
         let percept: MacLookPercept
         let isFront: Bool
-        var rows: [MacLookAffordance] = []
+        let rows: [MacLookAffordance]
+        let controls: [MacLookAffordance]
         var targets: [ActTarget] = []
         var visibleFrame: MacAXFrame?
         var pointer: MacPointerPosition?
@@ -683,6 +673,9 @@ extension MacFourVerbs {
             self.output = output
             self.frameId = frameId
             self.percept = percept
+            let parts = MacFourVerbs.partition(percept)
+            self.rows = parts.rows
+            self.controls = parts.controls
             self.isFront = isFront
         }
     }

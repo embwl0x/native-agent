@@ -73,7 +73,7 @@ extension AppModel {
             try await client.act(.refresh(scope)).checkedAcknowledgement()
             return true
         } catch {
-            guard !Task.isCancelled else { return false }
+            guard !Task.isCancelled, userInitiated || !client.bodyLeft else { return false }
             setFailureStatus(error, action: "refresh the requested view")
             if userInitiated { systemToasts.push(error: statusText) }
             else { faceRefreshIssue = statusText }

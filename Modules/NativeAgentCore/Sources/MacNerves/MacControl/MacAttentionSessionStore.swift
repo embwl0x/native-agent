@@ -86,7 +86,7 @@ public actor MacAttentionSessionStore {
     }
 
     @discardableResult public func giveAgentControl(userGeneration: UInt64) -> Bool {
-        ensureDriverObservation(eventSource: defaultMacAttentionEventSource(), retryIncomplete: true)
+        ensureDriverObservation(eventSource: defaultMacAttentionEventSource())
         return grantDriver(userGeneration: userGeneration)
     }
 
@@ -119,7 +119,7 @@ public actor MacAttentionSessionStore {
     }
 
     public func bindDriver(eventSource: any MacAttentionEventSource = defaultMacAttentionEventSource()) async throws -> MacDriverBinding {
-        ensureDriverObservation(eventSource: eventSource, retryIncomplete: true)
+        ensureDriverObservation(eventSource: eventSource)
         let generation = makeDriverBinding().generation
         var granted = currentDriverAllowed
         if !granted, try await Self.savedFullMac() {
@@ -137,6 +137,8 @@ public actor MacAttentionSessionStore {
             throw TrustCenter.policyUnavailable(error.localizedDescription)
         }
     }
+
+    nonisolated func passiveBinding() -> MacDriverBinding { makeDriverBinding() }
 
     private nonisolated func makeDriverBinding(granted: Bool = false) -> MacDriverBinding {
         driverState.withLock {
@@ -167,12 +169,9 @@ public actor MacAttentionSessionStore {
         for observer in driverObservers.values { observer.yield(generation) }
     }
 
-    private func ensureDriverObservation(eventSource: any MacAttentionEventSource, retryIncomplete: Bool = false) {
-        guard !isShutDown, eventSource.isAvailable else { return }
-        if let observation {
-            guard retryIncomplete, !observation.coversGlobalInput else { return }
-            observation.stop()
-        }
+    private func ensureDriverObservation(eventSource: any MacAttentionEventSource) {
+        guard !isShutDown, eventSource.isAvailable, observation?.coversGlobalInput != true else { return }
+        observation?.stop()
         let coalescer = MacAttentionEventCoalescer()
         observation = eventSource.start { [weak self] activity in
             if activity.kind.isPhysicalUserInput { self?.takeUserControl() }
@@ -285,7 +284,7 @@ public actor MacAttentionSessionStore {
         guard let binding = context.driver else {
             return .refused(.takeover, message: Self.driverRefusal(context: context), current: snapshot(context: context))
         }
-        if let refusal = binding.emissionRefusal(background: context.background, context: context) {
+        if let refusal = binding.emissionRefusal(background: context.actsBehind, context: context) {
             let message = switch refusal {
             case .deadline: "The Mac action deadline expired before the next effect was admitted."
             case .cancelled: "The Mac action was cancelled before the next effect was admitted."
@@ -301,7 +300,7 @@ public actor MacAttentionSessionStore {
                 current: snapshot(context: context)!
             )
         }
-        if context.background { return .allowed }
+        if context.actsBehind { return .allowed }
         if observedUserSequence != current.userSequence
             || current.observedUserSequence != current.userSequence {
             return .refused(.takeover,

@@ -4,7 +4,7 @@ import NativeAgentCore
 
 struct AnthropicMessagesWire: ProviderWireCodec {
     enum Payload: Sendable {
-        case native(conversation: Data, ledger: ToolCallReplayLedger<AnthropicThinkingRecord>?)
+        case native
         case markers(substitutedFrom: String?, endsCalls: Bool)
     }
 
@@ -13,5 +13,6 @@ struct AnthropicMessagesWire: ProviderWireCodec {
     let model: String
     let call: LLMCall
     let payload: Payload
+    let thread: ReasoningThread?
     let cacheMarkers: [LLMCacheMarker]
 }

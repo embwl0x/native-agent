@@ -31,6 +31,7 @@ struct BodyFacePresentation: QuietToolPresentationPort {
         reportedScene = scene.mounted ? scene : nil
     }
     var scene: SceneReport? { Self.attachedConnection == connection ? Self.reportedScene : nil }
+    static var isMounted: Bool { reportedScene != nil }
     var isConnected: Bool { Self.attachedConnection == connection }
     var pages: [QuietToolPage] { get async throws { try await AppQuietToolPresentation().pages } }
     var currentPage: QuietToolPage? { scene?.destination.flatMap { QuietPages.page(named: $0.page)?.value } }
@@ -75,7 +76,7 @@ struct BodyFacePresentation: QuietToolPresentationPort {
         return await AppQuietToolPresentation().agentViewRead(input: fields)
     }
 
-    func composerPresentation(verb: String, value: String, choice: String, callerTurn: String) async -> QuietComposerOutcome? {
+    func composerPresentation(verb: String, value: String, choice: String, made: MadeAsk? = nil, callerTurn: String) async -> QuietComposerOutcome? {
         let request: FaceCall
         switch verb {
         case "open_card": request = .openComposerCard(name: value)
@@ -91,17 +92,36 @@ struct BodyFacePresentation: QuietToolPresentationPort {
             let conversation = key == "chat" ? item : nil
             request = .navigate(.init(destination: .init(page: page, item: conversation == nil ? item : nil, session: conversation, message: nil),
                 policy: .quiet, observeLanding: true))
-        case "show_pane": request = .showWorkPane(tab: value, reference: choice.isEmpty ? nil : choice, turn: callerTurn)
+        case "show_pane": request = .showWorkPane(tab: value, reference: choice.isEmpty ? nil : choice, made: made, turn: callerTurn)
         case "hide_pane": request = .hideWorkPane
         default: return nil
         }
         do {
+            if made != nil {
+                try await model.engine.faceActs.prepareMake()
+                _ = try await model.engine.face.flush(sink: connection)
+            }
             let reply = try await call(request)
             if case .refused(let refusal) = reply { return .refuse(verb, refusal.code, refusal.message) }
-            switch reply {
-            case .workPane: break
-            default: try BodyInboxCardActionEffects.requirePresentation(reply)
+            if case .workPane(let pane) = reply {
+                guard verb == "show_pane" else { return .done(verb, "I closed the Work pane.") }
+                guard value == "make", !choice.isEmpty else {
+                    let visible = pane.isVisible && pane.tab == value
+                    var told = visible ? QuietComposerOutcome.done(verb, "The \(value) view is open on the Mac.")
+                        : .done(verb, "I couldn't confirm the \(value) view is on screen.", status: "outcome_unknown")
+                    told.paneVisible = visible
+                    return told
+                }
+                guard let sight = pane.made else {
+                    return .done(verb, "I couldn't confirm which piece is in view on the Mac.", status: "outcome_unknown")
+                }
+                var told = sight.state == .shown ? QuietComposerOutcome.done(verb, sight.words(asked: made))
+                    : .refuse(verb, "piece_" + sight.state.rawValue, sight.words(asked: made), effects: .occurred)
+                told.made = sight
+                return told
             }
+            try BodyInboxCardActionEffects.requirePresentation(reply)
+            if verb == "show_pane" { return .done(verb, "I couldn't confirm the view is on screen.", status: "outcome_unknown") }
             var done = QuietComposerOutcome.done(verb, "The window confirmed the presentation.")
             if case .navigation(let receipt) = reply {
                 done.detail = "The window accepted navigation."
@@ -161,7 +181,6 @@ struct BodyFacePresentation: QuietToolPresentationPort {
             }
         }
         let reader = UUID()
-        let transcripts = BodyFaceTranscripts(engine: model.engine)
         let result: JSONValue
         do {
             var workPane: WorkPaneSnapshot?
@@ -198,9 +217,6 @@ struct BodyFacePresentation: QuietToolPresentationPort {
                 let choice = await model.engine.providers.refreshSession(session)
                 if choice.choice == nil, let issue = choice.error { throw PartCallError(code: "chat_choice_unavailable", message: issue) }
                 try await model.engine.providers.deliverFaces()
-                _ = try await transcripts.handle(.openTranscriptReader(.init(session: session, presentation: "chat",
-                    geometry: .init(reader: reader, width: min(Double(NativeAgentSpacing.chatRoomWidth), 1280), scale: 1, viewportHeight: height),
-                    openingParagraphCount: 120)))
             } else if deskCapture == nil {
                 let receipt = await model.refreshForSidebarItem(item)
                 try Task.checkCancellation()
@@ -232,7 +248,7 @@ struct BodyFacePresentation: QuietToolPresentationPort {
             try await model.engine.settingsFeed.deliverFaces()
             let barrier = try await model.engine.face.flush(sink: connection)
             let request = PageRenderRequest(page: target.id, tab: tab, width: 1280, height: height,
-                epoch: connection, barrier: barrier, reader: reader, workPane: workPane, pageFace: deskCapture?.face, inspector: inspector)
+                epoch: connection, barrier: barrier, workPane: workPane, pageFace: deskCapture?.face, inspector: inspector)
             let reply = try await call(.renderPage(request))
             guard case .rendered(let image) = reply else {
                 try BodyInboxCardActionEffects.requirePresentation(reply)
@@ -244,27 +260,21 @@ struct BodyFacePresentation: QuietToolPresentationPort {
             if deskCapture?.selected != nil, model.engine.desk.faceSelectionRevision != selectionRevision {
                 result = AppToolExecutor.failure("desk_item_changed", "The Desk selection changed while \(asked) was being drawn; ask again.")
             } else {
-                result = await Self.save(target, tab: tabKey, root: model.engine.dataRoot, image: image, png: png, sink: imageSink)
+                result = await Self.save(target, tab: tabKey, root: model.engine.dataRoot, image: image, png: png,
+                    open: deskCapture?.selected.map { (asked, $0) }, sink: imageSink)
             }
         } catch {
             result = AppToolExecutor.failure("render_failed", error.localizedDescription)
         }
         await settle { @MainActor in
             await model.engine.pages.release(reader: reader)
-            await transcripts.close()
         }
-        guard let selected = deskCapture?.selected, case .object(var fields) = result else { return result }
-        fields["item"] = .string(asked)
-        fields["selected"] = .string(selected)
-        if fields["note"] != nil {
-            fields["note"] = .string("An offscreen drawing of the Desk with \(asked) open. The app stayed in place.")
-        }
-        return .object(fields)
+        return result
     }
     @concurrent private static func save(_ page: QuietToolPage, tab: String, root: URL, image: PageRenderResult, png: Data,
-                                        sink: LocalToolImage.Sink?) async -> JSONValue {
+                                        open: (item: String, selected: String)?, sink: LocalToolImage.Sink?) async -> JSONValue {
         AppToolExecutor.pageScreenshotResult(page: page, tabKey: tab, dataRoot: root,
-            rendered: (png, image.pixelWidth, image.pixelHeight), imageSink: sink)
+            rendered: (png, image.pixelWidth, image.pixelHeight), open: open, imageSink: sink)
     }
 }
 
@@ -296,7 +306,9 @@ extension BodyFacePresentation {
                 switch await controller.addExclusion(bundleID: exclusion.bundleID) {
                 case .saved(let bundleID, .deleted(let count)):
                     return (true, "Excluded \(bundleID); deleted \(count) recorded spans.", ["changed": .bool(true)])
-                case .saved(_, .failed(let message)), .unconfirmed(let message):
+                case .saved(_, .failed(let message)):
+                    return (false, message, ["changed": .bool(true), "effects": .string("partial")])
+                case .unconfirmed(let message):
                     throw PartCallError(code: "exclusion_unconfirmed", message: message)
                 }
             default: return nil

@@ -23,7 +23,7 @@ public struct ClockWork: Sendable {
 
     public func surfaceDreamResult(_ output: JSONValue) async throws -> JSONValue {
         let row = try JSONRow(output)
-        guard let entries = try row.optionalInt("entriesWritten"), let sessions = try row.optionalInt("sessionsProcessed"),
+        guard let entries = try row.optionalInt("entriesWritten"), try row.optionalInt("sessionsProcessed") != nil,
               let disabled = try row.optionalBool("disabled") else { throw JSONRow.Malformed.field("dream result") }
         var errors = try row.strings("errors")
         let stopped = try row.optionalString("status") == "stopped"
@@ -41,13 +41,13 @@ public struct ClockWork: Sendable {
             errors.append("The dream result is retained, but its diary presentation is unavailable: \(error.localizedDescription)")
         }
         let agentName = NotificationDefaults.agentDisplayName(dataRoot: root)
-        let title = failedWithoutEntry ? "\(agentName) dream needs repair" : "\(agentName) dreamed"
-        let message = Self.dreamInboxMessage(entriesWritten: entries, sessionsProcessed: sessions, errors: errors, entries: entriesForToday)
-            + (stopped ? "\n\nDream delivery remains pending after Stop." : "")
+        let title = failedWithoutEntry ? "\(agentName)'s dream didn't finish" : "\(agentName) dreamed"
+        let message = Self.dreamInboxMessage(entriesWritten: entries, errors: errors, entries: entriesForToday)
+            + (stopped ? "\n\nI was stopped before I had finished telling you about it." : "")
         let itemId = "dream-cycle-\(dateKey)-\(UUID().uuidString.lowercased())"
         let delivery = try await tell(Matter(id: itemId, form: failedWithoutEntry ? .wentWrong : .done,
-            from: "dream_cycle", title: title, summary: String(message.prefix(500)), words: message,
-            symbol: "moon.stars.fill", badge: "DREAM", open: entriesForToday.isEmpty ? nil : "page:dreams/" + dateKey))
+            from: "dream_cycle", title: title, summary: String((failedWithoutEntry ? "My dream stopped before I could write it down." : message).prefix(500)), words: message,
+            symbol: "moon.stars.fill", open: entriesForToday.isEmpty ? nil : "page:dreams/" + dateKey))
         var receipt: [String: JSONValue] = [
             "inboxItemId": .string(itemId), "delivery": delivery
         ]
@@ -73,12 +73,11 @@ public struct ClockWork: Sendable {
         guard outcome == .completed else { throw PersistenceCoreError.ioFailure("REM did not complete: \(rawOutcome)") }
         let completion = try REMRunReportPayload.validatedManualCompletion(response: response).get()
         guard completion.proposals > 0 else { return output }
-        let agentName = NotificationDefaults.agentDisplayName(dataRoot: root)
         let message = Self.remInboxMessage(proposalsGenerated: completion.proposals, archivedEntries: completion.archivedEntries,
             tombstoneSkips: Self.anyInt(response["tombstoneSkips"]), growthMDEvicted: Self.anyBool(response["growthMDEvicted"]))
         let itemId = "rem-cycle-\(DreamREMSchedule.todayKey())-\(UUID().uuidString.lowercased())"
-        let delivery = try await tell(Matter(id: itemId, form: .done, from: "rem_cycle", title: "\(agentName) REM cycle",
-            summary: String(message.prefix(500)), words: message, symbol: "sparkles", badge: "REM",
+        let delivery = try await tell(Matter(id: itemId, form: .done, from: "rem_cycle", title: completion.proposals == 1 ? "I found a lesson in my dreams" : "I found \(completion.proposals) lessons in my dreams",
+            summary: String(message.prefix(500)), words: message, symbol: "sparkles",
             artifacts: Self.remRelatedPaths(dataRoot: root).map { .init(source: Matter.files, id: $0) }))
         var receipt = output.objectValue ?? [:]
         receipt["inboxItemId"] = .string(itemId)
@@ -92,7 +91,7 @@ public struct ClockWork: Sendable {
         let face = Matter(id: matter.id, form: matter.form, from: matter.from,
             title: NativeAppSecretRedactor.redactText(String(matter.title.prefix(160))),
             summary: NativeAppSecretRedactor.redactText(String(matter.summary.prefix(500))),
-            words: NativeAppSecretRedactor.redactText(String(matter.words.prefix(2000))), symbol: matter.symbol,
+            words: NativeAppSecretRedactor.redactText(matter.words), symbol: matter.symbol,
             badge: matter.badge, open: matter.open, choices: matter.choices, evidence: matter.evidence, artifacts: matter.artifacts)
         let outcome = try await attentionRouter().tell(face, reach: .person(from: nil), turn: nil)
         var delivered: [JSONValue] = [], errors: [JSONValue] = [], pending: [JSONValue] = []
@@ -100,6 +99,7 @@ public struct ClockWork: Sendable {
             switch verdict {
             case .delivered: delivered.append(.string(door))
             case .deferred: pending.append(.string(door + ": deferred"))
+            case .waiting: pending.append(.string(door + ": goes if they leave without knowing it"))
             case .notDelivered(let reason): errors.append(.string(door + ": " + reason))
             case .unknown(_, let reason): pending.append(.string(door + ": " + reason))
             case .suppressed(let preference): pending.append(.string(door + ": suppressed by " + preference))

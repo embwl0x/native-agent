@@ -2,6 +2,8 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
+import UniformTypeIdentifiers
+import ImageIO
 // Blueprint: | `TelegramPollLoop+Transport.swift` | Checked Bot API calls; one send per admission; server-prescribed pacing and per-chat serialization |
 
 extension TelegramPollLoop {
@@ -181,12 +183,7 @@ extension TelegramPollLoop {
                     return try JSONSerialization.data(withJSONObject: body)
                 }
             }
-        } catch let failure as TelegramAPIFailure
-            where failure.telegramDescription?.localizedCaseInsensitiveContains("message to delete not found") == true {}
-    }
-
-    public static func cleanedPlainText(_ text: String) -> String {
-        TelegramRichMessageRenderer.sanitize(TelegramRichMessageRenderer.stripBoldMarkers(text))
+        } catch let failure as TelegramAPIFailure where failure.messageIsGone {}
     }
 
     public static let defaultSendMessage: @Sendable (String, TelegramDestination, String) async throws -> Void = { token, destination, text in
@@ -223,17 +220,39 @@ extension TelegramPollLoop {
         }
     }
 
-    static func sendPhoto(
-        token: String, destination: TelegramDestination, imagePath: String,
-        imageData: Data, silent: Bool = false
-    ) async throws {
-        try await _tgSendInChatLane(chatId: destination.chatId) {
-            guard let url = _tgBuildBotURL(token: token, method: "sendPhoto") else {
+    enum SentFile: String {
+        case photo = "sendPhoto", video = "sendVideo", document = "sendDocument"
+
+        init(_ path: String, _ bytes: Data) {
+            let type = (path as NSString).pathExtension.lowercased()
+            if ["jpg", "jpeg", "png", "webp", "bmp"].contains(type), bytes.count <= 10_000_000, Self.fitsPhoto(bytes) { self = .photo }
+            else { self = type == "mp4" || type == "m4v" ? .video : .document }
+        }
+
+        private static func fitsPhoto(_ bytes: Data) -> Bool {
+            guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+                  let facts = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+                  let width = facts[kCGImagePropertyPixelWidth] as? Int, let height = facts[kCGImagePropertyPixelHeight] as? Int,
+                  width > 0, height > 0 else { return false }
+            return width + height <= 10_000 && max(width, height) <= 20 * min(width, height)
+        }
+
+        var field: String { switch self { case .photo: "photo"; case .video: "video"; case .document: "document" } }
+        var action: String { "upload_" + field }
+    }
+
+    static func sendFile(
+        token: String, destination: TelegramDestination, path: String,
+        data fileData: Data, silent: Bool = false
+    ) async throws -> Int {
+        let kind = SentFile(path, fileData)
+        return try await _tgSendInChatLane(chatId: destination.chatId) {
+            guard let url = _tgBuildBotURL(token: token, method: kind.rawValue) else {
                 throw TelegramBotError.invalidRequest
             }
-            let fileURL = URL(fileURLWithPath: imagePath)
-            guard !imageData.isEmpty else {
-                throw TelegramBotError.underlying("sendPhoto file empty")
+            let fileURL = URL(fileURLWithPath: path)
+            guard !fileData.isEmpty else {
+                throw TelegramBotError.underlying("\(kind.rawValue) file empty")
             }
 
             var req = URLRequest(url: url)
@@ -256,23 +275,23 @@ extension TelegramPollLoop {
                 )
             }
             _tgAppendMultipartFile(
-                name: "photo",
-                filename: fileURL.lastPathComponent.isEmpty ? "image.png" : fileURL.lastPathComponent,
-                mimeType: TelegramPollLoop.imageMime(forFilename: fileURL.lastPathComponent, fallbackMime: nil) ?? "application/octet-stream",
-                data: imageData,
+                name: kind.field,
+                filename: String(fileURL.lastPathComponent.map { $0 == "\"" || $0 == "\\" || $0.isNewline ? "_" : $0 }),
+                mimeType: UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream",
+                data: fileData,
                 boundary: boundary,
                 to: &body
             )
             _tgAppendString("--\(boundary)--\r\n", to: &body)
             req.httpBody = body
 
-            let (data, resp) = try await replySendSession.data(for: req)
-            _ = try _tgValidateResponse(
+            let (data, resp) = try await fileSendSession.data(for: req)
+            return try _tgValidateResponse(
                 data,
                 response: resp,
-                operation: "sendPhoto",
+                operation: kind.rawValue,
                 resultType: TelegramAPIMessageResult.self
-            )
+            ).value.messageId
         }
     }
 
@@ -287,6 +306,13 @@ extension TelegramPollLoop {
         let configuration = URLSessionConfiguration.default
         configuration.timeoutIntervalForRequest = 60
         configuration.timeoutIntervalForResource = 120
+        return URLSession(configuration: configuration)
+    }()
+
+    private static let fileSendSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 600
         return URLSession(configuration: configuration)
     }()
 
@@ -667,8 +693,4 @@ private func _tgAppendMultipartFile(
 
 private func _tgAppendString(_ value: String, to body: inout Data) {
     body.append(Data(value.utf8))
-}
-
-public func defaultTelegramOffsetURL() -> URL {
-    defaultDataRoot().appendingPathComponent("telegram/last_offset.json")
 }

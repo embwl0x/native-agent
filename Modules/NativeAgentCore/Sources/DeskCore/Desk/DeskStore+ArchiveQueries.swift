@@ -4,7 +4,7 @@ import Foundation
 import PersistenceCore
 import NativeAgentCore
 import Synchronization
-// Blueprint: | `DeskStore+ArchiveQueries.swift` | Locked hierarchy queries and archive reads; carried settlement can update an existing archive receipt. |
+// Blueprint: | `DeskStore+ArchiveQueries.swift` | Work seen from this life and with no wait that only words hold, hierarchy checks and archive reads; carried settlement can update an existing archive receipt. |
 extension DeskStore {
     private func replaceArchiveRecord(_ record: ArchiveRecord) async throws {
         let replacement = record.toJSON()
@@ -26,7 +26,7 @@ extension DeskStore {
         guard MyQueueCarried.occurrenceDate(once) != nil else {
             throw PersistenceCoreError.ioFailure("The intention's settlement occurrence is unreadable.")
         }
-        if try await liveState().items.contains(where: { $0.handle == item.handle }) {
+        if try await now.items.contains(where: { $0.handle == item.handle }) {
             for note in notes {
                 try await appendNoteIfAbsent(item.handle, marker: note, text: note, author: "agent",
                                              after: item.updatedAt, carriedOccurrence: once)
@@ -47,107 +47,10 @@ extension DeskStore {
             changeBus.emit(StoreChange(store: .desk, path: archivePath))
         }
     }
-    public func liveState() async throws -> DeskState {
-        try await DurableFiles.withFileLock(opsPath) {
-            let key = Self.memoKey(opsPath)
-            return try await Self.sharedLiveStateMemo.reading(key: key) { ticket in
-                let before = Self.feedStamp(opsPath: opsPath, basePath: basePath)
-                if let cached = await Self.sharedLiveStateMemo.lookup(key: key, stamp: before) {
-                    return try inCurrentLife(cached)
-                }
-                let feed = try await readFeedUnlocked()
-                let state = Self.compact(base: feed.base, feed.ops)
-                if let before {
-                    await Self.sharedLiveStateMemo.store(key: key, ticket: ticket, stamp: before, state: state) {
-                        Self.feedStamp(opsPath: opsPath, basePath: basePath) == before
-                    }
-                }
-                return try inCurrentLife(state)
-            }
-        }
-    }
-    package func readCirculation(at now: Date, locked: Bool) async throws -> DeskCirculation {
-        if locked {
-            return try await DurableFiles.withFileLock(opsPath) {
-                try await circulateDesk(at: now, locked: true)
-            }
-        }
-        return try await circulateDesk(at: now, locked: false)
-    }
-
-    private func circulateDesk(at now: Date, locked: Bool) async throws -> DeskCirculation {
-        let key = Self.memoKey(opsPath)
-        return try await Self.sharedLiveStateMemo.reading(key: key) { ticket in
-            try await circulateDesk(at: now, locked: locked, key: key, ticket: ticket)
-        }
-    }
-
-    private func circulateDesk(at now: Date, locked: Bool, key: String, ticket: LatestRead.Ticket) async throws -> DeskCirculation {
-        let timeZoneID = TimeZone.current.identifier
-        let life = try DataRootLife.current(in: dataRoot)
-        let before = Self.feedStamp(opsPath: opsPath, basePath: basePath)
-        if let before,
-           let cached = await Self.sharedLiveStateMemo.lookupCirculation(
-               key: key, ticket: ticket, stamp: before, lifeID: life, now: now, timeZoneID: timeZoneID,
-               isCurrent: { Self.feedStamp(opsPath: opsPath, basePath: basePath) == before }
-           ),
-           locked || Self.feedStamp(opsPath: opsPath, basePath: basePath) == before {
-            return cached
-        }
-        let raw: DeskState
-        if !locked {
-            raw = try await replayedStateUnlocked(remember: false)
-        } else if let cached = await Self.sharedLiveStateMemo.lookup(key: key, stamp: before) {
-            raw = cached
-        } else {
-            let feed = try await readFeedUnlocked()
-            raw = Self.compact(base: feed.base, feed.ops)
-        }
-        let state = inCurrentLife(raw, life: life)
-        if let before {
-            return await Self.sharedLiveStateMemo.storeCirculation(
-                key: key, ticket: ticket, stamp: before, raw: raw, lifeID: life, state: state, now: now, timeZoneID: timeZoneID
-            ) {
-                Self.feedStamp(opsPath: opsPath, basePath: basePath) == before
-            }
-        }
-        return DeskCirculation.build(state: state, now: now, timeZoneID: timeZoneID)
-    }
-
-    public func liveStateUnlocked() async throws -> DeskState {
-        try inCurrentLife(try await replayedStateUnlocked(remember: false))
-    }
-
-    package func replayedStateUnlocked(remember: Bool) async throws -> DeskState {
-        let key = Self.memoKey(opsPath)
-        guard remember else { return try await replayedStateUnlocked(key: key, ticket: nil) }
-        return try await Self.sharedLiveStateMemo.reading(key: key) { ticket in
-            try await replayedStateUnlocked(key: key, ticket: ticket)
-        }
-    }
-
-    private func replayedStateUnlocked(key: String, ticket: LatestRead.Ticket?) async throws -> DeskState {
-        let before = Self.feedStamp(opsPath: opsPath, basePath: basePath)
-        if let cached = await Self.sharedLiveStateMemo.lookup(key: key, stamp: before) { return cached }
-        let feed = try await readFeedUnlocked()
-        let state = Self.compact(base: feed.base, feed.ops)
-        guard let before, Self.feedStamp(opsPath: opsPath, basePath: basePath) == before else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-        if let ticket {
-            await Self.sharedLiveStateMemo.store(key: key, ticket: ticket, stamp: before, state: state) {
-                Self.feedStamp(opsPath: opsPath, basePath: basePath) == before
-            }
-        }
-        return state
-    }
-    func inCurrentLife(_ saved: DeskState) throws -> DeskState {
-        inCurrentLife(saved, life: try DataRootLife.current(in: dataRoot))
-    }
-
-    private func inCurrentLife(_ saved: DeskState, life: String) -> DeskState {
+    func inCurrentLife(_ saved: DeskState, life: String) -> DeskState {
         var state = saved
         for index in state.items.indices where !state.items[index].status.isTerminal {
+            state.items[index].takeUpWordWait(dataRoot: dataRoot)
             if let ending = state.items[index].pursuit?.ending,
                let step = saved.items.first(where: { $0.handle == ending.handle })?.step,
                DataRootLife.life(of: step.lifeID) != life {
@@ -176,37 +79,38 @@ extension DeskStore {
         }
         return state
     }
-    static let sharedLiveStateMemo = DeskLiveStateMemo()
-    static func memoKey(_ opsPath: URL) -> String {
-        opsPath.resolvingSymlinksInPath().path
+    @concurrent package func archiveReading() async -> (records: [ArchiveRecord], issue: String?) {
+        let rows: [JSONValue], report: JSONLReadReport
+        do { (rows, report) = try await DurableFiles.readJSONLReporting(archivePath) }
+        catch { return ([], "I couldn't read desk/desk_archive.jsonl. \(error.localizedDescription)") }
+        let records = rows.compactMap(ArchiveRecord.fromJSON)
+        let unread = report.physicalLineCount - records.count
+        guard unread > 0 else { return (records, nil) }
+        let count = unread == 1 ? "one row" : "\(unread) rows"
+        return (records, "I couldn't read \(count) in desk/desk_archive.jsonl. Totals cover readable rows only.")
     }
-    static func feedStamp(opsPath: URL, basePath: URL) -> DeskLiveStateMemo.FeedStamp? {
-        guard let ops = SnapshotTailOpLog.fileStamp(opsPath),
-              let base = SnapshotTailOpLog.fileStamp(basePath) else { return nil }
-        return DeskLiveStateMemo.FeedStamp(ops: ops, base: base)
-    }
+
     public func archivedRecords() async throws -> [ArchiveRecord] {
-        let raw = try await DurableFiles.readJSONL(archivePath)
-        var records: [ArchiveRecord] = []
-        records.reserveCapacity(raw.count)
-        for (index, value) in raw.enumerated() {
-            guard let record = ArchiveRecord.fromJSON(value) else {
-                throw PersistenceCoreError.ioFailure("""
-                    Desk archive history unavailable at \(archivePath.path): record \(index + 1) is not a complete archive record. Original \
-                    bytes retained; repair the named record before reading or changing archive history.
-                    """)
-            }
-            records.append(record)
-        }
-        return records
+        let reading = await archiveReading()
+        if let issue = reading.issue { throw PersistenceCoreError.ioFailure(issue) }
+        return reading.records
     }
+
+    package func archivedRecord(_ handle: String) async throws -> ArchiveRecord? {
+        let reading = await archiveReading()
+        if let record = reading.records.first(where: { $0.handle == handle }) { return record }
+        if let issue = reading.issue { throw PersistenceCoreError.ioFailure(issue) }
+        return nil
+    }
+
     public static func descendants(of handle: String, in state: DeskState, maxDepth: Int = .max) -> [DeskItem] {
         descendants(of: handle, in: Dictionary(grouping: state.items, by: \.parent), maxDepth: maxDepth)
     }
     public static func descendants(of handle: String, in children: [String?: [DeskItem]], maxDepth: Int = .max) -> [DeskItem] {
+        guard let first = children[handle], maxDepth > 0 else { return [] }
         var out: [DeskItem] = []
         var seen: Set<String> = [handle]
-        var frontier = (children[.some(handle)] ?? []).filter { seen.insert($0.handle).inserted }
+        var frontier = first.filter { seen.insert($0.handle).inserted }
         var depth = 0
         while !frontier.isEmpty, depth < maxDepth {
             depth += 1
@@ -220,16 +124,13 @@ extension DeskStore {
         return state.items.filter { $0.status.isTerminal
             && descendants(of: $0.handle, in: children).contains(where: { !$0.status.isTerminal }) }
     }
-    public static func openAgentPursuitCount(in state: DeskState) -> Int {
-        openAgentPursuits(in: state).count
-    }
-    static func openAgentPursuits(in state: DeskState) -> [DeskItem] {
-        state.items.filter { $0.origin == .agent && $0.kind == .project && !$0.status.isTerminal }
-    }
-    private static func pursuitCapRefusal(in state: DeskState) -> DeskError? {
-        let open = openAgentPursuits(in: state)
-        guard open.count >= maxOpenAgentPursuits else { return nil }
-        return .pursuitCapReached(open: open.map { "desk.\($0.alias) “\($0.title.count > 80 ? String($0.title.prefix(79)) + "…" : $0.title)”" })
+    package static func agentPursuits(citing cares: Set<String>, in state: DeskState) -> [DeskItem] {
+        state.items.filter { item in
+            item.isPursuit && (item.pursuit?.evidence.citations ?? []).contains {
+                if case .care(let id) = $0 { return cares.contains(id) }
+                return false
+            }
+        }
     }
     static func validatePursuitInvariants(
         _ op: DeskOp,
@@ -254,28 +155,14 @@ extension DeskStore {
                 }
                 throw DeskError.pursuitFieldMissing(reason: reason)
             }
-            if let refusal = pursuitCapRefusal(in: state) { throw refusal }
-        case let .reserveWorkAttempt(attemptId, lane, day, _):
+        case let .reserveWorkAttempt(attemptId, lane, _, _):
             guard let item = state.items.first(where: { $0.handle == op.handle }),
                   !item.status.isTerminal, item.isPursuit == (lane == .pursuit) else {
                 throw DeskError.unknownHandle(op.handle)
             }
             if state.hasWorkSlot(handle: op.handle, id: attemptId) { return }
-            if lane == .pursuit {
-                guard let expiry = item.pursuitExpiresAt, let admitted = DeskClock.parseISO(op.ts), admitted < expiry else {
-                    throw DeskError.workReservationNotReady(handle: op.handle)
-                }
-            }
             guard item.status != .blocked, DeskSequencing.compute(state).byHandle[op.handle]?.isReady == true else {
                 throw DeskError.workReservationNotReady(handle: op.handle)
-            }
-            let limit = lane == .pursuit ? maxWorkSessionsPerPursuitPerDay : 1
-            if state.workSessions(on: day, handle: op.handle) >= limit {
-                throw DeskError.workSessionCapReached(scope: lane == .pursuit ? "per-pursuit (2/day)" : "per-owner-item (1/day)",
-                    limit: limit, handle: op.handle)
-            }
-            if state.workSessions(on: day) >= maxWorkSessionsGlobalPerDay {
-                throw DeskError.workSessionCapReached(scope: "workshop (6/day)", limit: maxWorkSessionsGlobalPerDay, handle: op.handle)
             }
         case let .completeWorkAttempt(attemptId, _, _, _):
             guard let item = state.items.first(where: { $0.handle == op.handle }),
@@ -293,12 +180,6 @@ extension DeskStore {
             guard completed != nil else {
                 throw DeskError.unknownReservation(reservationId: reservationId, handle: op.handle)
             }
-        case let .setStatus(status, _, _, _, _, _):
-            guard !status.isTerminal,
-                  let item = state.items.first(where: { $0.handle == op.handle }),
-                  item.origin == .agent, item.kind == .project,
-                  item.status.isTerminal else { return }
-            if let refusal = pursuitCapRefusal(in: state) { throw refusal }
         default:
             break
         }
@@ -363,10 +244,7 @@ extension DeskStore {
     private static func terminalAncestor(startingAt handle: String, in state: DeskState) -> DeskItem? {
         var byHandle = Dictionary(state.items.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
         var current: String? = handle
-        var seen: Set<String> = []
-        while let handle = current,
-              seen.insert(handle).inserted,
-              let item = byHandle.removeValue(forKey: handle) {
+        while let handle = current, let item = byHandle.removeValue(forKey: handle) {
             if item.status.isTerminal { return item }
             current = item.parent
         }

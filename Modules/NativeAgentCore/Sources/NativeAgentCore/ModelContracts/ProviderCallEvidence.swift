@@ -21,7 +21,6 @@ public struct LLMCallLifecycleEvent: Sendable, Equatable, Identifiable {
     public let streaming: Bool
     public let occurredAt: Date
     public let streamKind: String?
-    public let requestBytes: Int?
 
     public init(
         id: String,
@@ -34,10 +33,8 @@ public struct LLMCallLifecycleEvent: Sendable, Equatable, Identifiable {
         reasoningEffort: String? = nil,
         streaming: Bool,
         occurredAt: Date = Date(),
-        streamKind: String? = nil,
-        requestBytes: Int? = nil
+        streamKind: String? = nil
     ) {
-        self.requestBytes = requestBytes
         self.id = String(id.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
         self.phase = phase
         self.providerId = String(providerId.trimmingCharacters(in: .whitespacesAndNewlines).prefix(80))
@@ -54,7 +51,7 @@ public struct LLMCallLifecycleEvent: Sendable, Equatable, Identifiable {
     }
 
     public func terminal(_ phase: LLMCallLifecyclePhase, at date: Date = Date(),
-                         streamKind: String? = nil, requestBytes: Int? = nil) -> Self? {
+                         streamKind: String? = nil) -> Self? {
         guard phase != .started else { return nil }
         return Self(
             id: id,
@@ -67,8 +64,7 @@ public struct LLMCallLifecycleEvent: Sendable, Equatable, Identifiable {
             reasoningEffort: reasoningEffort,
             streaming: streaming,
             occurredAt: date,
-            streamKind: streamKind,
-            requestBytes: requestBytes
+            streamKind: streamKind
         )
     }
 }
@@ -89,22 +85,9 @@ extension LLMMessage {
                 case .toolUse(let id, let name, let input): total + id.count + name.count + String(decoding: input, as: UTF8.self).count
                 case .toolResult(let id, let content, let isError): total + id.count + toolResultContent(content, isError).count
                 case .image: total
+                case .reasoning(let thought): total + thought.item.count
                 }
             }
         }
-    }
-    public static func inputBytes(_ messages: [LLMMessage], system: String?, tools: [LLMToolSchema] = [],
-                                  toolResultContent: (String, Bool) -> String = { content, _ in content }) -> Int {
-        (system?.utf8.count ?? 0) + tools.reduce(0) { $0 + $1.name.utf8.count + $1.description.utf8.count + $1.parametersJSON.count }
-            + messages.reduce(0) { total, message in
-                message.content.reduce(total) { total, block in
-                    switch block {
-                    case .text(let text): total + text.utf8.count
-                    case .toolUse(let id, let name, let input): total + id.utf8.count + name.utf8.count + input.count
-                    case .toolResult(let id, let content, let isError): total + id.utf8.count + toolResultContent(content, isError).utf8.count
-                    case .image(_, let base64, _, _): total + base64.utf8.count
-                    }
-                }
-            }
     }
 }

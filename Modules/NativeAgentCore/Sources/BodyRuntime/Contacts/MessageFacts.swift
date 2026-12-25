@@ -9,9 +9,9 @@ enum MessageFacts {
     static func project(id: String, accepted: JSONValue?, reached: JSONValue? = nil,
                         read: JSONValue? = nil, readWith: JSONValue? = nil) -> JSONValue {
         var fields: [String: JSONValue] = ["id": .string(id),
-            "accepted": accepted ?? unknown("message_admission", id, "No exact admission record was available."),
-            "reached": reached ?? unknown("recipient_receipt", id, "No exact recipient-side receipt was available."),
-            "read": read ?? unknown("read_receipt_or_answer", id, "No exact read receipt or attributed answer was available.")]
+            "accepted": accepted ?? unknown("message_admission", id, "Admission unknown."),
+            "reached": reached ?? unknown("recipient_receipt", id, "No recipient receipt."),
+            "read": read ?? unknown("read_receipt_or_answer", id, "No read receipt or answer.")]
         fields["read_with"] = readWith
         return .object(fields)
     }

@@ -3,7 +3,7 @@ import NativeAgentCore
 import SenseCore
 import PersistenceCore
 import MindCore
-// Blueprint: | `DreamBackgroundWork+Surprises.swift` | Read and render settled dream surprise evidence |
+// Blueprint: | `DreamBackgroundWork+Surprises.swift` | Read and render settled dream surprise evidence, and what the day's asks took |
 
 extension DreamBackgroundWork {
     static func makeDreamSurpriseProvider(
@@ -50,7 +50,7 @@ extension DreamBackgroundWork {
                 reading.groups.append(.init(section: .corrections, owner: SurpriseReading.Owner.none, kind: "correction_words", count: corrections.distinct,
                     lines: [summary] + examples))
             }
-            return reading.dreamBlock()
+            return (reading.dreamBlock(), try await Met.night(dataRoot: dataRoot, since: since, through: through))
         }
     }
 }

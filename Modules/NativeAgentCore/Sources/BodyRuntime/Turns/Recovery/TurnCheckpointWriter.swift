@@ -11,7 +11,6 @@ actor TurnCheckpointWriter {
     private var record: TurnCheckpoint
     private let dataRoot: URL
     private var pendingCalls = 0
-    private var owesSettle = true
     private(set) var admitsWithdrawal = true
 
     init(record: TurnCheckpoint, dataRoot: URL) {
@@ -20,16 +19,25 @@ actor TurnCheckpointWriter {
         pendingCalls = record.runningStep == nil ? 0 : 1
     }
 
+    private func captureTurn(_ turn: Turn) {
+        let jobs = turn.outstandingJobs
+        record.outstandingJobs = jobs.isEmpty ? nil : jobs
+        record.peerSources = turn.peerSteering?.checkpointSources ?? record.peerSources
+        record.answeredPeers = turn.peerSteering?.elevatedSources ?? record.answeredPeers
+        record.answeringCards = turn.peerSteering?.grants ?? record.answeringCards
+    }
+
+    @discardableResult
     func capture(prose: String, commentaryCharacters: Int, log: [JSONValue],
-                 startingCalls: Int = 0, turn: Turn) {
+                 startingCalls: Int = 0, turn: Turn) -> (saved: TurnCheckpoint, unsaved: String?) {
         record.log = log
         record.keptProse = prose
         record.workingCommentaryCharacters = commentaryCharacters
         pendingCalls += startingCalls
         record.runningStep = pendingCalls > 0 ? 1 : nil
-        record.peerSources = turn.peerSteering?.checkpointSources ?? record.peerSources
-        record.answeredPeers = turn.peerSteering?.elevatedSources ?? record.answeredPeers
-        persist()
+        captureTurn(turn)
+        let unsaved = persist()
+        return (record, unsaved)
     }
 
     @discardableResult
@@ -37,26 +45,33 @@ actor TurnCheckpointWriter {
         pendingCalls = max(0, pendingCalls - 1)
         record.runningStep = pendingCalls > 0 ? 1 : nil
         record.replyChoices = turn.replyChoices?.selections(for: turn) ?? record.replyChoices
-        record.peerSources = turn.peerSteering?.checkpointSources ?? record.peerSources
-        record.answeredPeers = turn.peerSteering?.elevatedSources ?? record.answeredPeers
+        captureTurn(turn)
         return persist() == nil
     }
 
-    func confirmAttentionDelivery(_ runs: Set<String>) throws -> Set<String> {
-        let ids = Set(try record.attentionArrivals().filter { runs.contains($0.runID) }.map { $0.id })
-        guard !ids.isEmpty else { return [] }
-        let delivered = record.attentionDeliveries ?? []
+    func confirmDelivery(_ runs: Set<String>) throws -> (ids: Set<String>, saved: TurnCheckpoint) {
+        let attention = try record.attentionArrivals().filter { runs.contains($0.runID) }
+        let ids = Set(attention.map { $0.id })
+        let ordinary = runs.subtracting(attention.map { $0.runID })
         var proposed = record
-        proposed.attentionDeliveries = delivered.union(ids)
-        if proposed.attentionDeliveries != record.attentionDeliveries {
-            if let failure = persist(proposed) { throw ChatOrchestrationError.underlying(failure) }
+        guard record.pendingMessageRuns == nil || record.pendingMessageRuns == ordinary else {
+            throw ChatOrchestrationError.underlying("The previous delivery has not been saved in the conversation.")
         }
-        guard let saved = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: record.sessionId, turnId: record.turnId),
-              saved.runId == record.runId, ids.isSubset(of: saved.attentionDeliveries ?? []) else {
-            throw ChatOrchestrationError.underlying("The reader's attention receipt could not be confirmed.")
+        if !ordinary.isEmpty, record.pendingMessageRuns == nil {
+            proposed.pendingMessageRuns = ordinary
+            proposed.messagesConfirmedAt = Date()
         }
-        _ = try saved.attentionBatchIDs()
-        return ids
+        if !ids.isEmpty { proposed.attentionDeliveries = (record.attentionDeliveries ?? []).union(ids) }
+        _ = try proposed.attentionBatchIDs()
+        if let failure = persist(proposed) { throw ChatOrchestrationError.underlying(failure) }
+        return (ids, record)
+    }
+
+    func messagesBound() throws {
+        var proposed = record
+        proposed.pendingMessageRuns = nil
+        proposed.messagesConfirmedAt = nil
+        if let failure = persist(proposed) { throw ChatOrchestrationError.underlying(failure) }
     }
 
     var withdrawsUnstarted: Bool { record.withdrawsUnstarted == true }
@@ -74,17 +89,10 @@ actor TurnCheckpointWriter {
 
     @discardableResult private func persist(_ proposed: TurnCheckpoint? = nil) -> String? {
         let written = proposed ?? record
-        if let failure = Self.persist(written, dataRoot: dataRoot) { owesSettle = true; return failure }
+        if let failure = Self.persist(written, dataRoot: dataRoot) { return failure }
         record = written
-        if owesSettle {
-            RepairOwed.settle(dataRoot, operation: Self.operation(record),
-                              evidence: .init(source: "chat/session_state", id: record.turnId))
-            owesSettle = false
-        }
         return nil
     }
-
-    private static func operation(_ record: TurnCheckpoint) -> String { "turn.checkpoint:" + record.sessionId }
 
     static func retainAdmission(_ admission: ModelAdmission, sessionID: String, turn: Turn, dataRoot: URL?) throws {
         guard let dataRoot, var record = try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionID, turnId: turn.id) else { return }
@@ -104,8 +112,7 @@ actor TurnCheckpointWriter {
             let owner = "chat/session_state/\(record.sessionId)/turn-\(record.turnId).json"
             let words = "This turn's checkpoint was not written to \(owner): \(error.localizedDescription). "
                 + "The turn runs; a relaunch before it finishes will not resume it."
-            RepairOwed.owe(dataRoot, id: "turn-checkpoint:" + record.turnId, kind: .run,
-                operation: operation(record), owner: owner, words: words)
+            nativeLog("[turns] %@", words)
             return words
         }
     }

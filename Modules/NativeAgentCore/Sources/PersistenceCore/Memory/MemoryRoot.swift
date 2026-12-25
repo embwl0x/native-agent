@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `MemoryRoot.swift` | `MemoryRoot`: a telling, its attested teller and steering principals; codec, union, lines and short lead form |
+// Blueprint: | `MemoryRoot.swift` | `MemoryRoot`: a telling, its attested teller, its steering principals and whose words were read before it; codec, union, lines and short lead form |
 
 public struct MemoryRoot: Sendable, Hashable, Codable {
     public enum How: String, Sendable, Codable, CaseIterable {
@@ -14,11 +14,23 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         public let how: How
         public let by: String?
         public let since: Date?
+        public let quoted: Bool
+        package let teller: String?
 
-        public init(how: How, by: String? = nil, since: Date? = nil) {
+        public init(how: How, by: String? = nil, since: Date? = nil, quoted: Bool = false) {
             self.how = how
             self.by = by
             self.since = since
+            self.quoted = quoted
+            self.teller = nil
+        }
+
+        package init(teller: String, name: String?, quoted: Bool = false) {
+            self.how = .told
+            self.by = name.flatMap(MemoryRoot.validName)
+            self.since = nil
+            self.quoted = quoted
+            self.teller = teller
         }
 
         public var restatesOwnPast: Bool { how == .remembered || since != nil }
@@ -40,18 +52,21 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
     public let written: String
     public let through: [String]
     package let teller: String?
+    package let from: [String]
+    private static let fromHeld = 6
 
     public init(how: How, by: String?, at: String, written: String, through: [String]) {
         self.init(how: how, by: by, at: at, written: written, through: through, teller: nil)
     }
 
-    package init(how: How, by: String?, at: String, written: String, through: [String], teller: String?) {
+    package init(how: How, by: String?, at: String, written: String, through: [String], teller: String?, from: [String] = []) {
         self.how = how
         self.by = by
         self.at = at
         self.written = written
         self.through = Array(Set(through.filter { !$0.isEmpty })).sorted()
         self.teller = teller
+        self.from = Array(from.filter { !$0.isEmpty }.suffix(Self.fromHeld))
     }
 
     public var date: Date? { NativeTimestampFormat.parseISO8601FractionalFirst(at) }
@@ -72,7 +87,7 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         return calendar
     }
 
-    private enum CodingKeys: String, CodingKey { case how, by, at, written, through, teller }
+    private enum CodingKeys: String, CodingKey { case how, by, at, written, through, teller, from }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -92,6 +107,7 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
                                            "through": .array(through.map(JSONValue.string))]
         if let by { fields["by"] = .string(by) }
         if let teller { fields["teller"] = .string(teller) }
+        if !from.isEmpty { fields["from"] = .array(from.map(JSONValue.string)) }
         return .object(fields)
     }
 
@@ -122,10 +138,16 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
         let teller: String?
         switch fields["teller"] {
         case nil, .null?: teller = nil
-        case .string(let principal)? where how == .told && through.contains(principal): teller = principal
-        default: throw Unreadable("teller must be a principal in a told root's through")
+        case .string(let principal)? where how == .told && !principal.isEmpty: teller = principal
+        default: throw Unreadable("a teller requires a nonempty identity and a told root")
         }
-        return MemoryRoot(how: how, by: by, at: at, written: written, through: through, teller: teller)
+        let from: [String]
+        switch fields["from"] {
+        case nil, .null?: from = []
+        case .array(let labels)? where labels.allSatisfy({ $0.stringValue?.isEmpty == false }): from = labels.compactMap(\.stringValue)
+        default: throw Unreadable("from is not a list of names")
+        }
+        return MemoryRoot(how: how, by: by, at: at, written: written, through: through, teller: teller, from: from)
     }
 
     public static func roots(in metadata: JSONValue?) throws -> [MemoryRoot] {
@@ -155,13 +177,12 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
 
     public func day(in calendar: Calendar) -> String {
         guard let date else { return at }
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+        return NativeTimestampFormat.calendarDay(date, calendar: calendar)
     }
 
     public func isSame(as other: MemoryRoot) -> Bool {
         let calendar = Self.calendar(in: .current)
-        return how == other.how && by?.lowercased() == other.by?.lowercased() && through == other.through && teller == other.teller
+        return how == other.how && by?.lowercased() == other.by?.lowercased() && through == other.through && teller == other.teller && from == other.from
             && day(in: calendar) == other.day(in: calendar)
     }
 
@@ -174,40 +195,46 @@ public struct MemoryRoot: Sendable, Hashable, Codable {
     }
 
     public static func ordered(_ roots: [MemoryRoot]) -> [MemoryRoot] {
-        roots.enumerated().sorted { lhs, rhs in
-            let left = lhs.element.date ?? .distantFuture, right = rhs.element.date ?? .distantFuture
-            return left == right ? lhs.offset < rhs.offset : left < right
-        }.map(\.element)
+        guard roots.count > 1 else { return roots }
+        return roots.map { (root: $0, date: $0.date ?? .distantFuture) }.sorted { $0.date < $1.date }.map { $0.root }
     }
 
-    public static func firstKnown(_ roots: [MemoryRoot]) -> MemoryRoot? { ordered(roots).first }
-
+    public static func firstKnown(_ roots: [MemoryRoot]) -> MemoryRoot? {
+        guard roots.count > 1 else { return roots.first }
+        return roots.lazy.map { (root: $0, date: $0.date ?? .distantFuture) }.min { $0.date < $1.date }?.root
+    }
 
     private var byInLine: String? {
         by.map { $0.unicodeScalars.contains(",") ? "\"\($0)\"" : $0 }
     }
 
-    public func line(calendar: Calendar) -> String {
-        let date = day(in: calendar)
+    package var toldByPerson: Bool { how == .told && teller == nil && through.isEmpty && from.isEmpty }
+
+    private var reading: String { from.isEmpty ? "" : ", after reading " + WhoseWords.shown(from, limit: 2).joined(separator: " and ") }
+
+    public func line(calendar: Calendar) -> String { stated(on: day(in: calendar)) + reading }
+
+    private func stated(on date: String) -> String {
         switch how {
         case .told: return byInLine.map { "\($0) told me on \(date)" } ?? "I was told this on \(date)"
         case .noticed: return "I noticed this on \(date)"
         case .inferred: return "I worked this out on \(date)"
         case .verified: return "I checked this on \(date)"
         case .remembered: return byInLine.map { "From \($0), I've known this since \(date)" } ?? "I've known this since \(date)"
-        case .kept: return "I've kept this since \(date); where it came from isn't recorded"
+        case .kept: return "I've kept this since \(date)" + (from.isEmpty ? "; where it came from isn't recorded" : "")
         }
     }
 
-    public func lead(calendar: Calendar) -> String {
-        let date = day(in: calendar)
+    public func lead(calendar: Calendar) -> String { brief(on: day(in: calendar)) + reading }
+
+    private func brief(on date: String) -> String {
         switch how {
         case .told: return byInLine.map { "\($0) told me \(date)" } ?? "I was told it \(date)"
         case .noticed: return "I noticed it \(date)"
         case .inferred: return "I worked it out \(date)"
         case .verified: return "I checked it \(date)"
         case .remembered: return byInLine.map { "from \($0), known since \(date)" } ?? "known since \(date)"
-        case .kept: return "kept since \(date), source unrecorded"
+        case .kept: return "kept since \(date)" + (from.isEmpty ? ", source unrecorded" : "")
         }
     }
 

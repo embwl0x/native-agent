@@ -12,9 +12,15 @@ public enum SenseNativePages {
         return fragment.map { base + "#" + $0 } ?? base
     }
 
+    private struct Place: Hashable {
+        let scope: String
+        let tab: Int64
+        let address: String
+    }
+
     private struct ChromePlaces {
-        var entries: [String: (arguments: [String: JSONValue], url: String)] = [:]
-        var order: [String] = []
+        var entries: [Place: [String: JSONValue]] = [:]
+        var order: [Place] = []
     }
     private static let chromePlaces = Mutex(ChromePlaces())
 
@@ -61,11 +67,11 @@ public enum SenseNativePages {
         let address = alias ?? canonical
         var arguments: [String: JSONValue] = ["tab_id": .int(tab), "more": .string(encoded)]
         if case .object(let reading)? = page["reading"] { arguments["scope"] = reading["scope"] }
-        let key = scope + "\u{0}" + String(tab) + "\u{0}" + address
+        let key = Place(scope: scope, tab: tab, address: address)
         return chromePlaces.withLock { chromePlaces in
             chromePlaces.order.removeAll { $0 == key }
             chromePlaces.order.append(key)
-            chromePlaces.entries[key] = (arguments, url)
+            chromePlaces.entries[key] = arguments
             while chromePlaces.order.count > 1024 {
                 chromePlaces.entries.removeValue(forKey: chromePlaces.order.removeFirst())
             }
@@ -75,37 +81,36 @@ public enum SenseNativePages {
 
     public static func chromeContinuationArguments(_ address: String, scope: String, tab: Int64? = nil) throws -> [String: JSONValue] {
         return try chromePlaces.withLock { chromePlaces in
-            let prefix = scope + "\u{0}"
-            let matches = chromePlaces.entries.filter { key, value in
-                key.hasPrefix(prefix) && key.hasSuffix("\u{0}" + address)
-                    && (tab == nil || value.arguments["tab_id"] == tab.map(JSONValue.int))
-            }
-            guard matches.count == 1, let match = matches.first else {
-                throw SenseFailure(code: "invalid_address", message: matches.isEmpty
-                    ? "This reading place is no longer available; read the page again. raw view · private Chrome reading-place bindings; no page was read."
-                    : """
+            let match: [String: JSONValue]?
+            if let tab {
+                match = chromePlaces.entries[Place(scope: scope, tab: tab, address: address)]
+            } else {
+                var matches = chromePlaces.entries.lazy.filter { $0.key.scope == scope && $0.key.address == address }.makeIterator()
+                match = matches.next()?.value
+                guard matches.next() == nil else {
+                    throw SenseFailure(code: "invalid_address", message: """
                         This reading place belongs to more than one held tab; supply its tab_id. raw view · private Chrome reading-place bindings; no page was \
                         read.
                         """)
+                }
             }
-            return match.value.arguments
+            guard let match else {
+                throw SenseFailure(code: "invalid_address", message: "This reading place is no longer available; read the page again. raw view · private Chrome reading-place bindings; no page was read.")
+            }
+            return match
         }
     }
 
     public static func chromeThings(_ snapshot: JSONValue) throws -> [NativeThing] {
         guard case .object(let page) = snapshot, let url = page["url"]?.stringValue,
               let host = URL(string: url)?.host, case .array(let nodes)? = page["nodes"] else { return [] }
-        guard nodes.allSatisfy({ value in
-            guard case .object(let node) = value, let fragment = node["addressFragment"]?.stringValue else { return false }
-            return !fragment.isEmpty
-        }) else {
-            throw SenseFailure(code: "reader_update_required", message: """
-                Chrome's reader has no readable places; extension 0.4.20 is required. raw view · the captured Chrome reader did not supply element places; \
-                no native page was served.
-                """)
-        }
-        return nodes.compactMap { value in
-            guard case .object(let node) = value, let fragment = node["addressFragment"]?.stringValue else { return nil }
+        return try nodes.map { value in
+            guard case .object(let node) = value, let fragment = node["addressFragment"]?.stringValue, !fragment.isEmpty else {
+                throw SenseFailure(code: "reader_update_required", message: """
+                    Chrome's reader has no readable places; extension 0.4.20 is required. raw view · the captured Chrome reader did not supply element places; \
+                    no native page was served.
+                    """)
+            }
             var verbs: [String] = []
             if case .array(let actions)? = node["actions"] { verbs = actions.compactMap { $0.stringValue }.filter { ["click", "fill", "select"].contains($0) } }
             if case .object(let states)? = node["states"], states["disabled"] == .bool(true) || states["blockedByModal"] == .bool(true) { verbs = [] }
@@ -116,18 +121,13 @@ public enum SenseNativePages {
     }
 
     public static func window(_ page: NativePage, arguments: [String: JSONValue]) throws -> NativePage {
-        if SenseScreenThings.isNativeScreenPage(page) {
-            guard page.things.allSatisfy({ page.text.contains("[" + SenseScreenThings.printed($0.address) + "]") }) else {
-                throw SenseFailure(code: "bad_output", message: "The native screen action index does not match its page.")
-            }
-            return try screenWindow(page, arguments: arguments)
-        }
         let bytes = Array(page.text.utf8)
         let offset: Int = if case .int(let n)? = arguments["__sense_text_offset"] { Int(exactly: n) ?? -1 } else { 0 }
         guard offset >= 0, offset <= bytes.count,
               offset == bytes.count || bytes[offset] & 0xc0 != 0x80 else {
             throw SenseFailure(code: "invalid_address", message: "The native page cursor is invalid.")
         }
+        if SenseScreenThings.isNativeScreenPage(page) { return try screenWindow(page, bytes: bytes, offset: offset) }
         var end = min(bytes.count, offset + NativePage.maximumTextBytes)
         while end < bytes.count, bytes[end] & 0xc0 == 0x80 { end -= 1 }
         var result = page
@@ -148,13 +148,7 @@ public enum SenseNativePages {
         return result
     }
 
-    private static func screenWindow(_ page: NativePage, arguments: [String: JSONValue]) throws -> NativePage {
-        let bytes = Array(page.text.utf8)
-        let offset: Int = if case .int(let n)? = arguments["__sense_text_offset"] { Int(exactly: n) ?? -1 } else { 0 }
-        guard offset >= 0, offset <= bytes.count,
-              offset == bytes.count || bytes[offset] & 0xc0 != 0x80 else {
-            throw SenseFailure(code: "invalid_address", message: "The native page cursor is invalid.")
-        }
+    private static func screenWindow(_ page: NativePage, bytes: [UInt8], offset: Int) throws -> NativePage {
         let preceding = String(decoding: bytes[..<offset], as: UTF8.self).split(separator: "\n")
         let currentSection = preceding.last { $0.hasPrefix("## ") || $0.hasPrefix("### ") }
             .map { String($0.drop(while: { $0 == "#" || $0 == " " })) }
@@ -168,8 +162,10 @@ public enum SenseNativePages {
         guard prefix.utf8.count < NativePage.maximumTextBytes else {
             throw SenseFailure(code: "bad_output", message: "The screen section heading exceeds the native page budget.")
         }
-        let positions = page.things.compactMap { thing -> (thing: NativeThing, start: Int, end: Int, line: Int)? in
-            guard let range = page.text.range(of: "[" + SenseScreenThings.printed(thing.address) + "]") else { return nil }
+        let positions = try page.things.map { thing -> (thing: NativeThing, start: Int, end: Int, line: Int) in
+            guard let range = page.text.range(of: "[" + SenseScreenThings.printed(thing.address) + "]") else {
+                throw SenseFailure(code: "bad_output", message: "The native screen action index does not match its page.")
+            }
             let start = page.text.utf8.distance(from: page.text.utf8.startIndex, to: range.lowerBound)
             let end = page.text.utf8.distance(from: page.text.utf8.startIndex, to: range.upperBound)
             let line = bytes[..<start].lastIndex(of: 10).map { $0 + 1 } ?? 0
@@ -212,7 +208,6 @@ public enum SenseNativePages {
             if case .string(let read)? = identity["app"] { next["app"] = .string(read); result.corner = .app(bundleID: read) }
             else if case .app(let bundle) = page.corner { next["app"] = .string(bundle) }
             next["__sense_text_offset"] = .int(Int64(end))
-            next.removeValue(forKey: "__sense_thing_offset")
             result.more = try JSONValue.object(next).serialize(pretty: false)
         }
         return result

@@ -4,117 +4,72 @@ import PersistenceCore
 import NativeAgentShared
 import DeskCore
 import NativeAgentCore
-// Blueprint: | `WorkStatusPublication.swift` | Coalesced board publication for attention and widget; unknown identity withholds its name |
-@MainActor
-public final class WorkStatusPublication {
-    private var widgetContainerUnavailableLogged = false
-    private var workStatusInFlight = false
-    private var workStatusDirty = false
-    public init() {}
+// Blueprint: | `WorkStatusPublication.swift` | The embedded Mac widget follows the Desk and the agent's name, publishing changes to status or its expiry |
 
-    public func publishWorkStatus(engine: NativeAgentEngine, displayName: @MainActor () -> String,
-                                  reloadWidget: @escaping @Sendable () -> Void) async {
-        guard !workStatusInFlight else { workStatusDirty = true; return }
-        workStatusInFlight = true
-        defer { workStatusInFlight = false }
-        repeat {
-            workStatusDirty = false
-            let board = await engine.desk.loadBoard()
-            let waiting = board.overview.flatMap { $0.unavailable.isEmpty ? $0.needsYouCount : nil }
-            if let items = board.deskState?.items { await engine.deviceSync?.evaluateNeedsUser(items: items) }
-            if #available(macOS 27, *) { await publishWidgetStatus(board, engine: engine, name: displayName(), waiting: waiting, reload: reloadWidget) }
-        } while workStatusDirty
+@available(macOS 27, *)
+public enum WorkStatusPublication {
+    @MainActor public static func start(engine: NativeAgentEngine, reload: @escaping @Sendable () -> Void) {
+        Task { [desk = engine.desk, persona = engine.persona] in
+            await EngineFaceProjection.watch(read: { (desk.page.board, persona.displayName) }) { board, name in
+                guard let board, !name.isEmpty else { return }
+                do {
+                    let snapshot = status(board, name: name)
+                    let url = try NativeAgentWidgetSnapshot.fileURL()
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        do {
+                            let previous = try NativeAgentWidgetSnapshot.read(from: url)
+                            if previous.name == name, previous.status(at: snapshot.updatedAt) == snapshot.status,
+                               previous.waitingCount == snapshot.waitingCount, previous.activityExpiresAt == snapshot.activityExpiresAt { return }
+                        } catch {
+                            Logger(subsystem: "NativeAgent", category: "Widget").error(
+                                "Replacing unreadable status projection: \(error.localizedDescription, privacy: .public)")
+                        }
+                    }
+                    try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(snapshot), to: url)
+                    reload()
+                } catch {
+                    Logger(subsystem: "NativeAgent", category: "Widget").error("Status publication failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
     }
 
-    @available(macOS 27, *)
-    private func publishWidgetStatus(_ board: DeskBoardRead, engine: NativeAgentEngine, name: String,
-                                     waiting: Int?, reload: @escaping @Sendable () -> Void) async {
-        guard !name.isEmpty else { return }
-        let alreadyLogged = widgetContainerUnavailableLogged
-        let busy = engine.turns.visiblyWorkingSessionIDs
-        let replying = engine.turns.replyingSessions
-        let movements = Dictionary(uniqueKeysWithValues: busy.compactMap { id in
-            engine.turns.lifecycle(for: id).map { (id, $0.presentation) }
-        })
-        let containerUnavailable = await Task.detached(priority: .utility) { () -> Bool in
-            let url: URL
-            do {
-                url = try NativeAgentWidgetSnapshot.fileURL()
-            } catch {
-                if !alreadyLogged { Logger(subsystem: "NativeAgent", category: "Widget").notice("Widget status unavailable: App Group container unavailable") }
-                return true
-            }
-            let status: String
-            var activityExpiresAt: Date?
-            if let count = waiting {
-                let desk = board.items
-                let jobs = board.agentJobs.items
-                let now = Date()
-                let active = busy.filter { id in
-                    guard let movement = movements[id],
-                          [.working, .tool, .delegation, .retrying].contains(movement.phase) else { return false }
-                    return movement.lastMovementAt <= now && now.timeIntervalSince(movement.lastMovementAt) < DeskActivityState.movementWindow
-                }
-                let evidence = DeskMovementPresentation.evidence(jobs)
-                lazy var activities = desk.map { ($0, DeskMovementPresentation.activity($0, evidence: evidence[$0.handle], now: now)) }
-                let work = jobs.filter({
-                    DeskActivityState.execution(DeskMovementPresentation.evidence(of: $0), now: now) == .working
-                }).max(by: { $0.updatedAt < $1.updatedAt })
-                if let latest = active.compactMap({ id -> (id: String, movement: Date)? in
-                    guard let movement = movements[id]?.lastMovementAt else { return nil }
-                    return (id, movement)
-                }).max(by: { $0.movement < $1.movement }),
-                   latest.movement >= (work?.updatedAt ?? .distantPast) {
-                    status = replying.contains(latest.id) ? "Replying…" : "Thinking…"
-                    activityExpiresAt = latest.movement.addingTimeInterval(DeskActivityState.movementWindow)
-                } else if count > 0 {
-                    status = "Waiting on you"
-                } else if let work {
-                    status = "Working on \(MobileDeskProjectionBounds.clipped(NativeAppSecretRedactor.redactText(work.name), to: 240))"
-                    activityExpiresAt = work.updatedAt.addingTimeInterval(DeskActivityState.movementWindow)
-                } else if !busy.isEmpty {
-                    status = "Activity unconfirmed"
-                } else if activities.contains(where: { $0.1 == .stale }) {
-                    status = "Stale work — activity unconfirmed"
-                } else if activities.contains(where: { !$0.0.status.isTerminal && $0.1 == .unknown }) {
-                    status = "Activity unknown"
-                } else if activities.contains(where: { $0.1 == .queued }) {
-                    status = "Work queued"
-                } else if activities.contains(where: { $0.1 == .watching }) {
-                    status = "Watching"
-                } else if activities.contains(where: { $0.1 == .deferred }) {
-                    status = "Work deferred"
-                } else if activities.contains(where: { $0.1 == .blocked }) {
-                    status = "Work blocked"
-                } else {
-                    status = "Activity unknown"
-                }
+    private static func status(_ board: DeskBoardRead, name: String) -> NativeAgentWidgetSnapshot {
+        let now = Date()
+        let waiting = board.waiting.face.count
+        let status: String
+        var activityExpiresAt: Date?
+        if let waiting, waiting > 0 {
+            status = "Waiting on you"
+        } else if waiting != nil, board.deskState != nil, case .rows(let jobs) = board.agentJobs {
+            lazy var evidence = DeskMovementPresentation.evidence(jobs, on: board.deskState)
+            lazy var activities = board.items.map { ($0, DeskMovementPresentation.activity($0, evidence: evidence[$0.handle], now: now)) }
+            let work = jobs.lazy.filter({
+                DeskActivityState.execution(DeskMovementPresentation.evidence(of: $0), now: now) == .working
+            }).max(by: { $0.updatedAt < $1.updatedAt })
+            if let work {
+                status = "Working on \(MobileDeskProjectionBounds.clipped(NativeAppSecretRedactor.redactText(work.name), to: 240))"
+                activityExpiresAt = work.updatedAt.addingTimeInterval(DeskActivityState.movementWindow)
+            } else if activities.contains(where: { $0.1 == .stale }) {
+                status = "Stale work — activity unconfirmed"
+            } else if activities.contains(where: { !$0.0.status.isTerminal && $0.1 == .unknown }) {
+                status = "Activity unknown"
+            } else if activities.contains(where: { $0.1 == .queued }) {
+                status = "Work queued"
+            } else if activities.contains(where: { $0.1 == .returned }) {
+                status = "Work returned"
+            } else if activities.contains(where: { $0.1 == .watching }) {
+                status = "Watching"
+            } else if activities.contains(where: { $0.1 == .deferred }) {
+                status = "Work deferred"
+            } else if activities.contains(where: { $0.1 == .blocked }) {
+                status = "Work blocked"
             } else {
-                status = "Status unavailable"
+                status = "Activity unknown"
             }
-            do {
-                let snapshot = NativeAgentWidgetSnapshot(
-                    name: name, status: status, waitingCount: waiting, updatedAt: Date(), activityExpiresAt: activityExpiresAt
-                )
-                if FileManager.default.fileExists(atPath: url.path) {
-                    do {
-                        let previous = try NativeAgentWidgetSnapshot.read()
-                        if previous.name == snapshot.name, previous.status == status, previous.waitingCount == waiting,
-                           previous.activityExpiresAt == activityExpiresAt {
-                            return false
-                        }
-                    } catch {
-                        Logger(subsystem: "NativeAgent", category: "Widget").error(
-                            "Replacing unreadable status projection: \(error.localizedDescription, privacy: .public)")
-                    }
-                }
-                try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(snapshot), to: url)
-                reload()
-            } catch {
-                Logger(subsystem: "NativeAgent", category: "Widget").error("Status publication failed: \(error.localizedDescription, privacy: .public)")
-            }
-            return false
-        }.value
-        widgetContainerUnavailableLogged = containerUnavailable
+        } else {
+            status = "Status unavailable"
+        }
+        return NativeAgentWidgetSnapshot(name: name, status: status, waitingCount: waiting, updatedAt: now, activityExpiresAt: activityExpiresAt)
     }
 }

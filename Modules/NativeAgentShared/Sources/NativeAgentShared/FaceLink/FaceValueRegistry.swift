@@ -38,15 +38,12 @@ public struct FaceValueRegistry: Sendable {
 
     public static let standard: FaceValueRegistry = {
         FaceValueRegistry(registrations: [
-            .init(ApprovalsFace.self, name: "approvals-face.v1"),
-            .init(TranscriptFace.self, name: "transcript-face.v1"),
+            .init(WaitingFace.self, name: "waiting-face.v1"),
             .init(SystemToast.self, name: "system-toast.v1"),
             .init(SessionRowFace.self, name: "session-row-face.v1"),
             .init(SessionListFace.self, name: "session-list-face.v1"),
             .init(SessionSearchFace.self, name: "session-search-face.v1"),
             .init(SessionNavigationFace.self, name: "session-navigation-face.v1"),
-            .init(CountReading.self, name: "count-reading.v1"),
-            .init(InboxCountsFace.self, name: "inbox-counts-face.v1"),
             .init(CountsFace.self, name: "counts-face.v1"),
             .init(PartFaceSnapshot.self, name: "part-face-snapshot.v1"),
             .init(PageTitleFace.self, name: "page-title-face.v1"),
@@ -76,10 +73,10 @@ public struct FaceValueRegistry: Sendable {
             .init(EmbeddingDownloadStatus.self, name: "embedding-download-status.v1"),
             .init(EmbeddingDownloadFace.self, name: "embedding-download-face.v1"),
             .init(LayoutFace.self, name: "layout-face.v1"),
-            .init(ConversationFace.self, name: "conversation-face.v1"),
+            .init(ConversationFace.self, name: "conversation-face.v2"),
             .init(AgentScreenFace.self, name: "agent-screen-face.v1"),
-            .init(PaletteFace.self, name: "palette-face.v1"),
-            .init(DeskPaletteFace.self, name: "desk-palette-face.v1"),
+            .init(PaletteFace.self, name: "palette-face.v2"),
+            .init(PalettePassagesFace.self, name: "palette-passages-face.v1"),
             .init(DeskDiagnosticsFace.self, name: "desk-diagnostics-face.v1"),
             .init(WorkDetailFace.self, name: "work-detail-face.v1"),
             .init(ContactsFace.self, name: "contacts-face.v1"),
@@ -99,6 +96,8 @@ public struct FaceValueRegistry: Sendable {
             .init(ContextReceiptFace.self, name: "context-receipt-face.v1"),
             .init(MacControlFace.self, name: "mac-control-face.v1"),
             .init(VoiceFace.self, name: "voice-face.v1"),
+            .init(UnsentSpeechFace.self, name: "unsent-speech-face.v1"),
+            .init(MicrophoneFace.self, name: "microphone-face.v1"),
         ])
     }()
 
@@ -125,6 +124,7 @@ extension AnyFaceValue: Codable {
 
     public func encode(to encoder: any Encoder) throws {
         let name = try FaceValueRegistry.configured(in: encoder.userInfo).name(of: self)
+        guard let base = base as? any FaceValue else { throw FaceWireError.valueType(name) }
         var fields = encoder.container(keyedBy: CodingKeys.self)
         try fields.encode(name, forKey: .name)
         try base.encode(to: fields.superEncoder(forKey: .payload))

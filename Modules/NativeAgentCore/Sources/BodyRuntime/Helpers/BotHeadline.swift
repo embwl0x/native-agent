@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 // Blueprint: | `BotHeadline.swift` | `BotHeadline` enum; `make`, `clipped` preserve whole-word reply headlines |
 
 public enum BotHeadline {
@@ -32,11 +33,9 @@ public enum BotHeadline {
 
     public static func clipped(_ text: String, cap: Int = 240) -> String {
         guard cap > 0 else { return "" }
-        guard text.count > cap else { return text }
-        let end = text.index(text.startIndex, offsetBy: cap)
-        let prefix = text[..<end]
-        if text[end].isWhitespace { return prefix.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard let boundary = prefix.lastIndex(where: { $0.isWhitespace }) else { return "…" }
-        return prefix[..<boundary].trimmingCharacters(in: .whitespacesAndNewlines)
+        let head = text.prefix(cap)
+        guard head.endIndex < text.endIndex else { return text }
+        let words = TextBoundary.words(head, requireWhole: true).trimmingCharacters(in: .whitespacesAndNewlines)
+        return words.isEmpty ? "…" : words
     }
 }

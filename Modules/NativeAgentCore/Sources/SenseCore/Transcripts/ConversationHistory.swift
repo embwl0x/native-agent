@@ -1,47 +1,9 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ConversationHistory.swift` | Exchange pairing and transcript provenance; a row is unsteered only when it records no untrusted source and answers no one, the one rule for what may feed the agent's self (its history's lineage and its dreams) |
+// Blueprint: | `ConversationHistory.swift` | Exchange identity and transcript provenance; a row is unsteered only when it records no untrusted source and answers no one, the one rule for what may feed the agent's self (its history's lineage and its dreams) |
 
 public enum ConversationHistory {
-    public static func pairExchanges(_ rows: [(conversation: String, run: String?, role: String, eligible: Bool)])
-        -> [(row: Int, origin: Int, exchange: Int, firstReply: Bool)] {
-        var current: [String: (exchange: Int, origin: Int)] = [:]
-        var runs: [String: [String: (exchange: Int, origin: Int?)]] = [:]
-        var asked = Set<String>(), answered: [String: Set<String>] = [:], blocked = Set<String>()
-        var paired: [(row: Int, origin: Int, exchange: Int, firstReply: Bool)] = []
-        for (index, row) in rows.enumerated() {
-            let conversation = row.conversation
-            if row.role == "user" {
-                let exchange = row.run.flatMap { runs[conversation]?[$0]?.exchange } ?? index
-                if let run = row.run { runs[conversation, default: [:]][run] = (exchange, row.eligible ? index : nil) }
-                guard row.eligible else { current[conversation] = nil; blocked.insert(conversation); continue }
-                blocked.remove(conversation)
-                current[conversation] = (exchange, index)
-                asked.insert(conversation)
-                paired.append((index, index, exchange, false))
-            } else if row.role == "assistant" {
-                guard row.eligible else { continue }
-                let pair: (exchange: Int, origin: Int)?
-                if let run = row.run {
-                    let saved = runs[conversation]?[run]
-                    pair = saved.flatMap { saved in saved.origin.map { (saved.exchange, $0) } }
-                } else { pair = current[conversation] }
-                guard let pair else {
-                    if row.run == nil, !blocked.contains(conversation) { paired.append((index, index, index, false)) }
-                    continue
-                }
-                let first = row.run.map { answered[conversation, default: []].insert($0).inserted } ?? asked.contains(conversation)
-                asked.remove(conversation)
-                paired.append((index, pair.origin, pair.exchange, first))
-            } else if row.eligible {
-                current[conversation] = nil
-                paired.append((index, index, index, false))
-            }
-        }
-        return paired
-    }
-
     public static func experienceIdentities(for references: [String], dataRoot: URL?) async throws -> [String: String] {
         try await ExperienceResolver(dataRoot: dataRoot).resolve(for: references, includingSourceRows: false).identities
     }
@@ -49,18 +11,64 @@ public enum ConversationHistory {
     public actor ExperienceResolver {
         private let dataRoot: URL?
         private var identities: [String: String] = [:]
-        private var transcripts: [URL: Task<[JSONValue], Error>] = [:]
         private var archived: Result<[String: [URL]], Error>?
 
         public init(dataRoot: URL?) { self.dataRoot = dataRoot }
 
+        private struct Found: Sendable {
+            let id: String
+            let run: String?
+            let original: String?
+            let row: [String: JSONValue]?
+        }
+
+        @concurrent private static func rows(_ ids: Set<String>, of session: String, in file: URL, opened: Bool) async throws -> [Found] {
+            func canonical(_ saved: String) -> String { UUID(uuidString: saved)?.uuidString ?? saved }
+            let read = try ContactThread.savedRows(at: file) { row in
+                if let room = row["sessionId"]?.stringValue, room != session { return nil }
+                if opened, let id = row["id"]?.stringValue, ids.contains(canonical(id)) { return row }
+                var fields = row.filter { ["id", "role", "runId"].contains($0.key) }
+                let facts = row["metadata"]?.objectValue?.filter {
+                    ["runId", "turnTraceId", "questionRunId", "earlierRunIds", ExchangeLineage.Receipt.key, "awaitingConsumption"].contains($0.key)
+                }
+                fields["metadata"] = facts.map(JSONValue.object)
+                return fields
+            }
+            var lineage = ExchangeLineage()
+            func run(_ row: [String: JSONValue]) -> String? {
+                row["runId"]?.stringValue ?? row["metadata"]?.objectValue?["runId"]?.stringValue
+            }
+            for row in read.rows {
+                guard let run = run(row), let role = row["role"]?.stringValue else { continue }
+                lineage.admit(run: run, role: role, metadata: row["metadata"]?.objectValue ?? [:])
+            }
+            let found = read.rows.compactMap { row -> Found? in
+                guard let id = row["id"]?.stringValue.map(canonical), ids.contains(id) else { return nil }
+                let original = run(row)
+                return Found(id: id, run: original.map { canonical(lineage.exchange($0)) },
+                             original: original.map(canonical), row: opened ? row : nil)
+            }
+            guard read.report.isClean || ids.isSubset(of: found.map(\.id)) else {
+                throw PersistenceCoreError.ioFailure("experience identity transcript is incomplete: \(session)")
+            }
+            return found
+        }
+
         public func resolve(for references: [String], includingSourceRows: Bool) async throws -> (
             identities: [String: String], messages: [String: (session: String, row: [String: JSONValue])]
+        ) {
+            let found = try await outcomes(for: references, includingSourceRows: includingSourceRows)
+            if let unread = references.lazy.compactMap({ found.unread[$0] }).first { throw unread }
+            return (found.identities, found.messages)
+        }
+
+        package func outcomes(for references: [String], includingSourceRows: Bool) async throws -> (
+            identities: [String: String], messages: [String: (session: String, row: [String: JSONValue])], unread: [String: any Error]
         ) {
             let known = identities
             var identities: [String: String] = [:]
             var messages: [String: (session: String?, id: String, run: String?)] = [:]
-            var resolved: [String: (session: String, row: [String: JSONValue])] = [:]
+            var resolved: [String: (session: String, row: [String: JSONValue])] = [:], unread: [String: any Error] = [:]
             for reference in references {
                 if !includingSourceRows, let identity = known[reference] {
                     identities[reference] = identity
@@ -78,7 +86,7 @@ public enum ConversationHistory {
                     let path = citation[0].dropFirst(9).split(separator: "/", maxSplits: 1).map(String.init)
                     identities[reference] = path.count == 2
                         ? "exchange:" + path[0] + "/" + (UUID(uuidString: path[1])?.uuidString ?? path[1]) : citation[0]
-                    if includingSourceRows, path.count == 2, citation.count == 2 {
+                    if path.count == 2, citation.count == 2 {
                         messages[reference] = (path[0], UUID(uuidString: citation[1])?.uuidString ?? citation[1],
                                                UUID(uuidString: path[1])?.uuidString ?? path[1])
                     }
@@ -97,7 +105,7 @@ public enum ConversationHistory {
             }
             guard !messages.isEmpty, let dataRoot else {
                 self.identities.merge(identities) { _, new in new }
-                return (identities, resolved)
+                return (identities, resolved, unread)
             }
             let sessions = Set(messages.values.compactMap(\.session))
             let unscoped = messages.values.contains { $0.session == nil }
@@ -113,29 +121,26 @@ public enum ConversationHistory {
                 for (session, file) in files {
                     guard messages.values.contains(where: { $0.session == nil || $0.session == session }),
                           readFiles.insert(file.standardizedFileURL).inserted else { continue }
-                    let key = file.standardizedFileURL
-                    let transcript = transcripts[key] ?? Task {
-                        let read = try await DurableFiles.readJSONLReporting(file)
-                        guard read.report.isClean else {
-                            throw PersistenceCoreError.ioFailure("experience identity transcript is incomplete: \(session)")
+                    let wanted = Set(messages.values.filter { $0.session == nil || $0.session == session }.map(\.id))
+                    let rows: [Found]
+                    do { rows = try await Self.rows(wanted, of: session, in: file, opened: includingSourceRows) }
+                    catch let stopped as CancellationError { throw stopped }
+                    catch {
+                        for (reference, message) in messages where message.session == nil || message.session == session {
+                            unread[reference] = unread[reference] ?? error
                         }
-                        return read.rows
+                        continue
                     }
-                    transcripts[key] = transcript
-                    for value in try await transcript.value {
-                        guard case .object(let row) = value, case .string(let id)? = row["id"],
-                              let matches = byID[UUID(uuidString: id)?.uuidString ?? id] else { continue }
-                        let run: String?
-                        if case .string(let value)? = row["runId"] { run = UUID(uuidString: value)?.uuidString ?? value }
-                        else { run = nil }
-                        for (reference, message) in matches where messages[reference] != nil
+                    for found in rows {
+                        for (reference, message) in byID[found.id] ?? [] where messages[reference] != nil
                             && (message.session == nil || message.session == session)
-                            && (message.run == nil || message.run == run) {
-                            resolved[reference] = (session, row)
-                            if let run, !run.isEmpty {
+                            && (message.run == nil || message.run == found.run || message.run == found.original) {
+                            if let row = found.row { resolved[reference] = (session, row) }
+                            if let run = found.run, !run.isEmpty {
                                 identities[reference] = "exchange:\(session)/\(run)"
                             }
-                            messages.removeValue(forKey: reference)
+                            messages[reference] = nil
+                            unread[reference] = nil
                         }
                     }
                     if messages.isEmpty { break }
@@ -150,10 +155,14 @@ public enum ConversationHistory {
                     archive = Result { try ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot) }
                     archived = archive
                 }
-                try await read(files(archive.get()), isolation: self)
+                switch archive {
+                case .success(let archived): try await read(files(archived), isolation: self)
+                case .failure(let error): for reference in messages.keys { unread[reference] = unread[reference] ?? error }
+                }
             }
+            for reference in unread.keys { identities[reference] = nil }
             self.identities.merge(identities) { _, new in new }
-            return (identities, resolved)
+            return (identities, resolved, unread)
         }
     }
 

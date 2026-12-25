@@ -127,7 +127,7 @@ public enum MacAccessibilityReader {
                     nativeLog("Desktop content region search could not read window path %@: %@; that element remains unreadable, not empty.",
                         String(describing: path), failures[ref.id] ?? "AX attributes unavailable")
                 },
-                shouldStop: { Task.isCancelled || context.readDeadline.map { Date() >= $0 } == true }, context: context) { _, attributes in
+                shouldStop: { Task.isCancelled || context.readDeadline.map { Date() >= $0 } == true }, context: context) { _, _, attributes in
                     attributes.role == role
                 }
             try Task.checkCancellation()
@@ -146,8 +146,9 @@ public enum MacAccessibilityReader {
         + "then retry. Only you can grant this — the app cannot toggle it."
     public static func truncate(_ raw: String, to limit: Int) -> String {
         let cap = max(1, limit)
-        guard raw.count > cap else { return raw }
-        return String(raw.prefix(cap - 1)) + "…"
+        guard cap < raw.utf8.count else { return raw }
+        let prefix = raw.prefix(cap)
+        return prefix.endIndex == raw.endIndex ? raw : String(prefix.dropLast()) + "…"
     }
     public static func walk(
         source: any MacAXElementSource,
@@ -250,10 +251,9 @@ public enum MacAccessibilityReader {
                 continue
             }
             let children = fetched.children, total = fetched.total
-            if total > budget, total > children.count {
-                skipped += total - children.count
-                reasons.insert(children.count < min(total, budget) ? "ax_error" : "node_cap")
-            }
+            if children.count != min(total, budget) { reasons.insert("ax_error") }
+            if total > budget { reasons.insert("node_cap") }
+            skipped += max(0, total - children.count)
             for (index, child) in children.enumerated().reversed() {
                 stack.append((child, item.path + [index], item.depth + 1))
             }
@@ -293,17 +293,6 @@ public enum MacAccessibilityReader {
         }
     }
     public static func findFirst(
-        role: String,
-        source: any MacAXElementSource,
-        root: MacAXElementRef,
-        maxDepth: Int = MacAccessibilityReader.findFirstMaxDepth,
-        nodeBudget: Int = MacAccessibilityReader.findFirstNodeBudget,
-        context: MacOperationContext, shouldStop: () -> Bool = { false }) -> FindFirstResult {
-        findFirst(source: source, root: root, maxDepth: maxDepth, nodeBudget: nodeBudget, shouldStop: shouldStop, context: context) { _, attributes in
-            attributes.role == role
-        }
-    }
-    public static func findFirst(
         source: any MacAXElementSource,
         root: MacAXElementRef,
         maxDepth: Int,
@@ -311,7 +300,7 @@ public enum MacAccessibilityReader {
         read: ((MacAXElementRef, MacOperationContext) -> MacAXAttributes?)? = nil,
         onUnreadable: ((MacAXElementRef, [Int]) -> Void)? = nil,
         shouldStop: () -> Bool = { false },
-        context: MacOperationContext, where matches: (MacAXElementRef, MacAXAttributes) -> Bool) -> FindFirstResult {
+        context: MacOperationContext, where matches: (MacAXElementRef, [Int], MacAXAttributes) -> Bool) -> FindFirstResult {
         func node<Value>(_ body: (MacOperationContext) throws -> Value) throws -> Value {
             return try MacAXAttributeRead.node(context: context, body)
         }
@@ -343,7 +332,7 @@ public enum MacAccessibilityReader {
                 }
             } catch { attributes = nil }
             if attributes == nil { hitAXError = true; onUnreadable?(item.ref, item.path) }
-            if let attributes, matches(item.ref, attributes) {
+            if let attributes, matches(item.ref, item.path, attributes) {
                 return .found(ref: item.ref, path: item.path)
             }
             if shouldStop() { return .interrupted }
@@ -362,9 +351,8 @@ public enum MacAccessibilityReader {
             let children: [MacAXElementRef]
             do { children = try node() { context in try source.checkedChildren(of: item.ref, list: list, limit: remaining, context: context) } }
             catch { hitAXError = true; continue }
-            if total > remaining {
-                if children.count < remaining { hitAXError = true } else { hitNodeCap = true }
-            }
+            if children.count != min(total, remaining) { hitAXError = true }
+            if total > remaining { hitNodeCap = true }
             for (childIndex, child) in children.enumerated() {
                 queue.append((child, item.path + [childIndex], item.depth + 1))
             }

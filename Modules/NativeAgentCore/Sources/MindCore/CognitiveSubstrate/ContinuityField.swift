@@ -228,16 +228,10 @@ struct ContinuityField: Sendable {
     }
 
     func associatedNodeIDs() -> Set<UUID> {
-        var ids: Set<UUID> = []
-        for (fromKey, targets) in associationWeights where !targets.isEmpty {
-            if let id = nodesByKey[fromKey]?.id { ids.insert(id) }
-            for toKey in targets.keys {
-                if let id = nodesByKey[toKey]?.id { ids.insert(id) }
-            }
-        }
-        return ids
+        Set(associationWeights.compactMap { key, targets in
+            targets.isEmpty ? nil : nodesByKey[key]?.id
+        })
     }
-
 
     static let overnightRecurredWindow: TimeInterval = 24 * 60 * 60
     static let overnightStaleWindow: TimeInterval = 48 * 60 * 60
@@ -295,12 +289,8 @@ struct ContinuityField: Sendable {
         return victims.count
     }
 
-    func containsNode(where predicate: (CognitiveNode) -> Bool) -> Bool {
-        nodesByKey.values.contains(where: predicate)
-    }
-
-    func peekNodes() -> [CognitiveNode] {
-        Array(nodesByKey.values)
+    func peekNodes() -> Dictionary<String, CognitiveNode>.Values {
+        nodesByKey.values
     }
 
     func peekDecayedNodes(at now: Date) -> [CognitiveNode] {
@@ -385,20 +375,15 @@ struct ContinuityField: Sendable {
         associationTokensByKey.removeAll(keepingCapacity: false)
     }
 
-    mutating func associationEdges(at now: Date, configuration: CognitiveConfiguration)
-        -> (edges: [CognitiveAssociationEdge], missingEndpointCount: Int) {
-        applyDecay(at: now)
-        enforceCapacity(configuration.maximumActiveNodes, at: now)
+    func associationEdges() -> (edges: [CognitiveAssociationEdge], missingEndpointCount: Int) {
         var edges: [CognitiveAssociationEdge] = []
         var missingEndpointCount = 0
-        for fromKey in associationWeights.keys.sorted() {
-            for toKey in (associationWeights[fromKey] ?? [:]).keys.sorted() {
-                guard fromKey < toKey else { continue }
+        for (fromKey, targets) in associationWeights {
+            for (toKey, weight) in targets where fromKey < toKey {
                 guard let from = nodesByKey[fromKey], let to = nodesByKey[toKey] else {
                     missingEndpointCount += 1
                     continue
                 }
-                guard let weight = associationWeights[fromKey]?[toKey] else { continue }
                 edges.append(CognitiveAssociationEdge(
                     fromNodeId: from.id,
                     toNodeId: to.id,
@@ -419,13 +404,7 @@ struct ContinuityField: Sendable {
     ) {
         for key in Array(nodesByKey.keys) {
             guard let node = nodesByKey[key] else { continue }
-            if let matchingLivedState {
-                if matchingLivedState {
-                    if !nonLiveNodeKeys.isEmpty, nonLiveNodeKeys.contains(key) { continue }
-                } else if !nonLiveNodeKeys.contains(key) {
-                    continue
-                }
-            }
+            if let matchingLivedState, matchingLivedState == nonLiveNodeKeys.contains(key) { continue }
             guard let decayed = decayedNode(node, forKey: key, at: now) else { continue }
             nodesByKey[key] = decayed
             decayAnchorsByKey[key] = now
@@ -450,8 +429,8 @@ struct ContinuityField: Sendable {
         decayAnchorsByKey.removeValue(forKey: key)
         nonLiveNodeKeys.remove(key)
         associationTokensByKey.removeValue(forKey: key)
-        associationWeights.removeValue(forKey: key)
-        for source in Array(associationWeights.keys) {
+        guard let targets = associationWeights.removeValue(forKey: key) else { return }
+        for source in targets.keys {
             associationWeights[source]?.removeValue(forKey: key)
         }
     }
@@ -463,45 +442,31 @@ struct ContinuityField: Sendable {
     private mutating func enforceCapacity(_ maximumActiveNodes: Int, at now: Date, retaining retainedKey: String? = nil) {
         let cap = max(1, maximumActiveNodes)
         guard nodesByKey.count > cap else { return }
-        let hasNonLiveNodes = !nonLiveNodeKeys.isEmpty
         let painWindow = Self.handPainWindow(at: now)
-        let victims = nodesByKey
-            .filter { key, node in
-                key != retainedKey && projected(node, key, at: now).drive < Self.spentDrive && !claimedAttentionNodes.contains(key)
-                    && !(painWindow.contains(node.lastActivatedAt) && Self.holdsToolFailure(node))
-            }
-            .sorted { lhs, rhs in
-                if hasNonLiveNodes {
-                    let lhsLived = !nonLiveNodeKeys.contains(lhs.key)
-                    let rhsLived = !nonLiveNodeKeys.contains(rhs.key)
-                    if lhsLived != rhsLived {
-                        return !lhsLived
-                    }
-                }
-                let lhsStanding = projected(lhs.value, lhs.key, at: now).salience, rhsStanding = projected(rhs.value, rhs.key, at: now).salience
-                if lhsStanding != rhsStanding {
-                    return lhsStanding < rhsStanding
-                }
-                if lhs.value.activation != rhs.value.activation {
-                    return lhs.value.activation < rhs.value.activation
-                }
-                if lhs.value.lastActivatedAt != rhs.value.lastActivatedAt {
-                    return lhs.value.lastActivatedAt < rhs.value.lastActivatedAt
-                }
-                return lhs.value.id.uuidString < rhs.value.id.uuidString
-            }
-            .prefix(nodesByKey.count - cap)
-            .map(\.key)
-        for key in victims {
-            removeNode(forKey: key)
+        typealias Candidate = (key: String, live: Bool, salience: Double, activation: Double, last: Date, id: UUID)
+        func earlier(_ a: Candidate, _ b: Candidate) -> Bool {
+            if a.live != b.live { return !a.live }
+            if a.salience != b.salience { return a.salience < b.salience }
+            if a.activation != b.activation { return a.activation < b.activation }
+            if a.last != b.last { return a.last < b.last }
+            return a.id.uuidString < b.id.uuidString
+        }
+        let excess = nodesByKey.count - cap
+        let candidates = nodesByKey.compactMap { key, node -> Candidate? in
+            guard key != retainedKey, !claimedAttentionNodes.contains(key),
+                  !(painWindow.contains(node.lastActivatedAt) && Self.holdsToolFailure(node)) else { return nil }
+            let current = decayedNode(node, forKey: key, at: now) ?? node
+            guard current.drive < Self.spentDrive else { return nil }
+            return (key, !nonLiveNodeKeys.contains(key), current.salience, node.activation, node.lastActivatedAt, node.id)
+        }
+        if excess == 1 {
+            if let victim = candidates.min(by: earlier) { removeNode(forKey: victim.key) }
+        } else {
+            for victim in candidates.sorted(by: earlier).prefix(excess) { removeNode(forKey: victim.key) }
         }
     }
 
     private static let spentDrive = 0.001
-
-    private func projected(_ node: CognitiveNode, _ key: String, at now: Date) -> CognitiveNode {
-        decayedNode(node, forKey: key, at: now) ?? node
-    }
 
     private static func holdsToolFailure(_ node: CognitiveNode) -> Bool {
         node.kind == .toolObservation && node.turnKind.contributesToLivedState

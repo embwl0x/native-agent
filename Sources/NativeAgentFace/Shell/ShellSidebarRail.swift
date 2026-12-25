@@ -1,7 +1,7 @@
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `ShellSidebarRail.swift` | The rail, a plate floating one step in from the window on every side; place rows shared with Simple and the HUD (in the word inks the HUD turns to its own), the Desk row's waiting mark, the selection bar that travels on a spring, and the focus ring; `.shellRow`, the one row button for place rows, Simple's and the HUD's fold lines and rows and the HUD's Lock layout: `.shellPlain`'s inks and fills for hover and press, the wash drawn 4 pt in from the row's sides while the whole row rectangle takes the click and the label keeps the row's width, its words on the place words' edge (`shellRowLabel`) |
+// Blueprint: | `ShellSidebarRail.swift` | The rail, a plate floating one step in from the window on every side; place rows shared with Simple and the HUD (in the word inks the HUD turns to its own), the Desk row's waiting mark, the selection bar that travels on a spring, and the focus ring, with the label on the place words’ edge (`shellRowLabel`) |
 
 struct SessionNavigationNotice: View {
     @Environment(AppModel.self) private var appModel
@@ -93,56 +93,6 @@ struct ShellRailItem: View {
     }
 }
 
-struct ShellRowButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ShellRowButtonBody(configuration: configuration)
-    }
-}
-
-private struct ShellRowButtonBody: View {
-    let configuration: ButtonStyleConfiguration
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.hudInk) private var hud
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var hovering = false
-
-    var body: some View {
-        let pressed = isEnabled && configuration.isPressed
-        let lifted = isEnabled && (hovering || configuration.isPressed)
-        configuration.label
-            .foregroundStyle(ink(lifted: lifted))
-            .background {
-                RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous)
-                    .fill(fill(pressed: pressed, lifted: lifted))
-                    .padding(.horizontal, NativeAgentSpacing.xs)
-            }
-            .contentShape(Rectangle())
-            .onHover { hovering = $0 }
-            .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: [hovering, configuration.isPressed])
-    }
-
-    private func fill(pressed: Bool, lifted: Bool) -> AnyShapeStyle {
-        if hud { return lifted ? AnyShapeStyle(ForegroundStyle().opacity(HUDGlass.wash * (pressed ? 2 : 1))) : AnyShapeStyle(Color.clear) }
-        if pressed { return AnyShapeStyle(NativeAgentShell.pressedFill) }
-        return AnyShapeStyle(lifted ? NativeAgentShell.quietFill : Color.clear)
-    }
-
-    private func ink(lifted: Bool) -> AnyShapeStyle {
-        switch (hud, isEnabled, lifted) {
-        case (true, false, _): AnyShapeStyle(.tertiary)
-        case (true, true, true): AnyShapeStyle(.primary)
-        case (true, true, false): AnyShapeStyle(.secondary)
-        case (false, false, _): AnyShapeStyle(NativeAgentShell.tertiary)
-        case (false, true, true): AnyShapeStyle(NativeAgentShell.text)
-        case (false, true, false): AnyShapeStyle(NativeAgentShell.secondary)
-        }
-    }
-}
-
-extension ButtonStyle where Self == ShellRowButtonStyle {
-    static var shellRow: ShellRowButtonStyle { ShellRowButtonStyle() }
-}
-
 extension View {
     func shellRowLabel(trailing: CGFloat = 0) -> some View {
         frame(maxWidth: .infinity, alignment: .leading)
@@ -172,10 +122,6 @@ struct ShellRailFocusRing: View {
     }
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.key]) { preferenceContent }
-    }
-
-    private var preferenceContent: some View {
         RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous)
             .strokeBorder(ringColor, lineWidth: colorScheme == .light || contrast == .increased ? NativeAgentShellLayout.focusRingWidth : 1.5)
             .padding(NativeAgentSpacing.xs)
@@ -192,6 +138,7 @@ struct ShellSidebarRail: View {
 
     static let selectionBarID = "shell.rail.selection-bar"
     @Namespace private var selectionBar
+    @State private var placesHeight = CGFloat.infinity
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -203,8 +150,18 @@ struct ShellSidebarRail: View {
         let surfaces = ShellSurface.shown(layout, profile: layoutProfile)
         VStack(spacing: NativeAgentSpacing.xs) {
             SessionNavigationNotice()
-            ForEach(surfaces.filter { $0.surface != .diagnostics }) { row($0) }
-            Spacer(minLength: NativeAgentSpacing.sm)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: NativeAgentSpacing.xs) {
+                        ForEach(surfaces.filter { $0.surface != .diagnostics }) { row($0) }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { placesHeight = $0 }
+                }
+                .scrollIndicators(.never)
+                .frame(maxHeight: placesHeight)
+                .onChange(of: surface, initial: true) { proxy.scrollTo(surface) }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
             if let foot = surfaces.first(where: { $0.surface == .diagnostics }) { row(foot) }
         }
         .animation(

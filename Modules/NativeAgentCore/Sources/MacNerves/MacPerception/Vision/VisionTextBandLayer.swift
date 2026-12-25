@@ -1,15 +1,5 @@
 import Foundation
-// Blueprint: | `VisionTextBandLayer.swift` | `VisionTextBand`, `VisionTextBandLayer` |
-
-public struct VisionTextBand: Sendable, Equatable {
-    public internal(set) var rect: VisionRect
-    public internal(set) var texts: [VisionTextBox]
-
-    public init(rect: VisionRect, texts: [VisionTextBox]) {
-        self.rect = rect
-        self.texts = texts
-    }
-}
+// Blueprint: | `VisionTextBandLayer.swift` | `VisionTextBandLayer` |
 
 public enum VisionTextBandLayer {
     private static let verticalOverlapFraction: Double = 0.5
@@ -18,24 +8,28 @@ public enum VisionTextBandLayer {
     private static let pitchTolerance: Double = 0.28
     private static let bandPaddingFraction: Double = 0.35
 
-    public static func bands(
+    private struct Band {
+        var rect: VisionRect
+        var count = 1
+    }
+
+    private static func bands(
         from boxes: [VisionTextBox]
-    ) -> [VisionTextBand] {
+    ) -> [Band] {
         let ordered = boxes.sorted { $0.rect.y < $1.rect.y }
-        var bands: [VisionTextBand] = []
+        var bands: [Band] = []
         for box in ordered {
             let index = bands.firstIndex { band in
                 overlapFraction(band.rect, box.rect) >= verticalOverlapFraction
             }
             if let index {
                 bands[index].rect = bands[index].rect.union(box.rect)
-                bands[index].texts.append(box)
+                bands[index].count += 1
             } else {
-                bands.append(VisionTextBand(rect: box.rect, texts: [box]))
+                bands.append(Band(rect: box.rect))
             }
         }
-        for index in bands.indices { bands[index].texts.sort { $0.rect.x < $1.rect.x } }
-        return bands.sorted { $0.rect.y < $1.rect.y }
+        return bands
     }
 
     static func overlapFraction(_ lhs: VisionRect, _ rhs: VisionRect) -> Double {
@@ -52,10 +46,10 @@ public enum VisionTextBandLayer {
         from boxes: [VisionTextBox]
     ) -> [VisionCandidate] {
         let all = bands(from: boxes)
-        let multi = all.filter { $0.texts.count >= minTextsPerBand }
+        let multi = all.filter { $0.count >= minTextsPerBand }
         guard multi.count >= minRepeatedBands else { return [] }
 
-        var bestRun: [VisionTextBand] = []
+        var bestRun: [Band] = []
         var index = 0
         while index < multi.count - 1 {
             var run = [multi[index], multi[index + 1]]

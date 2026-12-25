@@ -4,9 +4,9 @@
   "reach": {"capabilities": [], "readPaths": [], "hosts": [], "apps": []},
   "face": {"projection":true},
   "record": {
-    "description": "Draw the Desk from its packet: what is on the table, the selection, the board by what each waits on, other work, lines, timers and gaps.",
+    "description": "Draw the Desk from its packet: the selection, what I'm on now, what I made and the table, what is next, what is set aside, what is over by day, then timers, the night and my own upkeep.",
     "actions": [], "inputSchema": {"type": "object",
-      "required": ["items","keys","unavailable","activity","jobs","timedHelpers","missedHelpers","timers","deferPresets"]}
+      "required": ["items","waiting","keys","unavailable","activity","jobs","timedHelpers","missedHelpers","timers","deferPresets"]}
   }
 }
 */
@@ -14,7 +14,8 @@ function face(input) {
     const keys = input.keys;
     const STATUS = {now:"Now",next:"Next",blocked:"Blocked",flag:"Needs attention",done:"Done",todo:"To do",watch:"Watching",canceled:"Cancelled"};
     const ACTIVITY = {working:"Working",queued:"Queued",watching:"Watching",deferred:"Deferred",blocked:"Blocked",
-        stale:"Stale — activity unconfirmed",unknown:"Activity unknown",finished:"Finished"};
+        stale:"Stale — activity unconfirmed",unknown:"Activity unknown",finished:"Finished",
+        returned:"Work returned, not yet judged"};
     const terminal = item => item.status === "done" || item.status === "canceled";
     const trimmed = text => text === null ? "" : text.trim();
     // A row keeps only the fields it has; an empty action list stays, as the stem drew it.
@@ -45,9 +46,9 @@ function face(input) {
     const ACTION = {
         reply: item => item.requiresOwnerInput ? "Reply" : "Discuss",
         close: item => item.requiresOwnerInput ? "Already handled" : "Close",
-        note: () => "Note", unpark: () => "Un-park"
+        note: () => "Note", unpark: () => "Un-park", details: () => "Details"
     };
-    const rank = a => a.id === "reply" ? {role: "primary"} : (a.id === "note" || a.id === "unpark") ? {aside: true} : {};
+    const rank = a => a.id === "reply" ? {role: "primary"} : ["note", "unpark", "details"].includes(a.id) ? {aside: true} : {};
     // A step's column on its item's board, and the moves each column offers: a step not under way starts, an open one is done.
     const COLUMNS = [["now", "Now"], ["next", "Next"], ["waiting", "Waiting"], ["done", "Done"]];
     const MOVE = {start: "Start", close: "Done"};
@@ -77,12 +78,11 @@ function face(input) {
     const keyActions = (id, label, rank) => ((keys[id] || {}).actions || []).map(a =>
         row({id: a.id, label: label(a.id), role: a.role, ...(rank ? rank(a) : {})}));
     const open = id => (keys[id] || {}).open;
-    const back = {id: "desk-selection", title: "Board", actions: [{id: "board", label: "Back to the board"}]};
 
-    // A piece is something I made, laid on an item. A person reads its own title and what it is; the agent at the door reads its Make
-    // ref and the two calls that work on it.
-    const PIECE_ACTION = {"open-piece": "Open in Make", "copy-reference": "Copy reference"};
-    const WHAT = {picture: "a picture", page: "a page", document: "a document", sheet: "a table", board: "a whiteboard", file: "a file"};
+    // A piece is something I made, laid on an item. A person reads its own title and what it is, and its row opens the piece itself:
+    // in Make on the Mac, as its own page on the phone and at the agent's door.
+    const PIECE_ACTION = {"copy-reference": "Copy reference"};
+    const WHAT = {picture: "a picture", page: "a page", document: "a document", sheet: "a table", board: "a whiteboard", view: "a live view", file: "a file"};
     const pieceTitle = piece => piece.title === null ? "Something I made" : piece.title;
     const versionsLine = n => n === 1 ? "one version" : spelled(n) + " versions";
     function pieceLine(piece) {
@@ -92,28 +92,27 @@ function face(input) {
         const what = WHAT[piece.what];
         return what[0].toUpperCase() + what.slice(1) + " · " + versionsLine(piece.versions);
     }
-    function pieceDoor(piece) {
-        return pieceTitle(piece) + " is " + WHAT[piece.what] + " I made, " + versionsLine(piece.versions) + ", in Make as " + piece.ref
-            + ". make.read " + JSON.stringify({ref: piece.ref}) + " gives its file path and versions; make.add "
-            + JSON.stringify({path: "<file>", ref: piece.ref}) + " lays a new version.";
-    }
-    // A table reads as its size and its first rows; the user changes its cells in the window, each change a new version.
+    // What a piece's drawing says in words, where no drawing can stand. A reader at the door gets its Make ref from the block itself.
     const counted = (n, one) => (n === 1 ? "one " + one : spelled(n) + " " + one + "s");
-    function sheetDoor(piece) {
-        const t = piece.table;
-        const size = t === undefined ? "" : ", " + counted(t.rows, "row") + " by " + counted(t.columns, "column");
-        return pieceTitle(piece) + " is a table I made" + size + ", " + versionsLine(piece.versions) + ", in Make as " + piece.ref
-            + ". make.read " + JSON.stringify({ref: piece.ref}) + " gives its file path and versions; make.add "
-            + JSON.stringify({content: "<the whole table>", name: t === undefined ? "<name>.csv" : t.file, ref: piece.ref})
-            + " lays a new version; a version the person changed by hand reads person_edit_of there."
-            + (t === undefined ? " " + piece.reason : " Its first rows:\n" + utf8Fit(t.first, 4096).text);
+    function boardWords(piece) {
+        if (piece.text === undefined || piece.textCut) return undefined;
+        try {
+            const said = JSON.parse(piece.text).elements.map(element => element.text).filter(text => typeof text === "string" && text.trim() !== "");
+            return utf8Fit(said.join("\n"), 4096).text;
+        } catch { return undefined; }
     }
-    // A whiteboard reads as its document; the user moves, sizes, writes on, joins and adds its cards in the window, each change a new version.
-    function boardDoor(piece) {
-        return pieceTitle(piece) + " is a whiteboard I made, " + versionsLine(piece.versions) + ", in Make as " + piece.ref
-            + ". make.add " + JSON.stringify({content: "<the whole board>", name: "board.board", ref: piece.ref})
-            + " lays a new version; a version the person changed by hand reads person_edit_of in make.read."
-            + (piece.text === undefined ? (piece.reason ? " " + piece.reason : "") : " Its document:\n" + utf8Fit(piece.text, 4096).text);
+    function pieceWords(piece) {
+        const t = piece.what === "sheet" ? piece.table : undefined;
+        const size = t === undefined ? "" : ", " + counted(t.rows, "row") + " by " + counted(t.columns, "column");
+        const own = piece.what === "board" ? boardWords(piece) : t === undefined ? undefined : utf8Fit(t.first, 4096).text;
+        return pieceTitle(piece) + ", " + WHAT[piece.what] + " I made" + size + ", " + versionsLine(piece.versions) + "."
+            + (own ? "\n" + own : piece.reason ? " " + piece.reason : "");
+    }
+    const PIECE_RANK = {"copy-reference": {aside: true}};
+    function lostLine(pieces) {
+        const missing = pieces.filter(piece => piece.state === "missing").length, unread = pieces.filter(piece => piece.state === "unavailable").length;
+        return [missing ? spelled(missing) + " I can't find in Make any more" : null, unread ? spelled(unread) + " I couldn't read" : null]
+            .filter(part => part !== null).join(", ");
     }
     const pieceTone = piece => piece.state === "missing" || piece.state === "unavailable" ? "attention" : null;
     const thingsLine = n => (n === 1 ? "one thing" : spelled(n) + " things") + " on the table";
@@ -132,31 +131,61 @@ function face(input) {
         descending(a.updatedAt, b.updatedAt) || descending(a.openedAt, b.openedAt) || ascending(a.handle, b.handle));
     const sections = [];
 
-    // The selected item or execution, as the board opened it.
+    function append(map, key, value) {
+        if (!map.has(key)) map.set(key, []);
+        map.get(key).push(value);
+    }
+    const byHandle = new Map(), children = new Map();
+    for (const item of input.items) {
+        if (!byHandle.has(item.handle)) byHandle.set(item.handle, item);
+        if (item.parent !== null) append(children, item.parent, item);
+    }
+
     const selected = input.selected;
-    if (selected !== null && selected.kind === "execution") {
-        sections.push(selected.found
-            ? {id: "selected-execution", title: selected.title, style: "values", rows: [row({id: "execution-detail:" + selected.id,
-                title: selected.text, detail: selected.asking === null ? null : "Asking: " + selected.asking, value: selected.state,
-                at: selected.at}), back]}
-            : {id: "selected-unavailable", title: "Work details", style: "values", rows: [{id: "selected-missing",
-                title: selected.unavailable === null ? "This execution is not in the current reading. Refresh the Desk to read it again."
-                    : selected.unavailable, tone: "attention"}, back]});
+    if (selected !== null && selected.kind === "execution" && selected.found) {
+        const s = selected, answer = s.answer;
+        const rows = [row({id: "execution-detail:" + s.id, title: line(s.asked, 600), detail: s.progress, value: s.state, at: s.at})];
+        if (s.asking !== null) rows.push(row({id: "work-asking", title: "Asking: " + s.asking, tone: "attention", open: open("work-asking")}));
+        if (s.value !== null) rows.push({id: "work-value", title: "Its answer: " + s.value});
+        if (s.valueNote !== null) rows.push({id: "work-value-note", title: s.valueNote});
+        s.uncertain.forEach((words, i) => rows.push({id: "work-uncertain:" + i, title: words, tone: "attention"}));
+        if (s.checkOutput !== null && s.checkOutput !== "") rows.push({id: "work-check", title: "What its check said", detail: s.checkOutput});
+        if (s.detail !== null) rows.push({id: "work-detail", title: s.detail});
+        if (s.helperSince !== null) rows.push({id: "work-helper", title: s.helperSince});
+        if (s.leftCount > 0) rows.push({id: "work-left", title: "Files it left in its folder", detail: s.left.slice(0, 20).join("\n"), value: String(s.leftCount)});
+        for (const act of s.acts) {
+            const id = "work-act:" + act.id;
+            if (keys[id]) rows.push({id, title: act.means, actions: keyActions(id, () => act.label)});
+        }
+        sections.push({id: "selected-execution", title: s.title, style: "values", rows});
+        if (answer !== null) {
+            const read = input.read === undefined ? null : (input.read.result || input.read).report;
+            const whole = read ? read.text + (read.truncated && read.detail ? "\n\n" + read.detail : "") : answer.text;
+            sections.push({id: answer.key, title: answer.partial ? "What it had given, not a finished answer" : "What it answered",
+                block: {kind: "document", key: answer.key, format: "markdown", copy: true, revision: answer.revision, ...(whole === null ? {} : {text: whole})}});
+        }
+    } else if (selected !== null && selected.kind === "execution") {
+        sections.push({id: "selected-unavailable", title: "Work details", style: "values", rows: [{id: "selected-missing",
+            title: selected.unavailable === null ? "This execution is not in the current reading. Refresh the Desk to read it again."
+                : selected.unavailable, tone: "attention"}]});
     } else if (selected !== null && !selected.found) {
         sections.push({id: "selected-unavailable", title: "Item details", style: "values", rows: [{id: "selected-missing",
             title: selected.unavailable === null ? "This item is not in the current reading. Refresh the Desk to read it again."
-                : selected.unavailable, tone: "attention"}, back]});
+                : selected.unavailable, tone: "attention"}]});
     } else if (selected !== null) {
         const s = selected, rows = [row({id: "item-detail:" + s.handle, title: s.title, value: said(s.status, s.itemKind),
             detail: [s.alias, s.itemKind, s.project,
                 // "owner" is what every item is recorded as unless it is my own pursuit, so it says nothing about who added it.
                 s.origin === "owner" ? null : "added by " + s.origin].filter(part => part !== null && part !== "").join(" · "), at: s.updatedAt})];
         if (s.summary !== null && s.summary !== "") rows.push({id: "summary", title: s.summary});
+        if (s.chosen) rows.push({id: "chosen", title: s.chosen, open: open("chosen")});
+        if (open("work-conversation")) rows.push({id: "work-conversation", title: "Open its conversation", open: open("work-conversation")});
         if (s.assignee !== null) rows.push({id: "assignee", title: "Assigned to", value: s.assignee});
         if (s.progress !== null) rows.push(row({id: "progress", title: "Progress", detail: s.progress.note,
             value: s.progress.done + " of " + s.progress.total}));
         if (s.blockedReason !== null && s.blockedReason !== "") rows.push({id: "blocked-reason", title: "Blocked: " + s.blockedReason, tone: "attention"});
-        if (s.waitingOn !== null && s.waitingOn !== "") rows.push({id: "waiting-on", title: "Waiting on " + s.waitingOn, tone: "attention"});
+        if (s.waitIssue) rows.push({id: "waiting-on", title: s.waitIssue, detail: s.waitingOn || s.assignee});
+        else if (s.waitingOn !== null && s.waitingOn !== "") rows.push({id: "waiting-on", title: "Waiting on " + s.waitingOn, tone: "attention"});
         if (s.plan !== null) {
             if (s.plan.total > 0) rows.push({id: "rollup", title: "Steps closed", value: s.plan.done + "/" + s.plan.total});
             for (const b of s.plan.blockers) rows.push(row({id: "blocker:" + b.handle, title: "Waiting on " + (b.alias === null ? b.handle : b.alias),
@@ -170,12 +199,13 @@ function face(input) {
             rows.push({id: "pursuit-unavailable", title: "Project details unavailable",
                 detail: "The saved project details need to be repaired before you can act on them.", tone: "attention"});
         } else if (p !== null) {
-            rows.push({id: "pursuit-why", title: p.why}, {id: "pursuit-done", title: "Done when: " + p.doneWhen},
-                {id: "pursuit-sessions", title: "Sessions", value: p.sessionsUsed + "/" + p.maxSessions},
-                p.sessionsToday === null ? {id: "pursuit-today", title: "Today's sessions unavailable", tone: "attention"}
-                    : {id: "pursuit-today", title: "Sessions today", value: String(p.sessionsToday)});
+            rows.push({id: "pursuit-why", title: p.why});
             if (p.lastWorkedAt !== null) rows.push({id: "pursuit-last", title: "Last worked", at: p.lastWorkedAt});
-            if (p.score !== null) rows.push({id: "pursuit-score", title: "Score", value: p.score.toFixed(2)});
+        }
+        if (s.aim) {
+            rows.push({id: "aim-met", title: "Done when: " + s.aim.met});
+            if (s.aim.against) rows.push({id: "aim-against", title: "Compared against: " + s.aim.against});
+            if (s.aim.unless) rows.push({id: "aim-unless", title: "Let go when: " + s.aim.unless});
         }
         s.notes.forEach((note, i) => rows.push(row({id: "note:" + i, title: note.text, at: note.at,
             detail: note.author === null ? null : "By " + note.author})));
@@ -183,9 +213,9 @@ function face(input) {
         for (const ref of s.refs.slice().sort((a, b) => a.priority - b.priority)) {
             const id = "ref:" + ref.id, piece = pieces.get(ref.id);
             rows.push(piece ? row({id, title: pieceTitle(piece), detail: pieceLine(piece), at: piece.newestAt, tone: pieceTone(piece),
-                    actions: keyActions(id, a => PIECE_ACTION[a])})
+                    open: open(id), actions: keyActions(id, a => PIECE_ACTION[a], a => PIECE_RANK[a.id] || {})})
                 : open(id) ? {id, title: ref.label, open: open(id)}
-                : {id, title: ref.label, detail: ref.text, actions: [{id: "copy-reference", label: "Copy reference"}]});
+                : {id, title: ref.label, detail: ref.text, actions: [{id: "copy-reference", label: "Copy reference", aside: true}]});
         }
         const work = "item-action:work", acts = [];
         for (const a of (keys[work] && keys[work].actions) || []) {
@@ -199,24 +229,23 @@ function face(input) {
             const id = "item-action:defer:" + preset.id, words = DEFER[preset.id] || "Defer";
             if (keys[id]) acts.push({id, title: words, actions: keyActions(id, () => words)});
         }
-        acts.push({id: back.id, title: "Back to the board", actions: back.actions});
-        sections.push({id: "selected-item", title: s.title, style: "values", rows});
-        sections.push({id: "item-actions", style: "flow", rows: acts});
+        sections.push({id: "selected-item", style: "values", rows});
+        if (acts.length) sections.push({id: "item-actions", style: "flow", rows: acts});
         // An item with steps under it is a board: one column per state its steps are in, side by side; the agent reads each column as a
         // section of steps, each with its handle and the moves its column offers.
-        const steps = input.items.filter(item => item.parent === s.handle).sort((a, b) => byAlias(a.alias, b.alias));
+        const steps = (children.get(s.handle) || []).slice().sort((a, b) => byAlias(a.alias, b.alias));
         for (const [id, title] of COLUMNS) {
             const members = steps.filter(step => column(step) === id);
-            // Done shows what closed most recently; every column holds at most its own count and says how many more there are.
+            // Done shows what closed most recently; every column shows its own count at once and folds the rest under one row.
             const shown = id === "done" ? members.slice().sort((a, b) => descending(a.updatedAt, b.updatedAt) || ascending(a.handle, b.handle))
                 : members;
-            const cards = shown.slice(0, COLUMN_ROWS[id]).map(step => row({id: "step:" + step.handle,
+            const cards = shown.slice(0, 255).map(step => row({id: "step:" + step.handle,
                 title: line(step.title, 110) || step.handle, detail: itemDetail(step), value: step.alias, tone: tone(step),
                 open: open("step:" + step.handle), actions: keyActions("step:" + step.handle, a => MOVE[a])
                     .filter(move => MOVES[id].includes(move.id))}));
-            const rest = members.length - cards.length, more = spelled(rest) + " more " + (id === "done" ? "done" : "in " + title);
-            if (cards.length) sections.push({id: "steps:" + id, title, style: "list", rows: cards, beside: "steps",
-                footer: rest > 0 ? more[0].toUpperCase() + more.slice(1) + ". Every step is in the Desk's full reading." : undefined});
+            const rest = cards.splice(COLUMN_ROWS[id]);
+            if (rest.length) cards.push({id: "steps-more:" + id, title: id === "done" ? "Earlier" : "The rest", value: String(rest.length), rows: rest});
+            if (cards.length) sections.push({id: "steps:" + id, title, style: "list", rows: cards, beside: "steps"});
         }
         const addStep = Object.keys(keys).find(key => key.startsWith("add-step:"));
         if (addStep && (steps.length || ["plan", "project"].includes(s.itemKind))) {
@@ -226,22 +255,22 @@ function face(input) {
         }
         // Each piece the item holds, drawn to be looked at in the order it was laid, newest version of each. Mockups, pages and pictures
         // stand side by side as one canvas; a table, a whiteboard and a document's own words keep the full width under them.
-        // A face holds 64 sections, so an item draws its first 24 pieces and says how many more its rows list.
+        // A face holds 64 sections, so an item draws its first 24 pieces; its rows above list and open every one.
         const ready = s.pieces.filter(piece => piece.state === "ready"), laid = ready.slice(0, 24);
         const wide = piece => piece.what === "document" || piece.what === "sheet" || piece.what === "board";
         for (const piece of laid.filter(piece => !wide(piece))) {
             const key = "piece:" + piece.id;
             sections.push({id: key, title: pieceTitle(piece), beside: "pieces", block: {kind: "leaf", key, leaf: piece.leaf, ref: piece.ref,
-                revision: piece.version, alt: pieceDoor(piece)}});
+                revision: piece.version, alt: pieceWords(piece)}});
         }
         for (const piece of laid.filter(wide)) {
             const key = "piece:" + piece.id, title = pieceTitle(piece);
             if (piece.what === "sheet" || piece.what === "board") {
                 sections.push({id: key, title, block: {kind: "leaf", key, leaf: piece.leaf, ref: piece.ref, revision: piece.version,
-                    alt: piece.what === "sheet" ? sheetDoor(piece) : boardDoor(piece)}});
+                    alt: pieceWords(piece)}});
             } else if (piece.text === undefined) {
                 sections.push({id: key, title, style: "note", rows: [{id: "piece-words:" + piece.id, title: piece.reason, tone: "attention"}],
-                    footer: "In Make as " + piece.ref + "."});
+                    footer: "It is whole in Make."});
             } else {
                 const words = utf8Fit(piece.text, 16 * 1024);
                 sections.push({id: key, title, block: {kind: "document", key, text: words.text, format: piece.format, copy: true},
@@ -250,35 +279,22 @@ function face(input) {
                     footer: piece.textCut || words.cut ? "This is its beginning. The whole thing opens in Make." : undefined});
             }
         }
-        if (ready.length > laid.length) {
-            const more = spelled(ready.length - laid.length) + " more pieces are listed on the item above.";
-            sections.push({id: "pieces-more", style: "note", rows: [{id: "pieces-more", title: more[0].toUpperCase() + more.slice(1)}]});
-        }
     }
 
-    // The board: each item in the one group that says what it waits on.
-    const gone = input.unavailable;
-    const byHandle = new Map();
-    for (const item of input.items) if (!byHandle.has(item.handle)) byHandle.set(item.handle, item);
-    const ready = item => item.plan === null || item.plan.ready;
-    const families = new Set();
+    const gone = input.unavailable, families = new Set();
     if (gone.jobs === null) {
-        const lanes = new Map();
+        const working = item => !item.requiresOwnerInput && item.activity === "working";
         for (const item of input.items) {
-            const parent = trimmed(item.laneOf);
-            if (!parent || parent === item.handle || !byHandle.has(parent)) continue;
-            lanes.set(parent, (lanes.get(parent) || []).concat([item]));
-        }
-        for (const parent of input.items) {
-            const family = lanes.get(parent.handle);
-            if (family && [parent].concat(family).some(i => !i.requiresOwnerInput && i.activity === "working")) families.add(parent.handle);
+            const parent = trimmed(item.laneOf), owner = byHandle.get(parent);
+            if (parent && parent !== item.handle && owner && (working(item) || working(owner))) families.add(parent);
         }
     }
     const isProject = item => gone.desk === null && !terminal(item) && item.parent === null && ["project", "plan"].includes(item.kind)
         && ["now", "next", "todo"].includes(item.status) && !item.requiresOwnerInput
-        && !(item.status === "blocked" || item.status === "flag" || (item.waitingOn !== null && item.waitingOn !== ""))
+        && (item.waitingOn === null || item.waitingOn === "")
         && !families.has(item.handle);
     function projectLine(item) {
+        if (item.waitIssue) return item.waitIssue;
         const blockers = item.plan === null ? [] : item.plan.blockers;
         const named = blockers.map(h => byHandle.get(h)).filter(Boolean).map(i => i.title);
         if (named.length) {
@@ -286,9 +302,9 @@ function face(input) {
             return "Held by " + line(named[0], 70) + (more > 0 ? " and " + spelled(more) + " more." : ".");
         }
         if (blockers.length) return stuckReason(item);
-        const kids = input.items.filter(kid => kid.parent === item.handle && !terminal(kid) && ready(kid));
+        const kids = children.get(item.handle) || [];
         for (const status of ["now", "next", "todo"]) {
-            const next = kids.find(kid => kid.status === status);
+            const next = kids.find(kid => kid.status === status && (kid.plan === null || kid.plan.ready));
             if (next) return "Next: " + line(next.title, 80) + ".";
         }
         if (trimmed(item.summary)) return line(item.summary, 96);
@@ -299,7 +315,7 @@ function face(input) {
         if (trimmed(item.waitingOn)) return "Waiting on " + line(item.waitingOn, 60) + ".";
         // What still holds it, as sequencing judged it: a Desk item by its number, anything else by its own id.
         const holding = item.plan === null ? [] : item.plan.blockers.map(h => {
-            const on = items.find(i => i.handle === h);
+            const on = byHandle.get(h);
             return on ? "desk." + on.alias : h.replace(/^exp:/, "");
         });
         if (holding.length) return "Waiting on " + holding.join(", ") + ".";
@@ -308,13 +324,14 @@ function face(input) {
         return item.status === "blocked" ? "No reason written down." : "Blocked, with no reason written down.";
     }
     function itemDetail(item) {
+        if (item.waitIssue) return item.waitIssue;
         if (item.status === "blocked" || held(item)) return stuckReason(item);
         if (trimmed(item.summary)) return line(item.summary, 96);
         if (item.status === "flag") return "Flagged for a second look.";
         return null;
     }
     function group(item) {
-        if (terminal(item)) return item.closedDay === input.day ? "done-today" : "history";
+        if (terminal(item)) return "over";
         if (item.requiresOwnerInput || item.status === "blocked" || item.status === "flag" || held(item)) return "waiting";
         if (item.deferred || (isProject(item) && item.parked)) return "parked";
         if (item.activity === "working" || item.status === "now") return "now";
@@ -323,7 +340,7 @@ function face(input) {
     }
     function tone(item) {
         if (item.requiresOwnerInput || item.status === "flag") return "attention";
-        return {working: "live", blocked: "attention", stale: "attention", finished: "done", queued: "plain"}[item.activity] || "quiet";
+        return {working: "live", blocked: "attention", stale: "attention", finished: "done", queued: "plain", returned: "plain"}[item.activity] || "quiet";
     }
     function itemRow(item) {
         const shownActivity = item.status === "blocked" ? "blocked" : item.status === "watch" && item.kind === "watch" ? "watching"
@@ -331,105 +348,102 @@ function face(input) {
         const activityNote = item.activity === shownActivity || (item.activity === "queued" && held(item)) ? null : ACTIVITY[item.activity];
         const detail = [item.alias, item.project, isProject(item) ? projectLine(item) : itemDetail(item), activityNote];
         if (item.plan !== null && item.plan.total > 0) detail.push(item.plan.done + " of " + item.plan.total + " closed");
-        if (item.pieces.length) detail.push(thingsLine(item.pieces.length));
+        if (item.pieces.length) detail.push(thingsLine(item.pieces.length), lostLine(item.pieces));
         const meter = item.plan !== null && item.plan.total > 0 ? {value: item.plan.done, max: item.plan.total} : null;
         return row({id: item.handle, title: line(item.title, 110) || item.handle, detail: detail.filter(part => part !== null && part !== "").join(" · "),
             value: said(item.status, item.kind) ?? (meter ? "" : null),
             at: item.updatedAt, tone: tone(item), open: open(item.handle), actions: keyActions(item.handle, a => ACTION[a](item), rank), meter});
     }
-    // My own upkeep stands apart from the work: what I finished today under one row of Done today, the rest at the end. An upkeep item the
-    // page marks for attention, or that is blocked, is work again and stands with it.
+    // My own upkeep stands apart from the work, at the end. An upkeep item the page marks for attention, or that is blocked, is work again
+    // and stands with it.
     const gathered = item => item.upkeep && tone(item) !== "attention" && item.status !== "blocked";
-    const dayName = new Intl.DateTimeFormat("en", {weekday: "long", month: "long", day: "numeric", timeZone: "UTC"});
-    const datedName = new Intl.DateTimeFormat("en", {weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC"});
+    const dayName = new Intl.DateTimeFormat(host.locale, {weekday: "long", month: "long", day: "numeric", timeZone: "UTC"});
+    const datedName = new Intl.DateTimeFormat(host.locale, {weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: "UTC"});
     const utcDay = stamp => { const [y, m, d] = stamp.split("-").map(Number); return Date.UTC(y, m - 1, d); };
     function dayTitle(day) {
         if (day === null) return "Closing day not recorded";
+        if (day === input.day) return "Today";
         if (utcDay(input.day) - utcDay(day) === 86400000) return "Yesterday";
         return (day.slice(0, 4) === input.day.slice(0, 4) ? dayName : datedName).format(new Date(utcDay(day)));
     }
-    // Finished history reads by the day each item closed, newest day first.
-    function byDay(prefix, list) {
+    // What is over reads by the day it ended, newest day first, whatever kind it was; a day says what on it did not end well.
+    const itemEnd = item => ({day: item.closedDay, at: item.updatedAt, row: itemRow(item)});
+    const ENDED = {failed: "failed", stopped: "stopped", unknown: "with no known outcome"};
+    function endedLine(ends) {
+        const words = Object.keys(ENDED).map(ending => [ends.filter(end => end.ending === ending).length, ENDED[ending]])
+            .filter(([n]) => n > 0).map(([n, what]) => spelled(n) + " " + what).join(", ");
+        return words ? words[0].toUpperCase() + words.slice(1) + "." : null;
+    }
+    function byDay(prefix, ends) {
         const days = new Map();
-        for (const item of list) days.set(item.closedDay, (days.get(item.closedDay) || []).concat([item]));
-        return [...days.keys()].sort((a, b) => a === b ? 0 : a === null ? 1 : b === null ? -1 : descending(a, b)).map(day => ({
-            id: prefix + "day:" + (day === null ? "unrecorded" : day), title: dayTitle(day), value: String(days.get(day).length),
-            rows: days.get(day).map(itemRow)}));
+        for (const end of ends) append(days, end.day, end);
+        return [...days.keys()].sort((a, b) => a === b ? 0 : a === null ? 1 : b === null ? -1 : descending(a, b)).map(day => {
+            const list = days.get(day).sort((a, b) => descending(a.at, b.at) || ascending(a.row.id, b.row.id));
+            return row({id: prefix + "day:" + (day === null ? "unrecorded" : day), title: dayTitle(day), detail: endedLine(list),
+                value: String(list.length), rows: list.map(end => end.row)});
+        });
     }
-    const board = {};
-    for (const [id, title] of [["now", "Now"], ["waiting", "Waiting"], ["queued", "Queued"], ["watching", "Watching"], ["parked", "Parked"],
-        ["done-today", "Done today"], ["history", "Finished history"]]) {
-        // A step waiting its turn stays on its plan's board; the plan's own row counts it.
-        const waitsOnBoard = item => id === "queued" && item.parent !== null && byHandle.has(item.parent) && !terminal(byHandle.get(item.parent));
-        const members = items.filter(item => group(item) === id), work = members.filter(item => !gathered(item) && !waitsOnBoard(item));
-        const rows = id === "history" ? byDay("", work) : work.map(itemRow);
-        // What I finished for myself today stays readable under Done today, gathered under one row after the real work.
-        const upkeep = id === "done-today" ? members.filter(gathered) : [];
-        if (upkeep.length) rows.push({id: "upkeep:" + id, title: "My own upkeep", value: String(upkeep.length), rows: upkeep.map(itemRow)});
-        if (rows.length) board[id] = row({id, title, style: "list", rows, folded: id === "history" ? true : null});
-    }
-    // The rest of my own upkeep, what is open and what closed on earlier days, sits apart at the end.
-    const marks = items.filter(item => gathered(item) && group(item) !== "done-today");
-
-    // Other work the overview reads, apart from what the board already shows.
-    const overview = {};
-    let recentRemainder = null;
-    if (input.overview !== null) {
-        const onBoard = new Set(input.items.map(item => item.handle));
-        for (const [id, title, source] of [["attention", "Needs you", input.overview.needsYou],
-            ["recent-work", "Recently done", input.overview.recentlyDone]]) {
-            const rows = source.rows.filter(r => r.kind !== "execution" && (r.kind !== "desk" || !onBoard.has(r.ref))).map(r => row({id: r.id,
-                title: r.title, detail: id === "attention" && gone.inbox !== null && ["approval","inbox"].includes(r.kind)
-                    ? r.summary + " · " + gone.inbox : r.summary, value: r.state, at: r.at,
-                tone: id === "attention" ? "attention" : "done", open: open(r.id)}));
-            const remainder = source.omitted > 0 ? source.omitted + " more items remain in the board, Activity and history." : null;
-            if (id === "recent-work" && !rows.length) recentRemainder = remainder;
-            else if (rows.length || remainder !== null) overview[id] = row({id, title, style: "timeline", footer: remainder, rows});
-        }
-    }
-    if (recentRemainder !== null) {
-        const home = board["done-today"];
-        if (home) home.footer = home.footer ? home.footer + "\n" + recentRemainder : recentRemainder;
-        else overview["recent-work"] = {id: "recent-work", style: "note",
-            rows: [{id: "recent-work:remainder", title: recentRemainder, tone: "quiet"}]};
+    const above = new Set(input.waiting.matters.flatMap(matter => matter.records));
+    const board = {}, marks = [], closed = [];
+    const titles = {now: "Now", waiting: "Waiting", queued: "Next", watching: "Watching", parked: "Parked"};
+    for (const item of items) {
+        if (gathered(item)) { marks.push(item); continue; }
+        if (above.has(item.handle)) continue;
+        const id = group(item);
+        if (id === "over") { closed.push(itemEnd(item)); continue; }
+        const parent = byHandle.get(item.parent);
+        if (id === "queued" && parent && !terminal(parent)) continue;
+        if (!board[id]) board[id] = {id, title: titles[id], style: "list", rows: []};
+        board[id].rows.push(itemRow(item));
     }
 
-    // The tools stay within reach at the top; then what waits, what I made, the work under way; what is set aside, the readings and what is
-    // finished follow, and my own marks last.
-    sections.push({id: "desk-tools", style: "flow", rows: [["new-task", "New task"], ["find-item", "Find item"], ["research", "Look something up"],
-        ["refresh", "Refresh"]].map(([id, label]) =>
-        ({id: "desk:" + id, title: label, actions: keyActions("desk:" + id, () => label, id === "new-task" ? () => ({role: "primary"}) : null)}))});
-    // What I made, laid on live items: newest first, each opening its item.
-    const table = items.filter(item => !terminal(item)).flatMap(item => item.pieces.map(piece => ({item, piece})))
-        .sort((a, b) => descending(a.piece.newestAt || "", b.piece.newestAt || "") || ascending(a.piece.id, b.piece.id))
-        .map(({item, piece}) => row({id: "table:" + piece.id, title: pieceTitle(piece), detail: pieceLine(piece) + " · " + line(item.title, 80),
-            at: piece.newestAt, tone: pieceTone(piece), open: open("table:" + piece.id), actions: keyActions("table:" + piece.id, a => PIECE_ACTION[a])}));
-    for (const needs of [board.waiting, overview.attention]) if (needs) sections.push(needs);
-    if (table.length) sections.push({id: "on-the-table", title: "On the table", style: "list", rows: table});
+    const jobRow = job => ({id: job.id, title: job.title, detail: job.summary, value: job.state, at: job.at,
+        tone: job.terminal ? (job.ending === "failed" ? "failed" : job.ending === "done" ? "done" : "quiet") : job.needsYou ? "attention" : "plain",
+        actions: keyActions(job.id, () => "Read details")});
+    const jobs = input.jobs.slice().sort((a, b) => descending(a.at, b.at) || ascending(a.id, b.id));
+    const lines = jobs.filter(job => !job.terminal).map(jobRow);
+    const offBoard = input.overview === null ? [] : input.overview.recentlyDone.rows.filter(r => r.kind === "desk" && !byHandle.has(r.ref));
+    const over = byDay("", closed
+        .concat(jobs.filter(job => job.terminal).map(job => ({day: job.day, at: job.at, ending: job.ending, row: jobRow(job)})))
+        .concat(offBoard.map(r => ({day: r.day, at: r.at, row: row({id: r.id, title: r.title, detail: r.summary, value: r.state, at: r.at,
+            tone: "done", open: open(r.id)})}))));
+
+    // The tools stay within reach at the top, under what asks the user, which the stem draws. Then what I'm on now, what I made, what is
+    // next, what is set aside, what I couldn't read and what is over; the timers, the night and my own upkeep are the page's quiet end.
+    sections.push({id: "desk-tools", style: "flow", tools: true, rows: [["new-task", "New task"], ["find-item", "Find item"], ["research", "Look something up"],
+        ["made", "What I made"], ["refresh", "Refresh"]].map(([id, label]) =>
+        ({id: "desk:" + id, title: label, actions: keyActions("desk:" + id, () => label, id === "new-task" ? () => ({role: "primary"})
+            : id === "made" ? () => ({aside: true}) : null)}))});
+    if (board.now) sections.push(board.now);
+    if (lines.length) sections.push({id: "lines", title: "Working in the background", style: "timeline", rows: lines});
+    const laidOn = new Map();
+    for (const {item, piece} of items.filter(item => !terminal(item)).flatMap(item => item.pieces.map(piece => ({item, piece})))
+        .filter(({piece}) => piece.state === "ready")
+        .sort((a, b) => descending(a.piece.newestAt || "", b.piece.newestAt || "") || ascending(a.piece.id, b.piece.id))) {
+        const on = laidOn.get(piece.ref) || {piece, places: new Set()};
+        on.places.add(line(item.title, 80) + " (page:desk/" + item.handle + ")");
+        laidOn.set(piece.ref, on);
+    }
+    const laid = [...laidOn.values()].map(({piece, places}) => "- " + pieceTitle(piece) + " · " + pieceLine(piece) + " · " + piece.ref
+        + " · on " + [...places].join(" and on "));
+    const cut = laid.findIndex((_, i) => utf8Fit(laid.slice(0, i + 1).join("\n"), 8000).cut), told = cut < 0 ? laid : laid.slice(0, cut);
+    if (input.made || laid.length) sections.push({id: "made", title: "What I made", block: {kind: "leaf", key: "made", leaf: "made", ref: "make",
+        alt: "The newest things I made." + (told.length ? " On live items:\n" + told.join("\n") : "")
+            + (told.length < laid.length ? "\nNot listed here: " + (laid.length - told.length) + " more on live items. Each item lists every piece on it." : "")
+            + "\npage:make lists them all; pane.show " + JSON.stringify({view: "make", ref: "<ref>"}) + " opens one."}});
     const tablePosition = sections.length;
-    for (const live of [board.now, board.watching, board.queued]) if (live) sections.push(live);
-    const afterLivePosition = sections.length;
+    for (const later of [board.queued, board.waiting, board.watching, board.parked]) if (later) sections.push(later);
     if (!items.length && input.boardRead && gone.desk === null) {
         sections.push({id: "empty-board", style: "note", rows: [{id: "empty", title: "No items on the board."}]});
     }
-    if (board.parked) sections.push(board.parked);
-    const gaps = [gone.desk, gone.jobs, gone.reminders, gone.helpers, gone.liveUpdates, gone.schedule, gone.contacts, gone.inbox]
+    const afterLivePosition = sections.length;
+    const gaps = [gone.desk, gone.jobs, gone.reminders, gone.helpers, gone.liveUpdates, gone.schedule, gone.contacts]
         .filter(gap => gap !== null).concat(gone.overview);
     if (input.activity.state === "unavailable") gaps.push("Live activity: " + input.activity.reason);
     if (!input.loaded) gaps.push("I haven't read the Desk yet.");
     if (!input.scheduleRead) gaps.push("I haven't read the schedule yet.");
     if (gaps.length) sections.push({id: "source-gaps", title: "What I couldn't read", style: "note",
         rows: [...new Set(gaps)].sort(byCodePoint).map((title, i) => ({id: "source-gap:" + i, title, tone: "attention"}))});
-    if (input.activity.state === "rows") {
-        const stale = input.activity.stale;
-        sections.push({id: "live-reading", title: "Live activity", style: "timeline", rows: [row({id: "live-reading",
-            title: stale ? "This may be out of date." : "Last read", at: input.generatedAt, tone: stale ? "attention" : "quiet"})]});
-    }
-    for (const finished of [board["done-today"], overview["recent-work"]]) if (finished) sections.push(finished);
-    const jobs = input.jobs.slice().sort((a, b) => descending(a.at, b.at) || ascending(a.id, b.id));
-    if (jobs.length) sections.push({id: "lines", title: "Background work", style: "timeline", rows: jobs.map(job => ({id: job.id,
-        title: job.title, detail: job.summary, value: job.state, at: job.at, tone: job.terminal ? "done" : job.needsYou ? "attention" : "plain",
-        actions: keyActions(job.id, () => "Read details")}))});
     // A section holds at most 256 rows, nested ones counted: history past that goes on in further folded sections, and a single
     // row that holds more than fit is drawn as several.
     const weight = entry => 1 + (entry.rows || []).reduce((sum, child) => sum + weight(child), 0);
@@ -448,10 +462,8 @@ function face(input) {
         if (weight(entry) <= limit || !entry.rows) return [entry];
         return packed(entry.rows, limit - 1).map((rows, index) => ({...entry, id: index ? entry.id + "-" + index : entry.id, rows}));
     }
-    if (board.history) {
-        packed(board.history.rows, 256).forEach((rows, index) => sections.push(row({id: index ? "history-" + index : "history",
-            title: index ? "Finished history, older" : "Finished history", style: "list", rows, folded: true})));
-    }
+    packed(over, 256).forEach((rows, index) => sections.push({id: index ? "history-" + index : "history",
+        title: index ? "What's over, older" : "What's over", style: "list", rows, folded: true}));
 
     function scheduleLine(timer) {
         if (timer.once !== null) return timer.enabled ? timer.once : timer.once + " Paused.";
@@ -481,18 +493,19 @@ function face(input) {
             tone: input.night.state === "unavailable" || dream.state === "unavailable" ? "attention" : "quiet"})]});
     }
 
-    // The hour's latest thought outcome shares the Desk's timeline.
-    const hour = input.wanderHour;
-    if (hour !== null) sections.push({id: "wander-hour", style: "timeline", rows: [row({id: "wander-hour", title: hour.text, at: hour.at,
-        symbol: hour.symbol})]});
+    if (input.activity.state === "rows") {
+        const stale = input.activity.stale;
+        sections.push({id: "live-reading", title: "Live activity", style: "timeline", rows: [row({id: "live-reading",
+            title: stale ? "This may be out of date." : "Last read", at: input.generatedAt, tone: stale ? "attention" : "quiet"})]});
+    }
 
     // My own upkeep, apart and folded: what is open, then what closed on earlier days, by day. Its one line counts what is open and names
     // what I am on.
     if (marks.length) {
         const live = marks.filter(item => !terminal(item)), current = live.find(item => group(item) === "now");
         const footer = live.length ? spelled(live.length)[0].toUpperCase() + spelled(live.length).slice(1) + " open"
-            + (current ? "; I'm working on " + line(current.title, 60) + "." : ".") : "Only earlier days.";
-        packed(live.map(itemRow).concat(byDay("marks:", marks.filter(terminal))), 256).forEach((rows, index) => sections.push({
+            + (current ? "; I'm working on " + line(current.title, 60) + "." : ".") : "Nothing open.";
+        packed(live.map(itemRow).concat(byDay("marks:", marks.filter(terminal).map(itemEnd))), 256).forEach((rows, index) => sections.push({
             id: index ? "my-marks-" + index : "my-marks", title: index ? "My own upkeep, older" : "My own upkeep",
             ...(index ? {} : {footer}), style: "list", rows, folded: true}));
     }
@@ -500,10 +513,10 @@ function face(input) {
     sections.length = Math.min(sections.length, input.table ? sectionLimit - 1 : sectionLimit);
     if (input.table) {
         const t = input.table, key = "piece:" + t.ref;
-        const layTable = (section, at = tablePosition) => sections.splice(selected === null ? at : sections.length, 0, section);
+        const layTable = (section, at = tablePosition) => sections.splice(at, 0, section);
         if (t.reason) layTable({id: key, title: "The table", style: "note", rows: [{id: key, title: t.reason, tone: "attention"}]});
         else {
-            const tools = sections.find(section => section.id === "desk-tools");
+            const tools = sections.find(section => section.tools);
             if (tools) tools.rows.push({id: key, title: "Pop out the table", actions: keyActions(key, () => "Pop out the table")});
             const live = input.items.filter(item => !terminal(item)), seen = new Set();
             const choices = live.map(item => ({id: "item:" + item.handle, label: line(item.title, 110) || item.handle,
@@ -524,7 +537,8 @@ function face(input) {
             block: {kind: "leaf", key: "selected-table-slice", leaf: "table_slice", ref: t.ref, ids: t.slice.ids, alt: t.slice.reading}});
     }
     // What the Desk has open, for the ask bar and the agent's page read. A title is one line there, so its line breaks become spaces.
-    const opened = selected !== null && selected.kind === "item" && selected.found
-        ? {link: "page:desk/" + selected.handle, title: (selected.title + " · desk." + selected.alias).replace(/\s+/g, " ").trim()} : null;
+    const opened = selected === null || !selected.found ? null : selected.kind === "execution"
+        ? {link: "page:desk/execution:" + selected.id, title: selected.title.replace(/\s+/g, " ").trim()}
+        : {link: "page:desk/" + selected.handle, title: (selected.title + " · desk." + selected.alias).replace(/\s+/g, " ").trim()};
     return row({title: "Desk", line: input.headline, opened, sections});
 }

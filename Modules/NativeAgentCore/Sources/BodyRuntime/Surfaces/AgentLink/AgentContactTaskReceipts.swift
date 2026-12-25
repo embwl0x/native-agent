@@ -1,219 +1,161 @@
 import Foundation
-import NativeAgentShared
-import MacNerves
-import ProviderRouting
+import GRDB
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
-import Darwin
-import SQLite3
-import CoreFoundation
-// Blueprint: | `AgentContactTaskReceipts.swift` | SQLite owns checked task receipts and payload debt. |
+import ProviderRouting
+// Blueprint: | `AgentContactTaskReceipts.swift` | A contact's message and the task it became, two rows of `Asked` written at once, so one message has one task; a task's reply goes when its time is over and its outcome stays |
+
 extension AgentContactTasks {
-    private static let indexedOwner =
-        "CASE WHEN json_valid(CAST(receipt AS TEXT)) THEN json_extract(CAST(receipt AS TEXT), '$.owner') END"
-
-    struct TaskListHeader {
-        let id: String
-        let context: String
-        let state: AgentContactTaskState
-        let updated: Date
+    private struct Claim: Codable {
+        var lifeID: String?
+        var taskID: String?
     }
 
-    func retainedTaskHeaders(owner: String, currentLife: String) throws -> [TaskListHeader] {
-        try unsafe withTaskDatabase { database in
-            let index = "CREATE INDEX IF NOT EXISTS outcomes_owner ON outcomes (\(Self.indexedOwner))"
-            guard unsafe sqlite3_exec(database, index, nil, nil, nil) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
+    private struct EarlierClaim: Decodable {
+        let lifeID: String?
+        let key: String
+        let digest: String
+        let receipt: String?
+        let at: Date
+    }
+
+    var asked: Asked { Asked.at(dataRoot) }
+
+    static func messageKey(principal: String, protocolName: String, messageID: String) -> String {
+        SHA256Hex.of(utf8: "\(principal)\u{1F}\(protocolName)\u{1F}\(messageID)")
+    }
+
+    func taskTaken(by key: String, digest: String) throws -> String? {
+        guard let saved = try asked.row(.message, key) else { return nil }
+        guard saved.digest == digest else {
+            throw AgentContactFailure(code: -32602, message: "That message ID was already used for different content. Read its retained task; do not resend.")
+        }
+        let claim: Claim = try Asked.value(saved.facts)
+        if let id = claim.taskID { return id }
+        throw try DataRootLife.isCurrent(claim.lifeID, in: dataRoot) ? Self.beingAccepted
+            : AgentContactFailure(code: -32004, message: "That message is stopped (restored). Start a new task in the conversation.")
+    }
+
+    static var beingAccepted: AgentContactFailure { .init(code: -32004, message: "That message is already being accepted") }
+
+    func admit(_ created: AgentContactTask, for key: String, digest: String, push: AgentContactPushConfig? = nil,
+               rawTool: Bool = false) throws -> AgentContactTask {
+        var task = created
+        task.lifeID = try DataRootLife.current(in: dataRoot)
+        guard records[task.id] == nil, try retainedTask(id: task.id, owner: task.owner) == nil else {
+            throw AgentContactFailure(code: -32602, message: "This request already has retained task evidence. Read its result; do not resend.")
+        }
+        if records.count >= capacity {
+            guard let oldest = order.first(where: { records[$0]?.task.state.terminal == true }) else {
+                throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.")
             }
-            let sql = """
-                SELECT key, json_extract(body, '$.id'), json_extract(body, '$.context'), json_extract(body, '$.state'),
-                    json_extract(body, '$.updated'), json_extract(body, '$.lifeID'), json_extract(body, '$.replyRecovery') IS NOT NULL
-                FROM (SELECT key, receipt, CAST(receipt AS TEXT) AS body FROM outcomes)
-                WHERE (\(Self.indexedOwner)) = ?
-                """
-            var statement: OpaquePointer?
-            defer { unsafe sqlite3_finalize(statement) }
-            let transient = unsafe unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            guard unsafe sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK,
-                  unsafe sqlite3_bind_text(statement, 1, owner, -1, transient) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-            }
-            var headers: [TaskListHeader] = []
-            while true {
-                func string(_ index: Int32) -> String? {
-                    guard unsafe sqlite3_column_type(statement, index) == SQLITE_TEXT,
-                          let raw = unsafe sqlite3_column_text(statement, index) else { return nil }
-                    return unsafe String(cString: raw)
-                }
-                let result = unsafe sqlite3_step(statement)
-                if result == SQLITE_DONE { return headers }
-                guard result == SQLITE_ROW, let key = string(0) else {
-                    throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-                }
-                let dateType = unsafe sqlite3_column_type(statement, 4)
-                let updated = unsafe sqlite3_column_double(statement, 4)
-                let lifeType = unsafe sqlite3_column_type(statement, 5)
-                let lifeID = string(5)
-                guard let id = string(1), NativeAgentA2AWire.locator(id) != nil, taskKey(id: id, owner: owner) == key,
-                      let context = string(2), let state = string(3).flatMap(AgentContactTaskState.init(rawValue:)),
-                      (dateType == SQLITE_INTEGER || dateType == SQLITE_FLOAT), updated.isFinite,
-                      lifeID != nil || lifeType == SQLITE_NULL else {
-                    throw AgentContactFailure(code: -32603,
-                        message: "The retained task at key \(key) is invalid. Existing bytes were preserved.")
-                }
-                let hasReplyRecovery = unsafe sqlite3_column_int(statement, 6) != 0
-                let stopped = state.stopsAfterRestore(lifeID: lifeID, currentLife: currentLife, hasReplyRecovery: hasReplyRecovery)
-                headers.append(TaskListHeader(id: id, context: context, state: stopped ? .stopped : state,
-                                              updated: Date(timeIntervalSinceReferenceDate: updated)))
-            }
+            records.removeValue(forKey: oldest); order.removeAll { $0 == oldest }
+            pushConfigs.removeValue(forKey: oldest)
+        }
+        try Task.checkCancellation()
+        if let push {
+            try push.keep()
+            task.callbacks = [push.id: push.callback]
+        }
+        let claim = Asked.Kept(key: key, digest: digest, state: "answered", at: Date(),
+                               facts: try Asked.text(Claim(lifeID: task.lifeID, taskID: task.id)))
+        guard try asked.claim(.message, claim, with: (.task, task.kept())) else { throw Self.beingAccepted }
+        order.append(task.id)
+        records[task.id] = Record(task: task, rawTool: rawTool)
+        if let push { pushConfigs[task.id] = [push.id: push] }
+        return task
+    }
+
+    func retain(_ task: AgentContactTask) throws { try asked.save(.task, task.kept()) }
+
+    func retainedTask(id: String, owner: String) throws -> AgentContactTask? {
+        do { return try asked.row(.task, AgentContactTask.key(id: id, owner: owner)).map { try AgentContactTask($0) } }
+        catch let lost as Asked.Unreadable {
+            throw AgentContactFailure(code: -32603, message: "The retained task at key \(lost.key) is invalid. Existing bytes were preserved.")
         }
     }
 
-    private func taskKey(id: String, owner: String) -> String {
-        SHA256Hex.of(Data((owner + "\u{1f}" + id).utf8))
+    func retainedTasks(owner: String) throws -> [AgentContactTask] {
+        try asked.rows([.task], where: "json_extract(facts, '$.owner') = ?", [owner], answers: false).map { try AgentContactTask($0.row) }
     }
-    func retain(_ task: AgentContactTask) throws {
-        try saveTasks([task])
-        if task.state.terminal, task.hasReplyPayload {
-            terminalPayloadWrites += 1
-            if terminalPayloadWrites >= 32 {
-                try compactReplyPayloads()
-                terminalPayloadWrites = 0
-            }
-        }
+
+    func unsettledTasks() throws -> [String: String] {
+        Dictionary(try retainedTasksAwaitingRecovery().filter { !$0.state.terminal }.map { ($0.id, $0.owner) }, uniquingKeysWith: { first, _ in first })
     }
-    private func compactReplyPayloads() throws {
-        let retained = try retainedTasks().filter { $0.state.terminal && $0.replyRecovery == nil && !$0.owesCallbacks && $0.hasReplyPayload }
-        var expired: [AgentContactTask] = []
-        for saved in retained.sorted(by: { $0.updated < $1.updated }).prefix(max(0, retained.count - capacity)) {
-            var compact = saved
-            var digests = saved.delegatedCompletionDigests ?? [:]
-            for (id, part) in saved.delegatedCompletions ?? [:] {
-                digests[id] = try Self.completionDigest(part)
-            }
-            compact.delegatedCompletionDigests = digests
-            compact.toolExecutionResultClass = saved.retainedToolExecution
-            compact.text = ""; compact.parts = []; compact.toolResult = nil; compact.delegatedCompletions = nil
-            compact.failure = nil
-            compact.replyPayloadExpired = true
-            compact.detail = AgentContactTask.expiredReplyDetail
-            expired.append(compact)
-        }
-        if !expired.isEmpty {
-            try saveTasks(expired)
-            for task in expired { records[task.id]?.task = task }
-        }
+
+    func retainedTasksAwaitingRecovery() throws -> [AgentContactTask] {
+        let life = try DataRootLife.current(in: dataRoot)
+        return try asked.rows([.task], where: "open").map { try AgentContactTask($0.row) }.filter { DataRootLife.life(of: $0.lifeID) == life }
     }
-    private func withTaskDatabase<Value>(_ body: (OpaquePointer) throws -> Value) throws -> Value {
-        let directory = dataRoot.appendingPathComponent("agents/a2a-receipts")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let url = directory.appendingPathComponent("outcomes.sqlite")
-        var info = stat()
-        let exists = unsafe Darwin.lstat(url.path, &info) == 0
-        guard exists ? info.st_mode & S_IFMT == S_IFREG && info.st_size > 0 : errno == ENOENT else {
-            throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
+
+    static func earlierClaim(_ name: String, _ bytes: Data) throws -> Asked.Kept {
+        let claim = try JSONDecoder().decode(EarlierClaim.self, from: bytes)
+        guard SHA256Hex.of(utf8: claim.key) == name else { throw CocoaError(.fileReadCorruptFile) }
+        let task = try claim.receipt.map { receipt -> String in
+            guard let id = try JSONValue.parse(Data(receipt.utf8)).objectValue?["taskID"]?.stringValue else { throw CocoaError(.fileReadCorruptFile) }
+            return id
         }
-        var handle: OpaquePointer?
-        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW | (exists ? 0 : SQLITE_OPEN_CREATE)
-        guard unsafe sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK,
-              let database = handle else {
-            if let handle = unsafe handle { unsafe sqlite3_close(handle) }
-            throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-        }
-        defer { unsafe sqlite3_close(database) }
-        if !exists {
-            guard unsafe sqlite3_exec(database, "CREATE TABLE outcomes (key TEXT PRIMARY KEY, receipt BLOB NOT NULL)", nil, nil, nil) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-            }
-        }
-        var schema: OpaquePointer?
-        defer { unsafe sqlite3_finalize(schema) }
-        guard unsafe sqlite3_prepare_v2(database, "SELECT key, receipt FROM outcomes LIMIT 0", -1, &schema, nil) == SQLITE_OK,
-              unsafe sqlite3_step(schema) == SQLITE_DONE else {
-            throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-        }
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        guard unsafe sqlite3_exec(database, "PRAGMA synchronous=FULL", nil, nil, nil) == SQLITE_OK else {
-            throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-        }
-        return try unsafe body(database)
+        return Asked.Kept(key: name, digest: claim.digest, state: task == nil ? "claimed" : "answered", at: claim.at,
+                          facts: try Asked.text(Claim(lifeID: claim.lifeID, taskID: task)))
     }
-    func retainedTasks(id: String? = nil, owner: String? = nil, requireComplete: Bool = false) throws -> [AgentContactTask] {
-        let key = id.flatMap { id in owner.map { taskKey(id: id, owner: $0) } }
-        return try unsafe withTaskDatabase { database in
-            var statement: OpaquePointer?
-            guard unsafe sqlite3_prepare_v2(database, key == nil ? "SELECT key, receipt FROM outcomes" : "SELECT key, receipt FROM outcomes WHERE key = ?",
-                -1, &statement, nil) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-            }
-            defer { unsafe sqlite3_finalize(statement) }
-            let transient = unsafe unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            if let key, unsafe sqlite3_bind_text(statement, 1, key, -1, transient) != SQLITE_OK {
-                throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-            }
-            var tasks: [AgentContactTask] = []
-            while true {
-                let result = unsafe sqlite3_step(statement)
-                if result == SQLITE_DONE { return tasks }
-                guard result == SQLITE_ROW, let rawKey = unsafe sqlite3_column_text(statement, 0) else {
-                    throw AgentContactFailure(code: -32603, message: "The conversation could not be read")
-                }
-                let storedKey = unsafe String(cString: rawKey)
-                let count = Int(unsafe sqlite3_column_bytes(statement, 1))
-                guard count > 0,
-                      let bytes = unsafe sqlite3_column_blob(statement, 1),
-                      let task = try? JSONDecoder().decode(AgentContactTask.self, from: unsafe Data(bytes: bytes, count: count)),
-                      NativeAgentA2AWire.locator(task.id) != nil,
-                      taskKey(id: task.id, owner: task.owner) == storedKey,
-                      key == nil || (task.id == id && task.owner == owner) else {
-                    if key != nil || requireComplete { throw AgentContactFailure(code: -32603,
-                        message: "The retained task at key \(storedKey) is invalid. Existing bytes were preserved.") }
-                    nativeLog("AgentContactTasks: invalid retained task at %@; existing bytes were preserved", storedKey)
-                    continue
-                }
-                tasks.append(task)
-            }
+
+    static func earlierTask(_ key: String, _ receipt: Data) throws -> Asked.Kept {
+        let task = try JSONDecoder().decode(AgentContactTask.self, from: receipt)
+        guard NativeAgentA2AWire.locator(task.id) != nil, AgentContactTask.key(id: task.id, owner: task.owner) == key else {
+            throw CocoaError(.fileReadCorruptFile)
         }
+        return try task.kept()
     }
-    private func saveTasks(_ tasks: [AgentContactTask]) throws {
-        try unsafe withTaskDatabase { database in
-            guard unsafe sqlite3_exec(database, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The reply could not be saved. Do not resend automatically.")
-            }
-            var committed = false
-            defer { if !committed { unsafe sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
-            var statement: OpaquePointer?
-            guard unsafe sqlite3_prepare_v2(database,
-                "INSERT INTO outcomes (key, receipt) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET receipt = excluded.receipt", -1, &statement,
-                nil) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The reply could not be saved. Do not resend automatically.")
-            }
-            defer { unsafe sqlite3_finalize(statement) }
-            let transient = unsafe unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-            for task in tasks {
-                let key = taskKey(id: task.id, owner: task.owner)
-                let data = try JSONEncoder().encode(task)
-                guard data.count <= AgentContactTask.maximumReceiptBytes else {
-                    throw AgentContactFailure(code: -32602, message: "The retained reply reached its size limit")
-                }
-                unsafe sqlite3_reset(statement)
-                unsafe sqlite3_clear_bindings(statement)
-                let bound = unsafe data.withUnsafeBytes { bytes in
-                    unsafe sqlite3_bind_blob(statement, 2, bytes.baseAddress, Int32(bytes.count), transient)
-                }
-                guard unsafe sqlite3_bind_text(statement, 1, key, -1, transient) == SQLITE_OK,
-                      bound == SQLITE_OK, unsafe sqlite3_step(statement) == SQLITE_DONE else {
-                    throw AgentContactFailure(code: -32603, message: "The reply could not be saved. Do not resend automatically.")
-                }
-            }
-            guard unsafe sqlite3_exec(database, "COMMIT", nil, nil, nil) == SQLITE_OK else {
-                throw AgentContactFailure(code: -32603, message: "The reply could not be saved. Do not resend automatically.")
-            }
-            committed = true
-        }
-    }
+
     static func completionDigest(_ part: AgentContactPart) throws -> String {
         try StableHash.sortedJSONSHA256(part)
+    }
+}
+
+extension AgentContactTask {
+    private struct Reply: Codable {
+        let text: String
+        let parts: [AgentContactPart]
+        let toolResult: JSONValue?
+        let delegatedCompletions: [String: AgentContactPart]?
+        let failure: ProviderFailure.Report?
+    }
+
+    static func key(id: String, owner: String) -> String { SHA256Hex.of(utf8: owner + "\u{1f}" + id) }
+
+    init(_ row: Asked.Kept) throws {
+        self = try Asked.value(row.facts)
+        guard let answer = row.answer else { return }
+        guard !answer.isEmpty else {
+            replyPayloadExpired = true
+            detail = Self.expiredReplyDetail
+            return
+        }
+        let reply: Reply = try Asked.value(answer)
+        text = reply.text
+        parts = reply.parts
+        toolResult = reply.toolResult
+        delegatedCompletions = reply.delegatedCompletions
+        failure = reply.failure
+        for id in (delegatedCompletions ?? [:]).keys { delegatedCompletionDigests?[id] = nil }
+    }
+
+    func kept() throws -> Asked.Kept {
+        var facts = self
+        facts.text = ""; facts.parts = []; facts.toolResult = nil; facts.delegatedCompletions = nil; facts.failure = nil
+        facts.toolExecutionResultClass = retainedToolExecution
+        if let delegatedCompletions {
+            facts.delegatedCompletionDigests = (delegatedCompletionDigests ?? [:])
+                .merging(try delegatedCompletions.mapValues { try AgentContactTasks.completionDigest($0) }) { _, new in new }
+        }
+        let answer = hasReplyPayload ? try Asked.text(Reply(text: text, parts: parts, toolResult: toolResult,
+                                                            delegatedCompletions: delegatedCompletions, failure: failure)) : nil
+        let row = Asked.Kept(key: Self.key(id: id, owner: owner), state: state.rawValue, at: updated, open: !state.terminal || owesCallbacks,
+                             ages: state.terminal && replyRecovery == nil && !owesCallbacks, facts: try Asked.text(facts), answer: answer)
+        guard row.facts.utf8.count + (answer?.utf8.count ?? 0) <= Self.maximumReceiptBytes else {
+            throw AgentContactFailure(code: -32602, message: "The retained reply reached its size limit")
+        }
+        return row
     }
 }

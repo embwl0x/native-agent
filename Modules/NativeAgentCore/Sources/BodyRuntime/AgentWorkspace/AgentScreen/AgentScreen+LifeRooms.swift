@@ -7,10 +7,10 @@ extension AgentScreen {
     package static func notedLifeRead(_ name: String, _ result: JSONValue, dataRoot: URL) -> JSONValue {
         let row = JSONValue.objectOrEmpty(result)
         guard row["status"] == .string("completed"), case .int? = row["count"] else { return result }
-        if name == "calendar", row["day"] == .string("today"), case .string(let start)? = row["rangeStart"], case .int(let total)? = row["total"] {
+        if name == "calendar", row["day"] == .string("today"), case .string(let start)? = row["range_start"], case .int(let total)? = row["total"] {
             AgentReadBadges.shared.note(name, "\(total) in day beginning " + start, dataRoot: dataRoot)
         }
-        if name == "reminders", row["includeCompleted"] == .bool(false),
+        if name == "reminders", row["include_completed"] == .bool(false),
            case .string(let start)? = row["due_start"],
            case .int(let due)? = row["today"]?.objectValue?["count"],
            case .int(let overdue)? = row["overdue"]?.objectValue?["count"] {

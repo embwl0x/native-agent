@@ -62,7 +62,6 @@ package struct WorkspaceOperation: Sendable {
     package let turn: Turn?
     package var previewing: Bool
     var readiness: AgentWorkspaceReadiness.Snapshot?
-    var readWorkCatalog: (@Sendable ([String: JSONValue]) async throws -> JSONValue)?
 
     init(ports: Binding, jobs: AgentJobStore, bodyField: BodyField?, turn: Turn?, previewing: Bool = false) {
         self.jobs = jobs

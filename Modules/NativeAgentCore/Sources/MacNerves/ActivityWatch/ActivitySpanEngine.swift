@@ -59,6 +59,7 @@ public struct ActivitySpanEngine: Sendable {
     public private(set) var isGated: Bool
     public private(set) var lastEmittedAt: Double
 
+    private var titles = ActivityPolicy.TitleFilter()
     private var lockedByLock = false
     private var lockedBySleep = false
     public init(policy: ActivityPolicy) {
@@ -70,11 +71,12 @@ public struct ActivitySpanEngine: Sendable {
 
     public mutating func updatePolicy(_ next: ActivityPolicy, at: Double) -> [ActivityStoreCommand] {
         policy = next
+        titles = .init()
         guard let span = openSpan else { return [] }
         if !next.allowsCapture(bundleID: span.bundleId) {
             return [closeCurrent(reason: .appChange, at: at)].compactMap { $0 }
         }
-        if span.titleRedacted != nil, !next.allowsTitleCapture(bundleID: span.bundleId) {
+        if span.titleRedacted != nil, !shouldReadTitle(bundleID: span.bundleId) {
             var commands: [ActivityStoreCommand] = []
             if let close = closeCurrent(reason: .windowChange, at: at) { commands.append(close) }
             commands.append(openNew(
@@ -90,8 +92,8 @@ public struct ActivitySpanEngine: Sendable {
         policy.allowsCapture(bundleID: bundleID)
     }
 
-    public func shouldReadTitle(bundleID: String) -> Bool {
-        policy.allowsTitleCapture(bundleID: bundleID)
+    mutating func shouldReadTitle(bundleID: String, under current: ActivityPolicy? = nil) -> Bool {
+        titles.allows(bundleID, under: current ?? policy)
     }
 
     public func startupReconcile() -> [ActivityStoreCommand] {
@@ -162,6 +164,7 @@ public struct ActivitySpanEngine: Sendable {
             return [closeCurrent(reason: .appChange, at: at)].compactMap { $0 }
         }
 
+        titles = .init()
         if openSpan?.pid == pid {
             return handleTouch(at: at)
         }
@@ -185,7 +188,7 @@ public struct ActivitySpanEngine: Sendable {
     private mutating func handleTitleChange(raw: String?, at: Double) -> [ActivityStoreCommand] {
         guard !isGated, let span = openSpan else { return [] }
 
-        guard policy.allowsTitleCapture(bundleID: span.bundleId) else {
+        guard shouldReadTitle(bundleID: span.bundleId) else {
             return handleTouch(at: at)
         }
 

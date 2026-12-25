@@ -12,7 +12,7 @@ struct StatusView: View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
             Label(entry.snapshot?.name ?? "NativeAgent", systemImage: "sparkle")
                 .font(NativeAgentFont.section)
-                .foregroundStyle(NativeAgentBrand.accentDeep)
+                .foregroundStyle(NativeAgentMaterial.answer)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
             Text(entry.status)

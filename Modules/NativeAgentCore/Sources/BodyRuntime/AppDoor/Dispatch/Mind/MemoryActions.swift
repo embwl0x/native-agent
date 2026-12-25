@@ -7,9 +7,9 @@ enum MemoryActions {}
 extension MemoryActions {
     static let innerStateActions: [ActionDescriptor] = {
         [
-            ActionDescriptor(InnerStateArgs.self, name: "inner_state",
+            ActionDescriptor(InnerStateArgs.self, name: "inner_state", answers: InnerStateAnswer.self,
                 run: { context, input in
-                    await context.client.impl_inner_state(input: input, surface: context.surface, turn: context.turn)
+                    try await context.client.impl_inner_state(input: input, surface: context.surface, turn: context.turn)
                 }, toolClass: .read, capabilities: [.toolCall],
                 description: """
         Read current feeling, mood, disposition, and body evidence before describing how you feel. \

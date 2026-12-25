@@ -1,20 +1,12 @@
-import UIKit
-// Blueprint: | `Haptics.swift` | Phone interaction and reply haptics scoped to capture state |
+import NativeAgentShared
+// Blueprint: | `Haptics.swift` | The phone's gate on `NativeAgentTick`: silent while the phone hears the user, and the ticks of a message sent and a reply finished |
 
 @MainActor
 enum Haptics {
-    static var isRecording: @MainActor () -> Bool = { false }
-    static func send() {
-        guard !isRecording(), !TalkModeController.shared.isPresented else { return }
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.prepare()
-        generator.impactOccurred()
+    static var isRecording: @MainActor () -> Bool = { false } {
+        didSet { NativeAgentTick.isHushed = isRecording }
     }
 
-    static func replyFinalized() {
-        guard !isRecording(), !TalkModeController.shared.isPresented else { return }
-        let generator = UIImpactFeedbackGenerator(style: .soft)
-        generator.prepare()
-        generator.impactOccurred()
-    }
+    static func send() { NativeAgentTick.light.play() }
+    static func replyFinalized() { NativeAgentTick.soft.play() }
 }

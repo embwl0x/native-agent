@@ -51,7 +51,7 @@ public enum StandingBotContinuity {
                 "id": .string(bot.sessionID), "title": .string(bot.name), "source": .string("bot"),
                 "threadKind": .string(ChatThreadKind.agent.rawValue),
                 "helperID": .string(bot.id.uuidString),
-                "createdAt": .string(ISO8601DateFormatter().string(from: bot.createdAt)),
+                "createdAt": .string(NativeTimestampFormat.plainZulu(bot.createdAt)),
                 "archived": .bool(false), "messageCount": .int(0),
                 ChatSessionIndexFile.transcriptGenerationKey: .int(0)
             ]
@@ -68,25 +68,16 @@ public enum StandingBotContinuity {
             let budget = options.tokenBudget ?? TurnTokenBudget(tokens: bot.budget.tokens)
             return try await holding(turn.with(\.standingBot, bot).with(\.tokenBudget, budget)) { turn in
             let run: @Sendable (Turn, ChatTurnWork) async throws -> BotTurnReply = { turn, work in
-            if let event = turn.botEventProvenance {
-                let source = event.source?.rawValue ?? "remote"
-                let envelope = TurnEnvelope(
-                    surface: source,
-                    verifiedChatId: event.verifiedChatID,
-                    verifiedUserId: event.verifiedUserID,
-                    declaredRemote: true)
-                return try await holding(turn.with(\.envelope, envelope)) { turn in
+                let origin: TurnEnvelope
+                if let event = turn.botEventProvenance {
+                    origin = TurnEnvelope(surface: event.source?.rawValue ?? "remote", verifiedChatId: event.verifiedChatID,
+                        verifiedUserId: event.verifiedUserID, declaredRemote: true)
+                } else { origin = turn.envelope ?? .native("helper:" + bot.id.uuidString) }
+                return try await holding(turn.with(\.envelope, origin)) { turn in
                     try await client.runStandingBot(bot, message: message, savedAdmission: options.savedAdmission,
                         attachments: attachments, fileAccess: fileAccess, runID: admitted ? turn.run : nil,
                         progress: progress, presentsReply: admitted, turn: turn, work: work)
                 }
-            }
-            let origin = turn.envelope ?? .native("helper:" + bot.id.uuidString)
-            return try await holding(turn.with(\.envelope, origin)) { turn in
-            try await client.runStandingBot(bot, message: message, savedAdmission: options.savedAdmission,
-                attachments: attachments, fileAccess: fileAccess, runID: admitted ? turn.run : nil,
-                progress: progress, presentsReply: admitted, turn: turn, work: work)
-            }
             }
             return try await holding(work.with(\.botAncestry, scope.entering(bot.id).ancestry).with(\.botOptions, options)) { work in
                 if admitted {
@@ -108,10 +99,7 @@ public enum StandingBotContinuity {
         case .waitingForApproval, .waitingOnPerson: .waiting
         }
         var response = ChatResponse(runId: runID, model: reply.model ?? "", output: reply.reply, sessionId: sessionID,
-            attachments: reply.artifacts.map {
-                MultimodalAttachment(type: $0.type ?? "file", base64: $0.base64 ?? "", mime: $0.mime ?? "application/octet-stream",
-                    name: $0.name, byteSize: $0.byteSize ?? 0, path: $0.path)
-            }, terminalState: state)
+            attachments: reply.artifacts.map(\.attachment), terminalState: state)
         response.runtimeStatus = reply.status.rawValue
         response.statusDetail = reply.detail
         response.pendingApprovalID = reply.approvalID

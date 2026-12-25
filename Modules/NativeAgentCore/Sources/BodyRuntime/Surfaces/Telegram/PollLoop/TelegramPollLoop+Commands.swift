@@ -8,7 +8,7 @@ import SenseCore
 
 extension TelegramPollLoop {
     func telegramTurn(message: TelegramMessage, session: String? = nil, run: String = UUID().uuidString,
-                      id: String = Turn.mintID()) -> Turn {
+                      id: String = Turn.mintID(), reading: TelegramMessage? = nil) -> Turn {
         var turn = Turn(dataRoot: dataRoot, id: id, run: run, session: session)
         turn.verifiedSessionID = session
         let sender = message.fromUserId.map(String.init)
@@ -18,6 +18,10 @@ extension TelegramPollLoop {
             deliveryRoute: .init(surface: "telegram", destinationId: String(message.chatId),
                 threadId: message.destination.threadId.map(String.init), requesterUserId: sender),
             senderIsNotOwner: sender != nil && owner != nil ? sender != owner : nil)
+        let source = reading ?? message
+        turn.messageAttribution = source.fromUserId == message.fromUserId && source.extras?.objectValue?["sender_chat"] == nil
+            ? .direct(turn.envelope, surface: "telegram", name: source.fromName)
+            : MessageAttribution(.unknown, relay: .init(surface: "telegram"), evidence: .unknown)
         return turn
     }
     func handleControlHandoff(update: TelegramUpdate, message: TelegramMessage, text: String,
@@ -32,28 +36,16 @@ extension TelegramPollLoop {
         await sendCommandReply(reply, kind: "control_handoff", update: update, message: message, text: text)
     }
 
-    func handleSlashCommand(
+    private func handleSlashCommand(
+        command: TelegramParsedSlashCommand?,
         update: TelegramUpdate,
         message: TelegramMessage,
         text: String,
         admissionReady: @Sendable () -> Void
     ) async -> Bool {
-        let turn = Turn(dataRoot: dataRoot).with(\.envelope, TurnEnvelope(surface: "telegram", verifiedChatId: String(message.chatId),
-            verifiedUserId: message.fromUserId.map(String.init), commandSignatureVerified: nil,
-            workIdentity: "telegram:command:\(botIdentity):\(update.updateId)"))
-        return await handleAdmittedSlashCommand(update: update, message: message, text: text, turn: turn,
-            admissionReady: admissionReady)
-    }
-
-    private func handleAdmittedSlashCommand(
-        update: TelegramUpdate, message: TelegramMessage, text: String, turn: Turn,
-        admissionReady: @Sendable () -> Void
-    ) async -> Bool {
-        guard text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") else {
-            return false
-        }
-
-        guard let parsed = TelegramCommandRegistry.parse(text: text) else {
+        let turn = telegramTurn(message: message).with(\.envelope, TurnEnvelope(surface: "telegram", verifiedChatId: String(message.chatId),
+            verifiedUserId: message.fromUserId.map(String.init), workIdentity: "telegram:command:\(botIdentity):\(update.updateId)"))
+        guard let parsed = command else {
             FileHandle.standardError.write(
                 Data("TelegramPollLoop: unsupported slash command for update \(update.updateId)\n".utf8)
             )
@@ -210,19 +202,19 @@ extension TelegramPollLoop {
         update: TelegramUpdate,
         message: TelegramMessage,
         text: String,
+        command: TelegramParsedSlashCommand?,
         updateInbox: TelegramUpdateInbox
     ) async {
         let loop = self
-        let command = TelegramCommandRegistry.parse(text: text)
-        let isStop = command?.definition.handler == .stop
-            || UserMessageIntentSignals.isControlHandoff(text)
+        let handoff = UserMessageIntentSignals.isControlHandoff(text)
+        let isStop = command?.definition.handler == .stop || handoff
         let admitted = await turnCoordinator.runCommandUntilAdmitted(destination: isStop ? nil : message.destination) { admissionReady in
             let transferred: Bool
             let requiresSender: Bool
             switch command?.definition.handler {
             case .help, .sessions, .provider, .brain, .tools: requiresSender = false
             case .persona where command?.args.isEmpty == true: requiresSender = false
-            case nil: requiresSender = UserMessageIntentSignals.isControlHandoff(text)
+            case nil: requiresSender = handoff
             default: requiresSender = true
             }
             if requiresSender, !loop.isAllowlistedControl(chatId: message.chatId, fromUserId: message.fromUserId) {
@@ -230,7 +222,7 @@ extension TelegramPollLoop {
                 await loop.sendCommandReply("This is the owner's control; your Telegram sender must be allowlisted.",
                     kind: "control_refused", update: update, message: message, text: text)
                 transferred = false
-            } else if UserMessageIntentSignals.isControlHandoff(text) {
+            } else if handoff {
                 await loop.handleControlHandoff(
                     update: update, message: message, text: text, admissionReady: admissionReady
                 )
@@ -248,23 +240,14 @@ extension TelegramPollLoop {
             } else {
                 if command?.definition.handler != .retry { admissionReady() }
                 transferred = await loop.handleSlashCommand(
-                    update: update, message: message, text: text, admissionReady: admissionReady
+                    command: command, update: update, message: message, text: text, admissionReady: admissionReady
                 )
             }
             guard !transferred else { return }
             _ = await loop.settleCompletedUpdate(update, updateInbox: updateInbox, message: message, text: text)
         }
         if !admitted {
-            await settle {
-                do {
-                    _ = try await updateInbox.transition(
-                        updateId: update.updateId, from: [.processing], to: .pending
-                    )
-                } catch {
-                    await loop.recordError(context: "command_admission_release", error: String(describing: error), update: update)
-                }
-                await loop.turnCoordinator.endUpdateProcessing(update.updateId)
-            }
+            _ = await loop.releaseClaimToPending(update, updateInbox: updateInbox, context: "command_admission_release")
         }
     }
 

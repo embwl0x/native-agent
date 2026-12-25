@@ -112,7 +112,7 @@ actor ChromeControlChannel {
             return ChromeControlRuntimeError.outcomeUnknown(
                 action: expectedAction.rawValue,
                 reason: error.localizedDescription,
-                remedy: (error as? ChromeControlRuntimeError)?.pauseRemedy
+                remedy: (error as? ChromeControlRuntimeError)?.transportRemedy
             )
         }
     }
@@ -123,6 +123,31 @@ actor ChromeControlChannel {
         label: "com.nativeagent.chromecontrol.write"
     )
     static let requestTimeout: Duration = .seconds(30)
+
+    private var documentReads = false
+
+    private func requestWindow(
+        _ action: ChromeControlEffect, _ payload: [String: JSONValue], deadline: ContinuousClock.Instant?
+    ) throws -> (payload: [String: JSONValue], end: ContinuousClock.Instant?) {
+        let now = ContinuousClock.now
+        switch action {
+        case .preview: return (payload, now + .seconds(2))
+        case .navigate, .snapshot, .look, .wait, .closeTab: break
+        default: return (payload, now + Self.requestTimeout)
+        }
+        if let deadline, deadline <= now {
+            throw ChromeControlRuntimeError.conversationContext("The time given ran out before Chrome was asked. Nothing was sent.")
+        }
+        if action == .closeTab {
+            let end = now + Self.requestTimeout
+            return (payload, min(deadline ?? end, end))
+        }
+        guard !documentReads else { return (payload, deadline) }
+        var wire = payload
+        wire["deadlineAtMs"] = .int(Int64(Date().timeIntervalSince1970 * 1_000 + Self.requestTimeout / .milliseconds(1)))
+        return (wire, deadline)
+    }
+
     private let onReloadFailure: @Sendable (String, String) -> Void
     private var readTask: Task<Void, Never>?
     private var driverTask: Task<Void, Never>?
@@ -149,6 +174,7 @@ actor ChromeControlChannel {
     private let onCaptureFailure: @Sendable (Int64, String, Date) -> Void
     private let onTabReleased: @Sendable (JSONValue) async -> Void
     private let onActiveTabChanged: @Sendable (JSONValue) async -> Void
+    private let onWallsChanged: @Sendable (Set<String>) async -> Void
     private struct PageObserver {
         let tabID: Int64
         let host: String
@@ -163,6 +189,7 @@ actor ChromeControlChannel {
          onCaptureFailure: @escaping @Sendable (Int64, String, Date) -> Void = { _, _, _ in },
          onTabReleased: @escaping @Sendable (JSONValue) async -> Void = { _ in },
          onActiveTabChanged: @escaping @Sendable (JSONValue) async -> Void = { _ in },
+         onWallsChanged: @escaping @Sendable (Set<String>) async -> Void = { _ in },
          onDisconnect: @escaping @Sendable () -> Void = {}) {
         socket = ChromeSocketHandle(descriptor: descriptor)
         tabInventory = Mutex(TabInventory(rows: previousTabs))
@@ -170,6 +197,7 @@ actor ChromeControlChannel {
         self.onCaptureFailure = onCaptureFailure
         self.onTabReleased = onTabReleased
         self.onActiveTabChanged = onActiveTabChanged
+        self.onWallsChanged = onWallsChanged
         self.onDisconnect = onDisconnect
     }
 
@@ -212,13 +240,14 @@ actor ChromeControlChannel {
         guard !closed, socket.isOpen else {
             throw ChromeControlRuntimeError.disconnected
         }
+        let window = try requestWindow(action, payload, deadline: context.deadline)
         let id = UUID().uuidString.lowercased()
         let envelope = JSONValue.object([
             "version": .int(1),
             "type": .string("request"),
             "id": .string(id),
             "action": .string(action.rawValue),
-            "payload": .object(payload),
+            "payload": .object(window.payload),
         ])
         let data = try envelope.serializedData(pretty: false)
         let dispatch = ChromeRequestDispatch()
@@ -227,15 +256,12 @@ actor ChromeControlChannel {
         defer { if case let (watch, id)? = watched { watch.detach(id) } }
         return try await withTaskCancellationHandler {
             let timeout: Task<Void, Never>?
-            if action == .navigate || action == .snapshot || action == .look {
-                timeout = nil
-            } else {
-                let budget: Duration = action == .preview ? .seconds(2) : Self.requestTimeout
+            if let end = window.end {
                 timeout = Task { [weak self] in
-                    do { try await Task.sleep(for: budget) } catch { return }
+                    do { try await Task.sleep(until: end, clock: .continuous) } catch { return }
                     await self?.timeoutRequest(id, context: context)
                 }
-            }
+            } else { timeout = nil }
             pending[id] = Pending(
                 expectedAction: action,
                 tabID: { if case .int(let id)? = payload["tabId"] { id } else { nil } }(),
@@ -285,14 +311,15 @@ actor ChromeControlChannel {
         actionDriver = nil
         let yielded = pending.filter { $0.value.driver?.handedBack == true }
         for (id, row) in yielded {
-            if row.dispatch.cancel() {
+            let dispatched = row.dispatch.cancel()
+            if dispatched {
                 cancelAction(id, context: context)
-                continue
+                if row.expectedAction != .navigate { continue }
             }
             pending.removeValue(forKey: id)
             row.timeout?.cancel()
             complete(row.response, .success(Self.driverTakeoverResult(
-                action: row.expectedAction, payload: row.targetReceipt, dispatched: false, context: context)))
+                action: row.expectedAction, payload: row.targetReceipt, dispatched: dispatched, context: context)))
         }
     }
 
@@ -352,6 +379,11 @@ actor ChromeControlChannel {
         return host == "*" || URL(string: url)?.host?.lowercased() == host.lowercased()
     }
 
+    private func retainWhole(_ snapshot: [String: JSONValue], tabID: Int64) {
+        guard ChromePageView.isWhole(snapshot), snapshotMatchesCurrentPage(.object(snapshot), tabID: tabID) else { return }
+        pageSnapshots[tabID] = .object(snapshot)
+    }
+
     private func invalidatePageSnapshot(tabID: Int64) {
         pageSnapshots.removeValue(forKey: tabID)
         for id in Array(pending.keys) where pending[id]?.tabID == tabID {
@@ -400,29 +432,23 @@ actor ChromeControlChannel {
         }
         pending.removeValue(forKey: id)
         row.timeout?.cancel()
-        if !ok, row.driver?.handedBack == true {
+        if row.driver?.handedBack == true {
+            var receipt = row.targetReceipt
+            if case .object(let result)? = object["result"] { receipt.merge(result) { _, new in new } }
             complete(row.response, .success(Self.driverTakeoverResult(
-                action: row.expectedAction, payload: row.targetReceipt, dispatched: true, context: context)))
+                action: row.expectedAction, payload: receipt, dispatched: true, context: context)))
             yieldInvalidDriver(context: context)
             return
         }
         if ok {
-            if row.driver?.handedBack == true {
-                var receipt = row.targetReceipt
-                if case .object(let result)? = object["result"] { receipt.merge(result) { _, new in new } }
-                complete(row.response, .success(Self.driverTakeoverResult(
-                    action: row.expectedAction, payload: receipt, dispatched: true, context: context)))
-                yieldInvalidDriver(context: context)
-                return
-            }
             if row.expectedAction != .preview, case .object(let result)? = object["result"] {
-                if row.expectedAction == .attach {
-                    let tabs: [JSONValue] = if case .array(let values)? = result["tabs"] { values } else { [] }
-                    guard let rebuilt = ChromeConversationTab.inventory(tabs, previous: ownTabs) else {
+                if row.expectedAction == .attach, let inventory = result["tabs"] {
+                    guard case .array(let tabs) = inventory, let rebuilt = ChromeConversationTab.inventory(tabs, previous: ownTabs) else {
                         complete(row.response, .failure(ChromeControlRuntimeError.invalidResponse))
                         connectionEnded(error: ChromeControlRuntimeError.invalidResponse)
                         return
                     }
+                    documentReads = result["capabilities"]?.arrayValue?.contains(.string("reads.document")) == true
                     replaceTabs(rebuilt)
                 }
                 if case .int(let tabID)? = result["tabId"] {
@@ -437,46 +463,61 @@ actor ChromeControlChannel {
                         }
                         if row.expectedAction == .snapshot {
                             if result["format"] == .string("jpeg") || result["nodes"] == nil { pageSnapshots.removeValue(forKey: tabID) }
-                            else if row.mayPublishPage, snapshotMatchesCurrentPage(.object(result), tabID: tabID) {
-                                pageSnapshots[tabID] = .object(result)
-                            }
+                            else if row.mayPublishPage { retainWhole(result, tabID: tabID) }
+                        } else if row.expectedAction == .wait, row.mayPublishPage, case .object(let page)? = result["page"], page["nodes"] != nil {
+                            retainWhole(page, tabID: tabID)
                         }
                     }
                 }
             }
             complete(row.response, .success(value))
         } else {
-            let code: String
-            let message: String
-            if case .object(let errorObject)? = object["error"],
-               case .string(let detail)? = errorObject["message"] {
-                message = detail
-                if case .string(let value)? = errorObject["code"] {
-                    code = value
-                } else {
-                    code = "extension_rejected"
-                }
-            } else {
-                code = "extension_rejected"
-                message = "Chrome control action failed."
+            let refused = object["error"]?.objectValue
+            let code = refused?["code"]?.stringValue ?? "extension_rejected"
+            let message = refused?["message"]?.stringValue ?? "Chrome control action failed."
+            if ["node_stale", "snapshot_stale"].contains(code),
+               row.expectedAction.rawValue.hasPrefix("page.element.") || row.expectedAction == .scroll,
+               let tab = row.tabID, case .int(let sequence)? = row.targetReceipt["expectedUserSequence"] {
+                var result: [String: JSONValue] = ["tabId": .int(tab), "userSequence": .int(sequence),
+                    "outcome": .string("refused"), "verification": .string("not_verified")]
+                var receipt = result
+                receipt["id"] = .string(id)
+                receipt["action"] = .string(row.expectedAction.rawValue.components(separatedBy: ".").last ?? row.expectedAction.rawValue)
+                receipt["snapshotId"] = row.targetReceipt["snapshotId"]
+                receipt["nodeId"] = row.targetReceipt["nodeId"] ?? row.targetReceipt["targetNodeId"]
+                result["receipt"] = .object(receipt)
+                result["error"] = object["error"]
+                result["dispatched"] = .bool(false)
+                complete(row.response, .success(.object(["result": .object(result)])))
+                return
             }
+            let failure: ChromeControlRuntimeError = code == "read_time_ran_out"
+                ? .readRanOut(message, stages: refused?["details"]?.objectValue ?? [:])
+                : .extensionRejected(code: code, message: message)
             if code == "tab_not_owned", let tabID = row.tabID {
                 ownTabs.removeValue(forKey: tabID)
-                endPageObservers(tabID: tabID, error: ChromeControlRuntimeError.extensionRejected(code: code, message: message))
+                endPageObservers(tabID: tabID, error: failure)
             }
             if row.expectedAction == .snapshot, case .int(let tabID)? = row.targetReceipt["tabId"] {
                 onCaptureFailure(tabID, "\(code): \(message)", Date())
             }
-            complete(row.response, .failure(ChromeControlRuntimeError.extensionRejected(
-                code: code,
-                message: message
-            )))
+            complete(row.response, .failure(failure))
         }
     }
 
     private func applyEvent(_ object: [String: JSONValue], context: MacOperationContext) async {
         if object["event"] == .string("active_tab.changed") {
             if !closed, let payload = object["payload"] { await onActiveTabChanged(payload) }
+            return
+        }
+        if object["event"] == .string("walls.changed") {
+            guard !closed, case .array(let ids)? = object["payload"]?.objectValue?["walls"] else { return }
+            var standing = Set<String>()
+            for id in ids {
+                guard case .string(let value) = id, !value.isEmpty else { return }
+                standing.insert(value)
+            }
+            await onWallsChanged(standing)
             return
         }
         if object["event"] == .string("extension.reload_failed"),
@@ -520,11 +561,11 @@ actor ChromeControlChannel {
             let error = ChromeControlRuntimeError.extensionRejected(code: "tab_not_owned", message: message)
             endPageObservers(tabID: tabID, error: error)
             if event == "tab.yielded" { await onTabReleased(released) }
-            let interrupted = pending.filter { $0.value.tabID == tabID && $0.value.expectedAction != .closeTab }
+            let interrupted = pending.filter { $0.value.tabID == tabID && ![.closeTab, .handOver].contains($0.value.expectedAction) }
             for (id, row) in interrupted {
                 if row.dispatch.cancel() {
                     cancelAction(id, context: context)
-                    continue
+                    if row.expectedAction.mayChangeExternalState && row.expectedAction != .navigate { continue }
                 }
                 pending.removeValue(forKey: id); row.timeout?.cancel()
                 complete(row.response, .failure(row.unconfirmedFailure(error)))
@@ -599,7 +640,7 @@ actor ChromeControlChannel {
     private func cancelAction(_ id: String, context: MacOperationContext) {
         let cancellation = JSONValue.object([
             "version": .int(1), "type": .string("event"), "event": .string("action.cancel"),
-            "occurredAt": .string(ISO8601DateFormatter().string(from: Date())),
+            "occurredAt": .string(NativeTimestampFormat.plainZulu(Date())),
             "payload": .object(["requestId": .string(id)]),
         ])
         if let data = try? cancellation.serializedData(pretty: false) { enqueueWrite(data, context: context) { _ in } }

@@ -10,7 +10,7 @@ extension AppModel {
 
     func requestChatStop(session: String, turn: String?) async {
         do {
-            switch try await chatAct(.stop(session: session, expectedTurn: turn)) {
+            switch try await checkedFaceAct(.stop(session: session, expectedTurn: turn)) {
             case .acknowledged: break
             case .result(.string(let words)): systemToasts.push(info: words)
             default: throw chatProtocolFailure("a Stop acknowledgement.")

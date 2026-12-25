@@ -66,7 +66,7 @@ public final class ConnectorReadiness: Sendable {
             slackPolicy = snapshot.2
             publishSettings()
         }
-        await refreshFace()
+        await refreshFace("accounts", "secrets")
         return snapshot.0
     }
 
@@ -74,14 +74,15 @@ public final class ConnectorReadiness: Sendable {
         let store = EKEventStore()
         defer { withExtendedLifetime(store) {} }
         let pending = Mutex<ContinuousClock.Instant?>(nil)
+        let watchChanges: [Notification.Name] = [.EKEventStoreChanged, .NSSystemClockDidChange, .NSSystemTimeZoneDidChange]
         await EventDeadlinePhysiology.refreshOnChanges(paths: [ConnectorOAuthRegistry.connectorRegistryPath(root: root),
             ConnectorActionReceipt.receiptsPath(root: root), TransportAllowlist.slackMetadataPath(dataRoot: root)] +
             ["telegram/config.json", "research/config.json", "slack/config.json", "slack/state.json",
              "slack", "connectors/slack/save_intent.json", "connectors/workspaces.json"].map { root.appendingPathComponent($0) },
             stores: [.keyring],
-            notifications: [NSApplication.didBecomeActiveNotification, .NSSystemClockDidChange, .EKEventStoreChanged],
+            notifications: [NSApplication.didBecomeActiveNotification] + watchChanges,
             notificationReceived: { name in
-                guard name == .EKEventStoreChanged else { return }
+                guard watchChanges.contains(name) else { return }
                 let received = ContinuousClock.now
                 pending.withLock { $0 = max($0 ?? received, received) }
             },
@@ -106,7 +107,7 @@ public final class ConnectorReadiness: Sendable {
                 return rows
             }
         }
-        await refreshFace()
+        await refreshFace("accounts")
         let checked = await refresh()
         let confirmed = try checked.get().first { $0.id == updated.id }
         return confirmed?.enabled == enabled ? confirmed : nil
@@ -114,22 +115,13 @@ public final class ConnectorReadiness: Sendable {
     public static func connectorRowWithRuntimeOverlay(
         _ row: [String: JSONValue],
         root: URL,
-        platform: AppConnectorStatusPlatform,
-        proof: [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)]? = nil
+        platform: AppConnectorStatusPlatform
     ) -> [String: JSONValue] {
         guard let id = row["id"]?.stringValue.map(ConnectorOAuthRegistry.normalizedConnectorID), !id.isEmpty else {
             return row
         }
-        let proofs = Result { try proof ?? ConnectorProofLedger.latestByConnector(root: root) }
-        if case .failure(let error) = proofs, id != "slack" {
-            var unavailable = row
-            unavailable["healthStatus"] = .string("unavailable")
-            unavailable["healthError"] = .string(error.localizedDescription)
-            return unavailable
-        }
         var out = row
         out["id"] = .string(id)
-        out.removeValue(forKey: ConnectorHealthDecay.proofSourceKey)
         if out["name"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             out["name"] = .string(defaultConnectorName(id))
         }
@@ -181,24 +173,11 @@ public final class ConnectorReadiness: Sendable {
         }
 
         if id == "calendar" {
-            switch platform.calendarEventKitReadState() {
-            case "ready":
-                out["enabled"] = .bool(true)
-                out["authState"] = .string("connected")
-                out["healthStatus"] = .string("ok")
-            case "probe_needed":
-                out["enabled"] = .bool(false)
-                out["authState"] = .string("not_required")
-                out["healthStatus"] = .string("probe_needed")
-            case "needs_permission":
-                out["enabled"] = .bool(false)
-                out["authState"] = .string("not_required")
-                out["healthStatus"] = .string("needs_permission")
-            default:
-                out["enabled"] = .bool(false)
-                out["authState"] = .string("not_required")
-                out["healthStatus"] = .string("unknown")
-            }
+            let access = LocalPIMConnectorActions.currentEventKitAuthorization(for: .event)
+            let ready = access == .granted
+            out["enabled"] = .bool(ready)
+            out["authState"] = .string(ready ? "connected" : "not_required")
+            out["healthStatus"] = .string(ready ? "ok" : access.readState)
             return out
         }
 
@@ -238,31 +217,25 @@ public final class ConnectorReadiness: Sendable {
                     "The saved Slack credential does not read (\(error.localizedDescription)). Disconnect Slack, then connect it again.")
                 return out
             }
-            if case .failure(let error) = proofs {
-                out["healthStatus"] = .string("unavailable")
-                out["healthError"] = .string(error.localizedDescription)
-                return out
-            }
+            applySlackRuntimeStateFeed(to: &out, root: root, platform: platform)
             if token {
-                if case .success(let checked) = proofs { markCredentialProof(&out, proof: checked) }
-            } else {
-                if existingAuth != "connected_unverified" && existingHealth != "needs_probe" {
-                    out["authState"] = .string("not_connected")
-                    if existingHealth == nil || existingHealth == "ok" || existingHealth == "ready" || existingHealth == "connected" {
-                        out["healthStatus"] = .string("needs_auth")
-                    }
+                do {
+                    let outcome = try ConnectorProofLedger.latest(for: id, root: root)
+                    ConnectorHealthDecay.apply(to: &out, outcome: outcome, now: Date())
+                } catch {
+                    out["authState"] = .string("configured")
+                    out["healthStatus"] = .string("unavailable")
+                    out["lastCheckedAt"] = .null
+                    out["runtimeDetail"] = .string([error.localizedDescription, out["runtimeDetail"]?.stringValue].compactMap { $0 }.joined(separator: " "))
+                }
+            } else if existingAuth != "connected_unverified" && existingHealth != "needs_probe" {
+                out["authState"] = .string("not_connected")
+                if existingHealth == nil || existingHealth == "ok" || existingHealth == "ready" || existingHealth == "connected" {
+                    out["healthStatus"] = .string("needs_auth")
                 }
             }
-            applySlackRuntimeStateFeed(to: &out, root: root, platform: platform)
         }
         return out
-    }
-
-    public static func markCredentialProof(_ row: inout [String: JSONValue], proof: [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)]) {
-        row[ConnectorHealthDecay.proofSourceKey] =
-            .string(ConnectorHealthDecay.credentialProofSource)
-        let family = ConnectorProofLedger.canonicalID(row["id"]?.stringValue ?? "")
-        row = ConnectorHealthDecay.apply(to: row, outcome: proof[family], now: Date())
     }
 
     public static func applySlackRuntimeStateFeed(
@@ -342,9 +315,8 @@ public final class ConnectorReadiness: Sendable {
 
     public static func checkedConnectorRecords(root: URL, platform: AppConnectorStatusPlatform) throws -> [ConnectorRecord] {
         let current = try ConnectorOAuthRegistry.readRegistry(at: ConnectorOAuthRegistry.connectorRegistryPath(root: root))
-        let proof = try ConnectorProofLedger.latestByConnector(root: root)
         let rows = current.map {
-            connectorRowWithRuntimeOverlay($0, root: root, platform: platform, proof: proof)
+            connectorRowWithRuntimeOverlay($0, root: root, platform: platform)
         }
         return try JSONValue.array(rows.map { .object($0) }).decoded(as: [ConnectorRecord].self)
     }

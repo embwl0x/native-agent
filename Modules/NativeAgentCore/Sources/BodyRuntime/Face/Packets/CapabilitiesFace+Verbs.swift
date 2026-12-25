@@ -9,9 +9,7 @@ import DeskCore
 
 @MainActor
 extension CapabilitiesFace {
-    static func checkTrust(_ engine: NativeAgentEngine, id: String) throws -> HostVerbEffect {
-        guard engine.trust.capabilitySummaryError == nil,
-              engine.trust.capabilitySummary?.records.contains(where: { $0.id == id }) == true else { throw stale() }
+    static func checkTrust(_ engine: NativeAgentEngine, id: String) -> HostVerbEffect {
         return {
             let result = try await engine.trust.checkCapabilityTrust(id: id)
             return "\(result.name ?? result.id): \(result.trustTier). " + result.reasons.joined(separator: " ")
@@ -21,13 +19,14 @@ extension CapabilitiesFace {
     static func connectorDryRun(_ engine: NativeAgentEngine, id: String) throws -> HostVerbEffect {
         guard let record = engine.connectors.actions?.actions.first(where: { $0.id == id }) else { throw stale() }
         guard record.dryRunAvailable != false else {
-            throw PartCallError(code: "dry_run_unavailable", message: "Dry run is unavailable for this connector action.")
+            throw PartCallError(code: "dry_run_unavailable", message: "I can't preview this action.")
         }
         return {
             let receipt = try await engine.runConnectorAction(id: id, dryRun: true,
                 origin: "mac_ui:connector_action:" + id, platform: engine.ports.connectorActions(engine))
             _ = try await engine.connectors.refreshActions()
-            return "\(record.name): \(receipt.status)."
+            let title = record.userTitle ?? CapabilityRecord.sentenceCase(record.name)
+            return "\(title) · \(outcome(receipt.status))"
         }
     }
 
@@ -35,13 +34,14 @@ extension CapabilitiesFace {
         guard let record = engine.tools.nativeActions.first(where: { $0.id == id }) else { throw stale() }
         return {
             let receipt = try await engine.tools.runNativeAction(record, dryRun: dryRun, trust: engine.trust, browser: engine.ports.browserRoutes)
-            return "\(record.name): \(receipt.status)" + (receipt.detail.map { ": " + $0 } ?? ".")
+            let title = CapabilityRecord.sentenceCase(record.name)
+            return "\(title) · \(outcome(receipt.status))" + (receipt.detail.map { ". " + $0 } ?? "")
         }
     }
 
     static func previewBrowser(_ engine: NativeAgentEngine) async throws -> String? {
         let run = try await engine.tools.previewBrowser(using: engine.ports.browserRoutes)
-        return "Browser dry run: \(run.status) · \(run.url ?? "URL unavailable")."
+        return [outcome(run.status), run.url].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func cancelBrowser(_ engine: NativeAgentEngine, id: String) throws -> HostVerbEffect {
@@ -49,13 +49,13 @@ extension CapabilitiesFace {
         return {
             let run = try await engine.ports.browserRoutes.cancelBrowserRun(id: id, dataRoot: engine.dataRoot)
             _ = await engine.tools.refreshNativePower()
-            return "Browser run: \(run.status)."
+            return "Browsing · \(outcome(run.status))"
         }
     }
 
     static func refreshTools(_ engine: NativeAgentEngine) async throws -> String? {
-        _ = try await engine.tools.loadCatalog()
-        return "The tools were read again."
+        let count = try await engine.tools.loadCatalog().tools.count
+        return "I checked what I can do in chat (\(count) actions)."
     }
 
     static func buildSkill(_ engine: NativeAgentEngine) throws -> HostVerbEffect {
@@ -64,10 +64,10 @@ extension CapabilitiesFace {
     }
 
     static func switchSense(id: String, version: Int?, on: Bool?, byPerson: Bool) async throws -> HostVerbEffect {
-        guard let turnsOn = on else { throw PartCallError(code: "bad_value", message: "A sense switch takes on or off; nothing changed.") }
+        guard let turnsOn = on else { throw PartCallError(code: "bad_value", message: "Choose Turn on or Turn off. I haven't changed anything.") }
         let (registry, record) = try await sense(id, version: version)
         guard record.status != .draft else {
-            throw PartCallError(code: "not_ready", message: "This sense is not ready yet; nothing changed.")
+            throw PartCallError(code: "not_ready", message: "I'm still learning how to read this. I haven't changed anything.")
         }
         return {
             let saved = try await registry.setStatus(id: record.id, version: record.version, status: turnsOn ? .on : .off,
@@ -79,12 +79,12 @@ extension CapabilitiesFace {
     static func shareSense(_ engine: NativeAgentEngine, id: String, version: Int?) async throws -> HostVerbEffect {
         let (registry, record) = try await sense(id, version: version)
         guard record.language != .native else {
-            throw PartCallError(code: "not_shareable", message: "Built-in native code cannot be shared as a portable sense.")
+            throw PartCallError(code: "not_shareable", message: "I can't share this reader because it's part of the app.")
         }
         let mac = try host(engine)
         return {
             guard let destination = try await mac.chooseSenseDestination(name: record.id + ".sense.json") else {
-                return "No place was chosen; nothing was shared."
+                return "I didn't share anything."
             }
             try await registry.exportBundle(id: record.id, version: record.version, digest: record.candidateDigest, to: destination)
             return "Shared " + record.corner.surfaceName + " to " + destination.path + "."
@@ -94,7 +94,7 @@ extension CapabilitiesFace {
     private static func sense(_ id: String, version: Int?) async throws -> (FileSenseRegistry, SenseRecord) {
         guard let version else { throw stale() }
         guard let registry = SensesHub.shared.registry else {
-            throw PartCallError(code: "senses_unavailable", message: "Senses are not connected yet; nothing changed.")
+            throw PartCallError(code: "senses_unavailable", message: "I can't reach my readers yet. I haven't changed anything.")
         }
         guard let record = try await SensesHub.shared.presentationRecords().0.first(where: { $0.id == id && $0.version == version }) else {
             throw stale()
@@ -111,11 +111,11 @@ extension CapabilitiesFace {
         }
         guard tool.reviewedKeepDigest != nil || (tool.candidateDigest ?? tool.codeFingerprint) == nil
             && tool.activePath.map({ URL(fileURLWithPath: $0).pathExtension == "md" }) == true else {
-            throw PartCallError(code: "version_unread", message: "Read Capabilities again before approving this ability.")
+            throw PartCallError(code: "version_unread", message: "Reopen Capabilities to check the version before approving.")
         }
         return {
             let updated = try await tools.keep(id: tool.id, version: tool.reviewedKeepDigest, byPerson: byPerson, turn: turn)
-            guard try await tools.refreshAuthored(confirming: updated.id, status: "active") else {
+            guard updated.status == "active" else {
                 throw PartCallError(code: "unconfirmed", message: "Approving \(tool.name) could not be confirmed after reading it again.")
             }
             return tool.name + " is approved and on."
@@ -127,7 +127,7 @@ extension CapabilitiesFace {
         guard let tool = tools.authored.first(where: { $0.id == id }) else { throw stale() }
         return {
             let updated = try await tools.switchOff(id: tool.id, reason: "Switched off from NativeAgent.", byPerson: byPerson, turn: turn)
-            guard try await tools.refreshAuthored(confirming: updated.id, status: "disabled") else {
+            guard updated.status == "disabled" else {
                 throw PartCallError(code: "unconfirmed", message: "Turning \(tool.name) off could not be confirmed after reading it again.")
             }
             return tool.name + " is off."
@@ -136,12 +136,12 @@ extension CapabilitiesFace {
 
     private static func host(_ engine: NativeAgentEngine) throws -> any CapabilitiesFaceHost {
         guard let host = engine.ports.appTools(SecurityCenter(dataRoot: engine.dataRoot), false, engine).quietHost() as? any CapabilitiesFaceHost else {
-            throw PartCallError(code: "unavailable", message: "The Mac's Capabilities controls are unavailable; nothing was done.")
+            throw PartCallError(code: "unavailable", message: "I can't reach Capabilities on the Mac. I haven't changed anything.")
         }
         return host
     }
 
     private static func stale() -> PartCallError {
-        .init(code: "stale_action", message: "This capability action is no longer available. Read Capabilities again before acting.")
+        .init(code: "stale_action", message: "This has changed. Reopen Capabilities to see what's available.")
     }
 }

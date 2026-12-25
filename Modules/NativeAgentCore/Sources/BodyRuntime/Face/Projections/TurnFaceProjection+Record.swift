@@ -8,7 +8,7 @@ extension TurnFaceProjection {
 
     func record(turn: String) -> TurnRecord? { records[turn] }
 
-    func note(_ face: TurnFace, clock: TurnRecord.Clock?, at now: Date) {
+    func note(_ face: TurnFace, doing: String?, clock: TurnRecord.Clock?, at now: Date) {
         listenForSettlements()
         let session = face.sessionID
         guard let turn = face.turnID, !turn.isEmpty else {
@@ -18,7 +18,7 @@ extension TurnFaceProjection {
         if let earlier = recordedTurn[session], earlier != turn { settleTurn(earlier, at: now) }
         recordedTurn[session] = turn
         let prior = records[turn] ?? TurnRecord(turn: turn, session: session, at: now)
-        keep(prior.folded(face, clock: clock, at: now), prior: records[turn], at: now)
+        keep(prior.folded(face, doing: doing, clock: clock, at: now), prior: records[turn], at: now)
     }
 
     func settleRecord(of session: String, at now: Date) {

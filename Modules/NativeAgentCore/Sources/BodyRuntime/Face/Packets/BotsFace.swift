@@ -3,7 +3,7 @@ import SenseCore
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `BotsFace.swift` | Helpers rows and brief document bodies from the helper owner; Run once and Paused call their owners |
+// Blueprint: | `BotsFace.swift` | Helper schedule and standing for the index, details and brief for the thread and phone; Run once and Paused call their owners |
 
 enum BotsFace {
     static func isDocument(_ item: String) -> Bool {
@@ -40,7 +40,7 @@ enum BotsFace {
             let owner = engine.contactThreads, transcripts = engine.transcripts
             return (problem: owner.helpersRefreshError, loaded: owner.helpersLoaded, unattended: owner.helpersUnattended,
                     records: owner.helpers, indexProblem: transcripts.sessionIndexError, indexLoaded: transcripts.hasLoadedSessionIndex,
-                    sessions: transcripts.sessions)
+                    sessions: transcripts.sessions, accounts: engine.providers.connections)
         }
         if let problem = state.problem {
             throw PartCallError(code: "helpers_unavailable", message: problem)
@@ -51,40 +51,53 @@ enum BotsFace {
         let records = state.records
         let indexProblem = state.indexProblem ?? (state.indexLoaded ? nil : "The conversation index is still being read.")
         let sessions = indexProblem == nil ? Set(state.sessions.map(\.id)) : []
+        let models: [String: [String: String]] = Dictionary(state.accounts.map { account in
+            (account.provider_id, Dictionary(account.models.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first }))
+        }, uniquingKeysWith: { first, _ in first })
         var sections: [PartFace.Section] = []
         for record in records {
-            sections += helper(record, sessions: sessions, indexProblem: indexProblem)
+            sections += helper(record, sessions: sessions, indexProblem: indexProblem, models: models)
         }
         let count = records.count
         var line = count == 0 ? "No helpers yet." : "\(count) \(count == 1 ? "helper" : "helpers")."
-        if !unattended { line += " Scheduled and event runs are off." }
         let missed = records.filter { $0.missed != nil }.count
         if missed > 0 { line += " \(missed) \(missed == 1 ? "helper has" : "helpers have") a missed run." }
         var notes: [PartFace.Row] = []
-        if !unattended { notes.append(.init(id: "unattended", title: BotsShelfUnattended.pageLine, tone: .attention)) }
-        notes.append(.init(id: "make-or-change", title: "To make a helper or change one, tell me in chat."))
+        if !unattended { notes.append(.init(id: "unattended", title: BotsShelfUnattended.pageLine)) }
+        notes.append(.init(id: "make-or-change", title: count == 0
+            ? "Tell me what you want done and when, and I'll make a helper for it." : "To change a helper or make another, tell me."))
         sections.append(.init(id: "helpers-note", style: .note, rows: notes))
         return (.init(title: "Helpers", line: line, sections: sections), epoch)
     }
 
-    private static func helper(_ record: BotsShelfRecord, sessions: Set<String>, indexProblem: String?) -> [PartFace.Section] {
+    private static func helper(_ record: BotsShelfRecord, sessions: Set<String>, indexProblem: String?,
+                               models: [String: [String: String]]) -> [PartFace.Section] {
         let bot = record.definition, id = bot.id.uuidString
         let issue = record.modelChoiceIssue ?? bot.modelChoiceProblem
         let conversation = sessions.contains(bot.sessionID)
-        var detail: [String] = []
+        var detail = [modelLine(bot, choice: record.choice, models: models)]
         if let issue { detail.append(issue + " Tell me in chat to change this helper.") }
-        if let issue = record.runReadIssue { detail.append(issue) }
-        detail.append(modelLine(bot, following: record.followingModel))
-        if record.scheduleLine != record.statusWord { detail.append(timingLine(record.scheduleLine)) }
+        let standing = record.standing
+        var summary = [timingLine(record.scheduleLine)]
+        if bot.canPause && (bot.paused || record.needsModelChoice || !record.unattendedAllowed) {
+            summary.insert(timingLine(record.cadence), at: 0)
+        }
+        if let issue = record.runReadIssue { summary.append(issue) }
+        if let latest = standing.latest, latest.asked == true, latest.runtimeStatus != .completed {
+            summary.append("Last message · " + runWord(latest.runtimeStatus))
+        }
+        if let line = standing.line { summary.append(line) }
+        else if standing.newest == nil, record.runReadIssue == nil { summary.append("No runs yet.") }
+        if !standing.missing.isEmpty { detail.append("Still missing: " + standing.missing.joined(separator: " · ")) }
         if let indexProblem { detail.append(indexProblem) }
-        else if !conversation { detail.append("No conversation yet — Run once, or tell me in chat.") }
         var rows: [PartFace.Row] = [
-            .init(id: id, title: bot.name, detail: detail.joined(separator: "\n"), value: record.statusWord,
+            .init(id: id, title: bot.name, detail: summary.joined(separator: "\n"), value: record.statusWord,
                 at: record.running ? record.startedAt.map { NativeTimestampFormat.plainZulu($0) } : nil,
                 symbol: bot.eventTrigger != nil ? "bolt" : bot.cadence == .manual ? "wrench.and.screwdriver" : "clock",
-                tone: record.running ? .live : issue != nil || indexProblem != nil ? .attention : tone(record.status),
+                tone: tone(record.status),
                 open: issue == nil && conversation ? "chat:" + bot.sessionID : nil,
-                actions: [.init(id: "bot.run_once", label: "Run once", role: .primary, call: PartFace.Call("bots.check", ["id": .string(id)]))])
+                actions: [.init(id: "bot.run_once", label: "Run once", role: .primary, call: PartFace.Call("bots.check", ["id": .string(id)]))]),
+            .init(id: id + "/model", title: "Model", detail: detail.joined(separator: "\n"))
         ]
         if bot.canPause {
             rows.append(.init(id: id + "/paused", title: "Paused", detail: "Holds its scheduled and event runs; Run once still works.",
@@ -94,31 +107,12 @@ enum BotsFace {
         if let missed = record.missed {
             rows.append(.init(id: id + "/missed", title: "Missed run", detail: missed.words, at: NativeTimestampFormat.plainZulu(missed.dueAt), tone: .attention))
         }
-        let runs = record.sortedEntries.prefix(5).map { entry -> PartFace.Row in
-            let incomplete = entry.completedWithIncompleteCoverage
-            var words = ["Took " + String(format: "%.1f", entry.spend.seconds) + " s" + (entry.model.map { " on " + $0 } ?? "; model not recorded") + "."]
-            if let cause = entry.statusDetail { words.append(cause) }
-            if incomplete {
-                words += entry.uncertainties.filter { $0 != entry.statusDetail }
-            } else if entry.statusDetail == nil, entry.runtimeStatus != .completed {
-                words.append(entry.uncertainties.isEmpty ? "Cause not recorded." : entry.uncertainties.joined(separator: " · "))
-            }
-            let session = entry.sessionID
-            if let indexProblem { words.append(indexProblem) }
-            else if session == nil { words.append("Conversation not recorded.") }
-            return .init(id: entry.id.uuidString, title: headline(entry), detail: words.joined(separator: "\n"),
-                value: incomplete ? BotsShelfRecord.health(entry.runHealth) : runWord(entry.runtimeStatus),
-                at: NativeTimestampFormat.plainZulu(entry.runAt), tone: incomplete ? .attention : runTone(entry.runtimeStatus),
-                open: session.flatMap { sessions.contains($0) ? "chat:" + $0 : nil })
-        }
-        return [
+        let sections: [PartFace.Section] = [
             .init(id: id, title: bot.name, style: .list, rows: rows),
             .init(id: id + "/brief", title: bot.name + " · Brief", style: .note,
                 rows: [], block: .init(key: id + "/brief", revision: String(bot.updatedAt.timeIntervalSinceReferenceDate))),
-            .init(id: id + "/runs", title: bot.name + " · Latest runs", style: .timeline,
-                footer: record.entries.count > 5 ? "Earlier runs are in the helper's conversation." : nil,
-                rows: runs.isEmpty ? [.init(id: id + "/no-runs", title: "No runs yet.", tone: .quiet)] : runs)
         ]
+        return sections + runs(record)
     }
 
     @MainActor static func check(_ engine: NativeAgentEngine, _ input: [String: JSONValue]) async throws -> HostVerbEffect {
@@ -158,9 +152,13 @@ enum BotsFace {
         return id
     }
 
-    private static func modelLine(_ bot: BotDefinition, following: String?) -> String {
-        if bot.modelPinned == true { return bot.model.map { "Uses " + $0 + "." } ?? "Its model can't be read." }
-        return following.flatMap { $0.isEmpty ? nil : "Uses " + $0 + ", as set on Providers." } ?? "Uses the model set on Providers."
+    private static func modelLine(_ bot: BotDefinition, choice: ProviderTurnChoice?, models: [String: [String: String]]) -> String {
+        let pinned = bot.modelPinned == true
+        guard let model = choice?.model ?? (pinned ? bot.model : nil), !model.isEmpty else {
+            return pinned ? "Its model can't be read." : "Uses the model set on Providers."
+        }
+        let name = (choice?.provider ?? bot.provider).flatMap { models[$0]?[model] } ?? model
+        return "Uses " + name + (pinned ? "." : ", as set on Providers.")
     }
 
     private static func timingLine(_ schedule: String) -> String {
@@ -170,33 +168,13 @@ enum BotsFace {
         return line == "Manual" ? "Runs when asked." : line.hasSuffix(".") ? line : line + "."
     }
 
-    private static func runWord(_ status: BotRunStatus) -> String {
-        status == .completed ? "Done" : status.rawValue.prefix(1).uppercased() + status.rawValue.dropFirst()
-    }
-
     private static func tone(_ status: BotsShelfRecord.Status) -> PartFace.Tone {
         switch status {
         case .running: .live
         case .failed, .interrupted: .failed
         case .needsModelChoice, .waitingForApproval, .waitingOnPerson: .attention
         case .ready: .done
-        case .queued, .new, .paused, .stopped: .quiet
+        case .queued, .new, .paused, .stopped, .partlyChecked: .quiet
         }
-    }
-
-    private static func runTone(_ status: BotRunStatus) -> PartFace.Tone {
-        switch status {
-        case .completed: .done
-        case .failed, .interrupted: .failed
-        case .waitingForApproval, .waitingOnPerson: .attention
-        case .stopped: .quiet
-        }
-    }
-
-    private static func headline(_ entry: ShelfEntry) -> String {
-        guard !entry.actualReply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return entry.runtimeStatus == .completed && entry.runHealth == .nothingNew ? "Checked, nothing new" : "No reply saved"
-        }
-        return BotHeadline.make(from: entry.headline.isEmpty ? entry.actualReply : entry.headline)
     }
 }

@@ -11,7 +11,7 @@ public protocol MacChatSessionStore: AnyObject {
     func publishSessionIndexRead(_ sessions: [NativeAgentShared.ChatSession])
     func hasCachedTranscript(for sessionID: String) -> Bool
     func list() async throws -> [NativeAgentShared.ChatSession]
-    func create(title: String, sourceKey: String?, enforcingRetention: Bool) async throws -> NativeAgentShared.ChatSession
+    func create(id: String, title: String, sourceKey: String?) async throws -> NativeAgentShared.ChatSession
     func update(id: String, title: String?) async throws -> NativeAgentShared.ChatSession
 }
 
@@ -84,9 +84,8 @@ public final class MacChatSessionTransactions {
             ?? direct.first
     }
 
-    public func create(store: any MacChatSessionStore, title: String = "New Chat",
-                       enforcingRetention: Bool = true) async throws -> NativeAgentShared.ChatSession {
-        let session = try await store.create(title: title, sourceKey: "app", enforcingRetention: enforcingRetention)
+    public func create(store: any MacChatSessionStore, id: String = UUID().uuidString, title: String = "New Chat") async throws -> NativeAgentShared.ChatSession {
+        let session = try await store.create(id: id, title: title, sourceKey: "app")
         publishOpenedSession(session, store: store)
         return session
     }
@@ -102,12 +101,11 @@ public final class MacChatSessionTransactions {
     }
 
     public func reconcileStartupSession(
-        store: any MacChatSessionStore, anchorSessionId: String? = nil, currentSelection: String? = nil,
-        enforcingRetention: Bool = true
+        store: any MacChatSessionStore, anchorSessionId: String? = nil, currentSelection: String? = nil
     ) async throws -> (session: NativeAgentShared.ChatSession, created: Bool) {
         if let session = existingMainSession(in: store.sessions, anchorSessionId: anchorSessionId,
                                              currentSelection: currentSelection) { return (session, false) }
-        let session = try await create(store: store, enforcingRetention: enforcingRetention)
+        let session = try await create(store: store)
         return (session, true)
     }
 
@@ -150,7 +148,7 @@ public final class MacChatSessionTransactions {
         id sessionId: String,
         title: String,
         store: any MacChatSessionStore,
-        present: @MainActor (String, Bool) -> Void
+        present: @MainActor (String) -> Void
     ) async {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sessionId.isEmpty, !cleanTitle.isEmpty else { return }
@@ -159,9 +157,6 @@ public final class MacChatSessionTransactions {
         await chatRenameMutationGate.acquire()
         defer { Task { await chatRenameMutationGate.release() } }
         guard chatRenameIntentGeneration[sessionId] == intent else { return }
-        if store.sessions.first(where: { $0.id == sessionId })?.title == cleanTitle {
-            return
-        }
         do {
             let updated = try await store.update(id: sessionId, title: cleanTitle)
             indexRead.write {
@@ -170,9 +165,9 @@ public final class MacChatSessionTransactions {
             _ = await indexRead.read({ try? await store.list() }, publish: { refreshed in
                 if let refreshed { store.publishSessionIndexRead(refreshed) }
             })
-            present("Renamed chat session", true)
+            present("Renamed chat session")
         } catch {
-            present("Rename failed: \(error.localizedDescription)", false)
+            present("Rename failed: \(error.localizedDescription)")
         }
     }
 }

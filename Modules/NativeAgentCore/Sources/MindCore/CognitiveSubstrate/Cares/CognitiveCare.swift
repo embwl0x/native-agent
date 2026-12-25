@@ -2,7 +2,7 @@ import Foundation
 import SenseCore
 import PersistenceCore
 
-// Blueprint: | `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; durable merge links retain movement evidence |
+// Blueprint: | `CognitiveCare.swift` | Care stance, relationships, depth and bounded story; open questions with when each was asked, durable merge links |
 public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public enum Depth: String, Sendable, Equatable, Codable, CaseIterable {
         case now, lately, season, life
@@ -55,10 +55,20 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         public var stanceChange: Stance?
         var relinquishedStance: Bool?
         public var closedGap: Bool?
+        public var closed: [Question]?
+        public var question: UUID?
         public var answered: Bool?
         public var understood: String?
         public var pressure: Pressure?
         var sharedAt: Date?
+        var move: UUID?
+        package var project: Project?
+
+        package struct Project: Sendable, Equatable, Codable {
+            package let handle: String
+            package let opening: String
+            package let pointer: String
+        }
 
         var isDreamDiaryMoment: Bool {
             source.hasPrefix("dream_diary/") && source.hasSuffix(".md")
@@ -85,32 +95,6 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
             self.answered = answered
         }
     }
-    public struct Folded: Sendable, Equatable, Codable {
-        public var count: Int
-        public var sumMoved: Double
-        public var since: Date
-        public var movedDays: [Date]?
-
-        public init(count: Int, sumMoved: Double, since: Date, movedDays: [Date]? = nil) {
-            self.count = count
-            self.sumMoved = sumMoved
-            self.since = since
-            self.movedDays = movedDays
-        }
-        private enum CodingKeys: String, CodingKey { case count, sumMoved, since, movedDays }
-
-        public init(from decoder: Decoder) throws {
-            let values = try decoder.container(keyedBy: CodingKeys.self)
-            let count = try values.decode(Int.self, forKey: .count)
-            guard count >= 0 else {
-                throw DecodingError.dataCorruptedError(forKey: .count, in: values,
-                    debugDescription: "A folded movement count cannot be negative")
-            }
-            self.init(count: count, sumMoved: try values.decode(Double.self, forKey: .sumMoved),
-                      since: try values.decode(Date.self, forKey: .since),
-                      movedDays: try values.decodeIfPresent([Date].self, forKey: .movedDays))
-        }
-    }
     public enum Origin: Sendable, Equatable, Codable {
         case seed, grown
         case migrated(String)
@@ -120,7 +104,8 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public var with: [String]
     public var depth: Depth
     public var stance: Stance?
-    public var open: String?
+    public private(set) var open: String?
+    private var asked: [Question]?
     public var story: [Moment]
     public var folded: Folded?
     public var origin: Origin
@@ -130,6 +115,7 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     public var mergedInto: UUID?
     private var unresolvedLegacyMerge: Bool?
     public var lived: UInt64?
+    private var takenUpAt: Date?
     var foldReceipts: Set<UInt64>? = nil
     public var birthIDs: [UUID]?
 
@@ -195,20 +181,37 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
         self.with = with
         self.depth = depth
         self.stance = stance
-        self.open = open.map { String($0.prefix(Self.openCharacters)) }
         self.story = []
         self.folded = nil
         self.origin = origin
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         for moment in story { recordHistory(moment) }
+        if let open { ask(open, at: createdAt) }
     }
+
+    public internal(set) var questions: [Question] {
+        get { asked ?? open.map { [question($0, askedAt: nil)] } ?? [] }
+        set {
+            open = newValue.first?.text
+            asked = newValue.isEmpty ? nil : newValue
+        }
+    }
+
+    public var listens: Bool {
+        open != nil && mergedInto == nil && unresolvedLegacyMerge != true && letGo == nil
+    }
+
+    public var lastTakenUp: Date? {
+        [takenUpAt, story.last { $0.by.current == .agent }?.at].compactMap { $0 }.max()
+    }
+
     public func charge(at now: Date) -> Double {
-        story.reduce(0) { $0 + movementCharge($1, at: now) }
+        story.reduce(remainder(at: now).charge) { $0 + movementCharge($1, at: now) }
     }
 
     public func onMind(at now: Date) -> Double {
-        story.reduce(0) { $0 + onMind($1, at: now) }
+        story.reduce(remainder(at: now).onMind) { $0 + onMind($1, at: now) }
     }
 
     func onMind(_ moment: Moment, at now: Date) -> Double {
@@ -228,17 +231,33 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     }
     public func pressure(at now: Date) -> Double {
         guard depth != .life || open != nil else { return 0 }
-        return abs(charge(at: now)) * (open != nil ? 1.5 : 1)
+        return abs(charge(at: now)) * asking
+    }
+
+    private var asking: Double { open != nil ? 1.5 : 1 }
+
+    package var recalledStory: [Moment] {
+        let openings = Set(story.compactMap { $0.project.map { "exchange:" + $0.opening } })
+        return story.filter { $0.project != nil || !openings.contains($0.source) }
+    }
+
+    public var lately: String? {
+        let lived = recalledStory.filter { !$0.isTouch && !$0.note.isEmpty }.suffix(3)
+        return lived.isEmpty ? nil : lived.map { $0.felt.isEmpty ? $0.note : $0.felt + ": " + ($0.understood ?? $0.note) }.joined(separator: " | ")
     }
 
     public var touchesSinceTakenUp: [Moment] {
-        let since = story.last { $0.by.current == .agent }?.at ?? .distantPast
+        let since = lastTakenUp ?? .distantPast
         return story.filter { $0.isTouch && $0.at > since }
     }
 
     public var touchedSince: String? {
         let touched = touchesSinceTakenUp
-        return touched.isEmpty ? nil : "touched since by: " + touched.suffix(3).map(\.note).joined(separator: " | ")
+        guard !touched.isEmpty else { return nil }
+        let open = questions
+        return "touched since by: " + touched.suffix(3).map { moment in
+            moment.note + (open.count > 1 ? open.first { $0.id == moment.question }.map { " (about: \($0.text))" } ?? "" : "")
+        }.joined(separator: " | ")
     }
     public mutating func record(_ moment: Moment, changing: (inout CognitiveCare) -> Void = { _ in }) {
         let before = pressure(at: moment.at)
@@ -259,29 +278,24 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
     private mutating func recordHistory(_ moment: Moment) {
         story.insert(moment, at: story.lastIndex(where: { $0.at <= moment.at }).map { $0 + 1 } ?? 0)
         updatedAt = max(updatedAt, moment.at)
-        while story.filter({ $0.depthChange == nil && $0.moved != 0 }).count > Self.storyMovements,
-              let oldest = story.firstIndex(where: { $0.depthChange == nil && $0.moved != 0 }) {
-            let gone = story.remove(at: oldest)
-            let calendar = Calendar.current
-            let dates = (folded?.movedDays ?? []) + [gone.at]
-            let days = Dictionary(dates.map { (calendar.startOfDay(for: $0), $0) },
-                                  uniquingKeysWith: max).values.sorted()
-            let count = folded?.count ?? 0
-            folded = Folded(count: count < Int.max ? count + 1 : Int.max, sumMoved: (folded?.sumMoved ?? 0) + gone.moved,
-                            since: min(folded?.since ?? gone.at, gone.at),
-                            movedDays: Array(days))
+        takenUpAt = lastTakenUp
+        var movements = 0, notes = 0, takeaways = 0
+        var older: [Moment] = []
+        for index in story.indices.reversed() {
+            let item = story[index]
+            guard item.depthChange == nil else { continue }
+            if item.moved != 0 {
+                movements += 1
+                if movements > Self.storyMovements { older.append(story.remove(at: index)) }
+            } else if item.understood != nil {
+                takeaways += 1
+                if takeaways > Self.storyNotes { story.remove(at: index) }
+            } else if item.answered != true, item.closedGap != true, item.stancePressure == nil, !item.isStanceTransition {
+                notes += 1
+                if notes > Self.storyNotes { story.remove(at: index) }
+            }
         }
-        while story.filter({ $0.depthChange == nil && $0.moved == 0 && $0.answered != true && $0.closedGap != true && $0.stancePressure == nil
-            && !$0.isStanceTransition && $0.understood == nil }).count > Self.storyNotes,
-              let oldest = story.firstIndex(where: { $0.depthChange == nil && $0.moved == 0 && $0.answered != true
-                  && $0.closedGap != true && $0.stancePressure == nil
-                  && !$0.isStanceTransition && $0.understood == nil }) {
-            story.remove(at: oldest)
-        }
-        while story.filter({ $0.understood != nil }).count > Self.storyNotes,
-              let oldest = story.firstIndex(where: { $0.understood != nil }) {
-            story.remove(at: oldest)
-        }
+        for gone in older.reversed() { fold(gone, at: moment.at) }
         let calendar = Calendar.current
         var daily: [Date: [Stance]] = [:]
         for index in story.indices.reversed() {
@@ -300,15 +314,9 @@ public struct CognitiveCare: Sendable, Equatable, Identifiable, Codable {
 
     mutating func absorbHistory(of other: Self) {
         story = (story + other.story.map { var moment = $0; moment.pressure = nil; return moment }).sorted { $0.at < $1.at }
-        if let incoming = other.folded {
-            if let existing = folded {
-                let total = existing.count.addingReportingOverflow(incoming.count)
-                folded = Folded(count: total.overflow ? Int.max : total.partialValue,
-                                sumMoved: existing.sumMoved + incoming.sumMoved,
-                                since: min(existing.since, incoming.since),
-                                movedDays: Array(Set((existing.movedDays ?? []) + (incoming.movedDays ?? []))).sorted())
-            } else { folded = incoming }
-        }
+        absorbFolded(of: other)
+        questions = Self.joined(questions, other.questions)
+        takenUpAt = [lastTakenUp, other.lastTakenUp].compactMap { $0 }.max()
         updatedAt = max(updatedAt, other.updatedAt)
         lived = [lived, other.lived].compactMap { $0 }.max()
         if let otherReceipts = other.foldReceipts {

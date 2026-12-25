@@ -1,24 +1,14 @@
 import Foundation
 import MindCore
 import DeskCore
-// Blueprint: | `NativeAgentEngine+ResidentRefresh.swift` | `NativeAgentEngine`; Defer mind/context reload until admitted turns settle |
+// Blueprint: | `NativeAgentEngine+ResidentRefresh.swift` | `NativeAgentEngine`; Defer mind/context reload until admitted turns settle; the first look for other agents runs as setup completes |
 
 
 public extension NativeAgentEngine {
     @MainActor
     func bindResidentPresentation(
-        publishWorkStatus: @escaping @MainActor () async -> Void,
         memoryProposalsChanged: @escaping @MainActor () -> Void
     ) {
-        Task { [desk] in
-            await EngineFaceProjection.watch(read: { desk.page.id }) { _ in
-                await publishWorkStatus()
-            }
-        }
-        turns.activityDidChange = {
-            guard #available(macOS 27, *) else { return }
-            Task { await publishWorkStatus() }
-        }
         macIntegration.observePermissionChanges()
         trust.policyDidChange = { [macIntegration] in
             Task { await macIntegration.refresh() }
@@ -35,15 +25,21 @@ public extension NativeAgentEngine {
         payload: OnboardingCompletePayload, resident: NativeAgentEngine
     ) async throws -> OnboardingCompleteResult {
         let result = try await onboarding.completeOnboarding(payload: payload)
-        if result.ok { await resident.refreshResidentMindAfterOnboardingTransition() }
+        if result.ok { await resident.settleIn() }
         return result
     }
 
     @MainActor
     func resumePendingOnboarding(resident: NativeAgentEngine) async throws -> OnboardingCompleteResult {
         let result = try await onboarding.resumePendingOnboarding()
-        if result.ok { await resident.refreshResidentMindAfterOnboardingTransition() }
+        if result.ok { await resident.settleIn() }
         return result
+    }
+
+    @MainActor
+    private func settleIn() async {
+        await refreshResidentMindAfterOnboardingTransition()
+        Task { [dataRoot] in _ = await AgentDiscoverySession.shared.candidates(refresh: true, probe: false, dataRoot: dataRoot) }
     }
 
     @MainActor

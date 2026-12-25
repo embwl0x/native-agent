@@ -6,7 +6,7 @@ import PersistenceCore
 
 extension ToolDispatcher {
     func impl_forget_memory(input: ForgetMemoryArgs, surface: String) async throws -> JSONValue {
-        let raw = input.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = input.id.id.trimmingCharacters(in: .whitespacesAndNewlines)
         let id: String
         if case .memory(let key)? = MemoriesFaceTarget(row: raw), PresentationChoice.isMemory(key) { id = key }
         else { id = raw }
@@ -21,7 +21,7 @@ extension ToolDispatcher {
             guard deleted else {
                 return Self.memoryFailure(MemoryCuration.missingMemoryFailure())
             }
-            return .object(["status": .string("ok"), "id": .string(id), "effects": .string("occurred")])
+            return try MemoryEntry(id: id).answer(status: "ok", ["effects": .string("occurred")])
         } catch {
             return Self.memoryFailure(error)
         }

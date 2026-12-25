@@ -141,33 +141,29 @@ package actor DesktopConversationTools: ToolDispatchClient {
                     stage = "typing the message"; typing = true
                 case "key":
                     guard typed, ["return", "enter"].contains(target.lowercased()) else { throw refusal("Only one message submission key is permitted.") }
-                    guard try await Self.verifiedComposerTarget(mac: mac, bundle: bundle, label: label, content: message) != nil else {
-                        throw refusal("The conversation or composed message changed. Submission stopped.")
-                    }
-                    baseline = try await DesktopChatRoute.outgoingOccurrences(mac: mac, message, bundle: bundle, label: label)
-                    try lane?.beginKeys()
-                    submitted = true; stage = "verifying the sent message"; submitting = true
+                    submitting = true
+                case "click" where typed:
+                    guard ["send", "send message"].contains(target.lowercased()) else { throw refusal(
+                        "Only the send control may be clicked after composing.") }
+                    submitting = true
                 case "click":
-                    if typed {
-                        guard ["send", "send message"].contains(target.lowercased()) else { throw refusal(
-                            "Only the send control may be clicked after composing.") }
-                        guard try await Self.verifiedComposerTarget(mac: mac, bundle: bundle, label: label, content: message) != nil else {
-                            throw refusal("The conversation or composed message changed. Submission stopped.")
-                        }
-                        baseline = try await DesktopChatRoute.outgoingOccurrences(mac: mac, message, bundle: bundle, label: label)
-                        try lane?.beginKeys()
-                        submitted = true; stage = "verifying the sent message"; submitting = true
-                    } else {
-                        let decorated = target.hasPrefix(label + ", ") && observed.contains(target)
-                        guard target == label || decorated else { throw refusal("Navigation may only select the exact saved conversation.") }
-                        selectionSucceeded = false; selecting = true
-                    }
+                    let decorated = target.hasPrefix(label + ", ") && observed.contains(target)
+                    guard target == label || decorated else { throw refusal("Navigation may only select the exact saved conversation.") }
+                    selectionSucceeded = false; selecting = true
                 case "scroll": break
                 default: throw refusal("This operation is outside desktop conversation scope.")
                 }
             }
         }
-        if submitting { observed = "" }
+        if submitting {
+            guard try await Self.verifiedComposerTarget(mac: mac, bundle: bundle, label: label, content: message) != nil else {
+                throw refusal("The conversation or composed message changed. Submission stopped.")
+            }
+            baseline = try await DesktopChatRoute.outgoingOccurrences(mac: mac, message, bundle: bundle, label: label)
+            try lane?.beginKeys()
+            submitted = true; stage = "verifying the sent message"
+            observed = ""
+        }
         let response: JSONValue
         defer { if typing || submitting { lane?.endKeys() } }
         do { response = try await perform(tool: tool, input: args, surface: surface, turn: turn, invocation: invocation) }
@@ -198,8 +194,8 @@ package actor DesktopConversationTools: ToolDispatchClient {
         let source = SystemMacAXElementSource()
         guard source.isTrusted(), let app = NSWorkspace.shared.frontmostApplication,
               app.bundleIdentifier == bundle else { return nil }
-        let windows = try source.nativeWindows(pid: app.processIdentifier, context: mac)
-        guard let root = source.nativeApplication(pid: app.processIdentifier, context: mac),
+        let windows = try source.nativeWindows(pid: app.pid, context: mac)
+        guard let root = source.nativeApplication(pid: app.pid, context: mac),
               let focused = MacAXAttributeRead.copyElement(root, kAXFocusedWindowAttribute, context: mac),
               let window = windows.first(where: { CFEqual(focused, $0) }) else { return nil }
         let tree = try MacAccessibilityReader.elements(in: window, searching: "the exact desktop conversation and composer", context: mac) {

@@ -6,43 +6,22 @@ import NativeAgentShared
 import Observation
 import PersistenceCore
 
-// Blueprint: | `NativeAgentAppCoordinator.swift` | `ApplicationLifetime`: bootstrap and scene navigation; delivery proves acceptance only |
+// Blueprint: | `NativeAgentAppCoordinator.swift` | `ApplicationLifetime`: bootstrap and window destinations; a start only to carry out a Shortcuts action, a service or a notification's reply opens no window (`startsQuietly`) unless the user's own launch brought the app forward |
 
-enum NativeAgentNavigationDestination: Equatable, Sendable {
-    var faceDestination: FaceDestination? {
-        switch self {
-        case .sidebar(let item):
-            if let home = SidebarItem.shellHome(for: item), var destination = Self.sidebar(home.parent).faceDestination {
-                destination.item = home.tab
-                return destination
-            }
-            return SidebarItem.doorPage(item).map { FaceDestination(page: $0, item: nil, session: nil, message: nil) }
-        case .ownPage(let id): return FaceDestination(page: id, item: nil, session: nil, message: nil)
-        case .activity(let section):
-            let page = switch section {
-            case .approvals: "approvals"
-            case .inbox: "today_inbox"
-            case .memoryProposals: "memory_proposals"
-            case .cognitionProposals: "cognition"
-            }
-            return FaceDestination(page: page, item: nil, session: nil, message: nil)
-        }
-    }
-
-    case sidebar(SidebarItem)
-    case ownPage(String)
-    case activity(ActivitySection)
+extension FaceDestination {
+    static let chat = FaceDestination(page: "chat", item: nil, session: nil, message: nil)
+    static let approvals = FaceDestination(page: "approvals", item: nil, session: nil, message: nil)
 }
 
 @MainActor @Observable
 final class ApplicationLifetime {
-    var appModel: AppModel? {
-        didSet { bootstrapProcessServicesIfReady() }
-    }
+    var appModel: AppModel?
     @ObservationIgnored private var preparationTask: Task<Void, Error>?
     @ObservationIgnored private var preparationClosed = false
+    @ObservationIgnored private(set) var startsQuietly = false
 
-    func prepare() async throws {
+    func prepare(quietly: Bool = false) async throws {
+        if quietly { startsQuietly = true }
         guard !preparationClosed else { throw CancellationError() }
         if preparationTask == nil {
             preparationTask = Task {
@@ -65,25 +44,10 @@ final class ApplicationLifetime {
 
     static let shared = ApplicationLifetime()
 
-    private var didFinishLaunching = false
-    private var didBootstrapProcessServices = false
     func applicationDidFinishLaunching() {
-        guard !didFinishLaunching else { return }
-        didFinishLaunching = true
-        bootstrapProcessServicesIfReady()
-    }
-
-    func request(_ destination: NativeAgentNavigationDestination) {
-        AppDelegate.requestFaceWindowIfInstalled(destination: destination.faceDestination)
-    }
-
-    private func bootstrapProcessServicesIfReady() {
-        guard didFinishLaunching,
-              !didBootstrapProcessServices,
-              let appModel else { return }
-        didBootstrapProcessServices = true
+        guard let appModel else { return }
         Task { @MainActor in await appModel.loadChatState() }
-        NativeAgentHotkeyBootstrap.shared.start(appModel: appModel)
+        NativeAgentHotkeyBootstrap.start(appModel: appModel)
         Task.detached(priority: .utility) {
             await EmbeddingModelDownloadController.shared.start()
             await MemoryStore.shared.warmUpEmbeddingsAtLaunch()

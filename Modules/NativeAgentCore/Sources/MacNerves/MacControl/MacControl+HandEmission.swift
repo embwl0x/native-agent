@@ -3,7 +3,7 @@ import CoreGraphics
 import ApplicationServices
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacControl+HandEmission.swift` | Deliver hand events under driver and watched-window checks; say what went out when hands yield to the person; a click on the menu bar or a Dock item with no window in view goes without a watched window |
+// Blueprint: | `MacControl+HandEmission.swift` | Deliver hand events under driver, window and secure-field checks; say what went out when hands yield to the person; a click on the menu bar or a Dock item with no window in view goes without a watched window |
 
 extension MacControl {
     func handInputCounts(context: MacOperationContext) -> (posted: Int, recovery: Int) {
@@ -80,8 +80,17 @@ extension MacControl {
         ])
     }
 
+    func actingPID(context: MacOperationContext) -> Int32? {
+        accessibilitySource(context: context).actingApp(context: context)?.processIdentifier
+    }
+
+    func secureEntry(context: MacOperationContext) -> Bool {
+        guard let seat = context.seat else { return eventSink.secureKeyboardEntryActive }
+        return seat.typesSecretly || seat.inFront && eventSink.secureKeyboardEntryActive
+    }
+
     func executeHand(
-        _ plan: [MacHandStep], action: String, body: [String: JSONValue] = [:], toPid: Int32? = nil, named: String? = nil,
+        _ plan: [MacHandStep], action: String, body: [String: JSONValue] = [:], named: String? = nil,
         prepare: (MacHandStep) async -> MacControlResult? = { _ in nil },
         reshape: (MacHandStep) async -> [MacHandStep]? = { _ in nil },
         turn: Turn, context: MacOperationContext, target: MacAXActTarget? = nil,
@@ -117,39 +126,27 @@ extension MacControl {
             }
             path = bound
         } else { path = nil }
-        let imageWindows = body["image_frame"]?.stringValue.map { MacImageFrames.frame($0, turn: turn, context: context)?.geometry.capture?.windowNumbers ?? [] }
-        func checkPointer(_ step: MacHandStep, pressedOver: Set<Int>? = nil) -> MacControlResult? {
+        func checkPointer(_ step: MacHandStep) -> MacControlResult? {
             if let refusal = validate(step) { return refusal }
-            guard let path else { return injectionRefusal(action: action, error: "target_point_obstructed") }
-            let event: MacMouseEvent
-            if case .mouse(let mouse) = step { event = mouse }
-            else {
-                guard let point = AgentPointerHold.lastAgentPoint, point.x == path.start.x, point.y == path.start.y else {
-                    return injectionRefusal(action: action, error: "target_point_obstructed")
-                }
-                event = MacMouseEvent(phase: .move, button: .left, x: point.x, y: point.y)
-            }
-            if let error = pointerRefusal(path, event: event, imageWindows: imageWindows, pressedOver: pressedOver, context: context) {
+            if case .mouse(let event) = step, event.phase == .up { return nil }
+            guard let path, let event = step.pointerEvent else { return injectionRefusal(action: action, error: "target_point_obstructed") }
+            if let error = pointerRefusal(path, event: event, context: context) {
                 return injectionRefusal(action: action, error: error)
             }
+            guard context.seat == nil else { return nil }
             let windows = [path.destination?.window, path.source.window].compactMap { $0 }
             if windows.isEmpty, path.source.target == nil, SystemMacVisualObstructionProbe.onSystemChrome(x: event.x, y: event.y) { return nil }
             guard let window = windows.first,
-                  context.requiredFrontPid == nil || window.pid == context.requiredFrontPid,
                   let focused = MacAXWindowIdentity.Focus.read(pid: window.pid, context: context)?.window,
                   windows.contains(where: { $0.pid == window.pid && $0.nativeWindow == focused }) else {
                 return injectionRefusal(action: action, error: "front_window_changed", extra: ["guidance": .string(
                     "front_window_changed: the window I looked at is no longer its app's focused window, or its identity could not be re-established"
                         + " (a new document can change identity as it settles). This step was not sent.")])
             }
-            guard accessibilitySource(context: context).frontmostApp()?.processIdentifier == window.pid else {
-                return injectionRefusal(action: action, error: "front_changed")
-            }
             return nil
         }
         let keys = plan.contains { $0.keyEvent?.down == true }
-        let pid = toPid ?? context.requiredFrontPid ?? context.sightedHandWindow?.pid
-            ?? (keys ? accessibilitySource(context: context).frontmostApp()?.processIdentifier : nil)
+        let pid = context.seat?.pid ?? context.sightedHandWindow?.pid ?? (keys ? actingPID(context: context) : nil)
         let focus = context.keyFocus ?? (keys ? MacFourVerbs.KeyFocus(
             expected: pid.flatMap { MacAXWindowIdentity.Focus.read(pid: $0, context: context) },
             window: context.sightedHandWindow) : nil)
@@ -161,16 +158,12 @@ extension MacControl {
             personYield(action: action, plan: emitting, at: index, named: named,
                 posted: handInputCounts(context: context).posted - start, context: context)
         }
+        context.seat?.emitting(true)
+        defer { context.seat?.emitting(false) }
         var index = -1
-        var pressedOver: Set<Int>?
         while index + 1 < emitting.count {
             index += 1
-            if let reshaped = await reshape(emitting[index]), !reshaped.isEmpty, !reshaped.contains(where: { step in
-                guard case .mouse = step else { return false }
-                return checkPointer(step, pressedOver: pressedOver) != nil
-            }) {
-                emitting.replaceSubrange(index...index, with: reshaped)
-            }
+            if let reshaped = await reshape(emitting[index]) { emitting.replaceSubrange(index...index, with: reshaped) }
             let step = emitting[index]
             if Task.isCancelled { return stopped(cancelled()) }
             if let refusal = await attentionActionRefusal(action: action, body: body, turn: turn, context: context) { return stopped(refusal) }
@@ -180,35 +173,30 @@ extension MacControl {
             do {
                 switch step {
                 case .key(let event):
-                    if toPid == nil, event.down { try await requirePersonKeyboardFree() }
+                    if context.seat == nil, event.down { try await requirePersonKeyboardFree() }
                     if let refusal = validate(step) { return stopped(refusal) }
                     if event.down {
-                        guard let pid, let focus, !eventSink.secureKeyboardEntryActive,
-                              toPid != nil || accessibilitySource(context: context).frontmostApp()?.processIdentifier == pid,
-                              focus.matches(pid: pid, editorAcquired: event.unicodeText != nil && body["gesture"] == .string("click_type"),
+                        if let refusal = MacActClosedLoop.secureInputRefusal(active: secureEntry(context: context)) {
+                            return stopped(injectionRefusal(action: action, error: refusal.reason, extra: ["note": .string(refusal.note)]))
+                        }
+                        guard let pid, let focus, actingPID(context: context) == pid,
+                              focus.matches(pid: pid, typing: event.unicodeText != nil, editorAcquired: event.unicodeText != nil && body["gesture"] == .string("click_type"),
                                             context: context) else {
                             return stopped(injectionRefusal(action: action, error: "focus_moved"))
                         }
                     }
                     if Task.isCancelled { return stopped(cancelled()) }
                     let inputContext = context.with(\.looking, context.looking && MacAppActGate.holdingAllowsLooking(body))
-                    let posted = if let toPid {
-                        eventSink.post(key: event, toPid: toPid, turn: turn, context: inputContext)
-                    } else {
-                        (!event.down || inputContext.driver?.allowsEmission(context: inputContext) == true)
-                            && eventSink.post(key: event, turn: turn, context: inputContext)
-                    }
-                    guard posted else {
+                    guard !event.down || inputContext.driver?.allowsInput(context: inputContext) == true,
+                          eventSink.post(key: event, turn: turn, context: inputContext) else {
                         if let yielded = yielded(at: index) { return stopped(yielded) }
                         if let refusal = context.driver?.takeAppActRefusal() { return stopped(refusal.result(action: action)) }
                         if Task.isCancelled { return stopped(cancelled()) }
-                        return stopped(injectionRefusal(action: action, error: toPid == nil ? "key_not_posted" : "needs_front"))
+                        return stopped(injectionRefusal(action: action, error: context.seat?.holdsKeys == false ? "front_window_changed" : "key_not_posted"))
                     }
                 case .mouse(let event):
-                    if event.phase == .down { pressedOver = Set(SystemMacVisualObstructionProbe.windows().map(\.number)) }
-                    let pressed = pressedOver
                     try await eventSink.send(mouse: event, turn: turn, context: context) {
-                        lateRefusal = checkPointer(step, pressedOver: pressed)
+                        lateRefusal = checkPointer(step)
                         return lateRefusal == nil
                     }
                 case .scroll(let event):
@@ -250,9 +238,9 @@ extension MacControl {
         return result(nil)
     }
 
-    private func inputPath(_ first: MacMouseEvent, plan: [MacHandStep], target: MacAXActTarget?,
+    func inputPath(_ first: MacMouseEvent, plan: [MacHandStep], target: MacAXActTarget?,
                            context: MacOperationContext) -> MacFourVerbs.PointerPath? {
-        guard let pid = context.requiredFrontPid ?? accessibilitySource(context: context).frontmostApp()?.processIdentifier,
+        guard let pid = actingPID(context: context),
               let acts = accessibilityActSource(context: context) as? SystemMacAXActSource,
               var window = acts.focusedWindow(pid: pid, context: context)?.identity,
               let native = window.nativeWindow, let start = MacPointerPosition(x: first.x, y: first.y) else { return nil }
@@ -274,38 +262,5 @@ extension MacControl {
             return .init(source: source, start: start, destination: destination, end: end)
         }
         return .init(source: source, start: start, destination: nil, end: nil)
-    }
-
-    struct WatchedWindowObstruction {
-        enum Code: String {
-            case covered
-            case frontChanged = "front_changed"
-        }
-
-        let code: Code
-        let detail: String
-    }
-
-    func watchedWindowMiss(_ step: MacHandStep, window number: Int, pid: Int32, context: MacOperationContext) -> WatchedWindowObstruction? {
-        let windows = SystemMacVisualObstructionProbe.windows()
-        switch step {
-        case .mouse(let event):
-            let hit = SystemMacVisualObstructionProbe.inputTop(in: windows, x: event.x, y: event.y)
-            guard hit?.number != number else { return nil }
-            let coveringWindow = hit.map { "\($0.ownerName)'s window \($0.number)" }
-            return .init(code: .covered, detail: coveringWindow.map { "\($0) is at that point." } ?? "No window is at that point.")
-        case .key(let event) where event.down:
-            let focused = accessibilityActSource(context: context).focusedWindow(pid: pid, context: context)?.identity.frame
-            let matches = focused.map { focused in windows.filter { window in
-                window.ownerPID == pid && window.layer == 0
-                    && abs(focused.x - window.frame.x) <= 2 && abs(focused.y - window.frame.y) <= 2
-                    && abs(focused.w - window.frame.w) <= 2 && abs(focused.h - window.frame.h) <= 2
-            } } ?? []
-            guard matches.count == 1, matches[0].number == number else {
-                return .init(code: .frontChanged, detail: "The watched window does not have keyboard focus.")
-            }
-            return nil
-        case .key, .scroll, .wait: return nil
-        }
     }
 }

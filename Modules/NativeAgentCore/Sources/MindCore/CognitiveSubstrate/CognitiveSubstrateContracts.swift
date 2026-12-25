@@ -16,7 +16,9 @@ public struct CognitiveSubstrateDependencies: Sendable {
     public var dynamics: @Sendable () throws -> PersonalityDynamicsConfiguration
     public var dreamThemes: @Sendable (_ message: String, _ spent: Set<String>) async -> CognitiveCueRead<[CognitiveDreamTheme]>
     public var embedTexts: @Sendable (_ texts: [String]) async throws -> CognitiveEmbeddingBatch?
+    public var passages: @Sendable (_ text: String) async -> [String]
     public var embeddingEpoch: @Sendable () async throws -> String?
+    public var embeddingsOff: @Sendable () async -> Bool
     public var trustedPeers: @Sendable (_ peers: [String]) -> Set<String>
     public var carePersonAliases: @Sendable () throws -> [String: String]
     public var surfaceIsPrivate: @Sendable (_ surface: String) -> Bool
@@ -31,7 +33,9 @@ public struct CognitiveSubstrateDependencies: Sendable {
         dreamThemes: @escaping @Sendable (String, Set<String>) async -> CognitiveCueRead<[CognitiveDreamTheme]>
             = { _, _ in CognitiveCueRead([]) },
         embedTexts: @escaping @Sendable ([String]) async throws -> CognitiveEmbeddingBatch? = { _ in nil },
+        passages: @escaping @Sendable (String) async -> [String] = { [$0] },
         embeddingEpoch: @escaping @Sendable () async throws -> String? = { nil },
+        embeddingsOff: @escaping @Sendable () async -> Bool = { false },
         trustedPeers: @escaping @Sendable ([String]) -> Set<String> = { _ in [] },
         carePersonAliases: @escaping @Sendable () throws -> [String: String] = { [:] },
         surfaceIsPrivate: @escaping @Sendable (String) -> Bool = { _ in false },
@@ -55,7 +59,9 @@ public struct CognitiveSubstrateDependencies: Sendable {
         self.dynamics = dynamics
         self.dreamThemes = dreamThemes
         self.embedTexts = embedTexts
+        self.passages = passages
         self.embeddingEpoch = embeddingEpoch
+        self.embeddingsOff = embeddingsOff
         self.trustedPeers = trustedPeers
         self.carePersonAliases = carePersonAliases
         self.surfaceIsPrivate = surfaceIsPrivate

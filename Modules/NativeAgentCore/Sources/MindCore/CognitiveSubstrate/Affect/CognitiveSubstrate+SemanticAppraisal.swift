@@ -12,7 +12,6 @@ struct SemanticAppraisal: Sendable, Equatable {
     var copingPotential = 0.0
     var relationshipStake = 0.0
     var relationshipCongruence = 0.0
-    var resolutionEvidence = 0.0
     var worldviewStance = 0.0
     var worldviewConflict = 0.0
 }
@@ -41,27 +40,20 @@ extension CognitiveSubstrate {
         let nodes = field.peekNodes()
         let recent = nodes.filter {
             let age = now.timeIntervalSince($0.lastActivatedAt)
-            return $0.turnKind.contributesToLivedState && $0.kind != .toolObservation && $0.kind != .providerHealth
+            return $0.turnKind.contributesToLivedState && $0.kind.takesAppraisal
                 && age >= 0 && age <= Self.appraisalEvidenceWindow
         }
 
         var a = SemanticAppraisal()
 
-        let outcomeSign = Double(event.terminalOutcomePolarity)
-        let lexicalResolution = text.pressure < 0
-        a.resolutionEvidence = min(1, (lexicalResolution ? 0.7 : 0)
-            + (event.isPositiveTerminalOutcome ? 0.6 : 0))
-
+        let outcomeSign = event.kind == .userCorrection ? -1.0 : 0.0
         let kindBase: Double
         switch event.kind {
-        case .userCorrection, .toolFailed, .providerFailure: kindBase = 0.9
-        case .providerVitalsShift: kindBase = 0.7
+        case .userCorrection: kindBase = 0.9
         case .userMessageReceived: kindBase = 0.7
-        case .toolSucceeded, .toolStarted: kindBase = 0.6
-        case .toolCancelled: kindBase = 0.2
         case .assistantTurnCompleted: kindBase = 0.25
-        case .appWake, .appSleep: kindBase = 0.1
         case .organismResolutionFelt: kindBase = 0.55
+        default: kindBase = 0.1
         }
         let subjectKey = "\(event.subject.type):\(event.subject.id)"
         let isSelfEvidence: (CognitiveNode) -> Bool = { node in
@@ -83,12 +75,9 @@ extension CognitiveSubstrate {
 
         switch event.kind {
         case .assistantTurnCompleted: a.selfAgency = 0.7
-        case .toolStarted, .toolSucceeded, .toolFailed: a.selfAgency = 0.35
-        case .toolCancelled: a.selfAgency = 0
         case .userMessageReceived, .userCorrection: a.selfAgency = -0.3
-        case .providerFailure, .providerVitalsShift: a.selfAgency = -0.1
-        case .appWake, .appSleep: a.selfAgency = 0
         case .organismResolutionFelt: a.selfAgency = 0.35
+        default: break
         }
 
         a.novelty = topicNovelty(at: now)
@@ -110,10 +99,7 @@ extension CognitiveSubstrate {
     }
 
     func meaningWeightedOutcomeBase(for event: CognitiveEvent, appraisal a: SemanticAppraisal) -> Double {
-        if event.isPositiveTerminalOutcome {
-            return 0.25 * a.goalRelevance * max(0.25, a.resolutionEvidence)
-        }
-        if event.isNegativeTerminalOutcome {
+        if event.kind == .userCorrection {
             return -0.25 * a.goalRelevance * (0.7 + 0.3 * max(0, -a.copingPotential))
         }
         return 0

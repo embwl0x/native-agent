@@ -1,9 +1,5 @@
 import Foundation
-import os
 import NativeAgentShared
-import AppIntents
-import SwiftUI
-import Observation
 // Blueprint: | `iCloudSyncEngine+SnapshotReading.swift` | Local CloudKit cache reads, strict document decoding and per-file read health |
 
 enum SnapshotReadHealth: Equatable, Sendable {
@@ -34,35 +30,27 @@ extension iCloudSyncEngine {
         return read.value
     }
 
-    nonisolated static func loadSnapshotArrayOnly<T: Decodable & Sendable>(named filename: String, in dir: URL) async -> SnapshotReading<[T]> {
-        guard !Task.isCancelled else { return (nil, nil) }
-        do {
-            let result: SnapshotReading<[T]> = try await VolumeIO.run {
-                let read = loadSnapshotData(named: filename, in: dir)
-                guard let data = read.value else { return (nil, read.health) }
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                do { return (try decoder.decode([T].self, from: data), .fine) }
-                catch { return (nil, .readFailed(reason: """
-                    The published snapshot is invalid: \(error.localizedDescription). Refresh rereads the received copy; ask your agent on the Mac to run \
-                    doctor.repair for icloud_bridge_state.
-                    """)) }
-            }
-            return Task.isCancelled ? (nil, nil) : result
-        } catch is CancellationError { return (nil, nil) }
-        catch { return (nil, .readFailed(reason: error.localizedDescription)) }
+    nonisolated static func loadSnapshot<T: Decodable & Sendable>(named filename: String, in dir: URL) async -> SnapshotReading<T> {
+        await loadSnapshot(named: filename, in: dir) { data in
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(T.self, from: data)
+        }
     }
 
-    nonisolated static func loadSnapshotObjectOnly<T: Decodable & Sendable>(named filename: String, in dir: URL) async -> SnapshotReading<T> {
+    nonisolated static func loadSnapshot<T: Sendable>(
+        named filename: String, in dir: URL, decode: @escaping @Sendable (Data) throws -> T
+    ) async -> SnapshotReading<T> {
         guard !Task.isCancelled else { return (nil, nil) }
         do {
             let result: SnapshotReading<T> = try await VolumeIO.run {
                 let read = loadSnapshotData(named: filename, in: dir)
                 guard let data = read.value else { return (nil, read.health) }
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
-                do { return (try decoder.decode(T.self, from: data), .fine) }
-                catch { return (nil, .readFailed(reason: error.localizedDescription)) }
+                do { return (try decode(data), .fine) }
+                catch { return (nil, .readFailed(reason: """
+                    I couldn't read the published snapshot. \(error.localizedDescription) Refresh reads the same copy. \
+                    Ask me on the Mac to run doctor.repair for icloud_bridge_state.
+                    """)) }
             }
             return Task.isCancelled ? (nil, nil) : result
         } catch is CancellationError { return (nil, nil) }
@@ -118,8 +106,6 @@ extension iCloudSyncEngine {
 
     private nonisolated static func snapshotReadLimitBytes(named filename: String) -> Int {
         switch filename {
-        case "chat_transcripts.json":
-            return 6 * 1024 * 1024
         case "knowledge_graph.json", "runs.json":
             return 8 * 1024 * 1024
         case "turn_summaries.json":
@@ -127,10 +113,5 @@ extension iCloudSyncEngine {
         default:
             return 4 * 1024 * 1024
         }
-    }
-
-    func loadSnapshotObjectAsync<T: Decodable & Sendable>(named filename: String, as type: T.Type = T.self) async -> SnapshotReading<T> {
-        guard let snapshotDir else { return (nil, nil) }
-        return await Self.loadSnapshotObjectOnly(named: filename, in: snapshotDir)
     }
 }

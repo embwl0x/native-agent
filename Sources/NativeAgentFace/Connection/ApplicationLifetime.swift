@@ -3,14 +3,21 @@ import Foundation
 import NativeAgentShared
 import Observation
 import SwiftUI
-// Blueprint: | `ApplicationLifetime.swift` | Scene mounting and navigation, window following and learned moves between pages |
+// Blueprint: | `ApplicationLifetime.swift` | Scene mounting and navigation: a page asked for is gone to (in the HUD, on the chat, page or kept pane), quietly or brought forward, with a receipt read from what mounted. The morning offer alone stays on the HUD card |
 
 enum NativeAgentNavigationDestination: Equatable, Sendable {
     case sidebar(SidebarItem, tab: String? = nil)
     case ownPage(String)
+    case thread(ShellPane)
     case activity(ActivitySection)
     case chatShortcut(ChatSlashPage)
     case savedThing(PaletteSavedDestination)
+}
+
+struct WayBack: Equatable {
+    let page: String
+    let title: String
+    let destination: FaceDestination
 }
 
 enum NativeAgentNavigationRequestReceipt { case deliveredToMountedScene, queuedForMainScene }
@@ -24,31 +31,16 @@ final class ApplicationLifetime {
     @ObservationIgnored private var windowOwed = false
     @ObservationIgnored private var pending: [NativeAgentNavigationDestination] = []
     @ObservationIgnored private var mounted: (id: UUID, input: () -> [String: PartFace.Value]?, landingVisible: () -> Bool, chatIsVisible: () -> Bool,
-        replayTour: () -> Void, deliver: (NativeAgentNavigationDestination) -> Void)?
-    @ObservationIgnored private var agentShown: [String: PartFace.Value]?
-    @ObservationIgnored private var agentLanding: String?
-    @ObservationIgnored private(set) var personMoves = 0
+        deliver: (NativeAgentNavigationDestination) -> Void)?
     private(set) var navigationReadID: UUID?
-    @ObservationIgnored private var navigationRead: (scene: UUID, destination: FaceDestination, detailParent: String?,
+    @ObservationIgnored private var navigationRead: (id: UUID, scene: UUID, destination: FaceDestination, detailParent: String?, hud: HUDPane?,
         reports: AsyncStream<(SceneReport?, String?)>.Continuation)?
     private var mountedDetail: (parent: String, destination: FaceDestination)?
 
     var visiblePageInput: [String: PartFace.Value]? { mounted?.input() }
     var chatIsVisible: Bool? { mounted?.chatIsVisible() }
 
-    func sceneShown() {
-        if visiblePageInput == agentShown || (agentLanding != nil && visiblePageID == agentLanding) {
-            agentShown = nil; agentLanding = nil
-        } else {
-            personMoves += 1
-            FaceFollows.shared.endChoice()
-            if visiblePageID != "chat" { FaceFollows.shared.clearChatStepsHold() }
-        }
-    }
-    func personChose(page: String? = nil, byPerson: Bool = false) {
-        FaceFollows.shared.chose(page, byPerson: byPerson)
-        personMoves += 1
-        FaceFollows.shared.clearChatStepsHold()
+    func personChose() {
         finishNavigationRead(observe: false, reason: "The user chose another destination before the read finished.")
     }
     var visiblePageID: String? {
@@ -66,21 +58,19 @@ final class ApplicationLifetime {
     }
     func mountMainScene(visiblePageInput: @escaping () -> [String: PartFace.Value]? = { nil },
                         landingVisible: @escaping () -> Bool, chatIsVisible: @escaping () -> Bool,
-                        replayTour: @escaping () -> Void,
                         deliver: @escaping (NativeAgentNavigationDestination) -> Void) -> UUID {
-        FaceFollows.shared.endChoice()
         let id = UUID()
         finishNavigationRead(observe: false, reason: "The main scene was replaced before the read finished.")
         mountedDetail = nil
-        mounted = (id, visiblePageInput, landingVisible, chatIsVisible, replayTour, deliver)
+        mounted = (id, visiblePageInput, landingVisible, chatIsVisible, deliver)
         if HUDController.shared.isOn, let main = ShotgunController.mainWindow() { HUDController.shared.mainWindowArrived(main) }
         drain()
+        DetachedChatWindowController.shared.restoreFromPersist()
         FaceReports.shared.sceneChanged()
         return id
     }
     func unmountMainScene(id: UUID) {
         if mounted?.id == id {
-            FaceFollows.shared.endChoice()
             mounted = nil
             mountedDetail = nil
             finishNavigationRead(observe: false, reason: "The main scene closed before the read finished.")
@@ -91,15 +81,9 @@ final class ApplicationLifetime {
         }
     }
     @discardableResult func request(_ destination: NativeAgentNavigationDestination) -> NativeAgentNavigationRequestReceipt {
-        FaceFollows.shared.endChoice()
-        if HUDController.shared.isOn, HUDController.shared.open(destination) {
-            pending.append(destination)
-            guard mounted != nil else { return .queuedForMainScene }
-            drain()
-            return .deliveredToMountedScene
-        }
+        let openedInHUD = HUDController.shared.isOn && HUDController.shared.open(destination)
         pending.append(destination)
-        activateMainWindow()
+        if !openedInHUD { activateMainWindow() }
         guard mounted != nil else { return .queuedForMainScene }
         drain()
         return .deliveredToMountedScene
@@ -112,12 +96,15 @@ final class ApplicationLifetime {
         NSApp.activate()
         openMainWindow?()
     }
-    func deliverQuietly(_ destination: NativeAgentNavigationDestination) -> Bool {
-        if HUDController.shared.isOn { HUDController.shared.follow(destination) }
-        guard let mounted else { return false }
-        mounted.deliver(destination)
-        return true
+    var mainInView: Bool {
+        !HUDController.shared.isOn && Self.inView(ShotgunController.mainWindow())
     }
+
+    static func inView(_ window: NSWindow?) -> Bool {
+        guard let window, window.isVisible, !window.isMiniaturized, window.alphaValue > 0 else { return false }
+        return window.attachedSheet == nil && window.occlusionState.contains(.visible)
+    }
+
     private func drain() {
         guard let mounted else { return }
         let destinations = pending
@@ -127,13 +114,16 @@ final class ApplicationLifetime {
     }
     var scene: SceneReport? {
         guard let mounted, let connection = FaceReports.shared.connectionID else { return nil }
+        let input = mounted.input()
         let destination: FaceDestination?
-        if case .string(let page)? = visiblePageInput?["page"], let mountedDetail, mountedDetail.parent == page {
-            destination = mountedDetail.destination
-        } else if case .string(let page)? = visiblePageInput?["page"] {
-            let item: String?
-            if case .string(let value)? = visiblePageInput?["item"] { item = value } else { item = nil }
-            destination = .init(page: page, item: item, session: nil, message: nil)
+        if case .string(let page)? = input?["page"] {
+            if let mountedDetail, mountedDetail.parent == page {
+                destination = mountedDetail.destination
+            } else {
+                let item: String?
+                if case .string(let value)? = input?["item"] { item = value } else { item = nil }
+                destination = .init(page: page, item: item, session: nil, message: nil)
+            }
         } else { destination = nil }
         return .init(connection: connection, id: mounted.id, destination: destination,
                      composerSession: QuietSelfAdmin.shared.composerCards == nil ? nil : appModel?.activeChatSessionId,
@@ -158,8 +148,8 @@ final class ApplicationLifetime {
         guard visiblePageID == parent || visiblePageID == page else { return }
         if failure == nil {
             mountedDetail = (parent, .init(page: page, item: item, session: nil, message: nil))
-        } else {
-            detailRemoved(page: page, item: item)
+        } else if mountedDetail?.destination.page == page, mountedDetail?.destination.item == item {
+            mountedDetail = nil
         }
         guard let read = navigationRead, read.detailParent == parent, read.destination.page == page, let readID, readID == navigationReadID,
               appModel?.pendingPageItem == nil, appModel?.pendingMemoryFaceTarget == nil else { return }
@@ -169,6 +159,8 @@ final class ApplicationLifetime {
 
     func detailRemoved(page: String, item: String?) {
         if mountedDetail?.destination.page == page, mountedDetail?.destination.item == item { mountedDetail = nil }
+        guard let read = navigationRead, read.detailParent != nil, read.destination.page == page, read.destination.item == item else { return }
+        finishNavigationRead(observe: false, reason: "The destination closed before its read finished.")
     }
 
     func detailDismissed(parent: String, readID: UUID?) {
@@ -190,7 +182,11 @@ final class ApplicationLifetime {
                tabs.contains(where: { $0.key == item }), let first = tabs.first?.key {
                 report.destination?.item = ShellRailTabStore.shared.value(for: sidebar, default: first)
             }
-            read.reports.yield((report, reason))
+            if let appModel, let page = report.destination?.page, page == read.destination.page, report.destination?.item == nil,
+               let item = read.destination.item, page != "desk", Self.holds(item, on: page, appModel: appModel) { report.destination?.item = item }
+            let visible = read.hud.map { HUDController.shared.inView($0) }
+                ?? (mainInView && (read.destination.page != "chat" || chatIsVisible == true))
+            read.reports.yield((report, reason ?? (visible ? nil : "I couldn't confirm the page was in view on the Mac.")))
         } else if let reason {
             read.reports.yield((nil, reason))
         }
@@ -198,11 +194,7 @@ final class ApplicationLifetime {
         navigationRead = nil
         navigationReadID = nil
     }
-    func replayTour() throws {
-        guard let mounted else { throw PartCallError(code: "scene_unmounted", message: "Open the main window before replaying its tour.") }
-        mounted.replayTour()
-    }
-    fileprivate static func landingPage(_ page: QuietPage, item: String?, appModel: AppModel) -> String {
+    private static func landingPage(_ page: QuietPage, item: String?, appModel: AppModel) -> String {
         guard page.navigationItem == .memories, let item, !item.isEmpty else { return page.id }
         if let memory = MemoriesFaceTarget(row: item) { return memory == .graph ? "knowledge" : page.id }
         let parent = SidebarItem.shellHome(for: .memories)?.parent ?? .memories
@@ -212,33 +204,47 @@ final class ApplicationLifetime {
         return "knowledge"
     }
 
-    func navigate(_ request: FaceNavigationRequest, byPerson: Bool = false, wanted: @MainActor () -> Bool = { true },
-                  followed: (@MainActor (String?, String?) -> Void)? = nil) async throws -> FaceReply {
-        if followed == nil { FaceFollows.shared.endChoice() }
+    private static func holds(_ item: String, on page: String, appModel: AppModel) -> Bool {
+        guard let snapshot = appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self) else { return true }
+        guard let face = snapshot.drawnFace else { return false }
+        return face.sections.contains { $0.id == item } || face.allRows.contains { $0.id == item || $0.running == true }
+    }
+
+    func navigate(_ request: FaceNavigationRequest, byPerson: Bool = false) async throws -> FaceReply {
         let target = request.destination
         var shown = target
         guard let appModel else { throw FaceWireError.disconnected }
-        func stillWanted() throws {
-            try Task.checkCancellation()
-            guard wanted() else { throw PartCallError(code: "navigation_overtaken", message: "The window was taken before this move landed.") }
+        if request.policy == .morning, HUDController.shared.isOn {
+            guard HUDController.shared.panels[.presence]?.isVisible == true else {
+                return .navigation(.init(disposition: .unavailable, destination: shown, reason: "The HUD card is not up."))
+            }
+            HUDController.shared.morningOffered = true
+            return .acknowledged
+        }
+        if request.policy == .morning {
+            let session = appModel.activeChatSessionId
+            guard mounted?.landingVisible() == true, !appModel.holdsUnsentWork(session), !appModel.hands.holds(session) else {
+                return .navigation(.init(disposition: .unavailable, destination: shown, reason: "I left your work in view."))
+            }
         }
         if let asked = target.session {
-            let generation = appModel.chatSelectionGeneration
-            let reply = try await appModel.client.act(.selectConversation(session: asked, userInitiated: byPerson))
-            try FaceWindowReply.check(reply)
-            guard appModel.chatSelectionGeneration == generation else {
-                throw PartCallError(code: "navigation_overtaken", message: "The window was taken before this move landed.")
+            if byPerson { appModel.openConversation(asked) } else {
+                let choice = appModel.choosePlace()
+                let chosen = try appModel.acceptedConversation(await appModel.checkedFaceAct(.selectConversation(session: asked, userInitiated: false)))
+                guard appModel.placeChoice == choice else {
+                    throw PartCallError(code: "navigation_overtaken", message: "The window was taken before this move landed.")
+                }
+                appModel.arrive(at: chosen)
             }
-            let session = if case .accepted(let chosen, _, _) = reply { chosen } else { asked }
+            let session = appModel.activeChatSessionId
             shown.session = session
-            appModel.chatSelectionGeneration = UUID()
-            appModel.chatSelection.write { appModel.commitChatSessionSelection(session) }
             appModel.pendingChatReveal = target.message.map { TranscriptReveal(session: session, message: $0, passage: target.passage) }
         }
         let destination: NativeAgentNavigationDestination
         var diagnosticsRun: String?
         var pendingPageItem: FaceDestination?
         var detailParent: String?
+        var row: String?
         if target.session != nil { destination = .sidebar(.chat) }
         else if target.page == "approvals" { destination = .activity(.approvals) }
         else if target.page == "today_inbox" { destination = .activity(.inbox) }
@@ -257,7 +263,7 @@ final class ApplicationLifetime {
             }
             if let handle = target.item, !handle.isEmpty {
                 if targetItem == .desk {
-                    try stillWanted()
+                    try Task.checkCancellation()
                     let selected = try await appModel.client.act(.deskCommand(.init(command: "select", handle: handle, arguments: [:]))).checkedCommit()
                     if case .string(let canonical) = selected.value { shown.item = canonical }
                     else if handle == "board" { shown.item = "board" }
@@ -268,7 +274,7 @@ final class ApplicationLifetime {
                     if memory == .graph { shown.item = nil }
                     detailParent = "memories"
                 } else if targetItem == .knowledge {
-                    try stillWanted()
+                    try Task.checkCancellation()
                     guard case .string(let graphItem) = try await appModel.client.act(
                         .requestDocument(.init(id: UUID(), subject: .pageItem(page: "knowledge", item: handle)))).checkedValue() else {
                         throw FaceActionFeedback.unexpected("the knowledge item")
@@ -294,6 +300,8 @@ final class ApplicationLifetime {
                             appModel.pendingMemoryFaceTarget = shown
                             tab = "memories"
                             detailParent = "memories"
+                        } else if Self.holds(handle, on: page.id, appModel: appModel) {
+                            row = handle
                         } else {
                             throw PartCallError(code: "page_item_unavailable", message: "This page has no current item named " + handle + ".")
                         }
@@ -304,40 +312,41 @@ final class ApplicationLifetime {
         } else {
             throw PartCallError(code: "page_unavailable", message: "The requested page is absent from my current face.")
         }
-        try stillWanted()
-        if request.policy == .quiet {
-            let origin = visiblePageID
-            finishNavigationRead(observe: false, reason: "A later navigation overtook the destination read.")
-            let delivered = deliverQuietly(destination)
-            if delivered {
-                appModel.pendingPageItem = pendingPageItem
-                agentShown = visiblePageInput
-                agentLanding = detailParent ?? shown.page
-                if let followed { followed(origin, shown.page) } else { FaceFollows.shared.requestedShow() }
+        try Task.checkCancellation()
+        if let row {
+            if byPerson, let from = currentPage, from.id != shown.page {
+                appModel.wayBack = WayBack(page: shown.page, title: from.title, destination: .init(page: from.id, item: nil,
+                    session: from.id == "chat" ? appModel.activeChatSessionId : nil, message: nil))
             }
-            if delivered, let diagnosticsRun { appModel.diagnosticsRunID = diagnosticsRun }
+            appModel.pageSessions.page(shown.page).seek(row: row)
+        }
+        if request.policy != .foreground {
+            finishNavigationRead(observe: false, reason: "A later navigation overtook the destination read.")
+            guard let mounted else {
+                return .navigation(.init(disposition: .unavailable, destination: shown, reason: "The main scene is not mounted."))
+            }
+            let pane = HUDController.shared.go(to: destination)
+            mounted.deliver(destination)
+            appModel.pendingPageItem = pendingPageItem
+            if let diagnosticsRun { appModel.diagnosticsRunID = diagnosticsRun }
             FaceReports.shared.sceneChanged()
-            if request.observeLanding == true, delivered, let sceneID = mounted?.id {
+            if request.observeLanding == true {
                 let id = UUID()
                 let (reports, publisher) = AsyncStream<(SceneReport?, String?)>.makeStream()
-                navigationRead = (sceneID, shown, detailParent, publisher)
-                navigationReadID = id
-                defer { if navigationReadID == id { finishNavigationRead(observe: false) } }
+                navigationRead = (id, mounted.id, shown, detailParent, pane, publisher)
+                defer { if navigationRead?.id == id { finishNavigationRead(observe: false) } }
+                if let pane, let panel = HUDController.shared.panels[pane] { await HUDMotion.arrival(panel)?.park() }
+                try Task.checkCancellation()
+                if navigationRead?.id == id { navigationReadID = id }
                 var reader = reports.makeAsyncIterator()
                 let (landed, failure) = await reader.next() ?? (nil, nil)
                 return .navigation(.init(disposition: .mounted, destination: shown,
                     reason: failure ?? (landed == nil ? "The mounted destination did not finish its read during this call." : nil), landed: landed))
             }
-            return .navigation(.init(disposition: delivered ? .mounted : .unavailable, destination: shown,
-                                     reason: delivered ? nil : "The main scene is not mounted."))
+            return .navigation(.init(disposition: .mounted, destination: shown, reason: nil))
         }
         appModel.pendingPageItem = pendingPageItem
         let receipt = self.request(destination)
-        if !byPerson, receipt == .deliveredToMountedScene {
-            agentShown = visiblePageInput
-            agentLanding = shown.page
-            FaceFollows.shared.requestedShow()
-        }
         if let diagnosticsRun { appModel.diagnosticsRunID = diagnosticsRun }
         return .navigation(.init(disposition: receipt == .deliveredToMountedScene ? .mounted : .queued,
                                  destination: shown, reason: nil))
@@ -353,162 +362,5 @@ final class ApplicationLifetime {
         NSApp.activate()
         if let destination { return try await navigate(.init(destination: destination, policy: .foreground), byPerson: true) }
         return .acknowledged
-    }
-}
-
-@MainActor final class FaceFollows {
-    static let shared = FaceFollows()
-    private var turn: String?
-    private var followed: Set<String> = []
-    private var personMovesAtStart = 0
-    private var taken = false
-    private weak var heldChatSteps: FacePageSession?
-    private var beganInChat = false
-    private var startingPage: String?
-    private var moved = false
-    private var placedByAgent = false
-    private var moving = false
-    private var trial: PresentationOccurrence?
-    private var owed: (destination: FaceDestination, turn: String?, attention: FaceAttention?)?
-
-    func receive(_ attention: FaceAttention, appModel: AppModel) {
-        if attention.turn != turn {
-            endChoice()
-            let backToChat = turn != nil && moved && !placedByAgent && beganInChat && allowsMove(appModel)
-            turn = attention.turn
-            followed = []
-            taken = false
-            moved = false
-            placedByAgent = false
-            personMovesAtStart = ApplicationLifetime.shared.personMoves
-            let inChat = ApplicationLifetime.shared.currentPage?.item == .chat
-            startingPage = backToChat && !inChat ? "chat" : ApplicationLifetime.shared.visiblePageID
-            if backToChat, !inChat {
-                go(.init(page: "chat", item: nil, session: nil, message: nil), for: turn, appModel: appModel)
-            }
-            beganInChat = inChat || backToChat
-        }
-        guard turn != nil, let link = attention.link, !followed.contains(link),
-              case .page(let page, let item)? = FaceLink(link) else { return }
-        guard allowsMove(appModel) else { return }
-        go(.init(page: page, item: item, session: nil, message: nil), for: turn, attention: attention, appModel: appModel)
-    }
-
-    func requestedShow() {
-        endChoice()
-        if turn != nil { placedByAgent = true }
-    }
-
-    func endChoice() { trial = nil }
-
-    func chose(_ page: String?, byPerson: Bool) {
-        defer { endChoice() }
-        let lifetime = ApplicationLifetime.shared
-        guard let trial, case .follow(let origin, let landing) = trial.choice,
-              let appModel = lifetime.appModel, let turn,
-              let active = appModel.turnFace(for: appModel.activeChatSessionId), active.turnID == turn, active.isRunning,
-              lifetime.visiblePageID == (trial.withheld ? origin : landing),
-              page == (trial.withheld ? landing : origin) else { return }
-        trial.displaced(byPerson: byPerson, appModel: appModel)
-    }
-
-    func personTyped() {
-        if turn != nil || moving {
-            trial = nil
-            taken = true
-        }
-    }
-
-    func holdChatSteps(_ session: FacePageSession, held: Bool) {
-        if held { heldChatSteps = session }
-        else if heldChatSteps === session { clearChatStepsHold() }
-    }
-
-    func clearChatStepsHold() { heldChatSteps = nil }
-
-    private func personTook() -> Bool {
-        if !taken { taken = ApplicationLifetime.shared.personMoves != personMovesAtStart }
-        return taken
-    }
-
-    private func allowsMove(_ appModel: AppModel) -> Bool {
-        heldChatSteps == nil && appModel.facePreference(WindowFollowsPreference.key, as: Bool.self) == true && !personTook()
-    }
-
-    private func go(_ destination: FaceDestination, for owner: String?, attention: FaceAttention? = nil, appModel: AppModel) {
-        owed = (destination, owner, attention)
-        guard !moving else { return }
-        moving = true
-        Task { @MainActor [self] in
-            while let next = owed {
-                owed = nil
-                let landing = QuietPages.navigationPage(named: next.destination.page, appModel: appModel).map {
-                    ApplicationLifetime.landingPage($0, item: next.destination.item, appModel: appModel)
-                } ?? next.destination.page
-                let lifetime = ApplicationLifetime.shared
-                let candidate: PresentationOccurrence?
-                if next.attention != nil, let origin = startingPage, origin != landing, origin == lifetime.visiblePageID {
-                    guard let occurrence = PresentationOccurrence(.follow(origin: origin, landing: landing), appModel: appModel) else {
-                        endChoice()
-                        continue
-                    }
-                    candidate = occurrence
-                } else { candidate = nil }
-                @MainActor func wanted() -> Bool {
-                    next.turn == self.turn && self.allowsMove(appModel) && (next.attention == nil || !self.placedByAgent)
-                        && (candidate?.current(appModel) ?? true)
-                }
-                if let attention = next.attention, let link = attention.link {
-                    guard !followed.contains(link) else { continue }
-                    if next.destination.item == nil, attention.session == appModel.activeChatSessionId,
-                       ApplicationLifetime.shared.chatIsVisible == true,
-                       landing == "chat" { continue }
-                }
-                guard wanted() else { continue }
-                if let candidate, candidate.withheld {
-                    trial = candidate
-                    if let link = next.attention?.link { followed.insert(link) }
-                    continue
-                }
-                do {
-                    _ = try await ApplicationLifetime.shared.navigate(.init(destination: next.destination, policy: .quiet),
-                        wanted: wanted, followed: { origin, landing in
-                            guard next.turn == self.turn, let link = next.attention?.link else { return }
-                            self.followed.insert(link)
-                            self.moved = true
-                            if let origin, let landing, candidate?.choice == .follow(origin: origin, landing: landing) {
-                                self.trial = candidate
-                            } else if case .follow(_, let prior)? = self.trial?.choice, prior != landing {
-                                self.endChoice()
-                            }
-                        })
-                } catch {
-                    ApplicationLifetime.shared.appModel?.setFailureStatus(error, action: "follow the turn's attention")
-                }
-            }
-            moving = false
-        }
-    }
-}
-
-struct FaceAttention: Equatable {
-    let session: String?
-    let turn: String?
-    let link: String?
-}
-
-struct FaceFollowsWatcher: View {
-    @Environment(AppModel.self) private var appModel
-
-    var body: some View {
-        let attention = appModel.turnPart("nowOn", for: appModel.activeChatSessionId) {
-            FaceAttention(session: $0?.sessionID, turn: $0?.isRunning == true ? $0?.turnID : nil, link: $0?.nowOn)
-        }
-        Color.clear
-            .frame(width: 0, height: 0)
-            .accessibilityHidden(true)
-            .onChange(of: attention, initial: true) { _, attention in
-                FaceFollows.shared.receive(attention, appModel: appModel)
-            }
     }
 }

@@ -32,18 +32,12 @@ extension AppModel {
             return .failure(statusText, cause: statusCause)
         }
         var transcriptCleared = false
-        defer {
-            if transcriptCleared {
-                NativeAgentEngine.liveDeviceSync.engine.requestChatTranscriptSnapshotPublication()
-            }
-        }
         do {
             try await engine.clearMacChatTranscript(
                 sessionId: clearingSessionID,
                 didClear: { transcriptCleared = true }
             )
             statusText = "Chat messages cleared"
-            publishChatSnapshot()
             return .success(statusText)
         } catch let error as ChatMessageClearError {
             switch error {
@@ -53,7 +47,6 @@ extension AppModel {
             case .transcriptVersionExhausted:
                 statusText = error.localizedDescription
             }
-            publishChatSnapshot()
             return .failure(statusText, cause: statusCause)
         } catch {
             if transcriptCleared { ModuleLog.app("%@", "[chat] reload after clear failed: \(error)") }
@@ -100,13 +93,7 @@ extension AppModel {
             return .failure(statusText, cause: statusCause)
         }
         do {
-            guard try await engine.archiveMacChatTranscript(
-                port: self,
-                sessionId: archivingId,
-                prunePresentation: { [self] sessionId in
-                    await pruneSessionChatState(sessionId)
-                }
-            ) else {
+            guard try await engine.archiveMacChatTranscript(port: self, sessionId: archivingId) else {
                 statusText = "Archive failed: that chat session is no longer available"
                 return .failure(statusText, cause: statusCause)
             }
@@ -116,7 +103,6 @@ extension AppModel {
                 try await selectAutomaticChatSession()
             }
             statusText = "Chat archived"
-            publishChatSnapshot()
             return .success(statusText)
         } catch {
             setFailureStatus(error, action: "archive this chat")
@@ -140,7 +126,7 @@ extension AppModel {
         }
         return publishConversationAnchor(for: await startChatTurn(
             text,
-            attachments: ChatAttachmentTypeResolver.submittingSpeech(attachments, text: text),
+            attachments: attachments,
             sessionId: targetSessionId,
             hideUserBubble: false,
             requireActiveSession: true
@@ -173,44 +159,6 @@ extension AppModel {
                 systemToasts.push(error: UserFacingError.forAgent(line, cause: error.localizedDescription))
             }
         }
-    }
-
-    @MainActor
-    @discardableResult
-    func sendChat(
-        _ text: String,
-        attachments: [MultimodalAttachment] = [],
-        sessionId: String? = nil,
-        hideUserBubble: Bool = false,
-        requireIdleAndEmpty: Bool = false
-    ) async -> MacChatTurnAcceptance {
-        let activityAt = Date()
-        let started: MacChatStartedTurn
-        if let sessionId, !sessionId.isEmpty {
-            started = await startChatTurn(
-                text,
-                attachments: attachments,
-                sessionId: sessionId,
-                hideUserBubble: hideUserBubble,
-                requireActiveSession: false,
-                requireIdleAndEmpty: requireIdleAndEmpty
-            )
-        } else {
-            guard let targetSessionId = readyActiveChatSessionId() else {
-                return rejectChatTurn(activeChatReadinessFailureMessage())
-            }
-            started = await startChatTurn(
-                text,
-                attachments: attachments,
-                sessionId: targetSessionId,
-                hideUserBubble: hideUserBubble,
-                requireActiveSession: true,
-                requireIdleAndEmpty: requireIdleAndEmpty
-            )
-        }
-        if !hideUserBubble { publishConversationAnchor(for: started.acceptance, activityAt: activityAt) }
-        await started.task?.value
-        return started.acceptance
     }
 
     @MainActor

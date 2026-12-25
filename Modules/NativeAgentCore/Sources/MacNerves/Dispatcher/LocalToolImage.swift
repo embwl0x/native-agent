@@ -7,17 +7,15 @@ import PersistenceCore
 import ImageIO
 import UniformTypeIdentifiers
 
-// Blueprint: | `LocalToolImage.swift` | `LocalToolImage`: explicitly supplied image sinks and bounded thumbnails; pixels never enter durable receipts |
+// Blueprint: | `LocalToolImage.swift` | `LocalToolImage`: explicitly supplied image sinks, each handing the pictures it takes to whoever keeps them, and `picture`, the one drawing of any image a model is sent (upright, PNG or JPEG, never larger than its model sees whole; a screen's or window's at least one pixel per point where that fits, sharper when small); only the model copy outlines a held area or rings a pointer, pixels never enter durable receipts |
 
 public enum LocalToolImage {
-    public static let maximumBytes = 8 * 1024 * 1024
+    public static let sourceMaximumBytes = 32 * 1024 * 1024
+    public static let sourceMaximumPixels = 64_000_000
+    static let pictureUnchangedBytes = 512_000
+    static let sharpSide = 1024.0
 
-
-    public static let roundImages = 8
-    public static let roundBytes = 32 * 1024 * 1024
-    public static let roundFull = "This round's images are full (\(roundImages) images or 32 MiB); read it next."
-    public static let producedThumbnailMaxPixelSize = 1024
-    public static let producedSourceMaximumBytes = 32 * 1024 * 1024
+    public static let roundFull = "No room for another picture in this request."
 
     public static let pixelCapableTools: Set<String> = [
         "read_file",
@@ -49,93 +47,149 @@ public enum LocalToolImage {
             guard values.isRegularFile == true, let size = values.fileSize, size > 0 else {
                 return skipped("Not shown inline: \(label) is not a readable file.")
             }
-            guard size <= producedSourceMaximumBytes else {
+            guard size <= sourceMaximumBytes else {
                 return skipped("""
-                    Not shown inline: \(label) is \(size / (1024 * 1024)) MB, over the \(producedSourceMaximumBytes / (1024 * 1024)) MB inline \
+                    Not shown inline: \(label) is \(size / (1024 * 1024)) MB, over the \(sourceMaximumBytes / (1024 * 1024)) MB inline \
                     cap. Open the path above to see it.
                     """)
             }
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
-            guard let thumbnail = thumbnail(data, maxPixelSize: producedThumbnailMaxPixelSize) else {
-                return skipped("Not shown inline: \(label) could not be decoded as an image.")
-            }
-            let encoded = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(
-                encoded, UTType.jpeg.identifier as CFString, 1, nil) else {
-                return skipped("Not shown inline: \(label) could not be decoded as an image.")
-            }
-            CGImageDestinationAddImage(destination, thumbnail.pixels, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
-            guard CGImageDestinationFinalize(destination), encoded.length > 0, encoded.length <= maximumBytes else {
+            guard let picture = picture(data, within: sink.limit) else {
                 return skipped("Not shown inline: \(label) could not be decoded as an image.")
             }
             let id = Turn.mintID()
-            guard !Task.isCancelled, sink.accept(id: id, block: .image(
-                mediaType: "image/jpeg", base64: (encoded as Data).base64EncodedString(),
-                name: label, byteSize: encoded.length
-            )) else {
+            guard !Task.isCancelled, sink.accept(id: id, picture: picture, name: label) else {
                 return skipped("Not shown inline: \(roundFull) The file is at the path above.")
+            }
+            guard sink.takesImages else {
+                return skipped(carriedByReply ? "The full-size image goes to the user with your reply." : "The file is at the path above.")
             }
             return ProducedImage(
                 shown: true,
                 note: """
-                    Shown below this result as a JPEG thumbnail, long edge \(producedThumbnailMaxPixelSize)px. The full-size file is at the \
-                    path above. \(carriedByReply ? "Only you see this thumbnail; the full-size image already goes to the user with your reply, so attach nothing for it." : replyHint(id))
+                    Shown below this result at \(picture.width)x\(picture.height)\(picture.width < picture.sourceWidth
+                        ? "; it is \(picture.sourceWidth)x\(picture.sourceHeight), and files.read {path, crop} shows a part of it at full size" : ""). The file is at the \
+                    path above. \(carriedByReply ? "Only you see this one; the full-size image already goes to the user with your reply, so attach nothing for it." : replyHint(id))
                     """,
-                width: thumbnail.pixels.width, height: thumbnail.pixels.height
+                width: picture.width, height: picture.height
             )
         } catch {
             return skipped("Not shown inline: \(label) could not be read (\(error.localizedDescription)).")
         }
     }
 
-    static func thumbnail(
-        _ data: Data, maxPixelSize: Int
-    ) -> (pixels: CGImage, sourceWidth: Int, sourceHeight: Int)? {
+    public struct Picture: Sendable {
+        public let data: Data
+        public let mediaType: String
+        public let width: Int, height: Int
+        public let sourceWidth: Int, sourceHeight: Int
+
+        public func block(name: String?) -> LLMContentBlock {
+            .image(mediaType: mediaType, base64: data.base64EncodedString(), name: name, byteSize: data.count)
+        }
+    }
+
+    public static func picture(_ data: Data, within limit: PictureLimit) -> Picture? {
+        guard let drawn = thumbnail(data, within: limit) else { return nil }
+        let width = drawn.pixels.width, height = drawn.pixels.height
+        if !drawn.turned, data.count <= pictureUnchangedBytes, width == drawn.sourceWidth, height == drawn.sourceHeight,
+           let type = drawn.type.preferredMIMEType, type == "image/png" || type == "image/jpeg" {
+            return Picture(data: data, mediaType: type, width: width, height: height, sourceWidth: width, sourceHeight: height)
+        }
+        return jpeg(drawn.pixels, sourceWidth: drawn.sourceWidth, sourceHeight: drawn.sourceHeight)
+    }
+
+    @concurrent public static func attachment(_ data: Data, name: String?, pointer: CGPoint?, within limit: PictureLimit) async throws -> [LLMContentBlock]? {
+        guard let pointer else { return try await VerifiedImageRead.attachment(data, within: limit).map { [$0.block(name: name)] } }
+        guard (0..<1).contains(pointer.x), (0..<1).contains(pointer.y) else {
+            return picture(data, within: limit).map { [.text("Pointer outside this capture."), $0.block(name: name)] }
+        }
+        guard let drawn = thumbnail(data, within: limit) else { return nil }
+        let width = drawn.pixels.width, height = drawn.pixels.height
+        let x = min(width - 1, Int(pointer.x * CGFloat(width))), y = min(height - 1, Int(pointer.y * CGFloat(height)))
+        guard let image = render(drawn.pixels, size: (width, height), mark: .ring(x, y)) else { return nil }
+        return [.text("Pointer ring at (\(x),\(y)) px from top left."), image.block(name: name)]
+    }
+
+    public static func picture(_ image: CGImage, points: Double, within limit: PictureLimit, outlining area: CGRect? = nil) -> Picture? {
+        let size = limit.fitted(width: image.width, height: image.height, side: max(sharpSide, points))
+        return render(image, size: size, mark: area.map(Mark.area))
+    }
+
+    private enum Mark {
+        case ring(Int, Int)
+        case area(CGRect)
+
+        func draw(in context: CGContext, size: CGSize) {
+            for (white, width) in [(CGFloat(0), CGFloat(4)), (1, 2)] {
+                context.setStrokeColor(gray: white, alpha: 1)
+                context.setLineWidth(width)
+                switch self {
+                case .ring(let x, let y):
+                    let center = CGPoint(x: CGFloat(x) + 0.5, y: size.height - CGFloat(y) - 0.5)
+                    context.strokeEllipse(in: CGRect(x: center.x - 12, y: center.y - 12, width: 24, height: 24))
+                case .area(let area):
+                    context.stroke(CGRect(x: area.minX * size.width, y: (1 - area.maxY) * size.height,
+                                          width: area.width * size.width, height: area.height * size.height))
+                }
+            }
+        }
+    }
+
+    private static func render(_ image: CGImage, size: (width: Int, height: Int), mark: Mark?) -> Picture? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: size.width, height: size.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.interpolationQuality = .high
+        let rect = CGRect(x: 0, y: 0, width: size.width, height: size.height)
+        if mark != nil {
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(rect)
+        }
+        context.draw(image, in: rect)
+        mark?.draw(in: context, size: rect.size)
+        return context.makeImage().flatMap { jpeg($0, sourceWidth: image.width, sourceHeight: image.height) }
+    }
+
+    private static func jpeg(_ pixels: CGImage, sourceWidth: Int, sourceHeight: Int) -> Picture? {
+        let encoded = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(encoded, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(destination, pixels, [
+            kCGImageDestinationLossyCompressionQuality: 0.5,
+            kCGImageDestinationBackgroundColor: CGColor(gray: 1, alpha: 1),
+            kCGImagePropertyJFIFDictionary: [kCGImagePropertyJFIFIsProgressive: true] as CFDictionary,
+        ] as CFDictionary)
+        guard CGImageDestinationFinalize(destination), encoded.length > 0 else { return nil }
+        return Picture(data: encoded as Data, mediaType: "image/jpeg", width: pixels.width, height: pixels.height,
+                       sourceWidth: sourceWidth, sourceHeight: sourceHeight)
+    }
+
+    struct Drawn {
+        let pixels: CGImage
+        let type: UTType
+        let sequence: (count: Int, unit: String)?
+        let turned: Bool
+        let sourceWidth: Int, sourceHeight: Int
+    }
+
+    static func thumbnail(_ data: Data, within limit: PictureLimit = PictureLimit(), side: Double = .infinity) -> Drawn? {
         guard let source = CGImageSourceCreateWithData(
                 data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = CGImageSourceGetType(source).flatMap({ UTType($0 as String) }),
               let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
               let height = properties[kCGImagePropertyPixelHeight] as? Int,
-              width > 0, height > 0, Double(width) * Double(height) <= 40_000_000,
-              let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-              ] as CFDictionary) else { return nil }
-        return (pixels, width, height)
-    }
-
-    public static func boundConversation(_ messages: inout [LLMMessage], maxBytes: Int = roundBytes) {
-        supersede(&messages)
-        func size(_ block: LLMContentBlock) -> Int? {
-            guard case .image(_, let base64, _, let byteSize) = block else { return nil }
-            return max(byteSize, base64.utf8.count * 3 / 4)
-        }
-        let all = messages.flatMap(\.content).compactMap(size)
-        guard all.count > roundImages || all.reduce(0, +) > maxBytes else { return }
-        let answered = messages.lastIndex { $0.role == .assistant } ?? -1
-        let unseen = messages[(answered + 1)...].flatMap(\.content).compactMap(size)
-        var count = unseen.count, bytes = unseen.reduce(0, +)
-        for index in messages.indices.reversed() where index <= answered {
-            let message = messages[index]
-            var content = message.content
-            var changed = false
-            for blockIndex in content.indices.reversed() {
-                guard case .image(_, _, let name, _) = content[blockIndex], let size = size(content[blockIndex]) else { continue }
-                if count < roundImages / 2, size <= maxBytes / 2 - bytes {
-                    count += 1; bytes += size
-                } else {
-                    content[blockIndex] = .text("""
-                        [Earlier image \(name.map(shown) ?? "attachment") released from visual context to bound this turn. Its pixels are no longer \
-                        visible; reread the original file if needed.]
-                        """)
-                    changed = true
-                }
-            }
-            if changed {
-                messages[index] = LLMMessage(role: message.role, content: content)
-            }
-        }
+              width > 0, height > 0, Double(width) * Double(height) <= Double(sourceMaximumPixels) else { return nil }
+        let size = limit.fitted(width: width, height: height, side: side)
+        guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(size.width, size.height),
+        ] as CFDictionary) else { return nil }
+        let orientation = properties[kCGImagePropertyOrientation] as? Int ?? 1
+        let sideways = orientation >= 5
+        return Drawn(pixels: pixels, type: type, sequence: Sight.sequence(source), turned: orientation != 1,
+                     sourceWidth: sideways ? height : width, sourceHeight: sideways ? width : height)
     }
 
     public static func screenshotName(of display: String, source: String, at date: Date = Date()) -> String {
@@ -154,29 +208,6 @@ public enum LocalToolImage {
         Set(messages.flatMap(\.content).compactMap { if case .image(_, _, let name?, _) = $0 { name } else { nil } })
     }
 
-    static func supersede(_ messages: inout [LLMMessage]) {
-        func source(_ block: LLMContentBlock) -> (name: String, source: String)? {
-            guard case .image(_, _, let name?, _) = block, name.hasPrefix("screenshot of "),
-                  let mark = name.range(of: sourceMark, options: .backwards) else { return nil }
-            return (name, String(name[mark.upperBound...]))
-        }
-        var kept: [String: Int] = [:]
-        for index in messages.indices.reversed() {
-            var content = messages[index].content, changed = false
-            for blockIndex in content.indices.reversed() {
-                guard let shot = source(content[blockIndex]) else { continue }
-                kept[shot.source, default: 0] += 1
-                if kept[shot.source, default: 0] <= 2 { continue }
-                content[blockIndex] = .text("[" + shown(shot.name) + " replaced by a newer one]")
-                changed = true
-            }
-            if changed {
-                let message = messages[index]
-                messages[index] = LLMMessage(role: message.role, content: content)
-            }
-        }
-    }
-
     public static func continuation(_ blocks: [LLMContentBlock]) -> [LLMMessage] {
         let images = blocks.filter { if case .image = $0 { return true }; return false }
         let results = blocks.filter { if case .image = $0 { return false }; return true }
@@ -186,51 +217,99 @@ public enum LocalToolImage {
     }
 
     public final class Round: Sendable {
-        private let state = Mutex((images: 0, bytes: 0))
-        public init() {}
-        public var hasRoom: Bool {
-            state.withLock { $0.images < roundImages && $0.bytes < roundBytes }
-        }
-        fileprivate func take(_ size: Int) -> Bool {
-            return state.withLock { state in
-                guard state.images < roundImages, state.bytes + size <= roundBytes else { return false }
-                state.images += 1; state.bytes += size
-                return true
+        fileprivate struct Cost: Sendable {
+            var images: Int
+            var tokens: Int
+            var bytes: Int
+            var textBytes = 0
+
+            func fits(_ cost: Cost, density: Double) -> Bool {
+                images >= cost.images && Double(tokens - cost.tokens) >= Double(textBytes) / density && bytes - cost.bytes >= textBytes
+            }
+
+            mutating func change(_ cost: Cost, by factor: Int) {
+                images += factor * cost.images
+                tokens += factor * cost.tokens
+                bytes += factor * cost.bytes
             }
         }
-        fileprivate func giveBack(_ count: Int, _ size: Int) {
-            state.withLock { state in
-                state.images -= count; state.bytes -= size
+
+        private let remaining: Mutex<Cost>
+        private let maximum: Cost
+        private let density: Double
+        private let limit: PictureLimit
+        private let imageBytes: Int
+
+        package init(limit: PictureLimit, images: Int, tokens: Int, bytes: Int, density: Double, imageBytes: Int) {
+            self.imageBytes = imageBytes
+            self.limit = limit
+            self.density = density
+            remaining = Mutex(Cost(images: images, tokens: tokens, bytes: bytes))
+            maximum = Cost(images: 1, tokens: limit.patches, bytes: min(imageBytes, limit.patches * 32 * 32 * 4))
+        }
+
+        public var hasRoom: Bool { remaining.withLock { $0.fits(maximum, density: density) } }
+
+        package func include(_ message: LLMMessage) {
+            include(textBytes: LLMMessage.inputCharacters([message], system: nil, tools: []))
+        }
+
+        package func include(textBytes: Int) {
+            remaining.withLock { $0.textBytes += textBytes }
+        }
+
+        fileprivate func take(_ picture: Picture) -> Cost? {
+            let cost = Cost(images: 1, tokens: limit.tokens(width: picture.width, height: picture.height),
+                bytes: (picture.data.count + 2) / 3 * 4)
+            return remaining.withLock {
+                guard cost.bytes <= imageBytes, $0.fits(cost, density: density) else { return nil }
+                $0.change(cost, by: -1)
+                return cost
             }
         }
+
+        fileprivate func giveBack(_ cost: Cost) { remaining.withLock { $0.change(cost, by: 1) } }
     }
 
     public final class Sink: Sendable {
         private struct State {
-            var images: [(id: String, block: LLMContentBlock)] = []
-            var taken = 0
+            var images: [(id: String, block: LLMContentBlock, cost: Round.Cost)] = []
             var closed = false
         }
         private let state = Mutex(State())
+        private let keep: @Sendable (String, Picture) -> Void
         public let round: Round
-        public init(round: Round = Round()) { self.round = round }
-        fileprivate func accept(id: String, block: LLMContentBlock) -> Bool {
-            guard case .image(_, _, _, let size) = block else { return false }
-            return state.withLock { state in
-                guard !state.closed, round.take(size) else { return false }
-                state.images.append((id, block)); state.taken += size
+        public let limit: PictureLimit
+        let takesImages: Bool
+        public init(round: Round, limit: PictureLimit, takesImages: Bool, keep: @escaping @Sendable (String, Picture) -> Void) {
+            self.round = round
+            self.limit = limit
+            self.takesImages = takesImages
+            self.keep = keep
+        }
+        fileprivate func accept(id: String, picture: Picture, name: String?) -> Bool {
+            let taken = state.withLock { state in
+                guard !state.closed, let cost = round.take(picture) else { return false }
+                state.images.append((id, takesImages ? picture.block(name: name) : .unseenPicture(id), cost))
                 return true
             }
+            if taken { keep(id, picture) }
+            return taken
         }
-        public func finish(success: Bool, keeping: ([(id: String, block: LLMContentBlock)]) -> Void) -> [LLMContentBlock] {
-            let images = state.withLock { state in
+        public func finish(success: Bool) -> [LLMContentBlock] {
+            state.withLock { state in
                 state.closed = true
                 defer { state.images = [] }
-                if !success { round.giveBack(state.images.count, state.taken) }
-                return success ? state.images : []
+                if !success { for image in state.images { round.giveBack(image.cost) } }
+                return success ? state.images.map(\.block) : []
             }
-            keeping(images)
-            return images.map { $0.block }
+        }
+        public func release(_ id: String) -> Bool {
+            state.withLock { state in
+                guard let index = state.images.firstIndex(where: { $0.id == id }) else { return false }
+                round.giveBack(state.images.remove(at: index).cost)
+                return true
+            }
         }
     }
 
@@ -242,26 +321,26 @@ public enum LocalToolImage {
         "Only you see it. Show it to the user with reply.attach {image: \"\(id)\"}."
     }
 
-    public static func deliverPNG(
-        _ data: Data, name: String, id: String = Turn.mintID(), width: Int, height: Int, mediaType: String = "image/png", sink: Sink?
-    ) -> JSONValue {
-        guard !data.isEmpty, data.count <= maximumBytes else {
-            return failure("Image must be nonempty and at most 8 MiB.")
-        }
+    public static func deliver(_ data: Data, name: String, sink: Sink?) -> JSONValue {
         guard let sink else {
             return failure("Image pixels require a model turn's call; this direct text-only call cannot display an image.")
         }
-        guard !Task.isCancelled, sink.accept(id: id, block: .image(
-            mediaType: mediaType, base64: data.base64EncodedString(),
-            name: name, byteSize: data.count
-        )) else {
+        guard let picture = picture(data, within: sink.limit) else {
+            return failure("Image is unreadable, unsupported, or exceeds the \(sourceMaximumPixels / 1_000_000)-megapixel limit.")
+        }
+        return deliver(picture, name: name, sink: sink)
+    }
+
+    public static func deliver(_ picture: Picture, name: String, id: String = Turn.mintID(), sink: Sink) -> JSONValue {
+        guard !Task.isCancelled, sink.accept(id: id, picture: picture, name: name) else {
             return failure(Task.isCancelled ? "Image delivery was cancelled." : roundFull)
         }
         return .object([
-            "status": .string("ok"), "image_pixels": .bool(true),
+            "status": .string("ok"), "image_pixels": .bool(sink.takesImages),
             "name": .string(id),
-            "width": .int(Int64(width)), "height": .int(Int64(height)),
-            "note": .string("It follows this result. " + replyHint(id)),
+            "width": .int(Int64(picture.width)), "height": .int(Int64(picture.height)),
+            "source_width": .int(Int64(picture.sourceWidth)), "source_height": .int(Int64(picture.sourceHeight)),
+            "note": .string(sink.takesImages ? "Below. " + replyHint(id) : "Show it to the user with reply.attach {image: \"\(id)\"}."),
         ])
     }
 

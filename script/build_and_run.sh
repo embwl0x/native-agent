@@ -11,6 +11,7 @@ source "$ROOT/script/lib/development_bundle_signing.sh"
 source "$ROOT/script/lib/development_bundle_validation.sh"
 source "$ROOT/script/lib/build_source_inventory.sh"
 source "$ROOT/script/lib/embedding_model_contract.sh"
+source "$ROOT/script/lib/stamp_bundle.sh"
 APP_NAME="NativeAgent"
 PRODUCT="NativeAgentApp"
 FORCE_CHECKOUT_SWITCH=0
@@ -54,13 +55,6 @@ if [[ "${CODEX_SHELL:-0}" == "1" && "$MODE" != "--build-only" ]]; then
   exit 2
 fi
 
-if ! command -v xcodegen >/dev/null 2>&1; then
-  echo "[build_and_run.sh] ERROR: xcodegen is required; install it with: brew install xcodegen" >&2
-  exit 1
-fi
-ruby "$ROOT/script/sync_build_declarations.rb"
-xcodegen --spec "$ROOT/project.yml"
-
 LOCAL_ENV="$ROOT/local/nativeagent.local.env"
 if [[ -f "$LOCAL_ENV" ]]; then
   # Local Apple/iCloud identifiers are intentionally gitignored.
@@ -77,6 +71,7 @@ NATIVEAGENT_RELEASE_PAGE_URL="${NATIVEAGENT_RELEASE_PAGE_URL:-https://github.com
 # local product is the host app; embedding a widget is an explicit selection.
 trap '[[ -z "${NATIVEAGENT_SIGNING_WORK:-}" ]] || rm -rf "$NATIVEAGENT_SIGNING_WORK"' EXIT
 nativeagent_prepare_development_signing "$ROOT" "$NATIVEAGENT_MAC_BUNDLE_ID" "[sign]"
+ruby "$ROOT/script/sync_build_declarations.rb" --generate "$NATIVEAGENT_PRODUCT"
 
 mkdir -p "$ROOT/.runtime" "$ROOT/dist"
 
@@ -87,8 +82,7 @@ mkdir -p "$ROOT/.runtime" "$ROOT/dist"
 # an older vector space through the existing epoch mechanism.
 EMBEDDING_MODEL_DIR="${NATIVEAGENT_EMBEDDING_MODEL_DIR:-$ROOT/extras/embedding}"
 case "${NATIVEAGENT_EMBEDDING_DISTRIBUTION:-bundled}" in
-  separate-download) EMBEDDING_MODEL_DIR=/dev/null ;;
-  bundled) ;;
+  separate-download|bundled) ;;
   *) echo '[build_and_run.sh] ERROR: embedding distribution must be separate-download or bundled' >&2; exit 2 ;;
 esac
 # Bundled builds require their own complete model, independent of a user's
@@ -117,9 +111,10 @@ esac
 
 # The bundle is Xcode's (project.yml): Info.plist, resources, the Chrome
 # payload, helpers in Contents/MacOS, Sparkle in Contents/Frameworks and the
-# generated Metadata.appintents. Its stamp phase writes VERSION, the source
-# identity and, for this dev path only, REPO_PATH. The local identity
-# overrides reach it as build settings (they outrank the xcconfig defaults).
+# generated Metadata.appintents. The local identity overrides reach it as build
+# settings (they outrank the xcconfig defaults).
+# nativeagent_stamp_bundle below writes VERSION, the source identity, the docs,
+# the model and REPO_PATH into the staged copy.
 # Xcode does not sign here: nativeagent_sign_development_bundle below is the
 # one signing owner, so local/NativeAgent.xcconfig signing settings and
 # the selected signing mode cannot disagree with it.
@@ -132,11 +127,11 @@ compile_start=$SECONDS
 xcodebuild -quiet \
   -project "$ROOT/$APP_NAME.xcodeproj" -scheme "$APP_NAME" -configuration "$XCODE_CONFIG" \
   -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$DERIVED_DATA" \
-  -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+  -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates -IDEBuildingContinueBuildingAfterErrors=YES \
   ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
   SWIFT_COMPILATION_MODE=singlefile SWIFT_OPTIMIZATION_LEVEL="$SWIFT_OPT" \
   SWIFT_ENABLE_INCREMENTAL_COMPILATION=YES SWIFT_ENABLE_BATCH_MODE=YES \
-  DEBUG_INFORMATION_FORMAT=dwarf-with-dsym \
+  DEBUG_INFORMATION_FORMAT=dwarf \
   NATIVEAGENT_MAC_BUNDLE_ID="$NATIVEAGENT_MAC_BUNDLE_ID" \
   NATIVEAGENT_MAC_WIDGET_BUNDLE_ID="${NATIVEAGENT_MAC_WIDGET_BUNDLE_ID:-$NATIVEAGENT_MAC_BUNDLE_ID.widget}" \
   NATIVEAGENT_MAC_APP_GROUP_ID="${NATIVEAGENT_MAC_APP_GROUP_ID:-group.$NATIVEAGENT_MAC_BUNDLE_ID}" \
@@ -144,14 +139,9 @@ xcodebuild -quiet \
   NATIVEAGENT_MOBILE_SOURCE_KEY="$NATIVEAGENT_MOBILE_SOURCE_KEY" \
   NATIVEAGENT_DEVICE_SYNC="$NATIVEAGENT_DEVICE_SYNC" \
   NATIVEAGENT_RELEASE_PAGE_URL="$NATIVEAGENT_RELEASE_PAGE_URL" \
-  NATIVEAGENT_EMBEDDING_MODEL_DIR="$EMBEDDING_MODEL_DIR" \
-  NATIVEAGENT_EMBEDDING_DISTRIBUTION="${NATIVEAGENT_EMBEDDING_DISTRIBUTION:-bundled}" \
-  NATIVEAGENT_EMBEDDING_DOWNLOAD_MANIFEST="${NATIVEAGENT_EMBEDDING_DOWNLOAD_MANIFEST:-}" \
-  NATIVEAGENT_STAMP_REPO_PATH=YES \
-  NATIVEAGENT_SOURCE_CONTENT_ID="$BUILD_SOURCE_CONTENT_ID" \
   build
 compile_end=$SECONDS
-BUILT_APP="$DERIVED_DATA/Build/Products/$XCODE_CONFIG/$APP_NAME.app"
+BUILT_APP="$DERIVED_DATA/Build/Products/$XCODE_CONFIG/$NATIVEAGENT_PRODUCT/$APP_NAME.app"
 [[ "$(nativeagent_source_content_id "$ROOT")" == "$BUILD_SOURCE_CONTENT_ID" ]] \
   || { echo '[build_and_run.sh] ERROR: source content moved during compilation.' >&2; exit 1; }
 
@@ -169,6 +159,8 @@ rm -rf "$BUNDLE"
 # by then or it would delete the freshly installed bundle).
 trap 'rm -rf "$ROOT/dist/.$APP_NAME.app.staging.$$" "$NATIVEAGENT_SIGNING_WORK"' EXIT
 ditto "$BUILT_APP" "$BUNDLE"
+NATIVEAGENT_STAMP_REPO_PATH=YES \
+  nativeagent_stamp_bundle "$BUNDLE" "$ROOT" "$BUILD_SOURCE_CONTENT_ID" "$EMBEDDING_MODEL_DIR"
 if [[ -d "$BUNDLE/Contents/Resources/embedding" ]]; then
   echo "[embedding] staged $(basename "$EMBEDDING_MODEL_DIR") ($(du -sh "$BUNDLE/Contents/Resources/embedding" | cut -f1))"
 fi

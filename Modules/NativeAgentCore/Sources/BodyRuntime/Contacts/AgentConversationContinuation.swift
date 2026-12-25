@@ -2,7 +2,6 @@ import MacNerves
 import SenseCore
 import MindCore
 import ProviderRouting
-import CryptoKit
 import DeskCore
 import Foundation
 import NativeAgentShared
@@ -75,11 +74,8 @@ public struct AgentConversationContinuation: Sendable {
                     _ = try store.update(id: row.id, operationID: row.operationID, touch: false) { if $0.phase == "waiting" { $0.nextReadAt = Date() } }
                 }
             } catch {
-                RepairOwed.owe(dataRoot, id: "contact-push:" + peer, kind: .message,
-                    operation: "contact.push.invalidate:" + peer, owner: task,
-                    words: "The contact's task changed, but its waiting conversation could not be marked for reading: "
-                        + error.localizedDescription,
-                    lever: "Repair the conversation store, then read this retained task; do not resend its message.")
+                nativeLog("AgentConversationContinuation: task %@ changed; its conversation reads it at its next read time: %@",
+                    task, error.localizedDescription)
             }
         }
         try Task.checkCancellation()
@@ -134,34 +130,49 @@ public struct AgentConversationContinuation: Sendable {
             await dot.stopSubscriptions()
             await dotTransport.stop()
             await AgentDiscoverySession.shared.stop()
-            await AgentConversationLiveHub.shared.shutdown()
         }
     }
 
     public func reconcileReplies() async throws {
-        let lifecycle = ReplyCompletionLedger.claudeReplies(dataRoot: dataRoot)
-        let human = ReplyCompletionLedger.humanReplies(dataRoot: dataRoot)
+        try await ReplyCompletionLedger.letGoUnkept(dataRoot: dataRoot)
         var firstError: Error?
-        for owner in [lifecycle, human, self.lifecycle] {
+        for owner in [ReplyCompletionLedger.claudeReplies(dataRoot: dataRoot), .humanReplies(dataRoot: dataRoot), lifecycle] {
             do {
-                _ = try await owner.reconcileInterruptedClaims()
+                try await owner.reconcileInterruptedClaims()
                 try await owner.reconcileSavedDeliveries(sender: completionSender,
-                    client: engine.resolve().chatClient(profile: .bridge), notifyRequestedResult: owner.receiptURL != human.receiptURL)
+                    client: engine.resolve().chatClient(profile: .bridge), notifyRequestedResult: owner.door != .humanReply)
             } catch is CancellationError { throw CancellationError() }
             catch {
                 if firstError == nil { firstError = error }
-                nativeLog("Reply recovery for %@ failed: %@", owner.receiptURL.path, error.localizedDescription)
+                nativeLog("Reply recovery for %@ failed: %@", owner.door.rawValue, error.localizedDescription)
             }
         }
-        let owed = Set(try await self.lifecycle.reconciliationRows().filter { $0.status == "owed" || $0.status == "sent_unconfirmed" }.map(\.id))
-        for row in try store.records() where row.phase == "attention" && row.receipt != nil
-            && owed.contains("agent-conversation:" + row.operationID)
-            && !(row.deliveryState == "delivering" && row.automaticRead) && row.shownInline != row.operationID + ":ready" {
-            _ = try store.update(id: row.id, operationID: row.operationID, touch: false) {
-                $0.deliveryState = "delivering"; $0.automaticRead = true; $0.nextReadAt = Date()
-            }
+        for row in try store.records() where row.receipt != nil && !AgentConversationSession.stoppedOrReleased(row)
+            && (row.deliveryState == "delivering" || row.deliveryState == "sent_unconfirmed"
+                || row.phase == "attention" && row.deliveryState != "delivered") {
+            try Task.checkCancellation()
+            do { try await reconcileReturn(row) }
+            catch let failure as AgentConversationStore.Failure where failure.isMovedOn { continue }
+            catch is CancellationError { throw CancellationError() }
+            catch { if firstError == nil { firstError = error } }
         }
         if let firstError { throw firstError }
+    }
+
+    private func reconcileReturn(_ row: AgentConversationRecord) async throws {
+        guard let state = try lifecycle.load("agent-conversation:" + row.operationID) else { return }
+        switch state.delivery?.status {
+        case "completed", "steered", "sent_unconfirmed":
+            let unconfirmed = state.delivery?.status == "sent_unconfirmed"
+            if unconfirmed && row.deliveryState == "sent_unconfirmed" { return }
+            let run = row.requestedCheck == nil ? state.response?.runId : nil
+            try await finish(row, delivered: true, runID: run, sessionID: state.response?.sessionId ?? row.scopeSessionID,
+                             sentUnconfirmed: unconfirmed, recovering: true)
+        case "stopped", "let_go", "failed_before_answer", "failed_pre_dispatch", "rejected", "outcome_unknown":
+            guard row.deliveryState == "delivering" || row.deliveryState == "sent_unconfirmed" else { return }
+            try await finish(row, delivered: false, runID: row.deliveryRunID, sessionID: row.scopeSessionID, recovering: true)
+        default: return
+        }
     }
 
     package func tick(workspace: WorkspaceOperation) async throws {
@@ -198,18 +209,13 @@ public struct AgentConversationContinuation: Sendable {
         }
         let now = Date()
         let due = rows.filter {
-            ($0.notice != nil || !dotAgents.contains($0.agent) && $0.automaticRead && ($0.phase == "waiting" || $0.deliveryState == "delivering"))
+            ($0.pendingNotice != nil || !dotAgents.contains($0.agent) && $0.automaticRead && ($0.phase == "waiting" || $0.deliveryState == "delivering"))
                 && Self.hasPendingRead($0, at: now)
         }
-        if let next = rows.filter({ $0.agent.hasPrefix("peer:") && $0.phase == "waiting" && $0.automaticRead })
+        if let next = rows.lazy.filter({ $0.agent.hasPrefix("peer:") && $0.phase == "waiting" && $0.automaticRead })
             .compactMap(\.nextReadAt).filter({ $0 > now }).min() {
             do { try await OneClock.at(dataRoot).declare(.init(id: "agent:next", next: next)) }
-            catch {
-                RepairOwed.owe(dataRoot, id: "contact-reply-clock", kind: .message,
-                    operation: "contact.reply.schedule", owner: "clock/times.json",
-                    words: "The next read of a waiting reply could not be scheduled: " + error.localizedDescription,
-                    lever: "Repair the clock; the next conversation change schedules it again.")
-            }
+            catch { nativeLog("AgentConversationContinuation: the next reply read is not on the clock: %@", error.localizedDescription) }
         }
         for contact in Set(due.map(\.agent)) {
             replyWork.state.withLock { state in
@@ -217,23 +223,12 @@ public struct AgentConversationContinuation: Sendable {
                 if state.tasks[contact] != nil { state.pending.insert(contact); return }
                 state.tasks[contact] = Task {
                     let read: Bool
-                    do {
-                        let result = try await readDueReplies(contact: contact, noticesOnly: dotAgents.contains(contact))
-                        read = result.rearm
-                        if result.checked {
-                            RepairOwed.settle(dataRoot, operation: "contact.reply.read:" + contact, evidence: .init(source: "contact-read", id: contact))
-                        }
-                    }
+                    do { read = try await readDueReplies(contact: contact, noticesOnly: dotAgents.contains(contact)) }
                     catch is CancellationError { read = false }
                     catch let failure as AgentConversationStore.Failure where failure.isMovedOn { read = false }
                     catch {
                         read = false
-                        let who = (try? AgentContactIdentity(dataRoot: dataRoot)).flatMap { AgentScreen.peerName(identity: $0)(contact) } ?? contact
-                        let why = error.localizedDescription
-                        RepairOwed.owe(dataRoot, id: "contact-reply:" + contact, kind: .message,
-                            operation: "contact.reply.read:" + contact, owner: contact,
-                            words: "Reply handling for \(who) failed: " + why + (why.hasSuffix(".") ? "" : ".") + " Its saved reply remains owed.",
-                            lever: "Repair the named conversation or delivery evidence, then read that contact again.")
+                        nativeLog("AgentConversationContinuation: replies from %@ were not handled: %@", contact, error.localizedDescription)
                     }
                     await settle {
                         let rearm = replyWork.state.withLock { state in
@@ -249,28 +244,25 @@ public struct AgentConversationContinuation: Sendable {
         if let firstError { throw firstError }
     }
 
-    private func readDueReplies(contact: String, noticesOnly: Bool) async throws -> (rearm: Bool, checked: Bool) {
+    private func readDueReplies(contact: String, noticesOnly: Bool) async throws -> Bool {
         var read = Set<String>()
         var rearm = false
-        var checked = true
         while true {
             try Task.checkCancellation()
             let now = Date()
-            guard let row = try store.records().filter({
+            guard let row = try store.records().lazy.filter({
                 $0.agent == contact && !read.contains($0.operationID)
-                    && ($0.notice != nil || !noticesOnly && $0.automaticRead && ($0.phase == "waiting" || $0.deliveryState == "delivering"))
+                    && ($0.pendingNotice != nil || !noticesOnly && $0.automaticRead && ($0.phase == "waiting" || $0.deliveryState == "delivering"))
                     && Self.hasPendingRead($0, at: now)
-            }).sorted(by: { ($0.nextReadAt ?? .distantPast) < ($1.nextReadAt ?? .distantPast) }).first else { return (rearm, checked) }
+            }).min(by: { ($0.nextReadAt ?? .distantPast) < ($1.nextReadAt ?? .distantPast) }) else { return rearm }
             read.insert(row.operationID)
-            if let notice = row.notice {
+            if let notice = row.pendingNotice {
                 rearm = true
                 do {
                     try await deliver(row, receipt: .object(["event": .string(notice.event), "text": .string(notice.text)]),
                                       notice: notice)
                 } catch is CancellationError { throw CancellationError() }
-                catch {
-                    try await repairNotice(row, notice, cause: error.localizedDescription)
-                }
+                catch { try told(row, notice, undelivered: error.localizedDescription) }
                 continue
             }
             guard let started = row.operationStartedAt else {
@@ -286,7 +278,7 @@ public struct AgentConversationContinuation: Sendable {
                     continue
                 }
                 let peers = try AgentPeerStore(dataRoot: dataRoot).listIfPresent()
-                if peers == nil, row.agent.hasPrefix("peer:") { checked = false; continue }
+                if peers == nil, row.agent.hasPrefix("peer:") { continue }
                 rearm = true
                 guard let peer = peers?.first(where: {
                     "peer:" + $0.id == row.agent
@@ -297,9 +289,6 @@ public struct AgentConversationContinuation: Sendable {
                 else {
                     try attention(row, "This contact or its conversation route changed. Reopen the conversation before continuing.")
                     continue
-                }
-                _ = try store.update(id: row.id, operationID: row.operationID, touch: false) {
-                    $0.nextReadAt = nil
                 }
                 if row.deliveryState == "delivering", let receipt = row.receipt {
                     try await deliver(row, receipt: receipt, peer: peer)
@@ -323,13 +312,12 @@ public struct AgentConversationContinuation: Sendable {
                     continue
                 }
                 let settled = fields["terminal"] == .bool(true) || fields["needs_input"] == .bool(true)
-                let cached = AgentConversationStore.cacheReceipt(receipt)
                 var offset: TimeInterval = 60
                 while started + offset <= Date() { offset += min(offset, 1800) }
                 let next = started + offset
                 _ = try store.update(id: row.id, operationID: row.operationID, touch: settled) {
-                    $0.receipt = cached
-                    if !settled, $0.phase == "waiting", $0.nextReadAt == nil { $0.nextReadAt = next }
+                    $0.receipt = receipt
+                    if !settled, $0.phase == "waiting", $0.nextReadAt == row.nextReadAt { $0.nextReadAt = next }
                     if $0.conversationID == nil, let conversation = fields["conversation_id"]?.nonblankString {
                         $0.conversationID = conversation
                     }
@@ -342,7 +330,7 @@ public struct AgentConversationContinuation: Sendable {
                     continue
                 }
                 if settled {
-                    try await deliver(row, receipt: cached, peer: peer)
+                    try await deliver(row, receipt: receipt, peer: peer)
                     continue
                 }
             } catch is CancellationError { throw CancellationError() }
@@ -354,8 +342,8 @@ public struct AgentConversationContinuation: Sendable {
     }
 
     private static func hasPendingRead(_ row: AgentConversationRecord, at now: Date) -> Bool {
-        if row.notice != nil { return true }
-        if row.notice == nil, row.agent.hasPrefix("bot-run:"), row.deliveryState != "delivering" { return true }
+        if row.pendingNotice != nil { return true }
+        if row.agent.hasPrefix("bot-run:"), row.deliveryState != "delivering" { return true }
         return row.nextReadAt.map { $0 <= now } == true
     }
 
@@ -379,67 +367,63 @@ public struct AgentConversationContinuation: Sendable {
         let deliveryID = "agent-conversation:" + row.operationID + (notice.map { ":" + $0.event } ?? "")
         let session = peer.map { ContactThread.session(owner: $0.id, conversation: row.conversationID) } ?? row.scopeSessionID
         let route = AgentBridgeCompletionRoute(asking: row, turnSessionId: session)
-        let retainedReply: ContactThread.Line?
+        let retainedReply: HistoryChatMessage?
         if notice == nil, peer != nil {
             let path = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
-            let rows = try await DurableFiles.withFileLock(path) { try await DurableFiles.readJSONL(path) }
-            retainedReply = rows.reversed().lazy.compactMap { value -> ContactThread.Line? in
-                guard case .object(let fields) = value else { return nil }
-                return ContactThread.Line(fields)
-            }.first { $0.answers == row.operationID && $0.run != nil }
+            retainedReply = try await DurableFiles.withFileLock(path) { try await StandingTranscripts.saved(at: path).rows }
+                .last { $0.row.line.answers == row.operationID }
+            guard retainedReply == nil || retainedReply?.savedRunID != nil else { throw CocoaError(.fileReadCorruptFile) }
         } else { retainedReply = nil }
         let turnSurface: String
         let turnEnvelope: TurnEnvelope
         var origin: ChatMessageOrigin
         let incoming: String
+        let frame: FramedReply?
         let attribution: MessageAttribution
         if let notice {
             turnSurface = "chat"
             turnEnvelope = TurnEnvelope.native("contact.notice").withDeliveryRoute(route.chatToolReplyRoute)
             origin = ChatMessageOrigin(surface: turnSurface, agent: "self", authored: .agent, replyTo: deliveryID)
             incoming = notice.text
+            frame = nil
             attribution = MessageAttribution(.body, relay: .init(surface: "contact.notice", replyTo: deliveryID))
         } else if let peer {
             turnSurface = "chat"
             turnEnvelope = TurnEnvelope.native("contact.reply").withDeliveryRoute(route.chatToolReplyRoute)
             origin = ChatMessageOrigin(surface: turnSurface, agent: "self", authored: .agent, replyTo: deliveryID)
-            incoming = incomingText(receipt, peer: peer, label: row.label, retainedText: retainedReply?.text)
-            if let fields = receipt.objectValue, AgentConversationExchange.answer(fields).text != nil
-                || (retainedReply != nil && fields["reply_location"]?.objectValue != nil) {
-                attribution = retainedReply.flatMap { MessageAttribution.recorded(in: $0.metadata) }
-                    ?? .reply(from: fields["reply_from"]?.stringValue, through: peer.id, conversationID: row.conversationID,
-                              to: deliveryID, identity: AgentContactIdentity(contacts: contacts))
-            } else {
-                attribution = MessageAttribution(.body, relay: .init(surface: "contact.reply", replyTo: deliveryID))
-            }
+            (incoming, attribution, frame) = heard(receipt, of: row, from: peer, retained: retainedReply, deliveryID: deliveryID, contacts: contacts)
         } else { throw StandingBotsError.invalidValue("A reply must have an identified author.") }
         if let peer { origin.peerSources = ["peer:" + peer.id] }
         let steeredOrigin = origin
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         let digest = try await lifecycle.cachedRequestDigest(deliveryId: deliveryID)
-            ?? SHA256.hash(data: try encoder.encode(receipt)).map { String(format: "%02x", $0) }.joined()
+            ?? SHA256Hex.of(try encoder.encode(receipt))
         let answered: Answered
         do {
             answered = try await answer(deliveryID, digest: digest, session: session, route: route, principal: row.agent,
-                                        runID: retainedReply?.run, start: {
+                                        runID: retainedReply?.savedRunID, start: {
                 _ = try store.update(id: row.id, operationID: row.operationID, touch: notice == nil) {
                     if notice == nil {
                         $0.receipt = receipt
                         $0.phase = $0.peerRefused ? "attention" : "ready"
-                        $0.deliveryState = "delivering"
+                        $0.deliveryState = "delivering"; $0.nextReadAt = nil
                         $0.shownInline = $0.operationID + ":" + $0.phase
                     }
                 }
             }) { runID, binding in
                 let client = try engine.resolve().chatClient(profile: .bridge)
-                let request = TurnRequest(message: incoming, sessionID: session, surface: turnSurface,
+                var request = TurnRequest(message: incoming, sessionID: session, surface: turnSurface,
                     suppressUserAppend: retainedReply != nil,
                     envelope: turnEnvelope, verifiedSessionID: session, replyRoute: route.chatToolReplyRoute,
-                    origin: steeredOrigin, attribution: attribution, pinnedRunID: runID, codexCompletion: binding, threadKind: .agent,
+                    origin: steeredOrigin, attribution: attribution, pinnedRunID: runID, codexCompletion: binding,
+                    queryUserMessage: frame?.body.value, threadKind: .agent,
                     ownedSessionID: peer.map { ContactThread.session(owner: $0.id, conversation: row.conversationID) })
-                let incomingTurn = request.turn(dataRoot: dataRoot)
+                request.contactFrame = frame
+                var asked = request.turn(dataRoot: dataRoot)
+                asked.causes = [row.operationID]
+                let incomingTurn = asked
                 let admitted = try await TurnAdmission.admittedRun(turn: incomingTurn,
-                    arrival: request.arrival(retainedReply != nil ? .saved : .shown), dataRoot: dataRoot, waitForCapacity: true) { turn in
+                    arrival: request.arrival(retainedReply != nil ? .saved : .shown), dataRoot: dataRoot, waitForCapacity: true) { [request] turn in
                     (try await request.chat(on: client, holding: turn), turn)
                 }
                 if notice == nil, case .ran(let (response, _)) = admitted {
@@ -545,29 +529,19 @@ public struct AgentConversationContinuation: Sendable {
             sender: completionSender, lifecycle: lifecycle), runID: response.runId)
     }
 
-    private func repairNotice(_ row: AgentConversationRecord, _ notice: AgentConversationNotice, cause: String) async throws {
-        try await RepairOwed.owe(ExperienceStore.at(dataRoot),
-            id: "contact-notice:" + row.operationID + ":" + notice.event, kind: .message,
-            operation: "contact.notice:" + row.operationID + ":" + notice.event, owner: row.agent,
-            words: "The retained notice could not be delivered: " + cause,
-            lever: "Repair this notice's delivery evidence; its reply read remains independent.")
-        try told(row, notice)
-    }
-
-    private func told(_ row: AgentConversationRecord, _ notice: AgentConversationNotice) throws {
+    private func told(_ row: AgentConversationRecord, _ notice: AgentConversationNotice, undelivered: String? = nil) throws {
         _ = try store.update(id: row.id, operationID: row.operationID, touch: false) {
-            if $0.notice == notice { $0.notice = nil }
+            guard $0.notice == notice else { return }
+            $0.notice?.undelivered = undelivered
+            if undelivered == nil { $0.notice = nil }
         }
     }
 
-
     private func settleShownInline(_ row: AgentConversationRecord) async throws {
         let deliveryID = "agent-conversation:" + row.operationID
-        if let owed = try await lifecycle.reconciliationRows().first(where: {
-            $0.id == deliveryID && ($0.status == "owed" || $0.status == "sent_unconfirmed")
-        }) {
+        if let digest = try lifecycle.owedDigest(deliveryID) {
             try await lifecycle.recordDelivery(.init(status: "completed", surface: row.sourceSurface, delivery: "shown_inline",
-                artifactCount: 0, attempts: 0, reason: "The waiting call showed the reply."), deliveryId: deliveryID, requestDigest: owed.digest)
+                artifactCount: 0, attempts: 0, reason: "The waiting call showed the reply."), deliveryId: deliveryID, requestDigest: digest)
         }
         _ = try store.update(id: row.id, operationID: row.operationID, touch: false) {
             guard $0.deliveryState == "delivering" || $0.automaticRead else { return }
@@ -575,8 +549,10 @@ public struct AgentConversationContinuation: Sendable {
         }
     }
 
-    func finish(_ row: AgentConversationRecord, delivered: Bool, runID: String?, sessionID: String, sentUnconfirmed: Bool = false) async throws {
+    func finish(_ row: AgentConversationRecord, delivered: Bool, runID: String?, sessionID: String,
+                sentUnconfirmed: Bool = false, recovering: Bool = false) async throws {
         _ = try store.update(id: row.id, operationID: row.operationID) {
+            if recovering && $0 != row { throw AgentConversationStore.Failure.movedOn }
             $0.phase = delivered && !$0.peerRefused ? "ready" : "attention"
             $0.deliveryState = sentUnconfirmed ? "sent_unconfirmed" : delivered ? "delivered" : "attention"
             $0.deliveryRunID = runID; $0.automaticRead = false; $0.nextReadAt = nil
@@ -590,10 +566,10 @@ public struct AgentConversationContinuation: Sendable {
     func attention(_ row: AgentConversationRecord, _ detail: String, receipt: JSONValue? = nil) throws {
         _ = try store.update(id: row.id, operationID: row.operationID) {
             $0.phase = "attention"; $0.automaticRead = false; $0.nextReadAt = nil
-            if let receipt { $0.receipt = AgentConversationStore.cacheReceipt(receipt) }
+            if let receipt { $0.receipt = receipt }
             if case .object(var fields)? = $0.receipt {
                 fields["conversation_attention"] = .string(detail)
-                $0.receipt = AgentConversationStore.cacheReceipt(.object(fields))
+                $0.receipt = .object(fields)
             } else { $0.receipt = .object(["status": .string("attention"), "detail": .string(detail)]) }
             $0.deliveryState = detail
         }
@@ -609,16 +585,17 @@ public struct AgentConversationContinuation: Sendable {
         let first = try await tools.dispatch(tool: "agent_read", input: input, surface: "chat", turn: turn, invocation: invocation)
         guard peer.transport == .nativeAgent, case .object(var fields) = first,
               case .object(var evidence)? = fields["remote_evidence"],
-              var body = fields["reply"]?.nonblankString else { return first }
-        for _ in 0..<3 where evidence["has_more"] == .bool(true) {
+              var body = fields["reply"]?.nonemptyString else { return first }
+        while evidence["has_more"] == .bool(true) {
             try Task.checkCancellation()
             guard let offset = evidence["next_offset"] else { break }
             var page = input; page["offset"] = offset
             let next = try await tools.dispatch(tool: "agent_read", input: page, surface: "chat", turn: turn, invocation: invocation)
             guard case .object(let nextFields) = next,
                   nextFields["status"] == fields["status"],
-                  let addition = nextFields["reply"]?.nonblankString,
+                  let addition = nextFields["reply"]?.nonemptyString,
                   case .object(let nextEvidence)? = nextFields["remote_evidence"],
+                  nextEvidence["offset"] == offset, nextEvidence["run_id"] == evidence["run_id"],
                   nextEvidence["next_offset"] != offset else { break }
             body += addition; evidence = nextEvidence
         }
@@ -627,32 +604,34 @@ public struct AgentConversationContinuation: Sendable {
         return .object(fields)
     }
 
-    private func incomingText(_ receipt: JSONValue, peer: AgentPeerContact, label: String, retainedText: String? = nil) -> String {
-        guard case .object(let fields) = receipt else { return "Status for \(peer.name): unreadable receipt." }
-        let answer = AgentConversationExchange.answer(fields).text
-        let retained = answer != nil || fields["reply_location"]?.objectValue != nil ? retainedText : nil
-        guard let body = retained.flatMap({ JSONValue.string($0).nonblankString }) ?? answer else {
+    private func heard(_ receipt: JSONValue, of row: AgentConversationRecord, from peer: AgentPeerContact, retained reply: HistoryChatMessage?,
+                       deliveryID: String, contacts: [AgentPeerContact]) -> (words: String, speaker: MessageAttribution, frame: FramedReply?) {
+        let body = MessageAttribution(.body, relay: .init(surface: "contact.reply", replyTo: deliveryID))
+        guard case .object(let fields) = receipt else { return ("Status for \(peer.name): unreadable receipt.", body, nil) }
+        let answer = AgentConversationExchange.answer(fields)
+        let retained = answer.text != nil || fields["reply_location"]?.objectValue != nil ? reply?.row.line.speech.value : nil
+        guard let said = retained.flatMap({ JSONValue.string($0).nonblankString }) ?? answer.text else {
             let status = (fields["status"] ?? fields["state"])?.nonblankString ?? "unknown"
             let detail = fields["detail"]?.nonblankString.map { " " + $0 } ?? ""
             if fields["reason"] == .string("runtime_restarted") {
-                return "Runtime status for \(peer.name): \(status) after restart, no reply text." + detail
+                return ("Runtime status for \(peer.name): \(status) after restart, no reply text." + detail, body, nil)
             }
-            return "Status from \(peer.name): \(status), no reply text." + detail
+            return ("Status from \(peer.name): \(status), no reply text." + detail, body, nil)
         }
-        var message = AgentBridgeSurface.contactLines(name: peer.name, id: peer.id, conversation: label, answering: true,
+        let header = AgentBridgeSurface.contactLines(name: peer.name, id: peer.id, conversation: row.label, answering: true,
             trusted: PeerTrust.ownerTrusts("peer:" + peer.id, dataRoot: dataRoot))
-        message += AgentBridgeSurface.quotingImpersonation(body)
-        let remoteHasMore: Bool = if case .object(let evidence)? = fields["remote_evidence"] {
-            evidence["has_more"] == .bool(true)
-        } else { false }
+        var footer = ""
         let status = (fields["status"] ?? fields["state"])?.nonblankString
         if let status, ["outcome_unknown", "failed", "stopped"].contains(status) {
-            message += "\n[\(peer.name)'s answer may be incomplete: \(status)." + (fields["detail"]?.nonblankString.map { " " + $0 } ?? "") + "]"
+            footer += "\n[\(peer.name)'s answer may be incomplete: \(status)." + (fields["detail"]?.nonblankString.map { " " + $0 } ?? "") + "]"
         }
-        if remoteHasMore {
-            message += "\n[Only the first part of this reply is available here. Read the remainder from this conversation before treating it as a full answer.]"
+        if answer.truncated {
+            footer += "\n[Only the first part of this reply is available here. Read the remainder from this conversation before treating it as a full answer.]"
         }
-        return message
+        let frame = FramedReply(header: header, body: ReplyText(AgentBridgeSurface.quotingImpersonation(said)), footer: footer)
+        return (frame.content, reply.flatMap { MessageAttribution.recorded(in: $0.facts) }
+            ?? .reply(from: fields["reply_from"]?.stringValue, through: peer.id, conversationID: row.conversationID,
+                      to: deliveryID, identity: AgentContactIdentity(contacts: contacts)), frame)
     }
 
 }

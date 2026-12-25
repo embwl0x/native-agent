@@ -2,25 +2,9 @@ import Foundation
 import SwiftUI
 import NativeAgentShared
 import AppKit
-// Blueprint: | `ChatView+PinnedSessions.swift` | `ChatView`: feed pin presentation, body pin acts and local drop intake |
+// Blueprint: | `ChatView+PinnedSessions.swift` | `ChatView`: a conversation dropped on the chat is pinned and opened |
 
 extension ChatView {
-
-    func pinSession(_ sessionId: String, selectAfterPin: Bool = true) {
-        Task {
-            let result = await appModel.performChatMutation(.pinConversation(session: sessionId), success: "Conversation pinned")
-            guard result.succeeded else { showToast(result.userMessage); return }
-            if selectAfterPin { await appModel.selectChatSession(id: sessionId) }
-        }
-    }
-
-    func unpinSession(_ sessionId: String) {
-        Task {
-            let result = await appModel.performChatMutation(.unpinConversation(session: sessionId), success: "Conversation unpinned")
-            if !result.succeeded { showToast(result.userMessage) }
-        }
-    }
-
     func handlePinnedSessionDrop(providers: [NSItemProvider]) -> Bool {
         var accepted = false
         for provider in providers {
@@ -40,6 +24,7 @@ extension ChatView {
 
     func pinSessionFromDroppedPayload(_ payload: String) {
         guard let sessionId = payload.trimmedNonEmpty else { return }
-        pinSession(sessionId, selectAfterPin: true)
+        appModel.pinConversation(sessionId, true)
+        appModel.openConversation(sessionId)
     }
 }

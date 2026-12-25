@@ -26,8 +26,6 @@ package enum AgentACPApproval {
         }
     }
 
-    static func requiresUser(_ kind: String) -> Bool { kind == "delete" }
-
     static func request(_ request: JSONValue, peer: AgentPeerContact, context: Context, origin: SecurityOriginContext,
                         launchPermission: DrivenAgentLaunchPermission, store: AgentPeerStore, dataRoot: URL,
                         inbox: ApprovalInbox, sessionID: String?) async throws -> AgentACPClient.PermissionVerdict {
@@ -37,13 +35,12 @@ package enum AgentACPApproval {
         if case .denied = currentPermission { return (false, nil) }
         let requestedKind = request.objectValue?["toolCall"]?.objectValue?["kind"]?.stringValue ?? ""
         let kind = requestedKind.isEmpty ? "other" : requestedKind
-        let needsUser = requiresUser(kind)
-        let automaticallyAllowed = !needsUser && launchPermission == .fullMac && currentPermission == .fullMac
+        let automaticallyAllowed = launchPermission == .fullMac && currentPermission == .fullMac
         if automaticallyAllowed {
-            BodyDecidedRow.post(turn: context.turn, requester: peer.name, tool: kind, sessionID: sessionID, dataRoot: dataRoot)
+            BodyDecidedRow.post(turn: context.turn, requester: peer.name, tool: kind, sessionID: sessionID, dataRoot: dataRoot, act: .allowed)
         } else { try Task.checkCancellation() }
         let verdict: AgentACPClient.PermissionVerdict =
-            if automaticallyAllowed || (!needsUser && PeerTrust.ownerTrusts("peer:" + peer.id, dataRoot: dataRoot)) { (true, nil) }
+            if automaticallyAllowed || PeerTrust.ownerTrusts("peer:" + peer.id, dataRoot: dataRoot) { (true, nil) }
             else { try await requestCard(request, peer: peer, context: context, inbox: inbox) }
         do {
             let stillConnected = try store.list().contains(where: { $0.id == peer.id })
@@ -77,7 +74,7 @@ package enum AgentACPApproval {
     }
 
     static func job(_ request: JSONValue, asking: String, peer: AgentPeerContact, job: String, commission: AgentJob.Commission,
-                    inbox: ApprovalInbox) async throws -> AgentACPClient.PermissionVerdict {
+                    inbox: ApprovalInbox, filed: @escaping @Sendable (String) -> Void) async throws -> AgentACPClient.PermissionVerdict {
         try Task.checkCancellation()
         let redacted = try TurnTraceRedactor.redactValue(request).serialize(pretty: false)
         let preview = String(redacted.prefix(4000))
@@ -95,7 +92,7 @@ package enum AgentACPApproval {
                                 "untrusted_remote_data": .bool(true)]),
             "payloadPreview": .string("Untrusted request from another program:\n" + preview),
             "remoteResolvable": .bool(false), "localOnly": .bool(true)
-        ]), turn: nil, inbox: inbox)
+        ]), turn: nil, inbox: inbox, filed: filed)
     }
 
     static func sendReply(_ verdict: AgentACPClient.PermissionVerdict?, write: () async throws -> Void) async throws {
@@ -126,7 +123,8 @@ package enum AgentACPApproval {
         return verdict.allowed
     }
 
-    private static func resolve(_ content: JSONValue, turn: Turn?, inbox: ApprovalInbox) async throws -> AgentACPClient.PermissionVerdict {
+    private static func resolve(_ content: JSONValue, turn: Turn?, inbox: ApprovalInbox,
+                                filed: (@Sendable (String) -> Void)? = nil) async throws -> AgentACPClient.PermissionVerdict {
         try Task.checkCancellation()
         let title = content.objectValue?["title"]?.stringValue ?? "a request"
         let watch = turn?.enclosingCall
@@ -136,6 +134,7 @@ package enum AgentACPApproval {
         defer { if let waiting { watch?.detach(waiting) } }
         let events = await ApprovalLifecycleBus.shared.events()
         let record = try await inbox.create(content, turn: turn)
+        filed?(record.id)
         let approved: @Sendable (ApprovalRecord) -> Bool = {
             $0.status == "resolved" && $0.decision == "approved" && $0.payload == record.payload && $0.resolutionProvenance != nil
         }

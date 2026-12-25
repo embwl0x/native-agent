@@ -3,12 +3,11 @@ import PersistenceCore
 // Blueprint: | `AgentConversationRecord+PeerHealth.swift` | Peer-health projection from recorded exchange and receipt evidence. |
 
 extension AgentConversationRecord {
-    struct ExchangeHealthInput: Sendable, Equatable {
-        let id: String
-        let hasReply: Bool
-        let sentAt: Date
-        let settledAt: Date?
+    var lastReplyAt: Date? {
+        (exchanges ?? []).lazy.filter(\.replied).map { $0.settledAt ?? $0.sentAt }.max()
     }
+
+    var currentSettledAt: Date? { exchanges?.last { $0.id == operationID }?.settledAt }
 
     struct PeerHealthInput: Sendable, Equatable {
         let id: String
@@ -20,7 +19,8 @@ extension AgentConversationRecord {
         let sendFailed: Bool
         let sendEvidence: [String: JSONValue]
         let awaitingApproval: Bool
-        let exchanges: [ExchangeHealthInput]
+        let lastReplyAt: Date?
+        let currentSettledAt: Date?
     }
 
     static func peerHealthDigest(_ rows: [AgentConversationRecord]) -> [PeerHealthInput] {
@@ -36,9 +36,8 @@ extension AgentConversationRecord {
                 sendFailed: row.sendFailed,
                 sendEvidence: row.sendEvidence,
                 awaitingApproval: AgentConversationSession.awaitingApproval(row),
-                exchanges: (row.exchanges ?? []).map {
-                    ExchangeHealthInput(id: $0.id, hasReply: $0.reply != nil, sentAt: $0.sentAt, settledAt: $0.settledAt)
-                }
+                lastReplyAt: row.lastReplyAt,
+                currentSettledAt: row.currentSettledAt
             )
         }.sorted { ($0.agent, $0.id) < ($1.agent, $1.id) }
     }

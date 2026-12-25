@@ -13,11 +13,14 @@ public final class ChatContentCache<Value: Sendable>: Sendable {
 
     public init() {}
 
+    func rest() { state.withLock { $0 = State() } }
+
     public func lookup(_ content: String) -> Value? {
         return state.withLock { $0.cache[content] }
     }
 
     public func insertIfAbsent(_ parsed: Value, for content: String) {
+        guard !MemoryPressureSense.isShort else { return }
         state.withLock { state in
             if state.cache[content] == nil {
                 state.cache[content] = parsed

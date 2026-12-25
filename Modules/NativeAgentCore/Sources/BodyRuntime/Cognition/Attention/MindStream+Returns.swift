@@ -1,13 +1,12 @@
 import ProviderRouting
 import SenseCore
 import MindCore
-import CryptoKit
 import DeskCore
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `MindStream+Returns.swift` | Return conversations under their access ceiling, settle whole inline answers and preserve causal moments, waits and endings |
+// Blueprint: | `MindStream+Returns.swift` | Offer what is owed to a conversation in batches that share one destination, let go of what no longer stands and give every batch its one ending |
 
 extension MindStream {
     public func returnTo(_ session: String, _ happenings: [Experience]) async {
@@ -15,13 +14,66 @@ extension MindStream {
         await held { await self.returnHeld(session, happenings) }
     }
 
-    private func returnHeld(_ session: String, _: [Experience]) async {
-        if returning[session] != nil { returning[session] = true; return }
-        returning[session] = false
+    struct ReturnPass {
+        var again = false
+        var offers: [ScopedWaiter]?
+    }
+
+    static func workEvidence(_ experience: Experience) -> Bool {
+        guard let news = experience.happening, news.kind == .returned, news.reply == nil else { return false }
+        return news.subject.hasPrefix(BodyCommands.subject) || news.subject.hasPrefix("job:")
+    }
+
+    private func offerWork(_ incoming: [Experience]? = nil, on session: String) async {
+        guard returning[session]?.offers != nil, incoming?.contains(where: Self.workEvidence) != false else { return }
+        let done = ScopedWaiter()
+        returning[session]?.offers?.append(done)
+        defer { done.resume() }
+        guard let running = await ChatTurnSteering.shared.openTurnID(in: session),
+              let available = await readReturns(session) else { return }
+        let held = Set(available.batches.filter { $0.end?.status != .stopped }.flatMap { $0.batch.members })
+        let ids = incoming.map { Set($0.map(\.id)) }
+        for row in available.owed where !held.contains(row.id) && ids?.contains(row.id) != false && Self.workEvidence(row) {
+            do {
+                guard !Task.isCancelled, await ChatTurnSteering.shared.isTurnOpen(sessionId: session, turnID: running) else { return }
+                let members = [row]
+                let state = try classifyReturns(members, on: session)
+                guard state.obsolete.isEmpty, state.missing.isEmpty, state.read.isEmpty else { continue }
+                let batch = try await reserve(members, on: session)
+                guard try await claim(batch) else { continue }
+                let waiter = ScopedWaiter()
+                if try await attemptReturn(batch, joining: (running, waiter)) == nil {
+                    returning[session]?.offers?.append(waiter)
+                }
+            } catch {
+                nativeLog("MindStream: %@ stays on its return route: %@", row.id, error.localizedDescription)
+            }
+        }
+    }
+
+    private func reserve(_ members: [Experience], on session: String) async throws -> Attention.Batch {
+        let opening = try await ReturnedWords.opening(on: session, members: members, root: dataRoot)
+        let batch = Attention.Batch(route: session, deliveryID: "return:" + UUID().uuidString,
+            members: members.map(\.id), digest: try Self.returnDigest(members), context: try JSONEncoder().encode(opening))
+        return try await Attention.accept(batch, dataRoot: dataRoot)
+    }
+
+    private func returnHeld(_ session: String, _ incoming: [Experience]) async {
+        if returning[session] != nil {
+            returning[session]?.again = true
+            await offerWork(incoming, on: session)
+            return
+        }
+        returning[session] = ReturnPass()
         defer { returning[session] = nil }
-        var attempted: Set<String> = []
+        let isWork = WorkConversation.handle(session) != nil
+        if isWork { guard await takeSeat() else { return } }
+        defer { if isWork { leaveSeat() } }
+        var attempted: Set<String> = [], lost: Set<String> = [], waiting: Set<String> = []
         repeat {
-            returning[session] = false
+            returning[session]?.again = false
+            attempted.subtract(waiting)
+            waiting.removeAll()
             var read = await readReturns(session)
             while let available = read, !Task.isCancelled {
                 let batch: Attention.Batch
@@ -33,48 +85,79 @@ extension MindStream {
                         let candidates = available.owed.filter {
                             !held.contains($0.id) && !attempted.contains($0.id)
                         }
-                        let currentMoments = await currentQueueMoments(candidates)
-                        let returns = try await currentReturns(currentMoments.happenings, on: session)
+                        let freshReturns = try await currentReturns(candidates, on: session)
+                        var current = await currentQueueMoments(freshReturns, on: session)
                         guard !Task.isCancelled else { return }
-                        let door = returns.lazy.compactMap(Self.replyDoor).first
-                        var current = returns.filter { Self.replyDoor($0).map { $0 == door } ?? true }
                         let older = current.filter(Self.receiptOnly).sorted { $0.at < $1.at }.dropLast(Self.receiptsCarried)
                         if !older.isEmpty {
                             try await Attention.accept(Array(older), by: .init(source: "conversation", id: session), dataRoot: dataRoot)
                             let noted = Set(older.map(\.id))
                             current.removeAll { noted.contains($0.id) }
                         }
-                        guard current.contains(where: { !Self.receiptOnly($0) }) else { break }
-                        let proposed = Attention.Batch(route: session, deliveryID: "return:" + UUID().uuidString,
-                            members: current.map(\.id), digest: try Self.returnDigest(current))
-                        batch = try await Attention.accept(proposed, dataRoot: dataRoot)
+                        let looks = try await lookMoments(current, on: session), fresh = Set(looks.map(\.id))
+                        if !Self.isHour(current), let running = await ChatTurnSteering.shared.openTurnID(in: session) {
+                            let own = current.filter { $0.happening?.cause == running && !Self.receiptOnly($0) && !fresh.contains($0.id) }
+                            let work = current.filter(Self.workEvidence)
+                            if !work.isEmpty {
+                                let started = work.filter { $0.happening?.cause == running }
+                                current = started.isEmpty ? work : started
+                            } else if !own.isEmpty { current = own }
+                            else if !looks.isEmpty { current = looks }
+                        } else if !looks.isEmpty { current = looks }
+                        guard let first = current.first(where: { !Self.receiptOnly($0) }) else { break }
+                        current.removeAll { !Self.receiptOnly($0) && !Self.isHour([$0]) && $0.happening?.reply != first.happening?.reply }
+                        batch = try await reserve(current, on: session)
                     }
                 } catch {
-                    oweReturn(available.owed, session: session, error: error)
+                    nativeLog("MindStream: what is owed to %@ waits for its next offering: %@", session, error.localizedDescription)
                     attempted.formUnion(available.owed.map(\.id))
                     break
                 }
                 attempted.formUnion(batch.members)
                 attempted.insert(batch.deliveryID)
-                let (proceed, obsolete) = await returnBatch(batch, available: available)
-                if obsolete { attempted.subtract(batch.members) }
+                returning[session]?.offers = []
+                if returning[session]?.again == true { await offerWork(on: session) }
+                let ending = await returnBatch(batch)
+                while let offer = returning[session]?.offers?.popLast() { await offer.park() }
+                returning[session]?.offers = nil
+                if ending == .superseded || ending == .lost && lost.isDisjoint(with: batch.members) {
+                    attempted.subtract(batch.members)
+                }
+                if ending == .lost {
+                    if !lost.isDisjoint(with: batch.members) { await leftNoRecord(session) }
+                    lost.formUnion(batch.members)
+                }
+                if ending == .waiting { waiting.insert(batch.deliveryID) }
                 read = await settle {
                     await self.readReturns(session)
                 }
-                guard proceed, !Task.isCancelled else { return }
+                guard ending != .stopped, !Task.isCancelled, !ChatCancelFlag.isRestarting else { return }
             }
-        } while returning[session] == true && !Task.isCancelled
+        } while returning[session]?.again == true && !Task.isCancelled
     }
 
-    private static func replyDoor(_ experience: Experience) -> String? {
-        guard let reply = experience.happening?.reply else { return nil }
-        let route = TurnEnvelope.fromPersistedMetadata(try? JSONValue.parse(Data(reply.utf8)))?.replyRoute
-        return (route?.surface ?? "") + ":" + (route?.destinationId ?? "")
+    private func lookMoments(_ happenings: [Experience], on session: String) async throws -> [Experience] {
+        if Self.isHour(happenings) { return [] }
+        guard let handle = WorkConversation.handle(session), happenings.contains(where: { $0.happening?.kind == .moment }),
+              let item = try await DeskStore(dataRoot: dataRoot).liveState().items.first(where: { $0.handle == handle }), item.opensLook else { return [] }
+        return happenings.filter { $0.happening.map { WorkRound.opensLook($0, of: item) } == true }
+    }
+
+    private func leftNoRecord(_ session: String) async {
+        guard let handle = WorkConversation.handle(session) else { return }
+        await settle {
+            do {
+                _ = try await MyQueue.handled(handle, moments: [], by: nil, admitted: nil,
+                    round: DeskRound(.nothing, behind: "My last two rounds left no record of how they ended"), store: DeskStore(dataRoot: self.dataRoot))
+            } catch {
+                nativeLog("MindStream: %@ could not be told its rounds were lost: %@", handle, error.localizedDescription)
+            }
+        }
     }
 
     private static let receiptsCarried = 20
 
-    private static func receiptOnly(_ experience: Experience) -> Bool {
+    static func receiptOnly(_ experience: Experience) -> Bool {
         experience.happening.map(AgentConversationStore.isDeliveryReceipt) ?? false
     }
 
@@ -119,24 +202,9 @@ extension MindStream {
         return needed
     }
 
-    func oweRead(_ route: String, error: any Error) {
-        RepairOwed.owe(dataRoot, id: "attention.owed:" + route, kind: .message,
-            operation: "attention.owed:" + route, owner: route,
-            words: "What is still owed to \(route) could not be read: " + error.localizedDescription,
-            lever: "Repair the experience record; unresolved happenings remain owed until the route is offered again.")
-    }
-
     func owedOnRoute(_ route: String) async throws -> [Experience] {
-        do {
-            let owed = try await Attention.owed(dataRoot: dataRoot).filter {
-                route == Attention.stream ? [nil, Attention.stream].contains($0.happening?.route) : $0.happening?.route == route
-            }
-            await RepairOwed.settle(dataRoot, operation: "attention.owed:" + route,
-                evidence: .init(source: "attention", id: route)).value
-            return owed
-        } catch {
-            oweRead(route, error: error)
-            throw error
+        try await Attention.owed(dataRoot: dataRoot).filter {
+            route == Attention.stream ? [nil, Attention.stream].contains($0.happening?.route) : $0.happening?.route == route
         }
     }
 
@@ -146,112 +214,104 @@ extension MindStream {
     }
 
     private func readReturns(_ session: String) async -> ReturnRead? {
-        guard let owed = try? await owedOnRoute(session) else { return nil }
         do {
-            let batches = try await Attention.batches(on: session, dataRoot: dataRoot)
-            return ReturnRead(owed: owed, batches: batches)
+            return ReturnRead(owed: try await owedOnRoute(session), batches: try await Attention.batches(on: session, dataRoot: dataRoot))
         } catch {
-            oweRead(session, error: error)
+            nativeLog("MindStream: what is still owed to %@ could not be read: %@", session, error.localizedDescription)
             return nil
         }
     }
 
-    private func classifyReturns(_ happenings: [Experience], on route: String) throws -> (obsolete: [Experience], read: [Experience]) {
+    func classifyReturns(_ happenings: [Experience], on route: String) throws -> (obsolete: [Experience], read: [Experience], missing: Set<String>) {
         let silent = happenings.filter { experience in
             guard let once = experience.happening?.once, once.hasPrefix(HeldSends.silenceOnce) else { return false }
             let id = String(once.dropFirst(HeldSends.silenceOnce.count))
-            return !HeldSends(dataRoot: dataRoot).read(id).owed
+            return !HeldSends(dataRoot: dataRoot).read(id).awaited
         }
         let returns = happenings.filter { $0.happening?.subject.hasPrefix("job:") == true }
-        guard !returns.isEmpty else { return (silent, []) }
+        guard !returns.isEmpty else { return (silent, [], []) }
         let jobs = try AgentJobStore(dataRoot: dataRoot).jobs()
-        var obsolete = silent, read: [Experience] = []
+        var obsolete = silent, read: [Experience] = [], missing = Set<String>()
         for experience in returns {
             guard let happening = experience.happening else { continue }
             let id = happening.subject.dropFirst(4)
-            guard let job = jobs.first(where: { $0.id == id && happening.once == $0.returnOnce }) else {
+            guard let job = jobs.first(where: { $0.id == id }) else {
+                missing.insert(experience.id)
+                continue
+            }
+            guard happening.once == job.returnOnce else {
                 obsolete.append(experience)
                 continue
             }
-            if job.receivedIn == route { read.append(experience) }
+            let received = job.receivedIn.map { WorkConversation.gave(job, in: $0) } == true
+            let accepted = job.state.isTerminal && job.request == nil && Self.workEvidence(experience)
+                && WorkConversation.gave(job, in: route) && job.judgments?.contains {
+                    $0.choice == .accepted && $0.ending == happening.once && $0.session == route
+                } == true
+            if received || accepted { read.append(experience) }
         }
-        return (obsolete, read)
+        return (obsolete, read, missing)
+    }
+
+    private func lateReturns(_ happenings: [Experience], on route: String) async throws -> [Experience] {
+        guard let handle = WorkConversation.handle(route) else { return [] }
+        let results = happenings.filter { experience in
+            guard let happening = experience.happening, happening.kind == .returned, happening.ownWork != false else { return false }
+            return ["job:", "command:", "conversation:", "desk:"].contains { happening.subject.hasPrefix($0) }
+        }
+        guard !results.isEmpty else { return [] }
+        let store = DeskStore(dataRoot: dataRoot)
+        let ended: String
+        if let item = try await store.liveState().items.first(where: { $0.handle == handle }) {
+            if item.status.isTerminal { ended = item.closedAt ?? item.updatedAt }
+            else if item.step?.status == .stopped { ended = item.updatedAt }
+            else if item.takesRounds, let round = item.round, round.outcome == .stopped { ended = round.at }
+            else { return [] }
+        } else if let archived = try await store.archivedRecord(handle) {
+            ended = archived.closedAt
+        } else { return [] }
+        guard let end = DeskClock.parseISO(ended) else { return [] }
+        let jobs = try AgentJobStore(dataRoot: dataRoot).jobs()
+        return results.filter { experience in
+            guard let happening = experience.happening else { return false }
+            let asked = happening.subject.hasPrefix("job:")
+                ? jobs.first { "job:" + $0.id == happening.subject }?.startedAt
+                : happening.cause.flatMap { HeldSends(dataRoot: dataRoot).read($0).sent?.at }
+            return asked.map { $0 <= end } ?? true
+        }
+    }
+
+    func stands(_ happenings: [Experience], on route: String) async throws -> Bool {
+        let state = try classifyReturns(happenings, on: route)
+        guard state.obsolete.isEmpty, state.missing.isEmpty, try await lateReturns(happenings, on: route).isEmpty else { return false }
+        return await currentQueueMoments(happenings, on: route, inBatch: true).count == happenings.count
     }
 
     func currentReturns(_ fresh: [Experience], on route: String) async throws -> [Experience] {
-        let (obsolete, read) = try classifyReturns(fresh, on: route)
-        var happenings = fresh
+        let (obsolete, received, missing) = try classifyReturns(fresh, on: route)
+        var happenings = fresh.filter { !missing.contains($0.id) }
         if !obsolete.isEmpty {
             await Attention.letGo(obsolete, reason: .expired, dataRoot: dataRoot)
             let gone = Set(obsolete.map(\.id))
             happenings.removeAll { gone.contains($0.id) }
         }
-        guard !read.isEmpty else { return happenings }
-        do {
-            try await Attention.accept(read, by: Self.readIn(route), dataRoot: dataRoot)
-        } catch {
-            nativeLog("MindStream: whether a line's return was already read whole could not be settled; it is delivered as usual: %@",
-                error.localizedDescription)
-            return happenings
+        let late = try await lateReturns(happenings, on: route)
+        if !late.isEmpty, let handle = WorkConversation.handle(route) {
+            try await Attention.accept(late, by: .init(source: "desk", id: handle), dataRoot: dataRoot)
+            let kept = Set(late.map(\.id))
+            happenings.removeAll { kept.contains($0.id) }
         }
-        await Self.settleReturnRepairs(read.map(\.id), by: Self.readIn(route), dataRoot: dataRoot)
-        nativeLog("MindStream: %ld line return(s) already read whole by agent.read settled without a turn", read.count)
+        let unsettled = Set(happenings.map(\.id))
+        let read = received.filter { unsettled.contains($0.id) }
+        guard !read.isEmpty else { return happenings }
+        try await Attention.accept(read, by: Self.readIn(route), dataRoot: dataRoot)
         let settled = Set(read.map(\.id))
         return happenings.filter { !settled.contains($0.id) }
     }
 
-    private static func settleReturnRepairs(_ ids: [String], by evidence: Experience.Ref, dataRoot: URL) async {
-        for id in ids { await RepairOwed.settle(dataRoot, operation: "attention.return:" + id, evidence: evidence).value }
-    }
+    static func readIn(_ route: String) -> Experience.Ref { .init(source: "conversation", id: route) }
 
-    private static func readIn(_ route: String) -> Experience.Ref { .init(source: "conversation", id: route) }
-
-    private func oweReturn(_ members: [Experience], session: String, error: any Error) {
-        for experience in members {
-            RepairOwed.owe(dataRoot, id: "return:" + experience.id, kind: .message, operation: "attention.return:" + experience.id,
-                owner: session,
-                words: "What came back for \(session) could not be returned there: \(error.localizedDescription). It stays owed to that conversation.",
-                lever: "Repair the named conversation or its delivery route; the return is attended again when attention next opens.")
-        }
-    }
-
-    private func returnBatch(_ batch: Attention.Batch, available: ReturnRead) async -> (proceed: Bool, obsolete: Bool) {
-        let reader = CausalTransitionEvidence.opaqueIdentity(batch.deliveryID)
-        do {
-            guard try await Attention.claim(batch, reader: reader, dataRoot: dataRoot) else {
-                throw ExperienceStore.LawError.otherAttempt(batch.deliveryID, reader)
-            }
-        } catch { oweBatch(batch, error: error); return (true, false) }
-        let result: Result<Returned, Error>
-        do {
-            let members = try await Attention.members(of: batch, dataRoot: dataRoot)
-            let conversations = try SessionConversation(dataRoot: dataRoot, includingArchived: true)
-            result = .success(try await returnToConversation(members, batch: batch, kind: conversations.kind(batch.route), available: available))
-        } catch { result = .failure(error) }
-        let status: Attention.BatchEnd.Status
-        let evidence: Experience.Ref
-        let proceed: Bool
-        switch result {
-        case .success(let returned):
-            status = Task.isCancelled ? .stopped : returned.status
-            evidence = returned.evidence
-            proceed = !Task.isCancelled
-        case .failure(let error):
-            guard error is CancellationError || Task.isCancelled else { oweBatch(batch, error: error); return (true, false) }
-            status = .stopped
-            evidence = .init(source: "codex-completion-lifecycle", id: batch.deliveryID)
-            proceed = false
-        }
-        if case .failure(let error) = await finishReturn(batch, reader: reader, status: status, evidence: evidence) {
-            oweBatch(batch, error: error)
-        } else if case .success(let returned) = result, returned.read, status == .completed {
-            nativeLog("MindStream: %ld return(s) already read whole settled without another turn", batch.members.count)
-        }
-        let obsolete = (try? result.get())?.obsolete == true
-        return (proceed, obsolete)
-    }
-
-    private func inlineChecks(_ members: [Experience], excluding read: [Experience], on session: String) throws -> Bool {
+    func inlineChecks(_ members: [Experience], excluding read: [Experience], on session: String) throws -> Bool {
         guard members.contains(where: { $0.happening?.door.hasPrefix("bot-run:") == true }) else { return false }
         let seen = Set(read.map(\.id))
         let remaining = members.filter { !seen.contains($0.id) }
@@ -266,304 +326,126 @@ extension MindStream {
         }
     }
 
-    private func oweBatch(_ batch: Attention.Batch, error: any Error) {
-        RepairOwed.owe(dataRoot, id: batch.deliveryID, kind: .message, operation: "attention.return:" + batch.deliveryID,
-            owner: batch.route, words: "Return batch \(batch.deliveryID) remains unresolved: " + error.localizedDescription,
-            lever: "Repair this batch's named evidence or conversation; preserve its recorded members and digest.")
+    struct WaitingForModel: Error {}
+
+    struct ReturnEnding: Error {
+        enum Kind: Sendable { case completed, stopped, superseded, lost, unfinished, waiting }
+        let kind: Kind
+        let evidence: Experience.Ref
+        var turn: String?
+        var admitted: String?
+        var round: DeskRound?
+        var readInTurn = false
+
+        static let lostSource = "attention.lost"
+        static let ledgerSource = "codex-completion-lifecycle"
+
+        static func superseded(_ batch: Attention.Batch) -> Self {
+            .init(kind: .superseded, evidence: .init(source: Attention.superseded, id: batch.deliveryID))
+        }
+
+        static func lost(_ batch: Attention.Batch) -> Self {
+            .init(kind: .lost, evidence: .init(source: lostSource, id: batch.deliveryID))
+        }
     }
 
-    private func finishReturn(_ batch: Attention.Batch, reader: String, status: Attention.BatchEnd.Status,
-                              evidence: Experience.Ref) async -> Result<Void, Error> {
-        let lifecycle = lifecycle
+    private func claim(_ batch: Attention.Batch) async throws -> Bool {
+        try await Attention.claim(batch, reader: CausalTransitionEvidence.opaqueIdentity(batch.deliveryID), dataRoot: dataRoot)
+    }
+
+    private func returnBatch(_ batch: Attention.Batch) async -> ReturnEnding.Kind {
+        let reader = CausalTransitionEvidence.opaqueIdentity(batch.deliveryID)
+        do {
+            guard try await claim(batch) else { return .completed }
+        } catch {
+            nativeLog("MindStream: return batch %@ could not be claimed: %@", batch.deliveryID, error.localizedDescription)
+            guard error is ExperienceStore.LawError else { return .unfinished }
+            return await finishReturn(batch, reader: nil, ending: .superseded(batch)) ? .superseded : .unfinished
+        }
+        let ending: ReturnEnding
+        do {
+            guard let result = try await attemptReturn(batch) else { return .completed }
+            ending = result
+        } catch is WaitingForModel { return .waiting }
+        catch let reached as ReturnEnding {
+            ending = reached
+        } catch let misplaced as Misplaced {
+            do {
+                try await tell(Attention.members(of: batch, dataRoot: dataRoot), misplaced)
+                ending = .init(kind: .completed, evidence: Self.readIn(Attention.stream))
+            } catch { ending = await returnEnding(of: batch, after: error) }
+        } catch { ending = await returnEnding(of: batch, after: error) }
+        guard ending.kind != .unfinished, await finishReturn(batch, reader: reader, ending: ending) else { return .unfinished }
+        return ending.kind
+    }
+
+    func recordedEnding(_ status: Attention.BatchEnd.Status, of batch: Attention.Batch) -> ReturnEnding {
+        let ledger = Experience.Ref(source: ReturnEnding.ledgerSource, id: batch.deliveryID)
+        if status == .completed { return .init(kind: .completed, evidence: ledger) }
+        return stoppedByUser(batch) ? .init(kind: .stopped, evidence: ledger) : .lost(batch)
+    }
+
+    func stoppedByUser(_ batch: Attention.Batch) -> Bool {
+        ChatCancelFlag.hasStopIntent(dataRoot: dataRoot, sessionId: batch.route, runId: CausalTransitionEvidence.opaqueIdentity(batch.deliveryID))
+    }
+
+    private func returnEnding(of batch: Attention.Batch, after error: any Error) async -> ReturnEnding {
+        let ledger = Experience.Ref(source: ReturnEnding.ledgerSource, id: batch.deliveryID)
+        if stoppedByUser(batch) { return .init(kind: .stopped, evidence: ledger) }
+        nativeLog("MindStream: return batch %@ did not reach its answer: %@", batch.deliveryID, error.localizedDescription)
+        let unfinished = ReturnEnding(kind: .unfinished, evidence: ledger)
+        guard !closed, !Task.isCancelled, !ChatCancelFlag.isRestarting else { return unfinished }
+        do {
+            guard let status = try await lifecycle.attentionReturnState(batch) else { return unfinished }
+            return recordedEnding(status, of: batch)
+        } catch is ReplyCompletionLedger.LifecycleError {
+            return .lost(batch)
+        } catch { return unfinished }
+    }
+
+    private func finishReturn(_ batch: Attention.Batch, reader: String?, ending: ReturnEnding) async -> Bool {
+        let lifecycle = lifecycle, cognition = cognition, root = dataRoot
         return await settle {
             do {
-                let settledStatus = status == .stopped ? try await lifecycle.stopReturn(batch) : status
-                try await Attention.finish(batch, reader: reader, status: settledStatus, by: evidence, dataRoot: self.dataRoot)
-                await RepairOwed.settle(self.dataRoot, operation: "attention.return:" + batch.deliveryID, evidence: evidence).value
-                await Self.settleReturnRepairs(batch.members, by: evidence, dataRoot: self.dataRoot)
-                return .success(())
+                var status = ending.kind == .completed ? Attention.BatchEnd.Status.completed : .stopped
+                if ending.kind == .stopped {
+                    do { status = try await lifecycle.stopReturn(batch) }
+                    catch is ReplyCompletionLedger.LifecycleError { status = .stopped }
+                }
+                var revised = false
+                if ending.kind == .completed || ending.kind == .stopped {
+                    let members = try await Attention.members(of: batch, dataRoot: root)
+                    let moments = members.compactMap(\.happening).filter { $0.kind == .moment && $0.subject.hasPrefix("queue:") }
+                    if let handle = WorkConversation.handle(batch.route) ?? moments.first.map({ String($0.subject.dropFirst("queue:".count)) }) {
+                        let ran = ending.turn != nil || ending.evidence.source == ReturnEnding.ledgerSource
+                        let item = try await DeskStore(dataRoot: root).liveState().items.first { $0.handle == handle }
+                        if !Self.independentlyRequested(members, in: item) {
+                            var turn = ending.turn
+                            if turn == nil, ran, item?.isPursuit == true {
+                                let run = CausalTransitionEvidence.opaqueIdentity(batch.deliveryID)
+                                turn = try await ExperienceStore.at(root).experience(Experience.answer(run: run))?.cause.first
+                            }
+                            let round: DeskRound? = if let known = ending.round { known }
+                                else if WorkConversation.handle(batch.route) != nil, ran, !ending.readInTurn, item?.isPursuit != true || turn != nil {
+                                    await WorkRound.read(batch.route, turn: turn, as: WorkRound.kind(members.compactMap(\.happening), of: item),
+                                                         stopped: ending.kind == .stopped, dataRoot: root)
+                                } else { nil }
+                            revised = try await MyQueue.handled(handle, moments: moments.map(\.once), by: turn, admitted: ending.admitted,
+                                                                round: round, store: DeskStore(dataRoot: root))
+                            if status == .completed, item?.isPursuit == true, !ending.readInTurn, let turn {
+                                try await cognition?.settleProjects(closedBy: turn, in: batch.route)
+                            }
+                        }
+                    }
+                    if status == .stopped { await Attention.letGo(members, reason: .cancelled, dataRoot: root) }
+                }
+                try await Attention.finish(batch, reader: reader, status: status, by: ending.evidence, dataRoot: root)
+                if revised { await cognition?.startPursuitRefresh() }
+                return true
             } catch {
-                return .failure(error)
+                nativeLog("MindStream: return batch %@ stays open; its ending could not be saved: %@", batch.deliveryID, error.localizedDescription)
+                return false
             }
         }
-    }
-
-    func currentQueueMoments(_ happenings: [Experience]) async -> (happenings: [Experience], triggers: [String: String]) {
-        func handle(_ experience: Experience) -> String? {
-            guard let happening = experience.happening, happening.kind == .moment, happening.subject.hasPrefix("queue:") else { return nil }
-            return String(happening.subject.dropFirst("queue:".count))
-        }
-        let moments = happenings.compactMap { experience in handle(experience).map { (experience: experience, handle: $0) } }
-        guard !moments.isEmpty else { return (happenings, [:]) }
-        func unavailable(_ experience: Experience, handle: String, _ cause: String, deskJournal: Bool = false) {
-            RepairOwed.owe(dataRoot, id: "queue-moment:" + experience.id, kind: .message,
-                operation: "attention.queue:" + experience.id, owner: handle,
-                words: "The queued moment is waiting on its Desk evidence: " + cause + ". It remains owed and was not presented as due.",
-                lever: deskJournal ? DeskError.repairAction : nil,
-                nextCall: deskJournal ? DeskRepairAction.nextCall : nil)
-        }
-        let store = DeskStore(dataRoot: dataRoot)
-        let items: [DeskItem]
-        do { items = try await store.liveState().items }
-        catch is CancellationError { return (happenings.filter { handle($0) == nil }, [:]) }
-        catch {
-            for moment in moments {
-                unavailable(moment.experience, handle: moment.handle, error.localizedDescription,
-                            deskJournal: (error as? DeskError)?.needsJournalRepair == true)
-            }
-            return (happenings.filter { handle($0) == nil }, [:])
-        }
-        func refiled(_ item: DeskItem, after moment: Experience) -> Bool {
-            guard let filed = item.step?.filedAt.flatMap(DeskClock.parseISO), let born = DeskClock.parseISO(moment.at) else { return false }
-            return filed > born
-        }
-        var current: [Experience] = []
-        var triggers: [String: String] = [:]
-        let now = Date()
-        lazy var plan = DeskSequencing.compute(items: items, now: now)
-        for experience in happenings {
-            guard let key = handle(experience) else { current.append(experience); continue }
-            if let item = items.first(where: { $0.handle == key }) {
-                if item.status == .done {
-                    do { try await Attention.accept([experience], by: .init(source: "desk", id: key), dataRoot: dataRoot) }
-                    catch { unavailable(experience, handle: key, error.localizedDescription); continue }
-                } else if item.status == .canceled {
-                    await Attention.letGo([experience], reason: .cancelled, dataRoot: dataRoot)
-                } else if item.step?.statusIsUnreadable == true {
-                    continue
-                } else if MyQueue.isCausalMoment(experience.happening) {
-                    if let happening = experience.happening, let step = MyQueue.causalStep(item, in: items, for: happening, at: now) {
-                        guard plan.byHandle[key]?.isReady == true else { continue }
-                        if MyQueue.isPursuitReturn(happening) {
-                            let free = await MyQueueReady.freeState(dataRoot: dataRoot, at: now)
-                            guard free.idle, now >= free.deadline else { continue }
-                        } else if let trigger = step.causalWait?.trigger.words, happening.shows?.contains(trigger) == true {
-                            triggers[experience.id] = trigger
-                        }
-                        current.append(experience)
-                    } else {
-                        await Attention.letGo([experience], reason: .abandoned, dataRoot: dataRoot)
-                    }
-                } else if item.waitsOnParty || item.step?.causalWait != nil || refiled(item, after: experience) {
-                    await Attention.letGo([experience], reason: .abandoned, dataRoot: dataRoot)
-                } else { current.append(experience) }
-                await RepairOwed.settle(dataRoot, operation: "attention.queue:" + experience.id,
-                    evidence: .init(source: "desk", id: key)).value
-            } else {
-                do {
-                    guard let archived = try await store.archivedRecords().first(where: { $0.handle == key }) else {
-                        unavailable(experience, handle: key, "no live or archived record for " + key)
-                        continue
-                    }
-                    if archived.finalStatus == .done {
-                        try await Attention.accept([experience], by: .init(source: "desk", id: key), dataRoot: dataRoot)
-                    } else {
-                        await Attention.letGo([experience], reason: archived.finalStatus == .canceled ? .cancelled : .expired, dataRoot: dataRoot)
-                    }
-                    await RepairOwed.settle(dataRoot, operation: "attention.queue:" + experience.id,
-                        evidence: .init(source: "desk", id: key)).value
-                } catch is CancellationError { continue }
-                catch { unavailable(experience, handle: key, error.localizedDescription) }
-            }
-        }
-        return (current, triggers)
-    }
-
-    private struct HeldByLedger: Error { let status: Attention.BatchEnd.Status }
-
-    private struct Returned: Error {
-        let evidence: Experience.Ref
-        let status: Attention.BatchEnd.Status
-        var read = false
-        var obsolete = false
-    }
-
-    private static func returnText(_ happenings: [Experience]) throws -> String {
-        try happenings.map { experience in
-            guard let happening = experience.happening else { throw Attention.RecordError.missingHappening(experience.id) }
-            return happening.admittedWords + (happening.shows.map { "\n```\n" + $0 + "\n```" } ?? "")
-        }.joined(separator: "\n")
-    }
-
-    private static func returnDigest(_ happenings: [Experience]) throws -> String {
-        SHA256.hash(data: Data(try returnText(happenings).utf8)).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private func returnToConversation(_ happenings: [Experience], batch: Attention.Batch, kind: ChatThreadKind?,
-                                      available: ReturnRead) async throws -> Returned {
-        let session = batch.route, deliveryID = batch.deliveryID, digest = batch.digest
-        let ledger = Experience.Ref(source: "codex-completion-lifecycle", id: deliveryID)
-        if let status = try await lifecycle.attentionReturnState(batch) {
-            return Returned(evidence: ledger, status: status)
-        }
-        let superseded = try classifyReturns(happenings, on: session).obsolete
-        if !superseded.isEmpty {
-            await Attention.letGo(superseded, reason: .expired, dataRoot: dataRoot)
-            return Returned(evidence: ledger, status: .stopped, obsolete: true)
-        }
-        guard let kind, NativeAgentChatSessionID.normalizedPathComponent(session) == session else {
-            throw StandingBotsError.invalidValue("The return's recorded conversation is unavailable. Restore its session record before returning it.")
-        }
-        guard try Self.returnDigest(happenings) == digest else {
-            throw StandingBotsError.invalidValue("The recorded batch's happening text changed; its members and digest were preserved and no model ran.")
-        }
-        let (returned, taint, fileAccess, contact) = try prepareReturn(happenings, session: session, kind: kind)
-        let promised = returned.first { $0.reply != nil }
-        let words = try Self.returnText(happenings)
-        let audience = "\n[What you answer now is said in this conversation.]"
-        let progress = kind.isPersonConversation ? try await returnProgress(batch, returned: returned, available: available) : ""
-        let text = words + progress + audience
-        let runID = CausalTransitionEvidence.opaqueIdentity(deliveryID)
-        let binding = CodexCompletionTranscriptBinding(deliveryId: deliveryID, requestDigest: digest, model: "", reasoningEffort: nil)
-        var origin = ChatMessageOrigin(surface: Attention.stream, agent: "self", authored: .agent)
-        origin.peerSources = taint.checkpointSources
-        let request = TurnRequest(message: text, sessionID: session, fileAccess: fileAccess.mode ?? "auto", surface: "chat", suppressUserAppend: true,
-            envelope: TurnEnvelope(surface: "chat", agent: "self", declaredRemote: false),
-            verifiedSessionID: session, origin: origin,
-            pinnedRunID: runID, codexCompletion: binding, queryUserMessage: progress.isEmpty ? nil : .some(words + audience), threadKind: kind)
-        var turn = request.turn(dataRoot: dataRoot).with(\.fileAccessCeiling, fileAccess)
-        turn.peerSteering = taint
-        let lifecycle = lifecycle
-        func claim(_ route: AgentBridgeCompletionRoute?) async throws {
-            switch try await lifecycle.claim(deliveryId: deliveryID, requestDigest: digest, sessionId: session,
-                responseRunId: runID, route: route, principal: "self", source: Attention.stream) {
-            case .start: return
-            case .conflict: throw StandingBotsError.invalidValue("This return's recorded attempt carried other words; it was not run or delivered again.")
-            case .settled(let delivery) where delivery?.status == "stopped": throw CancellationError()
-            case .settled, .cached, .inProgress, .outcomeUnknown:
-                guard let status = try await lifecycle.attentionReturnState(batch) else { throw ReplyCompletionLedger.LifecycleError.claimMissing }
-                throw HeldByLedger(status: status)
-            }
-        }
-        let client = try engine.resolve().chatClient(profile: .bridge)
-        try Task.checkCancellation()
-        let admitted: TurnAdmission.Admitted<(ChatResponse, Turn, AgentBridgeCompletionRoute)>
-        do {
-            admitted = try await TurnAdmission.admittedRun(turn: turn, arrival: request.arrival(.hidden),
-                dataRoot: dataRoot, waitForCapacity: true) { turn in
-                let (late, read) = try self.classifyReturns(happenings, on: session)
-                if !late.isEmpty {
-                    await Attention.letGo(late, reason: .expired, dataRoot: self.dataRoot)
-                    throw Returned(evidence: ledger, status: .stopped, obsolete: true)
-                }
-                if !happenings.isEmpty, try (read.count == happenings.count || self.inlineChecks(happenings, excluding: read, on: session)) {
-                    throw Returned(evidence: Self.readIn(session), status: .completed, read: true)
-                }
-                let target = try await self.returnDestination(contact: contact, promised: promised, session: session)
-                try await claim(target)
-                await HeldSends.delivered(HeldSends.answers(inNews: happenings), via: "news", dataRoot: self.dataRoot)
-                var turn = turn
-                turn.envelope = turn.envelope?.withDeliveryRoute(target.chatToolReplyRoute)
-                do {
-                    let response = try await request.chat(on: client, holding: turn)
-                    if response.terminalState == .interrupted { throw CancellationError() }
-                    let stopped = Task.isCancelled || response.terminalState == .stopped
-                    try await settle {
-                        try await lifecycle.cacheResponse(response, deliveryId: deliveryID, requestDigest: digest, stopped: stopped)
-                    }
-                    return (response, turn, target)
-                } catch {
-                    if !(error is CancellationError) && !Task.isCancelled {
-                        try await settle {
-                            try await lifecycle.markOutcomeUnknown(deliveryId: deliveryID, requestDigest: digest,
-                                detail: "Return interrupted; never rerun automatically: " + error.localizedDescription)
-                        }
-                    }
-                    throw error
-                }
-            }
-        } catch let held as HeldByLedger { return Returned(evidence: ledger, status: held.status) }
-        catch let read as Returned { return read }
-        try Task.checkCancellation()
-        switch admitted {
-        case .steered(let reading):
-            do { try await claim(nil) } catch let held as HeldByLedger { return Returned(evidence: ledger, status: held.status) }
-            await HeldSends.delivered(HeldSends.answers(inNews: happenings), via: "news", dataRoot: dataRoot)
-            try await settle {
-                try await lifecycle.recordDelivery(.init(status: "steered", surface: "chat",
-                    delivery: "read_in_turn:" + reading.turnID, artifactCount: 0, attempts: 0,
-                    reason: "The agent's turn in progress read it; that turn's reply answers it."), deliveryId: deliveryID, requestDigest: digest)
-            }
-        case .ran(let (response, heldTurn, target)):
-            guard response.terminalState != .stopped else { throw CancellationError() }
-            let evidence = try await settleReturn(response, turn: heldTurn, target: target, contact: contact,
-                session: session, deliveryID: deliveryID, digest: digest, ledger: ledger, client: client)
-            return Returned(evidence: evidence, status: .completed)
-        }
-        return Returned(evidence: .init(source: "conversation", id: session), status: .completed)
-    }
-
-    private func prepareReturn(_ happenings: [Experience], session: String, kind: ChatThreadKind)
-        throws -> ([Happening], PeerDataTaint, ICloudChatFileAccessPolicy.Ceiling, AgentPeerContact?) {
-        let returned = try happenings.map { experience in
-            guard let happening = experience.happening else {
-                throw StandingBotsError.invalidValue("Return \(experience.id) has no happening payload; repair its recorded evidence.")
-            }
-            return happening
-        }
-        let peers = returned.flatMap { ($0.peers ?? []) + ($0.elevated ?? []) }
-        let taint = PeerDataTaint(dataRoot: dataRoot, restoring: peers)
-        var fileAccess = ICloudChatFileAccessPolicy.Ceiling()
-        for ceiling in returned.compactMap(\.taskAccess) { fileAccess = fileAccess.intersecting(ceiling) }
-        for happening in returned where happening.subject.hasPrefix("job:") {
-            let job = try AgentJobStore(dataRoot: dataRoot).job(String(happening.subject.dropFirst(4)))
-            guard job.commission.session == session else {
-                throw StandingBotsError.invalidValue("The job's return no longer matches its commissioning conversation.")
-            }
-            for peer in (job.peers ?? []) + (job.elevated ?? []) { taint.mark(dataRoot: dataRoot, peer: peer) }
-            fileAccess = fileAccess.intersecting(job.fileAccess ?? .init())
-        }
-        let contact: AgentPeerContact?
-        if kind == .agent {
-            let matches = try AgentPeerStore(dataRoot: dataRoot).list().filter { session.hasPrefix(ContactThread.prefix(owner: $0.id)) }
-            guard matches.count == 1, let peer = matches.first else {
-                throw StandingBotsError.invalidValue("The return's contact is missing or ambiguous; restore its saved identity before returning its news.")
-            }
-            contact = peer
-        } else { contact = nil }
-        return (returned, taint, fileAccess, contact)
-    }
-
-    private func returnDestination(contact: AgentPeerContact?, promised: Happening?, session: String) async throws -> AgentBridgeCompletionRoute {
-        if let contact {
-            return AgentBridgeCompletionRoute(surface: AgentConversationStore.heldReplySurface, sessionId: session,
-                destinationId: contact.id, threadId: "mcp-" + contact.id)
-        }
-        let saved: ChatToolSessionContext.ReplyRoute
-        if let reply = promised?.reply {
-            let metadata = try JSONValue.parse(Data(reply.utf8))
-            guard let envelope = TurnEnvelope.fromPersistedMetadata(metadata), HumanConversationReader.routeAvailable(envelope) else {
-                throw StandingBotsError.invalidValue("The promise's recorded reply route is unavailable. Restore that route before replying.")
-            }
-            saved = envelope.replyRoute
-        } else {
-            guard let destination = try await HumanConversationReader.readForSessionDelivery(sessionID: session, dataRoot: dataRoot) else {
-                throw StandingBotsError.invalidValue("The conversation has no available reply route. Restore its recorded door before returning its news.")
-            }
-            saved = destination
-        }
-        return AgentBridgeCompletionRoute(surface: saved.surface, sessionId: session,
-            destinationId: saved.destinationId, threadId: saved.threadId, sourceKey: saved.sourceKey,
-            replyTo: saved.replyTo, correlationId: saved.correlationId, requesterUserId: saved.requesterUserId)
-    }
-
-    private func settleReturn(_ response: ChatResponse, turn: Turn, target: AgentBridgeCompletionRoute, contact: AgentPeerContact?,
-                              session: String, deliveryID: String, digest: String, ledger: Experience.Ref,
-                              client: TurnRunner) async throws -> Experience.Ref {
-        let lifecycle = lifecycle
-        if let contact {
-            try await AgentContactHeldAnswer.complete(dataRoot: dataRoot, peer: contact, session: session,
-                deliveryID: deliveryID, requestDigest: digest, response: response, client: client, turn: turn, lifecycle: lifecycle)
-            return .init(source: "conversation", id: session)
-        }
-        let answer = ChatResponse.answerOnly(response.output, workingCommentaryCharacters: response.workingCommentaryCharacters)
-        let result = await AgentBridgeCompletionRouter.deliverAnswer(turn: turn, deliveryId: deliveryID, requestDigest: digest,
-            text: answer, attachments: response.attachments ?? [], route: target, client: client,
-            sender: completionSender, lifecycle: lifecycle)
-        guard result.status == "completed" else {
-            nativeLog("MindStream: the return's reply to %@ is not confirmed (%@); the completion ledger holds it", session, result.reason ?? result.status)
-            return ledger
-        }
-        return .init(source: "conversation", id: session)
     }
 }

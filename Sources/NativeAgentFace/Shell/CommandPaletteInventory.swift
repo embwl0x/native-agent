@@ -1,14 +1,6 @@
-import Foundation
-import NativeAgentShared
-// Blueprint: | `CommandPaletteInventory.swift` | Local saved navigation and mounted Desk palette callbacks |
+// Blueprint: | `CommandPaletteInventory.swift` | Saved things a palette row can open |
 
 enum PaletteSavedDestination: Hashable, Sendable {
-    case botReply(botID: UUID, entryID: UUID)
     case dream(String)
     case memory(String)
-}
-
-struct DeskPaletteScope {
-    let onSelect: (String) -> Void
-    let onCommand: (DeskCommandRequest) -> Void
 }

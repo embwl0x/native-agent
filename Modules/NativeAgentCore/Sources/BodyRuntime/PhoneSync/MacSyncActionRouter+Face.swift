@@ -1,6 +1,7 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `MacSyncActionRouter+Face.swift` | Bounded phone Face reads and action responses. |
+import SenseCore
+// Blueprint: | `MacSyncActionRouter+Face.swift` | Phone Face reads and action responses. |
 
 extension MacSyncActionRouter {
     func faceReadResponse(_ action: InboxAction) async throws -> [String: String] {
@@ -11,15 +12,7 @@ extension MacSyncActionRouter {
         }
         let request = try JSONDecoder().decode(DocumentRequest.self, from: Data(raw.utf8))
         let page = try await api.documentPage(request, cursor: cursor, revision: payload["revision"], device: action.clientId)
-        let response = ["status": "ok", "ok": "true", "page": String(decoding: try JSONEncoder().encode(page), as: UTF8.self)]
-        let secret = try sync.engine.pairingSecret()
-        let body = try sync.engine.actionResponse(response, for: action, secret: secret)
-        let message = try sync.bridge.cloudKitActionResponseMessage(body, correlationID: action.msgId, secret: secret)
-        let bytes = try NAChatMessageCodec.recordValueBytes(NAChatMessageCodec.encode(message))
-        guard bytes <= Self.historyPageByteBudget else {
-            throw DeviceSyncError.payloadTooLarge(actualBytes: bytes, maximumBytes: Self.historyPageByteBudget)
-        }
-        return response
+        return ["status": "ok", "ok": "true", "page": String(decoding: try JSONEncoder().encode(page), as: UTF8.self)]
     }
 
     func faceActionResponse(_ action: InboxAction) async throws -> [String: String] {
@@ -52,7 +45,8 @@ extension MacSyncActionRouter {
             let outcome = try await api.faceOutcome(page: page, row: row, action: faceAction,
                 value: payload["value"], values: values, formRevision: payload["formRevision"],
                 device: action.clientId, expecting: call, operation: operation,
-                undoOf: undoOf, checking: payload["checking"] == "true", expectedPageRevision: payload["expectedPageRevision"])
+                undoOf: undoOf, checking: payload["checking"] == "true",
+                shown: payload[BridgeMessage.shownRequestKey].map { ShownRequest(id: row, digest: $0) })
             var response = ["status": outcome.unresolved ? "outcome_unknown" : (outcome.accepted ? "ok" : "error"),
                 "effects": outcome.effects.rawValue,
                 "outcome": String(decoding: try JSONEncoder().encode(outcome), as: UTF8.self)]

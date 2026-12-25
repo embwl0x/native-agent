@@ -3,203 +3,80 @@ import AppKit
 import SwiftUI
 import NativeAgentShared
 import WebKit
-import QuickLookUI
-import UniformTypeIdentifiers
-// Blueprint: | `WorkPaneMakeView.swift` | Shared Make page, retained version-bound actions, granted native leaves, checked exports and the Make read status |
+// Blueprint: | `WorkPaneMakeView.swift` | The Make page wherever it is shown (`WorkPaneMakeView`): the wall of what the agent made, one piece open over it in the same room; a piece's granted preview by itself, or the live view it is (`MadeView`), which reports for its own version that it is drawn or why it did not load, with Try again, a mockup held for the live pane it stands in (`MakeMockup`, by `FaceSourcePages`), and the Make read status |
 
 extension MakePreviewFace {
     var isPicture: Bool {
-        kind == "image" || resources.first.map { ($0.name as NSString).pathExtension.lowercased() == "svg" } == true
+        kind == "image" || type == "svg"
     }
 }
 
 struct WorkPaneMakeView: View {
     let ref: String?
     @Environment(AppModel.self) private var appModel
+    @Environment(\.hudPane) private var hudPane
     @State private var observed: String?
-    private var reference: String? { ref ?? shelf?.newest }
-    private var selectedVersion: String? {
-        get { reference.flatMap { WorkPaneState.shared.selectedMakeVersions[$0] } }
-        nonmutating set {
-            if let reference { WorkPaneState.shared.selectedMakeVersions[reference] = newValue }
-        }
-    }
-    private var shelf: MakeShelfFace? { appModel.face.slot(.makeShelf).value(as: MakeShelfFace.self) }
-    private var readState: FaceReadState? {
-        if let ref, let issue = shelf?.incomplete?[ref] { return .unavailable(issue) }
-        return shelf?.state
-    }
-    private var versions: [FaceMakeVersion] {
-        guard let shelf else { return [] }
-        let reference = ref ?? shelf.newest
-        return shelf.versions.filter { $0.reference == reference }
-    }
-    private var version: FaceMakeVersion? {
-        if let selectedVersion { return versions.first { $0.version == selectedVersion } }
-        return versions.last
-    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            Group {
-                MakeReadStatus(state: readState, reading: "Reading my Make shelf…", observed: observed)
-                if ref == nil, let shelf, shelf.newest != nil, let incomplete = shelf.incomplete {
-                    ForEach(incomplete.keys.sorted(), id: \.self) { ref in
-                        if let issue = incomplete[ref] { FaceReadStatus(state: .unavailable(issue)) }
+        let shelf = appModel.face.slot(.makeShelf).value(as: MakeShelfFace.self), pieces = shelf?.pieces ?? []
+        MadeRoom(piece: ref, choose: choose) {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+                VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+                    MakeReadStatus(state: shelf?.state, reading: "Reading what I've made…", observed: observed)
+                    if shelf?.state == .ready, let issue = MakeShelfFace.unread(shelf?.incomplete?.count ?? 0) {
+                        Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble)
                     }
                 }
-            }
-            .padding(.horizontal, WorkPane.inset.leading)
-            if let version {
-                MakeVersionPage(version: version, versions: versions,
-                    selectedVersion: Binding(get: { selectedVersion }, set: { selectedVersion = $0 }),
-                    session: appModel.pageSessions.page("work-make/" + version.reference + "/" + version.version))
-                    .id(version.kind == BoardDocument.type ? version.reference : version.reference + "/" + version.version)
-            } else if let shelf, readState == .ready {
-                if ref == nil && shelf.versions.isEmpty {
+                .padding(.horizontal, WorkPane.inset.leading)
+                if !pieces.isEmpty { MadeWall(pieces: pieces) }
+                else if shelf?.state == .ready, shelf?.incomplete == nil {
                     NativeEmptyState(title: "Nothing made yet", detail: "When I make something, it shows up here.", inset: WorkPane.inset.leading)
-                } else {
-                    NativeEmptyState(title: "I can't find that", detail: "The piece or version you picked isn't on my Make shelf.", inset: WorkPane.inset.leading)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .onChange(of: versions) {
-            if shelf?.state == .ready, let selectedVersion, !versions.contains(where: { $0.version == selectedVersion }) {
-                self.selectedVersion = nil
-            }
-        }
-        .onChange(of: reference) { left, _ in if let left { MakePieceWords.shared.said[left] = nil } }
-        .onDisappear { if let reference { MakePieceWords.shared.said[reference] = nil } }
         .modifier(FaceObservation(demand: .key(.makeShelf), reported: $observed))
     }
-}
 
-private struct MakeVersionPage: View {
-    let version: FaceMakeVersion
-    let versions: [FaceMakeVersion]
-    @Binding var selectedVersion: String?
-    let session: FacePageSession
-    @Environment(AppModel.self) private var appModel
-    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
-    @State private var observed: String?
-    private var key: FaceKey { .makePreview(reference: version.reference, version: version.version) }
-    private var preview: MakePreviewFace? { appModel.face.slot(key).value(as: MakePreviewFace.self) }
-    private var titleSnapshot: PartFaceSnapshot? {
-        guard let key = preview?.titleKey else { return nil }
-        return appModel.face.slot(key).value(as: PartFaceSnapshot.self)
-    }
-    private var title: String {
-        guard preview?.titleKey != nil else { return version.title }
-        guard let title = titleSnapshot?.face?.sections.flatMap(\.rows).first?.title else { return "Waiting on the preview title…" }
-        return title
-    }
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                MakeReadStatus(state: preview?.state, reading: "Reading this version…", observed: observed)
-                if let error = titleSnapshot?.error {
-                    Text(error.message).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
-                }
-                FaceView(face: WorkPaneFace.make(version, versions: versions, title: title, preview: preview),
-                         door: door, session: session, leaf: { block in
-                    if let preview, block.key == "make-preview", block.ref == preview.reference, block.revision == preview.revision {
-                        return AnyView(GrantedMakePreview(preview: preview).id(preview.revision).frame(minHeight: preview.isPicture ? nil : 240))
-                    }
-                    return AnyView(Text("This preview doesn't match the file I shared for it, so I'm not showing it.")
-                        .font(ShellType.label).foregroundStyle(NativeAgentShell.trouble))
-                })
-                if version.kind == BoardDocument.type { PageMakeBoard(reference: version.reference, version: version.version) }
-            }
-            .padding(WorkPane.inset)
-        }
-        .scrollIndicators(.never)
-        .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
-        .modifier(FaceObservation(demand: .key(key), reported: $observed))
-    }
-
-    private var door: ClosureFaceDoor {
-        let version = version
-        return ClosureFaceDoor(open: { _ in }, waitingOn: "Make") { submission in
-            guard !submission.checking else {
-                return .interrupted(WireFailure(code: "make_outcome_unconfirmed",
-                    message: "I can't check from here whether that finished. Check the export destination before making another copy. This check runs no write.",
-                    cause: "I have no way to read this request back in Make.", effects: .unknown))
-            }
-            do {
-                switch submission.expectedCall.action {
-                case "selectMakeVersion":
-                    guard let value = submission.value, versions.contains(where: { $0.version == value }) else {
-                        throw WireFailure(code: "make_version_missing", message: "That version isn't on my Make shelf.",
-                                          cause: nil, effects: .none)
-                    }
-                    selectedVersion = value
-                    return .init(effects: .none, accepted: true)
-                case "exportMake":
-                    return try await export(version)
-                case "make_again":
-                    let reply = try await appModel.client.act(.deskCommand(.init(command: "make_again",
-                        handle: version.reference, arguments: ["version": .string(version.version)])))
-                    return .init(words: try FaceWindowReply.message(reply), effects: .known, accepted: true)
-                case "makeVariations":
-                    let acceptance = await appModel.startActiveChatTurn(
-                        "Variations of Make " + version.reference + " v" + version.version + " (make.read has its prompt)")
-                    if case .rejected(let message) = acceptance {
-                        throw WireFailure(code: "make_variations_refused", message: message, cause: nil, effects: .none)
-                    }
-                    return .init(effects: .known, accepted: true)
-                default:
-                    throw WireFailure(code: "make_action_unavailable", message: "I can't do that from this Make page.",
-                                      cause: nil, effects: .none)
-                }
-            } catch { return .interrupted(error) }
-        }
-    }
-
-    private func export(_ version: FaceMakeVersion) async throws -> FaceActOutcome {
-        let planned = try await appModel.client.act(.exportMake(.init(reference: version.reference,
-            version: version.version, destination: .project(session: appModel.activeChatSessionId))))
-        guard case .makeExportChoice(let choice) = planned else {
-            _ = try FaceWindowReply.committed(planned)
-            return .init(words: try FaceWindowReply.message(planned), effects: .known, accepted: true)
-        }
-        let directory: FaceResourceAccess.Opened?
-        if let grant = choice.directory { directory = try await FaceResourceAccess.resolve(grant) }
-        else { directory = nil }
-        defer { if let directory, directory.scoped { directory.url.stopAccessingSecurityScopedResource() } }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = choice.name
-        panel.directoryURL = directory?.url
-        if let type = UTType(filenameExtension: (choice.name as NSString).pathExtension) { panel.allowedContentTypes = [type] }
-        guard try await FaceNativePanel.choose(panel) == .OK, let url = panel.url else {
-            return .init(words: "Export cancelled.", effects: .none, accepted: true)
-        }
-        let folder = url.deletingLastPathComponent()
-        let bookmark = try await FaceResourceAccess.bookmark(folder)
-        let grant = ResourceGrant(id: UUID(), name: folder.lastPathComponent, bookmark: bookmark, writable: true)
-        let reply = try await appModel.client.act(.exportMake(.init(reference: version.reference, version: version.version,
-            destination: .chosen(directory: grant, name: url.lastPathComponent))))
-        _ = try FaceWindowReply.committed(reply)
-        return .init(words: try FaceWindowReply.message(reply), effects: .known, accepted: true)
+    private func choose(_ reference: String?) {
+        if hudPane == .work { HUDController.shared.work = .make(ref: reference) }
+        else { WorkPaneState.shared.tab = .make(ref: reference) }
     }
 }
 
 struct PageMakePreview: View {
     let reference: String
     let version: String
+    var spot: FaceSourceSpot?
     @Environment(AppModel.self) private var appModel
+    @Environment(MadeStage.self) private var stage: MadeStage?
     @State private var observed: String?
+    @State private var sheet: String?
     private var key: FaceKey { .makePreview(reference: reference, version: version) }
     private var preview: MakePreviewFace? { appModel.face.slot(key).value(as: MakePreviewFace.self) }
+    private var isSheet: Bool {
+        preview?.type.flatMap(SheetTable.delimiter(type:)) != nil
+    }
 
     var body: some View {
         Group {
-            if let preview, preview.state == .ready, preview.reference == reference, preview.version == version {
-                let table = preview.resources.first.map { SheetTable.delimiter(type: ($0.name as NSString).pathExtension) != nil } == true
-                GrantedMakePreview(preview: preview).id(preview.revision).frame(minHeight: table || preview.isPicture ? nil : 440)
+            if sheet == reference || isSheet {
+                PageMakeSheet(reference: reference, version: version, report: { words in if let spot { FaceSourcePages.note(spot.seen, words) } }).id(reference)
+            }
+            else if let preview, preview.state == .ready, preview.reference == reference, preview.version == version {
+                if preview.isPicture, let stage {
+                    GrantedMakePreview(preview: preview, spot: spot).id(preview.revision)
+                        .contentShape(Rectangle())
+                        .pointerStyle(.link)
+                        .onTapGesture { stage.press(reference, version: version) }
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityAction { stage.press(reference, version: version) }
+                } else {
+                    GrantedMakePreview(preview: preview, spot: spot).id(preview.revision).frame(minHeight: preview.isPicture ? nil : 440)
+                }
             } else { MakeReadStatus(state: preview?.state, reading: "Reading the preview…", observed: observed) }
         }
+        .onChange(of: isSheet, initial: true) { _, now in if now { sheet = reference } }
         .modifier(FaceObservation(demand: .key(key), reported: $observed))
         .onDisappear { MakePieceWords.shared.said[reference] = nil }
     }
@@ -224,46 +101,54 @@ struct MakeReadStatus: View {
     }
 }
 
-private struct GrantedMakePreview: View {
+struct GrantedMakePreview: View {
     let preview: MakePreviewFace
+    var spot: FaceSourceSpot?
+    var holding: SpotHolding?
+    var report: @MainActor (String?) -> Void = { _ in }
     @Environment(\.quietCaptureSession) private var capture
+    @State private var tries = 0
     @State private var resources: [FaceResourceAccess.Opened] = []
     @State private var image: NSImage?
     @State private var issue: String?
+    private struct Reading: Equatable {
+        let preview: MakePreviewFace
+        let tries: Int
+    }
+
+    private var isBoard: Bool { preview.type.map(BoardDocument.isBoard(type:)) == true }
+
     var body: some View {
         Group {
-            if preview.resources.first.map({ BoardDocument.isBoard(type: ($0.name as NSString).pathExtension) }) == true {
-                PageMakeBoard(reference: preview.reference, version: preview.version)
+            if preview.type == BoardDocument.viewType {
+                MadeView(version: preview.version, page: preview.page, report: hear)
+            } else if isBoard {
+                PageMakeBoard(reference: preview.reference, version: preview.version, report: hear)
+            } else if preview.type == Reel.type {
+                PageMakeReel(reference: preview.reference, version: preview.version, holding: holding, report: hear)
             } else if let capture {
                 let held = capture.held(preview)
                 if let image = held?.image { Image(nsImage: image).resizable().scaledToFit().padding(NativeAgentSpacing.md) }
-                else if let table = held?.table, let file = held?.resources.first?.url,
-                        let delimiter = SheetTable.delimiter(type: file.pathExtension) {
-                    MakeSheetView(file: file, delimiter: delimiter, reference: preview.reference, version: preview.version, read: table)
-                } else if preview.kind == "web", let file = held?.resources.first?.url,
+                else if preview.kind == "web", let file = held?.resources.first?.url,
                         let folder = held?.resources.dropFirst().first?.url {
                     MakeMockupView(file: file, folder: folder)
                 } else { MakeReadStatus(state: preview.state, reading: "Reading the preview…") }
-            } else if let issue { Text(issue).font(ShellType.label).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled) }
+            } else if let issue { MakeUndrawn(words: issue) { tries += 1 } }
             else if let image {
                 Image(nsImage: image).resizable().scaledToFit().padding(NativeAgentSpacing.md)
             } else if let file = resources.first?.url {
                 if preview.kind == "web", let folder = resources.dropFirst().first?.url {
-                    MakeMockupView(file: file, folder: folder)
-                } else if preview.kind == "web" {
-                    Text("I did not share this mockup's resource folder with the window, so I can't show it.")
-                        .font(ShellType.label).foregroundStyle(NativeAgentShell.trouble)
-                } else if let delimiter = SheetTable.delimiter(type: file.pathExtension) {
-                    MakeSheetView(file: file, delimiter: delimiter, reference: preview.reference, version: preview.version)
-                } else { MakeQuickLookView(file: file) }
-            } else if preview.resources.isEmpty {
-                Text("I did not share this preview's file with the window, so I can't show it.")
-                    .font(ShellType.label).foregroundStyle(NativeAgentShell.trouble)
+                    if let spot {
+                        FaceSourceHeld(spot: spot, make: { MakeMockup(file, folder: folder) }) { MakeMockupStand(mockup: $0, spot: spot) }
+                    } else { MakeMockupView(file: file, folder: folder, report: hear) }
+                } else if ThingShape.runs(type: file.pathExtension) {
+                    MovieStage(url: file, plays: false, holding: holding, ready: { report(nil) })
+                } else { ThingQuickLook(url: file, plays: false, ready: { report(nil) }) }
             } else { ShellLoadingState(text: "Opening the preview…") }
         }
-        .task(id: preview) {
-            guard capture == nil, preview.resources.first.map({ BoardDocument.isBoard(type: ($0.name as NSString).pathExtension) }) != true
-            else { return }
+        .onChange(of: issue) { _, now in if let spot { FaceSourcePages.note(spot.seen, now) } }
+        .task(id: Reading(preview: preview, tries: tries)) {
+            guard capture == nil, !isBoard, preview.type != BoardDocument.viewType, preview.type != Reel.type else { return }
             for resource in resources where resource.scoped { resource.url.stopAccessingSecurityScopedResource() }
             resources = []
             image = nil
@@ -271,6 +156,9 @@ private struct GrantedMakePreview: View {
             do {
                 var opened: [FaceResourceAccess.Opened] = []
                 do {
+                    guard !preview.resources.isEmpty, preview.kind != "web" || preview.resources.count > 1 else {
+                        throw PartCallError(code: "preview_not_shared", message: "I did not share this piece's file with the window, so I can't show it.")
+                    }
                     for grant in preview.resources { opened.append(try await FaceResourceAccess.resolve(grant)) }
                     if preview.isPicture, let file = opened.first {
                         guard let decoded = NSImage(data: try await FaceResourceAccess.bytes(file.url)) else {
@@ -284,9 +172,43 @@ private struct GrantedMakePreview: View {
                     for resource in opened where resource.scoped { resource.url.stopAccessingSecurityScopedResource() }
                     throw error
                 }
-            } catch { issue = error.localizedDescription }
+                if image != nil { report(nil) }
+            } catch is CancellationError { return } catch {
+                guard !Task.isCancelled else { return }
+                hear(error.localizedDescription)
+            }
         }
         .onDisappear { for resource in resources where resource.scoped { resource.url.stopAccessingSecurityScopedResource() }; resources = [] }
+    }
+
+    private func hear(_ words: String?) {
+        issue = words
+        report(words)
+    }
+}
+
+struct MakeUndrawn: View {
+    let words: String
+    let again: () -> Void
+
+    var body: some View {
+        HStack(spacing: NativeAgentSpacing.sm) {
+            Text(words).foregroundStyle(NativeAgentShell.trouble).textSelection(.enabled)
+            Button("Try again", action: again).buttonStyle(.shellPlain)
+        }
+        .font(ShellType.label)
+    }
+}
+
+private struct MakeMockupStand: View {
+    let mockup: MakeMockup
+    let spot: FaceSourceSpot
+
+    var body: some View {
+        ZStack {
+            FaceSourceStand(thing: mockup, spot: spot).opacity(mockup.failure == nil ? 1 : 0)
+            if let failure = mockup.failure { MakeUndrawn(words: failure) { mockup.again() } }
+        }
     }
 }
 
@@ -306,20 +228,55 @@ enum FaceResourceAccess {
     @concurrent static func bytes(_ url: URL) async throws -> Data { try Data(contentsOf: url) }
 }
 
+@MainActor @Observable final class MakeMockup: FaceSourceThing {
+    private let web: WKWebView
+    private let preview = MakeMockupView.SandboxedPreview()
+    private let typing = FaceSourceTyping()
+    private let scoped: [URL]
+    private(set) var failure: String?
+
+    var view: NSView { web }
+    var inUse: Bool { typing.typed }
+
+    init(_ file: URL, folder: URL) {
+        scoped = [file, folder].filter { $0.startAccessingSecurityScopedResource() }
+        web = MakeMockupView.web(for: preview)
+        typing.listen(in: web.configuration.userContentController)
+        preview.stopped = { [weak self] in self.map { FaceSourcePages.stopped($0) } ?? false }
+        preview.report = { [weak self] in self?.failure = $0 }
+        preview.show(file, folder: folder, in: web)
+    }
+
+    func again() {
+        failure = nil
+        preview.again(in: web)
+    }
+
+    func show(_ shown: Bool) {}
+
+    func end() {
+        MakeMockupView.end(web, preview)
+        for url in scoped { url.stopAccessingSecurityScopedResource() }
+    }
+}
+
 struct MakeMockupView: NSViewRepresentable {
     let file: URL
     let folder: URL
+    var report: @MainActor (String?) -> Void = { _ in }
     @Environment(\.quietCaptureSession) private var capture
 
     func makeCoordinator() -> SandboxedPreview { SandboxedPreview() }
 
+    static func web(for preview: SandboxedPreview) -> WKWebView {
+        let view = OfflinePage.view()
+        view.navigationDelegate = preview
+        return view
+    }
+
     func makeNSView(context: Context) -> WKWebView {
-        let configuration = WKWebViewConfiguration()
-        configuration.websiteDataStore = .nonPersistent()
-        configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        let view = WKWebView(frame: .zero, configuration: configuration)
-        view.navigationDelegate = context.coordinator
+        let view = Self.web(for: context.coordinator)
+        context.coordinator.report = report
         if let capture {
             context.coordinator.capture = capture.register(view, cancel: { [weak coordinator = context.coordinator] in coordinator?.cancel() })
         }
@@ -328,11 +285,14 @@ struct MakeMockupView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {
+        context.coordinator.report = report
         context.coordinator.show(file, folder: folder, in: view)
     }
 
-    static func dismantleNSView(_ view: WKWebView, coordinator: SandboxedPreview) {
-        coordinator.cancel()
+    static func dismantleNSView(_ view: WKWebView, coordinator: SandboxedPreview) { end(view, coordinator) }
+
+    static func end(_ view: WKWebView, _ preview: SandboxedPreview) {
+        preview.cancel()
         view.stopLoading()
         view.navigationDelegate = nil
     }
@@ -340,31 +300,32 @@ struct MakeMockupView: NSViewRepresentable {
     @MainActor
     final class SandboxedPreview: NSObject, WKNavigationDelegate {
         var capture: QuietWebCapture?
+        var stopped: (() -> Bool)?
+        var report: (@MainActor (String?) -> Void)?
+        private var finished = false
         private var shown: (URL, URL)?
         private var folder: URL?
-        private var guarded = false
         private var preparation: Task<Void, Never>?
-
-        private static let rules = """
-        [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
-         {"trigger":{"url-filter":"^file:"},"action":{"type":"ignore-previous-rules"}},
-         {"trigger":{"url-filter":"^data:"},"action":{"type":"ignore-previous-rules"}},
-         {"trigger":{"url-filter":"^blob:"},"action":{"type":"ignore-previous-rules"}},
-         {"trigger":{"url-filter":"^about:"},"action":{"type":"ignore-previous-rules"}}]
-        """
-        private static var compiled: WKContentRuleList?
 
         func cancel() {
             preparation?.cancel()
             preparation = nil
             folder = nil
+            report = nil
             capture?.close()
+        }
+
+        func again(in view: WKWebView) {
+            guard let (file, folder) = shown else { return }
+            shown = nil
+            show(file, folder: folder, in: view)
         }
 
         func show(_ file: URL, folder: URL, in view: WKWebView) {
             let folder = folder.standardizedFileURL
             guard shown.map({ $0.0 != file || $0.1 != folder }) ?? true else { return }
             shown = (file, folder)
+            finished = false
             preparation?.cancel()
             preparation = nil
             self.folder = nil
@@ -372,78 +333,48 @@ struct MakeMockupView: NSViewRepresentable {
             preparation = Task { [weak self, weak view] in
                 guard let self, let view, !Task.isCancelled else { return }
                 do {
-                    let rules: WKContentRuleList
-                    if let compiled = Self.compiled { rules = compiled }
-                    else {
-                        guard let compiled = try await WKContentRuleListStore.default()
-                            .compileContentRuleList(forIdentifier: "NativeAgentMakeOffline", encodedContentRuleList: Self.rules) else {
-                            throw PartCallError(code: "offline_rules_missing", message: "My offline guard for this preview didn't compile.")
-                        }
-                        Self.compiled = compiled
-                        rules = compiled
-                    }
-                    try Task.checkCancellation()
-                    if !self.guarded {
-                        view.configuration.userContentController.add(rules)
-                        self.guarded = true
-                    }
                     self.folder = folder
-                    view.loadFileURL(file, allowingReadAccessTo: folder)
+                    try await OfflinePage.show(file, folder: folder, in: view)
                 } catch is CancellationError {
                     capture?.failed(CancellationError())
                 } catch {
                     if let capture { capture.failed(error); return }
-                    let reason = error.localizedDescription
-                        .replacingOccurrences(of: "&", with: "&amp;")
-                        .replacingOccurrences(of: "<", with: "&lt;")
-                        .replacingOccurrences(of: ">", with: "&gt;")
-                    view.loadHTMLString("<p>I couldn't prepare the offline preview: " + reason + "</p>", baseURL: nil)
+                    self.report?("I couldn't prepare this page's offline preview: " + error.localizedDescription)
                 }
             }
         }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-            let url = action.request.url
-            if let url, ["about", "data", "blob"].contains(url.scheme ?? "") { return .allow }
-            guard let url, url.isFileURL, let folder,
-                  url.standardizedFileURL.pathComponents.starts(with: folder.pathComponents) else {
+            guard OfflinePage.holds(action.request.url, in: folder) else {
                 if action.targetFrame?.isMainFrame == true {
                     capture?.failed(QuietCaptureSession.failure("The Make preview requested navigation outside its granted folder."))
+                    if !finished { report?("This page didn't load: it sends itself somewhere else, and nothing outside its own folder opens here.") }
                 }
                 return .cancel
             }
             return .allow
         }
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { capture?.navigationFinished() }
-        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { capture?.failed(error) }
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            capture?.navigationFinished()
+            finished = true
+            report?(nil)
+        }
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            failed(error)
+        }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            failed(error)
+        }
+        private func failed(_ error: any Error) {
             capture?.failed(error)
+            let failure = error as NSError
+            guard !finished, (failure.domain, failure.code) != (NSURLErrorDomain, NSURLErrorCancelled),
+                  (failure.domain, failure.code) != ("WebKitErrorDomain", 102) else { return }
+            report?("This page didn't load: " + error.localizedDescription)
         }
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            if stopped?() != true { report?("This page stopped: its drawing process ended.") }
             capture?.failed(QuietCaptureSession.failure("The Make preview's WebKit process terminated."))
         }
-    }
-}
-
-struct MakeQuickLookView: NSViewRepresentable {
-    let file: URL
-
-    final class QuickLookSelection { var shown: URL? }
-
-    func makeCoordinator() -> QuickLookSelection { QuickLookSelection() }
-
-    func makeNSView(context: Context) -> NSView {
-        guard let preview = QLPreviewView(frame: .zero, style: .normal) else {
-            return NSHostingView(rootView: Text("I can't show this file with Quick Look.").font(ShellType.label)
-                .foregroundStyle(ShellInk.quiet))
-        }
-        return preview
-    }
-
-    func updateNSView(_ view: NSView, context: Context) {
-        guard let view = view as? QLPreviewView else { return }
-        guard context.coordinator.shown != file else { return }
-        context.coordinator.shown = file
-        view.previewItem = file as NSURL
     }
 }

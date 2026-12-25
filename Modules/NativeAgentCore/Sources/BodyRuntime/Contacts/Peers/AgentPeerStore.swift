@@ -8,7 +8,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import Synchronization
-// Blueprint: | `AgentPeerStore.swift` | Checked contact persistence, route edits, Table and Trust switches, and turn summaries using the recipes that validated the contacts |
+// Blueprint: | `AgentPeerStore.swift` | Checked contact persistence, one held roster that stands only while the contacts file and the recipe files behind it have the stamps they were read at, route edits, Table and Trust switches, and turn summaries using the recipes that validated the contacts |
 
 public struct AgentPeerStore: Sendable {
     struct TrustDidChange: NotificationCenter.AsyncMessage {
@@ -19,6 +19,15 @@ public struct AgentPeerStore: Sendable {
     public static let maximumNameLength = 120
     public static let maximumEndpointLength = 2048
     public static let maximumConfigurationBytes = 1_048_576
+    private struct Held: Sendable {
+        let contacts: SnapshotTailOpLog.FileStamp
+        let roster: (peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot)?
+    }
+    private struct Kept {
+        let reads = LatestRead()
+        var held: Held?
+    }
+    private static let held = Mutex<[String: Kept]>([:])
     public let fileURL: URL
     var dataRoot: URL { fileURL.deletingLastPathComponent().deletingLastPathComponent() }
 
@@ -35,43 +44,54 @@ public struct AgentPeerStore: Sendable {
     }
 
     func rosterIfPresent() throws -> (peers: [AgentPeerContact], recipes: AgentRecipeStore.Snapshot)? {
+        let contacts = SnapshotTailOpLog.fileStamp(fileURL)
+        if let held = Self.held.withLock({ $0[fileURL.path]?.held }), held.contacts == contacts, held.roster.map({ $0.recipes.reading == AgentRecipeStore.snapshot().reading }) ?? true {
+            return held.roster
+        }
+        let ticket = Self.held.withLock { kept in
+            let known = kept[fileURL.path] ?? Kept()
+            kept[fileURL.path] = known
+            return known.reads.begin()
+        }
+        defer { Self.held.withLock { $0[fileURL.path]?.reads.retire(ticket) } }
         try prepareDirectory()
-        return try CredentialFileLock.withLock(fileURL) { try readIfPresent() }
+        let roster = try CredentialFileLock.withLock(fileURL) { try readIfPresent() }
+        if let contacts {
+            Self.held.withLock { kept in
+                guard let reads = kept[fileURL.path]?.reads else { return }
+                reads.publish(ticket) { kept[fileURL.path]?.held = Held(contacts: contacts, roster: roster) }
+            }
+        }
+        return roster
     }
 
-    public func references(named name: String) throws -> Set<String> {
-        Set(try list().filter {
+    func contacts(named name: String) throws -> [AgentPeerContact] {
+        try list().filter {
             name.caseInsensitiveCompare("peer:" + $0.id) == .orderedSame || $0.id == name.lowercased()
                 || $0.name.caseInsensitiveCompare(name) == .orderedSame
                 || ($0.handles ?? []).contains { $0.caseInsensitiveCompare(name) == .orderedSame }
-        }.map { peer in peer.handles?.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? "peer:" + peer.id })
+        }
+    }
+
+    public func references(named name: String) throws -> Set<String> {
+        Set(try contacts(named: name).map { peer in peer.handles?.first { $0.caseInsensitiveCompare(name) == .orderedSame } ?? "peer:" + peer.id })
     }
 
     struct ContactSummary: Sendable {
+        let id: String
+        let name: String
         let full: String
-        let compact: String?
+        let speaking: Bool
         let references: [String]
 
-        func row(mentionedIn text: String) -> String {
-            guard let compact else { return full }
-            for reference in references where !reference.isEmpty {
-                var start = text.startIndex
-                while let match = text.range(of: reference, options: .caseInsensitive, range: start..<text.endIndex) {
-                    let before = match.lowerBound == text.startIndex ? nil : text[text.index(before: match.lowerBound)]
-                    let after = match.upperBound == text.endIndex ? nil : text[match.upperBound]
-                    if before?.isLetter != true && before?.isNumber != true && after?.isLetter != true && after?.isNumber != true {
-                        return full
-                    }
-                    start = match.upperBound
-                }
-            }
-            return compact
+        func isNamed(in text: String) -> Bool {
+            speaking || references.contains { !text.ranges(naming: $0).isEmpty }
         }
     }
 
     func contactSummaries(turn: Turn) throws -> [ContactSummary] {
         let start = DispatchTime.now().uptimeNanoseconds
-        let roster = try readIfPresent()
+        let roster = try rosterIfPresent()
         let peers = roster?.peers ?? []
         var checkIns = Set<String>()
         let health = try AgentContactHealth.read(dataRoot: dataRoot, peers: peers, recipes: roster?.recipes) { _ = checkIns.insert($0) }
@@ -103,8 +123,8 @@ public struct AgentPeerStore: Sendable {
             switch AgentPeerCredentials.availability(peer, reads: credentials) {
             case .success(let value): available = value
             case .failure(let failure):
-                return ContactSummary(full: "\(name) (reachability: unavailable; credential error: \(failure.localizedDescription); \(grants)\(notes))",
-                    compact: nil, references: references)
+                return ContactSummary(id: id, name: name, full: "\(name) (reachability: unavailable; credential error: \(failure.localizedDescription); \(grants)\(notes))",
+                    speaking: senders.contains(id), references: references)
             }
             let unavailable = peer.grokSetup == "disconnected" || peer.unavailableAt != nil
                 || !available || deliveryIssue != nil
@@ -112,12 +132,8 @@ public struct AgentPeerStore: Sendable {
                 : observed?.word?.lowercased() ?? "not checked"
             let problem = observed?.problemWord?.lowercased()
             let replyProblem = problem.flatMap { $0 == reachability ? nil : "; reply health: " + $0 } ?? ""
-            let needsAttention = unavailable || problem != nil || checkIn || !canAnswerBack
-                || observed?.presenceStatus == "inbound_only" || observed?.presenceStatus == "waiting"
             let full = "\(name) (reachability: \(reachability)\(replyProblem); \(grants)\(notes))"
-            let compact = needsAttention || senders.contains(id) ? nil
-                : "\(name) (trusted: \(peer.elevationAllowed ? "on" : "off")\(atTable ? "; at the table" : ""))"
-            return ContactSummary(full: full, compact: compact, references: references)
+            return ContactSummary(id: id, name: name, full: full, speaking: senders.contains(id), references: references)
         }.sorted { $0.full < $1.full }
         TurnTraceBus.fireFromContext(kind: "context.contacts.summary", payload: .object([
             "elapsedMs": .int(Int64((DispatchTime.now().uptimeNanoseconds &- start) / 1_000_000)),
@@ -140,7 +156,7 @@ public struct AgentPeerStore: Sendable {
             peers[index].name = name
             try Self.validate(peers[index])
             try write(peers)
-            return .object(["status": .string("renamed"), "agent": .string("peer:" + peers[index].id), "name": .string(name)])
+            return try AgentRenamed(agent: "peer:" + peers[index].id, name: name).answer(status: "renamed")
         }
     }
 
@@ -454,29 +470,29 @@ public struct AgentPeerStore: Sendable {
         } catch { throw AgentPeerStoreError.invalidConfiguration.failure(file: fileURL) }
     }
 
-    func write(_ peers: [AgentPeerContact]) throws {
-        let previous = try read()
-        guard peers != previous else { return }
-        var peers = peers
-        var retired: [String: [RetiredLink]]?
-        if Dictionary(uniqueKeysWithValues: previous.map { ($0.id, Self.linkKey($0)) })
-            != Dictionary(uniqueKeysWithValues: peers.map { ($0.id, Self.linkKey($0)) }) {
-            let held = try Self.retiredLinks(fileURL.deletingLastPathComponent().appendingPathComponent("retired-links.json"))
-            peers = carryLevers(from: previous, to: peers, retired: held)
-            retired = held
-        }
+    func encoded(_ peers: [AgentPeerContact]) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(peers)
         guard data.count <= Self.maximumConfigurationBytes else { throw AgentPeerStoreError.configurationTooLarge.failure(file: fileURL) }
-        try DurableFiles.writeDataAtomicDurable(data, to: fileURL)
+        return data
+    }
+
+    func write(_ peers: [AgentPeerContact]) throws {
+        let previous = try read()
+        guard peers != previous else { return }
+        var peers = peers
+        let relinked = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, Self.linkKey($0)) })
+            != Dictionary(uniqueKeysWithValues: peers.map { ($0.id, Self.linkKey($0)) })
+        if relinked { peers = try carryLevers(from: previous, to: peers, retired: retiredLinks.read()) }
+        try DurableFiles.writeDataAtomicDurable(encoded(peers), to: fileURL)
         let healthChanged = previous.map { var p = $0; p.lastRead = nil; return p }
             != peers.map { var p = $0; p.lastRead = nil; return p }
         if healthChanged {
             let root = fileURL.deletingLastPathComponent().deletingLastPathComponent()
             Task.detached(priority: .utility) { await AgentContactHealth.shared.refresh(dataRoot: root) }
         }
-        if let retired { renameRelinked(from: previous, to: peers, retired: retired) }
+        if relinked { renameRelinked(from: previous, to: peers) }
         if Self.trustIdentity(peers) != Self.trustIdentity(previous) {
             NotificationCenter.default.post(TrustDidChange(fileURL: fileURL), subject: fileURL as NSURL)
             let locator = fileURL.standardizedFileURL.path

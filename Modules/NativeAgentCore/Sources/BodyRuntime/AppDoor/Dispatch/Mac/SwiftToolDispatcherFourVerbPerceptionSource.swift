@@ -48,13 +48,13 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
         switch await captureWindow(app: requestedApp, turn: turn, context: context) {
         case .failed(let reply): return reply
         case .captured(let capture):
-            let image = await context.confirmedWindowImage()
-            return await observeCapturedWindow(capture, image: image, app: requestedApp, turn: turn)
+            let picture = await context.confirmedWindowImage()
+            return await observeCapturedWindow(capture, image: picture.image, provenance: picture.capture, app: requestedApp, turn: turn)
         }
     }
 
     private typealias WindowCapture = (
-        output: [String: JSONValue], frameID: String, reply: ToolResult, observationStartedNs: UInt64, captureFinishedNs: UInt64
+        output: [String: JSONValue], frameID: String, observationStartedNs: UInt64, captureFinishedNs: UInt64
     )
 
     private enum WindowCaptureOutcome: Sendable {
@@ -80,24 +80,20 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
             if pixels?.forced == true || turn.screenPreview != nil { body["pixels"] = .string("always") }
             else if let pixels, !pixels.forAct { body["pixels"] = .string("thin") }
             if let requestedApp { body["app"] = .string(requestedApp) }
-            result = try await context.holding(\.opportunisticActPixels, pixels?.forAct == true && invocation.imageSink != nil) { context in
+            result = try await context.holding(\.opportunisticActPixels, pixels?.forAct == true && invocation.imageSink != nil && !context.picturedLater) { context in
                 try await host.dispatch(action: "view", body: body, turn: turn, context: context)
             }
         } catch {
             return .failed(unavailable("capture_failed", "The requested window observation failed: \(error.localizedDescription)", app: requestedApp))
         }
         let captureFinishedNs = DispatchTime.now().uptimeNanoseconds
-        let reply = ToolResult(result.output)
         if !result.ok, case .object(let output) = result.output {
-            var remedy = reply.remedy ?? MacScreenCaptureFailure.operationFailed(
-                result.error ?? "capture_failed", output["message"]?.stringValue ?? "The requested screen capture failed."
-            ).remedy(app: requestedApp, part: pixels?.part)
-            if case .object(let fields) = remedy, fields["kind"] == .string("inspect") {
-                remedy = MacScreenCaptureFailure.operationFailed(result.error ?? "capture_failed",
-                    output["message"]?.stringValue ?? "The requested screen capture failed.").remedy(app: requestedApp, part: pixels?.part)
+            let code = result.error ?? "capture_failed"
+            let message = output["message"] ?? .string("The requested screen capture failed.")
+            guard let remedy = output["remedy"], remedy.objectValue?["kind"] != .string("inspect") else {
+                return .failed(unavailable(code, message.stringValue ?? "The requested screen capture failed.", app: requestedApp))
             }
-            return .failed(MacFourVerbsSupplement(diagnostics: ["error": .string(result.error ?? "capture_failed"),
-                "message": output["message"] ?? .string("The requested screen capture failed."), "remedy": remedy]))
+            return .failed(MacFourVerbsSupplement(diagnostics: ["error": .string(code), "message": message, "remedy": remedy]))
         }
         guard result.ok, case .object(let output) = result.output,
               let frameID = output["frame_id"]?.stringValue, !frameID.isEmpty else {
@@ -106,14 +102,17 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
                 failure.
                 """, app: requestedApp))
         }
-        return .captured((output, frameID, reply, observationStartedNs, captureFinishedNs))
+        return .captured((output, frameID, observationStartedNs, captureFinishedNs))
     }
 
-    private func observeCapturedWindow(_ capture: WindowCapture, image: CGImage?, app requestedApp: String?,
+    private func observeCapturedWindow(_ capture: WindowCapture, image: CGImage?, provenance: MacImageCapture?, app requestedApp: String?,
                                        turn: Turn) async -> MacFourVerbsSupplement {
-        let (output, frameID, reply, _, _) = capture
+        let (output, frameID, _, _) = capture
         let viewId = output["view"]?.stringValue
-        let window: MacAXNativeElementIdentity? = if let viewId {
+        let surfaces = (output["visual_surfaces"]?.arrayValue ?? []).compactMap { frame($0) }
+        let windowRecognized = output["recognize_pixels"] == .bool(true)
+        let needsVision = windowRecognized || pixels?.forced == true && invocation.imageSink != nil && !surfaces.isEmpty
+        let window: MacAXNativeElementIdentity? = if needsVision, image != nil, let viewId {
             await MacScreenViewStore.shared.snapshot(viewId: viewId)?.windowIdentity?.nativeWindow
         } else { nil }
         let marks = (output["marks"]?.arrayValue ?? [])
@@ -138,11 +137,13 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
                   w > 0, h > 0 else { return nil }
             return MacAXFrame(x: x, y: y, w: w, h: h)
         }()
-        let targetPID = Int32(app["pid"]?.numberValue(coercingStrings: false, finiteOnly: true) ?? 0)
-        let covering = targetPID > 0 ? (visibleFrame.map { obstructionProbe.obstructions(over: $0, targetPID: targetPID) } ?? []) : []
-        let handObstructions = covering.filter { $0.ownerPID != targetPID }.map(\.frame)
+        let isolated = output["capture_isolated_window"] == .bool(true)
+        let obstructions: [MacVisualObstruction] = if needsVision, image != nil, !isolated, let visibleFrame,
+            let pid = app["pid"]?.integerValue.flatMap(Int32.init(exactly:)), pid > 0 {
+            obstructionProbe.obstructions(over: visibleFrame, targetPID: pid)
+        } else { [] }
         let unavailableReason = output["image_unavailable_reason"]?.stringValue
-            ?? (image == nil && (output["view_current"] == .bool(false) || output["image_capture"] != nil && output["image_capture"] != .null)
+            ?? (image == nil && (output["view_current"] == .bool(false) || provenance != nil)
                 ? "capture_window_changed" : nil)
         var diagnostics = output.filter { $0.key == "image_withheld_reason" }
         diagnostics["image_unavailable_reason"] = unavailableReason.map(JSONValue.string)
@@ -154,7 +155,6 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
             bundleIdentifier: bundleIdentifier,
             visibleFrame: visibleFrame,
             pointer: pointer,
-            obstructions: handObstructions,
             diagnostics: diagnostics
         )
 
@@ -163,44 +163,35 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
         }
 
         let thinReason = output["thin_accessibility_reason"]?.stringValue
-        let obstructions = output["capture_isolated_window"] == .bool(true) ? [] : covering
+        let originX = (imageOriginObject["x"] ?? originObject["x"])?.numberValue(coercingStrings: false, finiteOnly: true)
+        let originY = (imageOriginObject["y"] ?? originObject["y"])?.numberValue(coercingStrings: false, finiteOnly: true)
+        let logicalW = (imageLogicalObject["w"] ?? logicalObject["w"])?.numberValue(coercingStrings: false, finiteOnly: true)
+        let logicalH = (imageLogicalObject["h"] ?? logicalObject["h"])?.numberValue(coercingStrings: false, finiteOnly: true)
         if let pixels {
             let title = output["window_title"]?.stringValue ?? ""
             let windowFrame = visibleFrame.map { "\(Int($0.x)),\(Int($0.y)),\(Int($0.w))x\(Int($0.h))" } ?? ""
             pixels.record(
                 frameID: frameID,
-                capture: MacImageCapture.from(output["image_capture"]),
+                capture: provenance,
                 reason: thinReason,
                 screenRecording: output["screen_recording_trusted"]?.boolValue ?? false,
                 image: image,
                 unavailable: unavailableReason,
-                origin: ((imageOriginObject["x"] ?? originObject["x"])?.numberValue(coercingStrings: false, finiteOnly: true) ?? 0,
-                         (imageOriginObject["y"] ?? originObject["y"])?.numberValue(coercingStrings: false, finiteOnly: true) ?? 0),
-                logicalSize: ((imageLogicalObject["w"] ?? logicalObject["w"])?.numberValue(coercingStrings: false, finiteOnly: true) ?? 0,
-                              (imageLogicalObject["h"] ?? logicalObject["h"])?.numberValue(coercingStrings: false, finiteOnly: true) ?? 0),
-                background: output["capture_isolated_window"] == .bool(true),
+                origin: (originX ?? 0, originY ?? 0), logicalSize: (logicalW ?? 0, logicalH ?? 0),
+                background: isolated,
                 window: [bundleIdentifier ?? "", appName ?? "", title, windowFrame].joined(separator: "|"),
-                captureDetail: output["message"]?.stringValue, captureRemedy: reply.remedy
+                captureDetail: output["message"]?.stringValue, captureRemedy: output["remedy"]
             )
-            if let mainPicture = frame(output["semantic_focus_frame"]) {
+            if let mainPicture = surfaces.first {
                 pixels.focus(name: "the window's main picture area", frame: mainPicture)
             }
         }
-        let windowRecognized = output["recognize_pixels"] == .bool(true)
-        let requestsSurface = pixels?.forced == true && invocation.imageSink != nil
-        let surface = !windowRecognized && requestsSurface && output["semantic_focus_undescribed"] == .bool(true)
-            ? frame(output["semantic_focus_frame"]) : nil
-        guard windowRecognized || surface != nil else { return structural }
-        guard let image,
-              let originX = (imageOriginObject["x"] ?? originObject["x"])?.numberValue(coercingStrings: false, finiteOnly: true),
-              let originY = (imageOriginObject["y"] ?? originObject["y"])?.numberValue(coercingStrings: false, finiteOnly: true),
-              let logicalW = (imageLogicalObject["w"] ?? logicalObject["w"])?.numberValue(coercingStrings: false, finiteOnly: true),
-              let logicalH = (imageLogicalObject["h"] ?? logicalObject["h"])?.numberValue(coercingStrings: false, finiteOnly: true),
-              logicalW > 0, logicalH > 0 else {
+        guard needsVision else { return structural }
+        guard let image, let originX, let originY, let logicalW, let logicalH, logicalW > 0, logicalH > 0 else {
             guard windowRecognized else { return structural }
             if let unavailableReason {
                 let message = output["message"]?.stringValue ?? "The captured window is no longer current."
-                if let remedy = reply.remedy {
+                if let remedy = output["remedy"] {
                     return MacFourVerbsSupplement(diagnostics: ["error": .string(unavailableReason), "message": .string(message), "remedy": remedy])
                 }
                 return unavailable(unavailableReason, message, app: requestedApp)
@@ -211,44 +202,33 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
                 """ + (output["image_unavailable_reason"]?.stringValue.map { " Capture: \($0)" } ?? ""), app: requestedApp)
         }
         let evidence = WindowVisionEvidence(viewId: viewId, window: window, bundleIdentifier: bundleIdentifier,
-            visibleFrame: visibleFrame, pointer: pointer, surface: surface,
-            structural: structural, obstructions: obstructions, handObstructions: handObstructions)
+            visibleFrame: visibleFrame, pointer: pointer, surfaces: surfaces, wholeWindow: windowRecognized,
+            described: (output["visual_surface_described"]?.arrayValue ?? []).compactMap { frame($0) },
+            structural: structural, obstructions: obstructions)
         return await compileWindowVision(capture, evidence: evidence, image: image,
             originX: originX, originY: originY, logicalW: logicalW, logicalH: logicalH, app: requestedApp)
     }
 
-    private final class WindowVisionEvidence: Sendable {
+    private struct WindowVisionEvidence: Sendable {
         let viewId: String?
         let window: MacAXNativeElementIdentity?
         let bundleIdentifier: String?
         let visibleFrame: MacAXFrame?
         let pointer: MacPointerPosition?
-        let surface: MacAXFrame?
+        let surfaces: [MacAXFrame]
+        let wholeWindow: Bool
+        let described: [MacAXFrame]
         let structural: MacFourVerbsSupplement
         let obstructions: [MacVisualObstruction]
-        let handObstructions: [MacAXFrame]
-
-        init(viewId: String?, window: MacAXNativeElementIdentity?, bundleIdentifier: String?, visibleFrame: MacAXFrame?, pointer: MacPointerPosition?,
-             surface: MacAXFrame?, structural: MacFourVerbsSupplement, obstructions: [MacVisualObstruction], handObstructions: [MacAXFrame]) {
-            self.viewId = viewId
-            self.window = window
-            self.bundleIdentifier = bundleIdentifier
-            self.visibleFrame = visibleFrame
-            self.pointer = pointer
-            self.surface = surface
-            self.structural = structural
-            self.obstructions = obstructions
-            self.handObstructions = handObstructions
-        }
     }
 
     private func compileWindowVision(
         _ capture: WindowCapture, evidence: WindowVisionEvidence, image: CGImage,
         originX: Double, originY: Double, logicalW: Double, logicalH: Double, app requestedApp: String?
     ) async -> MacFourVerbsSupplement {
-        let (output, _, _, observationStartedNs, captureFinishedNs) = capture
+        let (output, _, observationStartedNs, captureFinishedNs) = capture
         let (viewId, bundleIdentifier, visibleFrame, pointer) = (evidence.viewId, evidence.bundleIdentifier, evidence.visibleFrame, evidence.pointer)
-        let (structural, obstructions, handObstructions) = (evidence.structural, evidence.obstructions, evidence.handObstructions)
+        let (structural, obstructions) = (evidence.structural, evidence.obstructions)
         do {
             let visualCompileStartedNs = DispatchTime.now().uptimeNanoseconds
             let appName = ((output["app"]?.objectValue ?? [:])["name"])?.stringValue
@@ -256,8 +236,12 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
             let logicalSize = (width: logicalW, height: logicalH)
             let geometry = MacScreenViewGeometry(bounds: MacAXFrame(x: originX, y: originY, w: logicalW, h: logicalH),
                 pixelWidth: image.width, pixelHeight: image.height)
-            let excludedRegions = obstructions.map { geometry.imageRect($0.frame) }
-                + (evidence.surface.map { Self.outside(geometry.imageRect($0), width: Double(image.width), height: Double(image.height)) } ?? [])
+            let pictures = evidence.surfaces.map(geometry.imageRect)
+            let covered = obstructions.map { geometry.imageRect($0.frame) }
+                + (evidence.wholeWindow ? [] : evidence.described.map(geometry.imageRect))
+            guard evidence.wholeWindow || pictures.contains(where: { $0.leavesRoomForWords(under: covered) }) else { return structural }
+            let wholeImage = VisionRect(x: 0, y: 0, w: Double(image.width), h: Double(image.height))
+            let excludedRegions = covered + (evidence.wholeWindow ? [] : wholeImage.uncovered(by: pictures))
             let percept = try VisionPerceptionCompiler().compile(
                 image: image,
                 excludedRegions: excludedRegions
@@ -273,11 +257,15 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
             let vision = percept.fourVerbSupplement(
                 geometry: geometry,
                 viewId: viewId,
-                globalRegionOfInterest: frame(output["semantic_focus_frame"]),
+                regionsOfInterest: evidence.surfaces,
                 liveRegionIdentities: sceneSnapshot.identities,
                 liveOccludedRegions: sceneSnapshot.temporarilyNotVisible
             )
             let visualCompileFinishedNs = DispatchTime.now().uptimeNanoseconds
+            let notes = percept.notes + evidence.surfaces.filter { surface in
+                let area = geometry.imageRect(surface)
+                return !percept.recognizedText.contains { text in text.rect.map { area.intersection($0).area > 0 } == true }
+            }.map { "The picture at \(Int($0.x)),\(Int($0.y)) (\(Int($0.w))×\(Int($0.h))) gave no words beyond any the app names itself." }
             func elapsedMilliseconds(from start: UInt64, to end: UInt64) -> Int64 {
                 Int64((end &- start) / 1_000_000)
             }
@@ -351,7 +339,6 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
                 controls: structural.controls + vision.controls,
                 values: structural.values + visionValues,
                 targets: structural.targets + visionTargets,
-                obstructions: handObstructions,
                 diagnostics: ([
                     "vision_isolated_window": output["capture_isolated_window"] ?? .bool(false),
                     "vision_recognized_strings": .int(Int64(percept.recognizedStrings)),
@@ -373,20 +360,13 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
                     "visual_world_obstruction_owner": obstruction.map { .string($0.ownerName) } ?? .null,
                     "visual_world_obstruction_coverage": obstruction.map { .double($0.coverage) } ?? .null,
                 ] as [String: JSONValue]).merging(timings) { _, timing in timing }
-                    .merging(percept.notes.isEmpty ? [:] : ["vision_notes": .array(percept.notes.map(JSONValue.string))]) { current, _ in current }
+                    .merging(notes.isEmpty ? [:] : ["vision_notes": .array(notes.map(JSONValue.string))]) { current, _ in current }
             )
         } catch let failure as ToolFailureError {
             return unavailable(failure.code ?? "visual_observation_failed", failure.message, app: requestedApp)
         } catch {
             return unavailable("visual_observation_failed", "The requested visual observation could not be interpreted: \(error.localizedDescription)", app: requestedApp)
         }
-    }
-
-    private static func outside(_ rect: VisionRect, width: Double, height: Double) -> [VisionRect] {
-        [VisionRect(x: 0, y: 0, w: rect.x, h: height),
-         VisionRect(x: rect.maxX, y: 0, w: width - rect.maxX, h: height),
-         VisionRect(x: rect.x, y: 0, w: rect.w, h: rect.y),
-         VisionRect(x: rect.x, y: rect.maxY, w: rect.w, h: height - rect.maxY)].filter { $0.w > 0 && $0.h > 0 }
     }
 
     static func captureDate(from output: [String: JSONValue]) throws -> Date {
@@ -408,7 +388,6 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
         bundleIdentifier: String?,
         visibleFrame: MacAXFrame?,
         pointer: MacPointerPosition?,
-        obstructions: [MacAXFrame],
         diagnostics: [String: JSONValue]
     ) -> MacFourVerbsSupplement {
         let rowRoles: Set<String> = ["AXRow", "AXCell", "AXOutlineRow", "AXListItem"]
@@ -506,7 +485,6 @@ struct SwiftToolDispatcherFourVerbPerceptionSource: MacFourVerbsSupplementalPerc
             controls: controls,
             values: values,
             targets: targets,
-            obstructions: obstructions,
             diagnostics: diagnostics
         )
     }

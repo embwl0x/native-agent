@@ -3,20 +3,19 @@ import AppKit
 import CoreGraphics
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacFourVerbs+PhysicalActions.swift` | `MacFourVerbs`: Shared name/image gestures retain focus and capture identity; an image point takes a scroll; a triple_click is three clicks at one point; an image point on the menu bar, a Dock item or a Mission Control thumbnail is admitted beside the window in front, even one Mission Control covers; a point the image's own window still shows (a floating panel over the document) lands there, a window named or not; a point on a Dock icon follows that icon where it is now; keys go on while the same window holds the focus and its document, wherever it moves or grows; a click on the menu bar or a Dock item goes when the app in front shows no window |
+// Blueprint: | `MacFourVerbs+PhysicalActions.swift` | `MacFourVerbs`: Shared name/image gestures retain focus and capture identity; an image point takes a scroll; a triple_click is three clicks at one point; an image point on the menu bar or a Mission Control thumbnail is admitted beside the window in front, even one Mission Control covers; a point the image's own window still shows (a floating panel over the document) lands there, a window named or not; a point on an item of the Dock is that item, pressed as itself (`MacFourVerbs+Dock.swift`); keys go on while the same window holds the focus and its document, wherever it moves or grows; a click on the menu bar goes when the app in front shows no window |
 
 extension MacFourVerbs {
     struct KeyFocus: Sendable {
         let expected: MacAXWindowIdentity.Focus?
         let window: MacAXWindowIdentity?
 
-        func matches(pid: Int32, editorAcquired: Bool, context: MacOperationContext) -> Bool {
+        func matches(pid: Int32, typing: Bool, editorAcquired: Bool, context: MacOperationContext) -> Bool {
             guard let live = MacAXWindowIdentity.Focus.read(pid: pid, context: context),
-                  live.window != nil || live.element != nil,
-                  editorAcquired ? live.element != nil : live == expected else { return false }
-            guard let window else {
-                return context.keyFocus == nil ? live.window == expected?.window : live.window == nil && live.element != nil
-            }
+                  live.window != nil || live.element != nil || !typing else { return false }
+            let unread = context.seat != nil && (expected?.element == nil || expected?.window != live.window)
+            guard editorAcquired ? live.element != nil : live == expected || unread else { return false }
+            guard let window else { return context.keyFocus == nil ? live.window == expected?.window : live.window == nil }
             return window.pid == pid && live.window == window.nativeWindow && window.holdsDocument(context: context)
         }
     }
@@ -59,6 +58,16 @@ extension MacFourVerbs {
         let start: MacPointerPosition
         let destination: PointerAim?
         let end: MacPointerPosition?
+        var landing: Sighting? = nil
+        var picture: PictureAim? = nil
+    }
+
+    struct PictureAim: Sendable {
+        let id: String
+        let capture: MacImageCapture
+        let start: Int?
+        let end: Int?
+        var click: MacImageCapture.Click? = nil
     }
 
     enum PhysicalVerb: String, CaseIterable {
@@ -102,7 +111,6 @@ extension MacFourVerbs {
             }
             let before: Sighting?
             let expectedFocus: MacAXWindowIdentity.Focus?
-            var observedPid = context.requiredFrontPid
             let sighted: Sighted
             if let held = context.keyBurst?.initial { sighted = held }
             else if let carried { sighted = .seen(carried) }
@@ -111,16 +119,14 @@ extension MacFourVerbs {
             context.keyBurst?.initial = sighted
             switch sighted {
             case .blind(let reply):
-                guard Self.string(reply.detail["error"]) == "no_frontmost_window" else { return reply }
+                guard Self.showsNoWindow(reply.detail) else { return reply }
                 before = nil
-                observedPid = observedPid ?? Self.int(Self.object(reply.detail["frontmost_app"])["pid"]).flatMap(Int32.init(exactly:))
                 if firstKey {
-                    expectedFocus = observedPid.flatMap { MacAXWindowIdentity.Focus.read(pid: $0, context: context) }
+                    expectedFocus = (context.seat?.pid ?? MacKeyFront.app()?.pid).flatMap { MacAXWindowIdentity.Focus.read(pid: $0, context: context) }
                     context.keyBurst?.windowlessFocus = expectedFocus
                 } else { expectedFocus = context.keyBurst?.windowlessFocus }
             case .seen(let seen):
                 before = seen
-                observedPid = observedPid ?? seen.pid
                 expectedFocus = seen.inputFocus
             }
             var body: [String: JSONValue] = [
@@ -130,12 +136,12 @@ extension MacFourVerbs {
             if let seconds { body["seconds"] = .double(seconds) }
             if let holding { body["holding"] = .string(holding) }
             let context = context.with(\.keyFocus, KeyFocus(expected: expectedFocus, window: before?.window))
-            return await context.holding(\.requiredFrontPid, observedPid) { context in await performHand(
+            return await performHand(
                 body: body,
                 description: verb == .hold ? "Held \(target)." : "Pressed \(target).",
                 attention: attention,
-                before: before
-            , turn: turn, context: context) }
+                before: before,
+                turn: turn, context: context)
         }
 
         var before: Sighting
@@ -172,12 +178,12 @@ extension MacFourVerbs {
             reobservedAfterTransientMiss = acquisition.samples > 0
         }
         let source: ActTarget
-        switch Self.resolve(target, among: before.targets) {
+        switch Self.resolve(target, among: before.targets, exactly: ![.hover, .move].contains(verb)) {
         case .hit(let hit): source = hit
         case .none(let nearest):
             return unresolvedPhysical(target, nearest: nearest, screen: before.render)
         case .ambiguous(let candidates):
-            return ambiguousPhysical(target, candidates: candidates, screen: before.render)
+            return ambiguousPhysical(target, candidates: candidates, in: before)
         }
         guard source.enabled == true else {
             return MacFourVerbsReply(ok: false, text: "\(Self.name(source)) "
@@ -227,7 +233,7 @@ extension MacFourVerbs {
                 return MacFourVerbsReply(ok: false, text: "Where should I drag \(spokenSource) to?")
             }
             let endTarget: ActTarget
-            switch Self.resolve(destination, among: before.targets) {
+            switch Self.resolve(destination, among: before.targets, exactly: true) {
             case .hit(let hit): endTarget = hit
             case .none(let nearest):
                 if let dropped = await performWindowDrop(source: source, spokenSource: spokenSource, start: start, destination: destination,
@@ -236,7 +242,7 @@ extension MacFourVerbs {
                 }
                 return unresolvedPhysical(destination, nearest: nearest, screen: before.render)
             case .ambiguous(let candidates):
-                return ambiguousPhysical(destination, candidates: candidates, screen: before.render)
+                return ambiguousPhysical(destination, candidates: candidates, in: before)
             }
             if endTarget.secret {
                 return MacFourVerbsReply(
@@ -280,9 +286,9 @@ extension MacFourVerbs {
         seconds: Double?, holding: String?, button: String?, attention: BurstAttention?,
         pointerTarget: String? = nil, receipt: [String: JSONValue] = [:],
         secrets: [MacAXFrame]? = nil, confirm: Bool = true, pressed: ActTarget? = nil, described: String? = nil,
-        imageFrame: String? = nil, text: String? = nil, afterPart: String? = nil,
-        sourceAim: PointerAim? = nil, destinationAim: PointerAim? = nil,
-        wheel: (dx: Int64, dy: Int64)? = nil, unverified: String? = nil, endBeyond: Bool = false, imageShows: Bool = false,
+        picture: PictureAim? = nil, text: String? = nil, afterPart: String? = nil,
+        sourceAim: PointerAim? = nil, destinationAim: PointerAim? = nil, landing: Sighting? = nil,
+        wheel: (dx: Int64, dy: Int64)? = nil, unverified: String? = nil, endBeyond: Bool = false,
         turn: Turn, context: MacOperationContext
     ) async -> MacFourVerbsReply {
         func refused(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
@@ -291,26 +297,19 @@ extension MacFourVerbs {
         if let end, !MacRegionAim.pathIsClear(from: start, to: end, excluding: secrets ?? before.targets.filter(\.secret).compactMap(\.frame)) {
             return refused(MacFourVerbsReply(
                 ok: false,
-                text: MacCrossAppDrag.pathCrossesSecureWords(destinationApp: before.appName ?? "this window",
-                                                             raised: receipt["raised"] == .bool(true) ? before.appName : nil),
+                text: MacCrossAppDrag.pathCrossesSecureWords(destinationApp: before.appName ?? "this window"),
                 detail: ["error": .string(MacCrossAppDrag.secureCrossingReason)]
             ))
         }
-        guard end == nil && sourceAim?.target == nil && (imageShows || SystemMacVisualObstructionProbe.onSystemChrome(x: start.x, y: start.y))
-            || MacRegionAim.pathIsClear(from: start, to: end ?? start, excluding: excluded + before.obstructions) else {
-            guard !before.isFront, MacRegionAim.pathIsClear(from: start, to: end ?? start, excluding: excluded) else {
-                return refused(Self.obstructedPointReply(screen: confirm ? before.render : ""))
-            }
-            let name = before.appName ?? "that app"
-            return refused(Self.needsFront("that point of \(name) is under another window, and a pointer lands on whatever is on top",
-                app: before.appName, screen: confirm ? before.render : nil))
+        guard MacRegionAim.pathIsClear(from: start, to: end ?? start, excluding: excluded) else {
+            return refused(Self.obstructedPointReply(screen: confirm ? before.render : ""))
         }
         var body: [String: JSONValue] = [
             "gesture": .string(gesture),
             "x": .double(start.x),
             "y": .double(start.y),
         ]
-        if let imageFrame { body["image_frame"] = .string(imageFrame) }
+        if let picture { body["image_frame"] = .string(picture.id) }
         if let text { body["text"] = .string(text) }
         if let wheel {
             body["dx"] = .int(wheel.dx)
@@ -338,7 +337,7 @@ extension MacFourVerbs {
         }
         let description = described ?? generic
         let path = PointerPath(source: sourceAim ?? PointerAim(before, pressed), start: start,
-            destination: endBeyond ? nil : end.map { _ in destinationAim ?? PointerAim(before, nil) }, end: end)
+            destination: endBeyond ? nil : end.map { _ in destinationAim ?? PointerAim(before, nil) }, end: end, landing: landing, picture: picture)
         let reply = await performHand(
             body: body,
             description: description,
@@ -355,17 +354,16 @@ extension MacFourVerbs {
         return MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail)
     }
 
-    private func performOnChrome(_ verb: String, at start: MacPointerPosition, button: String?, saying source: String, imageFrame: String,
-        attention: BurstAttention?, front: Int32, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
-        var body: [String: JSONValue] = ["gesture": .string(verb), "x": .double(start.x), "y": .double(start.y), "image_frame": .string(imageFrame)]
+    private func performOnChrome(_ verb: String, at start: MacPointerPosition, button: String?, saying source: String, picture: PictureAim,
+        attention: BurstAttention?, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
+        var body: [String: JSONValue] = ["gesture": .string(verb), "x": .double(start.x), "y": .double(start.y), "image_frame": .string(picture.id)]
         if let button { body["button"] = .string(button) }
-        var context = context.with(\.pointerPath, PointerPath(source: PointerAim(), start: start, destination: nil, end: nil))
-        context.requiredFrontPid = front
+        let context = context.with(\.pointerPath, PointerPath(source: PointerAim(), start: start, destination: nil, end: nil, picture: picture))
         let words = verb == "hover" ? "Hovered over " : verb == "double_click" ? "Double-clicked " : button == "right" ? "Right-clicked " : "Clicked "
         let reply = await performHand(body: body, description: words + source + ".", unverifiedDescription: nil, attention: attention,
             before: nil, afterPart: nil, pointerTarget: nil, pressed: nil, confirm: false, turn: turn, context: context)
         var detail = reply.detail
-        detail["image"] = .string(imageFrame)
+        detail["image"] = .string(picture.id)
         detail["screen_point"] = start.json
         let answer = detail["verified"] == .bool(true) ? detail["status_note"]?.stringValue.map { " " + $0 } ?? "" : ""
         return MacFourVerbsReply(ok: reply.ok, text: reply.text + answer, detail: detail)
@@ -394,78 +392,84 @@ extension MacFourVerbs {
                 ?? "No image has been handed to me in this session yet; take screen with pixels:true first and point into it.", "unknown_image")
         }
         let geometry = frame.geometry
-        let pixelEnd = place.to.flatMap { to in
-            geometry.screenPoint(imageX: to.x, imageY: to.y) ?? geometry.projectedPoint(imageX: to.x, imageY: to.y).flatMap { point in
-                var count: UInt32 = 0
-                return CGGetDisplaysWithPoint(CGPoint(x: point.x, y: point.y), 0, nil, &count) == .success && count > 0 ? point : nil
-            }
+        let imageEnd = place.to.flatMap { geometry.projectedPoint(imageX: $0.x, imageY: $0.y) }.flatMap { point in
+            var count: UInt32 = 0
+            return CGGetDisplaysWithPoint(CGPoint(x: point.x, y: point.y), 0, nil, &count) == .success && count > 0 ? point : nil
         }
-        var pixel: (MacPointerPosition, MacPointerPosition?)? = geometry.screenPoint(imageX: place.at.x, imageY: place.at.y)
-            .flatMap { place.to != nil && pixelEnd == nil ? nil : ($0, pixelEnd) }
-        guard let capture = geometry.capture else {
+        guard let shown = geometry.capture else {
             return refused("That image has no capture identity; look again with pixels:true before pointing.",
                            MacLookFrameStore.ResolveFailure.staleFrame.rawValue)
         }
-        var docked: String?
-        if place.to == nil, let start = pixel?.0, let shown = capture.docked?.first(where: { start.isInside($0.frame) }) {
-            guard let now = MacDockItems.follow(shown, context: context), let center = now.center else {
-                return refused("\"\(shown.title)\" is no longer in the Dock where image \(frame.id) showed it; look again with pixels:true.", "dock_item_gone")
-            }
-            let moved = now.frame != shown.frame
-            if moved { pixel = (center, nil) }
-            docked = "\"\(shown.title)\" in the Dock" + (moved ? ", where it is now (it had moved)" : "")
+        let capture = shown.followed()
+        let aimed = geometry.screenPoint(imageX: place.at.x, imageY: place.at.y).map { shown.follow($0, to: capture) }
+        let aimedEnd = imageEnd.map { shown.follow($0, to: capture) }
+        var picture = PictureAim(id: frame.id, capture: capture, start: aimed?.window, end: aimedEnd?.window)
+        var pixel: (MacPointerPosition, MacPointerPosition?)? = place.to != nil && aimedEnd == nil ? nil : aimed.map { ($0.point, aimedEnd?.point) }
+        let ends = [pixel?.0, pixel?.1].compactMap { $0 }
+        if let shown = ends.lazy.compactMap({ point in capture.docked?.first { point.isInside($0.frame) } }).first {
+            return await pressDocked(shown, verb: verb, button: button, holding: holding, attention: attention,
+                receipt: ["image": .string(frame.id), "screen_point": ends[0].json], turn: turn, context: context)
         }
-        func drifted(_ points: [MacPointerPosition]) -> MacFourVerbsReply? {
-            points.lazy.compactMap { capture.refusal(at: $0, now: Date(), context: context) }.first.map { refused($0.reason, $0.code) }
+        if ends.contains(where: MacDockItems.holds) {
+            return refused("An item of the Dock is there now and image \(frame.id) did not show it. Look again with pixels:true, "
+                + "or name it: app \"Dock\" with its name as target.", "dock_item_unseen")
         }
-        if let pixel, let reply = drifted([pixel.0] + (pixel.1.flatMap { capture.shows($0) ? [$0] : nil } ?? [])) { return reply }
+        if verb == "click", let start = pixel?.0, let click = capture.click(at: start, in: picture.start, context: context) {
+            picture.click = click
+            pixel = (click.point, nil)
+        }
+        if let start = pixel?.0, let drift = capture.refusal(at: start, in: picture.start, now: Date(), context: context, click: picture.click) {
+            return refused(drift.reason, drift.code)
+        }
         func spoken(_ point: MacPointerPosition) -> String { "screen point (\(Int(point.x.rounded())), \(Int(point.y.rounded())))" }
         let before: Sighting
         if let carried { before = carried } else {
             switch await sight(part: nil, turn: turn, context: context) {
             case .blind(let reply):
                 guard place.to == nil, ["click", "double_click", "hover"].contains(verb), let start = pixel?.0,
-                      ["window_minimized", "no_window_in_app", "no_frontmost_window"].contains(Self.string(reply.detail["error"]) ?? ""),
-                      SystemMacVisualObstructionProbe.onSystemChrome(x: start.x, y: start.y),
-                      let front = MacKeyFront.app()?.processIdentifier else { return reply }
-                return await performOnChrome(verb, at: start, button: button, saying: docked ?? spoken(start) + " of " + frame.id,
-                    imageFrame: frame.id, attention: attention, front: front, turn: turn, context: context)
+                      Self.showsNoWindow(reply.detail),
+                      SystemMacVisualObstructionProbe.onSystemChrome(x: start.x, y: start.y) else { return reply }
+                return await performOnChrome(verb, at: start, button: button, saying: spoken(start) + " of " + frame.id,
+                    picture: picture, attention: attention, turn: turn, context: context)
             case .seen(let seen): before = seen
             }
         }
         guard let window = before.windowFrame ?? before.visibleFrame else {
-            return refused("I can't tell where the window in front is, so I won't point into it.", "front_window_unknown", screen: before.render)
+            return refused("I can't tell where that window is, so I won't point into it.", "front_window_unknown", screen: before.render)
         }
-        guard let (start, end) = pixel, start.isInside(window) || capture.shows(start)
+        guard let (start, end) = pixel, start.isInside(window) || picture.start != nil
                 || SystemMacVisualObstructionProbe.onSystemChrome(x: start.x, y: start.y) else {
             if pixel == nil {
+                if geometry.screenPoint(imageX: place.at.x, imageY: place.at.y) != nil {
+                    return refused("The drag ends off every display.", "point_off_display", screen: before.render)
+                }
                 return refused("That point is outside image \(frame.id) (\(geometry.pixelWidth)×\(geometry.pixelHeight) px).",
                                "point_outside_image", screen: before.render)
             }
             return refused("""
-                A point from image \(frame.id) maps outside the window in front (\(before.appName ?? "unknown"), \
+                A point from image \(frame.id) maps outside the window (\(before.appName ?? "unknown"), \
                 \(Int(window.w))×\(Int(window.h)) at \(Int(window.x)),\(Int(window.y))).
                 """, "point_outside_front_window", screen: before.render)
         }
         var receipt: [String: JSONValue] = ["image": .string(frame.id), "screen_point": start.json]
         receipt["screen_to"] = end?.json
-        let beyond = end.map { !$0.isInside(window) && !capture.shows($0) } ?? false
+        let beyond = end.map { !$0.isInside(window) && picture.end == nil } ?? false
         if verb == "scroll" {
             let lines = Int64(scrollAmount == 0 ? 6 : scrollAmount)
             return await performPointer(
                 "scroll", at: start, to: nil, saying: spoken(start) + " of " + frame.id, destination: nil,
                 before: before, seconds: nil, holding: holding, button: nil, attention: attention, receipt: receipt,
                 described: "Scrolled \(direction.rawValue) at \(spoken(start)).",
-                imageFrame: frame.id,
+                picture: picture,
                 wheel: (direction == .left ? lines : direction == .right ? -lines : 0, direction == .up ? lines : direction == .down ? -lines : 0),
                 unverified: "Tried to scroll \(direction.rawValue) at \(spoken(start)).",
                 turn: turn, context: context)
         }
         return await performPointer(
-            verb == "type" ? "click_type" : verb, at: start, to: end, saying: docked ?? spoken(start) + " of " + frame.id, destination: end.map(spoken),
+            verb == "type" ? "click_type" : verb, at: start, to: end, saying: spoken(start) + " of " + frame.id, destination: end.map(spoken),
             before: before, seconds: seconds, holding: holding, button: button, attention: attention, receipt: receipt,
             described: verb == "type" ? "Clicked \(spoken(start)) and sent text to the editor that took focus." : nil,
-            imageFrame: frame.id, text: text, endBeyond: beyond, imageShows: capture.shows(start)
+            picture: picture, text: text, endBeyond: beyond
         , turn: turn, context: context)
     }
 }

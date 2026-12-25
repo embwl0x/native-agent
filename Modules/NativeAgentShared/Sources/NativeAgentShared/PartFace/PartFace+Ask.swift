@@ -75,8 +75,13 @@ extension PartFace {
             var section = section
             section.rows = section.rows.map { row($0, change) }
             if var block = section.block, let canvas = block.canvas, canvas.asking {
-                block.canvas = Canvas(width: canvas.width, height: canvas.height, items: canvas.items.map { item($0, change) },
-                                      stretch: canvas.stretch)
+                block.canvas = canvas.mapping { given in
+                    guard var ask = given.ask, let asked = given.asked else { return given }
+                    var item = given
+                    change(&ask, asked, given.askLabel)
+                    item.ask = ask
+                    return item
+                }
                 section.block = block
             }
             return section
@@ -93,20 +98,10 @@ extension PartFace {
         }
         return row
     }
-
-    private func item(_ item: Canvas.Item, _ change: (inout Ask, String, String) -> Void) -> Canvas.Item {
-        var item = item
-        item.items = item.items?.map { self.item($0, change) }
-        if var ask = item.ask, let asked = item.asked {
-            change(&ask, asked, item.askLabel)
-            item.ask = ask
-        }
-        return item
-    }
 }
 
 extension PartFace.Canvas {
-    public var asking: Bool { flat.contains { $0.ask != nil } }
+    public var asking: Bool { containsItem { $0.ask != nil } }
 
     var shown: [Item] { asking ? items.map { $0.shown(dimmed: false) } : items }
 }

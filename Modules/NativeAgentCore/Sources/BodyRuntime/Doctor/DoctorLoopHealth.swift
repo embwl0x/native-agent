@@ -80,7 +80,7 @@ public enum DoctorLoopHealth {
 
     public static func overdueTolerance(for observation: LoopStatus) -> TimeInterval {
         guard let period = observation.wake?.period else { return 60 }
-        return max(period / 2, 60)
+        return LoopStatus.overdueTolerance(period: period)
     }
 
     public static func evaluate(
@@ -235,9 +235,9 @@ public enum DoctorLoopHealth {
         }
         if observation.executing {
             let start = observation.executionStartedAt
-                .map { " since \(ISO8601DateFormatter().string(from: $0))" } ?? "; start time unavailable"
+                .map { ", started \($0.formatted(date: .omitted, time: .standard))" } ?? "; start time unavailable"
             let wait = observation.waitingOn.map { "; waiting on \($0)" } ?? "; wait description unavailable"
-            return verdict(.ok, "Active tick in progress\(start)\(wait).")
+            return verdict(.ok, "A run was under way when this was read\(start)\(wait).")
         }
         if wake.period == nil {
             if let skip = deliberateSkipVerdict(for: observation) { return verdict(skip.level, skip.detail) }
@@ -338,12 +338,11 @@ public enum DoctorLoopHealth {
         now: Date
     ) -> CheckResult {
         guard !observations.isEmpty else {
-            return CheckResult(source: "Background loop registrations",
+            return .unread(source: "Background loop registrations",
                 id: doctorCheckID,
                 title: "Background Loops",
-                status: "unmeasured",
-                detail: "No background loops are registered, so their health has not been measured.",
-                human_action: "Quit and reopen NativeAgent to start background scheduling, then run Doctor again."
+                detail: "No background loops are registered, so their health cannot be read.",
+                recovery: "Quit and reopen NativeAgent to start background scheduling, then run Doctor again."
             )
         }
         let dormant = Set(

@@ -15,7 +15,7 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func sendAction(_ action: InboxAction, intentionalNewRequest: Bool = false,
+    func sendAction(_ action: InboxAction, intentionalNewRequest: Bool = false, showUnconfirmedNotice: Bool = true,
                     observeDispatch: (@MainActor (String?) -> Void)? = nil,
                     onTransportAccepted: (() -> Void)? = nil) async throws -> String {
         let requestedTransaction = action.transactionId ?? action.msgId
@@ -67,6 +67,7 @@ extension iCloudSyncEngine {
         if try await pollResponse(msgId: action.msgId, expectedAction: action.action) != nil {
             return action.msgId
         }
+        guard lifecycle == lifecycleGeneration, secret == pairingStore?.iCloudPairingSecret else { throw SyncError.notSigned }
         var accepted = false
         observeDispatch?(action.msgId)
         do {
@@ -118,7 +119,9 @@ extension iCloudSyncEngine {
                 syncError = message
                 throw SyncError.responseUnconfirmed(message)
             }
-            syncError = "Couldn't confirm it arrived — waiting for the original action's response. Retry keeps the same action."
+            if showUnconfirmedNotice {
+                syncError = "Couldn't confirm it arrived — waiting for the original action's response. Retry keeps the same action."
+            }
             return action.msgId
         }
     }
@@ -221,7 +224,7 @@ extension iCloudSyncEngine {
         var verified = decoded
         verified.removeValue(forKey: "signature")
         if let createdAt = verified["createdAt"],
-           let timestamp = ISO8601DateFormatter().date(from: createdAt) {
+           let timestamp = NativeTimestampFormat.parsePlainISO8601(createdAt) {
             iCloudBridge.shared.recordMacConfirmation(at: timestamp)
         }
         verified["result_class"] = InboxAction.responseResultClass(verified)
@@ -274,14 +277,19 @@ extension iCloudSyncEngine {
                 approvalID: response["approvalId"] ?? response["approval_id"]
             )
         }
-        if InboxAction.responseResultClass(response) == "unknown" {
+        let result = InboxAction.responseResultClass(response)
+        if result == "unknown" {
             throw SyncError.responseUnconfirmed(response["message"]
                 ?? "The Mac has not confirmed this action's outcome. Check the Mac before submitting new work.")
         }
-        if InboxAction.responseResultClass(response) != "succeeded" || explicitlyUnapplied {
+        if result != "succeeded" || explicitlyUnapplied {
             throw SyncError.macRejected(response["message"] ?? error ?? "Mac rejected the action.")
         }
         return response
+    }
+
+    private static var askedOfAnEarlierPairing: String {
+        "This iPhone's pairing changed while it waited, so whether this was done is unknown. Check the Mac you asked."
     }
 
     func awaitResponse(
@@ -289,19 +297,28 @@ extension iCloudSyncEngine {
         expectedAction: String? = nil
     ) async throws -> [String: String] {
         let generation = lifecycleGeneration
+        let pairing = pairingStore?.iCloudPairingSecret
         let waiters = ActionResponseWaiters.shared
         waiters.arm(msgId)
         defer { waiters.disarm(msgId) }
         await iCloudBridge.shared.pollIncomingNow()
         try Task.checkCancellation()
         while true {
+            if let material = pairingStore?.material, material != .unavailable, material.secret != pairing {
+                throw SyncError.responseUnconfirmed(Self.askedOfAnEarlierPairing)
+            }
             if Task.isCancelled || generation != lifecycleGeneration { throw CancellationError() }
             waiters.consumeArrival(msgId)
             if let resp = try await pollResponse(msgId: msgId, expectedAction: expectedAction) {
                 guard generation == lifecycleGeneration else { throw CancellationError() }
                 return resp
             }
-            guard await waiters.wait(msgId) else { throw CancellationError() }
+            guard await waiters.wait(msgId) else {
+                if let material = pairingStore?.material, material != .unavailable, material.secret != pairing {
+                    throw SyncError.responseUnconfirmed(Self.askedOfAnEarlierPairing)
+                }
+                throw CancellationError()
+            }
             try Task.checkCancellation()
         }
     }
@@ -335,15 +352,6 @@ extension iCloudSyncEngine {
             await sendActionAndWait(action)
         )
         return result["status"] ?? result["result"] ?? ""
-    }
-
-    func steerChat(sessionId: String, runId: String, text: String) async throws -> Bool {
-        let action = InboxAction.make(action: "steerChat", payload: [
-            "sessionId": sessionId, "runId": runId, "text": text, "routeKey": ChatRuntimeControls.deviceSourceKey,
-        ])
-        let result = try requireSuccessfulActionResponse(
-            await sendActionAndWait(action))
-        return result["steered"] == "true"
     }
 
     @discardableResult

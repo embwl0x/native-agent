@@ -3,7 +3,6 @@ import SenseCore
 import MindCore
 import DeskCore
 import Foundation
-import CryptoKit
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
@@ -76,11 +75,13 @@ extension AgentConversationContinuation {
             "args": .object(["id": .string(requestID.uuidString), "bot_id": .string(botID.uuidString)])])
         guard let entry else { throw StandingBotsError.corruptStore("requested result was not saved") }
         fields["status"] = .string(entry.runtimeStatus.rawValue)
-        fields["reply"] = .string(String(entry.actualReply.prefix(16000)))
-        fields["reply_truncated"] = .bool(entry.actualReply.count > 16000)
+        let reply = entry.actualReply, excerpt = reply.prefix(16_000)
+        fields["reply"] = .string(String(excerpt))
+        fields["reply_truncated"] = .bool(excerpt.endIndex != reply.endIndex)
         if let detail = entry.statusDetail { fields["detail"] = .string(detail) }
         if let approvalID = entry.approvalID { fields["approval_id"] = .string(approvalID) }
         fields["completed"] = .bool(entry.runtimeStatus == .completed)
+        fields["coverage"] = try entry.coverage.map { .object(try $0.fields()) }
         let artifacts = entry.artifacts ?? []
         let shown: [JSONValue] = artifacts.prefix(8).compactMap { artifact in
             guard artifact.name.utf8.count <= 512, artifact.path.utf8.count <= 2048 else { return nil }
@@ -92,11 +93,7 @@ extension AgentConversationContinuation {
         }
         if !shown.isEmpty { fields["artifacts"] = .array(shown) }
         if artifacts.count > shown.count { fields["artifacts_truncated"] = .int(Int64(artifacts.count - shown.count)) }
-        if (try? JSONEncoder().encode(JSONValue.object(fields)).count) ?? Int.max > 90 * 1024 {
-            if let reply = fields["reply"]?.nonblankString { fields["reply"] = .string(String(reply.prefix(4000))) }
-            fields["reply_truncated"] = .bool(true)
-        }
-        let receipt = AgentConversationStore.cacheReceipt(.object(fields))
+        let receipt = JSONValue.object(fields)
         _ = try store.update(id: row.id, operationID: row.operationID) { $0.receipt = receipt }
         if askedByItself { try await finishBotRunOnOwnPage(row, botID: botID, requestID: requestID, receipt: receipt) }
         else { try await deliver(row, receipt: receipt, bot: (botID, row.name)) }
@@ -126,12 +123,14 @@ extension AgentConversationContinuation {
             throw StandingBotsError.invalidValue("The requested result has no exact shelf entry.")
         }
         let status: String
+        var reason = ""
         let refusal = try BotRunQueue(dataRoot: dataRoot).refusal(bot: bot.id, requestID: requestID)
         if refusal != nil { status = "refused" }
         else {
             let entry = try ShelfStore(dataRoot: dataRoot).entry(requestID)
             guard entry.botId == bot.id else { throw StandingBotsError.corruptStore("bot result identity mismatch") }
-            status = entry.runtimeStatus.rawValue
+            status = entry.runtimeStatus.rawValue + (entry.coverageWords.map { " · " + $0 } ?? "")
+            reason = entry.coverageReason.map { " · " + $0 } ?? ""
         }
         let name = bot.name.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         let read: JSONValue = .object(["action": .string("bot.reply"), "args": .object([
@@ -139,15 +138,15 @@ extension AgentConversationContinuation {
         let detail: String
         if let refusal { detail = refusal }
         else { detail = try read.serialize(pretty: false) }
-        let line = name + ": " + status + " · " + detail
+        let line = name + ": " + status + " · " + detail + reason
         let deliveryID = "agent-conversation:" + row.operationID
         let digest = try await lifecycle.cachedRequestDigest(deliveryId: deliveryID)
-            ?? SHA256.hash(data: try JSONEncoder().encode(receipt)).map { String(format: "%02x", $0) }.joined()
+            ?? SHA256Hex.of(try JSONEncoder().encode(receipt))
         let route = AgentBridgeCompletionRoute(asking: row, turnSessionId: row.scopeSessionID)
         let answered = try await answer(deliveryID, digest: digest, session: row.scopeSessionID,
             route: route, principal: row.agent, start: {
                 _ = try store.update(id: row.id, operationID: row.operationID) {
-                    $0.deliveryState = "delivering"; $0.receipt = receipt
+                    $0.deliveryState = "delivering"; $0.receipt = receipt; $0.nextReadAt = nil
                 }
             }) { runID, _ in
                 let turn = TurnRequest(message: line, sessionID: row.scopeSessionID, surface: row.sourceSurface,
@@ -155,12 +154,12 @@ extension AgentConversationContinuation {
                 try await engine.resolve().chatClient(profile: .bridge).appendAnswerForAskingChat(sessionID: row.scopeSessionID,
                     text: line, attachments: [], surface: row.sourceSurface, deliveryID: "requested-result:" + deliveryID,
                     mechanicalRow: .botReceipt, turn: turn)
-                AgentConversationStore.returnNews(row, scope: row.scopeSessionID, once: "reply:" + row.operationID,
+                AgentConversationStore.returnNews(row, scope: row.scopeSessionID, once: "reply:" + row.operationID, answering: row.operationID,
                     words: line, dataRoot: dataRoot)
                 return .ran((ChatResponse(runId: runID, model: "native", output: line,
                     sessionId: row.scopeSessionID, providerCallCount: 0), turn))
             }
-        let result: AgentBridgeCompletionDelivery?
+        let result: AgentBridgeCompletionDelivery
         switch answered {
         case .delivered(let delivery, _), .settled(let delivery?): result = delivery
         case .settled(nil), .held:
@@ -170,15 +169,15 @@ extension AgentConversationContinuation {
                 """, receipt: receipt)
             return
         }
-        if let result, ["completed", "sent_unconfirmed"].contains(result.status) {
-            try await finish(row, delivered: true, runID: nil, sessionID: row.scopeSessionID,
-                             sentUnconfirmed: result.status == "sent_unconfirmed")
-        } else {
-            _ = try store.update(id: row.id, operationID: row.operationID) {
-                $0.phase = "waiting"; $0.deliveryState = "delivering"; $0.automaticRead = true
-                $0.nextReadAt = nil
+        if result.status == "owed" {
+            if row.nextReadAt != nil {
+                _ = try store.update(id: row.id, operationID: row.operationID, touch: false) {
+                    if $0.deliveryState == "delivering" { $0.nextReadAt = nil }
+                }
             }
+            return
         }
+        try await finish(row, delivered: ["completed", "sent_unconfirmed"].contains(result.status),
+                         runID: nil, sessionID: row.scopeSessionID, sentUnconfirmed: result.status == "sent_unconfirmed")
     }
-
 }

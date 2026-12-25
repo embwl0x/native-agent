@@ -23,7 +23,12 @@ struct MobileDeskBoard: View {
         let id: String
         let opening: String
         let newFields: [String: PartFace.Value]?
+    }
+
+    fileprivate struct NoteWords: FaceDraftWords {
+        let opening: String
         var draft: String
+        var draftWords: String? { draft == opening ? nil : draft }
     }
 
     private struct PendingEdit {
@@ -45,17 +50,18 @@ struct MobileDeskBoard: View {
                 return edit.fields.allSatisfy { element.fields[$0.key] == $0.value }
             case .remove: return version > revision && element == nil
             case .cross:
-                guard let crossing, let element, crossing.string("item") == element.string("item") else { return false }
-                if crossing.string("item") != nil {
-                    guard case .object(let facts)? = table.cards?[edit.id] else { return false }
-                    return element.fields["crossed"] != .bool(true) && facts["crossed"] == .bool(true)
+                guard let crossing, let element else { return false }
+                if case .object(let facts)? = table.cards?[edit.id], TableElementEdit.holdsTask(element, facts: facts) {
+                    return facts["crossed"] == .bool(true)
                 }
+                if let meant = edit.fields["crossed"] { return (element.fields["crossed"] == .bool(true)) == (meant == .bool(true)) }
                 return version > revision && (element.fields["crossed"] == .bool(true)) != (crossing.fields["crossed"] == .bool(true))
             }
         }
     }
 
     private static let noteKey = "[table-note]"
+    fileprivate static let noteWordsKey = "[table-note-words]"
     private static let versionKey = "[table-version]"
     private let sync = iCloudSyncEngine.shared
     private var session: FacePageSession { sync.pageSessions.page("desk") }
@@ -67,9 +73,16 @@ struct MobileDeskBoard: View {
     private var note: Note? {
         get { session.drafts.value(Self.noteKey, seed: nil as Note?) }
         nonmutating set {
-            if let newValue { session.drafts.set(newValue, for: Self.noteKey) }
-            else { session.drafts.clear(Self.noteKey) }
+            if let newValue {
+                session.drafts.set(NoteWords(opening: newValue.opening, draft: newValue.opening), for: Self.noteWordsKey)
+                session.drafts.set(newValue, for: Self.noteKey)
+            } else { Self.putAway(in: session) }
         }
+    }
+
+    private static func putAway(in session: FacePageSession) {
+        session.drafts.clear(noteKey)
+        session.drafts.clear(noteWordsKey)
     }
 
     private var cards: [String: PartFace.Value] { table.cards ?? [:] }
@@ -85,6 +98,11 @@ struct MobileDeskBoard: View {
         iCloudSyncEngine.shared.faces["desk"]?.drawnFace?.sections.compactMap(\.block).first(where: \.isStandingTable)
     }
 
+    static var takesMarkStates: Bool {
+        guard let text = standingTable?.text, let document = try? BoardDocument(text) else { return false }
+        return document.fields["marks"] == .int(1)
+    }
+
     static func drawing<Content: View>(_ table: PartFace.Block?, unavailable: String,
                                        @ViewBuilder content: (BoardDocument, PartFace.Block) -> Content) -> AnyView {
         func note(_ words: String) -> AnyView {
@@ -93,7 +111,7 @@ struct MobileDeskBoard: View {
         }
         guard let table, let text = table.text else { return note(unavailable) }
         do { return AnyView(content(try BoardDocument(text), table)) }
-        catch { return note("The table drawing could not be read: " + error.localizedDescription) }
+        catch { return note("I couldn't read the table that reached this iPhone. Open NativeAgent on your Mac so it can send it again.") }
     }
 
     static func palette(textScale: CGFloat) -> BoardPainter.Palette {
@@ -122,11 +140,12 @@ struct MobileDeskBoard: View {
                     }
                 }
             }
-            .frame(height: 340)
-            .background(AlivePalette.room, in: RoundedRectangle(cornerRadius: AliveMetrics.cardRadius))
-            .clipShape(RoundedRectangle(cornerRadius: AliveMetrics.cardRadius))
-            if note != nil { Button("Open note draft") { showingNote = true } }
-            editStatus
+            .clipped()
+            VStack(alignment: .leading, spacing: 8) {
+                if note != nil { Button("Open note draft") { showingNote = true } }
+                editStatus
+            }
+            .padding(.horizontal, AliveMetrics.pageInset)
         }
         .onAppear { session.attach(viewer) }
         .onDisappear { session.detach(viewer) }
@@ -145,35 +164,9 @@ struct MobileDeskBoard: View {
     }
 
     private func noteEditor(_ note: Note) -> some View {
-        let draft = Binding(get: { self.note?.draft ?? note.draft }, set: { words in
-            guard var current = self.note, current.id == note.id else { return }
-            current.draft = words
-            self.note = current
-        })
-        return NavigationStack {
-            TextEditor(text: draft)
-                .disabled(sending || locked.contains(note.id))
-                .accessibilityLabel("Note text")
-                .padding()
-                .safeAreaInset(edge: .bottom) {
-                    VStack(alignment: .leading) {
-                        if draft.wrappedValue.count > 2_000 {
-                            Text("Table notes can have up to 2,000 characters.").font(.callout)
-                        }
-                        ForEach(operations.filter { $0.submission.value == note.id }, id: \.item) { editStatus($0) }
-                    }
-                    .padding(.horizontal)
-                }
-                .navigationTitle("Table note")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { self.note = nil }.disabled(sending) }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") { save(note) }
-                            .disabled(!changeable || locked.contains(note.id) || draft.wrappedValue == note.opening || draft.wrappedValue.count > 2_000
-                                || (note.newFields != nil && draft.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
-                    }
-                }
+        MobileTableNote(drafts: session.drafts, opening: note.opening, isNew: note.newFields != nil, holdsWords: sending || locked.contains(note.id),
+                        canSave: changeable && !locked.contains(note.id), canCancel: !sending, cancel: { self.note = nil }, save: { save(note) }) {
+            ForEach(operations.filter { $0.submission.value == note.id }, id: \.item) { editStatus($0) }
         }
     }
 
@@ -232,7 +225,7 @@ struct MobileDeskBoard: View {
             Button { self.camera = nil } label: { toolLabel("Fit", systemImage: "arrow.up.left.and.arrow.down.right") }
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular, in: Capsule())
+        .aliveGlass(in: Capsule())
     }
 
     private func elementActions(_ element: BoardDocument.Element) -> some View {
@@ -240,17 +233,19 @@ struct MobileDeskBoard: View {
             if canOpen(element) {
                 Button { open(element) } label: { toolLabel("Open", systemImage: "arrow.up.forward.square") }
             }
-            Button { commit([.init(.cross, element.id)]) } label: {
-                toolLabel("Cross off", systemImage: "checkmark")
+            if let crossing = TableElementEdit.crossing(element, facts: geometry.cardFacts(element)) {
+                Button { commit([crossing.edit]) } label: {
+                    toolLabel(crossing.title, systemImage: crossing.title == "Uncross" ? "arrow.uturn.backward" : "checkmark")
+                }
             }
             Button(role: .destructive) {
                 chosen = nil
                 if connectFrom == element.id { connectFrom = nil }
-                commit([.init(.remove, element.id)])
+                commit([.removal(element, facts: geometry.cardFacts(element))])
             } label: { toolLabel("Remove", systemImage: "trash") }
         }
         .buttonStyle(.plain)
-        .glassEffect(.regular, in: Capsule())
+        .aliveGlass(in: Capsule())
         .disabled(!changeable || note != nil || locked.contains(element.id))
     }
 
@@ -274,14 +269,14 @@ struct MobileDeskBoard: View {
         guard note == nil, !locked.contains(element.id) else { return }
         let opening = element.string("text") ?? ""
         note = Note(id: element.id, opening: opening,
-            newFields: adding ? element.fields.filter { $0.key != "id" } : nil, draft: opening)
+            newFields: adding ? element.fields.filter { $0.key != "id" } : nil)
         showingNote = true
     }
 
     private func save(_ note: Note) {
         guard let current = self.note, current.id == note.id else { return }
         var fields = note.newFields ?? [:]
-        fields["text"] = .string(current.draft)
+        fields["text"] = .string(session.drafts.value(Self.noteWordsKey, seed: NoteWords(opening: note.opening, draft: note.opening)).draft)
         commit([.init(.put, note.id, fields)], note: current)
     }
 
@@ -332,7 +327,7 @@ struct MobileDeskBoard: View {
                 if let messageID, (error as? WireFailure)?.effects != .known {
                     session.drafts.set(PendingEdit(messageID: messageID, answered: answered, edit: edit, revision: revision, crossing: crossing,
                         earlierIssues: issues, unsent: unsent, earlierEffects: effects), for: key)
-                    if answered, note != nil { session.drafts.clear(noteKey) }
+                    if answered, note != nil { putAway(in: session) }
                     return outcome(issues + ["\(edit.id): \(words)"] + unsentWords(unsent), effects: .unknown)
                 }
                 issues += ["\(edit.id): \(words)"] + unsentWords(unsent)
@@ -340,8 +335,8 @@ struct MobileDeskBoard: View {
                 break
             }
         }
-        if issues.isEmpty, note != nil { session.drafts.clear(noteKey) }
-        if effects == .known, !Task.isCancelled { _ = await sync.refreshFacesSnapshot() }
+        if issues.isEmpty, note != nil { putAway(in: session) }
+        if effects == .known, !Task.isCancelled { await sync.refreshPages() }
         return outcome(issues, effects: effects)
     }
 
@@ -357,13 +352,13 @@ struct MobileDeskBoard: View {
                 session.drafts.set(pending, for: key)
                 retainVersion(try sync.tableEditVersion(response), in: session)
             } else {
-                guard await sync.refreshFacesSnapshot(), let table = standingTable, try pending.matches(table) else {
+                guard await sync.refreshPages(), let table = standingTable, try pending.matches(table) else {
                     return outcome(issues + ["\(pending.edit.id): The committed table has not confirmed the requested change."]
                         + unsentWords(pending.unsent), effects: .unknown)
                 }
                 try await sync.retirePendingCloudKitAction(msgId: pending.messageID)
             }
-            if let noteID, session.drafts.value(noteKey, seed: nil as Note?)?.id == noteID { session.drafts.clear(noteKey) }
+            if let noteID, session.drafts.value(noteKey, seed: nil as Note?)?.id == noteID { putAway(in: session) }
             effects = .known
         } catch let refusal as WireFailure where refusal.effects != .unknown {
             issues.append("\(pending.edit.id): \(TurnSecretRedactor.redactDisplayText(refusal.message))")
@@ -372,10 +367,10 @@ struct MobileDeskBoard: View {
             let words = error is CancellationError ? "Stopped waiting for the Mac’s reply."
                 : TurnSecretRedactor.redactDisplayText(error.localizedDescription)
             if pending.answered, let noteID,
-               session.drafts.value(noteKey, seed: nil as Note?)?.id == noteID { session.drafts.clear(noteKey) }
+               session.drafts.value(noteKey, seed: nil as Note?)?.id == noteID { putAway(in: session) }
             return outcome(issues + ["\(pending.edit.id): \(words)"] + unsentWords(pending.unsent), effects: .unknown)
         }
-        if !original.answered, effects == .known, !Task.isCancelled { _ = await sync.refreshFacesSnapshot() }
+        if !original.answered, effects == .known, !Task.isCancelled { await sync.refreshPages() }
         session.drafts.clear(key)
         let settled = outcome(issues + unsentWords(pending.unsent), effects: effects)
         return .init(failure: settled.failure, effects: effects, accepted: true)
@@ -406,5 +401,53 @@ struct MobileDeskBoard: View {
         case .white: .gray
         case .ink, nil: .primary
         }
+    }
+}
+
+private struct MobileTableNote<Status: View>: View {
+    private static var most: Int { 2_000 }
+
+    let drafts: FaceEditDrafts
+    let opening: String
+    let isNew: Bool
+    let holdsWords: Bool
+    let canSave: Bool
+    let canCancel: Bool
+    let cancel: () -> Void
+    let save: () -> Void
+    @ViewBuilder let status: Status
+
+    var body: some View {
+        let words = drafts.value(MobileDeskBoard.noteWordsKey, seed: MobileDeskBoard.NoteWords(opening: opening, draft: opening)).draft
+        NavigationStack {
+            TextEditor(text: Binding(get: { words }, set: { write($0) }))
+                .disabled(holdsWords)
+                .accessibilityLabel("Note text")
+                .padding()
+                .safeAreaInset(edge: .bottom) {
+                    VStack(alignment: .leading) {
+                        if words.count > Self.most {
+                            Text("Table notes can have up to 2,000 characters.").font(.callout)
+                        }
+                        status
+                    }
+                    .padding(.horizontal)
+                }
+                .navigationTitle("Table note")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel", action: cancel).disabled(!canCancel) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Save", action: save)
+                            .disabled(!canSave || words == opening || words.count > Self.most
+                                || (isNew && words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    }
+                }
+        }
+    }
+
+    private func write(_ words: String) {
+        guard drafts.value(MobileDeskBoard.noteWordsKey, seed: nil as MobileDeskBoard.NoteWords?) != nil else { return }
+        drafts.set(MobileDeskBoard.NoteWords(opening: opening, draft: words), for: MobileDeskBoard.noteWordsKey)
     }
 }

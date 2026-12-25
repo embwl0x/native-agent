@@ -47,30 +47,28 @@ package enum FileSystemActions {
     static func isSensitiveDataPath(_ path: URL, _ ctx: ConnectorActionContext) -> Bool {
         let dataRoot = (ctx.dataRoot ?? PersistenceCore.defaultDataRoot()).standardizedFileURL.resolvingSymlinksInPath()
         let resolved = path.standardizedFileURL.resolvingSymlinksInPath()
-        let drPath = dataRoot.path.lowercased()
-        let pPath = resolved.path.lowercased()
-        guard var relStr = NativeAgentWorkspaceRoot.relativePath(pPath, under: drPath) else { return false }
-        if let payload = relStr.range(of: "^backups/[^/]+/data/", options: .regularExpression) { relStr.removeSubrange(payload) }
-        if ctx.appDataWrite != nil,
-           connectorPartPrivateDataSubpaths.contains(where: { NativeAgentWorkspaceRoot.relativePath(relStr, under: $0) != nil }) { return true }
-        if connectorSensitiveDataSubpaths.contains(where: { NativeAgentWorkspaceRoot.relativePath(relStr, under: $0) != nil }) { return true }
-        if relStr == MacControlSensitivePathFence.mcpServerConfig { return true }
-        let parts = relStr.split(separator: "/").map(String.init)
-        if parts.count >= 2, parts[0] == "connectors",
-           ["auth.json", "credential.json", "credentials.json"].contains(parts[parts.count - 1]) {
-            return true
+        return sensitiveEntry(resolved.path, under: dataRoot.path.lowercased(), part: ctx.appDataWrite != nil)
+    }
+    static func sensitiveEntry(_ path: String, under drPath: String, part: Bool) -> Bool {
+        let pPath = path.lowercased()
+        guard pPath.utf8.starts(with: drPath.utf8) else { return false }
+        guard let relative = NativeAgentWorkspaceRoot.relativePath(pPath, under: drPath)
+            ?? DataRootLives.relativePath(pPath, inLivesBeside: drPath) else { return false }
+        var parts = relative.utf8.split(separator: 47).map { String(decoding: $0, as: UTF8.self) }
+        if parts.count > 3, parts[0] == "backups", parts[2] == "data" { parts.removeFirst(3) }
+        var prefix = ""
+        for segment in parts {
+            if !prefix.isEmpty { prefix += "/" }
+            prefix += segment
+            if connectorSensitiveDataSubpaths.contains(prefix) || part && connectorPartPrivateDataSubpaths.contains(prefix) { return true }
         }
-        if parts == MacControlSensitivePathFence.jevCredential { return true }
-        if parts.count >= 2 {
-            if parts.starts(with: MacControlSensitivePathFence.peerAccounts) || parts.starts(with: MacControlSensitivePathFence.peerClaims) { return true }
-            if parts.starts(with: MacControlSensitivePathFence.approvals) { return true }
-            if parts[0] == "tools", parts[1].hasPrefix(".manifest_signing_key") { return true }
-            if parts[0] == "catalog", parts[1].hasPrefix(".pack_signing_key") { return true }
-            if parts.starts(with: MacControlSensitivePathFence.memoryVault) { return true }
+        guard parts.count >= 2 else { return parts.count == 1 && (pPath as NSString).pathExtension == "bin" }
+        switch parts[0] {
+        case "connectors": return ["auth.json", "credential.json", "credentials.json"].contains(parts[parts.count - 1])
+        case "tools": return parts[1].hasPrefix(".manifest_signing_key")
+        case "catalog": return parts[1].hasPrefix(".pack_signing_key")
+        default: return false
         }
-        if parts.starts(with: MacControlSensitivePathFence.remoteIdentities) { return true }
-        if parts.count == 1 && resolved.pathExtension.lowercased() == "bin" { return true }
-        return false
     }
     static func sensitiveReadRefusal(_ resolved: URL) -> String {
         "Path '\(resolved.path)' is under a sensitive data sub-tree (OAuth tokens, "

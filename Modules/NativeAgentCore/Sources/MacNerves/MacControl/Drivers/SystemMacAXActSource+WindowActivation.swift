@@ -22,10 +22,10 @@ extension SystemMacAXActSource {
         guard let app = NSRunningApplication(processIdentifier: window.identity.pid) else {
             return .invalidTarget
         }
-        if context.restoring == nil, isFrontAndFocused(app: app, window: window, context: context) { return .performed }
-        let signals = context.restoring == nil ? MacWindowActivationSignals(pid: app.processIdentifier, observesWindow: true) : nil
-        defer { signals?.stop() }
-        if let failure = signals?.installationFailure {
+        if isFrontAndFocused(app: app, window: window, context: context) { return .performed }
+        let signals = MacWindowActivationSignals(pid: app.pid, observesWindow: true)
+        defer { signals.stop() }
+        if let failure = signals.installationFailure {
             setRaiseDiagnostic(failure)
             return MacAXActOutcome(status: .failed, emissionAttempted: false, cause: failure)
         }
@@ -35,21 +35,16 @@ extension SystemMacAXActSource {
             do { try SystemMacAXElementSource.ensureRenderer(element, refresh: true, context: context) }
             catch { setRaiseDiagnostic(error.localizedDescription); return nil }
             guard context.driver?.allowsForeground(context: context) == true else { return nil }
-            return performAXAction(element, action: kAXRaiseAction, pid: window.identity.pid)
-                .map { recordMutationStatus($0, pid: window.identity.pid, turn: nil, context: context) }
+            return recordMutationStatus(performAXAction(element, action: kAXRaiseAction, pid: window.identity.pid),
+                pid: window.identity.pid, turn: nil, context: context)
         }
         guard let raiseStatus else { return .invalidTarget }
 
         let activation = await activateAndMeasure(app: app, window: window, signals: signals, context: context)
         if activation.status != .unverified { return activation }
-        if context.restoring != nil, raiseStatus != .success {
-            return MacAXActOutcome(status: .unverified, emissionAttempted: true,
-                cause: (activation.cause ?? "App activation was requested.") + " AXRaise returned error \(raiseStatus.rawValue) for the prior window.",
-                nativeCode: Int(raiseStatus.rawValue))
-        }
 
         switch raiseStatus {
-        case .success, .actionUnsupported, .attributeUnsupported:
+        case .success, .cannotComplete, .actionUnsupported, .attributeUnsupported:
             return activation
         default:
             let cause = "AXRaise returned AX error \(raiseStatus.rawValue); the exact window is not verified in front."
@@ -58,19 +53,18 @@ extension SystemMacAXActSource {
         }
     }
 
-    @concurrent public func activate(pid: Int32, context: MacOperationContext, restoring: Bool = false,
+    @concurrent public func activate(pid: Int32, context: MacOperationContext,
                                      observed: @Sendable ([String: JSONValue]) -> Void = { _ in }) async -> MacAXActOutcome {
         setRaiseDiagnostic(nil)
         guard let app = NSRunningApplication(processIdentifier: pid) else { return .invalidTarget }
         guard context.driver?.allowsEmission(context: context) == true else { return .failed }
-        let signals = restoring ? nil : MacWindowActivationSignals(pid: pid, observesWindow: false)
-        defer { signals?.stop() }
-        if let failure = signals?.installationFailure {
+        let signals = MacWindowActivationSignals(pid: pid, observesWindow: false)
+        defer { signals.stop() }
+        if let failure = signals.installationFailure {
             setRaiseDiagnostic(failure)
             return MacAXActOutcome(status: .failed, emissionAttempted: false, cause: failure)
         }
-        let held = await MacBodyNerve.holding(pid: pid, context: context, expect: .activateOrRaise,
-                                              restorationRequested: restoring ? { $0.status == .unverified } : nil, observed: observed) {
+        let held = await MacBodyNerve.holding(pid: pid, context: context, expect: .activateOrRaise, observed: observed) {
             await activateAndMeasure(app: app, window: nil, signals: signals, context: context)
         }
         return held.value
@@ -84,9 +78,9 @@ extension SystemMacAXActSource {
         state.withLock { $0.lastRaiseDiagnostic = value }
     }
 
-    private func activateAndMeasure(app: NSRunningApplication, window: MacAXWindowRef?, signals: MacWindowActivationSignals?,
+    private func activateAndMeasure(app: NSRunningApplication, window: MacAXWindowRef?, signals: MacWindowActivationSignals,
                                     context: MacOperationContext) async -> MacAXActOutcome {
-        if signals != nil, isFrontAndFocused(app: app, window: window, context: context) { return .performed }
+        if isFrontAndFocused(app: app, window: window, context: context) { return .performed }
         let refusal: MacAXActOutcome? = MacAXExecutionLane.sync {
             guard context.driver?.allowsForeground(context: context, afterRaise: window != nil) == true else {
                 return MacAXActOutcome(status: .failed, emissionAttempted: window != nil,
@@ -109,43 +103,17 @@ extension SystemMacAXActSource {
             guard let url = app.bundleURL else {
                 return MacAXActOutcome(status: .failed, emissionAttempted: false, cause: "The app has no bundle for the workspace to bring forward.")
             }
-            let completion = ContinuationOnce<MacAXActOutcome?>()
-            let budget = context.restoring == nil ? nil : context.waitBudget.capped(seconds: 3)
-            let submitted = OSAllocatedUnfairLock(initialState: false)
             DispatchQueue.main.async {
-                guard completion.isPending else { return }
                 let configuration = NSWorkspace.OpenConfiguration()
                 configuration.activates = true
                 configuration.addsToRecentItems = false
-                guard context.driver?.allowsForeground(context: context, afterRaise: true) == true else {
-                    completion.resume(.init(status: .failed, emissionAttempted: true, cause: "Driver authority ended before Workspace activation."))
-                    return
-                }
-                if let budget {
-                    guard submitted.withLock({ sent in
-                        sent = completion.isPending && !budget.expired
-                        return sent
-                    }) else { return }
-                }
+                guard context.driver?.allowsForeground(context: context, afterRaise: true) == true else { return }
                 NSWorkspace.shared.openApplication(at: url, configuration: configuration) { opened, error in
-                    if let opened, error == nil { context.driver?.noteDelivered(to: opened.processIdentifier) }
-                    completion.resume(error.map { .init(status: .failed, emissionAttempted: true, cause: $0.localizedDescription) })
+                    if let opened, error == nil { context.driver?.noteDelivered(to: opened.pid) }
                 }
-            }
-            if let budget {
-                let reply = await completion.wait(budget: budget, cancellingWith: .init(status: .unverified, emissionAttempted: true,
-                    cause: "Workspace did not answer the restore request for \(url.lastPathComponent) before the wait ended."))
-                if let reply, reply.status == .failed { setRaiseDiagnostic(reply.cause); return reply }
-                guard submitted.withLock({ $0 }) else {
-                    let cause = "AXRaise was attempted. The restore wait ended before requesting activation of \(url.lastPathComponent)."
-                    setRaiseDiagnostic(cause)
-                    return MacAXActOutcome(status: .failed, emissionAttempted: true, cause: cause)
-                }
-                if let reply { setRaiseDiagnostic(reply.cause); return reply }
-                return MacAXActOutcome(status: .unverified, emissionAttempted: true)
             }
         }
-        if let signals, awaitFrontAndFocused(app: app, window: window, signals: signals, context: context) { return .performed }
+        if awaitFrontAndFocused(app: app, window: window, signals: signals, context: context) { return .performed }
         setRaiseDiagnostic(window == nil
             ? "Activation was requested; the app is not verified in front yet. Inspect it before another action."
             : "The raise was requested; the exact window is not verified in front yet (\(frontState(app: app, window: window, context: context))). "
@@ -155,16 +123,16 @@ extension SystemMacAXActSource {
 
     private func isFrontAndFocused(app: NSRunningApplication, window: MacAXWindowRef?, context: MacOperationContext) -> Bool {
         MacAXExecutionLane.sync {
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier
+            guard NSWorkspace.shared.frontmostApplication?.pid == app.pid
             else { return false }
             guard let window else { return true }
             guard let element = element(window.handle) else { return false }
-            let appElement = AXUIElementCreateApplication(app.processIdentifier)
+            let appElement = AXUIElementCreateApplication(app.pid)
             guard let focused = MacAXAttributeRead.copyElement(appElement, kAXFocusedWindowAttribute, context: context),
                   CFEqual(focused, element) else { return false }
             guard let frame = window.identity.frame else { return true }
-            guard let top = Self.topAmongPeers(of: frame, pid: app.processIdentifier) else { return false }
-            return top.ownerPID == app.processIdentifier && MacAXWindowIdentity.rectsMatch(top.frame, frame)
+            guard let top = Self.topAmongPeers(of: frame, pid: app.pid) else { return false }
+            return top.ownerPID == app.pid && MacAXWindowIdentity.rectsMatch(top.frame, frame)
         }
     }
 
@@ -183,22 +151,22 @@ extension SystemMacAXActSource {
 
     private func frontState(app: NSRunningApplication, window: MacAXWindowRef?, context: MacOperationContext) -> String {
         let front = NSWorkspace.shared.frontmostApplication
-        guard front?.processIdentifier == app.processIdentifier else { return "\(front?.localizedName ?? "another app") is in front" }
+        guard front?.pid == app.pid else { return "\(front?.localizedName ?? "another app") is in front" }
         guard let window else { return "in front" }
         let focused: Bool = MacAXExecutionLane.sync {
             guard let element = element(window.handle),
-                  let focused = MacAXAttributeRead.copyElement(AXUIElementCreateApplication(app.processIdentifier), kAXFocusedWindowAttribute,
+                  let focused = MacAXAttributeRead.copyElement(AXUIElementCreateApplication(app.pid), kAXFocusedWindowAttribute,
                       context: context) else { return false }
             return CFEqual(focused, element)
         }
         guard focused else { return "the app is in front but another of its windows has focus" }
         if let frame = window.identity.frame, !SystemMacVisualObstructionProbe.windows().contains(where: {
-            $0.ownerPID == app.processIdentifier && MacAXWindowIdentity.rectsMatch($0.frame, frame)
+            $0.ownerPID == app.pid && MacAXWindowIdentity.rectsMatch($0.frame, frame)
         }) {
             return "the window is in another Space and macOS did not switch to it; a pointer cannot reach it there, an act by name can"
         }
         guard let frame = window.identity.frame,
-              let top = Self.topAmongPeers(of: frame, pid: app.processIdentifier) else { return "the window's centre has no window on top" }
+              let top = Self.topAmongPeers(of: frame, pid: app.pid) else { return "the window's centre has no window on top" }
         return "the window is focused but \(top.ownerName)'s window \(top.number) is on top at its centre"
     }
 

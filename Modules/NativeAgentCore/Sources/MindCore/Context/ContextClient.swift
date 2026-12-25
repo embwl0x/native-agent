@@ -6,30 +6,26 @@ import DeskCore
 // Blueprint: | `ContextClient.swift` | `ContextClient`: current feature-surface lookup with one typed query and bounded results |
 
 
-public struct ContextLookupResult: Sendable, Equatable {
-    public let status: String
-    public let type: String
+public struct ContextLookupResult: DoorAnswer {
+    public struct Feature: DoorAnswer {
+        public let id: String
+        public let name: String
+        public let description: String
+        public let status: String
+        public let triggers: [String]
+        public let permissions: [String]
+        public let riskClass: String
+        public let endpoints: [String]
+
+        init(_ record: FeatureSurfaceRecord) {
+            (id, name, description, status) = (record.id, record.name, record.description, record.status)
+            (triggers, permissions) = (record.triggers, record.permissions)
+            (riskClass, endpoints) = (record.riskClass, record.endpoints)
+        }
+    }
+
     public let query: String
-    public let features: [JSONValue]
-    public let createdAt: String
-
-    public init(status: String, type: String, query: String, features: [JSONValue], createdAt: String) {
-        self.status = status
-        self.type = type
-        self.query = query
-        self.features = features
-        self.createdAt = createdAt
-    }
-
-    public func toJSON() -> JSONValue {
-        .object([
-            "status": .string(status),
-            "type": .string(type),
-            "query": .string(query),
-            "features": .array(features),
-            "createdAt": .string(createdAt),
-        ])
-    }
+    public let features: [Feature]
 }
 
 
@@ -48,7 +44,6 @@ public actor ContextClient {
         let filtered = needle.isEmpty ? records : records.filter {
             $0.name.lowercased().contains(needle) || $0.description.lowercased().contains(needle)
         }
-        return ContextLookupResult(status: "ready", type: "lookup_feature_surface",
-            query: query, features: filtered.prefix(30).map { $0.contextLookupJSON() }, createdAt: createdAt)
+        return ContextLookupResult(query: query, features: filtered.prefix(30).map(ContextLookupResult.Feature.init))
     }
 }

@@ -108,13 +108,13 @@ package struct MacAXQuery: Sendable {
             guard source.isTrusted() else { return Self.status("unavailable", "accessibility_denied") }
             let matches = NSWorkspace.shared.runningApplications.filter {
                 !$0.isTerminated && $0.bundleIdentifier.flatMap(OpenURLClassification.normalizedBundleID) == bundleID
-                    && (watch == nil || $0.processIdentifier == watch?.pid)
+                    && (watch == nil || $0.pid == watch?.pid)
             }
             guard !matches.isEmpty else { return Self.status("unavailable", "app_not_running") }
             guard matches.count == 1, let app = matches.first, let launch = app.launchDate else {
                 return Self.status("unavailable", "ambiguous_app")
             }
-            let pid = app.processIdentifier
+            let pid = app.pid
             guard !PersonOnlyWindows.isOwnProcess(pid) else {
                 throw SenseFailure(code: "sensitive_app_blocked", message: "This app's accessibility content is protected.")
             }
@@ -186,7 +186,7 @@ package struct MacAXQuery: Sendable {
                 guard let title = windowFields["title"]?.stringValue, title.contains(titleContains) else { continue }
             }
             let kind = (windowFields["role"]?.stringValue).map {
-                MacAppMaps.windowKind(role: $0, subrole: windowFields["subrole"]?.stringValue)
+                MacKnownControl.windowKind(role: $0, subrole: windowFields["subrole"]?.stringValue)
             }.flatMap { scrub($0) == $0 ? $0 : nil }
             var rows: [JSONValue] = [], redacted = 0, truncated = false, bytes = 512
             for node in snapshot.nodes {
@@ -216,7 +216,7 @@ package struct MacAXQuery: Sendable {
                 redacted += secure ? 1 : scrubbedAttributes
             }
             var output: [String: JSONValue] = [
-                "status": .string("ok"), "data_trust": .string("untrusted_app_ui"), "bundle_id": .string(bundleID),
+                "status": .string("ok"), "bundle_id": .string(bundleID),
                 "pid": .int(Int64(pid)), "redacted_count": .int(Int64(redacted)), "truncated": .bool(truncated), "nodes": .array(rows),
             ]
             output["window_kind"] = kind.map(JSONValue.string)

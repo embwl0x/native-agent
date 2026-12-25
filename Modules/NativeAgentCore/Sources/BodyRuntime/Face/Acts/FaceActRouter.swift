@@ -49,6 +49,7 @@ public actor FaceActRouter: FaceActHandler {
         renderer = nil
         await engine.face.detachSink(sink)
         await engine.pages.releaseRenderer(sink)
+        await engine.openings.lapse()
         self.sink = nil
         let tasks = observations.values.map(\.task)
         observations.removeAll()
@@ -133,11 +134,25 @@ public actor FaceActRouter: FaceActHandler {
             try await engine.face.applied(epoch: epoch, sequence: sequence, barriers: barriers)
             return .acknowledged
         case .observe(let id, let demand): return try await openObservation(act, id: id, demand: demand)
+        case .layPage(let page):
+            if page == "connectors" { await AgentContactHealth.shared.refresh(dataRoot: engine.dataRoot) }
+            try Task.checkCancellation()
+            await engine.pages.layAhead(page)
+            return .acknowledged
+        case .pageSight(let id, let seen):
+            guard let sink, platformObservations[id] != nil,
+                  await engine.pages.setSeen(seen, reader: id, renderer: sink) else {
+                throw Self.failure("page_reader_missing", "This page is no longer open.")
+            }
+            return .acknowledged
         case .unobserve(let id): return try await closeObservation(act, id: id)
         case .refresh(let scope):
             switch scope {
-            case .page, .session:
-                try await refresh(scope)
+            case .page(let page):
+                if page == "trust" { await engine.macIntegration.refresh() }
+                if page == "connectors" { await AgentContactHealth.shared.refresh(dataRoot: engine.dataRoot) }
+                guard let snapshot = await engine.pages.refresh(page: page) else { throw Self.failure("unknown_page", "That page is not registered.") }
+                if let error = snapshot.error { throw error }
                 return .acknowledged
             case .all, .settings, .panel:
                 guard let platform else { throw Self.failure("body_adapter_unavailable", "The body refresh adapter has not been installed.") }
@@ -146,8 +161,11 @@ public actor FaceActRouter: FaceActHandler {
         case .restoreConversation:
             guard let platform else { throw Self.failure("body_adapter_unavailable", "The body selection adapter has not been installed.") }
             return try await platform.handle(act)
+        case .writing(let session, let words):
+            await engine.openings.hold(words, in: session, surface: "chat")
+            return .named(await engine.named(in: words ?? ""))
         case .createConversation, .selectConversation, .renameConversation,
-             .archiveConversation, .clearConversation, .pinConversation, .unpinConversation, .send, .stop,
+             .archiveConversation, .clearConversation, .pinConversation, .unpinConversation, .send, .followMessage, .stop,
              .regenerate, .revise, .appendSlashHelp:
             return try await chat.handle(act, renderer: sink)
         case .setSurfaceExpanded(let surface, let block, let open):
@@ -165,7 +183,7 @@ public actor FaceActRouter: FaceActHandler {
             return .provider(saved)
         case .pageAct(let request): return try await actOnPage(act, request: request)
         case .requestDocument(let request):
-            return try await EngineFaceProjection.document(request, engine: engine, stampRevision: true)
+            return try await EngineFaceProjection.document(request, engine: engine)
         case .remember(let text):
             try await engine.turns.runtime.storeMacChatMemoryFact(text)
             return .acknowledged
@@ -192,7 +210,7 @@ public actor FaceActRouter: FaceActHandler {
         case .disconnectProvider(let id):
             return try await disconnectProvider(id)
         case .cognition(let command): return try await cognition(command)
-        case .onboarding(.greet), .onboarding(.resumeGreeting):
+        case .onboarding(.greet), .onboarding(.bring):
             guard let platform else { throw Self.failure("body_adapter_unavailable", "The body greeting owner has not been installed.") }
             return try await platform.handle(act)
         case .onboarding(let request): return try await onboarding(request)
@@ -213,6 +231,11 @@ public actor FaceActRouter: FaceActHandler {
             }
             return .acknowledged
         case .readRun(let id): return try await readRun(id)
+        case .readMake(let reference, let version): return try await EngineFaceWorkProjection.readMake(reference, version: version, engine: engine)
+        case .findMade(let file, let made):
+            return .found(await EngineFaceWorkProjection.findMade(file, made: made, engine: engine))
+        case .readMark(let held, let session):
+            return try await EngineFaceWorkProjection.readMark(held, session: session, engine: engine)
         case .research(let query): return try await research(query)
         case .senseViewEvent(let presentation, let revision, let event):
             return try await EngineFaceWorkProjection.senseEvent(presentation, revision: revision, event: event, engine: engine)
@@ -226,15 +249,14 @@ public actor FaceActRouter: FaceActHandler {
                 throw Self.failure("mac_handoff_unconfirmed", "Mac control changed or its input observer is unavailable. Control was not handed back.")
             }
             return .acknowledged
-        case .cancelRequest, .exportConversation, .openTranscriptReader, .resizeTranscriptReader,
-             .releaseTranscriptReader, .transcriptReceipt, .setTranscriptFold, .firstVisibleReply,
+        case .cancelRequest, .exportConversation, .readConversation, .readStepThings, .readOpenWords, .takeBack, .findInTranscript, .readSittings, .sightView, .takeOut, .visibleReplies,
              .setPreference, .beginOAuth, .answerCard, .verifyCardOnReturn, .importGrokCredentials,
-             .inboxAction, .openCard, .runMacControl, .reindexSpotlight, .requestUpdate, .updateInteraction,
+             .openCard, .runMacControl, .reindexSpotlight, .requestUpdate, .updateInteraction,
              .deskCommand, .addDeskNote,
-             .exportMake, .sendContactMessage, .stopContactMessage, .resendContactMessage,
-             .ingestAttachment, .captureScreen, .openBrowser, .voice,
-             .reportScene, .followSettled, .reportProtectedWindows, .reportOverlayWindows, .reportInspector,
-             .notificationResponse, .hudUp, .quitBody:
+             .exportMake, .readWork, .sendContactMessage, .stopContactMessage, .resendContactMessage,
+             .ingestAttachment, .releaseAttachments, .captureScreen, .openBrowser, .voice,
+             .reportScene, .followSettled, .sawNews, .reportProtectedWindows, .reportOverlayWindows, .reportInspector,
+             .notificationResponse, .letGoReply, .hud, .quitBody:
             guard let platform else { throw Self.failure("body_adapter_unavailable", "The body act adapter has not been installed.") }
             return try await platform.handle(act)
         }
@@ -247,10 +269,6 @@ public actor FaceActRouter: FaceActHandler {
         guard observationKeys[id] == nil, platformObservations[id] == nil else {
             throw Self.failure("observation_exists", "That observation is already open.")
         }
-        if demand == .key(.page("connectors")) || demand == .pageAhead("connectors") {
-            await AgentContactHealth.shared.refresh(dataRoot: engine.dataRoot)
-            try Task.checkCancellation()
-        }
         if !EngineFaceProjection.owns(demand) {
             guard let platform else { throw Self.failure("body_adapter_unavailable", "The body presentation adapter has not been installed.") }
             let task = Task { try await platform.handle(act) }
@@ -262,7 +280,6 @@ public actor FaceActRouter: FaceActHandler {
         let key: FaceKey
         switch demand {
         case .key(let value): key = value
-        case .deskPalette(let view, _): key = .deskPalette(view)
         case .sessionSearch(let view, _): key = .sessionSearch(view)
         case .agentScreen(let room, let scope): key = .agentScreen(room: room, scope: scope)
         default: throw Self.failure("invalid_observation", "This body observation requires a feed key.")
@@ -364,26 +381,26 @@ public actor FaceActRouter: FaceActHandler {
                     if let checked = try checkTurnStep(request, expecting: expected) {
                         outcome = checked
                     } else {
-                        outcome = await engine.pages.reconcile(page: request.page, row: request.row, value: value, values: values, expecting: expected)
+                        outcome = await engine.pages.reconcile(page: request.page, row: request.row, value: value, values: values,
+                            expecting: expected, operation: request.operation)
                     }
                 } else {
                     outcome = try await engine.pages.actOutcome(page: request.page, row: request.row, action: request.action, value: value,
                         values: values, formRevision: request.expectedRevision,
-                        door: "mac", expecting: request.expectedCall, renderer: renderer, operation: request.operation, undoOf: request.undoOf,
-                        expectedPageRevision: request.expectedPageRevision)
+                        door: "mac", expecting: request.expectedCall, renderer: renderer, operation: request.operation, undoOf: request.undoOf, inHand: request.inHand)
                 }
             } catch let error as PartCallError {
                 outcome = .interrupted(Self.failure(error.code, error.message))
             }
             if let renderer, renderer != sink { await engine.pages.releaseRenderer(renderer) }
-            var clean = outcome
-            clean.failure = outcome.failure.map { Self.redacted($0, act: act) }
+            var clean = await engine.decided(outcome, by: request.expectedCall, operation: request.operation)
+            clean.failure = clean.failure.map { Self.redacted($0, act: act) }
             return .pageOutcome(clean)
         }
         do {
             let words = try await engine.pages.act(page: request.page, row: request.row, action: request.action, value: value,
                 values: values, formRevision: request.expectedRevision,
-                door: "mac", expecting: request.expectedCall, renderer: sink, expectedPageRevision: request.expectedPageRevision)
+                door: "mac", expecting: request.expectedCall, renderer: sink)
             return .result(words.map(PartFace.Value.string) ?? .null)
         } catch let error as PartCallError {
             throw Self.failure(error.code, error.message)
@@ -457,20 +474,6 @@ public actor FaceActRouter: FaceActHandler {
         ]
         if record.terminalAt == nil { receipt["effects"] = .string("unknown") }
         return .committed(.init(identities: [id], value: .object(receipt), revision: nil, effects: .none, publicationFailure: nil))
-    }
-
-    func refresh(_ scope: FaceRefreshScope) async throws {
-        switch scope {
-        case .page(let page):
-            if page == "trust" { await engine.macIntegration.refreshWatches() }
-            if page == "connectors" { await AgentContactHealth.shared.refresh(dataRoot: engine.dataRoot) }
-            guard let snapshot = await engine.pages.refresh(page: page) else { throw Self.failure("unknown_page", "That page is not registered.") }
-            if let error = snapshot.error { throw error }
-        case .session(let session):
-            _ = try await engine.transcripts.refreshMessages(sessionId: session, cached: false)
-        case .all, .settings, .panel:
-            throw Self.failure("wrong_owner", "This refresh belongs to the body platform adapter.")
-        }
     }
 
     static func failure(_ code: String, _ message: String, effects: FaceEffects = .none) -> WireFailure {

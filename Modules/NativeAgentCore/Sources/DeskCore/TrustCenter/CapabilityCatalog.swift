@@ -90,22 +90,6 @@ private func loadObjectRowsChecked(
 }
 
 public enum CapabilityCatalogStoreReader {
-    public static func catalogSources(dataRoot: URL) throws -> [[String: JSONValue]] {
-        let sourcesPath = dataRoot
-            .appendingPathComponent("catalog", isDirectory: true)
-            .appendingPathComponent("sources", isDirectory: true)
-            .appendingPathComponent("sources.json")
-        return try loadCatalogSourcesChecked(at: sourcesPath)
-    }
-
-    public static func capabilityTrustRoots(dataRoot: URL) throws -> [[String: JSONValue]] {
-        let trustPath = dataRoot
-            .appendingPathComponent("catalog", isDirectory: true)
-            .appendingPathComponent("trust", isDirectory: true)
-            .appendingPathComponent("roots.json")
-        return try loadCapabilityTrustRootsChecked(at: trustPath)
-    }
-
     fileprivate static func objectRowsChecked(
         _ raw: JSONValue, at path: URL, recordKind: String,
         validate: ([String: JSONValue]) throws -> Void

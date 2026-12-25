@@ -39,17 +39,22 @@ public struct ContextSelectionConfiguration: Equatable, Sendable {
     public let memorySemanticFloors: [String: Double] = ["bge-large-en-v1.5": 0.55]
     public let memoryRetoldMarks: [String: Double] = ["bge-large-en-v1.5": 0.9]
     public let shortMessageMemoryRowCap: Int = 6
+    public let maximumTellings: Int = 3
     public static let memoryStandoutDeviations: Double = 2.0
     public static let ambientStandoutDeviations: Double = 3.0
-    public let memoryRestTurns: Int = 3
     public let weights: ContextScoreWeights = ContextScoreWeights()
 
-    public static let shortMessageTokenCount = 4
+    public static let shortMessageWeight: Double = 2.0
+    public static let topicWeight: Double = 0.2
+    static let namingCoverage = topicWeight / shortMessageWeight
 
     public init() {}
 
     public func memorySemanticFloor(forModel modelID: String?) -> Double? {
         modelID.flatMap { memorySemanticFloors[$0] }
+    }
+    package func sameAskMark(forModel modelID: String?) -> Double {
+        modelID.flatMap { memoryRetoldMarks[$0] } ?? 0.999
     }
     public func maximumAtoms(forKind kind: ContextAtomKind) -> Int {
         maximumAtomsPerKindOverrides[kind] ?? maximumAtomsPerKind

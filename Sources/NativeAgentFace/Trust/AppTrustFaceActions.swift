@@ -117,7 +117,10 @@ private struct TrustFaceWorkbench: View {
         } else {
             window.contentViewController = NSHostingController(rootView: room)
         }
-        if !placed { window.center() }
+        if !placed {
+            window.center()
+            WindowFrame.fit(window)
+        }
         let controller = NSWindowController(window: window)
         controllers[id] = controller
         let target = ObjectIdentifier(window)

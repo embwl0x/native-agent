@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPrefixTelemetrySnapshot.swift` | Bounded conversation-prefix receipt with digests and redacted previews |
+// Blueprint: | `ConversationPrefixTelemetrySnapshot.swift` | Conversation prefix measurements and the message digests Doctor compares |
 
 public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
     public let shapeVersion: String
@@ -13,9 +13,7 @@ public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
     public let volatileDelivery: String
     public let historyContextWindow: String
     public let messageCount: Int
-    public let messageDigests: [String]
     public let prefixMessageDigests: [String]
-    public let headPreviews: [String]
     public let stablePrefixFingerprintSHA256: String
     public let toolsFingerprintSHA256: String
     public let historyHeadFingerprintSHA256: String
@@ -28,12 +26,10 @@ public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
         volatileDelivery: String,
         historyContextWindow: String,
         messageCount: Int = 0,
-        messageDigests: [String] = [],
         prefixMessageDigests: [String] = [],
         stablePrefixFingerprintSHA256: String = "",
         toolsFingerprintSHA256: String = "",
-        historyHeadFingerprintSHA256: String = "",
-        headPreviews: [String] = []
+        historyHeadFingerprintSHA256: String = ""
     ) {
         self.shapeVersion = shapeVersion
         self.prefixFingerprintSHA256 = prefixFingerprintSHA256
@@ -43,9 +39,7 @@ public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
         self.volatileDelivery = volatileDelivery
         self.historyContextWindow = historyContextWindow
         self.messageCount = messageCount
-        self.messageDigests = messageDigests
         self.prefixMessageDigests = prefixMessageDigests
-        self.headPreviews = headPreviews
         self.stablePrefixFingerprintSHA256 = stablePrefixFingerprintSHA256
         self.toolsFingerprintSHA256 = toolsFingerprintSHA256
         self.historyHeadFingerprintSHA256 = historyHeadFingerprintSHA256
@@ -61,9 +55,7 @@ public struct ConversationPrefixTelemetrySnapshot: Sendable, Equatable {
             "volatileDelivery": .string(volatileDelivery),
             "historyContextWindow": .string(historyContextWindow),
             "messageCount": .int(Int64(messageCount)),
-            "messageDigests": .array(messageDigests.map { .string($0) }),
             "prefixMessageDigests": .array(prefixMessageDigests.map { .string($0) }),
-            "headPreviews": .array(headPreviews.map { .string($0) }),
         ]
         if !stablePrefixFingerprintSHA256.isEmpty {
             out["component.stablePrefixSHA256"] = .string(stablePrefixFingerprintSHA256)

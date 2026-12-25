@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `OwnedProgram+Calls.swift` | Static prelude call and argument inspection; unknown expressions retain runtime validation |
+// Blueprint: | `OwnedProgram+Calls.swift` | Static prelude call and argument inspection, and the answer fields a program reads straight off a call; unknown expressions retain runtime validation |
 
 extension OwnedProgram {
     public struct Calls: Codable, Equatable, Sendable {
@@ -90,6 +90,9 @@ extension OwnedProgram {
         public var functions: [String: [Int]] { facts.functions }
         public var callLines: [String: Int]? { facts.callLines }
         package let secretLines: [String: Int]
+        package let statements: [Statement]
+        package let reads: [Read]
+        package let passages: [[Int]]
         public let calls: Calls
         public let steps: [Step]
 
@@ -111,6 +114,26 @@ extension OwnedProgram {
             throw SenseFailure(code: "bad_input", message: "A callable part needs run(input) or handlers for its declared answers in verbs.")
         }
 
+        package struct Read: Sendable {
+            package let call: String
+            package let field: String
+            package let span: [Int]
+            package let line: Int
+            package let either: [Int]
+            package let asking: [Int]
+        }
+
+        package struct Statement: Decodable, Sendable {
+            package struct Rebind: Decodable, Sendable {
+                package let span: [Int]
+                package let text: String
+            }
+            package let span: [Int]
+            package let names: [String]
+            package let callable: [Int]?
+            package let rebind: Rebind?
+        }
+
         public struct Step: Codable, Equatable, Sendable {
             public let line: Int
             public let label: String?
@@ -126,22 +149,27 @@ extension OwnedProgram {
             let fresh = try JSONDecoder().decode(FreshFacts.self, from: data)
             let facts = fresh.facts
             let length = source.utf16.count, lineCount = Self.lines(source).count
-            guard facts.functions.values.allSatisfy({ $0.count == 2 && $0[0] >= 0 && $0[0] <= $0[1] && $0[1] <= length }),
+            var spans = Array(facts.functions.values) + fresh.statements.flatMap { [$0.span, $0.callable, $0.rebind?.span].compactMap { $0 } }
+            spans += fresh.passages
+            spans += fresh.reads.map(\.span)
+            guard fresh.passages.count == facts.calls.count, spans.allSatisfy({ $0.count == 2 && $0[0] >= 0 && $0[0] <= $0[1] && $0[1] <= length }),
                   facts.calls.allSatisfy({ (1...lineCount).contains($0.line) }),
                   facts.callLines?.values.allSatisfy({ (0...lineCount).contains($0) }) != false,
-                  fresh.secretLines.values.allSatisfy({ (1...lineCount).contains($0) }) else {
+                  fresh.secretLines.values.allSatisfy({ (1...lineCount).contains($0) }),
+                  fresh.reads.allSatisfy({ facts.calls.indices.contains($0.call) && (1...lineCount).contains($0.line) }) else {
                 throw SenseFailure(code: "bad_output", message: "The analyzer returned a location outside the submitted source.")
             }
-            try self.init(facts: facts, secretLines: fresh.secretLines)
+            try self.init(facts: facts, secretLines: fresh.secretLines, statements: fresh.statements, fields: fresh.reads, spans: fresh.passages)
         }
 
         public init(from decoder: Decoder) throws { try self.init(facts: Facts(from: decoder)) }
         public func encode(to encoder: Encoder) throws { try facts.encode(to: encoder) }
         public static func == (lhs: Self, rhs: Self) -> Bool { lhs.facts == rhs.facts }
 
-        private init(facts: Facts, secretLines: [String: Int] = [:]) throws {
+        private init(facts: Facts, secretLines: [String: Int] = [:], statements: [Statement] = [], fields: [AnswerField] = [], spans: [[Int]] = []) throws {
             self.facts = facts
             self.secretLines = secretLines
+            self.statements = statements
             var shapes: [Calls.Argument] = []
             func argument(_ index: Int) throws -> Calls.Argument {
                 guard shapes.indices.contains(index) else {
@@ -159,16 +187,28 @@ extension OwnedProgram {
                 }
                 shapes.append(value)
             }
-            let invocations = try facts.calls.map { call in
-                Invocation(root: call.root, members: call.members, line: call.line, first: call.first,
-                           given: try call.given.map { try $0.map(argument) })
-            }
             let reader = Reader()
-            reader.collect(invocations)
+            var passages: [[Int]] = [], steps: [Step] = [], targets: [Int: String] = [:]
+            for (index, raw) in facts.calls.enumerated() {
+                let call = Invocation(root: raw.root, members: raw.members, line: raw.line, first: raw.first,
+                                      given: try raw.given.map { try $0.map(argument) })
+                let before = reader.result.literal.count
+                reader.collect(call)
+                let added = reader.result.literal.count - before
+                if !spans.isEmpty { passages.append(contentsOf: repeatElement(spans[index], count: added)) }
+                if call.root == "app", call.members == ["step"] {
+                    steps.append(Step(line: call.line, label: call.first, guidance: call.given?.dropFirst().first?.value?.stringValue))
+                }
+                guard !fields.isEmpty, added == 1, call.members != ["past"] else { continue }
+                if call.members.isEmpty, case .object(let request)? = call.given?.first, request["actions"] != nil { continue }
+                targets[index] = reader.result.literal[before].id
+            }
+            self.passages = passages
+            self.steps = steps
             calls = reader.result
-            steps = invocations.compactMap { call in
-                guard call.root == "app", call.members == ["step"] else { return nil }
-                return Step(line: call.line, label: call.first, guidance: call.given?.dropFirst().first?.value?.stringValue)
+            reads = fields.compactMap { field in
+                guard let id = targets[field.call] else { return nil }
+                return Read(call: id, field: field.name, span: field.span, line: field.line, either: field.or ?? [], asking: field.asks ?? [])
             }
         }
     }
@@ -176,14 +216,29 @@ extension OwnedProgram {
     private enum Shape: Codable, Equatable, Sendable {
         case unknown, value(JSONValue), array([Int]), object([String: Int])
     }
+    private struct AnswerField: Decodable {
+        let span: [Int]
+        let call: Int
+        let name: String
+        let line: Int
+        let or: [Int]?
+        let asks: [Int]?
+    }
     private struct FreshFacts: Decodable {
-        private enum CodingKeys: String, CodingKey { case secretLines }
+        private enum CodingKeys: String, CodingKey { case secretLines, statements, reads, passages }
         let facts: Facts
         let secretLines: [String: Int]
+        let statements: [Analysis.Statement]
+        let reads: [AnswerField]
+        let passages: [[Int]]
 
         init(from decoder: Decoder) throws {
             facts = try Facts(from: decoder)
-            secretLines = try decoder.container(keyedBy: CodingKeys.self).decodeIfPresent([String: Int].self, forKey: .secretLines) ?? [:]
+            let fresh = try decoder.container(keyedBy: CodingKeys.self)
+            secretLines = try fresh.decodeIfPresent([String: Int].self, forKey: .secretLines) ?? [:]
+            statements = try fresh.decode([Analysis.Statement].self, forKey: .statements)
+            passages = try fresh.decode([[Int]].self, forKey: .passages)
+            reads = try fresh.decode([AnswerField].self, forKey: .reads)
         }
     }
     private struct Facts: Codable, Equatable, Sendable {
@@ -258,31 +313,29 @@ extension OwnedProgram {
             }
         }
 
-        func collect(_ calls: [Invocation]) {
-            for call in calls {
-                let root = call.root, line = call.line, members = call.members.compactMap { $0 }
-                let spelling = ([root] + call.members.map { $0 ?? "<computed>" }).joined(separator: ".")
-                if call.members.contains(nil) { dynamic(spelling, line); continue }
-                if members.isEmpty {
-                    if root == "app" { doorRequest(call, line: line); continue }
-                    result.refusals.append("\(root) is an object, so \(root)(…) at line \(line) cannot run. Use "
-                        + "\(root).<method>(args), as exposed by the program prelude.")
-                    continue
-                }
-                if root == "app" {
-                    appCall(members, spelling: spelling, call: call, line: line)
-                } else if root == "host" {
-                    hostCall(members, spelling: spelling, call: call, line: line)
-                } else if root == "part", members == ["call"] {
-                    if let id = call.first { add("authored." + id, line: line, given: call.given.map { Array($0.dropFirst()) }) }
-                    else { dynamic(spelling, line) }
-                } else if root == "screen", members.count == 1, ["watch", "next"].contains(members[0]) {
-                    add(spelling, primitive: true, line: line)
-                } else if root == "hand", members.count == 1 {
-                    add(spelling, primitive: true, line: line)
-                } else {
-                    result.refusals.append("\(spelling)(…) at line \(line) is not exposed by the program prelude.")
-                }
+        func collect(_ call: Invocation) {
+            let root = call.root, line = call.line, members = call.members.compactMap { $0 }
+            let spelling = ([root] + call.members.map { $0 ?? "<computed>" }).joined(separator: ".")
+            if call.members.contains(nil) { dynamic(spelling, line); return }
+            if members.isEmpty {
+                if root == "app" { doorRequest(call, line: line); return }
+                result.refusals.append("\(root) is an object, so \(root)(…) at line \(line) cannot run. Use "
+                    + "\(root).<method>(args), as exposed by the program prelude.")
+                return
+            }
+            if root == "app" {
+                appCall(members, spelling: spelling, call: call, line: line)
+            } else if root == "host" {
+                hostCall(members, spelling: spelling, call: call, line: line)
+            } else if root == "part", members == ["call"] {
+                if let id = call.first { add("authored." + id, line: line, given: call.given.map { Array($0.dropFirst()) }) }
+                else { dynamic(spelling, line) }
+            } else if root == "screen", members.count == 1, ["watch", "next"].contains(members[0]) {
+                add(spelling, primitive: true, line: line)
+            } else if root == "hand", members.count == 1 {
+                add(spelling, primitive: true, line: line)
+            } else {
+                result.refusals.append("\(spelling)(…) at line \(line) is not exposed by the program prelude.")
             }
         }
 
@@ -311,19 +364,20 @@ extension OwnedProgram {
         }
 
         func hostCall(_ members: [String], spelling: String, call: Invocation, line: Int) {
+            let name = members.joined(separator: ".")
             let operation: String?
             if members == ["call"] { operation = call.first }
             else if members == ["fetch"] { operation = "fetch" }
-            else if OwnedProgramRunner.layeredHostPrimitives.contains(members.joined(separator: ".")) { operation = members.joined(separator: ".") }
+            else if OwnedProgramRunner.layeredHostPrimitives.contains(name) { operation = name }
             else if members == ["app", "openURL"] { operation = PartOpenURLRequest.operation }
             else if members.count == 2, members[0] == "state", ["get", "set", "delete", "list", "cas"].contains(members[1]) { return }
             else if members.count == 2, OwnedProgramRunner.hostPrimitiveNamespaces.contains(members[0]) {
-                operation = members.joined(separator: ".")
-            } else if OwnedProgramRunner.hostDoorActions.contains(members.joined(separator: ".")) {
-                add(members.joined(separator: "."), line: line, given: call.given); return
+                operation = name
+            } else if OwnedProgramRunner.hostDoorActions.contains(name) {
+                add(name, line: line, given: call.given); return
             } else {
                 let plain = members.count > 1 && members.allSatisfy { $0.range(of: "^[A-Za-z_$][A-Za-z0-9_$]*$", options: .regularExpression) != nil }
-                let app = plain ? "If you meant the app action \(members.joined(separator: ".")), call app.\(members.joined(separator: "."))(args); use"
+                let app = plain ? "If you meant the app action \(name), call app.\(name)(args); use"
                     : "Use app.<page>.<action>(args) for app actions or"
                 result.refusals.append("""
                     \(spelling)(…) at line \(line) is not exposed by the program prelude. \(app) host.call(operation,args) for host primitives.

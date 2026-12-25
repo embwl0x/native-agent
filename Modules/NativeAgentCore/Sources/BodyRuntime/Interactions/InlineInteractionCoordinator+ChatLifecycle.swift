@@ -63,7 +63,8 @@ extension InlineInteractionCoordinator {
     }
 
     private nonisolated static func askKey(_ interaction: InlineInteraction) -> String {
-        "\(interaction.kind.rawValue)|\(interaction.target)|\(interaction.mode?.rawValue ?? "")"
+        if interaction.kind == .permission, let grant = interaction.grant { return grant }
+        return "\(interaction.kind.rawValue)|\(interaction.target)|\(interaction.mode?.rawValue ?? "")"
     }
 
     public func selectionForReturn(_ interaction: InlineInteraction) async throws -> String? {
@@ -98,7 +99,7 @@ extension InlineInteractionCoordinator {
             return failure
         }
         func finishEffect() async -> WireFailure? {
-            let effect = await applyControlEffect(interaction, descriptor: descriptor,
+            let effect = await applyControlEffect(interaction, sessionID: sessionID, descriptor: descriptor,
                 values: values, controls: controls)
             if effect.watch {
                 watch()
@@ -117,7 +118,7 @@ extension InlineInteractionCoordinator {
             }
             let readiness = await platform.mailReadiness(check: true)
             if readiness.status == "ready" {
-                return await finish(selection: "mail", note: "Mail connected" + (readiness.next.map { ". " + $0 } ?? ""))
+                return await finish(selection: "mail")
             }
             watch()
             if readiness.status == "needs_setup" { try await present(.internetAccounts) }
@@ -174,6 +175,10 @@ extension InlineInteractionCoordinator {
             }
         case .inlineChoice:
             return await finish(selection: choice)
+        case .pairDevice where interaction.pairingPhone != nil:
+            do { try await pairPhone(interaction.pairingPhone ?? "") }
+            catch { return await finish(selection: nil, error: error.localizedDescription) }
+            return await finish(selection: interaction.target)
         case .pairDevice, .connectorManualToken, .trustPostureRequired:
             try await present(descriptor.control)
         case .unavailable, .unknown:
@@ -183,14 +188,14 @@ extension InlineInteractionCoordinator {
     }
 
     func applyControlEffect(
-        _ interaction: InlineInteraction, descriptor: InlineInteractionDescriptor, values: [String: String],
+        _ interaction: InlineInteraction, sessionID: String, descriptor: InlineInteractionDescriptor, values: [String: String],
         controls: any InlineInteractionControlPort) async -> (error: String?, note: String?, watch: Bool) {
         switch descriptor.control {
         case .connectorManualToken:
             let outcome = await controls.saveConnectorCredentials(connector: descriptor.target, values: values, dataRoot: dataRoot)
             return (outcome.error, outcome.note, false)
         case .macPermissionGrant:
-            do { return (nil, nil, try await grantPermissions(interaction, controls: controls)) }
+            do { return (nil, nil, try await grantPermissions(interaction, sessionID: sessionID, controls: controls)) }
             catch { return (error.localizedDescription, nil, false) }
         case .capabilityFlag:
             do { return (nil, nil, try await setCapabilityFlag(interaction, controls: controls)) }
@@ -213,39 +218,45 @@ extension InlineInteractionCoordinator {
         }
     }
 
-    public func grantPermissions(
-        _ interaction: InlineInteraction,
+    private func grantPermissions(
+        _ interaction: InlineInteraction, sessionID: String,
         controls: any InlineInteractionControlPort) async throws -> Bool {
         let mode = interaction.mode
-        var categories: [String] = []
-        for capability in interaction.allTargets {
-            if InlineInteractionRegistry.isMacControlCategory(capability) {
-                categories.append(capability)
-                continue
-            }
-            guard MacIntegrationID.all.contains(capability) else { continue }
-            do {
-                _ = try await MacIntegrationPermissionStore(dataRoot: dataRoot).setWithReceipt(
-                    integrationId: capability,
-                    read: MacIntegrationID.supportsRead(capability) && (mode?.wantsRead ?? true),
-                    write: MacIntegrationID.supportsWrite(capability) && (mode?.wantsWrite ?? true),
-                    actionID: "\(interaction.id)-\(capability)",
-                    surface: "inline_card",
-                    provenance: .local(),
-                    onlyAddingAxes: true
-                )
-            } catch {
-                throw error
-            }
+        let categories = interaction.allTargets.filter(InlineInteractionRegistry.isMacControlCategory)
+        for capability in interaction.allTargets where MacIntegrationID.all.contains(capability) && !categories.contains(capability) {
+            _ = try await MacIntegrationPermissionStore(dataRoot: dataRoot).setWithReceipt(
+                integrationId: capability,
+                read: MacIntegrationID.supportsRead(capability) && (mode?.wantsRead ?? true),
+                write: MacIntegrationID.supportsWrite(capability) && (mode?.wantsWrite ?? true),
+                actionID: "\(interaction.id)-\(capability)", surface: "inline_card", provenance: .local(), onlyAddingAxes: true)
         }
         if !categories.isEmpty {
             try await controls.grantMacControlCategories(categories, dataRoot: dataRoot, logTag: "interaction")
         }
-        let allowed = try await macOSAllowed(interaction)
-        shownPanes[interaction.id] = nil
-        let unresolved = try await platform.askMacOSForCard(allowed, mode: mode, passed: [])
-        if !unresolved.isEmpty { return true }
-        return !(await SystemPermissionPreflight.awaitingLaunch(allowed)).isEmpty
+        return try await presentPermissions(interaction, sessionID: sessionID, passed: []) != nil
+    }
+
+    private func presentPermissions(_ card: InlineInteraction, sessionID: String, passed: Set<String>) async throws -> InlineInteraction.WaitingOn? {
+        presentedPanes[card.id] = nil
+        let allowed = try await macOSAllowed(card)
+        guard !allowed.isEmpty else { return nil }
+        let setup = await isGrantSetup(card)
+        let step = try await platform.askMacOSForCard(allowed, mode: card.mode, passed: passed, setup: setup)
+        let next: InlineInteraction.WaitingOn?
+        if let pane = step.pane { next = .target(pane) }
+        else { next = await SystemPermissionPreflight.waitingOn(allowed, mode: card.mode, passed: step.answered) }
+        guard let next else { return nil }
+        let answered = step.answered.isEmpty ? nil : step.answered.sorted()
+        if next != card.waitingOn || answered != card.answeredGrants {
+            var moved = card
+            moved.waitingOn = next
+            moved.answeredGrants = answered
+            moved.revision += 1
+            if next == .restart { try await Birth.lookBeforeRestart(moved, in: sessionID, dataRoot: dataRoot) }
+            try await persist(moved, sessionID: sessionID, ifRevision: card.revision)
+        }
+        presentedPanes[card.id] = step.pane
+        return next
     }
 
     func macOSAllowed(_ interaction: InlineInteraction) async throws -> [String] {
@@ -276,11 +287,9 @@ extension InlineInteractionCoordinator {
             return false
         }
         try await controls.grantCapabilityFlag(policyKey: flag.policyKey, dataRoot: dataRoot, logTag: "interaction")
-        if flag.id != "screen_capture" || controls.screenCaptureEnabled,
-           !(try await platform.askMacOSForCard([flag.id], mode: nil, passed: [])).isEmpty {
-            return true
-        }
-        return false
+        guard flag.id == "screen_capture", controls.screenCaptureEnabled else { return false }
+        _ = try await platform.askMacOSForCard([flag.id], mode: nil, passed: [], setup: false)
+        return await SystemPermissionPreflight.cardBlockReason([flag.id], mode: nil, requiresLaunch: true) != nil
     }
 
     public func saveModelSelection(target: String, picked: String, controls: any InlineInteractionControlPort) async throws {
@@ -346,55 +355,38 @@ extension InlineInteractionCoordinator {
         return nil
     }
 
-    public func walk(id: String, sessionID: String, handed: Bool, asking: Bool = false) async {
+    @discardableResult
+    public func walk(id: String, sessionID: String, asking: Bool = false) async -> Bool {
+        guard !Task.isCancelled, asking || presentedPanes[id] != nil else { return false }
         let current: InlineInteraction
+        do { current = try await require(id: id, sessionID: sessionID) }
+        catch { recordControlFailure(id, error: error); return false }
+        guard current.kind == .permission, case .running = current.state,
+              await Self.descriptor(for: current, dataRoot: dataRoot).control == .macPermissionGrant else { return false }
+        var passed = Set(current.answeredGrants ?? [])
+        if asking {
+            begunHere.insert(id)
+            if case .target(let target)? = current.waitingOn, passed.contains(target) { passed.removeAll() }
+            if current.waitingOn == .restart { passed.removeAll() }
+        } else {
+            guard platform.canPresentPermissions, let pane = presentedPanes[id],
+                  current.waitingOn == .target(pane) else { return false }
+            passed.insert(pane)
+        }
         do {
-            guard let found = try await interaction(id: id, sessionID: sessionID) else { return }
-            current = found
+            let next = try await presentPermissions(current, sessionID: sessionID, passed: passed)
+            return presentedPanes[id] == nil && next != .restart
         } catch {
-            recordControlFailure(id, error: error)
-            return
-        }
-        guard current.kind == .permission, case .running = current.state else {
-            shownPanes[id] = nil
-            return
-        }
-        guard handed || asking || current.waitingOn != nil,
-              await Self.descriptor(for: current, dataRoot: dataRoot).control == .macPermissionGrant else { return }
-        if asking { shownPanes[id] = nil }
-        var now = await SystemPermissionPreflight.waitingOn(current.allTargets, mode: current.mode, passed: shownPanes[id] ?? [])
-        guard !Task.isCancelled else { return }
-        if !asking, case .target(let shown)? = current.waitingOn, now == current.waitingOn, shownPanes[id]?.contains(shown) != true {
-            shownPanes[id, default: []].insert(shown)
-            now = await SystemPermissionPreflight.waitingOn(current.allTargets, mode: current.mode, passed: shownPanes[id] ?? [])
-        }
-        if asking || (current.waitingOn != nil && now != current.waitingOn) {
-            do {
-                _ = try await platform.askMacOSForCard(try await macOSAllowed(current), mode: current.mode,
-                    passed: shownPanes[id] ?? [])
-            } catch { recordControlFailure(id, error: error) }
-            now = await SystemPermissionPreflight.waitingOn(current.allTargets, mode: current.mode, passed: shownPanes[id] ?? [])
-        }
-        guard now != current.waitingOn, !Task.isCancelled else { return }
-        var moved = current
-        moved.waitingOn = now
-        moved.revision += 1
-        let revision = current.revision
-        do {
-            try await persist(moved, sessionID: sessionID, expecting: { card in
-                guard case .running = card.state else { return false }
-                return card.revision == revision
-            })
-        } catch {
-            recordControlFailure(id, error: error)
+            do { _ = try await complete(id: id, sessionID: sessionID, expectedRevision: current.revision,
+                                        setupError: error.localizedDescription, turn: nil) }
+            catch { recordControlFailure(id, error: error) }
+            return false
         }
     }
 
     func recordControlFailure(_ id: String, error: any Error) {
         if let error = error as? ResolveError, case .staleRevision = error { return }
-        RepairOwed.owe(dataRoot, id: "interaction-control-\(id)", kind: .act,
-            operation: "interaction.control", owner: "transcript",
-            words: TurnSecretRedactor.redactText(error.localizedDescription))
+        nativeLog("[interaction] a step of card %@ failed; it stands as it was: %@", id, TurnSecretRedactor.redactText(error.localizedDescription))
     }
 }
 
@@ -413,7 +405,6 @@ extension InlineInteractionCoordinator {
                 continuation.yield(())
             }
         }
-        permissionSource = source
         continuation.yield(())
         await withTaskCancellationHandler {
             for await _ in changes {
@@ -430,7 +421,7 @@ extension InlineInteractionCoordinator {
             if self.generation == identity {
                 self.generation = nil
                 self.wake = nil
-                self.permissionSource = nil
+                self.presentedPanes = [:]
                 self.grantWatches = [:]
                 self.refreshers = [:]
             }
@@ -442,23 +433,18 @@ extension InlineInteractionCoordinator {
     }
 
     public func watchUntilGranted(_ id: String, sessionID: String, refresh: @escaping @MainActor () async -> Void) {
-        guard let wake, permissionSource?.isCancelled == false else { return }
         grantWatches[id] = (id, sessionID)
         refreshers[id] = refresh
-        wake.yield(())
+        if presentedPanes[id] == nil { wake?.yield(()) }
     }
 
     private func recheckGrants(_ identity: UUID) async {
-        var waiting = grantWatches
+        let watched = grantWatches
+        var waiting = watched
         let cards: [(id: String, sessionID: String)]
         do { cards = try await self.platform.openInteractionCards() }
         catch {
-            RepairOwed.owe(dataRoot, id: "interaction-card-census", kind: .act,
-                operation: "interaction.cards", owner: "inbox",
-                words: """
-                    Open permission cards could not be read: \(error.localizedDescription). Repair the inbox; no card has been declared absent or \
-                    settled.
-                    """)
+            nativeLog("[interaction] open permission cards could not be read; none was settled: %@", error.localizedDescription)
             return
         }
         for card in cards {
@@ -471,8 +457,8 @@ extension InlineInteractionCoordinator {
                 self.recordControlFailure(card.id, error: error)
                 continue
             }
-            guard let current = found,
-                  current.kind == .permission, current.state.isOpen else { continue }
+            guard let current = found, current.state.isOpen,
+                  current.kind == .permission || current.kind == .connector && current.target == "chrome" else { continue }
             guard self.current(identity) else { return }
             waiting[key] = (card.id, card.sessionID)
         }
@@ -480,14 +466,17 @@ extension InlineInteractionCoordinator {
         var completed: [@MainActor () async -> Void] = []
         for (key, card) in waiting {
             guard current(identity) else { return }
-            if await self.completeIfVerified(id: card.id, sessionID: card.sessionID) {
+            var complete = await self.completeIfVerified(id: card.id, sessionID: card.sessionID)
+            if !complete, watched[key] != nil, await self.walk(id: card.id, sessionID: card.sessionID) {
+                complete = await self.completeIfVerified(id: card.id, sessionID: card.sessionID)
+            }
+            if complete {
                 guard current(identity) else { return }
+                presentedPanes[key] = nil
                 grantWatches[key] = nil
                 if let refresh = refreshers.removeValue(forKey: key) { completed.append(refresh) }
                 settled = true
-            } else {
-                await self.walk(id: card.id, sessionID: card.sessionID, handed: grantWatches[key] != nil)
-            }
+            } else { InlineInteractionDelivery.notify(sessionID: card.sessionID, dataRoot: dataRoot) }
         }
         guard settled, current(identity) else { return }
         await self.platform.refreshInteractionInbox()

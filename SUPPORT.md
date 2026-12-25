@@ -1,43 +1,45 @@
 # NativeAgent Support
 
-Find the supported install and pairing paths, investigate common problems,
-and report a problem with the evidence the source owner needs.
-
 ## Install and update
 
-For the Mac DMG and first conversation, follow
-[Getting started](docs/GETTING_STARTED.md). Use iOS or iPadOS 26 or later
-for the mobile app and a compatible Mac build for the phone link.
-[Latest Mac release](https://github.com/embwl0x/native-agent/releases/latest) ·
-[Pair with the Mac](docs/ios-device-pairing.md)
+[NativeAgent for Mac](https://github.com/embwl0x/native-agent/releases/latest)
+needs an Apple silicon Mac running macOS 26 or later. For replies, connect ChatGPT,
+Claude, xAI Grok or a supported API key with access to a Chat model.
+[First conversation](docs/GETTING_STARTED.md)
 
-If macOS blocks a download, check its origin against the official Mac
-release and verify the signed, notarized artifact using the
-[release verification command](docs/release_setup.md#preflight-publication-and-verification).
+**Updating from 0.6.30?** Choose **NativeAgent → Check for updates…** on your Mac.
+If you use the [iPhone or iPad app](https://apps.apple.com/app/id6795542051),
+update it separately in the App Store. Use 0.6.31 on both devices. If only one
+update is available, keep using Chat on the Mac and try pairing once both arrive.
 
-Use **Control → Settings** to check for updates where the build supplies a
-signed feed. `UpdateController` owns the Mac's Sparkle update state and
-presentation through the Face. [Settings](docs/SETTINGS.md#mac--control--settings)
+The companion needs iOS 26 or iPadOS 26 or later and the same Apple Account in
+iCloud as the Mac. Keep both devices online and the Mac awake with NativeAgent
+open for pairing, replies and actions. You can still read chats already on the phone
+without a connection.
+
+If macOS blocks the download, check its origin against the official Mac release.
+[How to verify the release](docs/release_setup.md#preflight-publication-and-verification)
 
 ## Common problems
 
-| Symptom | Where to look |
+| What you see | What to do |
 | --- | --- |
-| Phone cannot reach the Mac | Keep the Mac awake with NativeAgent open. Use **Control → Connection** on the phone to check the connection and refresh. `PairedMacClient` tracks evidence of Mac contact. [Pairing and repair](docs/ios-device-pairing.md) |
-| Phone action is waiting | Keep the Mac awake, resolve any approval there, and follow the original request before repeating a consequential action. [Remote actions](docs/mobile_companion.md#remote-actions-and-snapshots) |
-| Phone banner is missing | Check phone notification settings and Focus, then inspect publication and the phone's [Recent pushes](docs/apns-push.md#delivery-evidence). |
-| Provider or connector refuses a request | Check the selected route in **Control → Providers** or the service under **Connectors**. `ProvidersFacade` owns the provider connection reading. [Settings](docs/SETTINGS.md) |
-| A Mac permission is missing | Open **Control → Trust → macOS grants** and follow the grant's action. The grant and the app's Read/Write controls each govern access. [Trust](docs/SETTINGS.md#mac--control--trust) |
-| Chrome is unavailable | Read the Chrome connection in **Control → Trust** and follow the extension's setup. [Chrome extension](Extensions/NativeAgentChrome/README.md) |
+| A question is waiting for an account | Sign in under the message or open **Control → Providers**. Check **Chat model**. For a saved account, choose **Test the connection**. |
+| The phone can’t find the Mac | Check the iCloud account on both devices. On the Mac, open **Control → Connectors → iPhone** and choose **Check iCloud delivery**. On the phone, tap **Check for Mac**. |
+| The phone shows a code but the Mac hasn’t replied | The phone shows its code while asking. Check both updates and the connection. If the phone says it couldn’t send, tap **Connect** again. If the request is waiting, choose **Pair** on the Mac only if both codes match. [Pairing help](docs/ios-device-pairing.md) |
+| A message or decision is still waiting | Follow the step in Chat or **Settings → Connection**. If Chat offers **Get the Mac update**, open NativeAgent 0.6.31 on the awake, online Mac. Leave the saved message in place. Check the original request on the Mac before repeating an action. **Saved from an earlier pairing** stays with that pairing. [Moving Macs](docs/ios-device-pairing.md#move-to-another-mac) |
+| Replies appear as text only | Check **Quiet mode** on the Mac. For text chats, turn on **Speak chat replies** on the phone. For speech, the Apple voice chosen on your Mac must also be installed on the phone. [Voice help](docs/mobile_companion.md#the-voice-key) |
+| A phone alert is missing | Check notification settings and Focus, then look at [Recent pushes](docs/apns-push.md#delivery-evidence). |
+| The agent can’t use a Mac app | Check **Control → Trust → macOS grants** and the app’s Read and Write controls. [Trust](docs/SETTINGS.md#mac--control--trust) · [Chrome setup](Extensions/NativeAgentChrome/README.md) |
+| A service won’t connect | Check that service in **Control → Connectors**. [Settings](docs/SETTINGS.md#mac--control--connectors) |
 
 ## Report a problem
 
-Include the Mac app version and build, phone build if involved, OS version,
-the steps leading to the problem, and the observed outcome. The Mac
-`NativeAgentEngine` supplies Doctor through `DoctorFacade`. Settings'
-**About** readout supplies build identity. Share only the relevant, redacted
-details. [Bug or support issue](https://github.com/embwl0x/native-agent/issues/new/choose)
+Include the steps, what happened, OS versions and the version and build of each app
+involved. On the Mac, **Control → Settings → About → Copy build identity** copies
+the build details. Check **Diagnostics** for relevant findings.
 
-Use the [Security Policy](SECURITY.md) for private vulnerability reports.
-For local removal and retained external copies, see
-[Privacy and deletion](PRIVACY.md#retention-and-deletion).
+[Open a support issue](https://github.com/embwl0x/native-agent/issues/new/choose)
+with private details removed. Leave out credentials, pairing codes, chat text and
+personal files. Follow the [Security Policy](SECURITY.md) to report vulnerabilities
+privately. [Privacy and deletion](PRIVACY.md#retention-and-deletion)

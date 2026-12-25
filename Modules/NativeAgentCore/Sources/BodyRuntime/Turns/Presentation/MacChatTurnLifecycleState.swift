@@ -48,6 +48,7 @@ public struct MacChatTurnLifecycleInput: Sendable, Equatable {
         case activity(MacChatTurnActivity)
         case streamProgress(accumulatedUTF16Length: Int)
         case moved(TurnCallWriting?)
+        case thinking
         case replyTextSettled(Bool)
         case retrying(action: String?)
         case waiting(action: String?)

@@ -2,10 +2,12 @@ import AppKit
 import SwiftUI
 import Observation
 import NativeAgentShared
-// Blueprint: | `ProtectedFaceEntry.swift` | Credential-sheet content appears only after its actual window is excluded by the body |
+// Blueprint: | `ProtectedFaceEntry.swift` | Credential-sheet content appears only after its actual window is excluded by the body; until then `ProtectingRoom` says whose window it is, that it is being protected, and Cancel, and holds no input |
 
 struct ProtectedFaceEntry<Content: View>: View {
     private final class WindowRef { weak var window: NSWindow? }
+    private let name: String?
+    private let cancel: (() -> Void)?
     private let content: () -> Content
     @State private var ready = false
     @State private var failure: String?
@@ -13,7 +15,11 @@ struct ProtectedFaceEntry<Content: View>: View {
     @State private var entryID = UUID()
     @State private var host = WindowRef()
 
-    init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
+    init(name: String? = nil, cancel: (() -> Void)? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.name = name
+        self.cancel = cancel
+        self.content = content
+    }
 
     var body: some View {
         ZStack {
@@ -25,7 +31,7 @@ struct ProtectedFaceEntry<Content: View>: View {
                     .textSelection(.enabled)
                     .padding(NativeAgentSpacing.xl)
             }
-            else { ShellLoadingState(text: "Protecting credential entry…").padding(NativeAgentSpacing.xl) }
+            else { ProtectingRoom(name: name, cancel: cancel) }
         }
         .macFaceStyle()
         .background(ProtectedEntryWindow { window in protect(window) })
@@ -57,6 +63,22 @@ struct ProtectedFaceEntry<Content: View>: View {
             } catch is CancellationError { return }
             catch { failure = "I couldn't protect credential entry. " + error.localizedDescription }
         }
+    }
+}
+
+struct ProtectingRoom: View {
+    let name: String?
+    let cancel: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+            if let name { Text(name).font(ShellType.labelSemibold) }
+            ShellLoadingState(text: "Protecting this window…")
+            if let cancel {
+                Button("Cancel", action: cancel).buttonStyle(.shellPlain).font(ShellType.label).keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(NativeAgentSpacing.xl)
     }
 }
 

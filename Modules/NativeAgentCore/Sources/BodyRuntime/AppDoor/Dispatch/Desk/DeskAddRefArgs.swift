@@ -16,7 +16,7 @@ struct DeskAddRefArgs: DoorArgs {
     static let checksField = DoorFieldDescriptor.string("checks", "gh_pr: optional CI checks summary.")
     static let urlField = DoorFieldDescriptor.string("url", "url: the URL.")
     static let nameField = DoorFieldDescriptor.string("name", "agent: agent name.")
-    static let handoffIDField = DoorFieldDescriptor.string("handoff_id", "agent: optional handoff id.")
+    static let handoffIDField = DoorFieldDescriptor.string("handoff_id", "agent: ask ID from agent.jobs with name=agent and session_id.")
     static let sessionIDField = DoorFieldDescriptor.string("session_id", "agent: optional session id.")
     static let idField = DoorFieldDescriptor.string("id", "approval/trace: the id.")
     static let traceKindField = DoorFieldDescriptor.string("trace_kind", "trace: optional trace kind.")
@@ -33,7 +33,7 @@ struct DeskAddRefArgs: DoorArgs {
     let fields: [String: JSONValue]
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        handle = try door.string(DeskUpdateItemArgs.handleField)!
+        handle = try door.thingID(DeskUpdateItemArgs.handleField)!
         refKind = try door.string(Self.refKindField)!
         var fields: [String: JSONValue] = [:]
         for field in Self.doorFields where field.name != DeskUpdateItemArgs.handleField.name && field.name != Self.refKindField.name {

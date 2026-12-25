@@ -16,7 +16,7 @@ extension ToolDispatcher {
             return try await impl_trusted_file_mutation(turn: turn, invocation: invocation, tool: tool, input: input)
         } catch {
             guard let need = fileOpsNeedEnvelope(invocation: invocation,
-                tool: tool, mode: .write, path: input.path, error: error
+                mode: .write, path: input.path, error: error
             ) else { throw error }
             return need
         }
@@ -57,7 +57,7 @@ extension ToolDispatcher {
             attachmentInput["path"] = .string(url.path)
             return try LocalConnectorActions.saveAttachment(attachment, input: attachmentInput, ctx: ctx)
         }
-        guard let result = LocalConnectorActions.fileSystemDefault.run(
+        guard let result = await LocalConnectorActions.fileSystemDefault.run(
             tool,
             input: wire,
             ctx: ctx

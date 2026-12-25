@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import PersistenceCore
 import NativeAgentCore
@@ -9,6 +10,7 @@ public struct LLMUsage: Sendable, Equatable {
     public var additiveInputCounters: Bool
     public var inputTokens: Int?
     public var outputTokens: Int?
+    public var reasoningOutputTokens: Int?
     public var cacheReadInputTokens: Int?
     public var cacheCreationInputTokens: Int?
     public var cacheWriteInputTokens: Int?
@@ -20,6 +22,7 @@ public struct LLMUsage: Sendable, Equatable {
     public init(
         inputTokens: Int? = nil,
         outputTokens: Int? = nil,
+        reasoningOutputTokens: Int? = nil,
         cacheReadInputTokens: Int? = nil,
         cacheCreationInputTokens: Int? = nil,
         cacheWriteInputTokens: Int? = nil,
@@ -34,6 +37,7 @@ public struct LLMUsage: Sendable, Equatable {
         self.additiveInputCounters = additiveInputCounters
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
+        self.reasoningOutputTokens = reasoningOutputTokens
         self.cacheReadInputTokens = cacheReadInputTokens
         self.cacheCreationInputTokens = cacheCreationInputTokens
         self.cacheWriteInputTokens = cacheWriteInputTokens
@@ -42,7 +46,7 @@ public struct LLMUsage: Sendable, Equatable {
     }
 
     public var isEmpty: Bool {
-        inputTokens == nil && outputTokens == nil
+        inputTokens == nil && outputTokens == nil && reasoningOutputTokens == nil
             && cacheReadInputTokens == nil && cacheCreationInputTokens == nil
             && cacheWriteInputTokens == nil && cacheWrite30mInputTokens == nil && cacheWrite12hInputTokens == nil
             && cacheWrite5mInputTokens == nil && cacheWrite1hInputTokens == nil
@@ -58,6 +62,7 @@ public struct LLMUsage: Sendable, Equatable {
     }
 
     static func intValue(_ raw: Any?) -> Int? {
+        if let number = raw as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
         if let i = raw as? Int, i >= 0 { return i }
         if let d = raw as? Double, d.isFinite, d >= 0 { return Int(exactly: d) }
         return nil
@@ -69,6 +74,7 @@ public struct LLMUsage: Sendable, Equatable {
         return LLMUsage(
             inputTokens: intValue(obj["input_tokens"]),
             outputTokens: intValue(obj["output_tokens"]),
+            reasoningOutputTokens: intValue((obj["output_tokens_details"] as? [String: Any])?["thinking_tokens"]),
             cacheReadInputTokens: intValue(obj["cache_read_input_tokens"]),
             cacheCreationInputTokens: intValue(obj["cache_creation_input_tokens"]),
             cacheWrite5mInputTokens: intValue(created?["ephemeral_5m_input_tokens"]),
@@ -84,6 +90,7 @@ public struct LLMUsage: Sendable, Equatable {
         return LLMUsage(
             inputTokens: intValue(obj["input_tokens"]),
             outputTokens: intValue(obj["output_tokens"]),
+            reasoningOutputTokens: intValue((obj["output_tokens_details"] as? [String: Any])?["reasoning_tokens"]),
             cacheReadInputTokens: intValue(details?["cached_tokens"]),
             cacheWriteInputTokens: intValue(details?["cache_write_tokens"]),
             cacheWrite30mInputTokens: intValue(writes?["ttl_30m_tokens"]),
@@ -97,6 +104,7 @@ public struct LLMUsage: Sendable, Equatable {
         return LLMUsage(
             inputTokens: intValue(obj["prompt_tokens"]),
             outputTokens: intValue(obj["completion_tokens"]),
+            reasoningOutputTokens: intValue((obj["completion_tokens_details"] as? [String: Any])?["reasoning_tokens"]),
             cacheReadInputTokens: intValue(details?["cached_tokens"]),
             cacheCreationInputTokens: nil,
             cacheWriteInputTokens: intValue(details?["cache_write_tokens"])
@@ -119,6 +127,7 @@ public struct LLMUsage: Sendable, Equatable {
         additiveInputCounters = additiveInputCounters || other.additiveInputCounters
         if let v = other.inputTokens { inputTokens = v }
         if let v = other.outputTokens { outputTokens = v }
+        if let v = other.reasoningOutputTokens { reasoningOutputTokens = v }
         if let v = other.cacheReadInputTokens { cacheReadInputTokens = v }
         if let v = other.cacheCreationInputTokens { cacheCreationInputTokens = v }
         if let v = other.cacheWriteInputTokens { cacheWriteInputTokens = v }

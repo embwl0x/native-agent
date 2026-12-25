@@ -68,34 +68,31 @@ enum EngineDaySense {
     }
 
     private static func calendarWords(dataRoot: URL, start: Date) async throws -> String? {
-        guard try await calendarAllowed(dataRoot: dataRoot),
-              let tomorrow = calendar.date(byAdding: .day, value: 1, to: start) else { return nil }
+        guard let tomorrow = calendar.dateInterval(of: .day, for: start)?.end else { throw CocoaError(.formatting) }
+        let clock = formatter("HH:mm"), now = Date()
         var remaining = 6
         var days: [String] = []
-        for (label, date) in [("today", start), ("tomorrow", tomorrow)] {
+        for (label, date) in [("today", start), ("Tomorrow", tomorrow)] {
             guard remaining > 0 else { break }
-            try Task.checkCancellation()
-            guard try await calendarAllowed(dataRoot: dataRoot) else { return nil }
-            var words: [String] = []
-            let result = try await LocalPIMConnectorActions.calendarListUpcoming(input: [
-                "day": .string(dayKey(date)), "limit": .int(Int64(remaining))
-            ], titlesOnly: true, handsBack: true, includesNextEntry: false)
-            guard case .array(let events)? = result.objectValue?["events"] else {
-                throw CocoaError(.fileReadNoPermission)
+            guard try await calendarAllowed(dataRoot: dataRoot),
+                  let agenda = try await DayAgenda.read(on: date, now: now) else { return nil }
+            let shown = agenda.scheduled.prefix(remaining)
+            let closed = agenda.closed.prefix(remaining - shown.count)
+            remaining -= shown.count + closed.count
+            var words = shown.map { row -> String in
+                let event = row.facts
+                let title = TodayWords.bounded(event.title, limit: 120)
+                guard !event.allDay, let at = event.start else { return title }
+                return (at < date ? "cont." : clock.string(from: at)) + " " + title
             }
-            for event in events.prefix(remaining) {
-                guard let row = event.objectValue, let title = row["title"]?.stringValue else { continue }
-                if row["allDay"] == .bool(true) {
-                    if !words.contains(title) { words.append(title) }
-                } else if let raw = row["startAt"]?.stringValue,
-                          let date = ISO8601DateFormatter().date(from: raw) {
-                    let timed = formatter("HH:mm").string(from: date) + " " + title
-                    if !words.contains(timed) { words.append(timed) }
-                }
+            for row in closed {
+                let state = row.phase == .canceled ? "canceled" : "ended"
+                words.append(state + " " + TodayWords.bounded(row.facts.title, limit: 120))
             }
-            remaining -= words.count
-            days.append(label + ": " + (words.isEmpty ? "nothing scheduled" : words.joined(separator: ", ")))
+            let more = agenda.scheduled.count + agenda.closed.count - shown.count - closed.count
+            let rest = more > 0 ? " (+\(more))" : ""
+            days.append(label + ": " + (words.isEmpty ? "none" : words.joined(separator: ", ")) + rest)
         }
-        return days.isEmpty ? nil : " On the calendar " + days.joined(separator: "; ") + "."
+        return " Apple Calendar " + days.joined(separator: ". ") + "."
     }
 }

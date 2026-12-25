@@ -5,10 +5,6 @@ import PersistenceCore
 // Blueprint: | `AppToolExecutor+BrowserSetup.swift` | Chrome status and platform runner |
 
 extension AppToolExecutor {
-    public static func providerAlias(for name: String) -> String {
-        name.replacingOccurrences(of: ".", with: "_")
-    }
-
     public static func defaultBrowserActionRunner(
         actionId: String,
         dryRun: Bool,
@@ -31,7 +27,7 @@ extension AppToolExecutor {
                 tabs.merge(await chrome().setupConnectionStatus(context: context).diagnostics) { current, _ in current }
                 tabs["note"] = tabs["extension_connected"] == .bool(true)
                     ? .string("The extension is connected. These tabs are the agent's in the NativeAgent group; tabs outside it are the user's own.")
-                    : .string("The extension is disconnected. These are the agent's last seen tabs; their current ownership is unverified.")
+                    : .string("Last seen only. Ownership unverified. " + BrowserConnectionMirror.guidance)
                 return .object(tabs)
             }
             var result: [String: JSONValue] = [:]
@@ -68,7 +64,7 @@ extension AppToolExecutor {
         case .extensionNotLoaded: connection = "not_yet_connected"
         }
         return [
-            "next": state == .extensionNotLoaded ? .string("app chrome.setup") : .null,
+            "next": state == .extensionNotLoaded && ChromeExtensionFolder.setupIssue == nil ? .string("app chrome.setup") : .null,
             "connection": .string(connection),
             "connected": .bool(state == .connected),
             "chrome_control_enabled": .bool(enabled),

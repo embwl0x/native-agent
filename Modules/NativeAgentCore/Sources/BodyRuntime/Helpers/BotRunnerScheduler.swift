@@ -56,10 +56,10 @@ public actor BotRunnerScheduler {
     public func effectiveSchedule() async throws -> BotSchedule {
         let unattended = await unattendedRefusal() == nil
         let bots = try definitions.list()
-        let times = try await OneClock.at(dataRoot).times(owner: Self.clockOwner)
+        let times = try await declaredTimes(OneClock.at(dataRoot))
         let dates = bots.compactMap { bot -> (UUID, Date)? in
             guard unattended, bot.automaticHold == nil, inFlight[bot.id] == nil,
-                  let time = times.first(where: { $0.id == Self.timeID(bot.id) }),
+                  let time = times[Self.timeID(bot.id)],
                   bot.automaticUntil.map({ time.next < $0 }) ?? true else { return nil }
             return (bot.id, time.next)
         }
@@ -116,17 +116,22 @@ public actor BotRunnerScheduler {
     }
 
 
+    private func declaredTimes(_ clock: OneClock) async throws -> [String: OneClock.Time] {
+        let times = try await clock.times(owner: Self.clockOwner)
+        return Dictionary(times.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
     private func declareTimes() async {
         let clock = OneClock.at(dataRoot)
         do {
-            let bots = try definitions.list()
-            let declared = try await clock.times(owner: Self.clockOwner)
-            var wanted: Set<String> = []
-            for bot in bots where bot.automaticHold == nil && bot.deleted != true && bot.cadence != .manual {
+            let read = try definitions.read()
+            let declared = try await declaredTimes(clock)
+            var wanted = Set(read.unread.map(Self.timeID))
+            for bot in read.definitions where bot.automaticHold == nil && bot.deleted != true && bot.cadence != .manual {
                 let id = Self.timeID(bot.id)
                 wanted.insert(id)
                 let rhythm = Self.rhythm(bot.cadence)
-                if declared.contains(where: { $0.id == id && $0.rhythm == rhythm }) { continue }
+                if let saved = declared[id], saved.rhythm == rhythm { continue }
                 do {
                     let zone = TimeZone.current
                     let next = try StandingBotsDisk.nextOccurrence(bot, after: Date(), zone: zone)
@@ -135,22 +140,21 @@ public actor BotRunnerScheduler {
                     try recordMissed(bot.id, due: Date(), reason: .blocked, detail: "Its clock declaration failed: \(error)")
                 }
             }
-            for time in declared where !wanted.contains(time.id) { try await clock.withdraw(time.id) }
-            await RepairOwed.settle(dataRoot, operation: "helper:declarations",
-                                   evidence: .init(source: "clock", id: Self.clockOwner)).value
+            for id in declared.keys where !wanted.contains(id) { try await clock.withdraw(id) }
         } catch {
-            await failed(operation: "helper:declarations", error: error)
+            nativeLog("[helpers] their times could not be declared: %@", error.localizedDescription)
         }
     }
 
     private func deliver(_ time: OneClock.Time, occurrence due: Date) async throws {
         guard let id = UUID(uuidString: String(time.id.dropFirst(Self.clockOwner.count + 1))) else {
-            await failed(operation: "helper:occurrence:" + time.id,
-                         error: StandingBotsError.corruptStore("Invalid helper clock identity \(time.id)"))
+            nativeLog("[helpers] %@ names no helper; its occurrence was dropped", time.id)
             return
         }
         let run = StableHash.sha256UUID(utf8: time.id + "@" + String(due.timeIntervalSince1970))
-        guard let bot = try definitions.list().first(where: { $0.id == id }), bot.deleted != true, bot.cadence != .manual, !bot.paused else {
+        let saved: BotDefinition?
+        do { saved = try definitions.get(id) } catch StandingBotsError.notFound { saved = nil }
+        guard let bot = saved, bot.deleted != true, bot.cadence != .manual, !bot.paused else {
             await declareTimes()
             return
         }
@@ -170,9 +174,9 @@ public actor BotRunnerScheduler {
         guard ended || current.automaticHold == nil, current.deleted != true, current.briefAgentWhen != nil else { return }
         let owner = "bot:" + id.uuidString
         let name = TurnSecretRedactor.redactDisplayText(String(bot.name.prefix(60)))
-        let words = "Private helper \(name) missed its \(ISO8601DateFormatter().string(from: due)) check (\(gap.reason.words))."
+        let words = "Private helper \(name) missed its \(NativeTimestampFormat.plainZulu(due)) check (\(gap.reason.words))."
         try await Attention.postChecked(Happening(.returned, subject: owner, door: owner, words: words,
-            once: "helper-missed:" + run.uuidString), dataRoot: dataRoot)
+            once: "helper-missed:" + run.uuidString, whose: []), dataRoot: dataRoot)
     }
 
     private func scheduledRun(_ id: UUID, due: Date, run: UUID) async throws {
@@ -200,7 +204,7 @@ public actor BotRunnerScheduler {
                     try recordMissed(id, due: due, reason: .notRun)
                 }
                 return true
-            } catch { return await rejected(id, due: due, error: error) }
+            } catch { return rejected(id, due: due, error: error) }
         }
         inFlight[id] = task
         if await task.value { return }
@@ -215,10 +219,11 @@ public actor BotRunnerScheduler {
 
     private func runRequests() async {
         do {
-            let bots = try definitions.list()
-            for (id, request) in try queue.pending() where inFlight[id] == nil {
+            let read = try definitions.read()
+            let active = Set(read.definitions.lazy.filter { $0.deleted != true }.map(\.id))
+            for (id, request) in try queue.pending() where inFlight[id] == nil && !read.unread.contains(id) {
                 let requestID = request.runID
-                guard bots.contains(where: { $0.id == id }) else {
+                guard active.contains(id) else {
                     try queue.rejectPending(bot: id, requestID: requestID,
                         detail: "This helper is deleted or unavailable in the checked definition list. No helper turn ran.")
                     continue
@@ -245,13 +250,11 @@ public actor BotRunnerScheduler {
                             try await completed(entry)
                         }
                         return true
-                    } catch { return await rejected(id, due: Date(), error: error) }
+                    } catch { return rejected(id, due: Date(), error: error) }
                 }
             }
-            await RepairOwed.settle(dataRoot, operation: "helper:requests",
-                                   evidence: .init(source: "helper-queue", id: disk.root.appendingPathComponent("run-queue.json").path)).value
         } catch {
-            await failed(operation: "helper:requests", error: error)
+            nativeLog("[helpers] waiting requests could not be started: %@", error.localizedDescription)
         }
     }
 
@@ -299,7 +302,7 @@ public actor BotRunnerScheduler {
         }
     }
 
-    private func rejected(_ id: UUID, due: Date, error: Error) async -> Bool {
+    private func rejected(_ id: UUID, due: Date, error: Error) -> Bool {
         guard !(error is CancellationError) else { return false }
         do {
             switch error {
@@ -308,20 +311,12 @@ public actor BotRunnerScheduler {
             case BotRunnerError.dailySpendLimit: try recordMissed(id, due: due, reason: .overBudget)
             default: try recordMissed(id, due: due, reason: .blocked, detail: String(describing: error))
             }
-            await RepairOwed.settle(dataRoot, operation: "helper:outcome:" + id.uuidString,
-                                   evidence: .init(source: "helper-missed", id: id.uuidString)).value
             return true
         } catch let recordingError {
-            await failed(operation: "helper:outcome:" + id.uuidString,
-                         error: StandingBotsError.corruptStore("Could not record \(error): \(recordingError)"))
+            nativeLog("[helpers] %@'s check ended with %@, which could not be recorded: %@", id.uuidString, String(describing: error),
+                      recordingError.localizedDescription)
             return false
         }
-    }
-
-    private func failed(operation: String, error: any Error) async {
-        await RepairOwed.owe(dataRoot, id: operation, kind: .run, operation: operation, owner: disk.root.path,
-                             words: "The helper scheduler could not complete \(operation): \(error.localizedDescription)",
-                             lever: "Repair the helper definitions, queue or missed-runs.json in \(disk.root.path), then reopen NativeAgent.").value
     }
 
     private func finished(_ id: UUID) {

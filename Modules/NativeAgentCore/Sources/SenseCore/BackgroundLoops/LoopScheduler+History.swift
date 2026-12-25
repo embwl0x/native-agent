@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
@@ -11,19 +12,9 @@ extension LoopScheduler {
     }
 
     internal func loadPersistedStateIfNeeded() async {
-        if persistedStateLoaded { return }
-        let load: Task<PersistedLoopState, Never>
-        if let inFlight = persistedStateLoad {
-            load = inFlight
-        } else {
-            let path = loopStatePath
-            load = Task { await Self.readLoopState(path) }
-            persistedStateLoad = load
-        }
-        let loaded = await load.value
         guard !persistedStateLoaded else { return }
         persistedStateLoaded = true
-        persistedStateLoad = nil
+        let loaded = readLoopState()
         for (id, date) in loaded.runs where persistedLastRun[id] == nil {
             persistedLastRun[id] = date
         }
@@ -40,23 +31,13 @@ extension LoopScheduler {
         }
     }
 
+    private var loopState: Kept<[String: JSONValue]> { .at(loopStatePath, empty: [:], form: .object(pretty: true)) }
 
-    package static func readLoopState(
-        _ path: URL
-    ) async -> PersistedLoopState {
-        let value: JSONValue
-        do {
-            value = try await DurableFiles.readJSON(path, ifMissing: .object([:]))
-        } catch {
+    private func readLoopState() -> PersistedLoopState {
+        let root: [String: JSONValue]
+        do { root = try loopState.read() } catch {
             nativeLog("BackgroundLoops: loop state unreadable, starting with no run history: %@", "\(error)")
             return ([:], [:], [:], "Loop run history unreadable: \(error.localizedDescription)")
-        }
-        return decodeLoopState(value)
-    }
-
-    package static func decodeLoopState(_ value: JSONValue) -> PersistedLoopState {
-        guard case .object(let root) = value else {
-            return ([:], [:], [:], "Loop run history is not a JSON object")
         }
         var damaged: [String] = []
         func stamps(_ key: String) -> [String: Date] {
@@ -100,33 +81,21 @@ extension LoopScheduler {
 
     internal func flushLoopState() async {
         lastDurableFlushAt = Date()
-        let snapshot = JSONValue.object([
-            "version": .string("1"),
-            "loops": .object(persistedLastRun.mapValues { .string(NativeTimestampFormat.plainZulu($0)) }),
-            "completions": .object(persistedLastCompleted.mapValues { .string(NativeTimestampFormat.plainZulu($0)) }),
-            "firstSeen": .object(persistedFirstSeen.mapValues { .string(NativeTimestampFormat.plainZulu($0)) }),
-        ])
-        let previous = persistedStateWrite
-        let write = Task {
-            await previous?.value
-            do {
-                let stored = try await DurableFiles.readJSON(loopStatePath, ifMissing: .null)
-                if stored != snapshot {
-                    try await DurableFiles.writeJSON(snapshot, to: loopStatePath)
-                }
-                consecutiveFailures[Self.loopStateReceiptId] = 0
-            } catch {
-                lastDurableFlushAt = nil
-                FileHandle.standardError.write(Data(
-                    "BackgroundLoops: failed to persist loop run state: \(error)\n".utf8
-                ))
-                await appendFailureReceipt(loopId: Self.loopStateReceiptId,
-                    error: "Loop run history could not be saved: \(error.localizedDescription)")
-                consecutiveFailures[Self.loopStateReceiptId, default: 0] += 1
-            }
+        func stamps(_ dates: [String: Date]) -> JSONValue { .object(dates.mapValues { .string(NativeTimestampFormat.plainZulu($0)) }) }
+        let snapshot = ["version": .string("1"), "loops": stamps(persistedLastRun),
+                        "completions": stamps(persistedLastCompleted), "firstSeen": stamps(persistedFirstSeen)]
+        do {
+            try loopState.edit(.startOver) { $0 = snapshot }
+            consecutiveFailures[Self.loopStateReceiptId] = 0
+        } catch {
+            lastDurableFlushAt = nil
+            FileHandle.standardError.write(Data(
+                "BackgroundLoops: failed to persist loop run state: \(error)\n".utf8
+            ))
+            await appendFailureReceipt(loopId: Self.loopStateReceiptId,
+                error: "Loop run history could not be saved: \(error.localizedDescription)")
+            consecutiveFailures[Self.loopStateReceiptId, default: 0] += 1
         }
-        persistedStateWrite = write
-        await write.value
     }
 
     internal func recordDurableRun(loopId: String, at date: Date) async {
@@ -158,8 +127,12 @@ extension LoopScheduler {
             return
         }
         beatReading.rings[pulse.organ] = Self.ring(beatReading.rings[pulse.organ] ?? [], adding: BeatSample(id: id, pulse: pulse))
-        if let last = recordedBeats[pulse.organ], last.row == detail.row, (0..<3_600).contains(pulse.at.timeIntervalSince(last.at)) { return }
-        recordedBeats[pulse.organ] = detail
+        tellBody()
+        if let last = recordedBeats[pulse.organ] {
+            if last.outcome == .nothing, pulse.outcome == .nothing { return }
+            if last.detail.row == detail.row, (0..<3_600).contains(pulse.at.timeIntervalSince(last.detail.at)) { return }
+        }
+        recordedBeats[pulse.organ] = (pulse.outcome, detail)
         pendingBeats.append(detail)
         if beatWrite == nil {
             beatWrite = Task {
@@ -167,12 +140,14 @@ extension LoopScheduler {
                 while !pendingBeats.isEmpty {
                     let batch = pendingBeats
                     pendingBeats = []
-                    for detail in batch {
-                        do {
-                            try await ExperienceStore.at(dataRoot).note([detail])
-                        } catch {
-                            nativeLog("BackgroundLoops: organ beat could not be recorded: %@", error.localizedDescription)
+                    do {
+                        try await ExperienceStore.at(dataRoot).note(batch)
+                    } catch {
+                        for detail in batch {
+                            let organ = String(detail.subject.dropFirst("organ:".count))
+                            if recordedBeats[organ]?.detail.once == detail.once { recordedBeats[organ] = nil }
                         }
+                        nativeLog("BackgroundLoops: organ beats could not be recorded: %@", error.localizedDescription)
                     }
                 }
                 beatWrite = nil
@@ -189,7 +164,14 @@ extension LoopScheduler {
 
     func organRecords() async throws -> (records: [OrganRecord], unreadable: [String: String]) {
         if !beatReading.loaded {
-            let details = try await ExperienceStore.at(dataRoot).details(.init(sources: ["body"], kinds: ["beat"]))
+            let details = try await ExperienceStore.at(dataRoot).reading { db in
+                try Row.fetchAll(db, sql: """
+                    SELECT \(ExperienceStore.detailColumns) FROM detail WHERE seq IN (
+                        SELECT seq FROM (SELECT seq, row_number() OVER (PARTITION BY subject ORDER BY seq DESC) AS newest
+                                         FROM detail WHERE source = 'body' AND kind = 'beat') WHERE newest <= ?
+                    ) ORDER BY seq
+                    """, arguments: [OrganRecord.capacity]).map(ExperienceStore.Detail.init(row:))
+            }
             if !beatReading.loaded {
                 let live = beatReading.rings
                 let liveIDs = Set(live.values.flatMap { $0.compactMap(\.id) })

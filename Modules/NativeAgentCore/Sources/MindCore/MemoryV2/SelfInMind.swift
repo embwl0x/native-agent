@@ -1,9 +1,10 @@
 import Foundation
+import DeskCore
 import NativeAgentShared
-// Blueprint: | `SelfInMind.swift` | `SelfInMind`: the parts of itself the agent holds in mind, their blocks and their reconciliation |
+// Blueprint: | `SelfInMind.swift` | `SelfInMind`: the parts of itself the agent holds in mind, their blocks (`TextPassages`) and their reconciliation |
 
 public enum SelfInMind {
-    public static let canonical = "canonical"
+    public static let canonical = PersonaCompiler.canonical
     public static let documents = ["SOUL", "VOICE", "GROWTH", "MEMORY", "AGENTS", "USER"]
     public static let changed = Notification.Name("com.nativeagent.self.changed")
     public static let surfacePrefix = "surface:"
@@ -81,47 +82,19 @@ public enum SelfInMind {
         }
     }
 
-    public static func blocks(_ text: String) -> [String] {
-        var blocks: [String] = []
-        var block = ""
-        var line = ""
-        var hasWords = false
-        var inGap = false
-        func take(_ line: String) {
-            let blank = line.allSatisfy(\.isWhitespace)
-            if !blank, hasWords, inGap {
-                blocks.append(block)
-                block = ""
-                hasWords = false
-                inGap = false
-            }
-            block += line
-            if blank { inGap = hasWords } else { hasWords = true }
-        }
-        for character in text {
-            line.append(character)
-            if character.isNewline {
-                take(line)
-                line = ""
-            }
-        }
-        if !line.isEmpty { take(line) }
-        if !block.isEmpty { blocks.append(block) }
-        return blocks
-    }
+    public static func blocks(_ text: String) -> [String] { TextPassages.of(text) }
 
     public static func reconcile(present: [Part], blocks: [String], leaving: Set<String> = []) -> Reconciled {
         var waiting: [String: [Part]] = [:]
-        for part in present.sorted(by: { $0.position < $1.position }) where !leaving.contains(part.id) {
+        for part in present.sorted(by: { $0.position < $1.position }).reversed() where !leaving.contains(part.id) {
             waiting[words(part.text), default: []].append(part)
         }
         var kept: [Reconciled.Kept] = []
         var arrived: [Reconciled.Arrived] = []
         for (position, block) in blocks.enumerated() {
             let key = words(block)
-            if var same = waiting[key], !same.isEmpty {
-                kept.append(.init(part: same.removeFirst(), position: position, text: block))
-                waiting[key] = same
+            if let part = waiting[key]?.popLast() {
+                kept.append(.init(part: part, position: position, text: block))
             } else {
                 arrived.append(.init(position: position, text: block))
             }

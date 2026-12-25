@@ -26,7 +26,7 @@ public enum DoctorProviderPathReading {
         }).sorted()
         if !needsSignIn.isEmpty {
             let controls = providers.filter { needsSignIn.contains($0.provider_id) }.map {
-                "Providers → Accounts or Add a provider → \($0.shownName) → " + ($0.auth_modes.contains("api_key") ? "Add key" : "Sign in")
+                "Providers → Accounts → \($0.shownName) → " + ($0.auth_modes.contains("api_key") ? "Add key" : "Sign in")
             }.sorted()
             return (.configurationIssue(CheckResult(source: "Providers accounts: " + needsSignIn.joined(separator: ", "),
                 id: "live.providers", title: "Providers and OAuth", status: "warn",
@@ -39,7 +39,7 @@ public enum DoctorProviderPathReading {
             return (.unhealthy(notice), providers)
         }
         guard let providerID = turn?.runtime?.providerID ?? turn?.admission?.provider
-                ?? ProviderRoutingSurfaceLookup.value(routing.activeProviders, surface) else {
+                ?? routing.provider(for: surface) else {
             return (.unhealthy("No usable provider is configured for the active path."), providers)
         }
         guard let provider = providers.first(where: { $0.provider_id == providerID }) else {

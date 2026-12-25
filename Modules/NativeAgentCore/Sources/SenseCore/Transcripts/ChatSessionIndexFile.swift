@@ -1,7 +1,6 @@
 import Synchronization
 import Foundation
 import NativeAgentCore
-import Darwin
 import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `ChatSessionIndexFile.swift` | `recordContinuityParticipant`, `recordConversationChange`: Durable index and continuity transactions |
@@ -35,9 +34,14 @@ public enum ChatSessionIndexFileError: Error, LocalizedError, Sendable, Equatabl
 }
 
 public enum ChatSessionIndexFile {
+    public struct DidChange: NotificationCenter.AsyncMessage {
+        public typealias Subject = NSObject
+        public init() {}
+    }
+
     @concurrent public static func ensureSession(
         id: String, title: String, source: String, sourceKey: String, kind: ChatThreadKind,
-        dataRoot: URL, context: String,
+        dataRoot: URL,
         commitBinding: @Sendable () async throws -> Void = {}
     ) async throws {
         let path = dataRoot.appendingPathComponent("chat/sessions.json")
@@ -64,7 +68,6 @@ public enum ChatSessionIndexFile {
                 try write(rows, to: path)
                 throw error
             }
-            ChatSessionRetention.enforceBestEffort(dataRoot: dataRoot, rows: rows, now: Date(), context: context)
         }
     }
 
@@ -87,6 +90,7 @@ public enum ChatSessionIndexFile {
             let key = path.standardizedFileURL.path
             snapshotCache.withLock { $0.removeValue(forKey: key) }
         }
+        NotificationCenter.default.post(DidChange())
     }
 
     public struct Snapshot: Sendable {
@@ -171,9 +175,7 @@ public enum ChatSessionIndexFile {
     public static let acknowledgedTranscriptKey = "acknowledgedTranscriptVersion"
 
     public static func transcriptVersion(at path: URL) -> JSONValue? {
-        var info = stat()
-        guard unsafe lstat(path.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return transcriptVersion(SnapshotTailOpLog.FileStamp(info))
+        ContactThread.regularFileRevision(at: path).map { transcriptVersion($0) }
     }
 
     package static func transcriptVersion(_ stamp: SnapshotTailOpLog.FileStamp) -> JSONValue {
@@ -204,7 +206,7 @@ public enum ChatSessionIndexFile {
         row["lastConversationGeneration"] = .int(generation)
     }
     public static func loadObjectRowsForMutation(at path: URL) throws -> [[String: JSONValue]] {
-        try readObjectRows(at: path) ?? []
+        try snapshot(at: path).rows
     }
 
     package static func readSessionsReportingInvalidRows(at path: URL) throws -> (sessions: [ChatSession], hasInvalidRows: Bool) {
@@ -265,10 +267,10 @@ public enum ChatSessionIndexFile {
 
     package static func recordMessage(
         sessionId: String, role normalizedRole: String, source: String, sourceKey: String?, kind: ChatThreadKind?, ownedSessionID: String?,
-        timestamp: String, syncedAt: String, preview: String, stamp: TranscriptRowStamp,
+        timestamp: String, syncedAt: String,
         title: String?, continuityParticipant: String?, continuityScope: String?,
-        dataRoot: URL, messagesPath: URL, countMessages: @escaping @Sendable (URL) throws -> Int,
-        clock retentionClock: @escaping @Sendable () -> Date
+        dataRoot: URL, messagesPath: URL,
+        readMessages: @Sendable (URL) async throws -> (count: Int, preview: String, stamp: TranscriptRowStamp?)
     ) async throws {
         let sessionsPath = dataRoot.appendingPathComponent("chat/sessions.json")
         try await DurableFiles.withFileLock(sessionsPath) {
@@ -277,26 +279,23 @@ public enum ChatSessionIndexFile {
                 $0["id"] == .string(sessionId) && $0["continuityParticipant"] != nil
             }
             let snapshot = try await DurableFiles.withFileLock(messagesPath) {
-                let count = try countMessages(messagesPath)
+                let (count, preview, stamp) = try await readMessages(messagesPath)
                 var verifiedOpening = false
                 if needsOpeningProof, normalizedRole == "user", count > 1, let continuityParticipant {
-                    let (transcript, report) = try await DurableFiles.readJSONLReporting(messagesPath)
-                    let users = transcript.filter {
-                        guard case .object(let fields) = $0 else { return false }
-                        return fields["role"] == .string("user")
-                    }
-                    verifiedOpening = report.isClean && transcript.count == count && users.count == 1 && transcript.allSatisfy {
-                        guard case .object(let fields) = $0,
-                              case .string(let role)? = fields["role"],
-                              case .object(let metadata)? = fields["metadata"] else { return false }
-                        return ["user", "assistant"].contains(role)
+                    let read = try ContactThread.savedRows(at: messagesPath)
+                    var users = 0
+                    verifiedOpening = read.report.isClean && read.rows.count == count && read.rows.allSatisfy { fields in
+                        guard case .string(let role)? = fields["role"], case .object(let metadata)? = fields["metadata"] else { return false }
+                        if ContactThread.Line.original(fields["id"]?.stringValue) != nil { return false }
+                        if role == "user" { users += 1 }
+                        return ["user", "assistant"].contains(role) && users < 2
                             && ConversationHistory.admitsContinuity(
                                 role: role, metadata: metadata, participant: continuityParticipant,
                                 source: source, scope: continuityScope)
-                    }
+                    } && users == 1
                 }
                 return (count: count, version: ChatSessionIndexFile.transcriptVersion(at: messagesPath),
-                        verifiedOpening: verifiedOpening)
+                        verifiedOpening: verifiedOpening, preview: preview, stamp: stamp)
             }
             let messageCount = snapshot.count
             let parent = sessionsPath.deletingLastPathComponent()
@@ -308,11 +307,9 @@ public enum ChatSessionIndexFile {
                     remaining.append(row)
                     continue
                 }
-                let indexedLater: Bool = if case .int(let count)? = row["messageCount"] { count >= Int64(messageCount) } else { false }
                 row["updatedAt"] = .string(syncedAt)
                 ChatSessionIndexFile.bumpTranscriptGeneration(in: &row)
                 row["messageCount"] = .int(Int64(messageCount))
-                if !preview.isEmpty, !indexedLater { row["lastMessagePreview"] = .string(preview); row[TranscriptRowStamp.previewKey] = stamp.json }
                 if let title,
                    shouldReplaceSessionTitle(row["title"]) {
                     row["title"] = .string(title)
@@ -353,7 +350,6 @@ public enum ChatSessionIndexFile {
                         in: &row, participant: continuityParticipant, scope: continuityScope, messageCount: messageCount,
                         verifiedOpening: snapshot.verifiedOpening)
                 }
-                if !preview.isEmpty { row["lastMessagePreview"] = .string(preview); row[TranscriptRowStamp.previewKey] = stamp.json }
                 updated = row
             }
 
@@ -368,17 +364,13 @@ public enum ChatSessionIndexFile {
                 if (NativeTimestampFormat.parseISO8601FractionalFirst(timestamp) ?? .distantPast) >= previous {
                     updated["lastMessageAt"] = .string(timestamp)
                 }
+                updated["lastMessagePreview"] = .string(snapshot.preview)
+                updated[TranscriptRowStamp.previewKey] = snapshot.stamp?.json ?? .null
                 updated[ChatSessionIndexFile.acknowledgedTranscriptKey] = snapshot.version
                 ChatSessionIndexFile.recordConversationChange(in: &updated, role: normalizedRole)
                 remaining.insert(updated, at: 0)
             }
             try write(remaining, to: sessionsPath)
-            ChatSessionRetention.enforceBestEffort(
-                dataRoot: dataRoot,
-                rows: remaining,
-                now: retentionClock(),
-                context: "ChatOrchestrationClient.syncSessionIndex"
-            )
         }
     }
 
@@ -485,6 +477,7 @@ public extension ChatSession {
             lastMessageAt = try row.optionalString("lastMessageAt")
             threadKind = try row.optionalString("threadKind")
             helperID = try row.optionalString("helperID")
+            workOpening = try o["workOpening"]?.decoded(as: WorkOpening.self)
         } catch JSONRow.Malformed.field(let key) {
             throw ChatSessionRowError(field: key)
         }

@@ -10,17 +10,9 @@ public extension ProviderRouter {
     }
 
     static func connectionProbe(_ id: String, authMode: String?) -> ConnectionProbe {
-        switch (id, authMode) {
-        case ("openai_oauth_direct", nil), ("anthropic_oauth_direct", nil), ("xai_oauth_direct", nil),
-             ("openai_oauth_direct", "oauth"?), ("anthropic_oauth_direct", "oauth"?), ("xai_oauth_direct", "oauth"?):
-            return .oauth
-        case ("openai", nil), ("anthropic", nil), ("moonshot", nil), ("kimi-code", nil), ("openrouter", nil),
-             ("deepseek", nil), ("deepseek", "api_key"?),
-             ("meta", nil), ("meta", "api_key"?), ("google", nil), ("google", "api_key"?), ("amazon_bedrock", nil), ("amazon_bedrock", "api_key"?),
-             ("openai", "api_key"?), ("anthropic", "api_key"?), ("moonshot", "api_key"?), ("kimi-code", "api_key"?), ("openrouter", "api_key"?):
-            return .apiKey
-        default: return .unsupported
-        }
+        guard id != "codex", ProviderRegistry.connectableProviderIds.contains(id),
+              let mode = authModes(for: id).first, authMode == nil || authMode == mode else { return .unsupported }
+        return mode == "oauth" ? .oauth : .apiKey
     }
 
     static func unsupportedConnectionProbe(_ id: String) -> NativeAgentShared.ProviderTestResult {
@@ -37,34 +29,46 @@ public extension ProviderRouter {
         guard let apiKey = try draftKey ?? LLMCredentialResolver.checkedAPIKey(
             providerConfigFile: configFile, dataRoot: dataRoot
         ), !apiKey.isEmpty else {
-            return NativeAgentShared.ProviderTestResult(
-                provider_id: id, verdict: .missingCredential,
-                response: nil, model_used: nil,
-                detail: nil, error: "no api key configured"
-            )
+            return .init(provider_id: id, verdict: .missingCredential, error: "Paste a key first.")
         }
 
         let credential = LLMProviderStatusFeed.fingerprint(apiKey)
-        func failed(_ failure: ProviderFailure?, model: String?, evidence: String,
-                    meaning: String? = nil) -> NativeAgentShared.ProviderTestResult {
-            NativeAgentShared.ProviderTestResult(
-                provider_id: id, verdict: .failed, response: nil, model_used: model, detail: evidence,
-                error: failure == .authExpired ? LLMProviderStatusFeed.keyRejected
-                    : evidence + " — " + (meaning ?? failure?.errorDescription ?? "the check failed"),
-                cause: failure?.encoded, credential: credential)
+        let name = ProviderHold.name(id)
+        func failed(_ failure: ProviderFailure?, model: String?, evidence: String) -> NativeAgentShared.ProviderTestResult {
+            let message: String
+            switch failure {
+            case .authExpired: message = "\(name) rejected this key. Paste a new one."
+            case .network, .offline: message = "I couldn't reach \(name). Check your connection and try again."
+            case .overloaded: message = "\(name) is busy. Try again in a moment."
+            case .rateLimited, .quotaExceeded, .billingNotConfigured, .requestRejected(_?):
+                let reason = failure?.reason(for: id) ?? .unknown
+                message = reason.line(name) + (failure?.timing.map { " " + $0.line } ?? "")
+            case .refused, .requestRejected(nil):
+                message = "\(name) declined the check. Check what this key can access."
+            default: message = "I couldn't confirm this key from \(name)'s reply. Try checking again."
+            }
+            return .init(provider_id: id, verdict: .failed, model_used: model, detail: evidence,
+                         error: message, cause: failure?.encoded, credential: credential)
         }
-        func refused(_ code: Int, _ body: Data, model: String?, ms: String) -> NativeAgentShared.ProviderTestResult {
+        func interrupted(_ error: Error) -> NativeAgentShared.ProviderTestResult {
+            if let diagnostic = error as? ProviderFailure.Diagnostic, let repair = diagnostic.repair {
+                return NativeAgentShared.ProviderTestResult(provider_id: id, verdict: .failed, response: nil, model_used: nil,
+                    detail: diagnostic.detail.replacingOccurrences(of: apiKey, with: "[redacted]"),
+                    error: repair.message.replacingOccurrences(of: apiKey, with: "[redacted]"), cause: diagnostic.cause.encoded, credential: credential)
+            }
+            return failed(ProviderFailure.classify(error), model: nil,
+                          evidence: error.localizedDescription.replacingOccurrences(of: apiKey, with: "[redacted]"))
+        }
+        func refused(_ http: HTTPURLResponse, _ body: Data, model: String?, ms: String) -> NativeAgentShared.ProviderTestResult {
+            let code = http.statusCode
             let detail = String(ProviderFailure.wireDetail(body).replacingOccurrences(of: apiKey, with: "[redacted]").prefix(600))
             let evidence = "HTTP \(code) after \(ms)ms" + (detail.isEmpty ? "" : ": " + detail)
-            if id == "deepseek", code == 402 {
-                return failed(.quotaExceeded(retryAfter: nil), model: model, evidence: evidence, meaning: "Insufficient DeepSeek balance.")
-            }
-            guard code == 403 else { return failed(ProviderFailure.http(status: code, detail: detail), model: model, evidence: evidence) }
-            let worded = ProviderFailure.wire(detail, fallback: .refused)
-            return worded == .refused
-                ? failed(.refused, model: model, evidence: evidence,
-                         meaning: "this check's endpoint refused without saying why; the key is neither rejected nor proven")
-                : failed(worded, model: model, evidence: evidence)
+            let error = ProviderFailure.errorObject(body)
+            let wait = ProviderWait(from: http, error: error)
+            let cause = ProviderFailure.http(status: code, detail: detail, retryAfter: wait?.seconds, provider: id,
+                                             error: error, timing: wait?.timing, spent: wait?.spent == true)
+            let ambiguous = code == 403 && cause.reason(for: id) != .keyLimit
+            return failed(ambiguous ? ProviderFailure.wire(detail, fallback: .refused) : cause, model: model, evidence: evidence)
         }
 
         if id == "kimi-code" || id == "amazon_bedrock" {
@@ -97,11 +101,11 @@ public extension ProviderRouter {
                 let (body, response) = try await ProviderHTTP.session.data(for: req)
                 let ms = String(format: "%.0f", Date().timeIntervalSince(start) * 1000)
                 guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                try ProviderFailure.checkNetworkAccess(http)
                 let code = http.statusCode
                 if (200..<300).contains(code) {
-                    guard !body.isEmpty else {
-                        return failed(nil, model: probeModel, evidence: "HTTP \(code) after \(ms)ms with an empty answer",
-                                      meaning: "the provider accepted the request and sent nothing back; the route is not proven")
+                    guard !body.isEmpty, validate != nil || (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["content"] is [Any] else {
+                        return failed(nil, model: probeModel, evidence: "HTTP \(code) after \(ms)ms without a readable reply")
                     }
                     if let validate {
                         do {
@@ -112,32 +116,23 @@ public extension ProviderRouter {
                             let cause = ProviderFailure.classify(error)
                             let detail = ProviderFailure.diagnosticDescription(error).replacingOccurrences(of: apiKey, with: "[redacted]")
                             return failed(cause == .authExpired ? nil : cause, model: probeModel,
-                                          evidence: "HTTP \(code) after \(ms)ms: \(detail)", meaning: "the response did not prove the route")
+                                          evidence: "HTTP \(code) after \(ms)ms: \(detail)")
                         }
                     }
-                    return NativeAgentShared.ProviderTestResult(
-                        provider_id: id, verdict: .passed,
-                        response: nil, model_used: probeModel,
-                        detail: "latency=\(ms)ms", error: nil, credential: credential
-                    )
+                    return .init(provider_id: id, verdict: .passed, model_used: probeModel, detail: "latency=\(ms)ms", credential: credential)
                 }
-                return refused(code, body, model: probeModel, ms: ms)
+                return refused(http, body, model: probeModel, ms: ms)
             } catch {
                 try Task.checkCancellation()
                 if error is CancellationError { throw error }
-                return failed(ProviderFailure.classify(error), model: nil,
-                              evidence: error.localizedDescription.replacingOccurrences(of: apiKey, with: "[redacted]"))
+                return interrupted(error)
             }
         }
 
         let modelsEndpoint: URL? = switch id {
         case "moonshot": MoonshotModelCatalog.endpoint
-        case "meta": URL(string: "https://api.meta.ai/v1/models")
-        case "google", "deepseek": FirstPartyModelDiscovery.endpoint(id)
-        case "anthropic": URL(string: "https://api.anthropic.com/v1/models")
         case "openrouter": URL(string: "https://openrouter.ai/api/v1/key")
-        case "openai": URL(string: "https://api.openai.com/v1/models")
-        default: nil
+        default: FirstPartyModelDiscovery.endpoint(id)
         }
         guard let modelsEndpoint else { throw URLError(.badURL) }
         var req = URLRequest(url: modelsEndpoint)
@@ -151,51 +146,56 @@ public extension ProviderRouter {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
         req.timeoutInterval = .infinity
-        let load: @Sendable () async throws -> (body: Data, code: Int, ms: String) = { [req] in
+        let requested = Date()
+        typealias Response = (body: Data, http: HTTPURLResponse, ms: String)
+        let load: @Sendable () async throws -> Response = { [req] in
             let start = Date()
             let (body, response) = try await ProviderHTTP.session.data(for: req)
             let ms = String(format: "%.0f", Date().timeIntervalSince(start) * 1000)
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            return (body, http.statusCode, ms)
+            try ProviderFailure.checkNetworkAccess(http)
+            return (body, http, ms)
         }
-        let catalog = id == "moonshot" ? MoonshotModelCatalog.cache : (draftKey == nil ? FirstPartyModelDiscovery.catalog(for: id) : nil)
+        let decode: @Sendable (Response) async throws -> ModelCatalogFetch? = { response in
+            guard (200..<300).contains(response.http.statusCode) else { return nil }
+            guard let reply = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any],
+                  reply["error"] == nil || reply["error"] is NSNull else { throw ProviderFailure.malformedResponse }
+            if id == "openrouter" {
+                guard (reply["data"] as? [String: Any])?.isEmpty == false else { throw ProviderFailure.malformedResponse }
+                return nil
+            }
+            if id == "moonshot" {
+                return ModelCatalogFetch(models: try MoonshotModelCatalog.parseModelsResponse(response.body), isComplete: true)
+            }
+            return try await FirstPartyModelDiscovery.fetch(route: id, token: apiKey, session: ProviderHTTP.session, firstPage: response.body)
+        }
         do {
-            let response: (body: Data, code: Int, ms: String)
-            var catalogDetail = ""
-            if let catalog {
-                let (received, error) = try await catalog.probe(credential: apiKey, dataRoot: dataRoot, load: load) { response in
-                    guard (200..<300).contains(response.code) else { return nil }
-                    if id == "moonshot" {
-                        let models = try MoonshotModelCatalog.parseModelsResponse(response.body)
-                        return ModelCatalogFetch(models: models, isComplete: true)
-                    }
-                    return try await FirstPartyModelDiscovery.fetch(route: id, token: apiKey, session: ProviderHTTP.session,
-                                                                   firstPage: response.body)
-                }
+            let response: Response
+            var catalogDetail: String?
+            let catalog = id == "moonshot" ? MoonshotModelCatalog.cache : FirstPartyModelDiscovery.catalog(for: id)
+            if draftKey == nil, let catalog {
+                let (received, error) = try await catalog.probe(credential: apiKey, dataRoot: dataRoot, load: load, decode: decode)
                 response = received
-                if let failure = error as? ModelCatalogCache.FetchFailure {
-                    catalogDetail = (id == "moonshot" ? "; catalog not saved: " : "; model list not saved: ") + failure.reason
-                } else if let error {
-                    catalogDetail = id == "moonshot" ? "; catalog not read: \(ProviderFailure.diagnosticDescription(error))"
-                        : "; model list not saved: \(FirstPartyModelDiscovery.plain(error))"
-                }
+                catalogDetail = error?.reason.replacingOccurrences(of: apiKey, with: "[redacted]")
             } else {
                 response = try await load()
+                _ = try await decode(response)
             }
-            let (body, code, ms) = response
-            if (200..<300).contains(code) {
-                return NativeAgentShared.ProviderTestResult(
-                    provider_id: id, verdict: .passed,
-                    response: nil, model_used: nil,
-                    detail: "latency=\(ms)ms" + catalogDetail, error: nil, credential: credential
-                )
+            let (body, http, ms) = response
+            if (200..<300).contains(http.statusCode) {
+                if id == "openrouter", draftKey == nil, let reply = try? JSONValue.parse(body).objectValue {
+                    PlanUse.keyLimits(reply, request: req, root: dataRoot, at: requested)
+                }
+                return .init(provider_id: id, verdict: .passed,
+                             detail: "latency=\(ms)ms" + (catalogDetail.map { "; model list not saved: \($0)" } ?? ""),
+                             error: catalogDetail == nil ? nil : "I couldn't update the model list. Refresh it in Providers.",
+                             credential: credential)
             }
-            return refused(code, body, model: nil, ms: ms)
+            return refused(http, body, model: nil, ms: ms)
         } catch {
             try Task.checkCancellation()
             if error is CancellationError { throw error }
-            return failed(ProviderFailure.classify(error), model: nil,
-                          evidence: error.localizedDescription.replacingOccurrences(of: apiKey, with: "[redacted]"))
+            return interrupted(error)
         }
     }
 }

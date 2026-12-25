@@ -29,12 +29,9 @@ public enum CognitiveUndoOutcome: Sendable, Equatable {
 extension CognitiveSubstrate {
     static func associationTermsMatch(_ queryTerm: String, _ documentTerm: String) -> Bool {
         if queryTerm == documentTerm { return true }
-        let inflectionSuffixes: Set<String> = ["s", "es", "ed", "ing", "er", "ers", "ion", "ions"]
         let (short, long) = queryTerm.count < documentTerm.count
             ? (queryTerm, documentTerm) : (documentTerm, queryTerm)
-        guard short.count >= associationMinimumTermLength,
-              long.hasPrefix(short) else { return false }
-        return inflectionSuffixes.contains(String(long.dropFirst(short.count)))
+        return short.count >= associationMinimumTermLength && long.hasPrefix(short) && long.count - short.count <= associationEndingLength
     }
 
     static let maximumAssociationSuppressions = 48
@@ -51,7 +48,11 @@ extension CognitiveSubstrate {
     }
 
     public static func associationSignature(_ text: String) -> [String] {
-        Array(associationTerms(in: text).prefix(associationSignatureTermCap)).sorted()
+        associationSignature(terms: associationTerms(in: text))
+    }
+
+    static func associationSignature(terms: [String]) -> [String] {
+        terms.prefix(associationSignatureTermCap).sorted()
     }
 
     public static func suppressionCovers(_ terms: [String], messageTerms: [String]) -> Bool {

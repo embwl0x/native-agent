@@ -11,6 +11,7 @@ struct InspectorView: View {
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.quietInspector) private var quietInspector
     @Environment(\.facePageStage) private var pageStage
+    @Environment(\.pageHeadScrolls) private var headScrolls
     private var pageShown: Bool { pageStage.shown }
     private var store: TurnInspectorStore { appModel.inspectorStore }
     private var session: FacePageSession { appModel.pageSessions.page(quietOffscreenRead ? "inspector/capture" : "inspector") }
@@ -42,7 +43,7 @@ struct InspectorView: View {
             }
             content
         }
-        .padding(.top, TodayMetrics.topPadding)
+        .padding(.top, headScrolls ? NativeAgentSpacing.sm : TodayMetrics.topPadding)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .liveTask(id: pageShown ? key : nil) { [pageShown] in
             guard pageShown else { return }
@@ -57,6 +58,8 @@ struct InspectorView: View {
         quietOffscreenRead || !pageShown ? nil : FaceReports.shared.connectionID.map { store.report(connection: $0) }
     }
 
+    private var since: String? { quietOffscreenRead ? nil : store.clearBefore?.formatted(date: .omitted, time: .shortened) }
+
     private var header: some View {
         FaceView(face: headerFace, door: headerDoor, session: session)
     }
@@ -69,7 +72,8 @@ struct InspectorView: View {
         ]
         if mode == .live {
             rows.append(.init(id: "inspector-clear", title: "Live turns", actions: [
-                .init(id: "clear", label: "Clear", call: .init("inspector.clear")),
+                since.map { PartFace.Action(id: "all", label: "Since \($0) ×", call: .init("inspector.all")) }
+                    ?? PartFace.Action(id: "clear", label: "Clear", call: .init("inspector.clear")),
             ]))
         } else {
             rows.append(.init(id: "inspector-date", title: "Replay date",
@@ -111,12 +115,12 @@ struct InspectorView: View {
                 }
                 return .init(effects: .known, accepted: true, committed: [.init(id: "value", value: .string(value))])
             }
-            guard row.id == "inspector-clear", submission.action == "clear",
-                  row.actions?.first?.call == submission.expectedCall else {
+            guard row.id == "inspector-clear", let action = row.actions?.first, submission.action == action.id,
+                  action.call == submission.expectedCall else {
                 return .interrupted(WireFailure(code: "inspector_control_changed", message: "The Inspector control changed. Read it again.",
                                                 cause: nil, effects: .none))
             }
-            store.clearLive()
+            store.showTurns(since: action.id == "clear" ? Date() : nil)
             return .init(effects: .known, accepted: true)
         })
     }
@@ -154,7 +158,7 @@ struct InspectorView: View {
             .faceList()
             .listStyle(.plain)
             .scrollContentBackground(.hidden)
-            .pageScrollColumn()
+            .pageRoom()
             .environment(\.faceListColumnWidth, TodayMetrics.contentWidth)
             .contentMargins(.bottom, quietOffscreenRead ? NativeAgentSpacing.lg : NativeAgentSpacing.section, for: .scrollContent)
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: [.top, .bottom])
@@ -166,9 +170,10 @@ struct InspectorView: View {
             statusFace(failure, tone: .failed)
         } else {
             NativeEmptyState(
-                title: mode == .live ? "Waiting for a turn"
+                title: mode == .live ? since.map { "Nothing since \($0)" } ?? "Waiting for a turn"
                     : replay?.hasEvidence == false ? "Nothing was recorded for this date" : "No readable turns for this date",
-                detail: mode == .live ? "Send me a message to watch it happen here." : "")
+                detail: mode != .live ? "" : since == nil ? "Send me a message to watch it happen here."
+                    : "The turns before that are kept. Press Since to see them.")
                 .pageColumn(inset: NativeAgentSpacing.pageInset - NativeAgentSpacing.xl)
         }
     }
@@ -371,7 +376,7 @@ final class TurnInspectorStore {
         if value == .replay, selectedReplayDate == nil { loadReplay(for: Date()) }
         mode = value
     }
-    func clearLive() { clearBefore = Date() }
+    func showTurns(since: Date?) { clearBefore = since }
     func loadReplay(for date: Date) { selectedReplayDate = Calendar(identifier: .gregorian).startOfDay(for: date) }
 
     func report(connection: UUID) -> RendererInspectorReport {

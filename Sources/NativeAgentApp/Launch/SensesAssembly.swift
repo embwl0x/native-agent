@@ -58,20 +58,11 @@ enum SensesAssembly {
                     SensesHub.shared.installMemoryProvenanceSink(memory)
                     try await BuiltInSenses.registerAll()
                     try Task.checkCancellation()
-                    await DoctorReadout.recordReadings([CheckResult(source: "Senses installation",
-                        id: "launch.senses", title: "Senses installation", status: "ok",
-                        detail: "Senses registered; dependent reads and file subscriptions may proceed.")], dataRoot: dataRoot)
                     NotificationCenter.default.post(SensesHub.DidBecomeReady())
                 } catch is CancellationError { throw CancellationError() }
                 catch {
-                    let detail = "Senses registration failed: " + error.localizedDescription
-                    ModuleLog.app("[senses] %@", detail)
-                    await DoctorReadout.recordReadings([CheckResult(source: "Senses installation",
-                        id: "launch.senses", title: "Senses installation", status: "fail", detail: detail,
-                        human_action: """
-                            Preserve the failed source named in this reading; repair it at its owner and relaunch. Only dependent sense reads \
-                            and subscriptions are unavailable; other resident work continues.
-                            """)], dataRoot: dataRoot)
+                    ModuleLog.app("[senses] registration failed: %@", error.localizedDescription)
+                    SensesHub.shared.installationFailed(error.localizedDescription)
                     throw error
                 }
             }

@@ -218,14 +218,14 @@ public final class SystemMacAXElementSource: MacAXElementSource {
     }
     public func documentScrollTargetIsCurrent(window: MacAXElementRef, container: MacAXElementRef, frame: MacAXFrame, pid: Int32,
         context: MacOperationContext) -> Bool {
-        guard frontmostApp()?.processIdentifier == pid,
+        guard actingApp(context: context)?.processIdentifier == pid,
               let current = frontmostWindowRoot(context: context), let currentElement = element(current),
               let original = element(window), CFEqual(currentElement, original),
               let target = element(container), attributes(of: container, context: context)?.frame == frame else { return false }
         var hit: AXUIElement? = MacAXExecutionLane.sync {
             var element: AXUIElement?
             guard unsafe AXUIElementCopyElementAtPosition(
-                AXUIElementCreateSystemWide(), Float(frame.x + frame.w / 2),
+                context.seat == nil ? AXUIElementCreateSystemWide() : AXUIElementCreateApplication(pid), Float(frame.x + frame.w / 2),
                 Float(frame.y + frame.h / 2), &element
             ) == .success else { return nil }
             return element
@@ -244,12 +244,12 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         return MacAXAppInfo(
             name: app.localizedName ?? app.bundleIdentifier ?? "unknown",
             bundleIdentifier: app.bundleIdentifier,
-            processIdentifier: app.processIdentifier,
+            processIdentifier: app.pid,
             isDockApp: app.activationPolicy == .regular
         )
     }
     public func frontmostWindowRoot(context: MacOperationContext) -> MacAXElementRef? {
-        guard let app = MacKeyFront.app() else { return nil }
+        guard let app = actingApp(context: context) else { return nil }
         return windowRoot(pid: app.processIdentifier, context: context)
     }
     public func runningApps() -> [MacAXAppInfo] {
@@ -259,7 +259,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
                 MacAXAppInfo(
                     name: app.localizedName ?? app.bundleIdentifier ?? "unknown",
                     bundleIdentifier: app.bundleIdentifier,
-                    processIdentifier: app.processIdentifier,
+                    processIdentifier: app.pid,
                     isDockApp: app.activationPolicy == .regular
                 )
             }
@@ -271,7 +271,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         return mint(bar)
     }
     public func transientMenuRoots(pid: Int32, context: MacOperationContext) -> [MacAXElementRef] {
-        guard !PersonOnlyWindows.isOwnProcess(pid), isTrusted(), frontmostApp()?.processIdentifier == pid else { return [] }
+        guard !PersonOnlyWindows.isOwnProcess(pid), isTrusted(), actingApp(context: context)?.processIdentifier == pid else { return [] }
         let app = AXUIElementCreateApplication(pid)
         var menus: [AXUIElement] = []
         func appendMenu(_ element: AXUIElement) {
@@ -308,21 +308,7 @@ public final class SystemMacAXElementSource: MacAXElementSource {
     public func windowRoot(pid: Int32, context: MacOperationContext) -> MacAXElementRef? {
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return nil }
         guard NSRunningApplication(processIdentifier: pid) != nil else { return nil }
-        let appElement = prepareForRead(AXUIElementCreateApplication(pid))
-        if let focused = MacAXAttributeRead.copyElement(appElement, kAXFocusedWindowAttribute, context: context).map(prepareForRead),
-           Self.isWindow(focused, context: context) {
-            return mint(focused)
-        }
-        if let main = MacAXAttributeRead.copyElement(appElement, kAXMainWindowAttribute, context: context).map(prepareForRead),
-           Self.isWindow(main, context: context) {
-            return mint(main)
-        }
-        if let first = MacAXAttributeRead.copyElementArray(appElement, kAXWindowsAttribute, context: context)
-            .map(prepareForRead)
-            .first(where: { Self.isWindow($0, context: context) }) {
-            return mint(first)
-        }
-        return nil
+        return MacAXWindowInventory.current(of: prepareForRead(AXUIElementCreateApplication(pid)), prepare: prepareForRead, context: context).map(mint)
     }
     public func windowRoot(pid: Int32, titled title: String, context: MacOperationContext) -> MacAXElementRef? {
         guard !PersonOnlyWindows.isOwnProcess(pid), NSRunningApplication(processIdentifier: pid) != nil else { return nil }
@@ -330,11 +316,12 @@ public final class SystemMacAXElementSource: MacAXElementSource {
         guard !wanted.isEmpty else { return nil }
         let matches = MacAXWindowInventory.read(pid: pid, context: context).map(prepareForRead).filter { window in
             Self.isWindow(window, context: context)
-                && MacAXAttributeRead.copyBool(window, kAXMinimizedAttribute, context: context) != true
                 && MacAXAttributeRead.copyString(window, kAXTitleAttribute, context: context)?
                     .trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(wanted) == .orderedSame
         }
-        return matches.count == 1 ? mint(matches[0]) : nil
+        guard matches.count > 1 else { return matches.first.map(mint) }
+        let shown = matches.filter { MacAXAttributeRead.copyBool($0, kAXMinimizedAttribute, context: context) != true }
+        return shown.count == 1 ? mint(shown[0]) : nil
     }
     public func windowRoots(pid: Int32, context: MacOperationContext) -> [MacAXWindowHandle] {
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return [] }

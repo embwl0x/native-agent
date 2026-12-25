@@ -109,19 +109,6 @@ _nativeagent_sign_nested_plain() {
   fi
 }
 
-# Apply the selected product, never infer it from provisioning failures.
-_nativeagent_gate_widget() {
-  local bundle="$1"
-  if [[ "$NATIVEAGENT_PRODUCT" == host ]]; then
-    rm -rf "$bundle/Contents/PlugIns/NativeAgentWidget.appex" || return 1
-    /usr/libexec/PlistBuddy -c 'Delete :NativeAgentMacAppGroupID' "$bundle/Contents/Info.plist" || return 1
-    echo '[sign] selected host product (no widget)'
-  elif [[ ! -d "$bundle/Contents/PlugIns/NativeAgentWidget.appex" ]]; then
-    echo '[sign] Missing embedded NativeAgentWidget.appex in provisioned build' >&2
-    return 1
-  fi
-}
-
 # Only an embedded widget (or the extension itself) needs the shared group.
 _nativeagent_set_widget_group() {
   local bundle="$1" entitlements="$2" profile_plist="${3:-}" group groups
@@ -290,7 +277,6 @@ nativeagent_sign_development_bundle() (
   source_entitlements="$snapshot_dir/host-source.entitlements"
   adhoc_entitlements="$root/NativeAgent.adhoc.entitlements"
   sign_identity="$NATIVEAGENT_SELECTED_SIGN_IDENTITY"
-  _nativeagent_gate_widget "$bundle" || return 1
 
   if [[ "$NATIVEAGENT_SIGNING_MODE" == adhoc ]]; then
     echo "$log_prefix selected ad-hoc signature (iCloud disabled)"

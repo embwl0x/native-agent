@@ -2,7 +2,8 @@
 
 public enum TextClipping {
     public static func prefix(_ text: String, to limit: Int) -> String {
-        text.count <= limit ? text : String(text.prefix(limit))
+        let head = text.prefix(limit)
+        return head.endIndex == text.endIndex ? text : String(head)
     }
 
     public static func prefixOrWhole(_ text: String, maxCharacters: Int) -> String {

@@ -10,17 +10,54 @@ enum ChromePageText {
     struct VisiblePageText {
         let text: String?
         let rows: [ChromePageMirror.Row]
+        let sourceRows: [SourceRow]
+        let links: [(title: String, url: String)]
         let hasVisibleRows: Bool
         let gaps: (named: [String], unknown: Bool)
     }
 
-    static func project(_ snapshot: JSONValue, turn: Turn) -> VisiblePageText {
+    static func project(_ snapshot: JSONValue, turn: Turn, sourceOnly: Bool = false) -> VisiblePageText {
         let nodes: [JSONValue] = if case .object(let page) = snapshot, case .array(let nodes)? = page["nodes"] { nodes } else { [] }
-        let visible = renderedRows(nodes)
+        let visible = renderedRows(nodes, sourceOnly: sourceOnly)
         let rows = rows(nodes, visible: visible)
         let gaps = readGaps(snapshot.objectValue?["summary"]?.objectValue?["gaps"])
-        return VisiblePageText(text: render(snapshot, visible: visible, rows: rows, gaps: gaps, turn: turn),
-                               rows: rows, hasVisibleRows: !visible.isEmpty, gaps: gaps)
+        let page = snapshot.objectValue
+        var source: [SourceRow] = [], links: [(title: String, url: String)] = []
+        let text: String?
+        if sourceOnly {
+            let byID = Dictionary(nodes.compactMap { node -> (String, JSONValue)? in
+                guard let id = node.objectValue?["nodeId"]?.stringValue else { return nil }
+                return (id, node)
+            }, uniquingKeysWith: { first, _ in first })
+            for line in visible {
+                guard let node = byID[line.id]?.objectValue else { continue }
+                if line.role == "link", node["text"]?.nonemptyString == nil, node["name"]?.nonemptyString == nil { continue }
+                let body = node["text"]?.stringValue ?? ""
+                if body.isEmpty && (line.original.isEmpty || (node["textOffset"]?.strictInt ?? 0) > 0) { continue }
+                source.append(SourceRow(node, text: body))
+            }
+            for case .object(let node) in nodes {
+                if node["role"] == .string("link"), let url = node["url"]?.nonemptyString {
+                    let title = node["name"]?.nonemptyString ?? node["text"]?.nonemptyString ?? url
+                    links.append((NativeAppSecretRedactor.redactText(safe(title)), NativeAppSecretRedactor.redactText(safe(url))))
+                }
+                if let select = node["select"]?.objectValue, select["optionsWithheld"] != .bool(true) {
+                    for (index, value) in (select["options"]?.arrayValue ?? []).enumerated() {
+                        if let option = value.objectValue, let label = (option["label"] ?? option["value"])?.nonemptyString {
+                            source.append(SourceRow(node, text: label, option: index))
+                        }
+                    }
+                }
+            }
+            if visible.isEmpty, let summary = page?["summary"]?.objectValue?["text"]?.nonemptyString {
+                source = [SourceRow([:], text: summary)]
+            }
+            let words = source.map(\.words).filter { !$0.allSatisfy(\.isWhitespace) }
+            text = page?["snapshotId"]?.nonemptyString != nil && page?["nodes"]?.arrayValue != nil ? words.joined(separator: "\n") : nil
+        } else { text = render(snapshot, visible: visible, rows: rows, gaps: gaps, turn: turn) }
+        let summary = page?["summary"]?.objectValue?["text"]?.stringValue ?? ""
+        let hasRows = sourceOnly ? text?.isEmpty == false : (!visible.isEmpty || !summary.allSatisfy(\.isWhitespace))
+        return VisiblePageText(text: text, rows: rows, sourceRows: source, links: links, hasVisibleRows: hasRows, gaps: gaps)
     }
 
     private static func readGaps(_ evidence: JSONValue?) -> (named: [String], unknown: Bool) {
@@ -59,6 +96,7 @@ enum ChromePageText {
                 .filter { visibleHeadings.contains($0) || !capturedHeadings.contains($0) }.prefix(8)
             if !names.isEmpty { where_.append("Reading: " + names.joined(separator: " · ")) }
         }
+        if let wall = accessWall(page) { head.append(wall.sentence) }
         if fromViewport { where_.append("reading from the current viewport outward") }
         if mainContent(page) {
             where_.append(Self.mainContentFound(page) ? "main content (scope page adds the site's nav)"
@@ -73,6 +111,7 @@ enum ChromePageText {
         if case .object(let reading)? = page["reading"], reading["pageMoved"] == .bool(true) {
             head.append("The page moved while reading; this is what was read.")
         }
+        if let arrival = arrival(page) { head.append(arrival) }
         if let find = page["reading"]?.objectValue?["find"]?.objectValue {
             head.append(find["matched"] == .bool(true)
                 ? "Reading from the first observed match for: " + safe(find["text"]?.stringValue ?? "")
@@ -128,6 +167,17 @@ enum ChromePageText {
         return (head + [""] + rows + [""] + foot).joined(separator: "\n")
     }
 
+    static func stillArriving(_ page: [String: JSONValue]) -> String? {
+        page["reading"]?.objectValue?["arrival"]?.objectValue?["missing"]?.nonemptyString
+    }
+
+    private static func arrival(_ page: [String: JSONValue]) -> String? {
+        if let missing = stillArriving(page) { return safe(missing) }
+        if page["rendering"]?.objectValue?["loaded"] == .bool(false) { return "Chrome is still loading resources." }
+        guard page["reading"]?.objectValue?["arrival"]?.objectValue?["by"] == .string("same_document_route") else { return nil }
+        return "The address changed inside the same page and brought no new content yet; chrome.wait{condition: \"text\", text} returns the page when it does."
+    }
+
     static func next(_ page: [String: JSONValue], cursor: JSONValue? = nil, turn: Turn) -> [String: JSONValue]? {
         let value = cursor ?? page["readMore"]
         guard let value, let address = SenseNativePages.chromeContinuation(page, cursor: value,
@@ -149,25 +199,34 @@ enum ChromePageText {
             return .object(["node_id": row?.number.map(JSONValue.string) ?? row.map { .string($0.label) } ?? .null, "next": .object(args)])
         }
         let nextPage = next(page, turn: turn)
-        var fields: [String: JSONValue] = ["ok": .bool(true), "text": .string(rendered),
+        var fields: [String: JSONValue] = ["text": .string(rendered),
             "url": page["url"] ?? .null, "title": page["title"] ?? .null,
             "snapshot_id": page["snapshotId"] ?? .null, "captured_at": page["capturedAt"] ?? .null,
             "bytes": .int(Int64(rendered.utf8.count)), "has_more": .bool(nextPage != nil || !elementMore.isEmpty)]
         if let rendering = page["rendering"] { fields["rendering"] = rendering }
         if let find = page["reading"]?.objectValue?["find"] { fields["find"] = find }
+        fields.merge(coverage(page, projection: projection, hasNext: nextPage != nil)) { _, new in new }
+        if !elementMore.isEmpty { fields["element_more"] = .array(elementMore) }
+        fields["version"] = .string(try contentVersion(page))
+        if fields["next"] == nil { fields["next"] = nextPage.map(JSONValue.object) ?? elementMore.first?.objectValue?["next"] }
+        return .object(fields)
+    }
+
+    static func coverage(_ page: [String: JSONValue], projection: VisiblePageText, hasNext: Bool) -> [String: JSONValue] {
+        var fields: [String: JSONValue] = ["ok": .bool(true)]
         if case .array? = page["nodes"] {
             let summary = page["summary"]?.objectValue
             fields["node_count"] = summary?["nodeCount"]
             let hasContent = projection.hasVisibleRows
-                || !(summary?["text"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if !hasContent { fields.removeValue(forKey: "ok") }
             let finding = page["reading"]?.objectValue?["find"]?.objectValue
             if !projection.gaps.named.isEmpty || hasContent && projection.gaps.unknown { fields["status"] = .string("partial") }
             else if !hasContent { fields["status"] = .string("empty_window") }
-            else if summary?["truncated"] == .bool(true), !pagedTruncation(summary?["truncationReasons"], hasNext: nextPage != nil) {
+            else if summary?["truncated"] == .bool(true), !pagedTruncation(summary?["truncationReasons"], hasNext: hasNext) {
                 fields["status"] = .string("partial")
             }
-            else { fields["status"] = .string("completed") }
+            else { fields["status"] = .string(stillArriving(page) == nil ? "completed" : "partial") }
+            fields["still_arriving"] = stillArriving(page).map(JSONValue.string)
             fields["gaps"] = summary?["gaps"]
             if !hasContent {
                 fields["reason"] = .string(finding != nil ? "find_not_observed" : "read_window_empty")
@@ -175,21 +234,26 @@ enum ChromePageText {
                     fields["next"] = .string("This tab is a picture: chrome.look shows it.")
                 }
             }
+            if let wall = accessWall(page) {
+                fields["ok"] = .bool(false)
+                fields["status"] = .string("blocked")
+                fields["reason"] = .string(wall.kind)
+                fields["error"] = .string(wall.sentence)
+                fields["access"] = page["access"]
+            }
             fields["truncated"] = summary?["truncated"]
             fields["truncation_reasons"] = summary?["truncationReasons"]
             if case .object(let reading)? = page["reading"] {
                 fields["page_moved"] = reading["pageMoved"] ?? .bool(false)
+                if reading["pageMoved"] == .bool(true), fields["status"] == .string("completed") { fields["status"] = .string("partial") }
             }
         }
-        if !elementMore.isEmpty { fields["element_more"] = .array(elementMore) }
-        fields["version"] = .string(try contentVersion(page))
-        if fields["next"] == nil, let nextPage { fields["next"] = .object(nextPage) }
-        return .object(fields)
+        return fields
     }
 
     private static func pagedTruncation(_ reasons: JSONValue?, hasNext: Bool) -> Bool {
         guard hasNext, case .array(let limits)? = reasons, !limits.isEmpty else { return false }
-        return limits.allSatisfy { [.string("node_limit"), .string("text_limit"), .string("frame_limit"), .string("encoded_size_limit")].contains($0) }
+        return limits.allSatisfy { [.string("node_limit"), .string("text_limit"), .string("frame_limit"), .string("encoded_size_limit"), .string("walk_limit")].contains($0) }
     }
 
     static func contentVersion(_ page: [String: JSONValue]) throws -> String {
@@ -220,27 +284,28 @@ enum ChromePageText {
         return SHA256Hex.of(Data(encoded.utf8))
     }
 
-    static func rows(_ snapshot: JSONValue) -> [ChromePageMirror.Row] {
-        guard case .object(let page) = snapshot, case .array(let nodes)? = page["nodes"] else { return [] }
-        return rows(nodes, visible: renderedRows(nodes))
-    }
-
     private static func rows(_ nodes: [JSONValue], visible: [Line]) -> [ChromePageMirror.Row] {
         let numbers = Set(visible.map(\.number) + visible.flatMap { $0.references })
         return nodes.compactMap { value -> ChromePageMirror.Row? in
             guard case .object(let node) = value, let id = node["nodeId"]?.stringValue else { return nil }
-            var options: [ChromePageMirror.Option] = []
-            if case .object(let select)? = node["select"], case .array(let list)? = select["options"] {
-                options = list.compactMap { item in
-                    guard case .object(let option) = item, let raw = option["value"]?.stringValue else { return nil }
-                    return .init(label: option["label"]?.stringValue ?? raw, value: raw)
-                }
-            }
             let (role, label) = roleAndLabel(node)
             let number = id.hasPrefix("n") ? String(id.dropFirst()) : id
-            return .init(node: id, role: role, label: safe(label), acts: Set(JSONValue.stringArray(node["actions"])), options: options,
-                         number: numbers.contains(number) ? number : nil, actionBlock: actionBlock(node))
+            return .init(node: id, role: role, label: safe(label), acts: Set(JSONValue.stringArray(node["actions"])),
+                         number: numbers.contains(number) ? number : nil, actionBlock: actionBlock(node),
+                         names: [node["name"]?.stringValue, node["text"]?.stringValue].compactMap { $0.map(safe) }.filter { !$0.isEmpty },
+                         element: node["elementIdentity"]?.stringValue, place: place(node))
         }
+    }
+
+    private static func place(_ node: [String: JSONValue]) -> ChromePageMirror.Place? {
+        guard case .int(let frame)? = node["frameId"], let document = node["frameDocumentId"]?.stringValue else { return nil }
+        let form = node["form"]?.objectValue
+        return .init(frame: frame, document: document, origin: node["frameOrigin"]?.stringValue,
+                     path: form?["path"]?.stringValue, key: form?["key"]?.stringValue, name: safe(form?["name"]?.stringValue ?? ""), section: safe(form?["section"]?.stringValue ?? ""))
+    }
+
+    static func identity(_ node: [String: JSONValue]) -> String? {
+        node["elementIdentity"]?.nonemptyString.map { (node["frameDocumentId"]?.nonemptyString ?? "") + "/" + $0 }
     }
 
     static func actionBlock(_ node: [String: JSONValue]) -> ChromePageMirror.ActionBlock? {
@@ -252,6 +317,10 @@ enum ChromePageText {
         }
         if node["visible"] == .bool(false) {
             return .init(code: "node_not_visible", reason: "This row was not visible in the page read.")
+        }
+        if let secret = node["secret"]?.stringValue {
+            return .init(code: "protected_field", reason: "This is a \(secret == "code" ? "one-time code" : "password") field: "
+                + "the user types it themself in Chrome.")
         }
         if states?["disabled"] == .bool(true) {
             return .init(code: "node_disabled", reason: "This row is disabled.")
@@ -268,10 +337,7 @@ enum ChromePageText {
         if role == "heading", let level = node["level"]?.numberValue(coercingStrings: false, finiteOnly: false) { role = "h\(Int(level))" }
         let name = safe(node["name"]?.stringValue ?? "")
         let body = safe(node["text"]?.stringValue ?? "")
-        var label = name.isEmpty ? body : name
-        if !body.isEmpty, body != label, !label.contains(body) {
-            label = body.contains(label) ? body : label + " — " + body
-        }
+        var label = Self.label(name: name, body: body)
         if label.isEmpty, role == "link", let url = node["url"]?.stringValue { label = safe(url) }
         return (role, label)
     }
@@ -310,7 +376,7 @@ enum ChromePageText {
         }
     }
 
-    private static func renderedRows(_ nodes: [JSONValue]) -> [Line] {
+    private static func renderedRows(_ nodes: [JSONValue], sourceOnly: Bool) -> [Line] {
         var labels: [String: String] = [:], parents: [String: String] = [:], items: [Line] = []
         var pathIDs: [String: String] = [:]
         var byID: [String: [String: JSONValue]] = [:]
@@ -422,6 +488,7 @@ enum ChromePageText {
         items.removeAll { $0.role == "link" && represented.contains($0.number) }
         var kept: [Line] = []
         for item in items {
+            if sourceOnly, (byID[item.id]?["textOffset"]?.strictInt ?? 0) > 0 { kept.append(item); continue }
             if item.acts || !item.state.isEmpty { kept.append(item); continue }
             guard item.role == "code" || item.cellPath != nil || item.label.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
             var parent = parents[item.id], depth = 0, repeated = false
@@ -432,6 +499,7 @@ enum ChromePageText {
             if repeated && !item.heading && item.cellPath == nil && item.role != "code" { continue }
             kept.append(item)
         }
+        if sourceOnly { return kept }
         kept = kept.enumerated().filter { index, item in
             guard item.heading, !item.acts, item.references.isEmpty else { return true }
             return kept.dropFirst(index + 1).prefix { !$0.heading || $0.level > item.level }.contains {
@@ -614,7 +682,8 @@ enum ChromePageText {
         var state: [String] = []
         if node["overlay"] == .bool(true) { state.append("overlay") }
         if node["overlayUnknown"] == .bool(true) { state.append("embedding overlay classification unavailable") }
-        if case .object(let select)? = node["select"], case .array(let options)? = select["options"] {
+        if node["select"]?.objectValue?["optionsWithheld"] == .bool(true) { state.append("choices withheld: select one by its words") }
+        else if case .object(let select)? = node["select"], case .array(let options)? = select["options"] {
             let labels = options.compactMap { value -> String? in
                 guard case .object(let option) = value, let raw = option["value"]?.stringValue else { return nil }
                 let optionValue = safe(raw)
@@ -630,7 +699,9 @@ enum ChromePageText {
             state.append("=\"" + String(safe(value).prefix(120)) + "\"")
         }
         if case .object(let flags)? = node["states"] {
-            if flags["editable"] == .bool(true) { state.append("editable") }
+            if node["secret"] != nil { state.append("the user types this") }
+            else if JSONValue.stringArray(node["actions"]).contains("clear") { state.append("file: can be cleared; the user chooses it") }
+            else if flags["editable"] == .bool(true) { state.append("editable") }
             if flags["disabled"] == .bool(true) { state.append("disabled") }
             if flags["checked"] == .bool(true) { state.append("checked") }
             if flags["checked"] == .bool(false),

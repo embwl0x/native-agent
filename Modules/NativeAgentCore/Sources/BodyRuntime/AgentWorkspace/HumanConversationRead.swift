@@ -20,14 +20,14 @@ enum HumanConversationRead {
         }
         if case .array(let conversations)? = row["conversations"] {
             let rows = conversations.compactMap { value -> [String: JSONValue]? in
-                guard case .object(let item) = value, item["conversation_session_id"] != nil else { return nil }
+                guard case .object(let item) = value, item["session_id"] != nil else { return nil }
                 return item
             }
             let named = rows.map { AgentScreen.humanTitle($0["title"]?.stringValue ?? "Conversation with you", agentName: nil) }
             let titles = AgentScreen.disambiguate(named.map(\.title), who: named.map(\.who),
                 at: rows.map { $0["updated_at"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601FractionalFirst) })
             let items = zip(rows, titles).compactMap { item, title -> AgentWorkspaceItem? in
-                guard case .string(let id)? = item["conversation_session_id"] else { return nil }
+                guard case .string(let id)? = item["session_id"] else { return nil }
                 let location = AgentWorkspaceLocation.record(tool: "chat_conversations",
                     input: ["conversation_session_id": .string(id)], title: title)
                 let previous = AgentWorkspaceChanges.identity(location: location).flatMap { key in observations.first { $0.identity == key } }
@@ -47,7 +47,7 @@ enum HumanConversationRead {
         }
         var actions: [AgentWorkspaceButton] = []
         if row["reply_available"] == .bool(true), let session = input["conversation_session_id"],
-           row["conversation_session_id"] == session, case .string(let message)? = row["last_message_id"], !message.isEmpty {
+           row["session_id"] == session, case .string(let message)? = row["last_message_id"], !message.isEmpty {
             actions.append(.init(label: "Reply", action: .perform(tool: "chat_reply", input: [
                 "conversation_session_id": session, "last_message_id": .string(message)
             ], title: "Reply to this conversation", textField: "text", isEffect: true), needsText: true))

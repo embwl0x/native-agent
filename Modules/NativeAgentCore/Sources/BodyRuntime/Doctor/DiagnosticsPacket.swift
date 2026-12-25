@@ -2,7 +2,8 @@ import SenseCore
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `DiagnosticsPacket.swift` | Diagnostics' packet for `native-diagnostics`: measured verdicts and row keys, each action calling its Doctor verb |
+import ProviderRouting
+// Blueprint: | `DiagnosticsPacket.swift` | Diagnostics' packet for `native-diagnostics`: measured verdicts and row keys, what the app's other owners say is wrong, each action calling its Doctor verb |
 
 extension NativeAgentEngine {
     static func runCause(_ run: RunRecord) -> String? {
@@ -23,7 +24,6 @@ extension NativeAgentEngine {
 
     @concurrent func diagnosticsPacket() async throws -> PartFaces.Packet {
         let epoch = UInt64(Date().timeIntervalSince1970 * 1000)
-        let cognitionView = await self.cognitionView.livingStatus.reading
         let (doctor, runs, transcripts) = await MainActor.run {
             let doctor = self.doctor, runs = self.runs
             return ((isRunning: doctor.isRunning, report: doctor.report, reportAvailabilityIssue: doctor.reportAvailabilityIssue,
@@ -47,11 +47,11 @@ extension NativeAgentEngine {
                 var key: [String: JSONValue] = [:]
                 if let open = DiagnosticsFacts.ownerPage(check) { key["open"] = .string(open) }
                 if repairable {
-                    key["actions"] = .array([PageKeyAction.calls("doctor.repair", "doctor.repair", ["check_id": .string(check.checkID)]).json])
+                    key["actions"] = .array([PageKeyAction.calls("doctor.repair", "doctor.repair", ["check_id": .string(check.id)]).json])
                 }
                 if !key.isEmpty { keys[check.id] = .object(key) }
                 rows.append(.object(DiagnosticsFacts.verdict(check.status).merging([
-                    "id": .string(check.id), "checkID": .string(check.checkID), "title": .string(check.title), "detail": .string(check.detail),
+                    "id": .string(check.id), "checkID": .string(check.id), "title": .string(check.title), "detail": .string(check.detail),
                     "adverse": .bool(DoctorSafeRepairPolicy.isAdverse(check.status)), "harm": faceText(check.harm),
                     "recovery": faceText(check.recoveryAction()), "receipt": faceText(check.receipt),
                 ]) { $1 }))
@@ -78,8 +78,7 @@ extension NativeAgentEngine {
         var mac: JSONValue = .null
         if let health = doctor.health {
             mac = .object(["version": .string(health.version), "dataDir": .string(UserDisplayFormatters.tildifyPath(health.dataDir)),
-                "startedAt": DiagnosticsFacts.stamp(health.launchedAt),
-                "started": .string(health.launchedAt.formatted(date: .abbreviated, time: .shortened))])
+                "startedAt": DiagnosticsFacts.stamp(health.launchedAt)])
         }
         var recentRuns: [JSONValue] = []
         for run in runs.rows.prefix(15) {
@@ -90,18 +89,7 @@ extension NativeAgentEngine {
                 "model": faceText(run.model), "durationSeconds": run.durationSeconds.map(JSONValue.double) ?? .null,
                 "createdAt": .string(run.createdAt), "timeReadable": .bool(UserDisplayFormatters.parseISOTimestamp(run.createdAt) != nil)]))
         }
-        var living: [String: JSONValue] = ["snapshot": .null, "failedEndpoints": .null, "watchUnavailable": .null]
-        if let snapshot = cognitionView.livingSnapshot {
-            living["snapshot"] = .object([
-                "posture": .string(snapshot.posture), "postureStatus": .string(snapshot.postureStatus),
-                "postureBucket": .string(DoctorPlainCopy.bucket(for: snapshot.postureStatus)), "bodyState": .string(snapshot.bodyState),
-                "behaviorLine": .string(snapshot.behaviorLine), "deskSummary": .string(snapshot.deskSummary),
-                "approvalsSummary": .string(snapshot.approvalsSummary), "lastDreamSummary": .string(snapshot.lastDreamSummary),
-                "at": DiagnosticsFacts.stamp(cognitionView.livingRefreshStatus?.lastSuccessAt),
-            ])
-        }
-        if let status = cognitionView.livingRefreshStatus { living["failedEndpoints"] = .array(status.failedEndpoints.map(JSONValue.string)) }
-        if case .some(.unavailable(let detail)) = cognitionView.livingWatchAvailability { living["watchUnavailable"] = .string(detail) }
+        let steps = await DiagnosticsFacts.steps(dataRoot), awake = await BodyAwake.shared.standing
         let tail: [JSONValue] = doctor.activityEvents.suffix(8).map { event in
             .object(DiagnosticsFacts.verdict(event.status).merging([
                 "id": .string(event.id), "title": .string(event.title), "detail": faceText(event.detail),
@@ -109,18 +97,27 @@ extension NativeAgentEngine {
             ]) { $1 })
         }
         let refresh = doctor.activityRefresh
+        let elsewhere = await Faults.now(dataRoot, except: [.doctor])
+        for fault in elsewhere.faults { if let page = fault.page { keys[fault.id] = .object(["open": .string(page)]) } }
         let facts: [String: JSONValue] = [
             "doctor": .object([
                 "running": .bool(doctor.isRunning), "runStartedAt": DiagnosticsFacts.stamp(doctor.runStartedAt),
                 "runFailure": faceText(doctor.latestRunFailure), "reportIssue": faceText(doctor.reportAvailabilityIssue),
                 "completedAt": DiagnosticsFacts.stamp(doctor.reportCompletedAt), "checks": checks,
             ]),
+            "faults": .array(elsewhere.faults.map(\.row)), "faultsUnread": .object(elsewhere.unread.mapValues(JSONValue.string)),
             "loops": .array(loops), "backgroundCheck": backgroundCheck, "watchdog": watchdog, "mac": mac,
             "runs": .object(["read": runs.readSucceeded.map(JSONValue.bool) ?? .null, "count": .int(Int64(runs.rows.count)),
                              "recent": .array(recentRuns)]),
             "sessions": .object(["count": transcripts.loaded && transcripts.sessionIndexError == nil
                 ? .int(Int64(transcripts.sessions.count)) : .null, "error": faceText(transcripts.sessionIndexError)]),
-            "living": .object(living),
+            "steps": steps,
+            "plans": .array(PlanUse.standing(at: dataRoot).map { use in
+                .object(["id": .string(use.provider), "name": .string(use.name), "words": .string(use.words),
+                         "balance": faceText(use.balance)])
+            }),
+            "awake": .object(["for": faceText(awake.hold?.words), "since": DiagnosticsFacts.stamp(awake.since),
+                "changes": .array(awake.changes.map { .object(["at": DiagnosticsFacts.stamp($0.at), "words": .string($0.words)]) })]),
             "activity": .object(["refreshed": .bool(refresh != nil), "failed": .bool(refresh?.failedEndpoints.contains("activity") == true),
                                  "tail": .array(tail)]),
             "keys": .object(keys),
@@ -130,19 +127,18 @@ extension NativeAgentEngine {
 
     @MainActor public func bindDiagnosticsFace() {
         let changed: @MainActor () -> Void = { [weak self] in
-            Task { @MainActor [weak self] in await self?.pages.refresh(page: "diagnostics") }
+            Task { @MainActor [weak self] in await self?.pages.changed(page: "diagnostics") }
         }
         doctor.diagnosticsDidChange = changed
         runs.diagnosticsDidChange = changed
-        changed()
     }
 }
 
 private enum DiagnosticsFacts {
     static func ownerPage(_ check: CheckResult) -> String? {
-        switch check.checkID {
+        switch check.id {
         case "live.providers", "oauth_token_expiry": return "page:providers"
-        case "live.telegram": return "page:connectors"
+        case "live.telegram": return "page:connectors/telegram"
         case "status.desk_attention": return "page:desk"
         default: return nil
         }
@@ -152,6 +148,17 @@ private enum DiagnosticsFacts {
         ["status": .string(status), "bucket": .string(DoctorPlainCopy.bucket(for: status))]
     }
 
+    static func steps(_ dataRoot: URL) async -> JSONValue {
+        func counts(_ value: TurnTraceThinkingReader.Counts) -> JSONValue {
+            .object(["calls": .int(Int64(value.calls)), "turns": .int(Int64(value.turns))])
+        }
+        do {
+            let read = try await TurnTraceThinkingReader.shared.read(dataRoot: dataRoot, now: Date())
+            return .object(["today": counts(read.today), "week": counts(read.week), "unread": .null])
+        } catch {
+            return .object(["today": .null, "week": .null, "unread": .string(error.localizedDescription)])
+        }
+    }
 
     static func stamp(_ date: Date?) -> JSONValue { date.map { .string(NativeTimestampFormat.plainZulu($0)) } ?? .null }
 }

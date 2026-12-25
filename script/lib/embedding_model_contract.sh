@@ -3,7 +3,9 @@
 # remain owned by CoreMLEmbeddingProvider.
 nativeagent_require_embedding_model() {
   local source="$1" links
-  [[ -r "$source/embedding.json" && -d "$source/embedding.mlpackage" && -s "$source/vocab.txt" ]] || {
+  [[ -f "$source/embedding.json" && -r "$source/embedding.json" && -d "$source/embedding.mlpackage" &&
+     -s "$source/embedding.mlpackage/Manifest.json" && -s "$source/embedding.mlpackage/Data/com.apple.CoreML/model.mlmodel" &&
+     -s "$source/embedding.mlpackage/Data/com.apple.CoreML/weights/weight.bin" && -f "$source/vocab.txt" && -s "$source/vocab.txt" ]] || {
     echo "[embedding] incomplete model at $source: require embedding.json, embedding.mlpackage and vocab.txt" >&2
     return 1
   }
@@ -17,4 +19,12 @@ nativeagent_require_embedding_model() {
     echo "[embedding] packaged model must contain regular local resources: $source" >&2
     return 1
   }
+}
+
+nativeagent_pack_embedding_model() {
+  local source="$1" destination="$2"
+  nativeagent_require_embedding_model "$source" || return 1
+  mkdir "$destination" || return 1
+  cp -cpR "$source/embedding.json" "$source/embedding.mlpackage" "$source/vocab.txt" "$destination/" || return 1
+  touch -r "$destination/embedding.json" "$destination"
 }

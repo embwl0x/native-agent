@@ -65,8 +65,12 @@ enum OAuthTokenManager {
             throw mapTransportError(error, fallback: transientNetworkError(error, provider: provider, host: endpoint.host, operation: "refresh"))
         }
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        try ProviderFailure.checkNetworkAccess(http)
         let status = http.statusCode
-        if status == 429 { throw LLMError.failure(.rateLimited(retryAfter: parseRetryAfterSeconds(from: response))) }
+        if status == 429 {
+            let wait = ProviderWait(from: response)
+            throw LLMError.failure(.rateLimited(retryAfter: wait?.seconds, timing: wait?.timing))
+        }
         if (500..<600).contains(status) { throw LLMError.transient(message: "\(provider) refresh HTTP \(status) (temporary)") }
         if !(200..<300).contains(status) {
             if provider == "xai_oauth_direct" { throw xaiRejection(status, data) }

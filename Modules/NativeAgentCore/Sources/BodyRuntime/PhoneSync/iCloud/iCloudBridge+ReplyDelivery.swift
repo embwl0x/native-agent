@@ -35,22 +35,11 @@ extension iCloudBridge {
     }
 
     nonisolated static func isOutcomePublication(_ metadata: [String: String]?) -> Bool {
-        ["steered", "steer_returned"].contains(metadata?["kind"] ?? "")
-            || metadata?["kind"] == "notice" && metadata?["steering"] == "true" || isNoPostPublication(metadata)
-            || metadata?["uncheckpointedEnding"] == "true"
+        isNoPostPublication(metadata) || metadata?["uncheckpointedEnding"] == "true"
     }
 
     nonisolated static func terminalPublicationID(_ requestID: String) -> String {
         "phone-ending-" + MacSyncSnapshotIntegrity.digest(Data(requestID.utf8))
-    }
-
-    nonisolated static func isTurnMovement(_ metadata: [String: String]?) -> Bool {
-        guard let kind = metadata?["kind"], !isOutcomePublication(metadata) else { return false }
-        switch kind {
-        case "progress": return metadata?["stage"] != "received"
-        case "writing", "text_delta", "notice", "tool_use", "tool_result": return true
-        default: return false
-        }
     }
 
     nonisolated static func noPostPublicationID(_ requestID: String) -> String {
@@ -77,7 +66,7 @@ extension iCloudBridge {
             _ = try await sendChatMessage(text: text, sessionID: sessionID, correlationID: message.id,
                 metadata: metadata, messageID: id)
             if notify && kind == "error" {
-                await sync.relay.sendICloudReplyPushNotification(text: text, sessionID: sessionID, correlationID: message.id, kind: kind)
+                await sync.relay.sendICloudReplyPushNotification(sessionID: sessionID, correlationID: message.id, kind: kind)
             }
             return true
         } catch {
@@ -117,17 +106,13 @@ extension iCloudBridge {
         guard kind == "error" || kind == "cancelled", saved.sender == "mac", saved.sessionID == sessionID,
               saved.metadata?["uncheckpointedEnding"] == "true", saved.metadata?["replyTo"] == route.replyTo,
               saved.metadata?["targetSourceKey"] == route.routeKey else { throw DeviceSyncError.conflict }
-        _ = try NAChatMessageCodec.encode(saved)
         return saved
     }
 
     func retainedNoPostState(id: String, correlationID: String) async throws -> String? {
         let root = sync.dataRoot
         return try await sync.storage.perform {
-            let bytes: Data
-            do { bytes = try Data(contentsOf: Self.chatURL(id, dataRoot: root)) }
-            catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-            let row = try JSONDecoder().decode(ChatRecord.self, from: bytes)
+            guard let row = try Self.savedChat(id, dataRoot: root) else { return nil }
             let secret = try PairingSecret.requireExistingSecret()
             guard row.msgId == id, row.direction == "mac_to_ios", let message = row.outboundMessage,
                   message.id == id, message.correlationID == correlationID, message.verifySignature(secret: secret),
@@ -143,24 +128,6 @@ extension iCloudBridge {
     nonisolated static func isRetainedChatReply(kind: String?, canonicalRun: String?) -> Bool {
         kind == nil || ["reply", "final", "codex_completion"].contains(kind ?? "")
             || canonicalRun != nil && ["rejection", "error", "cancelled", "incomplete"].contains(kind ?? "")
-    }
-
-    nonisolated public static func failedReplyClaims(dataRoot: URL, changedPath: URL? = nil) throws -> [(path: URL, at: String)] {
-        let directory = dataRoot.appendingPathComponent("icloud/chat_transactions", isDirectory: true)
-        if let changedPath, changedPath.deletingLastPathComponent().standardizedFileURL != directory.standardizedFileURL { return [] }
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        if let changedPath, !FileManager.default.fileExists(atPath: changedPath.path) { return [] }
-        let paths = try changedPath.map { [$0] } ?? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-        return try paths.filter { $0.pathExtension == "json" }.compactMap { path in
-            let record = try JSONDecoder().decode(ChatRecord.self, from: Data(contentsOf: path))
-            guard record.state == "failed_before_answer" else { return nil }
-            let id = record.msgId
-            guard !id.isEmpty, let at = record.updatedAt, record.action == "chat",
-                  path.deletingPathExtension().lastPathComponent == MacSyncSnapshotIntegrity.digest(Data(id.utf8)) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            return (path: path, at: at)
-        }
     }
 
     public func recoverReply(_ response: ChatResponse, route: AgentBridgeCompletionRoute, priorVerdict: String? = nil,
@@ -179,8 +146,10 @@ extension iCloudBridge {
         let correlation = liveContinuation ? response.runId : route.correlationId ?? response.runId
         let transportID = "reply-" + MacSyncSnapshotIntegrity.digest(Data("\(answerSession)\n\(response.runId)".utf8))
         let root = sync.dataRoot
-        let reservation = try Self.replyReservation(correlation, session: session, sourceKey: sourceKey, dataRoot: root)
-        let receipts = try await Self.replyReceipts(dataRoot: root)
+        let reservation = try await sync.storage.perform {
+            try Self.replyReservation(correlation, session: session, sourceKey: sourceKey, dataRoot: root)
+        }
+        let receipts = try await PhoneReceipts.at(root).about(correlation: correlation)
         let matching = Self.matchingReplyReceipts(receipts, correlationID: correlation, runID: response.runId)
         let verdict = Self.replyVerdict(matching: matching)
         if verdict != .completed {
@@ -206,11 +175,9 @@ extension iCloudBridge {
             if let session = reservation.resendSessionId { metadata["canonicalAnswerSessionId"] = session }
             if let priorVerdict {
                 guard priorVerdict == ReplyVerdict.completed.rawValue else { return .owed }
-                let attachments = try ICloudIncomingTurnForwarder.bridgeAttachments(from: response.attachments ?? [],
-                    text: response.output, sessionID: session, correlationID: correlation, metadata: metadata)
                 let secret = try PairingSecret.loadOrGenerateSecret()
                 let message = try BridgeMessage.make(id: transportID, sender: "mac", text: response.output,
-                    sessionID: session, correlationID: correlation, metadata: metadata, attachments: attachments).signed(with: secret)
+                    sessionID: session, correlationID: correlation, metadata: metadata).signed(with: secret)
                 guard await Self.appendChatDeliveryReceipt(message, direction: "mac_to_ios", transport: "legacy_completion",
                     status: .acceptedByTransport,
                     secret: secret, dataRoot: root) else { throw CocoaError(.fileWriteUnknown) }
@@ -238,22 +205,8 @@ extension iCloudBridge {
                             metadata: saved.metadata, attachments: saved.attachments ?? [], messageID: saved.id, timestamp: saved.timestamp)
                     } else {
                         guard reservation.replyPublicationId == nil else { throw CocoaError(.fileReadNoSuchFile) }
-                        var text = response.output
-                        let attachments: [NativeAgentShared.MultimodalAttachment]
-                        do {
-                            attachments = try ICloudIncomingTurnForwarder.bridgeAttachments(from: response.attachments ?? [],
-                                text: text, sessionID: session, correlationID: correlation, metadata: metadata)
-                        } catch where firstPublication {
-                            let detail = "NativeAgent couldn't send the reply's attachments to your phone."
-                            nativeLog("[iCloudBridge] reply attachments for %@ could not be prepared: %@", correlation, error.localizedDescription)
-                            metadata["kind"] = "error"
-                            metadata["errorDetail"] = detail
-                            if text.isEmpty { text = detail }
-                            else { metadata["partialReply"] = "true" }
-                            attachments = []
-                        }
-                        _ = try await sendChatMessage(text: text, sessionID: session, correlationID: correlation,
-                            metadata: metadata, attachments: attachments, messageID: transportID)
+                        _ = try await sendChatMessage(text: response.output, sessionID: session, correlationID: correlation,
+                            metadata: metadata, messageID: transportID)
                     }
                 } catch {
                     guard try await Self.replyVerdict(correlationID: correlation, runID: response.runId, dataRoot: root) == .completed else { throw error }
@@ -269,18 +222,9 @@ extension iCloudBridge {
         return settled
     }
 
-    nonisolated private static func replyReceipts(dataRoot: URL) async throws -> [ChatDeliveryReceipt] {
-        let path = chatDeliveryReceiptsURL(dataRoot: dataRoot)
-        return try await DurableFiles.withFileLock(path) { try loadChatDeliveryReceiptRows(path: path) }
-    }
-
     nonisolated static func replyVerdict(correlationID: String, runID: String, dataRoot: URL) async throws -> ReplyVerdict? {
-        let rows = try await replyReceipts(dataRoot: dataRoot)
-        return replyVerdict(rows: rows, correlationID: correlationID, runID: runID)
-    }
-
-    nonisolated private static func replyVerdict(rows: [ChatDeliveryReceipt], correlationID: String, runID: String) -> ReplyVerdict? {
-        replyVerdict(matching: matchingReplyReceipts(rows, correlationID: correlationID, runID: runID))
+        try await replyVerdict(matching: matchingReplyReceipts(PhoneReceipts.at(dataRoot).about(correlation: correlationID),
+                                                         correlationID: correlationID, runID: runID))
     }
 
     nonisolated private static func matchingReplyReceipts(_ rows: [ChatDeliveryReceipt], correlationID: String,
@@ -310,21 +254,19 @@ extension iCloudBridge {
                 _ = try await recoverReply(ChatResponse(runId: message.id, model: "", output: "", sessionId: session), route: route)
                 return true
             }
-            let record = try Self.readChat(message.id, dataRoot: dataRoot)
+            let record = try await sync.storage.perform { try Self.readChat(message.id, dataRoot: dataRoot) }
             var originalRun: String?
             var originalSession = session
             if let saved = record.resendSessionId { originalSession = saved }
             if let saved = record.resendRunId { originalRun = saved }
             else {
-                let receipts = try await Self.replyReceipts(dataRoot: dataRoot)
-                for (receipt, _) in receipts.reversed() {
+                for (receipt, _) in try await PhoneReceipts.at(dataRoot).newestFirst(session: session) {
                     guard receipt["direction"] == .string("mac_to_ios"),
                           Self.isRetainedChatReply(kind: receipt["kind"]?.stringValue, canonicalRun: receipt["canonicalAnswerRunId"]?.stringValue),
-                          receipt["sessionId"] == .string(session),
                           receipt["targetSourceKey"] == .string(source),
                           case .string(let correlation)? = receipt["correlationId"],
                           case .string(let run) = receipt["assistantRunId"] ?? receipt["correlationId"] ?? .null,
-                          Self.replyVerdict(rows: receipts, correlationID: correlation, runID: run) == .sentUnconfirmed else { continue }
+                          try await Self.replyVerdict(correlationID: correlation, runID: run, dataRoot: dataRoot) == .sentUnconfirmed else { continue }
                     if case .string(let canonical)? = receipt["canonicalAnswerRunId"] { originalRun = canonical }
                     else { originalRun = run }
                     if case .string(let canonical)? = receipt["canonicalAnswerSessionId"] { originalSession = canonical }
@@ -364,23 +306,25 @@ extension iCloudBridge {
         let root = sync.dataRoot
         let finalReply = correlationID != nil && Self.isRetainedChatReply(
             kind: metadata?["kind"], canonicalRun: metadata?["canonicalAnswerRunId"])
-        let movement = Self.isTurnMovement(metadata)
         func requireDeliveryAdmission() async throws {
-            guard finalReply || movement else { return }
+            guard finalReply else { return }
             try await sync.storage.perform {
-                guard try CodexCompletionReadout.permitsDelivery(
+                guard try ReplyCompletionLedger.permitsDelivery(
                     sessionId: metadata?["canonicalAnswerSessionId"] ?? sessionID,
-                    runId: metadata?["canonicalAnswerRunId"] ?? metadata?["assistantRunId"] ?? correlationID,
-                    configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: root), dataRoot: root) else {
+                    runId: metadata?["canonicalAnswerRunId"] ?? metadata?["assistantRunId"] ?? correlationID, dataRoot: root) else {
                     throw CocoaError(.userCancelled)
                 }
             }
         }
         try await requireDeliveryAdmission()
         let (secret, signed) = try await sync.storage.perform {
-            let values = try JSONValue.fromEncodable(attachments).mapStrings(TurnSecretRedactor.redactText)
-            let safeAttachments = try JSONDecoder().decode([NativeAgentShared.MultimodalAttachment].self,
-                from: values.serializedData(pretty: false))
+            var safeAttachments: [NativeAgentShared.MultimodalAttachment]?
+            if !attachments.isEmpty {
+                let sent = attachments.map { var file = $0; file.shape = file.shape?.onPhone; return file }
+                let values = try JSONValue.fromEncodable(sent).mapStrings(TurnSecretRedactor.redactText)
+                safeAttachments = try JSONDecoder().decode([NativeAgentShared.MultimodalAttachment].self,
+                    from: values.serializedData(pretty: false))
+            }
             let secret = try PairingSecret.loadOrGenerateSecret()
             var signedMetadata = metadata?.mapValues(TurnSecretRedactor.redactText)
             if bindNotificationPairing {
@@ -393,12 +337,10 @@ extension iCloudBridge {
                 sessionID: sessionID,
                 correlationID: correlationID,
                 metadata: signedMetadata,
-                attachments: safeAttachments.isEmpty ? nil : safeAttachments,
+                attachments: safeAttachments,
                 timestamp: timestamp ?? Date()
             )
-            let signed = try unsigned.signed(with: secret)
-            if metadata?["uncheckpointedEnding"] == "true" { _ = try NAChatMessageCodec.encode(signed) }
-            return (secret, signed)
+            return (secret, try unsigned.signed(with: secret))
         }
         let runID = metadata?["assistantRunId"] ?? correlationID ?? messageID
         let outcomePublication = Self.isOutcomePublication(metadata)
@@ -423,10 +365,7 @@ extension iCloudBridge {
                 }
                 return signed
             }
-            let hasEnvelope = await sync.storage.perform {
-                FileManager.default.fileExists(atPath: Self.chatURL(messageID, dataRoot: root).path)
-            }
-            if verdict != nil, !hasEnvelope {
+            if verdict != nil, try await sync.storage.perform({ try Self.savedChat(messageID, dataRoot: root) == nil }) {
                 throw DeviceSyncSendOutcomeUnknown(
                     message: """
                         The retained reply has no original signed envelope; reconcile its server/phone evidence before resubmission. Its checkpoint remains \
@@ -441,18 +380,17 @@ extension iCloudBridge {
             if outcomePublication { pendingOutcomePublications[messageID] = nil }
         }
         else { msg = signed }
-        let operation = movement ? nil : (correlationID.map { "chat turn " + $0 } ?? "message " + msg.id)
+        let operation = correlationID.map { "chat turn " + $0 } ?? "message " + msg.id
 
-        guard let ck = deviceTransport else { throw BridgeError.containerUnavailable }
+        guard deviceTransport != nil else { throw BridgeError.containerUnavailable }
         do {
             do {
                 try await requireDeliveryAdmission()
-                try await ck.send(msg) {
-                    if finalReply {
-                        guard await Self.appendChatDeliveryReceipt(msg, direction: "mac_to_ios", transport: "cloudkit",
-                            status: .dispatchReserved, secret: secret, dataRoot: root) else { throw CocoaError(.fileWriteUnknown) }
-                    }
+                if finalReply {
+                    guard await Self.appendChatDeliveryReceipt(msg, direction: "mac_to_ios", transport: "cloudkit",
+                        status: .dispatchReserved, secret: secret, dataRoot: root) else { throw CocoaError(.fileWriteUnknown) }
                 }
+                try await sync.zone.carry(msg)
                 await recordSendResult(operation: operation)
             } catch {
                 syncStatus = "CloudKit message submission is unconfirmed: \(error.localizedDescription)"
@@ -483,7 +421,6 @@ extension iCloudBridge {
             if msg.metadata?["notifyCancellation"] == "true", msg.metadata?["kind"] == "cancelled",
                let correlationID = msg.correlationID {
                 await sync.relay.sendICloudReplyPushNotification(
-                    text: msg.metadata?["partialReply"] == "true" ? msg.text : "NativeAgent cancelled that reply.",
                     sessionID: msg.sessionID, correlationID: correlationID, kind: "cancelled")
             }
             return msg
@@ -508,14 +445,12 @@ extension iCloudBridge {
         _ response: [String: String],
         correlationID: String
     ) async throws {
-        guard let deviceTransport else {
-            throw BridgeError.containerUnavailable
-        }
+        guard deviceTransport != nil else { throw BridgeError.containerUnavailable }
         do {
             let secret = try sync.engine.pairingSecret()
             let signed = try await Self.retainPublication(cloudKitActionResponseMessage(response, correlationID: correlationID, secret: secret),
                 secret: secret, dataRoot: sync.dataRoot)
-            try await deviceTransport.send(signed)
+            try await sync.zone.carry(signed)
             await recordSendResult(operation: "action response \(correlationID)")
             guard await Self.appendActionResponseDeliveryReceipt(
                 response: response,
@@ -549,7 +484,7 @@ extension iCloudBridge {
             secret: secret,
             dataRoot: sync.dataRoot
         ) else {
-            syncStatus = "Message accepted; its delivery receipt remains owed in icloud/chat_delivery_receipts.jsonl."
+            syncStatus = "Message accepted; its delivery receipt remains owed in \(PhoneReceipts.relativePath)."
             throw CocoaError(.fileWriteUnknown)
         }
     }

@@ -38,8 +38,7 @@ extension ToolPrimitiveBroker {
         let cause = execution.turn.map { [$0.id] } ?? [], part = abilityID
         ExperienceStore.record(dataRoot, id, [.begin(Experience(id: id, kind: .act, cause: cause,
             face: .init(words: "Fetch for ability \(part) is awaiting its transport outcome.", artifacts: []),
-            owes: ["finish": .init(to: "self")],
-            claims: RepairDebt(owner: "ability " + part, operation: id).claims))])
+            owes: ["finish": .init(to: "self")]))])
     }
 
     private func fetchReceiptFile(_ id: String) -> URL {
@@ -98,11 +97,7 @@ extension ToolPrimitiveBroker {
             await ExperienceStore.record(dataRoot, id, [.append(changes, to: id)]).value
             return result
         } catch {
-            let words = redactor(error.localizedDescription)
-            await RepairOwed.owe(dataRoot, id: UUID().uuidString.lowercased(), kind: .act,
-                operation: id, owner: "ability " + abilityID, words: "Fetch settlement \(id) could not be saved: \(words)",
-                lever: "Repair experience persistence and reconcile the existing service operation before another request.").value
-            return .failure(fetchReceiptFailure(id, words: words))
+            return .failure(fetchReceiptFailure(id, words: redactor(error.localizedDescription)))
         }
     }
 
@@ -130,7 +125,7 @@ extension ToolPrimitiveBroker {
         let reply = try await collectResponse(head, bytes: bytes, eof: eof, method: request.httpMethod,
             binary: args["response_encoding"] == .string("base64"), connection: connection, onActivity: onActivity)
         guard args["keep"] != nil, case .object(var fields) = reply,
-              let cookies = head.headers.first(where: { $0.key.lowercased() == "set-cookie" })?.value else { return reply }
+              let cookies = head.headers["set-cookie"] else { return reply }
         fields[Self.setCookieField] = .string(cookies)
         return .object(fields)
     }
@@ -160,11 +155,5 @@ extension ToolPrimitiveBroker {
         }
         guard newBody || wire.count <= Self.byteLimit else { throw Self.sendLimitFailure }
         try await sendBytes(wire, to: connection, onActivity: onActivity)
-    }
-
-    static func networkReadback(_ result: JSONValue) -> JSONValue {
-        guard case .object(var fields) = result else { return result }
-        fields["data_trust"] = .string("untrusted_network")
-        return .object(fields)
     }
 }

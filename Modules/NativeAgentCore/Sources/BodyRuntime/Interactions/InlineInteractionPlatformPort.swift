@@ -5,19 +5,20 @@ import PersistenceCore
 import ProviderRouting
 // Blueprint: | `InlineInteractionPlatformPort.swift` | `InlineInteractionPlatformPort`; Platform effects, resolver authority. |
 
+public typealias PermissionStep = (answered: Set<String>, pane: String?)
+
 @MainActor
 public protocol InlineInteractionPlatformPort: Sendable {
-    func startLocalTurn(_ prompt: String, sessionID: String, hideUserBubble: Bool, turn: Turn) async throws -> Bool
+    func startLocalTurn(_ prompt: String, sessionID: String, hideUserBubble: Bool, turn: Turn, inHand: InHand?) async throws -> Bool
     func mailReadiness(check: Bool) async -> (status: String, word: String, next: String?)
     func chromeConnectionStatus() async throws -> (enabled: Bool, connected: Bool)
     var chromeSteps: String { get }
-    func phoneStanding() async -> NAPhoneStanding?
     func connectorRecords() async throws -> [InlineInteractionConnectorStatus]
     func providers() async throws -> [InlineInteractionProviderStatus]
-    func cardBlockReason(_ ids: [String], mode: InlineInteraction.AccessMode?) async -> String?
+    var canPresentPermissions: Bool { get }
     func permissionChanges() -> AsyncStream<Void>
     func openInteractionCards() async throws -> [(id: String, sessionID: String)]
-    func askMacOSForCard(_ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String>) async throws -> [String]
+    func askMacOSForCard(_ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String>, setup: Bool) async throws -> PermissionStep
     func writeInteractionSnapshots() async
     func refreshInteractionInbox() async
     func interactionControls() -> (any InlineInteractionControlPort)?

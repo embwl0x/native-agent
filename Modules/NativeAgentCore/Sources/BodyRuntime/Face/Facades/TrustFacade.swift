@@ -9,42 +9,16 @@ import SenseCore
 // Blueprint: | `TrustFacade.swift` | Checked policy, audit and capability publication through canonical mutation owners |
 
 public struct MacControlAuditEntry: Identifiable, Decodable, Sendable {
-    public var id: String { receiptID ?? "\(ts)-\(method)" }
-
-    var receiptID: String?
-    var method: String
-    var category: String?
-    var argsHash: String?
-    var trigger: String?
-    var triggerSource: String?
-    var approvalRequired: Bool?
-    var approved: Bool?
-    var exitCode: Int?
-    var stdout: String?
-    var stderr: String?
-    var durationMs: Int?
-    var executedAt: String?
-    var blocked: Bool?
-    var blockReason: String?
-
+    public let id: String
     public var ts: String
     public var action: String
     public var detail: String?
     public var allowed: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case receiptID = "id"
+        case id
         case method
-        case category
-        case argsHash = "args_hash"
-        case trigger
-        case triggerSource = "trigger_source"
-        case approvalRequired = "approval_required"
-        case approved
-        case exitCode = "exit_code"
-        case stdout
         case stderr
-        case durationMs = "duration_ms"
         case executedAt = "executed_at"
         case blocked
         case blockReason = "block_reason"
@@ -53,41 +27,14 @@ public struct MacControlAuditEntry: Identifiable, Decodable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
 
-        receiptID = try c.decode(String.self, forKey: .receiptID)
-        let decodedMethod = try c.decode(String.self, forKey: .method)
-        category = try c.decodeIfPresent(String.self, forKey: .category)
-        argsHash = try c.decodeIfPresent(String.self, forKey: .argsHash)
-        trigger = try c.decodeIfPresent(String.self, forKey: .trigger)
-        triggerSource = try c.decodeIfPresent(String.self, forKey: .triggerSource)
-        approvalRequired = try c.decodeIfPresent(Bool.self, forKey: .approvalRequired)
-        approved = try c.decodeIfPresent(Bool.self, forKey: .approved)
-        exitCode = try c.decodeIfPresent(Int.self, forKey: .exitCode)
-        stdout = try c.decodeIfPresent(String.self, forKey: .stdout)
-        stderr = try c.decodeIfPresent(String.self, forKey: .stderr)
-        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
-        let decodedExecutionTime = try c.decode(String.self, forKey: .executedAt)
-        executedAt = decodedExecutionTime
-        blocked = try c.decodeIfPresent(Bool.self, forKey: .blocked)
-        blockReason = try c.decodeIfPresent(String.self, forKey: .blockReason)
-
-        ts = decodedExecutionTime
-        method = decodedMethod
-        action = method
-        detail = Self.firstNonEmpty(blockReason, stderr)
-        if let b = blocked {
-            allowed = !b
-        } else {
-            allowed = nil
-        }
+        id = try c.decode(String.self, forKey: .id)
+        action = try c.decode(String.self, forKey: .method)
+        ts = try c.decode(String.self, forKey: .executedAt)
+        allowed = try c.decodeIfPresent(Bool.self, forKey: .blocked).map { !$0 }
+        let reason = try c.decodeIfPresent(String.self, forKey: .blockReason)
+        let stderr = try c.decodeIfPresent(String.self, forKey: .stderr)
+        detail = [reason, stderr].compactMap { $0 }.first { !$0.isEmpty }
     }
-
-    private static func firstNonEmpty(_ candidates: String?...) -> String? {
-        for c in candidates {
-            if let s = c, !s.isEmpty { return s }
-        }
-        return nil
-    }
-
 }
 
 public enum MacControlAuditLogRead: Sendable {
@@ -126,11 +73,32 @@ public final class TrustFacade {
     @ObservationIgnored public var policyDidChange: (@MainActor () -> Void)?
 
     @ObservationIgnored private lazy var policyRead = LatestRead()
+    @ObservationIgnored private var policyEvents: EventDeadlinePhysiology.ReadEvents?
+    @ObservationIgnored private var policyWatcher: Task<Void, Never>?
     @ObservationIgnored private var settingsFeed: SettingsFeedProjection?
 
     public func bindSettingsFeed(_ feed: SettingsFeedProjection) {
         settingsFeed = feed
         publishSettings()
+        guard policyWatcher == nil else { return }
+        let path = TrustCenter.policyURL(dataRoot: dataRoot)
+        policyWatcher = Task { [weak self] in
+            let events = await EventDeadlinePhysiology.readEvents(paths: [path])
+            self?.policyEvents = events
+            _ = await self?.readPolicy()
+            for await _ in events.stream {
+                guard !Task.isCancelled, let self else { break }
+                _ = await readPolicy()
+            }
+            await events.cancel()
+        }
+    }
+
+    isolated deinit { policyWatcher?.cancel() }
+
+    public func reconcilePolicy() async {
+        if policy == nil || policyReadError != nil { _ = await readPolicy() }
+        else { await policyEvents?.reconcile() }
     }
 
     private func publishSettings() { settingsFeed?.updateTrust(policy: policy, issue: policyReadError) }
@@ -172,55 +140,21 @@ public final class TrustFacade {
         return result
     }
 
-    public private(set) var capabilityCatalogSources: [CapabilityCatalogSource] = []
-    public private(set) var catalogRefresh: PanelRefreshStatus?
-
-    public var capabilityNetwork: CapabilityTrustNetwork?
-    public internal(set) var latestCapabilityTrustEvaluation: CapabilityTrustEvaluation?
-    @ObservationIgnored let capabilityEvaluationRead = LatestRead()
-    @ObservationIgnored nonisolated(unsafe) private var abilityObserver: NotificationCenter.ObservationToken?
-    @ObservationIgnored private var capabilityChangeTask: Task<Void, Never>?
-    @ObservationIgnored private var capabilityChangeRequested = false
     @ObservationIgnored var capabilitiesDidChange: (@MainActor @Sendable () async -> Void)?
-    public private(set) var capabilitySummary: CapabilitySummaryResponse?
-    public private(set) var capabilitySummaryError: String?
-    public private(set) var privacyMap: PrivacyMap?
+    public private(set) var latestCapabilityTrustEvaluation: CapabilityTrustEvaluation?
+    @ObservationIgnored private let capabilityEvaluationRead = LatestRead()
 
-    public func refreshPrivacyMap() async {
-        let root = dataRoot
-        _ = await privacyRead.read({
-            await Task.detached(priority: .utility) {
-                PrivacyMap(dataRoot: root, generatedAt: ManifestSigner.isoTimestamp(Date()))
-            }.value
-        }, publish: { privacyMap = $0 })
+    nonisolated static func catalogFiles(_ root: URL) -> [URL] {
+        ["catalog/sources/sources.json", "catalog/trust/roots.json"].map { root.appendingPathComponent($0) }
     }
-    @ObservationIgnored private let privacyRead = LatestRead()
-    @ObservationIgnored private let catalogRead = LatestRead()
 
-    public func refreshCapabilityCatalog() async -> [(endpoint: String, label: String, error: Error)] {
-        let read = await catalogRead.read({
-            var summary: CapabilitySummaryResponse?
-            var sources: [CapabilityCatalogSource]?
-            var network: CapabilityTrustNetwork?
-            var failures: [(endpoint: String, label: String, error: Error)] = []
-            do { summary = try await loadCapabilities() }
-            catch { failures.append(("capability summary", "getCapabilities", error)) }
-            do { sources = try await catalogSources() }
-            catch { failures.append(("catalog sources", "getCapabilityCatalogSources", error)) }
-            do { network = try await loadCapabilityNetwork() }
-            catch { failures.append(("capability trust", "getCapabilityTrust", error)) }
-            return (summary, sources, network, failures)
-        }, publish: { read in
-            if let value = read.0 { capabilitySummary = value }
-            capabilitySummaryError = read.3.first { $0.endpoint == "capability summary" }?.error.localizedDescription
-            if let value = read.1 { capabilityCatalogSources = value }
-            if let value = read.2 { capabilityNetwork = value }
-            catalogRefresh = PanelRefreshStatus(lastAttemptAt: Date(),
-                lastSuccessAt: read.3.isEmpty ? Date() : catalogRefresh?.lastSuccessAt,
-                failedEndpoints: read.3.map { $0.endpoint })
-        })
-        await capabilitiesDidChange?()
-        return read.3
+    @concurrent nonisolated func catalogReadError() async -> String? {
+        let files = Self.catalogFiles(dataRoot)
+        do {
+            _ = try CapabilityCatalogStoreReader.loadCatalogSourcesChecked(at: files[0])
+            _ = try CapabilityCatalogStoreReader.loadCapabilityTrustRootsChecked(at: files[1])
+            return nil
+        } catch { return error.localizedDescription }
     }
 
     public nonisolated init(
@@ -229,37 +163,13 @@ public final class TrustFacade {
     ) {
         self.dataRoot = dataRoot
         self.connectorActionStatuses = connectorActionStatuses
-        abilityObserver = NotificationCenter.default.addObserver(for: AbilityStore.DidChange.self) { [weak self] event in
-            await self?.capabilitySourceChanged(event.path)
-        }
-    }
-
-    isolated deinit {
-        if let abilityObserver { NotificationCenter.default.removeObserver(abilityObserver) }
-        capabilityChangeTask?.cancel()
-    }
-
-    private func capabilitySourceChanged(_ path: String) {
-        let root = AbilityStore(dataRoot: dataRoot).root
-        let changed = URL(fileURLWithPath: path)
-        guard changed.path == root.path || changed.deletingLastPathComponent().path == root.path else { return }
-        capabilityChangeRequested = true
-        guard capabilityChangeTask == nil else { return }
-        capabilityChangeTask = Task { [weak self] in
-            guard let self else { return }
-            defer { capabilityChangeTask = nil }
-            repeat {
-                capabilityChangeRequested = false
-                _ = await refreshCapabilityCatalog()
-            } while capabilityChangeRequested && !Task.isCancelled
-        }
     }
 
     public func checkCapabilityTrust(id: String) async throws -> CapabilityTrustEvaluation {
         let evaluation = try await capabilityEvaluationRead.read({ try await evaluateCapability(id: id) }, publish: {
             latestCapabilityTrustEvaluation = $0
         })
-        _ = await refreshCapabilityCatalog()
+        await capabilitiesDidChange?()
         return evaluation
     }
 
@@ -287,35 +197,6 @@ public final class TrustFacade {
         TrustCenter(dataRoot: dataRoot)
     }
 
-    public nonisolated func loadCapabilities() async throws -> CapabilitySummaryResponse {
-        guard let connectorActionStatuses else { throw CapabilityTrustError.unavailable }
-        let nowISO = ManifestSigner.isoTimestamp(Date())
-        let root = dataRoot
-        let rows = try await capabilityRecordsFull(
-            dataRoot: root, nowISO: nowISO,
-            connectorActionStatuses: connectorActionStatuses
-        )
-        let records = try rows.map { try CapabilityRecord(catalogRow: $0) }
-        var active = 0
-        let activeStatuses: Set<String> = ["active", "installed", "ready", "configured"]
-        var identities: Set<String> = []
-        for record in records {
-            guard !record.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw RuntimeReadError.unreadableFeed(
-                    "The capability list does not add up (one or more entries have no stable id). Refresh before relying on it.")
-            }
-            guard identities.insert(record.id).inserted else {
-                throw RuntimeReadError.unreadableFeed("The capability list does not add up (the list contains duplicate ids). Refresh before relying on it.")
-            }
-            let status = (record.status ?? "").lowercased()
-            if activeStatuses.contains(status) { active += 1 }
-        }
-        return CapabilitySummaryResponse(
-            records: records,
-            summary: CapabilityCounts(total: records.count, active: active)
-        )
-    }
-
     public func load() async throws -> TrustPolicy {
         try await readPolicy().typed.get()
     }
@@ -324,32 +205,20 @@ public final class TrustFacade {
         await MacControlAuditLogRead.read(dataRoot: dataRoot, limit: limit)
     }
 
-    public nonisolated func rawPolicy() async throws -> [String: JSONValue] {
-        try await readPolicy().raw.get()
+    nonisolated func checkedPolicy() async throws -> (raw: [String: JSONValue], typed: TrustPolicy) {
+        let result = await readPolicy()
+        return (try result.raw.get(), try result.typed.get())
     }
 
     public nonisolated func snapshotData() async throws -> Data {
-        var snapshot = try await rawPolicy()
-        let policy = try TrustPolicy(policyObject: snapshot)
+        let (raw, policy) = try await checkedPolicy()
+        var snapshot = raw
         let accessMode = TrustAccessModeCapabilityCatalog.agentAccessMode(from: policy)
         snapshot["resolvedPreset"] = MobileTrustAction.Preset.matching(policy: policy, accessMode: accessMode)
             .map { .string($0.rawValue) } ?? .null
         snapshot["effectivePermissionLevel"] = .string(
             TrustAccessModeCapabilityCatalog.fullMacGrantIsActive(policy) ? "full_mac_os" : policy.permissionLevel)
         return try JSONValue.object(snapshot).serializedData(pretty: false)
-    }
-
-    public nonisolated func listBackups() async throws -> [BackupRecord] {
-        try TrustBackupPersistence.readBackupRecords(root: dataRoot)
-    }
-
-    @discardableResult
-    public func refreshBackups() async throws -> [BackupRecord] {
-        try await listBackups()
-    }
-
-    public nonisolated func loadCapabilityNetwork() async throws -> CapabilityTrustNetwork {
-        try await capabilityTrust().network()
     }
 
     public nonisolated func evaluateCapability(id: String) async throws -> CapabilityTrustEvaluation {
@@ -364,18 +233,6 @@ public final class TrustFacade {
     }
 }
 
-
-extension TrustFacade {
-    public nonisolated func catalogSources() async throws -> [CapabilityCatalogSource] {
-        try CapabilityCatalogStoreReader.catalogSources(dataRoot: dataRoot).map { try CapabilityCatalogSource(row: .object($0)) }
-    }
-}
-
-extension TrustFacade {
-    public func inboxEnabled() async throws -> Bool {
-        TrustCenter.inboxEnabled(in: try await rawPolicy())
-    }
-}
 
 extension TrustFacade {
     public nonisolated static func autonomyKernel(for snapshot: TrustPolicyAuthorizationSnapshot) -> AutonomyKernelSummary {

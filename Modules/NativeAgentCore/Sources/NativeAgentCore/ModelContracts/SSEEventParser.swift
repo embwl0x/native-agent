@@ -2,7 +2,7 @@ import Foundation
 // Blueprint: | `SSEEventParser.swift` | Decode server-sent event bytes into frames |
 
 public struct SSEEventParser: Sendable {
-    private var payload: [UInt8] = []
+    private var payload = Data()
     private var hasData = false
     private var eventName: String?
     private let onActivity: (@Sendable () -> Void)?
@@ -16,30 +16,22 @@ public struct SSEEventParser: Sendable {
     }
 
     public mutating func consume(byte: UInt8, maximumBytes: Int) throws -> SSEEvent? {
-        try consume(byte: byte, peerLimit: maximumBytes)
-    }
-
-    mutating func consume(byte: UInt8, peerLimit: Int? = nil) throws -> SSEEvent? {
         if afterCR, byte == 0x0A {
             afterCR = false
             if bufferedBytes > 0 { bufferedBytes += 1 }
-            if let peerLimit, bufferedBytes > peerLimit { throw CocoaError(.fileReadTooLarge) }
+            if bufferedBytes > maximumBytes { throw CocoaError(.fileReadTooLarge) }
             return nil
         }
         afterCR = false
-        if let peerLimit {
-            guard bufferedBytes < peerLimit else { throw CocoaError(.fileReadTooLarge) }
-            bufferedBytes += 1
-        }
+        guard bufferedBytes < maximumBytes else { throw CocoaError(.fileReadTooLarge) }
+        bufferedBytes += 1
         guard byte == 0x0A || byte == 0x0D else { lineBytes.append(byte); return nil }
         afterCR = byte == 0x0D
         defer { lineBytes.removeAll(keepingCapacity: true) }
-        if peerLimit != nil {
-            do { _ = try UTF8Span(validating: lineBytes.span) }
-            catch {
-                invalidLine = true
-                return nil
-            }
+        do { _ = try UTF8Span(validating: lineBytes.span) }
+        catch {
+            invalidLine = true
+            return nil
         }
         if lineBytes.isEmpty {
             guard !invalidLine else { throw CocoaError(.fileReadInapplicableStringEncoding) }
@@ -47,6 +39,32 @@ public struct SSEEventParser: Sendable {
         }
         let line = lineBytes
         return consume(line.span)
+    }
+
+    mutating func consume(_ bytes: Span<UInt8>, offset: inout Int) -> SSEEvent? {
+        while offset < bytes.count {
+            if afterCR {
+                afterCR = false
+                if bytes[offset] == 10 { offset += 1; continue }
+            }
+            let start = offset
+            while offset < bytes.count, bytes[offset] != 10, bytes[offset] != 13 { offset += 1 }
+            let part = bytes.extracting(start..<offset)
+            if offset == bytes.count || !lineBytes.isEmpty {
+                part.withUnsafeBufferPointer { unsafe lineBytes.append(contentsOf: $0) }
+                if offset == bytes.count { return nil }
+            }
+            afterCR = bytes[offset] == 13
+            offset += 1
+            if lineBytes.isEmpty {
+                if let event = consume(part) { return event }
+            } else {
+                let line = lineBytes
+                defer { lineBytes.removeAll(keepingCapacity: true) }
+                if let event = consume(line.span) { return event }
+            }
+        }
+        return nil
     }
 
     mutating func finishProviderStream() -> SSEEvent? {
@@ -83,13 +101,13 @@ public struct SSEEventParser: Sendable {
 
     public mutating func flush() -> SSEEvent? {
         defer {
-            payload.removeAll(keepingCapacity: true)
+            payload = Data()
             hasData = false
             eventName = nil
         }
         if hasData || eventName != nil { onActivity?() }
         guard hasData else { return nil }
-        let event = SSEEvent(event: eventName, data: String(decoding: payload, as: UTF8.self))
+        let event = SSEEvent(event: eventName, payload: payload)
         ProviderStreamContext.diagnosticEvent?(event)
         return event
     }

@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import NativeAgentCore
-// Blueprint: | `MacSyncEngine+Snapshots.swift` | Revision-fenced phone snapshot pass orchestration and shared pass accounting. |
+// Blueprint: | `MacSyncEngine+Snapshots.swift` | What the phone shows beside the agent's pages, built and sent while a phone looks, when a phone asks for them once, or for the Doctor's repair; with nobody looking what changed is owed to the next look. Revision-fenced passes and their shared accounting. |
 
 public typealias DeviceSyncSnapshotRows = any Encodable & Sendable
 
@@ -12,121 +12,100 @@ extension MacSyncEngine {
 
     public enum SnapshotWriteScope: Sendable {
         case standard
-        case chatSessions
         case workActivity
 
         func including(_ other: Self?) -> Self {
-            if self == .standard || other == .standard { return .standard }
-            return self == .chatSessions || other == .chatSessions ? .chatSessions : .workActivity
+            self == .standard || other == .standard ? .standard : .workActivity
+        }
+    }
+
+    struct SnapshotRequest: Sendable {
+        var scope: SnapshotWriteScope
+        var isHeavy = false
+        var republishes = false
+        var repairs: Set<String> = []
+        var asked: [String: Date] = [:]
+
+        func including(_ other: Self?) -> Self {
+            guard let other else { return self }
+            return Self(scope: scope.including(other.scope), isHeavy: isHeavy || other.isHeavy,
+                        republishes: republishes || other.republishes, repairs: repairs.union(other.repairs),
+                        asked: asked.merging(other.asked) { max($0, $1) })
         }
     }
 
     public func writeSnapshots(
         forceHeavy: Bool = false,
         republish: Bool = false,
-        includeChatTranscripts: Bool = false,
         scope: SnapshotWriteScope = .standard,
         repairFiles: Set<String> = []
     ) async {
+        guard isActive, snapshotDir != nil else { return }
+        let request = SnapshotRequest(scope: scope, isHeavy: forceHeavy, republishes: republish, repairs: repairFiles)
+        if sync.phonesLooking.isAny { await write(request) }
+        else { snapshotsOwed = request.including(snapshotsOwed) }
+    }
+
+    func answer(_ device: String, asked: Date) async {
+        await write(SnapshotRequest(scope: .standard, asked: [device: asked]))
+    }
+
+    func write(_ asked: SnapshotRequest) async {
         guard isActive, let snapshotDir else { return }
-        if snapshotWriteInFlight {
-            snapshotWriteQueuedScope = scope.including(snapshotWriteQueuedScope)
-            snapshotWriteQueuedNeedsHeavy = snapshotWriteQueuedNeedsHeavy || forceHeavy
-            snapshotWriteQueuedNeedsRepublish = snapshotWriteQueuedNeedsRepublish || republish
-            snapshotWriteQueuedRepairs.formUnion(repairFiles)
-            snapshotWriteQueuedNeedsChatTranscripts =
-                snapshotWriteQueuedNeedsChatTranscripts || includeChatTranscripts
+        guard !snapshotWriteInFlight else {
+            snapshotsNext = asked.including(snapshotsNext)
             return
         }
         let lifecycleGeneration = snapshotLifecycleGeneration
         snapshotWriteInFlight = true
         defer {
             snapshotWriteInFlight = false
-            if snapshotFacesDirty {
-                snapshotFacesDirty = false
-                snapshotWriteQueuedScope = SnapshotWriteScope.workActivity.including(snapshotWriteQueuedScope)
-            }
             resumeSnapshotIntegrityPass()
-            if isActive, let queuedScope = snapshotWriteQueuedScope {
-                snapshotWriteQueuedScope = nil
-                let queuedForceHeavy = snapshotWriteQueuedNeedsHeavy
-                let queuedRepublish = snapshotWriteQueuedNeedsRepublish
-                let queuedRepairs = snapshotWriteQueuedRepairs
-                let queuedIncludeChatTranscripts = snapshotWriteQueuedNeedsChatTranscripts
-                snapshotWriteQueuedNeedsHeavy = false
-                snapshotWriteQueuedNeedsRepublish = false
-                snapshotWriteQueuedRepairs = []
-                snapshotWriteQueuedNeedsChatTranscripts = false
-                Task { @MainActor in
-                    await self.writeSnapshots(
-                        forceHeavy: queuedForceHeavy,
-                        republish: queuedRepublish,
-                        includeChatTranscripts: queuedIncludeChatTranscripts,
-                        scope: queuedScope, repairFiles: queuedRepairs
-                    )
-                }
-            }
+            if isActive, let next = takeNextSnapshots() { Task { await write(next) } }
         }
 
         await Task.yield()
         guard lifecycleGeneration == snapshotLifecycleGeneration, isActive else { return }
-        let heavy = forceHeavy || snapshotWriteQueuedNeedsHeavy
-        let repairs = repairFiles.union(snapshotWriteQueuedRepairs)
-        let republish = republish || snapshotWriteQueuedNeedsRepublish
-        if republish {
+        let request = asked.including(takeNextSnapshots())
+        if request.republishes {
             snapshotFileDigests.removeAll()
             sync.bridge.invalidateMobileSnapshotPublication()
         }
-        let transcripts = includeChatTranscripts || snapshotWriteQueuedNeedsChatTranscripts
-        let mergedScope = scope.including(snapshotWriteQueuedScope)
-        snapshotWriteQueuedScope = nil
-        snapshotWriteQueuedNeedsHeavy = false
-        snapshotWriteQueuedNeedsRepublish = false
-        snapshotWriteQueuedRepairs = []
-        snapshotWriteQueuedNeedsChatTranscripts = false
-        await buildAndWriteSnapshots(
-            forceHeavy: heavy, includeChatTranscripts: transcripts, scope: mergedScope,
-            snapshotDir: snapshotDir, lifecycleGeneration: lifecycleGeneration, repairFiles: repairs, republish: republish
-        )
+        if request.scope != .workActivity {
+            await buildAndWriteSnapshots(
+                forceHeavy: request.isHeavy,
+                snapshotDir: snapshotDir, lifecycleGeneration: lifecycleGeneration, repairFiles: request.repairs, republish: request.republishes
+            )
+        }
+        await writeWorkActivitySnapshots(in: snapshotDir, lifecycleGeneration: lifecycleGeneration)
+        guard lifecycleGeneration == snapshotLifecycleGeneration, request.republishes || !request.asked.isEmpty else { return }
+        await sync.zone.owePages(.init(asked: request.asked, isRepair: request.republishes))
     }
 
-    func encodeSnapshot<Value: Encodable & Sendable>(_ value: Value) async throws -> Data {
-        try await MobileSnapshotBuilder.shared.encode(value)
+    private func takeNextSnapshots() -> SnapshotRequest? {
+        var next = snapshotsNext
+        snapshotsNext = nil
+        if sync.phonesLooking.isAny {
+            next = next?.including(snapshotsOwed) ?? snapshotsOwed
+            snapshotsOwed = nil
+        }
+        return next
     }
 
     private func buildAndWriteSnapshots(
-        forceHeavy: Bool, includeChatTranscripts: Bool, scope: SnapshotWriteScope,
+        forceHeavy: Bool,
         snapshotDir: URL, lifecycleGeneration: UInt64, repairFiles: Set<String>, republish: Bool
     ) async {
-        if scope == .workActivity {
-            await writeWorkActivitySnapshots(in: snapshotDir, lifecycleGeneration: lifecycleGeneration)
-            return
-        }
-        requestWorkActivityPublication()
-        let includeHeavySnapshots = forceHeavy
-        let includeTranscriptSnapshots = forceHeavy || includeChatTranscripts
-        if scope == .chatSessions, !forceHeavy {
-            await writeChatSessionSnapshots(
-                includeTranscripts: includeChatTranscripts,
-                snapshotDir: snapshotDir,
-                lifecycleGeneration: lifecycleGeneration
-            )
-            return
-        }
-
         let readRevision = Date().timeIntervalSince1970
 
         do {
             let api = try sync.owner
             let pass = MacSyncSnapshotPass(snapshotDir: snapshotDir, lifecycleGeneration: lifecycleGeneration,
-                readRevision: readRevision)
-            pass.repairFiles = repairFiles
-            let reads = try await readSnapshotSources(pass, api: api, includeHeavySnapshots: includeHeavySnapshots,
-                includeTranscriptSnapshots: includeTranscriptSnapshots)
+                readRevision: readRevision, repairFiles: repairFiles)
+            let reads = await readSnapshotSources(pass, api: api, includeHeavySnapshots: forceHeavy)
             guard lifecycleGeneration == snapshotLifecycleGeneration, isActive else { return }
-            try await writeWorkSnapshots(reads, pass, api: api, repairFiles: repairFiles)
-            try await writeRuntimeSnapshots(reads, pass, api: api, includeHeavySnapshots: includeHeavySnapshots,
-                includeTranscriptSnapshots: includeTranscriptSnapshots, repairFiles: repairFiles)
+            await writeWorkSnapshots(reads, pass, api: api)
+            await writeRuntimeSnapshots(reads, pass, api: api, includeHeavySnapshots: forceHeavy)
 
             await commitSnapshots(pass.committedSnapshots, skipped: pass.skippedSnapshotGroups,
                 attempted: pass.attemptedSnapshotGroups, in: snapshotDir,
@@ -135,19 +114,19 @@ extension MacSyncEngine {
         } catch {
             syncError = "Snapshot error: \(error.localizedDescription)"
         }
-        await sync.retryRequestedResults()
     }
 
     final class MacSyncSnapshotPass {
         let snapshotDir: URL
         let lifecycleGeneration: UInt64
         let readRevision: Double
-        var repairFiles: Set<String> = []
+        let repairFiles: Set<String>
         var attemptedSnapshotGroups = Set<String>()
         var skippedSnapshotGroups: [String: String] = [:]
         var committedSnapshots: [String: SnapshotCommit] = [:]
 
-        init(snapshotDir: URL, lifecycleGeneration: UInt64, readRevision: Double) {
+        init(snapshotDir: URL, lifecycleGeneration: UInt64, readRevision: Double, repairFiles: Set<String>) {
+            self.repairFiles = repairFiles
             self.snapshotDir = snapshotDir
             self.lifecycleGeneration = lifecycleGeneration
             self.readRevision = readRevision

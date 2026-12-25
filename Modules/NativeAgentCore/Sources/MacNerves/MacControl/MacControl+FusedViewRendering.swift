@@ -121,9 +121,6 @@ extension MacControl {
         let disclosureDeadline = viewing.disclosureDeadline
         let redactionNodes = viewing.redactionNodes
         let postRedactionNodes = viewing.postRedactionNodes
-        let imageTargets = viewing.imageTargets
-        let semanticFocusFrame = viewing.semanticFocusFrame
-        let surfaceUndescribed = viewing.surfaceUndescribed
         let app = viewing.app
         let geometry = viewing.geometry
         var output = viewing.output
@@ -164,7 +161,6 @@ extension MacControl {
                     ])
                     viewing.maskedImage = image
                     output["image"] = fitted.map { .string($0.data.base64EncodedString()) }
-                    output["image_capture"] = shot.capture?.recordingTargets(imageTargets).json
                     output["image_format"] = fitted.map { _ in .string("png") }
                     output["image_annotations"] = .bool(!semanticRawFrame)
                     imageDownscale = image != nil ? 1 : fitted?.downscale
@@ -181,13 +177,11 @@ extension MacControl {
                         "w": .int(Int64(renderGeometry.pixelWidth)),
                         "h": .int(Int64(renderGeometry.pixelHeight)),
                     ])
-                    output["semantic_focus_frame"] = semanticFocusFrame.map { frame in
-                        .object([
-                            "x": .double(frame.x), "y": .double(frame.y),
-                            "w": .double(frame.w), "h": .double(frame.h),
-                        ])
-                    } ?? .null
-                    if surfaceUndescribed { output["semantic_focus_undescribed"] = .bool(true) }
+                    func frames(_ frames: [MacAXFrame]) -> JSONValue {
+                        .array(frames.map { .object(["x": .double($0.x), "y": .double($0.y), "w": .double($0.w), "h": .double($0.h)]) })
+                    }
+                    output["visual_surfaces"] = frames(viewing.visualSurfaces)
+                    output["visual_surface_described"] = frames(viewing.describedWords)
                 } else {
                     imageFailure = semanticRawFrame ? .encodeFailed : .exceedsByteCap
                 }

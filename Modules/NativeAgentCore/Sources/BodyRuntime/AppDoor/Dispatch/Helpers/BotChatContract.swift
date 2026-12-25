@@ -58,10 +58,17 @@ public struct BotChatContract: Sendable, Equatable {
         return standing + "\n\n" + learned
     }
 
+    private static let learns = "Keep a useful lesson for next time with app action bot.learn and args {\"text\":\"lesson\"} (up to \(BotDefinition.noteBound) characters)."
+    private static let reads = "Your notebook is read-only on this run because it carries another agent's input. Skip bot.learn."
+    private static let gone = "The helper these words were written for was deleted. You work from the words saved with this piece of work and have no notebook, so skip bot.learn."
+
+    static func withoutNotebook(_ saved: String) -> String {
+        guard let sentence = [learns, reads].first(where: { saved.contains($0) }) else { return saved + "\n\n" + gone }
+        return saved.replacingOccurrences(of: sentence, with: gone)
+    }
+
     static func standingInstructions(for bot: BotDefinition, canLearn: Bool) throws -> String {
-        let learning = canLearn
-            ? "Keep a useful lesson for next time with app action bot.learn and args {\"text\":\"lesson\"} (up to \(BotDefinition.noteBound) characters)."
-            : "Your notebook is read-only on this run because it carries another agent's input. Skip bot.learn."
+        let learning = canLearn ? learns : reads
         return try completionPolicy("helper-rounds", arguments: [
             bot.name, bot.personality.map { "\n\n" + $0 } ?? "", bot.name, bot.brief, learning
         ])

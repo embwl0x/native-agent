@@ -46,9 +46,7 @@ extension SelfInMind {
 
     static func passageStart(_ wanted: [String], in held: [String]) throws -> Int {
         guard !wanted.isEmpty else { throw PassageError.empty }
-        let starts = held.indices.filter { start in
-            start + wanted.count <= held.count && Array(held[start..<start + wanted.count]) == wanted
-        }
+        let starts = held.indices.filter { held[$0...].starts(with: wanted) }
         guard let start = starts.first else { throw PassageError.notHeld }
         guard starts.count == 1 else { throw PassageError.heldMoreThanOnce(starts.count) }
         return start
@@ -78,6 +76,7 @@ extension MemoryStore {
     public func hold(
         document: String,
         from memories: [String],
+        exchangeOrigin: String?,
         reason: String,
         context: MemoryWriteContext,
         _ change: @Sendable @escaping (_ current: String?) throws -> String?
@@ -106,7 +105,7 @@ extension MemoryStore {
         let mind = try await MemoryStore.selfStorage(dataRoot: storage.dataRoot)
         let changed = try await mind.changeSelf(
             document: document, by: .agent,
-            origin: ids.isEmpty ? nil : ids.map { "memory:" + $0 }.joined(separator: " "),
+            origin: ids.isEmpty ? exchangeOrigin : ids.map { "memory:" + $0 }.joined(separator: " "),
             reason: reason, change)
         guard !changed.arrived.isEmpty else {
             return SelfInMind.Held(change: changed, graduated: [], stillRecalled: sources.map {
@@ -147,8 +146,7 @@ extension MemoryStore {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
         let mind = try await MemoryStore.selfStorage(dataRoot: storage.dataRoot)
-        let parts = try await mind.selfInMind(persona: SelfInMind.canonical)
-            .filter { $0.document == document }.sorted { $0.position < $1.position }
+        let parts = try await mind.selfInMind(persona: SelfInMind.canonical, document: document)
         let wanted = SelfInMind.passageWords(passage)
         let start: Int
         do {

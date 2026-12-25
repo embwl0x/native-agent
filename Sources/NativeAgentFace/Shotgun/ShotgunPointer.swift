@@ -13,8 +13,8 @@ final class AgentPointerOverlay {
     private var panel: NSPanel?
     private let model = AgentPointerModel()
 
-    func show(at point: CGPoint, pressed: Bool, name: String) {
-        guard let panel = makePanel() else { return }
+    func show(at point: CGPoint, pressed: Bool, name: String) throws {
+        guard let panel = makePanel() else { throw FaceWireError.disconnected }
         let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
         let origin = NSPoint(x: point.x - 2, y: primaryHeight - point.y - Self.size.height + 2)
         model.name = name
@@ -60,22 +60,7 @@ final class AgentPointerOverlay {
     private func makePanel() -> NSPanel? {
         if let panel { return panel }
         guard let appModel = ApplicationLifetime.shared.appModel else { return nil }
-        let panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: Self.size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.ignoresMouseEvents = true
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.animationBehavior = .none
-        panel.sharingType = .readOnly
+        let panel = AgentOverlayReport.panel(size: Self.size)
         panel.contentView = NSHostingView(rootView: AgentPointerView(model: model).environment(appModel))
         self.panel = panel
         return panel
@@ -96,10 +81,6 @@ private struct AgentPointerView: View {
     @State private var pulse = true
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.storageKey]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         let haze = HazeColor(stored: hazeRaw)
         HStack(alignment: .top, spacing: 2) {
             ZStack(alignment: .topLeading) {

@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `ParallelToolDispatch.swift` | `ParallelToolDispatch`; `isParallelSafe` |
+// Blueprint: | `ParallelToolDispatch.swift` | Group adjacent independent reads, including catalogue searches and named steps, in proposal order |
 
 public enum ParallelToolDispatch {
     static let maxConcurrentPerIteration = 4
@@ -15,13 +15,21 @@ public enum ParallelToolDispatch {
         "notes.search": "native-notes",
     ]
 
+    private static func visibleCall(_ input: [String: JSONValue]) -> [String: JSONValue] {
+        input.filter { key, value in
+            !key.hasPrefix("__") && value != .null && !((key == "step" || key == "say") && value.stringValue != nil)
+        }
+    }
+
+    static func isFind(_ input: [String: JSONValue]) -> Bool {
+        input["find"]?.trimmedString != nil && input["__undo_receipt"] == nil && visibleCall(input).count == 1
+    }
+
     static func singleAppAction(_ input: [String: JSONValue]) -> (action: String, normalized: [String: JSONValue])? {
         let normalized = ToolNameAliases.doorCall("app", input)
         guard normalized["__undo_receipt"] == nil else { return nil }
-        let present = normalized.filter { !$0.key.hasPrefix("__") && $0.value != .null }
-        guard case .string(let raw)? = present["action"] else { return nil }
-        let action = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !action.isEmpty else { return nil }
+        let present = visibleCall(normalized)
+        guard let action = present["action"]?.trimmedString?.lowercased() else { return nil }
         guard present["preview"] == nil || present["preview"] == .bool(false) else { return nil }
         guard present["script"] == nil || present["script"] == .string("") else { return nil }
         guard present["args"] == nil || present["args"]?.objectValue != nil else { return nil }
@@ -41,6 +49,7 @@ public enum ParallelToolDispatch {
                 return try AppActionBinding.binding("authored.due-reminders", turn: turn, parts: parts)?.bundled == true
             }
             if canonical == "app" {
+                if isFind(input) { return true }
                 guard let single = singleAppAction(input),
                       let part = certifiedBundledAppReads[single.action],
                       let binding = try AppActionBinding.action(input: single.normalized, turn: turn, parts: parts) else { return false }
@@ -56,35 +65,22 @@ public enum ParallelToolDispatch {
         }
     }
 
-
     enum ExecutionGroup: Equatable {
-        case concurrent([Int])
+        case concurrent(Range<Int>)
         case sequential(Int)
     }
 
-    static func plan(parallelSafe: [Bool], forceSerial: Bool) -> [ExecutionGroup] {
-        guard !forceSerial else {
-            return parallelSafe.indices.map { .sequential($0) }
-        }
+    static func plan(_ safe: [Bool]) -> [ExecutionGroup] {
         var groups: [ExecutionGroup] = []
-        var run: [Int] = []
-        func flushRun() {
-            if run.count >= 2 {
-                groups.append(.concurrent(run))
-            } else {
-                for idx in run { groups.append(.sequential(idx)) }
+        var start = 0
+        while start < safe.count {
+            var end = start + 1
+            if safe[start] {
+                while end < safe.count && safe[end] { end += 1 }
             }
-            run = []
+            groups.append(end == start + 1 ? .sequential(start) : .concurrent(start..<end))
+            start = end
         }
-        for (idx, safe) in parallelSafe.enumerated() {
-            if safe {
-                run.append(idx)
-            } else {
-                flushRun()
-                groups.append(.sequential(idx))
-            }
-        }
-        flushRun()
         return groups
     }
 }

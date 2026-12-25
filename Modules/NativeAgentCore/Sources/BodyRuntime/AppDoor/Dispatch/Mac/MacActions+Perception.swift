@@ -66,21 +66,18 @@ private struct MacReadArgs: MacWireArgs {
 
 private struct MacScreenArgs: MacWireArgs {
     static let pixelsField = DoorFieldDescriptor.bool("pixels", """
-        Set true for actual primary-desktop pixels to verify visual outcomes, including overlapping windows and Liquid \
-        Glass. Secret fields are masked; a window that cannot be fully inspected through Accessibility, including \
-        NativeAgent's own, is masked in full. Requires existing Full Mac read authority and Screen Recording permission. No \
-        focus change or permission prompt. With app, window or part it instead attaches that window's or region's image even when \
-        its accessibility is rich. Image is transient and bounded so you see it at the receipt's own size (short side ≤ 768 \
-        px); capture success is not action verification. Default false keeps the structured screen read.
+        Set true for the whole primary screen as the user sees it, to verify visual outcomes, including overlapping windows \
+        and Liquid Glass; NativeAgent's own windows are left out. Requires existing Full Mac read authority and Screen \
+        Recording permission. No focus change or permission prompt. With app, window or part it instead attaches that window's \
+        or region's image even when its accessibility is rich. The image is as sharp as you can take it in whole; capture \
+        success is not action verification. Default false.
         """)
     static let structuredField = DoorFieldDescriptor.bool("structured", """
-        Include bounded, already-redacted controls for workspace selections in detail.controls. Each control's handle is \
-        bound to that result's frame_id; return both to act for an exact selection. Default false keeps the concise natural \
-        screen.
+        Include things, detail.controls and read diagnostics (detail.seam). Use a handle with its frame_id for exact selection. \
+        Default false, including in scripts.
         """)
     static let senseScreenFrameField = DoorFieldDescriptor.string("__sense_screen_frame", """
-        The frozen screen identity from More. To continue that page with its original handles, use the result's \
-        Continue line: app {page, item} with the More object as item.
+        Frozen frame from sense_place or More. Pass the object unchanged to read that page with its original handles.
         """)
     static let senseTextOffsetField = DoorFieldDescriptor.int("__sense_text_offset", """
         The reading position from More; pass it unchanged with __sense_screen_frame and app.
@@ -271,17 +268,17 @@ extension MacActions {
     static func screenshotActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacScreenshotSaveArgs.self,
-                name: "mac_screenshot_save",
+                name: "mac_screenshot_save", answers: ScreenshotSaved.self,
                 availability: .files, run: { context, input in
                     try await context.client.impl_mac_screenshot_save(turn: context.turn, invocation: context.invocation, input: input, surface: context.surface)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 description: """
-                    Save a system screenshot as PNG with macOS screencapture only when a saved file is requested. To look at the screen or take \
+                    Save a screenshot of the Mac; PNG with macOS screencapture, only when a saved file is requested. To look at the screen or take \
                     a screenshot and describe it, use mac.look pixels:true, which respects owner takeover and writes no file. Saving defaults \
                     to all displays when window_id, app and region are omitted. Choose one window_id, a nonblank exact app name (front visible \
-                    window) or a region to narrow the capture. The default path uses Desktop and macOS screenshot naming. Returns paths without \
-                    sending pixels to the model. Requires Full Mac file access, Accessibility and Screen Recording. Existing files are refused.
+                    window) or a region to narrow the capture. The default path uses Desktop and macOS screenshot naming. It sends no \
+                    pixels to the model. Requires Full Mac file access, Accessibility and Screen Recording. Existing files are refused.
                     """
             ),
         ]
@@ -290,47 +287,44 @@ extension MacActions {
     static func perceptionActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacReadArgs.self,
-                name: "read",
+                name: "read", answers: DocumentText.self,
                 availability: .accessibility, courier: .read, run: { context, input in
                     try await context.client.impl_mac_read_tool(turn: context.turn, invocation: context.invocation, tool: context.tool, input: input.wire.merging(context.transportMetadata) { argument, _ in argument }, surface: context.surface)
                 },
                 toolClass: .read, reach: .person,
                 description: """
-                    Read document text from an explicit file path or the live window. File: extracts PDF/plain text, limited to 32 MiB, 400 PDF \
-                    pages and 400,000 characters. Window: merges verified overlap, bounded to 40 frames, 400,000 characters and 20 seconds; \
+                    Read a document; text from an explicit file path or the live window. File: extracts PDF/plain text, limited to 32 MiB, 400 PDF \
+                    pages and 400,000 characters. Window: a web page is read from its own text, above and below what shows, and is never \
+                    scrolled; reached_end is left out where it may load more only when scrolled. Another document that shows a part at a time is scrolled \
+                    through and put back: merges verified overlap, bounded to 40 frames, 400,000 characters and 20 seconds; \
                     unknown overlap returns gaps and truncated. An incomplete first frame can leave the presence of text unknown. A scroll read with \
                     an unconfirmed start is truncated even when it reaches the end. It checks scroll restoration after movement. Read reached_end, \
                     truncation_reason and scroll_restored where returned. A stopped read may be incomplete. Presses/types/opens nothing. Page with \
                     app result.page and result_handle. Paging cannot recover unread source text. Secret lines become \"[redacted: <reason>]\". \
-                    Vision reads up to eight PDF pages with empty text layers. See page_readings for coverage. Use the cause and remedy on failure. \
+                    Vision reads picture regions on up to eight PDF pages. See page_readings for gaps. \
                     Full Mac Accessibility is required. A file path also requires Full Mac file access.
                     """
             ),
             ActionDescriptor(MacScreenArgs.self,
-                name: "screen",
+                name: "screen", answers: MacLook.self,
                 availability: .accessibility, courier: .screen, run: MacScreenArgs.verbs,
                 toolClass: .read, reach: .person, capabilities: [.toolCall],
                 description: """
-                    Look at the live screen now. Default: a structured page in words — SCREEN (app/window), WHERE (navigation), LIST/GRID or \
-                    CANVAS, DO (controls), SAYS (status). Address a numbered row as 'row 3' (a bare number means a control labeled with it); \
-                    look again for fresh evidence. Pass part to inspect a section or thing; part: menu reports the menu bar and its coverage. Pass app to \
-                    read a named app without activating it, and window to read another of its windows by title (the look names its other open \
-                    windows). A stopped app succeeds with status:ok, app and running:false; a running app with no \
-                    readable window succeeds with running:true, windows:0 and any cheaply readable menus. Nothing is launched or opened. Act \
-                    with the same app works there in the background when its target is available. Structured reads of NativeAgent itself are \
-                    refused because self Accessibility reads deadlock; use app (desk.read, mind.inner_state, agent.introspect) for internal \
-                    state. When a window's accessibility is thin (canvas, game, video), screen attaches one small image of just that window; \
-                    part: 'visual region N' crops to that region. For actual visible desktop pixels, use pixels:true with no app, window or part. That \
-                    capture reads the other windows through Accessibility only to find secret fields (passwords, card codes, keys), which it \
-                    masks; a window it cannot fully inspect, including NativeAgent's own, is masked in full. It does not claim an action \
-                    succeeded just because a screenshot was captured. A window read's detail carries last_input (agent, person or unknown) and \
-                    person_idle_seconds (how long the user has been idle, never counting my own input by any route; left out while unknown, \
-                    as when the user hasn't been seen since launch or Secure Input hides typing), plus permission: input_monitoring_needed \
-                    when macOS does not yet let NativeAgent tell them apart; check it before bringing an app forward.
+                    Read a live window in words with [handles] for mac.act. On a repeat, matching lines may be counted. \
+                    Pass the sense_place object as args to reread that page. Use 'row 3' for a row (a bare number is a label). \
+                    part names a section or thing, part: menu reads the menu bar and its coverage. app names a running app, \
+                    window one of its titles. Other titled windows are listed. Nothing moves, opens or takes focus. \
+                    window_state says in_view, covered, minimized, hidden, other_space or off_screen. Browser windows include title, \
+                    address, selection and whether the page changed during the read. A stopped app gives running:false, an app \
+                    without a readable window running:true and windows:0 with any available menus. NativeAgent's own windows \
+                    are excluded. For internal state use desk.read, mind.inner_state or agent.introspect. Thin accessibility \
+                    attaches a window image. part: 'visual region N' crops it. pixels:true alone shows the primary screen. \
+                    A picture alone cannot verify an act. Before bringing an app forward check detail.last_input (agent or person) \
+                    and person_idle_seconds (ignores my inputs).
                     """
             ),
             ActionDescriptor(MacPointArgs.self,
-                name: "point",
+                name: "point", answers: MacSaid.self,
                 availability: .accessibility, run: MacPointArgs.verbs,
                 toolClass: .read, reach: .person, capabilities: [.toolCall],
                 description: """
@@ -345,25 +339,24 @@ extension MacActions {
                     """
             ),
             ActionDescriptor(MacWaitArgs.self,
-                name: "wait",
+                name: "wait", answers: Either<MacSaid, AgentThread>.self,
                 availability: .accessibility, run: MacWaitArgs.verbs,
                 toolClass: .read, reach: .person, capabilities: [.toolCall],
                 description: """
-                    Wait for the frontmost external Mac app's screen to settle or for `until` text to appear, for example while a page loads. \
-                    This is not a general sleep or a wait for background jobs. Bounded (default 10s, max 60s); returns the final screen or a \
-                    timeout. If NativeAgent is in front, use app {page:\"current\"} to inspect it; screen waiting cannot observe NativeAgent. \
+                    Watch the frontmost external Mac app for `until` text or a steady view (default 10s, max 60s). Returns the view or a timeout. \
+                    A match confirms only the words seen. For NativeAgent use app {page:\"current\"}. For background jobs use their own status. \
                     With `agent`, wait for that contact's in-flight reply instead (default 60s, max 300s), returning the conversation as app \
-                    agent.read shows it; no polling or resend needed.
+                    agent.read shows it without polling or resending.
                     """
             ),
             ActionDescriptor(MacActivityQueryArgs.self,
-                name: "activity_query",
+                name: "activity_query", answers: ActivityAnswer.self,
                 availability: .activity, run: { context, input in
                     try await context.client.impl_activity_query_tool(turn: context.turn, tool: context.tool, input: input.wire.merging(context.transportMetadata) { argument, _ in argument }, surface: context.surface)
                 },
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
-                    Summarize frontmost Mac apps and durations from the local activity log, not actions, typing or field contents. Recording \
+                    Read which apps were in front and for how long; from the local activity log, not actions, typing or field contents. Recording \
                     must be on. Outside admitted Full Mac, activity-history model access must also be on and remote surfaces are refused. \
                     Trust-admitted Full Mac may return this bounded result to the selected provider on an admitted remote surface; it does not \
                     enable recording or change retention. Optional secret-redacted window titles are weak hints, never proof of content. \

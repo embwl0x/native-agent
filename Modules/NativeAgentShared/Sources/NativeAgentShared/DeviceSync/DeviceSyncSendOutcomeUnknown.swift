@@ -1,8 +1,12 @@
 import Foundation
-// Blueprint: | `DeviceSyncSendOutcomeUnknown.swift` | Signed send with unresolved delivery |
+// Blueprint: | `DeviceSyncSendOutcomeUnknown.swift` | Signed send with unresolved delivery and what broke the save |
 
 public struct DeviceSyncSendOutcomeUnknown: Error, LocalizedError, Sendable {
     public let message: String
-    public init(message: String) { self.message = message }
+    public let cause: DeviceSyncError?
+    public init(message: String, cause: DeviceSyncError? = nil) {
+        self.message = message
+        self.cause = cause
+    }
     public var errorDescription: String? { message }
 }

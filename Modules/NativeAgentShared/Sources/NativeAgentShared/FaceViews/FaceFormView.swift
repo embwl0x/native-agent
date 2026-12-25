@@ -1,6 +1,7 @@
+import Accessibility
 import SwiftUI
 import Foundation
-// Blueprint: | `FaceFormView.swift` | Shared public and protected field drawing (each field's control drawn by `FaceControlLook`, a protected form always in the system's look; a protected form whose host draws its actions draws its secret field as the sheet's hero, full width and 36 pt tall with a visible focus ring, puts focus in it, leaves Return to the host's default button, and draws nothing while it has no field and nothing to report), validation and retained form settlement (main's drawing where the form is not in the house look: a protected or secret form, the phone, and every section `FaceFence.keepsMain` keeps; in the house look, `look`, the outcome said once as a row's is (`FaceActOutcome.said`), its words only when they say something else, a reason a field error already gives drawn only at the field, and refusals, field errors and an unresolved act in the trouble ink), and whether a form holds edits not yet submitted |
+// Blueprint: | `FaceFormView.swift` | Shared public and protected field drawing (each field's control drawn by `FaceControlLook`, a protected form always in the system's look; a protected form whose host draws its actions draws its secret field as the sheet's hero, full width and 36 pt tall with a visible focus ring, puts focus in it, leaves Return to the host's default button, and draws nothing while it has no field and nothing to report), validation and retained form settlement (main's drawing where the form is not in the house look: a protected or secret form, the phone, and every section `FaceFence.keepsMain` keeps; in the house look, `look`, the outcome said once as a row's is (`FaceActOutcome.said`), its words only when they say something else, a reason a field error already gives drawn only at the field, and refusals, field errors and an unresolved act in the trouble ink), a form refused by its own validation or the owner scrolled to its first wrong field in the order drawn with the caret in it and the field and reason spoken, and whether a form holds edits not yet submitted |
 
 public enum FaceSwitchTint {
     public static let on = Color.primary.opacity(0.5)
@@ -23,9 +24,8 @@ public enum FaceSwitchTint {
     static func toggle(_ label: String, value: Binding<Bool>) -> some View {
         FaceToggleInput(label: label, value: value)
     }
-    static func choice(_ label: String, options: [PartFace.Control.Option], value: Binding<String>, allowsEmpty: Bool,
-                       narrows: Bool = false) -> some View {
-        FaceChoiceInput(label: label, options: options, value: value, allowsEmpty: allowsEmpty, narrows: narrows)
+    static func choice(_ label: String, options: [PartFace.Control.Option], value: Binding<String>, allowsEmpty: Bool) -> some View {
+        FaceChoiceInput(label: label, options: options, value: value, allowsEmpty: allowsEmpty)
     }
     static func date(_ label: String, value: Binding<Date>) -> some View {
         DatePicker(label, selection: value, displayedComponents: .date).labelsHidden()
@@ -72,11 +72,13 @@ extension FacePageSession {
         guard block.protected != true, let spec = block.fields?.first(where: { $0.id == field }), spec.kind != "secret" else { return }
         drafts.set(value, for: formKey(block, field: field, section: section), baseline: spec.value ?? .null)
         if let state = self[row: block.key], state.formErrors[field] != nil { state.formErrors[field] = nil }
+        discardCheckResult(block.key)
     }
 
     public func clearForm(_ block: PartFace.Block, section: String) {
         for field in block.fields ?? [] { drafts.clear(formKey(block, field: field.id, section: section)) }
         self[row: block.key]?.formErrors = [:]
+        discardCheckResult(block.key)
     }
 
     func formEdited(_ block: PartFace.Block, section: String) -> Bool {
@@ -94,12 +96,12 @@ extension FacePageSession {
               action.runs(from: FaceView.door), block.doors?.contains(FaceView.door) != false else { return false }
         let values = formValues(block, section: section)
         let errors = validating ? block.formIssues(values: values) : [:]
-        editRow(block.key).formErrors = errors
+        editRow(block.key).refuse(errors)
         guard errors.isEmpty else { return false }
         var edits: [String: String] = [:]
         for field in block.fields ?? [] { edits[field.id] = formKey(block, field: field.id, section: section) }
         submit(item, row: block.key, action: action.id, value: nil, call: action.call, door: door,
-               values: values, formRevision: block.revision, formEdits: edits, expectedPageRevision: block.pageRevision)
+               values: values, formRevision: block.revision, formEdits: edits)
         return true
     }
 }
@@ -108,15 +110,15 @@ struct FaceFormBlock: View {
     let block: PartFace.Block
     let section: String
     let session: FacePageSession
-    let door: any FaceDoor
+    let host: FaceHost
+    private var door: any FaceDoor { host.door }
     @Environment(\.faceStyle) private var style
     @Environment(\.faceSecretForm) private var secretForm
     @Environment(\.faceProtectedEntry) private var protectedEntry
     @Environment(\.facePageKit) private var pageKit
     @Environment(\.facePageStage) private var pageStage
-    private var pageShown: Bool { pageStage.shown }
     @State private var confirming: (action: PartFace.Action, block: PartFace.Block?)?
-    @FocusState private var focusedSecret: String?
+    @FocusState private var focusedField: String?
     private var item: FaceItemID { .init(section: section, row: block.key, block: true) }
     private var protected: Bool { block.protected == true || block.fields?.contains(where: { $0.kind == "secret" }) == true }
     private var look: Bool { pageKit && !protected }
@@ -143,7 +145,7 @@ struct FaceFormBlock: View {
             note("This opens on your Mac.")
         } else if protected, !admitted {
             if let receiver = block.receiver, receiver.hasPrefix("keyring:"), let protectedEntry {
-                if pageShown { protectedEntry(block) }
+                if !pageStage.left { protectedEntry(block) }
             } else { note("This form requires its protected entry owner.") }
         } else if unsupported {
             note(PartFace.Block.updateNote)
@@ -153,25 +155,7 @@ struct FaceFormBlock: View {
             EmptyView()
         } else {
             VStack(alignment: .leading, spacing: 12) {
-                ForEach(block.fields ?? []) { field in
-                    if field.kind == "secret", let secretForm, admitted, secretForm.hostsActions {
-                        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                            Text(field.label).font(style.title)
-                            FaceHeroSecretField(id: field.id, label: field.label, placeholder: field.placeholder ?? field.label,
-                                text: secretForm.entry.binding(field.id), focus: $focusedSecret)
-                            if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.callout).foregroundStyle(style.inks.bad) }
-                        }
-                    } else if field.kind == "secret", let secretForm, admitted {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(field.label).font(.callout)
-                            SecureField(field.placeholder ?? field.label, text: secretForm.entry.binding(field.id))
-                                .textFieldStyle(.roundedBorder).privacySensitive().accessibilityLabel(field.label).faceInput()
-                            if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.caption).foregroundStyle(style.inks.bad) }
-                        }
-                    } else {
-                        FaceFormField(field: field, block: plain, section: section, session: session, commit: commit)
-                    }
-                }
+                ForEach(block.fields ?? []) { field in entry(field).id(place(field.id)) }
                 if !hosted { FaceFlow(spacing: 12) {
                     ForEach((block.submit ?? []).filter { $0.runs(from: FaceView.door) }) { action in
                         Button(action.label) {
@@ -192,12 +176,19 @@ struct FaceFormBlock: View {
             .transformEnvironment(\.facePageKit) { if protected { $0 = false } }
             .task {
                 guard hosted else { return }
-                focusedSecret = block.fields?.first { $0.kind == "secret" }?.id
+                focusedField = block.fields?.first { $0.kind == "secret" }?.id
             }
             .onChange(of: secretForm?.entry.generation) { session.discardCheckResult(block.key) }
-            .onChange(of: session.formValues(plain, section: section)) { session.discardCheckResult(block.key) }
-            .onChange(of: pageShown) { _, shown in if !shown { confirming = nil } }
-            .confirmationDialog(confirming?.action.label ?? "", isPresented: Binding(get: { confirming != nil && pageShown }, set: { if !$0 { confirming = nil } }),
+            .onChange(of: plain.fields) { session.discardCheckResult(block.key) }
+            .onChange(of: session[row: block.key]?.refusals ?? 0) { old, now in
+                guard now > old, pageStage.shown, let errors = session[row: block.key]?.formErrors,
+                      let wrong = block.fields?.first(where: { errors[$0.id] != nil }), let reason = errors[wrong.id] else { return }
+                host.reveal?(place(wrong.id))
+                focusedField = wrong.id
+                AccessibilityNotification.Announcement(wrong.label + ". " + reason).post()
+            }
+            .onChange(of: pageStage.left) { _, left in if left { confirming = nil } }
+            .confirmationDialog(confirming?.action.label ?? "", isPresented: Binding(get: { confirming != nil && pageStage.shown }, set: { if !$0, !pageStage.folded { confirming = nil } }),
                                 titleVisibility: .visible) {
                 if let pending = confirming {
                     Button(pending.action.label, role: .destructive) {
@@ -208,6 +199,29 @@ struct FaceFormBlock: View {
             }
         }
     }
+
+    @ViewBuilder private func entry(_ field: PartFace.FormField) -> some View {
+        if field.kind == "secret", let secretForm, admitted, secretForm.hostsActions {
+            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+                Text(field.label).font(style.title)
+                FaceHeroSecretField(id: field.id, label: field.label, placeholder: field.placeholder ?? field.label,
+                    text: secretForm.entry.binding(field.id), focus: $focusedField)
+                if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.callout).foregroundStyle(style.inks.bad) }
+            }
+        } else if field.kind == "secret", let secretForm, admitted {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(field.label).font(.callout)
+                SecureField(field.placeholder ?? field.label, text: secretForm.entry.binding(field.id))
+                    .textFieldStyle(.roundedBorder).privacySensitive().accessibilityLabel(field.label).faceInput()
+                    .focused($focusedField, equals: field.id)
+                if let error = session[row: block.key]?.formErrors[field.id] { Text(error).font(.caption).foregroundStyle(style.inks.bad) }
+            }
+        } else {
+            FaceFormField(field: field, block: plain, section: section, session: session, focus: $focusedField, commit: commit)
+        }
+    }
+
+    private func place(_ field: String) -> FaceItemID { .init(section: section, row: block.key + "/" + field, block: true) }
 
     private func note(_ text: String) -> some View {
         Text(text).foregroundStyle(.secondary)
@@ -259,6 +273,7 @@ private struct FaceFormField: View {
     let block: PartFace.Block
     let section: String
     let session: FacePageSession
+    let focus: FocusState<String?>.Binding
     let commit: () -> Void
     @Environment(\.faceStyle) private var style
     @Environment(\.facePageKit) private var pageKit
@@ -290,14 +305,17 @@ private struct FaceFormField: View {
         switch field.kind {
         case "line":
             FaceFieldInput.line(field.label, placeholder: field.placeholder ?? field.label, text: text).onSubmit(commit)
+                .focused(focus, equals: field.id)
         case "number":
             if let scale = field.sliderScale {
                 FaceSlider(label: field.label, value: Double(text.wrappedValue).flatMap { $0.isFinite ? $0 : nil }, scale: scale) {
                     set(.double($0))
                 }
+                .focused(focus, equals: field.id)
             } else {
                 HStack {
                     FaceFieldInput.line(field.label, placeholder: field.placeholder ?? field.label, text: text).onSubmit(commit)
+                        .focused(focus, equals: field.id)
                     if let number = Double(text.wrappedValue), number.isFinite {
                         FaceFieldInput.number(field.label, words: text.wrappedValue, increment: { changeNumber(number, direction: 1) },
                                               decrement: { changeNumber(number, direction: -1) }).labelsHidden()
@@ -307,12 +325,14 @@ private struct FaceFormField: View {
         case "date":
             HStack {
                 FaceFieldInput.line(field.label, placeholder: field.placeholder ?? "ISO 8601 date", text: text).onSubmit(commit)
+                    .focused(focus, equals: field.id)
                 if let date = UserDisplayFormatters.parseISOTimestamp(text.wrappedValue) {
                     FaceFieldInput.date(field.label, value: Binding(get: { date }, set: { set(.string($0.ISO8601Format())) }))
                 }
             }
         case "lines":
             FaceFieldInput.lines(field.label, text: text)
+                .focused(focus, equals: field.id)
                 #if os(macOS)
                 .onKeyPress(.return, phases: .down) { press in
                     guard press.modifiers.contains(.command) else { return .ignored }
@@ -321,9 +341,11 @@ private struct FaceFormField: View {
                 #endif
         case "switch":
             FaceFieldInput.toggle(field.label, value: Binding(get: { value == .bool(true) }, set: { set(.bool($0)) }))
+                .focused(focus, equals: field.id)
             if value == .null { Text("Not set").font(.caption).foregroundStyle(.secondary) }
         case "choice":
             FaceFieldInput.choice(field.label, options: field.options ?? [], value: text, allowsEmpty: true)
+                .focused(focus, equals: field.id)
         default:
             Text("This field needs a door that supports " + field.kind + ".").foregroundStyle(.secondary)
         }
@@ -371,7 +393,7 @@ private struct FaceHeroSecretField: View {
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: NativeAgentRadius.inline, style: .continuous)
         let focused = focus.wrappedValue == id
         SecureField(placeholder, text: text)
             .textFieldStyle(.plain)

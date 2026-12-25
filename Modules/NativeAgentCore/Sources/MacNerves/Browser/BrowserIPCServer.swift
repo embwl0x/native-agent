@@ -47,7 +47,7 @@ public final class BrowserIPCServer: BridgeHTTPServer {
             "url": "http://127.0.0.1:\(port)",
             "token": token,
             "processIdentifier": ProcessInfo.processInfo.processIdentifier,
-            "writtenAt": ISO8601DateFormatter().string(from: Date()),
+            "writtenAt": NativeTimestampFormat.plainZulu(Date()),
         ]
         let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
         try DurableFiles.writeDataAtomicDurable(data, to: descriptorFileURL)

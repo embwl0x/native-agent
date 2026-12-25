@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 import NativeAgentShared
 
-// Blueprint: | `AgentScreenView.swift` | Read-only Home and room slots with live navigation; the rooms column in the rail's words and bar, one focus stop whose up and down arrows choose the room and scroll it into view |
+// Blueprint: | `AgentScreenView.swift` | Home, a page like any other over a read-only door, and room slots with live navigation; the rooms column in the rail's words and bar, one focus stop whose up and down arrows choose the room and scroll it into view |
 
 struct AgentScreenView: View {
 
@@ -10,7 +10,6 @@ struct AgentScreenView: View {
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var room: String
-    @State private var feedback: String?
     @State private var activityTarget: ActivityTarget?
     @Namespace private var roomBar
     @FocusState private var roomsFocused: Bool
@@ -29,28 +28,30 @@ struct AgentScreenView: View {
         ShellFrame {
             rooms(ShellAgentRooms.names(layout))
         } detail: {
-            ScrollView {
+            Group {
                 if room == "home" {
                     home
                 } else {
-                    let pane = appModel.face.slot(.agentScreen(room: room, scope: scope)).value(as: AgentScreenFace.self)
-                    VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-                        FaceReadStatus(state: pane?.state)
-                        if let text = pane?.text {
-                            Text(text)
-                                .font(ShellType.mono)
-                                .foregroundStyle(ShellInk.text)
-                                .textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .topLeading)
-                                .padding(AliveMetrics.rowInsetH)
-                                .macContentCard()
+                    ScrollView {
+                        let pane = appModel.face.slot(.agentScreen(room: room, scope: scope)).value(as: AgentScreenFace.self)
+                        VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
+                            FaceReadStatus(state: pane?.state)
+                            if let text = pane?.text {
+                                Text(text)
+                                    .font(ShellType.mono)
+                                    .foregroundStyle(ShellInk.text)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                                    .padding(AliveMetrics.rowInsetH)
+                                    .macContentCard()
+                            }
                         }
+                        .padding(.horizontal, AliveMetrics.rowInsetH)
+                        .padding(.top, NativeAgentSpacing.md)
+                        .padding(.bottom, AliveMetrics.rowInsetH)
+                        .frame(maxWidth: Self.homeWidth, alignment: .topLeading)
+                        .frame(maxWidth: .infinity, alignment: .top)
                     }
-                    .padding(.horizontal, AliveMetrics.rowInsetH)
-                    .padding(.top, NativeAgentSpacing.md)
-                    .padding(.bottom, AliveMetrics.rowInsetH)
-                    .frame(maxWidth: Self.homeWidth, alignment: .topLeading)
-                    .frame(maxWidth: .infinity, alignment: .top)
                 }
             }
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
@@ -106,28 +107,30 @@ struct AgentScreenView: View {
         .accessibilityLabel("Rooms")
     }
 
-    @ViewBuilder private var home: some View {
-        VStack(alignment: .leading, spacing: AliveMetrics.sectionSpacing) {
-            if let snapshot = appModel.face.slot(.page("home")).value(as: PartFaceSnapshot.self) {
-                FaceView(snapshot: snapshot, title: "Home", door: homeDoor,
-                         session: appModel.pageSessions.page("home"), leaf: { FacePageView.leaf($0) })
-            } else { FaceReadStatus(state: .waiting(on: "Home")) }
-            if let feedback { Text(feedback).font(ShellType.label).foregroundStyle(ShellInk.trouble).textSelection(.enabled) }
-        }
-        .padding(.horizontal, AliveMetrics.rowInsetH)
-        .padding(.top, NativeAgentSpacing.md)
-        .padding(.bottom, AliveMetrics.rowInsetH)
-        .frame(maxWidth: Self.homeWidth, alignment: .topLeading)
-        .frame(maxWidth: .infinity, alignment: .top)
+    private var home: some View {
+        let snapshot = appModel.face.slot(.page("home")).value(as: PartFaceSnapshot.self)
+        return FaceView(snapshot: snapshot, drawn: snapshot?.drawnFace, title: "Home", header: true, door: homeDoor, session: session,
+                        leaf: { FacePageView.leaf($0) },
+                        frame: FacePageFrame(lead: snapshot == nil ? AnyView(FaceReadStatus(state: .waiting(on: "Home"))) : nil,
+                                             strip: { AnyView(homeColumn($0)) }, content: { AnyView(homeColumn($0)) }))
     }
 
+    private func homeColumn(_ content: AnyView) -> some View {
+        content
+            .padding(.horizontal, AliveMetrics.rowInsetH)
+            .padding(.vertical, NativeAgentSpacing.md)
+            .frame(maxWidth: Self.homeWidth, alignment: .topLeading)
+            .frame(maxWidth: .infinity, alignment: .top)
+    }
+
+    private var session: FacePageSession { appModel.pageSessions.page("home") }
     private var homeDoor: any FaceDoor {
         if quietOffscreenRead { return ReadOnlyFaceDoor() }
         return ReadOnlyFaceDoor(open: open)
     }
 
     private func open(_ link: String) {
-        feedback = nil
+        let touched = session.takeTouched()
         Task {
             do {
                 _ = try await MacFaceLinks.follow(link, appModel: appModel, here: { page, item in
@@ -135,7 +138,7 @@ struct AgentScreenView: View {
                     room = item
                     return true
                 }) { activityTarget = ActivityTarget(reference: $0) }
-            } catch { feedback = error.localizedDescription }
+            } catch { session.refuse(touched, error) }
         }
     }
 }

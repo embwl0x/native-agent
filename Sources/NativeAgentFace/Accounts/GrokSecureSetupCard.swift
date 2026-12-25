@@ -23,9 +23,9 @@ struct GrokSecureSetupCard: View {
     }
     var body: some View {
         let botRow = self.botRow
-        ProtectedFaceEntry {
+        ProtectedFaceEntry(name: GrokSecureSetupWindow.name, cancel: { GrokSecureSetupWindow.close(contact: contact) }) {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-                FaceView(face: face(botRow: botRow).stampingPageRevision(botRow?.pageRevision), door: door, session: session)
+                FaceView(face: face(botRow: botRow), door: door, session: session)
                 FaceProtectedForm(face: PartFace(sections: [
                     .init(id: "grok.credentials", rows: [], block: .init(kind: "form", key: "grok.credentials", fields: [
                         .init(id: "credentials", label: "Routine credentials", kind: "secret",
@@ -59,8 +59,7 @@ struct GrokSecureSetupCard: View {
                 let reply = try await appModel.protectedFormAct(.pageAct(.init(page: "connectors",
                     row: "agent-grok-bot:" + contact, action: "set", value: value,
                     expectedRevision: nil, expectedCall: value.map { call.setting($0) } ?? call,
-                    answers: true, operation: submission.id, checking: submission.checking,
-                    expectedPageRevision: submission.expectedPageRevision)))
+                    answers: true, operation: submission.id, checking: submission.checking)))
                 let outcome = try FaceActOutcome.reply(reply)
                 return outcome
             } catch { return .interrupted(error) }

@@ -1,5 +1,5 @@
-import CryptoKit
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `OwnedProgram.swift` | Sealed authored program identity, owner and material |
 
@@ -33,7 +33,7 @@ public struct OwnedProgram: Codable, Sendable, Equatable {
         self.schema = schema; self.dependencies = dependencies; self.permissions = permissions; self.reach = reach
         self.seconds = seconds ?? (kind == .sense ? 30 : [.part, .tool, .skill].contains(kind) ? 10 : 60)
         self.resident = resident ? true : nil
-        digest = SHA256.hash(data: Data(source.utf8)).map { String(format: "%02x", $0) }.joined()
+        digest = SHA256Hex.of(utf8: source)
     }
 
     public var sourceLimit: Int { AbilityStore.sourceLimit }
@@ -47,7 +47,7 @@ public struct OwnedProgram: Codable, Sendable, Equatable {
     public func validate() throws {
         guard !id.isEmpty, !version.isEmpty, seconds.isFinite, seconds > 0,
               source.utf8.count <= sourceLimit,
-              digest == SHA256.hash(data: Data(source.utf8)).map({ String(format: "%02x", $0) }).joined(),
+              digest == SHA256Hex.of(utf8: source),
               (kind == .sense) == (entry == .sense),
               kind == .sense || kind == .script || entry == .run || isPart && (entry == .face || entry == .verbs) else {
             throw SenseFailure(code: "bad_input", message: "Owned program identity, source, entry or execution limit is invalid.")

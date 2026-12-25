@@ -4,13 +4,8 @@ import ProviderRouting
 // Blueprint: | `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog.modelCatalogItems`: the Codex models a person can select |
 
 extension CodexAccountModelCatalog {
-    public static func modelCatalogItems(
-        providerID: String = "codex",
-        cacheURL: URL? = nil,
-        useDefaultCacheWhenNil: Bool = true
-    ) -> [ModelCatalogItem] {
-        load(providerID: providerID, cacheURL: cacheURL,
-             useDefaultCacheWhenNil: useDefaultCacheWhenNil).map {
+    func modelCatalogItems() -> [ModelCatalogItem] {
+        models(providerID: "codex").map {
             ModelCatalogItem(
                 id: $0.id,
                 displayName: $0.displayName,

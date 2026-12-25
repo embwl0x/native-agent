@@ -53,12 +53,4 @@ public enum StudioCanonSeatGate {
         guard let runtime = turn.runtime else { return .failure(.notALiveTurn) }
         return liveTurnProvenance(turn: turn, dispatchSurface: runtime.surface)
     }
-
-    public static func isProductionTasteJudgment(invocation: ChatToolInvocation) -> Bool {
-        guard let need = invocation.preparedContext?.need else { return false }
-        if ContextCorrectionScope.isTasteJudgmentTask(need.message) { return true }
-        return need.recentTurns.suffix(2).contains {
-            ContextCorrectionScope.isTasteJudgmentTask($0)
-        }
-    }
 }

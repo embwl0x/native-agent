@@ -1,63 +1,99 @@
 # Getting started with NativeAgent
 
-Install NativeAgent, connect a model account, and send a first message.
-`OnboardingWizard` presents setup. `OnboardingClient` owns
-profile inspection and setup completion.
+Start on an **Apple silicon Mac running macOS 26 or later**. The iPhone and iPad
+app is optional. If you’re moving from another Mac, [bring your agent over](#bring-your-agent-to-another-mac)
+before setting up a new one.
 
 ## Install on your Mac
 
-Use macOS 26 or later for the Mac app. Open the published DMG, drag
-NativeAgent to Applications, and open the installed app. For a source
-install, use the workflow in [Contributing](../CONTRIBUTING.md).
+[Download the Mac app](https://github.com/embwl0x/native-agent/releases/latest).
+Open the disk image and open NativeAgent inside it. Choose **Move to Applications**.
+If the shared folder isn’t writable, NativeAgent uses your own Applications folder.
+An older copy goes to the Trash. If the same build or a newer one is there,
+choose **Open installed copy**. For a source install, see [Contributing](../CONTRIBUTING.md).
 
-## Set up your names and connect a provider
+Already on 0.6.30? Choose **NativeAgent → Check for updates…** on the Mac.
+If you use the companion, update it separately in the App Store. Use 0.6.31 on
+both devices. You can chat on the Mac while you wait for the other update.
 
-Enter the agent's name and your name in the setup window. Continue to the
-provider step. Choose **Sign in with ChatGPT** or **Sign in with xAI Grok**
-and finish in the browser. For a Claude subscription choose **Use a Claude
-subscription**: run `claude setup-token` in Terminal, paste the token it prints
-and choose **Save**. Use **Or use an API key → Add key** for a key account; each
-sheet says where its key comes from. An eligible Codex CLI sign-in can be
-adopted with **Use it**.
+## Set up Chat
 
-If the model list is empty, choose **Read accounts again**. Open **Change Chat
-model** if a default is already selected. Choose a **Chat model**, click
-**Use this model**, then **Continue**. `OnboardingWizard` presents those
-controls, and `ProvidersFacade` owns the saved selection. The list holds the
-models the connected accounts offer, the same list as in Providers; while it
-offers models and none is chosen, **Use this model** is the main action and
-**Continue** waits for it. **Continue** finishes once Chat can begin: its account
-is connected and offers the chosen model, or keeps a model chosen before that the
-account no longer lists, and setup says so. If the list is empty or the accounts could not be read, choose **Skip
-for now** and select a model later in Providers.
-**Skip for now** lets the user finish without an account and
-connect one later in Providers. The agent's first greeting waits until setup is
-finished, the conversation is restored and Chat can begin, then arrives once,
-when the last of those comes true or on the next launch, unless the user has
-already sent a message in any conversation. If it cannot be sent, the window
-says why.
-[Providers](SETTINGS.md#mac--control--providers)
+1. Sign in with **ChatGPT**, **Claude** or **xAI Grok** in your browser.
+   If NativeAgent offers a ChatGPT sign-in saved by Codex, choose **Use it** to
+   share that account. **Other ways to connect** includes API keys and the
+   Claude setup token from `claude setup-token` in Terminal.
+2. You need access to a **Chat model**. If asked to choose, select one and
+   press **Use this model**. To switch, open **Change Chat model**.
+3. Check **What I start on my own**. Choose how often the agent can start
+   work while you’re away, or choose **Off**. Your provider may charge for
+   this work as well as replies. Check the names and press **Start**.
 
-## Start a conversation
+You can choose **Start without an account** and send your first question in Chat.
+It waits there while you sign in. If the model list is empty, try **Read accounts again**
+or choose **Start without Chat** and finish in [Providers](SETTINGS.md#mac--control--providers).
 
-In the main window, open **Chat**. Enter a message in the composer and send it. `ChatView` submits through
-the Face to the Mac body. The composer's model and thinking controls use the
-shared Chat group. [Chat controls](WHERE_THINGS_ARE.md#chat) ·
-[Chat routing](SETTINGS.md#mac--control--providers) · [Turn anatomy](ANATOMY_OF_A_TURN.md)
+With iCloud Drive on, NativeAgent makes a daily copy of chats, memories and files
+in your iCloud Drive. [What’s included and how to remove copies](../PRIVACY.md#icloud-and-phone-data)
 
-## Grant macOS access when you need it
+## The first hour
 
-Use **Control → Trust** to choose a standing. Use **macOS grants** in the same
-page when a feature asks for system access. `NativeAgentEngine` supplies the
-Trust page. The system grant and the app's policy each govern the action.
-[Trust and macOS grants](SETTINGS.md#mac--control--trust)
+Once Chat is ready, the agent says hello unless you spoke first. You can describe
+the role and tone you want now or later.
+
+If you see **My senses on this Mac**, choose **Review permissions** to go
+through the requests or **Not now** to skip. The card shows what each
+permission made available and whether you need to restart. Choose **Continue**
+to resume an interrupted review. Change access in [Trust](SETTINGS.md#mac--control--trust).
+Screen access and control also need **Full Mac**, which lets the agent act
+without asking first, including deleting files.
+
+The agent looks for an unanswered request or something to help with today.
+If you choose **Not now**, that first look uses what’s already open and what
+you’ve said.
+
+Try attaching a meeting agenda in **Chat** and asking “What do I need to
+prepare? Make me a checklist.” Select a line in the reply, open the shortcut
+menu and choose **Ask about this**. Try “Which file should I read first?”
+
+Open **Today** to see what needs your answer, what changed and what’s ahead.
+When you return in the morning, Today leaves any draft or running reply in view.
+
+## Add an iPhone or iPad
+
+1. Get [NativeAgent 0.6.31 from the App Store](https://apps.apple.com/app/id6795542051)
+   on iOS 26 or iPadOS 26 or later. **Have an iPhone?** on the Mac permission
+   card also has a code you can scan to open the Store page.
+2. Use the same Apple Account for iCloud on both devices. Keep the Mac awake
+   and online with NativeAgent open for pairing, replies and actions.
+3. Open **Pair with Mac** on the phone. Tap **Check for Mac** or **Connect**
+   if needed. The phone shows a code while asking. If the request is waiting,
+   open **Control → Connectors → iPhone** on the Mac. Choose **Pair** only
+   if both groups of four characters match. [Pairing help](ios-device-pairing.md)
+
+Open the checklist in the same chat on your phone. Select a line, choose
+**Reply to selection**, then hold the voice key to ask a question. Release to
+send. To keep talking, tap the key instead and tap again to finish.
+[Voice and reading aloud](mobile_companion.md#the-voice-key)
+
+## Bring your agent to another Mac
+
+1. Finish work on the old Mac. In **Control → Trust → Your data → Copies of me**,
+   choose **Back up now**. Wait for **in iCloud**. Keep the folder together.
+2. Use the same iCloud Drive on the new Mac. In setup, check the Mac name and
+   date and choose **Bring … here**. If setup is complete, open **Copies of me**,
+   expand the other Mac’s folder and choose **Go back to this**. If the copy
+   is still arriving, check iCloud Drive in Finder and return to setup.
+3. Chats, memories, Desk work and files the agent keeps come over. Work in
+   progress stays stopped. Each Mac keeps separate sign-ins, permissions and
+   phone settings. Connect accounts, move outside projects separately and
+   share their folders again. Tell the agent which helpers use the new paths.
+4. [Move the phone connection](ios-device-pairing.md#move-to-another-mac) if you
+   want the new Mac to answer. The two Macs can run scheduled helpers and watches
+   independently. Changes don’t sync between Macs. If retiring the old Mac,
+   turn off [launch at login](SETTINGS.md#launch-at-login) and quit NativeAgent there.
 
 ## If something doesn’t work
 
-If the Mac window reports **Couldn't read setup**, choose **Retry**.
-If interrupted setup finds the agent's self changed since it began, it names the
-document and offers **Start setup over**; what the agent held stays in its
-self's history.
-If Chat needs an account, sign in there or use **Open Providers** to repair
-one. For installation or pairing, see [Support](../SUPPORT.md).
-To add a phone, use [Pair with the Mac](ios-device-pairing.md).
+If setup says **I can't read setup yet**, choose **Try again**. **Start setup over**
+sets the current personality aside in its history. For account, update or pairing
+issues, see [Support](../SUPPORT.md).

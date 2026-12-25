@@ -13,6 +13,7 @@ let connectorPartPrivateDataSubpaths = [
 ]
 public struct ConnectorActionContext: Sendable {
     public var turn: Turn?
+    let surface: String
     public var readOptions: FileReadOptions
     public var repoRoot: URL?
     public var fileAccess: [String: JSONValue]
@@ -32,7 +33,7 @@ public struct ConnectorActionContext: Sendable {
         extraAllowedRoots: [URL] = [],
         personaRoot: URL? = nil,
         workspaceRoot: URL? = nil,
-        turn: Turn?,
+        turn: Turn?, surface: String = "",
         readOptions: FileReadOptions = .init()
     ) {
         let dataRoot = dataRoot.flatMap { $0.path.isEmpty ? nil : $0 }
@@ -42,6 +43,7 @@ public struct ConnectorActionContext: Sendable {
         self.extraAllowedRoots = extraAllowedRoots
         self.personaRoot = personaRoot.flatMap { $0.path.isEmpty ? nil : $0 }
         self.workspaceRoot = workspaceRoot.flatMap { $0.path.isEmpty ? nil : $0 }
+        self.surface = surface
         self.turn = turn; self.readOptions = readOptions
     }
     public static func fromDispatch(_ ctx: DispatchContext) -> ConnectorActionContext {
@@ -53,7 +55,7 @@ public struct ConnectorActionContext: Sendable {
             dataRoot: ctx.dataRoot,
             extraAllowedRoots: ctx.extraAllowedRoots,
             workspaceRoot: ctx.workspaceRoot,
-            turn: ctx.turn, readOptions: ctx.fileReadOptions
+            turn: ctx.turn, surface: ctx.surface, readOptions: ctx.fileReadOptions
         )
     }
 }

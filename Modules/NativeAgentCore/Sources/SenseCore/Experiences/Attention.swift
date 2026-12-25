@@ -11,8 +11,9 @@ public enum Attention {
     public static let streamTitle = "Thoughts"
     public static let detailSource = "attention"
     public static let weighKind = "attention.weigh", igniteKind = "attention.ignite", restoreKind = "attention.restore",
-        wakeKind = "attention.wake", nightKind = "attention.night"
+        wakeKind = "attention.wake", nightKind = "attention.night", heardKind = "attention.heard"
     public static let batchKind = "attention.batch", batchEndKind = "attention.batch.terminal"
+    package static let superseded = "attention.superseded"
     static let batchClaimKind = "attention.batch.claim"
     static let batchVerdictKind = "attention.batch.verdict"
     public static let horizon = ExperienceStore.detailHorizon
@@ -48,8 +49,8 @@ public enum Attention {
         }
     }
 
-    package static func postMoment(_ happening: Happening, dataRoot: URL) async throws {
-        try await commit(happening, dataRoot: dataRoot, checked: false, moment: true)
+    package static func postMoment(_ happening: Happening, dataRoot: URL, hour: Experience? = nil) async throws {
+        try await commit(happening, dataRoot: dataRoot, checked: false, moment: true, hour: hour)
     }
 
     package static func postCausalMoment(_ happening: Happening, prefix: String, result: String, baseline: String?,
@@ -59,33 +60,32 @@ public enum Attention {
         }
     }
 
-    @concurrent private static func commit(_ happening: Happening, dataRoot: URL, checked: Bool, moment: Bool = false,
+    @concurrent private static func commit(_ happening: Happening, dataRoot: URL, checked: Bool, moment: Bool = false, hour: Experience? = nil,
                                            causal: (prefix: String, result: String, baseline: String?, source: String?)? = nil) async throws {
         let store = ExperienceStore.at(dataRoot)
-        let operation = "attention.post:" + happening.id
-        let durable = checked || moment
-        let born = Experience(id: happening.id, kind: .happening, cause: [happening.door] + (causal?.source.map { [$0] } ?? []),
+        let born = Experience(id: happening.id, kind: .happening, cause: [happening.cause, causal?.source].compactMap { $0 },
             evidence: causal.map { [.init(source: "causal-result", id: $0.result)] } ?? [], addressedTo: [happening.destination],
             owes: happening.owed ? [happening.destination: .init(to: happening.destination)] : [:], happening: happening,
             steeredBy: Array(Set((happening.peers ?? []) + (happening.elevated ?? []))).sorted())
+        if let hour {
+            if let saved = try await store.beginHour(hour, moment: born) { await installed?.took(saved) }
+            return
+        }
         do {
-            let inserted: Bool
+            let inserted: Experience?
             if let causal {
                 inserted = try await store.beginCausalMoment(born, oncePrefix: causal.prefix, result: causal.result,
                                                              baseline: causal.baseline)
             } else {
-                inserted = try await store.begin(born, durable: durable)
+                inserted = try await store.insertExperience(born, durable: checked || moment)
             }
-            let owedPost: Bool
-            if !inserted && moment {
-                owedPost = try await RepairOwed.openDebt(store, operation: operation, owner: happening.id) != nil
-            } else {
-                owedPost = false
-            }
-            guard inserted || checked || owedPost else { return }
-            guard let saved = try await store.experience(happening.id), let committed = saved.happening else {
-                throw RecordError.missingHappening(happening.id)
-            }
+            let saved: Experience
+            if let inserted { saved = inserted }
+            else if checked {
+                guard let existing = try await store.experience(happening.id) else { throw RecordError.missingHappening(happening.id) }
+                saved = existing
+            } else { return }
+            guard let committed = saved.happening else { throw RecordError.missingHappening(happening.id) }
             if checked {
                 guard committed.shows?.count != Happening.showsLimit || committed.showsDigest != nil else {
                     throw RecordError.missingReturnDigest(happening.id)
@@ -94,21 +94,18 @@ public enum Attention {
                     throw ExperienceStore.LawError.reused(happening.id)
                 }
             }
-            let settled = saved.owes[committed.destination]?.phase.isSettled
-            if inserted || settled == false || (owedPost && settled != true) {
-                await installed?.took(saved)
-            }
+            if inserted != nil || saved.owes[committed.destination]?.phase.isSettled == false { await installed?.took(saved) }
         } catch {
             log("happening %@ handoff did not complete: %@", happening.id, error.localizedDescription)
-            await RepairOwed.owe(dataRoot, id: happening.id, kind: .act, operation: operation,
-                owner: happening.id, words: "The happening was not handed to attention: " + error.localizedDescription,
-                lever: "Repair the experience record, then have this happening's source publish its unresolved input.").value
             throw error
         }
-        if durable {
-            try await RepairOwed.settleChecked(dataRoot, operation: operation, owner: happening.id,
-                evidence: .init(source: "experiences/experiences.sqlite", id: happening.id))
-        }
+    }
+
+    package static func enrich(_ record: String, summaries: [(Int, String)], dataRoot: URL) async throws {
+        let store = ExperienceStore.at(dataRoot)
+        try await store.append(summaries.map { .mailSummary(index: $0.0, text: $0.1) }, to: record, durable: true)
+        guard let saved = try await store.experience(record) else { throw RecordError.missingHappening(record) }
+        await installed?.enriched(saved)
     }
 
     public static func arrived() {
@@ -179,9 +176,8 @@ public enum Attention {
         try ExperienceStore.at(dataRoot).attentionOwed(by: checkpoint)
     }
 
-    package static func claim(_ batch: Batch, reader: String, spending: (id: String, evidence: Experience.Ref)? = nil,
-                              dataRoot: URL) async throws -> Bool {
-        try await ExperienceStore.at(dataRoot).claimAttentionBatch(batch, reader: reader, spending: spending)
+    package static func claim(_ batch: Batch, reader: String, dataRoot: URL) async throws -> Bool {
+        try await ExperienceStore.at(dataRoot).claimAttentionBatch(batch, reader: reader)
     }
 
     package static func release(_ batch: Batch, reader: String, dataRoot: URL) async throws {
@@ -195,13 +191,7 @@ public enum Attention {
     }
 
     public static func members(of batch: Batch, dataRoot: URL) async throws -> [Experience] {
-        var members: [Experience] = []
-        for id in batch.members {
-            guard let experience = try await ExperienceStore.at(dataRoot).experience(id), let happening = experience.happening,
-                  (happening.route ?? stream) == batch.route else { throw RecordError.missingHappening(id) }
-            members.append(experience)
-        }
-        return members
+        try await ExperienceStore.at(dataRoot).happenings(batch.members, on: batch.route)
     }
 
     package static func finish(_ batch: Batch, reader: String?, status: BatchEnd.Status, by evidence: Experience.Ref,
@@ -216,6 +206,29 @@ public enum Attention {
 
     public static func weighed(_ id: String, dataRoot: URL) async throws -> Bool {
         !(try await ExperienceStore.at(dataRoot).details(.init(sources: [detailSource], subjects: [id], kinds: [weighKind], limit: 1))).isEmpty
+    }
+
+    package static func heard(_ id: String, dataRoot: URL) async throws -> JSONValue? {
+        try await ExperienceStore.at(dataRoot).details(.init(sources: [detailSource], subjects: [id], kinds: [heardKind], limit: 1, newestFirst: true)).first
+            .map { try JSONValue.parse($0.row) }
+    }
+
+    package static func unheard(since: Date?, at now: Date, dataRoot: URL) async throws -> [Experience] {
+        try await ExperienceStore.at(dataRoot).unheardHappenings(since: since, horizon: now.addingTimeInterval(-horizon))
+    }
+
+    package static func sameSubject(_ earlier: Experience, _ current: Experience) -> Bool {
+        guard let a = earlier.happening, let b = current.happening, earlier.id != current.id,
+              let steering = earlier.steeredBy, steering == current.steeredBy else { return false }
+        return a.kind == b.kind && a.subject == b.subject && a.door == b.door && a.route == b.route &&
+            a.peers?.sorted() == b.peers?.sorted() && a.elevated?.sorted() == b.elevated?.sorted() && a.taskAccess == b.taskAccess
+    }
+
+    package static func previous(_ experience: Experience, worth: Double, said: JSONValue?) -> JSONValue {
+        var fields: [String: JSONValue] = ["id": .string(experience.id), "at": .string(experience.at), "worth": .double(worth)]
+        fields["signal"] = experience.happening?.signal.map(JSONValue.string)
+        fields["mark"] = said?.objectValue?["mark"]
+        return .object(fields)
     }
 
     public static func weighedWorth(_ id: String, dataRoot: URL) async throws -> (node: String, worth: Double)? {
@@ -295,8 +308,9 @@ public enum Attention {
     @concurrent public static func landed(on node: String, dataRoot: URL) async throws -> Landed {
         let store = ExperienceStore.at(dataRoot)
         let record = try await store.attentionLanding(on: node)
-        var ids: [String] = []
+        var ids: [String] = [], seen = Set<String>()
         var earlier: EarlierDrive?
+        var rows: [ExperienceStore.Detail] = []
         if let boundary = record.boundary {
             let row: LandingRow
             do { row = try JSONDecoder().decode(LandingRow.self, from: boundary.row) }
@@ -326,7 +340,8 @@ public enum Attention {
                     throw RecordError.malformedNodeDetail(detail.seq, node, "A landing requires finite, nonnegative drive and worth")
                 }
                 if ids.isEmpty, earlier == nil, drive > worth { throw RecordError.missingMembership(node) }
-                if !ids.contains(detail.subject) { ids.append(detail.subject) }
+                rows.append(detail)
+                if seen.insert(detail.subject).inserted { ids.append(detail.subject) }
             } else {
                 let row: LandingRow
                 do { row = try JSONDecoder().decode(LandingRow.self, from: detail.row) }
@@ -335,7 +350,7 @@ public enum Attention {
                       !carried.isEmpty || row.earlierDrive != nil else {
                     throw RecordError.malformedNodeDetail(detail.seq, node, "A return requires its recorded happening ids")
                 }
-                for id in carried where !ids.contains(id) { ids.append(id) }
+                for id in carried where seen.insert(id).inserted { ids.append(id) }
                 if let returned = row.earlierDrive {
                     guard returned.happenings.allSatisfy({ !$0.isEmpty }), !returned.happenings.isEmpty || returned.fromBeforeRecord else {
                         throw RecordError.malformedNodeDetail(detail.seq, node, "A return's earlier drive requires named happenings or an explicit record gap")
@@ -349,14 +364,15 @@ public enum Attention {
             }
         }
         guard !ids.isEmpty || earlier != nil else { throw RecordError.missingMembership(node) }
-        var found: [Experience] = []
-        for id in ids {
-            guard let experience = try await store.experience(id), experience.happening != nil else { throw RecordError.missingHappening(id) }
-            found.append(experience)
+        let found = try await store.happenings(ids)
+        let fresh = Set(rows.map(\.subject))
+        let returned = seen.union(earlier?.happenings ?? []).subtracting(fresh)
+        if !returned.isEmpty {
+            let before = record.through + 1
+            rows += try await store.reading { db in try ExperienceStore.weighRows(Array(returned), before: before, in: db) }
+            rows.sort { $0.seq < $1.seq }
         }
-        return Landed(happenings: found, earlierDrive: earlier,
-                      weighRows: try await store.details(.init(sources: [detailSource], subjects: ids, kinds: [weighKind],
-                                                                before: record.through + 1)))
+        return Landed(happenings: found, earlierDrive: earlier, weighRows: rows)
     }
 
     public static func contributingDoors(_ happenings: [String], dataRoot: URL) async throws -> [String: String] {
@@ -375,25 +391,21 @@ public enum Attention {
         return carried
     }
 
-    package static func thoughtEvidence(kind: String, through door: String? = nil, opening members: [String] = [],
+    package static func thoughtEvidence(kind: String, doors: Set<String>,
                                        dataRoot: URL, now: Date = Date()) async throws -> (doors: [String], thoughts: [Experience], unreadable: Int) {
         let history = try await thoughtHistory(dataRoot: dataRoot, now: now)
-        let prior = history.experiences.filter { experience in
-            guard let thought = experience.thought, thought.kind == kind, experience.outcome?.thought?.isEvidence == true else { return false }
-            return door.map { thought.through.contains($0) } ?? true
-        }
-        var toRead = members
+        let prior = history.experiences.filter { $0.thought?.kind == kind && $0.outcome?.thought?.isEvidence == true }
+        var toRead: [String] = []
         for experience in prior {
             if let thought = experience.thought, thought.contributingDoors == nil { toRead += thought.happenings }
         }
         let carried = try await contributingDoors(toRead, dataRoot: dataRoot)
-        let doors = door.map { [$0] } ?? Set(members.compactMap { carried[$0] }).sorted()
         let matching = prior.filter { experience in
             guard let thought = experience.thought else { return false }
             if let saved = thought.contributingDoors { return doors.allSatisfy { saved.contains($0) } }
             return doors.allSatisfy { required in thought.happenings.contains { carried[$0] == required } }
         }
-        return (doors, matching, history.unreadable.count)
+        return (doors.sorted(), matching, history.unreadable.count)
     }
 
     public static func thoughts(dataRoot: URL, now: Date = Date()) async throws -> [Experience] {
@@ -410,18 +422,11 @@ public enum Attention {
         try await ExperienceStore.at(dataRoot).note([.init(source: detailSource, at: Date(), subject: subject, kind: kind, row: row, once: once)])
     }
 
-    package static func outcome(turnID: String, startedAt: Date, dataRoot: URL, wonderingSaved: Bool?,
-                                withheld: Bool) async throws -> Thought.Outcome {
+    package static func outcome(turnID: String, startedAt: Date, dataRoot: URL, withheld: Bool) async throws -> Thought.Outcome {
         let store = ExperienceStore.at(dataRoot)
         await store.drained()
         let acts = try await store.acts(causedBy: turnID, bornAfter: startedAt.addingTimeInterval(-1))
-        if acts.contains(where: { $0.outcome?.effects == .occurred }) || wonderingSaved == true { return .hit }
-        if wonderingSaved == nil { return .failed }
+        if acts.contains(where: { $0.outcome?.effects == .occurred }) { return .hit }
         return withheld ? .withheld : .empty
-    }
-
-    public static func amend(thought id: String, evidence: [Experience.Ref], dataRoot: URL) async throws {
-        guard !evidence.isEmpty else { return }
-        try await ExperienceStore.at(dataRoot).append([.claim(.init(claim: Thought.careMoved, evidence: evidence))], to: id)
     }
 }

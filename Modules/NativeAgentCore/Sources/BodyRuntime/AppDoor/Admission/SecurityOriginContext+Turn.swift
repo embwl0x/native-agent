@@ -21,7 +21,8 @@ extension SecurityOriginContext {
             deviceId: nil,
             source: source,
             isRemote: remote,
-            commandSignatureVerified: envelope.commandSignatureVerified
+            commandSignatureVerified: envelope.commandSignatureVerified,
+            replay: envelope.approvedReplay
         )
     }
 }

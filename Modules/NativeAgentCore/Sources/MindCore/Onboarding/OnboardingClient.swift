@@ -41,25 +41,25 @@ public struct OnboardingClient: Sendable {
 
     private func inspectOnboardingLocked() async throws -> OnboardingStartResult {
         let held = try await selfHeldInMind()
-        let fm = FileManager.default
         let pending = try Self.loadTransactionIfPresent(at: transactionManifestPath, profilePath: profileJSONPath)
         let hasCompletionAnchor = try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: dataRoot)
         let hasExisting = pending != nil || hasCompletionAnchor || held
         let resetRequired = pending == nil && !hasCompletionAnchor && hasExisting
-        let profileRepairRequired = pending == nil
-            && hasCompletionAnchor
-            && !fm.fileExists(atPath: profileJSONPath.path)
+        var profileRepairRequired = false
         var currentName: String?
         var profileUnreadable: String?
         if let pending {
             currentName = pending.agentName
-        } else if hasExisting && !profileRepairRequired && !resetRequired {
-            do { currentName = try PersonaCompiler.compileProfile(dataRoot: dataRoot).name }
-            catch {
-                profileUnreadable = """
-                    Setup could not read the saved profile: \(error.localizedDescription). The persona documents are intact. Repair \
-                    \(profileJSONPath.path) on the Mac, then check again.
-                    """
+        } else if hasCompletionAnchor {
+            do {
+                if try NativeAgentPublicSafety.onboardingEntryExists(at: profileJSONPath) {
+                    currentName = try PersonaCompiler.compileProfile(dataRoot: dataRoot).name
+                } else {
+                    profileRepairRequired = true
+                }
+            } catch {
+                nativeLog("[setup] saved profile unreadable: %@", NativeAppSecretRedactor.redactText(error.localizedDescription))
+                profileUnreadable = "I can’t read the file with our names, so I left it as it is: \(profileJSONPath.path)"
             }
         }
         return OnboardingStartResult(
@@ -73,35 +73,11 @@ public struct OnboardingClient: Sendable {
         )
     }
     public static let abilityOverview: [AbilityOverviewEntry] = [
-        AbilityOverviewEntry(
-            id: "chat",
-            title: "Chat with memory",
-            detail: "Long-running conversations, recall, corrections, and personality growth."
-        ),
-        AbilityOverviewEntry(
-            id: "projects",
-            title: "Build with you",
-            detail: "Read approved projects, edit files, run tests, and show results and keep an activity record when access allows."
-        ),
-        AbilityOverviewEntry(
-            id: "mac",
-            title: "Use Mac actions",
-            detail: "Notifications, Spotlight, Shortcuts, files, shell, and app control with your permission, managed in Trust."
-        ),
-        AbilityOverviewEntry(
-            id: "connectors",
-            title: "Connect services",
-            detail: "Optional providers and connectors for chat models, Telegram, email, calendar, and more."
-        ),
-        AbilityOverviewEntry(
-            id: "mobile",
-            title: "Work from iPhone",
-            detail: "Pair the mobile app for chat, approvals, push notifications, inbox, activity, and remote actions."
-        ),
-        AbilityOverviewEntry(
-            id: "improve",
-            title: "The agent improves with use",
-            detail: "Work is checked and kept in a record you can read."
-        ),
+        .init(id: "chat", title: "Pick up where we left off", detail: "Tell me what to remember or correct."),
+        .init(id: "projects", title: "Work on a file", detail: "Attach a document and ask me to turn it into a checklist."),
+        .init(id: "mac", title: "Use your Mac", detail: "I can find files and work in apps. You choose what I can do in Trust."),
+        .init(id: "connectors", title: "Plan your day", detail: "Ask me to find time between meetings or draft a reply to an email."),
+        .init(id: "mobile", title: "Take me with you", detail: "Pair your iPhone to chat and answer requests while you’re away."),
+        .init(id: "improve", title: "Check my work", detail: "You can see what I did and tell me what to change.")
     ]
 }

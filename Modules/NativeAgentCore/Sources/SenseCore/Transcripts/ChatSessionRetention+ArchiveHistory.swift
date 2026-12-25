@@ -4,12 +4,12 @@ import PersistenceCore
 import NativeAgentShared
 import CryptoKit
 import os
-// Blueprint: | `ChatSessionRetention+ArchiveHistory.swift` | Checked archive restoration under index → transcript locks |
+// Blueprint: | `ChatSessionRetention+ArchiveHistory.swift` | Checked archive restoration under index → transcript locks, the drawings of the conversation's views with it |
 
 extension ChatSessionRetention {
     package static func dropUnfinishedArchiveAppend(at index: URL) throws {
         let bytes: Data
-        do { bytes = try Data(contentsOf: index) } catch CocoaError.fileReadNoSuchFile { return }
+        do { bytes = try Data(contentsOf: index, options: .mappedIfSafe) } catch CocoaError.fileReadNoSuchFile { return }
         guard let last = bytes.last, last != 10 else { return }
         let keep = bytes.lastIndex(of: 10).map { $0 + 1 } ?? bytes.startIndex
         let handle = try FileHandle(forWritingTo: index)
@@ -19,48 +19,27 @@ extension ChatSessionRetention {
     }
 
     package static func archiveIndexRows(dataRoot: URL) throws -> [[String: JSONValue]] {
-        let index = dataRoot.appendingPathComponent("chat/archive/sessions.jsonl")
-        let bytes: Data
-        do { bytes = try Data(contentsOf: index) }
-        catch CocoaError.fileReadNoSuchFile { return [] }
-        let directory = dataRoot.appendingPathComponent("chat/archive/messages", isDirectory: true)
-            .resolvingSymlinksInPath().standardizedFileURL
-        let committed = bytes.last == 10 ? bytes : bytes[..<(bytes.lastIndex(of: 10).map { $0 + 1 } ?? bytes.startIndex)]
-        return try committed.split(separator: 10).map { line in
-            guard case .object(let row) = try JSONValue.parse(Data(line)),
-                  case .string(let id)? = row["id"],
-                  NativeAgentChatSessionID.normalizedPathComponent(id) != nil else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            if case .string(let relative)? = row["messagesArchivePath"] {
-                let file = dataRoot.appendingPathComponent(relative).standardizedFileURL
-                guard file.resolvingSymlinksInPath().deletingLastPathComponent().path == directory.path else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-            }
-            return row
-        }
+        try ArchivedConversations.now(dataRoot: dataRoot).rows
     }
 
-    package struct ArchiveTranscriptCatalog {
-        package fileprivate(set) var files: [String: [URL]] = [:]
-        package fileprivate(set) var sessionIDs: Set<String> = []
-        package fileprivate(set) var unavailableSessionIDs: Set<String> = []
+    package struct ArchiveTranscriptCatalog: Sendable {
+        package private(set) var files: [String: [URL]] = [:]
+        package private(set) var sessionIDs: Set<String> = []
+        package private(set) var unavailableSessionIDs: Set<String> = []
+
+        mutating func take(_ id: String, file: URL?, isEmpty: Bool) {
+            sessionIDs.insert(id)
+            guard let file else {
+                if !isEmpty { unavailableSessionIDs.insert(id) }
+                return
+            }
+            files[id, default: []].removeAll { $0 == file }
+            files[id, default: []].insert(file, at: 0)
+        }
     }
 
     package static func archiveTranscriptCatalog(dataRoot: URL) throws -> ArchiveTranscriptCatalog {
-        var catalog = ArchiveTranscriptCatalog()
-        for row in try archiveIndexRows(dataRoot: dataRoot).reversed() {
-            guard case .string(let id)? = row["id"] else { continue }
-            catalog.sessionIDs.insert(id)
-            guard case .string(let relative)? = row["messagesArchivePath"] else {
-                if row["messageCount"] != .int(0) { catalog.unavailableSessionIDs.insert(id) }
-                continue
-            }
-            let file = dataRoot.appendingPathComponent(relative).standardizedFileURL
-            if !catalog.files[id, default: []].contains(file) { catalog.files[id, default: []].append(file) }
-        }
-        return catalog
+        try ArchivedConversations.now(dataRoot: dataRoot).transcripts
     }
 
     public static func archivedTranscripts(dataRoot: URL) throws -> [String: [URL]] {
@@ -105,7 +84,7 @@ extension ChatSessionRetention {
             throw CocoaError(.fileReadInvalidFileName)
         }
         let chat = dataRoot.appendingPathComponent("chat", isDirectory: true)
-        guard var row = try archiveIndexRows(dataRoot: dataRoot).last(where: { $0["id"] == .string(sessionId) }) else { return nil }
+        guard var row = try ArchivedConversations.now(dataRoot: dataRoot).latest[sessionId] else { return nil }
         let relative: String?
         if case .string(let path)? = row["messagesArchivePath"] { relative = path }
         else if row["messageCount"] == .int(0) { relative = nil }
@@ -128,15 +107,22 @@ extension ChatSessionRetention {
             let hot: Data
             do { hot = try Data(contentsOf: messagesPath) }
             catch CocoaError.fileReadNoSuchFile { hot = Data() }
-            if !archivedBytes.isEmpty, hot.starts(with: archivedBytes) { return }
-            let joint: Data = !archivedBytes.isEmpty && !hot.isEmpty && archivedBytes.last != 10 ? Data([10]) : Data()
-            try ContactThread.replace(archivedBytes + joint + hot, to: messagesPath)
+            let archived = ContactThread.closed(archivedBytes), standing = ContactThread.closed(hot)
+            if !archived.isEmpty, standing.starts(with: archived) { return }
+            try DurableFiles.writeDataAtomicDurable(archived + standing, to: messagesPath)
         }
+        if let relative { restoreViews(of: safeSessionId, beside: dataRoot.appendingPathComponent(relative), dataRoot: dataRoot) }
         for key in ["archivedBy", "retentionArchivedAt", "retentionReason", "messagesArchivePath"] {
             row.removeValue(forKey: key)
         }
         row["archived"] = .bool(false)
         return row
+    }
+
+    private static func restoreViews(of session: String, beside messages: URL, dataRoot: URL) {
+        let archived = archivedViews(beside: messages, dataRoot: dataRoot), files = FileManager.default
+        guard let folder = DataRootPaths.chatViews(of: session, in: dataRoot), files.fileExists(atPath: archived.path) else { return }
+        carryViews(from: archived, to: folder, moving: false, session: session)
     }
 
 }

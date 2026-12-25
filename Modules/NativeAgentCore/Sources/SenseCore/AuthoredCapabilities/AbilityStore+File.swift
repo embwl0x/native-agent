@@ -35,8 +35,9 @@ extension AbilityStore {
     public static let partActionPattern = "^[a-z][a-z0-9_]*[.][a-z][a-z0-9_.]*$"
     package static let bodyJointNames = ["front", "browser", "files", "threads", "somatic"]
     package static let bodyJointSignals = bodyJointNames.map { "body.changed:" + $0 }
+    package static let scriptableInstall = "app.installed:scriptable"
     private static let wakeNames = """
-        schedule:<cron>, app.installed, file.changed:<path>, turn.ended, message.arrived:slack, message.arrived:telegram, held, resumed, person.away, \
+        schedule:<cron>, app.installed, \(scriptableInstall), file.changed:<path>, turn.ended, message.arrived:slack, message.arrived:telegram, held, resumed, person.away, \
         person.here, network.down, network.up, chrome.tab_taken, table.changed, make.changed, body.changed, \(bodyJointSignals.joined(separator: ", "))
         """
     public static let answerClasses = ["read", "write", "send", "destructive"]
@@ -55,29 +56,37 @@ extension AbilityStore {
                 "projection": .object(["type": .string("boolean")])]), "required": .array([]), "additionalProperties": .bool(false)]),
             "wake": .object(["type": .string("array"), "items": .object(["type": .string("string")]),
                 "description": .string("""
-                    Posted signals: \(wakeNames). table.changed and make.changed carry the ref and version of a user's edit. Omit to inherit; [] clears.
+                    \(wakeNames). table.changed and make.changed give the user's edit ref and version. Omit to inherit. [] clears.
                     """)]),
             "resident": .object(["type": .string("boolean"), "description": .string(
                 "Retain JS and held resources across successful runs; default false, inherited on revision.")]),
             "learned": .object(["description": .string("""
-                Any JSON retained as declared learned metadata; no shape is enforced and it earns no competence. Omit to inherit.
+                Any JSON retained as declared learned metadata; no shape is enforced and it earns no competence. For a hand, {lessons: [memory ids], \
+                failure: the code it puts an end to} names what it carries: those lessons are not told beside the act while the hand stands. Omit to inherit.
                 """)]),
             "choices": .object(["description": .string("Any JSON retained as reserved choices metadata; no shape is enforced. Omit to inherit.")]),
             "answers": .object(["type": .string("object"), "propertyNames": .object(["pattern": .string(partActionPattern)]),
                 "additionalProperties": answerSchema, "description": .string("""
                     Door verbs this part answers, by action id: each with its description, class (read runs read-confined), optional irreversible, \
-                    screen, summary and warn, and its args JSON Schema. The part receives {verb, ...args} in run(input) or its matching verbs handler. Omit to inherit; {} clears.
+                    screen, summary, warn and returns, and its args JSON Schema. For one of the body's own actions write {} and nothing more: the part is then a \
+                    hand, run in place of my own calls of that action with the arguments as I wrote them, and app.<that action>(args) inside it is the \
+                    body's. The part receives {verb, ...args} in run(input) or its matching verbs handler. Omit to inherit; {} clears.
                     """)])
         ]
     }()
+    package static let hand = JSONValue.object([:])
     static let answerSchema: JSONValue = .object(["type": .string("object"), "properties": .object([
         "summary": .object(["type": .string("string")]), "warn": .object(["type": .string("string")]),
         "description": .object(["type": .string("string"), "minLength": .int(1)]),
         "class": .object(["type": .string("string"), "enum": .array(answerClasses.map(JSONValue.string))]),
         "irreversible": .object(["type": .string("boolean")]), "screen": .object(["type": .string("boolean")]),
+        "returns": .object(["description": .string("""
+            What it answers: {field: "str"|"int"|"num"|"bool"|"any"|a kind, "field?": may be missing}, [one row], or a kind's name such as reminder. \
+            Checked against this verb's fixtures.
+            """)]),
         "args": .object(["type": .string("object"), "additionalProperties": .bool(true),
             "description": .string("The verb's JSON Schema; type object. No argument is named verb.")])]),
-        "required": .array(["description", "class", "args"].map(JSONValue.string)), "additionalProperties": .bool(false)])
+        "required": .array([]), "additionalProperties": .bool(false)])
 
     public static func answeredInputSchema(_ answers: JSONValue?) -> JSONValue? {
         guard case .object(let verbs)? = answers, !verbs.isEmpty else { return nil }
@@ -132,7 +141,7 @@ extension AbilityStore {
         guard case .array(let signals) = wake else { throw headerFailure("wake", accepted: "an array of signal-name strings") }
         for signal in signals {
             guard case .string(let name) = signal else { throw headerFailure("wake", accepted: "an array of signal-name strings") }
-            let valid = ["app.installed", "turn.ended", "held", "resumed", "person.away", "person.here", "network.down", "network.up",
+            let valid = ["app.installed", scriptableInstall, "turn.ended", "held", "resumed", "person.away", "person.here", "network.down", "network.up",
                          "chrome.tab_taken", "table.changed", "make.changed", "body.changed"].contains(name)
                 || bodyJointSignals.contains(name)
                 || ["message.arrived:slack", "message.arrived:telegram"].contains(name)
@@ -189,7 +198,8 @@ extension AbilityStore {
             guard verb.range(of: partActionPattern, options: .regularExpression) != nil else {
                 throw headerFailure(field, accepted: "a lowercase app action id, such as mail.search")
             }
-            guard case .object(let declared) = entry else { throw headerFailure(field, accepted: "{description, class, args}") }
+            guard case .object(let declared) = entry else { throw headerFailure(field, accepted: "{description, class, args}, or {} for one of the body's own actions") }
+            if entry == hand { continue }
             if let key = declared.keys.sorted().first(where: { !keys.contains($0) }) {
                 throw headerFailure(field + "." + key, accepted: keys.sorted().joined(separator: ", "), detail: "Unknown answer key: \(key).")
             }
@@ -220,20 +230,19 @@ extension AbilityStore {
             instruction: "Correct \(field) in this call or retained header to match accepted.", recovery: .correctArguments)
     }
     public static let sourcePageCharacters = 18_000
-    public static func sourcePage(_ code: String, version: String, offset: Int, next: (Int) -> JSONValue) -> JSONValue {
-        let from = min(max(0, offset), code.count)
-        let start = code.index(code.startIndex, offsetBy: from)
-        let end = code.index(start, offsetBy: sourcePageCharacters, limitedBy: code.endIndex) ?? code.endIndex
-        var page: [String: JSONValue] = ["version": .string(version), "code": .string(String(code[start..<end]))]
-        guard from > 0 || end < code.endIndex else { return .object(page) }
-        let reached = from + code.distance(from: start, to: end)
-        page["offset"] = .int(Int64(from)); page["total_chars"] = .int(Int64(code.count))
-        if end < code.endIndex {
-            page["next_call"] = next(reached)
-            page["note"] = .string("Characters \(from) to \(reached) of \(code.count); the code continues. next_call reads on from \(reached).")
-        } else {
-            page["note"] = .string("Characters \(from) to \(reached) of \(code.count): the end of the code.")
+    public static func sourcePage(_ code: String, version: String, offset: Int, reach: Reach = .mind, next: (Int) -> JSONValue) -> JSONValue {
+        let start = code.index(code.startIndex, offsetBy: max(0, offset), limitedBy: code.endIndex) ?? code.endIndex
+        let end: String.Index = switch reach {
+        case .mind: code.index(start, offsetBy: sourcePageCharacters, limitedBy: code.endIndex) ?? code.endIndex
+        case .code(let room) where code.utf8.distance(from: start, to: code.endIndex) <= room: code.endIndex
+        case .code(let room):
+            code[start...].indices.dropFirst().first { code.utf8.distance(from: start, to: code.index(after: $0)) > room } ?? code.endIndex
         }
+        var page: [String: JSONValue] = ["version": .string(version), "code": .string(String(code[start..<end]))]
+        guard start != code.startIndex || end != code.endIndex else { return .object(page) }
+        let total = code.count, from = min(max(0, offset), total)
+        page["offset"] = .int(Int64(from)); page["total_chars"] = .int(Int64(total))
+        if end < code.endIndex { page["next_call"] = next(from + code.distance(from: start, to: end)) }
         return .object(page)
     }
     public static func edited(_ body: String, _ edits: JSONValue) throws -> String {
@@ -284,8 +293,8 @@ extension AbilityStore {
             if kind == .turn { row["status"] = .string("installed") }
             else if metadata["record"]?.objectValue == nil { row["status"] = .string("draft") }
             row.merge(part) { _, value in value }
-            if kind == .part { row["permissions"] = part["reach"]?.objectValue?["capabilities"] }
-            if kind == .sense, let reach = part["reach"]?.objectValue {
+            if kind == .part { row["permissions"] = metadata["reach"]?.objectValue?["capabilities"] }
+            if kind == .sense, let reach = metadata["reach"]?.objectValue {
                 row["reach"] = .object(reach.filter { $0.key != "capabilities" })
                 row.removeValue(forKey: "wake"); row.removeValue(forKey: "resident")
             }
@@ -293,6 +302,7 @@ extension AbilityStore {
         }
         public var partLine: String {
             if kind == .sense {
+                let record = self.record
                 return id + " · " + ["reach", "mode"].map {
                     $0 + ":" + ((try? (record[$0] ?? .null).serialize(pretty: false)) ?? "null")
                 }.joined(separator: " ")
@@ -310,5 +320,28 @@ extension AbilityStore {
             lhs.id == rhs.id && lhs.kind == rhs.kind && lhs.metadata == rhs.metadata
                 && lhs.body == rhs.body && lhs.pathExtension == rhs.pathExtension
         }
+    }
+
+    package static func contractSchema(_ value: JSONValue) -> JSONValue {
+        guard case .object(let schema) = value else { return value }
+        let annotations: Set<String> = ["description", "title", "$comment", "examples", "deprecated"]
+        let maps: Set<String> = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]
+        let children: Set<String> = ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames", "unevaluatedProperties",
+            "unevaluatedItems"]
+        let arrays: Set<String> = ["allOf", "anyOf", "oneOf", "prefixItems"]
+        var result = schema.filter { !annotations.contains($0.key) }
+        for (key, child) in result {
+            if maps.contains(key), case .object(let fields) = child { result[key] = .object(fields.mapValues(contractSchema)) }
+            else if children.contains(key) {
+                if case .array(let fields) = child { result[key] = .array(fields.map(contractSchema)) }
+                else { result[key] = contractSchema(child) }
+            }
+            else if arrays.contains(key), case .array(let fields) = child { result[key] = .array(fields.map(contractSchema)) }
+        }
+        if case .array(let variants)? = result["anyOf"], variants.contains(.object(["type": .string("string")])),
+           variants.allSatisfy({ if case .object(let fields) = $0 { fields["type"] == .string("string") } else { false } }) {
+            result.removeValue(forKey: "anyOf"); result["type"] = .string("string")
+        }
+        return .object(result)
     }
 }

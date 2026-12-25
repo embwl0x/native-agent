@@ -46,15 +46,10 @@ extension NativeCognitionRuntime {
             let read = try await TurnTraceRecentReader(
                 dataRootOverride: dataRoot, rowLimit: Self.maximumProviderLifecycleEvidence * 64
             ).traceEvidence(kinds: ["llm.call"], includeFirstRetainedAt: false)
-            guard read.turns.unreadable == 0 else {
-                throw PersistenceCoreError.ioFailure("Provider lifecycle history contains unreadable trace rows.")
-            }
+            if read.turns.unreadable > 0 { nativeLog("cognition: %ld rows of the provider history do not read", read.turns.unreadable) }
             rows = read.rows
         } catch {
-            RepairOwed.owe(dataRoot, id: "provider-evidence:" + UUID().uuidString, kind: .run,
-                operation: "cognition.provider.evidence", owner: "experiences/experiences.sqlite",
-                words: "Provider lifecycle history is unavailable: \(error.localizedDescription)",
-                tap: "Repair the life record while preserving its rows. No cumulative belief will replace it.")
+            nativeLog("cognition: the provider history could not be read: %@", error.localizedDescription)
             return
         }
         var restored: [String: ProviderPathEvidence] = [:]

@@ -250,7 +250,6 @@ public enum ClaudeBridgeReadout {
             "loopBudget": posture.loopBudget.rawValue,
             "notificationRequiresReceipt": posture.notificationRequiresReceipt,
             "directives": posture.directives,
-            "reviewSignals": posture.reviewSignals,
         ]
     }
 
@@ -314,7 +313,12 @@ extension ClaudeBridgeReadout {
             activePersona = nil
             readErrors.note(dataRoot.appendingPathComponent("memory/memory.sqlite"), error.localizedDescription)
         }
-        let (activeSessionId, _) = readBridgeActiveSession(dataRoot: dataRoot, preferred: { port.preferredSessionID }, errors: readErrors)
+        let activeSessionId: String?
+        do { activeSessionId = try readBridgeActiveSession(dataRoot: dataRoot, preferred: { port.preferredSessionID }) }
+        catch {
+            activeSessionId = nil
+            readErrors.note(DataRootPaths.chatSessionIndex(in: dataRoot), error.localizedDescription)
+        }
         let recentInbox = await readRecentInbox(dataRoot: dataRoot, limit: 10, errors: readErrors)
 
         let uptime = Int(Date().timeIntervalSince(port.startedAt))
@@ -386,40 +390,10 @@ extension ClaudeBridgeReadout {
         return try PersonaCompiler.selectedPersonaID(held: held, personaOverride: preferred.flatMap { $0.isEmpty ? nil : $0 })
     }
 
-    public static func readBridgeActiveSession(
-        dataRoot: URL,
-        preferred: () -> String?
-    ) throws -> (id: String?, updatedAt: String?) {
-        let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: dataRoot.appendingPathComponent("chat/sessions.json"))
-        return bridgeActiveSession(preferred: preferred(), rows: rows.map { $0.mapValues(\.foundationObject) })
-    }
-
-    private static func readBridgeActiveSession(
-        dataRoot: URL,
-        preferred: () -> String?,
-        errors: BridgeReadErrors?
-    ) -> (id: String?, updatedAt: String?) {
-        let url = dataRoot.appendingPathComponent("chat/sessions.json")
-        do {
-            let rows = try ChatSessionIndexFile.loadObjectRowsForMutation(at: url)
-            return Self.bridgeActiveSession(preferred: preferred(), rows: rows.map { $0.mapValues(\.foundationObject) })
-        } catch {
-            errors?.note(url, error.localizedDescription)
-            return (nil, nil)
-        }
-    }
-
-    static func bridgeActiveSession(
-        preferred: String?,
-        rows: [[String: Any]]
-    ) -> (id: String?, updatedAt: String?) {
-        let live = rows.filter { ($0["archived"] as? Bool) != true }
-        let preferred = preferred?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !preferred.isEmpty,
-           let selected = live.first(where: { ($0["id"] as? String) == preferred }) {
-            return (selected["id"] as? String, selected["updatedAt"] as? String)
-        }
-        return (nil, nil)
+    static func readBridgeActiveSession(dataRoot: URL, preferred: () -> String?) throws -> String? {
+        let index = try ChatSessionIndexFile.snapshot(at: DataRootPaths.chatSessionIndex(in: dataRoot))
+        guard let id = preferred()?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+        return index.rows.first { $0["id"] == .string(id) && ($0["archived"]?.foundationObject as? Bool) != true }?["id"]?.stringValue
     }
 
     private static func readRecentInbox(

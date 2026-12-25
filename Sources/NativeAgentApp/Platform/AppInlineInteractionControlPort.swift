@@ -37,7 +37,7 @@ struct AppInlineInteractionControlPort: InlineInteractionControlPort {
             configureTelegram: { token, chats, users, requireMention in
                 try await TelegramFacade(dataRoot: dataRoot).configureTelegram(
                     token: token, allowedChatIds: chats, allowedUserIds: users, requireMention: requireMention,
-                    model: "", reasoningEffort: "", enabled: true,
+                    enabled: true,
                     restartPollLoop: { _ = await NativeAgentEngine.restartBackgroundLoop(id: "telegram_poll") }
                 )
             },

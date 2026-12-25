@@ -3,10 +3,10 @@ import PersistenceCore
 
 struct WorkContextArgs: DoorArgs {
     static let queryField = DoorFieldDescriptor.string("query", "The work or topic to pick back up, in ordinary words (1–400 characters).", required: true)
-    static let sessionIDField = DoorFieldDescriptor.string("session_id", """
+    static let sessionIDField = DoorFieldDescriptor("session_id", ThingArgument.nullable(ThingArgument.schema(ConversationEntry.self, """
         Optional exact conversation to restrict historical evidence; null searches across conversations. Desk remains the current \
         shared Desk.
-        """).nullable()
+        """)), required: false)
     static let limitField = DoorFieldDescriptor.int("limit", """
         Maximum Desk items and chat excerpts per source, default 3, range 1–4; null uses the default. Mail returns at most five \
         matches.
@@ -24,7 +24,7 @@ struct WorkContextArgs: DoorArgs {
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         query = try door.requiredString(Self.queryField)
-        sessionID = try door.string(Self.sessionIDField)
+        sessionID = try door.thingID(Self.sessionIDField)
         limit = try door.int(Self.limitField)
         deskOffset = try door.int(Self.deskOffsetField)
         historyOffset = try door.int(Self.historyOffsetField)

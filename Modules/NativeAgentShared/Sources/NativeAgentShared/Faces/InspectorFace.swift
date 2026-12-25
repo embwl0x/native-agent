@@ -120,10 +120,11 @@ extension InspectorTurnCard {
             : "on " + startedAt.formatted(date: .abbreviated, time: .shortened)
         let title = "Turn " + when
         let shortID = String(id.prefix(8))
+        let revision = pageRevision
         return PartFace(sections: [
             .init(id: "turn:" + id, footer: shortID, rows: cursor == nil ? [turnRow(title: title)] + projected : projected,
-                  more: next < rows.count ? .init(next: String(next), total: rows.count + 1, revision: pageRevision, read: collectionCall) : nil,
-                  revision: pageRevision, filled: true, foldContext: title + ", " + shortID),
+                  more: next < rows.count ? .init(next: String(next), total: rows.count + 1, revision: revision, read: collectionCall) : nil,
+                  revision: revision, filled: true, foldContext: title + ", " + shortID),
         ])
     }
 
@@ -164,19 +165,20 @@ extension InspectorTurnCard {
         guard let event = rows.first(where: { request.expectedCall == $0.detailCall(turn: id) }) else {
             throw PartCallError(code: "inspector_event_changed", message: "The selected Inspector event is unavailable in this reading.")
         }
+        let document = event.document
         return PartFace(sections: [
             .init(id: "event:" + event.id, title: event.kindChip, rows: [], block: .init(key: event.documentKey,
-                  text: event.detailText.utf8.count <= PartFace.Block.inlineByteLimit ? event.detailText : nil,
-                  read: event.documentCall(turn: id), revision: event.documentRevision), filled: true),
+                  text: document.text.utf8.count <= PartFace.Block.inlineByteLimit ? document.text : nil,
+                  read: event.documentCall(turn: id), revision: document.revision), filled: true),
         ])
     }
 
     public func readDocument(_ request: FaceReadRequest) throws -> String {
-        guard let event = rows.first(where: { $0.documentKey == request.key && $0.documentCall(turn: id) == request.expectedCall }),
-              request.revision == event.documentRevision else {
+        guard let document = rows.first(where: { $0.documentKey == request.key && $0.documentCall(turn: id) == request.expectedCall })?.document,
+              request.revision == document.revision else {
             throw PartCallError(code: "inspector_event_changed", message: "The selected Inspector event changed. Open its details again.")
         }
-        return event.detailText
+        return document.text
     }
 }
 
@@ -195,9 +197,9 @@ private extension InspectorEventRow {
         }
     }
     var documentKey: String { "inspector-event:" + id }
-    var detailText: String { detailLines.map { $0.label + ":\n" + $0.value }.joined(separator: "\n\n") }
-    var documentRevision: String {
-        SHA256Hex.of(utf8: detailText)
+    var document: (text: String, revision: String) {
+        let text = detailLines.map { $0.label + ":\n" + $0.value }.joined(separator: "\n\n")
+        return (text, SHA256Hex.of(utf8: text))
     }
     func detailCall(turn: String) -> PartFace.Call { .init("inspector.event", ["turn": .string(turn), "event": .string(id)]) }
     func documentCall(turn: String) -> PartFace.Call { .init("inspector.event.text", ["turn": .string(turn), "event": .string(id)]) }

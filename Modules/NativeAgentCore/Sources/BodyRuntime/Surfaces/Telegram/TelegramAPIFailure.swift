@@ -74,6 +74,20 @@ extension TelegramAPIFailure {
                 .internationalRoamingOff, .dataNotAllowed].contains(url.code)
     }
 
+    var refusesFile: Bool {
+        httpStatus == errorCode && [400, 413].contains(errorCode) && !namesChat
+    }
+
+    var refusesChat: Bool { isKnownNotDelivered && (namesChat || ![400, 413].contains(errorCode ?? httpStatus)) }
+
+    private var namesChat: Bool { parameters?.migrateToChatId != nil || parameters?.retryAfter != nil }
+
+    var messageIsGone: Bool {
+        guard let words = telegramDescription else { return false }
+        return ["message to edit not found", "message to delete not found", "message can't be edited", "chat not found"]
+            .contains { words.localizedCaseInsensitiveContains($0) }
+    }
+
     public var isKnownNotDelivered: Bool {
         switch kind {
         case .rejected, .invalidDuration: return true

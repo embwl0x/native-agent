@@ -4,16 +4,16 @@ import SenseCore
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `NativeAgentEngine+InboxFace.swift` | Draw waiting requests, failures, grouped decisions and folded Inbox history. Derive permitted answer calls for Inbox, Today and Desk from each matter |
+// Blueprint: | `NativeAgentEngine+InboxFace.swift` | Draw what waits on the user whole, with whose words it carries, approved work still under way with its recorded decision and scope, failures, news and grouped decisions; Earlier reads its rows and their saved approvals when it is opened. Derive the permitted answer calls of a matter |
 
 extension NativeAgentEngine {
-    @MainActor func inboxFaceRead() -> PartFaces.Read {
+    @MainActor func inboxFaceRead() -> PartFaces.SourcedRead {
         let owner = ForPerson.at(dataRoot)
         inbox.faceChanges?.cancel()
         inbox.faceChanges = Task { @MainActor [weak pages] in
             for await _ in await owner.changes(inboxOnly: true) {
                 guard !Task.isCancelled, let pages else { return }
-                await pages.refresh(page: "inbox")
+                await pages.changed(page: "inbox")
             }
         }
         return { [weak self] in
@@ -22,65 +22,109 @@ extension NativeAgentEngine {
         }
     }
 
-    @concurrent func inboxFace() async throws -> (PartFace, UInt64) {
+    @concurrent func inboxFace() async throws -> (face: PartFace, epoch: UInt64, sources: [String: [String]]) {
         let now = Date()
         let epoch = UInt64(now.timeIntervalSince1970 * 1000)
-        let matters = try await ForPerson.at(dataRoot).matters().filter(ForPerson.isRow)
+        let waiting = await self.waiting.current().face
+        let (matters, fresh, issue) = try await ForPerson.at(dataRoot).inboxNotes()
         let active = matters.filter { [.unread, .read].contains(ForPerson.reading($0)) }
-        let waiting = active.filter { $0.owes["decide"] != nil }
-        let remaining = active.filter { $0.owes["decide"] == nil }
+        let asked = Dictionary(active.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let listed = waiting.records
+        let remaining = active.filter { !listed.contains($0.id) && !DeskNeedsUser.isOpen($0) }
         let failed = matters.filter(ForPerson.unfinished) + remaining.filter { $0.face?.row?.tone == .failed }
-        let news = remaining.filter { $0.face?.row?.tone != .failed }.sorted {
-            let left = ForPerson.reading($0) == .unread, right = ForPerson.reading($1) == .unread
-            return left != right ? left : ($0.at, $0.id) > ($1.at, $1.id)
-        }
-        let earlier = matters.filter {
-            [.archived, .dismissed].contains(ForPerson.reading($0)) && !ForPerson.unfinished($0)
-        }
-        let history = await inboxHistoryRows(earlier)
+        let news = remaining.filter { $0.face?.row?.tone != .failed }.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
+        let running = await inboxRunning()
+        let putAway = matters.filter(Self.isPutAway)
+        let underway = putAway.compactMap { matter in Self.approval(of: matter).flatMap { running[$0] }.map { inboxUnderwayRow(matter, $0) } }
+        let earlier = putAway.filter { matter in Self.approval(of: matter).flatMap { running[$0] } == nil }
         let since = now.addingTimeInterval(-24 * 60 * 60)
-        let archived = earlier.filter { ForPerson.reading($0) == .archived }
-        let recent = archived.filter { matter in
+        let recent = earlier.filter { matter in
             guard let stamp = matter.outcome?.at ?? matter.updatedAt, let at = NativeTimestampFormat.parseISO8601(stamp) else { return false }
             return at >= since
         }
-        let undated = archived.filter { matter in
-            guard let stamp = matter.outcome?.at ?? matter.updatedAt else { return true }
-            return NativeTimestampFormat.parseISO8601(stamp) == nil
-        }.count
         let decided = news.filter { BodyDecidedRow.kind(of: $0) != nil }
-        let told = news.filter { BodyDecidedRow.kind(of: $0) == nil }
+        let notes = news.filter { BodyDecidedRow.kind(of: $0) == nil }
         var sections: [PartFace.Section] = [
             .init(id: "waiting", title: "Waiting for you", style: .list,
-                  footer: waiting.isEmpty ? "No requests in the current reading." : nil,
-                  rows: waiting.map { inboxFaceRow($0, tone: .attention) }),
+                  footer: waiting.issue.map { "I couldn't read everything that waits on you.\n" + $0 }
+                      ?? (waiting.matters.isEmpty ? "Nothing is waiting on you." : nil),
+                  rows: waiting.matters.map { inboxWaitingRow($0, asked: $0.card.flatMap { asked[$0] }) }),
         ]
+        if !underway.isEmpty {
+            sections.append(.init(id: "under-way", title: "Under way", style: .list, rows: underway))
+        }
         if !failed.isEmpty {
             sections.append(.init(id: "went-wrong", title: "Went wrong", style: .list, rows: failed.map { inboxFaceRow($0, tone: .failed) }))
         }
-        sections.append(.init(id: "news", title: "News", style: .list, footer: told.isEmpty ? "No news in the current reading." : nil,
-                              rows: told.map { inboxFaceRow($0) }))
+        sections.append(.init(id: "news", title: "Every note", style: .list, footer: issue ?? (notes.isEmpty ? "No notes." : nil),
+                              rows: inboxNewRow(notes, fresh: fresh) + notes.map { inboxFaceRow($0, fresh: fresh.contains($0.id)) }))
         if !decided.isEmpty {
-            let unread = decided.filter { ForPerson.reading($0) == .unread }.count
-            let decisions = decided.reduce(0) { $0 + BodyDecisionRollups.count($1) }
             sections.append(.init(id: "decided", title: "What I decided on my own", style: .list,
-                footer: "\(decisions) \(decisions == 1 ? "decision" : "decisions")" + (unread == 0 ? "." : ", \(unread) unread."),
-                rows: inboxDecisionGroups(decided.map { (matter: $0, row: inboxFaceRow($0)) }, section: "news", together: true),
+                footer: BodyDecidedRow.sum(decided.map(BodyDecisionRollups.count)).map { $0 == 1 ? "1 decision." : "\($0) decisions." },
+                rows: inboxDecisionGroups(decided.map { (matter: $0, row: inboxFaceRow($0, fresh: fresh.contains($0.id))) }, section: "news", together: true),
                 folded: true))
         }
-        let counts = "\(recent.count) archived in the last day; \(earlier.count) put away in all."
-            + (undated == 0 ? "" : " \(undated) have no date, so the last day's count leaves them out.")
-        sections.append(.init(id: "earlier", title: "Earlier", style: .list, footer: counts,
-                              rows: inboxDecisionGroups(zip(earlier, history).map { (matter: $0, row: $1) }, section: "earlier"),
-                              folded: true))
-        return (.init(title: "Inbox", line: "Requests, things that went wrong, and news.", sections: sections), epoch)
+        if !earlier.isEmpty {
+            sections.append(.init(id: "put-away", style: .list, rows: [.init(id: Self.inboxEarlierItem, title: "Earlier",
+                detail: "\(earlier.count) put away" + (recent.isEmpty ? "." : ", \(recent.count) in the last day."), expands: true)]))
+        }
+        return (.init(title: "Inbox", line: "Requests, things that went wrong, and news.", sections: sections), epoch, waiting.readingSources)
     }
 
-    @concurrent func inboxAnswers() async throws -> [String: [PartFace.Action]] {
-        let matters = try await ForPerson.at(dataRoot).matters()
-        return matters.reduce(into: [:]) { answers, matter in
-            if let actions = Self.inboxAnswers(for: matter) { answers[matter.id] = actions }
+    static let inboxEarlierItem = "earlier", inboxPutAwayItem = "earlier:"
+
+    static func isPutAway(_ matter: Experience) -> Bool {
+        [.archived, .dismissed].contains(ForPerson.reading(matter)) && !ForPerson.unfinished(matter)
+    }
+
+    @concurrent func inboxEarlierFace(_ item: String) async throws -> PartFace {
+        guard item == Self.inboxEarlierItem else {
+            let id = String(item.dropFirst(Self.inboxPutAwayItem.count))
+            let rows = await inboxHistoryRows(try await ForPerson.at(dataRoot).matters().filter { matter in
+                ForPerson.isRow(matter) && (matter.id == id || matter.evidence.contains { $0.source == Matter.approvals && $0.id == id })
+            })
+            guard !rows.isEmpty else {
+                throw PartCallError(code: "item_unavailable", message: "This is no longer in the Inbox.")
+            }
+            return PartFace(sections: [.init(id: "put-away", style: .list, rows: rows)])
         }
+        let running = await inboxRunning()
+        let earlier = try await ForPerson.at(dataRoot).matters().filter { matter in
+            ForPerson.isRow(matter) && Self.isPutAway(matter) && Self.approval(of: matter).flatMap { running[$0] } == nil
+        }
+        let history = await inboxHistoryRows(earlier)
+        return PartFace(title: "Earlier", sections: [.init(id: "put-away", style: .list,
+            rows: inboxDecisionGroups(zip(earlier, history).map { (matter: $0, row: $1) }, section: "earlier"))])
+    }
+
+    @concurrent public func inboxPutAwayRows(_ ids: Set<String>) async throws -> [PartFace.Row] {
+        guard !ids.isEmpty else { return [] }
+        return try await inboxPutAwayRows { ids.contains($0.id) }
+    }
+
+    @concurrent func inboxPutAwayRows(_ kept: @Sendable (Experience) -> Bool) async throws -> [PartFace.Row] {
+        await inboxHistoryRows(try await ForPerson.at(dataRoot).matters().filter {
+            ForPerson.isRow($0) && Self.isPutAway($0) && kept($0)
+        })
+    }
+
+    private func inboxWaitingRow(_ matter: WaitingMatter, asked: Experience?) -> PartFace.Row {
+        guard let asked else { return matter.row(whole: true) }
+        let card = inboxFaceRow(asked, tone: .attention), own = Set(matter.actions.map(\.id))
+        var row = matter.row(whole: true)
+        let actions = matter.actions + (card.actions ?? []).filter { $0.aside == true && !own.contains($0.id) }
+        row.actions = actions.isEmpty ? nil : actions
+        if matter.kind != .desk { row.open = matter.kind == .inbox && Self.approval(of: asked) != nil ? nil : card.open }
+        return row
+    }
+
+    private func inboxNewRow(_ news: [Experience], fresh: Set<String>) -> [PartFace.Row] {
+        let unknown = news.filter(ForPerson.isUnknown)
+        guard unknown.count > 1 else { return [] }
+        let count = unknown.count { fresh.contains($0.id) }
+        let title = [count > 0 ? "\(count) new" : nil, count < unknown.count ? "\(unknown.count) unread" : nil].compactMap { $0 }.joined(separator: " · ")
+        return [.init(id: "news.new", title: title, actions: [.init(id: "read", label: "Mark all read",
+            call: .init("inbox.mark_read", ["ids": .array(unknown.map { .string($0.id) }), "reason": .string("news read together from the Inbox")]))])]
     }
 
     static func inboxAnswers(for matter: Experience) -> [PartFace.Action]? {
@@ -101,55 +145,72 @@ extension NativeAgentEngine {
         return entries.compactMap { entry -> PartFace.Row? in
             guard let kind = BodyDecidedRow.kind(of: entry.matter), let group = kinds[kind], group.count > 1 else { return entry.row }
             guard drawn.insert(kind).inserted else { return nil }
-            let unread = group.filter { ForPerson.reading($0.matter) == .unread }.count
             let newest = group.sorted { ($0.matter.at, $0.matter.id) > ($1.matter.at, $1.matter.id) }
             var actions: [PartFace.Action] = []
             if together {
-                func ids(_ entries: [(matter: Experience, row: PartFace.Row)]) -> PartFace.Value { .array(entries.map { .string($0.matter.id) }) }
-                let fresh = group.filter { ForPerson.reading($0.matter) == .unread }
-                if !fresh.isEmpty {
-                    actions.append(.init(id: "read", label: "Mark all read",
-                        call: .init("inbox.mark_read", ["ids": ids(fresh), "reason": .string("read together from their Inbox row")])))
-                }
                 actions.append(.init(id: "archive", label: "Archive all", role: .destructive,
-                    call: .init("inbox.archive", ["ids": ids(group), "reason": .string("put away together from their Inbox row")])))
+                    call: .init("inbox.archive", ["ids": .array(group.map { .string($0.matter.id) }), "reason": .string("put away together from their Inbox row")])))
             }
-            return .init(id: section + ".decided." + kind, title: entry.row.title + ", and \(group.count - 1) more",
-                         value: unread == 0 ? nil : "\(unread) unread", at: entry.row.at, symbol: entry.row.symbol, tone: entry.row.tone,
+            let names = newest.compactMap { entry in
+                BodyDecidedRow.words(of: entry.matter).map { (name: $0.name, count: BodyDecisionRollups.count(entry.matter)) }
+            }
+            let said = names.count == group.count ? BodyDecidedRow.words(of: newest[0].matter)?.together(names) : nil
+            return .init(id: section + ".decided." + kind, title: said?.title ?? entry.row.title + ", and \(group.count - 1) more",
+                         detail: said?.detail, at: entry.row.at, symbol: entry.row.symbol, tone: entry.row.tone,
                          actions: actions.isEmpty ? nil : actions,
                          rows: together ? newest.map { var row = $0.row; row.actions = nil; return row } : newest.map { $0.row })
         }
     }
 
+    private static func approval(of matter: Experience) -> String? { matter.evidence.first { $0.source == Matter.approvals }?.id }
+
+    private func inboxRunning() async -> [String: ApprovalRecord] {
+        guard case .success(let records) = await waiting.current().approvals else { return [:] }
+        return Dictionary(records.filter {
+            $0.underway != nil && ApprovalExecutionOwners.shared.holds(root: dataRoot, approvalID: $0.id)
+        }.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func inboxUnderwayRow(_ matter: Experience, _ record: ApprovalRecord) -> PartFace.Row {
+        let words = record.underway
+        return .init(id: matter.id, title: words?.decision ?? record.title, detail: words.map { $0.scope + "\n\n" + $0.progress },
+                     at: record.resolvedAt ?? matter.at, symbol: matter.face?.row?.symbol ?? "bell.fill", tone: .live, running: true)
+    }
+
     private func inboxHistoryRows(_ matters: [Experience]) async -> [PartFace.Row] {
-        let ids = Set(matters.flatMap { $0.evidence.filter { $0.source == Matter.approvals }.map(\.id) })
-        guard !ids.isEmpty else { return matters.map { inboxHistoryRow($0) } }
+        let linked = matters.contains { Self.approval(of: $0) != nil }
+        let records: [String: ApprovalRecord]
         do {
-            let records = try await ApprovalInbox(root: dataRoot).list(filter: .all)
-            var faces: [String: Experience.Face] = [:]
-            var receiptRetries: Set<String> = []
-            for record in records where ids.contains(record.id) && record.status != "pending" {
-                faces[record.id] = record.decisionExperience(dataRoot: dataRoot).face
-                if ApprovalExecution.hasRetainedDeskClickReceipt(record, dataRoot: dataRoot) { receiptRetries.insert(record.id) }
-            }
-            return matters.map { matter in
-                guard let ref = matter.evidence.first(where: { $0.source == Matter.approvals }) else { return inboxHistoryRow(matter) }
-                guard let face = faces[ref.id] else {
-                    return inboxHistoryRow(matter, unavailable: "The result of this approval was not saved.")
-                }
-                var row = inboxHistoryRow(matter, savedFace: face)
-                if receiptRetries.contains(ref.id) {
-                    let action = ApprovalExecution.saveDeskReceiptAction
-                    row.actions = (row.actions ?? []) + [.init(id: action, label: "Save receipt", doors: ["mac"],
-                        call: .init("inbox.act", ["id": .string(matter.id), "action": .string(action)]))]
-                }
-                return row
-            }
+            let saved = try await linked ? waiting.current().approvals.get() : []
+            records = Dictionary(saved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         } catch {
             return matters.map { matter in
-                inboxHistoryRow(matter, unavailable: matter.evidence.contains { $0.source == Matter.approvals }
-                    ? "The saved approval result could not be read: \(NativeAppSecretRedactor.redactText(error.localizedDescription))" : nil)
+                inboxHistoryRow(matter, unavailable: Self.approval(of: matter) == nil ? nil
+                    : "The saved approval result could not be read: \(NativeAppSecretRedactor.redactText(error.localizedDescription))")
             }
+        }
+        let running = await linked ? inboxRunning() : [:], inbox = ApprovalInbox(root: dataRoot), day = Calendar.current.startOfDay(for: Date())
+        return matters.map { matter in
+            let id = Self.approval(of: matter), record = id.flatMap { records[$0] }
+            if let record = id.flatMap({ running[$0] }) { return inboxUnderwayRow(matter, record) }
+            if let row = InboxSettledRows.row(matter, record, root: dataRoot, on: day) { return row }
+            guard id != nil else {
+                let row = inboxHistoryRow(matter)
+                InboxSettledRows.keep(row, matter, nil, root: dataRoot, on: day)
+                return row
+            }
+            guard let record, record.status != "pending" else {
+                return inboxHistoryRow(matter, unavailable: "The result of this approval was not saved.")
+            }
+            var row = inboxHistoryRow(matter, savedFace: inbox.withUnsavedResult(record).decisionExperience(dataRoot: dataRoot).face)
+            if ApprovalExecution.hasRetainedDeskClickReceipt(record, dataRoot: dataRoot) {
+                let action = ApprovalExecution.saveDeskReceiptAction
+                row.actions = (row.actions ?? []) + [.init(id: action, label: "Save receipt", doors: ["mac"],
+                    call: .init("inbox.act", ["id": .string(matter.id), "action": .string(action)]))]
+            } else if record.executedAction != nil || record.approvalDecision != .approved {
+                InboxSettledRows.keep(row, matter, record, root: dataRoot, on: day)
+            }
+            return row
         }
     }
 
@@ -178,7 +239,7 @@ extension NativeAgentEngine {
         }
         let retry = row.actions?.filter { $0.call?.action == "card.try_again" }
         return .init(id: matter.id, title: title, detail: detail.joined(separator: "\n\n"),
-                     value: ForPerson.reading(matter).rawValue.capitalized, at: matter.at,
+                     value: ForPerson.isUnknown(matter) ? "New" : ForPerson.reading(matter).rawValue.capitalized, at: matter.at,
                      symbol: row.symbol ?? "bell.fill", tone: unavailable == nil ? row.tone : .attention,
                      actions: retry?.isEmpty == false ? retry : nil)
     }
@@ -198,21 +259,26 @@ extension NativeAgentEngine {
         }
     }
 
-    private func inboxFaceRow(_ matter: Experience, tone: PartFace.Tone? = nil) -> PartFace.Row {
+    private func inboxFaceRow(_ matter: Experience, tone: PartFace.Tone? = nil, fresh: Bool = true) -> PartFace.Row {
         guard let face = matter.face, let row = face.row else {
             return .init(id: matter.id, title: "This item can't be shown.", detail: nil,
                          at: matter.at, tone: .attention)
         }
         let reading = ForPerson.reading(matter)
         let actions = Self.inboxActions(matter, row: row, reading: reading)
-        var detail = Self.inboxBody(summary: row.detail, words: face.words)
-        let files = face.artifacts.filter { $0.source == Matter.files }.map(\.id)
-        if !files.isEmpty { detail.append("Files: " + files.joined(separator: "\n")) }
-        return .init(id: matter.id, title: row.title, detail: detail.joined(separator: "\n\n"),
-                     value: [ForPerson.unfinished(matter) ? nil : reading == .unread ? "Unread" : reading.rawValue.capitalized, row.value]
-                        .compactMap { $0 }.joined(separator: " · "),
+        let decided = BodyDecidedRow.words(of: matter)
+        let marks = [fresh && reading == .unread && !ForPerson.unfinished(matter) ? "New" : nil,
+                     decided == nil ? nil : BodyDecidedRow.times(BodyDecisionRollups.count(matter))].compactMap { $0 }
+        return .init(id: matter.id, title: decided?.title ?? row.title,
+                     detail: decided == nil ? Self.inboxWords(matter).joined(separator: "\n\n") : nil,
+                     value: marks.isEmpty ? nil : marks.joined(separator: " · "),
                      at: row.at, symbol: row.symbol, tone: tone ?? row.tone, open: row.open,
                      actions: actions.isEmpty ? nil : actions)
+    }
+
+    static func inboxWords(_ matter: Experience) -> [String] {
+        guard let face = matter.face else { return [] }
+        return inboxBody(summary: face.row?.detail, words: face.words)
     }
 
     private static func inboxBody(summary: String?, words: String) -> [String] {

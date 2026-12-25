@@ -8,12 +8,12 @@ import SenseCore
 
 extension AppToolExecutor {
     static func normalizedCallArguments(_ action: AppAction, _ given: [String: JSONValue], schema: JSONValue?,
-        recordShims: Bool = true) -> [String: JSONValue] {
-        normalizedBoundArguments(action, AppActions.boundArguments(action, given, schema: schema).args, schema: schema, recordShims: recordShims)
+        recordShims: Bool = true) throws -> [String: JSONValue] {
+        try normalizedBoundArguments(action, AppActions.boundArguments(action, given, schema: schema).args, schema: schema, recordShims: recordShims)
     }
 
     static func retainsRawArgumentValues(_ action: AppAction) -> Bool {
-        ["desk.close", "turn.plan"].contains(action.id) || MacContactsExecutor.parameters(for: action.tool) != nil
+        action.id == "desk.close" || MacContactsExecutor.parameters(for: action.tool) != nil
     }
 
     static func normalizedBoundArguments(_ action: AppAction, _ given: [String: JSONValue], schema: JSONValue?,
@@ -23,11 +23,16 @@ extension AppToolExecutor {
         func normalize(_ given: [String: JSONValue], shims: Bool) -> [String: JSONValue] {
             var normalized = ToolArguments.normalized(given, schema: schema,
                 preserving: ["ability.save", "sense.make"].contains(action.id) ? ["learned", "choices"] : [], recordShims: shims)
+            if let word = normalized["format"]?.stringValue, !action.authored,
+               schema.objectValue?["properties"]?.objectValue?["format"]?.objectValue?["enum"]?.arrayValue == LeavingFormat.names.map(JSONValue.string),
+               let format = LeavingFormat(spelling: word) { normalized["format"] = .string(format.rawValue) }
             if action.id == "ability.save" {
                 for key in ["params", "reach", "face"] { normalized[key] = given[key] }
             }
+            if action.id == "queue.add" { normalized["wait_for"] = given["wait_for"] }
             if action.id == "queue.update" {
                 for key in ["action", "say", "until", "when", "wait_for"] { normalized[key] = given[key] }
+                for key in ["aim", "best"] where given[key] == .null { normalized[key] = .null }
             }
             if action.id == "desk.blocked_on" { normalized["blocked_on"] = given["blocked_on"] }
             if action.id == "desk.defer" { normalized["until"] = given["until"] }

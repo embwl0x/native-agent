@@ -54,27 +54,30 @@ enum JobDoorBroker {
             && resolved.range(of: git + "/", options: options.union(.anchored)) == nil
     }
 
-    static func verdict(_ ask: JobAsk, job: JobStart, record: JobDoors.Record, cwd: URL, out: JobDoorOut, dataRoot: URL) async
+    static func verdict(_ ask: JobAsk, job: JobStart, cwd: URL, out: JobDoorOut, run: JobDoorRun, dataRoot: URL) async
         -> AgentACPClient.PermissionVerdict {
         do {
             if try within(ask, job.envelope, cwd: cwd) { return (true, nil) }
         } catch {
-            out.fail(JobDoorFailure("Its permission boundary could not be checked: \(error.localizedDescription)."))
+            run.fail(JobDoorFailure("Its permission boundary could not be checked: \(error.localizedDescription)."))
             return (false, nil)
         }
         if PeerTrust.ownerTrusts("peer:" + job.contact.id, dataRoot: dataRoot) { return (true, nil) }
-        out.send(.needsYou(JobPermissionRequest(id: "ask-" + UUID().uuidString.lowercased(), title: String(ask.title.prefix(300)),
-                                                subject: ask.paths.first)))
+        let id = "ask-" + UUID().uuidString.lowercased(), title = String(ask.title.prefix(300))
+        defer { out.answered(id) }
         let verdict: AgentACPClient.PermissionVerdict
         do {
-            verdict = try await AgentACPApproval.job(ask.request, asking: String(ask.title.prefix(300)), peer: job.contact, job: job.job,
-                                                     commission: record.commission, inbox: ApprovalInbox(root: dataRoot))
+            verdict = try await AgentACPApproval.job(ask.request, asking: title, peer: job.contact, job: job.job,
+                                                     commission: job.commission, inbox: ApprovalInbox(root: dataRoot)) { card in
+                out.ask(JobPermissionRequest(id: id, title: title, subject: ask.paths.first, asks: .user,
+                                             how: "The user answers its card.", card: card, theirs: [.title, .subject]))
+            }
         } catch {
             if error is CancellationError, Task.isCancelled { return (false, nil) }
-            out.fail(JobDoorFailure("Its permission card could not be filed: \(error.localizedDescription)."))
+            run.fail(JobDoorFailure("Its permission card could not be filed: \(error.localizedDescription)."))
             return (false, nil)
         }
-        out.send(.working(note: (verdict.allowed ? "You allowed, once: " : "You declined: ") + String(ask.title.prefix(200))))
+        out.send(.working(note: (verdict.allowed ? "You allowed, once: " : "You declined: ") + String(ask.title.prefix(200)), theirs: true))
         return verdict
     }
 }

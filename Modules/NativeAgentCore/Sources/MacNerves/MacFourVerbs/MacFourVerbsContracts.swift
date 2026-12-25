@@ -79,7 +79,6 @@ public struct MacFourVerbsSupplement: Sendable, Equatable {
     public let controls: [MacScreenRender.Control]
     public let values: [MacScreenRender.Value]
     public let targets: [MacFourVerbsSupplementalTarget]
-    public let obstructions: [MacAXFrame]
     public let diagnostics: [String: JSONValue]
 
     public init(
@@ -92,7 +91,6 @@ public struct MacFourVerbsSupplement: Sendable, Equatable {
         controls: [MacScreenRender.Control] = [],
         values: [MacScreenRender.Value] = [],
         targets: [MacFourVerbsSupplementalTarget] = [],
-        obstructions: [MacAXFrame] = [],
         diagnostics: [String: JSONValue] = [:]
     ) {
         self.appName = appName
@@ -104,7 +102,6 @@ public struct MacFourVerbsSupplement: Sendable, Equatable {
         self.controls = controls
         self.values = values
         self.targets = targets
-        self.obstructions = obstructions
         self.diagnostics = diagnostics
     }
 }
@@ -192,7 +189,7 @@ public struct MacFourVerbsReply: Sendable, Equatable {
 
     static let bodyOnlyDetail: Set<String> = [
         "vision_value_text", "observed_after", "verified", "verification_evidence", "verification_scope", "status_note", "posted_events",
-        "operationId", "operationState",
+        "operationId", "operationState", "saw", ActCame.key,
     ]
 
     public var agentDetail: [String: JSONValue] {

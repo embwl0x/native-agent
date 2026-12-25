@@ -6,21 +6,31 @@ import NativeAgentCore
 import Synchronization
 // Blueprint: | `DeskStore+DependencyTransitions.swift` | Dependencies, hierarchy settlement and locked revalidation |
 extension DeskStore {
-    package func takeBack(_ handle: String, note: String?, peers: [String], fileAccess: ICloudChatFileAccessPolicy.Ceiling)
+    package func takeBack(_ seen: DeskItem, directed: Date?, note: String?, peers: [String], fileAccess: ICloudChatFileAccessPolicy.Ceiling)
         async throws -> (move: DeskNextMove, ops: [DeskOp]) {
-        try await DurableFiles.withFileLock(opsPath) {
+        let handle = seen.handle
+        return try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = try inCurrentLife(Self.compact(base: feed.base, feed.ops))
+            let state = try await now
             guard let item = state.items.first(where: { $0.handle == handle }), !item.status.isTerminal,
                   item.step?.canRun != false else {
                 throw ToolFailureError("Hand back an open item. Reconcile a stopped or unreadable step first.", effects: .none)
             }
+            guard !item.isStopped || item.handsBack(directed: directed) else {
+                throw ToolFailureError("The user stopped this\(directed == nil ? "" : " after what they said here"), and only their word since sets it going again. "
+                    + "It stays stopped.", effects: .none, code: "stopped_by_user", status: .refused)
+            }
+            guard item.stands(as: seen) else {
+                throw ToolFailureError("This changed while it was being handed back, so it was left as it is now. Read it again first.",
+                                       effects: .none, code: "work_changed", status: .refused)
+            }
             if let conflict = try await runHold(handle) { throw conflict }
-            var bodies: [DeskOpBody] = []
+            var bodies = item.rests ? [item.handBack] : []
             if var step = item.step, step.action == nil, step.say == nil, step.rhythm == nil {
                 step.causalWait = nil
                 if MyQueue.When(step.when, card: step.card)?.card == nil {
                     step.when = MyQueue.When.ownTurn.stored
+                    step.sourceTime = nil
                     step.clockStart = nil
                 }
                 if step != item.step {
@@ -55,7 +65,7 @@ extension DeskStore {
     public func setBlockedOn(_ handle: String, blockers: [String], waiting: Bool = false, note: String? = nil) async throws -> [DeskOp] {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             guard let item = state.items.first(where: { $0.handle == handle }) else {
                 throw DeskError.unknownHandle(handle)
             }
@@ -75,7 +85,7 @@ extension DeskStore {
     public func setDeferUntil(_ handle: String, until: String?) async throws -> DeskOp {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             guard state.items.contains(where: { $0.handle == handle }) else {
                 throw DeskError.unknownHandle(handle)
             }
@@ -97,7 +107,7 @@ extension DeskStore {
     public func releaseBlockers(_ handle: String, settled: [String: String], author: String) async throws -> Bool {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             guard let item = state.items.first(where: { $0.handle == handle }) else { return false }
             let removed = item.blockedOn.filter { settled[$0] != nil }
             guard !removed.isEmpty else { return false }
@@ -148,8 +158,9 @@ extension DeskStore {
         }
     }
     @discardableResult
-    public func closeItem(_ handle: String, outcomeSummary: String, canceled: Bool = false, sources: [String] = []) async throws -> DeskOp {
-        guard let result = try await finishItem(handle, expectedUpdatedAt: nil, outcomeSummary: outcomeSummary, canceled: canceled, sources: sources) else {
+    public func closeItem(_ handle: String, outcomeSummary: String, canceled: Bool = false, chosenRead: DeskThing? = nil, sources: [String] = []) async throws -> DeskOp {
+        guard let result = try await finishItem(handle, expectedUpdatedAt: nil, outcomeSummary: outcomeSummary, canceled: canceled,
+                                                chosenRead: chosenRead, sources: sources) else {
             throw MyQueue.Superseded()
         }
         try result.settlement.get()
@@ -159,11 +170,12 @@ extension DeskStore {
         case closed(aliases: [String], ops: [DeskOp]), already(DeskStatus), changed
     }
 
-    package func closeSubtree(_ handle: String, expectedUpdatedAt: String?, outcome: String, canceled: Bool, sources: [String]) async throws -> SubtreeClosure {
+    package func closeSubtree(_ handle: String, expectedUpdatedAt: String?, outcome: String, canceled: Bool,
+                               telling: [String: DeskSight] = [:], sources: [String]) async throws -> SubtreeClosure {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            var reduction = Reduction(base: feed.base, feed.ops)
-            let state = reduction.state
+            var reduction = feed.reduction
+            let state = feed.state
             guard let root = state.items.first(where: { $0.handle == handle }) else { throw DeskError.unknownHandle(handle) }
             if let expectedUpdatedAt, root.status.isTerminal || !Self.sameInstant(root.updatedAt, expectedUpdatedAt) { return .changed }
             let children = Self.descendants(of: handle, in: state).reversed().filter { !$0.status.isTerminal }
@@ -181,10 +193,12 @@ extension DeskStore {
             if let conflict { throw conflict }
             var ops: [DeskOp] = []
             for item in closing {
-                let summary = item.handle == handle ? outcome : (item.summary?.trimmedNonEmpty ?? "closed with " + root.alias)
+                let summary = [item.handle == handle ? outcome : item.summary?.trimmedNonEmpty ?? "closed with " + root.alias, telling[item.handle]?.words]
+                    .compactMap { $0 }.joined(separator: " ")
                 var op = DeskOp(handle: item.handle, body: .closeItem(outcomeSummary: summary, status: canceled ? .canceled : .done))
+                op.chosenRead = telling[item.handle]?.read
                 if item.laneOf != nil { op.endingSources = sources }
-                let staged = reduction.state
+                let staged = ops.isEmpty ? state : reduction.state
                 try Self.validateHierarchyTransition(op, in: staged)
                 try Self.validatePursuitInvariants(op, in: staged, viaGenericPath: false)
                 reduction.apply([op])
@@ -208,29 +222,29 @@ extension DeskStore {
     }
     @discardableResult
     public func closeItemIfUnchanged(_ handle: String, expectedUpdatedAt: String, outcomeSummary: String, canceled: Bool = false,
-                                     sources: [String] = []) async throws -> DeskOp? {
+                                     chosenRead: DeskThing? = nil, sources: [String] = []) async throws -> DeskOp? {
         guard let result = try await finishItem(handle, expectedUpdatedAt: expectedUpdatedAt, outcomeSummary: outcomeSummary,
-                                               canceled: canceled, sources: sources) else { return nil }
+                                               canceled: canceled, chosenRead: chosenRead, sources: sources) else { return nil }
         try result.settlement.get()
         return result.op
     }
 
-    func finishItem(_ handle: String, expectedUpdatedAt: String?, outcomeSummary: String, canceled: Bool,
-                    sources: [String], releasingCheckpointFor entry: MyQueue.Entry? = nil)
+    func finishItem(_ handle: String, expectedUpdatedAt: String?, outcomeSummary: String, canceled: Bool, chosenRead: DeskThing? = nil, sources: [String])
         async throws -> (op: DeskOp, finishedHabit: Bool, settlement: Result<Void, any Error>)? {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             guard let item = state.items.first(where: { $0.handle == handle }) else {
                 throw DeskError.unknownHandle(handle)
             }
             if let expectedUpdatedAt, item.status.isTerminal || !Self.sameInstant(item.updatedAt, expectedUpdatedAt) { return nil }
             let status: DeskStatus = canceled ? .canceled : .done
             var op = DeskOp(handle: handle, body: .closeItem(outcomeSummary: outcomeSummary, status: status))
+            op.chosenRead = chosenRead
             if item.laneOf != nil { op.endingSources = sources }
             try Self.validateHierarchyTransition(op, in: state)
             try Self.validatePursuitInvariants(op, in: state, viaGenericPath: false)
-            let result = try await MyQueue.finish([op], items: [item], feed: feed, store: self, releasingCheckpointFor: entry)
+            let result = try await MyQueue.finish([op], items: [item], feed: feed, store: self)
             return (result.ops[0], result.finishedHabit, result.settlement)
         }
     }
@@ -238,11 +252,11 @@ extension DeskStore {
     public func reconcileTerminalParentsWithNonTerminalDescendants(didAppend: @escaping @Sendable () -> Void = {}) async throws -> [DeskOp] {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            var reduction = Reduction(base: feed.base, feed.ops)
-            var state = reduction.state
+            var reduction = feed.reduction
+            var state = feed.state
             let candidates = Self.terminalParentsWithNonTerminalDescendants(in: state)
             guard !candidates.isEmpty else { return [] }
-            let lastNonTerminal = Self.foldLastNonTerminal(seed: feed.base?.lastNonTerminal ?? [:], ops: feed.ops)
+            let lastNonTerminal = feed.reduction.lastNonTerminal
             var repairs: [DeskOp] = []
             for candidate in candidates {
                 guard let live = state.items.first(where: { $0.handle == candidate.handle }),
@@ -264,11 +278,7 @@ extension DeskStore {
                     )
                 )
                 try Self.validateHierarchyTransition(repair, in: state)
-                do {
-                    try Self.validatePursuitInvariants(repair, in: state, viaGenericPath: false)
-                } catch DeskError.pursuitCapReached {
-                    continue
-                }
+                try Self.validatePursuitInvariants(repair, in: state, viaGenericPath: false)
                 repairs.append(repair)
                 reduction.apply([repair])
                 state = reduction.state
@@ -285,7 +295,7 @@ extension DeskStore {
     public func markNotifiedIfUnchanged(_ handle: String, expectedUpdatedAt: String) async throws -> Bool {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             guard let item = state.items.first(where: { $0.handle == handle }),
                   item.updatedAt == expectedUpdatedAt else { return false }
             let stamp = DeskClock.commitStamp(notBefore: feed.maxCommittedTs)

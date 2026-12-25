@@ -5,106 +5,109 @@ import PersistenceCore
 import DeskCore
 import MindCore
 import SenseCore
-// Blueprint: | `AgentScreen+WorkEvidence.swift` | Check work owners, held receipts and admitted catalogs for the requested work page |
+// Blueprint: | `AgentScreen+WorkEvidence.swift` | Check work owners, held receipts and, for the requested work page, where the other agents' sessions stand and what the newest worklog lines say |
 
 extension AgentWorld {
-    enum IndependentCatalog: NativeAgentCore.TurnPart { static let unset = false }
-
-    static func checkedWork(workspace: WorkspaceOperation, root: URL, audience: AgentScreen.WorkAudience,
-                            now: Date, page: AgentScreen.WorkPage? = nil, opening: Bool = false) async -> AgentWorld {
-        var world = AgentWorld()
-        let sends = page?.ids("held")
+    static func readSends(into world: inout AgentWorld, workspace: WorkspaceOperation, root: URL, audience: AgentScreen.WorkAudience,
+                          sends: [String]? = nil, opening: Bool = false) {
         if sends?.isEmpty != true {
-            do { world.exchanges = try HeldSends(dataRoot: root).work(includingQuestions: !audience.limited, sends: sends) }
+            do { world.exchanges = try HeldSends(dataRoot: root).work(sends: sends) }
             catch { world.failures["held"] = error.localizedDescription }
-            if !opening, world.exchanges?.rows.contains(where: { $0.owed && $0.sent.map(audience.allows) == true }) == true {
+            if !opening, world.exchanges?.rows.contains(where: { $0.awaited && $0.sent.map(audience.allows) == true }) == true {
                 do { world.records = try workspace.ports.conversations.records(dataRoot: root, locked: false) }
                 catch { world.failures["deliveries"] = error.localizedDescription }
             }
         }
+    }
+
+    static func checkedWork(workspace: WorkspaceOperation, root: URL, audience: AgentScreen.WorkAudience,
+                            now: Date, page: AgentScreen.WorkPage? = nil, opening: Bool = false) async -> AgentWorld {
+        var world = AgentWorld()
+        readSends(into: &world, workspace: workspace, root: root, audience: audience, sends: page?.ids("held"), opening: opening)
+        var commissions: [AgentJob]?
         let jobs = page?.ids("job")
         let links = page?.ids("session").isEmpty == false
         if jobs?.isEmpty != true || links {
             do {
-                world.work = try workspace.jobs.glances()
+                let given = try workspace.jobs.jobs()
+                commissions = given
+                world.work = given.map(AgentScreen.JobGlance.init)
                 if let jobs, !links { world.work.removeAll { !jobs.contains($0.id) } }
             } catch { world.failures["work"] = error.localizedDescription }
         }
-        if page?.ids("desk").isEmpty != true || world.work.contains(where: { $0.desk != nil && jobs?.contains($0.id) == true }) {
+        if links || page?.ids("desk").isEmpty != true || world.work.contains(where: { $0.desk != nil && jobs?.contains($0.id) == true }) {
             do {
-                let desk = try await DeskStore(dataRoot: root).readCirculation(at: now, locked: true)
+                let desk = try await DeskStore(dataRoot: root).readCirculation(at: now)
                 world.take(desk, now: now)
             } catch { world.failures["desk"] = error.localizedDescription }
         }
-        guard !audience.limited else { return world }
+        guard !audience.limited, !opening else { return world }
         if let page {
-            guard page.catalogs else { return world }
+            guard page.others else { return world }
         } else {
-            do { world.repairs = try await ExperienceStore.at(root).projection() }
-            catch { world.failures["repairs"] = error.localizedDescription }
+            world.faults = await Faults.now(root)
         }
-        guard !workspace.previewing, let turn = workspace.turn, turn.doorPreview == nil, let read = workspace.readWorkCatalog,
-              !turn.fileAccessCeiling.noPathfulReads, turn.fileAccessCeiling.invalidMode == nil else { return world }
-        for name in ["claude.worklog", "codex.sessions", "claude.sessions"] {
-            guard !Task.isCancelled, !turn.untrustedSteering else { break }
-            do {
-                let arguments: JSONValue = .object(["limit": .int(name == "claude.worklog" ? 3 : 4)])
-                let reply = try await read(["action": .string(name), "args": arguments])
-                world.catalogs[name] = CanonicalToolNameDispatcher.actionResult(reply, action: name)
-            } catch { world.failures[name] = error.localizedDescription }
+        guard !workspace.previewing, let turn = workspace.turn, turn.doorPreview == nil, Presences.shown(to: turn) else { return world }
+        world.lastVisit = OwedAsk.lastVisit(turn)
+        world.waiting = await WaitingList.at(root).current().face
+        let owner = Presences.at(root)
+        let reading = await owner.work()
+        if let commissions {
+            let sources = ClaudeSessions.Sources(home: InstallPaths.current.home, root: root, turn: turn)
+            do { world.presences = try await owner.summarizing(reading, sources: sources, jobs: commissions) }
+            catch { world.failures["sessions"] = error.localizedDescription }
+        } else { world.presences = reading }
+        if let current = world.presences {
+            world.presences = Presences.includingChats(current, root: root, excluding: turn.verifiedSessionID)
         }
+        do { world.worklog = try await AgentConversationView.claudeWorklog(dataRoot: root, input: ["limit": .int(3)]) }
+        catch { world.failures["worklog"] = error.localizedDescription }
         return world
     }
 }
 
 extension AgentScreen.WorkReading {
-    mutating func catalogs(_ world: AgentWorld) {
-        for name in ["claude.worklog", "codex.sessions", "claude.sessions"] {
-            guard let response = world.catalogs[name] else { continue }
-            guard let result = response.objectValue else { gaps.append(name + " unreadable response"); continue }
-            let log = name == "claude.worklog"
-            let status = result["status"]?.stringValue
-            guard status == "ok" || status == "partial", let entries = result[log ? "entries" : "sessions"]?.arrayValue else {
-                gaps.append(name + " " + AgentScreen.clip(result["reason"]?.stringValue ?? status ?? "unavailable", 48))
-                continue
-            }
-            if status == "partial" { gaps.append(name + " skipped sources") }
-            if result["next_cursor"]?.nonblankString != nil { gaps.append(name + " beyond first page") }
-            if log { gaps.append("worklog outside newest three in 64 KiB tail") }
-            let peerSource = result["untrusted_remote_data"] == .bool(true) ? result["agent"]?.nonblankString : nil
-            for entry in entries {
-                guard let row = entry.objectValue else { gaps.append(name + " invalid row"); continue }
-                if log {
-                    guard let time = row["time"]?.stringValue, let at = NativeTimestampFormat.parseISO8601FractionalFirst(time),
-                          let summary = row["summary"]?.stringValue else { gaps.append("worklog entry"); continue }
-                    let words = AgentConversationView.lead(summary, limit: 180)
-                    let lead = AgentScreen.clip(words, max(2, words.utf8.count + 1))
-                    let mark = AgentScreen.Mark(fp: SHA256Hex.of(utf8: summary), line: "reported", at: at.timeIntervalSince1970)
-                    add("log:" + time, mark, .observed, "Claude reported · unverified · " + lead,
-                        "claude.worklog {time:\"\(time)\"}", peerSource: peerSource)
-                    continue
+    mutating func others(_ world: AgentWorld) -> DeskLinks {
+        var linked = DeskLinks()
+        if let reading = world.presences {
+            if !opening { gaps += reading.unread.keys.sorted().map { $0 + " sessions unavailable" } }
+            let asks = OwedAsk.read(reading, world: world, root: root, now: now)
+            for ask in asks {
+                let here = ask.here
+                if opening && (ask.group || ask.priority == .observed || (here.known != .chat && !PeerTrust.ownerTrusts(here.agent, dataRoot: root))) { continue }
+                let identity = ask.identity, detail = ask.detail
+                let facts = [here.ask, here.exchange.reply, ask.lead, identity, detail].compactMap { $0 }
+                let mark = AgentScreen.Mark(fp: SHA256Hex.of(utf8: facts.joined(separator: "\u{0}")), line: ask.move,
+                                            at: ask.at.timeIntervalSince1970)
+                let lead = opening ? AgentScreen.clip(ask.lead, 88) : ask.lead
+                if !world.includeDesk { linked.related.formUnion(ask.related) }
+                if add("session:" + ask.key, mark, ask.priority, lead, here.read, detail: detail, identity: identity,
+                       peerSource: here.known == .chat ? nil : here.agent, program: ask.group,
+                       moving: here.standing == .working && !ask.group ? underway(here.name, ask.title, since: here.since) : nil), let handle = ask.represented {
+                    linked.represented.insert(handle)
                 }
-                let codex = name == "codex.sessions"
-                let field = codex ? "thread" : "session"
-                guard let id = CodexSessions.identifier(row[field]), let agent = result["agent"]?.stringValue else {
-                    gaps.append(name + " unidentified session")
-                    continue
-                }
-                let title = AgentScreen.clip(row["title"]?.nonblankString ?? "untitled", 72)
-                let state = AgentScreen.clip(row[codex ? "runtime" : "state"]?.stringValue ?? "unknown", 48)
-                let when = row["updated_at"]?.exactIntegerValue
-                let seconds: Double? = when.map { Double($0) / (codex ? 1.0 : 1000.0) }
-                let at = seconds.flatMap { (0.0...Date.distantFuture.timeIntervalSince1970).contains($0) ? $0 : nil }
-                    ?? Date.distantPast.timeIntervalSince1970
-                let action = row["needs_action"] == .bool(true)
-                let facts = [state, title, action ? "needs action" : ""]
-                let mark = AgentScreen.Mark(fp: SHA256Hex.of(utf8: facts.joined(separator: "\u{0}")), line: state, at: at)
-                let links = world.work.filter { $0.agent == agent && $0.session == id && $0.working }
-                let link = links.count == 1 ? " · session of " + links[0].id : " · holder unknown"
-                let read = codex ? "codex.read {agent:\"\(agent)\", thread:\"\(id)\"}" : "claude.read {session:\"\(id)\"}"
-                let lead = (codex ? "Codex" : "Claude") + " · " + state + (action ? " · review indicated by session" : "") + " · " + title
-                add("session:" + agent + ":" + id, mark, .observed, lead, read, detail: link, peerSource: peerSource)
             }
+        }
+        if !opening { reports(world) }
+        return linked
+    }
+
+    private mutating func reports(_ world: AgentWorld) {
+        if world.failures["worklog"] != nil { gaps.append("worklog unavailable") }
+        guard let result = world.worklog?.objectValue, result["reason"] != .string("no_worklog") else { return }
+        guard result["status"] == .string("ok"), let entries = result["entries"]?.arrayValue else {
+            gaps.append("worklog " + AgentScreen.clip(result["reason"]?.stringValue ?? result["status"]?.stringValue ?? "unavailable", 48))
+            return
+        }
+        gaps.append("worklog outside newest three in 64 KiB tail")
+        for entry in entries.compactMap(\.objectValue) {
+            guard let time = entry["time"]?.stringValue, let at = NativeTimestampFormat.parseISO8601FractionalFirst(time),
+                  let summary = entry["summary"]?.stringValue else { gaps.append("worklog entry"); continue }
+            let words = AgentConversationView.lead(summary, limit: 180)
+            let lead = AgentScreen.clip(words, max(2, words.utf8.count + 1))
+            let mark = AgentScreen.Mark(fp: SHA256Hex.of(utf8: summary), line: "reported", at: at.timeIntervalSince1970)
+            add("log:" + time, mark, .observed, "Claude reported · unverified · " + lead,
+                "claude.worklog {time:\"\(time)\"}", peerSource: result["agent"]?.nonblankString)
         }
     }
 }

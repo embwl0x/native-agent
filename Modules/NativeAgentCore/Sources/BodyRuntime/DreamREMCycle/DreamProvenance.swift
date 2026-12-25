@@ -174,11 +174,4 @@ public struct DreamEntryProvenance: Sendable, Codable, Equatable {
                 claims: unavailable == nil ? claims : [], unavailable: unavailable)
         }
     }
-
-    public static func dateStem(for date: Date) -> String {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = .current
-        let parts = calendar.dateComponents([.year, .month, .day], from: date)
-        return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
-    }
 }

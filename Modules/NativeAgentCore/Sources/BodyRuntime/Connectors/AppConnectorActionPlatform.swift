@@ -6,14 +6,11 @@ import PersistenceCore
 
 public struct AppConnectorActionPlatform: ConnectorActionPlatform {
     let dataRoot: URL
-    private let macAssistant: any MacAssistantStatusClient
-    private let notification: @Sendable (NotificationDefaults.Note, Turn) async -> [String: JSONValue]
+    private let notification: @Sendable (NotificationDefaults.Note, Turn) async throws -> [String: JSONValue]
 
     public init(dataRoot: URL,
-                macAssistant: any MacAssistantStatusClient,
-                notification: @escaping @Sendable (NotificationDefaults.Note, Turn) async -> [String: JSONValue]) {
+                notification: @escaping @Sendable (NotificationDefaults.Note, Turn) async throws -> [String: JSONValue]) {
         self.dataRoot = dataRoot
-        self.macAssistant = macAssistant
         self.notification = notification
     }
 
@@ -25,11 +22,7 @@ public struct AppConnectorActionPlatform: ConnectorActionPlatform {
         return try await impl.dispatch(action: "spotlight", body: input, turn: turn, context: .init(dataRoot: dataRoot))
     }
 
-    public func postMessage(_ note: NotificationDefaults.Note, turn: Turn) async -> [String: JSONValue] {
-        await notification(note, turn)
-    }
-
-    public func macAssistantStatusClient() -> any MacAssistantStatusClient {
-        macAssistant
+    public func postMessage(_ note: NotificationDefaults.Note, turn: Turn) async throws -> [String: JSONValue] {
+        try await notification(note, turn)
     }
 }

@@ -3,29 +3,18 @@ import PersistenceCore
 import MacNerves
 import NativeAgentCore
 
-// Blueprint: | `PersistedToolReceipt.swift` | `PersistedToolReceipt.project`; `TurnEngine.landedEffect` |
+// Blueprint: | `PersistedToolReceipt.swift` | `PersistedToolReceipt.project`; `TurnEngine.effect`: the turn program's word for what a round's calls did; `TurnEngine.leavesReading`: whether a call ended on something it read, or changed nothing, so its answer is still to be read |
 
 extension TurnEngine {
-    nonisolated static func landedEffect(_ receipt: JSONValue) -> String? {
-        var landed: Set<String> = []
-        func walk(_ value: JSONValue) {
-            guard case .object(let fields) = value else { return }
-            if case .string(let kept)? = fields["landedEffect"] { landed.insert(kept); return }
-            let reply = ToolResult(value)
-            let own = if case .string(let effect)? = fields["effect"] { effect }
-                else if case .bool(let read)? = fields["read_only"] { read ? "read" : "write" } else { String?.none }
-            let did = fields["effects"] != nil
-                ? (reply.effects == .occurred || reply.effects == .partial)
-                : fields["execution"] == .string("executed")
-            if let own, did {
-                landed.insert(own)
-            }
-            for key in own == nil ? ["receipts", "calls"] : ["receipts"] {
-                if case .array(let rows)? = fields[key] { rows.forEach(walk) }
-            }
-        }
-        walk(receipt)
-        return landed == ["part"] ? "part" : ["irreversible", "write", "read"].first(where: landed.contains)
+    nonisolated static func effect(_ receipt: JSONValue) -> String? {
+        let did = ActDid.inOrder(receipt)
+        if did.contains(where: { [.kept, .sent, .changed].contains($0) }) { return AppToolExecutor.doorFinal(receipt) ? "irreversible" : "write" }
+        return did.contains(.ran) ? "part" : did.isEmpty ? nil : "read"
+    }
+
+    nonisolated static func leavesReading(_ receipt: JSONValue) -> Bool {
+        let did = ActDid.inOrder(receipt)
+        return did.firstIndex { $0 != .looked }.map { did[$0...].contains(.looked) } ?? true
     }
 }
 
@@ -48,12 +37,13 @@ enum PersistedToolReceipt {
     }
 
     static func project(tool: String, value: JSONValue, json: String, maximumCharacters: Int) -> String? {
-        guard json.count > maximumCharacters else { return nil }
+        let length = json.count
+        guard length > maximumCharacters else { return nil }
         let reply = ToolResult(value)
         let read = ["read_page", "read_file", "list_dir"].contains(tool) && value.objectValue != nil
         var fields: [String: JSONValue] = [
             "original_result_class": .string(reply.outcome.rawValue),
-            "original_characters": .int(Int64(json.count)),
+            "original_characters": .int(Int64(length)),
             "transcript_projection": .string(read ? "bounded_read_receipt" : "bounded_tool_receipt"),
             "full_result_in_transcript": .bool(false),
         ]
@@ -61,10 +51,20 @@ enum PersistedToolReceipt {
             fields[ToolResult.recordedPermissionCardField] = .bool(true)
         }
         let original = value.objectValue ?? [:]
+        var messageSize = 0
+        if !read, let facts = ChatTranscriptEvidenceRendering.receiptField("message_facts", in: value)?.objectValue,
+           case .string(let id)? = facts["id"].flatMap(safeScalar), case .string(let word)? = facts["standing"].flatMap(safeScalar),
+           !id.isEmpty, !word.isEmpty {
+            let message = JSONValue.object(["id": .string(id), "standing": .string(word)])
+            if let size = try? JSONValue.object(["message_facts": message]).serialize(pretty: false).count, size <= 1_000 {
+                fields["message_facts"] = message
+                messageSize = size
+            }
+        }
         var omitted: [String] = []
         var evidence: [String: JSONValue] = [:]
         if read {
-            let rootKeys = ["status", "reason", "ok", "id", "createdAt", "url", "path", "version", "snapshot",
+            let rootKeys = ["status", "reason", ActCame.key, "ok", "id", "created_at", "createdAt", "url", "path", "version", "snapshot",
                             "offset", "bytes", "returned_bytes", "count", "total_visible", "total_matching",
                             "has_more", "truncated", "name_contains", "case_sensitive"]
             let coverageKeys = ["complete", "extraction_status", "http_status", "response_complete",
@@ -86,7 +86,7 @@ enum PersistedToolReceipt {
             if case .object(let selection)? = original["selection"] {
                 evidence["selection"] = .object(selectScalars(selection,
                     keys: ["mode", "find", "paragraphs_around", "matching_paragraphs", "returned_match_paragraphs",
-                           "has_more_matches", "whole_text_returned", "returned_characters", "note"],
+                           "has_more_matches", "next_after", "whole_text_returned", "returned_characters", "note"],
                     budget: 1_000, prefix: "selection.", omitted: &omitted))
             }
             if let next = original["next"], next != .null {
@@ -109,15 +109,14 @@ enum PersistedToolReceipt {
                 "evidence_fields_omitted": .array(omitted.map(JSONValue.string)),
                 "verification_scope": .string("historical_tool_response_not_current_source_state"),
                 "note": .string("""
-                    Result truncated in transcript. Evidence fields describe the original read; the preview is incomplete. Temporary result \
-                    handles only work in their originating turn. This receipt does not promise that the full source is still retained. Do not repeat \
-                    an action merely to recover its output.
+                    Result truncated in transcript. Evidence fields describe the original read; the preview is incomplete. This receipt does \
+                    not promise that the full source is still retained. Do not repeat an action merely to recover its output.
                     """),
             ]) { _, selected in selected }
         } else {
             for key in ["status", "ok", "success", "isError", "is_error", "failed", "refused", "timed_out", "timeout",
-                        "partial", "streamClosed", "exit_code", "operationState", "verification",
-                        "detail", "message", "reason", "error", "remedy", "next_step", "summary", "effects"] {
+                        "partial", "streamClosed", "exit_code", "operation_state", "operationState", "verification",
+                        "detail", "message", "reason", "error", "remedy", "next_step", "summary", "effects", ActCame.key] {
                 guard let value = original[key] else { continue }
                 let safe: JSONValue
                 if case .string(let text) = value {
@@ -151,7 +150,7 @@ enum PersistedToolReceipt {
             }
         }
         if !asks.isEmpty { fields["asked_for_judgment_then"] = .string(String(asks.joined(separator: " | ").prefix(600))) }
-        var previewLimit = max(0, maximumCharacters / 2)
+        var previewLimit = max(0, maximumCharacters / 2 - messageSize)
         while true {
             fields["preview"] = .string(String(ChatSecretRedactor.redactText(String(json.prefix(previewLimit + 512))).prefix(previewLimit)))
             guard let serialized = try? JSONValue.object(fields).serialize(pretty: false) else { return nil }

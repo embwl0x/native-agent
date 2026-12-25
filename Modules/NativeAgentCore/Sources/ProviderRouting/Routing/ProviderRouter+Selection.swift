@@ -16,11 +16,11 @@ extension ProviderRouter {
         let (openRouter, moonshot) = await (openRouterRead, moonshotRead)
         let state = try await reconciledPickerState()
         let inventory = try nativeListProviders(
-            openRouterModels: openRouter.models.map { $0.providerJSON() },
-            moonshotModels: moonshot.models.map { $0.providerJSON() },
+            openRouterModels: openRouter.models,
+            moonshotModels: moonshot.models,
             authEnvironment: authEnvironment,
             additionalProviderIDs: Set(state.active.values),
-            savedModels: Set(state.surfaces.values.compactMap { $0.objectValue?["model"]?.stringValue })
+            savedModels: Set(state.surfaces.compactMap { $0.key == "telegram" ? nil : $0.value.objectValue?["model"]?.stringValue })
         )
         let cache = inventory.cache
         return ProviderCatalogSnapshot(
@@ -45,11 +45,12 @@ extension ProviderRouter {
     }
     nonisolated func savedModelInSlot(_ surface: String, route: String, surfaces: [String: JSONValue], active: [String: String],
                                       soleConnectedRoute: String?) -> String? {
-        let models = Self.parseSurfacesFile(.object(surfaces)).0
-        let ownRoute = active[surface]
-        guard (ownRoute ?? active["chat"] ?? soleConnectedRoute) == route else { return nil }
-        if let model = Self.stringFrom(models, key: surface) { return model }
-        if ownRoute == nil, let model = Self.stringFrom(models, key: "chat") { return model }
+        guard (ProviderSurfaceGroups.savedProvider(for: surface, in: active) ?? soleConnectedRoute) == route else { return nil }
+        let keys: [String?] = [surface, ProviderSurfaceGroups.parent(of: surface).surfaces.first, "chat"]
+        for case let key? in keys {
+            if let model = surfaces[key]?.objectValue?["model"]?.nonemptyString { return model }
+            if active[key] != nil { break }
+        }
         let saved = (readProviderConfig(route).object?["default_model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         return saved?.isEmpty == false ? saved : nil
     }
@@ -89,8 +90,8 @@ extension ProviderRouter {
         public let message: String
     }
     public func botModelRefusal(provider: String, model: String, held: String?) throws -> BotModelRefusal? {
-        let openRouterModels = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)?.map { $0.providerJSON() }
-        let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)?.map { $0.providerJSON() }
+        let openRouterModels = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)
+        let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)
         let route = provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let notConnected = "\(provider) is not connected. Connect it in Providers, or choose an account that is."
         guard let account = try nativeListProviders(openRouterModels: openRouterModels, moonshotModels: moonshotModels).providers
@@ -119,8 +120,8 @@ extension ProviderRouter {
         return nil
     }
     public func botModelChoices() throws -> JSONValue {
-        let openRouterModels = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)?.map { $0.providerJSON() }
-        let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)?.map { $0.providerJSON() }
+        let openRouterModels = OpenRouterModelCatalog.cache.currentModels(dataRoot: dataRoot)
+        let moonshotModels = MoonshotModelCatalog.cache.currentModels(dataRoot: dataRoot)
         let rows = try nativeListProviders(
             openRouterModels: openRouterModels, moonshotModels: moonshotModels
         ).providers.filter { $0.configured == true }.map { provider in
@@ -147,8 +148,8 @@ extension ProviderRouter {
             } else if models.isEmpty {
                 choice["catalog_source"] = .string("unavailable")
             }
-            if case .object(let extras)? = provider.extras, let note = extras["models_note"] {
-                choice["models_note"] = note
+            if case .object(let extras)? = provider.extras {
+                for key in ["models_note", "models_fetched"] { if let said = extras[key] { choice[key] = said } }
             }
             return JSONValue.object(choice)
         }
@@ -246,35 +247,6 @@ extension ProviderRouter {
                 }
             }
         }
-        Task { [dataRoot] in
-            switch id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "moonshot":
-                _ = await MoonshotModelCatalog.modelsWithFreshness(dataRoot: dataRoot, refresh: true)
-            case "openrouter":
-                _ = await OpenRouterModelCatalog.modelsWithFreshness(dataRoot: dataRoot, refresh: true)
-            default:
-                break
-            }
-        }
-    }
-    public func saveModelConfig(_ body: JSONValue) async throws {
-        guard case .object(let obj) = body,
-              let rawSurface = JSONValue.firstTrimmedString(obj, keys: ["surface"]) else {
-            throw ProviderRoutingError.invalidRequest
-        }
-        let surface = canonicalRoutingSurface(rawSurface)
-        guard MODEL_SURFACES.contains(surface) else {
-            throw ProviderRoutingError.invalidRequest
-        }
-        let model = JSONValue.firstTrimmedString(obj, keys: ["model"])
-        let effort = JSONValue.firstTrimmedString(obj, keys: ["reasoningEffort"])
-        let serviceTier = JSONValue.firstTrimmedString(obj, keys: ["serviceTier"])
-        try await saveSurfaceConfiguration(
-            surface: surface,
-            model: model,
-            reasoningEffort: effort,
-            serviceTier: serviceTier
-        )
     }
     public func saveGroupSelection(
         group: ProviderSurfaceGroup,
@@ -287,8 +259,7 @@ extension ProviderRouter {
         expectedRevision: Double? = nil,
         expectedChatChoice: ProviderTurnChoice? = nil
     ) async throws -> ProviderGroupWriteResult {
-        guard ProviderSurfaceGroups.all.contains(group)
-            || (group.surfaces.count == 1 && MODEL_SURFACES.contains(group.surfaces[0])) else {
+        guard ProviderSurfaceGroups.routing.contains(group) else {
             throw ProviderRoutingError.invalidRequest
         }
         let surfaces = group.surfaces.filter { !clearOverride || $0 != "chat" }
@@ -328,17 +299,6 @@ extension ProviderRouter {
             throw ToolFailureError("\(model) on \(route) does not offer Fast now. Read Providers and choose again.", effects: .none)
         }
         return (effort, fastUnsupported ? "default" : serviceTier)
-    }
-    public func saveSurfaceConfiguration(
-        surface: String,
-        model: String?,
-        reasoningEffort: String?,
-        serviceTier: String?
-    ) async throws {
-        _ = try await saveSurfaceConfigurations(
-            surfaces: ProviderSurfaceGroups.members(of: surface), model: model,
-            reasoningEffort: reasoningEffort, serviceTier: serviceTier, providerId: nil
-        )
     }
     private func saveSurfaceConfigurations(
         surfaces: [String],
@@ -427,7 +387,8 @@ extension ProviderRouter {
                                fast: preference.serviceTier == "priority")
             } else { choice = nil }
             guard state.revision == expectedRevision, choice == expectedChatChoice else {
-                throw ProviderRoutingError.configurationFailed("The Chat choice changed while editing. Read Providers and choose again.")
+                throw WireFailure(code: "chat_choice_changed", message: "I kept the newer Chat choice. Choose again to change it.",
+                    cause: nil, effects: .none)
             }
         }
     }
@@ -436,22 +397,15 @@ extension ProviderRouter {
         surfaces: [String], originalSurfaces: [String: JSONValue], active: [String: String],
         model: String?, reasoningEffort: String?, serviceTier: String?, providerId: String?, clearOverride: Bool
     ) async throws -> ProviderRoutingSnapshot? {
+        guard !clearOverride else { return nil }
         var proposedSurfaces = originalSurfaces
         var proposedActive = active
-        if !clearOverride {
-            for surface in surfaces {
-                var fields: [String: JSONValue] = [:]
-                if case .object(let saved)? = proposedSurfaces[surface] { fields = saved }
-                if let model { fields["model"] = .string(model) }
-                if let reasoningEffort { fields["reasoningEffort"] = .string(reasoningEffort) }
-                if let serviceTier { fields["serviceTier"] = .string(serviceTier) }
-                proposedSurfaces[surface] = .object(fields)
-                if let providerId { proposedActive[surface] = providerId }
-            }
+        for surface in surfaces {
+            Self.updateSurface(&proposedSurfaces, surface: surface, model: model, reasoningEffort: reasoningEffort,
+                               serviceTier: serviceTier, seedMissingControls: false)
+            if let providerId { proposedActive[surface] = providerId }
         }
-        return !clearOverride ? try await self.selectionRoutingSnapshot(
-            surfaces: proposedSurfaces, active: proposedActive, preview: false
-        ) : nil
+        return try await self.selectionRoutingSnapshot(surfaces: proposedSurfaces, active: proposedActive, preview: false)
     }
 
     private nonisolated func prepareSurfaceConfigurationWrite(
@@ -468,19 +422,36 @@ extension ProviderRouter {
         }
         var surfaceRoot = originalSurfaces
         var activeRoot = originalActive
+        let hour = ProviderSurfaceGroups.hourSurface
+        if surfaces == ProviderSurfaceGroups.mind.surfaces,
+           surfaces.allSatisfy({ originalSurfaces[$0] == originalSurfaces[hour] && active[$0] == active[hour] }) {
+            surfaceRoot.removeValue(forKey: hour)
+            activeRoot.removeValue(forKey: hour)
+        }
         for surface in surfaces {
+            if surface == "telegram" {
+                if !adoptingConnectedProvider {
+                    surfaceRoot[surface] = nil
+                    activeRoot[surface] = nil
+                }
+                continue
+            }
             if adoptingConnectedProvider {
                 let assignment = (active[surface] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if available.contains(assignment) || (surface != "chat" && assignment.isEmpty) { continue }
             }
-            let clearOverride = clearOverride || (adoptingConnectedProvider && surface != "chat")
-            if !clearOverride, let route = providerId ?? current?.activeProviders[surface],
-               route == "openrouter", let picked = model ?? current?.preferences[surface]?.model,
+            if clearOverride || (adoptingConnectedProvider && surface != "chat") {
+                surfaceRoot[surface] = nil
+                activeRoot[surface] = nil
+                continue
+            }
+            if let route = providerId ?? current?.activeProviders[surface],
+               Self.normalizeProviderId(route) == "openrouter", let picked = model ?? current?.preferences[surface]?.model, !picked.isEmpty,
                let refusal = await self.botChoiceRejection(provider: route, model: picked,
                     reasoningEffort: reasoningEffort ?? current?.preferences[surface]?.reasoningEffort) {
                 throw ProviderRoutingError.configurationFailed(refusal)
             }
-            if let model, !clearOverride {
+            if let model {
                 guard let route = providerId ?? current?.activeProviders[surface],
                       ProviderRegistry.connectableProviderIds.contains(where: {
                           Self.normalizeProviderId($0) == Self.normalizeProviderId(route)
@@ -492,15 +463,13 @@ extension ProviderRouter {
                     throw ProviderRoutingError.configurationFailed("\(route) does not serve \(model). Pick a model that account offers.")
                 }
                 try validateSelection?(route, model, savedInSlot(surface, route))
-            } else if reasoningEffort != nil, !clearOverride,
+            } else if reasoningEffort != nil,
                       let route = providerId ?? current?.activeProviders[surface],
                       let selected = current?.preferences[surface]?.model {
                 try validateSelection?(route, selected, savedInSlot(surface, route))
             }
-            var surfacesUntouched = false
-            if reconcilePinnedModelWithProvider, !clearOverride, model == nil, let providerId {
-                let (models, _, _) = Self.parseSurfacesFile(.object(surfaceRoot))
-                if let pinned = Self.stringFrom(models, key: surface),
+            if reconcilePinnedModelWithProvider, model == nil, let providerId {
+                if let pinned = surfaceRoot[surface]?.objectValue?["model"]?.nonemptyString,
                    let inferred = self.inferProviderForModel(pinned),
                    !Self.providerCanServeModel(providerId, inferredProvider: inferred) {
                     throw ProviderRoutingError.configurationFailed("""
@@ -508,38 +477,13 @@ extension ProviderRouter {
                         changed.
                         """)
                 }
-                surfacesUntouched = true
+            } else {
+                let preference = seedMissingControls ? current?.preferences[surface] : nil
+                Self.updateSurface(&surfaceRoot, surface: surface, model: model,
+                                   reasoningEffort: reasoningEffort ?? preference?.reasoningEffort,
+                                   serviceTier: serviceTier ?? preference?.serviceTier, seedMissingControls: seedMissingControls)
             }
-            if !clearOverride, let route = providerId ?? current?.activeProviders[surface],
-               Self.normalizeProviderId(route) == "openrouter",
-               let selectedModel = model ?? current?.preferences[surface]?.model,
-               let effort = reasoningEffort ?? current?.preferences[surface]?.reasoningEffort,
-               let rejection = await self.botChoiceRejection(provider: route, model: selectedModel, reasoningEffort: effort) {
-                throw ProviderRoutingError.configurationFailed(rejection)
-            }
-            var updatedSurfaces = surfacesUntouched ? surfaceRoot : Self.updatedSurfaceRoot(
-                surfaceRoot,
-                surface: surface,
-                model: model,
-                reasoningEffort: reasoningEffort ?? (seedMissingControls ? current?.preferences[surface]?.reasoningEffort : nil),
-                serviceTier: serviceTier ?? (seedMissingControls ? current?.preferences[surface]?.serviceTier : nil),
-                seedMissingControls: seedMissingControls
-            )
-            if clearOverride {
-                updatedSurfaces = surfaceRoot
-                updatedSurfaces.removeValue(forKey: surface)
-            }
-            var updatedActive = Self.updatedActiveRoot(
-                activeRoot,
-                surface: surface,
-                providerId: providerId ?? ""
-            )
-            if clearOverride {
-                updatedActive = activeRoot
-                updatedActive.removeValue(forKey: surface)
-            }
-            surfaceRoot = updatedSurfaces
-            activeRoot = providerId == nil && !clearOverride ? activeRoot : updatedActive
+            if let providerId { activeRoot[surface] = .string(providerId) }
         }
         return (surfaceRoot, activeRoot)
     }
@@ -548,7 +492,7 @@ extension ProviderRouter {
         surfaces: [String], originalSurfaces: [String: JSONValue], originalActive: [String: JSONValue],
         intendedSurfaces: [String: JSONValue], intendedActive: [String: JSONValue]
     ) async throws -> ProviderGroupWriteResult {
-        let changed = surfaces.filter {
+        let changed = MODEL_SURFACES.filter {
             originalSurfaces[$0] != intendedSurfaces[$0] || originalActive[$0] != intendedActive[$0]
         }
         guard intendedSurfaces != originalSurfaces || intendedActive != originalActive else {

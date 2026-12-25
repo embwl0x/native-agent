@@ -5,51 +5,68 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPanes.swift` | `ConversationPanes`: the live faces a conversation holds as panes before they are kept (a show only tried with dry drawn, its sources admitted and answered, held nowhere and holding no live slot), each by its id under its own page key (a fixed face, whose compositions' binds draw again from its reads' answers, or code whose face(input) is drawn again from the controls the user moves and its reads' answers), read once through the calling turn, Send (drawn only on a face holding a control or an ask), Close (bound to the presentation it was drawn on, and refused, the pane left open, when the pane held then is a newer show), a closed pane kept until closed brought back by a show with its id and no face (until closed unless the call says otherwise, its reads read afresh, a drawn title drawn afresh, its addresses admitted afresh by this turn's previews, its last place handed back), Keep drawn unavailable, saying why in place, while its face fails or its resolved face (binds included) shows a source, by the same one calculation the words and the act use, its own glass look over the HUD's (kept on a re-show that gives none, published with the pane; a show with only id and glass changes the held pane's glass and publishes it, nothing else: no reads rebound, no turn renewed, no quiet pane woken), the sessions answering now (which hold their asks), one pane or every pane closed (a pane not open closes with nothing changed, said already closed), the pane a call names, the closed ones a list names (by id and the title the agent gave), and each published face's sources admitted in one step and settled as the latest read of its own presentation (an older admission never publishes over a newer show), admitted again when another pane's close frees a live slot |
+// Blueprint: | `ConversationPanes.swift` | `ConversationPanes`: the live faces a conversation holds as panes (shown by `ConversationPanes+Show`), each by its id under its own page key (a fixed face, whose compositions' binds draw again from its reads' answers, or code whose face(input) is drawn again from the controls the user moves and its reads' answers), read once through the calling turn; the user's press on one of its controls (the value stands, and the answer says when the view broke with it), Send (drawn only on a face holding a control or an ask), Close (bound to the presentation it was drawn on, and refused, the pane left open, when the pane held then is a newer show; a taken-out one put back in its conversation, else ended where it stands), Take out (drawn while it is in its conversation), Close alone once it is over, Keep until it is a piece in Make (`ConversationPanes+Keep`), drawn unavailable, saying why in place, while its face fails or it follows one turn, by the same one calculation the words and the act use, its own glass look over the HUD's (published with the pane), the sessions answering now (which hold their asks), each published with the host it is out to, if any, and only for the showing it was drawn for, one pane or every pane closed (a pane not open closes with nothing changed, said already closed; one that could not come back is let go), the pane a call names, the pieces a close leaves in Make named with how each opens again, and each published face's sources admitted in one step and settled as the latest read of its own presentation (an older admission never publishes over a newer show), admitted again when another pane's close frees a live slot |
 
 public actor ConversationPanes {
     enum Face: Sendable, Equatable {
         case fixed(JSONValue)
         case code(String)
+        case subject
     }
 
     struct Pane: Sendable {
-        let id: String
-        let title: String
+        var title: String
         var named: String?
-        let face: Face
-        let keys: JSONValue?
+        var face: Face
+        var keys: JSONValue?
         var reads: [String: LiveFaces.Read]
         var given: JSONValue?
         var controls: [String: JSONValue] = [:]
+        var hands: [String: String] = [:]
         var results: [String: LiveFaces.Outcome] = [:]
         var packet: JSONValue = .null
         var faceReads: PartFace.Value?
         var drawnFrom: JSONValue?
         var failure: String?
+        var stood: Projection?
+        var moved: String?
         var published: PartFace?
         var publishedFrom: PartFace?
         var grants: [String: ResourceGrant] = [:]
         var turn: Turn?
+        var piece: Piece?
         var preview: Door?
         var remotes: [String: PartFace.Seen] = [:]
         var addresses: Set<String> = []
-        let session: String
-        let instanceID = UUID()
-        var shown: String
-        var presentingTurn: String
-        var until: Until = .closed
-        var settlesWith: String? { until == .turn ? presentingTurn : nil }
+        var showing: Showing
+        var until: Until = .done
+        var subject: Subject?
+        var owned: PartFace?
+        var line: ViewLine?
+        var heard: Heard?
+        var told: (line: ViewLine, sentBack: PartFace.Tone?)?
+        var watch = false
+        var taken = false
         var expiry: Task<Void, Never>?
-        var quiet = false
         var leaving = false
+        var ended: Date?
         var glass: GlassLook?
-        var key: String { PageFaceKey.pane(session, id) }
+        var pointed: String?
+        var id: String { showing.pane }
+        var session: String { showing.session }
+        var key: String { showing.key }
+        var follows: String? { reads.values.first { TurnRecord.names($0.action) }?.args["turn"]?.stringValue }
+        var keeps: Bool {
+            if case .at = until { return false }
+            return follows == nil
+        }
+        var view: ShownView { ShownView(pane: id, showing: showing.id, title: NativeAgentSecretRedactor.maskFaceText(title)) }
     }
 
     struct Refused: Error {
         let failure: PartCallError
         let path: String?
+        var repairs: [JSONValue] = []
     }
 
     typealias Door = @Sendable (PartFace.Call) async throws -> JSONValue
@@ -57,7 +74,7 @@ public actor ConversationPanes {
 
     static let setter = "pane.set"
     static let leverRow = "pane:controls"
-    static let acts: Set<String> = [setter, "pane.send", "pane.keep", "pane.close"]
+    static let acts: Set<String> = [setter, PartFace.About.action, "pane.send", "pane.keep", "pane.out", "pane.close"]
 
     let dataRoot: URL
     let pages: PartFaces
@@ -70,7 +87,16 @@ public actor ConversationPanes {
     var endings: NotificationCenter.ObservationToken?
     var followingPieces = false
     var restoreNotes: [String] = []
-    private var keeping: Set<String> = []
+    var desktop = false
+    var stills: [StillKey: ViewDrawing] = [:]
+    var owed: [StillKey: Owed] = [:]
+    var archiving: Set<String> = []
+    var saving: Task<Void, Never>?
+    var waking: [WakeKey: Task<String?, Never>] = [:]
+    var settingsOwed: Set<String> = []
+    var savingSettings: Task<Void, Never>?
+    var owing: [String: Owing] = [:]
+    var keeping: Set<String> = []
 
     init(dataRoot: URL, pages: PartFaces, live: LiveFaces, tools: ToolsFacade) {
         self.dataRoot = dataRoot
@@ -84,159 +110,7 @@ public actor ConversationPanes {
         if let endings { NotificationCenter.default.removeObserver(endings) }
     }
 
-    func show(session: String, id given: String, title: String?, face: JSONValue?, code: String?, reads: JSONValue?, keys: JSONValue?,
-              until: Until? = nil, glass: GlassLook?? = nil, dry: Bool = false, turn: Turn, door: Door?,
-              preview: Door? = nil, addresses: Set<String> = [],
-              checkPresentation: PresentationCheck) async throws -> (words: String, tried: Sight?, back: Kept?, revision: String?) {
-        guard !session.isEmpty else {
-            throw PartCallError(code: "no_conversation", message: "This turn has no conversation of its own, so no pane opens in it.")
-        }
-        let id = given.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !id.isEmpty else {
-            throw Refused(failure: PartCallError(code: "pane_id_required",
-                message: "id names the pane: a page id of your own that no page holds, such as budget."), path: "args.id")
-        }
-        guard face != nil || code != nil else {
-            guard reads == nil else {
-                throw Refused(failure: PartCallError(code: "reads_without_face", message: "reads feed a face or code; pass them with it."),
-                              path: "args.reads")
-            }
-            try await checkPresentation()
-            let key = PageFaceKey.pane(session, id)
-            guard let prior = held[key] else {
-                guard let back = await closedPanes(in: session).first(where: { $0.id == id && ($0.face != nil || $0.code != nil) }) else {
-                    throw Self.absent(id)
-                }
-                var look = glass
-                if look == nil, let own = back.glass { look = own }
-                let shown = try await show(session: session, id: id, title: back.title, face: back.face, code: back.code, reads: back.reads,
-                                           keys: back.keys, until: until ?? .closed, glass: look, turn: turn, door: door,
-                                           preview: preview, checkPresentation: checkPresentation)
-                return ("It was closed and came back as it was, its reads read afresh.\n" + shown.words, nil, back, shown.revision)
-            }
-            if until == nil, let glass {
-                var pane = prior
-                pane.glass = glass
-                held[key] = pane
-                remember(pane)
-                await publish(key, moved: true)
-                return ("The pane \u{201C}\(pane.title)\u{201D} (\(pane.id)) keeps its face, its reads and its turn; only its glass changed."
-                    + Self.glassWords(pane, given: true), nil, nil, revision(of: pane))
-            }
-            let reads = Self.rebound(prior.reads, to: turn)
-            let renewed = reads.filter { prior.reads[$0.key] != $0.value }
-            let fresh = try await Self.firstReads(renewed, turn: turn, door: door)
-            guard var pane = held[key], pane.instanceID == prior.instanceID else { throw Self.absent(id) }
-            if !renewed.isEmpty {
-                pane.reads = reads
-                pane.results.merge(fresh) { $1 }
-                pane.drawnFrom = nil
-            }
-            pane.shown = UUID().uuidString
-            pane.presentingTurn = turn.id
-            pane.turn = turn
-            pane.preview = preview
-            pane.remotes = [:]
-            pane.addresses = addresses
-            pane.until = until ?? Self.inherited(pane)
-            if let glass { pane.glass = glass }
-            let waking = pane.quiet || !renewed.isEmpty
-            pane.quiet = false
-            pane.leaving = false
-            pane.published = nil
-            pane.publishedFrom = nil
-            hold(pane)
-            await recompute(key)
-            guard let current = held[key], current.instanceID == pane.instanceID else { throw Self.absent(id) }
-            let drawn = try Self.drawn(current)
-            if waking { await serve(current) }
-            await quietIfSettled(current)
-            return (Self.words(current, held[key]?.published ?? drawn) + Self.untilWords(current) + Self.glassWords(current, given: glass != nil),
-                    nil, nil, revision(of: pane))
-        }
-        guard face == nil || code == nil else {
-            throw Refused(failure: PartCallError(code: "face_or_code",
-                message: "Pass face (a fixed face) or code (JavaScript defining function face(input)), not both."), path: "args.code")
-        }
-        if let refusal = PartFaces.ownPageRefusal(id) { throw Refused(failure: PartCallError(code: "pane_id_refused", message: refusal), path: "args.id") }
-        if await pages.catalog?.claims[id] != nil {
-            throw Refused(failure: PartCallError(code: "pane_id_kept",
-                message: "\(id) is already a kept page or place; a pane takes an id no page holds."), path: "args.id")
-        }
-        guard keys == nil || keys?.objectValue != nil else {
-            throw Refused(failure: PartCallError(code: "bad_packet",
-                message: "keys maps each row key to what it does, as a page packet's keys do."), path: "args.keys")
-        }
-        let declared: [String: LiveFaces.Read]
-        do { declared = try Self.bound(try reads.map { try LiveFaces.Read.declaration($0) } ?? [:], to: turn) }
-        catch let refused as Refused { throw refused }
-        catch { throw Refused(failure: Self.refusal(error).failure, path: "args.reads") }
-        let source: Face
-        if let code {
-            guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw Refused(failure: PartCallError(code: "bad_code", message: "code is JavaScript defining function face(input)."), path: "args.code")
-            }
-            source = .code(code)
-        } else if let face {
-            if case .failure(let faulted) = PartFace.admitted(face, admitting: true) { throw Refused(failure: faulted.failure, path: "args." + faulted.path) }
-            source = .fixed(face)
-        } else { throw Self.absent(id) }
-        let results = try await Self.firstReads(declared, turn: turn, door: door)
-        let shown = UUID().uuidString
-        let path = code == nil ? "args.face" : "args.code"
-        let projection: Projection
-        switch await Self.projected(Pane(id: id, title: id, face: source, keys: keys, reads: declared, results: results, session: session,
-                                         shown: shown, presentingTurn: turn.id), tools: tools) {
-        case .success(let value): projection = value
-        case .failure(let error):
-            if error.code == "cancelled" { throw error }
-            throw Refused(failure: PartCallError(code: error.code == "bad_face" ? "bad_face" : "face_failed",
-                message: "The pane's face did not draw: \(error.message) Nothing was shown."), path: path)
-        }
-        let computed = projection.face
-        let named = title.flatMap { $0.split(whereSeparator: \.isNewline).first }.map { $0.trimmingCharacters(in: .whitespaces) }
-        let drawnTitle = computed.objectValue?["title"]?.stringValue
-        var pane = Pane(id: id, title: [named, drawnTitle].compactMap { $0 }.first { !$0.isEmpty } ?? id, face: source, keys: keys,
-                        reads: declared, results: results, session: session, shown: shown, presentingTurn: turn.id)
-        pane.named = named.flatMap { $0.isEmpty ? nil : $0 }
-        pane.packet = Self.packet(computed, keys: keys)
-        pane.given = reads
-        pane.turn = turn
-        pane.preview = preview
-        pane.addresses = addresses
-        pane.faceReads = projection.reads
-        pane.drawnFrom = Self.basis(pane)
-        pane.glass = glass ?? held[pane.key]?.glass
-        if case .failure(let faulted) = PartFace.admitted(computed, admitting: true) {
-            throw Refused(failure: code == nil ? faulted.failure : PartCallError(code: faulted.failure.code,
-                message: "In the face your code returned: " + faulted.failure.message), path: code == nil ? "args." + faulted.path : path)
-        }
-        let drawn: PartFace
-        do { drawn = try Self.drawn(pane) } catch {
-            let failure = Self.refusal(error).failure
-            throw Refused(failure: PartCallError(code: failure.code, message: failure.message + " Nothing was shown."), path: path)
-        }
-        try await checkPresentation()
-        pane.until = until ?? Self.inherited(held[pane.key])
-        if dry {
-            let seen = await admitted(drawn, in: pane)
-            let words = "Tried, not shown: nothing is on screen and nothing was kept. Shown, it would answer:\n"
-                + Self.words(pane, seen) + Self.untilWords(pane) + Self.glassWords(pane, given: glass != nil)
-            return (words, Sight(id: pane.id, face: seen, levers: Self.levers(pane), title: pane.title, words: words, glass: pane.glass), nil, nil)
-        }
-        gates[pane.key] = nil
-        admitting[pane.key] = nil
-        hold(pane)
-        await publish(pane.key)
-        await serve(pane)
-        await quietIfSettled(pane)
-        return (Self.words(pane, held[pane.key]?.published ?? drawn) + Self.untilWords(pane) + Self.glassWords(pane, given: glass != nil),
-                nil, nil, revision(of: pane))
-    }
-
-    private func revision(of pane: Pane) -> String? {
-        held[pane.key]?.shown == pane.shown ? pane.shown : nil
-    }
+    func revision(of pane: Pane) -> String? { holding(pane.showing).map(\.showing.id) }
 
     static func glassWords(_ pane: Pane, given: Bool) -> String {
         guard given || pane.glass != nil else { return "" }
@@ -248,8 +122,9 @@ public actor ConversationPanes {
     func act(_ call: PartFace.Call, tap: PartFaces.Tap, engine: NativeAgentEngine) async throws -> FaceActOutcome {
         guard let session = PageFaceKey.paneParts(tap.page)?.session, var pane = held[tap.page] else { throw Self.gone }
         if call.action == Self.setter {
+            guard pane.piece?.follows != false else { throw Self.earlier }
             if let row = call.args["pane_row"]?.stringValue, row == tap.row, let value = call.args["value"] {
-                guard Self.setting(pane.packet, row: row, to: JSONValue(value)) != nil else {
+                guard Self.hasControl(row, in: pane.packet) else {
                     throw PartCallError(code: "no_control", message: "That row of the pane holds no control now; nothing changed.")
                 }
                 pane.controls[row] = JSONValue(value)
@@ -258,57 +133,52 @@ public actor ConversationPanes {
                 values["pane_form"] = nil
                 pane.controls[form] = .object(values)
             } else { throw Self.gone }
+            guard pane.showing.state.live else { throw Self.gone }
+            pane.moved = tap.row
+            pane.hands[tap.row] = "owner"
+            owe(pane.controls.filter { $0.key == tap.row }, by: "owner", on: pane.piece?.ref)
             held[tap.page] = pane
-            guard let drawn = await recompute(tap.page, moved: true) else { throw Self.gone }
+            keepSettings(of: pane)
+            guard let drawn = await recompute(pane.showing, moved: true) else { throw Self.gone }
             let committed: [FaceCommittedField]?
             if call.args["pane_row"] != nil {
-                committed = drawn.allRows.first { $0.id == tap.row }?.control?.text.map { [FaceCommittedField(id: "value", value: .string($0))] }
+                committed = drawn.allRows.first { $0.id == tap.row }?.control.flatMap { control in
+                    control.text.map(PartFace.Value.string) ?? control.number.map { PartFace.Value.double($0.value) }
+                }.map { [FaceCommittedField(id: "value", value: $0)] }
             } else {
                 committed = call.args.keys.filter { $0 != "pane_form" }.sorted().map { FaceCommittedField(id: $0, value: call.args[$0]) }
             }
-            return FaceActOutcome(effects: .known, accepted: true, committed: committed)
+            let unsaved = await self.unsaved(tap.row, on: pane.piece?.ref).map { "It is set here but not saved in Make: " + $0 }
+            return FaceActOutcome(words: unsaved ?? holding(pane.showing)?.failure.map { "Set, and the view broke with it: " + $0 },
+                                  effects: .known, accepted: true, committed: committed)
+        }
+        if call.action == PartFace.About.action {
+            guard pane.showing.state.live else { throw Self.gone }
+            guard call.args["shown"]?.stringValue == pane.showing.id else { throw Self.replaced }
+            pane.pointed = call.args["about"]?.stringValue
+            held[tap.page] = pane
+            return FaceActOutcome(effects: .known, accepted: true)
         }
         guard tap.decided, tap.row == Self.leverRow, call.args["session"]?.stringValue == session,
               call.args["pane"]?.stringValue == pane.id else { throw Self.gone }
+        guard let shown = call.args["shown"]?.stringValue, shown == pane.showing.id else { throw Self.replaced }
+        guard pane.showing.state.live || call.action == "pane.close" else { throw Self.gone }
         switch call.action {
-        case "pane.send": return try await send(pane, engine: engine)
+        case "pane.send": return try await send(pane, holding: tap.inHand, engine: engine)
         case "pane.keep":
-            guard keeping.insert(tap.page).inserted else {
-                throw PartCallError(code: "keep_underway", message: "This pane is already being kept.")
-            }
-            defer { keeping.remove(tap.page) }
-            return try await keep(pane, tap: tap, engine: engine)
+            return FaceActOutcome(words: try await keep(pane).words, effects: .known, accepted: true)
+        case "pane.out":
+            guard await move(pane.showing, to: .out(host), taken: true) else { throw Self.replaced }
+            return FaceActOutcome(words: "Taken out; Close puts it back.", effects: .known, accepted: true)
         case "pane.close":
-            guard await retire(tap.page, shown: call.args["shown"]?.stringValue ?? "") else {
-                throw PartCallError(code: "pane_replaced", message: "The pane was shown again since this Close was drawn, so it stays open.")
-            }
-            return FaceActOutcome(words: "Closed; its values were not kept.", effects: .known, accepted: true)
+            guard await shut(pane.showing) else { throw Self.replaced }
+            return FaceActOutcome(words: pane.showing.putsBack ? "Back in the conversation." : pane.showing.rowed
+                ? "Closed; its last drawing stays." : pane.piece != nil ? "Closed; it is in Make as it stands." : "Closed; its values were not kept.", effects: .known, accepted: true)
         default: throw Self.gone
         }
     }
 
-    @discardableResult
-    func retire(_ key: String, shown: String? = nil, remembering: Bool = true) async -> Bool {
-        guard shown == nil || held[key]?.shown == shown, let pane = held.removeValue(forKey: key) else { return false }
-        gates[key] = nil
-        admitting[key] = nil
-        pane.expiry?.cancel()
-        if remembering, pane.until == .closed { rememberClosed(pane) } else { forgetKept { $0.key == key } }
-        listenForEnds()
-        await settle { [pages, live] in
-            await live.withdraw(page: key)
-            await pages.retireTransient(page: key)
-        }
-        for other in held.values where other.published?.livesRefused == true { await publish(other.key, readmit: true) }
-        return true
-    }
-
-    func retire(session: String) async {
-        for pane in panes(in: session) { await retire(pane.key, remembering: false) }
-        forgetKept { $0.session == session }
-    }
-
-    func close(session: String, id given: String, checkPresentation: PresentationCheck) async throws -> (words: String, changed: Bool) {
+    func close(session: String, id given: String, checkPresentation: PresentationCheck) async throws -> (words: String, changed: Bool, back: [String]) {
         guard !session.isEmpty else {
             throw PartCallError(code: "no_conversation", message: "This turn has no conversation of its own, so it holds no pane.")
         }
@@ -316,28 +186,34 @@ public actor ConversationPanes {
         let id = given.trimmingCharacters(in: .whitespacesAndNewlines)
         let closing = id.isEmpty ? panes(in: session) : current(session, id).map { [$0] } ?? []
         let shut = shutKept { $0.session == session && (id.isEmpty || $0.id == id) && held[$0.key] == nil }
+        let freed = id.isEmpty ? [] : forgetKept { $0.session == session && $0.id == id && $0.fault != nil }
+        if !shut.isEmpty || !freed.isEmpty { tellSettled(session) }
+        guard freed.isEmpty else {
+            return (Self.said(freed[0]) + ", which could not come back, is let go; nothing of it is kept but its last drawing in the conversation.", true, [])
+        }
         guard !closing.isEmpty || !shut.isEmpty else {
             return (id.isEmpty ? "No pane of yours is open in this conversation, so none was closed; nothing changed."
-                : "The pane \(id) is already closed (no pane holds it here); nothing changed.", false)
+                : "The pane \(id) is already closed (no pane holds it here); nothing changed.", false, [])
         }
-        for pane in closing { await retire(pane.key) }
-        return (Self.closed(closing, shut: shut), true)
+        for pane in closing { await self.shut(pane.showing) }
+        return (Self.closed(closing, shut: shut), true, closing.filter(\.showing.putsBack).map(\.key))
     }
 
-    func closeAll(checkPresentation: PresentationCheck) async throws -> (words: String, changed: Bool) {
+    func closeAll(checkPresentation: PresentationCheck) async throws -> (words: String, changed: Bool, back: [String]) {
         try await checkPresentation()
-        let closing = held.values.sorted { ($0.session, $0.id) < ($1.session, $1.id) }
+        let closing = held.values.filter { $0.session != Self.shelf }.sorted { ($0.session, $0.id) < ($1.session, $1.id) }
         let shut = shutKept { held[$0.key] == nil }
-        guard !closing.isEmpty || !shut.isEmpty else { return ("No pane of yours is open in any conversation; nothing changed.", false) }
-        for pane in closing { await retire(pane.key) }
-        return (Self.closed(closing, shut: shut), true)
+        for session in Set(shut.map(\.session)) { tellSettled(session) }
+        guard !closing.isEmpty || !shut.isEmpty else { return ("No pane of yours is open in any conversation; nothing changed.", false, []) }
+        for pane in closing { await self.shut(pane.showing) }
+        return (Self.closed(closing, shut: shut), true, closing.filter(\.showing.putsBack).map(\.key))
     }
 
     func list(session: String) async throws -> String {
         guard !session.isEmpty else {
             throw PartCallError(code: "no_conversation", message: "This turn has no conversation of its own, so it holds no pane.")
         }
-        let open = panes(in: session)
+        let open = panes(in: session).map { (id: $0.id, title: $0.title) } + waiting(in: session).map { (id: $0.id, title: $0.title ?? $0.id) }
         let closed = await closedPanes(in: session)
         let back = closed.isEmpty ? "" : " " + Self.returnable(closed)
         guard !open.isEmpty else { return "No pane of yours is open in this conversation." + back }
@@ -348,101 +224,143 @@ public actor ConversationPanes {
 
     func panes(in session: String) -> [Pane] { held.values.filter { $0.session == session }.sorted { $0.id < $1.id } }
 
-    func pick(_ session: String, _ id: String) throws -> Pane {
-        if !id.isEmpty {
-            guard let pane = current(session, id) else { throw Self.absent(id) }
-            return pane
+    func opened(_ session: String, _ id: String) async throws -> Pane? {
+        if let pane = current(session, id) ?? panes(in: session).first(where: { $0.piece?.ref == id }) { return pane }
+        guard let kept = waiting(in: session).first(where: { $0.id == id || $0.piece == id }) else { return nil }
+        let woken = await wake(kept)
+        guard let pane = current(session, kept.id) else { return nil }
+        guard pane.showing.id == woken else { throw Self.replaced }
+        return pane
+    }
+
+    func pick(_ session: String, _ given: String) async throws -> Pane {
+        var id = given
+        if id.isEmpty {
+            let open = panes(in: session).map(\.id) + waiting(in: session).map(\.id)
+            guard let first = open.first else { throw Self.absent("") }
+            guard open.count == 1 else {
+                throw Refused(failure: PartCallError(code: "pane_id_required",
+                    message: "id names which pane: this conversation holds " + open.sorted().joined(separator: ", ") + "."), path: "args.id")
+            }
+            id = first
         }
-        let open = panes(in: session)
-        guard open.count == 1, let only = open.first else {
-            guard !open.isEmpty else { throw Self.absent("") }
-            throw Refused(failure: PartCallError(code: "pane_id_required",
-                message: "id names which pane: this conversation holds " + open.map(\.id).joined(separator: ", ") + "."), path: "args.id")
-        }
-        return only
+        guard let pane = try await opened(session, id) else { throw Self.absent(id) }
+        return pane
     }
 
     static func returnable(_ closed: [Kept]) -> String {
-        "Closed, and pane.show {view:\"face\", id} with no face brings one back as it was, its reads read afresh: "
-            + closed.map(said).joined(separator: ", ") + "."
+        "Closed, and pane.show {view:\"face\", id} with no face brings one back as it was, its settings kept and its reads read afresh: "
+            + closed.map { said($0) + ($0.fault.map { " (it could not come back by itself: \($0) pane.hide {id} lets it go)" } ?? "") }
+                .joined(separator: ", ") + "."
     }
 
     static func said(_ kept: Kept) -> String { kept.title.map { "\u{201C}\($0)\u{201D} (\(kept.id))" } ?? kept.id }
 
     static func closed(_ panes: [Pane], shut: [Kept] = []) -> String {
-        let open = panes.isEmpty ? "" : panes.map { "The pane \u{201C}\($0.title)\u{201D} (\($0.id))" }.joined(separator: ", ")
-            + (panes.count == 1 ? " is closed; its values were not kept." : " are closed; their values were not kept.")
+        let named = { (panes: [Pane]) in panes.map { "The pane \u{201C}\($0.title)\u{201D} (\($0.id))" }.joined(separator: ", ") }
+        let back = panes.filter(\.showing.putsBack), ended = panes.filter { !$0.showing.putsBack }
+        let open = [back.isEmpty ? "" : named(back) + (back.count == 1 ? " is" : " are") + " back in the conversation, live.",
+                    ended.isEmpty ? "" : named(ended) + (ended.count == 1 ? " is" : " are") + " closed; "
+                        + (ended.contains(where: \.showing.rowed) ? "the last drawing stays." : ended.allSatisfy { $0.piece != nil } ? "what was set is in Make." : "the values were not kept.")]
+            .filter { !$0.isEmpty }.joined(separator: " ")
         let kept = shut.isEmpty ? "" : shut.map(said).joined(separator: ", ")
-            + (shut.count == 1 ? ", kept to come back with the HUD, is closed and will not." : ", kept to come back with the HUD, are closed and will not.")
-        let back = shut.isEmpty && !panes.contains(where: { $0.until == .closed }) ? ""
-            : " pane.show {view:\"face\", id} with no face brings a pane kept until closed back as it was."
-        return [open, kept].filter { !$0.isEmpty }.joined(separator: " ") + back
+            + (shut.count == 1 ? ", waiting to come back, is closed." : ", waiting to come back, are closed.")
+        let pieces = ended.compactMap { $0.piece?.ref } + shut.compactMap(\.piece)
+        let again = pieces.isEmpty ? "" : " Still in Make: " + pieces.map { "pane.show {view:\"face\", id:\"\($0)\"}" }.joined(separator: ", ")
+            + (pieces.count == 1 ? " opens it again." : " open them again.")
+        return [open, kept].filter { !$0.isEmpty }.joined(separator: " ") + again
     }
 
-    private func send(_ pane: Pane, engine: NativeAgentEngine) async throws -> FaceActOutcome {
+    private func send(_ pane: Pane, holding inHand: InHand?, engine: NativeAgentEngine) async throws -> FaceActOutcome {
         let read: PartFace
         do { read = try PartFace.decode(pane.packet.objectValue?["face"] ?? .null) } catch { throw Self.refusal(error).failure }
         let values = Self.readings(read)
         let words = "The user sent the pane \"\(pane.title)\" (\(pane.id)). Its values now: "
             + (values.isEmpty ? "none" : values.joined(separator: "; ")) + "."
         let turn = Turn(dataRoot: dataRoot, session: pane.session).with(\.envelope, .personOnMac("mac_ui:pane.send"))
-        guard try await engine.interactions.startTurn(words, pane.session, true, turn) else {
+        guard try await engine.interactions.startTurn(words, pane.session, true, turn, inHand: await engine.told(inHand, in: pane.session)) else {
             throw PartCallError(code: "send_not_started", message: "The pane's values could not be sent just now; nothing was sent.")
         }
         return FaceActOutcome(words: "Sent.", effects: .known, accepted: true)
     }
 
-    func publish(_ key: String, moved: Bool = false, readmit: Bool = false) async {
-        guard let pane = held[key], let drawn = try? shown(pane), moved || readmit || drawn != pane.publishedFrom else { return }
+    func publish(_ showing: Showing, moved: Bool = false, readmit: Bool = false) async {
+        let key = showing.key
+        guard let pane = holding(showing), let drawn = try? shown(pane) else { return }
+        let line = Self.line(pane, drawn, at: Date())
+        guard moved || readmit && pane.showing.state.live || drawn != pane.publishedFrom || line != pane.line else { return }
         let gate = admitting[key] ?? LatestRead()
         admitting[key] = gate
         var committed: Pane?
-        _ = await gate.readPublishing({ await admitted(drawn, in: pane) }, publishIf: { face in
-            guard var current = held[key], current.instanceID == pane.instanceID, current.shown == pane.shown,
-                  (try? shown(current)) == drawn, moved || face != current.published else { return false }
-            current.published = face
+        _ = await gate.readPublishing({
+            let seen = await admitted(drawn, in: pane)
+            keepAdmitted(seen)
+            return seen
+        }, publishIf: { seen in
+            guard var current = holding(showing), (try? shown(current)) == drawn,
+                  moved || seen.published != current.published || line != current.line else { return false }
+            if let name = current.pointed, seen.published?.holds(about: name) != true { current.pointed = nil }
+            current.published = seen.published
             current.publishedFrom = drawn
+            current.line = line
             held[key] = current
             committed = current
             return true
         })
         guard let current = committed, let face = current.published else { return }
-        await pages.publishTransient(page: key, subject: current.id, version: current.shown, face: face, levers: Self.levers(current),
-                                     presentingTurn: current.presentingTurn, leaving: current.leaving, glass: current.glass)
+        draw(current)
+        await pages.publishTransient(page: key, subject: current.id, version: showing.id, face: face, levers: Self.levers(current),
+                                     presentingTurn: current.showing.turn, leaving: current.leaving, glass: current.glass,
+                                     host: current.showing.state.host, line: line)
+        guard holding(showing) == nil else { return await turned(showing) }
+        await pages.retireTransient(page: key, version: showing.id)
+        if let newer = held[key] { await publish(newer.showing, moved: true) }
     }
 
     static func drawn(_ pane: Pane) throws -> PartFace {
+        if var owned = pane.owned {
+            owned = PartFace(title: pane.title, line: owned.line, tone: owned.tone, sections: owned.sections, detail: owned.detail, columns: owned.columns)
+            return owned
+        }
         do {
             let face = try PartFace.decode(pane.packet.objectValue?["face"] ?? .null)
             let keys = try PartFace.Keys(packet: keyed(pane.packet, action: setter))
-            let bound = try face.bound(to: keys, levers: levers(pane)).binding(reads: pane.faceReads).traced(after: pane.published)
-            return PartFace(title: pane.title, line: bound.line, sections: bound.sections, detail: bound.detail, opened: bound.opened, columns: bound.columns)
+            let bound = try face.bound(to: keys, levers: levers(pane, face: face)).binding(reads: pane.faceReads).traced(after: pane.published)
+            var drawn = PartFace(title: pane.title, line: bound.line, tone: bound.tone, sections: bound.sections, detail: bound.detail, opened: bound.opened, columns: bound.columns)
+            drawn.named = bound.named?.filter { $0.field == "line" }
+            return drawn
         } catch { throw refusal(error).failure }
     }
 
-    static func levers(_ pane: Pane) -> [PartFace.Section] {
-        let args: [String: PartFace.Value] = ["session": .string(pane.session), "pane": .string(pane.id)]
-        let send: [PartFace.Action] = sends(pane)
+    static func levers(_ pane: Pane, face: PartFace? = nil) -> [PartFace.Section] {
+        guard pane.session != shelf else { return [] }
+        let args: [String: PartFace.Value] = ["session": .string(pane.session), "pane": .string(pane.id), "shown": .string(pane.showing.id)]
+        let close = PartFace.Action(id: "pane.close", label: "Close", doors: ["mac"], call: .init("pane.close", args))
+        guard pane.showing.state.live else {
+            return [.init(id: "pane-controls", style: .note, rows: [.init(id: leverRow, title: pane.title, actions: [close])])]
+        }
+        let send: [PartFace.Action] = sends(pane, face: face)
             ? [.init(id: "pane.send", label: "Send", role: .primary, doors: ["mac"], call: .init("pane.send", args))] : []
-        return [.init(id: "pane-controls", style: .note, rows: [.init(id: leverRow, title: pane.title, actions: send + [
-            .init(id: "pane.keep", label: "Keep", role: send.isEmpty ? .primary : nil, doors: ["mac"], call: .init("pane.keep", args),
-                  unavailable: unkept(pane)?.why),
-            .init(id: "pane.close", label: "Close", doors: ["mac"], call: .init("pane.close", args.merging(["shown": .string(pane.shown)]) { _, new in new })),
-        ])])]
+        let keep: [PartFace.Action] = pane.piece != nil ? []
+            : [.init(id: "pane.keep", label: "Keep", role: send.isEmpty ? .primary : nil, doors: ["mac"], call: .init("pane.keep", args),
+                     unavailable: unkept(pane)?.why)]
+        return [.init(id: "pane-controls", style: .note, rows: [.init(id: leverRow, title: pane.title, actions: send + keep + (pane.showing.state == .home && pane.showing.rowed || pane.showing.state.host == .card ? [.init(id: "pane.out", label: "Take out", doors: ["mac"], call: .init("pane.out", args))] : []) + [close])])]
     }
 
     static func unkept(_ pane: Pane) -> (code: String, why: String)? {
+        if pane.subject != nil { return ("keep_is_a_view", "it is a view of something that is kept where it lives") }
         if let failure = pane.failure { return ("face_failing", "its face is failing (\(failure)); it is kept once it draws") }
-        guard let face = try? PartFace.decode(pane.packet.objectValue?["face"] ?? .null),
-              let keys = try? PartFace.Keys(packet: keyed(pane.packet, action: setter)),
-              let resolved = try? face.bound(to: keys, levers: []).binding(reads: pane.faceReads) else { return nil }
-        guard !resolved.sources.isEmpty else { return nil }
-        return ("keep_has_sources", "it shows a file, picture, movie, page or Make piece, which only a live pane holds, so a kept page could not show it")
+        guard pane.reads.values.contains(where: { TurnRecord.names($0.action) }) else { return nil }
+        return ("follows_a_turn", "it follows one turn, which ends")
     }
 
-    static func sends(_ pane: Pane) -> Bool {
-        guard let face = try? PartFace.decode(pane.packet.objectValue?["face"] ?? .null) else { return false }
-        return !readings(face).isEmpty || !face.asked.isEmpty
+    static func sends(_ pane: Pane, face: PartFace? = nil) -> Bool {
+        guard let face = face ?? (try? PartFace.decode(pane.packet.objectValue?["face"] ?? .null)) else { return false }
+        return face.sections.contains { section in
+            if section.allRows.contains(where: { $0.control != nil }) { return true }
+            guard let block = section.block, block.kind == "form" else { return false }
+            return block.fields?.contains { $0.kind != "secret" } == true
+        } || !face.asked.isEmpty
     }
 
     static func absent(_ id: String) -> PartCallError {
@@ -451,7 +369,8 @@ public actor ConversationPanes {
                 + "refused, its faults are in that call's result. Pass face or code to show one.")
     }
 
-    static let gone = PartCallError(code: "stale_row", message: "This pane changed or closed; nothing changed. Read it again.")
+    static let gone = PartCallError(code: "stale_row", message: "This pane changed or closed; nothing changed.")
+    static let replaced = PartCallError(code: "pane_replaced", message: "This pane was shown again after you saw it; nothing changed. Look again.")
 
     static func refusal(_ error: any Error) -> Refused {
         if let refused = error as? Refused { return refused }

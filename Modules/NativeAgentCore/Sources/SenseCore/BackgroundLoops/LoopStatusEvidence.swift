@@ -116,6 +116,8 @@ public struct LoopStatus: Sendable, Equatable {
     public let waitingOn: String?
     public let eventListener: LoopEventListenerHealth?
 
+    public static func overdueTolerance(period: TimeInterval) -> TimeInterval { max(period / 2, 60) }
+
     public let lastOutcome: LoopTickOutcome?
     public var lastResult: String? { lastOutcome?.statusText }
 

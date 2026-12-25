@@ -11,13 +11,9 @@ struct MacChatOtherSessionsBanner: View {
         let movements = appModel.turnSessionsFace?.movements(outside: sessionID) ?? []
         TurnElsewhereLine(
             movements: movements,
-            agentName: appModel.agentDisplayName,
             open: onGoTo ?? { session in
-                Task { @MainActor in
-                    await appModel.selectChatSession(id: session)
-                    guard appModel.activeChatSessionId == session else { return }
-                    ApplicationLifetime.shared.request(.sidebar(.chat))
-                }
+                appModel.openConversation(session)
+                ApplicationLifetime.shared.request(.sidebar(.chat))
             },
             stop: { session in appModel.stopTurn(movements.first { $0.identity.sessionId == session }?.identity.turnId, in: session) }
         )

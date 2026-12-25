@@ -6,7 +6,7 @@ import Synchronization
 // Blueprint: | `ProviderWire.swift` | Provider HTTP byte transfer, request receipts and response lifetime |
 
 public struct ProviderHTTPBytes: AsyncSequence, Sendable {
-    public typealias Element = UInt8
+    public typealias Element = Data
     public let task: URLSessionDataTask
     private let chunks: AsyncThrowingStream<Data, Error>
     private let completeTransfer: @Sendable () -> Void
@@ -23,23 +23,7 @@ public struct ProviderHTTPBytes: AsyncSequence, Sendable {
     public func complete() { completeTransfer() }
     public func cancel() { cancelTransfer() }
 
-    public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(chunks: chunks.makeAsyncIterator()) }
-
-    public struct AsyncIterator: AsyncIteratorProtocol {
-        fileprivate var chunks: AsyncThrowingStream<Data, Error>.Iterator
-        private var chunk: Data.Iterator?
-
-        fileprivate init(chunks: AsyncThrowingStream<Data, Error>.Iterator) { self.chunks = chunks }
-
-        public mutating func next() async throws -> UInt8? {
-            try Task.checkCancellation()
-            while true {
-                if let byte = chunk?.next() { return byte }
-                guard let data = try await chunks.next(isolation: #isolation) else { return nil }
-                chunk = data.makeIterator()
-            }
-        }
-    }
+    public func makeAsyncIterator() -> AsyncThrowingStream<Data, Error>.Iterator { chunks.makeAsyncIterator() }
 }
 
 private final class ProviderHTTPTransfer: NSObject, URLSessionDataDelegate, Sendable {
@@ -189,24 +173,21 @@ private final class ProviderHTTPTransfer: NSObject, URLSessionDataDelegate, Send
 }
 
 public enum ProviderWire {
+    static func requiresNetworkPath(_ address: URL?) -> Bool {
+        guard let host = address?.host else { return false }
+        return !NetworkAddress.loopback(host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")))
+    }
+
     public static func open(_ session: URLSession, _ request: URLRequest, call: LLMCall, authorize: (@Sendable () throws -> Void)? = nil) async throws
         -> (ProviderHTTPBytes, URLResponse) {
-        let requiresNetworkPath = !["localhost", "127.0.0.1", "::1", "[::1]"].contains(request.url?.host?.lowercased() ?? "")
-        if requiresNetworkPath {
-            await waiting(on: "network path", detail: "Waiting for this Mac's network", call: call)
-            try await NetworkSense.returns()
-        }
         try Task.checkCancellation()
         var request = request
         request.timeoutInterval = .infinity
-        let label = call.admission.map { ProviderRouter.displayName(for: $0.provider) } ?? request.url?.host ?? "provider"
-        await waiting(on: "provider response", detail: "Waiting on \(label)", call: call)
-        try Task.checkCancellation()
         try authorize?()
         let requestID = UUID().uuidString.lowercased()
         let pair = AsyncThrowingStream<Data, Error>.makeStream()
         let task = session.dataTask(with: request)
-        let transfer = ProviderHTTPTransfer(task: task, body: pair.continuation, call: call, requestID: requestID, what: "\(label)'s answer")
+        let transfer = ProviderHTTPTransfer(task: task, body: pair.continuation, call: call, requestID: requestID, what: "the model's answer")
         task.delegate = transfer
         pair.continuation.onTermination = { [weak transfer] ending in
             if case .cancelled = ending { transfer?.finish(error: CancellationError(), cancel: true) }
@@ -215,7 +196,8 @@ public enum ProviderWire {
         TurnTraceBus.fireFromContext(kind: "provider.httpRequestStarted", surface: call.surface,
             payload: .object(["request": .string(requestID), "requestBodyBytes": .int(Int64(request.httpBody?.count ?? 0))]), turn: call.turn)
         call.sentCredential?.sending(request)
-        let response = try await transfer.open(requiresNetworkPath: requiresNetworkPath)
+        LLMCallTraceRecorder.requestRecorded?.withLock { $0.requestID = requestID }
+        let response = try await transfer.open(requiresNetworkPath: requiresNetworkPath(request.url))
         call.lifetime.response?(response)
         call.lifetime.activity?()
         return (ProviderHTTPBytes(task: task, chunks: pair.stream, complete: {
@@ -225,12 +207,9 @@ public enum ProviderWire {
         }), response)
     }
 
-    static func waiting(on reason: String, detail: String, call: LLMCall) async {
-        let since = Date()
-        let clock = DateFormatter()
-        clock.dateFormat = "HH:mm"
-        await status(kind: "provider.waiting", detail: "\(detail) since \(clock.string(from: since))",
-            facts: ["on": .string(reason), "since": .string(ISO8601DateFormatter().string(from: since))], call: call)
+    static func credits(_ notice: String, call: LLMCall) async {
+        TurnTraceBus.fireFromContext(kind: "provider.credits", surface: call.surface, payload: .object(["detail": .string(notice)]), turn: call.turn)
+        if call.surface == "chat" || call.surface == "ios" { await call.lifetime.status?("provider.credits", notice) }
     }
 
     static func status(kind: String, detail: String, facts: [String: JSONValue], call: LLMCall) async {

@@ -33,6 +33,7 @@ extension View {
             .padding(.horizontal, inset)
             .frame(maxWidth: TodayMetrics.contentWidth, alignment: alignment)
             .frame(maxWidth: .infinity)
+            .inPageRoom()
     }
 }
 
@@ -263,6 +264,7 @@ enum NativeAgentShellLayout {
     static let titleBarInset: CGFloat = 28
     static let columnHeaderTopInset = NativeAgentSpacing.sm
     static let columnHeaderMinHeight: CGFloat = 28
+    static let minimumChatWidth: CGFloat = 320
     static let conversationsWidth: CGFloat = 288
     static let conversationsInset = NativeAgentSpacing.md
     static let listRowHeight = railItemHeight
@@ -286,8 +288,6 @@ enum NativeAgentShellLayout {
     static let blurbWidth: CGFloat = 460
     static let avatarSize: CGFloat = 30
     static let avatarLargeSize = sendButtonSize
-    static let orbSize: CGFloat = 64
-    static let orbMarkSize: CGFloat = 52
     static let tourRailWidth: CGFloat = 180
     static let tourRailRowHeight: CGFloat = 30
     static let plateGap = NativeAgentSpacing.sm

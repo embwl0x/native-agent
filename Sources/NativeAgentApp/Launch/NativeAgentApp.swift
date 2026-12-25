@@ -13,85 +13,47 @@ import NativeAgentShared
 import NativeAgentCore
 import OSLog
 @_exported import BodyRuntime
-// Blueprint: | `NativeAgentApp.swift` | App lifecycle, runtime composition and clean system delivery-repair births |
+// Blueprint: | `NativeAgentApp.swift` | App lifecycle, runtime composition and release of what is held for the user at launch, when the network returns and when a door changes |
 
 @MainActor
-final class NativeAgentHotkeyBootstrap {
-    static let shared = NativeAgentHotkeyBootstrap()
-
-    private let voice = VoiceInputCapture.forChat()
-    private var voiceTurn: GlobalHotkeyVoiceTurn?
-    private var wakeObserverToken: NSObjectProtocol?
-
-    func start(appModel: AppModel) {
+enum NativeAgentHotkeyBootstrap {
+    static func start(appModel: AppModel) {
         ShotgunController.shared.attach(appModel: appModel)
         PointerAsk.shared.attach(appModel: appModel)
         let hotkeyManager = GlobalHotkey.shared
-        let voice = self.voice
-        let voiceTurn: GlobalHotkeyVoiceTurn
-        if let existing = self.voiceTurn {
-            voiceTurn = existing
-        } else {
-            voiceTurn = GlobalHotkeyVoiceTurn(
-                requestPermission: { await voice.requestPermission() },
-                isVoiceHoldCurrent: { hotkeyManager.isVoiceHoldCurrent() },
-                beginCapture: {
-                    voice.startListening()
-                    return voice.isListening
-                        ? nil
-                        : (voice.errorMessage ?? "Voice capture could not start.")
-                },
-                stopCapture: { await voice.stopListeningResult() },
-                discardCapture: { voice.discardListening() },
-                submitTurn: { transcript in
-                    let shown = (try? BodyFacePresentation.current(model: appModel))?.scene?.selectedSession
-                    return await appModel.sendChat(transcript, attachments: voice.attachment.map { [$0] } ?? [], sessionId: shown)
-                },
-                reportUnavailable: { message in
-                    appModel.statusText = "Voice input unavailable: \(message)"
-                    NativeAgentNotifications.post(title: "Voice input unavailable", body: message)
-                },
-                reportRejectedTurn: { message in
-                    appModel.statusText = "Voice message was not sent: \(message)"
-                    NativeAgentNotifications.post(title: "Voice message was not sent", body: message)
-                }
-            )
-            self.voiceTurn = voiceTurn
-        }
-        hotkeyManager.onOpenWindow = {
-            Task { @MainActor in
-                ApplicationLifetime.shared.request(.sidebar(.chat))
+        let unsent = appModel.engine.unsentSpeech
+        let voiceTurn = GlobalHotkeyVoiceTurn(
+            destination: {
+                (try? BodyFacePresentation.current(model: appModel))?.scene?.selectedSession ?? appModel.engine.selectedConversationID
+            },
+            capture: { VoiceInputCapture.forChat() },
+            prepare: { [openings = appModel.engine.openings] words, session in await openings.hold(words, in: session, surface: "chat") },
+            send: { said in
+                try await unsent.send(said.words, clip: BodyFaceVoice.faceAttachment(said.clip), id: said.id, session: said.session)
+            },
+            keepUnsent: { said, reason in
+                var clip: FaceAttachment?
+                var reason = reason
+                do { clip = try await BodyFaceVoice.faceAttachment(said.clip) }
+                catch { reason += " The recording could not be kept: \(error.localizedDescription)" }
+                await unsent.keep(said.words, clip: clip, id: said.id, session: said.session, reason: reason)
+            },
+            report: { message in
+                appModel.statusText = message
+                NativeAgentNotifications.post(title: "Push to talk", body: message)
+            }
+        )
+        Task { [engine = appModel.engine] in
+            for await isHeld in Observations({ MicrophoneFloor.shared.isHeld }) {
+                await engine.face.post(MicrophoneFace(isHeld: isHeld), at: .microphone)
             }
         }
-        hotkeyManager.onVoiceStart = {
-            Task { @MainActor in
-                _ = await voiceTurn.beginVoiceTurn()
-            }
-        }
-        hotkeyManager.onVoiceEnd = {
-            Task { @MainActor in
-                _ = await voiceTurn.endVoiceTurn()
-            }
-        }
+        hotkeyManager.onOpenWindow = { AppDelegate.requestFaceWindowIfInstalled(destination: .chat, summon: true) }
+        hotkeyManager.onVoiceStart = { voiceTurn.beginVoiceTurn() }
+        hotkeyManager.onVoiceEnd = { voiceTurn.endVoiceTurn() }
         hotkeyManager.onVoiceCancel = { voiceTurn.cancelVoiceTurn() }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            let defaults = UserDefaults.standard
-            let enabled = defaults.object(forKey: "globalHotkeyEnabled") as? Bool ?? true
-            hotkeyManager.setEnabled(enabled)
-        }
-
-        if let wakeObserverToken {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserverToken)
-        }
-        let wakeThrottle = WakeResetThrottle()
-        wakeObserverToken = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification,
-            object: nil,
-            queue: .main
-        ) { _ in
-            wakeThrottle.handleWake()
-        }
+        hotkeyManager.setEnabled(UserDefaults.standard.object(forKey: "globalHotkeyEnabled") as? Bool ?? true)
     }
 }
 
@@ -114,8 +76,8 @@ enum NativeAgentAppMain {
         _ = SystemPermissionPreflight.grantedAtLaunch
         _ = NSApplication.shared
         guard AppDelegate.claimSingleAppInstance() else { return }
-        let dataRoot = PersistenceCore.defaultDataRoot()
-        NativeAgentEngine.installRuntimeObservationsAtLaunch(dataRoot: dataRoot)
+        if InstallPaths.isPassing(bundle: Bundle.main.bundleURL) { return MoveIn.run() }
+        MoveIn.ejectWhereItCameFrom()
         NativeAgentApp.main()
     }
 }
@@ -151,11 +113,10 @@ struct AppBackgroundWorkHost: EngineBackgroundWorkHost {
     func makeCompletionSender(
         dataRoot: URL,
         silentTelegram: Bool,
-        requestedResultDeliveryID: String?,
         authorizeTelegramReply: @escaping @Sendable (TelegramConfig, Int) -> Bool
     ) -> any AgentBridgeCompletionSending {
         EngineAgentBridgeCompletionSender(engine: { .live }, router: { .shared }, dataRoot: dataRoot, silentTelegram: silentTelegram,
-            requestedResultDeliveryID: requestedResultDeliveryID, authorizeTelegramReply: authorizeTelegramReply)
+            authorizeTelegramReply: authorizeTelegramReply)
     }
 
     var speechPermission: SpeechPermissionSnapshot {
@@ -173,8 +134,6 @@ struct AppBackgroundWorkHost: EngineBackgroundWorkHost {
             settingsLink: SystemPermissionPreflight.settingsURL(for: .speechRecognition)?.absoluteString)
     }
 
-    var voiceName: String { AgentVoice.live.name }
-    var agentSubject: String { AgentVoice.live.subject }
 
 }
 
@@ -196,9 +155,11 @@ struct NativeAgentApp: App {
             dataRoot: dataRoot,
             currentVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "",
             resources: Bundle.main.resourceURL,
+            rootInUse: AppDelegate.presentRootInUse,
             publicReleaseUnavailable: AppDelegate.presentPublicReleaseDataRootError,
-            backupRestoreUnavailable: AppDelegate.presentBackupRestoreError,
-            confirmMissingRoots: AppDelegate.confirmLaunchWithMissingRoots
+            dataUnavailable: AppDelegate.presentDataUnavailable,
+            confirmMissingRoots: AppDelegate.confirmLaunchWithMissingRoots,
+            rootStands: { AppDelegate.beginFaceProcess(dataRoot: dataRoot) }
         ), !Task.isCancelled else { return false }
         SensesAssembly.install(dataRoot: dataRoot)
         let appModel = AppModel()
@@ -212,7 +173,7 @@ struct NativeAgentApp: App {
         if let authority = AppActions.faceAuthority(host: AppQuietSettingsHost(appModel)) { await appModel.engine.pages.marks(authority) }
         guard !Task.isCancelled else { return false }
         do {
-            try AppDelegate.installFaceProcess(dataRoot: dataRoot, source: appModel.engine.face,
+            try AppDelegate.joinFaceProcess(source: appModel.engine.face,
                 handler: appModel.engine.faceActs, services: settingsActs)
         } catch {
             appModel.setFailureStatus(error, action: "install the window process owner")
@@ -225,48 +186,52 @@ struct NativeAgentApp: App {
 
         ApplicationLifetime.shared.appModel = appModel
         ModuleLog.app("[launch] body ready")
-        AppDelegate.requestInitialFaceWindow()
+        if AppDelegate.windowIsWanted { AppDelegate.requestInitialFaceWindow() }
         return true
     }
 
     var body: some Scene {
 
         MenuBarExtra("NativeAgent", systemImage: "brain.head.profile") {
+            if let appModel = coordinator.appModel { MenuBarAskItems(appModel: appModel) }
             MenuBarOpenButton()
-            Button("Refresh status", systemImage: "arrow.clockwise") {
-                Task { await coordinator.appModel?.refreshAll() }
-            }
-            .disabled(coordinator.appModel == nil)
             Divider()
-            Button("Run health checks", systemImage: "stethoscope") {
-                Task {
-                    guard let appModel = coordinator.appModel else { return }
-                    await appModel.runDoctor(repair: false)
-                    NativeAgentNotifications.post(title: "NativeAgent health checks", body: appModel.statusText)
+            Menu("Maintenance", systemImage: "wrench.and.screwdriver") {
+                Button("Refresh status", systemImage: "arrow.clockwise") {
+                    Task { await coordinator.appModel?.refreshAll() }
+                }
+                .disabled(coordinator.appModel == nil)
+                Button("Run health checks", systemImage: "stethoscope") {
+                    Task {
+                        guard let appModel = coordinator.appModel else { return }
+                        do {
+                            try await appModel.runDoctor(repair: false)
+                            NativeAgentNotifications.post(title: "NativeAgent health checks", body: "Health checks finished")
+                        } catch is CancellationError {
+                            return
+                        } catch {
+                            NativeAgentNotifications.post(title: "NativeAgent health checks",
+                                body: UserFacingError.message(error, action: "run the health checks"))
+                        }
+                    }
+                }
+                .disabled(coordinator.appModel == nil)
+                Button("Show browser window", systemImage: "safari") {
+                    BrowserWindowController.shared.showWindow()
+                }
+                .disabled(coordinator.appModel == nil)
+                Divider()
+                Button("Restart app", systemImage: "arrow.triangle.2.circlepath") {
+                    AppRelaunch.relaunchApp(
+                        terminate: AppDelegate.terminateFromRunLoop,
+                        onSpawnFailure: {
+                            ModuleLog.app("[relaunch] failed to spawn relaunch helper for %@: %@", Bundle.main.bundlePath, "\($0)")
+                        })
                 }
             }
-            .disabled(coordinator.appModel == nil)
-            Button("Show browser window", systemImage: "safari") {
-                BrowserWindowController.shared.showWindow()
-            }
-            .disabled(coordinator.appModel == nil)
-            Divider()
-            Button("Restart app", systemImage: "arrow.triangle.2.circlepath") {
-                AppRelaunch.relaunchApp(
-                    terminate: AppDelegate.terminateFromRunLoop,
-                    onSpawnFailure: {
-                        ModuleLog.app("[relaunch] failed to spawn relaunch helper for %@: %@", Bundle.main.bundlePath, "\($0)")
-                    })
-            }
-            Divider()
             if let appModel = coordinator.appModel {
                 Text(MenuBarStatusPresentation.line(statusText: appModel.statusText,
                     health: appModel.face.slot(.counts).select("health", as: CountsFace.self) { $0?.statuses.health }))
-                let waiting = appModel.face.slot(.counts).select("deskWaiting.menuBar", as: CountsFace.self) { face -> Int? in
-                    guard let count = face?.deskWaiting, count.isAvailable else { return nil }
-                    return count.value
-                }
-                if let waiting, waiting > 0 { Text("\(waiting) waiting on you") }
             }
         }
 
@@ -315,7 +280,7 @@ private struct ActivityCaptureMenuBarContent: View {
             Task { await appModel.engine.activityWatch.setCaptureEnabled(false) }
         }
         Button("Activity settings…", systemImage: "gear") {
-            SettingsLink.open(.trust)
+            SettingsLink.open(.trust, tab: "trust.activity_capture")
         }
     }
 }
@@ -340,6 +305,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         didReceive response: UNNotificationResponse
     ) async {
         let action = NativeAgentNotificationActions.Response(response)
+        await NativeAgentNotificationActions.noteOpened(action)
+        if let reply = action.typed() {
+            return await BannerReplies.shared.take(reply) { try await ApplicationLifetime.shared.prepare(quietly: true) }
+        }
         do {
             try await ApplicationLifetime.shared.prepare()
             if action.action == UNNotificationDefaultActionIdentifier { try await Self.waitForInitialFaceWindow() }
@@ -423,10 +392,12 @@ extension ClaudeBridgeRuntime {
 
 extension AttentionRouter {
     static let shared: AttentionRouter = {
-        let router = AttentionRouter(delivery: .engineDelivery(phone: { note, userInfo in
-            try await NativeAgentEngine.liveDeviceSync.relay.sendNotification(title: note.title, subtitle: note.subtitle, body: note.message,
-                userInfo: userInfo)
-        }))
+        let router = AttentionRouter(delivery: .engineDelivery(phone: { userInfo in
+            try await NativeAgentEngine.liveDeviceSync.relay.sendNotification(userInfo: userInfo)
+        }, isOnPhone: { NativeAgentEngine.liveDeviceSync.isShowing($0) },
+           phoneTouched: { NativeAgentEngine.liveDeviceSync.phoneTouched },
+           phoneReturned: { NativeAgentEngine.liveDeviceSync.phoneReturned },
+           withdraw: { try await NativeAgentEngine.liveDeviceSync.tellPhone($0) }))
         let root = PersistenceCore.defaultDataRoot()
         let doors = EventDeadlinePhysiology.storeAndFileEvents(paths: [
             root.appendingPathComponent("notifications/push_tokens.json"), root.appendingPathComponent("paired_phones.json"),
@@ -436,28 +407,26 @@ extension AttentionRouter {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask { await router.watch() }
                 group.addTask {
-                    await releaseDelivery("launch", root: root, router: router)
+                    await releaseDelivery("launch", router: router)
                     guard !Task.isCancelled else { return }
                     for await up in NetworkSense.changes where up {
                         guard !Task.isCancelled else { return }
-                        await releaseDelivery("network", root: root, router: router)
+                        await releaseDelivery("network", router: router)
                     }
                 }
                 group.addTask {
                     var previous: JSONValue?
-                    do { previous = try await readDeliveryConfiguration(root) }
-                    catch { await recordDeliveryFailure("configuration", operation: "attention.delivery.configuration",
-                                                       cause: error.localizedDescription, root: root) }
+                    do { previous = try await deliveryConfiguration(root) }
+                    catch { logDeliveryFailure("configuration", error) }
                     for await _ in doors {
                         guard !Task.isCancelled else { return }
                         do {
-                            let current = try await readDeliveryConfiguration(root)
+                            let current = try await deliveryConfiguration(root)
                             guard current != previous else { continue }
                             previous = current
-                            await releaseDelivery("configuration", root: root, router: router)
+                            await releaseDelivery("configuration", router: router)
                         } catch is CancellationError { return }
-                        catch { await recordDeliveryFailure("configuration", operation: "attention.delivery.configuration",
-                                                           cause: error.localizedDescription, root: root) }
+                        catch { logDeliveryFailure("configuration", error) }
                     }
                 }
                 await group.waitForAll()
@@ -466,39 +435,18 @@ extension AttentionRouter {
         return router
     }()
 
-    @concurrent nonisolated private static func releaseDelivery(_ phase: String, root: URL, router: AttentionRouter) async {
-        do {
-            _ = try await AttentionRouter.release(dataRoot: root, router: router, retrying: true)
-            await RepairOwed.settle(root, operation: "attention.delivery.release",
-                                   evidence: .init(source: "attention.delivery", id: UUID().uuidString.lowercased())).value
-        } catch is CancellationError { return }
-        catch { await recordDeliveryFailure(phase, operation: "attention.delivery.release", cause: error.localizedDescription, root: root) }
+    @concurrent nonisolated private static func releaseDelivery(_ phase: String, router: AttentionRouter) async {
+        do { _ = try await router.release(retrying: true) }
+        catch is CancellationError { return }
+        catch { logDeliveryFailure(phase, error) }
     }
 
-    @concurrent nonisolated private static func readDeliveryConfiguration(_ root: URL) async throws -> JSONValue {
-        let configuration = try deliveryConfiguration(root)
-        await RepairOwed.settle(root, operation: "attention.delivery.configuration",
-                               evidence: .init(source: "attention.delivery.configuration", id: UUID().uuidString.lowercased())).value
-        return configuration
+    nonisolated private static func logDeliveryFailure(_ phase: String, _ error: any Error) {
+        ModuleLog.app("[delivery] what was held was not released on %@; it stays held on its own row: %@", phase,
+                      TurnSecretRedactor.redactDisplayText(error.localizedDescription))
     }
 
-    @concurrent nonisolated private static func recordDeliveryFailure(_ phase: String, operation: String, cause: String, root: URL) async {
-        let owner = "attention.delivery"
-        let words = "Delivery failed during " + phase + "; effects are unknown. Delivery remains owed: "
-            + TurnSecretRedactor.redactDisplayText(cause)
-            + ". Inspect the named door or experience store and reconcile unknown deliveries before sending again."
-        let id = "attention.delivery." + phase + ":" + UUID().uuidString.lowercased()
-        let face = Experience.Face(words: words, artifacts: [],
-                                   row: .init(id: id, title: "Delivery needs repair", detail: words, tone: .failed), from: owner)
-        let failed = Experience(id: id, kind: .message, cause: ["attention.delivery." + phase],
-            face: face, addressedTo: ["person", "self"], owes: ["repair": .init(to: "self")],
-            claims: RepairDebt(owner: owner, operation: operation, lever: words).claims
-                + [.init(claim: "Delivery attempt failed; effects unknown.", evidence: [])], steeredBy: [])
-        await ExperienceStore.record(root, "repair:" + operation,
-            [.repair(.owe(.init(debt: failed, operation: operation, owner: owner, met: nil)))]).value
-    }
-
-    private static func deliveryConfiguration(_ root: URL) throws -> JSONValue {
+    @concurrent nonisolated private static func deliveryConfiguration(_ root: URL) async throws -> JSONValue {
         func read(_ path: String) throws -> JSONValue {
             do { return try JSONValue.parse(Data(contentsOf: root.appendingPathComponent(path))) }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile { return .null }

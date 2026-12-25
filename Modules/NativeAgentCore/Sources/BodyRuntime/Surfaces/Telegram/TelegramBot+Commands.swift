@@ -19,7 +19,6 @@ extension TelegramBot {
     ) async throws -> TelegramSlashDispatchOutcome {
         let args = command.args
         let deps = completenessDeps
-        let surface = "telegram"
         var afterReplySent: (@Sendable () -> Void)?
         let reply = try await { () async throws -> String? in
         switch command.definition.handler {
@@ -52,12 +51,7 @@ extension TelegramBot {
         case .persona:
             let store = TelegramSessionStore(dataRoot: dataRoot)
             let persona = args.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            if persona.isEmpty {
-                let current = store.persona() ?? "NativeAgent"
-                return "Persona: \(current)"
-            }
-            let saved = try await store.setPersona(destination: destination, persona: persona)
-            return "Persona set to \(saved) for all conversations."
+            return try await store.personaCommand(destination: destination, name: persona)
         case .remember, .note:
             return await memoryCommandReply(command: command.definition.name, args: args, turn: turn)
         case .scratch:
@@ -75,34 +69,33 @@ extension TelegramBot {
             """
         case .provider:
             guard let routing = deps?.routing else { return nil }
-            let menu = try await routing.modelMenuForSurface(surface)
+            let menu = try await routing.chatModelMenu()
             return menu.currentProvider
 
         case .model:
             guard let routing = deps?.routing else { return nil }
-            let menu = try await routing.modelMenuForSurface(surface)
+            let menu = try await routing.chatModelMenu()
             let decision: TelegramModelPickerDecision
             do { decision = try await modelPicker("command", menu: menu, args: args, turn: turn) }
-            catch { return "Telegram model picker failed: \(error.localizedDescription)" }
+            catch { return "I couldn't open the Chat model picker. \(error.localizedDescription)" }
             do {
                 if let selection = decision.selection {
                     try Task.checkCancellation()
                     try await routing.saveModelSelection(
-                        surface: surface,
-                        provider: selection.providerId,
+                        provider: selection.providerId ?? menu.currentProvider,
                         model: selection.modelId, turn: turn
                     )
                 }
                 return [decision.reply, menu.catalogIssues.isEmpty ? nil : menu.catalogIssues].compactMap { $0 }.joined(separator: "\n")
             } catch {
-                return "Failed to set Telegram model: \(error.localizedDescription)"
+                return "I couldn't set the Chat model. \(error.localizedDescription)"
             }
 
         case .think:
             guard let routing = deps?.routing else {
                 return "think_routing_unavailable: Think was not changed. Open Providers → Chat to check model routing."
             }
-            let capabilities = try await routing.modelMenuForSurface(surface).currentCapabilities
+            let capabilities = try await routing.chatModelMenu().currentCapabilities
             guard let efforts = capabilities.reasoningEfforts else {
                 return "think_capabilities_unavailable: The selected model's Think controls are unknown. Open Providers → Chat to check the selected model."
             }
@@ -115,15 +108,15 @@ extension TelegramBot {
             }
             let effort = arg.lowercased()
             do {
-                try await routing.saveModelConfig(surface: surface, key: "reasoning_effort", value: effort, turn: turn)
-                return "Think set to \(effort)"
+                try await routing.choose("thinking", .string(effort), turn)
+                return "Chat Think set to \(effort)"
             } catch {
                 return "think_save_failed: \(error.localizedDescription). Open Providers → Chat to check the saved Think level."
             }
 
         case .fast:
             guard let routing = deps?.routing else { return nil }
-            let capabilities = try await routing.modelMenuForSurface(surface).currentCapabilities
+            let capabilities = try await routing.chatModelMenu().currentCapabilities
             guard let supportsFast = capabilities.supportsFast else {
                 return "fast_capabilities_unavailable: The selected model's Fast control is unknown. Refresh models in Providers."
             }
@@ -133,18 +126,17 @@ extension TelegramBot {
             guard let arg = args.first?.lowercased(), ["on", "off"].contains(arg) else {
                 return "Usage: /fast <on|off>"
             }
-            let tier = arg == "on" ? "priority" : "default"
             do {
-                try await routing.saveModelConfig(surface: surface, key: "service_tier", value: tier, turn: turn)
-                return "Fast mode \(arg == "on" ? "enabled" : "disabled") for Telegram."
+                try await routing.choose("fast", .bool(arg == "on"), turn)
+                return "Fast mode \(arg == "on" ? "enabled" : "disabled") for Chat."
             } catch {
                 return "Failed to set Fast mode: \(error.localizedDescription)"
             }
 
         case .brain:
             guard let routing = deps?.routing else { return nil }
-            let menu = try await routing.modelMenuForSurface(surface)
-            return "Brain: \(menu.currentModel)@\(menu.currentProvider)"
+            let menu = try await routing.chatModelMenu()
+            return "Chat model: \(menu.currentModel)@\(menu.currentProvider)"
 
         case .help:
             do { return try await commandProjection().help }

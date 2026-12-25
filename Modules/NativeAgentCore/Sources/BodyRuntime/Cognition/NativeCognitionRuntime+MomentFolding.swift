@@ -41,7 +41,7 @@ extension NativeCognitionRuntime {
                 row = updated
             }
         } catch {
-            await noteMomentReadFailed(momentID, why: "The old fold progress could not be separated: \(error)")
+            noteMomentReadFailed(momentID, why: "The old fold progress could not be separated: \(error)")
             return false
         }
 
@@ -53,12 +53,12 @@ extension NativeCognitionRuntime {
             let begun = row.partProgress[part]?.sequence != nil
             if Task.isCancelled { return false }
             if part == .cares, !interpretation.validCareShares(turn: row.input?.turn) {
-                await noteMomentReadFailed(momentID, why: "A retained care share needs a nonzero move and an exact quote from the reply to the user.")
+                noteMomentReadFailed(momentID, why: "A retained care share needs a nonzero move and an exact quote from the reply to the user.")
                 saved = false
                 continue
             }
             if part == .caring, context.caring != nil, row.input?.turn?.turnId?.isEmpty != false {
-                await noteMomentReadFailed(momentID, why: "The caring appraisal has no heard turn identity.")
+                noteMomentReadFailed(momentID, why: "The caring appraisal has no heard turn identity.")
                 saved = false
                 continue
             }
@@ -79,7 +79,7 @@ extension NativeCognitionRuntime {
                     pending?.remove(seq)
                 } else { saved = false }
             } catch {
-                await noteMomentReadFailed(momentID, why: "The \(part.rawValue) fold could not settle: \(error)")
+                noteMomentReadFailed(momentID, why: "The \(part.rawValue) fold could not settle: \(error)")
                 saved = false
             }
         }
@@ -105,13 +105,15 @@ extension NativeCognitionRuntime {
             }
         }
         let steering = turn.flatMap { turn in turn.carriedSources.map { $0 + (turn.elevatedSources ?? []) } }
+        let untrusted = steering.map { $0.filter { !PeerDataTaint.ownerTrusts(dataRoot, $0) } }
         let mind = await substrate.foldTurn(
             context, record: record, incoming: turn?.asked, appraisal: appraisal,
             caring: part == .caring ? interpretation.caring : nil,
             cares: part == .cares ? interpretation.cares ?? [] : [],
-            appAuthored: interpretation.appAuthored, steering: steering, stamp: stamp, momentID: row.id)
+            appAuthored: interpretation.appAuthored,
+            untrusted: untrusted, stamp: stamp, momentID: row.id)
         if part == .affect, mind.saved { heardVector = mind.heard }
-        if part == .cares, mind.saved, context.careWakes.isEmpty, let heard = turn?.turnId, steering?.isEmpty == true {
+        if part == .cares, mind.saved, context.careWakes.isEmpty, let heard = turn?.turnId, untrusted?.isEmpty == true {
             do { try await substrate.touchOpenQuestions(heard: record.event, source: heard, epoch: context.mindEpoch, vector: heardVector) }
             catch { return false }
         }
@@ -126,34 +128,23 @@ extension NativeCognitionRuntime {
         return await foldBody(OrganismTurnFold(
             stamp: stamp, epoch: context.bodyEpoch, caring: mind.caring, caringWindow: mind.caringWindow,
             caringWhy: mind.caringWhy, reaction: reaction,
-            correctionConfidence: reaction != nil && mind.event.sourceClass == .userStated ? 0.03 : 0))
+            correctionConfidence: reaction != nil && mind.event.sourceClass == .userStated ? 0.03 : 0), heard: turn?.turnId)
     }
 
-    private func foldBody(_ fold: OrganismTurnFold) async -> Bool {
+    private func foldBody(_ fold: OrganismTurnFold, heard: String?) async -> Bool {
         guard !fold.isEmpty else { return true }
         let outcome = await organismKernel.foldTurn(fold)
-        let tenderness = { await self.organismKernel.snapshot().chemicalState.tenderness }
-        switch outcome {
-        case .refused:
-            if let reading = fold.caring {
-                await caringReceiptLog.amendReceipt(session: reading.session, turn: reading.turn,
-                                                       outcome: .refused, tendernessAfter: await tenderness())
-            }
-            return true
-        case .forgotten:
-            if let reading = fold.caring {
-                await caringReceiptLog.amendReceipt(session: reading.session, turn: reading.turn,
-                                                       outcome: .forgotten, tendernessAfter: await tenderness())
-            }
-            return true
-        case .alreadyLived:
-            break
-        case .lived(let caring):
-            if let caring, let reading = fold.caring {
-                await caringReceiptLog.amendReceipt(session: reading.session, turn: reading.turn,
-                                                       outcome: caring, tendernessAfter: await tenderness())
-            }
+        let (dose, persist): (OrganismCaringEventOutcome?, Bool) = switch outcome {
+        case .refused: (.refused, false)
+        case .forgotten: (.forgotten, false)
+        case .alreadyLived: (nil, true)
+        case .lived(let caring): (caring, true)
         }
+        if let dose, let reading = fold.caring, let heard {
+            await caringReceiptLog.amendReceipt(heard: heard, reading: reading, outcome: dose,
+                tendernessAfter: await organismKernel.snapshot().chemicalState.tenderness)
+        }
+        guard persist else { return true }
         bodyReadOrder.write { cachedBodyRead = nil }
         let saved = await persistOrganismContinuity(reason: "lived moment")
         await substrate.adoptRecentDoses(await organismKernel.recentDoses())
@@ -185,10 +176,7 @@ extension NativeCognitionRuntime {
                     careWakes: row.input?.turn?.isCareWake == true ? row.input?.turn?.careWakes ?? [] : [])
                 _ = await foldInsideDoor(context, momentID: row.id, eligible: cut.parts)
             } catch {
-                RepairOwed.owe(dataRoot, id: "moment-context:" + row.id, kind: .run,
-                    operation: "cognition.moment.context:" + row.id, owner: "memory/embedding",
-                    words: "This recorded moment's care context remains unavailable: \(error.localizedDescription)",
-                    tap: "Repair the embedding owner in Settings → Memory. Its completed shares will not be repeated.")
+                nativeLog("cognition: moment %@ is still to fold: %@", row.id, error.localizedDescription)
             }
         }
     }

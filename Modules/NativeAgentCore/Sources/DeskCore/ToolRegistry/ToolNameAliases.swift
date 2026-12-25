@@ -23,7 +23,7 @@ public enum ToolNameAliases {
     private static let foldedEntries: KeyValuePairs<String, String> = [
         "time_now": "time.now", "context_expand": "context.expand", "inner_state": "mind.inner_state",
         "agent_introspect": "agent.introspect",
-        "recent_trace_summary": "trace.recent",
+        "recent_trace_summary": "trace.recent", "trace_receipts": "trace.receipts", "trace_usage": "trace.usage", "trace_calls": "trace.calls",
         "desk_read": "desk.read", "desk_add_item": "desk.add", "desk_set_status": "desk.set_status", "desk_wait": "desk.wait",
         "desk_update_item": "desk.update", "desk_note": "desk.note", "desk_add_ref": "desk.add_ref",
         "desk_set_cadence": "desk.set_cadence", "desk_set_notify": "desk.set_notify", "desk_close": "desk.close",
@@ -84,11 +84,8 @@ public enum ToolNameAliases {
         "artifact_find": "artifact.find", "work_context": "work.context",
     ]
 
-    public static let retiredActions: [String: String] = ["mind.pin_concern": "mind.care"]
-
-    public static func currentAction(_ id: String) -> String {
-        let key = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return retiredActions[key] ?? key
+    public static func actionKey(_ id: String) -> String {
+        id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     public static let doorArgNames: [String: [String: String]] = [
@@ -99,13 +96,20 @@ public enum ToolNameAliases {
     ]
 
     public static let appDoorKeys: Set<String> = ["page", "item", "action", "args", "actions", "preview", "expected_version", "find", "script",
-                                                  "because", "step"]
+                                                  "because", "step", "say"]
     public static let stepLimit = 80
-    public static let appStepKeys: Set<String> = ["expect", "as", "cleanup"]
-    public static let appDeedKeys: Set<String> = ["then_say", "with"]
+    public static let retiredAppKeys: Set<String> = ["expect", "as", "cleanup", "then_say", "with"]
 
     public static let appReaderKeys: Set<String> = ["page", "item", "find"]
     public static let addressWords: Set<String> = ["id", "item", "handle"]
+
+    public static func withoutEmptyScript(_ input: [String: JSONValue]) -> [String: JSONValue] {
+        switch input["script"] {
+        case .null?: input.filter { $0.key != "script" }
+        case .string(let script)? where script.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty: input.filter { $0.key != "script" }
+        default: input
+        }
+    }
 
     public static func doorCall(_ tool: String, _ input: [String: JSONValue]) -> [String: JSONValue] {
         guard canonical(tool) == "app", case .string(let action)? = input["action"],
@@ -123,23 +127,63 @@ public enum ToolNameAliases {
         }
         guard input["args"] == nil || input["args"] == .null else { return input }
         var taken = appReaderKeys.intersection(declared)
-        if declared.contains("because") { taken.insert("because") }
-        if declared.contains("step") { taken.insert("step") }
+        taken.formUnion(declared.intersection(["because", "step", "say"]))
         if declared.intersection(addressWords).count == 1 { taken.insert("item") }
-        let own = appDoorKeys.union(appStepKeys).union(appDeedKeys).subtracting(taken)
+        taken.formUnion(retiredAppKeys.intersection(declared))
+        let own = appDoorKeys.union(retiredAppKeys).subtracting(taken)
         let args = input.filter { !own.contains($0.key) && !$0.key.hasPrefix("__") }
+        if args.isEmpty, actionKey(action) == "find", input["actions"] == nil, input["script"] == nil, case .string(let words)? = input["find"] {
+            var call = input
+            call["find"] = nil
+            call["args"] = .object(["query": .string(words)])
+            return call
+        }
         guard !args.isEmpty else { return input }
         var call = input.filter { own.contains($0.key) || $0.key.hasPrefix("__") }
         call["args"] = .object(args)
         return call
     }
 
+    public static func retiredKeys(in call: [String: JSONValue]) -> [String] {
+        let declared = call["action"]?.stringValue.flatMap { AppActionBinding.declaredBinding($0) }?.declaredArguments ?? []
+        return retiredAppKeys.filter { (call[$0] ?? .null) != .null && !declared.contains($0) }.sorted()
+    }
+
+    package static func retiredStepKeys(in step: [String: JSONValue]) -> Set<String> {
+        func borrowed(_ value: JSONValue) -> Set<String> {
+            switch value {
+            case .object(let fields):
+                if fields.count == 1, let (key, path) = fields.first, ["found", "only"].contains(key), path.stringValue != nil { return [key] }
+                return fields.values.reduce(into: []) { $0.formUnion(borrowed($1)) }
+            case .array(let items): return items.reduce(into: []) { $0.formUnion(borrowed($1)) }
+            default: return []
+            }
+        }
+        let call = normalizedBatchStep(step)
+        return (batchTextKeys + ["args"]).reduce(into: Set(retiredKeys(in: call))) { $0.formUnion(borrowed(call[$1] ?? .null)) }
+    }
+
+    public static func scriptInstead(of keys: [String]) -> String {
+        "app takes no \(keys.joined(separator: ", ")): to use, check or answer from a call's result, send the calls as one script, "
+            + "such as script:\"const found = app.chat.search({query:'lease'}); return {say: found.hits.length + ' messages mention it.'};\"."
+    }
+
     public static func stepWords(_ name: String, input: JSONValue) -> String? {
         guard canonical(name) == "app", case .object(let given) = input,
               case .string(let raw)? = doorCall(name, given)["step"] else { return nil }
-        let words = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !words.isEmpty, words.count <= stepLimit, !words.contains(where: \.isNewline) else { return nil }
-        return words
+        guard let line = raw.split(whereSeparator: \.isNewline).lazy.map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty })
+        else { return nil }
+        guard line.count > stepLimit else { return line }
+        return String(TextBoundary.words(line.prefix(stepLimit - 1))) + "…"
+    }
+
+    public static func sayWords(_ name: String, input: [String: JSONValue]) -> String? {
+        guard canonical(name) == "app" else { return nil }
+        let call = doorCall(name, input)
+        let words = (call["actions"]?.arrayValue ?? []).map { $0.objectValue.flatMap { normalizedBatchStep($0)["say"]?.trimmedString } }
+            + [call["say"]?.trimmedString]
+        let said = words.compactMap { $0 }
+        return said.isEmpty ? nil : said.joined(separator: "\n\n")
     }
 
     package static let batchTextKeys = ["page", "item", "find", "expected_version"]
@@ -193,7 +237,7 @@ public enum ToolNameAliases {
         return result
     }
 
-    public static let chromeVerbs = ["close_tab", "navigate", "snapshot", "look", "click", "fill", "type", "select",
+    public static let chromeVerbs = ["close_tab", "hand_over", "navigate", "snapshot", "look", "click", "fill", "type", "select",
                               "keypress", "set_checked", "double_click", "drag", "wait", "scroll", "media", "reload_extension"]
 
     public static func authoredAction(_ tool: String) -> String { "authored." + tool }
@@ -339,20 +383,20 @@ public enum ToolNameAliases {
 }
 
 public final class ShownToolNames: Sendable {
-    private let pending = Mutex<[String: (name: String, step: String?)]>([:])
+    private let pending = Mutex<[String: (name: String, step: String?, input: JSONValue?)]>([:])
 
     public init() {}
 
     public func use(_ name: String, input: JSONValue, id: String) -> (name: String, input: JSONValue, step: String?) {
         let call = ToolNameAliases.shown(name, input: input)
         let step = ToolNameAliases.stepWords(name, input: input)
-        pending.withLock { $0[id] = (call.name, step) }
+        pending.withLock { $0[id] = (call.name, step, input) }
         return (call.name, call.input, step)
     }
 
     public func result(_ name: String, id: String) -> String { finish(name, id: id).name }
 
-    public func finish(_ name: String, id: String) -> (name: String, step: String?) {
-        pending.withLock { $0.removeValue(forKey: id) } ?? (name: name, step: nil)
+    public func finish(_ name: String, id: String) -> (name: String, step: String?, input: JSONValue?) {
+        pending.withLock { $0.removeValue(forKey: id) } ?? (name: name, step: nil, input: nil)
     }
 }

@@ -1,11 +1,10 @@
 import Foundation
-import NativeAgentShared
 // Blueprint: | `CodexImageReference.swift` | Validated image reference for a Codex request |
 
 struct CodexImageReference: Sendable, Equatable {
     var data: Data
     var mimeType: String
-    var sha256: String { SHA256Hex.of(data) }
+    var file: URL
 
     static let maximumBytes = 8 * 1024 * 1024
     static let maximumTotalBytes = 20 * 1024 * 1024
@@ -22,6 +21,6 @@ struct CodexImageReference: Sendable, Equatable {
         guard data.count <= maximumBytes, let raster = CodexImageRaster.inspect(data) else {
             throw ImageGenerationToolError.invalidImageData
         }
-        return Self(data: data, mimeType: raster.mimeType)
+        return Self(data: data, mimeType: raster.mimeType, file: url)
     }
 }

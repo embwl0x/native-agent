@@ -66,6 +66,7 @@ extension ProvidersFacade {
                 turn.admission = ModelAdmission(provider: id, model: model)
                 var call = LLMCall(turn: turn, surface: "chat", purpose: "probe")
                 call.sentCredential = credential
+                call.providerRecovery = ProviderRecovery(once: true)
                 let heldCall = call
                 let probe = Task.detached {
                     try await llm.complete(prompt: "ping", system: "This is a provider connection check.", model: model,

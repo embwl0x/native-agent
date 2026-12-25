@@ -12,7 +12,7 @@ var SenseDocuments = (() => {
         });
     }
     function readFormat(format, request, parse) {
-        const material = sense.source.read(K.sourceAddress(request.address)), zip = SenseZip.open(K.bytes(material));
+        const material = sense.source.read(), zip = SenseZip.open(K.bytes(material));
         const base = K.root(material, "file:" + format);
         const rows = parse(zip, base);
         K.publish("file:" + format, base, title(material), rows, request);

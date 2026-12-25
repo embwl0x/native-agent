@@ -28,11 +28,13 @@ TARGET="${NATIVEAGENT_GITHUB_TARGET_COMMIT:-}"
 MODEL_ASSET="${NATIVEAGENT_PUBLISH_MODEL_ASSET:-}"
 DRY_RUN=false
 PREFLIGHT_SOURCE=false
+LATEST=true
 case "${1:-}" in
+  --beside-latest) [[ $# == 1 ]] || fail "usage: publish_github_release.sh --beside-latest"; LATEST=false ;;
   --dry-run) [[ $# == 1 ]] || fail "usage: publish_github_release.sh [--dry-run]"; DRY_RUN=true ;;
   --preflight-source) [[ $# == 1 ]] || fail 'usage: publish_github_release.sh --preflight-source'; PREFLIGHT_SOURCE=true ;;
   '') ;;
-  *) fail "usage: publish_github_release.sh [--dry-run]" ;;
+  *) fail "usage: publish_github_release.sh [--dry-run|--beside-latest]" ;;
 esac
 
 [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
@@ -180,8 +182,6 @@ fi
 sparkle_validate_deltas "$APPCAST" "${EXPECTED_DOWNLOAD_URL%/*}/" \
   "${NATIVEAGENT_SPARKLE_ED_PRIV_KEY:-}" \
   || fail 'Sparkle delta validation failed'
-[[ "$EMBEDDING_DISTRIBUTION" != bundled || "$SPARKLE_DELTA_COUNT" == 0 ]] \
-  || fail "bundled releases publish only the full DMG, appcast, attestation and test receipt"
 RELEASE_ASSETS+=( ${SPARKLE_DELTA_PATHS[@]+"${SPARKLE_DELTA_PATHS[@]}"} )
 if [[ "$DRY_RUN" == true ]]; then
   echo "==> Offline publication rehearsal passed for $TAG; no remote calls or tag writes."
@@ -252,10 +252,8 @@ verify_release_assets() {
   [[ -n "$release" ]] || fail "GitHub has no release (draft or published) for $TAG."
   [[ "$(jq -r '.tag_name' <<<"$release")" == "$TAG" ]] \
     || fail "GitHub returned a different release tag."
-  if [[ "$EMBEDDING_DISTRIBUTION" == bundled ]]; then
-    [[ "$(jq '.assets | length' <<<"$release")" == 4 ]] \
-      || fail "bundled GitHub release must contain exactly four assets"
-  fi
+  [[ "$(jq '.assets | length' <<<"$release")" == "${#RELEASE_ASSETS[@]}" ]] \
+    || fail "GitHub release $TAG must hold exactly the ${#RELEASE_ASSETS[@]} assets of this run."
   # GitHub computes these digests from uploaded bytes. Missing digests are a
   # refusal, never permission for a multi-hour single-stream DMG readback.
   for file in "${RELEASE_ASSETS[@]}"; do
@@ -279,13 +277,14 @@ if [[ -n "$RELEASE_JSON" ]]; then
   # Either way the assets must be byte-identical to what this run built.
   verify_release_assets
   if [[ "$DRAFT" == "false" ]]; then
+    [[ "$LATEST" == false ]] || gh release edit "$TAG" --repo "$REPOSITORY" --latest >/dev/null
     echo "==> GitHub release $TAG already exists with all exact release assets."
     exit 0
   fi
   # 2026-09-07: a draft with the exact assets is the fail-safe resting state of
   # an interrupted earlier publish; finish it rather than refuse.
   echo "==> Draft release $TAG already holds the exact assets; publishing it."
-  gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --latest >/dev/null
+  gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --latest="$LATEST" >/dev/null
   RELEASE_JSON="$(release_json_for_tag)"
   [[ "$(printf '%s' "$RELEASE_JSON" | jq -r '.draft')" == "false" ]] \
     || fail "GitHub release $TAG is still a draft after publication."
@@ -311,7 +310,7 @@ gh release create "$TAG" \
 # Draft is the fail-safe resting state. Verify the exact uploaded bytes through
 # GitHub before making the release visible or eligible as "latest".
 verify_release_assets
-gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --latest >/dev/null
+gh release edit "$TAG" --repo "$REPOSITORY" --draft=false --latest="$LATEST" >/dev/null
 
 RELEASE_JSON="$(release_json_for_tag)"
 [[ "$(printf '%s' "$RELEASE_JSON" | jq -r '.draft')" == "false" ]] \

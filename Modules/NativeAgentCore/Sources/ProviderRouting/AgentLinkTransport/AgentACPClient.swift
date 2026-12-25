@@ -3,7 +3,6 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-import SenseCore
 import Synchronization
 // Blueprint: | `AgentACPClient.swift` | ACP handshake, conversation turns, permissions and process shutdown |
 
@@ -45,7 +44,9 @@ public actor AgentACPClient {
         package let continued: Bool
         package var truncated = false
         package var prompt: String? = nil
+        package var place: Int? = nil
         package var model: String? = nil
+        package var peerEnding: Ending? = nil
         package var completed: Bool { ending == .endTurn }
     }
     public enum Failure: String, Error, LocalizedError {
@@ -132,7 +133,7 @@ public actor AgentACPClient {
         request.result = result
         request.done.resume()
     }
-    private var permissions: [String: (JSONValue, Task<Void, Never>)] = [:]
+    private var permissions: [JSONValue: Task<Void, Never>] = [:]
     private var replies: [JSONValue: AgentACPPipeWriter.Receipt] = [:]
     private var nextID: Int64 = 0
     private var sessionID: String?
@@ -151,6 +152,7 @@ public actor AgentACPClient {
             : text + "\n[The answer went on for \(textDropped) more bytes that were not kept; ask for the rest in parts or as a file.]"
     }
     private var replayedPrompt: String?
+    private var prompts: Int?
     private var peerCredential: String?
     private var permission: Permission?
     private var update: Update?
@@ -167,7 +169,7 @@ public actor AgentACPClient {
     package nonisolated var hasEnded: Bool { endedFlag.load(ordering: .acquiring) }
     private var tree: ProcessTreeSnapshot?
     private var cleanup: Task<String?, Never>?
-    private var terminationFailure: String?
+    package private(set) var terminationFailure: String?
     private var requiredMode: String?
     private var currentMode: JSONValue?
     private var deniedPermission = false
@@ -198,7 +200,7 @@ public actor AgentACPClient {
               life: TurnDeadline? = nil, named: String = "the other agent",
               permission: @escaping Permission,
               update: @escaping Update = { _ in },
-              sessionOpened: @escaping @Sendable (String) async throws -> Void = { _ in }) async throws -> Reply {
+              sessionOpened: @escaping @Sendable (String, Int?) async throws -> Void = { _, _ in }) async throws -> Reply {
         guard !active else { throw Failure.busy }
         guard !closing, failure == nil else { throw Failure.interrupted }
         if started { guard conversationID == sessionID else { throw Failure.sessionUnavailable } }
@@ -236,6 +238,7 @@ public actor AgentACPClient {
                 guard method != nil else { throw Failure.sessionUnavailable }
                 if let method {
                     sessionID = conversationID
+                    prompts = 0
                     do {
                         let candidate = try await request(method, params.merging(["sessionId": .string(conversationID)]) { _, new in new })
                         if let returnedID = candidate.objectValue?["sessionId"], returnedID != .string(conversationID) {
@@ -247,6 +250,7 @@ public actor AgentACPClient {
                             throw Failure.sessionUnavailable
                         }
                         restored = candidate
+                        if !restoredHistory { prompts = nil }
                     } catch {
                         try Task.checkCancellation()
                         if let failure { throw failure }
@@ -264,6 +268,7 @@ public actor AgentACPClient {
                 id = conversationID
             } else {
                 sessionID = nil
+                prompts = 0
                 session = try await request("session/new", params)
                 guard case .string(let newID)? = session.objectValue?["sessionId"] else { throw Failure.invalidResponse }
                 id = newID
@@ -276,7 +281,7 @@ public actor AgentACPClient {
             let modes = session.objectValue?["modes"]
             let current = modes?.objectValue?["currentModeId"]?.stringValue
             if let current { currentMode = .string(current) }
-            try await sessionOpened(id)
+            try await sessionOpened(id, prompts.map { $0 + 1 })
             startupTimeout = .modeSetupTimedOut
             if message != nil || conversationID == nil {
                 let phase = "mode_validation"
@@ -306,17 +311,19 @@ public actor AgentACPClient {
                 }
             }
             guard let message else {
-                return Reply(sessionID: id, text: keptText, ending: .readback, continued: continued, truncated: textDropped > 0, prompt: replayedPrompt)
+                return Reply(sessionID: id, text: keptText, ending: .readback, continued: continued, truncated: textDropped > 0,
+                             prompt: replayedPrompt, place: prompts)
             }
             text = ""; textDropped = 0
             prompting = true; delivered = true
+            prompts = prompts.map { $0 + 1 }
             let response = try await request("session/prompt", ["sessionId": .string(id),
                 "prompt": .array([.object(["type": .string("text"), "text": .string(message)])])])
             guard case .string(let reason)? = response.objectValue?["stopReason"],
                   let ending = Ending(peerReason: reason) else { throw Failure.invalidResponse }
             try Task.checkCancellation()
             return Reply(sessionID: id, text: keptText, ending: deniedPermission ? .permissionDenied : ending,
-                continued: continued, truncated: textDropped > 0, model: model)
+                continued: continued, truncated: textDropped > 0, model: model, peerEnding: ending)
         } onCancel: { Task { await self.stopConnection(CancellationError()) } }
         deadlineGeneration += 1
         deadline?.cancel(); deadline = nil
@@ -450,11 +457,7 @@ public actor AgentACPClient {
     private func retainCleanupResult() async {
         guard let detail = await cleanup?.value else { return }
         terminationFailure = detail
-        await RepairOwed.owe(dataRoot,
-            id: "acp-termination:" + String(processID), kind: .act,
-            operation: "agent.acp.termination:" + String(processID), owner: "ACP process group " + String(processID),
-            words: detail,
-            lever: "Reconcile the original agent run and repair the retained process group before reconnecting or repeating its work.").value
+        nativeLog("%@", detail)
     }
 
     private func request(_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue {
@@ -508,6 +511,7 @@ public actor AgentACPClient {
                         defer { if ours { replayingPrompt = user } }
                         if user {
                             restoredHistory = true; text = ""; textDropped = 0
+                            if !replayingPrompt { prompts = prompts.map { $0 + 1 } }
                             let content = event.objectValue?["content"]?.objectValue
                             let chunk = content?["type"] == .string("text") ? content?["text"]?.stringValue : nil
                             replayedPrompt = replayingPrompt ? [replayedPrompt, chunk].compactMap { $0 }.joined() : chunk
@@ -526,11 +530,10 @@ public actor AgentACPClient {
                     }
                     await update?(liveEvent(event))
                 } else if let id = object["id"] {
-                    guard case .string = id else {
-                        if case .int = id { try handleRequest(method, id: id, params: params); return }
-                        throw Failure.invalidResponse
+                    switch id {
+                    case .string, .int: try handleRequest(method, id: id, params: params)
+                    default: throw Failure.invalidResponse
                     }
-                    try handleRequest(method, id: id, params: params)
                 }
                 return
             }
@@ -597,9 +600,7 @@ public actor AgentACPClient {
         replies = replies.filter { $0.value.isPending }
         guard prompting, params["sessionId"] == sessionID.map(JSONValue.string), sessionID != nil,
               params["toolCall"]?.objectValue != nil, case .array(let options)? = params["options"],
-              permissions.count + replies.count < 16, replies[id] == nil else { throw Failure.invalidResponse }
-        let key = String(decoding: try id.serializedData(pretty: false), as: UTF8.self)
-        guard permissions[key] == nil else { throw Failure.invalidResponse }
+              permissions.count + replies.count < 16, replies[id] == nil, permissions[id] == nil else { throw Failure.invalidResponse }
         if cancelWrite != nil {
             try respondPermission(id: id, selection: nil)
             return
@@ -621,7 +622,7 @@ public actor AgentACPClient {
                         instruction: "Repair the permission service before starting another peer turn.")
                 }
                 let verdict = try await permission(request)
-                let sent = await self?.permissionResult(key: key, allow: allow, deny: deny, approved: verdict.allowed)
+                let sent = await self?.permissionResult(id: id, allow: allow, deny: deny, approved: verdict.allowed)
                 if let settleDelivery = verdict.settleDelivery {
                     let delivery: PermissionDelivery = switch await sent?.wait() {
                     case .success?: .delivered
@@ -632,10 +633,10 @@ public actor AgentACPClient {
                 }
             } catch {
                 guard !Task.isCancelled else { return }
-                await self?.permissionUnavailable(key: key, cause: error)
+                await self?.permissionUnavailable(id: id, cause: error)
             }
         }
-        permissions[key] = (id, task)
+        permissions[id] = task
     }
 
     private func withdrawOpenPermissions() {
@@ -644,13 +645,13 @@ public actor AgentACPClient {
         cancelWrite = nil
         if writer?.isClosed == true { fail(Failure.interrupted) }
         guard !permissions.isEmpty else { return }
-        for (_, open) in permissions { open.1.cancel() }
+        for task in permissions.values { task.cancel() }
         permissions.removeAll()
         deniedPermission = true
     }
 
-    private func permissionResult(key: String, allow: String?, deny: String?, approved: Bool) -> AgentACPPipeWriter.Receipt? {
-        guard !Task.isCancelled, failure == nil, let (id, _) = permissions.removeValue(forKey: key) else { return nil }
+    private func permissionResult(id: JSONValue, allow: String?, deny: String?, approved: Bool) -> AgentACPPipeWriter.Receipt? {
+        guard !Task.isCancelled, failure == nil, permissions.removeValue(forKey: id) != nil else { return nil }
         let allowed = approved && allow != nil
         if !allowed { deniedPermission = true }
         do {
@@ -662,8 +663,8 @@ public actor AgentACPClient {
         }
     }
 
-    private func permissionUnavailable(key: String, cause: any Error) {
-        guard !Task.isCancelled, failure == nil, permissions[key] != nil else { return }
+    private func permissionUnavailable(id: JSONValue, cause: any Error) {
+        guard !Task.isCancelled, failure == nil, permissions[id] != nil else { return }
         cancel(error: PermissionUnavailable(cause: cause))
     }
 
@@ -677,13 +678,13 @@ public actor AgentACPClient {
         return .object(["jsonrpc": .string("2.0"), "id": id, "result": .object(["outcome": .object(outcome)])])
     }
 
-    func requestCancel() async -> Bool {
+    package func requestCancel() async -> Bool {
         guard prompting, failure == nil, !closing, cancelWrite == nil, let writer else { return false }
         do {
-            for (key, (id, task)) in permissions {
+            for (id, task) in permissions {
                 try respondPermission(id: id, selection: nil)
                 task.cancel()
-                permissions.removeValue(forKey: key)
+                permissions.removeValue(forKey: id)
             }
             let sent = try writer.submit(cancelFrame())
             cancelWrite = sent
@@ -719,16 +720,14 @@ public actor AgentACPClient {
             if prompting {
                 guard let writer else { throw Failure.interrupted }
                 var frames = [(try cancelFrame(), cancelWrite)]
-                for id in Array(replies.keys) + permissions.values.map(\.0) {
+                for id in Array(replies.keys) + Array(permissions.keys) {
                     frames.append((try AgentACPPipeWriter.frame(permissionReply(id: id, selection: nil), limit: 1_048_576), replies[id]))
                 }
                 try writer.interrupt(frames)
             }
         }
         catch let settlementError {
-            RepairOwed.owe(dataRoot, id: "acp-interrupt:" + String(processID), kind: .message, operation: "agent.acp.interrupt:" + String(processID),
-                owner: "ACP process group " + String(processID), words: "The ACP interrupt is unconfirmed: " + settlementError.localizedDescription,
-                lever: "Inspect the original peer turn before sending again.")
+            nativeLog("ACP process group %d: the interrupt is unconfirmed: %@", processID, settlementError.localizedDescription)
             if var unavailable = error as? PermissionUnavailable {
                 unavailable.settlementFailure = settlementError.localizedDescription
                 fail(unavailable)
@@ -758,7 +757,7 @@ public actor AgentACPClient {
         deadline?.cancel(); deadline = nil
         pipeReader?.cancel(); pipeReader = nil
         reader?.cancel()
-        for (_, (_, task)) in permissions { task.cancel() }
+        for task in permissions.values { task.cancel() }
         permissions.removeAll()
         replies.removeAll()
         if let writer { writer.close() } else { try? input.fileHandleForWriting.close() }

@@ -1,11 +1,10 @@
 import NativeAgentShared
 import Foundation
-import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import MacNerves
-// Blueprint: | `NativeAgentScheduledProactiveScan.swift` | Checked source opportunities; ProactiveScanArguments owns admission and execution |
+// Blueprint: | `NativeAgentScheduledProactiveScan.swift` | Checked source opportunities, a waiting approval named by its own reference and forgotten once it stops waiting, each with the agents it came from; ProactiveScanArguments owns admission and execution |
 
 public enum NativeAgentScheduledProactiveScan {
     public struct Opportunity: Sendable, Equatable {
@@ -14,6 +13,8 @@ public enum NativeAgentScheduledProactiveScan {
         public let summary: String
         public let detail: String
         public let score: Double
+        public let peers: [String]
+        public let elevated: [String]
     }
 
 
@@ -24,22 +25,27 @@ public enum NativeAgentScheduledProactiveScan {
         payload: [String: JSONValue],
         seen: [String],
         now: Date = Date()
-    ) async throws -> [Opportunity] {
+    ) async throws -> (surfaced: [Opportunity], seen: [String]) {
         let arguments = try ProactiveScanArguments(payload)
         let limit = arguments.limit
         let surfaceLimit = arguments.surfaceLimit
         guard surfaceLimit > 0 else {
-            return []
+            return ([], seen)
         }
 
-        let pendingApprovals = try await ApprovalInbox(root: dataRoot).list(filter: .pending)
-            .filter { OwnerAttentionPolicy.approvalWaits(status: $0.status, agentOwned: $0.isAgentsOwnDecision) }.count
+        let waiting = await WaitingList.at(dataRoot).refresh()
+        _ = try waiting.approvals.get()
+        let blockers = waiting.face.matters.filter { $0.kind == .approval }.map { (id: stableID(kind: blockerKind, seed: $0.ref), approval: $0) }
+        let waitingIDs = Set(blockers.map(\.id))
+        let remembered = seen.filter { !$0.hasPrefix("opp-approval_") || waitingIDs.contains($0) }
 
         let deskStaleDays = arguments.staleDays
         let deskItems = try await DeskStore(dataRoot: dataRoot).liveState().items
 
-        let surfacedIDs = Set(seen)
-        var live = liveOpportunities(pendingApprovals: pendingApprovals)
+        let surfacedIDs = Set(remembered)
+        var live = blockers.filter { !surfacedIDs.contains($0.id) }
+            .min { ($0.approval.since, $0.approval.ref) < ($1.approval.since, $1.approval.ref) }
+            .map { [blocked(by: $0.approval, id: $0.id)] } ?? []
         live.append(contentsOf: deskOpportunities(
             items: deskItems,
             staleDays: deskStaleDays,
@@ -55,31 +61,22 @@ public enum NativeAgentScheduledProactiveScan {
             .prefix(limit)
             .prefix(surfaceLimit)
 
-        return Array(surfaced)
+        return (Array(surfaced), remembered)
     }
 
-    private static func liveOpportunities(
-        pendingApprovals: Int
-    ) -> [Opportunity] {
-        var opportunities: [Opportunity] = []
+    private static let blockerKind = "approval_waiting"
 
-        if pendingApprovals > 0 {
-            let id = stableID(kind: "approval_backlog", seed: "pending-\(pendingApprovals)")
-            opportunities.append(Opportunity(
-                id: id,
-                title: "Clear pending approvals",
-                summary: """
-                    \(pendingApprovals) approval request(s) are waiting. The agent should avoid duplicate asks and surface the oldest \
-                    meaningful blocker.
-                    """,
-                detail: "Current scan found \(pendingApprovals) pending approval request(s).",
-                score: 0.72
-            ))
-        }
-
-        return opportunities
+    private static func blocked(by approval: WaitingMatter, id: String) -> Opportunity {
+        Opportunity(
+            id: id,
+            title: approval.title,
+            summary: "Approval \(approval.ref) is waiting on the user. Its card already asks; do not ask again.",
+            detail: approval.since.isEmpty ? "" : "Asked \(approval.since).",
+            score: 0.72,
+            peers: approval.sources,
+            elevated: []
+        )
     }
-
 
     static func deskOpportunities(
         items: [DeskItem],
@@ -109,7 +106,9 @@ public enum NativeAgentScheduledProactiveScan {
                     This item is marked \(item.status.rawValue) and its last update was \(item.updatedAt) (\(days) day(s) ago). If it is still \
                     the next thing, it needs a step; if it is not, it should move off now/next.
                     """,
-                score: 0.66
+                score: 0.66,
+                peers: item.step?.peers ?? [],
+                elevated: item.step?.elevated ?? []
             )
         }
     }
@@ -145,9 +144,7 @@ public enum NativeAgentScheduledProactiveScan {
     }
 
     private static func stableID(kind: String, seed: String) -> String {
-        let digest = SHA256.hash(data: Data("\(kind):\(seed)".utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let digest = SHA256Hex.of(utf8: "\(kind):\(seed)")
             .prefix(12)
         return "opp-\(sourceComponent(kind))-\(digest)"
     }

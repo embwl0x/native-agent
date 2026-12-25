@@ -17,30 +17,12 @@ extension ClockWork {
 
     static func dreamInboxMessage(
         entriesWritten: Int,
-        sessionsProcessed: Int,
         errors: [String],
         entries: [DreamDiarySnippet]
     ) -> String {
         var lines: [String] = []
         if entriesWritten <= 0, !errors.isEmpty {
-            lines.append("Dream cycle hit a provider or runtime error before writing a diary entry.")
-            if let detail = firstErrorDetailLine(errors) {
-                lines.append(detail)
-            }
-            lines.append("No dream was published. Repair remains owed; app mind.dream runs the pass again.")
-            if sessionsProcessed > 0 {
-                lines.append("Recent conversations scanned: \(sessionsProcessed).")
-            }
-        } else if entriesWritten > 0 {
-            lines.append("""
-                Dream cycle wrote \(entriesWritten) entr\(entriesWritten == 1 ? "y" : "ies") across \(sessionsProcessed) recent \
-                conversation\(sessionsProcessed == 1 ? "" : "s").
-                """)
-        } else {
-            lines.append("Dream cycle ran, but there were no new dream entries to write.")
-            if sessionsProcessed > 0 {
-                lines.append("Recent conversations scanned: \(sessionsProcessed).")
-            }
+            lines = ["I still owe it. Dream now, on Dreams, tries again."] + errors
         }
         for entry in entries.prefix(3) {
             if !entry.title.isEmpty {
@@ -50,22 +32,11 @@ extension ClockWork {
                 lines.append(entry.summary)
             }
         }
-        if !errors.isEmpty {
-            lines.append("Errors: \(errors.prefix(3).joined(separator: "; "))")
+        if lines.isEmpty { lines.append("It's in my diary.") }
+        if entriesWritten > 0, !errors.isEmpty {
+            lines.append("Something went wrong along the way: \(errors.joined(separator: "; "))")
         }
         return lines.joined(separator: "\n\n")
-    }
-
-    static func firstErrorDetailLine(_ errors: [String], limit: Int = 160) -> String? {
-        for error in errors {
-            for raw in error.split(separator: "\n", omittingEmptySubsequences: true) {
-                let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if line.isEmpty { continue }
-                if line.count <= limit { return line }
-                return String(line.prefix(limit - 1)) + "…"
-            }
-        }
-        return nil
     }
 
     static func remInboxMessage(
@@ -75,13 +46,13 @@ extension ClockWork {
         growthMDEvicted: Bool
     ) -> String {
         var parts: [String] = [
-            "Weekly REM consolidation generated \(proposalsGenerated) proposal\(proposalsGenerated == 1 ? "" : "s").",
+            proposalsGenerated == 1 ? "I'd like to keep it, if you say yes." : "I'd like to keep them, if you say yes.",
         ]
         if tombstoneSkips > 0 {
-            parts.append("\(tombstoneSkips) tombstoned proposal\(tombstoneSkips == 1 ? "" : "s") skipped.")
+            parts.append("\(tombstoneSkips) more came back that I had already let go of, so I left \(tombstoneSkips == 1 ? "it" : "them") out.")
         }
         if archivedEntries > 0 {
-            parts.append("\(archivedEntries) old dream entr\(archivedEntries == 1 ? "y" : "ies") archived.")
+            parts.append("I put \(archivedEntries) old \(archivedEntries == 1 ? "dream" : "dreams") away.")
         }
         if growthMDEvicted {
             parts.append("The oldest lessons in GROWTH came to rest as memories.")

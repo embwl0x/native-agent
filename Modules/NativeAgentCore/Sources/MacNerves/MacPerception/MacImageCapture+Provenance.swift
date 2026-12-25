@@ -1,9 +1,10 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import Synchronization
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `MacImageCapture+Provenance.swift` | Build image provenance and check captured target identity, after the act's own earlier steps too; where the look recognized a control at an image point, the app's own hit test there must find that control in the same frame, or the point is refused naming what is there now and, when one readable control like it is elsewhere in the window and a hit test at its center finds it, where it is now; a point where no control was recognized stays a coordinate; a drop's release asks only that the captured window is still there, with the windows its press raised set aside; a release over the window the drag moved or resized is not judged against the picture; a point on the system's chrome stands where the picture showed no window, and where the picture showed a window is refused when input there now reaches a process other than that window's owner |
+// Blueprint: | `MacImageCapture+Provenance.swift` | Follow a pictured window without resizing. A click follows a pressable control by native identity, window, document, role, label, size and hit at the same offset outside rows. Check the point at each input and retain the window reading only for a proven button down, moved or stationary. A control renamed by an earlier step can keep its place by app identifier. A coordinate with no recognized control stays a coordinate |
 
 extension MacImageCapture {
     init(windows: [MacVisualWindowRecord], capturedAt: Date = Date()) {
@@ -13,12 +14,13 @@ extension MacImageCapture {
         }, targets: nil)
     }
 
-    public static func pointTargets(nodes: [MacAXNode], pid: Int32, deadline: Date,
+    public static func pointTargets(nodes: [MacAXNode], pid: Int32, window: MacAXWindowIdentity?, deadline: Date,
                                     source: any MacAXActSource, context: MacOperationContext) -> [PointTarget] {
         let hitDeadline = min(deadline, Date().addingTimeInterval(min(0.75, max(0, deadline.timeIntervalSinceNow / 4))))
         return context.holding(\.readDeadline, hitDeadline) { context in
             var seen = Set<MacAXFrame>()
             var hits: [MacAXFrame: MacAXActTarget] = [:]
+            let rows = Set(nodes.filter { MacLookHandle.contentIdentityRoles.contains($0.attributes.role) }.map(\.path))
             let ordered = nodes.sorted {
                 let lhs = $0.attributes.title?.isEmpty == false, rhs = $1.attributes.title?.isEmpty == false
                 if lhs != rhs { return lhs }
@@ -37,9 +39,16 @@ extension MacImageCapture {
                 let hit = hits[frame]
                 let verified = hit?.frame == frame && hit?.role == node.attributes.role
                     && hit?.title == node.attributes.title ? hit : nil
-                return PointTarget(pid: pid, role: verified?.role,
+                let isInRow = (0...node.path.count).contains { rows.contains(Array(node.path.prefix($0))) }
+                var control: PointTarget.Control?
+                if !isInRow, let window, let verified, verified.enabled == true, verified.actions.contains(kAXPressAction),
+                   let element = (source as? SystemMacAXActSource)?.element(verified.handle) {
+                    control = .init(element: .init(element: element), window: window)
+                }
+                return PointTarget(control: control, pid: pid, role: verified?.role,
                     labelDigest: labelDigest(verified?.title),
-                    x: frame.x, y: frame.y, w: frame.w, h: frame.h, path: node.path)
+                    x: frame.x, y: frame.y, w: frame.w, h: frame.h, path: node.path,
+                    identity: isInRow ? nil : verified.flatMap { identity(of: $0, in: source, context: context) })
             }
         }
     }
@@ -49,72 +58,175 @@ extension MacImageCapture {
         return SHA256Hex.of(Data(label.utf8))
     }
 
-    func refusal(at point: MacPointerPosition, now: Date, carriedFrom start: MacPointerPosition? = nil, pressedOver: Set<Int>? = nil,
-                 context: MacOperationContext) -> (code: String, reason: String)? {
+    private static func identity(of target: MacAXActTarget, in source: any MacAXActSource, context: MacOperationContext) -> String? {
+        let given: String? = MacAXExecutionLane.sync {
+            (source as? SystemMacAXActSource)?.element(target.handle).flatMap { MacAXAttributeRead.copyString($0, kAXIdentifierAttribute, context: context) }
+        }
+        return given.flatMap { $0.hasPrefix("_NS:") ? nil : labelDigest($0) }
+    }
+
+    private static func standsOutsideRows(_ target: MacAXActTarget, in source: SystemMacAXActSource,
+                                          window: MacAXNativeElementIdentity? = nil, context: MacOperationContext) -> Bool {
+        MacAXExecutionLane.sync {
+            guard var element = source.element(target.handle) else { return false }
+            for _ in 0..<MacAXLimits.deepPageMaxDepth {
+                guard let role = try? MacAXAttributeRead.checkedText(element, kAXRoleAttribute, context: context), !role.isEmpty,
+                      !MacLookHandle.contentIdentityRoles.contains(role) else { return false }
+                if let window, MacAXNativeElementIdentity(element: element) == window { return true }
+                if [kAXWindowRole, kAXApplicationRole].contains(role) { return window == nil }
+                guard let above = MacAXAttributeRead.parent(element, context: context) else { return false }
+                element = above
+            }
+            return false
+        }
+    }
+
+    func followed() -> Self {
+        let live = Dictionary(SystemMacVisualObstructionProbe.windows(everywhere: true).map { ($0.number, $0) }) { first, _ in first }
+        let now = windows.map { window -> Window in
+            guard let current = live[window.number], current.ownerPID == window.pid,
+                  current.frame.w == window.w, current.frame.h == window.h else { return window }
+            return Window(number: window.number, pid: window.pid, layer: window.layer, alpha: window.alpha,
+                          x: current.frame.x, y: current.frame.y, w: window.w, h: window.h)
+        }
+        guard now != windows else { return self }
+        let moved = targets?.map { target -> PointTarget in
+            guard let index = windows.firstIndex(where: { $0.number == target.windowNumber }) else { return target }
+            return PointTarget(control: target.control, pid: target.pid, role: target.role, labelDigest: target.labelDigest,
+                               x: target.x + now[index].x - windows[index].x, y: target.y + now[index].y - windows[index].y,
+                               w: target.w, h: target.h, path: target.path, windowNumber: target.windowNumber, identity: target.identity)
+        }
+        return Self(capturedAt: capturedAt, windows: now, targets: moved, docked: docked, baseWindow: baseWindow)
+    }
+
+    func window(at point: MacPointerPosition) -> Int? {
+        SystemMacVisualObstructionProbe.inputTop(in: windows.map(\.record), x: point.x, y: point.y)?.number
+    }
+
+    func follow(_ point: MacPointerPosition, to capture: Self) -> (point: MacPointerPosition, window: Int?) {
+        guard let number = window(at: point), let index = windows.firstIndex(where: { $0.number == number }) else { return (point, nil) }
+        return (MacPointerPosition(x: point.x + capture.windows[index].x - windows[index].x,
+                                   y: point.y + capture.windows[index].y - windows[index].y) ?? point, number)
+    }
+
+    private func controls(at point: MacPointerPosition, in number: Int, pid: Int32) -> [PointTarget] {
+        let known = (targets ?? []).filter {
+            $0.pid == pid && $0.windowNumber == number && $0.role != nil && $0.labelDigest != nil && point.isInside($0.frame)
+        }
+        return known.filter { region in !known.contains { $0.path.count > region.path.count && $0.path.starts(with: region.path) } }
+    }
+
+    final class Click: Sendable {
+        let target: PointTarget
+        let frame: MacAXFrame
+        let point: MacPointerPosition
+        let proven = Mutex<MacWindowThing?>(nil)
+
+        init(target: PointTarget, frame: MacAXFrame, point: MacPointerPosition) {
+            self.target = target
+            self.frame = frame
+            self.point = point
+        }
+
+        func pressed(in before: MacFourVerbs.Sighting) -> (target: MacFourVerbs.ActTarget, was: MacWindowThing)? {
+            guard let was = proven.withLock({ $0 }), let control = target.control,
+                  before.pid == target.pid, before.window?.nativeWindow == control.window.nativeWindow,
+                  before.window?.document == control.window.document else { return nil }
+            let hits = before.targets.filter { candidate in
+                guard !candidate.isPlaced, !candidate.physicalOnly, !candidate.regionOnly, !candidate.secret,
+                      candidate.enabled == true, let path = candidate.sourceAXPath, let native = before.nativeTargets[path] else { return false }
+                return native.identity == control.element && native.frame == frame && native.role == target.role
+                    && MacImageCapture.labelDigest(native.label) == target.labelDigest
+            }
+            guard hits.count == 1, let hit = hits.first else { return nil }
+            return (hit, was)
+        }
+    }
+
+    func click(at point: MacPointerPosition, in number: Int?, context: MacOperationContext) -> Click? {
+        guard let number, let seat = context.seat, seat.window == number,
+              (0...MacLookFrameStore.ttlSeconds).contains(Date().timeIntervalSince(capturedAt)) else { return nil }
+        let leaves = controls(at: point, in: number, pid: seat.pid)
+        guard leaves.count == 1, let shown = leaves.first, let control = shown.control else { return nil }
+        let frame = MacAXExecutionLane.sync {
+            try? MacAXAttributeRead.checkedFrame(control.element.element, context: context)
+        }
+        guard let frame, frame.w == shown.w, frame.h == shown.h else { return nil }
+        if frame == shown.frame { return Click(target: shown, frame: frame, point: point) }
+        guard let moved = MacPointerPosition(x: frame.x + (point.x - shown.x), y: frame.y + (point.y - shown.y)) else { return nil }
+        return Click(target: shown, frame: frame, point: moved)
+    }
+
+    func refusal(at point: MacPointerPosition, in number: Int?, now: Date, context: MacOperationContext,
+                 click: Click? = nil, pressing: MacThingWatch? = nil) -> (code: String, reason: String)? {
         let age = now.timeIntervalSince(capturedAt)
         guard age >= 0, age <= MacLookFrameStore.ttlSeconds, !windows.isEmpty else {
             return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "The image has no current capture evidence; look again with pixels:true.")
         }
-        let captured = windows.map { window in
-            MacVisualWindowRecord(number: window.number, ownerPID: window.pid, ownerName: "",
-                                  layer: window.layer, frame: window.frame, alpha: window.alpha)
-        }
         let unestablished: (code: String, reason: String) = (MacLookFrameStore.ResolveFailure.staleFrame.rawValue,
             "The image's window cannot be established at that point; look again with pixels:true.")
-        let pointed = SystemMacVisualObstructionProbe.inputTop(in: captured, x: point.x, y: point.y)
-        if start == nil, pressedOver == nil, SystemMacVisualObstructionProbe.onSystemChrome(x: point.x, y: point.y) {
+        let pointed = windows.first { $0.number == number }
+        let seat = context.seat.flatMap { $0.leavesToTheSystem(CGPoint(x: point.x, y: point.y)) ? nil : $0 }
+        if seat == nil, SystemMacVisualObstructionProbe.onSystemChrome(x: point.x, y: point.y) {
             guard let pointed else { return nil }
-            if let reached = SystemMacVisualObstructionProbe.hitPID(x: point.x, y: point.y), reached != pointed.ownerPID {
+            if let reached = SystemMacVisualObstructionProbe.hitPID(x: point.x, y: point.y), reached != pointed.pid {
                 let chrome = SystemMacVisualObstructionProbe.topmost(in: SystemMacVisualObstructionProbe.windows(), x: point.x, y: point.y)
                 return ("window_drifted", "The captured window is covered at that point by "
                     + "\(chrome.map { "\($0.ownerName)'s window \($0.number)" } ?? "the system's own chrome"); look again with pixels:true.")
             }
         }
-        guard pointed != nil || start != nil, let hitPID = SystemMacVisualObstructionProbe.hitPID(x: point.x, y: point.y) else {
-            return unestablished
-        }
-        let dragLevel = Int(CGWindowLevelForKey(.draggingWindow))
-        let live = SystemMacVisualObstructionProbe.windows().filter { window in
-            pressedOver.map { $0.contains(window.number) || window.ownerPID != hitPID && window.layer != dragLevel } ?? true
-        }
-        guard let current = SystemMacVisualObstructionProbe.topmost(in: live.filter { $0.ownerPID == hitPID }, x: point.x, y: point.y) else {
+        guard let expected = pointed else { return unestablished }
+        let screen = seat == nil ? SystemMacVisualObstructionProbe.windows() : nil
+        let found: MacVisualWindowRecord? = if let seat { seat.top(at: CGPoint(x: point.x, y: point.y)) }
+            else if let screen, let hit = SystemMacVisualObstructionProbe.hitPID(x: point.x, y: point.y) {
+                SystemMacVisualObstructionProbe.topmost(in: screen.filter { $0.ownerPID == hit }, x: point.x, y: point.y)
+            } else { nil }
+        guard let current = found else {
             return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "The current input window cannot be established; look again with pixels:true.")
         }
-        let taken = start.flatMap { SystemMacVisualObstructionProbe.inputTop(in: captured, x: $0.x, y: $0.y) }
-        if let taken, let now = SystemMacVisualObstructionProbe.windows().first(where: { $0.number == taken.number && $0.ownerPID == taken.ownerPID }),
-           now.frame != taken.frame { return nil }
-        let carried = taken.flatMap { window in
-            window.number == current.number && window.ownerPID == current.ownerPID ? window : nil
-        }
-        guard let expected = carried ?? pointed else { return unestablished }
-        guard current.number == expected.number, current.ownerPID == expected.ownerPID,
-              current.frame == expected.frame || carried != nil else {
+        guard current.number == expected.number, current.ownerPID == expected.pid, current.frame == expected.frame else {
             func spoken(_ frame: MacAXFrame) -> String { "\(Int(frame.w))×\(Int(frame.h)) at \(Int(frame.x)),\(Int(frame.y))" }
             let what = current.number == expected.number
                 ? "moved or resized from \(spoken(expected.frame)) to \(spoken(current.frame))"
                 : "is covered at that point by \(current.ownerName)'s window \(current.number) (\(spoken(current.frame)))"
-                    + (live.contains { $0.number == expected.number } ? ""
+                    + ((screen ?? SystemMacVisualObstructionProbe.windows()).contains { $0.number == expected.number } ? ""
                         : SystemMacVisualObstructionProbe.windows(including: CGWindowID(expected.number)).isEmpty ? "; the captured window is gone"
                         : "; the captured window is not on the screen shown")
             return ("window_drifted", "The captured window \(what); look again with pixels:true.")
         }
-        if carried != nil || pressedOver != nil { return nil }
-        let regions = (targets ?? []).filter {
-            $0.pid == expected.ownerPID && $0.windowNumber == expected.number && point.isInside($0.frame)
-        }
-        let known = regions.filter { $0.role != nil && $0.labelDigest != nil }
-        let leaves = known.filter { region in !known.contains { $0.path.count > region.path.count && $0.path.starts(with: region.path) } }
+        let leaves = click.map { [$0.target] } ?? controls(at: point, in: expected.number, pid: expected.pid)
         guard !leaves.isEmpty else { return nil }
         let source = SystemMacAXActSource()
-        guard let hit = source.elementAtPosition(x: point.x, y: point.y, pid: hitPID, context: context) else {
+        guard let hit = source.elementAtPosition(x: point.x, y: point.y, pid: current.ownerPID, context: context) else {
             return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "The control under the image point cannot be read; look again with pixels:true.")
         }
-        guard leaves.contains(where: {
-            $0.role == hit.role && $0.labelDigest == Self.labelDigest(hit.title) && MacAXWindowIdentity.rectsMatch($0.frame, hit.frame)
-        }) else {
+        if let click, click.frame != click.target.frame || pressing != nil {
+            let shown = click.target
+            if seat?.window == expected.number, seat?.pid == expected.pid, click.point == point,
+               point.isInside(click.frame), hit.frame == click.frame, hit.role == shown.role, hit.enabled == true,
+               hit.actions.contains(kAXPressAction), Self.labelDigest(hit.title) == shown.labelDigest,
+               let control = shown.control, let window = control.window.nativeWindow, window == seat?.element,
+               control.window.holdsDocument(context: context),
+               let element = source.element(hit.handle), MacAXNativeElementIdentity(element: element) == control.element,
+               Self.standsOutsideRows(hit, in: source, window: window, context: context),
+               shown.identity == Self.identity(of: hit, in: source, context: context) {
+                if let pressing, pressing.pid == shown.pid, pressing.before.window.value == window, pressing.before.file != .unread {
+                    click.proven.withLock { $0 = pressing.before }
+                }
+                return nil
+            }
+            if click.frame != shown.frame {
+                return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "I couldn't confirm the same control at its new position. Look again with pixels:true.")
+            }
+        }
+        let here = leaves.filter { $0.role == hit.role && MacAXWindowIdentity.rectsMatch($0.frame, hit.frame) }
+        let isRenamed = context.afterOwnStep && here.contains { $0.identity != nil }
+            && Self.identity(of: hit, in: source, context: context).map { identity in here.contains { $0.identity == identity } } == true
+            && Self.standsOutsideRows(hit, in: source, context: context)
+        guard isRenamed || here.contains(where: { $0.labelDigest == Self.labelDigest(hit.title) }) else {
             return (MacLookFrameStore.ResolveFailure.staleFrame.rawValue, "The control the image showed at that point is not there now ("
                 + Self.named(hit.role, hit.title) + " is); "
-                + (moved(leaves, from: hit, pid: hitPID, source: source, context: context).map { $0 + ": act there or look again" } ?? "look again")
+                + (moved(leaves, from: hit, pid: current.ownerPID, source: source, context: context).map { $0 + ": act there or look again" } ?? "look again")
                 + " with pixels:true.")
         }
         return nil

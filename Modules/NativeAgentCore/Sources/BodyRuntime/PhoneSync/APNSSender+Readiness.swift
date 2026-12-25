@@ -6,15 +6,6 @@ import PersistenceCore
 import DeskCore
 // Blueprint: | `APNSSender+Readiness.swift` | Checked pairing, registration and optional APNs configuration. |
 extension APNSSender {
-    func workActivityConfiguration(dataRoot: URL) -> (configured: Bool, usable: Bool, error: String?) {
-        do {
-            guard try APNSConfig.loadIfPresent(from: dataRoot) != nil else { return (false, false, nil) }
-            return (true, true, nil)
-        }
-        catch {
-            return (true, false, error.localizedDescription)
-        }
-    }
     public func deliverableTargetCount(dataRoot: URL = PersistenceCore.defaultDataRoot()) async throws -> Int {
         let path = dataRoot.appendingPathComponent("paired_phones.json")
         do { return try PairedPhoneAuthority.pairedCountChecked(at: path) }
@@ -39,33 +30,12 @@ extension APNSSender {
             NSUnderlyingErrorKey: error,
         ])
     }
-    internal func loadTokens(dataRoot: URL, config: APNSConfig) async throws -> (tokens: [APNSToken], errors: [String]) {
-        let read = try await loadSwiftTokens(dataRoot: dataRoot)
-        return (filteredTokens(read.tokens, config: config), read.errors)
-    }
-    private func filteredTokens(_ tokens: [APNSToken], config: APNSConfig) -> [APNSToken] {
-        var byToken: [String: APNSToken] = [:]
-        for token in tokens {
-            if let configuredEnvironment = config.environment, token.environment != configuredEnvironment {
-                continue
-            }
-            if let configuredTopic = config.topic,
-               token.bundleId != configuredTopic {
-                continue
-            }
-            byToken[token.token] = token
-        }
-        return Array(byToken.values).sorted { $0.deviceId < $1.deviceId }
-    }
-    private func loadSwiftTokens(dataRoot: URL) async throws -> (tokens: [APNSToken], errors: [String]) {
+    func loadTokens(dataRoot: URL, config: APNSConfig) throws -> (tokens: [APNSToken], errors: [String]) {
         let path = dataRoot.appendingPathComponent("notifications/push_tokens.json")
-        let raw: JSONValue
-        do { raw = try await DurableFiles.readJSON(path, ifMissing: .object([:])) }
+        let root: [String: JSONValue]
+        do { root = try MacSyncMobileNotificationRelay.pushTokens(at: path).read() }
         catch { throw Self.notificationReadFailure(error, path: path) }
-        guard case .object(let root) = raw else {
-            throw Self.notificationReadFailure(CocoaError(.propertyListReadCorrupt), path: path)
-        }
-        var tokens: [APNSToken] = []
+        var tokens: [String: APNSToken] = [:]
         var errors: [String] = []
         for (key, value) in root.sorted(by: { $0.key < $1.key }) {
             do {
@@ -76,15 +46,18 @@ extension APNSSender {
                       deviceID == key, let environment = obj["environment"]?.stringValue,
                       let bundleID = obj["bundleId"]?.stringValue, !bundleID.isEmpty,
                       let lastSeen = obj["lastSeen"]?.stringValue else { throw CocoaError(.propertyListReadCorrupt) }
-                tokens.append(APNSToken(
+                let checked = try Environment.checked(environment)
+                if let wanted = config.environment, checked != wanted { continue }
+                if let topic = config.topic, bundleID != topic { continue }
+                tokens[token] = APNSToken(
                     deviceId: deviceID, pairedDeviceID: obj["pairedDeviceID"]?.stringValue,
-                    token: token, environment: try Environment.checked(environment), bundleId: bundleID,
-                    source: "swift_push_tokens", updatedAt: lastSeen))
+                    token: token, environment: checked, bundleId: bundleID,
+                    updatedAt: lastSeen)
             } catch {
                 errors.append("APNS registration \(key) in \(path.path) is unavailable: \(error.localizedDescription)")
             }
         }
-        return (tokens, errors)
+        return (tokens.values.sorted { $0.deviceId < $1.deviceId }, errors)
     }
     enum Environment: String, Codable, Sendable {
         case production, development
@@ -108,25 +81,10 @@ extension APNSSender {
     struct APNSConfig: Sendable {
         let teamId: String
         let keyId: String
-        let keyPath: String
+        let keyURL: URL
+        let key: P256.Signing.PrivateKey
         let topic: String?
         let environment: Environment?
-
-        internal func target(for token: APNSToken) -> APNSTarget {
-            APNSTarget(
-                token: token,
-                topic: topic ?? token.bundleId,
-                environment: environment ?? token.environment
-            )
-        }
-        static func load(from dataRoot: URL) throws -> APNSConfig {
-            guard let config = try loadIfPresent(from: dataRoot) else {
-                throw NSError(domain: "NativeAgentAPNS", code: -2, userInfo: [
-                    NSLocalizedDescriptionKey: "Direct APNS is not configured for this installation."
-                ])
-            }
-            return config
-        }
 
         static func loadIfPresent(from dataRoot: URL) throws -> APNSConfig? {
             let path = dataRoot
@@ -140,16 +98,15 @@ extension APNSSender {
                     NSLocalizedDescriptionKey: "The existing APNS configuration is not a JSON object."
                 ])
             }
-            let config = APNSConfig(
+            let keyURL = URL(fileURLWithPath: try Self.requiredString(obj, "key_path"))
+            return APNSConfig(
                 teamId: try Self.requiredString(obj, "team_id"),
                 keyId: try Self.requiredString(obj, "key_id"),
-                keyPath: try Self.requiredString(obj, "key_path"),
+                keyURL: keyURL,
+                key: try P256.Signing.PrivateKey(pemRepresentation: String(contentsOf: keyURL, encoding: .utf8)),
                 topic: try Self.optionalConfigString(obj, "topic"),
                 environment: try Self.optionalConfigString(obj, "environment").map(Environment.checked)
             )
-            _ = try P256.Signing.PrivateKey(pemRepresentation:
-                String(contentsOf: URL(fileURLWithPath: config.keyPath), encoding: .utf8))
-            return config
         }
         private static func requiredString(_ obj: [String: Any], _ key: String) throws -> String {
             guard let value = obj[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -169,22 +126,12 @@ extension APNSSender {
             return value
         }
     }
-    internal struct APNSTarget: Sendable {
-        let token: APNSToken
-        let topic: String
-        let environment: Environment
-
-        var host: String {
-            environment.host
-        }
-    }
     internal struct APNSToken: Sendable {
         let deviceId: String
         let pairedDeviceID: String?
         let token: String
         let environment: Environment
         let bundleId: String
-        let source: String
-        let updatedAt: String?
+        let updatedAt: String
     }
 }

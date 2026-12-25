@@ -196,58 +196,35 @@ public actor ActivitySpanStore {
     }
 
 
-    public func spansOverlapping(
-        from: Double,
-        to: Double,
-        limit: Int = 20_000,
-        policy: ActivityPolicy? = nil,
-        bundleID: String? = nil
+    func spansOverlapping(
+        from: Double, to: Double, limit: Int, policy: ActivityPolicy, bundleID: String?
     ) throws -> [ActivitySpan] {
-        let excluded = policy.map { Array($0.effectiveExcludedBundleIDs) } ?? []
+        let excluded = policy.effectiveExcludedBundleIDs
         return try dbQueue.read { db in
-            var predicate = "started_at < ? AND COALESCE(ended_at, last_seen_at) > ? AND COALESCE(ended_at, last_seen_at) > started_at"
-            var arguments: [DatabaseValueConvertible] = [to, from]
+            var sql = """
+            SELECT id, started_at, ended_at, last_seen_at, bundle_id, app_name,
+                   title_redacted, event_count, close_reason, tz_offset_min
+            FROM activity_span
+            WHERE started_at < ? AND COALESCE(ended_at, last_seen_at) > ? AND COALESCE(ended_at, last_seen_at) > started_at
+            """
+            var args: [DatabaseValueConvertible] = [to, from]
             if let bundleID, !bundleID.isEmpty {
-                predicate += " AND bundle_id = ?"
-                arguments.append(bundleID)
+                sql += " AND bundle_id = ?"
+                args.append(bundleID)
             }
-            return try Self.fetchSpans(
-                db,
-                predicate: predicate,
-                arguments: arguments,
-                excluded: excluded,
-                order: "started_at ASC",
-                limit: limit
-            )
+            if !excluded.isEmpty {
+                let placeholders = Array(repeating: "?", count: excluded.count).joined(separator: ", ")
+                sql += " AND bundle_id NOT IN (\(placeholders))"
+                for bundle in excluded { args.append(bundle) }
+            }
+            sql += " ORDER BY started_at ASC LIMIT ?"
+            args.append(limit)
+            let rows = try Row.fetchCursor(db, sql: sql, arguments: StatementArguments(args))
+            var spans: [ActivitySpan] = []
+            while let row = try rows.next() { spans.append(try Self.span(from: row)) }
+            return spans
         }
     }
-
-    private static func fetchSpans(
-        _ db: Database,
-        predicate: String,
-        arguments: [DatabaseValueConvertible],
-        excluded: [String],
-        order: String,
-        limit: Int
-    ) throws -> [ActivitySpan] {
-        var sql = """
-        SELECT id, started_at, ended_at, last_seen_at, bundle_id, app_name,
-               title_redacted, event_count, close_reason, tz_offset_min
-        FROM activity_span
-        WHERE \(predicate)
-        """
-        var args: [DatabaseValueConvertible] = arguments
-        if !excluded.isEmpty {
-            let placeholders = Array(repeating: "?", count: excluded.count).joined(separator: ", ")
-            sql += " AND bundle_id NOT IN (\(placeholders))"
-            args.append(contentsOf: excluded)
-        }
-        sql += " ORDER BY \(order) LIMIT ?"
-        args.append(limit)
-        return try Row.fetchAll(db, sql: sql, arguments: StatementArguments(args))
-            .map(Self.span(from:))
-    }
-
 
     @discardableResult
     public func purge(bundleID: String) throws -> Int {
@@ -315,7 +292,7 @@ public actor ActivitySpanStore {
               let count = Int(exactly: integer), count >= 0 else {
             throw InvalidStoredSpan(field: "event_count")
         }
-        let reason = (row["close_reason"] as String?).flatMap(ActivityCloseReason.init(rawValue:))
+        let reason: String? = try decode("close_reason")
         let endedAt: Double? = try decode("ended_at")
         return try ActivitySpan(
             id: decode("id"),
@@ -326,7 +303,7 @@ public actor ActivitySpanStore {
             appName: decode("app_name"),
             titleRedacted: decode("title_redacted"),
             eventCount: count,
-            closeReason: reason,
+            closeReason: reason.flatMap(ActivityCloseReason.init(rawValue:)),
             tzOffsetMin: decode("tz_offset_min")
         )
     }

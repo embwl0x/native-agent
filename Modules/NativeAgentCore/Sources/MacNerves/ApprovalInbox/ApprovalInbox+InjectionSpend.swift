@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ApprovalInbox+InjectionSpend.swift` | `ApprovalInbox`: `consumeInjectionApproval`, `loadSpends` |
+// Blueprint: | `ApprovalInbox+InjectionSpend.swift` | `ApprovalInbox`: `consumeInjectionApproval` |
 
 extension ApprovalInbox {
     public static let injectionSpendSchema = "mac-injection-approval-spend.v1"
@@ -17,7 +17,7 @@ extension ApprovalInbox {
     ) async -> ApprovalEffectSpendOutcome {
         let id = id.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else { return .unavailable }
-        return await consumeApprovedEffect(id: id, marker: [
+        return consumeApprovedEffect(id: id, marker: [
             "digest": .string(digest), "tool": .string(tool),
             "surface": .string(surface), "spentAt": .string(NativeTimestampFormat.fractionalUTCOffset(Date())),
         ], at: injectionSpendPath, schema: Self.injectionSpendSchema, actionField: "tool")

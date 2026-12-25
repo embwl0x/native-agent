@@ -7,15 +7,12 @@ import NativeAgentShared
 public struct EngineICloudIncomingTurnPort: ICloudIncomingTurnPort {
     private let engine: NativeAgentEngine
     private let client: @MainActor @Sendable () -> TurnRunner
-    private let receive: @MainActor @Sendable (String) -> Void
     private let presentation: @MainActor @Sendable () throws -> any MacChatTurnPresentationPort
 
     public init(engine: NativeAgentEngine, client: @escaping @MainActor @Sendable () -> TurnRunner,
-                received: @escaping @MainActor @Sendable (String) -> Void,
                 presentation: @escaping @MainActor @Sendable () throws -> any MacChatTurnPresentationPort) {
         self.engine = engine
         self.client = client
-        self.receive = received
         self.presentation = presentation
     }
     public func residentChatClient() -> TurnRunner {
@@ -32,8 +29,12 @@ public struct EngineICloudIncomingTurnPort: ICloudIncomingTurnPort {
             runID: turn.run)
     }
 
-    public func received(in sessionID: String) {
-        receive(sessionID)
+    public func handed(_ words: String, in sessionID: String) async -> InHand? {
+        await engine.told(.handedFromPhone(words), in: sessionID)
+    }
+
+    public func pointed(_ held: InHand, in sessionID: String) async -> InHand? {
+        await engine.told(fromPhone: held, in: sessionID)
     }
 
     public func completed(sessionID: String?) {

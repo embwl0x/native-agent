@@ -1,6 +1,6 @@
 import AppKit
 import NativeAgentShared
-// Blueprint: | `HUDController+Palette.swift` | The command palette in HUD view: while the HUD is up it alone answers the palette request (the Desk shown in its page pane answers with its own instead, as the window's Desk does), opening the shell's one `CommandPaletteView` as a pane on the HUD's glass, centred on the display of the pane the user types in (else the pointer's) a fifth of the way down and growing downward, the places closed first so a choice opens as the page, not a peek, and taking keyboard focus; Escape or a finished choice (its `isPresented`), a press anywhere outside its glass, or its window resigning key closes it through the HUD's leaving motion, and keyboard focus goes back to the pane that had it when the palette still held focus, or to Chat when the choice opened Chat |
+// Blueprint: | `HUDController+Palette.swift` | One HUD search, centred on the typing pane's screen, holding the previous place until navigation and returning focus on dismissal |
 
 extension HUDController {
     private static let paletteDrop: CGFloat = 0.2
@@ -15,8 +15,8 @@ extension HUDController {
     func hearPalette() {
         guard Self.paletteHeard.isEmpty else { return }
         let center = NotificationCenter.default
-        let asked = center.addObserver(of: nil, for: OpenCommandPaletteRequest.self) { _ in
-            HUDController.shared.askedForPalette()
+        let asked = center.addObserver(of: nil, for: OpenCommandPaletteRequest.self) { request in
+            HUDController.shared.openPalette(deskOnly: request.deskOnly)
         }
         let resigned = center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil, queue: .main) { notice in
             guard let window = notice.object as? NSWindow else { return }
@@ -28,24 +28,25 @@ extension HUDController {
         Self.paletteHeard = [asked, resigned]
     }
 
-    private func askedForPalette() {
-        guard isOn, !deskAnswers else { return }
-        openPalette()
-    }
-
-    private var deskAnswers: Bool {
-        guard DeskWindowPresentation.shared.hasMountedEditor, case .place(.item(let item))? = shown,
-              let page = panels[.page], page.isVisible, !HUDMotion.leaving(page) else { return false }
-        return (SidebarItem.shellHome(for: item)?.parent ?? item) == .desk
-    }
-
-    func openPalette() {
+    private func openPalette(deskOnly: Bool) {
         guard isOn else { return }
-        if let key = NSApp.keyWindow as? HUDPanel, key.pane != .palette { Self.paletteReturn = key }
-        if placesOpen { closePlaces() }
+        if paletteOpen, let palette {
+            palette.deskOnly = deskOnly
+            panels[.palette]?.makeKey()
+            return
+        }
+        let key = NSApp.keyWindow as? HUDPanel
+        Self.paletteReturn = key?.pane == .palette ? nil : key
+        palette = CommandPaletteModel(deskOnly: deskOnly)
+        endGrace()
         show(.palette)
         panels[.palette]?.makeKey()
         RendererProtection.shared.publish()
+    }
+
+    func preparePaletteLanding(_ target: FacePaletteTarget) {
+        if case .archived = target { return }
+        if isOn, placesOpen { closePlaces() }
     }
 
     func closePalette() {
@@ -54,8 +55,9 @@ extension HUDController {
         let returning = Self.paletteReturn as? HUDPanel
         Self.paletteReturn = nil
         close(.palette)
+        judgePlaces()
         if held {
-            let next = [returning, panels[.chat]].compactMap { $0 }.first { $0.isVisible && !HUDMotion.leaving($0) }
+            let next = [returning, panels[.chat]].compactMap { $0 }.first { $0.isVisible && !HUDMotion.leaving($0) && !$0.lift.away }
             next?.makeKey()
         }
         RendererProtection.shared.publish()
@@ -77,7 +79,7 @@ extension HUDController {
             ?? NSScreen.screens.first { NSMouseInRect(point, $0.frame, false) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let top = visible.maxY - visible.height * Self.paletteDrop + HUDPanel.margin
-        return DetachedChatFramePlacement.clamp(NSRect(x: visible.midX - size.width / 2, y: top - size.height,
-                                                       width: size.width, height: size.height), within: visible)
+        return WindowFrame.fit(NSRect(x: visible.midX - size.width / 2, y: top - size.height,
+                                                       width: size.width, height: size.height), in: visible)
     }
 }

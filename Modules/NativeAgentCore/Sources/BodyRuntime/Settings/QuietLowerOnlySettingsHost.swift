@@ -77,7 +77,7 @@ extension QuietLowerOnlySettingsHost {
         var rows: [QuietSetting] = []
         rows.append(SettingsActions.lowerOnly(
             id: "trust.chrome_control", page: "trust", label: "Chrome control in narrower modes",
-            whereUserDoesIt: "Trust → Mac → Chrome control",
+            whereUserDoesIt: "Trust → This Mac → Chrome control",
             note: "This is the saved switch for narrower modes. Full Mac allows Chrome while that standing is on; the extension must still be connected.",
             read: { _ in
                 guard let policy = self.trustPolicy else { throw QuietSettingError.unavailable("""
@@ -89,8 +89,8 @@ extension QuietLowerOnlySettingsHost {
         ).onTab("mac"))
         rows.append(SettingsActions.lowerOnly(
             id: "trust.pause_everything", page: "trust", label: "Pause everything", safe: true,
-            whereUserDoesIt: "Trust → Access → Security → Pause everything",
-            note: "On, every action stops until the user lifts it.",
+            whereUserDoesIt: "Trust → What I may do → Pause everything",
+            note: "On, the agent can talk but not act until the user lifts it; what the user presses still works.",
             read: { _ in try await SecurityCenter(dataRoot: root).status(limit: 1).killSwitchEnabled },
             write: { _, enabled, context in
                 guard await self.saveKillSwitchEnabled(enabled) else {
@@ -101,15 +101,15 @@ extension QuietLowerOnlySettingsHost {
         ))
         rows.append(SettingsActions.lowerOnly(
             id: "trust.activity_capture", page: "trust", label: "Activity capture",
-            whereUserDoesIt: "Trust → Features → Activity capture",
+            whereUserDoesIt: "Trust → Activity capture",
             note: "Off stops recording which app and window are in front. What was recorded stays.",
             read: { _ in try await self.activityCaptureEnabled },
             write: { _, enabled, context in await self.setActivityCaptureEnabled(enabled) }
         ).onTab("features"))
         rows.append(SettingsActions.lowerOnly(
             id: "trust.activity_model_access", page: "trust", label: "Let the agent read activity",
-            whereUserDoesIt: "Trust → Features → Activity capture",
-            note: "Full Mac allows trusted activity queries even when the saved switch is off. Lower trust.preset to stop that override.",
+            whereUserDoesIt: "Trust → Activity capture",
+            note: "Live access can stay on without recording. Full Mac allows it. History also requires recording.",
             read: { _ in
                 let fullMac = (await AppToolExecutor.freshQuietPosture(dataRoot: root))?.name == AppToolExecutor.fullMacModeName
                 let modelAccess = try await self.activityModelAccessEnabled
@@ -187,7 +187,7 @@ extension QuietLowerOnlySettingsHost {
                 rows.append(SettingsActions.lowerOnly(
                     id: "trust.agent_elevation_\(peer.id)", page: "trust",
                     label: "\(peer.name) may use your permissions",
-                    whereUserDoesIt: "Trust → Access → Connected agents → \(peer.name)",
+                    whereUserDoesIt: "Trust → Connected agents → \(peer.name)",
                     read: { _ in
                         guard let current = try peers.list().first(where: { $0.id == peer.id }) else {
                             throw QuietSettingError.unavailable("\(peer.name) is no longer in the checked contact list. Read connected agents again.")
@@ -250,7 +250,7 @@ extension QuietLowerOnlySettingsHost {
                     try await store.set(integrationId: integration, read: read, write: write, onlyRemovingAxes: onlyRemovingAxes)
                 }
             } catch MacIntegrationPermissionStoreError.wouldGainAxes(let gained) {
-                if let refused = await SettingsActions.usersCall("Giving \(name) \(gained.joined(separator: " and ")) access", "Trust → Mac → \(name)",
+                if let refused = await SettingsActions.usersCall("Giving \(name) \(gained.joined(separator: " and ")) access", "Trust → Apps and features → \(name)",
                     setting: setting, value: value, dataRoot: root, turn: context.turn) {
                     throw refused
                 }
@@ -279,7 +279,7 @@ extension QuietLowerOnlySettingsHost {
             let users: @Sendable (Set<String>, Set<String>, JSONValue, Turn) async -> QuietSettingError? = { want, now, value, turn in
                 let gained = want.subtracting(now)
                 return gained.isEmpty ? nil : await SettingsActions.usersCall(
-                    "Giving \(name) \(gained.sorted().joined(separator: " and ")) access", "Trust → Mac → \(name)",
+                    "Giving \(name) \(gained.sorted().joined(separator: " and ")) access", "Trust → Apps and features → \(name)",
                     setting: id, value: value, dataRoot: root, turn: turn)
             }
             rows.append(QuietSetting(
@@ -323,7 +323,7 @@ extension QuietLowerOnlySettingsHost {
                         guard on else { return nil }
                         do {
                             guard !(try await current().contains(mode)) else { return nil }
-                            return await SettingsActions.usersCall("Turning \(label) on", "Trust → Mac → \(name)", setting: axisID, value: value,
+                            return await SettingsActions.usersCall("Turning \(label) on", "Trust → Apps and features → \(name)", setting: axisID, value: value,
                                                                  dataRoot: root, turn: turn)
                         } catch { return .unavailable(error.localizedDescription) }
                     }
@@ -338,7 +338,7 @@ extension QuietLowerOnlySettingsHost {
         let telegram: @Sendable () throws -> TelegramConfig = {
             guard let saved = try TelegramConfig.loadSavedConfiguration(dataRoot: root, resolveCredential: false) else {
                 throw QuietSettingError.unavailable("""
-                    Telegram has no saved settings. Open Connectors → Telegram and save its configuration before reading or changing these controls.
+                    Telegram has no saved settings. Set it up in Connectors → Telegram first.
                     """)
             }
             return saved
@@ -376,27 +376,27 @@ extension QuietLowerOnlySettingsHost {
         }
         rows.append(SettingsActions.lowerOnly(
             id: "telegram.enabled", page: "telegram", label: "Telegram",
-            whereUserDoesIt: "Connectors → Telegram → Enable Telegram",
+            whereUserDoesIt: "Connectors → Telegram",
             note: "Off stops the bot answering; the token stays saved.",
             read: { _ in try telegram().enabled },
             write: { _, on, context in try await saveTelegram(context) { enabled, _, _, _ in enabled = on } }
         ))
         rows.append(SettingsActions.lowerOnly(
             id: "telegram.require_mention", page: "telegram", label: "Only answer when mentioned in a group",
-            safe: true, whereUserDoesIt: "Connectors → Telegram, then Save",
+            safe: true, whereUserDoesIt: "Connectors → Telegram → Only answer when mentioned in a group",
             read: { _ in try telegram().requireMention },
             write: { _, on, context in try await saveTelegram(context) { _, mention, _, _ in mention = on } }
         ))
         rows.append(SettingsActions.narrowOnly(
             id: "telegram.allowed_chat_ids", page: "telegram", label: "Allowed chat IDs",
-            whereUserDoesIt: "Connectors → Telegram → Allowed chat IDs, then Save",
+            whereUserDoesIt: "Connectors → Telegram → Allow a chat",
             note: "With both lists empty nobody reaches the bot.",
             read: { _ in try telegram().allowedChatIds.sorted().map(String.init) },
             write: { _, ids, context in try await saveTelegram(context) { _, _, chats, _ in chats = ids } }
         ))
         rows.append(SettingsActions.narrowOnly(
             id: "telegram.allowed_user_ids", page: "telegram", label: "Allowed user IDs",
-            whereUserDoesIt: "Connectors → Telegram → Allowed user IDs, then Save",
+            whereUserDoesIt: "Connectors → Telegram → Allow a user",
             note: "With both lists empty nobody reaches the bot.",
             read: { _ in try telegram().allowedUserIds.sorted().map(String.init) },
             write: { _, ids, context in try await saveTelegram(context) { _, _, _, users in users = ids } }

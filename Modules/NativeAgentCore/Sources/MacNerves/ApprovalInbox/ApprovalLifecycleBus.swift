@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ApprovalLifecycleBus.swift` | `ApprovalLifecycleBus`; Post-commit fan-out, no decision authority. |
+// Blueprint: | `ApprovalLifecycleBus.swift` | `ApprovalLifecycleBus`: post-commit fan-out, and which held host call still waits on an approval; no decision authority. |
 
 public enum ApprovalLifecyclePhase: String, Sendable, Equatable {
     case requested
@@ -73,9 +73,12 @@ public actor ApprovalLifecycleBus {
         return filedCards.removeValue(forKey: id) ?? []
     }
 
+    public func isHeld(_ record: ApprovalRecord) -> Bool {
+        hostCallID(record).flatMap { continuations[$0]?.host } == true
+    }
+
     public func awaitsHostReply(_ record: ApprovalRecord) -> Bool {
-        guard let id = hostCallID(record) else { return false }
-        return record.status == "resolved" && continuations[id]?.host == true
+        record.status == "resolved" && isHeld(record)
     }
 
     public func hostContext(_ record: ApprovalRecord) -> HostContext? {

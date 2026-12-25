@@ -246,7 +246,7 @@ profile_matches() {
   local profile="$1"
   local decoded="$2"
   local app_identifier aps profile_team get_task_allow
-  local beta_reports time_sensitive kvstore expiration expiration_epoch now_epoch
+  local beta_reports time_sensitive expiration expiration_epoch now_epoch
   app_identifier="$(plist_value "$decoded" Entitlements:application-identifier || true)"
   aps="$(plist_value "$decoded" Entitlements:aps-environment || true)"
   profile_team="$(plist_value "$decoded" TeamIdentifier:0 || true)"
@@ -254,9 +254,6 @@ profile_matches() {
   beta_reports="$(plist_value "$decoded" Entitlements:beta-reports-active || true)"
   time_sensitive="$(
     plist_value "$decoded" Entitlements:com.apple.developer.usernotifications.time-sensitive || true
-  )"
-  kvstore="$(
-    plist_value "$decoded" Entitlements:com.apple.developer.ubiquity-kvstore-identifier || true
   )"
   expiration="$(plutil -extract ExpirationDate raw -o - "$decoded" 2>/dev/null || true)"
   expiration_epoch="$(date -juf '%Y-%m-%dT%H:%M:%SZ' "$expiration" +%s 2>/dev/null || true)"
@@ -267,7 +264,6 @@ profile_matches() {
      "$get_task_allow" == "false" &&
      "$beta_reports" == "true" &&
      "$time_sensitive" == "true" &&
-     "$kvstore" == "$TEAM_ID."* &&
      "$expiration_epoch" =~ ^[0-9]+$ &&
      "$expiration_epoch" -gt "$now_epoch" ]] || return 1
   plist_scalar_or_array_contains "$decoded" \
@@ -458,7 +454,7 @@ validate_signed_app() {
     return
   fi
   local actual_bundle actual_source actual_version actual_build aps icloud_environment
-  local get_task_allow time_sensitive kvstore authority embedded_profile decoded_profile
+  local get_task_allow time_sensitive authority embedded_profile decoded_profile
   local application_identifier team_identifier
   actual_bundle="$(plist_value "$info" CFBundleIdentifier || true)"
   actual_source="$(plist_value "$info" NativeAgentMobileSourceKey || true)"
@@ -478,9 +474,6 @@ validate_signed_app() {
   )"
   time_sensitive="$(
     plist_value "$signed_entitlements" com.apple.developer.usernotifications.time-sensitive || true
-  )"
-  kvstore="$(
-    plist_value "$signed_entitlements" com.apple.developer.ubiquity-kvstore-identifier || true
   )"
   authority="$(codesign -dvv "$app" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')"
   [[ "$actual_bundle" == "$BUNDLE_ID" ]] ||
@@ -503,8 +496,6 @@ validate_signed_app() {
     local_fail "$context signed CloudKit container environment is not Production."
   [[ "$time_sensitive" == "true" ]] ||
     local_fail "$context is missing the time-sensitive notification entitlement."
-  [[ "$kvstore" == "$TEAM_ID."* ]] ||
-    local_fail "$context has a missing or mismatched iCloud KVS entitlement."
   plist_array_contains "$signed_entitlements" \
     com.apple.developer.icloud-services CloudKit ||
     local_fail "$context signed entitlements do not contain CloudKit."

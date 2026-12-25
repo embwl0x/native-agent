@@ -7,7 +7,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import ProviderRouting
-// Blueprint: | `DoorPipeline+Execution.swift` | Execution of the admitted effect and its outcome |
+// Blueprint: | `DoorPipeline+Execution.swift` | Execution of the admitted effect and its outcome; a press on a page that would send, buy, delete or sign in comes back with its terms and is judged again with them |
 
 extension DoorPipeline {
     func runAllowed(_ judged: inout JudgedCall) async throws -> JSONValue? {
@@ -33,6 +33,11 @@ extension DoorPipeline {
                 return turn.with(\.personAct, PersonAct(by: .card(id: replay.approvalID), tool: tool, input: input, spent: [.call])) }
                 ?? judged.wordTurn ?? turn,
             work: work)
+        if case .object(var fields) = result, let terms = fields.removeValue(forKey: PagePress.asks) {
+            let answer = try await dispatchNormalized(tool: tool, input: input.merging([PagePress.key: terms]) { $1 }, surface: surface, turn: turn, work: work)
+            guard case .object(let asked) = answer else { return answer }
+            return .object(asked.merging(fields) { own, _ in own })
+        }
         let reply = ToolResult(result)
         let stemAsks: Bool = if let asking = input["action"]?.stringValue { AppActionBinding.declaredBinding(asking)?.folded == false }
             else { input["action"] == nil && input["actions"]?.arrayValue != nil }
@@ -69,7 +74,7 @@ extension DoorPipeline {
         if turn.doorPreview == nil, let decidedRequester, !trustedBridge, tool != "app",
            reply.outcome == .succeeded {
             BodyDecidedRow.post(turn: turn, requester: decidedRequester, tool: tool, sessionID: policy.verifiedSessionId,
-                                  dataRoot: dataRoot, ran: true)
+                                  dataRoot: dataRoot, act: .ran)
         }
         return result
     }
@@ -86,6 +91,7 @@ extension DoorPipeline {
         var effectiveInput = input
         var capability: MacInjectionCapability?
 
+        if let hidden = MacInjectionArgRedaction.hiddenScriptText(tool: tool, input: input) { throw hidden }
         if MacInjectionArgRedaction.isRedacted(tool: tool, input: input) {
             guard let approvalID = injectionApprovalID,
                   let secrets = await MacInjectionSecretVault.shared.take(approvalID: approvalID),
@@ -137,7 +143,7 @@ extension DoorPipeline {
         if let call = work.authoredCall, call.tool == tool {
             await audit(admitted, turn: turn)
             result = try await call.perform()
-        } else if AuthoredToolEffects.primitiveCapabilities[tool] != nil || tool.hasPrefix("fetch.") {
+        } else if AuthoredToolEffects.needsLiveRun(tool) {
             throw ToolFailureError("The originating ability run ended; its primitive broker is no longer available. This primitive call did not run.",
                 effects: .none, owner: "originating ability run",
                 nextCall: (try? TurnEngine.dispatchReceiptCall(turn: turn).serialize(pretty: false)),
@@ -153,32 +159,6 @@ extension DoorPipeline {
             if turn.doorPreview == nil { try await securityCenter.record(admitted) }
             let admission = SecurityToolAdmission(envelope: admitted, tool: tool, input: finalInput, surface: surface, turn: turn)
             result = try await endpoint.executeAdmitted(consume admission, invocation: policy.scoping(invocation))
-        }
-        let reply = ToolResult(result)
-        if surface == "chat", tool == FirstConversationPersonaProgression.writeTool,
-           finalInput["preview"] != .bool(true), reply.outcome == .succeeded {
-            let root = securityCenter.dataRoot, session = executionSessionID
-            let progressionFailure: String? = await settle {
-                do {
-                    _ = try await FirstConversationPersonaProgression.settleSuccessfulWrite(
-                        tool: tool, input: finalInput, dataRoot: root, sessionID: session)
-                    return nil
-                } catch {
-                    RepairOwed.owe(root, id: "first-conversation:" + UUID().uuidString, kind: .run,
-                        operation: "first_conversation.progression", owner: PersonaRootResolver.resolveIsolated(dataRoot: root).path,
-                        words: """
-                            The persona append succeeded, but its progression remains owed: \(error.localizedDescription). Inspect the retained token \
-                            and what SOUL or VOICE now holds; repair progression without appending the same section again.
-                            """)
-                    return error.localizedDescription
-                }
-            }
-            if let progressionFailure, case .object(var fields) = result {
-                fields["progression_status"] = .string("repair_owed")
-                fields["progression_detail"] = .string("The persona append succeeded. Repair its progression without repeating the append: "
-                    + progressionFailure)
-                return .object(fields)
-            }
         }
         return result
     }

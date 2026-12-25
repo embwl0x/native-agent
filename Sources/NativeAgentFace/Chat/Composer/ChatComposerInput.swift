@@ -1,203 +1,206 @@
-import Foundation
-import SwiftUI
 import AppKit
+import Foundation
 import NativeAgentShared
-import UniformTypeIdentifiers
-// Blueprint: | `ChatComposerInput.swift` | `ChatComposerInput`: draft-local text entry, slash menu, recipient chip and command-key handling |
+import SwiftUI
+// Blueprint: | `ChatComposerInput.swift` | `ChatComposerInput`: the composer of the main chat, the HUD's chat and a detached chat: the field with the files that go with it and what the user holds over it (`ComposerHand`, its height the box's growth), attachments, voice, chat settings, Stop and Send on one plate and its foot under it |
+
+struct ChatComposerActs {
+    let toggleVoice: () -> Void
+    let captureScreen: () -> Void
+    let attach: () -> Void
+    let send: () -> Void
+    var suggestsCommands = false
+    let goTo: (InHand) -> Void
+}
 
 struct ChatComposerInput: View {
+    @Environment(AppModel.self) private var appModel
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
+    @Environment(ComposerShellState.self) private var cards: ComposerShellState?
     let draft: ChatComposerDraft
-    let placeholder: String
+    let session: String
     var isActive = true
-    var recipient: String? = nil
-    let voiceInput: FaceVoiceInput
-    let screenCaptureAllowed: Bool
-    let screenCaptureDisabled: Bool
-    let pendingAttachmentCount: Int
-    let hasPendingAttachments: Bool
-    let isRunning: Bool
-    let isCapturing: Bool
-    var isRoutingSaving: Bool = false
+    var showsSettings = true
     @FocusState.Binding var inputFocused: Bool
-    let onToggleVoice: () -> Void
-    let onDiscardVoice: () -> Void
-    let onCaptureScreen: () -> Void
-    let onAttach: () -> Void
-    let onStop: () -> Void
-    let onSend: () -> Void
-    let onSlashCommand: (String) -> Void
-    let onDrop: ([NSItemProvider]) -> Void
+    let acts: ChatComposerActs
+    var onGoTo: ((String) -> Void)?
+    var measured: ((_ resting: CGFloat, _ growth: CGFloat) -> Void)?
 
     @State private var focusWordToken = 0
+    @State private var whole: CGFloat = 0
+    @State private var field: CGFloat = 0
+    @State private var oneLine: CGFloat = 0
 
-    fileprivate var canSend: Bool {
-        !isCapturing && !isRoutingSaving
-            && (draft.hasVisibleText || hasPendingAttachments)
+    private struct Measure: Equatable {
+        var resting: CGFloat
+        var growth: CGFloat
     }
+
+    private var measure: Measure? {
+        guard measured != nil, whole > 0, field > 0, oneLine > 0 else { return nil }
+        return Measure(resting: (whole - field + oneLine).rounded(), growth: max(0, field - oneLine).rounded())
+    }
+
+    private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: NativeAgentShellLayout.composerRadius, style: .continuous) }
+
+    private func readiness() -> ComposerReadiness { appModel.readiness(in: session) }
 
     var body: some View {
-        MacChatComposerControlStrip(
-            isListening: voiceInput.isListening || voiceInput.isStarting,
-            isStopping: voiceInput.isStopping,
-            screenCaptureAllowed: screenCaptureAllowed,
-            screenCaptureDisabled: screenCaptureDisabled,
-            pendingAttachmentCount: pendingAttachmentCount,
-            isRunning: isRunning,
-            canSend: { canSend },
-            onToggleVoice: onToggleVoice,
-            onDiscardVoice: onDiscardVoice,
-            onCaptureScreen: onCaptureScreen,
-            onAttach: onAttach,
-            onStop: onStop,
-            onSend: onSend,
-            onFocusRequest: { inputFocused = true },
-            isFocused: inputFocused,
-            showsConversationSettings: true,
-            focusWordToken: focusWordToken
-        ) {
-            ChatComposerField(input: self, focusWordToken: $focusWordToken)
-        }
-    }
-}
-
-private struct ChatComposerField: View {
-    let input: ChatComposerInput
-    @Environment(\.quietOffscreenRead) private var quietOffscreenRead
-    @Binding var focusWordToken: Int
-    @State private var showSlashMenu = false
-    @State private var slashMenuHeight: CGFloat = 0
-    @State private var slashFilter = ""
-    @State private var selectedSlashCommandID: String?
-
-    private var slashCommands: [ChatSlashCommandDescriptor] {
-        SlashCommandMenu.commands(filter: slashFilter)
-    }
-
-    private var selectedSlashCommand: ChatSlashCommandDescriptor? {
-        slashCommands.first { $0.id == selectedSlashCommandID } ?? slashCommands.first
-    }
-
-    private func selectSlashCommand(_ command: String) {
-        guard input.canSend else { return }
-        if command.hasSuffix(" ") {
-            input.draft.edit("/" + command)
-        } else {
-            input.onSlashCommand(command)
-        }
-        showSlashMenu = false
-        input.inputFocused = true
-    }
-
-    private func handleSlashKey(_ keyCode: UInt16) -> Bool {
-        guard showSlashMenu else { return false }
-        switch keyCode {
-        case 126, 125:
-            let commands = slashCommands
-            guard !commands.isEmpty else { return false }
-            let index = commands.firstIndex { $0.id == selectedSlashCommandID } ?? 0
-            let next = min(max(index + (keyCode == 126 ? -1 : 1), 0), commands.count - 1)
-            selectedSlashCommandID = commands[next].id
-            NSAccessibility.post(element: NSApp, notification: .announcementRequested, userInfo: [
-                .announcement: commands[next].helpLine,
-                .priority: NSAccessibilityPriorityLevel.medium.rawValue
-            ])
-        case 36, 76:
-            guard let command = selectedSlashCommand else { return false }
-            selectSlashCommand(command.selection)
-        case 53:
-            showSlashMenu = false
-        default:
-            return false
-        }
-        return true
-    }
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
-            if let recipient = input.recipient { ComposerRecipientChip(name: recipient) }
-            TextField(
-                input.voiceInput.isListening ? "" : (input.recipient == nil ? input.placeholder : "Message…"),
-                text: input.draft.textBinding,
-                axis: .vertical
-            )
-            .textFieldStyle(.plain)
-            .accessibilityLabel(input.recipient.map { "Message \($0)" } ?? input.placeholder)
-            .accessibilityIdentifier(FaceComposerFocus.identifier(session: input.draft.sessionId,
-                                                                 active: input.isActive && !quietOffscreenRead))
-            .accessibilityHint(showSlashMenu ? selectedSlashCommand?.helpLine ?? "" : "")
-            .transcriptFont()
-            .lineLimit(1...5)
-            .focused(input.$inputFocused)
-            .shellComposerKeyboardTarget(
-                isFocused: input.isActive && input.inputFocused,
-                focus: { input.inputFocused = true },
-                tabInto: { backwards in
-                    guard !backwards else { return false }
-                    focusWordToken += 1
-                    input.inputFocused = false
-                    return true
-                },
-                suggestionKey: handleSlashKey,
-                onPaste: input.onDrop
-            )
-            .foregroundStyle(input.voiceInput.isListening ? ShellInk.quiet : ShellInk.text)
-            .italic(input.voiceInput.isListening)
-            .onSubmit { if input.canSend { input.onSend() } }
-            .onPasteCommand(of: [.fileURL, .image], perform: input.onDrop)
-            .onChange(of: input.draft.text) { _, newVal in
-                if newVal.hasPrefix("/") {
-                    let afterSlash = String(newVal.dropFirst())
-                    let hasArgsAlready = afterSlash.rangeOfCharacter(from: .whitespacesAndNewlines) != nil
-                    let firstToken = afterSlash.components(separatedBy: .whitespacesAndNewlines).first ?? afterSlash
-                    let lowerToken = firstToken.lowercased()
-                    let prefixMatch = !hasArgsAlready && (
-                        lowerToken.isEmpty
-                        || !SlashCommandMenu.commands(filter: lowerToken).isEmpty
+        let solid = reduceTransparency || quietOffscreenRead
+        let stop = appModel.shownStop(in: session)
+        VStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: NativeAgentShellLayout.plateGap) {
+                ComposerHand(session: session, files: session, focused: inputFocused, goTo: acts.goTo) {
+                    ComposerField(
+                        draft: draft, placeholder: ChatShellCopy.composerPlaceholder, active: isActive, focused: $inputFocused,
+                        tabInto: showsSettings ? { backwards in
+                            guard !backwards else { return false }
+                            focusWordToken += 1
+                            inputFocused = false
+                            return true
+                        } : nil,
+                        suggestsCommands: acts.suggestsCommands, onSend: acts.send
                     )
-                    if prefixMatch {
-                        slashFilter = afterSlash
-                        selectedSlashCommandID = slashCommands.first?.id
-                        showSlashMenu = true
-                    } else {
-                        showSlashMenu = false
-                        slashFilter = ""
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if measured != nil { field = $0 } }
+                .background(alignment: .topLeading) {
+                    if measured != nil {
+                        Text(verbatim: ChatShellCopy.composerPlaceholder)
+                            .transcriptFont()
+                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .hidden()
+                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { oneLine = $0 }
                     }
-                } else {
-                    showSlashMenu = false
-                    slashFilter = ""
                 }
-            }
-            .overlay(alignment: .topLeading) {
-                if showSlashMenu {
-                    SlashCommandMenu(filter: slashFilter, selectedCommand: selectedSlashCommand?.id,
-                                     onSelect: selectSlashCommand, onDismiss: {
-                        showSlashMenu = false
-                    })
-                    .fixedSize()
-                    .houseSurface(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous))
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { slashMenuHeight = $0 }
-                    .offset(y: -(slashMenuHeight + NativeAgentShellLayout.menuRowHeight))
-                    .zIndex(10)
+                HStack(spacing: NativeAgentSpacing.xs) {
+                    ComposerAttachMenu(session: session, isRunning: stop != nil, onCaptureScreen: acts.captureScreen, onAttach: acts.attach)
+                    ComposerVoiceButton(draft: draft, onToggle: acts.toggleVoice)
+                    if showsSettings { ChatComposerSettings(focusWordToken: focusWordToken) } else { Spacer(minLength: 0) }
+                    ComposerSend(stop: stop, readiness: readiness, onSend: acts.send)
                 }
+                .pointerStyle(.default)
             }
+            .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+            .padding(.vertical, NativeAgentSpacing.md)
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        cards?.dismiss()
+                        inputFocused = true
+                    }
+                    .pointerStyle(.default)
+                if solid {
+                    shape.fill(Color(nsColor: .controlBackgroundColor))
+                        .overlay { shape.strokeBorder(NativeAgentShell.hairline, lineWidth: 1) }
+                }
+                HazeBottomGlow(cornerRadius: NativeAgentShellLayout.composerRadius)
+                ThinkingGlow(kind: .shimmer, cornerRadius: NativeAgentShellLayout.composerRadius, sessionId: session)
+            }
+            .glassEffect(solid ? .identity : HouseGlass.plate, in: shape)
+            .shellFocusRing(shape, focused: inputFocused)
+            .overlay { ThinkingGlow(kind: .rim, cornerRadius: NativeAgentShellLayout.composerRadius, sessionId: session) }
+            ComposerFoot(draft: draft, readiness: readiness) { MacChatOtherSessionsBanner(sessionID: session, onGoTo: onGoTo) }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { if measured != nil { whole = $0 } }
+        .onChange(of: measure, initial: true) { _, now in if let now { measured?(now.resting, now.growth) } }
+        .onAppear { cards?.session = session }
+        .onChange(of: session) { _, session in cards?.session = session }
+        .onDisappear { cards?.session = nil }
+        .onChange(of: inputFocused) { _, focused in if focused { cards?.dismiss() } }
+        .onChange(of: stop != nil) { _, running in if running { cards?.dismiss() } }
+    }
+}
+
+private struct ComposerAttachMenu: View {
+    @Environment(AppModel.self) private var appModel
+    let session: String
+    let isRunning: Bool
+    let onCaptureScreen: () -> Void
+    let onAttach: () -> Void
+
+    var body: some View {
+        let allowed = appModel.settingsScreenCaptureEnabled == true
+        let count = appModel.chatPendingAttachments[session]?.count ?? 0
+        HeldControlSize { Menu {
+            Button {
+                if allowed { onCaptureScreen() } else {
+                    MacFaceLinks.show(.init(page: "trust", item: "trust.screen_capture", session: nil, message: nil))
+                }
+            } label: {
+                Label(allowed ? "Show my screen" : "Enable screen capture in Trust", systemImage: "camera.viewfinder")
+            }
+            .disabled(allowed && (isRunning || appModel.chatCapturing.values.contains(session)))
+            Button(action: onAttach) { Label("Attach a file or folder…", systemImage: "paperclip") }
+        } label: {
+            Image(systemName: "plus")
+                .font(ShellType.bodyMedium)
+                .foregroundStyle(ShellInk.quiet)
+                .frame(width: NativeAgentShellLayout.glyphButtonSize, height: NativeAgentShellLayout.glyphButtonSize)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize() }
+        .help("Screen capture and attachments")
+        .accessibilityLabel(count == 0 ? "Message options" : "Message options, \(count) attachment\(count == 1 ? "" : "s")")
+        .ownControl(.attach)
+    }
+}
+
+private struct ComposerVoiceButton: View {
+    let draft: ChatComposerDraft
+    let onToggle: () -> Void
+
+    var body: some View {
+        let voice = draft.voiceInput
+        let microphone = voice.microphone
+        let listening = microphone == .listening
+        Button(action: onToggle) { glyph(listening ? "mic.fill" : "mic", lit: listening) }
+            .buttonStyle(.shellGlyph)
+            .help(listening ? "Stop listening" : "Voice input")
+            .accessibilityLabel(listening ? "Stop listening" : "Voice input")
+            .disabled(!listening && microphone != .off)
+            .ownControl(.voice)
+        if microphone == .opening {
+            Button("Cancel") { draft.endDictation(discard: true) }
+                .buttonStyle(.shellPlain)
+                .font(ShellType.label)
+                .help("Stop opening the microphone")
+        } else if voice.operation != nil {
+            Button { draft.endDictation(discard: true) } label: { glyph("xmark", lit: false) }
+                .buttonStyle(.shellGlyph)
+                .help("Discard voice input")
+                .accessibilityLabel("Discard voice input")
+        }
+        if let words = Self.words(microphone) {
+            Text(words)
+                .font(ShellType.label)
+                .foregroundStyle(ShellInk.quiet)
+                .lineLimit(1)
         }
     }
-}
 
-struct ComposerRecipientChip: View {
-    let name: String
-    var body: some View {
-        Text("To: \(name)")
-            .font(ShellType.captionMedium)
-            .foregroundStyle(ShellInk.quiet)
-            .lineLimit(1)
-            .padding(.horizontal, NativeAgentSpacing.sm)
-            .padding(.vertical, NativeAgentSpacing.xs)
-            .background(NativeAgentShell.softFill, in: Capsule())
-            .fixedSize()
+    private static func words(_ microphone: FaceVoiceInput.Microphone) -> String? {
+        switch microphone {
+        case .off, .listening: nil
+        case .opening: "Opening the microphone…"
+        case .closing: "Closing the microphone…"
+        case .finishing: "Finishing your words…"
+        }
+    }
+
+    @ViewBuilder
+    private func glyph(_ name: String, lit: Bool) -> some View {
+        let image = Image(systemName: name)
+            .font(ShellType.bodyMedium)
+            .frame(width: NativeAgentShellLayout.glyphButtonSize, height: NativeAgentShellLayout.glyphButtonSize)
+        if lit { image.foregroundStyle(ShellInk.text) } else { image }
     }
 }
-
 
 enum ChatTranscriptPresentation {
     static func hasVisibleText(_ text: some StringProtocol) -> Bool {

@@ -33,7 +33,7 @@ public enum GrokBotConnection {
               case .string(let peerID)? = plan["peer_id"],
               let contact = try? AgentPeerStore(dataRoot: dataRoot).list().first(where: { $0.id == peerID && $0.transport == .grokBot }) else { return answer }
         fields["next_call"] = .object(["tool": .string("app"), "input": .object(["action": .string("agent.connect"),
-            "args": .object(["agent": .string(contact.name)])])])
+            "args": .object(["name": .string("peer:" + contact.id)])])])
         return .object(fields)
     }
 
@@ -136,13 +136,10 @@ public enum GrokBotConnection {
         let steps: [String]
         let detail: String
     }
-    private static func words(_ input: [String: JSONValue], dataRoot: URL, parts: Parts.Invocation) async -> Result<SetupWords, PartCallError> {
-        let said = await Parts(root: dataRoot).call(id: "grok-bot-setup", input: .object(input), invocation: parts, as: SetupWords.self)
-        switch said {
-        case .success(let words): return .success(words)
-        case .failure(let error): return .failure(error)
-        }
+    private static func words(_ input: [String: JSONValue], dataRoot: URL, parts: Parts.Invocation) async -> PartCallResult<SetupWords> {
+        await Parts(root: dataRoot).call(id: "grok-bot-setup", input: .object(input), invocation: parts, as: SetupWords.self)
     }
+
     private static func steps(_ words: SetupWords, chat: String, routine: String, extra: [String: JSONValue]) -> JSONValue {
         var fields: [String: JSONValue] = ["status": .string("needs_agent_steps"), "completed": .bool(false), "automatic_resend": .bool(false),
             "chat": .string(chat), "routine": .string(routine), "message": .string(words.message),
@@ -209,7 +206,7 @@ extension GrokBotConnection {
         guard ["creating", "secure-paste"].contains(contact.grokSetup ?? "") else {
             throw notTaken("\(contact.name) is not waiting for its webhook (setup is \(contact.grokSetup ?? "not started")). Connect it first.")
         }
-        let (copied, generation) = await MainActor.run { (NSPasteboard.general.string(forType: .string), NSPasteboard.general.changeCount) }
+        let (generation, copied) = await MainActor.run { (NSPasteboard.general.changeCount, NSPasteboard.general.string(forType: .string)) }
         guard let copied, !copied.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw notTaken("The clipboard holds no text. Press the routine's own Copy in Grok Bot, then call agent.grok_paste again; nothing was saved.")
         }
@@ -222,13 +219,13 @@ extension GrokBotConnection {
                 agent.grok_paste again; nothing was saved.
                 """)
         }
-        await MainActor.run { if NSPasteboard.general.changeCount == generation { NSPasteboard.general.clearContents() } }
         guard let taken else {
             throw notTaken("""
                 The clipboard does not hold a webhook address or key in a form the secure field takes ({"url":"…","key":"…"}, the address and key \
                 separated by a space or new line, or either alone). Press the routine's own Copy in Grok Bot, then call agent.grok_paste again.
                 """)
         }
+        await MainActor.run { if NSPasteboard.general.changeCount == generation { NSPasteboard.general.clearContents() } }
         if taken.complete {
             return (true, "Set up: the webhook address and key are in Keychain (not shown). Send one message to verify an actual reply.")
         }

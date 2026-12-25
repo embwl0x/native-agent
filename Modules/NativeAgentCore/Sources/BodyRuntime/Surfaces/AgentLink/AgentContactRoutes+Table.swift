@@ -46,7 +46,7 @@ extension AgentContactRoutes {
                     throw ToolFailureError("do must be put, cross or remove. Nothing changed.", effects: .none, code: "invalid_input")
                 }
                 result = try await ToolDispatcher(dataRoot: dataRoot, allowProcessGlobalTools: false)
-                    .tableChange(verb: verb, input: arguments.filter { $0.key != "do" }, by: by, contact: true) { apply in
+                    .pieceChange(verb: verb, input: arguments.filter { $0.key != "do" }, by: by, contact: true) { apply in
                         let entry = AgentTableRead(at: Date(), piece: "table", title: "the table", action: verb)
                         return try store.recordTableWrite(peerID: peerID, entry, apply: apply) ?? .null
                     }

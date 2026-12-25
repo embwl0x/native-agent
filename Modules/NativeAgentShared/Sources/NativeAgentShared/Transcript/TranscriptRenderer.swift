@@ -7,7 +7,7 @@ import SwiftUI
 import UIKit
 #endif
 
-// Blueprint: | `TranscriptRenderer.swift` | `TranscriptRenderer`, `TranscriptLook`, `TranscriptFoldLink`: one block as one styled paragraph on the press, shared header and provenance heights, and each platform's look, the Mac's whole look here so the body's press and the window draw a paragraph alike |
+// Blueprint: | `TranscriptRenderer.swift` | `TranscriptRenderer`, `TranscriptLook`, `TranscriptOwnLink` (a fold's, and the line of what the user held over a message): a block as styled paragraphs on the press, shared header and provenance heights, and each platform's look, the Mac's whole look here so the body's press and the window draw a paragraph alike, its inks travelling and kept by name (`name`) and drawn as the window's own (`ink`) |
 
 public struct TranscriptLook {
     public static let provenanceHeight: CGFloat = 16
@@ -24,7 +24,6 @@ public struct TranscriptLook {
         public static let replyLineSpacing: CGFloat = TranscriptLook.lineSpacing(font(bodySize, scale: 1), leading: replyLeading)
         public static let userBubbleMaxWidth: CGFloat = 512
         public static let messageGap: CGFloat = 16
-        public static let trouble = Color.adaptive(dark: 0xFF9F0A, light: 0x864800)
 
         public static let text = NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark]) == .vibrantDark ? .white : .labelColor
@@ -47,16 +46,35 @@ public struct TranscriptLook {
             }
         }
 
-        public static func ink(_ paragraph: NSMutableAttributedString) {
-            paragraph.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: paragraph.length)) { value, range, _ in
-                guard let role = value as? NSColor, role.type == .catalog else { return }
-                let ink: NSColor? = switch role.colorNameComponent {
-                case NSColor.labelColor.colorNameComponent: text
-                case NSColor.secondaryLabelColor.colorNameComponent: secondary
-                case NSColor.systemOrange.colorNameComponent: troubleInk
-                default: nil
+        private static let inked: [(drawn: NSAttributedString.Key, named: NSAttributedString.Key)] = [
+            (.foregroundColor, TranscriptKey.ink), (.underlineColor, TranscriptKey.underlineInk),
+        ]
+
+        static func name(_ paragraph: NSMutableAttributedString) {
+            let whole = NSRange(location: 0, length: paragraph.length)
+            for key in inked {
+                paragraph.enumerateAttribute(key.drawn, in: whole) { value, range, _ in
+                    guard let role = value as? NSColor, role.type == .catalog else { return }
+                    paragraph.removeAttribute(key.drawn, range: range)
+                    paragraph.addAttribute(key.named, value: role.colorNameComponent, range: range)
                 }
-                if let ink { paragraph.addAttribute(.foregroundColor, value: ink, range: range) }
+            }
+        }
+
+        static func ink(_ paragraph: NSMutableAttributedString) {
+            let whole = NSRange(location: 0, length: paragraph.length)
+            for key in inked {
+                paragraph.enumerateAttribute(key.named, in: whole) { value, range, _ in
+                    guard let role = value as? String else { return }
+                    let ink: NSColor = switch role {
+                    case NSColor.secondaryLabelColor.colorNameComponent: secondary
+                    case NSColor.systemOrange.colorNameComponent: troubleInk
+                    case NSColor.systemTeal.colorNameComponent: NSColor(NativeAgentMaterial.needsYou)
+                    default: text
+                    }
+                    paragraph.addAttribute(key.drawn, value: ink, range: range)
+                }
+                paragraph.removeAttribute(key.named, range: whole)
             }
         }
 
@@ -106,6 +124,11 @@ public struct TranscriptLook {
 
     public var styleLink: (_ link: URL, _ base: TranscriptFont, _ attributes: inout [NSAttributedString.Key: Any]) throws -> Void
     public var foldLink: (_ group: String) throws -> Any
+    public var handLink: (_ messageID: String) throws -> Any
+    public var placeLink: (_ place: String) throws -> Any
+    public var openLink: (_ id: String) throws -> Any = { TranscriptOwnLink.open.url($0) }
+    public var takeBackLink: (_ messageID: String) throws -> Any = { TranscriptOwnLink.takeBack.url($0) }
+    public var waiting: TranscriptColor
 
     public init(gutter: CGFloat, userSeatRoom: CGFloat, userTextMax: CGFloat, bubblePadH: CGFloat, replyLineSpacing: CGFloat,
                 userLineSpacing: CGFloat, quietLineSpacing: @escaping (_ role: String) -> CGFloat, listMarkerColumn: CGFloat,
@@ -114,7 +137,8 @@ public struct TranscriptLook {
                 code: TranscriptFont, caption: TranscriptFont, foldHeadline: TranscriptFont, codeLabel: TranscriptFont?,
                 label: TranscriptColor, secondary: TranscriptColor, listMarker: TranscriptColor, trouble: @escaping () -> TranscriptColor,
                 styleLink: @escaping (_ link: URL, _ base: TranscriptFont, _ attributes: inout [NSAttributedString.Key: Any]) throws -> Void,
-                foldLink: @escaping (_ group: String) throws -> Any,
+                foldLink: @escaping (_ group: String) throws -> Any, handLink: @escaping (_ messageID: String) throws -> Any,
+                placeLink: @escaping (_ place: String) throws -> Any, waiting: TranscriptColor,
                 headingLineSpacing: CGFloat? = nil, headingGap: CGFloat = NativeAgentSpacing.xl) {
         self.gutter = gutter
         self.userSeatRoom = userSeatRoom
@@ -145,6 +169,9 @@ public struct TranscriptLook {
         self.trouble = trouble
         self.styleLink = styleLink
         self.foldLink = foldLink
+        self.handLink = handLink
+        self.placeLink = placeLink
+        self.waiting = waiting
     }
 }
 
@@ -159,18 +186,17 @@ public struct TranscriptRenderer {
 
     public func prepared(_ block: TranscriptBlock, relativeTo day: Date = Date()) throws -> TranscriptRenderedParagraph {
         let paragraph = try render(block, relativeTo: day)
-        let hidden = NSMutableAttributedString(string: " ", attributes: paragraph.separator.attributes(at: 0, effectiveRange: nil))
-        hidden.addAttribute(TranscriptKey.liveHidden, value: NSNumber(value: true), range: NSRange(location: 0, length: 1))
+#if canImport(AppKit)
+        TranscriptLook.Mac.name(paragraph.body)
+#endif
         return try TranscriptRenderedParagraph(block: block,
             body: AttributedString(paragraph.body, including: TranscriptAttributes.self),
             separator: AttributedString(paragraph.separator, including: TranscriptAttributes.self),
-            hidden: AttributedString(hidden, including: TranscriptAttributes.self),
             mapping: .mapped([]))
     }
 
     public func render(_ block: TranscriptBlock, relativeTo day: Date = Date()) throws
         -> (body: NSMutableAttributedString, separator: NSAttributedString) {
-        let attributes = try paragraphAttributes(block)
         let body: NSMutableAttributedString
         switch block.kind {
         case .user(let runs, _, _):
@@ -186,21 +212,37 @@ public struct TranscriptRenderer {
             body.append(try inline(runs, font: look.body, color: look.label))
         case .code(_, let text):
             body = NSMutableAttributedString(string: TranscriptRevealMapping.oneParagraph(text),
-                                             attributes: [.font: look.code, .foregroundColor: look.label])
+                                             attributes: [.font: look.code, .foregroundColor: look.label, .writingDirection: Self.logicalOrder])
         case .foldHeadline(let text, let failed):
             body = NSMutableAttributedString(string: TranscriptRevealMapping.oneParagraph(text), attributes: [
                 .font: look.foldHeadline, .foregroundColor: failed ? look.trouble() : look.secondary,
             ])
-            do {
-                body.addAttribute(.link, value: try look.foldLink(block.messageID), range: NSRange(location: 0, length: body.length))
-            } catch {
-                body.append(NSAttributedString(string: " · Action unavailable: \(error.localizedDescription)",
-                                               attributes: [.font: look.quiet, .foregroundColor: look.trouble()]))
-            }
+            link(body, to: look.foldLink, block.messageID)
+        case .hand(let held):
+            body = NSMutableAttributedString(string: TranscriptRevealMapping.oneParagraph(held.shown), attributes: [
+                .font: look.quiet, .foregroundColor: look.secondary,
+            ])
+            link(body, to: look.handLink, block.messageID)
         case .foldDetail(let text, let failed):
             body = NSMutableAttributedString(string: TranscriptRevealMapping.oneParagraph(text), attributes: [
                 .font: look.quiet, .foregroundColor: failed ? look.trouble() : look.secondary,
             ])
+        case .change(let change):
+            let ink = change.left == true ? look.trouble() : look.secondary
+            body = NSMutableAttributedString(string: TranscriptRevealMapping.oneParagraph(change.title), attributes: [
+                .font: look.foldHeadline, .foregroundColor: change.left == true ? ink : look.label,
+            ])
+            if let place = change.link { link(body, to: look.placeLink, place) }
+            if !change.said.isEmpty {
+                body.append(NSAttributedString(string: TranscriptRevealMapping.oneParagraph(" · " + change.said),
+                                               attributes: [.font: look.quiet, .foregroundColor: ink]))
+            }
+            if change.takesBack == true {
+                body.append(NSAttributedString(string: " · ", attributes: [.font: look.quiet, .foregroundColor: ink]))
+                let back = NSMutableAttributedString(string: TranscriptRevealMapping.oneParagraph(change.undoLabel), attributes: [.font: look.foldHeadline, .foregroundColor: look.label])
+                link(back, to: look.takeBackLink, block.messageID)
+                body.append(back)
+            }
         case .gap(let date):
             body = NSMutableAttributedString(string: Self.gapLabel(date, relativeTo: day), attributes: [
                 .font: look.caption, .foregroundColor: look.secondary,
@@ -215,8 +257,19 @@ public struct TranscriptRenderer {
             }
             body.append(NSAttributedString(string: " ", attributes: placeholder))
         }
+        var attributes = try paragraphAttributes(block, body: body)
         body.addAttributes(attributes, range: NSRange(location: 0, length: body.length))
+        direct(body, block: block, attributes: &attributes)
         return (body, separator(block, attributes))
+    }
+
+    private func link(_ body: NSMutableAttributedString, to link: (String) throws -> Any, _ id: String) {
+        do {
+            body.addAttribute(.link, value: try link(id), range: NSRange(location: 0, length: body.length))
+        } catch {
+            body.append(NSAttributedString(string: " · Action unavailable: \(error.localizedDescription)",
+                                           attributes: [.font: look.quiet, .foregroundColor: look.trouble()]))
+        }
     }
 
     private func separator(_ block: TranscriptBlock, _ paragraph: [NSAttributedString.Key: Any]) -> NSAttributedString {
@@ -229,19 +282,19 @@ public struct TranscriptRenderer {
         switch block.kind {
         case .code: look.code
         case .heading: look.heading
-        case .foldHeadline, .foldDetail: look.quiet
+        case .foldHeadline, .foldDetail, .hand, .change: look.quiet
         case .gap: look.caption
         case .reply(_, let ink): ink == .quiet ? look.quiet : look.body
         default: look.body
         }
     }
 
-    private func paragraphAttributes(_ block: TranscriptBlock) throws -> [NSAttributedString.Key: Any] {
+    private func paragraphAttributes(_ block: TranscriptBlock, body: NSMutableAttributedString) throws -> [NSAttributedString.Key: Any] {
         var attributes: [NSAttributedString.Key: Any] = [
             TranscriptKey.kind: TranscriptParagraph(block.kind).rawValue,
             TranscriptKey.blockID: block.id,
             TranscriptKey.topGap: NSNumber(value: Double(topGap(block))),
-            .paragraphStyle: try style(block),
+            .paragraphStyle: try style(block, body: body),
         ]
         if let group = block.foldGroup { attributes[TranscriptKey.foldGroup] = group }
         switch block.kind {
@@ -270,11 +323,13 @@ public struct TranscriptRenderer {
         return block.lead.topGap(message: look.messageGap)
     }
 
-    public func style(_ block: TranscriptBlock) throws -> NSParagraphStyle {
+    public func style(_ block: TranscriptBlock) throws -> NSParagraphStyle { try style(block, body: nil) }
+
+    private func style(_ block: TranscriptBlock, body: NSMutableAttributedString?) throws -> NSParagraphStyle {
         let gutter = look.gutter, tail = 0 - look.gutter
         switch block.kind {
         case .user(let runs, _, _):
-            return try userStyle(runs)
+            return try userStyle(body ?? inline(runs, font: look.body, color: look.label))
         case .reply(_, let ink):
             return Self.style(head: gutter, tail: tail,
                               lineSpacing: ink == .quiet ? look.quietLineSpacing(block.role) : look.replyLineSpacing)
@@ -286,25 +341,28 @@ public struct TranscriptRenderer {
             let first = gutter + look.listIndent(depth)
             let marker = first + look.listMarkerColumn
             let text = marker + look.listMarkerGap
-            return Self.style(head: text, first: first, tail: tail, lineSpacing: look.replyLineSpacing,
-                              tabs: [NSTextTab(textAlignment: .right, location: marker, options: [:]),
-                                     NSTextTab(textAlignment: .left, location: text, options: [:])])
+            return Self.style(head: text, first: first, tail: tail, lineSpacing: look.replyLineSpacing)
         case .code:
             let inset = gutter + look.codePad
-            return Self.style(head: inset, tail: -inset, lineSpacing: 2)
+            return Self.directed(Self.style(head: inset, tail: -inset, lineSpacing: 2), .leftToRight)
+        case .change:
+            return Self.style(head: gutter, tail: tail, lineSpacing: 2)
         case .foldHeadline, .foldDetail:
             return Self.style(head: gutter + look.foldIndent, tail: tail, lineSpacing: 2)
         case .gap:
             return Self.style(head: gutter, tail: tail, lineSpacing: 0, alignment: .center)
+        case .hand where block.role == "assistant":
+            return Self.style(head: gutter, tail: tail - look.userSeatRoom, lineSpacing: 2)
+        case .hand:
+            return Self.style(head: gutter + look.userSeatRoom, tail: tail - look.bubblePadH, lineSpacing: 2, alignment: TranscriptDirection.trailing)
         case .attachment:
             return Self.style(head: gutter, tail: tail, lineSpacing: 0)
         }
     }
 
-    private func userStyle(_ runs: [TranscriptRun]) throws -> NSParagraphStyle {
-        let measure = try inline(runs, font: look.body, color: look.label)
+    private func userStyle(_ measure: NSMutableAttributedString) -> NSParagraphStyle {
         if measure.length == 0 { measure.append(NSAttributedString(string: " ", attributes: [.font: look.body])) }
-        measure.addAttribute(.paragraphStyle, value: Self.style(head: 0, tail: 0, lineSpacing: look.userLineSpacing),
+        measure.addAttribute(.paragraphStyle, value: Self.style(head: 0, tail: 0, lineSpacing: look.userLineSpacing, alignment: .left),
                              range: NSRange(location: 0, length: measure.length))
         let pad = look.bubblePadH
         let room = width - 2 * look.gutter - look.userSeatRoom - 2 * pad
@@ -317,19 +375,19 @@ public struct TranscriptRenderer {
                                           options: [.usesLineFragmentOrigin, .usesFontLeading], context: nil)
 #endif
         let textWidth = min(widest, ceil(bounds.width) + 2)
-        let textRight = width - look.gutter - pad
-        return Self.style(head: textRight - textWidth, tail: -(look.gutter + pad), lineSpacing: look.userLineSpacing)
+        let inset = look.gutter + pad
+        return Self.style(head: width - inset - textWidth, tail: -inset, lineSpacing: look.userLineSpacing)
     }
 
-    public static func style(head: CGFloat, first: CGFloat? = nil, tail: CGFloat, lineSpacing: CGFloat, alignment: NSTextAlignment = .natural,
-                             tabs: [NSTextTab] = []) -> NSParagraphStyle {
+    public static func style(head: CGFloat, first: CGFloat? = nil, tail: CGFloat, lineSpacing: CGFloat, alignment: NSTextAlignment = .natural) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.headIndent = head
         style.firstLineHeadIndent = first ?? head
         style.tailIndent = tail
         style.lineSpacing = lineSpacing
         style.alignment = alignment
-        style.tabStops = tabs
+        style.baseWritingDirection = .natural
+        style.tabStops = []
         style.lineBreakStrategy = .hangulWordPriority
         return style
     }
@@ -340,12 +398,19 @@ public struct TranscriptRenderer {
             var attributes: [NSAttributedString.Key: Any] = [
                 .font: try Self.styled(base, bold: run.bold, italic: run.italic, code: run.code), .foregroundColor: color,
             ]
+            if run.code { attributes[.writingDirection] = Self.logicalOrder }
             if run.strike { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if let link = run.link {
                 attributes[.link] = link
                 try look.styleLink(link, base, &attributes)
             }
-            out.append(NSAttributedString(string: TranscriptRevealMapping.oneParagraph(run.text), attributes: attributes))
+            if let place = run.place { attributes[.link] = try look.placeLink(place) }
+            if let open = run.open {
+                attributes[.link] = try look.openLink(open.id)
+                attributes[.underlineStyle] = NSUnderlineStyle.single.union(.patternDot).rawValue
+                attributes[.underlineColor] = open.waits ? look.waiting : look.secondary
+            }
+            out.append(NSAttributedString(string: TranscriptDocument.lineBreaks(run.text), attributes: attributes))
         }
         return out
     }
@@ -375,26 +440,38 @@ public struct TranscriptRenderer {
     }
 
     public static func gapLabel(_ date: Date, relativeTo day: Date = Date()) -> String {
+        nearDay(date, relativeTo: day).map { $0 + " " + date.formatted(date: .omitted, time: .shortened) }
+            ?? date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    public static func dayLabel(_ date: Date, relativeTo day: Date = Date()) -> String {
+        nearDay(date, relativeTo: day) ?? date.formatted(date: .abbreviated, time: .omitted)
+    }
+
+    private static func nearDay(_ date: Date, relativeTo day: Date) -> String? {
         let calendar = Calendar.current
-        let time = date.formatted(date: .omitted, time: .shortened)
-        if calendar.isDate(date, inSameDayAs: day) { return "Today \(time)" }
+        if calendar.isDate(date, inSameDayAs: day) { return "Today" }
         let previousDay = calendar.startOfDay(for: day).addingTimeInterval(-1)
-        if calendar.isDate(date, inSameDayAs: previousDay) { return "Yesterday \(time)" }
-        return date.formatted(date: .abbreviated, time: .shortened)
+        return calendar.isDate(date, inSameDayAs: previousDay) ? "Yesterday" : nil
     }
 }
 
-public enum TranscriptFoldLink {
-    public static let scheme = "nativeagent-fold"
+public struct TranscriptOwnLink: Sendable {
+    public static let fold = TranscriptOwnLink(scheme: "nativeagent-fold")
+    public static let hand = TranscriptOwnLink(scheme: "nativeagent-hand")
+    public static let place = TranscriptOwnLink(scheme: "nativeagent-place")
+    public static let open = TranscriptOwnLink(scheme: "nativeagent-open")
+    public static let takeBack = TranscriptOwnLink(scheme: "nativeagent-take-back")
+    let scheme: String
 
-    public static func url(_ group: String) -> String {
-        scheme + ":///" + group.utf8.map { String(format: "%%%02X", $0) }.joined()
+    public func url(_ id: String) -> String {
+        scheme + ":///" + id.utf8.map { String(format: "%%%02X", $0) }.joined()
     }
 
-    public static func group(_ link: Any) -> String? {
+    public func id(_ link: Any) -> String? {
         guard let url = link as? URL ?? (link as? String).flatMap(URL.init(string:)), url.scheme == scheme else { return nil }
-        let group = String(url.path.dropFirst())
-        return group.isEmpty ? nil : group
+        let id = String(url.path.dropFirst())
+        return id.isEmpty ? nil : id
     }
 }
 
@@ -424,7 +501,8 @@ extension TranscriptLook {
             codeLabel: font(Mac.captionSize, .medium),
             label: .labelColor, secondary: .secondaryLabelColor, listMarker: .secondaryLabelColor, trouble: { .systemOrange },
             styleLink: { _, _, attributes in attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue },
-            foldLink: { group in TranscriptFoldLink.url(group) },
+            foldLink: { group in TranscriptOwnLink.fold.url(group) }, handLink: { message in TranscriptOwnLink.hand.url(message) },
+            placeLink: { place in TranscriptOwnLink.place.url(place) }, waiting: .systemTeal,
             headingLineSpacing: lineSpacing(heading, leading: 1.25))
     }
 }

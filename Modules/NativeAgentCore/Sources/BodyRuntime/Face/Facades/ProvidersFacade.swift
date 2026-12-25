@@ -20,21 +20,48 @@ public final class ProvidersFacade {
     var catalogRefreshStarted: Date?
     var catalogRefreshTask: Task<SettingsRefreshOutcome, Never>?
     private var missingModelRoutesTask: Task<Void, Never>?
-    var askingModelRoutes: Set<String> = []
+    private var modelListReads: [UUID: Set<String>] = [:]
+    var askingModelRoutes: Set<String> { Set(modelListReads.values.joined()) }
     private var sessionReads: [String: LatestRead] = [:]
+    private var sessionWatches: [UUID: (session: String, issue: String?)] = [:]
     private var faceDeliveries: [UUID: FaceDeliveryReceipt] = [:]
-    public func observeSession(_ sessionID: String) async {
+    public func observeSession(_ sessionID: String, reader: UUID) async {
         var paths = ["providers/surfaces.json", "providers/active.json", "providers",
                      "chat/session_state/\(sessionID)/provider_usage.json"]
         if let id = BotDefinition.id(forSession: sessionID) {
             paths.append("bots/definitions/\(id.uuidString).json")
         }
         let changes = FileChangeEvents(paths: paths.map { dataRoot.appendingPathComponent($0) }, emitInitial: false)
-        await changes.waitUntilArmed()
+        defer { changes.cancel() }
+        let armed = await changes.waitUntilArmed()
+        guard !Task.isCancelled else { return }
+        func failure() -> String {
+            changes.armingFailure?.localizedDescription ?? "I couldn't follow changes to this conversation's settings."
+        }
+        sessionWatches[reader] = (sessionID, armed ? nil : failure())
+        if settings == nil || settingsError != nil {
+            _ = await refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription }
+        } else { await accountEvents?.reconcile() }
         await refreshSession(sessionID)
-        await withTaskCancellationHandler {
-            for await _ in changes.stream { await refreshSession(sessionID) }
-        } onCancel: { changes.cancel() }
+        guard armed else { return }
+        for await _ in changes.stream { await refreshSession(sessionID) }
+        guard !Task.isCancelled else { return }
+        sessionWatches[reader] = (sessionID, failure())
+        await refreshSession(sessionID)
+    }
+
+    public func releaseSession(reader: UUID) async {
+        guard let watch = sessionWatches.removeValue(forKey: reader) else { return }
+        if watchIssue(watch.session) != nil { await refreshSession(watch.session) }
+    }
+
+    private func watchIssue(_ session: String) -> String? {
+        var failure: String?
+        for watch in sessionWatches.values where watch.session == session {
+            guard let issue = watch.issue else { return nil }
+            failure = issue
+        }
+        return failure
     }
 
     @discardableResult
@@ -42,7 +69,8 @@ public final class ProvidersFacade {
         let read = sessionReads[sessionID] ?? LatestRead()
         sessionReads[sessionID] = read
         let menu = ComposerMenuInputs(settings)
-        return await read.read({ await self.readSession(sessionID, menu: menu) }, publish: {
+        let watchIssue = self.watchIssue(sessionID)
+        return await read.read({ await self.readSession(sessionID, menu: menu, watchIssue: watchIssue) }, publish: {
             faceChanges.yield(.session(sessionID, $0, preparedWith: menu))
         })
     }
@@ -73,7 +101,7 @@ public final class ProvidersFacade {
         }
     }
 
-    @concurrent private nonisolated func readSession(_ sessionID: String, menu: ComposerMenuInputs) async -> ProviderSessionPresentation {
+    @concurrent private nonisolated func readSession(_ sessionID: String, menu: ComposerMenuInputs, watchIssue: String?) async -> ProviderSessionPresentation {
         let selection = await sessionSelection(sessionID)
         var context: SessionContextStatus?
         var issue = selection.error
@@ -86,7 +114,7 @@ public final class ProvidersFacade {
             }
         }
         return ProviderSessionPresentation(controls: .init(contract: selection.contract, choice: selection.choice,
-            providerGroups: [], models: [:]), context: context, error: issue).prepared(with: menu)
+            providerGroups: [], models: [:]), context: context, error: issue ?? watchIssue).prepared(with: menu)
     }
 
     func retireSessionReads() {
@@ -98,6 +126,7 @@ public final class ProvidersFacade {
         for id in Array(sessionReads.keys) { _ = await refreshSession(id) }
     }
     private var accountModelRefreshTask: Task<Void, Never>?
+    private var accountEvents: EventDeadlinePhysiology.ReadEvents?
     private var accountModelUpdatesTask: Task<Void, Never>?
 
     public enum ChatBrainSaveResult: Equatable, Sendable {
@@ -131,17 +160,19 @@ public final class ProvidersFacade {
         faceProjectionTask = Task { await projection.consume(changes) }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            let events = EventDeadlinePhysiology.storeAndFileEvents(
-                paths: ["providers", "providers/surfaces.json", "providers/active.json",
-                        "providers/pending-surface-configuration.json", LLMProviderStatusFeed.relativePath].map { dataRoot.appendingPathComponent($0) },
-                notifications: [ChatGPTAccountModelRefresh.DidRefresh.name])
             self.accountModelUpdatesTask = Task { [weak self] in
+                let events = await EventDeadlinePhysiology.readEvents(
+                    paths: ProviderRouter.choicePaths(dataRoot: dataRoot),
+                    notifications: [ChatGPTAccountModelRefresh.DidRefresh.name, ProviderHolds.DidChange.name],
+                    directoryFiles: { _ in try ProviderRouter.observationPaths(dataRoot: dataRoot) })
+                self?.accountEvents = events
                 _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription }
                 self?.startAskingMissingModelLists()
-                for await _ in events {
-                    guard let self else { return }
+                for await _ in events.stream {
+                    guard !Task.isCancelled, let self else { break }
                     _ = await self.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription }
                 }
+                await events.cancel()
             }
         }
     }
@@ -184,12 +215,13 @@ public final class ProvidersFacade {
             guard let self else { return }
             self.missingModelRoutesTask = nil
             guard !routes.isEmpty, !Task.isCancelled, self.catalogRefreshTask == nil else { return }
-            self.askingModelRoutes = Set(routes)
+            let read = UUID()
+            self.modelListReads[read] = Set(routes)
             self.catalogRefreshStarted = Date()
             self.catalogRefreshTask = Task {
                 Task { [weak self] in _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription } }
                 _ = await FirstPartyModelDiscovery.fetchMissing(dataRoot: dataRoot, routes: routes)
-                self.askingModelRoutes = []
+                self.modelListReads[read] = nil
                 self.catalogRefreshTask = nil
                 self.catalogRefreshStarted = nil
                 Task { [weak self] in _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription } }
@@ -199,10 +231,13 @@ public final class ProvidersFacade {
     }
 
     public nonisolated func fetchModelListInBackground(after providerID: String) {
-        guard FirstPartyModelDiscovery.isLiveRoute(providerID) else { return }
+        guard FirstPartyModelDiscovery.hasModelList(providerID) else { return }
         let dataRoot = self.dataRoot
         Task { @MainActor [weak self] in
+            let read = UUID()
+            self?.modelListReads[read] = [providerID]
             _ = await FirstPartyModelDiscovery.refresh(route: providerID, dataRoot: dataRoot)
+            self?.modelListReads[read] = nil
             _ = await self?.refreshSettings(refreshCatalog: false) { error, _ in error.localizedDescription }
         }
     }
@@ -303,7 +338,7 @@ extension ProvidersFacade {
                     provider_id: provider.id, display_name: provider.displayName ?? provider.id,
                     auth_modes: modes, auth_status: authStatus, models: models,
                     auth_mode: string("auth_mode"), default_model: string("default_model"),
-                    models_note: string("models_note"), connectionRevision: string("entry_revision")
+                    models_note: string("models_note"), models_fetched: string("models_fetched"), connectionRevision: string("entry_revision")
                 )
             } catch {
                 let detail = "\(provider.id)'s catalog is unavailable: \(error.localizedDescription)"
@@ -388,11 +423,7 @@ extension ProvidersFacade {
                     priority: 1_000 + index
                 )
             }
-        let resolvedCodexCacheURL = CodexAccountModelCatalog.chatGPTOAuthCacheCandidate(dataRoot: dataRoot)
-        let codexSelectableModels = CodexAccountModelCatalog.modelCatalogItems(
-            cacheURL: resolvedCodexCacheURL,
-            useDefaultCacheWhenNil: false
-        )
+        let codexSelectableModels = CodexAccountModelCatalog(dataRoot: dataRoot).modelCatalogItems()
         if catalogFreshness == .unavailable, refreshFailures.isEmpty, openRouterRead.failure == nil,
            !codexSelectableModels.isEmpty || FirstPartyModelDiscovery.anyLiveList(dataRoot: dataRoot) {
             catalogFreshness = .cached
@@ -446,6 +477,28 @@ extension ProvidersFacade {
         }
         try await routing.configureProvider(id: id, config: .object(config), expectedRevision: expectedRevision)
         if config["api_key"] != nil { fetchModelListInBackground(after: id) }
+    }
+
+    func saveChatChoice(_ request: ChatChoiceWrite) async throws -> ProviderRoutingSnapshot {
+        let choice = request.choice
+        guard request.edit == .selection || request.matchesEdit else {
+            throw FaceActRouter.failure("chat_control_edit_invalid", "Change one Chat control at a time.")
+        }
+        if request.edit == .fast {
+            let catalog = try await routing.checkedProviderSnapshot()
+            let providers = try ProvidersFacade.connections(from: catalog)
+            if let refusal = ProvidersFacade.fastChoiceRefusal(choice, providers: providers) {
+                throw FaceActRouter.failure(refusal.code, refusal.message)
+            }
+        }
+        let saved = try await routing.saveGroupSelection(group: ProviderSurfaceGroups.chat,
+            providerID: request.edit == .selection ? choice.provider : nil, model: request.edit == .selection ? choice.model : nil,
+            reasoningEffort: request.edit == .fast || choice.reasoningEffort.isEmpty ? nil : choice.reasoningEffort,
+            serviceTier: request.edit == .reasoning ? nil : (choice.fast ? "priority" : "default"), expectedRevision: request.expectedRevision,
+            expectedChatChoice: request.expectedBaseline)
+        await publishCommittedRouting(saved.snapshot)
+        await refreshSessionsAfterRoutingWrite()
+        return saved.snapshot
     }
 
     public func saveSurfaceSelection(

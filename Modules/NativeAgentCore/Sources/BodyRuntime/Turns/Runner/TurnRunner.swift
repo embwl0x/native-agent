@@ -19,7 +19,6 @@ public actor TurnRunner {
     let dataRoot: URL
     public nonisolated let turnTraceBus: TurnTraceBus
     let approvalFiler: (any ApprovalFiler)?
-    let approvalTimeoutSeconds: Double
     let historyLimit: Int
     let continuationCapabilityProfile: String?
     let cognitiveRuntime: (any CognitiveRuntimeProviding)?
@@ -44,7 +43,7 @@ public actor TurnRunner {
         return try await body(bindModelContext(engine.router.capable(bound), turn: turn))
     }
 
-    func bindModelContext(_ admission: ModelAdmission, turn: Turn) -> Turn {
+    func bindModelContext(_ admission: ModelAdmission?, turn: Turn) -> Turn {
         turn.with(\.client, llm).with(\.admission, admission)
     }
 
@@ -58,7 +57,6 @@ public actor TurnRunner {
         liveTurns: ChatLiveTap?,
         turnTraceBus: TurnTraceBus? = nil,
         approvalFiler: (any ApprovalFiler)? = nil,
-        approvalTimeoutSeconds: Double = 30,
         historyLimit: Int = 400,
         continuationCapabilityProfile: String? = nil,
         cognitiveRuntime: (any CognitiveRuntimeProviding)? = nil,
@@ -74,7 +72,6 @@ public actor TurnRunner {
         self.liveTurns = liveTurns
         self.turnTraceBus = turnTraceBus ?? engine.turnTraceBus
         self.approvalFiler = approvalFiler
-        self.approvalTimeoutSeconds = approvalTimeoutSeconds
         self.historyLimit = historyLimit
         self.continuationCapabilityProfile = continuationCapabilityProfile
         self.cognitiveRuntime = cognitiveRuntime
@@ -132,35 +129,29 @@ public actor TurnRunner {
         let sessionID = try Self.resolveSessionId(sessionId)
         return try await StandingBotContinuity.withSessionContract(
             sessionID: sessionID, dataRoot: dataRoot, turn: turn) { turn in
-            let admission: ModelAdmission
-            if let saved = turn.resumingCheckpoint?.admittedRoute(for: turn) {
-                admission = saved
-            } else {
-                let snapshot = try await engine.router.checkedRoutingSnapshot()
-                var choice = turn.botContract?.choice ?? turn.providerChoice
-                if choice == nil, let bound = Self.requestOnlyModel(turn.modelOverride) {
-                    let saved = try? snapshot.routeAdmission(for: surface, requestedModel: model, requestedReasoningEffort: reasoningEffort)
-                    let effort = [reasoningEffort, saved?.reasoningEffort ?? ""].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                        .first { !$0.isEmpty && $0 != "default" } ?? DEFAULT_REASONING_EFFORT
-                    choice = ProviderTurnChoice(provider: bound.providerID, model: bound.model, reasoningEffort: effort,
-                        fast: (turn.requestedServiceTier ?? saved?.serviceTier) == "priority")
-                }
-                let routed = try snapshot.routeAdmission(
-                    for: surface, requestedModel: model, requestedReasoningEffort: reasoningEffort, choice: choice)
-                admission = try routed.checkedModelAdmission(serviceTierOverride: turn.requestedServiceTier)
+            let route: @Sendable () async throws -> ModelAdmission = { [self] in
+                try await chosenAdmission(surface: turn.modelSurface ?? surface, model: model, reasoningEffort: reasoningEffort, turn: turn)
             }
-            guard let admittedReasoningEffort = admission.reasoningEffort else {
-                throw ProviderRoutingError.configurationFailed("The turn's admitted reasoning effort is unavailable.")
+            var admission = turn.resumingCheckpoint?.admittedRoute(for: turn)
+            if admission == nil, turn.botContract?.choice == nil, turn.providerChoice == nil,
+               Self.requestOnlyModel(turn.modelOverride) == nil, turn.requestedServiceTier == nil,
+               model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                admission = Self.checkedAdmission(on: turn)
+            }
+            if admission == nil {
+                do { admission = try await route() }
+                catch { guard ProviderHold(admitting: error, provider: "", model: "") != nil else { throw error } }
             }
             var work = work
             work.prefixTelemetry = ConversationPrefixTelemetrySink()
             let checkpointWrite = Result<Void, any Error> {
+                guard let admission else { return }
                 try TurnCheckpointWriter.retainAdmission(admission, sessionID: sessionID, turn: turn, dataRoot: engine.remPinsDataRoot)
             }
             let turn = bindModelContext(admission, turn: turn)
             var execution = try await executeStructuredChatStreaming(
-                message: message, sessionId: sessionID, model: admission.model,
-                reasoningEffort: admittedReasoningEffort, fileAccess: fileAccess,
+                message: message, sessionId: sessionID, route: route, fileAccess: fileAccess,
                 attachments: attachments, persona: persona, surface: surface,
                 suppressUserAppend: suppressUserAppend, progress: progress,
                 turn: turn, work: work, checkpointWrite: checkpointWrite)

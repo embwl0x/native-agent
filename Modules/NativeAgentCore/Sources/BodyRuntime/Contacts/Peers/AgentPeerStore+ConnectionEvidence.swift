@@ -1,7 +1,6 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-import SenseCore
 import ProviderRouting
 // Blueprint: | `AgentPeerStore+ConnectionEvidence.swift` | Connection challenge, round-trip proof, availability and evidence repair writes. |
 
@@ -162,23 +161,12 @@ extension AgentPeerStore {
     private func retainEvidence(peerID: String, operation: String, _ mutation: () throws -> Bool) {
         do {
             try prepareDirectory()
-            if try CredentialFileLock.withLock(fileURL, mutation) {
-                RepairOwed.settle(fileURL.deletingLastPathComponent().deletingLastPathComponent(),
-                    operation: "agent.contact.evidence:" + peerID + ":" + operation,
-                    evidence: .init(source: fileURL.path, id: peerID))
-            }
+            _ = try CredentialFileLock.withLock(fileURL, mutation)
         } catch { recordEvidenceFailure(peerID: peerID, operation: operation, error: error) }
     }
 
     public func recordEvidenceFailure(peerID: String, operation: String, error: Error) {
-        RepairOwed.owe(fileURL.deletingLastPathComponent().deletingLastPathComponent(),
-            id: UUID().uuidString.lowercased(), kind: .act,
-            operation: "agent.contact.evidence:" + peerID + ":" + operation, owner: fileURL.path,
-            words: """
-                Contact \(peerID) \(operation) evidence could not be retained: \(error.localizedDescription). Its completed work must not be resent \
-                to replace missing evidence.
-                """,
-            lever: "Repair the contact evidence store, then reconcile the original operation's receipt.")
+        nativeLog("Contact %@: %@ evidence was not kept: %@", peerID, operation, error.localizedDescription)
     }
 
 }

@@ -116,13 +116,13 @@ extension SlackSocketModeLoop {
         return String(trimmed.prefix(limit)) + "..."
     }
 
-    private static let authenticatedURL = try! NSRegularExpression(
-        pattern: #"(?i)\b(?:wss?|https?)://[^\s\"<>?#]+[?#][^\s\"<>]*"#
-    )
+    private static let authenticatedURL = SecretPatterns([
+        .init("AUTHENTICATED_URL", #"\b(?:wss?|https?)://[^\s\"<>?#]+[?#][^\s\"<>]*"#, signs: [["://"], ["?", "#"]]),
+    ])
 
     static func redact(_ raw: String) -> String {
         return TurnSecretRedactor.redactText(
-            TurnSecretRedactor.redactText(raw), patterns: [("AUTHENTICATED_URL", authenticatedURL)]
+            TurnSecretRedactor.redactText(raw), patterns: authenticatedURL
         ) { _, value in
             String(value.prefix { $0 != "?" && $0 != "#" }) + "?[REDACTED]"
         }

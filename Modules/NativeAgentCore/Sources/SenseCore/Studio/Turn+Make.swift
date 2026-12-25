@@ -1,10 +1,10 @@
 import NativeAgentCore
-// Blueprint: | `Turn+Make.swift` | Turn-held count of user edits |
+// Blueprint: | `Turn+Make.swift` | Turn-held edit the user made by hand: the version it was made from and its own id |
 
-private enum PersonEditPart: TurnPart { static let unset: Int? = nil }
+private enum PersonEditPart: TurnPart { static let unset: MakeStudio.PersonEdit? = nil }
 
 extension Turn {
-    public var personEditOf: Int? {
+    public var personEdit: MakeStudio.PersonEdit? {
         get { self[PersonEditPart.self] }
         set { self[PersonEditPart.self] = newValue }
     }

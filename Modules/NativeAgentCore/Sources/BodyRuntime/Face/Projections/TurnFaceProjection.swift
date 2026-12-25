@@ -4,7 +4,7 @@ import NativeAgentShared
 import Observation
 import PersistenceCore
 import SenseCore
-// Blueprint: | `TurnFaceProjection.swift` | `TurnFaceProjection`: off-main finished turn faces, ordered from canonical owners and deduplicated before posting, each posted face also folded into its turn's record |
+// Blueprint: | `TurnFaceProjection.swift` | `TurnFaceProjection`: off-main finished turn faces, ordered from canonical owners, each made again only when its own conversation's reading moved, each posted face also folded into its turn's record |
 
 actor TurnFaceProjection {
     struct Input: Sendable {
@@ -19,12 +19,35 @@ actor TurnFaceProjection {
         let name: String
     }
 
+    private struct Reading: Equatable {
+        struct Flight: Equatable {
+            let run: String
+            let turn: String
+            let acceptedAt: Date
+            let line: String?
+        }
+        let state: MacChatTurnLifecycleState?
+        let busy: Bool
+        let streaming: Bool
+        let replying: Bool
+        let active: String?
+        let preview: TurnFace.Preview?
+        let nowOn: String?
+        let flights: [Flight]
+    }
+    private struct Shared: Equatable {
+        let approvals: ApprovalsFacade.Snapshot
+        let name: String
+    }
+
     private let source: FaceFeedSource
     private let pages: PartFaces
     let dataRoot: URL
     private let approvals: ApprovalsFacade
     private let bodyField: BodyField?
     private var sent: [String: TurnFace] = [:]
+    private var readings: [String: Reading] = [:]
+    private var shared: Shared?
     private var sentSessions: TurnSessionsFace?
     var records: [String: TurnRecord] = [:]
     var recordOrder: [String] = []
@@ -50,25 +73,30 @@ actor TurnFaceProjection {
         let flight = ChatCancelFlag.inFlightTurns(dataRoot: dataRoot)
         let flightsBySession = Dictionary(grouping: flight, by: \.sessionId)
         let sessions = Set(input.knownSessions.map(\.id)).union(input.lifecycles.keys).union(input.busy).union(input.streaming)
-            .union(input.replying).union(input.active.keys).union(input.previews.keys).union(flight.map(\.sessionId))
-        var streaming: Set<String> = []
-        let inFlightSessions = Set(flight.map(\.sessionId))
+            .union(input.replying).union(input.active.keys).union(input.previews.keys).union(flightsBySession.keys)
+        var streaming: Set<String> = [], working: Set<String> = []
         var placesChanged = false
+        let together = Shared(approvals: approvalSnapshot, name: input.name)
+        let sharedMoved = shared != together
+        shared = together
         for session in sessions.union(sent.keys).sorted() {
             let state = input.lifecycles[session]
+            let flights = (flightsBySession[session] ?? []).map {
+                Reading.Flight(run: $0.runId, turn: $0.turnId, acceptedAt: $0.acceptedAt, line: $0.modelCall?.model)
+            }.sorted { ($0.acceptedAt, $0.run) < ($1.acceptedAt, $1.run) }
+            if input.streaming.contains(session), state?.replyTextSettled != true { streaming.insert(session) }
+            if input.busy.contains(session), state?.replyTextSettled != true { working.insert(session) }
+            let reading = Reading(state: state, busy: input.busy.contains(session), streaming: input.streaming.contains(session),
+                replying: input.replying.contains(session), active: input.active[session], preview: input.previews[session],
+                nowOn: input.nowOn[session], flights: flights)
+            guard sharedMoved || readings[session] != reading || !sessions.contains(session) else { continue }
+            readings[session] = reading
             let turn = state?.presentation
             let presentedID = input.active[session] ?? (turn?.isTerminal == false ? state?.identity.turnId : nil)
-            let answering = flightsBySession[session]?.compactMap { flight -> (Date, String)? in
-                guard presentedID == nil || presentedID == flight.turnId, let modelCall = flight.modelCall else { return nil }
-                return (flight.acceptedAt, modelCall.line)
-            }.max(by: { $0.0 < $1.0 })?.1
-            let plan: [TurnFace.PlanStep] = if let state, !state.presentation.isTerminal, presentedID == state.identity.turnId {
-                flightsBySession[session]?.first { $0.turnId == state.identity.turnId }?.plan ?? []
-            } else { [] }
+            let answering = flights.last { (presentedID == nil || presentedID == $0.turn) && $0.line != nil }?.line
             let settled = state?.replyTextSettled == true
             let busy = input.busy.contains(session) && !settled
             let streams = input.streaming.contains(session) && !settled
-            if streams { streaming.insert(session) }
             var steps: [TurnFace.Step] = []
             for activity in turn?.activities ?? [] where !activity.phase.isTerminal {
                 guard let state, let detail = activity.detail else { continue }
@@ -83,51 +111,56 @@ actor TurnFaceProjection {
                 let id = state.identity.turnId + "#" + String(activity.id) + (digest.map { "#" + $0 } ?? "")
                 steps.append(.init(id: id, text: detail, outcome: outcome,
                                    isRunning: activity.runningCall != nil && !state.presentation.isTerminal, startedAt: activity.occurredAt,
-                                   disposition: activity.disposition, title: activity.title))
+                                   disposition: activity.disposition, title: activity.title, link: activity.link))
             }
             let doing = turn?.runningStep?.detail
-            let current = turn.flatMap { $0.isTerminal ? nil : doing ?? $0.writing?.line ?? $0.currentAction }
-            let liveLine = turn.map { $0.currentAction ?? ($0.streamedTextLength > 0 ? "Writing the reply" : "Thinking") }
+            let writing = doing == nil && turn?.isTerminal == false ? turn?.writing : nil
+            let current = turn.flatMap { $0.isTerminal ? nil : doing ?? writing?.detail ?? $0.currentAction }
+            let liveLine = turn.map { $0.currentAction ?? $0.words }
             let preview = input.previews[session]
             let waiting = turn?.phase == .waiting || turn?.phase == .retrying
             let what = waiting && doing == nil ? turn?.currentAction
                 : preview?.imageError ?? (preview?.isShowable == true ? preview?.caption : doing ?? turn?.currentAction)
+            let approval = state.flatMap {
+                TurnCardReadout.approval(for: $0, approvals: approvalSnapshot.records, parseTimestamp: NativeTimestampFormat.parseISO8601FractionalFirst)
+            }
             let value = TurnFace(
                 sessionID: session, turnID: state?.identity.turnId, activeTurnID: input.active[session],
-                phase: state.map { TurnCardReadout.phase(of: $0, approvals: approvalSnapshot.records,
-                    parseTimestamp: NativeTimestampFormat.parseISO8601FractionalFirst) },
-                isInFlight: inFlightSessions.contains(session),
-                card: TurnCardReadout.card(for: state, sessionId: session, personaName: input.name,
-                    approvals: approvalSnapshot.records, parseTimestamp: NativeTimestampFormat.parseISO8601FractionalFirst),
+                phase: state.map { TurnCardReadout.phase(of: $0, approval: approval) },
+                isInFlight: !flights.isEmpty,
+                card: TurnCardReadout.card(for: state, sessionId: session, personaName: input.name, approval: approval),
                 isBusy: busy, isStreaming: streams, isReplying: input.replying.contains(session) && !settled,
-                isThinking: (busy || streams) && turn.map { !$0.isTerminal && $0.streamedTextLength == 0 } != false,
+                isThinking: (busy || streams) && turn.map { !$0.isTerminal && !$0.isWriting } != false,
                 liveLine: current ?? liveLine,
                 workPill: what.map { "Working · " + TodayWords.bounded($0, limit: 36) },
                 steps: Array(steps.reversed()), preview: preview, approvalStatus: approvalSnapshot.status,
                 nowOn: state.map { !$0.presentation.isTerminal } == true ? input.nowOn[session] : nil,
-                answering: answering, plan: plan, isReplySettled: settled
+                answering: answering, isReplySettled: settled
             )
             if sent[session]?.nowOn != value.nowOn { placesChanged = true }
             if sent[session] != value {
                 await source.post(value, at: .turn(session: session))
-                let run = flight.first { $0.sessionId == session && $0.turnId == value.turnID }?.runId
+                let run = flights.first { $0.turn == value.turnID }?.run
                 await postSteps(value, after: sent[session], run: run)
                 sent[session] = value
-                note(value, clock: turn.map { TurnRecord.Clock(startedAt: $0.startedAt, endedAt: $0.endedAt, ended: $0.isTerminal) },
+                note(value, doing: writing?.line ?? value.liveLine, clock: turn.map { TurnRecord.Clock(startedAt: $0.startedAt, endedAt: $0.endedAt, ended: $0.isTerminal) },
                      at: Date())
             }
             if !sessions.contains(session) {
                 sent[session] = nil
+                readings[session] = nil
                 settleRecord(of: session, at: Date())
             }
         }
         if placesChanged { await bodyField?.places(sent.compactMapValues(\.nowOn), dataRoot: dataRoot) }
         var roster = TurnSessionsFace(activeTurnIDs: input.active,
             inFlightTurnIDs: Set(flight.map(\.turnId)), streamingSessionIDs: streaming)
+        roster.busySessionIDs = working
         roster.movements = input.lifecycles.keys.sorted().compactMap { session in
             guard let state = input.lifecycles[session] else { return nil }
-            let runID = flight.first { $0.sessionId == session && $0.turnId == state.identity.turnId }?.runId
-            return TurnCardReadout.movement(for: state, runID: runID)
+            let runID = flightsBySession[session]?.first { $0.turnId == state.identity.turnId }?.runId
+            return TurnCardReadout.movement(for: state, runID: runID,
+                title: input.knownSessions.first { $0.id == session }?.displayTitle.trimmedNonEmpty)
         }
         if sentSessions != roster {
             await source.post(roster, at: .turns)

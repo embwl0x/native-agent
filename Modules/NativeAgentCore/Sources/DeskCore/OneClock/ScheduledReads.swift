@@ -13,7 +13,7 @@ public enum ScheduledReads {
         "watch:" + remindersRecipeID: "reminders.query",
         "watch:" + calendarRecipeID: calendarAction,
     ]
-    private static let onChange = "on_change"
+    static let onChange = "on_change"
     private static let redeclare = " Use schedule.create with a fresh ID to redeclare the watch or scan."
 
     public static func create(_ input: [String: JSONValue], dataRoot: URL, parts: @escaping AppActionBinding.PartLookup, now: Date = Date()) async throws -> JSONValue {
@@ -50,22 +50,22 @@ public enum ScheduledReads {
         if when.sourceDriven { time.sourceDriven = true }
         let accepted = try await clock.declare(time, creating: true)
         let savedPayload = try checkedPayload(accepted)
-        var receipt: [String: JSONValue] = ["status": .string("completed"), "read": row(accepted, payload: .success(savedPayload))]
+        var receipt = ScheduleCreated(read: ScheduleEntry(accepted, payload: .success(savedPayload)))
         if owner == "watch" {
             do {
-                receipt["baseline"] = .string(try await baseline(id, made: made, clock: clock))
+                receipt.baseline = try await baseline(id, made: made, clock: clock)
             } catch {
-                receipt["baseline"] = .string("Unknown: the watch was saved, but its baseline could not be verified. \(error.localizedDescription)")
+                receipt.baseline = "Unknown: the watch was saved, but its baseline could not be verified. \(error.localizedDescription)"
             }
         }
-        return .object(receipt)
+        return try receipt.answer()
     }
 
     private static func baseline(_ id: String, made: String, clock: OneClock) async throws -> String {
         guard try await clock.deliverNow(id, when: { $0.payload?.objectValue?["made"] == .string(made) }) else {
             return "Unknown: no delivery was admitted for this watch binding. The first completed read takes the baseline."
         }
-        guard let current = try await clock.times(owner: "watch").first(where: { $0.id == id }),
+        guard let current = try await clock.occupied(owners: ["watch"], ids: [id]).first, current.isPending,
               current.payload?.objectValue?["made"] == .string(made) else {
             return "Unknown: the original watch binding is no longer pending."
         }
@@ -81,14 +81,10 @@ public enum ScheduledReads {
     }
 
     public static func list(dataRoot: URL) async throws -> JSONValue {
-        let clock = OneClock.at(dataRoot)
-        var rows: [JSONValue] = []
-        for owner in owners.values.sorted() {
-            rows += try await clock.occupied(owner: owner).map { time in
-                row(time, payload: Result { try checkedPayload(time) }, listing: true)
-            }
+        let rows = try await OneClock.at(dataRoot).occupied(owners: Set(owners.values)).map { time in
+            ScheduleEntry(time, payload: Result { try checkedPayload(time) }, listing: true)
         }
-        return .object(["status": .string("completed"), "count": .int(Int64(rows.count)), "reads": .array(rows)])
+        return try ScheduleList(reads: rows, count: rows.count).answer()
     }
 
     static func clockID(_ key: String, owner: String) -> String {
@@ -98,11 +94,10 @@ public enum ScheduledReads {
     public static func cancel(_ id: String, dataRoot: URL) async throws -> JSONValue {
         let wanted = id.trimmingCharacters(in: .whitespacesAndNewlines)
         let clock = OneClock.at(dataRoot)
-        var times: [OneClock.Time] = []
-        for owner in owners.values.sorted() { times += try await clock.occupied(owner: owner) }
         let named = owners.values.contains { wanted.hasPrefix($0 + ":") }
-        var matches = times.filter { $0.id == wanted }
-        if matches.isEmpty, !named { matches = times.filter { $0.id == clockID(wanted, owner: $0.owner) } }
+        let aliases = named ? [] : owners.values.map { clockID(wanted, owner: $0) }
+        let times = try await clock.occupied(owners: Set(owners.values), ids: [wanted] + aliases)
+        let matches = times.first?.id == wanted ? times.prefix(1) : times[...]
         guard !wanted.isEmpty, matches.count == 1, let time = matches.first else {
             throw ToolFailureError("No scheduled read is called \(id).", argumentPath: "$.job_id", accepted: "An id from schedule.list.", effects: .none)
         }
@@ -114,12 +109,12 @@ public enum ScheduledReads {
         }) else {
             return .object(["status": .string("unknown"), "reason": .string("The scheduled read changed or another cancellation is settling.")])
         }
-        return .object(["status": .string("completed"), "withdrawn": row(time, payload: payload)])
+        return try ScheduleCanceled(withdrawn: ScheduleEntry(time, payload: payload)).answer()
     }
 
     package static func checkCurrent(_ delivered: OneClock.Time, dataRoot: URL) async throws {
-        guard try await OneClock.at(dataRoot).occupied(owner: delivered.owner)
-            .contains(where: { $0.id == delivered.id && $0.declarationStamp == delivered.declarationStamp }) else { throw CancellationError() }
+        guard try await OneClock.at(dataRoot).occupied(owners: [delivered.owner], ids: [delivered.id])
+            .contains(where: { $0.declarationStamp == delivered.declarationStamp }) else { throw CancellationError() }
     }
 
     public static func remember(seen: [String], read delivered: OneClock.Time, dataRoot: URL) async throws {
@@ -223,53 +218,5 @@ public enum ScheduledReads {
             throw TriggerSchedulerError.persistenceFailure("Watch \(time.id) has no saved input object." + redeclare)
         }
         return payload
-    }
-
-    private static func row(_ time: OneClock.Time, payload: Result<[String: JSONValue], Error>, listing: Bool = false) -> JSONValue {
-        let next = listing && !time.isPending ? nil : time.deliveryDate
-        var row: [String: JSONValue] = ["id": .string(time.id), "kind": .string(time.owner == "scan" ? "proactive_scan" : "connector_action"),
-            "rhythm": time.rhythm ?? .null, "next": next.map { .string(NativeTimestampFormat.fractionalUTCOffset($0)) } ?? .null]
-        if listing, let oldest = time.owed?.min() {
-            row["oldest_owed"] = .object(["at": .string(NativeTimestampFormat.fractionalUTCOffset(oldest)),
-                                        "status": .string("awaiting_owner_result")])
-        }
-        var fields: [String: JSONValue]
-        switch payload {
-        case .failure(let error):
-            row["status"] = .string("unavailable")
-            row["reason"] = .string(error.localizedDescription)
-            return .object(row)
-        case .success(let saved):
-            fields = saved
-        }
-        fields["seen"] = nil
-        fields["made"] = nil
-        row["name"] = fields.removeValue(forKey: "name")
-        row["payload"] = .object(fields)
-        if time.isSourceDriven { row["delivery"] = .string(onChange) }
-        if listing, time.owner == "watch" {
-            if let fire = time.lastSourceFire {
-                let fields = fire.objectValue
-                let at = NativeTimestampFormat.parseOptionalISO8601FractionalFirst(fields?["at"]?.stringValue)
-                let wake = fields?["wake"]?.stringValue
-                row["last_fire"] = if at != nil, wake == "change" || wake == "clock" { fire }
-                    else { .object(["status": .string("unknown"), "reason": .string("The saved watch fire is unreadable.")]) }
-            } else if let delivered = time.delivered {
-                row["last_fire"] = OneClock.fireEvidence(at: delivered, wake: "clock")
-            } else {
-                row["last_fire"] = .object(["status": .string("unknown"), "reason": .string("This watch has no saved fire.")])
-            }
-        }
-        if time.isSourceDriven, listing {
-            let timing = if time.sourceDeadline == nil {
-                "Fires on change."
-            } else if fields["actionId"] == .string(calendarAction) {
-                "Fires on change. The next time is a backstop re-read when the next event enters the calendar window."
-            } else {
-                "Fires on change. The next time is a backstop re-read."
-            }
-            row["timing"] = .string(timing)
-        }
-        return .object(row)
     }
 }

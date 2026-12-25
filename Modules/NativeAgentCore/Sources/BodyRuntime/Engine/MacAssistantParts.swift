@@ -25,18 +25,4 @@ enum MacAssistantParts {
             CanonicalToolNameDispatcher.actionResult(try await door.perform("app", ["action": .string(action), "args": .object(input)]), action: action)
         }
     }
-
-    static func watchCatalog(dataRoot: URL) async throws -> MacAssistantWatchCatalog {
-        try await read(id: "mac-watch-catalog", dataRoot: dataRoot, as: MacAssistantWatchCatalog.self)
-    }
-
-    static func read<Value: Codable & Sendable>(id: String, dataRoot: URL, as type: Value.Type) async throws -> Value {
-        try await NativeAgentEngine.forRoot(dataRoot).withPartDoor(envelope: .native("connectors:" + id), fileAccess: "read_only") { door in
-            switch await Parts(root: dataRoot).call(id: id, input: .object([:]), within: .init(actions: [], capabilities: []),
-                invocation: door.invocation, as: type) {
-            case .success(let value): return value
-            case .failure(let error): throw error
-            }
-        }
-    }
 }

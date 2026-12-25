@@ -8,6 +8,7 @@ public struct CognitiveCareNight: Sendable, Equatable {
     public var block: String
     public var readAt: Date
     public var keys: [String: CognitiveCare]
+    public var questions: [String: [UUID]]
     public var answers: [String]
     public var clusters: [[UUID]]
     public var merges: [CognitiveCareMerge]
@@ -22,7 +23,7 @@ public struct CognitiveCareNight: Sendable, Equatable {
     public var people: [CognitiveSelfKnowledge.Person]
     public var source: String
 
-    public init(block: String, readAt: Date, keys: [String: CognitiveCare], answers: [String] = [], source: String = "",
+    public init(block: String, readAt: Date, keys: [String: CognitiveCare], questions: [String: [UUID]] = [:], answers: [String] = [], source: String = "",
                 clusters: [[UUID]] = [], merges: [CognitiveCareMerge] = [], mergesMalformed: Int = 0, stanceChanges: [CognitiveCareStanceChange] = [],
                 mindEpoch: UInt64? = nil, selfStoryRefs: Set<String> = [], selfChangeRefs: Set<String> = [],
                 selfPeople: Set<String> = [], traits: [CognitiveSelfKnowledge.Trait] = [],
@@ -30,6 +31,7 @@ public struct CognitiveCareNight: Sendable, Equatable {
         self.block = block
         self.readAt = readAt
         self.keys = keys
+        self.questions = questions
         self.answers = answers
         self.source = source
         self.clusters = clusters
@@ -91,10 +93,17 @@ extension CognitiveSubstrate {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let members = try cluster.sorted { $0.id.uuidString < $1.id.uuidString }.reduce(into: Data()) { encoded, care in
-            encoded.append(try encoder.encode(care))
+            encoded.append(try encoder.encode(care.unconsidered))
             encoded.append(0x0a)
         }
         return SHA256Hex.of(members)
+    }
+
+    static func careNightKey(_ care: CognitiveCare, in keys: inout [String: CognitiveCare]) -> String {
+        if let existing = keys.first(where: { $0.value.id == care.id })?.key { return existing }
+        let key = "c\(keys.count + 1)"
+        keys[key] = care
+        return key
     }
 
     public func careNightMaterial(replacingSelfReading: Bool = false, presented: Set<String> = []) async throws -> CognitiveCareNight? {
@@ -108,17 +117,29 @@ extension CognitiveSubstrate {
         if selfKnowledgeReadFailure != nil { await restoreSelfKnowledge() }
         if carePeopleReadFailure != nil { await refreshCarePeople() }
         let generation = caringAppraisalGeneration
+        let now = dependencies.now()
         let captured = cares
-        let candidates = captured.values.filter { $0.fadedAt == nil }
+        let candidates = captured.values.filter { $0.fadedAt == nil && $0.mergedInto == nil }
+        let fresh = candidates.filter { care in
+            let age = now.timeIntervalSince(care.createdAt)
+            return care.origin == .grown && age >= 0 && age < 86_400
+        }
+        let titles: [UUID: [Float]]
         let vectors: [UUID: [Float]]
         do {
-            if let first = candidates.first {
-                guard let lookup = try await careVectorLookup(queries: [first.about], among: candidates, turn: nil) else {
+            if !candidates.isEmpty {
+                guard let lookup = try await careVectorLookup(queries: fresh.map(\.about), among: candidates, turn: nil) else {
                     throw CognitiveCareNotSaved(detail: "the embedder is cold; care night evidence remains owed")
                 }
                 vectors = lookup.cares
-            } else { vectors = [:] }
-        } catch { oweCareEmbedding(error); throw error }
+                titles = Dictionary(uniqueKeysWithValues: try fresh.map { care in
+                    guard let vector = lookup.queries[care.about] else {
+                        throw CognitiveCareNotSaved(detail: "the embedding batch is missing a new care's title")
+                    }
+                    return (care.id, vector)
+                })
+            } else { vectors = [:]; titles = [:] }
+        } catch { careMeaningUnread(error); throw error }
         guard configuration.enabled, generation == caringAppraisalGeneration else { throw CognitiveWriteDiscarded() }
         if !replacingSelfReading, let failure = selfKnowledgeReadFailure {
             throw CognitiveCareNotSaved(detail: "The self reading is unavailable: \(failure)")
@@ -126,13 +147,12 @@ extension CognitiveSubstrate {
         if let failure = carePeopleReadFailure {
             throw CognitiveCareNotSaved(detail: "care people evidence is unavailable: \(failure)")
         }
-        let now = dependencies.now()
-        let live = cares.values.filter { $0.fadedAt == nil }
-        let currentVectors = vectors.filter { id, _ in
-            guard let earlier = captured[id], let current = cares[id] else { return false }
-            return Self.careEmbeddingSource(earlier).matches(Self.careEmbeddingSource(current))
+        let live = cares.values.filter { $0.fadedAt == nil && $0.mergedInto == nil }
+        let comparable = live.filter { care in
+            guard let earlier = captured[care.id], vectors[care.id] != nil else { return false }
+            return Self.careEmbeddingSource(earlier) == Self.careEmbeddingSource(care)
         }
-        let clusters = Self.careMergeClusters(among: Array(live), vectors: currentVectors)
+        let clusters = careMergeClusters(among: comparable, vectors: vectors, titles: titles)
         let shownClusters = try clusters.filter { try !presented.contains(Self.careClusterMark($0)) }
         let moved = live.compactMap { care -> (care: CognitiveCare, today: [CognitiveCare.Moment], magnitude: Double)? in
             let today = care.story.filter { $0.moved != 0 && now.timeIntervalSince($0.at) < 86_400 }
@@ -141,22 +161,16 @@ extension CognitiveSubstrate {
         .sorted { $0.magnitude > $1.magnitude }
         .prefix(Self.dreamMovedCares)
         let movedIDs = Set(moved.map(\.care.id))
-        let stuck = live.compactMap { care -> (care: CognitiveCare, lastMoved: Date)? in
-            guard care.open != nil, care.depth != .now, !movedIDs.contains(care.id) else { return nil }
-            let lastMoved = Self.careLastMoved(care)
-            return now.timeIntervalSince(lastMoved) >= Self.careStuckAfter ? (care, lastMoved) : nil
-        }
-        .sorted { $0.lastMoved < $1.lastMoved }
-        .prefix(Self.dreamOpenCares)
-        .map(\.care)
+        let stuck = Self.careNightStillOpen(Array(live), besides: movedIDs, at: now)
         var keys: [String: CognitiveCare] = [:]
-        func key(_ care: CognitiveCare) -> String {
-            if let existing = keys.first(where: { $0.value.id == care.id })?.key { return existing }
-            let key = "c\(keys.count + 1)"
-            keys[key] = care
-            return key
+        func key(_ care: CognitiveCare) -> String { Self.careNightKey(care, in: &keys) }
+        var lines: [String] = [], questions: [String: [UUID]] = [:]
+        func asking(_ care: CognitiveCare) -> String {
+            let named = key(care), shown = care.questionsToConsider
+            questions[named] = shown.map(\.question.id)
+            for (number, question) in shown where care.questions.count > 1 { questions["\(named).\(number)"] = [question.id] }
+            return Self.careNightQuestions(care, key: named)
         }
-        var lines: [String] = []
         if !moved.isEmpty {
             lines.append("--- WHAT MOVED YOU TODAY (your cares; dream about what actually mattered) ---")
             for (care, today, _) in moved {
@@ -165,41 +179,40 @@ extension CognitiveSubstrate {
                 let shown = (turning.map { [today[$0]] } ?? []) + today.suffix(Self.dreamMomentsPerCare - 1)
                 let felt = shown.suffix(Self.dreamMomentsPerCare).map { "\($0.felt) (\($0.note))" }
                 lines.append("\(key(care)). \(care.about): " + felt.joined(separator: "; ")
-                    + (care.open.map { " | open: \($0)" } ?? ""))
+                    + (care.open == nil ? "" : " | open: " + asking(care)))
             }
         }
         if !stuck.isEmpty {
-            lines.append("--- STILL OPEN (cares you have carried a while; nothing has moved them in a week) ---")
-            for care in stuck { lines.append("\(key(care)). \(care.about): \(care.open ?? "")") }
+            lines.append("--- STILL OPEN (questions you have carried a while; nothing has moved them lately) ---")
+            for care in stuck { lines.append("\(key(care)). \(care.about): " + asking(care)) }
         }
         if moved.contains(where: { $0.care.open != nil }) || !stuck.isEmpty {
             lines.append("If tonight shows you that one of these open cares is settled, or that you are ready to "
                 + "let it go, add one more key to the JSON, \"cares\": an array of lines, each "
                 + "\"settled: <key>: <how, in a few words>\" or \"let go: <key>\". Leave it out otherwise.")
+            if (moved.map(\.care) + stuck).contains(where: { $0.questions.count > 1 }) {
+                lines.append("Where a care holds several questions, each has a key of its own in brackets: answer that one. "
+                    + "\"fold: <care key>: <one question that holds them all>\" makes one question of the ones shown for that care.")
+            }
         }
         if !shownClusters.isEmpty {
-            lines.append("--- MAY BE ONE CARE (meaning nominations, not decisions) ---")
-            lines.append("A care is one thing you care about; the sides of it live in its story. Merging keeps every story entry, "
-                + "movement and phrasing of the merged cares and lets the thing deepen as one. Merge cares that are one thing "
-                + "seen from different sides; keep apart cares that are about different things.")
+            lines.append("--- MAY BE ONE CARE (new cares first) ---")
+            lines.append("Merge different sides of one concern only. Keep distinct concerns apart. "
+                + "The survivor keeps the combined story, movement and open questions.")
             for (index, cluster) in shownClusters.enumerated() {
                 lines.append("Cluster \(index + 1):")
-                for care in cluster {
-                    _ = key(care)
-                    lines.append("\(care.id.uuidString): \(Self.careLineText(care))")
-                }
+                for care in cluster { lines.append("\(key(care)): \(Self.careLineText(care))") }
             }
             lines.append("""
-                You may add \"merge\": [{\"keep\": \"<care UUID>\", \"into_it\": [\"<other UUID>\"], \"why\": \"your reason\"}]. Use only members of one shown \
-                cluster. Omit keep to retain its oldest care. Leave merge out when they are different things.
+                You may add "merge": [{"keep": "<care key>", "into_it": ["<other key>"], "why": "your reason"}], at most 6, each 2 to 6 cares of one shown \
+                cluster and no care in two. Omit keep to retain its oldest care. Leave merge out when they are different things.
                 """)
         }
         for care in clusters.joined() { _ = key(care) }
         let pressured = live.filter { !Self.careStancePressure($0).isEmpty }
             .sorted { $0.updatedAt != $1.updatedAt ? $0.updatedAt > $1.updatedAt : $0.id.uuidString < $1.id.uuidString }
         for care in pressured {
-            _ = key(care)
-            lines.append("--- STANCE PRESSURE: \(care.id.uuidString): \(care.about) | held: \(care.stance?.text ?? "") ---")
+            lines.append("--- STANCE PRESSURE: \(key(care)): \(care.about) | held: \(care.stance?.text ?? "") ---")
             for (index, entry) in Self.careStancePressure(care).enumerated() {
                 guard let stance = entry.stancePressure else { continue }
                 lines.append("""
@@ -207,39 +220,79 @@ extension CognitiveSubstrate {
                     \(stance.wouldChangeMind)
                     """)
             }
+        }
+        if !pressured.isEmpty {
             lines.append("""
-                If entries point the same way and you confirm changing this stance, add \"stance_changes\": [{\"care\": \"<UUID>\", \"pressure\": [<entry \
-                numbers pointing the same way>], \"stance\": {\"text\": \"...\", \"because\": \"...\", \"unless\": \"...\"}}]. Judge the lived evidence, \
-                not its age or repetition count. Leave the key out when nothing changes.
+                Where a care's entries point the same way and you confirm changing its stance, add "stance_changes": [{"care": "<key>", "pressure": [<its \
+                entry numbers pointing the same way>], "stance": {"text": "...", "because": "...", "unless": "..."}}], each stance field at most \
+                \(CognitiveCare.stanceCharacters) characters. Judge the lived evidence, not its age or repetition count. Leave the key out when nothing changes.
                 """)
         }
         let selfMaterial = selfNightMaterial(keys: &keys, live: Array(live))
         lines += selfMaterial.lines
-        return CognitiveCareNight(block: lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n\n", readAt: now, keys: keys,
+        return CognitiveCareNight(block: lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n\n", readAt: now, keys: keys, questions: questions,
             clusters: shownClusters.map { $0.map(\.id) }, mindEpoch: mindEpoch,
             selfStoryRefs: selfMaterial.storyRefs, selfChangeRefs: selfMaterial.changeRefs, selfPeople: selfMaterial.people)
     }
 
 
     @discardableResult
-    public func passCaresNight(_ night: CognitiveCareNight) async throws -> [CognitiveCare] {
+    public func passCaresNight(_ night: CognitiveCareNight, settling id: UUID, unfinished: Set<UUID>) async throws -> [CognitiveCare] {
         await waitForMaintenanceTransition()
         guard configuration.enabled else { throw CognitiveCareNotSaved(detail: "the inner life is off") }
         guard configuration.persistenceEnabled else { throw CognitiveCareNotSaved(detail: "care night requires saved inner life") }
         guard let epoch = night.mindEpoch, epoch == mindEpoch else { throw CognitiveWriteDiscarded() }
+        guard persistenceRestored, !persistenceHealth.writesBlocked else {
+            throw CognitiveCareNotSaved(detail: "the agent's saved mind is unavailable, so this night's judgments stay owed")
+        }
+        if let done = try await settledCareNights()[id.uuidString] {
+            try await settleSelfKnowledge(night, at: dependencies.now())
+            try requireMindEpoch(epoch)
+            try await settleLivedSelf(done.changed, at: dependencies.now())
+            return done.ready.compactMap { cares[$0] }.filter { $0.fadedAt == nil && $0.depth == .season }
+        }
+        try requireMindEpoch(epoch)
         let now = dependencies.now()
+        var ready: [CognitiveCare] = [], receipt: [String: JSONValue] = [:]
+        let changed: [UUID]
+        do {
+            changed = try await settleCares(at: now) { cares, nights in
+                let settled = Self.settleNight(night, at: now, cares: &cares)
+                (ready, receipt) = (settled.ready, settled.receipt)
+                nights = nights.filter { UUID(uuidString: $0.key).map(unfinished.contains) == true }
+                nights[id.uuidString] = CareNightSettlement(at: now, changed: settled.changed, ready: ready.map(\.id))
+                return settled.changed
+            }
+        } catch let error as CognitiveCareNotSaved {
+            await recordReceipt(kind: "cares.night_unsaved", payload: .object([
+                "source": .string(night.source), "error": .string(error.description),
+            ]))
+            throw error
+        }
+        await recordReceipt(kind: "cares.night", payload: .object(receipt), id: StableHash.sha256UUID(utf8: "cares.night|" + id.uuidString))
+        try await settleSelfKnowledge(night, at: now)
+        try requireMindEpoch(epoch)
+        try await settleLivedSelf(changed, at: now)
+        try requireMindEpoch(epoch)
+        return ready
+    }
+
+    private static func settleNight(_ night: CognitiveCareNight, at now: Date, cares: inout [UUID: CognitiveCare])
+        -> (changed: [UUID], ready: [CognitiveCare], receipt: [String: JSONValue]) {
         let calendar = Calendar.current
         var changed: [UUID] = []
         var settled = 0, letGo = 0, faded = 0, deepened = 0
         let original = cares
-        _ = Self.applyCareAnswers(night, at: now, cares: &cares, changed: &changed, settled: &settled, letGo: &letGo)
+        let answers = applyCareAnswers(night, original: original, at: now, cares: &cares, changed: &changed, settled: &settled, letGo: &letGo)
         var stanceOutcomes: [JSONValue] = []
-        let stances = Self.applyCareStances(night, original: original, at: now, cares: &cares, changed: &changed, outcomes: &stanceOutcomes)
+        let stances = applyCareStances(night, original: original, at: now, cares: &cares, changed: &changed, outcomes: &stanceOutcomes)
         var mergeOutcomes: [JSONValue] = []
-        let merged = Self.applyCareMerges(night, original: original, at: now, cares: &cares, changed: &changed, outcomes: &mergeOutcomes)
+        let merged = applyCareMerges(night, original: original, at: now, cares: &cares, changed: &changed, outcomes: &mergeOutcomes)
+        considerCareQuestions(night, at: now, cares: &cares, changed: &changed)
         var ready: [CognitiveCare] = []
         for var care in Array(cares.values) where care.fadedAt == nil && care.depth != .life && care.origin != .seed {
-            if let horizon = Self.careFadeHorizon(care.depth), now.timeIntervalSince(Self.careLastMoved(care)) > horizon {
+            if let horizon = careFadeHorizon(care.depth), now.timeIntervalSince(careLastMoved(care)) > horizon {
+                guard !careOwesNight(care, at: now) else { continue }
                 care.fadedAt = now
                 cares[care.id] = care
                 changed.append(care.id)
@@ -250,7 +303,7 @@ extension CognitiveSubstrate {
             let dates = (care.folded?.movedDays ?? []) + care.story.filter { $0.moved != 0 }.map(\.at)
             let moved = Set(dates.map { calendar.startOfDay(for: $0) }).sorted()
             let span = calendar.dateComponents([.day], from: moved.first ?? now, to: moved.last ?? now).day ?? 0
-            while let next = Self.careEarnedDepth(care.depth, days: moved.count, span: span) {
+            while let next = careEarnedDepth(care.depth, days: moved.count, span: span) {
                 care.record(CognitiveCare.Moment(
                     at: now, moved: 0, by: .agent, felt: "deepened", note: "now part of my \(next.rawValue)",
                     source: night.source, depthChange: .init(from: care.depth, to: next))) { $0.depth = next }
@@ -265,18 +318,7 @@ extension CognitiveSubstrate {
                 ready.append(care)
             }
         }
-        if !changed.isEmpty { markDirty(at: now) }
-        do { try await saveCares(Array(cares.keys), at: now) }
-        catch let error as CognitiveCareNotSaved {
-            await recordReceipt(kind: "cares.night_unsaved", payload: .object([
-                "source": .string(night.source), "error": .string(error.description),
-            ]))
-            throw error
-        }
-        try await settleSelfKnowledge(night, at: now)
-        try requireMindEpoch(epoch)
-        try await settleLivedSelf(changed, at: now)
-        await recordReceipt(kind: "cares.night", payload: .object([
+        return (Array(Set(changed)), ready, [
             "source": .string(night.source),
             "settled": .int(Int64(settled)), "letGo": .int(Int64(letGo)),
             "faded": .int(Int64(faded)), "deepened": .int(Int64(deepened)),
@@ -288,10 +330,8 @@ extension CognitiveSubstrate {
             "mergesChosen": .int(Int64(night.merges.count)),
             "merges": .array(mergeOutcomes), "mergesMalformed": .int(Int64(night.mergesMalformed)),
             "stancesProposed": .int(Int64(night.stanceChanges.count)),
-            "stances": .array(stanceOutcomes),
-        ]))
-        try requireMindEpoch(epoch)
-        return ready
+            "stances": .array(stanceOutcomes), "answers": .array(answers),
+        ])
     }
 
     public func previewCaresNight(_ night: CognitiveCareNight) -> CognitiveCareNightPreview {
@@ -305,7 +345,7 @@ extension CognitiveSubstrate {
         var projected = original
         var changed: [UUID] = [], merges: [JSONValue] = [], stances: [JSONValue] = []
         var settled = 0, letGo = 0
-        let answers = Self.applyCareAnswers(night, at: at, cares: &projected, changed: &changed, settled: &settled, letGo: &letGo)
+        let answers = Self.applyCareAnswers(night, original: original, at: at, cares: &projected, changed: &changed, settled: &settled, letGo: &letGo)
         let stanceCount = Self.applyCareStances(night, original: original, at: at, cares: &projected, changed: &changed, outcomes: &stances)
         let mergeCount = Self.applyCareMerges(night, original: original, at: at, cares: &projected, changed: &changed, outcomes: &merges)
         return .evaluated(.init(answers: answers, stances: stances, merges: merges, mergesMalformed: night.mergesMalformed,
@@ -343,6 +383,8 @@ extension CognitiveSubstrate {
                     lines.append((moment.at, "\(date): came to understand, about \(care.about): \(understood)"))
                 } else if moment.source.hasPrefix("dream_diary/"), moment.felt == "settled" {
                     lines.append((moment.at, "\(date): settled: \(care.about), \(moment.note)"))
+                } else if moment.felt == CognitiveCare.letGoFelt {
+                    lines.append((moment.at, "\(date): let this care go: \(care.about)"))
                 } else if moment.source.hasPrefix("dream_diary/"), moment.felt == "let it go" {
                     lines.append((moment.at, "\(date): let go: \(care.about)"))
                 }
@@ -364,23 +406,4 @@ extension CognitiveSubstrate {
         default: return nil
         }
     }
-
-    static func careNightAnswer(_ line: String) -> (key: String, how: String?)? {
-        func clean(_ text: Substring) -> String {
-            text.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]")))
-        }
-        let text = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = text.lowercased()
-        if lower.hasPrefix("let go:") {
-            let key = clean(text.dropFirst(7)).lowercased()
-            return key.isEmpty ? nil : (key, nil)
-        }
-        guard lower.hasPrefix("settled:") else { return nil }
-        let parts = text.dropFirst(8).split(separator: ":", maxSplits: 1)
-        guard parts.count == 2 else { return nil }
-        let key = clean(parts[0]).lowercased()
-        let how = clean(parts[1])
-        return key.isEmpty || how.isEmpty ? nil : (key, how)
-    }
-
 }

@@ -17,7 +17,6 @@ extension TurnRunner {
             tools: tools, jobStore: engine.jobStore,
             fileAccess: fileAccess,
             approvalFiler: approvalFiler,
-            approvalTimeoutSeconds: approvalTimeoutSeconds,
             dataRoot: dataRoot,
             verifiedSessionId: verifiedSessionId,
             tracePeerTurn: true, work: work

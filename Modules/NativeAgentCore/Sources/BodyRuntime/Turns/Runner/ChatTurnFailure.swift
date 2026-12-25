@@ -16,6 +16,7 @@ public protocol ChatTurnFailureMetadata {
     var toolName: String? { get }
     var inputJSON: String? { get }
     var isPendingApproval: Bool { get }
+    var isAskTakenBack: Bool { get }
     var interactionMirror: (sessionID: String, interactionID: String)? { get }
     var resultStatus: String? { get }
     var interactionState: String? { get }
@@ -166,7 +167,7 @@ public enum ChatTurnFailure: Equatable {
 
     private static func ran<Message: ChatTurnFailureMessage>(_ row: Message) -> Bool {
         guard let meta = row.metadata else { return true }
-        if meta.isPendingApproval || meta.interactionMirror != nil { return false }
+        if meta.isPendingApproval || meta.isAskTakenBack || meta.interactionMirror != nil { return false }
         let status = (meta.resultStatus ?? meta.interactionState ?? "").lowercased()
         if ["pending", "declined", "superseded", "denied", "refused", "needs_input"].contains(status) { return false }
         guard let result = meta.resultSummary,

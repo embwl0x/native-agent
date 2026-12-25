@@ -21,12 +21,16 @@ public struct CognitiveCareJudgment: Codable, Sendable, Equatable {
     public var felt: String
     public var note: String
     public var open: String?
+    var outside: String?
     public var closes: Bool
+    public var closing: UUID?
+    public var folding: [UUID]?
     public var stance: CognitiveCare.Stance?
     public var acted: Bool?
     public var understood: String?
     public var rests: Bool?
     var shared: Share?
+    var move: UUID?
 
     public init(target: Target, moved: Double, by: CognitiveCare.Mover, felt: String, note: String,
                 open: String? = nil, closes: Bool = false, stance: CognitiveCare.Stance? = nil, acted: Bool? = nil,
@@ -47,6 +51,7 @@ public struct CognitiveCareJudgment: Codable, Sendable, Equatable {
                              personReplyAt: Date? = nil) -> (judgments: [CognitiveCareJudgment], faults: [String])? {
         guard let items = (raw == nil || raw is NSNull) ? [Any]() : raw as? [Any] else { return nil }
         let ids = Dictionary(shown.map { ($0.key.lowercased(), $0.id) }, uniquingKeysWith: { first, _ in first })
+        let asked = Dictionary(shown.map { ($0.key.lowercased(), $0.questions ?? []) }, uniquingKeysWith: { first, _ in first })
         func text(_ value: Any?) -> String? { (value as? String).trimmedNonEmpty }
         func optionalText(_ value: Any?) -> String?? {
             if value == nil || value is NSNull { return .some(nil) }
@@ -92,12 +97,32 @@ public struct CognitiveCareJudgment: Codable, Sendable, Equatable {
                 drop(".open", "needs text or null")
             }
             var closes = false
+            var closing: UUID?
+            let questions = (asked[care] ?? []).map(\.id)
             switch object["closes"] {
             case nil, is NSNull: break
-            case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID(): closes = value.boolValue
-            default: drop(".closes", "needs a boolean or null")
+            case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID():
+                if value.boolValue, questions.count != 1 {
+                    drop(".closes", "true closes the one question shown on this care, and \(questions.count) were; give the number of the one that closed")
+                } else {
+                    closes = value.boolValue
+                    closing = closes ? questions.first : nil
+                }
+            case let value as NSNumber:
+                if let number = Int(exactly: value.doubleValue), number >= 1, number <= questions.count {
+                    closes = true
+                    closing = questions[number - 1]
+                } else { drop(".closes", "names no open question shown on this care") }
+            default: drop(".closes", "needs a boolean, a shown question's number or null")
             }
-            if closes, !openValid { closes = false; drop(".closes", "true beside an invalid open is no evidence of closure") }
+            if closes, !openValid { closes = false; closing = nil; drop(".closes", "true beside an invalid open is no evidence of closure") }
+            var folding: [UUID]?
+            switch object["folds"] {
+            case nil, is NSNull: break
+            case let value as NSNumber where CFGetTypeID(value) == CFBooleanGetTypeID(): folding = value.boolValue ? questions : nil
+            default: drop(".folds", "needs a boolean or null")
+            }
+            if folding != nil, open == nil { folding = nil; drop(".folds", "true needs the open question that takes the others in") }
             var acted: Bool?
             switch object["acted"] {
             case nil, is NSNull: break
@@ -120,6 +145,8 @@ public struct CognitiveCareJudgment: Codable, Sendable, Equatable {
             }
             var judgment = CognitiveCareJudgment(target: target, moved: number.doubleValue, by: by, felt: felt, note: note,
                                                  open: open, closes: closes, stance: stance, acted: acted)
+            judgment.closing = closing
+            judgment.folding = folding
             if let raw = object["shared"], !(raw is NSNull) {
                 if let source = raw as? String, MemoryManagerPromise.quoted(source, in: reply), let personReplyAt, judgment.moved != 0 {
                     judgment.shared = Share(source: source, at: personReplyAt)

@@ -23,13 +23,9 @@ public enum HumanConversationReader {
         let surface = ChatThreadKind.surface(transcriptSource: source)
         if surface == "chat" { return .init(surface: surface) }
         let path = try SessionHistoryReader(dataRoot: dataRoot).transcriptPath(for: sessionID, transcriptURL: nil)
-        guard let tail = try DurableFiles.tailPhysicalLines(path, limit: recentRowLimit, maxBytes: recentByteLimit) else { return nil }
-        for data in tail.lines.dropFirst(tail.leadingFragment ? 1 : 0).reversed() {
-            guard let text = String(data: data, encoding: .utf8),
-                  let message = SessionHistoryReader.decodeRow(text).message,
-                  let fields = message.extras?.objectValue else { continue }
-            guard message.role == "user" else { continue }
-            let metadata = fields["metadata"]?.objectValue ?? [:]
+        for line in try StandingTranscripts.lines(sessionID, at: path, newest: recentByteLimit).suffix(recentRowLimit).reversed() {
+            guard let message = line.message, !message.row.line.isWorkCopy, message.role == "user" else { continue }
+            let metadata = try message.opened()["metadata"]?.objectValue ?? [:]
             let envelope = TurnEnvelope.fromPersistedMetadata(metadata["envelope"])
             if metadata["mechanicalKind"] != nil || !(metadata["origin"]?.objectValue ?? [:]).isEmpty
                 || envelope?.agent != nil || envelope?.surface.hasSuffix("-bridge") == true { continue }
@@ -62,39 +58,31 @@ public enum HumanConversationReader {
             throw NSError(domain: "NativeAgent.ChatHistory", code: 403, userInfo: [
                 NSLocalizedDescriptionKey: "That conversation's file is outside the folders conversations live in. Its data was left unchanged."])
         }
-        let tail = try DurableFiles.tailPhysicalLines(transcript, limit: recentRowLimit, maxBytes: recentByteLimit)
+        let read = try StandingTranscripts.end(sessionID, at: transcript, newest: recentByteLimit).value
+        let tail = read.map { $0.newest(recentByteLimit).suffix(recentRowLimit) }
         var decoded: [HistoryChatMessage?] = []
         var unreadable: [JSONValue] = []
-        if let tail {
-            for (index, data) in tail.lines.enumerated().dropFirst(tail.leadingFragment ? 1 : 0) {
-                try Task.checkCancellation()
-                let text = String(data: data, encoding: .utf8)
-                if let text, text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-                let row = text.map { SessionHistoryReader.decodeRow($0) }
-                decoded.append(row?.message)
-                if row?.message == nil {
-                    let fields = row?.value?.objectValue
-                    let reason: String
-                    if text == nil { reason = "invalid_utf8" }
-                    else if let fields {
-                        reason = ContactThread.Line(fields).provenanceFailure ?? "missing_message_id_role_or_content"
-                    } else { reason = "invalid_json_object" }
-                    unreadable.append(.object([
-                        "physical_row_in_tail": .int(Int64(index + 1)),
-                        "message_id": fields?["id"] ?? .null, "reason": .string(reason),
-                        "sha256": .string(SHA256Hex.of(data))]))
-                }
+        for (index, line) in (tail ?? []).enumerated() where line.message != nil || line.isUnread {
+            if line.message?.row.line.isWorkCopy == true { continue }
+            decoded.append(line.message)
+            guard line.message == nil, let fault = line.fault else { continue }
+            let reason = switch fault.kind {
+            case .unreadable: "invalid_utf8"
+            case .empty, .blank, .malformed, .loose: "invalid_json_object"
+            case .misshapen: line.row?.row.line.provenanceFailure ?? "missing_message_id_role_or_content"
             }
+            unreadable.append(.object([
+                "physical_row_in_tail": .int(Int64(index + 1)), "message_id": line.savedID.map(JSONValue.string) ?? .null,
+                "reason": .string(reason), "sha256": .string(fault.digest)]))
         }
         let gaps = unreadable.count
         let intactRecentMessages = decoded.reversed().prefix { $0 != nil }.compactMap { $0 }
             .filter { ["user", "assistant"].contains($0.role) }.count
-        let windowLimited = tail.map { $0.leadingFragment || $0.truncatedToByteWindow || $0.lines.count == recentRowLimit } ?? false
+        let windowLimited = read.map { !$0.isWhole || (tail?.count ?? 0) < $0.lines.count } ?? false
         let visible = Array(decoded.compactMap { $0 }.filter { ["user", "assistant"].contains($0.role) }.suffix(recentMessageLimit))
         let messagesLimited = visible.count < recentMessageLimit && windowLimited
         let complete = tail != nil && gaps == 0 && !messagesLimited
-        func messageID(_ message: HistoryChatMessage?) -> String? { message?.extras?.objectValue?["id"]?.stringValue }
-        let lastID = messageID(decoded.last.flatMap { $0 })
+        let lastID = decoded.last.flatMap { $0 }?.savedMessageID
         let missing = tail == nil ? "transcript_missing" : "not_in_recent_tail"
         var unavailable: [String: String] = [:]
         if tail == nil { unavailable["messages"] = missing }
@@ -107,10 +95,10 @@ public enum HumanConversationReader {
         for row in decoded.reversed() {
             guard let message = row else { routeGap = "later_row_unreadable"; break }
             guard message.role == "user" else { continue }
-            let metadata = message.extras?.objectValue?["metadata"]?.objectValue ?? [:]
+            let metadata = try message.opened()["metadata"]?.objectValue ?? [:]
             let candidate = TurnEnvelope.fromPersistedMetadata(metadata["envelope"])
             if let surface, let candidate, candidate.surface != surface { continue }
-            latestUserID = messageID(message)
+            latestUserID = message.savedMessageID
             routeGap = "latest_user_route_unavailable"
             if metadata["mechanicalKind"] == nil, (metadata["origin"]?.objectValue ?? [:]).isEmpty,
                let candidate, candidate.agent == nil,
@@ -123,9 +111,8 @@ public enum HumanConversationReader {
         if route == nil { unavailable["route"] = routeGap }
         let recentRead: JSONValue = .object([
             "byte_limit": .int(Int64(recentByteLimit)), "row_limit": .int(Int64(recentRowLimit)),
-            "bytes_read": tail.map { JSONValue.int(Int64($0.bytesRead)) } ?? .null,
-            "physical_rows_read": tail.map { JSONValue.int(Int64($0.lines.count)) } ?? .null,
-            "leading_fragment_discarded": tail.map { JSONValue.bool($0.leadingFragment) } ?? .null,
+            "bytes_read": read.map { JSONValue.int(Int64(min(recentByteLimit, $0.bytes))) } ?? .null,
+            "physical_rows_read": tail.map { JSONValue.int(Int64($0.count)) } ?? .null,
             "unreadable_rows": tail == nil ? .null : .int(Int64(gaps)),
             "unreadable_row_details": tail == nil ? .null : .array(unreadable)])
         let generation = ChatSessionIndexFile.transcriptGeneration(in: row).map(String.init)
@@ -153,8 +140,8 @@ public enum HumanConversationReader {
         var unavailable = snapshot.unavailableFields
         if complete { unavailable.removeValue(forKey: "messages") }
         var untrusted = false
-        let rows = snapshot.messages.suffix(limit).map {
-            ContactThread.Line(($0.extras?.objectValue ?? [:]), role: $0.role, text: $0.content, timestamp: $0.timestamp)
+        let rows = try snapshot.messages.suffix(limit).map {
+            ContactThread.Line(try $0.opened(), role: $0.role, text: $0.content, timestamp: $0.timestamp)
         }
         let projected = ContactThread.project(rows)
         let trust = PeerTrust.read(projected.compactMap(\.speakers.first), dataRoot: dataRoot)
@@ -180,7 +167,7 @@ public enum HumanConversationReader {
             return .object(value)
         }
         var result: [String: JSONValue] = ["status": .string(complete ? "ok" : (snapshot.messages.isEmpty ? "unavailable" : "partial")),
-            "conversation_session_id": .string(id), "title": .string(snapshot.title),
+            "session_id": .string(id), "title": .string(snapshot.title),
             "surface": snapshot.source.map { JSONValue.string(ChatThreadKind.surface(transcriptSource: $0)) } ?? .null,
             "revision": snapshot.revision.map(JSONValue.string) ?? .null,
             "source_revision": snapshot.sourceRevision.map(JSONValue.string) ?? .null,

@@ -6,16 +6,16 @@ import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ICloudBridgeStateCheck.swift` | CloudKit and local sync verdicts; signed evidence stays with its owner |
 
-public struct ICloudBridgeStateCheck: RepairingDoctorCheck {
+public struct ICloudBridgeStateCheck: DoctorCheck {
     public let id: String = "icloud_bridge_state"
-    public let title: String = "iCloud Bridge State"
+    public let title: String = "iPhone over iCloud"
     private let dataRoot: URL
 
     public init(dataRoot: URL = PersistenceCore.defaultDataRoot()) {
         self.dataRoot = dataRoot
     }
 
-    static func localSyncStateWarnings(dataRoot: URL) -> (details: [String], fault: Bool, pending: [String]) {
+    static func localSyncStateWarnings(dataRoot: URL, phoneIsHere: Bool) -> (details: [String], fault: Bool, pending: [String]) {
         var warnings: [String] = []
         var pending: [String] = []
         var localFault = false
@@ -37,6 +37,7 @@ public struct ICloudBridgeStateCheck: RepairingDoctorCheck {
                 + "\(stranded.count > 3 ? ", …" : ""); they remain marked completed"
             )
         }
+        guard phoneIsHere else { return (warnings, !stranded.isEmpty, pending) }
         let skipsURL = ICloudSyncStatePaths.snapshotSkips(dataRoot: dataRoot)
         do {
             let skips = try MacSyncEngine.decodeSnapshotSkipState(Data(contentsOf: skipsURL))
@@ -68,8 +69,8 @@ public struct ICloudBridgeStateCheck: RepairingDoctorCheck {
         return (warnings, localFault || !stranded.isEmpty, pending)
     }
 
-    private func merging(_ result: CheckResult) -> CheckResult {
-        let local = Self.localSyncStateWarnings(dataRoot: dataRoot)
+    private func merging(_ result: CheckResult, phoneIsHere: Bool = true) -> CheckResult {
+        let local = Self.localSyncStateWarnings(dataRoot: dataRoot, phoneIsHere: phoneIsHere)
         let warnings = local.details
         let corrupt = ICloudSyncStatePaths.processedIdsCorruptBackup(dataRoot: dataRoot)
         let history = FileManager.default.fileExists(atPath: corrupt.path)
@@ -98,7 +99,7 @@ public struct ICloudBridgeStateCheck: RepairingDoctorCheck {
         return []
     }
 
-    public func run(repair: Bool) async -> CheckResult {
+    public func run() async -> CheckResult {
         let containerID: String
         do { containerID = try NativeAgentICloudBridgeConstants.containerID }
         catch {
@@ -132,7 +133,8 @@ public struct ICloudBridgeStateCheck: RepairingDoctorCheck {
                 owner: .builder
             ))
         }
-        return merging(cloudKitResult(snapshot, containerID: containerID))
+        let phoneIsHere = if case .pairedElsewhere = snapshot.health { false } else { true }
+        return merging(cloudKitResult(snapshot, containerID: containerID), phoneIsHere: phoneIsHere)
     }
 
     private func cloudKitResult(_ snapshot: ICloudBridgeHealthSnapshot, containerID: String) -> CheckResult {

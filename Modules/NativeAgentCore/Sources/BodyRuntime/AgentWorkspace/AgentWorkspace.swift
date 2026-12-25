@@ -33,14 +33,13 @@ package enum AgentWorkspace {
                 await navigation.keepPreview(catalog: schemas, key: key)
                 return schemas
             }
-            var sent: JSONValue?
-            var resolved: String?
+            var saved = WorkspaceActionReceipt()
             var result = try await run(workspace: workspace, input: input, key: key, scope: scope, dataRoot: dataRoot, navigation: navigation,
-                                       catalog: catalog, perform: perform, sent: &sent, resolved: &resolved)
+                                       catalog: catalog, perform: perform, saved: &saved)
             result = await navigation.attachArrivals(to: result, workspace: workspace, dataRoot: dataRoot, key: key)
-            if case .object(var receipt)? = sent { receipt["view"] = result; result = .object(receipt) }
-            else if let sent { result = .object(["receipt": sent, "view": result]) }
-            if let resolved { result = resolvedRead(result, as: resolved) }
+            if case .object(var receipt)? = saved.sent { receipt["view"] = result; result = .object(receipt) }
+            else if let sent = saved.sent { result = .object(["receipt": sent, "view": result]) }
+            if let resolved = saved.resolved { result = resolvedRead(result, as: resolved) }
             await navigation.end(key: key, operation: operation)
             return result
         } catch {
@@ -57,17 +56,15 @@ package enum AgentWorkspace {
 
     private static func run(workspace: WorkspaceOperation, input: [String: JSONValue], key: String, scope: String, dataRoot: URL,
         navigation: AgentWorkspaceNavigation,
-                            catalog: Catalog, perform: Perform, sent: inout JSONValue?, resolved: inout String?) async throws -> JSONValue {
+                            catalog: Catalog, perform: Perform, saved: inout WorkspaceActionReceipt) async throws -> JSONValue {
         let (action, suppliedText, suppliedConversation, rawText) = try workspaceArguments(input)
         var location: AgentWorkspaceLocation = .home
         var result: JSONValue?
         if let action {
-            let saved = WorkspaceActionReceipt(sent: sent, resolved: resolved)
-            defer { sent = saved.sent; resolved = saved.resolved }
             switch try await runWorkspaceAction(action, suppliedText: suppliedText, suppliedConversation: suppliedConversation,
                                                 rawText: rawText, workspace: workspace, input: input, key: key, scope: scope,
                                                 dataRoot: dataRoot, navigation: navigation, catalog: catalog, perform: perform,
-                                                saved: saved) {
+                                                saved: &saved) {
             case .page(let page): return page
             case .location(let target, let value): location = target; result = value
             }
@@ -76,14 +73,9 @@ package enum AgentWorkspace {
                                                dataRoot: dataRoot, navigation: navigation, catalog: catalog, perform: perform)
     }
 
-    private final class WorkspaceActionReceipt {
+    private struct WorkspaceActionReceipt {
         var sent: JSONValue?
         var resolved: String?
-
-        init(sent: JSONValue?, resolved: String?) {
-            self.sent = sent
-            self.resolved = resolved
-        }
     }
 
     private enum WorkspaceActionResult {
@@ -158,11 +150,11 @@ package enum AgentWorkspace {
     private static func runWorkspaceAction(_ action: String, suppliedText: String?, suppliedConversation: String?, rawText: String?,
                                            workspace: WorkspaceOperation, input: [String: JSONValue], key: String, scope: String,
                                            dataRoot: URL, navigation: AgentWorkspaceNavigation, catalog: Catalog, perform: Perform,
-                                           saved: WorkspaceActionReceipt) async throws -> WorkspaceActionResult {
+                                           saved: inout WorkspaceActionReceipt) async throws -> WorkspaceActionResult {
         var location: AgentWorkspaceLocation = .home
         var result: JSONValue?
         let selected: AgentWorkspaceAction
-        if let arrival = try? await navigation.claim(action, key: key) { selected = arrival }
+        if await navigation.issued(action, dataRoot: dataRoot, scope: scope) { selected = .openArrival(action) }
         else {
             switch try await screenName(action, workspace: workspace, dataRoot: dataRoot, scope: scope, key: key,
                                         navigation: navigation, catalog: catalog, perform: perform) {
@@ -204,7 +196,13 @@ package enum AgentWorkspace {
                 let value = ["content", "value"].contains(textField) ? rawText : suppliedText
                 guard let value, bound[textField] == nil else { throw AgentWorkspaceFailure(
                     message: "Supply the text requested by this action; its selected target cannot be replaced.") }
-                args[textField] = .string(textField == "url" ? workspace.ports.tools.withWebScheme(value) : value)
+                let supplied = textField == "url" ? workspace.ports.tools.withWebScheme(value) : value
+                if tool == "go", textField == "url" {
+                    guard args["name"] == nil, let address = AgentWorkspaceKnowledge.webAddress(supplied) else {
+                        throw AgentWorkspaceFailure(message: "Give a web address without a username or password.")
+                    }
+                    args["name"] = .string(address)
+                } else { args[textField] = .string(supplied) }
             } else if suppliedText != nil { throw AgentWorkspaceFailure(message: "This action already carries its input and does not take text.") }
             if !isEffect {
                 guard AgentWorkspaceEnvironment.readTools.contains(tool) else { throw AgentWorkspaceFailure(
@@ -228,7 +226,7 @@ package enum AgentWorkspace {
             var target: [String: JSONValue] = ["agent": .string(agent)]
             if let conversation { target["conversation"] = .string(conversation) }
             location = .record(tool: "agent_read", input: target, title: name ?? agent)
-            try await navigation.navigate(location, key: key)
+            await navigation.navigate(location, key: key)
             if case .bool? = input["expects_reply"] { target["expects_reply"] = input["expects_reply"] }
             target["text"] = .string(suppliedText)
             result = try await perform("agent_message", target)
@@ -236,9 +234,14 @@ package enum AgentWorkspace {
         }
         if let (tool, args, title, savedReadback) = effect {
             let receipt = try await AgentWorkspaceActionReadback.dispatchEffect(tool: tool, input: args, perform: perform)
-            saved.sent = receipt
-            location = .receipt(tool: tool, title: title, value: AgentWorkspaceEnvironment.retained(receipt),
+            let addressed = AgentWorkspaceMail.receiptTitle(tool: tool, receipt: receipt)
+            location = .receipt(tool: tool, title: addressed ?? title, value: AgentWorkspaceEnvironment.retained(receipt),
                 readback: savedReadback ?? AgentWorkspaceEnvironment.readback(tool: tool, input: args))
+            if addressed != nil {
+                await navigation.navigate(location, key: key)
+                return .page(receipt)
+            }
+            saved.sent = receipt
             result = receipt
             if let next = try await AgentWorkspaceActionReadback.followUp(tool: tool, input: args, receipt: receipt, title: title, perform: perform) {
                 location = next.location; result = next.result
@@ -252,7 +255,7 @@ package enum AgentWorkspace {
                                                catalog: Catalog, perform: Perform) async throws -> JSONValue {
         var location = location
         if case .page(.conversations, let page) = location { location = .conversations(page: page) }
-        try await navigation.navigate(location, key: key)
+        await navigation.navigate(location, key: key)
         if case .home = location {
             return .string(await AgentScreen.home(workspace: workspace, dataRoot: dataRoot, scope: scope, browserPages: await navigation.browserPages(key: key)))
         }
@@ -388,7 +391,7 @@ package enum AgentWorkspace {
             return .object(fields)
         }
         if case .record("agent_read", let args, _) = location, case .string(let agent)? = args["agent"],
-           ["details", "history_before", "history_exchange"].allSatisfy({ args[$0] == nil }) {
+           ["details", "cursor"].allSatisfy({ args[$0] == nil }) {
             do {
                 let sessions = try AgentWorkSession.sessions(with: agent, dataRoot: dataRoot)
                 recoveredProjection.items += sessions.prefix(4).map(\.item)

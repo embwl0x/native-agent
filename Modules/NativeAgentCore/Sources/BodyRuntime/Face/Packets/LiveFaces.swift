@@ -5,12 +5,18 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `LiveFaces.swift` | `LiveFaces`: the one feeder of live faces (a conversation's pane, a kept page whose notebook declares reads, withdrawn when its notebook declares none): while the page is on screen its reads are read again under the app's own read authority by their causes (a signal, the turn record's `turn.step` and `turn.plan` among them and heard only by a `turn.record` read of the turn that moved, a file, a declared interval held on the one clock; a signalled read, or a turn record's read re-checked on sight, runs once at a time with at most one more owed, its slot taken before its work starts; the bus is heard before any read is checked) and each new answer goes to the face's owner, as does a read that stops answering on its interval and goes stale; unseen, nothing reads, and a page back in sight after its answers aged is drawn again so their ages are true |
+// Blueprint: | `LiveFaces.swift` | `LiveFaces`: the one feeder of live faces (a conversation's pane, a kept page whose notebook declares reads, withdrawn when its notebook declares none; a showing's slot is its own, so an older showing of the page never reads or withdraws a newer one's): while the page is on screen its reads are read again under the app's own read authority by their causes (a signal, the turn record's `turn.step` among them and heard only by a `turn.record` read of the turn that moved, a file, a declared interval held on the one clock; a signalled read, or a turn record's read re-checked on sight, runs once at a time with at most one more owed, its slot taken before its work starts; the bus is heard before any read is checked) and each new answer goes to the face's owner, as does a read that stops answering on its interval and goes stale; unseen, nothing reads, and a page back in sight after its answers aged is drawn again so their ages are true |
 
 actor LiveFaces {
-    typealias Changed = @Sendable ([String: Outcome]) async -> Void
+    enum Update: Sendable {
+        case redraw
+        case answer(String, Outcome, redraw: Bool)
+    }
+
+    typealias Changed = @Sendable (Update) async -> Void
 
     private struct Served {
+        let owner: String?
         var reads: [String: Read]
         var results: [String: Outcome]
         let changed: Changed
@@ -37,22 +43,27 @@ actor LiveFaces {
         self.tools = tools
     }
 
-    func serve(page: String, reads: [String: Read], results: [String: Outcome], changed: @escaping Changed) async {
+    func serve(page: String, owner: String? = nil, reads: [String: Read], results: [String: Outcome], changed: @escaping Changed) async {
         disarm(page)
         answers = answers.filter { !$0.key.hasPrefix(page + "\u{0}") }
         staled = staled.filter { !$0.hasPrefix(page + "\u{0}") }
-        served[page] = Served(reads: reads, results: results, changed: changed)
+        served[page] = Served(owner: owner, reads: reads, results: results, changed: changed)
         await sight(page)
     }
 
-    func results(page: String) -> [String: Outcome]? { served[page]?.results }
-
-    func withdraw(page: String) {
+    @discardableResult
+    func withdraw(page: String, owner: String? = nil) -> [String: Outcome]? {
+        guard let ending = served[page], owner == nil || ending.owner == owner else { return nil }
         disarm(page)
         served[page] = nil
         sights[page] = nil
         answers = answers.filter { !$0.key.hasPrefix(page + "\u{0}") }
         staled = staled.filter { !$0.hasPrefix(page + "\u{0}") }
+        return ending.results
+    }
+
+    func places(_ page: String) -> Bool {
+        served.values.contains { $0.armed && $0.reads.values.contains { $0.hears(Read.pagePrefix + page) } }
     }
 
     func sight(_ page: String) async {
@@ -72,7 +83,7 @@ actor LiveFaces {
         }
         let reads = try Read.declaration(declared)
         if served[page]?.reads != reads {
-            await serve(page: page, reads: reads, results: [:]) { [weak pages] _ in _ = await pages?.refresh(page: page) }
+            await serve(page: page, reads: reads, results: [:]) { [weak pages] _ in await pages?.changed(page: page) }
         }
         let now = Date()
         fields["reads"] = Outcome.json(served[page]?.results ?? [:], reads: served[page]?.reads ?? [:], at: now,
@@ -105,8 +116,7 @@ actor LiveFaces {
                     staled.insert(page + "\u{0}" + name)
                 }
             }
-            let changed = entry.changed, results = entry.results
-            Task { await changed(results) }
+            Task { [changed = entry.changed] in await changed(.redraw) }
         }
         for (name, read) in entry.reads {
             if let every = read.every { hold(page, name, after: every) }
@@ -144,7 +154,7 @@ actor LiveFaces {
         hold(page, name, after: every)
         let key = page + "\u{0}" + name
         if let result = entry.results[name], result.error == nil, result.stale(every: every, at: Date()), staled.insert(key).inserted {
-            await entry.changed(entry.results)
+            await entry.changed(.redraw)
         }
         guard ticking.insert(key).inserted else { return }
         await reread(page, name)
@@ -156,29 +166,26 @@ actor LiveFaces {
         let key = page + "\u{0}" + name
         let gate = answers[key] ?? LatestRead()
         answers[key] = gate
-        let tools = self.tools
-        var news: (changed: Changed, results: [String: Outcome])?
+        let tools = self.tools, pages = self.pages, root = dataRoot
+        var news: (changed: Changed, update: Update)?
         await gate.read({
-            await Outcome.reading(read) { call in try await tools.pageReply(call, envelope: .native("background:page-read")) }
+            await read.answer(pages: pages, dataRoot: root) { call in try await tools.pageReply(call, envelope: .native("background:page-read")) }
         }, publish: { answer in
             guard answers[key] === gate, var current = served[page], current.reads[name] == read else { return }
-            let outcome = answer.after(current.results[name])
-            let freshened = staled.remove(key) != nil
+            var outcome = answer.after(current.results[name])
+            var redraw = staled.remove(key) != nil
             if let prior = current.results[name], prior.same(as: outcome) {
                 var kept = prior
                 kept.checked = outcome.checked
                 kept.good = outcome.good
                 kept.past = outcome.past
-                current.results[name] = kept
-                served[page] = current
-                if freshened { news = (current.changed, current.results) }
-                return
-            }
+                outcome = kept
+            } else { redraw = true }
             current.results[name] = outcome
             served[page] = current
-            news = (current.changed, current.results)
+            if redraw || current.owner != nil { news = (current.changed, .answer(name, outcome, redraw: redraw)) }
         })
-        if let news { await news.changed(news.results) }
+        if let news { await news.changed(news.update) }
     }
 
     private func listen() {
@@ -195,8 +202,11 @@ actor LiveFaces {
                     await self?.signalled(["turn.ended"])
                 },
                 center.addObserver(for: TurnRecord.Moved.self) { [weak self] message in
-                    guard !message.signals.isEmpty, URL(fileURLWithPath: message.root).standardizedFileURL.path == root else { return }
-                    await self?.signalled(Set(message.signals), turn: message.turn)
+                    guard message.ended || !message.signals.isEmpty, URL(fileURLWithPath: message.root).standardizedFileURL.path == root else { return }
+                    await self?.signalled(Set(message.signals), turn: message.turn, ended: message.ended)
+                },
+                center.addObserver(for: PageFacePublished.self) { [weak self] message in
+                    await self?.signalled([Read.pagePrefix + message.page])
                 },
             ]
         } else if !wanted, !observers.isEmpty {
@@ -205,9 +215,9 @@ actor LiveFaces {
         }
     }
 
-    private func signalled(_ signals: Set<String>, turn: String? = nil) {
+    private func signalled(_ signals: Set<String>, turn: String? = nil, ended: Bool = false) {
         for (page, entry) in served where entry.armed {
-            for (name, read) in entry.reads where signals.contains(where: read.hears) {
+            for (name, read) in entry.reads where ended || signals.contains(where: read.hears) {
                 if let turn, !TurnRecord.names(read.action) || read.args["turn"]?.stringValue != turn { continue }
                 request(page, name)
             }

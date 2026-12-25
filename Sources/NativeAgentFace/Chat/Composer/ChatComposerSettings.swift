@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import NativeAgentShared
-// Blueprint: | `ChatComposerSettings.swift` | Native composer menus, context receipt and view-held control requests with checked feedback; its Mac-control and conversation observations and settings refresh run only while its window is seen (ordered in and not occluded), its menu anchors and its registration as the composer `QuietSelfAdmin` serves only while its window is ordered in, and an admitted control request keeps its lifetime |
+// Blueprint: | `ChatComposerSettings.swift` | The chat settings row: one rule at every width, a short model name first, then the others leave whole, least needed first, worked out from each piece's own width (`fit`), a width belonging to the words the piece shows and measured once, as it is drawn or, left out, out of sight (`unseen`), so the row is laid out once, never tried whole at every length, and leaves out nothing that would fit, their menus opening from the model's; native menus, context receipt and view-held control requests with checked feedback; its Mac-control and conversation observations run only while its window is seen (ordered in and not occluded), its menu anchors and its registration as the composer `QuietSelfAdmin` serves only while its window is ordered in, and an admitted control request keeps its lifetime |
 
 enum ChatComposerCard: String, Hashable, CaseIterable {
     case model, effort = "think", trust, context
@@ -47,6 +47,15 @@ struct ChatComposerSettings: View {
     private var handoffWouldChange: Bool {
         appModel.face.slot(.macControl).select("handoffWouldChange", as: MacControlFace.self) { $0?.handoffWouldChange == true }
     }
+    private var controlProblem: String? {
+        let session = appModel.activeChatSessionId
+        let issues = appModel.face.slot(.settings).select("composer.issues." + session, as: SettingsFace.self) {
+            [$0?.providers.error, $0?.providers.sessions[session]?.error, $0?.trust.issue].compactMap { $0 }
+        }
+        let all = issues + [handoffProblem].compactMap { $0 }
+        return all.isEmpty ? nil : all.joined(separator: "\n")
+    }
+
     private var handoffProblem: String? {
         appModel.face.slot(.macControl).select("handoffProblem", as: MacControlFace.self) {
             if case .unavailable(let failure)? = $0?.state { return failure.localizedDescription }
@@ -57,12 +66,31 @@ struct ChatComposerSettings: View {
     @Environment(\.hudSurfaced) private var hudSurfaced
 
     @FocusState private var focusedWord: ChatComposerCard?
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var room = CGFloat.infinity
+    @State private var widths: [String: CGFloat] = [:]
 
     init(focusWordToken: Int = 0) {
         self.focusWordToken = focusWordToken
     }
 
-    private static let ring: [ChatComposerCard] = [.context, .model, .effort, .trust]
+    private struct Fit: Hashable {
+        enum Word: CaseIterable { case shotgun, context, fast, trust, effort }
+        var shortModel: Bool
+        var left: Set<Word>
+
+        static let all = [Fit(shortModel: false, left: [])] + (0...Word.allCases.count).map {
+            Fit(shortModel: true, left: Set(Word.allCases.prefix($0)))
+        }
+
+        var tightest: Bool { left.count == Word.allCases.count }
+
+        func shows(_ word: Word) -> Bool { !left.contains(word) }
+
+        var ring: [ChatComposerCard] {
+            (shows(.context) ? [.context] : []) + [.model] + (shows(.effort) ? [.effort] : []) + (shows(.trust) ? [.trust] : [])
+        }
+    }
 
     var body: some View {
         let scope = controlScope
@@ -70,6 +98,8 @@ struct ChatComposerSettings: View {
         let issue = cardState?.controlIssues.first
         FacePreferences(keys: [ShotgunController.enabledKey]) { preferenceContent }
             .background { AgentMarkWindowWatch { windowPresence = $0 } }
+            .modifier(FaceObservation(demand: windowPresence.seen ? .key(.macControl) : nil))
+            .modifier(ComposerSessionRefresh(sessionID: appModel.activeChatSessionId, live: chatPageIsVisible && windowPresence.seen))
             .task(id: ControlTask(scope: scope, request: request?.id)) {
                 guard scope.live, !Task.isCancelled, let request, let cardState,
                       request.session == scope.session, cardState.controlCommands.contains(where: { $0.id == request.id }) else { return }
@@ -115,115 +145,12 @@ struct ChatComposerSettings: View {
 
     private var preferenceContent: some View {
         let confirmationSession = cardState?.fullMacConfirmationSession
-        return HStack(spacing: 0) {
-            if let handoffProblem {
-                Image(systemName: "exclamationmark.triangle")
-                    .foregroundStyle(ShellInk.trouble)
-                    .help(handoffProblem)
-                    .accessibilityLabel(handoffProblem)
-                    .padding(.trailing, NativeAgentSpacing.md)
-            }
-            if handoffWouldChange {
-                Button("Let \(appModel.agentDisplayName) use the Mac") {
-                    guard NativePersonInput.currentActivation else { return }
-                    guard let generation = appModel.face.slot(.macControl).value(as: MacControlFace.self)?.handoffGeneration else {
-                        cardState?.controlIssues.append(.init(id: UUID(), message: "Mac control has no confirmed hand-back generation."))
-                        return
-                    }
-                    enqueue(.handBack(generation))
-                }
-                .buttonStyle(.shellPlain)
-                .font(ShellType.label)
-                .padding(.trailing, NativeAgentSpacing.md)
-                .help("Your mouse or keyboard took the Mac back. Control stays yours until you hand it back here.")
-            }
-            if !hudSurfaced {
-                ViewThatFits(in: .horizontal) {
-                    HeldControlSize { Toggle("Shotgun", isOn: $shotgunEnabled).fixedSize() }
-                    HeldControlSize { Toggle("Shotgun", isOn: $shotgunEnabled).labelsHidden() }
-                }
-                .layoutPriority(-1)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .tint(FaceSwitchTint.on)
-                .font(ShellType.label)
-                .foregroundStyle(ShellInk.quiet)
-                .help("""
-                    On: when I start driving the Mac, this window steps aside into Shotgun, a small chat you can keep typing in. Off: I work in the \
-                    background and this window stays put. Its shortcut (Settings) or View ▸ Show Shotgun shows it either way.
-                    """)
-                .accessibilityIdentifier("chat.composer.shotgun")
-            }
-            Spacer(minLength: 0)
-
-            if routing.fastIsOn {
-                Button {
-                    guard let presentation = routing.presentation else { return }
-                    if presentation.contract != nil {
-                        SettingsLink.open(.bots)
-                        return
-                    }
-                    enqueue(.fast(false))
-                } label: {
-                    Text("Fast")
-                        .font(ShellType.label)
-                        .foregroundStyle(ShellInk.text)
-                }
-                .buttonStyle(.shellPlain)
-                .background(NativeAgentShell.softFill, in: RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous))
-                .padding(.trailing, NativeAgentSpacing.md)
-                .help(routing.isBotConversation ? "Fast is on for this helper. Tell me in chat to change it." : "Fast is on. Click to turn it off.")
-                .accessibilityIdentifier("chat.composer.fast")
-                .accessibilityLabel("Fast is on")
-                .accessibilityHint(routing.isBotConversation ? "Opens Helpers" : "Turns Fast off")
-            }
-
-            contextRing
-            .ownControl(.context)
-
-            separator
-
-            modelMenuWord
-            .ownControl(.model)
-            .layoutPriority(1)
-
-            separator
-
-            if routing.isBotConversation {
-                word(
-                    .effort,
-                    text: routing.effortWord,
-                    help: "This conversation uses its helper's thinking level. Tell me in chat to change it.",
-                    accessibility: "Helper thinking: \(routing.effortWord). Tell me in chat to change it",
-                    identifier: "chat.composer.effort"
-                )
-                .ownControl(.thinking)
-                .layoutPriority(2)
-            } else {
-                nativeMenuWord(.effort, text: routing.effortWord,
-                               help: "How much thinking I spend on a turn.",
-                               identifier: "chat.composer.effort")
-                .ownControl(.thinking)
-                .layoutPriority(2)
-            }
-
-            separator
-
-            nativeMenuWord(.trust, text: routing.trustWord,
-                           help: "Your saved permissions, used throughout the app.",
-                           identifier: "chat.composer.trust")
-            .ownControl(.trust)
-            .layoutPriority(2)
-
-        }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        let fit = self.fit
+        return row(fit)
+        .background { unseen(fit) }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { room = $0 }
         .font(ShellType.label)
-
-        .liveTask(id: windowPresence.seen) { [seen = windowPresence.seen] in
-            if seen { await appModel.refreshChatFace(.settings) }
-        }
-        .modifier(FaceObservation(demand: windowPresence.seen ? .key(.macControl) : nil))
-        .modifier(ComposerSessionRefresh(sessionID: appModel.activeChatSessionId, live: chatPageIsVisible && windowPresence.seen))
         .onChange(of: focusWordToken) { _, _ in focusedWord = .model }
         .alert("Enable Full Mac access?", isPresented: Binding(
             get: { confirmationSession != nil },
@@ -236,25 +163,245 @@ struct ChatComposerSettings: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("""
-                I can read and change files anywhere, run commands, control your Mac, and move files or put them in the Trash. I can act on my own, and \
-                files are backed up before changes. macOS privacy permissions still apply. This stays active until you change Trust.
+                I can read and change files anywhere, run commands, control your Mac and send things out, without asking you first. That includes what \
+                can't be undone, such as deleting files, contacts, events and reminders for good or erasing a disk. Files are backed up before I change \
+                them. macOS privacy permissions still apply. This stays active until you change Trust.
                 """)
         }
     }
 
-    private func enqueue(_ operation: ComposerControlCommand.Operation, session: String? = nil) {
+    private var fastShows: Bool { appModel.pendingFast(in: routing.sessionID) ?? routing.fastIsOn }
+    private var savesModel: Bool { appModel.pendingModel(in: routing.sessionID) != nil }
+    private var savesEffort: Bool { appModel.pendingEffort(in: routing.sessionID) != nil }
+    private var savesTrust: Bool { cardState?.savingTrust == true }
+
+    private func named(_ piece: String, _ words: String = "", saving: Bool = false) -> String {
+        "\(typeSize)|" + piece + (saving ? "|saving|" : "|") + words
+    }
+    private var problemPiece: String { named("problem") }
+    private var handoffPiece: String { named("handoff", appModel.agentDisplayName) }
+    private func modelPiece(short: Bool) -> String { named("model", modelWord(short: short), saving: savesModel) }
+
+    private func pieceName(_ word: Fit.Word) -> String? {
+        switch word {
+        case .shotgun: hudSurfaced ? nil : named("shotgun")
+        case .context: named("context", ComposerContextRing.words(appModel.contextStatus(appModel.activeChatSessionId)) ?? "")
+        case .fast: fastShows ? named("fast") : nil
+        case .trust: named("trust", routing.trustWord, saving: savesTrust)
+        case .effort: named("effort", (routing.efforts.map(\.label) + [effortWord]).joined(separator: "|"), saving: savesEffort)
+        }
+    }
+
+    private var fit: Fit {
+        let standing = (controlProblem == nil ? [] : [problemPiece]) + (handoffWouldChange ? [handoffPiece] : [])
+        let pieces = Dictionary(uniqueKeysWithValues: Fit.Word.allCases.compactMap { word in pieceName(word).map { (word, $0) } })
+        let long = modelPiece(short: false), short = modelPiece(short: true)
+        let known = { (names: [String]) in names.reduce(CGFloat.zero) { $0 + (widths[$1] ?? 0) } }
+        return Fit.all.first { fit in
+            let words: [String] = Fit.Word.allCases.filter(fit.shows).compactMap { pieces[$0] }
+            return known(standing) + known([fit.shortModel ? short : long]) + known(words) <= room
+        } ?? Fit(shortModel: true, left: Set(Fit.Word.allCases))
+    }
+
+    private func piece(_ name: String, fixed: Bool = true, @ViewBuilder _ content: () -> some View) -> some View {
+        content()
+            .fixedSize(horizontal: fixed, vertical: false)
+            .background {
+                if fixed { Color.clear.onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { widths[name] = $0 }.id(name) }
+            }
+    }
+
+    private func unseen(_ fit: Fit) -> some View {
+        let drawn = fit.tightest ? nil : modelPiece(short: fit.shortModel)
+        let models = [true, false].filter { short in
+            let name = modelPiece(short: short)
+            return name != drawn && widths[name] == nil && (short || name != modelPiece(short: true))
+        }
+        let left = Fit.Word.allCases.filter { word in !fit.shows(word) && pieceName(word).map { widths[$0] == nil } == true }
+        return ZStack {
+            ForEach(models, id: \.self) { short in
+                piece(modelPiece(short: short)) { wordFace(.model, text: modelWord(short: short), saving: savesModel) }
+            }
+            ForEach(left, id: \.self) { word in
+                if let name = pieceName(word) { piece(name) { face(word) } }
+            }
+        }
+        .hidden()
+    }
+
+    @ViewBuilder private func face(_ word: Fit.Word) -> some View {
+        switch word {
+        case .shotgun: shotgunFace
+        case .context: joined(contextFace, last: true)
+        case .fast: fastFace
+        case .trust: joined(wordFace(.trust, text: routing.trustWord, saving: savesTrust))
+        case .effort: joined(wordFace(.effort, text: effortWord, saving: savesEffort))
+        }
+    }
+
+    private func joined(_ word: some View, last: Bool = false) -> some View {
+        HStack(spacing: 0) {
+            if !last { separator }
+            word
+            if last { separator }
+        }
+    }
+
+    private var shotgunFace: some View {
+        HeldControlSize { Toggle("Shotgun", isOn: $shotgunEnabled).fixedSize() }
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .tint(FaceSwitchTint.on)
+            .font(ShellType.label)
+            .foregroundStyle(ShellInk.quiet)
+    }
+
+    private var fastFace: some View {
+        Button {
+            guard let presentation = routing.presentation else { return }
+            if presentation.contract != nil {
+                SettingsLink.open(.bots)
+                return
+            }
+            pick(.fast(false))
+        } label: {
+            Text("Fast")
+                .font(ShellType.label)
+                .foregroundStyle(ShellInk.text)
+        }
+        .buttonStyle(.shellPlain)
+        .background(NativeAgentShell.softFill, in: RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous))
+        .padding(.trailing, NativeAgentSpacing.md)
+    }
+
+    private var contextFace: some View {
+        Button {
+            toggleContextPopover()
+        } label: {
+            ComposerContextRing(sessionId: appModel.activeChatSessionId)
+        }
+        .buttonStyle(.shellPlain)
+    }
+
+    private func wordFace(_ card: ChatComposerCard, text: String, saving: Bool) -> some View {
+        Button { cardState?.open(card) } label: {
+            ZStack {
+                if card == .effort { ForEach(routing.efforts, id: \.id) { Text($0.label).hidden() } }
+                Text(text).italic(saving).opacity(saving ? 0.6 : 1)
+            }
+            .font(ShellType.labelMedium)
+            .lineLimit(1)
+            .truncationMode(.middle)
+        }
+        .buttonStyle(.shellPlain)
+    }
+
+    private func row(_ fit: Fit) -> some View {
+        HStack(spacing: 0) {
+            if let controlProblem {
+                piece(problemPiece) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(ShellInk.trouble)
+                        .help(controlProblem)
+                        .accessibilityLabel(controlProblem)
+                        .padding(.trailing, NativeAgentSpacing.md)
+                }
+            }
+            if handoffWouldChange {
+                piece(handoffPiece) {
+                    Button("Let \(appModel.agentDisplayName) use the Mac") {
+                        guard NativePersonInput.currentActivation else { return }
+                        guard let generation = appModel.face.slot(.macControl).value(as: MacControlFace.self)?.handoffGeneration else {
+                            cardState?.controlIssues.append(.init(id: UUID(), message: "Mac control has no confirmed hand-back generation."))
+                            return
+                        }
+                        enqueue(.handBack(generation))
+                    }
+                    .buttonStyle(.shellPlain)
+                    .font(ShellType.label)
+                    .padding(.trailing, NativeAgentSpacing.md)
+                    .help("Your mouse or keyboard took the Mac back. Control stays yours until you hand it back here.")
+                }
+            }
+            if fit.shows(.shotgun), let name = pieceName(.shotgun) {
+                piece(name) {
+                    shotgunFace
+                    .help("""
+                        On: when I start driving the Mac, this window steps aside into Shotgun, a small chat you can keep typing in. Off: I work in the \
+                        background and this window stays put. Its shortcut (Settings) or View ▸ Show Shotgun shows it either way.
+                        """)
+                    .accessibilityIdentifier("chat.composer.shotgun")
+                }
+            }
+            Spacer(minLength: 0)
+
+            if fit.shows(.fast), let name = pieceName(.fast) {
+                piece(name) {
+                    fastFace
+                    .help(routing.isBotConversation ? "Fast is on for this helper. Tell me in chat to change it." : "Fast is on. Click to turn it off.")
+                    .accessibilityIdentifier("chat.composer.fast")
+                    .accessibilityLabel("Fast is on")
+                    .accessibilityHint(routing.isBotConversation ? "Opens Helpers" : "Turns Fast off")
+                }
+            }
+
+            if fit.shows(.context), let name = pieceName(.context) {
+                piece(name) { joined(contextRing(fit).ownControl(.context), last: true) }
+            }
+
+            piece(modelPiece(short: fit.shortModel), fixed: !fit.tightest) {
+                word(.model, text: modelWord(short: fit.shortModel), saving: savesModel, fit: fit,
+                     help: routing.isBotConversation ? "This conversation uses its helper's model. Tell me in chat to change it."
+                         : "\(appModel.displayedChatProvider) · \(appModel.displayedChatModel). Choose the model for Chat.",
+                     identifier: "chat.composer.model")
+                    .background {
+                        ForEach(ChatComposerCard.allCases.filter { !fit.ring.contains($0) }, id: \.self) { menuAnchor($0) }
+                    }
+                    .ownControl(.model)
+            }
+
+            if fit.shows(.effort), let name = pieceName(.effort) {
+                piece(name) {
+                    joined(word(.effort, text: effortWord, saving: savesEffort, fit: fit,
+                                help: routing.isBotConversation ? "This conversation uses its helper's thinking level. Tell me in chat to change it."
+                                    : "How much thinking I spend on a turn.",
+                                identifier: "chat.composer.effort")
+                        .ownControl(.thinking))
+                }
+            }
+
+            if fit.shows(.trust), let name = pieceName(.trust) {
+                piece(name) {
+                    joined(word(.trust, text: routing.trustWord, saving: savesTrust, fit: fit,
+                                help: "Your saved permissions, used throughout the app.",
+                                identifier: "chat.composer.trust")
+                        .ownControl(.trust))
+                }
+            }
+        }
+    }
+
+    private func enqueue(_ operation: ComposerControlCommand.Operation) {
+        guard controlScope.live else { return }
+        cardState?.enqueueControl(operation, session: appModel.activeChatSessionId)
+    }
+
+    private func pick(_ pick: ChatChoicePick, in session: String? = nil) {
         let session = session ?? appModel.activeChatSessionId
         guard controlScope.live, session == appModel.activeChatSessionId else { return }
-        cardState?.enqueueControl(operation, session: session)
+        cardState?.dismiss()
+        appModel.pickChoice(pick, in: session) { [weak cardState] in cardState?.controlIssues.append(.init(id: UUID(), message: $0)) }
     }
 
-    private var widestEffortWordWidth: CGFloat? {
-        routing.efforts.map { wordWidth($0.label) }.max()
+    private var effortWord: String {
+        appModel.pendingEffort(in: routing.sessionID).flatMap { picked in routing.efforts.first { $0.id == picked }?.label } ?? routing.effortWord
     }
 
-    private func wordWidth(_ text: String) -> CGFloat {
-        let font = ShellType.appKit(ShellType.labelSize, weight: .medium)
-        return ceil((text as NSString).size(withAttributes: [.font: font]).width)
+    private func modelWord(short: Bool) -> String {
+        let name = appModel.pendingModel(in: routing.sessionID).map { picked in
+            ComposerModelChoice.all(routing).first { $0.id == picked }?.name ?? String(picked.drop { $0 != ":" }.dropFirst())
+        } ?? routing.modelWord
+        return short ? Self.shortModelWord(name) : name
     }
 
     private func isActive(_ card: ChatComposerCard) -> Bool {
@@ -270,13 +417,8 @@ struct ChatComposerSettings: View {
             .accessibilityHidden(true)
     }
 
-    private var contextRing: some View {
-        Button {
-            toggleContextPopover()
-        } label: {
-            ComposerContextRing(sessionId: appModel.activeChatSessionId)
-        }
-        .buttonStyle(.shellPlain)
+    private func contextRing(_ fit: Fit) -> some View {
+        contextFace
         .background {
             if isActive(.context) {
                 RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous)
@@ -285,20 +427,8 @@ struct ChatComposerSettings: View {
         }
         .buttonFocusable()
         .focused($focusedWord, equals: .context)
-        .background(ComposerMenuAnchor(card: .context, state: cardState,
-                                      live: live,
-                                      build: { NSMenu() }))
+        .background { menuAnchor(.context) }
         .accessibilityIdentifier("chat.composer.context")
-        .popover(isPresented: Binding(
-            get: { cardState?.activePane == .context },
-            set: { if !$0, cardState?.activePane == .context { cardState?.dismiss() } }
-        ), arrowEdge: .top) {
-            if let state = cardState {
-                ComposerContextReceiptCard(sessionId: appModel.activeChatSessionId, shell: state)
-                    .padding(NativeAgentSpacing.md)
-                    .frame(width: NativeAgentShellLayout.popoverWidth + NativeAgentSpacing.md * 2)
-            }
-        }
         .accessibilityHint(isActive(.context)
             ? "Closes the context receipt"
             : "Opens the context receipt for the last turn")
@@ -309,7 +439,7 @@ struct ChatComposerSettings: View {
             cardState?.dismiss()
             return .handled
         }
-        .onKeyPress(keys: [.tab, .backTab]) { press in tab(.context, press) }
+        .onKeyPress(keys: [.tab, .backTab]) { press in tab(.context, press, fit) }
     }
 
     private func toggleContextPopover() {
@@ -317,8 +447,42 @@ struct ChatComposerSettings: View {
         else { cardState?.open(.context) }
     }
 
-    private func tab(_ card: ChatComposerCard, _ press: KeyPress) -> KeyPress.Result {
-        let ring = ChatComposerSettings.ring
+    @ViewBuilder
+    private func menuAnchor(_ card: ChatComposerCard) -> some View {
+        switch card {
+        case .effort, .trust: ComposerMenuAnchor(card: card, state: cardState, live: live, build: { makeMenu(card) })
+        case .model:
+            ComposerMenuAnchor(card: card, state: cardState, live: live, rows: modelRows)
+                .popover(isPresented: shown(card), arrowEdge: .top) {
+                    if let cardState {
+                        ComposerModelPicker(routing: routing, cards: cardState, shotgun: hudSurfaced ? nil : $shotgunEnabled) { pick($0) }
+                    }
+                }
+        case .context:
+            ComposerMenuAnchor(card: card, state: cardState, live: live)
+                .popover(isPresented: shown(card), arrowEdge: .top) {
+                    if let cardState {
+                        ComposerContextReceiptCard(sessionId: appModel.activeChatSessionId, shell: cardState)
+                            .padding(NativeAgentSpacing.md)
+                            .frame(width: NativeAgentShellLayout.popoverWidth + NativeAgentSpacing.md * 2)
+                    }
+                }
+        }
+    }
+
+    private func shown(_ card: ChatComposerCard) -> Binding<Bool> {
+        Binding(get: { isActive(card) }, set: { if !$0, isActive(card) { cardState?.dismiss() } })
+    }
+
+    private func modelRows() -> [ComposerShellRow] {
+        let current = appModel.displayedChatProvider + ":" + appModel.displayedChatModel
+        return ComposerModelChoice.all(routing).map {
+            ComposerShellRow(id: $0.id, label: $0.source + " → " + $0.name, isSelected: $0.id == current)
+        }
+    }
+
+    private func tab(_ card: ChatComposerCard, _ press: KeyPress, _ fit: Fit) -> KeyPress.Result {
+        let ring = fit.ring
         guard let index = ring.firstIndex(of: card) else { return .ignored }
         let next = index + (press.modifiers.contains(.shift) ? -1 : 1)
         guard ring.indices.contains(next) else { return .ignored }
@@ -327,106 +491,38 @@ struct ChatComposerSettings: View {
         return .handled
     }
 
-    @ViewBuilder
-    private var modelMenuWord: some View {
-        if routing.isBotConversation {
-            word(
-                .model,
-                text: routing.modelWord,
-                help: "This conversation uses its helper's model. Tell me in chat to change it.",
-                accessibility: "Helper model. Tell me in chat to change it",
-                identifier: "chat.composer.model"
-            )
-        } else {
-            nativeMenuWord(.model, text: routing.modelWord,
-                           help: "\(appModel.displayedChatProvider) · \(appModel.displayedChatModel). Choose the model for Chat.",
-                           identifier: "chat.composer.model")
-        }
+    private static func shortModelWord(_ name: String) -> String {
+        let words = name.split(separator: " ")
+        guard words.count > 2, words[0].allSatisfy(\.isLetter), words[1].first?.isLetter == true else { return name }
+        return words.dropFirst().joined(separator: " ")
     }
 
-    private func menuWordLabel(_ text: String, minWidth: CGFloat? = nil, shortens: Bool = false) -> some View {
-        let tail = shortens ? text.split(separator: " ", maxSplits: 1).dropFirst().first.map(String.init) : nil
-        return ViewThatFits(in: .horizontal) {
-            Text(text).fixedSize()
-            if let tail { Text(tail).fixedSize() }
-            Text(text).truncationMode(.middle)
-        }
-            .font(ShellType.labelMedium)
-            .lineLimit(1)
-            .frame(minWidth: minWidth)
-    }
-
-    private func word(
-        _ card: ChatComposerCard, text: String, help: String,
-        accessibility: String, identifier: String
-    ) -> some View {
-        Button {
-            SettingsLink.open(.bots)
-        } label: {
-            menuWordLabel(text, minWidth: card == .effort ? widestEffortWordWidth : nil, shortens: card == .model)
-        }
-        .buttonStyle(.shellPlain)
+    private func word(_ card: ChatComposerCard, text: String, saving: Bool, fit: Fit, help: String, identifier: String) -> some View {
+        wordFace(card, text: text, saving: saving)
         .buttonFocusable()
         .focused($focusedWord, equals: card)
-        .help(help)
+        .background { menuAnchor(card) }
+        .help(saving ? "Saving " + text : help)
         .accessibilityIdentifier(identifier)
-        .accessibilityLabel(accessibility)
-        .onKeyPress(keys: [.tab, .backTab]) { tab(card, $0) }
-    }
-
-    private func nativeMenuWord(_ card: ChatComposerCard, text: String,
-                                help: String, identifier: String) -> some View {
-        Button { cardState?.open(card) } label: {
-            menuWordLabel(text, minWidth: card == .effort ? widestEffortWordWidth : nil, shortens: card == .model)
-        }
-        .disabled(card != .trust && routing.residentPresentation == nil)
-        .buttonStyle(.shellPlain)
-        .buttonFocusable()
-        .focused($focusedWord, equals: card)
-        .background(ComposerMenuAnchor(card: card, state: cardState,
-                                      live: live,
-                                      build: { makeMenu(card) }))
-        .help(help)
-        .accessibilityIdentifier(identifier)
-        .accessibilityHint("Opens a menu")
+        .accessibilityLabel(text)
+        .accessibilityValue(saving ? "Saving" : "")
+        .accessibilityHint("Opens a menu. " + help)
         .onKeyPress(.space) { cardState?.open(card); return .handled }
         .onKeyPress(.return) { cardState?.open(card); return .handled }
-        .onKeyPress(keys: [.tab, .backTab]) { tab(card, $0) }
+        .onKeyPress(keys: [.tab, .backTab]) { tab(card, $0, fit) }
     }
 
     private func makeMenu(_ card: ChatComposerCard) -> NSMenu {
         let routing = self.routing
         let menu = NSMenu()
         menu.autoenablesItems = false
-        if card != .trust && routing.residentPresentation == nil { return menu }
         switch card {
-        case .model:
-            for group in routing.providerGroups {
-                let providers = NSMenu()
-                providers.autoenablesItems = false
-                if let vendors = group.vendorGroups {
-                    for vendor in vendors {
-                        let models = NSMenu()
-                        models.autoenablesItems = false
-                        addModels(vendor.models, provider: group.id, to: models)
-                        addSubmenu(vendor.provider, submenu: models, to: providers)
-                    }
-                } else { addModels(group.models, provider: group.id, to: providers) }
-                addSubmenu(group.provider, submenu: providers, to: menu,
-                           selected: group.id == appModel.displayedChatProvider)
-            }
-            menu.addItem(.separator())
-            if routing.selectedModelSupportsFast {
-                menu.addItem(composerMenuItem("fast", "Fast", selected: routing.fastIsOn) {
-                    guard routing.residentPresentation != nil else { return }
-                    enqueue(.fast(!routing.fastIsOn), session: routing.sessionID)
-                })
-            }
-            menu.addItem(composerMenuItem("more_models", "More models…") {
-                SettingsLink.open(.providers)
-            })
-            addScope("Saved default for Chat", to: menu)
         case .effort:
+            guard routing.residentPresentation != nil else {
+                addScope(routing.isBotConversation ? "This conversation uses its helper's thinking level. Tell me in chat to change it."
+                         : "Reading the thinking levels…", to: menu)
+                break
+            }
             if routing.efforts.isEmpty {
                 let knownEmpty = routing.presentation?.selectedModel?.supportedReasoningEfforts == []
                 addScope(knownEmpty ? "This model has no configurable thinking levels."
@@ -434,7 +530,7 @@ struct ChatComposerSettings: View {
             }
             for (index, effort) in routing.efforts.enumerated() {
                 menu.addItem(composerMenuItem(effort.id, effort.label, selected: index == routing.effortIndex) {
-                    enqueue(.reasoning(effort.id), session: routing.sessionID)
+                    pick(.effort(effort.id), in: routing.sessionID)
                 })
             }
         case .trust:
@@ -454,26 +550,9 @@ struct ChatComposerSettings: View {
                 }
             }
             addScope("Saved default throughout the app", to: menu)
-        case .context: break
+        case .context, .model: break
         }
         return menu
-    }
-
-    private func addModels(_ models: [ModelCatalogItem], provider: String, to menu: NSMenu) {
-        let session = appModel.activeChatSessionId
-        for model in models {
-            menu.addItem(composerMenuItem(provider + ":" + model.id, model.displayName,
-                                         selected: model.id == appModel.displayedChatModel && provider == appModel.displayedChatProvider) {
-                enqueue(.model(model.id, provider: provider), session: session)
-            })
-        }
-    }
-
-    private func addSubmenu(_ title: String, submenu: NSMenu, to menu: NSMenu, selected: Bool = false) {
-        let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-        item.submenu = submenu
-        item.state = selected ? .on : .off
-        menu.addItem(item)
     }
 
     private func addScope(_ title: String, to menu: NSMenu) {

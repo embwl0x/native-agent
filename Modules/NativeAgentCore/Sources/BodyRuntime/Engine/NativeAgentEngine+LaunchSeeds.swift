@@ -23,12 +23,9 @@ extension NativeAgentEngine {
                 let shipped = try seeds.map { try $0.1.get().id }
                 try fadeRetiredSeeds(abilities, shipped: Set(shipped))
             } catch { failures.append("retired seeds: \(error.localizedDescription)") }
-            let invocation = ChatToolInvocation()
-            let execution = AppActionExecution(invocation: invocation, deadlines: invocation.deadlines,
-                turnWork: .init(toolInvocation: invocation))
-            let host = AppToolExecutor.authoredProgramHost(dataRoot: dataRoot, jobStore: AgentJobStore(dataRoot: dataRoot), turn: nil, execution: execution) { _, _, _, _ in nil }
+            let (host, deadlines) = launchHost(dataRoot: dataRoot)
             let parts = Parts(root: dataRoot), programs = OwnedProgramStore(root: abilities.root)
-            let admission = Parts.Invocation(host: host, execution: .init(turn: nil, surface: "launch", deadlines: execution.deadlines))
+            let admission = Parts.Invocation(host: host, execution: .init(turn: nil, surface: "launch", deadlines: deadlines))
             for (url, decoded) in seeds {
                 do {
                     let seed = try decoded.get()
@@ -39,41 +36,32 @@ extension NativeAgentEngine {
                     defer { recordSeed(seed, bundle: bundle, source: url, abilities: abilities) }
                     let current = try abilities.read(id: seed.id, slot: .current)
                     if current == nil, try abilities.contains(id: seed.id) { continue }
-                    let candidate: OwnedProgramStore.Candidate
-                    if seed.kind == .part {
-                        candidate = try await parts.seedCandidate(seed, invocation: admission)
-                    } else {
-                        let analysis = try await OwnedProgramRunner(dataRoot: dataRoot).analyze(seed.body)
-                        candidate = try OwnedProgramStore.turnCandidate(seed, analysis: analysis)
+                    if seed.kind == .turn {
+                        guard let carried = try await parts.carryTurn(onto: seed) else {
+                            currentSeeds += 1
+                            continue
+                        }
+                        preparedAdmissions += 1
+                        if !carried.yours.isEmpty { tellTurnCarried(carried, dataRoot: dataRoot) }
+                        else if let from = carried.from { moved.append((seed.id, from, carried.to)) }
+                        continue
                     }
+                    let candidate = try await parts.seedCandidate(seed, invocation: admission)
                     bundle = candidate.digest
                     let unsealed = ["proof", "record", "candidate"]
-                    func matchesUnsealedSeed(_ current: AbilityStore.File) -> Bool {
-                        if seed.kind == .turn, current.metadata["proof"] != nil || current.metadata["candidate"] != nil { return false }
-                        return !AbilityStore.isSeed(current) && current.body == seed.body
+                    let shippedUnsealed = current.map { current in
+                        !AbilityStore.isSeed(current) && current.body == seed.body
                             && current.metadata.filter { !unsealed.contains($0.key) } == seed.metadata.filter { !unsealed.contains($0.key) }
-                    }
-                    let shippedUnsealed = current.map(matchesUnsealedSeed) ?? false
-                    if let current, !AbilityStore.isSeed(current), !shippedUnsealed,
-                       try seed.kind != .part || !programs.samePart(current, as: candidate) {
+                            && OwnedProgramStore.sameWords(current.record, candidate.manifest.objectValue ?? [:])
+                            && (current.metadata["candidate"]?.objectValue?["fixtures"] ?? candidate.fixtures) == candidate.fixtures
+                    } ?? false
+                    if let current, !AbilityStore.isSeed(current), !shippedUnsealed, try !programs.samePart(current, as: candidate) {
                         try tellShippedBeside(current, shipped: seed, digest: candidate.digest, source: url, dataRoot: dataRoot)
                         continue
                     }
-                    let kept: AbilityStore.File
-                    if seed.kind == .part {
-                        guard let admitted = try await parts.bundledSeed(seed, candidate: candidate, invocation: admission) else {
-                            currentSeeds += 1
-                            continue
-                        }
-                        kept = admitted
-                    } else {
-                        guard case .int(let version)? = seed.metadata["version"] else { throw CocoaError(.fileReadCorruptFile) }
-                        if try programs.isCurrentSeed(candidate, version: version) {
-                            currentSeeds += 1
-                            continue
-                        }
-                        kept = try programs.bundledSeed(candidate, version: version,
-                            key: await ManifestSigner(dataRoot: dataRoot).loadOrCreateSigningKey())
+                    guard let kept = try await parts.bundledSeed(seed, candidate: candidate, invocation: admission) else {
+                        currentSeeds += 1
+                        continue
                     }
                     preparedAdmissions += 1
                     var followed: String?
@@ -94,10 +82,7 @@ extension NativeAgentEngine {
                             _ = try programs.proof(current, key: key)
                             followed = digest
                         }
-                        if followed != nil, seed.kind == .turn, current.bodyDigest == kept.bodyDigest, current.part == kept.part,
-                           current.metadata["version"] == kept.metadata["version"] { return true }
-                        return try (seed.kind == .turn ? matchesUnsealedSeed(current) : shippedUnsealed)
-                            || seed.kind == .part && programs.samePart(current, as: candidate)
+                        return try shippedUnsealed || programs.samePart(current, as: candidate)
                     }
                     if displaced != nil, let followed { moved.append((seed.id, followed, candidate.digest)) }
                 } catch {
@@ -110,11 +95,18 @@ extension NativeAgentEngine {
         tellFollowedChanged(moved, dataRoot: dataRoot)
         AbilityFilesCheck.recordSeedInstallation(failures: failures, current: currentSeeds,
             prepared: preparedAdmissions, root: dataRoot)
-        if !failures.isEmpty {
-            await retainLaunchWork {
-                await DoctorReadout.recordReadings([await AbilityFilesCheck(root: dataRoot).run()], dataRoot: dataRoot)
-            }
-        }
+    }
+
+    private static func launchHost(dataRoot: URL) -> (host: any OwnedProgramToolHost, deadlines: OperationDeadlines) {
+        let invocation = ChatToolInvocation()
+        let execution = AppActionExecution(invocation: invocation, deadlines: invocation.deadlines,
+            turnWork: .init(toolInvocation: invocation))
+        return (AppToolExecutor.authoredProgramHost(dataRoot: dataRoot, jobStore: AgentJobStore(dataRoot: dataRoot), turn: nil, execution: execution) { _, _, _, _ in nil },
+                execution.deadlines)
+    }
+
+    @concurrent static func tellNamesGone(dataRoot: URL) async {
+        await Parts.tellAfterUpdate(dataRoot: dataRoot, host: launchHost(dataRoot: dataRoot).host)
     }
 
     private static func tellFollowedChanged(_ moved: [(id: String, from: String, to: String)], dataRoot: URL) {
@@ -125,6 +117,14 @@ extension NativeAgentEngine {
             once: "shipped:" + moved.map { $0.id + ":" + $0.to }.joined(separator: ","), settled: true), dataRoot: dataRoot)
     }
 
+    private static func tellTurnCarried(_ carried: Parts.CarriedTurn, dataRoot: URL) {
+        let apps = carried.replaced.map { "app_" + $0 }.joined(separator: ", ")
+        Attention.post(Happening(.body, subject: "turn", door: "stem", who: "self",
+            words: "The app's turn program is new with this update, and what you wrote over it (\(carried.yours.joined(separator: ", "))) is on it as you wrote it."
+                + (apps.isEmpty ? "" : " Where yours replaces the app's, the app's own is \(apps).") + " ability.read {id:\"turn\"} shows both.",
+            once: "shipped:turn:" + carried.to, settled: true), dataRoot: dataRoot)
+    }
+
     private static func tellShippedBeside(_ own: AbilityStore.File, shipped: AbilityStore.File, digest: String, source: URL, dataRoot: URL) throws {
         guard let description = shipped.record["description"]?.stringValue, !description.isEmpty else {
             throw ToolFailureError("Bundled program \(shipped.id) needs a description of what it changes in its record.", effects: .none)
@@ -132,11 +132,11 @@ extension NativeAgentEngine {
         let id = own.id
         Attention.post(Happening(.body, subject: "part:" + id, door: "stem", who: "self",
             words: """
-                The shipped \(id) is at version \(digest.prefix(12)); yours is your own and stays as it is. \
+                The shipped \(id) is at version \(digest.prefix(12)); yours has your own changes and stays as it is. \
                 \(description) ability.read {id:"\(id)"} shows yours; read the shipped source beside it, \
                 merge from it or leave it.
                 """,
-            once: "shipped:" + id + ":" + digest, shows: "Shipped source: " + source.path), dataRoot: dataRoot)
+            once: "shipped:" + id + ":" + digest, shows: "Shipped source: " + source.path, settled: true), dataRoot: dataRoot)
     }
 
     private static func recordSeed(_ seed: AbilityStore.File, bundle: String, source: URL, abilities: AbilityStore) {
@@ -146,8 +146,10 @@ extension NativeAgentEngine {
                 return
             }
             let sealed = installed.metadata["candidate"]?.objectValue?["program"]?.objectValue?["version"]?.stringValue
-            let state = AbilityStore.isSeed(installed) ? "follows" : installed.bodyDigest == seed.bodyDigest ? "hers" : "beside"
-            ModuleLog.app("[seeds] resource=%@ installed=%@ bundle=%@ %@", source.lastPathComponent, AbilityStore.isSeed(installed) ? sealed ?? "unidentified" : installed.bodyDigest, bundle, state)
+            let follows = AbilityStore.isSeed(installed)
+            let state = follows ? "follows" : installed.kind == .turn ? "carries" : installed.bodyDigest == seed.bodyDigest ? "hers" : "beside"
+            ModuleLog.app("[seeds] resource=%@ installed=%@ bundle=%@ %@", source.lastPathComponent,
+                follows && installed.kind == .part ? sealed ?? "unidentified" : installed.bodyDigest, bundle, state)
         } catch {
             ModuleLog.app("[seeds] resource=%@ installed=unavailable bundle=%@; %@", source.lastPathComponent, bundle, error.localizedDescription)
         }

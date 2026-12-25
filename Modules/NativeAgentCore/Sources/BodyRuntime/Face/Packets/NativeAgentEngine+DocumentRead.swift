@@ -48,11 +48,12 @@ extension NativeAgentEngine {
         let envelope = TurnEnvelope(surface: "ios", agent: "self", verifiedUserId: device, commandSignatureVerified: true,
                                     workIdentity: "faceRead:" + request.id.uuidString)
         let turn = Turn(dataRoot: dataRoot).with(\.envelope, envelope)
+        let text: String, current: String
         if let read = request.pageRead {
             guard read.id == request.id, case .pageItem(let page, let item) = request.subject, item == read.key else {
                 throw PartCallError(code: "invalid_page_read", message: "A page demand uses its own item and request identity.")
             }
-            let owner = page == "memories" ? phoneMemoryPages : self.pages
+            let owner = try pageOwner(page, surface: "ios")
             if request.release == true {
                 guard cursor == 0, revision == nil else {
                     throw PartCallError(code: "invalid_page_read", message: "Releasing a page demand takes no continuation.")
@@ -64,7 +65,7 @@ extension NativeAgentEngine {
             if cursor == 0 {
                 face = try await owner.presentation(page: page, item: item, request: read, readUsing: { [tools] call in
                     try await tools.pageRead(call, envelope: envelope, turn: turn)
-                }, stampRevision: true)
+                })
             } else { face = try await owner.heldPresentation(page: page, request: read) }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -72,45 +73,35 @@ extension NativeAgentEngine {
             guard encoded.count <= 4 * 1024 * 1024 else {
                 throw PartCallError(code: "page_read_too_large", message: "The page demand exceeds 4 MiB; its owner must provide a continuation.")
             }
-            let current = SHA256Hex.of(encoded)
+            current = SHA256Hex.of(encoded)
             if let revision, revision != current {
                 throw PartCallError(code: "page_read_changed", message: "This held page changed. Open it again to read a complete revision.")
             }
-            let text = String(decoding: encoded, as: UTF8.self)
-            let scalars = text.unicodeScalars
-            guard let start = scalars.index(scalars.startIndex, offsetBy: cursor, limitedBy: scalars.endIndex) else {
-                throw PartCallError(code: "invalid_cursor", message: "The page cursor is outside this held revision.")
+            text = String(decoding: encoded, as: UTF8.self)
+        } else {
+            text = try await readDocument(subject: request.subject, expectedCall: request.expectedCall, surface: "ios", readUsing: { [tools] call in
+                try await tools.pageRead(call, envelope: envelope, turn: turn)
+            })
+            current = SHA256Hex.of(Data(text.utf8))
+            if let revision, revision != current {
+                throw PartCallError(code: "document_changed", message: "This document changed during the read. Open it again to read its current revision.")
             }
-            let end = scalars.index(start, offsetBy: 4096, limitedBy: scalars.endIndex) ?? scalars.endIndex
-            let count = scalars.distance(from: start, to: end)
-            let (next, overflow) = cursor.addingReportingOverflow(count)
-            guard !overflow else { throw PartCallError(code: "invalid_cursor", message: "The page cursor exceeds this platform's range.") }
-            try Task.checkCancellation()
-            return FaceReadPage(id: request.id, cursor: cursor, text: String(scalars[start..<end]),
-                                next: end == scalars.endIndex ? nil : next, revision: current)
-        }
-        let text = try await readDocument(subject: request.subject, expectedCall: request.expectedCall, surface: "ios", readUsing: { [tools] call in
-            try await tools.pageRead(call, envelope: envelope, turn: turn)
-        })
-        let current = SHA256Hex.of(Data(text.utf8))
-        if let revision, revision != current {
-            throw PartCallError(code: "document_changed", message: "This document changed during the read. Open it again to read its current revision.")
         }
         let scalars = text.unicodeScalars
         guard let start = scalars.index(scalars.startIndex, offsetBy: cursor, limitedBy: scalars.endIndex) else {
-            throw PartCallError(code: "invalid_cursor", message: "The document cursor is outside this revision.")
+            throw PartCallError(code: "invalid_cursor", message: request.pageRead == nil
+                ? "The document cursor is outside this revision." : "The page cursor is outside this held revision.")
         }
-        let end = scalars.index(start, offsetBy: 4096, limitedBy: scalars.endIndex) ?? scalars.endIndex
-        let count = scalars.distance(from: start, to: end)
-        let (next, overflow) = cursor.addingReportingOverflow(count)
-        guard !overflow else { throw PartCallError(code: "invalid_cursor", message: "The document cursor exceeds this platform's range.") }
+        let pageSize = 4096
+        let end = scalars.index(start, offsetBy: pageSize, limitedBy: scalars.endIndex) ?? scalars.endIndex
+        let next: Int? = end == scalars.endIndex ? nil : cursor + pageSize
         try Task.checkCancellation()
         let face: PartFace?
-        if cursor == 0 {
+        if request.pageRead == nil, cursor == 0 {
             face = try await documentFace(title: "Document", text: text, format: request.subject.documentFormat)
         }
         else { face = nil }
         return FaceReadPage(id: request.id, cursor: cursor, text: String(scalars[start..<end]),
-                            next: end == scalars.endIndex ? nil : next, revision: current, face: face)
+                            next: next, revision: current, face: face)
     }
 }

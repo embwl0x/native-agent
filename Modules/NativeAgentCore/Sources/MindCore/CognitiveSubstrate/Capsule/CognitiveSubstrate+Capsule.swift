@@ -9,20 +9,23 @@ extension CognitiveSubstrate {
     public func compileFrozenCapsulePresentation(
         _ request: CognitiveCapsuleRequest,
         from read: CognitiveFrozenRead,
-        remindedOf: CognitiveRecalledMoment? = nil,
         dreamTheme: CognitiveDreamTheme? = nil,
         gapItems: [String]? = nil,
         turn: Turn?
     ) -> CognitivePreparedCapsule {
-        compileFrozenCapsulePresentation(
-            request, from: read, remindedOf: remindedOf, dreamTheme: dreamTheme,
+        let terms = Self.associationTerms(in: request.userMessage)
+        return compileFrozenCapsulePresentation(
+            request, from: read, terms: terms, reachable: Self.capsuleReachableCares(terms: terms, from: read),
+            reminders: [], dreamTheme: dreamTheme,
             gapItems: gapItems, felt: nil, fittingTrait: nil, unreadable: [], turn: turn)
     }
 
     private func compileFrozenCapsulePresentation(
         _ request: CognitiveCapsuleRequest,
         from read: CognitiveFrozenRead,
-        remindedOf: CognitiveRecalledMoment?,
+        terms: [String],
+        reachable: [CognitiveCare],
+        reminders: [CognitiveReminderRead.Match],
         dreamTheme: CognitiveDreamTheme?,
         gapItems: [String]?,
         felt: (signals: FeltSignals, fingerprint: FeltLineRender?)?,
@@ -58,6 +61,7 @@ extension CognitiveSubstrate {
                 )
             )
         }
+        let inputs = read.configuration
         let items = read.workspace.items.filter { capsuleEligibleWorkspaceNode($0.node) }
         let expectedPresentationState = read.capsulePresentationState
         var nextPresentationState = expectedPresentationState
@@ -67,61 +71,42 @@ extension CognitiveSubstrate {
             request: request,
             at: read.fixedAt,
             frozenRead: read,
-            remindedOf: remindedOf,
-            dreamTheme: dreamTheme,
+            reachable: reachable,
+            reminders: inputs.replyAssociations ? reminders : [],
+            dreamTheme: inputs.replyAssociations ? dreamTheme : nil,
             gapItems: gapItems,
             felt: felt,
             presentationState: &nextPresentationState,
             why: &cueWhy,
             turn: turn
         )
-        let selfReading: CognitiveTurnSelf? = request.mode == .inject && request.resolvedTurnKind == .live
-            ? turnSelf(for: request.speaker, from: read, among: Self.capsuleReachableCares(for: request, from: read),
-                       fitting: fittingTrait) : nil
+        let selfReading: CognitiveTurnSelf? = inputs.replyVoice && inputs.replyAssociations && request.mode == .inject && request.resolvedTurnKind == .live
+            ? turnSelf(for: request.speaker, from: read, fitting: fittingTrait) : nil
         let selfLines = [selfReading?.trait.map { "- Who you are: " + $0 }, selfReading?.withPerson.map { "- With them: " + $0 }]
             .compactMap { $0 }
         let registerLine = read.affect.chosenRegister.flatMap { chosen -> String? in
-            guard chosen.isActive(in: request.sessionId, at: read.fixedAt) else { return nil }
+            guard inputs.replyVoice, inputs.replyFeelings, chosen.isActive(in: request.sessionId, at: read.fixedAt) else { return nil }
             return "Your chosen register: " + capsuleLineText(chosen.choice.name, maxCharacters: 80) + "."
         }
         let unreadableLines = Array(Set(unreadable + [selfReading?.unavailable].compactMap { $0 }))
             .sorted().map(Self.unreadableCueLine)
-        func fitPresented(_ presented: [String]) -> CapsuleLineFit {
-            let framed = presented.prefix { $0.hasPrefix(CognitiveFeelingFrame.header) }.count
-            let dynamicLines = [registerLine].compactMap { $0 } + presented.prefix(framed) + selfLines
-                + presented.dropFirst(framed) + unreadableLines
-            return fitCapsuleLines(dynamicLines, maxCharacters: maximumCharacters)
-        }
-        var candidateLines = expression.lines
+        let candidateLines = expression.lines
         let presented = Self.capsulePresentationLines(candidateLines, surface: request.surface)
-        var frame = expression.frame
-        var fit = fitPresented(presented)
-        var recallInFrame: String?
-        if let withRecall = expression.frameWithRecall, let reminder = expression.reminderLine,
-           presented.contains(reminder) {
-            let originalFrame = frame.promptText
-            let combined = presented.filter { $0 != reminder }.map {
-                $0 == originalFrame ? withRecall.promptText : $0
-            }
-            let combinedFit = fitPresented(combined)
-            if combinedFit.delivered(withRecall.promptText) {
-                cueWhy.sources[withRecall.promptText] = cueWhy.sources[originalFrame]
-                candidateLines = candidateLines.map { $0 == originalFrame ? withRecall.promptText : $0 }
-                frame = withRecall
-                fit = combinedFit
-                recallInFrame = reminder
-            }
-        }
+        let frame = expression.frame
+        let framed = presented.prefix { $0.hasPrefix(CognitiveFeelingFrame.header) }.count
+        let dynamicLines = [registerLine].compactMap { $0 } + presented.prefix(framed) + selfLines
+            + presented.dropFirst(framed) + unreadableLines
+        let fit = fitCapsuleLines(dynamicLines, maxCharacters: maximumCharacters)
         let capsule = assembledCapsule(
             request, at: read.fixedAt, fit: fit,
             feelingFrame: frame,
             workspaceItems: items)
         let turnKind = request.resolvedTurnKind
-        let commit: CognitiveCapsulePresentationCommit?
+        var commit: CognitiveCapsulePresentationCommit?
         if turnKind == .live, request.mode == .inject {
             Self.keepUnshownCuesOwed(
                 candidateLines: candidateLines,
-                fit: fit, frame: frame, rutLine: expression.rutLine, recallInFrame: recallInFrame != nil,
+                fit: fit, frame: frame, rutLine: expression.rutLine,
                 expected: expectedPresentationState,
                 next: &nextPresentationState)
             if let line = expression.echo.line, fit.delivered(line) {
@@ -135,22 +120,21 @@ extension CognitiveSubstrate {
                 feelingFrameShown: capsule.feelingFrame != nil,
                 soundRutShown: expression.rutLine.map(fit.delivered) == true
             )
-        } else {
-            commit = nil
+            if let reminder = expression.reminder, fit.delivered(reminder.line) { commit?.reminder = reminder }
         }
         return CognitivePreparedCapsule(
             capsule: capsule,
             presentationCommit: commit,
             why: Self.cueWhyPayload(
-                candidateLines: candidateLines, fit: fit, why: cueWhy, recallInFrame: recallInFrame,
-                signature: Self.associationSignature(request.userMessage)))
+                candidateLines: candidateLines, fit: fit, why: cueWhy, reminder: commit?.reminder,
+                signature: Self.associationSignature(terms: terms)))
     }
 
     private func assembledCapsule(
         _ request: CognitiveCapsuleRequest,
         at now: Date,
         fit: CapsuleLineFit,
-        feelingFrame: CognitiveFeelingFrame,
+        feelingFrame: CognitiveFeelingFrame?,
         workspaceItems: [CognitiveWorkspaceItem]
     ) -> CognitiveCapsule {
         return CognitiveCapsule(
@@ -162,16 +146,15 @@ extension CognitiveSubstrate {
             sourcePeerIds: CognitiveReflectionCause.unionPeerIds(workspaceItems.map {
                 Self.peerIdentity(metadata: $0.node.metadata, dataRoot: conversationDataRoot).map { [$0] } ?? []
             }),
-            feelingFrame: fit.delivered(feelingFrame.promptText) ? feelingFrame : nil
+            feelingFrame: feelingFrame.flatMap { fit.delivered($0.promptText) ? $0 : nil }
         )
     }
 
     private static func keepUnshownCuesOwed(
         candidateLines: [String],
         fit: CapsuleLineFit,
-        frame: CognitiveFeelingFrame,
+        frame: CognitiveFeelingFrame?,
         rutLine: String?,
-        recallInFrame: Bool,
         expected: CognitiveCapsulePresentationState,
         next: inout CognitiveCapsulePresentationState
     ) {
@@ -187,19 +170,12 @@ extension CognitiveSubstrate {
             next.soundRutTurnsSinceSurfaced = expected.soundRutTurnsSinceSurfaced
             next.soundRutEarlyRepeatSpent = expected.soundRutEarlyRepeatSpent
         }
-        if !fit.delivered(frame.promptText) {
+        if let frame, !fit.delivered(frame.promptText) {
             next.fingerprintFamily = expected.fingerprintFamily
             next.feltShown = expected.feltShown
         }
         if !shownKinds.contains(.dream) {
             next.dreamThemeSurfaced = expected.dreamThemeSurfaced
-        }
-        if !shownKinds.contains(.remindedOf) {
-            if !recallInFrame { next.remindedOfSurfaced = expected.remindedOfSurfaced }
-            next.remindedOfLastSurfacedAt =
-                expected.remindedOfLastSurfacedAt
-            next.remindedOfTurnsSinceSurfaced =
-                expected.remindedOfTurnsSinceSurfaced
         }
     }
 
@@ -208,36 +184,37 @@ extension CognitiveSubstrate {
         request: CognitiveCapsuleRequest,
         at now: Date,
         frozenRead: CognitiveFrozenRead,
-        remindedOf: CognitiveRecalledMoment? = nil,
+        reachable: [CognitiveCare],
+        reminders: [CognitiveReminderRead.Match],
         dreamTheme: CognitiveDreamTheme? = nil,
         gapItems: [String]? = nil,
         felt: (signals: FeltSignals, fingerprint: FeltLineRender?)? = nil,
         presentationState: inout CognitiveCapsulePresentationState,
         why: inout CapsuleCueWhy,
         turn: Turn?
-    ) -> (lines: [String], frame: CognitiveFeelingFrame, frameWithRecall: CognitiveFeelingFrame?,
-          reminderLine: String?, rutLine: String?, echo: SoundEchoSelection) {
+    ) -> (lines: [String], frame: CognitiveFeelingFrame?, reminder: Reminder?, rutLine: String?, echo: SoundEchoSelection) {
         let dyn = frozenRead.personalityDynamics
-        let signals = felt?.signals ?? feltSignalsForCapsule(
+        let inputs = frozenRead.configuration
+        let signals = inputs.replyFeelings ? (felt?.signals ?? feltSignalsForCapsule(
             from: workspaceItems,
             request: request,
             frozenRead: frozenRead
-        )
+        )) : nil
         let mode = frozenRead.configuration.enabled
             ? signals.flatMap { Self.feltMode($0, intensityFloor: dyn.feltIntensityFloor) }
             : nil
-        let gapOpened = request.fromUser
+        let gapOpened = inputs.replyAssociations && request.fromUser
             ? Self.sinceGapOpened(
                 presentationState, previousUserTurn: request.previousUserTurnAt,
                 usualQuiet: request.usualQuietSincePreviousUserTurn, dynamics: dyn, at: now) : nil
-        let since = feltSessionBridgeLine(
+        let since = inputs.replyAssociations ? feltSessionBridgeLine(
             from: frozenRead,
             presentationState: &presentationState,
             fromUser: request.fromUser,
             previousUserTurn: request.previousUserTurnAt,
             usualQuiet: request.usualQuietSincePreviousUserTurn,
             gapItems: gapItems
-        )
+        ) : nil
         if let since, let gapOpened {
             why.sources[since] = "gap:\(String(format: "%.0f", (now.timeIntervalSince(gapOpened) / 3_600).rounded()))h"
         }
@@ -250,7 +227,7 @@ extension CognitiveSubstrate {
             emitReceipts: request.mode == .inject,
             turn: turn
         ) } ?? .silent
-        let rutSpeaks = soundRutAwarenessShouldSpeak(
+        let rutSpeaks = inputs.replyFeelings && soundRutAwarenessShouldSpeak(
             signature: echo.wornSignature,
             at: now,
             dynamics: dyn,
@@ -260,37 +237,31 @@ extension CognitiveSubstrate {
         let rutLine = rutSpeaks ? echo.rutLine : nil
 
         let fingerprint: FeltLineRender?
-        if let felt {
+        if inputs.replyFeelings, let felt {
             fingerprint = felt.fingerprint
         } else if let signals {
             fingerprint = feltFingerprintLine(
                 signals: signals,
                 workspaceItems: workspaceItems,
-                reachable: Self.capsuleReachableCares(for: request, from: frozenRead),
+                reachable: reachable,
                 request: request,
                 from: frozenRead,
                 turn: turn
             )
         } else { fingerprint = nil }
-        let feeling = feelingFrame(
-            request: request, read: frozenRead,
+        let feeling = inputs.replyFeelings ? feelingFrame(
+            request: request, read: frozenRead, reachable: reachable,
             leadWord: fingerprint?.leadWord, counterWord: fingerprint?.counterWord,
             object: fingerprint?.object,
-            presentationState: &presentationState, turn: turn, recalledMoment: remindedOf)
-        let frame = feeling.frame
-        if let source = fingerprint?.counterSource, let word = fingerprint?.counterWord, frame.words.contains(word) {
+            presentationState: &presentationState, turn: turn) : nil
+        let frame = feeling?.frame
+        if let frame, let source = fingerprint?.counterSource, let word = fingerprint?.counterWord, frame.words.contains(word) {
             why.sources[frame.promptText] = source
         }
-        var remindedSpoken: String?
-        if let remindedOf,
-           let line = remindedOfCapsuleLine(for: remindedOf, at: now) {
-            remindedSpoken = line
-            why.sources[line] = "care:" + remindedOf.careID.uuidString
-            why.scores[line] = remindedOf.score
-            presentationState.remindedOfSurfaced[remindedOf.id] = now
-            Self.boundRemindedOfLedger(&presentationState.remindedOfSurfaced)
-            presentationState.remindedOfLastSurfacedAt = now
-            presentationState.remindedOfTurnsSinceSurfaced = 0
+        let recalled = reminder(among: reminders, outside: feeling?.sources ?? [], at: now, since: presentationState)
+        if let recalled {
+            why.sources[recalled.line] = "care:" + recalled.care.uuidString
+            why.scores[recalled.line] = recalled.rank
         }
         var dreamSpoken: String?
         if let dreamTheme, let line = dreamCapsuleLine(for: dreamTheme) {
@@ -301,12 +272,12 @@ extension CognitiveSubstrate {
             Self.boundDateLedger(&presentationState.dreamThemeSurfaced)
         }
         let ordered: [String?] = [
-            frame.promptText,
-            since, remindedSpoken,
+            frame?.promptText,
+            since, recalled?.line,
             dreamSpoken,
             echo.line, rutLine,
         ]
-        return (dedupedCapsuleLines(ordered.compactMap { $0 }), frame, feeling.withRecall, remindedSpoken, rutLine, echo)
+        return (dedupedCapsuleLines(ordered.compactMap { $0 }), frame, recalled, rutLine, echo)
     }
 
     struct CapsuleCueWhy: Sendable {
@@ -319,7 +290,7 @@ extension CognitiveSubstrate {
 
         init(line: String) {
             if line.hasPrefix("- Since:") { self = .since }
-            else if line.hasPrefix("- Reminded of:") { self = .remindedOf }
+            else if line.hasPrefix(CognitiveSubstrate.reminderPrefix) { self = .remindedOf }
             else if line.hasPrefix("- Sound:") { self = .sound }
             else if line.hasPrefix("- Dream:") { self = .dream }
             else { self = .felt }
@@ -330,28 +301,25 @@ extension CognitiveSubstrate {
         candidateLines: [String],
         fit: CapsuleLineFit,
         why: CapsuleCueWhy,
-        recallInFrame: String?,
+        reminder: Reminder?,
         signature: [String]
     ) -> JSONValue {
-        func shown(_ line: String) -> Bool {
-            recallInFrame == line || fit.delivered(line)
-        }
-        func row(_ line: String, rank: Int) -> JSONValue {
+        func row(_ line: String) -> JSONValue {
             var fields: [String: JSONValue] = [
-                "rank": .int(Int64(rank)), "kind": .string(CapsuleCueKind(line: line).rawValue),
-                "text": .string(String(line.prefix(120))), "shown": .bool(shown(line)),
+                "kind": .string(CapsuleCueKind(line: line).rawValue), "text": .string(String(line.prefix(120))),
             ]
             if let source = why.sources[line] { fields["source"] = .string(source) }
             if let score = why.scores[line] { fields["score"] = .double((score * 1000).rounded() / 1000) }
+            if let reminder, line == reminder.line {
+                fields["text"] = .string(String(line.dropLast(reminder.pointer.count + 3).prefix(68)))
+                fields["atoms"] = .array(reminder.atoms.map { .string(String($0.rawValue.prefix(16))) })
+            }
             return .object(fields)
         }
-        let shownRows = candidateLines.enumerated().filter { shown($0.element) }
         return .object([
             "lane": .string("cue"),
             "signature": .array(signature.map { .string($0) }),
-            "candidates": .array(candidateLines.prefix(10).enumerated().map { row($1, rank: $0 + 1) }),
-            "shown": .array(shownRows.map { row($0.element, rank: $0.offset + 1) }),
-            "winner": shownRows.first.map { row($0.element, rank: $0.offset + 1) } ?? .null,
+            "shown": .array(candidateLines.filter(fit.delivered).map(row)),
         ])
     }
 
@@ -382,34 +350,37 @@ extension CognitiveSubstrate {
     ) async -> CognitivePreparedCapsule? {
         let requestTurnKind = request.resolvedTurnKind
         guard requestTurnKind == .live || request.allowNonLiveProjection else { return nil }
-        let read = frozenRead(at: fixedAt)
-        let reachableCares = Self.capsuleReachableCares(for: request, from: read)
+        let inputs = configuration
+        guard inputs.enabled, inputs.capsuleInjectionEnabled, request.mode != .off else { return nil }
+        let read = frozenRead(at: fixedAt, forReply: true)
+        let terms = Self.associationTerms(in: request.userMessage)
+        let reachableCares = Self.capsuleReachableCares(terms: terms, from: read)
         async let recallRead = {
             var felt: (signals: FeltSignals, fingerprint: FeltLineRender?)?
             var unreadable: [String] = []
-            let moment = await self.remindedOfMoment(for: request, from: read, among: reachableCares, felt: &felt, unreadable: &unreadable, turn: turn)
-            return (moment, felt, unreadable)
+            let matches = inputs.replyAssociations ? await self.reminderMatches(
+                for: request, from: read, among: reachableCares, felt: &felt, unreadable: &unreadable, turn: turn) : []
+            return (matches, felt, unreadable)
         }()
         async let dreamRead = {
             var unreadable: [String] = []
-            let cue = await self.dreamThemeCue(for: request, from: read, unreadable: &unreadable)
+            let cue = inputs.replyAssociations ? await self.dreamThemeCue(for: request, terms: terms, from: read, unreadable: &unreadable) : nil
             return (cue, unreadable)
         }()
         async let gapRead = {
             var unreadable: [String] = []
-            let items = await self.sinceGapItems(for: request, from: read, unreadable: &unreadable)
+            let items = inputs.replyAssociations ? await self.sinceGapItems(for: request, from: read, unreadable: &unreadable) : nil
             return (items, unreadable)
         }()
         async let traitRead = {
             var unreadable: [String] = []
-            let line = await self.fittingTrait(for: request, from: read, among: reachableCares, unreadable: &unreadable, turn: turn)
+            let line = inputs.replyVoice && inputs.replyAssociations ? await self.fittingTrait(for: request, from: read, among: reachableCares, unreadable: &unreadable, turn: turn) : nil
             return (line, unreadable)
         }()
         let (recall, dream, gap, trait) = await (recallRead, dreamRead, gapRead, traitRead)
         guard !forgettingInFlight, mindEpoch == read.mindEpoch else { return nil }
-        let remindedOf = recall.0.flatMap { revalidatedRemindedOf($0, against: read) }
         let prepared = compileFrozenCapsulePresentation(
-            request, from: read, remindedOf: remindedOf,
+            request, from: read, terms: terms, reachable: reachableCares, reminders: recall.0,
             dreamTheme: dream.0, gapItems: gap.0,
             felt: recall.1, fittingTrait: trait.0,
             unreadable: dream.1 + gap.1 + recall.2 + trait.1, turn: turn)
@@ -429,9 +400,9 @@ extension CognitiveSubstrate {
             ]), turn: turn)
             return false
         }
-        guard Self.presentationCommitIdentity(capsulePresentationState)
-                == Self.presentationCommitIdentity(commit.expected) else { return false }
-        var next = commit.next
+        let current = Self.presentationCommitIdentity(capsulePresentationState) == Self.presentationCommitIdentity(commit.expected)
+        guard current || commit.reminder != nil else { return false }
+        var next = current ? commit.next : capsulePresentationState
         next.fingerprintFamily = capsulePresentationState.fingerprintFamily
         next.feltShown = capsulePresentationState.feltShown
         next.feltHistory = capsulePresentationState.feltHistory
@@ -441,9 +412,12 @@ extension CognitiveSubstrate {
         if !commit.soundRutShown {
             next.soundRutTurnsSinceSurfaced = capsulePresentationState.soundRutTurnsSinceSurfaced
         }
-        if next.remindedOfLastSurfacedAt == commit.expected.remindedOfLastSurfacedAt {
-            next.remindedOfTurnsSinceSurfaced = capsulePresentationState.remindedOfTurnsSinceSurfaced
-        } else {
+        next.remindedOfTurnsSinceSurfaced = capsulePresentationState.remindedOfTurnsSinceSurfaced
+        if let id = commit.reminder?.id {
+            let shown = dependencies.now()
+            next.remindedOfSurfaced[id] = shown
+            Self.boundRemindedOfLedger(&next.remindedOfSurfaced)
+            next.remindedOfLastSurfacedAt = shown
             next.remindedOfTurnsSinceSurfaced = 0
         }
         guard next != capsulePresentationState else { return true }
@@ -579,7 +553,7 @@ extension CognitiveSubstrate {
                 ?? 0))
         var recalled: [String: Date] = [:]
         if case .object(let moments)? = object["remindedOfSurfaced"] {
-            for (key, value) in moments where key.utf8.count <= 120 {
+            for (key, value) in moments where key.utf8.count <= CognitiveCapsulePresentationState.remindedOfKeyBytes {
                 guard let at = value.numberValue(coercingStrings: false, finiteOnly: false), at.isFinite else { continue }
                 recalled[key] = Date(timeIntervalSince1970: at)
             }
@@ -637,7 +611,7 @@ extension CognitiveSubstrate {
             }
 
             let available = maxCharacters - used - separatorCost
-            if available >= 24, !line.hasPrefix("- Sound:") {
+            if available >= 24, !line.hasPrefix("- Sound:"), CapsuleCueKind(line: line) != .remindedOf {
                 let clipped = capsuleLineText(line, maxCharacters: available)
                 if !clipped.isEmpty {
                     kept.append(clipped)

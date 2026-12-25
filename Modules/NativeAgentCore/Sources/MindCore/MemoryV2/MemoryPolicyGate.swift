@@ -31,7 +31,7 @@ public enum MemoryPolicyGate {
             owner: "Knowledge graph",
             nextCall: ToolFailureError.call("app", ["action": .string("setting.set"),
                 "args": .object(["setting": .string("memories.knowledge_graph"), "value": .bool(true)])]),
-            tap: "Settings ▸ Memory ▸ Knowledge graph",
+            tap: "Settings ▸ What I carry across chats ▸ Knowledge graph",
             code: "knowledge_graph_disabled", status: .refused,
             instruction: "Enable your Knowledge graph in Settings or through setting.set.")
     }
@@ -45,5 +45,5 @@ public enum MemoryPolicyGate {
     }
 
     public static let knowledgeGraphOffMessage =
-        "The knowledge graph is off. Enable Settings ▸ Memory ▸ Knowledge graph to build or read it."
+        "The knowledge graph is off. Enable Settings ▸ What I carry across chats ▸ Knowledge graph to build or read it."
 }

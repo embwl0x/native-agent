@@ -3,111 +3,127 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `JobDoorClaude.swift` | `ClaudeCodeJobDoor`: stream-json jobs and brokered stdio permission replies |
+// Blueprint: | `JobDoorClaude.swift` | `ClaudeCodeJobDoor`: stream-json jobs in a session named by their attempt, an earlier attempt found by its own words after its own row before anything is sent again, an interruption named only by the turn's own evidence, and brokered stdio permission replies |
 
 struct ClaudeCodeJobDoor: JobRunner {
     let dataRoot: URL
-    let live = JobDoorLive()
-    static let door = "claude-stream-json"
 
     func serves(_ contact: AgentPeerContact) -> Bool {
         contact.transport == .mcpHost && contact.ability == nil && JobDoors.flags(contact) == .claude
     }
 
-    func start(_ job: JobStart) async throws -> AsyncThrowingStream<JobEvent, Error> { try await open(job, resuming: nil) }
+    func start(_ job: JobStart) async throws -> JobRun {
+        guard let earlier = job.attempt.earlier else {
+            return try await open(job, session: job.attempt.id, after: "start", arguments: ["--session-id", job.attempt.id])
+        }
+        guard let session = job.session else { throw JobRefusal("its session was not saved.") }
+        let sources = ClaudeSessions.Sources(home: InstallPaths.current.home, root: dataRoot,
+                                             turn: Turn(root: dataRoot, session: job.commission.session))
+        if !earlier.interrupted {
+            switch try await sources.earlier(earlier, session: session) {
+            case .finished(let text, let model): return JobDoors.imported(job, report: text, model: model)
+            case .interrupted:
+                return JobDoors.open(job, run: JobDoorRun {}) { out, _ in out.send(.ended(.stopped("its turn was interrupted"))) }
+            case .open(let why, let lost): throw LostSight(why: lost, detail: why)
+            }
+        }
+        return try await open(job, session: session, after: sources.lastMarker(session), arguments: ["--resume", session])
+    }
 
-    func resume(_ job: JobStart, session: String) async throws -> AsyncThrowingStream<JobEvent, Error> { try await open(job, resuming: session) }
-
-    func cancel(session: String) async throws { await live.stop(Self.door + ":" + session) }
-
-    static func arguments(_ envelope: AgentJob.Envelope, resuming: String?) -> [String] {
+    static func arguments(_ envelope: AgentJob.Envelope) -> [String] {
         ["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--restricted", "--strict-mcp-config",
          "--permission-mode", "manual", "--permission-prompts", "host", "--permission-prompt-tool", "stdio"]
-            + (resuming.map { ["--resume", $0] } ?? [])
             + (envelope.network ? [] : ["--disallowedTools", "WebSearch"])
     }
 
-    private func open(_ job: JobStart, resuming: String?) async throws -> AsyncThrowingStream<JobEvent, Error> {
-        try await JobDoors.openProcess(job, resuming: resuming, dataRoot: dataRoot,
-            arguments: { Self.arguments(job.envelope, resuming: resuming) }, startFailure: " could not start", drive: drive)
+    private func open(_ job: JobStart, session: String, after: String, arguments: [String]) async throws -> JobRun {
+        try await JobDoors.openProcess(job, dataRoot: dataRoot, arguments: Self.arguments(job.envelope) + arguments, startFailure: " could not start") {
+            await drive(job, session: session, after: after, process: $0, folder: $1, out: $2, run: $3)
+        }
     }
 
-    private func drive(_ job: JobStart, resuming: String?, process: AgentLineProcess, folder: URL, record: JobDoors.Record, out: JobDoorOut,
+    private func drive(_ job: JobStart, session: String, after: String, process: AgentLineProcess, folder: URL, out: JobDoorOut,
                        run: JobDoorRun) async {
         let name = job.contact.name
-        var session: String?, terminalSession: String?, model: String?
-        var outcome: JobOutcome?, report: String?
+        var opened = session, model: String?, report: String?, said: [String] = [], cut = false
+        var outcome: JobOutcome?, theirs = false
+        var cause = "it exited before it reported a result"
         do {
             try await process.send(.object(["type": .string("control_request"), "request_id": .string("init-" + UUID().uuidString.lowercased()),
                                             "request": .object(["subtype": .string("initialize")])]))
-            let brief = resuming == nil ? job.brief : JobDoors.resumed(job.brief)
+            try run.leaving { try job.attempt.claim(after: after, session: session) }
             try await process.send(.object(["type": .string("user"), "session_id": .string("default"), "parent_tool_use_id": .null,
-                "message": .object(["role": .string("user"), "content": .array([.object(["type": .string("text"), "text": .string(brief)])])])]))
+                "message": .object(["role": .string("user"), "content": .array([.object(["type": .string("text"),
+                                                                                         "text": .string(job.attempt.words)])])])]))
+            run.begun {
+                try? await process.send(.object(["type": .string("control_request"), "request_id": .string("stop-" + UUID().uuidString.lowercased()),
+                                                 "request": .object(["subtype": .string("interrupt")])]))
+            }
             for try await message in process.lines {
                 let fields = message.objectValue ?? [:]
                 switch fields["type"]?.stringValue {
                 case "system"? where fields["subtype"]?.stringValue == "init":
                     model = fields["model"]?.stringValue ?? model
-                    if session == nil, let id = fields["session_id"]?.stringValue, !id.isEmpty {
-                        session = id
-                        try job.handle(id)
-                        out.send(.started(session: id))
-                        await live.hold(Self.door + ":" + id, run)
-                        out.send(.working(note: "Working in \(folder.path)."))
+                    if let id = fields["session_id"]?.nonblankString, id != opened {
+                        opened = id
+                        AgentJobs.keep(job.job, store: job.attempt.store) { $0.session = id }
                     }
+                    out.send(.accepted)
+                    out.send(.working(note: "Working in \(folder.path)."))
                 case "assistant"?:
                     for block in fields["message"]?.objectValue?["content"]?.arrayValue ?? [] {
                         let part = block.objectValue ?? [:]
+                        if part["type"]?.stringValue == "text", let words = part["text"]?.nonblankString { said.append(words) }
                         if part["type"]?.stringValue == "tool_use", let tool = part["name"]?.stringValue {
-                            out.send(.working(note: Self.note(tool, part["input"]?.objectValue ?? [:])))
+                            out.send(.working(note: Self.note(tool, part["input"]?.objectValue ?? [:]), theirs: true))
                         }
                     }
+                case "user"?:
+                    if ClaudeSessions.interruption(fields["message"]?.objectValue?["content"]) { cut = true }
                 case "control_request"?:
                     guard let id = fields["request_id"]?.stringValue else { continue }
                     let request = fields["request"]?.objectValue ?? [:]
                     try run.startAsk(.string(id)) {
-                        await answer(id: id, request: request, process: process, job: job, record: record, folder: folder, out: out)
+                        await answer(id: id, request: request, process: process, job: job, folder: folder, out: out, run: run)
                     }
                 case "control_cancel_request"?:
                     if let id = fields["request_id"]?.stringValue { run.withdrawAsk(.string(id)) }
                 case "result"?:
-                    if session == nil, let id = fields["session_id"]?.stringValue, !id.isEmpty { terminalSession = id }
+                    if fields["session_id"] == .string(opened), let usage = fields["usage"]?.objectValue {
+                        let measured = LLMUsage.fromAnthropic(usage.mapValues(\.foundationObject))
+                        if !measured.isEmpty {
+                            AgentJobs.keep(job.job, store: job.attempt.store) { row in
+                                guard row.session == opened, row.attempt?.id == job.attempt.id else { return }
+                                row.attempt?.usage = .init(input: measured.logicalInputTokens(), output: measured.outputTokens,
+                                    read: measured.cacheReadInputTokens, created: measured.cacheCreationInputTokens)
+                            }
+                        }
+                    }
                     let text = fields["result"]?.stringValue
                     if fields["is_error"]?.boolValue == true || fields["subtype"]?.stringValue != "success" {
                         let errors = (fields["errors"]?.arrayValue ?? []).compactMap(\.stringValue).joined(separator: "; ")
-                        outcome = .failed(text ?? (errors.isEmpty ? "it ended \(fields["subtype"]?.stringValue ?? "with an error")" : errors))
-                    } else {
-                        if let text {
-                            report = text
-                            outcome = .finished
+                        if cut || fields["terminal_reason"]?.stringValue?.hasPrefix("aborted_") == true {
+                            outcome = run.halted ? .interrupted("\(name) confirmed its turn was interrupted.") : .stopped("\(name)'s turn was interrupted")
+                        } else if run.halted, text == nil, errors.isEmpty {
+                            outcome = .unknown("\(name)'s turn ended as it was asked to stop, and its result does not say which ended it.", lost: .unreadable)
                         } else {
-                            outcome = .failed("\(name)'s success result contains no final report")
+                            theirs = text != nil || !errors.isEmpty
+                            outcome = .failed(text ?? (errors.isEmpty ? "it ended \(fields["subtype"]?.stringValue ?? "with an error")" : errors))
                         }
+                    } else if let text {
+                        report = text
+                        outcome = .finished
+                    } else {
+                        outcome = .failed("\(name)'s success result contains no final report")
                     }
                 default: break
                 }
                 if outcome != nil { break }
             }
-        } catch is CancellationError {
-        } catch {
-            outcome = .failed("\(name)'s stream: \(error.localizedDescription)")
-        }
+        } catch { cause = error.localizedDescription }
         await run.cancelAndJoinAsks()
-        guard !Task.isCancelled else {
-            do {
-                try await process.interrupt(.object(["type": .string("control_request"), "request_id": .string("stop-" + UUID().uuidString.lowercased()),
-                                                "request": .object(["subtype": .string("interrupt")])]))
-            } catch {
-                RepairOwed.owe(dataRoot, id: job.job + ":interrupt", kind: .message, operation: "agent.job:" + job.job + ":interrupt",
-                    owner: name, words: "Job \(job.job)'s interrupt is unconfirmed: \(error.localizedDescription)",
-                    lever: "Inspect its remote session before resuming work.")
-            }
-            return await JobDoors.stopCancelledProcess(process, job: job, dataRoot: dataRoot, live: live,
-                                                       key: session.map { Self.door + ":" + $0 }, run: run, out: out)
-        }
-        await JobDoors.finishProcess(process, job: job, since: record.startedAt, outcome: outcome ?? .failed("\(name) exited before it reported a result"),
-                                     report: report, model: model, live: live, key: session.map { Self.door + ":" + $0 }, run: run, out: out,
-                                     terminalSession: terminalSession)
+        await JobDoors.finishProcess(process, job: job, outcome: outcome ?? JobDoors.unended(cause, job: job, run: run),
+                                     theirs: theirs, report: report, said: said.joined(separator: "\n\n"), model: model, out: out)
     }
 
     static func note(_ tool: String, _ input: [String: JSONValue]) -> String {
@@ -132,8 +148,8 @@ struct ClaudeCodeJobDoor: JobRunner {
         }
     }
 
-    private func answer(id: String, request: [String: JSONValue], process: AgentLineProcess, job: JobStart, record: JobDoors.Record, folder: URL,
-                        out: JobDoorOut) async {
+    private func answer(id: String, request: [String: JSONValue], process: AgentLineProcess, job: JobStart, folder: URL,
+                        out: JobDoorOut, run: JobDoorRun) async {
         var verdict: AgentACPClient.PermissionVerdict?
         let response: JSONValue
         if request["subtype"]?.stringValue == "can_use_tool", let tool = request["tool_name"]?.stringValue {
@@ -144,7 +160,7 @@ struct ClaudeCodeJobDoor: JobRunner {
                     "message": .string("Nobody answers questions during a job. Decide, and say in your final answer what you assumed.")])
             } else {
                 let ask = Self.ask(tool, input, request: .object(request))
-                let resolved = await JobDoorBroker.verdict(ask, job: job, record: record, cwd: folder, out: out, dataRoot: dataRoot)
+                let resolved = await JobDoorBroker.verdict(ask, job: job, cwd: folder, out: out, run: run, dataRoot: dataRoot)
                 verdict = resolved
                 decision = resolved.allowed ? .object(["behavior": .string("allow"), "updatedInput": .object(input)])
                     : .object(["behavior": .string("deny"), "message": .string("Not allowed: outside this job's reach.")])
@@ -160,6 +176,6 @@ struct ClaudeCodeJobDoor: JobRunner {
             }
         }
         catch is CancellationError where Task.isCancelled { return }
-        catch { out.fail(JobDoorFailure("Its permission request \(id) could not be answered: \(error.localizedDescription).")) }
+        catch { run.fail(JobDoorFailure("Its permission request \(id) could not be answered: \(error.localizedDescription).")) }
     }
 }

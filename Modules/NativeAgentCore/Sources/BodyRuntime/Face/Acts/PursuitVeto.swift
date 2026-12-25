@@ -10,7 +10,6 @@ public actor PursuitVeto {
         case alreadyVetoed
         case inFlight
         case failed(String)
-        case journalUnavailable(String)
     }
 
     public static let rationale = "Vetoed on the Desk."
@@ -21,12 +20,6 @@ public actor PursuitVeto {
 
     public init(dataRoot: URL) {
         self.store = DeskStore(dataRoot: dataRoot)
-    }
-
-    static func journalFailure(_ detail: String) -> ToolFailureError {
-        let words = detail + " Then try the veto again."
-        return ToolFailureError(words, effects: .none, owner: "Desk", nextCall: DeskRepairAction.nextCall,
-            code: "desk_unavailable", instruction: DeskError.repairInstruction, recovery: .repair)
     }
 
     public func veto(_ handle: String) async -> Outcome {
@@ -49,8 +42,8 @@ public actor PursuitVeto {
                 return .failed("This pursuit has unfinished child items. Close them before vetoing it.")
             case DeskError.pursuitFieldMissing:
                 return .failed("The veto reason is missing.")
-            case DeskError.compactionBaseCorrupt, DeskError.compactionBaseUnreadable, DeskError.journalUnavailable:
-                return .journalUnavailable(error.localizedDescription)
+            case let error as DeskError where error.closesDesk:
+                return .failed(error.localizedDescription)
             default:
                 return .failed("The veto could not be saved. Try again.")
             }

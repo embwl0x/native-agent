@@ -57,27 +57,27 @@ extension ToolDispatcher {
         if peer.transport == .nativeAgent {
             guard task == nil, sending || (message != nil && conversation != nil),
                   !sending || message == nil || UUID(uuidString: message!) != nil else {
-                throw AgentCommunicationError.invalid("""
+                throw AgentCommunicationError.invalid(.idsUnsupported, """
                     NativeAgent uses conversation_id and receipt message_id; send message_id must be a UUID; task_id is unsupported
                     """)
             }
             guard (conversation?.utf8.count ?? 0) <= 128, (message?.utf8.count ?? 0) <= 128 else {
-                throw AgentCommunicationError.invalid("NativeAgent identity exceeds 128 bytes")
+                throw AgentCommunicationError.invalid(.idTooLong, "NativeAgent identity exceeds 128 bytes")
             }
             _ = try Self.peerPage(args.reading?.offset, "offset", default: 0, range: 0...1_048_576)
             _ = try Self.peerPage(args.reading?.maxChars, "max_chars", default: 8000, range: 1...16000)
         } else {
             guard args.reading?.offset == nil, args.reading?.maxChars == nil, sending || (message == nil && conversation == nil) else {
-                throw AgentCommunicationError.invalid("""
+                throw AgentCommunicationError.invalid(.idsUnsupported, """
                     A2A read takes task_id or listing filters; offset, max_chars, message_id and conversation_id are unsupported for read
                     """)
             }
         }
         guard peer.credentialKey == nil || usesCanonicalBody else {
-            throw AgentCommunicationError.invalid("peer credentials are unavailable outside the canonical app")
+            throw AgentCommunicationError.invalid(.credentialsUnavailable, "peer credentials are unavailable outside the canonical app")
         }
         let token = peer.credentialKey == nil ? nil : try AgentPeerCredentials.read(peerID: peer.id)
-        if peer.credentialKey != nil && token == nil { throw AgentCommunicationError.invalid("configured peer credential is unavailable") }
+        if peer.credentialKey != nil && token == nil { throw AgentCommunicationError.invalid(.credentialMissing, "configured peer credential is unavailable") }
         var available = false
         defer { if !available { store.recordUnavailable(peerID: peer.id) } }
         let localRequestID = UUID().uuidString.lowercased()
@@ -192,7 +192,7 @@ extension ToolDispatcher {
             }
             guard (200..<300).contains(response.statusCode), case .object(let card)? = response.json,
                   card["protocol"] == .string("nativeagent-bridge"), card["version"] == .string("1.0") else {
-                throw AgentCommunicationError.invalid("unsupported or unavailable NativeAgent card; no message sent")
+                throw AgentCommunicationError.invalid(.cardUnsupported, "unsupported or unavailable NativeAgent card; no message sent")
             }
             var body: [String: JSONValue] = [:]
             if sending {
@@ -237,7 +237,7 @@ extension ToolDispatcher {
                     let receipt = response.receipt
                     envelope["interrupted"] = .bool(response.interrupted || receipt?.interrupted != false)
                     guard let receipt,
-                        let value = receipt.result else { throw AgentCommunicationError.invalid(
+                        let value = receipt.result else { throw AgentCommunicationError.invalid(.answerMissing,
                         "No answer arrived. The work may still be running; do not resend automatically.") }
                     result = value
                     if receipt.interrupted { envelope["detail"] = .string("""
@@ -247,12 +247,12 @@ extension ToolDispatcher {
                         The connection was interrupted after the reported outcome arrived. Do not resend the message.
                         """) }
                 } else {
-                    guard let payload = response.json else { throw AgentCommunicationError.invalid("No answer arrived. Do not resend automatically.") }
+                    guard let payload = response.json else { throw AgentCommunicationError.invalid(.answerMissing, "No answer arrived. Do not resend automatically.") }
                     result = try AgentA2AWire.normalizeResponse(payload, interface: interface,
                         expectedRequestID: request.requestID, expectedTaskID: sending ? nil : task)
                 }
                 if let conversation, let returned = result.contextID, conversation != returned {
-                    throw AgentCommunicationError.invalid("conversation identity mismatch")
+                    throw AgentCommunicationError.invalid(.conversationMismatch, "conversation identity mismatch")
                 }
                 envelope["status"] = .string(result.state)
                 envelope["reply"] = .string(result.text)
@@ -290,18 +290,18 @@ extension ToolDispatcher {
             } else {
                 replyCanProveRoundTrip = true
                 guard let payload = response.json, case .object(let row) = payload, case .string(let status)? = row["status"] else {
-                    throw AgentCommunicationError.invalid("peer reply shape")
+                    throw AgentCommunicationError.invalid(.answerUnreadable, "peer reply shape")
                 }
                 if !sending {
                     guard row["request_id"] == .string(message!), row["session_id"] == .string(conversation!) else {
-                        throw AgentCommunicationError.invalid("receipt identity mismatch")
+                        throw AgentCommunicationError.invalid(.receiptMismatch, "receipt identity mismatch")
                     }
                 } else {
                     guard row["requestId"] == envelope["message_id"] else {
-                        throw AgentCommunicationError.invalid("message identity mismatch")
+                        throw AgentCommunicationError.invalid(.messageMismatch, "message identity mismatch")
                     }
                     if let conversation, row["sessionId"] != .string(conversation) {
-                        throw AgentCommunicationError.invalid("conversation identity mismatch")
+                        throw AgentCommunicationError.invalid(.conversationMismatch, "conversation identity mismatch")
                     }
                 }
                 envelope["status"] = row["ack"] == .string("enqueued") ? .string("enqueued") : .string(status)
@@ -387,7 +387,7 @@ extension ToolDispatcher {
     private static func peerPage(_ number: DoorNumberLiteral?, _ key: String, default fallback: Int, range: ClosedRange<Int>) throws -> Int {
         guard let number else { return fallback }
         guard let integer = number.wire.exactIntegerValue, integer >= range.lowerBound, key == "max_chars" || integer <= range.upperBound else {
-            throw AgentCommunicationError.invalid("invalid \(key)")
+            throw AgentCommunicationError.invalid(.argumentInvalid, "invalid \(key)")
         }
         return min(integer, range.upperBound)
     }

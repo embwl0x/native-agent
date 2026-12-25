@@ -13,19 +13,14 @@ private struct DiagnosticNarration: Codable, Sendable {
 }
 
 extension DoctorFacade {
-    public static func statusChecks(dataRoot root: URL, approvals: ApprovalsFacade, repairDesk: Bool,
+    public static func statusChecks(dataRoot root: URL, repairDesk: Bool,
                                     stuckReason: (DeskItem, [DeskItem]) -> String,
                                     safeDetail: (String) -> String) async throws -> (checks: [CheckResult], repaired: Bool) {
         try Task.checkCancellation()
-        var desk = try await deskCheck(approvals: approvals, root: root, repair: repairDesk, stuckReason: stuckReason, safeDetail: safeDetail)
+        var desk = try await deskCheck(root: root, repair: repairDesk, stuckReason: stuckReason, safeDetail: safeDetail)
         if desk.repaired {
             desk.row.receipt = "The Desk parent reopening was committed."
             desk.row.repairApplied = true
-        }
-        let settledDesk = desk.repaired && ["ok", "warn"].contains(desk.row.status)
-        if settledDesk {
-            let (row, _, settledWarning) = desk
-            await settle { await DoctorReadout.recordReadings([row], dataRoot: root, settledWarning: settledWarning) }
         }
         let activity: CheckResult
         do {
@@ -35,13 +30,11 @@ extension DoctorFacade {
         } catch is CancellationError where desk.repaired {
             return ([desk.row], true)
         }
-        let rows = [desk.row, activity]
-        await DoctorReadout.recordReadings(settledDesk ? [activity] : rows, dataRoot: root, settledWarning: desk.settledWarning)
-        return (rows, desk.repaired)
+        return ([desk.row, activity], desk.repaired)
     }
 
-    private static func deskCheck(approvals: ApprovalsFacade, root: URL, repair: Bool, stuckReason: (DeskItem, [DeskItem]) -> String, safeDetail: (
-        String) -> String) async throws -> (row: CheckResult, repaired: Bool, settledWarning: String?) {
+    private static func deskCheck(root: URL, repair: Bool, stuckReason: (DeskItem, [DeskItem]) -> String, safeDetail: (
+        String) -> String) async throws -> (row: CheckResult, repaired: Bool) {
         let store = DeskStore(dataRoot: root)
         let committed = Mutex(false)
         let id = "status.desk_attention"
@@ -63,15 +56,14 @@ extension DoctorFacade {
             let contradictions = repair && !initialContradictions.isEmpty
                 ? DeskStore.terminalParentsWithNonTerminalDescendants(in: state)
                 : initialContradictions
-            let waiting = state.items.filter { $0.requiresOwnerInput }
             let now = Date()
             let blocked = items.filter { DeskSequencing.isActionableBlocked($0, now: now) }
-            let pendingApprovals: Int
-            do {
-                pendingApprovals = WorkOverviewRead.waitingApprovals(try await approvals.list()).count
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
+            let onUser = await WaitingList.at(root).refresh()
+            let waitingHandles = onUser.face.refs(.desk)
+            let waiting = state.items.filter { waitingHandles.contains($0.handle) }
+            let pendingApprovals = onUser.face.refs(.approval).count
+            do { _ = try onUser.approvals.get() }
+            catch {
                 return (CheckResult(source: "workflows/approvals/requests.json",
                                     id: id, title: title, status: "fail",
                                     detail: "Approvals could not be read: \(safeDetail(error.localizedDescription)).",
@@ -84,7 +76,7 @@ extension DoctorFacade {
                                                 + """
                                                      Open Approvals and refresh its pending list; inspect the approval store before changing any saved \
                                                     request.
-                                                    """), repaired, nil)
+                                                    """), repaired)
             }
             func group(_ items: [DeskItem]) -> [String: JSONValue] {
                 ["count": .int(Int64(items.count)), "aliases": .array(items.map { .string(String($0.alias)) })]
@@ -103,34 +95,31 @@ extension DoctorFacade {
             return (CheckResult(source: "desk/desk_ops_base.json and desk/desk_ops.jsonl", id: id, title: title, status: severity, detail: narration.detail,
                                 harm: severity == "warn" ? "The named Desk work cannot move forward or is marked finished while work remains." : nil,
                                 repair: contradictions.isEmpty ? nil
-                                    : "Press Repair in Diagnostics → Health checks to reconcile terminal Desk parents with open descendants.",
+                                    : "Press Repair in Diagnostics → Checks to reconcile terminal Desk parents with open descendants.",
                                 human_action: needsPerson ? narration.humanAction : nil,
                                 repair_available: pendingApprovals > 0 || !waiting.isEmpty || !blocked.isEmpty || !contradictions.isEmpty
-                                    ? !contradictions.isEmpty : nil), repaired, severity == "warn" && !needsPerson ? id : nil)
+                                    ? !contradictions.isEmpty : nil), repaired)
         } catch is CancellationError {
             guard committed.withLock({ $0 }) else { throw CancellationError() }
-            return (CheckResult(id: id, title: title, status: "unmeasured", detail: "Doctor was stopped before it finished checking Desk."), true, nil)
+            return (CheckResult.unread(source: "desk/desk_ops_base.json and desk/desk_ops.jsonl", id: id, title: title,
+                detail: "Doctor was stopped before it finished checking Desk."), true)
         } catch {
             let repaired = committed.withLock { $0 }
-            let journal = (error as? DeskError)?.needsJournalRepair == true
             let file: URL?
             switch error {
-            case DeskError.compactionBaseCorrupt(let path), DeskError.compactionBaseUnreadable(let path),
-                 DeskError.journalUnavailable(let path, _):
+            case DeskError.compactionBaseUnreadable(let path), DeskError.journalUnavailable(let path, _):
                 file = URL(fileURLWithPath: path)
             default:
                 let path = (error as NSError).userInfo[NSFilePathErrorKey] as? String
                 file = path.map { URL(fileURLWithPath: $0) }
             }
             return (CheckResult(source: file?.path ?? "Desk status",
-                                nextCall: journal ? DeskRepairAction.nextCall : nil,
                                 id: id, title: title, status: "fail",
                                 detail: "\(repaired ? "Desk repair follow-up failed" : "Desk's canonical state could not be read"): "
                                     + "\(safeDetail(error.localizedDescription)).",
                                 harm: "Saved work cannot be read or safely advanced.",
-                                repair: journal ? DeskError.repairInstruction : nil,
-                                human_action: journal ? nil : "Ask the user to inspect the reported Desk status error and recover the affected data from a verified backup if needed.",
-                                ask: journal ? nil : .permission), repaired, nil)
+                                human_action: "Ask the user to inspect the reported Desk status error and recover the affected data from a verified backup if needed.",
+                                ask: .permission), repaired)
         }
     }
 
@@ -157,19 +146,16 @@ extension DoctorFacade {
             let now = Date()
             let failedTurns = try await TurnTracePersistLane(dataRootOverride: root).events(
                 .init(kinds: ["turn.failed"], from: now.addingTimeInterval(-ExperienceStore.detailHorizon), through: now))
-            let failedIDs = Set(failedTurns.events.map(\.turnId))
-            var owing: [Experience] = []
-            if !failedIDs.isEmpty {
-                owing = try await ExperienceStore.at(root).projection().filter { $0.isOpen && failedIDs.contains($0.id) }
-            }
-            let newestFailure = failedTurns.events.map(\.ts).max()
-            let cutoff = Date().addingTimeInterval(-15 * 60)
+            let failedIDs = Set(failedTurns.events.lazy.map(\.turnId))
+            let owing = failedIDs.isEmpty ? 0 : try await ExperienceStore.at(root).projection().count { $0.isOpen && failedIDs.contains($0.id) }
+            let newestFailure = failedTurns.events.lazy.map(\.ts).max()
+            let cutoff = now.addingTimeInterval(-15 * 60), latest = now.addingTimeInterval(60)
             let reconciliation = readout.records.filter(\.needsReconciliation)
             let current = readout.records.filter { record in
                 guard !record.needsReconciliation,
                       ["fail", "failed", "error"].contains(record.event.status.lowercased()),
                       let date = NativeTimestampFormat.parseISO8601FractionalFirst(record.event.createdAt) else { return false }
-                return date >= cutoff && date <= Date().addingTimeInterval(60)
+                return date >= cutoff && date <= latest
             }
             let malformed = readout.malformedRowCount
             let narration = await diagnosticNarration(root: root, input: .object([
@@ -180,15 +166,15 @@ extension DoctorFacade {
                 })
             ]), safeDetail: safeDetail)
             let turnDetail = " \(failedIDs.count) failed turn(s) in the retained detail horizon"
-                + (newestFailure.map { ", newest at \(NativeTimestampFormat.plainZulu($0))" } ?? "") + "; \(owing.count) still owe(s) something; "
+                + (newestFailure.map { ", newest at \(NativeTimestampFormat.plainZulu($0))" } ?? "") + "; \(owing) still owe(s) something; "
                 + "\(failedTurns.unreadable) unreadable trace row(s)."
-            let failed = malformed > 0 || failedTurns.unreadable > 0 || !owing.isEmpty
+            let failed = malformed > 0 || failedTurns.unreadable > 0 || owing > 0
             return CheckResult(source: "activity/events.jsonl and experiences/experiences.sqlite",
                                id: id, title: title, status: failed ? "fail" : reconciliation.isEmpty ? "ok" : "unmeasured",
                                detail: narration.detail + turnDetail,
                                harm: malformed > 0 ? "Parts of the activity history cannot be reviewed."
-                                   : owing.isEmpty ? nil : "A failed turn still owes what it was asked for.",
-                               human_action: !owing.isEmpty && malformed == 0
+                                   : owing == 0 ? nil : "A failed turn still owes what it was asked for.",
+                               human_action: owing > 0 && malformed == 0
                                    ? "Open each failed turn's conversation and ask again or stop it; the row clears when nothing it owes is open."
                                    : malformed > 0 ? ToolFailureError.fileRepairInstruction(DurableFiles.activityEventsPath(
                                    dataRoot: root),

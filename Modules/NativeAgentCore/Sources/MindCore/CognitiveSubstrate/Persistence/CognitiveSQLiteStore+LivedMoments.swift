@@ -73,22 +73,20 @@ extension CognitiveSQLiteStore {
             input = try decoded(CognitiveMomentInput.self, row.decode(forColumn: "input_json"), column: "input_json")
             try checkAdmissionEpochs(input?.deferred, mind: UInt64(mind), body: UInt64(body))
             meaning = try decoded(JSONValue.self, row.decode(forColumn: "meaning_json"), column: "meaning_json")
-        }
-        if unsettled, kind == "turn" {
             guard input?.turn != nil else { throw MomentReadFailure.malformed("input_json: missing turn") }
             guard state != .owed || (meaning == nil && seq == nil) else {
                 throw MomentReadFailure.malformed("owed row already has meaning or a begun fold")
             }
-            guard state != .meant || meaning != nil else {
-                throw MomentReadFailure.malformed("meaning_json: meant row has no meaning")
+            guard state != .meant || meaning.flatMap(AdaptiveMemoryPromoter.decodedMeaning) != nil else {
+                throw MomentReadFailure.malformed("meaning_json: meant row has no meaning that reads")
             }
         }
         var moment = try CognitiveLivedMoment(
             id: row.decode(forColumn: "id"), life: row.decode(forColumn: "life"), kind: kind,
             livedAt: Date(timeIntervalSince1970: row.decode(forColumn: "lived_at")),
             acceptedAt: Date(timeIntervalSince1970: row.decode(forColumn: "accepted_at")),
-            state: state, foldSeq: seq.map { UInt64(max(0, $0)) },
-            mindEpoch: UInt64(max(0, mind)), bodyEpoch: UInt64(max(0, body)),
+            state: state, foldSeq: seq.map { UInt64($0) },
+            mindEpoch: UInt64(mind), bodyEpoch: UInt64(body),
             input: input,
             meaning: meaning)
         let parts: JSONValue? = try decoded(JSONValue.self, row.decode(forColumn: "parts_json"), column: "parts_json")
@@ -98,7 +96,7 @@ extension CognitiveSQLiteStore {
             guard let fields = progress.objectValue else { throw MomentReadFailure.malformed("parts_json: invalid interpretation progress") }
             for (key, value) in fields {
                 guard let part = AfterTurnPart(rawValue: key) else { throw MomentReadFailure.malformed("parts_json: unknown interpretation part") }
-                moment.partProgress[part] = try JSONDecoder().decode(CognitiveMomentPartProgress.self, from: JSONEncoder().encode(value))
+                moment.partProgress[part] = try value.decoded(as: CognitiveMomentPartProgress.self)
             }
         }
         return moment
@@ -118,11 +116,6 @@ extension CognitiveSQLiteStore {
 
     public func refuseUnreadableMoment(_ id: String, why: String) async throws {
         nativeLog("cognition: moment %@ unreadable, payload preserved: %@", id, why)
-        await RepairOwed.owe(databaseURL.deletingLastPathComponent().deletingLastPathComponent(),
-            id: "cognition.moment.read:" + id, kind: .run, evidence: [.init(source: "lived_moments", id: id)],
-            operation: "cognition.moment.read:" + id, owner: "cognition",
-            words: "Repair journal row \(id) in cognition/cognition.sqlite. Its payload is preserved: \(why)",
-            tap: "Settings → Doctor").value
         try await dbPool.write { db in
             try db.execute(sql: """
                 UPDATE lived_moments SET state = 'refused', reason = ?, updated_at = ?
@@ -177,26 +170,33 @@ extension CognitiveSQLiteStore {
         return read?.moment
     }
 
-    public nonisolated func loadMoments(states: [CognitiveMomentState]) async throws -> [CognitiveLivedMoment] {
+    private nonisolated func momentReads(_ states: [CognitiveMomentState]) async throws -> [MomentRead] {
         let names = states.map(\.rawValue)
         guard !names.isEmpty else { return [] }
         let marks = Array(repeating: "?", count: names.count).joined(separator: ",")
-        let reads = try await dbPool.read { db -> [MomentRead] in
+        return try await dbPool.read { db -> [MomentRead] in
             try Row.fetchAll(db, sql: """
                 SELECT * FROM lived_moments WHERE state IN (\(marks))
                 ORDER BY fold_seq IS NULL, fold_seq, accepted_at
                 """, arguments: StatementArguments(names))
                 .map(Self.readMoment)
         }
+    }
+
+    public nonisolated func waitingMoments(life: String) async throws -> [CognitiveLivedMoment] {
+        try await momentReads([.owed, .meant]).compactMap(\.moment).filter { $0.life == life }
+    }
+
+    public nonisolated func loadMoments(states: [CognitiveMomentState]) async throws -> [CognitiveLivedMoment] {
         var moments: [CognitiveLivedMoment] = []
-        for read in reads {
+        for read in try await momentReads(states) {
             if let why = read.failure { try await refuseUnreadableMoment(read.id, why: why) }
             else if let moment = read.moment { moments.append(moment) }
         }
         return moments
     }
 
-    public func saveMomentRecovery(_ id: String, recovery: JSONValue) async throws {
+    public func saveMomentRecovery(_ id: String, recovery: JSONValue, answered route: String?) async throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let text = String(decoding: try encoder.encode(recovery), as: UTF8.self)
@@ -206,42 +206,30 @@ extension CognitiveSQLiteStore {
                 WHERE id = ? AND state IN ('owed', 'meant')
                 AND json_extract(parts_json, '$.recovery') IS NOT json(?)
                 """, arguments: [text, id, text])
-            guard try String.fetchOne(db, sql: "SELECT json_extract(parts_json, '$.recovery') FROM lived_moments WHERE id = ?",
-                                      arguments: [id]) == text else {
+            let saved = try String.fetchOne(db, sql: """
+                SELECT json_extract(parts_json, '$.recovery') FROM lived_moments WHERE id = ? AND state IN ('owed', 'meant')
+                """, arguments: [id])
+            guard saved == text else {
                 throw MomentReadFailure.malformed("Recovery checkpoint was not retained for " + id)
             }
+            if let route { try Self.recordAnswer(db, id, route) }
         }
     }
 
     public nonisolated func momentRouteAnswer(_ route: String) async throws -> String? {
         try await dbPool.read { db in
-            try String.fetchOne(db, sql: """
-                SELECT json_extract(parts_json, '$.answerID') FROM lived_moments
-                WHERE json_extract(parts_json, '$.answeredRoute') = ?
-                ORDER BY json_extract(parts_json, '$.answerOrder') DESC LIMIT 1
-                """, arguments: [route])
+            try String.fetchOne(db, sql: "SELECT answer FROM moment_route_answers WHERE route = ?", arguments: [route])
         }
     }
 
-    public func recordMomentAnswer(_ id: String, route: String) async throws {
-        let answer = UUID().uuidString
-        try await dbPool.write { db in
-            let previous = try Int64.fetchOne(db, sql: """
-                SELECT COALESCE(MAX(CAST(json_extract(parts_json, '$.answerOrder') AS INTEGER)), 0) FROM lived_moments
-                """)
-            guard let previous, previous >= 0, previous < Int64.max else {
-                throw MomentReadFailure.malformed("Route answer order is outside storage range")
-            }
-            try db.execute(sql: """
-                UPDATE lived_moments SET parts_json = json_set(parts_json,
-                    '$.answeredRoute', ?, '$.answerID', ?, '$.answerOrder', ?)
-                WHERE id = ?
-                """, arguments: [route, answer, previous + 1, id])
-            guard db.changesCount == 1 else { throw MomentReadFailure.malformed("Missing answered moment " + id) }
-        }
+    private static func recordAnswer(_ db: Database, _ id: String, _ route: String) throws {
+        try db.execute(sql: """
+            INSERT INTO moment_route_answers (route, answer, moment) VALUES (?, ?, ?)
+            ON CONFLICT(route) DO UPDATE SET answer = excluded.answer, moment = excluded.moment
+            """, arguments: [route, UUID().uuidString, id])
     }
 
-    public func saveMoment(_ moment: CognitiveLivedMoment) async throws {
+    public func saveMoment(_ moment: CognitiveLivedMoment, answered route: String? = nil) async throws {
         let input = try Self.encoded(moment.input)
         let meaning = try Self.encoded(moment.meaning)
         try await dbPool.write { db in
@@ -250,7 +238,11 @@ extension CognitiveSQLiteStore {
                 WHERE id = ? AND state NOT IN (?, ?)
                 """, arguments: [moment.state.rawValue, input, meaning, Date().timeIntervalSince1970, moment.id,
                                  CognitiveMomentState.lived.rawValue, CognitiveMomentState.refused.rawValue])
-            if db.changesCount == 1, let admission = moment.input?.deferred {
+            guard db.changesCount == 1 else {
+                if route != nil { throw MomentReadFailure.malformed("Missing pending moment " + moment.id) }
+                return
+            }
+            if let admission = moment.input?.deferred {
                 let matching = try Bool.fetchOne(db, sql: """
                     SELECT mind_epoch = ? AND body_epoch = ? FROM lived_moments WHERE id = ?
                     """, arguments: [Self.sqliteCounter(admission.mindEpoch, named: "mind_epoch"),
@@ -259,6 +251,7 @@ extension CognitiveSQLiteStore {
                     throw MomentReadFailure.malformed("input_json: admission epochs disagree with the journal row")
                 }
             }
+            if let route { try Self.recordAnswer(db, moment.id, route) }
         }
     }
 

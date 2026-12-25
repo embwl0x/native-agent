@@ -171,7 +171,7 @@ public actor MacControl: MacControlClient {
     static func accessibilityTouched(_ output: [String: JSONValue]) -> Bool {
         let outcomes = (output["ax_outcomes"]?.arrayValue ?? []).compactMap(\.objectValue) + [output]
         return output["focus_method"] == .string("ax_focus") || output["ax_delivered"] == .bool(true)
-            || outcomes.contains { $0["ax_emission_attempted"] == .bool(true) || $0["ax_outcome"] == .string("performed") }
+            || outcomes.contains { $0["ax_emission_attempted"] == .bool(true) || MacAXActOutcome.wasSent(.object($0)) }
     }
 
     private func driverCheckedResult(_ reply: MacControlResult, action: String, context: MacOperationContext) -> MacControlResult {
@@ -541,7 +541,7 @@ public actor MacControl: MacControlClient {
             }
             let named = !(body["app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty
                 || body["background"] == .bool(true)
-            let behind = named && body["require_front"] != .bool(true) && body["require_front_pid"] == nil
+            let behind = context.seat != nil || named && body["require_front"] != .bool(true)
             if !behind { try await PersonOnlyWindows.stepAsideForScreen(turn: turn) }
             return nil
         } catch let refusal as WakeAttentionRefusal {
@@ -617,7 +617,7 @@ public actor MacControl: MacControlClient {
         case "focus_app":   return try await handleFocusApp(body, turn: turn, context: context)
         case "quit_app":    return try await handleQuitApp(body, context: context)
         case "open_target": return try await handleOpenTarget(body, context: context)
-        case "spotlight":   return try await handleSpotlight(body)
+        case "spotlight":   return try await handleSpotlight(body, reach: turn.reach)
         case "shell":       return try await handleShell(body)
         case "look":
             return await context.holding(\.readDeadline, min(Date().addingTimeInterval(MacAXLimits.readSeconds), context.wallDate ?? .distantFuture)) {

@@ -30,6 +30,7 @@ public struct AgentBridgeCompletionRoute: Sendable, Equatable, Codable {
 
     public var hasRedeliveryOwner: Bool { self == .telegram || self == .slack || self == .ios }
     public var acceptsDurably: Bool { self == .telegram || self == .slack }
+    public var announcesItself: Bool { self == .telegram || self == .slack }
   }
 
   public let surface: String

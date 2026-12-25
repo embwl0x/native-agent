@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `AgentConversationExchange.swift` | Retain a contact exchange and its delivery evidence |
+// Blueprint: | `AgentConversationExchange.swift` | One contact exchange: what was sent, what came back, each by its words or by the transcript row that holds them, and its delivery evidence |
 
 public struct AgentConversationExchange: Codable, Sendable, Equatable {
     public var lifeID: String?
@@ -10,8 +10,13 @@ public struct AgentConversationExchange: Codable, Sendable, Equatable {
     var taskID: String?
     public var sentAt: Date
     var scopeSessionID: String?
+    var turn: String?
+    var ownWork: Bool?
     public var prompt: String?
     public var reply: String?
+    var promptRow: Said?
+    public var replyRow: Said?
+    var words: Words?
     public var resultID: UUID?
     public var partialReply: String?
     public var promptTruncated: Bool
@@ -24,9 +29,14 @@ public struct AgentConversationExchange: Codable, Sendable, Equatable {
     var deliveredAt: Date?
     var recipientEvidence: JSONValue?
     var replyEvidenceID: String?
+    var sentRow: AgentConversationSentRow?
     public var firstActivityAt: Date?
     public var approvalId: String?
     var replaces: String?
+    var personMessageID: String?
+    var left: Bool?
+    var heard: Bool?
+    var why: String?
 
     package init(id: String,
                  sentAt: Date,

@@ -1,19 +1,20 @@
 import Foundation
 import UserNotifications
 
-// Blueprint: | `DeviceEventIdentity.swift` | Stable cross-device notification/collapse identity and shared authenticated notification category construction |
+// Blueprint: | `DeviceEventIdentity.swift` | Stable cross-device notification/collapse identity and shared authenticated notification category construction, with what a locked screen says in place of the words |
 
 public func nativeAgentNotificationCategories(approvalCategory: String, messageCategory: String,
     approve: String, deny: String, reply: String, replyPlaceholder: String) -> Set<UNNotificationCategory> {
     let authenticated: UNNotificationActionOptions = [.foreground, .authenticationRequired]
-    let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply", options: authenticated,
+    let replyAction = UNTextInputNotificationAction(identifier: reply, title: "Reply", options: .authenticationRequired,
         textInputButtonTitle: "Send", textInputPlaceholder: replyPlaceholder)
     return [
         UNNotificationCategory(identifier: approvalCategory, actions: [
             UNNotificationAction(identifier: approve, title: "Approve", options: authenticated),
             UNNotificationAction(identifier: deny, title: "Decline", options: authenticated.union(.destructive)),
-        ], intentIdentifiers: [], options: []),
-        UNNotificationCategory(identifier: messageCategory, actions: [replyAction], intentIdentifiers: [], options: []),
+        ], intentIdentifiers: [], hiddenPreviewsBodyPlaceholder: "I have a question for you", options: []),
+        UNNotificationCategory(identifier: messageCategory, actions: [replyAction], intentIdentifiers: [],
+            hiddenPreviewsBodyPlaceholder: "I wrote to you", options: []),
     ]
 }
 

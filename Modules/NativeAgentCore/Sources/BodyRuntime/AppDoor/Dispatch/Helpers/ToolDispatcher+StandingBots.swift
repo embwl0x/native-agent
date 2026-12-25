@@ -29,16 +29,13 @@ extension ToolDispatcher {
                 progress.writeStarted = true
                 do { created = try definitions.create(candidate.bot) }
                 catch let error as ToolFailureError { throw botTimingError(error, schedule: args.settings.schedule) }
-                return try botDefinitionJSON(created,
-                    details: args.details ?? false, operation: "created",
-                    currentModel: currentModel,
-                    notes: candidate.notes)
+                return try botSaved(created, .created, details: args.details, currentModel: currentModel, notes: candidate.notes)
             case .update(let args):
                 recordBotCadenceShim(args.settings)
                 let candidate = try await botUpdateCandidate(args, definitions: definitions)
                 do { try botCheck(candidate.bot, definitions: definitions, schedule: args.settings.schedule) }
                 catch let error as ToolFailureError { throw botFieldsError(error) }
-                let notebook = try botNotebookEdit(args.settings, turn: turn, surface: surface)
+                let notebook = try botNotebookEdit(args.settings, turn: turn)
                 let currentModel: String?
                 if candidate.bot.modelPinned == true { currentModel = nil }
                 else { currentModel = try await ProviderRouter(dataRoot: dataRoot).modelForSurface().model }
@@ -50,25 +47,21 @@ extension ToolDispatcher {
                         throw botFieldsError(botTimingError(error, schedule: args.settings.schedule))
                     }
                 } else if let notebook { updated = try definitions.notebook(updated.id, notebook) }
-                return try botDefinitionJSON(updated,
-                    details: args.details ?? false, operation: "updated",
-                    currentModel: currentModel,
-                    notes: candidate.notes)
+                return try botSaved(updated, .updated, details: args.details, currentModel: currentModel,
+                                    notes: candidate.notes + [botNoteLong(args.settings.notebook)].compactMap { $0 })
             case .learn(let args):
-                return try standingBotLearn(turn: turn, surface: surface, args: args, definitions: definitions, progress: progress)
+                return try standingBotLearn(turn: turn, args: args, definitions: definitions, progress: progress)
             case .delete(let args):
-                let id = try botReference(args.id, definitions: definitions, dataRoot: dataRoot)
-                if try definitions.get(id).deleted == true {
-                    return .object(["status": .string("deleted"), "effects": .string("none"),
-                                    "detail": .string("It was already deleted; nothing changed.")])
+                let bot = try botReference(args.id, definitions: definitions, dataRoot: dataRoot)
+                if bot.deleted == true {
+                    return try DetailAnswer(detail: "It was already deleted; nothing changed.").answer(status: "deleted", ["effects": .string("none")])
                 }
                 progress.writeStarted = true
-                try definitions.delete(id)
-                return .object(["status": .string("deleted"), "detail": .string("The session and saved replies are kept.")])
+                try definitions.delete(bot.id)
+                return try DetailAnswer(detail: "The session and saved replies are kept.").answer(status: "deleted")
             case .pause(let args):
                 let paused = args.paused
-                let details = args.details ?? false
-                let bot = try definitions.get(botReference(args.id, definitions: definitions, dataRoot: dataRoot))
+                let bot = try botReference(args.id, definitions: definitions, dataRoot: dataRoot)
                 guard !bot.scheduleEnded else {
                     throw botArgumentError("This helper's automatic runs have ended.", field: "id",
                         accepted: "Use bot.update fields.until to extend the assignment. Direct messages and Run once remain available.")
@@ -81,13 +74,12 @@ extension ToolDispatcher {
                 if bot.modelPinned == true { currentModel = nil }
                 else { currentModel = try await ProviderRouter(dataRoot: dataRoot).modelForSurface().model }
                 progress.writeStarted = true
-                return try botDefinitionJSON(definitions.pause(bot.id, paused: paused),
-                    details: details, operation: paused ? "paused" : "resumed",
+                return try botSaved(definitions.pause(bot.id, paused: paused), paused ? .paused : .resumed, details: args.details,
                     currentModel: currentModel)
             case .list(let args):
                 return try await standingBotList(args: args, turn: turn, definitions: definitions, shelf: shelf)
             case .runOnce(let args):
-                let bot = try definitions.get(botReference(args.id, definitions: definitions, dataRoot: dataRoot))
+                let bot = try botReference(args.id, definitions: definitions, dataRoot: dataRoot)
                 let question = try args.question.map { try botString($0, field: "question") }
                 guard let standingBotRunEnqueue else {
                     return .object(["status": .string("failed"), "reason": .string("run_queue_unavailable"),
@@ -96,20 +88,23 @@ extension ToolDispatcher {
                 }
                 progress.writeStarted = true
                 let receipt = try standingBotRunEnqueue(bot.id, question, turn, invocation.botAncestry)
-                let request = receipt.runID.uuidString
-                return .object(["status": .string(receipt.accepted ? "queued" : "joined"), "id": .string(bot.id.uuidString),
-                    "requestId": .string(request),
-                    "read_with": .object(["action": .string("bot.reply"), "args": .object([
-                        "id": .string(request), "bot_id": .string(bot.id.uuidString)])]),
-                    "detail": .string("\(receipt.accepted ? "Queued" : "Joined") run \(request). Its result will be saved on the helper's shelf.")])
+                return try BotRun(run: receipt.runID, bot: bot.id).answer(status: receipt.accepted ? "queued" : "joined")
             case .shelfEntry(let args):
                 return try await standingBotShelfEntry(turn: turn, invocation: invocation, args: args, definitions: definitions, shelf: shelf,
                     surface: surface, progress: progress)
             case .shelfRead(let args):
-                if let read = try await standingBotContactRead(turn: turn, invocation: invocation, args: args, definitions: definitions) {
-                    return read
+                let selected: BotDefinition?
+                if let reference = args.id, let door = invocation.appDoor {
+                    switch try botCorrespondent(reference, definitions: definitions, dataRoot: dataRoot, showChoices: true) {
+                    case .helper(let bot): selected = bot
+                    case .contact(let contact):
+                        return try await standingBotContactRead(turn: turn, invocation: invocation, args: args,
+                            door: door, contact: contact, reference: reference)
+                    }
+                } else {
+                    selected = try args.id.map { try botReference($0, definitions: definitions, dataRoot: dataRoot, showChoices: true) }
                 }
-                return try standingBotShelfRead(turn: turn, args: args, definitions: definitions, shelf: shelf, progress: progress)
+                return try standingBotShelfRead(turn: turn, args: args, selected: selected, definitions: definitions, shelf: shelf, progress: progress)
             }
         } catch let error as BotRunAdmissionError {
             return .object(["status": .string("unavailable"), "reason": .string(error.rawValue),
@@ -148,110 +143,61 @@ extension ToolDispatcher {
 
     private func standingBotList(args: BotListArgs, turn: Turn, definitions: BotDefinitionStore, shelf: ShelfStore) async throws -> JSONValue {
         let details = args.details ?? false
-        let includeModels = args.includeModels ?? false
-        let selected = try args.id.map { try definitions.get(botReference($0, definitions: definitions, dataRoot: dataRoot)) }
-        let currentModel = try await ProviderRouter(dataRoot: dataRoot).modelForSurface().model
-        let byBot = try shelf.entriesByBot()
-        let iso = ISO8601DateFormatter()
-        var result: [String: JSONValue] = ["status": .string("ok"), "bots": .array(try (selected.map { [$0] } ?? definitions.list()).map { bot in
-            guard case .object(var row) = try botDefinitionJSON(bot, details: details, currentModel: currentModel) else {
-                throw StandingBotsError.invalidValue("bot")
-            }
-            var lastCheck: ShelfEntry?
-            var lastReply: Date?
-            var total = 0, completed = 0, partial = 0
-            for entry in byBot[bot.id] ?? [] {
-                if entry.asked == true {
-                    lastReply = max(lastReply ?? entry.runAt, entry.runAt)
-                    continue
-                }
-                total += 1
-                if entry.runtimeStatus == .completed { completed += 1 }
-                if entry.completedWithIncompleteCoverage { partial += 1 }
-                if lastCheck.map({ entry.runAt > $0.runAt }) ?? true { lastCheck = entry }
-            }
-            var checks: [String: JSONValue] = ["total": .int(Int64(total)), "completed": .int(Int64(completed))]
-            if partial > 0 { checks["completedWithIncompleteCoverage"] = .int(Int64(partial)) }
-            if let lastCheck {
-                row["lastRunAt"] = .string(iso.string(from: lastCheck.runAt))
-                checks["lastStatus"] = .string(lastCheck.runtimeStatus.rawValue)
-                checks["lastHealth"] = .string(lastCheck.runHealth.rawValue)
-                checks["lastCoverage"] = .string(lastCheck.coverageComplete.map { $0 ? "complete" : "partial" } ?? "unreported")
-            }
-            if let lastReply { row["lastReplyAt"] = .string(iso.string(from: lastReply)) }
-            row["checks"] = .object(checks)
-            if details, !turn.untrustedSteering, let notebook = bot.notebook { row["notebook"] = try botJSON(notebook) }
-            return .object(row)
-        })]
-        if includeModels { result["model_choices"] = try await ProviderRouter(dataRoot: dataRoot).botModelChoices() }
-        return .object(result)
+        let selected = try args.id.map { try botReference($0, definitions: definitions, dataRoot: dataRoot, showChoices: true) }
+        let read = try selected == nil ? definitions.read() : nil
+        let shown = selected.map { [$0] } ?? read?.definitions.filter { $0.deleted != true } ?? []
+        let currentModel: String?
+        if shown.contains(where: { $0.modelPinned != true }) {
+            currentModel = try await ProviderRouter(dataRoot: dataRoot).modelForSurface().model
+        } else { currentModel = nil }
+        let byBot = try shown.isEmpty ? [:] : shelf.entriesByBot()
+        let bots = shown.map { bot in
+            var entry = BotEntry(bot, details: details, currentModel: currentModel)
+            entry.stand(HelperStanding(byBot[bot.id] ?? [], assignment: bot.briefVersion))
+            if details, !turn.untrustedSteering, let notebook = bot.notebook { entry.open(notebook) }
+            return entry
+        }
+        let unread = read?.unread.map(\.uuidString).sorted() ?? []
+        var choices: [BotModelChoice]?
+        if args.includeModels == true {
+            choices = try await ProviderRouter(dataRoot: dataRoot).botModelChoices().arrayValue?.compactMap { BotModelChoice($0) }
+        }
+        return try BotList(bots: bots, unreadable: unread.isEmpty ? nil : unread,
+            unreadableNote: unread.isEmpty ? nil
+                : "These helpers still stand; their saved definitions do not read, so they do not run until one is repaired.",
+            modelChoices: choices).answer(status: "ok")
     }
 }
 
-private func botDefinitionJSON(_ bot: BotDefinition, details: Bool = false, operation: String? = nil, currentModel: String? = nil,
-    notes: [String] = []) throws -> JSONValue {
-    guard case .object(var fields) = try botJSON(bot) else { throw StandingBotsError.invalidValue("bot") }
-    if !details {
-        let visible: Set<String> = ["id", "name", "personality", "brief", "provider", "model", "modelPinned", "reasoningEffort", "fast",
-                                   "cadence", "automaticUntil", "paused", "budget", "eventTrigger", "notificationCondition", "briefAgentWhen"]
-        fields = fields.filter { visible.contains($0.key) }
+private enum BotSaved { case created, updated, paused, resumed }
+
+private func botSaved(_ bot: BotDefinition, _ change: BotSaved, details: Bool?, currentModel: String?, notes: [String] = []) throws -> JSONValue {
+    let detail: String
+    switch change {
+    case .created where !bot.hasAutomaticWork:
+        detail = "Saved on demand. Send a message or run once whenever needed."
+    case .created where bot.paused:
+        detail = """
+            Saved paused; this call did not run the helper. Scheduled turns stay paused until resumed with bot.pause paused false. Manual \
+            messages and run once remain available.
+            """
+    case .created:
+        detail = "Saved; this call did not run the helper. Send a message or run once when ready. Scheduled turns follow the saved timing."
+    case .updated where bot.scheduleEnded:
+        detail = "Saved. Automatic runs ended. Set fields.until to extend them. Direct messages and Run once still work."
+    case .updated:
+        detail = "Settings saved. The existing session and saved replies are preserved; this call did not start a run."
+    case .paused:
+        detail = """
+            Scheduled turns are paused. Any in-flight run is not cancelled. Manual messages and run once remain available; context and saved \
+            replies are preserved.
+            """
+    case .resumed:
+        detail = bot.cadence == .manual
+            ? "Unpaused with the same context and saved replies. Timing is manual, so no scheduled run was started."
+            : "Scheduled turns are enabled with the same context and saved replies. This call did not start a run."
     }
-    fields["status"] = .string("ok")
-    if !notes.isEmpty { fields["notes"] = .array(notes.map(JSONValue.string)) }
-    fields["model_selection"] = .string(bot.modelSelection(currentModel: currentModel))
-    fields["session_id"] = .string(bot.sessionID)
-    fields["daily_token_ceiling"] = bot.dailyTokenCeiling.map { .int(Int64($0)) } ?? .string("none")
-    fields["schedule"] = .string(StandingBotSchedule.describe(bot.cadence))
-    if case .cron = bot.cadence {
-        fields["mac_timezone"] = .string(TimeZone.current.identifier)
-        fields["timezone_detail"] = .string("Follows the Mac: \(TimeZone.current.identifier).")
-    }
-    let active = bot.eventTrigger != nil ? "on_event" : bot.cadence == .manual ? "manual" : "scheduled"
-    fields["scheduler_status"] = .string(bot.scheduleEnded ? "ended" : bot.paused ? "paused" : active)
-    let reference = JSONValue.string(bot.name)
-    var actions: [String: JSONValue] = [
-        "talk": .object(["tool": .string("agent_message"),
-            "input": .object(["agent": reference, "text": .string("<your message>")])]),
-        "open_reply": .object(["tool": .string("agent_read"), "input": .object(["agent": reference])]),
-        "run_once": .object(["tool": .string("bot_run_once"), "input": .object(["id": reference])]),
-    ]
-    if bot.canPause {
-        actions[bot.paused ? "resume" : "pause"] = .object(["tool": .string("bot_pause"),
-            "input": .object(["id": reference, "paused": .bool(!bot.paused)])])
-    }
-    fields["actions"] = .object(actions.mapValues(ToolNameAliases.appPointer))
-    if let operation {
-        fields["operation"] = .string(operation)
-        switch operation {
-        case "created" where !bot.hasAutomaticWork:
-            fields["detail"] = .string("Saved on demand. Send a message or run once whenever needed.")
-        case "created" where bot.paused:
-            fields["operation"] = .string("created")
-            fields["detail"] = .string("""
-                Saved paused; this call did not run the helper. Scheduled turns stay paused until resumed with bot_pause paused false. Manual \
-                messages and run once remain available.
-                """)
-        case "created":
-            fields["detail"] = .string(
-                "Saved; this call did not run the helper. Send a message or run once when ready. Scheduled turns follow the saved timing.")
-        case "updated" where bot.scheduleEnded:
-            fields["detail"] = .string("Saved. Automatic runs ended. Set fields.until to extend them. Direct messages and Run once still work.")
-        case "paused":
-            fields["detail"] = .string("""
-                Scheduled turns are paused. Any in-flight run is not cancelled. Manual messages and run once remain available; context and saved \
-                replies are preserved.
-                """)
-        case "resumed":
-            fields["detail"] = .string(bot.cadence == .manual
-                ? "Unpaused with the same context and saved replies. Timing is manual, so no scheduled run was started."
-                : "Scheduled turns are enabled with the same context and saved replies. This call did not start a run.")
-        default:
-            fields["detail"] = .string("Settings saved. The existing session and saved replies are preserved; this call did not start a run.")
-        }
-    }
-    fields.removeValue(forKey: "sources")
-    fields.removeValue(forKey: "notebook")
-    return .object(fields)
+    return try BotEntry(bot, details: details ?? false, currentModel: currentModel, detail: detail, notes: notes).answer(status: "ok")
 }
 
 final class BotCallProgress {

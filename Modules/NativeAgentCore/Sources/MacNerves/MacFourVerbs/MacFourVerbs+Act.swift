@@ -115,28 +115,17 @@ extension MacFourVerbs {
                 } onCancel: { binding.cancel() }
             }
             let sent = steps.isEmpty ? SentInput() : nil
-            let serialReply = await self.holdingActSerial(sent: sent, context: context) { context in
-                let acted = await self.actHoldingSerial(verb: rawVerb, target: target, text: text, mode: mode, to: destination,
+            let serialReply = await self.holdingActSerial(sent: sent, turn: turn, context: context) { context in
+                await self.actHoldingSerial(verb: rawVerb, target: target, text: text, mode: mode, to: destination,
                     toApp: destinationApp, seconds: seconds, repeat: requestedRepeat, interval: interval, holding: holding, button: button,
                     scrollAmount: scrollAmount, app: app, window: window, front: front, steps: steps, again: again, place: place, turn: turn,
                     context: context)
-                return await settle {
-                    let failures = await MacAppMapStore.shared.flush()
-                    guard !failures.isEmpty else { return acted }
-                    var detail = acted.detail
-                    detail["app_map_saved"] = .bool(false)
-                    detail["app_map_persistence_errors"] = .object(failures.mapValues(JSONValue.string))
-                    let errors = failures.keys.sorted().compactMap { failures[$0] }.joined(separator: "; ")
-                    return MacFourVerbsReply(ok: acted.ok, text: acted.text + "\nApp-map changes were not saved: " + errors, detail: detail)
-                }
             }
             guard let serialReply else { return .init(ok: false, text: "The action was cancelled before it started.", detail: ["error": .string("cancelled")]) }
-            return sent?.describing(serialReply) ?? serialReply
+            return serialReply
         }()
         if let refusal = context.driver?.takeAppActRefusal() {
-            var detail = refusal.fields
-            detail["foreground_readback"] = reply.detail["foreground_readback"]
-            return MacFourVerbsReply(ok: false, text: refusal.message, detail: detail)
+            return MacFourVerbsReply(ok: false, text: refusal.message, detail: refusal.fields)
         }
         return reply
     }
@@ -147,7 +136,8 @@ extension MacFourVerbs {
         do { try await MacControlOperationStore(dataRoot: context.dataRoot).settleBySight(operationId: operationId) }
         catch {
             var detail = reply.detail
-            detail["operation_record_error"] = .string(error.localizedDescription)
+            detail["operation_record_error"] = .string([Self.string(detail["operation_record_error"]), error.localizedDescription]
+                .compactMap { $0 }.joined(separator: "; "))
             return MacFourVerbsReply(ok: reply.ok, text: reply.text, detail: detail)
         }
         return reply
@@ -181,7 +171,7 @@ extension MacFourVerbs {
         }
         let savedID = open.flatMap { ActFlow.implicit(in: Flow.landed($0)).image }
         var imageApp: String?
-        if app == nil, let first = steps.first?.place {
+        if app == nil, window == nil, let first = steps.first?.place {
             func owner(_ id: String?) -> String? {
                 id.flatMap { MacImageFrames.app(at: MacImagePlace(image: $0, at: first.at), turn: turn) }
             }
@@ -197,24 +187,26 @@ extension MacFourVerbs {
                 }
             }
         }
-        let anchor = (continuation?.app?.bundleIdentifier ?? continuation?.app?.name ?? app ?? imageApp)
+        let named = (continuation?.app?.bundleIdentifier ?? continuation?.app?.name ?? app ?? imageApp)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .flatMap { $0.isEmpty ? nil : $0 }
+        let anchor = named ?? (window == nil ? nil : MacKeyFront.app().flatMap { $0.bundleIdentifier ?? $0.localizedName })
+        guard anchor != nil || window == nil else {
+            return .init(ok: false, text: "I can't tell which app is in front, so I can't look for that window. Nothing was sent.",
+                detail: ["error": .string("front_unknown"), "effects": .string("none")])
+        }
         let batchFront: (pid: Int32, bundleIdentifier: String?)?
         if anchor == nil, !steps.isEmpty {
-            guard let foreground = MacKeyFront.app(), foreground.processIdentifier > 0 else {
+            guard let foreground = MacKeyFront.app(), foreground.pid > 0 else {
                 return .init(ok: false, text: "I can't identify the foreground app for this batch. No steps ran.",
                     detail: ["error": .string("front_unknown"), "effects": .string("none")])
             }
-            batchFront = (foreground.processIdentifier, foreground.bundleIdentifier)
+            batchFront = (foreground.pid, foreground.bundleIdentifier)
         } else {
             batchFront = nil
         }
-        let mayRaise = front || (PersonOnlyWindows.isShowing && context.nativeSurfaceApp == nil)
         var flow: ActFlow?
-        var dropsFlow: (() -> Void)?
-        if let root = flowRoot, let session = flowSession {
-            let scope = Self.actFlowScope(session)
+        if !steps.isEmpty, flowRoot != nil, flowSession != nil {
             do {
                 flow = ActFlow(digests: try Self.actStepDigests(steps, app: anchor ?? batchFront?.bundleIdentifier))
             } catch {
@@ -225,8 +217,6 @@ extension MacFourVerbs {
             if let open, flow?.continues(Flow.landed(open)) == true {
                 flow?.landed = Flow.landed(open)
                 flow?.at = open.updatedAt ?? open.at
-            } else {
-                dropsFlow = { Flow.dropped(root, scope: scope) }
             }
         }
         var heldImages = context.batchImages
@@ -240,19 +230,6 @@ extension MacFourVerbs {
             flow?.implicitImageID = heldImages?[""]?.id
         }
         let context = context.with(\.batchImages, heldImages)
-        let bare = steps.indices.filter { steps[$0].handle != nil && steps[$0].frameID == nil }
-        if !bare.isEmpty {
-            let window = ActFlow.windowKey(context.batchFrames?[""])
-            if let stopped = flow, !stopped.landed.isEmpty, bare.contains(where: { !stopped.kept($0) }),
-               window == nil || window != ActFlow.implicit(in: stopped.landed).window {
-                return .init(ok: false,
-                    text: "The latest look is not of the window this stopped batch was acting on, so no step ran. Look at that window "
-                        + "and send the remaining steps, or use again:true to run them all again.",
-                    detail: ["error": .string(MacLookFrameStore.ResolveFailure.staleFrame.rawValue), "effects": .string("none"),
-                             "requested_events_emitted": .int(0), "steps_completed": .int(0), "steps_total": .int(Int64(steps.count))])
-            }
-            flow?.implicitWindow = window
-        }
         for (index, step) in steps.enumerated() where flow?.kept(index) != true {
             let missing: (code: String, what: String)? = if step.handle != nil, context.batchFrames?[step.frameID ?? ""] == nil {
                 (code: (step.frameID == nil ? MacLookFrameStore.ResolveFailure.noFrame : .staleFrame).rawValue,
@@ -267,79 +244,69 @@ extension MacFourVerbs {
                 detail: ["error": .string(missing.code), "effects": .string("none"), "requested_events_emitted": .int(0),
                          "failed_step": .int(Int64(index + 1)), "steps_completed": .int(0), "steps_total": .int(Int64(steps.count))])
         }
-        dropsFlow?()
-        let run: ([MacActStep], String?, FrontExpectation?, Sighting?) async -> MacFourVerbsReply = { steps, anchorApp, expect, seen in
-            await context.holding(\.requiredFrontPid, expect?.pid) { context in await context.holding(\.foregroundRequested, mayRaise) { context in
-                return await self.judgingAct(pid: expect?.pid ?? seen?.pid, turn: turn, context: context) {
+        for (index, step) in (steps.isEmpty ? [MacActStep(verb: rawVerb, target: target)] : steps).enumerated() where !step.waitsOnly {
+            guard let bad = Self.unknownVerb(step.verb, target: step.target) else { continue }
+            guard !steps.isEmpty else { return bad }
+            return .init(ok: false, text: "Step \(index + 1): " + bad.text,
+                detail: bad.detail.merging(["failed_step": .int(Int64(index + 1)), "steps_completed": .int(0)]) { _, new in new })
+        }
+        let run: (String?, SeatExpectation?, Sighting?, MacOperationContext) async -> MacFourVerbsReply = { anchorApp, expect, seen, context in
+            let pid = expect?.pid ?? seen?.pid
+            var flow = flow
+            if !steps.isEmpty, let stopped = flow {
+                let key = ActFlow.windowKey(context)
+                let mismatched = steps.contains { step in
+                    guard step.handle != nil, let frame = context.batchFrames?[step.frameID ?? ""] else { return false }
+                    guard let held = frame.windowIdentity, let native = held.nativeWindow else { return true }
+                    return native != context.seat?.element || !held.holdsDocument(context: context)
+                }
+                if mismatched {
+                    return .init(ok: false, text: "A handle belongs to a different window or document. No steps ran.",
+                        detail: ["error": .string("sighted_window_changed"), "effects": .string("none")])
+                }
+                if !stopped.landed.isEmpty, key == nil || key != ActFlow.implicit(in: stopped.landed).window {
+                    return .init(ok: false, text: "I can't confirm this is the stopped batch's document. No steps ran. Check what remains or use again:true to start over.",
+                        detail: ["error": .string("continuation_target_mismatch"), "effects": .string("none"), "steps_completed": .int(0)])
+                }
+                flow?.implicitWindow = key
+            }
+            return await self.answering(pid: pid, spare: Self.maximumActSteps - max(1, steps.count), context: context) { context in
+                await self.judgingAct(pid: pid, admitted: context.actWindow ?? seen?.window, turn: turn, context: context) {
                     if !steps.isEmpty {
                         return await self.actSteps(steps, app: anchorApp, expect: expect, seen: seen, flow: flow, turn: turn, context: context)
                     }
-                    return await self.actCore(
+                    let reply = await self.actCore(
                         verb: rawVerb, target: target, text: text, mode: mode, to: destination, toApp: destinationApp,
                         seconds: seconds, repeat: requestedRepeat, interval: interval, holding: holding,
-                        button: button, scrollAmount: scrollAmount, app: anchorApp, window: window, expect: expect, seen: seen, place: place,
+                        button: button, scrollAmount: scrollAmount, app: anchorApp, expect: expect, seen: seen, place: place,
                         turn: turn, context: context)
+                    self.dropStoppedBatch(after: reply)
+                    return reply
                 }
-            } }
-        }
-        guard let anchor else {
-            let front = batchFront?.pid ?? (context.actAfter == nil ? nil : MacKeyFront.app()?.processIdentifier)
-            let expect: FrontExpectation? = front.map { ($0, nil) }
-            return Self.withUncertainActionOutcome(await run(steps, nil, expect, nil))
-        }
-        let missBefore: ([MacActStep], Sighting?) async -> MacFourVerbsReply? = { steps, seen in
-            for (index, step) in (steps.isEmpty ? [MacActStep(verb: rawVerb, target: target)] : steps).enumerated() where steps.isEmpty || !step.waitsOnly {
-                guard let bad = Self.unknownVerb(step.verb, target: step.target) else { continue }
-                guard !steps.isEmpty else { return bad }
-                return MacFourVerbsReply(
-                    ok: false, text: "Step \(index + 1): " + bad.text,
-                    detail: bad.detail.merging(["failed_step": .int(Int64(index + 1)), "steps_completed": .int(0)]) { _, new in new }
-                )
             }
-            guard let seen else { return nil }
-            guard !steps.isEmpty else { return await self.missBeforeRaise(verb: rawVerb, target: target, in: seen, turn: turn, context: context) }
-            guard let at = steps.indices.first(where: { flow?.kept($0) != true }) else { return nil }
-            let first = steps[at]
-            if first.handle != nil || first.place != nil || first.waitsOnly { return nil }
-            if let kept = steps.indices.last(where: { flow?.kept($0) == true }), steps[kept].until != nil { return nil }
-            if first.target.hasSuffix("?"), first.target.count > 1 { return nil }
-            guard let miss = await self.missBeforeRaise(verb: first.verb, target: first.target, in: seen, turn: turn, context: context) else { return nil }
-            let reason = Self.string(miss.detail["error"]) ?? "no_match"
-            return MacFourVerbsReply(
-                ok: false,
-                text: Self.keptLine(flow) + "Stopped at step \(at + 1) of \(steps.count) (\(reason))\(at + 1 < steps.count ? "; the rest were not run" : "").\n" + miss.text,
-                detail: miss.detail.merging([
-                    "failed_step": .int(Int64(at + 1)), "steps_completed": .int(Int64(at)), "steps_total": .int(Int64(steps.count)),
-                ]) { _, new in new }
-            )
         }
-        let first = steps.first ?? MacActStep(verb: rawVerb, target: target)
-        let menuOrKey = Self.isMenuPath(first.target) || Self.parseVerb(first.verb).0 == "key" || Self.pressMeansKey(first.target)
+        let verbs = steps.isEmpty ? [rawVerb] : steps.filter { !$0.waitsOnly }.map(\.verb)
+        let looking = verbs.allSatisfy { Self.parseVerb($0).0 == "scroll" }
+        guard let anchor else {
+            guard let front = batchFront?.pid ?? MacKeyFront.app()?.pid, !PersonOnlyWindows.isOwnProcess(front) else {
+                return await run(nil, batchFront.map { ($0.pid, nil) }, nil, context)
+            }
+            return await seated(pid: front, named: false, looking: looking, turn: turn, context: context) { context in
+                await run(nil, (front, nil), nil, context)
+            }
+        }
+        if window == nil, context.actWindow == nil, MacDockItems.answers(to: anchor) { return await run(anchor, nil, nil, context) }
+        let first = steps.first ?? MacActStep(verb: rawVerb, target: target, place: place)
+        let needsWindow = first.place == nil && !Self.isMenuPath(first.target) && Self.parseVerb(first.verb).0 != "key" && !Self.pressMeansKey(first.target)
         let opening: (() async -> AppOpening)? = flow?.landed.isEmpty == false ? nil
             : { await self.openApplication(anchor, turn: turn, context: context) }
-        var reply = await actBroughtForward(
-            app: anchor, window: window, seek: steps.first?.target ?? target, menuOrKey: menuOrKey, raise: mayRaise, open: opening,
-            missBefore: { await missBefore(steps, $0) },
-            inBack: { await run(steps, $0, nil, $1) }
-        , turn: turn, context: context) { await run(steps, nil, $0, $1) }
-        if front, steps.isEmpty, reply.ok {
-            let lines = reply.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            reply = MacFourVerbsReply(ok: true, text: ([String(lines[0]), Self.oneCallNudge] + lines.dropFirst().map(String.init))
-                .joined(separator: "\n"), detail: reply.detail)
+        let reply = await actOnApp(
+            anchor, window: window, seek: first.target, needsWindow: needsWindow, front: front, looking: looking, open: opening,
+            turn: turn, context: context) { await run(nil, $0, $1, $2) }
+        if steps.isEmpty, mode == .replace, reply.detail["status"] == .string("in_process_route") {
+            return Self.ownAppRoute(verb: rawVerb, target: target, text: text)
         }
-        if !mayRaise, menuOrKey, Self.windowlessApp(reply.detail) {
-            let reason = "\(anchor) has no window, so its menu bar or keys need it in front"
-            reply = MacFourVerbsReply(
-                ok: false,
-                text: "I need the screen because " + reason + ". Nothing came to the front. "
-                    + "Only use front:true when the task explicitly asks to bring \(anchor) forward.\n" + reply.text,
-                detail: reply.detail.merging([
-                    "error": .string("needs_front"), "status": .string("needs_front"),
-                    "needs_front_reason": .string(reason), "owner_front_changed": .bool(false),
-                ]) { _, new in new }
-            )
-        }
-        return Self.withUncertainActionOutcome(reply)
+        return reply
     }
 
     final class KeyBurst: Sendable {
@@ -413,8 +380,7 @@ extension MacFourVerbs {
         button: String?,
         scrollAmount: Int?,
         app: String?,
-        window: String?,
-        expect: FrontExpectation?,
+        expect: SeatExpectation?,
         seen: Sighting?,
         place: MacImagePlace?,
         turn: Turn, context: MacOperationContext
@@ -434,14 +400,14 @@ extension MacFourVerbs {
             : Self.maximumActRepeats
         let attempts = min(accepted, durationBound)
         let carry = SightCarry()
-        carry.last = seen ?? (window == nil ? turn.macActSight?.remove() : nil)
+        carry.last = seen ?? turn.macActSight?.remove()
         let context = context.with(\.actSight, carry)
         if attempts == 1 {
             return await actOnce(
                 verb: rawVerb, target: target, text: text, mode: mode,
                 to: destination, toApp: destinationApp, seconds: seconds,
                 holding: holding, button: button, scrollAmount: scrollAmount,
-                attention: nil, app: app, window: window, expect: expect, carry: carry, place: place
+                attention: nil, app: app, expect: expect, carry: carry, place: place
             , turn: turn, context: context)
         }
 
@@ -493,7 +459,6 @@ extension MacFourVerbs {
                 scrollAmount: scrollAmount,
                 attention: attention,
                 app: app,
-                window: window,
                 expect: expect,
                 carry: carry
             , turn: turn, context: burstContext), context: burstContext)
@@ -502,12 +467,10 @@ extension MacFourVerbs {
             emitted += Self.int(reply.detail["requested_events_emitted"]) ?? Self.int(reply.detail["posted_events"]) ?? 0
             let outcomes = Self.array(reply.detail["ax_outcomes"]).map(Self.object)
             axDelivered = axDelivered || Self.bool(reply.detail["ax_delivered"]) == true
-                || Self.string(reply.detail["ax_outcome"]) == "performed"
-                || outcomes.contains { Self.string($0["ax_outcome"]) == "performed" }
+                || ([.object(reply.detail)] + outcomes.map(JSONValue.object)).contains(where: MacAXActOutcome.wasSent)
             axAttempted = axAttempted || Self.bool(reply.detail["ax_emission_attempted"]) == true
                 || outcomes.contains { Self.bool($0["ax_emission_attempted"]) == true }
             guard reply.ok else { break }
-            burstContext.actReadRetry = nil
             completed += 1
             if Self.string(reply.detail["verification"]) == MotorVerificationState.satisfied.rawValue {
                 visiblyVerified += 1
@@ -527,20 +490,19 @@ extension MacFourVerbs {
         }
         if let keyBurst, keyBurst.initial != nil, let reply = finalReply,
            emitted > 0 || Self.worldChangedRefusals.contains(Self.string(reply.detail["error"]) ?? "")
-               || reply.detail["error"] == .string("front_changed") || reply.detail["error"] == .string("owner_changed_apps")
                || Self.string(reply.detail["error"])?.hasPrefix("scene_changed:") == true,
            !Task.isCancelled, !context.expired,
            Self.string(reply.detail["error"])?.hasPrefix("human_takeover:") != true, reply.detail["error"] != .string(MacControl.personActive),
-           context.driver?.allowsEmission(context: context) != false {
+           context.driver?.allowsInput(context: context) != false {
             let before = keyBurst.before
             let capture = MacSightCaptureBinding(frameID: UUID().uuidString)
             let after = await sight(part: nil, observed: capture, turn: turn,
                 context: context.with(\.observingActResult, true))
             if completed == requested, reply.ok, let expected = keyBurst.expectedText,
                case .seen(let seen) = after, let before, let focus = before.inputFocus, let pid = before.pid,
-               seen.isFront, seen.pid == pid, seen.inputFocus == focus, !seen.focusSecure,
-               seen.window?.document == before.window?.document, let path = seen.focusPath,
-               !Task.isCancelled, !context.expired, context.driver?.allowsEmission(context: context) != false,
+               seen.pid == pid, seen.inputFocus == focus, !seen.focusSecure,
+               before.window.map({ $0.holds(seen.window?.document) }) ?? (seen.window?.document == nil), let path = seen.focusPath,
+               !Task.isCancelled, !context.expired, context.driver?.allowsInput(context: context) != false,
                let editor = capture.editorValue(at: path, confirming: expected, context: context), editor.shown,
                editor.native == focus.element {
                 insertionVerified = true
@@ -554,8 +516,8 @@ extension MacFourVerbs {
                 detail["observed_after"] = .bool(true)
                 let saw = Self.saw(before: before, after: seen)
                 detail["saw"] = .string(saw.rawValue)
-                if completed == attempts, Self.judgedBySight(&detail, saw: saw).acted { sighted = completed }
-                text = " " + Self.sawWords(saw, after: seen, confirmed: insertionVerified || Self.hasMechanicalEvidence(detail)) + "\n" + seen.render
+                if completed == attempts, Self.judgedBySight(&detail, saw: saw) { sighted = completed }
+                text = "\n" + seen.render
             case .blind(let failure):
                 detail["observed_after"] = .bool(false)
                 text = "\n" + failure.text
@@ -600,7 +562,7 @@ extension MacFourVerbs {
         detail["repeat_runtime_limited"] = .bool(runtimeLimited)
         if let holding { detail["holding"] = .string(holding) }
         if let button { detail["button"] = .string(button) }
-        let insertionNote = "The focused editor's complete text matches the insertion from the whole key burst."
+        let insertionNote = "The field holds exactly what the keys typed."
         if insertionVerified {
             detail.merge(MacActClosedLoop.ActClassification(status: "acted", note: insertionNote).receipt) { _, new in new }
             detail["repeat_visibly_verified"] = nil
@@ -636,11 +598,11 @@ extension MacFourVerbs {
         } else if completed == 0 {
             proof = "No attempt completed."
         } else if visiblyVerified == completed {
-            proof = "Every completed attempt had effect readback."
+            proof = "Every completed attempt showed its effect."
         } else if completed == attempts, sighted == completed {
             proof = ""
         } else {
-            proof = "\(visiblyVerified) had effect readback; \(completed - visiblyVerified) remained unverified."
+            proof = "\(visiblyVerified) showed their effect; \(completed - visiblyVerified) are not known to have worked."
         }
         let lead: String
         if completed == attempts {
@@ -671,27 +633,15 @@ extension MacFourVerbs {
             || (!noEffects && state.map({ ["started", "cancel_requested", "outcome_unknown", "timed_out", "failed"].contains($0) }) == true))
     }
 
-    private static func withUncertainActionOutcome(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
-        guard outcomeUnknown(reply), reply.detail["error"] != .string("after_predicate_mismatch"),
-              reply.detail["error"] != .string("until_not_seen") || !array(reply.detail["unverified_steps"]).isEmpty else { return reply }
-        let note = uncertainOutcomeNote
-        return MacFourVerbsReply(
-            ok: false,
-            text: reply.text.hasSuffix(note) ? reply.text : reply.text + "\n" + note,
-            detail: reply.detail
-        )
-    }
-
-    static let uncertainOutcomeNote = "Outcome unknown — inspect the affected app before another action."
-    static let worldChangedRefusals: Set<String> = ["window_drifted", "stale_frame", "front_raise_failed", "front_window_changed",
-        "needs_front", "window_not_key", "focus_moved", "target_point_obstructed", "unknown_image"]
+    static let worldChangedRefusals: Set<String> = ["window_drifted", "stale_frame", "front_window_changed", "window_not_key",
+        "focus_moved", "target_point_obstructed", "unknown_image"]
 
     public static func establishingWhereInputWentOut(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
         guard !reply.ok, let code = string(reply.detail["error"]), worldChangedRefusals.contains(code),
               inputLeftTheHand(reply) || bool(reply.detail["ax_delivered"]) == true || bool(reply.detail["ax_emission_attempted"]) == true
         else { return reply }
         return MacFourVerbsReply(ok: false, text: reply.text
-            + "\nInput already went out before this stopped, and it was not sent again; establish the current state before acting again.",
+            + "\nInput already went out before this stopped, and it was not sent again.",
             detail: reply.detail)
     }
     public static func inputWentOut(_ reply: MacFourVerbsReply) -> Bool {

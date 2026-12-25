@@ -32,13 +32,9 @@ public struct ResearchFetchRecord: Sendable, Equatable {
             "url": .string(url),
             "text": .string(text),
             "createdAt": .string(createdAt),
-            "untrusted_remote_data": .bool(!text.isEmpty || title != nil),
         ]
         if let coverage { fields["coverage"] = coverage }
         fields["title"] = title.map(JSONValue.string)
-        if !text.isEmpty || title != nil {
-            fields["agent"] = .string("web")
-        }
         if let sourceReceipt { fields["source_receipt"] = sourceReceipt }
         fields.merge(verdict) { _, verdict in verdict }
         return .object(fields)

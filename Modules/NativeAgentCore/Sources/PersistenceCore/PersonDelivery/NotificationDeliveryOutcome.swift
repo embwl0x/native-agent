@@ -1,9 +1,11 @@
 import Foundation
-// Blueprint: | `NotificationDeliveryOutcome.swift` | One door's delivery or quiet-hours deferral; recorded intent is not transport acceptance |
+import NativeAgentShared
+// Blueprint: | `NotificationDeliveryOutcome.swift` | One door's delivery, its quiet-hours deferral or its wait for the user to leave without knowing; recorded intent is not transport acceptance |
 
 public enum NotificationDeliveryOutcome: Codable, Sendable, Equatable {
     case delivered
     case deferred(until: Date)
+    case waiting
     case notDelivered(reason: String)
     case suppressed(preference: String)
     case unknown(sent: Bool, reason: String)
@@ -11,13 +13,13 @@ public enum NotificationDeliveryOutcome: Codable, Sendable, Equatable {
     public var settled: Bool {
         switch self {
         case .delivered, .suppressed: return true
-        case .deferred, .notDelivered, .unknown: return false
+        case .deferred, .waiting, .notDelivered, .unknown: return false
         }
     }
 
     public var deferredFields: [String: JSONValue]? {
         guard case .deferred(let until) = self else { return nil }
-        let time = ISO8601DateFormatter().string(from: until)
+        let time = NativeTimestampFormat.plainZulu(until)
         return [
             "status": .string("held"), "delivery": .string("deferred"), "ok": .bool(true),
             "effects": .string("occurred"), "recorded": .bool(true), "delivered": .bool(false), "posted": .bool(false),

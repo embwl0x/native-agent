@@ -1,11 +1,12 @@
 import SenseCore
 import Foundation
-import CryptoKit
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import Darwin
-// Blueprint: | `FileSystemActions+DirectoryInventory.swift` | File metadata and bounded directory inventory |
+import Synchronization
+// Blueprint: | `FileSystemActions+DirectoryInventory.swift` | Descriptor-relative directory reads and turn-held ordered listings, including filtered home searches |
 extension FileSystemActions {
     static func fileInfo(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
         let rawPath = input["path"]?.stringValue ?? ""
@@ -34,9 +35,8 @@ extension FileSystemActions {
             }
             let type = metadata.st_mode & mode_t(S_IFMT)
             let modified = Date(timeIntervalSince1970: Double(metadata.st_mtimespec.tv_sec) + Double(metadata.st_mtimespec.tv_nsec) / 1e9)
-            return .object(["name": .string(resolved.lastPathComponent), "directory": .bool(type == mode_t(S_IFDIR)),
-                "regular": .bool(type == mode_t(S_IFREG)), "size": .int(metadata.st_size),
-                "modified": .string(ISO8601DateFormatter().string(from: modified))])
+            return told(FileEntry(resolved, isDirectory: type == mode_t(S_IFDIR), sizeBytes: metadata.st_size,
+                modifiedAt: NativeTimestampFormat.plainZulu(modified), regular: type == mode_t(S_IFREG)))
         } catch let failure as VerifiedPath.Failure { return errResult(failure.message, code: failure.code, path: resolved) }
         catch { return errResult(error.localizedDescription, code: "read_failed") }
     }
@@ -47,37 +47,124 @@ extension FileSystemActions {
         case .admitted(let admitted): request = admitted
         case .refused(let refusal): return refusal
         }
-        let resolved = request.resolved
-        var entries: [Entry] = []
-        var namesComplete = true
-        let directoryFD: Int32
-        do { directoryFD = try VerifiedPath.open(resolved, flags: O_RDONLY | O_DIRECTORY) }
-        catch let failure as VerifiedPath.Failure { return errResult(failure.message, code: failure.code, path: resolved) }
-        catch { return errResult("could not open directory") }
-        guard let directory = unsafe fdopendir(directoryFD) else {
-            let code = errno
-            close(directoryFD)
-            return errResult(unsafe String(cString: strerror(code)))
-        }
-        defer { unsafe closedir(directory) }
-        var beforeStat = stat()
-        if let refusal = unsafe readDirectoryEntries(directory, request: request, ctx: ctx, beforeStat: &beforeStat,
-            entries: &entries, namesComplete: &namesComplete) {
-            return refusal
-        }
-        return unsafe directoryListingReceipt(entries: &entries, namesComplete: namesComplete, directory: directory, beforeStat: beforeStat, request: request)
+        do { return try directoryListing(request, ctx) }
+        catch { return errResult(error.message, code: error.code, path: request.resolved) }
     }
 
-    private struct DirectoryListingRequest {
+    static func walkDirectory<Value>(_ folder: URL, visit: (Int32, String, UInt8) -> Bool,
+        finish: (Int32, stat) -> Value) throws(FileReadFailure) -> Value {
+        try scan(openDirectory(folder), device: nil, visit: { fd, name, type, _ in visit(fd, name, type) }, finish: finish)
+    }
+
+    private static func openDirectory(_ folder: URL) throws(FileReadFailure) -> Int32 {
+        if Task.isCancelled { throw stoppedSearch }
+        do { return try VerifiedPath.open(folder, flags: O_RDONLY | O_DIRECTORY) }
+        catch let failure as VerifiedPath.Failure { throw FileReadFailure(message: failure.message, code: failure.code) }
+        catch { throw FileReadFailure(message: error.localizedDescription, code: "read_failed") }
+    }
+
+    private static func scan<Value>(_ fd: Int32, device: dev_t?, visit: (Int32, String, UInt8, dev_t) -> Bool,
+        finish: (Int32, stat) -> Value) throws(FileReadFailure) -> Value {
+        guard let directory = unsafe fdopendir(fd) else {
+            let code = errno
+            close(fd)
+            throw FileReadFailure(message: unsafe String(cString: strerror(code)), code: "read_failed")
+        }
+        defer { unsafe closedir(directory) }
+        var before = stat()
+        guard unsafe fstat(fd, &before) == 0 else {
+            throw FileReadFailure(message: unsafe String(cString: strerror(errno)), code: "read_failed")
+        }
+        if let device, before.st_dev != device {
+            throw FileReadFailure(message: "I left another volume out of this search.", code: "other_volume")
+        }
+        while true {
+            if Task.isCancelled { throw stoppedSearch }
+            errno = 0
+            guard let pointer = unsafe readdir(directory) else {
+                guard errno == 0 else { throw FileReadFailure(message: unsafe String(cString: strerror(errno)), code: "read_failed") }
+                break
+            }
+            let name = unsafe withUnsafePointer(to: &pointer.pointee.d_name) { tuplePointer in
+                unsafe tuplePointer.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { unsafe String(validatingCString: $0) }
+            }
+            guard let name else { throw FileReadFailure(message: "I couldn't read a file name as UTF-8.", code: "read_failed") }
+            guard name != ".", name != ".." else { continue }
+            if !visit(fd, name, unsafe pointer.pointee.d_type, before.st_dev) { break }
+        }
+        return finish(fd, before)
+    }
+
+    static let stoppedSearch = FileReadFailure(message: "I stopped reading the folder.", code: "cancelled")
+
+    package static let recursiveListingRule = "Search a tree including ~, except /. Give name_contains or pictures:true. No size sort."
+
+    fileprivate struct DirectoryListingRequest: Sendable {
         let resolved: URL
         let maxEntries: Int
-        let offset: Int
+        let after: String
         let nameContains: String
         let sort: String
         let budget: Int
         let deadline: ContinuousClock.Instant
         let caseSensitive: Bool
-        let expectedSnapshot: String
+        let recursive: Bool
+        let pictures: Bool
+        let needle: String?
+        let locale = Locale(identifier: "en_US_POSIX")
+
+        func matches(_ name: String, type: UInt8) -> Bool {
+            if pictures {
+                let bytes = name.utf8
+                guard type == UInt8(DT_REG), let dot = bytes.lastIndex(of: 46), dot != bytes.startIndex else { return false }
+                let ext = String(decoding: bytes[bytes.index(after: dot)...], as: UTF8.self)
+                guard VerifiedImageRead.imageMIME(forExtension: ext) != nil else { return false }
+            }
+            if nameContains.isEmpty { return true }
+            if let needle, name.utf8.allSatisfy({ $0 < 128 }) {
+                return (caseSensitive ? name : name.lowercased()).contains(needle)
+            }
+            return name.range(of: nameContains, options: caseSensitive ? [.literal] : [.literal, .caseInsensitive], locale: locale) != nil
+        }
+
+        func sameSearch(_ other: Self) -> Bool {
+            resolved.path.utf8.elementsEqual(other.resolved.path.utf8) && nameContains.utf8.elementsEqual(other.nameContains.utf8)
+                && caseSensitive == other.caseSensitive && sort == other.sort && recursive == other.recursive && pictures == other.pictures
+        }
+    }
+
+    fileprivate struct Listing: Sendable {
+        var matches: [Entry] = []
+        var visible = 0
+        var gaps: [String] = []
+        let observed = NativeTimestampFormat.plainZulu(Date())
+    }
+
+    package final class Listings: TurnPart, Sendable {
+        package static let unset: Listings? = nil
+        package let turnID: String
+        fileprivate typealias Reader = @Sendable (Turn, String) -> Bool
+        fileprivate let bind: @Sendable (Turn, String) -> Reader?
+        fileprivate struct Held: Sendable {
+            let request: DirectoryListingRequest
+            let listing: Listing
+            let access: [String: JSONValue]
+            let reader: Reader
+        }
+        fileprivate let held = Mutex<[String: Held]?>([:])
+
+        package init<Scope: Sendable & Equatable>(_ id: String, reader: @escaping @Sendable (Turn, String) -> Scope?) {
+            turnID = id
+            bind = { turn, surface in
+                guard let scope = reader(turn, surface) else { return nil }
+                let part = turn.partID, preview = turn.doorPreview != nil
+                return { @Sendable next, surface in
+                    next.partID == part && (next.doorPreview != nil) == preview && reader(next, surface) == scope
+                }
+            }
+        }
+
+        package func close() { held.withLock { $0 = nil } }
     }
 
     private enum DirectoryListingAdmission {
@@ -90,22 +177,16 @@ extension FileSystemActions {
         let rawPath = input["path"]?.stringValue ?? ""
         if rawPath.isEmpty { return .refused(errResult("path is required", code: "bad_input")) }
         let rawMe = input["max_entries"]
-        guard var maxEntries = safeInt(rawMe, default: connectorListDirMaxEntries) else {
+        guard let askedEntries = safeInt(rawMe, default: connectorListDirMaxEntries) else {
             return .refused(errResult("max_entries must be an integer, got \(jsonRepr(rawMe))", code: "bad_input"))
         }
-        maxEntries = min(maxEntries, connectorListDirMaxEntries)
-        maxEntries = max(1, maxEntries)
-        if case .double(let value)? = input["offset"], Int(exactly: value) == nil {
-            return .refused(errResult("offset must be a nonnegative whole entry count", code: "bad_input"))
-        }
-        for field in ["name_contains", "snapshot", "sort"] {
+        let reach = ctx.turn?.reach ?? .mind, given = (rawMe ?? .null) == .null ? nil : askedEntries
+        let maxEntries = min(reach.rows(given, usual: connectorListDirMaxEntries, most: connectorListDirMaxEntries), max(1, reach.room / 512))
+        for field in ["name_contains", "after", "sort"] {
             switch input[field] {
             case nil, .null?, .string?: break
             default: return .refused(errResult("\(field) must be a string", code: "bad_input"))
             }
-        }
-        guard let offset = safeInt(input["offset"], default: 0), offset >= 0 else {
-            return .refused(errResult("offset must be a nonnegative integer", code: "bad_input"))
         }
         let nameContains = input["name_contains"]?.stringValue ?? ""
         let sort = (input["sort"]?.stringValue ?? "").isEmpty ? "name" : (input["sort"]?.stringValue ?? "")
@@ -114,19 +195,20 @@ extension FileSystemActions {
             return .refused(errResult("time_budget_seconds must be an integer from 1 to 20", code: "bad_input"))
         }
         let deadline = started.advanced(by: .seconds(budget))
-        if sort == "size" && offset > 0 { return .refused(errResult(
-            "Narrow path for another size scan; size rankings cannot be paged across changing scans", code: "bad_input")) }
+        let after = input["after"]?.stringValue ?? ""
+        if sort == "size" && !after.isEmpty { return .refused(errResult("Size scans cannot page.", code: "bad_input")) }
         let caseSensitive: Bool
         switch input["case_sensitive"] {
         case .bool(let value)?: caseSensitive = value
         case nil, .null?: caseSensitive = false
         default: return .refused(errResult("case_sensitive must be a boolean", code: "bad_input"))
         }
-        let expectedSnapshot = input["snapshot"]?.stringValue ?? ""
-        if offset > 0 && expectedSnapshot.isEmpty {
-            return .refused(errResult("Use the previous page's next arguments, including snapshot, to continue safely.", code: "bad_input"))
-        }
         let resolved = resolvePath(rawPath, repoRoot: ctx.repoRoot, workspaceRoot: ctx.workspaceRoot)
+        let recursive = input["recursive"] == .bool(true)
+        let pictures = input["pictures"] == .bool(true)
+        if recursive && (nameContains.isEmpty && !pictures || sort == "size" || resolved.path == "/") {
+            return .refused(errResult(recursiveListingRule, code: "bad_input"))
+        }
         let allowed = allowedRoots(ctx)
         if !allowed.isEmpty && !isWithinRoots(resolved, allowed) {
             return .refused(errResult(
@@ -149,181 +231,296 @@ extension FileSystemActions {
             if !isDirectory { return .refused(errResult("Not a directory: \(resolved.path)", code: "wrong_path_kind", path: resolved, pathKind: "file")) }
         } catch let failure as FileReadFailure { return .refused(errResult(failure.message, code: failure.code, path: resolved)) }
         catch { return .refused(errResult(error.localizedDescription, code: "read_failed", path: resolved)) }
-        return .admitted(DirectoryListingRequest(resolved: resolved, maxEntries: maxEntries, offset: offset,
-            nameContains: nameContains, sort: sort, budget: budget, deadline: deadline, caseSensitive: caseSensitive,
-            expectedSnapshot: expectedSnapshot))
+        return .admitted(DirectoryListingRequest(resolved: resolved, maxEntries: maxEntries, after: after,
+            nameContains: nameContains, sort: sort, budget: budget, deadline: deadline, caseSensitive: caseSensitive, recursive: recursive,
+            pictures: pictures, needle: nameContains.utf8.allSatisfy { $0 < 128 } ? (caseSensitive ? nameContains : nameContains.lowercased()) : nil))
     }
 
-    private struct Entry {
-        let name: String; let isFile: Bool; var modified: Date? = nil; var added: Date? = nil
-        var bytes: Int64 = 0; var complete = false
-        var length: Int64? = nil
-    }
+    fileprivate struct Entry: Sendable {
+        var name: String
+        let type: UInt8
+        var isFile: Bool { type != UInt8(DT_DIR) }
+        var modified, added, created: Date?
+        var bytes: Int64 = 0
+        var complete = false
+        var length: Int64?
 
-    private static func readDirectoryEntries(_ directory: UnsafeMutablePointer<DIR>, request: DirectoryListingRequest, ctx: ConnectorActionContext,
-        beforeStat: inout stat, entries: inout [Entry], namesComplete: inout Bool) -> JSONValue? {
-        let sort = request.sort, deadline = request.deadline, resolved = request.resolved
-        guard unsafe fstat(dirfd(directory), &beforeStat) == 0 else {
-            return errResult(unsafe String(cString: strerror(errno)))
-        }
-        errno = 0
-        while let pointer = unsafe readdir(directory) {
-            if sort == "size" && ContinuousClock.now >= deadline { namesComplete = false; errno = 0; break }
-            var bytes = unsafe pointer.pointee.d_name
-            let name = withUnsafePointer(to: &bytes) { tuplePointer in
-                unsafe tuplePointer.withMemoryRebound(
-                    to: CChar.self,
-                    capacity: Int(MAXNAMLEN) + 1
-                ) { unsafe String(cString: $0) }
+        func precedes(_ other: Self, sort: String) -> Bool {
+            if sort == "size", bytes != other.bytes { return bytes > other.bytes }
+            if sort == "newest" || sort == "added" {
+                let left = sort == "newest" ? created : added
+                let right = sort == "newest" ? other.created : other.added
+                if let left, let right {
+                    if left != right { return left > right }
+                } else if left != right { return left != nil }
             }
-            guard name != ".", name != ".." else { continue }
-            var entry = Entry(name: name, isFile: unsafe pointer.pointee.d_type != UInt8(DT_DIR))
-            if sort != "size", unsafe pointer.pointee.d_type == UInt8(DT_REG)
-                || (["newest", "added"].contains(sort) && (unsafe pointer.pointee.d_type) == UInt8(DT_DIR)) {
-                var attrs = attrlist()
-                attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
-                attrs.commonattr = UInt32(ATTR_CMN_MODTIME | ATTR_CMN_ADDEDTIME)
-                let isRegular = unsafe pointer.pointee.d_type == UInt8(DT_REG)
-                if isRegular { attrs.fileattr = UInt32(ATTR_FILE_DATALENGTH) }
-                var bytes = [UInt8](repeating: 0, count: 4 + 2 * MemoryLayout<timespec>.size + MemoryLayout<off_t>.size)
-                let status = bytes.withUnsafeMutableBytes {
-                    unsafe getattrlistat(dirfd(directory), name, &attrs, $0.baseAddress, $0.count, UInt(FSOPT_NOFOLLOW))
-                }
-                if status == 0 {
-                    bytes.withUnsafeBytes {
-                        let modified = unsafe $0.loadUnaligned(fromByteOffset: 4, as: timespec.self)
-                        let added = unsafe $0.loadUnaligned(fromByteOffset: 4 + MemoryLayout<timespec>.size, as: timespec.self)
-                        entry.modified = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
-                        if added.tv_sec > 0 { entry.added = Date(timeIntervalSince1970: Double(added.tv_sec) + Double(added.tv_nsec) / 1e9) }
-                        if isRegular {
-                            entry.length = Int64(unsafe $0.loadUnaligned(fromByteOffset: 4 + 2 * MemoryLayout<timespec>.size, as: off_t.self))
-                        }
+            if isFile != other.isFile { return !isFile }
+            return name < other.name
+        }
+    }
+
+    private static func entry(_ fd: Int32, _ name: String, _ type: UInt8, sort: String) -> Entry {
+        var entry = Entry(name: name, type: type)
+        if sort != "size", type == UInt8(DT_REG) || (["newest", "added"].contains(sort) && type == UInt8(DT_DIR)) {
+            var attrs = attrlist()
+            attrs.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+            attrs.commonattr = UInt32(ATTR_CMN_CRTIME | ATTR_CMN_MODTIME | ATTR_CMN_ADDEDTIME)
+            let isRegular = type == UInt8(DT_REG)
+            if isRegular { attrs.fileattr = UInt32(ATTR_FILE_DATALENGTH) }
+            var bytes = [UInt8](repeating: 0, count: 4 + 3 * MemoryLayout<timespec>.size + MemoryLayout<off_t>.size)
+            let status = bytes.withUnsafeMutableBytes {
+                unsafe getattrlistat(fd, name, &attrs, $0.baseAddress, $0.count, UInt(FSOPT_NOFOLLOW))
+            }
+            if status == 0 {
+                bytes.withUnsafeBytes {
+                    let stride = MemoryLayout<timespec>.size
+                    let created = unsafe $0.loadUnaligned(fromByteOffset: 4, as: timespec.self)
+                    let modified = unsafe $0.loadUnaligned(fromByteOffset: 4 + stride, as: timespec.self)
+                    let added = unsafe $0.loadUnaligned(fromByteOffset: 4 + 2 * stride, as: timespec.self)
+                    if created.tv_sec != 0 || created.tv_nsec != 0 { entry.created = Date(timeIntervalSince1970: Double(created.tv_sec) + Double(created.tv_nsec) / 1e9) }
+                    entry.modified = Date(timeIntervalSince1970: Double(modified.tv_sec) + Double(modified.tv_nsec) / 1e9)
+                    if added.tv_sec > 0 { entry.added = Date(timeIntervalSince1970: Double(added.tv_sec) + Double(added.tv_nsec) / 1e9) }
+                    if isRegular {
+                        entry.length = Int64(unsafe $0.loadUnaligned(fromByteOffset: 4 + 3 * stride, as: off_t.self))
                     }
                 }
             }
-            entries.append(entry)
-            errno = 0
         }
-        if errno != 0 {
-            return errResult(unsafe String(cString: strerror(errno)))
-        }
-        var afterStat = stat()
-        guard unsafe fstat(dirfd(directory), &afterStat) == 0 else {
-            return errResult(unsafe String(cString: strerror(errno)))
-        }
-        guard beforeStat.st_mtimespec.tv_sec == afterStat.st_mtimespec.tv_sec,
-              beforeStat.st_mtimespec.tv_nsec == afterStat.st_mtimespec.tv_nsec,
-              beforeStat.st_ctimespec.tv_sec == afterStat.st_ctimespec.tv_sec,
-              beforeStat.st_ctimespec.tv_nsec == afterStat.st_ctimespec.tv_nsec else {
-            return errResult("Directory changed while listing. Restart at offset 0.", code: "directory_changed")
-        }
-        if sort == "size" {
-            var seen: Set<UInt64> = []
-            for index in entries.indices {
-                let size = allocatedSize(parent: unsafe dirfd(directory), name: entries[index].name,
-                    path: resolved.appendingPathComponent(entries[index].name), device: beforeStat.st_dev,
-                    deadline: deadline, context: ctx, seen: &seen)
-                entries[index].bytes = size.bytes
-                entries[index].complete = size.complete
-            }
-        }
-        return nil
+        return entry
     }
 
-    private static func directoryListingReceipt(entries: inout [Entry], namesComplete: Bool, directory: UnsafeMutablePointer<DIR>,
-        beforeStat: stat, request: DirectoryListingRequest) -> JSONValue {
-        let resolved = request.resolved, sort = request.sort, nameContains = request.nameContains, caseSensitive = request.caseSensitive
-        let expectedSnapshot = request.expectedSnapshot, offset = request.offset, maxEntries = request.maxEntries, budget = request.budget
-        entries.sort { lhs, rhs in
-            if sort == "size", lhs.bytes != rhs.bytes { return lhs.bytes > rhs.bytes }
-            if sort == "newest" || sort == "added" {
-                let left = (sort == "added" ? lhs.added : lhs.added ?? lhs.modified) ?? .distantPast
-                let right = (sort == "added" ? rhs.added : rhs.added ?? rhs.modified) ?? .distantPast
-                if left != right { return left > right }
+    private static func entryType(_ parent: Int32, _ name: String, _ hint: UInt8) -> UInt8? {
+        guard hint == UInt8(DT_UNKNOWN) else { return hint }
+        var info = stat()
+        guard unsafe fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else { return nil }
+        switch info.st_mode & S_IFMT {
+        case S_IFDIR: return UInt8(DT_DIR)
+        case S_IFREG: return UInt8(DT_REG)
+        case S_IFLNK: return UInt8(DT_LNK)
+        default: return hint
+        }
+    }
+
+    private struct TreeFound: Sendable {
+        var matches: [Entry] = []
+        var visible = 0
+        var gaps: [String] = []
+        var folders: [String] = []
+
+        mutating func take(_ other: Self) {
+            matches += other.matches
+            visible += other.visible
+            gaps += other.gaps
+            folders += other.folders
+        }
+    }
+
+    private final class TreeLevel: Sendable {
+        private struct State { var next = 0, stopped = false, found = TreeFound() }
+        private static let share = 16, hands = 6
+        let folders: [String]
+        private let state = Mutex(State())
+
+        init(_ folders: [String]) { self.folders = folders }
+
+        func read(_ folder: @escaping @Sendable (String, inout TreeFound) -> Void) -> TreeFound? {
+            let shares = (folders.count + Self.share - 1) / Self.share
+            DispatchQueue.concurrentPerform(iterations: min(Self.hands, shares)) { _ in
+                var found = TreeFound()
+                while let batch = self.batch() {
+                    for path in self.folders[batch] { folder(path, &found) }
+                }
+                self.state.withLock { $0.found.take(found) }
             }
-            if lhs.isFile != rhs.isFile { return !lhs.isFile && rhs.isFile }
-            return lhs.name < rhs.name
+            return state.withLock { $0.stopped ? nil : $0.found }
         }
-        let fingerprintFields = [resolved.path, nameContains, caseSensitive ? "sensitive" : "insensitive", sort]
-            + entries.flatMap { [$0.name, $0.isFile ? "other" : "directory", String(
-                $0.modified?.timeIntervalSince1970 ?? 0), String($0.added?.timeIntervalSince1970 ?? 0)] }
-        let snapshot = SHA256.hash(data: Data(fingerprintFields.joined(separator: "\0").utf8))
-            .map { String(format: "%02x", $0) }.joined()
-        if !expectedSnapshot.isEmpty && expectedSnapshot != snapshot {
-            return errResult("Directory entries or filter changed since the previous page. Restart at offset 0 without snapshot.", code: "directory_changed")
+
+        private func batch() -> Range<Int>? {
+            state.withLock { state in
+                if Task.isCancelled { state.stopped = true }
+                guard !state.stopped, state.next < folders.count else { return nil }
+                let start = state.next
+                state.next = min(folders.count, start + Self.share)
+                return start..<state.next
+            }
         }
-        let matches = entries.filter { entry in
-            nameContains.isEmpty || entry.name.range(
-                of: nameContains,
-                options: caseSensitive ? [.literal] : [.literal, .caseInsensitive],
-                locale: Locale(identifier: "en_US_POSIX")
-            ) != nil
+    }
+
+    private static func openFolder(_ path: String, under base: Int32) -> Int32 {
+        var at = base, rest = path[...]
+        while true {
+            var head = rest
+            while head.utf8.count >= Int(PATH_MAX), let cut = head.lastIndex(of: "/") { head = head[..<cut] }
+            let next = openat(at, String(head), O_RDONLY | O_NOFOLLOW_ANY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK)
+            if at != base { close(at) }
+            guard next >= 0, head.endIndex != rest.endIndex else { return next }
+            at = next
+            rest = rest[rest.index(after: head.endIndex)...]
         }
-        let start = min(offset, matches.count)
-        let page = matches.dropFirst(start).prefix(maxEntries)
-        let out = page.map { JSONValue.string($0.isFile ? $0.name : $0.name + "/") }
-        let nextOffset = start + out.count
-        let hasMore = nextOffset < matches.count || !namesComplete
-        let iso = ISO8601DateFormatter()
-        var result: [String: JSONValue] = [
-            "ok": .bool(true),
-            "path": .string(resolved.path),
-            "entries": .array(out),
-            "items": .array(page.map { .object(["name": .string($0.name), "is_directory": .bool(!$0.isFile),
-                "allocated_bytes": sort == "size" ? .int($0.bytes) : .null,
-                "size_bytes": $0.length.map { .int($0) } ?? .null,
-                "size_complete": sort == "size" ? .bool($0.complete) : .null,
-                "modified_at": $0.modified.map { .string(iso.string(from: $0)) } ?? .null,
-                "added_at": $0.added.map { .string(iso.string(from: $0)) } ?? .null]) }),
-            "sort": .string(sort),
-            "status": .string("ok"),
-            "count": .int(Int64(out.count)),
-            "total_visible": .int(Int64(entries.count)),
-            "total_matching": .int(Int64(matches.count)),
-            "name_contains": .string(nameContains),
-            "case_sensitive": .bool(caseSensitive),
-            "offset": .int(Int64(start)),
-            "snapshot": .string(snapshot),
-            "truncated": .bool(hasMore),
-            "has_more": .bool(hasMore),
-            "coverage": .string("""
-                Immediate children only; dates are read without following links. Date sorts include directory metadata. Link or unavailable \
-                dates are null and sort last. newest sorts by added_at, then modified_at when added_at is unknown; added sorts by added_at \
-                only. No recursion or file-content search.
-                """),
-        ]
-        if sort == "size" {
-            result["allocated_bytes"] = .int(entries.reduce(Int64(0)) { $0 + $1.bytes } + Int64(beforeStat.st_blocks) * 512)
-            var afterScan = stat()
-            let unchanged = unsafe fstat(dirfd(directory), &afterScan) == 0
-                && beforeStat.st_mtimespec.tv_sec == afterScan.st_mtimespec.tv_sec
-                && beforeStat.st_mtimespec.tv_nsec == afterScan.st_mtimespec.tv_nsec
-            let complete = namesComplete && unchanged && entries.allSatisfy(\.complete)
-            result["size_complete"] = .bool(complete)
-            if !complete { result["status"] = .string("partial") }
-            result["listing_complete"] = .bool(namesComplete)
-            result["partial_paths"] = .array(entries.filter { !$0.complete }.map { .string(resolved.appendingPathComponent($0.name).path) }
-                + (namesComplete && unchanged ? [] : [.string(resolved.path)]))
-            result["coverage"] = .string("""
-                Allocated bytes observed during this scan, including hidden entries; hard links count once. Incomplete sizes are lower \
-                bounds, never totals. Partial paths include budget exhaustion, unreadable/protected descendants, changed entries or other \
-                volumes. Links and other volumes are not traversed. Metadata I/O must return before the budget can be checked; rankings \
-                cover observed bytes only. Narrow path to examine a partial folder.
-                """)
-            result["time_budget_seconds"] = .int(Int64(budget))
+    }
+
+    private static func tree(_ request: DirectoryListingRequest, _ ctx: ConnectorActionContext) throws(FileReadFailure) -> Listing {
+        let root = request.resolved.path
+        let own = (ctx.dataRoot ?? PersistenceCore.defaultDataRoot()).standardizedFileURL.resolvingSymlinksInPath()
+        let data = own.path.lowercased(), part = ctx.appDataWrite != nil
+        let apart = [InstallPaths.current.home.resolvingSymlinksInPath().appendingPathComponent(".Trash").path,
+                     own.appendingPathComponent("tool_results").path]
+        @Sendable func read(_ fd: Int32, _ prefix: String, device: dev_t?, into found: inout TreeFound) throws(FileReadFailure) -> dev_t {
+            try scan(fd, device: device) { parent, name, hint, _ in
+                found.visible += 1
+                if hint == UInt8(DT_UNKNOWN), sensitiveEntry(root + "/" + prefix + name, under: data, part: part) { return true }
+                guard let type = entryType(parent, name, hint) else {
+                    found.gaps.append(root + "/" + prefix + name)
+                    return true
+                }
+                let directory = type == UInt8(DT_DIR)
+                let matches = request.matches(name, type: type)
+                guard directory || matches else { return true }
+                let relative = prefix + name, path = root + "/" + relative
+                guard !sensitiveEntry(path, under: data, part: part) else { return true }
+                if type == UInt8(DT_LNK), isSensitiveDataPath(URL(fileURLWithPath: path), ctx) { return true }
+                if matches {
+                    var match = entry(parent, name, type, sort: request.sort)
+                    if (type == UInt8(DT_REG) || directory && request.sort != "name") && match.modified == nil { found.gaps.append(path) }
+                    match.name = relative
+                    found.matches.append(match)
+                }
+                if directory, !apart.contains(path) { found.folders.append(relative) }
+                return true
+            } finish: { _, before in before.st_dev }
         }
-        if hasMore && sort != "size" {
-            result["next"] = .object([
-                "path": .string(resolved.path),
-                "name_contains": .string(nameContains),
-                "sort": .string(sort),
-                "case_sensitive": .bool(caseSensitive),
-                "max_entries": .int(Int64(maxEntries)),
-                "offset": .int(Int64(nextOffset)),
-                "snapshot": .string(snapshot),
-            ])
+        let base = try openDirectory(request.resolved)
+        defer { close(base) }
+        var level = TreeFound()
+        let device = try read(openDirectory(request.resolved), "", device: nil, into: &level)
+        var listing = Listing()
+        while true {
+            listing.matches += level.matches
+            listing.visible += level.visible
+            listing.gaps += level.gaps
+            guard !level.folders.isEmpty else { break }
+            let next = TreeLevel(level.folders).read { path, found in
+                let fd = openFolder(path, under: base)
+                guard fd >= 0 else { found.gaps.append(root + "/" + path); return }
+                do { _ = try read(fd, path + "/", device: device, into: &found) }
+                catch { found.gaps.append(root + "/" + path) }
+            }
+            guard let next else { throw stoppedSearch }
+            level = next
         }
-        return .object(result)
+        listing.gaps.sort()
+        return listing
+    }
+
+    private static func directoryListing(_ request: DirectoryListingRequest, _ ctx: ConnectorActionContext) throws(FileReadFailure) -> JSONValue {
+        let store = ctx.turn?[Listings.self]
+        if !request.after.isEmpty {
+            let parts = request.after.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, let start = Int(parts[1]), start > 0, let turn = ctx.turn,
+                  let held = store?.held.withLock({ $0?[String(parts[0])] }), held.request.sameSearch(request),
+                  start < held.listing.matches.count, held.access == ctx.fileAccess, held.reader(turn, ctx.surface) else {
+                throw FileReadFailure(message: "I no longer have that place for this search. Omit after for a fresh list.", code: "continuation_unavailable")
+            }
+            _ = Darwin.close(try openDirectory(request.resolved))
+            return receipt(held.listing, request, start: start, key: String(parts[0]))
+        }
+
+        let reader: Listings.Reader? = request.sort == "size" ? nil : ctx.turn.flatMap { store?.bind($0, ctx.surface) }
+        var listing = try request.recursive ? tree(request, ctx) : Listing()
+        if !request.recursive {
+            let bySize = request.sort == "size"
+            var namesComplete = true
+            let sizeResult = try walkDirectory(request.resolved) { fd, name, hint in
+                if bySize && ContinuousClock.now >= request.deadline { namesComplete = false; return false }
+                listing.visible += 1
+                let known = entryType(fd, name, hint), type = known ?? hint
+                if known == nil { listing.gaps.append(request.resolved.appendingPathComponent(name).path) }
+                if bySize || request.matches(name, type: type) { listing.matches.append(entry(fd, name, type, sort: request.sort)) }
+                return true
+            } finish: { fd, before -> JSONValue? in
+                guard bySize else { return nil }
+                var seen: Set<UInt64> = []
+                var allocated = Int64(before.st_blocks) * 512
+                for index in listing.matches.indices {
+                    let name = listing.matches[index].name, path = request.resolved.appendingPathComponent(name)
+                    let size = allocatedSize(parent: fd, name: name, path: path, device: before.st_dev,
+                        deadline: request.deadline, context: ctx, seen: &seen)
+                    listing.matches[index].bytes = size.bytes
+                    listing.matches[index].complete = size.complete
+                    allocated += size.bytes
+                    if !size.complete { listing.gaps.append(path.path) }
+                }
+                var after = stat()
+                if !namesComplete || (unsafe fstat(fd, &after)) != 0 || before.st_mtimespec.tv_sec != after.st_mtimespec.tv_sec
+                    || before.st_mtimespec.tv_nsec != after.st_mtimespec.tv_nsec { listing.gaps.append(request.resolved.path) }
+                listing.matches.removeAll { !request.matches($0.name, type: $0.type) }
+                listing.matches.sort { $0.precedes($1, sort: request.sort) }
+                return receipt(listing, request, allocated: allocated, namesComplete: namesComplete)
+            }
+            if let sizeResult { return sizeResult }
+        }
+        try order(&listing, sort: request.sort)
+        var key: String?
+        if listing.matches.count > request.maxEntries, let reader, let store, ctx.turn?.id == store.turnID {
+            let id = UUID().uuidString
+            let held = Listings.Held(request: request, listing: listing, access: ctx.fileAccess, reader: reader)
+            key = store.held.withLock { values in
+                guard values != nil else { return nil }
+                values?[id] = held
+                return id
+            }
+        }
+        return receipt(listing, request, key: key)
+    }
+
+    private static func order(_ listing: inout Listing, sort: String) throws(FileReadFailure) {
+        do {
+            try listing.matches.sort {
+                if Task.isCancelled { throw stoppedSearch }
+                return $0.precedes($1, sort: sort)
+            }
+        } catch { throw stoppedSearch }
+    }
+
+    private static func receipt(_ listing: Listing, _ request: DirectoryListingRequest, start: Int = 0, key: String? = nil,
+                                allocated: Int64? = nil, namesComplete: Bool = true) -> JSONValue {
+        let bySize = allocated != nil, matches = listing.matches, resolved = request.resolved
+        let page = matches.dropFirst(start).prefix(request.maxEntries)
+        let offset = start + page.count
+        let more = offset < matches.count || !namesComplete
+        var next: JSONValue?
+        if more, let key {
+            var args: [String: JSONValue] = [
+                "path": .string(resolved.path), "name_contains": .string(request.nameContains), "sort": .string(request.sort),
+                "case_sensitive": .bool(request.caseSensitive), "max_entries": .int(Int64(request.maxEntries)), "after": .string("\(key)/\(offset)")
+            ]
+            if request.recursive { args["recursive"] = .bool(true) }
+            if request.pictures { args["pictures"] = .bool(true) }
+            next = .object(args)
+        }
+        var coverage = request.recursive ? "Tree including hidden names. No link or volume traversal. Private paths excluded. The Trash and my own tool results only when path is in them." : "Children including hidden names."
+        if request.pictures { coverage += " Picture extensions." }
+        switch request.sort {
+        case "size":
+            coverage += " Allocated bytes, hard links once. No links or other volumes traversed. Incomplete sizes are lower bounds."
+        case "newest": coverage += " By file creation, unknown last."
+        case "added": coverage += " By added_at, unknown last."
+        default: break
+        }
+        if more && !bySize && next == nil { coverage += " I couldn't hold a place for another page." }
+        let entries: [FileEntry] = page.map { item in
+            FileEntry(resolved.appendingPathComponent(item.name, isDirectory: !item.isFile), isDirectory: !item.isFile, sizeBytes: item.length,
+                modifiedAt: item.modified.map { NativeTimestampFormat.plainZulu($0) }, addedAt: item.added.map { NativeTimestampFormat.plainZulu($0) },
+                createdAt: request.sort == "newest" ? item.created.map { NativeTimestampFormat.plainZulu($0) } : nil,
+                allocatedBytes: bySize ? item.bytes : nil, sizeComplete: bySize ? item.complete : nil)
+        }
+        let complete = listing.gaps.isEmpty
+        return told(FolderListing(entries: entries, path: resolved.path, count: page.count, totalMatching: matches.count, totalVisible: listing.visible,
+            observedAt: key != nil || request.recursive ? listing.observed : nil,
+            hasMore: more, truncated: more, next: next, sort: request.sort, nameContains: request.nameContains, caseSensitive: request.caseSensitive,
+            offset: start, coverage: coverage, allocatedBytes: allocated, sizeComplete: bySize ? complete : nil,
+            listingComplete: bySize ? namesComplete : request.recursive ? complete : nil, partialPaths: bySize || !complete ? listing.gaps : nil,
+            timeBudgetSeconds: bySize ? request.budget : nil), status: complete ? "completed" : "partial")
     }
     static func allocatedSize(parent: Int32, name: String, path: URL, device: dev_t,
                               deadline: ContinuousClock.Instant, context: ConnectorActionContext,

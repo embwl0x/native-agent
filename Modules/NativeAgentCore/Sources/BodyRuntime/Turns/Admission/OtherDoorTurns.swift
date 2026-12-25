@@ -115,7 +115,7 @@ public final class OtherDoorTurns {
         guard let state = open[sessionId], state.identity == identity else { return nil }
         let kind: MacChatTurnLifecycleInput.Kind
         switch event.kind {
-        case "provider.waiting", "provider.reconnecting":
+        case "account.waiting", "provider.waiting", "provider.reconnecting", "provider.credits":
             guard case .object(let payload) = event.payload, case .string(let detail)? = payload["detail"] else { return nil }
             kind = .activity(MacChatTurnActivityBoundary.notice(kind: event.kind, text: detail, identity: identity, at: event.ts))
         case "tool.dispatch":
@@ -124,7 +124,6 @@ public final class OtherDoorTurns {
                 let callID = payload["callID"]?.stringValue
                 let ending = phase == "end" ? MacChatTurnActivityBoundary.Within(name: name, receipt: payload["receipt"]) : nil
                 let fold = folded(event.turnId, call: callID, inside: payload["parentId"]?.stringValue, ends: phase == "end", within: ending)
-                guard name != "turn.plan" else { return nil }
                 if case .step(let within) = fold {
                     let step = payload["step"]?.stringValue
                     kind = .activity(phase == "begin"
@@ -142,11 +141,16 @@ public final class OtherDoorTurns {
         case let output where Self.outputKinds.contains(output):
             kind = .streamProgress(accumulatedUTF16Length: state.presentation.streamedTextLength + 1)
         case "stream.tick":
-            var writing: TurnCallWriting?
-            if case .object(let payload) = event.payload, case .string(let call)? = payload["call"], case .int(let bytes)? = payload["bytes"] {
-                writing = TurnCallWriting(call: call, bytes: Int(bytes))
+            let tick = event.payload.objectValue
+            if tick?["thinking"] == .bool(true) {
+                kind = .thinking
+            } else if tick?["words"] == .bool(true) {
+                kind = .streamProgress(accumulatedUTF16Length: state.presentation.streamedTextLength + 1)
+            } else if case .string(let call)? = tick?["call"], case .int(let bytes)? = tick?["bytes"] {
+                kind = .moved(TurnCallWriting(call: call, bytes: Int(bytes)))
+            } else {
+                kind = .moved(nil)
             }
-            kind = .moved(writing)
         case let terminal where TurnTraceEvent.isTerminalKind(terminal):
             open[sessionId] = nil
             folds[event.turnId] = nil

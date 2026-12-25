@@ -32,8 +32,6 @@ extension TelegramFacade {
         allowedChatIds: [String],
         allowedUserIds: [String],
         requireMention: Bool,
-        model: String,
-        reasoningEffort: String,
         enabled: Bool,
         restartPollLoop: (@Sendable () async -> Void)? = nil
     ) async throws {
@@ -56,26 +54,13 @@ extension TelegramFacade {
         guard !effectiveEnabled || !chatIds.isEmpty || !userIds.isEmpty else {
             throw TelegramConfigurationError.destinationRequired
         }
-        let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedEffort = reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedModel.isEmpty || !trimmedEffort.isEmpty {
-            var body: [String: JSONValue] = ["surface": .string("telegram")]
-            if !trimmedModel.isEmpty {
-                body["model"] = .string(trimmedModel)
-            }
-            if !trimmedEffort.isEmpty {
-                body["reasoningEffort"] = .string(trimmedEffort)
-            }
-            try await ProviderRouter(dataRoot: root).saveModelConfig(.object(body))
-        }
         let cfg = TelegramConfig(
             botToken: trimmedToken,
             allowedChatIds: chatIds,
             allowedUserIds: userIds,
             requireMention: requireMention,
             enabled: effectiveEnabled,
-            voiceTranscriptionEnabled: existing?.voiceTranscriptionEnabled ?? TelegramConfig.defaultVoiceTranscriptionEnabled,
-            voiceMaxBytes: existing?.voiceMaxBytes ?? TelegramConfig.defaultVoiceMaxBytes
+            voiceTranscriptionEnabled: existing?.voiceTranscriptionEnabled ?? TelegramConfig.defaultVoiceTranscriptionEnabled
         )
         do {
             try TelegramConfig.saveToDisk(cfg, dataRoot: root,
@@ -137,7 +122,7 @@ extension TelegramFacade {
 
     private nonisolated func recordTelegramDiagnosticsCleared(root: URL) async throws {
         try await TelegramPollLoop.mutateState(dataRoot: root) { object in
-            let marker = ISO8601DateFormatter().string(from: Date())
+            let marker = NativeTimestampFormat.plainZulu(Date())
             object["lastDiagnosticsClearedAt"] = .string(marker)
         }
     }
@@ -148,15 +133,13 @@ extension TelegramFacade {
         let root = dataRoot
         try await DurableFiles.withFileLock(root.appendingPathComponent("telegram/config.json")) {
             let existing = try TelegramConfig.loadSavedConfiguration(dataRoot: root, resolveCredential: false)
-            _ = try await ProviderRouter(dataRoot: root).checkedRoutingSnapshot()
             try TelegramConfig.saveToDisk(TelegramConfig(
                 botToken: "",
                 allowedChatIds: existing?.allowedChatIds ?? [],
                 allowedUserIds: existing?.allowedUserIds ?? [],
                 requireMention: existing?.requireMention ?? false,
                 enabled: false,
-                voiceTranscriptionEnabled: existing?.voiceTranscriptionEnabled ?? TelegramConfig.defaultVoiceTranscriptionEnabled,
-                voiceMaxBytes: existing?.voiceMaxBytes ?? TelegramConfig.defaultVoiceMaxBytes
+                voiceTranscriptionEnabled: existing?.voiceTranscriptionEnabled ?? TelegramConfig.defaultVoiceTranscriptionEnabled
             ), dataRoot: root)
         }
     }

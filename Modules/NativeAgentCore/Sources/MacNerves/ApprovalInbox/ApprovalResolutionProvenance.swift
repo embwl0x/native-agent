@@ -29,6 +29,15 @@ public enum ApprovalResolutionProvenance: Sendable, Equatable {
         return self
     }
 
+    package var door: String? {
+        switch transport {
+        case .local(decidedBy: "mac_ui"), .local(decidedBy: "local_desk_click"): "mac"
+        case .signedIOS: "phone"
+        case .telegram: "telegram"
+        case .local, .userMessage: nil
+        }
+    }
+
     var messageDoorName: String {
         switch self {
         case .local: "Mac chat"

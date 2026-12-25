@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFaces+Demands.swift` | Held item and body demands, request-scoped reads and document projection |
+// Blueprint: | `PartFaces+Demands.swift` | Held item and body demands, request-scoped reads and document projection, and whether the app itself decides what a page's rows do (`decides`) |
 
 extension PartFaces {
     public func reads(_ read: @escaping DemandRead, project: @escaping Call) {
@@ -30,9 +30,10 @@ extension PartFaces {
             if let contains = itemClaims[root] { return try await contains(item) }
             return true
         }
+        _ = await standing(page: root)
         guard let source = currentSource(id) else {
             if let error = currentSnapshot(id)?.error { throw error }
-            if packets[rootPage(id)] != nil {
+            if packets[root] != nil {
                 throw PartCallError(code: "page_unread", message: "Read the \(id) page before opening an item.")
             }
             return false
@@ -41,14 +42,19 @@ extension PartFaces {
         return try PartFace.Keys(packet: source.input).rows[item]?.read != nil
     }
 
-    public func shownItem(page id: String, named words: String) -> (id: String, open: String?)? {
+    public func decides(page id: String) -> Bool {
+        let root = rootPage(id)
+        return stemPages.contains(root) || items[root] != nil
+    }
+
+    public func shownItem(page id: String, named words: String) async -> (id: String, open: String?)? {
+        _ = await standing(page: rootPage(id))
         let snapshot = currentSnapshot(id)
         let sections = (snapshot?.drawnFace?.sections ?? []) + (snapshot?.levers ?? [])
         let rows = sections.flatMap(\.allRows)
-        func same(_ shown: String?) -> Bool {
-            shown.map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased() }
-                == words.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
-        }
+        func normalized(_ text: String) -> String { text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased() }
+        let wanted = normalized(words)
+        func same(_ shown: String?) -> Bool { shown.map(normalized) == wanted }
         if let row = rows.first(where: { same($0.id) }) { return (row.id, row.open) }
         if let section = sections.first(where: { same($0.id) }) { return (section.id, nil) }
         if let row = rows.first(where: { same($0.title) }) { return (row.id, row.open) }
@@ -56,7 +62,9 @@ extension PartFaces {
         return (section.id, nil)
     }
 
-    public func shownText(page id: String, item: String, rows: Bool, reading: (@Sendable ([String]) -> Void)? = nil) -> String? {
+    public func shownText(page id: String, item: String, rows: Bool, includeAccountBalance: Bool = false,
+                          reading: (@Sendable ([String]) -> Void)? = nil) async -> String? {
+        _ = await standing(page: rootPage(id))
         let snapshot = currentSnapshot(id)
         let sections = (snapshot?.drawnFace?.sections ?? []) + (snapshot?.levers ?? [])
         var shown: PartFace.Section
@@ -70,7 +78,7 @@ extension PartFaces {
         } else { return nil }
         shown.folded = nil
         if let snapshot { reading?(snapshot.sources(in: [shown])) }
-        return PartFace(sections: [shown]).text(door: true, page: id)
+        return PartFace(sections: [shown]).text(door: true, page: id, includeAccountBalance: includeAccountBalance)
     }
 
     public func releaseItem(page id: String, item: String, request: UUID) {
@@ -87,15 +95,10 @@ extension PartFaces {
         guard let demand = itemDemands[id + "/" + request.scope], demand.request == request, let face = demand.snapshot.face else {
             throw PartCallError(code: "page_read_released", message: "This page demand is no longer held. Open it again to read it.")
         }
-        return face.stampingPageRevision(demand.snapshot.pageRevision)
+        return face
     }
 
     func currentSnapshot(_ id: String) -> PartFaceSnapshot? { itemDemands[id]?.snapshot ?? snapshots[id] }
-    func publishedRevision(_ id: String) -> String? {
-        guard let demand = itemDemands[id] else { return snapshots[id]?.pageRevision }
-        guard let parent = publishedRevision(demand.page), parent == demand.parentRevision else { return nil }
-        return demand.snapshot.pageRevision
-    }
 
     func rootPage(_ id: String) -> String {
         guard let parent = itemDemands[id]?.page else { return id }
@@ -114,24 +117,26 @@ extension PartFaces {
     }
 
     public func presentation(page id: String, item: String, request: FaceReadRequest, reading: (@Sendable ([String]) -> Void)? = nil,
-                             readUsing: DemandRead? = nil,
-                             stampRevision: Bool = false) async throws -> PartFace {
-        let snapshot = try await readPresentation(page: id, item: item, request: request, readUsing: readUsing, stampRevision: stampRevision)
+                             readUsing: DemandRead? = nil) async throws -> PartFace {
+        let snapshot = try await readPresentation(page: id, item: item, request: request, readUsing: readUsing)
         guard let face = snapshot.face else {
             throw PartCallError(code: "page_unavailable", message: "This item has no face to draw.")
         }
         reading?(snapshot.sources(in: face.sections))
-        return stampRevision ? face.stampingPageRevision(snapshot.pageRevision) : face
+        return face
     }
 
     func readPresentation(page id: String, item: String, request: FaceReadRequest, readUsing: DemandRead? = nil,
-                          stampRevision: Bool, refreshing: Bool = false) async throws
+                          refreshing: Bool = false) async throws
         -> PartFaceSnapshot {
         guard !stopped else { throw CancellationError() }
         try Task.checkCancellation()
         guard request.key == item else {
             throw PartCallError(code: "invalid_page_read", message: "The demand's key must name the item its owner is reading.")
         }
+        let root = rootPage(id)
+        if items[root] == nil || request.expectedCall != nil { _ = await standing(page: root) }
+        guard !stopped else { throw CancellationError() }
         let namespace = id + "/" + request.scope
         if refreshing, reads[namespace]?.itemRequest != request.id {
             throw PartCallError(code: "page_read_released", message: "This page demand is no longer held. Open it again to read it.")
@@ -140,28 +145,11 @@ extension PartFaces {
         reads[namespace]?.itemRequest = request.id
         let source = currentSource(id)
         let snapshot = currentSnapshot(id)
-        let parentRevision = stampRevision ? publishedRevision(id) : nil
-        let root = rootPage(id)
         let native = items[root]
         func reading(_ face: PartFace, sources: [String: [String]] = [:]) throws -> PartFaceSnapshot {
             try Task.checkCancellation()
-            if stampRevision {
-                guard let parentRevision, parentRevision == publishedRevision(id),
-                      native != nil || currentSource(id)?.input == source?.input else {
-                    throw PartCallError(code: "stale_read", message: "The page changed while this item was being read. Open its current page.")
-                }
-            }
-            var revision: String?
-            if stampRevision {
-                if let held = itemDemands[namespace], held.request == request,
-                   held.snapshot.face == face, let previous = held.snapshot.pageRevision {
-                    revision = previous
-                } else {
-                    revision = UUID().uuidString
-                }
-            }
             var read = PartFaceSnapshot(part: snapshot?.part ?? id, version: snapshot?.version, sourceEpoch: snapshot?.sourceEpoch ?? 0,
-                                        status: .ready, face: Self.marked(face, authority), error: nil, owed: snapshot?.owed ?? false, pageRevision: revision)
+                                        status: .ready, face: Self.marked(face, authority), error: nil, owed: snapshot?.owed ?? false)
             read.readingSources = sources
             return read
         }
@@ -185,40 +173,23 @@ extension PartFaces {
                 if let error = snapshot?.error { throw error }
                 throw PartCallError(code: "page_unavailable", message: "Read the \(id) page before opening its items.")
             }
-            guard let read = try PartFace.Keys(packet: source.input).rows[item]?.read else {
+            let keys = try PartFace.Keys(packet: source.input)
+            guard let read = keys.rows[item]?.read else {
                 throw PartCallError(code: "no_read", message: "The \(id) page declares no item or collection read for \(item).")
             }
             if let expecting = request.expectedCall, expecting != read {
                 throw PartCallError(code: "stale_read", message: "This read changed. Open its current page before reading it.")
-            }
-            guard let reader = readUsing ?? demandRead, let projection = documentProjection else {
-                throw PartCallError(code: "read_unavailable", message: "The page owner has no demand reader.")
             }
             var args = read.args
             if let cursor = request.cursor { args["cursor"] = .string(cursor) }
             if let anchor = request.anchor { args["anchor"] = .string(anchor) }
             if let query = request.query { args["query"] = .string(query) }
             if let revision = request.revision { args["revision"] = .string(revision) }
-            let evidence = try await reader(.init(read.action, args))
-            try Task.checkCancellation()
-            guard case .object(var input) = source.input else {
-                throw PartCallError(code: "bad_packet", message: "An item or collection's frozen packet is an object.")
-            }
-            input["read"] = evidence
-            let projected = await projection(source.part, .object(input), version)
-            try Task.checkCancellation()
-            switch projected {
-            case .failure(let error): throw error
-            case .success(let face):
-                guard currentSource(id)?.epoch == source.epoch, currentSnapshot(id)?.version == version else {
-                    throw PartCallError(code: "stale_read", message: "The page changed while this item was being read. Open its current page.")
-                }
-                return try reading(face.bound(to: PartFace.Keys(packet: source.input), levers: source.levers ?? [],
-                    keyLevers: source.keyLevers ?? []).readingSecretStatus(page: namespace))
-            }
+            let face = try await projectedRead(.init(read.action, args), page: id, source: source, version: version, keys: keys, readUsing: readUsing)
+            return try reading(face.readingSecretStatus(page: namespace))
         }, publish: { snapshot in
             guard !stopped, reads[namespace]?.gate === readGate, reads[namespace]?.itemRequest == request.id else { return }
-            itemDemands[namespace] = ItemDemand(page: id, item: item, request: request, parentRevision: parentRevision, snapshot: snapshot)
+            itemDemands[namespace] = ItemDemand(page: id, item: item, request: request, snapshot: snapshot)
         })
     }
 
@@ -228,6 +199,7 @@ extension PartFaces {
             if let contains = bodyClaims[root] { return try await contains(item) }
             return true
         }
+        _ = await standing(page: root)
         if currentSnapshot(id)?.drawnFace?.sections.compactMap(\.block).contains(where: { $0.key == item && $0.text != nil }) == true { return true }
         if let face = currentSnapshot(id)?.drawnFace,
            face.allRows.contains(where: { $0.id == item && $0.expands == true })
@@ -250,6 +222,7 @@ extension PartFaces {
     public func body(page id: String, item: String, expecting: PartFace.Call? = nil, reading: (@Sendable ([String]) -> Void)? = nil,
                      readUsing: DemandRead? = nil) async throws -> String {
         if let body = bodies[rootPage(id)] { return try await body(item) }
+        _ = await standing(page: rootPage(id))
         if let snapshot = currentSnapshot(id), let section = snapshot.drawnFace?.sections.first(where: { $0.block?.key == item }),
            let text = section.block?.text {
             reading?(snapshot.sources(in: [section]))
@@ -262,19 +235,30 @@ extension PartFaces {
         guard let source = currentSource(id), snapshot.status == .ready else {
             throw PartCallError(code: "page_unavailable", message: "The \(id) page's source is unavailable; its document was not read.")
         }
-        guard let version = snapshot.version, let read = try PartFace.Keys(packet: source.input).rows[item]?.read else {
+        let keys = try PartFace.Keys(packet: source.input)
+        guard let version = snapshot.version, let read = keys.rows[item]?.read else {
             throw PartCallError(code: "no_body", message: "The \(id) page declares no document read for \(item).")
         }
         if let expecting, expecting != read {
             throw PartCallError(code: "stale_read", message: "This document's read changed. Open its current page before reading it.")
         }
+        let bound = try await projectedRead(read, page: id, source: source, version: version, keys: keys, readUsing: readUsing)
+        guard let block = bound.sections.lazy.compactMap(\.block).first(where: { $0.key == item && $0.kind == "document" }),
+              let text = block.text else {
+            throw PartCallError(code: "bad_face", message: "The document read completed, but face(input.read) supplied no text for \(item).")
+        }
+        return text
+    }
+
+    private func projectedRead(_ read: PartFace.Call, page id: String, source: Source, version: String, keys: PartFace.Keys,
+                               readUsing: DemandRead?) async throws -> PartFace {
         guard let demandRead = readUsing ?? demandRead, let documentProjection else {
             throw PartCallError(code: "read_unavailable", message: "The page owner has no demand reader.")
         }
         let result = try await demandRead(read)
         try Task.checkCancellation()
         guard case .object(var input) = source.input else {
-            throw PartCallError(code: "bad_packet", message: "A document's frozen packet must be an object.")
+            throw PartCallError(code: "bad_packet", message: "A page's frozen packet must be an object.")
         }
         input["read"] = result
         let projected = await documentProjection(source.part, .object(input), version)
@@ -282,12 +266,10 @@ extension PartFaces {
         switch projected {
         case .failure(let error): throw error
         case .success(let face):
-            let bound = try face.bound(to: PartFace.Keys(packet: source.input), levers: source.levers ?? [], keyLevers: source.keyLevers ?? [])
-            guard let block = bound.sections.compactMap(\.block).first(where: { $0.key == item && $0.kind == "document" }),
-                  let text = block.text else {
-                throw PartCallError(code: "bad_face", message: "The document read completed, but face(input.read) supplied no text for \(item).")
+            guard currentSource(id)?.epoch == source.epoch, currentSnapshot(id)?.version == version else {
+                throw PartCallError(code: "stale_read", message: "The page changed while this item was being read. Open its current page.")
             }
-            return text
+            return try face.bound(to: keys, levers: source.levers ?? [], keyLevers: source.keyLevers ?? [])
         }
     }
 }

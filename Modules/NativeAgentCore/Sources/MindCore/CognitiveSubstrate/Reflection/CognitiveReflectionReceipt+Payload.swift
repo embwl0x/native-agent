@@ -2,10 +2,10 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `CognitiveReflectionReceipt+Payload.swift` | Checked reflection receipt payload codec |
+// Blueprint: | `CognitiveReflectionReceipt+Payload.swift` | Checked reflection receipt payload codec; a receipt saved without a `view` field takes its stance from the `view:` lines its reflection holds |
 
 extension CognitiveReflectionReceipt {
-    init?(payload: JSONValue) {
+    init?(payload: JSONValue) throws {
         guard let object = payload.objectValue,
               let id = object["id"]?.stringValue.flatMap(UUID.init(uuidString:)),
               let reason = object["reason"]?.stringValue,
@@ -20,13 +20,22 @@ extension CognitiveReflectionReceipt {
               let createdAt = object["createdAt"]?.numberValue(coercingStrings: false, finiteOnly: false).map(Date.init(timeIntervalSince1970:)) else {
             return nil
         }
+        func read<T: Decodable>(_ key: String, as type: T.Type) throws -> T {
+            guard let value = object[key] else { throw CognitiveArtifactCodec.FieldFailure(path: key) }
+            do { return try value.decoded(as: type) }
+            catch { throw CognitiveArtifactCodec.FieldFailure(path: key + ": " + String(describing: error)) }
+        }
         let requestCares: [CognitiveCareLine]
-        if let value = object["requestCares"] {
-            do { requestCares = try value.decoded(as: [CognitiveCareLine].self) }
-            catch { return nil }
-        } else {
-            guard object["careIntegrationPending"] != .bool(true) else { return nil }
-            requestCares = []
+        if object["requestCares"] != nil || object["careIntegrationPending"] == .bool(true) {
+            requestCares = try read("requestCares", as: [CognitiveCareLine].self)
+        } else { requestCares = [] }
+        var judgment = try read("judgment", as: CognitiveReflectionJudgment?.self)
+        if var value = judgment {
+            guard value.affect.map({ $0.isFinite && (-1...1).contains($0) }) ?? true else {
+                throw CognitiveArtifactCodec.FieldFailure(path: "judgment.affect")
+            }
+            if object["judgment"]?.objectValue?["view"] == nil { value.view = Self.writtenView(in: value) }
+            judgment = value
         }
         let request = CognitiveReflectionRequest(
             reason: reason,
@@ -37,17 +46,8 @@ extension CognitiveReflectionReceipt {
             reasoningEffort: reasoningEffort,
             requestedAt: requestedAt,
             sourceNodeIds: object["requestSourceNodeIds"]?.arrayValue?.compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) } ?? [],
-            sourcePeerIds: {
-                guard case .array(let rows)? = object["requestSourcePeerIds"],
-                      rows.allSatisfy({ if case .string = $0 { return true }; return false }) else { return nil }
-                return object["requestSourcePeerIds"]?.arrayValue?.compactMap { $0.stringValue } ?? []
-            }(),
-            material: {
-                guard case .object(let rows)? = object["requestMaterial"] else { return [:] }
-                return rows.compactMapValues { value in
-                    return try? value.decoded(as: CognitiveReflectionCause.self)
-                }
-            }(),
+            sourcePeerIds: try read("requestSourcePeerIds", as: [String]?.self),
+            material: try read("requestMaterial", as: [String: CognitiveReflectionCause].self),
             cares: requestCares
         )
         self.init(
@@ -61,15 +61,26 @@ extension CognitiveReflectionReceipt {
             estimatedResultTokens: object["estimatedResultTokens"]?.integerValue.flatMap(Int.init(exactly:)) ?? 0,
             estimatedCostUnits: object["estimatedCostUnits"]?.numberValue(coercingStrings: false, finiteOnly: false) ?? 0,
             affectedCareIDs: object["proposalIds"]?.arrayValue?.compactMap { $0.stringValue.flatMap(UUID.init(uuidString:)) } ?? [],
-            judgment: {
-                return try? object["judgment"]?.decoded(as: CognitiveReflectionJudgment.self)
-            }(),
+            judgment: judgment,
             dispositionSaveFailed: object["dispositionSaveFailed"]?.boolValue ?? false,
             careIntegrationPending: object["careIntegrationPending"]?.boolValue,
             integrationEpoch: object["integrationEpoch"]?.integerValue.flatMap(UInt64.init(exactly:)),
             integrationSkipped: object["integrationSkipped"]?.stringValue
         )
         journalPending = object["journalPending"]?.boolValue
+    }
+
+    private static func writtenView(in judgment: CognitiveReflectionJudgment) -> CognitiveCare.Stance? {
+        guard !judgment.sources.isEmpty else { return nil }
+        var parts: [String: String] = [:]
+        for raw in judgment.reflection.split(whereSeparator: \.isNewline) {
+            let line = raw.trimmingCharacters(in: CharacterSet(charactersIn: "-*0123456789. )\t")).replacingOccurrences(of: "**", with: "")
+            guard let label = ["view:", "because:", "unless:"].first(where: line.lowercased().hasPrefix),
+                  label != "view:" || parts[label] == nil else { continue }
+            parts[label] = line.dropFirst(label.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let text = parts["view:"], !text.isEmpty else { return nil }
+        return .init(text: text, because: parts["because:"] ?? "", wouldChangeMind: parts["unless:"] ?? "")
     }
 
     func toJSON() -> JSONValue {
@@ -93,6 +104,9 @@ extension CognitiveReflectionReceipt {
             "judgment": judgment.map { value in .object([
                 "reflection": .string(value.reflection),
                 "affect": value.affect.map { .double($0) } ?? .null,
+                "view": value.view.map { .object([
+                    "text": .string($0.text), "because": .string($0.because), "wouldChangeMind": .string($0.wouldChangeMind),
+                ]) } ?? .null,
                 "takeaway": value.takeaway.map { .string($0) } ?? .null,
                 "question": value.question.map { .string($0) } ?? .null,
                 "sources": .array(value.sources.map { .string($0) }),

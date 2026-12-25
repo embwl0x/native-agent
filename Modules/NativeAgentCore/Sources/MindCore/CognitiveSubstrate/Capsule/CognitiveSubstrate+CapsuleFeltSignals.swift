@@ -121,7 +121,6 @@ extension CognitiveSubstrate {
         guard spaced.split(separator: " ").count <= 4 else { return nil }
         guard !spaced.contains(where: { ".?!:;\n\"".contains($0) }) else { return nil }
         guard spaced.contains(where: \.isLetter) else { return nil }
-        guard !OrganismHorizonRegister.bareTimeWords.contains(spaced.lowercased()) else { return nil }
         return spaced
     }
 
@@ -136,12 +135,8 @@ extension CognitiveSubstrate {
             ? String(family.dropLast("_turn".count))
             : family
         if node.subjectReference.type.lowercased() != "organism_horizon",
-            let label = node.subjectReference.label?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-            !label.isEmpty,
-            case let terms = CognitiveSubstrate.feltSafeObjectTerms(in: label),
-            !terms.isEmpty {
-            return "topic|\(normalizedFamily)|\(terms.sorted().joined(separator: " "))"
+            case let words = normalizedCareText(node.subjectReference.label ?? ""), !words.isEmpty {
+            return "topic|\(normalizedFamily)|\(words)"
         }
         return "subject|\(node.subjectReference.stableKey)"
     }
@@ -181,7 +176,6 @@ extension CognitiveSubstrate {
         leadCare: (id: UUID, movementIndex: Int)?,
         relatedCareIDs: Set<UUID>,
         among cares: [CognitiveCare],
-        reachable: [CognitiveCare],
         alongside picked: [FeltFrameWord],
         signals: FeltSignals,
         at now: Date,
@@ -195,13 +189,6 @@ extension CognitiveSubstrate {
             own.story.removeAll { $0.at > now || !feltOwnMovement($0) }
             return direction * own.charge(at: now)
         }
-        let seen = Set(reachable.map(\.id))
-        var lived: Set<String> = []
-        for care in reachable {
-            for moment in care.story where moment.moved != 0 && moment.at <= now && feltOwnMovement(moment) {
-                lived.insert(word(moment.felt))
-            }
-        }
         let intensity = Self.feltIntensity(signals)
         var best: (strength: Double, word: FeltFrameWord, care: CognitiveCare)?
         for care in cares {
@@ -213,7 +200,6 @@ extension CognitiveSubstrate {
                 let strength = abs(care.movementCharge(moment, at: now))
                 guard strength >= dyn.feltAmbivalenceNodeFloor else { continue }
                 let said = word(moment.felt)
-                guard seen.contains(care.id) || lived.contains(said) else { continue }
                 guard let word = Self.feltFamilyWords.values.joined().first(where: { $0.name == said })?.frameWord,
                       picked.allSatisfy(word.canAccompany), signals.compatibleWithNamedFeeling(word) else { continue }
                 let gates = Self.signalGatedFeltWords.lazy.filter { $0.name == said }
@@ -233,7 +219,7 @@ extension CognitiveSubstrate {
             }
         }
         guard let best else { return nil }
-        return (best.strength, best.word, seen.contains(best.care.id) ? "care:" + best.care.id.uuidString : "care:held")
+        return (best.strength, best.word, "care:" + best.care.id.uuidString)
     }
 
     func feltFingerprintLine(
@@ -286,7 +272,7 @@ extension CognitiveSubstrate {
         let picked = [lead] + parts.overlays
         let care = Self.feltCarePartner(
             leadSign: leadSign, leadCare: contribution.leadCare, relatedCareIDs: contribution.relatedCareIDs,
-            among: Self.capsuleLiveCares(for: request, from: read), reachable: reachable,
+            among: reachable,
             alongside: picked, signals: signals, at: now, dynamics: dyn)
         var second = care?.word
         var counterSource = care?.source
@@ -318,17 +304,11 @@ extension CognitiveSubstrate {
             counterSource: counterSource)
     }
 
-    static func capsuleLiveCares(for request: CognitiveCapsuleRequest, from read: CognitiveFrozenRead) -> [CognitiveCare] {
-        let terms = associationTerms(in: request.userMessage)
-        return read.cares.filter { care in
-            care.fadedAt == nil && !read.associationSuppressions.contains {
-                $0.source == "care:" + care.id.uuidString && suppressionCovers($0.terms, messageTerms: terms)
-            }
-        }
-    }
-
-    static func capsuleReachableCares(for request: CognitiveCapsuleRequest, from read: CognitiveFrozenRead) -> [CognitiveCare] {
-        capsuleLiveCares(for: request, from: read)
+    static func capsuleReachableCares(terms: [String], from read: CognitiveFrozenRead) -> [CognitiveCare] {
+        let hidden = Set(read.associationSuppressions.compactMap { row in
+            row.source.hasPrefix("care:") && suppressionCovers(row.terms, messageTerms: terms) ? row.source : nil
+        })
+        return read.cares.filter { $0.fadedAt == nil && (hidden.isEmpty || !hidden.contains("care:" + $0.id.uuidString)) }
     }
 
     private static func frameFeelingWords(
@@ -380,13 +360,13 @@ extension CognitiveSubstrate {
     func feelingFrame(
         request: CognitiveCapsuleRequest,
         read: CognitiveFrozenRead,
+        reachable: [CognitiveCare],
         leadWord: FeltFrameLead?,
         counterWord: String?,
         object: String?,
         presentationState: inout CognitiveCapsulePresentationState,
-        turn: Turn?,
-        recalledMoment: CognitiveRecalledMoment? = nil
-    ) -> (frame: CognitiveFeelingFrame, withRecall: CognitiveFeelingFrame?) {
+        turn: Turn?
+    ) -> (frame: CognitiveFeelingFrame, sources: Set<String>) {
         let cognitionAvailable = Self.frameCognitionAvailable(read)
         let fingerprint = cognitionAvailable ? leadWord : nil
         let lead = fingerprint?.word
@@ -463,28 +443,26 @@ extension CognitiveSubstrate {
             sentences.append(shift)
         }
 
-        let reachable = cognitionAvailable ? Self.capsuleReachableCares(for: request, from: read) : []
+        let reachable = cognitionAvailable ? reachable : []
         var charged: [(CognitiveCare, Double)] = []
-        for care in reachable {
-            let onMind = abs(care.onMind(at: read.fixedAt))
-            if onMind > 0 { charged.append((care, onMind)) }
-        }
-        charged.sort { left, right in left.1 != right.1 ? left.1 > right.1 : left.0.id.uuidString < right.0.id.uuidString }
-        var named: [CognitiveCare] = charged.prefix(2).map { $0.0 }
         var hurting: CognitiveCare?
         var deepest = -read.personalityDynamics.feltAmbivalenceNodeFloor
         for care in reachable {
+            let onMind = abs(care.onMind(at: read.fixedAt))
+            if onMind > 0 { charged.append((care, onMind)) }
             let charge = care.charge(at: read.fixedAt)
             let first = hurting == nil && charge <= deepest
             let deeper = charge < deepest
             let tied = charge == deepest && care.id.uuidString < (hurting?.id.uuidString ?? "")
             if first || deeper || tied { hurting = care; deepest = charge }
         }
+        charged.sort { left, right in left.1 != right.1 ? left.1 > right.1 : left.0.id.uuidString < right.0.id.uuidString }
+        var named = charged.prefix(2).map { $0.0 }
         if let hurting, !named.contains(where: { $0.id == hurting.id }) {
             named = Array(named.prefix(1)) + [hurting]
         }
-        var recalledDetail: (index: Int, text: String)?
-        let cares: [String] = named.enumerated().map { index, care in
+        var sources = Set<String>()
+        let cares: [String] = named.map { care in
             let hurts = care.id == hurting?.id
             let movement: CognitiveCare.Moment?
             if hurts {
@@ -498,35 +476,18 @@ extension CognitiveSubstrate {
             let subject: String
             if care.origin == .seed, let movement, !movement.note.isEmpty {
                 subject = movement.note
-                if let recalledMoment,
-                   recalledMoment.occurredAt == movement.at,
-                   recalledMoment.id == CognitiveRecalledMoment.identity(careID: care.id, occurredAt: movement.at),
-                   recalledMoment.text == movement.note,
-                   care.story.filter({ $0.at == movement.at && $0.moved != 0 && !$0.note.isEmpty }).count == 1,
-                   let detail = remindedOfDetail(for: recalledMoment, at: read.fixedAt) {
-                    recalledDetail = (index, detail.text + feeling + " (\(detail.age))")
-                }
+                sources.insert(movement.source)
             } else {
                 subject = care.about
             }
             return capsuleLineText(subject, maxCharacters: CognitiveInnerStateReading.careSubjectCharacters) + feeling
         }
-        let leading = sentences, shownWords = frameWords, peopleRead = read.carePeopleAvailable
-        func frame(with cares: [String]) -> CognitiveFeelingFrame {
-            var phrases = leading
-            if !cares.isEmpty { phrases.append("On my mind: \(cares.joined(separator: "; ")).") }
-            if !peopleRead { phrases.append("The people my cares belong with are unread just now.") }
-            let paragraph = phrases.joined(separator: " ").components(separatedBy: .whitespacesAndNewlines)
-                .filter { !$0.isEmpty }.joined(separator: " ")
-            return CognitiveFeelingFrame(paragraph: paragraph, words: shownWords)
-        }
+        if !cares.isEmpty { sentences.append("On my mind: \(cares.joined(separator: "; ")).") }
+        if !read.carePeopleAvailable { sentences.append("The people my cares belong with are unread just now.") }
+        let paragraph = sentences.joined(separator: " ").components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }.joined(separator: " ")
         presentationState.feltShown = frameWords.isEmpty ? nil : frameWords.joined(separator: ", ")
-        let withRecall = recalledDetail.map { detail in
-            var expanded = cares
-            expanded[detail.index] = detail.text
-            return frame(with: expanded)
-        }
-        return (frame(with: cares), withRecall)
+        return (CognitiveFeelingFrame(paragraph: paragraph, words: frameWords), sources)
     }
 
     func feltContributingObject(
@@ -571,8 +532,7 @@ extension CognitiveSubstrate {
         let feltNodes = feltTintNodes(from: workspaceItems)
         let effectiveValence: Double
         if feltNodes.isEmpty {
-            let bias = dyn.personaValenceLift * (1 - Self.smoothstep(0.08, 0.20, -mood.valence))
-            effectiveValence = (mood.valence + bias).clampedSigned()
+            effectiveValence = mood.valence.clampedSigned()
         } else {
             var wsum = 0.0, wtot = 0.0
             for n in feltNodes {
@@ -587,9 +547,7 @@ extension CognitiveSubstrate {
             let g = Self.smoothstep(0.16, 0.34, abs(peak))
             let workspace = (0.45 - 0.20 * g) * mean + (0.55 + 0.20 * g) * peak
             let moodWeight = 0.35 - 0.15 * g
-            let core = (1 - moodWeight) * workspace + moodWeight * mood.valence
-            let bias = dyn.personaValenceLift * (1 - Self.smoothstep(0.08, 0.20, -workspace))
-            effectiveValence = (core + bias).clampedSigned()
+            effectiveValence = ((1 - moodWeight) * workspace + moodWeight * mood.valence).clampedSigned()
         }
         var letdown: Double?
         for node in read.snapshot.nodes where node.kind == .feltResolution && node.turnKind.contributesToLivedState {

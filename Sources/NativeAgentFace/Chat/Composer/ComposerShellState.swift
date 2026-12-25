@@ -2,7 +2,7 @@ import Foundation
 import SwiftUI
 import AppKit
 import NativeAgentShared
-// Blueprint: | `ComposerShellState.swift` | Mounted menus, context receipt, Trust confirmation and ordered composer control requests |
+// Blueprint: | `ComposerShellState.swift` | Mounted menus, the model picker and context receipt, the conversation this window composes for, Trust confirmation and ordered composer control requests |
 
 struct ComposerShellRow: Identifiable, Hashable {
     let id: String
@@ -15,9 +15,9 @@ struct ComposerShellRow: Identifiable, Hashable {
 final class ComposerShellState {
     var activePane: ChatComposerCard?
     var fullMacConfirmationSession: String?
+    @ObservationIgnored var session: String?
     var controlCommands: [ComposerControlCommand] = []
     var controlIssues: [ComposerControlCommand.Issue] = []
-    var savingChoice: Bool { controlCommands.contains { $0.operation.savesChoice } }
     var savingTrust: Bool {
         controlCommands.contains {
             if case .trust = $0.operation { return true }
@@ -35,6 +35,7 @@ final class ComposerShellState {
         contextSession = session
     }
     @ObservationIgnored private var menu: NSMenu?
+    @ObservationIgnored private var modelRows: [ComposerShellRow] = []
     @ObservationIgnored private var anchors: [ChatComposerCard: WeakAnchor] = [:]
     private final class WeakAnchor {
         weak var view: ComposerMenuAnchor.AnchorView?
@@ -50,9 +51,10 @@ final class ComposerShellState {
     func open(_ card: ChatComposerCard) -> Bool {
         guard let anchor = anchors[card]?.view, anchor.window != nil else { return false }
         if activePane == card { return true }
-        if card == .context {
+        if card == .context || card == .model {
             dismiss()
-            activePane = .context
+            modelRows = anchor.rows?() ?? []
+            activePane = card
             return true
         }
         guard let nativeMenu = anchor.build?() else { return false }
@@ -77,6 +79,7 @@ final class ComposerShellState {
                 ComposerShellRow(id: $0.id, label: $0.title + ($0.detail.map { " — " + $0 } ?? ""), isSelected: false)
             } ?? []
         }
+        if activePane == .model { return modelRows }
         func rows(in menu: NSMenu, path: String = "") -> [ComposerShellRow] {
             menu.items.filter { !$0.isSeparatorItem }.flatMap { item -> [ComposerShellRow] in
                 let label = path + item.title + (item.subtitle.map { " — " + $0 } ?? "")
@@ -90,7 +93,7 @@ final class ComposerShellState {
     var paneReadLine: String {
         switch activePane {
         case .none: "No composer pane is open."
-        case .model: "Model menu is open."
+        case .model: "Model picker is open."
         case .effort: "Thinking menu is open."
         case .trust: "Trust menu is open."
         case .context: "Context pane is open."
@@ -123,14 +126,16 @@ struct ComposerMenuAnchor: NSViewRepresentable {
     let card: ChatComposerCard
     let state: ComposerShellState?
     var live: Bool
-    let build: @MainActor () -> NSMenu
+    var build: (@MainActor () -> NSMenu)?
+    var rows: (@MainActor () -> [ComposerShellRow])?
     func makeNSView(context: Context) -> AnchorView { AnchorView() }
     func updateNSView(_ view: AnchorView, context: Context) {
         if let previous = view.card { view.state?.unregister(view, for: previous) }
         view.build = build
+        view.rows = rows
         view.card = card
         view.state = live ? state : nil
-        view.state?.register(view, for: card)
+        view.register()
     }
     static func dismantleNSView(_ view: AnchorView, coordinator: ()) {
         if let card = view.card { view.state?.unregister(view, for: card) }
@@ -139,6 +144,15 @@ struct ComposerMenuAnchor: NSViewRepresentable {
         weak var state: ComposerShellState?
         var card: ChatComposerCard?
         var build: (@MainActor () -> NSMenu)?
+        var rows: (@MainActor () -> [ComposerShellRow])?
+        func register() {
+            guard let card else { return }
+            if window == nil { state?.unregister(self, for: card) } else { state?.register(self, for: card) }
+        }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            register()
+        }
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
     }
 }

@@ -61,7 +61,7 @@ final class DesktopRouteObservation: Sendable {
         })
         state = Mutex(State(sourceFailure: initialFailure))
         if let life, let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first {
-            let id = life.attach(AppleScriptExecution.appLife(pid: app.processIdentifier, name: app.localizedName ?? bundleID))
+            let id = life.attach(AppleScriptExecution.appLife(pid: app.pid, name: app.localizedName ?? bundleID))
             state.withLock { $0.lifeID = id }
         }
         if let source {

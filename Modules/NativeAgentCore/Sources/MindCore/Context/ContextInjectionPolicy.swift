@@ -9,6 +9,7 @@ public enum ContextPrivacy: String, Codable, CaseIterable, Sendable {
 public enum ContextInjectionPolicy: String, Codable, CaseIterable, Sendable {
     case always
     case adaptive
+    case withAct = "with_act"
     case neverInject = "never_inject"
 }
 

@@ -39,8 +39,6 @@ public struct DeskHoldConflict: LocalizedError, Sendable {
 }
 
 extension DeskStore {
-    var holdsPath: URL { deskDir.appendingPathComponent("holds.json") }
-
     private func retainedRun(_ hold: DeskHold) throws -> Bool {
         try hold.by.hasPrefix("run ") && PartRunStore.exists(String(hold.by.dropFirst(4)), root: dataRoot)
     }
@@ -103,29 +101,20 @@ extension DeskStore {
     @concurrent private func editHolds<T: Sendable>(_ edit: @Sendable (inout [String: DeskHold], DeskState) throws -> T) async throws -> T {
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             return try editHoldsUnlocked(in: state) { try edit(&$0, state) }
         }
     }
 
-    func editHoldsUnlocked<T>(in state: DeskState, _ edit: (inout [String: DeskHold]) throws -> T) throws -> T {
-        var holds: [String: DeskHold]
-        do {
-            let data = try Data(contentsOf: holdsPath)
-            holds = try JSONDecoder().decode([String: DeskHold].self, from: data)
-        } catch CocoaError.fileReadNoSuchFile {
-            holds = [:]
-        } catch {
-            throw PersistenceCoreError.ioFailure(
-                "Desk holds at \(holdsPath.path) are unavailable: \(error.localizedDescription). Existing bytes were preserved.")
-        }
-        let before = holds
+    func editHoldsUnlocked<T: Sendable>(in state: DeskState, _ edit: (inout [String: DeskHold]) throws -> T) throws -> T {
+        let path = deskDir.appendingPathComponent("holds.json")
+        let saved = Kept<[String: DeskHold]>.at(path, empty: [:], form: .json().namingDamage {
+            PersistenceCoreError.ioFailure("Desk holds at \(path.path) are unavailable: \($0.localizedDescription). Existing bytes were preserved.")
+        })
         let open = Set(state.items.filter { !$0.status.isTerminal }.map(\.handle))
-        holds = try holds.filter { try open.contains($0.key) && retainedRun($0.value) }
-        let result = try edit(&holds)
-        if holds != before {
-            try DurableFiles.writeDataAtomicDurable(try JSONEncoder().encode(holds), to: holdsPath)
+        return try saved.edit { holds in
+            holds = try holds.filter { try open.contains($0.key) && retainedRun($0.value) }
+            return try edit(&holds)
         }
-        return result
     }
 }

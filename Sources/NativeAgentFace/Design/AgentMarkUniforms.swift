@@ -9,6 +9,7 @@ struct AgentMarkUniforms: Equatable, Sendable {
     var swell: Double
     var waiting: Double
     var trouble: Double
+    var hearing = 0.0
 
     var isStill: Bool { energy == 0 && flow == 0 && spin == 0 }
 
@@ -17,13 +18,14 @@ struct AgentMarkUniforms: Equatable, Sendable {
         let next = AgentMarkUniforms(energy: step(energy, target.energy), flow: step(flow, target.flow),
                                      spin: step(spin, target.spin), coherence: step(coherence, target.coherence),
                                      swell: step(swell, target.swell), waiting: step(waiting, target.waiting),
-                                     trouble: step(trouble, target.trouble))
+                                     trouble: step(trouble, target.trouble), hearing: step(hearing, target.hearing))
         return next.distance(to: target) < snap ? target : next
     }
 
     func distance(to other: AgentMarkUniforms) -> Double {
         [abs(energy - other.energy), abs(flow - other.flow), abs(spin - other.spin), abs(coherence - other.coherence),
-         abs(swell - other.swell), abs(waiting - other.waiting), abs(trouble - other.trouble)].max() ?? 0
+         abs(swell - other.swell), abs(waiting - other.waiting), abs(trouble - other.trouble),
+         abs(hearing - other.hearing)].max() ?? 0
     }
 }
 
@@ -32,6 +34,8 @@ extension AgentMarkUniforms {
         switch kind {
         case .rest, .stopping:
             self.init(energy: 0, flow: 0, spin: 0, coherence: 1, swell: 1, waiting: 0, trouble: 0)
+        case .hearing:
+            self.init(energy: 0, flow: 0, spin: 0, coherence: 1, swell: 1.1, waiting: 0, trouble: 0, hearing: 1)
         case .thinking:
             self.init(energy: 0.55, flow: -0.7, spin: -0.05, coherence: 0.3, swell: 1, waiting: 0, trouble: 0)
         case .writing:

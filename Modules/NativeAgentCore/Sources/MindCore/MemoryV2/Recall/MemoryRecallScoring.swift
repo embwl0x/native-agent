@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MemoryRecallScoring.swift` | `MemoryRecallScoring`: candidate bounds, decay and explicit kinds |
+// Blueprint: | `MemoryRecallScoring.swift` | `MemoryRecallScoring`: the words of a memory and how much each says, which is less the more often the memories and the words they were drawn from hold it; lexical weight, decay and explicit kinds |
 
 
 public let memoryNearVerbatimSimilarity: Double = 0.96
@@ -14,11 +14,6 @@ public let memoryDecayHalfLifeDays: [String: Double] = [
 ]
 
 public enum MemoryRecallScoring {
-    public static func relevanceCandidateLimit(topK: Int, count: Int) -> Int {
-        let bounded = min(max(topK, 0), count)
-        return bounded > count / 12 ? count : min(count, max(bounded * 12, 60))
-    }
-
     public static func lexicalBoostWeight(denseSimilarities: [Double]) -> Double {
         guard denseSimilarities.count >= 2 else { return 0 }
         let count = Double(denseSimilarities.count)
@@ -63,75 +58,99 @@ public enum MemoryRecallScoring {
     }
 
     public static func lexicalTokens(_ text: String) -> [String] {
-        text.lowercased()
-            .split { character in
-                !(character.isLetter || character.isNumber)
-            }
-            .map { RecallLexicalNormalization.term(String($0)) }
-            .filter { !$0.isEmpty }
+        RecallLexicalNormalization.words(text.lowercased()).map(RecallLexicalNormalization.term)
+    }
+
+    static func memoryTokens(_ text: String) -> [String] {
+        RecallLexicalNormalization.memoryWords(text)
+    }
+
+    public static func heard(in evidence: JSONValue?) -> String? {
+        guard let words = evidence?.objectValue?["words"]?.nonemptyString,
+              !ContextSecretContentPolicy.containsSecretLikeContent(words) else { return nil }
+        return words
+    }
+
+    package static func rarity(hits: Int, among documents: Int) -> Double {
+        let hits = Double(min(hits, documents))
+        return pow(log(1 + (Double(documents) - hits + 0.5) / (hits + 0.5)), 1.5)
     }
 
     public static func lexicalContentTerms(_ text: String?) -> [String] {
         guard let text else { return [] }
-        return Array(
-            Set(lexicalTokens(text)).subtracting(RecallLexicalNormalization.stopWords)
-        )
+        return Array(Set(memoryTokens(text)))
     }
 
     struct LexicalDocument: Sendable {
         let termCounts: [String: Int]
         let length: Int
+        let linked: Set<String>
 
-        init(_ text: String) {
-            let tokens = lexicalTokens(text)
+        init(_ memory: StoredMemory) {
+            let heard = MemoryRecallScoring.heard(in: memory.evidence)
+            let person = MemoryPersonNames(MemoryPersonNames.read(metadata: memory.metadata, evidence: memory.evidence, text: memory.content))
+            let tokens = memoryTokens(memory.content)
+            var counts = Dictionary(uniqueKeysWithValues: lexicalContentTerms(heard).map { ($0, 0) })
+            for token in tokens { counts[token, default: 0] += 1 }
+            for name in person.terms { counts[name] = 1 }
+            linked = person.terms
             length = tokens.count
-            termCounts = tokens.reduce(into: [:]) { $0[$1, default: 0] += 1 }
+            termCounts = counts
         }
     }
 
-    package static func bm25Scores(
-        queryTerms: [String],
-        documents: [(termCounts: [String: Int], length: Int)],
-        k1: Double = 1.2,
-        b: Double = 0.75
-    ) -> [Double] {
-        LexicalIndex(documents).scores(queryTerms: queryTerms, k1: k1, b: b)
+    package struct BM25: Sendable {
+        private let count: Int
+        private let average: Double
+        private let k1 = 1.2
+        private let b = 0.75
+
+        package init(documents: Int, length: Int) {
+            count = documents
+            average = Double(max(1, length)) / Double(documents)
+        }
+
+        package func rarity(hits: Int) -> Double { MemoryRecallScoring.rarity(hits: hits, among: count) }
+
+        package func score(frequency: Int, length: Int, rarity: Double) -> Double {
+            guard length > 0, frequency > 0 else { return 0 }
+            let f = Double(frequency)
+            let denom = f + k1 * (1.0 - b + b * (Double(length) / average))
+            return denom > 0 ? rarity * ((f * (k1 + 1.0)) / denom) : 0
+        }
     }
 
     struct LexicalIndex: Sendable {
         private let lengths: [Int]
         private let totalLength: Int
-        private let postings: [String: [(row: Int, frequency: Int)]]
+        private let postings: [String: [(row: Int, frequency: Int, linked: Bool)]]
 
-        init(_ documents: [(termCounts: [String: Int], length: Int)]) {
+        init(_ documents: [LexicalDocument]) {
             lengths = documents.map(\.length)
             totalLength = lengths.reduce(0, +)
-            var postings: [String: [(row: Int, frequency: Int)]] = [:]
+            var postings: [String: [(row: Int, frequency: Int, linked: Bool)]] = [:]
             for (row, document) in documents.enumerated() {
                 for (term, frequency) in document.termCounts {
-                    postings[term, default: []].append((row, frequency))
+                    postings[term, default: []].append((row, frequency, document.linked.contains(term)))
                 }
             }
             self.postings = postings
         }
 
-        func scores(queryTerms: [String], rows: Set<Int>? = nil, k1: Double = 1.2, b: Double = 0.75) -> [Double] {
+        func scores(queryTerms: [String], rows: Set<Int>? = nil) -> [Double] {
             var scores = [Double](repeating: 0, count: lengths.count)
             let count = rows?.count ?? lengths.count
             guard count > 0, !queryTerms.isEmpty else { return scores }
             let length = rows?.reduce(0) { $0 + lengths[$1] } ?? totalLength
-            let n = Double(count)
-            let average = Double(max(1, length)) / n
-            let multiplicity = queryTerms.reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+            let measure = BM25(documents: count, length: length)
+            var linkedMatches = MemoryPersonNames.Matches()
             for term in queryTerms {
                 guard let posting = postings[term] else { continue }
                 let hits = rows.map { rows in posting.filter { rows.contains($0.row) } } ?? posting
-                let df = Double(hits.count * multiplicity[term, default: 0])
-                let idf = log(1.0 + (n - df + 0.5) / (df + 0.5))
-                for (row, frequency) in hits where lengths[row] > 0 && frequency > 0 {
-                    let f = Double(frequency)
-                    let denom = f + k1 * (1.0 - b + b * (Double(lengths[row]) / average))
-                    if denom > 0 { scores[row] += idf * ((f * (k1 + 1.0)) / denom) }
+                let rarity = measure.rarity(hits: hits.count)
+                for (row, frequency, linked) in hits {
+                    let weight = measure.score(frequency: frequency, length: lengths[row], rarity: rarity)
+                    scores[row] += linked ? linkedMatches.gain(weight, at: row) : weight
                 }
             }
             return scores

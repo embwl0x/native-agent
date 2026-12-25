@@ -38,14 +38,14 @@ as paragraph breaks. Object replacement characters are not readable text.
 Read the returned more address to continue, or any thing address to focus.
 File material includes its SHA-256 version. File more addresses retain that
 version; a changed file requires reading from the start. Preserve the full cursor.
-Use NativeKit.sourceAddress to recover the source file from those addresses.
-Do not pass a synthetic cell or page cursor to the raw source provider.
+Use sense.source.read() for the file already supplied with that cursor.
+NativeKit.sourceAddress recovers the path if you need it.
 
 Use readable roles from the format and ordinal text names in reading order;
 archive identifiers belong in addresses, never labels. A NativeKit item with
 `aggregate: true` keeps its content as detail while its descendants print it
 once. An item with `addressedOnly: true` stays in things and prints only on a
-direct read of its address. DOCX, RTF and RTFD use this for table rows and cells. PPTX
+direct read of its address. DOCX, PPTX, EPUB, RTF and RTFD use this for table rows and cells. PPTX
 shapes own separate paragraph things. Numbers reports the populated data
 extent and omits empty cells, rather than presenting the allocated grid as data.
 

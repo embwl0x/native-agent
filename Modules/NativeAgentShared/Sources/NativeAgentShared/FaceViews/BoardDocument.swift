@@ -8,10 +8,18 @@ import AppKit
 import SwiftUI
 // Blueprint: | `BoardDocument.swift` | A board kept as a `.board` Make piece: one JSON document of elements, read, changed and written whole |
 
+extension PartFace.Value {
+    public var members: [String: PartFace.Value]? { if case .object(let fields) = self { fields } else { nil } }
+    public var items: [PartFace.Value]? { if case .array(let values) = self { values } else { nil } }
+}
+
 public struct BoardDocument: Sendable, Equatable {
     public static let tableRef = "table"
     public static let type = "board"
+    public static let viewType = "view"
+    public static let reelType = "reel"
     public static func isBoard(type: String) -> Bool { type.lowercased() == Self.type }
+    public static func holdsElements(type: String) -> Bool { [Self.type, viewType, reelType].contains(type.lowercased()) }
 
     public enum PaintColor: String, CaseIterable, Sendable {
         case white, yellow, green, blue, purple, peach, ink
@@ -89,6 +97,21 @@ public struct BoardDocument: Sendable, Equatable {
 
     public func element(_ id: String) -> Element? { elements.first { $0.id == id } }
 
+    public static let flowTypes = ["row", "paragraph", "setting", "mark", "picture"]
+
+    public var view: [String: PartFace.Value]? { fields["view"]?.members }
+
+    public var viewFault: String? {
+        guard let view else { return "a view needs its \"view\" object, {title, face} or {title, code}." }
+        guard view["face"] == nil || view["code"] == nil else { return "a view has a face or code, not both." }
+        if let face = view["face"], face.members == nil { return "its face is an object with sections." }
+        if let code = view["code"], code.stringValue?.isEmpty != false { return "its code is JavaScript defining face(input)." }
+        return nil
+    }
+
+    public func setting(_ id: String) -> PartFace.Value? {
+        element(id).flatMap { $0.type == "setting" ? $0.fields["value"] : nil }
+    }
 
     @discardableResult public mutating func move(_ ids: [String], dx: Double, dy: Double) -> Bool {
         guard dx.rounded() != 0 || dy.rounded() != 0 else { return false }

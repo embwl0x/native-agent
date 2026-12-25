@@ -30,23 +30,11 @@ package enum ChatToolSessionInjection {
         }
         var out = input
         out["__session_id"] = .string(sessionId)
-        if toolName == "scratchpad_read", (out["session_id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if toolName == "scratchpad_read" || toolName == "tool_result_page", out["session_id"]?.trimmedString == nil {
             out["session_id"] = .string(sessionId)
         }
         if toolName == "search_chat_history" {
             out["current_session_id"] = .string(sessionId)
-        }
-        if toolName == "tool_result_page" {
-            let hasSession: Bool = {
-                if case .string(let s) = out["session_id"] ?? .null,
-                   !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return true
-                }
-                return false
-            }()
-            if !hasSession {
-                out["session_id"] = .string(sessionId)
-            }
         }
         return out
     }

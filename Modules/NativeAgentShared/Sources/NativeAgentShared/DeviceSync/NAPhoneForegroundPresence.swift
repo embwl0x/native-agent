@@ -3,19 +3,19 @@ import Foundation
 
 public enum NAPhoneForegroundPresence {
     public static let statusKey = "phone.foreground"
+    public static let sessionKey = "phone.session"
     public static let beat: TimeInterval = 30
-    public static let receiveInterval: TimeInterval = 0.75
     public static let window: TimeInterval = 60
 
-    public static func signedValue(secret: Data) throws -> String {
+    public static func signedValue(secret: Data, facts: [String: String] = [:]) throws -> String {
         let message = try BridgeMessage.make(sender: "ios", text: "",
-            metadata: ["kind": statusKey]).signed(with: secret)
+            metadata: facts.merging(["kind": statusKey]) { _, kind in kind }).signed(with: secret)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         return String(decoding: try encoder.encode(message), as: UTF8.self)
     }
 
-    public static func activityDate(value: String, writtenAt: Date?, secret: Data) throws -> Date {
+    public static func read(value: String, writtenAt: Date?, secret: Data) throws -> (at: Date, facts: [String: String]) {
         guard let writtenAt else {
             throw DeviceSyncError.underlying(message: "The iPhone contact record has no server date.")
         }
@@ -26,6 +26,6 @@ public enum NAPhoneForegroundPresence {
               message.verifySignature(secret: secret) else {
             throw DeviceSyncError.underlying(message: "The iPhone contact record has no verified signature for this pairing.")
         }
-        return writtenAt
+        return (writtenAt, message.metadata ?? [:])
     }
 }

@@ -14,6 +14,15 @@ extension AgentScreen {
         let limited: Bool
         let prefix: String
 
+        var opened: Self { Self(session: session, peer: peer, limited: false, prefix: prefix) }
+
+        private init(session: String?, peer: String?, limited: Bool, prefix: String) {
+            self.session = session
+            self.peer = peer
+            self.limited = limited
+            self.prefix = prefix
+        }
+
         init(_ workspace: WorkspaceOperation, scope: String?, root: URL) {
             let turn = workspace.turn
             let caller = turn.flatMap { PeerDataTaint.attestedPeerID(turn: $0) }
@@ -54,10 +63,14 @@ extension AgentScreen {
         let lead: String
         let read: String
         var detail = ""
+        var identity = ""
         var previous: Mark?
         var peerSource: String?
+        var send: String?
+        var program = false
+        var moving: String?
         var changed: Bool { previous?.fp != mark.fp }
-        var needsLook: Bool { priority.rawValue <= Priority.slipping.rawValue }
+        var needsLook: Bool { priority == .person || priority.rawValue <= Priority.slipping.rawValue }
         func line(_ now: Date, short: Bool) -> String {
             let change: String
             if let previous {
@@ -65,7 +78,34 @@ extension AgentScreen {
             } else { change = "new to view" }
             let elapsed = now.timeIntervalSince1970 - mark.at
             let when = mark.at == Date.distantPast.timeIntervalSince1970 || elapsed < -1 ? "age unknown" : AgentScreen.age(max(0, elapsed)) + " ago"
-            return lead + " · " + change + " · " + when + (short ? "" : detail + " · " + read)
+            return lead + " · " + change + " · " + when + (short ? "" : identity + detail + " · " + read)
+        }
+    }
+
+    struct DeskMove {
+        let move: DeskNextMove
+        let priority: WorkMatter.Priority
+        let holder: String
+        let rest: String?
+
+        init(_ item: DeskItem, in state: DeskState, info: DeskSequencing.ItemPlan?, parked: Bool, limited: Bool, root: URL, now: Date) {
+            move = DeskNextMove(item, in: state, plan: info, dataRoot: root, at: now)
+            rest = limited ? nil : OwnWork.rest(item)
+            switch move {
+            case _ where rest != nil: priority = .busy; holder = "Mine"
+            case .closed: priority = .observed; holder = "Closed"
+            case .owner: priority = .person; holder = "User · decision"
+            case .other(let name, let confirmed):
+                priority = .other
+                holder = limited ? "With another" : "With " + AgentScreen.clip(name, 32) + (confirmed ? "" : " (unconfirmed)")
+            case .agent:
+                priority = parked ? .busy : .mine
+                holder = priority == .mine ? "Mine" : "Mine · parked"
+            case .event(.moment(.at(let date))) where date <= now: priority = .slipping; holder = "Mine · due"
+            case .event(.cause(.at(let date))) where date <= now: priority = .slipping; holder = "Mine · due"
+            case .event(.review), .event(.stopped), .event(.unavailable): priority = .slipping; holder = "Mine · review"
+            case .event: priority = info?.blockedByCycle == true ? .slipping : .busy; holder = priority == .slipping ? "Mine · cycle" : "Waiting"
+            }
         }
     }
 
@@ -92,33 +132,58 @@ extension AgentScreen {
                 }
             }
             if audience.limited && audience.session == nil { gaps.append("conversation identity unavailable"); return }
+            if !opening && !audience.limited {
+                let represented = Set(world.work.map(\.id) + (world.desk?.items.map(\.handle) ?? []))
+                for matter in world.waiting.matters where matter.kind == .approval || matter.kind == .inbox {
+                    guard matter.records.isDisjoint(with: represented) else { continue }
+                    guard matter.sources.allSatisfy({ PeerTrust.ownerTrusts($0, dataRoot: root) }) else { continue }
+                    let at = NativeTimestampFormat.parseISO8601FractionalFirst(matter.since) ?? .distantPast
+                    let title = AgentScreen.clip(WorkOverviewRead.safe(matter.title), 96)
+                    let mark = Mark(fp: SHA256Hex.of(utf8: title), line: "waiting", at: at.timeIntervalSince1970)
+                    add("waiting:" + matter.id, mark, .person, "User · " + title, matter.ref)
+                }
+                if !world.waiting.unavailable.isEmpty { gaps.append("some user decisions unavailable") }
+            }
             if !gapsContain(world, "work") { jobs(world) }
             if !gapsContain(world, "held"), let work = world.exchanges { held(work, conversations: world.records) }
-            if !gapsContain(world, "desk"), let state = world.desk, let plan = world.deskPlan { desk(state, plan: plan, split: world.split) }
-            if !opening && !audience.limited { catalogs(world) }
+            let links = audience.limited ? DeskLinks() : others(world)
+            if !gapsContain(world, "desk"), let state = world.desk, let plan = world.deskPlan {
+                desk(state, plan: plan, split: world.split, links: links, all: world.includeDesk)
+            }
             rows.sort { a, b in
+                if a.program != b.program { return !a.program }
+                if (a.priority == .person) != (b.priority == .person) { return a.priority == .person }
                 if a.priority != b.priority { return a.priority.rawValue < b.priority.rawValue }
+                if a.priority == .person { return (a.mark.at, a.key) < (b.mark.at, b.key) }
                 if a.changed != b.changed { return a.changed }
                 return (a.mark.at, a.key) > (b.mark.at, b.key)
             }
+        }
+
+        func underway(_ who: String, _ title: String, since: Date?) -> String {
+            let time = since.map { " (" + AgentScreen.age(max(0, now.timeIntervalSince($0))) + ")" } ?? ""
+            return AgentScreen.clip(who, 24) + ": " + AgentScreen.clip(title, 56) + time
         }
 
         private func gapsContain(_ world: AgentWorld, _ key: String) -> Bool {
             world.pending.contains(key) || world.unread.contains(key) || world.failures[key] != nil
         }
 
+        @discardableResult
         mutating func add(_ id: String, _ mark: Mark, _ priority: WorkMatter.Priority, _ lead: String, _ read: String,
-                          detail: String = "", settled: Bool = false, peerSource: String? = nil) {
+                          detail: String = "", identity: String = "", settled: Bool = false, peerSource: String? = nil, send: String? = nil, program: Bool = false,
+                          moving: String? = nil) -> Bool {
             let key = audience.prefix + id
             let old = seen?.marks[key]
-            if settled && (old == nil || old?.fp == mark.fp) { return }
+            if settled && (old == nil || old?.fp == mark.fp) { return false }
             if let old, old.at > mark.at, old.fp != mark.fp {
                 if !gaps.contains("older evidence than last look") { gaps.append("older evidence than last look") }
-                return
+                return false
             }
-            let row = WorkMatter(key: key, mark: mark, priority: priority, lead: lead, read: read, detail: detail, previous: old,
-                                 peerSource: peerSource)
-            if !opening || row.changed || row.needsLook || audience.peer != nil { rows.append(row) }
+            let row = WorkMatter(key: key, mark: mark, priority: priority, lead: lead, read: read, detail: detail, identity: identity, previous: old,
+                                 peerSource: peerSource, send: send, program: program, moving: moving)
+            if !opening || row.changed || row.needsLook || moving != nil || audience.peer != nil { rows.append(row) }
+            return true
         }
 
         private mutating func jobs(_ world: AgentWorld) {
@@ -136,8 +201,12 @@ extension AgentScreen {
                     priority = .returned
                     next = "Mine · not yet judged"
                 } else if job.state == .needsYou {
-                    priority = .decision
-                    next = "Mine · decide"
+                    priority = job.asks == .user || job.asks == .elsewhere ? .person : .decision
+                    next = switch job.asks {
+                    case .user: "The user's · decide"
+                    case .elsewhere: "User · decide in " + AgentScreen.clip(job.name, 32)
+                    case .agent, nil: "Mine · decide"
+                    }
                 } else if job.working {
                     priority = job.wait == nil ? .busy : .other
                     next = (job.wait == nil ? "With " : "Waiting for ") + AgentScreen.clip(worker, 32)
@@ -147,23 +216,24 @@ extension AgentScreen {
                 }
                 let title = audience.limited ? "brief withheld" : AgentScreen.clip(job.title, 76)
                 let who = job.working && job.state != .needsYou ? "" : AgentScreen.clip(worker, 32) + " · "
-                let lead = [next, who + job.status, title, String(job.id.prefix(12))].joined(separator: " · ")
-                var detail = job.check.map { " · check " + $0 } ?? (job.needsJudgment ? " · no verified check" : "")
-                if let evidence = job.evidence { detail += " · " + evidence }
+                let lead = [next, who + job.status, title, AgentJob.shortName(job.id)].joined(separator: " · ")
+                var detail = job.evidence.map { " · " + $0 } ?? ""
+                if !audience.limited && !opening { detail += " · I asked " + NativeTimestampFormat.plainZulu(job.at) }
                 if let handle = job.desk, !opening, !audience.limited {
                     if !gapsContain(world, "desk"), let desk = world.desk, let item = desk.commissionItem(handle) {
                         detail += " · desk." + item.alias + " " + AgentScreen.clip(AgentScreen.deskState(item), 48)
                     } else { detail += " · Desk link unconfirmed" }
                 }
-                if job.needsJudgment && !opening && !audience.limited { detail += " · agent.accept {ending:\"\(job.once)\"}" }
+                if job.needsJudgment && !opening && !audience.limited { detail += job.acceptance.map { " · agent.accept " + $0 } ?? "" }
                 add(id, mark, priority, lead, "agent.read {job:\"\(job.id)\"}", detail: detail,
-                    settled: !job.working && !job.needsJudgment)
+                    settled: !job.working && !job.needsJudgment,
+                    moving: job.state == .working && job.wait == nil && !audience.limited ? underway(worker, job.title, since: job.at) : nil)
             }
         }
 
         private mutating func held(_ work: HeldSends.Work, conversations: [AgentConversationRecord]) {
-            if work.omitted > 0 || work.unreadable > 0 {
-                gaps.append(audience.limited ? "held coverage incomplete" : "held: \(work.omitted) beyond limit, \(work.unreadable) unreadable")
+            if work.unreadable > 0 {
+                gaps.append(audience.limited ? "held coverage incomplete" : "held: \(work.unreadable) unreadable")
             }
             let prefix = audience.prefix + "held:"
             var records = work.rows
@@ -179,68 +249,63 @@ extension AgentScreen {
             for id in missing.prefix(16) {
                 let record = owner.read(id)
                 if record.unreadable != nil { gaps.append("held outcome unavailable"); continue }
-                guard !record.owed else { gaps.append("held exchange outside current coverage"); continue }
+                guard !record.awaited else { gaps.append("held exchange outside current coverage"); continue }
                 records.append(record)
             }
             let owners: [String: AgentConversationRecord] = opening ? [:] : Dictionary(uniqueKeysWithValues: conversations.map { ($0.id, $0) })
             for record in records {
                 guard let sent = record.sent, audience.allows(sent), let contact = sent.contact else { continue }
-                let state = record.withdrawn != nil ? "withdrawn" : record.answered != nil ? "answered" : "awaited"
-                let at = record.withdrawn?.at ?? record.answered?.at ?? sent.at
-                let late = record.owed && sent.byPerson != true && HeldSends.silenceReview.contains(now.timeIntervalSince(sent.at))
-                let next = late ? "Mine · review silence" : record.owed ? "Awaiting reply"
-                    : record.answered != nil && record.delivered == nil ? "Mine · read answer" : "No longer waiting"
+                let state = record.withdrawn != nil ? "withdrawn" : record.answered != nil ? "answered"
+                    : record.passed != nil ? "passed over" : "awaited"
+                let at = record.withdrawn?.at ?? record.answered?.at ?? record.passed?.at ?? sent.at
+                let late = record.silenceUnreviewed(at: now)
+                let next = record.nextMove(at: now)
                 let name = AgentScreen.clip(sent.name ?? contact, 32)
                 var detail = ""
-                if record.owed && !opening {
+                if record.awaited && !opening {
                     let owner = sent.row.flatMap { owners[$0] }.flatMap { $0.agent == contact ? $0 : nil }
                     let exchange = owner?.exchanges?.last { $0.id == record.id }
-                    let delivered = owner?.acceptedHeldSend(record.id) == true || exchange?.deliveredAt != nil || exchange?.recipientEvidence != nil
+                    let delivered = owner.map { row in
+                        exchange.map { AgentMessageStanding.of($0, in: row, contact: name, answered: false).heard } ?? row.acceptedHeldSend(record.id)
+                    } == true
                     detail = delivered ? " · delivered, no answer yet" : " · delivery unconfirmed here"
                 }
-                if record.owed, let question = sent.text, !audience.limited { detail += " · asked " + AgentScreen.clip(question, 84) }
+                if !opening && !audience.limited {
+                    detail += (sent.byPerson == true ? " · user asked " : " · I asked ") + NativeTimestampFormat.plainZulu(sent.at)
+                }
                 let lead = [next, name, state, "exchange " + String(record.id.prefix(8))].joined(separator: " · ")
                 let priority: WorkMatter.Priority
                 if late { priority = .slipping }
-                else if record.owed { priority = .other }
+                else if record.awaited { priority = .other }
                 else if record.answered != nil && record.delivered == nil { priority = .mine }
                 else { priority = .observed }
                 add("held:" + record.id, Mark(fp: state, line: state, at: at.timeIntervalSince1970),
                     priority, lead, HeldSends.readCall(record.id, agent: contact),
-                    detail: detail, settled: record.withdrawn != nil || record.delivered != nil)
+                    detail: detail, settled: record.withdrawn != nil || record.delivered != nil || record.owed && !record.awaited, send: record.awaited ? record.id : nil)
             }
         }
 
-        private mutating func desk(_ state: DeskState, plan: DeskSequencing.Plan, split: DeskSplit) {
+        struct DeskLinks {
+            var related = Set<String>()
+            var represented = Set<String>()
+        }
+
+        private mutating func desk(_ state: DeskState, plan: DeskSequencing.Plan, split: DeskSplit, links: DeskLinks, all: Bool) {
             let parked = Set(split.parked.map(\.handle))
-            for item in state.items where audience.allows(item) {
+            for item in state.items where all || links.related.contains(item.handle) {
+                guard !links.represented.contains(item.handle), audience.allows(item) else { continue }
                 if item.status.isTerminal && seen?.marks[audience.prefix + "desk:" + item.handle] == nil { continue }
                 let info = plan.byHandle[item.handle]
                 if info == nil && !item.status.isTerminal { gaps.append("desk." + item.alias + " sequencing") }
-                let move = DeskNextMove(item, in: state, plan: info, dataRoot: root, at: now)
-                let priority: WorkMatter.Priority
-                let holder: String
-                switch move {
-                case .closed: priority = .observed; holder = "Closed"
-                case .owner: priority = .person; holder = "User · decision"
-                case .other(let name, let confirmed):
-                    priority = .other
-                    holder = audience.limited ? "With another" : "With " + AgentScreen.clip(name, 32) + (confirmed ? "" : " (unconfirmed)")
-                case .agent:
-                    priority = parked.contains(item.handle) ? .busy : .mine
-                    holder = priority == .mine ? "Mine" : "Mine · parked"
-                case .event(.moment(.at(let date))) where date <= now: priority = .slipping; holder = "Mine · due"
-                case .event(.cause(.at(let date))) where date <= now: priority = .slipping; holder = "Mine · due"
-                case .event(.review), .event(.stopped), .event(.unavailable): priority = .slipping; holder = "Mine · review"
-                case .event: priority = info?.blockedByCycle == true ? .slipping : .busy; holder = priority == .slipping ? "Mine · cycle" : "Waiting"
-                }
+                let reading = DeskMove(item, in: state, info: info, parked: parked.contains(item.handle), limited: audience.limited, root: root, now: now)
+                let move = reading.move, holder = reading.holder, rest = reading.rest
                 let blocks = info?.effectiveBlockers ?? []
                 let status = audience.limited ? item.status.rawValue : AgentScreen.deskState(item)
-                let condition = audience.limited ? holder : move.condition
+                let condition = audience.limited ? holder : rest ?? move.condition
                 let title = audience.limited ? "linked step" : item.plainTitle
                 var facts = [status, condition, title, holder, item.step?.words ?? ""]
                 if !audience.limited {
-                    facts += [item.blockedReason ?? "", item.deferUntil ?? "", blocks.joined(separator: ","), item.step?.until ?? ""]
+                    facts += [item.blockedReason ?? "", item.deferUntil ?? "", blocks.joined(separator: ","), item.step?.until ?? "", item.aim?.met ?? ""]
                 }
                 let at = NativeTimestampFormat.parseISO8601FractionalFirst(item.updatedAt) ?? .distantPast
                 let summary = AgentScreen.clip(status + " · " + condition, 80)
@@ -251,18 +316,28 @@ extension AgentScreen {
                 var detail = ""
                 if !opening && !audience.limited && !item.status.isTerminal {
                     let entry = MyQueue.entry(item)
-                    let next = info == nil ? "sequence unknown" : move.comesBack(entry, at: now) ?? move.condition
-                    detail = " · " + AgentScreen.clip(next, 90)
+                    detail += " · from " + item.origin.rawValue + " " + item.openedAt
+                    let next = info == nil ? "sequence unknown" : rest ?? move.comesBack(entry, at: now, handoff: DeskWaitReading.handoff(root)) ?? move.condition
+                    detail += " · " + AgentScreen.clip(next, 90)
                     if let entry, !entry.peerBorn {
                         detail += " · " + AgentScreen.clip(entry.step.words, 84)
                         if let until = entry.step.until { detail += " · until " + AgentScreen.clip(until, 54) }
+                        if let aim = item.aim { detail += " · aim " + AgentScreen.clip(aim.met, 54) }
                     }
                     if !blocks.isEmpty { detail += " · blocked by " + AgentScreen.clip(blocks.joined(separator: ", "), 96) }
                     if let reason = item.blockedReason { detail += " · " + AgentScreen.clip(reason, 64) }
                     if info?.isDeferred == true, let until = item.deferUntil { detail += " · deferred until " + AgentScreen.clip(until, 36) }
                 }
-                add("desk:" + item.handle, mark, priority, lead, "app {item:\"\(name)\"}", detail: detail, settled: item.status.isTerminal)
+                add("desk:" + item.handle, mark, reading.priority, lead, "app {item:\"\(name)\"}", detail: detail, settled: item.status.isTerminal)
             }
         }
+    }
+}
+
+extension HeldSend {
+    func nextMove(at now: Date) -> String {
+        if silenceUnreviewed(at: now) { return "Mine · review silence" }
+        if awaited { return "Awaiting reply" }
+        return answered != nil && delivered == nil ? "Mine · read answer" : "No longer waiting"
     }
 }

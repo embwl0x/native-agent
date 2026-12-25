@@ -110,10 +110,12 @@ extension MacScreenWatch {
         let source = defaultMacAXElementSource(), deadline = Date().addingTimeInterval(Self.inspectionBudget)
         var why = "Secret-field inspection exceeded its deadline."
         let found: [MacAXFrame]? = context.holding(\.readDeadline, deadline) {
-            context in let roots = source.windowRoots(pid: pid, context: context).filter { MacAXWindowIdentity.rectsMatch($0.identity.frame, frame) }
-            guard roots.count == 1 else { why = "Window selection matched \(roots.count) AX roots."; return nil }
+            context in
+            guard let root = source.windowRoots(pid: pid, context: context).first(where: {
+                $0.identity.number == windowNumber && MacAXWindowIdentity.rectsMatch($0.identity.frame, frame)
+            }) else { why = "The watched window moved, closed or could not be read."; return nil }
             do {
-                let nodes = try MacScreenViewTextRedaction.inspectSecretFields(source: source, root: roots[0].ref, deadline: deadline, context: context)
+                let nodes = try MacScreenViewTextRedaction.inspectSecretFields(source: source, root: root.ref, deadline: deadline, context: context)
                 return MacScreenViewTextRedaction.secretFrames(nodes: nodes,
                     geometry: MacScreenViewGeometry(bounds: frame, pixelWidth: 1, pixelHeight: 1), deadline: deadline, context: context)
             } catch {
@@ -132,7 +134,6 @@ extension MacScreenWatch {
         }
         let paint = state.withLock { state -> (Set<MacAXFrame>, Int)? in
             guard state.ended == nil, !state.spent, !Task.isCancelled else { return nil }
-            state.inspectedSuccessfully = true
             if fields != state.secrets {
                 state.frameMasks.formUnion(fields)
                 state.secrets = fields; state.verdict += 1; state.newest = nil

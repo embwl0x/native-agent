@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
-// Blueprint: | `ContextAtomID.swift` | Canonical context atom identifier and stable source, atom and delivery digests |
+import NativeAgentShared
+// Blueprint: | `ContextAtomID.swift` | Canonical context atom identifier and stable source and atom digests |
 
 public struct ContextAtomID: RawRepresentable, Codable, Hashable, Sendable, Comparable {
     public let rawValue: String
@@ -33,14 +34,6 @@ public enum ContextStableID {
         ]))
     }
 
-    package static func delivery(sessionID: String, userMessageID: String) -> String {
-        digest(parts: ["context-delivery-v1", sessionID, userMessageID])
-    }
-
-    package static func delivery(text: String) -> String {
-        digest(parts: [text])
-    }
-
     public static func digest(parts: [String]) -> String {
         var hasher = SHA256()
         for part in parts {
@@ -49,6 +42,6 @@ public enum ContextStableID {
             withUnsafeBytes(of: &length) { unsafe hasher.update(bufferPointer: $0) }
             hasher.update(data: bytes)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 }

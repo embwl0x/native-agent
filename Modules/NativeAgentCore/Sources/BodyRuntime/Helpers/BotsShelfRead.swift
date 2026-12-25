@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 // Blueprint: | `BotsShelfRead.swift` | `BotRunnerScheduler.BotSchedule` drives shared shelf, Desk and phone classification |
 
 public struct DeskMissedBot: Identifiable, Equatable, Sendable {
@@ -50,7 +51,7 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
     public var lastEvent: BotEventRecord? = nil
     public var wakeReadIssue: String? = nil
     public var unattendedAllowed: Bool = true
-    public var followingModel: String? = nil
+    public var choice: ProviderTurnChoice? = nil
     public var running = false
     public var queued = false
     public var startedAt: Date? = nil
@@ -60,6 +61,7 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         case running = "Running", queued = "Queued", paused = "Paused", new = "New"
         case needsModelChoice = "Choose a model"
         case waitingForApproval = "Waiting for approval", waitingOnPerson = "Waiting on you"
+        case partlyChecked = "Partly checked"
         case failed = "Failed", stopped = "Stopped", interrupted = "Interrupted", ready = "Ready"
     }
     public var status: Status {
@@ -67,14 +69,14 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         if queued { return .queued }
         if needsModelChoice { return .needsModelChoice }
         if definition.paused { return .paused }
-        guard let latest = latestEntry else { return .new }
-        switch latest.runtimeStatus {
+        guard let told = standing.told else { return .new }
+        switch told.runtimeStatus {
         case .waitingForApproval: return .waitingForApproval
         case .waitingOnPerson: return .waitingOnPerson
         case .failed: return .failed
         case .stopped: return .stopped
         case .interrupted: return .interrupted
-        case .completed: return .ready
+        case .completed: return told.completedWithIncompleteCoverage ? .partlyChecked : .ready
         }
     }
     public var statusWord: String {
@@ -84,11 +86,12 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
     }
     public var needsYou: Bool { [.waitingOnPerson, .waitingForApproval, .needsModelChoice].contains(status) }
     public var sortedEntries: [ShelfEntry] { entries.sorted { $0.runAt > $1.runAt } }
-    public var latestEntry: ShelfEntry? { entries.max { $0.runAt < $1.runAt } }
+    public var standing: HelperStanding { HelperStanding(entries, assignment: definition.briefVersion) }
     public var id: UUID { definition.id }
     public var needsModelChoice: Bool { definition.needsModelChoice || modelChoiceIssue != nil }
     public static func shortDate(_ date: Date) -> String {
         let formatter = DateFormatter()
+        formatter.locale = UserLocale.current
         formatter.setLocalizedDateFormatFromTemplate("MMMdjm")
         formatter.timeZone = TimeZone.autoupdatingCurrent
         return formatter.string(from: date)
@@ -109,11 +112,7 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         }
         return line
     }
-    public var runsWithUnattendedOff: Bool {
-        guard definition.eventTrigger == nil else { return false }
-        if case .manual = definition.cadence { return true }
-        return false
-    }
+    public var runsWithUnattendedOff: Bool { !definition.hasAutomaticWork }
     public var scheduleLine: String {
         if needsModelChoice { return "Choose a model" }
         if definition.scheduleEnded { return "Automatic runs ended · Available on demand" }
@@ -134,7 +133,7 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
         case .failed: "Could not check"
         }
     }
-    public static func read(root: URL, timing: BotRunnerScheduler.BotSchedule, followingModel: String? = nil) throws -> [BotsShelfRecord] {
+    public static func read(root: URL, timing: BotRunnerScheduler.BotSchedule) throws -> [BotsShelfRecord] {
         let shelf = ShelfStore(dataRoot: root)
         let stored = try shelf.entriesByBot()
         let runs = try BotRunQueue(dataRoot: root).shelfRuns()
@@ -147,7 +146,7 @@ public struct BotsShelfRecord: Identifiable, Equatable, Sendable {
                                    nextRun: timing.dates[bot.id],
                                    missed: bot.cadence == .manual ? nil : timing.missed[bot.id], lastEvent: event?.record,
                                    wakeReadIssue: event?.issue,
-                                   unattendedAllowed: timing.unattended, followingModel: followingModel,
+                                   unattendedAllowed: timing.unattended,
                                    running: runs.active.contains(bot.id), queued: runs.queued.contains(bot.id),
                                    startedAt: runs.started[bot.id], runReadIssue: runs.issues[bot.id])
         }.sorted { $0.definition.createdAt < $1.definition.createdAt }

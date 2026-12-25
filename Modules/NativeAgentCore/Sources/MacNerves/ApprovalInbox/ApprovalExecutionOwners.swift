@@ -4,7 +4,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ApprovalExecutionOwners.swift` | Shared approval execution claims and retained outcome settlement for coordinator and resident drain |
+// Blueprint: | `ApprovalExecutionOwners.swift` | Shared approval execution claims and retained outcome settlement for coordinator and resident drain; the claim is let go when the work ends, and work that did not finish or a result that could not be saved says so on its card |
 public final class ApprovalExecutionOwners: Sendable {
     public struct Settlement: Sendable {
         public let action: JSONValue
@@ -32,6 +32,7 @@ public final class ApprovalExecutionOwners: Sendable {
     public func retain(_ settlement: Settlement?, root: URL, approvalID: String) {
         let key = Key(root: root.resolvingSymlinksInPath().standardizedFileURL.path, approvalID: approvalID)
         state.withLock { $0.retained[key] = settlement }
+        Fault.moved(.turns)
     }
     public func acquire(root: URL, approvalID: String) -> Bool {
         let key = Key(root: root.resolvingSymlinksInPath().standardizedFileURL.path, approvalID: approvalID)
@@ -49,30 +50,29 @@ public final class ApprovalExecutionOwners: Sendable {
             return settlement
         }
     }
+    public func holds(root: URL, approvalID: String) -> Bool {
+        let key = Key(root: root.resolvingSymlinksInPath().standardizedFileURL.path, approvalID: approvalID)
+        return state.withLock { $0.active.contains(key) }
+    }
     public func release(root: URL, approvalID: String) {
         let key = Key(root: root.resolvingSymlinksInPath().standardizedFileURL.path, approvalID: approvalID)
         _ = state.withLock { $0.active.remove(key) }
     }
 
     @concurrent public static func settleExecution(_ id: String, inbox: ApprovalInbox,
-        settlement: Settlement, repairLever: String? = nil) async -> Result<ApprovalRecord, Error> {
+        settlement: Settlement) async -> Result<ApprovalRecord, Error> {
         let dataRoot = inbox.root
         return await settle {
             shared.retain(settlement, root: dataRoot, approvalID: id)
-            defer { shared.release(root: dataRoot, approvalID: id) }
             do {
                 let record = try await inbox.annotateExecution(
                     id, executedAction: settlement.action, detail: settlement.detail, result: settlement.result)
                 shared.retain(nil, root: dataRoot, approvalID: id)
-                await RepairOwed.settle(dataRoot, operation: "approval.receipt:" + id,
-                    evidence: .init(source: "workflows/approvals/requests.json", id: id)).value
+                shared.release(root: dataRoot, approvalID: id)
                 return .success(record)
             } catch {
-                if let repairLever {
-                    await RepairOwed.owe(dataRoot, id: "approval.receipt:" + id, kind: .run,
-                        operation: "approval.receipt:" + id, owner: "Approval " + id,
-                        words: error.localizedDescription, lever: repairLever).value
-                }
+                shared.release(root: dataRoot, approvalID: id)
+                await inbox.showCard(id)
                 return .failure(error)
             }
         }
@@ -99,26 +99,17 @@ public final class ApprovalExecutionOwners: Sendable {
                 }
                 settlement = returned
             } catch {
-                await settle { _ = try? await inbox.markRunning(id, running: false) }
-                if error is CancellationError { return false }
-                await RepairOwed.owe(dataRoot, id: "approval.application:" + record.id, kind: .run,
-                    operation: "approval.application:" + record.id, owner: "Approval " + record.id,
-                    words: error.localizedDescription,
-                    lever: "Inspect the domain owner's application evidence, repair its failure, then reconcile this same approval.").value
+                let words = error is CancellationError ? nil
+                    : "It is not finished, and is carried out again when NativeAgent next opens. The cause: " + error.localizedDescription
+                await settle {
+                    do { try await inbox.markRunning(id, running: false, unfinished: words) }
+                    catch { nativeLog("[approvals] %@ did not finish, and its card could not say so: %@", id, error.localizedDescription) }
+                }
                 return false
             }
         }
         settlementOwnsRelease = true
-        switch await settleExecution(record.id, inbox: inbox, settlement: settlement) {
-        case .success:
-            await RepairOwed.settle(dataRoot, operation: "approval.application:" + record.id,
-                evidence: .init(source: "workflows/approvals/requests.json", id: record.id)).value
-            return true
-        case .failure(let error):
-            await RepairOwed.owe(dataRoot, id: "approval.receipt:" + record.id, kind: .run,
-                operation: "approval.receipt:" + record.id, owner: "Approval " + record.id,
-                words: error.localizedDescription, lever: "Retry this same decision to save its retained outcome without repeating the effect.").value
-            return false
-        }
+        if case .success = await settleExecution(record.id, inbox: inbox, settlement: settlement) { return true }
+        return false
     }
 }

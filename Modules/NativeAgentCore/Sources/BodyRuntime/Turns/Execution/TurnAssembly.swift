@@ -54,25 +54,18 @@ enum TurnAssembly {
                 historyLimit: client.historyLimit, historyReader: client.history, personaOverride: turn.runtime?.personaID,
                 startedNs: DispatchTime.now().uptimeNanoseconds, turn: reading, work: ChatTurnWork(toolInvocation: invocation))
         }
-        guard let context = built?.context else {
-            throw ToolFailureError("The opening did not finish preparing its context.", effects: .none)
-        }
+        let context = built.context
         let reach = context.turnReach
         var persona = reach.persona
         let sections = sectionSizes(persona, names: Set(context.personaDocs.keys), surface: surface)
-        let changes: [JSONValue] = passages.enumerated().map { index, passage in
-            let removed = remove(passage, from: &persona)
-            return .object(["index": .int(Int64(index)), "found": .bool(removed), "removed": .bool(removed)])
-        }
+        let removed = passages.map { remove($0, from: &persona) }
         let limit = 12_000
-        return .object(["status": .string("ok"), "effects": .string("none"),
-            "persona": .object(["chars": .int(Int64(persona.count)),
-                "sections": .object(sections)]),
-            "pins": .array(reach.pins.map(JSONValue.string)), "facts": .array(reach.facts.map(JSONValue.string)),
-            "recall": .string(String(reach.recall.prefix(limit))), "recall_truncated": .bool(reach.recall.count > limit),
-            "packet": .string(String(reach.packet.prefix(limit))), "packet_truncated": .bool(reach.packet.count > limit),
-            "history_chars": .int(Int64(reach.history.count)), "without": .array(changes),
-        ])
+        return try TurnOpening(
+            persona: .init(chars: persona.count, sections: sections), pins: reach.pins, facts: reach.facts,
+            recall: String(reach.recall.prefix(limit)), recallTruncated: reach.recall.count > limit ? true : nil,
+            packet: String(reach.packet.prefix(limit)), packetTruncated: reach.packet.count > limit ? true : nil,
+            historyChars: reach.history.count, removed: removed.isEmpty ? nil : removed
+        ).answer(status: "ok", ["effects": .string("none")])
     }
 
     private static func remove(_ passage: String, from persona: inout String) -> Bool {
@@ -95,15 +88,32 @@ enum TurnAssembly {
         return true
     }
 
-    private static func sectionSizes(_ persona: String, names: Set<String>, surface: String) -> [String: JSONValue] {
-        var sizes: [String: Int64] = [:]
+    private static func sectionSizes(_ persona: String, names: Set<String>, surface: String) -> [String: Int] {
+        var sizes: [String: Int] = [:]
         var section = "other"
         persona.enumerateSubstrings(in: persona.startIndex..<persona.endIndex, options: .byLines) { line, _, range, _ in
             guard let line else { return }
             if line == "Surface guidance for \(surface):" { section = "surface:\(surface)" }
             else if line.hasPrefix("# "), names.contains(String(line.dropFirst(2))) { section = String(line.dropFirst(2)) }
-            sizes[section, default: 0] += Int64(persona[range].count)
+            sizes[section, default: 0] += persona[range].count
         }
-        return sizes.mapValues(JSONValue.int)
+        return sizes
+    }
+}
+
+struct TurnOpening: DoorAnswer {
+    let persona: Persona
+    let pins: [String]
+    let facts: [String]
+    let recall: String
+    let recallTruncated: Bool?
+    let packet: String
+    let packetTruncated: Bool?
+    let historyChars: Int
+    let removed: [Bool]?
+
+    struct Persona: Codable, Sendable {
+        let chars: Int
+        let sections: [String: Int]
     }
 }

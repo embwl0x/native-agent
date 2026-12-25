@@ -69,13 +69,13 @@ public struct SystemMacVisualObstructionProbe: Sendable {
         window.alpha > 0.05 && window.layer >= 0
     }
 
-    static func windows(including window: CGWindowID? = nil) -> [MacVisualWindowRecord] {
+    static func windows(including window: CGWindowID? = nil, everywhere: Bool = false, own: Bool = false) -> [MacVisualWindowRecord] {
         guard let raw = CGWindowListCopyWindowInfo(
-            window == nil ? [.optionOnScreenOnly] : [.optionIncludingWindow], window ?? kCGNullWindowID
+            window != nil ? [.optionIncludingWindow] : everywhere ? [.optionAll] : [.optionOnScreenOnly], window ?? kCGNullWindowID
         ) as? [[String: Any]] else { return [] }
         return raw.compactMap { value -> MacVisualWindowRecord? in
             guard let number = value[kCGWindowNumber as String] as? Int,
-                  !PersonOnlyWindows.contains(number: number),
+                  !(own ? PersonOnlyWindows.isOverlay(number: number) : PersonOnlyWindows.contains(number: number)),
                   let pid = value[kCGWindowOwnerPID as String] as? Int,
                   let layer = value[kCGWindowLayer as String] as? Int,
                   let bounds = value[kCGWindowBounds as String] as? NSDictionary,
@@ -85,8 +85,10 @@ public struct SystemMacVisualObstructionProbe: Sendable {
                 ownerPID: Int32(pid),
                 ownerName: value[kCGWindowOwnerName as String] as? String ?? "another app",
                 layer: layer,
-                frame: MacAXFrame(x: rect.minX, y: rect.minY, w: rect.width, h: rect.height),
-                alpha: value[kCGWindowAlpha as String] as? Double ?? 1
+                frame: MacAXFrame(rect),
+                alpha: value[kCGWindowAlpha as String] as? Double ?? 1,
+                onScreen: value[kCGWindowIsOnscreen as String] as? Bool == true,
+                shared: (value[kCGWindowSharingState as String] as? NSNumber)?.uint32Value != CGWindowSharingType.none.rawValue
             )
         }
     }

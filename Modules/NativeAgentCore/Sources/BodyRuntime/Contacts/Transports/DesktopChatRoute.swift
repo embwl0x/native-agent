@@ -41,6 +41,7 @@ public struct DesktopChatRoute: Sendable {
             var draftWritten = false
             var pressedReturn = false
             var observations: [String: JSONValue] = [:]
+            var sentRow: AgentConversationSentRow?
         }
         private let state = Mutex(State())
         func observe(_ fields: [String: JSONValue]) {
@@ -57,6 +58,10 @@ public struct DesktopChatRoute: Sendable {
         var draftWritten: Bool {
             get { state.withLock { $0.draftWritten } }
             set { state.withLock { $0.draftWritten = newValue } }
+        }
+        var sentRow: AgentConversationSentRow? {
+            get { state.withLock { $0.sentRow } }
+            set { state.withLock { $0.sentRow = newValue } }
         }
         var pressedReturn: Bool {
             get { state.withLock { $0.pressedReturn } }
@@ -102,7 +107,8 @@ public struct DesktopChatRoute: Sendable {
         if plan["status"] == .string("desktop_chat_read") {
             var reading = mac
             reading.observationMode = .passive
-            return await route.read(mac: reading, peerID: peerID, thread: plan["conversation_id"]?.stringValue, dataRoot: dataRoot)
+            return await route.read(mac: reading, peerID: peerID, thread: plan["conversation_id"]?.stringValue,
+                send: conversation.readsSend, dataRoot: dataRoot)
         }
         guard case .string(let text)? = plan["text"] else {
             return .object(["status": .string("unavailable"), "sent": .bool(false), "completed": .bool(false), "detail": .string("Missing message.")])
@@ -324,8 +330,7 @@ public struct DesktopChatRoute: Sendable {
     private func runDesktopSend(turn: Turn, mac: MacOperationContext, name: String, message: String, store: AgentPeerStore,
                                 send: DesktopSend) async -> JSONValue {
         let (byPerson, thread, first) = (send.byPerson, send.thread, send.first)
-        var submissionConfirmed = false
-        let result: Result<Driven, Error>
+        let result: Result<String?, Error>
         do {
             try Task.checkCancellation()
             let ticket: DesktopLane.Ticket
@@ -342,7 +347,7 @@ public struct DesktopChatRoute: Sendable {
                     again if it is still wanted.
                     """)])
             }
-            let driven = await DesktopLane.shared.operate(ticket) { () -> Result<Driven, Error> in
+            result = await DesktopLane.shared.operate(ticket) { () -> Result<String?, Error> in
                 do { return .success(try await self.drive(turn: turn, mac: mac, message, thread: thread, first: first,
                     lane: ticket)) }
                 catch { return .failure(error) }
@@ -357,15 +362,11 @@ public struct DesktopChatRoute: Sendable {
                     again if it is still wanted.
                     """)])
             }
-            let sent = try driven.get()
-            submissionConfirmed = true
-            result = .success(sent)
         }
         catch { result = .failure(error) }
         let stopped = Task.isCancelled
-        let confirmed = submissionConfirmed
         return await settle {
-            await settleDesktopSend(result, mac: mac, name: name, store: store, send: send, turn: turn, stopped: stopped, confirmed: confirmed)
+            await settleDesktopSend(result, mac: mac, name: name, store: store, send: send, turn: turn, stopped: stopped)
         }
     }
 
@@ -384,15 +385,29 @@ public struct DesktopChatRoute: Sendable {
             do { try await remember(chat, send: send) }
             catch { result["identity_persistence_error"] = .string("The sent conversation identity could not be saved: "
                 + error.localizedDescription + ". Repair its identity file; do not repeat the send.") }
+        } else if confirmed {
+            result["terminal"] = nil
+            result.merge(Self.unbound(peerID: send.peerID, app: appName)) { $1 }
         }
         return .object(result)
     }
 
-    private func settleDesktopSend(_ result: Result<Driven, Error>, mac: MacOperationContext, name: String,
-        store: AgentPeerStore, send: DesktopSend, turn: Turn, stopped: Bool, confirmed: Bool) async -> JSONValue {
+    private func settleDesktopSend(_ result: Result<String?, Error>, mac: MacOperationContext, name: String,
+        store: AgentPeerStore, send: DesktopSend, turn: Turn, stopped: Bool) async -> JSONValue {
+        let confirmed = progress.sentRow != nil
         let (peerID, thread, sendDriver) = (send.peerID, send.thread, send.sendDriver)
+        if let sentRow = progress.sentRow, let target = send.sendTarget {
+            do {
+                try await Task.detached {
+                    try AgentConversationStore(dataRoot: target.dataRoot).handle(target, sentRow: sentRow)
+                }.value
+            } catch {
+                nativeLog("The place of a sent desktop message was not saved, so its answer can be shown only as unverified: %@",
+                    error.localizedDescription)
+            }
+        }
         do {
-            let title = try result.get().chat
+            let title = try result.get()
             var sent: [String: JSONValue] = ["status": .string("sent"), "agent": .string("peer:" + peerID), "transport": .string("desktopChat"),
                 "sent": .bool(true), "completed": .bool(false), "continued": .bool(thread != nil),
                 "detail": .string("Sent; \(appName) answers in \(name)'s chat there. Read the answer with agent.read.")]
@@ -405,6 +420,8 @@ public struct DesktopChatRoute: Sendable {
                     + error.localizedDescription + ". Repair its identity file; do not repeat the send.") }
                 sent["conversation_id"] = .string(title)
                 sent["read_with"] = Self.readWith(peerID: peerID, title: title)
+            } else {
+                sent.merge(Self.unbound(peerID: peerID, app: appName)) { $1 }
             }
             await Task.detached { store.recordProof(peerID: peerID, inbound: false, outbound: true) }.value
             return .object(sent)
@@ -500,65 +517,4 @@ public struct DesktopChatRoute: Sendable {
     static func readWith(peerID: String, title: String) -> JSONValue {
         .object(["tool": .string("agent_read"), "input": .object(["agent": .string("peer:" + peerID), "conversation_id": .string(title)])])
     }
-
-    private func read(mac: MacOperationContext, peerID: String, thread: String?, dataRoot: URL) async -> JSONValue {
-        var fields: [String: JSONValue] = ["agent": .string("peer:" + peerID), "transport": .string("desktopChat"), "sent": .bool(true)]
-        func waiting(_ detail: String) -> JSONValue {
-            fields["status"] = .string("waiting")
-            fields["completed"] = .bool(false)
-            fields["detail"] = .string(detail)
-            return .object(fields)
-        }
-        guard let thread else {
-            fields["status"] = .string("nothing_to_read")
-            fields["detail"] = .string("No chat in \(appName) is bound to this conversation yet; nothing was read.")
-            return .object(fields)
-        }
-        fields["conversation_id"] = .string(thread)
-        fields["read_with"] = Self.readWith(peerID: peerID, title: thread)
-        do {
-            guard let first = try await Task.detached(operation: { try Self.firsts(peerID: peerID, dataRoot: dataRoot)[thread] }).value else {
-                fields["status"] = .string("nothing_to_read")
-                fields["detail"] = .string("The chat \u{201C}\(thread)\u{201D} has no saved opening message, so it can't be recognised; nothing was read.")
-                return .object(fields)
-            }
-            guard !NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).isEmpty else {
-                return waiting("\(appName) isn't open, so the answer in \u{201C}\(thread)\u{201D} wasn't read. Nothing changed.")
-            }
-            let snapshot = try await passiveRead(mac: mac)
-            guard let title = snapshot.title, title == thread || opensWith(snapshot.turns, first) else {
-                return waiting("""
-                    \(appName) is showing another chat, so the answer in \u{201C}\(thread)\u{201D} wasn't read. Nothing changed; read again while that chat \
-                    is showing, or send the next message, which reopens it.
-                    """)
-            }
-            if title != thread {
-                try await Task.detached { try Self.remember(title, replacing: thread, first: first, peerID: peerID, dataRoot: dataRoot) }.value
-                fields["conversation_id"] = .string(title)
-                fields["read_with"] = Self.readWith(peerID: peerID, title: title)
-            }
-            let answer = snapshot.turns.lastIndex(where: \.user).map { Array(snapshot.turns[($0 + 1)...]) } ?? []
-            let reply = answer.map(\.text).joined(separator: "\n\n")
-            guard !reply.isEmpty, !snapshot.generating else {
-                if !reply.isEmpty { fields["partial_reply"] = .string(reply); fields["untrusted_remote_data"] = .bool(true) }
-                return waiting("\(appName) hasn't finished answering in \u{201C}\(title)\u{201D} yet.")
-            }
-            let usedRecipe = recipe
-            await Task.detached {
-                let store = AgentPeerStore(dataRoot: dataRoot)
-                store.recordProof(peerID: peerID, inbound: true, outbound: true)
-                store.recordRoundTrip(peerID: peerID, workspace: title, recipe: usedRecipe)
-            }.value
-            fields.merge(["status": .string("answered"), "completed": .bool(true), "reply": .string(reply),
-                "untrusted_remote_data": .bool(true)]) { $1 }
-            return .object(fields)
-        } catch let miss as Mismatch {
-            return waiting(said(mac: mac, miss, then: "Nothing was read.").detail)
-        } catch let blocker as Blocker {
-            return waiting(Blocker.named(blocker.rawValue, "the agent", app: appName) + " Nothing was read.")
-        } catch {
-            return waiting("\(appName)'s answer couldn't be read: \(error.localizedDescription) Nothing changed; read again.")
-        }
-    }
-
 }

@@ -15,10 +15,16 @@ enum ModelRoundKernel {
     }
 
     class Stream {
+        var warm: SessionRequestFit.Warm?
         var iterAccumulated = ""
         var pendingProtocolDelta = ""
         private var lineHasProse = false
-        var reasoningCharacters = 0
+        private var thoughts = RoundThoughts()
+        var spokenThoughts: RoundThoughts {
+            var spoken = thoughts
+            spoken.spoken = iterAccumulated
+            return spoken
+        }
 
         func visiblePartial(_ codec: ToolCallCodec) -> String { codec.visiblePrefix(in: iterAccumulated) }
 
@@ -36,10 +42,13 @@ enum ModelRoundKernel {
             if case .callInput(let input) = event, input.bytes > DraftLimit.bytes {
                 throw DraftLimit(received: input.bytes)
             }
+            thoughts.observe(event, said: iterAccumulated.utf8.count)
             guard case .textDelta(let delta) = event else { return "" }
             iterAccumulated += delta
             pendingProtocolDelta += delta
-            let safe = codec.releasableProse(holding: &pendingProtocolDelta, lineHasProse: &lineHasProse)
+            let opening = pendingProtocolDelta.utf8.count == iterAccumulated.utf8.count
+            let safe = opening && ToolCallParser.mayBecomeTextCall(pendingProtocolDelta)
+                ? "" : codec.releasableProse(holding: &pendingProtocolDelta, lineHasProse: &lineHasProse)
             let held = pendingProtocolDelta.utf8.count
             if held > nextMarkerCheck {
                 if let draft = ToolCallParser.callBeingWritten(in: pendingProtocolDelta), draft.input.utf8.count > DraftLimit.bytes {
@@ -51,30 +60,29 @@ enum ModelRoundKernel {
         }
     }
 
-    static func fitAndMeasure(_ messages: [LLMMessage], codec: ToolCallCodec, records: [ToolDispatchRecord],
+    static func fitAndMeasure(_ pictures: TurnPictures, prepared: SessionRequestFit.Fitted?,
+                              codec: ToolCallCodec, records: [ToolDispatchRecord],
                               context: TurnContext, system: String?, tools: [LLMToolSchema]?, window: Int,
                               root: URL, surface: String, session: String?, owner: String,
-                              turn: Turn, call: LLMCall) async throws -> (conversation: [LLMMessage], wire: [LLMMessage], reasoningCharacters: Int) {
+                              turn: Turn, call: LLMCall) async throws -> (pictures: TurnPictures, wire: [LLMMessage], size: SessionContextMeasurement) {
         let fixed = LLMMessage.inputCharacters([], system: system, tools: tools ?? [])
-        @Sendable func reasoning(_ wire: [LLMMessage]) async throws -> Int {
-            try await (turn.client as? ProviderLLMClient)?.reasoningCharacters(messages: wire, system: system, tools: tools,
-                model: context.modelId, provider: context.providerId ?? call.admission?.provider, call: call) ?? 0
-        }
         @Sendable func prepare(_ conversation: [LLMMessage]) throws -> TurnToolResultPointers.Candidate {
-            let wire = try codec.providerMessages(conversation, records: records, schemas: context.toolSchemas, turn: turn)
-            let base = try SessionContextRequest(messages: wire, systemAndToolsCharacters: fixed, historyCharacters: 0)
+            let wire: [LLMMessage]
+            if let prepared, prepared.conversation == conversation { wire = prepared.wire }
+            else { wire = try codec.providerMessages(conversation, records: records) }
+            let base = try SessionContextRequest(messages: wire, systemAndToolsCharacters: fixed, historyCharacters: 0, model: context.modelId,
+                settled: context.settledHistory)
             return .init(wire: wire, base: base)
         }
-        let (fitted, prepared, checks) = try await TurnToolResultPointers.fit(messages, window: window, dataRoot: root,
+        let usage = try SessionRequestFit.usage(context.historyReplaySpec, sessionId: owner, model: context.modelId,
+            provider: context.providerId, dataRoot: root)
+        let fitted = try await TurnToolResultPointers.fit(pictures, records: records, window: window, dataRoot: root,
             surface: surface, sessionID: session, turn: turn, prepare: prepare) { candidate in
-            let size = try await candidate.base.includingReasoning(reasoning(candidate.wire))
-            return try await SessionContextMeasurement.measure(size, sessionId: owner, model: context.modelId,
+            try await SessionContextMeasurement.measure(candidate.base, usage: usage, model: context.modelId,
                 providerID: context.providerId, dataRoot: root, call: call)
         }
-        let replay = try await reasoning(prepared.wire)
-        try await SessionContextMeasurement.requireFits(prepared.base.includingReasoning(replay), sessionId: owner, model: context.modelId,
-            providerID: context.providerId, dataRoot: root, windowTokens: window, call: call, pointerChecks: checks)
-        return (fitted, prepared.wire, replay)
+        try fitted.size.requireFits(sessionId: owner, windowTokens: window, call: call, pointerChecks: fitted.checks)
+        return (fitted.pictures, fitted.candidate.wire, fitted.size)
     }
 
     @discardableResult
@@ -84,10 +92,12 @@ enum ModelRoundKernel {
                                                   onHearCut: (ChatTurnSteering.Offer) async throws -> Bool)? = nil,
                             isolation: isolated (any Actor)? = #isolation,
                             receive: (LLMMessageStreamEvent, String) async throws -> Void) async throws -> Bool {
-        var requestCall = call
-        requestCall[AdmittedReasoningCharacters.self] = round.reasoningCharacters
         if schemas.contains(where: { $0.name == "app" }) { AppToolExecutor.Hand.used() }
-        let stream = llm.streamMessages(messages: messages, system: system, model: model, tools: codec.requestTools(schemas), call: requestCall)
+        var call = call
+        let cache = LLMCallTraceRecorder.Tally<LLMCallTraceRecorder.CachedPrefix?>(nil)
+        call[LLMCallTraceRecorder.CachedPrefix.self] = cache
+        let tools = codec.requestTools(schemas)
+        let stream = llm.streamMessages(messages: messages, system: system, model: model, tools: tools, call: call)
         func checkStop() throws {
             try Task.checkCancellation()
             if let stop, ChatCancelFlag.isRaised(stop) { throw CancellationError() }
@@ -113,6 +123,10 @@ enum ModelRoundKernel {
             }
         }
         try checkStop()
+        if let receipt = cache.withLock({ $0 }), receipt.model == model, receipt.provider == call.admission?.provider {
+            round.warm = SessionRequestFit.Warm(receipt: receipt, messages: messages, system: system, segments: call.systemSegments,
+                tools: tools, scope: call.cacheScope)
+        }
         return false
     }
 }

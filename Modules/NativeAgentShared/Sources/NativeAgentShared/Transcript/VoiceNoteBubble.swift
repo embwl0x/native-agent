@@ -2,52 +2,83 @@ import Foundation
 import SwiftUI
 import Observation
 @unsafe @preconcurrency import AVFoundation
-// Blueprint: | `VoiceNoteBubble.swift` | Mac/phone voice-note face; original audio, playback and expandable transcript |
+// Blueprint: | `VoiceNoteBubble.swift` | `VoiceNotePlayback`, `VoiceNoteBubble`: Mac/phone voice-note face; original audio, playback that lives as long as its holder and yields to an open microphone, and expandable transcript |
 
 @MainActor @Observable
-private final class VoiceNotePlayback: NSObject, AVAudioPlayerDelegate {
-    var player: AVAudioPlayer?
-    var peaks: [Float] = []
-    var isPlaying = false
-    var error: String?
+public final class VoiceNotePlayback: NSObject, AVAudioPlayerDelegate {
+    private struct StopPlayback: NotificationCenter.MainActorMessage {
+        typealias Subject = NSObject
+    }
+    @ObservationIgnored private var stopObserver: NotificationCenter.ObservationToken?
+    @ObservationIgnored private var note: String?
+    fileprivate var player: AVAudioPlayer?
+    fileprivate var peaks: [Float] = []
+    fileprivate var isPlaying = false
+    fileprivate var error: String?
 
-    func prepare(url: URL) async throws {
-        let peaks = try await Task.detached(priority: .utility) {
-            let file = try AVAudioFile(forReading: url)
-            guard file.length > 0,
-                  let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1024) else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-            return try (0..<48).map { index -> Float in
-                file.framePosition = AVAudioFramePosition(Double(file.length - 1) * Double(index) / 48)
-                try file.read(into: buffer, frameCount: min(1024, AVAudioFrameCount(file.length - file.framePosition)))
-                guard let samples = unsafe buffer.floatChannelData?.pointee else { return 0 }
-                return (0..<Int(buffer.frameLength)).reduce(Float(0)) { max($0, unsafe abs(samples[$1])) }
-            }
-        }.value
-        try Task.checkCancellation()
-        let player = try AVAudioPlayer(contentsOf: url)
-        player.delegate = self
-        player.prepareToPlay()
-        self.player = player
-        self.peaks = peaks
+    public override init() { super.init() }
+
+    fileprivate static func stopAll() { NotificationCenter.default.post(StopPlayback()) }
+
+    fileprivate func load(_ id: String, from resolveAudio: @Sendable () async throws -> URL) async {
+        guard note != id || player == nil else { return }
+        stop()
+        player = nil
+        error = nil
+        note = id
+        do {
+            let url = try await resolveAudio()
+            try Task.checkCancellation()
+            let peaks = try await Self.peaks(url)
+            try Task.checkCancellation()
+            guard note == id else { return }
+            let player = try AVAudioPlayer(contentsOf: url)
+            player.delegate = self
+            player.prepareToPlay()
+            self.player = player
+            self.peaks = peaks
+        } catch { if note == id, !Task.isCancelled { self.error = error.localizedDescription } }
     }
 
-    func toggle() {
-        guard let player else { return }
-        if isPlaying { player.pause(); isPlaying = false }
-        else {
-            isPlaying = player.play()
-            if !isPlaying { error = "Audio playback could not start." }
+    @concurrent nonisolated private static func peaks(_ url: URL) async throws -> [Float] {
+        let file = try AVAudioFile(forReading: url)
+        guard file.length > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: 1024) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return try (0..<48).map { index -> Float in
+            try Task.checkCancellation()
+            file.framePosition = AVAudioFramePosition(Double(file.length - 1) * Double(index) / 48)
+            guard let count = AVAudioFrameCount(exactly: min(1024, file.length - file.framePosition)), count > 0 else { throw CocoaError(.fileReadCorruptFile) }
+            try file.read(into: buffer, frameCount: count)
+            guard let samples = unsafe buffer.floatChannelData?.pointee else { throw CocoaError(.fileReadCorruptFile) }
+            return (0..<Int(buffer.frameLength)).reduce(Float(0)) { max($0, unsafe abs(samples[$1])) }
         }
     }
 
-    func stop() { player?.stop(); isPlaying = false }
+    fileprivate func toggle() {
+        guard let player else { return }
+        if isPlaying { player.pause(); isPlaying = false }
+        else {
+            guard !VoiceNoteBubble.microphoneIsHeld else { return error = "the microphone is open." }
+            Self.stopAll()
+            if stopObserver == nil {
+                stopObserver = NotificationCenter.default.addObserver(of: nil, for: StopPlayback.self) { [weak self] _ in self?.stop() }
+            }
+            isPlaying = player.play()
+            error = isPlaying ? nil : "Audio playback could not start."
+        }
+    }
 
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    public func stop() { player?.stop(); isPlaying = false }
+
+    fileprivate func unload() { stop(); player = nil }
+
+    public nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let id = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
-            self?.isPlaying = false
-            if !flag { self?.error = "Audio playback was interrupted." }
+            guard let self, let current = self.player, ObjectIdentifier(current) == id else { return }
+            isPlaying = false
+            if !flag { error = "Audio playback was interrupted." }
         }
     }
 }
@@ -67,23 +98,25 @@ private enum VoiceNoteType {
 }
 
 public struct VoiceNoteBubble: View {
-    private struct StopPlayback: NotificationCenter.MainActorMessage {
-        typealias Subject = NSObject
+    public static var microphoneIsHeld = false {
+        didSet { if microphoneIsHeld { stopPlayback() } }
     }
-    @State private var stopObserver: NotificationCenter.ObservationToken?
-    public static func stopPlayback() { NotificationCenter.default.post(StopPlayback()) }
+    public static func stopPlayback() { VoiceNotePlayback.stopAll() }
     private let id: String
     private let transcript: String
     private let isOwn: Bool
     private let speaker: String
     private let resolveAudio: @Sendable () async throws -> URL
-    @State private var playback = VoiceNotePlayback()
+    private let held: VoiceNotePlayback?
+    @State private var own = VoiceNotePlayback()
+    private var playback: VoiceNotePlayback { held ?? own }
     @State private var expanded = false
+    @Environment(\.findMarks) private var found
 
-    public init(id: String, transcript: String, isOwn: Bool, speaker: String,
+    public init(id: String, transcript: String, isOwn: Bool, speaker: String, playback: VoiceNotePlayback? = nil,
                 resolveAudio: @escaping @Sendable () async throws -> URL) {
         self.id = id; self.transcript = transcript; self.isOwn = isOwn
-        self.speaker = speaker; self.resolveAudio = resolveAudio
+        self.speaker = speaker; held = playback; self.resolveAudio = resolveAudio
     }
 
     public var body: some View {
@@ -91,10 +124,7 @@ public struct VoiceNoteBubble: View {
             Text(isOwn ? "Your voice note" : "\(speaker)’s voice note")
                 .font(VoiceNoteType.label).foregroundStyle(.secondary)
             HStack(spacing: NativeAgentSpacing.sm) {
-                Button {
-                    if !playback.isPlaying { Self.stopPlayback() }
-                    playback.toggle()
-                } label: {
+                Button { playback.toggle() } label: {
                     Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
                         .foregroundStyle(.primary)
                         .frame(width: 40, height: 40)
@@ -130,7 +160,8 @@ public struct VoiceNoteBubble: View {
                 Text("Audio unavailable: \(error)").font(VoiceNoteType.caption).foregroundStyle(.secondary)
             }
             Button { expanded.toggle() } label: {
-                Text(transcript.isEmpty ? "Transcript unavailable" : transcript)
+                Text(transcript.isEmpty ? "Transcript unavailable" : transcript, found: found)
+                    .landsFound(found)
                     .font(VoiceNoteType.words).foregroundStyle(.primary)
                     .lineLimit(expanded ? nil : 2)
                     .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
@@ -142,21 +173,9 @@ public struct VoiceNoteBubble: View {
         .padding(NativeAgentSpacing.md).frame(maxWidth: 360, alignment: .leading)
         .background(HierarchicalShapeStyle.primary.opacity(isOwn ? 0.08 : 0.05),
                     in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .task(id: id) {
-            playback.stop()
-            do {
-                let url = try await resolveAudio()
-                try await playback.prepare(url: url)
-            }
-            catch { if !Task.isCancelled { playback.error = error.localizedDescription } }
-        }
-        .onAppear {
-            stopObserver = NotificationCenter.default.addObserver(of: nil, for: StopPlayback.self) { [playback] _ in playback.stop() }
-        }
-        .onDisappear {
-            stopObserver = nil
-            playback.stop()
-        }
+        .onChange(of: found?.landing() != nil, initial: true) { _, holds in if holds { expanded = true } }
+        .task(id: id) { await playback.load(id, from: resolveAudio) }
+        .onDisappear { if held == nil { own.unload() } }
     }
 
     private static func duration(_ seconds: TimeInterval) -> String {

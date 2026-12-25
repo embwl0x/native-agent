@@ -31,15 +31,19 @@ public enum GrokBotRoute {
     }
 
     package static func thread(peer: String, dataRoot: URL) throws -> [(messageID: String?, prompt: String, reply: String?)] {
-        let exchanges = try AgentConversationStore(dataRoot: dataRoot).records()
-            .filter { $0.agent == "peer:" + peer }.flatMap { $0.exchanges ?? [] }
+        var messages: [String: String] = [:]
+        for row in try AgentConversationStore(dataRoot: dataRoot).records() where row.agent == "peer:" + peer {
+            for exchange in row.exchanges ?? [] where messages[exchange.id] == nil {
+                messages[exchange.id] = messageID(for: exchange)
+            }
+        }
         let lines = try ContactThread.lines(dataRoot: dataRoot, owner: peer)
         let replies = lines.reduce(into: [String: String]()) { index, line in
             if !line.mine, let id = line.answers { index[id] = line.text }
         }
         return lines.compactMap { line in
             guard line.mine, let id = line.sendID else { return nil }
-            return (exchanges.first { $0.id == id }.map { messageID(for: $0) }, line.text, replies[id])
+            return (messages[id], line.text, replies[id])
         }
     }
 
@@ -66,7 +70,7 @@ public enum GrokBotRoute {
     }
     public static func routineName(_ peer: String) -> String { "NativeAgent reply " + peer }
     public static func instruction(peer: String, command: String) -> String {
-        let quoted = "'" + command.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        let quoted = AgentHostDirectory.shellQuoted(command)
         return """
         Each webhook body contains message_id, conversation_id and text. Answer text, preserving any requested nonce.
         Return the answer to NativeAgent by running this exact command ON THE LOCAL COMPUTER through Grok Bot's supported local execution:

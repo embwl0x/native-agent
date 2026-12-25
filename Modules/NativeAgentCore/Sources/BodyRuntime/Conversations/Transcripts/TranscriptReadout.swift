@@ -8,7 +8,7 @@ import MindCore
 import MacNerves
 import Darwin
 import Observation
-// Blueprint: | `TranscriptReadout.swift` | Transcript/card structures, page-bounded inline mounts and structural message grouping |
+// Blueprint: | `TranscriptReadout.swift` | Transcript/card structures and page-bounded inline mounts |
 extension InlineCards {
     @MainActor
     public static func cardsByRow(
@@ -44,7 +44,7 @@ extension InlineCards {
             var model = InlineCards.model(interaction, descriptor: descriptor,
                 repeatCount: collapsed.counts[interaction.id] ?? 1)
             model.sessionID = pair.sessionID
-            model.grantsNow = await coordinator.grantsNow(interaction, control: descriptor)
+            model = await coordinator.sensing(model, interaction, control: descriptor)
             built[pair.rowID, default: []].append(
                 .init(interaction: interaction, descriptor: descriptor, sessionID: pair.sessionID,
                        model: model, repeatCount: collapsed.counts[interaction.id] ?? 1)
@@ -70,6 +70,13 @@ public enum ChatMessageClearError: Error, LocalizedError, Sendable {
         }
     }
 }
+public struct TranscriptGap: Equatable, Sendable {
+    public static let words = "I can’t read part of what was saved here. Everything else is in its place."
+    public var after: String?
+
+    static func id(in session: String) -> String { "unread-" + session }
+}
+
 public struct TranscriptReadout: Sendable {
     public enum ReadStatus: Equatable, Sendable {
         case loading, current
@@ -93,27 +100,21 @@ public struct TranscriptReadout: Sendable {
                 restartNote: restart, busyNote: model.state == .running ? model.busyNote : nil, acceptsEntry: entry)
         }
 
-        public func face(answers inboxRow: PartFace.Row?) -> PartFace.Row {
-            var lines: [String?] = interaction.state.isOpen
-                ? [model.why, model.grantsNow, model.state == .running ? model.busyNote : nil]
-                : [model.outcome, model.outcomeMeta]
-            if model.needsAttention {
-                lines += model.choices.map { choice in choice.note.map { choice.title + ": " + $0 } }
-                lines += model.scopeLines.map { Optional($0) } + [model.persistenceNote, "Not now: " + model.consequence]
-            }
-            let detail = lines.compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        public func face(answers inboxRow: PartFace.Row?, sensesApart: Bool = false) -> PartFace.Row {
+            let detail = sensesApart ? model.lead : model.words
             let entry = secureFace != nil
             let answers = model.needsAttention
                 ? inboxRow?.cardAnswers?.filter { !(entry && $0.call?.action == "provider.sign_in") } : nil
             return PartFace.Row(id: "interaction:" + interaction.id, title: NativeAppSecretRedactor.redactText(model.title),
-                detail: detail.isEmpty ? nil : NativeAppSecretRedactor.redactText(detail.joined(separator: "\n\n")),
+                detail: detail.isEmpty ? nil : NativeAppSecretRedactor.redactText(detail),
                 symbol: "hand.raised.fill",
                 tone: model.needsAttention ? PartFace.Tone.attention : [.failed, .stopped].contains(model.state) ? .failed : nil,
-                actions: answers?.isEmpty == false ? answers : nil, pageRevision: inboxRow?.pageRevision)
+                actions: answers?.isEmpty == false ? answers : nil)
         }
     }
     public var messages: [ChatMessage]
     public var isComplete = true
+    public var gap: TranscriptGap?
     var interactions: [(rowID: String, interaction: InlineInteraction)] = []
     public var cardsHeading: String = ""
     public var cardsByRow: [String: [Card]] {
@@ -124,35 +125,5 @@ public struct TranscriptReadout: Sendable {
     public static let empty = TranscriptReadout(messages: [])
     public init(messages: [ChatMessage]) {
         self.messages = messages
-    }
-}
-public typealias MessageGroup = TranscriptGroup<ChatMessage>
-public enum MessageGrouper {
-    public struct GroupedTranscript: RandomAccessCollection, Sendable {
-        let base: [MessageGroup]
-        var liveTail: MessageGroup?
-        public internal(set) var structureVersion: UInt64?
-
-        public var startIndex: Int { base.startIndex }
-        public var endIndex: Int { base.endIndex }
-
-        public subscript(position: Int) -> MessageGroup {
-            if position == endIndex - 1, let liveTail { return liveTail }
-            return base[position]
-        }
-        func readingTail(from messages: [ChatMessage]) -> GroupedTranscript {
-            guard var tail = last, !tail.isToolGroup, tail.messages.count == 1,
-                  let current = messages.last(where: { $0.id == tail.messages[0].id }) else { return self }
-            tail.messages[0] = current
-            var projection = self
-            projection.liveTail = tail
-            return projection
-        }
-    }
-    public static func projection(for messages: [ChatMessage]) -> GroupedTranscript {
-        GroupedTranscript(base: _compute(for: messages))
-    }
-    static func _compute(for messages: [ChatMessage]) -> [MessageGroup] {
-        TranscriptGrouping.groups(messages)
     }
 }

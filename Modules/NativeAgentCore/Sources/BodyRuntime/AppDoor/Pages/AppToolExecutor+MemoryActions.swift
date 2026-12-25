@@ -13,7 +13,7 @@ extension AppToolExecutor {
                                                turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
         let curation = MemoryCuration(memoryV2: MemoryStore.resolvedOwner(dataRoot: root), dataRoot: root)
         return tool == "list_memories"
-            ? try await curation.listMemories(input: input, surface: surface, persona: nil)
+            ? try await curation.listMemories(input: input, surface: surface, persona: nil, reach: turn.reach)
             : try await curation.rewriteMemory(turn: turn, invocation: invocation, input: input, surface: surface, persona: nil)
     }
 

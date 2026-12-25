@@ -4,9 +4,48 @@ import AppKit
 #else
 import UIKit
 #endif
-// Blueprint: | `TranscriptReaderCore+Copy.swift` | Visible selection and Markdown copy projection |
+// Blueprint: | `TranscriptReaderCore+Copy.swift` | Visible selection, its block endpoints and Markdown copy projection, without the line of what the user held over a message |
 
 extension TranscriptReaderCore {
+    public func selectable(_ position: Int) -> Bool {
+        let block = shown.blocks[position]
+        switch block.kind {
+        case .gap, .hand: return false
+        default: return !hiddenLive.contains(block.id) && block.foldGroup.map { folds.openFolds.contains($0) } != false
+        }
+    }
+
+    public func edges(of range: NSRange) -> (start: InHand.Place, end: InHand.Place, first: Int, last: Int)? {
+        let starts = starts(), limit = NSMaxRange(range)
+        guard range.length > 0, var last = section(atCharacter: limit - 1), var first = section(atCharacter: range.location) else { return nil }
+        while first <= last, !selectable(first) || range.location >= starts[first] + lengths[first] { first += 1 }
+        while last >= first, !selectable(last) { last -= 1 }
+        guard first <= last else { return nil }
+        return (InHand.Place(block: shown.blocks[first].id, offset: max(0, range.location - starts[first])),
+                InHand.Place(block: shown.blocks[last].id, offset: min(lengths[last], limit - starts[last])), first, last)
+    }
+
+    public func selection(_ range: NSRange, inAnswer answer: String? = nil) -> InHand? {
+        guard let edges = edges(of: range) else { return nil }
+        if let answer {
+            guard shown.blocks[edges.first...edges.last].allSatisfy({ block in
+                block.messageID == answer && block.isAnswerText && (block.foldGroup.map { folds.openFolds.contains($0) } != false)
+            }) else { return nil }
+        }
+        let string = storage.string as NSString
+        var words = "", length = InHand.carryLimit + 1
+        while true {
+            let read = length < range.length ? NSIntersectionRange(range, string.rangeOfComposedCharacterSequences(
+                for: NSRange(location: range.location, length: length))) : range
+            words = text(for: [read], markdown: false) ?? ""
+            if read.length == range.length || words.count > InHand.carryLimit { break }
+            length *= 2
+        }
+        guard words.contains(where: { !$0.isWhitespace }) else { return nil }
+        return InHand(.words, line: words, message: shown.blocks[edges.first].messageID, through: shown.blocks[edges.last].messageID,
+                      start: edges.start, end: edges.end, words: words)
+    }
+
     private func source(for block: TranscriptBlock, visibleLength: Int) -> String {
         guard let live, let cuts = live.cuts[block.id], let last = cuts.last,
               visibleLength < last.utf16End else { return block.source }
@@ -17,36 +56,48 @@ extension TranscriptReaderCore {
 
     public func text(for ranges: [NSRange], markdown: Bool) -> String? {
         let string = storage.string as NSString
-        let separators: Set<unichar> = [0x0A, 0x0D, 0x2029]
         var parts: [String] = []
         var lastMessage: String?
         for range in ranges where range.length > 0 {
-            var location = range.location
+            guard let first = section(atCharacter: range.location), lengths.indices.contains(first) else { continue }
             let end = min(NSMaxRange(range), string.length)
-            while location < end {
-                let paragraph = string.paragraphRange(for: NSRange(location: location, length: 0))
-                location = NSMaxRange(paragraph)
-                var body = paragraph
-                while body.length > 0, separators.contains(string.character(at: NSMaxRange(body) - 1)) { body.length -= 1 }
+            for position in first..<lengths.count {
+                let body = NSRange(location: start(position), length: lengths[position])
+                if body.location >= end { break }
                 let selected = NSIntersectionRange(body, range)
-                guard selected.length > 0,
-                      let id = storage.attribute(TranscriptKey.blockID, at: paragraph.location, effectiveRange: nil) as? String,
-                      let position = index[id] else { continue }
-                if hiddenLive.contains(id) { continue }
+                guard selected.length > 0 else { continue }
                 let block = shown.blocks[position]
+                if hiddenLive.contains(block.id) { continue }
+                if case .hand = block.kind { continue }
                 if let group = block.foldGroup, !folds.openFolds.contains(group) { continue }
                 var isAttachment = false
                 if case .attachment = block.kind { isAttachment = true }
                 let whole = selected.length == body.length
-                let text = isAttachment || (markdown && whole) ? source(for: block, visibleLength: body.length) : string.substring(with: selected)
-                    .replacingOccurrences(of: "\u{2028}", with: "\n")
-                    .replacingOccurrences(of: "\u{FFFC}", with: "")
+                let text = isAttachment || (markdown && whole) ? source(for: block, visibleLength: body.length) : block.copyText(string, selected)
                 if rules.copySkipsEmptyParagraphs, text.isEmpty { continue }
-                let tight = block.messageID == lastMessage && (block.lead == .listItem || block.lead == .detail)
-                parts.append((parts.isEmpty ? "" : (tight ? "\n" : "\n\n")) + text)
+                parts.append(block.separator(after: lastMessage) + text)
                 lastMessage = block.messageID
             }
         }
         return parts.isEmpty ? nil : parts.joined()
+    }
+}
+
+extension TranscriptBlock {
+    var isAnswerText: Bool {
+        guard role == "assistant", !source.isEmpty else { return false }
+        switch kind {
+        case .reply, .heading, .quote, .listItem, .code: return true
+        default: return false
+        }
+    }
+
+    func separator(after previous: String?) -> String {
+        guard let previous else { return "" }
+        return previous == messageID && (lead == .listItem || lead == .detail) ? "\n" : "\n\n"
+    }
+
+    func copyText(_ string: NSString, _ range: NSRange) -> String {
+        string.substring(with: range).replacingOccurrences(of: "\u{2028}", with: "\n").replacingOccurrences(of: "\u{FFFC}", with: "")
     }
 }

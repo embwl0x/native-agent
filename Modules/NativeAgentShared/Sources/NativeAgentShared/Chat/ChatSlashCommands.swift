@@ -2,7 +2,7 @@ import Foundation
 
 // Blueprint: | `ChatSlashCommands.swift` | `ChatSlashCommandRegistry`, `ChatSlashCommandRouting`: one immutable command vocabulary and recognition |
 
-public enum ChatSlashCommandRoute: String, Sendable, CaseIterable {
+public enum ChatSlashCommandRoute: String, Sendable, CaseIterable, Codable {
     case clear, model, think, fast, persona, remember, note, scratch
     case help, tools, export, new
     case settings, connect, helpers, agents, today, desk, memory, forget, voice, context
@@ -27,12 +27,12 @@ public enum ChatSlashCommandRegistry {
         .init(route: .model, command: "model", description: "Set model", placeholder: "model <id>"),
         .init(route: .think, command: "think", description: "Set reasoning effort", placeholder: "think <level>"),
         .init(route: .fast, command: "fast", description: "Turn Fast mode on or off for supported models", placeholder: "fast <on|off>"),
-        .init(route: .persona, command: "persona", description: "Set active persona", placeholder: "persona <name>"),
+        .init(route: .persona, command: "persona", description: "List or choose a persona", placeholder: "persona [name]"),
         .init(route: .remember, command: "remember", description: "Save a fact to memory", placeholder: "remember <fact>"),
         .init(route: .note, command: "note", description: "Commit a note to agent memory", placeholder: "note <text>"),
         .init(route: .scratch, command: "scratch", description: "Write ephemeral session scratchpad", placeholder: "scratch <key> <value>"),
-        .init(route: .tools, command: "tools", description: "Open Capabilities: chat tools, abilities and senses", placeholder: ""),
-        .init(route: .export, command: "export", description: "Export chat as Markdown to Downloads", placeholder: ""),
+        .init(route: .tools, command: "tools", description: "Open Capabilities: what I can do and what I learned", placeholder: ""),
+        .init(route: .export, command: "export", description: "Save this chat in a folder you choose", placeholder: ""),
         .init(route: .settings, command: "settings", description: "Open Settings", placeholder: ""),
         .init(route: .connect, command: "connect", description: "Open connections or a service's setup", placeholder: "connect [service]"),
         .init(route: .helpers, command: "helpers", description: "Open Helpers", placeholder: ""),

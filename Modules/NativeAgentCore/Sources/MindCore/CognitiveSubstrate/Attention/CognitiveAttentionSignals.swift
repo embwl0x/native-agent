@@ -4,7 +4,6 @@ import NativeAgentShared
 // Blueprint: | `CognitiveAttentionSignals.swift` | Attention cues, candidate scores and token budgets |
 
 public struct CognitiveAttentionSignals: Sendable, Equatable {
-    public let terms: [String: Double]
     public let unresolvedQuestion: String?
     public let completionWindow: CognitiveSubstrate.OpenCompletionRead?
     public let activeTask: String?
@@ -14,7 +13,7 @@ public struct CognitiveAttentionSignals: Sendable, Equatable {
     public let suppressedMemory: [String: [[String]]]
 
     public var isEmpty: Bool {
-        terms.isEmpty && unresolvedQuestion == nil && activeTask == nil
+        unresolvedQuestion == nil && activeTask == nil
             && goal == nil
             && memoryActivation.isEmpty
             && suppressedMemory.isEmpty
@@ -27,7 +26,6 @@ public struct CognitiveAttentionSignals: Sendable, Equatable {
         })
     }
     public init(
-        terms: [String: Double] = [:],
         unresolvedQuestion: String? = nil,
         completionWindow: CognitiveSubstrate.OpenCompletionRead? = nil,
         activeTask: String? = nil,
@@ -50,7 +48,6 @@ public struct CognitiveAttentionSignals: Sendable, Equatable {
             }
             return result
         }
-        self.terms = cappedByWeight(terms, cap: 16, keyLimit: 64)
         self.unresolvedQuestion = unresolvedQuestion.map { TextClipping.prefix($0, to: 200) }
         self.completionWindow = completionWindow
         self.activeTask = activeTask.map { TextClipping.prefix($0, to: 200) }

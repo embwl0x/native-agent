@@ -44,13 +44,6 @@ public struct ChatCatalogTool: Identifiable, Codable, Hashable, Sendable {
     }
 }
 public struct ChatToolCatalogSnapshot: Codable, Hashable, Sendable {
-    package func displayBucket(for tool: ChatCatalogTool) -> ChatToolCatalogBucket {
-        guard let raw = tool.catalogBucket, let bucket = ChatToolCatalogBucket(rawValue: raw) else {
-            return .unclassified
-        }
-        return bucket == .core && alwaysOnTools.contains(tool.name) ? .alwaysOn : bucket
-    }
-
     public var tools: [ChatCatalogTool]
     public var alwaysOnTools: Set<String>
     public var builderPolicyLocked: [String]

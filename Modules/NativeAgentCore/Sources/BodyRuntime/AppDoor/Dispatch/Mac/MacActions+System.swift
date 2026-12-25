@@ -47,8 +47,12 @@ private struct MacSystemInfoArgs: MacWireArgs {
     static let listeningField = DoorFieldDescriptor.bool("listening", """
         Only list the local TCP ports processes are listening on, each with its pid and process name; no network request is made.
         """)
+    static let frontField = DoorFieldDescriptor.bool("front", "Only the frontmost app, bundle ID and PID, without reading the screen.")
+    static let busyField = DoorFieldDescriptor.bool("busy", "Sample for ~1s. Show resource leaders by app tree, external transfers, my tree and my automatic backup loop.")
+    static let processField = DoorFieldDescriptor.string("process", "Sample individual processes by app or process name substring, PID as text or * for all.")
     static let portField = DoorFieldDescriptor.int("port", "Only read which process is listening on this local TCP port.", minimum: 1, maximum: 65_535)
-    static let doorFields: [DoorFieldDescriptor] = [checkUpdatesField, appField, speedTestField, personField, listeningField, portField]
+    static let doorFields: [DoorFieldDescriptor] = [checkUpdatesField, appField, speedTestField, personField, listeningField, portField,
+                                                    frontField, busyField, processField]
 
     let checkUpdates: Bool?
     let app: String?
@@ -56,6 +60,9 @@ private struct MacSystemInfoArgs: MacWireArgs {
     let person: Bool?
     let listening: Bool?
     let port: DoorNumberLiteral?
+    let front: Bool?
+    let busy: Bool?
+    let process: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         checkUpdates = try door.bool(Self.checkUpdatesField)
@@ -64,6 +71,9 @@ private struct MacSystemInfoArgs: MacWireArgs {
         person = try door.bool(Self.personField)
         listening = try door.bool(Self.listeningField)
         port = try door.numberLiteral(Self.portField)
+        front = try door.bool(Self.frontField)
+        busy = try door.bool(Self.busyField)
+        process = try door.string(Self.processField)
     }
 
     var wire: [String: JSONValue] {
@@ -74,6 +84,9 @@ private struct MacSystemInfoArgs: MacWireArgs {
         fields[Self.personField.name] = person.map(JSONValue.bool)
         fields[Self.listeningField.name] = listening.map(JSONValue.bool)
         fields[Self.portField.name] = port?.wire
+        fields[Self.frontField.name] = front.map(JSONValue.bool)
+        fields[Self.busyField.name] = busy.map(JSONValue.bool)
+        fields[Self.processField.name] = process.map(JSONValue.string)
         return fields
     }
 }
@@ -82,7 +95,7 @@ extension MacActions {
     static func locationActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacNoArgs.self,
-                name: "mac_location",
+                name: "mac_location", answers: PlaceFix.self,
                 run: { context, _ in
                     try await context.client.dispatchMacLocation(invocation: context.invocation)
                 },
@@ -93,7 +106,7 @@ extension MacActions {
                     """
             ),
             ActionDescriptor(MacNoArgs.self,
-                name: "location_read",
+                name: "location_read", answers: PlaceFix.self,
                 run: { context, _ in
                     try await context.client.dispatchUserLocation(invocation: context.invocation)
                 }, toolClass: .read, capabilities: [.toolCall],
@@ -105,7 +118,7 @@ extension MacActions {
     static func systemActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacVolumeArgs.self,
-                name: "mac_volume",
+                name: "mac_volume", answers: VolumeLevel.self,
                 availability: .system, run: MacVolumeArgs.local,
                 toolClass: .write, reach: .person,
                 description: """
@@ -114,20 +127,23 @@ extension MacActions {
                     """
             ),
             ActionDescriptor(MacSystemInfoArgs.self,
-                name: "system_info",
-                availability: .system, run: MacSystemInfoArgs.local,
+                name: "system_info", answers: SystemInfo.self,
+                availability: .system, run: { context, args in
+                    let result = try await MacSystemInfoArgs.local(context, args)
+                    guard case .object(var fields) = result, fields["busy"] != nil else { return result }
+                    let backup = await OffDiskBackupRunner.activity(dataRoot: context.client.dataRoot)
+                    fields["backup_loop"] = .object(try backup.fields())
+                    return .object(fields)
+                },
                 toolClass: .read, reach: .person, capabilities: [.toolCall],
                 description: """
-                    Read this Mac's system, named disk capacity (disk: Data at /System/Volumes/Data; system_disk: sealed System at /), memory, \
-                    top five CPU/memory processes, battery, local network addresses, connected macOS VPN services, Wi-Fi SSID and whether the \
-                    user is here directly; unavailable fields are labeled. With person:true, only read whether the user is here: {here, \
-                    idle_seconds} from their own input (mine never counts), away after 300 seconds idle, here null while unknown. Ordinary \
-                    system reads send no network probes. Only when requested, speed_test:true measures upload/download and responsiveness with \
-                    networkQuality, limited to 20 seconds and using internet bandwidth. With app, only read that installed app's bundle version \
-                    by exact name or full .app path from the Mac's app index. With check_updates:true, only list available macOS software \
-                    updates, read-only with a 30-second deadline; this does not check NativeAgent or App Store apps. With listening:true, only \
-                    list the local TCP ports processes are listening on with pid and process name; with port, only that port's owner. Use \
-                    app, check_updates, speed_test or listening/port separately. No app opening, screen or guide read is needed. Available only when Full Mac system access is active.
+                    Read macOS, disk (Data), system_disk (sealed System), memory, top five CPU/memory processes, power, local addresses, \
+                    connected VPN services, Wi-Fi and user presence. partial_failures names gaps. No screen or guide needed. Full Mac system access required. \
+                    Separate reads: front:true for the front app. busy:true for CPU, footprint, disk I/O, downloads and uploads by app, \
+                    including my work. process filters by name or PID and shows individual processes. person:true for the user's own input only \
+                    (away after 300s). app for installed version. listening:true for TCP listeners or port for one. check_updates:true for macOS \
+                    updates only (30s). Only on request, speed_test:true adds networkQuality throughput and responsiveness (uses bandwidth, 20s). \
+                    Other system reads send no probes.
                     """
             ),
         ]

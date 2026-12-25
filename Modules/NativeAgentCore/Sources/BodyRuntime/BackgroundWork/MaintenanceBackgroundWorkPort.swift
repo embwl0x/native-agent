@@ -8,7 +8,4 @@ public protocol MaintenanceBackgroundWorkPort: BackgroundWorkNotificationPort {
     func backupTrigger(dataRoot: URL, input: JSONValue) async throws -> BackupTrigger
     func diskStorageOwners(dataRoot: URL) -> [DiskStorageOwner]
     func runAutoDoctor(checks: DoctorChecks, dataRoot: URL) async throws -> [CheckResult]
-    func offDiskBackupParent() -> URL
-    func offDiskCopies(in parent: URL) throws -> OffDiskCopyReading
-    func createOffDiskBackup(reason: String, dataRoot: URL, parent: URL, now: Date) async throws -> URL
 }

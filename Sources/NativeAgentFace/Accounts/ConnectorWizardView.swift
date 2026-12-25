@@ -63,8 +63,10 @@ struct ConnectorWizardView: View {
     }
     private func openSlack(_ link: String) {
         guard case .url(let url)? = FaceLink(link) else { portalOutcome = "I couldn't open the Slack apps address."; return }
-        portalOutcome = NSWorkspace.shared.open(url) ? "I asked your browser to open Slack apps."
-            : "I couldn't open your browser. Open api.slack.com/apps to continue."
+        do {
+            try MacOpening.open(url)
+            portalOutcome = "I asked your browser to open Slack apps."
+        } catch { portalOutcome = error.localizedDescription + " Open api.slack.com/apps to continue." }
     }
     private func refresh() async {
         do {

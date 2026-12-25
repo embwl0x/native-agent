@@ -16,6 +16,7 @@ public enum MacInjectionArgRedaction {
         "act": actSecretKeys,
         "browser.chrome_type": ["text", "value", "fields"],
         "browser.chrome_fill": ["text", "value", "fields"],
+        "browser.chrome_keypress": ["key"],
         "browser.chrome_navigate": ["text", "value", "fields"],
         "interaction_act": ["value"],
         "chat_working_memory": ["text"],
@@ -89,7 +90,7 @@ public enum MacInjectionArgRedaction {
         return Array(Set(keys + (secretKeysByTool[normalized(foldedTool)] ?? []))).sorted()
     }
 
-    public static func namesAppDoorSecretAction(_ source: String) -> Bool {
+    private static func namesAppDoorSecretAction(_ source: String) -> Bool {
         let text = source.lowercased()
         let words = Set(text.split { !($0.isLetter || $0.isNumber || $0 == "_") }.map(String.init))
         guard let declared = try? AppActionBinding.secretActionIDs else { return true }
@@ -100,8 +101,34 @@ public enum MacInjectionArgRedaction {
         }
     }
 
-    public static let appDoorScriptPlaceholder =
-        "[redacted: this script names an action that takes a key or token]"
+    private static let withheldScript = "[redacted: this script names an action that takes"
+    private static let appDoorScriptPlaceholder = withheldScript + " typed words or a key, and its code could not be read]"
+
+    public static func shownScript(_ source: String) -> String {
+        guard !source.hasPrefix(withheldScript), namesAppDoorSecretAction(source) else { return source }
+        guard let names = try? AppActionBinding.argumentNames else { return appDoorScriptPlaceholder }
+        let secret = names.secret.union(secretKeysByTool.values.joined()).union(actStepSecretKeys)
+        return ScriptTextRedaction(
+            secretNames: secret,
+            argumentNames: names.all.union(["action", "actions", "args", "because", "expected_version", "preview", "step"]),
+            takes: { action, name in
+                guard let binding = AppActionBinding.declaredBinding(action), let bound = try? binding.boundArguments([name: .string("x")]) else { return false }
+                return !bound.isEmpty && bound.keys.allSatisfy { binding.declaredArguments.contains($0) && !secret.contains($0) }
+            },
+            isAction: { AppActionBinding.declaredBinding($0) != nil }).shown(source) ?? appDoorScriptPlaceholder
+    }
+
+    public static func hiddenScriptText(tool: String, input: [String: JSONValue]) -> ToolFailureError? {
+        guard normalized(tool) == "app", case .string(let script)? = input["script"] else { return nil }
+        let whole = script.hasPrefix(withheldScript)
+        guard whole || ScriptTextRedaction.marks(script) else { return nil }
+        return ToolFailureError(
+            whole ? "This script was saved without its code, so there is nothing to run."
+                : "This script still has hidden text where its typed words were: a saved script keeps its code and hides what may be typed. Nothing ran.",
+            effects: .none, code: "script_text_hidden", status: .refused,
+            instruction: whole ? "Write the script again and run it." : "Put the real words back in place of each [hidden text, …] and run it again.",
+            recovery: .correctArguments)
+    }
 
     public static func redacted(tool: String, input: [String: JSONValue], turn: Turn?, catalog: [String: AppActionBinding]? = nil) -> [String: JSONValue] {
         if withheldArgumentReason(in: .object(input)) != nil {
@@ -115,9 +142,7 @@ public enum MacInjectionArgRedaction {
         if normalized(tool) == "app" {
             let input = ToolNameAliases.doorCall("app", input)
             var out = input
-            if case .string(let script)? = input["script"], namesAppDoorSecretAction(script) {
-                out["script"] = .string(appDoorScriptPlaceholder)
-            }
+            if case .string(let script)? = input["script"] { out["script"] = .string(shownScript(script)) }
             switch input["actions"] {
             case .array(let entries)?:
                 out["actions"] = .array(entries.map { if case .object(let call) = $0 { .object(redacted(tool: "app", input: call, turn: turn,
@@ -286,7 +311,7 @@ public enum MacInjectionArgRedaction {
 
     public static func isRedacted(tool: String, input: [String: JSONValue]) -> Bool {
         if normalized(tool) == "app" {
-            if input["script"] == .string(appDoorScriptPlaceholder) { return true }
+            if hiddenScriptText(tool: tool, input: input) != nil { return true }
             guard case .object(let args)? = input["args"] else { return false }
             return isRedacted(
                 tool: ToolNameAliases.ranTool("app", input: input),

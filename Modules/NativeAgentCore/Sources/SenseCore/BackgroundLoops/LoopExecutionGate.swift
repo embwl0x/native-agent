@@ -4,44 +4,29 @@ import PersistenceCore
 // Blueprint: | `LoopExecutionGate.swift` | Single-flight admission and settlement for loop execution |
 
 internal actor LoopExecutionGate {
-    struct Snapshot: Sendable {
-        let executing: Bool
-        let executionStartedAt: Date?
-    }
-
-    private var active = false
     private var accepting = true
     private var worker: Task<LoopTickOutcome, Never>?
-    private var activeSince: Date?
+    private(set) var activeSince: Date?
     private var idle = ScopedWaiter()
-    private var generation: UInt64 = 0
 
-    func acquireOrJoin(startedAt: Date) async -> UInt64? {
+    func acquireOrJoin() async -> Date? {
         guard accepting, !Task.isCancelled else { return nil }
-        guard active else {
-            active = true
-            idle = ScopedWaiter()
-            activeSince = startedAt
-            generation &+= 1
-            return generation
+        if activeSince != nil {
+            await idle.park()
+            return nil
         }
-        await idle.park()
-        return nil
+        idle = ScopedWaiter()
+        activeSince = Date()
+        return activeSince
     }
 
-    func finish(token: UInt64) {
-        guard active, token == generation else { return }
-        active = false
+    func finish() {
+        worker = nil
         activeSince = nil
         idle.resume()
     }
 
-    func retain(_ task: Task<LoopTickOutcome, Never>, token: UInt64) async {
-        guard active, token == generation else {
-            task.cancel()
-            _ = await task.value
-            return
-        }
+    func retain(_ task: Task<LoopTickOutcome, Never>) {
         worker = task
         if !accepting { task.cancel() }
     }
@@ -52,16 +37,8 @@ internal actor LoopExecutionGate {
     }
 
     func join() async {
-        _ = await worker?.value
-        if active { await idle.park() }
-        _ = await worker?.value
+        if activeSince != nil { await idle.park() }
     }
-    func reopen() { if !active { accepting = true } }
 
-    func snapshot() -> Snapshot {
-        Snapshot(
-            executing: active,
-            executionStartedAt: activeSince
-        )
-    }
+    func reopen() { if activeSince == nil { accepting = true } }
 }

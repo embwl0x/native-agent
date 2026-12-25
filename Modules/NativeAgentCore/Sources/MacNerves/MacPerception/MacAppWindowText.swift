@@ -20,11 +20,12 @@ public enum MacAppWindowText {
             throw SenseFailure(code: "source_unavailable", message: "App text recognition needs an already-running app with a visible window.")
         }
         let frame = MacAXFrame(x: x, y: y, w: w, h: h)
-        let identity = MacAXWindowIdentity(pid: app.processIdentifier, index: nil, role: role,
-            subrole: anchor["subrole"]?.stringValue, title: anchor["title"]?.stringValue, frame: frame)
-        let candidates = source.windowRoots(pid: app.processIdentifier, context: context)
-        guard case .matched(let selected, _) = MacAXWindowIdentity.match(identity, among: candidates.map { (handle: $0, identity: $0.identity) }),
-              let node = source.attributes(of: selected.ref, context: context), node.frame == frame, node.title == identity.title else {
+        guard let number = anchor["number"]?.integerValue.flatMap(Int.init(exactly:)) else {
+            throw SenseFailure(code: "source_unavailable",
+                message: "macOS gives this window no number, so it cannot be told from the app's other windows. No picture was taken.")
+        }
+        guard let selected = source.windowRoots(pid: app.processIdentifier, context: context).first(where: { $0.identity.number == number }),
+              let node = source.attributes(of: selected.ref, context: context), node.frame == frame, node.title == anchor["title"]?.stringValue else {
             throw SenseFailure(code: "source_unavailable", message: "The AX window changed before its independent text view could be captured.")
         }
         let deadline = Date().addingTimeInterval(MacAXLimits.readSeconds)
@@ -38,7 +39,7 @@ public enum MacAppWindowText {
         }
         let before = try inspect()
         let captureStarted = Date()
-        let capture = await defaultMacScreenCaptureSource().capture(window: identity, context: context)
+        let capture = await defaultMacScreenCaptureSource().capture(window: selected.identity, context: context)
         try Task.checkCancellation()
         let shot: MacScreenShot
         switch capture {
@@ -48,7 +49,7 @@ public enum MacAppWindowText {
         }
         guard let provenance = shot.capture,
               provenance.capturedAt >= captureStarted, provenance.capturedAt <= Date(),
-              provenance.inspected(pid: app.processIdentifier, frame: frame, within: shot.bounds) != nil else {
+              provenance.inspected(number: number, frame: frame) != nil else {
             throw SenseFailure(code: "source_unavailable", message: "The text capture no longer matches the inspected window frame.")
         }
         let after = try inspect()
@@ -126,7 +127,6 @@ public enum MacAppWindowText {
                 confidence: Double(candidate.confidence))
         }
         let redacted = VisionTextRedaction.redact(boxes: boxes,
-            imageSize: VisionSize(width: Double(image.width), height: Double(image.height)),
             valueChars: boxes.map { $0.text.count }.max() ?? 120)
         return zip(boxes, redacted).map { box, value in
             VisionRecognizedText(text: value, confidence: box.confidence, rect: box.rect)

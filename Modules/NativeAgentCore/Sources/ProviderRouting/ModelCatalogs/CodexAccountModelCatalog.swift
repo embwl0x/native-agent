@@ -4,26 +4,15 @@ import NativeAgentCore
 import Foundation
 import PersistenceCore
 import SenseCore
-// Blueprint: | `CodexAccountModelCatalog.swift` | `CodexAccountModelCatalog`, `load`, `matchingModels`, `codex.model_catalog:<file path>` |
+// Blueprint: | `CodexAccountModelCatalog.swift` | One account-checked model list for Codex and ChatGPT, with its availability and version notice |
 
-public enum CodexAccountModelCatalog {
-    public static func providerModels(
-        providerID: String,
-        cacheURL: URL? = nil,
-        useDefaultCacheWhenNil: Bool = true,
-        dataRoot: URL = PersistenceCore.defaultDataRoot(), preview: Bool = false
-    ) -> [ProviderModelInfo] {
-        guard isAccountBackedProvider(providerID) else {
-            return []
-        }
-        let vision = ProviderToolCapability.carriesImages(
-            providerID: providerID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-        return load(
-            providerID: providerID,
-            cacheURL: cacheURL,
-            useDefaultCacheWhenNil: useDefaultCacheWhenNil,
-            dataRoot: dataRoot, preview: preview
-        ).map {
+public struct CodexAccountModelCatalog: Sendable {
+    private let cache: Cache?
+    let fault: String?
+
+    func providerModels(providerID: String) -> [ProviderModelInfo] {
+        let vision = ProviderToolCapability.carriesImages(providerID: providerID)
+        return models(providerID: providerID).map {
             ProviderModelInfo(
                 id: $0.id,
                 name: $0.displayName,
@@ -93,13 +82,9 @@ public enum CodexAccountModelCatalog {
 
     private static let decodedByPath = Mutex<[String: (stamp: [FileAttributeKey: Any], cache: Cache?)]>([:])
 
-    static func readCache(at url: URL, dataRoot: URL, preview: Bool = false) -> Cache? {
+    static func readCache(at url: URL, preview: Bool = false) -> Cache? {
         let url = url.resolvingSymlinksInPath()
         return decodedByPath.withLock { decodedByPath in
-            let previewCache = preview ? decodedByPath : nil
-            defer {
-                if let previewCache { decodedByPath = previewCache }
-            }
             var attributes: [FileAttributeKey: Any] = [:]
             var cache: Cache?
             var failure: Error?
@@ -110,7 +95,7 @@ public enum CodexAccountModelCatalog {
                 }
                 cache = try JSONDecoder().decode(Cache.self, from: Data(contentsOf: url))
             } catch CocoaError.fileReadNoSuchFile {
-                decodedByPath.removeValue(forKey: url.path)
+                if !preview { decodedByPath.removeValue(forKey: url.path) }
                 return nil
             } catch {
                 failure = error
@@ -121,22 +106,17 @@ public enum CodexAccountModelCatalog {
             if !attributes.isEmpty {
                 guard let after = try? FileManager.default.attributesOfItem(atPath: url.path),
                       NSDictionary(dictionary: attributes).isEqual(to: after) else {
-                    decodedByPath.removeValue(forKey: url.path)
+                    if !preview { decodedByPath.removeValue(forKey: url.path) }
                     return nil
                 }
             }
+            guard !preview else { return cache }
             if decodedByPath[url.path] == nil, decodedByPath.count >= 64 {
                 decodedByPath.remove(at: decodedByPath.startIndex)
             }
             decodedByPath[url.path] = (attributes, cache)
-            guard !preview else { return cache }
             if let failure {
-                RepairOwed.owe(dataRoot, id: "codex-model-catalog:" + UUID().uuidString,
-                               kind: .act, operation: "codex.model_catalog:" + url.path, owner: url.path,
-                               words: "\(url.path) could not be read (\(failure)); its models and windows are unknown until the catalog is repaired")
-            } else {
-                RepairOwed.settle(dataRoot, operation: "codex.model_catalog:" + url.path,
-                                  evidence: .init(source: "providers", id: url.path))
+                nativeLog("[models] the saved list at %@ does not read; it is fetched again and written over: %@", url.path, String(describing: failure))
             }
             return cache
         }
@@ -179,19 +159,7 @@ public enum CodexAccountModelCatalog {
         }
     }
 
-    public static func load(
-        providerID: String = "codex",
-        cacheURL: URL? = nil,
-        useDefaultCacheWhenNil: Bool = true,
-        dataRoot: URL = PersistenceCore.defaultDataRoot(), preview: Bool = false
-    ) -> [Model] {
-        let url = cacheURL ?? (useDefaultCacheWhenNil ? cacheSource(dataRoot: dataRoot, environment: ProcessInfo.processInfo.environment) : nil)
-        let cache = url.flatMap { readCache(at: $0, dataRoot: dataRoot, preview: preview) }
-        if let url, modelCatalogFault(at: url, read: cache != nil, owner: "this ChatGPT account") != nil { return [] }
-        return models(providerID: providerID, cache: cache)
-    }
-
-    private static func models(providerID: String, cache: Cache?) -> [Model] {
+    package func models(providerID: String) -> [Model] {
         var byID: [String: Model] = [:]
         let directOAuth = providerID.trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() == "openai_oauth_direct"
@@ -235,58 +203,42 @@ public enum CodexAccountModelCatalog {
         }
     }
 
-    public static func chatGPTOAuthCacheCandidate(
-        dataRoot: URL,
-        environment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false
-    ) -> URL? {
-        let source = cacheSource(dataRoot: dataRoot, environment: environment)
-        if modelCatalogFault(at: source, read: readCache(at: source, dataRoot: dataRoot, preview: preview) != nil, owner: "this ChatGPT account") != nil {
-            return source
-        }
-        return chatGPTOAuthCache(dataRoot: dataRoot, environment: environment, preview: preview)?.url
+    package init(dataRoot: URL, environment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false) {
+        self.init(authURL: Self.authPath(dataRoot: dataRoot, environment: environment), preview: preview)
     }
 
-    static func chatGPTOAuthCatalogs(
-        dataRoot: URL,
-        environment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false
-    ) -> [String: [Model]] {
-        if cacheFault(dataRoot: dataRoot, environment: environment, preview: preview) != nil {
-            return ["codex": [], "openai_oauth_direct": []]
-        }
-        let cache = chatGPTOAuthCache(dataRoot: dataRoot, environment: environment, preview: preview)?.cache
-        return Dictionary(uniqueKeysWithValues: ["codex", "openai_oauth_direct"].map {
-            ($0, models(providerID: $0, cache: cache))
-        })
-    }
-
-    public static func cacheFault(
-        dataRoot: URL,
-        environment: [String: String] = ProcessInfo.processInfo.environment, preview: Bool = false
-    ) -> String? {
-        let url = cacheSource(dataRoot: dataRoot, environment: environment)
-        guard let cache = readCache(at: url, dataRoot: dataRoot, preview: preview) else {
-            return modelCatalogFault(at: url, read: false, owner: "this ChatGPT account")
-                ?? "This ChatGPT account's model catalog is not available at \(url.path). Refresh its models in Providers before choosing or running a model."
-        }
-        let auth = authPath(dataRoot: dataRoot, environment: environment)
-        do {
-            guard try cacheMatchesAccount(cache, authURL: auth) else {
-                return "The model catalog does not belong to this ChatGPT account. Refresh its models in Providers."
+    init(authURL: URL, preview: Bool) {
+        let url = Self.cacheSource(authURL: authURL)
+        guard let saved = Self.readCache(at: url, preview: preview) else {
+            cache = nil
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: url.resolvingSymlinksInPath().path)
+                fault = "The saved model catalog at \(url.path) could not be decoded for this ChatGPT account. Refresh its models in Providers."
+            } catch CocoaError.fileReadNoSuchFile {
+                fault = "This ChatGPT account's model catalog is not available at \(url.path). Refresh its models in Providers before choosing or running a model."
+            } catch {
+                fault = "Could not inspect this ChatGPT account's model catalog at \(url.path): \(error.localizedDescription). Refresh its models in Providers."
             }
-            return nil
-        } catch {
-            return ProviderFailure.diagnosticDescription(error)
+            return
         }
+        do {
+            if let account = saved.accountID, account != (try ChatGPTTransport.storedAccountID(at: authURL)) {
+                cache = nil
+                fault = "The model catalog does not belong to this ChatGPT account. Refresh its models in Providers."
+                return
+            }
+        } catch {
+            cache = nil
+            fault = ProviderFailure.diagnosticDescription(error)
+            return
+        }
+        cache = saved
+        fault = nil
     }
 
-    static func fullListRefusal(dataRoot: URL, environment: [String: String]) -> String? {
-        guard let cache = chatGPTOAuthCache(dataRoot: dataRoot, environment: environment)?.cache,
-              let refusal = cache.fullListRefusal else { return nil }
+    var note: String? {
+        guard let cache, let refusal = cache.fullListRefusal else { return fault }
         return "The full ChatGPT model list could not be asked (\(refusal)). This list is for checked version \(cache.clientVersion ?? "unstated")."
-    }
-
-    private static func cacheSource(dataRoot: URL, environment: [String: String]) -> URL {
-        cacheSource(authURL: authPath(dataRoot: dataRoot, environment: environment))
     }
 
     private static func cacheSource(authURL: URL) -> URL {
@@ -301,47 +253,5 @@ public enum CodexAccountModelCatalog {
 
     private static func authPath(dataRoot: URL, environment: [String: String]) -> URL {
         ChatGPTTransport.preferredAuthPath(dataRoot: dataRoot, environment: environment)
-    }
-
-    private static func chatGPTOAuthCache(
-        dataRoot: URL,
-        environment: [String: String], preview: Bool = false
-    ) -> (url: URL, cache: Cache)? {
-        let authURL = authPath(dataRoot: dataRoot, environment: environment)
-        return matchingCache(
-            oauthAuthURL: authURL,
-            dataRoot: dataRoot, preview: preview
-        )
-    }
-
-    static func matchingModels(
-        providerID: String,
-        oauthAuthURL: URL,
-        dataRoot: URL = PersistenceCore.defaultDataRoot(), preview: Bool = false
-    ) -> [Model] {
-        let source = oauthAuthURL.deletingLastPathComponent().appendingPathComponent("models_cache.json")
-        if modelCatalogFault(at: source, read: readCache(at: source, dataRoot: dataRoot, preview: preview) != nil,
-            owner: "this ChatGPT account") != nil { return [] }
-        return models(providerID: providerID, cache: matchingCache(
-            oauthAuthURL: oauthAuthURL, dataRoot: dataRoot, preview: preview
-        )?.cache)
-    }
-
-    private static func matchingCache(
-        oauthAuthURL: URL,
-        dataRoot: URL = PersistenceCore.defaultDataRoot(), preview: Bool = false
-    ) -> (url: URL, cache: Cache)? {
-        let sibling = oauthAuthURL.deletingLastPathComponent()
-            .appendingPathComponent("models_cache.json")
-        if let cache = readCache(at: sibling, dataRoot: dataRoot, preview: preview),
-           (try? cacheMatchesAccount(cache, authURL: oauthAuthURL)) == true {
-            return (sibling, cache)
-        }
-        return nil
-    }
-
-    private static func cacheMatchesAccount(_ cache: Cache, authURL: URL) throws -> Bool {
-        guard let account = cache.accountID else { return true }
-        return account == (try ChatGPTTransport.storedAccountID(at: authURL))
     }
 }

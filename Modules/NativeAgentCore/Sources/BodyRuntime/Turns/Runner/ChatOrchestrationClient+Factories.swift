@@ -75,7 +75,6 @@ public func makeGatedToolDispatchClient(
     jobStore: AgentJobStore,
     fileAccess: String = "read_only",
     approvalFiler: (any ApprovalFiler)? = nil,
-    approvalTimeoutSeconds: Double = 30,
     dataRoot: URL = PersistenceCore.defaultDataRoot(),
     verifiedSessionId: String? = nil,
     approvedReplay: ApprovedChatToolReplay? = nil,
@@ -83,11 +82,11 @@ public func makeGatedToolDispatchClient(
     conversation: AgentConversationContext? = nil,
     work: ChatTurnWork = .init()
 ) -> DoorPipeline {
-    let policy = DoorPolicy(fileAccess: fileAccess, approvalFiler: approvalFiler, approvalTimeoutSeconds: approvalTimeoutSeconds,
+    let policy = DoorPolicy(fileAccess: fileAccess, approvalFiler: approvalFiler,
         verifiedSessionId: verifiedSessionId, approvedReplay: approvedReplay, traceOnlyAbilities: !tracePeerTurn, work: work,
         surfaceProfile: conversation.map(DoorPolicy.SurfaceProfile.contact) ?? .ordinary, includeAppOwnedTools: tools.includeAppOwnedTools)
     return DoorPipeline(policy: policy, endpoint: tools, jobStore: jobStore, securityCenter: SecurityCenter(dataRoot: dataRoot),
-        gate: AutonomyGate(approvalFiler: approvalFiler), injectionApprovalVerifier: ApprovalInboxInjectionApprovalVerifier(dataRoot: dataRoot),
+        injectionApprovalVerifier: ApprovalInboxInjectionApprovalVerifier(dataRoot: dataRoot),
         approvedReplayVerifier: ApprovalInboxApprovedReplayVerifier(inbox: ApprovalInbox(root: dataRoot), canonicalTool: ToolNameAliases.canonical))
 }
 

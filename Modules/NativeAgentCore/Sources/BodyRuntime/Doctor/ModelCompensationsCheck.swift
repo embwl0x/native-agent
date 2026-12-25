@@ -28,9 +28,7 @@ public struct ModelCompensationsCheck: TurnEvidenceDoctorCheck {
 
     private func measure(now: Date) async -> CheckResult {
         guard let window = DoctorWindowFloor.resolve(root: root, now: now) else {
-            return CheckResult(source: root.appendingPathComponent(NativeAgentBuildIdentity.launchStampFilename).path,
-                id: id, title: title, status: "unmeasured",
-                detail: DoctorWindowFloor.unavailableDetail)
+            return DoctorWindowFloor.unread(root: root, id: id, title: title)
         }
         var turns = Set<String>()
         var counts: [String: Int] = [:]
@@ -58,9 +56,9 @@ public struct ModelCompensationsCheck: TurnEvidenceDoctorCheck {
 
         let coverageDetail = summary.coverageDetail
         guard !turns.isEmpty else {
-            return CheckResult(source: TurnTraceWindowReader.source, id: id, title: title, status: "unmeasured",
+            return CheckResult(source: TurnTraceWindowReader.source, id: id, title: title, status: summary.standing("unmeasured"),
                 detail: "Model compensations UNMEASURED \(window.describedAs): no v2 turn was recorded in the queried window"
-                    + coverageDetail + ".")
+                    + coverageDetail + ".", human_action: summary.recovery)
         }
 
         let total = counts.values.reduce(0, +)
@@ -71,9 +69,10 @@ public struct ModelCompensationsCheck: TurnEvidenceDoctorCheck {
         let silence = summary.coverageParts.isEmpty ? "no receipt in the scanned window"
             : "no receipt in the scanned rows (coverage incomplete, so silence beyond them is not established)"
         return CheckResult(source: TurnTraceWindowReader.source, id: id, title: title,
-            status: summary.unreadableRows == 0 ? "ok" : "unmeasured",
+            status: summary.standing("ok"),
             detail: "\(total) compensations in \(turns.count) turns in the scanned window: \(fired.isEmpty ? "none" : fired);"
                 + " \(silence): \(silent.isEmpty ? "none" : silent); \(window.describedAs)"
-                + coverageDetail + ".")
+                + coverageDetail + ".",
+            human_action: summary.recovery)
     }
 }

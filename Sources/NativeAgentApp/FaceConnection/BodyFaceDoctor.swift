@@ -27,11 +27,15 @@ enum BodyFaceDoctor {
         held.withLock { if $0?.connection == connection { $0 = nil } }
     }
 
+    nonisolated private static func validate(_ report: RendererInspectorReport, connection: UUID?) throws {
+        guard report.connection == connection, report.mounted == (report.view != nil),
+              !report.observing || (report.mounted && report.subscription != nil),
+              !report.pending || (report.mounted && !report.observing) else { throw FaceWireError.invalidFeedOrder }
+    }
+
     static func report(_ report: RendererInspectorReport) throws {
         try held.withLock { current in
-            guard current?.connection == report.connection, report.mounted == (report.view != nil),
-                  !report.observing || (report.mounted && report.subscription != nil),
-                  !report.pending || (report.mounted && !report.observing) else { throw FaceWireError.invalidFeedOrder }
+            try validate(report, connection: current?.connection)
             current?.report = report
         }
     }
@@ -124,9 +128,7 @@ enum BodyFaceDoctor {
         guard self.renderer?.connection == renderer.connection else { throw FaceWireError.disconnected }
         switch reply {
         case .inspector(let report):
-            guard report.connection == renderer.connection, report.mounted == (report.view != nil),
-                  !report.observing || (report.mounted && report.subscription != nil),
-                  !report.pending || (report.mounted && !report.observing) else { throw FaceWireError.invalidFeedOrder }
+            try validate(report, connection: renderer.connection)
             return report
         case .failed(let failure), .refused(let failure): throw failure
         case .cancelled: throw CancellationError()

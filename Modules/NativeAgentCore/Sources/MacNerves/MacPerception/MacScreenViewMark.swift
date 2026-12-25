@@ -17,7 +17,7 @@ public struct MacScreenViewMark: Sendable, Equatable {
     public let actionsUnreadable: String?
     public let attributeGaps: [String]
     public let settableAttributes: [String]
-    public let enclosingCaption: MacScreenViewTextRedaction.EnclosingCaptionKinds
+    public let caption: MacScreenViewTextRedaction.CaptionKinds
     public let labelRedaction: JSONValue?
     private let valueDisclosure: JSONValue?
     public var valueRedaction: JSONValue? {
@@ -39,7 +39,7 @@ public struct MacScreenViewMark: Sendable, Equatable {
         actionsUnreadable: String? = nil,
         attributeGaps: [String] = [],
         settableAttributes: [String] = [],
-        enclosingCaption: MacScreenViewTextRedaction.EnclosingCaptionKinds = .none,
+        caption: MacScreenViewTextRedaction.CaptionKinds = .none,
         labelRedaction: JSONValue? = nil,
         valueDisclosure: JSONValue?
     ) {
@@ -57,7 +57,7 @@ public struct MacScreenViewMark: Sendable, Equatable {
         self.actionsUnreadable = actionsUnreadable
         self.attributeGaps = attributeGaps
         self.settableAttributes = settableAttributes
-        self.enclosingCaption = enclosingCaption
+        self.caption = caption
         self.labelRedaction = labelRedaction
         self.valueDisclosure = valueDisclosure
     }
@@ -80,11 +80,7 @@ public struct MacScreenViewMark: Sendable, Equatable {
         }
         if let subrole { object["subrole"] = .string(subrole) }
         if let label {
-            object["label"] = labelRedaction ?? MacScreenViewTextRedaction.redactedLegendString(
-                label,
-                valueChars: valueChars,
-                enclosing: enclosingCaption
-            )
+            object["label"] = labelRedaction ?? MacScreenViewTextRedaction.redactedLegendString(label, valueChars: valueChars)
             if labelSource != "title" { object["label_source"] = .string(labelSource) }
         } else {
             object["label_source"] = .string(labelSource == "unreadable" ? "unreadable" : "none")

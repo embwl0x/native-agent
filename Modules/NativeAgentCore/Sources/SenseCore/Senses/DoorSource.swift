@@ -23,8 +23,6 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
 
     deinit { result?.cancel() }
 
-    nonisolated func fresh() -> DoorSource { DoorSource(corner: corner, input: input, address: address, scope: scope, raw: raw, material: convert) }
-
     func didReadFile(path: String, bytes: Int, version: String, data: Data) {
         guard fileRead == nil else { return }
         captured = .file(path: path, bytes: bytes, data: data)
@@ -137,13 +135,13 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
     func material(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> SenseMaterial {
         guard corner == self.corner else { throw SenseFailure(code: "source_unavailable", message: "That corner is outside this read.") }
         if case .fileKind = corner, let address {
-            let path = try Self.requestedFilePath(address)
+            let path = try SenseMaterial.requestedFilePath(address)
             let capturedPath: String? = if case .file(let file, _, _)? = captured { file } else { nil }
             let admittedPaths = [self.address, input["path"]?.stringValue].compactMap { $0 }
             func matches(_ path: String) -> Bool {
-                guard let identity = Self.absoluteFileIdentity(path) else { return admittedPaths.contains(path) }
+                guard let identity = SenseMaterial.absoluteFileIdentity(path) else { return admittedPaths.contains(path) }
                 if let capturedPath { return identity == capturedPath }
-                return admittedPaths.contains { Self.absoluteFileIdentity($0) == identity }
+                return admittedPaths.contains { SenseMaterial.absoluteFileIdentity($0) == identity }
             }
             guard path.map(matches) == true || (input["__sense_address"] == .string(address)
                 && SenseDoorViews.shared.latest.contains { view in
@@ -172,22 +170,5 @@ actor DoorSource: SenseNativePageSource, SenseSourceWatchingProvider, SenseFileR
         try Task.checkCancellation()
         captured = material
         return material
-    }
-
-    private static func requestedFilePath(_ address: String) throws -> String? {
-        if address.hasPrefix("{") {
-            return try JSONValue.parse(Data(address.utf8)).objectValue?["path"]?.stringValue
-        }
-        if address.hasPrefix("file:"), let base = address.split(separator: "#", maxSplits: 1).first,
-           base.dropFirst(5).lowercased().hasPrefix("%2f") {
-            return base.dropFirst(5).removingPercentEncoding
-        }
-        return address
-    }
-
-    private static func absoluteFileIdentity(_ raw: String) -> String? {
-        let path = NativeAgentWorkspaceRoot.fileSpelling(raw)
-        guard path.hasPrefix("/") else { return nil }
-        return NativeAgentWorkspaceRoot.canonicalFileURL(URL(fileURLWithPath: path)).path
     }
 }

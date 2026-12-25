@@ -10,68 +10,20 @@ import MindCore
 // Blueprint: | `AppActions+AbilityGroup.swift` | Ability action declarations |
 
 extension AppActions {
-    private static let abilitySourceSchema = resultObject([
-        "version": ToolSchema.strSchema(), "code": ToolSchema.strSchema(),
-        "offset": ToolSchema.intSchema(), "total_chars": ToolSchema.intSchema(),
-        "next_call": resultObject([:]), "note": ToolSchema.strSchema(),
-    ])
-
-    private static let abilityReadResultSchema: JSONValue = {
-        let string = ToolSchema.strSchema()
-        let nullableString = ToolSchema.nullable(string)
-        let version = JSONValue.object(["type": .array([.string("string"), .string("integer"), .string("null")])])
-        let step = resultObject(["step": string, "label": string, "guidance": string, "lines": string, "source": string,
-            "status": string, "reason": string, "detail": string])
-        return nestedResultReceipt(resultObject([
-            "status": ToolSchema.enumStringSchema(["ok", "not_found", "unavailable", "failed"],
-                "ok returns a part. not_found can include nearest_ids. unavailable and failed carry the read's cause. "
-                    + "In a script, these failures throw AppError with the original nested receipt."),
-            "id": string, "kind": string, "name": string, "description": string, "ability_status": nullableString, "verb": string,
-            "declares": resultObject([
-                "params": .object([:]), "input_schema": ToolSchema.nullable(resultObject([:])),
-                "actions": ToolSchema.nullable(resultArray(string)), "reach": ToolSchema.nullable(resultObject([:])),
-                "wake": ToolSchema.nullable(resultArray(string)), "face": ToolSchema.nullable(resultObject([:])),
-                "resident": ToolSchema.nullable(ToolSchema.boolSchema()), "mode": string,
-                "answers": AbilityStore.partArgumentSchemas["answers"]!,
-            ]),
-            "versions": resultObject(["current": version, "previous": version, "waiting": nullableString, "last_clean": nullableString,
-                "waiting_validation": nullableString]),
-            "source": abilitySourceSchema,
-            "step": step, "guidance": string, "note": string,
-            "unavailableReason": string, "reason": string, "detail": string, "nearest_ids": resultArray(string),
-            "effects": string, "remedy": resultObject([:]),
-        ]))
-    }()
-
-    private static let abilityVersionResultSchema: JSONValue = {
-        let string = ToolSchema.strSchema()
-        return nestedResultReceipt(resultObject([
-            "status": ToolSchema.enumStringSchema(["ok", "unavailable", "failed"],
-                "An unavailable digest or unreadable retained file carries the read's cause."),
-            "id": string, "kind": string, "name": string, "description": string, "verb": string,
-            "source": abilitySourceSchema,
-            "declares": resultObject([
-                "params": .object([:]), "input_schema": resultObject([:]), "actions": resultArray(string),
-                "reach": resultObject([:]), "wake": resultArray(string), "face": resultObject([:]),
-                "resident": ToolSchema.boolSchema(), "answers": AbilityStore.partArgumentSchemas["answers"]!,
-            ]),
-            "verb_links": resultObject([:]), "verb_links_error": string,
-            "requested_version": string, "reason": string, "detail": string, "effects": string,
-        ]))
-    }()
-
-    static let partSurfaces = (ProviderSurfaceGroups.work.members + ProviderSurfaceGroups.mind.members)
+    static let partSurfaces = (ProviderSurfaceGroups.work.members + ProviderSurfaceGroups.mind.members + ProviderSurfaceGroups.hour.members)
         .map { "\($0.surface): \($0.label)" }.joined(separator: ", ")
 
     static func abilityGroup() throws -> [AppAction] {
         try [
         AppAction("ability.save", "tools", """
-            Make a reusable ability I can run again on demand, or grow one that reaches any service by host fetch, websocket, sockets, a local program, keyring secrets and OAuth sign-in, or apps through AppleScript/Apple Events; or keep a route that worked by \
-            hand. Resident abilities hold programs/connections until turned off or app quit; reopening at launch requires wake [\"resumed\"] and reopening \
-            code. WebSocket and SSE streams end when their run ends or the ability is disabled or replaced.
+            Save one ability by id, or repair several with why and repairs:[{id,version,edits}]. Tools item repairs:<action>[:field] shows callers.
             """,
-                  ToolSignature.doorArgs(abilitySaveSchema.parametersJSON).map(DoorActionArguments.Field.init(admitted:)),
-                  warn: """
+                  ToolSignature.doorArgs(abilitySaveSchema.parametersJSON).map(DoorActionArguments.Field.init(admitted:)), answers: AbilityChange.self,
+                  ways: [.init("save", ["id"], without: ["repairs"], sample: ["description": .string("<purpose>"), "code": .string("<run function>")]),
+                         .init("repair", ["repairs", "why"], without: ["id"], sample: ["repairs": .array([.object([
+                            "id": .string("<id>"), "version": .string("<digest>"),
+                            "edits": .array([.object(["old": .string("<before>"), "new": .string("<after>")])])])])])],
+                  topics: [("run", """
                       description: one line; save keeps its first line within 500 characters and says so; details in params. code: JavaScript function \
                       run(input) (or async function run(input); app and host calls answer at once and may be awaited) returning JSON (to decline on purpose, \
                       return {status:\"refused\",reason:\"revision_required\",detail:\"This ability does not support that \
@@ -79,7 +31,7 @@ extension AppActions {
                       input.\",next_call:{tool:\"app\",input:{action:\"ability.read\",args:{id:\"your_ability_id\"}}}}}; use the actual cause, detail, \
                       effects and id. A user-owned decision uses remedy {instruction,tap}; a terminal refusal uses remedy \
                       {kind:\"terminal\",instruction:\"why no further action is appropriate\",next_call:null}. A decline is an answer, not a fault; a throw \
-                      or {ok:false} reads as broken and owes a repair). app.<page>.<action>(args), or the door's own form app({action,args}) / \
+                      or {ok:false} reads as broken until it runs well). app.<page>.<action>(args), or the door's own form app({action,args}) / \
                       app({actions:[…]}), runs any action under ordinary gates; calls are derived from code. app.step(label,guidance), \
                       app.decide(question,data), app.expect(ok,what), app.expect_fail(code,fn) make a strict journal; decide hands back its question for \
                       ability.resume {run_id,answer}. Calls return action data plus call (action id) and effects (none,occurred,partial,unknown); failures \
@@ -100,12 +52,16 @@ extension AppActions {
                       under \
                       the same declarations/gates.\u{20}
                       """
-                      + "A habit that gathers and wants my judgment returns needs_me: \"<why>\"; otherwise it finishes the job itself. "
+                      + "Work that is not finished returns {again: input} and runs again by itself, until it is done, needs you or a message arrives; "
+                      + "waiting on the Mac does not count against its time. "
+                      + "A habit or a wake that gathers and wants my judgment returns needs_me: \"<why>\", and I wake for it; otherwise it finishes the job itself. "
                       + """
-                          host.model.call({purpose,prompt|messages,schema?,surface?}) uses the current chat model, without persona, returning text or checked JSON; \
-                          declare model. messages: {role,content} strings.\u{20}
-                          """
-                      + """
+                          host.model.call({purpose,prompt|messages,schema?,surface?,effort?}) uses the current chat model, without persona, returning text or checked JSON; \
+                          declare model. messages: {role,content}, content a string or [{text}|{image:<id of a picture this turn was shown>}]; a picture \
+                          handed over goes to that call and not to me. effort asks the same model to think less. {purpose,sets_off:{steps:[{step,does}],window,image?}} \
+                          asks what each step sets off: {steps:[{step,sets_off,total?}]}.\u{20}
+                          """),
+                      ("network", """
                           host.fetch({url,method?,headers?,body?|body_base64?|multipart?,response_encoding?,read?,keep?}) defaults to UTF-8 body; read:true says this call \
                           only asks (a query sent as POST, an MCP read) and is recorded as a read; response_encoding:\"base64\" \
                           returns body_base64 and bytes. Multipart parts: {name,filename?,content_type?,text|base64}. Use one body form. Fetch and SSE require \
@@ -130,11 +86,11 @@ extension AppActions {
                           Use {{secret:<name>}} in fetch url/headers/body, network.send text or program args/env/stdin; declare secret:<name>. Values go only \
                           to their granted host (https, established TLS, or Mac loopback; never udp) or program, and read back as [secret:<name>]. An absent \
                           secret refuses with card.request to ask once. Secret-bearing GET/HEAD with no body is a read; every other secret-bearing call \
-                          passes Trust as an effect. host.measurementSystem: us, metric or other. app.mac.system_info({person:true}) returns \
+                          passes Trust as an effect. host.measurementSystem: us, metric or other. host.locale: the user's language, region and clock, for Intl. app.mac.system_info({person:true}) returns \
                           {here,idle_seconds} from the user's input only (never mine), away after 300 seconds idle. Use it: ioreg/event-source idle clocks \
                           count my input.\u{20}
-                          """
-                      + """
+                          """),
+                      ("apps", """
                           host.calendar.upcoming/create/modify/delete, host.reminders.query/create/update/delete and host.contacts.search/save use each \
                           current app action's named arguments. calendar/reminders/contacts declarations include their app action dependencies; file reach \
                           includes reads, write reach mutations. reach: {capabilities,readPaths?,hosts?,apps?}. Every effect passes Trust.\u{20}
@@ -148,7 +104,8 @@ extension AppActions {
                       + """
                           host.apps.call({bundle_id,script}) runs AppleScript in that app's tell context; always requires app_write:<bundle_id>. No scripting \
                           additions, resource imports, script objects or self references; every event targets that exact process. app_write grants the app's \
-                          broad reach: Finder, for example, can open files/URLs in other apps.\u{20}
+                          broad reach: Finder, for example, can open files/URLs in other apps. files:[path] passes the check reply.attach has; the script has them in \
+                          order as carried_files.\u{20}
                           """
                       + """
                           host.app.openURL({bundle_id,url,activate?}) opens a custom URL in the unique installed match for that ASCII bundle ID, only if \
@@ -170,8 +127,8 @@ extension AppActions {
                           Omitted/null from targets the application: \
                           host.apps.call({bundle_id:\"com.apple.Keynote\",event_class:\"core\",event_id:\"getd\",parameters:{\"----\":{object:{want:\"prop\",form:\"prop\",seld:{type:\"pnam\"},from:null}}}}) \
                           reads its name.\u{20}
-                          """
-                      + """
+                          """),
+                      ("screen", """
                           screen.watch({app,fps?,seconds?,region?}) watches that app's front window for the run; fps up to 30 (default 10), seconds up to 600 \
                           (default 60); declare screen.watch.\u{20}
                           """
@@ -192,12 +149,12 @@ extension AppActions {
                       + """
                           const eyes = screen.watch({app:\"Safari\",fps:10,seconds:60}); while (true) { const f = screen.next(); if (!f) break; const [c] = \
                           f.read([{at:[120,80]}]); if (c.r > 200 && c.g < 60) hand.click(120,80) }\u{20}
-                          """
-                      + """
+                          """),
+                      ("files", """
                           host.paths.home: absolute user home; resolve ~ in tool inputs. host.paths.workspace: my file folder; save there unless the user \
                           names another place. Files use app action arguments/results: host.files.write({path:\"workspace/note.txt\",content:\"hello\"}).\u{20}
-                          """
-                      + """
+                          """),
+                      ("reach", """
                           actions declares indirect app calls through host.call, app.call, app.read(actionID) and part.call, literal or computed; direct app \
                           dot/bracket members and reach derive the other dependencies. Save checks literal names and missing declarations before staging; \
                           computed names keep runtime checks and appear in receipt warnings. app(…) takes the door's own request forms ({action, args}, \
@@ -228,20 +185,22 @@ extension AppActions {
                           authored.<id>;\u{20}
                           """
                       + """
-                          below Full Mac or on a turn started by an untrusted agent, it remains unkept; ability.enable files the user's card. wake defaults \
-                          []; face {page?,action?,projection?} places the action and may name an unclaimed app action id. projection:true declares \
+                          below Full Mac or on a turn started by an untrusted agent, it remains unkept; ability.enable files the user's card. wake defaults [].
+                          """),
+                      ("face", """
+                          face {page?,action?,projection?} places the action and may name an unclaimed app action id. projection:true declares \
                           face(input) → {title?,line?,opened?:{link,title},detail?:{of:sectionId},columns?:1-4,sections:[{id,title?,\
-                          span?:1-columns,style?:list|values|timeline|flow|note|waiting,footer?,folded?,filter?:label,revision?:string,\
+                          span?:1-columns,style?:list|values|timeline|flow|note|waiting,footer?,folded?,tools?:true, the page's own actions, kept above its scroll,filter?:label,revision?:string,\
                           more?:{next:cursor,total?,revision?},rows?:[{id,title,detail?,value?,at?:ISO,symbol?:SF Symbol,\
                           tone?:plain|quiet|attention|failed|done|live,\
                           open?:chat:|page:|approval:|card:|dream:|url:,actions?:[{id,label,role?,unavailable?:reason}],control?:{on}|{options,selected}|\
                           {text,placeholder?}|{number:{value,min?,max?,step?}}|{date:ISO},rows?:[rows],expands?:true,\
-                          meter?:{value,max,start?},ask?:{label,tell?}}],\
+                          meter?:{value,max,start?},ask?:{label,tell?},about?,onlyMarks?:true}],\
                           block?:{kind:"document",key,text?,format?:plain|markdown|code,language?,copy?}|\
                           {kind:"leaf",key,leaf,ref,alt,revision?,cards?,choices?,ids?}|\
                           {kind:"chart",key,chart:{mark:line|bar|area|point|sector|cell,x?:axis label,y?:axis label,series:[{name,points:[[x,y]|[x,y,low,high]],ink?:1-12, not on sector or cell}],\
                           stack?:stacked|grouped|normalized,grid?,legend?,ticks?:{x?,y?},highlight?:series name,link?:word,multiples?:line and point only,\
-                          marks?:[{y,label?,tone?}|{from,to,label?,tone?}|{x,label?,tone?}|{span:[x1,x2],label?,tone?}|{at:[x,y],label,tone?}]}}|\
+                          marks?:[{y,label?,tone?,control?}|{from,to,label?,tone?}|{x,label?,tone?,control?}|{span:[x1,x2],label?,tone?}|{at:[x,y],label,tone?}]}}|\
                           {kind:"canvas",key,canvas:{width,height,items:[{kind:"rect",x,y,w,h,r?}|{kind:"ellipse",x,y,w,h}|\
                           {kind:"line",x1,y1,x2,y2,round?}|{kind:"path",points:[[x,y]|[cx,cy,x,y]|[c1x,c1y,c2x,c2y,x,y]],smooth?,closed?,round?}|\
                           {kind:"arc",cx,cy,r,from,to,round?}|{kind:"text",x,y,text,size?,weight?:regular|medium|semibold|bold,\
@@ -255,7 +214,9 @@ extension AppActions {
                           holds at most 200 {id,label,detail,item|piece} entries with unique nonempty ids, nonempty labels, string details and \
                           one nonempty item or make:<ref> piece address. cards holds live facts keyed by element id. A read-only live table slice \
                           is {kind:"leaf",leaf:"table_slice",key,ref:"table",ids?,alt}; ids holds at most 64 exact table element ids, \
-                          and omission shows the overview. A populated slice opens the Desk table fitted to its elements. An empty slice displays a note. \
+                          and omission shows the overview. A populated slice opens the Desk table fitted to its elements. An empty slice displays a note.
+                          """),
+                      ("blocks", """
                           A count is a row's value; progress \
                           is its meter, a bar of value out of max (max above 0, value and start from 0 to max; the words stay in value); a number control or field with both min and \
                           max draws as a slider that sets once, when the drag ends; a chart of numbers is a chart block (1 to 8 named series of \
@@ -265,16 +226,19 @@ extension AppActions {
                           or diagram drawn from the face's values is a canvas block: width and height (1 to 4000) are its own units, origin \
                           top-left, y down, scaled to fit; at most 400 items drawn in order; shapes take fill?, stroke? and line? (stroke \
                           width), a line (x1,y1 to x2,y2) stroke? and line? only; an arc's from and to are degrees, 0 at 12 o'clock, clockwise; every item takes label? (what it is, read by \
-                          the agent and VoiceOver), opacity? and ask?:{tell?,label?}; a row's or item's ask is a thing the user taps to speak to you, \
+                          the agent and VoiceOver), opacity?, ask?:{tell?,label?}, about? (one name lights up related marks) and handle? (the user drags it to move a control; both in guide:pane.show); a row's or item's ask is a thing the user taps to speak to you, \
                           its tell (any JSON up to 2 KB) and the controls' values starting your turn; a colour is primary, secondary, tertiary, accent, good, warn, bad, calm, attention, grid, rule, track, series1 to series12 or \
                           #RRGGBB(AA), or a gradient; an item with an id glides when the face draws again, and items take motion, glow and \
                           the rest of the craft in guide:pane.show, where kit.draw's finished pieces are too. columns lays sections side by side, left to right, wrapping, each section's span widening it, and one \
                           column on a narrow window. A picture, or a drawing kept as its own file, \
                           is a piece: an SVG, HTML and CSS with no script (previews run none) or a picture, make.add it, then lay \
                           {kind:"leaf",key:"piece:<id>",leaf:"web"|"image",ref,revision:<its version as a string>,alt:<what it shows>}. \
+                          {kind:"leaf",key,leaf:"made"} is one row of the newest pieces you made, as pictures, the rest one press behind it. \
                           Inline document text is at most 16 KiB; longer text is read on demand. A document key declares read:{action,args?}; \
                           the action must declare itself read-only. Its frozen result enters face(input) as input.read; return the requested \
-                          document block with its text. \
+                          document block with its text.
+                          """),
+                      ("pages", """
                           Collections use their section id's read, with args.cursor, revision and anchor from the held demand. Inline nested rows \
                           share the section's 256-row bound and nest at most four deep; expands names that row's read for deeper evidence. \
                           opened says what the page has open now: a page link, as page:<page>/<item>, and a one-line title, for the ask bar and page reads. \
@@ -295,7 +259,9 @@ extension AppActions {
                           placed by layout.write as page:<id> on rail or more. native-desk, native-memories, native-personality and \
                           native-diagnostics draw those pages; native-document draws passive document packets. The user's levers \
                           (consent, models, forgetting, reset, approvals) are the app's: \
-                          a page's drawn first, a key's actions after the part's on each row with that id. \
+                          a page's drawn first, a key's actions after the part's on each row with that id.
+                          """),
+                      ("resident", """
                           part.call(id,input) calls a declared authored.<id> → {ok:true,value} or {ok:false,error:{code,message}}; input: frozen JSON \
                           object, \
                           max 4 MiB. host.model.call may pass tools:[\"app\"] and surface, the part of me that thinks it (\(partSurfaces)), limited by this \
@@ -312,30 +278,32 @@ extension AppActions {
                           execution, not proof of a larger task. Intercepted executions, previews and replays earn no competence. choices: reserved JSON. \
                           Source max: 524288 bytes. converts: optional original source SHA-256 digests from Tools census, binding conversion counterparts to \
                           this exact version.
-                          """,
-                  tool: "ability_manage", input: verb("save"), lifecycle: .change, schema: abilitySaveSchema, answer: ["id"],
-                  whole: ["id": [:]]),
+                          """)],
+                  opening: abilitySaveSchema.description + " Under Full Mac a save can go live immediately. Read reach for declarations and limits.",
+                  tool: "ability_manage", input: verb("save"), lifecycle: .change, schema: abilitySaveSchema, answer: ["id", "repairs"],
+                  whole: ["id": [:], "repairs": [:]]),
         AppAction("ability.read", "tools", """
-            One of my abilities: what it declares, its status and versions, and its code in pages
+            Read code and trials by id. Only a function takes body, omitted for both.
             """,
-                  [.required("id"), .optional("offset", .integer), .optional("step", .integer)], subject: ["id"], tool: "ability_manage", input: verb("read"),
-                  read: true, resultSchema: abilityReadResultSchema, answer: ["source", "guidance"],
-                  whole: ["source": ["source.offset": .null], "guidance": [:]]),
+                  [.required("id", .thing(AbilityEntry.self)), .optional("offset", .integer), .optional("step", .integer),
+                   .optional("function"), .optional("body", .options("own", "shipped"))], answers: AbilityReading.self, subject: ["id"], tool: "ability_manage", input: verb("read"),
+                  read: true, answer: ["source", "guidance", "function"],
+                  whole: ["source": ["source.offset": .null], "guidance": [:], "function": [:]]),
         AppAction("ability.read-version", "tools", """
             Read an exact retained version of a part or of the turn program, by id and the digest ability.read or a run receipt names. Follow source.next_call for the same version.
             """,
-                  [.required("id"), .required("version"), .optional("offset", .integer)], subject: ["id"], tool: "ability_manage",
+                  [.required("id", .thing(AbilityEntry.self)), .required("version"), .optional("offset", .integer)], answers: AbilityReading.self, subject: ["id"], tool: "ability_manage",
                   input: verb("read-version"),
-                  read: true, resultSchema: abilityVersionResultSchema, answer: ["source"],
+                  read: true, answer: ["source"],
                   whole: ["source": ["source.offset": .null]]),
         AppAction("ability.list", "tools", """
-            List the abilities. First page gives totals by state and ids of newer versions waiting to be kept. Rows give run_counts and last_run_at. \
-            Follow next_call when has_more.
+            List abilities with usage and any ready call. First page includes totals, waiting ids and mine unused for a month. Open any id with ability.read.
             """,
-            [.optional("offset", .integer)], tool: "ability_manage",
-            input: verb("list"), read: true),
-        AppAction("ability.validate", "tools", "Rehearse a waiting version on fixtures or a captured run, with an optional separate sample for its face",
-                  [.required("id"), .optional("input", .openObject), .optional("capture", .boolean), .optional("faceSampleInput", .openObject)],
+            [.optional("offset", .integer), .optional("limit", .integer)], answers: AbilityList.self, tool: "ability_manage",
+            input: verb("list"), read: true, answer: ["abilities"]),
+        AppAction("ability.validate", "tools", "Try out a waiting version of an ability; on sample input or a captured run, with an optional separate sample for its face",
+                  [.required("id", .thing(AbilityEntry.self)), .optional("input", .openObject), .optional("capture", .boolean), .optional("faceSampleInput", .openObject)],
+                  answers: AbilityRehearsal.self, examples: [["id": .string("<id>"), "input": .object([:])]],
                   subject: ["id"], tool: "ability_manage", input: verb("validate"), read: true,
                   schema: arguments("ability_manage", ["id": ToolSchema.strSchema(), "capture": .object(["type": .string("boolean")]),
                       "faceSampleInput": .object(["type": .string("object"), "additionalProperties": .bool(true),
@@ -346,23 +314,26 @@ extension AppActions {
                         saved fixtures.
                         """)])], read: true)),
         AppAction("ability.enable", "tools", """
-            Keep an unkept version and turn it on: my work under Full Mac unless the user turned it off, else the user's card. Code needs its full \
+            Keep an ability's new version and turn it on: my work under Full Mac unless the user turned it off, else the user's card. Code needs its full \
             version digest; omit version only to restore Markdown guidance
             """,
-                  [.required("id"), .optional("version")], subject: ["id"], tool: "ability_manage", input: verb("enable"), lifecycle: .enable),
+                  [.required("id", .thing(AbilityEntry.self)), .optional("version")], answers: AbilityChange.self, subject: ["id"], tool: "ability_manage", input: verb("enable"), lifecycle: .enable),
         AppAction("ability.restore", "tools", """
-            Turn an ability back on via ability.enable; code needs its full version digest; omit version only to restore Markdown guidance
-            """, [.required("id"), .optional("version")], subject: ["id"],
+            Turn an ability back on; same as ability.enable; code needs its full version digest; omit version only to restore Markdown guidance
+            """, [.required("id", .thing(AbilityEntry.self)), .optional("version")], answers: AbilityChange.self, subject: ["id"],
                   tool: "ability_manage", input: verb("restore"), revision: 3, lifecycle: .restore),
-        AppAction("ability.disable", "tools", "Turn an ability off, keeping its current and previous versions", [.required("id"), .optional("reason")], subject: ["id"],
-                  tool: "ability_manage", input: verb("disable"), revision: 2, lifecycle: .change),
+        AppAction("ability.disable", "tools", """
+            Turn off one id or several ids, keeping versions and the call to restore each
+            """, [.optional("id", .thing(AbilityEntry.self)), .optional("ids", .strings), .optional("reason")], answers: AbilityChange.self,
+                  ways: [.init("one", ["id"], without: ["ids"]), .init("several", ["ids"], without: ["id"])], subject: ["id"],
+                  tool: "ability_manage", input: verb("disable"), revision: 3, lifecycle: .change),
         AppAction("ability.drop", "tools", """
             Delete an ability, its versions and its run state permanently; pending:true discards only its unkept version
-            """, [.required("id"), .optional("pending", .boolean), .optional("reason")], subject: ["id"],
+            """, [.required("id", .thing(AbilityEntry.self)), .optional("pending", .boolean), .optional("reason")], answers: AbilityChange.self, subject: ["id"],
                   irreversible: true, capabilities: [.appDataWrite, .safeRead, .toolCall], tool: "ability_manage", input: verb("drop"), revision: 2,
                       lifecycle: .drop),
-        AppAction("ability.resume", "tools", "Resume a run stopped at a decision or card preview only if its journal contains no primitive call",
-                  [.required("run_id"), .optional("id"), .optional("answer", .any)], subject: ["run_id"], warn: """
+        AppAction("ability.resume", "tools", "Pick up an ability's stopped run; at a decision or card preview, only if its journal contains no primitive call",
+                  [.required("run_id"), .optional("id", .thing(AbilityEntry.self)), .optional("answer", .any)], answers: OpenAnswer.self, subject: ["run_id"], warn: """
                       Optional id binds the run to its ability (bare id or authored.<id>); a mismatch claims nothing. The stopped step returns answer. Any \
                       journal call beginning with primitive blocks resume. Before starting a fresh run, inspect prior calls and effects: a fresh run executes \
                       from the beginning and may repeat effects; pass the answer as input and account for completed work.

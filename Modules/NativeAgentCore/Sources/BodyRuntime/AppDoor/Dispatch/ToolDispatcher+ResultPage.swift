@@ -19,20 +19,19 @@ extension ToolDispatcher {
             ])
         }
         let held: (ScriptObservations.Lookup, ScriptObservations.Observation)?
-        if ScriptObservations.names(input.resultHandle) {
-            let name = input.resultHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let handle = input.resultHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ScriptObservations.names(handle) {
             guard let lookup = turn[ScriptObservations.Lookup.self] else {
                 return .object(["status": .string("refused"), "effects": .string("none"), "reason": .string("observation_unavailable"),
-                    "detail": .string("Observation handles work only inside a live top-level app script in the original turn. Use app.result.page({result_handle: handle}).")])
+                    "detail": .string("Observation handles work only inside a live top-level app script in the original turn, as reads[handle].")])
             }
-            guard let observation = lookup.read(name, turn: turn) else {
+            guard let observation = lookup.read(handle, turn: turn) else {
                 return ScriptObservations.Lookup.unavailable
             }
             held = (lookup, observation)
         } else { held = nil }
         if let select = input.select {
             let paths = select.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-            let handle = input.resultHandle.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !handle.isEmpty, (1...12).contains(paths.count) else {
                 return .object(["status": .string("failed"), "effects": .string("none"), "reason": .string("invalid_select"),
                     "recovery_hint": .string("Give result_handle and select as 1 to 12 comma-separated paths, such as \"rows.id, rows.title, total\".")])
@@ -43,7 +42,6 @@ extension ToolDispatcher {
             return await prepareReceiptLookup(turnId: turn.id, await ProviderToolResultRecoveryStore.shared.selected(
                 handle: handle, paths: paths, dataRoot: dataRoot, turn: turn))
         }
-        let handle = input.resultHandle
         guard !handle.isEmpty else {
             return .object([
                 "status": .string("failed"),
@@ -65,8 +63,9 @@ extension ToolDispatcher {
             ])
         }
         let query = input.raw == true ? nil : (input.query ?? "")
+        let bare = input.page == nil && input.pages == nil && input.query == nil && input.raw == nil
         if let (lookup, observation) = held {
-            if input.page == nil, input.pages == nil, input.query == nil, input.raw == nil {
+            if bare {
                 return lookup.receipt(observation, .object(["status": .string("completed"), "value": observation.value,
                     "source_call": observation.source]))
             }
@@ -79,7 +78,8 @@ extension ToolDispatcher {
             dataRoot: dataRoot,
             turn: turn,
             query: query,
-            pages: pages
+            pages: pages,
+            wholeIfAvailable: bare && turn.reach.isCode
         ))
     }
 

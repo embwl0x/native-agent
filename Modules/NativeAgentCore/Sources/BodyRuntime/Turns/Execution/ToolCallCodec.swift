@@ -7,39 +7,35 @@ import ProviderRouting
 
 // Blueprint: | `ToolCallCodec.swift` | `ToolCallCodec`; Offered wire grammar; dispatch stays with the loop |
 
-enum ToolCallCodec: Sendable, Equatable {
-    case native
-    case nativeAnthropic
-    case none
-    case textMarkers
+typealias ToolCallCodec = ModelAdmission.ToolWire
 
-    static func forProvider(_ providerID: String) throws -> ToolCallCodec {
-        switch try ProviderToolCapability.checkedWire(providerID: providerID) {
-        case .native: return providerID == "anthropic" ? .nativeAnthropic : .native
-        case .textMarkers: return .textMarkers
-        case .unsupported: return .none
+extension ToolCallCodec {
+    static func admitted(_ turn: Turn) throws -> ToolCallCodec {
+        guard let wire = turn.admission?.capabilities?.toolWire else {
+            throw ProviderRoutingError.configurationFailed("I couldn’t read this model’s capabilities. Refresh Models in Providers.")
         }
+        return wire
     }
 
     func requestTools(_ schemas: [LLMToolSchema]) -> [LLMToolSchema]? {
         switch self {
-        case .native, .nativeAnthropic, .none: schemas.isEmpty ? nil : schemas
+        case .native, .nativeAnthropic: schemas.isEmpty ? nil : schemas
         case .textMarkers: nil
         }
     }
 
-    static func assistantMessage(prose: [LLMContentBlock], calls: [ParsedToolCall], pairedIDs: [String],
-                                 markerCodec: TextMarkerCodec?) throws -> LLMMessage {
-        let uses: [LLMContentBlock] = markerCodec == nil ? try zip(calls, pairedIDs).map { call, id in
-            .toolUse(id: id, name: call.name, inputJSON: try JSONValue.object(call.input).serializedData(pretty: false))
+    static func assistantMessage(prose: String, calls: [ParsedToolCall], pairedIDs: [String],
+                                 markerCodec: TextMarkerCodec?, thoughts: RoundThoughts = .init()) throws -> LLMMessage {
+        let uses: [(id: String, block: LLMContentBlock)] = markerCodec == nil ? try zip(calls, pairedIDs).map { call, id in
+            (id, .toolUse(id: id, name: call.name, inputJSON: try JSONValue.object(call.input).serializedData(pretty: false)))
         } : []
-        return LLMMessage(role: .assistant, content: prose + uses)
+        return LLMMessage(role: .assistant, content: thoughts.message(prose, uses: uses))
     }
 
     func replayedCall(id: String, name: String, input: [String: JSONValue]) throws -> LLMMessage {
         let input = Self.modelInput(input)
         guard self == .textMarkers else {
-            return try Self.assistantMessage(prose: [], calls: [ParsedToolCall(id: id, name: name, input: input)], pairedIDs: [id], markerCodec: nil)
+            return try Self.assistantMessage(prose: "", calls: [ParsedToolCall(id: id, name: name, input: input)], pairedIDs: [id], markerCodec: nil)
         }
         let body = try JSONValue.object(input).serialize(pretty: false).replacingOccurrences(of: "</", with: #"<\/"#)
         return .assistantText("""
@@ -49,38 +45,22 @@ enum ToolCallCodec: Sendable, Equatable {
             """)
     }
 
-    private static func resultBlocks(_ blocks: [LLMContentBlock], toolNames: [String],
-                                     markerCodec: TextMarkerCodec) throws -> [LLMContentBlock] {
-        var carrier = ""
-        var images: [LLMContentBlock] = []
-        var index = 0
-        for block in blocks {
-            guard case .toolResult(let id, let content, let isError) = block else {
-                images.append(block)
-                continue
-            }
-            try markerCodec.appendResult(index: index, id: id, toolName: toolNames[index], isError: isError,
-                                         content: content, to: &carrier)
-            index += 1
-        }
-        if index > 0 { markerCodec.closeRound(&carrier) }
-        return (carrier.isEmpty ? [] : [.text(carrier)]) + images
-    }
-
-    func providerMessages(_ messages: [LLMMessage], records: [TurnEngineResult.ToolDispatchRecord],
-                          schemas: [LLMToolSchema], turn: Turn) throws -> [LLMMessage] {
+    func providerMessages(_ messages: [LLMMessage], records: [TurnEngineResult.ToolDispatchRecord]) throws -> [LLMMessage] {
         guard self == .textMarkers else { return messages }
-        let marker = TextMarkerCodec(schemas: schemas, turnActiveTools: [], turn: turn)
+        let names = Dictionary(records.compactMap { record in record.id.map { ($0, record.name) } }, uniquingKeysWith: { first, _ in first })
         return try messages.map { message in
-            let names = try message.content.compactMap { block -> String? in
-                guard case .toolResult(let id, _, _) = block else { return nil }
-                guard let record = records.first(where: { $0.id == id }) else {
+            var carrier = ""
+            var index = 0
+            for case .toolResult(let id, let content, let isError) in message.content {
+                guard let name = names[id] else {
                     throw ToolFailureError("Tool result \(id) has no recorded call; repair its turn before sending it.", effects: .none)
                 }
-                return record.name
+                try TextMarkerCodec.appendResult(index: index, id: id, toolName: name, isError: isError, content: content, to: &carrier)
+                index += 1
             }
-            guard !names.isEmpty else { return message }
-            return LLMMessage(role: message.role, content: try Self.resultBlocks(message.content, toolNames: names, markerCodec: marker))
+            guard index > 0 else { return message }
+            let remaining = message.content.filter { if case .toolResult = $0 { false } else { true } }
+            return LLMMessage(role: message.role, content: [.text(carrier)] + remaining)
         }
     }
 
@@ -94,44 +74,36 @@ enum ToolCallCodec: Sendable, Equatable {
         }
         defer { pending += citationTail }
         pending = ChatRichContentParser.visibleText(pending)
-        func release(_ safe: String) -> String {
-            let prose = ToolCallParser.stripProtocolDebris(safe, lineHasProse: lineHasProse)
-            let tail = safe.lastIndex(where: \.isNewline)
-            if let tail {
-                lineHasProse = safe[safe.index(after: tail)...].contains { !$0.isWhitespace }
-            } else if !lineHasProse {
-                lineHasProse = safe.contains { !$0.isWhitespace }
-            }
-            return prose
-        }
         let heldStarts = [ToolCallParser.earliestPotentialProtocolMarker(in: pending),
-                          ToolCallParser.unfinishedCallAttribute(in: pending, lineHasProse: lineHasProse),
-                          pending.range(of: "NativeAgent tool result #")].compactMap { $0 }
-        if let marker = heldStarts.min(by: { $0.lowerBound < $1.lowerBound }) {
-            let safe = String(pending[..<marker.lowerBound])
-            pending = String(pending[marker.lowerBound...])
-            return release(safe)
-        }
-        if self == .textMarkers {
-            return release(TextMarkerCodec.releasableProse(holding: &pending))
-        }
-        let held = Self.markerPrefixTailLength(pending)
-        let split = pending.index(pending.endIndex, offsetBy: -held)
+                          ToolCallParser.unfinishedCallLine(in: pending, lineHasProse: lineHasProse),
+                          pending.range(of: "NativeAgent tool result #")].compactMap { $0?.lowerBound }
+        let split = heldStarts.min() ?? pending.index(pending.endIndex, offsetBy: -Self.markerPrefixTailLength(pending))
+        guard split > pending.startIndex else { return "" }
         let safe = String(pending[..<split])
         pending = String(pending[split...])
-        return release(safe)
+        let prose = ToolCallParser.stripProtocolDebris(safe, lineHasProse: lineHasProse)
+        if let tail = safe.lastIndex(where: \.isNewline) {
+            lineHasProse = safe[safe.index(after: tail)...].contains { !$0.isWhitespace }
+        } else if !lineHasProse {
+            lineHasProse = safe.contains { !$0.isWhitespace }
+        }
+        return prose
     }
 
     private static let markerStarts = ToolCallParser.protocolMarkerStarts + ToolCallParser.callAttributeStarts
-        + ["```", "~~~", "NativeAgent tool result #"]
+        + ToolCallParser.toolWrappers.map { $0 + "<tool" } + ["NativeAgent tool result #"]
+
+    private static let markerPrefixes = Set(markerStarts.flatMap { marker in
+        marker.indices.map { String(marker[...$0]).lowercased() }
+    })
+    private static let longestMarker = markerStarts.map(\.count).max() ?? 0
 
     static func markerPrefixTailLength(_ text: String) -> Int {
         let placeholder = text.range(of: #"(?<!\w)_\w*\z"#, options: .regularExpression)
             .map { text.distance(from: $0.lowerBound, to: text.endIndex) } ?? 0
-        let longest = markerStarts.map(\.count).max() ?? 0
-        for length in stride(from: min(longest, text.count), to: 0, by: -1) {
-            let tail = text.suffix(length).lowercased()
-            if markerStarts.contains(where: { $0.lowercased().hasPrefix(tail) }) { return max(length, placeholder) }
+        let tail = text.suffix(longestMarker)
+        for start in tail.indices where markerPrefixes.contains(tail[start...].lowercased()) {
+            return max(placeholder, tail.distance(from: start, to: tail.endIndex))
         }
         return placeholder
     }
@@ -160,8 +132,6 @@ enum ToolCallCodec: Sendable, Equatable {
         let calls: [ParsedToolCall] = switch self {
         case .native, .nativeAnthropic:
             ToolCallParser.executableCalls(streamed)
-        case .none:
-            []
         case .textMarkers:
             try TextMarkerCodec(schemas: schemas, turnActiveTools: [], turn: turn).calls(in: text, recordShims: recordShims)
                 .map { call in

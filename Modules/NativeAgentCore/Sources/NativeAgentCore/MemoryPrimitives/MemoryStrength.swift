@@ -7,6 +7,8 @@ public enum MemoryStrength {
         Int64(exactly: (date.timeIntervalSince1970 / 300).rounded(.towardZero))
     }
 
+    public static let unusedReachability = 0.5
+
     public static func reachability(useBuckets: [Int64], at now: Int64) -> Double? {
         var odds = 1.0
         for use in useBuckets {

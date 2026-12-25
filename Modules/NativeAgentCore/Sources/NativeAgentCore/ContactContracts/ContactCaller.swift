@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 import CryptoKit
 import Darwin
 // Blueprint: | `ContactCaller.swift` | `ContactCaller`: who calls through a contact's door, its own conversation id, its name and whether it still runs |
@@ -34,16 +35,14 @@ public struct ContactCaller: Sendable, Hashable {
 
     public static func parent() throws -> ContactCaller {
         let pid = getppid()
-        guard let start = try started(pid: pid),
-              let caller = ContactCaller(pid: pid, seconds: Int64(start.tv_sec), microseconds: start.tv_usec) else {
+        guard let caller = try running(pid) else {
             throw Unreadable(message: "The connector's host process \(pid) has no readable start time, so it cannot name its caller.")
         }
         return caller
     }
 
     public func isLive() throws -> Bool {
-        guard let start = try Self.started(pid: pid) else { return false }
-        return Int64(start.tv_sec) == seconds && start.tv_usec == microseconds
+        try Self.running(pid) == self
     }
 
     public func relayIsLive(command: String = "nativeagent-link") throws -> Bool {
@@ -66,7 +65,7 @@ public struct ContactCaller: Sendable, Hashable {
         }
     }
 
-    private static func started(pid: Int32) throws -> timeval? {
+    public static func running(_ pid: Int32) throws -> ContactCaller? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
@@ -75,14 +74,16 @@ public struct ContactCaller: Sendable, Hashable {
             if failure == ESRCH { return nil }
             throw Unreadable(message: "The process table entry of process \(pid) could not be read (errno \(failure)).")
         }
-        return size == 0 ? nil : info.kp_proc.p_un.__p_starttime
+        guard size != 0, Int32(info.kp_proc.p_stat) != SZOMB, info.kp_proc.p_flag & P_WEXIT == 0 else { return nil }
+        let start = info.kp_proc.p_un.__p_starttime
+        return ContactCaller(pid: pid, seconds: Int64(start.tv_sec), microseconds: start.tv_usec)
     }
 
     public static func shared(peer: String) -> String { "mcp-" + peer }
 
     public func conversation(peer: String) -> String {
         let body = Self.body(pid: pid, seconds: seconds, microseconds: microseconds)
-        let hex = (body + Self.check(body, peer: peer)).map { String(format: "%02x", $0) }.joined()
+        let hex = SHA256Hex.encode(body + Self.check(body, peer: peer))
         let groups = [(0, 8), (8, 4), (12, 4), (16, 4), (20, 12)].map { String(hex.dropFirst($0.0).prefix($0.1)) }
         return "mcp-" + groups.joined(separator: "-")
     }
@@ -106,11 +107,8 @@ public struct ContactCaller: Sendable, Hashable {
     }
 
     public func name(contact: String) -> String {
-        let clock = DateFormatter()
-        clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.dateFormat = "MMM d, HH:mm:ss"
         let opened = Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(microseconds) / 1_000_000)
-        return contact + ", opened " + clock.string(from: opened) + " (process \(pid))"
+        return contact + ", " + opened.formatted(.dateTime.month(.abbreviated).day().hour().minute())
     }
 
     private static func body(pid: Int32, seconds: Int64, microseconds: Int32) -> [UInt8] {

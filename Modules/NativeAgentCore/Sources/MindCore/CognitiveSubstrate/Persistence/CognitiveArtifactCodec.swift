@@ -25,7 +25,7 @@ enum CognitiveArtifactCodec {
         case "developmental_timeline": required = ["lineageId", "subjectId", "instanceId", "forkMetadata", "externalEvidenceIds"]
         case "reflection_receipt": required = ["requestSourceNodeIds", "requestSourcePeerIds", "requestMaterial", "judgment", "cancelled",
             "dispositionSaveFailed", "estimatedPromptTokens", "estimatedResultTokens", "estimatedCostUnits", "proposalIds"]
-        default: required = []
+        default: return
         }
         for key in required where object[key] == nil { throw FieldFailure(path: family + "." + key + " (missing)") }
         func field(_ key: String, nullable: Bool = false, _ valid: (JSONValue) -> Bool) throws {
@@ -87,7 +87,7 @@ enum CognitiveArtifactCodec {
                 try field(key) {
                     guard case .object(let dates) = $0 else { return false }
                     return dates.allSatisfy { id, date in
-                        let validID = key == "dreamThemeSurfaced" ? id.count <= 48 : id.utf8.count <= 120
+                        let validID = key == "dreamThemeSurfaced" ? id.count <= 48 : id.utf8.count <= CognitiveCapsulePresentationState.remindedOfKeyBytes
                         return validID && date.numberValue(coercingStrings: false, finiteOnly: true) != nil
                     }
                 }
@@ -162,7 +162,7 @@ enum CognitiveArtifactCodec {
         default: break
         }
         for key in ["evidenceNodeIds", "proposalIds", "requestSourceNodeIds"] { try strings(key, uuids: true) }
-        for key in ["externalEvidenceIds"] { try strings(key) }
+        try strings("externalEvidenceIds")
         try strings("requestSourcePeerIds", nullable: true)
         for key in ["lineageId", "subjectId", "instanceId"] { try string(key) }
         try string("artifactId", nullable: true, uuid: true)
@@ -185,27 +185,5 @@ enum CognitiveArtifactCodec {
         }
         try string("integrationSkipped")
         try strings("reflectionClaims", uuids: true)
-        if let value = object["requestCares"] {
-            do { _ = try JSONDecoder().decode([CognitiveCareLine].self, from: value.serializedData(pretty: false)) }
-            catch { throw FieldFailure(path: family + ".requestCares: " + String(describing: error)) }
-        } else if object["careIntegrationPending"] == .bool(true) {
-            throw FieldFailure(path: family + ".requestCares (missing for owed care integration)")
-        }
-        if let value = object["requestMaterial"] {
-            guard case .object(let causes) = value else { throw FieldFailure(path: family + ".requestMaterial") }
-            for (key, cause) in causes {
-                do {
-                    _ = try JSONDecoder().decode(CognitiveReflectionCause.self, from: cause.serializedData(pretty: false))
-                } catch { throw FieldFailure(path: family + ".requestMaterial." + key + ": " + String(describing: error)) }
-            }
-        }
-        if let value = object["judgment"], value != .null {
-            do {
-                let judgment = try JSONDecoder().decode(CognitiveReflectionJudgment.self, from: value.serializedData(pretty: false))
-                guard judgment.affect.map({ $0.isFinite && (-1...1).contains($0) }) ?? true else {
-                    throw FieldFailure(path: family + ".judgment.affect")
-                }
-            } catch { throw FieldFailure(path: family + ".judgment: " + String(describing: error)) }
-        }
     }
 }

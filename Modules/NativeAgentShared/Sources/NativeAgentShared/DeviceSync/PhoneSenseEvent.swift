@@ -1,7 +1,7 @@
 import Foundation
 
 // Blueprint: | `PhoneSenseEvent.swift` | Authenticated phone observations and setup evidence; confidence never proves absence |
-public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
+public struct PhoneSenseEvent: Codable, Sendable, Equatable, Identifiable {
     public enum Source: String, Codable, Sendable, Hashable, CaseIterable {
         case places, location, motion, focus, charging, battery, headphones, network, music, photos
         public var title: String {
@@ -42,15 +42,15 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
         public let accuracy: Double
 
         public init(latitude: Double, longitude: Double, accuracy: Double) {
-            self.latitude = (latitude * 100_000).rounded(.toNearestOrEven) / 100_000
-            self.longitude = (longitude * 100_000).rounded(.toNearestOrEven) / 100_000
-            self.accuracy = accuracy.rounded(.toNearestOrEven)
+            self.latitude = latitude
+            self.longitude = longitude
+            self.accuracy = accuracy
         }
 
         var isValid: Bool { (-90...90).contains(latitude) && (-180...180).contains(longitude) && accuracy.isFinite && accuracy >= 0 }
 
         var summary: String {
-            String(format: "latitude %.5f, longitude %.5f, within %.0f m", latitude, longitude, accuracy)
+            "latitude \(latitude), longitude \(longitude), within \(accuracy) m"
         }
 
         fileprivate init?(legacySummary: String?) {
@@ -96,7 +96,6 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
                 + (missing.isEmpty ? "; setup complete at this observation" : "; missing: " + missing.joined(separator: ", "))
         }
     }
-    public static let messageKind = "phone_sense_event"
     public let id: String
     public let source: Source
     public let value: String
@@ -105,6 +104,7 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
     public let setup: Setup?
     public let confidence: String?
     public let activityStartedAt: Date?
+    private let storedUnderwayAt: Date?
     public let locationFix: LocationFix?
     private let storedSummary: String?
     private let locationFormat: LocationFormat?
@@ -112,8 +112,16 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
     private enum LocationFormat: String, Codable, Sendable { case typed }
     private enum CodingKeys: String, CodingKey {
         case id, source, value, timestamp, localNight, setup, confidence, activityStartedAt, locationFix, locationFormat
+        case storedUnderwayAt = "activityUnderwayAt"
         case storedSummary = "summary"
     }
+
+    public static let motionWindow: TimeInterval = 15 * 60
+
+    public var activityUnderwayAt: Date? {
+        storedUnderwayAt ?? activityStartedAt.flatMap { abs(timestamp.timeIntervalSince($0) - Self.motionWindow) < 1 ? $0 : nil }
+    }
+    public var activityBeganAt: Date? { activityUnderwayAt == nil ? activityStartedAt : nil }
 
     public var summary: String? { locationFix?.summary ?? storedSummary }
     public var permitsLocationFix: Bool {
@@ -137,6 +145,7 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
         setup = try fields.decodeIfPresent(Setup.self, forKey: .setup)
         confidence = try fields.decodeIfPresent(String.self, forKey: .confidence)
         activityStartedAt = try fields.decodeIfPresent(Date.self, forKey: .activityStartedAt)
+        storedUnderwayAt = try fields.decodeIfPresent(Date.self, forKey: .storedUnderwayAt)
         storedSummary = try fields.decodeIfPresent(String.self, forKey: .storedSummary)
         locationFormat = fields.contains(.locationFormat) ? try fields.decode(LocationFormat.self, forKey: .locationFormat) : nil
         locationFix = fields.contains(.locationFix) ? try fields.decode(LocationFix.self, forKey: .locationFix) : nil
@@ -150,11 +159,12 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
     }
 
     public init(id: String = UUID().uuidString, source: Source, value: String, timestamp: Date = Date(), localNight: Bool? = nil,
-                setup: Setup? = nil, confidence: String? = nil, activityStartedAt: Date? = nil, summary: String? = nil,
-                locationFix: LocationFix? = nil) {
+                setup: Setup? = nil, confidence: String? = nil, activityStartedAt: Date? = nil, activityUnderwayAt: Date? = nil,
+                summary: String? = nil, locationFix: LocationFix? = nil) {
         self.id = id; self.source = source; self.value = value
         self.timestamp = timestamp; self.localNight = localNight
         self.setup = setup; self.confidence = confidence; self.activityStartedAt = activityStartedAt
+        storedUnderwayAt = activityUnderwayAt
         self.locationFix = locationFix; storedSummary = locationFix?.summary ?? summary
         locationFormat = source == .location ? .typed : nil
     }
@@ -168,13 +178,16 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
         return setup == nil && locationFix == nil
     }
     public var supportsPresenceInference: Bool {
-        (confidence == nil && activityStartedAt == nil) || confidence == "medium" || confidence == "high"
+        (confidence == nil && activityStartedAt == nil && storedUnderwayAt == nil) || confidence == "medium" || confidence == "high"
     }
     public var isMovement: Bool {
-        source == .motion && !isSetup && supportsPresenceInference
-            && !value.split(separator: "+").contains("unknown")
-            && value.split(separator: "+").contains { ["walking", "running", "cycling", "driving"].contains(String($0)) }
+        guard source == .motion, !isSetup, supportsPresenceInference else { return false }
+        let flags = value.split(separator: "+")
+        return !flags.contains("unknown") && flags.contains { ["walking", "running", "cycling", "driving"].contains(String($0)) }
     }
+
+    private static let batteryValues = Set((0...100).map(String.init) + ["unknown", "disabled"])
+
     public var isValid: Bool {
         let values: Set<String> = switch source {
         case .places: []
@@ -182,13 +195,13 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
         case .motion: ["stationary", "walking", "running", "cycling", "driving", "unknown", "disabled"]
         case .focus: ["on", "off", "unknown", "disabled"]
         case .charging: ["charging", "unplugged", "unknown", "disabled"]
-        case .battery: Set((0...100).map(String.init) + ["unknown", "disabled"])
+        case .battery: Self.batteryValues
         case .headphones: ["headphones_route", "bluetooth_route", "other_route", "unknown", "disabled"]
         case .network: ["wifi", "cellular", "wired", "other", "unavailable", "unknown", "disabled"]
         case .music: ["playing", "paused", "stopped", "interrupted", "seeking", "unknown", "disabled"]
         case .photos: []
         }
-        let flags = value.split(separator: "+").map(String.init)
+        let flags = source == .motion ? value.split(separator: "+").map(String.init) : []
         let validValue = isSetup ? setup?.isValid == true
             : source == .motion ? !flags.isEmpty && flags.count <= 6 && Set(flags).count == flags.count && flags.allSatisfy(values.contains)
                 && (flags.count == 1 || !flags.contains("disabled"))
@@ -200,6 +213,8 @@ public struct PhoneSenseEvent: Codable, Sendable, Identifiable {
             && (isSetup || setup == nil) && (storedSummary?.count ?? 0) <= 300
             && hasValidLocationEvidence
             && (confidence == nil || (source == .motion && ["low", "medium", "high"].contains(confidence!)))
-            && (activityStartedAt.map { source == .motion && $0.timeIntervalSince1970.isFinite && $0 <= timestamp } ?? true)
+            && [activityStartedAt, storedUnderwayAt].allSatisfy {
+                $0.map { source == .motion && $0.timeIntervalSince1970.isFinite && $0 <= timestamp } ?? true
+            }
     }
 }

@@ -115,10 +115,10 @@ extension SlackSocketModeLoop {
         let hydration = await hydratingAttachments(record.resolvedRetryInbound ?? inbound)
         guard !Task.isCancelled else { return false }
         let hydrated = hydration.inbound
-        guard hydration.notice != nil || !hydrated.text.isEmpty || !hydrated.attachments.isEmpty else {
+        guard hydration.notice != nil || !hydrated.text.isEmpty || !hydrated.attachments.isEmpty || !hydrated.shares.isEmpty else {
             await recordError(
                 context: "download_inbound_file",
-                error: SlackSocketModeError.api("no supported Slack attachment could be read"),
+                error: SlackSocketModeError.api("no Slack attachment could be read"),
                 inbound: inbound
             )
             return false
@@ -129,19 +129,19 @@ extension SlackSocketModeLoop {
         let runId = record.assistantRunId ?? UUID().uuidString
         let turn = try TurnAdmission.registerStop(Turn(dataRoot: dataRoot, run: runId, session: sessionId), sessionID: sessionId)
         defer { TurnAdmission.releaseStop(turn) }
-        let handler = SlackHandler(turn: turn)
         record = try await deliveryJournal.beginGeneration(eventId: inbound.eventId, runId: runId, sessionId: sessionId)
-        var arrived: [String: JSONValue] = ["text": .string(inbound.text), "channel_id": .string(inbound.channelId),
+        var arrived: [String: JSONValue] = ["text": .string(inbound.isOthers ? inbound.shares.map(\.words).joined(separator: "\n\n") : inbound.text), "channel_id": .string(inbound.channelId),
             "message_id": .string(inbound.ts), "user_id": .string(inbound.userId),
             "session_id": .string(sessionId), "turn_id": .string(turn.id), "run_id": .string(runId)]
         if let thread = inbound.replyThreadTs { arrived["thread_ts"] = .string(thread) }
         if !config.ingressPolicy.allowedUserIds.contains(inbound.userId) { arrived["agent"] = .string("slack:" + inbound.userId) }
+        else if inbound.isOthers { arrived["agent"] = .string("slack:shared") }
         AbilityStore(dataRoot: dataRoot).signal("message.arrived:slack", arrived)
         let reply: SlackSocketModeReply
         var failedBeforeAnswer = false
         do {
             reply = try await TurnTraceContext.$turnId.withValue(turn.id) {
-                try await attachmentAwareReply(hydration, original: inbound, sessionId: sessionId, handler: handler)
+                try await attachmentAwareReply(hydration, original: inbound, sessionId: sessionId, turn: turn)
             }
         } catch {
             let stop = ChatCancelFlag.stop(on: turn)
@@ -184,105 +184,59 @@ extension SlackSocketModeLoop {
     }
 
     private func deliverPreparedInbound(_ record: SlackInboundDeliveryRecord, inbound: SlackInboundMessage) async throws -> Bool {
-        var record = record
         guard let prepared = record.prepared else { throw SlackInboundJournalError.malformed }
         guard record.lastRejection?.preparedFingerprint != prepared.fingerprint else { return false }
         guard !Task.isCancelled else { return false }
-        let pendingUploads = prepared.uploads.dropFirst(record.confirmedUploadCount ?? 0)
-        guard pendingUploads.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
-            _ = try await deliveryJournal.retryPrepared(eventId: inbound.eventId, detail: "prepared Slack image is no longer available")
-            await recordError(
-                context: "prepared_reply_artifact_missing",
-                error: SlackSocketModeError.api("prepared Slack image is no longer available"),
-                inbound: inbound
-            )
-            return false
-        }
         guard !config.botToken.isEmpty else { throw SlackSocketModeError.api("Slack reply token is unavailable") }
-        let uploads = try pendingUploads.map { upload in
-            let data = try Data(contentsOf: URL(fileURLWithPath: upload.path))
-            guard !data.isEmpty else {
-                throw SlackSocketModeError.api("Prepared Slack image is empty")
-            }
-            return (upload, data)
-        }
         let authorizeDelivery: @Sendable () throws -> Void = {
             try Task.checkCancellation()
             try requireReplyAuthorization(for: inbound)
         }
-        let beginDispatch: @Sendable () async throws -> Void = {
-            try authorizeDelivery()
-            _ = try await deliveryJournal.beginDispatch(eventId: inbound.eventId)
-            do { try authorizeDelivery() }
-            catch {
-                _ = try await deliveryJournal.retryPrepared(eventId: inbound.eventId, detail: "Slack reply paused before dispatch")
-                throw error
-            }
-        }
-        let parts = TurnSecretRedactor.redactSlackTokens(in: prepared.textParts)
-        for (index, part) in parts.enumerated().dropFirst(record.confirmedTextCount) {
-            guard !Task.isCancelled else { return false }
-            if record.previewCreationUnknown == true, record.previewMessageTs == nil {
-                return await recordUnknownDelivery(inbound, detail: "Live reply creation is unconfirmed; no second reply was posted")
-            }
-            var input: [String: JSONValue] = [
-                "channel": .string(inbound.channelId),
-                "text": .string(part),
-                "metadata": Self.deliveryMetadata(eventId: inbound.eventId, fingerprint: prepared.partFingerprint(index)),
-            ]
-            if index == 0, let run = record.assistantRunId, let id = UUID(uuidString: run) { input["client_msg_id"] = .string(id.uuidString) }
-            if let threadTs = inbound.replyThreadTs { input["thread_ts"] = .string(threadTs) }
-            guard try CodexCompletionReadout.permitsDelivery(sessionId: record.assistantSessionId,
-                runId: record.assistantRunId, configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot),
-                dataRoot: dataRoot) else { return false }
-            let posted: JSONValue
-            do {
-                posted = try await SlackWebAPI.postMessage(input: input, dataRoot: dataRoot,
-                    tokenOverride: config.botToken,
-                    updatingMessageTs: index == 0 && record.failedBeforeAnswer != true ? record.previewMessageTs : nil,
-                    beforeDispatch: beginDispatch)
-            } catch {
-                return try await recordDispatchFailure(inbound, error: error)
-            }
-            guard Self.envelopeOK(posted) else {
-                if try SlackWebAPI.isProvenMessageRejection(posted) {
-                    let fields = posted.objectValue
-                    let reason = fields?["error"]?.stringValue ?? fields?["response"]?.objectValue?["error"]?.stringValue ?? ""
-                    _ = try await deliveryJournal.retryPrepared(eventId: inbound.eventId,
-                        detail: "Reply rejected before acceptance: \(reason). Use /retry resend to deliver the saved answer.",
-                        rejectionReason: reason)
-                    await recordError(context: "post_reply", error: SlackSocketModeError.api(String(describing: posted)), inbound: inbound)
-                    return false
+        let driver = SlackReplyDriver(
+            reply: prepared, channel: inbound.channelId, threadTs: inbound.replyThreadTs, dataRoot: dataRoot, token: config.botToken,
+            said: record.confirmedTextCount,
+            previewTs: record.failedBeforeAnswer == true ? nil : record.previewMessageTs,
+            previewUnknown: record.previewCreationUnknown == true && record.previewMessageTs == nil,
+            messageID: record.assistantRunId.flatMap(UUID.init(uuidString:))?.uuidString,
+            stamp: { Self.deliveryMetadata(eventId: inbound.eventId, fingerprint: $0) },
+            permits: {
+                try ReplyCompletionLedger.permitsDelivery(sessionId: record.assistantSessionId, runId: record.assistantRunId, dataRoot: dataRoot)
+            },
+            authorize: authorizeDelivery,
+            beginDispatch: {
+                try authorizeDelivery()
+                _ = try await deliveryJournal.beginDispatch(eventId: inbound.eventId)
+                do { try authorizeDelivery() }
+                catch {
+                    _ = try await deliveryJournal.retryPrepared(eventId: inbound.eventId, detail: "Slack reply paused before dispatch")
+                    throw error
                 }
-                return await recordUnknownDelivery(inbound, detail: "Slack returned an ambiguous reply failure")
-            }
-            if try SlackWebAPI.hasTruncationWarning(posted) {
-                return await settleUnconfirmedReply(record, detail: "Slack truncated reply part \(index + 1); complete delivery is unconfirmed. "
-                    + "Inspect the post before requesting a resend.")
-            }
-            guard let timestamp = posted.objectValue?["response"]?.objectValue?["ts"]?.stringValue,
-                  !timestamp.isEmpty else {
-                return await recordUnknownDelivery(inbound, detail: "Slack reply acceptance has no message timestamp")
-            }
-            record = try await deliveryJournal.confirmReplyPart(eventId: inbound.eventId, isText: true)
-        }
-        for (upload, data) in uploads {
-            guard try CodexCompletionReadout.permitsDelivery(sessionId: record.assistantSessionId,
-                runId: record.assistantRunId, configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot),
-                dataRoot: dataRoot) else { return false }
-            do {
-                let uploaded = try await SlackWebAPI.uploadFile(upload, data: data,
-                    channel: inbound.channelId, threadTs: inbound.replyThreadTs,
-                    dataRoot: dataRoot, tokenOverride: config.botToken,
-                    authorizeUpload: authorizeDelivery, beforeShare: beginDispatch)
-                guard Self.envelopeOK(uploaded) else {
-                    throw SlackSocketModeError.api(uploaded.objectValue?["error"]?.stringValue
-                        ?? "Slack did not confirm image upload and sharing")
+            },
+            settled: { step in
+                switch step {
+                case .said: try await deliveryJournal.confirmWords(eventId: inbound.eventId)
+                case .previewGone: try await deliveryJournal.recordPreview(eventId: inbound.eventId, messageTs: nil, creationUnknown: false)
+                case .file(let reply, let trouble):
+                    try await deliveryJournal.keepReply(eventId: inbound.eventId, reply)
+                    if let trouble { await recordError(context: "reply_file", error: SlackSocketModeError.api(trouble), inbound: inbound) }
                 }
-            } catch {
-                return try await recordDispatchFailure(inbound, error: error)
-            }
-            record = try await deliveryJournal.confirmReplyPart(eventId: inbound.eventId, isText: false)
+            })
+        let ending: SlackReplyDriver.Ending
+        do { ending = try await driver.deliver() }
+        catch { return try await recordDispatchFailure(inbound, error: error) }
+        switch ending {
+        case .delivered: break
+        case .held: return false
+        case .fileUnconfirmed:
+            return await settleUnconfirmedReply(record, detail: "The reply's words arrived; a file's arrival is unconfirmed")
+        case .truncated(let detail): return await settleUnconfirmedReply(record, detail: detail)
+        case .unknown(let detail): return await recordUnknownDelivery(inbound, detail: detail)
+        case .rejected(let reason):
+            _ = try await deliveryJournal.retryPrepared(eventId: inbound.eventId,
+                detail: "Reply rejected before acceptance: \(reason). Use /retry resend to deliver the saved answer.",
+                rejectionReason: reason)
+            await recordError(context: "post_reply", error: SlackSocketModeError.api(reason), inbound: inbound)
+            return false
         }
         let delivered = try await deliveryJournal.markDelivered(eventId: inbound.eventId)
         await recordReceipt(inbound: inbound)
@@ -309,16 +263,6 @@ extension SlackSocketModeLoop {
         return true
     }
 
-    func generateReply(
-        _ inbound: SlackInboundMessage, attachmentNotice: String?, sessionId: String, handler: SlackHandler
-    ) async throws -> SlackSocketModeReply {
-        if let progressChatHandler {
-            return try await progressChatHandler(inbound, attachmentNotice, sessionId, handler)
-        }
-        throw SlackSocketModeError.api("no Slack chat handler configured")
-    }
-
-
     func recordUnknownDelivery(_ inbound: SlackInboundMessage, detail: String) async -> Bool {
         do {
             _ = try await deliveryJournal.markOutcomeUnknown(eventId: inbound.eventId, detail: detail)
@@ -339,12 +283,11 @@ extension SlackSocketModeLoop {
 
     func reconcileDurableReply(_ record: SlackInboundDeliveryRecord) async -> Bool {
         let inbound = record.inbound
-        guard let prepared = record.prepared, let botUserId = config.botUserId, !botUserId.isEmpty else {
+        guard record.prepared != nil, let botUserId = config.botUserId, !botUserId.isEmpty else {
             return await settleUnconfirmedReply(record, detail: "Cannot reconcile reply without its prepared artifact and bot identity")
         }
-        let nextPart = record.confirmedTextCount
-        guard !prepared.textParts.dropFirst(nextPart).isEmpty else {
-            return await settleUnconfirmedReply(record, detail: "Text reply accepted; image completion is unconfirmed")
+        guard let fingerprint = record.nextWordFingerprint else {
+            return await settleUnconfirmedReply(record, detail: "Every message was accepted; the reply's completion is unconfirmed")
         }
         var params: [String: String] = [
             "channel": inbound.channelId,
@@ -365,12 +308,12 @@ extension SlackSocketModeLoop {
             guard Self.hasUniqueAcceptedReply(
                 response: response,
                 inbound: inbound,
-                fingerprint: prepared.partFingerprint(nextPart),
+                fingerprint: fingerprint,
                 botUserId: botUserId
             ) else {
                 return await settleUnconfirmedReply(record, detail: "Slack history does not uniquely prove acceptance")
             }
-            _ = try await deliveryJournal.confirmReplyPart(eventId: inbound.eventId, isText: true)
+            try await deliveryJournal.confirmWords(eventId: inbound.eventId)
             await recordReceipt(inbound: inbound)
             return await handleClaimedInbound(inbound)
         } catch {

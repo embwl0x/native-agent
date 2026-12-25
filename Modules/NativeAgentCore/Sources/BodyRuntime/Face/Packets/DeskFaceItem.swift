@@ -3,7 +3,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `DeskFaceItem.swift` | The selected Desk item or execution's canonical details, dependencies, pursuit, notes and references as Desk packet facts |
+// Blueprint: | `DeskFaceItem.swift` | The selected Desk item's canonical details, dependencies, pursuit, notes and references as Desk packet facts; `DeskPieceShelf`, the Make records of only the pieces its items and the table name |
 
 extension NativeAgentEngine {
     @concurrent public func tableTextReadings(for face: PartFace?, includeStandingTable: Bool) async -> [String: PartFace.TableReading] {
@@ -17,7 +17,7 @@ extension NativeAgentEngine {
             let board = try newest.map { try studio.board(MakeStudio.tableRef, $0) } ?? BoardDocument()
             let items = try? await DeskStore(dataRoot: dataRoot).liveState().items
             try Task.checkCancellation()
-            let facts = try ToolDispatcher.tableReading(board, items: items, dataRoot: dataRoot, metadata: studio.readMeta)
+            let facts = ToolDispatcher.tableReading(board, items: items, dataRoot: dataRoot, metadata: studio.readMeta, described: studio.described)
             let sourceReading = Self.named(facts.document, facts.signerNames)
             let prepared = try await Parts(root: dataRoot).prepareFace(id: "native-desk.table-text", input: .object([
                 "reading": sourceReading,
@@ -48,7 +48,7 @@ extension NativeAgentEngine {
         } catch { return [:] }
     }
 
-    func deskSelectedFacts(_ snapshot: DeskPageSnapshot, selected: String?, pieces: DeskPieceShelf,
+    func deskSelectedFacts(_ snapshot: DeskPageSnapshot, selected: String?, pieces: DeskPieceShelf, chosen: String?,
                            readingSources: inout [String: [String]]) -> JSONValue {
         guard let handle = selected else { return .null }
         let now = snapshot.now
@@ -58,12 +58,7 @@ extension NativeAgentEngine {
                 return .object(["kind": .string("execution"), "id": .string(id), "found": .bool(false),
                                 "unavailable": faceText(snapshot.agentJobs.unavailableReason)])
             }
-            let row = WorkOverviewRead.row(for: job)
-            let sources = job.reportSources
-            if job.state.isTerminal, !sources.isEmpty { readingSources["execution-detail:" + id] = sources }
-            return .object(["kind": .string("execution"), "id": .string(id), "found": .bool(true), "title": .string(row.title),
-                            "text": .string(WorkOverviewRead.text(for: job)), "asking": faceText(job.request?.title),
-                            "state": .string(row.stateLabel(at: now)), "at": .string(row.updatedAt)])
+            return deskWorkFacts(job, now: now, readingSources: &readingSources)
         }
         guard let item = snapshot.items.first(where: { $0.handle == handle }) else {
             return .object(["kind": .string("item"), "handle": .string(handle), "found": .bool(false),
@@ -105,31 +100,29 @@ extension NativeAgentEngine {
             }
             return facts
         }
+        let rest = ChatTurnSteering.liveSessions(dataRoot: dataRoot).contains(item.workSession) ? nil : OwnWork.rest(item)
         let onBoard = snapshot.boardItems.contains { $0.handle == handle }
+        let timing = MyQueueReady.deskTiming(item, at: snapshot.now)
+        let aim: JSONValue = item.status.isTerminal ? .null : item.aim?.json ?? .null
         return .object([
             "kind": .string("item"), "handle": .string(item.handle), "found": .bool(true), "onBoard": .bool(onBoard),
             "alias": .string(item.alias), "itemKind": .string(item.kind.rawValue), "status": .string(item.status.rawValue),
             "project": .string(item.project), "origin": .string(item.origin.rawValue), "title": .string(item.title),
-            "updatedAt": .string(item.updatedAt), "summary": faceText(item.summary), "assignee": faceText(item.assignee),
-            "progress": progress, "blockedReason": faceText(item.blockedReason), "waitingOn": faceText(item.waitingOn),
-            "requiresOwnerInput": .bool(item.requiresOwnerInput), "plan": plan,
+            "updatedAt": .string(item.updatedAt), "summary": faceText([timing, rest, item.summary].compactMap { $0 }.joined(separator: "\n").trimmedNonEmpty), "assignee": faceText(item.assignee),
+            "progress": progress, "blockedReason": faceText(item.blockedReason), "waitingOn": faceText(item.waitingOn), "waitIssue": faceText(DeskWaitReading.waitIssue(item, dataRoot: dataRoot)),
+            "requiresOwnerInput": .bool(snapshot.board?.onUser.contains(item.handle) == true), "plan": plan,
             "deferAt": faceText(item.deferUntil.flatMap(DeskSequencing.parseDeferStamp).map(NativeTimestampFormat.fractionalZulu)),
             "nextUp": .bool(onBoard && snapshot.plan.nextUp(in: snapshot.boardItems).contains(item.handle)),
-            "pursuit": deskPursuitFacts(item, snapshot: snapshot), "notes": .array(notes), "refs": .array(refs), "pieces": .array(opened),
-            "vetoable": .bool(onBoard && Self.deskItemActions(item).contains { $0.id == "veto" }),
+            "chosen": faceText(chosen), "pursuit": deskPursuitFacts(item), "aim": aim, "notes": .array(notes), "refs": .array(refs), "pieces": .array(opened),
+            "vetoable": .bool(onBoard && Self.vetoable(item)),
         ])
     }
 
-    private func deskPursuitFacts(_ item: DeskItem, snapshot: DeskPageSnapshot) -> JSONValue {
+    private func deskPursuitFacts(_ item: DeskItem) -> JSONValue {
         guard DeskBoardLayout.isPursuitLaneItem(item), !item.status.isTerminal else { return .null }
         guard let pursuit = item.pursuit else { return .object(["state": .string("unavailable")]) }
-        let today = snapshot.board?.deskState?.pursuitWorkSessions(on: DeskClock.dayStamp(snapshot.now), handle: item.handle)
-        let score = DeskPursuitChoice.score(for: item, now: snapshot.now)
         return .object([
-            "state": .string("available"), "why": .string(pursuit.why), "doneWhen": .string(pursuit.doneLooksLike),
-            "sessionsUsed": .int(Int64(pursuit.sessionsUsed(in: item.workAttempts))), "maxSessions": .int(Int64(pursuit.maxSessions)),
-            "sessionsToday": today.map { JSONValue.int(Int64($0)) } ?? .null, "lastWorkedAt": faceText(pursuit.lastWorkedAt),
-            "score": score.map { JSONValue.double($0.total) } ?? .null,
+            "state": .string("available"), "why": .string(pursuit.why), "lastWorkedAt": faceText(pursuit.lastWorkedAt),
         ])
     }
 }
@@ -137,25 +130,53 @@ extension NativeAgentEngine {
 struct DeskPieceShelf: Sendable {
     let loaded: Bool
     let fault: String?
+    let incomplete: [String: String]
+    let made: Bool
     let metadata: [String: MakeStudio.Meta]
+    let measures: [String: MakeStudio.Measure]
+    let names: [String: String]
+    let table: Result<(version: Int, document: BoardDocument), any Error>
 
-    func standingTable(_ items: [DeskItem]?, dataRoot: URL, displayNames: [String: String], selectedItem: String?) -> JSONValue {
+    @concurrent static func read(_ make: MakeStudio.Shelf, items: [DeskItem], dataRoot: URL) async -> DeskPieceShelf {
+        let studio = MakeStudio(dataRoot: dataRoot)
+        let table = Result<(version: Int, document: BoardDocument), any Error> {
+            guard let newest = try studio.readMeta(MakeStudio.tableRef)?.versions.last else { return (0, BoardDocument()) }
+            return (newest.n, try studio.board(MakeStudio.tableRef, newest))
+        }
+        var refs = Set(items.flatMap(\.refs).compactMap { DeskPiece.makeRef($0) })
+        if case .success(let board) = table {
+            refs.formUnion(board.document.elements.compactMap { $0.string("piece").flatMap { DeskPiece.makeRef(address: $0) } })
+        }
+        return await MainActor.run { [refs] in
+            make.start()
+            let metadata = make.metadata(of: refs)
+            let measures = metadata.compactMapValues { meta in meta.versions.last.map { make.measure(meta.ref, $0) } }
+            let names = metadata.mapValues { meta in MakeStudio.name(meta) { make.measure(meta.ref, $0) } }
+            return DeskPieceShelf(loaded: make.loaded, fault: make.fault, incomplete: make.incomplete,
+                                  made: make.newest != nil, metadata: metadata, measures: measures,
+                                  names: names, table: table)
+        }
+    }
+
+    func standingTable(_ items: [DeskItem]?, dataRoot: URL, selectedItem: String?) -> JSONValue {
         var facts: [String: JSONValue] = ["ref": .string(MakeStudio.tableRef), "version": .string("0")]
         guard loaded else { facts["reason"] = .string("Reading the table…"); return .object(facts) }
         do {
+            let (version, document) = try table.get()
+            facts["version"] = .string(String(version))
             let studio = MakeStudio(dataRoot: dataRoot)
-            let newest = try studio.readMeta(MakeStudio.tableRef)?.versions.last
-            let document = try newest.map { try studio.board(MakeStudio.tableRef, $0) } ?? BoardDocument()
-            facts["version"] = .string(String(newest?.n ?? 0))
-            let reading = try ToolDispatcher.tableReading(document, items: items, dataRoot: dataRoot, displayNames: displayNames) { ref in
+            let reading = ToolDispatcher.tableReading(document, items: items, dataRoot: dataRoot, metadata: { ref in
                 let meta = metadata[ref]
-                if let fault, meta?.versions.last == nil { throw BoardDocument.Unreadable(message: fault) }
+                if let reason = incomplete[ref] ?? fault, meta?.versions.last == nil { throw BoardDocument.Unreadable(message: reason) }
                 return meta
-            }
-            let shown = NativeAgentEngine.named(reading.document, displayNames)
-            let cards = reading.cards.mapValues { NativeAgentEngine.named($0, displayNames) }
+            }, described: { meta, version in
+                let type = version == meta.versions.last ? measures[meta.ref]?.type : nil
+                return (names[meta.ref] ?? meta.ref, type ?? MakeStudio.fileType(studio.url(meta.ref, version)))
+            })
+            let shown = NativeAgentEngine.named(reading.document, reading.signerNames)
+            let cards = reading.cards.mapValues { NativeAgentEngine.named($0, reading.signerNames) }
             let faceReading = PartFace.Value(shown), faceCards = cards.mapValues(PartFace.Value.init)
-            let overview = PartFace.tableReading(document, version: newest?.n ?? 0, reading: faceReading,
+            let overview = PartFace.tableReading(document, version: version, reading: faceReading,
                 cards: faceCards, signerNames: reading.signerNames)
             facts["reading"] = .string(overview.text)
             if let selectedItem {
@@ -170,7 +191,7 @@ struct DeskPieceShelf: Sendable {
                 let ids = document.elements.filter { included.contains($0.id) }.map(\.id)
                 if !selected.isEmpty, ids.count <= 64, ids.allSatisfy(PartFace.Block.isTableSliceID) {
                     facts["slice"] = .object(["ids": .array(ids.map(JSONValue.string)), "reading": .string(PartFace.tableReading(
-                        document, version: newest?.n ?? 0, reading: faceReading, cards: faceCards,
+                        document, version: version, reading: faceReading, cards: faceCards,
                         sliceIDs: ids, signerNames: reading.signerNames).text)])
                 }
             }
@@ -185,23 +206,23 @@ struct DeskPieceShelf: Sendable {
         guard case .url(_, let label) = ref.kind, let made = DeskPiece.makeRef(ref) else { return nil }
         var fields: [String: JSONValue] = ["id": .string(ref.refId), "ref": .string(made), "title": faceText(label), "state": .string("ready"),
             "reason": .null, "what": .null, "leaf": .null, "versions": .null, "version": .null, "newestAt": .null]
-        guard let meta = metadata[made], let newest = meta.versions.last else {
-            if let fault {
+        guard let meta = metadata[made], let newest = meta.versions.last, let measure = measures[made] else {
+            if let reason = incomplete[made] ?? fault {
                 fields["state"] = .string("unavailable")
-                fields["reason"] = .string("Make could not be read: " + fault)
+                fields["reason"] = .string(reason)
             } else { fields["state"] = .string(loaded ? "missing" : "waiting") }
             return .object(fields)
         }
         let file = studio.url(made, newest)
-        let type = file.pathExtension.lowercased()
-        let kind = EngineFaceWorkProjection.makeKind(file)
+        let type = measure.type
+        let kind = EngineFaceWorkProjection.makeKind(type: type)
         let isText = MakeStudio.textTypes.contains(type)
         let delimiter = SheetTable.delimiter(type: type)
         let board = BoardDocument.isBoard(type: type)
-        if label == nil { fields["title"] = .string(EngineFaceWorkProjection.versionTitle(made, newest)) }
-        fields["what"] = .string(board ? "board" : delimiter != nil ? "sheet" : isText ? "document" : kind == "image" || type == "svg" ? "picture"
+        if label == nil { fields["title"] = .string(names[made] ?? made) }
+        fields["what"] = .string(board ? "board" : type == BoardDocument.viewType ? "view" : type == Reel.type ? "film" : delimiter != nil ? "sheet" : isText ? "document" : kind == "image" || type == "svg" ? "picture"
             : kind == "web" ? "page" : "file")
-        fields["leaf"] = .string(board ? "board" : kind == "file" ? "preview" : kind)
+        fields["leaf"] = .string(board ? "board" : kind == "file" || type == Reel.type ? "preview" : kind)
         fields["versions"] = .int(Int64(meta.versions.count))
         fields["version"] = .string(String(newest.n))
         fields["newestAt"] = faceText(NativeTimestampFormat.parseISO8601(newest.created).map(NativeTimestampFormat.fractionalZulu))
@@ -224,7 +245,7 @@ struct DeskPieceShelf: Sendable {
     static func table(_ file: URL, delimiter: Unicode.Scalar) throws -> JSONValue {
         guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { throw CocoaError(.fileReadUnknown) }
         guard size <= MakePreviewFace.wordsLimit else {
-            throw PartCallError(code: "table_too_large", message: "it is over 2 MB; make.read gives its file")
+            throw PartCallError(code: "table_too_large", message: "it is over 2 MB, so it opens only in Make")
         }
         guard let text = String(data: try Data(contentsOf: file), encoding: .utf8) else { throw CocoaError(.fileReadInapplicableStringEncoding) }
         let table = SheetTable(text, delimiter: delimiter)

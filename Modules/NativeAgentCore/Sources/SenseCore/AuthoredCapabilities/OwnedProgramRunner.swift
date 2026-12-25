@@ -9,11 +9,9 @@ import PersistenceCore
 
 public struct OwnedProgramRunner: OwnedProgramRunning {
     public static let sourceLimit = AbilityStore.sourceLimit
-    public static let actionLimit = 50
-    public static let readLimit = 100
+    public static let ledgerLimit = 4 * 1024 * 1024
     public static let logLimit = 2 * 1024
     public static let inputLimit = 16 * 1024
-    public static let stepLimit = 50
     public actor Binding {
         private var revision: [String]
         private var checked: Task<Void, Error>?
@@ -80,9 +78,8 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         let digest = SHA256Hex.of(utf8: source)
         if let cached = Self.analyses.withLock({ $0.object(forKey: digest as NSString)?.value }) { return cached }
         let parser = OwnedProgramRunner(dataRoot: dataRoot)
-        let held = try Self.helpers.take(parser, program: nil)
-        defer { withExtendedLifetime(held) {} }
-        let process = held.process
+        let process = try Self.helpers.analyzer(parser)
+        defer { Self.helpers.recycle(.analyzer(process), for: parser) }
         do {
             return try await withTaskCancellationHandler {
                 try Task.checkCancellation()
@@ -118,11 +115,23 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
     }
     public func run(_ program: OwnedProgram, input: JSONValue? = nil, preview: Bool = false,
                     replay: Replay? = nil, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
-        await run(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: nil)
+        await run(.request(program), input: input, preview: preview, replay: replay, host: host, execution: execution)
     }
-    public func run(_ program: OwnedProgram, input: JSONValue, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution,
-        on held: Held) async -> JSONValue {
-        await run(program, input: input, preview: false, replay: nil, host: host, execution: execution, held: held)
+    fileprivate enum Target: Sendable {
+        case request(OwnedProgram)
+        case held(Held)
+
+        var program: OwnedProgram {
+            switch self {
+            case .request(let program): program
+            case .held(let held): held.channel.program
+            }
+        }
+    }
+    private func prepared(_ selected: OwnedProgram) async throws -> OwnedProgram {
+        var program = selected
+        if program.isPart && program.analysis == nil { program.analysis = try await analyze(program.source) }
+        return program
     }
     public func rehearsal() -> any OwnedProgramRunning { Rehearsal(runner: self) }
     private actor Rehearsal: OwnedProgramRunning {
@@ -134,17 +143,18 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
             do {
                 try Task.checkCancellation()
                 let held: Held
-                if let bound, bound.program == program, bound.held.process.isRunning {
+                if let bound, bound.program == program, bound.held.channel.process.isRunning {
                     held = bound.held
                 } else {
                     bound = nil
                     guard replay == nil else {
                         throw SenseFailure(code: "crashed", message: "The fixture lost its rehearsal helper before replay.")
                     }
-                    held = try runner.hold()
+                    let selected = try await runner.prepared(program)
+                    held = try Held(runner, channel: Channel(runner, program: selected))
                     bound = (program, held)
                 }
-                return await runner.run(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: held)
+                return await runner.run(.held(held), input: input, preview: preview, replay: replay, host: host, execution: execution)
             } catch {
                 let failure = error as? SenseFailure
                 return .object(["status": .string("failed"), "effects": .string("none"), "error": .object([
@@ -157,21 +167,22 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         guard case .object(let fields) = receipt, case .object(let error)? = fields["error"] else { return false }
         return error["reason"] == .string("busy") && error["origin"] == .string("runtime")
     }
-    @concurrent func run(_ program: OwnedProgram, input: JSONValue?, preview: Bool, replay: Replay?,
-                     host: any OwnedProgramHostProfile, execution: OwnedProgramExecution, held: Held?) async -> JSONValue {
+    @concurrent fileprivate func run(_ target: Target, input: JSONValue?, preview: Bool, replay: Replay?,
+                                     host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
+        let program = target.program
         if let wake = execution.wake, program.isPart {
             var fields: [String: JSONValue] = if case .object(let fields)? = input { fields } else { [:] }
             fields["wake"] = wake
             var next = execution
             next.wake = nil
-            let receipt = await run(program, input: .object(fields), preview: preview, replay: replay, host: host, execution: next, held: held)
+            let receipt = await run(target, input: .object(fields), preview: preview, replay: replay, host: host, execution: next)
             if replay == nil, Self.turnedAway(receipt) {
                 Self.residents.turnAway(AbilityStore(dataRoot: dataRoot).root.appendingPathComponent(program.id).path)
             }
             return receipt
         }
         let startedAt = Date()
-        var receipt = await execute(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: held)
+        var receipt = await execute(target, input: input, preview: preview, replay: replay, host: host, execution: execution)
         if !preview, !program.isPart, program.kind != .script, program.entry != .face, !(host is OwnedProgramFixtures) {
             let observed = execution.dependencySnapshot
             receipt = await AbilityStore(dataRoot: dataRoot).settleRun(id: program.id, version: program.version,
@@ -181,17 +192,18 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         }
         return receipt
     }
-    private func execute(_ program: OwnedProgram, input: JSONValue?, preview: Bool,
-                         replay: Replay?, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution, held: Held?) async -> JSONValue {
+    private func execute(_ target: Target, input: JSONValue?, preview: Bool,
+                         replay: Replay?, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
         let actions = ActionTasks()
-        let receipt = await executeEffect(program, input: input, preview: preview, replay: replay, host: host, execution: execution, held: held,
+        let receipt = await executeEffect(target, input: input, preview: preview, replay: replay, host: host, execution: execution,
             actions: actions)
         await settle { await actions.finish() }
         return receipt
     }
-    private func executeEffect(_ selected: OwnedProgram, input: JSONValue?, preview: Bool,
-                         replay: Replay?, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution, held: Held?,
-                             actions: ActionTasks) async -> JSONValue {
+    private func executeEffect(_ target: Target, input: JSONValue?, preview: Bool,
+                               replay: Replay?, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution,
+                               actions: ActionTasks) async -> JSONValue {
+        let selected = target.program
         let execution: OwnedProgramExecution = {
             var held = execution
             held.input = input; held.preview = preview
@@ -204,66 +216,36 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         let journal = Journal(source: selected.source, preview: preview, program: selected,
                               replay: replay, host: host, execution: execution, actionsInFlight: actions, notebookRoot: dataRoot, partID: selected.id)
         do {
-            var analyzed = selected
-            if analyzed.isPart && analyzed.analysis == nil { analyzed.analysis = try await analyze(selected.source) }
-            let program = analyzed
-            journal.strict = program.isStrict
-            try program.validate()
-            guard program.kind != .sense else {
-                throw SenseFailure(code: "bad_input", message: "Persistent senses require their source-bound runner adapter.")
-            }
+            let payload: Data?
             if let input {
-                let limit = program.inputLimit
-                guard case .object = input, try input.serializedData(pretty: false).count <= limit else {
-                    throw SenseFailure(code: "invalid_input", message: "A program's input must be a JSON object of at most \(limit) bytes.")
+                guard case .object = input, case let bytes = try input.serializedData(pretty: false), bytes.count <= selected.inputLimit else {
+                    throw SenseFailure(code: "invalid_input", message: "A program's input must be a JSON object of at most \(selected.inputLimit) bytes.")
                 }
-            }
+                payload = bytes
+            } else { payload = nil }
             try Task.checkCancellation()
-            let live = !preview && replay == nil && !(host is OwnedProgramFixtures) && held == nil
-            let resident = program.isResident && live
-            let store = AbilityStore(dataRoot: dataRoot)
-            let key = store.root.appendingPathComponent(program.id).path
-            if program.isResident, !preview, held == nil, !(host is OwnedProgramFixtures) {
-                try await Self.residents.settle(store, program: program)
+            let lease: Held
+            switch target {
+            case .held(let held): lease = held
+            case .request:
+                let program = try await prepared(selected)
+                journal.strict = program.isStrict
+                lease = try await hold(program, live: !preview && !(host is OwnedProgramFixtures), replay: replay != nil)
             }
-            let leased = program.isResident && replay != nil && !preview && held == nil && !(host is OwnedProgramFixtures)
-                ? try Self.residents.lease(store, program: program) : nil
-            defer { if let leased { Self.residents.unlease(leased, program: program) } }
-            let pooled = live && !resident && (program.isPart || program.entry == .face)
-                ? try Self.helpers.take(self, program: program) : nil
-            let process: OwnedProgramProcess
-            if let held { process = held.process }
-            else if resident { process = try Self.residents.take(store, program: program, create: { try Self.helpers.pristine(self) }) }
-            else if let pooled { process = pooled.process }
-            else { process = try Self.helpers.pristine(self) }
+            defer { withExtendedLifetime(lease) {} }
+            let channel = lease.channel
+            let program = channel.program
+            let process = channel.process
             if let fixture = host as? OwnedProgramFixtures {
                 journal.notebookRoot = process.scratch.appendingPathComponent(fixture.notebookID)
             } else if preview { journal.notebookRoot = process.scratch }
             var keep = false
-            defer {
-                process.end(1); actions.cancel()
-                if resident { Self.residents.release(key, process: process, keep: keep) }
-                else if (held == nil && pooled == nil) || !keep { process.stop() }
-                withExtendedLifetime(pooled) {}
-            }
+            let first = try channel.claim()
+            defer { channel.finish(keep: keep); actions.cancel() }
             return await withTaskCancellationHandler {
                 do {
                     try Task.checkCancellation()
-                    var message: [String: JSONValue] = [
-                        "id": .int(1), "type": .string("run"), "program": try .fromEncodable(program),
-                    ]
-                    message["freshContext"] = .bool(!resident)
-                    if program.isPart {
-                        message["home"] = .string(FileManager.default.homeDirectoryForCurrentUser.path)
-                        message["workspace"] = .string(try NativeAgentWorkspaceRoot.prepare(dataRoot: dataRoot).path)
-                        message["dataRoot"] = .string(dataRoot.path)
-                        message["measurementSystem"] = .string(Locale.autoupdatingCurrent.measurementSystem == .us
-                            ? "us"
-                            : Locale.autoupdatingCurrent.measurementSystem == .metric ? "metric" : "other")
-                    }
-                    if let input { message["input"] = input }
-                    process.begin(id: 1, seconds: program.seconds, onFailure: { _ in actions.cancel() })
-                    try process.send(.object(message))
+                    try channel.send(first: first, input: payload, dataRoot: dataRoot, actions: actions)
                     var lastCallID: Int64 = 0
                     var bindingNames: (@Sendable (String) -> [String])?
                     for await event in process.events {
@@ -481,8 +463,10 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
     package static func effects(_ fields: [String: JSONValue]) -> ToolFailureError.Effects? {
         ToolFailureError.Effects.merge(resultChain(fields).compactMap { reportedEffect($0["effects"]) })
     }
+    static let returnedNames = ["approval_id", "message_id", "run_id", "request_id", "id", "version", "page_version", "handle", "agent", "setting"]
+
     static func returnedIDs(_ receipt: JSONValue) -> [String: JSONValue] {
-        let names = ["approval_id", "message_id", "run_id", "request_id", "id", "version", "page_version"]
+        let names = returnedNames
         var found: [String: JSONValue] = [:]
         var level: [[String: JSONValue]] = if case .object(let fields) = receipt { [fields] } else { [] }
         while !level.isEmpty {
@@ -549,5 +533,11 @@ public struct OwnedProgramRunner: OwnedProgramRunning {
         let value = readValue(out)
         if case .object(let fields) = value, let version = fields["version"] { return version }
         return (try? CallLedger.measured(value)).map(JSONValue.object) ?? .object(["result_bytes": .null])
+    }
+}
+
+extension OwnedProgramRunner.Held {
+    public func step(input: JSONValue, host: any OwnedProgramHostProfile, execution: OwnedProgramExecution) async -> JSONValue {
+        await runner.run(.held(self), input: input, preview: false, replay: nil, host: host, execution: execution)
     }
 }

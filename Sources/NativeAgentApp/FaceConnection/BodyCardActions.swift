@@ -41,16 +41,16 @@ final class BodyCardActions {
         }
         let descriptor = await InlineInteractionCoordinator.descriptor(for: current, dataRoot: engine.dataRoot)
         if answer.choice == "restart" {
-            guard InlineCards.model(current, descriptor: descriptor).restartNote != nil else {
+            let card = InlineCards.model(current, descriptor: descriptor)
+            guard await engine.interactions.sensing(card, current, control: descriptor).restartNote != nil else {
                 throw PartCallError(code: "card_restart_unavailable", message: "This request does not need an app restart.")
             }
             try await restart()
             return .card(.init(identity: identity, effects: .known, failure: nil))
         }
         if current.kind == .permission, case .running = current.state, descriptor.control == .macPermissionGrant {
-            await engine.interactions.walk(id: identity.card, sessionID: identity.session, handed: true, asking: true)
-            pending[identity.card] = identity
-            observe()
+            await engine.interactions.walk(id: identity.card, sessionID: identity.session, asking: true)
+            watch(identity)
             await engine.transcripts.refreshCards(in: identity.session)
             return try await result(identity, controlIdentity: identity)
         }
@@ -67,10 +67,6 @@ final class BodyCardActions {
                 throw PartCallError(code: "card_secret_invalid", message: "The protected entry is not valid UTF-8.")
             }
             values[key] = words
-        }
-        let permitted = Set(fields.map(\.id))
-        guard Set(values.keys).isSubset(of: permitted) else {
-            throw PartCallError(code: "card_fields_changed", message: "The request's entry fields changed. Read it again.")
         }
         let running = try await engine.interactions.begin(id: identity.card, sessionID: identity.session,
             expectedRevision: identity.revision)
@@ -157,15 +153,15 @@ final class BodyCardActions {
         let presentation: CardControlPresentation
         switch control {
         case .internetAccounts:
-            guard let url = URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension"),
+            guard let url = URL(string: FaceLink.internetAccountsPane),
                   NSWorkspace.shared.open(url) else {
                 throw PartCallError(code: "internet_accounts_unavailable", message: "System Settings could not open Internet Accounts.")
             }
             return
-        case .pairDevice: presentation = .page("Connectors")
-        case .connectorManualToken: presentation = descriptor.target == "telegram" ? .page("Connectors") : .connector(descriptor.target)
-        case .trustPostureRequired: presentation = .page("Trust")
-        case .providerGroupModel: presentation = .page("Providers")
+        case .pairDevice: presentation = .page("connectors/iphone")
+        case .connectorManualToken: presentation = descriptor.target == "telegram" ? .page("connectors/telegram") : .connector(descriptor.target)
+        case .trustPostureRequired: presentation = .page("trust/trust.preset")
+        case .providerGroupModel: presentation = .page("providers")
         default:
             throw PartCallError(code: "card_presentation_unavailable", message: "This request has no setup presentation.")
         }

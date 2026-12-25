@@ -1,8 +1,9 @@
 import Dispatch
+import Foundation
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `TurnLifecycleTelemetry.swift` | Emit payload-free lifecycle milestones and elapsed time |
+// Blueprint: | `TurnLifecycleTelemetry.swift` | Emit payload-free lifecycle milestones, each with its time since the turn arrived: first model text, first words the user can read and last word are three |
 
 public enum TurnLifecycleMilestone: String, CaseIterable, Sendable {
     case turnAccepted = "turn.accepted"
@@ -11,6 +12,7 @@ public enum TurnLifecycleMilestone: String, CaseIterable, Sendable {
     case providerFirstDelta = "provider.firstDelta"
     case surfaceOutputEnqueued = "surface.outputEnqueued"
     case surfaceFirstRender = "surface.firstRender"
+    case surfaceLastWord = "surface.lastWord"
 }
 
 public enum TurnLifecycleTelemetry {
@@ -22,6 +24,7 @@ public enum TurnLifecycleTelemetry {
         since startNs: UInt64? = nil,
         counts: [String: Int64] = [:],
         flags: [String: Bool] = [:],
+        at: Date = Date(),
         turnId: String? = TurnTraceContext.turnId,
         on bus: TurnTraceBus? = nil,
         turn: Turn?
@@ -35,6 +38,7 @@ public enum TurnLifecycleTelemetry {
         if let startNs {
             payload["elapsedMs"] = .int(elapsedMs(since: startNs))
         }
+        if let turn { payload["sinceArrivalMs"] = .int(Int64(max(0, at.timeIntervalSince(turn.startedAt)) * 1_000)) }
         if !counts.isEmpty {
             payload["counts"] = .object(counts.mapValues { .int(max(0, $0)) })
         }
@@ -43,6 +47,7 @@ public enum TurnLifecycleTelemetry {
         }
         TurnTraceBus.fire(TurnTraceEvent(
             turnId: turnId,
+            ts: at,
             kind: milestone.rawValue,
             sessionId: sessionId,
             surface: surface,

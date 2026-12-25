@@ -4,7 +4,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `OneClock.swift` | Held deadlines, occurrences consumed and owed to their own declaration in one save and offered (a marked declaration's one at a time) until their owner accepts |
+// Blueprint: | `OneClock.swift` | Held deadlines, occurrences consumed and owed to their own declaration in one save and offered (a marked declaration's one at a time) until their owner accepts; a scheduled read keeps on its own row that its last read failed, since when and why |
 
 public actor OneClock {
     public struct Time: Codable, Sendable, Equatable {
@@ -18,15 +18,21 @@ public actor OneClock {
         var deliveryDate: Date? { isSourceDriven ? sourceDeadline : next }
         fileprivate var sourceDeclaredAt: ContinuousClock.Instant?
         var delivered: Date?
-        var owed: [Date]?
+        var acceptances: [Acceptance]?
+        var retired: [Settlement]?
+        package var cancelled: Bool?
+        package var owed: [Date]?
         var lastSourceFire: JSONValue?
         var ended: Bool?
-        var isPending: Bool { ended != true }
-        fileprivate var projectionZone: TimeZone?
+        package private(set) var failure: Failure?
+        package struct Failure: Codable, Sendable, Equatable { package var at: Date; package var words: String }
+        package var isPending: Bool { ended != true }
+        private(set) var projectionZone: TimeZone?
+        var queueZone: TimeZone?
         fileprivate var assumedProjectionZone: TimeZone?
         fileprivate var localDay: String?
         private enum CodingKeys: String, CodingKey {
-            case id, rhythm, next, payload, sourceDriven, sourceDeadline, delivered, owed, lastSourceFire, ended, projectionZone, localDay
+            case id, rhythm, next, payload, sourceDriven, sourceDeadline, delivered, acceptances, retired, cancelled, owed, lastSourceFire, ended, failure, projectionZone, localDay
         }
 
         public init(id: String, rhythm: JSONValue? = nil, next: Date, zone: TimeZone = .current, localDay: String? = nil, payload: JSONValue? = nil) {
@@ -41,7 +47,7 @@ public actor OneClock {
             self.init(id: id, next: next, payload: .object([Self.declarationStampKey: .string(declarationStamp)]))
         }
 
-        var declarationStamp: String? {
+        package var declarationStamp: String? {
             payload?.objectValue?["made"]?.stringValue ?? payload?.objectValue?[Self.declarationStampKey]?.stringValue
         }
 
@@ -55,11 +61,24 @@ public actor OneClock {
             lhs.id == rhs.id && lhs.rhythm == rhs.rhythm && lhs.next == rhs.next && lhs.payload == rhs.payload
                 && lhs.sourceDriven == rhs.sourceDriven && lhs.sourceDeadline == rhs.sourceDeadline
                 && lhs.delivered == rhs.delivered && lhs.owed == rhs.owed && lhs.lastSourceFire == rhs.lastSourceFire && lhs.ended == rhs.ended
-                && lhs.projectionZone == rhs.projectionZone && lhs.localDay == rhs.localDay
+                && lhs.acceptances == rhs.acceptances && lhs.cancelled == rhs.cancelled && lhs.retired == rhs.retired
+                && lhs.failure == rhs.failure && lhs.projectionZone == rhs.projectionZone && lhs.localDay == rhs.localDay
+        }
+
+        fileprivate mutating func answered(failing words: String?) {
+            failure = words.map { Failure(at: failure?.at ?? Date(), words: $0) }
+        }
+
+        package func stoppedRecurring(at now: Date = Date()) -> (any Error)? {
+            guard isPending, !isSourceDriven, next <= now, let rhythm else { return nil }
+            guard case .object(let fields) = rhythm else {
+                return TriggerSchedulerError.persistenceFailure("Clock time \(id) has an invalid recurring rhythm.")
+            }
+            do { _ = try OneClock.nextOccurrence(fields, after: now, zone: .current); return nil } catch { return error }
         }
 
         mutating func owe(_ instant: Date) {
-            guard owed?.contains(instant) != true else { return }
+            guard !accepted(instant), owed?.contains(instant) != true else { return }
             owed = ((owed ?? []) + [instant]).sorted()
         }
 
@@ -93,6 +112,19 @@ public actor OneClock {
             localDay = nil
         }
 
+        private static func followsLocalClock(_ rhythm: JSONValue?) -> Bool {
+            guard let fields = rhythm?.objectValue else { return false }
+            return ["hourly", "daily", "weekly", "monthly", "cron"].contains(SchedulerJobNormalizer.scheduleType(fields))
+        }
+
+        package mutating func bindQueueRhythm(_ declared: JSONValue?, in zone: TimeZone = .current) {
+            queueZone = Self.followsLocalClock(declared) ? zone : nil
+            guard queueZone != nil, let projectionZone, projectionZone != zone, var series = acceptances,
+                  series.contains(where: { $0.zone == nil }) else { return }
+            for index in series.indices where series[index].zone == nil { series[index].zone = projectionZone }
+            acceptances = series
+        }
+
         fileprivate mutating func resolve(in zone: TimeZone) throws {
             guard isPending else { return }
             let from = projectionZone ?? assumedProjectionZone
@@ -103,8 +135,8 @@ public actor OneClock {
                 }
                 guard zone != from else { return }
                 next = date
-            } else if let from, zone != from, let fields = rhythm?.objectValue,
-               ["hourly", "daily", "weekly", "monthly", "cron"].contains(SchedulerJobNormalizer.scheduleType(fields)) {
+            } else if let from, zone != from, Self.followsLocalClock(rhythm) {
+                if owner == MyQueue.clockOwner { bindQueueRhythm(rhythm, in: zone) }
                 var calendar = Calendar(identifier: .gregorian)
                 calendar.timeZone = from
                 let civil = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: next)
@@ -140,6 +172,7 @@ public actor OneClock {
     private let dataRoot: URL
     private var loaded: [String: Time]?
     private var loadedZone: TimeZone?
+    private var queueWake: (@Sendable () async -> Void)?
     private var handlers: [String: Handler] = [:]
     private var held: [String: (at: Date, wake: Wake)] = [:]
     private var heldOrder: [String: UInt64] = [:]
@@ -173,7 +206,29 @@ public actor OneClock {
         if let loaded { offer(loaded) }
     }
 
+    package func observeQueue(_ wake: @escaping @Sendable () async -> Void) async {
+        queueWake = wake
+        if observers.isEmpty { observeClockChanges() }
+        await fire()
+    }
+
+    package func queueTimes() throws -> [String: Time] {
+        try read().filter { $0.value.owner == MyQueue.clockOwner }
+    }
+
+    package func reconcileQueue(_ times: [String: Time], from before: [String: Time], revision: UInt64) async throws -> Bool {
+        var all = try read()
+        guard DeskStore.currentRevision == revision, before == all.filter({ $0.value.owner == MyQueue.clockOwner }) else { return false }
+        guard times != before else { return true }
+        for id in before.keys { all[id] = nil }
+        for time in times.values where time.owner == MyQueue.clockOwner { all[time.id] = time }
+        try save(all)
+        await fire()
+        return true
+    }
+
     public func release(_ owner: String) async {
+        if owner == MyQueue.clockOwner { queueWake = nil }
         handlers[owner] = nil
         for (key, task) in offers where key.hasPrefix(owner + ":") { task.cancel() }
         let tasks = sourceTails.filter { $0.key.hasPrefix(owner + ":") }.values.compactMap { deliveries?[$0] }
@@ -274,7 +329,7 @@ public actor OneClock {
                current.owed?.contains(instant) == true {
                 do {
                     try await handler.deliver(current, instant)
-                    await accepted(current, instant)
+                    accepted(current, instant)
                 } catch {
                     unaccepted(current, instant, error)
                 }
@@ -293,22 +348,18 @@ public actor OneClock {
         ModuleLog.app("[clock] %@ at %@ stays owed: %@", time.id, NativeTimestampFormat.fractionalUTCOffset(instant), error.localizedDescription)
     }
 
-    private func accepted(_ delivered: Time, _ instant: Date) async {
+    private func accepted(_ delivered: Time, _ instant: Date) {
         offers[Self.offerKey(delivered, instant)] = nil
         let id = delivered.id
         do {
             var times = try read()
             guard var time = times[id], time.declarationStamp == delivered.declarationStamp,
                   let owed = time.owed, owed.contains(instant) else { return }
-            let rest = owed.filter { $0 != instant }
-            time.owed = rest.isEmpty ? nil : rest
+            time.accept(instant)
             times[id] = time
             try save(times)
         } catch {
-            await RepairOwed.owe(dataRoot, id: "clock:save", kind: .run, operation: "clock:save", owner: url.path,
-                                 words: "The clock could not record that \(id)'s owner took its occurrence; it stays owed and is offered again: "
-                                     + error.localizedDescription,
-                                 lever: Self.redeclare).value
+            ModuleLog.app("[clock] could not record that %@'s owner took its occurrence; it stays owed: %@", id, error.localizedDescription)
         }
     }
 
@@ -323,11 +374,6 @@ public actor OneClock {
             try storeDeclaration(time, creating: creating, spacing: spacing)
         }
         if changed && (!time.isSourceDriven || repaired) { await fire() }
-        if repaired {
-            for operation in ["clock:read", "clock:save"] {
-                await RepairOwed.settle(dataRoot, operation: operation, evidence: .init(source: "clock", id: url.path)).value
-            }
-        }
         return time
     }
 
@@ -350,7 +396,13 @@ public actor OneClock {
             damaged = true
         }
         let existing = times[time.id]
-        time.owed = existing.flatMap { time.sharesDeliveryHistory(with: $0) ? $0.owed : nil }
+        if let existing {
+            if time.sharesDeliveryHistory(with: existing) {
+                time.owed = existing.owed
+                time.acceptances = existing.acceptances
+            }
+            time.keepSettlements(from: existing)
+        }
         if creating, let existing, existing.isPending {
             throw TriggerSchedulerError.schedulerInvalid("A scheduled read with id \(time.id) already exists; cancel it first or choose another id",
                                                          path: "$.id")
@@ -463,7 +515,7 @@ public actor OneClock {
             }
             if let owed {
                 switch outcome {
-                case .success: await accepted(time, owed)
+                case .success: accepted(time, owed)
                 case .failure(let error): unaccepted(time, owed, error)
                 }
             }
@@ -473,6 +525,14 @@ public actor OneClock {
         sourceTails[id] = deliveryID
         deliveries?[deliveryID] = task
         return task
+    }
+
+    package func answered(_ delivered: Time, failing words: String?) throws {
+        var times = try read()
+        guard var time = times[delivered.id], time.declarationStamp == delivered.declarationStamp, time.failure?.words != words else { return }
+        time.answered(failing: words)
+        times[time.id] = time
+        try save(times)
     }
 
     public func revise(_ id: String, _ change: @Sendable (Time) throws -> JSONValue?) throws -> Bool {
@@ -546,10 +606,7 @@ public actor OneClock {
             time = current
         }
         let hadSourceDeadline = time.sourceDeadline != nil
-        time.ended = true
-        time.sourceDeadline = nil
-        time.owed = nil
-        if let delivered = time.delivered { time.next = delivered }
+        time.cancel()
         times[id] = time
         try save(times)
         if !isSourceDriven || hadSourceDeadline { await fire() }
@@ -560,14 +617,19 @@ public actor OneClock {
         try read().values.filter { $0.owner == owner && $0.isPending }.sorted { $0.next < $1.next }
     }
 
-    func occupied(owner: String) throws -> [Time] {
-        try read().values.filter { $0.owner == owner && ($0.isPending || $0.owed != nil) }.sorted { $0.next < $1.next }
+    func occupied(owners: Set<String>, ids: [String]? = nil) throws -> [Time] {
+        let times = try read()
+        func matches(_ time: Time) -> Bool { owners.contains(time.owner) && (time.isPending || time.owed != nil) }
+        if let ids { return ids.compactMap { times[$0] }.filter(matches) }
+        var groups: [String: [Time]] = [:]
+        for time in times.values where matches(time) { groups[time.owner, default: []].append(time) }
+        return owners.sorted().flatMap { (groups[$0] ?? []).sorted { $0.next < $1.next } }
     }
 
     func hasDeliveredOneShot(_ declaration: Time) throws -> Bool {
         guard let saved = try read()[declaration.id], saved.sharesDeliveryHistory(with: declaration),
               !saved.isSourceDriven, saved.rhythm == nil, saved.ended == true else { return false }
-        return saved.delivered == declaration.next
+        return saved.delivered == declaration.next && saved.cancelled != true && !saved.accepted(declaration.next)
     }
 
     private func nextOccurrence(_ rhythm: JSONValue, for time: Time, after date: Date, zone: TimeZone,
@@ -601,21 +663,25 @@ public actor OneClock {
         await fire()
     }
 
+    private func handles(_ owner: String) -> Bool {
+        owner == MyQueue.clockOwner ? queueWake != nil : handlers[owner] != nil
+    }
+
     private func fire() async {
         guard deliveries != nil else { return }
         let now = Date()
         let zone = TimeZone.current
         var times: [String: Time]
         do { times = try read(in: zone) } catch {
-            await failed(operation: "clock:read", owner: url.path, error: error)
+            ModuleLog.app("[clock] the saved times could not be read: %@", error.localizedDescription)
             return
         }
         let unconsumed = times
         var due: [Time] = []
-        var failedRecurrences: [(id: String, cause: String)] = []
+        var stopped: Set<String> = []
         for var time in times.values.sorted(by: { ($0.deliveryDate ?? .distantFuture) < ($1.deliveryDate ?? .distantFuture) }) {
             guard time.isPending, let at = time.deliveryDate, at <= now, !withdrawingIDs.contains(time.id),
-                  let handler = handlers[time.owner] else { continue }
+                  handles(time.owner) else { continue }
             let pending = time
             if time.isSourceDriven {
                 time.sourceDeadline = nil
@@ -626,13 +692,13 @@ public actor OneClock {
             }
             do {
                 if let rhythm = time.rhythm {
-                    time.advance(to: try nextOccurrence(rhythm, for: time, after: now, zone: zone, spacing: handler.spacing), in: zone)
+                    time.advance(to: try nextOccurrence(rhythm, for: time, after: now, zone: zone, spacing: handlers[time.owner]?.spacing), in: zone)
                 } else {
                     time.ended = true
                 }
             } catch {
-                let cause = (error as? any LocalizedError)?.errorDescription ?? String(describing: error)
-                failedRecurrences.append((time.id, cause))
+                ModuleLog.app("[clock] %@'s next occurrence cannot be calculated: %@", time.id, error.localizedDescription)
+                stopped.insert(time.id)
                 continue
             }
             due.append(pending)
@@ -642,32 +708,13 @@ public actor OneClock {
         }
         if !due.isEmpty {
             do { try save(times) } catch {
-                arm(unconsumed, excluding: Set(due.map(\.id) + failedRecurrences.map(\.id)), retry: now.addingTimeInterval(60))
-                await failed(operation: "clock:save", owner: url.path, error: error)
+                arm(unconsumed, excluding: stopped.union(due.map(\.id)), retry: now.addingTimeInterval(60))
+                ModuleLog.app("[clock] the due times could not be saved: %@", error.localizedDescription)
                 return
             }
         }
-        arm(times, excluding: Set(failedRecurrences.map(\.id)))
-        await RepairOwed.settle(dataRoot, operation: "clock:read", evidence: .init(source: "clock", id: url.path)).value
-        if !due.isEmpty {
-            await RepairOwed.settle(dataRoot, operation: "clock:save", evidence: .init(source: "clock", id: url.path)).value
-        }
-        for time in due {
-            await RepairOwed.settle(dataRoot, operation: "clock:recurrence:" + time.id,
-                                   evidence: .init(source: "clock", id: time.id)).value
-        }
-        for failure in failedRecurrences {
-            await RepairOwed.owe(dataRoot, id: "clock:recurrence:" + failure.id, kind: .run,
-                                 operation: "clock:recurrence:" + failure.id, owner: failure.id,
-                                 words: "The clock cannot calculate \(failure.id)'s next occurrence: \(failure.cause)",
-                                 lever: Self.redeclare).value
-        }
-    }
-
-    private func failed(operation: String, owner: String, error: any Error) async {
-        await RepairOwed.owe(dataRoot, id: operation, kind: .run, operation: operation, owner: owner,
-                             words: "The clock could not complete \(operation): \(error.localizedDescription)",
-                             lever: Self.redeclare).value
+        arm(times, excluding: stopped)
+        if due.contains(where: { $0.owner == MyQueue.clockOwner }) { await queueWake?() }
     }
 
     private static let redeclare = "Use schedule.create to redeclare the watch or scan. Use queue.add for a new intention, check-in or reminder."
@@ -675,7 +722,7 @@ public actor OneClock {
     private func arm(_ times: [String: Time], excluding failed: Set<String>, retry: Date? = nil) {
         deadline?.cancel()
         guard let earliest = (times.values.filter({
-            $0.isPending && handlers[$0.owner] != nil && !failed.contains($0.id) && !withdrawingIDs.contains($0.id)
+            $0.isPending && handles($0.owner) && !failed.contains($0.id) && !withdrawingIDs.contains($0.id)
         }).compactMap(\.deliveryDate) + [retry].compactMap { $0 }).min()
         else { deadline = nil; return }
         let delay = min(max(0, earliest.timeIntervalSinceNow), 31_536_000)

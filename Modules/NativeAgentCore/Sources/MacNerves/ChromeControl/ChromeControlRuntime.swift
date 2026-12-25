@@ -29,6 +29,8 @@ public actor ChromeControlRuntime {
     var extensionCanReload = false
     var extensionHasTabProtocol = false
     var readyChannel: ChromeControlChannel? { extensionHasTabProtocol ? channel : nil }
+    var extensionReportsWhatItDid = false
+    var actingChannel: ChromeControlChannel? { extensionReportsWhatItDid ? readyChannel : nil }
     var extensionConnectedThisRun = false
     let runtimeStartedAt = Date()
     var listenerStartedAt: Date?
@@ -37,15 +39,15 @@ public actor ChromeControlRuntime {
     var factsStorageError: String?
     var handshakeAt: Date?
     let signatureFailureNote: @Sendable (String, String) async throws -> Void
+    let wallsMoved: @Sendable (ChromeControlRuntime) async -> Void
+    var standingWalls: Set<String>?
     var browserLaunchObserver: ChromeBrowserLaunchObserver?
     var browserObservationID: UUID?
     var runtimeStopped = false
     var signatureFailureNoted = false
     var signatureFailures: [pid_t: ChromeRelayRefusal] = [:]
-    var captureErrors: [String: JSONValue] = [:]
-    let conversationTabsURL: URL
-    var rememberedTabIDs: [String: Int64] = [:]
-    var conversationTabsStorageError: String?
+    var captureErrors: [Int64: JSONValue] = [:]
+    let conversationTabs: ChromeConversationTabs
     var groupTabs: [Int64: ChromeConversationTab] = [:]
     var releasedTabs: [JSONValue] = []
     var busyConversations: Set<String> = []
@@ -131,6 +133,12 @@ public actor ChromeControlRuntime {
         if changed, channel != nil { publishActiveTab() }
     }
 
+    private func receiveWalls(_ standing: Set<String>, installation: UInt64) {
+        guard !runtimeStopped, installation == installationGeneration else { return }
+        standingWalls = standing
+        Task { await wallsMoved(self) }
+    }
+
     private func publishActiveTab() {
         for observer in activeTabObservers.values { observer.yield(activeTab?.tab) }
     }
@@ -145,7 +153,7 @@ public actor ChromeControlRuntime {
         for observer in connectionObservers.values { observer.yield(state) }
         guard state != lastPublishedConnectionState else { return }
         lastPublishedConnectionState = state
-        BrowserConnectionMirror.set(connected: state == .connected)
+        BrowserConnectionMirror.set(state)
         NotificationCenter.default.post(ConnectionDidChange())
     }
 
@@ -176,21 +184,17 @@ public actor ChromeControlRuntime {
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
         manageNativeHostRegistration: Bool = !UserDefaults.standard.bool(forKey: "NativeAgentSecondaryInstall"),
         signatureFailureNote: @escaping @Sendable (String, String) async throws -> Void = { _, message in nativeLog("[NativeAgent] %@", message) },
+        wallsMoved: @escaping @Sendable (ChromeControlRuntime) async -> Void = { _ in },
         authority: Authority? = nil
     ) {
         self.socketPath = socketPath
-        self.conversationTabsURL = dataRoot.appendingPathComponent("chrome/conversation-tabs.json")
+        self.conversationTabs = .of(dataRoot)
         self.manageNativeHostRegistration = manageNativeHostRegistration
         self.authority = authority ?? { @Sendable origin, turn in
             try await TrustCenter(dataRoot: dataRoot).authorizeChromeControlEffect(origin: origin, turn: turn)
         }
         self.signatureFailureNote = signatureFailureNote
-        if FileManager.default.fileExists(atPath: conversationTabsURL.path) {
-            do {
-                let saved = try JSONDecoder().decode([String: Int64].self, from: Data(contentsOf: conversationTabsURL))
-                rememberedTabIDs = saved.filter { NativeAgentChatSessionID.isSafePathComponent($0.key) && $0.value >= 0 }
-            } catch { conversationTabsStorageError = "Chrome conversation tab IDs could not be read: \(error.localizedDescription)" }
-        }
+        self.wallsMoved = wallsMoved
         let factsURL = URL(fileURLWithPath: socketPath + ".connection-facts.json")
         if FileManager.default.fileExists(atPath: factsURL.path) {
             do {
@@ -216,7 +220,7 @@ public actor ChromeControlRuntime {
         } catch {
             throw ToolFailureError("Chrome control authority is unavailable: " + error.localizedDescription,
                 effects: .none, owner: "trust/policy.json",
-                tap: "NativeAgent > Trust > Advanced > Backups > a verified Trust policy backup > Restore > Restore backup")
+                tap: "NativeAgent > Trust > What I may do > My saved permissions > Authorize Safe")
         }
         guard !runtimeStopped else { throw ChromeControlRuntimeError.stopped }
     }
@@ -271,7 +275,7 @@ public actor ChromeControlRuntime {
         }
         do {
             try startListenerIfNeeded( context: context)
-            if manageNativeHostRegistration { try ChromeNativeHostRegistration.install() }
+            if manageNativeHostRegistration, BrowserConnectionMirror.usesChrome { try ChromeNativeHostRegistration.install() }
             readExtensionFiles( context: context)
             await observeBrowserLaunches()
             guard !runtimeStopped, generation == policyGeneration else { return }
@@ -309,8 +313,7 @@ public actor ChromeControlRuntime {
         if effect.requiresEffectTimeAuthorization {
             try await authorizeEffect(origin: turn.chromeOrigin, turn: turn)
         }
-        if channel != nil, readyChannel == nil { throw await connectionFailure( context: context) }
-        guard let connection = readyChannel else { throw await connectionFailure( context: context) }
+        guard let connection = effect.actsOnPage ? actingChannel : readyChannel else { throw await connectionFailure( context: context) }
         return (try await connection.request(action: effect, payload: payload, context: context), connection)
     }
 
@@ -362,7 +365,7 @@ public actor ChromeControlRuntime {
         let parent = URL(fileURLWithPath: socketPath).deletingLastPathComponent()
         try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: parent.path)
-        guard Array(socketPath.utf8CString).count <= MemoryLayout<sockaddr_un>.size - 2 else {
+        guard socketPath.utf8CString.count <= MemoryLayout<sockaddr_un>.size - 2 else {
             throw ChromeControlRuntimeError.socketPathTooLong
         }
         try unlinkSocketIfPresent(path: socketPath)
@@ -470,6 +473,8 @@ public actor ChromeControlRuntime {
             await self?.recordReleasedTab(tab)
         }, onActiveTabChanged: { [weak self] payload in
             await self?.receiveActiveTab(payload, installation: installation)
+        }, onWallsChanged: { [weak self] standing in
+            await self?.receiveWalls(standing, installation: installation)
         }) { [weak self] in
             Task { await self?.connectionEnded(installation: installation) }
         }
@@ -498,6 +503,7 @@ public actor ChromeControlRuntime {
             let capabilities: [JSONValue] = if case .array(let list)? = result["capabilities"] { list } else { [] }
             extensionCanReload = capabilities.contains(.string("extension.reload"))
             extensionHasTabProtocol = if case .array? = result["tabs"] { capabilities.contains(.string("tab.close")) } else { false }
+            extensionReportsWhatItDid = ["receipts.observed", "forms.held", "presses.inside_only"].allSatisfy { capabilities.contains(.string($0)) }
             groupTabs = tabs
             if case .object(let error)? = result["lastExtensionError"],
                case .string(let message)? = error["message"], !message.isEmpty, message.utf8.count <= 4096 {
@@ -638,7 +644,7 @@ public actor ChromeControlRuntime {
 
 private func bindUnixSocket(descriptor: Int32, path: String) throws {
     var address = sockaddr_un()
-    let pathBytes = Array(path.utf8CString)
+    let pathBytes = path.utf8CString
     address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
     address.sun_family = sa_family_t(AF_UNIX)
     withUnsafeMutablePointer(to: &address.sun_path) { tuplePointer in

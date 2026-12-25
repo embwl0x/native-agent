@@ -14,12 +14,14 @@ extension NativeAgentEngine {
         var told: [String: JSONValue] = ["asked": .string(asked), "tell": call.args["tell"].map { JSONValue($0) } ?? .null]
         let session: String
         let sentence: String
+        let shelved = PageFaceKey.shelved(tap.page)
         if let parts = PageFaceKey.paneParts(tap.page) {
-            session = parts.session
+            session = shelved == nil ? parts.session : try await askedConversation(tap)
             guard let pane = await panes.asking(tap.page) else { throw ConversationPanes.gone }
-            told["pane"] = .string(pane.pane)
+            told[shelved == nil ? "pane" : "piece"] = .string(pane.pane)
             told["controls"] = .object(pane.controls)
-            sentence = "The user tapped \u{201C}\(label)\u{201D} on your pane \(pane.pane)."
+            sentence = shelved.map { "The user tapped \u{201C}\(label)\u{201D} on your piece \($0) in Make, with this conversation open." }
+                ?? "The user tapped \u{201C}\(label)\u{201D} on your pane \(pane.pane)."
         } else {
             session = try await askedConversation(tap)
             let face = await pages.shown(page: tap.page)
@@ -27,20 +29,23 @@ extension NativeAgentEngine {
             told["controls"] = .object(ConversationPanes.values(face))
             sentence = "The user tapped \u{201C}\(label)\u{201D} on your page \(tap.page), with this conversation open."
         }
+        var inHand = tap.inHand
+        if inHand?.kind == .view, inHand?.page == nil { inHand?.page = tap.page }
+        let held = await self.told(inHand, in: session)
         guard !turns.runtime.busySessions.contains(session) else {
             throw PartCallError(code: "ask_held", message: "The agent is still answering in that conversation; this tap was not sent.")
         }
         let words = sentence + "\n" + ((try? JSONValue.object(told).serialize(pretty: false)) ?? "{}")
         let turn = Turn(dataRoot: dataRoot, session: session).with(\.envelope, .personOnMac("mac_ui:page.ask"))
-        guard try await interactions.startTurn(words, session, true, turn) else {
+        guard try await interactions.startTurn(words, session, true, turn, inHand: held) else {
             throw PartCallError(code: "ask_not_started", message: "The tap could not reach the agent just now; nothing was sent.")
         }
         return FaceActOutcome(words: "Sent to the agent.", effects: .known, accepted: true)
     }
 
-    @MainActor private func askedConversation(_ tap: PartFaces.Tap) async throws -> String {
+    @MainActor func askedConversation(_ tap: PartFaces.Tap) async throws -> String {
         let unopened = PartCallError(code: "conversation_required",
-            message: "A kept page's ask speaks in the conversation this window has open; open one, then tap again. Nothing was sent.")
+            message: "This speaks in the conversation this window has open; open one, then try again. Nothing was sent.")
         guard let renderer = tap.renderer else { throw unopened }
         let scene: SceneReport
         switch try await faceActs.call(.readScene, renderer: renderer) {

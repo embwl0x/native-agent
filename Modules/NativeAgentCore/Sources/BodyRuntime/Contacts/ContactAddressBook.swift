@@ -37,8 +37,12 @@ public final class ContactListFacade {
                 return Result {
                     let records = Result { try AgentConversationStore(dataRoot: root).records() }
                     let peers = try AgentPeerStore(dataRoot: root).list()
-                    let lasts = AgentConversationStore.lastExchanges(peers: peers,
-                        records: try records.get(), dataRoot: root, tailBytes: 256 * 1024).mapValues(\.summary)
+                    let lasts: [String: String] = switch records {
+                    case .success(let rows): AgentConversationStore.lastExchanges(peers: peers, records: rows, dataRoot: root, tailBytes: 256 * 1024)
+                        .mapValues(\.summary)
+                    case .failure(let error): Dictionary(peers.map { ($0.id, "My record of what I sent couldn’t be read: \(error.localizedDescription)") },
+                                                         uniquingKeysWith: { first, _ in first })
+                    }
                     let doors = try AgentContactRow.rows(peers: peers, candidates: discovery, dataRoot: root).map { row in
                         var row = row
                         row.lastExchange = row.contact.flatMap { lasts[$0.id] }

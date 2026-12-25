@@ -7,7 +7,7 @@ import PersistenceCore
 
 public enum DeskFaceRequest: Sendable {
     case findItem, newTask, research
-    case note(String), reply(String), copy(String)
+    case note(String), copy(String)
 }
 
 public enum DeskFaceOpening: Sendable {
@@ -17,7 +17,7 @@ public enum DeskFaceOpening: Sendable {
 
 enum DeskMacPlace: Equatable {
     case newTask, findItem, research, board
-    case note(String), reply(String), copy(String), inspect(String)
+    case note(String), copy(String), inspect(String)
 
     init?(item: String) {
         switch item {
@@ -30,7 +30,6 @@ enum DeskMacPlace: Equatable {
             guard parts.count == 2, !parts[1].isEmpty else { return nil }
             switch parts[0] {
             case "note": self = .note(parts[1])
-            case "reply": self = .reply(parts[1])
             case "copy": self = .copy(parts[1])
             case "execution": self = .inspect(item)
             default: return nil
@@ -45,7 +44,6 @@ enum DeskMacPlace: Equatable {
         case .research: "research"
         case .board: "board"
         case .note(let handle): "note:" + handle
-        case .reply(let handle): "reply:" + handle
         case .copy(let ref): "copy:" + ref
         case .inspect(let row): row
         }
@@ -64,12 +62,11 @@ enum DeskMacPlace: Equatable {
         case .research: return .request(.research)
         case .board: return .show(nil)
         case .inspect(let row):
-            guard snapshot.agentJobs.items.contains(where: { WorkOverviewRead.row(for: $0).id == row }) else { throw gone }
+            guard snapshot.agentJobs.items.contains(where: { WorkOverviewRead.executionID($0) == row }) else { throw gone }
             return .show(row)
-        case .note(let handle), .reply(let handle):
+        case .note(let handle):
             guard let item = snapshot.boardItems.first(where: { $0.handle == handle }), !item.status.isTerminal else { throw gone }
-            if case .note = place { return .request(.note(item.handle)) }
-            return .request(.reply(DeskPageContent.draft(about: item)))
+            return .request(.note(item.handle))
         case .copy(let refID):
             guard let handle = desk.faceItem, let item = snapshot.items.first(where: { $0.handle == handle }),
                   let ref = item.refs.first(where: { $0.refId == refID }) else { throw gone }
@@ -126,11 +123,7 @@ enum DeskMacPlace: Equatable {
 
     func deskVeto(_ input: [String: JSONValue]) async throws -> HostVerbEffect {
         let handle = input["handle"]?.stringValue ?? ""
-        let items: [DeskItem]
-        do { items = try await desk.store.readCirculation(at: Date(), locked: true).boardItems }
-        catch let error as DeskError where error.needsJournalRepair {
-            throw PursuitVeto.journalFailure(error.localizedDescription)
-        }
+        let items = try await desk.store.readCirculation(at: Date()).boardItems
         guard let item = items.first(where: { $0.handle == handle }), !item.status.isTerminal,
               DeskBoardLayout.isPursuitLaneItem(item), item.pursuit != nil else {
             throw PartCallError(code: "action_unavailable", message: "That is not an open pursuit on the Desk board; nothing was vetoed.")
@@ -143,7 +136,6 @@ enum DeskMacPlace: Equatable {
             case .alreadyVetoed: return "Pursuit was already vetoed."
             case .inFlight: throw PartCallError(code: "in_flight", message: "That veto is still being written.")
             case .failed(let detail): throw PartCallError(code: "veto_failed", message: detail)
-            case .journalUnavailable(let detail): throw PursuitVeto.journalFailure(detail)
             }
         }
     }

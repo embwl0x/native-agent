@@ -1,11 +1,11 @@
 import SwiftUI
-// Blueprint: | `FaceCanvasPainter.swift` | Paints a canvas scene at its drawn size with no scaled context, so text and symbols resolve at the size they show, its primary, secondary and tertiary the surface's own foreground levels (secondary and tertiary the door's quiet ink where it names one, so the HUD's third level is never fainter than its second; a colour the paint needs as a colour, for a glow, shadow or gradient stop, the door's lead ink for primary), a picture drawn upright through Core Graphics with its rows set top down, `good`, `warn` and `bad` the door's calm, trouble and bad inks; at a small scale no drawn stroke thinner than 1 point, no dot-sized shape (both sides above 0 and under 3 points) smaller than 3 points across (grown about its centre, a zero-width or zero-height shape left as it is) and no symbol under 8 points, the family's named inks (`grid`, `rule`, `track`, `calm`, `attention`, `series1` to `series12`) the same inks the drawn primitives wear, raised under Increase Contrast, and `accent` the primary ink: groups placed, rotated, scaled and clipped (a clip may fade along a line), a text kept to its width by truncating or shrinking (that fit kept in a store the painter is handed, for the words, font and size it was found at, so a settled moving text finds its fit once per scene and size, not each frame; a gradient text still measures its bounds each time it draws) and its broken lines one pitch apart, a path's lines, quadratic and cubic curves or a smooth curve through its points, each item's shape, paint or gradient, glow, shadow, blur, blend, dash and motion (a drift moving, scaling, turning and fading it between its drawn state and another, the spin and drift sampled once and shared with the asking targets) at one moment, and an image drawn from the still it was handed (contain or cover, clipped to its corners; a quiet named box in the quiet ink while it loads, and one saying why when it is refused or failed to load); under Increase Contrast its words draw whole and nothing drawn is fainter than a quarter |
+import Synchronization
+// Blueprint: | `FaceCanvasPainter.swift` | Paints a canvas scene at its drawn size with no scaled context, so text and symbols resolve at the size they show, its primary, secondary and tertiary the surface's own foreground levels (secondary and tertiary the door's quiet ink where it names one, so the HUD's third level is never fainter than its second; a colour the paint needs as a colour, for a glow, shadow or gradient stop, the door's lead ink for primary), a picture drawn upright through Core Graphics with its rows set top down, `good`, `warn` and `bad` the door's calm, trouble and bad inks; at a small scale no drawn stroke thinner than 1 point, no dot-sized shape (both sides above 0 and under 3 points) smaller than 3 points across (grown about its centre, a zero-width or zero-height shape left as it is) and no symbol under 8 points, the family's named inks (`grid`, `rule`, `track`, `calm`, `attention`, `series1` to `series12`) the same inks the drawn primitives wear, raised under Increase Contrast, and `accent` the primary ink: groups placed, rotated, scaled and clipped (a clip may fade along a line), a text kept to its width by truncating or shrinking (that fit kept in a store the painter is handed, for the words, font and size it was found at, so a settled moving text finds its fit once per scene and size, not each frame; a gradient text still measures its bounds each time it draws) and its broken lines one pitch apart, a path's lines, quadratic and cubic curves or a smooth curve through its points, each item's shape, paint or gradient, glow, shadow, blur, blend, dash and motion (a drift moving, scaling, turning and fading it between its drawn state and another, the spin and drift sampled once and shared with what is touched) at one moment, a mark in the user's hand standing where its control's value puts it, everything not about the name pointed at receding but still readable, a text's named words over a quiet dotted line and on a ground while pointed at, and an image drawn from the still it was handed (contain or cover, clipped to its corners; a quiet named box in the quiet ink while it loads, and one saying why when it is refused or failed to load); under Increase Contrast its words draw whole and nothing drawn is fainter than a quarter |
 
-struct FaceCanvasPainter {
+struct FaceCanvasPainter: Sendable {
     typealias Item = PartFace.Canvas.Item
     typealias Mark = FaceCanvasScene.Mark
 
-    let scale: Double
     let time: Double
     let still: Bool
     let contrast: Bool
@@ -13,9 +13,10 @@ struct FaceCanvasPainter {
     var quiet: Color? = nil
     var fits: Fits? = nil
     var inks: FaceStyle.Inks = .system
+    var name: String? = nil
 
-    final class Fits {
-        struct Key: Hashable {
+    final class Fits: Sendable {
+        struct Key: Hashable, Sendable {
             let words: String
             let size: Double
             let width: Double
@@ -27,30 +28,39 @@ struct FaceCanvasPainter {
             let tracking: Double?
         }
 
-        var shown: [Key: (words: String, size: Double)] = [:]
+        private let shown = Mutex<[Key: (words: String, size: Double)]>([:])
+
+        subscript(key: Key) -> (words: String, size: Double)? {
+            get { shown.withLock { $0[key] } }
+            set {
+                shown.withLock { shown in
+                    if shown.count >= 512 { shown.removeAll() }
+                    shown[key] = newValue
+                }
+            }
+        }
     }
 
-    func paint(_ marks: [Mark], in context: GraphicsContext) {
-        for mark in marks { paint(mark, in: context, k: scale) }
+    func paint(_ marks: [Mark], across room: CGFloat, of width: Double, in context: GraphicsContext) {
+        for mark in marks { paint(mark, in: context, k: Double(room) / width, lit: name == nil) }
     }
 
-    private func paint(_ mark: Mark, in context: GraphicsContext, k: Double) {
+    private func paint(_ mark: Mark, in context: GraphicsContext, k: Double, lit isLit: Bool) {
         let item = mark.item
         var layer = context
-        let stirred = Self.stirred(item, time: time, still: still)
+        let stirred = mark.moved(time: time, still: still)
+        let bright = isLit || item.about == name || item.named?.contains { $0.about == name } == true
         if !stirred.place.isIdentity {
             layer.concatenate(CGAffineTransform(scaleX: 1 / k, y: 1 / k).concatenating(stirred.place).concatenating(CGAffineTransform(scaleX: k, y: k)))
         }
-        layer.opacity *= mark.presence * seen(item) * pulse(item) * stirred.fade
+        layer.opacity *= mark.presence * seen(item) * pulse(item) * stirred.fade * (bright || item.kind == "group" ? 1 : receded(item))
         guard layer.opacity > 0 else { return }
         if item.kind == "group" {
             layer.translateBy(x: (item.x ?? 0) * k, y: (item.y ?? 0) * k)
             if let rotate = item.rotate { layer.rotate(by: .degrees(rotate)) }
             let inner = k * (item.scale ?? 1)
             if let clip = item.clip {
-                let frame = CGRect(x: clip.x * inner, y: clip.y * inner, width: clip.w * inner, height: clip.h * inner)
-                let shape = clip.kind == "ellipse" ? Path(ellipseIn: frame)
-                    : Path(roundedRect: frame, cornerRadius: (clip.r ?? 0) * inner, style: .continuous)
+                let shape = clip.path(inner)
                 if let fade = clip.fade, fade.from.count == 2, fade.to.count == 2 {
                     layer.clipToLayer { mask in
                         mask.fill(shape, with: .linearGradient(Gradient(colors: [.black, .clear]),
@@ -62,7 +72,7 @@ struct FaceCanvasPainter {
                 }
             }
             lit(item, in: layer, k) { inside in
-                for child in mark.children { paint(child, in: inside, k: inner) }
+                for child in mark.children { paint(child, in: inside, k: inner, lit: bright) }
             }
             return
         }
@@ -126,11 +136,12 @@ struct FaceCanvasPainter {
         case "arc":
             guard let cx = item.cx, let cy = item.cy, let r = item.r, let from = item.from, let to = item.to else { return }
             let ring = CGRect(x: (cx - r) * k, y: (cy - r) * k, width: 2 * r * k, height: 2 * r * k)
-            context.stroke(arc(cx, cy, r, from, to, k), with: shading(item.stroke, box: ring, k: k, start: min(from, to)), style: stroke(item, k))
+            context.stroke(Self.arc(cx, cy, r, from, to, k), with: shading(item.stroke, box: ring, k: k, start: min(from, to)), style: stroke(item, k))
             sweep(item, in: context, k)
         case "text":
             guard let x = item.x, let y = item.y, let words = item.text else { return }
-            let lead = item.anchor == "middle" ? 0.5 : item.anchor == "end" ? 1.0 : 0
+            named(item, in: context, k)
+            let lead = FaceCanvasText.lead(item)
             let lines = words.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
             let pitch = lines.count > 1 ? FaceCanvasText.pitch(item) : 0
             for (index, line) in lines.enumerated() where !line.isEmpty {
@@ -145,6 +156,22 @@ struct FaceCanvasPainter {
             picture(item, in: CGRect(x: x * k, y: y * k, width: w * k, height: h * k), context, k)
         default:
             return
+        }
+    }
+
+    private func named(_ item: Item, in context: GraphicsContext, _ k: Double) {
+        for words in FaceCanvasText.names(item) {
+            for frame in words.frames {
+                let frame = CGRect(x: frame.minX * k, y: frame.minY * k, width: frame.width * k, height: frame.height * k)
+                if words.name == name {
+                    context.fill(Path(roundedRect: frame.insetBy(dx: -2, dy: -1), cornerRadius: FaceInk.chip, style: .continuous),
+                                 with: .color(Color.primary.opacity(contrast ? 0.2 : 0.1)))
+                }
+                context.stroke(Path { path in
+                    path.move(to: CGPoint(x: frame.minX, y: frame.maxY - FaceInk.rule))
+                    path.addLine(to: CGPoint(x: frame.maxX, y: frame.maxY - FaceInk.rule))
+                }, with: .style(ink("secondary")), style: StrokeStyle(lineWidth: FaceInk.rule, dash: [1, 2]))
+            }
         }
     }
 
@@ -211,9 +238,9 @@ struct FaceCanvasPainter {
         }
         let key = Fits.Key(words: words, size: size, width: width, k: k, fit: item.fit, weight: item.weight, design: item.design,
                            mono: item.mono, tracking: item.tracking)
-        if let known = fits?.shown[key] { return line(known.words, known.size) }
+        if let known = fits?[key] { return line(known.words, known.size) }
         let fit = found()
-        fits?.shown[key] = fit
+        fits?[key] = fit
         return line(fit.words, fit.size)
     }
 
@@ -264,7 +291,7 @@ struct FaceCanvasPainter {
         return path
     }
 
-    private func arc(_ cx: Double, _ cy: Double, _ r: Double, _ from: Double, _ to: Double, _ k: Double) -> Path {
+    static func arc(_ cx: Double, _ cy: Double, _ r: Double, _ from: Double, _ to: Double, _ k: Double) -> Path {
         var path = Path()
         path.addArc(center: CGPoint(x: cx * k, y: cy * k), radius: r * k, startAngle: .degrees(from - 90), endAngle: .degrees(to - 90),
                     clockwise: to < from)
@@ -314,6 +341,11 @@ struct FaceCanvasPainter {
         return cycle > 0 ? -(time * speed).truncatingRemainder(dividingBy: cycle) : 0
     }
 
+    private func receded(_ item: Item) -> Double {
+        let words = item.kind == "text" || item.kind == "symbol"
+        return contrast ? FaceAttention.recedesClearly : words ? FaceAttention.wordsRecede : FaceAttention.recedes
+    }
+
     private func seen(_ item: Item) -> Double {
         let given = item.opacity ?? 1
         guard contrast, given > 0 else { return given }
@@ -354,7 +386,7 @@ struct FaceCanvasPainter {
             ? [.init(color: gleam.opacity(0), location: 0), .init(color: gleam, location: length / 360),
                .init(color: .clear, location: min(1, length / 360 + 0.001))]
             : [.init(color: gleam, location: 0), .init(color: gleam.opacity(0), location: length / 360)]
-        let path = forward ? arc(cx, cy, r, from + low, from + high, k) : arc(cx, cy, r, from - high, from - low, k)
+        let path = forward ? Self.arc(cx, cy, r, from + low, from + high, k) : Self.arc(cx, cy, r, from - high, from - low, k)
         let shine = GraphicsContext.Shading.conicGradient(Gradient(stops: stops), center: CGPoint(x: cx * k, y: cy * k), angle: .degrees(tail - 90))
         var style = stroke(item, k)
         style.dash = []

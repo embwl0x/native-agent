@@ -20,16 +20,7 @@ public enum OrganismPredictiveBody {
         var nextLedger = ledger
         var nextChemistry = chemicalState
 
-        let resolvesOwnRow: Bool
-        switch signal.kind {
-        case .userSpoke, .toolSucceeded, .toolFailed,
-             .providerSucceeded, .providerFailed,
-             .phoneDeliveryReceived, .phoneDeliveryFailed,
-             .approvalResolved, .deskItemClosed, .deskItemCancelled, .deskItemBlocked:
-            resolvesOwnRow = true
-        default:
-            resolvesOwnRow = false
-        }
+        let resolvesOwnRow = resolvingKind(signal.kind) != nil
         if !resolvesOwnRow {
             expireOverdue(at: signal.occurredAt, ledger: &nextLedger, chemicalState: &nextChemistry)
         }
@@ -284,17 +275,22 @@ public enum OrganismPredictiveBody {
         }
     }
 
+    private static func resolvingKind(_ kind: SomaticSignalKind) -> OrganismPredictionKind? {
+        switch kind {
+        case .toolSucceeded, .toolFailed, .toolCancelled: .toolCompletion
+        case .providerSucceeded, .providerFailed, .providerCancelled: .providerCompletion
+        case .phoneDeliveryReceived, .phoneDeliveryFailed: .phoneDelivery
+        case .approvalResolved: .approvalResolution
+        case .deskItemClosed, .deskItemCancelled, .deskItemBlocked: .workflowAdvance
+        case .userSpoke: .semanticExpectation
+        default: nil
+        }
+    }
+
     static func resolvingPredictionIDs(signal: SomaticSignal, in ledger: OrganismPredictionLedger) -> Set<String> {
-        let kind: OrganismPredictionKind
-        switch signal.kind {
-        case .toolSucceeded, .toolFailed, .toolCancelled: kind = .toolCompletion
-        case .providerSucceeded, .providerFailed, .providerCancelled: kind = .providerCompletion
-        case .phoneDeliveryReceived, .phoneDeliveryFailed: kind = .phoneDelivery
-        case .approvalResolved: kind = .approvalResolution
-        case .deskItemClosed, .deskItemCancelled, .deskItemBlocked: kind = .workflowAdvance
-        case .userSpoke:
+        guard let kind = resolvingKind(signal.kind) else { return [] }
+        if kind == .semanticExpectation {
             return Set(semanticPredictionsResolved(by: signal, in: ledger)?.ids ?? [])
-        default: return []
         }
         guard let id = pendingID(kind: kind, signal: signal) else { return [] }
         guard let row = ledger.predictions[id], row.status == .pending,
@@ -373,7 +369,7 @@ public enum OrganismPredictiveBody {
         }
     }
 
-    private static func enforcingCapacity(_ ledger: OrganismPredictionLedger) -> OrganismPredictionLedger {
+    static func enforcingCapacity(_ ledger: OrganismPredictionLedger) -> OrganismPredictionLedger {
         guard ledger.predictions.count > OrganismPredictionRetention.maximum else { return ledger }
         var next = ledger
         let keep = Set(OrganismPredictionRetention.bounded(

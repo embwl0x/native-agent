@@ -15,10 +15,10 @@ struct SimpleAvatar: View {
     }
 
     var body: some View {
-        let held = contact.portrait.flatMap { DecodedImages.held($0) }
-        let own = held == nil ? contact.portrait.flatMap { bytes in decoded.flatMap { $0.bytes == bytes ? $0 : nil } } : nil
+        let held = contact.portrait.flatMap { DecodedImages.held(.bytes($0)) }
+        let own = contact.portrait.flatMap { bytes in decoded.flatMap { $0.bytes == bytes ? $0 : nil } }
         Group {
-            if let portrait = held ?? own?.image {
+            if let portrait = own?.image ?? held {
                 Image(nsImage: portrait).resizable().interpolation(.high).scaledToFit()
             } else if own != nil {
                 Image(systemName: "exclamationmark.triangle").help("The contact portrait could not be decoded.")
@@ -36,8 +36,8 @@ struct SimpleAvatar: View {
         .overlay { Circle().strokeBorder(NativeAgentShell.hairline, lineWidth: 0.5) }
         .accessibilityHidden(true)
         .task(id: contact.portrait) {
-            guard let bytes = contact.portrait, DecodedImages.held(bytes) == nil else { return }
-            let image = await DecodedImages.image(bytes)
+            guard let bytes = contact.portrait else { return }
+            let image = await DecodedImages.image(.bytes(bytes))
             guard !Task.isCancelled else { return }
             decoded = (bytes, image)
         }

@@ -89,20 +89,8 @@ public struct FirstPartyModelDescriptor: Sendable, Equatable {
     }
 
     public func providerJSON() -> [String: JSONValue] {
-        var row: [String: JSONValue] = [
-            "id": .string(id),
-            "name": .string(name),
-            "context_length": .int(Int64(contextLength)),
-            "supports_streaming": .bool(supportsStreaming),
-            "supports_vision": .bool(supportsVision),
-            "supports_tools": .bool(supportsTools),
-            "supports_json_mode": .bool(supportsJSONMode),
-            "default_reasoning_effort": .string(defaultReasoningEffort),
-            "supported_reasoning_efforts": .array(supportedReasoningEfforts.map { .string($0) }),
-            "supports_fast": .bool(supportsFast),
-            "supports_mid_conversation_system": .bool(supportsMidConversationSystem),
-        ]
-        if let controlsNote { row["controls_note"] = .string(controlsNote) }
+        var row = providerModelInfo.providerJSON()
+        row["supports_mid_conversation_system"] = .bool(supportsMidConversationSystem)
         return row
     }
 }
@@ -164,35 +152,35 @@ public enum FirstPartyModelCatalog {
         .init(id: "claude-sonnet-5-6", name: "Claude Sonnet 5.6", contextLength: 1_000_000, defaultReasoningEffort: "medium",
             supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts),
+            supportedReasoningEfforts: fullClaudeEfforts, maxOutputTokens: 128_000),
         .init(id: "claude-opus-5-5", name: "Claude Opus 5.5", contextLength: 1_000_000, defaultReasoningEffort: "medium",
-            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-haiku-5-5", name: "Claude Haiku 5.5", contextLength: 1_000_000, defaultReasoningEffort: "medium",
-            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-opus-4-8", name: "Claude Opus 4.8", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-fable-5-2", name: "Claude Fable 5.2", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-fable-5-1", name: "Claude Fable 5.1", contextLength: 1_000_000, defaultReasoningEffort: "high",
             supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-opus-5", name: "Claude Opus 5", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-fable-5", name: "Claude Fable 5", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true),
+            supportedReasoningEfforts: fullClaudeEfforts, supportsMidConversationSystem: true, maxOutputTokens: 128_000),
         .init(id: "claude-sonnet-5", name: "Claude Sonnet 5", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts),
+            supportedReasoningEfforts: fullClaudeEfforts, maxOutputTokens: 128_000),
         .init(id: "claude-opus-4-7", name: "Claude Opus 4.7", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: fullClaudeEfforts),
+            supportedReasoningEfforts: fullClaudeEfforts, maxOutputTokens: 128_000),
         .init(id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: claude46Efforts),
+            supportedReasoningEfforts: claude46Efforts, maxOutputTokens: 128_000),
         .init(id: "claude-opus-4-6", name: "Claude Opus 4.6", contextLength: 1_000_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: claude46Efforts),
+            supportedReasoningEfforts: claude46Efforts, maxOutputTokens: 128_000),
         .init(id: "claude-opus-4-5-20251101", name: "Claude Opus 4.5", contextLength: 200_000, defaultReasoningEffort: "high",
-            supportedReasoningEfforts: ["low", "medium", "high"], adaptiveThinking: false),
+            supportedReasoningEfforts: ["low", "medium", "high"], adaptiveThinking: false, maxOutputTokens: 64_000),
         .init(id: "claude-haiku-4-5", name: "Claude Haiku 4.5", contextLength: 200_000, defaultReasoningEffort: "none", supportedReasoningEfforts: ["none"],
-            adaptiveThinking: false),
+            adaptiveThinking: false, maxOutputTokens: 64_000),
         .init(id: "claude-sonnet-4-5-20250929", name: "Claude Sonnet 4.5", contextLength: 200_000, defaultReasoningEffort: "none",
-            supportedReasoningEfforts: ["none"], adaptiveThinking: false),
+            supportedReasoningEfforts: ["none"], adaptiveThinking: false, maxOutputTokens: 64_000),
     ]
 
     public static let xAIModels: [FirstPartyModelDescriptor] = [
@@ -392,45 +380,13 @@ public enum FirstPartyModelCatalog {
 }
 
 public enum FirstPartyExecutionControls {
-    public static func anthropicMaxOutputTokens(
-        model: String,
-        requestedEffort: String?,
-        explicitOverride: Int?,
-        providerID: String = "anthropic",
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
+    public static func maxOutputTokens(
+        model: String, providerID: String, dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) throws -> Int {
-        if let explicitOverride {
-            return max(1, explicitOverride)
-        }
         guard let descriptor = FirstPartyModelCatalog.descriptor(for: model, providerID: providerID, dataRoot: dataRoot) else {
             throw LLMError.providerError(message: "Output budget for \(model) on \(providerID) is unknown. Refresh Providers and select a catalog model.")
         }
-        let requested = requestedEffort?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if let requested, !descriptor.supportedReasoningEfforts.contains(requested) {
-            throw LLMError.providerError(message: "Think level '\(requested)' is unsupported for \(model). Choose a supported level in Providers.")
-        }
-        let effort = requested ?? descriptor.defaultReasoningEffort
-        let budget: Int
-        switch effort {
-        case "default":
-            return descriptor.maxOutputTokens ?? 8_192
-        case "xhigh", "max":
-            budget = 65_536
-        case "high":
-            budget = descriptor.supportedReasoningEfforts.contains("xhigh")
-                || descriptor.supportedReasoningEfforts.contains("max")
-                ? 65_536
-                : 32_768
-        case "medium":
-            budget = 32_768
-        case "low":
-            budget = 16_384
-        default:
-            budget = 8_192
-        }
-        return min(budget, descriptor.maxOutputTokens ?? budget)
+        return descriptor.maxOutputTokens ?? 65_536
     }
 
     public static func anthropicEmptyStreamError(
@@ -476,7 +432,7 @@ public enum FirstPartyExecutionControls {
         providerID: String = "anthropic", dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) throws {
         if FirstPartyModelCatalog.descriptor(for: model, providerID: providerID, dataRoot: dataRoot)?.adaptiveThinking == true {
-            body["thinking"] = ["type": "adaptive", "display": "summarized"]
+            body["thinking"] = ["type": "adaptive", "display": "omitted"]
         }
         guard let effort = try anthropicEffort(model: model, requested: call.admission?.reasoningEffort,
                                                providerID: providerID, dataRoot: dataRoot) else {

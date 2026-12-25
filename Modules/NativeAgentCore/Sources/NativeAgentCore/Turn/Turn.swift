@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import Synchronization
-// Blueprint: | `Turn.swift` | `Turn`: one identity handed to everything serving it; `TurnPart` keys each owner's state |
+// Blueprint: | `Turn.swift` | `Turn`: one identity handed to everything serving it; `TurnPart` keys each owner's state; `unseeing` is the same turn for a read made for a pane, which records nothing as seen or read by the turn |
 
 public struct Turn: Sendable {
     public let id: String
@@ -17,7 +17,13 @@ public struct Turn: Sendable {
         self.run = run
         self.session = session
         self.startedAt = Date()
+        self[TurnUndo.self] = TurnUndo()
         self[SeenAgentExchanges.self] = SeenAgentExchanges()
+        self[OutstandingJobs.self] = OutstandingJobs()
+        self[SeenPieces.self] = SeenPieces()
+        self[WebReceipts.self] = WebReceipts()
+        self[WordsRead.self] = WordsRead()
+        self[PDFPagesRead.self] = PDFPagesRead()
         self[TurnPresentationModelCall.InFlight.self] = .init()
     }
 
@@ -38,6 +44,8 @@ public struct Turn: Sendable {
         if id == self.id { return with(\.run, run ?? self.run) }
         var turn = Turn(root: dataRoot, id: id, run: run ?? self.run, session: session)
         turn.parts.merge(parts) { current, _ in current }
+        turn.outerInvocationID = nil
+        turn.wordsRead = WordsRead(under: wordsRead)
         return turn
     }
 }
@@ -45,6 +53,11 @@ public struct Turn: Sendable {
 public protocol TurnPart {
     associatedtype Value: Sendable
     static var unset: Value { get }
+}
+
+private final class OutstandingJobs: TurnPart, Sendable {
+    static let unset: OutstandingJobs? = nil
+    let ids = Mutex(Set<String>())
 }
 
 private final class SeenAgentExchanges: TurnPart, Sendable {
@@ -57,6 +70,28 @@ private final class SeenAgentExchanges: TurnPart, Sendable {
 }
 
 extension Turn {
+    package var unseeing: Turn {
+        var turn = self
+        turn[SeenAgentExchanges.self] = nil
+        turn[OutstandingJobs.self] = nil
+        turn[SeenPieces.self] = nil
+        turn[WebReceipts.self] = nil
+        turn.wordsRead = nil
+        return turn
+    }
+
+    package var outstandingJobs: Set<String> {
+        self[OutstandingJobs.self]?.ids.withLock { $0 } ?? []
+    }
+
+    package func openedJob(_ id: String) {
+        self[OutstandingJobs.self]?.ids.withLock { _ = $0.insert(id) }
+    }
+
+    package func endedJob(_ id: String) {
+        self[OutstandingJobs.self]?.ids.withLock { _ = $0.remove(id) }
+    }
+
     package var seenAgentExchanges: Set<String> {
         self[SeenAgentExchanges.self]?.evidence.withLock { $0.seen } ?? []
     }
@@ -95,15 +130,19 @@ public enum FacePresentationPart: TurnPart {
 }
 
 public struct ModelAdmission: Codable, Sendable, Equatable {
+    public enum ToolWire: Sendable, Equatable {
+        case native, nativeAnthropic, textMarkers
+    }
+
     public struct Capabilities: Sendable, Equatable {
         public let contextLength: Int
         public let takesImages: Bool
-        public let takesTools: Bool
+        public let toolWire: ToolWire
         public let thinkingLevels: [String]?
-        public init(contextLength: Int, takesImages: Bool, takesTools: Bool, thinkingLevels: [String]?) {
+        public init(contextLength: Int, takesImages: Bool, toolWire: ToolWire, thinkingLevels: [String]?) {
             self.contextLength = contextLength
             self.takesImages = takesImages
-            self.takesTools = takesTools
+            self.toolWire = toolWire
             self.thinkingLevels = thinkingLevels
         }
     }
@@ -133,6 +172,7 @@ private enum TokenBudgetPart: TurnPart { static let unset: TurnTokenBudget? = ni
 private enum OfferedToolsPart: TurnPart { static let unset: Set<String>? = nil }
 private enum AdmissionPart: TurnPart { static let unset: ModelAdmission? = nil }
 private enum VerifiedSessionPart: TurnPart { static let unset: String? = nil }
+private enum OuterInvocationPart: TurnPart { static let unset: String? = nil }
 private enum ToolActPart: TurnPart { static let unset: String? = nil }
 private enum FileAccessPart: TurnPart { static let unset = ICloudChatFileAccessPolicy.Ceiling() }
 
@@ -144,6 +184,10 @@ extension Turn {
     public var fileAccessCeiling: ICloudChatFileAccessPolicy.Ceiling {
         get { self[FileAccessPart.self] }
         set { self[FileAccessPart.self] = self[FileAccessPart.self].intersecting(newValue) }
+    }
+    package var outerInvocationID: String? {
+        get { self[OuterInvocationPart.self] }
+        set { self[OuterInvocationPart.self] = newValue }
     }
     public var act: String? {
         get { self[ToolActPart.self] }

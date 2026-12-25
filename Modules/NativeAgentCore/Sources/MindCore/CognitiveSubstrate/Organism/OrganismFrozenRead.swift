@@ -1,7 +1,7 @@
 import Foundation
-// Blueprint: | `OrganismFrozenRead.swift` | Frozen body read with its held observation time |
+// Blueprint: | `OrganismFrozenRead.swift` | Frozen body read with its held observation time, one reference to all who hold it |
 
-public struct OrganismFrozenRead: Sendable, Equatable {
+public final class OrganismFrozenRead: Sendable, Equatable {
     public let fixedAt: Date
     public let snapshot: OrganismSnapshot
     public let projection: OrganismReadout
@@ -20,5 +20,10 @@ public struct OrganismFrozenRead: Sendable, Equatable {
         self.projection = projection
         self.posture = posture
         self.toward = toward
+    }
+
+    public static func == (lhs: OrganismFrozenRead, rhs: OrganismFrozenRead) -> Bool {
+        lhs === rhs || (lhs.fixedAt == rhs.fixedAt && lhs.snapshot == rhs.snapshot && lhs.projection == rhs.projection
+            && lhs.posture == rhs.posture && lhs.toward == rhs.toward)
     }
 }

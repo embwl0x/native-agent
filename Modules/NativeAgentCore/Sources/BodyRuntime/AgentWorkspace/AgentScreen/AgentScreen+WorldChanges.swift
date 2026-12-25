@@ -5,7 +5,6 @@ import MindCore
 import DeskCore
 import PersistenceCore
 import NativeAgentShared
-import Synchronization
 // Blueprint: | `AgentScreen+WorldChanges.swift` | Mark, compare and acknowledge world evidence, excluding Desk and full Home marks from both sides of the automatic glance |
 
 extension AgentScreen {
@@ -21,7 +20,7 @@ extension AgentScreen {
         private enum CodingKeys: String, CodingKey { case fp, line, new, gone, at }
     }
 
-    struct Seen: Codable, Sendable {
+    struct Seen: Codable, Equatable, Sendable {
         static let form = 1
         var at: Double
         var marks: [String: Mark]
@@ -48,11 +47,11 @@ extension AgentScreen {
                 let message: String? = if case .string(let id)? = record?.readInput?["message_id"] { id } else { nil }
                 let answered = message.flatMap { world.answered[$0] }
                 let bare = Contact(id: contact.id, name: contact.name, kind: nil)
-                let change = state(bare, record: record, chat: nil, answered: world.answered, now: now).change
+                let change = state(bare, record: record, chat: nil, answered: world.answered, now: now, dataRoot: dataRoot).change
                 let shown = record.map { $0.shownInline == $0.operationID + ":" + $0.phase } ?? false
                 let line = shown || change.isEmpty ? "" : slug + " " + change
                 let exchange = record?.exchanges?.last { $0.id == record?.operationID }
-                let late = record?.exchanges?.filter { $0.id != record?.operationID && $0.reply != nil }.compactMap(\.settledAt).max()
+                let late = record?.exchanges?.filter { $0.id != record?.operationID && $0.replied }.compactMap(\.settledAt).max()
                 marks[slug] = Mark(fp: [record?.operationID ?? "-", change, late.map { String($0.timeIntervalSince1970) } ?? "-"].joined(separator: "|"),
                     line: line, at: ([answered ?? exchange?.settledAt ?? exchange?.sentAt ?? record?.operationStartedAt, late].compactMap { $0 }.max()
                         ?? .distantPast).timeIntervalSince1970,
@@ -90,9 +89,10 @@ extension AgentScreen {
             }
         }
         if includeDesk, let desk = world.desk, current("desk") {
-            for item in desk.items where item.parent == nil || OwnerAttentionPolicy.waitsOnOwner(item) {
+            let waiting = world.waiting.refs(.desk)
+            for item in desk.items where item.parent == nil || waiting.contains(item.handle) {
                 let name = "desk." + item.alias
-                let waits = OwnerAttentionPolicy.waitsOnOwner(item)
+                let waits = waiting.contains(item.handle)
                 let label = waits ? "waiting on " + person : item.spokenStatus
                 let at = (NativeTimestampFormat.parseISO8601FractionalFirst(item.updatedAt) ?? now).timeIntervalSince1970
                 let personClosed = item.summary == DeskQuickAction.deskCloseOutcome
@@ -106,10 +106,9 @@ extension AgentScreen {
                                    gone: name + " closed", at: at, waits: waits, what: label)
             }
         }
-        for approval in world.approvals where current("approvals") {
-            marks["approval:" + approval.id] = Mark(fp: "pending", line: "",
-                new: "approval: " + clip(approval.title, 40),
-                at: (NativeTimestampFormat.parseISO8601FractionalFirst(approval.lastRequestedAt ?? approval.createdAt) ?? now).timeIntervalSince1970, waits: true)
+        for approval in world.waiting.matters where approval.kind == .approval && current("waiting") {
+            marks["approval:" + approval.ref] = Mark(fp: "pending", line: "", new: "approval: " + clip(approval.glanced(dataRoot: dataRoot), 40),
+                at: (NativeTimestampFormat.parseISO8601FractionalFirst(approval.since) ?? now).timeIntervalSince1970, waits: true)
         }
         let placeClock = DateFormatter()
         placeClock.locale = Locale(identifier: "en_US_POSIX")
@@ -213,30 +212,25 @@ extension AgentScreen {
         }
     }
 
-    private static func seenURL(_ dataRoot: URL) -> URL { dataRoot.appendingPathComponent("her_screen/last_seen.json") }
-
-    private static func readSeen(_ url: URL) -> Seen? {
-        do {
-            let seen = try JSONDecoder().decode(Seen.self, from: Data(contentsOf: url))
+    private static func savedSeen(_ dataRoot: URL) -> Kept<Seen?> {
+        Kept.at(dataRoot.appendingPathComponent("her_screen/last_seen.json"), empty: nil, form: .json { seen in
             let range = Date.distantPast.timeIntervalSince1970...Date.distantFuture.timeIntervalSince1970
-            guard range.contains(seen.at), seen.marks.values.allSatisfy({ range.contains($0.at) }) else {
-                throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+            guard let seen, range.contains(seen.at), seen.marks.values.allSatisfy({ range.contains($0.at) }) else {
+                throw CocoaError(.fileReadCorruptFile)
             }
-            return seen
-        } catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
+        })
+    }
+
+    static func lastSeen(_ dataRoot: URL) -> Seen? {
+        do { return try savedSeen(dataRoot).read() }
         catch {
             return Seen(at: 0, marks: [:], problem: "Last look unavailable: " + error.localizedDescription
                 + ". Saved last_seen.json is preserved; repair it before acknowledging observations.")
         }
     }
 
-    static func lastSeen(_ dataRoot: URL) async -> Seen? {
-        let url = seenURL(dataRoot)
-        return await AgentMemo.shared.value(dataRoot.standardizedFileURL.path + "\u{0}seen", stamp: [stamp(url)]) { readSeen(url) }
-    }
-
     package static func sawOwnDeskChange(_ handle: String, dataRoot: URL) async {
-        guard let seen = readSeen(seenURL(dataRoot)), seen.problem == nil, seen.form == Seen.form,
+        guard let seen = lastSeen(dataRoot), seen.problem == nil, seen.form == Seen.form,
               let item = try? await DeskStore(dataRoot: dataRoot).liveState().items.first(where: { $0.handle == handle }),
               item.parent == nil, !OwnerAttentionPolicy.waitsOnOwner(item) else { return }
         let name = "desk." + item.alias
@@ -245,29 +239,21 @@ extension AgentScreen {
     }
 
     static func markSeen(_ dataRoot: URL, marks: [String: Mark], only names: Set<String>? = nil, now: Date = Date()) {
-        let url = seenURL(dataRoot)
-        AgentMemo.shared.seenLock.withLock { _ in
-            let previous = readSeen(url)
-            guard previous?.problem == nil else { return }
-            let workOnly = names?.isEmpty == false && names?.allSatisfy { $0.hasPrefix("work:") } == true
-            if workOnly, let previous, previous.form != Seen.form { return }
-            var seen: Seen
-            if let names, previous == nil || previous?.form == Seen.form {
-                var saved = previous ?? Seen(at: now.timeIntervalSince1970, marks: [:])
-                for name in names where (saved.marks[name]?.at ?? -.infinity) <= (marks[name]?.at ?? now.timeIntervalSince1970) {
-                    saved.marks[name] = marks[name]
-                }
-                if !workOnly { saved.at = max(saved.at, now.timeIntervalSince1970) }
-                seen = saved
-            } else { seen = Seen(at: now.timeIntervalSince1970, marks: marks) }
-            do { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(seen), to: url) }
-            catch {
-                RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "home.seen", owner: url.path,
-                    words: "Home was shown, but its seen record could not be saved: \(error.localizedDescription). The previous record is preserved.",
-                    tap: ToolFailureError.fileRepairInstruction(url,
-                        shape: "Preserve the last_seen object and restore write access. Read home after repair; do not repeat any work."))
+        do {
+            try savedSeen(dataRoot).edit { seen in
+                let previous = seen
+                let workOnly = names?.isEmpty == false && names?.allSatisfy { $0.hasPrefix("work:") } == true
+                if workOnly, let previous, previous.form != Seen.form { return }
+                if let names, previous == nil || previous?.form == Seen.form {
+                    var saved = previous ?? Seen(at: now.timeIntervalSince1970, marks: [:])
+                    for name in names where (saved.marks[name]?.at ?? -.infinity) <= (marks[name]?.at ?? now.timeIntervalSince1970) {
+                        saved.marks[name] = marks[name]
+                    }
+                    if !workOnly { saved.at = max(saved.at, now.timeIntervalSince1970) }
+                    seen = saved
+                } else { seen = Seen(at: now.timeIntervalSince1970, marks: marks) }
             }
-        }
+        } catch { nativeLog("What was seen could not be saved: %@", error.localizedDescription) }
     }
 
     static func printed(_ names: Set<String>, in text: String) -> Set<String> {
@@ -299,7 +285,7 @@ extension AgentScreen {
             let world: AgentWorld
             if let observation { world = observation.world }
             else { world = await readWorld(workspace: workspace, dataRoot, now: now) }
-            guard world.failures.isEmpty, readSeen(seenURL(dataRoot)).map({ $0.form == Seen.form }) ?? true else { return }
+            guard world.failures.isEmpty, lastSeen(dataRoot).map({ $0.form == Seen.form }) ?? true else { return }
             let marks = try worldMarks(workspace: workspace, world, dataRoot: dataRoot, person: names(dataRoot).person, now: now, currentOnly: true)
             var names: Set<String> = []
             switch location {

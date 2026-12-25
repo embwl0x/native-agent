@@ -5,7 +5,6 @@ import NativeAgentShared
 struct NativeAgentPushTokenSyncCache {
     struct PairingIdentity: Codable, Equatable, Sendable {
         var secretHash: String?
-        var secretVersion: Int64
     }
 
     struct Fingerprint: Codable, Equatable, Sendable {
@@ -48,11 +47,8 @@ struct NativeAgentPushTokenSyncCache {
         defaults.set(data, forKey: Self.defaultsKey)
     }
 
-    static func pairingIdentity(secret: Data?, secretVersion: Int64) -> PairingIdentity {
-        PairingIdentity(
-            secretHash: secret.map { SHA256Hex.of($0) },
-            secretVersion: secretVersion
-        )
+    static func pairingIdentity(secret: Data?) -> PairingIdentity {
+        PairingIdentity(secretHash: secret.map { SHA256Hex.of($0) })
     }
 
     static func fingerprint(

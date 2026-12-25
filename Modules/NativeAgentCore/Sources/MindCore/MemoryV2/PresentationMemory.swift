@@ -7,7 +7,8 @@ public struct PresentationMemory: Sendable {
     let choice: PresentationChoice
     let answers: [PresentationAnswer]
 
-    public var id: String { "hands-" + answers[0].owner.uuidString }
+    static func id(for owner: UUID) -> String { "hands-" + owner.uuidString }
+    public var id: String { Self.id(for: answers[0].owner) }
 
     var restrained: Bool {
         Expectation.stands(hits: answers.filter(\.tookBack).count, tries: answers.count, cHit: 1, cMiss: 1).stands
@@ -62,8 +63,8 @@ public struct PresentationMemory: Sendable {
             restrained ? "I leave Work closed when I have a live preview in Advanced Chat."
                 : "I open Screen for a live preview when Work is closed in Advanced Chat."
         case .follow(let origin, let landing):
-            restrained ? "I stay on \(page(origin)) when my attention moves to \(page(landing))."
-                : "I follow my attention from \(page(origin)) to \(page(landing)) when window following is on."
+            (restrained ? "I learned not to take you from \(page(origin)) to \(page(landing))."
+                : "I used to take you from \(page(origin)) to \(page(landing)).") + " Now I show it beside our talk."
         }
     }
 

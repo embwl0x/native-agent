@@ -13,6 +13,10 @@ public struct AfterTurnMemoryFailure: Error, LocalizedError, Codable, Sendable, 
             Self.judgmentRejections.contains(self)
         }
 
+        package var isAboutTheReading: Bool {
+            isJudgmentRejection || [.contextTooLong, .outputLimit, .refused, .requestRejected, .invalidProviderResponse].contains(self)
+        }
+
         static let judgmentRejections: Set<Self> = [.invalidJSON, .missingSections, .invalidCaring, .invalidAffect, .invalidMemories, .invalidCares]
     }
     public let reason: Reason

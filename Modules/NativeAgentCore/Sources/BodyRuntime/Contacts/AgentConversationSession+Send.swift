@@ -73,15 +73,15 @@ extension AgentConversationSession {
                                   fresh: fresh, sourceSurface: surface, fingerprint: fingerprint, replyRoute: replyRoute,
                                   message: args["text"]?.nonblankString,
                                   personInitiated: turn.userInitiatedSend?.matches(args) == true,
+                                  personMessageID: turn.userInitiatedSend?.messageID,
                                   supersedeWaiting: supersedeWaiting,
                                   expectsReply: expectsValue != .bool(false),
-                                  reservation: reservation, messageID: messageID, steeredBy: turn.steeringStamp(),
+                                  reservation: reservation, messageID: messageID, steeredBy: turn.steeringStamp(), cause: turn.id, ownWork: turn.ownWork,
                                   continuingTurn: continuingTurn, peer: peer, resend: resend)
         if let messageID { args["message_id"] = .string(messageID) }
         if let conversation = row.conversationID, !conversation.isEmpty,
            peer?.transport != .grokBot, !dot { args["conversation_id"] = .string(conversation) }
-        if case .object(let receipt)? = row.receipt, receipt["needs_input"] == .bool(true),
-           let task = receipt["task_id"] { args["task_id"] = task }
+        if let task = row.receiptField("task_id") { args["task_id"] = task }
         args["expects_reply"] = .bool(row.awaitsReply)
         return noting(try await send(turn: turn, mac: mac, conversation: conversation, workspace: workspace, row, store: store, peer: peer,
             reservation: reservation, dataRoot: dataRoot,
@@ -121,8 +121,8 @@ extension AgentConversationSession {
             label: nil, record: nil, fresh: true, sourceSurface: surface,
             fingerprint: peer.map(AgentConversationStore.routeFingerprint), replyRoute: replyRoute,
             message: args["text"]?.nonblankString, personInitiated: turn.userInitiatedSend?.matches(args) == true,
-            expectsReply: args["expects_reply"] != .bool(false), messageID: messageID, steeredBy: turn.steeringStamp(),
-            continuingTurn: continuingTurn, peer: peer, exactConversation: args["conversation_id"]?.nonblankString)
+            personMessageID: turn.userInitiatedSend?.messageID, expectsReply: args["expects_reply"] != .bool(false), messageID: messageID, steeredBy: turn.steeringStamp(),
+            cause: turn.id, ownWork: turn.ownWork, continuingTurn: continuingTurn, peer: peer, exactConversation: args["conversation_id"]?.nonblankString)
         var args = args
         if peer?.transport == .grokBot, let messageID { args["message_id"] = .string(messageID) }
         return try await send(turn: turn, mac: mac, conversation: conversation, workspace: workspace, row, store: store, peer: peer, reservation: nil,
@@ -161,8 +161,7 @@ extension AgentConversationSession {
                 running.unwatch(row.id)
                 watching = false
             } } catch {
-                throw await oweSettlement(error, turn: turn, stage: "release inline waiter", original: original,
-                    row: row, store: store, dataRoot: dataRoot)
+                throw unsettled(error, stage: "release inline waiter", original: original, row: row, store: store)
             }
         }
         let live = AgentConversationLiveTarget.record(row, dataRoot: dataRoot)
@@ -186,7 +185,7 @@ extension AgentConversationSession {
                     _ = try await conclude(turn: turn, mac: mac, conversation: conversation, workspace: workspace, send, row: row, store: store, peer: peer,
                         live: live,
                         reservation: nil, background: true, dataRoot: dataRoot, dispatch: dispatch)
-                } catch { nativeLog("Background conversation settlement remains owed: %@", error.localizedDescription) }
+                } catch { nativeLog("Background conversation send did not settle: %@", error.localizedDescription) }
             }
             let shown: AgentConversationRecord
             do {
@@ -197,8 +196,7 @@ extension AgentConversationSession {
                     $0.automaticRead = false; $0.nextReadAt = nil; $0.selected = true; $0.shownInline = nil
                 }
             } catch {
-                throw await oweSettlement(error, turn: turn, stage: "publish waiting", original: .object(running),
-                    row: row, store: store, dataRoot: dataRoot)
+                throw unsettled(error, stage: "publish waiting", original: .object(running), row: row, store: store)
             }
             let current: AgentConversationRecord
             if watching {
@@ -207,8 +205,7 @@ extension AgentConversationSession {
                 current = try await releaseWait(.object(running))
             }
             else { current = shown }
-            return messageReceipt(AgentConversationView.compact(AgentConversationView.view(current, details: false, dataRoot: dataRoot,
-                includeHistory: false), row: current), live: liveReply, late: late)
+            return messageReceipt(AgentConversationView.compact(AgentConversationView.view(current, dataRoot: dataRoot), row: current), live: liveReply, late: late)
         }
         let receipt = try await conclude(turn: turn, mac: mac, conversation: conversation, workspace: workspace, send, row: row, store: store, peer: peer,
             live: live,
@@ -219,7 +216,9 @@ extension AgentConversationSession {
     static func viaAbility(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, _ ability: String, peer: AgentPeerContact,
         row: AgentConversationRecord,
                                    args: [String: JSONValue], dataRoot: URL, perform: Dispatch) async throws -> JSONValue {
-        let recent = (row.exchanges ?? []).filter { $0.id != row.operationID }.suffix(6).map { exchange -> JSONValue in
+        let store = AgentConversationStore(dataRoot: dataRoot)
+        let earlier = Array((row.exchanges ?? []).filter { $0.id != row.operationID }.suffix(6))
+        let recent = try store.withWords(earlier, agent: row.agent).map { exchange -> JSONValue in
             .object(["sent": exchange.prompt.map(JSONValue.string) ?? .null, "reply": exchange.reply.map(JSONValue.string) ?? .null])
         }
         var input: [String: JSONValue] = ["text": args["text"] ?? .null, "agent": .string("peer:" + peer.id), "name": .string(peer.name),
@@ -228,8 +227,8 @@ extension AgentConversationSession {
         for key in ["session_id", "__session_id"] { call[key] = args[key] }
         let run = try await perform("app", call, turn, conversation, mac)
         let reply = ToolResult(run)
-        if let reply = try AgentConversationStore(dataRoot: dataRoot).records().first(where: { $0.id == row.id })?
-            .exchanges?.first(where: { $0.id == row.operationID })?.reply { return answered(peer, reply) }
+        let settled = try store.records().first { $0.id == row.id }?.exchanges?.first { $0.id == row.operationID }
+        if let settled, let reply = try store.withWords([settled], agent: row.agent)[0].reply { return answered(peer, reply) }
         let status = run.objectValue?["status"]?.nonblankString ?? ""
         if readRefused(reply.payload) || AgentConversationRecord.approvalWaits(status) { return reply.payload }
         if [.failed, .refused, .cancelled, .timeout].contains(reply.outcome) {

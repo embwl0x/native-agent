@@ -52,7 +52,7 @@ extension MacControl {
             return MacControlResult(ok: false, action: "notify", output: .object([
                 "title": .string(title), "message": .string(message),
             ]), error: "notify failed: \(reason)", durationMs: durationMs)
-        case .delivered, .deferred:
+        case .delivered, .deferred, .waiting:
             break
         }
         let receiptFields: [String: JSONValue] = [

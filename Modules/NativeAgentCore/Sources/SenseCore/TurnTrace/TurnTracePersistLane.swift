@@ -4,7 +4,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import os
-// Blueprint: | `TurnTracePersistLane.swift` | The one trace writer and reader of the record's details; terminal and dispatch notices, checked dispatch coverage; the agent's done verbs and how often each was done (`Deed`) |
+// Blueprint: | `TurnTracePersistLane.swift` | The one trace writer and reader of the record's details; terminal notices; the verbs the agent comes back to and how often each was done (`Deed`) |
 
 public struct TurnTracePersistLane: Sendable {
     public func resolvedDataRoot() -> URL {
@@ -20,7 +20,7 @@ public struct TurnTracePersistLane: Sendable {
     }
 
     var store: ExperienceStore { ExperienceStore.at(resolvedDataRoot()) }
-    static let source = "trace"
+    package static let source = "trace"
 
     public func append(_ event: TurnTraceEvent) async {
         do { try await appendChecked(event) }
@@ -46,9 +46,8 @@ public struct TurnTracePersistLane: Sendable {
         return true
     }
 
-    @concurrent public func appendBatch(_ events: [TurnTraceEvent]) async throws {
-        guard !events.isEmpty else { return }
-        let written = try await writeDetails(events.map { try $0.detail() }, durable: events.contains { TurnTraceEvent.isTerminalKind($0.kind) })
+    @concurrent func appendBatch(_ events: [TurnTraceEvent], with joined: [ExperienceStore.Detail]) async throws {
+        let written = try await writeDetails(events.map { try $0.detail() } + joined, durable: events.contains { TurnTraceEvent.isTerminalKind($0.kind) })
         for (event, seq) in zip(events, written) {
             guard let seq else { continue }
             feed(event, seq: seq)
@@ -85,21 +84,6 @@ public struct TurnTracePersistLane: Sendable {
             state[key] = Known(value: kept)
             return kept?.receipt
         }
-    }
-
-    package static func coveredDispatches(_ events: [TurnTraceEvent]) -> [(Int64, TurnTraceEvent)]? {
-        let dispatches = events.filter { $0.kind == "tool.dispatch" && $0.payload.objectValue?["dispatchCoverage"] != nil }
-        let closed = events.filter { $0.kind == "tool.dispatch.closed" }
-        guard closed.count == 1, let end = closed.first, let seal = end.payload.objectValue?["dispatchCoverage"]?.objectValue,
-              let life = seal["life"]?.nonblankString, seal["ordinal"]?.integerValue == Int64(dispatches.count) else { return nil }
-        let ordered = dispatches.compactMap { event -> (Int64, TurnTraceEvent)? in
-            guard event.turnId == end.turnId, let mark = event.payload.objectValue?["dispatchCoverage"]?.objectValue,
-                  mark["life"] == .string(life), let ordinal = mark["ordinal"]?.integerValue else { return nil }
-            return (ordinal, event)
-        }.sorted { $0.0 < $1.0 }
-        guard ordered.count == dispatches.count,
-              ordered.enumerated().allSatisfy({ $0.element.0 == Int64(exactly: $0.offset) }) else { return nil }
-        return ordered
     }
 
     package struct Deed {
@@ -148,14 +132,14 @@ public struct TurnTracePersistLane: Sendable {
             parent.map { wrappers.contains($0) } ?? true
         }
 
-        static func query(doing action: String? = nil, nested: Bool = false) throws -> ExperienceStore.DetailQuery {
+        static func query(doing action: String, nested: Bool = false) throws -> ExperienceStore.DetailQuery {
             var query = ExperienceStore.DetailQuery(sources: [TurnTracePersistLane.source], kinds: ["tool.dispatch"])
             query.dispatchAction = action
             let holding: [String: JSONValue] = ["$.payload.phase": .string("end"), "$.payload.status": .string("ok"),
                 "$.payload.receipt.resultClass": .string("succeeded"), "$.payload.receipt.preview": .bool(false)]
             query.holding = try holding.mapValues { try $0.serialize(pretty: false) }
             query.lacking = ["$.payload.automaticOrigin"]
-            if action != nil, !nested { query.lacking.append("$.payload.parentId") }
+            if !nested { query.lacking.append("$.payload.parentId") }
             query.bearing = ["$.payload.receipt.model"]
             return query
         }
@@ -164,27 +148,25 @@ public struct TurnTracePersistLane: Sendable {
     public func doneVerbs() throws -> Set<String> {
         let key = resolvedDataRoot().standardizedFileURL.path
         let snapshot = Self.done.withLock { $0[key] ?? Done() }
-        if snapshot.read && snapshot.pending.isEmpty { return snapshot.verbs }
-        var query = try Deed.query()
-        if snapshot.read { query.subjects = Array(snapshot.pending.keys) }
-        var recorded = Set<String>(), wrappers = Set<Deed.Key>(), children: [Deed] = [], uses: [String: Int] = [:]
-        try store.readDispatchReceipts(query) { turn, fields in
+        if snapshot.read && snapshot.pending.isEmpty { return snapshot.habits }
+        var recorded: [String: Set<String>] = [:], wrappers = Set<Deed.Key>(), children: [Deed] = [], uses: [String: Int] = [:]
+        try store.readDeeds(of: snapshot.read ? Array(snapshot.pending.keys) : nil) { turn, fields in
             guard let deed = Deed(turn: turn, fields: fields), deed.succeeded else { return }
             if !snapshot.read, !deed.wrapper, deed.action != "app" { uses[deed.action, default: 0] += 1 }
             if deed.parent == nil {
-                recorded.insert(deed.action)
+                recorded[deed.action, default: []].insert(turn)
                 if deed.wrapper { wrappers.insert(deed.key) }
-            } else if deed.authored { children.append(deed) }
+            } else { children.append(deed) }
         }
-        for child in children where child.included(in: wrappers) { recorded.insert(child.action) }
+        for child in children where child.included(in: wrappers) { recorded[child.action, default: []].insert(child.key.turn) }
         return Self.done.withLock { state in
             var known = state[key] ?? Done()
-            known.verbs.formUnion(recorded)
+            known.turns.merge(recorded) { $0.union($1) }
             for (turn, seq) in snapshot.pending where known.pending[turn] == seq { known.pending[turn] = nil }
             if !snapshot.read { known.uses = uses }
             known.read = true
             state[key] = known
-            return known.verbs
+            return known.habits
         }
     }
 
@@ -193,81 +175,20 @@ public struct TurnTracePersistLane: Sendable {
         return Self.done.withLock { $0[resolvedDataRoot().standardizedFileURL.path]?.uses ?? [:] }
     }
 
-    @concurrent public func gaveBack(action: String, inAScript: @Sendable (JSONValue) -> JSONValue) async throws -> [JSONValue] {
-        guard try doneVerbs().contains(action) else { return [] }
-        var query = try Deed.query(doing: action)
-        (query.limit, query.newestFirst) = (48, true)
-        var shapes: [(with: [String], shape: JSONValue, script: JSONValue, from: Int)] = []
-        for detail in try await store.details(query) {
-            let payload = try JSONValue.parse(detail.row).objectValue?["payload"]?.objectValue
-            guard let call = payload?["args"]?.stringValue.flatMap({ try? JSONValue.parse(Data($0.utf8)) })?.objectValue,
-                  let result = payload?["result"]?.stringValue.flatMap({ try? JSONValue.parse(Data($0.utf8)) }),
-                  result.objectValue?["result_handle"] == nil, result.objectValue?["full_result_retained"] == nil else { continue }
-            let with = call["args"]?.objectValue?.keys.sorted() ?? []
-            let (shape, script) = (Self.skeleton(result), Self.skeleton(inAScript(result)))
-            if let at = shapes.firstIndex(where: { $0.with == with }) {
-                let had = shapes[at]
-                shapes[at] = (with, Self.merged(had.shape, shape), Self.merged(had.script, script), had.from + 1)
-            } else if shapes.count < 3 { shapes.append((with, shape, script, 1)) }
-        }
-        return shapes.map { gave in
-            var fields: [String: JSONValue] = ["with": .array(gave.with.map(JSONValue.string)), "shape": gave.shape, "from_calls": .int(Int64(gave.from))]
-            if gave.script != gave.shape { fields["in_a_script"] = gave.script }
-            return .object(fields)
-        }
-    }
-
-    private static func merged(_ a: JSONValue, _ b: JSONValue) -> JSONValue {
-        switch (a, b) {
-        case (.object(let x), .object(let y)):
-            var out: [String: JSONValue] = [:]
-            for key in Set(x.keys.map(plain)).union(y.keys.map(plain)) {
-                let (l, r) = (x[key] ?? x[key + "?"], y[key] ?? y[key + "?"])
-                let both = x[key] != nil && y[key] != nil
-                out[both ? key : key + "?"] = l.flatMap { l in r.map { merged(l, $0) } } ?? l ?? r
-            }
-            return .object(out)
-        case (.array(let x), .array(let y)):
-            return .array(x.first.flatMap { l in y.first.map { [merged(l, $0)] } } ?? (x.isEmpty ? y : x))
-        case (.string(let x), .string(let y)):
-            return .string(Set(x.split(separator: "|") + y.split(separator: "|")).sorted().joined(separator: "|"))
-        default: return a == b ? a : .string("mixed")
-        }
-    }
-    private static func plain(_ key: String) -> String { key.hasSuffix("?") ? String(key.dropLast()) : key }
-
-    private static func skeleton(_ value: JSONValue, depth: Int = 0) -> JSONValue {
-        switch value {
-        case .object(let fields):
-            guard depth < 4 else { return .string("object") }
-            let kept = fields.filter { !$0.key.hasPrefix("__") }.sorted { $0.key < $1.key }
-            var shape = Dictionary(uniqueKeysWithValues: kept.prefix(40).map { ($0.key, skeleton($0.value, depth: depth + 1)) })
-            if kept.count > 40 { shape["…"] = .string("more") }
-            return .object(shape)
-        case .array(let items):
-            guard depth < 4 else { return .string("array") }
-            return .array(items.first.map { [skeleton($0, depth: depth + 1)] } ?? [])
-        case .string: return .string("string")
-        case .int, .double: return .string("number")
-        case .bool: return .string("bool")
-        case .null: return .string("null")
-        }
-    }
-
     private func noteDeed(_ event: TurnTraceEvent, seq: Int64) {
         guard event.kind == "tool.dispatch", let fields = event.payload.objectValue,
-              let deed = Deed(turn: event.turnId, fields: fields), deed.succeeded,
-              deed.parent == nil || deed.authored else { return }
+              let deed = Deed(turn: event.turnId, fields: fields), deed.succeeded else { return }
         let key = resolvedDataRoot().standardizedFileURL.path
         Self.done.withLock { state in
-            if deed.parent == nil { _ = state[key, default: Done()].verbs.insert(deed.action) }
+            if deed.parent == nil { _ = state[key, default: Done()].turns[deed.action, default: []].insert(event.turnId) }
             if deed.wrapper || deed.parent != nil { state[key, default: Done()].pending[event.turnId] = seq }
         }
     }
 
     private struct Done: Sendable {
         var read = false
-        var verbs: Set<String> = []
+        var turns: [String: Set<String>] = [:]
+        var habits: Set<String> { Set(turns.lazy.filter { $0.value.count >= 3 }.map(\.key)) }
         var uses: [String: Int] = [:]
         var pending: [String: Int64] = [:]
     }
@@ -296,6 +217,10 @@ public struct TurnTracePersistLane: Sendable {
         }
     }
 
+    package struct TraceExpired: LocalizedError {
+        package var errorDescription: String? { "What this turn did is no longer in the record, so it is not finished again." }
+    }
+
     package func terminalEvidence(forTurn turnID: String, acceptedAt: Date?) async throws
         -> (hasTerminal: Bool, hasReplyTerminal: Bool, confirmsCheckpointProse: Bool, hasTrace: Bool, state: TurnTraceEvent.TerminalState?) {
         let details = try await store.recordedDetails(.init(sources: [Self.source], subjects: [turnID])).items
@@ -303,7 +228,7 @@ public struct TurnTracePersistLane: Sendable {
         guard events.count == details.count, events.allSatisfy({ $0.turnId == turnID }) else { throw CocoaError(.fileReadCorruptFile) }
         let terminals = try events.compactMap { try $0.checkedTerminalVerdict() }
         if terminals.isEmpty, let acceptedAt, events.isEmpty || Date().timeIntervalSince(acceptedAt) >= ExperienceStore.detailHorizon {
-            throw PersistenceCoreError.ioFailure("Retained trace coverage for this checkpoint is unavailable; its terminal state cannot be confirmed.")
+            throw TraceExpired()
         }
         return (!terminals.isEmpty, terminals.contains(where: \.isReply),
             terminals.contains(where: \.confirmsCheckpointProse), !events.isEmpty, terminals.first?.state)
@@ -336,36 +261,26 @@ public struct TurnTracePersistLane: Sendable {
         query.sources = [Self.source]
         let details = try await store.details(query)
         let events = details.compactMap(TurnTraceEvent.init(detail:))
-        return TraceRead(events: events, unreadable: details.count - events.count, lastSeq: details.map(\.seq).max())
-    }
-
-    package func isSecondCompletion(_ row: PersistedRow) async throws -> Bool {
-        let query = ExperienceStore.DetailQuery(sources: [Self.source], subjects: [row.turnID],
-            kinds: Array(TurnTraceEvent.terminalKinds) + ["tool.dispatch.closed"])
-        return try await store.sameDetailWindow(query, count: 2, lastSeq: row.seq)
+        return TraceRead(events: events, unreadable: details.count - events.count, lastSeq: query.newestFirst ? details.first?.seq : details.last?.seq)
     }
 
     private func postCompletionIfNeeded(_ event: TurnTraceEvent, seq: Int64) {
         let terminal = TurnTraceEvent.isTerminalKind(event.kind)
         let contextChanged = terminal || event.kind == "turn.accepted" || event.kind == "context.snapshot"
-        guard contextChanged || event.kind == "tool.dispatch.closed" else { return }
+        guard contextChanged else { return }
         if case .object(let payload) = event.payload,
            case .string("terminal_reconciliation")? = payload["observedBy"] {
             return
         }
-        if contextChanged, let sessionID = event.sessionId {
+        if let sessionID = event.sessionId {
             NotificationCenter.default.post(ContextEvidencePersisted(dataRoot: resolvedDataRoot().standardizedFileURL, sessionID: sessionID))
         }
-        guard terminal || event.kind == "tool.dispatch.closed" else { return }
+        guard terminal else { return }
         let fields = event.payload.objectValue
         let row = PersistedRow(turnID: event.turnId, kind: event.kind, seq: seq, sessionID: event.sessionId,
                                surface: event.surface, part: fields?["part"]?.stringValue, agent: fields?["steered_by"]?.stringValue)
-        if event.kind == "tool.dispatch.closed" {
-            NotificationCenter.default.post(DispatchClosed(row: row))
-        } else {
-            let localCompletion = fields?["status"] == .string("completed") && fields?["providerRoundCount"] == .int(0)
-            NotificationCenter.default.post(TerminalPersisted(row: row, completedWithoutProvider: localCompletion))
-        }
+        let localCompletion = fields?["status"] == .string("completed") && fields?["providerRoundCount"] == .int(0)
+        NotificationCenter.default.post(TerminalPersisted(row: row, completedWithoutProvider: localCompletion))
     }
 
     public struct PersistedRow: Sendable {
@@ -376,11 +291,6 @@ public struct TurnTracePersistLane: Sendable {
         public let surface: String?
         public let part: String?
         public let agent: String?
-    }
-
-    public struct DispatchClosed: NotificationCenter.AsyncMessage {
-        public typealias Subject = NSObject
-        public let row: PersistedRow
     }
 
     public struct TerminalPersisted: NotificationCenter.AsyncMessage {
@@ -416,6 +326,7 @@ public struct TraceRead: Sendable {
 extension TurnTraceEvent {
     func detail(once: String? = nil) throws -> ExperienceStore.Detail {
         var fields = row.objectValue ?? [:]
+        fields["planReading"] = planReading
         fields["actAccount"] = actAccount
         var data = try JSONValue.object(fields).serializedData(pretty: false)
         if actAccount != nil, data.count > ExperienceStore.maxRowBytes {

@@ -59,8 +59,6 @@ public struct ConnectorActions: Sendable {
             switch descriptor.id {
             case "codex.handoff":
                 output = try Self.readCodexHandoff(input: input)
-            case "mac_assistant.watch_templates":
-                output = try await self.runMacAssistantWatchTemplates()
             case "scheduler.schedule_job", "scheduler.create_job":
                 output = try await ScheduledReads.create(input, dataRoot: dataRoot, parts: NativeAgentEngine.forRoot(dataRoot).partBinding)
             case "scheduler.list_jobs":
@@ -107,20 +105,17 @@ public struct ConnectorActions: Sendable {
             ])
         }
         let result = try await platform.spotlight(input: input, turn: turn)
-        return NativeAppSecretRedactor.redactValue(result.toJSON(readContent: nil))
+        guard result.ok, case .object(var found) = result.output else {
+            return NativeAppSecretRedactor.redactValue(result.toJSON(readContent: nil))
+        }
+        found["status"] = .string(found["partial"] == .bool(true) ? "partial" : "completed")
+        found["ok"] = .bool(true)
+        return NativeAppSecretRedactor.redactValue(.object(found))
     }
 
     public func runMacNotify(input: [String: JSONValue], toolName: String, turn: Turn) async throws -> JSONValue {
         let note = try NotificationDefaults.parseInput(input, toolName: toolName)
-        var obj = await platform.postMessage(note, turn: turn)
-        obj.merge(AppToolExecutor.notificationEcho(note)) { _, new in new }
-        return .object(obj)
-    }
-
-    public func runMacAssistantWatchTemplates() async throws -> JSONValue {
-        let impl = platform.macAssistantStatusClient()
-        let status = try await impl.macAssistantStatus(lightweight: false)
-        return status.toJSON()
+        return .object(try await platform.postMessage(note, turn: turn))
     }
 
     public static func readCodexHandoff(input: [String: JSONValue]) throws -> JSONValue {
@@ -212,7 +207,7 @@ public struct ConnectorActions: Sendable {
         dataRoot: URL = ApprovalInbox.defaultDataRoot()
     ) async throws -> ConnectorActionReceipt {
         let reply = ToolResult(output)
-        let directRead = !dryRun && ["codex.handoff", "mac_assistant.watch_templates"].contains(descriptor.id)
+        let directRead = !dryRun && descriptor.id == "codex.handoff"
         let facts = (directRead ? ChatToolOutcome.ExactResultClass.succeeded : reply.outcome).receipt
         let status = facts.ok == false ? facts.status : directRead ? "completed" : output.objectValue?["status"]?.stringValue ?? (
             facts.ok == true ? "completed" : facts.status)

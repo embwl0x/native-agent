@@ -8,7 +8,7 @@ import MacNerves
 import NativeAgentCore
 import DeskCore
 import SenseCore
-// Blueprint: | `AppModel+MacChatTurnPort.swift` | `AppModel`: `resumeMacChatTurn` mounts checkpoint presentation through the core session delivery owner and lifecycle without forwarding a turn sink; `captureMacWorkContinuation`, `chatHasConversationRows`, `cancelICloudChatTurnForControlHandoff` |
+// Blueprint: | `AppModel+MacChatTurnPort.swift` | `AppModel`: `resumeMacChatTurn` mounts checkpoint presentation through the core session delivery owner and lifecycle without forwarding a turn sink; `captureMacWorkContinuation`, `cancelICloudChatTurnForControlHandoff` |
 
 extension AppModel: MacChatTurnPresentationPort {
     var macChatTurns: MacChatTurnRuntime { engine.turns.runtime }
@@ -22,20 +22,15 @@ extension AppModel: MacChatTurnPresentationPort {
     func captureMacWorkContinuation(_ text: String, taskReference: String) async -> MacWorkContinuation? {
         guard UserMessageIntentSignals.isTakeOver(text) else { return nil }
         let front = NSWorkspace.shared.frontmostApplication
-        let app = PersonOnlyWindows.isOwnProcess(front?.processIdentifier) ? MacBodyNerve.lastWorkApp : front
+        let app = PersonOnlyWindows.isOwnProcess(front?.pid) ? MacBodyNerve.lastWorkApp : front
         if let refusal = await MacControlGate.continuationCaptureRefusal(dataRoot: engine.dataRoot) {
             return .unsupported(refusal, taskReference: taskReference)
         }
         guard let app, !app.isTerminated else {
             return .unsupported("previous_app_unavailable", taskReference: taskReference)
         }
-        return await MacAccessibilityReader.captureContinuation(pid: app.processIdentifier, taskReference: taskReference,
+        return await MacAccessibilityReader.captureContinuation(pid: app.pid, taskReference: taskReference,
             context: MacOperationContext(dataRoot: engine.dataRoot))
-    }
-
-    func chatHasConversationRows(sessionId: String) throws -> Bool {
-        FirstRunWelcomeTransaction.hasConversationRows(
-            try engine.transcripts.completeDisplayedMessages(for: sessionId), syntheticErrorIDPrefix: Self.syntheticErrorIDPrefix)
     }
 
     func cancelICloudChatTurnForControlHandoff(sessionId: String) {
@@ -44,7 +39,7 @@ extension AppModel: MacChatTurnPresentationPort {
 
     func recordMacControlHandoff(text: String, reply: String, sessionId: String, turn: Turn) async throws {
         try await engine.chatClient(profile: .mac).recordControlHandoff(
-            message: text, reply: reply, sessionId: sessionId, surface: "chat", turn: turn
+            message: text, reply: reply, sessionId: sessionId, surface: "chat", runId: turn.run, turn: turn
         )
         try await engine.transcripts.refreshMessages(sessionId: sessionId, cached: false)
     }
@@ -63,9 +58,7 @@ extension AppModel: MacChatTurnPresentationPort {
             text, attachments: attachments, sessionId: sessionId,
             generation: generation, hideUserBubble: hideUserBubble,
             activityIdentity: activityIdentity, turn: turn, port: self, client: macChatClient,
-            missingProviderGuidance: missingProviderChatGuidance(),
-            errorAdvice: UserFacingError.advice,
-            finishReplyPresentation: {}
+            errorAdvice: UserFacingError.advice
         )
     }
 

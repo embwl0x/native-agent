@@ -8,7 +8,7 @@ import Synchronization
 // Blueprint: | `DeskNotifyRunner.swift` | Arm Desk and live matter changes before startup reconciliation; release owed doors at quiet-window end and settle Desk notices and nags |
 
 public final class DeskNotifyRunner: EventDeadlineLoopRunner {
-    private let propose: @Sendable (JSONValue) async throws -> DeskNotificationProposal
+    private let propose: @Sendable (DeskNotificationRead) async throws -> DeskNotificationProposal?
     private let attention: AttentionRouter
     private struct Schedule {
         enum Wake { case policy, delivery }
@@ -30,7 +30,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
     private let schedule = Mutex(Schedule())
     public init(dataRoot: URL,
                 attention: AttentionRouter,
-                propose: @escaping @Sendable (JSONValue) async throws -> DeskNotificationProposal) {
+                propose: @escaping @Sendable (DeskNotificationRead) async throws -> DeskNotificationProposal?) {
         self.propose = propose
         self.dataRoot = dataRoot
         self.attention = attention
@@ -120,33 +120,31 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         var released = 0
         var failures: [String] = []
         if !Task.isCancelled {
-            do { released = try await AttentionRouter.release(dataRoot: dataRoot, router: attention) }
+            do { released = try await attention.release() }
             catch is CancellationError { return cancelledOutcome(failures: failures) }
             catch { failures.append("Held notification release: \(error.localizedDescription)") }
         }
-        if deliveryOnly {
+        func deliveryOutcome(_ released: Int, _ failures: [String]) -> LoopTickOutcome {
             if Task.isCancelled { return cancelledOutcome(failures: failures) }
             if !failures.isEmpty { return .failed(error: failures.joined(separator: "; ")) }
-            return released == 0 ? .notNeeded("no held notification due") : .completed(result: "released \(released) held notification(s)")
+            return released == 0 ? .notNeeded("no notification due") : .completed(result: "released \(released) held notification(s)")
         }
+        if deliveryOnly { return deliveryOutcome(released, failures) }
         let store = DeskStore(dataRoot: dataRoot)
-        let prepared: Result<(DeskNotificationRead, DeskNotificationProposal), Error>
+        let read: DeskNotificationRead
+        let proposal: DeskNotificationProposal
         do {
             try Task.checkCancellation()
-            let read = try await DeskNotificationRead.read(dataRoot: dataRoot, now: Date())
-            let proposal = try await propose(read.input)
+            read = try await DeskNotificationRead.read(dataRoot: dataRoot, now: Date())
+            guard let decision = try await propose(read) else {
+                schedule.withLock { $0.policyDeadline = nil }
+                return deliveryOutcome(released, failures)
+            }
+            proposal = decision
             _ = try await read.commit(proposal, dataRoot: dataRoot)
             try Task.checkCancellation()
             schedule.withLock { $0.policyDeadline = proposal.deadline.map { Date(timeIntervalSince1970: $0) } }
-            prepared = .success((read, proposal))
         } catch {
-            prepared = .failure(error)
-        }
-        let read: DeskNotificationRead
-        let proposal: DeskNotificationProposal
-        switch prepared {
-        case .success(let value): (read, proposal) = value
-        case .failure(let error):
             if error is CancellationError || (error as? PartCallError)?.code == "cancelled" {
                 return cancelledOutcome(failures: failures)
             }
@@ -180,19 +178,20 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
             var outcome: AttentionOutcome?
             if !Task.isCancelled {
                 do {
-                    let prefix = "desk_notify:\(decision.handle):"
+                    let prefix = item.noticePrefix
                     let id: String
                     if decision.oneTimeAnnouncement {
                         let explicitID = prefix + "explicit"
                         let saved = try await ForPerson.at(dataRoot).matters()
-                        id = saved.first { $0.id == explicitID }?.id ?? saved.last { $0.id.hasPrefix(prefix) }?.id ?? explicitID
+                        id = saved.first { $0.id == explicitID }?.id ?? saved.last { $0.id.hasPrefix(prefix) && $0.face?.from == "desk" && $0.face?.row?.tone != .done }?.id ?? explicitID
                     } else {
                         id = prefix + revision
                     }
                     outcome = try await attention.tell(Matter(id: id,
                         form: decision.level == "urgent" ? .wentWrong : item.status.isTerminal ? .done : .words,
                         from: "desk", title: decision.title, summary: decision.body,
-                        open: "page:desk/" + decision.handle, evidence: [.init(source: "desk", id: decision.handle)]),
+                        open: "page:desk/" + decision.handle, evidence: [.init(source: "desk", id: decision.handle)],
+                        requested: read.notificationConsent(item)?.requested ?? decision.oneTimeAnnouncement),
                         reach: .person(from: nil), turn: nil, retrying: false)
                 } catch is CancellationError { return cancelledOutcome(failures: failures) }
                 catch { failures.append("\(decision.handle) notification route: \(error.localizedDescription)") }
@@ -206,7 +205,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
             }
             if let message = outcome?.deferredFields?["message"]?.stringValue { deferred.insert(message) }
             if outcome?.destinationOutcomes.values.contains(.delivered) == true { notified += 1 }
-            guard outcome?.deliveryProjection == .accepted else {
+            guard outcome?.deliveryProjection == .accepted || outcome?.filedQuietly == true || outcome?.alreadyKnown == true else {
                 schedule.withLock { $0.pending = .policy }
                 continue
             }
@@ -240,8 +239,9 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
         try Task.checkCancellation()
         if proposal.openWindow {
             if !proposal.digest.isEmpty {
-                if try await deliverNag(title: proposal.digestTitle, body: proposal.digestBody,
-                    label: "unmute digest:\(read.config.windowId)", failures: &failures, deferred: &deferred)?.deliveryProjection == .accepted {
+                let digest = try await deliverNag(title: proposal.digestTitle, body: proposal.digestBody,
+                    label: "unmute digest:\(read.config.windowId)", failures: &failures, deferred: &deferred)
+                if digest?.deliveryProjection == .accepted || digest?.filedQuietly == true || digest?.alreadyKnown == true {
                     let error: String? = await settle {
                         do {
                             _ = try await read.commit(proposal, dataRoot: self.dataRoot, digestAccepted: true)
@@ -259,7 +259,7 @@ public final class DeskNotifyRunner: EventDeadlineLoopRunner {
             try Task.checkCancellation()
             if let outcome = try await deliverNag(title: nag.title, body: nag.body, label: "\(nag.handle):\(read.config.windowId)",
                 deskHandle: nag.handle, failures: &failures, deferred: &deferred),
-               outcome.deliveryProjection == .accepted || outcome.deliveryProjection == .deferred {
+               outcome.deliveryProjection == .accepted || outcome.deliveryProjection == .deferred || outcome.filedQuietly || outcome.alreadyKnown {
                 delivered += 1
                 let error: String? = await settle {
                     do { try await read.recordNagDelivery(nag, dataRoot: self.dataRoot); return nil }

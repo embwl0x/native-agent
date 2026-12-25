@@ -19,8 +19,6 @@ public final class MacSyncEngine: ObservableObject {
     }
 
     var snapshotDir: URL?
-    var responsesDir: URL?
-    var transactionDir: URL?
     var snapshotIntegrityWatcher: FileChangeWatcher?
     var snapshotIntegrityReconcileTask: Task<Void, Never>?
     var snapshotIntegrityReconcileQueued = false
@@ -31,25 +29,21 @@ public final class MacSyncEngine: ObservableObject {
     var presenceBeatRegistrationID = UUID()
     var presenceBeatEvents: AsyncStream<Void>.Continuation?
     var presenceBeatDue: Date?
+    var isPresenceAsked = false
     var cognitionSnapshotObservationTask: Task<Void, Never>?
     var helpersSnapshotWatcher: FileChangeWatcher?
     var workActivityObservationTask: Task<Void, Never>?
     var workActivityPublicationTask: Task<Void, Never>?
-    var liveTurnRelayTask: Task<Void, Never>?
+    var zoneRun: Int?
+    var voicePreferenceObserver: NotificationCenter.ObservationToken?
     var chatTurnCompletedObserver: NotificationCenter.ObservationToken?
-    var chatTranscriptDidChangeObserver: NSObjectProtocol?
-    var pageFacePublishedObserver: NotificationCenter.ObservationToken?
     var turnSessionsFacePublishedObserver: NSObjectProtocol?
     var connectorsSnapshotWatcher: FileChangeWatcher?
     var connectorHealthState: JSONValue?
     var activeDocsURL: URL?
     var snapshotWriteInFlight = false
-    var snapshotFacesDirty = false
-    var snapshotWriteQueuedScope: SnapshotWriteScope?
-    var snapshotWriteQueuedNeedsHeavy = false
-    var snapshotWriteQueuedNeedsRepublish = false
-    var snapshotWriteQueuedRepairs: Set<String> = []
-    var snapshotWriteQueuedNeedsChatTranscripts = false
+    var snapshotsOwed: SnapshotRequest?
+    var snapshotsNext: SnapshotRequest?
     var snapshotLifecycleGeneration: UInt64 = 0
     var snapshotFileDigests: [String: SnapshotFileDigest] = [:]
     var processedMsgIds: Set<String> = []
@@ -67,64 +61,33 @@ public final class MacSyncEngine: ObservableObject {
         case ran(Result<ChatResponse, any Error>, partial: String)
     }
 
-    struct ActiveChatTask {
-        let task: Task<ICloudChatOutcome, Never>
-        let runID: String?
-    }
+    private var activeChatTasks: [String: [String: Task<ICloudChatOutcome, Never>]] = [:]
 
-    var activeChatTasks: [String: ActiveChatTask] = [:]
-
-    public func registerActiveChatTask(
-        _ task: Task<ICloudChatOutcome, Never>,
-        for sessionID: String,
-        runID: String? = nil
-    ) {
-        let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let existing = activeChatTasks[trimmed] {
-            existing.task.cancel()
+    func followChat(_ task: Task<ICloudChatOutcome, Never>, for sessionID: String, message: BridgeMessage,
+                    registered: ScopedWaiter) async -> ICloudChatOutcome {
+        activeChatTasks[sessionID, default: [:]][message.id] = task
+        defer {
+            activeChatTasks[sessionID]?[message.id] = nil
+            if activeChatTasks[sessionID]?.isEmpty == true { activeChatTasks[sessionID] = nil }
         }
-        activeChatTasks[trimmed] = ActiveChatTask(task: task, runID: runID)
-    }
-
-    public func unregisterActiveChatTask(
-        for sessionID: String,
-        expecting task: Task<ICloudChatOutcome, Never>
-    ) {
-        let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let existing = activeChatTasks[trimmed], existing.task == task {
-            activeChatTasks.removeValue(forKey: trimmed)
-        }
+        await settle { await registered.park() }
+        sync.bridge.phoneArrivals.leave(message.id, in: message.sessionID ?? message.id)
+        return await task.value
     }
 
     public func chatRunIDsForControlHandoff(for sessionID: String) -> [String] {
-        let active = activeChatTasks[sessionID]?.runID
-        return (active.map { [$0] } ?? []) + Array(waitingSteers[sessionID, default: [:]].keys)
+        activeChatTasks[sessionID]?.keys.sorted() ?? []
     }
-
-    var waitingSteers: [String: [String: @Sendable () -> Void]] = [:]
 
     public func cancelActiveChatTask(for sessionID: String, runIDs: [String] = []) -> MacSyncChatCancelOutcome {
         let trimmed = sessionID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .noActiveTask }
-        var stoppedSteer = false
-        let steerIDs = runIDs.isEmpty ? (waitingSteers[trimmed].map { Array($0.keys) } ?? []) : runIDs
-        for runID in steerIDs {
-            if let stop = waitingSteers[trimmed]?.removeValue(forKey: runID) {
-                stop()
-                stoppedSteer = true
-            }
+        guard let tasks = activeChatTasks[trimmed] else { return .noActiveTask }
+        var outcome = MacSyncChatCancelOutcome.runMismatch
+        for (run, task) in tasks where runIDs.isEmpty || runIDs.contains(run) {
+            task.cancel()
+            outcome = .cancelled
         }
-        if waitingSteers[trimmed]?.isEmpty == true { waitingSteers[trimmed] = nil }
-        guard let entry = activeChatTasks[trimmed] else {
-            return stoppedSteer ? .cancelled : .noActiveTask
-        }
-        if !runIDs.isEmpty, !runIDs.contains(where: { $0 == entry.runID }) {
-            return stoppedSteer ? .cancelled : .runMismatch
-        }
-        entry.task.cancel()
-        return .cancelled
+        return outcome
     }
 
     let processedIdsCap = 5000
@@ -138,7 +101,5 @@ public final class MacSyncEngine: ObservableObject {
 
     enum Folder {
         static let snapshots = "snapshots"
-        static let responses = "responses"
-        static let transactions = "transactions/mac"
     }
 }

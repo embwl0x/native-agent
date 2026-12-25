@@ -29,15 +29,8 @@ public enum ToolCausalBoundary {
         tool rawTool: String,
         output: JSONValue
     ) -> MotorReference? {
-        guard case .object(let object) = output else { return nil }
-        if case .bool(true)? = object["dryRun"] ?? object["dry_run"] {
-            return nil
-        }
-        return reference(tool: rawTool, object: output)
-    }
-
-    private static func reference(tool rawTool: String, object output: JSONValue) -> MotorReference? {
-        guard let binding = binding(for: rawTool), case .object(let object) = output else { return nil }
+        guard case .object(let object) = output, (object["dryRun"] ?? object["dry_run"]) != .bool(true),
+              let binding = binding(for: rawTool) else { return nil }
         for key in binding.identityKeys {
             guard case .string(let rawIdentity)? = object[key],
                   let ownerActionID = normalizedIdentity(rawIdentity) else { continue }

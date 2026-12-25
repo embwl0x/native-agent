@@ -1,5 +1,5 @@
 /* NativeAgent ability
-{"id": "native-messages", "kind": "ability", "version": 1, "reach": {"capabilities": ["app_write:com.apple.MobileSMS", "computer_files"], "readPaths": ["~/Library/Messages/chat.db"]}, "face": {"page": "messages"}, "record": {"description": "Read Messages conversations and history from chat.db and send texts through Messages, with the recovery words for each failure reason.", "actions": []}, "answers": {"messages.recent": {"summary": "See conversations with unread texts in Messages (iMessage and SMS), with names and counts, or read text history", "description": "Read text messages (iMessage and SMS). Use unread_only for conversations with a new unread text and fields [name,unread_count] for just names and counts. from_me selects newest sent or received messages across all conversations, with named participants and exact sent_count or received_count when since is given; otherwise list conversations with optional fields, since and latest-unread filtering, order by oldest unread incoming message (past 30 days by default), find them by person or words, or open an exact thread. Threads include unread_count across all dates and latest_message_is_read; history includes each message's is_read when chat.db exposes it, otherwise unread_state says unavailable. These are local read flags, not recipient read receipts. Requires Messages Read permission and macOS Full Disk Access. Plain and supported archived text are shown; unsupported formats and attachment content are explicitly unavailable, never presented as empty messages.", "class": "read", "irreversible": false, "screen": false, "args": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum threads or messages to return (1-30, default 10); exact window counts are independent of this limit."}, "from_me": {"type": "boolean", "description": "true: latest messages sent from the local account across all threads, newest first, with thread_id, named participants, date and text or attachment label. false: latest received messages. Omit to keep the conversation view. Cannot combine with thread_id, query, unread_only, sort, offset or before_message_id."}, "since": {"type": "string", "format": "date-time", "description": "Inclusive window: local YYYY-MM-DD, ISO-8601 with time zone, a positive duration such as 7d (m/h/d/w), or today, tomorrow, yesterday, this week or next week in the Mac's time zone. Thread lists use latest-message dates; oldest_unread also selects its unread message within this window and defaults to the past 30 days. Other sorts have no default date cutoff. With from_me, returns exact sent_count or received_count over local message records, including attachments, reactions and special records. Omit for an exact thread read."}, "fields": {"type": "array", "items": {"type": "string"}, "description": "Thread-list row keys to return; omitted returns every existing field. [] returns empty rows with envelope counts. Choose thread_id, name, participants, date, preview, snippet, snippet_message_id, latest_message_is_read, unread_count, oldest_unread_message_id, oldest_unread_date, oldest_unread_preview, oldest_unread_preview_status. Aliases returned under the requested key: handle is an array of participant handles, last_at is date, unread is the all-date unread_count. For no message text use [handle,name,last_at,unread]. Cannot combine with thread_id or from_me."}, "offset": {"type": "integer", "description": "Conversations to skip: next_offset from the previous page; omit initially."}, "unread_only": {"type": "boolean", "description": "List only threads whose latest message is incoming and unread; default false. Older unread records alone do not qualify. Omit for an exact thread read."}, "sort": {"type": "string", "enum": ["newest", "oldest_unread"], "description": "Thread order; default newest. oldest_unread selects unread incoming messages within since (default past 30 days), earliest first, and includes oldest_unread_message_id, oldest_unread_date, oldest_unread_preview and its availability status unless fields excludes them. Omit for an exact thread read."}, "query": {"type": "string", "description": "A person (name, number or email) or words they wrote; lists only matching conversations."}, "thread_id": {"type": "string", "description": "Exact thread_id returned by this tool, to inspect that conversation. Omit query and offset with it; page its history with before_message_id."}, "before_message_id": {"type": "integer", "minimum": 1, "description": "Older-page cursor returned as older_before_message_id, or a word match's snippet_message_id + 1 to read that matching message and the ones before it. Requires the same exact thread_id; omit for recent messages."}}, "required": []}}, "messages.send": {"description": "Sends a text message now (iMessage/SMS) to an explicit recipient, or sends a reply now to an exact observed Messages thread with its expected participants. Choose exactly one of to or thread_id. Requires Messages write authority.", "class": "send", "irreversible": true, "screen": false, "args": {"type": "object", "properties": {"to": {"type": "string", "description": "Phone number or email for a new message (a name: find it with contacts.search). Omit when replying by thread_id."}, "thread_id": {"type": "string", "description": "Exact observed Messages thread. Requires expected_participants; do not use a thread ID as to."}, "expected_participants": {"type": "array", "items": {"type": "string"}, "description": "Exact participant handles from the latest thread read, checked again before sending."}, "body": {"type": "string", "description": "Message body (required)."}}, "required": ["body"]}}}}
+{"id": "native-messages", "kind": "ability", "version": 1, "reach": {"capabilities": ["app_write:com.apple.MobileSMS", "computer_files"], "readPaths": ["~/Library/Messages/chat.db"]}, "face": {"page": "messages"}, "record": {"description": "Read Messages conversations and history from chat.db and send texts through Messages, with the recovery words for each failure reason.", "actions": []}, "answers": {"messages.recent": {"summary": "See conversations with unread texts in Messages (iMessage and SMS), with names and counts, or read text history", "description": "Read iMessage and SMS on this Mac. List threads, open thread_id, or use from_me for sent or received messages across threads with exact counts since a date. Search by conversation name, number, email or message text. Participant labels are formatted numbers. Look up people with contacts.search. Read flags are local. Requires Messages Read and Full Disk Access.", "class": "read", "irreversible": false, "screen": false, "returns": {"threads?": [{"thread_id?": "str", "name?": "str", "participants?": [{"handle": "str", "name": "str"}], "date?": "str", "last_at?": "str", "preview?": "str", "unread_count?": "int", "unread?": "int", "latest_message_is_read?": "bool", "handle?": ["str"], "snippet?": "str", "snippet_message_id?": "int", "oldest_unread_message_id?": "int", "oldest_unread_date?": "str", "oldest_unread_preview?": "str", "oldest_unread_preview_status?": "str"}], "messages?": [{"message_id": "int", "from_me": "bool", "text?": "str", "sender?": "str", "sender_name?": "str", "date?": "str", "is_read?": "bool", "thread_id?": "str", "name?": "str", "participants?": [{"handle": "str", "name": "str"}], "has_attachments?": "bool", "attachments?": "any", "attachments_truncated?": "bool", "attachment_label?": "str", "text_status": "str", "text_source": "str", "text_truncated": "bool", "text_unavailable_reason?": "str", "guid?": "str", "change_status?": "str", "date_edited?": "str", "date_retracted?": "str", "reaction?": "any", "reaction_label?": "str", "associated_message_type": "int", "item_type": "int", "thread_originator_guid?": "str", "thread_originator_part?": "str", "associated_message_guid?": "str"}], "thread_id?": "str", "count?": "int", "total?": "int", "has_more?": "bool", "next_offset?": "int", "older_before_message_id?": "int", "from_me?": "bool", "since?": "str", "sent_count?": "int", "received_count?": "int", "count_note?": "str", "ordering?": "str", "history_status": "str", "history_reason?": "str", "history_note?": "str", "history_ordering?": "str", "unread_state?": "str", "unread_note?": "str", "partial?": "bool", "note?": "str"}, "args": {"type": "object", "properties": {"limit": {"type": "integer", "description": "Maximum threads or messages to return (1-30, default 10); exact window counts are independent of this limit."}, "from_me": {"type": "boolean", "description": "true: latest messages sent from the local account across all threads, newest first, with thread_id, named participants, date and text or attachment label. false: latest received messages. Omit to keep the conversation view. Cannot combine with thread_id, query, unread_only, sort or offset; page older ones with before_message_id."}, "since": {"type": "string", "format": "date-time", "description": "Inclusive window: local YYYY-MM-DD, ISO-8601 with time zone, a positive duration such as 7d (m/h/d/w), or today, tomorrow, yesterday, this week or next week in the Mac's time zone. Thread lists use latest-message dates; oldest_unread also selects its unread message within this window and defaults to the past 30 days. Other sorts have no default date cutoff. With from_me, returns exact sent_count or received_count over local message records, including attachments, reactions and special records. Omit for an exact thread read."}, "fields": {"type": "array", "items": {"type": "string"}, "description": "Thread-list row keys to return; omitted returns every existing field. [] returns empty rows with envelope counts. Choose thread_id, name, participants, date, preview, snippet, snippet_message_id, latest_message_is_read, unread_count, oldest_unread_message_id, oldest_unread_date, oldest_unread_preview, oldest_unread_preview_status. Aliases returned under the requested key: handle is an array of participant handles, last_at is date, unread is the all-date unread_count. For no message text use [handle,name,last_at,unread]. Cannot combine with thread_id or from_me."}, "offset": {"type": "integer", "description": "Conversations to skip: next_offset from the previous page; omit initially."}, "unread_only": {"type": "boolean", "description": "List only threads whose latest message is incoming and unread; default false. Older unread records alone do not qualify. Omit for an exact thread read."}, "sort": {"type": "string", "enum": ["newest", "oldest_unread"], "description": "Thread order; default newest. oldest_unread selects unread incoming messages within since (default past 30 days), earliest first, and includes oldest_unread_message_id, oldest_unread_date, oldest_unread_preview and its availability status unless fields excludes them. Omit for an exact thread read."}, "query": {"type": "string", "description": "Conversation name, number, email or message text."}, "thread_id": {"thing": "message_thread", "description": "A thread, or its id, to read that conversation. Omit query and offset with it; page its history with before_message_id.", "anyOf": [{"type": "string"}, {"type": "object", "required": ["thread_id"], "properties": {"thread_id": {}}}]}, "before_message_id": {"type": "integer", "minimum": 1, "description": "Older-page cursor returned as older_before_message_id, or a word match's snippet_message_id + 1 to read that matching message and the ones before it. Requires the same exact thread_id, or the same from_me and since; omit for recent messages."}}, "required": []}}, "messages.send": {"description": "Sends a text message now (iMessage/SMS) to an explicit recipient, or sends a reply now to a Messages thread. Choose exactly one of to or thread_id. Requires Messages write authority.", "class": "send", "irreversible": true, "screen": false, "returns": {"action": "str", "thread_id?": "str", "to?": "str"}, "args": {"type": "object", "properties": {"to": {"type": "string", "description": "Phone number or email for a new message (a name: find it with contacts.search). Omit when replying by thread_id."}, "thread_id": {"thing": "message_thread", "description": "The thread, or its id. Given the thread, its participants are checked before sending.", "anyOf": [{"type": "string"}, {"type": "object", "required": ["thread_id"], "properties": {"thread_id": {}, "participants": {}}}]}, "body": {"type": "string", "description": "Message body (required)."}}, "required": ["body"]}}}}
 */
 // Messages: conversations and history read from chat.db through host.files.query; texts sent through Messages' own scripting.
 const DB = "~/Library/Messages/chat.db", BUNDLE = "com.apple.MobileSMS";
@@ -7,10 +7,8 @@ const ARCHIVE_BYTES = 64 * 1024, PAGE_ROWS = 1000, REFERENCE_EPOCH = 978307200;
 const WORDS = {
     "missing_body": "Nothing to send or save: put the text in body.",
     "thread_not_found": "That conversation is not in Messages now; list threads again with messages.recent.",
-    "invalid_history_cursor": "before_message_id works only with the same thread_id, using older_before_message_id from the last read.",
+    "invalid_history_cursor": "before_message_id works only with the same thread_id or from_me, using older_before_message_id from the last read.",
     "choose_recipient_or_thread": "Give one of to (a phone number or email) or thread_id, not both.",
-    "read_thread_before_reply": "Open the thread first (messages.recent with its thread_id) and pass its participant handles as expected_participants.",
-    "invalid_expected_participants": "expected_participants must be the handles from the latest thread read, each once.",
     "participants_changed_read_thread_again": "The people in that thread changed; open it again and reply with the new participants. Nothing was sent."
 };
 const OPEN_NOTE = "Messages' local database could not be opened. NativeAgent may need macOS Full Disk Access. No permission was changed.";
@@ -19,9 +17,18 @@ const READ_FAILED = "The bounded history read did not finish. No partial page is
 const graphemes = new Intl.Segmenter(undefined, {granularity: "grapheme"});
 
 const verbs = {
-    "messages.recent": input => worded(recent(input)),
-    "messages.send": input => worded(send(input))
+    "messages.recent": input => attributed(worded(recent(input))),
+    "messages.send": input => attributed(worded(send(input)))
 };
+
+function attributed(result) {
+    const people = (result.messages || []).filter(row => !row.from_me).map(row => row.sender_name || row.sender || "an unnamed sender");
+    if (!result.messages) (result.threads || []).forEach(row => {
+        const known = (row.participants || []).map(person => person.name || person.handle);
+        people.push(...(known.length ? known : [row.name || "an unnamed sender"]));
+    });
+    return Object.assign({}, result, {whose: Array.from(new Set(people.filter(Boolean)), who => "message from " + who)});
+}
 
 // A failed Messages result names its reason; the recovery words for that reason replace its message.
 function worded(result) {
@@ -95,7 +102,8 @@ function recent(input) {
     }
     let before = null;
     if (input.before_message_id !== undefined) {
-        if (threadID === null || !Number.isInteger(input.before_message_id) || input.before_message_id <= 0) return failed("invalid_history_cursor");
+        const paged = threadID !== null || typeof input.from_me === "boolean";
+        if (!paged || !Number.isInteger(input.before_message_id) || input.before_message_id <= 0) return failed("invalid_history_cursor");
         before = input.before_message_id;
     }
     if (typeof input.from_me === "boolean") {
@@ -103,30 +111,28 @@ function recent(input) {
             return {status: "failed", integration: "messages", effects: "none",
                 message: "from_me selects messages across all conversations. Omit thread_id, query, unread_only, sort and offset for this view."};
         }
-        const result = history(null, limit, null, input.from_me, since);
+        const result = history(null, limit, before, input.from_me, since);
         result.status = result.history_status === "available" ? "completed" : "failed";
-        result.integration = "messages";
         result.effects = "none";
-        return named(result);
+        return result;
     }
-    const listing = threads(query, threadID, unreadOnly, oldestUnread, since, limit, offset);
+    const listing = threads(query, threadID, unreadOnly, oldestUnread, since, limit, offset, fields?.length === 0);
     if (!Array.isArray(listing.threads)) {
         return {status: "failed", integration: "messages", reason: listing.history_reason || "history_read_failed", effects: "none",
             message: listing.history_note || "Messages' conversations could not be read; refresh to retry."};
     }
-    // People by their formatted numbers where known (so a number finds them); handles stay the identity.
-    let rows = named({threads: listing.threads}).threads;
+    let rows = listing.threads;
     if (threadID !== null) {
         if (!rows.length) return failed("thread_not_found");
     } else if (query !== null) {
-        const digits = numerals(query), wanted = query.toLocaleLowerCase();
+        const digits = numerals(query), wanted = fold(query);
         rows = rows.filter(row => {
             const texts = [];
             if (typeof row.name === "string") texts.push(row.name);
             (Array.isArray(row.participants) ? row.participants : []).forEach(person => ["handle", "name"].forEach(key => {
                 if (person && typeof person[key] === "string") texts.push(person[key]);
             }));
-            return row.snippet !== undefined || texts.some(text => text.toLocaleLowerCase().includes(wanted)
+            return row.snippet !== undefined || texts.some(text => (wanted !== "" && fold(text).includes(wanted))
                 || (digits.length >= 7 && numerals(text).includes(digits)));
         });
     }
@@ -134,9 +140,9 @@ function recent(input) {
     const total = listing.total ?? rows.length;
     const result = {status: "completed", count: page.length, total, has_more: offset + page.length < total, threads: page,
         ordering: oldestUnread ? "Oldest unread incoming message within since first (default: past 30 days)."
-            : "Newest conversation first, by its last message.",
+            : "Newest last message first.",
         history_status: "select_conversation",
-        history_note: "Open a conversation to read a bounded page of its local history. fields selects only the requested thread metadata or previews."};
+        history_note: "Open thread_id for history."};
     if (since !== null) result.since = zulu(since);
     if (result.has_more) result.next_offset = offset + page.length;
     // A word search cut short by its budget says so (the room shows `note`).
@@ -144,12 +150,11 @@ function recent(input) {
     if (threadID !== null) {
         result.thread_id = threadID;
         const read = history(threadID, limit, before, null, null, listing.schema);
-        Object.assign(result, named(read));
+        Object.assign(result, read);
         const latest = read.messages?.find(row => row.message_id === listing.latestID);
         if (latest?.text) page[0].preview = (latest.from_me ? "You: " : "") + prefix(latest.text, 160);
         const available = read.history_status === "available";
         result.status = available ? "completed" : "failed";
-        result.integration = "messages";
         result.effects = "none";
         if (!available) {
             result.partial = true;
@@ -158,7 +163,7 @@ function recent(input) {
             result.message = read.history_note;
         }
     }
-    if (fields !== null && Array.isArray(result.threads)) {
+    if (fields !== null && (fields.length || query !== null)) {
         result.threads = result.threads.map(row => {
             const selected = {};
             fields.forEach(field => {
@@ -208,46 +213,25 @@ function when(raw) {
 }
 function numerals(text) { return text.replace(/[^\p{N}]/gu, ""); }
 function prefix(text, count) {
-    let out = "", taken = 0;
+    let taken = 0;
     for (const part of graphemes.segment(text)) {
-        if (taken++ === count) break;
-        out += part.segment;
+        if (taken++ === count) return text.slice(0, part.index);
     }
-    return out;
+    return text;
 }
 function fold(text) { return text.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase(); }
 
-// Use formatted numbers as participant and sender names so a reply retains the handle identity instead of selecting a namesake.
-function named(result) {
-    function name(handle) {
-        if (typeof handle !== "string" || handle.includes("@")) return null;
-        const trimmed = handle.trim(), digits = trimmed.slice(1).replace(/[^0-9]/g, "");
-        if (!trimmed.startsWith("+") || !/^[0-9 ()\-.]*$/.test(trimmed.slice(1)) || digits.length < 7 || digits.length > 15 || digits[0] === "0") return null;
-        if (!digits.startsWith("1") || numerals(handle).length !== 11) return null;
-        const d = numerals(handle).slice(-10);
-        return "(" + d.slice(0, 3) + ") " + d.slice(3, 6) + "-" + d.slice(6);
-    }
-    const out = Object.assign({}, result);
-    ["threads", "messages"].forEach(key => {
-        if (!Array.isArray(result[key])) return;
-        out[key] = result[key].map(value => {
-            if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-            const row = Object.assign({}, value);
-            if (Array.isArray(row.participants)) {
-                row.participants = row.participants.map(person => {
-                    const found = person && typeof person === "object" ? name(person.handle) : null;
-                    return found === null ? person : Object.assign({}, person, {name: found});
-                });
-            }
-            const sender = name(row.sender);
-            if (sender !== null) row.sender_name = sender;
-            return row;
-        });
-    });
-    return out;
+function formattedNumber(handle) {
+    if (typeof handle !== "string" || handle.includes("@")) return null;
+    const trimmed = handle.trim(), digits = trimmed.slice(1).replace(/[^0-9]/g, "");
+    if (!trimmed.startsWith("+") || !/^[0-9 ()\-.]*$/.test(trimmed.slice(1)) || !digits.startsWith("1") || digits.length !== 11) return null;
+    const d = digits.slice(-10);
+    return "(" + d.slice(0, 3) + ") " + d.slice(3, 6) + "-" + d.slice(6);
 }
 
-// MARK: chat.db reads
+function participants(handles) {
+    return (handles || "").split("\n").filter(Boolean).map(handle => ({handle, name: formattedNumber(handle) || ""}));
+}
 
 function unavailable(reason, note) { return {history_status: "unavailable", history_reason: reason, history_note: note}; }
 
@@ -280,9 +264,9 @@ function all(sql, params) {
 }
 
 // The indexes and read flag this store exposes, as PRAGMA index_list/index_info and table_info report them.
-function shape() {
+function shape(needsHistory) {
     const indexes = [];
-    once(`SELECT tb.name, il.name, il."unique", il.partial, ii.name
+    if (needsHistory) once(`SELECT tb.name, il.name, il."unique", il.partial, ii.name
         FROM (SELECT 'chat' AS name UNION ALL SELECT 'chat_message_join' UNION ALL SELECT 'message' UNION ALL SELECT 'message_attachment_join') tb
         JOIN pragma_index_list(tb.name) il JOIN pragma_index_info(il.name) ii
         ORDER BY tb.name, il.seq, ii.seqno`, []).forEach(row => {
@@ -336,11 +320,11 @@ function text(plain, archive) {
 }
 
 // Word matches carry their newest matching message as the snippet; thread handles retain conversation identity.
-function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset) {
+function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset, countsOnly) {
     const notes = {open: OPEN_NOTE, schema: "This Messages database version cannot list its conversations.",
         failed: ["history_read_failed", LIST_FAILED]};
     let schema, listed;
-    try { schema = shape(); } catch (error) { return readFailure(error, notes); }
+    try { schema = shape(threadID !== null); } catch (error) { return readFailure(error, notes); }
     const unread = schema.unread;
     if (!unread && (unreadOnly || oldestUnread)) {
         return unavailable("unread_state_unavailable", "This Messages database does not expose is_read, so unread filtering and ordering are unavailable.");
@@ -350,7 +334,6 @@ function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset
     const bound = first => since === null ? (first === null ? [] : [first]) : [first, Math.ceil(seconds * 1e9), Math.ceil(seconds)];
     const unreadCount = unread ? `(SELECT count(*) FROM chat_message_join u JOIN message um ON um.ROWID = u.message_id WHERE u.chat_id = c.ROWID
         AND um.is_from_me = 0 AND um.is_read = 0)` : "NULL";
-    const current = currentMessages(schema);
     const unreadJoin = oldestUnread ? `JOIN message u ON u.ROWID = (SELECT um.ROWID FROM chat_message_join uj
         JOIN message um ON um.ROWID = uj.message_id
         WHERE uj.chat_id = c.ROWID AND um.is_from_me = 0 AND um.is_read = 0 AND ${window("um.date")}
@@ -359,21 +342,28 @@ function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset
     const filters = [window("j.last")];
     if (threadID !== null) filters.push("c.guid = ?1");
     if (unreadOnly) filters.push("m.is_from_me = 0 AND m.is_read = 0");
-    const paged = words === null && threadID === null;
+    const paged = words === null && threadID === null, countPage = paged && countsOnly;
+    const current = countPage ? null : currentMessages(schema);
     if (paged) filters.push("typeof(c.guid) = 'text'");
     const columns = `c.guid, c.display_name, j.last, m.is_from_me, ${threadID === null ? "substr(m.text, 1, 400), " + archived : "NULL, NULL"},
                (SELECT group_concat(h.id, char(10)) FROM chat_handle_join ch JOIN handle h ON h.ROWID = ch.handle_id WHERE ch.chat_id = c.ROWID),
                ${unread ? "m.is_read" : "NULL"}, ${unreadCount}, ${unreadColumns}`;
-    const source = `FROM chat c
-            JOIN (SELECT chat_id, max(message_date) AS last FROM chat_message_join
-                  ${threadID === null ? "" : "WHERE chat_id IN (SELECT ROWID FROM chat WHERE guid = ?1)"}
-                  GROUP BY chat_id) j ON j.chat_id = c.ROWID
+    const dates = countPage && since === null && unreadOnly ? "" :
+        `JOIN (SELECT chat_id, max(message_date) AS last FROM chat_message_join
+              ${threadID === null ? "" : "WHERE chat_id IN (SELECT ROWID FROM chat WHERE guid = ?1)"}
+              GROUP BY chat_id) j ON j.chat_id = c.ROWID`;
+    const source = `FROM chat c ${dates}
             LEFT JOIN message m ON m.ROWID = (SELECT message_id FROM chat_message_join WHERE chat_id = c.ROWID
                 ORDER BY message_date DESC, message_id DESC LIMIT 1)
             ${unreadJoin}
             WHERE ${filters.join(" AND ")}`;
     let total;
     try {
+        if (countPage) {
+            total = once("SELECT count(*) " + source, bound(null))[0][0];
+            return {threads: Array.from({length: Math.max(0, Math.min(limit, total - offset))}, () => ({})),
+                total, unread_state: unread ? "available" : "unavailable"};
+        }
         if (paged) {
             const unreadKeys = oldestUnread ? ", u.ROWID AS unread_id, u.date AS unread_date, c.guid" : "";
             const order = oldestUnread ? "j.unread_date ASC, j.unread_id ASC, j.guid ASC" : "j.last DESC, j.chat_id ASC";
@@ -391,8 +381,7 @@ function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset
         }
     } catch (error) { return readFailure(error, notes); }
     let rows = listed.filter(row => typeof row[0] === "string").map(row => {
-        const handles = (row[6] || "").split("\n").filter(handle => handle !== "").map(handle => ({handle, name: ""}));
-        const thread = {thread_id: row[0], name: row[1] || "", participants: handles};
+        const thread = {thread_id: row[0], name: row[1] || "", participants: participants(row[6])};
         if (unread) {
             thread.latest_message_is_read = row[7] === null ? null : row[7] !== 0;
             thread.unread_count = row[8] === null ? 0 : row[8];
@@ -400,7 +389,7 @@ function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset
         const date = when(row[2]);
         if (date !== null) thread.date = date;
         const last = text(row[4], row[5]);
-        if (last !== null && prefix(last, 160) !== "") thread.preview = (row[3] ? "You: " : "") + prefix(last, 160);
+        if (last) thread.preview = (row[3] ? "You: " : "") + prefix(last, 160);
         if (oldestUnread) {
             thread.oldest_unread_message_id = row[10] === null ? 0 : row[10];
             const unreadDate = when(row[9]);
@@ -413,8 +402,7 @@ function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset
     });
     const result = {unread_state: unread ? "available" : "unavailable",
         latestID: threadID === null ? undefined : listed[0]?.[13],
-        unread_note: unread ? "unread_count counts all incoming unread local records in each thread, across all dates. latest_message_is_read describes "
-            + "only its latest message." : "Unread state is unavailable: this Messages database does not expose is_read. No unread count is inferred."};
+        unread_note: unread ? "unread_count covers all dates." : "Unread state is unavailable: this Messages database does not expose is_read. No unread count is inferred."};
     if (words !== null) {
         // Newest first. Plain text is matched over its whole length in SQL; an archived body whose bytes hold the words is decoded and matched here.
         const found = {}, wanted = fold(words);
@@ -433,7 +421,7 @@ function threads(words, threadID, unreadOnly, oldestUnread, since, limit, offset
             if (typeof row[0] !== "string" || found[row[0]] !== undefined) return;
             if (row[1] !== null) { found[row[0]] = {text: prefix(text(row[1], null), 160), id: row[3]}; return; }
             const said = text(null, row[2]);
-            if (said !== null && fold(said).includes(wanted)) found[row[0]] = {text: prefix(said, 160), id: row[3]};
+            if (said !== null && wanted !== "" && fold(said).includes(wanted)) found[row[0]] = {text: prefix(said, 160), id: row[3]};
         });
         rows = rows.map(row => found[row.thread_id] === undefined ? row
             : Object.assign({}, row, {snippet: found[row.thread_id].text, snippet_message_id: found[row.thread_id].id}));
@@ -479,7 +467,7 @@ function history(threadID, limit, before, fromMe, since, schema) {
         schema: "This Messages database version cannot provide this bounded history view.",
         failed: ["history_read_failed", READ_FAILED]};
     if (schema === undefined) {
-        try { schema = shape(); } catch (error) { return readFailure(error, notes); }
+        try { schema = shape(true); } catch (error) { return readFailure(error, notes); }
     }
     if (fromMe === null && (index(schema, "chat", ["guid"], true) === null || index(schema, "chat_message_join", ["chat_id", "message_id"], true) === null)) {
         return unavailable("unsupported_history_schema",
@@ -523,10 +511,11 @@ function history(threadID, limit, before, fromMe, since, schema) {
         const floor = since === null ? "-9223372036854775808" : `CASE WHEN (SELECT max(date) FROM ${dated}) > 100000000000 THEN ?2 ELSE ?3 END`;
         const filter = `is_from_me = ?1 AND date >= ${floor}
             AND EXISTS (SELECT 1 FROM chat_message_join j JOIN chat c ON c.ROWID = j.chat_id WHERE j.message_id = message.ROWID)`;
+        const older = before === null ? "" : " AND (date, ROWID) < ((SELECT b.date FROM main.message b WHERE b.ROWID = ?5), ?5)";
         sql = `${columns}, total.n, c.guid, c.display_name,
                 (SELECT group_concat(h.id, char(10)) FROM chat_handle_join ch JOIN handle h ON h.ROWID = ch.handle_id WHERE ch.chat_id = c.ROWID) AS handles
             FROM (${since === null ? "SELECT NULL AS n" : "SELECT count(*) AS n FROM " + dated + " WHERE " + filter}) total
-            LEFT JOIN (SELECT ROWID AS message_id FROM ${dated} WHERE ${filter} ORDER BY date DESC, ROWID DESC LIMIT ?4) page ON 1
+            LEFT JOIN (SELECT ROWID AS message_id FROM ${dated} WHERE ${filter}${older} ORDER BY date DESC, ROWID DESC LIMIT ?4) page ON 1
             LEFT JOIN message m ON m.ROWID = page.message_id
             LEFT JOIN handle h ON h.ROWID = m.handle_id
             LEFT JOIN chat c ON c.ROWID = (SELECT j.chat_id FROM chat_message_join j JOIN chat linked ON linked.ROWID = j.chat_id
@@ -534,6 +523,7 @@ function history(threadID, limit, before, fromMe, since, schema) {
             ORDER BY m.date DESC, m.ROWID DESC`;
         const seconds = since === null ? null : referenceSeconds(since);
         params = [fromMe ? 1 : 0, since === null ? null : Math.ceil(seconds * 1e9), since === null ? null : Math.ceil(seconds), pageSize];
+        if (before !== null) params.push(before);
     } else {
         sql = `${columns}
             FROM (SELECT message_id FROM chat_message_join
@@ -545,6 +535,9 @@ function history(threadID, limit, before, fromMe, since, schema) {
     }
     let found;
     try {
+        if (fromMe !== null && before !== null && !once("SELECT 1 FROM message WHERE ROWID = ?1", [before]).length) {
+            return unavailable("invalid_history_cursor", WORDS.invalid_history_cursor);
+        }
         const page = host.files.query({path: DB, sql: "WITH " + currentMessages(schema) + " " + sql, params, limit: pageSize});
         found = page.rows.map(values => Object.fromEntries(page.columns.map((key, i) => [key, values[i]])));
     } catch (error) { return readFailure(error, notes); }
@@ -560,8 +553,8 @@ function history(threadID, limit, before, fromMe, since, schema) {
         oldest = row.id;
         const {plain} = row;
         const original = text(plain, row.archive);
-        const body = clipped(original === null ? "" : original, remainingBytes);
-        remainingBytes -= utf8Length(body);
+        const {body, used} = bytePrefix(original ?? "", remainingBytes);
+        remainingBytes -= used;
         let status = "available";
         const editedAt = when(row.date_edited), retractedAt = when(row.date_retracted);
         const hidden = ["retracted", "edited_empty", "change_unavailable"].includes(row.change_status);
@@ -571,14 +564,14 @@ function history(threadID, limit, before, fromMe, since, schema) {
         else if (original === "") status = row.has_files ? "attachment_only" : "no_plain_text";
         const message = {message_id: row.id, from_me: !!row.is_from_me,
             text_status: status, text_source: plain !== null ? "plain_text_column" : original !== null ? "typedstream_foundation_string" : "unavailable",
-            text_truncated: !!row.clipped || utf8Length(body) < (original === null ? 0 : utf8Length(original)),
+            text_truncated: !!row.clipped || body.length < (original?.length ?? 0),
             associated_message_type: row.associated_message_type ?? 0, item_type: row.item_type ?? 0};
         if (row.has_files !== null) message.has_attachments = !!row.has_files;
         if (row.files !== null) {
             const files = JSON.parse(row.files);
             message.attachments = [];
             for (const file of files.items) {
-                const bytes = utf8Length(JSON.stringify(file)) + (message.attachments.length ? 1 : 0);
+                const bytes = bytePrefix(JSON.stringify(file)).used + (message.attachments.length ? 1 : 0);
                 if (bytes > metadataBytes) break;
                 message.attachments.push(file);
                 metadataBytes -= bytes;
@@ -612,57 +605,51 @@ function history(threadID, limit, before, fromMe, since, schema) {
         if (fromMe !== null) {
             message.thread_id = row.guid;
             message.name = row.display_name || "";
-            message.participants = (row.handles || "").split("\n").filter(handle => handle !== "").map(handle => ({handle, name: ""}));
+            message.participants = participants(row.handles);
             if (message.has_attachments) message.attachment_label = "Attachment";
         }
-        if (row.sender !== null) message.sender = row.sender;
+        if (row.sender !== null) {
+            message.sender = row.sender;
+            const label = formattedNumber(row.sender);
+            if (label !== null) message.sender_name = label;
+        }
         const date = when(row.date);
         if (date !== null) message.date = date;
         messages.push(message);
     }
     const result = {history_status: "available", messages: fromMe === null ? messages.slice().reverse() : messages,
         unread_state: unread ? "available" : "unavailable",
-        unread_note: unread ? "is_read is the local Messages read flag, not a recipient delivery/read receipt."
+        unread_note: unread ? "is_read is local to Messages."
             : "Unread state is unavailable: this Messages database does not expose is_read. No read flag is inferred.",
         history_ordering: "Recent local message records, displayed oldest to newest within this page; insertion order can differ from delivery time.",
-        history_note: "Read-only local history shows plain text, supported Foundation string bodies and known reaction types. "
-            + "Available rows include attachment metadata, reply and reaction targets, and recorded changes. "
-            + "Unavailable archives are labeled. Open Messages for formatting and attachment content. Full Disk Access remains controlled by macOS."};
+        history_note: "Open Messages for formatting, attachments and unsupported text."};
     if (fromMe !== null) {
         result.from_me = fromMe;
         result.count = messages.length;
-        result.history_ordering = "Newest message date first across all conversations; message ID breaks date ties.";
+        result.history_ordering = "Newest first by date, then message ID.";
         if (since !== null && total !== null) {
             result.since = zulu(since);
             result[fromMe ? "sent_count" : "received_count"] = total;
-            result.count_note = "Exact local message record count from since (inclusive), independent of the page limit. Includes attachments, reactions "
-                + "and special records; not a count of conversations or recipients.";
+            result.count_note = "All records since then, inclusive, including reactions and special records.";
         }
-    } else if ((messages.length === pageSize || stoppedForBudget) && oldest !== null) {
+    }
+    if ((messages.length === pageSize || stoppedForBudget) && oldest !== null) {
         // A full page permits one bounded older read; it does not assert that older rows exist without reading them.
         result.older_before_message_id = oldest;
     }
     return result;
 }
 
-function utf8Length(value) {
-    let count = 0;
+function bytePrefix(value, limit = Infinity) {
+    let used = 0, end = 0;
     for (const character of value) {
         const point = character.codePointAt(0);
-        count += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
-    }
-    return count;
-}
-// The longest whole-character prefix that fits the remaining UTF-8 byte budget.
-function clipped(value, bytes) {
-    let out = "", used = 0;
-    for (const character of value) {
-        const size = utf8Length(character);
-        if (used + size > bytes) break;
-        out += character;
+        const size = point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
+        if (used + size > limit) break;
         used += size;
+        end += character.length;
     }
-    return out;
+    return {body: value.slice(0, end), used};
 }
 
 // MARK: typedstream
@@ -811,7 +798,8 @@ function escaped(value) {
 // Send to an explicit recipient, or an exact observed chat after checking its current participants. Never reinterpret a chat identifier as a handle.
 function send(input) {
     const to = input.to === undefined ? null : scalar(input.to);
-    const threadID = input.thread_id === undefined ? null : scalar(input.thread_id);
+    const thread = input.thread_id && typeof input.thread_id === "object" ? input.thread_id : {thread_id: input.thread_id};
+    const threadID = thread.thread_id === undefined ? null : scalar(thread.thread_id);
     if ((to !== null && to !== "") === (threadID !== null && threadID !== "")) return failed("choose_recipient_or_thread");
     const body = input.body === undefined ? null : scalar(input.body);
     if (body === null || body === "") return failed("missing_body");
@@ -821,23 +809,18 @@ function send(input) {
     }
     let source;
     if (threadID !== null && threadID !== "") {
-        const values = input.expected_participants;
-        if (!Array.isArray(values) || !values.length || values.length > 100) return failed("read_thread_before_reply");
-        const handles = values.map(scalar);
-        if (handles.some(handle => handle === null || handle === "") || new Set(handles).size !== handles.length) {
-            return failed("invalid_expected_participants");
-        }
+        const handles = (thread.participants || []).map(person => scalar(person.handle));
         source = `
     set matches to every chat whose id is "${escaped(threadID)}"
     if (count of matches) is not 1 then return "thread_not_found"
     set targetChat to item 1 of matches
-    set expectedHandles to {${handles.map(handle => "\"" + escaped(handle) + "\"").join(", ")}}
+${thread.participants === undefined ? "" : `    set expectedHandles to {${handles.map(handle => "\"" + escaped(handle) + "\"").join(", ")}}
     set actualPeople to participants of targetChat
     if (count of actualPeople) is not (count of expectedHandles) then return "participants_changed"
     repeat with person in actualPeople
         if expectedHandles does not contain ((handle of person) as text) then return "participants_changed"
     end repeat
-    send "${escaped(body)}" to targetChat
+`}    send "${escaped(body)}" to targetChat
     return "sent"
 `;
     } else {

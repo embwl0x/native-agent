@@ -1,39 +1,29 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `ChatStore+SharedInbox.swift` | Shared attachment handoff into the persistent chat queue |
+// Blueprint: | `ChatStore+SharedInbox.swift` | What the user shared from another app and has not gone yet: each a message in the line of the conversation it was shared to |
 
 extension ChatStore {
-    nonisolated static let importedShareIDsKey = "NativeAgentMobile.importedShareIDs.v2"
-    private static let legacyImportedShareIDsKey = "NativeAgentMobile.importedShareIDs"
+    func sendWhatWasShared() async {
+        await restored()
+        importSharedItems()
+        await sharedInboxImportTask?.value
+    }
 
-    func importSharedItems(controls: ChatRuntimeControls) {
-        sharedInboxControls = controls
+    func importSharedItems() {
+        sharedInboxRequested = true
         guard !isSwitchingSession, sharedInboxImportTask == nil, admitChatMutation() else { return }
         let generation = sessionSwitchGeneration
         sharedInboxImportTask = Task { [self] in
-            defer {
-                sharedInboxImportTask = nil
-                sharedInboxReadTask = nil
-                scheduleQueuedSendDrain()
-            }
+            defer { sharedInboxImportTask = nil }
             do {
-                let batch = try await readSharedInbox()
+                let batch = try await Task.detached(priority: .utility) { try SharedChatInbox.readPendingItems() }.value
                 guard generation == sessionSwitchGeneration else { return }
                 if !batch.errors.isEmpty { errorBanner = batch.errors.joined(separator: "\n") }
-                let receiptKey = Self.importedShareIDsKey
-                var receipts = Set(try await storage.read([String].self, key: receiptKey) ?? [])
-                let legacyReceipts = Set(try await storage.read([String].self, key: Self.legacyImportedShareIDsKey) ?? [])
                 for (url, item) in batch.items {
                     guard generation == sessionSwitchGeneration else { return }
                     let id = item.id.uuidString
-                    let retainedReceipt = receipts.contains(id)
-                    if !retainedReceipt {
-                        let queued = queuedSends.first { $0.id == item.id }
-                        if legacyReceipts.contains(id), queued == nil || queued?.pairingFingerprint != item.pairingFingerprint {
-                            errorBanner = "An earlier shared item could not be confirmed in the send queue. Its original file is still waiting."
-                            continue
-                        }
-                        if queued == nil {
+                    if !importedShares.contains(id) {
+                        if outgoingSend(item.id) == nil {
                             guard let pairing = item.pairingFingerprint else {
                                 do {
                                     errorBanner = try await Task.detached(priority: .utility) { try SharedChatInbox.rejectUnbound(url) }.value
@@ -42,54 +32,39 @@ extension ChatStore {
                                 }
                                 continue
                             }
-                            guard enqueueSend(QueuedChatSend(id: item.id, sessionID: selectedSessionID,
-                                text: item.text, controls: controls, attachments: item.attachments,
-                                createdAt: item.createdAt, pairingFingerprint: pairing)) else { return }
+                            guard let row = shared(item, pairing: pairing) else { continue }
+                            guard enqueueSend(row) else { continue }
                         }
-                        let accepted = receipts.union([id])
-                        do {
-                            try await checkpointQueuedSend(item.id, retainingShareIDs: Array(accepted))
-                            receipts = accepted
-                        } catch {
-                            pausedQueueSessionKeys.insert(queueSessionKey(selectedSessionID))
-                            throw error
-                        }
+                        importedShares.append(id)
                     }
-                    if retainedReceipt { try await storage.flush() }
+                    try await checkpoint()
                     do {
                         try await Task.detached(priority: .utility) { try SharedChatInbox.retireTransferred(url) }.value
                     } catch {
                         errorBanner = "Shared item is still waiting: \(error.localizedDescription)"
                         continue
                     }
-                    receipts.remove(id)
-                    let savedReceipts = Array(receipts)
-                    storage.save(key: receiptKey, value: { savedReceipts }) { [weak self] error in
-                        Task { @MainActor in self?.errorBanner = error.localizedDescription }
-                    }
+                    importedShares.removeAll { $0 == id }
                 }
             } catch { errorBanner = "Shared item is still waiting: \(error.localizedDescription)" }
         }
     }
 
-    func readSharedInbox() async throws -> (items: [(URL, SharedChatItem)], errors: [String]) {
-        if let sharedInboxReadTask { return try await sharedInboxReadTask.value }
-        let task = Task.detached(priority: .utility) { try SharedChatInbox.readPendingItems() }
-        sharedInboxReadTask = task
-        do {
-            let batch = try await task.value
-            if batch.items.isEmpty { sharedInboxReadTask = nil }
-            return batch
-        } catch { sharedInboxReadTask = nil; throw error }
-    }
-
-    func scheduleSharedInboxRetry() {
-        guard sharedInboxControls != nil else { return }
-        Task { @MainActor [weak self] in
-            await Task.yield()
-            guard let self, let controls = self.sharedInboxControls,
-                  self.queuedSendsForSelectedSession.count < QueuedChatSend.maxPerSession else { return }
-            self.importSharedItems(controls: controls)
-        }
+    private func shared(_ item: SharedChatItem, pairing: String) -> OutgoingSend? {
+        var controls = ChatRuntimeControls.phone
+        controls.isShare = true
+        var row = OutgoingSend(id: item.id, sessionID: item.place?.sessionID ?? selectedSessionID, text: item.text, handed: item.handed, controls: controls,
+                               attachments: item.files, createdAt: item.createdAt, preparedMessage: item.message,
+                               pairingFingerprint: pairing, reached: item.message == nil ? .waiting : .leaving)
+        guard item.message == nil, let place = item.place, !belongsElsewhere(row), place.sessionID != selectedSessionID,
+              !begunHere.contains(place.sessionID) else { return row }
+        let sessions = iCloudSyncEngine.shared.sessions
+        guard !sessions.isEmpty else { return nil }
+        guard !sessions.contains(where: { $0.id == place.sessionID && $0.archived != true }) else { return row }
+        row.sessionID = selectedSessionID
+        row.stopped = OutgoingStop(cause: .user, detail: """
+            You shared this to \u{201C}\(place.title)\u{201D}, which I can\u{2019}t find in your conversations. Tap Send to put it in this one.
+            """)
+        return row
     }
 }

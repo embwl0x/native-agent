@@ -126,8 +126,8 @@ public enum InlineInteractionDelivery {
                     _ = await interactions.completeIfVerified(id: pair.interaction.id, sessionID: sessionID,
                         expectedRevision: pair.interaction.revision, checkMail: false)
                 }
-                let read = try await interactions.checkedRows(sessionID)
-                guard let card = try await interactions.interaction(id: pair.interaction.id, in: read) else {
+                let saved = try await interactions.savedCard(pair.interaction.id, sessionID: sessionID)
+                guard let card = try saved.card.get() else {
                     throw InlineInteractionCoordinator.ResolveError.notFound
                 }
                 guard !Task.isCancelled else { return }
@@ -139,7 +139,7 @@ public enum InlineInteractionDelivery {
                 let descriptor = await InlineInteractionCoordinator.descriptor(for: card, dataRoot: dataRoot)
                 let needs = InlineCards.model(card, descriptor: descriptor).needsAttention
                 let filed = try await interactions.fileMatter(card, sessionID: sessionID, descriptor: descriptor) {
-                    try await interactions.continuationOrigin(of: card.id, in: read)?.envelope
+                    try saved.origin.get()?.envelope
                 }
                 guard !Task.isCancelled else { return }
                 changed = filed == .born || filed == .refreshed || changed

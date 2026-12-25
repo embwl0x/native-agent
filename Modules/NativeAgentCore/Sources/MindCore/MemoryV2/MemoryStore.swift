@@ -10,7 +10,6 @@ public actor MemoryStore {
     internal var storage: MemoryStorage?
     internal var canonicalDataRoot: URL?
     internal var canonicalAttachmentReady: Task<Void, Never>?
-    internal var userProjectionBinding: URL?
     internal var memoryProjectionsStopped = false
     var actionIndexSource: (@Sendable () async throws -> [String])?
     var actionIndexWatcher: FileChangeWatcher?
@@ -32,7 +31,7 @@ public actor MemoryStore {
             contentHash = row.contentHash
         }
     }
-    private var embeddingRetryItems: [EmbeddingRetryKey: MemoryEmbeddingItem] = [:]
+    private var embeddingRetryVectors: [EmbeddingRetryKey: [Float]] = [:]
     private var embeddingReindexID: UUID?
     var embeddingEpochReconcile: Task<Bool, Never>?
     var embeddingEpochDirty = false
@@ -64,6 +63,15 @@ public actor MemoryStore {
     ) {
         self.embedder = embedder
         self.storage = storage
+        watchContent(of: storage, with: embedder)
+    }
+
+    nonisolated func watchContent(of storage: MemoryStorage, with embedder: any EmbeddingProvider) {
+        storage.passageWriter.withLock {
+            $0 = MemoryStorage.PassageWriter(embedder: embedder) { [weak self] in
+                Task { await self?.requestEmbeddingEpochReconcile() }
+            }
+        }
     }
 
     public func listMemory(kind: String?) async throws -> [MemoryRecord] {
@@ -76,6 +84,12 @@ public actor MemoryStore {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
         return try await storage.listMemoryRecords(kind: nil, standingOnly: true)
+    }
+
+    package func standingPlans(shownTo surface: String) async throws -> [MemoryPlan] {
+        try await ensureCanonicalAttachment()
+        guard let storage else { throw MemoryV2Error.storageUnavailable }
+        return try await storage.standingPlans(shownTo: surface)
     }
 
     public func updateMemory(id: String, update: JSONValue, restating: [MemoryRoot.Telling]? = nil,
@@ -98,7 +112,7 @@ public actor MemoryStore {
         if let newText { newEmbedding = try await residentWriteEmbedding(newText) }
         if let newText, newEmbedding == nil, newText != existing?.text {
             requestEmbeddingEpochReconcile()
-            throw MemoryStorageError.searchFailure("Memory unchanged: the memory search model is not loaded to check new wording against forgotten content.",
+            throw MemoryStorageError.searchFailure("Memory unchanged: the memory search model is not loaded, so the new wording could not be found again.",
                 code: "memory_search_model_not_loaded", instruction: "Read Doctor and repair any reported model load error before rewriting.")
         }
         var patch = MemoryPatch(update: update, embedding: newEmbedding?.vector, epoch: newEmbedding?.epoch)
@@ -156,14 +170,14 @@ public actor MemoryStore {
         try residentEmbeddingEpoch()?.rawValue
     }
 
+    public func passagesSeen(of text: String) -> [String] {
+        let parts = (embedder?.passages(of: text)?.ranges ?? []).map { String(text[$0]).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return parts.isEmpty ? [text] : parts
+    }
+
     public func embedIfWarmWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch? {
         guard let managed = embedder as? ManagedEmbeddingProvider else { return nil }
         return try await managed.embedIfResidentWithEpoch(texts)
-    }
-
-    public func embedItemsIfWarmWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch? {
-        guard let managed = embedder as? ManagedEmbeddingProvider else { return nil }
-        return try await managed.embedItemsIfResidentWithEpoch(texts)
     }
 
     public func managedEmbeddingRuntime() async throws -> ManagedEmbeddingProvider {
@@ -224,9 +238,9 @@ public actor MemoryStore {
         return try await embedder.embedWithEpoch(texts)
     }
 
-    public func embedForDerivedContextItemsWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingItemBatch {
-        guard let embedder else { throw MemoryV2Error.storageUnavailable }
-        return try await embedder.embedItemsWithEpoch(texts)
+    @concurrent public nonisolated func queryPassages(of text: String) async -> [String] {
+        let embedder = await self.embedder
+        return embedder?.queryPassages(of: text) ?? [text]
     }
 
     public func embedQueriesWithEpoch(_ texts: [String]) async throws -> MemoryEmbeddingBatch {
@@ -256,7 +270,7 @@ public actor MemoryStore {
     }
 
     func reindexMemoryEmbeddings(
-        using embedder: any EmbeddingProvider
+        using embedder: any EmbeddingProvider, preparedProbe: MemoryEmbeddingBatch? = nil
     ) async throws -> MemoryEmbeddingEpochActivationReport {
         try await ensureCanonicalAttachment()
         try Task.checkCancellation()
@@ -265,8 +279,8 @@ public actor MemoryStore {
         }
         let invocation = UUID()
         embeddingReindexID = invocation
-        var reusable = embeddingRetryItems
-        embeddingRetryItems = [:]
+        var reusable = embeddingRetryVectors
+        embeddingRetryVectors = [:]
         try Task.checkCancellation()
         let corpus = try await concreteStorage.embeddingCorpusSnapshot()
         try Task.checkCancellation()
@@ -283,7 +297,13 @@ public actor MemoryStore {
         reusable = reusable.filter { liveKeys.contains($0.key) }
 
         if corpus.isEmpty {
-            let probe = try await embedder.embedWithEpoch([MemoryEmbeddingEpoch.activationProbeText])
+            let probe: MemoryEmbeddingBatch
+            if let preparedProbe { probe = preparedProbe }
+            else if let managed = embedder as? ManagedEmbeddingProvider {
+                probe = try await managed.activationProbe(fresh: false)
+            } else {
+                probe = try await embedder.embedWithEpoch([MemoryEmbeddingEpoch.activationProbeText])
+            }
             try Task.checkCancellation()
             guard probe.vectors.count == 1 else {
                 throw MemoryV2Error.underlying("The memory search model did not return its activation probe vector.")
@@ -295,33 +315,25 @@ public actor MemoryStore {
             let missing = corpus.filter {
                 reusable[EmbeddingRetryKey(epoch: providerEpoch, row: $0)] == nil
             }
-            var items = reusable
+            var vectors = reusable
             candidateEpoch = providerEpoch
             for start in stride(from: 0, to: missing.count, by: boundedBatch) {
                 try Task.checkCancellation()
                 let end = min(missing.count, start + boundedBatch)
                 let rows = Array(missing[start..<end])
-                let batch = try await embedder.embedItemsWithEpoch(rows.map(\.content))
+                let batch = try await embedder.embedWithEpoch(rows.map(\.content))
                 try Task.checkCancellation()
-                guard batch.items.count == rows.count else {
-                    throw MemoryV2Error.underlying(
-                        "The memory search model returned \(batch.items.count)/\(rows.count) candidate outcomes."
-                    )
-                }
                 if let candidateEpoch, candidateEpoch != batch.epoch {
                     throw MemoryV2Error.underlying("The memory search model changed vector spaces while building the index.")
                 }
                 candidateEpoch = batch.epoch
-                for (row, item) in zip(rows, batch.items) {
-                    if case .vector(let vector) = item { try VectorMath.requireUsable(vector, dimensions: embedder.dimensions) }
-                    items[EmbeddingRetryKey(epoch: batch.epoch, row: row)] = item
-                }
+                for (row, vector) in zip(rows, batch.vectors) { vectors[EmbeddingRetryKey(epoch: batch.epoch, row: row)] = vector }
             }
             staged = try corpus.map { row in
-                guard let item = items[EmbeddingRetryKey(epoch: providerEpoch, row: row)] else {
+                guard let vector = vectors[EmbeddingRetryKey(epoch: providerEpoch, row: row)] else {
                     throw MemoryV2Error.underlying("A staged memory embedding is missing for \(row.id).")
                 }
-                return MemoryEmbeddingStagedRow(row: row, result: item)
+                return MemoryEmbeddingStagedRow(row: row, vector: vector)
             }
         }
         guard let candidateEpoch else {
@@ -332,19 +344,13 @@ public actor MemoryStore {
             throw MemoryV2Error.underlying("The memory search model changed vector spaces while building the index.")
         }
         do {
-            let report = try await concreteStorage.activateEmbeddingEpoch(candidateEpoch, dimensions: embedder.dimensions, staged: staged,
+            return try await concreteStorage.activateEmbeddingEpoch(candidateEpoch, dimensions: embedder.dimensions, staged: staged,
                 activationProbe: activationProbe)
-            for item in staged {
-                if case .unembeddable(let reason) = item.result {
-                    nativeLog("[memory-epoch] unembeddable %@ %@: %@", item.row.kind.rawValue, item.row.id, reason)
-                }
-            }
-            return report
         } catch let error as MemoryStorageError {
             if case .embeddingActivationInvalid(.corpusDrift, _) = error,
                embeddingReindexID == invocation, !Task.isCancelled {
-                embeddingRetryItems = Dictionary(uniqueKeysWithValues: staged.map {
-                    (EmbeddingRetryKey(epoch: candidateEpoch, row: $0.row), $0.result)
+                embeddingRetryVectors = Dictionary(uniqueKeysWithValues: staged.map {
+                    (EmbeddingRetryKey(epoch: candidateEpoch, row: $0.row), $0.vector)
                 })
             }
             throw error

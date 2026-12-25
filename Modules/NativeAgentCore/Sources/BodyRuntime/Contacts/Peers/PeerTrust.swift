@@ -3,6 +3,7 @@ import NativeAgentCore
 import MindCore
 import PersistenceCore
 import DeskCore
+import SenseCore
 
 // Blueprint: | `PeerTrust.swift` | `PeerTrust` |
 
@@ -179,6 +180,11 @@ public enum PeerTrust {
         if let door = contact(forLane: key, among: peers) { return "peer:" + door.id }
         let named = peers.filter { $0.id == key || $0.name.lowercased() == key }
         return named.count == 1 ? "peer:" + named[0].id : trimmed
+    }
+
+    static func ownerTrustsAll(_ sources: [String], dataRoot: URL) -> Bool {
+        let trust = read(sources, dataRoot: dataRoot)
+        return sources.allSatisfy { trust.ownerTrusts(trust.principal($0)) }
     }
 
     public static func ownerTrusts(_ source: String, dataRoot: URL) -> Bool {

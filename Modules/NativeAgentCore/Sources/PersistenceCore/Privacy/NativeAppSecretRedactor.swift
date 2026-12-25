@@ -4,27 +4,20 @@ import NativeAgentCore
 // Blueprint: | `NativeAppSecretRedactor.swift` | App privacy extends canonical credential redaction. |
 
 public enum NativeAppSecretRedactor {
-    private static let appOnlyPatterns: [(String, NSRegularExpression)] = {
-        let specs: [(String, String, NSRegularExpression.Options)] = [
-            ("TELEGRAM_TOKEN", "\\b(?:bot)?[0-9]{6,12}:[A-Za-z0-9_-]{30,}\\b", [.caseInsensitive]),
-            ("LOCAL_HOME", "(?:/Users|/home)/[^/\\s]+", []),
-        ]
-        return specs.map { kind, pattern, options in
-            guard let re = try? NSRegularExpression(pattern: pattern, options: options) else {
-                preconditionFailure("NativeAppSecretRedactor pattern failed: \(kind)")
-            }
-            return (kind, re)
-        }
-    }()
+    private static let appOnlyPatterns = SecretPatterns([
+        .init("TELEGRAM_TOKEN", #"\b(?:bot)?[0-9]{6,12}:[A-Za-z0-9_-]{30,}\b"#, signs: [[":"]]),
+        .init("LOCAL_HOME", #"(?:/Users|/home)/[^/\s"'`,;:)\]}>]+"#, signs: [["/users/", "/home/"]], options: []),
+    ])
+
+    private static let home = NSHomeDirectory()
 
     private static let memo = TextMemo<String>(byteBound: 16 << 20)
 
     public static func redactText(_ value: String) -> String {
         memo.value(for: value) { text in
             TurnSecretRedactor.redactText(
-                NativeAgentSecretRedactor.redactText(text), patterns: appOnlyPatterns,
-                replacement: NativeAgentSecretRedactor.digestReplacement
-            )
+                NativeAgentSecretRedactor.redactText(text), patterns: appOnlyPatterns
+            ) { kind, value in value == home ? "~" : NativeAgentSecretRedactor.digestReplacement(kind, value) }
         }
     }
 

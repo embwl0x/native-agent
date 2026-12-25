@@ -2,9 +2,10 @@ import SenseCore
 import PersistenceCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import MindCore
 import DeskCore
-// Blueprint: | `AppToolExecutor+Notifications.swift` | Notification and chat post effects and receipts |
+// Blueprint: | `AppToolExecutor+Notifications.swift` | Notification and chat post effects and receipts; a post's file stands after its words and goes with them to every door |
 
 extension AppToolExecutor {
     public static func defaultMobileNotificationSender(
@@ -12,18 +13,14 @@ extension AppToolExecutor {
     ) async throws -> AttentionOutcome {
             let matter = Matter(id: "mobile_notify:" + UUID().uuidString.lowercased(), form: .words,
                 from: userInfo["source"] ?? "mobile_notify", title: note.title, subtitle: note.subtitle, summary: note.message,
-                open: turn.verifiedSessionID.map { "chat:" + $0 })
+                open: SessionConversation.personLink(turn.verifiedSessionID, dataRoot: turn.dataRoot), requested: Unasked.requested("notify.phone", in: turn))
             return try await router.tell(matter, reach: .pinned(.phone, from: nil), turn: turn)
     }
 
 
-    func runMacNotify(input: [String: JSONValue], surface: String, turn: Turn) async throws -> JSONValue {
+    func runMacNotify(input: [String: JSONValue], turn: Turn) async throws -> JSONValue {
         let note = try NotificationDefaults.parseInput(input, toolName: "mac.notify")
-        let result = try await macNotificationSender(note, turn)
-        var obj = result.deliveryFields()
-        obj.merge(Self.notificationEcho(note)) { _, new in new }
-        obj.merge(["tool": .string("mac.notify"), "surface": .string(surface)]) { _, new in new }
-        return .object(obj)
+        return .object(try await macNotificationSender(note, turn).deliveryFields())
     }
 
     public static func mobileNotify(input: [String: JSONValue], surface: String, toolName: String, turn: Turn,
@@ -45,26 +42,7 @@ extension AppToolExecutor {
             .trimmingCharacters(in: .whitespacesAndNewlines), !sessionId.isEmpty {
             userInfo["sessionId"] = sessionId
         }
-        let outcome = try await sender(note, userInfo, turn)
-        var obj = try outcome.phoneDeliveryFields()
-        obj.merge(Self.notificationEcho(note)) { _, new in new }
-        obj.merge([
-            "tool": .string("mobile.notify"),
-            "surface": .string(surface),
-            "screen": .string(screen),
-            "source": .string(source),
-            "urgency": .string(urgency),
-        ]) { _, new in new }
-        return .object(obj)
-    }
-
-    public static func notificationEcho(_ note: NotificationDefaults.Note) -> [String: JSONValue] {
-        var echo: [String: JSONValue] = [
-            "title": .string(NativeAppSecretRedactor.redactText(note.title)),
-            "messagePreview": .string(String(NativeAppSecretRedactor.redactText(note.message).prefix(200))),
-        ]
-        if let subtitle = note.subtitle { echo["subtitle"] = .string(NativeAppSecretRedactor.redactText(subtitle)) }
-        return echo
+        return .object(try await sender(note, userInfo, turn).phoneDeliveryFields())
     }
 
     @MainActor
@@ -87,53 +65,75 @@ extension AppToolExecutor {
         guard !turn.id.isEmpty else {
             throw ChatOrchestrationError.underlying("chat.post requires a current turn. Nothing was posted.")
         }
-        let destination: String
-        if let named = try namedChatPostDestination(input) { destination = named }
-        else { destination = try await Self.personConversation(dataRoot: root) }
+        let named = try namedChatPostDestination(input)
         let message = input["message"]?.scalarText ?? ""
-        var carried: [MultimodalAttachment] = []
-        if input["image"]?.trimmedString != nil || input["path"]?.trimmedString != nil {
-            let admitted = await carriedImage(input: input, turn: turn)
-            guard let file = admitted.file, let attachment = ChatGeneratedImageArtifacts.attachment(file) else {
-                return admitted.refusal ?? Self.failure("not_an_image", "The image could not be carried. Nothing was posted.")
+        var carried: [MultimodalAttachment] = [], carriedKey: String?, left: [String] = []
+        if ["image", "path", "ref"].contains(where: { input[$0]?.trimmedString != nil }) {
+            let admitted = await self.carried(input: input, turn: turn)
+            guard var attachment = admitted.attachment else {
+                return admitted.refusal ?? Self.failure("not_carried", "The file could not be carried. Nothing was posted.")
             }
-            carried = [attachment]
+            attachment.wordsBefore = TranscriptPlace.written(message)
+            (carried, carriedKey, left) = ([attachment], admitted.key, admitted.left)
         }
+        let requested = Unasked.requested("chat.post", in: turn)
+        let key = TurnRunner.proactiveSpeechIdempotencyKey(scope: "chat.post:" + turn.id,
+            content: message + (carriedKey.map { "\n" + $0 } ?? ""))
+        let quietID = AttentionRouter.chatPost + key
+        let notice = try Unasked.notice(at: root, requested: requested)
+        let existing = try await ForPerson.at(root).matter(quietID)
+        if existing != nil || !notice.speaks {
+            if existing == nil {
+                let note = Matter(id: quietID, form: .words, from: "chat.post", title: NotificationDefaults.agentDisplayName(dataRoot: root),
+                    summary: message, artifacts: carried.compactMap(\.path).map(CarriedFile.carried))
+                try await ForPerson.at(root).tell(note, doors: Door.person(thread: nil), steeredBy: turn.steeringStamp(), decided: notice)
+            }
+            return .object(["status": .string("inbox"), "effects": .string(existing == nil ? "occurred" : "none"),
+                            "id": .string(quietID), "posted": .bool(false)])
+        }
+        let destination: String
+        if let named { destination = named }
+        else { destination = try await Self.personConversation(dataRoot: root) }
         let route = try await HumanConversationReader.read(sessionID: destination, dataRoot: root).route
         let telegram = try await HumanConversationReader.read(sessionID: destination, dataRoot: root, surface: "telegram").route
         let result = try await proactiveSpeechClient(root).speakProactively(
             content: message, caller: .reachOut,
-            idempotencyKey: TurnRunner.proactiveSpeechIdempotencyKey(scope: "chat.post:" + turn.id,
-                                                                     content: message + carried.map { "\n" + $0.id }.joined()),
+            idempotencyKey: key,
             sessionId: destination, attachments: carried,
             turn: turn.with(\.envelope, route))
-        let (session, run, duplicate) = switch result {
-        case .posted(let id, let messageRun): (id, messageRun, false)
-        case .duplicate(let id, let messageRun): (id, messageRun, true)
+        let (session, run, messageID, duplicate) = switch result {
+        case .posted(let id, let messageRun, let saved): (id, messageRun, saved, false)
+        case .duplicate(let id, let messageRun, let saved): (id, messageRun, saved, true)
         }
-        let matter = "chat.post:" + run
-        var fields: [String: JSONValue] = ["status": .string("ok"), "effects": .string(duplicate ? "none" : "occurred"),
-            "session_id": .string(session), "run_id": .string(run), "knock_id": .string(matter),
-            "message_facts": MessageFacts.project(id: run, accepted: MessageFacts.evidence("conversation_transcript", run))]
-        if duplicate { fields["duplicate"] = .bool(true) }
-        if let image = carried.first { fields["carried"] = .string(image.name ?? image.id) }
+        let matter = AttentionRouter.chatPost + run
+        let behind = Self.leftBehind(left)
+        var posted = ChatPosted(sessionID: session, runID: run, messageID: messageID, carried: carried.first.map { $0.name ?? $0.id }, leftOut: behind?.named, knockID: matter,
+                                duplicate: duplicate ? true : nil, detail: behind?.words,
+                                messageFacts: MessageFacts.project(id: run, accepted: MessageFacts.evidence("conversation_transcript", run)))
+        var effects = duplicate ? "none" : "occurred"
         do {
             let knock: AttentionOutcome
-            if duplicate {
+            if duplicate, try await ForPerson.at(root).matter(matter) != nil {
                 knock = try await attention().outcome(matter)
             } else {
-                knock = try await attention().tell(Matter(id: matter, form: .words, from: "chat.post",
-                    title: NotificationDefaults.agentDisplayName(dataRoot: root), summary: message,
-                    open: "chat:" + session),
-                    reach: .person(from: AttentionOrigin(replyRoute: (telegram ?? route)?.replyRoute, sessionId: session)), turn: turn)
+                var evidence = [Experience.Ref(source: Matter.messages(session), id: messageID)]
+                if requested, turn[Unasked.Scheduled.self] != nil { evidence.append(.init(source: Unasked.Scheduled.evidence, id: turn.id)) }
+                let note = Matter(id: matter, form: .words, from: "chat.post", title: NotificationDefaults.agentDisplayName(dataRoot: root),
+                                  summary: message, open: "chat:" + session, evidence: evidence,
+                                  artifacts: carried.compactMap(\.path).map(CarriedFile.carried), requested: requested)
+                let reach = AttentionRouter.Reach.person(from: AttentionOrigin(replyRoute: (telegram ?? route)?.replyRoute, sessionId: session))
+                let steeredBy = turn.steeringStamp()
+                try await settle { _ = try await ForPerson.at(root).tell(note, doors: AttentionRouter.doors(reach), steeredBy: steeredBy, decided: notice) }
+                knock = try await attention().tell(note, reach: reach, turn: turn)
+                effects = "occurred"
             }
-            fields["knock"] = .string(knock.deliveryProjection.rawValue)
-            fields["destinations"] = .object(knock.destinationFields)
+            posted.knock = knock.knockWords
+            posted.destinations = knock.destinationFields.compactMapValues(\.stringValue)
         } catch {
-            fields["knock"] = .string(duplicate ? "unknown" : "failed")
-            fields["knock_error"] = .string(error.localizedDescription)
+            posted.knock = duplicate ? "unknown" : "failed"
+            posted.knockError = error.localizedDescription
         }
-        return .object(fields)
+        return try posted.answer(status: "ok", ["effects": .string(effects)])
     }
 
     static func personConversation(dataRoot root: URL) async throws -> String {
@@ -151,7 +151,7 @@ extension AppToolExecutor {
         } else {
             session = UUID().uuidString
             try await ChatSessionIndexFile.ensureSession(id: session, title: "New Chat", source: "app", sourceKey: "app", kind: .direct,
-                                                        dataRoot: root, context: "chat.post")
+                                                        dataRoot: root)
         }
         let opened = try await ConversationAnchor.publish(sessionId: session, source: "app", conversationKind: .direct, dataRoot: root,
                                                          onlyWhenNone: true)

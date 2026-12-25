@@ -1,9 +1,12 @@
-NativeAgent is the iPhone and iPad companion for your NativeAgent on Mac.
+Take a conversation from your Mac to your iPhone or iPad. Open a checklist, select one line and ask about it aloud. The agent on your Mac answers in the same chat.
 
-Continue conversations, review activity, manage approvals, inspect memories,
-use Table, and stay connected to your agent away from the Mac. Communication
-between the companion and its paired Mac uses authenticated Apple iCloud
-transport, while the Mac remains the authority for tools, trust, and actions.
+You need NativeAgent 0.6.31 on an Apple silicon Mac with macOS 26 or later, plus iOS 26 or iPadOS 26 or later. Sign in to iCloud with the same Apple Account on both devices. Keep the Mac awake and online with NativeAgent open for replies and actions.
 
-NativeAgent requires a compatible NativeAgent installation on a Mac signed in
-to the same iCloud account.
+On the Mac, connect ChatGPT, Claude, xAI Grok or a supported API key with access to a Chat model. Provider charges may apply. You don’t need a separate NativeAgent account.
+
+• Search messages and attachment names already on your device, even offline.
+• Hold the voice key for one question or tap to keep talking. Speech recognition runs on your device in supported languages. Spoken replies use the Apple voice selected on your Mac when installed on this device.
+• Share a link, photo or file from another app. Check the conversation shown, add a note and tap Send.
+• See what needs your decision and answer approval requests from chat. The Mac checks your choices against the access you’ve allowed.
+
+Getting started on your phone? Choose “Send the Mac app to your Mac” to share the download link. Open NativeAgent on both devices. If asked to pair, compare the codes and choose Pair on your Mac only if they match.

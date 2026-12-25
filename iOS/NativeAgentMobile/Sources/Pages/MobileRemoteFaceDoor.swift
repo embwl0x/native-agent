@@ -8,7 +8,7 @@ import NativeAgentShared
         return ClosureFaceDoor(open: open, cancellationLabel: "Cancel waiting", waitingOn: "your Mac", read: { request in
             try await sync.faceRead(.init(id: request.id, subject: .pageItem(page: page, item: request.key),
                                          expectedCall: request.expectedCall, textOnly: true))
-        }, pageRead: { try await sync.faceReadFace(page: page, request: $0) }, releaseFace: { request in
+        }, pageRead: { try await sync.faceReadFace(page: page, request: $0).reachable }, releaseFace: { request in
             do { try await sync.releaseFaceRead(page: page, request: request) }
             catch { sync.syncError = "The Mac page demand could not be released: " + TurnSecretRedactor.redactDisplayText(error.localizedDescription) }
         }, scope: { item in make(page: page + "/" + item, open: open) },

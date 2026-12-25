@@ -12,6 +12,9 @@ public final class OpenAITransport: HTTPProviderProfile, LLMTransport {
 
     let session = ProviderHTTP.session
     private let endpoint: Result<URL, Error>
+    var address: URL? { try? endpoint.get() }
+    public var requiresNetworkPath: Bool { ProviderWire.requiresNetworkPath(address) }
+    public func openConnection() async { await connect() }
     private let apiKeyOverride: String?
     private let dataRootOverride: URL?
     public let telemetry: LLMCallTraceRecorder
@@ -109,7 +112,7 @@ public final class OpenAITransport: HTTPProviderProfile, LLMTransport {
         if providerId == "openai" {
             try OpenAIExecutionControls.applyChatCompletionsControls(to: &body, model: model, call: call, dataRoot: credentialRoot)
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        req.httpBody = try WireBody.encode(body)
         return ChatCompletionsWire(request: req, label: providerLabel, model: model, profile: self, call: call)
     }
 
@@ -138,7 +141,7 @@ public final class OpenAITransport: HTTPProviderProfile, LLMTransport {
             supportedEfforts: row?.supportedReasoningEfforts ?? [], supportsFast: row?.supportsFast ?? false, call: call
         )
         body["prompt_cache_options"] = ["ttl": "30m"]
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        req.httpBody = try WireBody.encode(body)
         return req
     }
 
@@ -152,16 +155,10 @@ public final class OpenAITransport: HTTPProviderProfile, LLMTransport {
 
     static func applyTools(to body: inout [String: Any], tools: [LLMToolSchema]?) throws {
         guard let tools, !tools.isEmpty else { return }
-        body["tools"] = try tools.map { schema in
-            _ = try schema.checkedParameters()
-            return [
-                "type": "function",
-                "function": [
-                    "name": schema.name,
-                    "description": schema.description,
-                    "parameters": try JSONSerialization.jsonObject(with: schema.parametersJSON),
-                ],
-            ]
+        body["tools"] = try tools.map { schema -> [String: Any] in
+            let parameters = try checkedProviderJSONObject(schema.parametersJSON, owner: "Tool schema \(schema.name)")
+            let function: [String: Any] = ["name": schema.name, "description": schema.description, "parameters": parameters]
+            return ["type": "function", "function": function]
         }
         body["tool_choice"] = "auto"
         body["parallel_tool_calls"] = true

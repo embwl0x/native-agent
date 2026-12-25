@@ -10,7 +10,7 @@ public actor MindStream: AttentionStream {
     let engine: NativeAgentEngine.Reference
     let completionSender: any AgentBridgeCompletionSending
     var cognition: NativeCognitionRuntime?
-    var returning: [String: Bool] = [:]
+    var returning: [String: ReturnPass] = [:]
     var thinking = false
     var thoughtOffered = false
     var thoughts: [(attended: Attended, done: CheckedContinuation<Void, Never>?)] = []
@@ -19,6 +19,8 @@ public actor MindStream: AttentionStream {
     var nightWork: (@Sendable (Attended) async -> Void)?
     var work: [UUID: Task<Void, Never>] = [:]
     var closed = false
+    var seated = 0
+    var waitingForSeat: [ScopedWaiter] = []
 
     init(dataRoot: URL, engine: NativeAgentEngine.Reference, completionSender: any AgentBridgeCompletionSending) {
         self.dataRoot = dataRoot

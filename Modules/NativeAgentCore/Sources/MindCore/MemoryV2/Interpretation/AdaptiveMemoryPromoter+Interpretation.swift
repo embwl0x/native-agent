@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `AdaptiveMemoryPromoter+Interpretation.swift` | Interpret each checked moment with eligible pins, corrections and recall |
+// Blueprint: | `AdaptiveMemoryPromoter+Interpretation.swift` | Interpret each checked moment, giving way while a user is waiting, with eligible pins, corrections and recall |
 extension AdaptiveMemoryPromoter {
     func interpretMemoryManager(
         memory: MemoryStore,
@@ -22,6 +22,8 @@ extension AdaptiveMemoryPromoter {
         retryJudgment: Bool = false,
         promiseMatchingHeld: Bool = false
     ) async -> AdaptiveMemoryObservation {
+        do { try await UserWaiting.shared.giveWay(.memoryReading, serving: .upkeep) }
+        catch { return Self.empty(.skipped) }
         let liveRoot: URL? = if held { nil } else { await memory.owningDataRoot() }
         guard let momentDoor = door, let moment = await momentDoor.moment(momentID), let recordedTurn = moment.input?.turn,
               moment.state != .lived, moment.state != .refused else { return Self.empty(.unavailable) }
@@ -32,7 +34,9 @@ extension AdaptiveMemoryPromoter {
             }
             return await replayRecorded(moment, turn: recordedTurn, dataRoot: momentDoor.dataRoot, memory: memory, meaning: meaning)
         }
-        let speaker = Self.recordedPeerSpeaker(recordedTurn)
+        let speaker = Self.otherSpeaker(recordedTurn.attribution, standing: recordedTurn.standingAgentName,
+            envelope: TurnEnvelope.fromPersistedMetadata(recordedTurn.envelope), surface: recordedTurn.surface,
+            words: recordedTurn.user, attested: recordedTurn.userSpeakerAttested == true)
         if !held {
             guard speaker == nil, recordedTurn.standingAgentName == nil, let liveRoot, self.memory === memory,
                   SessionConversation.kind(sessionId, dataRoot: liveRoot, includingArchived: true)?.isPersonConversation == true else {
@@ -53,14 +57,10 @@ extension AdaptiveMemoryPromoter {
         if let ended = await readShareAndContext(run) { return ended }
         if let ended = await readSpeakerAndPolicy(run) { return ended }
         if let ended = await readStandingFacts(run) { return ended }
+        await readShown(run)
         if let ended = await judge(run) { return ended }
         if let ended = await recordMeaning(run) { return ended }
         return await applyMeaning(run)
-    }
-
-    private static func recordedPeerSpeaker(_ recorded: CognitiveMomentTurn) -> String? {
-        peerSpeaker(recorded.standingAgentName, recorded.user, envelope: TurnEnvelope.fromPersistedMetadata(recorded.envelope),
-            userAttested: recorded.userSpeakerAttested == true)
     }
 
     private static func empty(_ status: MemorySemanticExtractionStatus) -> AdaptiveMemoryObservation {
@@ -103,6 +103,7 @@ extension AdaptiveMemoryPromoter {
         var replyDelivered = false
         var callerReply: String?
         var openMoments: [DeskItem] = []
+        var openMomentsUnavailable: String?
         var deskBasis: OwedBasis?
         var context: AfterTurnContext?
         var factsOnly: Bool!
@@ -113,13 +114,13 @@ extension AdaptiveMemoryPromoter {
         var factsEnabled = false
         var existing: [MemoryManagerExistingMemory] = []
         var standing = 0
+        var recalled: AskedRecall?
         var memoryBasis: OwedBasis?
         var pendingRows: [ProposalRecord] = []
         var factsReadable = true
         var blockedJudgments: [AfterTurnPart: String] = [:]
-        var pending: [String]!
         var interpretation: AfterTurnInterpretation?
-        var newJudgment: AfterTurnInterpretation?
+        var newJudgment: (AfterTurnInterpretation, String)?
         var decisions: [MemoryManagerDecision] = []
         var applicationFailed = false
         var staged: [ProposalRecord] = []
@@ -160,7 +161,7 @@ extension AdaptiveMemoryPromoter {
         }
 
         var judgmentRejections: [AfterTurnPart: String] { retryJudgment ? storedMeaning?.rejections ?? [:] : [:] }
-        var judging: Bool { AfterTurnPart.allCases.contains(where: judges) }
+        var judging: Bool { AfterTurnPart.judged.contains(where: judges) }
 
         func judges(_ part: AfterTurnPart) -> Bool {
             (storedMeaning == nil || judgmentRejections[part] != nil) && blockedJudgments[part] == nil
@@ -178,6 +179,7 @@ extension AdaptiveMemoryPromoter {
         func told(fromReply reply: Bool) -> MemoryRoot.Telling {
             let incoming: (key: String, trusted: Bool) = self.incoming
             if reply || incoming.key == "self" { return MemoryRoot.Telling(how: .noticed) }
+            if let author = moment.input?.turn?.attribution { return author.telling(dataRoot: momentDoor.dataRoot) }
             if incoming.key == CognitiveCare.ownerKey { return MemoryDataProvenance.toldByPerson(dataRoot: momentDoor.dataRoot) }
             return MemoryRoot.Telling(how: .told, by: PeerDataTaint.sourceName(momentDoor.dataRoot, incoming.key) ?? incoming.key)
         }
@@ -239,12 +241,19 @@ extension AdaptiveMemoryPromoter {
             }
         }
         var openMoments: [DeskItem] = []
-        if run.judges(.settled) || run.judges(.promises),
-           !personWords.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !completedActs.isEmpty || replyDelivered {
+        var openMomentsUnavailable: String? = "Not read: no part asked for here judges them."
+        if run.judges(.settled) || run.judges(.promises) {
             run.deskBasis = await beforeJudgment(run, .desk)
             do {
-                openMoments = try await DeskStore(dataRoot: momentDoor.dataRoot).liveState().items
-                    .filter { MyQueue.entry($0) != nil }
+                let items = try await DeskStore(dataRoot: momentDoor.dataRoot).liveState().items
+                if (run.careWake || recordedShare == .settlement), completedActsUnavailable == nil {
+                    openMoments = completedActs.isEmpty ? [] : items.filter { MemoryManagerAct.canSettle($0, with: completedActs) }
+                } else if !run.careWake, recordedShare == .whole, run.judges(.promises), !assistant.isEmpty {
+                    openMoments = items.filter(MyQueue.carries)
+                } else {
+                    openMoments = items.filter { MyQueue.entry($0) != nil }
+                }
+                openMomentsUnavailable = nil
             } catch {
                 if Self.isCancellation(error) || recordedShare == .settlement && run.storedMeaning == nil {
                     let cancelled = Self.isCancellation(error)
@@ -256,6 +265,7 @@ extension AdaptiveMemoryPromoter {
                             recovery: "Open moments could not be read; settlement remains owed: " + error.localizedDescription,
                             model: nil, surface: surface)))
                 }
+                openMomentsUnavailable = error.localizedDescription
                 for part in [AfterTurnPart.promises, .settled] {
                     run.blockJudgment(part, because: "Open moments could not be read: " + error.localizedDescription)
                 }
@@ -268,6 +278,7 @@ extension AdaptiveMemoryPromoter {
         run.personWords = personWords
         run.replyDelivered = replyDelivered
         run.openMoments = openMoments
+        run.openMomentsUnavailable = openMomentsUnavailable
         return nil
     }
 
@@ -298,10 +309,10 @@ extension AdaptiveMemoryPromoter {
                 let words = "The recorded moment has no matching turn origin; repair that row."
                 for part in contextParts { run.blockJudgment(part, because: words) }
                 run.factsReadable = false
-                oweRecoveryRepair(momentID, cause: words, door: momentDoor)
+                stillOwed(momentID, words)
                 return nil
             }
-            let requested = Set(AfterTurnPart.allCases.filter(run.judges))
+            let requested = Set(AfterTurnPart.judged.filter(run.judges))
             do {
                 do {
                     run.context = try await momentDoor.prepare(momentID, origin, assistant, requested)
@@ -317,7 +328,7 @@ extension AdaptiveMemoryPromoter {
                 }
                 for part in contextParts { run.blockJudgment(part, because: error.localizedDescription) }
                 run.factsReadable = false
-                oweRecoveryRepair(momentID, cause: error.localizedDescription, door: momentDoor)
+                stillOwed(momentID, error.localizedDescription)
             }
         }
         return nil
@@ -328,22 +339,31 @@ extension AdaptiveMemoryPromoter {
         let share = run.recordedShare, assistant: String = run.assistant
         let settlement = share == .settlement, sessionId = run.sessionId, momentDoor = run.momentDoor
         let source = context?.event.sourceClass ?? run.moment.input?.deferred?.event.sourceClass
-        let author = MemoryDataProvenance.author(surface: surface, peer: speaker != nil || source == .imported)
+        let attribution = run.moment.input?.turn?.attribution
+        let other = attribution.map { $0.speaker != .owner } ?? (speaker != nil || source == .imported)
+        let author = MemoryDataProvenance.author(surface: surface, peer: other)
         let isPeer = author != "user"
-        if run.judging || (run.unsettled(.memories) && run.storedMeaning?.memories != nil) {
+        if !isPeer, run.judging || (run.unsettled(.memories) && run.storedMeaning?.memories != nil) {
             do { run.originalHumanName = try personName?() }
             catch {
                 if Self.isCancellation(error) { return Self.empty(.deferred) }
                 let words = "The user's saved profile could not be read: " + error.localizedDescription
                 run.blockJudgment(.memories, because: words)
                 run.factsReadable = false
-                oweRecoveryRepair(momentID, cause: words, door: momentDoor)
+                stillOwed(momentID, words)
             }
         }
-        let fromReply = author == "app" || careWake || settlement
-        let incoming = fromReply ? (key: "self", trusted: false)
-            : Self.incomingSpeaker(isPeer: isPeer, speaker: speaker, envelope: TurnEnvelope.fromPersistedMetadata(run.moment.input?.turn?.envelope),
-                                   sessionId: sessionId, dataRoot: momentDoor.dataRoot)
+        let fromReply = author == "app" || attribution?.speakerKey == "self" || careWake || settlement
+        let incoming: (key: String, trusted: Bool)
+        if fromReply {
+            incoming = ("self", false)
+        } else if let attribution {
+            let key = attribution.speakerKey
+            incoming = (key, attribution.trustedSpeaker(PeerDataTaint.ownerTrusts(momentDoor.dataRoot, key)))
+        } else {
+            incoming = Self.unattributedSpeaker(isPeer: isPeer, speaker: speaker,
+                envelope: TurnEnvelope.fromPersistedMetadata(run.moment.input?.turn?.envelope), sessionId: sessionId, dataRoot: momentDoor.dataRoot)
+        }
         var factsEnabled = false
         if share == .whole, !careWake, !assistant.isEmpty, run.unsettled(.memories), run.factsReadable {
             let authorityBasis = await beforeJudgment(run, .trust)
@@ -378,40 +398,36 @@ extension AdaptiveMemoryPromoter {
             do {
                 let appPrompt = run.fromReply == true
                 let recorded = run.moment.input?.turn
+                let attribution = recorded?.attribution
                 let principal = appPrompt ? nil : recorded?.originPrincipal
+                let owner = !appPrompt && !run.isPeer && (attribution.map { $0.speaker == .owner } ?? (principal == "person"))
                 let envelope = TurnEnvelope.fromPersistedMetadata(recorded?.envelope)
                 let admission = run.moment.input?.deferred
                 let admittedLive = admission?.admittedLive ?? (admission?.outcomeKey != nil)
                 let anchor: String?
-                if principal == "person", run.isPeer == false, run.personWords.trimmedNonEmpty != nil, user.count < 240,
+                if owner, run.personWords.trimmedNonEmpty != nil, user.count < 240,
                    !PeerTurnEffectPolicy.isPeerBridge(surface: surface), admittedLive,
                    let caring = run.context?.caring, !caring.relayed, caring.session == run.sessionId,
                    let prior = caring.context.last?.text.trimmedNonEmpty {
                     anchor = String(TurnSecretRedactor.redactText(prior).prefix(240))
                 } else { anchor = nil }
-                let replyToPerson = run.replyDelivered && principal == "person" && run.isPeer == false
+                let replyToPerson = run.replyDelivered && owner
                 let replyToContact: String?
-                if let route = envelope?.deliveryRoute, route.surface == "caller-result",
+                if attribution == nil, let route = envelope?.deliveryRoute, route.surface == "caller-result",
                    let id = route.destinationId, UUID(uuidString: id) != nil {
                     replyToContact = PeerDataTaint.sourceName(momentDoor.dataRoot, "peer:" + id)?.trimmedNonEmpty
                 } else { replyToContact = nil }
                 let query = MemoryV2RecallRequest(text: "\(user)\n\(assistant)", topK: MemoryManagerLane.recallTopK, surface: surface)
                 let recalled = try await memory.recall(query, recordingUsage: false) { names in
                     let speaker: String?
-                    switch MemoryManagerRequest.Origin(recordedPrincipal: principal) {
-                    case .person: speaker = envelope?.otherSender == nil ? names.user : nil
-                    case .agent: speaker = names.agent
-                    case .peer:
-                        let source = principal.map { String($0.dropFirst("agent:".count)) }
-                        let contact: String?
-                        if source == "agent" || source == "peer" {
-                            contact = envelope?.agent == "peer" ? envelope?.verifiedUserId.map { "peer:" + $0 } : nil
-                        } else { contact = source }
-                        speaker = contact.flatMap { PeerDataTaint.sourceName(momentDoor.dataRoot, $0)?.trimmedNonEmpty }
-                    case nil: speaker = nil
+                    if let attribution {
+                        speaker = attribution.speakerName(dataRoot: momentDoor.dataRoot, user: names.user, agent: names.agent)
+                    } else {
+                        speaker = Self.unattributedName(principal: principal, envelope: envelope, names: names, dataRoot: momentDoor.dataRoot)
                     }
+                    let addressed = replyToPerson ? names.user : (attribution?.observationSource == .imported ? speaker : replyToContact)
                     let incoming = MemoryRecallQueryExpansion.rewrite(user, speaker: speaker, addressee: appPrompt ? nil : names.agent)
-                    let reply = MemoryRecallQueryExpansion.rewrite(assistant, speaker: names.agent, addressee: replyToPerson ? names.user : replyToContact)
+                    let reply = MemoryRecallQueryExpansion.rewrite(assistant, speaker: names.agent, addressee: addressed)
                     guard incoming != nil || reply != nil || anchor != nil else { return nil }
                     return ([incoming ?? user] + (anchor.map { [$0] } ?? []) + [reply ?? assistant]).joined(separator: "\n")
                 }.scored.map {
@@ -438,7 +454,11 @@ extension AdaptiveMemoryPromoter {
                         correctionSubject: record.extras?.objectValue?["correction_subject"]?.stringValue, kind: record.memoryKind)
                 }
                 standing = existing.count
-                for row in recalled where !existing.contains(where: { $0.id == row.id }) { existing.append(row) }
+                let plans = owner
+                    ? try await memory.standingPlans(shownTo: surface).prefix(MemoryManagerLane.planCap).map {
+                        MemoryManagerExistingMemory(id: $0.id, content: $0.statement, kind: "schedule")
+                    } : []
+                for row in plans + recalled where !existing.contains(where: { $0.id == row.id }) { existing.append(row) }
                 pendingRows = Array(try await memory.listProposals(status: "pending").lazy.filter {
                     !MemoryMoments.isMoment($0.metadata) && MemoryRecordDisclosurePolicy.classify(personaID: $0.personaId,
                         status: "active", lifecycle: nil, tags: nil, metadata: $0.metadata)?.permits(surface: surface, personaID: nil) == true
@@ -451,7 +471,6 @@ extension AdaptiveMemoryPromoter {
                 nativeLog("MemoryV2: fact lane held this turn, the memory store could not be read: \(error.localizedDescription)")
             }
         }
-        let pending: [String] = pendingRows.map(\.content)
         if let error = factsFailure {
             let words = "Existing memories could not be read: " + error.localizedDescription
             if Self.isCancellation(error) {
@@ -459,26 +478,38 @@ extension AdaptiveMemoryPromoter {
                 return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .failed, failure: failure))
             }
             run.blockJudgment(.memories, because: words)
-            oweRecoveryRepair(momentID, cause: words, door: momentDoor)
+            stillOwed(momentID, words)
         }
         run.existing = existing
         run.standing = standing
         run.pendingRows = pendingRows
-        run.pending = pending
         return nil
     }
 
+    private func readShown(_ run: MemoryInterpretationRun) async {
+        guard run.judging, run.recordedShare == .whole, !run.careWake, run.storedMeaning?.recalled == nil,
+              let shown = run.moment.input?.turn?.recalled else { return }
+        do {
+            run.recalled = AskedRecall(shown, standing: try await run.momentDoor.stillShown(shown.memories, run.surface))
+        } catch {
+            nativeLog("MemoryV2: what recall showed moment %@ could not be read again, so its use is not judged: %@",
+                run.momentID, error.localizedDescription)
+        }
+    }
+
     private func judge(_ run: MemoryInterpretationRun) async -> AdaptiveMemoryObservation? {
+        run.interpretation = run.storedMeaning
+        guard run.judging else { return nil }
         let user: String = run.user, assistant: String = run.assistant, existing = run.existing, standing = run.standing
         let pendingRows = run.pendingRows, fromReply: Bool = run.fromReply, speaker = run.speaker
         let originalHumanName = run.originalHumanName, standingAgent = run.standingAgent, origin = run.origin
         let personWords: String = run.personWords, openMoments = run.openMoments, completedActs = run.completedActs
         let completedActsUnavailable = run.completedActsUnavailable, replyDelivered = run.replyDelivered
         let settlement = run.recordedShare == .settlement, storedMeaning = run.storedMeaning, momentID = run.momentID
-        let momentDoor = run.momentDoor, surface = run.surface, context = run.context, factsEnabled = run.factsEnabled
+        let surface = run.surface, context = run.context, factsEnabled = run.factsEnabled
         let factsReadable = run.factsReadable, turn = run.turn, held = run.held, sessionId = run.sessionId
         let recorded = run.moment.input?.turn
-        let personReplyAt = replyDelivered && !fromReply && !run.isPeer && recorded?.originPrincipal == "person"
+        let personReplyAt = replyDelivered && !fromReply && !run.isPeer && recorded.map(Self.personSpoke) == true
             ? recorded?.repliedAt : nil
         let request = MemoryManagerRequest(
             userMessage: user,
@@ -486,18 +517,16 @@ extension AdaptiveMemoryPromoter {
             existing: existing,
             standing: standing,
             pendingTargets: pendingRows.map { MemoryManagerExistingMemory(id: $0.id, content: $0.content) },
-            personName: fromReply ? "NativeAgent" : speaker ?? originalHumanName,
+            personName: fromReply ? "NativeAgent" : recorded?.attribution?.personLabel ?? speaker ?? originalHumanName,
             standingAgent: standingAgent, appAuthored: fromReply, took: origin?.took,
             occurredAt: origin?.occurredAt,
-            personWords: personWords, openMoments: openMoments, completedActs: completedActs,
+            personWords: personWords, openMoments: openMoments, openMomentsUnavailable: run.openMomentsUnavailable,
+            priorSettlements: storedMeaning?.settled ?? [], completedActs: completedActs,
             completedActsUnavailable: completedActsUnavailable, replyDelivered: replyDelivered, callerReply: run.callerReply, settlesOnly: settlement,
             personReplyAt: personReplyAt, origin: MemoryManagerRequest.Origin(recordedPrincipal: recorded?.originPrincipal),
             attribution: recorded?.attribution, turnId: recorded?.turnId, careWake: run.careWake, judgmentRejections: run.judgmentRejections,
-            blockedJudgments: run.blockedJudgments
+            blockedJudgments: run.blockedJudgments, recalled: run.recalled
         )
-        run.interpretation = storedMeaning
-        guard run.judging else { return nil }
-        let interpretation: AfterTurnInterpretation
         let admitted: Result<(admission: ModelAdmission, key: String), any Error>
         do { admitted = .success(try await judgmentRoute()) } catch { admitted = .failure(error) }
         let routeKey = try? admitted.get().key
@@ -506,7 +535,7 @@ extension AdaptiveMemoryPromoter {
         do {
             guard let memoryManager else {
                 let words = "The memory judgment owner is unavailable."
-                oweRecoveryRepair(momentID, cause: words, door: momentDoor)
+                stillOwed(momentID, words)
                 if storedMeaning != nil { return nil }
                 return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .failed,
                     failure: AfterTurnMemoryFailure(reason: .provider, recovery: words, model: nil, surface: surface)))
@@ -517,8 +546,8 @@ extension AdaptiveMemoryPromoter {
                 call: LLMCall(turn: turn, surface: surface, purpose: held ? "memory_held" : "memory_interpret")) else {
                 throw AfterTurnMemoryFailure(reason: .missingSections, recovery: "The judgment returned no usable section.", model: nil, surface: surface)
             }
-            await answered(momentID, route: route.key, door: momentDoor)
-            interpretation = MemoryManagerLane.resolvingTargets(judged, request: request)
+            let resolved = MemoryManagerLane.resolvingTargets(judged, request: request)
+            run.newJudgment = (await Self.reviewedResults(resolved, door: run.momentDoor, surface: surface), route.key)
             if let faults = judged.careFaults, !faults.isEmpty {
                 Self.whyInterpretation(turn: turn.id, session: sessionId, surface: surface,
                     route: TurnEnvelope.current(turn: turn, surface: surface).replyRoute,
@@ -582,26 +611,23 @@ extension AdaptiveMemoryPromoter {
                 recovery: "Check the selected memory model in Settings; the turn stays owed until its failed dependency changes.",
                 model: nil, surface: surface)
             if reason != .cancelled, failure.reason != .cancelled {
-                let shape = [AfterTurnMemoryFailure.Reason.invalidJSON, .missingSections,
-                             .invalidCaring, .invalidAffect, .invalidMemories, .invalidCares]
-                    .contains(failure.reason)
+                let shape = failure.reason.isJudgmentRejection
                 await waitForChange(momentID, since: shape ? judgmentBasis : attemptBasis,
                     cause: shape ? .judgment : .provider, words: failure.localizedDescription)
             }
             return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [],
                 semanticStatus: failure.reason == .deadline ? .timedOut : .failed, failure: failure))
         }
-        run.newJudgment = interpretation
         return nil
     }
 
     private func recordMeaning(_ run: MemoryInterpretationRun) async -> AdaptiveMemoryObservation? {
         let momentDoor = run.momentDoor
         let momentID = run.momentID, moment = run.moment, surface = run.surface
-        if let interpretation = run.newJudgment {
+        if let (interpretation, route) = run.newJudgment {
             let recorded = await settle {
                 guard let meaning = Self.encodedMeaning(interpretation) else { return false }
-                return await momentDoor.meant(momentID, meaning)
+                return await momentDoor.meant(momentID, meaning, route)
             }
             if recorded {
                 run.interpretation = await momentDoor.moment(momentID)?.meaning.flatMap(Self.decodedMeaning)
@@ -610,11 +636,11 @@ extension AdaptiveMemoryPromoter {
                 }
             } else {
                 do {
-                    var saved = try checkpoint(await momentDoor.moment(momentID) ?? moment)
+                    var saved = checkpoint(await momentDoor.moment(momentID) ?? moment)
                     saved.judgment = interpretation
                     saved.wait = nil
-                    try await keepCheckpoint(momentID, saved, door: momentDoor)
-                } catch { oweRecoveryRepair(momentID, cause: error.localizedDescription, door: momentDoor) }
+                    try await keepCheckpoint(momentID, saved, door: momentDoor, answered: route)
+                } catch { stillOwed(momentID, error.localizedDescription) }
                 let failure = AfterTurnMemoryFailure(reason: .provider,
                     recovery: "The journal could not record this interpretation; its retained judgment retries on the next drain without a model call.",
                     model: interpretation.model, surface: surface)
@@ -646,7 +672,23 @@ extension AdaptiveMemoryPromoter {
             subject: subject, kind: "reflection", row: row, once: "reflection|" + run.moment.life + "|" + run.momentID)], durable: true)
     }
 
-    static func incomingSpeaker(isPeer: Bool, speaker: String?, envelope: TurnEnvelope?, sessionId: String,
+    private static func unattributedName(principal: String?, envelope: TurnEnvelope?, names: MemoryRecallQueryExpansion.Names,
+                                         dataRoot: URL) -> String? {
+        switch MemoryManagerRequest.Origin(recordedPrincipal: principal) {
+        case .person: return envelope?.otherSender == nil ? names.user : nil
+        case .agent: return names.agent
+        case .peer:
+            let source = principal.map { String($0.dropFirst("agent:".count)) }
+            let contact: String?
+            if source == "agent" || source == "peer" {
+                contact = envelope?.agent == "peer" ? envelope?.verifiedUserId.map { "peer:" + $0 } : nil
+            } else { contact = source }
+            return contact.flatMap { PeerDataTaint.sourceName(dataRoot, $0)?.trimmedNonEmpty }
+        case nil: return nil
+        }
+    }
+
+    private static func unattributedSpeaker(isPeer: Bool, speaker: String?, envelope: TurnEnvelope?, sessionId: String,
                                 dataRoot: URL) -> (key: String, trusted: Bool) {
         if let sender = envelope?.otherSender { return (sender, false) }
         guard isPeer else { return (CognitiveCare.ownerKey, true) }

@@ -55,7 +55,7 @@ extension AgentJobs {
             }
             let definitions = BotDefinitionStore(dataRoot: dataRoot)
             let bot: BotDefinition
-            do { bot = try definitions.get(botReference(named, definitions: definitions, dataRoot: dataRoot)) }
+            do { bot = try botReference(named, definitions: definitions, dataRoot: dataRoot) }
             catch { throw ShapeRefusal(reason: "unknown_helper", detail: error.localizedDescription + " Nothing was started.", path: "as") }
             guard bot.deleted != true else {
                 throw ShapeRefusal(reason: "unknown_helper", detail: "\(bot.name) was deleted; bot.list names the helpers you have. Nothing was started.", path: "as")
@@ -70,7 +70,7 @@ extension AgentJobs {
                         """, path: "as")
                 }
             }
-            shape.helper = .init(id: bot.id, name: bot.name)
+            shape.helper = .init(id: bot.id, name: bot.name, version: bot.briefVersion)
         } else if !pin.isEmpty {
             guard let model = given("model"), let effort = given("effort") else {
                 throw ShapeRefusal(reason: "invalid_args", detail: """
@@ -116,7 +116,7 @@ extension AgentJobs {
             }
             guard !steered else {
                 throw ShapeRefusal(reason: "steered_turn", detail: """
-                    Another agent's words reach this turn, so a line cannot start with this conversation; put what it needs in the brief. \
+                    An agent the user has not trusted steers this turn, so a line cannot start with this conversation; put what it needs in the brief. \
                     Nothing was started.
                     """, path: "from")
             }
@@ -133,8 +133,7 @@ extension AgentJobs {
             }
             let admitted: (boundary: String, withheld: [String])?
             do {
-                let reader = SessionHistoryReader(dataRoot: dataRoot)
-                admitted = try await reader.admittedPrefix(transcript: reader.transcriptBytes(forSessionId: session).bytes)
+                admitted = try await SessionHistoryReader(dataRoot: dataRoot).standing(session).value?.admitted()
             } catch {
                 throw ShapeRefusal(reason: "no_conversation", detail: "This conversation could not be read: \(error.localizedDescription) Nothing was started.", path: "from")
             }
@@ -159,21 +158,21 @@ extension AgentJobs {
         return shape
     }
 
-    static func answer(_ report: String, shape schema: JSONValue) -> (value: JSONValue?, problem: String?) {
+    static func answer(_ report: String, shape schema: JSONValue) -> (value: JSONValue?, problem: String?, inReport: Bool) {
         let bytes = Array(report.utf8)
         guard let end = bytes.lastIndex(where: { !" \t\r\n".utf8.contains($0) }), bytes[end] == UInt8(ascii: "}") || bytes[end] == UInt8(ascii: "]") else {
-            return (nil, "The report does not end with a JSON object or array.")
+            return (nil, "The report does not end with a JSON object or array.", false)
         }
         let opener = bytes[end] == UInt8(ascii: "}") ? UInt8(ascii: "{") : UInt8(ascii: "[")
         var found: JSONValue?
         for start in stride(from: end, through: 0, by: -1) where bytes[start] == opener {
             if let value = try? JSONValue.parse(Data(bytes[start...end])) { found = value; break }
         }
-        guard let value = found else { return (nil, "The report ends with no complete JSON object or array.") }
-        if let problem = value.schemaProblem(schema: schema) { return (nil, problem.words) }
+        guard let value = found else { return (nil, "The report ends with no complete JSON object or array.", false) }
+        if let problem = value.schemaProblem(schema: schema) { return (nil, problem.words, false) }
         guard let kept = try? value.serializedData(pretty: false), String(decoding: kept, as: UTF8.self).count <= reportLimit else {
-            return (nil, "The value is past the \(reportLimit) characters kept inline; the report holds it whole.")
+            return (nil, nil, true)
         }
-        return (value, nil)
+        return (value, nil, false)
     }
 }

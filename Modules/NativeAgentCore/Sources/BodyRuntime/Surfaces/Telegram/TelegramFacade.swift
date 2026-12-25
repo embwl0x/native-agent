@@ -52,7 +52,7 @@ public final class TelegramFacade {
         let read = await TelegramBot.readTransportStatus(
             dataRoot: dataRoot, manager: manager)
         let cfg = try read.configuration.get()
-        let telegramBrain: SurfacePreference?
+        let chat: SurfacePreference?
         var routingIssue: String?
         do {
             let routing: ProviderRoutingSnapshot
@@ -62,25 +62,25 @@ public final class TelegramFacade {
                 routing = try await ProviderRouter(dataRoot: dataRoot)
                     .checkedRoutingSnapshot()
             }
-            _ = try routing.routeAdmission(for: "telegram", choice: nil, inheritChat: false)
-            telegramBrain = routing.preferences["telegram"]
-        } catch LLMError.providerError(let issue) {
-            telegramBrain = nil
-            routingIssue = issue
+            _ = try routing.routeAdmission(for: "chat", choice: nil, inheritChat: false)
+            chat = routing.preferences["chat"]
+        } catch let fault as ProviderFailure.Diagnostic {
+            chat = nil
+            routingIssue = fault.detail
         } catch {
-            telegramBrain = nil
+            chat = nil
             routingIssue = error.localizedDescription
         }
         var snapshot = TelegramPresentationSnapshot(
             transport: read.status,
             configuration: TelegramConfigurationSummary(
-                config: cfg, model: telegramBrain?.model,
-                reasoningEffort: telegramBrain?.reasoningEffort
+                config: cfg, model: chat?.model,
+                reasoningEffort: chat?.reasoningEffort
             ),
             pollBackoffFailures: read.pollBackoffFailures,
             lastPollAt: read.status.extras?.stringFields["lastPollAt"],
             lastDiagnosticsClearedAt: read.lastDiagnosticsClearedAt,
-            voiceTranscription: read.voiceTranscription,
+            hearsVoice: read.hearsVoice,
             receipts: [], blocked: [], errors: []
         )
         snapshot.credentialIssue = read.credentialError?.localizedDescription

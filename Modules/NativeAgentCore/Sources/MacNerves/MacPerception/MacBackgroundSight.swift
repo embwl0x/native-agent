@@ -30,7 +30,7 @@ public enum MacBackgroundSight {
         guard !needle.isEmpty else {
             return .notRunning(candidates: candidateNames(apps))
         }
-        let bare = needle.hasSuffix(".app") ? String(needle.dropLast(4)) : needle
+        let bare = needle.hasSuffix(".app") && needle != ".app" ? String(needle.dropLast(4)) : needle
 
         func squashed(_ text: String) -> String { TextNormalization.trimmedLowercased(text).filter { $0.isLetter || $0.isNumber } }
         let flat = squashed(bare)
@@ -44,6 +44,9 @@ public enum MacBackgroundSight {
             }
             return .matched(first)
         }
+        if needle != bare, let exact = resolution(apps.filter {
+            TextNormalization.trimmedLowercased($0.bundleIdentifier ?? "") == needle
+        }) { return exact }
         if let exact = resolution(apps.filter {
             TextNormalization.trimmedLowercased($0.name) == bare || TextNormalization.trimmedLowercased($0.bundleIdentifier ?? "") == bare
         }) { return exact }

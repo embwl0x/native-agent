@@ -33,9 +33,8 @@ extension ApprovalExecution {
         let receipt = Self.toolApprovalExecutionReceipt(toolName: tool, surface: surface, result: result, turn: turn,
             operation: ApprovalRecord.deskClickReceiptOperation)
         let inbox = ApprovalInbox(root: dataRoot)
-        let lever = "Open Inbox → Earlier and choose Save receipt on this approval before closing the app."
         if case .failure(let error) = await ApprovalExecutionOwners.settleExecution(id, inbox: inbox,
-            settlement: .init(action: receipt.action, detail: "", result: result), repairLever: lever) {
+            settlement: .init(action: receipt.action, detail: "", result: result)) {
             let outcomeLabel = ToolResult(result).outcome.receipt.label
             let recordedEffects = receipt.action.objectValue?["effects"]?.stringValue.flatMap(ToolFailureError.Effects.init(rawValue:))
             let effects: FaceEffects = switch recordedEffects {
@@ -44,7 +43,7 @@ extension ApprovalExecution {
             case .unknown?, nil: .unknown
             }
             throw WireFailure(code: "desk_approval_receipt_unsaved",
-                message: "Desk reported “\(outcomeLabel)”. The receipt for approval \(id) could not be saved. \(lever)",
+                message: "Desk reported “\(outcomeLabel)”. The receipt for approval \(id) could not be saved. Open Inbox → Earlier and choose Save receipt on this approval before closing the app.",
                 cause: NativeAppSecretRedactor.redactText(error.localizedDescription), effects: effects)
         }
         return try outcome.get()
@@ -67,12 +66,10 @@ extension ApprovalExecution {
         _ = try await ApprovalExecutionOwners.settleExecution(id, inbox: inbox, settlement: retained).get()
     }
 
-    public func applyResolvedChatToolApproval(
-        from rec: ApprovalRecord,
-        dataRoot requestedRoot: URL? = nil,
+    func applyResolvedChatToolApproval(
+        from rec: ApprovalRecord, replay: ChatToolApprovalReplay, dataRoot: URL,
         reportInBackground: Bool = false
     ) async {
-        let dataRoot = requestedRoot ?? self.dataRoot
         let owners = ApprovalExecutionOwners.shared
         guard owners.acquire(root: dataRoot, approvalID: rec.id) else { return }
         var receiptOwnsRelease = false
@@ -84,14 +81,12 @@ extension ApprovalExecution {
             }
             return
         }
-        guard rec.status == "resolved",
-              let decision = rec.decision,
-              let replay = Self.chatToolApprovalReplay(from: rec) else { return }
-        guard decision == "approved" else {
-            let op = decision == "denied"
+        guard rec.state.isTerminal, !rec.takenBack, let decision = rec.approvalDecision else { return }
+        guard decision == .approved else {
+            let op = decision == .denied
                 ? "chat_tool_approval_denied"
                 : "chat_tool_approval_canceled"
-            let outcome: ToolNotRunStatus = decision == "denied" ? .personDenied : .approvalCanceled
+            let outcome: ToolNotRunStatus = decision == .denied ? .personDenied : .approvalCanceled
             if replay.toolName == "agent_message" {
                 do {
                     _ = try AgentConversationStore(dataRoot: dataRoot).records()
@@ -112,11 +107,17 @@ extension ApprovalExecution {
             return
         }
         let carried: (sources: [String], elevated: [String])
-        do { carried = try AgentScreen.queueApprovalSteering(rec) }
+        do { carried = try PeerDataTaint.steer(in: rec.payload.objectValue?["peer"]) }
         catch {
-            RepairOwed.owe(dataRoot, id: "approval.provenance:" + rec.id, kind: .run,
-                operation: "approval.provenance:" + rec.id, owner: "Approval " + rec.id,
-                words: error.localizedDescription, lever: "Preserve the unspent approval and repair its recorded provenance before replay.")
+            receiptOwnsRelease = true
+            let refused = ApprovalExecutionOwners.Settlement(action: .object([
+                "op": .string("chat_tool_approval_replay"), "tool": .string(replay.toolName), "surface": .string(replay.surface),
+                "status": .string("blocked"), "effects": .string("none"),
+                "error": .string(error.localizedDescription),
+            ]), detail: "This card's record of who asked for it cannot be read, so it did not run. Asking again makes a new card.")
+            if case .success = await settleApprovalExecution(rec.id, dataRoot: dataRoot, settlement: refused), !Task.isCancelled {
+                await ensureChatToolApprovalOutcomeReceipt(approvalID: rec.id, dataRoot: dataRoot, reportInBackground: reportInBackground)
+            }
             return
         }
         if !MacInjectionToolNames.isInjectionTool(replay.toolName) {
@@ -154,6 +155,7 @@ extension ApprovalExecution {
                 return
             }
         }
+        try? await ApprovalInbox(root: dataRoot).markRunning(rec.id)
         let settlement: ApprovalExecutionOwners.Settlement
         do {
             let ceiling = try replay.fileAccessCeiling.get()
@@ -179,7 +181,8 @@ extension ApprovalExecution {
                 tracePeerTurn: true,
                 work: ChatTurnWork(admissionOnly: host?.effectOptions.admissionOnly ?? false)
             )
-            let envelope = replay.envelope.replacing(commandSignatureVerified: .some(true))
+            let envelope = replay.envelope.replaying(.init(card: rec.id, decidedAt: rec.resolutionProvenance?.door,
+                senderSigned: rec.payload.objectValue?["origin"]?.objectValue?["senderSigned"]?.boolValue))
             let base = host?.turn ?? TurnRequest(message: "", sessionID: replay.sessionId, fileAccess: replay.fileAccess,
                 surface: replay.surface, envelope: envelope, verifiedSessionID: .some(replay.sessionId))
                 .turn(dataRoot: dataRoot, id: rec.cause ?? rec.id)
@@ -187,7 +190,7 @@ extension ApprovalExecution {
             for source in carried.sources + carried.elevated { steer.mark(dataRoot: base.dataRoot, peer: source) }
             if host != nil, rec.decision == "approved", rec.scope == "task" {
                 for source in carried.sources where !PeerDataTaint.ownerTrusts(dataRoot, source) && !carried.elevated.contains(source) {
-                    steer.elevate(dataRoot: base.dataRoot, peer: source)
+                    steer.elevate(dataRoot: base.dataRoot, peer: source, card: rec.id)
                 }
             }
             let turn = base.with(\.envelope, envelope)
@@ -211,6 +214,12 @@ extension ApprovalExecution {
                         try await gated.dispatch(tool: tool, input: input, surface: replay.surface, turn: turn,
                             invocation: invocation.serving(conversation: conversation).serving(mac: mac))
                     }, perform: send)
+            } else if replay.toolName == "move_file", let saved = rec.payload.objectValue?["undoReceipt"] {
+                let args = replay.input.filter { !$0.key.hasPrefix("__") }
+                let call: [String: JSONValue] = ["action": .string("files.move"), "args": .object(args)]
+                result = try await AppToolExecutor.replayUndo(saved, input: call, turn: turn, root: dataRoot, host: nil) { serving, _ in
+                    try await send(serving, invocation.conversation, invocation.macContext(dataRoot: dataRoot))
+                }
             } else {
                 result = try await send(turn, invocation.conversation, invocation.macContext(dataRoot: dataRoot))
             }
@@ -256,7 +265,7 @@ extension ApprovalExecution {
             nativeLog("[approvals] continuation record read failed: \(error)")
             return false
         }
-        guard rec.status == "resolved",
+        guard rec.status == "resolved", !rec.takenBack,
               let decision = rec.decision,
               let replay = Self.chatToolApprovalReplay(from: rec),
               let safeSessionID = NativeAgentChatSessionID.normalizedPathComponent(replay.sessionId)
@@ -295,21 +304,11 @@ extension ApprovalExecution {
         envelope.merge(resultClass.receiptFields(recordedStatus: projectedStatus("status"), failureDetail: failureDetail)) { _, value in value }
         let summary = (try? JSONValue.object(envelope).serialize(pretty: false)) ?? prose
         let payload: [String: JSONValue] = if case .object(let fields) = rec.payload { fields } else { [:] }
-        let carried: (sources: [String], elevated: [String])
-        do { carried = try AgentScreen.queueApprovalSteering(rec) }
-        catch {
-            RepairOwed.owe(dataRoot, id: "approval.provenance:" + rec.id, kind: .run,
-                operation: "approval.provenance:" + rec.id, owner: "Approval " + rec.id,
-                words: error.localizedDescription, lever: "Preserve the approval and repair its recorded provenance before continuation.")
-            return false
-        }
+        let carried = PeerDataTaint.steerOrUnrecorded(in: payload["peer"])
         let abandonedClaim = ApprovalInbox.continuationClaimIsOpen(rec)
         @Sendable func retainUncertainHandoff(_ reason: String) async throws {
-            let operation = "approval.followup:" + approvalID
-            await RepairOwed.owe(dataRoot, id: operation, kind: .run, operation: operation, owner: "Approval " + approvalID,
-                words: "The approval's continuation may have run: " + TurnSecretRedactor.redactText(reason),
-                lever: "Review the originating conversation before settling the queued steps. The reporting turn will not retry automatically.").value
-            _ = try await inbox.annotateChatContinuation(approvalID, done: true, settlement: ApprovalInbox.unknownContinuationOutcome)
+            _ = try await inbox.annotateChatContinuation(approvalID, done: true, settlement: ApprovalInbox.unknownContinuationOutcome,
+                                                         reason: TurnSecretRedactor.redactText(reason))
         }
         let fileAccess: String? = if case .string(let mode)? = payload["fileAccess"] { mode } else { nil }
         do {
@@ -319,7 +318,7 @@ extension ApprovalExecution {
                 resultStatus: projectedStatus("resultStatus"), ok: ok, resultPreview: resultPreview,
                 returnedID: executedAction.objectValue?["returned_id"]?.stringValue,
                 effects: executedAction.objectValue?["effects"]?.stringValue,
-                recoveredAt: continueConversation ? nil : (rec.resolvedAt ?? rec.createdAt))
+                undoSteps: executedAction.objectValue?["undoSteps"], recoveredAt: continueConversation ? nil : (rec.resolvedAt ?? rec.createdAt))
             if abandonedClaim {
                 try await retainUncertainHandoff("The app closed while the continuation held its claim.")
                 return true
@@ -335,7 +334,8 @@ extension ApprovalExecution {
                 let answered = rec.decision == "approved" && rec.scope == "task"
                     ? carried.sources.filter { !PeerDataTaint.ownerTrusts(dataRoot, $0) } : []
                 let steer = PeerDataTaint(dataRoot: dataRoot, restoring: carried.sources + carried.elevated + resume.sources,
-                                          elevated: carried.elevated + answered)
+                                          elevated: carried.elevated + answered,
+                                          grants: PeerDataTaint.grants(in: payload["peer"]).merging(answered.map { ($0, rec.id) }) { first, _ in first })
                 do {
                     let turn = TurnRequest(message: "", sessionID: safeSessionID, surface: replay.surface,
                         envelope: replay.envelope, verifiedSessionID: .some(safeSessionID)).turn(dataRoot: dataRoot)
@@ -384,7 +384,15 @@ extension ApprovalExecution {
         turn: Turn,
         operation: String
     ) -> (action: JSONValue, preview: String) {
-        let redactedResult = MacInjectionResultRedaction.redacted(tool: toolName, result: result, turn: turn)
+        var receipt = result
+        if toolName == "trash_file" {
+            let undo = UndoEndings.remember(&receipt, action: "files.trash", session: turn.verifiedSessionID, root: turn.dataRoot, turn: turn)
+            if var fields = receipt.objectValue {
+                fields["undo"] = undo
+                receipt = .object(fields)
+            }
+        }
+        let redactedResult = MacInjectionResultRedaction.redacted(tool: toolName, result: receipt, turn: turn)
         let returnedID = ChatTranscriptEvidenceRendering.returnedIdentifier(redactedResult)
             .map(TurnTraceRedactor.redactText)
         let resultEffects = ChatTranscriptEvidenceRendering.receiptField("effects", in: redactedResult).map {
@@ -401,6 +409,10 @@ extension ApprovalExecution {
             "resultClass": .string(resultClass.rawValue),
             "resultPreview": .string(preview),
         ]
+        if let session = turn.verifiedSessionID, let id = receipt.objectValue?["undo"]?.objectValue?["args"]?.objectValue?["receipt"]?.stringValue {
+            do { try UndoEndings.attach([id], to: &action, session: session, root: turn.dataRoot, turn: turn) }
+            catch { action["undo_unavailable"] = .string("I couldn't save the receipt for that change.") }
+        }
         if let said = ChatToolOutcome.explanation(redactedResult) { action["detail"] = .string(said) }
         if let recorded = result.objectValue?["status"]?.stringValue { action["resultStatus"] = .string(recorded) }
         if let returnedID { action["returned_id"] = .string(returnedID) }

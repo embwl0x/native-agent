@@ -1,4 +1,5 @@
 import Foundation
+import MacNerves
 import PersistenceCore
 // Blueprint: | `AgentWorkspace+ReadReferences.swift` | Number a batch of workspace evidence references in the order they were read |
 
@@ -6,7 +7,7 @@ extension AgentWorkspace {
     package static func readReferences(workspace: WorkspaceOperation, _ reads: [(tool: String, input: [String: JSONValue], title: String)],
         dataRoot: URL) throws -> [JSONValue] {
         let keys = reads.map { read -> (String, String, String)? in
-            guard let room = read.tool == "recent_trace_summary" ? "trace" : AgentScreen.commsFamily[read.tool],
+            guard let room = read.tool == "trace_receipts" ? "trace" : AgentScreen.commsFamily[read.tool],
                   let key = AgentScreen.key(.record(tool: read.tool, input: read.input, title: read.title)) else { return nil }
             return (room, key, read.title)
         }
@@ -23,30 +24,29 @@ extension AgentWorkspace {
 
     package static func attachReadReferences(workspace: WorkspaceOperation, input: [String: JSONValue], result: JSONValue,
         dataRoot: URL) -> JSONValue {
-        guard case .object(var root) = result, case .array(let messages)? = root["messages"] else { return result }
-        let items = AgentWorkspaceMail.project(input: input, result: result).items
-            .filter { if case .open(.record)? = $0.actions.first?.action { return true }; return false }
+        guard case .object(var root) = result, case .array(var messages)? = root["messages"], !messages.isEmpty else { return result }
+        let items = AgentWorkspaceMail.project(input: MailMessage.flat(input), result: result).items
+        var indices: [Int] = []
+        var reads: [(tool: String, input: [String: JSONValue], title: String)] = []
+        for (index, item) in items.enumerated() {
+            guard case .open(.record(let reader, let bound, let title))? = item.actions.first?.action else { continue }
+            indices.append(index)
+            reads.append((reader, bound, title))
+        }
+        guard !reads.isEmpty else { return result }
         let refs: [JSONValue]
-        do { refs = try readReferences(workspace: workspace, items.compactMap { item in
-            if case .open(.record(let reader, let bound, let title))? = item.actions.first?.action { return (reader, bound, title) }
-            return nil
-        }, dataRoot: dataRoot) }
+        do { refs = try readReferences(workspace: workspace, reads, dataRoot: dataRoot) }
         catch {
             root["read_ref_note"] = .string("Read references were not saved: \(error.localizedDescription)")
             return .object(root)
         }
-        root["messages"] = .array(messages.map { value in
-            guard case .object(var row) = value,
-                  let index = items.firstIndex(where: { item in
-                      guard case .open(.record(_, let bound, _))? = item.actions.first?.action else { return false }
-                      return bound["message_id"] == row["message_id"]
-                          && (bound["expected_account"] == nil || bound["expected_account"] == row["expected_account"])
-                          && (bound["expected_message_id"] == nil || bound["expected_message_id"] == row["expected_message_id"])
-                  }) else { return value }
-            row["read_ref"] = refs[index]
-            return .object(row)
-        })
-        root["read_ref_note"] = .string("Open an observed read_ref with app {item:read_ref}; its exact identity is bound server-side.")
+        for (index, ref) in zip(indices, refs) {
+            guard case .object(var row) = messages[index] else { continue }
+            row["read_ref"] = ref
+            messages[index] = .object(row)
+        }
+        root["messages"] = .array(messages)
+        root["read_ref_note"] = .string("Open with app {item:read_ref}.")
         return .object(root)
     }
 }

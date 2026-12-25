@@ -4,39 +4,44 @@ import SenseCore
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `AttentionRouter+RequestedResults.swift` | Direct and recovered private helper reports share one checked delivery per run. Requested results and person notifications acknowledge after acceptance |
+// Blueprint: | `AttentionRouter+RequestedResults.swift` | Direct and recovered private helper reports share one checked delivery per run. Requested results and person notifications are acknowledged once filed, for the matter owes its own doors, and are named by what was asked |
 
 extension AttentionRouter {
     func deliverBrief(_ id: UUID, from shelf: ShelfStore) async throws {
         let key = shelf.indexedPath(id)
-        guard postingBriefs.insert(key).inserted else { return }
-        defer { postingBriefs.remove(key) }
+        if let posting = postingBriefs[key] { return try await posting.value }
+        guard !stopped else { throw CancellationError() }
+        let posting = Task { try await Self.postBrief(id, from: shelf) }
+        postingBriefs[key] = posting
+        defer { postingBriefs[key] = nil }
+        try await posting.value
+    }
+
+    private static func postBrief(_ id: UUID, from shelf: ShelfStore) async throws {
         guard let entry = try shelf.pendingBrief(id), let brief = entry.agentBrief else { return }
         let owner = "bot:" + entry.botId.uuidString
         let name = TurnSecretRedactor.redactDisplayText(brief.name).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
-        let status = entry.runtimeStatus.rawValue + (entry.completedWithIncompleteCoverage
-            ? " · coverage incomplete" : entry.conditionMet == nil ? " · uncertain" : "")
+        let status = entry.runtimeStatus.rawValue + (entry.coverageWords.map { " · " + $0 } ?? "")
+            + (!entry.completedWithIncompleteCoverage && entry.conditionMet == nil ? " · uncertain" : "")
         let evidence = entry.uncertainties + [entry.actualReply]
         let report = TurnSecretRedactor.redactText(evidence.filter { !$0.isEmpty }.joined(separator: "\n"))
         let cut = report.count > Happening.showsLimit ? " · excerpt" : ""
         let read = "bot.reply {\"id\":\"\(entry.id.uuidString)\",\"bot_id\":\"\(entry.botId.uuidString)\"}"
         var news = Happening(.returned, subject: owner, door: owner,
             words: "Private helper report from \(name.prefix(60)) · \(status)\(cut) · \(read)",
-            once: "helper-brief:" + entry.id.uuidString, peers: entry.sources, shows: report)
+            once: "helper-brief:" + entry.id.uuidString, peers: entry.sources, whose: [WhoseWords.line("private helper " + name)], shows: report)
         news.taskAccess = brief.access
         try await Attention.postChecked(news, dataRoot: shelf.dataRoot)
         try shelf.acknowledge(readerId: ShelfStore.conditionNotificationReaderID, entryIds: [id])
     }
 
     public func retryRequestedResults(dataRoot: URL) async throws {
-        guard !resultScanInFlight else { return }
-        resultScanInFlight = true
-        defer { resultScanInFlight = false }
+        try Task.checkCancellation()
         let shelf = ShelfStore(dataRoot: dataRoot)
-        var storageFailure: Error?
+        var failures: [String] = []
         var helpers: [ShelfEntry] = []
         do { helpers = try shelf.pendingConditionNotifications() }
-        catch { storageFailure = error }
+        catch { failures.append("Helper shelf: " + error.localizedDescription) }
         let directory = dataRoot.appendingPathComponent("chat/messages", isDirectory: true).standardizedFileURL
         var paths: [URL] = []
         let dirStamp = SnapshotTailOpLog.fileStamp(directory)
@@ -57,89 +62,65 @@ extension AttentionRouter {
                 cachedMessagesDir = nil
             } catch {
                 cachedMessagesDir = nil
-                storageFailure = storageFailure ?? error
+                failures.append("Conversations: " + error.localizedDescription)
             }
         }
         var retained: [URL: ScannedResultFile] = [:]
-        var deliveries: [(URL, JSONValue, [String: JSONValue])] = []
         for path in paths {
-            let previous = scannedResultFiles[path]
-            if let previous, previous.stamp == ContactThread.regularFileRevision(at: path) {
-                retained[path] = previous
-                for item in previous.pending { deliveries.append((path, item.row, item.intent)) }
-                continue
+            try Task.checkCancellation()
+            let file: ScannedResultFile
+            if let previous = scannedResultFiles[path], previous.stamp == ContactThread.regularFileRevision(at: path) {
+                file = previous
+            } else {
+                do {
+                    let read = try await StandingTranscripts.saved(at: path)
+                    let pending = read.rows.compactMap { row in Self.pendingResult(row).map { (row: row, intent: $0) } }
+                    file = ScannedResultFile(stamp: read.stamp, pending: pending)
+                } catch {
+                    failures.append(path.lastPathComponent + ": " + error.localizedDescription)
+                    continue
+                }
             }
-            let read: ContactThread.CheckedRows
-            do { read = try await ContactThread.readCheckedRows(at: path, after: previous?.stamp) }
-            catch {
-                nativeLog("requested_result: transcript unavailable, retained for retry: %@", error.localizedDescription)
-                storageFailure = storageFailure ?? error
-                continue
+            retained[path] = file
+            var delivered: [[String: JSONValue]] = []
+            for (row, intent) in file.pending {
+                if Task.isCancelled { break }
+                do {
+                    try await deliverRequestedResult(row: row, intent: intent)
+                    delivered.append(intent)
+                } catch { failures.append(path.lastPathComponent + ": " + error.localizedDescription) }
             }
-            var filePending: [(row: JSONValue, intent: [String: JSONValue])] = read.incremental ? (previous?.pending ?? []) : []
-            for row in read.rows {
-                guard let intent = Self.pendingResult(row) else { continue }
-                filePending.append((row, intent))
-            }
-            for item in filePending { deliveries.append((path, item.row, item.intent)) }
-            if let rev = read.newlineRevision {
-                retained[path] = ScannedResultFile(stamp: rev, pending: filePending)
+            if !delivered.isEmpty {
+                do { try await settle { [delivered] in try await Self.acknowledgeResults(delivered, at: path) } }
+                catch { failures.append(path.lastPathComponent + ": " + error.localizedDescription) }
             }
         }
         scannedResultFiles = retained
-        let total = deliveries.count + helpers.count
-        guard total > 0 else {
-            resultRetryOffset = 0
-            if let storageFailure { throw storageFailure }
-            return
-        }
-        let start = resultRetryOffset % total
-        let count = min(3, total)
-        var acknowledgements: [(path: URL, intents: [[String: JSONValue]])] = []
-        for offset in 0..<count {
-            let index = (start + offset) % total
+        for entry in helpers {
+            try Task.checkCancellation()
             do {
-                if index < deliveries.count {
-                    let (path, row, intent) = deliveries[index]
-                    if try await deliverRequestedResult(row: row, intent: intent) {
-                        if let group = acknowledgements.firstIndex(where: { $0.path == path }) {
-                            acknowledgements[group].intents.append(intent)
-                        } else {
-                            acknowledgements.append((path, [intent]))
-                        }
-                    }
-                } else {
-                    let entry = helpers[index - deliveries.count]
-                    if entry.agentBrief != nil {
-                        try await deliverBrief(entry.id, from: shelf)
-                        continue
-                    }
-                    guard let title = entry.conditionNotificationTitle else {
-                        throw StandingBotsError.corruptStore("condition notification title unavailable")
-                    }
-                    let eventID = "bot_condition:\(entry.id.uuidString)"
-                    let outcome = try await tell(Matter(
-                        id: eventID, form: entry.runtimeStatus == .failed ? .wentWrong : entry.conditionMet == true ? .done : .words, from: "bot_condition",
-                        title: TurnSecretRedactor.redactDisplayText(String(title.prefix(160))),
-                        summary: TurnSecretRedactor.redactDisplayText(String((entry.conditionMet == nil
-                            ? "Couldn't tell whether the condition was met. Open the saved run for its result and any failure."
-                            : entry.headline).prefix(500))),
-                        open: "page:bots", evidence: [.init(source: "bots/shelf-entries", id: entry.id.uuidString)]),
-                        reach: .person(from: nil), turn: nil)
-                    if outcome.deliveryProjection == .accepted {
-                        try shelf.acknowledge(readerId: ShelfStore.conditionNotificationReaderID, entryIds: [entry.id])
-                    }
+                if entry.agentBrief != nil {
+                    try await deliverBrief(entry.id, from: shelf)
+                    continue
                 }
-            } catch {
-                nativeLog("requested_result: delivery remains pending: %@", error.localizedDescription)
-            }
+                guard let title = entry.conditionNotificationTitle else {
+                    throw StandingBotsError.corruptStore("condition notification title unavailable")
+                }
+                let eventID = "bot_condition:\(entry.id.uuidString)"
+                let outcome = try await tell(Matter(
+                    id: eventID, form: entry.runtimeStatus == .failed ? .wentWrong : entry.conditionMet == true ? .done : .words, from: "bot_condition",
+                    title: TurnSecretRedactor.redactDisplayText(String(title.prefix(160))),
+                    summary: TurnSecretRedactor.redactDisplayText(String((entry.conditionMet == nil
+                        ? "Couldn't tell whether the condition was met. Open the saved run for its result and any failure."
+                        : entry.headline).prefix(500))),
+                    open: "page:bots", evidence: [.init(source: "bots/shelf-entries", id: entry.id.uuidString)], requested: true),
+                    reach: .person(from: nil), turn: nil)
+                try Self.checkDelivery(outcome)
+                try shelf.acknowledge(readerId: ShelfStore.conditionNotificationReaderID, entryIds: [entry.id])
+            } catch { failures.append(entry.id.uuidString + ": " + error.localizedDescription) }
         }
-        for group in acknowledgements {
-            do { try await Self.acknowledgeResults(group.intents, at: group.path) }
-            catch { nativeLog("requested_result: delivery remains pending: %@", error.localizedDescription) }
-        }
-        resultRetryOffset = start + count
-        if let storageFailure { throw storageFailure }
+        try Task.checkCancellation()
+        if !failures.isEmpty { throw PersistenceCoreError.ioFailure(failures.joined(separator: "\n")) }
     }
 
     public func deliverRequestedResult(deliveryID: String, sessionID: String?, opening: String? = nil,
@@ -149,83 +130,85 @@ extension AttentionRouter {
                           userInfo: [NSLocalizedDescriptionKey: "Result delivery has no valid conversation."])
         }
         let path = dataRoot.appendingPathComponent("chat/messages/\(safe).jsonl")
-        let rows = try await DurableFiles.readJSONL(path)
         let eventID = "requested-result:" + deliveryID
-        for row in rows.reversed() {
-            guard case .object(let fields) = row, case .object(let metadata)? = fields["metadata"],
-                  case .object(let intent)? = metadata["resultDelivery"], intent["eventId"] == .string(eventID) else { continue }
+        for row in try await StandingTranscripts.saved(at: path).rows.reversed() {
+            guard case .object(let intent)? = row.facts["resultDelivery"], intent["eventId"] == .string(eventID) else { continue }
             if intent["state"] == .string("delivered") { return true }
-            guard try await deliverRequestedResult(row: row, intent: intent, opening: opening) else { return false }
-            try await Self.acknowledgeResults([intent], at: path)
+            try await deliverRequestedResult(row: row, intent: intent, opening: opening)
+            try await settle { try await Self.acknowledgeResults([intent], at: path) }
             return true
         }
         return false
     }
 
-    private static func pendingResult(_ row: JSONValue) -> [String: JSONValue]? {
-        guard case .object(let fields) = row, fields["role"] == .string("assistant"),
-              case .object(let metadata)? = fields["metadata"],
-              case .object(let intent)? = metadata["resultDelivery"],
+    private static func pendingResult(_ row: HistoryChatMessage) -> [String: JSONValue]? {
+        guard row.role == "assistant", case .object(let intent)? = row.facts["resultDelivery"],
               intent["state"] == .string("pending") else { return nil }
         return intent
     }
 
-    private func deliverRequestedResult(row: JSONValue, intent: [String: JSONValue], opening: String? = nil) async throws -> Bool {
+    private static func checkDelivery(_ outcome: AttentionOutcome) throws {
+        let failures = outcome.destinationOutcomes.compactMap { door, verdict -> String? in
+            guard case .notDelivered(let reason) = verdict else { return nil }
+            return door + ": " + TurnSecretRedactor.redactDisplayText(reason)
+        }
+        if !failures.isEmpty { throw PersistenceCoreError.ioFailure(failures.sorted().joined(separator: ", ")) }
+    }
+
+    private func deliverRequestedResult(row: HistoryChatMessage, intent: [String: JSONValue], opening: String? = nil) async throws {
         guard case .string(let eventID)? = intent["eventId"], eventID.hasPrefix("requested-result:"),
               case .string(let sessionID)? = intent["sessionId"],
               case .string(let runID)? = intent["runId"],
-              case .object(let fields) = row, fields["sessionId"] == .string(sessionID),
-              fields["runId"] == .string(runID), case .string(let messageID)? = fields["id"], !messageID.isEmpty,
-              case .string(let content)? = fields["content"] else {
+              row.row.savedSession == sessionID, row.savedRunID == runID, let messageID = row.savedMessageID, row.row.hasWords else {
             throw NSError(domain: "RequestedResult", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "The saved result delivery intent is invalid."])
         }
+        if let door = intent["surface"]?.stringValue, AgentBridgeCompletionRoute.Kind(surface: door)?.announcesItself == true { return }
         let kept = try await ExperienceStore.at(dataRoot).experience(eventID)?.face?.row
         let summary: String
         if let detail = kept?.detail {
             summary = detail
         } else {
-            let commentary: Int? = if case .object(let metadata)? = fields["metadata"],
-                case .int(let count)? = metadata["workingCommentaryChars"] { Int(count) } else { nil }
-            let answer = TurnSecretRedactor.redactDisplayText(ChatResponse.answerOnly(content, workingCommentaryCharacters: commentary))
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let answer = row.resultWords
             summary = answer.isEmpty ? "Your result is ready." : MemoryTextClip.wholeSentences(answer, limit: 240)
         }
-        let outcome = try await tell(Matter(id: eventID, form: .done, from: "requested_result", title: "Result ready",
-            summary: summary,
-            open: kept?.open ?? opening.map { "chat:" + $0 } ?? "chat:" + sessionID, evidence: [.init(source: Matter.messages(sessionID), id: messageID)]),
+        let asked = intent["asked"]?.stringValue.map { MemoryTextClip.wordClip($0, cap: 80) }
+        let outcome = try await tell(Matter(id: eventID, form: .done, from: Self.answer,
+            title: asked ?? NotificationDefaults.agentDisplayName(dataRoot: dataRoot), summary: summary,
+            open: kept?.open ?? opening.map { "chat:" + $0 } ?? "chat:" + sessionID, evidence: [.init(source: Matter.messages(sessionID), id: messageID)], requested: true),
             reach: .person(from: nil), turn: nil)
-        return outcome.deliveryProjection == .accepted
+        try Self.checkDelivery(outcome)
     }
 
     private static func acknowledgeResults(_ intents: [[String: JSONValue]], at path: URL) async throws {
-        let rewritten = try await DurableFiles.withFileLock(path) { () throws -> Bool in
-            let raw = try String(contentsOf: path, encoding: .utf8)
-            var lines = raw.components(separatedBy: "\n")
-            var changed = false
-            for index in lines.indices {
-                if lines[index].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-                let parsed = try JSONValue.parse(Data(lines[index].utf8))
-                guard case .object(var row) = parsed else { throw CocoaError(.fileReadCorruptFile) }
-                guard case .object(var metadata)? = row["metadata"],
-                      case .object(var saved)? = metadata["resultDelivery"],
-                      intents.contains(where: { saved["eventId"] == $0["eventId"] }),
-                      saved["state"] == .string("pending") else { continue }
-                saved["state"] = .string("delivered")
-                metadata["resultDelivery"] = .object(saved)
-                row["metadata"] = .object(metadata)
-                lines[index] = try JSONValue.object(row).serialize(pretty: false)
-                changed = true
+        let rewritten = try await DurableFiles.withFileLock(path) { () async throws -> Bool in
+            let saved = try await StandingTranscripts.saved(at: path)
+            let delivered = Set(intents.compactMap { $0["eventId"]?.stringValue })
+            let changes = try saved.rows.compactMap { row -> (over: HistoryChatMessage, now: [String: JSONValue])? in
+                guard case .object(var intent)? = row.facts["resultDelivery"], intent["state"] == .string("pending"),
+                      let id = intent["eventId"]?.stringValue, delivered.contains(id) else { return nil }
+                var fields = try row.opened()
+                guard case .object(var metadata)? = fields["metadata"] else { throw CocoaError(.fileReadCorruptFile) }
+                intent["state"] = .string("delivered")
+                metadata["resultDelivery"] = .object(intent)
+                fields["metadata"] = .object(metadata)
+                return (row, fields)
             }
-            if changed {
-                try ContactThread.replace(Data(lines.joined(separator: "\n").utf8), to: path)
-            }
-            return changed
+            try await saved.note(changes)
+            return !changes.isEmpty
         }
         guard rewritten else { return }
         try await ChatSessionIndexFile.recordTranscriptRewrite(
             sessionID: path.deletingPathExtension().lastPathComponent,
             dataRoot: path.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent(),
-            countMessages: TurnRunner.countJSONLLines(at:))
+            countMessages: StandingTranscripts.count(at:))
+    }
+}
+
+extension HistoryChatMessage {
+    var resultWords: String {
+        let cut = facts["workingCommentaryChars"]?.exactIntegerValue
+        let answer = ChatResponse.answerOnly(content, workingCommentaryCharacters: cut)
+        return TurnSecretRedactor.redactDisplayText(answer).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

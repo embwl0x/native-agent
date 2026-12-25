@@ -2,25 +2,21 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ICloudIncomingVerifier.swift` | Checked pairing-secret and signed inbound control verification. |
+// Blueprint: | `ICloudIncomingVerifier.swift` | One phone message checked against the pairing secret it must be signed with |
 
 actor ICloudIncomingVerifier {
-    func classify(_ message: BridgeMessage) throws -> (ICloudIncomingMessageDisposition, Data) {
-        let key = try PairingSecret.loadOrGenerateSecret()
-        return (ICloudIncomingMessageDisposition.classify(message, secret: key, now: Date()), key)
+    func verifies(_ message: BridgeMessage) throws -> Bool {
+        try message.verifySignature(secret: PairingSecret.requireExistingSecret())
     }
-    func admitsControl(_ message: BridgeMessage) -> Bool {
-        guard let key = try? PairingSecret.loadOrGenerateSecret() else { return false }
-        if message.metadata?["kind"] == PhoneRequestResult.messageKind {
-            return ICloudIncomingMessageDisposition.classify(message, secret: key, now: Date()) == .deliver
+
+    func rejection(_ message: BridgeMessage) throws -> String? {
+        guard try verifies(message) else { return "signature_invalid" }
+        let age = -message.timestamp.timeIntervalSinceNow
+        switch message.metadata?["kind"] ?? "" {
+        case PhonePlaceEvent.messageKind where age > 24 * 60 * 60 || age < -15 * 60,
+             KnownWord.messageKind where age < -15 * 60:
+            return "stale_timestamp"
+        default: return nil
         }
-        if message.metadata?["kind"] != "icloud_action",
-           UserMessageIntentSignals.isControlHandoff(message.text),
-           let session = message.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
-           NativeAgentChatSessionID.normalizedPathComponent(session) != nil,
-           case .deliver = ICloudIncomingMessageDisposition.classify(message, secret: key, now: Date()) {
-            return true
-        }
-        return iCloudBridge.isAuthenticatedControlAction(message, secret: key)
     }
 }

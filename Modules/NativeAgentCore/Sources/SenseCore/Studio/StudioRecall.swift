@@ -36,7 +36,7 @@ public struct StudioRecallQuery: Sendable, Equatable {
         self.tag = tag
         self.relationKind = relationKind
         self.relatedTo = relatedTo
-        self.limit = min(max(1, limit), StudioRecallQuery.maximumLimit)
+        self.limit = max(1, limit)
     }
 }
 
@@ -46,33 +46,4 @@ public struct StudioRecallResult: Sendable, Equatable {
     public var hasMore: Bool
     public var correctionsUnreadable: Bool = false
     public var historyUnreadable: [String] = []
-}
-
-
-public struct StudioEncounterCandidate: Sendable, Equatable, Hashable {
-    public enum Source: String, Sendable, CaseIterable, Equatable {
-        case named
-        case unjournaledWork
-    }
-
-    public var source: Source
-    public var title: String?
-    public var creator: String?
-    public var reference: String?
-    public var originID: String
-
-    public init(
-        source: Source,
-        title: String? = nil,
-        creator: String? = nil,
-        reference: String? = nil,
-        originID: String
-    ) {
-        self.source = source
-        self.title = title
-        self.creator = creator
-        self.reference = reference
-        self.originID = originID
-    }
-
 }

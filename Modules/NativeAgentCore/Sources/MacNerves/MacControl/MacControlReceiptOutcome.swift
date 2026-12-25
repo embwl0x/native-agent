@@ -46,7 +46,7 @@ public enum MacControlReceiptOutcome: String, Sendable, Equatable {
 
     public static func projecting(envelope: JSONValue) -> MacControlReceiptOutcome? {
         guard case .object(let fields) = envelope,
-              case .string(let rawState)? = fields["operationState"],
+              case .string(let rawState)? = fields["operation_state"] ?? fields["operationState"],
               let state = MacControlOperationState(rawValue: rawState)
         else { return nil }
         let verification: MotorVerificationState? = {

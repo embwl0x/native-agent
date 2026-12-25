@@ -77,14 +77,17 @@ extension AgentScreen {
         let tail = try ContactThread.mergedLines(dataRoot: dataRoot, owner: owner, tailBytes: 65_536, identity: identity, transcripts: transcripts)
         guard let last = tail.last else { return nil }
         return BridgeChat(id: ContactThread.session(owner: owner), who: contact.id, title: "", at: last.at,
-                          heard: tail.last { !$0.mine }?.at, answered: last.mine)
+                          heard: tail.last { !$0.mine }?.date, answered: last.mine)
     }
 
     static func state(_ contact: Contact, record: AgentConversationRecord?, chat: BridgeChat?,
-                      answered: [String: Date], now: Date, health: AgentLocalHealth? = nil) -> (text: String, asks: Bool, change: String) {
+                      answered: [String: Date], now: Date, dataRoot: URL, health: AgentLocalHealth? = nil) -> (text: String, asks: Bool, change: String) {
         if let record, record.phase != "sending", record.sendFailed {
             let at = record.exchanges?.last(where: { $0.id == record.operationID })?.settledAt ?? record.updatedAt
-            return ("✗ failed " + age(now.timeIntervalSince(at)), false, "did not reply")
+            guard let standing = AgentMessageStanding.current(record, contact: contact.name, root: dataRoot) else {
+                return ("✗ failed " + age(now.timeIntervalSince(at)), false, "did not reply")
+            }
+            return ("✗ " + standing.word + " " + age(now.timeIntervalSince(at)), false, Self.change(standing))
         }
         if let problem = health?.problemWord { return (problem, false, "") }
         if let record, health?.resolves(record) == true { return ("Ready", false, "") }
@@ -101,18 +104,34 @@ extension AgentScreen {
             } else if receipt["needs_input"] == .bool(true) || receipt["needs_authentication"] == .bool(true) {
                 text = "? asks for input " + ago; asks = true; change = "asks for input"
             } else if record.phase == "attention" {
-                if receipt["status"] == .string("outcome_unknown") { text = "? send unconfirmed " + ago; change = "send unconfirmed" }
+                if receipt["status"] == .string("outcome_unknown") {
+                    let standing = AgentMessageStanding.current(record, contact: contact.name, root: dataRoot)
+                    text = "? " + (standing?.word ?? "send unconfirmed") + " " + ago
+                    change = standing.map(Self.change) ?? "send unconfirmed"
+                }
                 else if let reason = sendFailure(contact, receipt: receipt) { text = "✗ sends failing: " + reason; change = "send failed" }
                 else if receipt["sent"] == .bool(false) { text = "✗ not sent " + ago; change = "not sent" }
                 else { text = "✗ no reply " + ago; change = "did not reply" }
-            } else if record.retainedReply?.text ?? record.exchanges?.last?.reply != nil {
+            } else if record.retainedReply != nil || record.exchanges?.last?.replied == true {
                 let at = record.exchanges?.last?.settledAt ?? record.exchanges?.last?.sentAt ?? record.operationStartedAt ?? record.updatedAt
                 text = "✓ replied " + age(now.timeIntervalSince(at)); change = "replied"
-            } else { text = "sent " + ago }
+            } else { text = (AgentMessageStanding.current(record, contact: contact.name, root: dataRoot)?.word ?? "Sent") + " " + ago }
         } else { text = "idle" }
         if let word = health?.word { text = word + " · " + text }
         if let kind = contact.kind { text += " · " + kind }
         return (text, asks, change)
+    }
+
+    private static func change(_ standing: AgentMessageStanding) -> String {
+        switch (standing.departure, standing.answer) {
+        case (_, .came): "replied"
+        case (.stayed, _): "not sent"
+        case (.unclaimed, _): "not picked up"
+        case (.unknown, _), (.unread, _): "send unconfirmed"
+        case (.left, .unknown): "answer unconfirmed"
+        case (.left, .refused): "turned it down"
+        default: "did not reply"
+        }
     }
 
     static func peopleRows(workspace: WorkspaceOperation, _ world: AgentWorld, dataRoot: URL, now: Date, scope: String? = nil,
@@ -126,14 +145,7 @@ extension AgentScreen {
                 let inFront = world.identity.owners(owner).contains { scope?.hasPrefix(ContactThread.prefix(owner: $0)) == true }
                 let chat = inFront ? nil : world.threads[contact.id]
                 let healthID = world.healthID(for: contact, record: record), health = world.health[healthID]
-                let exchangeAt = record?.exchanges?.last?.settledAt ?? record?.operationStartedAt ?? record?.updatedAt ?? .distantPast
-                if record?.sendFailed != true, health?.problem == nil,
-                   let job = world.jobs.first(where: { $0.agent == contact.id || contact.agents.contains($0.agent) }),
-                   let at = (job.completedAt ?? job.startedAt ?? job.createdAt).flatMap(NativeTimestampFormat.parseISO8601FractionalFirst),
-                   at > max(exchangeAt, chat?.at ?? .distantPast) {
-                    return (contact, (jobState(job, now: now), false, ""), at, nil)
-                }
-                return (contact, state(contact, record: record, chat: chat, answered: answered, now: now,
+                return (contact, state(contact, record: record, chat: chat, answered: answered, now: now, dataRoot: dataRoot,
                                        health: health),
                         max(record?.updatedAt ?? .distantPast, chat?.at ?? .distantPast), healthID)
             }.sorted { $0.2 > $1.2 }
@@ -154,12 +166,13 @@ extension AgentScreen {
     }
 
 
-    static func helperState(_ bot: BotDefinition, entry: ShelfEntry?, running: Bool, person: String, now: Date) -> String {
+    static func helperState(_ bot: BotDefinition, standing: HelperStanding?, running: Bool, person: String, now: Date) -> String {
         var state: String
         if running { state = "⟳ running" }
-        else if let entry {
+        else if let entry = standing?.told {
             let ago = age(now.timeIntervalSince(entry.runAt))
             switch entry.runtimeStatus {
+            case .completed where entry.completedWithIncompleteCoverage: state = "~ partly checked " + ago
             case .completed: state = now.timeIntervalSince(entry.runAt) < 3600 ? "✓ done " + ago : bot.scheduleWords + " · " + ago
             case .failed: state = "✗ failed " + ago
             case .stopped: state = "✗ stopped " + ago
@@ -167,7 +180,7 @@ extension AgentScreen {
             case .waitingForApproval: state = "waiting approval " + ago
             case .waitingOnPerson: state = "waiting on " + person + " " + ago
             }
-        } else { state = bot.scheduleWords + " · never run" }
+        } else { state = bot.scheduleWords + (standing?.newest == nil ? " · never run" : " · not run since its brief changed") }
         return bot.paused ? state + " · paused" : state
     }
 

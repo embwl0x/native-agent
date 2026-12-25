@@ -1,7 +1,6 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-import Synchronization
 // Blueprint: | `AmazonBedrockTransport.swift` | `AmazonBedrockTransport`: bearer-key Chat Completions and native streamed tools for Amazon Ergo |
 
 final class AmazonBedrockTransport: HTTPProviderProfile {
@@ -16,6 +15,7 @@ final class AmazonBedrockTransport: HTTPProviderProfile {
     private let credentialRoot: URL
 
     private static let endpoint = URL(string: "https://bedrock-runtime.us-west-2.amazonaws.com/openai/v1/chat/completions")
+    var address: URL? { Self.endpoint }
 
     init(dataRootOverride: URL?, telemetryDataRootOverride: URL?) {
         credentialRoot = dataRootOverride ?? PersistenceCore.defaultDataRoot()
@@ -53,8 +53,10 @@ final class AmazonBedrockTransport: HTTPProviderProfile {
     }
 
     static func validateProbeResponse(_ body: Data) async throws {
-        let iterator = Mutex(body.makeIterator())
-        let bytes = AsyncStream<UInt8>(unfolding: { iterator.withLock { $0.next() } })
+        let bytes = AsyncStream<Data> { stream in
+            stream.yield(body)
+            stream.finish()
+        }
         var decoder = ChatCompletionsStreamDecoder(providerLabel: label)
         try await decoder.requireCompleteResponse(SSEEventStream(bytes, lifetime: ProviderRequestLifetime()), providerID: providerID)
     }
@@ -71,7 +73,7 @@ final class AmazonBedrockTransport: HTTPProviderProfile {
         }
         var payload = body
         payload["stream"] = streaming
-        request.httpBody = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])
+        request.httpBody = try WireBody.encode(payload)
         return request
     }
 }

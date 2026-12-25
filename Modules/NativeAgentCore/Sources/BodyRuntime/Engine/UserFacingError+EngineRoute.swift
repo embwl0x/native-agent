@@ -64,11 +64,11 @@ public enum UserFacingError {
                 break
             }
         }
-        switch ProviderFailure.classify(error) {
-        case .authExpired?, .codexCLISessionExpired?:
-            return "The sign-in has expired. Reconnect it in Settings, then try again."
-        case .rateLimited?:
-            return "Too many requests right now. Wait a minute, then try again."
+        if DiskRoom.full(error) { return DiskRoom.remedy }
+        let cause = ProviderFailure.classify(error)
+        switch cause {
+        case .authExpired?, .codexCLISessionExpired?, .rateLimited?, .quotaExceeded?, .requestRejected(_?)?:
+            if let message = cause?.errorDescription { return message }
         case .network?:
             return "The connection dropped. Check your internet connection, then try again."
         default:
@@ -83,8 +83,6 @@ public enum UserFacingError {
         }
         if ns.domain == NSCocoaErrorDomain {
             switch ns.code {
-            case NSFileWriteOutOfSpaceError:
-                return "This Mac is out of disk space. Free some space, then try again."
             case NSFileReadNoPermissionError, NSFileWriteNoPermissionError:
                 return "NativeAgent doesn't have permission to that file. Check its access in System Settings > Privacy & Security."
             case NSFileWriteVolumeReadOnlyError:
@@ -97,8 +95,6 @@ public enum UserFacingError {
         }
         if ns.domain == NSPOSIXErrorDomain {
             switch ns.code {
-            case Int(ENOSPC), Int(EDQUOT):
-                return "This Mac is out of disk space. Free some space, then try again."
             case Int(EACCES), Int(EPERM):
                 return "NativeAgent doesn't have permission to do that. Check its access in System Settings > Privacy & Security."
             default:

@@ -15,6 +15,7 @@ final class PhoneBodyReadings: NSObject, PHPhotoLibraryChangeObserver {
     private var network: NWPathMonitor?
     private var networkQuery: UUID?
     private var photoQuery: UUID?
+    var isAsking: Bool { networkQuery != nil || photoQuery != nil }
     private var observingPhotos = false
     private var observingMusic = false
     private var observers: [NSObjectProtocol] = []

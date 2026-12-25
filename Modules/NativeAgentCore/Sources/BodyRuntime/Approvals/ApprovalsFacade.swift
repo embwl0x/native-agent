@@ -9,19 +9,14 @@ import DeskCore
 
 public actor ApprovalsFacade {
     public nonisolated let dataRoot: URL
-    private let counts: CountsFeedProjection
     private var records: [ApprovalRecord] = []
     private var refreshErrorText: String?
     private var hasLoadedSnapshot = false
     private let latest = LatestRead()
     private var observers: [UUID: AsyncStream<Void>.Continuation] = [:]
-    private var resolutionTasks: [String: Task<ApprovalRecord, Error>] = [:]
-    private var resolutionDecisions: [String: String] = [:]
+    private var resolutions: [String: (decision: String, task: Task<ApprovalRecord, Error>)] = [:]
 
-    public init(dataRoot: URL, counts: CountsFeedProjection) {
-        self.dataRoot = dataRoot
-        self.counts = counts
-    }
+    public init(dataRoot: URL) { self.dataRoot = dataRoot }
 
     deinit {
         for continuation in observers.values { continuation.finish() }
@@ -50,17 +45,11 @@ public actor ApprovalsFacade {
                 refreshErrorText = detail
             }
         })
-        await publishFace()
         if changed { signalChange() }
         return try result.get()
     }
 
-    public func refresh() async {
-        do { _ = try await list() }
-        catch {  }
-    }
-
-    struct Snapshot: Sendable {
+    struct Snapshot: Sendable, Equatable {
         let records: [ApprovalRecord]
         let status: String?
     }
@@ -85,14 +74,6 @@ public actor ApprovalsFacade {
         for continuation in observers.values { continuation.yield() }
     }
 
-    private func publishFace() async {
-        let value = ApprovalsFace(
-            waitingCount: hasLoadedSnapshot ? WorkOverviewRead.waitingApprovals(records).count : nil,
-            error: refreshErrorText.map(NativeAppSecretRedactor.redactText)
-        )
-        await counts.updateApprovals(value)
-    }
-
     public func resolveApproval(
         id: String, decision: String, coordinator: ApprovalExecution, turn: Turn
     ) async throws -> ApprovalRecord {
@@ -103,8 +84,8 @@ public actor ApprovalsFacade {
             ])
         }
         let normalizedDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let task = resolutionTasks[trimmedID] {
-            if let inFlight = resolutionDecisions[trimmedID], inFlight != normalizedDecision {
+        if let (inFlight, task) = resolutions[trimmedID] {
+            if inFlight != normalizedDecision {
                 throw NSError(domain: "NativeAgentApproval", code: 409, userInfo: [
                     NSLocalizedDescriptionKey:
                         "This request is already being \(inFlight). That decision was not sent."
@@ -114,24 +95,20 @@ public actor ApprovalsFacade {
         }
         let task = Task<ApprovalRecord, Error> {
             let resolved = try await coordinator.resolveApproval(id: trimmedID, decision: decision, turn: turn)
-            let changed = !records.contains(resolved)
+            let index = records.firstIndex { $0.id == resolved.id }
+            let changed = index.map { records[$0] != resolved } ?? true
             latest.write {
-                if let index = records.firstIndex(where: { $0.id == resolved.id }) {
-                    if records[index] != resolved { records[index] = resolved }
+                if let index {
+                    if changed { records[index] = resolved }
                 } else {
                     records.insert(resolved, at: 0)
                 }
             }
-            await publishFace()
             if changed { signalChange() }
             return resolved
         }
-        resolutionTasks[trimmedID] = task
-        resolutionDecisions[trimmedID] = normalizedDecision
-        defer {
-            resolutionTasks.removeValue(forKey: trimmedID)
-            resolutionDecisions.removeValue(forKey: trimmedID)
-        }
+        resolutions[trimmedID] = (normalizedDecision, task)
+        defer { resolutions[trimmedID] = nil }
         return try await task.value
     }
 }

@@ -54,9 +54,8 @@ extension TurnEngine {
             surface: surface, sessionId: sessionId, turn: turn, emitReady: emitReady
         )
         addContextDeliveryDetails(
-            to: &payload, context: context, messages: messages, systemPrompt: systemPrompt,
-            volatileBlock: volatileBlock, ridesVolatileBlock: ridesVolatileBlock,
-            delivery: request.seed.delivery, prefix: prefix, runId: runId, sessionId: sessionId
+            to: &payload, seed: request.seed, messages: messages,
+            ridesVolatileBlock: ridesVolatileBlock, prefix: prefix, runId: runId, sessionId: sessionId
         )
         addContextPreviews(
             to: &payload, context: context, request: request,
@@ -165,22 +164,18 @@ extension TurnEngine {
     }
 
     private nonisolated static func addContextDeliveryDetails(
-        to payload: inout [String: JSONValue], context: TurnContext, messages: [LLMMessage],
-        systemPrompt: String, volatileBlock: String, ridesVolatileBlock: Bool,
-        delivery: ConversationPrefixSeeding.VolatileDelivery,
+        to payload: inout [String: JSONValue], seed: ConversationPrefixSeeding.Seed, messages: [LLMMessage],
+        ridesVolatileBlock: Bool,
         prefix: ConversationPrefixTelemetrySnapshot?, runId: String?, sessionId: String?
     ) {
+        let context = seed.context
         if let preparationMs = context.preparationMs {
             payload["preparationMs"] = .int(preparationMs)
         }
         payload["shapeVersion"] = .string("v2Prefix")
         payload["wireMessageCount"] = .int(Int64(messages.count))
         payload["snapshotBoundary"] = .string("opening_request")
-        payload["volatileDelivery"] = .string(
-            !ridesVolatileBlock ? ConversationPrefixSeeding.VolatileDelivery.none.rawValue
-                : delivery == .instructionsTail ? delivery.rawValue
-                : ConversationPrefixSeeding.VolatileDelivery.userLeadingBlock.rawValue
-        )
+        payload["volatileDelivery"] = .string(seed.delivery.rawValue)
         let historyDelivery = context.historyMessages.isEmpty ? "none" : "messages"
         payload["historyDelivery"] = .string(historyDelivery)
         if !context.historyMessages.isEmpty || context.turnVolatileBlock != nil {
@@ -197,22 +192,9 @@ extension TurnEngine {
             payload["volatileBlockChars"] = ridesVolatileBlock ? payload["dynamicChars"] : .int(0)
             payload["volatileBlockBytes"] = ridesVolatileBlock ? payload["dynamicBytes"] : .int(0)
         }
-        if systemPrompt.contains(AnthropicOAuthTransport.textToolProtocolHeader) {
-            do {
-                let catalog = try TextMarkerCodec.catalogSections(
-                    schemas: context.toolSchemas,
-                    names: context.toolsAvailable
-                )
-                func bytes(_ text: String, in host: String) -> Int {
-                    !text.isEmpty && host.contains(text) ? text.utf8.count : 0
-                }
-                payload["toolCatalogSystemBytes"] = .int(Int64(
-                    bytes(catalog.floor, in: systemPrompt) + bytes(catalog.appended, in: systemPrompt)
-                ))
-                payload["toolCatalogBriefBytes"] = .int(Int64(bytes(catalog.appended, in: volatileBlock)))
-            } catch {
-                payload["toolCatalogMeasurementError"] = .string(String(error.localizedDescription.prefix(1000)))
-            }
+        if let catalog = seed.textCatalog {
+            payload["toolCatalogSystemBytes"] = .int(Int64(catalog.floor.utf8.count))
+            payload["toolCatalogBriefBytes"] = .int(Int64(catalog.appended.utf8.count))
         }
         if let prefix {
             for (key, value) in prefix.payload { payload[key] = value }
@@ -374,6 +356,8 @@ extension TurnEngine {
             updateFingerprint(&hasher, label: prefix + ".base64", data: Data(base64.utf8))
             updateFingerprint(&hasher, label: prefix + ".name", data: Data((name ?? "").utf8))
             updateFingerprint(&hasher, label: prefix + ".byteSize", data: Data(String(max(0, byteSize)).utf8))
+        case .reasoning(let thought):
+            updateFingerprint(&hasher, label: label + ".reasoning", data: thought.item)
         }
     }
 

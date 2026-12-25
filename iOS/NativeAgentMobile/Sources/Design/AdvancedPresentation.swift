@@ -80,19 +80,6 @@ enum StatusConnectionPresentation {
         }
     }
 
-    static func presenceDetail(for state: SyncState) -> String? {
-        switch state {
-        case .current:
-            return nil
-        case .stale(_, let limit):
-            return "Expected to hear from your Mac within \(ageText(limit))."
-        case .neverSynced:
-            return "This iPhone has not heard from your Mac yet."
-        case .clockMismatch(let futureBy):
-            return "The Mac's last contact is \(ageText(futureBy)) ahead of this phone."
-        }
-    }
-
     static func needsAttention(_ state: SyncState) -> Bool {
         switch state {
         case .current: false

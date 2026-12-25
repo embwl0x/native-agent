@@ -12,8 +12,10 @@ public enum DoctorPlainCopy {
             return "warning"
         case "fail", "failed", "error", "timeout", "quarantined":
             return "failing"
-        case "unmeasured", "owed":
+        case "unmeasured":
             return "reading"
+        case "unread":
+            return status.lowercased()
         case "off", "not needed":
             return status.lowercased()
         default:

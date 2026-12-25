@@ -37,7 +37,7 @@ extension FaceActRouter {
             guard let token = fields["token"] else { throw Self.failure("telegram_token_required", "Enter the Telegram bot token.") }
             let current = try await engine.telegram.load()
             try await engine.telegram.configureTelegram(token: token, allowedChatIds: current.allowedChatIds,
-                allowedUserIds: current.allowedUserIds, requireMention: current.requireMention, model: "", reasoningEffort: "", enabled: current.enabled,
+                allowedUserIds: current.allowedUserIds, requireMention: current.requireMention, enabled: current.enabled,
                 restartPollLoop: { _ = await NativeAgentEngine.restartBackgroundLoop(id: "telegram_poll") })
             do { _ = try await engine.telegram.refresh() }
             catch {

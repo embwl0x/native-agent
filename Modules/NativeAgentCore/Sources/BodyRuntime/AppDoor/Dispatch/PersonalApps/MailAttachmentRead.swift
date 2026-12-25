@@ -27,12 +27,9 @@ enum MailAttachmentRead {
     }
 
     private static func message(input: [String: JSONValue]) throws -> (headers: [String: String], parts: [PartMIMERead.Part]) {
-        guard let locator = MailReadLocator.parse(input, allowMissingMessageID: true), !locator.messageID.isEmpty,
-              let accountID = locator.accountID else {
-            if let supplied = input["expected_account_id"], supplied != .null {
-                throw failure(10, "expected_account_id is not a Mail account id; copy it from a fresh mail.recent row.")
-            }
-            throw failure(6, "The local read needs expected_message_id and expected_account_id from a mail.recent row.")
+        guard let locator = MailReadLocator.parse(input, allowMissingMessageID: true),
+              locator.accountID != nil || (input["expected_account_id"] ?? .null) == .null else {
+            throw failure(6, "This is not a mail from mail.recent; list it again and give that row, or its message_id.")
         }
         let mismatch = failure(7, """
             Mismatch: message_id \(locator.id) is a different email than expected_message_id names. Use the identifiers from one fresh mail.recent row.
@@ -66,13 +63,14 @@ enum MailAttachmentRead {
         func identity(_ value: String) -> String { value.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "<>"))) }
         guard let mailbox = URL(string: text(0)), let indexPath = unsafe sqlite3_db_filename(database, "main") else { throw indexError }
         let host = mailbox.host ?? ""
-        guard host.caseInsensitiveCompare(accountID) == .orderedSame else {
+        if let accountID = locator.accountID, host.caseInsensitiveCompare(accountID) != .orderedSame {
             throw failure(10, """
                 Mismatch: Mail's index files message_id \(locator.id) under account id \(host.isEmpty ? "(none)" : host), not expected_account_id \
                 \(accountID). Use the identifiers from one fresh mail.recent row.
                 """)
         }
-        guard identity(text(1)) == identity(locator.messageID) else { throw mismatch }
+        let messageID = identity(text(1))
+        guard locator.messageID.isEmpty || messageID == identity(locator.messageID) else { throw mismatch }
         let root = URL(fileURLWithPath: unsafe String(cString: indexPath)).deletingLastPathComponent().deletingLastPathComponent()
         let box = mailbox.isFileURL ? mailbox
             : mailbox.path.split(separator: "/").map { String($0) + ".mbox" }.reduce(root.appendingPathComponent(host)) { $0.appendingPathComponent($1) }
@@ -86,7 +84,7 @@ enum MailAttachmentRead {
                     let file = store.appendingPathComponent("Data/\(shard)/Messages/\(locator.id).\(suffix)")
                     guard FileManager.default.fileExists(atPath: file.path) else { continue }
                     let message = try PartMIMERead.message(file, loadAttachments: true)
-                    guard identity(message.headers["message-id"] ?? "") == identity(locator.messageID) else { otherEmail = true; continue }
+                    guard identity(message.headers["message-id"] ?? "") == messageID else { otherEmail = true; continue }
                     return message
                 }
             }

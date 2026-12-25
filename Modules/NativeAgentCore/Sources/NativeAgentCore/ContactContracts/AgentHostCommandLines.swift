@@ -1,9 +1,9 @@
 import CoreFoundation
 import Dispatch
 import Synchronization
-import CryptoKit
 import Darwin
 import Foundation
+import NativeAgentShared
 import Security
 
 // Blueprint: | `AgentHostCommandLines.swift` | `AgentHostCommandLines`: CLI contracts and scrubbed launches |
@@ -252,10 +252,10 @@ public enum AgentHostCommandLines {
         if unsafe SecStaticCodeCreateWithPath(URL(fileURLWithPath: path) as CFURL, [], &code) == errSecSuccess, let code,
            unsafe SecCodeCopySigningInformation(code, [], &info) == errSecSuccess,
            let unique = (info as? [String: Any])?[kSecCodeInfoUnique as String] as? Data {
-            return "cdhash:" + unique.map { String(format: "%02x", $0) }.joined()
+            return "cdhash:" + SHA256Hex.encode(unique)
         }
         guard let bytes = try? Data(contentsOf: URL(fileURLWithPath: path), options: .mappedIfSafe) else { return nil }
-        return "sha256:" + SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        return "sha256:" + SHA256Hex.of(bytes)
     }
 
     public static func resolveExecutable(_ name: String, directories: [String], home: String) -> String? {

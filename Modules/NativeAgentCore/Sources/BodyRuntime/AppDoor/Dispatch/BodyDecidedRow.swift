@@ -2,24 +2,26 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import MindCore
-// Blueprint: | `BodyDecidedRow.swift` | Present a decision and its count |
+// Blueprint: | `BodyDecidedRow.swift` | Record what kind of decision the agent made on its own, for whom, and how many times |
 
 public enum BodyDecidedRow {
     static let source = "body_decided"
 
+    public enum Act: String, Sendable { case did, ran, allowed, kept, improved, reenabled }
+
     public static func kind(of matter: Experience) -> String? {
-        guard let from = matter.face?.from, from == source || from == "harness_decided", matter.id.hasPrefix(from + ".") else { return nil }
+        guard let from = matter.face?.from, Matter.ownDecisions.contains(from), matter.id.hasPrefix(from + ".") else { return nil }
         let parts = matter.id.dropFirst(from.count + 1).split(separator: ".", omittingEmptySubsequences: false)
         guard parts.count > 2 else { return nil }
         return parts.dropLast(2).joined(separator: ".")
     }
 
-    public static func post(turn: Turn, requester: String, tool: String, sessionID: String?, dataRoot: URL, ran: Bool = false) {
-        Task { [turn] in _ = await record(turn: turn, requester: requester, tool: tool, sessionID: sessionID, dataRoot: dataRoot, ran: ran) }
+    public static func post(turn: Turn, requester: String, tool: String, sessionID: String?, dataRoot: URL, act: Act = .did) {
+        Task { [turn] in _ = await record(turn: turn, requester: requester, tool: tool, sessionID: sessionID, dataRoot: dataRoot, act: act) }
     }
 
     public static func record(turn: Turn,
-        requester: String, tool: String, sessionID: String?, dataRoot: URL, ran: Bool = false
+        requester: String, tool: String, sessionID: String?, dataRoot: URL, act: Act = .did
     ) async -> (id: String, decisions: Int)? {
         let envelope = TurnEnvelope.current(turn: turn, surface: "")
         let requester: String = {
@@ -44,8 +46,8 @@ public enum BodyDecidedRow {
             displayName = requester
             contactFailure = error
         }
-        let key = "\(source).\(requester).\(tool)"
-        let title = "I \(ran ? "ran" : "allowed"): \(displayName) → \(tool)"
+        let key = "\(source).\(act.rawValue):\(requester).\(tool)"
+        let title = "I \(act == .allowed ? "allowed" : "ran"): \(displayName) → \(tool)"
         var words = sessionID.map { "Session: " + $0 } ?? ""
         if let contactFailure { words += "\nContact lookup unavailable: " + contactFailure.localizedDescription }
         do {

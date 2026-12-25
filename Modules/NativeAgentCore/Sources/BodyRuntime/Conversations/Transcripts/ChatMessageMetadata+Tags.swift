@@ -7,14 +7,16 @@ extension ChatMessageMetadata {
     public var isPendingApproval: Bool {
         kind == Self.approvalPendingKind
     }
+
+    public var isAskTakenBack: Bool { kind == ChatTranscriptToolMessageKind.approvalTakenBack }
+
     public static func syntheticError(
         _ message: String,
-        userRowPersisted: Bool = true,
         inputHadAttachments: Bool = false
     ) -> ChatMessageMetadata {
         var metadata = ChatMessageMetadata()
         metadata.error = message
-        metadata.syntheticUserRowPersisted = userRowPersisted
+        metadata.syntheticUserRowPersisted = true
         metadata.syntheticInputHadAttachments = inputHadAttachments
         return metadata
     }

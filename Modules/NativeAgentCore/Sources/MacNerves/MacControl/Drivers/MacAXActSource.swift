@@ -7,7 +7,7 @@ import CoreGraphics
 import AppKit
 import Carbon
 import NativeAgentShared
-// Blueprint: | `MacAXActSource.swift` | AX targets retain stage, cause and remedy; window identity and URL evidence stay exact; a window's title, minimizing, full screen, move or size changing is an effect a key or a click on the window's own title-bar buttons can show |
+// Blueprint: | `MacAXActSource.swift` | AX targets retain stage, cause and remedy; window identity and URL evidence stay exact; the app's own front window being another one after an input is that input's answer, read one way for a press and for `MacWindowThing` |
 
 public struct MacAXActTarget: Sendable, Equatable {
     public let handle: Int
@@ -60,7 +60,7 @@ public struct MacAXActTarget: Sendable, Equatable {
 
 public struct MacAXActOutcome: Sendable, Equatable {
     public enum Status: String, Sendable {
-        case performed, unsupported, failed, invalidTarget
+        case performed, unanswered, unsupported, failed, invalidTarget, moved
         case unverified
     }
     public let status: Status
@@ -69,6 +69,12 @@ public struct MacAXActOutcome: Sendable, Equatable {
     public let nativeCode: Int?
     public let remedy: JSONValue?
     public var rawValue: String { status.rawValue }
+    public var isSent: Bool { status == .performed || status == .unanswered }
+
+    static func wasSent(_ receipt: JSONValue) -> Bool {
+        guard let outcome = receipt.objectValue?["ax_outcome"]?.stringValue.flatMap(Status.init(rawValue:)) else { return false }
+        return outcome == .performed || outcome == .unanswered
+    }
 
     public init(status: Status, emissionAttempted: Bool, cause: String? = nil,
                 nativeCode: Int? = nil, remedy: JSONValue? = nil) {
@@ -83,8 +89,10 @@ public struct MacAXActOutcome: Sendable, Equatable {
         cause: "The target does not support the requested AX operation.")
     public static let invalidTarget = Self(status: .invalidTarget, emissionAttempted: false,
         cause: "The captured AX target no longer resolves.")
+    public static let moved = Self(status: .moved, emissionAttempted: false,
+        cause: "The text or its selection changed after it was read; nothing was written.")
     public static let failed = Self(status: .failed, emissionAttempted: true,
-        cause: "The AX result is unavailable; inspect the affected app before another action.")
+        cause: "The AX result is unavailable.")
 
     public var receipt: [String: JSONValue] {
         ["ax_outcome": .string(rawValue), "ax_emission_attempted": .bool(emissionAttempted),
@@ -115,25 +123,40 @@ public struct MacAXWindowRef: Sendable, Equatable {
 
 struct MacWindowSurface: Sendable {
     enum Change: String {
-        case attached = "A sheet opened on the target window."
-        case detached = "A sheet detached from the target window."
-        case gone = "The target window closed or detached from its parent."
-        case popover = "A popover opened."
+        case attached = "A sheet is up on the window."
+        case detached = "The sheet is gone."
+        case gone = "The window is closed."
+        case popover = "A popover is open."
+        case front = "Another window of the app is in front now."
     }
     let window: MacAXWindowIdentity
     let sheets: [MacAXNativeElementIdentity]?
     let children: [MacAXNativeElementIdentity]?
-    let parent: MacAXNativeElementIdentity?
-    let minimized: Bool?
-    let fullScreen: Bool?
-    let titleButtons: [MacAXFrame]
+    let front: [MacAXNativeElementIdentity]?
 
-    private static func members(_ element: AXUIElement, _ attribute: String, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
+    static func members(_ element: AXUIElement, _ attribute: String, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
         let read: CFTypeRef?
         do { read = try MacAXAttributeRead.checkedRaw(element, attribute, context: context) } catch { return nil }
         guard let raw = read else { return [] }
         guard let elements = raw as? [AnyObject], elements.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
         return elements.map { MacAXNativeElementIdentity(element: $0 as! AXUIElement) }
+    }
+
+    static func sheets(on window: AXUIElement, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
+        members(window, kAXChildrenAttribute, context).flatMap { attachments(among: $0, context)?.sheets }
+    }
+
+    static func attachments(among children: [MacAXNativeElementIdentity], _ context: MacOperationContext)
+        -> (sheets: [MacAXNativeElementIdentity], popovers: [MacAXNativeElementIdentity])? {
+        var sheets: [MacAXNativeElementIdentity] = [], popovers: [MacAXNativeElementIdentity] = []
+        do {
+            for child in children {
+                let role = try MacAXAttributeRead.checkedRaw(child.element, kAXRoleAttribute, context: context) as? String
+                if role == kAXSheetRole { sheets.append(child) }
+                if role == "AXPopover" { popovers.append(child) }
+            }
+        } catch { return nil }
+        return (sheets, popovers)
     }
 
     private static func isPopover(_ child: MacAXNativeElementIdentity, _ context: MacOperationContext) -> Bool {
@@ -143,6 +166,26 @@ struct MacWindowSurface: Sendable {
     static func listed(_ pid: Int32, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
         guard !PersonOnlyWindows.isOwnProcess(pid) else { return nil }
         return MacAXExecutionLane.sync { members(AXUIElementCreateApplication(pid), kAXWindowsAttribute, context.with(\.evidence, nil)) }
+    }
+
+    static func front(_ pid: Int32, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
+        guard !PersonOnlyWindows.isOwnProcess(pid) else { return nil }
+        return MacAXExecutionLane.sync { current(kAXFocusedWindowAttribute, of: AXUIElementCreateApplication(pid), context.with(\.evidence, nil)) }
+    }
+
+    static func current(_ attribute: String, of app: AXUIElement, _ context: MacOperationContext) -> [MacAXNativeElementIdentity]? {
+        if let held = context.seat?.answer(app, attribute, until: context.readsUntil) { return held.map { [MacAXNativeElementIdentity(element: $0)] } ?? [] }
+        let read: CFTypeRef?
+        do { read = try MacAXAttributeRead.checkedRaw(app, attribute, context: context) } catch { return nil }
+        guard let raw = read else { return [] }
+        guard CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return [MacAXNativeElementIdentity(element: raw as! AXUIElement)]
+    }
+
+    static func cameForward(_ pid: Int32, since front: [MacAXNativeElementIdentity]?, besides window: MacAXNativeElementIdentity?,
+                            context: MacOperationContext) -> Change? {
+        guard let front, let now = Self.front(pid, context)?.first, now != window, !front.contains(now) else { return nil }
+        return .front
     }
 
     static func newWindow(_ pid: Int32, since listed: [MacAXNativeElementIdentity]?, known: [MacAXWindowRef], context: MacOperationContext) -> Bool? {
@@ -156,68 +199,48 @@ struct MacWindowSurface: Sendable {
         } }
     }
 
+    static func standing(_ window: MacAXWindowIdentity?, context: MacOperationContext) -> MacAXNativeElementIdentity? {
+        guard let window, let native = window.nativeWindow, !PersonOnlyWindows.isOwnProcess(window.pid),
+              context.liveWindows.stands(native, until: context.readsUntil) else { return nil }
+        return native
+    }
+
     init?(_ window: MacAXWindowIdentity?, context: MacOperationContext) {
-        guard let window, let native = window.nativeWindow, !PersonOnlyWindows.isOwnProcess(window.pid) else { return nil }
+        guard let window, let native = Self.standing(window, context: context) else { return nil }
         self.window = window
         let context = context.with(\.evidence, nil)
-        titleButtons = MacAXExecutionLane.sync {
-            [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute, "AXFullScreenButton"].compactMap { attribute in
-                MacAXAttributeRead.copyElement(native.element, attribute, context: context).flatMap { try? MacAXAttributeRead.checkedFrame($0, context: context) }
-            }
-        }
-        (sheets, children, parent, minimized, fullScreen) = MacAXExecutionLane.sync {
-            let sheets = Self.members(native.element, "AXSheets", context), children = Self.members(native.element, kAXChildrenAttribute, context)
-            let minimized = MacAXAttributeRead.copyRaw(native.element, kAXMinimizedAttribute, context: context) as? Bool
-            let fullScreen = MacAXAttributeRead.copyRaw(native.element, "AXFullScreen", context: context) as? Bool
-            guard window.role == kAXSheetRole || MacPerceptionCompiler.modalSubroles.contains(window.subrole ?? ""),
-                  let parent = MacAXAttributeRead.copyElement(native.element, kAXParentAttribute, context: context),
-                  Self.members(parent, "AXSheets", context)?.contains(native) == true else { return (sheets, children, nil, minimized, fullScreen) }
-            return (sheets, children, MacAXNativeElementIdentity(element: parent), minimized, fullScreen)
+        front = Self.front(window.pid, context)
+        (sheets, children) = MacAXExecutionLane.sync {
+            let children = Self.members(native.element, kAXChildrenAttribute, context)
+            return (children.flatMap { Self.attachments(among: $0, context)?.sheets }, children)
         }
     }
 
     func change(context: MacOperationContext, observed: Self? = nil, removed: (MacAXNativeElementIdentity) -> Bool = { _ in true }) -> Change? {
         guard let native = window.nativeWindow else { return nil }
-        if window.closed == true { return .gone }
+        if window.closed(context: context) == true { return .gone }
         let context = context.with(\.evidence, nil)
         return MacAXExecutionLane.sync {
-            if let parent, Self.members(parent.element, "AXSheets", context)?.contains(native) == false { return .gone }
             let seen = observed?.window.nativeWindow == native ? observed : nil
-            if let sheets, let after = seen?.sheets ?? Self.members(native.element, "AXSheets", context) {
+            if let sheets, let after = seen?.sheets ?? Self.sheets(on: native.element, context) {
                 if sheets.contains(where: { !after.contains($0) && removed($0) }) { return .detached }
                 if after.contains(where: { !sheets.contains($0) }) { return .attached }
             }
-            guard let children, let after = seen?.children ?? Self.members(native.element, kAXChildrenAttribute, context) else { return nil }
-            return after.contains(where: { !children.contains($0) && Self.isPopover($0, context) }) ? .popover : nil
+            if let children, let after = seen?.children ?? Self.members(native.element, kAXChildrenAttribute, context),
+               after.contains(where: { !children.contains($0) && Self.isPopover($0, context) }) { return .popover }
+            return Self.cameForward(window.pid, since: front, besides: native, context: context)
         }
     }
 
-    func holdsTitleButton(x: Double?, y: Double?) -> Bool {
-        guard let point = MacPointerPosition(x: x ?? .nan, y: y ?? .nan) else { return false }
-        return titleButtons.contains { point.isInside($0) }
-    }
-
-    func reshaped(context: MacOperationContext) -> String? {
-        guard let native = window.nativeWindow, window.closed != true else { return nil }
+    static func holdsTitleButton(_ window: MacAXNativeElementIdentity?, x: Double?, y: Double?, context: MacOperationContext) -> Bool {
+        guard let window, let point = MacPointerPosition(x: x ?? .nan, y: y ?? .nan) else { return false }
         let context = context.with(\.evidence, nil)
         return MacAXExecutionLane.sync {
-            let element = native.element
-            if minimized == false, MacAXAttributeRead.copyRaw(element, kAXMinimizedAttribute, context: context) as? Bool == true {
-                return "The window is minimized now."
+            [kAXCloseButtonAttribute, kAXMinimizeButtonAttribute, kAXZoomButtonAttribute, "AXFullScreenButton"].contains { attribute in
+                guard let button = MacAXAttributeRead.copyElement(window.element, attribute, context: context),
+                      let frame = try? MacAXAttributeRead.checkedFrame(button, context: context) else { return false }
+                return point.isInside(frame)
             }
-            if let fullScreen, let now = MacAXAttributeRead.copyRaw(element, "AXFullScreen", context: context) as? Bool, now != fullScreen {
-                return now ? "The window entered full screen." : "The window left full screen."
-            }
-            if let before = window.title, let now = MacAXAttributeRead.copyRaw(element, kAXTitleAttribute, context: context) as? String,
-               !now.isEmpty, now != before {
-                return "The window's title changed to \"\(now)\"."
-            }
-            guard let before = window.frame, let now = try? MacAXAttributeRead.checkedFrame(element, context: context),
-                  !MacAXWindowIdentity.rectsMatch(before, now) else { return nil }
-            let tolerance = MacAXWindowIdentity.rectTolerance
-            return abs(before.w - now.w) <= tolerance && abs(before.h - now.h) <= tolerance
-                ? "The window moved to (\(Int(now.x)), \(Int(now.y)))."
-                : "The window is now \(Int(now.w))×\(Int(now.h)) at (\(Int(now.x)), \(Int(now.y)))."
         }
     }
 }
@@ -230,6 +253,13 @@ public struct MacAXTextInput: Sendable, Equatable {
     public func inserting(_ text: String) -> String {
         (value as NSString).replacingCharacters(in: selection, with: text)
     }
+
+    private var selectedWords: String { (value as NSString).substring(with: selection) }
+
+    func editsWhatWasRead(_ read: MacAXTextInput) -> Bool {
+        selection.length == 0 && read.selection.length == 0
+            || selection == read.selection && selectedWords.utf16.elementsEqual(read.selectedWords.utf16)
+    }
 }
 
 public protocol MacAXActSource: Sendable {
@@ -240,23 +270,32 @@ public protocol MacAXActSource: Sendable {
     func resolve(path: [Int], inWindow window: MacAXWindowRef, readEnabled: Bool, context: MacOperationContext) -> MacAXPidResolution
     func uniqueTarget(role: String, label: String, labelSource: String, inWindow window: MacAXWindowRef, context: MacOperationContext) throws -> MacAXActTarget?
     func resolve(menuPath: [Int], inAppPid pid: Int32, titlePath: [String]?, context: MacOperationContext) -> MacAXPidResolution
+    func closingButton(for target: MacAXActTarget, aimedAtSurface: Bool, context: MacOperationContext) -> MacAXClosingButton?
     func perform(_ target: MacAXActTarget, action: String, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
     func setValue(_ target: MacAXActTarget, value: String, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
-    func setSelectedText(_ target: MacAXActTarget, text: String, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
+    func setSelectedText(_ target: MacAXActTarget, text: String, over read: MacAXTextInput, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
     func setSelectedTextRange(_ target: MacAXActTarget, range: NSRange, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
     func isFocusedElement(_ target: MacAXActTarget, pid: Int32, context: MacOperationContext) -> Bool
     func focusedElement(pid: Int32, context: MacOperationContext) -> MacAXActTarget?
     func acceptsTextInput(_ target: MacAXActTarget, context: MacOperationContext) -> Bool
     func matchesTextInputTarget(_ focused: MacAXActTarget, target: MacAXActTarget, context: MacOperationContext) -> Bool
+    func namesNoSecret(_ target: MacAXActTarget, context: MacOperationContext) -> Bool
     func elementAtPosition(x: Double, y: Double, pid: Int32, context: MacOperationContext) -> MacAXActTarget?
     func textInput(_ target: MacAXActTarget, context: MacOperationContext) -> MacAXTextInput?
-    func url(of target: MacAXActTarget, context: MacOperationContext) throws -> URL?
     func menuShortcut(_ target: MacAXActTarget, context: MacOperationContext) -> (glyphs: String, chord: String)?
     func setFocused(_ target: MacAXActTarget, turn: Turn, context: MacOperationContext) -> MacAXActOutcome
     func focusedWindow(pid: Int32, context: MacOperationContext) -> MacAXWindowRef?
     func raise(_ window: MacAXWindowRef, context: MacOperationContext) async -> MacAXActOutcome
     var raiseDiagnostic: String? { get }
     func reread(_ target: MacAXActTarget, context: MacOperationContext) -> MacAXActTarget?
+}
+
+extension MacAXActSource {
+    func keyWindow(pid: Int32, on window: MacAXWindowRef, context: MacOperationContext) -> MacAXWindowRef? {
+        guard let focused = focusedWindow(pid: pid, context: context) else { return nil }
+        guard focused.handle != window.handle, let sheet = focused.identity.nativeWindow, let own = window.identity.nativeWindow else { return focused }
+        return MacAXExecutionLane.sync { MacWindowSurface.sheets(on: own.element, context) }?.contains(sheet) == true ? window : focused
+    }
 }
 
 public extension MacAXActSource {

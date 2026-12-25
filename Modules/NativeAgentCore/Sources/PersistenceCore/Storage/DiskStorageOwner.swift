@@ -1,11 +1,16 @@
 import Foundation
-import CryptoKit
+import NativeAgentShared
 // Blueprint: | `DiskStorageOwner.swift` | `DiskStorageOwner`; Contained retention moves preserve history in Trash. |
 
 public struct DiskStorageOwner: Sendable {
     public struct Candidate: Codable, Equatable, Sendable {
         public let identity: String
         public let sizeBytes: Int64
+
+        public init(identity: String, sizeBytes: Int64) {
+            self.identity = identity
+            self.sizeBytes = sizeBytes
+        }
     }
 
     public struct Plan: Codable, Sendable {
@@ -111,8 +116,7 @@ public struct DiskStorageOwner: Sendable {
             }
             if let readError { throw readError }
         } else if type != .typeRegular { throw CocoaError(.fileReadUnsupportedScheme) }
-        let digest = SHA256.hash(data: Data(entries.sorted().joined(separator: "\0").utf8))
-            .map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256Hex.of(utf8: entries.sorted().joined(separator: "\0"))
         return (url, Candidate(identity: digest, sizeBytes: bytes))
     }
 }

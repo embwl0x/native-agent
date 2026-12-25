@@ -8,33 +8,33 @@ import SenseCore
 
 extension AppQuietToolHost {
 
-    func runMind(verb: String, input: [String: JSONValue], turn: Turn) async -> QuietMindOutcome {
+    func runMind(verb: String, input: [String: JSONValue], turn: Turn) async throws -> QuietMindOutcome {
         if verb == "rem", input["repair"] == .bool(true) {
             do {
                 _ = try await NativeAgentEngine.runRem(dataRoot: appModel.engine.dataRoot, repair: true)
-                return (true, "REM staging checked under Trust and archival completed without generating new proposals.", [:])
             } catch { return (false, error.localizedDescription, [:]) }
+            return try HostWords("REM staging checked under Trust and archival completed without generating new proposals.").outcome()
         }
         if verb == "misses" { return await AppToolExecutor.quietMindMisses(dataRoot: appModel.engine.dataRoot, turn: turn) }
         if verb == "sleep" {
             switch await NativeAgentEngine.sleep(dataRoot: appModel.engine.dataRoot) {
             case .started(let began):
-                return (true, "The night started. It runs the available dream and REM work, then reads your parts; "
+                return try SleepAnswer("The night started. It runs the available dream and REM work, then reads your parts; "
                     + "a thought follows if that reading or a dream asks for one. It is your own night, whoever asked for it. "
                     + "mind.night shows the reading once it settles.",
-                    ["admission": .string("started"), "beganAt": .double(began.timeIntervalSince1970)])
+                    began: NativeTimestampFormat.plainZulu(began)).outcome()
             case .stopped(let began):
                 return (false, "The night was admitted and stopped before its dream and part reading ran.",
-                    ["status": .string("stopped"), "admission": .string("started"), "beganAt": .double(began.timeIntervalSince1970),
+                    ["status": .string("stopped"), "began": .string(NativeTimestampFormat.plainZulu(began)),
                      "effects": .string("occurred")])
             case .alreadyRunning(let began):
                 return (false, "The night that began at \(NativeTimestampFormat.plainZulu(began)) is already running; "
                     + "mind.night shows its reading once it settles.",
-                    ["status": .string("already_running"), "admission": .string("already_running"), "beganAt": .double(began.timeIntervalSince1970),
+                    ["status": .string("already_running"), "began": .string(NativeTimestampFormat.plainZulu(began)),
                      "execution": .string("not_run"), "effects": .string("none")])
             case .failed(let cause):
                 return (false, "The night did not start: " + cause,
-                    ["status": .string("failed"), "admission": .string("failed"), "cause": .string(cause),
+                    ["status": .string("failed"), "cause": .string(cause),
                      "execution": .string("not_run"), "effects": .string("none")])
             }
         }
@@ -48,14 +48,11 @@ extension AppQuietToolHost {
                 since = date
             } else { since = through.addingTimeInterval(-86_400) }
             do {
-                guard case .object(let reading) = try await EngineSleep.read(dataRoot: appModel.engine.dataRoot, since: since, through: through) else {
-                    return (false, "The night's reading returned no fields; nothing was read.", [:])
-                }
-                return (true, "The night's reading of your parts, as numbers and ids.", reading)
+                return try await EngineSleep.read(dataRoot: appModel.engine.dataRoot, since: since, through: through).outcome()
             } catch { return (false, error.localizedDescription, ["argument_path": .string("since")]) }
         }
         guard let runtime = NativeAgentEngine.liveCognition else { return (false, "There is no running mind: it starts when setup finishes.", [:]) }
-        return await AppToolExecutor.runQuietMind(
+        return try await AppToolExecutor.runQuietMind(
             verb: verb, input: input, runtime: runtime,
             dataRoot: appModel.engine.dataRoot, remPolicy: trustPolicy, turn: turn,
             dreamEnabled: { try await dreamEnabled() },
@@ -82,7 +79,7 @@ extension AppQuietToolHost {
                     invocation: Parts.Invocation) async -> QuietMindOutcome {
         let outcome = await CapabilityLifecycleCommands(dataRootOverride: appModel.engine.dataRoot)
             .managePart(verb: verb, input: input, steer: steer, turn: turn, invocation: invocation)
-        if outcome.refreshTools { await appModel.engine.pages.refresh(page: "capabilities") }
+        if outcome.refreshTools { await appModel.engine.pages.changed(page: "capabilities") }
         if let status = outcome.toolStatus {
             let message = status.message.trimmingCharacters(in: .whitespacesAndNewlines)
             if !message.isEmpty { appModel.statusText = message }

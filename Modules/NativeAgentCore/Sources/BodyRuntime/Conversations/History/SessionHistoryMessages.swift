@@ -4,14 +4,12 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `SessionHistoryMessages.swift` | Project the held slice into adjacent roles and shared delivered identities. Measure individual rows in their replay form only for a budget cut |
+// Blueprint: | `SessionHistoryMessages.swift` | Project the held slice into adjacent roles and shared delivered identities. Add each row's held width; the text is never walked again to size it |
 
 package enum SessionHistoryMessages {
     package struct Result: Sendable {
         package let messages: [LLMMessage]
-        package var characters: Int {
-            LLMMessage.inputCharacters(messages, system: nil, tools: [])
-        }
+        package var characters = 0
         package let replayedRunIds: Set<String>
         package let historyIdentities: Set<String>
         package var contextWindow: String = "0:"
@@ -21,55 +19,11 @@ package enum SessionHistoryMessages {
         )
     }
 
-    package struct Admission: Sendable {
-        let renderables: [SessionHistoryPromptRenderer.Renderable]
-        package var heldRows: Int { renderables.count }
-    }
-
-    package static func admission(
-        messages: [HistoryChatMessage], dataRoot: URL,
-        historyLimit: Int,
-        budget: ContextBudgetPolicy.Resolved
-    ) async -> Admission? {
-        admission(
-            renderables: await SessionHistoryPromptRenderer.renderables(messages, dataRoot: dataRoot, cacheableOnly: false),
-            historyLimit: historyLimit
-        )
-    }
-
-    package static func admission(
-        renderables: [SessionHistoryPromptRenderer.Renderable],
-        historyLimit: Int
-    ) -> Admission? {
-        guard historyLimit > 0, !renderables.isEmpty else { return nil }
-        return Admission(renderables: renderables)
-    }
-
-    private static func message(_ row: SessionHistoryPromptRenderer.Renderable) -> (role: LLMMessage.Role, text: String) {
-        if row.isTool || row.role == "assistant" { return (.assistant, row.replayed) }
-        if row.role == "user" { return (.user, row.replayedUserText) }
-        return (.user, "[\(row.role)] " + row.replayed)
-    }
-
-    static func prefixCharacters(_ admission: Admission) -> [Int] {
-        var widths: [String: Int] = [:]
-        widths.reserveCapacity(admission.heldRows)
-        for row in admission.renderables where !row.replayed.isEmpty {
-            widths[row.historyIdentity] = message(row).text.count
-        }
-        var prefix = [0]
-        prefix.reserveCapacity(admission.heldRows + 1)
-        for (index, row) in admission.renderables.enumerated() {
-            prefix.append(prefix[index] + (widths[row.historyIdentity] ?? 0))
-        }
-        return prefix
-    }
-
     static func project(_ admitted: ArraySlice<SessionHistoryPromptRenderer.Renderable>) -> Result {
         guard let first = admitted.first else { return .empty }
         var messages: [LLMMessage] = []
         var groupRole: LLMMessage.Role?
-        var groupText = ""
+        var groupText = "", characters = 0
         var historyIdentities = Set<String>()
         var replayedRunIds = Set<String>()
 
@@ -78,10 +32,13 @@ package enum SessionHistoryMessages {
         }
 
         for row in admitted where !row.replayed.isEmpty {
-            let (role, text) = message(row)
+            let role: LLMMessage.Role = row.isTool || row.role == "assistant" ? .assistant : .user, text = row.wire
             if groupRole == nil, role == .assistant {
-                messages.append(.user("[Earlier conversation; your retained replies and call results follow.]"))
+                let opening = "[Earlier conversation; your retained replies and call results follow.]"
+                messages.append(.user(opening))
+                characters += opening.count
             }
+            characters += row.width + (role == groupRole ? 2 : 0)
             if !row.isTool, row.role == "user", let runId = row.runId { replayedRunIds.insert(runId) }
             historyIdentities.insert(row.historyIdentity)
             if role == groupRole {
@@ -96,7 +53,7 @@ package enum SessionHistoryMessages {
         finishGroup()
 
         return Result(
-            messages: messages,
+            messages: messages, characters: characters,
             replayedRunIds: replayedRunIds,
             historyIdentities: historyIdentities,
             contextWindow: first.historyIdentity

@@ -5,7 +5,6 @@ public struct ICloudPhoneRoute: Sendable, Equatable {
     let routeKey: String
     let replyTo: String
     static let clientSurfaces: Set<String> = ["iphone"]
-    static let repairOperation = "phone.chat.route"
 
     struct Malformed: Error {
         let field: String

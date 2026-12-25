@@ -11,11 +11,6 @@ extension OwnedProgramRunner.Journal {
         notebookEffect = .none
         notebookListChange = nil
         unjournaled = !preview && kind == "primitive" && host.primitiveAction(id)?.journaled == false
-        if part, ledgerBytes >= 4 * 1024 * 1024 {
-            stopped = ["reason": .string("output_limit"), "detail": .string("The run's receipt ledger reached 4 MiB; no further call ran.")]
-            return encode(["ok": .bool(false), "reason": .string("output_limit"),
-                           "detail": stopped?["detail"] ?? .null, "stopped": .bool(true)], line: line, n: ledger.count + 1)
-        }
         let n = ledger.count + 1
         var row: [String: JSONValue] = ["n": .int(Int64(n)), "line": .int(Int64(line))]
         if strict, !steps.isEmpty { row["step"] = .int(Int64(steps.count)) }
@@ -25,6 +20,10 @@ extension OwnedProgramRunner.Journal {
             refusedAfterStop += 1
             let at = stopped["line"]?.scalarText ?? "?"
             return job.refuse("stopped", "The script stopped at line \(at); no app call runs after that.", stop: true)
+        }
+        guard ledgerBytes < OwnedProgramRunner.ledgerLimit else {
+            return job.mark("output_limit", "The list of what this run did is full at 4 MiB, so it stopped before call \(n). "
+                + "The \(ledger.count) calls before it are done. Go on from call \(n) in another run.")
         }
         let registeredAction: OwnedProgramAction?
         do {
@@ -184,9 +183,6 @@ extension OwnedProgramRunner.Journal {
         func text(_ i: Int) -> String { given.indices.contains(i) ? given[i].scalarText ?? "" : "" }
         switch kind {
         case "step":
-            guard steps.count < OwnedProgramRunner.stepLimit else {
-                return job.mark("step_limit", "A run declares at most \(OwnedProgramRunner.stepLimit) steps.")
-            }
             steps.append((String(text(0).prefix(160)), String(text(1).prefix(400))))
             if given.count > 2, case .object(let options) = given[2], case .int(let of)? = options["of"], of > 0 {
                 stepTotal = Int(of)
@@ -242,16 +238,9 @@ extension OwnedProgramRunner.Journal {
             guard given.count <= 1 else {
                 return job.refused("invalid_args", "\(id) takes one named-argument object; nothing ran.", call: name)
             }
-            guard part || actions < OwnedProgramRunner.actionLimit else {
-                return job.halt("action_limit", "A script does at most \(OwnedProgramRunner.actionLimit) actions.", call: name)
-            }
-            actions += 1
             input = [:]
         case "action":
             name = id
-            guard part || actions < OwnedProgramRunner.actionLimit else {
-                return job.halt("action_limit", "A script does at most \(OwnedProgramRunner.actionLimit) actions.", call: name)
-            }
             switch binding?.input(given) ?? host.doorInput(id: id, given: given) {
             case .success(let built):
                 input = built
@@ -268,7 +257,6 @@ extension OwnedProgramRunner.Journal {
                     }
                 } else if let version = newest[action.page] { input["expected_version"] = .string(version) }
             }
-            actions += 1
         default:
             job.row["read_only"] = .bool(true)
             job.row["effects"] = .string("none")
@@ -279,15 +267,10 @@ extension OwnedProgramRunner.Journal {
                 return job.refused("invalid_args", "app.read takes page and optional item, not extra arguments. Use app.<action>({args}) "
                     + "to select a target. Nothing was read.", call: name)
             }
-            guard part || reads < OwnedProgramRunner.readLimit else {
-                return job.halt("read_limit", "A script does at most \(OwnedProgramRunner.readLimit) reads.", call: name)
-            }
-            reads += 1
             input = Self.readInput(kind: kind, given: given)
             input[host.scriptKey] = .bool(true)
             if host.opensHomeItem(input) {
-                return job.refused("action_required", "A script never opens a home item, since one can send or change something; "
-                    + "this name was not looked up, so it may not exist. Read home with app.read(\"home\") to see its items and open one yourself.",
+                return job.refused("action_required", "I can only open a named Home record in a live script. Use the item's action for changes.",
                     call: name)
             }
         }
@@ -321,6 +304,7 @@ extension OwnedProgramRunner.Journal {
         let readContent = OwnedProgramRunner.ReadContent()
         var callExecution = execution
         callExecution.readContent = readContent
+        callExecution.answerRoom = part ? max(0, OwnedProgramRunner.ledgerLimit - ledgerBytes) / 2 : nil
         let receipt: JSONValue
         if kind == "primitive", preview, write, id != PartOpenURLRequest.operation, host.primitiveAction(id)?.program != true {
             receipt = .object(["status": .string("preview"), "execution": .string("preview"), "effects": .string("none"), "result": .null])
@@ -332,9 +316,8 @@ extension OwnedProgramRunner.Journal {
         let envelope: JSONValue = if kind == "primitive", case .object(let fields) = receipt {
             .object(fields.filter { $0.key != "result" })
         } else { receipt }
-        if case .object(let fields) = envelope, let effects = OwnedProgramRunner.effects(fields) {
-            job.row["effects"] = .string(effects.rawValue)
-        }
+        let effects = envelope.objectValue.flatMap(OwnedProgramRunner.effects)
+        if let effects { job.row["effects"] = .string(effects.rawValue) }
         var readIdentityFailure: String?
         if strict, !write {
             do {
@@ -349,10 +332,10 @@ extension OwnedProgramRunner.Journal {
                 stopped = ["line": .int(Int64(line)), "reason": .string("read_identity_unavailable"), "detail": .string(detail)]
             }
         }
-        let receipted = if case .object(let fields) = receipt {
+        let receipted = if kind == "primitive", case .object(let fields) = receipt {
             fields["status"]?.scalarText != nil
                 && ToolFailureError.Effects(rawValue: JSONValue.trimmedScalarTextOrEmpty(fields["effects"])) != nil
-                && (!host.evidence(envelope).successful || fields["result"] != nil)
+                && (fields["result"] != nil || !host.evidence(envelope).successful)
         } else { false }
         let (outcome, reason, detail): (OwnedProgramRunner.Outcome, String, String)
         if let readIdentityFailure {
@@ -374,7 +357,7 @@ extension OwnedProgramRunner.Journal {
             job.row["result_bytes"] = .null
             if part { unserializable(error) }
         }
-        if kind == "action" || kind == "primitive" { record(receipt, envelope: envelope, into: &job.row) } else if case .object(let read) = receipt {
+        if kind == "action" || kind == "primitive" { record(receipt, into: &job.row) } else if case .object(let read) = receipt {
             if let version = read["version"] { job.row["version"] = version }
             if let execution = read["execution"] { job.row["execution"] = execution }
         }
@@ -416,12 +399,12 @@ extension OwnedProgramRunner.Journal {
             job.row["status"] = .string("failed")
             job.row["reason"] = .string(reason)
             if !detail.isEmpty { job.row["detail"] = .string(detail) }
-            if strict, case .object(let fields) = envelope {
-                let effects = OwnedProgramRunner.effects(fields) ?? (fields["status"] == .string("preview") ? ToolFailureError.Effects.none : nil)
-                if let effects { job.row["effects"] = .string(effects.rawValue) }
+            if strict, effects == nil, envelope.objectValue?["status"] == .string("preview") {
+                job.row["effects"] = .string("none")
             }
             job.failed(reason)
             append(.object(job.row))
+            nextResults[n] = receipt.objectValue?["next_result"]
             return job.answer(["ok": .bool(false), "reason": .string(reason), "detail": .string(detail.isEmpty ? reason : detail),
                            "stopped": .bool(false), "receipt": receipt, "effects": job.row["effects"] ?? .string("unknown"),
                            "call": .string(name)])

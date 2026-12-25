@@ -29,9 +29,10 @@ public enum SlackRuntimeStateFeed {
         ), !stateDirectoryIsDirectory.boolValue {
             return .unavailable("Slack runtime state root is not a directory")
         }
-        guard FileManager.default.fileExists(atPath: path.path) else { return .absent }
         do {
-            let snapshot = try SlackRuntimeStateStore.snapshot(from: JSONValue.parse(Data(contentsOf: path)))
+            let state = try SlackRuntimeStateStore.saved(dataRoot: dataRoot).read()
+            guard !state.isEmpty else { return .absent }
+            let snapshot = try SlackRuntimeStateStore.snapshot(from: .object(state))
             if snapshot.connected {
                 guard let socket = SlackSocketConnections.current(dataRoot: dataRoot), socket.state == .running else {
                     return .unavailable("Saved Slack connection has no running socket owner; wait for Socket Mode to connect or switch it off.")

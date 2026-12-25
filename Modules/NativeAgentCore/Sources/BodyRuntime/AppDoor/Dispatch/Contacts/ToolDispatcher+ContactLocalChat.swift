@@ -6,7 +6,7 @@ import ProviderRouting
 extension ToolDispatcher {
     func hostLocalChatRun(invocation: ChatToolInvocation, row: AgentHostRow, contact: AgentPeerContact, message: String, conversationID: String?,
                           store: AgentPeerStore, surface: String) async throws -> JSONValue {
-        guard let chat = row.localChat else { throw AgentCommunicationError.invalid("\(row.displayName) has no local chat server") }
+        guard let chat = row.localChat else { throw AgentCommunicationError.invalid(.noLocalChat, "\(row.displayName) has no local chat server") }
         let recipe = AgentRecipeStore.recipe(row.id).flatMap { $0.host == row ? $0 : nil }
         let began = Date()
         var receipt: [String: JSONValue] = ["agent": .string("peer:" + contact.id), "transport": .string("mcpHost"), "host": .string(row.id),
@@ -36,11 +36,16 @@ extension ToolDispatcher {
 
         var messages: [LLMMessage] = []
         if let target = invocation.liveTarget, let record = target.recordID {
-            let exchanges = try AgentConversationStore(dataRoot: dataRoot).records().first { $0.id == record }?.exchanges ?? []
-            for exchange in exchanges where exchange.id != target.operationID {
+            let store = AgentConversationStore(dataRoot: dataRoot)
+            let earlier = (try store.records().first { $0.id == record }?.exchanges ?? []).filter { $0.id != target.operationID && $0.replied }
+            var room = 64 * 1024, said: [(prompt: String, reply: String)] = []
+            for exchange in try store.withWords(earlier, agent: "peer:" + contact.id).reversed() {
                 guard let prompt = exchange.prompt, let reply = exchange.reply else { continue }
-                messages += [.user(prompt), .assistantText(reply)]
+                room -= prompt.utf8.count + reply.utf8.count
+                guard room >= 0 else { break }
+                said.append((prompt, reply))
             }
+            for exchange in said.reversed() { messages += [.user(exchange.prompt), .assistantText(exchange.reply)] }
         }
         messages.append(.user(message))
 
@@ -101,7 +106,7 @@ extension ToolDispatcher {
                 case .textDelta(let text):
                     said += text
                     if let live { await hub.text(live, delta: text) }
-                case .keepAlive, .callInput:
+                case .keepAlive, .callInput, .reasoning, .reasoningRefused:
                     if let live { await hub.activity(live) }
                 case .toolBoundary(let reason): cut = reason
                 default: break

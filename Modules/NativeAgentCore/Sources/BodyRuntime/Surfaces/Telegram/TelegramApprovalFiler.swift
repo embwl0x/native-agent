@@ -11,56 +11,49 @@ import DeskCore
 
 public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHandling {
     private var promptDeliveries: [String: Task<Void, Error>] = [:]
-    private struct Delivery: Codable, Sendable {
+    private struct Delivery: Codable, Sendable, Equatable {
         enum State: String, Codable, Sendable { case dispatching, sent, settled }
         var state: State
         var receipt: [String: JSONValue]?
+        var editFailure: String?
     }
     private var returnedDeliveries: [String: Delivery] = [:]
 
-    private var deliveriesPath: URL {
-        dataRoot.appendingPathComponent("workflows/approvals/telegram-deliveries.json")
+    private static func deliveries(_ dataRoot: URL) -> Kept<[String: Delivery]> {
+        .at(dataRoot.appendingPathComponent("workflows/approvals/telegram-deliveries.json"), empty: [:], form: .json { rows in
+            for (key, row) in rows where row.state != .dispatching && row.receipt == nil {
+                throw NSError(domain: "TelegramApprovalDelivery", code: 422, userInfo: [
+                    NSLocalizedDescriptionKey: "Telegram delivery \(key) has no returned receipt; repair its delivery ledger before continuing."
+                ])
+            }
+        })
     }
 
-    private nonisolated static func readDeliveries(at path: URL) throws -> [String: Delivery] {
-        let data: Data
-        do { data = try Data(contentsOf: path) }
-        catch CocoaError.fileReadNoSuchFile { return [:] }
-        let rows = try JSONDecoder().decode([String: Delivery].self, from: data)
-        for (key, row) in rows where row.state != .dispatching && row.receipt == nil {
-            throw NSError(domain: "TelegramApprovalDelivery", code: 422, userInfo: [
-                NSLocalizedDescriptionKey: "Telegram delivery \(key) has no returned receipt; repair its delivery ledger before continuing."
-            ])
-        }
-        return rows
+    static func deliveryIssues(dataRoot: URL) throws -> [String: String] {
+        try deliveries(dataRoot).read().compactMapValues(\.editFailure)
     }
 
-    private func saveDelivery(_ row: Delivery, key: String) async throws {
-        let path = deliveriesPath
-        try await DurableFiles.withFileLock(path) {
-            var rows = try Self.readDeliveries(at: path)
-            rows[key] = row
-            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(rows), to: path)
+    func noteEdit(_ key: String, issue: String?) throws {
+        try Self.deliveries(dataRoot).edit { rows in
+            rows[key]?.editFailure = issue
         }
     }
 
-    private func removeDelivery(key: String) async throws {
-        let path = deliveriesPath
-        try await DurableFiles.withFileLock(path) {
-            var rows = try Self.readDeliveries(at: path)
-            rows.removeValue(forKey: key)
-            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(rows), to: path)
-        }
+    private func saveDelivery(_ row: Delivery, key: String) throws {
+        try Self.deliveries(dataRoot).edit { $0[key] = row }
+    }
+
+    private func removeDelivery(key: String) throws {
+        try Self.deliveries(dataRoot).edit { $0[key] = nil }
     }
 
     private func deliverOnce(key: String,
         send: () async throws -> [String: JSONValue],
         saveReceipt: ([String: JSONValue]) async throws -> Void
     ) async throws {
-        do {
         let saved: Delivery?
         if let returned = returnedDeliveries[key] { saved = returned }
-        else { saved = try Self.readDeliveries(at: deliveriesPath)[key] }
+        else { saved = try Self.deliveries(dataRoot).read()[key] }
         let receipt: [String: JSONValue]
         if let saved {
             guard saved.state != .dispatching, let returned = saved.receipt else {
@@ -74,30 +67,18 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             if saved.state == .settled { return }
             receipt = returned
         } else {
-            try await saveDelivery(.init(state: .dispatching), key: key)
+            try saveDelivery(.init(state: .dispatching), key: key)
             do { receipt = try await send() }
             catch where TelegramAPIFailure.isKnownNotDelivered(error) {
-                try await removeDelivery(key: key)
+                try removeDelivery(key: key)
                 throw error
             }
             returnedDeliveries[key] = .init(state: .sent, receipt: receipt)
         }
-        try await saveDelivery(.init(state: .sent, receipt: receipt), key: key)
+        try saveDelivery(.init(state: .sent, receipt: receipt), key: key)
         try await saveReceipt(receipt)
-        try await saveDelivery(.init(state: .settled, receipt: receipt), key: key)
+        try Self.deliveries(dataRoot).edit { $0[key]?.state = .settled }
         returnedDeliveries[key] = nil
-        await RepairOwed.settle(dataRoot, operation: "telegram.delivery:" + key,
-            evidence: .init(source: "workflows/approvals/telegram-deliveries.json", id: key)).value
-        } catch {
-            await RepairOwed.owe(dataRoot, id: "telegram.delivery:" + key, kind: .act,
-                operation: "telegram.delivery:" + key, owner: "TelegramApprovalFiler",
-                words: error.localizedDescription,
-                lever: """
-                    Repair delivery storage, then recover this send's receipt without resending. A dispatch without a returned result requires \
-                    destination inspection.
-                    """).value
-            throw error
-        }
     }
 
     private func saveInteractionReceipt(_ fields: [String: JSONValue], id: String, dataRoot: URL) async throws {
@@ -114,14 +95,54 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
         let forPerson = ForPerson.at(dataRoot)
         let evidence = Experience.Ref(source: door.address, id: message)
         try await forPerson.accepted(id, door, evidence: evidence)
-        guard try await forPerson.matter(id)?.owes[door.key]?.evidence == evidence else {
+        let owed = try await forPerson.matter(id)?.owes[door.key]
+        guard owed?.evidence == evidence || (owed?.phase == .letGo && owed?.to == door.address && !id.hasPrefix("interaction:")) else {
             let words = "The prompt returned, but its door did not retain the receipt. Recover the returned result; do not resend."
             throw NotificationDeliveryFailure(.unknown(sent: true, reason: words), words)
         }
     }
 
+    private func saveApprovalReceipt(_ fields: [String: JSONValue], id: String, door: Door) async throws {
+        guard case .telegram(let chat, _) = door, fields[Self.promptReceipt + chat] == .bool(true),
+              let message = fields["messageId"]?.stringValue, let number = Int(message), number > 0 else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        try await acceptPrompt(id, door: door, message: message, dataRoot: dataRoot)
+        let approvals = ApprovalInbox(root: dataRoot)
+        try await approvals.markChatCard(id, fields)
+        let record = try await approvals.get(id)
+        if record.state.isTerminal { enqueueSettlement(.approval(record)) }
+    }
+
+    private func recoverApprovals() async {
+        do {
+            let records = try await ApprovalInbox(root: dataRoot).list(filter: .all)
+            var rows = try Self.deliveries(dataRoot).read()
+            rows.merge(returnedDeliveries) { _, returned in returned }
+            let returned = rows.filter { $0.value.state == .sent && $0.key.hasPrefix("approval:") }
+            for record in records {
+                guard !Task.isCancelled else { return }
+                let prefix = "approval:" + record.id + ":"
+                for key in returned.keys where key.hasPrefix(prefix) {
+                    do {
+                        guard let owed = try await ForPerson.at(dataRoot).matter(record.id)?.owes[Door.telegram(chat: "", thread: nil).key],
+                              let door = Door(address: owed.to), case .telegram(let chat, _) = door, key == prefix + chat else {
+                            throw CocoaError(.fileReadCorruptFile)
+                        }
+                        try await deliverOnce(key: key, send: { throw CocoaError(.fileReadCorruptFile) }, saveReceipt: { fields in
+                            try await self.saveApprovalReceipt(fields, id: record.id, door: door)
+                        })
+                    } catch { await deliveryFault(error) }
+                }
+                if record.state.isTerminal, record.chatCard?.objectValue?["messageId"] != nil {
+                    enqueueSettlement(.approval(record))
+                }
+            }
+        } catch { await deliveryFault(error) }
+    }
+
     func recoverInteractionReceipt(id: String, dataRoot: URL) async throws {
-        var rows = try Self.readDeliveries(at: deliveriesPath)
+        var rows = try Self.deliveries(self.dataRoot).read()
         rows.merge(returnedDeliveries) { _, returned in returned }
         for (key, row) in rows where key.hasPrefix("interaction:" + id + ":") && row.state != .settled {
             try await deliverOnce(key: key, send: {
@@ -133,23 +154,41 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             })
         }
     }
-    private var promptFlights: [(id: UUID, metadata: JSONValue, task: Task<String, Error>)] = []
+    private var promptFlights: [UUID: Task<String, Error>] = [:]
     private var acceptingPassiveDelivery = true
-    private var recoveryStarted = false
+    private var decisions: Task<Void, Never>?
     private var recoveryID: UUID?
     private var recoveryTask: Task<Void, Never>?
 
-    public func startApprovalDelivery() {
-        guard !recoveryStarted, !Task.isCancelled else { return }
-        recoveryStarted = true
-        acceptingPassiveDelivery = true
-        interactions.telegramFiler.withLock { $0 = self }
+    static let promptReceipt = "telegram_prompt_delivered:"
+
+    public func startApprovalDelivery(reconnected: Bool) {
+        guard !Task.isCancelled, decisions == nil || reconnected else { return }
+        if decisions == nil {
+            acceptingPassiveDelivery = true
+            interactions.telegramFiler.withLock { $0 = self }
+            decisions = Task {
+                let events = await ApprovalLifecycleBus.shared.events()
+                guard !Task.isCancelled else { return }
+                recoverCopies()
+                for await event in events where event.phase == .resolved {
+                    guard !Task.isCancelled else { return }
+                    if event.record.chatCard?.objectValue?["messageId"] != nil { enqueueSettlement(.approval(event.record)) }
+                }
+            }
+        } else {
+            recoverCopies()
+        }
+    }
+
+    private func recoverCopies() {
         let previous = recoveryTask
         let identity = UUID()
         recoveryID = identity
         recoveryTask = Task {
             await previous?.value
-            if !Task.isCancelled { await ApprovalChatCards.promptPending(dataRoot: dataRoot, telegram: self) }
+            if !Task.isCancelled { await recoverApprovals() }
+            if !Task.isCancelled { await ApprovalChatCards.promptPendingInteractions(dataRoot: dataRoot, telegram: self) }
             await settle { [self] in await retireRecovery(identity) }
         }
     }
@@ -160,50 +199,49 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
 
     public func stopApprovalDelivery() async {
         acceptingPassiveDelivery = false
-        recoveryStarted = false
+        decisions?.cancel()
+        decisions = nil
         recoveryTask?.cancel()
         interactions.telegramFiler.withLock { if $0 === self { $0 = nil } }
         let recovery = recoveryTask
-        let flights = promptFlights.map(\.task)
+        let flights = Array(promptFlights.values)
         let deliveries = Array(promptDeliveries.values)
         await settle { [self] in
             await recovery?.value
             for flight in flights { _ = await flight.result }
             for delivery in deliveries { _ = await delivery.result }
-            await drainInteractionSettlements()
+            await drainSettlements()
         }
     }
 
-    private func drainInteractionSettlements() async {
-        for delivery in interactionSettlements.values { await delivery.value }
-    }
-    private var interactionSettlements: [String: Task<Void, Never>] = [:]
-    private var changedInteractionSettlements: Set<String> = []
-
-    func enqueueInteractionSettlement(id: String, sessionID: String, dataRoot: URL) -> Task<Void, Never> {
-        let key = dataRoot.standardizedFileURL.path + ":" + id
-        if let delivery = interactionSettlements[key] {
-            changedInteractionSettlements.insert(key)
-            return delivery
-        }
-        let delivery = Task {
-            await settle { [self] in
-                await finishInteractionSettlement(key: key, id: id, sessionID: sessionID, dataRoot: dataRoot)
-            }
-        }
-        interactionSettlements[key] = delivery
-        return delivery
+    private func drainSettlements() async {
+        for delivery in settlements.values { await delivery.value }
     }
 
-    private func finishInteractionSettlement(key: String, id: String, sessionID: String, dataRoot: URL) async {
-        defer {
-            interactionSettlements[key] = nil
-            changedInteractionSettlements.remove(key)
+    private var settlements: [String: Task<Void, Never>] = [:]
+    private var changed: [String: Copy] = [:]
+
+    func enqueueSettlement(_ copy: Copy) {
+        guard acceptingPassiveDelivery else { return }
+        let key = copy.matterID
+        if settlements[key] != nil {
+            changed[key] = copy
+            return
         }
-        repeat {
-            changedInteractionSettlements.remove(key)
-            await ApprovalChatCards.settleTelegramCopy(id: id, sessionID: sessionID, dataRoot: dataRoot, filer: self)
-        } while changedInteractionSettlements.contains(key)
+        settlements[key] = Task {
+            await settle { [self] in await finishSettlement(copy) }
+        }
+    }
+
+    private func finishSettlement(_ copy: Copy) async {
+        let key = copy.matterID
+        var next: Copy? = copy
+        while let current = next {
+            do { try await settleCopy(current) }
+            catch { await deliveryFault(error) }
+            next = changed.removeValue(forKey: key)
+        }
+        settlements[key] = nil
     }
 
     public typealias PromptSender = @Sendable (
@@ -214,7 +252,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
     ) async throws -> Int
 
     nonisolated let interactions: InlineInteractionCoordinator
-    private let dataRoot: URL
+    nonisolated let dataRoot: URL
     private let token: String
     private let promptSender: PromptSender
     nonisolated let inbox: TelegramInboxDoor
@@ -259,7 +297,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
         return row
     }
 
-    public func act(_ command: TelegramApprovalCommand, chatId: Int, messageId: Int?, fromUserId: Int?) async -> TelegramApprovalResolution {
+    public func act(_ command: TelegramApprovalCommand, chatId: Int, messageId: Int?, fromUserId: Int?) async -> String {
         let chat = String(chatId)
         let key = Door.telegram(chat: "", thread: nil).key
         func sentHere(_ matter: Experience) -> Bool {
@@ -274,26 +312,16 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             if let id = command.matter { found = try await forPerson.matter(id).flatMap { sentHere($0) ? $0 : nil } }
             else { found = try await forPerson.matters().first(where: sentHere) }
         } catch {
-            return .init(acknowledgement: "The card's matter could not be read: \(error.localizedDescription) Nothing changed.", settled: nil)
+            return "The card's matter could not be read: \(error.localizedDescription) Nothing changed."
         }
         guard let matter = found else {
-            return .init(acknowledgement: "No card here answers that; nothing changed.", settled: nil)
+            return "No card here answers that; nothing changed."
         }
         guard let fromUserId else {
-            return .init(acknowledgement: TelegramApprovalError.missingUserIdentity.localizedDescription, settled: nil)
+            return TelegramApprovalError.missingUserIdentity.localizedDescription
         }
-        let words: String
-        do { words = try await inbox.act(matter.id, command.action, chat, String(fromUserId)) ?? "Done." }
-        catch { words = error.localizedDescription }
-        if matter.id.hasPrefix("interaction:") {
-            return .init(acknowledgement: words, settled: nil)
-        }
-        do {
-            guard let row = try await inbox.row(matter.id) else { return .init(acknowledgement: words, settled: true) }
-            return .init(acknowledgement: words, settled: try Self.buttons(row, dataRoot: dataRoot).isEmpty)
-        } catch {
-            return .init(acknowledgement: words, settled: nil)
-        }
+        do { return try await inbox.act(matter.id, command.action, chat, String(fromUserId)) ?? "Received." }
+        catch { return error.localizedDescription }
     }
 
     func deliverChatCard(id: String, sessionID: String, dataRoot: URL,
@@ -334,7 +362,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             }, saveReceipt: { fields in
                 try await self.saveInteractionReceipt(fields, id: id, dataRoot: dataRoot)
             })
-            await enqueueInteractionSettlement(id: id, sessionID: sessionID, dataRoot: dataRoot).value
+            enqueueSettlement(.interaction(id: id, sessionID: sessionID))
             return .success(())
         } catch { return .failure(error) }
     }
@@ -350,7 +378,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
         payload: JSONValue,
         reason: String,
         turn: Turn
-    ) async throws -> String {
+    ) async throws -> FiledApproval {
         guard acceptingPassiveDelivery else { throw CancellationError() }
         try Task.checkCancellation()
         let envelope = TurnEnvelope.current(turn: turn, surface: surface)
@@ -368,9 +396,6 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
                 "threadId": envelope.senderIsNotOwner == true ? .null : Self.nonEmptyStringValue(envelope.replyRoute.threadId),
                 "sessionId": Self.nonEmptyStringValue(sessionId),
             ]))
-        if let flight = promptFlights.first(where: { NativeAgentChatApprovalFiler.isSameRequest($0.metadata, metadata) }) {
-            return try await flight.task.value
-        }
         let flightID = UUID()
         let task = Task { [turn] in
             let result: Result<String, Error>
@@ -381,15 +406,16 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             await settle { [self] in await retireFlight(flightID) }
             return try result.get()
         }
-        promptFlights.append((flightID, metadata, task))
-        return try await withTaskCancellationHandler {
+        promptFlights[flightID] = task
+        let id = try await withTaskCancellationHandler {
             try await task.value
         } onCancel: {
             task.cancel()
         }
+        return .pending(id: id, location: "Telegram")
     }
 
-    private func retireFlight(_ id: UUID) { promptFlights.removeAll { $0.id == id } }
+    private func retireFlight(_ id: UUID) { promptFlights[id] = nil }
 
     private func createAndPrompt(metadata: JSONValue,
                                  reason: String, chatId: Int, turn: Turn) async throws -> String {
@@ -403,21 +429,6 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             throw AutonomyGateError.notRun(.approvalDeliveryFailed)
         }
         return record.id
-    }
-
-    public func pendingApprovalResult(
-        id: String,
-        toolName: String,
-        surface: String,
-        reason: String
-    ) async -> JSONValue {
-        ToolNotRunStatus.approvalFiled.reporting(.object([
-            "status": .string("waiting_approval"),
-            "approvalId": .string(id),
-            "tool": .string(toolName),
-            "surface": .string(surface),
-            "reason": .string(reason),
-        ]), location: "Telegram")
     }
 
     public func promptChatCard(_ approval: ApprovalRecord, chatId: Int) async throws {
@@ -442,7 +453,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
         do {
             let inbox = ApprovalInbox(root: dataRoot)
             let current = try await inbox.get(approval.id)
-            let receipt = "telegram_prompt_delivered:\(chatId)"
+            let receipt = Self.promptReceipt + String(chatId)
             let owner = try ApprovalChatCards.ownerDM(dataRoot: dataRoot)
             guard current.status == "pending" else { return .success(()) }
             let forPerson = ForPerson.at(dataRoot)
@@ -462,7 +473,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
             let buttons = try await Self.buttons(cardRow(approval.id), dataRoot: dataRoot)
             var mark: [String: JSONValue] = [receipt: .bool(true)]
             if chatId == owner {
-                mark["telegramPromptedAt"] = .string(ISO8601DateFormatter().string(from: Date()))
+                mark["telegramPromptedAt"] = .string(NativeTimestampFormat.plainZulu(Date()))
                 if !approval.requiresExecutableReview { mark["telegramChatId"] = .string(String(chatId)) }
             }
             let receiptFields = mark
@@ -470,9 +481,7 @@ public actor TelegramApprovalFiler: NonBlockingApprovalFiler, TelegramApprovalHa
                 let message = try await self.promptSender(self.token, chatId, approval, buttons)
                 return receiptFields.merging(["messageId": .string(String(message))]) { _, new in new }
             }, saveReceipt: { fields in
-                guard let message = fields["messageId"]?.stringValue else { throw CocoaError(.fileReadCorruptFile) }
-                try await self.acceptPrompt(approval.id, door: door, message: message, dataRoot: self.dataRoot)
-                try await inbox.markChatCard(approval.id, fields)
+                try await self.saveApprovalReceipt(fields, id: approval.id, door: door)
             })
             return .success(())
         } catch { return .failure(error) }

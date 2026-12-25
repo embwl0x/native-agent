@@ -17,6 +17,10 @@ public struct MacOperationContext: Sendable {
     public var observationMode: MacObservationMode = .interactive
     public var driver: MacDriverBinding?
     public var background = false
+    var seat: MacSeat?
+    private let ownWindows = MacLiveWindows()
+    var liveWindows: MacLiveWindows { seat?.live ?? ownWindows }
+    var readsUntil: Date? { readDeadline ?? wallDate }
     package var phoneWriteAppend: Bool?
     var inputStartCounts = (requested: 0, recovery: 0)
     var actBegan: TimeInterval?
@@ -27,17 +31,21 @@ public struct MacOperationContext: Sendable {
     var capture: MacSightCaptureBinding?
     var actSight: MacFourVerbs.SightCarry?
     package var actAfter: MacFourVerbs.ActAfter?
+    package var actWindow: MacAXWindowIdentity?
     var actStepNumber: Int?
     var sentInput: MacFourVerbs.SentInput?
+    var movement: MacFourVerbs.Movement?
+    var reaching = false
     var keyBurst: MacFourVerbs.KeyBurst?
     var attentionSight: (@Sendable (MacOperationContext) async -> String?)?
     package var observingActResult = false
     var defersActPicture = false
+    package var picturedLater = false
     var structuralOnlyActRead = false
     package var opportunisticActPixels = false
-    package func confirmedWindowImage() async -> CGImage? {
-        guard let capture, let image = capture.maskedImage, await capture.isCurrent() else { return nil }
-        return image
+    package func confirmedWindowImage() async -> (image: CGImage?, capture: MacImageCapture?) {
+        guard let capture, let picture = capture.picture else { return (nil, nil) }
+        return (await capture.isCurrent() ? picture.image : nil, picture.capture)
     }
     var textRestore: MacTextRestore?
     var textDeedStop: URL?
@@ -46,18 +54,12 @@ public struct MacOperationContext: Sendable {
     var batchImages: [String: (id: String, geometry: MacScreenViewGeometry)]?
     var nativeSurfaceApp: String?
     var nativeSurfaceLabel: String?
-    var foregroundRequested = false
     var typedJustBefore: String?
-    var requiredFrontPid: Int32?
     var afterOwnStep = false
     var sightedHandWindow: MacAXWindowIdentity?
     var pointerPath: MacFourVerbs.PointerPath?
     var keyFocus: MacFourVerbs.KeyFocus?
-    var requiredFrontWindow: Int?
     var holdsActSerial = false
-    var actReadRetry: ActReadRetry?
-    var restoring: MacForegroundSnapshot?
-    package var foregroundRestoreHost: (@Sendable () async throws -> any MacControlClient)?
     public var dataRoot: URL
     var looking = false
     public internal(set) var seesAsPerson = false
@@ -75,24 +77,15 @@ public struct MacOperationContext: Sendable {
     }
 
     package func startingAct() -> Self {
-        with(\.actReadRetry, ActReadRetry()).with(\.actBegan, ProcessInfo.processInfo.systemUptime)
+        with(\.actBegan, ProcessInfo.processInfo.systemUptime)
     }
 
-    final class ActReadRetry: Sendable {
-        private let used = Atomic(false)
-        var attempted: Bool { used.load(ordering: .relaxed) }
-
-        func take(_ reason: String, context: MacOperationContext) -> MacOperationContext? {
-            guard reason.contains("(AX error \(AXError.cannotComplete.rawValue))"),
-                  !context.observingActResult, !context.afterOwnStep, context.textRestore == nil,
-                  !Task.isCancelled, !context.expired, context.driver?.handedBack != true, context.driver?.yieldedToPerson != true else { return nil }
-            let read = context.readDeadline ?? Date().addingTimeInterval(MacAXLimits.readSeconds)
-            let deadline = min(read, context.wallDate ?? read)
-            guard deadline > Date(), !used.exchange(true, ordering: .relaxed) else { return nil }
-            return context.with(\.readDeadline, deadline)
-        }
+    func deliveringInput(toSystem: Bool) -> Self? {
+        if toSystem || seat == nil { return actWindow == nil ? with(\.seat, nil) : nil }
+        return self
     }
 
+    var actsBehind: Bool { seat?.behind ?? background }
     public var expired: Bool { deadline.map { ContinuousClock.now >= $0 } == true }
     public var waitBudget: OperationWaitBudget { .init(deadline: deadline) }
     public var cancellationError: any Error { waitBudget.cancellationError }
@@ -106,6 +99,10 @@ public struct MacOperationContext: Sendable {
         var next = self
         next[keyPath: key] = value
         return next
+    }
+
+    func recording(_ record: @escaping @Sendable () -> Void) {
+        if let capture { capture.hold(record) } else { record() }
     }
 
     func settling() -> Self {

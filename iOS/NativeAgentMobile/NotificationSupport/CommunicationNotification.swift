@@ -29,10 +29,10 @@ enum NativeAgentRemoteNotificationPayload {
             .first { NativeAgentDeviceEventIdentity.isCanonical($0) }?.lowercased()
     }
 
-    static func matches(_ request: UNNotificationRequest, eventID: String) -> Bool {
-        request.identifier == eventID
-            || request.identifier == "nativeagent.event.\(eventID)"
-            || self.eventID(in: request.content.userInfo) == eventID
+    static func matches(_ request: UNNotificationRequest, events: Set<String>) -> Bool {
+        let id = request.identifier, prefix = "nativeagent.event."
+        if events.contains(id) || (id.hasPrefix(prefix) && events.contains(String(id.dropFirst(prefix.count)))) { return true }
+        return eventID(in: request.content.userInfo).map { events.contains($0) } == true
     }
 
     private static func nonEmpty(_ value: String?) -> String? {
@@ -47,6 +47,11 @@ enum CommunicationNotification {
         return UserDefaults(suiteName: group)
     }
 
+    static func name(for pairing: String) -> String? {
+        guard let sender = defaults?.dictionary(forKey: "sender") as? [String: String], sender["pairing"] == pairing else { return nil }
+        return sender["name"]
+    }
+
     static func remember(name: String, pairing: String) {
         defaults?.set(["name": name, "pairing": pairing], forKey: "sender")
     }
@@ -54,12 +59,10 @@ enum CommunicationNotification {
     static func forget() { defaults?.removeObject(forKey: "sender") }
 
     static func decorate(_ content: UNNotificationContent, pairing: String?) async throws -> UNNotificationContent {
-        guard let identity = defaults?.dictionary(forKey: "sender") as? [String: String],
-              let name = identity["name"], let cachedPairing = identity["pairing"] else {
+        guard let pairing, let name = Self.name(for: pairing) else {
             throw NSError(domain: "CommunicationNotification", code: 1,
-                userInfo: [NSLocalizedDescriptionKey: "No paired sender identity has synced to this phone."])
+                userInfo: [NSLocalizedDescriptionKey: "No matching paired sender identity has synced to this phone."])
         }
-        guard let pairing, pairing == cachedPairing else { return content }
         let avatar = UIImage(named: "AgentAvatar")?.pngData().map { INImage(imageData: $0) }
         let sender = INPerson(personHandle: INPersonHandle(value: "agent-\(pairing)", type: .unknown),
             nameComponents: nil, displayName: name, image: avatar, contactIdentifier: nil,

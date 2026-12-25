@@ -8,7 +8,7 @@ import NativeAgentCore
 import ProviderRouting
 import OSLog
 import Network
-// Blueprint: | `iCloudBridge+Publication.swift` | Pairing-bound canonical status/catalog groups, presence and progress. |
+// Blueprint: | `iCloudBridge+Publication.swift` | Pairing-bound canonical status/catalog groups, presence, the goodbye before sleep or quit, and progress. |
 
 extension iCloudBridge {
     func invalidateMobileSnapshotPublication() {
@@ -17,7 +17,7 @@ extension iCloudBridge {
 
     @discardableResult
     public func publishProviderCatalogStatus() async -> Bool {
-        guard speaksToPhone else { return false }
+        guard speaksToPhone, sync.phonesLooking.isAny else { return false }
         providerCatalogPublicationQueued = true
         if let providerCatalogPublicationTask { return await providerCatalogPublicationTask.value }
         let publication = Task { await drainProviderCatalogPublication() }
@@ -48,6 +48,7 @@ extension iCloudBridge {
                     try await deviceTransport.setStatus(key: NAProviderCatalogStatusCodec.statusKey, value: value, pairingSecret: secret)
                     guard generation == setupGeneration, speaksToPhone else { continue }
                     lastPublishedProviderCatalogStatus = (secret, value)
+                    await sync.zone.pagesWent()
                     providerCatalogPublicationQueued = true
                     await recordSendResult(operation: NAProviderCatalogStatusCodec.statusKey)
                 }
@@ -86,7 +87,7 @@ extension iCloudBridge {
     ) async -> [NAMobileSnapshotGroup: DeviceSyncError]? {
         guard let deviceTransport, speaksToPhone, !groups.isEmpty else { return nil }
         let generation = setupGeneration
-        var failures: [NAMobileSnapshotGroup: DeviceSyncError] = [:]
+        var failures: [NAMobileSnapshotGroup: DeviceSyncError] = [:], isSent = false
         for group in NAMobileSnapshotGroup.allCases where groups.contains(group) {
             do {
                 let secret = try await sync.storage.perform { try PairingSecret.requireExistingSecret() }
@@ -106,6 +107,7 @@ extension iCloudBridge {
                 )
                 guard generation == setupGeneration, speaksToPhone, shouldPublish() else { return nil }
                 lastPublishedMobileSnapshotStatus[group] = (secret, value)
+                isSent = true
                 await recordSendResult(operation: group.statusKey)
             } catch {
                 guard generation == setupGeneration, speaksToPhone, shouldPublish() else { return nil }
@@ -119,11 +121,13 @@ extension iCloudBridge {
                 )
             }
         }
+        if isSent { await sync.zone.pagesWent() }
         return failures
     }
 
-    enum MacPresencePublication {
-        case published, ineligible, failed
+    enum MacPresencePublication: Sendable {
+        case published, skipped(String), failed(String)
+        static let ineligible = Self.skipped("Mac presence is not eligible for this phone.")
     }
 
     func publishMacPresence() async -> MacPresencePublication {
@@ -132,16 +136,31 @@ extension iCloudBridge {
         do {
             let secret = try await sync.storage.perform { try PairingSecret.requireExistingSecret() }
             guard isSetUp, generation == setupGeneration, speaksToPhone else { return .ineligible }
-            try await deviceTransport.setPresence(pairingSecret: secret)
+            try await deviceTransport.setPresence(macWord, pairingSecret: secret)
             guard isSetUp, generation == setupGeneration, speaksToPhone else { return .ineligible }
             await recordSendResult(operation: "presence")
             nativeLog("[iCloudBridge] Mac presence accepted")
             return .published
         } catch {
             guard isSetUp, generation == setupGeneration else { return .ineligible }
+            if (error as? DeviceSyncError)?.isSupersededStatusWrite == true {
+                return .skipped("A newer Mac presence update took its place.")
+            }
             await recordSendResult(operation: "presence", error: error)
-            nativeLog("[iCloudBridge] presence beat failed: %@", error.localizedDescription)
-            return .failed
+            return .failed("I couldn’t publish Mac presence. " + Self.phoneErrorDetail(error.localizedDescription))
+        }
+    }
+
+    public func sayGoodbye(_ word: NAMacPresence.Word) -> Task<Void, Never>? {
+        macWord = word
+        guard let deviceTransport, speaksToPhone, NetworkSense.isUp else { return nil }
+        let storage = sync.storage
+        return Task {
+            do {
+                let secret = try await storage.perform { try PairingSecret.requireExistingSecret() }
+                try await deviceTransport.setPresence(word, pairingSecret: secret)
+                nativeLog("[iCloudBridge] goodbye accepted: %@", word.rawValue)
+            } catch { nativeLog("[iCloudBridge] goodbye not sent: %@", error.localizedDescription) }
         }
     }
 

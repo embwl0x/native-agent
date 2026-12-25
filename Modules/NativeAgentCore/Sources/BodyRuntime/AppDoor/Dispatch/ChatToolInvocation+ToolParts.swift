@@ -10,15 +10,14 @@ import NativeAgentShared
 
 private enum AdmittedArgumentsInvocationPart: ToolInvocationPart { static let unset: (tool: String, input: [String: JSONValue])? = nil }
 private enum AppDoorInvocationPart: ToolInvocationPart { static let unset: AppDoorReentry? = nil }
-private enum SurfacedNosInvocationPart: ToolInvocationPart { static let unset: ChatToolDispatchTracer.SurfacedNos? = nil }
 private enum PreparedContextInvocationPart: ToolInvocationPart { static let unset: ContextPreparedTurn? = nil }
 private enum InternalReadInvocationPart: ToolInvocationPart { static let unset: Bool = false }
 private enum InsideWorkspaceInvocationPart: ToolInvocationPart { static let unset: Bool = false }
 private enum DryRunInvocationPart: ToolInvocationPart { static let unset: Bool = false }
 private enum ArgumentPreflightInvocationPart: ToolInvocationPart { static let unset: Bool = false }
+private enum ReadsSendInvocationPart: ToolInvocationPart { static let unset: String? = nil }
 private enum LiveTargetInvocationPart: ToolInvocationPart { static let unset: AgentConversationLiveTarget? = nil }
 private enum HelperDoorInvocationPart: ToolInvocationPart { static let unset: HelperContact.Door? = nil }
-private enum ReturnsHistoryInvocationPart: ToolInvocationPart { static let unset: Bool = true }
 private enum ConsumesAnswerInvocationPart: ToolInvocationPart { static let unset: Bool = true }
 private enum HandsBackInvocationPart: ToolInvocationPart { static let unset: Bool = false }
 private enum ImageSinkInvocationPart: ToolInvocationPart { static let unset: LocalToolImage.Sink? = nil }
@@ -54,10 +53,6 @@ extension ChatToolInvocation {
         get { self[AppDoorInvocationPart.self] }
         set { self[AppDoorInvocationPart.self] = newValue }
     }
-    var surfacedNos: ChatToolDispatchTracer.SurfacedNos? {
-        get { self[SurfacedNosInvocationPart.self] }
-        set { self[SurfacedNosInvocationPart.self] = newValue }
-    }
     package var preparedContext: ContextPreparedTurn? {
         get { self[PreparedContextInvocationPart.self] }
         set { self[PreparedContextInvocationPart.self] = newValue }
@@ -82,13 +77,13 @@ extension ChatToolInvocation {
         get { self[LiveTargetInvocationPart.self] }
         set { self[LiveTargetInvocationPart.self] = newValue }
     }
+    package var readsSend: String? {
+        get { self[ReadsSendInvocationPart.self] }
+        set { self[ReadsSendInvocationPart.self] = newValue }
+    }
     package var helperDoor: HelperContact.Door? {
         get { self[HelperDoorInvocationPart.self] }
         set { self[HelperDoorInvocationPart.self] = newValue }
-    }
-    package var returnsHistory: Bool {
-        get { self[ReturnsHistoryInvocationPart.self] }
-        set { self[ReturnsHistoryInvocationPart.self] = newValue }
     }
     package var consumesAnswer: Bool {
         get { self[ConsumesAnswerInvocationPart.self] }
@@ -217,16 +212,16 @@ extension ChatToolInvocation {
         context.isInternalRead = internalRead
         context.dryRun = dryRun
         context.liveTarget = liveTarget
+        context.readsSend = readsSend
         context.helperDoor = helperDoor
-        context.returnsHistory = returnsHistory
         context.consumesAnswer = consumesAnswer
         return context
     }
 
     package func serving(conversation: AgentConversationContext) -> Self {
         with(\.internalRead, conversation.isInternalRead).with(\.dryRun, conversation.dryRun)
-            .with(\.liveTarget, conversation.liveTarget).with(\.helperDoor, conversation.helperDoor)
-            .with(\.returnsHistory, conversation.returnsHistory).with(\.consumesAnswer, conversation.consumesAnswer)
+            .with(\.liveTarget, conversation.liveTarget).with(\.readsSend, conversation.readsSend).with(\.helperDoor, conversation.helperDoor)
+            .with(\.consumesAnswer, conversation.consumesAnswer)
     }
 
     package func senseOperation(turn: Turn) -> SenseReadOperation {

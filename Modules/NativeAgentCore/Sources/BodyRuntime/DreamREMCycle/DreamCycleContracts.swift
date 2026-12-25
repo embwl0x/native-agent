@@ -58,9 +58,10 @@ public struct DreamReport: Sendable, Equatable {
     }
 }
 
-public typealias DreamMemoryDeltaProvider = @Sendable (_ since: Date, _ through: Date) async throws -> [String]
+public typealias DreamMemoryDeltaProvider = @Sendable (_ after: Int64) async throws -> DreamMemoryReading
 
-public typealias DreamSurpriseProvider = @Sendable (_ since: Date, _ through: Date) async throws -> String
+public typealias DreamSurpriseProvider = @Sendable (_ since: Date, _ through: Date) async throws
+    -> (surprises: String, meetings: String)
 
 public typealias DreamFeltSummaryProvider = @Sendable () async throws -> (text: String, studioEntryIDs: [String])?
 
@@ -106,10 +107,12 @@ public struct DreamDelivery: Sendable {
     public let sessionsProcessed: Int
     public let night: UUID
     public let weight: Double
+    public let unfinished: Set<UUID>
     public let effect: DreamEffect
 }
 
 public struct DreamNightShare: Sendable {
+    let messages = DreamCycleRunner.NightMessages()
     public let id: UUID
     public var total: Int?
     public var covered: Int

@@ -102,8 +102,9 @@ extension AgentScreen {
         let flat = text.split(whereSeparator: \.isNewline).map { UntrustedText.neutralized(String($0)) }.joined(separator: " ")
         guard flat.count > limit else { return flat }
         onCut()
-        var cut = String(flat.prefix(limit - 1))
-        if let space = cut.lastIndex(of: " "), cut.distance(from: space, to: cut.endIndex) < 16 { cut = String(cut[..<space]) }
+        guard limit > 0 else { return "" }
+        let head = flat.prefix(limit - 1), words = TextBoundary.words(head)
+        let cut = head.distance(from: words.endIndex, to: head.endIndex) < 16 ? words : head
         return cut.trimmingCharacters(in: .whitespaces) + "…"
     }
 

@@ -14,7 +14,7 @@ struct ChatCompletionsWire: ProviderWireCodec {
 
     func consume(_ events: ProviderEvents, _ continuation: ReplyStream.Continuation, started: UInt64) async throws {
         var decoder = ChatCompletionsStreamDecoder(providerLabel: label, mode: reasoning?.mode ?? .none)
-        try await decoder.consume(events, continuation: continuation, request: request, providerID: profile.providerId,
+        try await decoder.consume(events, continuation: continuation, providerID: profile.providerId,
             model: model, started: started, telemetry: profile.telemetry, call: call, replay: reasoning, sentToolCallIDs: sentToolCallIDs)
     }
 }

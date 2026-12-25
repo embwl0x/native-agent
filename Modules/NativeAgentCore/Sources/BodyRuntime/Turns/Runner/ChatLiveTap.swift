@@ -1,6 +1,6 @@
 import Synchronization
 import Foundation
-// Blueprint: | `ChatLiveTap.swift` | DeviceSync's live relay for its root's turn events and saved answers |
+// Blueprint: | `ChatLiveTap.swift` | Its root's turns as they happen, each event naming the row its reply is saved as, given to whoever shows them on the phone |
 
 public final class ChatLiveTap: Sendable {
     public enum Kind: Sendable {
@@ -16,30 +16,21 @@ public final class ChatLiveTap: Sendable {
         public let sessionId: String
         public let surface: String
         public let runId: String
+        public let answer: String
         public let kind: Kind
-        public let savedPartial: String?
     }
 
-    private let relay = Mutex<MacLiveTurnRelay?>(nil)
-    private let ownedRuns = Mutex<Set<String>>([])
+    private let listener = Mutex<AsyncStream<Event>.Continuation?>(nil)
 
-    func connect(_ next: MacLiveTurnRelay?) {
-        relay.withLock { $0 = next }
+    func listen(_ next: AsyncStream<Event>.Continuation?) {
+        listener.withLock { held in
+            held?.finish()
+            held = next
+        }
     }
 
-    func own(sessionId: String, runId: String) {
-        _ = ownedRuns.withLock { $0.insert(runId + " " + sessionId) }
-    }
-
-    func release(sessionId: String, runId: String) {
-        _ = ownedRuns.withLock { $0.remove(runId + " " + sessionId) }
-    }
-
-    @discardableResult
-    func emit(sessionId: String, surface: String, runId: String, _ kind: Kind, savedPartial: String? = nil) -> Bool {
-        guard !ownedRuns.withLock({ $0.contains(runId + " " + sessionId) }),
-              let current = relay.withLock({ $0 }) else { return false }
-        current.enqueue(Event(sessionId: sessionId, surface: surface, runId: runId, kind: kind, savedPartial: savedPartial))
-        return true
+    func emit(sessionId: String, surface: String, runId: String, answer: String, _ kind: Kind) {
+        let event = Event(sessionId: sessionId, surface: surface, runId: runId, answer: answer, kind: kind)
+        _ = listener.withLock { $0?.yield(event) }
     }
 }

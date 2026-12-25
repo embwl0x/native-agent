@@ -22,26 +22,8 @@ extension InlineInteractionCoordinator {
         try await continuationOrigin(of: id, sessionID: sessionID)?.envelope
     }
 
-    func continuationOrigin(of id: String, sessionID: String) async throws -> (envelope: TurnEnvelope, raisingReceipt: String?)? {
-        try await continuationOrigin(of: id, in: checkedRows(sessionID))
-    }
-
-    func continuationOrigin(of id: String, in read: (rows: [JSONValue], lifeID: String)) async throws
-        -> (envelope: TurnEnvelope, raisingReceipt: String?)? {
-        return try await Task.detached(priority: .userInitiated) { () throws -> (envelope: TurnEnvelope, raisingReceipt: String?)? in
-            for row in read.rows.reversed() {
-                guard case .object(let object) = row,
-                      case .object(let metadata)? = object["metadata"],
-                      metadata["kind"] == .string(InlineInteractionWire.transcriptKind),
-                      case .object(let raw)? = metadata[InlineInteractionWire.metadataKey],
-                      raw["id"] == .string(id)
-                else { continue }
-                _ = try TurnRunner.checkedInlineInteraction(in: row, lifeID: read.lifeID)
-                guard let envelope = TurnEnvelope.fromPersistedMetadata(metadata["envelope"]) else { return nil }
-                return (envelope: envelope, raisingReceipt: metadata["raisingDispatchReceiptId"]?.stringValue)
-            }
-            return nil
-        }.value
+    func continuationOrigin(of id: String, sessionID: String) async throws -> Origin? {
+        try await savedCard(id, sessionID: sessionID).origin.get()
     }
     func require(
         id: String, sessionID: String) async throws -> InlineInteraction {
@@ -70,19 +52,21 @@ extension InlineInteractionCoordinator {
             }
         )
     }
+    @discardableResult
     func persist(
         _ interaction: InlineInteraction,
         sessionID: String,
         ifRevision expected: Int? = nil,
         expecting: (@Sendable (InlineInteraction) -> Bool)? = nil
-    ) async throws {
+    ) async throws -> InlineInteraction {
         try await settle { @MainActor [self] in
-            try await TurnRunner.persistInlineInteraction(
+            let saved = try await TurnRunner.persistInlineInteraction(
                 interaction, at: Self.path(sessionID, dataRoot), ifRevision: expected,
                 expecting: expecting)
             await ApprovalChatCards.publishInteractionChange(id: interaction.id, sessionID: sessionID, dataRoot: dataRoot)
             InlineInteractionDelivery.notify(sessionID: sessionID, dataRoot: dataRoot)
             ChatTurnCompleted.post(sessionID: sessionID)
+            return saved
         }
     }
     func reconcileDecision(_ saved: InlineInteraction, sessionID: String) {

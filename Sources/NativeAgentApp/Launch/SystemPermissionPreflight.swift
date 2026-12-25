@@ -13,49 +13,46 @@ import NativeAgentCore
 import NativeAgentShared
 import Photos
 import PersistenceCore
-import UserNotifications
 // Blueprint: | `SystemPermissionPreflight.swift` | Shared consent; scoped failures, activation and Bluetooth event waits, checked cleanup |
 
 extension SystemPermissionPreflight {
     @MainActor
     static func requestMacOSAccess(
-        _ ids: [String], mode: InlineInteraction.AccessMode? = nil, passed: Set<String> = []
-    ) async throws -> [String] {
-        let order = frictionOrder(ids)
-        var lines: [String] = []
-        var checked = false
-        func absent() -> String? {
-            guard !Task.isCancelled else { return "The macOS permission request was interrupted." }
-            guard !checked else { return nil }
-            checked = true
-            return activationProblem()
-        }
-        for id in order {
-            guard let gate = cardSettingsCapability(id), await asksInPlace(id, gate: gate) else { continue }
-            if let problem = absent() { return lines + [problem] }
+        _ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String>, setup: Bool
+    ) async throws -> PermissionStep {
+        let order = frictionOrder(ids).filter { !passed.contains($0) }
+        var answered = passed
+        var pane: (id: String, gate: SystemPermissionCapability)?
+        var issues: [String] = []
+        for (id, reading) in await cardReadings(order, mode: mode) where reading.status != .granted {
+            let gate = reading.capability
+            guard reading.canPrompt else {
+                if reading.status == .restricted || (setup && !keptInSettings.contains(gate)) {
+                    answered.insert(id)
+                } else if pane == nil { pane = (id, gate) }
+                continue
+            }
+            try Task.checkCancellation()
+            if let problem = activationProblem() { throw ToolFailureError(problem, effects: .none) }
             do { try await askInPlace(id, gate: gate, mode: mode) }
-            catch { lines.append("\(InlineInteractionRegistry.macCapabilityDisplayName(id)) could not be asked: \(error.localizedDescription)") }
-            guard !Task.isCancelled else { return lines + ["The macOS permission request was interrupted; its grant is unconfirmed."] }
+            catch { issues.append("I couldn't ask for " + InlineInteractionRegistry.macCapabilityDisplayName(id) + ". " + error.localizedDescription) }
+            answered.insert(id)
+            NotificationCenter.default.post(MacIntegrationPermissionStore.DidChange.preflightCompleted)
         }
-        for id in order where !passed.contains(id) {
-            guard let gate = cardSettingsCapability(id), let waiting = await cardBlockReason([id], mode: mode) else { continue }
-            if let problem = absent() { return lines + [problem] }
-            register(gate)
-            return lines + [waiting] + ((await openSettings(gate, registered: true)).map { [$0] } ?? [])
+        try Task.checkCancellation()
+        if !issues.isEmpty {
+            let failure = ToolFailureError(issues.joined(separator: "\n"), effects: .unknown)
+            guard setup, let model = ApplicationLifetime.shared.appModel else { throw failure }
+            model.setFailureStatus(failure.localizedDescription, cause: failure)
         }
-        NotificationCenter.default.post(MacIntegrationPermissionStore.DidChange.preflightCompleted)
-        return lines
-    }
-
-    @MainActor
-    private static func asksInPlace(_ id: String, gate: SystemPermissionCapability) async -> Bool {
-        if let bundleID = AppleScriptExecution.automationTarget(id) {
-            guard case .object(let probe) = await AppleScriptExecution.automationPermission(bundleID: bundleID) else { return true }
-            return probe["code"] == .int(-1744) || probe["code"] == .int(-600)
+        if let pane {
+            if let problem = activationProblem() { throw ToolFailureError(problem, effects: .none) }
+            register(pane.gate)
+            if let issue = await openSettings(pane.gate, registered: true) { throw ToolFailureError(issue, effects: .unknown) }
+        } else {
+            NotificationCenter.default.post(MacIntegrationPermissionStore.DidChange.preflightCompleted)
         }
-        guard !keptInSettings.contains(gate) else { return false }
-        if gate == .notifications { return await NativeAgentNotifications.notificationSettings().authorizationStatus == .notDetermined }
-        return status(gate) == .notDetermined
+        return (answered, pane?.id)
     }
 
     @MainActor
@@ -63,7 +60,7 @@ extension SystemPermissionPreflight {
         if let bundleID = AppleScriptExecution.automationTarget(id) {
             let result = await AppleScriptExecution.automationPermission(bundleID: bundleID, ask: true)
             if result.objectValue?["state"] == .string("unavailable") {
-                throw ToolFailureError(try result.serialize(pretty: false), effects: .none)
+                throw ToolFailureError("Check that the app opens on this Mac.", effects: .none)
             }
             return
         }
@@ -76,7 +73,7 @@ extension SystemPermissionPreflight {
         case .reminders: _ = try await LocalPIMConnectorActions.requestReminderAccess()
         case .contacts: _ = try await CNContactStore().requestAccess(for: .contacts)
         case .speechRecognition: _ = await requestSpeechRecognitionIfNotDetermined()
-        case .location: MacLocationReader.requestAuthorization()
+        case .location: await MacLocationReader.requestAuthorization()
         case .microphone: _ = await AVCaptureDevice.requestAccess(for: .audio)
         case .camera: _ = await AVCaptureDevice.requestAccess(for: .video)
         case .photos: _ = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -92,13 +89,12 @@ extension SystemPermissionPreflight {
         case .accessibility: registerForAccessibility()
         case .screenRecording: _ = CGRequestScreenCaptureAccess()
         case .inputMonitoring: _ = CGRequestListenEventAccess()
-        case .fullDiskAccess: NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
         default: break
         }
     }
 
     @MainActor
-    private static func activationProblem() -> String? {
+    static func activationProblem() -> String? {
         guard !NSApp.isActive else { return nil }
         let own = Bundle.main.bundleURL.standardizedFileURL.path
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -130,7 +126,7 @@ extension SystemPermissionPreflight {
         }
         do {
             guard let model = ApplicationLifetime.shared.appModel else { throw FaceWireError.disconnected }
-            try await SettingsDock.shared.show(for: capability, face: BodyFacePresentation.current(model: model))
+            SettingsDock.shared.show(for: capability, face: try BodyFacePresentation.current(model: model))
         } catch { return "System Settings opened, but its NativeAgent guidance could not open: " + error.localizedDescription }
         return nil
     }

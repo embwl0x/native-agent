@@ -57,6 +57,7 @@ public struct NativeAgentNotificationPostResult: Sendable {
         case .delivery(.delivered): ("completed", "posted_to_macos_notification_center")
         case .delivery(.suppressed): ("suppressed", "notification_channel_disabled")
         case .delivery(.deferred): ("held", AttentionOutcome.Delivery.deferred.rawValue)
+        case .delivery(.waiting): ("held", AttentionOutcome.Delivery.waiting.rawValue)
         case .delivery(.notDelivered): ("failed", "not_posted")
         case .delivery(.unknown): ("unknown", "macos_notification_unconfirmed")
         }
@@ -73,7 +74,7 @@ public struct NativeAgentNotificationPostResult: Sendable {
     public var error: String? {
         switch notificationOutcome {
         case .notDelivered(let reason), .unknown(_, let reason): reason
-        case .delivered, .suppressed, .deferred: nil
+        case .delivered, .suppressed, .deferred, .waiting: nil
         }
     }
     public var deferredUntil: Date? {
@@ -99,22 +100,12 @@ public struct NativeAgentNotificationPostResult: Sendable {
         self.badgeSetting = badgeSetting
     }
 
-    public func deliveryFields() -> [String: JSONValue] {
-        var obj: [String: JSONValue] = [
-            "status": .string(status),
-            "delivery": .string(delivery),
-            "posted": .bool(posted),
-            "visibleAlertsEnabled": .bool(visibleAlertsEnabled),
-            "authorizationStatus": .string(authorizationStatus),
-            "alertSetting": .string(alertSetting),
-            "soundSetting": .string(soundSetting),
-            "badgeSetting": .string(badgeSetting),
-            "notificationId": .string(identifier),
-        ]
-        if let error {
-            obj["error"] = .string(error)
-        }
-        if let held = notificationOutcome.deferredFields { obj.merge(held) { _, new in new } }
-        return obj
+    public func deliveryFields() throws -> [String: JSONValue] {
+        if let held = notificationOutcome.deferredFields { return try NoticeDelivery.held(held, id: identifier) }
+        var told = try NoticeDelivery(delivery: delivery, notificationId: identifier, visibleAlertsEnabled: visibleAlertsEnabled,
+            authorizationStatus: authorizationStatus).fields()
+        told["status"] = .string(status)
+        told["error"] = error.map(JSONValue.string)
+        return told
     }
 }

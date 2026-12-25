@@ -70,55 +70,6 @@ extension CapabilityTrustRoot {
     }
 }
 
-public struct CapabilityTrustRecord: Sendable, Codable, Hashable, Identifiable {
-    public var id: String
-    public var name: String?
-    public var kind: String?
-    public var status: String?
-    public var riskClass: String?
-    public var trustScore: Double?
-    public var trustTier: String?
-    public var reasons: [String]?
-
-    public init(
-        id: String, name: String? = nil, kind: String? = nil, status: String? = nil,
-        riskClass: String? = nil, trustScore: Double? = nil,
-        trustTier: String? = nil, reasons: [String]? = nil
-    ) {
-        self.id = id; self.name = name; self.kind = kind; self.status = status
-        self.riskClass = riskClass; self.trustScore = trustScore
-        self.trustTier = trustTier; self.reasons = reasons
-    }
-}
-
-public struct CapabilityTrustSummary: Sendable, Codable, Hashable {
-    public var trusted: Int
-    public var review: Int
-    public var untrusted: Int
-
-    public init(trusted: Int, review: Int, untrusted: Int) {
-        self.trusted = trusted; self.review = review; self.untrusted = untrusted
-    }
-}
-
-public struct CapabilityTrustNetwork: Sendable, Codable, Hashable {
-    public var status: String
-    public var roots: [CapabilityTrustRoot]
-    public var sources: [CapabilityCatalogSource]
-    public var records: [CapabilityTrustRecord]
-    public var summary: CapabilityTrustSummary?
-    public var createdAt: String?
-
-    public init(
-        status: String, roots: [CapabilityTrustRoot],
-        sources: [CapabilityCatalogSource], records: [CapabilityTrustRecord],
-        summary: CapabilityTrustSummary? = nil, createdAt: String? = nil
-    ) {
-        self.status = status; self.roots = roots; self.sources = sources
-        self.records = records; self.summary = summary; self.createdAt = createdAt
-    }
-}
-
 public struct CapabilityTrustEvaluation: Sendable, Codable, Hashable {
     public var id: String
     public var name: String?
@@ -273,54 +224,6 @@ public actor CapabilityTrust {
         self.connectorActionStatuses = connectorActionStatuses
     }
 
-    public func network() async throws -> CapabilityTrustNetwork {
-        let nowISO = ManifestSigner.isoTimestamp(clock())
-        let allRecords = try await capabilityRecordsFull(
-            dataRoot: dataRoot,
-            nowISO: nowISO,
-            connectorActionStatuses: connectorActionStatuses
-        )
-        let sliced = Array(allRecords.prefix(200))
-        var records: [CapabilityTrustRecord] = []
-        records.reserveCapacity(sliced.count)
-        var trustedCount = 0
-        var reviewCount = 0
-        var untrustedCount = 0
-        for record in sliced {
-            let trust = scoreCapabilityRecord(record)
-            let tier = capabilityTrustTier(forScore: trust.score)
-            switch tier {
-            case "trusted":   trustedCount += 1
-            case "review":    reviewCount += 1
-            default:          untrustedCount += 1
-            }
-            records.append(CapabilityTrustRecord(
-                id: record["id"]?.stringValue ?? "",
-                name: record["name"]?.stringValue,
-                kind: record["kind"]?.stringValue,
-                status: record["status"]?.stringValue,
-                riskClass: record["riskClass"]?.stringValue,
-                trustScore: trust.score,
-                trustTier: tier,
-                reasons: trust.reasons
-            ))
-        }
-
-        let rootDicts = try CapabilityCatalogStoreReader.capabilityTrustRoots(dataRoot: dataRoot)
-        let sourceDicts = try CapabilityCatalogStoreReader.catalogSources(dataRoot: dataRoot)
-
-        return CapabilityTrustNetwork(
-            status: "ready",
-            roots: try rootDicts.map { try CapabilityTrustRoot(row: .object($0)) },
-            sources: try sourceDicts.map { try CapabilityCatalogSource(row: .object($0)) },
-            records: records,
-            summary: CapabilityTrustSummary(
-                trusted: trustedCount, review: reviewCount, untrusted: untrustedCount
-            ),
-            createdAt: nowISO
-        )
-    }
-
     public func evaluate(capabilityId: String) async throws -> CapabilityTrustEvaluation {
         let nowISO = ManifestSigner.isoTimestamp(clock())
         let records = try await capabilityRecordsFull(
@@ -350,21 +253,6 @@ public actor CapabilityTrust {
 }
 
 extension CapabilityRecord {
-    public static func title(for capability: CapabilityRecord) -> String {
-        capability.userTitle ?? sentenceCase(rawTitle(for: capability))
-    }
-
-    public static func displayRecords(_ records: [CapabilityRecord]) -> [CapabilityRecord] {
-        func service(_ record: CapabilityRecord) -> String {
-            let id = record.sourceId ?? ""
-            return id.contains(".") ? String(id.prefix { $0 != "." }).lowercased() : ""
-        }
-        return records
-        .map { (service($0), title(for: $0), $0) }
-        .sorted { ($0.0, $0.1.lowercased()) < ($1.0, $1.1.lowercased()) }
-        .map(\.2)
-    }
-
     public static func sentenceCase(_ title: String) -> String {
         var words = title.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
         let later = words.dropFirst().filter { $0.first?.isLetter == true && !smallWords.contains($0) }
@@ -396,10 +284,4 @@ extension CapabilityRecord {
     private static let smallWords: Set<String> = [
         "a", "an", "and", "as", "at", "by", "for", "from", "in", "of", "on", "or", "the", "to", "via", "with",
     ]
-
-    private static func rawTitle(for capability: CapabilityRecord) -> String {
-        if capability.sourceId == "mac.jxa" { return "Automate Mac apps with JavaScript" }
-        return capability.name ?? capability.id
-    }
-
 }

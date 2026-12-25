@@ -30,7 +30,8 @@ final class NativeAgentPushRecovery {
             if recovery.isActive, await iCloudBridge.shared.drainIfDeviceSyncPush(userInfo, recovery: recovery) {
                 completion.noteAppliedData()
             }
-            if recovery.isActive { _ = await iCloudSyncEngine.shared.refreshActivitySnapshot(recovery: recovery) }
+            PhoneGlanceFacts.shared.publish()
+            if recovery.isActive { await ChatStore.shared.sendWhatWasShared() }
             completion.complete(.noData)
             endBackgroundExecution()
             task = nil

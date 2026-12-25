@@ -36,7 +36,7 @@ final class ChromeBrowserLaunchObserver: Sendable {
         ) { notification in
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
                   app.bundleIdentifier == "com.google.Chrome", !app.isTerminated else { return }
-            onLaunch(app.processIdentifier)
+            onLaunch(app.pid)
         }
         observation = MacWorkspaceObservation(center: center, token: token)
     }
@@ -68,28 +68,34 @@ extension ChromeControlRuntime {
     }
 
     public func verifySetup(since selectedAt: Date, context: MacOperationContext) async throws {
-        do {
-            if try await OperationWaitBudget.withDeadline(seconds: 30, budget: context.waitBudget, { budget in
-                try await context.holding(\.deadline, budget.deadline) { context in
-                    try await self.waitForSetup(since: selectedAt, context: context)
-                }
-            }) { return }
-        } catch is OperationWaitBudget.Exceeded {}
-        try Task.checkCancellation()
-        let failure = await connectionFailure( context: context)
-        throw ToolFailureError(failure.message, effects: .occurred, owner: failure.owner,
-            nextCall: failure.nextCall, tap: failure.tap, recovery: failure.recovery)
+        if try await connects(since: selectedAt, within: 30, context: context) { return }
+        let down = await currentDisconnection(context: context)
+        throw ToolFailureError(down.reason, effects: .occurred, owner: "Chrome native messaging / " + down.side,
+            nextCall: ToolFailureError.call("app", ["action": .string("chrome.status")]), recovery: .inspect)
     }
 
-    private func waitForSetup(since selectedAt: Date, context: MacOperationContext) async throws -> Bool {
-        let events = connectionStates()
+    func connects(since: Date? = nil, within seconds: Double, context: MacOperationContext) async throws -> Bool {
+        do {
+            return try await OperationWaitBudget.withDeadline(seconds: seconds, budget: context.waitBudget, { budget in
+                try await context.holding(\.deadline, budget.deadline) { context in
+                    try await self.waitForSetup(since: since, context: context)
+                }
+            })
+        } catch is OperationWaitBudget.Exceeded {
+            try Task.checkCancellation()
+            return false
+        }
+    }
+
+    private func waitForSetup(since selectedAt: Date?, context: MacOperationContext) async throws -> Bool {
+        let events = connectionStates(), asked = selectedAt ?? Date()
         readExtensionFiles(fresh: true, context: context)
         for await _ in events {
             try Task.checkCancellation()
-            if readyChannel != nil, let seen = facts.extensionSeenAt, seen >= selectedAt,
-               let files = extensionFiles, files.path == ChromeExtensionFolder.visible.path,
-               acceptedExtensionMatchesShipped == true { return true }
-            if let at = handshakeAt, at >= selectedAt, facts.handshakeResult == "rejected" { break }
+            if let selectedAt {
+                if let seen = facts.extensionSeenAt, seen >= selectedAt, acceptedExtensionMatchesShipped == true { return true }
+            } else if connectionState == .connected { return true }
+            if let at = handshakeAt, at >= asked, facts.handshakeResult == "rejected" { break }
             if await transportAvailable() == false {
                 if let pause = transportPause {
                     let remedy = pause.remedy?.objectValue
@@ -105,7 +111,7 @@ extension ChromeControlRuntime {
     }
 
     public func recordCaptureError(_ reason: String, tabID: Int64, at: Date = Date()) {
-        captureErrors[String(tabID)] = .object([
+        captureErrors[tabID] = .object([
             "error": .string(ContextSecretContentPolicy.redactedFragment(reason)), "at": Self.dateJSON(at),
             "provenance": .string("raw view · Chrome capture failure; no page news was produced"),
         ])
@@ -117,6 +123,10 @@ extension ChromeControlRuntime {
         let currentRefusal = currentRefusal(refusal.record, browsers: browsers)
         let reload = currentReloadReceipt
         let disconnected = disconnection(chromeRunning: running, refusal: currentRefusal)
+        let connectedAt = actingChannel == nil ? nil : handshakeAt
+        func standing(_ at: Date?) -> Bool { connectedAt.map { (at ?? .distantPast) > $0 } ?? true }
+        let refused = standing(refusal.record?.recordedAt) ? refusal.record : nil
+        let erred = standing(facts.extensionErrorAt.flatMap(NativeTimestampFormat.parseISO8601)) ? facts.extensionError : nil
         var diagnostics: [String: JSONValue] = [
             "app_listener_up": .bool(listenerDescriptor >= 0),
             "runtime_started_at": Self.dateJSON(runtimeStartedAt),
@@ -141,7 +151,7 @@ extension ChromeControlRuntime {
             "relay_connected": .bool(channel != nil || connectingChannel != nil),
             "handshake_result": .string(
                 channel != nil
-                    ? (extensionHasTabProtocol
+                    ? (actingChannel != nil
                         ? "accepted" : "extension_upgrade_required") : connectingChannel != nil ? "extension_attach_pending" : "not_connected"),
             "handshake_at": channel != nil || connectingChannel != nil ? Self.dateJSON(handshakeAt) : .null,
             "handshake_reason": .null,
@@ -154,12 +164,12 @@ extension ChromeControlRuntime {
             "relay_refusal_check": currentRefusal.map { .string($0.check) } ?? .null,
             "relay_refusal_os_status": currentRefusal?.osStatus.map { .int(Int64($0)) } ?? .null,
             "relay_refusal_reason": currentRefusal.map { .string($0.reason) } ?? .null,
-            "last_relay_refusal_reason": refusal.record.map { .string("last seen relay refusal: " + $0.reason) } ?? .null,
-            "last_relay_refusal_at": Self.dateJSON(refusal.record?.recordedAt),
-            "last_extension_error": facts.extensionError.map { .string("last extension error: " + $0) } ?? .null,
-            "last_extension_error_at": facts.extensionErrorAt.map(JSONValue.string) ?? .null,
-            "down_side": readyChannel != nil ? .null : .string(disconnected.side),
-            "connection_note": readyChannel != nil ? .string("The app accepted the relay and confirmed the extension's protocol greeting.")
+            "last_relay_refusal_reason": refused.map { .string("last seen relay refusal: " + $0.reason) } ?? .null,
+            "last_relay_refusal_at": Self.dateJSON(refused?.recordedAt),
+            "last_extension_error": erred.map { .string("last extension error: " + $0) } ?? .null,
+            "last_extension_error_at": erred == nil ? .null : facts.extensionErrorAt.map(JSONValue.string) ?? .null,
+            "down_side": actingChannel != nil ? .null : .string(disconnected.side),
+            "connection_note": actingChannel != nil ? .string("The app accepted the relay and confirmed the extension's protocol greeting.")
                 : .string(disconnected.reason),
             "provenance": .string(
                 """
@@ -176,11 +186,16 @@ extension ChromeControlRuntime {
 
     private var extensionVersionNote: String? {
         guard let files = extensionFiles, let running = facts.extensionVersion, channel != nil else { return extensionFilesError }
-        return "Chrome is running extension \(running) from \(files.path); NativeAgent ships \(files.shippedVersion)"
+        let reload = switch acceptedExtensionMatchesShipped {
+        case true?: ". No reload is needed."
+        case false?: ". It needs chrome.reload_extension."
+        case nil: ""
+        }
+        return "Chrome is running extension \(running) from \(files.path); NativeAgent ships \(files.shippedVersion)" + reload
     }
 
     @MainActor static func runningChromeProcesses() -> [pid_t] {
-        NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "com.google.Chrome" && !$0.isTerminated }.map(\.processIdentifier)
+        NSWorkspace.shared.runningApplications.filter { $0.bundleIdentifier == "com.google.Chrome" && !$0.isTerminated }.map(\.pid)
     }
 
     private func relayRefusal() -> (record: ChromeRelayRefusal?, error: String?) {
@@ -253,11 +268,13 @@ extension ChromeControlRuntime {
 
     private func disconnection(chromeRunning: Bool, refusal: ChromeRelayRefusal?) -> (side: String, reason: String) {
         let result: (side: String, reason: String)
-        if channel != nil, !extensionHasTabProtocol {
+        if channel != nil, actingChannel == nil {
             result = (
                 "extension_upgrade",
                 extensionReload?.reason
-                    ?? extensionFilesError ?? "The connected Chrome extension needs the shipped tab protocol before Chrome control is ready.")
+                    ?? extensionFilesError ?? (extensionHasTabProtocol
+                        ? "The connected Chrome extension is too old to hold a form while it is filled and report what an act did, so acts in Chrome are refused until it is updated. Reading still works."
+                        : "The connected Chrome extension needs the shipped tab protocol before Chrome control is ready."))
         } else if listenerDescriptor < 0 {
             result = ("app_listener", "NativeAgent's Chrome listener is not running. " + (listenerFailure ?? "No app-side listener is available."))
         } else if !chromeRunning { result = ("chrome", "Chrome is not running.") }
@@ -266,31 +283,34 @@ extension ChromeControlRuntime {
         else if extensionFiles == nil {
             result = (
                 "extension_setup",
-                "The NativeAgent extension is not set up in Chrome. \(extensionFilesError ?? "") Call chrome.setup (Set up Chrome) to load it.")
+                "The NativeAgent extension is not set up in Chrome. \(extensionFilesError ?? "")")
         } else { result = ("extension_link", "Chrome is running, but NativeAgent has no accepted extension connection. The app listener is up.") }
-        return (result.side, channel != nil && extensionHasTabProtocol
+        return (result.side, actingChannel != nil
             ? "The Chrome extension reconnected while this request was being refused. Nothing was sent." : result.reason)
     }
 
-    func connectionFailure( context: MacOperationContext) async -> ToolFailureError {
+    private func currentDisconnection(context: MacOperationContext) async -> (side: String, reason: String) {
         let browsers = await Self.runningChromeProcesses()
         let refusal = currentRefusal(relayRefusal().record, browsers: browsers)
-        readExtensionFiles( context: context)
-        let disconnected = disconnection(chromeRunning: !browsers.isEmpty, refusal: refusal)
-        if runtimeStopped || readyChannel != nil || disconnected.side == "extension_attach" || disconnected.side == "chrome" {
+        readExtensionFiles(context: context)
+        return disconnection(chromeRunning: !browsers.isEmpty, refusal: refusal)
+    }
+
+    func connectionFailure( context: MacOperationContext) async -> ToolFailureError {
+        let disconnected = await currentDisconnection(context: context)
+        if runtimeStopped || actingChannel != nil || disconnected.side == "extension_attach" {
             let reason = runtimeStopped ? "Chrome control has stopped." : disconnected.reason
             return ToolFailureError(reason
                 + " Read chrome.status, then do what you meant again once connected.",
                 effects: .none, owner: "Chrome native messaging / extension attach",
                 nextCall: ToolFailureError.call("app", ["action": .string("chrome.status")]), recovery: .inspect)
         }
-        return ToolFailureError(disconnected.reason
-            + """
-                 Call chrome.setup, then use mac.look and mac.act on Chrome's extensions page to load or reload NativeAgent. Only an accepted connection \
-                proves repair.
-                """,
-            effects: .none, owner: "Chrome native messaging / " + disconnected.side,
-            nextCall: ToolFailureError.call("app", ["action": .string("chrome.setup")]))
+        guard channel == nil else {
+            return ToolFailureError(disconnected.reason + " Call chrome.setup.",
+                effects: .none, owner: "Chrome native messaging / " + disconnected.side,
+                nextCall: ToolFailureError.call("app", ["action": .string("chrome.setup")]))
+        }
+        return BrowserConnectionMirror.refusal(owner: "Chrome native messaging / " + disconnected.side)
     }
 
     func recordHandshake(_ result: String, reason: String? = nil) {

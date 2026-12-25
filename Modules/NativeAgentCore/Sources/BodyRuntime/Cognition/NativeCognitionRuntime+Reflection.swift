@@ -135,7 +135,7 @@ extension NativeCognitionRuntime {
         let request: CognitiveReflectionRequest
         let lease = BackgroundWorkLease(dataRoot: dataRoot)
         let now = Date()
-        let window = DeskPursuitChoice.windowKey(now)
+        let window = DeskDayWindow.key(now)
         let acquired = await lease.tryAcquire(holder: "reflection", window: window)
         if !acquired, Task.isCancelled { return Self.beatReflection(Self.reflectionCancelled) }
         if !acquired, !retainForDream {
@@ -146,7 +146,7 @@ extension NativeCognitionRuntime {
             guard let held else {
                 return Self.beatReflection(.failed(error: "the background work lease refused window \(window), but no claim on it was read"))
             }
-            let opens = NativeTimestampFormat.plainZulu(DeskPursuitChoice.windowEnd(now))
+            let opens = NativeTimestampFormat.plainZulu(DeskDayWindow.end(now))
             if held.holder == "reflection" {
                 if let failed = failedReflection, failed.window == window {
                     return Self.beatReflection(.failed(error: "\(failed.error); this slot is spent, the next opens at \(opens)"))
@@ -414,7 +414,7 @@ extension NativeCognitionRuntime {
         do {
             let userMemoryCore = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot)
                 ? try await MemoryStore.userCoreForBackground(dataRoot: dataRoot)
-                : []
+                : nil
             let held = SelfInMind.texts(try await MemoryStore.selfStorage(dataRoot: dataRoot).selfInMind())
             packet = try await PersonaCompiler(engine: persona).compile(
                 surface: surface, userMemoryCore: userMemoryCore, held: held
@@ -488,7 +488,9 @@ extension NativeCognitionRuntime {
                 let llm = NativeAgentEngine.makeSharedLLMClient(dataRoot: dataRoot, cognitionRuntime: self)
                 _ = try await llm.servingProviderID(model: nil, call: call)
                 return NativeReflectionRouteStatus(
-                    model: route.modelId, providerReady: true, modelAdmitted: true, detail: "Reflection route is ready."
+                    model: route.modelId, providerReady: true, modelAdmitted: true, detail: "Reflection route is ready.",
+                    modelName: provider.modelCatalog?.arrayValue?.compactMap(\.objectValue)
+                        .first { $0["id"] == .string(route.modelId) }?["name"]?.stringValue
                 )
             } catch {
                 return NativeReflectionRouteStatus(

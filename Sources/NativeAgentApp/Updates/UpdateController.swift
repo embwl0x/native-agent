@@ -116,50 +116,27 @@ final class UpdateController: NSObject {
         updaterOwner = nil
     }
 
-    var updatesAreAvailable: Bool { unavailability == nil }
+    private var updatesAreAvailable: Bool { unavailability == nil }
 
-    var canCheckForUpdates: Bool {
-        guard updatesAreAvailable else { return false }
-        return status.canCheckForUpdates
-    }
-
-    var automaticChecksEnabled: Bool { updatesAreAvailable && status.automaticChecksEnabled }
+    var isChecking: Bool { updatesAreAvailable && startupFailure == nil && !status.canCheckForUpdates }
 
     var settingsFeedSource: SoftwareUpdateSettingsFace.Source {
         .init(availableVersion: status.availableVersion)
     }
 
-    var menuTitle: String {
-        if let version = status.availableVersion {
-            return "Update Available — \(version)…"
-        }
-        return updatesAreAvailable ? "Check for updates…" : "About software updates…"
+    var settingsTitle: String {
+        if unavailability != nil { return "About software updates…" }
+        if startupFailure != nil { return "Try again" }
+        return status.availableVersion == nil ? SoftwareUpdateSettingsFace.checkTitle : "Review update…"
     }
 
     var settingsDetail: String {
-        let detail = Self.settingsDetail(for: unavailability, automaticChecksEnabled: automaticChecksEnabled)
-        if let failure = status.noticeFailure { return failure + " " + detail }
-        return detail
-    }
-
-    static func settingsDetail(for unavailability: Unavailability?, automaticChecksEnabled: Bool) -> String {
-        guard let unavailability else {
-            return automaticChecksEnabled
-                ? "NativeAgent checks the signed release feed automatically. You can also check manually."
-                : "Automatic update checks are off. You can still check the signed release feed manually."
-        }
-        return pageWords(for: unavailability)
-    }
-
-    static func pageWords(for unavailability: Unavailability) -> String {
-        switch unavailability {
-        case .feedNotPublished:
-            "This copy has nowhere to look for new versions, so I can't update myself. "
-                + "To get a newer version, download the latest release and drag it to Applications."
-        case .notConfigured:
-            "This copy of me was built from source, so I can't update myself. "
-                + "To get a newer version, download the latest release and drag it to Applications."
-        }
+        if let unavailability { return unavailability.message + " " + unavailability.detail }
+        if startupFailure != nil { return "I couldn’t start checking for updates." }
+        if let version = status.availableVersion { return "NativeAgent \(version) is available." }
+        if isChecking { return "I’m checking for updates." }
+        if let failure = status.noticeFailure { return failure }
+        return status.automaticChecksEnabled ? "I check for new versions on my own." : "I check only when you ask."
     }
 
     func checkForUpdates() {
@@ -173,6 +150,7 @@ final class UpdateController: NSObject {
     private func restartReleasedUpdater() {
         guard updatesAreAvailable, updater == nil else { return }
         startupFailure = nil
+        status.noticeFailure = nil
         startUpdater()
     }
 
@@ -188,11 +166,10 @@ final class UpdateController: NSObject {
         await initialization?.value
         if let startupFailure { return ("", ("updater_unavailable", startupFailure)) }
         guard updatesAreAvailable, let updater else {
-            let reason = unavailability ?? .notConfigured
-            return ("", ("updates_unavailable", reason.message + " " + reason.detail))
+            return ("", ("updates_unavailable", settingsDetail))
         }
         guard probe == nil, !updater.sessionInProgress, updater.canCheckForUpdates else {
-            return ("", ("check_running", "An update check is already running. Ask again in a minute."))
+            return ("", ("check_running", "I’m already checking for updates."))
         }
         let response = Probe()
         probe = response
@@ -201,7 +178,7 @@ final class UpdateController: NSObject {
         await done.park()
         await noticeWrite?.value
         if Task.isCancelled {
-            return ("", ("check_cancelled", "Stopped waiting for the update check; Sparkle still owns its result."))
+            return ("", ("check_cancelled", "I stopped waiting. The update check continues."))
         }
         let failure = response.failure
         if let failure {
@@ -214,29 +191,25 @@ final class UpdateController: NSObject {
             let installed = info["CFBundleShortVersionString"] as? String ?? "this version"
             return ("NativeAgent is up to date (\(installed)).", nil)
         }
-        return ("NativeAgent \(version) is available. Only the user can install it, using \"\(menuTitle)\" in the app menu.", nil)
+        return ("NativeAgent \(version) is available. Only the user can install it. Choose NativeAgent → \(SoftwareUpdateSettingsFace.checkTitle)", nil)
     }
 
-    func request(_ command: UpdateCommand, presentation: BodyFacePresentation? = nil) async throws -> FaceActReply {
+    func request(_ command: UpdateCommand, presentation: BodyFacePresentation) async throws -> FaceActReply {
         await initialization?.value
         try Task.checkCancellation()
         switch command {
         case .check, .showAvailableUpdate:
             restartReleasedUpdater()
-            if let presentation {
-                if let startupFailure { throw PartCallError(code: "updater_start_failed", message: startupFailure) }
-                guard updatesAreAvailable, let updater, let userDriver else {
-                    throw PartCallError(code: "updates_unavailable", message: settingsDetail)
-                }
-                if try userDriver.bind(presentation, sessionInProgress: updater.sessionInProgress) {
-                    try await userDriver.focus()
-                } else {
-                    updater.checkForUpdates()
-                    try await userDriver.confirmPresentation()
-                }
-                return .acknowledged
+            if let startupFailure { throw PartCallError(code: "updater_start_failed", message: startupFailure) }
+            guard updatesAreAvailable, let updater, let userDriver else {
+                throw PartCallError(code: "updates_unavailable", message: settingsDetail)
             }
-            showUpdateControl()
+            if try userDriver.bind(presentation, sessionInProgress: updater.sessionInProgress) {
+                try await userDriver.focus()
+            } else {
+                updater.checkForUpdates()
+                try await userDriver.confirmPresentation()
+            }
             return .acknowledged
         }
     }
@@ -267,7 +240,7 @@ final class UpdateController: NSObject {
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = reason.message
-        alert.informativeText = "NativeAgent \(version)\n\n\(Self.pageWords(for: reason))"
+        alert.informativeText = "NativeAgent \(version)\n\n\(reason.detail)"
         alert.addButton(withTitle: "OK")
         if releaseURL != nil { alert.addButton(withTitle: "Open Releases") }
 
@@ -321,6 +294,8 @@ extension UpdateController: SPUUpdaterDelegate {
     ) {
         if choice == .skip { storeNotice(nil) }
     }
+
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) { AppDelegate.updateRelaunches() }
 
     func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         storeNotice((item.displayVersionString, item.versionString))

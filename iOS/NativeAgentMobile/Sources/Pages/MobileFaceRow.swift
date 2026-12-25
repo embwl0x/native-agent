@@ -2,6 +2,10 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `MobileFaceRow.swift` | Phone row rendering and link handling |
 
+extension PartFace.Row {
+    var mobileFace: PartFace { PartFace(sections: [.init(id: id, style: .list, rows: [self])]) }
+}
+
 struct MobileFaceRow: View {
     let page: String
     let row: PartFace.Row
@@ -10,7 +14,7 @@ struct MobileFaceRow: View {
     private var session: FacePageSession { sync.pageSessions.page(page) }
 
     var body: some View {
-        FaceView(face: PartFace(sections: [.init(id: row.id, style: .list, rows: [row])]), door: door, session: session)
+        FaceView(face: row.reachable.mobileFace, door: door, session: session)
             .id(page + "/" + row.id)
             .buttonStyle(.borderless).pickerStyle(.menu)
             .faceList(false)

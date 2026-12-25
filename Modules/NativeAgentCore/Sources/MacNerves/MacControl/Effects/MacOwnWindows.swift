@@ -1,4 +1,4 @@
-// Blueprint: | `MacOwnWindows.swift` | `MacOwnWindows`: the windows the agent's own acts brought into being, held by window number for the app's life through tab merges and title changes: a window is the agent's only when it appears in a process the act's input was delivered to, and of unknown origin when that process was launched during the act and may have restored it, unless it is the one new window of a `mac.go` whose requested document arrived; an act that closes a shown window, titled or not, of a process it acted in says whose it was (the agent's, or not known); an unreadable or partial window inventory, or an acted process whose window list cannot be read, changes nothing; a window whose frame the acted app no longer lists is waited on through the acted apps' window-change notifications, all installed before the wait, since the act hears of a close while the window still animates out |
+// Blueprint: | `MacOwnWindows.swift` | `MacOwnWindows`: what the agent's own acts brought into being, each with the conversation it was made in: a window, held by window number through tab merges and title changes, is the agent's only when it appears in a process the act's input was delivered to, and when that process was launched during the act it came up with the app the agent opened, new or restored, unless it is the one new window of a `mac.go` whose requested document arrived; an app is the agent's when it was launched during an act that reached it; both are held until they are gone. `whose` says whose a window is, `standing` what of a conversation's is still there, with unsaved work marked; a window list that cannot be read never means gone |
 import AppKit
 import ApplicationServices
 import CoreGraphics
@@ -12,18 +12,32 @@ final class MacOwnWindows: Sendable {
     struct Shown: Sendable, Equatable {
         let pid: Int32
         let title: String
-        let onScreen: Bool
-        let frame: MacAXFrame
     }
 
     enum Origin: Sendable {
         case agent
-        case unknown
+        case launched
     }
 
     static let shared = MacOwnWindows()
     static let arrivedKey = "own_window_arrived_pid"
-    private let origins = Mutex<[Int: Origin]>([:])
+
+    private struct Window: Sendable {
+        let origin: Origin
+        let session: String
+    }
+
+    private struct App: Sendable {
+        let launched: Date
+        let session: String
+    }
+
+    private struct Made: Sendable {
+        var windows: [Int: Window] = [:]
+        var apps: [Int32: App] = [:]
+    }
+
+    private let made = Mutex(Made())
 
     static func present() -> [Int: Shown]? {
         guard let raw = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return nil }
@@ -35,9 +49,7 @@ final class MacOwnWindows: Sendable {
                   let bounds = value[kCGWindowBounds as String] as? NSDictionary,
                   let rect = CGRect(dictionaryRepresentation: bounds) else { return nil }
             guard layer == 0, !PersonOnlyWindows.isOwnProcess(pid), rect.width >= 100, rect.height >= 60 else { continue }
-            shown[number] = Shown(pid: pid, title: value[kCGWindowName as String] as? String ?? "",
-                                  onScreen: value[kCGWindowIsOnscreen as String] as? Bool == true,
-                                  frame: MacAXFrame(x: rect.minX, y: rect.minY, w: rect.width, h: rect.height))
+            shown[number] = Shown(pid: pid, title: value[kCGWindowName as String] as? String ?? "")
         }
         return shown
     }
@@ -52,76 +64,82 @@ final class MacOwnWindows: Sendable {
         Before(windows: present(), delivered: context.driver?.deliveries ?? [:], began: Date())
     }
 
-    private static func axFrames(_ pid: Int32, context: MacOperationContext) -> [MacAXFrame]? {
-        MacAXExecutionLane.sync {
-            guard let frames = try? MacAXAttributeRead.checkedElementArray(AXUIElementCreateApplication(pid), kAXWindowsAttribute, context: context)
-                .map({ try MacAXAttributeRead.checkedFrame($0, context: context) }), !frames.contains(where: { $0 == nil }) else { return nil }
-            return frames.compactMap { $0 }
-        }
-    }
-
-    func settle(since start: Before, effects: any MacAXEffectObserverSource, activation: any MacAppActivationObserverSource,
-                arrived: Int32? = nil, context: MacOperationContext) async -> String? {
-        let delivered = (context.driver?.deliveries ?? [:]).filter { $0.value > start.delivered[$0.key, default: 0] }.keys
-        guard !delivered.isEmpty, let before = start.windows, var after = Self.present() else { return nil }
-        let listed = delivered.reduce(into: [Int32: [MacAXFrame]]()) { $0[$1] = Self.axFrames($1, context: context) }
-        let acting = Set(listed.keys)
-        let closing = before.filter { number, was in
-            guard was.onScreen, let now = after[number], let frames = listed[was.pid] else { return false }
-            return !frames.contains { MacAXWindowIdentity.rectsMatch($0, now.frame) }
-        }
-        let closingPids = Set(closing.values.map(\.pid))
-        if let first = closingPids.first {
-            let signals = MacWaitSignals(effects: effects, activation: activation, pid: first)
-            let more = closingPids.subtracting([first]).compactMap { pid in
-                effects.install(pid: pid, kinds: MacActClosedLoop.notificationKinds, onNotification: { signals.collector.record($0) })
-            }
-            defer {
-                signals.stop()
-                more.forEach { $0.stop() }
-            }
-            var unread = false
-            _ = await macSettle("own_window_closed", signals: signals, patience: 0.5) {
-                guard let now = Self.present() else {
-                    unread = true
-                    return true
-                }
-                after = now
-                return closing.keys.allSatisfy { now[$0] == nil }
-            }
-            if unread { return nil }
-        }
-        let opened = after.filter { before[$0.key] == nil && acting.contains($0.value.pid) }
-        let restoring = Set(opened.values.map(\.pid)).filter { pid in
-            NSRunningApplication(processIdentifier: pid)?.launchDate.map { $0 < start.began } != true
-        }
-        let gone = before.filter { after[$0.key] == nil && $0.value.onScreen && acting.contains($0.value.pid) }
+    func settle(since start: Before, arrived: Int32?, session: String, context: MacOperationContext) {
+        let delivered = Set((context.driver?.deliveries ?? [:]).filter { $0.value > start.delivered[$0.key, default: 0] }.keys)
+        let launches = delivered.reduce(into: [Int32: Date]()) { $0[$1] = NSRunningApplication(processIdentifier: $1)?.launchDate }
+        let after = start.windows == nil ? nil : Self.present()
+        let opened = after?.filter { start.windows?[$0.key] == nil && delivered.contains($0.value.pid) } ?? [:]
         let arrivedWindows = opened.filter { $0.value.pid == arrived }.keys
         let arrivedWindow = arrivedWindows.count == 1 ? arrivedWindows.first : nil
-        let held = origins.withLock { origins in
-            let held = origins
-            for (number, shown) in opened { origins[number] = number != arrivedWindow && restoring.contains(shown.pid) ? .unknown : .agent }
-            origins = origins.filter { after[$0.key] != nil }
-            return held
+        made.withLock { made in
+            for (pid, launched) in launches where launched >= start.began { made.apps[pid] = App(launched: launched, session: session) }
+            for (number, shown) in opened {
+                guard let launched = launches[shown.pid] ?? (number == arrivedWindow ? start.began : nil) else { continue }
+                made.windows[number] = Window(origin: number != arrivedWindow && launched >= start.began ? .launched : .agent, session: session)
+            }
+            if let after { made.windows = made.windows.filter { after[$0.key] != nil } }
         }
-        guard !gone.isEmpty else { return nil }
-        return "Closed: " + gone.sorted { $0.key < $1.key }.map { number, shown in
-            "\"\(Self.spoken(shown.title))\" (\(Self.whose(held[number])))"
-        }.joined(separator: ", ") + "."
     }
 
-    private static func whose(_ origin: Origin?) -> String {
-        switch origin {
-        case .agent?: "you opened it"
-        case .unknown?, nil: "not known whether you opened it"
+    func whose(_ number: Int) -> String {
+        switch made.withLock({ $0.windows[number]?.origin }) {
+        case .agent?: "mine"
+        case .launched?: "it came up with the app I opened, new or restored from before"
+        case nil: "not known to be mine"
+        }
+    }
+
+    struct Standing: Sendable {
+        let app: String
+        let opened: Bool
+        let windows: [String]
+    }
+
+    func opened(_ pid: Int32) -> Bool {
+        made.withLock { $0.apps[pid] }.map { Self.runs(pid, since: $0.launched) } ?? false
+    }
+
+    private static func runs(_ pid: Int32, since launched: Date) -> Bool {
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else { return false }
+        return app.launchDate == launched
+    }
+
+    func standing(session: String, context: MacOperationContext) -> [Standing]? {
+        guard let present = Self.present() else { return nil }
+        let held = made.withLock { made in
+            made.windows = made.windows.filter { present[$0.key] != nil }
+            made.apps = made.apps.filter { Self.runs($0.key, since: $0.value.launched) }
+            return (windows: made.windows.filter { $0.value.session == session }.keys.sorted(),
+                    apps: Set(made.apps.filter { $0.value.session == session }.keys))
+        }
+        return held.apps.union(held.windows.compactMap { present[$0]?.pid }).sorted().compactMap { pid in
+            let windows = held.windows.filter { present[$0]?.pid == pid }
+            let shown = windows.isEmpty ? [] : Self.shown(windows, pid: pid, present: present, context: context)
+            guard held.apps.contains(pid) || !shown.isEmpty else { return nil }
+            return Standing(app: NSRunningApplication(processIdentifier: pid)?.localizedName ?? "an app", opened: held.apps.contains(pid), windows: shown)
+        }
+    }
+
+    private static func shown(_ numbers: [Int], pid: Int32, present: [Int: Shown], context: MacOperationContext) -> [String] {
+        MacAXExecutionLane.sync {
+            let listed = MacWindowSurface.listed(pid, context).map { windows in
+                Dictionary(windows.compactMap { window in MacSeat.number(of: window.element).map { ($0, window.element) } }) { first, _ in first }
+            }
+            return numbers.compactMap { number in
+                let window = listed?[number]
+                guard window != nil || listed == nil || MacWindowStanding.onAnotherSpace(number) == true else { return nil }
+                let title = window.flatMap { MacAXAttributeRead.copyString($0, kAXTitleAttribute, context: context) } ?? present[number]?.title ?? ""
+                let name = title.isEmpty ? spoken(title) : "\"\(spoken(title))\""
+                return name + (window.flatMap { MacWindowThing.marksEdits($0, context: context) } == true ? " (unsaved)" : "")
+            }
         }
     }
 
     func titles(pid: Int32) -> [Origin: [String]] {
         guard let present = Self.present() else { return [:] }
-        return origins.withLock { $0 }.sorted { $0.key < $1.key }.reduce(into: [Origin: [String]]()) { titles, held in
+        return made.withLock { $0.windows }.sorted { $0.key < $1.key }.reduce(into: [Origin: [String]]()) { titles, held in
             guard let shown = present[held.key], shown.pid == pid else { return }
-            titles[held.value, default: []].append(Self.spoken(shown.title))
+            titles[held.value.origin, default: []].append(Self.spoken(shown.title))
         }
     }
 

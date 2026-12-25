@@ -167,7 +167,7 @@ extension ToolDispatcher {
             if let category, let need = macControlCategoryNeedEnvelope(invocation: invocation,
                 categories: [category.rawValue],
                 mode: ["read_file", "list_dir", "file_info"].contains(tool) ? .read : .write,
-                why: "\(tool) needs \(InlineInteractionRegistry.macCapabilityDisplayName(category.rawValue).lowercased()), which is off right now."
+                why: "\(ToolActivityPresentation.title(tool)) needs \(InlineInteractionRegistry.macCapabilityDisplayName(category.rawValue).lowercased()), which is off right now."
             ) {
                 return need
             }
@@ -188,7 +188,7 @@ extension ToolDispatcher {
             let impl = makeMacControl(policyProvider: TrustCenterMacControlPolicyProvider(admittedPolicy: access.macPolicy, dataRoot: dataRoot),
                 auditDataRoot: dataRoot)
             return try await impl.dispatch(action: "volume", body: input,
-                turn: turn, context: invocation.macContext(dataRoot: dataRoot)).toJSON(readContent: invocation.readContent)
+                turn: turn, context: invocation.macContext(dataRoot: dataRoot)).told(readContent: invocation.readContent)
         }
         let ctx = ConnectorActionContext(
             repoRoot: workspaceRoot,
@@ -204,14 +204,20 @@ extension ToolDispatcher {
             ] + (sourceRoot.map { [$0] } ?? []),
             personaRoot: PersistenceCore.defaultPersonaRoot(dataRoot: dataRoot),
             workspaceRoot: workspaceRoot,
-            turn: turn, readOptions: .init(metadataOnly: invocation.metadataOnly,
-                watchMetadata: invocation.metadataOnly && invocation.passiveObservation, imageSink: invocation.imageSink)
+            turn: turn, surface: surface, readOptions: .init(metadataOnly: invocation.metadataOnly,
+                watchMetadata: invocation.metadataOnly && invocation.passiveObservation, imageSink: invocation.imageSink,
+                search: MemoryStore.search(at: dataRoot))
         )
         if let attachment { return try LocalConnectorActions.saveAttachment(attachment, input: input, ctx: ctx) }
         let admittedInput = input
         let connectorResult: JSONValue? = try await withTaskExecutorPreference(DispatchQueue.global(qos: .utility)) {
             if tool == "read_file" { return try await FileSystemActions.readFileContent(admittedInput, ctx) }
-            return LocalConnectorActions.fileSystemDefault.run(tool, input: admittedInput, ctx: ctx)
+            if tool == "file_excerpt" {
+                return await VisionKitTextRecognizer.withDocumentRequest(needed: !ctx.readOptions.metadataOnly) {
+                    await FileSystemActions.fileExcerpt(admittedInput, ctx, reader: $0)
+                }
+            }
+            return await LocalConnectorActions.fileSystemDefault.run(tool, input: admittedInput, ctx: ctx)
         }
         guard let result = connectorResult else {
             throw AutonomyGateError.toolDenied(
@@ -275,9 +281,7 @@ extension ToolDispatcher {
         let reply = ToolResult(result)
         guard case .object(let obj) = result else { return result }
         if case .array? = obj["entries"] { return result }
-        if case .string(let code)? = obj["error_code"], ["directory_changed", "bad_input"].contains(code) {
-            return result
-        }
+        if obj["error_code"] == .string("bad_input") || obj["error_code"] == .string("continuation_unavailable") { return result }
         if let pathMiss = filePathMissEnvelope(tool: "list_dir", path: input.filePath, resultObject: obj) {
             return pathMiss
         }

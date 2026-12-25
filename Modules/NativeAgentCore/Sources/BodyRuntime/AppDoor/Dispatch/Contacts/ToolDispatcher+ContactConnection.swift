@@ -28,7 +28,8 @@ extension ToolDispatcher {
             let snapshot = try checkedPeerSnapshot(id, store: store)
             let credentials = AgentPeerCredentials.credentialReads(snapshot.peers)
             let state = try currentPeerState(snapshot.contact, credentials: credentials)
-            let contact = peerProjection(snapshot.contact, credentials: credentials, dot: ChatGPTDotIPCTransport.snapshot(at: store.dataRoot))
+            let row = peerProjection(snapshot.contact, credentials: credentials, dot: ChatGPTDotIPCTransport.snapshot(at: store.dataRoot))
+            let contact: JSONValue = .object(try AgentContactEntry(row.objectValue ?? [:]).fields())
             let detail = state == .unavailable ? state.detail : AgentContactHealth.checkIn(snapshot.contact)?.detail ?? state.detail
             return (contact, ["state": .string(state.rawValue), "state_detail": .string(detail), "contact": contact])
         } catch {
@@ -49,26 +50,25 @@ extension ToolDispatcher {
     func hostConnect(turn: Turn, invocation: ChatToolInvocation, name: String, workspace: String?, executablePath: String?, store: AgentPeerStore,
         surface: String, workingDirectory: String? = nil,
         conversationLabel: String? = nil) async throws -> JSONValue {
-        guard conversationLabel == nil || AgentHostDirectory.row(named: name)?.route == .grokBot else {
-            throw AgentCommunicationError.invalid("""
+        let row = AgentHostDirectory.row(named: name)
+        guard conversationLabel == nil || row?.route == .grokBot else {
+            throw AgentCommunicationError.invalid(.labelUnsupported, """
                 conversation_label by name applies to Grok Bot only; for a desktop app's chat use transport desktop with app_bundle_id
                 """)
         }
-        if let row = AgentHostDirectory.row(named: name), row.route == .desktopChat {
-            guard row.isInstalled, let bundle = row.bundleIDs.first, let endpoint = URL(string: "app://" + bundle) else {
+        if let row, row.route == .desktopChat {
+            guard let bundle = row.bundleIDs.first(where: { AgentHostRow.applicationURL($0) != nil }),
+                  let endpoint = URL(string: "app://" + bundle) else {
                 return .object(["status": .string("not_supported"), "requested": .string(name), "changed": .bool(false),
                                 "detail": .string("Installation/bundle check failed: \(row.installationCheck)")])
             }
-            let saved = try store.insertDiscovered(AgentPeerContact(name: row.displayName, endpoint: endpoint, transport: .desktopChat))
-            return .object(["status": .string("configured"), "contact": Self.checkedPeerProjection(saved.id, store: store),
-                "changed": .bool(true), "completed": .bool(false),
-                "detail": .string("Saved. Your first message opens a chat of your own in \(row.displayName); agent_read reads its answer.")])
+            return try Self.saveDesktopChat(row, endpoint: endpoint, store: store)
         }
-        guard AgentHostDirectory.row(named: name)?.acp != nil || turn.userApprovedHost else {
-            throw AgentCommunicationError.invalid("Connecting a named agent requires the user's approval card.")
+        guard row?.acp != nil || turn.userApprovedHost else {
+            throw AgentCommunicationError.invalid(.approvalRequired, "Connecting a named agent requires the user's approval card.")
         }
         guard usesCanonicalBody else {
-            throw AgentCommunicationError.invalid("setting another agent up on this Mac is unavailable outside the canonical app")
+            throw AgentCommunicationError.invalid(.setupUnavailable, "setting another agent up on this Mac is unavailable outside the canonical app")
         }
         let proposal: AgentHostConnection.Proposal
         do { proposal = try AgentHostConnection.propose(name: name, store: store, dataRoot: dataRoot, workspace: workspace,
@@ -85,8 +85,8 @@ extension ToolDispatcher {
         }
         let inboundApproved = await claudeInboundApproved(turn: turn, row: proposal.row, name: name)
         if proposal.row.isClaudeCodeLine { try Task.checkCancellation() }
-        if let existing = proposal.existing, proposal.row.acp == nil {
-            return try await reconnectHost(turn: turn, invocation: invocation, proposal: proposal, existing: existing,
+        if proposal.existing != nil, proposal.row.acp == nil {
+            return try await reconnectHost(turn: turn, invocation: invocation, proposal: proposal,
                                            executablePath: executablePath, store: store, surface: surface, claudeInboundApproved: inboundApproved)
         }
         return try await connectHost(turn: turn, invocation: invocation, proposal: proposal, executablePath: executablePath,
@@ -116,16 +116,15 @@ extension ToolDispatcher {
     }
 
     private func reconnectHost(turn: Turn, invocation: ChatToolInvocation, proposal: AgentHostConnection.Proposal,
-                               existing: AgentPeerContact, executablePath: String?, store: AgentPeerStore, surface: String,
+                               executablePath: String?, store: AgentPeerStore, surface: String,
                                claudeInboundApproved: Bool) async throws -> JSONValue {
-        var existing = existing
         if proposal.row.format == .shellEnvironment {
             let result = try AgentHostConnection.ensureEnvironment(proposal: proposal, store: store)
             return Self.environmentSetupResult(proposal: proposal, contact: result.contact, store: store,
                 changed: result.repaired, repaired: result.repaired)
         }
         let setup = try AgentHostConnection.connect(proposal: proposal, store: store, claudeInboundApproved: claudeInboundApproved)
-        existing = setup.contact
+        let existing = setup.contact
         let repaired = setup.outcome.backupPath != nil
         let permissionsChanged = setup.permissionsChanged
         let inboundChanged = Self.claudeInboundPublished(setup.claudeInbound)
@@ -194,7 +193,7 @@ extension ToolDispatcher {
             let version = try await proposal.executable?.reported(environment: proposal.row.installation.launchEnvironment())
             proposal.executable?.version = version
         } else if proposal.executablePath != executablePath {
-            throw AgentCommunicationError.invalid("The agent executable changed since the approval card. Ask to connect again; nothing ran or changed.")
+            throw AgentCommunicationError.invalid(.programChanged, "The agent executable changed since the approval card. Ask to connect again; nothing ran or changed.")
         }
         let result = try AgentHostConnection.connect(proposal: proposal, store: store, claudeInboundApproved: claudeInboundApproved)
         let row = proposal.row
@@ -436,7 +435,7 @@ extension ToolDispatcher {
     }
     func hostDisconnect(name: String, store: AgentPeerStore) async throws -> JSONValue {
         guard usesCanonicalBody else {
-            throw AgentCommunicationError.invalid("changing another agent's settings is unavailable outside the canonical app")
+            throw AgentCommunicationError.invalid(.setupUnavailable, "changing another agent's settings is unavailable outside the canonical app")
         }
         guard let contact = try store.list().first(where: { "peer:" + $0.id == name }) else {
             return .object(["status": .string("not_configured"), "requested": .string(name),

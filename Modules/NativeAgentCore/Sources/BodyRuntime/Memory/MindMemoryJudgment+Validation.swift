@@ -6,9 +6,11 @@ import ProviderRouting
 import SenseCore
 import DeskCore
 import PersistenceCore
-// Blueprint: | `MindMemoryJudgment+Validation.swift` | Check each returned after-turn part against its evidence |
+// Blueprint: | `MindMemoryJudgment+Validation.swift` | Check each returned after-turn part, and the memories the reply is said to stand on, against its evidence |
 
 extension MindMemoryJudgment {
+    private struct OwnRegister: Decodable { let chosenRegister: CognitiveRegisterChoice? }
+
     static func repairInstruction(_ rejections: [AfterTurnPart: String]) throws -> String {
         guard !rejections.isEmpty else { return "" }
         let data = try JSONValue.object(Dictionary(uniqueKeysWithValues: rejections.map { part, reason in
@@ -17,20 +19,29 @@ extension MindMemoryJudgment {
         return """
 
 
-            This is a retry. Return only the top-level parts named below, using the same rules and evidence.
+            This is a retry. Return only the top-level parts named below, each with a value, using the same rules and evidence.
             The validator's previous complaints are JSON data. Correct the named problems before answering.
             \(data)
             """
     }
 
+    private static func blank(_ value: JSONValue?) -> Bool {
+        switch value {
+        case nil, .null?, .string("")?, .string("none")?: true
+        case .array(let rows)?: rows.isEmpty
+        case .object(let fields)?: fields["kind"] == .string("none") || fields.values.allSatisfy(blank)
+        default: false
+        }
+    }
+
     static func parseInterpretation(_ fields: [String: JSONValue], request: MemoryManagerRequest,
-                                            context: AfterTurnContext?, evidence: DigestEvidence, personWords: String,
+                                            context: AfterTurnContext?, evidence: DigestEvidence, review: Review, personWords: String,
                                             factsEnabled: Bool, route: JudgmentRoute) throws -> AfterTurnInterpretation {
         func failed(_ reason: AfterTurnMemoryFailure.Reason, _ complaint: String) -> AfterTurnMemoryFailure {
             route.failed(reason, recovery: complaint)
         }
         let allowed = Set(AfterTurnPart.allCases.map(\.rawValue))
-            .union(["appAuthored", "model", "surface", "careFaults", "redactedQuotes"])
+            .union(["subject", "appAuthored", "model", "surface", "careFaults", "redactedQuotes"])
         let authority: [String: JSONValue] = ["appAuthored": .bool(request.appAuthored),
             "model": .string(route.model), "surface": .string(route.surface), "redactedQuotes": .bool(true)]
         guard Set(fields.keys).isSubset(of: allowed),
@@ -42,9 +53,9 @@ extension MindMemoryJudgment {
         var judgment = AfterTurnInterpretation(memories: [], affect: .init(), caring: .none,
             appAuthored: request.appAuthored, model: route.model, surface: route.surface, redactedQuotes: true)
         var careFaults: [String] = []
-        var memoryFaults: [String] = []
-        let allowsPromises = !request.settlesOnly && !request.careWake
-        let allowsMemories = allowsPromises && factsEnabled
+        var otherFaults: [String] = []
+        let unasked = AfterTurnPart.allCases.filter { !($0 == .leaned ? request.recalled != nil : request.judges($0)) && !blank(fields[$0.rawValue]) }
+            .map { "\($0.rawValue) was answered without being asked and was left out" }
 
         for (part, complaint) in request.blockedJudgments { judgment.reject(part, detail: complaint) }
         for part in AfterTurnPart.allCases where request.judges(part) {
@@ -59,13 +70,18 @@ extension MindMemoryJudgment {
                 case .caring:
                     guard let caringObject = object["caring"] as? [String: Any],
                           let caring = CaringAppraisalLane.parse(caringObject) else { throw failed(.invalidCaring, "caring must be a valid caring appraisal.") }
-                    judgment.caring = caring
+                    if caring.kind != nil, context?.caring?.relayed == true, !evidence.encountersWhole {
+                        otherFaults.append("a relayed caring event was refused because earlier encounters did not fit")
+                        judgment.caring = CaringAppraisalVerdict(kind: caring.kind, why: caring.why, distinctness: .unsure)
+                    } else { judgment.caring = caring }
                 case .affect:
                     guard let affectObject = object["affect"] as? [String: Any] else { throw failed(.invalidAffect, "affect must be an object.") }
-                    var affect: CognitiveSubstrate.AffectAppraisal
+                    var affect = CognitiveSubstrate.AffectAppraisal()
                     do {
                         let affectData = try JSONSerialization.data(withJSONObject: affectObject)
-                        affect = try JSONDecoder().decode(CognitiveSubstrate.AffectAppraisal.self, from: affectData)
+                        if request.careWake {
+                            affect.chosenRegister = try JSONDecoder().decode(OwnRegister.self, from: affectData).chosenRegister
+                        } else { affect = try JSONDecoder().decode(CognitiveSubstrate.AffectAppraisal.self, from: affectData) }
                     } catch { throw route.failed(.invalidAffect, recovery: String(describing: error)) }
                     if let choice = affect.chosenRegister {
                         guard reply.contains(choice.source) else {
@@ -75,7 +91,7 @@ extension MindMemoryJudgment {
                     if let feeling = affect.feeling {
                         let quoted = MemoryManagerPromise.quoted(feeling.quote, in: reply)
                             || (!request.appAuthored && MemoryManagerPromise.quoted(feeling.quote, in: evidence.incoming))
-                        if request.settlesOnly || request.careWake || !quoted { affect.feeling = nil }
+                        if !quoted { affect.feeling = nil }
                     }
                     if let reaction = affect.beliefReaction {
                         if evidence.beliefTarget.map({ MemoryManagerPromise.quoted(reaction.statement, in: $0) }) != true
@@ -84,7 +100,7 @@ extension MindMemoryJudgment {
                     judgment.affect = affect
                 case .cares:
                     var cares: [CognitiveCareJudgment] = []
-                    if !request.settlesOnly, let shown = context?.cares, !shown.isEmpty {
+                    if let shown = context?.cares, !shown.isEmpty {
                         guard let parsed = CognitiveCareJudgment.parse(object["cares"], shown: shown, reply: reply,
                                                                       personReplyAt: request.personReplyAt) else {
                             throw failed(.invalidCares, "cares must be an array.")
@@ -94,6 +110,9 @@ extension MindMemoryJudgment {
                             guard $0.by.current == .agent, case .existing = $0.target else { return false }
                             return true
                         } : parsed.judgments
+                        if cares.count < parsed.judgments.count {
+                            otherFaults.append("\(parsed.judgments.count - cares.count) care judgment(s) named no shown care the agent acted on and were left out")
+                        }
                     } else if fields["cares"] != nil, fields["cares"] != .array([]) {
                         throw failed(.invalidCares, "A digest without shown cares must leave cares empty.")
                     }
@@ -102,21 +121,12 @@ extension MindMemoryJudgment {
                     }
                     judgment.cares = cares
                 case .promises:
-                    guard allowsPromises || fields["promises"] == nil || fields["promises"] == .array([]) else {
-                        throw failed(.invalidMemories, "A care wake or settlement-only digest must leave promises empty.")
-                    }
-                    var promises: [MemoryManagerPromise] = []
-                    var manners: [String] = []
-                    if allowsPromises {
-                        do {
-                            let parsed = try MemoryManagerPromise.parse(object["promises"], reply: reply, request: request,
-                                partial: evidence.partial)
-                            promises = parsed.promises
-                            manners = parsed.manners
-                        } catch { throw route.failed(.invalidMemories, recovery: "Invalid promises section: \(error)") }
-                    }
-                    judgment.promises = promises
-                    judgment.manners = manners.isEmpty ? nil : manners
+                    do {
+                        let parsed = try MemoryManagerPromise.parse(object["promises"], reply: reply, incoming: evidence.incoming, request: request,
+                            partial: evidence.partial, desk: evidence.desk, acts: evidence.acts)
+                        judgment.promises = parsed.promises
+                        judgment.manners = parsed.manners.isEmpty ? nil : parsed.manners
+                    } catch { throw route.failed(.invalidMemories, recovery: "Invalid promises section: \(error)") }
                 case .settled:
                     guard let rows = object["settled"] as? [[String: Any]] else {
                         throw route.failed(.missingSections, recovery: "settled must be an array of evidence-backed outcomes.")
@@ -124,8 +134,9 @@ extension MindMemoryJudgment {
                     var settled: [MemoryManagerSettlement] = []
                     var settledIDs: Set<String> = []
                     for row in rows {
-                        guard let id = row["id"] as? String, let item = request.openMoments.first(where: { $0.handle == id }),
-                              MyQueue.entry(item) != nil, settledIDs.insert(id).inserted,
+                        guard let key = row["id"] as? String, let id = evidence.desk[key],
+                              let item = request.openMoments.first(where: { $0.handle == id }),
+                              let step = MyQueue.entry(item)?.step, !settledIDs.contains(id),
                               let source = row["source"] as? String, !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                               let outcomeText = row["outcome"] as? String,
                               let outcome = MemoryManagerSettlement.Outcome(rawValue: outcomeText),
@@ -142,17 +153,25 @@ extension MindMemoryJudgment {
                             }
                             proof = .personWords(source)
                         case "act":
-                            guard outcome == .done, let actID = row["act_id"] as? String,
+                            guard outcome == .done, let act = row["act_id"] as? String, let actID = evidence.acts[act],
                                   MemoryManagerAct.quoted(source, by: actID, in: request.completedActs, reply: reply) else {
                                 careFaults.append("a settlement by an act did not quote a shown completed act and was left out")
+                                continue
+                            }
+                            guard !step.prove || MemoryManagerAct.proved(step, by: actID, in: request.completedActs) else {
+                                careFaults.append("a claim without an identified subject or a check after its last change remains unverified")
+                                continue
+                            }
+                            guard item.aim == nil else {
+                                careFaults.append("a piece of work with an aim was settled by an act and was left out: its next look or the user calls it met")
                                 continue
                             }
                             proof = .act(id: actID, source: source)
                         case "reply":
                             guard outcome == .done, request.replyDelivered, row["act_id"] == nil,
                                   MemoryManagerPromise.quoted(source, in: reply),
-                                  let step = MyQueue.entry(item)?.step, step.rhythm == nil, MyQueue.Until(step.until) != .standing else {
-                                careFaults.append("a settlement by the reply did not quote a delivered reply for a moment that ends once and was left out")
+                                  !step.prove, step.rhythm == nil, step.ends != .standing, item.aim == nil else {
+                                careFaults.append("a settlement by the reply did not quote a delivered reply for a moment that ends once and owes no proof and was left out")
                                 continue
                             }
                             proof = .reply(source)
@@ -160,6 +179,7 @@ extension MindMemoryJudgment {
                             careFaults.append("a settlement named no known basis and was left out")
                             continue
                         }
+                        settledIDs.insert(id)
                         settled.append(MemoryManagerSettlement(id: id, updatedAt: item.updatedAt, outcome: outcome, evidence: proof, reason: reason))
                     }
                     judgment.settled = settled
@@ -167,36 +187,54 @@ extension MindMemoryJudgment {
                     guard let memoriesValue = object["memories"] as? [Any] else {
                         throw failed(.invalidMemories, "memories must be an array.")
                     }
-                    guard allowsMemories || memoriesValue.isEmpty else {
+                    guard factsEnabled || memoriesValue.isEmpty else {
                         throw failed(.invalidMemories, "This digest must leave memories empty when facts are disabled.")
                     }
                     var memories: [MemoryManagerDecision] = []
-                    if allowsMemories {
-                        do { memories = try MemoryManagerLane.parse(memoriesValue) }
-                        catch { throw route.failed(.invalidMemories, recovery: String(describing: error)) }
+                    if factsEnabled {
+                        do {
+                            let rows: [Any] = memoriesValue.map { value in
+                                guard var row = value as? [String: Any], let name = row["updates_id"] as? String else { return value }
+                                row["updates_id"] = evidence.memoryNames.first { $0.value == name }?.key
+                                return row
+                            }
+                            memories = try MemoryManagerLane.parse(rows)
+                        } catch { throw route.failed(.invalidMemories, recovery: String(describing: error)) }
+                        for index in memories.indices {
+                            let decision = memories[index]
+                            guard decision.action == .restate || decision.kind == "correction",
+                                  let key = (memoriesValue[index] as? [String: Any])?["against"] as? String,
+                                  let target = review.results[key] else { continue }
+                            memories[index].challenged = target
+                        }
                         memories = memories.filter { memory in
                             guard memory.action != .skip else { return true }
-                            if memory.action == .update || memory.action == .extend,
-                               memory.updatesId.map(evidence.shownMemoryIDs.contains) != true {
-                                memoryFaults.append("a memory update named no shown memory and was left out")
+                            if memory.action != .add, memory.updatesId == nil {
+                                otherFaults.append("a memory update named no shown memory and was left out")
                                 return false
                             }
                             if let grounding = memory.grounding, grounding.eligible,
                                !MemoryManagerPromise.quoted(grounding.evidence, in: grounding.source == .incoming ? evidence.incoming : reply) {
-                                memoryFaults.append("a memory did not quote its source in this exchange and was left out")
+                                otherFaults.append("a memory did not quote its source in this exchange and was left out")
                                 return false
                             }
                             return true
                         }
                     }
                     judgment.memories = memories
+                case .leaned: break
                 }
             } catch {
                 let detail = (error as? AfterTurnMemoryFailure)?.validationDetail ?? String(describing: error)
                 judgment.reject(part, detail: String(TurnSecretRedactor.redactText(detail).prefix(480)))
             }
         }
-        let faults = careFaults + memoryFaults
+        if let asked = request.recalled, !review.asked.isEmpty, let answer = fields["leaned"] {
+            let rows = answer.arrayValue, named = rows?.compactMap { $0.stringValue.flatMap { review.asked[$0] } }
+            if let named, named.count == rows?.count { judgment.recalled = asked.use(leaned: named, shown: Set(review.asked.values)) }
+            if judgment.recalled == nil { otherFaults.append("leaned did not name only the recalled rows it was asked about and was left out") }
+        }
+        let faults = careFaults + otherFaults + unasked
         judgment.careFaults = faults.isEmpty ? nil : faults
         return judgment
     }

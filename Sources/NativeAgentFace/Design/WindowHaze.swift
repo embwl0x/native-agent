@@ -39,10 +39,6 @@ struct WindowHaze: View {
     var sessionId: String? = nil
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.key]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         if !reduceTransparency {
             HazeLayer(
                 color: HazeColor(stored: colorRaw),

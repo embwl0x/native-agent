@@ -15,63 +15,70 @@ extension AppActions {
         .fold("image_generate", "chat"),
 
         .fold("read_file", "files", """
-            Read a workspace/approved file or image pixels; query searches the whole text, or with match a folder's matching files. \
-            Continue with returned next arguments; position reads only lines completed since a previous reading
-            """, read: true, answer: ["content", "excerpt", "files", "records", "sense_page"]),
+            Compare images side by side with paths or folder path + sheet:true. Hear movies and sound. at picks second, page from 1 or angle. \
+            interval:[start,end] samples seconds. crop:[x,y,w,h] in fractions from top left. query finds lines, PDF pages or Word paragraphs. \
+            Check unread and next. tail:true reads last lines. position follows text
+            """, read: true, brief: "Images together via paths or folder + sheet:true. query finds text, tail reads last lines",
+              answer: ["content", "excerpt", "files", "records", "sense_page"]),
         .fold("list_dir", "files", """
-            List names/dates in an approved folder. sort:newest orders by added then modified date; sort:added by date added, including app bundles; \
-            sort:size reads allocated disk usage within a time budget and names partial results
-            """, read: true),
-        .fold("file_info", "files", "Read name, directory/regular flags, size and modified date without following the final symbolic link", read: true),
+            Folders, /Volumes or ~/Library/CloudStorage. recursive:true with name_contains or pictures:true searches trees including ~. \
+            sort:newest by creation, added by arrival, size by allocation
+            """, read: true, brief: "Search names or pictures under ~, newest by creation, size by allocation", answer: ["entries"]),
+        .fold("file_info", "files", "Read a file's details without following the final symbolic link", read: true),
         .fold("file_excerpt", "files", read: true),
         .fold("grep", "files", read: true),
-        .fold("mac_spotlight_search", "files", read: true),
+        .fold("mac_spotlight_search", "files", ways: DoorActionArguments.Way.each("query", "q", "name"), read: true),
         .fold("write_file", "files"),
         .fold("move_file", "files"),
         .fold("copy_file", "files"),
-        .fold("trash_file", "files", resultSchema: trashResultSchema),
-        .fold("apply_patch", "files", "Apply a unified diff with paths relative to cwd",
+        .fold("trash_file", "files"),
+        .fold("apply_patch", "files", "Change files with a patch; a unified diff, paths relative to cwd",
               warn: #"Example app {action:"files.patch",args:{cwd:"/absolute/path/to/repo",patch:"--- a/note.txt\n+++ b/note.txt\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n\\ No newline at end of file\n"}}; supply actual content/ranges; the marker is only for missing final newlines"#),
+        AppAction("github.read", "shell", "Check GitHub issues, pull requests, talk, commits, releases and runs",
+                  [.required("repo", .thing(GitHub.Thread.self)), .optional("number", .integer), .optional("since", .dateTime),
+                   .optional("commit"), .optional("patch", .boolean)], answers: GitHub.Reading.self,
+                  examples: [["repo": .string("owner/repo")]], subject: ["repo"],
+                  capabilities: [.toolCall, .safeRead, .networkRead, .appDataRead, .processSpawn],
+                  warn: """
+                      Project, owner/repo or GitHub URL. Alone: recent open threads and this week's highlights. since reads all from then and all open. \
+                      Read or watch a pull by number or URL for reviews and full comments. Commit SHA for one commit. patch:true for hunks. Full Mac uses gh when signed in. Check gaps.
+                      """, brief: "Project or owner/repo, number for changes, reviews and checks", tool: "github_read", read: true).holding(.others("GitHub")),
+        AppAction("github.comment", "shell", "Post a comment on a GitHub issue or pull request",
+                  [.required("thread", .thing(GitHub.Thread.self)), .required("body")], answers: GitHub.Comment.self,
+                  examples: [["thread": .string("owner/repo#1"), "body": .string("<comment>")]], subject: ["thread"], irreversible: true, toolClass: .send,
+                  capabilities: [.toolCall, .externalSend, .networkRead, .networkWrite, .processSpawn],
+                  warn: "Thread from github.read or owner/repo#number. Full Mac and gh. Check an uncertain send before repeating.",
+                  tool: "github_comment").holding(.others("GitHub")),
         .fold("git_status", "shell", """
-            Read parsed branch and changes; omitted path uses the app's verified source checkout, or workspace when none exists; returns cwd
+            Read a repository's status; parsed branch and changes; omitted path uses the app's verified source checkout, or workspace when none exists
             """, read: true),
-        .fold("git_diff", "shell", "Read changes; omitted cwd uses the app's verified source checkout, or workspace when none exists; returns cwd", read: true),
+        .fold("git_diff", "shell", "Read a repository's changes; omitted cwd uses the app's verified source checkout, or workspace when none exists", read: true),
         .fold("git_log", "shell", """
-            Read commits and changed files; omitted path uses the app's verified source checkout, or workspace when none exists; returns cwd
+            Read commits and changed files; omitted path uses the app's verified source checkout, or workspace when none exists
             """, read: true),
         .fold("repo_dirty_summary", "shell", """
-            Read branch, changes and recent commits; omitted cwd uses the app's verified source checkout, or workspace when none exists; returns cwd
-            """, read: true),
-        .fold("shell", "shell", """
-            Run a command with sh; cwd defaults to the workspace, relative cwd starts there; select the source checkout with explicit cwd
-            """,
+            Find projects. project:name or * shows changes and branches. pushed:true checks tips. Trace a commit to destination on one project
+            """, read: true, capabilities: [.safeRead, .networkRead, .toolCall]),
+        .fold("shell", "shell", "Run sh in the workspace or cwd (project://Name). Long runs report back. Use run_id for output or stop:true", ShellArgs.parameters,
               warn: """
-                  Requires Full Mac file access. Only a literal command certified by the shell owner reads (including pwd, df and simple git \
-                  log/status/diff/show); shell syntax and all other commands remain writes. Certified reads run under read-only confinement. Invalid cwd or \
-                  another pre-launch refusal returns execution:not_run, effect:none.
-                  """, resultSchema: shellResultSchema, answer: ["stdout"]),
-        .fold("bash", "shell", """
-            Run a command with bash; cwd defaults to the workspace, relative cwd starts there; select the source checkout with explicit cwd
-            """,
-              warn: """
-                  Requires Full Mac file access. The same read certification and confinement as shell.run applies; all other commands remain writes. \
+                  Full Mac file access. Certified literals like pwd and simple git log/status/diff/show run confined as reads. All else counts as writes. \
                   Pre-launch refusals return execution:not_run, effect:none.
-                  """, resultSchema: shellResultSchema),
+                  """, answer: ["stdout"]),
+        .fold("bash", "shell", "Run bash in the workspace or cwd (project://Name). Long runs report back. Use run_id for output or stop:true", ShellArgs.parameters,
+              warn: "Full Mac file access. Same confined reads and write rules as shell.run. Pre-launch refusals return execution:not_run, effect:none."),
         .fold("swift_build", "shell"),
         .fold("swift_test", "shell"),
         .fold("remote_node_list", "shell", read: true),
         .fold("remote_node_execute", "shell"),
         .fold("restart_app", "shell"),
         .fold("install_app", "shell"),
-        .fold("read_page", "web", read: true,
+        .fold("read_page", "web", ways: ReadPageArgs.ways, read: true,
               warn: """
-                  find reads matching paragraphs with surroundings; without find the whole extracted text is read. raw:true bypasses the sense view; \
-                  wrong:true reads the original view and offers repair guidance after success (why is an optional explanation). An HTTP fetch \
-                  retains a source receipt with its path and purpose; Chrome text is cited by its snapshot ID. Thin JavaScript pages use Chrome in another background tab through the same browser \
-                  gates, say used_browser:true and retain the HTTP receipt separately. text_reader names browser only when it has more readable content; \
-                  otherwise HTTP text stays at the top with the browser result and cause attached. \
-                  Chrome may use the signed-in session. Consent is never dismissed.
-                  """),
+                  Fresh url with optional find (words or list). Reuse HTTP source_receipt.source_id with find this turn. \
+                  selection tags passages and counts hits and omissions per question. raw skips the sense, wrong adds repair guidance. \
+                  Thin URLs may open in gated background Chrome, possibly signed in. Consent stays untouched. \
+                  Several questions search HTTP only. When Chrome supplies text, http_read holds HTTP evidence.
+                  """, answer: ["text", "sense_page"]),
         .fold("web_search", "web", read: true),
         .fold("maps_route", "web", "Read a route, distance and driving time between places", read: true,
               warn: """

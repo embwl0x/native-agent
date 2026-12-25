@@ -10,7 +10,7 @@ import NativeAgentShared
 // Blueprint: | `TurnStem.swift` | `TurnStem`: one turn's living state, which the stem's stages read and write from the opening to the settlement: its inputs and part, and its mutable state grouped by owner (`Wire`, what goes to the model, with `seeded`/`reseed`; `Owed`, deliveries owed once the model reads them; `Voice`, the agent's words as they stream and are kept, with `retainProse`; `Tally`, the turn's measure); the user's turn is measured as it goes (model rounds, its own calls' tokens, minutes, the longest stretch of one round's calls repeated for `took`) |
 
 final class TurnStem {
-    typealias Reminder = (callID: String, text: String, ids: Set<ContextAtomID>, owner: ContextPreparedTurn)
+    typealias Reminder = (callID: String, text: String, ids: Set<ContextAtomID>, recalled: [RecalledMemory], owner: ContextPreparedTurn, misses: Set<KnowHow.Failure>, reads: Set<String>)
     let surface: String
     let userMessage: String
     let sessionId: String?
@@ -34,6 +34,8 @@ final class TurnStem {
     var replacementUserMessageID: String? { turn.rows.replacementUserMessageID ?? wire.resolvedTurnContext.historyReplaySpec?.replacementUserMessageID }
     let requestDispatched: @Sendable () -> Void
     let dataRoot: URL?
+    var looks: WorkLooks?
+    var ground: Task<String?, Never>?
 
     var part: TurnProgram
     let wire: Wire
@@ -42,6 +44,8 @@ final class TurnStem {
     let tally: Tally
 
     final class Wire {
+        let attempts: ConversationWire
+        var imageRound: LocalToolImage.Round?
         var resolvedTurnContext: TurnContext
         private var seed: ConversationPrefixSeeding.Seed?
         var cortexPrepared: Bool { seed != nil }
@@ -53,46 +57,44 @@ final class TurnStem {
         }
         var wireSystem: (prompt: String?, segments: SystemPromptSegments?) = (nil, nil)
         var composed: (system: SystemPromptSegments?, tools: [String]?) = (nil, nil)
+        var opening: String?
         var ctx: TurnContext
         var providerTools: ProviderToolNameMap
         var bookkeeping = Task<Void, Never> {}
         private var pendingBookkeeping: (@Sendable () -> Task<Void, Never>)?
         var conversation: [LLMMessage] = []
+        var warm: SessionRequestFit.Warm?
 
-        func keep(prose: String) {
-            if prose.contains(where: { !$0.isWhitespace }) { conversation.append(.assistantText(prose)) }
+        func keep(prose: String, thoughts: RoundThoughts = .init()) {
+            guard prose.contains(where: { !$0.isWhitespace }) else { return }
+            conversation.append(LLMMessage(role: .assistant, content: thoughts.message(prose)))
         }
 
-        init(opening: TurnContext) {
+        init(opening: TurnContext, resuming: Bool) {
+            attempts = ConversationWire(resuming: resuming)
             resolvedTurnContext = opening
             ctx = opening
             providerTools = ProviderToolNameMap(opening.toolSchemas)
         }
 
-        static func seeded(_ composed: TurnContext, codec toolCallCodec: ToolCallCodec) throws
-            -> (ConversationPrefixSeeding.Seed, (prompt: String?, segments: SystemPromptSegments?)) {
-            if composed.systemSegments == nil {
-                let seed = ConversationPrefixSeeding.seed(composed)
-                return (seed, (seed.instructionsTail.isEmpty ? nil : seed.instructionsTail, nil))
-            }
-            let request = try ConversationPrefixSeeding.request(composed, codec: toolCallCodec)
-            return (request.seed, (request.system, request.segments))
+        static func seeded(_ composed: TurnContext, codec: ToolCallCodec) throws -> ConversationPrefixSeeding.Request {
+            if composed.systemSegments != nil { return try ConversationPrefixSeeding.request(composed, codec: codec) }
+            let seed = ConversationPrefixSeeding.seed(composed)
+            let tools = ProviderToolNameMap(seed.context.toolSchemas)
+            return .init(seed: seed, system: seed.instructionsTail.isEmpty ? nil : seed.instructionsTail,
+                segments: nil, tools: codec.requestTools(tools.schemas))
         }
 
-        func reseed(keeping additional: [LLMMessage], afterToolRound: Bool, turn: Turn, codec toolCallCodec: ToolCallCodec,
+        func reseed(_ request: ConversationPrefixSeeding.Request, messages: [LLMMessage], afterToolRound: Bool, turn: Turn,
                     prefixSink: ConversationPrefixTelemetrySink?, surface: String, sessionId: String?, runId: String?,
-                    replacementUserMessageID: String?, dataRoot remPinsDataRoot: URL?) throws {
-            let (prefixSeed, system) = try Self.seeded(resolvedTurnContext, codec: toolCallCodec)
+                    replacementUserMessageID: String?, dataRoot remPinsDataRoot: URL?) {
+            let prefixSeed = request.seed
             self.seed = prefixSeed
-            wireSystem = system
+            wireSystem = (request.system, request.segments)
             ctx = prefixSeed.context
             providerTools = ProviderToolNameMap(ctx.toolSchemas)
-            conversation = ConversationPrefixSeeding.Request(seed: prefixSeed, system: wireSystem.prompt, segments: wireSystem.segments,
-                tools: toolCallCodec.requestTools(providerTools.schemas)).appending(additional).messages
-            if afterToolRound {
-                LocalToolImage.boundConversation(&conversation)
-                turn.execution?.keepPixels(LocalToolImage.imageNames(conversation))
-            }
+            conversation = messages
+            if afterToolRound { boundPictures(surface: surface, sessionID: sessionId, turn: turn) }
             pendingBookkeeping = {
                 let publication = Task {
                     await TurnEngine.recordDispatchBookkeeping(seed: prefixSeed, surface: surface, sessionId: sessionId,
@@ -106,6 +108,23 @@ final class TurnStem {
             }
         }
 
+        var pictures: TurnPictures { TurnPictures(conversation, opening: ctx.imageBlocks) }
+
+        func boundPictures(surface: String, sessionID: String?, turn: Turn) {
+            guard seed != nil else { return }
+            var bounded = pictures
+            bounded.bound()
+            settle(bounded, surface: surface, sessionID: sessionID, turn: turn)
+        }
+
+        func settle(_ pictures: TurnPictures, surface: String, sessionID: String?, turn: Turn) {
+            guard var held = seed else { return }
+            pictures.settle(into: &conversation, seed: &held, wire: attempts, surface: surface, sessionID: sessionID, turn: turn)
+            seed = held
+            ctx.imageBlocks = held.context.imageBlocks
+            resolvedTurnContext.imageBlocks = held.context.imageBlocks
+        }
+
         func startBookkeeping() {
             guard let start = pendingBookkeeping else { return }
             pendingBookkeeping = nil
@@ -114,33 +133,29 @@ final class TurnStem {
     }
 
     final class Owed {
-        var commitInstructionDelivery: (@Sendable () async throws -> Void)?
-        var commitPartsDelivery: (@Sendable (String) -> Void)?
+        var commitInstructionDelivery: (@Sendable () async -> Void)?
         var contextDeliveryOwed = true
         var cognitiveContextDelivered = false
         var steeringOffers: [ChatTurnSteering.Offer] = []
         var replayedArrivals: Set<String>
-        var familiarOwed: [String] = []
+        var resultsDelivered = 0
         var cameToMindHeld: Set<ContextAtomID> = []
+        var missesAnswered: Set<KnowHow.Failure> = []
         var reminders: [Reminder] = []
-        var agentNow: AgentNowCursor?
-        var actsThrough: Date?
-        var lastBreath: String?
-        var breathActs: Set<String>
+        var momentsMet: Set<String> = []
+        var filesAhead: [ActThings.Ahead] = []
+        var filesStanding: [FileStanding] = []
+        var filesAsRead: Set<String> = []
+        var fileFactsTold: Set<String> = []
+        var metBeside: (id: ContextAtomID, words: String, owner: ContextPreparedTurn)?
 
-        init(commitInstructionDelivery: (@Sendable () async throws -> Void)?, commitPartsDelivery: (@Sendable (String) -> Void)?,
-             replayedArrivals: Set<String>, breathActs: Set<String>) {
-            self.commitInstructionDelivery = commitInstructionDelivery
-            self.commitPartsDelivery = commitPartsDelivery
-            self.replayedArrivals = replayedArrivals
-            self.breathActs = breathActs
-        }
+        init(replayedArrivals: Set<String>) { self.replayedArrivals = replayedArrivals }
     }
 
     final class Voice {
-        var spoken = false
         var visibleText = ""
-        var arrivalMark = 0
+        private var openingEnds = 0
+        private(set) var answerAsked = false
         var retainedProse = ""
         var workingCommentaryCharacters = 0
         var liveLast: Character?
@@ -148,7 +163,18 @@ final class TurnStem {
         var liveInAuthoredReply = false
         var replyTextSettled = false
         var emittedProviderFirstDelta = false
-        var lastMovement: ContinuousClock.Instant?
+        var lastMovement: (at: ContinuousClock.Instant, alive: Bool)?
+
+        func movementIsDue(alive: Bool = false) -> Bool {
+            lastMovement.map { ContinuousClock.now - $0.at >= .seconds(1) || ($0.alive && !alive) } ?? true
+        }
+
+        var answered: Bool { visibleText.dropFirst(openingEnds).contains { !$0.isWhitespace } }
+
+        func awaitAnswer(asked: Bool = false) {
+            openingEnds = visibleText.count
+            answerAsked = asked
+        }
 
         func retainProse(_ prose: String, commentary: Bool = false) {
             let extendsCommentary = commentary && workingCommentaryCharacters == retainedProse.count
@@ -163,15 +189,16 @@ final class TurnStem {
         var previousRoundFailed = false
         let spent = LLMCallTraceRecorder.Tally(LLMCallTraceRecorder.Spend())
         var repeated = (calls: [JSONValue](), call: "", count: 0), longest = (call: "", count: 0)
-        var practiceChecked: Set<String> = [], practiceNoted = false
         var providerCallCount = 0
-        var providerFailurePending: Bool
-        var round: (calls: [ParsedToolCall], raw: String, codec: TextMarkerCodec?, boundary: LLMToolBoundaryReason?)?
+        var providerFailure: String?
+        var round: (calls: [ParsedToolCall], raw: String, codec: TextMarkerCodec?, boundary: LLMToolBoundaryReason?, thoughts: RoundThoughts)?
 
-        init(providerFailurePending: Bool) {
-            self.providerFailurePending = providerFailurePending
+        init(providerFailure: String?) {
+            self.providerFailure = providerFailure
         }
     }
+
+    func hold(_ lessons: Set<String>) { turn.lessons.formUnion(lessons) }
 
     init(surface: String, userMessage: String, sessionId: String?, toolSessionId: String?, runId: String?,
          llm: any LLMClient, tools: any ToolDispatchClient, progress: ToolProgress?, onDelivery: (@Sendable () async -> Void)?,
@@ -217,10 +244,7 @@ final class TurnStem {
     }
 
     func observed(_ result: TurnEngineResult, reason: TurnEngineResult.TerminalReason) -> TurnEngineResult {
-        var observed = result.observingTerminal(reason: reason, counters: tally.counters, cognitiveContextDelivered: owed.cognitiveContextDelivered)
-        observed.lifeReading.elsewhereThrough = owed.agentNow?.at.map(NativeTimestampFormat.fractionalZulu)
-        observed.lifeReading.actsThrough = owed.actsThrough.map(NativeTimestampFormat.fractionalZulu)
-        return observed
+        result.observingTerminal(reason: reason, counters: tally.counters, cognitiveContextDelivered: owed.cognitiveContextDelivered)
     }
 
     func stopCarryingPartial() -> Error {

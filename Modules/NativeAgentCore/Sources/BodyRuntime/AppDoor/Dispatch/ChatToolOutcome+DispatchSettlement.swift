@@ -103,29 +103,20 @@ extension ChatToolOutcome {
         return .object(object)
     }
 
-    static func repairOperation(_ action: String, _ input: [String: JSONValue]) -> String {
-        let args = if case .object(let args)? = input["args"] { args } else { input }
-        return AppActionBinding.repairOperation(action, args)
+    public static func failure(error: any Error, tool: String? = nil) -> JSONValue { failure(error, tool: tool, stating: nil) }
+
+    public static func failure(error: any Error, tool: String? = nil, effects: ToolFailureError.Effects) -> JSONValue {
+        failure(error, tool: tool, stating: effects)
     }
 
-    static func leverOperation(_ remedy: JSONValue?, turn: Turn) throws -> String? {
-        guard case .object(let fields)? = remedy, case .object(let call)? = fields["next_call"],
-              case .string(let tool)? = call["tool"] else { return nil }
-        let input: [String: JSONValue] = if case .object(let given)? = call["input"] { given } else { [:] }
-        guard case .string(let action)? = input["action"], !action.isEmpty else {
-            return tool == "app" ? nil : ToolNameAliases.appAction(tool) ?? tool
-        }
-        guard !action.hasSuffix(".restart"), try AppActionBinding.action(input: input, turn: turn)?.read != true else { return nil }
-        return repairOperation(action, input)
-    }
-
-    public static func failure(error: any Error, tool: String? = nil, effects: ToolFailureError.Effects? = nil) -> JSONValue {
+    private static func failure(_ error: any Error, tool: String?, stating effects: ToolFailureError.Effects?) -> JSONValue {
         if let back = error as? SkillRunContext.HandBack { return SkillRunContext.handBack(back.why) }
         let evidence = error as? ToolFailureError
         let sense = error as? SenseFailure
         let status = evidence?.status.rawValue ?? sense?.status ?? (error is CancellationError ? "cancelled" : "failed")
         let code = evidence?.failureCode
-            ?? sense?.code ?? (status == "failed" ? "dispatch_error" : status)
+            ?? sense?.code ?? (error as? AutonomyGateError)?.notRunStatus.rawValue
+            ?? (error as? AgentCommunicationError)?.code ?? (status == "failed" ? "dispatch_error" : status)
         func rendered(_ text: String) -> String {
             String(TurnTraceRedactor.redactText(text)
                 .replacingOccurrences(of: NSHomeDirectory(), with: "~").prefix(2_000))
@@ -150,8 +141,10 @@ extension ChatToolOutcome {
             if case .notFound = refusal { object["execution"] = .string("not_run") }
         }
         if let chrome = error as? ChromeControlRuntimeError {
+            if case .disconnected = chrome { object["failure_code"] = .string("chrome_disconnected") }
             if let effects = chrome.failureEffects { object["effects"] = .string(effects.rawValue) }
             if let remedy = chrome.remedy { object["remedy"] = remedy }
+            object.merge(chrome.stages) { named, _ in named }
             if case .outcomeUnknown = chrome { object["effects_unknown"] = .bool(true) }
         }
         if status == "cancelled" {
@@ -177,7 +170,7 @@ extension ChatToolOutcome {
                     "tool": .string("app"), "input": .object(["page": .string("inbox")])]), tap: nil,
                     instruction: "Inspect retained cards and repair the reported save failure before another request; do not repeat completed effects.")
             }
-            return normalizedFailure(gate.notRunStatus.reporting(.object(object), tool: tool), tool: tool)
+            return normalizedFailure(gate.notRunStatus.reporting(.object(object)), tool: tool)
         }
         return normalizedFailure(.object(object), tool: tool)
     }
@@ -246,10 +239,29 @@ extension ChatToolOutcome {
         return reply.effects == .unknown || object["effects_unknown"] == .bool(true)
     }
 
+    static func refusedBeforeAnythingRan(_ output: JSONValue) -> Bool {
+        let levels = failedWithoutEffect(output)
+        return !levels.isEmpty && (refusedOverTheCall(output) || neverRan(output) || levels.contains { $0["execution"] == .string("not_run") })
+    }
+
+    static func refusedOverTheCall(_ output: JSONValue) -> Bool {
+        failedWithoutEffect(output).contains {
+            guard $0["status"] != .string(ToolFailureError.Status.refused.rawValue) else { return true }
+            return $0["argument_path"]?.nonblankString != nil
+                || $0["remedy"]?.objectValue?["kind"] == .string(ToolFailureError.Recovery.correctArguments.rawValue)
+        }
+    }
+
+    private static func failedWithoutEffect(_ output: JSONValue) -> [[String: JSONValue]] {
+        let reply = ToolResult(output), fields = output.objectValue ?? [:], own = fields["result"]?.objectValue ?? [:]
+        let effects = reply.effects ?? own["effects"]?.stringValue.map(ToolFailureError.Effects.init(reported:))
+        return reply.outcome.isFailure && effects == ToolFailureError.Effects.none ? [fields, own] : []
+    }
+
     package static func cognitiveResult(tool: String, output: JSONValue) -> CognitiveResult {
         let reply = ToolResult(output)
         let resultClass = reply.outcome
-        if isDeterministicRefusal(output) {
+        if isDeterministicRefusal(output) || refusedBeforeAnythingRan(output) {
             return .unknown
         }
         if ToolCausalBoundary.hasCanonicalMotorOwner(tool: tool) {

@@ -82,19 +82,13 @@ public enum MemoryKindBackfill {
         createApproval: @Sendable (JSONValue) async throws -> String,
         listPendingBackfills: @Sendable () async throws -> [(id: String, payload: JSONValue)]
     ) async -> String? {
-        do {
-            if let stamped = try readStamp(dataRoot: dataRoot) { return stamped }
-        } catch {
-            oweFailure(error, dataRoot: dataRoot)
-            return nil
-        }
+        if let stamped = readStamp(dataRoot: dataRoot) { return stamped }
 
         let pending: [(id: String, payload: JSONValue)]
         do {
             pending = try await listPendingBackfills()
         } catch {
-            nativeLog("[kindBackfill] dedupe scan failed: \(String(describing: error))")
-            oweFailure(error, dataRoot: dataRoot)
+            nativeLog("[kindBackfill] dedupe scan failed: %@", String(describing: error))
             return nil
         }
         if let existing = pending.first(where: { payloadKind($0.payload) == payloadKindValue }) {
@@ -102,8 +96,7 @@ public enum MemoryKindBackfill {
                 try writeStamp(approvalId: existing.id, dataRoot: dataRoot)
                 return existing.id
             } catch {
-                nativeLog("[kindBackfill] card ensure failed: \(String(describing: error))")
-                oweFailure(error, dataRoot: dataRoot)
+                nativeLog("[kindBackfill] card ensure failed: %@", String(describing: error))
                 return nil
             }
         }
@@ -117,8 +110,7 @@ public enum MemoryKindBackfill {
         } catch is CancellationError {
             return nil
         } catch {
-            nativeLog("[kindBackfill] detection failed: \(String(describing: error))")
-            oweFailure(error, dataRoot: dataRoot)
+            nativeLog("[kindBackfill] detection failed: %@", String(describing: error))
             return nil
         }
         guard !rows.isEmpty else { return nil }
@@ -144,8 +136,7 @@ public enum MemoryKindBackfill {
         } catch is CancellationError {
             return nil
         } catch {
-            nativeLog("[kindBackfill] stage failed: \(String(describing: error))")
-            oweFailure(error, dataRoot: dataRoot)
+            nativeLog("[kindBackfill] stage failed: %@", String(describing: error))
             return nil
         }
     }
@@ -237,16 +228,9 @@ public enum MemoryKindBackfill {
             .appendingPathComponent("\(stampKind).staged.json")
     }
 
-    public static func readStamp(dataRoot: URL) throws -> String? {
-        let data: Data
-        do { data = try Data(contentsOf: stampPath(dataRoot: dataRoot)) }
-        catch let error as CocoaError where error.code == .fileReadNoSuchFile { return nil }
-        let parsed = try JSONValue.parse(data)
-        guard
-              case .object(let obj) = parsed,
-              case .string(let id)? = obj["approval_id"], !id.isEmpty else {
-            throw MemoryV2Error.underlying("Memory kind-backfill stamp is malformed: \(stampPath(dataRoot: dataRoot).path)")
-        }
+    static func readStamp(dataRoot: URL) -> String? {
+        guard let data = try? Data(contentsOf: stampPath(dataRoot: dataRoot)),
+              let id = (try? JSONValue.parse(data))?.objectValue?["approval_id"]?.stringValue, !id.isEmpty else { return nil }
         return id
     }
 
@@ -258,21 +242,12 @@ public enum MemoryKindBackfill {
             "staged_at": .string(NativeTimestampFormat.fractionalZulu(Date())),
         ])
         try DurableFiles.writeDataAtomicDurable(stamp.serializedData(pretty: true), to: path)
-        RepairOwed.settle(dataRoot, operation: "memory.kind_backfill",
-            evidence: .init(source: "approval", id: approvalId))
-    }
-
-    private static func oweFailure(_ error: Error, dataRoot: URL) {
-        guard !(error is CancellationError) else { return }
-        RepairOwed.owe(dataRoot, id: "kind-backfill:" + UUID().uuidString,
-            kind: .act, operation: "memory.kind_backfill", owner: "MemoryKindBackfill",
-            words: "Memory classification is still owed: \(error.localizedDescription). Repair the classifier or named store before staging the complete card.")
     }
 
     public static func clearStamp(dataRoot: URL) {
         do { try FileManager.default.removeItem(at: stampPath(dataRoot: dataRoot)) }
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
-        catch { oweFailure(error, dataRoot: dataRoot) }
+        catch { nativeLog("[kindBackfill] the stamp was not cleared: %@", error.localizedDescription) }
     }
 }
 

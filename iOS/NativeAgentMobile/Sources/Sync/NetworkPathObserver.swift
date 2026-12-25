@@ -43,10 +43,4 @@ final class NetworkPathObserver {
         }
         monitor.start(queue: queue)
     }
-
-    static func offlineBannerMessage(isOffline: Bool?) -> String? {
-        isOffline == true
-            ? "This iPhone has no network connection. Messages are queued and will send when it returns."
-            : nil
-    }
 }

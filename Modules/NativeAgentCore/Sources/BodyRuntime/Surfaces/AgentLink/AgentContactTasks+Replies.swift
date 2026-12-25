@@ -4,9 +4,7 @@ import MacNerves
 import ProviderRouting
 import NativeAgentCore
 import PersistenceCore
-import Darwin
 import CoreFoundation
-import CryptoKit
 // Blueprint: | `AgentContactTasks+Replies.swift` | Retained caller results, canonical task reply recovery and exact fetch accounting. |
 
 extension AgentContactTasks {
@@ -66,7 +64,7 @@ extension AgentContactTasks {
             return recoverRestartedReply(records[id]?.task ?? task)
         }
         guard NativeAgentA2AWire.locator(id) != nil else { throw AgentContactFailure.missing }
-        guard var task = try retainedTasks(id: id, owner: owner).first else { throw AgentContactFailure.missing }
+        guard var task = try retainedTask(id: id, owner: owner) else { throw AgentContactFailure.missing }
         try task.projectRestoredState(currentLife: DataRootLife.current(in: dataRoot))
         if task.needsReplyRecovery {
             if restoredInput[id] != nil { task.awaitingInputCommit = nil }
@@ -74,7 +72,7 @@ extension AgentContactTasks {
             if let session = task.canonicalSession, let run = task.canonicalRunID {
                 checkpointed = try TurnRunner.hasReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run)
             }
-            var queued: AgentContactTurn?
+            var queued: AgentContactTurn?, resumes = false
             if let send = task.replyTo, HeldSends(dataRoot: dataRoot).read(send).answered?.by == task.id {
                 task.state = .completed
                 task.text = HeldSends.answeredNote(send)
@@ -97,24 +95,26 @@ extension AgentContactTasks {
                 task.detail = "The interrupted turn is awaiting recovery"
                 if let session = task.canonicalSession, let run = task.canonicalRunID,
                    (try? TurnRunner.hasResumableReplyCheckpoint(dataRoot: dataRoot, sessionId: session, runId: run)) == true {
-                    resuming.insert(id)
+                    resumes = true
                 }
-            } else if let turn = restoredInput.removeValue(forKey: id) {
+            } else if let turn = restoredInput[id] {
                 queued = turn
                 task.state = .working
                 task.detail = "Queued in the conversation behind the turn ahead of it"
-                resuming.insert(id)
             } else if !launchRecovered, task.canonicalRunID != nil {
                 task.state = .working
                 task.detail = Self.recovering
             } else {
                 task.state = .failed
-                task.detail = Self.restartedBeforeReply
+                task.detail = unrestored[id] ?? Self.restartedBeforeReply
             }
             task.updated = Date()
+            let held = !task.state.terminal || task.replyRecovery != nil
+            guard !held || records.count < capacity else {
+                throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.")
+            }
             try retain(task)
-            if !task.state.terminal || task.replyRecovery != nil {
-                guard records.count < capacity else { throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.") }
+            if held {
                 records[id] = Record(task: task)
                 order.append(id)
                 scheduleApprovalRefresh()
@@ -122,7 +122,10 @@ extension AgentContactTasks {
                     let runner = self.runner
                     startWorker(id) { try await runner(queued) { progress in await self.progress(id, progress) } }
                 }
+                if queued != nil || resumes { resuming.insert(id) }
             }
+            restoredInput[id] = nil
+            if waitingPickup.removeValue(forKey: id) != nil { Fault.moved(.contacts) }
         } else {
             task = recoverRestartedReply(task)
         }
@@ -145,7 +148,7 @@ extension AgentContactTasks {
             try retain(task)
             records[task.id]?.task = task
         } catch {
-            let cause = (error as? AgentContactFailure)?.message ?? error.localizedDescription
+            let cause = error.localizedDescription
             task.replyRecovery = AgentContactReplyRecovery(source: "chat/messages/\(session).jsonl",
                 detail: "The saved reply could not be recovered. \(cause) Do not resend the work.")
         }
@@ -156,7 +159,7 @@ extension AgentContactTasks {
             guard case .text(let text) = part else { continue }
             var completion = AgentContactTask(id: "na3.\(task.context).\(artifactID)", context: task.context, owner: task.owner)
             completion.lifeID = task.lifeID
-            guard try retainedTasks(id: completion.id, owner: completion.owner).isEmpty else { continue }
+            guard try retainedTask(id: completion.id, owner: completion.owner) == nil else { continue }
             completion.state = .completed
             completion.text = text
             completion.parts = [part]
@@ -205,33 +208,29 @@ extension AgentContactTasks {
         }
         return count
     }
-    func queuedTurn(_ task: AgentContactTask, input: CodexCompletionTranscriptEvidence.SavedTurnInput) -> AgentContactTurn? {
+    func queuedTurn(_ task: AgentContactTask, input: CodexCompletionTranscriptEvidence.SavedTurnInput) throws -> AgentContactTurn? {
+        guard let session = task.canonicalSession, let locator = NativeAgentA2AWire.locator(task.id) else { return nil }
+        let principal: AgentBridgePrincipal
+        let words: String
         if let binding = task.bridgeInput {
-            guard binding.principal.id == task.owner, let session = task.canonicalSession,
-                  let locator = NativeAgentA2AWire.locator(task.id),
-                  case .success(let attachments) = input.attachments else { return nil }
-            var files: [AgentContactPart] = []
-            for attachment in attachments {
-                guard let bytes = Data(base64Encoded: attachment.base64) else { return nil }
-                files.append(.file(name: attachment.name ?? "", mediaType: attachment.mime, bytes: bytes, metadata: .null))
-            }
-            return AgentContactTurn(taskID: task.id, context: task.context, requestID: locator.request,
-                principal: binding.principal, parts: [.text(input.content)] + files, attribution: input.attribution,
-                bindRun: { session, run in try await self.bindRun(task.id, session: session, run: run) },
-                accepted: EnqueuedUserMessage(sessionId: session, runId: input.runId), bridgeInput: binding)
+            guard binding.principal.id == task.owner else { return nil }
+            principal = binding.principal
+            words = input.content
+        } else {
+            guard let peer = (try? AgentPeerStore(dataRoot: dataRoot).list())?.first(where: { $0.id == task.owner }),
+                  let message = AgentBridgeSurface.message(inTurn: input.content) else { return nil }
+            principal = AgentBridgePrincipal(id: peer.id, peerID: peer.id, elevated: peer.elevationAllowed, displayName: peer.name)
+            words = message
         }
-        guard let session = task.canonicalSession, let locator = NativeAgentA2AWire.locator(task.id),
-              let peer = (try? AgentPeerStore(dataRoot: dataRoot).list())?.first(where: { $0.id == task.owner }),
-              let words = AgentBridgeSurface.message(inTurn: input.content),
-              case .success(let attachments) = input.attachments else { return nil }
-        let files: [AgentContactPart] = attachments.map {
-            .file(name: $0.name ?? "", mediaType: $0.mime, bytes: Data(base64Encoded: $0.base64) ?? Data(), metadata: .null)
+        var parts: [AgentContactPart] = [.text(words)]
+        for attachment in try input.attachments.get() {
+            guard let bytes = TurnRunner.attachmentData(attachment, root: dataRoot)?.data else { return nil }
+            parts.append(.file(name: attachment.name ?? "", mediaType: attachment.mime, bytes: bytes, metadata: .null))
         }
         return AgentContactTurn(taskID: task.id, context: task.context, requestID: locator.request,
-            principal: AgentBridgePrincipal(id: peer.id, peerID: peer.id, elevated: peer.elevationAllowed, displayName: peer.name),
-            parts: [.text(words)] + files, attribution: input.attribution,
+            principal: principal, parts: parts, attribution: input.attribution,
             bindRun: { session, run in try await self.bindRun(task.id, session: session, run: run) },
-            accepted: EnqueuedUserMessage(sessionId: session, runId: input.runId), job: task.job)
+            accepted: EnqueuedUserMessage(sessionId: session, runId: input.runId), bridgeInput: task.bridgeInput, job: task.job)
     }
     func bindRun(_ id: String, session: String, run: String, awaitingInputCommit: Bool? = nil) throws {
         guard var record = records[id], !record.task.state.terminal else { throw AgentContactFailure.missing }
@@ -245,24 +244,23 @@ extension AgentContactTasks {
         guard let session = task.canonicalSession, let run = task.canonicalRunID,
               NativeAgentChatSessionID.normalizedPathComponent(session) == session else { return nil }
         let url = dataRoot.appendingPathComponent("chat/messages/\(session).jsonl")
-        let fd = unsafe Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-        if fd < 0, errno == ENOENT { return nil }
-        guard fd >= 0 else { throw AgentContactFailure(code: -32603, message: "The conversation could not be read") }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
-        var info = stat()
-        let limit = 64 * 1024 * 1024
-        guard unsafe fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit,
-              let data = try handle.read(upToCount: limit + 1), data.count <= limit else {
-            throw AgentContactFailure(code: -32603, message: "The conversation could not be reconciled")
-        }
+        let saved: StandingTranscript?
+        do { saved = try StandingTranscripts.whole(session, at: url, keeping: false) }
+        catch { throw AgentContactFailure(code: -32603, message: "The conversation could not be read") }
+        guard let saved else { return nil }
         var replies: [AgentContactOutcome] = []
         var approvals = task.approvalIDs ?? []
         var waitingOnPerson = false
-        for line in data.split(separator: 10) {
-            guard case .object(let row) = try JSONValue.parse(Data(line)),
-                  row["sessionId"] == .string(session), row["runId"] == .string(run),
-                  case .object(let metadata)? = row["metadata"] else { continue }
+        for line in saved.lines {
+            switch line.fault?.kind {
+            case .unreadable, .blank, .malformed: throw AgentContactFailure(code: -32603, message: "The conversation could not be reconciled")
+            case nil, .empty, .loose, .misshapen: break
+            }
+            guard let held = line.row, held.savedRunID == run, held.row.savedSession == session,
+                  case let row = try held.opened(), case .object(let metadata)? = row["metadata"] else { continue }
+            if held.role == "user", let reader = try MessageDelivery.joined(held, root: dataRoot) {
+                replies.append(ClaudeBridgeMessageRuntime.steeredOutcome(reader))
+            }
             if row["role"] == .string("tool"), let approval = metadata["approvalId"]?.stringValue {
                 approvals.insert(approval)
             }
@@ -307,34 +305,33 @@ extension AgentContactTasks {
                     failures += made.failures
                 } catch { failures.append("job files: \(error.localizedDescription)") }
             } else {
+                var files: [MultimodalAttachment] = []
                 for key in ["attachments", "outputFiles"] {
                     guard let raw = metadata[key] else { continue }
                     guard let attachments = raw.foundationObject as? [[String: Any]], attachments.count <= 64 else {
                         failures.append("Invalid saved \(key)"); continue
                     }
                     for (index, saved) in attachments.enumerated() {
-                        do {
-                            guard let type = saved["type"] as? String, let mime = saved["mime"] as? String,
-                                  let path = saved["path"] as? String, !path.isEmpty else {
-                                throw AgentContactFailure(code: -32603, message: "Invalid saved attachment")
+                        guard let type = saved["type"] as? String, let mime = saved["mime"] as? String,
+                              let path = saved["path"] as? String, !path.isEmpty else {
+                            failures.append("\(key)[\(index)]: Invalid saved attachment"); continue
+                        }
+                        var written = Data()
+                        if key == "outputFiles" {
+                            guard let bytes = try? DurableFiles.openRegularFeed(URL(fileURLWithPath: path)).readToEnd() ?? Data(),
+                                  SHA256Hex.of(bytes) == saved["sha256"] as? String else {
+                                failures.append("\(key)[\(index)]: The saved file changed"); continue
                             }
-                            let part = try AgentContactPart.output(.init(type: type, base64: "", mime: mime,
-                                name: saved["name"] as? String, path: path), taskID: task.id)
-                            if key == "outputFiles" {
-                                guard let digest = saved["sha256"] as? String,
-                                      case .file(_, _, let bytes, _) = part,
-                                      SHA256.hash(data: bytes).map({ String(format: "%02x", $0) }).joined() == digest else {
-                                    throw AgentContactFailure(code: -32603, message: "The saved file changed")
-                                }
-                            }
-                            parts.append(part)
-                            guard try JSONSerialization.data(withJSONObject: parts.map(\.wire03)).count <= AgentContactPart.maximumOutputBytes else {
-                                parts.removeLast()
-                                throw AgentContactFailure(code: -32603, message: "Saved attachments exceed the reply limit")
-                            }
-                        } catch { failures.append("\(key)[\(index)]: \(error.localizedDescription)") }
+                            written = bytes
+                        }
+                        files.append(.init(type: type, base64: written.base64EncodedString(), mime: mime, name: saved["name"] as? String, path: path,
+                                           wordsBefore: (saved["wordsBefore"] as? NSNumber)?.intValue))
                     }
                 }
+                let carried = AgentContactPart.carrying(parts, files, after: savedContent.prefix(max(0, commentaryBoundary ?? 0)),
+                                                        taskID: task.id, here: task.bridgeInput != nil)
+                parts = carried.parts
+                failures += carried.failures
             }
             let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: url.path,
                 detail: """

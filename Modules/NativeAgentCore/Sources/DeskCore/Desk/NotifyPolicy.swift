@@ -10,9 +10,10 @@ public struct NotifyPolicy: Sendable, Equatable {
     public var on: [String]
     public var cooldown: String?
     public var lastNotifiedAt: String?
+    public var requested: Bool?
     public var notifyReason: String?
 
-    var isExplicitOnly: Bool {
+    package var isExplicitOnly: Bool {
         !on.isEmpty && on.allSatisfy { $0 == Self.explicitTrigger }
     }
 
@@ -25,20 +26,23 @@ public struct NotifyPolicy: Sendable, Equatable {
         on: [String] = [],
         cooldown: String? = nil,
         lastNotifiedAt: String? = nil,
+        requested: Bool? = nil,
         notifyReason: String? = nil
     ) {
         self.level = level
         self.on = on
         self.cooldown = cooldown
         self.lastNotifiedAt = lastNotifiedAt
+        self.requested = requested
         self.notifyReason = notifyReason
     }
 
-    public func toJSON() -> JSONValue {
+    public func toJSON(includingRequest: Bool = true) -> JSONValue {
         var obj: [String: JSONValue] = ["level": .string(level.rawValue)]
         if !on.isEmpty { obj["on"] = .array(on.map { .string($0) }) }
         if let cooldown, !cooldown.isEmpty { obj["cooldown"] = .string(cooldown) }
         if let lastNotifiedAt, !lastNotifiedAt.isEmpty { obj["lastNotifiedAt"] = .string(lastNotifiedAt) }
+        if includingRequest, let requested { obj["requested"] = .bool(requested) }
         if let notifyReason, !notifyReason.isEmpty { obj["notifyReason"] = .string(notifyReason) }
         return .object(obj)
     }
@@ -56,6 +60,7 @@ public struct NotifyPolicy: Sendable, Equatable {
             on: on,
             cooldown: obj["cooldown"]?.stringValue,
             lastNotifiedAt: obj["lastNotifiedAt"]?.stringValue,
+            requested: obj["requested"]?.boolValue,
             notifyReason: obj["notifyReason"]?.stringValue
         )
     }

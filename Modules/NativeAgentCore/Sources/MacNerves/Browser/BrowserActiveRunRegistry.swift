@@ -28,9 +28,9 @@ public final class BrowserActiveRunRegistry {
     public func cancel(runID: String?) -> Bool {
         let key: String?
         if let runID, !runID.isEmpty {
-            key = entries[runID] == nil ? nil : runID
+            key = runID
         } else {
-            key = entries.keys.sorted().first
+            key = entries.keys.min()
         }
         guard let key, let entry = entries[key] else { return false }
         entry.cancel()

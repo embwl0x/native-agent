@@ -1,10 +1,9 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `Turn+Skills.swift` | Turn-held part identity, requester, host call, file reach and ability rounds |
+// Blueprint: | `Turn+Skills.swift` | Turn-held part identity, host call, file reach and ability rounds |
 
 private enum PartIDPart: TurnPart { static let unset: String? = nil }
 private enum AbilityIDPart: TurnPart { static let unset: String? = nil }
-private enum RequesterPart: TurnPart { static let unset: String? = nil }
 private enum HostCallIDPart: TurnPart { static let unset: UUID? = nil }
 private enum FileReachPart: TurnPart { static let unset: (root: URL, write: Bool)? = nil }
 private enum AbilityRoundsPart: TurnPart { static let unset: AbilityRounds? = nil }
@@ -21,10 +20,6 @@ extension Turn {
     public var abilityID: String? {
         get { self[AbilityIDPart.self] }
         set { self[AbilityIDPart.self] = newValue }
-    }
-    public var requester: String? {
-        get { self[RequesterPart.self] }
-        set { self[RequesterPart.self] = newValue }
     }
     public var hostCallID: UUID? {
         get { self[HostCallIDPart.self] }

@@ -11,12 +11,16 @@ import ProviderRouting
 
 extension ToolDispatcher {
 
-    package func tableChange(verb: String, input: [String: JSONValue], by: String, contact: Bool = false,
-                             land: ((() throws -> JSONValue) throws -> JSONValue)? = nil) async throws -> JSONValue {
+    func tableChange(verb: String, ref: String, input: [String: JSONValue], by: String, contact: Bool = false,
+                     land: ((() throws -> JSONValue) throws -> JSONValue)? = nil) async throws -> JSONValue {
         @Sendable func failure(_ reason: String, _ detail: String) -> JSONValue {
             ChatToolOutcome.refusedBeforeRunning(.object(["status": .string("failed"), "reason": .string(reason), "detail": .string(detail)]))
         }
         let studio = MakeStudio(dataRoot: dataRoot)
+        let noun = ref == MakeStudio.tableRef ? "table" : "board"
+        if ref != MakeStudio.tableRef, input["item"] != nil || input["piece"] != nil {
+            return failure("invalid_input", "Desk item and piece cards belong on the table. Nothing changed.")
+        }
         let anchors = contact ? [] : BoardGeometry.Anchor.allCases.filter { input[$0.rawValue] != nil }
         guard anchors.count <= 1, anchors.isEmpty || (verb == "put" && input["x"] == nil && input["y"] == nil) else {
             return failure("invalid_input", "Pass either explicit x/y or one of beside, after, under, inside or cluster. Nothing changed.")
@@ -46,7 +50,7 @@ extension ToolDispatcher {
         let keys = ["id", "type", "x", "y", "w", "h", "text", "color", "kind", "size", "from", "to", "fromSide", "toSide",
                     "label", "points", "width", "item", "piece"]
         if let key = input.keys.sorted().first(where: {
-            !keys.contains($0) && $0 != anchor?.rawValue && (contact || ($0 != "gap" && $0 != "if_text"))
+            !keys.contains($0) && $0 != anchor?.rawValue && (contact || ($0 != "gap" && $0 != "if_text" && $0 != "crossed"))
                 && (contact || ($0 != "verb" && !$0.hasPrefix("__")))
         }) {
             return failure("invalid_input", "Unknown field \(key). Nothing changed.")
@@ -88,8 +92,17 @@ extension ToolDispatcher {
         }
         let id = fields.removeValue(forKey: "id")?.stringValue
         let opening = input["if_text"]?.stringValue
-        if input["if_text"] != nil, opening == nil || verb != "put" || id == nil || fields["text"] == nil || fields["type"] != nil {
-            return failure("invalid_input", "if_text requires a text edit to an existing element. Nothing changed.")
+        if input["if_text"] != nil, opening == nil || id == nil || (verb == "put" && (fields["text"] == nil || fields["type"] != nil)) {
+            return failure("invalid_input", "if_text requires a text edit, crossing or removal of an existing element. Nothing changed.")
+        }
+        let meantCrossed: Bool?
+        switch input["crossed"] {
+        case nil: meantCrossed = nil
+        case .bool(let crossed)? where verb == "cross": meantCrossed = crossed
+        default: return failure("invalid_input", "crossed is true or false and belongs to piece.cross. Nothing changed.")
+        }
+        @Sendable func reads(_ stored: String, as opening: String) -> Bool {
+            stored.utf8.elementsEqual(opening.utf8) || NativeAppSecretRedactor.redactText(stored).utf8.elementsEqual(opening.utf8)
         }
         if input["id"] != nil {
             guard let id, !id.isEmpty, id.count <= 40, id.allSatisfy({
@@ -150,54 +163,84 @@ extension ToolDispatcher {
                 return failure("not_on_the_table", "Only a piece on an open board item can be placed on the table. Nothing changed.")
             }
         }
-        let values = try JSONValue.object(fields).decoded(as: [String: PartFace.Value].self)
+        let values = fields.mapValues(PartFace.Value.init)
+        let chosen = try await deskStore().chosenVersions()
         @Sendable func apply(_ deskState: DeskState? = nil, names: [String: String] = [:]) throws -> JSONValue {
-            func receiptGeometry(_ frame: CGRect) -> [String: JSONValue] {
-                ["x": .double(frame.minX), "y": .double(frame.minY), "w": .double(frame.width), "h": .double(frame.height)]
-            }
+            func framed(_ frame: CGRect) -> PieceFrame { PieceFrame(x: frame.minX, y: frame.minY, w: frame.width, h: frame.height) }
             func frameWords(_ frame: CGRect) -> String {
                 "at (\(frame.minX), \(frame.minY)), \(frame.width)×\(frame.height)"
             }
             var changedID = id ?? ""
-            var crossedItem: String?
-            var refusal: JSONValue?
+            var answer: JSONValue?
             var geometry: CGRect?
             var grownContainer: (id: String, frame: CGRect)?
+            var over: PieceHand?
             var endpoints: (from: PartFace.Value?, to: PartFace.Value?)?
-            let version = try studio.change(MakeStudio.tableRef, by: by) { document in
-                if let id, document.element(id) == nil, verb != "put" || values["type"] == nil {
-                    refusal = failure("not_found", "No element on the table is called \(id). Nothing changed."); return false
+            let version = try studio.change(ref, by: by, keeping: chosen) { document in
+                let existing = id.flatMap(document.element)
+                if let id, existing == nil, verb != "put" || values["type"] == nil {
+                    answer = failure("not_found", "No element on the \(noun) is called \(id). Nothing changed."); return false
                 }
-                if verb == "put", values["type"] != nil, let id, document.element(id) != nil {
-                    refusal = failure("exists", "An element on the table is already called \(id). Nothing changed."); return false
+                if verb == "put", values["type"] != nil, let id, existing != nil {
+                    answer = failure("exists", "An element on the \(noun) is already called \(id). Nothing changed."); return false
                 }
                 if contact, verb == "remove" || (verb == "put" && values["type"] == nil),
-                   let id, document.element(id)?.string("by") != by {
-                    refusal = failure("not_yours", "Only elements signed by the contact's identity can be changed or removed. Nothing changed.")
+                   id != nil, existing?.string("by") != by {
+                    answer = failure("not_yours", "Only elements signed by the contact's identity can be changed or removed. Nothing changed.")
                     return false
                 }
                 if contact, verb == "remove", let id, document.elements.contains(where: {
                     $0.type == "arrow" && ($0.string("from") == id || $0.string("to") == id) && $0.string("by") != by
-                }) { refusal = failure("not_yours", "An attached arrow belongs to another hand. Nothing changed."); return false }
+                }) { answer = failure("not_yours", "An attached arrow belongs to another hand. Nothing changed."); return false }
+                if verb != "put", let id, let marked = existing {
+                    if let handle = marked.string("item"), !contact {
+                        let task = deskState?.items.first { $0.handle == handle }
+                        if let opening, task.map({ reads($0.title, as: opening) }) != true {
+                            answer = failure("table_text_changed", "This card's task changed after it was read. Nothing changed.")
+                            return false
+                        }
+                        if verb == "cross" {
+                            guard meantCrossed != false else {
+                                answer = failure("invalid_input", "A Desk task isn't reopened by uncrossing its card. Nothing changed.")
+                                return false
+                            }
+                            if task?.status.isTerminal == true {
+                                answer = try PieceChange(ref: ref, id: id, version: nil, detail: "The task on card \(id) is already closed.").answer(committed: [])
+                            } else {
+                                var crossing: [String: JSONValue] = ["crossed_item": .string(handle)]
+                                if let task, opening != nil { crossing["expected_updated_at"] = .string(task.updatedAt) }
+                                answer = .object(crossing)
+                            }
+                            return false
+                        }
+                    } else if let opening, !reads(marked.string("text") ?? "", as: opening) {
+                        answer = failure("table_text_changed", "The words on this mark changed after they were read. Nothing changed.")
+                        return false
+                    }
+                }
+                if !contact, let stood = existing, let hand = stood.string("changedBy") ?? stood.string("by"), hand != by {
+                    over = PieceHand(by: hand, was: verb == "cross" ? nil : stood.string("text").map(JSONValue.string))
+                }
                 if verb == "remove" { return id.map { document.remove($0) } ?? false }
                 if verb == "cross" {
                     guard let index = document.elements.firstIndex(where: { $0.id == id }) else { return false }
-                    if let handle = document.elements[index].string("item") {
-                        if !contact { crossedItem = handle; return false }
-                        let crossed = document.elements[index].fields["crossed"] == .bool(true)
+                    let crossed = document.elements[index].fields["crossed"] == .bool(true)
+                    if document.elements[index].string("item") != nil {
                         guard !crossed || document.elements[index].string("crossedBy") == by else {
-                            refusal = failure("not_yours", "Only the contact's own cross can be taken back. Nothing changed."); return false
+                            answer = failure("not_yours", "Only the contact's own cross can be taken back. Nothing changed."); return false
                         }
                         document.elements[index].fields["crossed"] = crossed ? nil : .bool(true)
                         document.elements[index].fields["crossedBy"] = crossed ? nil : .string(by)
                         return true
                     }
-                    document.elements[index].fields["crossed"] = .bool(document.elements[index].fields["crossed"] != .bool(true))
+                    let meant = meantCrossed ?? !crossed
+                    guard meant != crossed else { return false }
+                    document.elements[index].fields["crossed"] = .bool(meant)
                     return true
                 }
-                var element = id.flatMap { document.element($0) } ?? BoardDocument.Element([:])
+                var element = existing ?? BoardDocument.Element([:])
                 if let opening, !(element.string("text") ?? "").utf8.elementsEqual(opening.utf8) {
-                    refusal = failure("table_text_changed", "The stored note text differs from the opening text. The original note was preserved.")
+                    answer = failure("table_text_changed", "The stored note text differs from the opening text. The original note was preserved.")
                     return false
                 }
                 if let id { element.fields["id"] = .string(id) }
@@ -207,28 +250,34 @@ extension ToolDispatcher {
                 let linked = element.string("item") != nil || element.string("piece") != nil
                 if by != "owner", values["color"] != nil, linked || !BoardPainter.colorElementTypes.contains(element.type) {
                     let types = BoardPainter.colorElementTypes.joined(separator: ", ")
-                    refusal = failure("invalid_input", "color is drawn on \(types), excluding linked cards. Nothing changed.")
+                    answer = failure("invalid_input", "color is drawn on \(types), excluding linked cards. Nothing changed.")
+                    return false
+                }
+                if by != "owner", let kind = values["kind"]?.stringValue,
+                   linked || element.type != "shape" || !BoardPainter.shapeKinds.contains(kind) {
+                    let kinds = BoardPainter.shapeKinds.joined(separator: ", ")
+                    answer = failure("invalid_input", "kind is \(kinds), on a shape without an item or piece. A linked card draws itself. Nothing changed.")
                     return false
                 }
                 if linked {
                     guard element.type == "shape" else {
-                        refusal = failure("invalid_input", "An item or piece card needs type shape. Nothing changed."); return false
+                        answer = failure("invalid_input", "An item or piece card needs type shape. Nothing changed."); return false
                     }
                     if let piece = values["piece"]?.stringValue, let ref = DeskPiece.makeRef(address: piece),
                        let version = try studio.readMeta(ref)?.versions.last, version.jobID != nil || version.madeBy != nil {
                         guard !contact else {
-                            refusal = failure("promotion_required", "Only the user or the agent can promote a job artifact. Nothing changed.")
+                            answer = failure("promotion_required", "Only the user or the agent can promote a job artifact. Nothing changed.")
                             return false
                         }
                         guard let job = try version.jobID.map({ try AgentJobStore(dataRoot: dataRoot).job($0) }),
                               job.provenance.peerID == version.peerID,
                               job.deliverables.contains(where: { $0.ref == ref && $0.version == version.n }) else {
-                            refusal = failure("invalid_piece", "The job did not attest this Make ref and version as its deliverable. Nothing changed.")
+                            answer = failure("invalid_piece", "The job did not attest this Make ref and version as its deliverable. Nothing changed.")
                             return false
                         }
                         let file = studio.url(ref, version)
                         guard try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-                            refusal = failure("invalid_piece", "The credited Make version must be a regular file. Nothing changed.")
+                            answer = failure("invalid_piece", "The credited Make version must be a regular file. Nothing changed.")
                             return false
                         }
                         element.fields["madeVersion"] = .int(Int64(version.n))
@@ -245,38 +294,38 @@ extension ToolDispatcher {
                         let resolved = anchorIDs.compactMap(document.element)
                         if resolved.count != anchorIDs.count {
                             let missing = Set(anchorIDs).subtracting(resolved.map(\.id)).sorted()
-                            let detail = missing.count == 1 ? "No element on the table is called \(missing[0])."
-                                : "No elements on the table match \(missing.joined(separator: ", "))."
-                            refusal = failure("not_found", detail + " Nothing changed.")
+                            let detail = missing.count == 1 ? "No element on the \(noun) is called \(missing[0])."
+                                : "No elements on the \(noun) match \(missing.joined(separator: ", "))."
+                            answer = failure("not_found", detail + " Nothing changed.")
                             return false
                         }
                         if let named = values["item"]?.stringValue {
                             guard let deskState else {
-                                refusal = failure("board_changed", "A linked card needs a current Desk read. Nothing changed."); return false
+                                answer = failure("board_changed", "A linked card needs a current Desk read. Nothing changed."); return false
                             }
                             guard let item = try deskState.matching(named).first else {
-                                refusal = failure("invalid_item", "No Desk item matches \(named). Nothing changed."); return false
+                                answer = failure("invalid_item", "No Desk item matches \(named). Nothing changed."); return false
                             }
                             element.fields["item"] = .string(item.handle)
                         }
                         grown = try Self.placeOnTable(&element, relativeTo: anchor, anchors: resolved,
-                            gap: gap, in: document, items: items, names: names, metadata: studio.readMeta,
+                            gap: gap, in: document, items: items, names: names, metadata: studio.readMeta, described: studio.described,
                             by: by, fields: values, usesGap: input["gap"] != nil)
                     } catch let error as ToolFailureError {
-                        refusal = failure(error.code ?? "invalid_input", error.message)
+                        answer = failure(error.code ?? "invalid_input", error.message)
                         return false
                     } catch {
-                        refusal = failure("invalid_input", error.localizedDescription + " Nothing changed.")
+                        answer = failure("invalid_input", error.localizedDescription + " Nothing changed.")
                         return false
                     }
                 }
                 let grownIndex = grown.flatMap { update in document.elements.firstIndex { $0.id == update.id } }
                 if !contact, verb == "put", ["shape", "container", "text"].contains(element.type) {
-                    let facts = Self.tableCardFacts(element, items: items, metadata: studio.readMeta)
+                    let facts = Self.tableCardFacts(element, items: items, metadata: studio.readMeta, described: studio.described)
                     let card = PartFace.Value(NativeAgentEngine.named(.object(facts), names))
                     let layout = BoardGeometry(cards: [element.id: card], textScale: BoardGeometry.macTextScale)
                     guard let rect = layout.tableBounds(element) else {
-                        refusal = failure("invalid_input", "The placed element needs a readable frame. Nothing changed."); return false
+                        answer = failure("invalid_input", "The placed element needs a readable frame. Nothing changed."); return false
                     }
                     geometry = rect
                     if let grown, let grownIndex, document.elements[grownIndex] != grown, let frame = layout.tableBounds(grown) {
@@ -293,25 +342,19 @@ extension ToolDispatcher {
                     document.elements[index] = element
                 } else { changedID = document.add(element.fields) }
                 return true
-            }
-            if let refusal { return refusal }
-            if let crossedItem { return .object(["crossed_item": .string(crossedItem)]) }
-            var receipt: [String: JSONValue] = ["status": .string(version == nil ? "no_change" : "ok"), "id": .string(changedID),
-                "effects": .string(version == nil ? "none" : "occurred"),
-                "version": version.map { JSONValue.int(Int64($0.n)) } ?? .null,
-                "detail": .string(version.map { "Table \(verb): \(changedID), version \($0.n)." } ?? "No change on the table."),
-                "pageSettlement": .object(["committed": .array([.object(["id": .string(changedID),
-                    "value": version.map { JSONValue.int(Int64($0.n)) } ?? .null])])])]
+            }?.version
+            if let answer { return answer }
+            var receipt = PieceChange(ref: ref, id: changedID, version: version?.n,
+                detail: version.map { "\(noun.capitalized) \(verb): \(changedID), version \($0.n)." } ?? "No change on the \(noun).", over: over)
             if let geometry {
-                receipt["geometry"] = .object(receiptGeometry(geometry))
+                receipt.geometry = framed(geometry)
                 if let version {
-                    var detail = "Table put: \(changedID) \(frameWords(geometry)), version \(version.n)."
+                    var detail = "\(noun.capitalized) put: \(changedID) \(frameWords(geometry)), version \(version.n)."
                     if let grownContainer {
-                        receipt["grown_container"] = .object(["id": .string(grownContainer.id),
-                            "geometry": .object(receiptGeometry(grownContainer.frame))])
+                        receipt.grownContainer = GrownContainer(id: grownContainer.id, geometry: framed(grownContainer.frame))
                         detail += " Container \(grownContainer.id) grew and is now \(frameWords(grownContainer.frame))."
                     }
-                    receipt["detail"] = .string(detail)
+                    receipt.detail = detail
                 }
             } else if let version, let endpoints {
                 func endpointWords(_ value: PartFace.Value?) -> String {
@@ -320,27 +363,33 @@ extension ToolDispatcher {
                     if id.isEmpty { return "unset" }
                     return PartFace.Block.isTableSliceID(id) ? id : "invalid endpoint ID"
                 }
-                receipt["detail"] = .string("Table put: \(changedID) from \(endpointWords(endpoints.from)) to \(endpointWords(endpoints.to)), version \(version.n).")
+                receipt.detail = "\(noun.capitalized) put: \(changedID) from \(endpointWords(endpoints.from)) to \(endpointWords(endpoints.to)), version \(version.n)."
             }
-            return .object(receipt)
+            return try receipt.answer(committed: [.object(["id": .string(changedID), "value": version.map { .int(Int64($0.n)) } ?? .null])])
         }
         do {
             if let land { return try land { try apply() } }
+            @Sendable func applyWithDesk(names: [String: String] = [:]) async throws -> JSONValue {
+                let store = deskStore()
+                return try await DurableFiles.withFileLock(store.opsPath) {
+                    let state = try await store.liveState()
+                    try Task.checkCancellation()
+                    return try apply(state, names: names)
+                }
+            }
+            if verb != "put", opening != nil || meantCrossed != nil {
+                return try await applyWithDesk()
+            }
             if anchor != nil {
-                let newest = try studio.readMeta(MakeStudio.tableRef)?.versions.last
-                let board = try newest.map { try studio.board(MakeStudio.tableRef, $0) } ?? BoardDocument()
+                let newest = try studio.readMeta(ref)?.versions.last
+                let board = try newest.map { try studio.board(ref, $0) } ?? BoardDocument()
                 let moving = values["type"] == nil ? id.flatMap(board.element) : nil
                 let anchors = anchorIDs.compactMap(board.element)
                 let frameIDs = Self.tableAnchorFrameIDs(anchors, cluster: anchor == .cluster)
                 if frameIDs.contains(where: { board.element($0)?.string("item") != nil })
                     || moving?.string("item") != nil || values["item"] != nil {
                     let names = try AgentPeerStore(dataRoot: dataRoot).list().reduce(into: [String: String]()) { $0["peer:" + $1.id] = $1.name }
-                    let store = deskStore()
-                    return try await DurableFiles.withFileLock(store.opsPath) {
-                        let state = try await store.liveState()
-                        try Task.checkCancellation()
-                        return try apply(state, names: names)
-                    }
+                    return try await applyWithDesk(names: names)
                 }
             }
             if !contact, verb == "put", anchor == nil {
@@ -366,7 +415,7 @@ extension ToolDispatcher {
     private static func placeOnTable(_ element: inout BoardDocument.Element, relativeTo relation: BoardGeometry.Anchor,
                                      anchors: [BoardDocument.Element], gap: CGFloat, in document: BoardDocument,
                                      items: [String: DeskItem]?, names: [String: String], metadata: (String) throws -> MakeStudio.Meta?,
-                                     by: String, fields: [String: PartFace.Value], usesGap: Bool) throws(ToolFailureError)
+                                     described: MakeStudio.Describes, by: String, fields: [String: PartFace.Value], usesGap: Bool) throws(ToolFailureError)
         -> BoardDocument.Element? {
         func refuse(_ detail: String, code: String = "invalid_input") -> ToolFailureError {
             ToolFailureError(detail + " Nothing changed.", effects: .none, code: code)
@@ -399,7 +448,7 @@ extension ToolDispatcher {
                 }
             }
             guard card.string("item") != nil || card.string("piece") != nil else { continue }
-            let facts = tableCardFacts(card, items: items, metadata: metadata)
+            let facts = tableCardFacts(card, items: items, metadata: metadata, described: described)
             if relevant, card.string("piece") != nil, facts["version"] == nil {
                 throw refuse("The linked piece must have readable Make metadata and a retained version.", code: "invalid_piece")
             }

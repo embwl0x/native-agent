@@ -7,22 +7,20 @@ import NativeAgentCore
 import DeskCore
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime+CarriedDelivery.swift` | Run habits, deliver fixed words and reconcile their settlements |
+// Blueprint: | `NativeCognitionRuntime+CarriedDelivery.swift` | Run habits, settle quiet readings, carry changes as news or judgment, and deliver fixed words |
 
 extension NativeCognitionRuntime {
-    func runHabit(_ entry: MyQueue.Entry, once: String, at: Date, admission: MomentAdmission) async {
+    func runHabit(_ entry: MyQueue.Entry, once: String, at: Date, admission: MomentAdmission) async -> Bool {
         let root = dataRoot, handle = entry.item.handle, carried = Self.carriedOnce(once)
         let store = DeskStore(dataRoot: root)
         do {
             let receipt: JSONValue
             let ranNow: Bool
-            if let run = try await MyQueueCarried.run(once: once, dataRoot: root) {
+            let previous = try await MyQueueCarried.run(once: once, dataRoot: root, includingPreviousFor: handle)
+            if let run = previous, run.once == once {
                 if run.done == true {
-                    let stillOwed = try await MyQueueCarried.owedSettlements(dataRoot: root).contains { $0.fingerprint == carried }
-                    if !stillOwed {
-                        await settle { _ = await self.settleQueueRepair(operation: "habit", owner: carried, id: carried) }
-                    }
-                    return
+                    if entry.step.watch != nil { try await MyQueue.consumeRelease(entry.item, once: once, store: store) }
+                    return true
                 }
                 guard let saved = run.habitReceipt else {
                     throw PersistenceCoreError.ioFailure("The saved habit run has no receipt: " + once)
@@ -30,17 +28,31 @@ extension NativeCognitionRuntime {
                 receipt = saved
                 ranNow = false
             } else {
-                guard await admits(admission) else { return }
+                if let previous, previous.done != true,
+                   previous.watch == nil || previous.watch?.stamp == MyQueueReady.stamp(entry.item) {
+                    guard let attempt = previous.once, let started = MyQueueCarried.occurrenceDate(attempt),
+                          let saved = previous.habitReceipt else {
+                        throw PersistenceCoreError.ioFailure("The prior attempt needs its original receipt.")
+                    }
+                    let recorded = try await ExperienceStore.at(root).experience(Happening.id(once: attempt))
+                    if recorded == nil {
+                        let review = ToolResult(saved)
+                        guard await post(entry.item, once: attempt, at: started, receipt: (review, Self.hasUnknownHabitEffects(saved)),
+                                         admission: admission) else { return false }
+                    }
+                }
+                guard await admits(admission) else { return false }
                 let engine = try rootEngine()
                 let reserved = JSONValue.object(["status": .string("outcome_unknown"),
                     "detail": .string("This habit's attempt was interrupted. Reconcile its effects before repeating it."),
                     "call": entry.step.action ?? .null])
-                try await MyQueueCarried.keep(entry.item, once: once, receipt: reserved, store: store)
+                try await MyQueueCarried.keep(entry.item, once: once, receipt: reserved,
+                    watch: entry.step.watch == nil ? nil : previous?.watch, store: store)
                 guard await admits(admission) else {
-                    try await settle { try await MyQueueCarried.withdrawUnstarted(once: once, receipt: reserved, dataRoot: root) }
-                    return
+                    try await settle { try await MyQueueCarried.withdrawUnstarted(once: once, receipt: reserved, previous: previous, dataRoot: root) }
+                    return false
                 }
-                receipt = await PartWakeCoordinator.runCarried(entry.step, handle: handle, engine: engine)
+                receipt = await PartWakeCoordinator.runCarried(entry, engine: engine)
                 ranNow = true
             }
             let reply = ToolResult(receipt)
@@ -51,8 +63,7 @@ extension NativeCognitionRuntime {
                 ["status", "state", "ok", "success", "error", "isError", "is_error"].contains { fields[$0] != nil }
             } ?? false
             let unknownEffects = Self.hasUnknownHabitEffects(reply.payload)
-            let finished = reply.outcome == .succeeded && !unknownEffects
-                && (!resultNamesOutcome || returnedReply.outcome == .succeeded)
+            let answered = !unknownEffects
                 && !ChatToolOutcome.isWaitingApproval(reply.payload) && !reply.isWaitingInteraction
                 && !ChatToolOutcome.isWaitingApproval(returnedReply.payload) && !returnedReply.isWaitingInteraction
                 && result.objectValue?["needs_me"] == nil && outcome.objectValue?["needs_me"] == nil
@@ -60,31 +71,62 @@ extension NativeCognitionRuntime {
                 && outcome.objectValue?["handed_back"] == nil
                 && outcome.objectValue?["accounting_error"] == nil
                 && (result.objectValue?["again"] == nil || result.objectValue?["again"] == .null)
-            let judgedEnd: Bool = { if case .words = MyQueue.until(entry) { return true }; return false }()
+            let finished = answered && reply.outcome == .succeeded
+                && (!resultNamesOutcome || returnedReply.outcome == .succeeded)
+            let reading: WatchReading?
+            if ranNow, answered, let paths = entry.step.watch {
+                reading = WatchReading(receipt, finished: finished, watching: paths, item: entry.item, before: previous?.watch)
+            } else { reading = nil }
+            let retained = reading?.receipt ?? receipt
+            let report = reading == nil ? reply : ToolResult(retained)
+            let watching = entry.step.watch != nil
+            let quiet = reading?.quiet == true
+            let observed = reading == nil ? previous?.watch : reading?.observation
+            let judgedEnd = entry.step.aim != nil
             let ran = reply.payload.objectValue?["receipts"]?.arrayValue?.compactMap(\.objectValue) ?? [reply.payload.objectValue ?? [:]]
             let looked = !ran.isEmpty && ran.allSatisfy {
-                $0["read_only"] == .bool(true) && $0["action"]?.stringValue?.hasPrefix("authored.") != true
+                ActDid(in: $0) == .looked && $0["action"]?.stringValue?.hasPrefix("authored.") != true
             }
             let hasWords = entry.step.say.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
             let words = MyQueue.spoken(entry)
-            let completed = finished && !judgedEnd && !looked && (!hasWords || words != nil)
-            let note: String? = if completed { try Self.habitNote(returnedReply.payload, at: at) } else { nil }
+            let news = entry.step.keepsNews
+            let completed = finished && !judgedEnd && (watching
+                ? !quiet && report.said("completed") && report.outcome == .succeeded && (words != nil || news)
+                : !looked && (!hasWords || words != nil))
+            let note: String? = if completed { try Self.habitNote(watching ? retained : returnedReply.payload, at: at) } else { nil }
             let noteAwaitingSpeech = words == nil ? nil : note
             let pending: MyQueueCarried.Settlement?
             if ranNow || noteAwaitingSpeech != nil {
                 pending = try await settle {
-                    try await MyQueueCarried.keep(entry.item, once: once, receipt: receipt,
-                        noteAwaitingSpeech: noteAwaitingSpeech, store: store)
+                    try await MyQueueCarried.keep(entry.item, once: once, receipt: retained,
+                        noteAwaitingSpeech: noteAwaitingSpeech, watch: watching ? observed : nil, quiet: quiet, store: store)
                 }
             } else {
                 pending = nil
             }
-            guard completed else {
-                let handedOff = await post(entry.item, once: once, at: at, receipt: (reply, unknownEffects), admission: admission)
-                if handedOff, reply.payload.objectValue?["status"] != .string("outcome_unknown"), !unknownEffects {
-                    await settle { _ = await self.settleQueueRepair(operation: "habit", owner: carried, id: carried) }
+            if watching {
+                guard let current = try await MyQueue.entry(handle, store: store), current.step == entry.step,
+                      current.step.canRun, !current.item.isStopped, !MyQueue.isOver(current, at: now()) else { return false }
+                if quiet {
+                    try await settle { try await MyQueue.consumeRelease(entry.item, once: once, store: store) }
+                    return true
                 }
-                return
+            }
+            guard completed else {
+                return await post(entry.item, once: once, at: at, receipt: (report, unknownEffects), admission: admission)
+            }
+            if news {
+                let fields = retained.objectValue ?? [:]
+                guard let summary = fields["summary"]?.stringValue else {
+                    throw PersistenceCoreError.ioFailure("The watch kept no change to report.")
+                }
+                let evidence = fields["dispatch_receipt_id"]?.stringValue.map { " · receipt " + $0 } ?? ""
+                let change = SenseNews(senseID: "watch", version: 1, address: entry.name + evidence,
+                    summary: summary, at: at, observationID: handle, changeID: once,
+                    peers: entry.step.peers, elevated: entry.step.elevated, whose: WhoseWords.recorded(in: retained))
+                guard await SenseNewsBoard.shared.keep(change) else {
+                    throw PersistenceCoreError.ioFailure("I couldn't save the change for my next turn.")
+                }
             }
             if let words {
                 var delivered = false
@@ -96,19 +138,15 @@ extension NativeCognitionRuntime {
                 if let pending {
                     try await settle { try await MyQueueCarried.finish(pending, store: store) }
                 }
-                if delivered {
-                    await settle { _ = await self.settleQueueRepair(operation: "habit", owner: carried, id: carried) }
-                }
+                return delivered
             } else {
-                let settled = await settle { await self.settleCarriedDelivery(entry, once: once, words: nil, habitNote: note, at: at) }
-                if settled {
-                    await settle { _ = await self.settleQueueRepair(operation: "habit", owner: carried, id: carried) }
-                }
+                return await settle { await self.settleCarriedDelivery(entry, once: once, words: nil, habitNote: note, at: at) }
             }
         } catch is CancellationError {
-            return
+            return false
         } catch {
-            owe("habit", carried, "Its habit needs reconciliation: " + error.localizedDescription, underlying: error)
+            queueFailed("habit", carried, "Its habit needs reconciliation: " + error.localizedDescription)
+            return false
         }
     }
 
@@ -122,7 +160,9 @@ extension NativeCognitionRuntime {
         }
     }
 
-    private static let knockLine = "Left you something in chat. No reply needed."
+    private static func knockKind(_ entry: MyQueue.Entry, ran: Bool, at: Date) -> String {
+        (ran ? "What I ran at " : entry.step.requestedWords ? "Your reminder, " : "A note from me, ") + at.formatted(date: .omitted, time: .shortened)
+    }
 
     @discardableResult
     func deliverSay(_ entry: MyQueue.Entry, words: String, once: String, at: Date, habitNote: String? = nil,
@@ -130,41 +170,59 @@ extension NativeCognitionRuntime {
         let root = dataRoot, handle = entry.item.handle
         let delivery = habitNote == nil ? MyQueueReady.delivery(entry, words: words, occurrence: once) : once
         let key = TurnRunner.proactiveSpeechIdempotencyKey(scope: "intention.say:" + handle, content: delivery)
-        guard let anchor = ConversationAnchor.currentSessionId(dataRoot: root) else {
-            nativeLog("intention say: no current conversation for %@", handle)
-            return false
-        }
         do {
             var spent = habitNote == nil && delivery != once && MyQueue.spokeUnderOccurrence(entry, words: words)
             if habitNote == nil, !spent { spent = try await MyQueueCarried.run(once: delivery, dataRoot: root)?.done == true }
             if spent {
                 return await post(entry.item, once: once, at: at, speechSpent: true, admission: admission)
             }
+            let notice = try Unasked.notice(at: root, requested: entry.step.requestedWords)
+            let existing = try await ForPerson.at(root).matter(key)
+            if MyQueueReady.isReminder(entry.item) {
+                guard existing != nil else { return false }
+                return await settle {
+                    await self.settleCarriedDelivery(entry, once: delivery, words: words, habitNote: nil, at: at)
+                }
+            }
+            if !notice.speaks || existing?.notice?.speaks == false {
+                guard await admits(admission) else { return false }
+                let note = Matter(id: key, form: .words, from: "intention", title: PersonaCompiler.agentDisplayName(dataRoot: root),
+                                  subtitle: Self.knockKind(entry, ran: habitNote != nil, at: at), summary: words)
+                if existing == nil {
+                    try await ForPerson.at(root).tell(note, doors: Door.person(thread: nil), steeredBy: entry.step.peers, decided: notice)
+                }
+                return await settle {
+                    await self.settleCarriedDelivery(entry, once: delivery, words: words, habitNote: habitNote, at: at, inbox: true)
+                }
+            }
+            guard let anchor = ConversationAnchor.currentSessionId(dataRoot: root) else {
+                nativeLog("intention say: no current conversation for %@", handle)
+                return false
+            }
             let route = try await HumanConversationReader.read(sessionID: anchor, dataRoot: root).route
             guard ChatTurnSteering.liveSessions(dataRoot: root).isEmpty, await admits(admission) else { return false }
             let engine = try rootEngine()
             let chat = engine.chatClient(tools: engine.toolDispatchClient(enforceAppAutonomy: false))
             var turn = Turn(dataRoot: root, session: anchor).with(\.envelope, route)
+            turn.ownWork = entry.item.isOwnWork
             turn.peerSteering = PeerDataTaint(dataRoot: root, restoring: entry.step.peers, elevated: entry.step.elevated)
             let outcome = try await chat.speakProactively(content: words, caller: .reachOut,
                 idempotencyKey: key, sessionId: anchor, turn: turn)
-            switch outcome {
-            case .posted(let session, _):
-                if !Task.isCancelled, !isAdmissionClosed {
-                    do {
-                        let attention = engine.ports.backgroundWork.attention
-                        guard attention.dataRoot.standardizedFileURL == root.standardizedFileURL else {
-                            throw PersistenceCoreError.ioFailure("Notification delivery is unavailable for this data root.")
-                        }
-                        try await attention.tell(Matter(id: key, form: .words, from: "intention",
-                            title: PersonaCompiler.agentDisplayName(dataRoot: root), summary: Self.knockLine, open: "chat:" + session),
-                            reach: .person(from: nil), at: at, turn: turn)
-                    } catch { await knockFailed(error, eventID: key) }
-                }
-            case .duplicate:
-                break
+            let (session, run) = switch outcome {
+            case .posted(let session, let run, _), .duplicate(let session, let run, _): (session, run)
             }
-            return await settle { await self.settleCarriedDelivery(entry, once: delivery, words: words, habitNote: habitNote, at: at) }
+            let knock = Matter(id: key, form: .words, from: "intention", title: PersonaCompiler.agentDisplayName(dataRoot: root),
+                               subtitle: Self.knockKind(entry, ran: habitNote != nil, at: at), summary: words,
+                               open: "chat:" + session, evidence: [.init(source: "run", id: run)], requested: entry.step.requestedWords)
+            let steeredBy = turn.steeringStamp()
+            return await settle {
+                do { try await ForPerson.at(root).tell(knock, doors: Door.person(thread: nil), steeredBy: steeredBy, decided: notice) }
+                catch {
+                    await self.knockFailed(error, eventID: key)
+                    return false
+                }
+                return await self.settleCarriedDelivery(entry, once: delivery, words: words, habitNote: habitNote, at: at)
+            }
         } catch {
             nativeLog("intention say: %@ stays due: %@", handle, error.localizedDescription)
             return false
@@ -172,10 +230,7 @@ extension NativeCognitionRuntime {
     }
 
     private func knockFailed(_ error: Error, eventID: String) async {
-        RepairOwed.owe(dataRoot, id: "notification:" + eventID, kind: .run,
-            operation: "cognition.notification:" + eventID, owner: "AttentionRouter",
-            words: "The words were posted, but their notification is unavailable: " + error.localizedDescription,
-            tap: "Repair notification delivery in Settings → Doctor. Do not post the words again.")
+        nativeLog("intention say: the words of %@ were posted, but not their notification: %@", eventID, error.localizedDescription)
         await substrate.recordReceipt(kind: "notification.unavailable", payload: .object([
             "eventId": .string(eventID), "speech": .string("posted"),
             "error": .string(error.localizedDescription),
@@ -191,16 +246,16 @@ extension NativeCognitionRuntime {
     }
 
     @discardableResult
-    private func settleCarriedDelivery(_ entry: MyQueue.Entry, once: String, words: String?, habitNote: String?, at: Date) async -> Bool {
+    private func settleCarriedDelivery(_ entry: MyQueue.Entry, once: String, words: String?, habitNote: String?, at: Date, inbox: Bool = false) async -> Bool {
         let carried = Self.carriedOnce(once)
         do {
             var notes = [habitNote].compactMap { $0 }
             if let words {
-                notes.append("Said \(MyQueue.shown(at)): \"\(words)\"")
+                notes.append((inbox ? "Filed " : "Said ") + "\(MyQueue.shown(at)): \"\(words)\"")
             }
             let store = DeskStore(dataRoot: dataRoot)
             let debt = try await MyQueueCarried.delivered(entry.item, once: once, notes: notes,
-                reason: habitNote == nil ? "said" : "habit finished", store: store)
+                reason: inbox ? "filed" : habitNote == nil ? "said" : "habit finished", store: store)
             let finished = try await MyQueueCarried.finish(debt, store: store, keepProof: true)
             let proved: Bool
             if finished {
@@ -209,10 +264,10 @@ extension NativeCognitionRuntime {
                 proved = try await MyQueueCarried.isFinished(debt.id, dataRoot: dataRoot)
             }
             guard proved else { return false }
-            await settleAndClearFinished(debt)
+            await clearFinished(debt)
             return true
         } catch {
-            owe("settlement", carried, "Its delivery finished but its Desk settlement remains owed: " + error.localizedDescription, underlying: error)
+            queueFailed("settlement", carried, "Its delivery finished but its Desk settlement remains owed: " + error.localizedDescription)
             return false
         }
     }
@@ -226,17 +281,13 @@ extension NativeCognitionRuntime {
                     catch { nativeLog("intention settlement: %@ remains owed: %@", debt.id, error.localizedDescription) }
                 }
                 for debt in try await MyQueueCarried.finishedSettlements(dataRoot: store.dataRoot) {
-                    await self.settleAndClearFinished(debt)
+                    await self.clearFinished(debt)
                 }
             } catch { nativeLog("intention settlements unreadable: %@", error.localizedDescription) }
         }
     }
 
-    private func settleAndClearFinished(_ debt: MyQueueCarried.Settlement) async {
-        guard await settleQueueRepair(operation: "settlement", owner: debt.fingerprint, id: debt.id) else { return }
-        if debt.reason == "habit finished" {
-            guard await settleQueueRepair(operation: "habit", owner: debt.fingerprint, id: debt.id) else { return }
-        }
+    private func clearFinished(_ debt: MyQueueCarried.Settlement) async {
         do {
             try await MyQueueCarried.clearFinished(debt.id, dataRoot: dataRoot)
         } catch {
@@ -244,36 +295,7 @@ extension NativeCognitionRuntime {
         }
     }
 
-    @discardableResult
-    func settleQueueRepair(operation: String, owner: String, id: String) async -> Bool {
-        do {
-            try await RepairOwed.settleChecked(
-                dataRoot,
-                operation: "queue." + operation,
-                owner: owner,
-                evidence: .init(source: "queue", id: id)
-            )
-            return true
-        } catch {
-            nativeLog("MY QUEUE %@ %@ repair settlement unavailable: %@", operation, owner, error.localizedDescription)
-            return false
-        }
-    }
-
-    func owe(_ operation: String, _ subject: String, _ words: String, underlying: (any Error)? = nil) {
+    func queueFailed(_ operation: String, _ subject: String, _ words: String) {
         nativeLog("MY QUEUE %@ %@: %@", operation, subject, words)
-        queueFailures += 1
-        queueUnsettled.insert(operation)
-        let journal = (underlying as? DeskError)?.needsJournalRepair == true
-        RepairOwed.owe(dataRoot, id: "queue." + operation + ":" + subject, kind: .run, operation: "queue." + operation, owner: subject,
-            words: subject + ": " + words, lever: journal ? DeskError.repairAction : nil,
-            nextCall: journal ? DeskRepairAction.nextCall : nil,
-            tap: journal ? nil : "Repair the named storage, preserving its records; the Desk's next read takes the step again.")
-    }
-
-    func mended(_ operations: [String]) {
-        for operation in operations where queueUnsettled.remove(operation) != nil {
-            RepairOwed.settle(dataRoot, operation: "queue." + operation, evidence: .init(source: "queue", id: operation))
-        }
     }
 }

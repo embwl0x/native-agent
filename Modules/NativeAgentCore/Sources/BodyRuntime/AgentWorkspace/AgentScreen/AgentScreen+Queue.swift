@@ -30,7 +30,7 @@ extension AgentScreen {
         let subjects = items.compactMap { item -> String? in
             guard MyQueue.carries(item) else { return nil }
             switch item.nextMove {
-            case .agent, .event(.review), .event(.moment(.quiet)), .event(.moment(.at)): return "queue:" + item.handle
+            case .agent, .event(.review), .event(.moment(.at)): return "queue:" + item.handle
             default: return nil
             }
         }
@@ -39,7 +39,10 @@ extension AgentScreen {
                 context.pursuitReturns[item.handle] = decision
             }
         }
-        context.latestOccurrences = try await ExperienceStore.at(dataRoot).latestMomentOccurrences(subjects: subjects)
+        let record = ExperienceStore.at(dataRoot)
+        context.latestOccurrences = try await record.latestMomentOccurrences(subjects: subjects)
+        context.lastEnded = try await record.lastReturnEnds(on: subjects.map { WorkConversation.id(String($0.dropFirst("queue:".count))) })
+            .reduce(into: [:]) { ends, row in WorkConversation.handle(row.key).map { ends[$0] = row.value } }
         return context
     }
 
@@ -50,47 +53,71 @@ extension AgentScreen {
         static let waiting = Self(decision: nil, completed: false)
     }
 
-    package static func queueApprovalSteering(_ record: ApprovalRecord) throws -> (sources: [String], elevated: [String]) {
-        try PeerDataTaint.steer(in: record.payload.objectValue?["peer"])
+    private enum Standing {
+        case approval(ApprovalRecord), interaction(InlineInteraction)
+
+        var id: String {
+            switch self {
+            case .approval(let approval): approval.id
+            case .interaction(let card): card.id
+            }
+        }
+    }
+
+    private static func standing(_ card: String, dataRoot: URL) async throws -> Standing? {
+        do { return .approval(try await ApprovalInbox(root: dataRoot).standing(card)) } catch ApprovalInboxError.notFound {}
+        guard let matter = try await ExperienceStore.at(dataRoot).experience("interaction:" + card) else { return nil }
+        guard let ref = matter.evidence.first(where: { $0.id == card && $0.source.hasPrefix(Matter.conversations) }),
+              let session = NativeAgentChatSessionID.normalizedPathComponent(String(ref.source.dropFirst(Matter.conversations.count))) else {
+            throw PersistenceCoreError.ioFailure("Interaction \(card) has no originating conversation evidence.")
+        }
+        let path = dataRoot.appendingPathComponent(Matter.messages(session) + ".jsonl")
+        let life = try DataRootLife.current(in: dataRoot)
+        let read = try await StandingTranscripts.saved(at: path), rows = read.rows.filter(\.isCard)
+        func saved(_ id: String) throws -> InlineInteraction? {
+            try rows.first { $0.row.interactionID == id }
+                .flatMap { try InlineInteractionWire.checkedCard(in: .object($0.opened()), lifeID: life) }
+        }
+        guard var found = try saved(card) else {
+            throw read.cardMayBeUnread ?? PersistenceCoreError.ioFailure("Interaction \(card) is missing from its originating conversation.")
+        }
+        var seen: Set<String> = [card]
+        while let next = found.replacedBy, seen.insert(next).inserted, let taken = try saved(next) { found = taken }
+        return .interaction(found)
     }
 
     package static func queueCard(_ card: String, dataRoot: URL) async throws -> QueueCard? {
-        do {
-            let approval = try await ApprovalInbox(root: dataRoot).get(card)
-            guard approval.status == "resolved", let decision = approval.decision,
+        switch try await standing(card, dataRoot: dataRoot) {
+        case nil: return nil
+        case .approval(let approval):
+            guard approval.replacedBy == nil, approval.status == "resolved", let decision = approval.decision,
                   decision != "approved" || approval.executedAction != nil else {
                 return .waiting
             }
             if approval.payload.objectValue?["kind"] == .string("chat_tool_approval") {
-                _ = try queueApprovalSteering(approval)
                 if ApprovalInbox.continuationIsPending(approval)
                     || ApprovalInbox.continuationClaimIsOpen(approval)
                     || ApprovalInbox.continuationOutcomeIsUnknown(approval) { return .waiting }
             }
-            return QueueCard(decision: decision, completed: approvalCompleted(approval))
-        } catch ApprovalInboxError.notFound {
-            guard let matter = try await ExperienceStore.at(dataRoot).experience("interaction:" + card) else { return nil }
-            guard let ref = matter.evidence.first(where: { $0.id == card && $0.source.hasPrefix(Matter.conversations) }),
-                  let session = NativeAgentChatSessionID.normalizedPathComponent(String(ref.source.dropFirst(Matter.conversations.count))) else {
-                throw PersistenceCoreError.ioFailure("Interaction \(card) has no originating conversation evidence.")
-            }
-            let path = dataRoot.appendingPathComponent(Matter.messages(session) + ".jsonl")
-            let life = try DataRootLife.current(in: dataRoot)
-            let rows = try await DurableFiles.readJSONL(path)
-            guard let row = rows.first(where: {
-                let metadata = $0.objectValue?["metadata"]?.objectValue
-                return metadata?["kind"] == .string(InlineInteractionWire.transcriptKind)
-                    && metadata?[InlineInteractionWire.metadataKey]?.objectValue?["id"] == .string(card)
-            }), let saved = try InlineInteractionWire.checkedCard(in: row, lifeID: life) else {
-                throw PersistenceCoreError.ioFailure("Interaction \(card) is missing from its originating conversation.")
-            }
-            if let state = saved.continuation?.state, [.waiting, .claimed, .replaying].contains(state) { return .waiting }
-            switch saved.state {
+            return QueueCard(decision: approval.takenBack ? takenBack : decision, completed: approvalCompleted(approval))
+        case .interaction(let card):
+            guard card.replacedBy == nil else { return .waiting }
+            if let state = card.continuation?.state, [.waiting, .claimed, .replaying].contains(state) { return .waiting }
+            switch card.state {
             case .settled: return QueueCard(decision: "approved", completed: true)
-            case .declined, .superseded: return QueueCard(decision: "declined", completed: false)
+            case .declined: return QueueCard(decision: "declined", completed: false)
             default: return .waiting
             }
         }
+    }
+
+    private static func cardsSettled(by card: String, in state: DeskState, dataRoot: URL) async -> Set<String> {
+        let held = Set(MyQueue.entries(state).compactMap { entry -> String? in
+            if case .afterCard(let held)? = MyQueue.when(entry) { held } else { nil }
+        }).subtracting([card])
+        var settled: Set<String> = [card]
+        for earlier in held where (try? await standing(earlier, dataRoot: dataRoot))?.id == card { settled.insert(earlier) }
+        return settled
     }
 
     package enum CardFollowUp: String, Sendable {
@@ -111,6 +138,8 @@ extension AgentScreen {
         }
     }
 
+    package static let takenBack = "taken back"
+
     private static func droppedAfterCard(_ decision: String, dataRoot: URL) -> String {
         decision == "denied" ? "dropped by \(names(dataRoot).person)" : "dropped: the card was \(decision)"
     }
@@ -123,7 +152,7 @@ extension AgentScreen {
         }
         guard completed, entry.step.canRun else { return .waiting }
         if MyQueue.cardIsReleased(entry, card: card) { return .released }
-        guard entry.peerBorn || entry.item.title == entry.step.title(dataRoot: store.dataRoot) else { return .changed }
+        guard entry.peerBorn || entry.item.isPursuit || entry.item.title == entry.step.title(dataRoot: store.dataRoot) else { return .changed }
         if handOff { return try await MyQueue.canOfferCardHandoff(entry, store: store) ? .offered : .settlementOwed }
         var released = entry.step
         released.status = .cardReleased(card)
@@ -145,13 +174,15 @@ extension AgentScreen {
         var lines: [String] = [], sources: [String] = []
         var offered: [MyQueue.Entry] = []
         let now = Date(), plan = DeskSequencing.compute(state, now: now)
-        for entry in MyQueue.entries(state) where MyQueue.when(entry) == .afterCard(card) {
+        let settled = await cardsSettled(by: card, in: state, dataRoot: dataRoot)
+        for entry in MyQueue.entries(state) {
+            guard case .afterCard(let card)? = MyQueue.when(entry), settled.contains(card) else { continue }
             guard !handoff.contains(where: { $0.item.handle == entry.item.handle && $0.item.updatedAt == entry.item.updatedAt }) else { continue }
             sources += entry.step.peers + entry.step.elevated
             let queued = "\(entry.name) \"\(entry.step.words)\""
             let habitCeiling = entry.step.action == nil ? nil : entry.step.fileAccessCeiling
             let ready = plan.byHandle[entry.item.handle]?.isReady == true
-            let takesStep = handOff && ready && !MyQueue.isOver(entry, at: now)
+            let takesStep = handOff && ready && !entry.item.takesRounds && !MyQueue.isOver(entry, at: now)
                 && (habitCeiling.map { $0.modes.isEmpty || fileAccessCeiling?.holds($0) == true } ?? true)
             do {
                 switch try await settleCardStep(entry, card: card, decision: decision, completed: completed, handOff: takesStep, store: store) {

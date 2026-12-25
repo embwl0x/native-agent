@@ -9,7 +9,7 @@ import DeskCore
 import SenseCore
 import ProviderRouting
 import NativeAgentShared
-// Blueprint: | `AppActions+Ranking.swift` | One action and page ranking. Contact names follow their own session capabilities. Automatic suggestions need direct support or a standout match |
+// Blueprint: | `AppActions+Ranking.swift` | One action and page ranking. Contact names follow their own session capabilities. Automatic suggestions need direct support or a standout match. The catalogue is the app's own English, so its filler words are English |
 
 extension AppActions {
     static func named(_ text: String) -> Set<String> {
@@ -33,7 +33,7 @@ extension AppActions {
         let key = WordKey(text: text, normalized: normalized)
         return wordSets.withLock { wordSets in
             if let known = wordSets[key] { return known }
-            let set = Set(normalized ? MemoryRecallScoring.lexicalTokens(text) : words(text))
+            let set = Set(normalized ? RecallLexicalNormalization.memoryWords(text) : words(text))
             if wordSets.count >= 4096 { wordSets.removeAll(keepingCapacity: true) }
             wordSets[key] = set
             return set
@@ -42,9 +42,10 @@ extension AppActions {
 
     static func namedPages(_ query: String, actions: [AppAction], pages: [String: QuietToolPage])
         -> (pages: Set<String>, whole: Bool, spoken: Set<String>) {
-        var names: [String: Set<String>] = [:]
+        func singular(_ word: String) -> String { word.count > 3 && word.hasSuffix("s") ? String(word.dropLast()) : word }
+        var names: [[String]: Set<String>] = [:]
         func add(_ name: String, page: String) {
-            let key = words(name).joined(separator: " ")
+            let key = words(name).map(singular)
             if !key.isEmpty { names[key, default: []].insert(page) }
         }
         let registeredPages = QuietToolPage.all + [QuietToolPage.inbox] + QuietToolPage.unindexed + Array(pages.values)
@@ -55,18 +56,17 @@ extension AppActions {
         for action in actions where action.page != "*" {
             if let gate = action.schema?.macIntegration { add(gate.integration, page: action.page) }
         }
-        func singular(_ word: String) -> String { word.count > 3 && word.hasSuffix("s") ? String(word.dropLast()) : word }
-        let candidates = names.map { (words: words($0.key).map(singular), pages: $0.value) }.sorted { $0.words.count > $1.words.count }
+        let candidates = names.sorted { $0.key.count > $1.key.count }
         let said = words(query)
         let asked = said.map(singular)
         var result = Set<String>(), spoken = Set<String>(), offset = 0, whole = true
         while offset < asked.count {
-            if let match = candidates.first(where: { asked.dropFirst(offset).starts(with: $0.words) }) {
-                if offset > 0 || asked.count == match.words.count {
-                    result.formUnion(match.pages)
-                    spoken.formUnion(said[offset..<offset + match.words.count])
+            if let (phrase, owners) = candidates.first(where: { asked.dropFirst(offset).starts(with: $0.key) }) {
+                if offset > 0 || asked.count == phrase.count {
+                    result.formUnion(owners)
+                    spoken.formUnion(said[offset..<offset + phrase.count])
                 } else { whole = false }
-                offset += match.words.count
+                offset += phrase.count
             } else {
                 whole = false
                 offset += 1
@@ -75,12 +75,11 @@ extension AppActions {
         return (result, whole && !result.isEmpty, spoken)
     }
 
-    enum RankingPurpose { case find, advice, opening }
+    enum RankingPurpose { case find, advice }
 
     static func ranked(_ query: String, pages: [String: QuietToolPage], dataRoot: URL, memory: MemoryStore,
                        inventory snapshot: Inventory? = nil, purpose: RankingPurpose = .find, turn: Turn?)
-        async throws -> (actions: [AppAction], pages: [QuietToolPage], items: [String: AppAction], gaps: [String: String],
-                         pageGaps: [String: String]) {
+        async throws -> (actions: [AppAction], pages: [QuietToolPage], items: [String: AppAction], apart: Set<String>, nearest: Bool) {
         let checked: Inventory
         if let snapshot { checked = snapshot } else { checked = try await inventory(dataRoot: dataRoot, turn: turn) }
         let actions = discoveryActions(checked.actions)
@@ -88,24 +87,18 @@ extension AppActions {
         let known = try actionNames(dataRoot: dataRoot)
         let texts = actionTexts(actions, pages: pages, known: known) + pageList.map(pageText)
         let tokens = named(query)
-        var excluded = Set(actions.map(\.id).filter { tokens.contains("-" + $0.lowercased()) })
-        let named = tokens
+        var excluded = Set<String>()
+        if tokens.contains(where: { $0.hasPrefix("-") }) {
+            for action in actions where tokens.contains("-" + action.id.lowercased()) { excluded.insert(action.id.lowercased()) }
+        }
         let terms = query.split(whereSeparator: \.isWhitespace).filter {
-            !excluded.contains(String($0.dropFirst())) || !$0.hasPrefix("-")
+            !$0.hasPrefix("-") || !excluded.contains($0.dropFirst().lowercased())
         }
-        let positive = terms.joined(separator: " ")
-        var asked = intentWords(positive)
-        if purpose == .find, terms.first?.lowercased() == "find", asked.count > 1 {
-            excluded.insert("find")
-            asked.removeAll { $0 == "find" }
-        }
+        let introducing = purpose == .find && terms.first?.lowercased() == "find" && terms.count > 1
+        if introducing { excluded.insert("find") }
+        let positive = terms.dropFirst(introducing ? 1 : 0).joined(separator: " ")
         let (pagesNamed, onlyPages, pageWords) = namedPages(positive, actions: actions, pages: pages)
-        var beyond = directMatchWords(asked.filter { !pageWords.contains($0) })
-        if purpose == .find {
-            asked = Array(Set(asked.map(RecallLexicalNormalization.term)).subtracting(RecallLexicalNormalization.stopWords))
-            beyond = Array(Set(beyond.map(RecallLexicalNormalization.term)))
-        }
-        func matchWords(_ text: String) -> Set<String> { wordSet(text, normalized: purpose == .find) }
+        func matchWords(_ text: String) -> Set<String> { wordSet(text, normalized: true) }
         let spoken = " " + words(positive).joined(separator: " ") + " "
         func mentioned(_ name: String) -> Bool {
             let phrase = words(name).joined(separator: " ")
@@ -113,10 +106,9 @@ extension AppActions {
         }
         var identified = Set<String>()
         for (name, ids) in known where mentioned(name) { identified.formUnion(ids) }
-        let hostCall = named.contains { $0.hasPrefix("host.") }
+        let hostCall = tokens.contains { $0.hasPrefix("host.") }
         func isExplicit(_ action: AppAction) -> Bool {
-            named.contains(action.id.lowercased()) || hostCall && action.id == "ability.save"
-                || (purpose == .opening && action.authored && named.contains(action.tool.lowercased()))
+            tokens.contains(action.id.lowercased()) || hostCall && action.id == "ability.save"
         }
         func rankingFailure(_ detail: String) -> ToolFailureError {
             ToolFailureError(detail, effects: .none, owner: "action discovery",
@@ -125,129 +117,112 @@ extension AppActions {
                     Read settings for memory search model status and repair the reported model or action-index fault, then repeat discovery.
                     """, recovery: .repair)
         }
-        var scoreIndex = [Int?](repeating: nil, count: texts.count)
-        var similarities = [Double]()
-        similarities.reserveCapacity(texts.count)
-        var actionGaps: [String: String] = [:]
-        var pageGaps: [String: String] = [:]
+        let similarities: [Double], question: MeaningSearch.Question
         var timings: [String: JSONValue] = [:]
         defer { TurnTraceBus.fireFromContext(kind: "context.ranking.summary", payload: .object(["stageMs": .object(timings)]), turn: turn) }
         do {
             let indexStart = DispatchTime.now().uptimeNanoseconds
             let indexed = try await memory.indexedActionVectors(texts, turn: turn)
             timings["index_read"] = .int(Int64((DispatchTime.now().uptimeNanoseconds - indexStart) / 1_000_000))
-            let missing = indexed.vectors.indices.filter { indexed.vectors[$0] == nil && indexed.unembeddable[$0] == nil }
+            let missing = indexed.vectors.indices.filter { indexed.vectors[$0] == nil }
             let embeddingStart = DispatchTime.now().uptimeNanoseconds
-            let embedded = try await memory.embedForDerivedContextItemsWithEpoch([positive] + missing.map { texts[$0] })
-            timings["embedding"] = .int(Int64((DispatchTime.now().uptimeNanoseconds - embeddingStart) / 1_000_000))
-            guard embedded.epoch == indexed.epoch, embedded.items.count == 1 + missing.count else {
+            let search = try await memory.search([positive])
+            guard search.epoch == indexed.epoch.rawValue, let ask = search.questions.first else {
                 if turn?.doorPreview == nil { await memory.requestActionIndexUpdate() }
-                throw rankingFailure("Action-index and query epochs differ or prediction outcomes are missing.")
+                throw rankingFailure("The action index and this query were embedded by different models.")
             }
-            guard case .vector(let ask) = embedded.items[0] else {
-                throw rankingFailure("The action search query is unembeddable: \(embedded.items[0]).")
-            }
+            question = ask
             var vectors = indexed.vectors
-            var gaps = indexed.unembeddable
-            for (offset, item) in zip(missing, embedded.items.dropFirst(1)) {
-                switch item {
-                case .vector(let vector): vectors[offset] = vector
-                case .unembeddable(let reason): gaps[offset] = reason
+            if !missing.isEmpty {
+                let fill = try await memory.embedForDerivedContextWithEpoch(missing.map { texts[$0] })
+                guard fill.epoch == indexed.epoch, fill.vectors.count == missing.count else {
+                    throw rankingFailure("The search model changed or left the action index incomplete.")
                 }
+                for (offset, vector) in zip(missing, fill.vectors) { vectors[offset] = vector }
             }
-            try VectorMath.requireUsable(ask)
-            let comparison = VectorMath.CosineQuery(ask)
-            for offset in vectors.indices {
-                let isAction = offset < actions.count
-                let id = isAction ? actions[offset].id : pageList[offset - actions.count].id
-                if let reason = gaps[offset] {
-                    if isAction { actionGaps[id] = reason } else { pageGaps[id] = reason }
-                    TurnTraceBus.fireFromContext(kind: "context.ranking.gap", payload: .object([
-                        (isAction ? "action" : "page"): .string(id), "reason": .string(reason),
-                        "epoch": .string(indexed.epoch.rawValue)
-                    ]), turn: turn)
-                    continue
-                }
-                guard let vector = vectors[offset] else {
-                    throw rankingFailure("Discovery has no prediction outcome for \(id).")
-                }
-                try VectorMath.requireUsable(vector, dimensions: ask.count)
-                scoreIndex[offset] = similarities.count
-                similarities.append(comparison.score(vector))
-            }
-        } catch let failure as ToolFailureError where failure.failureCode == "action_ranking_unavailable" { throw failure }
+            timings["embedding"] = .int(Int64((DispatchTime.now().uptimeNanoseconds - embeddingStart) / 1_000_000))
+            similarities = vectors.map(ask.similarity)
+        } catch is CancellationError { throw CancellationError() }
+        catch let failure as ToolFailureError where failure.failureCode == "action_ranking_unavailable" { throw failure }
         catch { throw rankingFailure(error.localizedDescription) }
         let standings = VectorMath.standout(similarities)
         let bar = ContextSelectionConfiguration.memoryStandoutDeviations
-        let opening = purpose == .opening
-        let semanticOnlyBar = opening ? VectorMath.chanceBar(among: similarities.count) : bar
-        let requested = Set(asked)
-        func standsOut(_ index: Int, supported: Bool = false) -> Bool {
-            standings[index].map { $0 >= (supported ? bar : semanticOnlyBar) } == true
-        }
+        let chance = VectorMath.chanceBar(among: similarities.count)
+        func standsOut(_ index: Int) -> Bool { standings[index].map { $0 >= bar } == true }
+        var apart = Set<String>()
         var bestItems: [String: (action: AppAction, similarity: Double)] = [:]
-        var ranked: [(offset: Int, action: AppAction, explicit: Bool, related: Bool, semantic: Bool, similarity: Double, own: Int,
-                      lexical: Int, further: Int)] = []
-        for (offset, action) in actions.enumerated() where !excluded.contains(action.id) {
-            guard let index = scoreIndex[offset] else { continue }
-            let similarity = similarities[index]
+        let beyond = question.terms.subtracting(RecallLexicalNormalization.memoryWords(pageWords.joined(separator: " ")))
+        var ranked: [(offset: Int, priority: Int, score: Double, support: Int)] = []
+        var nearest: (offset: Int, score: Double)?
+        func consider(_ offset: Int, _ score: Double) {
+            if nearest.map({ score > $0.score }) ?? true { nearest = (offset, score) }
+        }
+        for (offset, action) in actions.enumerated() where !excluded.contains(action.id.lowercased()) {
+            let similarity = similarities[offset]
             let explicit = isExplicit(action), related = identified.contains(action.id)
-            let names = matchWords(opening ? action.id : action.id + " " + action.label)
-            let further = hits(names, beyond)
-            let semantic = standsOut(index, supported: further > 0 || related)
+            let names = matchWords(action.id + " " + action.label)
+            let direct = !names.isDisjoint(with: beyond)
+            let onPage = pagesNamed.contains(action.page) && !action.isItemRead
+            let priority = explicit ? 3 : related ? 2 : onlyPages && onPage ? 1 : 0
+            let match = question.match(similarity, words: names, standout: standsOut(offset))
             if action.isItemRead, let item = action.input["item"]?.stringValue,
-               semantic || hits(matchWords(item), opening ? beyond : asked) > 0,
+               match.fits || !matchWords(item).isDisjoint(with: question.terms),
                (bestItems[action.page].map { similarity > $0.similarity } ?? true) {
                 bestItems[action.page] = (action, similarity)
             }
-            let onPage = pagesNamed.contains(action.page) && !action.isItemRead
-            let lexical: Int
-            if opening {
-                guard explicit || semantic ||
-                    (further > 0 && (onPage || names.isSubset(of: requested))) else { continue }
-                lexical = further
-            } else {
-                var terms = matchWords(texts[offset])
-                if !action.isItemRead, !action.warn.isEmpty { terms.formUnion(matchWords(action.warn)) }
-                lexical = hits(terms, asked)
-                guard explicit || related || onPage || lexical > 0 || semantic else { continue }
+            let strong = standings[offset].map { $0 >= chance } == true
+            if explicit || related || onPage && direct || strong && match.fits { apart.insert(action.id) }
+            var support = matchWords(texts[offset])
+            if !action.isItemRead {
+                if !action.warn.isEmpty { support.formUnion(matchWords(action.warn)) }
+                for topic in action.topics { support.formUnion(matchWords(topic.words)) }
             }
-            ranked.append((offset, action, explicit, related, semantic, similarity, hits(names, asked), lexical, further))
+            let hits = support.intersection(question.terms).count
+            let score = related ? similarity : match.score
+            consider(offset, score)
+            let supported = hits > 0 && hits == question.terms.count && !names.isDisjoint(with: question.terms)
+            guard priority > 0 || match.fits || supported || onPage && direct
+                    || purpose == .advice && (hits > 0 || standsOut(offset)) else { continue }
+            ranked.append((offset, priority, score, hits))
         }
-        let rankedPages = pageList.enumerated().compactMap { (index, page) -> (page: QuietToolPage, similarity: Double)? in
+        var rooms: [(page: QuietToolPage, named: Bool, score: Double)] = []
+        for (index, page) in pageList.enumerated() {
             let offset = actions.count + index
-            guard let score = scoreIndex[offset], pagesNamed.contains(page.id) || standsOut(score) else { return nil }
-            return (page, similarities[score])
-        }.sorted {
-            let leftNamed = pagesNamed.contains($0.page.id), rightNamed = pagesNamed.contains($1.page.id)
-            if leftNamed != rightNamed { return leftNamed }
-            if $0.similarity != $1.similarity { return $0.similarity > $1.similarity }
-            return $0.page.id < $1.page.id
-        }.map { $0.page }
-        let ordered = ranked.sorted {
-            if $0.explicit != $1.explicit { return $0.explicit }
-            if $0.related != $1.related { return $0.related }
-            if purpose != .find || $0.related, $0.similarity != $1.similarity { return $0.similarity > $1.similarity }
-            let leftPage = pagesNamed.contains($0.action.page) && !$0.action.isItemRead && (onlyPages || $0.further > 0)
-            let rightPage = pagesNamed.contains($1.action.page) && !$1.action.isItemRead && (onlyPages || $1.further > 0)
-            if leftPage != rightPage { return leftPage }
-            if leftPage {
-                if $0.further != $1.further { return $0.further > $1.further }
-                return $0.own != $1.own ? $0.own > $1.own : $0.offset < $1.offset
-            }
-            if $0.semantic != $1.semantic { return $0.semantic }
-            if $0.own != $1.own { return $0.own > $1.own }
-            if $0.similarity != $1.similarity { return $0.similarity > $1.similarity }
-            if $0.lexical != $1.lexical { return $0.lexical > $1.lexical }
+            let named = pagesNamed.contains(page.id) && onlyPages
+            let match = question.match(similarities[offset], words: matchWords(page.id + " " + page.title), standout: standsOut(offset))
+            consider(offset, match.score)
+            guard named || match.fits else { continue }
+            if named || standings[offset].map({ $0 >= chance }) == true { apart.insert(page.id) }
+            rooms.append((page, named, match.score))
+        }
+        if ranked.isEmpty, rooms.isEmpty, let nearest {
+            if nearest.offset < actions.count { return ([actions[nearest.offset]], [], [:], [], true) }
+            return ([], [pageList[nearest.offset - actions.count]], [:], [], true)
+        }
+        rooms.sort {
+            if $0.named != $1.named { return $0.named }
+            return $0.score != $1.score ? $0.score > $1.score : $0.page.id < $1.page.id
+        }
+        ranked.sort {
+            if $0.priority != $1.priority { return $0.priority > $1.priority }
+            if $0.score != $1.score { return $0.score > $1.score }
+            if $0.support != $1.support { return $0.support > $1.support }
             return $0.offset < $1.offset
         }
-        return (ordered.map(\.action).reduce(into: (seen: Set<String>(), kept: [AppAction]())) { result, action in
-            if result.seen.insert(action.id).inserted { result.kept.append(action) }
-        }.kept, rankedPages, bestItems.mapValues { $0.action }, actionGaps, pageGaps)
+        var seen = Set<String>()
+        let ordered = ranked.map { actions[$0.offset] }.filter { seen.insert($0.id).inserted }
+        return (ordered, rooms.map(\.page), bestItems.mapValues { $0.action }, apart, false)
+    }
+
+    static let accountReads: [AppAction] = PlanUse.readable.map { id in
+        let name = ProviderInfo.shownName(id, runtime: id)
+        return AppAction("providers/" + id, "providers", "\(name) usage, what’s left, credits and reset dates when available",
+                         answers: OpenAnswer.self, tool: "app_page_read",
+                         input: ["page": .string("providers"), "item": .string(id)], read: true)
     }
 
     static func discoveryActions(_ actions: [AppAction]) -> [AppAction] {
-        actions + [cognitionCapsuleRead].compactMap { $0 }
+        actions + [cognitionCapsuleRead].compactMap { $0 } + accountReads
     }
 
     static func pageText(_ page: QuietToolPage) -> String {
@@ -266,7 +241,7 @@ extension AppActions {
                 let sessions = peer.sessionCapabilities(host: host)
                 var ids: Set<String> = ["agent.read", "agent.message", "agent.jobs"]
                 ids.formUnion(sessions.filter { $0 != "message" })
-                if sessions.contains("claude.sessions") { ids.insert("claude.worklog") }
+                if peer.worklog(host: host) != nil { ids.insert("claude.worklog") }
                 known[peer.name, default: []].formUnion(ids)
                 for label in labels["peer:" + peer.id] ?? [] { known[label, default: []].formUnion(ids) }
             }
@@ -296,10 +271,6 @@ extension AppActions {
 
     static func matchedActions(_ ranked: [AppAction]) -> [AppAction] {
         ranked.filter { !$0.isItemRead }
-    }
-
-    static func directMatchWords(_ words: [String]) -> [String] {
-        words.filter { $0.count >= 2 && !RecallLexicalNormalization.stopWords.contains($0) }
     }
 
     static func hits(_ own: Set<String>, _ asked: [String]) -> Int {

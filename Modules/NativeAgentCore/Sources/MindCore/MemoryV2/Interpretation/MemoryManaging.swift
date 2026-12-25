@@ -10,6 +10,4 @@ public protocol MemoryManaging: Sendable {
     func capturePromises(_ promises: [MemoryManagerPromise],
                          open: [DeskItem], closed: [JSONValue], complaint: String?, admitted: ModelAdmission, call: LLMCall) async throws
         -> [MemoryManagerPromiseCapture]
-    func relevantRecallIDs(query: String, candidates: [MemoryManagerExistingMemory], generation: String?, topK: Int?, turn: Turn?) async
-        -> Result<Set<String>, AfterTurnMemoryFailure>
 }

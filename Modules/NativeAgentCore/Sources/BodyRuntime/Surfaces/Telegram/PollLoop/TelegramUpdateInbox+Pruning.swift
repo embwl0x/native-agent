@@ -5,11 +5,11 @@ import PersistenceCore
 // Blueprint: | `TelegramUpdateInbox+Pruning.swift` | Bounded pruning of terminal claims with revision and index checks. |
 
 extension TelegramUpdateInbox {
-    private struct PruneSnapshot: Sendable, Equatable {
+    private struct PruneSnapshot: Sendable {
         let index: SnapshotTailOpLog.FileStamp
         let directory: SnapshotTailOpLog.FileStamp
-        let life: String
-        let unsettled: Set<String>
+        let life: String?
+        let unsettled: Set<String>?
     }
 
     private struct PruneClaimMeta: Sendable {
@@ -29,12 +29,10 @@ extension TelegramUpdateInbox {
             let dirKey = directory.standardizedFileURL
             let preIndex = SnapshotTailOpLog.fileStamp(key)
             let preDir = SnapshotTailOpLog.fileStamp(dirKey)
-            if let preIndex, case .present = preIndex, let preDir, case .present = preDir {
-                let life = try DataRootLife.current(in: dataRoot)
-                let unsettled = try CodexCompletionReadout.unsettledAnswerRuns(
-                    configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
-                let candidate = PruneSnapshot(index: preIndex, directory: preDir, life: life, unsettled: unsettled)
-                if Self.pruneState.withLock({ $0[key] }) == candidate { return }
+            if let cached = Self.pruneState.withLock({ $0[key] }), cached.index == preIndex, cached.directory == preDir {
+                guard let referenced = cached.unsettled else { return }
+                if cached.life == (try DataRootLife.current(in: dataRoot)),
+                   referenced == (try ReplyCompletionLedger.unsettledAnswerRuns(dataRoot: dataRoot)) { return }
             }
             try await DurableFiles.withFileLock(indexPath) {
                 try await pruneTerminalClaimsLocked(dataRoot: dataRoot)
@@ -51,23 +49,20 @@ extension TelegramUpdateInbox {
         let indexBefore = SnapshotTailOpLog.fileStamp(key)
         let dirBefore = SnapshotTailOpLog.fileStamp(dirKey)
         var index = try await loadIndex()
-        let life = try DataRootLife.current(in: dataRoot)
         let terminal = index.entries.values
             .filter { $0.phase == .completed || $0.phase == .failedBeforeAnswer }
         guard terminal.count > keep else {
             Self.pruneClaims.withLock { $0.removeValue(forKey: key) }
             if let indexBefore, case .present = indexBefore, let dirBefore, case .present = dirBefore,
                SnapshotTailOpLog.fileStamp(key) == indexBefore, SnapshotTailOpLog.fileStamp(dirKey) == dirBefore {
-                let unsettled = try CodexCompletionReadout.unsettledAnswerRuns(
-                    configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
-                Self.pruneState.withLock { $0[key] = PruneSnapshot(index: indexBefore, directory: dirBefore, life: life, unsettled: unsettled) }
+                Self.pruneState.withLock { $0[key] = PruneSnapshot(index: indexBefore, directory: dirBefore, life: nil, unsettled: nil) }
             } else {
                 Self.pruneState.withLock { $0.removeValue(forKey: key) }
             }
             return
         }
-        let referenced = try CodexCompletionReadout.unsettledAnswerRuns(
-            configRoot: InstallPaths.current.bridgeConfigRoot(dataRoot: dataRoot), dataRoot: dataRoot)
+        let life = try DataRootLife.current(in: dataRoot)
+        let referenced = try ReplyCompletionLedger.unsettledAnswerRuns(dataRoot: dataRoot)
         var cached = Self.pruneClaims.withLock { $0[key] ?? [:] }
         var eligible: [(updateId: Int, meta: PruneClaimMeta)] = []
         for entry in terminal {

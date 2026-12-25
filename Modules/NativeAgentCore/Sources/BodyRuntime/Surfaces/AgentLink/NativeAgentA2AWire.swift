@@ -233,14 +233,14 @@ public enum NativeAgentA2AWire {
          "description": """
              Talk, hand over jobs for files back, share files and receive replies as they are written. Reconnect to ongoing work or cancel it. \
              Permission cards stay with the user. Files use embedded bytes; links are not fetched. Access is local and requires a key. Tasks \
-             are retained for this app run, up to 128 tasks. Push notifications are not available.
+             survive app restarts. Push notifications are not available.
              """,
          "url": "http://127.0.0.1:\(port)/a2a", "preferredTransport": "JSONRPC",
          "capabilities": ["streaming": true, "pushNotifications": false],
          "defaultInputModes": AgentContactPart.inputModes, "defaultOutputModes": ["text/plain", "application/json", "application/octet-stream"],
          "securitySchemes": ["bridgeBearer": ["type": "http", "scheme": "bearer"]],
          "security": [["bridgeBearer": [String]()]],
-         "skills": skills(agent: agent, extended: false)]
+         "skills": skills(agent: agent, extended: extended)]
         if version == "1.0" {
             card.removeValue(forKey: "protocolVersion")
             card.removeValue(forKey: "url")
@@ -259,9 +259,6 @@ public enum NativeAgentA2AWire {
             card["securityRequirements"] = [["schemes": ["bridgeBearer": ["list": [String]()]]]]
         }
         if version == "0.3" { card["supportsAuthenticatedExtendedCard"] = true }
-        if extended {
-            card["skills"] = skills(agent: agent, extended: true)
-        }
         return card
     }
     private static func skills(agent: String, extended: Bool) -> [[String: Any]] {

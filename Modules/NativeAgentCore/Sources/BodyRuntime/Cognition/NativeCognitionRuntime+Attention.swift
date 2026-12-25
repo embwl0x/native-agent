@@ -6,11 +6,10 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import MacNerves
-// Blueprint: | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep; a dream opens its thought without waking the mind |
+import ProviderRouting
+// Blueprint: | `NativeCognitionRuntime+Attention.swift` | Admit committed attention, serialize weighing, ignite thoughts and settle sleep; a thought opens only where `mayThink` answers, and what waited for that opens when it comes; a dream opens its thought without waking the mind |
 
 extension NativeCognitionRuntime: AttentionIntake {
-    private static let hourAppetiteMaximumLift = 0.15
-
     public func installStream(_ stream: any AttentionStream) async {
         guard !isAdmissionClosed else { return }
         attention.stream = stream
@@ -23,16 +22,15 @@ extension NativeCognitionRuntime: AttentionIntake {
         do { owed = try await Attention.owed(dataRoot: dataRoot) }
         catch { attentionFailed("opening", subject: "owed", error: error); return }
         guard !isAdmissionClosed else { return }
-        attentionSucceeded("opening", subject: "owed")
         let read = Set(owed.map(\.id))
         owed += attention.openingHappenings.values.filter { !read.contains($0.id) }
         attention.openingHappenings.removeAll()
         attention.opened = true
         HeldSends.publish(dataRoot: dataRoot)
         await HeldSends(dataRoot: dataRoot).reviewSilence()
-        open(owed)
+        await open(owed)
         await igniteReady(mode: "awake")
-        await weighWaiting(mode: "awake")
+        await hearOwed()
     }
 
     private func matchCommittedCausalHappenings() async {
@@ -56,7 +54,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         for wait in waits {
             let latest = committed.last(where: { experience in
                 guard let happening = experience.happening, !MyQueue.isCausalMoment(happening), happening.kind == wait.kind,
-                      happening.subject == wait.subject, !AgentConversationStore.carriesNoReply(happening) else { return false }
+                      happening.subject == wait.subject, happening.canAnswer, !AgentConversationStore.carriesNoReply(happening) else { return false }
                 return DeskClock.parseISO(experience.at).map { $0 > wait.since } == true
             })
             guard let latest else { continue }
@@ -68,26 +66,27 @@ extension NativeCognitionRuntime: AttentionIntake {
     public func took(_ experience: Experience) async {
         guard !isAdmissionClosed, let happening = experience.happening else { return }
         if !MyQueue.isCausalMoment(happening) { await releaseCausalMoments(.happening(experience)) }
+        if happening.subject == Birth.helloSubject { await thinkingBecamePossible() }
         if happening.signal == "person.away", happening.door == "presence" { await senseHour(experience) }
         guard !isAdmissionClosed else { return }
-        if happening.kind == .world { await releaseNewsIntentions(touchedBy: happening.words, watch: happening.door) }
-        guard !isAdmissionClosed else { return }
+        let held = Self.caresListen(to: happening)
         if !attention.opened {
             if happening.owed { attention.openingHappenings[experience.id] = experience }
             if !attention.opening, let stream = attention.stream { await installStream(stream) }
             return
         }
+        if held { hold(experience) }
         if happening.owed {
             if attention.asleep, !happening.isDream { await woke("something owed arrived") }
             guard !isAdmissionClosed else { return }
-            open([experience])
+            await open([experience])
             return
         }
         if attention.asleep {
             if happening.signal == "person.here" { await woke("the user arrived") }
             return
         }
-        await weigh([experience], mode: "awake")
+        if !held { await weigh([experience], mode: "awake") }
     }
 
     public func arrived() async {
@@ -95,7 +94,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         if attention.asleep { await woke("a message arrived") }
     }
 
-    private func handoff(_ work: @escaping @Sendable () async -> Void) {
+    func handoff(_ work: @escaping @Sendable () async -> Void) {
         let id = UUID()
         attention.handoffs[id] = Task.detached { [weak self] in
             await work()
@@ -120,23 +119,37 @@ extension NativeCognitionRuntime: AttentionIntake {
         }
     }
 
-    func open(_ owed: [Experience]) {
-        guard !isAdmissionClosed, let stream = attention.stream else { return }
+    func currentNightInvitations(_ owed: [Experience]) async -> [Experience] {
+        let enabled = Self.innerLifeIsOn(defaults: preferenceDefaults)
+        var stale: [Experience] = []
+        var current: [Experience] = []
+        for experience in owed {
+            let happening = experience.happening
+            if !enabled && (happening?.isDream == true || (happening?.subject == "night" && happening?.door == "sense:night")) {
+                stale.append(experience)
+            } else { current.append(experience) }
+        }
+        await Attention.letGo(stale, reason: .cancelled, dataRoot: dataRoot)
+        return current
+    }
+
+    func open(_ incoming: [Experience]) async {
+        let owed = await currentNightInvitations(incoming)
+        guard !owed.isEmpty, await greeted(), !isAdmissionClosed, let stream = attention.stream else { return }
         var routes: [String: [Experience]] = [:]
         var mine: [Experience] = []
         for experience in owed {
-            if MyQueue.isCausalMoment(experience.happening) {
-                let attended = Attended(node: nil, drive: nil, happenings: [experience], readings: nil, mode: attention.asleep ? "waking" : "awake")
-                handoff { await stream.think(attended) }
+            if let route = experience.happening?.route, route != Attention.stream {
+                routes[route, default: []].append(experience)
                 continue
             }
+            guard Self.innerLifeIsOn(defaults: preferenceDefaults) else { continue }
             if experience.happening?.subject == "night", experience.happening?.door == "sense:night" {
                 let attended = Attended(node: nil, drive: nil, happenings: [experience], readings: nil, mode: "night")
                 handoff { await stream.rest(attended) }
                 continue
             }
-            if let route = experience.happening?.route, route != Attention.stream { routes[route, default: []].append(experience) }
-            else { mine.append(experience) }
+            mine.append(experience)
         }
         for (session, happenings) in routes { handoff { await stream.returnTo(session, happenings) } }
         guard !mine.isEmpty else { return }
@@ -144,21 +157,88 @@ extension NativeCognitionRuntime: AttentionIntake {
         handoff { await stream.think(attended) }
     }
 
-    func reofferQueueMoments(causal: Bool = false) async {
+    private static func attendsNight(_ happenings: [Experience]) -> Bool {
+        happenings.contains { $0.happening?.subject == "night" && $0.happening?.door == "sense:night" }
+    }
+
+    static func thoughtSurface(_ happenings: [Experience]) -> String {
+        happenings.contains { $0.happening?.isHour == true } ? studioWanderSurface : "chat"
+    }
+
+    func mayThink(with surface: String) async -> Bool {
+        guard Self.innerLifeIsOn(defaults: preferenceDefaults), await greeted() else { return false }
+        return await readyModel(for: surface) != nil
+    }
+
+    func readyModel(for surface: String) async -> ModelAdmission? {
+        await readiness(for: surface).admission
+    }
+
+    func readiness(for surface: String) async -> ProviderRouter.Thinking {
+        let router = ProviderRouter(dataRoot: dataRoot)
+        let current = await router.thinking(with: surface)
+        guard current.admission == nil, attention.waitsToThink.insert(surface).inserted else { return current }
+        return await router.thinking(with: surface)
+    }
+
+    private func greeted() async -> Bool {
+        if await helloSaid() { return true }
+        attention.waitsForHello = true
+        return await helloSaid()
+    }
+
+    private func helloSaid() async -> Bool {
+        do { return try await Birth.helloSaid(dataRoot: dataRoot) }
+        catch {
+            attentionLog("Whether the hello was said could not be read, so thoughts open: %@", error.localizedDescription)
+            return true
+        }
+    }
+
+    func thinkingBecamePossible() async {
+        guard !isAdmissionClosed else { return }
+        var ready = false
+        if attention.waitsForHello, await helloSaid() {
+            attention.waitsForHello = false
+            ready = true
+        }
+        for surface in attention.waitsToThink {
+            if await readyModel(for: surface) != nil, attention.waitsToThink.remove(surface) != nil { ready = true }
+        }
+        guard ready, !isAdmissionClosed else { return }
+        do {
+            await open(try await Attention.owed(dataRoot: dataRoot))
+        } catch { attentionFailed("opening", subject: "owed", error: error) }
+        await igniteReady(mode: "awake")
+        await hearOwedNews()
+    }
+
+    func reofferQueueMoments() async {
         guard attention.opened, !isAdmissionClosed else { return }
         do {
             let owed = try await Attention.owed(dataRoot: dataRoot).filter {
-                $0.happening?.kind == .moment && $0.happening?.subject.hasPrefix("queue:") == true
-                    && MyQueue.isCausalMoment($0.happening) == causal
+                guard let happening = $0.happening, let route = happening.route, route != Attention.stream else { return false }
+                return happening.kind == .moment || WorkConversation.handle(route) != nil
             }
             guard !isAdmissionClosed else { return }
-            attentionSucceeded("queue", subject: "owed")
-            open(owed)
+            await open(owed)
         } catch { attentionFailed("queue", subject: "owed", error: error) }
     }
 
 
-    func weigh(_ experiences: [Experience], mode: String) async {
+    func weigh(_ experiences: [Experience], mode: String, hearings: [String: HappeningHearing] = [:]) async {
+        var hearings = hearings, asking = mode == "awake"
+        let experiences = experiences.filter { hearings[$0.id] != nil || attention.hearings[$0.id] == nil }
+        for experience in experiences where hearings[experience.id] == nil && experience.happening.map(Self.caresListen) == true {
+            let hearing = await hear(experience, asking: asking)
+            hearings[experience.id] = hearing
+            if hearing.near == nil { asking = false }
+        }
+        await weighAdmitted(experiences, mode: mode, hearings: hearings)
+        await tellMovedCares()
+    }
+
+    private func weighAdmitted(_ experiences: [Experience], mode: String, hearings: [String: HappeningHearing]) async {
         guard !isAdmissionClosed else { return }
         let epoch = await substrate.forgettingEpochs().mind
         guard await enterAttention() else { return }
@@ -171,31 +251,26 @@ extension NativeCognitionRuntime: AttentionIntake {
             guard !isAdmissionClosed else { return }
             guard let happening = experience.happening, !happening.owed else { continue }
             do {
-                let alreadyWeighed = try await Attention.weighed(experience.id, dataRoot: dataRoot)
-                attentionSucceeded("weighed", subject: experience.id)
-                if alreadyWeighed { continue }
+                if try await Attention.weighed(experience.id, dataRoot: dataRoot) { continue }
             }
             catch { attentionFailed("weighed", subject: experience.id, error: error); continue }
             var care: UUID?
-            let touch: CareTouchReading
-            if happening.subject == "night", happening.door == "sense:night" {
-                touch = .none
-            } else if happening.kind == .self {
-                if let selected = happening.care {
-                    guard let id = UUID(uuidString: selected) else {
-                        attentionFailed("care", subject: experience.id,
-                            error: PersistenceCoreError.ioFailure("Invalid selected care identity: " + selected))
-                        continue
-                    }
-                    care = id
+            let hearing = hearings[experience.id]
+            if hearing != nil {
+                if case .touches(let nearest, _, _, _, let crossed, let answers)? = hearing?.touch, !happening.watchNews {
+                    care = happening.matures == nil ? crossed?.care.id ?? answers?.care.id ?? nearest.id : nearest.id
                 }
-                touch = .none
-            } else {
-                touch = await substrate.careTouch(by: happening.words)
-                if case .touches(let touched, _, _, _, _) = touch, !happening.watchNews { care = touched.id }
+            } else if happening.kind == .self, let selected = happening.care {
+                guard let id = UUID(uuidString: selected) else {
+                    attentionFailed("care", subject: experience.id,
+                        error: PersistenceCoreError.ioFailure("Invalid selected care identity: " + selected))
+                    continue
+                }
+                care = id
             }
             let felt: JSONValue
             let given: JSONValue
+            let weighingInput: JSONValue
             let nodeKey: String
             var landedBefore: Double?
             do {
@@ -211,13 +286,14 @@ extension NativeCognitionRuntime: AttentionIntake {
                     }
                     landedBefore = before.worth
                 }
-                let feeling = try await feltReading(touch: touch, node: node.key, door: happening.door, mode: mode, at: feltAt)
+                let feeling = try await feltReading(touch: hearing?.touch ?? .none, heard: hearing?.passage, care: care,
+                    mode: mode, at: feltAt)
                 guard var reading = feeling.objectValue else { throw CocoaError(.coderReadCorrupt) }
                 if happening.subject == "night", happening.door == "sense:night" {
                     guard let shows = happening.shows else { throw PersistenceCoreError.ioFailure("The night line has no rest facts.") }
                     reading["rest"] = try JSONValue.parse(Data(shows.utf8))
                 }
-                if happening.subject == "hour", happening.door == "sense:hour" {
+                if happening.isHour {
                     guard let shows = happening.shows,
                           case .object(let hour) = try JSONValue.parse(Data(shows.utf8)),
                           let rest = hour["rest"], let curiosity = hour["curiosity"] else {
@@ -225,27 +301,18 @@ extension NativeCognitionRuntime: AttentionIntake {
                     }
                     reading["rest"] = rest
                     reading["curiosity"] = curiosity
-                    reading["epistemicAppetite"] = .string("body_off")
-                    if let base = curiosity.numberValue(coercingStrings: false, finiteOnly: true) {
-                        switch try await substrate.hourAppetite(at: feltAt, invitations: { await self.hourInvitations() }) {
-                        case .felt(let touch, let unfamiliarity, let closureRate):
-                            let lift = Self.hourAppetiteMaximumLift * max(touch, (unfamiliarity ?? 0) * closureRate)
-                            reading["curiosity"] = .double(min(1, base + lift))
-                            reading["epistemicAppetite"] = .object(["touch": .double(touch),
-                                "unfamiliarity": unfamiliarity.map(JSONValue.double) ?? .null, "closureRate": .double(closureRate)])
-                        case .withheld(let why, let detail):
-                            reading["epistemicAppetite"] = .string(why)
-                            if !detail.isEmpty { reading["epistemicAppetiteDetail"] = .array(detail.map(JSONValue.string)) }
-                        }
-                    }
                 }
                 felt = .object(reading)
+                if let sibling = weighed.last(where: { $0.node == nodeKey && Attention.sameSubject($0.experience, experience) }) {
+                    reading["previous"] = Attention.previous(sibling.experience, worth: sibling.worth, said: sibling.said)
+                } else {
+                    reading["previous"] = try await ExperienceStore.at(dataRoot).previousWeighing(on: nodeKey, for: experience, epoch: epoch)
+                }
+                weighingInput = .object(reading)
                 given = try JSONValue.parse(JSONEncoder().encode(happening))
-                attentionSucceeded("reading", subject: experience.id)
-                attentionSucceeded("care", subject: experience.id)
             } catch { attentionFailed("reading", subject: experience.id, error: error); continue }
             guard !isAdmissionClosed, !Task.isCancelled else { return }
-            let weighTask = Task { await TurnWeigh.weigh(given, felt: felt, dataRoot: dataRoot) }
+            let weighTask = Task { await TurnWeigh.weigh(given, felt: weighingInput, dataRoot: dataRoot) }
             attention.weighing = weighTask
             let outcome = await withTaskCancellationHandler {
                 await weighTask.value
@@ -265,19 +332,17 @@ extension NativeCognitionRuntime: AttentionIntake {
                 attentionFailed("weigh", subject: experience.id, error: PersistenceCoreError.ioFailure(why))
                 break weighing
             case .worth(let worth, let said):
-                attentionSucceeded("weigh", subject: experience.id)
-                if case .touches(_, _, _, _, let crossed?) = touch, !happening.watchNews, happening.matures == nil,
-                   said?.objectValue?["crossed"] == .bool(true) { care = crossed.care.id }
                 weighed.append((experience, happening, care, nodeKey, max(0, worth - (landedBefore ?? 0)), worth, felt, said))
             }
         }
         guard !weighed.isEmpty else { return }
         guard !isAdmissionClosed, backgroundThinkingEnabled else { return }
-        let landing: (at: Date, landed: [(node: AttentionNode, drive: Double)])
+        let landing: (at: Date, landed: [(node: AttentionNode, drive: Double)], direct: [AttentionLanding.Row]?)
         do {
             guard let admitted = try await substrate.land(weighed.map { weight in
                 var row: [String: JSONValue] = ["worth": .double(weight.worth), "mode": .string(mode),
-                    "door": .string(weight.happening.door), "felt": weight.felt]
+                    "door": .string(weight.happening.door), "about": .string(weight.happening.subject), "felt": weight.felt]
+                if epoch != 0 { row["epoch"] = .string(String(epoch)) }
                 if let said = weight.said { row["said"] = said }
                 if let earlier = weight.happening.matures {
                     row["matures"] = .string(earlier)
@@ -285,6 +350,10 @@ extension NativeCognitionRuntime: AttentionIntake {
                 }
                 return (weight.worth, weight.care, weight.happening.subject, weight.happening.words, weight.experience.id, row)
             }, epoch: epoch) else { return }
+            if let rows = admitted.direct {
+                try await recordWeighing(rows, at: admitted.at)
+                return
+            }
             landing = admitted
         } catch is CognitiveWriteDiscarded { return }
         catch { attentionFailed("landing", subject: "batch", error: error); return }
@@ -294,7 +363,6 @@ extension NativeCognitionRuntime: AttentionIntake {
             return
         }
         scheduleDirtyMicrocycle(reason: "attention.land")
-        attentionSucceeded("landing", subject: "batch")
         var ready: [String: AttentionCrossing] = [:]
         for (weight, landed) in zip(weighed, landings) where landed.drive >= 1 {
             ready[landed.node.key] = AttentionCrossing(node: landed.node, drive: landed.drive, readings: weight.felt)
@@ -306,9 +374,7 @@ extension NativeCognitionRuntime: AttentionIntake {
 
     func weighWaiting(mode: String) async {
         do {
-            let waiting = try await Attention.waiting(dataRoot: dataRoot)
-            attentionSucceeded("waiting", subject: "record")
-            await weigh(waiting, mode: mode)
+            await weigh(try await Attention.waiting(dataRoot: dataRoot), mode: mode)
         }
         catch { attentionFailed("waiting", subject: "record", error: error) }
     }
@@ -336,14 +402,17 @@ extension NativeCognitionRuntime: AttentionIntake {
         attention.released = ScopedWaiter()
     }
 
+    private func recordWeighing(_ rows: [AttentionLanding.Row], at: Date) async throws {
+        let details = try rows.map { try attentionDetail(Attention.weighKind, subject: $0.subject, row: $0.fields,
+            at: at, once: "attention.weigh:" + $0.subject) }
+        try await ExperienceStore.at(dataRoot).note(details, durable: true)
+    }
+
     private func finishAttention() async -> Bool {
         do {
             if let landing = try await substrate.checkpointAttentionLanding() {
-                let rows = try landing.rows.map { try attentionDetail(Attention.weighKind, subject: $0.subject, row: $0.fields,
-                    at: landing.at, once: "attention.weigh:" + $0.subject) }
-                try await ExperienceStore.at(dataRoot).note(rows, durable: true)
+                try await recordWeighing(landing.rows, at: landing.at)
                 await substrate.settleAttentionLanding(landing.id)
-                attentionSucceeded("checkpoint", subject: "batch")
             }
         } catch is CognitiveWriteDiscarded { return false }
         catch {
@@ -359,21 +428,16 @@ extension NativeCognitionRuntime: AttentionIntake {
                             continue
                         }
                         let landed: Attention.Landed
-                        var crossedByHappening: [String: JSONValue] = [:]
-                        var nothing: Set<String> = [], spoke: Set<String> = []
+                        let judgments: [String: Attended.Judgment]
                         do {
                             landed = try await Attention.landed(on: crossing.node.key, dataRoot: dataRoot)
-                            for detail in landed.weighRows {
-                                let row = try JSONValue.parse(detail.row).objectValue
-                                if let worth = row?["worth"]?.numberValue(coercingStrings: false, finiteOnly: true), worth <= 0,
-                                   row?["said"]?.objectValue?["crossed"] != .bool(true) {
-                                    nothing.insert(detail.subject)
-                                } else {
-                                    spoke.insert(detail.subject)
-                                }
-                                guard row?["said"]?.objectValue?["crossed"] == .bool(true) else { continue }
-                                crossedByHappening[detail.subject] = row?["felt"]?.objectValue?["touch"]?.objectValue?["crossed"]
+                            let surface = Self.attendsNight(landed.happenings) ? "dream" : Self.thoughtSurface(landed.happenings)
+                            guard await mayThink(with: surface) else {
+                                batch.crossings.removeFirst()
+                                continue
                             }
+                            judgments = try Attended.judgments(landed.weighRows, members: landed.happenings,
+                                epoch: await substrate.forgettingEpochs().mind)
                             guard backgroundThinkingEnabled else {
                                 batch.crossings.removeFirst()
                                 continue
@@ -381,7 +445,6 @@ extension NativeCognitionRuntime: AttentionIntake {
                             guard await substrate.attend(crossing.node.key, at: batch.at) != nil else {
                                 throw Attention.RecordError.missingNode(crossing.node.key)
                             }
-                            attentionSucceeded("claim", subject: crossing.node.key)
                         } catch let error as Attention.RecordError {
                             if case .malformedDetail = error { throw error }
                             attentionFailed("claim", subject: crossing.node.key, error: error)
@@ -390,7 +453,7 @@ extension NativeCognitionRuntime: AttentionIntake {
                         }
                         crossing.claimed = Attended(node: crossing.node, drive: crossing.drive, happenings: landed.happenings,
                             readings: crossing.readings, mode: batch.mode, earlierDrive: landed.earlierDrive,
-                            crossedByHappening: crossedByHappening, weighedAtNothing: nothing.subtracting(spoke))
+                            judgments: judgments)
                         batch.crossings[0] = crossing
                         scheduleDirtyMicrocycle(reason: "attention.ignite")
                     }
@@ -400,12 +463,11 @@ extension NativeCognitionRuntime: AttentionIntake {
                     if let earlier = attended.earlierDrive { row["earlierDrive"] = try JSONValue.fromEncodable(earlier) }
                     try await ExperienceStore.at(dataRoot).note([try attentionDetail(Attention.igniteKind, subject: crossing.node.key,
                         row: row, at: batch.at, once: crossing.once)], durable: true)
-                    attentionSucceeded("claim.record", subject: "batch")
                     if !backgroundThinkingEnabled {
                         attention.returns.append(AttentionReturn(attended: attended, drive: crossing.drive, at: now()))
                     } else {
                         let stream = batch.stream
-                        if attended.happenings.contains(where: { $0.happening?.subject == "night" && $0.happening?.door == "sense:night" }) {
+                        if Self.attendsNight(attended.happenings) {
                             handoff { await stream.rest(attended) }
                         } else {
                             handoff { await stream.think(attended) }
@@ -434,7 +496,6 @@ extension NativeCognitionRuntime: AttentionIntake {
                 do {
                     if try await substrate.restoreDrive(node.key, drive) {
                         returned.restored = true
-                        attentionSucceeded("return", subject: node.key)
                         attention.returns[0] = returned
                         scheduleDirtyMicrocycle(reason: "attention.restore")
                     } else {
@@ -455,7 +516,6 @@ extension NativeCognitionRuntime: AttentionIntake {
                 if let earlier = returned.attended.earlierDrive { row["earlierDrive"] = try JSONValue.fromEncodable(earlier) }
                 try await ExperienceStore.at(dataRoot).note([try attentionDetail(Attention.restoreKind, subject: node.key,
                     row: row, at: returned.at, once: returned.once)], durable: true)
-                attentionSucceeded("return.record", subject: node.key)
                 attention.returns.removeFirst()
             } catch {
                 attentionFailed("return.record", subject: node.key, error: error)
@@ -465,7 +525,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         return attention.returns.isEmpty
     }
 
-    private func attentionDetail(_ kind: String, subject: String, row: [String: JSONValue], at: Date, once: String) throws -> ExperienceStore.Detail {
+    func attentionDetail(_ kind: String, subject: String, row: [String: JSONValue], at: Date, once: String) throws -> ExperienceStore.Detail {
         .init(source: Attention.detailSource, at: at, subject: subject, kind: kind,
               row: Data(try JSONValue.object(row).serialize(pretty: false).utf8), once: once)
     }
@@ -498,17 +558,10 @@ extension NativeCognitionRuntime: AttentionIntake {
 
     public func woke(_ reason: String) async {
         guard attention.asleep else { return }
-        let previousChangedAt = attention.stateChangedAt
         attention.asleep = false
         attention.stateChangedAt = Date()
         do { try await note(Attention.wakeKind, subject: "sleep", row: ["reason": .string(reason)]) }
-        catch {
-            attention.asleep = true
-            attention.stateChangedAt = previousChangedAt
-            attentionFailed("wake", subject: "sleep", error: error)
-            return
-        }
-        attentionSucceeded("wake", subject: "sleep")
+        catch { attentionFailed("wake", subject: "sleep", error: error) }
         guard !isAdmissionClosed else { return }
         HeldSends.publish(dataRoot: dataRoot)
         await HeldSends(dataRoot: dataRoot).reviewSilence()
@@ -536,6 +589,7 @@ extension NativeCognitionRuntime: AttentionIntake {
         let rest = try await restReading(at: at)
         try Task.checkCancellation()
         guard !isAdmissionClosed else { return "The mind is closing." }
+        guard Self.innerLifeIsOn(defaults: preferenceDefaults) else { return "My inner life is off." }
         try await note(Attention.nightKind, subject: "night", row: [
             "happenings": .array(attended.happeningIDs.map { .string($0) }), "rest": rest,
             "rule": .string(attended.happenings.contains { $0.happening?.kind == .body } ? "body" : "weigh")])
@@ -543,10 +597,10 @@ extension NativeCognitionRuntime: AttentionIntake {
     }
 
 
-    func feltReading(touch: CareTouchReading, node: String, door: String, mode: String, at: Date) async throws -> JSONValue {
+    func feltReading(touch: CareTouchReading, heard: String?, care: UUID?, mode: String, at: Date) async throws -> JSONValue {
         var felt: [String: JSONValue] = ["mode": .string(mode)]
         switch touch {
-        case .touches(let care, let standout, let bar, let charge, let crossed):
+        case .touches(let care, let standout, let bar, let charge, let crossed, let answers):
             var reading: [String: JSONValue] = ["care": .string(care.about), "id": .string(care.id.uuidString),
                 "standout": standout.map(JSONValue.double) ?? .null, "bar": .double(bar), "charge": .double(charge),
                 "depth": .string(care.depth.rawValue), "seed": .bool(care.origin == .seed)]
@@ -555,16 +609,18 @@ extension NativeCognitionRuntime: AttentionIntake {
                     "stance": .string(stance.text), "unless": .string(stance.wouldChangeMind),
                     "standout": .double(crossed.standout), "bar": .double(crossed.bar)])
             }
+            if let answers {
+                reading["answers"] = .object(["id": .string(answers.care.id.uuidString), "care": .string(answers.care.about),
+                    "question": .string(answers.question), "standout": .double(answers.standout), "bar": .double(answers.bar)])
+            }
+            if let heard { reading["heard"] = .string(heard) }
             felt["touch"] = .object(reading)
         case .unavailable(let why): throw PersistenceCoreError.ioFailure("Care matching is unavailable: " + why)
+        case .off: felt["touch"] = .object(["unavailable": .string("Embeddings are switched off.")])
         case .none: felt["touch"] = .null
         }
-        let thoughts = try await Attention.thoughtEvidence(kind: node, through: door, dataRoot: dataRoot, now: at).thoughts
-        let faded: (Experience) -> Double = { thought in
-            NativeTimestampFormat.parseISO8601(thought.at).map { pow(0.5, max(0, at.timeIntervalSince($0)) / 86_400) } ?? 1
-        }
-        let hits = thoughts.filter { $0.outcome?.thought?.hadEffect == true || Thought.movedCare($0.claims) }.reduce(0) { $0 + faded($1) }
-        felt["yield"] = .object(["hits": .double(hits), "tries": .double(thoughts.reduce(0) { $0 + faded($1) })])
+        let use = try await self.use(of: care)
+        felt["yield"] = .object(["hits": .int(Int64(use.stood)), "tries": .int(Int64(use.stood + use.passed))])
         felt["presence"] = .string(PersonPresence.read(dataRoot: dataRoot, now: at).line)
         let quiet = try TurnQuietHoursWindow.checkedRead(dataRoot: dataRoot)
         felt["quiet"] = .bool(quiet?.contains(hour: Calendar.current.component(.hour, from: at)) == true)
@@ -587,14 +643,14 @@ extension NativeCognitionRuntime: AttentionIntake {
         do { seed = try await TurnWeigh.seedWeigh(dataRoot: dataRoot) } catch { seed = "The seed's weigh could not be read: " + error.localizedDescription }
         Attention.post(Happening(.body, subject: "turn", door: "stem", who: "self",
             words: "New organ to grow: weigh(h, felt), the worth to you of what nobody asked about; until your turn program has it, the world waits. "
-                + "ability.read {id:\"turn\"} shows the seed's beside yours; ability.save {id:\"turn\", edits, why} grows yours.",
+                + "ability.read {id:\"turn\",function:\"weigh\"} shows both bodies; ability.save {id:\"turn\", edits, why} grows yours.",
             once: "organ:weigh:" + program, shows: seed), dataRoot: dataRoot)
     }
 
     func tellWeighFailed(_ program: String, why: String) {
         attentionLog("weigh failed in turn program %@: %@", String(program.prefix(12)), why)
         Attention.post(Happening(.body, subject: "turn", door: "stem", who: "self",
-            words: "Your weigh(h, felt) did not return a worth, so what nobody asked about waits until it does. ability.read {id:\"turn\"} shows yours "
+            words: "Your weigh(h, felt) did not return a worth, so what nobody asked about waits until it does. ability.read {id:\"turn\",function:\"weigh\"} shows yours "
                 + "beside the seed's; ability.save {id:\"turn\", edits, why} mends it.",
             once: "organ:weigh-failed:" + program, shows: why), dataRoot: dataRoot)
     }
@@ -604,16 +660,8 @@ extension NativeCognitionRuntime: AttentionIntake {
             row: Data(try JSONValue.object(row).serialize(pretty: false).utf8), dataRoot: dataRoot)
     }
 
-    private func attentionFailed(_ operation: String, subject: String, error: Error) {
+    func attentionFailed(_ operation: String, subject: String, error: Error) {
         attentionLog("Attention %@ for %@ is unfinished: %@", operation, subject, error.localizedDescription)
-        RepairOwed.owe(dataRoot, id: "attention:" + operation + ":" + subject, kind: .act,
-            operation: "attention." + operation + ":" + subject, owner: subject, words: error.localizedDescription,
-            lever: "Repair the named attention source or record; its unfinished input remains owed.")
-    }
-
-    private func attentionSucceeded(_ operation: String, subject: String) {
-        RepairOwed.settle(dataRoot, operation: "attention." + operation + ":" + subject,
-            evidence: .init(source: "attention", id: subject))
     }
 
     nonisolated func attentionLog(_ format: String, _ arguments: CVarArg...) {

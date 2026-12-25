@@ -2,14 +2,13 @@ import AppKit
 import NativeAgentShared
 import SwiftUI
 
-// Blueprint: | `TranscriptTurnLine+Row.swift` | The turn line's one row at the transcript's type: the agent's living mark, words that slide in place and say "No movement" once the turn stalls, when the elapsed time leaves, the trail of finished steps, the running step's glimpse, the opener and Stop; words and Stop keep their room as the row narrows |
+// Blueprint: | `TranscriptTurnLine+Row.swift` | The turn line's one row at the transcript's type: the agent's living mark, words that slide in place and say "No movement" once the turn stalls, when the elapsed time leaves, the trail of finished steps, the running step's glimpse, and the opener; words keep their room as the row narrows |
 
 struct TranscriptTurnLineRow: View {
     let reading: TranscriptTurnLineReading
     let session: String
     let scale: CGFloat
     @Binding var opened: Int?
-    @Environment(AppModel.self) private var appModel
     @Environment(\.chatStage) private var chatStage
     private var active: Bool { chatStage.shown }
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -34,17 +33,17 @@ struct TranscriptTurnLineRow: View {
         return ViewThatFits(in: .horizontal) {
             layout(at: instant, line: line, floor: floor) {
                 meta(at: instant)
-                TranscriptTurnTrail(marks: reading.trail, hidden: reading.trailHidden, condensed: false)
+                TranscriptTurnTrail(reading: reading, condensed: false)
                 TranscriptTurnGlimpse(session: session, height: max(12, line - 4))
             }
             layout(at: instant, line: line, floor: floor) {
                 meta(at: instant)
-                TranscriptTurnTrail(marks: reading.trail, hidden: reading.trailHidden, condensed: true)
+                TranscriptTurnTrail(reading: reading, condensed: true)
                 TranscriptTurnGlimpse(session: session, height: max(12, line - 4))
             }
             layout(at: instant, line: line, floor: floor) {
                 meta(at: instant)
-                TranscriptTurnTrail(marks: reading.trail, hidden: reading.trailHidden, condensed: true)
+                TranscriptTurnTrail(reading: reading, condensed: true)
             }
             layout(at: instant, line: line, floor: floor) {
                 meta(at: instant)
@@ -65,7 +64,6 @@ struct TranscriptTurnLineRow: View {
                 .layoutPriority(1)
             extras()
             opener(line: line)
-            stop(line: line)
         }
     }
 
@@ -77,6 +75,7 @@ struct TranscriptTurnLineRow: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .rotationEffect(.degrees(opened == nil ? 0 : 90))
+                    .flipsForRightToLeftLayoutDirection(true)
                     .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: opened == nil)
                     .frame(width: Self.openerWidth, height: line)
             }
@@ -95,24 +94,6 @@ struct TranscriptTurnLineRow: View {
         min(0, (line - NativeAgentShellLayout.controlHeight) / 2)
     }
 
-    private func stop(line: CGFloat) -> some View {
-        let turn = reading.turnID
-        return Button { appModel.stopTurn(turn, in: session) } label: {
-            Text("Stop")
-                .fontWeight(.semibold)
-                .frame(minHeight: line)
-        }
-        .buttonStyle(.shellPlain)
-        .padding(.horizontal, -ShellPlainButtonStyle.wordPad)
-        .padding(.vertical, Self.controlTrim(line))
-        .disabled(reading.stopping)
-        .fixedSize()
-        .help(reading.stopping ? "Stop already asked" : "Stop what I am doing")
-        .accessibilityLabel("Stop this turn")
-        .accessibilityIdentifier("chat.turn.stop")
-        .ownControl(active ? .stop : nil)
-    }
-
     private var swap: AnyTransition {
         reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .bottom).combined(with: .opacity),
                                               removal: .move(edge: .top).combined(with: .opacity))
@@ -121,7 +102,7 @@ struct TranscriptTurnLineRow: View {
     private func words(at instant: Date) -> some View {
         let doing = reading.doing(at: instant)
         let said = reading.words(at: instant)
-        let after = [reading.count, reading.aside].compactMap { $0 }.joined(separator: " · ")
+        let after = reading.aside ?? ""
         return ZStack(alignment: .leading) {
             Text("\(Text(doing).foregroundStyle(ShellInk.text))\(Text(after.isEmpty ? "" : " · " + after).foregroundStyle(ShellInk.quiet))")
                 .font(TranscriptTurnType.font(TranscriptLook.Mac.bodySize, scale: scale))
@@ -136,6 +117,7 @@ struct TranscriptTurnLineRow: View {
         .help(said)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(said)
+        .modifier(TranscriptStepOpens(link: reading.opens))
     }
 
     @ViewBuilder
@@ -153,12 +135,11 @@ struct TranscriptTurnLineRow: View {
 }
 
 private struct TranscriptTurnTrail: View {
-    let marks: [TranscriptTurnLineReading.Mark]
-    let hidden: Int
+    let reading: TranscriptTurnLineReading
     let condensed: Bool
 
     var body: some View {
-        if !marks.isEmpty {
+        if !reading.trail.isEmpty {
             Group {
                 if condensed {
                     Text(summary)
@@ -166,13 +147,13 @@ private struct TranscriptTurnTrail: View {
                         .monospacedDigit()
                 } else {
                     HStack(spacing: NativeAgentSpacing.xs) {
-                        if hidden > 0 {
-                            Text("+\(hidden)")
+                        if reading.trailHidden > 0 {
+                            Text("+\(reading.trailHidden)")
                                 .foregroundStyle(ShellInk.quiet)
                                 .monospacedDigit()
                         }
-                        ForEach(marks) { mark in
-                            shape(mark.kind)
+                        ForEach(reading.trail) { mark in
+                            shape(mark.outcome)
                                 .frame(width: 6, height: 6)
                         }
                     }
@@ -181,35 +162,23 @@ private struct TranscriptTurnTrail: View {
             .lineLimit(1)
             .fixedSize()
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(spoken)
+            .accessibilityLabel(reading.trailSpoken)
         }
     }
 
     private var summary: String {
-        let total = marks.count + hidden
-        let filled = marks.filter { $0.kind == .ok }.count + hidden
-        let planned = marks.contains { $0.kind == .pending || $0.kind == .doing || $0.kind == .dropped }
-        return planned ? "\(filled)/\(total)" : "\(total) " + (total == 1 ? "step" : "steps")
+        let total = reading.trail.count + reading.trailHidden
+        return "\(total) " + (total == 1 ? "step" : "steps")
     }
 
     @ViewBuilder
-    private func shape(_ kind: TranscriptTurnLineReading.Mark.Kind) -> some View {
+    private func shape(_ kind: TurnFace.Step.Outcome?) -> some View {
         switch kind {
-        case .ok: Circle().fill(ShellInk.quiet)
-        case .doing: Circle().fill(ShellInk.text)
-        case .pending: Circle().strokeBorder(ShellInk.faint, lineWidth: 1)
-        case .refused: Circle().strokeBorder(ShellInk.quiet, lineWidth: 1.2)
-        case .failed: TranscriptTurnCross().stroke(ShellInk.quiet, style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
-        case .unconfirmed, .dropped: Capsule().fill(ShellInk.faint).frame(height: 1.5)
+        case .ok?: Circle().fill(ShellInk.quiet)
+        case .refused?: Circle().strokeBorder(ShellInk.quiet, lineWidth: 1.2)
+        case .failed?: TranscriptTurnCross().stroke(ShellInk.quiet, style: StrokeStyle(lineWidth: 1.3, lineCap: .round))
+        case nil: Capsule().fill(ShellInk.faint).frame(height: 1.5)
         }
-    }
-
-    private var spoken: String {
-        let count = { (kind: TranscriptTurnLineReading.Mark.Kind) in marks.filter { $0.kind == kind }.count }
-        let parts = [("done", count(.ok) + hidden), ("refused", count(.refused)), ("failed", count(.failed)),
-                     ("unconfirmed", count(.unconfirmed)), ("doing", count(.doing)), ("to do", count(.pending)),
-                     ("dropped", count(.dropped))]
-        return parts.filter { $0.1 > 0 }.map { "\($0.1) \($0.0)" }.joined(separator: ", ")
     }
 }
 
@@ -249,7 +218,7 @@ private struct TranscriptTurnGlimpse: View {
                     TurnPreviewImage(data: data, caption: preview.caption)
                         .aspectRatio(contentMode: .fit)
                         .frame(maxWidth: 480, maxHeight: 300)
-                        .clipShape(RoundedRectangle(cornerRadius: NativeAgentRadius.card, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: NativeAgentRadius.inline, style: .continuous))
                         .padding(NativeAgentSpacing.sm)
                 }
                 .help(preview.caption)

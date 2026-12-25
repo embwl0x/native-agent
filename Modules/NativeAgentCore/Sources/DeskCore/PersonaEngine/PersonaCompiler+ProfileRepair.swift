@@ -21,22 +21,20 @@ extension PersonaCompiler {
             do {
                 _ = try configuredNames(dataRoot: dataRoot)
                 try checkIdentity(url)
-                return .object(["status": .string("ok"), "effects": .string("none"),
-                    "detail": .string("The saved profile and configured names read cleanly.")])
             } catch {
                 let archive = try DurableFiles.preserveDamagedFile(at: url)
                 do {
                     _ = try configuredNames(dataRoot: dataRoot)
                     try checkIdentity(url)
-                    return .object(["status": .string("ok"), "effects": .string("occurred"),
-                        "preserved": .string(archive.path), "detail": .string("The saved profile now reads cleanly.")])
                 } catch {
                     return .object(["status": .string("refused"), "effects": .string("occurred"),
                         "preserved": .string(archive.path), "detail": .string("""
-                            The profile still cannot be read: \(error.localizedDescription). Recovering it needs authoritative profile content. The user +                            can choose a verified backup in Trust → Advanced → Backups. The live profile bytes are intact.
+                            The profile still cannot be read: \(error.localizedDescription). Recovering it needs authoritative profile content. The user can go back to a copy from before this in Trust → Your data → Copies of me. The live profile bytes are intact.
                             """)])
                 }
+                return try RepairAnswer(detail: "The saved profile now reads cleanly.", preserved: archive.path).told(wrote: true)
             }
+            return try RepairAnswer(detail: "The saved profile and configured names read cleanly.").told(wrote: false)
         }
     }
 }

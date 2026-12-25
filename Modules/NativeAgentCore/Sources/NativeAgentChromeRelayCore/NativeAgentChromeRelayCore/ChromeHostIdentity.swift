@@ -101,7 +101,6 @@ public enum ChromeHostIdentity {
         "company.thebrowser.Browser": "HQ6RZL8FMF",
     ]
 
-    public static var browserSigningIdentifiers: [String] { browserSigningTeams.keys.sorted() }
 
     public static func executablePath(ofProcess pid: pid_t) -> String? {
         guard pid > 0 else { return nil }
@@ -203,7 +202,7 @@ public enum ChromeHostIdentity {
             now: Date = Date()
         ) -> Bool {
             guard let bundleIdentifier,
-                  ChromeHostIdentity.browserSigningIdentifiers.contains(bundleIdentifier),
+                  ChromeHostIdentity.browserSigningTeams[bundleIdentifier] != nil,
                   let processID, processID > 0,
                   let validatedAt else { return false }
             let age = now.timeIntervalSince1970 - validatedAt

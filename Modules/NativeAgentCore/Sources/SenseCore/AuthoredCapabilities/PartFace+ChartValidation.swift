@@ -9,8 +9,8 @@ extension PartFace {
             + "such as reads.cpu.past[].value.percent, x one into the same list (left out, x counts the elements in order), low and "
             + "high together the band around each y; it draws at most \(Chart.pointLimit) points. " + Binder.shape
         let name = fields["name"]?.stringValue ?? ""
-        for stray in Set(fields.keys).subtracting(["name", "bind", "ink"]).sorted() {
-            faults.add(path[stray], "is not a field of a bound series, which is {name, bind:{y, x?, low?, high?}, ink?}.", teach: shape)
+        for stray in Set(fields.keys).subtracting(["name", "bind", "ink", "about"]).sorted() {
+            faults.add(path[stray], "is not a field of a bound series, which is {name, bind:{y, x?, low?, high?}, ink?, about?}.", teach: shape)
         }
         if name.isEmpty || name.count > Chart.wordLimit || name.contains(where: \.isNewline) {
             faults.add(path["name"], "is one line of at most \(Chart.wordLimit) characters.", teach: shape)
@@ -38,13 +38,14 @@ extension PartFace {
 
     static func validateFaceChart(_ block: [String: JSONValue], at path: Path, _ faults: Faults) {
         let shape = "A chart block is {kind:\"chart\", key, chart:{mark:line|bar|area|point|sector|cell, x?, y?, "
-            + "series:[{name, points:[[x, y] or [x, y, low, high]], ink?} or {name, bind:{y, x?, low?, high?}, ink?}], stack?, grid?, "
+            + "series:[{name, points:[[x, y] or [x, y, low, high]], ink?, about?} or {name, bind:{y, x?, low?, high?}, ink?, about?}], stack?, grid?, "
             + "legend?, ticks?:{x?, y?}, marks?, highlight?, link?, multiples?}}: 1–8 series with unique names, 1–512 points each, "
             + "every x a finite number or every x a label, each y a finite number, low and high a band around y (low at most high) on a "
             + "line, point or unstacked area chart, ink 1 to 12 a series' hue (not on a sector or cell chart) from the palette, highlight one series' name drawn in its "
             + "hue with every other series grey, link a name (at most \(Chart.linkLimit) characters) charts in one face share so "
             + "pointing at one shows the reading at the same x on all, multiples true to draw each series of a line or point chart "
-            + "as its own small chart on one shared y and x scale (with its references, but no callout, ticks or legend), and names, labels and axis words one line of at most 80 characters."
+            + "as its own small chart on one shared y and x scale (with its references, but no callout, ticks or legend), about one name for a series "
+            + "or {<name>: <x>} for its points, and names, labels and axis words one line of at most 80 characters."
         func bad(_ place: Path, _ words: String) { faults.add(place, words, teach: shape) }
         func words(_ value: JSONValue?) -> Bool {
             guard case .string(let text)? = value else { return false }
@@ -57,7 +58,7 @@ extension PartFace {
             default: false
             }
         }
-        for stray in Set(block.keys).subtracting(["kind", "key", "chart"]).sorted() { bad(path[stray], "is not a field of a chart block.") }
+        for stray in Set(block.keys).subtracting(["kind", "key", "about", "chart"]).sorted() { bad(path[stray], "is not a field of a chart block.") }
         guard case .object(let chart)? = block["chart"] else { return bad(path["chart"], "should be an object.") }
         let at = path["chart"]
         for stray in Set(chart.keys).subtracting(["mark", "x", "y", "series", "stack", "grid", "legend", "ticks", "marks", "highlight", "link",
@@ -86,6 +87,7 @@ extension PartFace {
                     bad(place["ink"], "is a whole number from 1 to 12: the series' hue in the palette.")
                 }
             }
+            if case .object(let fields) = entry { walkSeriesAbout(fields["about"], points: fields["points"], at: place["about"], faults) }
             if case .object(let fields) = entry, fields["bind"] != nil {
                 if mark == "sector" || mark == "cell" {
                     faults.add(place["bind"], "A \(mark) chart takes its points as given, not bound: a bind draws on a line, bar, area or point chart.")
@@ -99,7 +101,7 @@ extension PartFace {
                 bad(place, "is {name, points:[[x, y]], ink?} or {name, bind:{y, x?}, ink?}.")
                 continue
             }
-            if Set(fields.keys).subtracting(["ink"]) != ["name", "points"] { bad(place, "holds exactly name and points, or name and bind, and ink if it picks one.") }
+            if Set(fields.keys).subtracting(["ink", "about"]) != ["name", "points"] { bad(place, "holds exactly name and points, or name and bind, and ink if it picks one.") }
             if !words(fields["name"]) {
                 bad(place["name"], "is one line of at most 80 characters.")
             } else if let name = fields["name"]?.stringValue, !names.insert(name).inserted {
@@ -215,7 +217,7 @@ extension PartFace {
             return faults.add(at["marks"], "A \(mark) chart takes no marks: a reference line or band lies on an axis of numbers, "
                 + "which a line, bar, area or point chart has.")
         }
-        let references = "A chart's marks holds at most \(Chart.referenceLimit) references: {y, label?, tone?} a line across at y, {from, to, label?, tone?} "
+        let references = "A chart's marks holds at most \(Chart.referenceLimit) references, each with about? too: {y, label?, tone?} a line across at y, {from, to, label?, tone?} "
             + "a band between two y values, {x, label?, tone?} a line up at x, {span:[x, x], label?, tone?} a shaded range between two "
             + "x values, {at:[x, y], label, tone?} a callout with its words at that point (each x a number or a label, as the chart's x "
             + "is); tone is " + Chart.tones.joined(separator: ", ") + "."
@@ -234,7 +236,12 @@ extension PartFace {
             if let tone = fields["tone"], !Chart.tones.contains(tone.stringValue ?? "") {
                 faults.add(place["tone"], "is a tone it does not take.", teach: references)
             }
-            let placed = Set(fields.keys).subtracting(["label", "tone"])
+            let placed = Set(fields.keys).subtracting(["label", "tone", "about", "control"])
+            if let control = fields["control"], control.stringValue?.isEmpty != false ||
+                !(placed == ["y"] || (placed == ["x"] && number(fields["x"]))) {
+                faults.add(place["control"], "Only a numeric x or y line takes control, the row id of its slider.", teach: references)
+            }
+            walkAbout(fields["about"], at: place["about"], faults)
             guard placed == ["y"] || placed == ["from", "to"] || placed == ["x"] || placed == ["span"] || placed == ["at"] else {
                 faults.add(place, "is one of five shapes.", teach: references)
                 continue

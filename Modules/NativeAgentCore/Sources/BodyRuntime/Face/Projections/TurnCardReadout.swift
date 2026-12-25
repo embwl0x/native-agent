@@ -5,10 +5,9 @@ import NativeAgentCore
 // Blueprint: | `TurnCardReadout.swift` | `TurnCardReadout`; Off-main lifecycle and canonical approval projection |
 
 public enum TurnCardReadout {
-    public static func movement(for state: MacChatTurnLifecycleState, runID: String?) -> TurnSessionsFace.Movement? {
+    public static func movement(for state: MacChatTurnLifecycleState, runID: String?, title: String?) -> TurnSessionsFace.Movement? {
         let turn = state.presentation
         guard !turn.isTerminal else { return nil }
-        let thinking = turn.streamedTextLength > 0 ? "Writing the reply" : "Thinking"
         let line: String
         let moving: Bool
         if state.cancellationRequestedAt != nil {
@@ -23,10 +22,10 @@ public enum TurnCardReadout {
         } else {
             switch turn.phase {
             case .tool, .delegation:
-                line = turn.lastCallName.map { ToolActivityPresentation.progress($0) } ?? thinking
+                line = turn.lastCallName.map { ToolActivityPresentation.progress($0) } ?? turn.words
                 moving = true
             case .acknowledged, .working:
-                line = thinking
+                line = turn.words
                 moving = true
             case .waiting: line = "Waiting"; moving = false
             case .retrying: line = "Retrying"; moving = true
@@ -35,12 +34,10 @@ public enum TurnCardReadout {
             case .completed, .failed, .canceled, .outcomeUnknown, .waitingOnPerson: return nil
             }
         }
-        return .init(identity: state.identity, runID: runID, line: line, isMoving: moving)
+        return .init(identity: state.identity, runID: runID, title: title, line: line, isMoving: moving)
     }
 
-    public static func isVisible(_ state: MacChatTurnLifecycleState?, sessionId: String) -> Bool {
-        guard let state, !sessionId.isEmpty,
-              state.identity.sessionId == sessionId else { return false }
+    private static func isVisible(_ state: MacChatTurnLifecycleState) -> Bool {
         if state.replyTextSettled { return false }
         switch state.presentation.phase {
         case .completed, .failed, .canceled:
@@ -49,18 +46,6 @@ public enum TurnCardReadout {
              .waiting, .blocked, .stalled, .outcomeUnknown, .waitingOnPerson:
             return true
         }
-    }
-
-    public static func isVisible(
-        _ state: MacChatTurnLifecycleState?,
-        sessionId: String,
-        approvals: [ApprovalRecord],
-        parseTimestamp: (String) -> Date?
-    ) -> Bool {
-        if isVisible(state, sessionId: sessionId) { return true }
-        guard let state, !sessionId.isEmpty,
-              state.identity.sessionId == sessionId else { return false }
-        return approval(for: state, approvals: approvals, parseTimestamp: parseTimestamp)?.keepsCardVisible == true
     }
 
     public static func approval(
@@ -83,25 +68,14 @@ public enum TurnCardReadout {
         return .completed
     }
 
-    public static func phase(
-        of state: MacChatTurnLifecycleState,
-        approvals: [ApprovalRecord],
-        parseTimestamp: (String) -> Date?
-    ) -> TurnPresentationPhase {
-        phase(of: state, approval: approval(for: state, approvals: approvals, parseTimestamp: parseTimestamp))
-    }
-
-    public static func card(
+    static func card(
         for state: MacChatTurnLifecycleState?,
         sessionId: String,
         personaName: String,
-        approvals: [ApprovalRecord] = [],
-        parseTimestamp: (String) -> Date?
+        approval: MacChatTurnCardApproval?
     ) -> MacChatTurnCardModel? {
-        guard let state,
-              isVisible(state, sessionId: sessionId, approvals: approvals, parseTimestamp: parseTimestamp) else { return nil }
-
-        let approval = approval(for: state, approvals: approvals, parseTimestamp: parseTimestamp)
+        guard let state, !sessionId.isEmpty, state.identity.sessionId == sessionId,
+              isVisible(state) || approval?.keepsCardVisible == true else { return nil }
         let presentation = state.presentation
         let isTerminal = presentation.isTerminal
         let phase = Self.phase(of: state, approval: approval)
@@ -117,6 +91,7 @@ public enum TurnCardReadout {
         let plain = !isTerminal && ownedApproval == nil && !cancellationPending && running == nil
             && presentation.currentAction == nil && writing == nil
             && (phase == .acknowledged || phase == .working)
+        let progress = running?.title ?? running?.detail ?? writing?.detail
         return MacChatTurnCardModel(
             identity: state.identity,
             phase: phase,
@@ -127,8 +102,7 @@ public enum TurnCardReadout {
                 cancellationPending: cancellationPending
             ) : "\(who(personaName)) is working"),
             detail: cancellationPending ? "Waiting for this response to stop."
-                : ownedApproval.map(approvalDetail(for:)) ?? running?.detail
-                    ?? writing?.line ?? detail(phase: phase, currentAction: presentation.currentAction),
+                : ownedApproval.map(approvalDetail(for:)) ?? progress ?? detail(phase: phase, currentAction: presentation.currentAction),
             delegateName: presentation.delegateName,
             tone: ownedApproval.map(tone(forApproval:)) ?? (running == nil ? tone(for: phase) : .working),
             symbolName: ownedApproval.map(symbolName(forApproval:)) ?? symbolName(for: running == nil ? phase : .tool),
@@ -146,7 +120,8 @@ public enum TurnCardReadout {
             thinkingSince: plain && presentation.streamedTextLength == 0 ? presentation.startedAt : nil,
             thoughtFor: plain && presentation.streamedTextLength > 0
                 ? presentation.firstReplyAt.map { $0.timeIntervalSince(presentation.startedAt) } : nil,
-            longStepTitle: running.map { _ in "\(who(personaName)) is still on it" }
+            longStepTitle: running.map { _ in "\(who(personaName)) is still on it" },
+            opens: presentation.opens
         )
     }
 
@@ -168,17 +143,17 @@ public enum TurnCardReadout {
         switch approval.outcome {
         case .pending:
             if let reason = approval.reason {
-                return "\(reason) \u{2014} the tool has not run."
+                return "I haven't done this yet. \(reason)"
             }
-            return "This tool has not run. It is waiting for your decision."
+            return "I'm waiting for your decision. I haven't done this yet."
         case .approved:
-            return "You approved this. It runs through the usual safety checks."
+            return "You approved this. The usual safety checks still apply."
         case .denied:
-            return "You declined this. The tool did not run."
+            return "You declined, so I didn't do this."
         case .expired:
-            return "This request ended before anyone decided. The tool did not run."
+            return "The request ended before anyone decided. I didn't do this."
         case .unresolved:
-            return "This request settled without a readable decision. Whether the tool ran cannot be proven from here."
+            return "I can't tell what you decided or whether this happened."
         }
     }
 
@@ -226,7 +201,7 @@ public enum TurnCardReadout {
         case .working:
             return "\(who) is working\u{2026}"
         case .tool:
-            return "\(who) is using a tool"
+            return "\(who) is working"
         case .delegation:
             if let delegateName, !delegateName.isEmpty {
                 return "\(who) is working with \(delegateName)"
@@ -243,9 +218,9 @@ public enum TurnCardReadout {
         case .completed:
             return "Done"
         case .failed:
-            return "This turn failed"
+            return "I couldn't finish"
         case .canceled:
-            return "This turn was stopped"
+            return "Stopped"
         case .outcomeUnknown:
             return "Not sure that finished."
         case .waitingOnPerson:
@@ -263,7 +238,7 @@ public enum TurnCardReadout {
         if let action, !action.isEmpty { return action }
         switch phase {
         case .stalled:
-            return "Nothing has moved for a while. This is an observation, not a verdict \u{2014} it clears on the next sign of work."
+            return "I haven't seen progress for a while. I'll update you when that changes."
         case .outcomeUnknown:
             return "This reply did not finish before the app restarted."
         case .waitingOnPerson:

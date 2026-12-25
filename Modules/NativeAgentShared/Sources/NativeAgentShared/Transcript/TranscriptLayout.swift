@@ -10,10 +10,10 @@ public typealias TranscriptColor = UIColor
 public typealias TranscriptFont = UIFont
 #endif
 
-// Blueprint: | `TranscriptLayout.swift` | `TranscriptParagraph`, `TranscriptFragment`, `TranscriptFoldFragment`, `TranscriptLayoutDelegate`, `TranscriptAttachment`, `TranscriptShapes`: paragraph kinds and gaps, fragment and bubble geometry, inline code's ground, the fold chevron in its headline's ink, fold hiding, attachment room and decoration shapes for Mac and phone |
+// Blueprint: | `TranscriptLayout.swift` | `TranscriptParagraph`, `TranscriptFragment`, `TranscriptFoldFragment`, `TranscriptLayoutDelegate`, `TranscriptAttachment`, `TranscriptShapes`: paragraph kinds and gaps, fragment and bubble geometry, inline code's ground, the fold chevron in its headline's ink, fold hiding, an attachment with nothing left hidden with its gap, attachment room and decoration shapes for Mac and phone |
 
 public enum TranscriptParagraph: String {
-    case user, reply, heading, quote, listItem, code, foldHeadline, foldDetail, gap, attachment
+    case user, reply, heading, quote, listItem, code, foldHeadline, foldDetail, gap, hand, change, attachment
 
     public init(_ kind: TranscriptBlock.Kind) {
         switch kind {
@@ -26,6 +26,8 @@ public enum TranscriptParagraph: String {
         case .foldHeadline: self = .foldHeadline
         case .foldDetail: self = .foldDetail
         case .gap: self = .gap
+        case .hand: self = .hand
+        case .change: self = .change
         case .attachment: self = .attachment
         }
     }
@@ -48,28 +50,38 @@ open class TranscriptFragment: NSTextLayoutFragment {
 
     open override var topMargin: CGFloat { topGap }
 
-    public final var inkRect: CGRect {
-        var rect = CGRect.null
-        for line in textLineFragments {
-            let text = line.attributedString.string as NSString
-            let range = line.characterRange
-            var end = range.upperBound
-            while end > range.lowerBound, let scalar = UnicodeScalar(text.character(at: end - 1)),
-                  CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar == "\u{2028}" { end -= 1 }
-            guard end > range.lowerBound else { continue }
-            let origin = line.typographicBounds.origin
-            let start = origin.x + line.locationForCharacter(at: range.lowerBound).x
-            let finish = origin.x + line.locationForCharacter(at: end).x
-            rect = rect.union(CGRect(x: start, y: line.typographicBounds.minY, width: max(0, finish - start),
-                                     height: line.typographicBounds.height))
-        }
-        return rect
+    private final lazy var edges = (self.paragraphAttributes[TranscriptKey.bubbleEdges] as? NSNumber)?.intValue ?? 3
+    public final var beginsBubble: Bool { edges & 1 != 0 }
+    public final var endsBubble: Bool { edges & 2 != 0 }
+
+    final var readsFromRight: Bool {
+        (paragraphAttributes[.paragraphStyle] as? NSParagraphStyle)?.baseWritingDirection == .rightToLeft
     }
 
-    public final func paddedInkRect(horizontal: CGFloat, vertical: CGFloat) -> CGRect {
-        let ink = inkRect
-        guard !ink.isNull else { return .zero }
-        return ink.insetBy(dx: -horizontal, dy: -vertical)
+    public final func bubbleLabelX(_ rect: CGRect, width: CGFloat) -> CGFloat {
+        TranscriptDirection.rightToLeft ? rect.minX : rect.maxX - width
+    }
+
+    public final func bubble(horizontal: CGFloat, vertical: CGFloat) -> CGRect {
+        guard let style = paragraphAttributes[.paragraphStyle] as? NSParagraphStyle,
+              let first = textLineFragments.first, let last = textLineFragments.last else { return .zero }
+        let left = readsFromRight ? -style.tailIndent : style.firstLineHeadIndent
+        let width = containerWidth - style.firstLineHeadIndent + style.tailIndent
+        let top = beginsBubble ? first.typographicBounds.minY - vertical : 0
+        let bottom = endsBubble ? last.typographicBounds.maxY + vertical : layoutFragmentFrame.height
+        return CGRect(x: left - layoutFragmentFrame.minX - horizontal, y: top,
+                      width: width + 2 * horizontal, height: bottom - top)
+    }
+
+    public final func fillBubble(_ rect: CGRect, color: TranscriptColor, stroke: TranscriptColor?, at point: CGPoint,
+                                 in context: CGContext, shape: (CGRect) -> CGPath) {
+        context.saveGState()
+        let above: CGFloat = beginsBubble ? 1 : 0
+        let below: CGFloat = endsBubble ? 1 : 0
+        context.clip(to: CGRect(x: point.x + rect.minX - 1, y: point.y + rect.minY - above,
+                                width: rect.width + 2, height: rect.height + above + below))
+        fillBackground(rect, color: color, stroke: stroke, at: point, in: context, shape: shape)
+        context.restoreGState()
     }
 
     public final var textStartX: CGFloat? {
@@ -213,12 +225,14 @@ public final class TranscriptFoldFragment: TranscriptFragment {
     public var isOpen = false
 
     private var chevronRect: CGRect {
-        guard let line = textLineFragments.first, let start = textStartX,
+        guard let line = textLineFragments.first, let style = paragraphAttributes[.paragraphStyle] as? NSParagraphStyle,
               let font = paragraphAttributes[.font] as? TranscriptFont else { return .zero }
-        let side = min((font.capHeight * 0.85).rounded(), (start / 1.75).rounded(.down))
+        let inset = style.firstLineHeadIndent
+        let side = min((font.capHeight * 0.85).rounded(), (inset / 1.75).rounded(.down))
         guard side > 0 else { return .zero }
         let middle = line.typographicBounds.minY + line.glyphOrigin.y - font.capHeight / 2
-        return CGRect(x: start - side * 1.75, y: middle - side / 2, width: side, height: side)
+        let x = readsFromRight ? containerWidth - inset + side * 0.75 : inset - side * 1.75
+        return CGRect(x: x - layoutFragmentFrame.minX, y: middle - side / 2, width: side, height: side)
     }
 
     private var chevron: CGPath {
@@ -230,9 +244,10 @@ public final class TranscriptFoldFragment: TranscriptFragment {
             path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY - tip))
             path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + inset))
         } else {
-            path.move(to: CGPoint(x: rect.minX + inset, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX - tip, y: rect.midY))
-            path.addLine(to: CGPoint(x: rect.minX + inset, y: rect.maxY))
+            let back = readsFromRight ? rect.maxX - inset : rect.minX + inset
+            path.move(to: CGPoint(x: back, y: rect.minY))
+            path.addLine(to: CGPoint(x: readsFromRight ? rect.minX + tip : rect.maxX - tip, y: rect.midY))
+            path.addLine(to: CGPoint(x: back, y: rect.maxY))
         }
         return path
     }
@@ -260,6 +275,7 @@ public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDeleg
     public typealias Make = (NSTextElement, NSTextRange?) -> NSTextLayoutFragment
 
     public var openFolds: Set<String> = []
+    public var vacant: Set<String> = []
     private let user: Make
     private let code: Make
 
@@ -276,12 +292,36 @@ public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDeleg
         let offset = storage.offset(from: storage.documentRange.location, to: start)
         guard offset >= 0, offset < text.length else { return true }
         if text.attribute(TranscriptKey.liveHidden, at: offset, effectiveRange: nil) as? Bool == true { return false }
+        if !vacant.isEmpty, let id = text.attribute(TranscriptKey.blockID, at: offset, effectiveRange: nil) as? String, vacant.contains(id) { return false }
         guard let group = text.attribute(TranscriptKey.foldGroup, at: offset, effectiveRange: nil) as? String else { return true }
         return openFolds.contains(group)
     }
 
     public func textLayoutManager(_ textLayoutManager: NSTextLayoutManager, textLayoutFragmentFor location: any NSTextLocation,
                                   in textElement: NSTextElement) -> NSTextLayoutFragment {
+        let made = fragment(textElement)
+        if !vacant.isEmpty, let fragment = made as? TranscriptFragment, let start = textElement.elementRange?.location,
+           let storage = textLayoutManager.textContentManager as? NSTextContentStorage {
+            fragment.topGap = max(fragment.topGap, vacantGap(before: start, in: storage))
+        }
+        return made
+    }
+
+    private func vacantGap(before start: any NSTextLocation, in storage: NSTextContentStorage) -> CGFloat {
+        guard let text = storage.textStorage else { return 0 }
+        var gap: CGFloat = 0
+        var end = min(storage.offset(from: storage.documentRange.location, to: start), text.length)
+        while end > 0 {
+            let above = text.mutableString.paragraphRange(for: NSRange(location: end - 1, length: 0)).location
+            let attributes = text.attributes(at: above, effectiveRange: nil)
+            guard let id = attributes[TranscriptKey.blockID] as? String, vacant.contains(id) else { break }
+            gap = max(gap, (attributes[TranscriptKey.topGap] as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0)
+            end = above
+        }
+        return gap
+    }
+
+    private func fragment(_ textElement: NSTextElement) -> NSTextLayoutFragment {
         let range = textElement.elementRange
         guard let paragraph = textElement as? NSTextParagraph, let kind = TranscriptParagraph.of(paragraph) else {
             return TranscriptFragment(textElement: textElement, range: range)
@@ -297,7 +337,9 @@ public final class TranscriptLayoutDelegate: NSObject, NSTextContentStorageDeleg
                 fragment.isOpen = openFolds.contains(group)
             }
             return fragment
-        case .reply, .heading, .quote, .listItem, .foldDetail, .gap, .attachment:
+        case .quote:
+            return TranscriptQuoteFragment(textElement: textElement, range: range)
+        case .reply, .heading, .listItem, .foldDetail, .gap, .hand, .change, .attachment:
             return TranscriptFragment(textElement: textElement, range: range)
         }
     }

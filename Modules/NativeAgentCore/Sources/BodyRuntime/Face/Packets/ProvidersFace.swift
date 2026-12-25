@@ -5,87 +5,88 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `ProvidersFace.swift` | Checked provider pages and native group, sign-in and CLI-consent acts |
+// Blueprint: | `ProvidersFace.swift` | Providers' one part: accounts and their dated usage first, the model groups (each distinct problem, and what a held account waits on, said once, on Model), every account in name order whatever its state, the model list (with its refresh and Cancel when the accounts cannot be read); and native group, sign-in and CLI-consent acts |
 
 extension ProvidersFacade {
-    func faceRead(on pages: PartFaces) -> PartFaces.Read {
+    nonisolated static let telegramNotice = "providers.telegramUsesChat"
+
+    func facePart(on pages: PartFaces) -> PartFaces.PagePart {
         facePages = pages
-        return { [weak self] in
+        return .init("models", "Models", in: "models", nil, notifications: [PlanUse.DidChange.name], renew: { [weak self] in
+            _ = await self?.refreshSettings(refreshCatalog: true) { error, _ in error.localizedDescription }
+        }) { [weak self] in
             guard let self else { throw PartCallError(code: "providers_closed", message: "Providers closed. Open it again.") }
-            return await self.readFace()
+            return try await self.faceSections()
         }
     }
 
     func refreshFace() {
-        Task { [weak facePages] in await facePages?.refresh(page: "providers") }
+        Task { [weak facePages] in await facePages?.changed(page: "providers") }
     }
 
-    @concurrent nonisolated private func readFace() async -> (face: PartFace, epoch: UInt64) {
-        let epoch = UInt64(Date().timeIntervalSince1970 * 1000)
+    @concurrent nonisolated private func faceSections() async throws -> [PartFace.Section] {
         let state = await MainActor.run {
             (settings: self.settings, error: self.settingsError, started: self.catalogRefreshStarted, probes: self.providerProbeStarts)
         }
         guard state.error == nil, let settings = state.settings else {
-            let words = state.error ?? "The accounts and routing have not been read yet. Refresh Models to read them."
-            return (PartFace(title: "Providers", line: words, sections: [
-                .init(id: "catalog", title: "Catalog", style: .values, rows: [
-                    .init(id: "models", title: "Models", detail: words,
-                          value: state.started == nil ? "Unavailable" : "Refreshing…",
-                          at: state.started.map { $0.formatted(.iso8601) }, tone: state.started == nil ? .attention : .live,
-                          actions: [catalogAction(started: state.started)])
-                ])
-            ]), epoch)
+            guard state.error != nil || state.started != nil else { throw PartFaces.StillReading() }
+            return [.init(id: "catalog", rows: [.init(id: "models", title: "Models",
+                detail: state.error.map { "I couldn't read the accounts and routing. " + $0 }, value: state.started == nil ? nil : "Refreshing…",
+                at: state.started.map { $0.formatted(.iso8601) }, tone: state.error == nil ? .live : .failed,
+                actions: [catalogAction(started: state.started), PartFaces.tryAgain("models", beside: true)])])]
         }
         let selections = faceSelections(settings)
-        let options = settings.providers.filter(\.auth_status.eligible).flatMap { account in
-            let split = ChatComposerModelGroup.splitsByVendor(account.offeredModels.map(\.id))
-            return account.offeredModels.map { model in
-                PartFace.Control.Option(id: InlineInteractionRegistry.modelOptionID(providerID: account.provider_id, modelID: model.id),
-                                        label: "\(account.shownName) · \(model.name)",
-                                        path: ChatComposerModelGroup.menuPath(account: account.shownName, modelID: model.id,
-                                                                             name: model.name, splitByVendor: split))
+        let eligible = settings.providers.filter(\.auth_status.eligible)
+        let options = eligible.flatMap { $0.modelOptions(groupByAccount: true) }
+        let plans = PlanUse.standing(at: dataRoot)
+        let together = settings.providers.contains { $0.provider_id == "openai_oauth_direct" }
+        let cli = together ? settings.providers.first { $0.provider_id == "codex" } : nil
+        let listed = settings.providers.filter { $0.provider_id != cli?.provider_id }.sorted {
+            let order = $0.shownName.localizedCaseInsensitiveCompare($1.shownName)
+            return order == .orderedSame ? $0.provider_id < $1.provider_id : order == .orderedAscending
+        }
+        var accounts = listed.flatMap { provider -> [PartFace.Row] in
+            let id = provider.provider_id
+            let signedIn = settings.oauthStatuses[ProviderInfo.accountRoute(id)]?.isSignedIn == true
+            var row: PartFace.Row = faceAccount(provider, signedIn: signedIn, started: state.probes[id])
+            var credits: PartFace.Row?
+            if let plan = plans.first(where: { $0.provider == id }) {
+                let said: [String] = [plan.words, row.detail ?? ""].filter { !$0.isEmpty }
+                row.detail = said.joined(separator: "\n")
+                if let balance = plan.balance {
+                    credits = .init(id: "plan.balance." + id, title: provider.shownName + " · Credits and resets", detail: balance)
+                }
+            } else if provider.auth_status.eligible {
+                let unknown = PlanUse.readable.contains(id) ? "I don’t have a usage reading yet." : "I can’t see the remaining allowance."
+                row.detail = [unknown, row.detail].compactMap { $0 }.joined(separator: "\n")
             }
-        }
-        var accounts: [PartFace.Row] = []
-        var unconnected: [PartFace.Row] = []
-        for provider in settings.providers.sorted(by: {
-            ($0.auth_status.eligible ? 0 : 1, $0.display_name) < ($1.auth_status.eligible ? 0 : 1, $1.display_name)
-        }) {
-            let signedIn = settings.oauthStatuses[provider.provider_id == "codex" ? "openai_oauth_direct" : provider.provider_id]?.isSignedIn == true
-            let row = faceAccount(provider, signedIn: signedIn, started: state.probes[provider.provider_id])
-            if provider.connectionRevision != "absent" || provider.auth_status.eligible || Self.holdsCredential(provider.auth_status) || signedIn {
-                accounts.append(row)
-            } else {
-                unconnected.append(row)
+            if id == "openai_oauth_direct", let cli {
+                var route: PartFace.Row = faceAccount(cli, signedIn: signedIn, started: state.probes["codex"])
+                route.title = "Codex CLI · same account"
+                route.actions = route.actions?.filter { $0.id == "provider.test" }
+                row.rows = [route]
             }
+            return [row, credits].compactMap { $0 }
         }
-        if settings.providers.isEmpty {
-            accounts.append(.init(id: "accounts-empty", title: "No accounts listed",
-                                  detail: "Refresh Models to read the account catalog.", tone: .attention))
+        let told: [PartFace.Row] = accounts.flatMap { $0.descendants }.filter { (row: PartFace.Row) in row.tone == .attention || row.tone == .failed }
+        let flagged: Set<String> = Set(told.map { $0.id })
+        if accounts.isEmpty {
+            accounts.append(.init(id: "accounts-empty", title: "No accounts listed", detail: "Refresh the model list to read them.", tone: .quiet))
         }
-        let eligible = settings.providers.contains { $0.auth_status.eligible }
-        let showGroups = !accounts.isEmpty || !settings.activeProviders.isEmpty || !settings.routing.pinnedModels.isEmpty
-            || !settings.routing.unusablePicks.isEmpty || !settings.rowSet.unsupportedStoredKeys.isEmpty
-            || settings.preferences.values.contains { !$0.reasoningEffort.isEmpty || $0.serviceTier != "default" }
         if let offer = settings.codexCLISessionOffer { accounts.append(faceCLIOffer(offer)) }
-        if eligible, !unconnected.isEmpty {
-            accounts.append(.init(id: "accounts-add", title: "Add a provider",
-                                  detail: unconnected.map(\.title).joined(separator: ", "), rows: unconnected))
-        } else { accounts += unconnected }
-        var sections: [PartFace.Section] = [.init(id: "accounts", title: eligible || settings.providers.isEmpty ? "Accounts" : "Add a provider",
-                                                  style: .list, rows: accounts)]
-        if showGroups {
-            sections += ProviderSurfaceGroups.all.map { faceGroup($0, settings: settings, selections: selections, options: options) }
+        let labels = Self.effortLabels(settings.catalog)
+        var sections: [PartFace.Section] = ProviderSurfaceGroups.all.map {
+            faceGroup($0, settings: settings, selections: selections, options: options, flagged: flagged, eligible: eligible, labels: labels)
         }
+        sections.insert(.init(id: "accounts", title: "Accounts", style: .list, rows: accounts), at: 0)
         if !settings.rowSet.unsupportedStoredKeys.isEmpty {
-            sections.append(.init(id: "routing", title: "Saved routing needs repair", style: .values, rows: [
+            sections.append(.init(id: "routing", title: "Saved routing", style: .values, rows: [
                 .init(id: "routing-repair", title: "Unrecognized activities",
                       detail: settings.rowSet.unsupportedStoredKeys.joined(separator: ", ")
                         + ". Tell me in chat to reconstruct the saved routing explicitly.", tone: .attention)
             ]))
         }
-        sections.append(.init(id: "catalog", title: "Catalog", style: .values, rows: [faceCatalog(settings, started: state.started)]))
-        return (PartFace(title: "Providers", line: faceLine(settings, selections: selections), sections: sections), epoch)
+        return sections + [.init(id: "catalog", title: "Model list", style: .values, rows: [faceCatalog(settings, started: state.started)])]
     }
 
     nonisolated func faceSelections(_ settings: ProviderSettingsSnapshot) -> [String: ProviderTurnChoice] {
@@ -114,31 +115,13 @@ extension ProvidersFacade {
         return nil
     }
 
-    nonisolated private func faceLine(_ settings: ProviderSettingsSnapshot, selections: [String: ProviderTurnChoice]) -> String {
-        guard let chat = selections["chat"], !chat.model.isEmpty else { return "Chat has no readable model and account choice." }
-        func words(_ pick: ProviderTurnChoice) -> String {
-            let account = settings.providers.first { $0.provider_id == pick.provider }?.shownName ?? pick.provider
-            let name = Self.modelsForProvider(pick.provider, providers: settings.providers).first { $0.id == pick.model }?.name
-            let shown = account.replacingOccurrences(of: " \\(OAuth[^)]*\\)", with: "", options: .regularExpression)
-            return "\(name.flatMap { $0.isEmpty ? nil : $0 } ?? pick.model) on \(shown)"
-        }
-        let overrides = [ProviderSurfaceGroups.work, ProviderSurfaceGroups.mind].compactMap { group -> String? in
-            let lead = Self.leadSurface(group, selections: selections)
-            let different = group.surfaces.contains { selections[$0] != chat }
-            guard Self.groupHasOverride(group, explicitSurfaces: settings.routing.modelOverrideSurfaces) || different else { return nil }
-            guard let pick = selections[lead] else { return "\(faceGroupTitle(group)) is unavailable" }
-            let mixed = Self.groupIsMixed(group, selections: selections, explicitSurfaces: settings.routing.modelOverrideSurfaces)
-            return "\(faceGroupTitle(group)) uses \(words(pick))\(mixed ? " (mixed choices)" : "")"
-        }
-        return "Chat thinks with \(words(chat)); " + (overrides.isEmpty ? "work and mind follow it." : overrides.joined(separator: "; ") + ".")
-    }
-
     nonisolated private func faceGroupTitle(_ group: ProviderSurfaceGroup) -> String {
         group.id == ProviderSurfaceGroups.mind.id ? "Mind" : group.title
     }
 
     nonisolated private func faceGroup(_ group: ProviderSurfaceGroup, settings: ProviderSettingsSnapshot,
-                           selections: [String: ProviderTurnChoice], options offered: [PartFace.Control.Option]) -> PartFace.Section {
+                           selections: [String: ProviderTurnChoice], options offered: [PartFace.Control.Option],
+                           flagged: Set<String>, eligible: [ProviderInfo], labels: [String: ReasoningEffortOption]) -> PartFace.Section {
         let lead = Self.leadSurface(group, selections: selections)
         let pick = selections[lead]
         let prefix = "providers.\(group.id)_"
@@ -146,65 +129,90 @@ extension ProvidersFacade {
         let selected = pick.map { InlineInteractionRegistry.modelOptionID(providerID: $0.provider, modelID: $0.model) }
         let pickAccount = pick.flatMap { pick in settings.providers.first { $0.provider_id == pick.provider } }
         let pickRow = pick.flatMap { pick in pickAccount?.models.first { $0.id == pick.model } }
-        if let pick, let selected, !options.contains(where: { $0.id == selected }) {
+        let unresolvedSelection = selected.map { selected in !offered.contains { $0.id == selected } } ?? true
+        if let pick, let selected, unresolvedSelection {
             let account = pickAccount?.shownName ?? pick.provider
             let label = pickRow?.offer_note.map { "\(account) · \(pickRow?.name ?? pick.model) (\($0))" } ?? "\(account) · \(pick.model) (saved; unavailable)"
             options.insert(.init(id: selected, label: label), at: 0)
         }
-        let unresolvedSelection = selected.map { selected in !offered.contains { $0.id == selected } } ?? true
-        let waiting = settings.providers.filter { $0.auth_status.eligible && $0.offeredModels.isEmpty }.compactMap(\.models_note)
-        let emptyWords = waiting.isEmpty ? "No eligible account offers models. Connect an account or refresh Models."
-            : "No models to choose yet: " + waiting.joined(separator: " ")
+        let holds = ProviderHolds.at(dataRoot)
+        var problems: [(words: String, labels: [String], account: String?, waits: Bool)] = []
+        for surface in group.surfaces {
+            let problem: (words: String, account: String?, waits: Bool)?
+            if let saved = settings.routing.unusablePicks[surface] { problem = (saved, nil, false) }
+            else if settings.unavailableModels[surface] == true {
+                problem = ("\(selections[surface]?.model ?? "The saved model") is no longer offered. Choose a current one.", nil, false)
+            }
+            else if let pick = selections[surface], let hold = holds.holding(provider: pick.provider, model: pick.model) {
+                let account = settings.providers.first { $0.provider_id == pick.provider && !$0.auth_status.eligible }
+                problem = (hold.why(model: pick.model), account?.provider_id, hold.waitsOnProvider)
+            } else if let pick = selections[surface], !eligible.contains(where: { $0.provider_id == pick.provider }) {
+                let account = settings.providers.first { $0.provider_id == pick.provider }
+                problem = ("\(account?.shownName ?? pick.provider)'s account can't be used.", account?.provider_id, false)
+            } else if selections[surface] == nil { problem = ("No readable model and account. Choose one.", nil, false) }
+            else { problem = nil }
+            guard let problem else { continue }
+            let label = group.members.first { $0.surface == surface }?.label ?? surface
+            if let same = problems.firstIndex(where: { $0.words == problem.words }) { problems[same].labels.append(label) }
+            else { problems.append((problem.words, [label], problem.account, problem.waits)) }
+        }
+        func account(_ id: String?) -> [PartFace.Action]? {
+            id.map { [.init(id: "account", label: "Go to its account", role: .primary, open: "page:providers/" + $0)] }
+        }
+        func tone(_ id: String?, waits: Bool = false) -> PartFace.Tone? {
+            waits || id.map(flagged.contains) == true || eligible.isEmpty ? nil : .attention
+        }
         func choose(_ setting: String) -> PartFace.Call {
             .init("provider.choose", ["group": .string(group.id), "setting": .string(setting)])
         }
+        let first = problems.first
+        let issue = first.map { problem in
+            problem.labels.count == group.surfaces.count ? problem.words : problem.labels.joined(separator: ", ") + " · " + problem.words
+        }
+        let ownChoice = group == ProviderSurfaceGroups.chat || Self.groupHasOverride(group, explicitSurfaces: settings.routing.modelOverrideSurfaces)
+        var detail = issue ?? (ownChoice ? pickRow?.listedRates : nil)
+        if offered.isEmpty {
+            let waiting = eligible.compactMap(\.models_note)
+            let emptyWords = waiting.isEmpty ? "No connected account offers models. Connect one under Accounts."
+                : "No models to choose yet: " + waiting.joined(separator: " ")
+            detail = [issue, emptyWords].compactMap { $0 }.joined(separator: " ")
+        }
         var rows: [PartFace.Row] = [
-            .init(id: prefix + "model", title: "Model", detail: offered.isEmpty ? emptyWords : nil,
-                  value: offered.isEmpty ? pick?.model : nil, tone: offered.isEmpty || unresolvedSelection ? .attention : nil,
+            .init(id: prefix + "model", title: "Model", detail: detail,
+                  value: offered.isEmpty ? pick?.model : nil,
+                  tone: offered.isEmpty || unresolvedSelection || first != nil ? tone(first?.account, waits: first?.waits == true && !unresolvedSelection) : nil, actions: account(first?.account),
                   control: offered.isEmpty ? nil : .choice(options, selected: selected, call: choose("model")))
         ]
+        if group == ProviderSurfaceGroups.chat, settings.routing.telegramPinDiffers == true,
+           !UserDefaults.standard.bool(forKey: Self.telegramNotice) {
+            rows.append(.init(id: Self.telegramNotice, title: "Telegram uses Chat",
+                detail: "I kept your Chat choice. The different choice saved for Telegram no longer applies.", tone: .quiet))
+        }
         if let pick {
-            let model = Self.modelsForProvider(pick.provider, providers: settings.providers).first { $0.id == pick.model }
-            if let model, model.reasoningCapabilitiesKnown {
-                if !model.supportedReasoningEfforts.isEmpty {
-                    let efforts = Self.reasoningOptions(from: settings.catalog, providers: settings.providers,
-                                                       providerID: pick.provider, model: pick.model)
+            if let supported = pickRow?.supported_reasoning_efforts {
+                if !supported.isEmpty {
+                    let efforts = Self.reasoningOptions(supported, labels: labels)
                     var choices = efforts.map { PartFace.Control.Option(id: $0.id, label: $0.label) }
-                    let unresolved = !model.supportedReasoningEfforts.contains(pick.reasoningEffort)
+                    let unresolved = !supported.contains(pick.reasoningEffort)
                     if unresolved { choices.insert(.init(id: pick.reasoningEffort, label: "Saved: \(pick.reasoningEffort) (unavailable)"), at: 0) }
                     rows.append(.init(id: prefix + "thinking", title: "Thinking",
                         tone: unresolved ? .attention : nil, control: .choice(choices, selected: pick.reasoningEffort, call: choose("thinking"))))
                 }
             } else {
                 rows.append(.init(id: prefix + "capabilities", title: "Thinking choices unavailable",
-                    detail: "Refresh Models to read \(pick.model)'s capabilities on \(pickAccount?.shownName ?? pick.provider).", tone: .attention))
+                    detail: "Refresh the model list to read \(pick.model)'s on \(pickAccount?.shownName ?? pick.provider).", tone: .quiet))
             }
-            if model?.supportsFast == true {
+            if pickRow?.supports_fast == true {
                 rows.append(.init(id: prefix + "fast", title: "Fast", control: .toggle(pick.fast, call: choose("fast"))))
             }
         }
         if group.id != ProviderSurfaceGroups.chat.id {
-            let followsChat = !Self.groupHasOverride(group, explicitSurfaces: settings.routing.modelOverrideSurfaces)
             rows.append(.init(id: prefix + "use_chat", title: "Same as Chat",
-                detail: followsChat ? "On: this group uses Chat’s model and settings." : "Off: this group keeps its own model and settings.",
-                control: .toggle(followsChat, call: choose("use_chat"))))
+                                control: .toggle(!ownChoice, call: choose("use_chat"))))
         }
-        for surface in group.surfaces {
-            let problem: String?
-            if let saved = settings.routing.unusablePicks[surface] { problem = saved }
-            else if settings.unavailableModels[surface] == true {
-                problem = "\(selections[surface]?.model ?? "The saved model") is no longer offered. Choose a current model above."
-            }
-            else if let pick = selections[surface],
-                    settings.providers.first(where: { $0.provider_id == pick.provider })?.auth_status.eligible != true {
-                let name = settings.providers.first { $0.provider_id == pick.provider }?.shownName ?? pick.provider
-                problem = "\(name)'s account is unavailable. Reconnect it under Accounts or Add a provider."
-            } else if selections[surface] == nil { problem = "This activity's model and account are unavailable. Choose them above." }
-            else { problem = nil }
-            if let problem {
-                rows.append(.init(id: prefix + "issue:" + surface,
-                    title: group.members.first { $0.surface == surface }?.label ?? surface, detail: problem, tone: .attention))
-            }
+        rows += problems.dropFirst().map { problem in
+            PartFace.Row(id: prefix + "issue:" + problem.labels[0], title: problem.labels.joined(separator: ", "), detail: problem.words,
+                  tone: tone(problem.account, waits: problem.waits), actions: account(problem.account))
         }
         let mixed = Self.groupIsMixed(group, selections: selections, explicitSurfaces: settings.routing.modelOverrideSurfaces)
         return .init(id: group.id, title: faceGroupTitle(group), style: .values,
@@ -217,11 +225,11 @@ extension ProvidersFacade {
         let setup = saved || signedIn || provider.connectionRevision.map { $0 != "absent" } ?? false
         let (word, tone): (String?, PartFace.Tone?) = switch status.state {
         case "ready": ("Ready", nil)
-        case "saved": ("Not checked", nil)
+        case "saved": (nil, nil)
         case "failed": ("Check failed", .attention)
         case "rejected": ("Rejected", .failed)
         case "unavailable": ("Can't read", .failed)
-        case "needs_install": (setup ? "Not connected" : nil, .attention)
+        case "needs_install": ("Not installed", .attention)
         default: (setup ? "Not connected" : nil, setup ? .attention : nil)
         }
         let account: [String: PartFace.Value] = ["provider": .string(provider.provider_id)]
@@ -241,9 +249,10 @@ extension ProvidersFacade {
             actions.append(.init(id: "provider.disconnect", label: "Disconnect", role: .destructive, call: .init("provider.disconnect", account),
                                  aside: true))
         }
-        let says: [String?] = [tone == nil ? kind : status.detail, saved ? provider.models_note : nil]
+        let says: [String?] = [tone == nil ? (saved ? kind : nil) : status.detail, saved ? provider.models_note : nil]
+        let words = says.compactMap { $0 }.filter { !$0.isEmpty }
         return .init(id: provider.provider_id, title: provider.shownName,
-                     detail: says.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "),
+                     detail: words.isEmpty ? nil : words.joined(separator: " · "),
                      value: started == nil ? word : "Checking…", at: started.map { $0.formatted(.iso8601) },
                      tone: started == nil ? tone : .live, actions: actions.isEmpty ? nil : actions)
     }
@@ -271,16 +280,15 @@ extension ProvidersFacade {
 
     nonisolated func faceCatalog(_ settings: ProviderSettingsSnapshot, started: Date?) -> PartFace.Row {
         let freshness = (settings.catalog?.catalogFreshness).flatMap(ModelCatalogFreshness.init(rawValue:))
-        let word: String
+        let word: String?
         switch freshness {
-        case .live: word = "Fresh"
-        case .cached: word = "Fetched"
-        case .liveIncomplete: word = "Refreshed; may be partial"
-        case .staleAfterFailedRefresh: word = "Refresh failed; last known list"
-        case .unavailable, .none: word = "Unavailable"
+        case .live, .cached: word = nil
+        case .liveIncomplete: word = "Some may be missing"
+        case .staleAfterFailedRefresh: word = "Couldn't refresh; this is the last list I got"
+        case .unavailable, .none: word = "Can't read"
         }
         let attention = settings.catalogError != nil || freshness == nil || freshness == .unavailable || freshness == .staleAfterFailedRefresh
-        return .init(id: "models", title: "Models", detail: settings.catalogError ?? settings.catalog?.catalogNote,
+        return .init(id: "models", title: "Models I can choose from", detail: settings.catalogError ?? settings.catalog?.catalogNote,
             value: started == nil ? word : "Refreshing…", at: started.map { $0.formatted(.iso8601) } ?? settings.catalog?.updatedAt,
             tone: started != nil ? .live : attention ? .attention : .quiet,
             actions: [catalogAction(started: started)])
@@ -445,14 +453,15 @@ extension NativeAgentEngine {
             let selections = providers.faceSelections(settings)
             let lead = ProvidersFacade.leadSurface(group, selections: selections)
             guard let effort = value.stringValue, let pick = selections[lead],
-                  let model = ProvidersFacade.modelsForProvider(pick.provider, providers: settings.providers).first(where: { $0.id == pick.model }),
-                  model.reasoningCapabilitiesKnown else {
+                  let account = settings.providers.first(where: { $0.provider_id == pick.provider }),
+                  let model = account.models.first(where: { $0.id == pick.model }),
+                  let supported = model.supported_reasoning_efforts else {
                 throw PartCallError(code: "provider_thinking_unavailable", message: "That thinking level is no longer offered. Refresh Models.")
             }
-            guard model.supportedReasoningEfforts.contains(effort) else {
-                throw PartCallError(code: "provider_thinking_unavailable", message: model.supportedReasoningEfforts.isEmpty
+            guard supported.contains(effort) else {
+                throw PartCallError(code: "provider_thinking_unavailable", message: supported.isEmpty
                     ? "\(model.id) takes no thinking level here."
-                    : "\(model.id) does not take that thinking level here. Choose one of: " + model.supportedReasoningEfforts.joined(separator: ", ") + ".")
+                    : "\(model.id) does not take that thinking level here. Choose one of: " + supported.joined(separator: ", ") + ".")
             }
             return { [self] in try await (group, saveProviderGroupSelection(group: group, reasoningEffort: effort).snapshot) }
         case "fast":
@@ -520,5 +529,14 @@ extension NativeAgentEngine {
             }
         default: throw PartCallError(code: "codex_action_unavailable", message: "Refresh Models for this offer's current actions.")
         }
+    }
+}
+
+extension PartFaces {
+    func finishProviderNotice() async {
+        let key = ProvidersFacade.telegramNotice
+        guard !seen("providers"), snapshots["providers"]?.drawnFace?.allRows.contains(where: { $0.id == key }) == true else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        await refresh(page: "providers", part: "models")
     }
 }

@@ -1,7 +1,6 @@
 import DeskCore
 import MacNerves
 import Foundation
-import Synchronization
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
@@ -27,8 +26,6 @@ public final class CognitionViewFacade {
     @ObservationIgnored private let diaryRead = LatestRead()
     @ObservationIgnored private var diaryWatch: FileChangeWatcher?
 
-    public nonisolated let livingStatus = LivingStatusOwner()
-    @ObservationIgnored private nonisolated let latestDreamGateCache = Mutex<(stamp: SnapshotTailOpLog.FileStamp, enabled: Bool)?>(nil)
     @ObservationIgnored private let observatoryLatest = LatestRead()
     @ObservationIgnored private let detailRead = LatestRead()
     @ObservationIgnored private let vitalsRead = LatestRead()
@@ -157,31 +154,6 @@ public final class CognitionViewFacade {
         let next = try read.get()
         return DreamDiary.Reading(entries: Array(next.entries.prefix(max(1, limit))), enabled: next.enabled,
                                   totalEntries: next.totalEntries)
-    }
-
-    public nonisolated func latestDreamDiary() async -> Result<DreamDiary.Reading, Error> {
-        do {
-            let policyURL = TrustCenter.policyURL(dataRoot: dataRoot)
-            let before = SnapshotTailOpLog.fileStamp(policyURL)
-            let enabled: Bool
-            if let before, case .present = before,
-               let cached = latestDreamGateCache.withLock({ $0 }), cached.stamp == before {
-                enabled = cached.enabled
-            } else {
-                let checked = try await dreamGateChecked()
-                enabled = checked.dreamEnabled
-                if let before, case .present = before,
-                   let after = SnapshotTailOpLog.fileStamp(policyURL), before == after {
-                    latestDreamGateCache.withLock { $0 = (after, enabled) }
-                } else {
-                    latestDreamGateCache.withLock { $0 = nil }
-                }
-            }
-            return .success(try await readDreamDiary(limit: 1, enabled: enabled))
-        } catch {
-            latestDreamGateCache.withLock { $0 = nil }
-            return .failure(error)
-        }
     }
 
     public func refreshDiary(limit: Int = 60) async {

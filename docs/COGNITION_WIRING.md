@@ -1,47 +1,56 @@
 # Cognition wiring
 
-This map answers how an exchange or happening reaches the agent's inner life,
-what enters the next turn, and which owners settle the work between turns.
+How an exchange or happening reaches the agent's inner life, what enters the next
+turn, and which owners settle the work between turns.
 
 ## Shared after-turn interpretation
 
 Before returning a settled reply, `TurnEngine` awaits the
-`AdaptiveMemoryPromoter` recording attempt. `LivedMomentDoor` durably records
-eligible owed exchanges before judgment. The promoter judges an exchange at
-once when the stored `SessionConversation` kind identifies the
-user's conversation and the turn carries neither a peer speaker nor a
-standing agent. It leaves other recorded exchanges owed. The promoter
+`AdaptiveMemoryPromoter` recording attempt: `LivedMomentDoor` durably records
+an eligible exchange before it is judged. [Lived moments](SUBCONSCIOUS.md#lived-moments) owns which
+are judged at once, which stay owed and how each section settles. The promoter
 drains owed exchanges when idle after live interpretation, at wake and at
-night. It coalesces overlapping idle requests into another look. The night
+night, and coalesces overlapping idle requests into another look. The night
 drain joins an active drain before the dream reads the day. Due rows follow
 journal order on the same queue as live interpretation and yield between
-passes to incoming work. A thought about a care uses the
-[care-wake rule](SUBCONSCIOUS.md#a-thought-about-a-care).
+passes to incoming work.
 
 `MindMemoryJudgment` supplies one redacted evidence packet to
-`native-turn-digest`. The digest and recall relevance judgments use the checked
-Memory route. The routing snapshot inherits Chat's choice when the Memory and
+`native-turn-digest`. The digest uses the checked
+Memory route. A settlement judges only open entries the completed acts could end.
+A care wake uses the same selection when the acts are readable, even when none ran.
+The agent still judges the shown cares and chosen register. An exchange judges all of it. `MemoryManagerRequest`
+says which parts those are, and the parts a moment was not asked for take their
+quiet values: an answer to one is counted and left out. Rows that did not fit the
+input are counted beside it, so a cut history does not read as the whole one, and a
+relayed caring event is refused when the earlier encounters it must be told apart from
+did not fit. Open moments that were not read say so instead of showing none.
+`EvidenceFrame` sets what others said between marks longer than any run of quotes in it,
+here, in a dream, in a helper's thread and around a peer's words that arrive mid-turn,
+so no words can end their own frame. When the redacted user words in an exchange exactly match the
+incoming block, the settlement record points to that block. Quote validation still
+checks the user’s words.
+The reusable exchange rules include care questions and movements when the agent judges
+shown cares. A care wake keeps its own rules. The exchange rules also say how to judge
+recall use and a conversation title when supplied. The rows, title, care evidence and
+repair details stay with the exchange. Both the model answer and the digest return
+resolve references against that one packet before any decision is saved.
+
+The routing snapshot inherits Chat's choice when the Memory and
 mind group has no saved override. A partial or conflicting group reports its
-configuration fault before either judgment sends evidence. The digest can
+configuration fault before the judgment sends evidence. The digest can
 return facts, affect, caring, care movements, promises or intention
 outcomes, according to the input's eligibility. `MemoryManagerLane` checks
 fact decisions and validates their evidence against the exchange. The
 [parse contract](MEMORY_SYSTEM_MAP.md#the-memory-manager-lane) owns the fact
 shape and bounds. The [intention contract](INTENTIONS.md#promises-the-agent-makes)
-owns promise admission and outcome evidence.
+owns promise admission and outcome evidence. An exchange also answers which of the memories and lived moments
+the turn was shown its reply stood on ([what use teaches](MEMORY_SYSTEM_MAP.md#what-use-teaches)); that
+answer is never owed on its own: it is asked again only beside parts that are. An exchange the user spoke in also says what
+the conversation is about now, when its [title](session-conversations.md#what-a-conversation-is-called) no longer does.
 
-For explicit `memory.recall`, the first relevance request can take the rest
-of a short window instead of sending a second request. The window must fit
-within two ordinary batches and 100 candidates, each on one page. The remaining
-rows must fit the route's byte budget even fully escaped. Larger windows and
-paged evidence keep bounded batches. Both paths use the same candidate order,
-judgment reuse and early completion.
-
-The promoter saves accepted sections before applying their effects. Each section
-settles through its owner and the moment journal records the result. A malformed
-or refused section stays owed with its validation detail. The next drain asks
-only for owed judgments and returns those details to the judge. Accepted
-judgments with unfinished writes resume from the saved meaning. Unavailable
+A malformed or refused section stays owed with its validation detail, and the next drain
+returns that detail to the judge. Unavailable
 memory evidence leaves the memory judgment owed while other eligible parts proceed.
 A promise matcher waiting for its provider or Desk can resume when that dependency
 changes. Local writes and other owed judgments on the same moment can proceed during
@@ -76,9 +85,10 @@ It uses the dream's provider routing and stays outside the conversation's
 provider cache scope and reply budget.
 
 `DreamCycleRunner` publishes the dream, [held in mind](AGENT_IS_THE_APP.md#dreams-in-mind), from `DreamPendingWork` before trying
-its dependent effects. It visits lessons and reflection, then care, mood,
+its dependent effects. It visits lessons and reflection, then the goals it judged, care, mood,
 Studio citation and completion effects. The journal retains work that has
-not settled. Independent steps can proceed when one fails, while Stop or a
+not settled. The night's cares [settle once](BECOMING.md) under the dream's work ID, and a lesson is looked up by its own mark
+before it is written again; both marks are kept until that dream's journal is done, and go with it. Independent steps can proceed when one fails, while Stop or a
 shared journal failure ends that pass. Recovery resumes the same work.
 Diary sections use reserved headings at the start of a line. Validation
 rejects those headings in generated prose, including indented versions.
@@ -87,9 +97,29 @@ unknown. See
 [Automated systems](AUTOMATED_SYSTEMS.md) for the clock and
 [Subconscious](SUBCONSCIOUS.md#between-turns) for the projection into later turns.
 
-A long day dreams in several passes of one night. A scheduled night's passes cover only the
-messages from before the night began; messages that arrive during the night wait for a later
-dream. Each pass's journal keeps its night (the scheduled night, or the dream itself when it
+One decision, `DreamMemoryReading.eligible`, says which memories a dream may read: admitted, disclosable, not over and
+steered by no source current Trust withholds. Every read of the night uses it: what changed in memory, the lessons already
+kept on the acts that surprised the agent, and [the goals no turn has touched in weeks](MEMORY_SYSTEM_MAP.md#a-memory-that-is-over), which the dream
+says still hold or not. A memory takes its number in that reading (`dream_memories`)
+in the transaction in which it can first be read, or changes. They are read in that order, at most 150 entries and 20,000
+characters, each whole, and the dream's boundary (`dream_boundary`) moves only to the last one read: the rest is told as a
+count and stays owed to the next dream. A lesson that
+`replaces` an ID the dream was not shown is dropped and counted before it can claim anything. One that answers a failure a shown lesson already
+answers replaces that lesson too, and every other shown about [the same failure](SURPRISE.md#the-agent-learns-from-surprise). One that `replaces` a line is bound to that line's ID and the
+fingerprint of the text the dream reviewed, for an act the line the lesson cites names. What it replaces is checked
+again when it is replaced, also when that waits for a vector. If the line has changed since, or two lessons claim it, it
+stays as it is and the new lesson is saved beside it. The lesson's receipt says what happened to it: admitted,
+pending, folded into a memory already kept, or refused, and what was not replaced.
+
+A long day dreams in several passes of one night. The first read fixes the settled
+exchanges through the start of the night, ordered by settlement time, conversation
+and opening position. A page takes whole groups within 600 messages and 160,000
+characters. A long group shares the text budget across its messages. A group over
+600 messages stays unread and the report names it. Each citation keeps the original
+message, run and day. Only publishing the diary records the revisions covered by
+that pass. An older diary's cutoff supplies the initial lower bound. A later settlement
+or a changed answer remains for another night, even across a tie in time.
+Each pass's journal keeps its night (the scheduled night, or the dream itself when it
 dreamed by day) and its weight, fixed when the pass is made; discovery treats a saved weight
 outside (0, 1] as an unreadable journal, and a journal with none weighs 1. The first pass
 counts the night's backlog: the messages it covers plus those still beyond the cutoff it
@@ -116,9 +146,12 @@ on that date, in both the original and shown claim. A damaged section stays
 out of the evidence. `REMConsolidator` processes readable siblings and can
 report the named gaps as `dream_evidence_unavailable`.
 
-`REMConsolidator` stages lessons. `REMProposalStore` holds the proposal's
+`REMConsolidator` stages lessons. The model is asked for the lesson, its confidence and the dated passages it rests on.
+The owner names GROWTH as the target and reads the evidence dates from the passages it could verify. The model may leave both
+out; a proposal that names another document, or a date outside the entries it was given, is dropped and counted. A lesson stands
+when those rest on two separate experiences or two dates, which the request says. `REMProposalStore` holds the proposal's
 optional `replaced` evidence with the exact quote and its source. Missing
-evidence reads as unrecorded. `ApprovalRecord` shows it in approval review.
+evidence says nothing. `ApprovalRecord` shows it in approval review.
 `CognitiveSubstrate` reads it from the proposal history for replay lineage and
 growth-week detail. Both views use the same decision verdict. Growth takes the
 timeline event's outcome from the current decision, independently of its evidence

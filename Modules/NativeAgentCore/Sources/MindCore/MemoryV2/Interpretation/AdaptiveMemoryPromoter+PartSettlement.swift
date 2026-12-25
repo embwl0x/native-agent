@@ -1,20 +1,22 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AdaptiveMemoryPromoter+PartSettlement.swift` | Settle the accepted parts of a saved judgment through their effect owners |
+// Blueprint: | `AdaptiveMemoryPromoter+PartSettlement.swift` | Settle the accepted parts of a saved judgment and the use of what was recalled through their effect owners |
 
 extension AdaptiveMemoryPromoter {
     func applyMeaning(_ run: MemoryInterpretationRun) async -> AdaptiveMemoryObservation {
         guard let meaning = run.interpretation else {
             return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .unavailable))
         }
+        let wasMarked = run.moment.partProgress[.leaned]?.settled == true
+        let marked = if wasMarked { true } else if !Task.isCancelled { await settleRecalled(meaning, run) } else { false }
         let cognition = AfterTurnPart.cognition.filter { meaning.accepted($0) && run.unsettled($0) }
         if !Task.isCancelled, !cognition.isEmpty {
             if run.factsOnly {
                 for part in cognition { await acknowledge(part, run) }
             } else if let context = run.context {
                 let saved = await finishInterpretation?(context, run.momentID, cognition) ?? false
-                run.applicationFailed = !saved
+                if !saved { run.applicationFailed = true }
             } else {
                 run.applicationFailed = true
             }
@@ -26,15 +28,21 @@ extension AdaptiveMemoryPromoter {
         if let rejections = meaning.rejections, !rejections.isEmpty {
             Self.whyInterpretation(turn: run.turn.id, session: run.sessionId, surface: run.surface,
                 route: TurnEnvelope.current(turn: run.turn, surface: run.surface).replyRoute,
-                outcome: "judgment parts remain owed", heldTurn: run.turn, owedParts: AfterTurnPart.allCases.filter { rejections[$0] != nil })
-        } else if !Task.isCancelled, let after = await run.momentDoor.moment(run.momentID),
+                outcome: "judgment parts remain owed", heldTurn: run.turn, owedParts: rejections,
+                recalled: marked ? meaning.recalled : nil)
+        } else if marked, !wasMarked, let recalled = meaning.recalled {
+            Self.whyInterpretation(turn: run.turn.id, session: run.sessionId, surface: run.surface,
+                route: TurnEnvelope.current(turn: run.turn, surface: run.surface).replyRoute,
+                outcome: "judged which recalled memories the reply stood on", heldTurn: run.turn, recalled: recalled)
+        }
+        if meaning.rejections?.isEmpty != false, !Task.isCancelled, let after = await run.momentDoor.moment(run.momentID),
                   AfterTurnPart.allCases.allSatisfy({ after.partProgress[$0]?.settled == true }) {
             do {
                 try await recordReflection(meaning, run)
                 await run.momentDoor.lived(run.momentID)
             } catch {
                 run.applicationFailed = true
-                oweRecoveryRepair(run.momentID, cause: "The reflection outcome could not be saved: " + error.localizedDescription, door: run.momentDoor)
+                stillOwed(run.momentID, "The reflection outcome could not be saved: " + error.localizedDescription)
             }
         }
         var observation = AdaptiveMemoryObservation(proposals: run.staged,
@@ -43,9 +51,25 @@ extension AdaptiveMemoryPromoter {
                 semanticCandidateCount: run.decisions.count),
             savedCorrectionCount: run.savedCorrections, pendingCorrectionCount: run.pendingCorrections,
             failedCorrectionCount: run.failedCorrections, stagingFailed: run.stagingFailed || run.applicationFailed)
-        observation.correctionProfileUnavailable = run.correctionProfileFailure != nil
         observation.interpretation = meaning
         return observation
+    }
+
+    private func settleRecalled(_ meaning: AfterTurnInterpretation, _ run: MemoryInterpretationRun) async -> Bool {
+        guard meaning.accepted(.leaned) else { return false }
+        if let recalled = meaning.recalled {
+            let (door, id, session, surface) = (run.momentDoor, run.momentID, run.sessionId, run.surface)
+            let turn = run.moment.input?.turn?.turnId ?? run.turnId
+            do {
+                try await settle { try await door.markRecalled(id, turn, session, surface, recalled) }
+            } catch {
+                run.applicationFailed = true
+                stillOwed(id, "Could not save which memories the reply stood on: \(error.localizedDescription)")
+                return false
+            }
+        }
+        await acknowledge(.leaned, run)
+        return true
     }
 
     func acknowledge(_ part: AfterTurnPart, _ run: MemoryInterpretationRun) async {
@@ -54,7 +78,7 @@ extension AdaptiveMemoryPromoter {
             try await settle { try await door.settlePart(id, part) }
         } catch {
             run.applicationFailed = true
-            oweRecoveryRepair(run.momentID, cause: "Could not save \(part.rawValue) settlement: \(error.localizedDescription)", door: run.momentDoor)
+            stillOwed(run.momentID, "Could not save \(part.rawValue) settlement: \(error.localizedDescription)")
         }
     }
 

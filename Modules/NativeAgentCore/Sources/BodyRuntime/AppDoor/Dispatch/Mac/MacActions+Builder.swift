@@ -1,12 +1,13 @@
 import Foundation
+import MacNerves
 import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `MacActions+Builder.swift` | File, Git, shell, SwiftPM, install, restart and remote nodes |
 
 private struct MacFileExcerptArgs: MacWireArgs {
-    static let pathField = DoorFieldDescriptor.string("path", "Absolute path or path relative to the NativeAgent repo root.", required: true)
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, "Workspace, docs/, ~/ or absolute path.", required: true)
     static let queryField = DoorFieldDescriptor.string("query", """
-        Every whitespace-separated term must occur on a line, case-insensitively; empty reads consecutive lines. Search \
+        Lines holding every word. With none, nearest gives the closest by meaning. Empty reads consecutive lines. Search \
         pages fit 24000 serialized bytes; a larger single record is refused, never split.
         """)
     static let versionField = DoorFieldDescriptor.string("version", """
@@ -31,7 +32,7 @@ private struct MacFileExcerptArgs: MacWireArgs {
     let maxLines: DoorNumberLiteral?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        path = try door.requiredString(Self.pathField)
+        path = try door.requiredThing(Self.pathField).id
         query = try door.string(Self.queryField)
         version = try door.string(Self.versionField)
         position = try door.string(Self.positionField)
@@ -53,29 +54,26 @@ private struct MacFileExcerptArgs: MacWireArgs {
 
 private struct MacGrepArgs: MacWireArgs {
     static let patternField = DoorFieldDescriptor.string("pattern", """
-        POSIX extended regular expression, matched byte-wise by macOS grep (C locale). Recursive searches skip .git, \
-        .build, DerivedData*, node_modules and supported repository-root .gitignore basename globs; path-specific and \
-        nested rules are not applied. Other hidden text files remain searchable. Binary files and recursive symlinks are \
-        skipped. Unreadable children and undecodable matched lines appear as named gaps; readable siblings remain. A \
-        30-second deadline returns partial coverage, even with no matches.
+        POSIX ERE on text bytes (C locale). Recursion skips symlinks, .git, .build, DerivedData*, node_modules and root .gitignore \
+        basename globs. PDF and Word gaps offer files.read. Check coverage before inferring absence.
         """, required: true)
-    static let pathField = DoorFieldDescriptor.string("path", """
-        Directory or file to search. Defaults to a verified NativeAgent source checkout when present, otherwise the \
-        canonical NativeAgent workspace.
-        """)
+    static let pathField = DoorFieldDescriptor.thing("path", FileEntry.self, "File or folder. Relative paths start in the workspace (default).")
+    static let caseSensitiveField = DoorFieldDescriptor.bool("case_sensitive", "Default true. false ignores ASCII case like grep -i.")
     static let maxResultsField = DoorFieldDescriptor.int("max_results", """
-        Maximum selected result lines, default/cap 50. Inspect coverage: a reached limit is not a total count. Narrow \
-        path/pattern to recover omitted matches; output is bounded to 30000 characters and engine capture to 1 MiB.
+        Lines to show (up to 50, 30000 characters and 1 MiB capture outside code). Narrow path or pattern for omitted matches.
         """)
-    static let doorFields: [DoorFieldDescriptor] = [patternField, pathField, maxResultsField]
+    static let doorFields = [patternField, pathField, caseSensitiveField, maxResultsField]
 
     let pattern: String
     let path: String?
+    let caseSensitive: Bool?
     let maxResults: DoorNumberLiteral?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         pattern = try door.requiredString(Self.patternField)
-        path = try door.string(Self.pathField)
+        let place = try door.value(Self.pathField)
+        path = ThingArgument.id(place.map { ThingArgument.reduced($0, schema: Self.pathField.schema) })
+        caseSensitive = try door.bool(Self.caseSensitiveField)
         maxResults = try door.numberLiteral(Self.maxResultsField)
     }
 
@@ -83,6 +81,7 @@ private struct MacGrepArgs: MacWireArgs {
         var fields: [String: JSONValue] = [:]
         fields[Self.patternField.name] = JSONValue.string(pattern)
         fields[Self.pathField.name] = path.map(JSONValue.string)
+        fields[Self.caseSensitiveField.name] = caseSensitive.map(JSONValue.bool)
         fields[Self.maxResultsField.name] = maxResults?.wire
         return fields
     }
@@ -90,8 +89,7 @@ private struct MacGrepArgs: MacWireArgs {
 
 private struct MacGitStatusArgs: MacWireArgs {
     static let cwdField = DoorFieldDescriptor.string("cwd", """
-        Repository directory. Defaults to a verified NativeAgent source checkout when present, otherwise the canonical \
-        NativeAgent workspace.
+        Repository path or project://Name. Defaults to the verified source checkout or workspace.
         """)
     static let doorFields: [DoorFieldDescriptor] = [cwdField]
 
@@ -167,7 +165,15 @@ private struct MacGitLogArgs: MacWireArgs {
 
 private struct MacRepoDirtySummaryArgs: MacWireArgs {
     static let logLimitField = DoorFieldDescriptor.int("log_limit", "Recent commit count, default 5, capped at 20.")
-    static let doorFields: [DoorFieldDescriptor] = [MacGitStatusArgs.cwdField, logLimitField]
+    static let projectField = DoorFieldDescriptor.string("project", "Project name or * for all, instead of path and limit.")
+    static let pushedField = DoorFieldDescriptor.bool("pushed", "With project, compare live branch tips without fetching.")
+    static let commitField = DoorFieldDescriptor.string("commit", "ID, short or full, to trace to destination.")
+    static let doorFields = [MacGitStatusArgs.cwdField, logLimitField, projectField, pushedField, Projects.Destination.field, commitField]
+
+    let project: String?
+    let pushed: Bool?
+    let destination: JSONValue?
+    let commit: String?
 
     let cwd: String?
     let logLimit: DoorNumberLiteral?
@@ -175,12 +181,33 @@ private struct MacRepoDirtySummaryArgs: MacWireArgs {
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         cwd = try door.string(MacGitStatusArgs.cwdField)
         logLimit = try door.numberLiteral(Self.logLimitField)
+        project = try door.string(Self.projectField)
+        pushed = try door.bool(Self.pushedField)
+        destination = try door.value(Projects.Destination.field)
+        commit = try door.string(Self.commitField)
+    }
+
+    static func run(_ context: ActionContext, _ args: Self) async throws -> JSONValue {
+        let destination = try Projects.Destination.read(args.destination)
+        if destination != nil && args.pushed == false { throw JobRefusal("A destination checks a live branch. Omit pushed:false.") }
+        if let commit = args.commit, destination == nil || !Projects.Git.looksLikeID(commit) {
+            throw JobRefusal("I need a destination and a commit ID.")
+        }
+        guard args.project != nil || args.pushed != nil || destination != nil else { return try await local(context, args) }
+        guard let project = args.project, !project.isEmpty, args.cwd == nil, args.logLimit == nil else {
+            throw ToolFailureError("Use project (name or *) with optional pushed, or path with optional limit.", effects: .none, code: "bad_input")
+        }
+        return try await Projects.summary(project, pushed: args.pushed == true, destination: destination, commit: args.commit?.lowercased(), context: context)
     }
 
     var wire: [String: JSONValue] {
         var fields: [String: JSONValue] = [:]
         fields[MacGitStatusArgs.cwdField.name] = cwd.map(JSONValue.string)
         fields[Self.logLimitField.name] = logLimit?.wire
+        fields[Self.projectField.name] = project.map(JSONValue.string)
+        fields[Self.pushedField.name] = pushed.map(JSONValue.bool)
+        fields[Projects.Destination.field.name] = destination
+        fields[Self.commitField.name] = commit.map(JSONValue.string)
         return fields
     }
 }
@@ -243,7 +270,7 @@ extension MacActions {
     static func builderActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacFileExcerptArgs.self,
-                name: "file_excerpt",
+                name: "file_excerpt", answers: FileReading.self,
                 availability: .files, run: MacFileExcerptArgs.local,
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
@@ -252,167 +279,158 @@ extension MacActions {
                     """
             ),
             ActionDescriptor(MacGrepArgs.self,
-                name: "grep",
+                name: "grep", answers: GrepMatches.self,
                 availability: .files, run: MacGrepArgs.local,
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
-                    Search inside local text files for lines matching a pattern or phrase. Returns bounded matching text with file paths, line \
-                    numbers and explicit coverage; narrow the path/pattern when results are limited. Available only when Full Mac file access \
-                    is active.
+                    Search a file or folder recursively by regex, with line numbers. Set case_sensitive:false to ignore ASCII case. Requires Full Mac file access.
                     """
             ),
             ActionDescriptor(MacGitStatusArgs.self,
-                name: "git_status",
+                name: "git_status", answers: GitStatus.self,
                 availability: .files, run: MacGitStatusArgs.local,
                 toolClass: .read,
                 description: """
                     Read parsed branch, ahead/behind counts, and staged, unstaged, and untracked changes once, without raw status duplication. \
-                    Omitted cwd uses the app's verified source checkout, or workspace when none exists; returns cwd. Requires Full Mac file \
+                    Omitted cwd uses the app's verified source checkout, or workspace when none exists. Requires Full Mac file \
                     access.
                     """
             ),
             ActionDescriptor(MacGitDiffArgs.self,
-                name: "git_diff",
+                name: "git_diff", answers: GitDiff.self,
                 availability: .files, run: MacGitDiffArgs.local,
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
                     Read staged or unstaged changes, or committed patches since a date, optionally limited to a path. Omitted cwd uses the \
-                    app's verified source checkout, or workspace when none exists; returns cwd. Requires Full Mac file access.
+                    app's verified source checkout, or workspace when none exists. Requires Full Mac file access.
                     """
             ),
             ActionDescriptor(MacGitLogArgs.self,
-                name: "git_log",
+                name: "git_log", answers: GitLog.self,
                 availability: .files, run: MacGitLogArgs.local,
                 toolClass: .read, capabilities: [.toolCall],
                 description: """
                     Read commits and changed files across them, optionally since a date. Omitted cwd uses the app's verified source checkout, \
-                    or workspace when none exists; returns cwd. With since, the file union covers the entire period even when commit details \
-                    reach their limit. Returns per-commit files and has_more coverage. Requires Full Mac file access.
+                    or workspace when none exists. With since, the file union covers the entire period even when commit details \
+                    reach their limit. Requires Full Mac file access.
                     """
             ),
             ActionDescriptor(MacRepoDirtySummaryArgs.self,
-                name: "repo_dirty_summary",
-                availability: .files, run: MacRepoDirtySummaryArgs.local,
-                toolClass: .read, capabilities: [.toolCall],
+                name: "repo_dirty_summary", answers: Either<GitStatus, Projects.Answer>.self,
+                availability: .files, run: MacRepoDirtySummaryArgs.run,
+                toolClass: .read, capabilities: [.networkRead, .toolCall],
                 description: """
-                    Read a combined summary of the branch, changed files, and recent commits. Omitted cwd uses the app's verified source \
-                    checkout, or workspace when none exists; returns cwd. Requires Full Mac file access.
+                    Full Mac. Branch, changes and commits. project lists known folders with activity, remote and unpublished branches. \
+                    pushed checks live tips. Other folders show this week's changes.
                     """
             ),
             ActionDescriptor(ShellArgs.self,
-                name: "shell",
+                name: "shell", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_shell(turn: context.turn, input: input, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, reach: .person, capabilities: [.processSpawn, .shell, .toolCall],
                 description: """
-                    Run a shell command via /bin/sh -c. Captures stdout/stderr/exit_code. Requires admitted Full Mac file access. Default cwd \
-                    is the canonical workspace, the same root as files mutations; relative cwd starts there. Reach the user's source checkout \
-                    only with explicit cwd. Literal commands certified by the shell owner (pwd, df, uname, whoami, uptime, id, date, hostname, \
-                    sw_vers, vm_stat, which, lsof, pgrep, sysctl reads, simple git log/status/diff/show) run as confined reads, with no \
-                    pipes, quotes or shell syntax; everything else stays write. A pre-launch refusal returns execution:not_run \
-                    and effect:none. Default timeout: 120s, max 600s.
+                    Run /bin/sh -c in the workspace or cwd. Requires Full Mac file access. Certified literal reads (pwd, df, uname, \
+                    whoami, uptime, id, date, hostname, sw_vers, vm_stat, which, lsof, pgrep, sysctl reads, simple git log/status/diff/show) \
+                    run confined. Pipes, quotes and other commands count as writes. For names or matching lines use files.list or files.grep.
                     """
             ),
-            ActionDescriptor(BashArgs.self,
-                name: "bash",
+            ActionDescriptor(ShellArgs.self,
+                name: "bash", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_shell(turn: context.turn, input: input, dataRoot: context.runtime.dataRoot, executable: "/bin/bash", toolName: "bash")
                 },
                 toolClass: .write, reach: .person, capabilities: [.processSpawn, .shell, .toolCall],
                 description: """
-                    Run a command via /bin/bash -c. Default cwd is the canonical workspace; relative cwd starts there. Use explicit cwd for \
-                    the user's source checkout. Same read certification and confinement as shell.run; everything else stays write. Pre-launch \
-                    refusals return execution:not_run, effect:none. Use bash for arrays, [[ ]] tests and process substitution. Requires Full \
-                    Mac file access.
+                    Run /bin/bash -c for arrays, [[ ]] or process substitution. Same workspace, Full Mac file access and confined reads \
+                    as shell.run. Other commands count as writes.
                     """
             ),
             ActionDescriptor(GitArgs.self,
-                name: "git",
+                name: "git", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_git(turn: context.turn, input: input, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, reach: .person, capabilities: [.filesystemWrite, .outsideAppDataWrite, .processSpawn, .shell, .toolCall],
                 description: """
-                    Run git with an explicit argv array. Returns stdout/stderr/exit_code. Default cwd is a verified NativeAgent source checkout \
+                    Run git with an explicit argv array. Default cwd is a verified NativeAgent source checkout \
                     when present, otherwise the canonical NativeAgent workspace. Default timeout 60s. Mutating ops remain autonomy-gated.
                     """
             ),
             ActionDescriptor(MacApplyPatchArgs.self,
-                name: "apply_patch",
+                name: "apply_patch", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_apply_patch(turn: context.turn, input: input, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .processSpawn, .shell, .toolCall],
                 description: """
                     Apply a unified diff patch via `git apply` (3-way merge by default inside a Git repository; plain apply outside one). \
-                    Writes the patch payload to a tmpfile then runs git apply against it. Returns exit_code + stderr (which contains conflict \
-                    info on failure). Default cwd is a verified NativeAgent source checkout when present, otherwise the canonical NativeAgent \
+                    On failure stderr holds the conflicts. Default cwd is a verified NativeAgent source checkout when present, otherwise the canonical NativeAgent \
                     workspace.
                     """
             ),
             ActionDescriptor(SwiftBuildArgs.self,
-                name: "swift_build",
+                name: "swift_build", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_swift_package(turn: context.turn, command: "build", input: input, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, capabilities: [.filesystemWrite, .outsideAppDataWrite, .processSpawn, .shell, .toolCall],
                 description: """
-                    Run a fixed-argv SwiftPM build. Ordinary modes use NativeAgent's workspace-confined outer wrapper; active Full Mac may \
+                    Build a Swift package; fixed-argv SwiftPM. Ordinary modes use NativeAgent's workspace-confined outer wrapper; active Full Mac may \
                     build an explicitly selected external package without that wrapper. A launched run reports swiftpm_sandbox_disabled. \
                     Accepts optional product, target or jobs. TrustCenter, autonomy, audit receipts, and sensitive-path fences still apply.
                     """
             ),
             ActionDescriptor(SwiftTestArgs.self,
-                name: "swift_test",
+                name: "swift_test", answers: ProcessRun.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_swift_package(turn: context.turn, command: "test", input: input, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, capabilities: [.destructive, .filesystemWrite, .outsideAppDataWrite, .processSpawn, .shell, .toolCall],
                 description: """
-                    Run fixed-argv SwiftPM tests. Ordinary modes use NativeAgent's workspace-confined outer wrapper; active Full Mac may test \
+                    Test a Swift package; fixed-argv SwiftPM. Ordinary modes use NativeAgent's workspace-confined outer wrapper; active Full Mac may test \
                     an explicitly selected external package without that wrapper. A launched run reports swiftpm_sandbox_disabled. \
                     Accepts optional filter and jobs. TrustCenter, autonomy, audit receipts, and sensitive-path fences still apply.
                     """
             ),
             ActionDescriptor(MacNoArgs.self,
-                name: "remote_node_list",
+                name: "remote_node_list", answers: RemoteNodes.self,
                 availability: .files, run: { context, _ in
                     try await context.client.impl_remote_node_list()
                 },
                 toolClass: .read, reach: .person,
                 description: """
-                    List explicitly configured MacControl trusted remote effect nodes, their pinned host-key fingerprints, enablement, and \
-                    executable allowlists. This is a read-only inventory; remote nodes never own chat, memory, context, or schedules.
+                    List the other computers I can run commands on; explicitly configured MacControl trusted remote effect nodes. This is a read-only inventory; remote nodes never own chat, memory, context, or schedules.
                     """
             ),
             ActionDescriptor(RemoteNodeExecuteArgs.self,
-                name: "remote_node_execute",
+                name: "remote_node_execute", answers: RemoteRun.self,
                 availability: .files, run: { context, input in
                     try await context.client.impl_remote_node_execute(input: input)
                 },
                 toolClass: .send, capabilities: [.filesystemWrite, .processSpawn, .remoteEffect, .toolCall],
                 description: """
-                    Run one argv-shaped command on an explicitly enabled trusted remote node. The node is re-read at effect time, the \
+                    Run a command on another computer; one argv-shaped command on an explicitly enabled trusted remote node. The node is re-read at effect time, the \
                     executable must exactly match its allowlist, SSH host identity is pinned, output is bounded, and the receipt is returned \
                     with the result. This remains behind Full Mac; standard modes follow their normal autonomy gate, while admitted Full Mac \
                     runs without a per-call prompt.
                     """
             ),
             ActionDescriptor(MacInstallAppArgs.self,
-                name: "install_app",
+                name: "install_app", answers: AppLaunchPending.self,
                 availability: .files, run: { context, input in
                     await ToolDispatcher.impl_install_app(input: input, turn: context.turn, dataRoot: context.runtime.dataRoot)
                 },
                 toolClass: .write, capabilities: [.destructive, .filesystemWrite, .outsideAppDataWrite, .processSpawn, .systemControl,
                     .toolCall],
                 description: """
-                    Build, sign, install and launch NativeAgent from source. The installer is handed off after a grace delay. The returned \
+                    Install NativeAgent from source; build, sign, install and launch. The installer is handed off after a grace delay. The returned \
                     receipt settles on replacement launch. Read that receipt by id with record.read.
                     """
             ),
             ActionDescriptor(MacRestartAppArgs.self,
-                name: "restart_app",
+                name: "restart_app", answers: AppLaunchPending.self,
                 availability: .files, run: { context, input in
                     return await AppRelaunch.shared.requestRestart(turn: context.turn, dataRoot: context.runtime.dataRoot,
                         reason: input.reason,
@@ -421,7 +439,7 @@ extension MacActions {
                 },
                 toolClass: .write, capabilities: [.processSpawn, .systemControl, .toolCall],
                 description: """
-                    Relaunch the installed NativeAgent.app after the originating turn settles or stalls for \(Int(AppRelaunch.stalledTurnSeconds))s. \
+                    Restart NativeAgent; relaunches the installed app after the originating turn settles or stalls for \(Int(AppRelaunch.stalledTurnSeconds))s. \
                     The returned receipt settles on replacement launch. Read that receipt by id with record.read. Requires admitted Full Mac \
                     file access and has a \(Int(AppRelaunch.cooldownSeconds))-second cooldown.
                     """

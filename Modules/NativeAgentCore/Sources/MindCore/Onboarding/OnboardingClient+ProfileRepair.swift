@@ -9,40 +9,24 @@ extension OnboardingClient {
     @concurrent public func repairProfile(
         payload: OnboardingCompletePayload, publishVerdict: @escaping @Sendable (OnboardingStartResult) async -> Void
     ) async throws -> OnboardingCompleteResult {
-        let agentName = payload.agentName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let userName = payload.userName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let personaType = payload.personaType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let refusal = Self.nameRefusal(agent: agentName, user: userName) { return refusal }
-        if !PersonaTemplates.validTypes.contains(personaType) {
-            return OnboardingCompleteResult(ok: false, error: "invalid_persona_type")
-        }
+        let (agentName, userName, personaType) = payload.identity
+        if let refusal = Self.identityRefusal(agent: agentName, user: userName, personaType: personaType) { return refusal }
         return try await DurableFiles.withFileLock(transactionManifestPath) {
-            if let refusal = try profileRepairRefusalLocked() {
-                return refusal
-            }
-            try await reconcilePendingResetLocked()
-            if let refusal = try profileRepairRefusalLocked() {
-                return refusal
-            }
+            if let refusal = try profileRepairRefusalLocked() { return refusal }
             return try await DurableFiles.withFileLock(profileJSONPath) {
-                guard !FileManager.default.fileExists(atPath: profileJSONPath.path) else {
-                    return OnboardingCompleteResult(
-                        ok: false,
-                        error: "profile_already_present",
-                        detail: "profile.json is present; repair never overwrites existing bytes."
-                    )
-                }
+                guard try !NativeAgentPublicSafety.onboardingEntryExists(at: profileJSONPath) else { return Self.profilePresent }
                 let plan = try Self.makeProfileUpdatePlan(
                     profilePath: profileJSONPath,
                     agentName: agentName,
                     personaType: personaType,
                     userName: userName
                 )
+                guard plan.baseSHA256 == nil else { return Self.profilePresent }
                 let intent = OnboardingTargetIntent(
                     role: "profile",
                     content: plan.content,
                     sha256: SHA256Hex.of(Data(plan.content.utf8)),
-                    baseSHA256: plan.baseSHA256
+                    baseSHA256: nil
                 )
                 try Self.ensureCommitted(intent, to: profileJSONPath)
                 await publishVerdict(.init(hasExisting: true, currentPersonaName: agentName, abilityOverview: Self.abilityOverview))
@@ -55,27 +39,24 @@ extension OnboardingClient {
             }
         }
     }
+    private static let profilePresent = OnboardingCompleteResult(
+        ok: false,
+        error: "profile_already_present",
+        detail: "I found a saved profile and left it unchanged."
+    )
     private func profileRepairRefusalLocked() throws -> OnboardingCompleteResult? {
         if try Self.loadTransactionIfPresent(at: transactionManifestPath, profilePath: profileJSONPath) != nil {
             return OnboardingCompleteResult(
                 ok: false,
                 error: "onboarding_in_progress",
-                detail: "An interrupted onboarding transaction already owns profile.json. Resume it instead of repairing."
+                detail: "I found an unfinished setup with names already saved."
             )
         }
-        let fm = FileManager.default
         guard try NativeAgentPublicSafety.checkedOnboardingCompletion(dataRoot: dataRoot) else {
             return OnboardingCompleteResult(
                 ok: false,
                 error: "profile_repair_not_required",
-                detail: "No completed onboarding was found on this Mac, so there is no profile to repair."
-            )
-        }
-        guard !fm.fileExists(atPath: profileJSONPath.path) else {
-            return OnboardingCompleteResult(
-                ok: false,
-                error: "profile_already_present",
-                detail: "profile.json is present; repair never overwrites existing bytes."
+                detail: "I can’t restore our names until setup is complete."
             )
         }
         return nil

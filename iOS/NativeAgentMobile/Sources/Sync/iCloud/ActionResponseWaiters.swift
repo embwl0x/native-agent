@@ -10,12 +10,13 @@ final class ActionResponseWaiters {
     private var arrived: Set<String> = []
     private var armed: Set<String> = []
 
+    var isWaiting: Bool { !armed.isEmpty }
+
     func arm(_ correlationID: String) {
         if armed.insert(correlationID).inserted { arrived.remove(correlationID) }
     }
 
     func disarm(_ correlationID: String) {
-        iCloudBridge.shared.retireDelivery(for: correlationID)
         armed.remove(correlationID)
         arrived.remove(correlationID)
         for token in Array((waiters[correlationID] ?? [:]).keys) {

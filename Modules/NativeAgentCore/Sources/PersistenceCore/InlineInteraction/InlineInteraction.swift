@@ -98,15 +98,30 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
                 self.authorize = authorize; self.device = device; self.token = token; self.clientID = clientID
                 self.scopes = scopes; self.redirect = redirect; self.clientAuth = clientAuth; self.resource = resource
             }
+            public var grant: [String: String] {
+                var named = ["authorize": authorize, "device": device, "token": token, "client": clientID, "redirect": redirect,
+                             "auth": clientAuth, "resource": resource].compactMapValues { $0 }
+                let asked = Set((scopes ?? "").split(whereSeparator: \.isWhitespace).map(String.init))
+                named["scopes"] = asked.isEmpty ? nil : asked.sorted().joined(separator: " ")
+                return named
+            }
         }
+
+        public static func destinations(_ hosts: [String], _ programs: [String]) -> [String] { hosts + programs.map { "program " + $0 } }
 
         public init(hosts: [String], programs: [String], signIn: SignIn? = nil, remove: Bool = false, stops: [String] = []) {
             self.hosts = hosts; self.programs = programs; self.signIn = signIn; self.remove = remove ? true : nil
             self.stops = stops.isEmpty ? nil : stops
         }
 
-        public var line: String {
-            (hosts + programs.map { "program \($0)" }).joined(separator: ", ")
+        public var line: String { Self.destinations(hosts, programs).joined(separator: ", ") }
+
+        public var grant: String {
+            if remove == true { return "removed" }
+            let how = signIn.map { "sign-in " + $0.grant.sorted { $0.key < $1.key }.map { $0.key + "=" + $0.value }.joined(separator: " ") } ?? "pasted"
+            let gone = (stops ?? []).sorted()
+            return how + " for " + Self.destinations(hosts, programs).sorted().joined(separator: ",")
+                + (gone.isEmpty ? "" : " and no longer for " + gone.joined(separator: ","))
         }
     }
 
@@ -115,6 +130,7 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         public var selection: String?
         public var summary: String
         public var scope: Scope?
+        public var limited: Bool?
 
         public init(selection: String? = nil, summary: String, scope: Scope? = nil) {
             self.selection = selection
@@ -153,7 +169,7 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
             case .settled(let outcome): return outcome.summary
             case .declined: return "Declined."
             case .failed(let reason), .stopped(let reason): return reason
-            case .superseded: return "A newer card replaced this one."
+            case .superseded: return "I asked this again, and the newer card took this one's place."
             case .unknown(let raw): return "This card is in a state this version does not know: \(raw)."
             }
         }
@@ -268,6 +284,11 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         public var peerSources: [String]?
         public var elevatedPeerSources: [String]?
 
+        private static let runPrefix = "interaction-"
+        public static func continues(_ run: String) -> Bool { run.hasPrefix(runPrefix) }
+        public static func resumeRun(of card: String) -> String { runPrefix + card }
+        public var askedBy: String { resumeRunId.hasPrefix(Self.runPrefix) ? String(resumeRunId.dropFirst(Self.runPrefix.count)) : resumeRunId }
+
         public init(
             originRunId: String? = nil,
             toolCallId: String? = nil,
@@ -276,7 +297,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
             mode: Mode,
             state: ResumeState = .waiting,
             resumeRunId: String,
-            resumeText: String? = nil,
             replayedAt: Date? = nil,
             replayedResult: String? = nil,
             signatureReceipt: String? = nil,
@@ -297,7 +317,6 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
             self.mode = mode
             self.state = state
             self.resumeRunId = resumeRunId
-            self.resumeText = resumeText
         }
     }
 
@@ -329,8 +348,10 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
     public var continuation: Continuation?
     public var secret: SecretAsk?
     public var waitingOn: WaitingOn?
+    public var answeredGrants: [String]?
     public var modelAtStart: String?
     public var receiptIDs: [String]?
+    public var replacedBy: String?
 
 
     public init(
@@ -383,6 +404,8 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         target.isEmpty ? additionalTargets : [target] + additionalTargets
     }
 
+    public var pairingPhone: String? { kind == .connector && target == "iphone" ? options.first?.id : nil }
+
     public var textLaneProse: String {
         var line = why.trimmingCharacters(in: .whitespacesAndNewlines)
         if let last = line.last, !".!?".contains(last) { line += "." }
@@ -425,55 +448,37 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         return first.lowercased() + rest
     }
 
-    public func running() -> InlineInteraction {
+    private func changing(to state: State, settledAt: Date?) -> InlineInteraction {
         var copy = self
-        copy.state = .running
+        copy.state = state
+        copy.settledAt = settledAt
         copy.revision += 1
         copy.waitingOn = nil
+        copy.answeredGrants = nil
         return copy
     }
+
+    public func running() -> InlineInteraction { changing(to: .running, settledAt: nil) }
 
     public func settled(_ outcome: Outcome, at date: Date = Date()) -> InlineInteraction {
-        var copy = self
-        copy.state = .settled(outcome)
-        copy.settledAt = date
-        copy.revision += 1
-        copy.waitingOn = nil
-        return copy
+        changing(to: .settled(outcome), settledAt: date)
     }
 
-    public func declined(at date: Date = Date()) -> InlineInteraction {
-        var copy = self
-        copy.state = .declined
-        copy.settledAt = date
-        copy.revision += 1
-        copy.waitingOn = nil
-        return copy
-    }
+    public func declined(at date: Date = Date()) -> InlineInteraction { changing(to: .declined, settledAt: date) }
 
     public func failed(reason: String, at date: Date = Date()) -> InlineInteraction {
-        var copy = self
-        copy.state = .failed(reason: reason)
-        copy.settledAt = date
-        copy.revision += 1
-        copy.waitingOn = nil
-        return copy
+        changing(to: .failed(reason: reason), settledAt: date)
     }
 
     public func stopped(reason: String, at date: Date = Date()) -> InlineInteraction {
-        var copy = self
-        copy.state = .stopped(reason: reason)
-        copy.settledAt = date
-        copy.revision += 1
-        copy.waitingOn = nil
-        return copy
+        changing(to: .stopped(reason: reason), settledAt: date)
     }
 
     private enum CodingKeys: String, CodingKey {
         case version, id, revision, kind, target, additionalTargets, mode, title, why
         case primaryActionLabel, secondaryActionLabel, declineConsequence
         case persistenceNote, cardProse, options, primaryScope, state, createdAt, settledAt
-        case continuation, secret, waitingOn, modelAtStart, receiptIDs
+        case continuation, secret, waitingOn, answeredGrants, modelAtStart, receiptIDs, replacedBy
     }
 
     private struct WireState: Codable {
@@ -508,8 +513,10 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         continuation = try container.decodeIfPresent(Continuation.self, forKey: .continuation)
         secret = try container.decodeIfPresent(SecretAsk.self, forKey: .secret)
         waitingOn = try container.decodeIfPresent(WaitingOn.self, forKey: .waitingOn)
+        answeredGrants = try container.decodeIfPresent([String].self, forKey: .answeredGrants)
         modelAtStart = try container.decodeIfPresent(String.self, forKey: .modelAtStart)
         receiptIDs = try container.decodeIfPresent([String].self, forKey: .receiptIDs)
+        replacedBy = try container.decodeIfPresent(String.self, forKey: .replacedBy)
         let wire = try container.decode(WireState.self, forKey: .state)
         switch wire.name {
         case "pending": state = .pending
@@ -555,18 +562,14 @@ public struct InlineInteraction: Codable, Sendable, Equatable, Identifiable {
         try container.encodeIfPresent(continuation, forKey: .continuation)
         try container.encodeIfPresent(secret, forKey: .secret)
         try container.encodeIfPresent(waitingOn, forKey: .waitingOn)
+        try container.encodeIfPresent(answeredGrants, forKey: .answeredGrants)
         try container.encodeIfPresent(modelAtStart, forKey: .modelAtStart)
         try container.encodeIfPresent(receiptIDs, forKey: .receiptIDs)
-        let wire: WireState
+        try container.encodeIfPresent(replacedBy, forKey: .replacedBy)
+        var wire = WireState(name: state.name, outcome: state.outcome, reason: nil)
         switch state {
-        case .pending: wire = WireState(name: "pending", outcome: nil, reason: nil)
-        case .running: wire = WireState(name: "running", outcome: nil, reason: nil)
-        case .settled(let outcome): wire = WireState(name: "settled", outcome: outcome, reason: nil)
-        case .declined: wire = WireState(name: "declined", outcome: nil, reason: nil)
-        case .superseded: wire = WireState(name: "superseded", outcome: nil, reason: nil)
-        case .failed(let reason): wire = WireState(name: "failed", outcome: nil, reason: reason)
-        case .stopped(let reason): wire = WireState(name: "stopped", outcome: nil, reason: reason)
-        case .unknown(let raw): wire = WireState(name: raw, outcome: nil, reason: nil)
+        case .failed(let reason), .stopped(let reason): wire.reason = reason
+        default: break
         }
         try container.encode(wire, forKey: .state)
     }

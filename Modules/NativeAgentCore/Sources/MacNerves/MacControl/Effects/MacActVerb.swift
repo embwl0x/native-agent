@@ -12,4 +12,5 @@ public enum MacActVerb: String, Sendable, Equatable, CaseIterable {
     case toggle
     case dismiss
     case scroll
+    case goToFolder = "go_to_folder"
 }

@@ -3,17 +3,13 @@ import Foundation
 import NativeAgentCore
 import SenseCore
 import PersistenceCore
-// Blueprint: | `CognitiveSubstrate+Persistence.swift` | `persistAffectAndNodes`, shared affect checkpoint with memory cooldowns and checked stage repair |
+// Blueprint: | `CognitiveSubstrate+Persistence.swift` | `persistAffectAndNodes`, shared affect checkpoint with memory cooldowns and the stages not yet saved |
 
 extension CognitiveSubstrate {
     public func persistAffectAndNodes() async throws {
         guard configuration.enabled, configuration.persistenceEnabled else { return }
         guard store != nil else { throw CognitivePersistenceError.storeUnavailable }
-        if forgettingInFlight {
-            forgettingDiscarded.append((kind: "snapshot", id: UUID()))
-            forgettingDiscarded.append(contentsOf: affectCheckpoint().map { (kind: $0.kind, id: $0.id) })
-            throw CognitiveWriteDiscarded()
-        }
+        guard !forgettingInFlight else { throw CognitiveWriteDiscarded() }
         guard !persistenceHealth.writesBlocked else {
             throw CognitivePersistenceError.writesBlocked(
                 status: persistenceHealth.status, detail: persistenceHealth.failureDetail)
@@ -59,7 +55,7 @@ extension CognitiveSubstrate {
     public func recordReceipt(kind: String, payload: JSONValue = .object([:]), id: UUID = UUID()) async {
         guard configuration.enabled, configuration.persistenceEnabled, let store else { return }
         do { try await store.appendReceipt(kind: kind, payload: payload, at: dependencies.now(), id: id) } catch {
-            oweUnsaved("receipt.\(kind)", error, store: store)
+            nativeLog("cognition: receipt %@ was not saved: %@", kind, error.localizedDescription)
         }
     }
 
@@ -79,16 +75,12 @@ extension CognitiveSubstrate {
     }
 
     private func checkingPersistenceOutcome(_ stage: String, _ operation: () async throws -> Bool) async throws {
-        guard let store else { throw CognitivePersistenceError.storeUnavailable }
+        guard store != nil else { throw CognitivePersistenceError.storeUnavailable }
         let epoch = mindEpoch
         do {
             guard try await operation() else { return }
             try requireMindEpoch(epoch)
-            let wasUnsaved = unsavedStages.remove(stage) != nil
-            guard wasUnsaved || stage == "capsule_presentation" || stage == "mind.self" || stage == "mind.self.read" else { return }
-            RepairOwed.settle(Self.dataRoot(of: store), operation: "cognition.persist:" + stage,
-                              evidence: .init(source: "cognition/cognition.sqlite", id: stage))
-            guard wasUnsaved else { return }
+            guard unsavedStages.remove(stage) != nil else { return }
             guard unsavedStages.isEmpty, persistenceHealth.failureStage == "unsaved", !persistenceHealth.writesBlocked else { return }
             persistenceHealth = CognitivePersistenceHealth(
                 status: .healthy, writesBlocked: false,
@@ -98,7 +90,7 @@ extension CognitiveSubstrate {
             try requireMindEpoch(epoch)
             if let refusal = error as? CognitivePersistenceError, case .writesBlocked = refusal { throw error }
             if error is CognitiveWriteDiscarded { throw error }
-            oweUnsaved(stage, error, store: store)
+            nativeLog("cognition: %@ was not saved: %@", stage, error.localizedDescription)
             if !stage.hasPrefix("receipt."), !persistenceHealth.writesBlocked {
                 unsavedStages.insert(stage)
                 persistenceHealth = CognitivePersistenceHealth(
@@ -111,33 +103,6 @@ extension CognitiveSubstrate {
             }
             throw error
         }
-    }
-
-    private func oweUnsaved(_ stage: String, _ error: Error, store: CognitiveSQLiteStore) {
-        let selfReading = stage == "mind.self" || stage == "mind.self.read"
-        RepairOwed.owe(Self.dataRoot(of: store), id: "cognition-persist:" + UUID().uuidString.lowercased(), kind: .run,
-                       operation: "cognition.persist:" + stage, owner: "cognition",
-                       words: "The agent's \(stage) was not saved: \(error.localizedDescription)",
-                       nextCall: selfReading ? ToolFailureError.call("app", ["action": .string("mind.sleep")]) : nil)
-    }
-
-    func oweFailedClear(_ discarded: [(kind: String, id: UUID)], error: Error) {
-        guard let store, !discarded.isEmpty else { return }
-        var seen = Set<String>()
-        let names = discarded.compactMap { piece -> String? in
-            let name = piece.kind == "snapshot" ? "nodes" : "\(piece.kind) \(piece.id.uuidString.prefix(8))"
-            return seen.insert(name).inserted ? name : nil
-        }
-        let listed = names.prefix(12).joined(separator: ", ")
-            + (names.count > 12 ? " and \(names.count - 12) more" : "")
-        RepairOwed.owe(Self.dataRoot(of: store), id: "cognition-persist:" + UUID().uuidString.lowercased(), kind: .run,
-                       operation: "cognition.persist:clear", owner: "cognition",
-                       words: "A Clear failed (\(error.localizedDescription)); these writes made during it were not"
-                           + " saved and land on their next change: \(listed)")
-    }
-
-    private static func dataRoot(of store: CognitiveSQLiteStore) -> URL {
-        store.databaseURL.deletingLastPathComponent().deletingLastPathComponent()
     }
 
     public func receiptReadSnapshot(limit: Int = 40) async -> CognitiveReceiptRead {
@@ -171,10 +136,7 @@ extension CognitiveSubstrate {
     ) async throws {
         guard configuration.persistenceEnabled else { return }
         guard let store else { throw CognitivePersistenceError.storeUnavailable }
-        if forgettingInFlight {
-            forgettingDiscarded.append(contentsOf: artifacts.map { (kind: $0.kind, id: $0.id) })
-            throw CognitiveWriteDiscarded()
-        }
+        guard !forgettingInFlight else { throw CognitiveWriteDiscarded() }
         guard !persistenceHealth.writesBlocked else {
             throw CognitivePersistenceError.writesBlocked(
                 status: persistenceHealth.status, detail: persistenceHealth.failureDetail)
@@ -190,11 +152,7 @@ extension CognitiveSubstrate {
     ) async throws {
         guard configuration.persistenceEnabled else { return }
         guard let store else { throw CognitivePersistenceError.storeUnavailable }
-        if forgettingInFlight {
-            forgettingDiscarded.append((kind: "snapshot", id: UUID()))
-            forgettingDiscarded.append(contentsOf: artifacts.map { (kind: $0.kind, id: $0.id) })
-            throw CognitiveWriteDiscarded()
-        }
+        guard !forgettingInFlight else { throw CognitiveWriteDiscarded() }
         guard !persistenceHealth.writesBlocked else {
             throw CognitivePersistenceError.writesBlocked(
                 status: persistenceHealth.status,
@@ -280,6 +238,7 @@ extension CognitiveSubstrate {
     }
 
     func enforceReflectionReceiptCap() {
+        guard reflectionReceipts.count > reflectionReceiptCap else { return }
         let settled = reflectionReceipts.values.filter { !$0.owesSettlement }.sorted { $0.createdAt > $1.createdAt }
         for receipt in settled.dropFirst(reflectionReceiptCap) { reflectionReceipts[receipt.id] = nil }
     }

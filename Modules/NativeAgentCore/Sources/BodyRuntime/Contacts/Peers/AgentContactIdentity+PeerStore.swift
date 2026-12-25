@@ -4,7 +4,7 @@ import NativeAgentCore
 
 extension AgentContactIdentity {
     public init(dataRoot: URL, peers: [AgentPeerContact]? = nil) throws {
-        let contacts = try peers ?? AgentPeerStore(dataRoot: dataRoot).read()
+        let contacts = try peers ?? AgentPeerStore(dataRoot: dataRoot).list()
         self.init(contacts: contacts)
     }
     public init(contacts: [AgentPeerContact]) {

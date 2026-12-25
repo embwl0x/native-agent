@@ -26,9 +26,11 @@ package enum AgentWorkspaceArrivals {
         let text: String
         let source: String
         let truncated: Bool
+        let whose: String?
         var value: JSONValue {
-            .object(["text": .string(text), "source": .string(source),
-                "truncated": .bool(truncated), "untrusted_content": .bool(true)])
+            var fields: [String: JSONValue] = ["text": .string(text), "source": .string(source), "truncated": .bool(truncated)]
+            if let whose { fields[WhoseWords.key] = .array([.string(whose)]) }
+            return .object(fields)
         }
     }
 
@@ -116,10 +118,10 @@ package enum AgentWorkspaceArrivals {
         return await AgentWorkspaceNavigation.shared.arrivalNotice(workspace: workspace, dataRoot: dataRoot, scope: scope, announce: announce)
     }
 
-    static func preview(_ text: String?, source: String, alreadyTruncated: Bool = false) -> Preview? {
+    static func preview(_ text: String?, source: String, alreadyTruncated: Bool = false, whose: String? = nil) -> Preview? {
         guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let excerpt = String(text.prefix(240))
-        return .init(text: excerpt, source: source, truncated: alreadyTruncated || text.count > excerpt.count)
+        return .init(text: excerpt, source: source, truncated: alreadyTruncated || text.count > excerpt.count, whose: whose)
     }
 
     static func receiptPreview(_ receipt: [String: JSONValue], kind: Kind?) -> Preview? {

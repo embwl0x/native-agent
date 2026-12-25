@@ -6,17 +6,20 @@ import MindCore
 import DeskCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `AgentScreen+Today.swift` | Read and render today's conversations: doors, lines each way and a read for each |
+// Blueprint: | `AgentScreen+Today.swift` | Home Today: the account since the previous verified message and the conversations that moved |
 
 extension AgentScreen {
-    static func todayReading(dataRoot: URL) throws -> (day: Date, conversations: [(activity: ConversationDay, title: String?)]) {
-        let now = Date()
-        let day = Calendar.current.startOfDay(for: now)
-        guard try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) else { return (day: day, conversations: []) }
-        let activity = try ChatHistoryIndex.shared(dataRoot: dataRoot).day(since: day, until: now)
-        guard !activity.isEmpty else { return (day: day, conversations: []) }
+    static func todayReading(dataRoot: URL) throws -> (day: Date, conversations: [(activity: ConversationDay, title: String?)], asks: Presences.Reading) {
+        let now = Date(), day = Calendar.current.startOfDay(for: now)
+        guard try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) else { return (day: day, conversations: [], asks: .init()) }
+        return (day, try conversations(dataRoot, from: day, through: now), Presences.includingChats(.init(), root: dataRoot, excluding: nil))
+    }
+
+    private static func conversations(_ dataRoot: URL, from: Date, through: Date) throws -> [(activity: ConversationDay, title: String?)] {
+        let activity = try ChatHistoryIndex.shared(dataRoot: dataRoot).day(since: from, until: through)
+        guard !activity.isEmpty else { return [] }
         let sessions = try ChatSessionIndexFile.snapshot(at: DataRootPaths.chatSessionIndex(in: dataRoot))
-        let conversations = activity
+        return activity
             .filter { $0.session != Attention.stream && !sessions.sessionConversation.isHelper($0.session) }
             .sorted { ($0.last, $0.session) > ($1.last, $1.session) }
             .map { row in
@@ -24,7 +27,6 @@ extension AgentScreen {
                     .flatMap { clip(ChatSecretRedactor.redactText($0), 60).trimmedNonEmpty }
                 return (activity: row, title: title)
             }
-        return (day: day, conversations: conversations)
     }
 
     static func todayLine(_ entry: (activity: ConversationDay, title: String?), world: AgentWorld, person: String)
@@ -48,21 +50,34 @@ extension AgentScreen {
         return detail.joined(separator: " · ")
     }
 
-    static func todayRoom(workspace: WorkspaceOperation, dataRoot: URL, now: Date = Date()) async -> String {
-        var world = await readWorld(workspace: workspace, dataRoot, now: now)
-        do { world.today = try todayReading(dataRoot: dataRoot) } catch { return nameFailure(error) }
-        guard let rows = world.today?.conversations, !rows.isEmpty else {
-            return screen(["TODAY"], [["No conversations have moved today, or Remember across conversations is off."]], verbs: [])
+    static func todayRoom(workspace: WorkspaceOperation, dataRoot: URL, scope: String, now: Date = Date()) async -> String {
+        let restricted = workspace.previewing || workspace.turn?.doorPreview != nil || WorkAudience(workspace, scope: scope, root: dataRoot).limited
+        let visit = restricted ? nil : workspace.turn.flatMap(UserTurnStamp.visit)
+        let day = Calendar.current.startOfDay(for: now)
+        var account = TodayAccount(day: day, previous: visit?.previous, now: now)
+        do {
+            guard try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) else {
+                return "TODAY · Remember across conversations is off."
+            }
+        } catch { return nameFailure(error) }
+        if let visit, let turn = workspace.turn {
+            await account.read(turn: turn, door: visit.door, store: workspace.jobs)
         }
-        let person = names(dataRoot).person
-        var lines = rows.prefix(30).map { entry -> String in
-            let line = todayLine(entry, world: world, person: person)
-            let when = friendly(entry.activity.last, now: now), id = String(entry.activity.session.prefix(8))
-            return [clip(line.title, 60), line.detail, when, id].joined(separator: " · ")
-        }
-        if rows.count > 30 { lines.append("+\(rows.count - 30) earlier today") }
-        lines.append("One conversation's newest lines: app {action:\"chat.search\", args:{session_id:\"\(rows[0].activity.session.prefix(8))\", "
-            + "sort:\"newest\", limit:12}}")
-        return screen(["TODAY", "newest first"], [[daySoFar(world, pointer: false) ?? ""], lines], verbs: [])
+        var lines = account.lines
+        do {
+            let rows = try conversations(dataRoot, from: account.start, through: now)
+            if let first = rows.first {
+                let world = await readWorld(workspace: workspace, dataRoot, now: now)
+                let person = names(dataRoot).person
+                lines.append("Conversations since " + account.time(account.start))
+                for entry in rows {
+                    let line = todayLine(entry, world: world, person: person)
+                    lines.append([account.time(entry.activity.last), clip(line.title, 60), line.detail,
+                                  String(entry.activity.session.prefix(8))].joined(separator: " · "))
+                }
+                lines.append("Open one: chat.search {session_id:\"\(first.activity.session.prefix(8))\",sort:\"newest\"}")
+            } else { lines.append("No indexed conversations in this period.") }
+        } catch { lines.append("Conversations unavailable: " + nameFailure(error)) }
+        return lines.joined(separator: "\n")
     }
 }

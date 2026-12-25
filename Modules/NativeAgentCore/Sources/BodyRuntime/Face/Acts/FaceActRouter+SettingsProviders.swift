@@ -30,32 +30,22 @@ extension FaceActRouter {
     }
 
     func saveChatChoice(_ request: ChatChoiceWrite) async throws -> FaceActReply {
-        let choice = request.choice
-        if request.edit != .selection {
-            guard let baseline = request.expectedBaseline, baseline.provider == choice.provider, baseline.model == choice.model,
-                  (request.edit == .reasoning ? baseline.fast == choice.fast : baseline.reasoningEffort == choice.reasoningEffort) else {
-                throw Self.failure("chat_control_edit_invalid", "Change only the selected Chat control against its checked baseline.")
-            }
-        }
-        if request.edit == .fast {
-            let catalog = try await engine.providers.routing.checkedProviderSnapshot()
-            let providers = try ProvidersFacade.connections(from: catalog)
-            if let refusal = ProvidersFacade.fastChoiceRefusal(choice, providers: providers) {
-                throw Self.failure(refusal.code, refusal.message)
-            }
-        }
-        let saved = try await engine.providers.routing.saveGroupSelection(group: ProviderSurfaceGroups.chat,
-            providerID: request.edit == .selection ? choice.provider : nil, model: request.edit == .selection ? choice.model : nil,
-            reasoningEffort: request.edit == .fast || choice.reasoningEffort.isEmpty ? nil : choice.reasoningEffort,
-            serviceTier: request.edit == .reasoning ? nil : (choice.fast ? "priority" : "default"), expectedRevision: request.expectedRevision,
-            expectedChatChoice: request.expectedBaseline)
-        await engine.providers.publishCommittedRouting(saved.snapshot)
-        await engine.providers.refreshSessionsAfterRoutingWrite()
+        _ = try await engine.providers.saveChatChoice(request)
         return .provider(try await providerReadback())
     }
 
+    private static func connectionSecret(_ bytes: Data?, mode: String, saving: Bool) throws -> String? {
+        let value = try secret(bytes)
+        if mode == "api_key", saving || value?.isEmpty == false,
+           value?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+            throw failure("provider_key_empty", "Paste the key first.")
+        }
+        return value
+    }
+
     func saveProviderConnection(_ request: ProviderConnectionWrite) async throws -> FaceActReply {
-        try await engine.providers.configureProvider(id: request.id, apiKey: Self.secret(request.secret),
+        let key = try Self.connectionSecret(request.secret, mode: request.authMode, saving: true)
+        try await engine.providers.configureProvider(id: request.id, apiKey: key,
             authMode: request.authMode, defaultModel: request.defaultModel, expectedRevision: request.expectedRevision)
         let committed: [FaceCommittedField] = [.init(id: "authMode", value: .string(request.authMode))]
             + (request.defaultModel.isEmpty ? [] : [.init(id: "model", value: .string(request.defaultModel))])
@@ -85,8 +75,8 @@ extension FaceActRouter {
         if let revision = request.displayedRevision, provider.connectionRevision != revision {
             throw Self.failure("provider_conflict", "This account changed. Read Providers before checking it.")
         }
-        let probe = try await engine.providers.testConfiguredProvider(provider, authMode: request.authMode,
-            apiKey: Self.secret(request.secret) ?? "")
+        let key = try Self.connectionSecret(request.secret, mode: request.authMode, saving: false)
+        let probe = try await engine.providers.testConfiguredProvider(provider, authMode: request.authMode, apiKey: key ?? "")
         return .providerTest(.init(result: probe.result, credentialReady: probe.credentialReady, credentialMatches: probe.credentialMatches))
     }
 
@@ -133,8 +123,7 @@ extension FaceActRouter {
         if let issue = await NativeOAuthFlow.saveAnthropicSetupToken(token, dataRoot: engine.dataRoot) {
             throw Self.failure("setup_token_failed", NativeAppSecretRedactor.redactText(issue))
         }
-        engine.providers.fetchModelListInBackground(after: "anthropic_oauth_direct")
-        var issue: WireFailure?
+        var issue = await engine.providers.adoptSignIn("anthropic_oauth_direct")
         do { _ = try await providerReadback() }
         catch {
             let message = "The setup token was saved, but Providers could not be read."

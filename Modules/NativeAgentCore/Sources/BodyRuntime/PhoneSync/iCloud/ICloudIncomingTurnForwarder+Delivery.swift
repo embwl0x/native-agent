@@ -7,7 +7,7 @@ import PersistenceCore
 import DeskCore
 import SenseCore
 import ProviderRouting
-// Blueprint: | `ICloudIncomingTurnForwarder+Delivery.swift` | Signed phone reply progress, terminal publication and retained delivery. |
+// Blueprint: | `ICloudIncomingTurnForwarder+Delivery.swift` | How a phone's turn ends for the phone: its saved answer, an ending in words, or no words at all |
 
 extension ICloudIncomingTurnForwarder {
     @MainActor
@@ -62,7 +62,7 @@ extension ICloudIncomingTurnForwarder {
         _ outcome: MacSyncEngine.ICloudChatOutcome, _ phone: ICloudPhoneCall, resolvedSessionID: String, turnID: String,
         turn: Turn, replyMetadata: [String: String]
     ) async -> Bool {
-        let (msg, route, routeKey) = (phone.msg, phone.route, phone.routeKey)
+        let (msg, route, routeKey) = (phone.msg, phone.route, phone.route.routeKey)
         let response: ChatResponse
         switch outcome {
         case .undispatched:
@@ -122,82 +122,16 @@ extension ICloudIncomingTurnForwarder {
                 firstPublication: true)
             if verdict == .completed, response.terminalState == .failed || response.terminalState == .stopped {
                 let stopped = response.terminalState == .stopped
-                let text = response.output.isEmpty
-                    ? iCloudBridge.phoneErrorDetail(response.statusDetail
-                        ?? (stopped ? "NativeAgent cancelled that reply." : "The reply could not be completed."))
-                    : response.output
-                await sync.relay.sendICloudReplyPushNotification(text: text, sessionID: resolvedSessionID,
-                    correlationID: msg.id, kind: stopped ? "cancelled" : "error")
+                let row = response.message
+                let answer = row?.row.savedSession == resolvedSessionID && row?.savedRunID == msg.id && row?.role == "assistant"
+                    ? row?.savedMessageID : nil
+                await sync.relay.sendICloudReplyPushNotification(sessionID: resolvedSessionID,
+                    correlationID: msg.id, kind: stopped ? "cancelled" : "error", messageID: answer)
             }
         } catch {
             nativeLog("[iCloudBridge] failed to publish CloudKit reply for msg %@: %@", msg.id, error.localizedDescription)
         }
         port.completed(sessionID: resolvedSessionID)
         return true
-    }
-
-    func sendICloudTextDelta(
-        _ flush: ICloudTextDeltaFlush,
-        turn: Turn,
-        sender: ICloudConflatedSender,
-        sessionID: String,
-        correlationID: String,
-        replyTo: String,
-        targetSourceKey: String
-    ) {
-        sender.submit(key: "movement") {
-            do {
-                _ = try await sync.bridge.sendChatMessage(
-                    text: flush.text,
-                    sessionID: sessionID,
-                    correlationID: correlationID,
-                    metadata: [
-                        "kind": "text_delta",
-                        "seq": String(flush.sequence),
-                        "flushReason": flush.reason.rawValue,
-                        "coalesced": "true",
-                        "chars": String(flush.text.count),
-                        "transport": "icloud",
-                        "source": "mac",
-                        "replyTo": replyTo,
-                        "targetSourceKey": targetSourceKey
-                    ]
-                )
-                TurnTraceBus.fire(TurnTraceEvent(turnId: turn.id, kind: "phone.deltaAccepted",
-                    sessionId: sessionID, surface: "ios", payload: .object([
-                        "messageId": .string(correlationID), "seq": .int(Int64(flush.sequence))
-                    ]), turn: turn))
-            } catch {
-                nativeLog("[iCloudBridge] failed text_delta seq=%d msg=%@: %@", flush.sequence, correlationID, "\(error)")
-            }
-        }
-    }
-
-    func sendICloudPresence(
-        _ line: String,
-        sender: ICloudConflatedSender,
-        sessionID: String,
-        correlationID: String,
-        replyTo: String,
-        targetSourceKey: String
-    ) {
-        sender.submit(key: "movement") {
-            do {
-                _ = try await sync.bridge.sendChatMessage(
-                    text: line,
-                    sessionID: sessionID,
-                    correlationID: correlationID,
-                    metadata: [
-                        "kind": "writing",
-                        "transport": "icloud",
-                        "source": "mac",
-                        "replyTo": replyTo,
-                        "targetSourceKey": targetSourceKey
-                    ]
-                )
-            } catch {
-                nativeLog("[iCloudBridge] failed writing msg=%@: %@", correlationID, "\(error)")
-            }
-        }
     }
 }

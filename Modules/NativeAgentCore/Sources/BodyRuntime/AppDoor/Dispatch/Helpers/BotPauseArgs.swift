@@ -12,7 +12,7 @@ struct BotPauseArgs: StandingBotArgs {
     let details: Bool?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        id = try door.string(Self.idField)!
+        id = try door.thingID(Self.idField) ?? ""
         paused = try door.bool(Self.pausedField)!
         details = try door.bool(Self.detailsField)
     }

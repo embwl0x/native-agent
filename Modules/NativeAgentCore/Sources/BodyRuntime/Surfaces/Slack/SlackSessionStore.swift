@@ -155,8 +155,7 @@ struct SlackSessionStore: Sendable {
             source: "slack",
             sourceKey: inbound.sessionKey,
             kind: inbound.isDirectMessage ? .direct : .channel,
-            dataRoot: dataRoot,
-            context: "SlackSocketModeLoop.ensureSessionRow"
+            dataRoot: dataRoot
         )
     }
 

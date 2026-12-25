@@ -1,48 +1,63 @@
 import SwiftUI
 import NativeAgentShared
 import UIKit
-// Blueprint: | `AliveConnection.swift` | Shared Mac connection wording, the connection fact's dot (calm holds, quiet waits, trouble broken), pairing guidance and snapshot freshness |
+// Blueprint: | `AliveConnection.swift` | Mac connection facts and update link in Chat and Settings, pairing guidance and snapshot freshness |
 
 enum AliveConnection {
     static let unpaired = "Not paired with your Mac yet"
-    static let noICloud = "No iCloud on this iPhone"
     static let pairToChange = "Pair with your Mac to change this"
+}
 
-    static func line(_ connection: NAPhoneConnection) -> String {
-        connection.holds ? "Here" : connection.headline.line
+struct MacUpdateLink: View {
+    let url: URL
+
+    var body: some View {
+        HStack {
+            Link(MacWait.updateTitle, destination: url)
+            ShareLink(item: url) {
+                Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Share the Mac update link")
+        }
+        .font(.subheadline.weight(.semibold))
+        .buttonStyle(.borderless)
     }
 }
 
-struct AliveConnectionFactLine: View {
-    let label: String
-    let fact: NAPhoneConnection.Fact
+struct MacStatusDetail: View {
+    @Environment(PairedMacClient.self) private var client
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
-            AliveFactDot(state: fact.state)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(label).font(.footnote.weight(.semibold)).foregroundStyle(AlivePalette.text)
-                Text(fact.line).font(.footnote).foregroundStyle(AlivePalette.secondary)
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+            ForEach(client.connection.facts, id: \.label) { item in
+                let fact = item.fact
+                HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
+                    Circle()
+                        .fill(fact.state == .holds ? AlivePalette.calm : fact.state == .waiting ? AlivePalette.tertiary : AlivePalette.trouble)
+                        .frame(width: 8, height: 8)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.label).fontWeight(.semibold)
+                        Text(fact.line).foregroundStyle(AlivePalette.secondary)
+                        if fact.state != .holds, let lever = fact.lever { Text(lever) }
+                    }
                     .fixedSize(horizontal: false, vertical: true)
-                if fact.state != .holds, let lever = fact.lever {
-                    Text(lever).font(.footnote).foregroundStyle(AlivePalette.text)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .accessibilityElement(children: .combine)
+            }
+            if let update = client.interruption?.update { MacUpdateLink(url: update) }
+            if let seen = client.lastSeenAt {
+                let state = StatusConnectionPresentation.syncState(lastSyncedAt: seen)
+                if case .clockMismatch(let by) = state {
+                    Text("Your Mac’s last contact is \(StatusConnectionPresentation.ageText(by)) ahead of this phone.")
+                } else { LabeledContent("Mac last seen") { Text(seen, style: .relative) } }
+            }
+            if let read = iCloudSyncEngine.shared.lastSyncAt {
+                LabeledContent("Last snapshot read") { Text(read, style: .relative) }
             }
         }
-        .accessibilityElement(children: .combine)
-    }
-}
-
-struct AliveFactDot: View {
-    let state: NAPhoneConnection.State
-    var size: CGFloat = 8
-
-    var body: some View {
-        Circle()
-            .fill(state == .holds ? AlivePalette.calm : state == .waiting ? AlivePalette.tertiary : AlivePalette.trouble)
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
+        .font(.footnote)
+        .foregroundStyle(AlivePalette.text, AlivePalette.secondary, AlivePalette.tertiary)
     }
 }
 
@@ -68,17 +83,19 @@ struct AliveFreshnessNote: View {
 
     var body: some View {
         let reason = MacSnapshotGroupStaleness.reason(in: sync.staleSnapshotGroups, group: group)
-        if !pairingStore.usesICloudTransport {
-            AliveNoteAction(title: "Pair with Mac", hint: "Connects this iPhone to your Mac") { showsPairing = true }
-                .padding(.horizontal, NativeAgentSpacing.xs)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .sheet(isPresented: $showsPairing) {
-                    PairingView(onSkip: { showsPairing = false }, onPaired: { showsPairing = false })
-                }
-        } else {
-            MacSnapshotFreshnessBadge(
-                lastSyncedAt: sync.transportDeliveryAt(screenGroup: group),
-                staleGroupReason: reason)
+        VStack(spacing: 0) {
+            if !pairingStore.usesICloudTransport {
+                AliveNoteAction(title: "Pair with Mac", hint: "Connects this iPhone to your Mac") { showsPairing = true }
+                    .padding(.horizontal, NativeAgentSpacing.xs)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                MacSnapshotFreshnessBadge(
+                    lastSyncedAt: sync.transportDeliveryAt(screenGroup: group),
+                    staleGroupReason: reason)
+            }
+        }
+        .sheet(isPresented: $showsPairing) {
+            PairingView(onSkip: { showsPairing = false }, onPaired: { showsPairing = false })
         }
     }
 }

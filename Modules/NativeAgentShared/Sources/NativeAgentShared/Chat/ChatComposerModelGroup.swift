@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `ChatComposerModelGroup.swift` | Finished provider/model menu groups and their vendor sections |
+// Blueprint: | `ChatComposerModelGroup.swift` | Account model choices, vendor sections, picture support and listed rates |
 
 public struct ChatComposerModelGroup: Sendable, Codable, Equatable, Identifiable {
     public let id: String
@@ -32,5 +32,31 @@ public struct ChatComposerModelGroup: Sendable, Codable, Equatable, Identifiable
 
     public static func menuPath(account: String, modelID: String, name: String, splitByVendor: Bool) -> [String] {
         splitByVendor ? [account, vendorName(String(modelID.prefix { $0 != "/" })), name] : [account, name]
+    }
+}
+
+public extension ProviderModelInfo {
+    var menuName: String {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (label.isEmpty ? id : label) + (supports_vision ? "" : " · Text only")
+    }
+
+    var listedRates: String? {
+        guard let input = cost_per_1k_in, let output = cost_per_1k_out,
+              input.isFinite, output.isFinite, input >= 0, output >= 0 else { return nil }
+        func rate(_ price: Double) -> String { (price * 1000).formatted(.number.precision(.significantDigits(1...6))) }
+        return "Listed credits per million tokens · \(rate(input)) in · \(rate(output)) out"
+    }
+}
+
+public extension ProviderInfo {
+    func modelOptions(groupByAccount: Bool) -> [PartFace.Control.Option] {
+        let offered = offeredModels
+        let split = ChatComposerModelGroup.splitsByVendor(offered.map(\.id))
+        return offered.map { row in
+            let label = shownName + " · " + row.menuName
+            let path = ChatComposerModelGroup.menuPath(account: shownName, modelID: row.id, name: row.menuName, splitByVendor: split)
+            return .init(id: provider_id + "::" + row.id, label: label, path: groupByAccount || split ? path : nil)
+        }
     }
 }

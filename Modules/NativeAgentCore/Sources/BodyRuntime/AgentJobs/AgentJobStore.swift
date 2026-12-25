@@ -4,10 +4,11 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `AgentJobStore.swift` | Locked job persistence, report storage, exact return confirmation, reopening and retention. |
+// Blueprint: | `AgentJobStore.swift` | Locked job persistence, report storage, the reservation and acceptance of a followed ending, exact return confirmation, reopening and retention that keeps a job whose files are undecided. |
 
 public struct AgentJobStore: Sendable {
     public let fileURL: URL
+    private static let saved = StampedMemo<URL, [AgentJob]?>(capacity: 4)
     static let retained = 256
     static let readable = 16 * 1024 * 1024
 
@@ -29,8 +30,8 @@ public struct AgentJobStore: Sendable {
         return digest
     }
 
-    func wholeReport(_ job: AgentJob) throws -> String? {
-        guard let digest = job.report?.whole else { return nil }
+    func wholeReport(_ job: AgentJob, report: AgentJob.Report? = nil) throws -> String? {
+        guard let digest = (report ?? job.report)?.whole else { return nil }
         guard Self.isDigest(digest) else { throw CocoaError(.fileReadCorruptFile) }
         let data = try Data(contentsOf: reportURL(job.id, digest))
         guard SHA256Hex.of(data) == digest else { throw CocoaError(.fileReadCorruptFile) }
@@ -70,7 +71,7 @@ public struct AgentJobStore: Sendable {
                     open in Attention could not be read: \(error.localizedDescription)
                     """)
             }
-            for job in before where job.state.isTerminal && job.judgment != nil && job.returnOwed != true && !open.contains("job:" + job.id) {
+            for job in before where job.state.isTerminal && !job.holdsFiles && job.judgment != nil && job.returnOwed != true && !open.contains("job:" + job.id) {
                 settled[job.id] = job.returnOnce
             }
         }
@@ -85,12 +86,21 @@ public struct AgentJobStore: Sendable {
             if job.send != nil, rows.filter({ $0.send != nil && !$0.state.isTerminal }).count >= 16 {
                 throw Failure(message: "There are already 16 live sends. Read or cancel a job first.")
             }
+            if let follows = job.follows {
+                guard let prior = rows.first(where: { $0.id == follows.job }), prior.returnOnce == follows.ending, prior.judgment == nil,
+                      follows.attempt == nil || prior.attempt?.id == follows.attempt else {
+                    throw Failure(message: "The ending this continues changed or was judged. Read \(follows.job) before continuing it.")
+                }
+                if let other = rows.first(where: { $0.follows?.ending == follows.ending && $0.judgment == nil }) {
+                    throw Failure(message: "Job \(other.id) already continues that ending. Read it before sending another.")
+                }
+            }
             rows.append(job)
             while rows.count > Self.retained, let oldest = rows.indices.filter({
-                rows[$0].state.isTerminal && rows[$0].returnOwed != true && settled[rows[$0].id] == rows[$0].returnOnce })
+                rows[$0].state.isTerminal && !rows[$0].holdsFiles && rows[$0].returnOwed != true && settled[rows[$0].id] == rows[$0].returnOnce })
                 .min(by: { rows[$0].updatedAt < rows[$1].updatedAt }) { rows.remove(at: oldest) }
             guard rows.count <= Self.retained else {
-                throw Failure(message: "\(Self.retained) jobs are running, awaiting return or not yet judged. Nothing was started.")
+                throw Failure(message: "\(Self.retained) jobs are running, awaiting return, not yet judged, or hold files neither applied nor discarded. Nothing was started.")
             }
             try save(rows)
             retireFiles(keeping: Set(rows.map(\.id)))
@@ -111,7 +121,7 @@ public struct AgentJobStore: Sendable {
     func withdraw(_ id: String) throws {
         try locked {
             var rows = try load()
-            rows.removeAll { $0.id == id && $0.state == .working && $0.session == nil }
+            rows.removeAll { $0.id == id && $0.state == .working && ($0.attempt?.sent == nil || $0.send != nil) }
             try save(rows)
         }
     }
@@ -139,22 +149,56 @@ public struct AgentJobStore: Sendable {
             guard try change(&rows[i]) else { return nil }
             rows[i].updatedAt = Date()
             try save(rows)
-            if let superseded, Self.isDigest(superseded), rows[i].report?.whole != superseded { _ = unlink(reportURL(id, superseded).path) }
+            if let superseded, Self.isDigest(superseded), rows[i].report?.whole != superseded,
+               rows[i].earlier?.contains(where: { $0.report?.whole == superseded }) != true {
+                _ = unlink(reportURL(id, superseded).path)
+            }
             return rows[i]
         }
     }
 
-    func finish(_ id: String, _ change: (inout AgentJob) -> Void) throws -> AgentJob? {
+    func finish(_ id: String, told: Bool, _ change: (inout AgentJob) -> Void) throws -> AgentJob? {
         var owesReturn = false
         let job = try update(id) {
             guard !$0.state.isTerminal else { return }
             change(&$0)
-            if $0.state.isTerminal, $0.stoppedByHer != true {
+            if $0.state.isTerminal, !told {
                 $0.returnOwed = true
                 owesReturn = true
             }
         }
         return owesReturn ? job : nil
+    }
+
+    func acceptFollowed(by id: String) throws -> AgentJob? {
+        try locked {
+            var rows = try load()
+            guard let follows = rows.first(where: { $0.id == id })?.follows,
+                  let i = rows.firstIndex(where: { $0.id == follows.job }),
+                  rows[i].returnOnce == follows.ending, rows[i].judgment == nil,
+                  follows.attempt == nil || rows[i].attempt?.id == follows.attempt else { return nil }
+            try rows[i].judge(.continued, once: follows.ending, session: follows.session, evidence: id, steering: follows.steering)
+            rows[i].updatedAt = Date()
+            try save(rows)
+            return rows[i]
+        }
+    }
+
+    func receive(_ endings: [String: String], in session: String) throws {
+        try locked {
+            var rows = try load()
+            var changed = false
+            for i in rows.indices {
+                let job = rows[i]
+                guard let once = endings[job.id], job.isOwn, job.state.isTerminal, job.returnOnce == once,
+                      WorkConversation.gave(job, in: session), job.receivedIn == nil else { continue }
+                rows[i].receivedIn = session
+                rows[i].updatedAt = Date()
+                if job.endedAt == nil { rows[i].endedAt = rows[i].updatedAt }
+                changed = true
+            }
+            if changed { try save(rows) }
+        }
     }
 
     func confirmReturn(_ id: String, once: String) throws {
@@ -183,14 +227,18 @@ public struct AgentJobStore: Sendable {
         guard Set(rows.map(\.id)).count == rows.count, rows.allSatisfy({ AgentJob.isID($0.id) }) else {
             throw Failure(message: "Saved jobs contain an invalid or duplicate job identity.")
         }
-        return rows
+        guard rows.contains(where: { $0.attempt == nil }) else { return rows }
+        return zip(rows, try JSONDecoder().decode([AgentJob.Before].self, from: data)).map { $0.carrying($1) }
     }
 
     private func load() throws -> [AgentJob] {
         var rows: [AgentJob]
         do {
-            guard let data = try savedBytes() else { return [] }
-            rows = try decodeJobs(data)
+            let stored = try Self.saved.value(for: fileURL, stamps: { [SnapshotTailOpLog.fileStamp(fileURL)] }) {
+                try savedBytes().map(decodeJobs)
+            }
+            guard let stored else { return [] }
+            rows = stored
         } catch { throw repairFailure(error) }
         let life = try DataRootLife.current(in: fileURL.deletingLastPathComponent().deletingLastPathComponent())
         for i in rows.indices where DataRootLife.life(of: rows[i].lifeID) != life {
@@ -198,7 +246,7 @@ public struct AgentJobStore: Sendable {
             rows[i].restored = true
             guard !rows[i].state.isTerminal else { continue }
             rows[i].state = .stopped
-            rows[i].detail = "Stopped (restored): this job ran in an earlier life of this data root. Its session is not resumed."
+            rows[i].say(.detail, "Stopped (restored): this job ran in an earlier life of this data root. Its session is not resumed.")
         }
         return rows
     }

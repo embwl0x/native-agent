@@ -156,11 +156,6 @@ extension NativeAgentEngine {
     }
 
     public static func runRem(dataRoot root: URL, force: Bool = true, repair: Bool = false) async throws -> [String: Any] {
-        try await runRemWithEvidence(dataRoot: root, force: force, repair: repair).response
-    }
-
-    static func runRemWithEvidence(dataRoot root: URL, force: Bool, repair: Bool = false) async throws
-        -> (response: [String: Any], completionEvidence: Experience.Ref?) {
         let cognition = try requiredMind(for: root)
         let impl = try DreamREMCycle(
             dataRoot: root,
@@ -171,7 +166,8 @@ extension NativeAgentEngine {
         )
         if repair {
             let archived = try await impl.repairREM()
-            return (["ok": true, "archivedEntries": archived, "proposalsGenerated": 0, "repaired": true], nil)
+            OrganJudge.beat("rem", .worked, note: "asked: finished what the last pass left, \(archived) entries archived", cadence: DreamBackgroundWork.remCadence)
+            return ["ok": true, "archivedEntries": archived, "proposalsGenerated": 0, "repaired": true]
         }
         let report = try await DreamBackgroundWork.runREM(
             dataRoot: root, cycle: impl, cognitionRuntime: cognition, force: force
@@ -184,6 +180,6 @@ extension NativeAgentEngine {
             "archivedEntries": report.archivedEntries,
         ]
         if let skipReason = report.skipReason { response["skipReason"] = skipReason }
-        return (response, report.completionEvidence)
+        return response
     }
 }

@@ -112,11 +112,7 @@ public enum ProviderStateValidation {
         var matchingIndex: Int?
         for (index, row) in rows.enumerated() {
             guard case .object(let fields) = row else { continue }
-            let id = ["id"].compactMap { key -> String? in
-                if case .string(let value)? = fields[key] { return value }
-                return nil
-            }.first
-            guard id == providerID else { continue }
+            guard case .string(let id)? = fields["id"], id == providerID else { continue }
             _ = try JSONDecoder().decode(Provider.self, from: JSONEncoder().encode(row))
             guard matchingIndex == nil else { throw invalid("provider registry identity is invalid or duplicated") }
             matchingIndex = index
@@ -127,10 +123,9 @@ public enum ProviderStateValidation {
         return remaining
     }
 
-    private static func strings(_ fields: [String: JSONValue], _ keys: [String], nullable: Bool = false) throws {
+    private static func strings(_ fields: [String: JSONValue], _ keys: [String]) throws {
         for key in keys {
             guard let value = fields[key] else { continue }
-            if nullable, value == .null { continue }
             guard case .string = value else { throw invalid("provider field \(key) must be a string") }
         }
     }

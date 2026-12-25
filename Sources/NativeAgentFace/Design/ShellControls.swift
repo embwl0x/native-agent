@@ -1,6 +1,6 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ShellControls.swift` | The Mac's control treatments: `ShellInk`, the three inks (text, quiet, faint) and the two status inks (trouble, calm) as one style that takes the HUD's own white levels and the glass's status inks wherever it is drawn on HUD glass and the shell's inks everywhere else, `.shellFocusRing(_:focused:)`, `.shellPlain` words and `.shellGlyph` glyphs (quiet ink that lifts on hover, a fill on press, eased unless Reduce Motion is on; inside the HUD a wash of the HUD's ink for both), `.shellProminent` fills, and `ShellCloseGlyph`, the one close glyph for bars too tight for a word |
+// Blueprint: | `ShellControls.swift` | The Mac's control treatments: `ShellInk`, the three inks (text, quiet, faint) and the two status inks (trouble, calm) as one style that takes the HUD's own white levels and the glass's status inks wherever it is drawn on HUD glass and the shell's inks everywhere else, `.shellFocusRing(_:focused:)`, `.shellPlain` words, `.shellGlyph` glyphs and `.shellRow` full-width rows with an inset fill (quiet ink that lifts on hover, a fill on press, eased unless Reduce Motion is on; inside the HUD a wash of the HUD's ink for both), and `ShellCloseGlyph`, the one close glyph for bars too tight for a word |
 
 enum ShellInk: ShapeStyle {
     case text, quiet, faint, trouble, calm
@@ -49,7 +49,7 @@ private struct ShellFocusRing<S: InsettableShape>: ViewModifier {
 }
 
 struct ShellPlainButtonStyle: ButtonStyle {
-    enum Fit { case word, glyph }
+    enum Fit { case word, glyph, row }
     static let wordPad = NativeAgentSpacing.sm
     var fit: Fit = .word
 
@@ -69,15 +69,27 @@ private struct ShellPlainButtonBody: View {
     var body: some View {
         let pressed = isEnabled && configuration.isPressed
         let lifted = isEnabled && (hovering || configuration.isPressed)
-        let shape = fit == .glyph
-            ? AnyShape(Circle())
-            : AnyShape(RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous))
-        sized
-            .foregroundStyle(ink(lifted: lifted))
-            .background(fill(pressed: pressed, lifted: lifted), in: shape)
-            .contentShape(shape)
+        button(pressed: pressed, lifted: lifted)
             .onHover { hovering = $0 }
             .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: [hovering, configuration.isPressed])
+    }
+
+    @ViewBuilder private func button(pressed: Bool, lifted: Bool) -> some View {
+        let label = sized.foregroundStyle(ink(lifted: lifted))
+        let background = fill(pressed: pressed, lifted: lifted)
+        let rounded = RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous)
+        if fit == .row {
+            label
+                .background { rounded.fill(background).padding(.horizontal, NativeAgentSpacing.xs) }
+                .gives(pressed, to: NativeAgentMotion.pressScaleRow)
+                .contentShape(Rectangle())
+        } else {
+            let shape = fit == .glyph ? AnyShape(Circle()) : AnyShape(rounded)
+            label
+                .background(background, in: shape)
+                .gives(pressed, to: fit == .glyph ? NativeAgentMotion.pressScaleGlyph : NativeAgentMotion.pressScale)
+                .contentShape(shape)
+        }
     }
 
     private func fill(pressed: Bool, lifted: Bool) -> AnyShapeStyle {
@@ -99,6 +111,7 @@ private struct ShellPlainButtonBody: View {
 
     @ViewBuilder private var sized: some View {
         switch fit {
+        case .row: configuration.label
         case .word:
             configuration.label
                 .lineLimit(1)
@@ -111,39 +124,10 @@ private struct ShellPlainButtonBody: View {
     }
 }
 
-struct ShellProminentButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        ShellProminentButtonBody(configuration: configuration)
-    }
-}
-
-private struct ShellProminentButtonBody: View {
-    let configuration: ButtonStyleConfiguration
-    @Environment(\.isEnabled) private var isEnabled
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: ShellRadius.control, style: .continuous)
-        let fill = NativeAgentShell.text
-        let ink = NativeAgentShell.room
-        configuration.label
-            .font(ShellType.labelSemibold)
-            .lineLimit(1)
-            .padding(.horizontal, NativeAgentSpacing.md)
-            .frame(minHeight: NativeAgentShellLayout.controlHeight)
-            .foregroundStyle(isEnabled ? ink : NativeAgentShell.tertiary)
-            .background(isEnabled ? fill : NativeAgentShell.quietFill, in: shape)
-            .opacity(isEnabled && configuration.isPressed ? 0.8 : 1)
-            .contentShape(shape)
-    }
-}
-
 extension ButtonStyle where Self == ShellPlainButtonStyle {
     static var shellPlain: ShellPlainButtonStyle { ShellPlainButtonStyle() }
+    static var shellRow: ShellPlainButtonStyle { ShellPlainButtonStyle(fit: .row) }
     static var shellGlyph: ShellPlainButtonStyle { ShellPlainButtonStyle(fit: .glyph) }
-}
-
-extension ButtonStyle where Self == ShellProminentButtonStyle {
-    static var shellProminent: ShellProminentButtonStyle { ShellProminentButtonStyle() }
 }
 
 struct ShellCloseGlyph: View {

@@ -1,130 +1,148 @@
 import SwiftUI
 import Accessibility
 import Foundation
-// Blueprint: | `FaceView.swift` | Shared page renderer, adaptive sections, the face's columns and folded runs on the door's one section gap (across and down alike as seen), the face's one shared chart cursor (`FaceChartLinks`) handed to its charts, its sections drawn once per posted value (`FaceDrawing`, by equal sections; a paged collection drawn from what the session holds), the page's drawing (its drawn sections and its controls' widths, a control's width let go when its row no longer holds one) held by the page's sessions across visits so a page shown again reuses what it drew, the width its sessions last measured (`FaceColumn`) the one a page starts from, columns measured once per width, and keyboard row navigation over the rows drawn (a tool strip's hidden rows skipped; where the scroll that holds the page reveals a row by its item (`faceScroll`), a move or a moved selection to a row not built yet asks it to reveal the row and holds the focus in the session until the row is built); the page's own title and line on the door's page type, a line with no title above it in the door's detail type; in a list it is the list's own rows, its title, filter and sections handed to the list with nothing around them (no scroll reader, no stack), so the list lays out and scrolls each row |
+#if os(macOS)
+import AppKit
+#endif
+// Blueprint: | `FaceView.swift` | Shared page renderer, adaptive sections, the face's columns and folded runs on the door's one section gap (across and down alike as seen), the session's one attention (`FaceAttention`: what is pointed at) handed to all it draws, with the ground whose click lets go, what it draws of what it is given the newest `FaceArrivals` let in, moved by the change it names, its sections as `FaceDrawing` drew them (levers first, a folded lever at the page's end) and one pass over what changed (`follow`: reads, keyboard order, the place held); given a `FacePageFrame` it is a page: its title, find field and the sections that say they are its tools (`tools`), wherever they stand, stay above its one scroll, the page is put back where the user was (`FaceRecord`: its place, and the keyboard on the row, control, button or Find that had it) and Escape in Find puts folds and place back; what its rows need of it handed down in one object kept for its life (`FaceHost`); columns measured once per width, a card in them starting at the width its column has so it is laid out once, and keyboard row navigation over the rows drawn (a tool strip's hidden rows skipped; where its scroll reveals a row by its item (`FaceScroll`), a move or a moved selection to a row not built yet asks it to reveal the row and holds the focus in the session until the row is built); the page's own title and line on the door's page type, a line with no title above it in the door's detail type; in a list it is the list's own rows, its title, filter and sections handed to the list with nothing around them (no scroll reader, no stack), so the list lays out and scrolls each row |
+
+@MainActor final class FaceHost {
+    var door: any FaceDoor
+    var move: (FaceItemID, Int) -> Void = { _, _ in }
+    var leaf: ((PartFace.Block) -> AnyView)?
+    var scroll: FaceScroll?
+    var reveal: FaceScroll?
+    let marks = FaceMarks()
+    let arrivals = FaceArrivals()
+    let press = FacePress()
+    let filter = FaceFilterStand()
+
+    init(door: any FaceDoor) { self.door = door }
+
+    func door(_ scope: String?) -> any FaceDoor { scope.map { door.scoped(to: $0) } ?? door }
+}
 
 public struct FaceView: View {
-    public let face: PartFace
-    public let levers: [PartFace.Section]
-    public let words: String?
-    public let keyed: [PartFace.Section]
+    private let given: GivenFace
+    private var shown: GivenFace { host.arrivals.drawn ?? given }
+    private var face: PartFace { shown.face }
     private let adapter: any FaceDoor
     private let leaf: ((PartFace.Block) -> AnyView)?
     private let rowFilter: ((PartFace.Row) -> Bool)?
     private let inline: Bool
     private let filters: Bool
+    private let strip: Bool
+    private let page: FacePageFrame?
     @State private var localSession: FacePageSession
     private let retainedSession: FacePageSession?
     private var session: FacePageSession { retainedSession ?? localSession }
     @State private var viewer = UUID()
-    @State private var chartLinks = FaceChartLinks()
+    @State private var host: FaceHost
     @FocusState private var focus: FaceFocus?
     @State private var stripHidden: Set<FaceItemID> = []
+    @State private var spot = ScrollPosition()
+    @State private var beat = 0
+    @State private var carried: CGFloat = 0
     @Environment(\.faceListWidth) private var listWidth
     @Environment(\.faceScroll) private var scroll
     private var inList: Bool { listWidth != nil }
-    private var drawing: FaceDrawing { session.drawing }
     @Environment(\.faceHoldsDocuments) private var holdsDocuments
+    @Environment(\.faceFollowsMore) private var follows
+    @Environment(\.faceLights) private var lights
+    @Environment(\.findMarks) private var marks
     @Environment(\.faceStyle) private var style
+    @Environment(\.facePageStage) private var pageStage
+    @Environment(\.chatStage) private var chatStage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(face: PartFace, levers: [PartFace.Section] = [], words: String? = nil, keyed: [PartFace.Section] = [],
                 door: any FaceDoor, session: FacePageSession, retaining: Bool = true, inline: Bool = false,
-                leaf: ((PartFace.Block) -> AnyView)? = nil, rowFilter: ((PartFace.Row) -> Bool)? = nil, filters: Bool = true) {
-        self.face = face
-        self.levers = levers
-        self.words = words
-        self.keyed = keyed
+                leaf: ((PartFace.Block) -> AnyView)? = nil, rowFilter: ((PartFace.Row) -> Bool)? = nil, filters: Bool = true, strip: Bool = false,
+                frame: FacePageFrame? = nil, reading: String? = nil) {
+        given = GivenFace(face: face, levers: levers, words: words, keyed: keyed, reading: reading)
         adapter = door
         self.leaf = leaf
         self.rowFilter = rowFilter
         self.inline = inline
-        self.filters = filters
+        self.filters = filters && !strip
+        self.strip = strip
+        page = frame
         retainedSession = retaining ? session : nil
         _localSession = State(initialValue: session)
+        _host = State(initialValue: FaceHost(door: door))
     }
 
     public init(snapshot: PartFaceSnapshot, title: String, header: Bool = true, door: any FaceDoor, session: FacePageSession,
                 retaining: Bool = true, leaf: ((PartFace.Block) -> AnyView)? = nil) {
-        let drawn = snapshot.drawnFace
+        self.init(snapshot: snapshot, drawn: snapshot.drawnFace, title: title, header: header, door: door, session: session,
+                  retaining: retaining, leaf: leaf)
+    }
+
+    public init(snapshot: PartFaceSnapshot?, drawn: PartFace?, title: String, header: Bool, door: any FaceDoor, session: FacePageSession,
+                retaining: Bool = true, leaf: ((PartFace.Block) -> AnyView)? = nil, rowFilter: ((PartFace.Row) -> Bool)? = nil, filters: Bool = true,
+                frame: FacePageFrame? = nil) {
         let face = drawn ?? PartFace(sections: [])
-        self.init(face: header ? face : PartFace(sections: face.sections, detail: face.detail, columns: face.columns),
-                  levers: snapshot.drawnLevers,
-                  words: drawn == nil ? snapshot.error?.message ?? title + " is " + snapshot.status.rawValue + "." : nil,
-                  keyed: drawn == nil ? snapshot.drawnKeyLevers : [], door: door, session: session, retaining: retaining, leaf: leaf)
+        self.init(face: header ? face : face.bare(line: nil),
+                  levers: snapshot?.levers ?? [],
+                  words: drawn == nil ? snapshot.map { $0.error?.message ?? title + " is " + $0.status.rawValue + "." } : nil,
+                  keyed: drawn == nil ? snapshot?.keyLevers ?? [] : [], door: door, session: session, retaining: retaining, leaf: leaf,
+                  rowFilter: rowFilter, filters: filters, frame: frame, reading: snapshot?.pageRevision)
     }
 
     #if os(iOS)
-    public static let door = "phone"
+    public nonisolated static let door = "phone"
     #else
-    public static let door = "mac"
+    public nonisolated static let door = "mac"
     #endif
 
-    static func drawnID(_ section: PartFace.Section, scope: String) -> String { scope + ":" + section.id }
+    nonisolated static func drawnID(_ section: PartFace.Section, scope: String) -> String { drawnID(section.id, scope: scope) }
+    nonisolated static func drawnID(_ section: String, scope: String) -> String { scope + ":" + section }
 
-    static func shown(_ section: PartFace.Section, as source: PartFace.Section, scope: String) -> PartFace.Section? {
-        var drawn = section.drawn(on: door)
-        drawn.id = drawnID(source, scope: scope)
-        return drawn.block != nil || !drawn.rows.isEmpty || drawn.more != nil || drawn.footer?.isEmpty == false ? drawn : nil
+    private static func owned(_ item: FaceItemID) -> FaceItemID {
+        FaceItemID(section: item.section.split(separator: ":", maxSplits: 1).last.map(String.init) ?? item.section, row: item.row)
     }
 
-    private func shown(_ sections: [PartFace.Section], scope: String) -> [PartFace.Section] {
-        zip(sections, drawing.drawn(sections, scope: scope)).compactMap { section, drawn in
-            section.more == nil ? drawn : Self.shown(session.collections.section(section), as: section, scope: scope)
-        }
+    private struct Outline: Equatable {
+        let levers: [FaceDrawn]
+        let keyed: [FaceDrawn]
+        let face: [FaceDrawn]
+        let sources: [PartFace.Section]
+        var leading: [FaceDrawn] { levers.filter { $0.section.folded != true } }
+        var trailing: [FaceDrawn] { levers.filter { $0.section.folded == true } }
+        var all: [FaceDrawn] { leading + keyed + face + trailing }
+        var tools: [FaceDrawn] { all.filter { $0.section.tools == true } }
+        var order: [FaceItemID] { all.flatMap(\.order) }
+        var stands: [FaceItemID] { all.flatMap(\.stands) }
     }
 
-    private var sections: [PartFace.Section] {
-        shown(levers, scope: "levers") + shown(keyed, scope: "keyed") + shown(face.sections, scope: "face")
+    private var outline: Outline {
+        let shown = self.shown
+        return Outline(levers: drawn(shown.levers, scope: "levers"), keyed: drawn(shown.keyed, scope: "keyed"),
+                       face: drawn(shown.face.showing.sections, scope: "face"),
+                       sources: (shown.levers + shown.keyed + shown.face.sections).filter { $0.more != nil })
     }
 
-    private var collectionSources: [PartFace.Section] {
-        (levers + keyed + face.sections).filter { $0.more != nil }
-    }
-
-    private func itemDemands(in sections: [PartFace.Section]) -> [FaceReadRequest] {
-        sections.flatMap { section in
-            session.visibleRows(section).compactMap { entry in
-                let row = entry.row
-                guard row.expands == true, session[open: .row(.init(section: section.id, row: row.id))] else { return nil }
-                return FaceReadRequest(id: viewer, key: row.id, expectedCall: row.read, revision: section.revision)
-            }
+    private func drawn(_ sections: [PartFace.Section], scope: String) -> [FaceDrawn] {
+        let folds = session.record.folds
+        let query = filters ? session.filter : ""
+        let cuts = session.cutsRows && scroll == nil && page == nil
+        let detail = face.detail.map { "face:" + $0.of }
+        let found = marks?.currentSource?.item
+        return session.drawing.drawn(sections, scope: scope, shelf: scope + (filters ? "" : ".strip"), staying: session.staying,
+                                     among: &host.arrivals.laid, live: { session.collections.section($0) },
+                                     picks: { Self.drawnID($0, scope: scope) == detail ? rowFilter : nil }) { source in
+            let id = Self.drawnID(source, scope: scope)
+            return FaceDrawing.Reading(folds: folds, query: detail == nil || detail == id ? query : "",
+                                       keeping: cuts ? [session.selection, session.scrollAnchor, found].compactMap { $0 }.filter { $0.section == id } : nil,
+                                       found: found?.section == id ? found?.row : nil)
         }
     }
 
     private func itemDoor(_ request: FaceReadRequest) -> any FaceDoor {
-        for source in collectionSources where session.collections.section(source).allRows.contains(where: { $0.id == request.key }) {
+        for source in outline.sources where session.collections.section(source).containsRow(where: { $0.id == request.key }) {
             if let scope = session.collections.scope(section: source, row: request.key) { return adapter.scoped(to: scope) }
         }
         return adapter
-    }
-
-    private func controls(in sections: [PartFace.Section]) -> [FaceItemID] {
-        sections.filter { $0.block == nil }.flatMap { section in
-            session.visibleRows(section).map(\.row).filter { $0.control != nil }.map { FaceItemID(section: section.id, row: $0.id) }
-        }
-    }
-
-    private func documents(in sections: [PartFace.Section]) -> [PartFace.Block] {
-        sections.filter { $0.folded != true || session[open: .section($0.id)] }.compactMap(\.block)
-            .filter { $0.kind == "document" && $0.text == nil }
-            .map { PartFace.Block(key: $0.key, read: $0.read, revision: $0.revision) }
-    }
-
-    private func visibleRows(in sections: [PartFace.Section]) -> [FaceItemID] {
-        sections.flatMap { section in
-            if section.block != nil { return [FaceItemID]() }
-            if section.folded == true && !session[open: .section(section.id)] { return [FaceItemID]() }
-            return session.visibleRows(filtered(section)).map { FaceItemID(section: section.id, row: $0.row.id) }.filter { !stripHidden.contains($0) }
-        }
-    }
-
-    private func filtered(_ section: PartFace.Section) -> PartFace.Section {
-        var result = section
-        if let rowFilter, section.id == "face:" + (face.detail?.of ?? "") { result.rows = result.rows.filter(rowFilter) }
-        if filters, face.detail == nil || section.id == "face:" + (face.detail?.of ?? "") {
-            result.rows = result.rows.filter(session.matchesFilter)
-        }
-        return result
     }
 
     private var sectionFilter: String? { face.sections.compactMap(\.filter).first }
@@ -135,80 +153,117 @@ public struct FaceView: View {
         inList && sectionFilter != nil
         #endif
     }
+    private var showsFilter: Bool { filters && !searchableOwnsFilter && (session.showsFilter || sectionFilter != nil) }
+
+    private var press: FacePress { listWidth?.press ?? host.press }
+
+    private func look() {
+        host.arrivals.redraw = { beat += 1 }
+        host.arrivals.look(given, for: session, in: inList, press: press)
+    }
 
     public var body: some View {
+        let _ = beat
+        let _ = look()
         #if os(macOS)
-        if inList { pageContent }
+        if inList { pageContent(nil) }
         else {
-            ScrollViewReader { reader in
-                pageContent.onChange(of: focus) { _, next in
-                    guard let item = next?.item else { return }
-                    if let scroll { scroll(item) } else { reader.scrollTo(item) }
-                }
-            }
+            ScrollViewReader { reader in pageContent(FaceScroll { reader.scrollTo($0, anchor: $1) }) }
         }
         #else
         if filters, searchableOwnsFilter, let prompt = sectionFilter {
-            pageContent.searchable(text: Binding(get: { session.filter }, set: { session.filter = $0 }), prompt: Text(prompt))
+            pageContent(nil).searchable(text: Binding(get: { session.filter }, set: { session.filter = $0 }), prompt: Text(prompt))
         }
-        else { pageContent }
+        else { pageContent(nil) }
         #endif
     }
 
-    private var pageContent: some View {
-        let shownLevers = shown(levers, scope: "levers")
-        let shownKeyed = shown(keyed, scope: "keyed")
-        let shownFace = shown(face.sections, scope: "face")
-        let allSections = shownLevers + shownKeyed + shownFace
-        let sources = collectionSources
-        let currentVisibleRows = visibleRows(in: allSections)
-        let currentItemDemands = itemDemands(in: allSections)
-        let currentDocuments = holdsDocuments ? documents(in: allSections) : []
-        let currentControls = controls(in: allSections)
+    private func pageContent(_ own: FaceScroll?) -> some View {
+        let outline = self.outline
+        let names = session.documents.names(in: face)
+        let motion = host.arrivals.motion(to: outline.all, marks: host.marks, still: filters && !session.filter.isEmpty,
+                                          unseen: { !pageStage.shown || !chatStage.shown }, reduceMotion: reduceMotion)
+        let reveal = page == nil ? scroll : own
+        host.door = adapter
+        host.move = move
+        host.leaf = leaf
+        host.scroll = reveal
+        host.reveal = reveal ?? own
         return Group {
             if inList {
-                contents(levers: shownLevers, keyed: shownKeyed, face: shownFace, sources: sources)
+                contents(outline)
+            } else if let page {
+                paged(outline, in: page).modifier(FaceDialogs()).animation(motion, value: outline).modifier(FaceUnderPress(press: host.press))
             } else {
-                VStack(alignment: .leading, spacing: style.stackGap) {
-                    contents(levers: shownLevers, keyed: shownKeyed, face: shownFace, sources: sources)
-                }
+                VStack(alignment: .leading, spacing: style.stackGap) { contents(outline) }
                     .modifier(FaceWidth(held: session))
                     .modifier(FaceDialogs())
+                    .animation(motion, value: outline)
+                    .modifier(FaceUnderPress(press: host.press))
             }
         }
-        .environment(chartLinks)
+        .environment(session.attention)
+        .background { if !strip { FaceAttentionGround(attention: session.attention) } }
+        .onChange(of: face, initial: true) { _, now in name(now, names) }
+        .onChange(of: names) { _, now in name(face, now) }
         .onPreferenceChange(FaceStripHidden.self) { stripHidden = $0 }
-        .onChange(of: currentVisibleRows) { old, _ in reconcile(old: old) }
+        .onChange(of: outline) { old, now in follow(old, now) }
+        .onChange(of: shown.reading, initial: true) { _, now in if let now { session.read(now) } }
+        .onChange(of: inList ? given : nil) { host.arrivals.arrive(press: press) }
         .onAppear {
+            if inList { host.arrivals.arrive(press: press) }
             session.attach(viewer)
-            holdDemands()
-            holdDocuments()
+            hold(outline)
+            if page != nil {
+                host.marks.record = session.record
+                host.marks.reveal = reveal
+                host.marks.to = { spot.scrollTo(y: $0) }
+                host.marks.carry = { by, curve in withAnimation(curve) { carried += by } }
+                host.marks.settled = { session.awaitedFocus = nil }
+                host.marks.stand([], outline.stands)
+                host.marks.seek(session.record.place)
+                if !Self.typing { restore(kept(in: outline)) }
+            }
         }
-        .onChange(of: sources) { _, _ in holdDemands() }
-        .onChange(of: currentItemDemands) { _, _ in holdDemands() }
-        .onChange(of: holdsDocuments) { _, _ in holdDemands() }
-        .onChange(of: currentDocuments) { _, _ in holdDocuments() }
+        .onChange(of: holdsDocuments) { _, _ in hold(self.outline) }
         .onDisappear {
             if inline { session.inlineFocused = false }
             session.documents.release(viewer)
             session.collections.release(viewer)
             session.detach(viewer)
         }
-        .onChange(of: currentControls) { _, _ in
-            if case .control(let item)? = focus {
-                let liveSections = sections
-                if !controls(in: liveSections).contains(item), visibleRows(in: liveSections).contains(item) {
-                    focus = .row(item)
-                }
-            }
-        }
-        .onChange(of: focus) { _, next in
+        .onChange(of: focus) { old, next in
             if next != nil { session.awaitedFocus = nil }
             if inline { session.inlineFocused = next != nil }
-            if let item = next?.item { session.selection = item }
+            session.focus(moved: old?.item, to: next?.item)
+            let back = host.marks.seeking && next == session.record.focus
+            if let next { session.record.focus = next }
+            guard let item = next?.item else { return }
+            session.selection = item
+            if back { return }
+            host.marks.here()
+            host.reveal?(item)
         }
+        .onChange(of: session.recalls) {
+            guard page != nil, let target = kept(in: outline) else { return }
+            Task { show(target) }
+        }
+        .onChange(of: lights) {
+            guard page != nil else { return }
+            host.marks.rest()
+            spot.scrollTo(edge: .top)
+        }
+        .onChange(of: session.sought, initial: true) { land(outline) }
+        .onChange(of: session.filter) { old, now in if filters { find(was: old, now: now) } }
         #if os(macOS)
         .environment(\.faceInlineTextSelection, inline)
+        .onKeyPress(.escape) {
+            guard filters, session.showsFilter || !session.filter.isEmpty else { return .ignored }
+            session.showsFilter = false
+            session.filter = ""
+            session.record.focus = session.selection.map(FaceFocus.row)
+            return .handled
+        }
         .background {
             if !inline && filters {
                 Button("") { session.showsFilter = true; focus = .filter }
@@ -218,97 +273,238 @@ public struct FaceView: View {
         #endif
     }
 
-    private func holdDemands() {
-        session.collections.hold(holdsDocuments ? collectionSources : [], items: holdsDocuments ? itemDemands(in: sections) : [],
-                                 by: viewer, door: adapter, anchor: session.scrollAnchor?.row, itemDoor: itemDoor)
+    private func name(_ face: PartFace, _ documents: Set<String>?) {
+        if let hand = adapter.hand { session.attention.speaks = hand }
+        guard !strip, let documents else { return }
+        session.attention.drawn(documents.union(face.abouts.keys))
     }
 
-    private func holdDocuments() {
-        session.documents.hold(holdsDocuments ? documents(in: sections) : [], by: viewer, door: adapter)
+    private func paged(_ outline: Outline, in frame: FacePageFrame) -> some View {
+        let tools = outline.tools
+        let pinned = Set(tools.map(\.id))
+        let rest = Outline(levers: outline.levers.filter { !pinned.contains($0.id) }, keyed: outline.keyed.filter { !pinned.contains($0.id) },
+                           face: outline.face.filter { !pinned.contains($0.id) }, sources: outline.sources)
+        return VStack(alignment: .leading, spacing: 0) {
+            let stands = showsFilter || !tools.isEmpty || face.title?.isEmpty == false || face.line?.isEmpty == false
+            let floats = showsFilter && !frame.pins, held = floats && (focus == .filter || !session.filter.isEmpty)
+            let strip = VStack(alignment: .leading, spacing: style.stackGap) {
+                heading
+                if frame.pins { filterField } else if floats { FaceFilterGap(stand: host.filter, held: held) }
+                ForEach(tools) { sectionView($0) }
+            }
+            if stands, frame.pins { frame.strip(AnyView(strip.modifier(FaceWidth(held: session)))) }
+            frame.scroll(AnyView(ScrollView {
+                frame.content(AnyView(VStack(alignment: .leading, spacing: style.stackGap) {
+                    frame.head
+                    if stands, !frame.pins { strip }
+                    frame.lead
+                    contents(rest, pinned: true)
+                }.modifier(FaceWidth(held: session)))).coordinateSpace(.named(FacePlace.space))
+                    .modifier(FaceCarried(whole: carried, done: carried).ignoredByLayout())
+            }
+            .environment(\.faceScroll, host.scroll)
+            .scrollPosition($spot)
+            .onScrollGeometryChange(for: FaceReach.self) { FaceReach($0) } action: { _, reach in host.marks.scrolled(reach) }
+            .onScrollPhaseChange { _, phase in host.marks.moved(phase) }))
+            .modifier(FaceFilterRoom(stand: host.filter, held: held))
+            .overlay(alignment: .topLeading) {
+                if floats { FaceFilterPlace(stand: host.filter, held: held, field: filterField) }
+            }
+            .coordinateSpace(.named(FaceFilterStand.space))
+        }
+        .defaultFocus($focus, kept(in: outline), priority: .userInitiated)
     }
 
-    @ViewBuilder private func contents(levers: [PartFace.Section], keyed: [PartFace.Section],
-                                       face shownFace: [PartFace.Section], sources: [PartFace.Section]) -> some View {
+    private func kept(in outline: Outline) -> FaceFocus? {
+        let kept = session.record.focus ?? session.selection.map(FaceFocus.row)
+        guard let item = kept?.item else { return showsFilter ? kept : session.selection.map(FaceFocus.row) }
+        return outline.order.contains(item) ? kept : nil
+    }
+
+    private func follow(_ old: Outline, _ now: Outline) {
+        if old.sources != now.sources || demands(old) != demands(now)
+            || old.all.compactMap(\.document) != now.all.compactMap(\.document) { hold(now) }
+        let moves = host.arrivals.moves
+        session.carry(moves)
+        if page != nil {
+            host.marks.stand(old.stands, now.stands)
+            Task { host.marks.passes() }
+        }
+        if let item = focus?.item, let home = moves[item] { show(.row(home.to)) }
+        land(now)
+        let was = old.order, order = now.order
+        if was != order { reconcile(was, order, in: now) }
+        if case .control(let item)? = focus, order.contains(item), !now.all.contains(where: { $0.controls.contains(item) }) { focus = .row(item) }
+    }
+
+    private func land(_ outline: Outline) {
+        guard page != nil, let sought = session.sought else { return }
+        for drawn in outline.all {
+            guard let (above, row) = drawn.section.line(to: sought, in: Self.owned(.init(section: drawn.id, row: "")).section) else { continue }
+            if drawn.section.folded == true { session[open: .section(drawn.id)] = true }
+            for parent in above { session[open: .row(.init(section: drawn.id, row: parent))] = true }
+            let item = FaceItemID(section: drawn.id, row: row)
+            guard let line = drawn.lines.first(where: { $0.id == item }) else { return }
+            if line.row.expands == true { session[open: .row(item)] = true }
+            session.light(item)
+            host.marks.rest()
+            let quietly = session.seeksQuietly
+            Task {
+                host.scroll?(item, anchor: .center)
+                if !quietly { show(.row(item)) }
+            }
+            return
+        }
+    }
+
+    private func demands(_ outline: Outline) -> [FaceReadRequest] {
+        outline.all.flatMap { drawn in
+            drawn.demanded.map { FaceReadRequest(id: viewer, key: $0.id, expectedCall: $0.read, revision: drawn.section.revision) }
+        }
+    }
+
+    private func hold(_ outline: Outline) {
+        session.collections.hold(holdsDocuments ? outline.sources : [], items: holdsDocuments ? demands(outline) : [],
+                                 by: viewer, door: adapter, anchor: session.scrollAnchor.map(Self.owned), itemDoor: itemDoor)
+        session.documents.hold(holdsDocuments ? outline.all.compactMap(\.document) : [], by: viewer, door: adapter)
+        if holdsDocuments, follows != nil {
+            for source in outline.sources { session.collections.follow(source, door: adapter) }
+        }
+    }
+
+    private func find(was old: String, now: String) {
+        let record = session.record
+        if old.isEmpty { record.before = record.place }
+        if now.isEmpty {
+            if page != nil {
+                host.marks.seek(record.before)
+                if record.focus != .filter { restore(kept(in: outline)) }
+            }
+            record.before = nil
+        } else if let match = outline.all.lazy.compactMap(\.matches.first).first {
+            host.marks.rest()
+            host.scroll?(match)
+        }
+    }
+
+    @ViewBuilder private var filterField: some View {
+        if showsFilter {
+            FaceFieldInput.line("Filter", placeholder: sectionFilter ?? "Filter", text: Binding(get: { session.filter }, set: { session.filter = $0 }))
+                .focused($focus, equals: .filter)
+                .onSubmit { if let match = outline.all.lazy.compactMap(\.matches.first).first { show(.row(match)) } }
+                .modifier(FaceListEdge())
+        }
+    }
+
+    @ViewBuilder private var heading: some View {
         if face.title?.isEmpty == false || face.line?.isEmpty == false {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
                 if let title = face.title, !title.isEmpty {
-                    Text(title).font(style.pageTitle).accessibilityAddTraits(.isHeader)
+                    FaceWords(words: title, named: face.named, field: "title").font(style.pageTitle).accessibilityAddTraits(.isHeader)
                 }
                 if let line = face.line, !line.isEmpty {
-                    Text(line).font(face.title?.isEmpty == false ? style.pageLine : style.detail).foregroundStyle(.secondary)
+                    FaceWords(words: line, named: face.named, field: "line").font(face.title?.isEmpty == false ? style.pageLine : style.detail).foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(FaceListEdge())
         }
-        if filters && !searchableOwnsFilter && (session.showsFilter || sectionFilter != nil) {
-            FaceFieldInput.line("Filter", placeholder: sectionFilter ?? "Filter", text: Binding(get: { session.filter }, set: { session.filter = $0 }))
-                .focused($focus, equals: .filter)
-                .onKeyPress(.escape) { session.showsFilter = false; session.filter = ""; return .handled }
-                .modifier(FaceListEdge())
-        }
-        sectionViews(levers, sources: sources)
-        if let words, !words.isEmpty { Text(words).foregroundStyle(.secondary).textSelection(.enabled).modifier(FaceListEdge()) }
-        sectionViews(keyed, sources: sources)
-        sectionViews(shownFace, sources: sources, columns: face.columns ?? 1)
     }
 
-    @ViewBuilder private func sectionViews(_ sections: [PartFace.Section], sources: [PartFace.Section], columns: Int = 1) -> some View {
+    @ViewBuilder private func contents(_ outline: Outline, pinned: Bool = false) -> some View {
+        if !pinned {
+            heading
+            filterField
+        }
+        sectionViews(outline.leading)
+        if let words = shown.words, !words.isEmpty { Text(words).foregroundStyle(.secondary).textSelection(.enabled).modifier(FaceListEdge()) }
+        sectionViews(outline.keyed)
+        if let columns = face.columns, columns > 1 {
+            sectionViews(outline.face, columns: columns)
+            sectionViews(outline.trailing)
+        } else {
+            sectionViews(outline.face + outline.trailing)
+        }
+    }
+
+    @ViewBuilder private func sectionViews(_ sections: [FaceDrawn], columns: Int = 1) -> some View {
         if inList {
-            ForEach(sections) { sectionView($0, sources: sources) }
+            ForEach(sections) { sectionView($0) }
         } else if columns > 1 {
             FaceColumns(spacing: style.columnGap, lineSpacing: style.stackGap, columns: columns) {
-                ForEach(sections) { section in
-                    sectionView(section, sources: sources).environment(\.faceFillsRow, true).modifier(FaceWidth())
-                        .layoutValue(key: FaceSpan.self, value: section.span ?? 1)
+                ForEach(sections) { drawn in
+                    let span = drawn.section.span ?? 1
+                    sectionView(drawn).environment(\.faceFillsRow, true)
+                        .modifier(FaceWidth(starting: FaceColumns.width(of: span, in: session.width, spacing: style.columnGap, columns: columns)))
+                        .layoutValue(key: FaceSpan.self, value: span)
                 }
             }
         } else {
             ForEach(FaceColumnRun.runs(sections, foldsTogether: style.foldGap != nil)) { run in
                 if run.folds {
-                    VStack(alignment: .leading, spacing: style.gap == nil ? style.foldGap ?? 0 : style.stackGap) { ForEach(run.sections) { sectionView($0, sources: sources) } }
+                    VStack(alignment: .leading, spacing: style.gap == nil ? style.foldGap ?? 0 : style.stackGap) { ForEach(run.sections) { sectionView($0) } }
                 } else if run.sections.count > 1 {
-                    FaceColumns(spacing: style.columnGap, lineSpacing: style.stackGap) { ForEach(run.sections) { sectionView($0, sources: sources).modifier(FaceWidth()) } }
+                    FaceColumns(spacing: style.columnGap, lineSpacing: style.stackGap) {
+                        let width = FaceColumns.width(in: session.width, spacing: style.columnGap, count: run.sections.count)
+                        ForEach(run.sections) { sectionView($0).modifier(FaceWidth(starting: width)) }
+                    }
                 } else {
-                    ForEach(run.sections) { sectionView($0, sources: sources) }
+                    ForEach(run.sections) { sectionView($0) }
                 }
             }
         }
     }
 
-    private func sectionView(_ section: PartFace.Section, sources: [PartFace.Section]) -> some View {
-        FaceSectionView(section: filtered(section), door: adapter, session: session, focus: $focus, move: move, leaf: leaf,
-                        collection: sources.first { section.id == "face:" + $0.id
-                            || section.id == "keyed:" + $0.id || section.id == "levers:" + $0.id })
+    private func sectionView(_ drawn: FaceDrawn) -> some View {
+        FaceSectionView(drawn: drawn, host: host, session: session, focus: $focus).equatable()
     }
 
     private func move(_ item: FaceItemID, _ direction: Int) {
-        let rows = visibleRows(in: sections)
+        let outline = self.outline
+        let drawn = page == nil ? outline.all : outline.tools + outline.all.filter { $0.section.tools != true }
+        let rows = drawn.flatMap(\.order).filter { !stripHidden.contains($0) }
         guard !rows.isEmpty else { return }
         let index = rows.firstIndex(of: item)
         let next = index.map { min(max($0 + direction, 0), rows.count - 1) } ?? 0
-        guard let item = rows.dropFirst(next).first else { return }
-        show(item)
+        show(.row(rows[next]))
     }
 
-    private func show(_ item: FaceItemID?) {
-        if let item, let scroll, !inList, !session.mounts(item) {
-            session.awaitedFocus = item
+    private static var typing: Bool {
+        #if os(macOS)
+        NSApp.keyWindow?.firstResponder is NSText
+        #else
+        false
+        #endif
+    }
+
+    private func restore(_ target: FaceFocus?) {
+        guard let target else { return }
+        session.record.focus = target
+        if let item = target.item, !session.mounts(item) {
+            if host.marks.seeking { session.awaitedFocus = target }
+        } else { focus = target }
+    }
+
+    private func show(_ target: FaceFocus?) {
+        if let target, let item = target.item, let scroll = host.scroll, !inList, !session.mounts(item) {
+            host.marks.rest()
+            session.awaitedFocus = target
             scroll(item)
         } else {
-            focus = item.map(FaceFocus.row)
+            focus = target
         }
     }
 
-    private func reconcile(old: [FaceItemID]) {
-        let sections = self.sections
-        let new = visibleRows(in: sections)
-        guard let selected = session.selection, !new.contains(selected) else { return }
+    private func reconcile(_ old: [FaceItemID], _ order: [FaceItemID], in outline: Outline) {
+        let new = Set(order)
+        guard let selected = session.selection, old.contains(selected), !new.contains(selected) else { return }
+        guard session.filter.isEmpty || focus?.item == selected else { return }
         let index = old.firstIndex(of: selected) ?? 0
-        let next = old.dropFirst(index + 1).first { new.contains($0) } ?? new.first
+        let next = old.dropFirst(index + 1).first { new.contains($0) } ?? order.first
         session.selection = next
-        if focus?.item == selected { show(next) }
-        if let next, let title = sections.first(where: { $0.id == next.section })?.allRows.first(where: { $0.id == next.row })?.title {
+        if session.record.focus?.item == selected { session.record.focus = next.map(FaceFocus.row) }
+        if focus?.item == selected { show(next.map(FaceFocus.row)) }
+        if let next, let title = outline.all.flatMap(\.lines).first(where: { $0.id == next })?.row.title {
             AccessibilityNotification.Announcement(title).post()
         }
     }
@@ -320,20 +516,6 @@ extension EnvironmentValues {
 }
 #endif
 
-public struct FaceScroll: Equatable {
-    private let to: @MainActor (FaceItemID) -> Void
-
-    public init(_ to: @escaping @MainActor (FaceItemID) -> Void) { self.to = to }
-
-    @MainActor func callAsFunction(_ item: FaceItemID) { to(item) }
-
-    public static func == (lhs: FaceScroll, rhs: FaceScroll) -> Bool { true }
-}
-
-public extension EnvironmentValues {
-    @Entry var faceScroll: FaceScroll? = nil
-}
-
 enum FaceTime {
     static func short(_ iso: String) -> String? {
         guard let date = UserDisplayFormatters.parseISOTimestamp(iso) else { return nil }
@@ -344,20 +526,21 @@ enum FaceTime {
 
 struct FaceColumnRun: Identifiable {
     let id: String
-    let sections: [PartFace.Section]
+    let sections: [FaceDrawn]
     var folds = false
 
-    static func runs(_ sections: [PartFace.Section], foldsTogether: Bool = false) -> [FaceColumnRun] {
-        var groups: [(sections: [PartFace.Section], folds: Bool)] = []
-        for section in sections {
+    static func runs(_ sections: [FaceDrawn], foldsTogether: Bool = false) -> [FaceColumnRun] {
+        var groups: [(sections: [FaceDrawn], folds: Bool)] = []
+        for drawn in sections {
+            let section = drawn.section
             let folds = foldsTogether && section.beside == nil && section.folded == true
-            if let beside = section.beside, var last = groups.popLast() {
-                if last.sections.last?.beside == beside { last.sections.append(section); groups.append(last) }
-                else { groups.append(last); groups.append(([section], false)) }
+            if let beside = section.beside, drawn.open, var last = groups.popLast() {
+                if last.sections.last?.section.beside == beside { last.sections.append(drawn); groups.append(last) }
+                else { groups.append(last); groups.append(([drawn], false)) }
             } else if folds, var last = groups.popLast() {
-                if last.folds { last.sections.append(section); groups.append(last) }
-                else { groups.append(last); groups.append(([section], true)) }
-            } else { groups.append(([section], folds)) }
+                if last.folds { last.sections.append(drawn); groups.append(last) }
+                else { groups.append(last); groups.append(([drawn], true)) }
+            } else { groups.append(([drawn], folds)) }
         }
         return groups.compactMap { group in group.sections.first.map { FaceColumnRun(id: $0.id, sections: group.sections, folds: group.folds) } }
     }
@@ -408,15 +591,26 @@ struct FaceColumns: Layout {
         return measured
     }
 
-    private func frames(_ width: CGFloat, _ subviews: Subviews) -> [CGRect] {
+    private static func shape(_ width: CGFloat, spacing: CGFloat, columns: Int?, count: Int) -> (across: Int, column: CGFloat) {
         let across: Int
         if let columns {
-            across = width.isFinite && width >= CGFloat(columns) * Self.narrowest ? max(1, columns) : 1
+            across = width.isFinite && width >= CGFloat(columns) * narrowest ? max(1, columns) : 1
         } else {
-            let room = width.isFinite ? ((width + spacing) / (Self.readable + spacing)).rounded(.down) : 1
-            across = Int(min(CGFloat(max(1, subviews.count)), max(1, room)))
+            let room = width.isFinite ? ((width + spacing) / (readable + spacing)).rounded(.down) : 1
+            across = Int(min(CGFloat(max(1, count)), max(1, room)))
         }
-        let column = max(0, (width - spacing * CGFloat(across - 1)) / CGFloat(across))
+        return (across, max(0, (width - spacing * CGFloat(across - 1)) / CGFloat(across)))
+    }
+
+    static func width(of span: Int = 1, in width: CGFloat, spacing: CGFloat, columns: Int? = nil, count: Int = 1) -> CGFloat {
+        guard width > 0 else { return 0 }
+        let fit = shape(width, spacing: spacing, columns: columns, count: count)
+        let wide = CGFloat(min(max(1, span), fit.across))
+        return fit.column * wide + spacing * (wide - 1)
+    }
+
+    private func frames(_ width: CGFloat, _ subviews: Subviews) -> [CGRect] {
+        let (across, column) = Self.shape(width, spacing: spacing, columns: columns, count: subviews.count)
         var frames: [CGRect] = []
         var y: CGFloat = 0, tallest: CGFloat = 0, place = 0, row = 0
         for view in subviews {
@@ -437,42 +631,6 @@ struct FaceColumns: Layout {
     }
 }
 
-@MainActor final class FaceColumn {
-    var width: CGFloat = 0
-}
-
-@MainActor final class FaceDrawing {
-    let column: FaceColumn
-    var controlWidths: [String: CGFloat] = [:]
-    private var held: [String: (sections: [PartFace.Section], drawn: [PartFace.Section?])] = [:]
-
-    init(column: FaceColumn = FaceColumn()) { self.column = column }
-
-    static func measures(_ row: PartFace.Row) -> Bool { row.control != nil || row.group.contains { $0.control != nil } }
-
-    func drawn(_ sections: [PartFace.Section], scope: String) -> [PartFace.Section?] {
-        if let held = held[scope], held.sections == sections { return held.drawn }
-        let drawn = sections.map { $0.more == nil ? FaceView.shown($0, as: $0, scope: scope) : nil }
-        held[scope] = (sections, drawn)
-        keepWidths(of: zip(sections, drawn), scope: scope)
-        return drawn
-    }
-
-    private func keepWidths(of sections: Zip2Sequence<[PartFace.Section], [PartFace.Section?]>, scope: String) {
-        var measured: Set<String> = []
-        var paged: [String] = []
-        for (source, shown) in sections {
-            if source.more != nil { paged.append(FaceView.drawnID(source, scope: scope) + "\u{0}") }
-            for row in shown?.allRows ?? [] where Self.measures(row) {
-                measured.insert(FaceItemID(section: FaceView.drawnID(source, scope: scope), row: row.id).stateKey)
-            }
-        }
-        controlWidths = controlWidths.filter { key, _ in
-            !key.hasPrefix(scope + ":") || measured.contains(key) || paged.contains { key.hasPrefix($0) }
-        }
-    }
-}
-
 struct FaceListEdge: ViewModifier {
     @Environment(\.faceListWidth) private var listWidth
     @Environment(\.faceListColumnWidth) private var listColumnWidth
@@ -485,6 +643,7 @@ struct FaceListEdge: ViewModifier {
                 .padding(.vertical, NativeAgentSpacing.xs)
                 .frame(maxWidth: columnWidth, alignment: .leading)
                 .frame(maxWidth: .infinity)
+                .inPageRoom()
                 .listRowInsets(EdgeInsets())
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)

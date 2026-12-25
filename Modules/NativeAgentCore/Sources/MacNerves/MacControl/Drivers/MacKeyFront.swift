@@ -15,7 +15,7 @@ enum MacKeyFront {
             var pid: pid_t = 0
             return AXUIElementGetPid(raw as! AXUIElement, &pid) == .success ? pid : nil
         }
-        guard let holder, holder != front?.processIdentifier, !PersonOnlyWindows.isOwnProcess(holder),
+        guard let holder, holder != front?.pid, !PersonOnlyWindows.isOwnProcess(holder),
               let app = NSRunningApplication(processIdentifier: holder), !app.isTerminated,
               app.activationPolicy != .regular, raised(holder) else { return front }
         return app

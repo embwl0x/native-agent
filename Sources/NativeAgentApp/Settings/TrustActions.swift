@@ -6,12 +6,6 @@ import SwiftUI
 import DeskCore
 // Blueprint: | `TrustActions.swift` | Shared Trust preset commands and action outcomes; Trust draws its core face |
 
-enum TrustCenterActionOutcome: Equatable {
-    case saved(String)
-    case stagedWithoutRestart(String)
-    case failed(String)
-}
-
 @MainActor
 enum TrustPolicyPresetAction {
     typealias Outcome = MobileTrustAction.Preset.Outcome
@@ -26,7 +20,7 @@ enum TrustPolicyPresetAction {
         let policy: TrustPolicy
         do {
             let outcome = try await preset.apply(
-                dataRoot: appModel.firstRunDataRoot,
+                dataRoot: appModel.engine.dataRoot,
                 fullMacConfirmed: fullMacConfirmed,
                 guardedByLockedPolicy: guardedByLockedPolicy
             )

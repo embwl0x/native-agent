@@ -1,62 +1,114 @@
 import Foundation
 import HashTreeCollections
 import NativeAgentCore
-// Blueprint: | `ContextSelector+Relevance.swift` | Score features and semantic or lexical relevance for context selection |
+// Blueprint: | `ContextSelector+Relevance.swift` | The question's words and vectors met against the mind table's rows, and the score each row takes from them; among a crowd nearness is read against the crowd and never against a fixed mark; a long memory stands by its best passage, less the chance its number of passages gives |
 
 extension ContextSelector {
-    struct ScoreContext {
-        let queryTokens: Set<String>
-        let normalizedMessage: String?
-        let identifiers: Set<String>
-        let contextualTokens: Set<String>
-        let messageTokens: Set<String>
-        let tokenSpecificity: [String: Double]
+    struct AskedWords {
+        private(set) var matched: [Double]
+        private(set) var matchedCount: [Int]
+        private(set) var covered: [Double]
+        private(set) var exact: [Bool]
+        private(set) var shared: [Double]
+        let queryWeight: Double
+        let messageWeight: Double
 
-        func matchedWeight(_ tokens: Set<String>, in document: Set<String>) -> Double {
-            tokens.intersection(document).sorted().reduce(0) {
-                $0 + (tokenSpecificity[$1] ?? 1)
+        init(_ need: NeedSignal, in table: ContextMindTable, scorable: [Bool]) {
+            let none = [Double](repeating: 0, count: table.slots)
+            matched = none
+            covered = none
+            shared = none
+            matchedCount = [Int](repeating: 0, count: table.slots)
+            exact = [Bool](repeating: false, count: table.slots)
+            let query = table.said(ContextSelector.tokens(Self.queryText(need))), message = table.said(ContextSelector.tokens(need.rankingMessage))
+            let exchange = table.said(ContextSelector.tokens(need.lastExchange.map { String($0.prefix(600)) }.joined(separator: " "))
+                .subtracting(query.words.keys))
+            let short = ContextSelectionConfiguration.shortMessageWeight, share = short / max(short, exchange.weight)
+            queryWeight = max(short, query.weight + exchange.weight * share)
+            messageWeight = message.weight
+            let asked = query.words.merging(exchange.words.mapValues { $0 * share }) { own, _ in own }
+            var linkedMatches = MemoryPersonNames.Matches(), linkedCoverage = MemoryPersonNames.Matches()
+            for (token, weight) in asked.sorted(by: { $0.key < $1.key }) {
+                let isAsked = message.words[token] != nil
+                for row in table.words[token] where scorable[row] {
+                    if table[row].linked.contains(token) {
+                        if !linkedMatches.contains(row) { matchedCount[row] += 1 }
+                        matched[row] += linkedMatches.gain(weight, at: row)
+                        if isAsked { covered[row] += linkedCoverage.gain(weight, at: row) }
+                    } else {
+                        matched[row] += weight
+                        matchedCount[row] += 1
+                        if isAsked { covered[row] += weight }
+                    }
+                }
             }
+            let contextualIDs = [need.currentProjectID, need.sessionID, need.executionID].compactMap { $0 }
+            for token in Set(contextualIDs.flatMap { ContextSelector.tokens($0) }) {
+                for row in table.labelWords[token] { shared[row] = 0.5 }
+            }
+            for identifier in need.extractedEntities.map({ "\($0.kind.lowercased()):\($0.id.lowercased())" })
+                + contextualIDs.map({ "id:\($0.lowercased())" }) {
+                for row in table.identifiers[identifier] { shared[row] = 1 }
+            }
+            guard !need.rankingMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let phrase = need.rankingMessage.lowercased(), isPlain = ContextMindTable.isPlain(phrase)
+            for row in Self.mayHold(phrase, in: table) where scorable[row] {
+                exact[row] = table[row].says(phrase, isPlain: isPlain)
+            }
+        }
+
+        private static func mayHold(_ phrase: String, in table: ContextMindTable) -> [Int] {
+            let inner = phrase.split(omittingEmptySubsequences: false) { !$0.isLetter && !$0.isNumber }.dropFirst().dropLast()
+            let terms = inner.reduce(into: Set<String>()) { $0.formUnion(ContextSelector.tokens(String($1))) }
+            guard let rarest = terms.min(by: { table.words[$0].count < table.words[$1].count }) else { return table.order }
+            return table.words[rarest].filter { terms.isSubset(of: table[$0].words) }
+        }
+
+        private static func queryText(_ need: NeedSignal) -> String {
+            ([
+                need.rankingMessage,
+                need.activeTask,
+                need.unresolvedQuestion,
+                need.goal,
+                need.currentProjectID,
+                need.executionID,
+            ].compactMap { $0 }
+                + need.extractedEntities.flatMap { [$0.id, $0.label] })
+                .joined(separator: " ")
         }
     }
 
     func score(
-        _ atom: ContextStoredAtom,
+        _ row: Int,
+        in table: ContextMindTable,
         need: NeedSignal,
-        context: ScoreContext,
-        semantic: Double,
-        lexicalEntry: ContextSelectionIndexEntry
+        asked: AskedWords,
+        semantic: Double
     ) -> ContextCandidateScoreFeatures {
-        let exact = context.normalizedMessage.map {
-            lexicalEntry.normalizedSearchableText.contains($0) ? 1.0 : 0.0
-        } ?? 0
-        let matchedWeight = context.matchedWeight(context.queryTokens, in: lexicalEntry.searchableTokens)
-        let overlap = context.queryTokens.isEmpty ? 0 : (
-            matchedWeight / Double(context.queryTokens.count)
-                + matchedWeight / Double(max(1, context.queryTokens.union(lexicalEntry.searchableTokens).count))
-        ) / 2
-        let shared = sharedIdentifierScore(atom.draft, context: context)
-        let activation = max(atom.draft.activation, need.cognitiveActivation[atom.draft.id] ?? 0)
-        let authority = Double(atom.draft.authority.rank) / 6.0
-        let confidence = atom.draft.confidence
+        let facts = table[row], draft = facts.atom.draft
+        let exact = asked.exact[row] ? 1.0 : 0.0
+        let matchedWeight = asked.matched[row]
+        let overlap = (matchedWeight / asked.queryWeight
+            + matchedWeight / (asked.queryWeight + Double(facts.words.count - asked.matchedCount[row]))) / 2
+        let shared = asked.shared[row]
+        let activation = max(draft.activation, need.cognitiveActivation[draft.id] ?? 0)
+        let authority = Double(draft.authority.rank) / 6.0
+        let confidence = draft.confidence
         let ageDays = max(
             0,
-            need.evaluationTime.timeIntervalSince(atom.draft.freshness.updatedAt) / 86_400
+            need.evaluationTime.timeIntervalSince(draft.freshness.updatedAt) / 86_400
         )
         let recency = 1 / (1 + (ageDays / 30))
-        let usefulness = Self.memoryKinds.contains(atom.draft.kind) ? 0 : need.feedbackUtilityOverrides[atom.draft.id]
-            ?? atom.draft.recentUsefulness
-        let decay = need.feedbackDecayOverrides[atom.draft.id]
-            ?? atom.draft.decayState
+        let usefulness = facts.isMemory ? 0 : need.feedbackUtilityOverrides[draft.id]
+            ?? draft.recentUsefulness
+        let decay = need.feedbackDecayOverrides[draft.id]
+            ?? draft.decayState
         let w = configuration.weights
-        let costRatio = Double(atom.draft.body.count) / Double(max(1, need.characterBudget))
+        let costRatio = Double(facts.bodyCount) / Double(max(1, need.characterBudget))
         let costPenalty = min(w.characterCostPenaltyCap, costRatio * w.characterCostPenaltyCap)
         let messageCoverage: Double = {
-            guard !context.messageTokens.isEmpty else { return 0 }
-            let hit = context.matchedWeight(context.messageTokens, in: lexicalEntry.searchableTokens)
-            let raw = hit / Double(context.messageTokens.count)
-            let lengthDamp = min(1.0, Double(context.messageTokens.count)
-                / Double(ContextSelectionConfiguration.shortMessageTokenCount))
-            return raw * lengthDamp
+            guard asked.messageWeight > 0 else { return 0 }
+            return asked.covered[row] / max(asked.messageWeight, ContextSelectionConfiguration.shortMessageWeight)
         }()
         let semanticFloor = min(0.99, max(0, configuration.memorySemanticFloor(forModel: need.queryEmbeddingModelID) ?? 0))
         let meaning = max(0, semantic - semanticFloor) / (1 - semanticFloor)
@@ -91,63 +143,6 @@ extension ContextSelector {
         )
     }
 
-    private func queryText(_ need: NeedSignal) -> String {
-        let recentTurns = ContextCorrectionScope.isReferentialFollowup(need.rankingMessage)
-            ? need.recentTurns.suffix(2).map { String($0.prefix(600)) }
-            : []
-        return ([
-            need.rankingMessage,
-            need.activeTask,
-            need.unresolvedQuestion,
-            need.goal,
-            need.currentProjectID,
-            need.executionID,
-        ].compactMap { $0 }
-            + recentTurns
-            + need.extractedEntities.flatMap { [$0.id, $0.label] })
-            .joined(separator: " ")
-    }
-
-    func makeScoreContext(
-        _ need: NeedSignal,
-        documentCount count: Int, tokenDocFreq: TreeDictionary<String, Int>
-    ) -> ScoreContext {
-        let contextualIDs = [need.currentProjectID, need.sessionID, need.executionID]
-            .compactMap { $0 }
-        var identifiers = Set(need.extractedEntities.map {
-            "\($0.kind.lowercased()):\($0.id.lowercased())"
-        })
-        identifiers.formUnion(contextualIDs.map { "id:\($0.lowercased())" })
-        let trimmedMessage = need.rankingMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let queryTokens = Self.tokens(queryText(need))
-        let documentCount = Double(count)
-        let normalization = 1 + log(documentCount + 1)
-        let specificity = Dictionary(uniqueKeysWithValues: queryTokens.map { token in
-            let frequency = tokenDocFreq[token, default: 0]
-            return (token, (1 + log((documentCount + 1) / Double(frequency + 1))) / normalization)
-        })
-        return ScoreContext(
-            queryTokens: queryTokens,
-            normalizedMessage: trimmedMessage.isEmpty ? nil : need.rankingMessage.lowercased(),
-            identifiers: identifiers,
-            contextualTokens: Set(contextualIDs.flatMap { Self.tokens($0) }),
-            messageTokens: Self.tokens(need.rankingMessage),
-            tokenSpecificity: specificity
-        )
-    }
-
-    private func sharedIdentifierScore(_ atom: ContextAtomDraft, context: ScoreContext) -> Double {
-        let atomIdentifiers = Set(atom.entities.flatMap { entity in
-            [
-                "\(entity.kind.lowercased()):\(entity.id.lowercased())",
-                "id:\(entity.id.lowercased())",
-            ]
-        })
-        if !context.identifiers.isDisjoint(with: atomIdentifiers) { return 1 }
-        let labels = Set(atom.entities.flatMap { Self.tokens($0.label) })
-        return labels.isDisjoint(with: context.contextualTokens) ? 0 : 0.5
-    }
-
     func relevance(of score: ContextCandidateScoreFeatures?) -> Double {
         guard let score else { return 0 }
         return score.lexicalExact + score.tokenOverlap + score.semanticCosine
@@ -166,117 +161,141 @@ extension ContextSelector {
                 ? configuration.weights.diversityNewKindBonus : 0)
     }
 
-    func maximumTokenSimilarity(
-        _ candidateTokens: Set<String>,
-        _ selectedTokenSets: [Set<String>]
-    ) -> Double {
-        selectedTokenSets.reduce(0) { current, selectedTokens in
-            max(current, Self.jaccard(candidateTokens, selectedTokens))
-        }
-    }
-
     static func tokens(_ text: String) -> Set<String> {
-        ContextLexicalTokenizer.tokens(text)
+        Set(MemoryRecallScoring.memoryTokens(text))
     }
 
-    static func spoken(_ text: String) -> Set<String> {
-        tokens(text.replacingOccurrences(of: #"(?<=\p{L})['’]s\b"#, with: "", options: [.regularExpression, .caseInsensitive])
-            .replacingOccurrences(of: #"(?<=s)['’](?!\p{L})"#, with: "", options: [.regularExpression, .caseInsensitive]))
-    }
+    struct MemoryTouch {
+        var relevance: [Double?]
+        var cosines: [Double?]
+        var readings: [ContextMemoryRecallScore.Reading?]
+        var passages: [Int?]
+        var weighed = 0
+        var looks = 0
 
-    static func jaccard(_ lhs: Set<String>, _ rhs: Set<String>) -> Double {
-        guard !lhs.isEmpty || !rhs.isEmpty else { return 0 }
-        return Double(lhs.intersection(rhs).count) / Double(lhs.union(rhs).count)
-    }
-
-    typealias MemoryTouch = (relevance: [ContextAtomID: Double], cosines: [ContextAtomID: Double],
-                             readings: [ContextAtomID: ContextMemoryRecallScore.Reading], looks: Int)
-
-    func semanticScores(
-        _ atoms: [ContextStoredAtom], need: NeedSignal, index: ContextVectorIndex, memoryKinds: Set<ContextAtomKind>,
-        lexical: [ContextAtomID: ContextSelectionIndexEntry]
-    ) -> (best: [ContextAtomID: Double], touch: MemoryTouch) {
-        var best: [ContextAtomID: Double] = [:]
-        var touch: MemoryTouch = ([:], [:], [:], 0)
-        guard let fingerprint = need.queryEmbeddingModelFingerprint,
-              let matrices = index.models[fingerprint] else { return (best, touch) }
-        var sources: [(kind: ContextMemoryRecallScore.Reading, values: [Float]?)] = [
-            (.message, need.queryEmbedding), (.messageNamed, need.alternateQueryEmbedding),
-            (.ownWords, need.ownWordsQueryEmbeddings?.first),
-        ]
-        for named in (need.ownWordsQueryEmbeddings ?? []).dropFirst() { sources.append((.ownWordsNamed, named)) }
-        let readings: [(kind: ContextMemoryRecallScore.Reading, vector: VectorReading)] = sources.compactMap { source in
-            source.values.flatMap(VectorReading.init).map { (kind: source.kind, vector: $0) }
+        init(slots: Int) {
+            relevance = [Double?](repeating: nil, count: slots)
+            cosines = relevance
+            readings = [ContextMemoryRecallScore.Reading?](repeating: nil, count: slots)
+            passages = [Int?](repeating: nil, count: slots)
         }
-        let names = Set(need.participantNames.flatMap { Self.spoken($0) })
-        let subject = Self.spoken(need.rankingMessage).subtracting(names)
-        var memoryIDs: Set<ContextAtomID> = [], topical: Set<ContextAtomID> = []
-        var population: [Int] = []
+    }
+
+    func semanticScores(_ table: ContextMindTable, scorable: [Bool], need: NeedSignal) -> (best: [Double], touch: MemoryTouch) {
+        var best = [Double](repeating: 0, count: table.slots)
+        var touch = MemoryTouch(slots: table.slots)
+        guard let fingerprint = need.queryEmbeddingModelFingerprint,
+              let matrices = table.vectors.models[fingerprint] else { return (best, touch) }
+        let sources = need.queryReadings?.sources ?? []
+        let readings: [(kind: ContextMemoryRecallScore.Reading, vector: VectorReading, query: VectorMath.CosineQuery)] = sources.compactMap { source in
+            VectorReading(source.values).map { (kind: source.kind, vector: $0, query: VectorMath.CosineQuery(source.values)) }
+        }
+        var shared = [Double](repeating: 0, count: table.slots)
+        var linkedTopics = MemoryPersonNames.Matches()
+        for (word, weight) in table.said(Self.tokens(need.rankingMessage).subtracting(need.participantNames.flatMap(Self.tokens))).words {
+            for row in table.topicalWords[word] {
+                shared[row] += table[row].linked.contains(word) ? linkedTopics.gain(weight, at: row) : weight
+            }
+        }
+        let topical = shared.map { $0 >= ContextSelectionConfiguration.topicWeight }
+        var passages: [Int: [ContextPassage]] = [:]
+        var members: [Int] = [], population: [Int] = []
         var populationWidth: Int?
-        for atom in atoms where memoryKinds.contains(atom.draft.kind) {
-            let id = atom.draft.id
-            memoryIDs.insert(id)
-            let authored = atom.draft.entities.filter { $0.kind == ContextCorrectionScope.entityKind }.flatMap { Self.tokens($0.label) }
-            if !(lexical[id]?.bodyTokens ?? []).union(authored).isDisjoint(with: subject) { topical.insert(id) }
-            guard let primary = need.queryEmbedding, !primary.isEmpty,
-                  let embedding = atom.draft.embedding, embedding.modelFingerprint == fingerprint else { continue }
+        for row in table.order where !sources.isEmpty && scorable[row] && table[row].isMemory {
+            let draft = table[row].atom.draft
+            guard let embedding = draft.embedding, embedding.modelFingerprint == fingerprint else { continue }
             let width = embedding.values.count
             guard populationWidth == nil || populationWidth == width,
-                  let row = matrices[width]?.index[id] else { continue }
+                  let place = matrices[width]?.index[row] else { continue }
             populationWidth = width
-            population.append(row)
+            members.append(row)
+            population.append(place)
+            if let own = draft.passages, !own.isEmpty, own.allSatisfy({ $0.embedding.modelFingerprint == fingerprint }) { passages[row] = own }
         }
         for (width, matrix) in matrices {
-            let members = width == populationWidth ? population : []
+            let weighed = width == populationWidth ? population : []
             let here = readings.filter { $0.vector.width == width }
-            let batch = matrix.score(here.map { $0.vector }, population: members)
+            let batch = matrix.score(here.map { $0.vector }, population: weighed)
+            let rows = matrix.ids
             for column in batch.cosines {
-                for row in 0..<matrix.count {
-                    let id = matrix.id(at: row)
-                    guard !memoryIDs.contains(id) else { continue }
-                    best[id] = max(best[id] ?? 0, min(1, column[row]))
+                for (place, row) in rows.enumerated() where !table[row].isMemory {
+                    best[row] = max(best[row], min(1, column[place]))
                 }
             }
-            if !members.isEmpty {
-                touch = memoryRelevance(batch, kinds: here.map { $0.kind }, members: members, ids: members.map { matrix.id(at: $0) },
-                                        topical: topical, model: need.queryEmbeddingModelID)
-                best.merge(touch.cosines) { _, chosen in chosen }
+            if !weighed.isEmpty {
+                touch = memoryRelevance(batch, readings: here.map { (kind: $0.kind, query: $0.query) }, members: members, population: weighed,
+                                        topical: topical, passages: passages, slots: table.slots, model: need.queryEmbeddingModelID)
+                for row in members {
+                    if let cosine = touch.cosines[row] { best[row] = cosine }
+                }
             }
         }
         return (best, touch)
     }
 
     private func memoryRelevance(
-        _ batch: VectorMatrix<ContextAtomID>.Scores, kinds: [ContextMemoryRecallScore.Reading], members: [Int], ids: [ContextAtomID],
-        topical: Set<ContextAtomID>, model: String?
+        _ batch: VectorMatrix<Int>.Scores, readings: [(kind: ContextMemoryRecallScore.Reading, query: VectorMath.CosineQuery)],
+        members: [Int], population: [Int], topical: [Bool], passages: [Int: [ContextPassage]], slots: Int, model: String?
     ) -> MemoryTouch {
-        guard !batch.cosines.isEmpty else { return ([:], [:], [:], 0) }
-        let mark = configuration.memorySemanticFloor(forModel: model)
-        func clears(_ cosine: Double) -> Bool { mark.map { cosine > $0 } ?? true }
+        var touch = MemoryTouch(slots: slots)
+        guard !batch.cosines.isEmpty else { return touch }
+        let crowded = VectorMath.isCrowd(members.count)
+        let mark = crowded ? nil : configuration.memorySemanticFloor(forModel: model)
         let floor = min(0.99, max(0, mark ?? 0))
-        let relative = ids.count >= 3
-        let meanPull = relative ? batch.pull.reduce(0, +) / Double(ids.count) : 0
-        let columns = batch.cosines.map { column in ids.indices.map { min(1, max(0, column[members[$0]])) } }
-        let standouts = columns.map { column in
-            relative ? VectorMath.standout(ids.indices.map { column[$0] - (batch.pull[$0] - meanPull) })
-                : [Double?](repeating: nil, count: ids.count)
+        let relative = members.count >= 3
+        let meanPull = relative ? batch.pull.reduce(0, +) / Double(members.count) : 0
+        let wholes = batch.cosines.map { column in population.map { min(1, max(0, column[$0])) } }
+        let leaned = relative ? wholes.map { column in members.indices.map { column[$0] - (batch.pull[$0] - meanPull) } } : []
+        var columns = wholes
+        let crowds = leaned.map(VectorMath.Crowd.init)
+        var standouts: [[Double?]] = relative ? zip(crowds, leaned).map { crowd, column in column.map { crowd.standout($0, inPlaceOf: $0) } }
+            : wholes.map { _ in [Double?](repeating: nil, count: members.count) }
+        var told: [Int: [Int: Int]] = [:]
+        for (index, row) in members.enumerated() {
+            guard let own = passages[row] else { continue }
+            let burden = VectorMath.bestOfChance(among: own.count)
+            for column in wholes.indices {
+                var nearest = (ordinal: 0, cosine: -1.0)
+                for (ordinal, passage) in own.enumerated() {
+                    let cosine = min(1, max(0, readings[column].query.score(passage.embedding.values)))
+                    if cosine > nearest.cosine { nearest = (ordinal, cosine) }
+                }
+                guard nearest.cosine > wholes[column][index] else { continue }
+                if relative {
+                    let lean = batch.pull[index] - meanPull
+                    let standing = (crowds[column].standout(nearest.cosine - lean, inPlaceOf: wholes[column][index] - lean) ?? 0) - burden
+                    guard standing > standouts[column][index] ?? 0 else { continue }
+                    standouts[column][index] = standing
+                }
+                columns[column][index] = nearest.cosine
+                told[row, default: [:]][column] = nearest.ordinal
+            }
         }
-        var relevance: [ContextAtomID: Double] = [:], cosines: [ContextAtomID: Double] = [:]
-        var chosenReadings: [ContextAtomID: ContextMemoryRecallScore.Reading] = [:]
-        for (index, id) in ids.enumerated() {
-            func standing(_ column: Int) -> Double { min(Double.greatestFiniteMagnitude, standouts[column][index] ?? 0) }
-            func cosine(_ column: Int) -> Double { columns[column][index] }
-            let plain = kinds.indices.filter { !kinds[$0].named }.map(cosine).max() ?? 0
-            let onTopic = mark.map { plain > $0 } == true || topical.contains(id)
-            let allowed = kinds.indices.filter { onTopic || !kinds[$0].named }
-            let admissible = allowed.filter { clears(cosine($0)) }
-            guard let column = admissible.max(by: { (standing($0), cosine($0)) < (standing($1), cosine($1)) })
-                    ?? allowed.max(by: { cosine($0) < cosine($1) }) else { continue }
-            relevance[id] = relative ? standing(column)
-                : configuration.weights.semanticCosine * max(0, cosine(column) - floor) / (1 - floor)
-            cosines[id] = cosine(column)
-            chosenReadings[id] = kinds[column]
+        for (index, row) in members.enumerated() {
+            let plain = readings.indices.filter { !readings[$0].kind.named }
+            let onTopic = topical[row] || plain.contains { column in
+                crowded ? (standouts[column][index] ?? 0) >= ContextSelectionConfiguration.memoryStandoutDeviations
+                    : mark.map { columns[column][index] > $0 } == true
+            }
+            var clearing: (column: Int, standing: Double, cosine: Double)?
+            var nearest: (column: Int, cosine: Double)?
+            for column in readings.indices where onTopic || !readings[column].kind.named {
+                let cosine = columns[column][index]
+                if nearest.map({ $0.cosine < cosine }) ?? true { nearest = (column, cosine) }
+                guard mark.map({ cosine > $0 }) ?? true else { continue }
+                let standing = min(Double.greatestFiniteMagnitude, standouts[column][index] ?? 0)
+                if clearing.map({ ($0.standing, $0.cosine) < (standing, cosine) }) ?? true { clearing = (column, standing, cosine) }
+            }
+            guard let column = clearing?.column ?? nearest?.column else { continue }
+            let cosine = columns[column][index]
+            touch.relevance[row] = relative ? min(Double.greatestFiniteMagnitude, standouts[column][index] ?? 0)
+                : configuration.weights.semanticCosine * max(0, cosine - floor) / (1 - floor)
+            touch.cosines[row] = cosine
+            touch.readings[row] = readings[column].kind
+            touch.passages[row] = told[row]?[column]
+            touch.weighed += 1
         }
-        return (relevance, cosines, chosenReadings, relative ? batch.cosines.count * ids.count : ids.count)
+        touch.looks = relative ? batch.cosines.count * members.count : members.count
+        return touch
     }
 }

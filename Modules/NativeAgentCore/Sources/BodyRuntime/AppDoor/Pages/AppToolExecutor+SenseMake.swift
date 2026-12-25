@@ -4,6 +4,7 @@ import MacNerves
 import CryptoKit
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import DeskCore
 // Blueprint: | `AppToolExecutor+SenseMake.swift` | `AppToolExecutor`; Author captured material under owner-off authority |
@@ -25,7 +26,7 @@ extension AppToolExecutor {
                     "next_call": .object(["action": .string("sense.versions"), "args": .object(["sense_id": .string($0.id)])])]) })])
         }
         if verb == "versions" {
-            return try await registry.lifecycleRead(id: id)
+            return try await registry.lifecycleRead(id: id).answer(status: "ok")
         }
         if verb == "quarantine", Int(JSONValue.trimmedScalarTextOrEmpty(input["version"])) != current.version {
             return Self.doorRefusal("stale_version", "Sense \(id) changed; the requested version is stale.",
@@ -55,18 +56,16 @@ extension AppToolExecutor {
             }
         default: return Self.failure("invalid_args", "Unknown sense lifecycle action.")
         }
+        guard preview else {
+            return try SenseEntry(record, detail: verb == "drop" ? "\(id)'s ability files and run statistics were deleted." : nil)
+                .answer(status: "ok", ["effects": .string("occurred")])
+        }
         if verb == "drop" {
-            return .object(["status": .string(preview ? "would" : "ok"), "effects": .string(preview ? "none" : "occurred"),
-                            "detail": .string(preview ? "Would delete \(id)'s ability files and run statistics."
-                                : "\(id)'s ability files and run statistics were deleted.")])
-        }
-        if preview {
             return .object(["status": .string("would"), "effects": .string("none"),
-                            "would_status": .string(record.status.rawValue),
-                            "detail": .string("Would \(verb) \(id); its status is \(record.status.rawValue).")])
+                            "detail": .string("Would delete \(id)'s ability files and run statistics.")])
         }
-        return .object(["status": .string(preview ? "preview" : "ok"), "effects": .string(preview ? "none" : "occurred"),
-                        "sense": try .fromEncodable(record)])
+        return .object(["status": .string("would"), "effects": .string("none"), "would_status": .string(record.status.rawValue),
+                        "detail": .string("Would \(verb) \(id); its status is \(record.status.rawValue).")])
     }
 
     @MainActor
@@ -111,13 +110,16 @@ extension AppToolExecutor {
             do {
                 let started = ContinuousClock.now
                 let candidate = try registry.programs.load(id: trial, digest: digest)
+                let wakes = JSONValue.stringArray(candidate.manifest.objectValue?["wake"])
+                _ = try Parts.checkedWakes(wakes)
                 let key = try await ManifestSigner(dataRoot: registry.root.deletingLastPathComponent()).loadOrCreateSigningKey()
                 let (published, page) = try await registry.keep(candidate, key: key, scope: scope, turn: turn)
                 timing["write_ms"] = .double(Self.senseMilliseconds(since: started))
                 SenseDoorViews.shared.forget(corner: published.corner, scope: scope)
-                return .object(["status": .string("kept"), "place": .string(published.corner.key),
-                    "sense_id": .string(published.id), "version": .int(Int64(published.version)), "page": .string(page),
-                    "trial_id": .string(trial), "digest": .string(digest)])
+                var made = SenseMade(place: published.corner.key, page: page, senseId: published.id, version: published.version,
+                                     trialId: trial, digest: digest)
+                made.scheduled(await Parts.scheduleReceipt(published.id, wakes, in: [:], dataRoot: registry.root.deletingLastPathComponent()))
+                return try made.answer(status: "kept")
             } catch let error as NSError where error.domain == "CapabilityLifecycle" {
                 return Self.failure("owners_call", error.localizedDescription,
                     extra: ["sense_id": .string(trial), "digest": .string(digest)])
@@ -171,7 +173,8 @@ extension AppToolExecutor {
             case .pageSnapshot(let snapshot): .object(["kind": .string("page"), "snapshot": snapshot])
             case .text(let text): .object(["kind": .string("text"), "text": .string(text)])
             }
-            return .object(["status": .string("material"), "place": .string(corner.key), "kit": .string(kit), "material": shape])
+            do { return try SenseMade(place: corner.key, material: shape, kit: kit).answer(status: "material") }
+            catch { return ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none) }
         }
         guard !code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return Self.failure("invalid_args", Self.senseMakingScope + """
@@ -196,6 +199,9 @@ extension AppToolExecutor {
                 record.reach.apps = values.compactMap { $0.scalarText }
             }
             let part = try AbilityStore.partHeader(input.merging(["reach": try .fromEncodable(record.reach)]) { first, _ in first })
+            let wakes = JSONValue.stringArray(part["wake"])
+            do { _ = try Parts.checkedWakes(wakes) }
+            catch { return Self.failure("invalid_wake", error.localizedDescription + " Nothing was saved.") }
             guard let declaredReach = part["reach"] else {
                 return Self.failure("invalid_reach", "The part header has no reach declaration; nothing was staged.")
             }
@@ -210,7 +216,7 @@ extension AppToolExecutor {
             identity["version"] = .int(Int64(record.version))
             let runStarted = ContinuousClock.now
             let outcome = await runner.run(record, request: .read(address: view.page.address),
-                                           source: CapturedSenseSource(corner: corner, material: material), operation: execution.senseOperation(turn: turn))
+                                           source: CapturedSenseSource(corner: corner, material: material, place: view.page.address), operation: execution.senseOperation(turn: turn))
             timing["run_ms"] = .double(Self.senseMilliseconds(since: runStarted))
             guard case .page(let page, let provenance) = outcome else {
                 let error: SenseFailure = if case .failed(let failure) = outcome { failure }
@@ -245,21 +251,19 @@ extension AppToolExecutor {
             }
             timing["proof_ms"] = .double(Self.senseMilliseconds(since: proofStarted))
             guard keep else {
-                return .object(["status": .string("tried"), "place": .string(corner.key), "page": .string(shown),
-                    "trial_id": .string(id), "digest": .string(candidate.digest),
-                    "trial_retention": .string("""
-                        Available in this conversation until another candidate for this sense replaces it or its selected version changes.
-                        """),
-                    "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("sense.make"),
-                        "args": .object(["trial_id": .string(id), "digest": .string(candidate.digest), "keep": .bool(true)])])])])
+                return try SenseMade(place: corner.key, page: shown, trialId: id, digest: candidate.digest, trialRetention: """
+                    Available in this conversation until another candidate for this sense replaces it or its selected version changes.
+                    """, nextCall: DoorCall("sense.make", ["trial_id": .string(id), "digest": .string(candidate.digest), "keep": .bool(true)]))
+                    .answer(status: "tried")
             }
             let writeStarted = ContinuousClock.now
             publicationEffects = .partial
             let (published, keptPage) = try await registry.keep(candidate, key: key, scope: scope, turn: turn)
             timing["write_ms"] = .double(Self.senseMilliseconds(since: writeStarted))
             SenseDoorViews.shared.forget(corner: corner, scope: scope)
-            return .object(["status": .string("kept"), "place": .string(corner.key), "sense_id": .string(published.id),
-                            "version": .int(Int64(published.version)), "page": .string(keptPage)])
+            var made = SenseMade(place: corner.key, page: keptPage, senseId: published.id, version: published.version)
+            made.scheduled(await Parts.scheduleReceipt(published.id, wakes, in: [:], dataRoot: registry.root.deletingLastPathComponent()))
+            return try made.answer(status: "kept")
         } catch let error as NSError where error.domain == "CapabilityLifecycle" {
             identity["effects"] = .string(publicationEffects.rawValue)
             return Self.failure("owners_call", error.localizedDescription, extra: identity)
@@ -277,15 +281,23 @@ extension AppToolExecutor {
         var slug = String(corner.key.lowercased().map { $0.isASCII && ($0.isLetter || $0.isNumber) ? $0 : "-" })
         while slug.contains("--") { slug = slug.replacingOccurrences(of: "--", with: "-") }
         slug = String(slug.trimmingCharacters(in: CharacterSet(charactersIn: "-")).prefix(90))
-        let tag = SHA256.hash(data: Data(corner.key.utf8)).prefix(3).map { String(format: "%02x", $0) }.joined()
+        let tag = SHA256Hex.encode(SHA256.hash(data: Data(corner.key.utf8)).prefix(3))
         return (slug.isEmpty ? "place" : slug) + "-" + tag
     }
 
     private struct CapturedSenseSource: SenseSourceProvider {
         let corner: SenseCorner
         let material: SenseMaterial
+        let place: String
         func material(for corner: SenseCorner, address: String?, operation: SenseReadOperation) async throws -> SenseMaterial {
             guard corner == self.corner else { throw SenseFailure(code: "source_unavailable", message: "That place is outside this sense.") }
+            if case .fileKind = corner, case .file(let captured, _, _) = material, let address, address != place,
+               let requested = try SenseMaterial.requestedFilePath(address), let identity = SenseMaterial.absoluteFileIdentity(requested),
+               identity != (SenseMaterial.absoluteFileIdentity(captured) ?? captured) {
+                throw SenseFailure(code: "source_denied", message: """
+                    This trial holds material only for \(captured). Read \(requested) with files.read first, then run sense.make on that place.
+                    """)
+            }
             return material
         }
     }

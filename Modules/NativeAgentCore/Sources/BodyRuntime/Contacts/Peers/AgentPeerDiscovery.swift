@@ -1,6 +1,5 @@
 import Darwin
 import Synchronization
-import CryptoKit
 import ProviderRouting
 import Foundation
 import NativeAgentShared
@@ -25,13 +24,13 @@ package enum AgentPeerDiscovery {
               ["skills", "capabilities", "protocolVersion", "supportedInterfaces"].contains(where: { card[$0] != nil }) else { return nil }
         guard case .string(let name)? = card["name"], !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               name.utf8.count <= 480, case .object? = card["capabilities"], case .array? = card["skills"] else {
-            throw AgentCommunicationError.invalid(
+            throw AgentCommunicationError.invalid(.cardUnsupported,
                 "\(url.absoluteString) serves an agent card this app cannot use (name, capabilities, skills and a supported interface are required)")
         }
         let selected = try AgentA2AWire.selectInterface(card: .object(card), cardURL: url)
         try AgentPeerHTTP.validateLoopbackCandidate(selected.endpoint)
         guard selected.endpoint.host == url.host, selected.endpoint.port == url.port else {
-            throw AgentCommunicationError.invalid("\(url.absoluteString) advertised a different origin; no credential was forwarded")
+            throw AgentCommunicationError.invalid(.originMismatch, "\(url.absoluteString) advertised a different origin; no credential was forwarded")
         }
         let description: String
         if case .string(let text)? = card["description"] { description = String(text.prefix(500)) }
@@ -101,7 +100,7 @@ package enum AgentPeerDiscovery {
                 + running
             candidate.version = apps.lazy.compactMap { $0.1?["CFBundleShortVersionString"] as? String }.first ?? paths.first
                 .flatMap { (try? fm.attributesOfItem(atPath: $0))?[.modificationDate] as? Date }
-                .map { "program changed " + ISO8601DateFormatter().string(from: $0) }
+                .map { "program changed " + NativeTimestampFormat.plainZulu($0) }
             results.append(candidate)
         }
         return results
@@ -112,7 +111,7 @@ package enum AgentPeerDiscovery {
         async let settings = mcpSettings(bundles)
         var cards: [AgentDiscoveryCandidate] = []
         await withTaskGroup(of: AgentDiscoveryCandidate?.self) { group in
-            for url in localCandidates(ports: listeningPorts().union(AgentRecipeStore.rows.flatMap(\.a2aPorts))) {
+            for url in localCandidates(ports: ProcessDescriptors.listeningPorts().union(AgentRecipeStore.rows.flatMap(\.a2aPorts))) {
                 group.addTask {
                     do { return try await localCard(url) }
                     catch {
@@ -156,7 +155,7 @@ package enum AgentPeerDiscovery {
             guard !Task.isCancelled else { return false }
             let count = unsafe Darwin.read(fd, &chunk, min(chunk.count, left))
             if count < 0, errno == EINTR { continue }
-            guard count > 0 else { break }
+            guard count > 0 else { return false }
             left -= count
             guard each(Data(chunk.prefix(count))) else { break }
         }
@@ -174,26 +173,6 @@ package enum AgentPeerDiscovery {
         var info = stat()
         guard stat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         return SnapshotTailOpLog.FileStamp(info)
-    }
-
-    static func listeningPorts() -> Set<Int> {
-        var pids = [pid_t](repeating: 0, count: Int(max(0, proc_listallpids(nil, 0))) + 64)
-        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
-        var ports: Set<Int> = []
-        for pid in pids.prefix(max(0, count)) where pid != getpid() {
-            let size = unsafe proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-            guard size > 0 else { continue }
-            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: Int(size) / MemoryLayout<proc_fdinfo>.stride)
-            let listed = Int(unsafe proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, size)) / MemoryLayout<proc_fdinfo>.stride
-            for fd in fds.prefix(max(0, listed)) where fd.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
-                var info = socket_fdinfo()
-                let length = Int32(MemoryLayout<socket_fdinfo>.stride)
-                guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, length) == length,
-                      info.psi.soi_kind == Int32(SOCKINFO_TCP), info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { continue }
-                ports.insert(Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport))))
-            }
-        }
-        return ports
     }
 
     static func acpPrograms(_ bundles: [Bundle], launch: Launch?, dataRoot: URL) async -> [AgentDiscoveryCandidate] {
@@ -398,7 +377,7 @@ package enum AgentPeerDiscovery {
     static func recipeID(_ name: String, _ route: String, _ path: String) -> String {
         let canonical = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
         return AgentHostDirectory.normalize(name).map { ("a"..."z").contains($0) || ("0"..."9").contains($0) ? String($0) : "-" }.joined()
-            + "-" + SHA256.hash(data: Data((route + "\u{0}" + canonical).utf8)).map { String(format: "%02x", $0) }.joined()
+            + "-" + SHA256Hex.of(utf8: route + "\u{0}" + canonical)
     }
 
     static func merged(_ found: [AgentDiscoveryCandidate]) -> [AgentDiscoveryCandidate] {

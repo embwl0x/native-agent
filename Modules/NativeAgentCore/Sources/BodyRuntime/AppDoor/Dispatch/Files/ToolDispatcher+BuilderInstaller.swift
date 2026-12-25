@@ -47,7 +47,7 @@ extension ToolDispatcher {
                     "reason": .string("script_missing"),
                     "detail": .string("The install script is missing at script_path, so nothing ran."),
                     "script_path": .string(script.path),
-                    "runId": .string(runId),
+                    "run_id": .string(runId),
                     "audit_path": .string(auditURL.path),
                 ]
                 if let auditErr { env["audit_error"] = .string(auditErr) }
@@ -77,7 +77,7 @@ extension ToolDispatcher {
                     owner: logURL.deletingLastPathComponent().path,
                     instruction: "Repair the installer log directory's reported storage error. The installer did not launch.")
                 env.merge([
-                    "runId": .string(runId),
+                    "run_id": .string(runId),
                     "audit_path": .string(auditURL.path),
                 ], uniquingKeysWith: { _, receipt in receipt })
                 if let auditErr { env["audit_error"] = .string(auditErr) }
@@ -138,30 +138,17 @@ extension ToolDispatcher {
                     env["detail"] = .string("Stopped before the installer helper launched. Nothing ran.")
                 }
                 env.merge([
-                    "runId": .string(runId),
+                    "run_id": .string(runId),
                     "audit_path": .string(auditURL.path),
                 ], uniquingKeysWith: { _, receipt in receipt })
                 if let auditErr { env["audit_error"] = .string(auditErr) }
                 return .object(env)
             }
         }
-        return .object(receipt.pending(auditURL: auditURL).merging([
-            "tool": .string("install_app"),
-            "pid": .int(Int64(pid)),
-            "reason": .string(reason),
-            "script_path": .string(script.path),
-            "log_path": .string(logURL.path),
-            "audit_path": .string(auditURL.path),
-            "start_delay_seconds": .double(delay),
-            "detached": .bool(true),
-            "sandboxed": .bool(false),
-            "sandbox_mode": .string("off"),
-            "outer_sandbox_policy": .string("forced_off"),
-            "note": .string("""
-                Installation handed to helper PID \(pid). It owns the start delay, installer and terminal audit at audit_path; stopping this \
-                conversation does not abort it.
-                """),
-        ]) { _, value in value })
+        return .object(receipt.pending(AppLaunchPending(note: """
+            Installation handed to helper PID \(pid). It owns the start delay, installer and terminal audit at audit_path; stopping this \
+            conversation does not abort it.
+            """, runId: runId, auditPath: auditURL.path, logPath: logURL.path, scriptPath: script.path, pid: Int(pid), startDelaySeconds: delay)))
     }
     public static func runScheduledInstallerHelperIfRequestedBlocking() -> Bool {
         guard CommandLine.arguments.dropFirst().first == "--nativeagent-install-helper" else { return false }

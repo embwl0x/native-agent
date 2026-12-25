@@ -55,7 +55,7 @@ public enum StudioRelationKind: String, Sendable, CaseIterable, Equatable {
     public static let argumentValues = allCases.map(\.rawValue)
 }
 
-public struct StudioWork: Sendable, Equatable {
+public struct StudioWork: DoorAnswer, Equatable {
     public var title: String
     public var creator: String?
     public var medium: String?
@@ -102,7 +102,7 @@ public struct StudioWork: Sendable, Equatable {
     }
 }
 
-public struct StudioReception: Sendable, Equatable {
+public struct StudioReception: DoorAnswer, Equatable {
     public var how: String?
     public var wholeOrPart: String?
 
@@ -331,7 +331,7 @@ public struct StudioJournalEntry: Sendable, Equatable {
 }
 
 
-public struct StudioAmendment: Sendable, Equatable {
+public struct StudioAmendment: DoorAnswer, Equatable {
     public var id: String
     public var entryId: String
     public var amendedAt: String

@@ -25,7 +25,8 @@ extension ResponseOutcomeObservationV2 {
 
         let observation = context.map(TurnEngineResult.TerminalObservation.init(context:))
         let packet = context?.fluidContextTurn?.packet
-        let toolReferences = Array((result?.toolDispatches ?? []).prefix(64).enumerated()).compactMap {
+        let boundedDispatches = (result?.toolDispatches ?? []).prefix(64)
+        let toolReferences = boundedDispatches.enumerated().compactMap {
             index, dispatch -> ResponseOutcomeToolReference? in
             guard let tool = closedToken(dispatch.ranCall.tool, maximum: 128)
             else { return nil }
@@ -39,7 +40,6 @@ extension ResponseOutcomeObservationV2 {
             )
         }
         var seenMotorReferences = Set<String>()
-        let boundedDispatches = Array((result?.toolDispatches ?? []).prefix(64))
         let motorReferences = boundedDispatches.compactMap {
             dispatch -> ResponseOutcomeMotorReference? in
             guard let reference = motorReference(dispatch: dispatch) else { return nil }
@@ -63,7 +63,6 @@ extension ResponseOutcomeObservationV2 {
                 ? (boundedDispatches.contains(where: { ToolCausalBoundary.hasCanonicalMotorOwner(tool: $0.ranCall.tool) })
                     ? .unknown : .notApplicable)
                 : aggregateMotorEvidence(motorReferences.map(\.verification)),
-            "reaction": .unknown,
         ]
         if responsePersistence != "persisted" { states["responsePersistence"] = .unverified }
         return Self(

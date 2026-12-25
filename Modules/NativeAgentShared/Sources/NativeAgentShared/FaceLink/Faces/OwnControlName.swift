@@ -5,6 +5,7 @@ public enum OwnControlName: String, Codable, Sendable, CaseIterable {
     case newChat = "new chat"
     case paneSend = "pane send"
     case paneKeep = "pane keep"
+    case paneOut = "pane take out"
     case paneClose = "pane close"
 
     public static let absentCode = "own_control_absent"
@@ -21,6 +22,7 @@ public enum OwnControlName: String, Codable, Sendable, CaseIterable {
         switch id {
         case "pane.send": .paneSend
         case "pane.keep": .paneKeep
+        case "pane.out": .paneOut
         case "pane.close": .paneClose
         default: nil
         }

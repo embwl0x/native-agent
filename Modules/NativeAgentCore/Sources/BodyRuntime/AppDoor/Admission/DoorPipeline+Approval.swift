@@ -28,7 +28,9 @@ extension DoorPipeline {
             let result = try await dispatchNormalized(tool: tool, input: input, surface: surface, turn: turn, work: work)
             guard input["preview"] != .bool(true), let need = InlineInteractionNeed.interaction(in: result),
                   let session = policy.verifiedSessionId else { return result }
-            let arguments = try JSONValue.object(input).serialize(pretty: false)
+            var held = input
+            if tool == "move_file", let putBack = turn[TrashReturn.self] { held["__undo_receipt"] = .string(putBack.receipt) }
+            let arguments = try JSONValue.object(held).serialize(pretty: false)
             let blocked = ToolNameAliases.ranTool(tool, input: input) != InlineInteractionWire.toolName
             let filed = try await TurnRunner.fileInlineInteraction(
                 need, sessionID: session, toolName: blocked ? tool : nil,
@@ -113,10 +115,8 @@ extension DoorPipeline {
                 do { try await inbox.resolve(cardID, decision: .canceled, decidedBy: "host call ended") }
                 catch ApprovalInboxError.alreadyResolved { continue }
                 catch {
-                    await RepairOwed.owe(dataRoot, id: "approval.host_end:" + cardID, kind: .decision,
-                        operation: "approval.host_end:" + cardID, owner: inbox.approvalsPath.path,
-                        words: "Host call \(id) ended; card \(cardID) could not be cancelled: \(error.localizedDescription)",
-                        lever: "Repair the approval store, then cancel this exact card only if it is still pending; preserve any answer.").value
+                    nativeLog("Host call %@ ended; card %@ still waits for the user because it could not be cancelled: %@", id.uuidString, cardID,
+                              error.localizedDescription)
                 }
             }
         }
@@ -158,7 +158,7 @@ extension DoorPipeline {
         if !securityAsked, envelope.capabilities.contains(.approvalStage) || ownsACPConnectCard {
             if let groupedArgumentRefusal { return groupedArgumentRefusal }
             return try await runInner(
-                admission: judged.admission,
+                admission: Self.securityEnvelope(judged.admission, decision: .allow, reason: "the call raises its own card", why: .ownCard),
                 tool: tool,
                 input: input,
                 surface: surface,
@@ -169,15 +169,15 @@ extension DoorPipeline {
             judged.wordTurn = turn.with(\.personAct, PersonAct(by: .word(quote: words), tool: tool, input: input, spent: [.call]))
             if turn.doorPreview == nil, !work.admissionOnly { judged.cardsSettled = await settleCards(decidedBy: words, tool: tool, input: input, turn: turn) }
             judged.admission = Self.securityEnvelope(envelope, decision: .allow,
-                reason: "The user asked for this in their own message in this conversation: “\(words)”.")
+                reason: "The user asked for this in their own message in this conversation: “\(words)”.",
+                why: .yourWord, over: judged.objection)
             judged.theirs = false
             judged.decision = .allow
             return nil
         }
         if let groupedArgumentRefusal { return groupedArgumentRefusal }
-        let nonBlocking = policy.approvalFiler?.pendingCards
-        guard policy.approvalFiler != nil, !work.admissionOnly || nonBlocking != nil else {
-            await audit(Self.securityEnvelope(envelope, decision: .ask, reason: reason), turn: turn)
+        guard let filer = policy.approvalFiler, !work.admissionOnly || filer is any NonBlockingApprovalFiler else {
+            await audit(Self.securityEnvelope(envelope, decision: .ask, reason: reason, why: judged.objection, cardUnavailable: true), turn: turn)
             return ToolNotRunStatus.approvalUnavailable.reporting(.object([
                 "status": .string("refused"), "reason": .string("approval_unavailable"), "checker": .string("approval_admission"),
                 "effects": .string("none"), "remedy": Repair.why(owner: "approval for this call", tap: "NativeAgent chat on Mac, phone or Telegram",
@@ -189,138 +189,83 @@ extension DoorPipeline {
         }
         let approvalPayloadInput = MacInjectionArgRedaction.redacted(tool: tool, input: input, turn: turn)
         let injectionSecrets = try MacInjectionArgRedaction.extractSecrets(tool: tool, input: input, turn: turn)
-        if let nonBlocking {
-            let pending = try await fileApprovalCard(judged, nonBlocking: nonBlocking, reason: reason, approvalPayloadInput: approvalPayloadInput,
-                injectionSecrets: injectionSecrets)
-            if StandingBotContinuity.isHelperTurn(turn: turn), !holdsAuthoredCall(turn: turn, work: work),
-               let id = ChatTranscriptToolMessageKind.pendingApprovalID(in: pending) {
+        let filed: FiledApproval
+        do {
+            filed = try await filer.fileApprovalRequest(toolName: tool, surface: surface,
+                payload: .object(approvalPayloadInput), reason: reason, turn: filingTurn(turn))
+        } catch {
+            await audit(Self.securityEnvelope(envelope, decision: .ask, reason: reason, why: judged.objection, cardUnavailable: true), turn: turn)
+            if error is CancellationError { throw error }
+            throw error as? AutonomyGateError ?? AutonomyGateError.approvalFilingFailed(String(describing: error))
+        }
+        if !injectionSecrets.isEmpty {
+            await MacInjectionSecretVault.shared.store(approvalID: filed.id, secrets: injectionSecrets)
+        }
+        switch filed {
+        case .pending(let id, let location):
+            await audit(Self.securityEnvelope(envelope, decision: .ask, reason: reason, why: judged.objection, card: id), turn: turn)
+            var fields: [String: JSONValue] = [
+                "approvalId": .string(id), "tool": .string(tool), "surface": .string(surface), "reason": .string(reason)
+            ]
+            fields["remedy"] = envelope.remedy
+            if judged.ownerAsked || judged.theirs {
+                let card = ApprovalWords.call(tool: tool, input: .object(approvalPayloadInput)).act
+                fields["card"] = .string("The user's card \"\(card)\" (\(id)) is up in Mac chat and on their phone, and they decide: "
+                    + "their Approve runs this exact call as theirs, their Decline leaves everything as it is; do not call it again.")
+            }
+            let pending = ToolNotRunStatus.approvalFiled.reporting(.object(fields), location: location)
+            if StandingBotContinuity.isHelperTurn(turn: turn), !holdsAuthoredCall(turn: turn, work: work) {
                 turn.execution?.keepApproval(id: id, pending)
             }
             return pending
-        }
-        return try await resolveApproval(judged, reason: reason, approvalPayloadInput: approvalPayloadInput, injectionSecrets: injectionSecrets)
-    }
-
-    private func fileApprovalCard(_ judged: JudgedCall, nonBlocking: any NonBlockingApprovalFiler, reason: String,
-                                  approvalPayloadInput: [String: JSONValue], injectionSecrets: [String: String]) async throws -> JSONValue {
-        let tool = judged.tool, surface = judged.surface, turn = judged.turn, envelope = judged.envelope
-        let approvalId: String
-        do {
-            approvalId = try await nonBlocking.fileApprovalRequest(toolName: tool, surface: surface,
-                payload: .object(approvalPayloadInput), reason: reason, turn: filingTurn(turn))
-        } catch let error as AutonomyGateError {
-            throw error
-        } catch {
-            throw AutonomyGateError.approvalFilingFailed(String(describing: error))
-        }
-        if !injectionSecrets.isEmpty {
-            await MacInjectionSecretVault.shared.store(
-                approvalID: approvalId,
-                secrets: injectionSecrets
-            )
-        }
-        await audit(Self.securityEnvelope(envelope, decision: .ask, reason: reason), turn: turn)
-        var pending = await nonBlocking.pendingApprovalResult(
-            id: approvalId,
-            toolName: tool,
-            surface: surface,
-            reason: reason
-        )
-        if case .object(let fields) = pending, fields["not_run_status"] == nil {
-            pending = ToolNotRunStatus.approvalFiled.reporting(pending)
-        }
-        if let remedy = envelope.remedy, case .object(var fields) = pending {
-            fields["remedy"] = remedy
-            pending = .object(fields)
-        }
-        if judged.ownerAsked || judged.theirs, case .object(var fields) = pending {
-            let card = ApprovalWords.call(tool: tool, input: .object(approvalPayloadInput)).act
-            fields["card"] = .string("The user's card \"\(card)\" (\(approvalId)) is up in Mac chat and on their phone, and they decide: "
-                + "their Approve runs this exact call as theirs, their Decline leaves everything as it is; do not call it again.")
-            pending = .object(fields)
-        }
-        return pending
-    }
-
-    private func resolveApproval(_ judged: JudgedCall, reason: String, approvalPayloadInput: [String: JSONValue],
-                                 injectionSecrets: [String: String]) async throws -> JSONValue {
-        let tool = judged.tool, surface = judged.surface, turn = judged.turn
-        let resolved = try await gate.resolveWithApprovalDetailed(toolName: tool, surface: surface,
-            requestPayload: .object(approvalPayloadInput), timeoutSeconds: policy.approvalTimeoutSeconds,
-            reason: reason, turn: filingTurn(turn))
-        if !injectionSecrets.isEmpty, let filedID = resolved.approvalID {
-            await MacInjectionSecretVault.shared.store(
-                approvalID: filedID,
-                secrets: injectionSecrets
-            )
-        }
-        if let id = resolved.approvalID, policy.approvalFiler is DeskClickApprovalFiler {
-            return try await ApprovalExecution.runDeskClickApproval(id, tool: tool, surface: surface, turn: turn, dataRoot: dataRoot) {
-                try await runResolvedApproval(judged, resolved: resolved)
+        case .resolved(let id, let decision):
+            guard filer is DeskClickApprovalFiler else { throw AutonomyGateError.notRun(.approvalResolutionFailed) }
+            return try await ApprovalExecution.runDeskClickApproval(id, tool: tool, surface: surface, turn: turn, dataRoot: root) { [judged] in
+                try await runResolvedApproval(judged, id: id, decision: decision)
             }
         }
-        return try await runResolvedApproval(judged, resolved: resolved)
     }
 
-    private func runResolvedApproval(_ judged: JudgedCall,
-        resolved: (decision: AutonomyDecision, approvalID: String?, notRunStatus: ToolNotRunStatus?)) async throws -> JSONValue {
-        let tool = judged.tool, input = judged.input, surface = judged.surface, turn = judged.turn, work = judged.work,
-            envelope = judged.envelope, namedConnect = judged.namedConnect
-        switch resolved.decision {
-        case .allow:
-            var mintApprovalID = resolved.approvalID
-            if MacInjectionToolNames.isInjectionTool(tool) {
-                let verdict = try await injectionApprovalVerifier.verifyInjectionApproval(
-                    approvalID: resolved.approvalID ?? "",
-                    tool: tool,
-                    surface: surface,
-                    input: input,
-                    turn: turn
-                )
-                guard verdict == .verified else {
-                    let r = "injection_approval_unverified: \(verdict.rawValue) "
-                        + "(\(tool) resolved approval \(resolved.approvalID ?? "<none>"))"
-                    await audit(
-                        Self.securityEnvelope(envelope, decision: .block, reason: r), turn: turn
-                    )
-                    throw AutonomyGateError.toolDenied(reason: r)
-                }
-                mintApprovalID = resolved.approvalID
-            }
-            let current = await securityCenter.evaluateTool(tool: tool,
-                input: MacInjectionArgRedaction.redacted(tool: tool, input: input, turn: turn),
-                origin: .currentTurn(turn: turn.with(\.verifiedSessionID, policy.verifiedSessionId ?? turn.verifiedSessionID), surface: surface),
-                enforceAutonomy: false, turn: turn)
-            work.invocation[ChatToolDispatchTracer.CheckedRisk.self]?(turn.act, tool, current)
-            if current.decision == .block {
-                await audit(current, turn: turn)
-                throw AutonomyGateError.toolDenied(reason: current.primaryReason, remedy: current.remedy)
-            }
-            return try await runInner(
-                admission: Self.securityEnvelope(current, decision: .allow, reason: "The user approved this call."),
-                tool: tool,
-                input: input,
-                surface: surface,
-                injectionApprovalID: mintApprovalID,
-                userApprovedHost: namedConnect,
-                turn: resolved.approvalID.map { (id) -> Turn in
-                    turn.cardCause?.approved(by: id)
-                    return turn.with(\.personAct, PersonAct(by: .card(id: id), tool: tool, input: input, spent: [.call])) } ?? turn,
-                work: work)
-        case .deny(let r):
-            await audit(Self.securityEnvelope(envelope, decision: .block, reason: r), turn: turn)
-            var refused: [String: JSONValue] = ["status": .string("refused"), "reason": .string(r), "gate_reason": .string(r),
-                "checker": .string("approval_admission"), "effects": .string("none"),
+    private func runResolvedApproval(_ judged: JudgedCall, id: String, decision: ApprovalDecision) async throws -> JSONValue {
+        let tool = judged.tool, input = judged.input, surface = judged.surface, turn = judged.turn, work = judged.work
+        guard decision == .approved else {
+            let status: ToolNotRunStatus = decision == .denied ? .personDenied : .approvalCanceled
+            let reason = decision == .denied ? "approval denied" : "approval canceled"
+            await audit(Self.securityEnvelope(judged.envelope, decision: .block, reason: reason,
+                why: decision == .denied ? .declined : .unanswered, card: id), turn: turn)
+            return status.reporting(.object([
+                "status": .string("refused"), "reason": .string(reason), "gate_reason": .string(reason),
+                "checker": .string("approval_admission"), "effects": .string("none"), "approvalId": .string(id),
                 "remedy": Repair.terminal(instruction: "Respect the reported approval outcome. Inspect the retained card before another request; "
-                    + "do not repeat prior effects to answer an unresolved outcome.")]
-            refused["approvalId"] = resolved.approvalID.map(JSONValue.string)
-            if let status = resolved.notRunStatus { return status.reporting(.object(refused), tool: tool) }
-            return .object(refused)
-        case .requireApproval(let r):
-            await audit(Self.securityEnvelope(envelope, decision: .ask, reason: r), turn: turn)
-            throw AutonomyGateError.toolDenied(reason: r, remedy: Repair.why(owner: "approval for this call",
-                tap: "NativeAgent chat on Mac, phone or Telegram", instruction: "Inspect the existing approval request before asking again."))
+                    + "do not repeat prior effects to answer an unresolved outcome.")
+            ]))
         }
+        try Task.checkCancellation()
+        if MacInjectionToolNames.isInjectionTool(tool) {
+            let verdict = try await injectionApprovalVerifier.verifyInjectionApproval(
+                approvalID: id, tool: tool, surface: surface, input: input, turn: turn)
+            guard verdict == .verified else {
+                let reason = "injection_approval_unverified: \(verdict.rawValue) (\(tool) resolved approval \(id))"
+                await audit(Self.securityEnvelope(judged.envelope, decision: .block, reason: reason, why: .unproven, card: id), turn: turn)
+                throw AutonomyGateError.toolDenied(reason: reason)
+            }
+        }
+        let current = await securityCenter.evaluateTool(tool: tool,
+            input: MacInjectionArgRedaction.redacted(tool: tool, input: input, turn: turn),
+            origin: .currentTurn(turn: turn.with(\.verifiedSessionID, policy.verifiedSessionId ?? turn.verifiedSessionID), surface: surface),
+            enforceAutonomy: false, turn: turn)
+        work.invocation[ChatToolDispatchTracer.CheckedRisk.self]?(turn.act, tool, current)
+        if current.decision == .block {
+            await audit(current, turn: turn)
+            throw AutonomyGateError.toolDenied(reason: current.primaryReason, remedy: current.remedy)
+        }
+        turn.cardCause?.approved(by: id)
+        return try await runInner(
+            admission: Self.securityEnvelope(current, decision: .allow, reason: "The user approved this call.",
+                why: .yourCard, over: judged.objection, card: id),
+            tool: tool, input: input, surface: surface, injectionApprovalID: id, userApprovedHost: judged.namedConnect,
+            turn: turn.with(\.personAct, PersonAct(by: .card(id: id), tool: tool, input: input, spent: [.call])),
+            work: work)
     }
 
     private func filingTurn(_ turn: Turn) -> Turn {

@@ -2,40 +2,38 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-import Synchronization
-// Blueprint: | `HistoryChatMessage.swift` | Retain the checked row's date and contact classification, and compute its replay shape and rendering on demand |
-
+// Blueprint: | `HistoryChatMessage.swift` | One saved message as its readers hold it: its words and the facts it is chosen by, shared by every reading of its row, and the whole row read from its file when it is opened |
 
 public struct HistoryChatMessage: Sendable, Codable {
-    public let role: String
-    public let content: String
-    public let timestamp: String
-    public let extras: JSONValue?
-
-    private let rendering: HistoryRenderingMemo
+    let row: SavedRow
     private enum CodingKeys: String, CodingKey { case role, content, timestamp, extras }
 
-    var recordedDate: Date? { rendering.date }
-    var needsContactName: Bool { rendering.needsContactName }
-    var replayShape: SessionHistoryPromptRenderer.Shape {
-        rendering.shape.withLock { shape in
-            if let shape { return shape }
-            let measured = SessionHistoryPromptRenderer.Shape(self)
-            shape = measured
-            return measured
-        }
-    }
+    public var role: String { row.line.role }
+    public var content: String { row.content }
+    public var timestamp: String { row.line.timestamp ?? "" }
+    public var extras: JSONValue? { get throws { row.bound(try row.saved(keeping: true)) } }
 
-    package func renderedHistory(
-        _ build: () -> SessionHistoryPromptRenderer.Renderable?
-    ) -> SessionHistoryPromptRenderer.Renderable? {
-        rendering.value(build)
-    }
+    var facts: [String: JSONValue] { row.line.metadata }
+    var heading: [String: JSONValue] { ["metadata": .object(facts), "source": row.savedSource.map(JSONValue.string) ?? .null] }
+    var session: String? { row.session }
+    var directWords: String? { facts[DraftRevision.key] == nil ? content : nil }
+    var isCard: Bool { facts["kind"] == .string(InlineInteractionWire.transcriptKind) }
+    var recordedDate: Date? { row.line.date }
+    var needsContactName: Bool { role == "user" && row.line.source != nil }
+    var savedMessageID: String? { row.line.id.isEmpty ? nil : row.line.id }
+    var savedRunID: String? { row.line.run }
+    var mark: UInt64 { row.mark }
+    var replayShape: SessionHistoryPromptRenderer.Shape { row.shape }
+
+    func opened() throws -> [String: JSONValue] { try row.saved(keeping: true)?.objectValue ?? [:] }
+    func passing() throws -> JSONValue? { row.bound(try row.saved(keeping: false)) }
+
+    func says(_ words: String) -> Bool { row.hasWords && content == words }
+
+    init(_ row: SavedRow) { self.row = row }
 
     public init(role: String, content: String, timestamp: String, extras: JSONValue?) {
-        self.init(role: role, content: content, timestamp: timestamp, extras: extras,
-                  date: NativeTimestampFormat.parseISO8601FractionalFirst(timestamp),
-                  needsContactName: role == "user" && extras?.objectValue.map { ContactThread.Line($0).source != nil } == true)
+        row = SavedRow(extras?.objectValue ?? [:], in: nil, from: .held(extras), role: role, content: content, timestamp: timestamp)
     }
 
     public init(from decoder: Decoder) throws {
@@ -44,55 +42,15 @@ public struct HistoryChatMessage: Sendable, Codable {
                       timestamp: values.decode(String.self, forKey: .timestamp), extras: values.decodeIfPresent(JSONValue.self, forKey: .extras))
     }
 
-    init(role: String, content: String, timestamp: String, extras: JSONValue?, date: Date?, needsContactName: Bool) {
-        self.role = role
-        self.content = content
-        self.timestamp = timestamp
-        self.extras = extras
-        rendering = HistoryRenderingMemo(date: date, needsContactName: needsContactName)
-    }
-}
-
-private final class HistoryRenderingMemo: Sendable {
-    let date: Date?
-    let needsContactName: Bool
-    let shape = Mutex<SessionHistoryPromptRenderer.Shape?>(nil)
-
-    init(date: Date?, needsContactName: Bool) {
-        self.date = date
-        self.needsContactName = needsContactName
-    }
-
-    private enum State: Sendable {
-        case unread
-        case rendered(SessionHistoryPromptRenderer.Renderable?)
-    }
-    private let state = Mutex<State>(.unread)
-
-    func value(_ build: () -> SessionHistoryPromptRenderer.Renderable?) -> SessionHistoryPromptRenderer.Renderable? {
-        state.withLock { state in
-            if case .rendered(let value) = state { return value }
-            let value = build()
-            state = .rendered(value)
-            return value
-        }
-    }
-}
-
-extension HistoryChatMessage {
-    var awaitingConsumption: Bool {
-        extras?.objectValue?["metadata"]?.objectValue?["awaitingConsumption"] == .bool(true)
-    }
-
-    var savedMessageID: String? {
-        if case .object(let record)? = extras,
-           case .string(let id)? = record["id"], !id.isEmpty {
-            return id
-        }
-        return nil
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(role, forKey: .role)
+        try values.encode(content, forKey: .content)
+        try values.encode(timestamp, forKey: .timestamp)
+        try values.encodeIfPresent(extras, forKey: .extras)
     }
 
     package func historyIdentity() -> String? {
-        savedMessageID.map { "id\u{1F}\($0)" }
+        HistoryPlace(self)?.identity
     }
 }

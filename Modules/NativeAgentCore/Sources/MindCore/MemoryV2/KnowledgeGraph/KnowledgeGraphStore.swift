@@ -2,46 +2,13 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `KnowledgeGraphStore.swift` | Canonical graph candidate ranking, entity search and name matching |
-
-public let knowledgeGraphStopwords: Set<String> = [
-    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "he", "her",
-    "his", "i", "in", "is", "it", "me", "my", "of", "on", "or", "our", "she",
-    "that", "the", "their", "these", "this", "those", "to", "was", "we", "were",
-    "with", "you", "your",
-]
+// Blueprint: | `KnowledgeGraphStore.swift` | Canonical graph candidate ranking, a word weighed by how few entities hold it, entity search and name matching |
 
 public func knowledgeGraphNameTokens(_ name: String) -> Set<String> {
-    let lowered = name.lowercased()
-    var tokens: Set<String> = []
-    var current = ""
-    var wordChars = CharacterSet.alphanumerics
-    wordChars.insert(charactersIn: "_")
-    for scalar in lowered.unicodeScalars {
-        if wordChars.contains(scalar) {
-            current.unicodeScalars.append(scalar)
-        } else if !current.isEmpty {
-            if !knowledgeGraphStopwords.contains(current) { tokens.insert(current) }
-            current = ""
-        }
-    }
-    if !current.isEmpty && !knowledgeGraphStopwords.contains(current) {
-        tokens.insert(current)
-    }
-    return tokens
+    Set(RecallLexicalNormalization.words(RecallLexicalNormalization.searchKey(name)))
 }
 
-public struct KnowledgeGraphStore: Sendable {
-    public let entities: [String: JSONValue]
-    public let entityOrder: [String]
-    public init(
-        entities: [String: JSONValue],
-        entityOrder: [String]
-    ) {
-        self.entities = entities
-        self.entityOrder = entityOrder
-    }
-
+public enum KnowledgeGraphStore {
     static let recencyMaximumScore = 0.30
 
     static func recencyScore(lastSeen: String?, now: Date) -> Double {
@@ -57,16 +24,15 @@ public struct KnowledgeGraphStore: Sendable {
         }
     }
 
-    public func searchEntities(_ q: String, now: Date) -> [JSONValue] {
-        let qLower = q.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        let qTokens = knowledgeGraphNameTokens(q)
-        if qLower.isEmpty && qTokens.isEmpty { return [] }
+    static func searchEntities(_ candidates: [JSONValue], query: String, weights: [String: Double], now: Date) -> [JSONValue] {
+        let qLower = RecallLexicalNormalization.searchKey(query)
+        let qTokens = Set(weights.keys)
+        func said(_ words: Set<String>) -> Double { words.reduce(0) { $0 + (weights[$1] ?? 0) } }
 
         var scored: [(score: Double, index: Int, ent: JSONValue)] = []
-        var idx = 0
-        for id in entityOrder {
-            defer { idx += 1 }
-            guard case .object(let ent)? = entities[id] else { continue }
+        let queryWeight = max(said(qTokens), ContextSelectionConfiguration.topicWeight)
+        for (idx, candidate) in candidates.enumerated() {
+            guard case .object(let ent) = candidate else { continue }
             let name = ent["name"]?.stringValue ?? ""
             let aliases: [String] = {
                 guard case .array(let a)? = ent["aliases"] else { return [] }
@@ -74,40 +40,40 @@ public struct KnowledgeGraphStore: Sendable {
             }()
             let summary = ent["summary"]?.stringValue ?? ""
 
-            let nameBlob = ([name] + aliases).joined(separator: " ").lowercased()
-            let fullBlob = ([name] + aliases + [summary]).joined(separator: " ").lowercased()
-
-            var nameTokens = knowledgeGraphNameTokens(name)
-            for alias in aliases { nameTokens.formUnion(knowledgeGraphNameTokens(alias)) }
-            let summaryTokens = knowledgeGraphNameTokens(summary)
+            let spellings = [name] + aliases
+            let keys = spellings.map(RecallLexicalNormalization.searchKey)
+            let nameBlob = keys.joined(separator: " ")
+            let summaryKey = RecallLexicalNormalization.searchKey(summary)
+            let names = keys.map { Set(RecallLexicalNormalization.words($0)) }
+            let nameTokens = names.reduce(into: Set<String>()) { $0.formUnion($1) }
+            let wholeNames = names.filter { !$0.isEmpty && $0.isSubset(of: qTokens) }.reduce(into: Set<String>()) { $0.formUnion($1) }
+            let summaryTokens = Set(RecallLexicalNormalization.words(summaryKey))
             let searchableTokens = nameTokens.union(summaryTokens)
 
             let exactName = !qLower.isEmpty && nameBlob.contains(qLower)
-            let exactSummary = !qLower.isEmpty && fullBlob.contains(qLower)
-            let overlap = qTokens.intersection(searchableTokens)
+            let exactSummary = !qLower.isEmpty && summaryKey.contains(qLower)
+            let overlap = said(qTokens.intersection(searchableTokens))
             let nameOverlap = qTokens.intersection(nameTokens)
             let summaryOverlap = qTokens.intersection(summaryTokens)
 
-            if !(exactName || exactSummary || !overlap.isEmpty) { continue }
+            if !(exactName || exactSummary || !wholeNames.isEmpty || overlap >= ContextSelectionConfiguration.topicWeight) { continue }
 
             let mentions = min(10, ent["mention_count"]?.intForGraph ?? 0)
 
             var score = 0.0
-            let named = ([name] + aliases).contains { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == qLower }
+            let named = spellings.contains { $0.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) == query }
             if named { score += 4.0 }
             if exactName {
                 score += 6.0
             } else if exactSummary {
                 score += 2.5
             }
-            score += Double(nameOverlap.count) * 2.0
+            score += (Double(wholeNames.count) + said(nameOverlap.subtracting(wholeNames))) * 2.0
             for token in nameOverlap where token.count >= 8 {
-                score += min(2.5, Double(token.count) / 8.0)
+                score += min(2.5, Double(token.count) / 8.0) * (wholeNames.contains(token) ? 1 : weights[token] ?? 0)
             }
-            score += Double(summaryOverlap.count) * 0.75
-            if !qTokens.isEmpty && !searchableTokens.isEmpty {
-                score += Double(overlap.count) / Double(max(qTokens.count, 1))
-            }
+            score += said(summaryOverlap) * 0.75
+            score += overlap / queryWeight
             score += Double(mentions) * 0.03
             score += Self.recencyScore(
                 lastSeen: ent["last_seen"]?.stringValue, now: now

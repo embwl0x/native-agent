@@ -1,4 +1,4 @@
-// Blueprint: | `WorkPaneSnapshot.swift` | Work pane page and presentation state |
+// Blueprint: | `WorkPaneSnapshot.swift` | Work pane page and presentation state, with what an opened made piece says stands there |
 
 public struct WorkPaneSnapshot: Codable, Sendable, Equatable {
     public enum Preferences {
@@ -14,6 +14,7 @@ public struct WorkPaneSnapshot: Codable, Sendable, Equatable {
     public var tab: String?
     public var reference: String?
     public var version: String?
+    public var made: MadeSight?
     public init(isVisible: Bool, tab: String?, reference: String?, version: String? = nil) {
         self.isVisible = isVisible
         self.tab = tab

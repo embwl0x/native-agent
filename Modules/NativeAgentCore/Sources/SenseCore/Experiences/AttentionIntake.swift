@@ -3,5 +3,6 @@ import NativeAgentShared
 
 public protocol AttentionIntake: Sendable {
     func took(_ experience: Experience) async
+    func enriched(_ experience: Experience) async
     func arrived() async
 }

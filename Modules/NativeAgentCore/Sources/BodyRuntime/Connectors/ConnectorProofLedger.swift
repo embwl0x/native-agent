@@ -2,35 +2,29 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ConnectorProofLedger.swift` | Checked writes and reads of connector proof receipts. |
+// Blueprint: | `ConnectorProofLedger.swift` | Latest checked connection evidence for one connector. |
 
 public enum ConnectorProofLedger {
     public static let successStatuses: Set<String> = ["succeeded", "completed", "ok"]
 
     public static let maxTailBytes = 512 * 1024
 
-    public static func latestByConnector(
-        root: URL,
-        maxTailBytes: Int = maxTailBytes
-    ) throws -> [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)] {
-        try latestByConnector(receiptsPath: ConnectorActionReceipt.receiptsPath(root: root), maxTailBytes: maxTailBytes)
-    }
+    typealias Outcome = (at: Date, succeeded: Bool, authorizationFailed: Bool)
 
-    public static func latestByConnector(
-        receiptsPath path: URL,
-        maxTailBytes: Int = maxTailBytes
-    ) throws -> [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)] {
-        var newest: [String: (at: Date, succeeded: Bool, authorizationFailed: Bool)] = [:]
+    static func latest(for id: String, root: URL) throws -> Outcome? {
+        let path = ConnectorActionReceipt.receiptsPath(root: root)
+        var newest: Outcome?
         guard let read = try DurableFiles.tailPhysicalLines(path, limit: .max, maxBytes: maxTailBytes) else { return newest }
         for line in read.lines.dropFirst(read.leadingFragment ? 1 : 0) {
             guard String(data: line, encoding: .utf8) != nil,
                   case .object(let row) = try JSONValue.parse(line) else { throw ledgerUnavailable(path) }
-            guard let connector = row["connectorId"]?.stringValue.map(canonicalID),
+            guard let connector = row["connectorId"]?.stringValue.map(ConnectorOAuthRegistry.normalizedConnectorID),
                   !connector.isEmpty else { throw ledgerUnavailable(path) }
+            guard connector == id else { continue }
             if case .bool(true)? = row["dryRun"] { continue }
             guard let status = row["status"]?.stringValue?.lowercased() else { throw ledgerUnavailable(path) }
             guard successStatuses.contains(status) || status == "failed" else { continue }
-            let rejection = connectionRejection(row["output"])
+            let rejection = status == "failed" ? connectionRejection(row["output"]) : nil
             if status == "failed", rejection == nil { continue }
             if let action = row["actionId"]?.stringValue?.lowercased(),
                status != "failed", action.hasSuffix(".status") {
@@ -38,8 +32,8 @@ public enum ConnectorProofLedger {
             }
             guard let created = row["createdAt"]?.stringValue,
                   let date = NativeTimestampFormat.parseISO8601FractionalFirst(created) else { throw ledgerUnavailable(path) }
-            if let existing = newest[connector], existing.at > date { continue }
-            newest[connector] = (date, successStatuses.contains(status), status == "failed" && rejection == true)
+            if let newest, newest.at > date { continue }
+            newest = (date, status != "failed", rejection == true)
         }
         return newest
     }
@@ -65,9 +59,5 @@ public enum ConnectorProofLedger {
         if code == 401 { return true }
         if let code, (500...599).contains(code) { return false }
         return nil
-    }
-
-    public static func canonicalID(_ raw: String) -> String {
-        ConnectorOAuthRegistry.normalizedConnectorID(raw)
     }
 }

@@ -4,7 +4,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `TelegramBot+Config.swift` | `voice_max_bytes`, `ownerUserId`, `readConfigurationStatus`: locked grants and revisions |
+// Blueprint: | `TelegramBot+Config.swift` | `ownerUserId`, `readConfigurationStatus`: locked grants and revisions |
 
 public struct TelegramConfigurationSummary: Sendable, Equatable {
     public let tokenConfigured: Bool
@@ -42,7 +42,6 @@ public struct TelegramConfig: Sendable, Equatable {
     private static let tokenReferenceField = "bot_token_keychain_ref"
     private static let tokenService = "NativeAgent.telegram-bot"
     public static let defaultVoiceTranscriptionEnabled = true
-    public static let defaultVoiceMaxBytes = 24 * 1024 * 1024
 
     public let botToken: String
     public let tokenConfigured: Bool
@@ -59,7 +58,6 @@ public struct TelegramConfig: Sendable, Equatable {
     public let requireMention: Bool
     public let enabled: Bool
     public let voiceTranscriptionEnabled: Bool
-    public let voiceMaxBytes: Int
 
     public init(
         botToken: String,
@@ -68,7 +66,6 @@ public struct TelegramConfig: Sendable, Equatable {
         requireMention: Bool = false,
         enabled: Bool,
         voiceTranscriptionEnabled: Bool = TelegramConfig.defaultVoiceTranscriptionEnabled,
-        voiceMaxBytes: Int = TelegramConfig.defaultVoiceMaxBytes,
         tokenConfigured: Bool? = nil
     ) {
         self.botToken = botToken
@@ -78,7 +75,6 @@ public struct TelegramConfig: Sendable, Equatable {
         self.requireMention = requireMention
         self.enabled = enabled
         self.voiceTranscriptionEnabled = voiceTranscriptionEnabled
-        self.voiceMaxBytes = max(1, voiceMaxBytes)
     }
 
     public static func readConfigurationStatus(dataRoot: URL) ->
@@ -132,7 +128,6 @@ public struct TelegramConfig: Sendable, Equatable {
                 "enabled": .bool(cfg.enabled && !token.isEmpty),
             ]
             payload["voice_transcription_enabled"] = .bool(cfg.voiceTranscriptionEnabled)
-            payload["voice_max_bytes"] = .int(Int64(cfg.voiceMaxBytes))
             try writePayload(payload, token: token, to: url)
         }
     }
@@ -181,11 +176,6 @@ public struct TelegramConfig: Sendable, Equatable {
             }
         }
         _ = try TransportAllowlist.telegram(fields: fields)
-        if let value = fields["voice_max_bytes"] {
-            guard case .int(let bytes) = value, bytes > 0, Int(exactly: bytes) != nil else {
-                throw PersistenceCoreError.ioFailure("Saved Telegram field voice_max_bytes must be a positive integer byte count")
-            }
-        }
         return fields
     }
 
@@ -202,15 +192,13 @@ public struct TelegramConfig: Sendable, Equatable {
         let enabled = obj["enabled"] != .bool(false)
         let allowed = try TransportAllowlist.telegram(fields: obj)
         let requireMention = obj["require_mention"] == .bool(true)
-        let voice = parseVoiceOptions(obj)
         return TelegramConfig(
             botToken: token,
             allowedChatIds: Set(allowed.chatIds.compactMap(Int64.init)),
             allowedUserIds: Set(allowed.userIds.compactMap(Int64.init)),
             requireMention: requireMention,
             enabled: enabled,
-            voiceTranscriptionEnabled: voice.enabled,
-            voiceMaxBytes: voice.maxBytes,
+            voiceTranscriptionEnabled: obj["voice_transcription_enabled"] != .bool(false),
             tokenConfigured: !token.isEmpty || obj[tokenReferenceField] != nil
         )
     }
@@ -244,38 +232,5 @@ public struct TelegramConfig: Sendable, Equatable {
             do { try DeviceSecretKeychain.delete(service: tokenService, account: oldReference) }
             catch { nativeLog("[Telegram] Settings saved; previous Keychain item cleanup failed: %@", error.localizedDescription) }
         }
-    }
-
-    public static func preserveCredential(safetyRoot: URL, destinationRoot: URL) throws -> String? {
-        let destination = destinationRoot.appendingPathComponent("telegram/config.json")
-        return try CredentialFileLock.withLock(destination) {
-            let current: [String: JSONValue]?
-            do {
-                current = try validateSavedConfiguration(dataRoot: safetyRoot)
-                if let reference = current?[tokenReferenceField]?.stringValue {
-                    guard let bytes = try DeviceSecretKeychain.read(service: tokenService, account: reference),
-                          let token = String(data: bytes, encoding: .utf8), !token.isEmpty else {
-                        throw DeviceSecretKeychain.Failure.unavailable
-                    }
-                }
-            } catch { return error.localizedDescription }
-            let restored = try validateSavedConfiguration(dataRoot: destinationRoot) ?? current
-            guard var payload = restored else { return nil }
-            payload.removeValue(forKey: "bot_token")
-            payload.removeValue(forKey: "token")
-            payload[tokenReferenceField] = current?[tokenReferenceField]
-            if payload[tokenReferenceField] == nil { payload["enabled"] = .bool(false) }
-            let fields = try checkedFields(.object(payload))
-            let bytes = try JSONValue.object(fields).serializedData(pretty: true)
-            try DurableFiles.writeDataAtomicDurable(bytes, to: destination)
-            guard try Data(contentsOf: destination) == bytes else { throw DeviceSecretKeychain.Failure.unavailable }
-            return nil
-        }
-    }
-
-    private static func parseVoiceOptions(_ obj: [String: JSONValue]) -> (enabled: Bool, maxBytes: Int) {
-        let enabled = obj["voice_transcription_enabled"] != .bool(false)
-        let bytes = obj["voice_max_bytes"]?.integerValue.flatMap(Int.init(exactly:))
-        return (enabled, bytes ?? defaultVoiceMaxBytes)
     }
 }

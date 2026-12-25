@@ -156,7 +156,7 @@ private func connectUnixSocket(path: String) throws -> Int32 {
         throw RelayError.socketPathMustBeAbsolute
     }
     var address = sockaddr_un()
-    let pathBytes = Array(path.utf8CString)
+    let pathBytes = path.utf8CString
     guard pathBytes.count <= MemoryLayout.size(ofValue: address.sun_path) else {
         throw RelayError.socketPathTooLong
     }
@@ -279,7 +279,7 @@ private func run() throws {
     completion.semaphore.wait()
     _ = Darwin.shutdown(socketDescriptor, SHUT_RDWR)
     if browserPID > 1, getppid() == browserPID,
-       goneListener(path: socketPath, accepted: acceptedListener, appPID: appPID) != nil {
+       goneListener(path: socketPath, accepted: acceptedListener, appPID: appPID) {
         var on: Int32 = 1
         _ = unsafe setsockopt(socketDescriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         for descriptor in [socketDescriptor, readDescriptor] { _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC) }
@@ -294,20 +294,19 @@ private func run() throws {
     }
 }
 
-private func goneListener(path: String, accepted: ChromeHostIdentity.FileIdentity?, appPID: pid_t?) -> ChromeHostIdentity.FileIdentity?? {
-    guard let current = ChromeHostIdentity.FileIdentity(path: path) else { return .some(nil) }
-    guard current == accepted else { return .some(nil) }
-    guard let appPID else { return nil }
+private func goneListener(path: String, accepted: ChromeHostIdentity.FileIdentity?, appPID: pid_t?) -> Bool {
+    guard let current = ChromeHostIdentity.FileIdentity(path: path), current == accepted else { return true }
+    guard let appPID else { return false }
     var info = proc_bsdinfo()
     let expected = Int32(MemoryLayout<proc_bsdinfo>.size)
     let read = withUnsafeMutablePointer(to: &info) { unsafe proc_pidinfo(appPID, PROC_PIDTBSDINFO, 0, $0, expected) }
-    guard read != expected || info.pbi_status == UInt32(SZOMB) || info.pbi_flags & UInt32(PROC_FLAG_INEXIT) != 0 else { return nil }
+    guard read != expected || info.pbi_status == UInt32(SZOMB) || info.pbi_flags & UInt32(PROC_FLAG_INEXIT) != 0 else { return false }
     do {
         Darwin.close(try connectUnixSocket(path: path))
-        return nil
+        return false
     } catch RelayError.socketConnection(let code) where code == ECONNREFUSED {
-        return .some(current)
-    } catch { return nil }
+        return true
+    } catch { return false }
 }
 
 private final class ListenerEvents: Sendable {

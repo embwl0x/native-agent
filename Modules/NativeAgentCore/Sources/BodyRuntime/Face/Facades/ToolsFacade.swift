@@ -7,7 +7,7 @@ import MindCore
 import SenseCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ToolsFacade.swift` | Read and publish tool catalogs, authored tools and action receipts |
+// Blueprint: | `ToolsFacade.swift` | Read and publish tool catalogs, authored tools and action receipts, and the user's own press run through the one door with their authority (`personTap`) |
 
 @MainActor
 @Observable
@@ -16,21 +16,18 @@ public final class ToolsFacade {
 
     public var nativeActions: [NativeActionRecord] { NativeActionRoutes.swiftNativeActionRecords() }
     public private(set) var nativeActionReceipts: [NativeActionReceipt] = []
+    public private(set) var nativeReceiptsReadError: String?
     public private(set) var browserStatus: BrowserRuntimeStatus?
+    public private(set) var browserStatusReadError: String?
     public private(set) var nativePowerRefresh: PanelRefreshStatus?
-    public internal(set) var browserDryRunStartedAt: Date?
-    public internal(set) var browserDryRunPreview: BrowserRun?
-    public internal(set) var browserDryRunError: String?
+    @ObservationIgnored var browserPreviewing = false
     @ObservationIgnored var capabilitiesDidChange: (@MainActor @Sendable () async -> Void)?
 
-    @ObservationIgnored private lazy var catalogRead = LatestRead()
     @ObservationIgnored private lazy var authoredRead = LatestRead()
 
     public nonisolated let dataRoot: URL
     nonisolated private let rootEngine: @Sendable () throws -> NativeAgentEngine
 
-    public private(set) var catalog: ChatToolCatalogSnapshot?
-    public var catalogLoadError: String?
     public private(set) var authored: [ToolRecord] = []
 
     public func refreshNativePower() async -> [(endpoint: String, label: String, error: Error)] {
@@ -54,6 +51,8 @@ public final class ToolsFacade {
         }, publish: { read in
             if let receipts = read.0 { nativeActionReceipts = receipts }
             browserStatus = read.1
+            nativeReceiptsReadError = read.2.first { $0.endpoint == "native action receipts" }?.error.localizedDescription
+            browserStatusReadError = read.2.first { $0.endpoint == "browser status" }?.error.localizedDescription
             let measured = read.2.isEmpty && read.1.map { $0.status != "unmeasured" } == true
             nativePowerRefresh = PanelRefreshStatus(lastAttemptAt: Date(),
                 lastSuccessAt: measured ? Date() : nativePowerRefresh?.lastSuccessAt,
@@ -70,7 +69,8 @@ public final class ToolsFacade {
 }
 
 extension ToolsFacade {
-    public nonisolated func personTap(_ call: PartFace.Call, _ tap: PartFaces.Tap, personEditOf: Int? = nil) async throws -> FaceActOutcome {
+    public nonisolated func personTap(_ call: PartFace.Call, _ tap: PartFaces.Tap, in session: String = Happening.stream,
+                                     personEdit: MakeStudio.PersonEdit? = nil) async throws -> FaceActOutcome {
         let work = "face:" + tap.page + "/" + tap.row + "/" + tap.action
         let envelope: TurnEnvelope = switch tap.door {
         case "phone": TurnEnvelope(surface: "ios", verifiedUserId: tap.device, commandSignatureVerified: tap.device != nil, workIdentity: work)
@@ -95,10 +95,11 @@ extension ToolsFacade {
         }
         let act = decided ? PersonAct(by: .tap(door: tap.door, device: tap.device, chat: tap.chat, page: tap.page, row: tap.row),
             tool: "app", input: input) : nil
-        var turn = Turn(dataRoot: dataRoot, session: Happening.stream).with(\.verifiedSessionID, Happening.stream).with(\.personAct, act)
+        var turn = Turn(dataRoot: dataRoot, session: session).with(\.verifiedSessionID, session).with(\.personAct, act)
         if isPersonTap { turn.abilityRunSource = .personTap }
         turn[FacePresentationPart.self] = tap.renderer
-        turn.personEditOf = personEditOf
+        turn.personEdit = personEdit
+        turn.shownRequest = tap.shown
         let readOnly = try AppActionBinding.action(input: input, turn: turn)?.read == true
         let reply = try await rootEngine().withPartDoor(envelope: envelope, turn: turn, traced: true) { door in try await door.perform("app", input) }
         let result = ToolResult(reply)
@@ -120,7 +121,7 @@ extension ToolsFacade {
         if isPersonTap, tap.decided, failure == nil {
             HandSense.felt(page: tap.page, tool: "app", input: input, reply: reply, read: readOnly, dataRoot: dataRoot)
         }
-        let settlement = try owner["pageSettlement"].map {
+        let settlement = try owner["page_settlement"].map {
             try JSONDecoder().decode(FaceActSettlement.self, from: $0.serializedData(pretty: false))
         }
         return FaceActOutcome(words: failure == nil ? words : nil, failure: failure, effects: effects,
@@ -147,7 +148,7 @@ extension ToolsFacade {
 
     @concurrent nonisolated func pageReply(_ call: PartFace.Call, envelope: TurnEnvelope, turn: Turn? = nil) async throws -> JSONValue {
         try await rootEngine().withPartDoor(envelope: envelope, fileAccess: turn?.fileAccess ?? "auto", turn: turn) { door in
-            guard try AppActionBinding.action(input: call.input, turn: door.turn)?.read == true else {
+            guard try call.readsPlace || AppActionBinding.action(input: call.input, turn: door.turn)?.read == true else {
                 throw PartCallError(code: "not_a_read", message: "\(call.action) does not declare this call read-only; it did not run.")
             }
             return try await door.perform("app", call.input)
@@ -180,23 +181,7 @@ extension ToolsFacade {
         return try await rootEngine().toolDispatchClient().toolManifest(detail: detail, turn: turn)
     }
 
-    public func loadCatalog() async throws -> ChatToolCatalogSnapshot {
-        let result: Result<ChatToolCatalogSnapshot, Error> = await catalogRead.read({
-            do { return .success(try await readCatalog()) }
-            catch { return .failure(error) }
-        }, publish: { result in
-            switch result {
-            case .success(let value):
-                catalog = value
-                catalogLoadError = nil
-            case .failure(let error):
-                catalogLoadError = error.localizedDescription
-            }
-        })
-        return try result.get()
-    }
-
-    private nonisolated func readCatalog() async throws -> ChatToolCatalogSnapshot {
+    public nonisolated func loadCatalog() async throws -> ChatToolCatalogSnapshot {
         let envelope = try await loadManifest(detail: "full")
         guard let snapshot = ChatToolCatalogSnapshot(envelope: envelope) else {
             throw NSError(
@@ -218,12 +203,6 @@ extension ToolsFacade {
         try await authoredRead.read({
             try await ToolRegistry(root: dataRoot).listTools()
         }, publish: { authored = $0 })
-    }
-
-    public func refreshAuthored(confirming id: String, status: String) async throws -> Bool {
-        let records = try await listAuthored()
-        guard records.first(where: { $0.id == id })?.status == status else { return false }
-        return true
     }
 
     public nonisolated func keepRefusal(_ tool: ToolRecord, fullMac: Bool = false, ownerAuthorized: Bool = true, turn: Turn?) -> String? {
@@ -249,7 +228,7 @@ extension ToolsFacade {
 
     public nonisolated func switchOff(id: String, reason: String, byPerson: Bool, turn: Turn) async throws -> ToolRecord {
         let fullMac = if byPerson { false } else { try await TrustCenter(dataRoot: dataRoot).agentOwnsLevers(turn: turn) }
-        let outcome = Parts(root: dataRoot).disable(id, reason: reason, fullMac: fullMac, ownerAuthorized: byPerson, turn: turn)
+        let outcome = await Parts(root: dataRoot).disable(id, reason: reason, fullMac: fullMac, ownerAuthorized: byPerson, turn: turn)
         guard outcome.ok else { throw PartError.invalid(outcome.text) }
         return try await readBack(id)
     }
@@ -259,16 +238,5 @@ extension ToolsFacade {
             throw ToolRegistryError.registryUnreadable(reason: "ability \(id) has no registry record")
         }
         return record
-    }
-
-    @discardableResult
-    public func refreshCatalog() async -> Bool {
-        do {
-            _ = try await loadCatalog()
-            return true
-        } catch {
-            nativeLog("[ChatToolCatalog] dispatch failed: \(error.localizedDescription)")
-            return false
-        }
     }
 }

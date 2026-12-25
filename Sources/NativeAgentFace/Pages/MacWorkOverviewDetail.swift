@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `MacWorkOverviewDetail.swift` | Shared work facts and document body; approvals and Inbox draw the Inbox page |
+// Blueprint: | `MacWorkOverviewDetail.swift` | Shared work facts and document body; an approval or an Inbox matter is its own Inbox row with its answers |
 
 struct MacWorkOverviewDetail: View {
     @Environment(AppModel.self) private var appModel
@@ -9,13 +9,12 @@ struct MacWorkOverviewDetail: View {
     let onDone: () -> Void
     private var key: FaceKey { .workDetail(kind: reference.kind.rawValue, id: reference.id) }
     private var detail: WorkDetailFace? { appModel.face.slot(key).value(as: WorkDetailFace.self) }
+    private var matter: WaitingMatter? { appModel.waitingList.matter(reference.id) }
+
     var body: some View {
-        PageSheetHost(title: detail?.title, onDone: onDone) {
-            if reference.kind == .approval {
-                if detail?.state == .ready { FacePageView(page: "inbox", rowID: reference.id) }
-                else { FaceReadStatus(state: detail?.state) }
-            } else if reference.kind == .inbox {
-                FacePageView(page: "inbox")
+        PageSheetHost(title: matter?.title ?? detail?.title, onDone: onDone) {
+            if [.approval, .inbox].contains(reference.kind) {
+                FacePageView(page: "inbox", rowID: matter?.rowID ?? reference.id)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {

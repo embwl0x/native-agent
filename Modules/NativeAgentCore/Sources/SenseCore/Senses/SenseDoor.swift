@@ -127,21 +127,24 @@ public enum SenseDoor {
             guard let record, record.language == .native, record.status == .on,
                   let served = SenseDoorViews.shared.latest.reversed().first(where: {
                $0.scope == scope && $0.page.corner == corner && $0.record.id == record.id
-                   && $0.record.version == record.version && $0.page.more == requested
+                   && $0.record.version == record.version && ($0.page.more == requested || $0.page.address == requested)
             }), let fullPage = served.fullPage else {
                 throw SenseFailure(code: "screen_snapshot_unavailable", message: """
                     That screen snapshot is no longer available. Read the app again for a current page; the old cursor was not applied to a new window.
                     """)
             }
-            var page = try SenseNativePages.window(fullPage, arguments: cursor)
-            page.address = requested
+            var page = served.page
+            if page.address != requested {
+                page = try SenseNativePages.window(fullPage, arguments: cursor)
+                page.address = requested
+            }
             if case .app(let bundle) = corner, case .accessibility(let tree)? = served.capturedMaterial {
                 operation.appCapture?.record(bundleID: bundle, tree: tree)
             }
             try await recordRead(record, registry: registry, turn: operation.turn)
             var provenance = SenseProvenance(record: record); provenance.uses += 1
             SensesHub.shared.didServe(provenance, reads: operation.senseReads)
-            SenseDoorViews.shared.remember(page, record: record, source: served.source, scope: scope,
+            SenseDoorViews.shared.remember(page, record: record, scope: scope,
                 materialRef: served.materialRef, readInput: served.readInput, capturedMaterial: served.capturedMaterial,
                 fullPage: fullPage, growthCheck: served.growthCheck, turn: operation.turn)
             var fields: [String: JSONValue] = [
@@ -172,7 +175,7 @@ public enum SenseDoor {
             let captured = try await source.material(for: corner, address: address, operation: operation)
             let page = try await source.page(for: corner, address: address, operation: operation)
             let reader = SenseRecord(id: "raw", corner: corner, status: .draft, language: .native, origin: .builtIn, entry: nil, createdAt: Date())
-            SenseDoorViews.shared.remember(page, record: reader, source: source, scope: scope,
+            SenseDoorViews.shared.remember(page, record: reader, scope: scope,
                 materialRef: address, readInput: input, capturedMaterial: captured, turn: operation.turn)
         }
         if case .fileKind = corner {
@@ -225,11 +228,10 @@ public enum SenseDoor {
             captured = .accessibility(tree)
         } else if record.id == "builtin-chrome" {
             captured = try await source.material(for: corner, address: address, operation: operation)
-        } else { captured = await (source as? DoorSource)?.captured }
+        } else { captured = await source.captured }
         SenseDoorViews.shared.remember(
             page,
             record: record,
-            source: source,
             scope: scope,
             materialRef: address,
             readInput: input,
@@ -253,12 +255,13 @@ public enum SenseDoor {
             if SenseScreenThings.text(in: result) != nil {
                 fields["text"] = .string(page.text + screenContinuationText(page)
                     + (SenseScreenThings.captureStatus(in: result).map { "\n" + $0 } ?? ""))
-                if let more = page.more { fields["sense_more"] = .string(more) }
             }
             if case .object(var detail)? = fields["detail"] {
                 detail.removeValue(forKey: "ax_content")
-                detail.removeValue(forKey: "native_page")
-                if input["structured"] != .bool(true) { detail.removeValue(forKey: "controls") }
+                if detail.removeValue(forKey: "native_page") != nil {
+                    detail["pixel_capture_status"] = nil
+                    if fields["things"] == nil { detail["things_count"] = .int(Int64(page.things.count)) }
+                }
                 fields["detail"] = .object(detail)
             }
             fields["sense_place"] = .string(page.address)
@@ -296,16 +299,25 @@ public enum SenseDoor {
             SensesHub.shared.didServe(provenance, reads: operation.senseReads)
             let captured: SenseMaterial? = switch corner {
             case .app, .site: try await source.material(for: corner, address: address, operation: operation)
-            default: await (source as? DoorSource)?.captured
+            default: await source.captured
             }
-            if case .site = corner, let more = page.more,
-               case .pageSnapshot(.object(let snapshot))? = captured, let cursor = snapshot["readMore"] {
-                _ = SenseNativePages.chromeContinuation(snapshot, cursor: cursor, scope: scope, alias: more)
+            var onward: [String: JSONValue]?
+            if case .site = corner, page.more != nil || !page.folded.isEmpty,
+               case .pageSnapshot(.object(let snapshot))? = captured, let tab = snapshot["tabId"] {
+                var call = input.filter { ["scope", "find", "max_nodes", "max_text_chars"].contains($0.key) }
+                call["tab_id"] = tab
+                if let more = page.more, let cursor = snapshot["readMore"],
+                   let place = SenseNativePages.chromeContinuation(snapshot, cursor: cursor, scope: scope, alias: more) {
+                    call["more"] = .string(place)
+                } else {
+                    call["raw"] = .bool(true)
+                    call["more"] = input["__sense_address"]
+                }
+                onward = call
             }
             SenseDoorViews.shared.remember(
                 page,
                 record: record,
-                source: source,
                 scope: scope,
                 materialRef: address,
                 readInput: input,
@@ -319,6 +331,7 @@ public enum SenseDoor {
                 fields["bytes"] = .int(Int64(servedText.utf8.count))
                 fields["has_more"] = .bool(page.more != nil || !page.folded.isEmpty || fields["has_more"] == .bool(true))
                 if let more = page.more { fields["sense_more"] = .string(more) }
+                if let onward { fields["next"] = .object(onward) }
                 fields["sense_place"] = .string(page.address)
                 fields["sense_provenance"] = .string(provenance.line(now: Date(), readContent: operation.readContent))
                 return .object(fields)

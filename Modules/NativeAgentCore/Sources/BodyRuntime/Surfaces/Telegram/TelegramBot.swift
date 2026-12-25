@@ -91,7 +91,7 @@ public actor TelegramBot {
     public nonisolated static func readTransportStatus(
         dataRoot: URL, manager: BackgroundLoopLifetimes
     ) async -> (status: TelegramStatus, configuration: Result<TelegramConfig?, Error>, stateError: Error?,
-                credentialError: Error?, pollBackoffFailures: Int?, lastDiagnosticsClearedAt: String?, voiceTranscription: TelegramVoiceTranscriptionStatus) {
+                credentialError: Error?, pollBackoffFailures: Int?, lastDiagnosticsClearedAt: String?, hearsVoice: Bool) {
         let checked = TelegramConfig.readConfigurationStatus(dataRoot: dataRoot)
         let configuration = checked.configuration
         let cfg: TelegramConfig?
@@ -106,30 +106,21 @@ public actor TelegramBot {
         catch { stateError = error }
         if let loop = await manager.loopRunner(loopId: "telegram_poll") as? TelegramPollLoop,
            let polledAt = await loop.lastSuccessfulPollAt {
-            stateObj["lastPollAt"] = .string(ISO8601DateFormatter().string(from: polledAt))
+            stateObj["lastPollAt"] = .string(NativeTimestampFormat.plainZulu(polledAt))
         }
         let commandMenu = stateObj["commandMenu"] ?? .object([
             "commandCount": .int(Int64(TelegramCommandRegistry.menuCommandNames.count)),
             "registryVersion": .string(TelegramCommandRegistry.version),
             "synced": .bool(false),
         ])
-        let voice = TelegramVoiceTranscriptionStatus(
-            enabled: cfg?.voiceTranscriptionEnabled ?? TelegramConfig.defaultVoiceTranscriptionEnabled,
-            backend: TelegramVoiceTranscriptionBackends.appleSpeech,
-            model: TelegramVoiceTranscriptionBackends.appleSpeechModel,
-            maxBytes: cfg?.voiceMaxBytes ?? TelegramConfig.defaultVoiceMaxBytes)
+        let hearsVoice = cfg?.voiceTranscriptionEnabled ?? TelegramConfig.defaultVoiceTranscriptionEnabled
         let extras: [String: JSONValue] = [
             "allowedChatIds": .array((cfg?.allowedChatIds.sorted() ?? []).map { .string(String($0)) }),
             "allowedUserIds": .array((cfg?.allowedUserIds.sorted() ?? []).map { .string(String($0)) }),
             "requireMention": .bool(cfg?.requireMention ?? false),
             "lastPollAt": stateObj["lastPollAt"] ?? .null,
             "commandMenu": commandMenu,
-            "voiceTranscription": .object([
-                "enabled": .bool(voice.enabled),
-                "backend": .string(voice.backend),
-                "model": .string(voice.model),
-                "maxBytes": .int(Int64(voice.maxBytes)),
-            ]),
+            "hearsVoice": .bool(hearsVoice),
         ]
         let pollerRunning = await manager.isRunning(loopId: "telegram_poll")
         func integer(_ value: JSONValue?) -> Int? {
@@ -149,7 +140,7 @@ public actor TelegramBot {
             extras: .object(extras)
         )
         return (status, configuration, stateError, checked.credentialError, integer(stateObj["pollBackoffFailures"]),
-                stateObj["lastDiagnosticsClearedAt"]?.stringValue, voice)
+                stateObj["lastDiagnosticsClearedAt"]?.stringValue, hearsVoice)
     }
 
     public func sendTestMessage(message: String?, chatId: String?) async throws -> TelegramTestResult {
@@ -189,7 +180,7 @@ public actor TelegramBot {
         let result = try delivery.get()
         try await TelegramPollLoop.mutateState(dataRoot: root) { object in
             object.removeValue(forKey: "lastError")
-            object["lastReplyAt"] = .string(ISO8601DateFormatter().string(from: Date()))
+            object["lastReplyAt"] = .string(NativeTimestampFormat.plainZulu(Date()))
         }
         return result
     }

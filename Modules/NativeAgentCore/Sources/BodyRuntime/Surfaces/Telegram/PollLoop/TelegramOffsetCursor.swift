@@ -1,75 +1,40 @@
-import Darwin
 import Foundation
 import PersistenceCore
 
 // Blueprint: | `TelegramOffsetCursor.swift` | `TelegramOffsetCursor`: monotonic; only missing state bootstraps |
 
 public struct TelegramOffsetCursor: Sendable {
-    public static let maximumPayloadBytes = 4 * 1024
+    private let saved: Kept<Int?>
 
-    public let fileURL: URL
-
-    public init(
-        fileURL: URL
-    ) {
-        self.fileURL = fileURL
+    public init(fileURL: URL) {
+        saved = .at(fileURL, empty: nil, form: KeptForm(
+            encode: { try JSONValue.object(["offset": .int(Int64($0 ?? 0))]).serializedData(pretty: true) },
+            decode: {
+                guard let value = try? JSONValue.parse($0) else { throw TelegramOffsetCursorError.malformed }
+                return try Self.offset(from: value)
+            }))
     }
 
     public func load() throws -> Int {
-        try savedOffset() ?? 0
-    }
-
-    private func savedOffset() throws -> Int? {
-        var info = stat()
-        if unsafe lstat(fileURL.path, &info) != 0 {
-            let code = errno
-            if code == ENOENT { return nil }
-            let error = NSError(domain: NSPOSIXErrorDomain, code: Int(code))
-            throw TelegramOffsetCursorError.unreadable(error.localizedDescription)
-        }
-
-        let values: URLResourceValues
-        do {
-            values = try fileURL.resourceValues(forKeys: [.fileSizeKey])
-        } catch {
-            throw TelegramOffsetCursorError.unreadable(error.localizedDescription)
-        }
-        if let size = values.fileSize, size > Self.maximumPayloadBytes {
-            throw TelegramOffsetCursorError.oversized(actualBytes: size, maximumBytes: Self.maximumPayloadBytes)
-        }
-
-        let payload: Data
-        do {
-            payload = try Data(contentsOf: fileURL)
-        } catch {
-            throw TelegramOffsetCursorError.unreadable(error.localizedDescription)
-        }
-        let decoded: JSONValue
-        do {
-            decoded = try JSONValue.parse(payload)
-        } catch {
-            throw TelegramOffsetCursorError.malformed
-        }
-        return try Self.offset(from: decoded)
+        try naming { try saved.read() ?? 0 }
     }
 
     @discardableResult
-    public func advance(to requestedOffset: Int) async throws -> Int {
-        guard requestedOffset >= 0 else {
-            throw TelegramOffsetCursorError.invalidOffset
-        }
-        let cursor = self
-        return try await DurableFiles.withFileLock(fileURL) {
-            let current = try cursor.savedOffset()
-            let next = max(current ?? 0, requestedOffset)
-            if current != next {
-                try await DurableFiles.writeJSON(
-                    .object(["offset": .int(Int64(next))]),
-                    to: cursor.fileURL
-                )
+    public func advance(to requestedOffset: Int) throws -> Int {
+        guard requestedOffset >= 0 else { throw TelegramOffsetCursorError.invalidOffset }
+        return try naming {
+            try saved.edit { offset in
+                let next = max(offset ?? 0, requestedOffset)
+                offset = next
+                return next
             }
-            return next
         }
+    }
+
+    private func naming(_ work: () throws -> Int) throws -> Int {
+        do { return try work() }
+        catch let error as TelegramOffsetCursorError { throw error }
+        catch { throw TelegramOffsetCursorError.unreadable(error.localizedDescription) }
     }
 
     private static func offset(from value: JSONValue) throws -> Int {
@@ -100,7 +65,6 @@ public struct TelegramOffsetCursor: Sendable {
 
 public enum TelegramOffsetCursorError: Error, Sendable, Equatable, LocalizedError {
     case unreadable(String)
-    case oversized(actualBytes: Int, maximumBytes: Int)
     case malformed
     case invalidOffset
 
@@ -110,11 +74,6 @@ public enum TelegramOffsetCursorError: Error, Sendable, Equatable, LocalizedErro
             return """
                 telegram_cursor_unreadable: \(detail). Restore read access to this bot's last_offset.json; do not reset it to zero, \
                 which can replay actions.
-                """
-        case .oversized(let actualBytes, let maximumBytes):
-            return """
-                telegram_cursor_oversized: Cursor is \(actualBytes) bytes; limit \(maximumBytes). Repair this bot's \
-                last_offset.json with its confirmed offset; resetting to zero can replay actions.
                 """
         case .malformed:
             return """

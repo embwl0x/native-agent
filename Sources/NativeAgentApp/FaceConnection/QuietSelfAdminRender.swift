@@ -54,7 +54,9 @@ enum QuietSelfAdminRender {
         }
         let tableReadings = await appModel.engine.tableTextReadings(for: drawn, includeStandingTable: page.id == "desk")
         let boundaries = drawn?.tableBoundaries(tableReadings) ?? []
-        let words = snapshot.text(title: page.title, door: true, page: page.id, tableReadings: tableReadings, includeTableBoundaries: false)
+        let account = (page.id == "providers" || page.id == "diagnostics") && turn?.canReadAccountBalance == true
+        let words = snapshot.text(title: page.title, door: true, page: page.id, tableReadings: tableReadings,
+                                  includeTableBoundaries: false, includeAccountBalance: account)
         for block in words.components(separatedBy: "\n\n") where !block.isEmpty {
             var lines = block.components(separatedBy: "\n")
             var heading: String?
@@ -151,18 +153,17 @@ enum QuietSelfAdminRender {
 
 
     private static func chatProjection(appModel: AppModel, turn: Turn?, face: BodyFacePresentation?) async -> [JSONValue] {
-        let composer: [String: JSONValue]
+        let composer: ComposerState
         let sessionID: String
         let conversation: (id: String, title: String)?
-        let paneRows: [String]
         var workPane: String?
         if let face {
             do {
-                composer = try await BodyQuietChatCommands(face: face).composerState(sessionID: "", turn: turn)
-                guard case .string(let selected)? = composer["conversation"] else { throw FaceWireError.invalidFeedOrder }
-                sessionID = selected
-                if case .array(let rows)? = composer["pane_rows"] { paneRows = rows.compactMap(\.scalarText) }
-                else { throw FaceWireError.invalidFeedOrder }
+                guard case .state(let state) = try await BodyQuietChatCommands(face: face).composerState(sessionID: "", turn: turn) else {
+                    throw FaceWireError.invalidFeedOrder
+                }
+                composer = state
+                sessionID = state.sessionID
                 if sessionID.isEmpty { conversation = nil }
                 else {
                     let selected = try await appModel.engine.transcripts.readSessionIdentity(sessionID)
@@ -185,10 +186,12 @@ enum QuietSelfAdminRender {
         }
         let count: String?
         let history: [JSONValue]
+        var unread: String?
         do {
             let reading = try await appModel.engine.transcripts.chatPage(sessionID: sessionID)
             count = countLine(reading.count, "message", "messages") + " loaded."
-            history = (reading.folds.isEmpty ? [] : [section("Tool folds", reading.folds)]) + chatCards(reading.cards)
+            if reading.cards.gap != nil { unread = TranscriptGap.words }
+            history = (reading.changed.isEmpty ? [] : [section("What I changed", reading.changed)]) + chatCards(reading.cards)
         } catch {
             count = nil
             history = [issue("Cards", reason: "chat_cards_unavailable", detail: error.localizedDescription,
@@ -198,28 +201,20 @@ enum QuietSelfAdminRender {
         var sections: [JSONValue] = [.object([
             "heading": .string("Chat"),
             "conversation": .object(["id": .string(conversation.id), "title": .string(conversation.title)]),
-            "lines": .array([bounded("Conversation: \(conversation.title) (\(sessionID))"), count].compactMap { $0.map(JSONValue.string) }),
+            "lines": .array([bounded("Conversation: \(conversation.title) (\(sessionID))"), count, unread].compactMap { $0.map(JSONValue.string) }),
         ])]
 
-        func line(_ label: String, _ key: String) -> String? {
-            switch composer[key] {
-            case .string(let value): return "\(label): \(value)"
-            case .int(let value): return "\(label): \(value)"
-            case .bool(let value): return "\(label): \(value ? "on" : "off")"
-            default: return nil
-            }
-        }
         sections.append(section("Composer", [
-            line("Draft", "draft") ?? "Draft: (empty)",
-            line("Model", "model_word") ?? "",
-            line("Thinking", "think_word") ?? "",
-            line("Trust", "trust_word") ?? "",
-            line("Context used", "ring_percent").map { $0 + "%" } ?? "Context used: unknown",
-            line("Context measurement", "context_measurement_source") ?? "Context measurement: unknown",
-            line("Open composer card", "open_card") ?? "",
+            "Draft: " + composer.draft,
+            "Model: " + composer.modelWord,
+            "Thinking: " + composer.thinkWord,
+            "Trust: " + composer.trustWord,
+            "Context used: " + (composer.contextPercent.map { "\($0)%" } ?? "unknown"),
+            "Context measurement: " + (composer.contextMeasurementSource ?? "unknown"),
+            "Open composer card: " + (composer.openCard ?? "none"),
             workPane.map { "Work pane: " + $0 } ?? "",
             "The chat.* actions work this row in process.",
-        ].filter { !$0.isEmpty } + paneRows))
+        ].filter { !$0.isEmpty } + composer.paneRows))
 
         return sections + history
     }
@@ -259,22 +254,17 @@ enum QuietSelfAdminRender {
         }
         var lines: [String] = ["State: \(card.state.rawValue)"]
         if !card.why.isEmpty { lines.append("Why: \(card.why)") }
-        if let now = card.grantsNow { lines.append(now) }
+        if !card.senses.isEmpty { lines.append(card.sensed) }
         if card.state == .running, let note = card.busyNote { lines.append("Working: \(note)") }
         if let restart = card.restartNote { lines.append("Restart: \(restart) Only the user's tap on the card restarts.") }
-        lines.append(contentsOf: card.scopeLines)
+        lines.append(contentsOf: card.takes)
         if card.state == .failed && !card.canRetry {
             lines.append("There is no control for this on this build, so it can't be answered here.")
         } else {
             lines.append("Do: \(card.state == .stopped ? "Resume" : card.state == .failed ? "Try again" : card.primaryLabel)")
-            lines.append(
-                "Or: \(card.secondaryLabel) — "
-                    + InlineInteraction.lowercasedLead(
-                        card.consequence.trimmingCharacters(in: .whitespacesAndNewlines)
-                    )
-            )
+            lines.append("Or: \(card.secondaryLabel)")
         }
-        if let note = card.persistenceNote { lines.append(note) }
+        if let lasts = card.lasts { lines.append(lasts) }
         if let signIn = card.signInLabel { lines.append("Offers: \(signIn)") }
         for field in card.fields {
             lines.append(
@@ -318,7 +308,7 @@ enum QuietSelfAdminRender {
         case .failed:
             face["reason"] = .string(card.canRetry ? "card_action_failed" : "card_unsupported")
             face["detail"] = .string(card.outcome ?? card.why)
-            face["scope"] = .array(card.scopeLines.map(JSONValue.string))
+            face["scope"] = .array(card.takes.map(JSONValue.string))
             face["remedy"] = card.canRetry
                 ? Repair.remedy(owner: card.title, nextCall: nil,
                     tap: "Chat → \(card.title) [\(card.id)] → Try again",

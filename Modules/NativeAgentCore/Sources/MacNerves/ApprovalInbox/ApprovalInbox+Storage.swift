@@ -50,11 +50,11 @@ extension ApprovalInbox {
         }
     }
     private nonisolated static func readApprovalsChecked(at path: URL) throws -> (rows: [JSONValue], records: [ApprovalRecord]) {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: path.path) else { return ([], []) }
         let data: Data
         do {
             data = try Data(contentsOf: path)
+        } catch CocoaError.fileReadNoSuchFile {
+            return ([], [])
         } catch {
             throw ApprovalInboxError.unavailable(
                 underlying: "approval store unreadable: \(error.localizedDescription)"
@@ -109,12 +109,9 @@ extension ApprovalInbox {
     }
     nonisolated static func validateResolutionAuthority(
         _ provenance: ApprovalResolutionProvenance,
-        row: [String: JSONValue],
-        id: String, parts: @escaping AppActionBinding.PartLookup
+        record: ApprovalRecord, parts: @escaping AppActionBinding.PartLookup
     ) throws {
-        guard let record = ApprovalRecord(json: .object(row)) else {
-            throw ApprovalInboxError.malformedResponse("approval row is malformed")
-        }
+        let id = record.id
         guard !provenance.decidedBy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ApprovalInboxError.resolutionNotAuthorized(
                 id: id, reason: "decision provenance has no actor"
@@ -144,7 +141,7 @@ extension ApprovalInbox {
             return
         }
         if case .telegram(let chatID, let userID) = transport, !chatID.isEmpty, chatID == userID,
-           case .object(let card)? = row["chatCard"], card["telegramChatId"] == .string(chatID) {
+           case .object(let card)? = record.chatCard, card["telegramChatId"] == .string(chatID) {
             guard !record.isAgentsOwnDecision else {
                 throw ApprovalInboxError.resolutionNotAuthorized(
                     id: id, reason: "The agent decides its own studio canon."

@@ -4,7 +4,7 @@ import PersistenceCore
 import SenseCore
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `NativeChromeNews.swift` | Chrome watch lifecycle and sense news |
+// Blueprint: | `NativeChromeNews.swift` | Chrome watch lifecycle and sense news, heard by every line that changed |
 
 actor NativeChromeNews {
     static let shared = NativeChromeNews()
@@ -15,7 +15,7 @@ actor NativeChromeNews {
         var url: String
         var view: String
         var snapshot: [String: JSONValue]
-        var pendingNews: (news: SenseNews, snapshot: [String: JSONValue], version: String)?
+        var pendingNews: (news: SenseNews, content: String, snapshot: [String: JSONValue], version: String)?
         let chrome: ChromeControlRuntime
         let senseVersion: Int
     }
@@ -92,9 +92,10 @@ actor NativeChromeNews {
             guard let record = try await SenseDoor.selectedRecord(for: .site(host: host)), record.id == "builtin-chrome", record.status == .on,
                   let version = Self.version(snapshot) else { return }
             if watches[tab] != nil {
-                if watches[tab]?.url == url, !Self.newDocument(watches[tab]?.snapshot ?? [:], fields),
-                   case .object(let reading)? = fields["reading"],
-                   reading["cursor"] == nil || reading["cursor"] == .null {
+                let unread = watches[tab]?.url.isEmpty ?? false
+                if ChromePageView.isWhole(fields),
+                   unread || (watches[tab]?.url == url && !Self.newDocument(watches[tab]?.snapshot ?? [:], fields)) {
+                    watches[tab]?.url = url
                     watches[tab]?.version = version
                     watches[tab]?.view = Self.view(fields)
                     watches[tab]?.snapshot = fields
@@ -102,7 +103,8 @@ actor NativeChromeNews {
                 return
             }
             guard opensWatch else { return }
-            await begin(tab: tab, fields: fields, chrome: chrome, context: context)
+            await begin(tab: tab, fields: ChromePageView.isWhole(fields) ? fields : fields.filter { ["url", "documentId"].contains($0.key) },
+                chrome: chrome, context: context)
         } catch { await chrome.recordCaptureError(error.localizedDescription, tabID: tab) }
     }
 
@@ -144,7 +146,7 @@ actor NativeChromeNews {
         return document + ":" + version
     }
 
-    private static func newDocument(_ before: [String: JSONValue], _ after: [String: JSONValue]) -> Bool {
+    static func newDocument(_ before: [String: JSONValue], _ after: [String: JSONValue]) -> Bool {
         after["documentId"] != nil && before["documentId"] != after["documentId"]
     }
 
@@ -170,7 +172,7 @@ actor NativeChromeNews {
                 return
             }
             if let pending = watches[tab]?.pendingNews {
-                guard await accept(pending.news, snapshot: pending.snapshot, version: pending.version, tab: tab, id: id) else { return }
+                guard await accept(pending.news, content: pending.content, snapshot: pending.snapshot, version: pending.version, tab: tab, id: id) else { return }
             }
             guard let version = Self.version(snapshot) else { return }
             let moved = watches[tab]?.url != url || Self.newDocument(watches[tab]?.snapshot ?? [:], fields)
@@ -178,7 +180,8 @@ actor NativeChromeNews {
             let changed = watches[tab]?.version != version
             let previousVersion = watches[tab]?.version ?? ""
             let previous = watches[tab]?.snapshot ?? [:]
-            guard moved || (sameView && changed) else {
+            let difference = try moved || (sameView && changed) ? Self.delta(previous, fields) : nil
+            guard let (summary, content) = difference else {
                 watches[tab]?.version = version
                 watches[tab]?.url = url
                 watches[tab]?.view = Self.view(fields)
@@ -187,17 +190,17 @@ actor NativeChromeNews {
             }
             let address = SenseNativePages.chromeAddress(host: ContextSecretContentPolicy.redactedFragment(host),
                 url: ContextSecretContentPolicy.redactedFragment(url))
-            let summary = try Self.delta(previous, fields)
             let news = SenseNews(senseID: record.id, version: record.version, address: address,
-                summary: summary, at: Date(), observationID: String(tab), changeID: previousVersion + "→" + version, watch: id.uuidString)
-            _ = await accept(news, snapshot: fields, version: version, tab: tab, id: id)
+                summary: summary, at: Date(), observationID: String(tab), changeID: previousVersion + "→" + version, watch: id.uuidString,
+                whose: [WhoseWords.named("page", url)])
+            _ = await accept(news, content: content, snapshot: fields, version: version, tab: tab, id: id)
         } catch { await unavailable(error.localizedDescription, tab: tab) }
     }
 
-    private func accept(_ news: SenseNews, snapshot: [String: JSONValue], version: String, tab: Int64, id: UUID) async -> Bool {
+    private func accept(_ news: SenseNews, content: String, snapshot: [String: JSONValue], version: String, tab: Int64, id: UUID) async -> Bool {
         guard watches[tab]?.id == id else { return false }
-        watches[tab]?.pendingNews = (news, snapshot, version)
-        guard await SenseNewsBoard.shared.post(news) else {
+        watches[tab]?.pendingNews = (news, content, snapshot, version)
+        guard await SenseNewsBoard.shared.post(news, content: content) else {
             guard !Task.isCancelled else { return false }
             await unavailable("The page change was not accepted by private news storage; its delivery baseline and pending change are retained.", tab: tab)
             return false
@@ -209,84 +212,6 @@ actor NativeChromeNews {
         watches[tab]?.snapshot = snapshot
         watches[tab]?.pendingNews = nil
         return true
-    }
-
-    private static func delta(_ before: [String: JSONValue], _ after: [String: JSONValue]) throws -> String {
-        func text(_ value: JSONValue?) -> String {
-            if case .string(let text)? = value { return ChromePageText.safe(ContextSecretContentPolicy.redactedFragment(text)) }
-            return ""
-        }
-        if before["url"] != after["url"] || Self.newDocument(before, after) {
-            func endpoint(_ value: JSONValue?) -> String {
-                let url = text(value)
-                return String(url.prefix(300)) + (url.count > 300 ? "…" : "")
-            }
-            let sections: [String] = if case .object(let reading)? = after["reading"], case .array(let values)? = reading["sections"] {
-                Array(values.compactMap { value -> String? in
-                    let name = text(value); return name.isEmpty ? nil : String(name.prefix(32))
-                }.prefix(3))
-            } else { [] }
-            return ContextSecretContentPolicy.redactedFragment("Navigation: now \(String(text(after["title"]).prefix(60)))"
-                + (sections.isEmpty ? "" : "; top sections: " + sections.joined(separator: ", "))
-                + (before["url"] == nil ? "; \(endpoint(after["url"]))" : "; \(endpoint(before["url"])) → \(endpoint(after["url"]))"))
-        }
-        func rows(_ fields: [String: JSONValue]) -> [String: [String: JSONValue]] {
-            guard case .array(let nodes)? = fields["nodes"] else { return [:] }
-            var result: [String: [String: JSONValue]] = [:]
-            for case .object(let node) in nodes {
-                guard case .string(let path)? = node["elementPath"] else { continue }
-                result[path] = node.filter { ["role", "name", "text", "value", "url", "actions", "states", "select"].contains($0.key) }
-            }
-            return result
-        }
-        let old = rows(before), new = rows(after)
-        let added = new.keys.filter { old[$0] == nil }.sorted()
-        let removed = old.keys.filter { new[$0] == nil }.sorted()
-        let changed = new.keys.filter { old[$0] != nil && old[$0] != new[$0] }.sorted()
-        func label(_ row: [String: JSONValue]) -> String {
-            String((text(row["role"]) + " “" + text(row["name"]) + "” " + text(row["text"]) + " " + text(row["value"])).prefix(120))
-        }
-        func stateChanges(_ old: [String: JSONValue], _ new: [String: JSONValue]) throws -> String {
-            let before: [String: JSONValue] = if case .object(let flags)? = old["states"] { flags } else { [:] }
-            let after: [String: JSONValue] = if case .object(let flags)? = new["states"] { flags } else { [:] }
-            func value(_ raw: JSONValue?) throws -> String {
-                guard let raw else { return "absent" }
-                return try raw.mapStrings(ContextSecretContentPolicy.redactedFragment).serialize(pretty: false)
-            }
-            let changes = try Set(before.keys).union(after.keys).sorted().filter { before[$0] != after[$0] }.map {
-                try ContextSecretContentPolicy.redactedFragment($0) + ": " + value(before[$0]) + " → " + value(after[$0])
-            }
-            return changes.isEmpty ? "" : "; states: " + changes.joined(separator: ", ")
-        }
-        var details: [String] = []
-        for row in added.prefix(3).compactMap({ new[$0] }) { details.append("added " + label(row)) }
-        for row in removed.prefix(max(0, 3 - details.count)).compactMap({ old[$0] }) { details.append("removed " + label(row)) }
-        for key in changed.prefix(max(0, 3 - details.count)) {
-            if let before = old[key], let after = new[key] {
-                details.append(try "changed " + label(before) + " → " + label(after) + stateChanges(before, after))
-            }
-        }
-        func lines(_ fields: [String: JSONValue]) -> [String] {
-            guard case .object(let summary)? = fields["summary"] else { return [] }
-            guard case .string(let raw)? = summary["text"] else { return [] }
-            return ContextSecretContentPolicy.redactedFragment(raw).replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n",
-                omittingEmptySubsequences: false).map(String.init)
-        }
-        let oldText = lines(before), newText = lines(after)
-        let difference = newText.difference(from: oldText)
-        let addedText = difference.compactMap { change -> String? in if case .insert(_, let line, _) = change { return line }; return nil }
-        let removedText = difference.compactMap { change -> String? in if case .remove(_, let line, _) = change { return line }; return nil }
-        if details.isEmpty {
-            details += addedText.prefix(2).map { "added text: " + String(text(.string($0)).prefix(120)) }
-            details += removedText.prefix(1).map { "removed text: " + String(text(.string($0)).prefix(120)) }
-            if before["title"] != after["title"] { details.append("title: \(text(before["title"])) → \(text(after["title"]))") }
-        }
-        let gapsBefore = before["summary"]?.objectValue?["gaps"], gapsAfter = after["summary"]?.objectValue?["gaps"]
-        let coverage = gapsBefore == gapsAfter ? ""
-            : "; coverage: \(gapsBefore?.arrayValue?.count ?? 0) → \(gapsAfter?.arrayValue?.count ?? 0) unreadable parts"
-        return ContextSecretContentPolicy.redactedFragment(
-            "Page: \(added.count) added, \(removed.count) removed, \(changed.count) changed elements; text +\(addedText.count)/−\(removedText.count) lines"
-            + coverage + (details.isEmpty ? "" : "; " + details.joined(separator: "; ")))
     }
 
     private func unavailable(_ reason: String, tab: Int64) async {

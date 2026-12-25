@@ -26,7 +26,7 @@ extension NativeAgentEngine {
         var words: [String]
         if passing.leftAt != nil {
             let by = passing.leftBy ?? part.author.rawValue
-            words = ["Left " + document, SelfInMind.Author(rawValue: by).map(latelyWho) ?? by]
+            words = ["Left " + document, SelfInMind.Author(rawValue: by).map(latelyWho) ?? "by " + by]
             if let reason = passing.leftReason.flatMap(latelyWhy) { words.append(reason) }
         } else {
             words = ["Arrived in " + document, latelyWho(part.author)]
@@ -39,11 +39,11 @@ extension NativeAgentEngine {
 
     private static func latelyWho(_ author: SelfInMind.Author) -> String {
         switch author {
-        case .agent: "the agent"
-        case .user: "the user"
-        case .lesson: "an approved lesson"
-        case .account: "a document read in from disk"
-        case .memory: "its memory of you"
+        case .agent: "by me"
+        case .user: "by you"
+        case .lesson: "from an approved lesson"
+        case .account: "from a document on disk"
+        case .memory: "from my memory of you"
         }
     }
 

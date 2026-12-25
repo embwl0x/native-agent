@@ -265,7 +265,7 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
                 let accepted = try await tasks.sendBridge(context: context, request: requestID, principal: principal,
                     digest: digest, binding: binding, onSettled: { await self.port.publishChatTurnCompleted(sessionID: session) }) { bindRun in
                     var prepared = request
-                    var produced: (reply: ChatResponse, turn: Turn)?
+                    var produced: ChatResponse?
                     do {
                         try await bindRun(session, requestID)
                         prepared.pinnedRunID = requestID
@@ -301,19 +301,17 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
                             return Self.steeredOutcome(steered)
                         }
                         let reply = execution.0
-                        produced = (reply, execution.1)
+                        produced = reply
                         let result = try await self.settleMessageReply(turn: execution.1, reply, request: request, principal: principal,
                             owner: owner, claudeReplyID: claudeReplyID, replyText: rawText,
                             requestID: requestID, started: started, sessionID: session, enqueued: enqueuedMode)
                         return Self.bridgeOutcome(reply, taskID: taskID, result: result)
                     } catch {
                         if let produced {
-                            let detail = "The turn returned, but bridge settlement needs repair: " + error.localizedDescription
-                            RepairOwed.owe(dataRoot, id: requestID, kind: .message, steeredBy: produced.turn.steeringStamp(),
-                                operation: "bridge.reply.settle:" + requestID, owner: taskID,
-                                words: detail, lever: "Repair the exact bridge delivery from its retained task and run; do not repeat the turn.")
-                            return Self.bridgeOutcome(produced.reply, taskID: taskID,
-                                result: ["status": produced.reply.terminalState?.rawValue ?? "incomplete", "detail": detail])
+                            let detail = "The turn ended with this reply, but its delivery was not recorded: " + error.localizedDescription
+                            nativeLog("Bridge task %@: %@", taskID, detail)
+                            return Self.bridgeOutcome(produced, taskID: taskID,
+                                result: ["status": produced.terminalState?.rawValue ?? "incomplete", "detail": detail])
                         }
                         throw error
                     }
@@ -366,18 +364,9 @@ public final class ClaudeBridgeMessageRuntime: Sendable {
         case nil: state = .working
         }
         let answer = ChatResponse.answerOnly(response.output, workingCommentaryCharacters: response.workingCommentaryCharacters)
-        var parts: [AgentContactPart] = answer.isEmpty ? [] : [.text(answer)]
-        var failures: [String] = []
-        for (index, attachment) in (response.attachments ?? []).enumerated() {
-            do {
-                let part = try AgentContactPart.output(attachment, taskID: taskID)
-                guard try JSONSerialization.data(withJSONObject: (parts + [part]).map(\.wire03)).count <= AgentContactPart.maximumOutputBytes else {
-                    throw AgentContactFailure(code: -32603, message: "Produced files exceed the reply limit")
-                }
-                parts.append(part)
-            }
-            catch { failures.append("attachment[\(index)]: \(error.localizedDescription)") }
-        }
+        let said: [AgentContactPart] = answer.isEmpty ? [] : [.text(answer)]
+        let commentary = response.output.prefix(max(0, response.workingCommentaryCharacters ?? 0))
+        let (parts, failures) = AgentContactPart.carrying(said, response.attachments ?? [], after: commentary, taskID: taskID, here: true)
         let recovery = failures.isEmpty ? nil : AgentContactReplyRecovery(source: "chat/messages/\(response.sessionId ?? "").jsonl",
             detail: failures.joined(separator: "; ") + ". Repair the produced files and read this task again; do not repeat the turn.")
         var metadata = result

@@ -3,7 +3,7 @@ import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `OutcomeDimensionStatePopulationReader.swift` | Read bounded transcript and reaction-evidence populations |
+// Blueprint: | `OutcomeDimensionStatePopulationReader.swift` | Read a bounded population of the outcomes saved with replies |
 
 public struct OutcomeDimensionStatePopulationReader: Sendable {
     private static let maximumCandidateFiles = 128
@@ -36,43 +36,44 @@ public struct OutcomeDimensionStatePopulationReader: Sendable {
         }
         var candidates: [(URL, Date)] = []
         var candidateCount = 0
-        for case let url as URL in entries {
-            guard url.pathExtension == "jsonl",
-                  let values = try? url.resourceValues(
-                    forKeys: [.isRegularFileKey, .contentModificationDateKey]
-                  ),
-                  values.isRegularFile == true else { continue }
-            let modified = values.contentModificationDate ?? .distantPast
-            if let since, modified < since { continue }
-            candidateCount += 1
-            candidates.append((url, modified))
+        func keepNewest() {
             candidates.sort { lhs, rhs in
                 if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
                 return lhs.0.lastPathComponent < rhs.0.lastPathComponent
             }
-            if candidates.count > Self.maximumCandidateFiles { candidates.removeLast() }
+            if candidates.count > Self.maximumCandidateFiles {
+                candidates.removeLast(candidates.count - Self.maximumCandidateFiles)
+            }
         }
+        for case let url as URL in entries where url.pathExtension == "jsonl" {
+            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .contentModificationDateKey]),
+                  let regular = values.isRegularFile, let modified = values.contentModificationDate else {
+                candidateCount += 1
+                continue
+            }
+            guard regular, since.map({ modified >= $0 }) ?? true else { continue }
+            candidateCount += 1
+            candidates.append((url, modified))
+            if candidates.count == 2 * Self.maximumCandidateFiles { keepNewest() }
+        }
+        keepNewest()
         if let enumerationError { throw enumerationError }
         return (candidates, candidateCount)
     }
 
-    public func read() async throws -> OutcomeDimensionStateAudit {
+    public func read() throws -> OutcomeDimensionStateAudit {
         let directory = DataRootPaths.chatDirectory(in: dataRoot)
             .appendingPathComponent("messages", isDirectory: true)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDirectory) else {
-            return .make([], sourceStatus: "absent")
-        }
-        guard isDirectory.boolValue else {
+        let isDirectory: Bool?
+        do { isDirectory = try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory }
+        catch CocoaError.fileReadNoSuchFile { return .make([], sourceStatus: "absent") }
+        guard isDirectory == true else {
             throw PersistenceCoreError.ioFailure(
                 "chat messages population path is not a directory: \(directory.path)"
             )
         }
         let (candidates, candidateCount) = try candidateFiles(in: directory)
 
-        let history = SessionHistoryReader(dataRoot: dataRoot)
-        let reactionKeys = try await OutcomeFeedbackStore(dataRoot: dataRoot)
-            .reactionEvidenceKeys()
         var population = OutcomeDimensionStateAudit.Population()
         var bytesRead = 0
         var filesRead = 0
@@ -83,44 +84,28 @@ public struct OutcomeDimensionStatePopulationReader: Sendable {
                 break
             }
             let sessionID = url.deletingPathExtension().lastPathComponent
-            let result = try await history.messagesWithStats(
-                forSessionId: sessionID,
-                limit: Self.maximumTranscriptRows,
-                maximumBytes: min(Self.maximumTranscriptBytes, Self.maximumPopulationBytes - bytesRead)
-            )
+            let room = min(Self.maximumTranscriptBytes, Self.maximumPopulationBytes - bytesRead)
+            guard let read = try? StandingTranscripts.end(sessionID, at: url, newest: room).value else {
+                try Task.checkCancellation()
+                truncated = true
+                bytesRead += room
+                continue
+            }
+            let lines = read.newest(room), messages = lines.compactMap(\.message)
             filesRead += 1
-            bytesRead += Int(result.stats.bytesRead)
-            let sourceSize = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize
-            truncated = truncated || result.stats.truncated
-                || result.stats.malformedRowCount > 0 || result.stats.invalidShapeRowCount > 0
-                || ["missing", "read_failed", "invalid_encoding"].contains(result.stats.mode)
-                || (result.stats.bytesRead == 0 && sourceSize != 0)
-            let messages = result.messages
-            for (index, message) in messages.enumerated() where message.role == "assistant" {
+            bytesRead += min(room, read.bytes)
+            truncated = truncated || lines.count < read.lines.count || !read.isWhole
+                || lines.contains(where: \.isUnread) || messages.count > Self.maximumTranscriptRows
+            for message in messages.suffix(Self.maximumTranscriptRows) where message.role == "assistant" {
                 if let since {
-                    let timestamp = NativeTimestampFormat.parseISO8601FractionalFirst(message.timestamp)
-                    guard let timestamp, timestamp >= since else { continue }
+                    guard let timestamp = message.recordedDate else { truncated = true; continue }
+                    guard timestamp >= since else { continue }
                 }
-                guard case .object(let row)? = message.extras else {
-                    population.add(nil)
+                guard case .object(let row)? = try? message.passing() else {
+                    truncated = true
                     continue
                 }
-                let observation = ResponseOutcomeObservationV2.read(from: row, sessionID: sessionID)
-                if let observation,
-                   reactionKeys.contains(OutcomeReactionEvidenceKey(
-                    sessionID: observation.sessionID,
-                    messageID: observation.messageID,
-                    turnID: observation.turnID
-                   )) || (messages.indices.contains(index + 1)
-                    && messages[index + 1].role == "user"
-                    && OutcomeFeedbackStore.hasCanonicalContinuation(
-                        assistant: row, reaction: messages[index + 1].extras ?? .null,
-                        precedingRows: messages[..<index].reversed().lazy.map { $0.extras ?? .null },
-                        sessionID: observation.sessionID)) {
-                    population.add(observation.promotingReactionEvidence())
-                } else {
-                    population.add(observation)
-                }
+                population.add(ResponseOutcomeObservationV2.read(from: row, sessionID: sessionID))
             }
         }
         return population.audit(

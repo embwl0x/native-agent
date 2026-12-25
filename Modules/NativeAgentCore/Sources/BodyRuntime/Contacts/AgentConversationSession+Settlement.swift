@@ -12,10 +12,9 @@ extension AgentConversationSession {
     private static let ended: Set<String> = ["failed", "refused", "cancelled", "canceled", "denied", "interrupted", "stopped"]
 
     static func awaitsAnswer(_ exchange: AgentConversationExchange, held: HeldSends) -> Bool {
-        guard exchange.reply == nil, exchange.expectsReply == true, exchange.phase != "stopped", !ended.contains(exchange.status),
+        guard !exchange.replied, exchange.expectsReply == true, exchange.phase != "stopped", !ended.contains(exchange.status),
               !AgentConversationRecord.approvalWaits(exchange.status) else { return false }
-        let record = held.read(exchange.id)
-        return record.answered == nil && record.withdrawn == nil
+        return held.read(exchange.id).awaited
     }
 
     static func lateToAnswer(_ peer: AgentPeerContact?, rows: [AgentConversationRecord], dataRoot: URL) -> Bool {
@@ -31,7 +30,7 @@ extension AgentConversationSession {
             let heldLane = AgentConversationStore.retainsHeldDelivery(exchange.status) || exchange.status == "delivered"
             let record = heldLane ? held.read(exchange.id) : nil
             let heldSend = record?.sent != nil
-            let answeredAt = heldSend ? record?.answered?.at : exchange.reply == nil ? nil : exchange.settledAt
+            let answeredAt = heldSend ? record?.answered?.at : exchange.replied ? exchange.settledAt : nil
             guard exchange.expectsReply ?? (answeredAt != nil || heldSend), exchange.sentAt <= now else { continue }
             if let answeredAt {
                 guard answeredAt >= exchange.sentAt, answeredAt <= now else { continue }
@@ -48,7 +47,7 @@ extension AgentConversationSession {
 
     static func messageReceipt(_ receipt: JSONValue, live: Bool, late: Bool = false) -> JSONValue {
         guard case .object(var fields) = receipt else { return receipt }
-        let queuedOrHeld = fields["queued"] == .bool(true) || fields["state"] == .string("queued") || fields["status"] == .string("held")
+        let queuedOrHeld = AgentMessageStanding.keptHere(fields)
         if fields["status"] == .string("failed") || fields["delivery"] == .string("failed") || fields["sent"] == .bool(false) && !queuedOrHeld {
             fields["delivery"] = .string("failed")
         } else if fields["delivery"] == .string("answered")
@@ -56,6 +55,8 @@ extension AgentConversationSession {
             fields["delivery"] = .string("answered")
         } else if fields["message_facts"]?.objectValue?["reached"]?.objectValue?["state"] == .string("observed") {
             fields["delivery"] = .string("delivered")
+        } else if fields["message_facts"]?.objectValue?["departure"] != nil {
+            fields["delivery"] = .string("unconfirmed")
         } else if queuedOrHeld || fields["state"] == .string("waiting") || fields["state"] == .string("working")
                     || ["held", "queued", "accepted", "running", "waiting", "enqueued"].contains(fields["status"]?.nonblankString ?? "") {
             fields["delivery"] = .string(fields["status"] == .string("held") ? "held" : "queued")
@@ -79,8 +80,8 @@ extension AgentConversationSession {
     }
 
     package static func heldReplyPending(_ row: AgentConversationRecord, dataRoot: URL) -> Bool {
-        heldSend(row) && row.exchanges?.last(where: { $0.id == row.operationID })?.reply == nil
-            && HeldSends(dataRoot: dataRoot).read(row.operationID).owed
+        heldSend(row) && row.exchanges?.last(where: { $0.id == row.operationID })?.replied != true
+            && HeldSends(dataRoot: dataRoot).read(row.operationID).awaited
     }
 
     static func waitInline(row: AgentConversationRecord, store: AgentConversationStore, until deadline: Date) async throws {
@@ -134,20 +135,18 @@ extension AgentConversationSession {
                             nativeLog("Conversation retention reread failed: %@", error.localizedDescription)
                         }
                     }
-                    let failure = await oweSettlement(retentionError, turn: turn, stage: "retain reply", original: receipt,
-                        row: row, store: store, dataRoot: dataRoot)
+                    let failure = unsettled(retentionError, stage: "retain reply", original: receipt, row: row, store: store)
                     await hub.settle(live, state: "failed", note: failure.localizedDescription)
                     return .failure(failure)
                 }
                 await hub.settle(live, state: saved.sendFailed ? "failed" : saved.phase == "waiting" ? "waiting" : "finished")
-                return .success(AgentConversationView.compact(AgentConversationView.view(saved, details: false, dataRoot: dataRoot,
-                    includeHistory: false), row: saved))
+                return .success(AgentConversationView.compact(AgentConversationView.view(saved, dataRoot: dataRoot), row: saved))
             case .failure(let error):
                 await hub.settle(live, state: AgentConversationRunning.shared.stopped(row: row.id, operation: row.operationID) ? "finished" : "failed",
                                  note: error.localizedDescription)
                 let stopped: AgentConversationRecord
                 do { stopped = try store.update(id: row.id, operationID: row.operationID) {
-                    guard $0.exchanges?.last(where: { $0.id == row.operationID })?.reply == nil else { return }
+                    guard $0.exchanges?.last(where: { $0.id == row.operationID })?.replied != true else { return }
                     if AgentConversationRunning.shared.stopped(row: row.id, operation: row.operationID) {
                         let detail = Self.stoppedDetail(row.name)
                         $0.stop = AgentConversationStop(outcome: .stopped, operationID: row.operationID, at: Date(), detail: detail)
@@ -166,18 +165,17 @@ extension AgentConversationSession {
                     }
                 }
                 } catch let storageError {
-                    return .failure(await oweSettlement(storageError, turn: turn, stage: "settle failure or Stop",
-                        original: operationEvidence(outcome), row: row, store: store, dataRoot: dataRoot))
+                    return .failure(unsettled(storageError, stage: "settle failure or Stop",
+                        original: operationEvidence(outcome), row: row, store: store))
                 }
                 if stopped.stop?.state == "stopped" {
-                    return .success(AgentConversationView.compact(AgentConversationView.view(stopped, details: false, dataRoot: dataRoot,
-                        includeHistory: false), row: stopped))
+                    return .success(AgentConversationView.compact(AgentConversationView.view(stopped, dataRoot: dataRoot), row: stopped))
                 }
                 if var failure = error as? AgentConversationStore.Failure { failure.effects = .unknown; return .failure(failure) }
                 if !(error is ToolFailureError || error is AutonomyGateError || error is CancellationError) {
                     let said = Self.sendFailure(error, row: row)
                     return .failure(ToolFailureError(said["detail"]?.nonblankString ?? error.localizedDescription,
-                        effects: said["sent"] == .bool(false) ? .none : .unknown, code: "agent_send_failed", status: .failed))
+                        effects: said["sent"] == .bool(false) ? .none : .unknown, code: typedCode(error) ?? "agent_send_failed", status: .failed))
                 }
                 return .failure(error)
             }
@@ -191,9 +189,8 @@ extension AgentConversationSession {
                     perform: dispatch)
             }
         } catch {
-            throw await oweSettlement(error, turn: turn, stage: "read queued work", original: .object(["operation": operationEvidence(outcome),
-                "settlement": operationEvidence(result)]),
-                row: row, store: store, dataRoot: dataRoot)
+            throw unsettled(error, stage: "read queued work", original: .object(["operation": operationEvidence(outcome),
+                "settlement": operationEvidence(result)]), row: row, store: store)
         }
         return try result.get()
     }
@@ -210,6 +207,7 @@ extension AgentConversationSession {
             nothingLeft = error is AutonomyGateError || error is AgentCommunicationError
                 || (error as? AgentConversationStore.Failure).map { $0.effects == .none } == true
             fields = ["status": .string("failed"), "detail": .string(error.localizedDescription)]
+            if let code = typedCode(error) { fields["reason"] = .string(code); fields["failure_code"] = .string(code) }
         }
         var next = nothingLeft
             ? " Nothing was sent to \(row.name). Fix the cause above, then send again."
@@ -223,6 +221,10 @@ extension AgentConversationSession {
         if nothingLeft { fields["execution"] = .string("not_run") }
         fields["delivery"] = .string("failed")
         return fields
+    }
+
+    private static func typedCode(_ error: Error) -> String? {
+        (error as? AgentCommunicationError)?.code ?? (error as? SenseFailure)?.code
     }
 
     package static func mayHaveReached(_ evidence: [String: JSONValue]) -> Bool {
@@ -242,23 +244,21 @@ extension AgentConversationSession {
                 fields["detail"] = .string(failure.message)
                 return .object(fields)
             }
-            return .object(["status": .string("failed"), "detail": .string(error.localizedDescription)])
+            var fields: [String: JSONValue] = ["status": .string("failed"), "detail": .string(error.localizedDescription)]
+            fields["failure_code"] = typedCode(error).map(JSONValue.string)
+            return .object(fields)
         }
     }
 
-    static func oweSettlement(_ error: Error, turn: Turn, stage: String, original: JSONValue,
-                                      row: AgentConversationRecord, store: AgentConversationStore, dataRoot: URL) async -> ToolFailureError {
-        let words = "Conversation \(row.id), operation \(row.operationID), \(stage): " + error.localizedDescription
-            + ". Original operation outcome: " + NativeAgentSecretRedactor.redactText(String(describing: original))
-        let next = ToolFailureError.call("app", ["action": .string("agent.read"),
-            "args": .object(["agent": .string(row.agent), "conversation": .string(row.id)])])
-        await RepairOwed.owe(dataRoot, id: row.operationID + ":" + stage, kind: .message, steeredBy: turn.steeringStamp(),
-            operation: "agent.settlement:" + row.operationID + ":" + stage, owner: store.fileURL.path,
-            words: words, lever: "Repair conversation storage, then reconcile this exact operation; never resend it to repair bookkeeping.",
-            nextCall: next).value
-        return ToolFailureError(words, effects: .unknown, owner: store.fileURL.path, nextCall: next,
-            code: "agent_conversation_settlement_owed",
-                instruction: "Repair the named saved source, then inspect the original outcome before any new send.", recovery: .reconcile)
+    static func unsettled(_ error: Error, stage: String, original: JSONValue,
+                          row: AgentConversationRecord, store: AgentConversationStore) -> ToolFailureError {
+        ToolFailureError("Conversation \(row.id), operation \(row.operationID), \(stage): " + error.localizedDescription
+            + ". Original operation outcome: " + NativeAgentSecretRedactor.redactText(String(describing: original)),
+            effects: .unknown, owner: store.fileURL.path,
+            nextCall: ToolFailureError.call("app", ["action": .string("agent.read"),
+                "args": .object(["agent": .string(row.agent), "conversation": .string(row.id)])]),
+            code: "agent_conversation_unsettled",
+            instruction: "Repair the named saved source, then inspect the original outcome before any new send.", recovery: .reconcile)
     }
 
     package static func answer(part: String?, agent: String?, exchange: String?, text: String, done: Bool,
@@ -266,10 +266,13 @@ extension AgentConversationSession {
         let peers = try AgentPeerStore(dataRoot: dataRoot).list().filter {
             $0.ability != nil && $0.ability == part && (agent == nil || "peer:" + $0.id == agent)
         }
-        guard let part, peers.count == 1, let peer = peers.first else {
-            throw AgentConversationStore.Failure(message: part == nil
-                ? "Only the ability a contact is reached through answers as it (agent.connect {agent, ability}). Nothing landed."
-                : peers.isEmpty ? "No contact\(agent.map { " " + $0 } ?? "") is reached through \(part). Nothing landed."
+        guard let part else {
+            throw AgentConversationStore.Failure(message:
+                "Only the ability a contact is reached through answers as it (agent.connect {agent, ability}). Nothing landed.")
+        }
+        guard peers.count == 1, let peer = peers.first else {
+            throw AgentConversationStore.Failure(message: peers.isEmpty
+                ? "No contact\(agent.map { " " + $0 } ?? "") is reached through \(part). Nothing landed."
                 : "\(part) reaches several contacts; name one with agent (peer:<id>). Nothing landed.")
         }
         let store = AgentConversationStore(dataRoot: dataRoot)
@@ -277,7 +280,7 @@ extension AgentConversationSession {
         let held = HeldSends(dataRoot: dataRoot)
         let unanswered = rows.flatMap { row in
             (row.exchanges ?? []).filter { sent in
-                sent.reply == nil && (exchange.map { sent.id == $0 } ?? Self.awaitsAnswer(sent, held: held))
+                !sent.replied && (exchange.map { sent.id == $0 } ?? Self.awaitsAnswer(sent, held: held))
             }.map { (row, $0) }
         }
         guard let found = unanswered.first, unanswered.count == 1 else {
@@ -287,15 +290,14 @@ extension AgentConversationSession {
                         + "name the one this answers with exchange. Nothing landed."))
         }
         let (row, settling) = (found.0, found.1.id)
-        let result: JSONValue = .object(["status": .string(done ? "landed" : "progress"), "agent": .string("peer:" + peer.id),
-                                         "thread": .string(row.id), "exchange": .string(settling)])
+        let result = try AgentReplied(agent: "peer:" + peer.id, conversation: row.id, exchange: settling).answer(status: done ? "landed" : "progress")
         guard done else {
             if settling == row.operationID { await AgentConversationLiveHub.shared.text(.record(row, dataRoot: dataRoot), replace: text) }
             return result
         }
         var receipt = try await store.retainReply(answered(peer, text), for: row, exchange: settling)
         if case .object(var fields) = receipt,
-           let id = fields["reply_location"]?.objectValue?["input"]?.objectValue?["args"]?.objectValue?["history_exchange"]?.nonblankString {
+           let id = fields["reply_location"]?.objectValue?["input"]?.objectValue?["args"]?.objectValue?["cursor"]?.nonblankString {
             fields["reply_evidence_id"] = .string(id)
             receipt = .object(fields)
         }

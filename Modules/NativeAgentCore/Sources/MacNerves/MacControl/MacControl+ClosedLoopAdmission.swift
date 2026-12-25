@@ -53,10 +53,10 @@ extension MacControl {
         } else {
             typeMode = .replace
         }
-        if verb == .type, text == nil || (text == "" && !restoringText) {
+        if [.type, .goToFolder].contains(verb), text == nil || (text == "" && !restoringText) {
             return .refused(injectionRefusal(
                 action: "act",
-                error: "missing required field: text (verb \"type\" needs the characters to type)",
+                error: "missing required field: text (\"type\" needs the characters to type, \"go_to_folder\" the folder)",
                 status: 400
             ))
         }
@@ -122,9 +122,8 @@ extension MacControl {
                 }
             }
         }
-        let background = body["background"] == .bool(true)
         return .admitted(MacActRequest(verb: verb, handle: handle, frameId: frameId, text: text, typeMode: typeMode, direction: direction,
-            scrollAmount: scrollAmount, waitMs: waitMs, background: background, after: after, restoreText: restoreText,
+            scrollAmount: scrollAmount, waitMs: waitMs, after: after, restoreText: restoreText,
             answerHandle: answerHandle))
     }
 
@@ -209,16 +208,8 @@ extension MacControl {
 
     func matchActWindow(handle: String, frame: MacLookFrame, framePid: Int32,
                         context: MacOperationContext) async -> MacActGate<(actWindows: [MacAXWindowRef], actWindow: MacAXWindowRef)> {
-        func windows(_ context: MacOperationContext) -> Result<[MacAXWindowRef], Error> {
-            Result { try accessibilityActSource(context: context).windows(pid: framePid, context: context) }
-        }
-        var listing = windows(context)
-        if case .failure(let error) = listing, let retry = context.actReadRetry?.take(error.localizedDescription, context: context) {
-            if let refusal = await macAdmissionRefusal(pid: framePid, action: "act", reading: false, context: retry) { return .refused(refusal) }
-            listing = windows(retry)
-        }
         let actWindows: [MacAXWindowRef]
-        do { actWindows = try listing.get() }
+        do { actWindows = try accessibilityActSource(context: context).windows(pid: framePid, context: context) }
         catch { return .refused(injectionRefusal(action: "act", error: "window_evidence_unavailable", status: 409,
             extra: ["guidance": .string(error.localizedDescription), "posted_events": .int(0), "effects": .string("none")])) }
         if actWindows.isEmpty, MacScreenLock.blocksAccess() {
@@ -299,14 +290,8 @@ extension MacControl {
     func readActIdentity(_ body: [String: JSONValue], handle: String, frame: MacLookFrame, framePid: Int32, context: MacOperationContext) async
         -> MacActGate<(identityLimits: MacAXLimits, identityRead: MacAXRead, identityScoped: MacAXRead, identityPercept: MacLookPercept)> {
         let identityLimits = Self.axLimits(from: body)
-        func snapshot(_ context: MacOperationContext) -> MacAnchoredRead {
-            anchoredSnapshot(limits: identityLimits, pid: framePid, window: frame.windowIdentity, complete: frame.completeWindow, context: context)
-        }
-        var identityAnchor = snapshot(context)
-        if case .rendererUnavailable(let reason) = identityAnchor, let retry = context.actReadRetry?.take(reason, context: context) {
-            if let refusal = await macAdmissionRefusal(pid: framePid, action: "act", reading: false, context: retry) { return .refused(refusal) }
-            identityAnchor = snapshot(retry)
-        }
+        let identityAnchor = anchoredSnapshot(limits: identityLimits, pid: framePid, window: frame.windowIdentity,
+            complete: frame.completeWindow, context: context)
         let identityRead: MacAXRead
         switch identityAnchor {
         case .read(let hit):
@@ -360,10 +345,8 @@ extension MacControl {
     func resolveActTarget(entry: MacLookFrameEntry, handle: String, frame: MacLookFrame, framePid: Int32, actWindow: MacAXWindowRef,
                           identityScoped: MacAXRead, identityPercept: MacLookPercept,
                           verb: MacActVerb, context: MacOperationContext) async -> MacActGate<(live: MacLookAffordance, target: MacAXActTarget)> {
-        if let drift = MacActClosedLoop.identityDrift(
-            entry: entry,
-            live: MacActClosedLoop.liveIdentity(entry: entry, percept: identityPercept)
-        ) {
+        let live = MacActClosedLoop.liveIdentity(entry: entry, percept: identityPercept)
+        if let drift = MacActClosedLoop.identityDrift(entry: entry, live: live) {
             return .refused(injectionRefusal(
                 action: "act",
                 error: "handle_drifted",
@@ -404,19 +387,11 @@ extension MacControl {
             ))
         }
 
-        guard let live = MacActClosedLoop.liveIdentity(entry: entry, percept: identityPercept) else {
+        guard let live else {
             return .refused(injectionRefusal(action: "act", error: "handle_drifted", status: 409))
         }
         let target: MacAXActTarget
-        func resolve(_ context: MacOperationContext) -> MacAXPidResolution {
-            accessibilityActSource(context: context).resolve(path: live.path, inWindow: actWindow, readEnabled: verb != .scroll, context: context)
-        }
-        var resolution = resolve(context)
-        if case .unavailable(let reason) = resolution, let retry = context.actReadRetry?.take(reason, context: context) {
-            if let refusal = await macAdmissionRefusal(pid: framePid, action: "act", reading: false, context: retry) { return .refused(refusal) }
-            resolution = resolve(retry)
-        }
-        switch resolution {
+        switch accessibilityActSource(context: context).resolve(path: live.path, inWindow: actWindow, readEnabled: verb != .scroll, context: context) {
         case .unavailable(let detail):
             return .refused(injectionRefusal(action: "act", error: "ax_evidence_unavailable", status: 409,
                 extra: ["guidance": .string(detail), "posted_events": .int(0)]))
@@ -464,20 +439,27 @@ extension MacControl {
                 ]
             ))
         }
+        if identityPercept.affordances.contains(where: { $0.role == live.role && $0.label == live.label && $0.path != live.path }),
+           let acts = accessibilityActSource(context: context) as? SystemMacAXActSource,
+           let looks = accessibilitySource(context: context) as? SystemMacAXElementSource {
+            let seen = identityScoped.snapshot.nodes.first { $0.path == live.path }?.element.flatMap(looks.element)
+            guard let seen, let element = acts.element(target.handle), CFEqual(seen, element) else {
+                return .refused(injectionRefusal(action: "act", error: "handle_drifted", status: 409, extra: [
+                    "handle": .string(handle), "drifted_on": .string("element"), "effects": .string("none"),
+                    "guidance": .string("several controls here read the same, and the one at that place is no longer the one that handle named. "
+                        + "Nothing was acted on; call mac.look again"),
+                ]))
+            }
+        }
         return .admitted((live, target))
     }
 
-    func refreshActEntry(_ entry: MacLookFrameEntry, verb: MacActVerb, text: String?, handle: String, target: MacAXActTarget,
-                         identityPercept: MacLookPercept) -> MacActGate<(placement: MacSavePanelPlacement?, entrySecret: Bool, entry: MacLookFrameEntry)> {
-        var entry = entry
-        let placement = verb == .type && MacSavePanelPlacement.isNameField(role: target.role, label: target.title)
-            ? text.flatMap(MacSavePanelPlacement.split) : nil
-
-        guard let currentEntry = MacLookFrame.entries(from: identityPercept)[handle] else {
+    func refreshActEntry(_ entry: MacLookFrameEntry, handle: String, target: MacAXActTarget,
+                         entries: [String: MacLookFrameEntry]) -> MacActGate<(entrySecret: Bool, entry: MacLookFrameEntry)> {
+        let wasSecret = entry.secret
+        guard let entry = entries[handle] else {
             return .refused(injectionRefusal(action: "act", error: "handle_drifted", status: 409))
         }
-        let entrySecret = entry.secret || currentEntry.secret
-        entry = currentEntry
         if let reason = MacActClosedLoop.driftReason(
             expectedRole: entry.role,
             expectedLabel: entry.label,
@@ -508,6 +490,6 @@ extension MacControl {
                 ]
             ))
         }
-        return .admitted((placement, entrySecret, entry))
+        return .admitted((wasSecret || entry.secret, entry))
     }
 }

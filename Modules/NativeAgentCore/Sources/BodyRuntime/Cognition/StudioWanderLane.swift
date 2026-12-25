@@ -1,104 +1,55 @@
-import NativeAgentCore
+import DeskCore
 import Foundation
 import NativeAgentShared
-import PersistenceCore
 import SenseCore
-// Blueprint: | `StudioWanderLane.swift` | The hour's installation, material and Desk projection of its ordinary thought |
+// Blueprint: | `StudioWanderLane.swift` | Whether an hour is possible, hours taken in the user's day and when a thought last opened on each care |
 
-public enum StudioWanderLane {
-
-
-    public enum Installation: Sendable, Equatable {
-        case installed
-        case notInstalled(reason: String)
-
-        public var isInstalled: Bool { self == .installed }
+enum StudioWanderLane {
+    static func resolveInstallation(dataRoot: URL) -> Bool {
+        OwnWork.current != .off && !NativeAgentPublicSafety.shouldForceNeutralOrganism(dataRoot: dataRoot)
     }
 
-    public static let enabledDefaultsKey = "studioWanderEnabled"
+    struct Taken: Sendable {
+        let day: DateInterval
+        var today = 0
+        var hour: Date?
+        var opened: [String: Date] = [:]
 
-    public static let enabledByDefault = true
-
-    public static func resolveInstallation(
-        enabled: Bool?,
-        forcedNeutral: Bool,
-        subconsciousEnabled: Bool
-    ) -> Installation {
-        if forcedNeutral {
-            return .notInstalled(reason: "public_safe_before_onboarding")
-        }
-        guard subconsciousEnabled else {
-            return .notInstalled(reason: "subconscious_off")
-        }
-        guard enabled ?? enabledByDefault else {
-            return .notInstalled(reason: "switch_off")
-        }
-        return .installed
-    }
-
-    public struct ThoughtReading: Sendable, Equatable {
-        public let at: String
-        public let outcome: Thought.Outcome
-    }
-
-    public static func latestThought(dataRoot: URL) async throws -> ThoughtReading? {
-        guard let entry = try await Attention.thoughts(dataRoot: dataRoot).last(where: {
-            $0.thought?.through.contains("sense:hour") == true
-        }) else { return nil }
-        guard let outcome = entry.outcome?.thought else {
-            throw PersistenceCoreError.ioFailure("The hour's thought is missing its outcome: " + entry.id)
-        }
-        return ThoughtReading(at: entry.at, outcome: outcome)
-    }
-
-
-    public struct Material: Sendable, Equatable {
-        public var invitations: [String]
-        public var recentJournalTitles: [String]
-        public var cares: [String]
-
-        public init(
-            invitations: [String] = [],
-            recentJournalTitles: [String] = [],
-            cares: [String] = []
-        ) {
-            self.invitations = invitations
-            self.recentJournalTitles = recentJournalTitles
-            self.cares = cares
-        }
-
-        public var isEmpty: Bool {
-            invitations.isEmpty && cares.isEmpty
-        }
-
-        public static let bulletLimit = 8
-        public static let bulletCharacterLimit = 200
-
-        static func bullets(_ values: [String], characters: Int = bulletCharacterLimit) -> String {
-            values
-                .prefix(bulletLimit)
-                .map { "- " + String($0.prefix(characters)) }
-                .joined(separator: "\n")
+        mutating func note(_ thought: Thought, at: Date, spent: Bool) {
+            if spent, thought.isHour {
+                hour = max(hour ?? at, at)
+                if at >= day.start && at < day.end { today += 1 }
+            }
+            if let node = thought.node { opened[node] = max(opened[node] ?? at, at) }
         }
     }
 
-    public static func prompt(_ material: Material) throws -> String {
-        var sections = [try completionPolicy("wander-hour", section: "prompt")
-            + completionPolicy("wander-hour", section: "question")]
-        if material.isEmpty {
-            sections.append(try completionPolicy("wander-hour", section: "empty"))
+    static func taken(dataRoot: URL, now: Date) async throws -> Taken {
+        guard let day = Calendar.current.dateInterval(of: .day, for: now) else { throw CocoaError(.coderReadCorrupt) }
+        var taken = Taken(day: day)
+        let open = try await Attention.openBatches(on: Attention.stream, dataRoot: dataRoot)
+        var history = try await Attention.thoughtHistory(dataRoot: dataRoot, now: now)
+        let limited = OwnWork.current != .whenever
+        if limited, history.experiences.count + history.unreadable.count >= Attention.thoughtRecordLimit,
+           history.experiences.first.map({ $0.at >= NativeTimestampFormat.fractionalZulu(day.start) }) != false {
+            history = try await ExperienceStore.at(dataRoot).born(kinds: [.thought], after: day.start.addingTimeInterval(-1), limit: .max)
         }
-        if !material.cares.isEmpty {
-            sections.append(try completionPolicy("wander-hour", section: "cares") + Material.bullets(material.cares, characters: .max))
+        if limited, history.unreadable.contains(where: { row in
+            guard let at = NativeTimestampFormat.parseISO8601FractionalFirst(row.at) else { return true }
+            return at >= day.start && at < day.end
+        }) { throw CocoaError(.coderReadCorrupt) }
+        let settled = Set(history.experiences.map(\.id))
+        for experience in history.experiences where experience.outcome?.thought != .failed {
+            guard let thought = experience.thought, let at = NativeTimestampFormat.parseISO8601FractionalFirst(experience.at) else {
+                if limited { throw CocoaError(.coderReadCorrupt) }
+                continue
+            }
+            taken.note(thought, at: at, spent: experience.outcome?.thought?.isEvidence == true)
         }
-        if !material.invitations.isEmpty {
-            sections.append(try completionPolicy("wander-hour", section: "invitations") + Material.bullets(material.invitations))
+        for state in open where state.batch.deliveryID.hasPrefix("thought:") && !settled.contains(state.batch.deliveryID) {
+            let run = try MindStream.thoughtRun(state.batch)
+            taken.note(run.thought, at: run.startedAt, spent: true)
         }
-        if !material.recentJournalTitles.isEmpty {
-            sections.append(
-                try completionPolicy("wander-hour", section: "journal") + Material.bullets(material.recentJournalTitles)
-            )
-        }
-        return sections.joined(separator: "\n\n")
+        return taken
     }
 }

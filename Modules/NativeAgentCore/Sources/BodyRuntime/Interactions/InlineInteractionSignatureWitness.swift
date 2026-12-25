@@ -1,5 +1,4 @@
 import NativeAgentCore
-import CryptoKit
 import Foundation
 import NativeAgentShared
 import MindCore
@@ -13,7 +12,7 @@ extension InlineInteraction.Continuation {
         for interaction: InlineInteraction, sessionID: String,
         originRunId: String? = nil, toolCallId: String? = nil,
         toolName: String?, toolArgumentsJSON: String?, mode: Mode,
-        state: ResumeState = .waiting, resumeText: String? = nil,
+        state: ResumeState = .waiting,
         peerSurface: String, originEnvelope: TurnEnvelope?, dataRoot: URL,
         turn: Turn
     ) throws -> Self {
@@ -21,8 +20,8 @@ extension InlineInteraction.Continuation {
         var continuation = Self(
             originRunId: originRunId, toolCallId: toolCallId,
             toolName: toolName, toolArgumentsJSON: toolArgumentsJSON,
-            mode: mode, state: state, resumeRunId: "interaction-\(interaction.id)",
-            resumeText: resumeText, peerSources: steer.sources, elevatedPeerSources: steer.elevated)
+            mode: mode, state: state, resumeRunId: resumeRun(of: interaction.id),
+            peerSources: steer.sources, elevatedPeerSources: steer.elevated)
         continuation.originTurnId = turn.id
         continuation.lifeID = try DataRootLife.current(in: dataRoot)
         continuation.fileAccessCeiling = turn.fileAccessCeiling
@@ -101,8 +100,7 @@ public enum InlineInteractionSignatureWitness {
 
         private static func digest(_ value: String?) -> String {
             guard let value else { return "" }
-            return SHA256.hash(data: Data(value.utf8))
-                .map { String(format: "%02x", $0) }.joined()
+            return SHA256Hex.of(utf8: value)
         }
 
         static let version = "inline-interaction-witness/v4"

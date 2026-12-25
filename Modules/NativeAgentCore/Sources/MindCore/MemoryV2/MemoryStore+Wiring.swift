@@ -95,9 +95,7 @@ extension MemoryStore {
         guard !content.isEmpty else { return false }
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
-        if try await storage.isTombstoned(content: content) { return true }
-        guard let embedded = try await residentWriteEmbedding(content) else { return false }
-        return try await storage.matchesTombstone(content: content, embedding: embedded.vector, embeddingEpoch: embedded.epoch)
+        return try await storage.isTombstoned(content: content)
     }
 
     public func store(
@@ -134,6 +132,7 @@ extension MemoryStore {
         source: String?,
         metadata: JSONValue?,
         supersedes: [String],
+        reviewed: [String: String] = [:],
         corrects: String?,
         correctionReason: String?,
         id: String? = nil,
@@ -204,8 +203,9 @@ extension MemoryStore {
                 throw MemoryV2Error.staleSupersession("Memory to supersede is no longer active: \(id)")
             }
             return SupersedingAcceptance(
-                targetId: id, expectedContentHash: SHA256Hex.of(utf8: row.content),
-                reason: "explicit supersession", restatesOwnPast: context.restatesOwnPast(dataRoot: storage.dataRoot))
+                targetId: id, expectedContentHash: reviewed[id] ?? SHA256Hex.of(utf8: row.content),
+                reason: "explicit supersession", restatesOwnPast: context.restatesOwnPast(dataRoot: storage.dataRoot),
+                readByNight: reviewed[id] != nil)
         }
         if let corrects, !supersedes.contains(corrects) {
             guard let target = existingRows.first(where: {

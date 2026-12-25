@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentShared
 
 // Blueprint: | `DreamNight.swift` | `DreamNight`, `DreamDiaryWeeks`. |
 
@@ -72,6 +73,11 @@ public struct DreamNight: Sendable, Equatable {
 
 extension DreamEntry {
     public var night: DreamNight { DreamNight(content ?? "") }
+
+    public var nightTitle: String {
+        if let title = night.latest?.title { return title }
+        return NativeTimestampFormat.parseCalendarDay(String(date.prefix(10))).map { "The night of " + $0.formatted(.dateTime.month(.wide).day()) } ?? date
+    }
 }
 
 public enum DreamDiaryWeeks {
@@ -83,17 +89,14 @@ public enum DreamDiaryWeeks {
 
     public static func weeks(_ entries: [DreamEntry], now: Date = Date(),
                              calendar: Calendar = Calendar.autoupdatingCurrent) -> [Week] {
-        let parser = ISO8601DateFormatter()
-        parser.formatOptions = [.withFullDate]
-        parser.timeZone = calendar.timeZone
         var order: [String] = []
         var grouped: [String: [DreamEntry]] = [:]
         var titles: [String: String] = [:]
         for entry in entries {
-            let start = parser.date(from: String(entry.date.prefix(10))).map {
+            let start = NativeTimestampFormat.parseCalendarDay(String(entry.date.prefix(10)), timeZone: calendar.timeZone).map {
                 calendar.dateInterval(of: .weekOfYear, for: $0)?.start ?? $0
             }
-            let key = start.map { parser.string(from: $0) } ?? "undated"
+            let key = start.map { NativeTimestampFormat.calendarDay($0, timeZone: calendar.timeZone) } ?? "undated"
             if grouped[key] == nil {
                 order.append(key)
                 titles[key] = start.map { title(weekStart: $0, now: now, calendar: calendar) } ?? "Undated"

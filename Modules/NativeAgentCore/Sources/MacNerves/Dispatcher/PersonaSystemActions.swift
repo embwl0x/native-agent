@@ -3,7 +3,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `PersonaSystemActions.swift` | Workspace reads; the persona read's result |
+// Blueprint: | `PersonaSystemActions.swift` | Workspace reads |
 
 package enum PersonaSystemActions {
 
@@ -11,25 +11,6 @@ package enum PersonaSystemActions {
     static func dataRootURL(_ ctx: ConnectorActionContext) -> URL {
         ctx.dataRoot ?? PersistenceCore.defaultDataRoot()
     }
-
-    package static func personaUnreadable(_ error: any Error) -> JSONValue {
-        FileSystemActions.errResult("Could not read the self from mind: \(error.localizedDescription)", code: "persona_unreadable")
-    }
-
-    package static func personaReadResult(kind: String, document: String, content: String?) -> JSONValue {
-        guard let content else {
-            return FileSystemActions.errResult("\(document) is not held in mind.", code: "persona_not_found")
-        }
-        return .object([
-            "ok": .bool(true),
-            "kind": .string(kind),
-            "status": .string("ok"),
-            "content": .string(content),
-            "size_bytes": .int(Int64(content.utf8.count)),
-            "content_digest": .string(SHA256Hex.of(Data(content.utf8))),
-        ])
-    }
-
 
     static func workspaceList(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
         let workspaceRoot = workspaceRootURL(ctx)
@@ -49,25 +30,15 @@ package enum PersonaSystemActions {
                 code: "path_not_allowed")
         }
 
-        var isDir: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: resolvedTarget.path, isDirectory: &isDir)
-        if !exists {
-            return .object([
-                "ok": .bool(true),
-                "root": .string(workspaceRoot.path),
-                "status": .string("ok"),
-                "items": .array([]),
-                "count": .int(0),
-            ])
-        }
-
         let fm = FileManager.default
         let children: [URL]
         do {
             children = try fm.contentsOfDirectory(
                 at: resolvedTarget,
-                includingPropertiesForKeys: [.isDirectoryKey, .fileSizeKey],
+                includingPropertiesForKeys: [],
                 options: [])
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            children = []
         } catch {
             return .object([
                 "ok": .bool(false),
@@ -94,9 +65,7 @@ package enum PersonaSystemActions {
             entries.append(Entry(isDir: isDirectory, name: name, size: size))
         }
         entries.sort { a, b in
-            let aFile = a.isDir ? 0 : 1
-            let bFile = b.isDir ? 0 : 1
-            if aFile != bFile { return aFile < bFile }
+            if a.isDir != b.isDir { return a.isDir }
             return a.name < b.name
         }
 

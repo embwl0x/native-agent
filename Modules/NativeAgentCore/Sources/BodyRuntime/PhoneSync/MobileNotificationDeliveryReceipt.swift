@@ -25,23 +25,12 @@ public struct MobileNotificationDeliveryReceipt: Sendable {
         .unknown(sent: true, reason: "CloudKit publication accepted; signed phone receipt pending")
     }
 
-    public func deliveryFields() -> [String: JSONValue] {
-        [
-            "status": .string(status),
-            "delivery": .string("queued_to_icloud_bridge"),
-            "route": .string("cloudkit_visible_notification"),
-            "bridgeQueued": .bool(true),
-            "bridgeMessageId": .string(bridgeMessageID),
-            "eventId": .string(eventID),
-            "apnsAccepted": .bool(apnsReceipts.contains { $0.isSuccess }),
-            "apnsPushType": .string("background"),
-            "apnsSemantics": .string(
-                "Optional APNS only wakes sync. No provider configuration is required; acceptance does not prove phone receipt or display."),
-            "apnsReceipts": .array(apnsReceipts.map { $0.toJSON() }),
-            "apnsErrors": .array(apnsErrors.map(JSONValue.string)),
-            "lockScreenDisplayVerified": .bool(false),
-            "deliveryVerification": .string("device_display_unverified"),
-        ]
+    public func deliveryFields() throws -> [String: JSONValue] {
+        try NoticeDelivery(delivery: "queued_to_icloud_bridge", notificationId: eventID,
+            message: "Queued for the phone. Whether the phone received or showed it is not known yet.",
+            bridgeMessageId: bridgeMessageID, apnsAccepted: apnsReceipts.contains { $0.isSuccess },
+            apnsErrors: apnsErrors.isEmpty ? nil : apnsErrors)
+            .fields().merging(["status": .string(status)]) { own, _ in own }
     }
 }
 public struct APNSReceipt: Sendable {

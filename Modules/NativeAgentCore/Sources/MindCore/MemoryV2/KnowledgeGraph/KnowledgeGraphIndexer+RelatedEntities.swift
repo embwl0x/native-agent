@@ -31,6 +31,7 @@ extension KnowledgeGraphIndexer {
                 JOIN kg_entities e ON e.id = CASE WHEN r.from_id = s.fact_id THEN r.to_id ELSE r.from_id END
                 WHERE e.id <> ''
                   AND substr(e.id, 1, \(Self.memoryFactIDPrefix.count)) <> '\(Self.memoryFactIDPrefix)'
+                  AND e.id NOT GLOB '\(Self.memoryPersonIDPrefix)*'
                   AND COALESCE(json_extract(e.metadata_json, '$.role'), '') <> 'primary_user'
                   AND TRIM(COALESCE(e.name, '')) <> ''
                 ORDER BY e.last_seen DESC, e.name ASC

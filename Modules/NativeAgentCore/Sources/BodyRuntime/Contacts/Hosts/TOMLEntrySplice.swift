@@ -83,11 +83,11 @@ enum TOMLEntrySplice {
         -> (data: Data, replaced: Bool, removed: Bool)? {
         let text = try readable(data)
         let block = try range(of: name, in: text)
-        let body = entryTOML.hasSuffix("\n") ? entryTOML : entryTOML + "\n"
+        let body = entryTOML.utf8.last == 10 ? entryTOML : entryTOML + "\n"
         if let block {
             return (Data((text.replacingCharacters(in: block, with: body)).utf8), true, false)
         }
-        let separator = text.isEmpty || text.hasSuffix("\n") ? "" : "\n"
+        let separator = text.isEmpty || text.utf8.last == 10 ? "" : "\n"
         return (Data((text + separator + body).utf8), false, false)
     }
 
@@ -133,7 +133,7 @@ enum TOMLEntrySplice {
         var blocks = 0
         var section = ""
         while cursor < text.endIndex {
-            let lineEnd = text[cursor...].firstIndex(of: "\n").map { text.index(after: $0) } ?? text.endIndex
+            let lineEnd = text[cursor...].firstIndex(where: { $0 == "\n" || $0 == "\r\n" }).map { text.index(after: $0) } ?? text.endIndex
             let line = text[cursor..<lineEnd].trimmingCharacters(in: .whitespacesAndNewlines)
             if let line = try tableHeader(in: line) {
                 guard !line.contains("\\") else { throw AgentHostConfigWriter.Failure.unparsable(

@@ -4,23 +4,32 @@ import Accessibility
 import NativeAgentShared
 // Blueprint: | `KnowledgeGraphView.swift` | Device-local graph pages, held queries and revision-bound collection/item reads |
 
-struct KGEntityResponse: Decodable, Equatable, Sendable {
-    var entities: [KGEntity]
-    var edges: [KnowledgeGraphEdgeWireSnapshot]
-    var total: Int
+struct KGEntityResponse: Equatable, Sendable {
+    let entities: [KGEntity]
+    let edges: [KnowledgeGraphEdgeWireSnapshot]
+    let total: Int
+    private let digest: String
+    private let positions: [String: Int]
 
-    private enum CodingKeys: String, CodingKey {
-        case entities, edges
-        case totalEntities = "total_entities"
+    init(_ data: Data) throws {
+        struct Graph: Decodable {
+            let entities: [KGEntity]
+            let edges: [KnowledgeGraphEdgeWireSnapshot]
+            let total_entities: Int
+        }
+        let graph = try JSONDecoder().decode(Graph.self, from: data)
+        entities = graph.entities
+        edges = graph.edges
+        total = graph.total_entities
+        digest = SHA256Hex.of(data)
+        positions = Dictionary(graph.entities.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
     }
 
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
+    static func == (lhs: Self, rhs: Self) -> Bool { lhs.digest == rhs.digest }
 
-        entities = try container.decode([KGEntity].self, forKey: .entities)
-        edges = try container.decode([KnowledgeGraphEdgeWireSnapshot].self, forKey: .edges)
-        total = try container.decode(Int.self, forKey: .totalEntities)
-    }
+    func entity(_ id: String) -> KGEntity? { positions[id].map { entities[$0] } }
+
+    func revision(query: String) -> String { SHA256Hex.of(utf8: digest + query) }
 }
 
 struct KGEntity: Decodable, Identifiable, Equatable, Sendable {
@@ -105,10 +114,10 @@ private struct PhoneGraphReading {
               request.expectedCall?.action == "phone.graph.summary",
               case .string(let id)? = request.expectedCall?.args["id"],
               request.key == "summary/" + id,
-              let entity = snapshot.entities.first(where: { $0.id == id }), let summary = entity.summary else {
+              let entity = snapshot.entity(id), let summary = entity.summary else {
             throw PartCallError(code: "graph_summary_unavailable", message: "This received graph does not contain the requested summary.")
         }
-        let revision = try await Self.revision(snapshot, query: query)
+        let revision = snapshot.revision(query: query)
         if let expected = request.revision, expected != revision {
             throw PartCallError(code: "document_changed", message: "The received graph changed. Reopen the summary to read its current value.")
         }
@@ -126,15 +135,16 @@ private struct PhoneGraphReading {
             }
             query = supplied.trimmingCharacters(in: .whitespacesAndNewlines)
         } else { query = baseQuery.trimmingCharacters(in: .whitespacesAndNewlines) }
-        let revision = try await revision(snapshot, query: query)
+        let revision = snapshot.revision(query: query)
         if let expected = request.revision, expected != revision {
             throw PartCallError(code: "collection_changed", message: "The received graph changed; read again from the selected entity.")
         }
         let cursor = try offset(request.cursor)
         if request.key == "entities" {
-            let entities = snapshot.entities.filter { entity in
-                query.isEmpty || ([entity.name, entity.type, entity.summary ?? ""] + (entity.aliases ?? []))
-                    .contains { $0.localizedCaseInsensitiveContains(query) }
+            let entities = query.isEmpty ? snapshot.entities : snapshot.entities.filter { entity in
+                entity.name.localizedStandardContains(query) || entity.type.localizedStandardContains(query)
+                    || entity.summary?.localizedStandardContains(query) == true
+                    || entity.aliases?.contains { $0.localizedStandardContains(query) } == true
             }
             let anchor = request.anchor.flatMap { anchor in entities.firstIndex { $0.id == anchor } }
             let start = request.cursor == nil ? anchor ?? 0 : cursor
@@ -173,7 +183,7 @@ private struct PhoneGraphReading {
             }
             id = owner
         }
-        guard let entity = snapshot.entities.first(where: { $0.id == id }) else {
+        guard let entity = snapshot.entity(id) else {
             return PartFace(sections: [.init(id: "unavailable", style: .note,
                 rows: [.init(id: id, title: "This entity is not in the received Knowledge Graph.", tone: .quiet)])])
         }
@@ -184,7 +194,8 @@ private struct PhoneGraphReading {
         let page = edges.dropFirst(cursor).prefix(256)
         let next = cursor.addingReportingOverflow(page.count)
         guard !next.overflow else { throw PartCallError(code: "graph_cursor_invalid", message: "The relationship cursor exceeds its range.") }
-        var face = try GraphCollectionFace.detail(entity: entity.graphValue, entities: snapshot.entities.map(\.graphValue),
+        let neighbors = page.compactMap { edge in snapshot.entity(edge.from == id ? edge.to : edge.from)?.graphValue }
+        var face = try GraphCollectionFace.detail(entity: entity.graphValue, entities: neighbors,
             edges: page.map { .init(from: $0.from, to: $0.to, kind: $0.kind, weight: $0.weight) }, state: .ready, page: "phone-graph")
         face.sections = face.sections.map { original in
             var section = original
@@ -225,21 +236,6 @@ private struct PhoneGraphReading {
         }
         return offset
     }
-
-    @concurrent private static func revision(_ snapshot: KGEntityResponse, query: String) async throws -> String {
-        let entities = snapshot.entities.map { entity in
-            PartFace.Value.array([.string(entity.id), .string(entity.name), .string(entity.type),
-                entity.first_seen.map(PartFace.Value.string) ?? .null, entity.last_seen.map(PartFace.Value.string) ?? .null,
-                entity.mention_count.map { .int(Int64($0)) } ?? .null,
-                entity.aliases.map { .array($0.map(PartFace.Value.string)) } ?? .null,
-                entity.summary.map(PartFace.Value.string) ?? .null])
-        }
-        let edges = snapshot.edges.map { edge in
-            PartFace.Value.array([.string(edge.from), .string(edge.to), .string(edge.kind), edge.weight.map(PartFace.Value.double) ?? .null])
-        }
-        let data = try JSONEncoder().encode(PartFace.Value.array([.array(entities), .array(edges), .int(Int64(snapshot.total)), .string(query)]))
-        return SHA256Hex.of(data)
-    }
 }
 
 private extension KGEntity {
@@ -259,7 +255,7 @@ struct KnowledgeGraphView: View {
     @State private var reading: PhoneGraphReading?
     @State private var latest = LatestRead()
     private let sync = iCloudSyncEngine.shared
-    private var owner: PhoneGraphFaceOwner { .init(query: searchText) }
+    private var owner: PhoneGraphFaceOwner { .init(query: reading?.input.query ?? "") }
     private var input: PhoneGraphInput { .init(snapshot: sync.knowledgeGraph, query: searchText, item: nil) }
 
     var body: some View {
@@ -278,7 +274,7 @@ struct KnowledgeGraphView: View {
     }
 
     private var shownFace: PartFace {
-        guard let reading, reading.input == input else {
+        guard let reading, sync.knowledgeGraph != nil else {
             return .init(sections: [.init(id: "waiting", style: .waiting,
                 rows: [.init(id: "waiting", title: sync.knowledgeGraph == nil
                     ? "Waiting for a published Knowledge Graph on this iPhone." : "Searching this iPhone's graph…", tone: .quiet)])])
@@ -291,7 +287,7 @@ struct KnowledgeGraphView: View {
     }
 
     private func read() async {
-        let input = input
+        let input = input, owner = PhoneGraphFaceOwner(query: input.query)
         guard input.snapshot != nil else { return }
         _ = await latest.read({
             let result: Result<PartFace, PartCallError>
@@ -314,11 +310,10 @@ private struct PhoneGraphItem: Hashable {
     let id: String
 
     @MainActor static func reconciled(_ selected: Self?, old: KGEntityResponse?, new: KGEntityResponse?) -> Self? {
-        guard let selected, let new, !new.entities.contains(where: { $0.id == selected.id }) else { return selected }
-        let order = old?.entities.map(\.id) ?? []
-        let position = order.firstIndex(of: selected.id)
-        let next = position.flatMap { position in order.dropFirst(position + 1).first { id in new.entities.contains { $0.id == id } } }
-        let entity = next.flatMap { id in new.entities.first { $0.id == id } } ?? new.entities.last
+        guard let selected, let new, new.entity(selected.id) == nil else { return selected }
+        let previous = old?.entities ?? []
+        let position = previous.firstIndex { $0.id == selected.id }
+        let entity = position.flatMap { index in previous.dropFirst(index + 1).lazy.compactMap { new.entity($0.id) }.first } ?? new.entities.last
         if let entity { AccessibilityNotification.Announcement(entity.name).post() }
         return entity.map { .init(id: $0.id) }
     }
@@ -335,7 +330,7 @@ private struct PhoneGraphItemPage: View {
     private var input: PhoneGraphInput { .init(snapshot: sync.knowledgeGraph, query: "", item: id) }
 
     var body: some View {
-        AlivePage(title: sync.knowledgeGraph?.entities.first { $0.id == id }?.name ?? "Graph entity") {
+        AlivePage(title: sync.knowledgeGraph?.entity(id)?.name ?? "Graph entity") {
             MobileLocalFaceRows(face: shownFace, owner: owner, session: session) { link in
                 guard case .page("phone-graph", let target)? = FaceLink(link), let target else { return }
                 selected = .init(id: target)

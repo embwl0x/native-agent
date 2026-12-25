@@ -9,7 +9,7 @@ struct DeskDeferArgs: DoorArgs {
     let until: String
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        handle = try door.string(DeskBlockedOnArgs.handleField)!
+        handle = try door.thingID(DeskBlockedOnArgs.handleField)!
         until = try door.string(Self.untilField)!
     }
 }

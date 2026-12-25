@@ -15,6 +15,9 @@ public actor LoopScheduler {
     internal var states: [String: LoopState] = [:]
     internal let dataRoot: URL
     private var running: Bool = false
+    internal var launchedAt: Date?
+    internal var toldIll: [String: LoopIllness] = [:]
+    internal var toldDeviations: [String: OrganRecord.Deviation] = [:]
 
     private let defaultFailureBackoff: LoopFailureBackoffPolicy
     private let jitter: @Sendable (ClosedRange<Double>) -> Double
@@ -28,28 +31,22 @@ public actor LoopScheduler {
     internal var persistedLastCompleted: [String: Date] = [:]
 
     internal var persistedFirstSeen: [String: Date] = [:]
-    package typealias PersistedLoopState = (
+    typealias PersistedLoopState = (
         runs: [String: Date], completions: [String: Date], firstSeen: [String: Date], fault: String?
     )
     internal var beatReading: (loaded: Bool, rings: [String: [BeatSample]], unreadable: [String: (at: Date, why: String)]) = (false, [:], [:])
     internal var pendingBeats: [ExperienceStore.Detail] = []
-    internal var recordedBeats: [String: ExperienceStore.Detail] = [:]
+    internal var recordedBeats: [String: (outcome: OrganPulse.Outcome, detail: ExperienceStore.Detail)] = [:]
     internal var beatWrite: Task<Void, Never>?
 
     internal var persistedStateFault: String?
     static let loopStateReceiptId = "loop_state"
     internal var persistedStateLoaded = false
-    internal var persistedStateLoad: Task<PersistedLoopState, Never>?
-    internal var persistedStateWrite: Task<Void, Never>?
     public static let healthCheckpointInterval: TimeInterval = 60
     internal let durableFlushImmediateInterval: TimeInterval
     internal var lastDurableFlushAt: Date?
     private var overdueStartupSlots = 0
 
-    internal var failureOutcome: (@Sendable (_ loopId: String, _ error: String) async -> Void)?
-    internal var failureRecoveryPush:
-        (@Sendable (_ loopId: String, _ healthyAt: Date) async -> Bool)?
-    internal var failureRecoveryProbePending: Set<String> = []
     internal var consecutiveFailures: [String: Int] = [:]
     internal var lastFailureReceipt: LastFailureReceipt?
     public init(
@@ -110,18 +107,6 @@ public actor LoopScheduler {
         return min(remaining, period)
     }
 
-    public func setFailureOutcome(
-        _ outcome: (@Sendable (_ loopId: String, _ error: String) async -> Void)?
-    ) {
-        self.failureOutcome = outcome
-    }
-
-    public func setFailureRecoveryPush(
-        _ push: (@Sendable (_ loopId: String, _ healthyAt: Date) async -> Bool)?
-    ) {
-        self.failureRecoveryPush = push
-    }
-
     func register(_ loop: any LoopRunner, wake: @escaping @Sendable () async -> Void) async {
         let id = loop.loopId
         await loadPersistedStateIfNeeded()
@@ -145,12 +130,6 @@ public actor LoopScheduler {
         }
         let reg = Registration(loop: loop, registrationId: UUID(), wake: wake)
         loops[id] = reg
-        failureRecoveryProbePending.insert(id)
-        if let healthyAt = persistedLastCompleted[id],
-           let recovery = failureRecoveryPush,
-           await recovery(id, healthyAt) {
-            failureRecoveryProbePending.remove(id)
-        }
         if states[id] == nil {
             states[id] = LoopState(loopId: id)
         }
@@ -168,11 +147,11 @@ public actor LoopScheduler {
         loops.removeValue(forKey: loopId)
         states.removeValue(forKey: loopId)
         consecutiveFailures.removeValue(forKey: loopId)
-        failureRecoveryProbePending.remove(loopId)
     }
 
     public func start() async {
         await loadPersistedStateIfNeeded()
+        if !running { launchedAt = Date() }
         running = true
         overdueStartupSlots = 0
         for (_, reg) in loops {
@@ -182,6 +161,7 @@ public actor LoopScheduler {
 
     public func stop() async {
         running = false
+        launchedAt = nil
         for (_, t) in tasks {
             t.cancel()
         }
@@ -194,7 +174,7 @@ public actor LoopScheduler {
 
     public func allLoopStates(only id: String? = nil) async -> [LoopState] {
         if let id { return states[id].map { [withDurableCompletion($0)] } ?? [] }
-        return states.values.map(withDurableCompletion).sorted { $0.loopId < $1.loopId }
+        return states.values.map(withDurableCompletion)
     }
 
     private func withDurableCompletion(_ state: LoopState) -> LoopState {
@@ -210,20 +190,11 @@ public actor LoopScheduler {
         loopId: String,
         at requestedNow: Date? = nil
     ) async -> Date? {
-        guard let registration = loops[loopId] else { return nil }
+        guard loops[loopId] != nil else { return nil }
         let now = requestedNow ?? Date()
-        guard let lastTickAt = states[loopId]?.lastTickAt else { return now }
+        guard let state = states[loopId], let lastTickAt = state.lastTickAt else { return now }
         let streak = consecutiveFailures[loopId] ?? 0
-        let spacing: TimeInterval
-        if streak > 0 {
-            let policy = defaultFailureBackoff
-            spacing = max(
-                Self.minimumTickSpacing,
-                policy.delay(forConsecutiveFailures: streak, jitter: jitter)
-            )
-        } else {
-            spacing = Self.minimumTickSpacing
-        }
+        let spacing = max(Self.minimumTickSpacing, defaultFailureBackoff.delay(forConsecutiveFailures: streak, jitter: jitter))
         let eligible = lastTickAt.addingTimeInterval(spacing)
         return eligible > now ? eligible : now
     }
@@ -305,6 +276,7 @@ public actor LoopScheduler {
         if var st = states[id] {
             st.nextTickAt = now.addingTimeInterval(delay)
             states[id] = st
+            if toldIll[id]?.late == true { tellHealth(now) }
         }
         return delay
     }

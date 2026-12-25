@@ -1,5 +1,4 @@
 import NativeAgentShared
-import CryptoKit
 import Foundation
 // Blueprint: | `NativeAgentSecretRedactor.swift` | Canonical credential recognition and redaction. |
 
@@ -18,8 +17,7 @@ public enum NativeAgentSecretRedactor {
     }
 
     static func digestReplacement(_ kind: String, _ value: String) -> String {
-        let digest = SHA256.hash(data: Data(value.utf8))
-            .map { String(format: "%02x", $0) }.joined().prefix(12)
+        let digest = SHA256Hex.of(utf8: value).prefix(12)
         return "[REDACTED_\(kind):\(digest)]"
     }
 
@@ -73,38 +71,14 @@ public enum NativeAgentSecretRedactor {
         if trimmed.hasPrefix("sk-") && length > 20 { return true }
         if trimmed.hasPrefix("ghp_") && length > 20 { return true }
         if trimmed.hasPrefix("xoxb-") && length > 20 { return true }
-        let trimmedRange = NSRange(location: 0, length: (trimmed as NSString).length)
-        if auditTokens.firstMatch(in: trimmed, range: trimmedRange) != nil { return true }
-        if containsValidJWT(in: trimmed) { return true }
+        if auditTokens.matches(trimmed) { return true }
         return false
     }
 
-    private static func containsValidJWT(in value: String) -> Bool {
-        guard value.utf8.contains(46) else { return false }
-        let fullRange = NSRange(location: 0, length: (value as NSString).length)
-        for match in auditJWT.matches(in: value, range: fullRange) {
-            let candidate = (value as NSString).substring(with: match.range)
-            let parts = candidate.split(separator: ".", omittingEmptySubsequences: false)
-            guard parts.count == 3,
-                  let header = decodeBase64URLJSON(parts[0]),
-                  decodeBase64URLJSON(parts[1]) != nil else {
-                continue
-            }
-            if header["alg"] != nil || header["typ"] != nil {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static let auditTokens = expression(#"\b(?:sk-[A-Za-z0-9_\-]{10,}|ghp_[A-Za-z0-9_]{10,}|xoxb-[A-Za-z0-9_\-]{10,})"#)
-    private static let auditJWT = expression(
-        #"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"#)
-
-    private static func expression(_ pattern: String) -> NSRegularExpression {
-        do { return try NSRegularExpression(pattern: pattern) }
-        catch { preconditionFailure("Invalid credential recognition pattern: \(error)") }
-    }
+    private static let auditTokens = SecretPatterns([
+        .init("AUDIT_TOKEN", #"\b(?:sk-[A-Za-z0-9_\-]{10,}|ghp_[A-Za-z0-9_]{10,}|xoxb-[A-Za-z0-9_\-]{10,})"#, signs: [["sk-", "ghp_", "xoxb-"]], options: []),
+        .init("JWT", #"(?<![A-Za-z0-9_-])e[wy][A-Za-z0-9_-]{6,}\.e[wy][A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"#, signs: [[".ey", ".ew"]], options: []),
+    ])
 
     public struct FaceInput: Sendable {
         public let value: JSONValue
@@ -219,21 +193,5 @@ public enum NativeAgentSecretRedactor {
 
     private struct PartFaceInputError: LocalizedError {
         var errorDescription: String? { "part.call input is a JSON object of at most 4 MiB." }
-    }
-
-    private static func decodeBase64URLJSON(_ segment: Substring) -> [String: Any]? {
-        var encoded = String(segment)
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = encoded.utf8.count % 4
-        if remainder != 0 {
-            encoded += String(repeating: "=", count: 4 - remainder)
-        }
-        guard let data = Data(base64Encoded: encoded),
-              let object = try? JSONSerialization.jsonObject(with: data),
-              let dictionary = object as? [String: Any] else {
-            return nil
-        }
-        return dictionary
     }
 }

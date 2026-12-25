@@ -1,4 +1,3 @@
-import Darwin
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
@@ -6,100 +5,51 @@ import PersistenceCore
 // Blueprint: | `BackgroundWorkLease.swift` | `BackgroundWorkLease` actor; persisted window claims and release of the holder’s newest unused claim |
 
 public actor BackgroundWorkLease {
-    private let path: URL
+    private struct Unreadable: Error {}
+    private let claims: Kept<[JSONValue]>
 
     public init(dataRoot: URL) {
-        self.path = dataRoot.appendingPathComponent("background_lease.json")
+        claims = .at(dataRoot.appendingPathComponent("background_lease.json"), empty: [], form: KeptForm(encode: {
+            try JSONValue.object(["claims": .array($0)]).serializedData(pretty: true)
+        }, decode: {
+            guard case .array(let rows)? = try JSONValue.parse($0).objectValue?["claims"],
+                  rows.allSatisfy({ Self.window($0)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false }) else {
+                throw Unreadable()
+            }
+            return rows
+        }))
     }
+
+    private static func window(_ claim: JSONValue) -> String? { claim.objectValue?["window"]?.stringValue }
 
     public func tryAcquire(holder: String, window: String) async -> Bool {
         let holder = holder.trimmingCharacters(in: .whitespacesAndNewlines)
         let window = window.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !holder.isEmpty, !window.isEmpty else { return false }
-        return (try? await DurableFiles.withFileLock(path) { () async throws -> Bool in
-            var claims: [JSONValue] = []
-            if FileManager.default.fileExists(atPath: path.path) {
-                let data = try Data(contentsOf: path)
-                let current = try JSONValue.parse(data)
-                guard case .object(let obj) = current else {
-                    throw NSError(domain: "BackgroundWorkLease", code: 1)
-                }
-                if case .array(let rows)? = obj["claims"] {
-                    guard rows.allSatisfy({ row in
-                        guard case .object(let claim) = row,
-                              case .string(let claimedWindow)? = claim["window"],
-                              !claimedWindow.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                            return false
-                        }
-                        return true
-                    }) else {
-                        throw NSError(domain: "BackgroundWorkLease", code: 3)
-                    }
-                    claims = rows
-                } else {
-                    throw NSError(domain: "BackgroundWorkLease", code: 2)
-                }
-            }
-            let alreadyClaimed = claims.contains { row in
-                guard case .object(let claim) = row,
-                      case .string(let claimedWindow)? = claim["window"] else { return false }
-                return claimedWindow == window
-            }
-            if alreadyClaimed {
-                return false
-            }
-            let stamp = NativeTimestampFormat.plainZulu(Date())
-            let claim: JSONValue = .object([
+        return (try? claims.edit { claims -> Bool in
+            guard !claims.contains(where: { Self.window($0) == window }) else { return false }
+            claims.append(.object([
                 "window": .string(window),
                 "holder": .string(holder),
-                "acquiredAt": .string(stamp),
-            ])
-            claims.append(claim)
+                "acquiredAt": .string(NativeTimestampFormat.plainZulu(Date())),
+            ]))
             claims = Array(claims.suffix(32))
-            try await DurableFiles.writeJSON(.object(["claims": .array(claims)]), to: path)
-            guard Self.flushDirectory(path.deletingLastPathComponent()) else {
-                throw NSError(domain: "BackgroundWorkLease", code: 4)
-            }
             return true
         }) ?? false
     }
 
     public func claim(window: String) async throws -> (holder: String, acquiredAt: String)? {
-        try await DurableFiles.withFileLock(path) { () async throws -> (holder: String, acquiredAt: String)? in
-            guard FileManager.default.fileExists(atPath: path.path) else { return nil }
-            guard case .object(let object) = try JSONValue.parse(Data(contentsOf: path)), case .array(let claims)? = object["claims"] else {
-                throw NSError(domain: "BackgroundWorkLease", code: 2)
-            }
-            for case .object(let claim) in claims.reversed() where claim["window"] == .string(window) {
-                guard case .string(let holder)? = claim["holder"], case .string(let acquiredAt)? = claim["acquiredAt"] else {
-                    throw NSError(domain: "BackgroundWorkLease", code: 5)
-                }
-                return (holder, acquiredAt)
-            }
-            return nil
-        }
+        guard let claim = try claims.read().last(where: { Self.window($0) == window })?.objectValue else { return nil }
+        guard let holder = claim["holder"]?.stringValue, let acquiredAt = claim["acquiredAt"]?.stringValue else { throw Unreadable() }
+        return (holder, acquiredAt)
     }
 
     public func releaseUnused(holder: String, window: String) async -> Bool {
-        (try? await DurableFiles.withFileLock(path) { () async throws -> Bool in
-            guard FileManager.default.fileExists(atPath: path.path),
-                  case .object(let object) = try JSONValue.parse(Data(contentsOf: path)),
-                  case .array(var claims)? = object["claims"],
-                  let last = claims.last,
-                  case .object(let claim) = last,
-                  case .string(let claimedWindow)? = claim["window"],
-                  case .string(let claimedHolder)? = claim["holder"],
-                  claimedWindow == window, claimedHolder == holder else { return false }
+        (try? claims.edit { claims -> Bool in
+            guard let last = claims.last, Self.window(last) == window,
+                  last.objectValue?["holder"]?.stringValue == holder else { return false }
             claims.removeLast()
-            try await DurableFiles.writeJSON(.object(["claims": .array(claims)]), to: path)
-            return Self.flushDirectory(path.deletingLastPathComponent())
+            return true
         }) ?? false
-    }
-
-    private static func flushDirectory(_ path: URL) -> Bool {
-        let fd = unsafe Darwin.open(path.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-        guard fd >= 0 else { return false }
-        defer { Darwin.close(fd) }
-        return Darwin.fsync(fd) == 0
     }
 }

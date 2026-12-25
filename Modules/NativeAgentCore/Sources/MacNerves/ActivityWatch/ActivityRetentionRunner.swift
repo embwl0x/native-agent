@@ -5,13 +5,18 @@ import PersistenceCore
 public struct ActivityRetentionRunner: Sendable {
     public static let defaultInterval: TimeInterval = 6 * 3600
 
-    public let stateURL: URL
-    private struct Cadence: Codable {
+    private struct Cadence: Codable, Sendable, Equatable {
         let last_run_at: Double
     }
+    private let saved: Kept<Cadence?>
 
     public init(dataRoot: URL) {
-        self.stateURL = ActivityWatchPaths.retentionStateURL(dataRoot: dataRoot)
+        let url = ActivityWatchPaths.retentionStateURL(dataRoot: dataRoot)
+        saved = .at(url, empty: nil, form: .json([.sortedKeys]) { cadence in
+            guard cadence?.last_run_at.isFinite == true else {
+                throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+            }
+        })
     }
 
     public func nextRunDelay(now: Double = Date().timeIntervalSince1970) throws -> TimeInterval {
@@ -20,43 +25,20 @@ public struct ActivityRetentionRunner: Sendable {
         return last + Self.defaultInterval - now
     }
 
-    public func lastRunAt() throws -> Double? {
-        let attributes: [FileAttributeKey: Any]
-        do { attributes = try FileManager.default.attributesOfItem(atPath: stateURL.path) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
-        catch CocoaError.fileNoSuchFile { return nil }
-        guard attributes[.type] as? FileAttributeType == .typeRegular else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: stateURL.path])
-        }
-        let data = try Data(contentsOf: stateURL)
-        let stamp = try JSONDecoder().decode(Cadence.self, from: data).last_run_at
-        guard stamp.isFinite else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: stateURL.path])
-        }
-        return stamp
-    }
-
-    public func isDue(now: Double) throws -> Bool {
-        guard let last = try lastRunAt() else { return true }
-        if last > now { return true }
-        return now - last >= Self.defaultInterval
-    }
+    public func lastRunAt() throws -> Double? { try saved.read()?.last_run_at }
 
     @concurrent public func runIfDue(
         store: ActivitySpanStore,
         policy: ActivityPolicy,
         now: Double = Date().timeIntervalSince1970
     ) async throws {
-        guard try isDue(now: now) else { return }
+        guard try nextRunDelay(now: now) == 0 else { return }
         let retention = Double(max(1, policy.retentionDays)) * 86_400
         try await store.prune(olderThan: retention, now: now)
         try recordRun(at: now)
     }
 
     public func recordRun(at timestamp: Double) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(Cadence(last_run_at: timestamp))
-        try DurableFiles.writeDataAtomicDurable(data, to: stateURL)
+        try saved.edit { $0 = Cadence(last_run_at: timestamp) }
     }
 }

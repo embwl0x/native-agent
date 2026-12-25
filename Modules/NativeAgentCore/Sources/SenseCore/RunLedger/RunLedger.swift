@@ -48,30 +48,19 @@ public enum RunLedger {
             do {
                 try await DurableFiles.withFileLock(path) {
                     var rows = try Self.readLedger(at: path)?.rows ?? []
-                    _ = try Self.checkedRecords(in: [finalRow])
+                    _ = try JSONDecoder().decode(RunRecord.self, from: finalRow.serializedData(pretty: false))
                     rows.insert(finalRow, at: 0)
                     if rows.count > maxRetainedRuns {
                         rows.removeLast(rows.count - maxRetainedRuns)
                     }
                     try await DurableFiles.writeJSON(.array(rows), to: path)
                 }
-                let reference = Experience.Ref(source: "run", id: id)
-                await RepairOwed.settle(dataRoot, operation: ledgerOperation, evidence: reference).value
-                return reference
+                return Experience.Ref(source: "run", id: id)
             } catch {
-                fputs("[RunLedger] append failed (run \(id), kind \(kind)): \(error)\n", stderr)
-                await RepairOwed.owe(dataRoot, id: "run-ledger:" + id, kind: .run, operation: ledgerOperation, owner: path.path,
-                               words: "Run \(id) (\(kind), \(status)) was not recorded in the run ledger: \(error.localizedDescription). "
-                                   + "Its existing rows are untouched; repair or move aside \(path.path) and the next run records again.").value
+                nativeLog("[RunLedger] append failed (run %@, kind %@): %@", id, kind, error.localizedDescription)
                 return nil
             }
         }
-    }
-
-    static let ledgerOperation = "runs.ledger.append"
-
-    public static func records(from data: Data) throws -> [RunRecord] {
-        try checkedLedger(from: data).records
     }
 
     package static func read(dataRoot: URL, forInspection: Bool = false) throws -> [RunRecord]? {
@@ -116,11 +105,7 @@ public enum RunLedger {
         guard case .array(let rows) = try JSONDecoder().decode(JSONValue.self, from: data) else {
             throw PersistenceCoreError.ioFailure("Not a run ledger (expected an array of runs)")
         }
-        return (rows, try checkedRecords(in: rows))
-    }
-
-    private static func checkedRecords(in rows: [JSONValue]) throws -> [RunRecord] {
-        try JSONDecoder().decode([RunRecord].self, from: JSONValue.array(rows).serializedData(pretty: false))
+        return (rows, try JSONDecoder().decode([RunRecord].self, from: data))
     }
 
     static func clip(_ text: String, cap: Int) -> String {

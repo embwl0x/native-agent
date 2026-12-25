@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
@@ -28,25 +30,25 @@
 		<false/>
 	</dict>
 	<key>NSCameraUsageDescription</key>
-	<string>Take a photo to share with your agent when you accept a camera request.</string>
+	<string>Lets me take a photo from the message box, or when you say yes to my asking.</string>
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
-	<string>Share enabled place transitions and wake brief phone-presence readings when you move, even while NativeAgent is closed. Only the Location sense, if you turn it on, shares this phone's position with your Mac.</string>
+	<string>Lets me notice when you arrive at or leave the places you turned on, and wake for a moment as you move, even while I'm closed. Only the Location sense, if you turn it on, shares this phone's position with your Mac.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Save a place on this phone or share your current location when you accept a phone request.</string>
+	<string>Lets me save a place on this phone, or share where you are when you say yes to my asking.</string>
 	<key>NSMotionUsageDescription</key>
-	<string>Share motion estimates (stationary, walking, running, cycling or driving) and confidence with your paired Mac and its selected AI provider when you enable Motion.</string>
+	<string>If you turn on Motion, lets me share whether you are still, walking, running, cycling or driving, and how sure I am, with your paired Mac and the AI provider it uses.</string>
 	<key>NSFocusStatusUsageDescription</key>
-	<string>Share whether Focus is on with your paired Mac when you enable Focus.</string>
+	<string>If you turn on Focus, lets me share whether it is on with your paired Mac.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Use the microphone for hands-free talk while a talk session is active, voice notes, and dictation to your agent.</string>
+	<string>Lets me hear you while you hold the voice key or keep the line open.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Attach photos you choose to chat, or enable Photos today to share only a count of visible photos dated today with your paired Mac and its selected AI provider. Limited Access is enough for counting.</string>
+	<string>Lets me take the photos you choose for our chat. If you turn on Photos today, I share only a count of the visible photos dated today with your paired Mac and the AI provider it uses. Limited Access is enough for counting.</string>
 	<key>NSAppleMusicUsageDescription</key>
-	<string>When you enable Apple Music, share the Music app's playback state and available song title and artist with your paired Mac and its selected AI provider. No audio is shared.</string>
+	<string>If you turn on Apple Music, lets me share what the Music app is playing, with its song title and artist, with your paired Mac and the AI provider it uses. No audio is shared.</string>
 	<key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key>
 	<true/>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Recognize your words on this device during hands-free talk. Also transcribe voice notes and dictation for your agent.</string>
+	<string>Lets me turn what you say into words, on this phone.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>NSUserActivityTypes</key>

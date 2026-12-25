@@ -6,152 +6,96 @@ import PersistenceCore
 import MindCore
 import DeskCore
 import MacNerves
-// Blueprint: | `TodaySource.swift` | Read Today sources with their gaps and destinations, taking notes and their answers from one Inbox snapshot |
+// Blueprint: | `TodaySource.swift` | Read Today sources with their gaps: the user's day with what they said they'd do, what they are counting on with what ended or broke it, and the agent's own day; what waits on the user is the waiting list's own section |
 
 struct TodaySource: Sendable, Equatable {
     var input: [String: JSONValue] = [:]
     var keys: [String: JSONValue] = [:]
-    var levers: [PartFace.Row] = []
-    var keyed: [PartFace.Row] = []
-    var trials: PartFace.Section?
+    var lever: PartFace.Section?
     var owed = false
-    var approvalCount: Int?
-    var waitingCount: Int?
-    var waitingKinds: [WorkOverviewReference.Kind: Int]?
-    var phoneWaiting = false
-    var phoneKnown = false
     var unavailable: [String] = []
+    var readingSources: [String: [String]] = [:]
     var deadline: Date?
+    var matters: [String: [String]] = [:]
+    var pieces: [Piece] = []
+    var ended: [String: Ended] = [:]
 
-    static func approvals(_ engine: NativeAgentEngine) async -> Self {
+    static func day(_ engine: NativeAgentEngine) async -> Self {
+        let day = await TodayDay.read(dataRoot: engine.dataRoot)
         var source = Self()
-        do {
-            let rows = try await ApprovalInbox(root: engine.dataRoot).list(filter: .all)
-            let approvals = WorkOverviewRead.waitingApprovals(rows)
-            source.approvalCount = approvals.count
-            var answers: [String: [PartFace.Action]] = [:], answersIssue: String?
-            do { answers = try await engine.inboxAnswers() }
-            catch {
-                let issue = "Answers could not be read: " + error.localizedDescription
-                answersIssue = issue
-                source.unavailable.append(issue)
-            }
-            source.levers = approvals.map { approval in
-                let matter = approval.matter(dataRoot: engine.dataRoot)
-                return PartFace.Row(id: "approval:" + approval.id, title: matter.title,
-                    detail: answersIssue.map { TodayWords.line(matter.summary) + " · " + $0 } ?? TodayWords.line(matter.summary),
-                    tone: .attention, open: "approval:" + approval.id, actions: answers[approval.id])
-            }
-            source.owed = !approvals.isEmpty
-        } catch {
-            source.unavailable.append("Approvals source unavailable: " + error.localizedDescription)
-            source.owed = true
+        func row(_ event: DayAgenda.Occurrence) -> JSONValue {
+            let facts = event.facts
+            return .object(["key": .string("day:event:" + event.id), "title": .string(TodayWords.line(facts.title, limit: 120)),
+                "at": facts.start.map { .double($0.timeIntervalSince1970) } ?? .null, "allDay": .bool(facts.allDay),
+                "phase": .string(event.phase.rawValue), "place": facts.place.map(JSONValue.string) ?? .null])
         }
-        let pendingApprovals = source.levers.map { approval -> JSONValue in
-            let key = "ahead:" + approval.id
-            source.keys[key] = .object(["open": .string(approval.id)])
-            return .object(["key": .string(key), "title": .string(approval.title)])
-        }
-        source.input["pendingApprovals"] = .array(pendingApprovals)
+        source.deadline = [day.events?.deadline, day.reminders?.deadline].compactMap(\.self).min()
+        source.input["day"] = .object(["events": .array(day.events?.scheduled.map(row) ?? []),
+            "leading": .int(Int64(day.events?.leadingCount ?? 0)), "closed": .array(day.events?.closed.map(row) ?? []),
+            "reminders": .array(day.reminders?.rows ?? []),
+            "overdue": .int(Int64(day.reminders?.overdue ?? 0)), "readable": .bool(day.events != nil || day.reminders != nil)])
+        source.unavailable = day.gaps
         return source
     }
 
-    static func notes(_ engine: NativeAgentEngine) async -> Self {
+    static func plans(_ engine: NativeAgentEngine) async -> Self {
         var source = Self()
         let now = Date(), calendar = Calendar.autoupdatingCurrent
         do {
-            let (matters, items) = try await ForPerson.at(engine.dataRoot).inboxReading()
-            let asks = items.filter { !$0.hasLinkedApproval && $0.requiresOwnerInput }
-            let askIDs = Set(asks.map(\.id))
-            var answers: [String: [PartFace.Action]] = [:]
-            var decided: [String: (kind: String, count: Int?)] = [:]
-            var failedIDs: Set<String> = []
-            var closedDeliveryRepairs: [String: String] = [:]
-            for matter in matters {
-                if askIDs.contains(matter.id), let actions = NativeAgentEngine.inboxAnswers(for: matter) {
-                    answers[matter.id] = actions
-                }
-                if matter.face?.row?.tone == .failed { failedIDs.insert(matter.id) }
-                if matter.face?.from == "attention.delivery", let phase = matter.owes["repair"]?.phase, phase.isSettled {
-                    closedDeliveryRepairs[matter.id] = phase == .accepted ? "Delivery repaired" : "Delivery repair closed"
-                }
-                guard let kind = BodyDecidedRow.kind(of: matter) else { continue }
-                let count = matter.face?.row?.value.flatMap { Int($0) }
-                decided[matter.id] = (kind: kind, count: count.flatMap { $0 > 0 ? $0 : nil })
-            }
-            source.input["sourceStates"] = .object(["notes": .string(items.isEmpty ? "empty" : "available")])
-            let waiting = asks.map { item -> JSONValue in
-                source.keys["card:" + item.id] = .object(["open": .string("card:" + item.id)])
-                if let actions = answers[item.id] { source.keyed.append(PartFace.Row(id: "card:" + item.id, title: item.title, actions: actions)) }
-                return .object(["id": .string("card:" + item.id), "title": .string(item.title), "detail": .string(TodayWords.line(item.summary))])
-            }
-            let notes = items.filter { $0.isActivityPending && !$0.isSystemLane }.compactMap { item -> JSONValue? in
-                if let at = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(item.created_at) {
-                    let key = "inbox:" + item.id
-                    let job = item.relatedDelegationID.flatMap { $0.isEmpty ? nil : $0 }
-                    let decision = decided[item.id]
-                    let closedRepairTitle = closedDeliveryRepairs[item.id]
-                    if decision != nil, decision?.count == nil { source.unavailable.append("Decision count unreadable: " + item.id) }
-                    source.keys[key] = .object(["open": .string("card:" + item.id)])
-                    return .object(["key": .string(key), "at": .double(at.timeIntervalSince1970), "today": .bool(calendar.isDate(at, inSameDayAs: now)),
-                        "source": .string(item.source), "title": .string(closedRepairTitle ?? TodayWords.withoutIDs(TodayWords.line(item.title,limit:90))),
-                        "summary": .string(TodayWords.withoutIDs(TodayWords.firstSentence(item.summary))), "job": job.map(JSONValue.string) ?? .null,
-                        "kind": decision.map { JSONValue.string($0.kind) } ?? .null,
-                        "decisions": decision?.count.map { JSONValue.int(Int64($0)) } ?? .null,
-                        "failed": .bool(closedRepairTitle == nil && (item.severity == "critical" || failedIDs.contains(item.id)))])
-                }
-                source.unavailable.append("Note time unavailable: " + item.id)
-                return nil
-            }
-            source.input["waitingRows"] = .array(waiting)
-            source.input["notes"] = .array(notes)
-            source.owed = !waiting.isEmpty
+            source.input["plans"] = .array(try await engine.memory.todayPlans(now, calendar: calendar).map { plan in
+                let key = "plan:" + plan.id, came = plan.ended ?? plan.broke
+                if let open = [came?.open, plan.said].compactMap(\.self).first(where: PartFace.isLink) { source.keys[key] = .object(["open": .string(open)]) }
+                let waits = plan.move.flatMap { $0.lowercased() == "user" ? nil : "Waiting on " + TodayWords.line($0, limit: 60) }
+                return .object(["key": .string(key), "title": .string(TodayWords.line(plan.ended == nil ? plan.words : plan.ends, limit: 120)),
+                    "at": plan.due.map { due -> JSONValue in due.allDay ? .null : .double(due.at.timeIntervalSince1970) } ?? .null, "allDay": .bool(plan.due?.allDay == true),
+                    "dated": .bool(plan.due.map { calendar.isDate($0.at, inSameDayAs: now) } == true),
+                    "state": .string(plan.ended != nil ? "ended" : plan.broke != nil ? "broken" : "open"),
+                    "said": .string(came.map { Self.came($0, breaks: plan.ended == nil, now: now, calendar: calendar) }
+                        ?? [plan.due == nil ? waits : nil, said(plan.saidAt, now: now, calendar: calendar)].compactMap(\.self).joined(separator: " · "))])
+            })
         } catch {
-            source.input["sourceStates"] = .object(["notes": .string("unavailable")])
-            source.input["waitingRows"] = .array([])
-            source.input["notes"] = .array([])
-            source.unavailable.append("I can't read my notes right now: " + error.localizedDescription)
-            source.owed = true
+            source.input["plans"] = .array([])
+            source.unavailable.append("I can't read what you said you'd do or are counting on: " + error.localizedDescription)
         }
         return source
     }
 
+    private static func came(_ ending: MemoryEnding, breaks: Bool, now: Date, calendar: Calendar) -> String {
+        let hour = calendar.component(.hour, from: ending.at)
+        let part = hour < 12 ? "morning" : hour < 17 ? "afternoon" : hour < 21 ? "evening" : "night"
+        let style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).day().month(.wide)
+        let when = calendar.isDate(ending.at, inSameDayAs: now) ? part == "night" ? "tonight" : "this " + part
+            : calendar.isDateInYesterday(ending.at) ? "yesterday" : "on " + ending.at.formatted(style)
+        let quote = TodayWords.line(WorkOverviewRead.safe(ending.words), limit: 160)
+        let who = ending.who.map { TodayWords.line(WorkOverviewRead.safe($0), limit: 60) + ": " } ?? ""
+        let told = breaks ? "This changed \(when)" : TodayWords.capitalizedFirst(when)
+        return "\(told) · \(who)\u{201C}\(quote)\u{201D}"
+    }
+
+    private static func said(_ at: Date?, now: Date, calendar: Calendar) -> String {
+        guard let at else { return "You told me" }
+        if calendar.isDate(at, inSameDayAs: now) { return "You told me today" }
+        if calendar.isDateInYesterday(at) { return "You told me yesterday" }
+        let style = Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone)
+        let near = now.timeIntervalSince(at) < 6 * 86_400
+        return "You told me on " + at.formatted(near ? style.weekday(.wide) : style.day().month(.wide))
+    }
+
     static func waiting(_ engine: NativeAgentEngine) async -> Self {
+        let list = await engine.waiting.current().face
         var source = Self()
-        let state = await MainActor.run {
-            (standing: engine.sync.standing, waitingCount: engine.desk.ownerWaitingCount, waitingKinds: engine.desk.ownerWaitingKinds)
-        }
-        source.waitingCount = state.waitingCount
-        source.waitingKinds = state.waitingKinds
-        source.phoneKnown = state.standing != nil
-        if let phone = state.standing?.waitingLine {
-            source.levers = [PartFace.Row(id: "phone", title: phone, tone: .attention, open: "page:pairing")]
-            source.phoneWaiting = true
-        }
-        source.owed = source.phoneWaiting
+        source.input["waiting"] = list.facts
+        source.readingSources = list.readingSources
+        source.lever = list.section(id: "waiting-for-you", title: "Waiting for you")
+        source.owed = source.lever != nil
         return source
     }
 
     static func trials(_ engine: NativeAgentEngine) async -> Self {
         var source = Self()
         let read = Result { try TrialLevers.read(dataRoot: engine.dataRoot) }
-        source.trials = TrialLevers.section(read, now: Date())
-        return source
-    }
-
-    static func thinking(_ engine: NativeAgentEngine) async -> Self {
-        var source = Self()
-        let now = Date()
-        do {
-            let thinking = try await TurnTraceThinkingReader.shared.read(dataRoot: engine.dataRoot, now: now)
-            func counts(_ value: TurnTraceThinkingReader.Counts) -> JSONValue {
-                .object(["calls": .int(Int64(value.calls)), "turns": .int(Int64(value.turns))])
-            }
-            source.input["thinking"] = .object(["state": .string("available"),
-                "today": counts(thinking.today), "week": counts(thinking.week)])
-        } catch {
-            source.unavailable.append("I can't read my thinking right now: " + error.localizedDescription)
-            source.input["thinking"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
+        source.lever = TrialLevers.section(read, now: Date()) { expiry in
+            source.deadline = min(source.deadline ?? expiry, expiry)
         }
         return source
     }
@@ -242,28 +186,60 @@ struct TodaySource: Sendable, Equatable {
         let now = Date(), calendar = Calendar.autoupdatingCurrent
         do {
             let state = try await engine.desk.store.liveState()
+            let times: [String: OneClock.Time]
+            do { times = try await OneClock.at(engine.dataRoot).queueTimes() }
+            catch {
+                times = [:]
+                source.unavailable.append("I can’t check what’s still due. " + error.localizedDescription)
+            }
             let horizon = now.addingTimeInterval(7 * 86_400)
             let intentions = MyQueue.entries(state).compactMap { entry -> JSONValue? in
                 guard entry.step.canRun, !MyQueue.isOver(entry, at: now) else { return nil }
-                let next: Date?
-                guard let condition = entry.item.nextMove.when else { return nil }
-                switch condition {
-                case .at(let at): next = at
-                case .every: next = IntentionClock.next(entry.step, after: now)
-                default: next = nil
+                let item = entry.item
+                let cause = MyQueue.timeDeclaration(for: entry)
+                let time = times[cause?.id ?? MyQueueReady.time(item.handle)]
+                let stamp = cause?.declarationStamp ?? MyQueueReady.stamp(item)
+                let matches = time?.declarationStamp == nil || time?.declarationStamp == stamp
+                let owed = matches ? time?.owed?.min() : nil
+                var next: Date?
+                switch item.nextMove.when {
+                case .at(let at)?: next = at
+                case .every?: next = IntentionClock.next(entry.step, after: now)
+                default: next = cause?.next
                 }
-                guard let next, next >= now, next <= horizon,
-                      MyQueue.until(entry).endsAt.map({ next < $0 }) ?? true else { return nil }
-                source.deadline = min(source.deadline ?? next, next)
-                let key = "intention:" + entry.item.handle
-                return .object(["key": .string(key), "at": .double(next.timeIntervalSince1970),
-                    "time": .string(shown(next, now: now, calendar: calendar)), "words": .string(entry.step.words),
-                    "title": .string(TodayWords.spoken(entry.step.words, limit: 60))])
+                if let at = next, at < now || MyQueue.until(entry).endsAt.map({ at >= $0 }) == true { next = nil }
+                guard let date = owed ?? next, date <= horizon else { return nil }
+                if let next { source.deadline = min(source.deadline ?? next, next) }
+                let key = "intention:" + item.handle
+                var when = shown(date, now: now, calendar: calendar)
+                if owed != nil {
+                    when = "Still due " + when
+                    if let next { when += " · Next " + shown(next, now: now, calendar: calendar) }
+                }
+                return .object(["key": .string(key), "at": .double(date.timeIntervalSince1970),
+                    "time": .string(when), "title": .string(TodayWords.withoutIDs(TodayWords.spoken(entry.step.words, limit: 60)))])
             }
             source.input["intentions"] = .object(["state": .string("available"), "rows": .array(intentions)])
+            source.ended = Dictionary(state.items.compactMap { item in Ended(item).map { (item.handle, $0) } }, uniquingKeysWith: { first, _ in first })
+            var own: [JSONValue] = []
+            for item in state.items where item.isPursuit {
+                do {
+                    if let piece = try await Piece.finished(item, root: engine.dataRoot) {
+                        source.pieces.append(piece)
+                        continue
+                    }
+                } catch {
+                    source.unavailable.append("I couldn’t check the result of “" + item.plainTitle + "”. " + error.localizedDescription)
+                }
+                if let row = source.own(item, dataRoot: engine.dataRoot, including: { calendar.isDate($0, inSameDayAs: now) }) {
+                    own.append(row)
+                }
+            }
+            source.input["own"] = .array(own)
         } catch {
             source.unavailable.append("I can't read my intentions right now: " + error.localizedDescription)
             source.input["intentions"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)])
+            source.input["own"] = .array([])
         }
         return source
     }

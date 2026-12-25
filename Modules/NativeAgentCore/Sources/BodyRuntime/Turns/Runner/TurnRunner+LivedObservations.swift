@@ -10,24 +10,17 @@ import MindCore
 // Blueprint: | `TurnRunner+LivedObservations.swift` | `TurnRunner`; Explicit provenance and bounded cognitive events |
 
 extension TurnRunner {
-    static func afterTurnOrigin(in rows: [JSONValue], sessionId: String, runId: String) throws -> AfterTurnOrigin? {
-        let matches = rows.compactMap { value -> AfterTurnOrigin? in
-            guard case .object(let row) = value,
-                  row["role"] == .string("user"), row["runId"] == .string(runId),
-                  case .string(let id)? = row["id"], !id.isEmpty,
-                  case .string(let content)? = row["content"] else { return nil }
-            let at: Date?
-            if case .string(let timestamp)? = row["createdAt"] {
-                at = NativeTimestampFormat.parseISO8601FractionalFirst(timestamp)
-            } else { at = nil }
-            return AfterTurnOrigin(sessionId: sessionId, runId: runId,
-                messageId: id, occurredAt: at, userMessage: content,
-                attribution: .recorded(in: JSONValue.objectOrEmpty(row["metadata"])))
-        }
-        guard matches.count <= 1 else {
+    static func incomingUser(in rows: [HistoryChatMessage], sessionId: String, runId: String) throws
+        -> (row: HistoryChatMessage?, origin: AfterTurnOrigin?) {
+        var matches = rows.lazy.filter { SentTurnContext.matches($0, runID: runId, userMessageID: nil) }.makeIterator()
+        guard let row = matches.next() else { return (nil, nil) }
+        guard matches.next() == nil else {
             throw ChatOrchestrationError.underlying("incoming turn identity is ambiguous")
         }
-        return matches.first
+        guard row.row.hasWords, let id = row.savedMessageID else { return (row, nil) }
+        return (row, AfterTurnOrigin(sessionId: sessionId, runId: runId,
+            messageId: id, occurredAt: row.recordedDate, userMessage: row.content,
+            attribution: .recorded(in: row.facts)))
     }
 
     func observeCognitiveMessage(
@@ -39,14 +32,14 @@ extension TurnRunner {
         createdAt: String,
         messageId: String,
         origin: ChatMessageOrigin? = nil,
-        sender: String? = nil,
+        messageMetadata: [String: JSONValue],
         recalledMemoryIds: [String] = [],
         mechanicalRow: CognitiveMechanicalRowKind? = nil
     ) async {
         guard let cognitiveRuntime, let event = Self.cognitiveMessageEvent(
             sessionId: sessionId, role: role, content: content, runId: runId, source: source,
             occurredAt: NativeTimestampFormat.parseISO8601FractionalFirst(createdAt) ?? clock(),
-            messageId: messageId, origin: origin, sender: sender, recalledMemoryIds: recalledMemoryIds,
+            messageId: messageId, origin: origin, messageMetadata: messageMetadata, recalledMemoryIds: recalledMemoryIds,
             mechanicalRow: mechanicalRow, providerLifecycleObserverInstalled: providerLifecycleObserverInstalled
         ) else { return }
         await cognitiveRuntime.observe(event)
@@ -55,14 +48,11 @@ extension TurnRunner {
     public static func savedUserRowEvent(dataRoot: URL, sessionId: String, messageId: String) async -> CognitiveEvent? {
         guard let safeSession = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { return nil }
         let path = dataRoot.appendingPathComponent("chat/messages/\(safeSession).jsonl")
-        guard let rows = try? await DurableFiles.withFileLock(path, {
-            try await DurableFiles.readJSONLReporting(path).rows
-        }) else { return nil }
-        let matches = rows.compactMap { value -> [String: JSONValue]? in
-            guard case .object(let row) = value, row["id"] == .string(messageId) else { return nil }
-            return row
+        let found = try? await DurableFiles.withFileLock(path) { () -> [String: JSONValue]? in
+            let matches = try await StandingTranscripts.saved(at: path).rows.filter { $0.savedMessageID == messageId }
+            return matches.count == 1 ? try matches[0].opened() : nil
         }
-        guard matches.count == 1, let row = matches.first,
+        guard let row = found,
               row["role"] == .string("user"), row["sessionId"] == .string(sessionId),
               case .string(let content)? = row["content"], case .string(let source)? = row["source"],
               case .string(let createdAt)? = row["createdAt"],
@@ -74,12 +64,10 @@ extension TurnRunner {
         default: return nil
         }
         var origin: ChatMessageOrigin?
-        var sender: String?
         var mechanicalRow: CognitiveMechanicalRowKind?
         switch row["metadata"] {
         case nil, .null?: break
         case .object(let metadata)?:
-            sender = TurnEnvelope.fromPersistedMetadata(metadata["envelope"])?.otherSender
             if let recorded = metadata["origin"] {
                 guard let read = try? JSONDecoder().decode(ChatMessageOriginMetadata.self, from: recorded.serializedData(pretty: false)),
                       let surface = read.surface else { return nil }
@@ -98,7 +86,7 @@ extension TurnRunner {
         }
         return cognitiveMessageEvent(
             sessionId: sessionId, role: "user", content: content, runId: runId, source: source,
-            occurredAt: occurredAt, messageId: messageId, origin: origin, sender: sender,
+            occurredAt: occurredAt, messageId: messageId, origin: origin, messageMetadata: row["metadata"]?.objectValue ?? [:],
             mechanicalRow: mechanicalRow, providerLifecycleObserverInstalled: false)
     }
 
@@ -111,19 +99,21 @@ extension TurnRunner {
         occurredAt: Date,
         messageId: String,
         origin: ChatMessageOrigin?,
-        sender: String? = nil,
+        messageMetadata: [String: JSONValue],
         recalledMemoryIds: [String] = [],
         mechanicalRow: CognitiveMechanicalRowKind?,
         providerLifecycleObserverInstalled: Bool
     ) -> CognitiveEvent? {
         let normalizedRole = role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let author = normalizedRole == "user" ? MessageAttribution.recorded(in: messageMetadata) : nil
+        let sender = normalizedRole == "user" && author == nil ? TurnEnvelope.fromPersistedMetadata(messageMetadata["envelope"])?.otherSender : nil
         let kind: CognitiveEventKind
         let sourceClass: CognitiveSourceClass
         let importance: Double
         switch normalizedRole {
         case "user":
             kind = .userMessageReceived
-            sourceClass = origin == nil && sender == nil ? .userStated : .imported
+            sourceClass = author?.observationSource ?? (origin == nil && sender == nil ? .userStated : .imported)
             importance = 0.65
         case "assistant":
             if mechanicalRow == .systemRow {
@@ -161,6 +151,7 @@ extension TurnRunner {
             metadata["origin"] = .object(cognitiveOrigin)
         }
         if let runId { metadata["runId"] = .string(runId) }
+        if author != nil { metadata["attribution"] = messageMetadata["attribution"] }
         if normalizedRole == "user", origin == nil, let sender { metadata[CognitiveCareProvenance.senderMetadataKey] = .string(sender) }
         if kind == .providerFailure, providerLifecycleObserverInstalled {
             metadata[CognitiveSomaticSignals.somaticOwnerMetadataKey] = .string(
@@ -251,7 +242,7 @@ extension TurnRunner {
         let status = succeeded ? "ok" : "failed"
         let words = succeeded ? resultSummary : ChatToolOutcome.failureDetail(receipt) ?? ""
         let summary = words.isEmpty ? "\(toolName) \(status)" : "\(toolName) \(status): \(words)"
-        await cognitiveRuntime.observe(CognitiveEvent(
+        await cognitiveRuntime.observeBeside(CognitiveEvent(
             id: "chat-tool:\(sessionId):\(messageId)",
             kind: succeeded ? .toolSucceeded : .toolFailed,
             subject: CognitiveSubjectReference(type: "tool", id: toolName, label: toolName),
@@ -263,15 +254,15 @@ extension TurnRunner {
         ))
     }
 
-    func observeCognitiveProgressEvent(
+    nonisolated func observeCognitiveProgressEvent(
         sessionId: String,
         runId: String?,
         surface: String,
         event: TurnStreamEvent,
+        invocationID: String?,
         turn: Turn
     ) async {
         guard let cognitiveRuntime else { return }
-        let occurredAt = clock()
         switch event {
         case .toolUse(_, let name, let input):
             let safeName = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -279,9 +270,9 @@ extension TurnRunner {
             let ranInput: [String: JSONValue] = if case .object(let fields) = input { fields } else { [:] }
             let ranTool = ToolNameAliases.ranTool(safeName, input: ranInput)
             guard !ToolCausalBoundary.hasCanonicalMotorOwner(tool: ranTool),
-                  let invocationID = turn.invocationID else { return }
+                  let invocationID else { return }
             let inputPreview = Self.compactCognitiveJSON(
-                MacInjectionArgRedaction.redactedPayload(tool: safeName, payload: input, turn: turn)
+                MacInjectionArgRedaction.redactedPayload(tool: safeName, payload: input, turn: turn.with(\.invocationID, invocationID))
             )
             var metadata: [String: JSONValue] = [
                 "sessionId": .string(sessionId),
@@ -292,12 +283,12 @@ extension TurnRunner {
                 "inputPreview": .string(inputPreview),
             ]
             if let runId { metadata["runId"] = .string(runId) }
-            await cognitiveRuntime.observe(CognitiveEvent(
+            await cognitiveRuntime.observeBeside(CognitiveEvent(
                 id: "chat-tool-start:\(invocationID)",
                 kind: .toolStarted,
                 subject: CognitiveSubjectReference(type: "tool", id: ranTool, label: ranTool),
                 sourceClass: .observed,
-                occurredAt: occurredAt,
+                occurredAt: clock(),
                 summary: inputPreview.isEmpty
                     ? "\(safeName) started"
                     : "\(safeName) started: \(inputPreview)",
@@ -321,13 +312,13 @@ extension TurnRunner {
                 kind: .providerFailure,
                 subject: CognitiveSubjectReference(type: "chat.surface", id: surface, label: surface),
                 sourceClass: .observed,
-                occurredAt: occurredAt,
+                occurredAt: clock(),
                 summary: String(safe.prefix(500)),
                 importance: 0.85,
                 metadata: metadata
             ))
 
-        case .toolResult, .unstartedStep, .delta, .final, .notice, .replyTextSettled, .writing:
+        case .toolResult, .unstartedStep, .delta, .final, .notice, .replyTextSettled, .proseKept, .shown, .writing, .thinking:
             return
         }
     }
@@ -339,7 +330,7 @@ extension TurnRunner {
 
     nonisolated private static func cognitiveDigest(_ value: String) -> String {
         let digest = SHA256.hash(data: Data(value.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined().prefix(12).description
+        return SHA256Hex.encode(digest).prefix(12).description
     }
 
 }

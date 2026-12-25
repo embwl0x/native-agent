@@ -187,14 +187,16 @@ extension PartFace {
     }
 #endif
 
-    public func text(lineLimit: Int? = nil, door: Bool = false, page: String? = nil,
-                     tableReadings: [String: TableReading] = [:], includeTableBoundaries: Bool = true) -> String {
+    private static let foldedRowsTold = 8
+
+    public func text(lineLimit: Int? = nil, door: Bool = false, page: String? = nil, item: String? = nil, overview: Bool = false,
+                     tableReadings: [String: TableReading] = [:], includeTableBoundaries: Bool = true, includeAccountBalance: Bool = false) -> String {
         let limit = max(1, lineLimit ?? (door ? 1_200 : 240))
         func bounded(_ line: String) -> String {
             let flat = line.split(whereSeparator: \.isNewline).joined(separator: " ")
             guard flat.count > limit else { return flat }
             let head = flat.prefix(limit - 1)
-            let word = head.lastIndex(of: " ").map { head[..<$0] } ?? head
+            let word = TextBoundary.words(head)
             return String(word.count > limit / 2 ? word : head) + "…"
         }
         var lines: [String] = []
@@ -249,27 +251,45 @@ extension PartFace {
                         .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
                     lines.append(contentsOf: words.map { bounded(String($0)) })
                     if block.isTableSlice { lines.append("page:desk · Open the table") }
-                } else if block.kind == "leaf", let alt = block.alt { lines.append(alt) }
+                } else if block.kind == "leaf", let words = block.leafWords {
+                    lines.append(words)
+                    if door, !block.isMade, let ref = block.ref { lines.append("In Make as " + ref + "; make.read gives what it holds.") }
+                }
                 else { lines.append(PartFace.Block.updateNote) }
                 if let footer = section.footer { lines.append(bounded(footer)) }
                 continue
             }
-            let listed = section.rows.flatMap(\.lineRows)
+            let summary = overview && door && page != nil && section.id != "actions"
+            let compact = section.folded == true && door && page != nil && section.id != "actions"
+            var nested = 0
+            let listed = section.rows.flatMap { row -> [Row] in
+                if summary, !compact, row.inline != true, let children = row.rows, !children.isEmpty,
+                   row.value == String(children.count), children.allSatisfy({
+                       ($0.tone == nil || $0.tone == .plain || $0.tone == .quiet || $0.tone == .done)
+                           && $0.ask == nil && $0.control == nil && $0.rows == nil && $0.expands != true && $0.running != true
+                           && $0.actions?.contains(where: { $0.unavailable != nil }) != true
+                   }) {
+                    nested += children.count
+                    return [row]
+                }
+                return row.lineRows
+            }
             func callable(_ row: Row) -> Bool { row.control != nil || row.actions?.isEmpty == false || row.ask != nil }
             func reachable(_ row: Row) -> Bool { callable(row) || row.group.contains(where: callable) }
-            let rows = section.folded != true ? listed : door ? listed.filter(reachable) : []
-            let compact = section.folded == true && door && page != nil
-            if compact, let page {
-                let quiet = listed.count - rows.count
-                lines.append((quiet == 0 ? "" : quiet == 1 ? "1 row carries nothing to call and is not listed. "
-                    : "\(quiet) rows carry nothing to call and are not listed. ")
-                    + "Rows read without their detail; app {page:\"\(page)\", item:\"\(section.id)\"} reads this section whole.")
+            let callables = section.folded != true ? listed : door ? listed.filter(reachable) : []
+            let rows = compact ? Array(callables.prefix(Self.foldedRowsTold)) : callables
+            if let page, compact || nested > 0 {
+                let count = compact ? "\(rows.count) of \(listed.count) rows without detail" : "\(nested) nested rows"
+                let whole = section.rows.flatMap(\.lineRows).map { [$0.id, $0.title, $0.detail ?? "", $0.value ?? ""].joined(separator: "\u{1f}") }
+                lines.append(count + " (" + SHA256Hex.of(utf8: whole.joined(separator: "\u{1e}")).prefix(6) + "). Read all with app {page:" + Value.string(page).text + ", item:" + Value.string(item.map { $0 + "#" + section.id } ?? section.id).text + "}")
             } else if section.folded == true, door, listed.count > rows.count {
                 let quiet = listed.count - rows.count
                 lines.append(quiet == 1 ? "1 folded row carries nothing to call and is not listed."
                     : "\(quiet) folded rows carry nothing to call and are not listed.")
             }
+            var forms: [String: Call] = [:]
             func reading(_ row: Row) -> (parts: [String], reference: String) {
+                if !includeAccountBalance, row.id.hasPrefix("plan.balance.") { return ([], "") }
                 let time = row.at.flatMap(FaceTime.short).map { $0 + " " } ?? ""
                 let value = row.value ?? row.meter.map { Self.amount($0.value) + " of " + Self.amount($0.max) }
                 var parts = [time + row.title, compact ? "" : row.detail ?? "", value ?? ""]
@@ -295,15 +315,30 @@ extension PartFace {
                 let actions = row.actions.map { "[" + $0.map { action in
                     var words = action.label + (action.doorWords.map { " (" + $0 + ")" } ?? "")
                     if let reason = action.unavailable { words += " (unavailable: " + reason + ")" }
-                    if door, let call = action.call { words += " → " + call.text }
+                    if door, let call = action.call {
+                        if summary, action.aside == true, call.args["id"] == .string(row.id) {
+                            var args = call.args
+                            args["id"] = .string("<row id>")
+                            let form = Call(call.action, args)
+                            if forms[call.action] == nil { forms[call.action] = form }
+                            words += " → " + (forms[call.action] == form ? call.action : call.text)
+                        } else { words += " → " + call.text }
+                    }
                     if door, let open = action.open { words += " → opens " + open }
                     return words
                 }.joined(separator: " | ") + "]" }
                 if !door, let actions, row.actions?.isEmpty == false { parts.append(actions) }
                 var reference = ""
                 if door, row.actions?.isEmpty == false || row.control != nil || row.open != nil {
-                    let set = row.control.map { control in ", set" + (control.call.map { " → " + $0.text + " with value" } ?? "") } ?? ""
-                    reference = " (row " + row.id + set + (row.open.map { ", opens " + $0 } ?? "") + ")"
+                    let opens = row.open.map { ", opens " + $0 } ?? ""
+                    if let call = row.control?.call, call.args.count == 1, call.args.values.first == .string(row.id) {
+                        reference = " (" + call.text + " with value" + opens + ")"
+                    } else if row.control == nil, let open = row.open, case .page(_, let item?)? = FaceLink(open), item == row.id {
+                        reference = " (opens " + open + ")"
+                    } else {
+                        let set = row.control.map { control in control.call.map { ", set → " + $0.text + " with value" } ?? ", set" } ?? ""
+                        reference = " (row " + row.id + set + opens + ")"
+                    }
                     if let actions, row.actions?.isEmpty == false { reference += " " + actions }
                 }
                 return (parts, reference)
@@ -321,6 +356,9 @@ extension PartFace {
                     if let page { lines.append("page:" + page + "/" + row.id) }
                 }
             }
+            if !forms.isEmpty {
+                lines.append("For actions listed on a row, use its id in " + forms.values.map(\.text).sorted().joined(separator: " · "))
+            }
             if let more = section.more {
                 lines.append("Showing \(section.rows.count)" + (more.total.map { " of \($0)" } ?? "") + "; next cursor: " + more.next)
                 if door, let read = more.read { lines.append("Read more → " + read.text + " with cursor " + more.next) }
@@ -337,7 +375,7 @@ extension PartFace {
         let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard flat.count > limit, limit > 1 else { return flat }
         let head = flat.prefix(limit - 1)
-        let word = head.lastIndex(of: " ").map { head[..<$0] } ?? head
+        let word = TextBoundary.words(head)
         return String(word) + "…"
     }
 

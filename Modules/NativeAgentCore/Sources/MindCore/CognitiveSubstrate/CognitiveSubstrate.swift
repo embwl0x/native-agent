@@ -16,7 +16,6 @@ public actor CognitiveSubstrate {
     var unsavedStages: Set<String> = []
     var persistenceRestored = false
     var forgettingInFlight = false
-    var forgettingDiscarded: [(kind: String, id: UUID)] = []
     var residentRestoreIsAuthoritative = false
     var restoreInFlight = false
     var field = ContinuityField() {
@@ -29,6 +28,7 @@ public actor CognitiveSubstrate {
     }
     var cachedTopicNovelty: (floorAt: Date, incomingAt: Date, unfamiliar: Double)?
     var careMigration: CognitiveCareMigration?
+    var careNights: [String: CareNightSettlement]?
     var careRetiredMigration: JSONValue?
     var careVectors: [UUID: (source: CareEmbeddingSource, epoch: String, vector: [Float])] = [:]
     var falsifierVectors: [UUID: (text: String, epoch: String, vector: [Float])] = [:]
@@ -167,62 +167,21 @@ public actor CognitiveSubstrate {
         landingScores = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
     }
 
-    private var dynamicsReadFailure: String?
-    private var dynamicsSettledThisLaunch = false
     var dynamics: PersonalityDynamicsConfiguration {
-        do {
-            let current = try dependencies.dynamics()
-            if dynamicsReadFailure != nil || !dynamicsSettledThisLaunch {
-                dynamicsReadFailure = nil
-                dynamicsSettledThisLaunch = true
-                RepairOwed.settle(conversationDataRoot, operation: "persona.profile.dynamics",
-                    evidence: .init(source: "memory/profile.json", id: "checked-read"))
-            }
-            return current
-        } catch {
-            let why = error.localizedDescription
-            if dynamicsReadFailure != why {
-                dynamicsReadFailure = why
-                RepairOwed.owe(conversationDataRoot, id: "profile-dynamics:" + UUID().uuidString, kind: .run,
-                    operation: "persona.profile.dynamics", owner: "memory/profile.json",
-                    words: """
-                        Personality dynamics source unavailable: \(why) Trait-dependent felt signals and voice echoes are unavailable. Fixed decay rates \
-                        remain available. \(PersonaCompiler.profileRepairInstruction)
-                        """,
-                    lever: PersonaCompiler.profileRepairAction, nextCall: PersonaCompiler.profileRepairCall)
-            }
-            return .unavailable
-        }
+        (try? dependencies.dynamics()) ?? .unavailable
     }
 
-    var userNameSettled = false
-    var careEmbeddingSettled = false
-    func oweUserNameRead(_ error: Error) {
-        userNameSettled = false
-        RepairOwed.owe(conversationDataRoot, id: "profile-name:" + UUID().uuidString, kind: .run,
-            operation: "persona.profile.name", owner: "memory/profile.json",
-            words: "The user's saved name is unavailable: \(error.localizedDescription). \(PersonaCompiler.profileRepairInstruction)",
-            lever: PersonaCompiler.profileRepairAction, nextCall: PersonaCompiler.profileRepairCall)
-    }
-
-    func oweCareEmbedding(_ error: Error) {
+    func careMeaningUnread(_ error: Error) {
         guard !(error is CancellationError) else { return }
-        careEmbeddingSettled = false
-        RepairOwed.owe(conversationDataRoot, id: "care-embedding:" + UUID().uuidString, kind: .run,
-            operation: "cognition.cares.embedding", owner: "memory/embedding",
-            words: "Care interpretation is unavailable because the resident embedder failed: \(error.localizedDescription)",
-            tap: "Repair the embedding source in Settings → Memory before interpreting these cares again.")
+        nativeLog("cognition: what a care means could not be read: %@", error.localizedDescription)
     }
 
     func checkedUserName() -> String? {
-        do {
-            let name = try dependencies.userName().trimmingCharacters(in: .whitespacesAndNewlines)
-            if !userNameSettled {
-                userNameSettled = true
-                RepairOwed.settle(conversationDataRoot, operation: "persona.profile.name", evidence: .init(source: "memory/profile.json", id: "checked-read"))
-            }
-            return name
-        } catch { oweUserNameRead(error); return nil }
+        do { return try dependencies.userName().trimmingCharacters(in: .whitespacesAndNewlines) }
+        catch {
+            nativeLog("cognition: the user's saved name could not be read: %@", error.localizedDescription)
+            return nil
+        }
     }
 
     public init(
@@ -301,6 +260,7 @@ public actor CognitiveSubstrate {
         schemaProposals.removeAll(keepingCapacity: false)
         cares.removeAll(keepingCapacity: false)
         careMigration = nil
+        careNights = nil
         careRetiredMigration = nil
         careVectors.removeAll(keepingCapacity: false)
         falsifierVectors.removeAll(keepingCapacity: false)
@@ -355,37 +315,22 @@ public actor CognitiveSubstrate {
             maintenanceCommitInFlight = true
         }
         forgettingInFlight = true
-        forgettingDiscarded.removeAll()
-        var supersededStages = unsavedStages.subtracting(["mind.self", "mind.self.read"])
         let cleared: Result<(epoch: UInt64, at: Date), Error>
         do {
-            let repairs = try await ExperienceStore.at(conversationDataRoot).projection()
-            for repair in repairs where RepairOwed.isOwed(repair)
-                && RepairDebt(repair).owner == "cognition" {
-                guard let operation = RepairDebt(repair).operation,
-                      operation.hasPrefix("cognition.persist:") else { continue }
-                let stage = String(operation.dropFirst("cognition.persist:".count))
-                if stage != "mind.self", stage != "mind.self.read", stage != "clear" { supersededStages.insert(stage) }
-            }
             let at = dependencies.now()
             cleared = .success((try await store.clear(at: at), at))
         } catch {
             cleared = .failure(error)
         }
-        return try await settle { [supersededStages] in
-            try await self.finishForgetting(cleared, supersededStages: supersededStages).get()
-        }
+        return try await NativeAgentCore.settle { try await self.finishForgetting(cleared).get() }
     }
 
-    private func finishForgetting(
-        _ cleared: Result<(epoch: UInt64, at: Date), Error>, supersededStages: Set<String>
-    ) async -> Result<String?, Error> {
+    private func finishForgetting(_ cleared: Result<(epoch: UInt64, at: Date), Error>) async -> Result<String?, Error> {
         let committed: (epoch: UInt64, at: Date)
         switch cleared {
         case .success(let result): committed = result
         case .failure(let error):
-            oweFailedClear(forgettingDiscarded, error: error)
-            forgettingDiscarded.removeAll()
+            nativeLog("cognition: a Clear failed, so everything it held is saved again: %@", error.localizedDescription)
             markDirty(at: dependencies.now())
             endForgetting()
             return .failure(error)
@@ -394,13 +339,7 @@ public actor CognitiveSubstrate {
         clearResidentState()
         mindEpoch = epoch
         mindClearedAt = clearedAt
-        for stage in supersededStages {
-            unsavedStages.remove(stage)
-            RepairOwed.settle(conversationDataRoot, operation: "cognition.persist:" + stage,
-                evidence: .init(source: "cognition/cognition.sqlite", id: "clear:mind:\(epoch)"))
-        }
-        RepairOwed.settle(conversationDataRoot, operation: "cognition.persist:clear",
-            evidence: .init(source: "cognition/cognition.sqlite", id: "clear:mind:\(epoch)"))
+        unsavedStages.formIntersection(["mind.self", "mind.self.read"])
         if configuration.persistenceEnabled {
             persistenceRestored = true
             persistenceHealth = CognitivePersistenceHealth(
@@ -423,7 +362,6 @@ public actor CognitiveSubstrate {
             selfFileDeletionError = error.localizedDescription
         }
         endForgetting()
-        forgettingDiscarded.removeAll()
         await saveResidentAfterForgetting()
         return .success(selfFileDeletionError)
     }

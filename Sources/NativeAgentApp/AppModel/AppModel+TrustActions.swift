@@ -6,7 +6,6 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import MacNerves
-import WidgetKit
 import AppIntents
 import Observation
 import SwiftUI
@@ -14,11 +13,6 @@ import MindCore
 import ProviderRouting
 import SenseCore
 // Blueprint: | `AppModel+TrustActions.swift` | `AppModel`: Trust policy, backups, approval resolution and Mac control commands |
-
-enum BackupCreationOutcome {
-    case created(BackupRecord, String)
-    case failed(String)
-}
 
 @MainActor
 extension AppModel {
@@ -62,90 +56,44 @@ extension AppModel {
         statusCause = cause?.localizedDescription
     }
 
-    @MainActor
-    @discardableResult
-    func createBackup(reason: String) async -> BackupCreationOutcome {
-        let receipt: String
-        let result: BackupCreationOutcome
-        var cause: String?
+    func backUpNow() async -> (ok: Bool, words: String, copy: LifeCopy?) {
         do {
-            let backup = try await TrustBackupPersistence.createBackup(
-                reason: reason, dataRoot: firstRunDataRoot
-            )
-            receipt = "Backup created at \(backup.createdAt): \(backup.reason)"
-            result = .created(backup, receipt)
+            let made = try await engine.copies.make(reason: "asked for")
+            statusText = made.words
+            return (true, made.words, made.copy)
         } catch {
-            receipt = UserFacingError.message(error, action: "make a backup")
-            result = .failed(receipt)
-            cause = error.localizedDescription
+            let words = UserFacingError.message(error, action: "make a copy of me")
+            recordTrustActionFailure(words, cause: error)
+            return (false, words, nil)
         }
-        await refreshBackupList(preserving: receipt, cause: cause)
-        return result
     }
 
-    @MainActor
-    @discardableResult
-    func restoreBackup(_ backup: BackupRecord) async -> TrustCenterActionOutcome {
-        let receipt: String
-        let outcome: TrustCenterActionOutcome
-        var cause: String?
-        do {
-            let result = try await TrustBackupPersistence.restoreBackup(
-                id: backup.id, dataRoot: firstRunDataRoot
-            )
-            if result.requiresRestart {
-                var spawnFailure: Error?
-                AppRelaunch.relaunchApp(terminate: AppDelegate.terminateFromRunLoop, onSpawnFailure: { spawnFailure = $0 })
-                if let spawnFailure {
-                    ModuleLog.app("[relaunch] failed to spawn relaunch helper for %@: %@", Bundle.main.bundlePath, "\(spawnFailure)")
-                    let message = """
-                        Backup \(backup.id) is validated and staged, but NativeAgent could not restart itself: \(spawnFailure.localizedDescription) The \
-                        staged restore installs when NativeAgent next opens: quit NativeAgent and open it again. Do not restore it again.
-                        """
-                    statusText = message
-                    statusCause = spawnFailure.localizedDescription
-                    return .stagedWithoutRestart(message)
-                }
-                let message = """
-                    Restore validated and staged. NativeAgent is restarting to install the backup and carry only readable current requests and consumption \
-                    evidence. A turn in progress when the backup was taken is restored as stopped; nothing from the backup runs on its own.
-                    """
-                statusText = message
-                return .saved(message)
+    func goBack(to id: String) async throws -> (restarting: Bool, words: String) {
+        switch try await engine.copies.goBack(to: id) {
+        case .preparing(let at):
+            let words = "Getting ready to go back to how the agent was \(at.formatted(date: .abbreviated, time: .shortened)). Everything stays as it is until "
+                + "a restart; Trust → Your data → Copies of me shows how far it is."
+            statusText = words
+            return (false, words)
+        case .ready(let at):
+            var spawnFailure: Error?
+            AppRelaunch.relaunchApp(terminate: AppDelegate.terminateFromRunLoop, onSpawnFailure: { spawnFailure = $0 })
+            if let spawnFailure {
+                ModuleLog.app("[relaunch] failed to spawn relaunch helper for %@: %@", Bundle.main.bundlePath, "\(spawnFailure)")
+                throw ToolFailureError("Everything is ready, but NativeAgent could not restart itself: \(spawnFailure.localizedDescription) "
+                    + "Quit NativeAgent and open it again to finish.", effects: .none, owner: "backup.restore")
             }
-            let scopes = TrustBackupPersistence.scopeNames(for: result.restored)
-            let restoredDescription = scopes.isEmpty ? "no matching data scopes" : scopes.joined(separator: ", ")
-            receipt = """
-                Restore completed at \(result.restoredAt): \"\(backup.reason)\" from \(backup.createdAt). Safety backup created first. Restored: \
-                \(restoredDescription).
-                """
-            outcome = .saved(receipt)
-        } catch {
-            receipt = "Restore failed for \"\(backup.reason)\" from \(backup.createdAt). "
-                + UserFacingError.cause(error, action: "restore that backup")
-            cause = error.localizedDescription
-            outcome = .failed(receipt)
-        }
-        await refreshBackupList(preserving: receipt, cause: cause)
-        return outcome
-    }
-
-    @MainActor
-    private func refreshBackupList(preserving receipt: String, cause: String? = nil) async {
-        do {
-            try await engine.trust.refreshBackups()
-            statusText = receipt
-            statusCause = cause
-        } catch {
-            statusText = "\(receipt) " + UserFacingError.message(error, action: "refresh the backup list")
-            statusCause = [cause, error.localizedDescription].compactMap { $0 }.joined(separator: "; ")
+            let words = "Restarting to go back to how the agent was \(at.formatted(date: .abbreviated, time: .shortened))."
+            statusText = words
+            return (true, words)
         }
     }
 
-    func resolveApproval(id: String, decision: String) async throws -> ApprovalRecord {
+    func resolveApproval(_ shown: ShownRequest, decision: String) async throws -> ApprovalRecord {
         try await engine.approvals.resolveApproval(
-            id: id, decision: decision,
+            id: shown.id, decision: decision,
             coordinator: .app(), turn: ApprovalResolutionProvenance.local(decidedBy: "mac_ui").resolvingTurn(dataRoot: engine.dataRoot)
+                .with(\.shownRequest, shown)
         )
     }
 

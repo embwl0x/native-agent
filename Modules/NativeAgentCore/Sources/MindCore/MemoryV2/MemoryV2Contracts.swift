@@ -104,23 +104,26 @@ public struct MemoryV2RecallRequest: Sendable, Codable, Equatable {
     public var topK: Int
     public var persona: String?
     public var surface: String?
-    public var requiresRelevance: Bool?
-    public var offset: Int?
+    public var after: String?
+    public var closeTogether: Bool?
+    public var past: Bool?
 
     public init(
         text: String,
         topK: Int = 10,
         persona: String? = nil,
         surface: String? = nil,
-        requiresRelevance: Bool? = nil,
-        offset: Int? = nil
+        after: String? = nil,
+        closeTogether: Bool? = nil,
+        past: Bool? = nil
     ) {
         self.text = text
         self.topK = topK
         self.persona = persona
         self.surface = surface
-        self.requiresRelevance = requiresRelevance
-        self.offset = offset
+        self.after = after
+        self.closeTogether = closeTogether
+        self.past = past
     }
 }
 
@@ -138,8 +141,7 @@ public struct MemoryV2RecallResponse: Sendable, Equatable {
     public var scored: [ScoredMemoryRecord]
     public var total: Int
     public var capped: Bool
-    public var hasMore: Bool
-    public var nextOffset: Int?
+    public var next: String?
     public var disclosureFilteredCount: Int
     public var timings: [String: Double]
     public init(
@@ -149,8 +151,7 @@ public struct MemoryV2RecallResponse: Sendable, Equatable {
         disclosureFilteredCount: Int = 0,
         timings: [String: Double] = [:],
         capped: Bool = false,
-        hasMore: Bool = false,
-        nextOffset: Int? = nil
+        next: String? = nil
     ) {
         self.hits = hits
         self.scored = scored
@@ -158,8 +159,7 @@ public struct MemoryV2RecallResponse: Sendable, Equatable {
         self.disclosureFilteredCount = disclosureFilteredCount
         self.timings = timings
         self.capped = capped
-        self.hasMore = hasMore
-        self.nextOffset = nextOffset
+        self.next = next
     }
 }
 
@@ -211,10 +211,12 @@ public struct SupersedingAcceptance: Sendable, Equatable {
     public let expectedContentHash: String
     public let reason: String
     public let restatesOwnPast: Bool
-    public init(targetId: String, expectedContentHash: String, reason: String, restatesOwnPast: Bool = false) {
+    public let readByNight: Bool
+    public init(targetId: String, expectedContentHash: String, reason: String, restatesOwnPast: Bool = false, readByNight: Bool = false) {
         self.targetId = targetId
         self.expectedContentHash = expectedContentHash
         self.reason = reason
         self.restatesOwnPast = restatesOwnPast
+        self.readByNight = readByNight
     }
 }

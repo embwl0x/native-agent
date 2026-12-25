@@ -32,14 +32,15 @@ extension LocalPIMConnectorActions {
         )
     }
 
-    public static func remindersQuery(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+    public static func remindersQuery(input: [String: JSONValue], handsBack: Bool, reach: Reach = .mind) async throws -> JSONValue {
         let actionId = "mac.reminders_query"
         let flags: (undatedOnly: Bool, includeCompleted: Bool)
         do { flags = try remindersQueryFlags(input: input) }
         catch { return error.result }
-        let start = parseInputDate(input["due_start"])
-        let end = parseInputDate(input["due_end"], periodEnd: true)
-        let split = parseInputDate(input["split_due_at"])
+        let now = Date()
+        let start = parseInputDate(input["due_start"], now: now)
+        let end = parseInputDate(input["due_end"], periodEnd: true, now: now)
+        let split = parseInputDate(input["split_due_at"], now: now)
         let undatedOnly = flags.undatedOnly
         let sort = input["sort"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "due"
         guard ["due", "changed"].contains(sort) else {
@@ -57,149 +58,115 @@ extension LocalPIMConnectorActions {
                     split.
                     """)])
         }
+        if let refusal = readRefusal(.reminder, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestReminderAccess() else {
-            return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
-        }
         let includeCompleted = flags.includeCompleted
         let query = input["query"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let listName = input["list_name"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let calendars = filteredCalendars(store.calendars(for: .reminder), matching: listName)
+        let calendars: [EKCalendar]?
+        if let listName, !listName.isEmpty {
+            calendars = store.calendars(for: .reminder).filter { $0.title.localizedStandardContains(listName) }
+        } else { calendars = nil }
         let offset = try ConnectorActions.connectorInputInt(input["offset"], default: 0, min: 0)
-        let limit = try ConnectorActions.connectorInputInt(input["limit"], default: 20, min: 1, max: 200)
-        let access = reminderAuthorizationState()
-        let timeZone = TimeZone.current.identifier
-        let response = ReminderReadResult<JSONValue>()
-        let finish: @Sendable (JSONValue) -> Void = { value in
+        let limit = reach.rows(try input["limit"].map { try ConnectorActions.connectorInputInt($0, default: 20) }, usual: 20, most: 200)
+        let response = ReminderReadResult<RemindersAnswer?>()
+        let finish: @Sendable (RemindersAnswer?) -> Void = { value in
             Task { @MainActor in response.value = value; response.done.resume() }
         }
         store.fetchReminders(in: calendars, incompleteOnly: false) { reminders in
             guard let reminders else {
-                finish(.object(["status": .string("failed"), "effects": .string("none"), "actionId": .string(actionId),
-                    "reason": .string("Reminders read is unavailable.")]))
+                finish(nil)
                 return
             }
-            let matchingAny = reminders.filter { reminder in
-                if let listName, !listName.isEmpty, !reminder.calendar.title.localizedCaseInsensitiveContains(listName) { return false }
-                if !query.isEmpty && !(reminder.title ?? "").localizedCaseInsensitiveContains(query)
-                    && !(reminder.notes ?? "").localizedCaseInsensitiveContains(query) { return false }
-                let due = reminderDueDate(reminder)
-                if undatedOnly { return due == nil }
+            typealias Row = (item: EKReminder, due: Time?)
+            var matching: [Row] = []
+            var completedHidden = 0
+            for reminder in reminders {
+                if !query.isEmpty && !(reminder.title ?? "").localizedStandardContains(query)
+                    && !(reminder.notes ?? "").localizedStandardContains(query) { continue }
+                lazy var due = reminderDue(reminder)
+                if undatedOnly && due != nil { continue }
                 if start != nil || end != nil {
-                    guard let due else { return false }
-                    if let start, due < start { return false }
-                    if let end, due >= end { return false }
+                    guard let date = due?.at else { continue }
+                    if let start, date < start { continue }
+                    if let end, date >= end { continue }
                 }
-                return true
-            }.sorted {
+                if !includeCompleted && reminder.isCompleted { completedHidden += 1; continue }
+                matching.append((reminder, due))
+            }
+            matching.sort {
                 if sort == "changed" {
-                    let left = $0.lastModifiedDate ?? $0.creationDate ?? .distantPast
-                    let right = $1.lastModifiedDate ?? $1.creationDate ?? .distantPast
-                    return left == right ? $0.calendarItemIdentifier < $1.calendarItemIdentifier : left > right
+                    let left = $0.item.lastModifiedDate ?? $0.item.creationDate ?? .distantPast
+                    let right = $1.item.lastModifiedDate ?? $1.item.creationDate ?? .distantPast
+                    return left == right ? $0.item.calendarItemIdentifier < $1.item.calendarItemIdentifier : left > right
                 }
-                let left = reminderDueDate($0) ?? .distantFuture
-                let right = reminderDueDate($1) ?? .distantFuture
-                return left == right ? $0.calendarItemIdentifier < $1.calendarItemIdentifier : left < right
+                let left = $0.due?.at ?? .distantFuture
+                let right = $1.due?.at ?? .distantFuture
+                return left == right ? $0.item.calendarItemIdentifier < $1.item.calendarItemIdentifier : left < right
             }
-            let matching = includeCompleted ? matchingAny : matchingAny.filter { !$0.isCompleted }
-            let completedHidden = matchingAny.count - matching.count
-            func page(_ reminders: [EKReminder]) -> [String: JSONValue] {
-                let rows = reminders.dropFirst(offset).prefix(limit).map { Self.reminderJSON($0) }
+            func page(_ reminders: [Row]) -> RemindersAnswer.Page {
+                let rows = reminders.dropFirst(offset).prefix(limit).map { PIMReminder($0.item, due: $0.due, now: now, notesLimit: 300) }
                 let next = offset + rows.count
-                return ["count": .int(Int64(rows.count)), "total": .int(Int64(reminders.count)),
-                    "offset": .int(Int64(offset)), "next_offset": next < reminders.count ? .int(Int64(next)) : .null,
-                    "reminders": .array(rows)]
+                return .init(reminders: rows, count: rows.count, total: reminders.count, offset: offset, nextOffset: next < reminders.count ? next : nil)
             }
-            var result = page(matching)
-            result.merge([
-                "status": .string("completed"), "actionId": .string(actionId), "source": .string("eventkit"),
-                "access": .string(access), "timeZone": .string(timeZone),
-                "includeCompleted": .bool(includeCompleted),
-            ]) { _, value in value }
-            if completedHidden > 0 {
-                result["completed_hidden"] = .int(Int64(completedHidden))
-                result["hint"] = .string("""
-                    \(completedHidden) completed reminder\(completedHidden == 1 ? "" : "s") also match\(completedHidden == 1 ? "es" : ""); \
-                    include_completed:true shows them.
-                    """)
+            func part(_ belongs: (Date) -> Bool) -> RemindersAnswer.Page {
+                page(matching.filter { ($0.due?.at).map(belongs) ?? false })
             }
-            if let split {
-                result["before"] = .object(page(matching.filter {
-                    guard let due = reminderDueDate($0) else { return false }
-                    return due < split
-                }))
-                result["on_or_after"] = .object(page(matching.filter {
-                    guard let due = reminderDueDate($0) else { return false }
-                    return due >= split
-                }))
-            }
-            finish(.object(result))
+            let shown = page(matching)
+            finish(RemindersAnswer(reminders: shown.reminders, count: shown.count, total: shown.total, offset: shown.offset, nextOffset: shown.nextOffset,
+                before: split.map { split in part { $0 < split } }, onOrAfter: split.map { split in part { $0 >= split } },
+                includeCompleted: includeCompleted, completedHidden: completedHidden > 0 ? completedHidden : nil,
+                hint: completedHidden > 0 ? "Show completed with include_completed:true." : nil))
         }
         let done = response.done
         await done.park()
         try Task.checkCancellation()
-        guard let value = response.value else {
+        guard let read = response.value else {
             return .object(["status": .string("failed"), "effects": .string("none"), "actionId": .string(actionId),
                 "reason": .string("Reminders supplied no reading before the wait ended. Open Reminders and read again; no empty result was established.")])
         }
-        return value
+        guard let value = read else {
+            return .object(["status": .string("failed"), "effects": .string("none"), "actionId": .string(actionId),
+                "reason": .string("Reminders read is unavailable.")])
+        }
+        return try value.answer()
     }
 
     public static func remindersLists(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
         let actionId = "mac.reminders_lists"
+        if let refusal = readRefusal(.reminder, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestReminderAccess() else {
-            return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
-        }
         let lists = store.calendars(for: .reminder)
-        let response = ReminderReadResult<[String: Int]>()
-        store.fetchReminders(in: lists, incompleteOnly: true) { reminders in
-            guard let reminders else {
-                Task { @MainActor in response.done.resume() }
-                return
-            }
+        let counts = try await readOpenReminders(store: store, calendars: lists) { reminders -> [String: Int] in
             var counts: [String: Int] = [:]
             for reminder in reminders { counts[reminder.calendar.calendarIdentifier, default: 0] += 1 }
-            let value = counts
-            Task { @MainActor in response.value = value; response.done.resume() }
+            return counts
         }
-        let done = response.done
-        await done.park()
-        try Task.checkCancellation()
-        guard let open = response.value else {
+        guard let open = counts else {
             return .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string("none"),
                 "reason": .string("Reminders read is unavailable. Open Reminders and retry the list read.")])
         }
-        return .object(["status": .string("completed"), "actionId": .string(actionId), "source": .string("eventkit"),
-            "count": .int(Int64(lists.count)),
-            "lists": .array(lists.map {
-                .object(["listId": .string($0.calendarIdentifier), "title": .string($0.title), "source": .string($0.source.title),
-                         "writable": .bool($0.allowsContentModifications), "open": .int(Int64(open[$0.calendarIdentifier] ?? 0))])
-            })])
+        return try ReminderListsAnswer(lists: lists.map { PIMReminderList($0, open: open[$0.calendarIdentifier] ?? 0) }, count: lists.count).answer()
     }
 
     public static func remindersRead(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
         let actionId = "mac.reminders_read"
-        guard let id = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else {
-            return .object(["status": .string(
-                "failed"), "actionId": .string(actionId), "effects": .string("none"), "reason": .string("Provide an exact reminder id.")])
-        }
+        let id: String
+        do { id = try expectedReminder(input, action: actionId).id }
+        catch { return error.result }
+        if let refusal = readRefusal(.reminder, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestReminderAccess() else {
-            return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
-        }
         guard let reminder = store.reminder(withIdentifier: id) else {
             let hint = id.count < 30
                 ? " Ids are the full identifier a query, read or create returned (36 characters or more); a shortened one never matches." : ""
             return .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string("none"),
                             "reason": .string("The exact reminder was not found." + hint)])
         }
-        return .object(["status": .string("completed"), "actionId": .string(actionId), "source": .string("eventkit"),
-            "reminder": liveReminderJSON(reminder)])
+        return try PIMReminder(reminder).answer()
     }
 
     struct ReminderUpdateArguments {
-        let id: String
+        let reminder: ExpectedReminder
         var title: String?
         var notes: String?
         var due: DateComponents?
@@ -208,10 +175,7 @@ extension LocalPIMConnectorActions {
 
     static func reminderUpdateArguments(input: [String: JSONValue]) throws(CalendarArgumentError) -> ReminderUpdateArguments {
         func invalid(_ reason: String) -> CalendarArgumentError { .init(action: "mac.reminders_update", reason: reason) }
-        guard case .string(let rawID)? = input["id"], !rawID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw invalid("Provide an exact reminder id.")
-        }
-        var arguments = ReminderUpdateArguments(id: rawID.trimmingCharacters(in: .whitespacesAndNewlines))
+        var arguments = ReminderUpdateArguments(reminder: try expectedReminder(input, action: "mac.reminders_update"))
         var cleared: Set<String> = []
         if let raw = input["clear_fields"] {
             guard case .array(let fields) = raw else { throw invalid("clear_fields must be an array containing only notes or due_date.") }
@@ -238,8 +202,8 @@ extension LocalPIMConnectorActions {
             arguments.changesDue = true
             if raw != .string("") || !cleared.contains("due_date") {
                 guard !cleared.contains("due_date") else { throw invalid("Do not both set and clear due_date.") }
-                guard let due = parseInputDate(raw) else { throw invalid("due_date must be an ISO-8601 date or epoch seconds; use clear_fields to remove it.") }
-                arguments.due = reminderDueComponents(from: due, input: raw)
+                guard let due = inputTime(raw) else { throw invalid("due_date must be an ISO-8601 date or epoch seconds; use clear_fields to remove it.") }
+                arguments.due = due.components
             }
         }
         if cleared.contains("due_date") { arguments.changesDue = true }
@@ -254,17 +218,18 @@ extension LocalPIMConnectorActions {
         let arguments: ReminderUpdateArguments
         do { arguments = try reminderUpdateArguments(input: input) }
         catch { return error.result }
+        if let refusal = readRefusal(.reminder, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestReminderAccess() else {
-            return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
-        }
-        guard let reminder = store.reminder(withIdentifier: arguments.id) else {
+        guard let reminder = store.reminder(withIdentifier: arguments.reminder.id) else {
             return .object(["status": .string(
                 "failed"), "effects": .string("none"), "actionId": .string(actionId), "reason": .string("The exact reminder was not found.")])
         }
         guard reminder.calendar.allowsContentModifications else {
             return .object(["status": .string(
                 "failed"), "effects": .string("none"), "actionId": .string(actionId), "reason": .string("The reminder list is read-only.")])
+        }
+        guard arguments.reminder.title == nil || arguments.reminder.title == PIMReminder.title(reminder) else {
+            return reminderChanged(actionId)
         }
         if let title = arguments.title { reminder.title = title }
         if let notes = arguments.notes { reminder.notes = notes }
@@ -277,21 +242,11 @@ extension LocalPIMConnectorActions {
         catch {
             return .object(["status": .string("failed"), "actionId": .string(actionId), "reason": .string(error.localizedDescription)])
         }
-        return .object(["status": .string("completed"), "actionId": .string(actionId), "source": .string("eventkit"),
-            "reminderId": .string(reminder.calendarItemIdentifier), "reminder": liveReminderJSON(reminder)])
+        return try PIMReminder(reminder).answer()
     }
 
-    private static func liveReminderJSON(_ reminder: EKReminder) -> JSONValue {
-        .object([
-            "id": .string(reminder.calendarItemIdentifier),
-            "title": .string(NativeAppSecretRedactor.redactText(reminder.title ?? "(Untitled reminder)")),
-            "list": .string(reminder.calendar.title), "listId": .string(reminder.calendar.calendarIdentifier),
-            "completed": .bool(reminder.isCompleted),
-            "dueAt": reminderDueDate(reminder).map { .string(iso($0)) } ?? .null,
-            "timeZone": .string(TimeZone.current.identifier),
-            "completedAt": reminder.completionDate.map { .string(iso($0)) } ?? .null,
-            "notes": .string(NativeAppSecretRedactor.redactText(reminder.notes ?? "")),
-        ])
+    private static func reminderChanged(_ actionId: String) -> JSONValue {
+        CalendarArgumentError(action: actionId, reason: "reminder_changed: its title is not the one you saw; read it again before retrying").result
     }
 
     public static func remindersListRename(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
@@ -313,10 +268,8 @@ extension LocalPIMConnectorActions {
         }
         let requested = input["list"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines)
         if rename, (requested ?? "").isEmpty { return failed("The exact existing list name is required.") }
+        if let refusal = readRefusal(.reminder, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestReminderAccess() else {
-            return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
-        }
         let lists = store.calendars(for: .reminder)
         func sameName(_ title: String, _ name: String) -> Bool {
             title.lowercased().split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
@@ -361,23 +314,12 @@ extension LocalPIMConnectorActions {
                 "list_id": .string(list.calendarIdentifier), "name": .string(name),
                 "reason": .string("EventKit accepted the write, but the saved list could not be read back. Verify before claiming success.")])
         }
-        var result: [String: JSONValue] = ["status": .string("completed"), "actionId": .string(actionId),
-            "source": .string("eventkit"), "list_id": .string(saved.calendarIdentifier),
-            "name": .string(saved.title), "account": .string(saved.source.title)]
-        if let previousName { result["previous_name"] = .string(previousName) }
-        return .object(result)
+        return try PIMReminderList(saved).answer()
     }
 
     public static func remindersCreate(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+        if let refusal = readRefusal(.reminder, actionId: "mac.reminders_create", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        let granted = try await store.requestReminderAccess()
-        guard granted else {
-            return permissionEnvelope(
-                actionId: "mac.reminders_create",
-                source: "reminders",
-                status: reminderAuthorizationState(), handsBack: handsBack
-            )
-        }
 
         guard let title = input["title"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines),
               !title.isEmpty else {
@@ -390,7 +332,7 @@ extension LocalPIMConnectorActions {
         }
         let notes = input["notes"]?.scalarText
         let dueDateField = input["due_date"]
-        let dueDate = parseInputDate(dueDateField)
+        let dueDate = inputTime(dueDateField)
         guard dueDateField == nil || dueDate != nil else {
             return .object([
                 "status": .string("failed"),
@@ -457,7 +399,7 @@ extension LocalPIMConnectorActions {
         reminder.title = title
         if let notes, !notes.isEmpty { reminder.notes = notes }
         if let dueDate {
-            reminder.dueDateComponents = reminderDueComponents(from: dueDate, input: dueDateField)
+            reminder.dueDateComponents = dueDate.components
         }
         reminder.calendar = targetList
 
@@ -474,52 +416,25 @@ extension LocalPIMConnectorActions {
             ])
         }
 
-        var payload: [String: JSONValue] = [
-            "status": .string("completed"),
-            "actionId": .string("mac.reminders_create"),
-            "source": .string("eventkit"),
-            "reminderId": .string(reminder.calendarItemIdentifier),
-            "title": .string(NativeAppSecretRedactor.redactText(title)),
-            "list": .string(targetList.title),
-            "timeZone": .string(TimeZone.current.identifier),
-        ]
-        if let dueDate = reminderDueDate(reminder) {
-            payload["dueDate"] = .string(iso(dueDate))
-        }
-        return .object(payload)
+        return try PIMReminder(reminder).answer()
     }
 
-    nonisolated private static func reminderDueDate(_ reminder: EKReminder) -> Date? {
-        guard let parts = reminder.dueDateComponents else { return nil }
-        if parts.calendar != nil { return parts.date }
-        guard let year = parts.year, year > 0, parts.month != nil, parts.day != nil else { return nil }
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = parts.timeZone ?? .current
-        guard parts.isValidDate(in: calendar) else { return nil }
-        return calendar.date(from: parts)
-    }
-
-    private static func reminderDueComponents(from date: Date, input: JSONValue?) -> DateComponents {
-        let dateOnly = input?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines)
-            .range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil
-        let fields: Set<Calendar.Component> = dateOnly
-            ? [.calendar, .year, .month, .day]
-            : [.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second]
-        return Calendar(identifier: .gregorian).dateComponents(fields, from: date)
+    nonisolated static func reminderDue(_ reminder: EKReminder) -> Time? {
+        guard var parts = reminder.dueDateComponents, let year = parts.year, year > 0, parts.month != nil, parts.day != nil else { return nil }
+        let allDay = parts.hour == nil
+        var calendar = parts.calendar ?? Calendar(identifier: .gregorian)
+        if allDay { parts.timeZone = .current }
+        if let zone = parts.timeZone { calendar.timeZone = zone }
+        parts.calendar = calendar
+        guard parts.isValidDate(in: calendar), let at = parts.date else { return nil }
+        return Time(at: at, allDay: allDay)
     }
 
     public static func remindersComplete(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
+        if let refusal = readRefusal(.reminder, actionId: "mac.reminders_complete", handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        let granted = try await store.requestReminderAccess()
-        guard granted else {
-            return permissionEnvelope(
-                actionId: "mac.reminders_complete",
-                source: "reminders",
-                status: reminderAuthorizationState(), handsBack: handsBack
-            )
-        }
 
-        let id = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let id = ThingArgument.id(input["id"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = input["title"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         func failed(_ reason: String) -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string("mac.reminders_complete"), "effects": .string("none"), "reason": .string(reason)])
@@ -531,7 +446,9 @@ extension LocalPIMConnectorActions {
         var found = id.isEmpty ? nil : store.reminder(withIdentifier: id)
         if id.isEmpty {
             let wanted = title.lowercased()
-            let open = try await openReminderTitles(store: store)
+            let open = try await openReminders(store: store) { reminders in
+                reminders.map { (id: $0.calendarItemIdentifier, title: $0.title ?? "") }
+            }
             let exact = open.filter { $0.title.lowercased() == wanted }
             guard exact.count == 1 else {
                 let near = exact.isEmpty ? open.filter { $0.title.lowercased().contains(wanted) } : exact
@@ -545,6 +462,7 @@ extension LocalPIMConnectorActions {
         }
         guard let reminder = found else { return failed(
             "That exact reminder could not be resolved. Read reminders again and use its current id; no reminder was completed.") }
+        if let seen = ThingArgument.saw("title", in: input["id"]), seen != PIMReminder.title(reminder) { return reminderChanged("mac.reminders_complete") }
 
         let completedAt = Date()
         reminder.isCompleted = true
@@ -563,24 +481,7 @@ extension LocalPIMConnectorActions {
             ])
         }
 
-        return .object([
-            "status": .string("completed"),
-            "actionId": .string("mac.reminders_complete"),
-            "source": .string("eventkit"),
-            "reminderId": .string(reminder.calendarItemIdentifier),
-            "title": .string(NativeAppSecretRedactor.redactText(reminder.title ?? "")),
-            "completedAt": .string(iso(completedAt)),
-            "timeZone": .string(TimeZone.current.identifier),
-        ])
-    }
-
-    static func reminderDeleteExpectation(input: [String: JSONValue]) throws(CalendarArgumentError) -> (id: String, title: String) {
-        guard let id = input["id"]?.scalarText?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty,
-              let title = input["expected_title"]?.scalarText, !title.isEmpty else {
-            throw CalendarArgumentError(action: "mac.reminders_delete",
-                reason: "Provide exact id and expected_title from mac_reminders_create or mac_reminders_list_due_today.")
-        }
-        return (id, title)
+        return try PIMReminder(reminder).answer()
     }
 
     public static func remindersDelete(input: [String: JSONValue], handsBack: Bool) async throws -> JSONValue {
@@ -588,68 +489,42 @@ extension LocalPIMConnectorActions {
         func failed(_ reason: String, effects: String = "none") -> JSONValue {
             .object(["status": .string("failed"), "actionId": .string(actionId), "effects": .string(effects), "reason": .string(reason)])
         }
-        let expected: (id: String, title: String)
-        do { expected = try reminderDeleteExpectation(input: input) }
+        let expected: ExpectedReminder
+        do { expected = try expectedReminder(input, action: actionId) }
         catch { return error.result }
+        if let refusal = readRefusal(.reminder, actionId: actionId, handsBack: handsBack) { return refusal }
         let store = LocalPIMStore()
-        guard try await store.requestReminderAccess() else {
-            return permissionEnvelope(actionId: actionId, source: "reminders", status: reminderAuthorizationState(), handsBack: handsBack)
-        }
         guard let reminder = store.reminder(withIdentifier: expected.id) else { return failed("reminder_not_found") }
-        guard NativeAppSecretRedactor.redactText(reminder.title ?? "(Untitled reminder)") == expected.title else {
-            return failed("reminder_changed: refresh the reminder and confirm it before retrying")
-        }
+        guard expected.title == nil || expected.title == PIMReminder.title(reminder) else { return reminderChanged(actionId) }
         guard reminder.calendar.allowsContentModifications else { return failed("reminder_list_read_only") }
         do { try store.remove(reminder) }
         catch is CancellationError { throw CancellationError() }
         catch { return failed(error.localizedDescription, effects: "unknown") }
-        return .object([
-            "status": .string("completed"), "actionId": .string(actionId),
-            "source": .string("eventkit"), "reminderId": .string(expected.id),
-        ])
+        return try ReceiptAnswer().answer()
     }
 
-    private static func openReminderTitles(store: LocalPIMStore) async throws -> [(id: String, title: String)] {
-        let response = ReminderReadResult<[(id: String, title: String)]>()
-        store.fetchReminders(in: nil, incompleteOnly: true) { reminders in
+    static func openReminders<Value: Sendable>(store: LocalPIMStore, read: @escaping @Sendable ([EKReminder]) -> Value) async throws -> Value {
+        guard let value = try await readOpenReminders(store: store, calendars: nil, read: read) else {
+            throw NSError(domain: "NativeAgentReminders", code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Reminders read is unavailable. Open Reminders and read again."])
+        }
+        return value
+    }
+
+    private static func readOpenReminders<Value: Sendable>(store: LocalPIMStore, calendars: [EKCalendar]?,
+        read: @escaping @Sendable ([EKReminder]) -> Value) async throws -> Value? {
+        let response = ReminderReadResult<Value>()
+        store.fetchReminders(in: calendars, incompleteOnly: true) { reminders in
             guard let reminders else {
                 Task { @MainActor in response.done.resume() }
                 return
             }
-            let value = reminders.map { (id: $0.calendarItemIdentifier, title: $0.title ?? "") }
+            let value = read(reminders)
             Task { @MainActor in response.value = value; response.done.resume() }
         }
         let done = response.done
         await done.park()
         try Task.checkCancellation()
-        guard let value = response.value else {
-            throw NSError(domain: "NativeAgentReminders", code: -1,
-                userInfo: [NSLocalizedDescriptionKey: "Reminders read is unavailable. Open Reminders and retry before completing a reminder."])
-        }
-        return value
-    }
-
-    nonisolated private static func reminderJSON(_ reminder: EKReminder) -> JSONValue {
-        var obj: [String: JSONValue] = [
-            "id": .string(reminder.calendarItemIdentifier),
-            "title": .string(NativeAppSecretRedactor.redactText(reminder.title ?? "(Untitled reminder)")),
-            "list": .string(reminder.calendar.title),
-            "completed": .bool(reminder.isCompleted),
-            "priority": .int(Int64(reminder.priority)),
-            "timeZone": .string(TimeZone.current.identifier),
-        ]
-        if let due = reminderDueDate(reminder) {
-            obj["dueAt"] = .string(iso(due))
-        }
-        if let completedAt = reminder.completionDate {
-            obj["completedAt"] = .string(iso(completedAt))
-        }
-        if let modified = reminder.lastModifiedDate ?? reminder.creationDate {
-            obj["modified_at"] = .string(iso(modified))
-        }
-        if let notes = reminder.notes, !notes.isEmpty {
-            obj["notesPreview"] = .string(String(NativeAppSecretRedactor.redactText(notes).prefix(300)))
-        }
-        return .object(obj)
+        return response.value
     }
 }

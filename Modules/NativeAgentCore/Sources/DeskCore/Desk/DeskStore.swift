@@ -9,19 +9,19 @@ public struct DeskStore: Sendable {
     public struct CreateResult: Sendable, Equatable {
         public let item: DeskItem
         public let reusedEquivalent: Bool
-        public init(item: DeskItem, reusedEquivalent: Bool) {
+        package let noteOp: DeskOp?
+        public init(item: DeskItem, reusedEquivalent: Bool, committed: [DeskOp] = []) {
             self.item = item
             self.reusedEquivalent = reusedEquivalent
+            noteOp = committed.first { $0.body.token == "append_note" }
         }
     }
     public static let logLabel = "DeskStore"
     static let truthRevision = Mutex<UInt64>(0)
     public static var currentRevision: UInt64 { truthRevision.withLock { $0 } }
-    public static let maxOpenAgentPursuits = 2
-    public static let maxWorkSessionsPerPursuitPerDay = 2
-    public static let maxWorkSessionsGlobalPerDay = 6
     public let dataRoot: URL
     let changeBus: StoreChangeBus
+    let held: DeskHeld
     let opsCompactionThreshold = 2_048
     public init(
         dataRoot: URL,
@@ -29,6 +29,7 @@ public struct DeskStore: Sendable {
     ) {
         self.dataRoot = dataRoot
         self.changeBus = changeBus
+        held = DeskHeld.at(dataRoot.appendingPathComponent(Self.opsRelativePath))
     }
     var deskDir: URL { dataRoot.appendingPathComponent("desk", isDirectory: true) }
     static let opsRelativePath = "desk/desk_ops.jsonl"
@@ -37,17 +38,14 @@ public struct DeskStore: Sendable {
     public var basePath: URL { dataRoot.appendingPathComponent(Self.baseRelativePath) }
     public var archivePath: URL { deskDir.appendingPathComponent("desk_archive.jsonl") }
     public func continuation(_ handle: String) async throws -> DeskContinuation? {
-        try await DurableFiles.withFileLock(opsPath) {
-            let feed = try await readFeedUnlocked()
-            return try inCurrentLife(Self.compact(base: feed.base, feed.ops)).items.first { $0.handle == handle }?.continuation
-        }
+        try await now.items.first { $0.handle == handle }?.continuation
     }
     public func setContinuation(_ handle: String, expectedRevision: String?, record: DeskContinuation,
                                 requiresActive: Bool = false) async throws {
         guard DeskContinuation.fromJSON(record.toJSON()) != nil else { throw DeskContinuationError.unsafe }
         try await DurableFiles.withFileLock(opsPath) {
             let feed = try await readFeedUnlocked()
-            let state = Self.compact(base: feed.base, feed.ops)
+            let state = feed.state
             guard let item = state.items.first(where: { $0.handle == handle }),
                   item.continuation?.revision == expectedRevision else { throw DeskContinuationError.conflict }
             guard !item.status.isTerminal || item.continuation != nil else {
@@ -77,26 +75,11 @@ public struct DeskStore: Sendable {
             try await commitUnlocked(ops, feed: feed)
         }
     }
-    static func validateAliasDomain(base: DeskCompactionBase?, ops: [DeskOp]) throws {
-        var aliases = base?.state.items.map(\.alias) ?? []
-        for op in ops {
-            switch op.body {
-            case .createItem(let alias, _, _, _, _, _, _, _, _, _, _), .openPursuit(let alias, _, _, _, _, _): aliases.append(alias)
-            default: break
-            }
-        }
-        guard (base?.aliasHighWater.values.allSatisfy { $0 >= 0 && $0 < Int.max } ?? true),
-              aliases.allSatisfy({ alias in alias.split(separator: ".").allSatisfy {
-                  guard let sequence = Int($0) else { return false }
-                  return sequence > 0 && sequence < Int.max
-              } }) else {
-            throw NSError(domain: "Desk", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                "Desk alias/high-water value outside the incrementable domain; saved feed preserved."])
-        }
+    static func isNumber(_ alias: String) -> Bool {
+        alias.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { Int($0).map { $0 > 0 && $0 < Int.max } == true }
     }
-    static func nextAlias(parentHandle: String?, parentAlias: String?, base: DeskCompactionBase? = nil, ops: [DeskOp]) throws -> String {
-        try validateAliasDomain(base: base, ops: ops)
-        let highWater = foldAliasHighWater(seed: base?.aliasHighWater ?? [:], ops: ops)[parentHandle ?? ""] ?? 0
+    static func nextAlias(parentHandle: String?, parentAlias: String?, in reduction: Reduction) throws -> String {
+        let highWater = reduction.aliasHighWater[parentHandle ?? ""] ?? 0
         func advance(_ sequence: Int) throws -> Int {
             let next = sequence.addingReportingOverflow(1)
             guard sequence >= 0, !next.overflow, next.partialValue < Int.max else {

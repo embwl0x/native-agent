@@ -416,6 +416,7 @@ public final class ActivityWatchController {
             if case .failed(let message) = await persist(next) {
                 return .unconfirmed(message: message)
             }
+            NotificationCenter.default.post(DidChange(root: dataRoot), subject: dataRoot as NSURL)
             do {
                 let rows: Int
                 if let watcher {
@@ -427,7 +428,8 @@ public final class ActivityWatchController {
                 return .saved(bundleID: trimmed, purge: .deleted(rows: rows))
             } catch {
                 let cause = errorCause(error, "delete excluded activity rows")
-                let message = "Excluded \(trimmed), but couldn't delete what was already recorded. " + cause
+                let message = "\(trimmed) is excluded, so nothing more is recorded from it. What was already recorded is still on this Mac: "
+                    + "it couldn't be deleted. \(cause) Choose the app again to try the deletion again."
                 await recordIssue(message, severity: .critical)
                 return .saved(bundleID: trimmed, purge: .failed(message: message))
             }

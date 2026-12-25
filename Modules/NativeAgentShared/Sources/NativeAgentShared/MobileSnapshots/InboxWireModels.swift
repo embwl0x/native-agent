@@ -11,7 +11,6 @@ public enum InboxActionVocabulary {
     private static let approvalAliases = ["deny": ApprovalAction.reject]
     public static let nativeActionIDs = Set(["read", "archive", "dismiss", "act", "open_approvals"])
         .union(ApprovalAction.allCases.map(\.rawValue))
-    public static let supportedActionIDs = nativeActionIDs.union(approvalAliases.keys).union(["reply", "repair"])
 
     public static func isApprovalDecision(_ action: String) -> Bool {
         ApprovalAction(rawValue: action) != nil
@@ -31,16 +30,6 @@ public enum InboxActionVocabulary {
 
     public static func normalizedAction(_ actionID: String) -> String {
         approvalAliases[actionID]?.rawValue ?? actionID
-    }
-
-    public static func supports(_ actionID: String, itemID: String) -> Bool {
-        supportedActionIDs.contains(actionID)
-            || (itemID.hasPrefix("interaction:") && actionID.hasPrefix("interaction_choice_"))
-    }
-
-    public static func routedAction(_ actionID: String, itemID: String) -> String? {
-        let normalized = normalizedAction(actionID)
-        return supports(normalized, itemID: itemID) ? normalized : nil
     }
 }
 
@@ -131,31 +120,4 @@ public struct InboxItemRecord: Identifiable, Codable, Hashable, Sendable {
     }
 
     public static let waitingSeverity = "actionable"
-    public var waitsOnPerson: Bool { severity == Self.waitingSeverity }
-}
-
-extension InboxItemRecord {
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = try c.decode(String.self, forKey: .id)
-        created_at = try c.decode(String.self, forKey: .created_at)
-        source = try c.decode(String.self, forKey: .source)
-        severity = try c.decode(String.self, forKey: .severity)
-        title = try c.decode(String.self, forKey: .title)
-        summary = try c.decode(String.self, forKey: .summary)
-        detail = try c.decodeIfPresent(String.self, forKey: .detail)
-        relatedExecutionId = try c.decodeIfPresent(String.self, forKey: .relatedExecutionId)
-        relatedDelegationID = try c.decodeIfPresent(String.self, forKey: .relatedDelegationID)
-        related_approval_id = try c.decodeIfPresent(String.self, forKey: .related_approval_id)
-        related_paths = try c.decodeIfPresent([String].self, forKey: .related_paths)
-        related_groups = try c.decodeIfPresent([InboxRelatedGroup].self, forKey: .related_groups)
-        actions = try c.decode([InboxActionRecord].self, forKey: .actions)
-        status = try c.decode(String.self, forKey: .status)
-        read_at = try c.decodeIfPresent(String.self, forKey: .read_at)
-        chat_session_id = try c.decodeIfPresent(String.self, forKey: .chat_session_id)
-        interaction_session_id = try c.decodeIfPresent(String.self, forKey: .interaction_session_id)
-        interaction_id = try c.decodeIfPresent(String.self, forKey: .interaction_id)
-        presentation = try c.decodeIfPresent(InboxSourcePresentation.self, forKey: .presentation)
-    }
-
 }

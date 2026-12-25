@@ -18,9 +18,9 @@ extension BodyField {
     func refreshRoom(front: String?, opened: [pid_t: String]) {
         let session = defaultMacSessionStateSource().currentState()
         let apps = NSWorkspace.shared.runningApplications.compactMap { app -> String? in
-            guard app.activationPolicy == .regular, !PersonOnlyWindows.isOwnProcess(app.processIdentifier),
+            guard app.activationPolicy == .regular, !PersonOnlyWindows.isOwnProcess(app.pid),
                   !app.isTerminated, let name = app.localizedName else { return nil }
-            return AgentScreen.clip(name, 24) + (opened[app.processIdentifier] == name ? " (opened by me)" : "")
+            return AgentScreen.clip(name, 24) + (opened[app.pid] == name ? " (opened by me)" : "")
         }
         let next = MacRoom(front: front, readable: session.sessionReadable,
                            onConsole: session.onConsole, locked: session.screenIsLocked,
@@ -55,12 +55,10 @@ extension BodyField {
     }
 
     actor Windows {
-        private let file: URL
-        private var rows: [MacRoomWindow]?
+        private let saved: Kept<[MacRoomWindow]>
         private var closed = false
         init(_ root: URL) {
-            let file = root.appendingPathComponent("mind/mac_windows.json")
-            self.file = file
+            saved = .at(root.appendingPathComponent("mind/mac_windows.json"), empty: [], form: .json())
         }
 
         func recent() async throws -> [MacRoomWindow] {
@@ -69,12 +67,8 @@ extension BodyField {
 
         private func load() throws -> [MacRoomWindow] {
             guard !closed else { throw CancellationError() }
-            if rows == nil {
-                do { rows = try JSONDecoder().decode([MacRoomWindow].self, from: Data(contentsOf: file)) }
-                catch let error as CocoaError where error.code == .fileReadNoSuchFile { rows = [] }
-            }
             let now = Date()
-            return (rows ?? []).filter { $0.isRecent(at: now) }
+            return try saved.read().filter { $0.isRecent(at: now) }
         }
 
         func record(_ window: MacRoomWindow, acted: Bool) async throws {
@@ -83,8 +77,7 @@ extension BodyField {
             if next.contains(where: { $0.app == window.app && $0.kind == window.kind && $0.at > window.at }) { return }
             next.removeAll { $0.app == window.app && $0.kind == window.kind }
             next = Array((next + [window]).sorted { $0.at > $1.at }.prefix(8))
-            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(next), to: file)
-            rows = next
+            try saved.edit { $0 = next }
             changed()
         }
 

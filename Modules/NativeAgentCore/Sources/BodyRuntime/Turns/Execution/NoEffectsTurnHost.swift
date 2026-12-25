@@ -15,7 +15,7 @@ extension NoEffectsTurnHost {
         return given
     }
     func opensHomeItem(_ input: [String: JSONValue]) -> Bool { false }
-    func secretLine(_ text: String) -> Bool { false }
+    func shownScript(_ source: String) -> String { source }
     func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence {
         .init(successful: false, waiting: false, verdict: .failed, pending: false, effectUnconfirmed: false)
     }

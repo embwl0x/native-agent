@@ -17,9 +17,8 @@ public actor HelperSenseRunner: SenseWatchReporting {
     private struct Live {
         let record: SenseRecord
         let selection: String
-        var source: any SenseSourceProvider
-        var process: SenseHelperProcess?
-        var generation: UUID
+        let process: SenseHelperProcess
+        let generation: UUID
         var address: String?
         var following = false
         var idleAt: Date
@@ -45,7 +44,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
     public func liveWatches() async -> [SenseLiveWatch] {
         var watches: [SenseLiveWatch] = []
         for (key, slot) in live {
-            guard let process = slot.process, await process.isFollowing(),
+            guard await slot.process.isFollowing(),
                   live[key]?.generation == slot.generation else { continue }
             watches.append(SenseLiveWatch(address: slot.address ?? slot.record.corner.surfaceName,
                 senseID: slot.record.id, version: slot.record.version, corner: slot.record.corner))
@@ -143,20 +142,19 @@ public actor HelperSenseRunner: SenseWatchReporting {
             guard admissions[callID] == selection else { throw CancellationError() }
             let generation: UUID
             if record.mode == .live {
-                if let slot = live[key], let existing = slot.process {
+                if let slot = live[key] {
                     generation = slot.generation
                     if case .site = record.corner {
                         if case .read = request {
                             live[key]?.address = address
-                            live[key]?.source = source
                         }
                     } else { live[key]?.address = address }
                     armIdle(key)
-                    process = existing
+                    process = slot.process
                 } else {
                     generation = UUID()
                     let created = try makeProcess(record, selection: selection, key: key, generation: generation, address: address)
-                    live[key] = Live(record: record, selection: selection, source: source, process: created,
+                    live[key] = Live(record: record, selection: selection, process: created,
                         generation: generation, address: address, idleAt: Date().addingTimeInterval(limits.idleSeconds))
                     armIdle(key)
                     process = created
@@ -183,7 +181,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
                             summary: """
                                 Live updates could not start: \
                                 \(ContextSecretContentPolicy.redactedFragment(failure.message))\n\(provenance.line(now: Date()))
-                                """, at: Date()))
+                                """, at: Date(), whose: []))
                     }
                 }
             } else {
@@ -262,7 +260,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
         let calls = onCall.filter { $0.value.selection == selection && $0.value.passive }
         for (id, _) in calls { onCall.removeValue(forKey: id) }
         await SenseNewsBoard.shared.retirePresentation(selection: selection)
-        for slot in slots.values { await slot.process?.stop() }
+        for slot in slots.values { await slot.process.stop() }
         for call in calls.values { await call.process.stop() }
     }
 
@@ -270,7 +268,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
         defer { NotificationCenter.default.post(SenseNewsBoard.PresentationDidChange()) }
         guard let slot = live.removeValue(forKey: key) else { return }
         slot.idle?.cancel()
-        await slot.process?.stop()
+        await slot.process.stop()
     }
 
     public func shutdown() async {
@@ -310,18 +308,17 @@ public actor HelperSenseRunner: SenseWatchReporting {
               let entry = record.entry, !entry.isEmpty, !entry.hasPrefix("/") else {
             throw SenseFailure(code: "bad_entry", message: "Sense entry must stay inside its version folder.")
         }
-        let registry = FileSenseRegistry(dataRoot: dataRoot)
         let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("sense-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: false,
             attributes: [.posixPermissions: 0o700])
         do {
-            guard let code = try registry.sourceFiles(record)[entry], code.count <= AbilityStore.sourceLimit,
+            guard let code = try fileRegistry.sourceFiles(record)[entry], code.count <= AbilityStore.sourceLimit,
                   let script = String(data: code, encoding: .utf8) else {
                 throw SenseFailure(code: "bad_entry", message: "Sense source must be UTF-8 and at most 512 KiB.")
             }
             let notebook = record.status == .draft ? scratch.appendingPathComponent("state.json") : AbilityStore.notebookPath(dataRoot: dataRoot, id: record.id)
             return try SenseHelperProcess(record: record, dataRoot: dataRoot, script: script, notebook: notebook,
-                scratch: scratch, helper: helperURL, profile: profile(record, registry.root, scratch), limits: limits,
+                scratch: scratch, helper: helperURL, profile: profile(record, fileRegistry.root, scratch), limits: limits,
                 selection: selection, slot: key, initialAddress: address, apps: apps,
                 onSourceChange: { [dataRoot] in
                     AbilityStore(dataRoot: dataRoot).signal("sense.source.changed", part: record.id,
@@ -341,7 +338,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
 
     public func sourceChanged(slot key: String, generation: UUID) async {
         guard !shutDown, let slot = live[key], slot.generation == generation else { return }
-        await slot.process?.drainChange()
+        await slot.process.drainChange()
     }
 
     private func requireHelper() throws {
@@ -369,7 +366,7 @@ public actor HelperSenseRunner: SenseWatchReporting {
 
     private func expireIdle(_ id: String, deadline: Date) async {
         guard let slot = live[id], slot.idleAt == deadline, !slot.following else { return }
-        if let process = slot.process, !(await process.stopIfIdle()) { return }
+        if !(await slot.process.stopIfIdle()) { return }
         guard live[id]?.idleAt == deadline, live[id]?.generation == slot.generation else { return }
         await stopSlot(id)
     }

@@ -6,7 +6,7 @@ import NativeAgentCore
 // Blueprint: | `ChatGPTDotIPCTransport.swift` | `ChatGPTDotIPCTransport`, `listen`, `reconnect`, `stop`, `readiness` |
 
 public struct ChatGPTDotIPCTransport: Sendable {
-    typealias Conversation = @Sendable (Turn?, URL, AgentPeerContact, [JSONValue], String?, [String: JSONValue]?) async throws -> JSONValue
+    typealias Conversation = @Sendable (Turn?, URL, AgentPeerContact, [JSONValue], String?, String?) async throws -> JSONValue
     let dataRoot: URL
     let hasBody: Bool
     let conversation: Conversation

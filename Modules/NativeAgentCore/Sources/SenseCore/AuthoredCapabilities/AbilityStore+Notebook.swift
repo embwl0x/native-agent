@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AbilityStore+Notebook.swift` | Keyed notebook state, default part entry, TTL, revision and change notices |
+// Blueprint: | `AbilityStore+Notebook.swift` | Keyed notebook state, default part entry (`fill` writes it for whoever saves the ability), TTL, revision and change notices |
 
 extension AbilityStore {
     public struct NotebookDidChange: NotificationCenter.AsyncMessage {

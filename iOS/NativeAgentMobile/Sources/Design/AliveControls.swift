@@ -2,7 +2,7 @@ import SwiftUI
 import Foundation
 import NativeAgentShared
 import UIKit
-// Blueprint: | `AliveControls.swift` | The presence dot, the prominent button (text fill, room ink, the Mac's law), search, status notes and their worded action, the glass plate and the page's control tint (the text ink, never the haze), and the haze setting |
+// Blueprint: | `AliveControls.swift` | The presence dot, search, status notes and their worded action, the glass plate and the page's control tint (the text ink, never the haze), and the haze setting |
 
 struct AliveStatusDot: View {
     enum State { case here, working, waiting, away }
@@ -20,40 +20,6 @@ struct AliveStatusDot: View {
             .overlay(Circle().strokeBorder(.white.opacity(0.25), lineWidth: 0.5))
             .shadow(color: color.opacity(state == .away ? 0 : 0.7), radius: state == .here ? 4 : 7)
             .accessibilityHidden(true)
-    }
-}
-
-extension View {
-    func alivePrimaryButton() -> some View {
-        buttonStyle(AliveProminentButtonStyle())
-    }
-}
-
-struct AliveProminentButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        AliveProminentButtonBody(configuration: configuration)
-    }
-}
-
-private struct AliveProminentButtonBody: View {
-    let configuration: ButtonStyleConfiguration
-    @Environment(\.isEnabled) private var isEnabled
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        let pressed = isEnabled && configuration.isPressed
-        configuration.label
-            .font(.body.weight(.semibold))
-            .multilineTextAlignment(.center)
-            .foregroundStyle(isEnabled ? AlivePalette.room : AlivePalette.secondary)
-            .padding(.horizontal, NativeAgentSpacing.lg)
-            .padding(.vertical, NativeAgentSpacing.sm)
-            .frame(minHeight: NativeAgentMobileTheme.Layout.controlHeight + NativeAgentSpacing.xs)
-            .background(isEnabled ? AlivePalette.text : AlivePalette.softFill, in: Capsule())
-            .contentShape(Capsule())
-            .opacity(pressed ? 0.8 : 1)
-            .scaleEffect(pressed && !reduceMotion ? 0.98 : 1)
-            .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: pressed)
     }
 }
 
@@ -174,7 +140,7 @@ extension HazeColor {
                 return raw
             }, write: { raw, authority in
                 guard HazeColor.allCases.contains(where: { $0.rawValue == raw }) else { throw PhoneLocalSetting.failure("Choose a listed haze.") }
-                try authority.check()
+                try authority.checkMutation(Self.settingControl.read())
                 UserDefaults.standard.set(raw, forKey: HazeColor.key)
             })
     }

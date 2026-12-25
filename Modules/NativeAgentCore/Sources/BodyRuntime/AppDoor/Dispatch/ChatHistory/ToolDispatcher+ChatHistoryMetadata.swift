@@ -26,7 +26,8 @@ extension ToolDispatcher {
             }
             out[id] = ChatHistorySessionMetadata(
                 title: obj["title"]?.stringValue,
-                createdAt: obj["createdAt"]?.stringValue ?? obj["created_at"]?.stringValue
+                createdAt: obj["createdAt"]?.stringValue ?? obj["created_at"]?.stringValue,
+                messageCount: obj["messageCount"]?.strictInt, archived: obj["archived"] == .bool(true)
             )
         }
         return out

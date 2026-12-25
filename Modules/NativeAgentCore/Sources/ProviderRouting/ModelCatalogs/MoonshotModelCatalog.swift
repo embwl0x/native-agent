@@ -118,20 +118,13 @@ public enum MoonshotModelCatalog {
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         let status = http.statusCode
         guard (200..<300).contains(status) else {
-            throw ProviderRoutingError.invalidResponse(status: status)
+            throw FirstPartyModelDiscovery.ModelListFailure(ProviderFailure.modelListIssue(status, data: data, provider: "moonshot"))
         }
         return try parseModelsResponse(data)
     }
 
     private static func cachePath(dataRoot: URL) -> URL {
         dataRoot.appendingPathComponent("providers/moonshot-models-cache.json")
-    }
-
-    static func cacheFault(dataRoot: URL) -> String? {
-        do {
-            return try cache.currentCache(dataRoot: dataRoot) == nil
-                ? "Moonshot model catalog is not available. Refresh its models in Providers." : nil
-        } catch { return error.localizedDescription }
     }
 
     private static let decodedCache = ModelCatalogDecodeCache()
@@ -167,7 +160,7 @@ public enum MoonshotModelCatalog {
             )
         }
         guard models.count == rows.count else { return nil }
-        let fetchedAt = root["updated_at"]?.stringValue.flatMap { ISO8601DateFormatter().date(from: $0) }
+        let fetchedAt = root["updated_at"]?.stringValue.flatMap { NativeTimestampFormat.parsePlainISO8601($0) }
         return DecodedModelCatalog(models: models, isComplete: root["complete"]?.foundationObject as? Bool, fetchedAt: fetchedAt,
                                    credentialBinding: root["credential_binding"]?.stringValue)
     }

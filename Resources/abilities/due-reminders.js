@@ -1,5 +1,5 @@
 /* NativeAgent ability
-{"id":"due-reminders","kind":"ability","version":2,
+{"id":"due-reminders","kind":"ability","version":3,
  "reach":{"capabilities":["reminders"]},
  "face":{"page":"reminders"},
  "record":{"description":"The day split behind reminders.due_today: one native reminders query cut at the local day's start into today and overdue parts.","actions":["reminders.query"],"inputSchema":{"type":"object","required":["request","now","timeZone"]}}}
@@ -26,13 +26,12 @@ function run(input) {
             offset:0,limit});
     } catch (error) {
         if (error.name !== "AppError" || error.stopped || error.reason === "cancelled") throw error;
-        return Object.assign({}, error.receipt, {actionId:"mac.reminders_list_due_today"});
+        return error.receipt;
     }
     const part = value => ({count:value.total,returned_count:value.count,
-        has_more:value.next_offset !== null,reminders:value.reminders});
+        has_more:value.next_offset !== undefined,reminders:value.reminders});
     const today = part(page.on_or_after), overdue = part(page.before);
-    return {status:"completed",actionId:"mac.reminders_list_due_today",source:"eventkit",access:page.access,
-        includeCompleted:completed,scope:"due_today_and_overdue",due_start:dueStart,due_end:dueEnd,timeZone:input.timeZone,
+    return {status:"completed",include_completed:completed,due_start:dueStart,due_end:dueEnd,
         summary:today.count+" due today · "+overdue.count+" overdue",today,overdue,
         count:today.returned_count+overdue.returned_count,total:today.count+overdue.count,has_more:today.has_more || overdue.has_more};
 }

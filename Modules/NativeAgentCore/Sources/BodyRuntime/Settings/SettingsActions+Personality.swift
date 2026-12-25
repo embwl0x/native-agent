@@ -15,12 +15,11 @@ extension SettingsActions {
         rows.append(defaultsBool(
             id: "personality.self_improvement", page: "settings",
             label: "Overnight revision", key: "selfImprovementEnabled", defaultOn: true,
-            note: "Overnight, I may try revising a part that keeps failing or takes several rounds to do the same work."
-        ).ownedByMind())
+            note: "I can revise parts overnight."
+        ).userRaises())
         rows.append(QuietSetting(
             id: "personality.dreams", page: "settings", label: "Dreams at night",
             kind: .boolean,
-            note: "On, I dream at night; it shows whether my dreams can actually run, not only what was asked.",
             read: .dreams,
             write: { appModel, value, context in
                 let enabled = try boolValue(value, "Dreams at night")
@@ -29,7 +28,7 @@ extension SettingsActions {
                         appModel.dreamError ?? "The dream setting could not be saved.")
                 }
             }
-        ).ownedByMind())
+        ).userRaises())
         rows.append(QuietSetting(
             id: "personality.rem_cycle", page: "settings",
             label: "Weekly dream consolidation", kind: .boolean,
@@ -41,7 +40,7 @@ extension SettingsActions {
                         appModel.dreamError ?? "The weekly consolidation setting could not be saved.")
                 }
             }
-        ).ownedByMind())
+        ).userRaises())
         rows.append(QuietSetting(
             id: "personality.rem_approval_mode", page: "personality",
             label: "REM approval", kind: .text,

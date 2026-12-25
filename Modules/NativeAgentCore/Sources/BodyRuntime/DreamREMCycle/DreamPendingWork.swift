@@ -1,7 +1,8 @@
 import Foundation
+import NativeAgentShared
 import PersistenceCore
 import MindCore
-// Blueprint: | `DreamPendingWork.swift` | Journal checkpoints for diary publication, dream effects and canonical IDs of saved lessons |
+// Blueprint: | `DreamPendingWork.swift` | Journal checkpoints for diary publication, dream effects and what became of each lesson: the memory it lives in, and what it was to replace and did not |
 
 struct DreamPendingWork: Codable, Sendable {
     static let identityPrefix = "<!-- dream-id "
@@ -18,6 +19,7 @@ struct DreamPendingWork: Codable, Sendable {
     let sessionsProcessed: Int
     let sourcePeerIds: [String]?
     var lessons: [DreamLesson]
+    var goals: [QuietGoals.Answer]?
     var lessonReceipt: LessonReceipt?
     var reflection: [String: CognitiveReflectionCause]?
     var care: Care?
@@ -44,15 +46,32 @@ struct DreamPendingWork: Codable, Sendable {
         let offered: Int
         var saved = 0
         var savedMemoryIds: [String]?
+        var outcomes: [LessonOutcome]?
     }
 
-    mutating func finishLesson(at index: Int, savedID: String?, epoch: UInt64) {
+    struct LessonOutcome: Codable, Sendable {
+        enum State: String, Codable, Sendable { case pending, admitted, folded, archived, refused }
+        let lesson: String
+        let state: State
+        var memoryId: String?
+        var unresolved: [String] = []
+        var reason: String?
+    }
+
+    func lessonKey(_ lesson: DreamLesson) -> String {
+        id.uuidString + ":" + SHA256Hex.of(utf8: ([lesson.kind, lesson.from, lesson.lesson] + (lesson.replaces ?? [])).joined(separator: "\u{1f}"))
+    }
+
+    mutating func finishLesson(at index: Int, outcome: LessonOutcome, epoch: UInt64) {
+        let savedID = [.admitted, .folded].contains(outcome.state) ? outcome.memoryId : nil
         if mindEpoch == nil { mindEpoch = epoch }
-        if lessonReceipt == nil { lessonReceipt = LessonReceipt(id: UUID(), offered: lessons.count, savedMemoryIds: []) }
+        var receipt = lessonReceipt ?? LessonReceipt(id: UUID(), offered: lessons.count, savedMemoryIds: [])
         if let savedID {
-            lessonReceipt?.saved += 1
-            lessonReceipt?.savedMemoryIds?.append(savedID)
+            receipt.saved += 1
+            receipt.savedMemoryIds?.append(savedID)
         }
+        receipt.outcomes = (receipt.outcomes ?? []) + [outcome]
+        lessonReceipt = receipt
         lessons.remove(at: index)
         if lessons.isEmpty { finish("lessons") }
     }
@@ -76,6 +95,15 @@ struct DreamPendingWork: Codable, Sendable {
             "offered": .int(Int64(receipt.offered)), "saved": .int(Int64(receipt.saved)), "failed": .int(Int64(receipt.offered - receipt.saved))
         ]
         if let ids = receipt.savedMemoryIds { fields["savedMemoryIds"] = .array(ids.map(JSONValue.string)) }
+        if let outcomes = receipt.outcomes {
+            fields["outcomes"] = .array(outcomes.map { outcome in
+                var row: [String: JSONValue] = ["lesson": .string(outcome.lesson), "state": .string(outcome.state.rawValue)]
+                if let id = outcome.memoryId { row["memoryId"] = .string(id) }
+                if let reason = outcome.reason { row["reason"] = .string(reason) }
+                if !outcome.unresolved.isEmpty { row["notReplaced"] = .array(outcome.unresolved.map(JSONValue.string)) }
+                return .object(row)
+            })
+        }
         return .object(fields)
     }
 
@@ -100,6 +128,9 @@ struct DreamPendingWork: Codable, Sendable {
         let previousDiary: Data?
         let consumedThrough: Date
         var materialThrough: Date? = nil
+        var memoriesThrough: Int64? = nil
+        var exchangesSince: Double?
+        var exchanges: [String: String]?
         var dreamt: DreamReport.Dreamt? = nil
     }
 
@@ -113,7 +144,7 @@ struct DreamPendingWork: Codable, Sendable {
     }
 
     var isSettled: Bool {
-        publication == nil && lessons.isEmpty && reflection == nil && reflectionReceipt == nil && reflectionAcknowledgment == nil
+        publication == nil && lessons.isEmpty && goals?.isEmpty != false && reflection == nil && reflectionReceipt == nil && reflectionAcknowledgment == nil
             && lessonReceipt == nil && care == nil && affect == nil && studioEntries.isEmpty
             && pendingCompletion == nil
     }
@@ -121,6 +152,7 @@ struct DreamPendingWork: Codable, Sendable {
     mutating func discardAfterClear() {
         publication = nil
         lessons = []
+        goals = nil
         lessonReceipt = nil
         reflection = nil
         reflectionReceipt = nil
@@ -164,6 +196,7 @@ struct DreamPendingWork: Codable, Sendable {
         let block: String
         let readAt: Date
         let keys: [String: CognitiveCare]
+        let questions: [String: [UUID]]?
         let answers: [String]
         let source: String
         let clusters: [[UUID]]
@@ -179,7 +212,7 @@ struct DreamPendingWork: Codable, Sendable {
         let people: [CognitiveSelfKnowledge.Person]
 
         init(_ night: CognitiveCareNight) {
-            block = night.block; readAt = night.readAt; keys = night.keys; answers = night.answers; source = night.source
+            block = night.block; readAt = night.readAt; keys = night.keys; questions = night.questions; answers = night.answers; source = night.source
             clusters = night.clusters
             merges = night.merges.map { Merge(keep: $0.keep, intoIt: $0.intoIt, why: $0.why) }
             mergesMalformed = night.mergesMalformed
@@ -190,7 +223,8 @@ struct DreamPendingWork: Codable, Sendable {
         }
 
         var night: CognitiveCareNight {
-            CognitiveCareNight(block: block, readAt: readAt, keys: keys, answers: answers, source: source,
+            CognitiveCareNight(block: block, readAt: readAt, keys: keys,
+                questions: questions ?? keys.mapValues { $0.questions.map(\.id) }.filter { $0.value.count == 1 }, answers: answers, source: source,
                 clusters: clusters, merges: merges.map { .init(keep: $0.keep, intoIt: $0.intoIt, why: $0.why) },
                 mergesMalformed: mergesMalformed,
                 stanceChanges: stanceChanges.map { .init(care: $0.care, pressure: $0.pressure, stance: $0.stance) },

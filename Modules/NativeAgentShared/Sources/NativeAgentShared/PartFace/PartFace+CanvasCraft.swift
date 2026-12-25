@@ -165,20 +165,36 @@ extension PartFace.Canvas {
         return shared + craft + shape.needs + shape.may + stroked + (kind == "text" ? textCraft : [])
     }
 
-    var flat: [Item] { items.flatMap(\.flat) }
-    var moves: Bool { items.contains(where: \.moves) }
+    public var flat: [Item] { items.flatMap(\.flat) }
+
+    func containsItem(where matches: (Item) -> Bool) -> Bool {
+        func found(_ item: Item) -> Bool { matches(item) || item.items?.contains(where: found) == true }
+        return items.contains(where: found)
+    }
+
+    func mapping(_ change: (Item) -> Item) -> Self {
+        Self(width: width, height: height, items: items.map { $0.mapping(change) }, stretch: stretch)
+    }
 }
 
 extension PartFace.Canvas.Item {
-    var flat: [Self] { [self] + (items ?? []).flatMap(\.flat) }
+    public var flat: [Self] { [self] + (items ?? []).flatMap(\.flat) }
+
+    fileprivate func mapping(_ change: (Self) -> Self) -> Self {
+        var item = self
+        item.items = items?.map { $0.mapping(change) }
+        return change(item)
+    }
+
     var moves: Bool { motion?.moves == true || (items ?? []).contains(where: \.moves) }
     var paragraph: Bool { kind == "text" && (lines ?? 1) > 1 }
     var saying: String? {
         let named: String? = motion == nil ? said : (said ?? kind) + " moving"
-        guard let ask else { return named }
+        guard let ask else { return handle?.grip.map { (named ?? kind) + " moves " + $0.row } ?? named }
         let quoted: String = asked.map { " \u{201C}" + $0 + "\u{201D}" } ?? ""
         let labelled: String = ask.label.map { ": " + $0 } ?? ""
         let held: String = ask.held.map { " (held: " + $0 + ")" } ?? ""
-        return (named ?? kind + quoted) + " asks" + labelled + held
+        let moved: String = handle?.grip.map { ", moves " + $0.row } ?? ""
+        return (named ?? kind + quoted) + " asks" + labelled + held + moved
     }
 }

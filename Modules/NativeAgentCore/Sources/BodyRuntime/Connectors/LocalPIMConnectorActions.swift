@@ -10,6 +10,17 @@ import MacNerves
 @MainActor
 public enum LocalPIMConnectorActions {
 
+    struct ExpectedReminder {
+        let id: String
+        let title: String?
+    }
+
+    struct ExpectedEvent {
+        let id: String
+        let title: String?
+        let start: Date?
+    }
+
     struct CalendarArgumentError: Error {
         let action: String
         let reason: String
@@ -22,9 +33,9 @@ public enum LocalPIMConnectorActions {
         do throws(CalendarArgumentError) {
             switch tool {
             case "mac_calendar_modify_event": _ = try calendarModifyArguments(input: input)
-            case "mac_calendar_delete_event": _ = try calendarDeleteExpectation(input: input)
+            case "mac_calendar_delete_event": _ = try expectedEvent(input, action: "mac.calendar_delete_event")
             case "mac_reminders_query": _ = try remindersQueryFlags(input: input)
-            case "mac_reminders_delete": _ = try reminderDeleteExpectation(input: input)
+            case "mac_reminders_delete": _ = try expectedReminder(input, action: "mac.reminders_delete")
             case "mac_reminders_update": _ = try reminderUpdateArguments(input: input)
             default: break
             }
@@ -34,81 +45,50 @@ public enum LocalPIMConnectorActions {
         }
     }
 
-    public static func authorizationStatusPayload(localId: String, authorization: EventKitAuthorization) -> [String: JSONValue] {
-        switch localId {
-        case "local_calendar":
-            return statusPayload(source: "calendar", authorization: authorization)
-        case "local_reminders":
-            return statusPayload(source: "reminders", authorization: authorization)
-        default:
-            return [:]
+    struct Time: Sendable {
+        let at: Date
+        let allDay: Bool
+
+        var components: DateComponents {
+            let fields: Set<Calendar.Component> = allDay
+                ? [.calendar, .year, .month, .day]
+                : [.calendar, .timeZone, .year, .month, .day, .hour, .minute, .second]
+            return Calendar(identifier: .gregorian).dateComponents(fields, from: at)
+        }
+
+        func overdue(at now: Date) -> Bool {
+            at < (allDay ? Calendar.current.startOfDay(for: now) : now)
         }
     }
 
-    static func parseInputDate(_ raw: JSONValue?, periodEnd: Bool = false) -> Date? {
-        switch raw {
-        case .string(let s):
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { return nil }
-            if let window = NativeTimestampFormat.dateWordWindow(trimmed) { return periodEnd ? window.end : window.start }
-            if let date = NativeTimestampFormat.parseISO8601(trimmed) { return date }
-            if let epoch = TimeInterval(trimmed) {
-                return Date(timeIntervalSince1970: epoch)
-            }
-            let local = DateFormatter()
-            local.locale = Locale(identifier: "en_US_POSIX")
-            local.timeZone = .current
-            for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy-MM-dd"] {
-                local.dateFormat = format
-                if let d = local.date(from: trimmed) { return d }
-            }
-            return nil
-        case .int(let i):
-            return Date(timeIntervalSince1970: TimeInterval(i))
-        case .double(let d):
-            return Date(timeIntervalSince1970: d)
-        default:
-            return nil
+    static func parseInputDate(_ raw: JSONValue?, periodEnd: Bool = false, now: Date = Date()) -> Date? {
+        inputTime(raw, periodEnd: periodEnd, now: now)?.at
+    }
+
+    static func inputTime(_ raw: JSONValue?, periodEnd: Bool = false, now: Date = Date()) -> Time? {
+        guard let text = raw?.scalarText?.trimmedNonEmpty else { return nil }
+        if let window = calendarDayWindow(text, now: now, calendar: .current) {
+            return Time(at: periodEnd && window.named ? window.end : window.start, allDay: true)
         }
-    }
-
-    static func calendarAuthorizationState() -> String {
-        LocalPIMStore.authorizationState(for: .event)
-    }
-
-    static func reminderAuthorizationState() -> String {
-        LocalPIMStore.authorizationState(for: .reminder)
-    }
-
-    private static func statusPayload(source: String, authorization: EventKitAuthorization) -> [String: JSONValue] {
-        let state = JSONValue.string(authorization.readState)
-        switch authorization {
-        case .granted:
-            return [
-                "status": state,
-                "detail": .string("NativeAgent has read access to local \(source) data through EventKit."),
-            ]
-        case .notDetermined:
-            return [
-                "status": state,
-                "detail": .string("NativeAgent can request local \(source) access directly from macOS."),
-                "remedy": .object(["kind": .string("inspect"),
-                    "instruction": .string("Read the \(source) grant in Mac Integration when access is needed.")]),
-            ]
-        case .limited, .denied, .restricted:
-            let upgrade = source == "calendar" && authorization == .limited ? SystemPermissionPreflight.remedy(source, mode: .read) : nil
-            return [
-                "status": state,
-                "detail": .string("macOS has not granted NativeAgent read access to local \(source) data."),
-                "remedy": upgrade ?? withheldGrantRemedy(source, authorization: authorization) ?? .object(["kind": .string("inspect"),
-                    "instruction": .string("Read the \(source) grant in Mac Integration for its current access level.")]),
-            ]
-        case .unknown:
-            return [
-                "status": state,
-                "detail": .string("NativeAgent could not determine local \(source) access."),
-            ]
+        if let epoch = TimeInterval(text), epoch.isFinite {
+            return Time(at: Date(timeIntervalSince1970: epoch), allDay: false)
         }
+        if let date = NativeTimestampFormat.parseISO8601(text) { return Time(at: date, allDay: false) }
+        let local = DateFormatter()
+        local.locale = Locale(identifier: "en_US_POSIX")
+        local.timeZone = .current
+        for format in ["yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd'T'HH:mm", "yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm"] {
+            local.dateFormat = format
+            if let date = local.date(from: text) { return Time(at: date, allDay: false) }
+        }
+        return nil
+    }
+
+    static func readRefusal(_ entity: EKEntityType, actionId: String, handsBack: Bool) -> JSONValue? {
+        let access = currentEventKitAuthorization(for: entity)
+        guard access != .granted else { return nil }
+        return permissionEnvelope(actionId: actionId, source: entity == .event ? "calendar" : "reminders",
+                                  authorization: access, handsBack: handsBack)
     }
 
     private static func withheldGrantRemedy(_ source: String, authorization: EventKitAuthorization) -> JSONValue? {
@@ -117,10 +97,9 @@ public enum LocalPIMConnectorActions {
         return Repair.why(owner: "macOS \(capability.displayName) grant", tap: SystemPermissionPreflight.settingsPath(capability))
     }
 
-    static func permissionEnvelope(actionId: String, source: String, status: String, mode: InlineInteraction.AccessMode? = nil,
+    static func permissionEnvelope(actionId: String, source: String, authorization: EventKitAuthorization, mode: InlineInteraction.AccessMode? = nil,
                                    handsBack: Bool) -> JSONValue {
         if handsBack { return SkillRunContext.handBack("macOS \(source.capitalized) permission") }
-        let authorization = currentEventKitAuthorization(for: source == "calendar" ? .event : .reminder)
         let withheld = withheldGrantRemedy(source, authorization: authorization)
         let message = withheld == nil ? "NativeAgent needs \(source.capitalized). Allow it on the permission card."
             : "NativeAgent needs \(source.capitalized) access. The user controls this grant in System Settings."
@@ -128,10 +107,33 @@ public enum LocalPIMConnectorActions {
             "status": .string("needs_permission"),
             "actionId": .string(actionId),
             "source": .string("eventkit"),
-            "access": .string(status),
+            "access": .string(authorization.readState),
             "message": .string(message),
             "remedy": withheld ?? SystemPermissionPreflight.remedy(source, mode: mode) ?? .null,
         ])
+    }
+
+    static func expectedReminder(_ input: [String: JSONValue], action: String) throws(CalendarArgumentError) -> ExpectedReminder {
+        guard let id = ThingArgument.id(input["id"])?.trimmedNonEmpty else {
+            throw CalendarArgumentError(action: action, reason: "Give the reminder, or its exact id.")
+        }
+        return ExpectedReminder(id: id, title: ThingArgument.saw("title", in: input["id"]))
+    }
+
+    static func expectedEvent(_ input: [String: JSONValue], action: String) throws(CalendarArgumentError) -> ExpectedEvent {
+        guard let id = ThingArgument.id(input["id"])?.trimmedNonEmpty else {
+            throw CalendarArgumentError(action: action, reason: "Give the event, or its exact id.")
+        }
+        let start = ThingArgument.saw("start_at", in: input["id"])
+        let at = start.flatMap { parseInputDate(.string($0)) }
+        guard start == nil || at != nil else { throw CalendarArgumentError(action: action, reason: "The event's start_at is not a time.") }
+        return ExpectedEvent(id: id, title: ThingArgument.saw("title", in: input["id"]), start: at)
+    }
+
+    static func changed(_ event: EKEvent, since expected: ExpectedEvent) -> Bool {
+        if let title = expected.title, title != PIMEvent.title(event) { return true }
+        if let start = expected.start, !LocalPIMStore.startMatches(event.startDate, start) { return true }
+        return false
     }
 
     static func inputBool(_ input: [String: JSONValue], key: String, defaultValue: Bool, action: String) throws(CalendarArgumentError) -> Bool {
@@ -142,12 +144,10 @@ public enum LocalPIMConnectorActions {
         return value
     }
 
-    nonisolated static let isoFields: Set<String> = ["now", "rangeStart", "rangeEnd", "start", "end", "startAt", "endAt",
-        "modifiedAt", "modified_at", "dueAt", "dueDate", "completedAt"]
+    nonisolated static let isoFields: Set<String> = ["now", "range_start", "range_end", "start", "end", "start_at", "end_at",
+        "modified_at", "due_at", "due_date", "completed_at"]
 
     nonisolated static func iso(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.timeZone = .current
-        return formatter.string(from: date)
+        NativeTimestampFormat.zoned(date, in: .current)
     }
 }

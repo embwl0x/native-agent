@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `SystemMacAXElementSource+Attributes.swift` | Checked AX attributes, topology, masking and disclosure protection; an element that has no enabled attribute at all is enabled |
+// Blueprint: | `SystemMacAXElementSource+Attributes.swift` | Checked AX attributes, topology, masking and disclosure protection; an element that has no enabled attribute at all is enabled; a web area is read with its address |
 
 extension SystemMacAXElementSource {
     public func settableAttributes(of ref: MacAXElementRef, context: MacOperationContext) -> [String] {
@@ -184,6 +184,9 @@ extension SystemMacAXElementSource {
                 labelUnreadable: names.unreadable
             )
             attributes.listRead = list.children
+            if role == "AXWebArea", queryPID == nil {
+                attributes.address = MacWindowPage.address(try? MacAXAttributeRead.checkedRaw(element, kAXURLAttribute, context: context))
+            }
             if queryPID != nil {
                 var fields: [String: JSONValue] = [:]
                 for (key, attribute) in [("description", kAXDescriptionAttribute), ("help", kAXHelpAttribute),

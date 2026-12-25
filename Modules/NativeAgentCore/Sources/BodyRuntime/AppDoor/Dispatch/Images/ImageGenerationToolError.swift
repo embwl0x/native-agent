@@ -30,19 +30,11 @@ enum ImageGenerationToolError: Error, Equatable, Sendable, LocalizedError {
                 route in Providers.
                 """
         case .codexUnavailable:
-            return """
-                [image_generation_codex_unavailable] Codex image generation is unavailable. It requires the Codex command-line tool installed on \
-                this Mac and signed in with an account that can use Codex image generation. Install the Codex command-line tool if needed, then \
-                run `codex login` in Terminal. Signing in to ChatGPT chat in NativeAgent alone does not complete this setup.
-                """
+            return "[image_generation_codex_unavailable] I need Codex CLI on this Mac to draw with your ChatGPT sign-in."
         case .codexFailed(let exitCode, let message):
             return "[image_generation_codex_failed] codex exec exited \(exitCode): \(message)"
         case .noCodexImagesFound:
-            return """
-                [image_generation_no_artifact] Codex returned no collectable image. Check image-generation access in the installed Codex \
-                CLI/account. To choose the separately billed OpenAI API instead, open Providers, set up OpenAI with an API key, then select \
-                OpenAI for Work before calling image.generate.
-                """
+            return "[image_generation_no_artifact] I couldn’t find a picture from Codex. Check whether your ChatGPT account can make images."
         case .notConfigured:
             return """
                 [image_generation_openai_api_unavailable] OpenAI API images need a separately billed API key. In Providers, set up OpenAI and \
@@ -50,7 +42,7 @@ enum ImageGenerationToolError: Error, Equatable, Sendable, LocalizedError {
                 """
         case .authRejected:
             return """
-                [image_generation_auth_error] OpenAI rejected the API key. On the Mac, open Providers → Accounts or Add a provider → \
+                [image_generation_auth_error] OpenAI rejected the API key. On the Mac, open Providers → Accounts → \
                 OpenAI API → Add key. Save the replacement in protected entry, then try again.
                 """
         case .apiError(let status, let message):

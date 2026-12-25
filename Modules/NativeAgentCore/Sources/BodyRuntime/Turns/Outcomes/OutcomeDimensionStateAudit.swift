@@ -46,10 +46,11 @@ public struct OutcomeDimensionStateAudit: Sendable, Equatable {
     }
 
     struct Population {
+        private static let dimensions = ResponseOutcomeObservationV2.requiredDimensionKeys
         var total = 0
         var present = 0
         var distributions = Dictionary(
-            uniqueKeysWithValues: ResponseOutcomeObservationV2.requiredDimensionKeys.map {
+            uniqueKeysWithValues: Self.dimensions.map {
                 ($0, [OutcomeEvidenceState: Int]())
             }
         )
@@ -57,9 +58,8 @@ public struct OutcomeDimensionStateAudit: Sendable, Equatable {
             total += 1
             guard let observation else { return }
             present += 1
-            for dimension in ResponseOutcomeObservationV2.requiredDimensionKeys {
-                guard let state = observation.dimensionStates[dimension] else { continue }
-                distributions[dimension, default: [:]][state, default: 0] += 1
+            for dimension in Self.dimensions {
+                distributions[dimension, default: [:]][observation.dimensionStates[dimension] ?? .unknown, default: 0] += 1
             }
         }
 

@@ -1,48 +1,20 @@
 import Foundation
 
-// Blueprint: | `TranscriptPress.swift` | Actor-owned transcript blocks, rendered paragraphs and acknowledged per-reader edit scripts |
+// Blueprint: | `TranscriptPress.swift` | Actor-owned transcript blocks, rendered paragraphs, none of which leave the process that draws them, and what is next for each reader after the version it shows (`next`), which it asks for once that one stands: its opening page alone first, a bigger step for a slow one, and after a step that could not be laid nothing until the page changes |
 
-public struct TranscriptRenderedParagraph: Equatable, Sendable, Codable {
+public struct TranscriptRenderedParagraph: Equatable, Sendable {
     public var block: TranscriptBlock
     public var body: AttributedString
     public var separator: AttributedString
-    public var hidden: AttributedString
     public var mapping: TranscriptRevealMapping
+    var rendered: String?
 
-    public init(block: TranscriptBlock, body: AttributedString, separator: AttributedString, hidden: AttributedString,
-                mapping: TranscriptRevealMapping) {
-        (self.block, self.body, self.separator, self.hidden) = (block, body, separator, hidden)
-        self.mapping = mapping
-    }
-
-    private enum CodingKeys: String, CodingKey { case block, body, separator, hidden, mapping }
-
-    public init(from decoder: any Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        block = try values.decode(TranscriptBlock.self, forKey: .block)
-        body = try values.decode(AttributedString.self, forKey: .body, configuration: TranscriptAttributes.self)
-        separator = try values.decode(AttributedString.self, forKey: .separator, configuration: TranscriptAttributes.self)
-        hidden = try values.decode(AttributedString.self, forKey: .hidden, configuration: TranscriptAttributes.self)
-        mapping = try values.decode(TranscriptRevealMapping.self, forKey: .mapping)
-    }
-
-    public func encode(to encoder: any Encoder) throws {
-        var values = encoder.container(keyedBy: CodingKeys.self)
-        try values.encode(block, forKey: .block)
-        try values.encode(body, forKey: .body, configuration: TranscriptAttributes.self)
-        try values.encode(separator, forKey: .separator, configuration: TranscriptAttributes.self)
-        try values.encode(hidden, forKey: .hidden, configuration: TranscriptAttributes.self)
-        try values.encode(mapping, forKey: .mapping)
+    public init(block: TranscriptBlock, body: AttributedString, separator: AttributedString, mapping: TranscriptRevealMapping) {
+        (self.block, self.body, self.separator, self.mapping) = (block, body, separator, mapping)
     }
 }
 
-public struct TranscriptParagraphEdit: Equatable, Sendable, Codable {
-    public var start: Int
-    public var removed: Int
-    public var inserted: [TranscriptRenderedParagraph]
-}
-
-public struct TranscriptRevealCut: Equatable, Sendable, Codable {
+public struct TranscriptRevealCut: Equatable, Sendable {
     public var utf8End: Int
     public var utf16End: Int
     public var markdownEnd: Int
@@ -52,57 +24,61 @@ public struct TranscriptRevealCut: Equatable, Sendable, Codable {
     }
 }
 
-public struct TranscriptLiveLine: Equatable, Sendable, Codable {
+public struct TranscriptLiveLine: Equatable, Sendable {
     public var rowID: String
     public var text: String
     public var glyphs: String
     public var streaming: Bool
     public var cuts: [String: [TranscriptRevealCut]]
+    public var things: [String: TranscriptRevealCut] = [:]
 }
 
-public struct TranscriptPressEdits: Equatable, Sendable, Codable {
-    public var base: UUID?
-    public var id: UUID
+public struct TranscriptReadMark: Equatable, Sendable {
+    public let savedID: String?
+    public let complete: Bool
+
+    public init(savedID: String?, complete: Bool) {
+        self.savedID = savedID
+        self.complete = complete
+    }
+}
+
+public struct TranscriptPressStep: Equatable, Sendable {
+    public var version: Int
     public var edits: [TranscriptParagraphEdit]
     public var live: TranscriptLiveLine?
-    public var wordKeys: [String]
     public var issue: String?
     public var complete: Bool
     public var pageRows: Int?
-}
-
-public struct TranscriptFace: FaceValue {
-    public var readers: [UUID: TranscriptPressEdits]
+    public var readMarks: [String: TranscriptReadMark] = [:]
+    public var joints: [String: TranscriptJoint] = [:]
 }
 
 public struct TranscriptPressInput<Row: TranscriptRow>: Sendable {
     public var session: String
     public var presentation: String
     public var groups: [TranscriptGroup<Row>]
-    public var exchanges: [OtherRoomExchange]
     public var cards: [String: [String]]
     public var faceEpoch: String
     public var face: @Sendable (Row) -> TranscriptRowFace
-    public var wanted: @Sendable ([[Row]]) -> Void
     public var door: TranscriptDoor
-    public var useCarriedWords: Bool
     public var liveID: String?
     public var liveText: String?
     public var openingParagraphs: Int
+    public var openingAt: String?
     public var hasEarlierMessages: Bool
     public var pageRows: Int?
+    public var readMarks: [String: TranscriptReadMark] = [:]
 
-    public init(session: String, presentation: String, groups: [TranscriptGroup<Row>], exchanges: [OtherRoomExchange], cards: [String: [String]],
+    public init(session: String, presentation: String, groups: [TranscriptGroup<Row>], cards: [String: [String]],
                 faceEpoch: String, face: @escaping @Sendable (Row) -> TranscriptRowFace,
-                wanted: @escaping @Sendable ([[Row]]) -> Void,
                 door: TranscriptDoor, liveID: String?, liveText: String?,
-                openingParagraphs: Int, useCarriedWords: Bool = false, hasEarlierMessages: Bool = false, pageRows: Int? = nil) {
-        (self.session, self.groups, self.exchanges, self.cards) = (session, groups, exchanges, cards)
+                openingParagraphs: Int, openingAt: String? = nil, hasEarlierMessages: Bool = false, pageRows: Int? = nil) {
+        (self.session, self.groups, self.cards) = (session, groups, cards)
         self.presentation = presentation
-        (self.faceEpoch, self.face, self.wanted) = (faceEpoch, face, wanted)
+        (self.faceEpoch, self.face) = (faceEpoch, face)
         (self.door, self.liveID, self.liveText) = (door, liveID, liveText)
-        self.useCarriedWords = useCarriedWords
-        self.openingParagraphs = openingParagraphs
+        (self.openingParagraphs, self.openingAt) = (openingParagraphs, openingAt)
         self.hasEarlierMessages = hasEarlierMessages
         self.pageRows = pageRows
     }
@@ -119,17 +95,18 @@ public actor TranscriptPress<Row: TranscriptRow> {
     private struct Printed: Equatable {
         var paragraphs: [TranscriptRenderedParagraph] = []
         var live: TranscriptLiveLine?
-        var wordKeys: [String] = []
         var failure: String?
         var unconfirmedReply = false
         var complete = false
         var pageRows: Int?
+        var readMarks: [String: TranscriptReadMark] = [:]
+        var joints: [String: TranscriptJoint] = [:]
         var tail: (layout: UUID, range: Range<Int>, day: Date)?
 
         static func == (lhs: Self, rhs: Self) -> Bool {
-            guard lhs.live == rhs.live, lhs.wordKeys == rhs.wordKeys, lhs.failure == rhs.failure,
+            guard lhs.live == rhs.live, lhs.failure == rhs.failure,
                   lhs.unconfirmedReply == rhs.unconfirmedReply, lhs.complete == rhs.complete,
-                  lhs.pageRows == rhs.pageRows else { return false }
+                  lhs.pageRows == rhs.pageRows, lhs.readMarks == rhs.readMarks, lhs.joints == rhs.joints else { return false }
             if let a = lhs.tail, let b = rhs.tail, a.layout == b.layout {
                 return lhs.paragraphs[a.range].elementsEqual(rhs.paragraphs[b.range])
             }
@@ -151,6 +128,11 @@ public actor TranscriptPress<Row: TranscriptRow> {
         var scale: Double
         var day = Calendar.current.startOfDay(for: Date())
         init(_ geometry: TranscriptReaderGeometry) { width = geometry.width.rounded(.down); scale = geometry.scale }
+
+        var user: ParagraphFormat { .init(width: width, scale: scale, day: nil) }
+        var gap: ParagraphFormat { .init(width: 0, scale: scale, day: day) }
+        var body: ParagraphFormat { .init(width: 0, scale: scale, day: nil) }
+        var keys: [ParagraphFormat] { [user, gap, body] }
     }
 
     private struct ParagraphFormat: Hashable {
@@ -160,59 +142,48 @@ public actor TranscriptPress<Row: TranscriptRow> {
     }
 
     private struct Selection: Equatable {
-        var groupIDs: [String]
-        var rows: [[Row]]
-        var toolGroups: [Bool]
-        var gaps: [Date?]
-        var exchanges: [OtherRoomExchange]
+        var groups: [TranscriptGroup<Row>]
         var cards: [String: [String]]
         var faceEpoch: String
         var door: TranscriptDoor
-        var useCarriedWords: Bool
         var liveID: String?
         var liveText: String?
         var hasEarlierMessages: Bool
+        var readMarks: [String: TranscriptReadMark]
 
         init(_ input: TranscriptPressInput<Row>) {
-            groupIDs = input.groups.map(\.id); rows = input.groups.map(\.messages)
-            toolGroups = input.groups.map(\.isToolGroup); gaps = input.groups.map(\.gapAbove)
-            exchanges = input.exchanges; cards = input.cards; faceEpoch = input.faceEpoch; door = input.door
-            useCarriedWords = input.useCarriedWords
+            groups = input.groups
+            cards = input.cards; faceEpoch = input.faceEpoch; door = input.door
             liveID = input.liveID; liveText = input.liveText
             hasEarlierMessages = input.hasEarlierMessages
+            readMarks = input.readMarks
         }
     }
 
     private struct Saved {
         var selection: Selection
-        var words: [String: String]
         var value: Printed
         var complete: Bool
     }
 
     private final class Session {
         let cache = TranscriptBuildCache<Row>()
-        var words: [String: String] = [:]
         var markdown = TranscriptLiveMarkdown()
         var paragraphs: [String: [ParagraphFormat: TranscriptRenderedParagraph]] = [:]
         var printed: [Format: [String: Saved]] = [:]
         private var recentFormats: [Format] = []
 
-        func keep(_ value: Printed, input: TranscriptPressInput<Row>, format: Format, words: [String: String], complete: Bool) {
+        func keep(_ value: Printed, input: TranscriptPressInput<Row>, format: Format, complete: Bool) {
             printed[format, default: [:]][input.presentation] =
-                Saved(selection: Selection(input), words: words, value: value, complete: complete)
+                Saved(selection: Selection(input), value: value, complete: complete)
             recentFormats.removeAll { $0 == format }
             recentFormats.append(format)
             while recentFormats.count > 2 {
                 let old = recentFormats.removeFirst()
                 printed.removeValue(forKey: old)
-                let user = ParagraphFormat(width: old.width, scale: old.scale, day: nil)
-                let gap = ParagraphFormat(width: 0, scale: old.scale, day: old.day)
-                let keepsUser = recentFormats.contains { $0.width == old.width && $0.scale == old.scale }
-                let keepsGap = recentFormats.contains { $0.day == old.day && $0.scale == old.scale }
+                let expired = Set(old.keys).subtracting(recentFormats.flatMap(\.keys))
                 for key in paragraphs.keys {
-                    if !keepsUser { paragraphs[key]?.removeValue(forKey: user) }
-                    if !keepsGap { paragraphs[key]?.removeValue(forKey: gap) }
+                    for format in expired { paragraphs[key]?.removeValue(forKey: format) }
                 }
             }
         }
@@ -238,50 +209,60 @@ public actor TranscriptPress<Row: TranscriptRow> {
     private final class Reader {
         var input: TranscriptPressInput<Row>
         let session: Session
-        var words: [String: String] = [:]
         var current = Printed()
-        var applied = Printed()
-        var appliedID: UUID?
-        var sent: [UUID: Printed] = [:]
-        var packet: TranscriptPressEdits?
+        var isPrinted = false
+        var shown = Printed()
+        var given: Printed?
+        var version = 0
         var opening = true
-        var openingApplied: Set<UUID> = []
-        var paintedID: UUID?
-        var openingStopped = false
         var unwrittenLiveRows: Set<String> = []
         init(_ input: TranscriptPressInput<Row>, session: Session) { self.input = input; self.session = session }
     }
 
-    private let feed: FaceFeedSource
     private var readers: [UUID: Reader] = [:]
     private var layouts: [UUID: Layout] = [:]
     private var sessions: [String: Session] = [:]
     private var pending: Set<UUID> = []
+    private var asks: [UUID: CheckedContinuation<TranscriptPressStep?, Never>] = [:]
     private var printing = false
-    private var outbox: [String: TranscriptFace] = [:]
-    private var sending = false
     private let log = ModuleLog(category: "TranscriptPress")
 
-    public init(feed: FaceFeedSource) { self.feed = feed }
+    public init() {}
 
     public func openReader(_ geometry: TranscriptReaderGeometry, render: @escaping RenderParagraph) {
         layouts[geometry.reader] = Layout(geometry: geometry, render: render)
     }
 
-    public func update(reader id: UUID, input: TranscriptPressInput<Row>) async {
+    public func next(reader id: UUID, after version: Int) async -> TranscriptPressStep? {
+        guard layouts[id] != nil else { return nil }
+        if let reader = readers[id] { stands(id, reader, at: version) }
+        return await withCheckedContinuation { answer in
+            asks.updateValue(answer, forKey: id)?.resume(returning: nil)
+            hand(id)
+        }
+    }
+
+    private func stands(_ id: UUID, _ reader: Reader, at version: Int) {
+        guard let given = reader.given else { return }
+        guard version == reader.version else { reader.opening = false; return }
+        (reader.shown, reader.given) = (given, nil)
+        guard reader.opening, !given.paragraphs.isEmpty else { return }
+        reader.opening = false
+        enqueue(id)
+    }
+
+    public func update(reader id: UUID, input: TranscriptPressInput<Row>) {
         guard let geometry = layouts[id]?.geometry else { return }
         let reader: Reader
-        let mounting = readers[id]?.input.session != input.session
-        if let existing = readers[id], existing.input.session == input.session {
+        let mounting = readers[id] == nil
+        if let existing = readers[id] {
             reader = existing
             reader.input = input
-            reader.openingStopped = false
         } else {
             let session: Session
             if let existing = sessions[input.session] { session = existing }
             else { session = Session(); sessions[input.session] = session }
             reader = Reader(input, session: session)
-            reader.words = session.words
             readers[id] = reader
         }
         if let liveID = input.liveID, input.liveText?.isEmpty == false { reader.unwrittenLiveRows.insert(liveID) }
@@ -290,37 +271,26 @@ public actor TranscriptPress<Row: TranscriptRow> {
             if reader.unwrittenLiveRows.isEmpty { break }
         }
         if mounting, let saved = reader.session.ready(input, format: Format(geometry)) {
-            reader.current = Self.openingPage(saved.value, count: input.openingParagraphs)
-            reader.words = saved.words
+            reader.current = Self.openingPage(saved.value, input: input)
             log("reuse session=%@ reader=%@ paragraphs=%ld renders=0", input.session, id.uuidString, saved.value.paragraphs.count)
-            await publish(reader)
-            guard readers[id] === reader else { return }
+            publish(id, reader)
             if !reader.current.paragraphs.isEmpty { return }
         }
         enqueue(id)
     }
 
-    public func words(reader id: UUID, values: [String: String]) async {
-        guard let session = readers[id]?.session else { return }
-        session.words = values
-        for (other, reader) in readers where reader.session === session && reader.words != values {
-            reader.words = values
-            enqueue(other)
-        }
-    }
-
     public func live(reader id: UUID, rowID: String, text: String) -> Bool {
-        guard let reader = readers[id], !reader.openingStopped, reader.input.liveID == rowID,
+        guard let reader = readers[id], reader.input.liveID == rowID,
               let group = reader.input.groups.last, !group.isToolGroup, let row = group.messages.first,
-              row.role == "assistant", row.id == rowID, let shown = reader.input.liveText, !shown.isEmpty, text.hasPrefix(shown) else { return false }
-        if reader.input.liveText == text { return true }
+              row.role == "assistant", row.id == rowID, let shown = reader.input.liveText, !shown.isEmpty, text.utf8.starts(with: shown.utf8) else { return false }
+        if shown.utf8.count == text.utf8.count { return true }
         reader.input.liveText = text
         schedule(id)
         return true
     }
 
     private func printTail(_ reader: Reader, row: Row, text: String, layout: Layout, format: Format,
-                           tail: (layout: UUID, range: Range<Int>, day: Date)) async -> Bool {
+                           tail: (layout: UUID, range: Range<Int>, day: Date)) -> Bool {
         let input = reader.input
         let readable = ChatRichContentParser.visibleText(TranscriptGrouping.readableText(text))
         let pieces = reader.session.markdown.pieces(rowID: row.id, text: readable)
@@ -341,7 +311,7 @@ public actor TranscriptPress<Row: TranscriptRow> {
             reader.current.tail = nil
             reader.current.failure = "Transcript rendering failed: " + error.localizedDescription
         }
-        await publish(reader)
+        publish(layout.geometry.reader, reader)
         return true
     }
 
@@ -354,67 +324,24 @@ public actor TranscriptPress<Row: TranscriptRow> {
         if readers[id] != nil { enqueue(id) }
     }
 
-    public func revealed(reader id: UUID, rowID: String) async {
+    public func revealed(reader id: UUID, rowID: String) {
         guard let reader = readers[id], reader.current.live?.rowID == rowID,
               reader.current.live?.streaming == false else { return }
         reader.session.revealed(reader.current)
         reader.current.live = nil
-        await publish(reader)
+        publish(id, reader)
     }
 
-    @discardableResult
-    public func applied(reader id: UUID, script: UUID) async -> Bool {
-        guard let reader = readers[id], let printed = reader.sent[script] else { return false }
-        reader.applied = printed
-        reader.appliedID = script
-        reader.sent = [:]
-        reader.packet = nil
-        if reader.opening {
-            reader.openingApplied.insert(script)
-            finishOpening(id, reader)
-            return true
-        }
-        if printed != reader.current { await publish(reader) }
-        return true
-    }
-
-    public func painted(reader id: UUID, script: UUID) {
-        guard let reader = readers[id], reader.opening, !reader.openingStopped,
-              reader.sent[script] != nil || reader.openingApplied.contains(script) else { return }
-        reader.paintedID = script
-        finishOpening(id, reader)
-    }
-
-    private func finishOpening(_ id: UUID, _ reader: Reader) {
-        guard let painted = reader.paintedID, reader.openingApplied.contains(painted) else { return }
-        reader.opening = false
-        reader.openingApplied = []
-        reader.paintedID = nil
-        enqueue(id)
-    }
-
-    public func remove(reader id: UUID) async {
+    public func remove(reader id: UUID) {
         layouts.removeValue(forKey: id)
-        guard let reader = readers.removeValue(forKey: id) else { return }
+        readers.removeValue(forKey: id)
         pending.remove(id)
-        await postSession(reader.input.session)
+        asks.removeValue(forKey: id)?.resume(returning: nil)
     }
 
     public func forgetSessions(except kept: Set<String>) {
         let read = Set(readers.values.map(\.input.session))
         sessions = sessions.filter { kept.contains($0.key) || read.contains($0.key) }
-    }
-
-    public func rejected(reader id: UUID, script: UUID) {
-        guard let reader = readers[id], reader.sent[script] != nil else { return }
-        reader.packet = nil
-        reader.openingStopped = true
-        reader.opening = false
-    }
-
-    public func rebase(reader id: UUID) async {
-        guard let reader = readers[id] else { return }
-        await publish(reader)
     }
 
     private func enqueue(_ id: UUID) {
@@ -438,18 +365,18 @@ public actor TranscriptPress<Row: TranscriptRow> {
     }
 
     private func printReader(_ id: UUID, _ reader: Reader) async {
-        guard !reader.openingStopped, let layout = layouts[id] else { return }
+        guard let layout = layouts[id] else { return }
         guard !reader.opening || reader.current.paragraphs.isEmpty else { return }
         let input = reader.input
         let format = Format(layout.geometry)
         let session = reader.session
         if !reader.opening, let tail = reader.current.tail, tail.day == format.day,
            let row = input.groups.last?.messages.first, row.id == input.liveID,
-           let text = input.liveText, await printTail(reader, row: row, text: text, layout: layout, format: format, tail: tail) { return }
-        if !reader.opening, let saved = session.ready(input, format: format), saved.complete, saved.words == reader.words {
+           let text = input.liveText, printTail(reader, row: row, text: text, layout: layout, format: format, tail: tail) { return }
+        if !reader.opening, let saved = session.ready(input, format: format), saved.complete {
             reader.current = saved.value
             reader.current.pageRows = input.pageRows
-            await publish(reader)
+            publish(id, reader)
             return
         }
         var prepared: [String: [TranscriptPiece]] = [:]
@@ -460,119 +387,106 @@ public actor TranscriptPress<Row: TranscriptRow> {
             prepared[liveID] = session.markdown.pieces(rowID: liveID, text: readable)
             liveText = readable
         }
-        let words = reader.words
         let cards = input.cards
-        func build(_ groups: [TranscriptGroup<Row>], exchanges: [OtherRoomExchange]) -> TranscriptDocument {
+        func build(_ groups: [TranscriptGroup<Row>]) -> TranscriptDocument {
             var door = input.door
             door.live = input.liveID.map { .init(rowID: $0, waiting: input.door.live?.waiting ?? "") }
-            let authored: ((String) -> String?)? = input.useCarriedWords ? nil : { words[$0] }
-            var folds: [[Row]] = []
-            let document = TranscriptBuilder.build(TranscriptThread(
-                groups: groups, exchanges: exchanges, face: input.face,
-                words: authored, cards: { cards[$0] ?? [] }, faceEpoch: input.faceEpoch,
-                livePieces: prepared, wanted: { folds.append($0) },
-                door: door
+            return TranscriptBuilder.build(TranscriptThread(
+                groups: groups, face: input.face,
+                cards: { cards[$0] ?? [] }, faceEpoch: input.faceEpoch,
+                livePieces: prepared, door: door
             ), cache: session.cache)
-            if !folds.isEmpty { input.wanted(folds) }
-            return document
         }
         if reader.opening {
-            let rooms = input.exchanges.isEmpty ? [:] : OtherRoomExchange.anchored(input.exchanges, to: input.groups.compactMap { group in
-                group.messages.first.flatMap { row in UserDisplayFormatters.parseISOTimestamp(row.createdAt).map { (id: group.id, at: $0) } }
-            })
-            var count = min(max(1, input.openingParagraphs / 4), input.groups.count)
+            let at = input.openingAt.flatMap { row in input.groups.firstIndex { $0.messages.contains { $0.id == row } } }
+            let room = input.groups.count - (at ?? 0)
+            var count = min(max(1, input.openingParagraphs / 4), room)
             while true {
-                let groups = Array(input.groups.suffix(count))
-                let kept = Set(groups.map(\.id) + [""])
-                let exchanges = rooms.filter { kept.contains($0.key) }.values.flatMap { $0 }
-                let document = build(groups, exchanges: exchanges)
-                if Self.openingStart(document.blocks, lines: input.openingParagraphs) != nil || count == input.groups.count {
-                    await printDocument(document, reader: reader, layout: layout, input: input, format: format,
-                                        words: words, liveText: liveText, complete: count == input.groups.count)
+                let groups = at.map { Array(input.groups[$0...].prefix(count)) } ?? Array(input.groups.suffix(count))
+                let document = build(groups)
+                let page = Self.openingRange(document.blocks, from: at == nil ? nil : 0, joints: document.joints, lines: input.openingParagraphs)
+                if page != nil || count == room {
+                    await printDocument(document, reader: reader, layout: layout, input: input, format: format, liveText: liveText,
+                                        page: page, complete: count == input.groups.count)
                     return
                 }
-                count += min(count, input.groups.count - count)
+                count += min(count, room - count)
             }
         }
-        await printDocument(build(input.groups, exchanges: input.exchanges), reader: reader, layout: layout,
-                            input: input, format: format, words: words, liveText: liveText, complete: true)
+        await printDocument(build(input.groups), reader: reader, layout: layout,
+                            input: input, format: format, liveText: liveText, complete: true)
     }
 
     private func printDocument(_ document: TranscriptDocument, reader: Reader, layout: Layout,
-                               input: TranscriptPressInput<Row>, format: Format, words: [String: String], liveText: String?, complete: Bool) async {
+                               input: TranscriptPressInput<Row>, format: Format, liveText: String?,
+                               page: Range<Int>? = nil, complete: Bool) async {
         let geometry = layout.geometry
         let id = geometry.reader
         let session = reader.session
         let opening = reader.current.paragraphs.isEmpty
         let revealID = liveText == nil ? reader.current.live?.rowID : input.liveID
-        let priority: [Int]
-        if opening || (geometry.viewport.isEmpty && reader.appliedID == nil) {
-            let start = Self.openingStart(document.blocks, lines: input.openingParagraphs) ?? 0
-            priority = Array(start..<document.blocks.count)
-        } else {
-            priority = document.blocks.indices.filter { geometry.viewport.contains(document.blocks[$0].id) }
-        }
-        let prioritized = Set(priority)
-        let rest = document.blocks.indices.filter { !prioritized.contains($0) }
-        let restyling = !priority.isEmpty && reader.current.paragraphs.lazy.map(\.block).elementsEqual(document.blocks)
-        var values: [String: TranscriptRenderedParagraph] = [:]
         var renders = 0
         do {
-            for position in priority + rest {
-                let block = document.blocks[position]
-                let result = try render(block, layout: layout, format: format, session: session, revealID: revealID)
-                values[block.id] = result.paragraph
-                if result.rendered { renders += 1 }
-                if opening || restyling, position == priority.last {
-                    var visible = opening ? Printed() : reader.current
-                    for target in priority {
-                        guard let value = values[document.blocks[target].id] else {
-                            throw CocoaError(.coderReadCorrupt,
-                                userInfo: [NSLocalizedDescriptionKey: "The press has no rendered viewport paragraph."])
-                        }
-                        if opening { visible.paragraphs.append(value) }
-                        else { visible.paragraphs[target] = value }
-                    }
-                    visible.live = liveLine(reader, paragraphs: visible.paragraphs, input: input, text: liveText)
-                    reader.current = visible
-                    if opening { session.keep(visible, input: input, format: format, words: words, complete: false) }
-                    if renders > 0 { log("viewport session=%@ reader=%@ count=%ld", input.session, id.uuidString, renders) }
-                    await publish(reader)
-                    if opening { return }
-                    guard readers[id] === reader, !reader.openingStopped, layouts[id]?.geometry == geometry else { return }
+            let priority: [Int]
+            let restyling = !opening && reader.current.paragraphs.lazy.map(\.block).elementsEqual(document.blocks)
+            if opening || (restyling && geometry.viewport.isEmpty && reader.version == 0) {
+                let page = page ?? Self.openingRange(document.blocks, from: nil, joints: document.joints, lines: input.openingParagraphs)
+                priority = Array(page ?? document.blocks.indices)
+            } else if restyling, !geometry.viewport.isEmpty {
+                priority = document.blocks.indices.filter { geometry.viewport.contains(document.blocks[$0].id) }
+            } else { priority = [] }
+            if !priority.isEmpty {
+                var visible = opening ? Printed() : reader.current
+                for target in priority {
+                    let result = try render(document.blocks[target], layout: layout, format: format, session: session, revealID: revealID)
+                    if result.rendered { renders += 1 }
+                    if opening { visible.paragraphs.append(result.paragraph) }
+                    else { visible.paragraphs[target] = result.paragraph }
                 }
+                visible.readMarks = input.readMarks
+                visible.live = liveLine(reader, paragraphs: visible.paragraphs, input: input, text: liveText)
+                if opening { visible.joints = Self.openingJoints(visible.paragraphs, of: document.joints, input: input) }
+                reader.current = visible
+                if opening { session.keep(visible, input: input, format: format, complete: false) }
+                if renders > 0 { log("viewport session=%@ reader=%@ count=%ld", input.session, id.uuidString, renders) }
+                publish(id, reader)
+                if opening { return }
+                await Task.yield()
+                guard readers[id] === reader, layouts[id]?.geometry == geometry, !pending.contains(id) else { return }
             }
-            let paragraphs = try document.blocks.map { block in
-                guard let value = values[block.id] else {
-                    throw CocoaError(.coderReadCorrupt, userInfo: [NSLocalizedDescriptionKey: "The press has no rendered paragraph."])
-                }
-                return value
+            let ready = Set(priority)
+            var paragraphs: [TranscriptRenderedParagraph] = []
+            paragraphs.reserveCapacity(document.blocks.count)
+            for (position, block) in document.blocks.enumerated() {
+                if ready.contains(position) { paragraphs.append(reader.current.paragraphs[position]); continue }
+                let result = try render(block, layout: layout, format: format, session: session, revealID: revealID)
+                if result.rendered { renders += 1 }
+                paragraphs.append(result.paragraph)
             }
             let live = liveLine(reader, paragraphs: paragraphs, input: input, text: liveText)
-            let keys = input.groups.flatMap { session.cache.entries[$0.id]?.wordKeys ?? [] }.sorted()
-            reader.current = Printed(paragraphs: paragraphs, live: live, wordKeys: keys, complete: complete && !input.hasEarlierMessages,
-                                     pageRows: complete ? input.pageRows : nil)
+            reader.current = Printed(paragraphs: paragraphs, live: live, complete: complete && !input.hasEarlierMessages && input.door.apart.isEmpty,
+                                     pageRows: complete ? input.pageRows : nil, readMarks: input.readMarks, joints: document.joints)
             if !pending.contains(id), let liveID = input.liveID,
                let start = paragraphs.firstIndex(where: { $0.block.messageID == liveID }) {
                 let end = paragraphs[start...].firstIndex(where: { $0.block.messageID != liveID }) ?? paragraphs.endIndex
                 reader.current.tail = (UUID(), start..<end, format.day)
             }
-            session.keep(reader.current, input: input, format: format, words: words, complete: complete)
+            session.keep(reader.current, input: input, format: format, complete: complete)
             if renders > 0 {
                 log("render session=%@ reader=%@ count=%ld paragraphs=%ld", input.session, id.uuidString, renders, paragraphs.count)
             }
         } catch {
             reader.current.failure = "Transcript rendering failed: " + error.localizedDescription
         }
-        await publish(reader)
+        publish(id, reader)
     }
 
     private func render(_ block: TranscriptBlock, layout: Layout, format: Format, session: Session, revealID: String?) throws
         -> (paragraph: TranscriptRenderedParagraph, rendered: Bool) {
         let paragraphFormat: ParagraphFormat = switch block.kind {
-        case .user: .init(width: format.width, scale: format.scale, day: nil)
-        case .gap: .init(width: 0, scale: format.scale, day: format.day)
-        default: .init(width: 0, scale: format.scale, day: nil)
+        case .user: format.user
+        case .gap: format.gap
+        default: format.body
         }
         let reveal = block.messageID == revealID && block.id.hasPrefix(block.messageID + "#")
         var paragraph: TranscriptRenderedParagraph
@@ -585,28 +499,54 @@ public actor TranscriptPress<Row: TranscriptRow> {
             paragraph = try layout.render(block, format.width, format.scale, format.day)
             rendered = true
         }
-        if reveal { paragraph.mapping = TranscriptRevealMapping(block, rendered: String(paragraph.body.characters)) }
+        if reveal {
+            let rendered = String(paragraph.body.characters)
+            paragraph.rendered = rendered
+            paragraph.mapping = TranscriptRevealMapping(block, rendered: rendered)
+        }
         session.paragraphs[block.id, default: [:]][paragraphFormat] = paragraph
         return (paragraph, rendered)
     }
 
-    private static func openingStart(_ blocks: [TranscriptBlock], lines: Int) -> Int? {
+    private static func openingRange(_ blocks: [TranscriptBlock], from first: Int?, joints: [String: TranscriptJoint], lines: Int) -> Range<Int>? {
         var covered = 0
-        var start = blocks.count
-        while start > 0 {
-            start -= 1
-            let block = blocks[start]
-            guard block.foldGroup == nil else { continue }
+        func covers(_ block: TranscriptBlock) -> Bool {
+            guard block.foldGroup == nil else { return false }
             if case .attachment = block.kind { covered += 15 } else { covered += 1 + block.source.count / 80 }
-            if covered >= lines * 2 { return start }
+            return covered >= lines * 2
+        }
+        guard let first else { return blocks.lastIndex(where: covers).map { $0..<blocks.count } }
+        for place in blocks[first...].indices {
+            if place > first, joints[blocks[place].id] != nil { return first..<place }
+            if covers(blocks[place]) { return first..<(place + 1) }
         }
         return nil
     }
 
-    private static func openingPage(_ printed: Printed, count: Int) -> Printed {
+    private static func openingJoints(_ page: [TranscriptRenderedParagraph], of joints: [String: TranscriptJoint],
+                                      input: TranscriptPressInput<Row>) -> [String: TranscriptJoint] {
+        guard let first = page.first?.block.id else { return [:] }
+        let shown = Set(page.map(\.block.messageID))
+        var joints = joints.filter { joint in page.contains { $0.block.id == joint.key } }, place = 0
+        for group in input.groups {
+            if let joint = group.messages.first.flatMap({ input.door.apart[$0.id] }) { place = joint.start + joint.rows }
+            for row in group.messages {
+                if shown.contains(row.id) {
+                    joints[first] = place > 0 ? TranscriptJoint(above: nil, below: row.id, start: 0, rows: place, day: nil) : nil
+                    return joints
+                }
+                place += 1
+            }
+        }
+        return joints
+    }
+
+    private static func openingPage(_ printed: Printed, input: TranscriptPressInput<Row>) -> Printed {
+        let blocks = printed.paragraphs.map(\.block), at = input.openingAt.flatMap { row in blocks.firstIndex { $0.messageID == row } }
         var page = printed
-        let start = openingStart(printed.paragraphs.map(\.block), lines: count) ?? 0
-        page.paragraphs = Array(printed.paragraphs[start...])
+        page.paragraphs = Array(printed.paragraphs[openingRange(blocks, from: at, joints: printed.joints, lines: input.openingParagraphs)
+            ?? (at ?? 0)..<blocks.count])
+        page.joints = openingJoints(page.paragraphs, of: printed.joints, input: input)
         page.tail = nil
         page.pageRows = nil
         page.complete = printed.complete && page.paragraphs.count == printed.paragraphs.count
@@ -630,72 +570,23 @@ public actor TranscriptPress<Row: TranscriptRow> {
         return nil
     }
 
-    private func publish(_ reader: Reader) async {
+    private func publish(_ id: UUID, _ reader: Reader) {
         reader.current.unconfirmedReply = reader.input.liveID == nil && !reader.unwrittenLiveRows.isEmpty
-        guard reader.packet == nil, reader.current != reader.applied || reader.appliedID == nil else { return }
-        let token = UUID()
+        reader.isPrinted = true
+        hand(id)
+    }
+
+    private func hand(_ id: UUID) {
+        guard let reader = readers[id], reader.isPrinted,
+              reader.version == 0 || reader.current != (reader.given ?? reader.shown), let ask = asks.removeValue(forKey: id) else { return }
         let edits: [TranscriptParagraphEdit]
-        if let a = reader.applied.tail, let b = reader.current.tail, a.layout == b.layout {
-            edits = Self.edits(from: Array(reader.applied.paragraphs[a.range]), to: Array(reader.current.paragraphs[b.range])).map { edit in
-                TranscriptParagraphEdit(start: a.range.lowerBound + edit.start, removed: edit.removed, inserted: edit.inserted)
-            }
-        } else { edits = Self.edits(from: reader.applied.paragraphs, to: reader.current.paragraphs) }
-        let packet = TranscriptPressEdits(base: reader.appliedID, id: token,
-            edits: edits, live: reader.current.live,
-            wordKeys: reader.current.wordKeys, issue: reader.current.issue, complete: reader.current.complete,
-            pageRows: reader.current.pageRows)
-        reader.sent[token] = reader.current
-        reader.packet = packet
-        await postSession(reader.input.session)
-    }
-
-    private func postSession(_ session: String) async {
-        let packets = readers.filter { $0.value.input.session == session }.compactMapValues(\.packet)
-        outbox[session] = TranscriptFace(readers: packets)
-        guard !sending else { return }
-        sending = true
-        while let next = outbox.first {
-            outbox[next.key] = nil
-            await feed.post(next.value, at: .transcript(session: next.key))
-        }
-        sending = false
-    }
-
-    private static func edits(from old: [TranscriptRenderedParagraph], to new: [TranscriptRenderedParagraph]) -> [TranscriptParagraphEdit] {
-        if old.map({ $0.block.id }) != new.map({ $0.block.id }) {
-            let positions = Dictionary(new.enumerated().map { ($0.element.block.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
-            var edits: [TranscriptParagraphEdit] = []
-            var from = 0, to = 0
-            while true {
-                var sharedOld = from
-                var sharedNew: Int?
-                while sharedOld < old.count {
-                    if let position = positions[old[sharedOld].block.id], position >= to, new[position] == old[sharedOld] {
-                        sharedNew = position
-                        break
-                    }
-                    sharedOld += 1
-                }
-                let endNew = sharedNew ?? new.count
-                if sharedOld > from || endNew > to {
-                    edits.append(TranscriptParagraphEdit(start: from, removed: sharedOld - from, inserted: Array(new[to..<endNew])))
-                }
-                guard sharedNew != nil else { return edits }
-                from = sharedOld + 1
-                to = endNew + 1
-            }
-        }
-        var edits: [TranscriptParagraphEdit] = []
-        var start: Int?
-        for index in new.indices {
-            if old[index] != new[index] {
-                if start == nil { start = index }
-            } else if let from = start {
-                edits.append(TranscriptParagraphEdit(start: from, removed: index - from, inserted: Array(new[from..<index])))
-                start = nil
-            }
-        }
-        if let from = start { edits.append(TranscriptParagraphEdit(start: from, removed: old.count - from, inserted: Array(new[from...]))) }
-        return edits
+        if let a = reader.shown.tail, let b = reader.current.tail, a.layout == b.layout {
+            edits = TranscriptParagraphEdit.between(reader.shown.paragraphs[a.range], reader.current.paragraphs[b.range])
+        } else { edits = TranscriptParagraphEdit.between(reader.shown.paragraphs[...], reader.current.paragraphs[...]) }
+        reader.version += 1
+        reader.given = reader.current
+        ask.resume(returning: TranscriptPressStep(version: reader.version, edits: edits, live: reader.current.live,
+            issue: reader.current.issue, complete: reader.current.complete, pageRows: reader.current.pageRows,
+            readMarks: reader.current.readMarks, joints: reader.current.joints))
     }
 }

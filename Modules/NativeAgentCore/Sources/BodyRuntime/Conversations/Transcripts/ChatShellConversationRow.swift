@@ -46,7 +46,7 @@ public enum ChatShellConversationRow {
     public static func isMachineTitle(_ title: String, session: NativeAgentShared.ChatSession) -> Bool {
         let value = title.trimmingCharacters(in: .whitespacesAndNewlines)
         if value.isEmpty || value == NativeAgentShared.ChatSession.placeholderTitle { return true }
-        if value == "Recovered Chat" { return true }
+        if value == "Recovered Chat" || WordlessMessage.isStandIn(value) { return true }
         if session.source == "ios", value == "iOS chat \(session.id.prefix(8))" { return true }
         let key = (session.sourceKey ?? "").split(separator: ":")
         if session.source == "telegram", key.first == "telegram", key.count == 2 || key.count == 3 {
@@ -104,6 +104,10 @@ public enum ChatShellConversationRow {
            let range = text.range(of: #"^\W*transcript\W*"#, options: [.regularExpression, .caseInsensitive]) {
             text = String(text[range.upperBound...]).trimmingCharacters(in: .whitespaces)
         }
+        if text.hasPrefix("|") {
+            text = text.replacingOccurrences(of: #"\|[\s:|-]*-[\s:|-]*\|"#, with: "|", options: .regularExpression)
+                .split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.joined(separator: ", ")
+        }
         for marker in ["```", "**", "__", "~~", "`", "*"] {
             text = text.replacingOccurrences(of: marker, with: "")
         }
@@ -132,15 +136,8 @@ public enum ChatShellConversationRow {
         let flat = value.replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard flat.count > limit else { return flat }
-        let window = flat.prefix(limit + 1)
-        let head: Substring
-        if let space = window.lastIndex(of: " ") {
-            head = window[..<space]
-        } else {
-            head = flat.prefix(limit)
-        }
-        let word = head.trimmingCharacters(in: .whitespaces)
-        return String((word.isEmpty ? String(flat.prefix(limit)) : word).trimmingCharacters(in: CharacterSet(charactersIn: " .,;:!?—-"))) + "…"
+        let word = TextBoundary.words(flat.prefix(limit))
+        return word.trimmingCharacters(in: CharacterSet(charactersIn: " .,;:!?—-")) + "…"
     }
 }
 

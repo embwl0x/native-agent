@@ -58,7 +58,7 @@ public enum OnDeviceClassification {
     public static func classifyPrompt(content: String, categories: [String]) throws -> String {
         try completionPolicy("kind-classification", section: "prompt", arguments: [
             categories.joined(separator: ", "),
-            content
+            String(decoding: JSONEncoder().encode(content), as: UTF8.self)
         ])
     }
 

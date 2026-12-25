@@ -22,7 +22,7 @@ public protocol OwnedProgramHostProfile: Sendable {
     func doorInput(id: String, given: [JSONValue]) -> Result<[String: JSONValue], OwnedProgramRunner.ScriptError>
     func callArgumentsForEvidence(_ id: String, given: [JSONValue]) throws -> [JSONValue]
     func opensHomeItem(_ input: [String: JSONValue]) -> Bool
-    func secretLine(_ text: String) -> Bool
+    func shownScript(_ source: String) -> String
     func checkNotebook(_ value: Data?, keyedWrite: Bool) async throws
     func evidence(_ receipt: JSONValue) -> OwnedProgramReceiptEvidence
     func receiptField(_ key: String, in receipt: JSONValue) -> JSONValue?

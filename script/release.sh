@@ -41,6 +41,7 @@ source "$ROOT/script/lib/release_bundle_gates.sh"
 source "$ROOT/script/lib/release_symbols.sh"
 source "$ROOT/script/lib/build_source_inventory.sh"
 source "$ROOT/script/lib/embedding_model_contract.sh"
+source "$ROOT/script/lib/stamp_bundle.sh"
 APP_NAME="NativeAgent"
 PRODUCT="NativeAgentApp"
 DRY_RUN=false
@@ -57,13 +58,10 @@ release_prepare_embedding() { # bundle, output directory, version
   local source="${NATIVEAGENT_EMBEDDING_MODEL_DIR:-$ROOT/extras/embedding}"
   local mode="${NATIVEAGENT_EMBEDDING_DISTRIBUTION:-bundled}"
   case "$mode" in separate-download|bundled) ;; *) echo "ERROR: embedding distribution must be separate-download or bundled" >&2; return 1 ;; esac
-  nativeagent_require_embedding_model "$source" || return 1
   mkdir -p "$out" "$bundle/Contents/Resources"
   asset="NativeAgent-$version.embedding.zip"
   work="$(mktemp -d "$out/.embedding.XXXXXX")"
-  mkdir "$work/embedding"
-  cp -pR "$source/embedding.json" "$source/embedding.mlpackage" "$source/vocab.txt" "$work/embedding/"
-  touch -r "$work/embedding/embedding.json" "$work/embedding"
+  nativeagent_pack_embedding_model "$source" "$work/embedding"
   if [[ "$mode" == bundled ]]; then
     rm -rf "$bundle/Contents/Resources/embedding"
     mv "$work/embedding" "$bundle/Contents/Resources/embedding"
@@ -617,12 +615,7 @@ echo "==> Verifying assembly-declared source resources..."
 # Keep signing and symbol archival with the existing release owners below.
 # In particular, do not let Xcode strip before release_archive_symbols_and_strip.
 echo "==> Building with Xcode (Release configuration)..."
-if ! command -v xcodegen >/dev/null 2>&1; then
-  echo "ERROR: xcodegen is required; install it with: brew install xcodegen" >&2
-  exit 1
-fi
-ruby "$ROOT/script/sync_build_declarations.rb"
-xcodegen --spec "$ROOT/project.yml"
+ruby "$ROOT/script/sync_build_declarations.rb" --generate "$NATIVEAGENT_PRODUCT"
 DERIVED_DATA="$ROOT/DerivedData/ReleaseBundle"
 BUILD_SOURCE_CONTENT_ID="$(nativeagent_source_content_id "$ROOT")"
 xcodebuild -quiet -jobs 6 \
@@ -631,8 +624,6 @@ xcodebuild -quiet -jobs 6 \
   -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
   ONLY_ACTIVE_ARCH=YES CODE_SIGNING_ALLOWED=NO \
   DEPLOYMENT_POSTPROCESSING=NO STRIP_INSTALLED_PRODUCT=NO COPY_PHASE_STRIP=NO \
-  NATIVEAGENT_RELEASE_BUILD=YES NATIVEAGENT_STAMP_REPO_PATH=NO \
-  NATIVEAGENT_SOURCE_CONTENT_ID="$BUILD_SOURCE_CONTENT_ID" \
   NATIVEAGENT_MAC_BUNDLE_ID="$NATIVEAGENT_MAC_BUNDLE_ID" \
   NATIVEAGENT_MAC_WIDGET_BUNDLE_ID="$NATIVEAGENT_MAC_WIDGET_BUNDLE_ID" \
   NATIVEAGENT_MAC_APP_GROUP_ID="$NATIVEAGENT_MAC_APP_GROUP_ID" \
@@ -640,13 +631,8 @@ xcodebuild -quiet -jobs 6 \
   NATIVEAGENT_MOBILE_SOURCE_KEY="$NATIVEAGENT_MOBILE_SOURCE_KEY" \
   NATIVEAGENT_DEVICE_SYNC="$NATIVEAGENT_DEVICE_SYNC" \
   NATIVEAGENT_RELEASE_PAGE_URL="$NATIVEAGENT_RELEASE_PAGE_URL" \
-  NATIVEAGENT_BUILD_SHORT_VERSION="$EFFECTIVE_SHORT_VERSION" \
-  NATIVEAGENT_SPARKLE_PUBLIC_KEY="$NATIVEAGENT_SPARKLE_PUBLIC_KEY" \
-  NATIVEAGENT_UPDATE_FEED_PUBLISHED="$NATIVEAGENT_UPDATE_FEED_PUBLISHED" \
-  NATIVEAGENT_SPARKLE_FEED_URL="$SPARKLE_FEED_URL_STAMP" \
-  NATIVEAGENT_EMBEDDING_MODEL_DIR=/dev/null \
   build
-BUILT_APP="$DERIVED_DATA/Build/Products/Release/$APP_NAME.app"
+BUILT_APP="$DERIVED_DATA/Build/Products/Release/$NATIVEAGENT_PRODUCT/$APP_NAME.app"
 [[ "$(nativeagent_source_content_id "$ROOT")" == "$BUILD_SOURCE_CONTENT_ID" ]] \
   || { echo 'ERROR: source content moved during compilation.' >&2; exit 1; }
 
@@ -684,18 +670,17 @@ if [[ "$PUBLISH_APPCAST" == "true" ]]; then
 fi
 rm -rf "$BUNDLE"
 ditto "$BUILT_APP" "$BUNDLE"
+NATIVEAGENT_RELEASE_BUILD=YES NATIVEAGENT_STAMP_REPO_PATH=NO \
+  NATIVEAGENT_BUILD_SHORT_VERSION="$EFFECTIVE_SHORT_VERSION" \
+  NATIVEAGENT_SPARKLE_FEED_URL="$SPARKLE_FEED_URL_STAMP" \
+  nativeagent_stamp_bundle "$BUNDLE" "$ROOT" "$BUILD_SOURCE_CONTENT_ID"
 [[ ! -e "$BUNDLE/Contents/Resources/REPO_PATH" ]] \
   || { echo "ERROR: release bundle contains a REPO_PATH stamp." >&2; exit 1; }
 [[ -s "$BUNDLE/Contents/Resources/Metadata.appintents/extract.actionsdata" ]] \
   || { echo "ERROR: Xcode did not produce Metadata.appintents." >&2; exit 1; }
 
-# Apply only the product selected and preflighted before compilation.
-if [[ "$NATIVEAGENT_PRODUCT" == host ]]; then
-  rm -rf "$BUNDLE/Contents/PlugIns/NativeAgentWidget.appex"
-  /usr/libexec/PlistBuddy -c 'Delete :NativeAgentMacAppGroupID' "$BUNDLE/Contents/Info.plist"
-else
+if [[ "$NATIVEAGENT_PRODUCT" == host-with-widget ]]; then
   widget="$BUNDLE/Contents/PlugIns/NativeAgentWidget.appex"
-  [[ -d "$widget" ]] || { echo 'ERROR: selected widget is missing from the built app' >&2; exit 1; }
   cp "$RELEASE_WIDGET_WORK/widget.provisionprofile" "$widget/Contents/embedded.provisionprofile"
   chmod 0644 "$widget/Contents/embedded.provisionprofile"
 fi

@@ -22,7 +22,6 @@ extension MemoryStore {
 extension MemoryStorage {
     fileprivate func extendAgreement(_ target: MemoryManagerReviewedTarget, with incoming: StoredMemory,
                                      kind: String, surface: String) async throws {
-        let tombstones = try await readTombstoneIndex()
         let saved = try await dbPool.write { db -> StoredMemory? in
             guard let row = try Self.admissionDuplicate(of: incoming, requiredID: target.id, in: db),
                   MemoryManagerLane.contentFingerprint(row.content) == target.fingerprint,
@@ -33,7 +32,7 @@ extension MemoryStorage {
             else { return nil }
             let held = row.metadata?.objectValue?["context_topics"]
             guard Self.mergedTopics(held, incoming.metadata?.objectValue?["context_topics"]) != held else { return nil }
-            return try Self.foldDuplicate(dataRoot: self.dataRoot, incoming, into: row, in: db, tombstones: tombstones)
+            return try Self.foldDuplicate(dataRoot: self.dataRoot, incoming, into: row, in: db)
         }
         if let saved { await pokeProjectionHooks([saved]) }
     }
@@ -44,10 +43,9 @@ extension MemoryStorage {
     ) async throws -> (memory: StoredMemory, superseded: [String])? {
         try Self.validateTemporalEvidence(memory)
         _ = try MemoryRoot.roots(in: memory.metadata)
-        let tombstones = try await readTombstoneIndex()
-        let (saved, evicted, demoted) = try await dbPool.write { db -> (StoredMemory?, [StoredMemory], [StoredMemory]) in
+        let (saved, demoted) = try await dbPool.write { db -> (StoredMemory?, [StoredMemory]) in
             try Self.requireWritableEpoch(in: db, vector: memory.embedding, epoch: memory.embeddingEpoch)
-            try Self.requireNotTombstoned(memory, in: db, cached: tombstones)
+            try Self.requireNotTombstoned(memory, in: db)
             if var row = try Self.admissionDuplicate(of: memory, requiredID: preserveID ? memory.id : nil,
                                                      excludingIDs: superseding.map(\.targetId), in: db) {
                 if Self.metadataFlag(row.metadata, Self.pendingAdmissionKey) {
@@ -57,31 +55,28 @@ extension MemoryStorage {
                 }
                 if let conflict = try Self.deferSupersessions(superseding, on: &row) { throw conflict }
                 try Self.recordCorrectionOccurrence(metadata: memory.metadata, rowID: memory.id, createdAt: memory.createdAt, on: row.id, in: db)
-                var saved = try Self.foldDuplicate(dataRoot: self.dataRoot, memory, into: row, in: db, tombstones: tombstones)
+                var saved = try Self.foldDuplicate(dataRoot: self.dataRoot, memory, into: row, in: db)
                 if Self.metadataFlag(saved.metadata, Self.pendingAdmissionKey), !superseding.isEmpty {
-                    return (saved, [], [])
+                    return (saved, [])
                 }
                 let named = Self.namesScope(saved)
                 let demoted = try superseding.map {
                     try Self.demoteSuperseded(dataRoot: self.dataRoot, $0, by: &saved, in: db, namedScope: named)
                 }
-                return (saved, [], demoted)
+                if !demoted.isEmpty { try self.classifyPassages(saved, in: db) }
+                return (saved, demoted)
             }
-            guard insertIfMissing else { return (nil, [], []) }
-            try Self.executeMemoryInsert(memory, in: db)
+            guard insertIfMissing else { return (nil, []) }
+            try self.executeMemoryInsert(memory, in: db)
             var replacement = memory
             let named = Self.namesScope(memory)
             let demoted = try superseding.map {
                 try Self.demoteSuperseded(dataRoot: self.dataRoot, $0, by: &replacement, in: db, namedScope: named)
             }
-            let evicted = try Self.pruneMemoriesToBound(in: db, limit: memoryLimit, preservingIDs: [memory.id])
-            guard let saved = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [memory.id]).map(Self.decodeMemory) else {
-                throw MemoryStorageError.databaseUnavailable("committed memory is missing")
-            }
-            return (saved, evicted, demoted)
+            return (try self.savedReplacement(memory.id, in: db), demoted)
         }
         if let saved {
-            await pokeProjectionHooks([saved] + demoted + evicted)
+            await pokeProjectionHooks([saved] + demoted)
             return (saved, demoted.map(\.id))
         }
         return nil
@@ -98,7 +93,7 @@ extension MemoryStorage {
     }
 
     static func canonicalHash(_ content: String) -> String {
-        SHA256Hex.of(utf8: comparisonKey(content, mode: .canonical).precomposedStringWithCanonicalMapping)
+        SHA256Hex.of(utf8: sameWordsKey(content))
     }
 
     static func admissionDuplicate(of memory: StoredMemory, requiredID: String? = nil,
@@ -115,52 +110,33 @@ extension MemoryStorage {
                   lifecycle: record.lifecycle, tags: record.tags, metadata: record.extras) != nil
         else { return nil }
         let scope = disclosureScopeKey(personaId: memory.personaId, metadata: memory.metadata)
-        func candidates(_ predicate: String, arguments: StatementArguments) throws -> [StoredMemory] {
-            let statuses = historical ? "('active', 'archived')" : "('active')"
-            var sql = """
-                SELECT * FROM memories WHERE status IN \(statuses) AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
-                    AND \(predicate)
-                """
-            var arguments = arguments
-            if let requiredID { sql += " AND id = ?"; arguments += [requiredID] }
-            if !excludingIDs.isEmpty {
-                let placeholders = excludingIDs.map { _ in "?" }.joined(separator: ", ")
-                sql += " AND id NOT IN (\(placeholders))"
-                arguments += StatementArguments(excludingIDs)
-            }
-            return try Row.fetchAll(db, sql: sql + " ORDER BY rowid", arguments: arguments).map(decodeMemory).filter { row in
-                if metadataFlag(row.metadata, pendingAdmissionKey) {
-                    if row.status != "active", !excludingIDs.isEmpty { return false }
-                    let reviews = row.metadata?.objectValue?[pendingSupersedesKey]?.arrayValue
-                    if reviews?.contains(where: { $0.objectValue?["id"] == .string(memory.id) }) == true { return false }
-                }
-                let rowStart = row.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)
-                let rowEnd = row.validTo.flatMap(MemoryRecallScoring.parseTimestamp)
-                let rowExplicit = metadataFlag(row.metadata, explicitValidityKey)
-                return rowEnd == end && (historical || MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: row.validTo, at: now))
-                    && (rowStart.map { $0 <= now } ?? true) == started
-                    && (!(explicitValidity || rowExplicit) || rowStart == start)
-                    && disclosureScopeKey(personaId: row.personaId, metadata: row.metadata) == scope
-            }
+        let statuses = historical ? "('active', 'archived')" : "('active')"
+        var sql = """
+            SELECT * FROM memories WHERE status IN \(statuses) AND lifecycle NOT IN \(MemoryLifecycle.recallExcludedSQL)
+                AND canonical_hash(content) = ?
+            """
+        var arguments: StatementArguments = [canonicalHash(memory.content)]
+        if let requiredID { sql += " AND id = ?"; arguments += [requiredID] }
+        if !excludingIDs.isEmpty {
+            let placeholders = excludingIDs.map { _ in "?" }.joined(separator: ", ")
+            sql += " AND id NOT IN (\(placeholders))"
+            arguments += StatementArguments(excludingIDs)
         }
-        let key = comparisonKey(memory.content, mode: .canonical)
-        let matches = try candidates("canonical_hash(content) = ?", arguments: [canonicalHash(memory.content)])
-        let ordered = historical ? matches : matches.sorted { $0.createdAt > $1.createdAt }
-        if let exact = ordered.first(where: { comparisonKey($0.content, mode: .canonical) == key }) {
-            return exact
+        let matches = try Row.fetchAll(db, sql: sql + " ORDER BY rowid", arguments: arguments).map(decodeMemory).filter { row in
+            if metadataFlag(row.metadata, pendingAdmissionKey) {
+                if row.status != "active", !excludingIDs.isEmpty { return false }
+                let reviews = row.metadata?.objectValue?[pendingSupersedesKey]?.arrayValue
+                if reviews?.contains(where: { $0.objectValue?["id"] == .string(memory.id) }) == true { return false }
+            }
+            let rowStart = row.validFrom.flatMap(MemoryRecallScoring.parseTimestamp)
+            let rowEnd = row.validTo.flatMap(MemoryRecallScoring.parseTimestamp)
+            let rowExplicit = metadataFlag(row.metadata, explicitValidityKey)
+            return rowEnd == end && (historical || MemoryRecordDisclosurePolicy.isTemporallyEligible(validTo: row.validTo, at: now))
+                && (rowStart.map { $0 <= now } ?? true) == started
+                && (!(explicitValidity || rowExplicit) || rowStart == start)
+                && disclosureScopeKey(personaId: row.personaId, metadata: row.metadata) == scope
         }
-        guard !historical, !MemoryRecallScoring.isExplicitCorrection(memory.metadata),
-              let vector = memory.embedding, let epoch = memory.embeddingEpoch, !epoch.isEmpty else { return nil }
-        let activeEpoch = try embeddingEpochState(in: db).activeEpoch
-        guard activeEpoch == nil || activeEpoch == epoch else { return nil }
-        let recent = try candidates("memory_created_time(created_at) > ? AND embedding IS NOT NULL",
-                                    arguments: [now.addingTimeInterval(-86_400).timeIntervalSince1970])
-        lazy var query = VectorMath.CosineQuery(vector)
-        let nearest = recent.lazy.filter {
-            comparableEpochs($0.embeddingEpoch, epoch) && !MemoryRecallScoring.isExplicitCorrection($0.metadata)
-        }.map { (row: $0, cosine: query.score($0.embedding)) }.max { $0.cosine < $1.cosine }
-        guard let nearest, semanticDuplicate(nearest.row.content, memory.content, similarity: nearest.cosine) else { return nil }
-        return nearest.row
+        return historical ? matches.first : matches.max { $0.createdAt < $1.createdAt }
     }
 
     static let preservesIDKey = "admission_preserves_id"
@@ -177,7 +153,7 @@ extension MemoryStorage {
         if !superseding.isEmpty {
             object[pendingSupersedesKey] = .array(superseding.map {
                 .object(["id": .string($0.targetId), "hash": .string($0.expectedContentHash), "reason": .string($0.reason),
-                         "restatesOwnPast": .bool($0.restatesOwnPast)])
+                         "restatesOwnPast": .bool($0.restatesOwnPast), "readByNight": .bool($0.readByNight)])
             })
         }
         return .object(object)
@@ -194,7 +170,7 @@ extension MemoryStorage {
                 throw MemoryV2Error.staleSupersession("Owed supersession lacks readable restatement intent; review it before admission.")
             }
             return SupersedingAcceptance(targetId: id, expectedContentHash: hash, reason: reason,
-                                         restatesOwnPast: restatesOwnPast)
+                                         restatesOwnPast: restatesOwnPast, readByNight: fields["readByNight"] == .bool(true))
         }
     }
 
@@ -221,11 +197,10 @@ extension MemoryStorage {
     }
 
     static func foldDuplicate(dataRoot: URL, _ memory: StoredMemory, into existing: StoredMemory, in db: Database,
-                              tombstones: TombstoneIndex?, carryingHistory: Bool = false) throws -> StoredMemory {
+                              carryingHistory: Bool = false) throws -> StoredMemory {
         var row = existing
-        let key = Self.comparisonKey(memory.content, mode: .canonical)
         if memory.embedding == nil {
-            try Self.requireNotTombstoned(row, in: db, cached: tombstones)
+            try Self.requireNotTombstoned(row, in: db)
         }
         var metadata: [String: JSONValue] = [:]
         if case .object(let existing)? = row.metadata { metadata = existing }
@@ -243,20 +218,16 @@ extension MemoryStorage {
         }
         var patch = MemoryStore.duplicateProvenancePatch(
             existing: MemoryRecord(stored: row), newSource: memory.source, newMetadata: memory.metadata)
-        let sameWords = Self.comparisonKey(row.content, mode: .canonical) == key
         let declared = memory.metadata?.objectValue ?? [:]
-        if sameWords, let added = declared["context_topics"], let merged = Self.mergedTopics(metadata["context_topics"], added) {
+        if let added = declared["context_topics"], let merged = Self.mergedTopics(metadata["context_topics"], added) {
             patch["context_topics"] = merged
         }
-        if sameWords, let kind = declared["kind"]?.stringValue, MemoryKindStamp.agreementKinds.contains(kind),
+        if let kind = declared["kind"]?.stringValue, MemoryKindStamp.agreementKinds.contains(kind),
            metadata["kind"] != .string(kind), metadata["pinned"] != .bool(true) {
             metadata["kind"] = .string(kind)
             metadata.removeValue(forKey: "kind_source")
         }
-        if sameWords, metadata[MemoryDueDateStamp.dueAtKey] == nil, let due = declared[MemoryDueDateStamp.dueAtKey] {
-            metadata[MemoryDueDateStamp.dueAtKey] = due
-            metadata[MemoryDueDateStamp.dueSourceKey] = declared[MemoryDueDateStamp.dueSourceKey]
-        }
+        MemoryDueDateStamp.carry(from: declared, into: &metadata)
         if Self.metadataFlag(memory.metadata, Self.explicitValidityKey) {
             patch[Self.explicitValidityKey] = .bool(true)
         }
@@ -302,6 +273,7 @@ extension MemoryStorage {
         try db.execute(sql: """
             UPDATE memories SET metadata_json = ?, observed_at = ?, updated_at = ? WHERE id = ?
         """, arguments: [Self.encodeMetadata(row.metadata), row.observedAt, row.updatedAt, row.id])
+        try Self.settleDreamLesson(memory.metadata, on: row.id, in: db)
         if carryingHistory, memory.id != row.id {
             if try Row.fetchOne(db, sql: """
                 SELECT 1 FROM correction_occurrences a JOIN correction_occurrences b ON a.origin_id = b.origin_id
@@ -312,12 +284,13 @@ extension MemoryStorage {
                 throw MemoryStorageError.invalidTemporalEvidence("duplicate corrections disagree about the same occurrence")
             }
             try db.execute(sql: """
-                INSERT INTO correction_occurrences (memory_id, origin_id, at, occurred_at, session_id, history)
-                SELECT ?, origin_id, at, occurred_at, session_id, history
+                INSERT INTO correction_occurrences (memory_id, origin_id, at, occurred_at, session_id, history, review)
+                SELECT ?, origin_id, at, occurred_at, session_id, history, review
                 FROM correction_occurrences WHERE memory_id = ?
-                ON CONFLICT(memory_id, origin_id) DO NOTHING
+                ON CONFLICT(memory_id, origin_id) DO UPDATE SET review = coalesce(correction_occurrences.review, excluded.review)
                 """, arguments: [row.id, memory.id])
             try db.execute(sql: "DELETE FROM correction_occurrences WHERE memory_id = ?", arguments: [memory.id])
+            try db.execute(sql: "UPDATE dream_lessons SET memory_id = ? WHERE memory_id = ?", arguments: [row.id, memory.id])
         }
         guard let saved = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [row.id]).map(Self.decodeMemory) else {
             throw MemoryStorageError.databaseUnavailable("committed memory is missing")

@@ -155,20 +155,16 @@ extension FileSystemActions {
                 code: "trash_failed", path: entry)
         }
 
-        let files = FileManager.default
         let cancelled = errResult("The move to the Trash was cancelled.", code: "cancelled", path: entry)
         func moveToTrash(_ entry: URL) -> JSONValue {
             guard !Task.isCancelled else { return cancelled }
             do {
-                var destination: NSURL?
                 let mutation = PhysiologySelfWriteRegistry.shared.beginMutation(at: [entry])
                 defer { mutation.release() }
-                try files.trashItem(at: entry, resultingItemURL: &destination)
-                var receipt = PhysiologySelfWriteRegistry.shared.confirm(.absent, at: entry, mutation: mutation.id).receipt
-                receipt.merge(["ok": .bool(true), "status": .string("completed"),
-                    "path": .string(entry.path), "trash_path": destination?.path.map(JSONValue.string) ?? .null,
-                    "message": .string("Moved to the Trash. Restore it from the Trash if needed.")]) { _, new in new }
-                return .object(receipt)
+                let moved = try VerifiedPath.trash(entry)
+                let seen = PhysiologySelfWriteRegistry.shared.confirm(.absent, at: entry, mutation: mutation.id)
+                return told(FileTrashed(entry, trashPath: moved.path, seen: seen),
+                            moved.identity.map { ["trash_identity": .string($0)] } ?? [:])
             } catch {
                 return trashFailure("macOS could not perform the move.", error: error as NSError)
             }
@@ -191,6 +187,12 @@ extension FileSystemActions {
         return result ?? trashFailure("macOS did not grant coordinated access to the iCloud document.", error: coordinationError)
     }
     static func transferFile(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, copy: Bool) -> JSONValue {
+        var made: [String] = []
+        let result = attemptTransfer(input, ctx, copy: copy, made: &made)
+        return leaving(made, in: result)
+    }
+
+    private static func attemptTransfer(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, copy: Bool, made: inout [String]) -> JSONValue {
         let path = input["path"]?.stringValue ?? "", destination = (input["destination"]?.stringValue ?? "")
         guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -236,12 +238,18 @@ extension FileSystemActions {
         do {
             let mutation = PhysiologySelfWriteRegistry.shared.beginMutation(at: copy ? [target] : [source, target])
             defer { mutation.release() }
-            let expected = try VerifiedPath.transfer(from: source, to: target, copy: copy, overwrite: input["overwrite"] == .bool(true))
-            var receipt: [String: JSONValue] = ["ok": .bool(true), "status": .string("completed"), "path": .string(source.path),
-                "destination": .string(target.path), "operation": .string(copy ? "copy" : "move")]
-            receipt.merge(PhysiologySelfWriteRegistry.shared.confirm(expected.target, at: target, mutation: mutation.id).receipt) { _, new in new }
-            receipt.merge(PhysiologySelfWriteRegistry.shared.confirm(expected.source, at: source, mutation: mutation.id, stamp: !copy).receipt) { _, new in new }
-            return .object(receipt)
+            let expected: (source: PhysiologySelfWriteRegistry.FileGeneration, target: PhysiologySelfWriteRegistry.FileGeneration?)
+            if let returning = ctx.turn?[TrashReturn.self] {
+                guard !copy, input["overwrite"] != .bool(true) else { return errResult("Put back never replaces an item.") }
+                expected = try returning.move(from: source, to: target, root: dataRoot)
+            } else {
+                expected = try VerifiedPath.transfer(from: source, to: target, copy: copy, overwrite: input["overwrite"] == .bool(true),
+                                                     onCreate: { made.append($0) })
+            }
+            return told(FileMoved(from: source, to: target, seen: [
+                PhysiologySelfWriteRegistry.shared.confirm(expected.target, at: target, mutation: mutation.id),
+                PhysiologySelfWriteRegistry.shared.confirm(expected.source, at: source, mutation: mutation.id, stamp: !copy),
+            ]), ctx.turn?[TrashReturn.self] == nil ? [:] : ["changed": .bool(true)])
         } catch VerifiedPath.Failure.posix(EEXIST) {
             return errResult(
                 "Destination already exists. Choose another path or set overwrite:true only when replacement was requested.", code: "destination_exists")
@@ -250,9 +258,20 @@ extension FileSystemActions {
                 Move requires source and destination on the same filesystem. Copy the file explicitly before deciding whether to trash the \
                 original.
                 """, code: "cross_device_move")
+        } catch is CancellationError {
+            return errResult("The \(copy ? "copy" : "move") stopped before it was made; the item is still where it was.", code: "cancelled")
         } catch let failure as VerifiedPath.Failure { return errResult(failure.message, code: failure.code) }
         catch { return errResult(error.localizedDescription, code: "transfer_failed") }
     }
+
+    private static func leaving(_ made: [String], in result: JSONValue) -> JSONValue {
+        guard !made.isEmpty, case .object(var fields) = result, fields["ok"] == .bool(false) else { return result }
+        let reason = fields["error"]?.stringValue ?? ""
+        fields["error"] = .string(reason + (reason.hasSuffix(".") ? " " : ". ") + "Made on the way and still there: " + made.joined(separator: ", ") + ".")
+        fields["remaining"] = .array(made.map(JSONValue.string))
+        return .object(fields)
+    }
+
     private static func appendReader(_ parent: VerifiedPath.Parent, matching opened: stat) -> FileHandle? {
         guard let fd = try? VerifiedPath.openFinal(parent, flags: O_RDONLY | O_NONBLOCK) else { return nil }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -261,19 +280,19 @@ extension FileSystemActions {
         return handle
     }
 
-    private static func appendDigest(_ reader: FileHandle?, length: Int64, appending tail: Data = Data()) -> SHA256.Digest? {
+    private static func appendDigest(_ reader: FileHandle?, length: Int64, appending tail: Data = Data(), stoppable: Bool = true) -> SHA256.Digest? {
         guard let reader else { return nil }
         do {
             try reader.seek(toOffset: 0)
             var digest = SHA256()
             var remaining = length
             while remaining > 0 {
-                guard !Task.isCancelled else { return nil }
+                guard !stoppable || !Task.isCancelled else { return nil }
                 guard let chunk = try reader.read(upToCount: Int(min(remaining, 64 * 1024))), !chunk.isEmpty else { return nil }
                 digest.update(data: chunk)
                 remaining -= Int64(chunk.count)
             }
-            guard !Task.isCancelled else { return nil }
+            guard !stoppable || !Task.isCancelled else { return nil }
             digest.update(data: tail)
             return digest.finalize()
         } catch { return nil }
@@ -287,6 +306,12 @@ extension FileSystemActions {
     }
 
     static func writeFile(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue {
+        var made: [String] = []
+        let result = attemptWrite(input, ctx, made: &made)
+        return leaving(made, in: result)
+    }
+
+    private static func attemptWrite(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, made: inout [String]) -> JSONValue {
         let rawPath = input["path"]?.stringValue ?? ""
         if rawPath.isEmpty { return errResult("path is required", code: "bad_input") }
         guard let contentVal = input["content"], !isNull(contentVal) else {
@@ -322,23 +347,31 @@ extension FileSystemActions {
         let confirmation: PhysiologySelfWriteRegistry.Confirmation
         let data = Data(content.utf8)
         do {
-            if append { try Task.checkCancellation() }
-            let verified = try VerifiedPath.openParent(of: resolved, createIntermediates: expectedHash == nil)
+            try Task.checkCancellation()
+            let verified = try VerifiedPath.openParent(of: resolved, createIntermediates: expectedHash == nil, onCreate: { made.append($0) })
             defer { verified.release() }
+            try Task.checkCancellation()
             if append {
                 let mutation = PhysiologySelfWriteRegistry.shared.beginMutation(at: [resolved])
                 defer { mutation.release() }
                 let fd: Int32
-                try Task.checkCancellation()
+                var unsettledNewFile = false
                 do {
                     fd = try VerifiedPath.openFinal(
                         verified, flags: O_WRONLY | O_CREAT | O_EXCL | O_APPEND | O_NONBLOCK, mode: 0o666)
+                    unsettledNewFile = true
+                    made.append(resolved.path)
                 } catch VerifiedPath.Failure.posix(EEXIST) {
                     fd = try VerifiedPath.openFinal(
                         verified, flags: O_WRONLY | O_APPEND | O_NONBLOCK)
                 }
                 let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 defer { try? handle.close() }
+                defer {
+                    if unsettledNewFile {
+                        _ = PhysiologySelfWriteRegistry.shared.confirm(PhysiologySelfWriteRegistry.FileGeneration.read(fd), at: resolved, mutation: mutation.id)
+                    }
+                }
                 var metadata = stat()
                 guard unsafe fstat(fd, &metadata) == 0,
                       metadata.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
@@ -351,17 +384,23 @@ extension FileSystemActions {
                 if let refusal = mutationRefusal(resolved, ctx) { return refusal }
                 let ready = PhysiologySelfWriteRegistry.FileGeneration.read(fd)
                 try Task.checkCancellation()
-                try handle.write(contentsOf: data)
+                do { try handle.write(contentsOf: data) }
+                catch {
+                    let grown = PhysiologySelfWriteRegistry.FileGeneration.read(fd).map { $0.size - before.size }
+                    return errResult("The append failed: \(error.localizedDescription) "
+                        + (grown.map { "The file grew by \($0) of \(data.count) bytes." } ?? "How much of the text reached the file could not be read."))
+                }
                 let after = PhysiologySelfWriteRegistry.FileGeneration.read(fd)
                 var concurrent = ready.map { $0 != before } == true
                     || after.map { $0.inode != before.inode || $0.mode != before.mode
                         || $0.size - before.size != Int64(data.count) || (data.isEmpty && $0 != before) } == true
                 var verifiedGeneration: PhysiologySelfWriteRegistry.FileGeneration?
                 if !concurrent, ready != nil, let after, let expected,
-                   let actual = appendDigest(reader, length: after.size) {
+                   let actual = appendDigest(reader, length: after.size, stoppable: false) {
                     concurrent = actual != expected
                     if data.isEmpty || after.changedWithContent { verifiedGeneration = after }
                 }
+                unsettledNewFile = false
                 confirmation = PhysiologySelfWriteRegistry.shared.confirm(verifiedGeneration, at: resolved, mutation: mutation.id, concurrent: concurrent)
             } else {
                 var existingMetadata = stat()
@@ -388,6 +427,7 @@ extension FileSystemActions {
                     try? handle.close()
                 }
                 let tmpName = "\(resolved.lastPathComponent).\(ProcessInfo.processInfo.processIdentifier).\(UUID().uuidString.prefix(8)).tmp"
+                try Task.checkCancellation()
                 let tmpFD = openat(
                     verified.fd, tmpName,
                     O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
@@ -402,6 +442,7 @@ extension FileSystemActions {
                 }
                 let expected = PhysiologySelfWriteRegistry.FileGeneration.read(tmpFD)
                 try tmpHandle.close()
+                try Task.checkCancellation()
                 if let expectedHash {
                     do {
                         let currentFD = try VerifiedPath.openFinal(verified, flags: O_RDONLY | O_NONBLOCK)
@@ -409,6 +450,7 @@ extension FileSystemActions {
                         defer { try? current.close() }
                         var digest = SHA256(), offset = 0, totalBytes = 0, version = ""
                         repeat {
+                            try Task.checkCancellation()
                             let window = try readFileWindow(handle: current, path: resolved,
                                 maxBytes: connectorReadFileDefaultMaxBytes,
                                 offset: offset, expectedVersion: version, preserveInvalidUTF8: true)
@@ -421,7 +463,7 @@ extension FileSystemActions {
                             version = window.version
                         } while offset < totalBytes
                         var opened = stat(), named = stat()
-                        guard digest.finalize().map({ String(format: "%02x", $0) }).joined() == expectedHash,
+                        guard SHA256Hex.encode(digest.finalize()) == expectedHash,
                               unsafe fstat(currentFD, &opened) == 0,
                               unsafe fstatat(verified.fd, verified.name, &named, AT_SYMLINK_NOFOLLOW) == 0,
                               opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else {
@@ -430,6 +472,8 @@ extension FileSystemActions {
                                 again before revising; nothing was written.
                                 """, code: "file_changed")
                         }
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
                         return errResult("The original file could not be verified. Read it again before revising; nothing was written.", code: "file_changed")
                     }
@@ -437,6 +481,7 @@ extension FileSystemActions {
                 if let refusal = mutationRefusal(resolved, ctx) { return refusal }
                 let mutation = PhysiologySelfWriteRegistry.shared.beginMutation(at: [resolved])
                 defer { mutation.release() }
+                try Task.checkCancellation()
                 if renameat(verified.fd, tmpName, verified.fd, verified.name) != 0 {
                     let err = unsafe String(cString: strerror(errno))
                     return errResult("atomic write failed: \(err)")
@@ -444,29 +489,17 @@ extension FileSystemActions {
                 confirmation = PhysiologySelfWriteRegistry.shared.confirm(expected?.afterRename(to: verified), at: resolved, mutation: mutation.id)
             }
         } catch is CancellationError {
-            return errResult("Append stopped before writing its payload.", code: "cancelled")
+            return errResult(append ? "The append stopped before it wrote its text."
+                : "The write stopped before it was published; nothing at that path changed.", code: "cancelled")
         } catch let failure as VerifiedPath.Failure {
             return errResult(failure.message, code: failure.code)
         } catch {
             return errResult(error.localizedDescription)
         }
-        var result: [String: JSONValue] = [
-            "ok": .bool(true),
-            "path": .string(resolved.path),
-            "bytes_written": .int(Int64(data.count)),
-            "status": .string("saved"),
-            "append": .bool(append),
-        ]
-        result.merge(confirmation.receipt) { _, new in new }
-        if !append {
-            if case .matched = confirmation {
-                result["content_sha256"] = .string(SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
-            }
-            if let bc = beforeContent {
-                result["before_content"] = .string(String(bc.prefix(8000)))
-            }
-            result["after_content"] = .string(String(content.prefix(8000)))
-        }
-        return .object(result)
+        let matched = if case .matched = confirmation { true } else { false }
+        return told(FileWritten(resolved, bytesWritten: data.count, append: append,
+            contentSha256: !append && matched ? SHA256Hex.of(data) : nil,
+            beforeContent: append ? nil : beforeContent.map { String($0.prefix(8000)) },
+            afterContent: append ? nil : String(content.prefix(8000)), seen: confirmation))
     }
 }

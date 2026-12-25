@@ -8,10 +8,10 @@ import SenseCore
 import AppKit
 import ApplicationServices
 
-// Blueprint: | `MacAppWord.swift` | Event-paced effect settlement, off-lane app admission and payload-free mac.settled receipts |
+// Blueprint: | `MacAppWord.swift` | Event-paced effect settlement that ends at the first held condition, at patience or, where a quiet is given, at one last reading once the app has notified and gone quiet, counted from the start of the wait at the earliest, the quiet asked again at each reading; off-lane app admission and payload-free mac.settled receipts |
 
 enum MacSettleEnd: Sendable {
-    case held, patience, stopped
+    case held, quiet, patience, stopped
     case failed(Error)
 
     var isHeld: Bool {
@@ -22,6 +22,7 @@ enum MacSettleEnd: Sendable {
     var traceStatus: String {
         switch self {
         case .held: "held"
+        case .quiet: "quiet"
         case .patience: "patience"
         case .stopped: "stopped"
         case .failed: "failed"
@@ -51,19 +52,22 @@ func macSettled(_ row: MacSettledRow) {
         on: TurnTraceContext.bus ?? .shared)
 }
 
-func macSettle(_ what: String, signals: MacWaitSignals, patience: Double, until: Set<String> = [],
+func macSettle(_ what: String, signals: MacWaitSignals, patience: Double, until: Set<String> = [], quiet: @autoclosure () -> Double? = nil,
                isolation: isolated (any Actor)? = #isolation, finish: (MacSettleEnd) throws -> Void = { _ in },
                judge: () async throws -> Bool) async -> MacSettleEnd {
-    await macSettleLoop(what, signals: signals, patience: patience, until: until, record: true, finish: finish, judge: judge)
+    await macSettleLoop(what, signals: signals, patience: patience, until: until, quiet: quiet(), record: true, finish: finish, judge: judge)
 }
 
-private func macSettleLoop(_ what: String, signals: MacWaitSignals, patience: Double, until: Set<String>, record: Bool,
-                           isolation: isolated (any Actor)? = #isolation, finish: (MacSettleEnd) throws -> Void = { _ in },
+private func macSettleLoop(_ what: String, signals: MacWaitSignals, patience: Double, until: Set<String>,
+                           quiet: @autoclosure () -> Double? = nil, record: Bool, isolation: isolated (any Actor)? = #isolation,
+                           finish: (MacSettleEnd) throws -> Void = { _ in },
                            judge: () async throws -> Bool) async -> MacSettleEnd {
     let start = Date()
     let deadline = start.addingTimeInterval(max(0, patience))
     var passes = 0
     var gap: Int?
+    var heard: Date?
+    var due = deadline
     var end = MacSettleEnd.stopped
     defer {
         if record {
@@ -82,11 +86,17 @@ private func macSettleLoop(_ what: String, signals: MacWaitSignals, patience: Do
             return .failed(error)
         }
     }
+    func reckoned() -> Date {
+        guard let pause = quiet(), let last = heard else { return deadline }
+        return min(deadline, max(last, start).addingTimeInterval(pause))
+    }
     while !Task.isCancelled {
         let batch = signals.collector.drain()
         gap = batch.last.map { max(0, Int(Date().timeIntervalSince($0.at) * 1000)) }
-        let atPatience = Date() >= deadline
-        if until.isEmpty || batch.contains(where: { until.contains($0.kind) }) || atPatience {
+        heard = batch.last?.at ?? heard
+        due = reckoned()
+        let isDue = Date() >= due
+        if until.isEmpty || batch.contains(where: { until.contains($0.kind) }) || isDue {
             passes += 1
             do {
                 let satisfied = try await judge()
@@ -99,9 +109,14 @@ private func macSettleLoop(_ what: String, signals: MacWaitSignals, patience: Do
             }
         }
         if Task.isCancelled { break }
-        let remaining = deadline.timeIntervalSinceNow
+        due = reckoned()
+        let remaining = due.timeIntervalSinceNow
         if remaining <= 0 {
-            if atPatience || !signals.consume() { end = finishWait(.patience); return end }
+            let hasGoneQuiet = due < deadline
+            if hasGoneQuiet ? isDue && !signals.consume() : isDue || !signals.consume() {
+                end = finishWait(hasGoneQuiet ? .quiet : .patience)
+                return end
+            }
             continue
         }
         _ = await signals.waitForSignal(seconds: remaining)
@@ -129,7 +144,7 @@ private final class MacAppReplyState: Sendable {
     let center = NSWorkspace.shared.notificationCenter
     let termination = center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { note in
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              app.processIdentifier == pid else { return }
+              app.pid == pid else { return }
         state.value.withLock { if !$0.stopped, $0.reply == nil { $0.reply = .gone } }
         collector.signal()
         launching.signal()

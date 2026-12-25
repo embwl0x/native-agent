@@ -19,20 +19,23 @@ extension NativeAgentEngine {
             await producers.value
             ModuleLog.app("[quit] drained producers")
             await quitDrained("browser") { await browserDrain.value }
+            ModuleLog.app("[quit] waiting on admitted turns")
             let events = EventDeadlinePhysiology.storeAndFileEvents(paths: [],
                 notifications: [ChatCancelFlag.InFlightDidChange.name])
             var iterator = events.makeAsyncIterator()
             let admitted = NativeAgentEngine.live.turns.inFlightRunIDs()
-            if !admitted.isEmpty { ModuleLog.app("[quit] waiting on admitted turns: %@", admitted.sorted().joined(separator: ", ")) }
+            if !admitted.isEmpty { ModuleLog.app("[quit] admitted turns in flight: %@", admitted.sorted().joined(separator: ", ")) }
             while !NativeAgentEngine.live.turns.inFlightRunIDs().isEmpty {
                 guard await iterator.next() != nil else {
                     ModuleLog.app("[quit] admitted-turn observation ended before completion")
+                    await quitDrained("work handed on") { await AgentJobs.leave(service: NativeAgentEngine.live.agentJobs) }
                     return nil
                 }
             }
             ModuleLog.app("[quit] drained admitted turns")
+            await quitDrained("work handed on") { await AgentJobs.leave(service: NativeAgentEngine.live.agentJobs) }
             await quitDrained("tool dispatch settlement") { await TurnEngine.joinDispatchSettlements() }
-            await quitDrained("live send jobs") { await AgentJobs.endSendWatches(service: NativeAgentEngine.live.agentJobs) }
+            await quitDrained("work handed on last") { await AgentJobs.leave(service: NativeAgentEngine.live.agentJobs) }
             await quitDrained("Mac rooms") { await NativeAgentEngine.live.bodyField?.closeRooms() }
             await quitDrained("memory promoter") { await AdaptiveMemoryPromoter.shared.sleep() }
             await quitDrained("contact reply writes") { await AgentConversationStore.joinPendingReplyWrites() }
@@ -97,10 +100,10 @@ extension NativeAgentEngine {
     }
 
     public static func retireResidentWork(after settlement: Task<NativeCognitionSleepOutcome?, Never>,
-                                          shutdownSenses: @escaping @Sendable () async -> Void) async {
+                                          shutdownSenses: @escaping @Sendable () async -> Void) async -> Bool {
         guard await settlement.value != nil else {
             ModuleLog.app("[quit] dependencies retained: admitted-turn observation unavailable")
-            return
+            return false
         }
         async let chrome: Void = quitDrained("Chrome") { await NativeAgentEngine.live.chrome.stop() }
         async let chromeNews: Void = quitDrained("Chrome news") { await NativeChromeNews.shared.shutdown() }
@@ -117,5 +120,6 @@ extension NativeAgentEngine {
         await quitDrained("post-retirement sense news handoffs") { await SenseNewsBoard.shared.closeAttentionDrain() }
         await quitDrained("post-retirement attention posts") { await Attention.joinPendingPosts() }
         await quitDrained("Mac app index") { await MacAppIndex.shared.shutdown() }
+        return true
     }
 }

@@ -22,7 +22,6 @@ public protocol QuietChatSessionCommandPort: MacChatTurnPresentationPort {
     func clearQuietChatMessages(sessionId: String) async -> (succeeded: Bool, agentMessage: String)
     func archiveQuietChat(sessionId: String) async -> (succeeded: Bool, agentMessage: String)
     func exportQuietChat(session: NativeAgentShared.ChatSession?, sessionId: String, messages: [Transcript.Message]) async throws -> ChatExportResult
-    func publishChatSnapshot()
     func isQuietSyntheticNotice(_ message: Transcript.Message) -> Bool
     func regenerateAssistantMessage(_ message: Transcript.Message, parent: Turn) async
 }

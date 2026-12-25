@@ -65,7 +65,9 @@ extension PartFace {
         }
 
         public func place(_ number: Double) -> Double? {
-            guard let range else { return nil }
+            guard let range, number.isFinite else { return nil }
+            if number <= range.lowerBound { return 0 }
+            if number >= range.upperBound { return 1 }
             let scale = Swift.max(abs(range.lowerBound), abs(range.upperBound))
             let low = range.lowerBound / scale, share = (number / scale - low) / (range.upperBound / scale - low)
             return share.isFinite ? Swift.min(1, Swift.max(0, share)) : nil

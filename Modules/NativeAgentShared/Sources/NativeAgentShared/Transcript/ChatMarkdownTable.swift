@@ -2,12 +2,13 @@ import Foundation
 
 // Blueprint: | `ChatMarkdownTable.swift` | `ChatMarkdownTableParser`: pure prose segmentation and alignment/cell parsing of transcript tables |
 
-public struct ChatMarkdownTable: Equatable, Sendable, Codable {
-    public enum Align: Equatable, Sendable, Codable { case leading, center, trailing }
+public struct ChatMarkdownTable: Equatable, Sendable {
+    public enum Align: Equatable, Sendable { case leading, center, trailing }
 
     public var header: [String]
     public var aligns: [Align]
     public var rows: [[String]]
+    public var unfinished: Bool?
 
     public init(header: [String], aligns: [Align], rows: [[String]]) {
         self.header = header
@@ -15,7 +16,12 @@ public struct ChatMarkdownTable: Equatable, Sendable, Codable {
         self.rows = rows
     }
 
-    public var columnCount: Int { max(header.count, rows.map(\.count).max() ?? 0) }
+    public var columnCount: Int { max(header.count, rows.lazy.map(\.count).max() ?? 0) }
+
+    func styled(_ row: [String], _ column: Int) -> AttributedString {
+        let value = cell(row, column)
+        return value.isEmpty || TranscriptDocument.isPlain(value) ? AttributedString(value) : ChatRichContentParser.inline(value).presentation
+    }
 
     public func align(_ column: Int) -> Align {
         aligns.indices.contains(column) ? aligns[column] : .leading
@@ -33,6 +39,8 @@ public enum ChatProseSegment: Equatable, Sendable {
 
 public enum ChatMarkdownTableParser {
     private static let cache = ChatContentCache<[ChatProseSegment]>()
+
+    public static func rest() { cache.rest() }
 
     static func canJoinTable(_ line: String) -> Bool { line.contains("|") }
 

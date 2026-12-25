@@ -1,20 +1,20 @@
 import CoreFoundation
+import CoreGraphics
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 import NativeAgentShared
-// Blueprint: | `TranscriptAttachmentPreview+Path.swift` | Read preview metadata from saved attachment paths |
+// Blueprint: | `TranscriptAttachmentPreview+Path.swift` | The small picture a thing sent to the phone carries, drawn from its saved file as `Sight` first sees it |
 
 extension TranscriptAttachmentPreview {
-    init(path: String?) {
-        let bytes = NSMutableData()
-        if let path, let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-           let image = Self.thumbnail(from: source, maxDimension: 720),
-           let destination = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(destination, image, nil)
-            self.init(png: CGImageDestinationFinalize(destination) ? bytes as Data : nil)
-        } else {
+    init(of file: URL) async {
+        let bytes = NSMutableData(), type = file.pathExtension
+        guard let image = try? await Sight.first(of: file, type: Sight.isSeen(type: type) ? type : "png", side: 720),
+              let destination = CGImageDestinationCreateWithData(bytes, UTType.png.identifier as CFString, 1, nil) else {
             self.init(png: nil)
+            return
         }
+        CGImageDestinationAddImage(destination, image, nil)
+        self.init(png: CGImageDestinationFinalize(destination) ? bytes as Data : nil)
     }
 }

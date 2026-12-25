@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `TranscriptRowFace.swift` | Mac-owned transcript presentation carried to the phone |
+// Blueprint: | `TranscriptRowFace.swift` | Mac-owned presentation of one row, everything drawn beside it included, carried to whoever shows it |
 
 public struct TranscriptRowFace: Codable, Hashable, Sendable {
     public enum Seat: String, Codable, Sendable {
@@ -15,22 +15,31 @@ public struct TranscriptRowFace: Codable, Hashable, Sendable {
         }
     }
 
+    public struct Trouble: Codable, Hashable, Sendable {
+        public var words: String
+        public var retries: Bool
+        public init(words: String, retries: Bool) { (self.words, self.retries) = (words, retries) }
+    }
+
     public var seat: Seat
     public var words: String?
     public var tag: Tag?
     public var label: String?
     public var quiet: Bool?
     public var line: String?
-    public var failed: Bool?
-    public var receipt: String?
     public var asks: Bool?
-    public var headline: String?
-    public var detail: String?
+    public var changes: [TranscriptChange]?
+    public var alone: Bool?
+    public var cards: [String]?
+    public var open: [OpenWords]?
+    public var answers: InHand?
+    public var under: [TranscriptQuietLine]?
+    public var trouble: Trouble?
 
     public init(seat: Seat, words: String? = nil, tag: Tag? = nil, label: String? = nil, quiet: Bool? = nil, line: String? = nil,
-                failed: Bool? = nil, receipt: String? = nil, asks: Bool? = nil, headline: String? = nil, detail: String? = nil) {
+                asks: Bool? = nil, changes: [TranscriptChange]? = nil) {
         (self.seat, self.words, self.tag, self.label, self.quiet, self.line) = (seat, words, tag, label, quiet, line)
-        (self.failed, self.receipt, self.asks, self.headline, self.detail) = (failed, receipt, asks, headline, detail)
+        (self.asks, self.changes) = (asks, changes)
     }
 
     public static func plain(_ row: some TranscriptRow) -> Self {

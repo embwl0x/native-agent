@@ -6,6 +6,7 @@ Modules/*/Package.swift
 Package.swift
 Package.resolved
 project.yml
+project.widget.yml
 Config
 NativeAgent*.entitlements
 VERSION
@@ -13,7 +14,7 @@ Resources
 Extensions/NativeAgentWidget
 Extensions/NativeAgentChrome/manifest.json
 Extensions/NativeAgentChrome/src
-# Bundled documentation (project.yml resources and stamp phase).
+# Bundled documentation (project.yml resources and script/lib/stamp_bundle.sh).
 docs/data-bounds.md
 docs/IMAGE_GENERATION.md
 docs/licenses/THIRD-PARTY-NOTICES.txt

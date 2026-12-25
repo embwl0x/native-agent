@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `PersonalityEditor.swift` | Shared starter and identity forms, field settlement and document conflicts; memory owns USER |
+// Blueprint: | `PersonalityEditor.swift` | Shared starter and identity forms, field settlement, and a document whose saved version moved under the user's draft (`DocumentMergeView`), whose save leaves what was typed after it as the draft; memory owns USER |
 
 struct PersonalityEditor: View {
     @Environment(AppModel.self) private var appModel
@@ -12,8 +12,7 @@ struct PersonalityEditor: View {
     @State private var selectedDocumentID = ""
     @State private var documentSaveError: String?
     @State private var isReloadingDocuments = false
-    @State private var conflictDocumentID: String?
-    @State private var conflictVersion: PersonaDocSpec?
+    @State private var comparing: String?
 
     private var session: FacePageSession { appModel.pageSessions.page("persona.forms") }
     private var profileState: OnboardingDisposition.ProfileState? {
@@ -58,7 +57,7 @@ struct PersonalityEditor: View {
         .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .top)
         .tint(NativeAgentShell.text)
         .navigationTitle("Personality")
-        .quietReadTask { await loadProfile(forceRefresh: false) }
+        .liveTask { await loadProfile(forceRefresh: false) }
     }
 
     private var starterBlock: PartFace.Block {
@@ -158,11 +157,9 @@ struct PersonalityEditor: View {
 
     private var docsPanel: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.md) {
-            FacePreferences(keys: [HazeColor.key]) {
-                if !appModel.personaDocuments.isEmpty {
-                    ShellTabs(tabs: appModel.personaDocuments.map { ShellTab(key: $0.id, title: PersonalityDocumentPurpose.label(for: $0.id)) },
-                              selection: Binding(get: { selectedDocument?.id ?? "" }, set: { selectedDocumentID = $0 }), label: "Document")
-                }
+            if !appModel.personaDocuments.isEmpty {
+                ShellTabs(tabs: appModel.personaDocuments.map { ShellTab(key: $0.id, title: PersonalityDocumentPurpose.label(for: $0.id)) },
+                          selection: Binding(get: { selectedDocument?.id ?? "" }, set: { selectedDocumentID = $0 }), label: "Document")
             }
             if let document = selectedDocument {
                 Text(PersonalityDocumentPurpose.explanation(for: document.id))
@@ -172,12 +169,19 @@ struct PersonalityEditor: View {
                 if ["USER", "MEMORY"].contains(document.id.uppercased()) {
                     FaceDocumentContent(text: document.content)
                 }
-                FaceView(face: documentFace(document), door: identityDoor, session: session)
-                if conflictDocumentID == document.id, let conflictVersion, conflictVersion.id == document.id {
-                    Text("Saved version read for this conflict — compare with your draft above").font(ShellType.labelSemibold)
-                        .foregroundStyle(ShellInk.text)
-                    FaceDocumentContent(text: conflictVersion.content)
+                let both = crossed(document)
+                if comparing == document.id, let both {
+                    let merge = DocumentMerge(before: both.before, yours: both.yours, saved: document.content)
+                    DocumentMergeView(document: document, merge: merge, yours: both.yours, drafts: session.drafts,
+                                      save: { try await saveMerged($0, from: merge, yours: both.yours, over: document) }, back: { comparing = nil })
+                        .id(document.id)
+                } else if both != nil {
+                    HStack(spacing: NativeAgentSpacing.sm) {
+                        Text("This changed after you began editing it.").font(ShellType.label).foregroundStyle(ShellInk.text)
+                        Button("Show what changed") { comparing = document.id }.font(ShellType.labelSemibold).buttonStyle(.shellPlain)
+                    }
                 }
+                FaceView(face: documentFace(document, crossed: both != nil), door: identityDoor, session: session)
             } else {
                 Text("I have no persona document to edit. Read the documents again.").font(ShellType.label).foregroundStyle(NativeAgentShell.trouble)
                 Button("Read documents") { Task { await reloadDocuments() } }
@@ -203,14 +207,42 @@ struct PersonalityEditor: View {
                     "expectedContent": baseline["content"] ?? .string(document.content)]))])
     }
 
-    private func documentFace(_ document: PersonaDocSpec) -> PartFace {
+    private func crossed(_ document: PersonaDocSpec) -> (before: String, yours: String)? {
+        guard !["USER", "MEMORY"].contains(document.id.uppercased()) else { return nil }
+        let block = documentBlock(document), section = "face:" + block.key
+        guard let before = session.formBaseline(block, section: section)["content"]?.stringValue,
+              let yours = session.formValues(block, section: section)["content"]?.stringValue,
+              yours != before, before != document.content, yours != document.content else { return nil }
+        return (before, yours)
+    }
+
+    private func saveMerged(_ text: String, from merge: DocumentMerge, yours: String, over document: PersonaDocSpec) async throws {
+        let key = DocumentMerge.Choices.key(document.id), section = "face:persona.document." + document.id
+        do {
+            let saved = try await appModel.savePersonaFormDocument(id: document.id, content: text, expectedContent: document.content)
+            let block = documentBlock(saved)
+            let chosen = merge.text(session.drafts.value(key, seed: DocumentMerge.Choices()).pick) ?? text
+            let draft = session.formValues(block, section: section)["content"]?.stringValue ?? yours
+            let left = draft == yours ? chosen : DocumentMerge(before: yours, yours: draft, saved: chosen).text { _ in .yours }
+            session.clearForm(block, section: section)
+            session.drafts.clear(key)
+            if let left, left != text { session.setFormValue(.string(left), field: "content", block: documentBlock(saved), section: section) }
+            if comparing == document.id { comparing = nil }
+        } catch {
+            if (error as? WireFailure)?.code == "persona_document_conflict" { await reloadDocuments() }
+            if comparing != document.id { documentSaveError = error.localizedDescription }
+            throw error
+        }
+    }
+
+    private func documentFace(_ document: PersonaDocSpec, crossed: Bool) -> PartFace {
         let key = "persona.document." + document.id
         var sections: [PartFace.Section] = []
-        if !["USER", "MEMORY"].contains(document.id.uppercased()) {
+        if !["USER", "MEMORY"].contains(document.id.uppercased()), !(crossed && comparing == document.id) {
             sections.append(.init(id: key, rows: [], block: documentBlock(document)))
         }
         var actions: [PartFace.Action] = [.init(id: "reload", label: "Read documents again", call: .init("persona.documents.reload"))]
-        if conflictDocumentID == document.id {
+        if crossed {
             actions.append(.init(id: "use-saved", label: "Use saved version", role: .destructive,
                 call: .init("persona.document.use-saved", ["id": .string(document.id)])))
         }
@@ -241,16 +273,13 @@ struct PersonalityEditor: View {
                     }
                     do {
                         let saved = try await appModel.savePersonaFormDocument(id: id, content: content, expectedContent: baseline)
-                        conflictDocumentID = nil
                         return .init(words: saved.title + " saved", effects: .known, accepted: true,
                             committed: [.init(id: "content", value: .string(saved.content))])
                     } catch {
                         if let failure = error as? WireFailure, failure.code == "persona_document_conflict" {
-                            conflictDocumentID = id
-                            do {
-                                let state = try await appModel.readPersonaFormState(documents: true)
-                                conflictVersion = state.documents.first { $0.id == id }
-                            } catch {
+                            comparing = id
+                            do { _ = try await appModel.readPersonaFormState(documents: true) }
+                            catch {
                                 documentSaveError = "The draft is kept. The saved version could not be read: " + error.localizedDescription
                             }
                         }
@@ -261,13 +290,14 @@ struct PersonalityEditor: View {
                     return .init(words: "Persona documents read.", effects: .none, accepted: true)
                 case "persona.document.use-saved":
                     guard case .string(let id)? = submission.expectedCall.args["id"],
-                          let document = conflictVersion, document.id == id else {
+                          let document = appModel.personaDocuments.first(where: { $0.id == id }) else {
                         throw formFailure("Read the saved document before replacing the draft.")
                     }
                     let block = documentBlock(document)
                     session.clearForm(block, section: "face:persona.document." + id)
                     session.setFormValue(.string(document.content), field: "content", block: block, section: "face:persona.document." + id)
-                    conflictDocumentID = nil
+                    session.drafts.clear(DocumentMerge.Choices.key(id))
+                    comparing = nil
                     return .init(words: "The editor shows the saved version.", effects: .none, accepted: true)
                 default: throw formFailure("This identity form has no owner for that command.")
                 }
@@ -296,8 +326,7 @@ struct PersonalityEditor: View {
                     return .init(words: "The saved document matches.", effects: .known, accepted: true,
                         committed: [.init(id: "content", value: .string(document.content))])
                 }
-                conflictDocumentID = id
-                conflictVersion = document
+                comparing = id
             }
             return .init(words: "The owner read does not confirm this save. Compare the saved version before deciding what to do.",
                 effects: .unknown)
@@ -408,7 +437,7 @@ enum PersonalityDocumentPurpose {
         switch id.uppercased() {
         case "SOUL": "My identity, values, and sense of purpose. Editable here."
         case "VOICE": "How I speak and express ideas. Editable here."
-        case "USER": "What I know about you. Generated from your long-term memory profile and read-only here; make changes on the Memories page."
+        case "USER": "My notes and the pinned facts I carry into Mac chat. Manage pins in Memories."
         case "GROWTH": "Lessons and changes in my outlook, including approved personal growth. Editable here."
         case "MEMORY": "Durable memories I distilled during memory review. Read-only here; make changes on the Memories page."
         case "AGENTS": "Guidelines for how I approach work and make decisions. Editable here."

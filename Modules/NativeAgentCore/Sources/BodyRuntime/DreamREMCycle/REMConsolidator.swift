@@ -59,7 +59,6 @@ public actor REMConsolidator {
             try Task.checkCancellation()
 
             let tombStore = REMTombstoneStore(dataRoot: dataRoot)
-            _ = try await tombStore.loadAll()
 
             let store = REMProposalStore(dataRoot: dataRoot)
             let growthProposalRows = try store.loadAllStrictly()
@@ -75,13 +74,13 @@ public actor REMConsolidator {
             let (evicted, moved) = try await settleREMEffects(store: store, resolver: evidence.resolver,
                 growthProposalRows: growthProposalRows)
             let unavailableSections = evidence.unavailableSections
-            var report = try await assembleREMReport(appendReceipt: appendReceipt, tombSkips: tombSkips,
+            let report = try assembleREMReport(appendReceipt: appendReceipt, tombSkips: tombSkips,
                 evicted: evicted, moved: moved, kept: kept, evidence: evidence, store: store)
             if !unavailableSections.isEmpty, let release = rollback {
                 await release()
                 rollback = nil
             }
-            report.completionEvidence = await persistRunReport(
+            await persistRunReport(
                 outcome: report.outcome,
                 reason: unavailableSections.isEmpty ? nil : "dream_evidence_unavailable",
                 report: report,
@@ -172,18 +171,12 @@ public actor REMConsolidator {
         let markerURL = dataRoot
             .appendingPathComponent("body", isDirectory: true)
             .appendingPathComponent("last_weekly_rem_run")
-        let claimToken = "\(ISO8601DateFormatter().string(from: now)) \(UUID().uuidString)"
+        let claimToken = "\(NativeTimestampFormat.plainZulu(now)) \(UUID().uuidString)"
         let reservation = await reserveOncePerPeriod(at: markerURL, stamp: claimToken) { stored in
             if force { return false }
-            guard let stored else { return false }
-            guard let firstToken = stored.split(separator: " ", maxSplits: 1).first,
-                  let priorRun = ISO8601DateFormatter().date(
-                    from: String(firstToken).trimmingCharacters(in: .whitespacesAndNewlines)
-                  ) else {
-                throw PersistenceCoreError.ioFailure(
-                    "weekly REM marker is malformed: \(markerURL.path)"
-                )
-            }
+            guard let firstToken = stored?.split(separator: " ", maxSplits: 1).first,
+                  let priorRun = NativeTimestampFormat.parsePlainISO8601(String(firstToken).trimmingCharacters(in: .whitespacesAndNewlines)
+                  ) else { return false }
             return now.timeIntervalSince(priorRun) < 6 * 86_400
         }
         switch reservation {
@@ -259,23 +252,20 @@ public actor REMConsolidator {
 
     private func selectREMProposals(evidence: REMDreamEvidence, tombStore: REMTombstoneStore) async throws
         -> (kept: [REMProposalRow], tombSkips: Int) {
+        let entries = evidence.entries
+        guard !entries.isEmpty else { return ([], 0) }
         let growthBody = try await Self.growthText(dataRoot: dataRoot)
         let contextDocs = try await readDreamPersonaDocs(
             dataRoot: dataRoot, personaRoot: personaRoot, surface: "rem", preview: false
         )
         let bypassSystem = try Self.remBypassSystemPrompt(persona: contextDocs.prompt)
-        let entries = evidence.entries
-        guard !entries.isEmpty else { return ([], 0) }
         let distilled = try await consolidate(
             entries: entries, growthBody: growthBody, identities: evidence.identities, reflectionMaterial: evidence.reflectionMaterial, tombStore: tombStore,
             system: bypassSystem, surface: "rem", systemGrowthBody: contextDocs.texts["GROWTH"])
         let parseErrors = distilled.parseErrors
-        let evidenceDrops = distilled.evidenceDateDrops
-        let targetDrops = distilled.targetMismatchDrops
         let passageDrops = distilled.passageDrops
-        if !parseErrors.isEmpty || evidenceDrops > 0 || targetDrops > 0 || passageDrops > 0 {
+        if !parseErrors.isEmpty || passageDrops > 0 {
             let msg = "REMConsolidator: distill drops — parseErrors=\(parseErrors.count) "
-                + "evidenceDateDrops=\(evidenceDrops) targetMismatchDrops=\(targetDrops) "
                 + "unverifiedPassageDrops=\(passageDrops) "
                 + "(bound \(distilled.boundProposals), kept \(distilled.proposals.count) of the LLM's output)\n"
                 + parseErrors.map { "  parse: \($0)\n" }.joined()
@@ -324,7 +314,7 @@ public actor REMConsolidator {
     }
 
     private func assembleREMReport(appendReceipt: REMProposalStore.AppendReceipt, tombSkips: Int, evicted: Int, moved: Int,
-                                   kept: [REMProposalRow], evidence: REMDreamEvidence, store: REMProposalStore) async throws -> REMReport {
+                                   kept: [REMProposalRow], evidence: REMDreamEvidence, store: REMProposalStore) throws -> REMReport {
         let (entries, unavailableSections, _, _, reflectionMaterial, sourcePeers) = evidence
         let dweltOnKept = kept.filter { $0.support == .dweltOn }.count
         let unavailableKept = kept.filter { $0.support == .provenanceUnavailable }.count
@@ -342,10 +332,11 @@ public actor REMConsolidator {
             provenanceUnavailableKept: unavailableKept == 0 ? nil : unavailableKept
         )
         report.unavailableDreamSections = unavailableSections.isEmpty ? nil : unavailableSections
+        guard !kept.isEmpty else { return report }
         let keptIds = Set(kept.map(\.id))
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let committed = try await store.loadAllStrictly().filter { keptIds.contains($0.id) }
+        let committed = try store.loadAllStrictly().filter { keptIds.contains($0.id) }
         report.reflectionMaterial = committed.isEmpty ? [:] : reflectionMaterial
         for row in committed {
             let sources = (row.supportingPassages ?? []).flatMap { passage in
@@ -371,14 +362,14 @@ public actor REMConsolidator {
         report: REMReport? = nil,
         error: (any Error)? = nil,
         startedAt: Date
-    ) async -> Experience.Ref? {
+    ) async {
         let payload = REMRunReportPayload(
             outcome: outcome,
             reason: reason,
             report: report
         )
         let output = (try? JSONEncoder().encode(payload)).map { String(decoding: $0, as: UTF8.self) }
-        let reference = await RunLedger.append(
+        _ = await RunLedger.append(
             kind: "rem_weekly_consolidation",
             status: output == nil ? REMRunReportPayload.Outcome.failed.rawValue : outcome.rawValue,
             output: output ?? "{\"schemaVersion\":\"rem.run_report.v1\",\"outcome\":\"failed\",\"reason\":\"report_encoding_failed\"}",
@@ -387,8 +378,6 @@ public actor REMConsolidator {
             durationSeconds: max(0, Date().timeIntervalSince(startedAt)),
             dataRoot: dataRoot
         )
-        guard outcome == .completed, output != nil else { return nil }
-        return reference
     }
 
     private nonisolated static func runFailureReason(_ error: any Error) -> String {
@@ -425,7 +414,7 @@ public actor REMConsolidator {
         let directory = dataRoot.appendingPathComponent("body", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         guard let reservation = try DreamRunReservation.acquire(at: directory.appendingPathComponent(".rem_run.lock")) else {
-            throw ToolFailureError("REM is still running; its repair remains owed until the current pass ends.", effects: .none)
+            throw ToolFailureError("REM is still running. Ask again when this pass ends.", effects: .none)
         }
         defer { reservation.release() }
         try await stagePendingUnstagedRows(REMProposalStore(dataRoot: dataRoot),
@@ -434,21 +423,7 @@ public actor REMConsolidator {
     }
 
     private func archiveDreams() async throws -> Int {
-        do {
-            let moved = try await DreamArchiver(dataRoot: dataRoot).archiveOlderThan(
-                daysOld: REMConstants._REM_ARCHIVE_DAYS, now: clock())
-            await RepairOwed.settle(dataRoot, operation: "rem.archive",
-                evidence: .init(source: "dream_diary/archive", id: NativeTimestampFormat.fractionalZulu(clock()))).value
-            return moved
-        } catch let stopped as CancellationError {
-            throw stopped
-        } catch {
-            await RepairOwed.owe(dataRoot, id: "rem-archive-repair:" + UUID().uuidString, kind: .run,
-                operation: "rem.archive", owner: "dream_diary archival",
-                words: "REM archival failed: \(error.localizedDescription)",
-                nextCall: ToolFailureError.call("app", ["action": .string("mind.rem"), "args": .object(["repair": .bool(true)])])).value
-            throw error
-        }
+        try await DreamArchiver(dataRoot: dataRoot).archiveOlderThan(daysOld: REMConstants._REM_ARCHIVE_DAYS, now: clock())
     }
 
     private func stagePendingUnstagedRows(_ store: REMProposalStore, resolver: ConversationHistory.ExperienceResolver) async throws {

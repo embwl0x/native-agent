@@ -46,7 +46,7 @@ extension AgentRecipeStore {
             "settingsSupported": flag, "bundleIDs": strings, "a2aPorts": list(integer), "searchPaths": strings], optional: [
             "declaredRoute": enumeration(AgentHostRow.Route.self), "configPaths": strings, "commandLine": command,
             "acp": acp, "a2a": a2a, "localChat": localChat, "executables": strings, "discoveryWords": strings,
-            "messagingPermissionsPath": text, "messagingPermissionSyntax": enumeration(AgentHostRow.MessagingPermissionSyntax.self),
+            "messagingPermissionsPath": text, "worklog": text, "messagingPermissionSyntax": enumeration(AgentHostRow.MessagingPermissionSyntax.self),
             "desktopChat": desktop, "grokRoutine": routine])
         let version = ToolSchema.intSchema(minimum: recipeVersions.lowerBound, maximum: recipeVersions.upperBound)
         return object(["recipeVersion": version,

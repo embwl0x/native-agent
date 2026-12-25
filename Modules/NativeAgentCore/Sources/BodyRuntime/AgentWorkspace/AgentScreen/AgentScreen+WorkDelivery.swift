@@ -20,6 +20,7 @@ extension AgentScreen {
 
     final class WorkDelivery: NativeAgentCore.TurnPart, Sendable {
         static let unset: WorkDelivery? = nil
+        private static let heldKey = "work:held:"
         private let pending = Mutex<[WorkRow]>([])
 
         func offer(_ rows: [WorkRow]) {
@@ -48,6 +49,9 @@ extension AgentScreen {
                 waiting.removeAll { row in rows.contains { $0.key == row.key && $0.mark == row.mark } }
             }
             WorkRow.acknowledge(rows, root: root, at: Date())
+            HeldSends(dataRoot: root).considered(rows.compactMap { row in
+                row.key.hasPrefix(Self.heldKey) && row.mark.fp == "awaited" ? String(row.key.dropFirst(Self.heldKey.count)) : nil
+            }, at: Date())
         }
     }
 }

@@ -71,40 +71,43 @@ public actor ApprovalInbox {
     }
     public nonisolated var approvalsPath: URL { Self.approvalsPath(root: root) }
     public nonisolated func pendingUnlocked() throws -> [ApprovalRecord] {
-        try recordsUnlocked().filter { $0.status == "pending" }
+        try readContinuations(Self.loadApprovalsChecked(at: approvalsPath).records.filter { $0.state == .pending })
     }
     public nonisolated func recordsUnlocked() throws -> [ApprovalRecord] {
         try readContinuations(Self.loadApprovalsChecked(at: approvalsPath).records)
     }
     public nonisolated func decisionSettledUnlocked(_ id: String) throws -> Bool {
-        guard let record = try recordsUnlocked().first(where: { $0.id == id }) else {
-            throw ApprovalInboxError.notFound(id)
-        }
-        guard record.status != "pending" else { return false }
-        return record.decision != "approved" || record.executedAction != nil
+        let stored = try Self.loadApprovalsChecked(at: approvalsPath).records
+        let record = try current(id, stored.first { $0.id == id })
+        guard record.state.isTerminal else { return false }
+        return record.approvalDecision != .approved || record.executedAction != nil
     }
-    public func list(filter: ApprovalFilter) async throws -> [ApprovalRecord] {
-        let stored = try await DurableFiles.withFileLock(approvalsPath) { [approvalsPath] in
+    private func storedRecords() async throws -> [ApprovalRecord] {
+        try await DurableFiles.withFileLock(approvalsPath) { [approvalsPath] in
             try Self.loadApprovalsChecked(at: approvalsPath).records
         }
-        let records = try readContinuations(stored)
-        let sorted = records.sorted { lhs, rhs in
-            lhs.createdAt > rhs.createdAt
-        }
-        return sorted.filter { record in
-            if let s = filter.status, record.status != s { return false }
-            if let a = filter.action, !ExecutionEventVocabulary.matches(record.action, a) {
-                return false
-            }
+    }
+    private nonisolated func current(_ id: String, _ record: ApprovalRecord?) throws -> ApprovalRecord {
+        let life = try DataRootLife.current(in: root)
+        guard let record else { throw ApprovalInboxError.notFound(id) }
+        return Self.readRecord(record, lifeID: life)
+    }
+    public func list(filter: ApprovalFilter) async throws -> [ApprovalRecord] {
+        let stored = try await storedRecords()
+        let matches = filter == .all ? stored : stored.filter { record in
+            if let status = filter.status, record.status != status { return false }
+            if let action = filter.action, !ExecutionEventVocabulary.matches(record.action, action) { return false }
             return true
         }
+        return try readContinuations(matches).sorted { $0.createdAt > $1.createdAt }
     }
     public func get(_ id: String) async throws -> ApprovalRecord {
-        let records = try await list(filter: .all)
-        guard let match = records.first(where: { $0.id == id }) else {
-            throw ApprovalInboxError.notFound(id)
-        }
-        return match
+        let stored = try await storedRecords()
+        return try current(id, stored.first { $0.id == id })
+    }
+    public func standing(_ id: String) async throws -> ApprovalRecord {
+        let stored = try await storedRecords()
+        return try current(id, Self.standing(id, in: stored))
     }
     @discardableResult
     public func create(_ body: JSONValue, turn: Turn?, handsBack: Bool = false) async throws -> ApprovalRecord {
@@ -115,7 +118,7 @@ public actor ApprovalInbox {
         _ body: JSONValue,
         turn: Turn?,
         handsBack: Bool = false,
-        matchesPending: @escaping @Sendable (JSONValue) -> Bool
+        matchesPending: @escaping @Sendable (ApprovalRecord) -> Bool
     ) async throws -> (record: ApprovalRecord, created: Bool) {
         let outcome = try await Self._createOrTouchPendingImpl(
             body: body,
@@ -129,19 +132,30 @@ public actor ApprovalInbox {
             await ApprovalLifecycleBus.shared.publish(.init(phase: .requested, record: outcome.record))
         }
         await recordProjection(outcome.record).value
+        await announce(outcome.gaveWay)
         return (outcome.record, outcome.created)
+    }
+    func announce(_ answered: [ApprovalRecord]) async {
+        await settle {
+            for record in answered {
+                await self.recordProjection(record).value
+                await ApprovalLifecycleBus.shared.publish(.init(phase: .resolved, record: record))
+            }
+        }
     }
     @discardableResult
     private func recordProjection(_ record: ApprovalRecord) -> Task<Void, Never> {
-        let projection = ExperienceStore.record(root, record.id, Self.projection(record, dataRoot: root, telegramDoor: telegramDoor))
-        guard record.status != "pending", case .object(let payload) = record.payload else { return projection }
+        settleHeards(record)
+        return ExperienceStore.record(root, record.id, Self.projection(record, dataRoot: root, telegramDoor: telegramDoor))
+    }
+    private func settleHeards(_ record: ApprovalRecord) {
+        guard record.status != "pending", record.replacedBy == nil, case .object(let payload) = record.payload else { return }
         let heards: [JSONValue] = if case .array(let waiting)? = payload["waitingHeards"] { waiting } else { [] }
         let settle: ExperienceStore.Change = .obligation(key: "answer", phase: .accepted,
             evidence: .init(source: "workflows/approvals/requests.json", id: record.id))
         for case .string(let heard) in heards {
             ExperienceStore.record(root, heard, [.append([settle], to: heard, open: true)])
         }
-        return projection
     }
     public func decisionsForREM() async throws -> [String: Experience] {
         let records = try await list(filter: ApprovalFilter(action: "rem.proposal"))
@@ -155,17 +169,20 @@ public actor ApprovalInbox {
         return decisions
     }
     private static func projection(_ record: ApprovalRecord, dataRoot: URL, telegramDoor: () throws -> Door?) -> [ExperienceStore.Write] {
-        let projection = record.decisionExperience(dataRoot: dataRoot)
-        var writes: [ExperienceStore.Write] = []
-        do {
-            let doors = record.isAgentsOwnDecision ? [] : try record.personDoors(dataRoot: dataRoot, telegramDoor: telegramDoor)
-            var born = record.matter(dataRoot: dataRoot).born(doors: doors)
-            if record.isAgentsOwnDecision { born.addressedTo = [] }
-            writes.append(.begin(born, once: true))
-        } catch {
-            nativeLog("[approval] Approval %@'s doors are unreadable; only an existing decision record is appended: %@", record.id,
-                      error.localizedDescription)
+        let matter = record.matter(dataRoot: dataRoot)
+        let projection = record.decisionExperience(matter)
+        var doors: [Door] = []
+        if !record.isAgentsOwnDecision {
+            do { doors = try record.personDoors(dataRoot: dataRoot, telegramDoor: telegramDoor) }
+            catch {
+                doors = Door.person(thread: nil)
+                nativeLog("[approval] Not every door of approval %@ could be read; its card has the ones that need no reading: %@", record.id,
+                          error.localizedDescription)
+            }
         }
+        var born = matter.born(doors: doors)
+        if record.isAgentsOwnDecision { born.addressedTo = [] }
+        let writes: [ExperienceStore.Write] = [.begin(born, once: true)]
         var changes = projection.cause.map(ExperienceStore.Change.cause)
         if let face = projection.face { changes.append(.face(face)) }
         changes += projection.claims.map(ExperienceStore.Change.claim)
@@ -181,59 +198,52 @@ public actor ApprovalInbox {
         turn: Turn?,
         handsBack: Bool,
         lifeID: String,
-        matchesPending: @Sendable (JSONValue) -> Bool,
+        matchesPending: @Sendable (ApprovalRecord) -> Bool,
         approvalsPath: URL,
         now: Date
-    ) async throws -> (record: ApprovalRecord, created: Bool) {
+    ) async throws -> (record: ApprovalRecord, created: Bool, gaveWay: [ApprovalRecord]) {
       return try await DurableFiles.withFileLock(approvalsPath) {
-        var items = try Self.loadApprovalRowsChecked(at: approvalsPath)
-        let stamp = NativeTimestampFormat.fractionalUTCOffset(now)
-        for (idx, item) in items.enumerated() {
-            guard case .object(var obj) = item else { continue }
-            guard case .string("pending") = obj["status"] ?? .null else { continue }
-            guard matchesPending(obj["payload"] ?? .object([:])) else { continue }
-            obj["lastRequestedAt"] = .string(stamp)
-            if case .object(let asked) = body, case .object(let request)? = asked["payload"],
-               case .object(let origin)? = request["origin"], case .string(let heard)? = origin["answerExperienceID"],
-               case .object(var payload)? = obj["payload"] {
-                let first: JSONValue? = if case .object(let kept)? = payload["origin"] { kept["answerExperienceID"] } else { nil }
-                var waiting: [JSONValue] = if case .array(let ids)? = payload["waitingHeards"] { ids } else { [] }
-                if first != .string(heard), !waiting.contains(.string(heard)) {
-                    waiting.append(.string(heard))
-                    payload["waitingHeards"] = .array(waiting)
-                    obj["payload"] = .object(payload)
-                }
-            }
-            guard let touched = ApprovalRecord(json: .object(obj)) else { continue }
-            items[idx] = .object(obj)
-            try await DurableFiles.writeJSON(.array(items), to: approvalsPath)
-            return (touched, false)
+        let saved = try Self.loadApprovalsChecked(at: approvalsPath)
+        var items = saved.rows
+        let pending = saved.records.enumerated().filter { $0.element.status == "pending" }
+        var standing = pending.first { matchesPending($0.element) }, made: ApprovalRecord?
+        if standing == nil {
+            let asking = try Self.makeApprovalRecord(body: body, now: now, turn: turn, handsBack: handsBack)
+            standing = pending.first { $0.element.isAsking(asking) }
+            made = asking
         }
-        let approval = try Self.makeApprovalRecord(body: body, now: now, turn: turn, handsBack: handsBack)
+        if let standing, case .object(var row) = items[standing.offset] {
+            row["lastRequestedAt"] = .string(NativeTimestampFormat.fractionalUTCOffset(now))
+            guard let touched = ApprovalRecord(json: .object(row)) else {
+                throw ApprovalInboxError.malformedResponse("approval \(standing.element.id) could not be read back")
+            }
+            items[standing.offset] = .object(row)
+            try await DurableFiles.writeJSON(.array(items), to: approvalsPath)
+            return (touched, false, [])
+        }
+        guard var approval = made else { throw ApprovalInboxError.malformedResponse("the standing approval is not a record") }
+        let gaveWay = try await Self.giveWay(pending.map { ($0.offset, $0.element) }, to: &approval, in: &items, lifeID: lifeID, now: now)
         items.insert(approval.toJSON(forStorage: true), at: 0)
         let capped = try Self.cappedEvictingTerminalRows(items, cap: Self.storedApprovalCap, now: now, lifeID: lifeID)
         try await DurableFiles.writeJSON(.array(capped), to: approvalsPath)
-        return (approval, true)
+        return (approval, true, gaveWay)
       }
     }
     @discardableResult
     public func resolve(
         _ id: String,
         decision: ApprovalDecision,
-        provenance: ApprovalResolutionProvenance, scope: String? = nil
+        provenance: ApprovalResolutionProvenance, scope: String? = nil, shown: ShownRequest? = nil
     ) async throws -> ApprovalRecord {
         let lifeID = try DataRootLife.current(in: root)
         let record = try await Self._resolveImpl(
             id: id, decision: decision,
-            provenance: provenance, scope: scope, partBinding: partBinding,
+            provenance: provenance, scope: scope, shown: shown, partBinding: partBinding,
             lifeID: lifeID,
             approvalsPath: approvalsPath,
             now: Date()
         )
-        await settle {
-            await self.recordProjection(record).value
-            await ApprovalLifecycleBus.shared.publish(.init(phase: .resolved, record: record))
-        }
+        await announce([record])
         return record
     }
     private static func makeApprovalRecord(body: JSONValue, now: Date, turn: Turn?, handsBack: Bool) throws -> ApprovalRecord {
@@ -299,8 +309,7 @@ public actor ApprovalInbox {
         let stamp = NativeTimestampFormat.fractionalUTCOffset(now)
         var approval = ApprovalRecord(
             id: UUID().uuidString.lowercased(),
-            title: codepointPrefix((turn?.requester.map { $0 + ApprovalRecord.askerSeparator } ?? "")
-                + strip(pyStr(bodyObj["title"], fallback: "Approval required")), 160),
+            title: codepointPrefix(strip(pyStr(bodyObj["title"], fallback: "Approval required")), 160),
             action: action,
             risk: pyStr(bodyObj["risk"], fallback: "medium"),
             reason: codepointPrefix(strip(pyStr(bodyObj["reason"], fallback: "")), 1000),
@@ -323,61 +332,43 @@ public actor ApprovalInbox {
     private static func _resolveImpl(
         id: String,
         decision: ApprovalDecision,
-        provenance: ApprovalResolutionProvenance, scope: String?, partBinding: @escaping AppActionBinding.PartLookup,
+        provenance: ApprovalResolutionProvenance, scope: String?, shown: ShownRequest?,
+        partBinding: @escaping AppActionBinding.PartLookup,
         lifeID: String,
         approvalsPath: URL,
         now: Date
     ) async throws -> ApprovalRecord {
       return try await DurableFiles.withFileLock(approvalsPath) {
-        let items = try Self.loadApprovalRowsChecked(at: approvalsPath)
-        var mutated: [JSONValue] = items
-        var resolvedRecord: ApprovalRecord?
-        for (idx, item) in items.enumerated() {
-            guard case .object(var obj) = item else { continue }
-            guard case .string(let recordId) = obj["id"] ?? .null, recordId == id else { continue }
-            try Self.validateResolutionAuthority(provenance, row: obj, id: id, parts: partBinding)
-            let currentStatus: String = {
-                if case .string(let s) = obj["status"] ?? .null { return s }
-                return ""
-            }()
-            if ApprovalRecord.State(rawValue: currentStatus)?.isTerminal == true {
-                throw ApprovalInboxError.alreadyResolved(id: id, status: currentStatus)
-            }
-            obj["scope"] = scope.map(JSONValue.string)
-            obj["status"] = .string(ApprovalRecord.State.resolved.rawValue)
-            obj["decision"] = .string(decision.rawValue)
-            obj["resolvedAt"] = .string(NativeTimestampFormat.fractionalUTCOffset(now))
-            obj["decidedBy"] = .string(provenance.decidedBy)
-            obj["resolutionProvenance"] = provenance.toJSON()
-            obj["chatContinuation"] = .object(["lifeID": .string(lifeID)])
-            if let record = ApprovalRecord(json: .object(obj)), !Self.hasChatReportingObligation(record) {
-                obj["chatContinuation"] = .object([
-                    "lifeID": .string(lifeID), "done": .bool(true), "settlement": .string("no_reporting")
-                ])
-            }
-            mutated[idx] = .object(obj)
-            guard let rec = ApprovalRecord(json: .object(obj)) else {
-                throw ApprovalInboxError.malformedResponse("could not re-parse mutated record")
-            }
-            resolvedRecord = rec
-            break
-        }
-        guard let final = resolvedRecord else {
-            throw ApprovalInboxError.notFound(id)
+        let checked = try Self.loadApprovalsChecked(at: approvalsPath)
+        guard let index = checked.records.firstIndex(where: { $0.id == id }),
+              case .object(let row) = checked.rows[index] else { throw ApprovalInboxError.notFound(id) }
+        let record = checked.records[index]
+        try Self.validateResolutionAuthority(provenance, record: record, parts: partBinding)
+        guard !record.state.isTerminal else { throw ApprovalInboxError.alreadyResolved(id: id, status: record.status) }
+        if let shown, try shown != record.shownRequest() { throw ShownRequest.changed(id) }
+        var mutated = checked.rows
+        mutated[index] = .object(Self.answered(row, decision: decision, provenance: provenance, scope: scope, lifeID: lifeID, now: now))
+        guard let resolved = ApprovalRecord(json: mutated[index]) else {
+            throw ApprovalInboxError.malformedResponse("could not re-parse mutated record")
         }
         try await DurableFiles.writeJSON(.array(mutated), to: approvalsPath)
-        return final
+        return resolved
       }
     }
-    public func markRunning(_ id: String, running: Bool = true, at now: Date = Date()) async throws {
-        try await DurableFiles.withFileLock(approvalsPath) { [approvalsPath] in
+    public func markRunning(_ id: String, running: Bool = true, unfinished words: String? = nil, at now: Date = Date()) async throws {
+        let marked = try await DurableFiles.withFileLock(approvalsPath) { [approvalsPath] () -> ApprovalRecord? in
             var items = try Self.loadApprovalRowsChecked(at: approvalsPath)
             guard let index = items.firstIndex(where: { $0.objectValue?["id"] == .string(id) }),
-                  case .object(var object) = items[index], object["executedAction"] == nil else { return }
+                  case .object(var object) = items[index], object["executedAction"] == nil,
+                  object["decision"] == .string(ApprovalDecision.approved.rawValue)
+                    || words != nil && object["status"] == .string(ApprovalRecord.State.resolved.rawValue) else { return nil }
             object["running_since"] = running ? .string(NativeTimestampFormat.fractionalUTCOffset(now)) : nil
+            object["detail"] = words.map(JSONValue.string)
             items[index] = .object(object)
             try await DurableFiles.writeJSON(.array(items), to: approvalsPath)
+            return ApprovalRecord(json: .object(object))
         }
+        if let marked { await recordProjection(marked).value }
     }
 
     @discardableResult
@@ -390,46 +381,56 @@ public actor ApprovalInbox {
     ) async throws -> ApprovalRecord {
         let (record, written) = try await DurableFiles.withFileLock(approvalsPath) { [approvalsPath, root] () -> (ApprovalRecord, Bool) in
             let checked = try Self.loadApprovalsChecked(at: approvalsPath)
-            var mutated = checked.rows
-            var annotated: ApprovalRecord?
-            for (index, item) in checked.rows.enumerated() {
-                guard case .object(var object) = item,
-                      object["id"] == .string(id) else { continue }
-                if onlyIfMissing {
-                    let current = try Self.readRecord(checked.records[index], lifeID: DataRootLife.current(in: root))
-                    if current.executedAction != nil { return (current, false) }
-                }
-                object["executedAction"] = executedAction
-                object["detail"] = .string(detail)
-                object["running_since"] = nil
-                guard let record = ApprovalRecord(json: .object(object)) else {
-                    throw ApprovalInboxError.malformedResponse(
-                        "could not re-parse annotated approval record"
-                    )
-                }
-                if await ApprovalLifecycleBus.shared.awaitsHostReply(record) {
-                    var state: [String: JSONValue] = if case .object(let saved)? = object["chatContinuation"] { saved } else { [:] }
-                    state["done"] = .bool(true)
-                    state["settlement"] = .string("host_reply")
-                    object["chatContinuation"] = .object(state)
-                }
-                mutated[index] = .object(object)
-                annotated = ApprovalRecord(json: .object(object))
-                break
+            guard let index = checked.records.firstIndex(where: { $0.id == id }),
+                  case .object(var object) = checked.rows[index] else { throw ApprovalInboxError.notFound(id) }
+            if onlyIfMissing {
+                let current = try Self.readRecord(checked.records[index], lifeID: DataRootLife.current(in: root))
+                if current.executedAction != nil { return (current, false) }
             }
-            guard let annotated else { throw ApprovalInboxError.notFound(id) }
+            object["executedAction"] = executedAction
+            object["detail"] = .string(detail)
+            object["running_since"] = nil
+            guard var annotated = ApprovalRecord(json: .object(object)) else {
+                throw ApprovalInboxError.malformedResponse("could not re-parse annotated approval record")
+            }
+            if await ApprovalLifecycleBus.shared.awaitsHostReply(annotated) {
+                var state = annotated.chatContinuation?.objectValue ?? [:]
+                state["done"] = .bool(true)
+                state["settlement"] = .string("host_reply")
+                annotated.chatContinuation = .object(state)
+                object["chatContinuation"] = annotated.chatContinuation
+            }
+            var mutated = checked.rows
+            mutated[index] = .object(object)
             try await DurableFiles.writeJSON(.array(mutated), to: approvalsPath)
             return (annotated, true)
         }
         guard written else { return record }
-        guard let settled = try readContinuations([record]).first else {
-            throw ApprovalInboxError.malformedResponse("approval \(record.id) has no execution continuation")
-        }
+        let settled = try current(id, record)
         await recordProjection(settled).value
         await ApprovalLifecycleBus.shared.publish(.init(phase: .executed, record: settled,
             result: result ?? executedAction))
         return settled
     }
+
+    package nonisolated func withUnsavedResult(_ record: ApprovalRecord) -> ApprovalRecord {
+        guard record.executedAction == nil,
+              let unsaved = ApprovalExecutionOwners.shared.settlement(root: root, approvalID: record.id) else { return record }
+        var told = record
+        told.executedAction = unsaved.action
+        told.detail = unsaved.detail
+        told.resultUnsaved = true
+        return told
+    }
+
+    package func showCard(_ id: String) async {
+        await ExperienceStore.record(root, id, made: { [self] in
+            let record = withUnsavedResult(try await get(id))
+            await settleHeards(record)
+            return Self.projection(record, dataRoot: root, telegramDoor: telegramDoor)
+        }).value
+    }
+
     public nonisolated static func defaultDataRoot() -> URL {
         PersistenceCore.defaultDataRoot()
     }

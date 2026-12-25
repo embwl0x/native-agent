@@ -5,13 +5,11 @@ import PersistenceCore
 import MacNerves
 import SenseCore
 import DeskCore
-// Blueprint: | `InboxCardActions.swift` | Inbox actions change the matter's reading; putting away an open ask first declines through its resolver |
+// Blueprint: | `InboxCardActions.swift` | Inbox actions change the matter's reading; putting away an open ask first declines through its resolver, and one whose approval is gone is only put away |
 
 public protocol InboxCardActionEffects: Sendable {
     func interactionAction(id: String, action: String, dataRoot: URL, quiet: Bool, turn: Turn) async throws
     func resolveApproval(id: String, decision: String, dataRootOverride: URL?, turn: Turn) async throws
-    func inboxItems(dataRoot: URL) async throws -> [InboxItemRecord]
-    func cleanUpDiskHygiene(dataRoot: URL) async throws -> String
     func chatClient(dataRoot: URL) -> TurnRunner
     @MainActor func openApprovals() async throws
     @MainActor func openChatDraft(_ draft: String) async throws
@@ -24,28 +22,27 @@ public enum InboxCardActions {
         dataRootOverride: URL?, turn: Turn, effects: any InboxCardActionEffects
     ) async throws {
         let root = dataRootOverride ?? PersistenceCore.defaultDataRoot()
-        let normalizedAction = InboxActionVocabulary.normalizedAction(action)
-        if id.hasPrefix("interaction:"), normalizedAction != "read" {
-            let putsAway = ["archive", "dismiss"].contains(normalizedAction)
+        let endpointAction = InboxActionVocabulary.normalizedAction(action)
+        if id.hasPrefix("interaction:"), endpointAction != "read" {
+            let putsAway = ["archive", "dismiss"].contains(endpointAction)
             do {
-                try await effects.interactionAction(id: id, action: putsAway ? "reject" : normalizedAction, dataRoot: root, quiet: quiet, turn: turn)
+                try await effects.interactionAction(id: id, action: putsAway ? "reject" : endpointAction, dataRoot: root, quiet: quiet, turn: turn)
             } catch InlineInteractionCoordinator.ResolveError.alreadySettled where putsAway {
             }
             if !putsAway { return }
         }
-        if normalizedAction == "reply" {
+        if endpointAction == "reply" {
             throw NSError(
                 domain: "NativeAgentSwiftOnly",
                 code: -410,
                 userInfo: [NSLocalizedDescriptionKey: "Reply requires text input; use inboxReply(id:text:) instead of inboxAction(id:\"reply\")."]
             )
         }
-        guard InboxActionVocabulary.nativeActionIDs.contains(normalizedAction) else {
+        guard InboxActionVocabulary.nativeActionIDs.contains(endpointAction) else {
             throw NSError(domain: "NativeAgentSwiftOnly", code: -410, userInfo: [
-                NSLocalizedDescriptionKey: "Unknown inbox action: \(normalizedAction)"
+                NSLocalizedDescriptionKey: "Unknown inbox action: \(endpointAction)"
             ])
         }
-        let endpointAction = normalizedAction
 
         if endpointAction == "archive" || endpointAction == "dismiss",
            let matter = try await ForPerson.at(root).matter(id), matter.owes["decide"]?.phase.isSettled == false,
@@ -55,6 +52,7 @@ public enum InboxCardActions {
                     dataRootOverride: root, turn: turn)
             }
             catch ApprovalInboxError.alreadyResolved { }
+            catch ApprovalInboxError.notFound { }
         }
         if endpointAction == "read" || endpointAction == "archive" || endpointAction == "dismiss" {
             try await setReading(id: id, action: endpointAction, dataRoot: root)
@@ -72,39 +70,30 @@ public enum InboxCardActions {
             return
         }
         if endpointAction == "open_approvals" {
-            if quiet {
-                try await setReading(id: id, action: "read", dataRoot: root)
-            } else {
-                try await openApprovalsFromInboxAction(id: id, dataRoot: root, effects: effects)
-            }
+            if !quiet { try await effects.openApprovals() }
+            try await setReading(id: id, action: "read", dataRoot: root)
             return
         }
         if endpointAction == "act" {
-            let items = try await effects.inboxItems(dataRoot: root)
-            guard let item = items.first(where: { $0.id == id }) else {
+            guard let item = try await ForPerson.at(root).inbox().first(where: { $0.id == id }) else {
                 throw NSError(
                     domain: "NativeAgentSwiftOnly",
                     code: -410,
                     userInfo: [NSLocalizedDescriptionKey: "Inbox item \(id) not found"]
                 )
             }
-            let resolution = resolvePrimaryAction(for: item)
-            switch resolution {
+            switch resolvePrimaryAction(for: item) {
             case .openApprovals:
-                if quiet {
-                    try await setReading(id: id, action: "read", dataRoot: root)
-                } else {
-                    try await openApprovalsFromInboxAction(id: id, dataRoot: root, effects: effects)
-                }
+                if !quiet { try await effects.openApprovals() }
             case .chatDraft(let draft):
-                if quiet { break }
-                try await effects.openChatDraft(draft)
+                if !quiet { try await effects.openChatDraft(draft) }
             case .chatSpoken(let message):
                 let spokenSession = try await postSpokenInboxMessage(message: message, item: item, dataRoot: root, turn: turn, effects: effects)
                 if !quiet { try await effects.openSpokenChat(spokenSession) }
             case .diskCleanup:
-                let message = try await effects.cleanUpDiskHygiene(dataRoot: root)
+                let message = try await NativeAgentEngine.cleanUpDiskHygiene(dataRoot: root, matterID: item.id)
                 nativeLog("[inbox] inboxAction(act) disk_hygiene: \(message)")
+                return
             case .unresolved(let reason):
                 throw NSError(
                     domain: "NativeAgentSwiftOnly",
@@ -115,9 +104,7 @@ public enum InboxCardActions {
                         + "or open the item for full context."]
                 )
             }
-            if let statusAction = resolution.inboxStatusAction {
-                try await setReading(id: id, action: statusAction, dataRoot: root)
-            }
+            try await setReading(id: id, action: "read", dataRoot: root)
             return
         }
         throw NSError(
@@ -133,13 +120,6 @@ public enum InboxCardActions {
         case chatSpoken(message: String)
         case diskCleanup
         case unresolved(reason: String)
-
-        var inboxStatusAction: String? {
-            switch self {
-            case .openApprovals, .diskCleanup, .unresolved: return nil
-            case .chatDraft, .chatSpoken: return "read"
-            }
-        }
     }
 
     public static func resolvePrimaryAction(for item: InboxItemRecord) -> InboxPrimaryActionResolution {
@@ -213,33 +193,20 @@ public enum InboxCardActions {
             sessionId = anchor.sessionId
         }
         let client = effects.chatClient(dataRoot: dataRoot)
-        do {
-            let outcome = try await client.speakProactively(
-                content: trimmed,
-                caller: .morningBrief,
-                idempotencyKey: TurnRunner.proactiveSpeechIdempotencyKey(
-                    scope: "inbox:\(item.id)",
-                    content: trimmed
-                ),
-                sessionId: sessionId,
-                turn: turn
-            )
-            switch outcome {
-            case .posted(let destination, _):
-                return destination
-            case .duplicate(let destination, _):
-                return destination
-            }
-        } catch let error as ProactiveSpeechError {
-            throw error
-        } catch {
-            throw error
+        let outcome = try await client.speakProactively(
+            content: trimmed,
+            caller: .inboxCard,
+            idempotencyKey: TurnRunner.proactiveSpeechIdempotencyKey(
+                scope: "inbox:\(item.id)",
+                content: trimmed
+            ),
+            sessionId: sessionId,
+            turn: turn
+        )
+        switch outcome {
+        case .posted(let destination, _, _), .duplicate(let destination, _, _):
+            return destination
         }
-    }
-
-    private static func openApprovalsFromInboxAction(id: String, dataRoot: URL, effects: any InboxCardActionEffects) async throws {
-        try await effects.openApprovals()
-        try await setReading(id: id, action: "read", dataRoot: dataRoot)
     }
 
     private static func setReading(id: String, action: String, dataRoot: URL) async throws {
@@ -249,7 +216,7 @@ public enum InboxCardActions {
                 userInfo: [NSLocalizedDescriptionKey: "Inbox item \(id) not found. Refresh the inbox before acting."])
         }
         switch action {
-        case "read": try await forPerson.read(id)
+        case "read": try await forPerson.know(id, by: .seen)
         case "archive": try await forPerson.putAway(id, .archived)
         case "dismiss": try await forPerson.putAway(id, .dismissed)
         default:

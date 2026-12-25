@@ -13,11 +13,12 @@ extension FileSystemActions {
         let pattern = input["pattern"]?.stringValue ?? ""
         if pattern.isEmpty { return errResult("pattern is required", code: "bad_input") }
         let rawMr = input["max_results"]
-        guard let parsedMr = safeInt(rawMr, default: connectorGrepMaxResults) else {
-            return errResult("max_results must be an integer, got \(jsonRepr(rawMr))", code: "bad_input")
+        guard let parsedMr = safeInt(rawMr, default: connectorGrepMaxResults), parsedMr >= 0 else {
+            return errResult("max_results must be a nonnegative integer, got \(jsonRepr(rawMr))", code: "bad_input")
         }
-        let maxResults = min(parsedMr, connectorGrepMaxResults)
-        let sliceCount = max(0, maxResults)
+        let reach = ctx.turn?.reach ?? .mind
+        let maxResults = !reach.isCode ? min(parsedMr, connectorGrepMaxResults) : (rawMr ?? .null) == .null ? Int(Int32.max) : min(parsedMr, Int(Int32.max))
+        let caseSensitive = input["case_sensitive"] != .bool(false)
 
         let rawPathField = input["path"]?.stringValue ?? ""
         let rawSearchPath = rawPathField.isEmpty ? "." : rawPathField
@@ -40,7 +41,7 @@ extension FileSystemActions {
             fileDisplayPath: &fileDisplayPath) {
             return refusal
         }
-        return runVerifiedGrep(pattern: pattern, maxResults: maxResults, sliceCount: sliceCount, searchPath: searchPath,
+        return runVerifiedGrep(pattern: pattern, caseSensitive: caseSensitive, sliceCount: maxResults, searchPath: searchPath,
             searchTarget: searchTarget, spawnDirectory: spawnDirectory, fileDisplayPath: fileDisplayPath,
             cwdFD: cwdFD, searchFD: searchFD, inheritedChildDescriptor: inheritedChildDescriptor, ctx: ctx)
     }
@@ -106,7 +107,7 @@ extension FileSystemActions {
         return nil
     }
 
-    private static func runVerifiedGrep(pattern: String, maxResults: Int, sliceCount: Int, searchPath: URL, searchTarget: String,
+    private static func runVerifiedGrep(pattern: String, caseSensitive: Bool, sliceCount: Int, searchPath: URL, searchTarget: String,
         spawnDirectory: URL?, fileDisplayPath: String?, cwdFD: Int32, searchFD: Int32, inheritedChildDescriptor: Int32,
         ctx: ConnectorActionContext) -> JSONValue {
         let launch = "/usr/bin/grep"
@@ -114,37 +115,48 @@ extension FileSystemActions {
             return errResult(
                 "The macOS search tool /usr/bin/grep is unavailable. Repair the macOS installation before searching files.", code: "grep_unavailable")
         }
+        var exclusions = [".git", ".build", "DerivedData*", "node_modules"].map { Exclusion(name: $0, directoryOnly: true) }
         var traversal: [String] = []
         if fileDisplayPath == nil {
-            traversal = ["-r", "-p"] + [".git", ".build", "DerivedData*", "node_modules"].flatMap {
-                ["--exclude-dir=\($0)", "--exclude-dir=*/\($0)"]
-            }
             if let repository = enclosingRepository(searchPath) {
-                switch grepIgnoreArguments(at: repository) {
-                case .success(let exclusions): traversal += exclusions
+                switch grepExclusions(at: repository) {
+                case .success(let rules): exclusions += rules
                 case .failure(let failure): return errResult(failure.message, code: failure.code)
                 }
             }
+            traversal = ["-r", "-p"] + exclusions.flatMap(\.arguments)
+            for ext in MacDocumentRead.documentKinds.keys {
+                let suffix = ext.map { "[\($0.lowercased())\($0.uppercased())]" }.joined()
+                traversal.append("--exclude=*.\(suffix)")
+            }
         }
+        if !caseSensitive { traversal.append("-i") }
         let args = traversal + [
             "-I", "-H", "-n", "-E", "--null", "--devices=skip",
-            "-m", String(maxResults), "-e", pattern, "--", searchTarget,
+            "-m", String(min(sliceCount + 1, Int(Int32.max))), "-e", pattern, "--", searchTarget,
         ]
         let environment = ["LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"]
 
-        let captureLimit = 1_048_576
+        let reach = ctx.turn?.reach ?? .mind, captureLimit = reach.isCode ? reach.room / 2 : 1_048_576
         let searchDeadline: TimeInterval = 30
+        if fileDisplayPath != nil, MacDocumentRead.documentKinds[searchPath.pathExtension.lowercased()] != nil {
+            return grepAnswer([], observed: 0, documents: DocumentScope(first: searchPath, count: 1), pattern: pattern, sliceCount: sliceCount,
+                              searchPath: searchPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx)
+        }
         let run = runProcess(
             launch, args, cwdDescriptor: cwdFD,
             inheritDescriptor: searchFD >= 0
                 ? (source: searchFD, target: inheritedChildDescriptor) : nil,
             timeout: searchDeadline, environment: environment, captureByteLimit: captureLimit, captureAsBytes: true
         )
-        return grepReceipt(run, pattern: pattern, sliceCount: sliceCount, searchPath: searchPath, searchTarget: searchTarget,
+        let documents = fileDisplayPath == nil
+            ? documentScope(searchPath, excluding: exclusions, cwd: cwdFD, environment: environment, deadline: searchDeadline, ctx: ctx)
+            : DocumentScope(files: 1)
+        return grepReceipt(run, documents: documents, pattern: pattern, sliceCount: sliceCount, searchPath: searchPath, searchTarget: searchTarget,
             spawnDirectory: spawnDirectory, fileDisplayPath: fileDisplayPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx)
     }
 
-    private static func grepReceipt(_ run: FileSystemProcessRunResult, pattern: String, sliceCount: Int, searchPath: URL, searchTarget: String,
+    private static func grepReceipt(_ run: FileSystemProcessRunResult, documents: DocumentScope, pattern: String, sliceCount: Int, searchPath: URL, searchTarget: String,
         spawnDirectory: URL?, fileDisplayPath: String?, captureLimit: Int, searchDeadline: TimeInterval, ctx: ConnectorActionContext) -> JSONValue {
         if !run.launched { return errResult("Could not start /usr/bin/grep: \(run.stderr)", code: "grep_error") }
         guard let raw = run.rawOutput else {
@@ -170,41 +182,54 @@ extension FileSystemActions {
             guard path.hasPrefix("/"), !isSensitiveDataPath(URL(fileURLWithPath: path), ctx) else { return nil }
             return path
         }
-        let admitted = grepMatchRecords(raw.stdout, capped: run.stdoutTruncated || run.timedOut).compactMap { record -> String? in
-            guard let pathBytes = record.path, let recordPath = String(data: pathBytes, encoding: .utf8),
+        var lines: [String] = []
+        var observed = 0
+        var remaining = raw.stdout
+        while !remaining.isEmpty {
+            let offset = remaining.startIndex
+            let separator = remaining.firstIndex(of: 0)
+            let pathBytes = remaining[..<(separator ?? remaining.endIndex)]
+            remaining = remaining.dropFirst(pathBytes.count + 1)
+            let end = remaining.firstIndex(of: 10)
+            let partial = end == nil && (run.stdoutTruncated || run.timedOut)
+            var body = remaining[..<(end ?? remaining.endIndex)]
+            remaining = remaining.dropFirst(body.count + 1)
+            if end == nil && !partial { body = Data() }
+            if end != nil && body.last == 13 { body = body.dropLast() }
+            guard separator != nil, let recordPath = String(data: pathBytes, encoding: .utf8),
                   !recordPath.isEmpty else {
                 gap(["code": .string("unreadable_match_path"),
-                     "capture_byte_offset": .int(Int64(record.offset)),
+                     "capture_byte_offset": .int(Int64(offset)),
                      "message": .string("Match filename is incomplete or not valid UTF-8; this record is unavailable.")])
-                return nil
+                continue
             }
-            guard let path = displayPath(recordPath) else { return nil }
-            var detail: [String: JSONValue] = ["path": .string(path), "capture_byte_offset": .int(Int64(record.offset))]
-            guard let colon = record.body.firstIndex(of: 58), colon != record.body.startIndex,
-                  record.body[..<colon].allSatisfy({ (48...57).contains($0) }) else {
+            guard let path = displayPath(recordPath) else { continue }
+            var detail: [String: JSONValue] = ["path": .string(path), "capture_byte_offset": .int(Int64(offset))]
+            guard let colon = body.firstIndex(of: 58), colon != body.startIndex,
+                  body[..<colon].allSatisfy({ (48...57).contains($0) }) else {
                 detail["code"] = .string("unreadable_match_record")
                 detail["message"] = .string("The match's line number is unavailable; this record is omitted.")
                 gap(detail)
-                return nil
+                continue
             }
-            let line = String(decoding: record.body[..<colon], as: UTF8.self)
+            let line = String(decoding: body[..<colon], as: UTF8.self)
             detail["line"] = .string(line)
-            var text = Data(record.body[record.body.index(after: colon)...])
-            let dropped = record.partial ? grepIncompleteUTF8SuffixCount(text) : 0
-            if dropped > 0 { text.removeLast(dropped) }
-            guard let decoded = String(data: text, encoding: .utf8) else {
+            let text = body[body.index(after: colon)...]
+            let kept = partial ? MacFileText.completeUTF8End(text) : text.count
+            guard let decoded = String(data: text.prefix(kept), encoding: .utf8) else {
                 detail["code"] = .string("invalid_utf8")
                 detail["message"] = .string("This matched line is not valid UTF-8; its text is unavailable.")
                 gap(detail)
-                return nil
+                continue
             }
-            if record.partial {
+            if partial {
                 detail["code"] = .string("capture_cut_line")
-                detail["dropped_trailing_utf8_bytes"] = .int(Int64(dropped))
+                detail["dropped_trailing_utf8_bytes"] = .int(Int64(text.count - kept))
                 detail["message"] = .string("Capture ended inside this line; output retains only its captured text through the last complete character.")
                 gap(detail)
             }
-            return path + ":" + line + ":" + decoded
+            observed += 1
+            if lines.count < sliceCount { lines.append(path + ":" + line + ":" + decoded) }
         }
         let hasPathDiagnostic = recordGrepDiagnostics(raw.stderr, stderrTruncated: run.stderrTruncated, searchTarget: searchTarget,
             displayPath: displayPath, gap: gap)
@@ -243,52 +268,98 @@ extension FileSystemActions {
             if case .signaled(let signal)? = run.termination { detail["termination_signal"] = .int(Int64(signal)) }
             gap(detail)
         }
-        let lines = Array(admitted.prefix(sliceCount))
-        let selectedText = lines.joined(separator: "\n")
-        let outputClipped = selectedText.count > connectorResultMaxChars
-        let output = outputClipped
-            ? String(selectedText.prefix(connectorResultMaxChars)) + "\n[match output truncated]"
-            : selectedText
-        let limitReached = sliceCount == 0 || admitted.count >= sliceCount
-        let omittedObserved = max(0, admitted.count - lines.count)
-        var result: [String: JSONValue] = [
-            "ok": .bool(true),
-            "pattern": .string(pattern),
-            "status": .string(run.timedOut || failure != nil ? "partial" : "ok"),
-            "timed_out": .bool(run.timedOut),
-            "deadline_seconds": .int(Int64(searchDeadline)),
-            "path": .string(searchPath.path),
-            "matches": .int(Int64(lines.count)),
-            "output": .string(output),
-            "coverage": .object([
-                "complete": .bool(!limitReached && !outputClipped && !run.stdoutTruncated && gapCount == 0),
-                "scope": .string("""
-                    Byte-based POSIX extended-regex matches from macOS grep, admitted by the path policy. Recursive searches skip .git, .build, \
-                    DerivedData*, node_modules and supported repository-root .gitignore basename globs. Anchored/path-specific, escaped and \
-                    nested ignore rules are not applied; hidden files otherwise remain searchable. Binary files, devices and recursive symlinks \
-                    are skipped. Explicit files are searched regardless of ignore rules.
-                    """),
-                "matches_are_total": .bool(!limitReached && !outputClipped && !run.stdoutTruncated && gapCount == 0),
-                "observed_matches_lower_bound": .int(Int64(admitted.count)),
-                "omitted_observed_matches": .int(Int64(omittedObserved)),
-                "match_limit_reached": .bool(limitReached),
-                "output_truncated": .bool(outputClipped),
-                "output_character_limit": .int(Int64(connectorResultMaxChars)),
-                "capture_truncated": .bool(run.stdoutTruncated),
-                "capture_byte_limit": .int(Int64(captureLimit)),
-                "gap_count": .int(Int64(gapCount)),
-                "gaps_omitted": .int(Int64(gapCount - gaps.count)),
-            ]),
-            "gaps": .array(gaps),
-        ]
-        if limitReached || outputClipped || run.stdoutTruncated || gapCount > 0 {
-            result["coverage_note"] = .string("""
-                Matches is the selected line count, not the total number of occurrences. More evidence may be omitted; narrow path/pattern \
-                or raise max_results up to 50. Read an identified file with files.excerpt for surrounding lines. Do not infer absence from \
-                this limited result.
-                """)
+        return grepAnswer(lines, observed: observed, documents: documents, pattern: pattern, sliceCount: sliceCount,
+                          searchPath: searchPath, captureLimit: captureLimit, searchDeadline: searchDeadline, ctx: ctx,
+                          gaps: gaps, gapCount: gapCount, timedOut: run.timedOut, failed: failure != nil, cut: run.stdoutTruncated)
+    }
+
+    private static func grepAnswer(_ lines: [String], observed: Int, documents: DocumentScope, pattern: String, sliceCount: Int,
+                                   searchPath: URL, captureLimit: Int, searchDeadline: TimeInterval, ctx: ConnectorActionContext,
+                                   gaps: [JSONValue] = [], gapCount: Int = 0, timedOut: Bool = false, failed: Bool = false, cut: Bool = false) -> JSONValue {
+        var next: JSONValue?
+        var missing: [JSONValue] = []
+        if !documents.complete { missing.append(.object(["code": .string("document_listing_incomplete")])) }
+        if let first = documents.first {
+            missing.append(.object(["code": .string("documents_unsearched"), "count": .int(Int64(documents.count))]))
+            var args: [String: JSONValue] = ["query": .string(pattern)]
+            if first != searchPath {
+                args["path"] = .string(first.deletingLastPathComponent().path)
+                args["match"] = .string(first.lastPathComponent.hasPrefix(".") ? ".*" : "*")
+            } else { args["path"] = .string(searchPath.path) }
+            if pattern.contains(where: { !$0.isWhitespace }) {
+                next = .object(["tool": .string("app"), "input": .object(["action": .string("files.read"), "args": .object(args)])])
+            }
         }
-        return .object(result)
+        let gapCount = gapCount + missing.count
+        let gaps = Array((missing + gaps).prefix(connectorGrepMaxResults))
+        let selectedText = lines.joined(separator: "\n")
+        let characters = ctx.turn?.reach.isCode == true ? captureLimit : connectorResultMaxChars
+        let outputClipped = selectedText.count > characters
+        let output = outputClipped
+            ? String(selectedText.prefix(characters)) + "\n[match output truncated]"
+            : selectedText
+        let limitReached = observed > sliceCount || observed == Int(Int32.max)
+        let omittedObserved = observed - lines.count
+        let whole = !limitReached && !outputClipped && !cut && gapCount == 0
+        return told(GrepMatches(output: output, matches: lines.count, path: searchPath.path, pattern: pattern,
+            coverage: .init(complete: whole, filesInScope: documents.complete ? documents.files : nil,
+                scope: "POSIX ERE on text bytes. Skips binaries, devices, recursive symlinks, .git, .build, DerivedData*, node_modules "
+                    + "and root ignore basename globs. Explicit files bypass ignores.",
+                matchesAreTotal: whole, observedMatchesLowerBound: observed, omittedObservedMatches: omittedObserved,
+                matchLimitReached: limitReached, outputTruncated: outputClipped, outputCharacterLimit: characters,
+                captureTruncated: cut, captureByteLimit: captureLimit, gapCount: gapCount, gapsOmitted: gapCount - gaps.count),
+            gaps: gaps,
+            coverageNote: whole ? nil : next == nil ? "Partial line count. See gaps and limits."
+                : "Partial. next_call searches one file or folder by words, without recursion or regex.",
+            timedOut: timedOut, deadlineSeconds: Int(searchDeadline), nextCall: next),
+            status: timedOut || failed || !missing.isEmpty ? "partial" : "completed")
+    }
+
+    private struct Exclusion {
+        let name: String
+        let directoryOnly: Bool
+
+        var arguments: [String] {
+            (directoryOnly ? ["--exclude-dir"] : ["--exclude-dir", "--exclude"]).flatMap {
+                ["\($0)=\(name)", "\($0)=*/\(name)"]
+            }
+        }
+    }
+
+    private struct DocumentScope {
+        var first: URL?
+        var count = 0
+        var files = 0
+        var complete = true
+    }
+
+    private static func documentScope(_ path: URL, excluding rules: [Exclusion], cwd: Int32,
+                                      environment: [String: String], deadline: TimeInterval, ctx: ConnectorActionContext) -> DocumentScope {
+        let kinds = MacDocumentRead.documentKinds
+        var args = ["-P", "."]
+        for rule in rules {
+            args += ["!", "-path", "."]
+            if rule.directoryOnly { args += ["-type", "d"] }
+            args += ["-name", rule.name, "-prune", "-o"]
+        }
+        args += ["-type", "f", "-print0"]
+        let listing = runProcess("/usr/bin/find", args, cwdDescriptor: cwd, timeout: deadline, environment: environment,
+                                 captureByteLimit: 33_554_432, captureAsBytes: true)
+        guard let raw = listing.rawOutput else { return DocumentScope(complete: false) }
+        var scope = DocumentScope(complete: listing.launched && listing.status == 0 && !listing.timedOut && !listing.stdoutTruncated
+            && !listing.captureReadFailed && raw.stderr.isEmpty && !listing.stderrTruncated)
+        var bytes = raw.stdout[...]
+        while let end = bytes.firstIndex(of: 0) {
+            defer { bytes = bytes[bytes.index(after: end)...] }
+            guard let name = String(data: bytes[..<end], encoding: .utf8), name.hasPrefix("./") else { scope.complete = false; continue }
+            guard kinds[(name as NSString).pathExtension.lowercased()] != nil else { scope.files += 1; continue }
+            let file = path.appendingPathComponent(String(name.dropFirst(2)), isDirectory: false)
+            guard !isSensitiveDataPath(file, ctx) else { continue }
+            scope.count += 1
+            if scope.first == nil || file.deletingLastPathComponent().path == path.path { scope.first = file }
+        }
+        if !bytes.isEmpty { scope.complete = false }
+        return scope
     }
 
     private static func recordGrepDiagnostics(_ stderr: Data, stderrTruncated: Bool, searchTarget: String,
@@ -343,7 +414,7 @@ extension FileSystemActions {
         }
     }
 
-    private static func grepIgnoreArguments(at root: URL) -> Result<[String], FileReadFailure> {
+    private static func grepExclusions(at root: URL) -> Result<[Exclusion], FileReadFailure> {
         let url = root.appendingPathComponent(".gitignore")
         let data: Data
         switch FileBytes().readbackData(at: url, maxBytes: 65_537, fromEnd: false) {
@@ -360,7 +431,7 @@ extension FileSystemActions {
                 code: "grep_ignore_unavailable"))
         }
         let rules = text.components(separatedBy: .newlines).filter { !$0.isEmpty && !$0.hasPrefix("#") }
-        var arguments: [String] = []
+        var arguments: [Exclusion] = []
         for (index, rule) in rules.enumerated() {
             guard !rule.hasPrefix("!"), !rule.contains("\\"), !rule.hasSuffix(" ") else { continue }
             let directoryOnly = rule.hasSuffix("/")
@@ -373,59 +444,8 @@ extension FileSystemActions {
                 return fnmatch(pattern, (name as NSString).lastPathComponent, 0) == 0
             }
             guard !mayReinclude else { continue }
-            arguments.append("--exclude-dir=\(pattern)")
-            arguments.append("--exclude-dir=*/\(pattern)")
-            if !directoryOnly {
-                arguments.append("--exclude=\(pattern)")
-                arguments.append("--exclude=*/\(pattern)")
-            }
+            arguments.append(Exclusion(name: pattern, directoryOnly: directoryOnly))
         }
         return .success(arguments)
-    }
-
-    static func grepMatchRecords(_ output: Data, capped: Bool) -> [(path: Data?, body: Data, partial: Bool, offset: Int)] {
-        var remaining = output[...]
-        var records: [(path: Data?, body: Data, partial: Bool, offset: Int)] = []
-        while !remaining.isEmpty {
-            let offset = remaining.startIndex
-            guard let separator = remaining.firstIndex(of: 0) else {
-                records.append((nil, Data(), false, offset))
-                break
-            }
-            let path = Data(remaining[..<separator])
-            let body = remaining[remaining.index(after: separator)...]
-            guard let end = body.firstIndex(of: 10) else {
-                records.append((path, capped ? Data(body) : Data(), capped, offset))
-                break
-            }
-            var match = body[..<end]
-            if match.last == 13 { match = match.dropLast() }
-            records.append((path, Data(match), false, offset))
-            remaining = body[body.index(after: end)...]
-        }
-        return records
-    }
-
-    static func grepIncompleteUTF8SuffixCount(_ data: Data) -> Int {
-        let tail = Array(data.suffix(4))
-        guard !tail.isEmpty else { return 0 }
-        var start = tail.count - 1
-        while start > 0 && (0x80...0xBF).contains(tail[start]) { start -= 1 }
-        let lead = tail[start]
-        let width: Int
-        switch lead {
-        case 0xC2...0xDF: width = 2
-        case 0xE0...0xEF: width = 3
-        case 0xF0...0xF4: width = 4
-        default: return 0
-        }
-        let count = tail.count - start
-        guard count < width, tail[(start + 1)...].allSatisfy({ (0x80...0xBF).contains($0) }) else { return 0 }
-        if count > 1 {
-            let second = tail[start + 1]
-            if (lead == 0xE0 && second < 0xA0) || (lead == 0xED && second > 0x9F)
-                || (lead == 0xF0 && second < 0x90) || (lead == 0xF4 && second > 0x8F) { return 0 }
-        }
-        return count
     }
 }

@@ -23,10 +23,7 @@ extension Parts {
         var ownerPages: [PartFaceSnapshot] = []
         if face {
             for pages in facePages {
-                let snapshots = await pages.snapshots
-                ownerPages += snapshots.sorted { $0.key < $1.key }.map(\.value).filter {
-                    $0.part == candidate.id && ($0.levers != nil || $0.keyLevers != nil)
-                }
+                ownerPages += await pages.standing(drawnBy: candidate.id).filter { $0.levers != nil || $0.keyLevers != nil }
             }
         }
         let selfAction = candidate.program.entry.callable ? "authored." + candidate.id : nil

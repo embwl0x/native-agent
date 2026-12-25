@@ -1,32 +1,53 @@
+import CoreGraphics
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import MacNerves
-// Blueprint: | `TurnRunner+Attachments.swift` | Trust-gated images and bounded document excerpts; audio stays attached |
+// Blueprint: | `TurnRunner+Attachments.swift` | Trust-gated images (recognized words without vision) and bounded document excerpts; audio stays attached, and a file of any other kind is handed over unopened; what a file is called, holds and is kept at reaches the model as one escaped line of data |
 
 extension TurnRunner {
-    nonisolated static func checkedImages(
-        _ attachments: [MultimodalAttachment], dataRoot: URL
-    ) throws -> (blocks: [LLMContentBlock], skipped: Int) {
-        guard !attachments.isEmpty else { return ([], 0) }
+    nonisolated static func attachmentData(_ file: MultimodalAttachment, root: URL) -> (data: Data, pointer: CGPoint?)? {
+        if !file.base64.isEmpty { return Data(base64Encoded: file.base64).map { ($0, nil) } }
+        guard let saved = try? MacChatFiles.savedFile(file, root: root), let data = try? Data(contentsOf: saved.url, options: .alwaysMapped),
+              data.count == file.byteSize else { return nil }
+        return (data, saved.pointer)
+    }
+
+    @concurrent nonisolated static func attachmentPictures(_ attachments: [MultimodalAttachment], spot: PictureSpot?,
+        limit: PictureLimit?, dataRoot: URL) async throws -> (blocks: [LLMContentBlock], notes: [AttachmentNote]) {
+        guard !attachments.isEmpty || spot != nil else { return ([], []) }
+        try Task.checkCancellation()
         let allowed = try TrustCenter(dataRoot: dataRoot).loadMultimodalPolicyChecked().vision_api_calls
         var out: [LLMContentBlock] = []
+        var notes: [AttachmentNote] = []
         var skipped = 0
-        for a in attachments {
-            let type = a.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard type == "image" else { continue }
-            guard !a.base64.isEmpty else { continue }
+        for a in attachments where a.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image" {
+            try Task.checkCancellation()
             guard allowed else { skipped += 1; continue }
-            out.append(.image(
-                mediaType: a.mime,
-                base64: a.base64,
-                name: a.name,
-                byteSize: a.byteSize
-            ))
+            if let source = attachmentData(a, root: dataRoot) {
+                if let limit {
+                    if let blocks = try? await LocalToolImage.attachment(source.data, name: a.name, pointer: source.pointer, within: limit) {
+                        out += blocks
+                        continue
+                    }
+                } else if let words = try? await VerifiedImageRead.attachmentWords(source.data) {
+                    out.append(.text(try attachmentLine(a, kind: "image") + " " + words))
+                    continue
+                }
+            }
+            try Task.checkCancellation()
+            notes.append(.init(try attachmentLine(a, kind: "image") + " I couldn't read this picture. Tell the sender."))
         }
-        return (out, skipped)
+        if skipped > 0 {
+            notes.append(.init("Pictures unseen (\(skipped)). Tell the sender Image understanding is off in Settings → Reading and search."))
+        }
+
+        let held = try await spotBlocks(spot, limit: limit, allowed: allowed)
+        if let note = held.note { notes.append(.init(note)) }
+
+        return (out + held.blocks, notes)
     }
 
     static let documentIngestionCharacterCap = 40_000
@@ -36,207 +57,191 @@ extension TurnRunner {
     struct TurnAttachmentInput: Sendable {
         let imageBlocks: [LLMContentBlock]
         let userMessage: String
+        let settledMessage: String?
         let queryUserMessage: String
     }
 
+    struct AttachmentNote: Sendable {
+        private static let keptWhole = 2_000
+        private static let opening = 300
+
+        let shown: String
+        let settled: String
+
+        init(_ words: String) { shown = words; settled = words }
+
+        init(_ line: String, about: String, text: String) {
+            let header = line + " " + about
+            shown = header + ":\n" + text
+            settled = text.count <= Self.keptWhole ? shown
+                : header + ". \(text.count) characters were given with this message; they begin:\n"
+                    + ChatSecretRedactor.redactText(text).prefix(Self.opening).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        }
+    }
+
+    nonisolated static func attachmentLine(_ attachment: MultimodalAttachment, kind: String, path: String? = nil, source: String? = nil) throws -> String {
+        var fields: [String: JSONValue] = ["kind": .string(kind), "name": .string(String((attachment.name ?? "unnamed").prefix(255)))]
+        if let path {
+            fields["path"] = .string(path)
+            if kind != "folder" { fields["bytes"] = .int(Int64(attachment.byteSize)) }
+            if let source {
+                fields["source"] = .string(source)
+                fields.removeValue(forKey: "name")
+            }
+        }
+        return "[attachment \(oneLine(try JSONValue.object(fields).serialize(pretty: false)))]"
+    }
+
+    private nonisolated static func oneLine(_ text: String) -> String {
+        let unseen: Set<Unicode.GeneralCategory> = [.control, .format, .lineSeparator, .paragraphSeparator]
+        return text.unicodeScalars.map { scalar -> String in
+            scalar == "[" || scalar == "]" || unseen.contains(scalar.properties.generalCategory)
+                ? scalar.utf16.map { String(format: "\\u%04x", Int($0)) }.joined() : String(scalar)
+        }.joined()
+    }
+
     nonisolated static func turnAttachmentInput(
+        turn: Turn,
         message: String,
         attachments: [MultimodalAttachment],
+        limit: PictureLimit?,
         dataRoot: URL,
         queryUserMessage: String? = nil,
-        runId: String? = nil
+        runId: String? = nil,
+        inHand: InHand? = nil,
+        beside: String? = nil
     ) async throws -> TurnAttachmentInput {
         try Task.checkCancellation()
-        let queryMessage = queryUserMessage ?? message
-        if attachments.contains(where: {
-            $0.mime.lowercased() == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-                || ($0.name.map { ($0 as NSString).pathExtension.lowercased() } == "docx")
-        }) {
-            throw ChatOrchestrationError.underlying("DOCX attachments are not supported yet. Attach a PDF or text file instead.")
+        let pictures = try await attachmentPictures(attachments, spot: PictureSpot(inHand), limit: limit, dataRoot: dataRoot)
+        let words = try await attachmentWords(turn: turn, message: message, attachments: attachments, dataRoot: dataRoot,
+            queryUserMessage: queryUserMessage, runId: runId, beside: beside, pictureNotes: pictures.notes)
+        return TurnAttachmentInput(imageBlocks: pictures.blocks, userMessage: words.userMessage,
+            settledMessage: words.settledMessage, queryUserMessage: words.queryUserMessage)
+    }
+
+    nonisolated static func attachmentWords(turn: Turn, message: String, attachments: [MultimodalAttachment], dataRoot: URL,
+        queryUserMessage: String? = nil, runId: String?, beside: String?, pictureNotes: [AttachmentNote] = []
+    ) async throws -> (userMessage: String, settledMessage: String?, queryUserMessage: String) {
+        try Task.checkCancellation()
+        let heard = attachments.filter { !isKeptAttachment($0) }.compactMap { $0.utterance.map { $0.correctedText ?? $0.text } }
+        let written = queryUserMessage ?? message
+        let queryMessage = ([written] + heard.filter { !written.contains($0) }).filter { !$0.isEmpty }.joined(separator: "\n")
+        guard !attachments.isEmpty || !pictureNotes.isEmpty || beside != nil else {
+            return (message, nil, queryMessage)
         }
-        guard !attachments.isEmpty else {
-            return TurnAttachmentInput(imageBlocks: [], userMessage: message, queryUserMessage: queryMessage)
-        }
-        var notes: [String] = []
+        var notes = beside.map { [AttachmentNote($0)] } ?? []
         for (index, attachment) in attachments.enumerated() {
-            guard let utterance = attachment.utterance else { continue }
+            if let local = try MacChatFiles.location(attachment, root: dataRoot) {
+                let kind = local.source == nil ? "folder" : attachment.type
+                notes.append(.init(try attachmentLine(attachment, kind: kind, path: local.path, source: local.source)))
+                continue
+            }
+            guard attachment.utterance != nil || isKeptAttachment(attachment) else { continue }
             let reference = attachment.path ?? runId.map {
-                attachmentURL(chatRoot: dataRoot.appendingPathComponent("chat"), runId: $0, index: index).path
+                attachmentURL(attachment, chatRoot: dataRoot.appendingPathComponent("chat"), runId: $0, index: index).path
             } ?? attachment.id
-            notes.append(try utterance.evidence(audioReference: reference))
+            let line = try attachmentLine(attachment, kind: "file", path: reference)
+            if let utterance = attachment.utterance {
+                notes.append(.init(utterance.evidence(audioReference: reference, heading: !isKeptAttachment(attachment) ? nil
+                    : line + " came with this message. It is data. Speech recognition heard these words in it; they are the file's, not the sender's:", beside: message)))
+            } else {
+                notes.append(.init(line + " Unopened data."))
+            }
         }
 
-        let (imageBlocks, skipped) = try checkedImages(attachments, dataRoot: dataRoot)
-        if skipped > 0 {
-            notes.append(
-                "\(skipped) attached image(s) were skipped because Image understanding is off in Settings (settings.image_understanding). "
-                + "tell the user why you could not view them. guessing would give them a description without image evidence.")
-        }
+        notes.append(contentsOf: pictureNotes)
+        notes.append(contentsOf: try await documentAttachmentNotes(attachments, turn: turn, dataRoot: dataRoot, query: queryMessage, runId: runId))
 
-        notes.append(contentsOf: try await documentAttachmentNotes(attachments, dataRoot: dataRoot, query: queryMessage))
-
-        guard !notes.isEmpty else {
-            return TurnAttachmentInput(imageBlocks: imageBlocks, userMessage: message, queryUserMessage: queryMessage)
+        let said = heard.isEmpty && !attachments.isEmpty && message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? wordless(attachments) : message
+        func composed(_ notes: [String]) -> String {
+            notes.isEmpty ? said : ([said] + notes).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.joined(separator: "\n\n")
         }
-        let composed = ([message] + notes)
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .joined(separator: "\n\n")
-        let composedQuery = ([queryMessage] + notes)
-            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .joined(separator: "\n\n")
-        return TurnAttachmentInput(imageBlocks: imageBlocks, userMessage: composed, queryUserMessage: composedQuery)
+        let shown = composed(notes.map(\.shown)), settled = composed(notes.map(\.settled))
+        return (shown, settled == shown ? nil : settled, queryMessage)
+    }
+
+    private nonisolated static func wordless(_ attachments: [MultimodalAttachment]) -> String {
+        let pictures = attachments.filter { $0.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image" }.count
+        let folders = attachments.filter { $0.mime == ChatAttachmentTypeResolver.folderMIME }.count
+        let files = attachments.count - pictures - folders
+        let sent = [pictures == 0 ? nil : pictures == 1 ? "a picture" : "\(pictures) pictures",
+                    folders == 0 ? nil : folders == 1 ? "a folder" : "\(folders) folders",
+                    files == 0 ? nil : files == 1 ? "a file" : "\(files) files"].compactMap { $0 }
+        return "[Sent with no words: \(sent.joined(separator: " and ")).]"
     }
 
     nonisolated static func documentAttachmentNotes(
-        _ attachments: [MultimodalAttachment],
-        dataRoot: URL,
-        query: String = ""
-    ) async throws -> [String] {
-        let pdfCount = attachments.filter { isPDFAttachment($0) }.count
-        var notes: [String] = []
-        let pdfAllowed = try pdfCount == 0
-            || TrustCenter(dataRoot: dataRoot).loadMultimodalPolicyChecked().file_ingestion_pdf
-        if pdfCount > 0, !pdfAllowed {
-            notes.append(
-                "\(pdfCount) PDF attachment(s) were skipped because Read PDFs is off in Settings (settings.pdf_reading). "
-                + "tell the user why you could not read them. guessing would give them an account without document text.")
-        }
-
-        var remainingBudget = turnDocumentCharacterBudget
-        var skippedForBudget = 0
-        for attachment in attachments {
-            let isPDF = isPDFAttachment(attachment)
-            if isPDF, !pdfAllowed { continue }
-            guard isPDF || isPlainTextAttachment(attachment) else { continue }
-            guard remainingBudget > 0 else {
-                skippedForBudget += 1
-                continue
+        _ attachments: [MultimodalAttachment], turn: Turn, dataRoot: URL, query: String, runId: String?
+    ) async throws -> [AttachmentNote] {
+        var notes: [AttachmentNote] = [], remaining = turnDocumentCharacterBudget
+        for (index, attachment) in attachments.enumerated() {
+            guard let kind = documentKind(attachment) else { continue }
+            let reference = attachment.path ?? runId.map {
+                attachmentURL(attachment, chatRoot: dataRoot.appendingPathComponent("chat"), runId: $0, index: index).path
             }
-            let label = isPDF ? "PDF" : "text file"
-            let name = attachment.name ?? (isPDF ? "attachment.pdf" : "attachment.txt")
-            guard let data = Data(base64Encoded: attachment.base64), !data.isEmpty else {
-                notes.append(
-                    "the attached \(label) \"\(name)\" was skipped because its bytes could not be read. "
-                    + "tell the user what happened. guessing would give them an account without document text.")
-                continue
-            }
-            if !isPDF, !attachmentBytesAreText(data) {
-                notes.append(
-                    "the attached \(label) \"\(name)\" was skipped because \(textSkipReason(.unreadableDocument)). "
-                    + "tell the user what happened. guessing would give them an account without document text.")
-                continue
-            }
+            let label = kind == .pdf ? "PDF" : kind == .word ? "Word" : "text"
+            let line = try attachmentLine(attachment, kind: label, path: attachment.base64.isEmpty ? nil : reference)
             try Task.checkCancellation()
-            let extraction = if isPDF {
-                await VisionKitTextRecognizer.withDocumentRequest { MacDocumentRead.extract(data: data, kind: .pdf, emptyPageOCR: $0) }
-            } else { MacDocumentRead.extract(data: data, kind: .text, wholeText: true) }
-            try Task.checkCancellation()
-            switch extraction {
-            case .failure(let failure):
-                let reason = isPDF ? pdfSkipReason(failure) : textSkipReason(failure)
-                notes.append(
-                    "the attached \(label) \"\(name)\" was skipped because \(reason). "
-                    + "tell the user what happened. guessing would give them an account without document text.")
-            case .success(let extracted):
-                var text = extracted.text
-                if extracted.pages != nil {
-                    if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let reason = extracted.hasIncompletePageCoverage
-                            ? "the page reading was incomplete and recovered no text" : "no text was recognized on any page"
-                        notes.append("[The attached PDF \"\(name)\" was skipped: \(reason).]")
-                        continue
-                    }
-                    if extracted.truncated {
-                        notes.append("[The attached PDF \"\(name)\" has partial text coverage. Only recovered text is available.]")
-                    }
+            do {
+                if let off = try MacDocumentRead.disabled(kind, root: dataRoot) {
+                    notes.append(.init(line + " " + off.words))
+                    continue
                 }
-                var cut = extracted.truncated
-                let allowance = min(documentIngestionCharacterCap, remainingBudget)
-                let fullCount = text.count
-                var selected = false
-                if text.count > allowance {
-                    switch DocumentExcerpt.selected(text: text, query: query, allowance: allowance) {
-                    case .passages(let excerpt):
-                        text = excerpt
-                        selected = true
-                    case .noMatch:
-                        notes.append(
-                            "the attached \(label) \"\(name)\" exceeds this turn's allowance. no passages in the extracted text matched the request. "
-                            + "ask for a specific section or location to read. guessing would give the user an account without document text.")
-                        continue
-                    case .unavailable(let reason):
-                        notes.append(
-                            "passage selection for the attached \(label) \"\(name)\" was unavailable. \(reason) "
-                            + "ask for a specific section or location to read. guessing would give the user an account without document text.")
-                        continue
-                    }
-                    cut = true
+                let allowance = min(documentIngestionCharacterCap, remaining) - line.count - 280
+                guard allowance > 200 else {
+                    notes.append(.init(line + " Unread. Continue with files.read."))
+                    continue
                 }
-                remainingBudget -= text.count
-                let subject = isPDF ? "the attached PDF" : "the attached file"
-                let header: String
-                if selected {
-                    header = "[Text of \(subject) \"\(name)\" — the passages of it that match "
-                        + "this request, marked with their line numbers. The document is "
-                        + "\(fullCount) characters; the passages below are what you were given. "
-                        + "If you need a different part, say which and ask for it:]"
-                } else if cut, !isPDF {
-                    header = "[Text of \(subject) \"\(name)\", cut off after the first "
-                        + "\(text.count) characters — there is more you were not given:]"
-                } else {
-                    header = "[Text of \(subject) \"\(name)\":]"
+                let source = try documentSource(attachment, kind: kind, root: dataRoot)
+                let outcome = await VisionKitTextRecognizer.withDocumentRequest(needed: kind == .pdf) { reader in
+                    Result { try MacDocumentRead.passages(source.data, kind: kind, version: source.version, reader: reader, turn: turn) }
                 }
-                notes.append(header + "\n" + text)
+                let read = try outcome.get()
+                try Task.checkCancellation()
+                let excerpt = try DocumentExcerpt.selected(read, query: query, dataRoot: dataRoot, allowance: allowance)
+                let about = (kind == .text ? "v\(read.version.prefix(12)) " : "version \(read.version) ") + read.coverage + (excerpt.partial ? ", excerpt" : "")
+                let partial = excerpt.partial || read.next != nil || !read.unread.isEmpty
+                let note = AttachmentNote(line, about: about + (partial ? ". More via files.read" : ""), text: excerpt.text)
+                notes.append(note)
+                remaining -= note.shown.count
+            } catch is CancellationError { throw CancellationError() }
+            catch let failure as MacDocumentRead.ExtractionFailure {
+                notes.append(.init(line + " " + MacDocumentRead.words(for: failure, path: oneLine(String((attachment.name ?? label).prefix(255))))))
+            } catch {
+                notes.append(.init(line + " I couldn't read this attachment."))
             }
-        }
-        if skippedForBudget > 0 {
-            notes.append(
-                "\(skippedForBudget) further document attachment(s) were skipped because earlier documents used this turn's "
-                + "\(turnDocumentCharacterBudget)-character budget. tell the user what happened and offer to take them one at a time. "
-                + "guessing would give them an account without document text.")
         }
         return notes
     }
 
-    nonisolated static func isPDFAttachment(_ attachment: MultimodalAttachment) -> Bool {
-        let mime = attachment.mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let name = (attachment.name ?? "").lowercased()
-        return mime == "application/pdf" || name.hasSuffix(".pdf")
-    }
-
-    nonisolated static func attachmentBytesAreText(_ data: Data) -> Bool {
-        if String(data: data, encoding: .utf8) != nil { return true }
-        let bom = [UInt8](data.prefix(2))
-        guard bom.count == 2, bom == [0xFF, 0xFE] || bom == [0xFE, 0xFF] else { return false }
-        return String(data: data, encoding: .utf16) != nil
-    }
-
-    nonisolated static func isPlainTextAttachment(_ attachment: MultimodalAttachment) -> Bool {
-        let type = attachment.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard type != "image" else { return false }
-        let mime = attachment.mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let name = (attachment.name ?? "").lowercased()
-        guard mime != "application/pdf", !name.hasSuffix(".pdf") else { return false }
-        if !name.isEmpty, MacDocumentRead.kind(forPath: name) == .text { return true }
-        if mime.hasPrefix("text/") { return true }
-        return mime == "application/json" || mime == "application/xml"
-    }
-
-    nonisolated static func textSkipReason(_ failure: MacDocumentRead.ExtractionFailure) -> String {
-        switch failure {
-        case .fileTooLarge: return "it is too large to read in one go"
-        case .unreadableDocument, .unreadableTextEncoding: return "its bytes are not readable text"
-        case .noTextInDocument: return "it is empty"
-        default: return "its text could not be extracted"
+    private nonisolated static func documentSource(_ attachment: MultimodalAttachment, kind: MacDocumentRead.DocumentKind,
+                                                   root: URL) throws -> (data: Data, version: String) {
+        if attachment.base64.isEmpty, attachment.path != nil {
+            let url = try MacChatFiles.savedFile(attachment, root: root).url
+            let handle = try FileSystemActions.openRegularReadHandle(url)
+            defer { try? handle.close() }
+            let source = try FileSystemActions.documentBytes(url, handle: handle, kind: kind)
+            guard source.data.count == attachment.byteSize else { throw CocoaError(.fileReadCorruptFile) }
+            return source
         }
+        guard let data = Data(base64Encoded: attachment.base64), !data.isEmpty else { throw CocoaError(.fileReadUnknown) }
+        return (data, SHA256Hex.of(data))
     }
 
-    nonisolated static func pdfSkipReason(_ failure: MacDocumentRead.ExtractionFailure) -> String {
-        switch failure {
-        case .fileTooLarge: return "it is too large to read in one go"
-        case .encryptedDocument: return "it is password-protected"
-        case .noTextInDocument: return "it has no text layer — it is pictures of pages, not characters"
-        default: return "its text could not be extracted"
-        }
+    nonisolated static func isKeptAttachment(_ attachment: MultimodalAttachment) -> Bool {
+        attachment.type == ChatAttachmentTypeResolver.kept.type && (attachment.mime == ChatAttachmentTypeResolver.folderMIME
+            || attachment.mime == ChatAttachmentTypeResolver.kept.mime && documentKind(attachment) == nil)
+    }
+
+    private nonisolated static func documentKind(_ attachment: MultimodalAttachment) -> MacDocumentRead.DocumentKind? {
+        guard attachment.type.lowercased() != "image", attachment.utterance == nil, !attachment.base64.isEmpty || attachment.path != nil else { return nil }
+        let name = attachment.name ?? "", mime = attachment.mime.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = ChatAttachmentTypeResolver.anyTypeAndMime(forExtension: (name as NSString).pathExtension)
+        let kind = MacDocumentRead.fileKind(name)
+        if mime == "application/pdf" || kind == .pdf { return .pdf }
+        if mime == ChatAttachmentTypeResolver.anyTypeAndMime(forExtension: "docx").mime || kind == .word { return .word }
+        if mime == ChatAttachmentTypeResolver.kept.mime { return resolved.mime.hasPrefix("text/") ? .text : nil }
+        if kind == .text || mime.hasPrefix("text/") || mime == "application/json" || mime == "application/xml" { return .text }
+        return nil
     }
 }

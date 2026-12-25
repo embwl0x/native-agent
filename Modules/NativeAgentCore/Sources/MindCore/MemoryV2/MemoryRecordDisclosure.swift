@@ -101,8 +101,8 @@ public enum MemoryRecordDisclosurePolicy {
     }
 
     public static func classify(_ record: MemoryRecord, at now: Date = Date(),
-                                includingNoncurrent: Bool = false) -> MemoryDisclosureClassification? {
-        guard includingNoncurrent || isTemporallyEligible(validTo: record.validTo, at: now) else { return nil }
+                                includingNoncurrent: Bool = false, past: Bool = false) -> MemoryDisclosureClassification? {
+        guard includingNoncurrent || past || isTemporallyEligible(validTo: record.validTo, at: now) else { return nil }
         let superseded = [MemoryLifecycle.corrected, MemoryLifecycle.contradicted].contains(MemoryLifecycle.normalized(record.lifecycle))
         return classify(
             personaID: record.personaId,

@@ -2,28 +2,29 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `DoorPipeline+PeerTaint.swift` | Apply peer provenance at dispatch |
+// Blueprint: | `DoorPipeline+PeerTaint.swift` | Say whose words each answer holds, from its action's declaration and what the call read; the outermost answer carries the union, and an address, link or command that stands only in someone else's words is said there |
 
 extension DoorPipeline {
     func checkProvenance(tool: String, input: [String: JSONValue], surface: String, turn: Turn, invocation: ChatToolInvocation) async throws -> JSONValue {
-        let ran = ToolNameAliases.ranCall(tool, input: input)
         _ = try PeerDataTaintDispatcher.memoryTellers(tool, input: input, surface: surface, turn: turn, rewriteChangesText: false)
-        var result = try await admitEffect(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
-        guard case .object(var fields) = result else { return result }
-        let webRead: [String: JSONValue]?
-        switch ran.tool {
-        case "read_page", "web_search", "browser.read_text", "browser.read_links", "browser.chrome_snapshot": webRead = fields
-        case "browser.open_url", "browser.navigate": webRead = fields["page"]?.objectValue
-        default: webRead = nil
+        guard let words = turn.wordsRead?.call() else {
+            return try await admitEffect(tool: tool, input: input, surface: surface, turn: turn, invocation: invocation)
         }
-        if let webRead, ["text", "content", "results", "links", "nodes", "raw", "sense_page"].contains(where: {
-            webRead[$0].map(PeerDataTaintDispatcher.containsStructuredText) == true
-        }) {
-            fields["agent"] = .string("web content")
-            fields["untrusted_remote_data"] = .bool(true)
-            fields["source_boundary"] = .bool(true)
-            result = .object(fields)
+        let call = CallWords(tool: tool, input: input, turn: turn)
+        words.see(await call.sights())
+        var result: JSONValue
+        do {
+            result = try await admitEffect(tool: tool, input: input, surface: surface, turn: turn.with(\.wordsRead, words), invocation: invocation)
+        } catch {
+            _ = words.close()
+            throw error
         }
+        let named = call.take(result, into: words)
+        let read = words.close(naming: named)
+        guard words.isOutermost, case .object(var fields) = result else { return result }
+        fields[WhoseWords.key] = read.labels.isEmpty ? nil : .array(WhoseWords.shown(read.labels).map(JSONValue.string))
+        fields[WhoseWords.sightKey] = read.sights.isEmpty ? nil : .string(read.sights.joined(separator: "; "))
+        result = .object(fields)
         return result
     }
 }

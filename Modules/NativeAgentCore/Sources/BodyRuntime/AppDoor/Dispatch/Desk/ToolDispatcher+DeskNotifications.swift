@@ -10,7 +10,7 @@ import ProviderRouting
 // Blueprint: | `ToolDispatcher+DeskNotifications.swift` | `ToolDispatcher`; stable scopes, mute windows, nag settlement |
 
 extension ToolDispatcher {
-    func impl_desk_set_notify(input: DeskSetNotifyArgs) async throws -> JSONValue {
+    func impl_desk_set_notify(input: DeskSetNotifyArgs, turn: Turn) async throws -> JSONValue {
         let handle = try deskString(input.handle, "handle")
         let levelRaw = try deskString(input.level, "level").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let level = NotifyLevel(rawValue: levelRaw) else {
@@ -21,11 +21,11 @@ extension ToolDispatcher {
         let policy = NotifyPolicy(
             level: level,
             on: deskCSV(input.on),
-            cooldown: nonblankDoorText(input.cooldown)
+            cooldown: nonblankDoorText(input.cooldown), requested: QuietSetting.userOpened(turn)
         )
         let store = deskStore()
         let op = try await store.setNotify(handle, policy: policy)
-        return await deskConfirm(store, ops: [op], handle: handle, prefix: "notify \(level.rawValue)")
+        return try await deskConfirm(store, ops: [op], handle: handle, prefix: "notify \(level.rawValue)")
     }
 
     func impl_desk_nag_control(turn: Turn, invocation: ChatToolInvocation, input: DeskNagControlArgs, surface: String) async throws -> JSONValue {
@@ -47,22 +47,15 @@ extension ToolDispatcher {
             switch kindRaw {
             case "global":
                 let next = try await configStore.update { $0.settingGlobal(on) }
-                return .object([
-                    "status": .string("ok"),
-                    "confirmation": .string("nagging \(on ? "ON" : "OFF") globally (window \(next.windowId))"),
-                    "config": deskNagConfigJSON(next),
-                ])
+                return try DeskNagAnswer(confirmation: "nagging \(on ? "ON" : "OFF") globally (window \(next.windowId))", config: .init(next))
+                    .answer(status: "ok")
             case "project":
                 guard let scopeIdRaw, !scopeIdRaw.isEmpty else {
                     throw deskInvalid("scope_id", reason: "desk_nag_control: scope_kind 'project' needs scope_id (the project name)")
                 }
                 let next = try await configStore.update { $0.settingScope(kind: .project, id: scopeIdRaw, enabled: on) }
-                return .object([
-                    "status": .string("ok"),
-                    "confirmation": .string(deskNagScopeConfirmation(
-                        "project \(scopeIdRaw)", on: on, config: next)),
-                    "config": deskNagConfigJSON(next),
-                ])
+                return try DeskNagAnswer(confirmation: deskNagScopeConfirmation("project \(scopeIdRaw)", on: on, config: next), config: .init(next))
+                    .answer(status: "ok")
             default:
                 guard let scopeIdRaw, !scopeIdRaw.isEmpty else {
                     throw deskInvalid("scope_id", reason: "desk_nag_control: scope_kind 'item' needs scope_id (the desk number or handle)")
@@ -71,13 +64,8 @@ extension ToolDispatcher {
                 let handle = try resolveDeskRef(scopeIdRaw, in: state, field: "scope_id")
                 let next = try await configStore.update { $0.settingScope(kind: .item, id: handle, enabled: on) }
                 let alias = state.items.first { $0.handle == handle }?.alias
-                return .object([
-                    "status": .string("ok"),
-                    "handle": .string(handle),
-                    "confirmation": .string(deskNagScopeConfirmation(
-                        "item \(alias ?? handle)", on: on, config: next)),
-                    "config": deskNagConfigJSON(next),
-                ])
+                return try DeskNagAnswer(confirmation: deskNagScopeConfirmation("item \(alias ?? handle)", on: on, config: next),
+                    config: .init(next), handle: handle).answer(status: "ok")
             }
 
         case "mute":
@@ -93,11 +81,8 @@ extension ToolDispatcher {
             let next = try await configStore.update { $0.muted(until: untilRaw?.isEmpty == false ? untilRaw : nil) }
             let phrase = (next.mutedUntil == DeskNagConfig.indefiniteMuteSentinel)
                 ? "indefinitely" : "until \(next.mutedUntil ?? "?")"
-            return .object([
-                "status": .string("ok"),
-                "confirmation": .string("nagging muted \(phrase) — still tracking, nothing will ping"),
-                "config": deskNagConfigJSON(next),
-            ])
+            return try DeskNagAnswer(confirmation: "nagging muted \(phrase) — still tracking, nothing will ping", config: .init(next))
+                .answer(status: "ok")
 
         case "unmute", "proposal":
             let preview = action == "proposal"
@@ -110,21 +95,15 @@ extension ToolDispatcher {
             }
             if preview {
                 try read.validate(proposal)
-                return .object(["status": .string("ok"), "effects": .string("none"),
-                    "last_change": .string(read.state.generatedTs), "evaluated_at": .double(read.now.timeIntervalSince1970),
-                    "proposal": try .fromEncodable(proposal)])
+                return try DeskNagAnswer(proposal: proposal, lastChange: read.state.generatedTs, evaluatedAt: read.now.timeIntervalSince1970)
+                    .answer(status: "ok", ["effects": .string("none")])
             }
             let next = try await read.commit(proposal, dataRoot: dataRoot)
             let digest = proposal.digest
             let summary = digest.isEmpty
                 ? "nagging back on (window \(next.windowId)) — nothing drifted while you were quiet"
                 : "nagging back on (window \(next.windowId)) — \(digest.count) item(s) moved while quiet"
-            return .object([
-                "status": .string("ok"),
-                "confirmation": .string(summary),
-                "drift": .array(digest.map { .string($0) }),
-                "config": deskNagConfigJSON(next),
-            ])
+            return try DeskNagAnswer(confirmation: summary, config: .init(next), drift: digest).answer(status: "ok")
 
         case "status", "read":
             let config = try await configStore.loadChecked()
@@ -144,11 +123,7 @@ extension ToolDispatcher {
                 }
             }
             lines.append("\(config.ledger.count) item(s) already nagged in this window; \(config.observed.count) tracked")
-            return .object([
-                "status": .string("ok"),
-                "summary": .string(lines.joined(separator: "\n")),
-                "config": deskNagConfigJSON(config),
-            ])
+            return try DeskNagAnswer(summary: lines.joined(separator: "\n"), config: .init(config)).answer(status: "ok")
 
         default:
             throw deskInvalid("action",
@@ -162,9 +137,5 @@ extension ToolDispatcher {
             return base + " — but the GLOBAL nag switch is off, so nothing will ping until you enable it"
         }
         return base
-    }
-
-    private func deskNagConfigJSON(_ config: DeskNagConfig) -> JSONValue {
-        config.toJSON()
     }
 }

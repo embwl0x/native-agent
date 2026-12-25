@@ -33,8 +33,8 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
 
     private func measure(now moment: Date) async -> CheckResult {
         var eligibleTurns = Set<String>()
-        var capsulePresent = Set<String>()
-        var capsuleUnjudged = Set<String>()
+        var capsulePresent = 0
+        var capsuleUnjudged = 0
         var feltCounts: [String: Int] = [:]
         var feltTurns = 0
         var soundTurns = 0
@@ -45,12 +45,9 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
         var feelingFrameTurns = 0
         var feelingFrameBytes = 0
         var feelingFrameMaxBytes = 0
-        var seenTurns = Set<String>()
 
         guard let window = DoctorWindowFloor.resolve(root: root, now: moment) else {
-            return CheckResult(source: root.appendingPathComponent(NativeAgentBuildIdentity.launchStampFilename).path,
-                id: id, title: title, status: "unmeasured",
-                detail: DoctorWindowFloor.unavailableDetail)
+            return DoctorWindowFloor.unread(root: root, id: id, title: title)
         }
         let summary: TurnTraceScanSummary
         do {
@@ -63,15 +60,14 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
                 let payload = row.payload.objectValue ?? [:]
                 guard let surface = row.surface, capsuleSurfaces.contains(surface) else { return }
                 let key = row.turnId.isEmpty ? UUID().uuidString : row.turnId
-                guard seenTurns.insert(key).inserted else { return }
-                eligibleTurns.insert(key)
+                guard eligibleTurns.insert(key).inserted else { return }
 
                 let flag = payload["containsCognitiveSubstrate"]?.boolValue
                 let capsuleBytes = payload["cognitiveCapsuleBytes"]?.intValue
                 if flag == true || (capsuleBytes ?? 0) > 0 {
-                    capsulePresent.insert(key)
+                    capsulePresent += 1
                 } else if flag == nil && capsuleBytes == nil {
-                    capsuleUnjudged.insert(key)
+                    capsuleUnjudged += 1
                 }
 
                 var wordingMeasured = false
@@ -138,19 +134,20 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
         guard !eligibleTurns.isEmpty else {
             return CheckResult(source: "\(TurnTraceWindowReader.source) and cognition/organism_state.json",
                 id: id, title: title,
-                status: "unmeasured",
+                status: summary.standing("unmeasured"),
                 detail: "UNMEASURED \(window.describedAs) — \(summary.eventsRead) context.snapshot event(s)"
                     + " in window, but none on a capsule surface"
                     + " (\(capsuleSurfaces.sorted().joined(separator: "/"))), so the agent's subconscious behavior cannot be measured; "
-                    + chemistryLine(chemistry).sentence + coverageDetail + "."
+                    + chemistryLine(chemistry).sentence + coverageDetail + ".",
+                human_action: summary.recovery
             )
         }
 
         var parts: [String] = [window.describedAs, summary.windowCovered]
 
-        let judged = eligibleTurns.count - capsuleUnjudged.count
+        let judged = eligibleTurns.count - capsuleUnjudged
         if judged > 0 {
-            let percent = Double(capsulePresent.count) / Double(judged) * 100
+            let percent = Double(capsulePresent) / Double(judged) * 100
             parts.append(
                 String(
                     format: "capsule on %.1f%% of %d judged %@ turn(s)",
@@ -160,9 +157,9 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
         } else {
             parts.append("capsule attachment UNMEASURED — no eligible turn could be judged")
         }
-        if !capsuleUnjudged.isEmpty {
+        if capsuleUnjudged > 0 {
             parts.append(
-                "\(capsuleUnjudged.count) turn(s) carried neither the capsule flag nor its"
+                "\(capsuleUnjudged) turn(s) carried neither the capsule flag nor its"
                     + " byte count and were UNJUDGED rather than counted as missing"
             )
         }
@@ -215,8 +212,9 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
         parts.append(contentsOf: summary.coverageParts)
 
         return CheckResult(source: "\(TurnTraceWindowReader.source) and cognition/organism_state.json",
-            id: id, title: title, status: chemLine.level ?? (summary.unreadableRows == 0 ? "ok" : "unmeasured"),
-            detail: parts.joined(separator: "; ") + "."
+            id: id, title: title, status: summary.standing(chemLine.level ?? "ok"),
+            detail: parts.joined(separator: "; ") + ".",
+            human_action: summary.recovery
         )
     }
 
@@ -228,23 +226,14 @@ public struct SubconsciousVitalsCheck: TurnEvidenceDoctorCheck {
     }
 
     private func readChemistry() -> Chemistry {
-        let path = root
-            .appendingPathComponent("cognition", isDirectory: true)
-            .appendingPathComponent("organism_state.json")
-        let data: Data
         do {
-            data = try Data(contentsOf: path)
-        } catch let error as CocoaError where error.isFileAbsent {
-            return .unmeasured("no data/cognition/organism_state.json")
-        } catch {
-            return .unreadable("could not be read")
-        }
-        do {
-            let state = try OrganismPersistentState.decodeContinuity(data).chemicalState
+            guard let state = try NativeCognitionRuntime.bodyContinuity(root).read()?.chemicalState else {
+                return .unmeasured("no data/cognition/organism_state.json")
+            }
             return .measured(["agency": state.agency, "confidence": state.confidence,
                               "coherence": state.coherence, "warmth": state.warmth])
         } catch {
-            return .unreadable("failed the continuity check (\(error))")
+            return .unreadable("could not be read (\(error))")
         }
     }
 

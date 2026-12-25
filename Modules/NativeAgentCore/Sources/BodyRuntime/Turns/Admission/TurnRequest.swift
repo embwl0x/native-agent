@@ -10,6 +10,7 @@ import ProviderRouting
 
 public struct TurnRequest: Sendable {
     public var message: String
+    var contactFrame: FramedReply?
     public var queryUserMessage: String??
     public var sessionID: String?
     public var model: String
@@ -18,6 +19,7 @@ public struct TurnRequest: Sendable {
     public var attachments: [MultimodalAttachment]
     public var persona: String?
     public var surface: String
+    var draftRevision: DraftRevision?
     public var threadKind: ChatThreadKind?
     public var ownedSessionID: String?
     public var careWakes: [CognitiveCareWake]?
@@ -110,20 +112,27 @@ public struct TurnRequest: Sendable {
         if let replyRoute { turn.envelope = turn.envelope.map { $0.withDeliveryRoute(replyRoute) } }
         if let verifiedSessionID { turn.verifiedSessionID = verifiedSessionID }
         if let origin { turn.origin = origin }
+        turn.afterTurnOrigin = nil
         turn.messageAttribution = attribution
         if attribution == nil, !suppressUserAppend, (replacementAssistantMessageID ?? nil) == nil {
             if case .some(.some(let source)) = origin, source.agent == "self", source.authored == .agent, source.replyTo == nil {
                 turn.messageAttribution = MessageAttribution(.myself, relay: .init(surface: source.surface))
-            } else if parent == nil || surface == "telegram" {
-                turn.messageAttribution = MessageAttribution.direct(turn: turn, surface: surface)
+            } else if parent == nil, turn.origin == nil {
+                turn.messageAttribution = .direct(turn.envelope, surface: surface)
+            } else {
+                turn.messageAttribution = MessageAttribution(.unknown, relay: .init(surface: turn.origin?.surface ?? surface), evidence: .unknown)
             }
         }
         turn.rows.threadKind = threadKind
         turn.rows.ownedSessionID = ownedSessionID
+        turn.rows.inHand = nil
+        turn.rows.heardTo = nil
+        turn.rows.draftRevision = draftRevision
         if let codexCompletion { turn.rows.codexCompletion = codexCompletion }
         if let replacementAssistantMessageID { turn.rows.replacementAssistantMessageID = replacementAssistantMessageID }
         if let queryUserMessage { turn.queryUserMessage = queryUserMessage }
         turn.careWakes = careWakes ?? []
+        turn[FramedReply.Held.self] = contactFrame
         turn.userText = message
         turn.fileAccess = fileAccess
         if let serviceTier { turn.requestedServiceTier = serviceTier }
@@ -135,7 +144,7 @@ public struct TurnRequest: Sendable {
         let dataRoot = turn.dataRoot
         if case .some(.some(let origin)) = origin, let sources = origin.peerSources {
             let taint = inherited ?? PeerDataTaint()
-            taint.keep(line: message)
+            taint.keep(line: contactFrame?.body.value ?? turn.queryUserMessage ?? message)
             for source in sources { taint.mark(dataRoot: dataRoot, peer: source) }
             for source in origin.elevatedPeerSources ?? [] { taint.elevate(dataRoot: dataRoot, peer: source) }
             return taint

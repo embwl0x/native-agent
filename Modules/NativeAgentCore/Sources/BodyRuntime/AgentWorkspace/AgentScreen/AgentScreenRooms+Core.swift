@@ -58,7 +58,7 @@ extension AgentScreen {
               tool: nil, tools: ["activity_query"]),
     ]
 
-    static let coreReadTools: Set<String> = ["system_info", "recent_trace_summary", "time_now", "activity_query"]
+    static let coreReadTools: Set<String> = ["system_info", "trace_receipts", "time_now", "activity_query"]
 
     static let coreRooms: [String: String] = ["app": "status", AgentWorkspaceKnowledge.webSearchTool: "research"]
 
@@ -84,7 +84,7 @@ extension AgentScreen {
         let overall = row["overall_status"]?.nonemptyString ?? row["active_path_status"]?.nonemptyString ?? row["status"]?.nonemptyString ?? "unknown"
         let items = (bad + checks.filter { $0["status"]?.nonemptyString == "ok" }).map { check in
             var content = check
-            content["summary"] = check["repair_face"] ?? check["detail"] ?? .null
+            content["summary"] = check["detail"] ?? .null
             var actions: [AgentWorkspaceButton] = []
             if case .object(let remedy)? = check["remedy"],
                case .object(let call)? = remedy["next_call"], let tool = call["tool"]?.nonemptyString,

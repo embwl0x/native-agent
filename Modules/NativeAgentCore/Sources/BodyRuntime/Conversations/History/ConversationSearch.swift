@@ -1,35 +1,11 @@
 import Foundation
+import GRDB
 import SenseCore
 import NativeAgentCore
 @_exported import NativeAgentShared
 import MindCore
 import PersistenceCore
-// Blueprint: | `ConversationSearch.swift` | Canonical conversation ranking, saved-result readers and cause-preserving message index |
-
-public enum ConversationPaletteRanking {
-    public static func matches(_ sessions: [NativeAgentShared.ChatSession], query: String) -> [[String]] {
-        let query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return [] }
-        let ordered = sessions.filter { $0.archived != true }.sorted {
-            let lhs = $0.updatedAt ?? $0.createdAt, rhs = $1.updatedAt ?? $1.createdAt
-            return lhs == rhs ? $0.id < $1.id : lhs > rhs
-        }
-        var ranks: [Int: [String]] = [:]
-        for session in ordered {
-            let title = ChatShellConversationRow.faceTitle(session.displayTitle).lowercased()
-            let preview = ChatShellConversationRow.preview(for: session).lowercased()
-            let rank: Int
-            if title == query { rank = 0 }
-            else if title.hasPrefix(query) { rank = 1 }
-            else if preview.hasPrefix(query) { rank = 2 }
-            else if title.contains(query) { rank = 3 }
-            else if preview.contains(query) { rank = 4 }
-            else { continue }
-            ranks[rank, default: []].append(session.id)
-        }
-        return (0..<5).map { ranks[$0] ?? [] }
-    }
-}
+// Blueprint: | `ConversationSearch.swift` | Saved results, visible words for Find, and Mac palette passages streamed from the history index |
 
 extension TranscriptsFacade {
     public func refreshSavedSearch(bots: BotRunnerScheduler, memory: MemoryFacade) async {
@@ -52,7 +28,7 @@ extension TranscriptsFacade {
             failures.append(UserFacingError.message(error, action: "read saved bot replies"))
         }
         do {
-            memories = try await memory.activeMemories(limit: nil)
+            memories = try await memory.activeMemories()
         } catch {
             failures.append(UserFacingError.message(error, action: "read saved memories"))
         }
@@ -66,79 +42,93 @@ extension TranscriptsFacade {
     }
 }
 
-public actor CommandPaletteMessageIndex {
-
-    public struct Hit: Sendable {
+extension ChatHistoryIndex {
+    public struct PaletteHit: Sendable {
         public let sessionID: String
         public let messageID: String
         public let snippet: String
+        public let date: String
+        public let archive: DocumentSubject.ArchivedPassage?
     }
 
-    private struct Snapshot: Sendable {
-        var texts: [String: (stamp: String, lines: [TranscriptSearchDocument])] = [:]
-        var order: [String] = []
-    }
-
-    @MainActor private final class SearchSnapshotPublication {
-        var snapshot = Snapshot()
-        let latest = LatestRead()
-        nonisolated init() {}
-
-        func refresh(_ sessions: [(id: String, stamp: String)], transcripts: TranscriptsFacade) async -> [String: String] {
-            let read = await latest.read({
-                let stale = sessions.filter { snapshot.texts[$0.id]?.stamp != $0.stamp }
-                return await withTaskGroup(of: (String, String, [TranscriptSearchDocument]?, String?).self) { group in
-                    for session in stale {
-                        group.addTask {
-                            guard let safeID = NativeAgentChatSessionID.normalizedPathComponent(session.id) else {
-                                return (session.id, session.stamp, nil, "The saved conversation id is not a safe path component.")
-                            }
-                            do {
-                                let transcript = try await transcripts.readTranscript(safeSessionId: safeID)
-                                return (session.id, session.stamp, TranscriptSearch.documents(from: transcript.messages), nil)
-                            } catch { return (session.id, session.stamp, nil, error.localizedDescription) }
-                        }
+    @concurrent public func palette(_ query: String, sessions: [NativeAgentShared.ChatSession],
+                                   first: @Sendable ([PaletteHit]) -> Void) async throws
+        -> (hits: [PaletteHit], additional: Int, failures: Set<String>) {
+        guard let words = FindWords(query) else { return ([], 0, []) }
+        let catalog = try ChatSessionRetention.archiveTranscriptCatalog(dataRoot: dataRoot)
+        let live = Set(sessions.filter { $0.archived != true }.map(\.id))
+        let known = Set(sessions.map(\.id))
+        let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, archived: catalog.files)
+            .filter { known.contains($0.0) || catalog.files[$0.0]?.contains($0.1) == true }
+        let picture = try self.picture(of: files.map(\.1))
+        var failures = catalog.unavailableSessionIDs
+        for (id, file) in files where picture.read[file] == nil { failures.insert(id) }
+        let present = Set(files.map(\.0))
+        for session in sessions where (session.messageCount ?? 0) > 0 && !present.contains(session.id) { failures.insert(session.id) }
+        var hits: [PaletteHit] = []
+        var additional = 0
+        try picture.reading { db in
+            let statement = try db.cachedStatement(sql: """
+                SELECT h.ending, l.hash, l.message_id, l.timestamp, l.shape, l.valid, coalesce(l.visible, l.raw_content, '') AS words
+                FROM held h JOIN line l ON l.number = h.line WHERE h.file = ? AND l.said = 1 ORDER BY h.ending DESC
+                """)
+            var seen: [String: Set<String>] = [:]
+            for (id, file) in files {
+                try Task.checkCancellation()
+                guard let manifest = picture.read[file] else { continue }
+                let archived = !live.contains(id) || catalog.files[id]?.contains(file) == true
+                let transcript = archived ? SHA256Hex.of(utf8: key(file)) : nil
+                let cursor = try Row.fetchCursor(statement, arguments: [manifest.file])
+                while let row = try cursor.next() {
+                    try Task.checkCancellation()
+                    guard row["valid"] as Bool, row["shape"] as Int == 2, let message = row["message_id"] as String? else {
+                        failures.insert(id)
+                        continue
                     }
-                    var read: [(String, String, [TranscriptSearchDocument]?, String?)] = []
-                    for await row in group { read.append(row) }
-                    return read
+                    guard seen[id, default: []].insert(message).inserted else { continue }
+                    let text: String = row["words"]
+                    guard let found = words.first(in: text), let range = Range(found, in: text) else { continue }
+                    guard hits.count < PaletteRanking.shownAtOnce else { additional += 1; continue }
+                    let archive = transcript.map {
+                        DocumentSubject.ArchivedPassage(session: id, message: message, transcript: $0,
+                            ending: row["ending"], hash: SHA256Hex.encode(row["hash"] as Data))
+                    }
+                    hits.append(PaletteHit(sessionID: id, messageID: message, snippet: Self.snippet(text, around: range),
+                                           date: row["timestamp"] ?? "", archive: archive))
+                    if hits.count == PaletteRanking.shownAtOnce { first(hits) }
                 }
-            }, publish: { read in
-                snapshot.order = sessions.map(\.id)
-                for (id, stamp, lines, _) in read {
-                    if let lines { snapshot.texts[id] = (stamp, lines) }
-                }
-                let kept = Set(snapshot.order)
-                snapshot.texts = snapshot.texts.filter { kept.contains($0.key) }
-            })
-            return read.reduce(into: [:]) { if let issue = $1.3 { $0[$1.0] = issue } }
-        }
-    }
-    private let projection = SearchSnapshotPublication()
-
-    public nonisolated static func stamp(_ session: NativeAgentShared.ChatSession) -> String {
-        "\(session.updatedAt ?? session.createdAt)|\(session.transcriptGeneration ?? -1)|\(session.messageCount ?? -1)"
-    }
-
-    public func refreshWithFailures(_ sessions: [(id: String, stamp: String)], transcripts: TranscriptsFacade) async -> [String: String] {
-        await projection.refresh(sessions, transcripts: transcripts)
-    }
-
-    public func search(_ query: String) async -> [Hit] {
-        let snapshot = await projection.snapshot
-        let texts = snapshot.texts
-        let order = snapshot.order
-        var hits: [Hit] = []
-        for id in order {
-            guard !Task.isCancelled else { break }
-            guard let lines = texts[id]?.lines else { continue }
-            for line in lines.reversed() {
-                guard let range = line.content.range(of: query, options: .caseInsensitive) else { continue }
-                hits.append(Hit(sessionID: id, messageID: line.messageID, snippet: Self.snippet(line.content, around: range)))
-                break
             }
         }
-        return hits
+        return (hits, additional, failures)
+    }
+
+    func archivedPassage(_ passage: DocumentSubject.ArchivedPassage) throws -> String {
+        let archive = try ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot)
+        let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, sessionId: passage.session, archived: archive)
+        let missing = SessionTranscriptError(errorDescription: "I couldn't read that archived message. Try searching again.")
+        guard let file = files.first(where: { SHA256Hex.of(utf8: key($0.1)) == passage.transcript })?.1 else { throw missing }
+        let picture = try self.picture(of: [file])
+        guard let manifest = picture.read[file], let held = manifest.rows.first(where: { $0.ending == passage.ending }),
+              let number = held.line, let group = HistoryExchange(manifest, opening: held.opening ?? held.ending)[number] else { throw missing }
+        let lines = try picture.reading { db in
+            let read = try db.cachedStatement(sql: """
+                SELECT message_id, hash, role, timestamp, display_prefix, coalesce(visible, raw_content, '') AS words
+                FROM line WHERE number = ? AND said = 1 AND valid = 1 AND shape = 2
+                """)
+            return try ([number] + group.lines.filter { $0 != number }).compactMap { line -> String? in
+                guard let row = try Row.fetchOne(read, arguments: [line]), let text = row["words"] as String?, !text.isEmpty else {
+                    if line == number { throw missing }
+                    return nil
+                }
+                if line == number {
+                    guard row["message_id"] as String? == passage.message, SHA256Hex.encode(row["hash"] as Data) == passage.hash else { throw missing }
+                }
+                let role: String = row["role"], at: String = row["timestamp"] ?? "", prefix: String = row["display_prefix"]
+                return role.capitalized + " · " + at + "\n" + prefix + text
+            }
+        }
+        let status = group.incomplete == true ? "\n\nI have no complete reply on record." : ""
+        return lines.joined(separator: "\n\n") + status
     }
 
     private static func snippet(_ text: String, around range: Range<String.Index>) -> String {
@@ -146,7 +136,7 @@ public actor CommandPaletteMessageIndex {
         if start != text.startIndex, let space = text[start..<range.lowerBound].firstIndex(of: " ") {
             start = text.index(after: space)
         }
-        let flat = text[start...].split(whereSeparator: \.isNewline).joined(separator: " ")
+        let flat = text[start...].prefix(160).split(whereSeparator: \.isNewline).joined(separator: " ")
         return (start == text.startIndex ? "" : "…") + TodayWords.line(flat, limit: 90)
     }
 }
@@ -175,12 +165,13 @@ extension TranscriptSearch {
         let content = message.content
         let bridged = ChatShellConversationRow.isBridgeRouted(message.metadata?.origin)
         let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let origin = message.metadata?.origin
+        if role == "user", let body = FramedReply.read(content, bounds: message.metadata?.replyBody, surface: origin?.surface,
+                                                      agent: origin?.agent, authored: origin?.authored, replyTo: origin?.replyTo) {
+            return body.value
+        }
         if role == "user", bridged, ChatShellEnvelope.isEnvelope(content, envelope: message.metadata?.envelope) {
             return DelegatedReplyEnvelope(content).reply
-        }
-        if role == "user", ["agent-bridge", "bot"].contains(message.metadata?.origin?.surface?
-            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "") {
-            return ContactThread.bridgedText(content)
         }
         guard bridged, ChatShellConversationRow.hasBridgePrefix(content) else { return content }
         return ChatShellConversationRow.stripBridgePrefix(content)

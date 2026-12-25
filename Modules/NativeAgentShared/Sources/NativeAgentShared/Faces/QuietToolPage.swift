@@ -19,7 +19,7 @@ public struct QuietToolPage: Sendable, Equatable {
         QuietToolPage(id: "today", title: "Today",
                   summary: "Today at a glance: notifications, approvals, proposals, recent work, and what is waiting."),
         QuietToolPage(id: "memories", title: "Memories",
-                  summary: "Saved facts, learned window follow and Work pane Screen preferences, memories waiting for review, and the knowledge graph."),
+                  summary: "Saved facts, the Work pane Screen preference I learned, memories waiting for review, and the knowledge graph."),
         QuietToolPage(id: "desk", title: "Desk",
                   summary: "Projects, dependencies, schedules, pursuits, progress and outcomes. MY QUEUE holds what I promised or still owe the user. List it with desk.read query \"my queue\"."),
         QuietToolPage(id: "make", title: "Make",
@@ -34,9 +34,9 @@ public struct QuietToolPage: Sendable, Equatable {
         QuietToolPage(id: "personality", title: "Personality",
                   summary: "Identity, expression, about-you, growth and working-guideline documents, minds and dreams, and Studio, the creative notebook and journal."),
         QuietToolPage(id: "providers", title: "Providers",
-                  summary: "Connected AI accounts and the model each activity group runs on."),
+                  summary: "AI accounts, usage, credits, resets and models by activity."),
         QuietToolPage(id: "trust", title: "Trust",
-                  summary: "What I can do on this Mac, what I'm allowed to do, and what still needs the user. See Full Mac, permissions, approvals, macOS grants and activity capture. item:backups shows NativeAgent's local backups."),
+                  summary: "What I can do on this Mac, what I'm allowed to do, and what still needs the user. See Full Mac, permissions, approvals, macOS grants and activity capture. item:copies shows every copy of me, where it stands and what it holds."),
         QuietToolPage(id: "connectors", title: "Connectors",
                   summary: "What's connected: service connections and their saved keys (item:secrets), Telegram, the paired iPhone and its senses, and agent contacts."),
         QuietToolPage(id: "telegram", title: "Telegram",
@@ -83,8 +83,8 @@ public struct QuietToolPage: Sendable, Equatable {
                   summary: "Apple Music: what's playing, play, pause or skip, search the library, tracks and playlists."),
         QuietToolPage(id: "capabilities", title: "Capabilities",
                   summary: """
-                      What the agent can actually do, action by action: the senses, the chat tools and their access, and the abilities the agent \
-                      grew.
+                      What the agent can do and has learned to do: the abilities it made, by what they are for, its helpers and senses, and what it \
+                      was built with.
                       """),
         QuietToolPage(id: "diagnostics", title: "Diagnostics",
                   summary: "Doctor's latest check and what it found, Status, Runs log, Cognition (my current thoughts; page.show {\"page\":\"cognition\"} puts them on screen) and Inspector."),

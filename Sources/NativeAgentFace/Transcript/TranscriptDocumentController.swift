@@ -8,13 +8,14 @@ import Foundation
 import Observation
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `TranscriptDocumentController.swift` | Mac transcript geometry, layout, painting, reader receipts and each conversation's reading place |
+// Blueprint: | `TranscriptDocumentController.swift` | Mac transcript geometry, layout as one owner spending one slice a display frame, or while its window is not drawn (`isDrawn`) laid at once with the rest a slice a turn of the main actor, so it is never behind, painting, when its opening page stands (painted, or known not to be drawn), when its conversation comes on the screen and leaves it, how long its first paint took, a reader that stands while its window is on screen, or for as long as the HUD's chat does, and each conversation's reading place |
 
 @MainActor
-final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelegate {
+final class TranscriptDocumentController: TranscriptReaderCore {
     let scrollView = TranscriptDocumentScrollView()
     let textView: TranscriptTextView
     let attachments = TranscriptAttachments()
+    private(set) lazy var speakers = TranscriptSpeakers(self)
     let model: TranscriptDocumentModel
     private(set) weak var handle: TranscriptDocumentHandle?
     private(set) var appModel: AppModel?
@@ -31,13 +32,14 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
 
     private(set) var sessionID = ""
     private(set) var presentation = ""
-    private var readerRequested = false
-    private var actTask: Task<Void, Never>?
-    private var pendingActs: [UUID: (task: Task<Void, Never>, requiredForVisibleReply: Bool)] = [:]
-    private var lastGeometry: TranscriptReaderGeometry?
-    private var inlineChanges: Task<Void, Never>?
+    var held: HeldConversation?
+    var thingsFrom: (rows: Int, live: [FaceResolvedAttachment]?, face: TranscriptRowFace?, issue: String?)?
+    var heldChanges: Task<Void, Never>?
+    var print: HeldPrint?
+    var lastGeometry: TranscriptReaderGeometry?
+    private var opening: (at: ContinuousClock.Instant, held: Bool)?
     var speechChanges: Task<Void, Never>?
-    private(set) var data = TranscriptAttachmentData(sessionID: "", conversation: nil)
+    var data = TranscriptAttachmentData(sessionID: "")
 
     private(set) var containerWidth = TranscriptMetrics.column
     private var fitter: (width: CGFloat, scale: CGFloat, renderer: TranscriptRenderer)?
@@ -47,25 +49,37 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     private(set) var quiet = false
     private var reduceMotion = false
     private(set) var pageVisible = true
+    private var pageLeft = false
     private var heldHeight: CGFloat?
-    private var layoutPassOwed = false
+    private var layoutLink: CADisplayLink?
+    private var layoutTurns: Task<Void, Never>?
+    var unreadRow: Int?
+    private var voiceOver: NSKeyValueObservation?
     private(set) var historyHeightOwed = false
-    private var liveScrolling = false
-    private var firstPaintOwed = true
+    private(set) var liveScrolling = false
     private(set) var completeDocument = false
     private(set) var pageRows: Int?
-    var requestedPage: Int?
     var openingActions: [@MainActor () -> Void] = []
+    var startActions: [@MainActor () -> Void] = []
     var completeActions: [@MainActor () -> Void] = []
-    private var reportedFirstRender: Set<String> = []
+    var sighted: ReplySight?
+    var enteredLiveTurn: String?
+    var openedLine: NSRange?
+    var enteredMessage: String?
+    var sightTold: Task<Void, Never>?
+    var bodyLife: UUID?
     var pendingReveal: TranscriptReveal?
     var pendingPlace: TranscriptPlace?
+    var seeksUnread = false
     let positionLog = Logger(subsystem: "NativeAgent", category: "TranscriptPosition")
     private var widthRestylePending = false
     private var widthRestyleOwed = false
     var hoverReach: ClosedRange<CGFloat>?
+    var finding = Finding()
+    var holding = Holding()
     var sentDrawing: SentDrawing?
     var sentChips: [String: FaceAttachment] = [:]
+    var sentHeld: [String: SentMessageHold] = [:]
 
     init(model: TranscriptDocumentModel) {
         self.model = model
@@ -82,12 +96,24 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
                    folds: TranscriptLayoutDelegate(user: TranscriptUserFragment.init(textElement:range:),
                                                    code: TranscriptCodeFragment.init(textElement:range:)),
                    rules: TranscriptReaderRules(maxLagBytes: ChatStreamPacer.maxLagBytes,
-                                                foldFollowsEnd: true, copySkipsEmptyParagraphs: false))
+                                                foldFollowsEnd: true, copySkipsEmptyParagraphs: false, reach: 80))
         model.controller = self
         configureViews()
-        attachments.sizesChanged = { [weak self] in self?.relayoutAttachments($0) }
-        attachments.openExchange = { [weak self] exchange in self?.openExchange(exchange) }
+        attachments.sizesChanged = { [weak self] in self?.relayoutAttachments($0, relaid: $1) }
         attachments.retryMessage = { [weak self] message in self?.regenerate(message) }
+        attachments.resolveSent = { [weak self] message, act in self?.appModel?.resolveSent(message, by: act) }
+        attachments.askAbout = { [weak self] held, block, face in self?.askAbout(held, in: block, on: face) }
+        attachments.look = { [weak self] in self?.appModel?.tableLooks[$0] ?? TableLook() }
+        attachments.takeBack = { [weak self] in self?.takeBack($0) }
+        attachments.tellReader = { [weak self] words in self?.showToast(words) }
+        attachments.find = { [weak self] in self?.handle?.find }
+        attachments.foundLanded = { [weak self] in self?.foundLanded($0, $1, $2) }
+        attachments.rowLanded = { [weak self] in self?.rowLanded($0, $1, $2) }
+        attachments.isAway = { [weak self] in self?.isAway($0) ?? false }
+        attachments.readingTop = { [weak self] in self?.readingTop ?? 0 }
+        attachments.growthBegins = { [weak self] in self?.growthBegins() ?? false }
+        attachments.readStep = { [weak self] message in try await self?.stepThings(message) ?? [] }
+        attachments.readOpen = { [weak self] id in try await self?.openThings(id) ?? [] }
     }
 
     private func configureViews() {
@@ -100,8 +126,6 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         textView.allowsUndo = false
         textView.drawsBackground = false
         textView.backgroundColor = .clear
-        textView.usesFindBar = true
-        textView.isIncrementalSearchingEnabled = true
         textView.isAutomaticLinkDetectionEnabled = false
         textView.linkTextAttributes = [.cursor: NSCursor.pointingHand]
         textView.isVerticallyResizable = true
@@ -118,13 +142,17 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         content.delegate = folds
         layout.delegate = folds
 
+        scrollView.userInterfaceLayoutDirection = TranscriptDirection.rightToLeft ? .rightToLeft : .leftToRight
         scrollView.controller = self
+        scrollView.contentView = TranscriptClipView()
+        let scroller = TranscriptScroller(frame: NSRect(x: 0, y: 0, width: 16, height: 100))
+        scroller.controller = self
+        scrollView.verticalScroller = scroller
         scrollView.hasVerticalScroller = true
         scrollView.drawsBackground = false
         scrollView.contentView.drawsBackground = false
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
-        scrollView.findBarPosition = .aboveContent
         scrollView.documentView = textView
         textView.frame = NSRect(x: 0, y: 0, width: scrollView.contentSize.width, height: 0)
 
@@ -136,9 +164,7 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         center.addObserver(self, selector: #selector(liveScrollStarted(_:)), name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
         center.addObserver(self, selector: #selector(liveScrollMoved(_:)), name: NSScrollView.didLiveScrollNotification, object: scrollView)
         center.addObserver(self, selector: #selector(liveScrollEnded(_:)), name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
-        center.addObserver(self, selector: #selector(turnLineWindowChanged(_:)), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         center.addObserver(self, selector: #selector(windowShown(_:)), name: NSWindow.didChangeOcclusionStateNotification, object: nil)
-        center.addObserver(self, selector: #selector(windowShown(_:)), name: RendererProtection.released, object: nil)
         scaleObserver = center.addObserver(of: nil, for: TranscriptTextScale.Changed.self) { [weak self] _ in
             self?.scaleChanged()
         }
@@ -148,63 +174,88 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         ) { [weak self] _ in
             self?.scaleChanged()
         }
+        voiceOver = workspace.observe(\.isVoiceOverEnabled) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.voiceOverChanged() }
+        }
+    }
+
+    private func voiceOverChanged() {
+        if sighted != nil { report(sight: isDrawn ? sighted : nil) }
+        enteredMessage = nil
+        if holdsConversation, !holdAll() { showToast("VoiceOver can’t reach the whole conversation: part of it couldn’t be drawn.") }
+        continueDocumentLayout()
     }
 
     deinit {
-        inlineChanges?.cancel()
+        heldChanges?.cancel()
         speechChanges?.cancel()
+        holding.changes?.cancel()
     }
 
     func dismantle() {
         keepPlace()
         stopLink()
+        stopLayout()
+        stopGrowth()
         speechChanges?.cancel()
         speechChanges = nil
+        holding.changes?.cancel()
         releaseReader()
+        if handle?.controller === self { handle?.find.end() }
         scaleObserver = nil
         displayOptionsObserver = nil
+        voiceOver = nil
         NotificationCenter.default.removeObserver(self)
         if handle?.controller === self { handle?.controller = nil }
         model.controller = nil
+        pendingOpen = true
+        clearDocument()
     }
 
     var isActive: Bool { pageVisible && !quiet }
-
+    var isDrawn: Bool {
+        pageVisible && textView.window.map { $0.isVisible && $0.occlusionState.contains(.visible) } == true
+    }
 
     func update(
         sessionID: String, presentation: String, topInset: CGFloat, bottomInset: CGFloat, floatingLift: CGFloat, pageVisible: Bool,
-        environment: EnvironmentValues, appModel: AppModel, handle: TranscriptDocumentHandle?, sent: [SendRequest]
+        pageLeft: Bool, environment: EnvironmentValues, appModel: AppModel, handle: TranscriptDocumentHandle?, sent: [SentMessage]
     ) {
         self.appModel = appModel
         self.environment = environment
         quiet = environment.quietOffscreenRead
-        let captureReader = quiet ? environment.quietTranscriptReader : nil
-        guard !quiet || captureReader != nil else {
-            model.pressIssue = "The offscreen transcript has no prepared reader."
+        let captured = quiet ? environment.quietCaptureSession?.printed : nil
+        guard !quiet || captured != nil else {
+            model.pressIssue = "The offscreen transcript has no prepared page."
             return
         }
         reduceMotion = environment.accessibilityReduceMotion
+        let turned = self.pageVisible != pageVisible
         self.pageVisible = pageVisible
+        self.pageLeft = pageLeft
         if let scroll = textView.enclosingScrollView {
-            if pageVisible {
+            if !pageLeft {
                 scroll.alphaValue = 1
                 scroll.isHidden = false
             } else if !scroll.isHidden {
                 scroll.alphaValue = 0
                 Task { @MainActor [weak self] in
-                    guard let self, !self.pageVisible else { return }
+                    guard let self, self.pageLeft else { return }
                     self.textView.enclosingScrollView?.isHidden = true
                 }
             }
         }
         if self.handle !== handle {
-            if self.handle?.controller === self { self.handle?.controller = nil }
+            if self.handle?.controller === self {
+                self.handle?.find.end()
+                self.handle?.controller = nil
+            }
             self.handle = handle
             handle?.controller = self
         }
-        if sessionID != self.sessionID || presentation != self.presentation || captureReader.map({ $0 != readerID }) == true {
+        if sessionID != self.sessionID || presentation != self.presentation || captured.map({ $0.reader != readerID }) == true {
             self.presentation = presentation
-            resetSession(sessionID, reader: captureReader)
+            resetSession(sessionID, captured: captured)
             if handle?.pendingReveal?.session != sessionID { handle?.pendingReveal = nil }
         }
         if let asked = handle?.pendingReveal, asked.session == sessionID {
@@ -214,196 +265,134 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         attachments.updateEnvironment(environment)
         mountTurnLine(environment: environment)
 
+        let lifted = self.floatingLift != floatingLift
+        self.floatingLift = floatingLift
         setInsets(top: topInset, bottom: bottomInset)
-        if self.floatingLift != floatingLift {
-            self.floatingLift = floatingLift
+        if lifted {
             placeTurnLine()
+            noteSight()
         }
         submitReader()
         drawSent(sent)
         if pendingOpen { open() }
         revealIfAsked()
+        if turned { sightTurned() }
     }
 
-    func send(_ act: FaceAct, settlement: Bool = false) {
-        guard !quiet else { return }
-        guard let client = appModel?.client else {
-            model.pressIssue = "The transcript has no face connection."
-            return
-        }
-        let previous = actTask
-        let model = model
-        let reader = readerID
-        let request = UUID()
-        let operation = if case .transcriptReceipt(_, let receipt) = act { FaceLinkLog.name(receipt) } else { FaceLinkLog.name(act) }
-        if case .firstVisibleReply = act {
-            pendingActs = pendingActs.filter { !$0.value.requiredForVisibleReply }
-        }
-        let task = Task { [weak self] in
-            defer { self?.pendingActs.removeValue(forKey: request) }
-            await previous?.value
-            do {
-                try Task.checkCancellation()
-                let reply = try await client.act(act)
-                if case .openTranscriptReader(let opening) = act,
-                   case .result(.object(let result)) = reply,
-                   case .string(let missing)? = result["missingOpeningMessageID"], missing == opening.openingMessageID {
-                    self?.clearMissingPlace(for: opening)
-                } else {
-                    try TranscriptFaceReply.acknowledged(reply)
-                }
-                if let self, self.readerID == reader, model.commandOperation == operation { model.commandIssue = nil }
-            } catch is CancellationError {
-            } catch {
-                if let self, self.readerID == reader {
-                    model.commandIssue = error.localizedDescription
-                    model.commandOperation = operation
-                    if case .transcriptReceipt(_, .earlier) = act { self.cancelHistoryCommands() }
-                }
-            }
-        }
-        actTask = task
-        if !settlement {
-            switch act {
-            case .openTranscriptReader, .transcriptReceipt(_, .applied):
-                pendingActs[request] = (task, requiredForVisibleReply: true)
-            default:
-                pendingActs[request] = (task, requiredForVisibleReply: false)
-            }
-        }
-    }
-
-    private var geometry: TranscriptReaderGeometry {
-        TranscriptReaderGeometry(reader: readerID, width: TranscriptMetrics.column, scale: scale, viewportHeight: clip.bounds.height,
-                                 viewport: viewportBlocks())
-    }
-
-    private func submitReader() {
-        guard !quiet, appModel != nil, !sessionID.isEmpty, !readerRequested, clip.bounds.height > 0, textView.frame.width > 0,
-              textView.window?.isVisible != false else { return }
-        let font = TranscriptLook.Mac.font(TranscriptLook.Mac.captionSize, scale: scale)
-        let line = max(1, font.ascender - font.descender + font.leading)
-        guard let count = Int(exactly: ceil(clip.bounds.height / line)) else {
-            model.pressIssue = "The transcript viewport has an invalid height. Resize the window."
-            return
-        }
-        readerRequested = true
-        lastGeometry = geometry
-        send(.openTranscriptReader(TranscriptReaderRequest(session: sessionID, presentation: presentation,
-            geometry: geometry, openingParagraphCount: max(1, count), openingMessageID: pendingPlace?.openingMessageID)))
-    }
+    func stands(_ window: NSWindow) -> Bool { window.isVisible || window is HUDPanel }
 
     @objc private func windowShown(_ note: Notification) {
-        guard !quiet, let window = note.object as? NSWindow, window === textView.window else { return }
-        if window.isVisible { submitReader() }
-        else if readerRequested, !RendererProtection.shared.yields(window) { resetSession(sessionID, reader: nil) }
+        guard let window = note.object as? NSWindow, window === textView.window else { return }
+        updateTurnLineActivity()
+        guard !quiet else { return }
+        if stands(window) {
+            submitReader()
+            sightTurned()
+        } else if print != nil {
+            resetSession(sessionID, captured: nil)
+        }
     }
 
-    private func releaseReader() {
-        releaseFeedSelection()
-        inlineChanges?.cancel()
-        inlineChanges = nil
-        for pending in pendingActs.values { pending.task.cancel() }
-        pendingActs = [:]
-        if readerRequested { send(.releaseTranscriptReader(reader: readerID), settlement: true) }
-        readerRequested = false
+    private func sightTurned() {
+        if !isDrawn {
+            finishReveal()
+            finishGrowth()
+            stepTurnLine(nil)
+            stopLayout()
+            releaseOpening()
+            if sighted != nil { report(sight: nil) }
+        } else {
+            noteSight()
+            if pendingReveal?.readAnswer == true { revealIfAsked() }
+        }
+        continueDocumentLayout()
     }
 
-    private func resetSession(_ id: String, reader: UUID?) {
+    private func releaseOpening() {
+        guard openingHeld, !isDrawn, !pendingOpen, !shown.blocks.isEmpty else { return }
+        openingStands()
+    }
+
+    private func resetSession(_ id: String, captured: (reader: UUID, page: TranscriptPressStep)?) {
         keepPlace()
-        if scrollView.isFindBarVisible { textView.findInCompleteDocument(.hideFindInterface) }
+        if id != sessionID { endConversation(startingWith: id) }
         releaseReader()
-        if let reader { readerID = reader } else { readerID = UUID() }
-        appliedScript = nil
+        if handle?.controller === self {
+            handle?.find.end()
+            handle?.above.forget()
+        }
+        readerID = captured?.reader ?? UUID()
         sessionID = id
         pendingOpen = true
+        seeksUnread = false
         following = true
         heldHeight = nil
         layoutOffset = nil
         historyHeightOwed = false
         liveScrolling = false
+        grown = false
         forgetTurnLine()
-        firstPaintOwed = true
         completeDocument = false
         pageRows = nil
         cancelHistoryCommands()
+        held = id.isEmpty ? nil : appModel?.picture.conversation(id)
+        if keepsPlace, let handle, handle.places[id] == nil, let place = held?.takePlace() { handle.places[id] = place }
         pendingPlace = quiet ? nil : handle?.places[id]
-        reportedFirstRender = []
+        opening = quiet ? nil : (ContinuousClock.now, held?.isHeld == true)
+        sighted = nil
+        enteredLiveTurn = nil
+        enteredMessage = nil
+        openedLine = nil
         clearDocument()
         model.pressIssue = nil
         model.conversationIssue = nil
-        data = TranscriptAttachmentData(sessionID: id, conversation: nil)
+        data = if quiet, let held { TranscriptAttachmentData(held) } else { TranscriptAttachmentData(sessionID: id) }
         sentDrawing = nil
         sentChips = [:]
-        model.commandIssue = nil
-        model.waitingForScript = true
+        sentHeld = [:]
+        model.waitingForScript = held?.isHeld != true
         lastGeometry = nil
-        observeConversation()
-        observeFeed()
+        thingsFrom = nil
+        observeHand()
+        if let captured { receive(captured.page) }
         setHover(nil, code: nil)
     }
 
-    private func clearMissingPlace(for opening: TranscriptReaderRequest) {
-        guard readerID == opening.geometry.reader, sessionID == opening.session,
-              let place = pendingPlace, place.openingMessageID == opening.openingMessageID,
-              handle?.places[sessionID] == place else { return }
-        pendingPlace = nil
-        handle?.places[sessionID] = nil
-    }
-
-    private func keepPlace() {
+    func keepPlace() {
         guard !quiet, let handle, !sessionID.isEmpty, !pendingOpen, !shown.blocks.isEmpty, pendingPlace == nil else { return }
         guard clip.bounds.height > 0 else { return }
         let distance = maxOriginY - clip.bounds.minY
-        if distance <= 1 {
+        if holdsEnd, distance <= 1 {
             handle.places[sessionID] = nil
         } else {
             moving { layout.textViewportLayoutController.layoutViewport() }
             if let place = topPlace() { handle.places[sessionID] = place }
         }
+        if keepsPlace { held?.place = handle.places[sessionID] }
         positionLog.debug("save distance=\(distance) block=\(handle.places[self.sessionID]?.line.block ?? -1)")
     }
 
     var replyWidth: CGFloat { containerWidth - 2 * TranscriptMetrics.gutter }
 
-    override var feed: FaceFeed? { appModel?.face }
-    override var feedSession: String? { sessionID }
     override var isCurrentReader: Bool { model.controller === self }
-
-    private func observeConversation() {
-        guard let appModel else { return }
-        let id = readerID
-        let session = sessionID
-        let selection = appModel.face.slot(.conversation(session: session)).selection("inline", as: ConversationFace.self) {
-            TranscriptAttachmentData(sessionID: session, conversation: $0)
-        }
-        applyConversation(selection.part)
-        let changes = Observations { selection.part }
-        inlineChanges = Task { [weak self] in
-            for await value in changes {
-                guard !Task.isCancelled, let self, readerID == id, model.controller === self else { return }
-                if value != data { applyConversation(value) }
-            }
-        }
+    override var isSeen: Bool { !textView.visibleRect.isEmpty }
+    override var holdsConversation: Bool { NSWorkspace.shared.isVoiceOverEnabled }
+    override var keepsHeld: Bool { holdsConversation || textView.selectedRange().length > 0 }
+    override var sought: Sought? {
+        if let asked = pendingReveal { return block(of: asked).map { .paragraph($0) } ?? .message(asked.message) }
+        return pendingPlace.map { .paragraph($0.line.id) }
     }
 
-    private func applyConversation(_ value: TranscriptAttachmentData) {
-        data = value
-        if let environment { attachments.update(hostedData, environment: environment, columnWidth: replyWidth) }
-        if case .unavailable(let failure)? = data.state { model.conversationIssue = failure.localizedDescription }
-        else { model.conversationIssue = nil }
-        textView.needsDisplay = true
-        rehover()
-    }
-
+    override func letGoSelection() { textView.setSelectedRange(NSRange(location: textView.selectedRange().location, length: 0)) }
 
     var clip: NSClipView { scrollView.contentView }
-    override var readingTop: CGFloat { clip.bounds.minY + scrollView.contentInsets.top }
+    override var readingTop: CGFloat { clip.bounds.minY + restingTop }
     var readingBottom: CGFloat { clip.bounds.maxY - scrollView.contentInsets.bottom }
     private var maxOriginY: CGFloat {
-        max(-scrollView.contentInsets.top, textView.frame.height + scrollView.contentInsets.bottom - clip.bounds.height)
+        max(-restingTop, textView.frame.height + scrollView.contentInsets.bottom - clip.bounds.height)
     }
     override var reachesEnd: Bool? {
+        guard holdsEnd else { return false }
         guard let last = lastFragmentFrame(ensuringLayout: true) else { return shown.blocks.isEmpty ? true : nil }
         return documentEnd(last) - readingBottom <= 1 || textView.frame.height - readingBottom <= 1
     }
@@ -414,28 +403,32 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         scrollView.reflectScrolledClipView(clip)
     }
 
-    func readerMove<Result>(onlyIfScrolled: Bool = false, _ change: () -> Result) -> Result {
+    func readerMove<Result>(onlyIfScrolled: Bool = false, toward row: Int? = nil, _ change: () -> Result) -> Result {
         guard !selfMoving else { return change() }
         let origin = clip.bounds.origin
         return moving {
             let result = change()
-            if !pendingOpen, !onlyIfScrolled || clip.bounds.origin != origin { readerDidMove() }
+            if !pendingOpen, !onlyIfScrolled || clip.bounds.origin != origin { readerDidMove(toward: row) }
             return result
         }
     }
 
-    private func readerDidMove() {
+    private func readerDidMove(toward row: Int?) {
+        seeksUnread = false
+        readerTookOver()
+        answer = nil
         pendingPlace = nil
+        unreadRow = row
         releaseLayoutPlace()
         guard let reached = reachesEnd else { didMove(); return }
         following = reached
         if following, !liveScrolling { landAtEnd() }
-        if !draggingScroller, readingTop <= clip.bounds.height { requestEarlier() }
+        if !following { fillNear() }
         didMove()
     }
 
     private func documentEnd(_ last: CGRect) -> CGFloat {
-        last.maxY + textView.textContainerOrigin.y + turnLineHeight + textView.textContainerInset.height
+        last.maxY + textView.textContainerOrigin.y + (holdsEnd ? turnLineHeight : 0) + textView.textContainerInset.height
     }
 
     private func measuredEnd() -> CGFloat? {
@@ -451,48 +444,66 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     }
 
     override func layOutDocument(fromBlock block: Int) {
-        guard let start = starts().indices.contains(block) ? start(block) : starts().last else { return }
+        guard let start = block == 0 && storage.length > 0 ? 0 : starts().indices.contains(block) ? start(block) : starts().last else { return }
         if pendingPlace != nil || (block == 0 && !pendingOpen && !following) { historyHeightOwed = true }
         layoutOffset = min(layoutOffset ?? start, start)
-        if !scrollView.inLiveResize { advanceDocumentLayout() }
     }
 
     override func continueDocumentLayout() {
-        guard layoutOffset != nil || historyHeightOwed, !layoutPassOwed, !scrollView.inLiveResize else { return }
-        layoutPassOwed = true
-        RunLoop.main.perform(inModes: [.default]) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.layoutPassOwed = false
-                guard !self.scrollView.inLiveResize else { return }
-                guard self.layoutOffset != nil else {
-                    guard self.historyHeightOwed else { return }
-                    self.historyHeightOwed = false
-                    if !self.following, !self.liveScrolling {
-                        self.moving {
-                            self.layout.textViewportLayoutController.layoutViewport()
-                            self.sizeViewToEnd()
-                        }
-                    }
-                    self.restorePlace()
-                    return
-                }
-                self.keepingPlace(editStart: self.lengths.count, removed: 0, inserted: 0) {
-                    self.refitViewport()
-                    self.advanceDocumentLayout()
-                }
-                self.continueDocumentLayout()
+        guard layoutLink == nil, layoutTurns == nil, !scrollView.inLiveResize,
+              layoutOffset != nil || historyHeightOwed || owesSlide else { return }
+        guard isDrawn else {
+            layoutTurns = Task { [weak self] in
+                while let self, !Task.isCancelled, !self.isDrawn, self.layoutStep() { await Task.yield() }
+                guard let self, !Task.isCancelled else { return }
+                self.layoutTurns = nil
+                if self.isDrawn { self.continueDocumentLayout() }
             }
+            return
         }
-        CFRunLoopWakeUp(CFRunLoopGetMain())
+        guard let link = displayLink(target: self, selector: #selector(layoutFrame(_:))) else { return }
+        link.add(to: .main, forMode: .common)
+        layoutLink = link
+    }
+
+    @objc private func layoutFrame(_ link: CADisplayLink) {
+        if !layoutStep() { stopLayout() }
+    }
+
+    private func layoutStep() -> Bool {
+        guard !scrollView.inLiveResize else { return false }
+        if slide() { return true }
+        if layoutOffset != nil {
+            keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {
+                refitViewport()
+                advanceDocumentLayout()
+            }
+        } else if historyHeightOwed {
+            historyHeightOwed = false
+            if !following, !liveScrolling {
+                moving {
+                    layout.textViewportLayoutController.layoutViewport()
+                    sizeViewToEnd()
+                }
+            }
+            restorePlace()
+        } else {
+            return false
+        }
+        return true
+    }
+
+    private func stopLayout() {
+        layoutLink?.invalidate()
+        layoutLink = nil
+        layoutTurns?.cancel()
+        layoutTurns = nil
     }
 
     func viewHeight(asked: CGFloat) -> CGFloat { heldHeight ?? asked }
 
-    private var draggingScroller: Bool { liveScrolling && NSEvent.pressedMouseButtons & 1 != 0 }
-
     private func sizeViewToEnd() {
-        guard !draggingScroller, let last = lastFragmentFrame(ensuringLayout: true) else { return }
+        guard let last = lastFragmentFrame(ensuringLayout: true) else { return }
         setDocumentHeight(ceil(documentEnd(last)))
     }
 
@@ -506,21 +517,20 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     private func hold(end: CGFloat) -> Bool {
         let resized = textView.frame.height != end
         setDocumentHeight(end)
-        let y = max(-scrollView.contentInsets.top, end + scrollView.contentInsets.bottom - clip.bounds.height)
+        let y = stop(at: endOrigin(end) + restingTop) - restingTop
         let moved = abs(clip.bounds.origin.y - y) > 0.01
         if moved { scroll(toOriginY: y) }
         return resized || moved
     }
 
     override func landAtEnd() {
+        grown = false
         moving {
             if shown.blocks.isEmpty { heldHeight = nil }
             var changed = false
-            var passes = 0
-            while let end = measuredEnd(), hold(end: end) {
+            for _ in 0..<8 {
+                guard let end = measuredEnd(), hold(end: end) else { break }
                 changed = true
-                passes += 1
-                guard passes < 8 else { break }
                 layout.textViewportLayoutController.layoutViewport()
             }
             guard changed else { return }
@@ -530,10 +540,9 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     }
 
     override var textOrigin: CGPoint { textView.textContainerOrigin }
-    override var holdsScroll: Bool { liveScrolling }
-    override var hasMoreLayout: Bool { historyHeightOwed && layoutOffset != nil && !draggingScroller }
+    override var holdsScroll: Bool { liveScrolling || super.holdsScroll }
+    override var hasMoreLayout: Bool { historyHeightOwed && layoutOffset != nil }
     override func shiftScroll(by shift: CGFloat) {
-        guard !draggingScroller else { return }
         let target = clip.bounds.origin.y + shift
         if target > maxOriginY, historyHeightOwed {
             setDocumentHeight(ceil(target + clip.bounds.height - scrollView.contentInsets.bottom))
@@ -546,25 +555,35 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         guard pendingOpen, !shown.blocks.isEmpty, scrollView.bounds.height > 0, textView.frame.width > 0 else { return }
         moving {
             pendingOpen = false
-            following = true
+            following = holdsEnd
             landAtEnd()
         }
-        if let asked = pendingReveal { reveal(asked) } else { restorePlace() }
+        if let asked = pendingReveal { reveal(asked) }
+        else if pendingPlace != nil { restorePlace() }
+        else if keepsPlace, !holdsConversation, answer == nil {
+            seeksUnread = true
+            openAtUnread()
+        }
         didMove()
         placeHostedViews()
+        releaseOpening()
     }
 
     func scrollViewDidLayout() {
         submitReader()
         if pendingOpen { open() }
+        if pendingReveal?.readAnswer == true, isDrawn { revealIfAsked() }
         viewportDidLayout()
     }
 
     func didPaint() {
-        noteFirstRender()
-        guard firstPaintOwed, !pendingOpen, !shown.blocks.isEmpty, let script = appliedScript else { return }
-        firstPaintOwed = false
-        send(.transcriptReceipt(reader: readerID, receipt: .painted(script: script)))
+        noteSight()
+        guard openingHeld, isDrawn, !pendingOpen, !shown.blocks.isEmpty else { return }
+        openingStands()
+        guard let opening else { return }
+        self.opening = nil
+        let took = ContinuousClock.now - opening.at
+        positionLog.notice("painted in \(took / .milliseconds(1), format: .fixed(precision: 1)) ms, held=\(opening.held)")
     }
 
     func viewportDidLayout() {
@@ -572,18 +591,27 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
             requestRestyle()
             return
         }
-        if following, !liveScrolling { landAtEnd() }
+        followAgain()
+        if following, !holdsScroll { landAtEnd() }
+        _ = recordPlace()
         didMove()
     }
 
     @objc private func clipMoved(_ note: Notification) {
-        if model.hover != nil || model.codeCopy != nil { rehover() }
+        if !selfMoving, !pendingOpen { _ = recordPlace() }
+        if model.hover != nil || model.codeCopy != nil || model.openWords != nil {
+            if selfMoving { rehover() } else { setHover(nil, code: nil); model.openWords = nil }
+        }
         didMove()
     }
 
     @objc private func liveScrollStarted(_ note: Notification) {
         liveScrolling = true
+        grown = false
+        answer = nil
         pendingPlace = nil
+        seeksUnread = false
+        readerTookOver()
         releaseLayoutPlace()
     }
 
@@ -595,87 +623,78 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     @objc private func liveScrollEnded(_ note: Notification) {
         liveScrolling = false
         guard !pendingOpen else { return }
-        readerMove { }
+        readerMove(toward: unreadRow) { }
         keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {}
+        continueDocumentLayout()
+        rehover()
+        noteSight()
     }
 
     override func didMove() {
         refreshTurnLine()
-        if let handle, handle.controller === self, handle.isAtEnd != following { handle.isAtEnd = following }
+        showScroller()
+        if let handle, handle.controller === self, handle.isAtEnd != atEnd { handle.isAtEnd = atEnd }
         requestRestyle()
-        if !completeDocument, pageRows != nil, !pendingOpen, !selfMoving, model.commandIssue == nil,
-           let last = lastFragmentFrame(ensuringLayout: false), documentEnd(last) <= readingBottom - readingTop {
-            requestEarlier()
-        }
+        continueDocumentLayout()
+        markFound()
+        showHand()
+        noteSight()
+        if !completeDocument, !selfMoving, isShort { fillNear() }
     }
 
-    private func noteFirstRender() {
-        guard readerRequested, isActive, textView.window?.occlusionState.contains(.visible) == true, !pendingOpen,
-              let target = data.visibleReply, !reportedFirstRender.contains(target.turn), let script = appliedScript,
-              let viewport = layout.textViewportLayoutController.viewportRange else { return }
-        let from = content.offset(from: content.documentRange.location, to: viewport.location)
-        let to = content.offset(from: content.documentRange.location, to: viewport.endLocation)
-        guard to > from else { return }
-        let visible = NSRange(location: from, length: to - from)
-        let drawn = shown.blocks.indices.contains { position in
-            let block = shown.blocks[position]
-            guard block.messageID == target.message, !hiddenLive.contains(block.id), block.foldGroup == nil,
-                  ChatTranscriptPresentation.hasVisibleText(block.source) else { return false }
-            switch block.kind {
-            case .reply, .code: break
-            default: return false
-            }
-            let intersection = NSIntersectionRange(visible, NSRange(location: start(position), length: lengths[position]))
-            return intersection.length > 0
-                && ChatTranscriptPresentation.hasVisibleText(storage.attributedSubstring(from: intersection).string)
-        }
-        guard drawn else { return }
-        reportedFirstRender.insert(target.turn)
-        send(.firstVisibleReply(.init(reader: readerID, session: sessionID, message: target.message,
-                                     turn: target.turn, script: script, visible: true)), settlement: true)
+    private var isShort: Bool {
+        guard !shown.blocks.isEmpty else { return true }
+        return lastFragmentFrame(ensuringLayout: false).map { documentEnd($0) <= readingBottom - readingTop } ?? false
     }
-
 
     override func attachment(blockID: String, ref: TranscriptAttachmentRef, role: String) -> NSTextAttachment {
         attachments.attachment(blockID: blockID, ref: ref, role: role)
     }
 
+    override func attachmentIsVacant(_ blockID: String) -> Bool { attachments.box(blockID)?.model.isVacant == true }
+    override func growAttachments(_ progress: (CFTimeInterval) -> CGFloat) -> Bool { attachments.grow(progress) }
+    override func growthEased(since start: CFTimeInterval) -> CGFloat { NativeAgentMotion.eased(since: start) }
+    override var turning: (blockID: String, byTop: Bool)? { attachments.turning.map { ($0.blockID, $0.byTop) } }
     override func forgetAttachments(_ blockIDs: Set<String>) { attachments.forget(blockIDs) }
-    override func sentCarried(_ messageIDs: Set<String>) {
-        appModel?.chatSent[sessionID]?.removeAll { request in request.messageID.map { messageIDs.contains($0) } == true }
+    override func setAsideAttachments(_ blockIDs: Set<String>) { attachments.setAside(blockIDs) }
+    override func sentStand(_ messageIDs: Set<String>) {
+        Task { [weak appModel] in appModel?.sentStands(messageIDs) }
     }
-    override func placeHosted(_ frames: [String: CGRect]) { attachments.place(frames, in: textView, below: turnLineHost) }
+    override func placeHosted(_ frames: [String: CGRect], quotes: [String: QuoteHeader]) {
+        attachments.place(frames, in: textView, below: turnLineHost)
+        placeQuotes(quotes, in: textView, below: turnLineHost)
+    }
 
-    override func acknowledge(_ receipt: TranscriptReaderReceipt) {
-        send(.transcriptReceipt(reader: readerID, receipt: receipt.face))
+    override func copyQuote(_ text: String) {
+        showToast(MacClipboard.copy(text) ? "Copied" : MacClipboard.copyFailure)
     }
+
+    override func didReveal(row: String) { print?.revealed(row: row) }
 
     override func pressIssue(_ issue: String?) { model.pressIssue = issue }
-    override func scriptFailed(issue: String, cause: String) {
+    override func stepFailed(issue: String, cause: String) {
         model.pressIssue = issue
         cancelHistoryCommands()
     }
 
-    override func didAcceptScript(_ packet: TranscriptPressEdits) {
-        completeDocument = packet.complete
-        pageRows = packet.pageRows
-        if requestedPage != pageRows || completeDocument { requestedPage = nil }
+    override func didTake(_ step: TranscriptPressStep) {
+        completeDocument = step.complete
+        pageRows = step.pageRows
         model.waitingForScript = false
     }
 
-    override func didApplyScript(_ packet: TranscriptPressEdits) {
-        if packet.issue == nil, model.commandOperation == "openTranscriptReader" { model.commandIssue = nil }
-        if hasMoreLayout, !following, !pendingOpen, packet.edits.first?.start == 0 {
+    override func didLay(_ step: TranscriptPressStep) {
+        judgeHand(after: step)
+        readOpenWords(changedBy: step)
+        if hasMoreLayout, !following, !pendingOpen, step.edits.first?.start == 0 {
             moving { layout.textViewportLayoutController.layoutViewport() }
             keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {}
         }
-        if completeDocument, let asked = pendingReveal, !shown.blocks.contains(where: { $0.messageID == asked.message }) {
-            revealMissing()
-        }
         revealIfAsked()
         restorePlace()
+        reachUnread()
         drawSent(appModel?.chatSent[sessionID] ?? [])
-        if packet.issue != nil {
+        if step.issue != nil {
             cancelHistoryCommands()
         } else {
             if pageRows != nil || completeDocument {
@@ -683,17 +702,25 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
                 openingActions.removeAll()
                 for action in actions { action() }
             }
+            if isDrawnWhole, !missesStart {
+                let actions = startActions
+                startActions.removeAll()
+                for action in actions { action() }
+            }
             if completeDocument {
                 let actions = completeActions
                 completeActions.removeAll()
                 for action in actions { action() }
-            } else {
-                let nearTop = !following && !draggingScroller && !historyHeightOwed && readingTop <= clip.bounds.height
-                if hasPendingDocumentCommand || pendingReveal != nil || shown.blocks.isEmpty || nearTop { requestEarlier() }
+            } else if hasPendingDocumentCommand {
+                reachAll()
+            } else if shown.blocks.isEmpty || !following && !historyHeightOwed {
+                fillNear()
             }
-            model.waitingForCompleteDocument = hasPendingDocumentCommand || pendingReveal != nil
+            model.waitingForCompleteDocument = asksForHistory
         }
+        if !step.edits.isEmpty { handle?.find.refresh() }
         didMove()
+        releaseOpening()
     }
 
 
@@ -704,7 +731,7 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
         keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {
             change()
             containerWidth = width
-            attachments.follow(columnWidth: replyWidth)
+            attachments.follow(columnWidth: replyWidth, dragged: live)
             if let band { refit(band) }
             layoutOffset = 0
         }
@@ -733,6 +760,7 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
 
     private func settleWidth() {
         widthRestyleOwed = false
+        attachments.dragEnded()
         continueDocumentLayout()
         restyleForWidth()
     }
@@ -754,20 +782,20 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     }
 
     private func requestRestyle() {
-        guard readerRequested else { return }
+        guard let print else { return }
         if widthRestyleOwed, !scrollView.inLiveResize { return settleWidth() }
         guard Double(scale) != lastGeometry?.scale else { return }
         let next = geometry
         guard next.viewportHeight.isFinite, next.viewportHeight > 0 else { return }
         lastGeometry = next
-        send(.resizeTranscriptReader(next))
+        print.resize(next)
     }
 
     private func setInsets(top: CGFloat, bottom: CGFloat) {
-        let insets = scrollView.contentInsets
-        guard insets.top != top || insets.bottom != bottom else { return }
+        let insets = scrollView.contentInsets, room = finding.room
+        guard insets.top != top + room || insets.bottom != bottom else { return }
         keepingPlace(editStart: lengths.count, removed: 0, inserted: 0) {
-            scrollView.contentInsets = NSEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
+            scrollView.contentInsets = NSEdgeInsets(top: top + room, left: 0, bottom: bottom, right: 0)
             scrollView.updateFade()
         }
     }
@@ -782,50 +810,19 @@ final class TranscriptDocumentController: TranscriptReaderCore, NSTextViewDelega
     }
 
 
-    override var revealsAtOnce: Bool { quiet || reduceMotion || !pageVisible || textView.window == nil }
+    override var revealsAtOnce: Bool { quiet || reduceMotion || !isDrawn }
 
     override func displayLink(target: Any, selector: Selector) -> CADisplayLink? {
         textView.displayLink(target: target, selector: selector)
     }
 
-    override func applyReveal(including previousReveal: [String] = []) {
-        let changes = revealChanges(including: previousReveal)
-        guard let first = changes.first else { return }
-        moving {
-            let origin = clip.bounds.origin
-            splice(changes, coalesced: true)
-            guard !pendingOpen else { return }
-            if following && !liveScrolling {
-                landAtEnd()
-            } else {
-                layOutDocument(fromBlock: first.position)
-                sizeViewToEnd()
-                if clip.bounds.origin != origin { scroll(toOriginY: origin.y) }
-            }
-        }
-        continueDocumentLayout()
-        if pendingOpen { open() }
-        didMove()
+    override var revealBottom: CGFloat? {
+        guard handle?.above.isAbove != true else { return nil }
+        return turnLineRide?.lowerBound ?? readingBottom - floatingLift
     }
 
-    func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
-        guard let group = TranscriptFoldLink.group(link) else { return false }
-        setFold(group, open: !folds.openFolds.contains(group))
-        return true
-    }
-
-    override func foldWillToggle(rows: [String], open: Bool) {
-        send(.setTranscriptFold(reader: readerID, rows: rows, expanded: open))
-    }
-
-    func textView(_ textView: NSTextView, writingToolsIgnoredRangesInEnclosingRange enclosingRange: NSRange) -> [NSValue] {
-        let range = NSIntersectionRange(enclosingRange, NSRange(location: 0, length: storage.length))
-        let prose: Set<String> = [TranscriptParagraph.user.rawValue, TranscriptParagraph.reply.rawValue, TranscriptParagraph.heading.rawValue,
-                                  TranscriptParagraph.quote.rawValue, TranscriptParagraph.listItem.rawValue]
-        var ignored: [NSValue] = []
-        storage.enumerateAttribute(TranscriptKey.kind, in: range) { value, run, _ in
-            if let kind = value as? String, !prose.contains(kind) { ignored.append(NSValue(range: run)) }
-        }
-        return ignored
+    override func foldWillToggle(_ group: String, open: Bool) {
+        FaceLinkLog.moves(.fold)
+        if open { attachments.readAgain(group) }
     }
 }

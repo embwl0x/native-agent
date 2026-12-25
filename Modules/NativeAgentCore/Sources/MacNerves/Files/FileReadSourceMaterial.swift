@@ -1,11 +1,20 @@
 import Foundation
+import NativeAgentShared
+import UniformTypeIdentifiers
 // Blueprint: | `FileReadSourceMaterial.swift` | Classify readable native source material and binary descriptors |
 
 public enum FileReadSourceMaterial {
     public static func nativeReadSupported(path: String) -> Bool {
         let path = (path as NSString).expandingTildeInPath
         let url = URL(fileURLWithPath: path)
-        return url.pathExtension.lowercased() == "pdf" || VerifiedImageRead.isImagePath(url) || !isBinary(path: path)
+        return kind(of: url) != nil || !isBinary(path: path)
+    }
+
+    static func kind(of file: URL) -> ThingShape.Kind? {
+        if let kind = ThingShape.Kind(type: file.pathExtension) { return kind }
+        guard let type = UTType(filenameExtension: file.pathExtension), type.conforms(to: .movie) || type.conforms(to: .video),
+              isBinary(path: file.path) else { return nil }
+        return .movie
     }
     public static func isBinary(path: String) -> Bool {
         let path = (path as NSString).expandingTildeInPath

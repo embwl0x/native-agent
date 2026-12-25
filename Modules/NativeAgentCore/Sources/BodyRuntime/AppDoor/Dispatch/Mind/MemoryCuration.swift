@@ -99,7 +99,7 @@ public struct MemoryCuration: Sendable {
             "execution": .string("not_run"), "effects": .string("none")])
     }
 
-    public func listMemories(input: [String: JSONValue], surface: String, persona: String?) async throws -> JSONValue {
+    public func listMemories(input: [String: JSONValue], surface: String, persona: String?, reach: Reach) async throws -> JSONValue {
         if let value = input["after_id"], value != .null {
             guard case .string(let raw) = value, !raw.isEmpty, raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else {
                 return Self.curationRefusal("after_id must be a nonempty current string. Omit after_id to start a fresh page.")
@@ -108,8 +108,9 @@ public struct MemoryCuration: Sendable {
         if let value = input["pinned"], value != .null, value.boolValue == nil {
             return Self.curationRefusal("pinned must be true or false; omit it to list pinned and unpinned memories together.")
         }
+        let includeRoots = input["include_roots"]?.boolValue == true
         let offset = max(0, curationInt(input, "offset") ?? 0)
-        let limit = min(100, max(1, curationInt(input, "limit") ?? 50))
+        let limit = reach.rows(curationInt(input, "limit"), usual: 50, most: 100)
         let sorts = ListSort.values.joined(separator: " or ")
         let sortValue = input["sort"] ?? .null
         guard let sort = sortValue == .null ? ListSort.newestFirst
@@ -150,61 +151,38 @@ public struct MemoryCuration: Sendable {
         }
         let page = listing.records
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, page.map(\.extras))
-        let rows: [JSONValue] = page.map { record in
-            var row: [String: JSONValue] = [
-                "id": .string(record.id),
-                "text": .string(record.text),
-                "created_at": .string(record.createdAt),
-            ]
-            row.merge(MemoryDataProvenance.fields(in: record.extras, trust: trust)) { _, value in value }
-            row["roots"] = MemoryDataProvenance.rootsJSON(record.extras, trust: trust)
-            if let kind = record.memoryKind { row["kind"] = .string(kind) }
-            if let warning = MemorySenseProvenance.warning(in: record.extras) {
-                row["sense_warning"] = .string(warning)
-            }
-            if case .object(let metadata)? = record.extras, let versions = metadata["sense_versions"] {
-                row["sense_versions"] = versions
-            }
-            if let status = record.status { row["status"] = .string(status) }
-            if let source = record.sourceRunId { row["source"] = .string(source) }
-            if record.pinned == true { row["pinned"] = .bool(true) }
+        var spent = 0
+        let rows: [MemoryEntry] = try reach.told(page, spent: &spent) { record in
+            var row = MemoryEntry(record, trust: trust, includeRoots: includeRoots)
+            row.text = record.text
+            row.source = record.sourceRunId
+            if record.pinned == true { row.pinned = true }
             if status == .archived {
                 let corrected = MemoryLifecycle.normalized(record.lifecycle) == MemoryLifecycle.corrected
-                row["status"] = .string(corrected ? MemoryLifecycle.corrected : "archived")
-                if case .object(let meta)? = record.extras {
-                    if case .string(let v)? = meta["superseded_by"] {
-                        row["replaced_by"] = .string(v)
-                        row["superseded_by"] = .string(v)
-                    }
-                    if case .string(let v)? = meta["correction_reason"] { row["archived_because"] = .string(v) }
-                }
-                if let at = record.updatedAt { row["archived_at"] = .string(at) }
+                row.memoryStatus = corrected ? MemoryLifecycle.corrected : record.hasEnded() ? "ended" : "archived"
+                if record.hasEnded() { row.ended = record.validTo }
+                row.replacedBy = record.extras?.objectValue?["superseded_by"]?.stringValue
+                row.archivedBecause = record.extras?.objectValue?["correction_reason"]?.stringValue
+                row.archivedAt = record.updatedAt
             }
-            return .object(row)
+            return row
         }
-        let next = listing.nextOffset
-        var out: [String: JSONValue] = [
-            "status": .string("ok"),
-            "sort": .string(sort.rawValue),
-            "memories": .array(rows),
-            "count": .int(Int64(rows.count)),
-            "offset": .int(Int64(next - rows.count)),
-            "total": .int(Int64(listing.total)),
-            "has_more": .bool(next < listing.total),
-            "remaining": .int(Int64(max(0, listing.total - next))),
-        ]
-        if next < listing.total { out["next_offset"] = .int(Int64(next)) }
-        if let last = page.last, next < listing.total {
-            let after = JSONValue.string(Self.curationCursor(sort: sort, createdAt: last.createdAt, id: last.id))
-            out["next_after_id"] = after
+        let next = listing.nextOffset - (page.count - rows.count)
+        var out = MemoryListAnswer(memories: rows, count: rows.count, total: listing.total, hasMore: next < listing.total,
+            remaining: max(0, listing.total - next), offset: next - rows.count)
+        if next < listing.total { out.nextOffset = next }
+        if let last = page.prefix(rows.count).last, next < listing.total {
+            let after = Self.curationCursor(sort: sort, createdAt: last.createdAt, id: last.id)
+            out.nextAfterId = after
             var args: [String: JSONValue] = [
-                "after_id": after, "sort": .string(sort.rawValue), "status": .string(status.rawValue), "limit": .int(Int64(limit)),
+                "after_id": .string(after), "sort": .string(sort.rawValue), "status": .string(status.rawValue), "limit": .int(Int64(limit)),
             ]
+            if includeRoots { args["include_roots"] = .bool(true) }
             args["kind"] = kind.map(JSONValue.string)
             args["pinned"] = pinned.map(JSONValue.bool)
-            out["next_call"] = .object(["tool": .string("app"), "input": .object(["action": .string("memory.list"), "args": .object(args)])])
+            out.nextCall = DoorCall("memory.list", args)
         }
-        return .object(out)
+        return try out.answer(status: "ok")
     }
 
     func rewriteTarget(input: [String: JSONValue], surface: String, persona: String?, turn: Turn) async throws
@@ -261,13 +239,13 @@ public struct MemoryCuration: Sendable {
                 code: "memory_disclosure_denied", status: .refused,
                 instruction: "Leave this record unchanged; do not bypass its disclosure policy.", recovery: .terminal)
         }
-        if restore, !MemoryStorage.isRecoverable(row) {
-            throw ToolFailureError("This memory is not archived, corrected or graduated; there is nothing to restore.", effects: .none,
+        if restore, !MemoryStorage.isRecoverable(row), MemoryEnding.broke(in: row.extras) == nil {
+            throw ToolFailureError("This memory is not archived, corrected, graduated, ended or broken; there is nothing to restore.", effects: .none,
                 nextCall: ToolFailureError.call("app", ["action": .string("memory.list"), "args": .object(["status": .string("archived")])]),
                 code: "memory_restore_ineligible", status: .refused,
                 instruction: "Choose a recoverable memory from memory.list status archived.", recovery: .inspect)
         }
-        if pinned == true, let refusal = UserMDGenerator.pinFailure(kind: row.memoryKind) {
+        if pinned == true, let refusal = UserPicture.pinFailure(kind: row.memoryKind) {
             throw refusal
         }
         let tellers = try PeerDataTaintDispatcher.memoryTellers("rewrite_memory", input: input, surface: surface, turn: turn,
@@ -320,28 +298,10 @@ public struct MemoryCuration: Sendable {
             }
             if text == nil { update["text"] = .string(row.text) }
         }
+        let updated: MemoryRecord, changed: Bool
         do {
-            let (updated, changed) = try await memoryV2.updateMemory(id: row.id, update: .object(update), restating: roots,
+            (updated, changed) = try await memoryV2.updateMemory(id: row.id, update: .object(update), restating: roots,
                 reviewedRestore: restore && text == nil ? row : nil, context: context)
-            let resultTrust = MemoryDataProvenance.reading(dataRoot: dataRoot, [updated.extras])
-            var result: [String: JSONValue] = [
-                "status": .string("ok"),
-                "changed": .bool(changed),
-                "effects": .string(changed ? "occurred" : "none"),
-                "id": .string(updated.id),
-                "text": .string(updated.text),
-                "pinned": .bool(updated.pinned == true),
-                "memory_status": .string(updated.status ?? "active"),
-                "since": MemoryDataProvenance.firstKnown(updated.extras, trust: resultTrust).map(JSONValue.string) ?? .null,
-                "provenance": .string(MemoryDataProvenance.lead(updated.extras, trust: resultTrust)),
-                "roots": MemoryDataProvenance.rootsJSON(updated.extras, trust: resultTrust),
-            ]
-            if topics != nil {
-                result["context_topics"] = updated.extras?.objectValue?["context_topics"] ?? .array([])
-            }
-            if !changed { result["note"] = .string(Self.unchangedNote(updated.extras, restated: roots != nil, trust: resultTrust)) }
-            result.merge(MemoryDataProvenance.fields(in: updated.extras, trust: resultTrust)) { _, value in value }
-            return .object(result)
         } catch MemoryV2Error.recordNotFound {
             return ChatToolOutcome.failure(error: ToolFailureError(
                 "The memory disappeared before the rewrite.", effects: .none,
@@ -350,5 +310,15 @@ public struct MemoryCuration: Sendable {
         } catch {
             return ToolDispatcher.memoryFailure(error)
         }
+        let resultTrust = MemoryDataProvenance.reading(dataRoot: dataRoot, [updated.extras])
+        var entry = MemoryEntry(updated, trust: resultTrust)
+        entry.text = updated.text
+        entry.changed = changed
+        entry.pinned = updated.pinned == true
+        entry.memoryStatus = updated.status ?? "active"
+        entry.since = MemoryDataProvenance.firstKnown(updated.extras, trust: resultTrust)
+        if topics != nil { entry.contextTopics = JSONValue.trimmedStringArray(updated.extras?.objectValue?["context_topics"]) }
+        if !changed { entry.note = Self.unchangedNote(updated.extras, restated: roots != nil, trust: resultTrust) }
+        return try entry.answer(status: "ok", ["effects": .string(changed ? "occurred" : "none")])
     }
 }

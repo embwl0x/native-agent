@@ -119,38 +119,26 @@ extension KnowledgeGraphIndexer {
         knownAgents: [String: String],
         primaryUserName: String
     ) throws -> OrphanScan {
-        let rows = try Row.fetchAll(
-            db,
-            sql: """
-                SELECT id, content, valid_from, valid_to
-                FROM memories
-                WHERE status = 'active'
-                  AND TRIM(COALESCE(content, '')) <> ''
-                  AND lower(COALESCE(NULLIF(TRIM(lifecycle), ''), 'confirmed'))
-                        NOT IN \(MemoryLifecycle.recallExcludedSQL)
-                  AND json_extract(metadata_json, '$.admission_pending') IS NOT 1
-                """
-        )
+        let rows = try Row.fetchCursor(db, sql: KnowledgeGraphMemoryFact.query())
         let scanTime = Date()
         var temporallyExcluded = Set<String>()
-        let support = try rows.compactMap { row -> (id: String, content: String)? in
+        var liveIDs = Set<String>(), liveKeys = Set<String>()
+        let matchers = Self.nameMatchers(people: knownPeople, agents: knownAgents)
+        while let row = try rows.next() {
             let id = try row.decode(String.self, forColumn: "id").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard try KnowledgeGraphMemoryFact.isTemporallyEligible(id: id, validFrom: row.decode(String?.self, forColumn: "valid_from"),
-                validTo: row.decode(String?.self, forColumn: "valid_to"), at: scanTime) else {
+            guard let fact = try KnowledgeGraphMemoryFact(row: row, at: scanTime) else {
                 temporallyExcluded.insert(id)
-                return nil
+                continue
             }
-            let content = try row.decode(String.self, forColumn: "content").trimmingCharacters(in: .whitespacesAndNewlines)
-            return content.isEmpty ? nil : (id, content)
-        }
-        let liveIDs = Set(support.map(\.id).filter { !$0.isEmpty })
-        var liveKeys = Set<String>()
-        for entities in Self.extractCorpus(support.map { $0.content }, knownPeople: knownPeople, knownAgents: knownAgents) {
-            for entity in entities {
+            let content = fact.content
+            guard !content.isEmpty, !id.isEmpty else { continue }
+            liveIDs.insert(id)
+            let entities = Self.namesIn(content, spellings: fact.spellings, knownPeople: knownPeople, knownAgents: knownAgents, matchers: matchers)
+            for entity in entities where entity.aliases.isEmpty {
                 liveKeys.insert("\(entity.type.lowercased())|\(entity.name.lowercased())")
             }
         }
-        if !support.isEmpty { liveKeys.insert("person|\(primaryUserName.lowercased())") }
+        if !liveIDs.isEmpty { liveKeys.insert("person|\(primaryUserName.lowercased())") }
 
         let idxRows = try Row.fetchAll(
             db, sql: "SELECT memory_id FROM kg_memory_index"
@@ -177,7 +165,7 @@ extension KnowledgeGraphIndexer {
             guard case .string(let lastID)? = meta["last_memory_id"],
                   !lastID.isEmpty else { continue }
             if liveIDs.contains(lastID) { continue }
-            if liveKeys.contains("\(type.lowercased())|\(name.lowercased())") { continue }
+            if !id.hasPrefix(Self.memoryPersonIDPrefix), liveKeys.contains("\(type.lowercased())|\(name.lowercased())") { continue }
             let mentions: Int = {
                 if let mc: Int64 = r["mention_count"] { return Int(mc) }
                 return 0

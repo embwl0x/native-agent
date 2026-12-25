@@ -5,7 +5,7 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `MacControl+SemanticLook.swift` | Admit a semantic look, rooted at a window named by its title when asked, and carry its anchored window through perception and rendering; a four-verb look names the app's other titled windows; its read ends by its operation's deadline; a windowless background app (the Dock, Control Center) is pointed to the whole-desktop picture |
+// Blueprint: | `MacControl+SemanticLook.swift` | Admit a semantic look, rooted at a window named by its title when asked, and carry its anchored window through perception and rendering; a four-verb look names the app's other titled windows; a window that is minimized, hidden or on another Space is said to be, never read as no window; its read ends by its operation's deadline; the Dock is answered with its items by name, another windowless background app (Control Center) with the whole-desktop picture |
 
 extension MacControl {
     func handleLook(_ body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacControlResult {
@@ -32,7 +32,7 @@ extension MacControl {
         let read = looking.read
         let minimized = looking.minimized
         guard let read, !minimized else {
-            return lookWithoutWindow(looking, context: context)
+            return lookWithoutWindow(looking, titled: body["window"]?.trimmedString, context: context)
         }
         let perception = perceiveLook(looking, read: read, body: body, context: context)
         return renderLook(looking, read: read, perception: perception, body: body, capturedFrame: &capturedFrame, context: context)
@@ -187,45 +187,38 @@ extension MacControl {
             anchorPid = continuation.app?.processIdentifier
             anchoredApp = continuation.app
         }
-        var anchorWindow = continuation?.window
-        if continuation == nil, let title = body["window"]?.stringValue, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let bound = context.seat == nil ? nil : context.actWindow
+        var anchorWindow = bound ?? continuation?.window
+        if let title = body["window"]?.stringValue, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let owner = anchorPid ?? accessibilitySource(context: context).frontmostApp()?.processIdentifier
             guard let ownerPid = owner, let root = accessibilitySource(context: context).windowRoot(pid: ownerPid, titled: title, context: context),
                   let attributes = accessibilitySource(context: context).attributes(of: root, context: context) else {
                 return .done((namedWindowMissing(title, pid: owner, started: started, context: context), nil))
             }
-            anchorWindow = MacAXWindowIdentity(pid: ownerPid, index: nil, role: attributes.role, subrole: attributes.subrole,
+            let selected = MacAXWindowIdentity(pid: ownerPid, index: nil, role: attributes.role, subrole: attributes.subrole,
                 title: attributes.title, frame: attributes.frame, attributeGaps: attributes.attributeGaps)
                 .retainingWindow(root, in: accessibilitySource(context: context), context: context)
+            if let anchorWindow, anchorWindow.nativeWindow != selected.nativeWindow || !anchorWindow.holds(selected.document) {
+                return .done((injectionRefusal(action: "look", error: "continuation_target_mismatch", status: 409), nil))
+            }
+            anchorWindow = selected
         }
         let anchored = anchorPid != nil || anchorWindow != nil
         let observedFront = anchored ? nil : accessibilitySource(context: context).frontmostApp()
         let pid = anchorPid ?? anchorWindow?.pid ?? observedFront?.processIdentifier
         let carried = context.capture?.walked.flatMap { observed -> (read: MacAXRead, seam: [String: JSONValue])? in
-            guard continuation == nil, body["section"] == nil, body["window"] == nil, body["app_map"] == .bool(true), grade == "look",
+            guard anchorWindow == nil, body["section"] == nil, body["window"] == nil, body["app_map"] == .bool(true), grade == "look",
                   let pid,
                   observed.read.app?.processIdentifier == pid, let window = accessibilitySource(context: context).windowRoot(pid: pid, context: context),
                   accessibilitySource(context: context).sameElement(window, observed.read.root) else { return nil }
             return observed
         }
-        if carried == nil { context.capture?.walked = nil }
-        func snapshot(_ context: MacOperationContext) async -> (read: MacAXRead?, seam: [String: JSONValue], anchor: MacAnchoredRead?) {
-            await lookSnapshot(
-                limits: limits,
-                scope: scope,
-                pid: pid,
-                anchored: anchored,
-                anchorWindow: anchorWindow,
-                completeWindow: body["app_map"] == .bool(true) && grade == "look",
-                section: body["section"]?.stringValue
-            , context: context)
-        }
-        var snapshotted: (read: MacAXRead?, seam: [String: JSONValue], anchor: MacAnchoredRead?) = if let carried {
+        if let carried { context.capture?.root = carried.read.windowIdentity?.nativeWindow } else { context.capture?.walked = nil }
+        let snapshotted: (read: MacAXRead?, seam: [String: JSONValue], anchor: MacAnchoredRead?) = if let carried {
             (carried.read, carried.seam, nil)
-        } else { await snapshot(context) }
-        if let pid, case .rendererUnavailable(let reason)? = snapshotted.anchor, let retry = context.actReadRetry?.take(reason, context: context) {
-            if let refusal = await macAdmissionRefusal(pid: pid, action: "look", reading: true, context: retry) { return .done((refusal, nil)) }
-            snapshotted = await snapshot(retry)
+        } else {
+            await lookSnapshot(limits: limits, scope: scope, pid: pid, anchored: anchored, anchorWindow: anchorWindow,
+                completeWindow: body["app_map"] == .bool(true) && grade == "look", section: body["section"]?.stringValue, context: context)
         }
         var read = snapshotted.read
         var seam = snapshotted.seam
@@ -250,12 +243,8 @@ extension MacControl {
             guard anchoredApp != nil else { return read == nil ? observedFront?.toJSON() ?? .null : .null }
             guard let front = accessibilitySource(context: context).frontmostApp(),
                   case .object(var object) = front.toJSON() else { return .null }
-            do {
-                let snapshot = try foregroundSnapshot(front, context: context)
-                context.capture?.foreground = snapshot
-                object["window"] = snapshot?.window?.toJSON()
-            } catch {
-                object["window_capture_error"] = .string(error.localizedDescription)
+            if !PersonOnlyWindows.isOwnProcess(front.processIdentifier) {
+                object["window"] = accessibilityActSource(context: context).focusedWindow(pid: front.processIdentifier, context: context)?.identity.toJSON()
             }
             return .object(object)
         }()
@@ -270,35 +259,38 @@ extension MacControl {
             .filter { window in read.map { !source.sameElement(window.ref, $0) } ?? true }
             .compactMap(\.identity.title)
             .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-            .map { title -> String in
-                if case .string(let shown) = MacScreenViewTextRedaction.redactedLegendString(title, valueChars: MacAXLimits.hardValueChars) {
-                    return shown
-                }
-                return "(a protected title)"
-            }
+            .map(Self.shownTitle)
     }
     private func namedWindowMissing(_ title: String, pid: Int32?, started: Date, context: MacOperationContext) -> MacControlResult {
         let name = pid.flatMap { accessibilitySource(context: context).appInfo(pid: $0)?.name } ?? "The app"
         let titles = pid.map { shownWindowTitles(pid: $0, context: context) } ?? []
         let named = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if titles.filter({ $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(named) == .orderedSame }).count > 1 {
+            return MacControlResult(ok: false, action: "look", output: .object([
+                "error": .string("window_ambiguous"), "status": .string("window_ambiguous"),
+                "windows": .array(titles.map(JSONValue.string)),
+                "message": .string("I found several windows titled \"\(named)\" in \(name). Nothing was sent.")
+            ]), error: "window_ambiguous", durationMs: Int(now().timeIntervalSince(started) * 1000))
+        }
+        if let away = pid.flatMap(MacWindowStanding.unread), away.titles.contains(where: {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(named) == .orderedSame
+        }) {
+            return MacControlResult(ok: false, action: "look", output: .object([
+                "error": .string("window_other_space"), "status": .string("window_other_space"), "window": .string(named),
+                "window_state": .string(away.place.rawValue),
+                "message": .string("\(name)'s window \"\(named)\" is on another Space, and cannot be read from this one. Nothing was moved. "
+                    + "mac.go name:\"\(name)\" front:true goes to \(name)'s Space."),
+            ]), error: "window_other_space", durationMs: Int(now().timeIntervalSince(started) * 1000))
+        }
         return MacControlResult(ok: false, action: "look", output: .object([
             "error": .string("window_not_found"), "status": .string("window_not_found"),
             "window": .string(named), "windows": .array(titles.map(JSONValue.string)),
-            "message": .string("\(name) has no single on-screen window titled \"\(named)\". "
-                + (titles.isEmpty ? "It has no titled on-screen window." : "Its on-screen windows: " + titles.joined(separator: ", ") + ".")
+            "message": .string("\(name) has no single window titled \"\(named)\". "
+                + (titles.isEmpty ? "It has no titled window." : "Its windows: " + titles.joined(separator: ", ") + ".")
                 + " Nothing was read."),
         ]), error: "window_not_found", durationMs: Int(now().timeIntervalSince(started) * 1000))
     }
-    func foregroundSnapshot(_ app: MacAXAppInfo, context: MacOperationContext) throws -> MacForegroundSnapshot? {
-        let pid = app.processIdentifier
-        if PersonOnlyWindows.isOwnProcess(pid) { return MacForegroundSnapshot(app: app, window: nil) }
-        let source = accessibilityActSource(context: context)
-        if let window = source.focusedWindow(pid: pid, context: context) {
-            return MacForegroundSnapshot(app: app, window: window.identity)
-        }
-        return try source.windows(pid: pid, context: context).isEmpty ? MacForegroundSnapshot(app: app, window: nil) : nil
-    }
-    private func lookWithoutWindow(_ looking: MacLookCapture, context: MacOperationContext) -> (MacControlResult, MacLookFrame?) {
+    private func lookWithoutWindow(_ looking: MacLookCapture, titled: String?, context: MacOperationContext) -> (MacControlResult, MacLookFrame?) {
         let started = looking.started
         let grade = looking.grade
         let anchoredApp = looking.anchoredApp
@@ -335,9 +327,11 @@ extension MacControl {
             let name = anchoredApp?.name ?? read?.app?.name ?? "The app"
             output["requested_app"] = .string(name)
             output["frontmost_app"] = frontmostAppJSON
+            output["window_state"] = .string(MacWindowStanding.Place.minimized.rawValue)
+            let back = titled.map { "\(name)'s window \"\($0)\" is minimized, so it was not read. Pressing its title in \(name)'s Window menu brings it back. " }
+                ?? "\(name)'s window is minimized, so it was not read. mac.go name:\"\(name)\" front:true brings it back when the task authorizes bringing it forward. "
             output["message"] = .string(
-                "\(name)'s window is minimized. go name:\"\(name)\" front:true brings it back when the task authorizes bringing it forward. "
-                + "Its menu bar still works: mac.act app:\"\(name)\" target:\"File > New\" makes a new window."
+                back + "Its menu bar still works: mac.act app:\"\(name)\" target:\"File > New\" makes a new window."
             )
         } else if anchoredApp == nil, frontmostAppJSON != .null {
             output["frontmost_app"] = frontmostAppJSON
@@ -354,18 +348,24 @@ extension MacControl {
             let running = accessibilitySource(context: context).runningApps().contains { $0.processIdentifier == anchoredApp.processIdentifier }
             output["running"] = .bool(running)
             if running { output["windows"] = .int(0) }
+            let away = running ? MacWindowStanding.unread(pid: anchoredApp.processIdentifier) : nil
+            output["window_state"] = away.map { .string($0.place.rawValue) }
+            let reading = running ? Self.awayWords(away, app: anchoredApp.name) ?? "\(anchoredApp.name) is running with no readable window. "
+                : "\(anchoredApp.name) is no longer running. "
             let menuReading = running ? menuBarReading(pid: anchoredApp.processIdentifier, context: context) : nil
             let menus = menuReading.map { MacMenuBar.topLevelNames($0.items) } ?? []
             if let menuReading { output["menu_coverage"] = MacMenuBar.json(menuReading, statesKnown: false, depth: 1) }
             if !menus.isEmpty { output["menus"] = .array(menus.map(JSONValue.string)) }
+            let surface = !running ? "" : anchoredApp.bundleIdentifier == MacDockItems.bundleIdentifier
+                ? MacDockItems.spoken(context: context) + " "
+                : NSRunningApplication(processIdentifier: anchoredApp.processIdentifier)?.activationPolicy == .regular ? ""
+                : "What it shows (a menu-bar icon, a panel) is on a whole-desktop picture: take mac.screen pixels:true "
+                    + "with nothing named and act at its point. "
             output["message"] = .string(
-                (running ? "\(anchoredApp.name) is running with no readable window. " : "\(anchoredApp.name) is no longer running. ")
+                reading
                 + (menuReading?.unavailable.map { "Its menu bar is unavailable: \($0). " }
                    ?? (menus.isEmpty ? "" : "Its observed menu bar: " + menus.joined(separator: " · ") + ". "))
-                + (running && NSRunningApplication(processIdentifier: anchoredApp.processIdentifier)?.activationPolicy != .regular
-                    ? "What it shows (a Dock item, a menu-bar icon, a panel) is on a whole-desktop picture: take mac.screen pixels:true "
-                        + "with nothing named and act at its point. " : "")
-                + "Nothing was opened."
+                + surface + "Nothing was opened."
                 + (running ? " " + MacAppActGate.actingLine(name: anchoredApp.name, bundleIdentifier: anchoredApp.bundleIdentifier,
                     pid: anchoredApp.processIdentifier) : "")
             )
@@ -378,6 +378,18 @@ extension MacControl {
             error: emptyObservation ? nil : status,
             durationMs: Int(now().timeIntervalSince(started) * 1000)
         ), nil)
+    }
+    private static func awayWords(_ away: (place: MacWindowStanding.Place, titles: [String])?, app: String) -> String? {
+        guard let away else { return nil }
+        let forward = "mac.go name:\"\(app)\" front:true"
+        guard away.place == .otherSpace else { return "\(app) is hidden and shows no window to read while it is. \(forward) shows it. " }
+        let titles = away.titles.map(shownTitle)
+        return "\(app)'s windows are on another Space and cannot be read from this one"
+            + (titles.isEmpty ? "" : ": " + titles.joined(separator: ", ")) + ". \(forward) goes there. "
+    }
+    private static func shownTitle(_ title: String) -> String {
+        if case .string(let shown) = MacScreenViewTextRedaction.redactedLegendString(title, valueChars: MacAXLimits.hardValueChars) { return shown }
+        return "(a protected title)"
     }
     private func perceiveLook(_ looking: MacLookCapture, read: MacAXRead, body: [String: JSONValue], context: MacOperationContext) -> MacLookPerception {
         let grade = looking.grade
@@ -413,7 +425,7 @@ extension MacControl {
         }() : nil
         let material = needsMaterial ? accessibility.map { ["accessibility": JSONValue.object($0)] } : nil
         let windowKind = fourVerbs
-            ? MacAppMaps.windowKind(role: read.windowIdentity?.role, subrole: read.windowIdentity?.subrole)
+            ? MacKnownControl.windowKind(role: read.windowIdentity?.role, subrole: read.windowIdentity?.subrole)
             : nil
         let capturedAt = now()
         if let capture = context.capture {
@@ -423,6 +435,7 @@ extension MacControl {
                     return (node.path, MacFourVerbs.NativeTarget(identity: .init(element: element), frame: frame,
                         role: node.attributes.role, label: node.attributes.title, selected: node.attributes.selected))
                 }, uniquingKeysWith: { first, _ in first })
+                capture.page = MacWindowPage(read, source: source)
             }
             let generation = MacAttentionSessionStore.shared.handoffGeneration
             capture.observation = MacSightCaptureBinding.Observation(capturedAt: capturedAt,
@@ -430,10 +443,11 @@ extension MacControl {
                 handoffGeneration: generation)
         }
         let frameId = context.capture?.frameID ?? UUID().uuidString
-        context.readContent?.record(.string(frameId), content: .string("<frame>"))
-        context.readContent?.depend(on: .object([
-            "app": read.app?.toJSON() ?? .null, "window": read.windowIdentity?.toJSON() ?? .null,
-        ]))
+        let dependency = JSONValue.object(["app": read.app?.toJSON() ?? .null, "window": read.windowIdentity?.toJSON() ?? .null])
+        context.recording { [readContent = context.readContent] in
+            readContent?.record(.string(frameId), content: .string("<frame>"))
+            readContent?.depend(on: dependency)
+        }
         if fourVerbs, let capture = context.appCapture, let bundle = read.app?.bundleIdentifier, var tree = accessibility {
             tree["seam"] = .object(seam)
             tree["frame_id"] = .string(frameId)
@@ -441,7 +455,8 @@ extension MacControl {
             tree["affordances"] = .array(percept.affordances.map { $0.toJSON() })
             tree["window_identity"] = read.windowIdentity?.toJSON()
             tree["renderer_wait_note"] = seam["renderer_wait_note"]
-            capture.record(bundleID: bundle, tree: .object(tree))
+            let seen = JSONValue.object(tree)
+            context.recording { capture.record(bundleID: bundle, tree: seen) }
         }
         looking.seam = seam
         return MacLookPerception(percept: percept, fourVerbs: fourVerbs, redactedNodes: redactedNodes, material: material,
@@ -461,7 +476,6 @@ extension MacControl {
         let capturedAt = perception.capturedAt
         let frameId = perception.frameId
         let nativePage: NativePage?
-        let nativePageJSON: JSONValue?
         let nativePageBlocks: JSONValue?
         let unreadableEditorCount: Int
         let menuReading = fourVerbs ? read.app.map { menuBarReading(pid: $0.processIdentifier, context: context) } : nil
@@ -474,24 +488,23 @@ extension MacControl {
                     settableAttributes: { node in node.element.map { accessibilitySource(context: context).settableAttributes(of: $0, context: context) }
                         ?? [] })
                 nativePage = compilation.page
-                nativePageJSON = try JSONValue.parse(JSONEncoder().encode(compilation.page))
                 nativePageBlocks = compilation.blocks
                 unreadableEditorCount = compilation.unreadableEditorCount
-            } else { nativePage = nil; nativePageJSON = nil; nativePageBlocks = nil; unreadableEditorCount = 0 }
+            } else { nativePage = nil; nativePageBlocks = nil; unreadableEditorCount = 0 }
         } catch {
             return (MacControlResult(ok: false, action: "look",
                 output: .object(["message": .string("The native screen page could not be compiled: \(error.localizedDescription)")]),
                 error: "screen_page_unavailable", durationMs: Int(now().timeIntervalSince(started) * 1000)), nil)
         }
         let captureStamp = JSONValue.string(NativeTimestampFormat.plainZulu(capturedAt))
-        var envelope = lookEnvelope(looking, read: read, perception: perception, captureStamp: captureStamp, nativePageJSON: nativePageJSON,
+        var envelope = lookEnvelope(looking, read: read, perception: perception, captureStamp: captureStamp,
             nativePageBlocks: nativePageBlocks, context: context)
         if unreadableEditorCount > 0 { envelope["unreadable_editor_count"] = .int(Int64(unreadableEditorCount)) }
         if menuReading?.incomplete == true { envelope["menu_incomplete"] = .bool(true) }
         let rendering: JSONValue?
         do {
             rendering = grade == "look"
-                ? try percept.lookJSON(byteBudget: fourVerbs ? 1 << 30 : MacPerceptionCompiler.lookByteBudget,
+                ? try percept.lookJSON(byteBudget: fourVerbs ? nil : MacPerceptionCompiler.lookByteBudget,
                     envelope: { envelope.merging($0) { _, look in look } })
                 : nil
         } catch {
@@ -527,9 +540,9 @@ extension MacControl {
             ),
             completeWindow: fourVerbs
         )
-        if let bundle = read.app?.bundleIdentifier {
-            context.appCapture?.augment(bundleID: bundle,
-                fields: ["affordances": output["affordances"] ?? .array([])])
+        if let bundle = read.app?.bundleIdentifier, let retained = context.appCapture {
+            let affordances = output["affordances"] ?? .array([])
+            context.recording { retained.augment(bundleID: bundle, fields: ["affordances": affordances]) }
         }
         if fourVerbs { context.capture?.percept = percept; context.capture?.window = read.windowIdentity }
         guard let observedApp = read.app,
@@ -548,7 +561,7 @@ extension MacControl {
         ), capturedFrame)
     }
     private func lookEnvelope(
-        _ looking: MacLookCapture, read: MacAXRead, perception: MacLookPerception, captureStamp: JSONValue, nativePageJSON: JSONValue?,
+        _ looking: MacLookCapture, read: MacAXRead, perception: MacLookPerception, captureStamp: JSONValue,
         nativePageBlocks: JSONValue?, context: MacOperationContext
     ) -> [String: JSONValue] {
         let grade = looking.grade
@@ -561,8 +574,10 @@ extension MacControl {
         let material = perception.material
         let windowKind = perception.windowKind
         let frameId = perception.frameId
-        context.readContent?.record(.object(["frame_id": .string(frameId), "captured_at": captureStamp]),
-            content: .object(["frame_id": .string(frameId)]))
+        context.recording { [readContent = context.readContent] in
+            readContent?.record(.object(["frame_id": .string(frameId), "captured_at": captureStamp]),
+                content: .object(["frame_id": .string(frameId)]))
+        }
         var output: [String: JSONValue] = [
             "trusted": .bool(true),
             "grade": .string(grade),
@@ -597,7 +612,6 @@ extension MacControl {
             for (key, value) in material { output[key] = value }
         }
         if let windowKind { output["window_kind"] = .string(windowKind) }
-        if let nativePageJSON { output["native_page"] = nativePageJSON }
         if let nativePageBlocks { output["native_page_blocks"] = nativePageBlocks }
         if grade == "glance" {
             output["glance"] = .string(percept.glanceLine())

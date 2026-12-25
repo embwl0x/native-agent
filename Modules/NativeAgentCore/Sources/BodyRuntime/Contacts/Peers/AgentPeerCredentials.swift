@@ -4,7 +4,8 @@ import Foundation
 import NativeAgentCore
 import Security
 import PersistenceCore
-// Blueprint: | `AgentPeerCredentials.swift` | Checked peer credential lookup, readiness and dedicated credential binding. |
+import Synchronization
+// Blueprint: | `AgentPeerCredentials.swift` | Checked peer credential lookup, readiness and dedicated credential binding. A pass over the contacts asks the Keychain once when each key was saved and reads only a key saved since the one in hand |
 
 
 public enum AgentPeerCredentials {
@@ -12,8 +13,10 @@ public enum AgentPeerCredentials {
         Contact credential is unresolved. agent.connect repairs a confirmed missing key; resolve Keychain access errors before reconnecting.
         """
 
+    private static let inHand = Mutex<[String: (saved: Date, token: String)]>([:])
+
     public static func resolve(_ token: String, peers: [AgentPeerContact],
-                               readCredential: (String) throws -> String? = { try read(peerID: $0) }) -> AgentPeerContact? {
+                               readCredential: (String) throws -> String? = standing()) -> AgentPeerContact? {
         guard AgentPeerHTTP.validToken(token) else { return nil }
         return resolve(token, reads: credentialReads(peers, readCredential: readCredential))
     }
@@ -24,7 +27,7 @@ public enum AgentPeerCredentials {
     }
 
     public static func credentialReads(_ peers: [AgentPeerContact],
-                                       readCredential: (String) throws -> String? = { try read(peerID: $0) }) -> [CredentialRead] {
+                                       readCredential: (String) throws -> String? = standing()) -> [CredentialRead] {
         peers.filter { $0.credentialKey == AgentPeerContact.credentialKey(for: $0.id) }.map { peer in
             let result: Result<String?, ToolFailureError>
             do {
@@ -134,10 +137,37 @@ public enum AgentPeerCredentials {
     public static func read(peerID: String) throws -> String? {
         try readToken(peerID: peerID, service: service)
     }
+    public static func standing() -> (String) throws -> String? {
+        let asked = Date(), saved = Result { try savedDates() }
+        return { id in
+            guard let account = try query(peerID: id)[kSecAttrAccount as String] as? String else { throw CredentialError.invalidPeer.failure }
+            guard let date = try saved.get()[account] else { return nil }
+            if let held = inHand.withLock({ $0[account] }), held.saved == date { return held.token }
+            guard let token = try read(peerID: id) else { return nil }
+            if asked.timeIntervalSince(date) > 2 { inHand.withLock { $0[account] = (date, token) } }
+            return token
+        }
+    }
+
+    private static func savedDates() throws -> [String: Date] {
+        let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: try service,
+            kSecMatchLimit as String: kSecMatchLimitAll, kSecReturnAttributes as String: true,
+            kSecUseAuthenticationUI as String: kSecUseAuthenticationUIFail]
+        var item: CFTypeRef?
+        let status = unsafe SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecItemNotFound { return [:] }
+        guard status == errSecSuccess else { throw CredentialError.unavailable(status).failure }
+        guard let rows = item as? [[String: Any]] else { throw CredentialError.unavailable(errSecDecode).failure }
+        return Dictionary(rows.compactMap { row in
+            (row[kSecAttrAccount as String] as? String).map { ($0, row[kSecAttrModificationDate as String] as? Date ?? .distantFuture) }
+        }, uniquingKeysWith: { _, _ in .distantFuture })
+    }
+
     public static func write(_ token: String, peerID: String) throws {
         let query = try query(peerID: peerID)
         guard AgentPeerHTTP.validToken(token) else { throw CredentialError.invalidToken.failure }
         try upsert(Data(token.utf8), query: query)
+        Fault.moved(.contacts)
     }
     public static func writeSecret(_ data: Data, account: String) throws {
         try upsert(data, query: secretQuery(account))
@@ -189,5 +219,6 @@ public enum AgentPeerCredentials {
     public static func delete(peerID: String) throws {
         let status = SecItemDelete(try query(peerID: peerID) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw CredentialError.unavailable(status).failure }
+        Fault.moved(.contacts)
     }
 }

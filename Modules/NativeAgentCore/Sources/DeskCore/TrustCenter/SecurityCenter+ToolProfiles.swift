@@ -2,7 +2,7 @@ import SenseCore
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `SecurityCenter+ToolProfiles.swift` | Read checked security profiles for native and authored tools |
+// Blueprint: | `SecurityCenter+ToolProfiles.swift` | Read checked security profiles for native and authored tools, and for a press on a page by what it sets off |
 
 extension SecurityCenter {
     struct ToolProfile: Sendable {
@@ -34,6 +34,10 @@ extension SecurityCenter {
             return ToolProfile(capabilities: effects, toolClass: PermissionLaw.effectClass(effects))
         }
         let name = ToolNameAliases.canonical(tool)
+        if let press = PagePress(tool: name, input: input) {
+            return ToolProfile(capabilities: press.does.capabilities.union([.browserInteraction, .toolCall]),
+                               toolClass: PermissionLaw.effectClass(press.does.capabilities))
+        }
         let schema = AppActionBinding.declaredSchema(name)
             ?? connectorActionIDs.first(where: { $0.value == tool }).flatMap { AppActionBinding.declaredSchema($0.key) }
         let binding: AppActionBinding? = if tool == "app" { try AppActionBinding.action(input: input, turn: turn) }

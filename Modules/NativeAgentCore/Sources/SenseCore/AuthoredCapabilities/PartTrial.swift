@@ -13,19 +13,25 @@ public enum PartTrial {
         public var rounds: [Int: Int]
         public var heals: Int
         public private(set) var accountingGap: String?
-        fileprivate var operation: Operation?
+        package private(set) var refused = 0
+        var inputs: [Work: Sample] = [:]
+        var byInput = false
 
         public init(uses: Int, targetMisses: Int, surprises: Int, rounds: [Int: Int] = [:], heals: Int = 0) {
             (self.uses, self.targetMisses, self.surprises, self.rounds, self.heals) = (uses, targetMisses, surprises, rounds, heals)
         }
 
-        public init(record: JSONValue?, heals: Int = 0) {
+        public init(record: JSONValue?, file: AbilityStore.File? = nil, heals: Int = 0) {
             guard let record else { self.init(uses: 0, targetMisses: 0, surprises: 0, heals: heals); return }
             do {
                 let fields = try AbilityStore.accountingObject(record, field: "trial_tally")
                 let counts = try AbilityStore.tallyCounters(fields, at: "trial_tally")
+                let samples: [Work: Sample]? = try file.flatMap { file in
+                    file.kind == .part ? try Sample.read(fields, file: file, rounds: counts.rounds) : nil
+                }
                 self.init(uses: counts.uses, targetMisses: counts.misses, surprises: counts.surprises, rounds: counts.rounds, heals: heals)
-                operation = Operation(fields, uses: counts.uses, rounds: counts.rounds)
+                refused = fields["refused"]?.exactIntegerValue ?? 0
+                if let samples { byInput = true; inputs = samples }
             } catch {
                 self.init(uses: 0, targetMisses: 0, surprises: 0, heals: heals)
                 accountingGap = error.localizedDescription
@@ -59,39 +65,10 @@ public enum PartTrial {
             var total = 0
             for (round, count) in rounds {
                 let (next, overflow) = total.addingReportingOverflow(count)
-                guard round >= 0, count >= 0, !overflow, next <= uses else { return false }
+                guard round >= 0, count >= 0, !overflow else { return false }
                 total = next
             }
             return true
-        }
-    }
-
-    fileprivate struct Operation: Sendable, Equatable {
-        let digest: String
-        let turns: Int
-        let measuredRounds: Int
-        let asked: Int
-
-        init?(_ fields: [String: JSONValue], uses: Int, rounds: [Int: Int]) {
-            guard uses > 0, fields["ok"]?.exactIntegerValue == uses,
-                  let operations = fields["operations"]?.objectValue, operations.count == 1,
-                  let (digest, value) = operations.first, let operation = value.objectValue,
-                  operation["completed"]?.exactIntegerValue == uses,
-                  let asked = (operation["asked_judgment"] ?? .int(0)).exactIntegerValue, (0...uses).contains(asked),
-                  let scope = operation["scope"], scope.objectValue?["calls"]?.arrayValue != nil,
-                  scope.objectValue?["input_digest"]?.nonblankString != nil,
-                  (try? scope.serializedSHA256()) == digest else { return nil }
-            var remaining = uses, turns = 0
-            for (round, count) in rounds where count > 0 {
-                guard round > 0, count <= remaining / round else { return nil }
-                remaining -= round * count
-                turns += count
-            }
-            guard turns >= PartTrial.minimumTurns else { return nil }
-            self.digest = digest
-            self.turns = turns
-            self.measuredRounds = uses - remaining
-            self.asked = asked
         }
     }
 
@@ -102,6 +79,9 @@ public enum PartTrial {
     }
 
     public struct Effort: Sendable, Equatable {
+        package let digest: String
+        package let keptMean: Double
+        package let trialMean: Double
         public let atMostRounds: Int
         public let keptTurns: Int
         public let trialTurns: Int
@@ -118,46 +98,105 @@ public enum PartTrial {
         public let cost: Reading?
         public let effort: Effort?
         public let heals: Int
+
+        package var grounds: String? {
+            switch outcome {
+            case .kept: nil
+            case .setAside:
+                [surprise?.clears == true ? "surprise" : nil, cost?.clears == true ? "cost" : nil, heals > 0 ? "heals:\(heals)" : nil]
+                    .compactMap { $0 }.joined(separator: ",")
+            case .open: effort?.fewerRounds == true ? "effort" : nil
+            }
+        }
     }
 
     public static func verdict(trial: Tally, kept: Tally, clearWindow: Bool = true) -> Verdict {
         guard trial.valid, kept.valid, kept.uses > 0 else {
             return Verdict(outcome: .open, m0: nil, target: nil, surprise: nil, cost: nil, effort: nil, heals: trial.heals)
         }
-        let m0 = Double(kept.targetMisses) / Double(kept.uses)
-        let target = Reading(lower: Expectation.lowerBound(hits: trial.uses - trial.targetMisses, tries: trial.uses), bar: 1 - m0)
+        let pairs = matches(trial: trial, kept: kept)
+        let byInput = trial.byInput || kept.byInput
+        let target = improvement(trial: trial, kept: kept, pairs: pairs, byInput: byInput)
         let surprise = Reading(lower: Expectation.lowerBound(hits: trial.surprises, tries: trial.uses),
                                bar: upperBound(hits: kept.surprises, tries: kept.uses))
-        let cost = kept.meanRounds.flatMap { mean -> Reading? in
-            guard let own = kept.above(mean), let tried = trial.above(mean) else { return nil }
+        func cost(_ current: Tally, _ before: Tally) -> Reading? {
+            guard let mean = before.meanRounds, let own = before.above(mean), let tried = current.above(mean) else { return nil }
             return Reading(lower: Expectation.lowerBound(hits: tried.hits, tries: tried.tries), bar: upperBound(hits: own.hits, tries: own.tries))
         }
-        let worse = surprise.clears || cost?.clears == true || trial.heals > 0
-        let outcome: Verdict.Outcome = worse ? .setAside : target.clears ? .kept : .open
-        let effort = !worse && clearWindow ? effortReading(trial: trial, kept: kept) : nil
-        return Verdict(outcome: outcome, m0: m0, target: target, surprise: surprise, cost: cost, effort: effort, heals: trial.heals)
+        let costReading = byInput ? pairs.filter { $0.now.clean && $0.before.clean }.compactMap { cost($0.now.measured, $0.before.measured) }
+            .max { $0.lower - $0.bar < $1.lower - $1.bar } : cost(trial, kept)
+        let worse = surprise.clears || costReading?.clears == true || trial.heals > 0
+        let outcome: Verdict.Outcome = worse ? .setAside : target?.clears == true ? .kept : .open
+        let efforts: [Effort] = !worse && clearWindow && trial.surprises == 0 ? pairs.compactMap(effortReading) : []
+        let effort = efforts.first(where: \.fewerRounds) ?? efforts.first
+        return Verdict(outcome: outcome, m0: target.map { 1 - $0.bar }, target: target, surprise: surprise, cost: costReading, effort: effort, heals: trial.heals)
     }
 
-    private static func effortBaseline(_ kept: Tally) -> (operation: Operation, cutoff: Int, upper: Double)? {
-        guard let operation = kept.operation, operation.measuredRounds > operation.turns else { return nil }
-        let cutoff = (operation.measuredRounds - 1) / operation.turns
-        guard let above = kept.above(Double(cutoff)) else { return nil }
-        return (operation, cutoff, upperBound(hits: above.tries - above.hits, tries: above.tries))
+    private static func improvement(trial: Tally, kept: Tally, pairs: [Match], byInput: Bool) -> Reading? {
+        let baseline = 1 - Double(kept.targetMisses) / Double(kept.uses)
+        guard byInput else {
+            return Reading(lower: Expectation.lowerBound(hits: trial.uses - trial.targetMisses, tries: trial.uses), bar: baseline)
+        }
+        var completed = 0, attempts = 0, expectedFaults = 0.0
+        for pair in pairs where pair.before.faults > 0 || pair.before.completed > 0 {
+            completed += pair.now.completed
+            attempts += pair.now.total
+            expectedFaults += Double(pair.now.total) * (Double(pair.before.faults) / Double(pair.before.total))
+        }
+        guard attempts > 0 else { return nil }
+        let overall = Expectation.lowerBound(hits: trial.uses - trial.targetMisses, tries: trial.uses)
+        let matched = Expectation.lowerBound(hits: completed, tries: attempts)
+        return Reading(lower: min(overall, matched), bar: max(baseline, 1 - expectedFaults / Double(attempts)))
     }
 
-    private static func effortReading(trial: Tally, kept: Tally) -> Effort? {
-        guard trial.surprises == 0, let baseline = effortBaseline(kept), let operation = trial.operation,
-              operation.digest == baseline.operation.digest,
-              Double(operation.asked) / Double(trial.uses) <= Double(baseline.operation.asked) / Double(kept.uses),
-              let tried = trial.above(Double(baseline.cutoff)), let mean = trial.meanRounds, let prior = kept.meanRounds else { return nil }
+    package static func missing(trial: Tally, kept: Tally) -> String? {
+        guard trial.valid, kept.valid else { return "Its runs or the kept version's do not read, so nothing compares them." }
+        guard kept.uses > 0 else { return "No confirmed completion or fault to compare against. A refusal alone decides nothing." }
+        let reading = verdict(trial: trial, kept: kept)
+        guard reading.outcome == .open else { return nil }
+        if trial.byInput || kept.byInput {
+            guard let target = reading.target else { return "No matching run against a completion or fault on the same verb and input." }
+            return target.bar >= 1 ? "No fault to improve on for this work. Your judgment decides it."
+                : "Completions on matching inputs have yet to show fewer faults."
+        }
+        guard let enough = needed(m0: Double(kept.targetMisses) / Double(kept.uses)) else {
+            return kept.targetMisses > 0
+                ? "The kept version missed only \(kept.targetMisses) of \(kept.uses) runs, so no practical number of clean runs would show this one better: "
+                    + "your judgment decides it."
+                : "The kept version never missed in \(kept.uses) runs, so clean runs cannot show this one better: your judgment decides it."
+        }
+        return trial.targetMisses == 0 ? "\(max(1, enough - trial.uses)) more clean runs would show it better."
+            : "More clean runs: \(trial.targetMisses) of its \(trial.uses) missed so far."
+    }
+
+    private static func effortBaseline(_ kept: Sample) -> (turns: Int, cutoff: Int, upper: Double)? {
+        guard kept.clean else { return nil }
+        let turns = kept.rounds.values.reduce(0, +)
+        let measured = kept.rounds.reduce(0) { $0 + $1.key * $1.value }
+        guard turns >= minimumTurns, measured > turns else { return nil }
+        let cutoff = (measured - 1) / turns
+        guard let above = kept.measured.above(Double(cutoff)) else { return nil }
+        return (turns, cutoff, upperBound(hits: turns - above.hits, tries: turns))
+    }
+
+    private static func effortReading(_ pair: Match) -> Effort? {
+        let trial = pair.now, kept = pair.before
+        guard trial.clean, let baseline = effortBaseline(kept),
+              Double(trial.asked) / Double(trial.total) <= Double(kept.asked) / Double(kept.total),
+              let tried = trial.measured.above(Double(baseline.cutoff)), tried.tries >= minimumTurns,
+              let mean = trial.measured.meanRounds, let prior = kept.measured.meanRounds else { return nil }
         let share = Reading(lower: Expectation.lowerBound(hits: tried.tries - tried.hits, tries: tried.tries), bar: baseline.upper)
-        return Effort(atMostRounds: baseline.cutoff, keptTurns: baseline.operation.turns, trialTurns: tried.tries,
-                      share: share, fewerRounds: mean < prior && share.clears)
+        return Effort(digest: pair.work.digest, keptMean: prior, trialMean: mean, atMostRounds: baseline.cutoff,
+                      keptTurns: baseline.turns, trialTurns: tried.tries, share: share, fewerRounds: mean < prior && share.clears)
     }
 
-    public static func effortCandidate(kept: Tally) -> (measured: Int, needed: Int)? {
-        guard let baseline = effortBaseline(kept), let turns = needed(toClear: baseline.upper, limit: 10_000) else { return nil }
-        return (baseline.operation.turns, max(minimumTurns, turns))
+    public static func effortCandidate(kept: Tally) -> (measured: Int, needed: Int, mean: Double, uses: Int)? {
+        for sample in kept.inputs.values.sorted(by: { $0.run > $1.run }) {
+            guard let baseline = effortBaseline(sample), let turns = needed(toClear: baseline.upper, limit: 10_000),
+                  let mean = sample.measured.meanRounds else { continue }
+            return (baseline.turns, max(minimumTurns, turns), mean, sample.total)
+        }
+        return nil
     }
 
     public static func needed(m0: Double, limit: Int = 10_000) -> Int? {

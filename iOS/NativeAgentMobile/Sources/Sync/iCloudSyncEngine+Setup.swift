@@ -144,14 +144,10 @@ extension iCloudSyncEngine {
         lifecycleGeneration &+= 1
         availableSettingsFields = []
         workOverview = nil
-        snapshotReadRevisions.removeValue(forKey: "work_overview.json")
-        snapshotReadRevisions.removeValue(forKey: "telegram.json")
-        snapshotReadRevisions.removeValue(forKey: "organism_living_status.json")
         snapshotDir = nil
         helpersSnapshot = nil
         responsesDir = nil
         transactionDir = nil
-        isSetUp = false
         refreshInFlight = false
         refreshQueued = false
         cloudKitCatchUpIncomplete = false
@@ -174,16 +170,14 @@ extension iCloudSyncEngine {
                 for directory in [snapshots, responses, transactions] {
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
                 }
+                for name in NAMobileSnapshotGroup.retiredFilenames { try? FileManager.default.removeItem(at: snapshots.appendingPathComponent(name)) }
             }
-        } catch { isSetUp = false; syncError = error.localizedDescription; return }
+        } catch { syncError = error.localizedDescription; return }
         guard generation == lifecycleGeneration else { return }
         snapshotDir = snapshots
         responsesDir = responses
         transactionDir = transactions
-        isSetUp = true
         _ = await refreshSnapshotGroup(.core)
-        _ = await refreshSnapshotGroup(.chat)
-        _ = await refreshSnapshotGroup(.faces)
         pruneEphemeralDirectoriesIfDue()
         await settleUnobservedActionResponses()
     }
@@ -274,26 +268,26 @@ extension iCloudSyncEngine {
     }
 
     @discardableResult
-    func refreshSnapshotGroup(_ group: NAMobileSnapshotGroup, recovery: DeviceSyncRecovery = .init()) async -> Bool {
+    func refreshSnapshotGroup(_ group: NAMobileSnapshotGroup?, recovery: DeviceSyncRecovery = .init()) async -> Bool {
+        guard let group else {
+            if case .success = await iCloudBridge.shared.readConversation(toTheEnd: true) { return true }
+            return false
+        }
         await refreshSnapshotStaleness()
         switch group {
         case .core:
             return await refreshLightweightSnapshots()
         case .catalog:
             return await refreshCatalogSnapshot()
-        case .chat:
-            return await refreshChatTranscriptsSnapshot()
         case .desk:
             return await refreshDeskSnapshot()
         case .activity:
             return await refreshActivitySnapshot(recovery: recovery)
         case .work:
             return await refreshWorkActivitySnapshot()
-        case .faces:
-            return await refreshFacesSnapshot()
         case .advanced:
             let summaries = await refreshTurnSummariesSnapshot()
-            let runs = await refreshRunsSnapshot().outcome == .refreshed
+            let runs = await refreshRunsSnapshot()
             let helpers = await refreshHelpersSnapshot()
             let graph = await refreshKnowledgeGraphSnapshot()
             return summaries && runs && helpers && graph

@@ -103,8 +103,7 @@ extension WorkspacePage {
             let title = String((host + url.path).prefix(160))
             links.append(.init(title: title, content: .object(["kind": .string("link_in_document"), "url": .string(url.absoluteString)]), actions: [
                 .init(label: "Read source", action: .open(.record(tool: "read_page", input: ["url": .string(url.absoluteString)], title: title))),
-                .init(label: "Open in background browser", action: .perform(tool: "browser.chrome_navigate",
-                    input: ["url": .string(url.absoluteString)], title: title, textField: nil, isEffect: true))
+                AgentWorkspaceApps.website(url.absoluteString)
             ]))
             if links.count == 6 { break }
         }
@@ -165,7 +164,7 @@ extension WorkspacePage {
                 actions.append(button)
             }
             if let source = workspaceObject(row["source_message"]),
-               let button = workspaceReadButton(source["read"], label: "Open source conversation", title: title,
+               let button = workspaceReadButton(source["read_locator"], label: "Open source conversation", title: title,
                                                 expectedTool: "read_chat_message") {
                 actions.append(button)
             }

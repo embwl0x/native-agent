@@ -16,9 +16,5 @@ public extension LoopRunner {
     var waitingOn: String { "\(loopId) tick to return; cancel by switching the loop off or quitting NativeAgent" }
     var needsAgent: Bool { false }
 
-    func tick() async {
-        _ = await tickOutcome()
-    }
-
     func shutdown() async {}
 }

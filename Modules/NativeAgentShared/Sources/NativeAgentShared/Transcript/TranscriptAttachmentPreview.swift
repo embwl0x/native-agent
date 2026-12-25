@@ -8,8 +8,8 @@ public struct TranscriptAttachmentPreview: Codable, Hashable, Sendable {
     public let png: Data?
     public init(png: Data?) { self.png = png }
 
-    public static func thumbnail(from source: CGImageSource, maxDimension: Int) -> CGImage? {
-        CGImageSourceCreateThumbnailAtIndex(source, 0, [
+    public static func thumbnail(from source: CGImageSource, index: Int = 0, maxDimension: Int) -> CGImage? {
+        CGImageSourceCreateThumbnailAtIndex(source, index, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,

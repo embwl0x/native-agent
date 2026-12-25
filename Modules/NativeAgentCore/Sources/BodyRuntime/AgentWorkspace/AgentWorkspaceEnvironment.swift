@@ -73,7 +73,8 @@ package enum AgentWorkspaceEnvironment {
         if ["desk_note", "desk_set_status"].contains(tool), let handle = input["handle"] {
             return .record(tool: "desk_read", input: ["handle": handle], title: "Updated work")
         }
-        if tool == "messages.send", let thread = input["thread_id"] {
+        if tool == "messages.send", let given = input["thread_id"] {
+            let thread = given.objectValue?["thread_id"] ?? given
             return .record(tool: "messages.recent", input: ["thread_id": thread], title: "Messages conversation")
         }
         if tool == "mail.reply", let id = input["message_id"], let expected = input["expected_message_id"] {
@@ -108,6 +109,12 @@ package enum AgentWorkspaceEnvironment {
             let appRead = tool == "app" && input["action"] == nil && input["script"] == nil
             guard appRead || readTools.contains(tool) || isStatusReader(tool) else {
                 throw AgentWorkspaceFailure(message: "This item has no supported reader.")
+            }
+            if (tool == "mail.recent" || tool == "mail.search"), input["message_id"] == nil,
+               input["limit"] == nil || (input["limit"]?.strictInt ?? 0) > AgentScreen.textPageSize {
+                var page = input
+                page["limit"] = .int(Int64(AgentScreen.textPageSize))
+                return try await perform(tool, page)
             }
             return tool == "chat_conversations" ? try await HumanConversationRead.read(workspace: workspace, input, dataRoot: dataRoot)
                 : try await perform(tool, input)
@@ -203,7 +210,7 @@ package enum AgentWorkspaceEnvironment {
                 }
             }
             if tool.hasPrefix("browser.chrome_"), case .object(let receipt) = value,
-               receipt["tabClosed"] != .bool(true), case .int(let tab)? = receipt["tabId"] {
+               receipt["tab_closed"] != .bool(true), case .int(let tab)? = receipt["tab_id"] {
                 projection.actions.insert(.init(label: "Read this browser page", action: .open(.record(tool: "browser.chrome_snapshot",
                     input: ["tab_id": .int(tab)], title: "Browser page"))), at: 0)
             }

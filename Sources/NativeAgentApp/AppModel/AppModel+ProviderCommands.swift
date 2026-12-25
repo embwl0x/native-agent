@@ -5,30 +5,15 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
-import WidgetKit
 import AppIntents
 import Observation
 import MindCore
 import SenseCore
 import DeskCore
-// Blueprint: | `AppModel+ProviderCommands.swift` | `AppModel`: checked provider reads, chat-brain saves and disconnect outcomes |
+// Blueprint: | `AppModel+ProviderCommands.swift` | `AppModel`: chat-brain saves and disconnect outcomes |
 
 @MainActor
 extension AppModel {
-
-    var providerReadiness: ProviderSettingsFace.Readiness {
-        face.slot(.settings).select("providers.readiness", as: SettingsFace.self) { $0?.providers.readiness } ?? .loading
-    }
-
-
-    func missingProviderChatGuidance() -> String? {
-        guard providerReadiness == .needsConnection else { return nil }
-        return """
-        No AI provider is connected yet, so I can't reply.
-
-        Use Open Providers below to connect one.
-        """
-    }
 
     @discardableResult
     func enqueueChatBrainDefaultsSave(_ choice: ProviderTurnChoice? = nil) -> UInt64? {

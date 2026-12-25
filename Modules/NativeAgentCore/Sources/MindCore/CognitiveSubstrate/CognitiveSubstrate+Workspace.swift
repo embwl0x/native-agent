@@ -22,19 +22,21 @@ extension CognitiveSubstrate {
         )
     }
 
-    public func frozenRead(at fixedAt: Date) -> CognitiveFrozenRead {
+    public func frozenRead(at fixedAt: Date, forReply: Bool = false) -> CognitiveFrozenRead {
         let frozenConfiguration = configuration
         let frozenDynamics = dynamics
-        let fixedAffect = projectedAffect(at: fixedAt, dynamics: frozenDynamics)
-        let fixedMood = derivedMood(at: fixedAt, dynamics: frozenDynamics, affect: fixedAffect)
+        let feel = !forReply || frozenConfiguration.replyFeelings
+        let fixedAffect = feel ? projectedAffect(at: fixedAt, dynamics: frozenDynamics) : CognitiveAffectState()
+        let fixedMood = feel ? derivedMood(at: fixedAt, dynamics: frozenDynamics, affect: fixedAffect)
+            : CognitiveMoodReading(valence: 0, basis: 0)
         let frozenSoundLandingScores = soundLandingScoreSnapshot()
         let frozenPresentationState = capsulePresentationState
         let frozenSuppressions = associationSuppressions
         var copiedField = field
         let settledNodes = frozenConfiguration.enabled
             ? copiedField.snapshot(at: fixedAt, configuration: frozenConfiguration) : []
-        let associations = frozenConfiguration.enabled
-            ? copiedField.associationEdges(at: fixedAt, configuration: frozenConfiguration) : (edges: [], missingEndpointCount: 0)
+        let associations = frozenConfiguration.enabled && !forReply
+            ? copiedField.associationEdges() : (edges: [], missingEndpointCount: 0)
         let snapshot = CognitiveSubstrateSnapshot(
             generatedAt: fixedAt,
             enabled: frozenConfiguration.enabled,
@@ -62,7 +64,6 @@ extension CognitiveSubstrate {
             soundLandingScores: frozenSoundLandingScores,
             capsulePresentationState: frozenPresentationState,
             associationSuppressions: frozenSuppressions,
-            trustedPeerIds: nil,
             mindEpoch: mindEpoch,
             cares: Array(cares.values),
             carePersonAliases: carePersonAliases,
@@ -83,8 +84,9 @@ extension CognitiveSubstrate {
         mood: CognitiveMoodReading,
         affect currentAffect: CognitiveAffectState
     ) -> CognitiveWorkspaceSnapshot {
-        let scored = nodes.filter { workspaceEligible($0) }.map { node in
-            (
+        let scored = nodes.compactMap { node -> (node: CognitiveNode, score: Double)? in
+            guard workspaceEligible(node) else { return nil }
+            return (
                 node: node,
                 score: workspaceScore(
                     for: node,
@@ -168,10 +170,10 @@ extension CognitiveSubstrate {
             if let nodeSessionId, !nodeSessionId.isEmpty, nodeSessionId != currentSessionId {
                 return true
             }
-            return verificationNodeExpired(node, currentSessionId: currentSessionId, at: now)
+            return now.timeIntervalSince(node.lastActivatedAt) >= Self.verificationWorkspaceMaxAge
         }
         if evicted > 0 {
-            verificationNodeMayExist = field.containsNode { $0.turnKind == .verification }
+            verificationNodeMayExist = field.peekNodes().contains { $0.turnKind == .verification }
         }
         return evicted
     }
@@ -230,22 +232,6 @@ extension CognitiveSubstrate {
             "provisional runtime state to read",
         ]
         return markers.contains { haystack.contains($0) }
-    }
-
-    private func verificationNodeExpired(
-        _ node: CognitiveNode,
-        currentSessionId: String?,
-        at now: Date
-    ) -> Bool {
-        if let currentSessionId,
-           let nodeSessionId = node.sessionId,
-           !currentSessionId.isEmpty,
-           !nodeSessionId.isEmpty,
-           nodeSessionId != currentSessionId {
-            return true
-        }
-        let age = max(0, now.timeIntervalSince(node.lastActivatedAt))
-        return age >= Self.verificationWorkspaceMaxAge
     }
 
     func workspaceScore(

@@ -246,7 +246,7 @@ public enum MacScreenLock {
                     try Task.checkCancellation()
                     guard driver.allowsEmission(context: context) else { throw takeover }
                     guard !driver.yieldsToPerson(context: context) else { throw personActive() }
-                    MacPersonInput.notePostedHIDEvent()
+                    MacPersonInput.notePosted(addressed: false)
                     move.post(tap: .cghidEventTap)
                     driver.notePostedEvent(turn: turn)
                     mouseEvents += 1
@@ -258,7 +258,7 @@ public enum MacScreenLock {
                     guard !driver.yieldsToPerson(context: context) else { throw personActive() }
                     for (key, down) in [(shiftDown, true), (shiftUp, false)] {
                         key.flags = down ? .maskShift : []
-                        MacPersonInput.notePostedHIDEvent()
+                        MacPersonInput.notePosted(addressed: false)
                         key.post(tap: .cghidEventTap)
                         driver.notePostedEvent(turn: turn)
                         keyEvents += 1

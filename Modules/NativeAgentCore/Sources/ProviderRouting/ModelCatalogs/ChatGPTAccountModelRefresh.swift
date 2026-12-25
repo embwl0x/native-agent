@@ -124,11 +124,8 @@ public actor ChatGPTAccountModelRefresh {
 
     private static func isCurrent(dataRoot: URL, authPath: URL, token: String) throws -> Bool {
         let url = cacheURL(dataRoot: dataRoot)
-        let bytes: Data
-        do { bytes = try Data(contentsOf: url) }
-        catch CocoaError.fileReadNoSuchFile { return false }
-        let cache = try JSONDecoder().decode(CodexAccountModelCatalog.Cache.self, from: bytes)
-        guard let account = cache.accountID,
+        guard let cache = CodexAccountModelCatalog.readCache(at: url),
+              let account = cache.accountID,
               cache.clientVersion == ChatGPTTransport.codexModelListVersion
                 || (cache.clientVersion == ChatGPTTransport.codexClientVersion && cache.fullListRefusal != nil),
               let saved = try FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date,
@@ -188,7 +185,7 @@ public actor ChatGPTAccountModelRefresh {
                 try Task.checkCancellation()
                 guard version == ChatGPTTransport.codexModelListVersion,
                       !(error is CancellationError), (error as? URLError)?.code != .cancelled else { throw error }
-                if let saved = CodexAccountModelCatalog.readCache(at: cacheURL(dataRoot: dataRoot), dataRoot: dataRoot),
+                if let saved = CodexAccountModelCatalog.readCache(at: cacheURL(dataRoot: dataRoot)),
                    saved.accountID == context.accountID, saved.clientVersion == ChatGPTTransport.codexModelListVersion { throw error }
                 try CredentialFileLock.withLock(authPath) {
                     let account = try ChatGPTTransport.storedAccountID(at: authPath, matchingAccessToken: context.accessToken)
@@ -214,7 +211,7 @@ public actor ChatGPTAccountModelRefresh {
                 guard account == context.accountID else {
                     throw OAuthRequestAccount.changed("openai_oauth_direct")
                 }
-                let previous = CodexAccountModelCatalog.readCache(at: url, dataRoot: dataRoot)
+                let previous = CodexAccountModelCatalog.readCache(at: url)
                 try DurableFiles.writeDataAtomicDurable(saved, to: url)
                 return previous
             }

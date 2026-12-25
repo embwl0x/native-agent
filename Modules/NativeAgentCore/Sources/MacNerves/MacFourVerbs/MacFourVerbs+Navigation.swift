@@ -1,12 +1,14 @@
 import AppKit
+import ApplicationServices
+import CoreFoundation
 import Foundation
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacFourVerbs+Navigation.swift` | `MacFourVerbs`: Launch Services recipient landing, an app or `.app` path bound to the process it opened; `openApplication`: go's application opening alone, for an act, verified landing or none; event-judged sight when arrival is unconfirmed; a file or web address lands only when its document arrives in the app that received it, its looks bound to that process, said apart from activation and the app's arrival, and an established window that exposes no address ends the wait at the first read |
+// Blueprint: | `MacFourVerbs+Navigation.swift` | `MacFourVerbs`: Launch Services recipient landing, named handler and foreground window evidence, an app or `.app` path bound to the process it opened, which has landed without a window when it has finished launching and its window list was read and is empty, with none on another Space; `openApplication`: go's application opening alone, for an act, always behind, verified landing or none; event-judged arrival, reading just the address while a document is pending, which also hears the app finish launching or quit; a file or web address lands only when its document arrives in the app that received it, its looks bound to that process, said apart from activation and the app's arrival, and an established window that exposes no address ends the wait at the first read |
 
 extension MacFourVerbs {
 
-    @concurrent public func go(_ name: String, front: Bool = false, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
+    @concurrent public func go(_ name: String, app: String? = nil, front: Bool = false, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return MacFourVerbsReply(ok: false, text: "No destination was supplied. Set name to an app, folder, file or link in mac.go.",
@@ -15,9 +17,13 @@ extension MacFourVerbs {
                         "instruction": .string("Supply the intended destination in mac.go args.name."),
                         "next_call": .object(["tool": .string("app"), "input": .object(["find": .string("mac.go")])])])])
         }
-        let front = front || PersonOnlyWindows.isShowing
-        let reply = await holdingActSerial(sent: nil, context: context) { context in
-            switch await self.openGoDestination(trimmed, front: front, placement: Self.goPlacement(front), turn: turn, context: context) {
+        let handler = app?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let handler, handler.isEmpty || Self.webURL(trimmed) == nil && Self.filePath(trimmed) == nil {
+            return MacFourVerbsReply(ok: false, text: "Give app with a file path or web URL in name.",
+                detail: ["error": .string("invalid_handler"), "effects": .string("none")])
+        }
+        let reply = await holdingActSerial(sent: nil, turn: turn, context: context) { context in
+            switch await self.openGoDestination(trimmed, handler: handler, front: front, placement: Self.goPlacement(front), turn: turn, context: context) {
             case .finished(let reply): return reply
             case .accepted(let destination):
                 let reply = await self.land(destination, trimmed: trimmed, front: front, turn: turn, context: context).reply
@@ -33,11 +39,10 @@ extension MacFourVerbs {
 
     @concurrent func openApplication(_ name: String, turn: Turn, context: MacOperationContext) async -> AppOpening {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let front = PersonOnlyWindows.isShowing
-        switch await openAppDestination(trimmed, front: front, placement: Self.goPlacement(front), turn: turn, context: context) {
+        switch await openAppDestination(trimmed, front: false, placement: Self.goPlacement(false), turn: turn, context: context) {
         case .finished(let reply): return (reply: reply, landed: nil)
         case .accepted(let destination):
-            let (reply, landing) = await land(destination, trimmed: trimmed, front: front, turn: turn, context: context)
+            let (reply, landing) = await land(destination, trimmed: trimmed, front: false, turn: turn, context: context)
             let output = Self.object(destination.result.output)
             let elsewhere: Bool
             if case .seen(let hit)? = landing { elsewhere = destination.landed(on: hit) == false } else { elsewhere = false }
@@ -54,13 +59,47 @@ extension MacFourVerbs {
 
     private func land(_ destination: GoDestination, trimmed: String, front: Bool, turn: Turn, context: MacOperationContext) async
         -> (reply: MacFourVerbsReply, landing: Sighted?) {
-        if let reply = prepareGoLanding(destination, trimmed: trimmed, front: front) { return (reply: reply, landing: nil) }
+        if let reply = prepareGoLanding(destination, front: front) { return (reply: reply, landing: nil) }
         let output = Self.object(destination.result.output)
         let landingPID = (output["process_identifier"]?.integerValue ?? output["pid"]?.integerValue).flatMap(Int32.init(exactly:))
         let landingSignals = MacWaitSignals(effects: effectObserverSource, activation: appActivationSource, pid: landingPID)
         defer { landingSignals.stop() }
         let landing = await observeGoLanding(destination, signals: landingSignals, turn: turn, context: context)
-        return (reply: goLandingReply(landing, destination: destination, trimmed: trimmed, front: front), landing: landing)
+        let reply = goLandingReply(landing, destination: destination, trimmed: trimmed, front: front)
+        guard front, reply.ok else { return (reply, landing) }
+        return (Self.foreground(reply, landing: landing, destination: destination, context: context), landing)
+    }
+
+    private static func foreground(_ reply: MacFourVerbsReply, landing: Sighted, destination: GoDestination,
+                                   context: MacOperationContext) -> MacFourVerbsReply {
+        var detail = reply.detail
+        let pid = destination.boundPid
+        let active = pid.flatMap { receiver in MacKeyFront.app().map { $0.pid == receiver } }
+        detail["activation_verified"] = active.map(JSONValue.bool) ?? .null
+        let state: String
+        if destination.isWindowless { state = "windowless" }
+        else if active == false { state = "behind" }
+        else if active == true, let pid, case .seen(let hit) = landing, hit.pid == pid,
+                let window = hit.window?.nativeWindow, hit.window?.pid == pid,
+                MacAXExecutionLane.sync({
+                    let app = AXUIElementCreateApplication(pid)
+                    guard let owner = try? MacCommandWindow.owner(of: app, context: context.with(\.evidence, nil)) else { return false }
+                    return CFEqual(owner, window.element)
+                }), let standing = MacWindowStanding.read(window, pid: pid, context: context) {
+            detail["window_state"] = .string(standing.place.rawValue)
+            if standing.place == .inView {
+                state = detail["verified"] == .bool(true) ? "visible" : "unconfirmed"
+            } else { state = standing.place.rawValue }
+        } else { state = "unconfirmed" }
+        detail["presentation"] = .string(state)
+        if state != "visible", detail["verified"] == .bool(true) {
+            detail["verified"] = .bool(false)
+            detail["verification"] = .string(MotorVerificationState.unverified.rawValue)
+            detail["verification_evidence"] = nil
+            detail["landing_reason"] = .string("I couldn't confirm the destination was in view (\(state)).")
+        }
+        let line = state == "visible" ? "In front on the Mac." : "I can't confirm it's in view (\(state))."
+        return MacFourVerbsReply(ok: reply.ok, text: line + " " + reply.text, detail: detail)
     }
 
     private enum GoOpening {
@@ -70,28 +109,27 @@ extension MacFourVerbs {
 
     private final class GoDestination {
         let result: MacControlResult
-        var moved: String
-        var landingApp: String?
+        let moved: String
+        let landingApp: String?
         let landedOnSelf: Bool
         let verificationDestination: String
-        let settlesAsynchronously: Bool
         let landingPid: Int32?
         let bundleURL: URL?
         let address: URL?
         let askedAt: Date
         let windowsBefore: Set<Int>
-        var opened = false
+        var opened: Bool { result.action == "open_target" }
         var arrival: DocumentArrival?
+        private(set) var isWindowless = false
 
         init(result: MacControlResult, moved: String, landingApp: String?, landedOnSelf: Bool,
-             verificationDestination: String, settlesAsynchronously: Bool, landingPid: Int32? = nil, bundleURL: URL? = nil,
+             verificationDestination: String, landingPid: Int32? = nil, bundleURL: URL? = nil,
              address: URL? = nil, askedAt: Date = Date(), windowsBefore: Set<Int> = []) {
             self.result = result
             self.moved = moved
             self.landingApp = landingApp
             self.landedOnSelf = landedOnSelf
             self.verificationDestination = verificationDestination
-            self.settlesAsynchronously = settlesAsynchronously
             self.landingPid = landingPid
             self.bundleURL = bundleURL
             self.address = address
@@ -109,44 +147,71 @@ extension MacFourVerbs {
             if address != nil { return arrival == .arrived && hit.pid != nil && hit.pid == receiverPid ? true : nil }
             guard let landingPid else { return MacFourVerbs.destination(verificationDestination, matches: hit) }
             guard hit.pid == landingPid, hit.window?.pid == landingPid else { return nil }
+            return runsAskedBundle(NSRunningApplication(processIdentifier: landingPid))
+        }
+
+        private func runsAskedBundle(_ app: NSRunningApplication?) -> Bool {
             guard let bundleURL else { return true }
-            let owner = NSRunningApplication(processIdentifier: landingPid)?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL
-            return owner == bundleURL.resolvingSymlinksInPath().standardizedFileURL
+            return app?.bundleURL?.resolvingSymlinksInPath().standardizedFileURL == bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        }
+
+        func readWindowless(_ landing: Sighted, context: MacOperationContext) {
+            isWindowless = false
+            guard address == nil, case .blind(let reply) = landing, MacFourVerbs.windowlessApp(reply.detail), reply.detail["window_state"] == nil,
+                  let landingPid, let app = NSRunningApplication(processIdentifier: landingPid), !app.isTerminated, app.isFinishedLaunching,
+                  runsAskedBundle(app), MacWindowSurface.listed(landingPid, context)?.isEmpty == true, let present = MacOwnWindows.present() else { return }
+            isWindowless = !present.contains { $0.value.pid == landingPid && MacWindowStanding.onAnotherSpace($0.key) != false }
+        }
+
+        var wasOnlyRunning: Bool {
+            let output = MacFourVerbs.object(result.output)
+            return output["launched"] == .bool(false) && output["activated"] == .bool(false)
         }
     }
 
     private func openGoDestination(
-        _ trimmed: String, front: Bool, placement: [String: JSONValue], turn: Turn, context: MacOperationContext
+        _ trimmed: String, handler: String?, front: Bool, placement: [String: JSONValue], turn: Turn, context: MacOperationContext
     ) async -> GoOpening {
-        func opening(_ url: URL) -> [String: JSONValue] { placement.merging(["url": .string(url.absoluteString)]) { _, new in new } }
-        let result: MacControlResult
-        let moved: String
-        let askedAt = Date()
-        let windowsBefore = Set(SystemMacVisualObstructionProbe.windows().map(\.number))
+        let url: URL
+        let name: String
         var address = Self.webURL(trimmed)
-        if let url = address ?? Self.settingsPaneURL(trimmed) {
-            do {
-                result = try await host.dispatch(action: "open_target", body: opening(url), turn: turn, context: context)
-            } catch {
-                return .finished(Self.unknownActionReply(error, operation: "opening \(trimmed)", app: nil))
-            }
-            moved = "The Mac accepted the request to open \(trimmed)."
-        } else if MacApplications.explicitApplicationURL(named: trimmed) == nil,
+        if let target = address ?? Self.settingsPaneURL(trimmed) {
+            url = target
+            name = trimmed
+        } else if handler != nil || MacApplications.explicitApplicationURL(named: trimmed) == nil,
                   let path = Self.filePath(trimmed) ?? namedLocationRoots.first(where: {
             $0.lastPathComponent.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
         }) {
-            do {
-                result = try await host.dispatch(action: "open_target", body: opening(path), turn: turn, context: context)
-            } catch {
-                return .finished(Self.unknownActionReply(error, operation: "opening \(path.path)", app: nil))
-            }
-            moved = "The Mac accepted the request to open \(path.path)."
+            url = path
+            name = path.path
             address = path
         } else {
             return await openAppDestination(trimmed, front: front, placement: placement, turn: turn, context: context)
         }
-        return .accepted(GoDestination(result: result, moved: moved, landingApp: nil, landedOnSelf: false,
-            verificationDestination: trimmed, settlesAsynchronously: true, address: address, askedAt: askedAt,
+        let result: MacControlResult
+        var body = placement
+        body["url"] = .string(url.absoluteString)
+        body["app"] = handler.map(JSONValue.string)
+        let windowsBefore = address == nil ? Set<Int>() : Set(SystemMacVisualObstructionProbe.windows().map(\.number))
+        let askedAt = Date()
+        do {
+            result = try await host.dispatch(action: "open_target", body: body, turn: turn, context: context)
+        } catch {
+            return .finished(Self.unanswered(error, opening: name, app: nil))
+        }
+        if let refusal = coveredGoRequest(result) { return .finished(refusal) }
+        guard result.ok else {
+            let output = Self.object(result.output)
+            let words = Self.string(output["message"]) ?? result.error ?? "I couldn't open \(name)."
+            let detail = Self.unlanded(Self.operationDetail(result), "I couldn't confirm the open request.")
+            return .finished(MacFourVerbsReply(ok: false, text: words, detail: detail))
+        }
+        let output = Self.object(result.output)
+        let app = Self.string(output["bundle_identifier"]) ?? Self.string(output["matched_name"])
+        let receiver = Self.string(output["matched_name"]) ?? app
+        let moved = "The Mac accepted the request to open \(name)." + (receiver.map { " The receiving app is \($0)." } ?? "")
+        return .accepted(GoDestination(result: result, moved: moved, landingApp: app, landedOnSelf: false,
+            verificationDestination: trimmed, address: address, askedAt: askedAt,
             windowsBefore: windowsBefore))
     }
 
@@ -158,13 +223,14 @@ extension MacFourVerbs {
             appResult = try await host.dispatch(
                 action: "focus_app", body: placement.merging(["app": .string(trimmed)]) { _, new in new }, turn: turn, context: context)
         } catch {
-            return .finished(Self.unknownActionReply(error, operation: "opening \(trimmed)", app: trimmed))
+            return .finished(Self.unanswered(error, opening: trimmed, app: trimmed))
         }
         if let refusal = coveredGoRequest(appResult) { return .finished(refusal) }
         guard appResult.ok else {
             if let message = appResult.error, let output = appResult.output.objectValue,
                output["effects"] == .string("occurred") || output["status"] == .string("timeout") {
-                return .finished(MacFourVerbsReply(ok: false, text: message, detail: Self.operationDetail(appResult)))
+                return .finished(MacFourVerbsReply(ok: false, text: message,
+                    detail: Self.unlanded(Self.operationDetail(appResult), "The app did not answer in time, so its landing was not seen.")))
             }
             return .finished(MacFourVerbsReply(ok: false,
                 text: """
@@ -176,11 +242,11 @@ extension MacFourVerbs {
         let out = Self.object(appResult.output)
         let destination = Self.string(out["bundle_identifier"]) ?? trimmed
         let landingPid = (out["process_identifier"]?.integerValue ?? out["pid"]?.integerValue).flatMap(Int32.init(exactly:))
-        let moved = front ? "Switched to \(trimmed)."
+        let moved = front ? "I asked to bring \(trimmed) forward."
             : out["launched"] == .bool(true) ? "Launched \(trimmed) without activating it."
             : "\(trimmed) is already running; its windows were left as they were."
         return .accepted(GoDestination(result: appResult, moved: moved, landingApp: destination,
-            landedOnSelf: PersonOnlyWindows.isOwnProcess(landingPid), verificationDestination: destination, settlesAsynchronously: true,
+            landedOnSelf: PersonOnlyWindows.isOwnProcess(landingPid), verificationDestination: destination,
             landingPid: landingPid, bundleURL: MacApplications.explicitApplicationURL(named: trimmed)))
     }
 
@@ -195,10 +261,10 @@ extension MacFourVerbs {
                                  detail: ["error": .string(code), "message": .string(why)])
     }
 
-    private func prepareGoLanding(_ destination: GoDestination, trimmed: String, front: Bool) -> MacFourVerbsReply? {
+    private func prepareGoLanding(_ destination: GoDestination, front: Bool) -> MacFourVerbsReply? {
         let result = destination.result
-        var landingApp = destination.landingApp
-        var moved = destination.moved
+        let landingApp = destination.landingApp
+        let moved = destination.moved
         guard !Task.isCancelled else {
             var detail = Self.operationDetail(result)
             detail["status"] = .string("cancelled")
@@ -206,39 +272,29 @@ extension MacFourVerbs {
             detail["effects"] = detail["effects"] ?? .string("unknown")
             detail["remedy"] = Self.inspectAppRemedy(landingApp,
                 instruction: "Waiting was cancelled after the open or focus request; inspect the receiving app before another action.")
+            detail = Self.unlanded(detail, "Waiting was cancelled after the request was sent, so the landing was not read.")
             return MacFourVerbsReply(ok: false,
                 text: """
-                    Waiting for the app was cancelled. The open or focus request may already have taken effect; inspect the receiving app before continuing.
+                    Waiting for the app was cancelled. The open or focus request may already have taken effect.
                     """, detail: detail)
         }
-        if let refusal = coveredGoRequest(result) { return refusal }
-        if result.action == "open_target" {
-            let output = Self.object(result.output)
-            if !result.ok, output["effects"] == .string("unknown") || output["timed_out"] == .bool(true),
-               let message = Self.string(output["message"] ?? output["detail"]) {
-                return MacFourVerbsReply(ok: false, text: message, detail: Self.operationDetail(result))
-            }
-            landingApp = Self.string(output["bundle_identifier"]) ?? Self.string(output["matched_name"])
-            if result.ok, let receiver = Self.string(output["matched_name"]) ?? landingApp {
-                moved += " The receiving app is \(receiver)."
-            }
-        }
-        let opened = result.action == "open_target" && result.ok
-        destination.landingApp = landingApp
-        destination.moved = moved
-        destination.opened = opened
         if destination.landedOnSelf {
             var detail = Self.operationDetail(result)
             detail["status"] = .string(front ? "focused" : "running")
+            if front {
+                detail["presentation"] = .string("unconfirmed")
+                detail["verification"] = .string(MotorVerificationState.unverified.rawValue)
+                detail["verified"] = .bool(false)
+            }
             detail["landing_read"] = .string("not read: this app's own window is never read; app (desk.read, mind.inner_state) shows its state")
+            detail = Self.unlanded(detail, "This app's own window is never read, so the landing was not seen.")
             return MacFourVerbsReply(ok: result.ok,
                 text: moved + " My own window is not read here; app (desk.read, mind.inner_state, agent.introspect) shows my own state.",
                 detail: detail)
         }
         if !front, landingApp == nil {
-            return MacFourVerbsReply(ok: result.ok, text: result.ok ? moved + " Nothing came to the front."
-                : "I couldn't complete the request to go to \(trimmed).",
-                detail: opened ? openedGoDetail(Self.operationDetail(result), front: front) : Self.operationDetail(result))
+            let detail = Self.unlanded(Self.operationDetail(result), "The Mac did not say which app received the request.")
+            return MacFourVerbsReply(ok: true, text: moved + " I couldn't identify the app.", detail: openedGoDetail(detail, front: front))
         }
         return nil
     }
@@ -247,23 +303,44 @@ extension MacFourVerbs {
         _ destination: GoDestination, signals landingSignals: MacWaitSignals, turn: Turn, context: MacOperationContext
     ) async -> Sighted {
         let landingApp = destination.landingApp
-        let settlesAsynchronously = destination.settlesAsynchronously
         var landing = await sight(part: nil, app: landingApp, pid: destination.boundPid, turn: turn, context: context)
         await readArrival(destination, context: context)
+        destination.readWindowless(landing, context: context)
         let needsSettlement: Bool
         switch landing {
         case .seen(let first): needsSettlement = destination.landed(on: first) != true
-        case .blind(let reply): needsSettlement = landingApp != nil || Self.windowlessApp(reply.detail)
-            || reply.detail["error"] == .string("no_frontmost_window")
+        case .blind(let reply):
+            needsSettlement = destination.isWindowless ? !destination.wasOnlyRunning
+                : landingApp != nil || Self.windowlessApp(reply.detail) || reply.detail["error"] == .string("no_frontmost_window")
         }
-        if settlesAsynchronously, needsSettlement, destination.arrival != .unreadable {
-            _ = await macSettle("go_landing", signals: landingSignals, patience: 0.5) {
+        if needsSettlement, destination.arrival != .unreadable {
+            let pid = destination.boundPid
+            let signals = landingSignals.isObserving ? landingSignals
+                : MacWaitSignals(effects: effectObserverSource, activation: appActivationSource, pid: pid)
+            defer { signals.stop() }
+            let app = pid.flatMap { NSRunningApplication(processIdentifier: $0) }
+            let heard = signals.collector
+            let launched = app?.observe(\.isFinishedLaunching) { _, _ in heard.record(.init(kind: "finished_launching", at: Date())) }
+            let ended = app?.observe(\.isTerminated) { _, _ in heard.signal() }
+            defer {
+                launched?.invalidate()
+                ended?.invalidate()
+            }
+            _ = await macSettle("go_landing", signals: signals, patience: 0.5, quiet: destination.isWindowless ? MacThingWatch.quiet : nil) {
                 guard !Task.isCancelled else { return false }
-                landing = await sight(part: nil, app: landingApp, pid: destination.boundPid, turn: turn, context: context)
-                await readArrival(destination, context: context)
-                if destination.arrival == .unreadable { return true }
+                if app?.isTerminated == true { return true }
+                if destination.address != nil {
+                    await readArrival(destination, context: context)
+                    return destination.arrival == .arrived || destination.arrival == .unreadable
+                }
+                landing = await sight(part: nil, app: landingApp, pid: pid, turn: turn, context: context)
+                destination.readWindowless(landing, context: context)
                 guard case .seen(let hit) = landing else { return false }
                 return destination.landed(on: hit) == true
+            }
+            if destination.address != nil, !Task.isCancelled {
+                landing = await sight(part: nil, app: landingApp, pid: pid, turn: turn, context: context)
+                await readArrival(destination, context: context)
             }
         }
         return landing
@@ -281,23 +358,11 @@ extension MacFourVerbs {
         let opened = destination.opened
         switch landing {
         case .blind(let reply):
-            if result.ok {
-                var detail = Self.landingVerdict(Self.operationDetail(result), landed: destination.arrival == .arrived ? true : nil,
-                    destination: destination)
-                if opened { detail = openedGoDetail(detail, front: front) }
-                detail["landing_read"] = .string(reply.text)
-                return MacFourVerbsReply(ok: true, text: moved + " " + reply.text, detail: detail)
-            }
-            var detail = reply.detail
-            detail["navigation"] = .object(Self.operationDetail(result).merging(["ok": .bool(result.ok)]) { _, new in new })
-            let ownWindow = reply.detail["status"] == .string("in_process_route")
-            if ownWindow { detail["execute_in_process"] = .bool(false) }
-            return MacFourVerbsReply(
-                ok: false,
-                text: "I couldn't confirm that I got to \(trimmed)."
-                    + " " + (ownWindow ? "My own window uses app page inspection." : reply.text),
-                detail: detail
-            )
+            let arrived = destination.arrival == .arrived || destination.isWindowless
+            var detail = Self.landingVerdict(Self.operationDetail(result), landed: arrived ? true : nil, destination: destination)
+            if opened { detail = openedGoDetail(detail, front: front) }
+            detail["landing_read"] = .string(reply.text)
+            return MacFourVerbsReply(ok: true, text: moved + " " + reply.text, detail: detail)
         case .seen(let hit):
             if let boundPid = destination.boundPid, hit.pid != boundPid {
                 var detail = Self.landingVerdict(Self.operationDetail(result), landed: nil, destination: destination, seen: hit)
@@ -309,38 +374,43 @@ extension MacFourVerbs {
                     detail: opened ? openedGoDetail(detail, front: front) : detail
                 )
             }
-            let receipt = front ? moved : moved
-                + (hit.isFront ? " \(hit.appName ?? trimmed) is in front." : " Nothing came to the front.")
+            let placement = front ? "" : hit.isFront ? " \(hit.appName ?? trimmed) is in front." : " Nothing came to the front."
             let landed = destination.landed(on: hit)
-            var detail = Self.landingVerdict(Self.operationDetail(result).merging(hit.detail.filter { $0.key != "native_page" }) { current, _ in current },
+            var view = hit.detail
+            let gaps = Self.object(view["seam"]).filter { key, value in
+                key.hasSuffix("_count") && value != .int(0) || key.hasSuffix("_first_error") && value != .null
+                    || (key == "complete_window" || key == "covers_modals") && value == .bool(false)
+            }
+            view["seam"] = gaps.isEmpty ? nil : .object(gaps)
+            for key in ["rows_dropped", "controls_dropped", "semantic_targets_omitted"] where view[key] == .int(0) { view[key] = nil }
+            if view["renderer_activation"] == .object([:]) { view["renderer_activation"] = nil }
+            if view["read_failures"] == .array([]) { view["read_failures"] = nil }
+            var detail = Self.landingVerdict(Self.operationDetail(result).merging(view) { current, _ in current },
                 landed: landed, destination: destination, seen: hit)
             detail["observed_destination"] = landed.map(JSONValue.bool) ?? .null
-            if landed == true {
+            let arrived = landed == true
+            let ok = opened || landed != false
+            let words: String
+            if arrived {
                 detail["verification_evidence"] = .string(destination.address != nil ? "fresh_document_match"
                     : destination.landingPid == nil ? "fresh_screen_destination_match" : "fresh_screen_process_match")
-                return MacFourVerbsReply(
-                    ok: true,
-                    text: (result.ok ? receipt : "\(trimmed) is in front.") + (destination.address != nil ? " It shows \(trimmed)." : "")
-                        + " Now looking at " + hit.place + ".\n" + hit.render,
-                    detail: opened ? openedGoDetail(detail, front: front) : detail
-                )
+                words = destination.address != nil ? "I see \(trimmed) in \(hit.place)." + placement : moved + placement + " I see \(hit.place)."
+            } else {
+                words = (opened ? "The Mac accepted the request. " : "") + "I see \(hit.place). I couldn't confirm I reached \(trimmed)." + placement
             }
-            if opened || (landed == nil && result.ok) {
-                return MacFourVerbsReply(
-                    ok: true,
-                    text: receipt + " The fresh screen is " + hit.place
-                        + (landed == nil ? Self.unprovenLanding(destination.arrival, trimmed: trimmed) : ".\n")
-                        + hit.render,
-                    detail: opened ? openedGoDetail(detail, front: front) : detail
-                )
-            }
-            return MacFourVerbsReply(
-                ok: false,
-                text: (result.ok ? "I didn't arrive at \(trimmed)." : "I couldn't complete the request to go to \(trimmed).")
-                    + " The fresh screen is " + hit.place + ".\n" + hit.render,
-                detail: detail
-            )
+            return MacFourVerbsReply(ok: ok, text: words + "\n" + hit.render,
+                detail: opened ? openedGoDetail(detail, front: front) : detail)
         }
+    }
+
+    private static func unlanded(_ base: [String: JSONValue], _ reason: String) -> [String: JSONValue] {
+        base["effects"] == .string("none") ? base : base.merging(["landing_reason": .string(reason)]) { _, new in new }
+    }
+
+    private static func unanswered(_ error: any Error, opening name: String, app: String?) -> MacFourVerbsReply {
+        let reply = unknownActionReply(error, operation: "opening \(name)", app: app)
+        return MacFourVerbsReply(ok: reply.ok, text: reply.text,
+            detail: unlanded(reply.detail, "The request was sent and its answer never came, so the landing was not read."))
     }
 
     private static func landingVerdict(_ base: [String: JSONValue], landed: Bool?, destination: GoDestination,
@@ -354,14 +424,17 @@ extension MacFourVerbs {
             detail["app_arrived"] = seen.map { JSONValue.bool($0.pid != nil && $0.pid == destination.receiverPid) } ?? .null
             detail["document_arrival"] = .string(arrival.rawValue)
         }
+        if landed != true { detail["landing_reason"] = .string(landingReason(destination.arrival, landed: landed)) }
         return detail
     }
 
-    private static func unprovenLanding(_ arrival: DocumentArrival?, trimmed: String) -> String {
+    private static func landingReason(_ arrival: DocumentArrival?, landed: Bool?) -> String {
         switch arrival {
-        case .elsewhere?: ", but what it shows is not \(trimmed) (a redirect, or something else opened), so the exact landing is unconfirmed.\n"
-        case .awaiting?: ", but it had not shown \(trimmed) yet when I read it, so the exact landing is unconfirmed.\n"
-        default: ", but it does not expose enough destination identity to prove the exact landing.\n"
+        case .elsewhere?: "The app showed something else: a redirect, or another thing opened."
+        case .awaiting?: "The app had not shown it yet when I last read."
+        case .unreadable?: "The app gives no address for what it shows, so this could not be checked."
+        case .arrived?: "It arrived in the app, but the window I read was not that app's."
+        case nil: landed == false ? "The window I read was another place." : "Nothing I read says whether this is the place asked for."
         }
     }
 

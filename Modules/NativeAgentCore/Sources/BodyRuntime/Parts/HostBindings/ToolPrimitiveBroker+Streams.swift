@@ -227,7 +227,7 @@ extension ToolPrimitiveBroker {
                     endStream(id)
                     return value
                 }
-                return Self.networkReadback(value)
+                return value
             case "network.websocket.send":
                 var given = args
                 if !Keyring.names(in: .object(args)).isEmpty {
@@ -252,7 +252,7 @@ extension ToolPrimitiveBroker {
             default:
                 let value = try await receiveSocket(connection, onActivity: onActivity)
                 if value.objectValue?["closed"] == .bool(true) { endStream(id) }
-                return Self.networkReadback(value)
+                return value
             }
         } catch {
             endStream(id)

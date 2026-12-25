@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFaces+Acts.swift` | Drawn-call admission (an ask's `page.ask` matched to the face as shown), protected entry, inverse receipts and effect reconciliation |
+// Blueprint: | `PartFaces+Acts.swift` | Drawn-call admission: a tap's call runs while its row still offers that call (an ask's `page.ask` matched to the face as shown), protected entry, inverse receipts and effect reconciliation |
 
 extension PartFaces {
     public func saveKeyringForm(page id: String, row: String, action: String, revision: String?,
@@ -19,6 +19,7 @@ extension PartFaces {
             entry.value = secret
             entry.renewal = nil
             entry.account = nil
+            entry.signIn = nil
             entry.at = Date()
             try Keyring.save(name, entry)
         }
@@ -57,12 +58,10 @@ extension PartFaces {
 
     public func act(page id: String, row: String, action: String, value: String? = nil, values: [String: PartFace.Value]? = nil,
                     formRevision: String? = nil, door: String, device: String? = nil,
-                    chat: String? = nil, expecting: PartFace.Call? = nil, renderer: UUID? = nil,
-                    expectedPageRevision: String? = nil) async throws -> String? {
+                    chat: String? = nil, expecting: PartFace.Call? = nil, renderer: UUID? = nil) async throws -> String? {
         let outcome = try await actOutcome(page: id, row: row, action: action, value: value, values: values,
                                           formRevision: formRevision, door: door,
-                                          device: device, chat: chat, expecting: expecting, renderer: renderer,
-                                          expectedPageRevision: expectedPageRevision)
+                                          device: device, chat: chat, expecting: expecting, renderer: renderer)
         if let failure = outcome.failure { throw failure }
         if outcome.effects == .unknown {
             throw WireFailure(code: "page_effects_unknown", message: outcome.words ?? "This action's effects are unknown. Read its current state.",
@@ -74,31 +73,51 @@ extension PartFaces {
     public func actOutcome(page id: String, row: String, action: String, value: String? = nil, values: [String: PartFace.Value]? = nil,
                            formRevision: String? = nil, door: String, device: String? = nil,
                            chat: String? = nil, expecting: PartFace.Call? = nil, renderer: UUID? = nil,
-                           operation: UUID? = nil, undoOf: UUID? = nil, expectedPageRevision: String? = nil) async throws -> FaceActOutcome {
-        let refreshed: PartFaceSnapshot?
-        if itemDemands[id] != nil, door == "mac" || expectedPageRevision != nil || undoOf == nil { refreshed = await refresh(page: id) }
-        else { refreshed = nil }
-        let transient = door == "mac" && !stopped ? reads[id]?.transient : nil
-        let snapshot: PartFaceSnapshot?
-        if door == "mac" || (door == "phone" && expectedPageRevision != nil) {
-            try Task.checkCancellation()
-            guard let expectedPageRevision, refreshed?.error == nil,
-                  (transient?.pageRevision ?? publishedRevision(id)) == expectedPageRevision else {
-                throw PartCallError(code: "stale_row", message: "This page changed after it was shown. Read the page again before acting.")
+                           operation: UUID? = nil, undoOf: UUID? = nil, inHand: InHand? = nil,
+                           shown: ShownRequest? = nil) async throws -> FaceActOutcome {
+        if let operation, let held = acts.admit(operation) {
+            switch held {
+            case .running(let since): return .underWay(since: since)
+            case .ended(let outcome): return outcome
             }
-            guard expecting != nil else {
-                throw PartCallError(code: "drawn_call_missing", message: "Read the page again before acting.")
-            }
-            snapshot = transient ?? currentSnapshot(id)
-        } else {
-            snapshot = refreshed ?? snapshots[id]
         }
+        do {
+            let outcome = try await answer(page: id, row: row, action: action, value: value, values: values, formRevision: formRevision,
+                                           door: door, device: device, chat: chat, expecting: expecting, renderer: renderer,
+                                           operation: operation, undoOf: undoOf, inHand: inHand, shown: shown)
+            if let operation { acts.end(operation, outcome) }
+            return outcome
+        } catch {
+            if let operation {
+                if let refused = error as? PartCallError {
+                    acts.end(operation, .interrupted(WireFailure(code: refused.code, message: refused.message, cause: nil, effects: .none)))
+                } else { acts.end(operation, .interrupted(error)) }
+            }
+            throw error
+        }
+    }
+
+    public func acting(_ operation: UUID?) -> Bool {
+        if case .running? = operation.flatMap({ acts[$0] }) { return true }
+        return false
+    }
+
+    private func answer(page id: String, row: String, action: String, value: String?, values: [String: PartFace.Value]?,
+                        formRevision: String?, door: String, device: String?, chat: String?, expecting: PartFace.Call?, renderer: UUID?,
+                        operation: UUID?, undoOf: UUID?, inHand: InHand?, shown: ShownRequest?) async throws -> FaceActOutcome {
+        guard door != "mac" || expecting != nil else {
+            throw PartCallError(code: "drawn_call_missing", message: "This control names nothing to do; nothing changed.")
+        }
+        let refreshed = itemDemands[id] == nil ? await standing(page: id) : await refresh(page: id)
+        try Task.checkCancellation()
+        let transient = door == "mac" && !stopped ? reads[id]?.transient : nil
+        let snapshot = transient ?? refreshed ?? currentSnapshot(id)
         guard let run else { throw PartCallError(code: "no_action", message: "Nothing runs a row's call here.") }
         let undoKey = UndoKey(page: id, row: row, door: door, device: device, renderer: renderer)
         if let undoOf {
             guard action == "undo", value == nil, values == nil, let inverse = inverses[undoKey], inverse.operation == undoOf,
                   expecting == inverse.call, currentSnapshot(id)?.part == inverse.part, currentSnapshot(id)?.version == inverse.version else {
-                throw PartCallError(code: "undo_unavailable", message: "This owner no longer offers that inverse. Read the page again.")
+                throw PartCallError(code: "undo_unavailable", message: "This can no longer be undone here; nothing changed.")
             }
             inverses.removeValue(forKey: undoKey)
             let tap = Tap(page: id, row: row, action: "undo", door: door, device: device, chat: chat,
@@ -109,23 +128,30 @@ extension PartFaces {
         if action == PartFace.Ask.action {
             guard value == nil, values == nil, formRevision == nil, let expecting,
                   let ask = snapshot?.drawnFace?.ask(at: row, calling: expecting) else {
-                throw PartCallError(code: "stale_row", message: "That is no longer on the \(id) page as it was shown; nothing was sent. Read the page again.")
+                throw PartCallError(code: "stale_row", message: "This changed just before that, so nothing was sent. Try again if you still want to.")
             }
             if let held = ask.held { throw PartCallError(code: "ask_held", message: "Held while " + held + "; this tap was not sent.") }
+            return try await run(expecting, Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: false,
+                                                renderer: renderer, inHand: inHand, showing: transient?.version))
+        }
+        if action == PartFace.About.action {
+            guard transient != nil, value == nil, values == nil, formRevision == nil, let expecting, expecting.action == action,
+                  let face = snapshot?.drawnFace, expecting.args["about"].map({ face.holds(about: $0.stringValue ?? "") }) != false else {
+                throw PartCallError(code: "stale_row", message: "This changed after you pointed at it.")
+            }
             return try await run(expecting, Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: false,
                                                 renderer: renderer))
         }
         let stem = ((snapshot?.levers ?? []) + (snapshot?.keyLevers ?? [])).flatMap(\.allRows).filter { $0.id == row }
         let face = snapshot?.drawnFace?.allRows.filter { $0.id == row } ?? []
-        let parent = rootPage(id)
-        let native = stemPages.contains(parent) || items[parent] != nil
+        let native = decides(page: id)
         if let values {
             guard value == nil else { throw PartCallError(code: "invalid_form_values", message: "Submit fields or a control value, never both.") }
             let stemForms = ((snapshot?.levers ?? []) + (snapshot?.keyLevers ?? [])).compactMap(\.block)
             let faceForms = snapshot?.drawnFace?.sections.compactMap(\.block) ?? []
             let forms = stemForms.map { ($0, true) } + faceForms.map { ($0, native) }
             guard let (form, decided) = forms.first(where: { $0.0.key == row && $0.0.kind == "form" }) else {
-                throw PartCallError(code: "stale_form", message: "That form is no longer on the \(id) page. Read the page again.")
+                throw PartCallError(code: "stale_form", message: "This form is no longer here; nothing was sent.")
             }
             guard form.protected != true, form.fields?.contains(where: { $0.kind == "secret" }) != true else {
                 throw PartCallError(code: "protected_entry_required", message: "Use this form's protected entry owner. No values were accepted.")
@@ -137,14 +163,14 @@ extension PartFaces {
                 throw PartCallError(code: "form_conflict", message: "This form changed while it was being edited. Keep your draft and read its current values.")
             }
             guard let submit = form.submit?.first(where: { $0.id == action }), let call = submit.call else {
-                throw PartCallError(code: "stale_form", message: "This form no longer offers that submit action. Read the page again.")
+                throw PartCallError(code: "stale_form", message: "This form no longer offers that; nothing was sent.")
             }
             guard submit.runs(from: door) else {
                 throw PartCallError(code: "other_door", message: "This submit action is unavailable from this door.")
             }
             if let reason = submit.unavailable { throw PartCallError(code: "action_unavailable", message: reason) }
             guard let expecting, expecting == call else {
-                throw PartCallError(code: "stale_form", message: "This form's submit call changed after it was shown. Read the page again.")
+                throw PartCallError(code: "stale_form", message: "This form changed just before that, so nothing was sent. Check it, then send it again if you still want to.")
             }
             let issues = form.formIssues(values: values)
             guard issues.isEmpty else {
@@ -152,7 +178,8 @@ extension PartFaces {
                     cause: nil, effects: .none, fields: issues), effects: .none)
             }
             let submitted = PartFace.Call(call.action, values.merging(call.args) { _, fixed in fixed })
-            let tap = Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: decided, renderer: renderer)
+            let tap = Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: decided, renderer: renderer,
+                          showing: transient?.version)
             return await perform(submitted, tap: tap, operation: operation, undoKey: undoKey, run: run)
         }
         guard formRevision == nil else {
@@ -160,23 +187,23 @@ extension PartFaces {
         }
         let origins: [(rows: [PartFace.Row], decided: Bool)] = [(stem, true), (face, native)]
         guard origins.contains(where: { !$0.rows.isEmpty }) else {
-            throw PartCallError(code: "stale_row", message: "That row is no longer on the \(id) page; nothing changed.")
+            throw PartCallError(code: "stale_row", message: "This is no longer here; nothing changed.")
         }
         let call: PartFace.Call
         let decided: Bool
         if action == "set" {
             guard let held = origins.lazy.compactMap({ origin in origin.rows.compactMap(\.control).first.map { ($0, origin.decided) } }).first else {
-                throw PartCallError(code: "stale_row", message: "That row of the \(id) page holds no control now; nothing changed.")
+                throw PartCallError(code: "stale_row", message: "This can no longer be set here; nothing changed.")
             }
             guard let value, let made = held.0.settingCall(value) else {
-                throw PartCallError(code: "no_control", message: "That row of the \(id) page takes no such value; nothing changed.")
+                throw PartCallError(code: "no_control", message: "This takes no such value; nothing changed.")
             }
             (call, decided) = (made, held.1)
         } else {
             guard let held = origins.lazy.compactMap({ origin in
                 origin.rows.flatMap { $0.actions ?? [] }.first(where: { $0.id == action }).map { ($0, origin.decided) }
             }).first else {
-                throw PartCallError(code: "stale_row", message: "That row of the \(id) page no longer offers that; nothing changed.")
+                throw PartCallError(code: "stale_row", message: "This is no longer offered here; nothing changed.")
             }
             let named = held.0
             if let reason = named.unavailable { throw PartCallError(code: "action_unavailable", message: reason) }
@@ -189,13 +216,22 @@ extension PartFaces {
             (call, decided) = (made, held.1)
         }
         if let expecting, expecting != call {
-            throw PartCallError(code: "stale_row", message: "That row's call changed after it was shown. Read the page again before acting.")
+            throw PartCallError(code: "stale_row", message: "This changed just before that, so nothing was done. Try again if you still want to.")
         }
         inverses = inverses.filter {
             $0.key.page != id || $0.key.door != door || $0.key.device != device || $0.key.renderer != renderer
         }
-        let tap = Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: decided, renderer: renderer)
-        if transient != nil { return try await run(call, tap) }
+        if call.action == Self.readAgain, let part = call.args["part"]?.stringValue {
+            let revision = await again(page: id, part: part)?.pageRevision
+            return FaceActOutcome(effects: .none, accepted: true, revision: revision)
+        }
+        let tap = Tap(page: id, row: row, action: action, door: door, device: device, chat: chat, decided: decided, renderer: renderer,
+                      inHand: inHand, shown: shown, showing: transient?.version)
+        if transient != nil {
+            var outcome = try await run(call, tap)
+            outcome.revision = reads[id]?.transient?.pageRevision
+            return outcome
+        }
         return await perform(call, tap: tap, operation: operation, undoKey: undoKey, run: run)
     }
 
@@ -208,7 +244,8 @@ extension PartFaces {
         let owner = currentSnapshot(id)
         do {
             var outcome = try await run(call, tap)
-            let read = await refresh(page: id)
+            let read = await refresh(page: id, holding: row)
+            outcome.revision = snapshots[id]?.pageRevision
             if let operation, let inverse = outcome.undo, outcome.effects != .unknown {
                 if let read, let owner, currentSource(id)?.part == owner.part, read.part == owner.part, read.version == owner.version {
                     inverses = inverses.filter {
@@ -219,15 +256,17 @@ extension PartFaces {
             }
             if outcome.accepted, outcome.effects != .unknown, tap.action == "set", read?.status == .ready {
                 let sections = (read?.levers ?? []) + (read?.keyLevers ?? []) + (read?.drawnFace?.sections ?? [])
-                if let control = sections.flatMap(\.allRows).first(where: { $0.id == row && $0.control != nil })?.control,
-                   let submitted = call.args["value"], case .string(let value) = submitted,
-                   control.settingCall(value) == call, let text = control.text {
+                let control = sections.flatMap(\.allRows).first(where: { $0.id == row && $0.control != nil })?.control
+                if let number = control?.number, call.sets(row: row) {
+                    outcome.committed = [FaceCommittedField(id: "value", value: .double(number.value))]
+                } else if let control, let submitted = call.args["value"], case .string(let value) = submitted,
+                          control.settingCall(value) == call, let text = control.text {
                     outcome.committed = [FaceCommittedField(id: "value", value: .string(text))]
                 }
             }
             return outcome
         } catch {
-            await refresh(page: id)
+            _ = await refresh(page: id, holding: row)
             if let failure = error as? ToolFailureError {
                 let effects: FaceEffects = switch failure.effects {
                 case .none: .none
@@ -243,7 +282,14 @@ extension PartFaces {
     }
 
     public func reconcile(page: String, row: String, value: String?, values: [String: PartFace.Value]? = nil,
-                          expecting: PartFace.Call) async -> FaceActOutcome {
+                          expecting: PartFace.Call, operation: UUID?) async -> FaceActOutcome {
+        switch operation.flatMap({ acts[$0] }) {
+        case .running(let since)?: return .underWay(since: since)
+        case .ended(var outcome)? where !outcome.unresolved:
+            outcome.accepted = true
+            return outcome
+        default: break
+        }
         let read = await refresh(page: page)
         guard let read, read.status == .ready else {
             return FaceActOutcome(words: read?.error?.message ?? "The page has not returned a current reading.", effects: .unknown)
@@ -251,9 +297,15 @@ extension PartFaces {
         let sections = (read.levers ?? []) + (read.keyLevers ?? []) + (read.drawnFace?.sections ?? [])
         let rows = sections.flatMap(\.allRows).filter { $0.id == row }
         if values == nil, let value, let control = rows.compactMap(\.control).first, control.settingCall(value) == expecting,
-           control.text == value {
-            return FaceActOutcome(words: "The field's current value matches this edit.", effects: .known, accepted: true,
-                                  committed: [FaceCommittedField(id: "value", value: .string(value))])
+           let saved = control.saved {
+            if control.reads(value) {
+                return FaceActOutcome(words: "It is saved as you set it.", effects: .known, accepted: true,
+                                      committed: control.text.map { [FaceCommittedField(id: "value", value: .string($0))] })
+            }
+            return FaceActOutcome(failure: WireFailure(code: "value_not_in_place",
+                message: control.text == nil ? "It is saved as \u{201C}" + control.words(saved) + "\u{201D} now."
+                    : "What is saved now is not what you wrote.",
+                cause: nil, effects: .none), effects: .none, accepted: true)
         }
         let forms = sections.filter { $0.block?.kind == "form" && $0.block?.key == row }
         let face = PartFace(sections: [.init(id: "current", rows: rows)] + forms)

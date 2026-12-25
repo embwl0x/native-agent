@@ -1,14 +1,13 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `ChatShellViews.swift` | Shared header and the room column it and its notes sit in, conversation slot rows (a running one says so in place of its age, beside its origin; one whose pin could not be read marks it at rest), title selections, row-local relative age, the empty room's greeting and its chips, the conversation's waiting line, `chatNotice`, and the surface a transcript notice sits on (HUD glass inside the HUD) |
+// Blueprint: | `ChatShellViews.swift` | Shared header with its sign of what waits on the user and the room column it sits in, conversation slot rows (a running one says so in place of its age, beside its origin; one whose pin could not be read marks it at rest), title selections, row-local relative age, the empty room's greeting and its chips, the conversation's waiting line, `chatNotice`, and the surface a transcript notice sits on (HUD glass inside the HUD) |
 
 
 struct ShellRoomHeader: View {
     var name: String
     var status: ChatShellStatus
     var onNewChat: (() -> Void)? = nil
-    var notes: InboxNotesCapsule? = nil
     var work: WorkPaneHeaderButton? = nil
 
     var body: some View {
@@ -32,25 +31,12 @@ struct ShellRoomHeader: View {
 
             work
 
-            notes
+            WaitingCapsule(takesLanding: true)
 
             if status != .settled {
-                Group {
-                    if status.opensTrust {
-                        Button {
-                            SettingsLink.open(.trust)
-                        } label: {
-                            statusLabel
-                        }
-                        .buttonStyle(.shellPlain)
-                        .help("Review permissions in Trust")
-                        .accessibilityLabel("\(status.text). Open Trust")
-                    } else {
-                        statusLabel
-                    }
-                }
-                .accessibilityIdentifier("chat.shell.status-dot")
-                .padding(.leading, NativeAgentSpacing.xs)
+                statusLabel
+                    .accessibilityIdentifier("chat.shell.status-dot")
+                    .padding(.leading, NativeAgentSpacing.xs)
             }
         }
         .frame(minHeight: NativeAgentShellLayout.columnHeaderMinHeight)
@@ -87,6 +73,7 @@ extension View {
 struct ShellConversationRow: View {
     var face: SessionRowFace
     var selected: Bool
+    var pins = true
     var onTogglePin: () -> Void = {}
 
     @State private var hovering = false
@@ -96,7 +83,7 @@ struct ShellConversationRow: View {
     var body: some View {
         let title = face.title
         let pinned = face.isPinned == true
-        let pinsKnown = face.isPinned != nil
+        let pinsKnown = !pins || face.isPinned != nil
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(ShellType.labelSemibold)
@@ -130,7 +117,9 @@ struct ShellConversationRow: View {
         .padding(.trailing, NativeAgentShellLayout.controlHeight + NativeAgentSpacing.xs)
         .frame(maxWidth: .infinity, minHeight: NativeAgentShellLayout.listRowHeight, alignment: .leading)
         .overlay(alignment: .trailing) {
-            if pinsKnown {
+            if !pins {
+                EmptyView()
+            } else if pinsKnown {
                 Button(action: onTogglePin) {
                     if pinned {
                         Image(systemName: "pin.fill")
@@ -173,8 +162,6 @@ struct ShellSessionFaceRow: View, Equatable {
     let selected: Bool
     let renaming: Bool
     let quietSelection: Bool
-    let onPin: () -> Void
-    let onUnpin: () -> Void
     let onRenameBegin: () -> Void
     let onRenameEnd: (String?) -> Void
 
@@ -183,40 +170,36 @@ struct ShellSessionFaceRow: View, Equatable {
             && lhs.quietSelection == rhs.quietSelection
     }
 
+    private func setPinned(_ pinned: Bool) { appModel.pinConversation(sessionID, pinned) }
+
     var body: some View {
-        let face = appModel.face.slot(.session(sessionID)).value(as: SessionRowFace.self)
+        let face = appModel.chatRow(sessionID), unlisted = appModel.chatPlaces[sessionID] != nil
         if let face, face.isPresent {
-            Group {
+            VStack(alignment: .leading, spacing: 2) {
                 if renaming {
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: NativeAgentSpacing.sm) {
-                            if face.isPinned == true {
-                                Button("Unpin", action: onUnpin)
-                                    .buttonStyle(.shellPlain)
-                                    .font(ShellType.labelMedium)
-                                    .help("Unpin conversation")
-                            } else if face.isPinned == nil {
-                                Text("Pin state unknown").font(ShellType.caption)
-                            }
-                            SessionRenameRow(sessionID: sessionID, title: face.title, onRenameEnd: onRenameEnd)
-                        }
-                        HStack(spacing: NativeAgentSpacing.sm) {
-                            Text(face.preview)
-                            SessionRowAge(date: face.date, surface: face.surface, running: face.isRunning)
-                        }
-                        .font(ShellType.caption).foregroundStyle(ShellInk.quiet).lineLimit(1)
+                    SessionRenameRow(sessionID: sessionID, title: face.title, onRenameEnd: onRenameEnd)
+                    HStack(spacing: NativeAgentSpacing.sm) {
+                        Text(face.preview)
+                        SessionRowAge(date: face.date, surface: face.surface, running: face.isRunning)
                     }
+                    .font(ShellType.caption).foregroundStyle(ShellInk.quiet).lineLimit(1)
                 } else {
-                    ShellConversationRow(face: face, selected: selected,
-                        onTogglePin: {
-                            if face.isPinned == true { onUnpin() }
-                            else if face.isPinned == false { onPin() }
-                        })
+                    ShellConversationRow(face: face, selected: selected) {
+                        if let pinned = face.isPinned { setPinned(!pinned) }
+                    }
+                }
+                if appModel.chatRowRefusal(sessionID) != nil {
+                    HStack(spacing: NativeAgentSpacing.sm) {
+                        Button("Try again") { appModel.retryChatRow(sessionID) }
+                        Button("Put back") { appModel.putBackChatRow(sessionID) }
+                    }
+                    .buttonStyle(.shellPlain)
+                    .font(ShellType.captionMedium)
                 }
             }
             .overlay(alignment: .leading) {
                 if face.isUnread {
-                    Circle().fill(NativeAgentShell.text).frame(width: 6, height: 6).offset(x: -7)
+                    Circle().fill(NativeAgentShell.text).frame(width: 6, height: 6).padding(.leading, -7)
                         .accessibilityLabel("Unread messages")
                 }
             }
@@ -224,8 +207,8 @@ struct ShellSessionFaceRow: View, Equatable {
                 if !renaming { SessionDragSource(sessionId: sessionID, sessionTitle: face.title) }
             }
             .contextMenu {
-                if face.isPinned == true { Button("Unpin", systemImage: "pin.slash", action: onUnpin) }
-                else if face.isPinned == false { Button("Pin conversation", systemImage: "pin", action: onPin) }
+                if face.isPinned == true { Button("Unpin", systemImage: "pin.slash") { setPinned(false) } }
+                else if face.isPinned == false { Button("Pin conversation", systemImage: "pin") { setPinned(true) } }
                 else { Text("Pinned conversations unavailable") }
                 Button("Rename chat", systemImage: "pencil", action: onRenameBegin)
                 Divider()
@@ -236,6 +219,8 @@ struct ShellSessionFaceRow: View, Equatable {
                     .fill(Color(nsColor: .unemphasizedSelectedContentBackgroundColor)).padding(.horizontal, NativeAgentSpacing.sm)
                 : nil)
             .help("\(face.title)\n\nRight-click to rename, pin, or detach")
+        } else if let face, unlisted {
+            ShellConversationRow(face: face, selected: selected, pins: false)
         } else {
             Text(face == nil ? "Waiting on this conversation…" : "Conversation removed")
                 .font(ShellType.label).foregroundStyle(ShellInk.quiet)
@@ -316,11 +301,11 @@ struct SessionTitleLabel: View {
     let sessionID: String
 
     var body: some View {
-        Text(appModel.face.slot(.session(sessionID)).select("titleLabel", as: SessionRowFace.self) {
-            guard let row = $0 else { return "Waiting on this conversation…" }
-            return row.isPresent ? row.title : "Conversation removed"
-        })
-        .font(ShellType.label)
+        switch appModel.chatTitle(sessionID) {
+        case .available(let title)?: Text(title).font(ShellType.label)
+        case .unavailable?: Text("Conversation removed").font(ShellType.label)
+        case .waiting?, nil: Text("Waiting on this conversation…").font(ShellType.label)
+        }
     }
 }
 
@@ -345,7 +330,7 @@ struct SessionListEmptyNotice: View {
 
 struct ShellEmptyRoom: View {
     var personaName: String
-    var onSuggestion: (String) -> Void
+    let draft: ChatComposerDraft
 
     var body: some View {
         VStack(spacing: NativeAgentSpacing.md) {
@@ -372,16 +357,17 @@ struct ShellEmptyRoom: View {
     private var chips: some View {
         ForEach(ChatShellCopy.greetingChips, id: \.self) { chip in
             Button {
-                onSuggestion(chip)
+                draft.offer(chip)
             } label: {
                 Text(chip)
                     .font(ShellType.label)
-                    .foregroundStyle(ShellInk.text)
+                    .foregroundStyle(draft.isHeard ? ShellInk.quiet : ShellInk.text)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(GreetingChipStyle())
-            .help("Start with: \(chip)")
+            .disabled(draft.isHeard)
+            .help(draft.isHeard ? "I’ll keep what you’re writing." : "Start with: \(chip)")
         }
     }
 }
@@ -404,6 +390,7 @@ private struct GreetingChipBody: View {
             .padding(NativeAgentShellLayout.plateInsets)
             .background(lift, in: shape)
             .shellCard()
+            .gives(configuration.isPressed)
             .contentShape(shape)
             .onHover { hovering = $0 }
             .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: [hovering, configuration.isPressed])

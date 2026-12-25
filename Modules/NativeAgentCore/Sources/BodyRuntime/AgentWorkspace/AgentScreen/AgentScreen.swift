@@ -10,7 +10,7 @@ package enum AgentScreen {
 
     package enum NameKind { case unknown, read, effect }
     package static func classify(workspace: WorkspaceOperation, _ name: String, dataRoot: URL, scope: String) async -> NameKind {
-        switch await resolve(workspace: workspace, name, dataRoot: dataRoot, scope: scope, browserPages: []) {
+        switch await resolve(workspace: workspace, name, dataRoot: dataRoot, scope: scope, browserPages: [], classifying: true) {
         case nil: .unknown
         case .page, .action(.open), .action(.openArrival), .action(.moreWork): .read
         case .action(.perform(_, _, _, _, let isEffect)): isEffect ? .effect : .read
@@ -33,7 +33,7 @@ package enum AgentScreen {
     }
 
     static func resolve(workspace: WorkspaceOperation, _ raw: String, dataRoot: URL, scope: String, browserPages: [AgentWorkspaceLocation],
-                        currentPlace: AgentWorkspaceLocation? = nil, locating: Bool = false) async -> Target? {
+                        currentPlace: AgentWorkspaceLocation? = nil, locating: Bool = false, classifying: Bool = false) async -> Target? {
         let workspace = locating ? workspace.preview() : workspace
         do {
             var name = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -54,26 +54,19 @@ package enum AgentScreen {
                                         textField: app.isEmpty ? field : nil, isEffect: tool == "go"))
             }
             if let target = buildTarget(workspace: workspace, name, dataRoot: dataRoot) { return target }
-            if name.hasPrefix("elsewhere."), try !MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) {
+            if let page = itemPages.value(dataRoot, name) { return .page(page) }
+            if name == "today" || name == "elsewhere" {
                 guard !locating else { return nil }
-                return .page(await elsewhereRoom(workspace: workspace, dataRoot: dataRoot, scope: scope))
-            }
-            let cachedName = name.hasPrefix("elsewhere.") ? scope + "\u{0}" + name : name
-            if let page = itemPages.value(dataRoot, cachedName) { return .page(page) }
-            if name == "elsewhere" {
-                guard !locating else { return nil }
-                return .page(await elsewhereRoom(workspace: workspace, dataRoot: dataRoot, scope: scope))
-            }
-            if name == "today" {
-                guard !locating else { return nil }
-                return .page(await todayRoom(workspace: workspace, dataRoot: dataRoot))
+                if classifying { return .page("") }
+                return .page(await todayRoom(workspace: workspace, dataRoot: dataRoot, scope: scope))
             }
             if name == "desk" { return .action(.open(.area("ongoing"))) }
             if let action = try namedAction(workspace: workspace, name, dataRoot: dataRoot, scope: scope) {
                 if case .open(let place) = action, case .record = place { return open(place) }
                 return .action(action)
             }
-            if !locating, let target = await agentsTarget(workspace: workspace, name, dataRoot: dataRoot) { return target }
+            if classifying, name == "delegations" || (name.hasPrefix("job.") && Int(name.dropFirst(4)) != nil) { return .page("") }
+            if !locating, let target = agentsTarget(workspace: workspace, name, dataRoot: dataRoot, scope: scope) { return target }
             if let comms = commsTarget(workspace: workspace, name, dataRoot: dataRoot) { return comms }
             var verb: String?
             if let dot = name.lastIndex(of: "."), verbs.contains(String(name[name.index(after: dot)...])) {
@@ -85,7 +78,7 @@ package enum AgentScreen {
             if let web = webTarget(workspace: workspace, name, verb: verb, dataRoot: dataRoot, scope: scope) { return web }
             if name.hasPrefix("desk.") {
                 let desk = DeskStore(dataRoot: dataRoot)
-                let state = locating ? try await desk.replayedStateUnlocked(remember: false) : try await desk.liveState()
+                let state = try await desk.now
                 let alias = String(name.dropFirst(5))
                 guard let item = state.items.first(where: { $0.alias == alias }) else { return nil }
                 let handle: [String: JSONValue] = ["handle": .string(item.handle)]

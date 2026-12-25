@@ -5,9 +5,10 @@ import AppKit
 import UIKit
 #endif
 
-// Blueprint: | `TranscriptAttributes.swift` | Codable transcript attributes preserved by the press and TextKit's native bridge |
+// Blueprint: | `TranscriptAttributes.swift` | Transcript attributes preserved by the press and TextKit's native bridge |
 
 public enum TranscriptKey {
+    public static let bubbleEdges = NSAttributedString.Key("transcript.bubbleEdges")
     public static let blockID = NSAttributedString.Key("transcript.blockID")
     public static let kind = NSAttributedString.Key("transcript.kind")
     public static let topGap = NSAttributedString.Key("transcript.topGap")
@@ -20,6 +21,8 @@ public enum TranscriptKey {
     public static let language = NSAttributedString.Key("transcript.language")
     public static let languageFontSize = NSAttributedString.Key("transcript.languageFontSize")
     public static let liveHidden = NSAttributedString.Key("transcript.liveHidden")
+    public static let ink = NSAttributedString.Key("transcript.ink")
+    public static let underlineInk = NSAttributedString.Key("transcript.underlineInk")
 }
 
 public struct TranscriptAttributes: AttributeScope {
@@ -28,6 +31,8 @@ public struct TranscriptAttributes: AttributeScope {
 #elseif os(iOS)
     public let uiKit: AttributeScopes.UIKitAttributes
 #endif
+    public let bubbleEdges: BubbleEdges
+    public let direction: Direction
     public let blockID: BlockID
     public let kind: Kind
     public let topGap: TopGap
@@ -39,17 +44,45 @@ public struct TranscriptAttributes: AttributeScope {
     public let note: Note
     public let language: Language
     public let languageFontSize: LanguageFontSize
-    public let liveHidden: LiveHidden
+    public let ink: Ink
+    public let underlineInk: UnderlineInk
 
-    public enum LiveHidden: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
-        public typealias Value = Bool
+    public enum BubbleEdges: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+        public typealias Value = Int
         public typealias ObjectiveCValue = NSNumber
-        public static let name = "transcript.liveHidden"
-        public static func objectiveCValue(for value: Bool) -> NSNumber { NSNumber(value: value) }
-        public static func value(for object: NSNumber) -> Bool { object.boolValue }
+        public static let name = "transcript.bubbleEdges"
+        public static func objectiveCValue(for value: Int) -> NSNumber { NSNumber(value: value) }
+        public static func value(for object: NSNumber) -> Int { object.intValue }
     }
 
-    public enum LanguageFontSize: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum Direction: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+        public typealias Value = [Int]
+        public typealias ObjectiveCValue = NSArray
+        public static let name = NSAttributedString.Key.writingDirection.rawValue
+        public static func objectiveCValue(for value: [Int]) -> NSArray { value as NSArray }
+        public static func value(for object: NSArray) throws -> [Int] {
+            guard let levels = object as? [Int] else { throw CocoaError(.formatting) }
+            return levels
+        }
+    }
+
+    public enum Ink: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+        public typealias Value = String
+        public typealias ObjectiveCValue = NSString
+        public static let name = "transcript.ink"
+        public static func objectiveCValue(for value: String) -> ObjectiveCValue { value as NSString }
+        public static func value(for object: ObjectiveCValue) -> String { object as String }
+    }
+
+    public enum UnderlineInk: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+        public typealias Value = String
+        public typealias ObjectiveCValue = NSString
+        public static let name = "transcript.underlineInk"
+        public static func objectiveCValue(for value: String) -> ObjectiveCValue { value as NSString }
+        public static func value(for object: ObjectiveCValue) -> String { object as String }
+    }
+
+    public enum LanguageFontSize: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = Double
         public typealias ObjectiveCValue = NSNumber
         public static let name = "transcript.languageFontSize"
@@ -57,7 +90,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: NSNumber) -> Double { object.doubleValue }
     }
 
-    public enum BlockID: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum BlockID: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.blockID"
@@ -65,7 +98,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum Kind: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum Kind: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.kind"
@@ -73,7 +106,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum TopGap: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum TopGap: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = Double
         public typealias ObjectiveCValue = NSNumber
         public static let name = "transcript.topGap"
@@ -81,7 +114,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> Double { object.doubleValue }
     }
 
-    public enum FoldOpens: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum FoldOpens: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.foldOpens"
@@ -89,7 +122,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum FoldGroup: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum FoldGroup: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.foldGroup"
@@ -97,7 +130,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum TagSymbol: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum TagSymbol: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.tagSymbol"
@@ -105,7 +138,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum TagLabel: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum TagLabel: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.tagLabel"
@@ -113,7 +146,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum TagAutomated: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum TagAutomated: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = Bool
         public typealias ObjectiveCValue = NSNumber
         public static let name = "transcript.tagAutomated"
@@ -121,7 +154,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> Bool { object.boolValue }
     }
 
-    public enum Note: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum Note: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.note"
@@ -129,7 +162,7 @@ public struct TranscriptAttributes: AttributeScope {
         public static func value(for object: ObjectiveCValue) -> String { object as String }
     }
 
-    public enum Language: CodableAttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
+    public enum Language: AttributedStringKey, ObjectiveCConvertibleAttributedStringKey {
         public typealias Value = String
         public typealias ObjectiveCValue = NSString
         public static let name = "transcript.language"

@@ -6,7 +6,7 @@ import UIKit
 
 final class TranscriptUserFragment: TranscriptFragment {
     private lazy var tag: (text: NSAttributedString, symbol: UIImage?)? = {
-        guard let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
+        guard beginsBubble, let label = paragraphAttributes[TranscriptKey.tagLabel] as? String else { return nil }
         let automated = (paragraphAttributes[TranscriptKey.tagAutomated] as? NSNumber)?.boolValue == true
         let color = automated ? TranscriptInk.trouble : TranscriptInk.aside
         let font = UIFont.systemFont(ofSize: UIFont.preferredFont(forTextStyle: .caption2).pointSize, weight: .medium)
@@ -23,20 +23,21 @@ final class TranscriptUserFragment: TranscriptFragment {
         return max(TranscriptLook.provenanceHeight, ceil(max(tag.text.size().height, tag.symbol?.size.height ?? 0)) + 4)
     }
 
-    override var topMargin: CGFloat { topGap + tagSpace + TranscriptMetrics.bubblePadV }
-    override var bottomMargin: CGFloat { TranscriptMetrics.bubblePadV }
+    override var topMargin: CGFloat { beginsBubble ? topGap + tagSpace + TranscriptMetrics.bubblePadV : 0 }
+    override var bottomMargin: CGFloat { endsBubble ? TranscriptMetrics.bubblePadV : 0 }
 
-    private var bubbleRect: CGRect { paddedInkRect(horizontal: TranscriptMetrics.bubblePadH, vertical: TranscriptMetrics.bubblePadV) }
+    private var bubbleRect: CGRect { bubble(horizontal: TranscriptMetrics.bubblePadH, vertical: TranscriptMetrics.bubblePadV) }
 
     private var tagRect: CGRect {
         guard let tag, bubbleRect != .zero else { return .zero }
         let size = tag.text.size()
         let symbolWidth = tag.symbol.map { $0.size.width + 4 } ?? 0
-        let leadingEdge = -layoutFragmentFrame.minX
-        let maxWidth = max(0, bubbleRect.maxX - leadingEdge)
+        let left = bubbleRect.minX + layoutFragmentFrame.minX
+        let right = bubbleRect.maxX + layoutFragmentFrame.minX
+        let maxWidth = max(0, TranscriptDirection.rightToLeft ? containerWidth - left : right)
         let width = min(maxWidth, ceil(size.width + symbolWidth))
         let height = ceil(max(size.height, tag.symbol?.size.height ?? 0))
-        return CGRect(x: bubbleRect.maxX - width, y: bubbleRect.minY - tagSpace, width: width, height: height)
+        return CGRect(x: bubbleLabelX(bubbleRect, width: width), y: bubbleRect.minY - tagSpace, width: width, height: height)
     }
 
     override var renderingSurfaceBounds: CGRect {
@@ -44,8 +45,10 @@ final class TranscriptUserFragment: TranscriptFragment {
     }
 
     override func draw(at point: CGPoint, in context: CGContext) {
-        fillBackground(bubbleRect, color: TranscriptInk.userBubble, stroke: TranscriptInk.userRim, at: point, in: context) {
-            TranscriptShapes.rounded($0, radius: TranscriptMetrics.userRadius)
+        fillBubble(bubbleRect, color: TranscriptInk.userBubble, stroke: TranscriptInk.userRim, at: point, in: context) {
+            let top = beginsBubble ? TranscriptMetrics.userRadius : 0
+            let bottom = endsBubble ? TranscriptMetrics.userRadius : 0
+            return TranscriptShapes.rounded($0, topLeft: top, topRight: top, bottomRight: bottom, bottomLeft: bottom)
         }
         if let tag {
             let rect = tagRect

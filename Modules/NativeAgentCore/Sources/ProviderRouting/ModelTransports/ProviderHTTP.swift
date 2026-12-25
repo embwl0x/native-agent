@@ -1,4 +1,6 @@
+import CoreFoundation
 import Foundation
+import NativeAgentCore
 // Blueprint: | `ProviderHTTP.swift` | Shared provider sessions, request headers, transport errors and retry timing |
 
 public enum ProviderHTTP {
@@ -29,33 +31,58 @@ func mapTransportError(_ error: Error, fallback: @autoclosure () -> LLMError) ->
     }
     if error is any ProviderFailureWrapping { return error }
     if let failure = ProviderFailure.classify(error) {
+        let repair: ToolFailureError?
+        switch (error as? URLError)?.code {
+        case .secureConnectionFailed?, .serverCertificateUntrusted?, .serverCertificateHasBadDate?,
+             .serverCertificateNotYetValid?, .serverCertificateHasUnknownRoot?:
+            repair = ToolFailureError("I couldn’t connect securely. Check for a network sign-in or a VPN issue.",
+                effects: .unknown, code: "provider_network_interrupted", recovery: .repair)
+        default: repair = nil
+        }
         return ProviderFailure.Diagnostic(
             cause: failure,
             detail: ProviderFailure.diagnosticDescription(error),
             deadlineExpired: nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorTimedOut,
-            unreached: ProviderFailure.unreached(error)
+            repair: repair, unreached: ProviderFailure.unreached(error)
         )
     }
     return ProviderFailure.normalize(fallback())
 }
 
-func throwIfChatCompletionsError(
-    status: Int,
-    data: Data,
-    response: URLResponse? = nil
-) throws {
-    guard !(200..<300).contains(status) else { return }
-    let detail = ProviderFailure.wireDetail(data)
-    let retryAfter = parseRetryAfterSeconds(from: response)
-    throw ProviderFailure.Diagnostic(cause: .http(
-        status: status,
-        detail: detail,
-        retryAfter: retryAfter
-    ), detail: "HTTP \(status): \(detail)", retryAfter: retryAfter)
+struct ProviderWait: Sendable {
+    let seconds: Int
+    let timing: ProviderFailure.Timing
+    let spent: Bool
+
+    init?(from response: URLResponse?, error: [String: Any]? = nil, now: Date = Date()) {
+        let http = response as? HTTPURLResponse
+        func remaining(_ epoch: Double) -> Int? {
+            let left = (epoch - now.timeIntervalSince1970).rounded(.up)
+            return left > 0 ? Int(exactly: left) : nil
+        }
+        func secondsValue(_ key: String) -> Double? {
+            guard let value = error?[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+            return value.doubleValue
+        }
+        let pause = http.flatMap { namedRetryAfter($0, now: now) }
+        guard http == nil || http?.statusCode == 429 || pause != nil else { return nil }
+        let header = http?.value(forHTTPHeaderField: "anthropic-ratelimit-unified-reset").flatMap { Double($0) }
+        let relative = secondsValue("resets_in_seconds").map { now.timeIntervalSince1970 + $0 }
+        let resets = [header, relative, secondsValue("resets_at")]
+        let reset = http == nil || http?.statusCode == 429 ? resets.compactMap { $0 }.first { remaining($0) != nil } : nil
+        let rejected = http?.value(forHTTPHeaderField: "anthropic-ratelimit-unified-status") == "rejected"
+        spent = reset != nil && (rejected || error.map { ProviderFailure.Reason.planWindow(ProviderFailure.wireDetail($0)) } == true)
+        if let reset, let left = remaining(reset), spent || pause == nil {
+            timing = .reset(Date(timeIntervalSince1970: reset))
+            seconds = max(left, pause ?? 0)
+        } else if let pause {
+            timing = .pause(now.addingTimeInterval(Double(pause)))
+            seconds = pause
+        } else { return nil }
+    }
 }
 
-func parseRetryAfterSeconds(from response: URLResponse?, now: Date = Date()) -> Int? {
-    guard let http = response as? HTTPURLResponse else { return nil }
+private func namedRetryAfter(_ http: HTTPURLResponse, now: Date) -> Int? {
     guard
         let raw = http.value(forHTTPHeaderField: "Retry-After")?
             .trimmingCharacters(in: .whitespacesAndNewlines),

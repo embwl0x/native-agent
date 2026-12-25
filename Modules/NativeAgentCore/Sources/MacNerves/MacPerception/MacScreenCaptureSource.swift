@@ -78,6 +78,4 @@ public protocol MacScreenCaptureSource: Sendable {
     func isScreenRecordingTrusted() -> Bool
     func capture(rect: MacAXFrame?, context: MacOperationContext) async -> Result<MacScreenShot, MacScreenCaptureFailure>
     func capture(window: MacAXWindowIdentity, context: MacOperationContext) async -> Result<MacScreenShot, MacScreenCaptureFailure>
-    func windowCapture(context: MacOperationContext) async -> MacScreenWindowCapture
 }
-public typealias MacScreenWindowCapture = @Sendable (_ windowNumber: Int, _ maxPixelWidth: Int) async -> Result<MacScreenShot, MacScreenCaptureFailure>

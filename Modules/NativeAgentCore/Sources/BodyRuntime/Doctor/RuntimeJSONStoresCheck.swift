@@ -20,7 +20,8 @@ public struct RuntimeJSONStoresCheck: DoctorCheck {
             (root.appendingPathComponent("providers/surfaces.json"), {
                 _ = try ProviderRouter.loadSurfacePreferencesChecked(at: $0)
             }),
-            (root.appendingPathComponent("notifications/push_tokens.json"), { _ = try MacSyncMobileNotificationRelay.readObjectStore($0) }),
+            (root.appendingPathComponent("notifications/push_tokens.json"), { _ = try MacSyncMobileNotificationRelay.pushTokens(at: $0).read() }),
+            (ConnectorRegistryActions.workspaceRegistryPath(root: root), { _ = try ConnectorRegistryActions.workspaces(at: $0).read() }),
             (ConnectorOAuthRegistry.connectorRegistryPath(root: root), { _ = try ConnectorOAuthRegistry.readRegistry(at: $0) }),
         ]
         var foundStore = false
@@ -31,14 +32,6 @@ public struct RuntimeJSONStoresCheck: DoctorCheck {
                 foundStore = foundStore || FileManager.default.fileExists(atPath: path.path)
             } catch { ownerFailures.append((path.path, error.localizedDescription)) }
         }
-
-        let workspacePath = ConnectorRegistryActions.workspaceRegistryPath(root: root)
-        do {
-            let raw = try JSONValue.parse(Data(contentsOf: workspacePath))
-            _ = try ConnectorRegistryActions.decodeWorkspaces(raw, at: workspacePath)
-            foundStore = true
-        } catch let error as CocoaError where error.isFileAbsent {
-        } catch { ownerFailures.append((workspacePath.path, error.localizedDescription)) }
 
         var malformed: [String] = []
         var wrongShape: [String] = []

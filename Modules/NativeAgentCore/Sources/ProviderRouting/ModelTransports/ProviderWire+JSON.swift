@@ -24,8 +24,7 @@ package func providerToolResultContent(_ content: String, isError: Bool) -> Stri
 }
 
 package func markerToolResultContent(_ content: String, isError: Bool) -> String {
-    jsonToolResultContent(content, isError: isError)
-        .replacingOccurrences(of: "<", with: #"\u003c"#)
+    ToolCallParser.escapingMarkers(inJSON: jsonToolResultContent(content, isError: isError))
 }
 
 private func jsonToolResultContent(_ content: String, isError: Bool) -> String {

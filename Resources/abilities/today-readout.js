@@ -4,291 +4,173 @@
   "reach": {"capabilities": [], "readPaths": [], "hosts": [], "apps": []},
   "face": {"projection":true},
   "record": {
-    "description": "Draw Today as a timed timeline, upcoming intentions, earlier notes and named source gaps.",
+    "description": "Draw Today from current news: the answers they haven't read, what changed, then their day with what they said they'd do, and what they are counting on with what ended or broke it; the agent's own day folds into one row, and named source gaps close it.",
     "actions": [], "inputSchema": {"type": "object",
-      "required": ["moments","dream","nextDream","toward","thinking","intentions","conversations","builders","notes","clusters",
-        "keys","waitingRows","waiting","hour","pendingApprovals"]}
+      "required": ["day","plans","moments","dream","nextDream","toward","intentions","own","conversations","builders","news","endings",
+        "clusters","keys","waiting","hour"]}
   }
 }
 */
+const readable = source => ["available","partial"].includes(source.state);
+const iso = at => Number.isFinite(at) ? new Date(at*1000).toISOString() : undefined;
+const counted = n => ["none","one","two","three","four","five","six","seven","eight","nine","ten"][n] || String(n);
+const capital = text => { const parts=kit.graphemes(text); return parts.length ? parts[0].toUpperCase()+parts.slice(1).join("") : text; };
 function run(input) {
-    if (input.mode === "waiting") {
-        const needs=input.count === 1 ? "needs" : "need";
-        const s=input.split, parts=[];
-        if (s === null) parts.push(input.countWord+" "+(input.count===1 ? "thing" : "things"));
-        else {
-            if (s.items>0) parts.push(s.itemsWord+" "+(s.items===1 ? "Desk item" : "Desk items"));
-            if (s.notes>0) parts.push(s.notesWord+" "+(s.notes===1 ? "note" : "notes"));
-        }
-        const text=parts.join(" and ")+" "+needs+" your answer.";
-        return text[0].toUpperCase()+text.slice(1);
+    const {plain} = kit, own = ["dream_cycle","rem_cycle"], dreamt = readable(input.dream) && input.dream.title;
+    const news = part => {
+        const told=input.news[part].rows.filter(n=>!(dreamt && !n.failed && own.includes(n.source)));
+        return {rows:told,more:input.news[part].more};
+    };
+    const changed=news("changed");
+    changed.rows=[...changed.rows,...input.endings.rows].sort((a,b)=>
+        (b.priority || 0)-(a.priority || 0) || Number(b.failed)-Number(a.failed) || (b.at || 0)-(a.at || 0));
+    const did=[], ahead=[], row=(id,title,detail,sources,at,more={})=>({id,title,detail:detail || undefined,sources,at,...more});
+    const first=rows=>Math.min(...rows.map(r=>r.at).filter(Number.isFinite));
+    if (dreamt) {
+        const head=plain(input.dream.title).replace(/\.$/,""), tail=plain(input.dream.mood || "").replace(/\.$/,"");
+        did.push(row("dream","I dreamed",kit.bounded(head+"."+(tail ? " "+capital(tail)+"." : ""),180),["dream"],input.dream.at,{short:"dreamed"}));
     }
-    const spelled = n => ["Several","One","Two","Three","Four","Five","Six","Seven","Eight","Nine","Ten"][n <= 10 && n > 0 ? n : 0];
-    const {graphemes, plain} = kit;
-    const capital = s => { const parts=graphemes(s); return parts.length ? parts[0].toUpperCase()+parts.slice(1).join("") : s; };
-    const row = (id,title,line,sources,details=[]) => ({id,title,line,sources,details});
-    let did = [], ahead = [], earlier = [];
-    const omitted = [];
-    if (input.thinking.state === "available") {
-        const {today, week} = input.thinking;
-        const ratio = counts => counts.turns > 0 ? (counts.calls/counts.turns).toFixed(1) : "unmeasured";
-        const turns = today.turns + " " + (today.turns === 1 ? "turn" : "turns");
-        const todayPart = today.turns > 0 ? ratio(today) + " steps per turn today (" + turns + ")" : "No turns today";
-        const weekPart = week.turns > 0 ? ratio(week) + " this week" : "unmeasured this week";
-        did.push(row("thinking", "Thinking", todayPart + " · " + weekPart, ["thinking"]));
+    const moments=readable(input.moments) ? input.moments.rows.slice().sort((a,b)=>a.at-b.at) : [];
+    if (moments.length) {
+        const kept="kept "+counted(input.moments.total)+" "+(input.moments.total===1 ? "moment" : "moments");
+        did.push(row("kept","I "+kept,"",[],Number.isFinite(input.moments.firstAt) ? input.moments.firstAt : first(moments),
+            {short:kept,quotes:moments.slice(-6).map(m=>"“"+m.quote+"”")}));
     }
-    const moments = ["available","partial"].includes(input.moments.state) ? input.moments.rows.slice().sort((a,b)=>a.at-b.at) : [];
-    if (moments.length) did.push(row("kept","I kept "+spelled(input.moments.total).toLowerCase()
-        +" "+(input.moments.total === 1 ? "moment" : "moments")+" today",
-        "",moments.map(m=>m.key),moments.slice(-6).map(m=>"“"+m.quote+"”")));
-    // The native DreamNight reading owns which dream, its title, mood and time.
-    const dreamAvailable = ["available","partial"].includes(input.dream.state);
-    const dreamTitle = dreamAvailable ? input.dream.title : null;
-    const mood = dreamAvailable ? input.dream.mood : null;
-    const bounded = (text, limit = 180) => kit.bounded(text, limit);
-    if (dreamTitle) {
-        const head=plain(dreamTitle).replace(/\.$/,""), tail=plain(mood === null ? "" : mood).replace(/\.$/,"");
-        did.push(row("dream","I dreamed",bounded(head+"."+(tail ? " "+capital(tail)+"." : "")),["dream"]));
+    const talks=input.conversations.slice().sort((a,b)=>b.end-a.end), works=input.builders.slice().sort((a,b)=>b.at-a.at);
+    const conversations=n=>capital(counted(n))+" "+(n===1 ? "conversation" : "conversations");
+    if (talks.length) {
+        const places=[...new Set(talks.map(c=>c.surface))].sort().join(" and ");
+        did.push(row("talked","Talked with you",conversations(talks.length)+(places ? ", on "+places : "")+".",talks.map(c=>c.key),first(talks),
+            {short:"talked with you"}));
     }
-    const nextNight=input.nextDream;
-    const dreamPart=nextNight.dream.state === "off" ? " Dreams are off."
-        : nextNight.dream.state === "unavailable" ? " Dream setting unavailable: "+nextNight.dream.reason : "";
-    const nightLine=nextNight.reason+dreamPart;
-    if (nextNight.state === "available" && Number.isFinite(nextNight.at)) ahead.push(row("nextDream", "Next night check", nightLine, ["nextDream"]));
-    if (input.toward.state === "available") {
-        const t=input.toward, label=capital(t.label);
-        const title=t.sourceKind === "peerReply" ? "Waiting on "+label
-            : t.sourceKind === "statedPlan" ? label : undefined;
-        if (t.started) {
-            ahead.push(row("facing","Waiting on "+t.label,"since "+t.started,["facing"]));
-        } else if (title) {
-            const part=t.hour<12 ? "morning" : t.hour<17 ? "afternoon" : t.hour<21 ? "evening" : "night";
-            const due=t.past ? "Still waiting" : t.today ? "This "+part : t.tomorrow ? "Tomorrow "+part : t.weekday+" "+part;
-            ahead.push(row("facing",title,due,["facing"]));
-        }
+    if (works.length) {
+        const names=[...new Set(works.map(b=>b.agent))].sort().join(" and ");
+        did.push(row("worked","I worked with "+names,conversations(new Set(works.map(b=>b.session)).size)+".",works.map(b=>b.key),first(works),
+            {short:"worked with "+names}));
     }
-    const intentions = input.intentions.state === "available" ? input.intentions.rows : [];
-    intentions.slice().sort((a,b)=>a.at-b.at || a.key.localeCompare(b.key)).slice(0,5).forEach(i=>{
-        const words=plain(i.words), title=i.title || "Something I mean to do";
-        const day=i.time.startsWith("at ") ? "" : i.time;
-        ahead.push(row(i.key, words || title, day, [i.key]));
-    });
-    for (const approval of input.pendingApprovals) ahead.push(row(approval.key,approval.title,"Pending approval",[approval.key]));
-    if (input.conversations.length) {
-        const count=input.conversations.length, places=[...new Set(input.conversations.map(c=>c.surface))].sort().join(" and ");
-        did.push(row("talked","Talked with you",spelled(count)+" "+(count===1 ? "conversation" : "conversations")+(places ? ", on "+places : "")+".",input.conversations.map(c=>c.key)));
+    for (const o of input.own) {
+        const words=plain(o.words), title=plain(o.title), left={
+            found:["I found out",words,"found something out"],
+            made:o.missing ? [title,words,"worked on "+title] : ["I made "+words,title,"made "+words],
+            can:["I can now "+(kit.graphemes(words)[0] || "").toLowerCase()+kit.graphemes(words).slice(1).join(""),title,"learned to do something new"]
+        }[o.kind];
+        did.push(row(o.key,left[0],left[1],[o.key],o.at,{short:left[2],results:o.results}));
     }
-    if (input.builders.length) {
-        const names=[...new Set(input.builders.map(b=>b.agent))].sort().join(" and ");
-        const count=new Set(input.builders.map(b=>b.session)).size;
-        did.push(row("worked","I worked with "+names,spelled(count)+" "+(count===1 ? "conversation" : "conversations")+".",input.builders.map(b=>b.key)));
+    did.sort((a,b)=>a.at-b.at);
+    const night=input.nextDream;
+    if (night.state==="available" && Number.isFinite(night.at)) {
+        const dreams=night.dream.state==="off" ? " Dreams are off."
+            : night.dream.state==="unavailable" ? " Dream setting unavailable: "+night.dream.reason : "";
+        ahead.push(row("nextDream","Next night check",night.reason+dreams,["nextDream"],night.at));
     }
-    // The agent's own decisions of one kind (the kind their owner names, as the Inbox folds them) stand as one row holding each.
-    // A count says what it counts: a kind's decisions are their owner's counts, summed; unreadable, there is no count.
-    const decisionCount=members=>members.every(m=>Number.isInteger(m.decisions)) ? members.reduce((sum,m)=>sum+m.decisions,0) : null;
-    const decisionWords=count=>count === null ? "" : count+" "+(count === 1 ? "decision" : "decisions");
-    const earlierGroups=new Map();
-    input.notes.filter(n=>!n.today).forEach(n=>{
-        const key=n.job ? "job:"+n.job : n.kind ? "decided:"+n.kind : n.key;
-        const failed=n.failed === true;
-        if (!earlierGroups.has(key)) earlierGroups.set(key,{title:n.title || "A note I left you",sources:[],members:[],kind:n.job ? null : n.kind,
-            failure:false});
-        const g=earlierGroups.get(key);
-        if (failed) g.failure=true;
-        g.sources.push(n.key);
-        g.members.push({key:n.key,title:n.title || "A note I left you",decisions:n.decisions,failure:failed,
-            value:n.kind ? decisionWords(decisionCount([n])) : ""});
-    });
-    earlierGroups.forEach(g=>{
-        const many=g.members.length>1;
-        g.value=g.kind ? decisionWords(decisionCount(g.members)) : many ? g.members.length+" notes" : "";
-        if (g.kind && many) g.title+=", and "+(g.members.length-1)+" more";
-        earlier.push(g);
-    });
-    const units=input.notes.filter(n=>n.today && (n.title || n.summary) && !(dreamTitle && ["dream_cycle","rem_cycle"].includes(n.source.toLowerCase())))
-        .map(n=>{
-            const value=row(n.key,n.title || "I left you a note",n.summary,[n.key]);
-            value.failure=n.failed === true;
-            return {value,at:n.at,job:n.job,kind:n.job ? null : n.kind,decisions:n.decisions};
-        });
-    const kinds=new Map();
-    units.forEach(n=>{ if (n.kind) kinds.set(n.kind,[...(kinds.get(n.kind) || []),n]); });
-    const folded=units.filter(n=>!n.kind || kinds.get(n.kind).length<2);
-    kinds.forEach((group,kind)=>{
-        if (group.length<2) return;
-        const newest=group.slice().sort((a,b)=>b.at-a.at || (a.value.id<b.value.id ? -1 : 1)), count=decisionCount(group);
-        const fold=row("did.decided."+kind,newest[0].value.title+", and "+(group.length-1)+" more",decisionWords(count),
-            newest.flatMap(n=>n.value.sources));
-        fold.rows=newest.map(n=>n.value);
-        fold.failure=fold.rows.some(n=>n.failure);
-        folded.push({value:fold,at:newest[0].at,job:null});
-    });
-    // The latest four rows, a fold counting as one.
-    const notes=folded.sort((a,b)=>a.at-b.at).slice(-4);
-    const byJob=new Map();
-    notes.forEach(n=>{
-        if (n.job) {
-            if (!byJob.has(n.job)) byJob.set(n.job,[]);
-            byJob.get(n.job).push(n.value);
-        } else did.push(n.value);
-    });
-    byJob.forEach((group,job)=>{
-        if (group.length<2) { did.push(...group); return; }
-        const failures=group.filter(n=>n.failure), others=group.filter(n=>!n.failure);
-        const result=row("delegation:"+job,"Work I handed off: "+group.length+" notes"+(failures.length ? ", "+failures.length+" failed" : ""),"",
-            failures.concat(others).flatMap(n=>n.sources));
-        result.failure=failures.length>0;
-        did.push(result);
-    });
-    const facts=new Map();
-    [...moments,...intentions,...input.notes,...input.conversations,...input.builders,...input.pendingApprovals].forEach(f=>facts.set(f.key,f));
-    if (dreamAvailable) facts.set("dream",{at:input.dream.at});
-    if (input.nextDream.state === "available") facts.set("nextDream",{at:input.nextDream.at});
-    if (input.toward.state === "available") facts.set("facing",{at:input.toward.at});
-    if (input.thinking.state === "available") facts.set("thinking",{at:input.thinking.at});
-    function boundRows(rows,area) {
-        return rows.filter((r,index)=>{
-            const missing=r.sources.filter(key=>!facts.has(key));
-            if (r.sources.length && !missing.length) return true;
-            omitted.push({id:area+":"+(r.id || r.sources[0] || index),sources:missing});
-            return false;
-        });
-    }
-    // Reject only the row that cannot bind, before any date comparison.
-    did=boundRows(did,"did"); ahead=boundRows(ahead,"ahead"); earlier=boundRows(earlier,"earlier");
-    function atFor(r) {
-        const sources=r.sources.map(key=>facts.get(key));
-        if (r.id === "talked") {
-            const starts=sources.filter(s=>s.start !== null).map(s=>s.start);
-            return starts.length ? Math.min(...starts) : Math.max(...sources.map(s=>s.end));
-        }
-        const times=sources.map(s=>s.at).filter(Number.isFinite);
-        return times.length ? Math.min(...times) : undefined;
-    }
-    function ends(keys,startField,endField) {
-        const start=keys.slice().sort((a,b)=>facts.get(a)[startField]-facts.get(b)[startField])[0];
-        const end=keys.slice().sort((a,b)=>facts.get(b)[endField]-facts.get(a)[endField])[0];
-        return start===end ? [start] : [start,end];
-    }
-    function chronological(a,b) {
-        const left=atFor(a), right=atFor(b);
-        // Undated facts follow the timeline without inventing an instant for them.
-        if (left === undefined || right === undefined) {
-            if (left !== right) return left === undefined ? 1 : -1;
-        } else if (left !== right) return left-right;
-        return a.id<b.id ? -1 : a.id>b.id ? 1 : 0;
-    }
-    did.sort(chronological);
-    ahead.sort(chronological);
-    const newest=g=>Math.max(...g.sources.map(key=>facts.get(key).at));
-    earlier.sort((a,b)=>Number(b.failure)-Number(a.failure) || newest(b)-newest(a));
-    for (const r of did) {
-        if (r.id === "kept" || r.id === "worked") r.sources=ends(r.sources,"at","at");
-        else if (r.id === "talked") {
-            const withStart=r.sources.filter(key=>facts.get(key).start !== null);
-            const start=withStart.slice().sort((a,b)=>facts.get(a).start-facts.get(b).start)[0];
-            const end=r.sources.slice().sort((a,b)=>facts.get(b).end-facts.get(a).end)[0];
-            r.sources=start === undefined || start===end ? [end] : [start,end];
+    if (input.toward.state==="available") {
+        const t=input.toward, waits=t.started || t.sourceKind==="peerReply";
+        const part=t.hour<12 ? "morning" : t.hour<17 ? "afternoon" : t.hour<21 ? "evening" : "night";
+        if (waits || t.sourceKind==="statedPlan") {
+            ahead.push(row("facing",waits ? "Waiting on "+(t.started ? t.label : capital(t.label)) : capital(t.label),t.started ? "Since "+t.started
+                : t.past ? "Still waiting" : t.today ? "This "+part : t.tomorrow ? "Tomorrow "+part : t.weekday+" "+part,["facing"],
+                t.started ? undefined : t.at));
         }
     }
-    // Native binding supplies verified dates, localized gutters, links and availability.
-    // Both renderers receive this same prepared result.
-    return {did,ahead,earlier,omitted};
+    const intentions=input.intentions.state==="available" ? input.intentions.rows : [];
+    intentions.slice().sort((a,b)=>a.at-b.at || a.key.localeCompare(b.key)).slice(0,5).forEach(i=>
+        ahead.push(row(i.key,i.title || "Something I mean to do",i.time.startsWith("at ") ? "" : i.time,[i.key],i.at)));
+    ahead.sort((a,b)=>(a.at || Infinity)-(b.at || Infinity));
+    return {asked:news("asked"),changed,did,ahead};
 }
+const foldedRows=(id,title,rows)=>({id,title,tone:"quiet",rows});
 function face(input) {
-    if (input.mode === "waiting") return {title:"Today",
-        sections:[{id:"waiting",style:"waiting",rows:[{id:"waiting",title:run(input)}]}]};
-    const decision=run(input), sections=[];
-    // A row leads only where its key leads; the user's decisions stand beside this face, drawn by the app.
-    const keys=input.keys, open=key=>(keys[key]||{}).open;
-    const waiting=input.waitingRows.map(r=>({id:r.id,title:r.title,detail:r.detail,open:open(r.id)}));
-    if (input.waitingDesk) waiting.push({id:"desk",title:run(input.waitingDesk),open:open("desk")});
-    for (let i=0;i<waiting.length;i+=256) {
-        sections.push({id:"waiting:"+i,title:"Waiting for you",style:"list",rows:waiting.slice(i,i+256)});
+    const today=run(input), sections=[], open=key=>(input.keys[key] || {}).open;
+    const told=n=>({id:n.key,title:n.title || "A note I left you",detail:n.detail || undefined,value:n.count>1 ? String(n.count) : undefined,
+        at:iso(n.at),tone:n.failed ? "failed" : undefined,open:open(n.key)});
+    function newsSection(id,title,part) {
+        if (!part.rows.length) return;
+        const rows=part.rows.slice(0,6).map(told), rest=part.rows.slice(6).map(told);
+        if (part.more>0) rest.push({id:id+":older",title:"And "+part.more+" older",tone:"quiet"});
+        if (rest.length) rows.push(foldedRows(id+":more","And "+(part.rows.length-6+part.more)+" more",rest));
+        sections.push({id,title,style:"list",rows});
     }
-    const facts=new Map();
-    for (const field of ["moments","intentions"]) {
-        if (["available","partial"].includes(input[field].state)) for (const fact of input[field].rows) facts.set(fact.key,fact);
+    newsSection("asked","Answers you haven't read",today.asked);
+    newsSection("changed","What changed",today.changed);
+    sections.push(...yourDay(input.day,input.plans.filter(p=>p.dated),open));
+    const counting=input.plans.filter(p=>!p.dated).map(p=>planRow(p,open));
+    if (counting.length) sections.push({id:"counting",title:"What you're counting on",style:"list",rows:counting});
+    const mine=r=>{
+        const key=r.sources.find(open);
+        return {id:key || r.id,title:r.title,detail:r.detail,at:iso(r.at),open:key ? open(key) : undefined,
+            rows:r.results && r.results.length ? r.results.map(told) :
+                r.quotes ? r.quotes.map((title,i)=>({id:"kept:"+i,title,tone:"quiet"})) : undefined};
+    };
+    const own=today.did.map(mine);
+    if (today.ahead.length) own.push({id:"own:ahead",title:"Ahead of me",rows:today.ahead.map(mine)});
+    if (own.length) {
+        const did=today.did.map(r=>r.short), last=did.pop();
+        const line=last ? "I "+(did.length ? did.join(", ")+" and " : "")+last+"." : "Quiet so far.";
+        sections.push({id:"did",style:"list",rows:[{id:"own",title:"My day",detail:line,tone:"quiet",rows:own}]});
     }
-    for (const field of ["notes","conversations","builders","pendingApprovals"]) for (const fact of input[field]) facts.set(fact.key,fact);
-    for (const [key,field] of [["dream","dream"],["nextDream","nextDream"],["facing","toward"],["thinking","thinking"]]) {
-        if (["available","partial"].includes(input[field].state)) facts.set(key,input[field]);
-    }
-    function at(keys,newest=false) {
-        const times=keys.map(key=>(facts.get(key)||{}).at).filter(Number.isFinite);
-        if (keys.some(key=>key.startsWith("moment:")) && Number.isFinite(input.moments.firstAt)) times.push(input.moments.firstAt);
-        if (!times.length) return undefined;
-        return new Date((newest ? Math.max(...times) : Math.min(...times))*1000).toISOString();
-    }
-    // A row that leads somewhere takes the key of the source it leads to; a row holding others leads nowhere itself.
-    function drawn(row) {
-        const linked=row.rows ? undefined : row.sources.find(key=>open(key)), id=linked || row.id;
-        if (row.id === "facing" && input.toward.started) return {id,title:row.title,value:row.line};
-        return {id,title:row.title,detail:row.line,at:at(row.sources),tone:row.failure ? "failed" : undefined,open:linked ? open(linked) : undefined,
-            rows:row.rows ? row.rows.map(drawn) : undefined};
-    }
-    for (const area of ["did","ahead"]) {
-        const rows=[];
-        for (const row of decision[area]) {
-            const shown=drawn(row);
-            rows.push(shown);
-            row.details.forEach((title,i)=>rows.push({id:"detail:"+shown.id+":"+i,title,tone:"quiet"}));
-        }
-        for (let i=0;i<rows.length;i+=256) sections.push({id:i === 0 ? area : area+":"+i,title:area === "did" ? "What I did" : "Ahead",
-            style:area === "did" ? "timeline" : "list",rows:rows.slice(i,i+256)});
-    }
-    const earlier=decision.earlier.map(group=>{
-        const order=group.members.slice().sort((a,b)=>facts.get(b.key).at-facts.get(a.key).at);
-        const tone=group.failure ? "failed" : "quiet", fold=group.kind && group.members.length>1;
-        const rows=fold ? order.map(m=>({id:m.key,title:m.title,value:m.value || undefined,
-            at:at([m.key]),tone:m.failure ? "failed" : "quiet",open:open(m.key)})) : undefined;
-        const target=group.failure ? order.find(m=>m.failure) : order[0];
-        const note=facts.get(target.key);
-        return {id:fold ? "earlier.decided."+group.kind : target.key,title:fold ? group.title : target.title,
-            detail:note.source === "attention.delivery" && note.failed === false ? note.summary : undefined,
-            value:group.value || undefined,at:fold ? at(group.sources,true) : at([target.key]),
-            tone,open:fold ? undefined : open(target.key),rows};
-    });
-    for (const row of decision.omitted) earlier.push({id:"omitted:"+row.id,title:"Something I couldn't show",
-        detail:row.sources.length ? "What it was drawn from is missing: "+row.sources.join(", ")+"." : "It has nothing to be drawn from.",tone:"quiet"});
     const gaps=input.availability ? input.availability.unavailable.slice() : [];
-    for (const [field,label] of [["moments","Memory"],["dream","Dream"],["nextDream","Dream schedule"],
-        ["toward","Direction"],["thinking","Thinking"],["intentions","Intentions"]]) {
+    for (const [field,label] of [["moments","Memory"],["dream","Dream"],["nextDream","Dream schedule"],["toward","Direction"],["intentions","Intentions"]]) {
         const source=input[field];
         if (["unavailable","partial"].includes(source.state)) {
-            gaps.push(label+(source.state === "partial" ? " is only partly readable." : " can't be read right now.")+(source.reason ? " "+source.reason : ""));
+            gaps.push(label+(source.state==="partial" ? " is only partly readable." : " can't be read right now.")+(source.reason ? " "+source.reason : ""));
         }
     }
-    [...new Set(gaps)].forEach((title,i)=>earlier.push({id:"source-gap:"+i,title,tone:"quiet"}));
-    // A section holds at most 256 rows, nested ones counted, so a folded group weighs what it holds.
-    const weight = entry => 1 + (entry.rows || []).reduce((sum, child) => sum + weight(child), 0);
-    let part = [], used = 0, offset = 0;
-    const close = () => { if (part.length) { sections.push({id:"earlier:"+offset,title:"Earlier",style:"values",rows:part}); offset += part.length; part = []; used = 0; } };
-    for (const entry of earlier) {
-        if (part.length && used + weight(entry) > 256) close();
-        part.push(entry); used += weight(entry);
-    }
-    close();
+    const unread=[...new Set(gaps)].slice(0,100).map((title,i)=>({id:"source-gap:"+i,title,tone:"quiet"}));
+    if (unread.length) sections.push({id:"gaps",title:"What I couldn't read",style:"list",rows:unread});
     sections.push({id:"queues",style:"flow",rows:[
-        {id:"approvals",title:"Approvals and past decisions",open:"page:today/approvals"},
-        {id:"inbox",title:"Every note I've left you",open:"page:today/inbox"},
-        {id:"rem",title:"Growth proposals",open:"page:today/cognitionProposals"}
+        {id:"approvals",title:"Approvals and past decisions",open:open("approvals")},
+        {id:"inbox",title:"Every note I've left you",open:open("inbox")},
+        {id:"rem",title:"Growth proposals",open:open("rem")}
     ]});
-    const failed=(input.notes || []).filter(n=>n.failed === true).length;
-    return {title:"Today",line:dayLine(input,decision.did.reduce((n,row)=>n+(row.rows ? row.rows.length : 1),0),failed),sections};
+    return {title:"Today",line:pageLine(input,today),sections};
 }
-function dayLine(input,did,failed) {
-    const part=input.hour<12 ? "morning" : input.hour<17 ? "afternoon" : "evening";
-    const day=did===0 ? "A quiet "+part+" so far." : did<=2 ? "A quiet "+part+"." : "I've had a full "+part+".";
-    const n=input.waiting.count;
-    const countWord=count=>["one","two","three","four","five","six","seven","eight","nine","ten"][count-1] || "several";
-    const wrong=count=>{ const w=countWord(count); return w+" "+(count===1 ? "thing" : "things")+" went wrong."; };
-    const cap=text=>text[0].toUpperCase()+text.slice(1);
-    if (!input.waiting.readable) return failed>0 ? day+" "+cap(wrong(failed)) : day;
-    if (n===0) {
-        if (failed>0) return day+" Nothing waits for your answer; "+wrong(failed);
-        return input.moments.state==="available" ? day+" Nothing is waiting on you." : day;
+const planTone={ended:"done",broken:"attention"};
+const planRow=(plan,open)=>({id:plan.key,title:plan.title,detail:plan.said || undefined,tone:planTone[plan.state],
+    at:plan.allDay ? undefined : iso(plan.at),open:open(plan.key)});
+function yourDay(day,plans,open) {
+    const lineRow=line=>{
+        const state=line.phase==="canceled" ? "Canceled" : line.phase==="ongoing" ? "Now" : line.overdue ? "Overdue" : "";
+        const detail=[state,line.allDay ? "All day" : "",line.place].filter(Boolean).join(" · ");
+        return {id:line.key,title:line.title,detail:detail || undefined,at:line.allDay ? undefined : iso(line.at),open:open(line.key)};
+    };
+    const byTime=(a,b)=>a.at===b.at ? 0 : a.at===undefined ? 1 : b.at===undefined ? -1 : a.at<b.at ? -1 : 1;
+    const rest=[...day.events.slice(day.leading).map(lineRow),...day.reminders.map(lineRow),
+        ...plans.filter(p=>p.state!=="ended").map(p=>planRow(p,open))].sort(byTime);
+    const active=[...day.events.slice(0,day.leading).map(lineRow),...rest];
+    const closed=[...day.closed.map(lineRow),...plans.filter(p=>p.state==="ended").map(p=>planRow(p,open))];
+    const rows=active.slice(0,20);
+    if (day.overdue>0) rows.push({id:"day:overdue",title:day.overdue+(day.overdue===1 ? " reminder is overdue" : " reminders are overdue"),tone:"attention"});
+    if (!rows.length && !closed.length) return [];
+    const sections=[{id:"day",title:"Your day",style:"timeline",rows}];
+    let room=256-rows.length;
+    function group(id,items,title) {
+        for (let i=0;i<items.length;) {
+            if (room<2) {
+                sections.push({id:"day:"+sections.length,style:"timeline",rows:[]});
+                room=256;
+            }
+            const chunk=items.slice(i,i+room-1);
+            sections[sections.length-1].rows.push(foldedRows(i ? id+":"+i : id,title(chunk),chunk));
+            room-=chunk.length+1;
+            i+=chunk.length;
+        }
     }
-    const waiting=cap(countWord(n))+" "+(n===1 ? "thing is" : "things are")+" waiting on you.";
-    return failed>0 ? day+" "+waiting+" "+cap(wrong(failed)) : day+" "+waiting;
+    group("day:more",active.slice(20),part=>"And "+part.length+" more today");
+    const canceled=day.closed.filter(line=>line.phase==="canceled").length;
+    const label=!canceled ? "Ended" : canceled===closed.length ? "Canceled" : "Ended or canceled";
+    group("day:closed",closed,part=>label+" ("+part.length+")");
+    return sections;
+}
+function pageLine(input,today) {
+    const things=n=>capital(counted(n))+" "+(n===1 ? "thing" : "things"), said=[];
+    const failed=today.changed.rows.filter(n=>n.failed).length;
+    const asked=today.asked.rows.length+today.asked.more, changed=today.changed.rows.length+today.changed.more;
+    if (input.waiting.count>0) said.push(things(input.waiting.count)+(input.waiting.count===1 ? " is" : " are")+" waiting on you.");
+    if (failed) said.push(things(failed)+" went wrong.");
+    else if (asked) said.push(capital(counted(asked))+" "+(asked===1 ? "answer" : "answers")+" you haven't read.");
+    else if (changed) said.push(things(changed)+" changed.");
+    if (said.length) return said.join(" ");
+    if (!input.waiting.readable || input.news.state!=="available" || input.endings.state!=="available") return "I can't see everything right now.";
+    const part=input.hour<12 ? "morning" : input.hour<17 ? "afternoon" : input.hour<21 ? "evening" : "night";
+    return "You're all caught up. Have a good "+part+".";
 }

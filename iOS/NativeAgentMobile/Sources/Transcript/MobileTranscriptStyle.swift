@@ -3,7 +3,7 @@ import NativeAgentShared
 import SwiftUI
 import UIKit
 
-// Blueprint: | `MobileTranscriptStyle.swift` | The phone's transcript look (UIKit tokens at the reader's text size) for the press's Shared renderer, and action links |
+// Blueprint: | `MobileTranscriptStyle.swift` | The phone's transcript look (UIKit tokens at the reader's text size) for the press's Shared renderer, and action links, the line of what the user held over a message and the place a line of what the agent did opens among them |
 
 enum TranscriptMetrics {
     static let documentInset: CGFloat = NativeAgentSpacing.md
@@ -37,10 +37,12 @@ enum TranscriptInk {
 
 enum TranscriptLink: Equatable {
     case fold(String)
+    case hand(String)
+    case place(String)
     case olderHistory
     case sendNow(UUID)
-    case wholeMessage(UUID)
     case retrySend(UUID)
+    case open(String)
 
     static let scheme = "nativeagent-transcript"
 
@@ -49,10 +51,12 @@ enum TranscriptLink: Equatable {
             let path: String
             switch self {
             case .fold(let group): path = "/fold/" + group
+            case .hand(let message): path = "/hand/" + message
+            case .place(let link): path = "/place/" + link
             case .olderHistory: path = "/older"
             case .sendNow(let id): path = "/send-now/" + id.uuidString
-            case .wholeMessage(let id): path = "/whole/" + id.uuidString
             case .retrySend(let id): path = "/retry/" + id.uuidString
+            case .open(let place): path = "/open/" + place
             }
             var parts = URLComponents()
             parts.scheme = Self.scheme
@@ -72,10 +76,12 @@ enum TranscriptLink: Equatable {
         let value = parts.count > 1 ? parts[1] : ""
         switch action {
         case "fold" where !value.isEmpty: self = .fold(value)
+        case "hand" where !value.isEmpty: self = .hand(value)
+        case "place" where !value.isEmpty: self = .place(value)
         case "older": self = .olderHistory
         case "send-now": guard let id = UUID(uuidString: value) else { return nil }; self = .sendNow(id)
-        case "whole": guard let id = UUID(uuidString: value) else { return nil }; self = .wholeMessage(id)
         case "retry": guard let id = UUID(uuidString: value) else { return nil }; self = .retrySend(id)
+        case "open" where !value.isEmpty: self = .open(value)
         default: return nil
         }
     }
@@ -103,13 +109,17 @@ extension TranscriptLook {
             foldHeadline: quiet, codeLabel: font(.caption2, .medium),
             label: .label, secondary: TranscriptInk.aside, listMarker: TranscriptInk.aside, trouble: { TranscriptInk.trouble },
             styleLink: { link, base, attributes in
-                if TranscriptLink(link) != nil {
+                let action = TranscriptLink(link)
+                if case .open? = action { return }
+                if action != nil {
                     attributes[.font] = try TranscriptRenderer.styled(base, bold: true, italic: false, code: false)
                     attributes[.foregroundColor] = TranscriptInk.action
                 } else {
                     attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 }
             },
-            foldLink: { group in try TranscriptLink.fold(group).url })
+            foldLink: { group in try TranscriptLink.fold(group).url },
+            handLink: { message in try TranscriptLink.hand(message).url },
+            placeLink: { place in try TranscriptLink.place(place).url }, waiting: TranscriptInk.action)
     }
 }

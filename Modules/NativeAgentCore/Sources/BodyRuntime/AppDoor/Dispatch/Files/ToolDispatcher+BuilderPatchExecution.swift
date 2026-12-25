@@ -188,7 +188,7 @@ extension ToolDispatcher {
             ]
             if case .string(let format)? = result["patch_format"] { entry["patch_format"] = format }
             let (auditURL, auditError) = builderWriteAudit(runId: runId, entry: entry, dataRoot: dataRoot)
-            result["runId"] = .string(runId)
+            result["run_id"] = .string(runId)
             result["audit_path"] = .string(auditURL.path)
             if let auditError { result["audit_error"] = .string(auditError) }
             return .object(result)
@@ -233,7 +233,7 @@ extension ToolDispatcher {
                 owner: tmpURL.path,
                 instruction: "Repair temporary patch storage at the reported path. The patch was not applied.")
             env.merge([
-                "runId": .string(runId),
+                "run_id": .string(runId),
                 "audit_path": .string(auditURL.path),
             ], uniquingKeysWith: { _, receipt in receipt })
             if let auditErr { env["audit_error"] = .string(auditErr) }

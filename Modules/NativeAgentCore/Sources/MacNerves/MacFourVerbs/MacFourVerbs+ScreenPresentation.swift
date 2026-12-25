@@ -59,7 +59,7 @@ extension MacFourVerbs {
                 }
                 continue
             }
-            let row = supplement.contents.flatMap(\.rows).first {
+            let row = supplement.contents.lazy.flatMap(\.rows).first {
                 $0.provenance == .ax && $0.sourceAXPath == candidate.sourceAXPath && $0.label == candidate.label
             }
             var details = control?.states ?? []
@@ -112,11 +112,10 @@ extension MacFourVerbs {
     }
 
     static func zoom(
-        _ percept: MacLookPercept, supplement: MacFourVerbsSupplement?,
+        _ percept: MacLookPercept, rows: [MacLookAffordance], controls: [MacLookAffordance], supplement: MacFourVerbsSupplement?,
         mergedAXPaths: Set<[Int]>, focusedControl: (label: String, kind: String)?, part: String?
     ) -> (paths: [[Int]], visual: Bool, pixelText: String, fullPixelText: String) {
-        let (rows, controls) = partition(percept)
-        var known = Set((controls + rows).compactMap {
+        var known = Set(percept.affordances.compactMap {
             MacScreenText($0.label, redacted: $0.labelJSON).display.map(normalize)
         } + percept.readouts.compactMap { $0.displayText.map(normalize) })
         let addedControls = (supplement?.controls ?? []).filter { control in
@@ -150,8 +149,7 @@ extension MacFourVerbs {
         }
         let fullPixelText = MacScreenRender.pixelEvidence(contents: contents,
             controls: addedControls, values: values)
-        guard let part, !normalize(part).isEmpty else { return ([], false, fullPixelText, fullPixelText) }
-        let needle = normalize(part)
+        guard let needle = part.map(normalize), !needle.isEmpty else { return ([], false, fullPixelText, fullPixelText) }
         let words = Set(needle.split(separator: " ").map(String.init))
         let visual = (words.contains("canvas") || words.contains("world") || words.contains("viewport")
             || needle.contains("visual surface")) && contents.contains { $0.kind == .canvas }
@@ -202,6 +200,7 @@ extension MacFourVerbs {
             "shortcut": "key", "keys": "key"]
         let joined = words.joined(separator: "_").replacingOccurrences(of: "-", with: "_")
         let head = isRightClick(raw) ? "click"
+            : joined == MacActVerb.goToFolder.rawValue ? joined
             : ["double_click", "doubleclick", "dbl_click"].contains(joined) ? "double_click"
             : ["triple_click", "tripleclick"].contains(joined) ? "triple_click"
             : words.first.map { synonyms[$0] ?? $0 } ?? ""
@@ -228,12 +227,14 @@ extension MacFourVerbs {
         case .toggle: return "Toggled"
         case .dismiss: return "Dismissed"
         case .scroll: return "Scrolled \(direction.rawValue) in"
+        case .goToFolder: return "Went to the folder in the panel holding"
         }
     }
 
     static func attempted(_ verb: MacActVerb, direction: ScrollDirection) -> String {
         switch verb {
         case .scroll: return "Tried to scroll \(direction.rawValue) in"
+        case .goToFolder: return "Tried to go to the folder in the panel holding"
         default: return "Tried to \(verb.rawValue)"
         }
     }
@@ -246,19 +247,6 @@ extension MacFourVerbs {
             detail: ["error": .string("target_point_obstructed")])
     }
 
-    struct EffectWords {
-        let sentence: String
-        let status: String
-    }
-
-    static func effectWords(output: [String: JSONValue]) -> EffectWords {
-        let status = string(output["status"]) ?? "acted_unobserved"
-        return EffectWords(
-            sentence: (string(output["status_note"]) ?? string(output["guidance"])
-                ?? "The input went out, but the declared effect could not be read back."),
-            status: status)
-    }
-
     static func refusalWords(_ code: String, sent: Int64? = nil) -> String {
         switch code {
         case "focus_moved":
@@ -267,7 +255,7 @@ extension MacFourVerbs {
             case let count?: "\(count) input events went out before that."
             case nil: "Some input may already have landed."
             }
-            return "keyboard focus left the field I was aiming at, so I stopped. \(landed) Read the screen to see where focus is before typing again."
+            return "keyboard focus left the field I was aiming at, so I stopped. \(landed)"
         case "window_not_key":
             return "another window has the keyboard right now, so the keystroke would have gone "
                 + "somewhere else — nothing was sent."
@@ -276,9 +264,9 @@ extension MacFourVerbs {
         case "frame_window_gone", "frame_app_gone":
             return "what I was looking at isn't there any more — nothing was touched."
         case "verb_not_supported_on_element", "unsupported_explicit_ax_action":
-            return "that control does not support this action. Use mac.look for this app to inspect its controls and supported actions."
+            return "that control does not support this action."
         case "enabled_state_unavailable", "ax_evidence_unavailable", "window_evidence_unavailable":
-            return "the required Accessibility evidence could not be read. Read this app again before acting."
+            return "the required Accessibility evidence could not be read."
         case "observer_unavailable":
             return "I couldn't watch that app for the effect, so I didn't press anything blind."
         default:
@@ -308,7 +296,7 @@ extension MacFourVerbs {
             if fix != .null { remedy = fix }
         }
         return MacFourVerbsReply(ok: false,
-            text: "\(outcome): \(cause)" + (readOnly ? "" : "\nInspect \(app ?? "the affected app") before another action."),
+            text: "\(outcome): \(cause)",
             detail: ["status": .string(status),
                 "reason": .string(code), "error": .string(code),
                 "detail": .string(cause), "message": .string(cause), "effects": .string(effects.rawValue),
@@ -339,30 +327,6 @@ extension MacFourVerbs {
         return MacFourVerbsReply(ok: false, text: line + "\n" + screen, detail: ["error": .string("no_match")])
     }
 
-    func ambiguousPhysical(_ target: String, candidates: [ActTarget], screen: String) -> MacFourVerbsReply {
-        let names = candidates.map(Self.recoveryName).joined(separator: ", ")
-        return MacFourVerbsReply(
-            ok: false,
-            text: "More than one thing matches \"\(target)\": \(names). Which one? I haven't touched anything.\n" + screen,
-            detail: ["error": .string("ambiguous"), "target": .string(target),
-                     "candidates": .array(candidates.map(Self.candidateDetail))]
-        )
-    }
-
-    static func candidateDetail(_ candidate: ActTarget) -> JSONValue {
-        .object([
-            "role": .string(candidate.kind),
-            "label": candidate.label.map(JSONValue.string) ?? .null,
-            "target": .string(candidate.ordinal.map { "row \($0)" }
-                ?? candidate.roleOrdinal.map { "\(candidate.kind) \($0)" }
-                ?? candidate.label ?? candidate.kind),
-            "position": candidate.frame.map { frame in
-                .object(["x": .double(frame.x), "y": .double(frame.y),
-                         "width": .double(frame.w), "height": .double(frame.h)])
-            } ?? .null,
-        ])
-    }
-
     static func seconds(_ value: Double) -> String {
         String(format: "%.1fs", max(0, value))
     }
@@ -374,7 +338,7 @@ extension MacFourVerbs {
                 "bundle_identifier", "process_identifier",
                         "posted_events", "requested_events_emitted", "effects_may_have_occurred",
                         "ax_outcome", "ax_emission_attempted", "ax_cause", "ax_native_code", "ax_outcomes", "ax_readback", "ax_delivered",
-                        "menu_cleanup", "cleanup_receipt"] {
+                        "cleanup_receipt", "saved_file", "typed_path"] {
                 detail[key] = output[key]
             }
         }
@@ -390,7 +354,7 @@ extension MacFourVerbs {
         detail["verification"] = .string(MacControl.verificationState(action: result.action, result: result).rawValue)
         let output = object(result.output)
         for key in ["status", "verified", "status_reason", "status_note", "verification_evidence", "verification_scope", "method",
-                    "intervened", "sheet_appeared", "modal_appeared", "modal", "expectation"] {
+                    "intervened", "sheet_appeared", "modal_appeared", "modal"] {
             detail[key] = output[key]
         }
         if detail["status"] == .string("outcome_unknown"), let app {

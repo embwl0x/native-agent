@@ -77,9 +77,7 @@ actor TelegramTurnCardRestartRepairer {
                     text,
                     TelegramTurnControlCallback.clearedReplyMarkup
                 )
-            } catch let failure as TelegramAPIFailure
-                where failure.telegramDescription?
-                    .localizedCaseInsensitiveContains("message to edit not found") == true {}
+            } catch let failure as TelegramAPIFailure where failure.messageIsGone {}
         }
 
         var failures: [String] = []
@@ -100,9 +98,7 @@ actor TelegramTurnCardRestartRepairer {
                     if record.phase == .completed {
                         do {
                             try await deleteCard(token, record.chatId, record.messageId)
-                        } catch let failure as TelegramAPIFailure
-                            where failure.telegramDescription?
-                                .localizedCaseInsensitiveContains("message to delete not found") == true {}
+                        } catch let failure as TelegramAPIFailure where failure.messageIsGone {}
                     } else if let terminalText = record.terminalText, !terminalText.isEmpty {
                         try await edit(record, terminalText)
                     }

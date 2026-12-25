@@ -8,7 +8,7 @@ import NativeAgentShared
 
 final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
     private struct State {
-        var limit: Int
+        let limit: Int
         var continuation: CheckedContinuation<ResearchHTTPResponse, Error>?
         var session: URLSession?
         var task: URLSessionDataTask?
@@ -26,12 +26,10 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
         }
     }
     private let state: Mutex<State>
-    private let pdfLimit: Int?
     private let publicOrigin: Bool
 
-    init(limit: Int, pdfLimit: Int?, publicOrigin: Bool) {
+    init(limit: Int, publicOrigin: Bool) {
         state = Mutex(State(limit: limit))
-        self.pdfLimit = pdfLimit
         self.publicOrigin = publicOrigin
     }
 
@@ -83,6 +81,15 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
         return true
     }
 
+    static func fetchAddress(_ url: URL) throws -> URL {
+        guard url.scheme?.lowercased() == "http" else { return url }
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        parts?.scheme = "https"
+        if parts?.port == 80 { parts?.port = nil }
+        guard let secure = parts?.url else { throw ResearchClientError.transport("Could not form an HTTPS address for \(url).") }
+        return secure
+    }
+
     static func checkRedirect(_ url: URL, publicOrigin: Bool) throws {
         guard publicOrigin else { return }
         do {
@@ -93,13 +100,10 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         do {
-            guard var url = request.url else { throw ResearchClientError.transport("Redirect has no URL") }
+            guard let destination = request.url else { throw ResearchClientError.transport("Redirect has no URL") }
+            let url = try Self.fetchAddress(destination)
             var request = request
-            if url.scheme?.lowercased() == "http", var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-                parts.scheme = "https"
-                if parts.port == 80 { parts.port = nil }
-                if let secure = parts.url { url = secure; request.url = secure }
-            }
+            request.url = url
             try Self.checkRedirect(url, publicOrigin: publicOrigin)
             completionHandler(request)
         } catch {
@@ -151,7 +155,6 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
         }
         let stopped = state.withLock { state in
             state.response = http
-            if let pdfLimit, http.mimeType?.lowercased() == "application/pdf" { state.limit = pdfLimit }
             return state.finished || state.cancelled
         }
         completionHandler(stopped ? .cancel : .allow)
@@ -161,11 +164,6 @@ final class BoundedResearchDownload: NSObject, URLSessionDataDelegate {
         let result = state.withLock { state -> ResearchHTTPResponse? in
             guard !state.finished else { return nil }
             state.observedBytes += data.count
-            if let pdfLimit, state.body.count < 5 {
-                var signature = state.body
-                signature.append(contentsOf: data.prefix(5 - signature.count))
-                if signature == Data("%PDF-".utf8) { state.limit = pdfLimit }
-            }
             let remaining = max(0, state.limit - state.body.count)
             state.body.append(contentsOf: data.prefix(remaining))
             return data.count > remaining ? state.snapshot(truncated: true) : nil

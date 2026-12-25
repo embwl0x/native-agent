@@ -12,10 +12,6 @@ public enum DataRootDiskHygiene {
 
     public static let defaultDirectoryThreshold: Int64 = 128 * 1024 * 1024
 
-    public static let defaultMaxScannedEntries = 50_000
-
-    public static let defaultMaxDepth = 7
-
     public static func scan(dataRoot: URL) -> DiskHygieneReport {
         let startedAt = Date()
         let fm = FileManager.default
@@ -32,9 +28,6 @@ public enum DataRootDiskHygiene {
             readFailures.append("installed embedding metadata: \(error.localizedDescription)")
         }
         var offenders: [DiskHygieneOffender] = []
-        var scanned = 0
-        var truncated = false
-        var depthTruncated = false
         var directoryBytes: [String: Int64] = [:]
         let namedRoots = Set(residueRelativePrefixes.map { ($0 as NSString).lastPathComponent })
         var rootFiles: [String: Int64] = [:]
@@ -56,25 +49,26 @@ public enum DataRootDiskHygiene {
                     }
                 }
             }
-            guard !truncated else { return subtree }
             let entries: [URL]
             do {
                 entries = try fm.contentsOfDirectory(at: dir,
                     includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey], options: [])
+            } catch CocoaError.fileReadNoSuchFile {
+                return subtree
             } catch {
                 readFailed = true
                 readFailures.append("\(relativePath(of: dir, under: dataRoot)): \(error.localizedDescription)")
                 return subtree
             }
             for entry in entries {
-                scanned += 1
-                if scanned > defaultMaxScannedEntries { truncated = true; return subtree }
                 let values: URLResourceValues
                 do {
                     values = try entry.resourceValues(forKeys: [
                         .isDirectoryKey, .isRegularFileKey, .fileSizeKey, .isSymbolicLinkKey])
                     guard values.isSymbolicLink != nil, values.isDirectory != nil,
                           values.isRegularFile != nil else { throw CocoaError(.fileReadUnknown) }
+                } catch CocoaError.fileReadNoSuchFile {
+                    continue
                 } catch {
                     readFailed = true
                     readFailures.append("\(relativePath(of: entry, under: dataRoot)): \(error.localizedDescription)")
@@ -82,11 +76,7 @@ public enum DataRootDiskHygiene {
                 }
                 if values.isSymbolicLink == true { continue }
                 if values.isDirectory == true {
-                    if depth < defaultMaxDepth {
-                        subtree += walk(entry, depth: depth + 1)
-                    } else {
-                        depthTruncated = true
-                    }
+                    subtree += walk(entry, depth: depth + 1)
                     continue
                 }
                 if values.isRegularFile == true {
@@ -142,8 +132,6 @@ public enum DataRootDiskHygiene {
             largeFiles: offenders,
             totalBytes: total,
             totalOverBudget: total - staticModelBytes > defaultTotalThreshold,
-            truncated: truncated,
-            depthTruncated: depthTruncated,
             readFailed: readFailed,
             readFailures: readFailures,
             largeDirectories: directoryOffenders,

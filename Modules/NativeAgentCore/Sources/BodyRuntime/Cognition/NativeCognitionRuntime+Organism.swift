@@ -15,7 +15,7 @@ extension NativeCognitionRuntime {
         let stream = await ApprovalLifecycleBus.shared.events()
         guard !isFlushedForTermination, approvalLifecycleObservationTask == nil else { return }
         approvalLifecycleObservationTask = Task { [weak self] in
-            for await event in stream where event.phase == .requested || event.phase == .resolved {
+            for await event in stream where event.phase == .requested || event.phase == .resolved && event.record.replacedBy == nil {
                 guard !Task.isCancelled else { return }
                 await self?.ingestApprovalLifecycleEvent(event)
                 if event.phase == .resolved, event.record.action == CognitiveSubstrate.careLifeApprovalAction,
@@ -186,13 +186,13 @@ extension NativeCognitionRuntime {
         do {
             try await organismKernel.ingest(signal, movesFeelings: CognitiveSomaticSignals.movesFeelings(.dreamCompleted), parent: parent)
         } catch {
-            return .failure(.ioFailure("Dream completion field repair remains owed: " + DreamPart.redact(error.localizedDescription)))
+            return .failure(.ioFailure("The dream could not be felt: " + DreamPart.redact(error.localizedDescription)))
         }
         await drainFeltResolutionsIntoSubstrate(mindEpoch: mindEpoch)
         bodyReadOrder.write { cachedBodyRead = nil }
         guard await organismKernel.hasCompletedDream(signal.id),
               await persistOrganismContinuity(reason: "dream:\(signal.id.uuidString)") else {
-            return .failure(.ioFailure("dream completion remains owed; body did not persist it"))
+            return .failure(.ioFailure("The dream was felt, and the body did not save it."))
         }
         return .success(())
     }
@@ -372,7 +372,6 @@ extension NativeCognitionRuntime {
         }
         let wasRestoreFrozen = organismRestoreFailedHard
         if reset {
-            persistedOrganismFile = nil
             organismRestoreFailedHard = false
         }
         let action = reset ? "reset" : "settle"

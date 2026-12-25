@@ -26,9 +26,7 @@ enum AgentWorkspaceKnowledge {
                     needsText: true),
             ]
             if let url = validWebURL(input["url"]) {
-                actions.append(.init(label: "Open in browser", action: .perform(tool: "browser.chrome_navigate",
-                    input: ["url": .string(url)],
-                    title: "Background browser", textField: nil, isEffect: true)))
+                actions.append(AgentWorkspaceApps.website(url))
             }
             return .init(title: "Web source", content: result, items: [], actions: actions)
         default: return nil
@@ -39,7 +37,8 @@ enum AgentWorkspaceKnowledge {
         let reply = ToolResult(result)
         var content = result.objectValue ?? [:]
         var inner = (content.removeValue(forKey: "result") ?? .null).objectValue ?? [:]
-        let returnedRows = inner.removeValue(forKey: "results") ?? content.removeValue(forKey: "results")
+        let inChrome = content["route"] == .string("chrome")
+        let returnedRows = inner.removeValue(forKey: "results") ?? content.removeValue(forKey: inChrome ? "links" : "results")
         let rows: [JSONValue] = if case .array(let list)? = returnedRows { list } else { [] }
         content.merge(inner) { old, _ in old }
         var gaps: [JSONValue] = if case .array(let values)? = content["gaps"] { values } else { [] }
@@ -57,8 +56,7 @@ enum AgentWorkspaceKnowledge {
             return .init(title: String(title.prefix(200)), content: .object(details),
                 actions: [
                 .init(label: "Read this page", action: .open(.record(tool: "read_page", input: ["url": .string(url)], title: String(title.prefix(100))))),
-                .init(label: "Chrome: open it in my tab", action: .perform(tool: "browser.chrome_navigate",
-                    input: ["url": .string(url)], title: "Background browser", textField: nil, isEffect: true)),
+                AgentWorkspaceApps.website(url),
             ])
         }
         content["gaps"] = .array(gaps)
@@ -70,10 +68,11 @@ enum AgentWorkspaceKnowledge {
                 content["message"] = .string(items.isEmpty
                     ? "No usable results; the named gaps do not establish no matches. Repair the reported search reads."
                     : "Readable results returned with named gaps. Repair the reported search reads.")
-            } else if returnedRows == .array([]), engines.isEmpty, content["message"] == nil {
+            } else if !inChrome, returnedRows == .array([]), engines.isEmpty, content["message"] == nil {
                 content["message"] = .string("No results. Try other words.")
             }
-            if let query = input["query"]?.stringValue { content["about"] = .string("Private search for \"\(query.prefix(80))\"; no browser tab was opened.") }
+            if let query = input["query"]?.stringValue { content["about"] = .string(inChrome
+                ? "Search for \"\(query.prefix(80))\" in Chrome, in a tab of my own." : "Private search for \"\(query.prefix(80))\"; no browser tab was opened.") }
         }
         return .init(title: "Web search", content: .object(content), items: items, actions: [
             .init(label: "Search again", action: .perform(tool: webSearchTool, input: [:], title: "Web search", textField: "query", isEffect: false),
@@ -97,15 +96,15 @@ enum AgentWorkspaceKnowledge {
                     buttons.append(.init(label: "Read memory and evidence", action: .open(.record(
                         tool: "recall_memory", input: ["memory_id": .string(id), "offset": .int(0), "max_characters": .int(2000)], title: memoryTitle(row)))))
                 }
-                return .init(title: String((row["preview"]?.stringValue ?? row["content"]?.stringValue ?? "Memory").prefix(100)), content: hit,
+                return .init(title: String((row["preview"]?.stringValue ?? row["text"]?.stringValue ?? "Memory").prefix(100)), content: hit,
                     actions: buttons)
             }
             content["returned_memories"] = .int(Int64(hits.count))
             if content["has_more"] == .bool(true), let query = input["query"]?.stringValue,
-               case .int(let offset)? = content["next_offset"], offset > 0 {
+               let after = furtherArguments(content["read_more"])?["after"] {
                 var next = input
                 next["query"] = .string(query)
-                next["offset"] = .int(offset)
+                next["after"] = after
                 actions.insert(.init(label: "More memories", action: .open(.record(
                     tool: "recall_memory", input: next, title: "Memory"))), at: 0)
             }
@@ -123,15 +122,19 @@ enum AgentWorkspaceKnowledge {
     }
 
     static func memoryTitle(_ row: [String: JSONValue]) -> String {
-        let excerpt = row["preview"]?.stringValue ?? row["content"]?.stringValue ?? ""
+        let excerpt = row["preview"]?.stringValue ?? row["text"]?.stringValue ?? row["content"]?.stringValue ?? ""
         let label = excerpt.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
         return label.isEmpty ? "Memory evidence" : "Memory: " + String(label.prefix(100))
     }
 
+    private static func furtherArguments(_ call: JSONValue?) -> [String: JSONValue]? {
+        guard let input = call?.objectValue?["input"]?.objectValue, input["action"] == .string("memory.recall") else { return nil }
+        return input["args"]?.objectValue
+    }
+
     private static func memoryContinuation(_ value: JSONValue?, id: String, page: [String: JSONValue]) -> [String: JSONValue]? {
-        guard case .object(var next)? = value,
-              Set(next.keys).isSubset(of: ["tool", "memory_id", "offset", "max_characters", "expected_content_sha256"]),
-              next.removeValue(forKey: "tool") == .string("recall_memory"),
+        guard let next = furtherArguments(value),
+              Set(next.keys).isSubset(of: ["memory_id", "offset", "max_characters", "expected_content_sha256"]),
               next["memory_id"] == .string(id), page["status"] == .string("ok"),
               case .int(let offset)? = next["offset"], offset > 0,
               next["offset"] == page["next_offset"],
@@ -149,7 +152,12 @@ enum AgentWorkspaceKnowledge {
         return value
     }
     private static func validWebURL(_ value: JSONValue?) -> String? {
-        guard let value = value?.stringValue, value.count <= 8192, let url = URL(string: value),
+        guard let value = value?.stringValue, value.count <= 8192 else { return nil }
+        return webAddress(value)
+    }
+
+    static func webAddress(_ value: String) -> String? {
+        guard let url = URL(string: value),
               ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
               url.host?.isEmpty == false, url.user == nil, url.password == nil else { return nil }
         return value

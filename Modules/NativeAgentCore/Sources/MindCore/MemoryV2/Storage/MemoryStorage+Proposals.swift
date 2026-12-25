@@ -91,9 +91,6 @@ extension MemoryStorage {
             ).map(Self.decodeProposal) else { throw MemoryV2Error.recordNotFound }
             let successor = Self.supersededByMarker(in: proposal.metadata)
             if proposal.status == "superseded" { return successor == successorId }
-            if proposal.status == "rejected", try Self.isTombstoned(content: proposal.content, in: db, matching: Self.forgottenMemorySQL) {
-                return true
-            }
             guard proposal.status == "pending", successor == nil || successor == successorId else { return false }
             try Self.writeProposalSupersession(proposal, by: successorId, in: db)
             try Self.pruneTerminalProposals(in: db)
@@ -117,23 +114,21 @@ extension MemoryStorage {
     public func stagePendingProposal(
         _ proposal: StoredProposal,
         insertIfAbsent: Bool,
-        foldedKey: @Sendable (String) -> String,
         merge: @Sendable (StoredProposal) throws -> JSONValue?,
         context: MemoryWriteContext
     ) async throws -> StoredProposal? {
         var stamped = proposal
         stamped.metadata = try context.stamping(stamped.metadata, dataRoot: dataRoot)
-        let proposal = stamped
+        let incoming = stamped
         return try await dbPool.write { db -> StoredProposal? in
+            var proposal = incoming
             if try Self.isTombstoned(content: proposal.content, in: db) {
                 throw MemoryStorageError.tombstoned(proposal.id)
             }
-            let key = foldedKey(proposal.content)
-            let pending = try Row.fetchAll(
-                db,
-                sql: "SELECT * FROM proposals WHERE status = 'pending' AND \(Self.visibleProposalSQL) ORDER BY staged_at DESC"
-            ).map(Self.decodeProposal)
-            if let existing = pending.first(where: { foldedKey($0.content) == key }) {
+            if let existing = try Row.fetchOne(db, sql: """
+                SELECT * FROM proposals WHERE status = 'pending' AND canonical_hash(content) = ?
+                  AND \(Self.visibleProposalSQL) ORDER BY staged_at DESC LIMIT 1
+                """, arguments: [Self.canonicalHash(proposal.content)]).map(Self.decodeProposal) {
                 var merged = try MemorySenseProvenance.preserving(existing: existing.metadata, incoming: merge(existing))
                 let roots = try [MemoryRoot.roots(in: existing.metadata), MemoryRoot.roots(in: proposal.metadata)]
                 merged = MemoryRoot.setting(MemoryRoot.union(roots), in: merged)
@@ -148,12 +143,17 @@ extension MemoryStorage {
                     UPDATE proposals SET metadata_json = ?
                     WHERE id = ? AND status = 'pending'
                 """, arguments: [Self.encodeMetadata(merged), existing.id])
-                try Self.recordProposedCorrection(proposal, on: existing.id, in: db)
+                try Self.recordProposedCorrection(proposal, on: existing.id, review: context.correctionReview, in: db)
                 return try Row.fetchOne(
                     db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [existing.id]
                 ).map(Self.decodeProposal)
             }
             guard insertIfAbsent else { return nil }
+            if let close = try Self.closeRejection(to: proposal.embedding, epoch: proposal.embeddingEpoch, in: db) {
+                var metadata = proposal.metadata?.objectValue ?? [:]
+                metadata[Self.closeRejectionKey] = .string(close)
+                proposal.metadata = .object(metadata)
+            }
             try Self.requireWritableEpoch(
                 in: db,
                 vector: proposal.embedding,
@@ -172,7 +172,7 @@ extension MemoryStorage {
                 Self.encodeMetadata(proposal.metadata),
                 proposal.embeddingEpoch
             ])
-            try Self.recordProposedCorrection(proposal, on: proposal.id, in: db)
+            try Self.recordProposedCorrection(proposal, on: proposal.id, review: context.correctionReview, in: db)
             try Self.pruneTerminalProposals(in: db)
             return proposal
         }
@@ -185,10 +185,9 @@ extension MemoryStorage {
     ) async throws -> StoredMemory {
         let turnProvenance = try MemorySenseProvenance.stamping(nil, reads: context.senseReads)
         enum AcceptOutcome {
-            case accepted(StoredMemory, evicted: [StoredMemory], demoted: [StoredMemory])
+            case accepted(StoredMemory, demoted: [StoredMemory])
             case tombstoned
         }
-        let tombstones = try await readTombstoneIndex()
         let outcome = try await dbPool.write { db -> AcceptOutcome in
             guard var proposal = try Row.fetchOne(db, sql: "SELECT * FROM proposals WHERE id = ?", arguments: [id]).map(Self.decodeProposal) else {
                 throw MemoryStorageError.notFound(id)
@@ -215,20 +214,6 @@ extension MemoryStorage {
                     UPDATE proposals SET status = 'rejected', resolved_at = ?, rejection_reason = ?
                     WHERE id = ?
                 """, arguments: [NativeTimestampFormat.fractionalZulu(Date()), "tombstoned: exact match to a rejected claim", id])
-                try Self.pruneTerminalProposals(in: db)
-                return .tombstoned
-            }
-            if let pe = proposal.embedding,
-               try Self.tombstoneMatch(
-                   db: db,
-                   content: proposal.content,
-                   query: pe,
-                   cached: tombstones, queryEpoch: proposal.embeddingEpoch
-               ) {
-                try db.execute(sql: """
-                    UPDATE proposals SET status = 'rejected', resolved_at = ?, rejection_reason = ?
-                    WHERE id = ?
-                """, arguments: [NativeTimestampFormat.fractionalZulu(Date()), "tombstoned: semantic match to a rejected claim", id])
                 try Self.pruneTerminalProposals(in: db)
                 return .tombstoned
             }
@@ -287,10 +272,10 @@ extension MemoryStorage {
             )
             try Self.validateTemporalEvidence(mem)
             try Self.recordProposedCorrection(proposal, on: proposal.id, in: db)
-            try Self.executeMemoryInsert(mem, in: db, recordCorrection: false)
+            try self.executeMemoryInsert(mem, in: db, recordCorrection: false)
             try db.execute(sql: """
-                INSERT INTO correction_occurrences (memory_id, origin_id, at, occurred_at, session_id, history)
-                SELECT ?, origin_id, at, occurred_at, session_id, history
+                INSERT INTO correction_occurrences (memory_id, origin_id, at, occurred_at, session_id, history, review)
+                SELECT ?, origin_id, at, occurred_at, session_id, history, review
                 FROM correction_proposal_occurrences WHERE proposal_id = ?
                 ON CONFLICT(memory_id, origin_id) DO NOTHING
                 """, arguments: [mem.id, proposal.id])
@@ -309,24 +294,16 @@ extension MemoryStorage {
                     reason: "superseded by explicit standing correction on the same subject"
                 ), by: &mem, in: db, namedScope: named))
             }
-            let evicted = try Self.pruneMemoriesToBound(
-                in: db,
-                limit: memoryLimit,
-                preservingIDs: [mem.id]
-            )
             try Self.pruneTerminalProposals(in: db)
-            guard let stored = try Row.fetchOne(db, sql: "SELECT * FROM memories WHERE id = ?", arguments: [mem.id]) else {
-                throw MemoryStorageError.notFound(mem.id)
-            }
-            return .accepted(try Self.decodeMemory(stored), evicted: evicted, demoted: demoted)
+            return .accepted(try self.savedReplacement(mem.id, in: db), demoted: demoted)
         }
         switch outcome {
         case .tombstoned:
             throw MemoryV2Error.forgottenContent("""
                 Proposal content matches a forgotten or rejected memory; the proposal was marked rejected. Proposal id: \(id)
                 """, effects: .occurred)
-        case .accepted(let result, let evicted, let demoted):
-            await pokeProjectionHooks([result] + demoted + evicted)
+        case .accepted(let result, let demoted):
+            await pokeProjectionHooks([result] + demoted)
             return result
         }
     }
@@ -376,6 +353,10 @@ extension MemoryStorage {
         restatesOwnPast: Bool = false
     ) throws -> StoredMemory {
         var row = try reviewedSupersessionTarget(superseding, replacing: replacement.id, in: db)
+        if superseding.readByNight, metadataFlag(row.metadata, pendingAdmissionKey)
+            || !MemoryDataProvenance.sources(in: row.metadata, dataRoot: dataRoot).isEmpty {
+            throw MemoryV2Error.staleSupersession("memory this lesson replaces (\(superseding.targetId)) is no longer one a night may read")
+        }
         if row.metadata?.objectValue?["pinned"] == .bool(true) {
             func rulingDate(_ memory: StoredMemory) throws -> Date {
                 let raw: String
@@ -433,9 +414,9 @@ extension MemoryStorage {
                 == Self.disclosureScopeKey(personaId: replacement.personaId, metadata: metadata) {
                 fields["context_topics"] = Self.mergedTopics(fields["context_topics"], held["context_topics"])
             }
-            if fields[MemoryDueDateStamp.dueAtKey] == nil, let due = held[MemoryDueDateStamp.dueAtKey] {
-                fields[MemoryDueDateStamp.dueAtKey] = due
-                fields[MemoryDueDateStamp.dueSourceKey] = held[MemoryDueDateStamp.dueSourceKey]
+            if !MemoryDueDateStamp.isPlan(fields), MemoryDueDateStamp.isPlan(held) {
+                MemoryDueDateStamp.carry(from: held, into: &fields)
+                replacement.validTo = replacement.validTo ?? row.validTo
             }
             metadata = .object(fields)
         }
@@ -450,7 +431,7 @@ extension MemoryStorage {
             guard case .object(var fields) = metadata else {
                 throw MemoryStorageError.databaseUnavailable("Replacement roots have no metadata object")
             }
-            if let refusal = UserMDGenerator.pinFailure(kind: fields["kind"]?.stringValue) { throw refusal }
+            if let refusal = UserPicture.pinFailure(kind: fields["kind"]?.stringValue) { throw refusal }
             fields["pinned"] = .bool(true)
             fields["pinned_order"] = row.metadata?.objectValue?["pinned_order"]
             metadata = .object(fields)
@@ -458,8 +439,8 @@ extension MemoryStorage {
         if metadata != replacement.metadata {
             replacement.metadata = metadata
             replacement.updatedAt = now
-            try db.execute(sql: "UPDATE memories SET metadata_json = ?, updated_at = ? WHERE id = ?",
-                           arguments: [Self.encodeMetadata(replacement.metadata), now, replacement.id])
+            try db.execute(sql: "UPDATE memories SET metadata_json = ?, updated_at = ?, valid_to = ? WHERE id = ?",
+                           arguments: [Self.encodeMetadata(replacement.metadata), now, replacement.validTo, replacement.id])
         }
         var meta: [String: JSONValue] = [:]
         if case .object(let existing)? = row.metadata { meta = existing }
@@ -513,7 +494,8 @@ extension MemoryStorage {
             }
             let now = NativeTimestampFormat.fractionalZulu(Date())
             try Self.upsertTombstone(
-                db: db, content: proposal.content, reason: reason == Self.forgottenMemoryReason ? nil : reason,
+                db: db, hash: Self.contentHash(proposal.content), words: Self.canonicalHash(proposal.content),
+                content: proposal.content, reason: reason == Self.forgottenMemoryReason ? nil : reason,
                 embedding: proposal.embedding,
                 embeddingEpoch: proposal.embeddingEpoch
             )
@@ -543,25 +525,32 @@ extension MemoryStorage {
     }
 
     public func listProposals(status: String? = "pending", limit: Int? = nil) async throws -> [StoredProposal] {
-        try await listedProposals(columns: "*", matching: Self.visibleProposalSQL, status: status, limit: limit, decode: Self.decodeProposal)
+        try await listedProposals(columns: "*", status: status, limit: limit, decode: Self.decodeProposal)
     }
 
     func listProposalRecords(status: String?) async throws -> [ProposalRecord] {
-        try await listedProposals(columns: Self.proposalProjectionColumns, matching: Self.visibleProposalSQL, status: status, limit: nil) {
+        try await listedProposals(columns: Self.proposalProjectionColumns, status: status, limit: nil) {
             try ProposalRecord(stored: Self.decodeProposalProjection($0))
         }
     }
 
-    func proposalsForSettlement() async throws -> [ProposalRecord] {
-        try await listedProposals(columns: Self.proposalProjectionColumns, matching: "1", status: nil, limit: nil) {
-            try ProposalRecord(stored: Self.decodeProposalProjection($0))
+    func proposalsForSettlement(operations: [String], targets: [String]) async throws -> [ProposalRecord] {
+        try await dbPool.read { db in
+            let keys = String(decoding: try JSONEncoder().encode(operations), as: UTF8.self)
+            let ids = String(decoding: try JSONEncoder().encode(targets), as: UTF8.self)
+            return try Row.fetchAll(db, sql: """
+                SELECT \(Self.proposalProjectionColumns) FROM proposals
+                WHERE id IN (SELECT value FROM json_each(?))
+                   OR json_extract(metadata_json, '$.\(AdaptiveMemoryPromoter.momentOperationKey)') IN (SELECT value FROM json_each(?))
+                ORDER BY staged_at DESC
+                """, arguments: [ids, keys]).map { try ProposalRecord(stored: Self.decodeProposalProjection($0)) }
         }
     }
 
-    private func listedProposals<Value: Sendable>(columns: String, matching predicate: String, status: String?, limit: Int?,
+    private func listedProposals<Value: Sendable>(columns: String, status: String?, limit: Int?,
                                                   decode: @escaping @Sendable (Row) throws -> Value) async throws -> [Value] {
         try await dbPool.read { db in
-            var sql = "SELECT \(columns) FROM proposals WHERE \(predicate)"
+            var sql = "SELECT \(columns) FROM proposals WHERE \(Self.visibleProposalSQL)"
             var args: [DatabaseValueConvertible] = []
             if let status { sql += " AND status = ?"; args.append(status) }
             sql += " ORDER BY staged_at DESC"

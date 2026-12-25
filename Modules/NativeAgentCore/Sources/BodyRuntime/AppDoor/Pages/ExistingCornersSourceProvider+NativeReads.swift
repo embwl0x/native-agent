@@ -27,13 +27,11 @@ extension ExistingCornersSourceProvider {
 
     static func requireDocumentFileMaterial(_ reply: JSONValue) throws {
         let fields = reply.objectValue
-        let output = fields?["output"]?.objectValue
         let result = ToolResult(reply)
         let unsupported = JSONValue.string(MacDocumentRead.ExtractionFailure.unsupportedType.rawValue)
-        if fields?["action"] == .string("read"), output?["path"]?.nonemptyString != nil {
-            if fields?["ok"] == .bool(true), output?["read"] == .bool(true), output?["source"] == .string("file"),
-               output?["named_by"] == .string("caller"), case .string? = output?["text"], result.hasReadEvidence() { return }
-            if fields?["ok"] == .bool(false), output?["read"] == .bool(false),
+        if fields?["path"]?.nonemptyString != nil {
+            if fields?["ok"] == .bool(true), fields?["source"] == .string("file"), case .string? = fields?["text"], result.hasReadEvidence() { return }
+            if fields?["ok"] == .bool(false), fields?["read"] == .bool(false),
                fields?["status"] == unsupported, fields?["error"] == unsupported { return }
         }
         let reason = fields?["reason"]?.nonemptyString ?? fields?["detail"]?.nonemptyString
@@ -159,7 +157,8 @@ extension ExistingCornersSourceProvider {
         let resolvedAddress = address ?? corner.key
         var things: [NativeThing] = []
         if case .site = corner,
-           let page = ChromePageMirror.page(tab: input["tab_id"]?.strictInt64,
+           let page = ChromePageMirror.page(tab: input["tab_id"]?.strictInt64
+                ?? (result.objectValue?["tabId"] ?? result.objectValue?["tab_id"])?.strictInt64,
                 dataRoot: dataRoot, session: turn?.verifiedSessionID), text.hasPrefix(page.text) {
             things = page.rows.map {
                 NativeThing(name: $0.label, kind: $0.role, address: page.url + "#" + $0.node)

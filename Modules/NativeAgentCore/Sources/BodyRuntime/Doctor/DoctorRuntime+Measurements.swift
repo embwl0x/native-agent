@@ -22,7 +22,7 @@ extension DoctorRuntime {
                 id: "live.memory", title: title, status: "fail",
                 detail: "The canonical memory store is not attached: \(safeDoctorDetail(MemoryStore.sharedOpenFailure ?? "attachment unavailable"))",
                 harm: "The agent's memories cannot be saved or recalled.",
-                repair: "Press Repair in Diagnostics → Health checks to retry canonical memory attachment."
+                repair: "Press Repair in Diagnostics → Checks to retry canonical memory attachment."
             )
         }
         let path = await storage.path.path
@@ -33,7 +33,7 @@ extension DoctorRuntime {
                     id: "live.memory", title: title, status: "fail",
                     detail: "The memory knowledge graph is waiting for canonical reconciliation: \(safeDoctorDetail(failure))",
                     harm: "The agent cannot recall connections between its saved memories.",
-                    repair: "Press Repair in Diagnostics → Health checks to reconcile the canonical memory graph."
+                    repair: "Press Repair in Diagnostics → Checks to reconcile the canonical memory graph."
                 )
             }
             let cached = liveMemoryQuickCheck.withLock { $0 }
@@ -53,8 +53,8 @@ extension DoctorRuntime {
                         harm: "Damage to the memory store was confirmed and recovery is unresolved."
                     )
                 } catch {
-                    return CheckResult(source: "memory/memory.sqlite",
-                        id: "live.memory", title: title, status: "unmeasured",
+                    return CheckResult.unread(source: "memory/memory.sqlite",
+                        id: "live.memory", title: title,
                         detail: "quick_check on \(path) could not be completed: \(safeDoctorDetail(String(describing: error)))"
                     )
                 }
@@ -67,8 +67,8 @@ extension DoctorRuntime {
                     harm: "The agent's saved memories may be damaged and further writes could lose them.",
                     human_action: """
                         NativeAgent automatically rebuilds damaged derived search indexes from their source tables. Damage remains, and further writes could \
-                        lose saved memories. Restoring an older backup can lose memories saved after it. Before further writes, open Trust → Backups → \
-                        Restore points, select a verified backup containing memory/memory.sqlite, then choose Restore backup.
+                        lose saved memories. Going back to a copy leaves out memories saved after it; they are set aside, not deleted. Before further \
+                        writes, open Trust → Your data → Copies of me, open one from before the damage, then choose Go back to this.
                         """,
                     ask: .permission
                 )
@@ -101,7 +101,7 @@ extension DoctorRuntime {
                         \(name), then run Health checks again
                         """)
                 } else {
-                    nextSteps.append("press Repair in Diagnostics → Health checks to retry \(name) on port \(health.port)")
+                    nextSteps.append("press Repair in Diagnostics → Checks to retry \(name) on port \(health.port)")
                 }
             } else if let bound = health.boundPort {
                 healthy.append("\(name) on \(bound)")
@@ -109,7 +109,7 @@ extension DoctorRuntime {
                 warnings.append("\(name) is still starting on \(health.port)")
             } else if expected {
                 failures.append("\(name) is not listening: its startup stopped before binding port \(health.port) (see Console for [\(name)])")
-                nextSteps.append("press Repair in Diagnostics → Health checks to restart \(name)")
+                nextSteps.append("press Repair in Diagnostics → Checks to restart \(name)")
             } else {
                 healthy.append("\(name) off")
             }
@@ -253,7 +253,7 @@ extension DoctorRuntime {
                 id: "live.tools", title: "Tool Registry", status: "fail",
                 detail: "Tool registry could not be read: \(safeDoctorDetail(error.localizedDescription))",
                 harm: "The agent cannot use its self-built tools.",
-                human_action: "Open Trust → Advanced → Backups, select a verified backup, then choose Restore → Restore backup.", ask: .permission
+                human_action: "Open Trust → Your data → Copies of me, open one from before this, then choose Go back to this.", ask: .permission
             )
         }
     }
@@ -266,7 +266,8 @@ extension DoctorRuntime {
                 id: "live.autonomy", title: "Autonomy", status: "fail",
                 detail: "Autonomy state could not be read: \(safeDoctorDetail(error.localizedDescription))",
                 harm: "The agent cannot safely continue work on its own.",
-                human_action: "Open Trust → Advanced → Backups, select a verified backup, then choose Restore → Restore backup.", ask: .permission
+                human_action: "Open Trust → What I may do → My saved permissions, then choose Authorize Safe. It keeps the damaged policy beside trust/policy.json first.",
+                ask: .permission
             )
         }
     }
@@ -284,7 +285,7 @@ extension DoctorRuntime {
                 id: "live.providers", title: "Providers and OAuth", status: "warn",
                 detail: "Provider registry is readable, but no provider currently has usable authentication.",
                 harm: "The agent has no authenticated provider to answer through.",
-                human_action: "On the Mac, open Providers → Add a provider, or find your saved account in Accounts. Choose Add key or Sign in and finish protected entry.",
+                human_action: "On the Mac, open Providers → Accounts and choose Add key or Sign in and finish protected entry.",
                 ask: .signIn
             )
         }
@@ -354,8 +355,12 @@ extension DoctorRuntime {
         let source = "research/config.json > searxng_base_url"
         if raw.isEmpty {
             return CheckResult(source: source, id: "live.search", title: "Search", status: "off",
-                               detail: "Web search is off: no search service is set.",
-                               human_action: "Open Research → Search service, enter the SearXNG URL, then click Save.")
+                               detail: BrowserConnectionMirror.connected == true
+                                   ? "I search in a Chrome tab of my own and close it afterwards."
+                                   : BrowserConnectionMirror.usesChrome
+                                       ? "I search in Chrome, and it isn’t connected. Set it up in Trust → Chrome control."
+                                       : "No search service is set. I can read links or use your browser with Mac access.",
+                               human_action: "To find a search service on this Mac, choose Find in Settings → Reading and search → Search service.")
         }
         let validURL = URL(string: raw).map {
             ["http", "https"].contains($0.scheme?.lowercased() ?? "")
@@ -379,7 +384,7 @@ extension DoctorRuntime {
         guard let reading = liveSearchReading.withLock({ $0 }), reading.base == raw,
               Date().timeIntervalSince(reading.at) < 600 else {
             return CheckResult(source: source, id: "live.search", title: "Search", status: "unmeasured",
-                               detail: "Web search has no recent probe result; run Diagnostics → Health checks to check it.")
+                               detail: "Web search has no recent probe result; press Run checks in Diagnostics to check it.")
         }
         switch reading.result {
         case .success(true):
@@ -436,19 +441,20 @@ extension DoctorRuntime {
     }
     private func autonomyDoctorCoverageCheck(_ autonomy: DoctorAutonomySnapshot) -> CheckResult {
         if autonomy.enabled == nil {
-            return CheckResult(source: "Trust > Autonomy",
-                id: "live.autonomy", title: "Autonomy", status: "unmeasured",
-                detail: "Autonomy state is readable, but its enabled posture is unknown.", repair: nil
+            return CheckResult.unread(source: "Trust > What I may do > Let me work unattended",
+                id: "live.autonomy", title: "Autonomy",
+                detail: "Autonomy state is readable, but its enabled posture is unknown.",
+                recovery: "Open Trust and set Let me work unattended on or off."
             )
         }
         guard autonomy.enabled == true else {
-            return CheckResult(source: "Trust > Autonomy",
+            return CheckResult(source: "Trust > What I may do > Let me work unattended",
                 id: "live.autonomy", title: "Autonomy", status: "off",
                 detail: autonomy.disabledReason ?? "Autonomy is disabled by policy.", repair: nil
             )
         }
         let state = autonomy.status.lowercased()
-        return CheckResult(source: "Trust > Autonomy",
+        return CheckResult(source: "Trust > What I may do > Let me work unattended",
             id: "live.autonomy", title: "Autonomy",
             status: ["fail", "error"].contains(state) ? "fail" : state == "degraded" ? "warn" : "ok",
             detail: "Autonomy is enabled in \(autonomy.mode ?? "supervised") mode; reported state: \(autonomy.status).",
@@ -532,21 +538,15 @@ extension DoctorRuntime {
         var source = "agents/peers.json"
         do {
             let peers = try AgentPeerStore(dataRoot: root).list()
-            source = "agents/conversations.json"
+            source = AgentConversationStore.relativePath
             _ = try AgentConversationStore(dataRoot: root).recordsUnlocked()
             source = "agents/local-health.json"
             _ = try AgentLocalHealth.checkedRead(root)
-            var problems: [String] = try AgentContactHealth.read(dataRoot: root).sorted { $0.key < $1.key }.compactMap { agent, health in
+            let problems: [String] = try AgentContactHealth.read(dataRoot: root).sorted { $0.key < $1.key }.compactMap { agent, health in
                 guard health.isBroken else { return nil }
                 return health.problem.map { (peers.first { "peer:" + $0.id == agent }?.name ?? agent) + ": " + $0 }
             }
-            source = "experiences/experiences.sqlite"
-            for owed in try await ExperienceStore.at(root).projection() where RepairOwed.isOwed(owed)
-                && RepairDebt(owed).operation.map({ $0.hasPrefix("peer.") || $0.hasPrefix("agent.") }) == true {
-                let operation = RepairDebt(owed).operation.map { "operation: " + $0 } ?? "agent connection"
-                problems.append("\(operation) still owes repair (\(owed.id))")
-            }
-            return CheckResult(source: "agents/peers.json, agents/local-health.json and experiences/experiences.sqlite",
+            return CheckResult(source: "agents/peers.json and agents/local-health.json",
                 id: "live.agent_connections", title: "Agent connections", status: problems.isEmpty ? "ok" : "fail",
                 detail: problems.isEmpty ? "No broken reply path is recorded; setup alone does not prove a reply."
                     : "Agent connection evidence: " + problems.map { $0.trimmingCharacters(in: CharacterSet(charactersIn: ".").union(.whitespacesAndNewlines)) }
@@ -557,66 +557,17 @@ extension DoctorRuntime {
                 detail: "Agent connection evidence is unavailable: \(Self.safeDetail(error.localizedDescription))",
                 harm: "The agent's saved helper contacts and conversations cannot be read.", repair: nil,
                 human_action: ToolFailureError.fileRepairInstruction(root.appendingPathComponent(source),
-                    shape: source == "experiences/experiences.sqlite"
-                        ? """
-                            This SQLite experience store retains original experiences, claims, evidence and obligation phases. Preserve their identities and \
-                            settlement history.
-                            """
-                        : """
+                    shape: """
                             Retain the saved peer contacts, conversations or local-health observations in this file, with their original identities and \
                             recorded states. Preserve credentials, admission and elevation choices exactly; never grant authority or invent a reply.
                             """))
         }
     }
 
-    public func doctorBackgroundLoopsCheck() async -> CheckResult {
-        await doctorBackgroundLoopReadings(includeDetails: false).aggregate
-    }
-
-    public func doctorBackgroundLoopChecks() async -> [CheckResult] {
-        await doctorBackgroundLoopReadings().details
-    }
-
-    func doctorBackgroundLoopReadings(
-        includeDetails: Bool = true
-    ) async -> (aggregate: CheckResult, details: [CheckResult]) {
+    func doctorBackgroundLoopReadings() async -> (aggregate: CheckResult, details: [CheckResult]) {
         await port.doctorEngine.doctor.readLoopHealth {
-            await measureBackgroundLoopHealth(includeDetails: includeDetails)
+            await DoctorLoopRecovery.measure(manager: port.doctorManager, dataRoot: dataRoot)
         }
-    }
-
-    private func measureBackgroundLoopHealth(
-        includeDetails: Bool
-    ) async -> (aggregate: CheckResult, details: [CheckResult], verdicts: [LoopHealthVerdict]) {
-        let manager = port.doctorManager
-        let reading = includeDetails ? await DoctorLoopRecovery.readRegistrations(manager: manager) : nil
-        let observations: [LoopStatus]
-        if let reading {
-            observations = reading.statuses
-        } else {
-            observations = await manager.status()
-        }
-        let receipts: [String: [DoctorLoopHealth.FailureIncident]]
-        do {
-            receipts = try await DoctorLoopHealth.recentFailureDates(dataRoot: dataRoot)
-        } catch {
-            let aggregate = CheckResult(source: "Loop failure details",
-                id: "background_loops", title: "Background loops", status: "fail",
-                detail: "Loop failure history is unavailable: \(error.localizedDescription)")
-            let details = includeDetails ? [DoctorLoopRecovery.failureHistoryUnavailable(error)] : []
-            return (aggregate, details, [])
-        }
-        let now = Date()
-        let verdicts = DoctorLoopHealth.evaluate(observations: observations, recentFailureDates: receipts, now: now)
-        let aggregate = DoctorLoopHealth.doctorCheck(observations: observations, verdicts: verdicts, now: now)
-        guard let reading else { return (aggregate, [], verdicts) }
-        let details = await DoctorLoopRecovery.checks(
-            reading: reading,
-            receipts: receipts,
-            dataRoot: dataRoot,
-            friendlyLoopName: DoctorPlainCopy.friendlyLoopName
-        )
-        return (aggregate, details, verdicts)
     }
 
     public func doctorOrganPulsesCheck() async -> CheckResult {

@@ -27,7 +27,6 @@ public final class MacDriverBinding: Sendable {
     }
     private let state = Mutex(State())
 
-    public var appActRefusal: MacAppActRefusal? { state.withLock { $0.refusedAppAct } }
     func takeAppActRefusal() -> MacAppActRefusal? {
         state.withLock { state in
             defer { state.refusedAppAct = nil }
@@ -35,9 +34,10 @@ public final class MacDriverBinding: Sendable {
         }
     }
     func yieldsToPerson(context: MacOperationContext, foreground: Bool = false, afterRaise: Bool = false) -> Bool {
-        guard context.restoring == nil, let began = context.actBegan else { return false }
+        guard let began = context.actBegan else { return false }
+        let device = if let seat = context.seat { seat.personPressed(since: began) } else { MacPersonInput.pressed(since: began) }
         let why: String
-        if let device = MacPersonInput.pressed(since: began) {
+        if let device {
             why = "The user is using the \(device); wait for them to stop."
         } else if let arrival = context.session.flatMap(WaitingArrival.blocking) {
             why = "A \(arrival.subject) is waiting; read it before sending any more input."
@@ -126,11 +126,21 @@ public final class MacDriverBinding: Sendable {
 
     public var handedBack: Bool { !owner.permitsBackground(handback) }
 
-    public func allowsAction(context: MacOperationContext) -> Bool { emissionRefusal(background: context.background, context: context) == nil }
+    public func allowsAction(context: MacOperationContext) -> Bool {
+        emissionRefusal(background: context.actsBehind, context: context) == nil
+    }
+
+    func allowsInput(context: MacOperationContext) -> Bool {
+        context.seat == nil ? allowsEmission(context: context) : allowsAction(context: context)
+    }
 
     public var yieldedToPerson: Bool { state.withLock { $0.yielded } }
 
-    var personInputSinceBound: Bool { owner.handoffGeneration != generation }
+    var waitInterrupted: Bool {
+        handedBack || owner.handoffGeneration != generation || state.withLock { $0.cancelled || $0.yielded }
+    }
+
+    func driverChanges() async -> AsyncStream<UInt64> { await owner.driverChanges() }
 
     var inputCount: Int {
         state.withLock { $0.postedEvents }
@@ -165,14 +175,14 @@ public final class MacDriverBinding: Sendable {
 
     func held(_ key: String, context: MacOperationContext, release: (@Sendable () -> Bool)?) {
         heldInputs.withLock { $0.releases[key] = release }
-        owner.trackHeldInputs(self)
-        if stopRefusal(context: context) != nil || !owner.permitsDriver(generation) { releaseHeldInputs() }
+        if context.seat?.behind != true { owner.trackHeldInputs(self) }
+        if stopRefusal(context: context) != nil || !allowsInput(context: context) { releaseHeldInputs() }
     }
 
     func postHeldRelease(_ key: String, context: MacOperationContext, posting post: @escaping () -> Bool) -> Bool {
-        let released = withForegroundEmission(context: context) {
-            heldInputs.withLock { $0.release(key, posting: post) }
-        } == true
+        let release = { self.heldInputs.withLock { $0.release(key, posting: post) } }
+        let released = context.seat?.behind == true ? allowsInput(context: context) && release()
+            : withForegroundEmission(context: context, release) == true
         if released, !holdsInputs { Self.owed.withLock { $0[ObjectIdentifier(self)] = nil } }
         return released
     }

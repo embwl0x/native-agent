@@ -6,6 +6,11 @@ import SenseCore
 
 extension ToolDispatcher {
     func senseAppCorner(_ input: [String: JSONValue]) -> SenseCorner? {
+        if let address = input["__sense_address"]?.stringValue, address.hasPrefix("{"),
+           let cursor = try? JSONValue.parse(Data(address.utf8)).objectValue, cursor["__sense_screen_frame"] != nil,
+           let bundle = cursor["app"]?.nonemptyString {
+            return .app(bundleID: bundle)
+        }
         let source = defaultMacAXElementSource()
         let requested = input["app"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let target: MacAXAppInfo?
@@ -21,7 +26,6 @@ extension ToolDispatcher {
             throw SenseFailure(code: "source_unavailable", message: "The original reader refused this read.")
         }
         if case .string(let text)? = fields["text"] { return .text(text) }
-        if case .object(let output)? = fields["output"], case .string(let text)? = output["text"] { return .text(text) }
         return .accessibility(result)
     }
 

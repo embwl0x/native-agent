@@ -1,13 +1,12 @@
 import SenseCore
 import Foundation
 import CoreGraphics
-import CryptoKit
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import Darwin
-// Blueprint: | `FileSystemActions+Reading.swift` | Descriptor-bound UTF-8 windows and exact bytes; only ENOENT proves absence; metadata-only watches |
+// Blueprint: | `FileSystemActions+Reading.swift` | Descriptor-bound UTF-8 windows and exact bytes, with what a file made to be looked at shows; the PDF and Word permissions stand before every way in; only ENOENT proves absence; metadata-only watches |
 extension FileSystemActions {
     static func readPathIsDirectory(_ path: URL) throws -> Bool? {
         var info = stat()
@@ -56,8 +55,7 @@ extension FileSystemActions {
                           String(metadata.st_size), String(metadata.st_mtimespec.tv_sec),
                           String(metadata.st_mtimespec.tv_nsec), String(metadata.st_ctimespec.tv_sec),
                           String(metadata.st_ctimespec.tv_nsec)]
-            return SHA256.hash(data: Data(fields.joined(separator: "\0").utf8))
-                .map { String(format: "%02x", $0) }.joined()
+            return SHA256Hex.of(utf8: fields.joined(separator: "\0"))
         }
         var metadata = stat()
         if unsafe fstat(handle.fileDescriptor, &metadata) == 0,
@@ -97,82 +95,95 @@ extension FileSystemActions {
                   version(after) == observedVersion else {
                 throw FileReadFailure(message: "File changed during the read. Restart at offset 0 without version.", code: "file_changed")
             }
-            var slice = offset + data.count < totalBytes ? completeUTF8Prefix(data) : data
-            if preserveInvalidUTF8 { slice = data }
+            let slice = !preserveInvalidUTF8 && offset + data.count < totalBytes ? data.prefix(MacFileText.completeUTF8End(data)) : data
             if maxBytes > 0 && slice.isEmpty && !data.isEmpty {
                 throw FileReadFailure(message: "max_bytes cannot hold the next UTF-8 character. Use at least 4 bytes.", code: "window_too_small")
-            }
-            if !preserveInvalidUTF8, String(data: slice, encoding: .utf8) == nil {
-                throw FileReadFailure(
-                    message: "This text window contains invalid UTF-8. Request files.read with raw:true to read the exact bytes as base64.",
-                    code: "invalid_utf8")
             }
             return (slice, totalBytes, observedVersion)
         }
         throw FileReadFailure(message: "Could not establish a regular-file version for this read.", code: "unsupported_file_type")
     }
-    private static func completeUTF8Prefix(_ data: Data) -> Data {
-        let bytes = Array(data)
-        guard !bytes.isEmpty else { return data }
-        var start = bytes.count - 1
-        while start > 0 && bytes[start] & 0xC0 == 0x80 && bytes.count - start < 4 { start -= 1 }
-        let required: Int
-        switch bytes[start] {
-        case 0xC2...0xDF: required = 2
-        case 0xE0...0xEF: required = 3
-        case 0xF0...0xF4: required = 4
-        default: return data
+    static func windowText(_ bytes: Data) throws(FileReadFailure) -> String {
+        guard let text = String(validating: bytes, as: UTF8.self) else {
+            throw FileReadFailure(
+                message: "This text window contains invalid UTF-8. Request files.read with raw:true to read the exact bytes as base64.",
+                code: "invalid_utf8")
         }
-        guard bytes.count - start < required,
-              bytes[(start + 1)...].allSatisfy({ $0 & 0xC0 == 0x80 }) else { return data }
-        return Data(bytes.prefix(start))
+        return text
     }
     enum ReadMaterial: Sendable {
-        case pdf(Data)
+        case member([String: JSONValue])
+        case pdf(Data, Look?, Set<Int>)
         case image(CGImage)
+        case raster(Data)
+        case look(Admitted, Look?)
+        case media(Admitted, Look?)
     }
 
-    @concurrent package static func readFileContent(_ input: [String: JSONValue], _ ctx: ConnectorActionContext) async throws -> JSONValue {
-        var material: [String: ReadMaterial] = [:]
-        let result = readFile(input, ctx) { requestedPath, value in
-            material[(requestedPath as NSString).lastPathComponent] = value
+    @concurrent package static func readFileContent(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, single: Bool = true) async throws -> JSONValue {
+        let pdf = input["match"]?.stringValue != nil || MacDocumentRead.fileKind(input["path"]?.stringValue ?? "") == .pdf
+        let (result, retained) = await VisionKitTextRecognizer.withDocumentRequest(needed: pdf && !ctx.readOptions.metadataOnly) { reader in
+            var material: [String: ReadMaterial] = [:]
+            let result = await readFile(input, ctx, reader: reader, single: single) { requestedPath, value in
+                material[(requestedPath as NSString).lastPathComponent] = value
+            }
+            return (result, material)
         }
+        var material = retained
         try Task.checkCancellation()
         guard !material.isEmpty else { return result }
+
+        func show(_ looked: [String: JSONValue], in fields: inout [String: JSONValue]) {
+            fields.merge(looked) { read, _ in read }
+            guard looked["look_error"] != nil, fields["content"] == nil,
+                  fields["sound"]?.objectValue == nil || looked["read_mode"] == .string("look") else { return }
+            fields["ok"] = .bool(false)
+            fields["status"] = .string("failed")
+            fields["error_code"] = fields.removeValue(forKey: "look_error")
+            fields["error"] = fields.removeValue(forKey: "look")
+        }
 
         func finish(_ result: JSONValue, with value: ReadMaterial?) async throws -> JSONValue {
             guard let value, var fields = result.objectValue, let path = fields["path"]?.stringValue else { return result }
             try Task.checkCancellation()
             switch value {
-            case .pdf(let data):
-                let extraction = await VisionKitTextRecognizer.withDocumentRequest {
-                    MacDocumentRead.extract(data: data, kind: .pdf, emptyPageOCR: $0)
+            case .member(let request):
+                return try await readFileContent(request, ctx, single: false)
+            case .media(let file, let look):
+                let sink = ctx.readOptions.imageSink, hasRoom = sink?.round.hasRoom != false
+                do { show(try await media(file, look: look, sink: hasRoom ? sink : nil), in: &fields) }
+                catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: file.url) }
+                if !hasRoom, look == nil, fields["kind"] == .string("movie"), let seconds = fields["seconds"] {
+                    LocalToolImage.continuing([.object(["action": .string("files.read"), "args": .object([
+                        "path": .string(path), "interval": .array([.double(0), seconds])])])], in: &fields)
                 }
-                try Task.checkCancellation()
-                switch extraction {
-                case .failure(let failure):
-                    return errResult(MacDocumentRead.words(for: failure, path: path), code: failure.rawValue, path: URL(fileURLWithPath: path))
-                case .success(let document):
-                    let redaction = MacClipboardRead.redacted(document.text)
-                    fields["content"] = .string(redaction.text)
-                    fields["truncated"] = .bool(document.truncated)
-                    if document.truncated { fields["status"] = .string("partial") }
-                    if let failure = MacControl.attachPageCoverage(document, to: &fields) {
-                        fields["status"] = .string("failed")
-                        fields["ok"] = .bool(false)
-                        fields["error_code"] = .string(failure)
-                        fields["error"] = .string("No document text was recovered. See page_readings.")
+            case .pdf(let data, let look, let hidden):
+                guard let sink = ctx.readOptions.imageSink else { return result }
+                let file = URL(fileURLWithPath: path)
+                show(try await seen(file, look, hiding: hidden, sink: sink) {
+                    try await Sight.look(pdf: data, named: file.lastPathComponent, at: $0, area: $1, side: $2, hiding: hidden)
+                }, in: &fields)
+            case .raster(let bytes):
+                guard let sink = ctx.readOptions.imageSink else { return result }
+                show(try await seen(URL(fileURLWithPath: path), nil, sink: sink) {
+                    try await Sight.look(image: bytes, at: $0, area: $1, side: $2, interval: nil, maximumPixels: LocalToolImage.sourceMaximumPixels)
+                }, in: &fields)
+            case .look(let file, let look):
+                guard let sink = ctx.readOptions.imageSink, fields["ok"] == .bool(true) else { return result }
+                show(try await seen(file.url, look, sink: sink) {
+                    let sight = try await Sight.look(file.url, takes: MakeStudio.takes(of: file.url), at: $0, area: $1, side: $2, interval: look?.interval)
+                    guard file.stands else {
+                        throw PartCallError(code: "file_changed", message: "The file changed while it was being read, so no picture of it is shown. Read it again.")
                     }
-                    MacControl.attachRedaction(redaction, to: &fields)
-                }
+                    return sight
+                }, in: &fields)
             case .image(let image):
                 do {
-                    let lines = try await MacAppWindowText.recognize(image: image)
-                    let text = lines.map { $0.text.display ?? "[redacted]" }.joined(separator: "\n")
-                    fields["content"] = .string(String(text.prefix(connectorResultMaxChars)))
-                    fields["redacted"] = .bool(lines.contains { $0.text.secret })
-                    fields["truncated"] = .bool(text.count > connectorResultMaxChars)
-                    fields["ocr"] = .string(lines.isEmpty ? "no recognized text" : "recognized text")
+                    let read = try await VerifiedImageRead.recognized(image)
+                    fields["content"] = .string(read.text)
+                    fields["redacted"] = .bool(read.redacted)
+                    fields["truncated"] = .bool(read.truncated)
+                    fields["ocr"] = .string(read.status)
                 } catch {
                     try Task.checkCancellation()
                     if error is CancellationError { throw error }
@@ -188,16 +199,31 @@ extension FileSystemActions {
         guard var folder = result.objectValue, var files = folder["files"]?.arrayValue else {
             return try await finish(result, with: material.values.first)
         }
+        var pending: [JSONValue] = []
+        var provisional = 0
+        defer { ctx.readOptions.imageSink?.round.include(textBytes: -provisional) }
         for index in files.indices {
             guard var row = files[index].objectValue, let file = row["result"], let name = row["name"]?.stringValue else { continue }
-            row["result"] = try await finish(file, with: material.removeValue(forKey: name))
-            files[index] = .object(row)
+            let read = try await finish(file, with: material.removeValue(forKey: name))
+            if let sink = ctx.readOptions.imageSink, let bytes = try? read.serialize(pretty: false).utf8.count {
+                provisional += bytes
+                sink.round.include(textBytes: bytes)
+            }
+            if let actions = LocalToolImage.pending(read) {
+                pending += actions
+                files[index] = .null
+            } else {
+                row["result"] = read
+                files[index] = .object(row)
+            }
         }
-        folder["files"] = .array(files)
+        folder["files"] = .array(files.filter { $0 != .null })
+        LocalToolImage.continuing(pending, in: &folder)
         return .object(folder)
     }
 
-    static func readFile(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, retain: ((String, ReadMaterial) -> Void)?) -> JSONValue {
+    static func readFile(_ input: [String: JSONValue], _ ctx: ConnectorActionContext, reader: VisionKitTextRecognizer = .init(),
+                         single: Bool = false, retain: ((String, ReadMaterial) -> Void)?) async -> JSONValue {
         let rawPath = input["path"]?.stringValue ?? ""
         if rawPath.isEmpty { return errResult("path is required", code: "bad_input") }
         if case .double(let value)? = input["offset"], Int(exactly: value) == nil {
@@ -221,16 +247,18 @@ extension FileSystemActions {
             default: return true
             }
         }()
-        guard var maxBytes = safeInt(rawMb, default: connectorReadFileDefaultMaxBytes) else {
+        let reach = ctx.turn?.reach ?? .mind, mostBytes = reach.isCode ? reach.room / 2 : connectorReadFileDefaultMaxBytes
+        guard var maxBytes = safeInt(rawMb, default: mostBytes) else {
             return errResult("max_bytes must be an integer, got \(jsonRepr(rawMb))", code: "bad_input")
         }
-        maxBytes = min(maxBytes, connectorReadFileDefaultMaxBytes)
+        maxBytes = min(maxBytes, mostBytes)
         maxBytes = max(0, maxBytes)
+        if input["tail"] == .bool(true), !ctx.readOptions.watchMetadata { return await fileExcerpt(input, ctx, reader: reader) }
         if let query = input["query"], query != .null {
             guard case .string(let text) = query else { return errResult("query must be a string", code: "bad_input") }
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 guard offset == 0 else { return errResult("Search continues with start_line and version, not offset.", code: "bad_input") }
-                return fileExcerpt(input, ctx)
+                return await fileExcerpt(input, ctx, reader: reader)
             }
         }
         let resolved = ctx.readOptions.watchMetadata && rawPath.hasPrefix("/") ? URL(fileURLWithPath: rawPath).standardizedFileURL
@@ -273,41 +301,83 @@ extension FileSystemActions {
             if ctx.readOptions.metadataOnly {
                 return .object(["ok": .bool(true), "path": .string(resolved.path), "bytes": .int(0)])
             }
+            if (input["interval"] ?? .null) != .null {
+                return errResult("interval reads one film, sound or animated GIF, and \(resolved.lastPathComponent) is a folder. Name the file.",
+                                 code: "bad_input", folder: resolved.path, path: resolved, pathKind: "directory")
+            }
             let pattern = input["match"]?.stringValue ?? ""
             guard !pattern.isEmpty else {
                 return errResult("Not a file: \(resolved.path). Pass match (e.g. \"*.png\") to read files in this folder.", code: "bad_input",
                                  folder: resolved.path, path: resolved, pathKind: "directory")
             }
-            let windowRequested = ["offset", "version"].contains { (input[$0] ?? .null) != .null }
-            return readMatching(in: resolved, pattern: pattern, input: input, ctx, retain: windowRequested ? nil : retain)
+            let windowRequested = offset != 0 || !expectedVersion.isEmpty
+            return await readMatching(in: resolved, pattern: pattern, input: input, ctx, reader: reader, retain: windowRequested ? nil : retain)
+        }
+        let look: Look?
+        switch Look.asked(input) {
+        case .success(let asked): look = asked
+        case .failure(let failure): return errResult(failure.message, code: failure.code, path: resolved)
+        }
+        let explicitlyRaw = input["raw"] == .bool(true)
+        let lineRead = ["start_line", "max_lines", "position"].contains { (input[$0] ?? .null) != .null }
+        let picture = VerifiedImageRead.isImagePath(resolved)
+        let sink = readSink(input, at: resolved, ctx)
+        let ordinary = !explicitlyRaw && !ctx.readOptions.metadataOnly && !hasExplicitMaxBytes && !lineRead
+            && (picture || ["offset", "version"].allSatisfy { (input[$0] ?? .null) == .null })
+        let kind = FileReadSourceMaterial.kind(of: resolved)
+        let fileKind = MacDocumentRead.fileKind(resolved.path)
+        let media = single && (kind == .sound || kind == .movie && resolved.pathExtension.lowercased() != Reel.type)
+        let heard = media && !explicitlyRaw && !ctx.readOptions.metadataOnly && !lineRead && offset == 0 && expectedVersion.isEmpty
+        if look?.interval != nil, !media && kind != .movie && !picture {
+            return errResult("I need a film, sound or animated GIF for interval.", code: "bad_input", path: resolved)
+        }
+        if let refusal = readingOff(resolved, ctx) { return refusal }
+        if look != nil && !(fileKind == .pdf && look?.at != nil && !explicitlyRaw && !ctx.readOptions.metadataOnly) {
+            guard retain != nil, kind != nil, !explicitlyRaw, !ctx.readOptions.metadataOnly, ctx.readOptions.imageSink != nil || media && input["crop"] == nil else {
+                return errResult(kind == nil ? "at and crop look at a picture, a movie, a document, a page, a 3D model or a sound's wave, and \(resolved.lastPathComponent) is none of them."
+                    : "at and crop show a picture, and this call can't show one.", code: "bad_input", path: resolved)
+            }
+        }
+        if !explicitlyRaw, picture, offset != 0 || !expectedVersion.isEmpty {
+            return errResult("Image reads return pixels, not byte windows. Omit offset and version.", code: "bad_input")
+        }
+        if let sink, picture || retain != nil && (look != nil || !heard), !sink.round.hasRoom {
+            return LocalToolImage.deferred(input, path: rawPath)
         }
         let handle: FileHandle
         do { handle = try openRegularReadHandle(resolved) }
         catch let error as FileReadFailure { return errResult(error.message, code: error.code, path: resolved) }
         catch { return errResult("could not open file", code: "read_failed") }
-        defer { try? handle.close() }
-        let explicitlyRaw = input["raw"] == .bool(true)
-        let lineRead = ["start_line", "max_lines", "position"].contains { (input[$0] ?? .null) != .null }
-        let ordinary = !explicitlyRaw && !ctx.readOptions.metadataOnly && !hasExplicitMaxBytes && !lineRead
-            && ["offset", "version"].allSatisfy { (input[$0] ?? .null) == .null }
-        if ordinary, let retain, resolved.pathExtension.lowercased() == "pdf" {
-            do {
-                let trust = TrustCenter(dataRoot: ctx.dataRoot ?? PersistenceCore.defaultDataRoot())
-                guard try trust.loadMultimodalPolicyChecked().file_ingestion_pdf else {
-                    return errResult("Read PDFs is off in Settings.", code: "pdf_reading_disabled", path: resolved)
-                }
-            } catch { return errResult(error.localizedDescription, code: "trust_policy_unavailable", path: resolved) }
-            do {
-                let window = try readFileWindow(handle: handle, path: resolved, maxBytes: MacDocumentRead.maxFileBytes + 1,
-                    offset: 0, expectedVersion: "", preserveInvalidUTF8: true)
-                guard window.totalBytes <= MacDocumentRead.maxFileBytes else {
-                    return errResult(MacDocumentRead.words(for: .fileTooLarge, path: resolved.path), code: "file_too_large", path: resolved)
-                }
-                guard window.data.count == window.totalBytes else { return errResult("Incomplete PDF read.", code: "read_failed", path: resolved) }
-                retain(rawPath, .pdf(window.data))
-                return .object(["ok": .bool(true), "status": .string("ok"), "read_mode": .string("pdf"), "path": .string(resolved.path)])
-            } catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
+        if !explicitlyRaw, fileKind == .pdf || fileKind == .word {
+            guard offset == 0, !hasExplicitMaxBytes else {
+                return errResult("Use raw for bytes, start_line for a page or paragraph.", code: "bad_input", path: resolved)
+            }
+            return await Self.document(resolved, kind: fileKind, input: input, ctx: ctx, handle: handle, reader: reader, look: look,
+                                 retain: lineRead && look == nil ? nil : retain)
+        }
+        if let retain, look != nil || heard {
+            guard let file = Admitted(resolved, handle) else { return errResult("Could not inspect opened file.", code: "read_failed", path: resolved) }
+            retain(rawPath, media ? .media(file, look) : .look(file, look))
+            return FileReading(resolved, readMode: media ? nil : "look", bytes: media ? file.bytes : nil).read
+        }
+        if !explicitlyRaw, picture, !ctx.readOptions.metadataOnly {
+            let bytes: Data
+            do { bytes = try pictureBytes(resolved, handle: handle).data }
+            catch let failure as FileReadFailure { return errResult(failure.message, code: failure.code, path: resolved) }
             catch { return errResult(error.localizedDescription, code: "read_failed", path: resolved) }
+            return VerifiedImageRead.deliver(data: bytes, name: resolved.lastPathComponent, sink: sink,
+                sequence: retain.map { keep in
+                    {
+                        keep(rawPath, .raster(bytes))
+                        return FileReading(resolved, readMode: "look").read
+                    }
+                },
+                readText: ordinary ? retain.map { keep in
+                    { image, metadata in
+                        keep(rawPath, .image(image))
+                        return .object(metadata.merging(["ok": .bool(true), "path": .string(resolved.path), "read_mode": .string("ocr")]) { _, new in new })
+                    }
+                } : nil)
         }
         let binary: Bool
         do {
@@ -315,45 +385,40 @@ extension FileSystemActions {
             else { binary = try FileReadSourceMaterial.isBinary(handle: handle) }
         }
         catch { return errResult("could not classify file: \(error.localizedDescription)", code: "read_failed") }
-        if !explicitlyRaw && VerifiedImageRead.isImagePath(resolved) {
-            guard offset == 0 && expectedVersion.isEmpty else {
-                return errResult("Image reads return pixels, not byte windows. Omit offset and version.", code: "bad_input")
-            }
-            if !ctx.readOptions.metadataOnly {
-                let bytes: Data
-                do { bytes = try handle.read(upToCount: LocalToolImage.maximumBytes + 1) ?? Data() }
-                catch { return errResult(error.localizedDescription, code: "read_failed", path: resolved) }
-                return VerifiedImageRead.deliver(data: bytes, name: resolved.lastPathComponent, sink: ctx.readOptions.imageSink,
-                    readText: ordinary ? retain.map { keep in
-                        { image, metadata in
-                            keep(rawPath, .image(image))
-                            return .object(metadata.merging(["ok": .bool(true), "path": .string(resolved.path), "read_mode": .string("ocr")]) { _, new in new })
-                        }
-                    } : nil)
+        let document = kind == .document
+        let wordsCall: JSONValue = .object(["tool": .string("app"), "input": .object([
+            "action": .string(document ? "mac.go" : "sense.make"),
+            "args": .object(document ? ["name": .string(resolved.path)]
+                : ["place": .string(resolved.path), "show": .string("material")])])])
+        if ordinary, let retain, let kind, kind != .picture, kind != .sound, ctx.readOptions.imageSink != nil {
+            guard let admitted = Admitted(resolved, handle) else { return errResult("Could not inspect opened file.", code: "read_failed", path: resolved) }
+            retain(rawPath, .look(admitted, nil))
+            if binary {
+                var reading = FileReading(resolved, readMode: kind.rawValue)
+                if document {
+                    reading.textMissing = "Preview only. Use mac.look if open. mac.go opens the file in its app."
+                    reading.nextCall = wordsCall
+                }
+                return reading.read
             }
         }
         if !explicitlyRaw, !ctx.readOptions.metadataOnly, binary {
-            let document = ["pdf", "pages", "numbers", "key", "rtfd", "docx", "rtf"]
-                .contains(resolved.pathExtension.lowercased())
             var refusal: [String: JSONValue] = ["ok": .bool(false), "error_code": .string("binary_file"),
                 "path": .string(resolved.path),
                 "error": .string(document
-                    ? "\(resolved.lastPathComponent) is a document, not plain text; nothing was read. Its text comes from mac.read."
+                    ? "\(resolved.lastPathComponent) has no plain text here. Use mac.look if open. mac.go opens the file in its app."
                     : """
                         \(resolved.lastPathComponent) is binary, not text; nothing was read. Grow a sense with sense.make to understand this kind \
                         through ordinary files.read from then on. Pass raw:true for its bytes as base64.
                         """)]
-            refusal["next_call"] = .object(["tool": .string("app"), "input": .object([
-                "action": .string(document ? "mac.read" : "sense.make"),
-                "args": .object(document ? ["path": .string(resolved.path)]
-                    : ["place": .string(resolved.path), "show": .string("material")])])])
+            refusal["next_call"] = wordsCall
             return .object(refusal)
         }
         if lineRead {
             guard offset == 0, !(explicitlyRaw && binary) else {
                 return errResult("start_line, max_lines and position read lines of text; offset and raw bytes of a binary file are byte-mode.", code: "bad_input")
             }
-            return fileExcerpt(input, ctx)
+            return await fileExcerpt(input, ctx, reader: reader)
         }
         let window: (data: Data, totalBytes: Int, version: String)
         do {
@@ -369,78 +434,62 @@ extension FileSystemActions {
         if ctx.readOptions.metadataOnly {
             return .object(["ok": .bool(true), "path": .string(resolved.path), "bytes": .int(Int64(window.totalBytes))])
         }
-        var data = window.data
-        if !explicitlyRaw, offset + data.count < window.totalBytes, let newline = data.lastIndex(of: 0x0A) {
-            data = Data(data[...newline])
-        }
-        let nextOffset = offset + data.count
-        let hasMore = nextOffset < window.totalBytes
         let content: String
-        if explicitlyRaw { content = data.base64EncodedString() }
-        else {
-            guard let decoded = String(data: data, encoding: .utf8) else {
-                return errResult("This text window contains invalid UTF-8. Request files.read with raw:true for exact bytes as base64.", code: "invalid_utf8")
-            }
-            content = decoded
-        }
-        var result: [String: JSONValue] = [
-            "ok": .bool(true),
-            "path": .string(resolved.path),
-            "bytes": .int(Int64(window.totalBytes)),
-            "status": .string("ok"),
-            "offset": .int(Int64(offset)),
-            "read_mode": .string("bytes"),
-            "max_bytes": .int(Int64(maxBytes)),
-            "returned_bytes": .int(Int64(data.count)),
-            "truncated": .bool(hasMore),
-            "has_more": .bool(hasMore),
-            "content": .string(content),
-        ]
         if explicitlyRaw {
-            result["encoding"] = .string("base64")
+            content = window.data.base64EncodedString()
+        } else {
+            let text: String
+            do { text = try windowText(window.data) }
+            catch { return errResult(error.message, code: error.code, path: resolved) }
+            if offset + window.data.count < window.totalBytes, let newline = text.unicodeScalars.lastIndex(of: "\n") {
+                content = String(text.unicodeScalars[...newline])
+            } else { content = text }
         }
-        if offset == 0, !hasMore {
-            result["content_sha256"] = .string(SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined())
-        }
-        result["version"] = .string(window.version)
+        let returnedBytes = explicitlyRaw ? window.data.count : content.utf8.count
+        let nextOffset = offset + returnedBytes
+        let hasMore = nextOffset < window.totalBytes
+        var reading = FileReading(resolved, readMode: "bytes", bytes: Int64(window.totalBytes))
+        reading.content = content
+        reading.offset = offset
+        reading.maxBytes = maxBytes
+        reading.returnedBytes = returnedBytes
+        reading.truncated = hasMore
+        reading.hasMore = hasMore
+        reading.version = window.version
+        if explicitlyRaw { reading.encoding = "base64" }
+        if offset == 0, !hasMore { reading.contentSha256 = SHA256Hex.of(window.data) }
         if hasMore {
-            result["next"] = .object([
+            var next: [String: JSONValue] = [
                 "path": .string(rawPath), "offset": .int(Int64(nextOffset)),
                 "max_bytes": .int(Int64(max(4, maxBytes))), "version": .string(window.version),
-            ])
-            if explicitlyRaw, case .object(var next)? = result["next"] {
-                next["raw"] = .bool(true)
-                result["next"] = .object(next)
-            }
+            ]
+            if explicitlyRaw { next["raw"] = .bool(true) }
+            reading.next = .object(next)
         }
-        return .object(result)
+        return reading.read
     }
-    static func rawBytes(_ input: [String: JSONValue]) -> Bool {
-        input["raw"] == .bool(true)
+    static func readingOff(_ file: URL, _ ctx: ConnectorActionContext) -> JSONValue? {
+        guard !ctx.readOptions.metadataOnly else { return nil }
+        do {
+            if let off = try MacDocumentRead.disabled(MacDocumentRead.fileKind(file.path), root: ctx.dataRoot ?? PersistenceCore.defaultDataRoot()) {
+                return errResult(off.words, code: off.code, path: file)
+            }
+            return nil
+        } catch { return errResult(error.localizedDescription, code: "trust_policy_unavailable", path: file) }
     }
     static let folderReadLimit = 8
     static func folderFileNames(in folder: URL, pattern: String) -> Result<[String], FileReadFailure> {
-        let entries: [String]
-        do {
-            entries = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-        } catch CocoaError.fileReadNoSuchFile {
-            return .failure(FileReadFailure(message: "Directory not found: \(folder.path)", code: "file_not_found"))
-        } catch {
-            return .failure(FileReadFailure(message: "Could not list folder: \(error.localizedDescription)", code: "read_failed"))
-        }
-        return .success(entries
-            .filter { name in
-                var isDir: ObjCBool = false
-                return (!name.hasPrefix(".") || pattern.hasPrefix("."))
-                    && fnmatch(pattern, name, FNM_CASEFOLD) == 0
-                    && FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path, isDirectory: &isDir)
-                    && !isDir.boolValue
-            }
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+        do { return .success(try folderInventory(folder, pattern: pattern).names) }
+        catch { return .failure(error) }
     }
+    private static func readSink(_ input: [String: JSONValue], at file: URL, _ ctx: ConnectorActionContext) -> LocalToolImage.Sink? {
+        guard let sink = ctx.readOptions.imageSink, !ctx.readOptions.metadataOnly else { return nil }
+        return LocalToolImage.readMayDraw(input, resolved: file, takesImages: sink.takesImages) ? sink : nil
+    }
+
     private static func readMatching(
-        in folder: URL, pattern: String, input: [String: JSONValue], _ ctx: ConnectorActionContext, retain: ((String, ReadMaterial) -> Void)?
-    ) -> JSONValue {
+        in folder: URL, pattern: String, input: [String: JSONValue], _ ctx: ConnectorActionContext, reader: VisionKitTextRecognizer = .init(), retain: ((String, ReadMaterial) -> Void)?
+    ) async -> JSONValue {
         let names: [String]
         switch folderFileNames(in: folder, pattern: pattern) {
         case .success(let found): names = found
@@ -448,28 +497,28 @@ extension FileSystemActions {
         }
         var single = input
         single["match"] = nil; single["offset"] = nil; single["version"] = nil
-        var files: [JSONValue] = [], later: [JSONValue] = []
-        for name in names.prefix(folderReadLimit) {
+        var files: [FileReading.Member] = []
+        var other = 0
+        for name in names {
             let path = folder.appendingPathComponent(name)
-            if VerifiedImageRead.isImagePath(path), !rawBytes(single), !ctx.readOptions.metadataOnly,
-               ctx.readOptions.imageSink?.round.hasRoom == false {
-                later.append(.string(path.path)); continue
-            }
             single["path"] = .string(path.path)
-            files.append(.object(["name": .string(name), "result": readFile(single, ctx, retain: retain)]))
+            if let retain, readSink(single, at: path, ctx) != nil {
+                retain(path.path, .member(single))
+                files.append(.init(name: name, result: .object(["path": .string(path.path)])))
+            } else {
+                other += 1
+                if other > folderReadLimit { continue }
+                files.append(.init(name: name, result: await readFile(single, ctx, reader: reader, retain: retain)))
+            }
         }
-        var result: [String: JSONValue] = [
-            "status": .string("ok"), "path": .string(folder.path), "match": .string(pattern),
-            "matched": .int(Int64(names.count)), "files": .array(files),
-        ]
-        if !later.isEmpty {
-            result["more_images"] = .array(later)
-            result["more_images_note"] = .string("\(later.count) more images; read them next.")
+        var reading = FileReading(folder)
+        reading.match = pattern
+        reading.matched = names.count
+        reading.files = files
+        if other > folderReadLimit {
+            reading.omitted = other - folderReadLimit
+            reading.note = "\(other - folderReadLimit) more files matched. Narrow match to read them."
         }
-        if names.count > folderReadLimit {
-            result["omitted"] = .int(Int64(names.count - folderReadLimit))
-            result["note"] = .string("\(names.count - folderReadLimit) more matched; narrow match to read them.")
-        }
-        return .object(result)
+        return reading.read
     }
 }

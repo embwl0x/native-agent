@@ -8,8 +8,8 @@ import PersistenceCore
 // Blueprint: | `MemoryStorage+SelfInMind.swift` | The self held in mind: its rows, the one change as one transaction, and the earlier form's documents arriving once |
 
 extension MemoryStorage {
-    public func selfInMind(persona: String? = nil) async throws -> [SelfInMind.Part] {
-        try await dbPool.read { db in try Self.presentSelf(in: db, persona: persona, document: nil) }
+    public func selfInMind(persona: String? = nil, document: String? = nil) async throws -> [SelfInMind.Part] {
+        try await dbPool.read { db in try Self.presentSelf(in: db, persona: persona, document: document) }
     }
 
     public func selfPersonas() async throws -> [String] {
@@ -25,9 +25,7 @@ extension MemoryStorage {
     }
 
     public func selfText(document: String, persona: String = SelfInMind.canonical) async throws -> String? {
-        try await dbPool.read { db in
-            SelfInMind.text(try Self.presentSelf(in: db, persona: persona, document: document))
-        }
+        SelfInMind.text(try await selfInMind(persona: persona, document: document))
     }
 
     public func selfChangedAt(document: String, persona: String = SelfInMind.canonical) async throws -> String? {
@@ -38,6 +36,19 @@ extension MemoryStorage {
                     WHERE persona = ? AND document = ?
                     """,
                 arguments: [persona, document])
+        }
+    }
+
+    public func selfPassages(document: String, persona: String = SelfInMind.canonical) async throws -> [PersonaDocSpec.Passage] {
+        try await dbPool.read { db in
+            let present = try Self.presentSelf(in: db, persona: persona, document: document)
+                .map { PersonaDocSpec.Passage(name: TextPassages.name($0.text), by: $0.author.rawValue, at: $0.arrivedAt) }
+            let left = try Row.fetchAll(db, sql: """
+                SELECT text, COALESCE(left_by, author) AS left_by, left_at FROM self_in_mind
+                WHERE persona = ? AND document = ? AND left_at IS NOT NULL ORDER BY left_at DESC LIMIT 200
+                """, arguments: [persona, document])
+                .map { PersonaDocSpec.Passage(name: TextPassages.name($0["text"]), by: $0["left_by"], at: $0["left_at"], gone: true) }
+            return present + left
         }
     }
 
@@ -119,7 +130,7 @@ extension MemoryStorage {
                 if try arrivalEntry(mark)?.kind == S_IFREG, try Data(contentsOf: mark) == Data(SHA256Hex.of(bytes).utf8) {
                     continue
                 }
-                let text = document == "USER" ? UserMDGenerator.arrived(arrivedText(bytes)) : arrivedText(bytes)
+                let text = document == "USER" ? UserPicture.arrived(arrivedText(bytes)) : arrivedText(bytes)
                 let mind = SelfInMind.text(try presentSelf(in: db, persona: persona, document: document))
                 let printed = try String.fetchOne(
                     db, sql: "SELECT printed_digest FROM self_accounts WHERE persona = ? AND document = ?",

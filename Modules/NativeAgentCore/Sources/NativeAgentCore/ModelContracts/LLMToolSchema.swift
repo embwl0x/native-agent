@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `LLMToolSchema.swift` | Tool schema and declared local effects |
+// Blueprint: | `LLMToolSchema.swift` | Tool schema, declared local effects and whose words the answer holds |
 
 public struct LLMToolSchema: Sendable, Codable, Equatable {
     public let name: String
@@ -13,6 +13,7 @@ public struct LLMToolSchema: Sendable, Codable, Equatable {
     public let macIntegration: MacIntegrationAccess?
     public let makes: String?
     public let removes: String?
+    public var whose: WhoseWords?
 
     public init(
         name: String,
@@ -23,6 +24,7 @@ public struct LLMToolSchema: Sendable, Codable, Equatable {
         macIntegration: MacIntegrationAccess? = nil,
         makes: String? = nil,
         removes: String? = nil,
+        whose: WhoseWords? = nil,
         description: String,
         parametersJSON: Data
     ) {
@@ -36,6 +38,7 @@ public struct LLMToolSchema: Sendable, Codable, Equatable {
         self.macIntegration = macIntegration
         self.makes = makes
         self.removes = removes
+        self.whose = whose
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -59,6 +62,7 @@ public struct LLMToolSchema: Sendable, Codable, Equatable {
         self.macIntegration = nil
         self.makes = nil
         self.removes = nil
+        self.whose = nil
     }
 
     public func encode(to encoder: Encoder) throws {

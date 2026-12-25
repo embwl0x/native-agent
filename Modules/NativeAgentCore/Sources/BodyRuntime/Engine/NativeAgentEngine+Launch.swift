@@ -39,8 +39,12 @@ private struct EngineDerivedStateInvalidationSink: DerivedStateInvalidationSink 
         }) {
             NotificationCenter.default.post(AgentPeerStore.TrustDidChange(fileURL: nil))
         }
-        if changes.contains(where: { $0.namespace == "persona" }) {
-            await NativeAgentEngine.forRoot(dataRoot).pages.refresh(page: "personality")
+        let root = dataRoot.standardizedFileURL.path
+        if changes.contains(where: { $0.namespace == "embedder" && $0.canonicalLocator == root }) {
+            await NativeAgentEngine.cognitionRuntime(for: dataRoot)?.embedderReturned()
+        }
+        if !memoryChanges.isEmpty || changes.contains(where: { $0.namespace == "persona" }) {
+            await NativeAgentEngine.forRoot(dataRoot).pages.changed(page: "personality")
         }
         await DerivedPersonaPinInvalidationSink(dataRoot: dataRoot).sourceDidChange(changes)
     }
@@ -82,17 +86,11 @@ extension NativeAgentEngine {
     }
 
     @MainActor
-    public static func installRuntimeObservationsAtLaunch(dataRoot: URL) {
+    private static func installRuntimeObservationsAtLaunch(dataRoot: URL) {
         guard !launchStopped, !runtimeObservationsInstalled else { return }
         runtimeObservationsInstalled = true
-        let crashLog = BodyReport.crashBreadcrumbs(dataRoot)
-        do {
-            try FileManager.default.createDirectory(at: crashLog.deletingLastPathComponent(),
-                                                    withIntermediateDirectories: true)
-            BodyReport.installCrashBreadcrumbs(path: crashLog.path)
-        } catch {
-            ModuleLog.app("[crash-breadcrumbs] unavailable: %@", error.localizedDescription)
-        }
+        do { try AppLife.begin(dataRoot) }
+        catch { ModuleLog.app("[lives] this start could not be recorded: %@", error.localizedDescription) }
         BackgroundLoopLifetimes.shared.receiveOrganPulses()
     }
 
@@ -103,10 +101,28 @@ extension NativeAgentEngine {
     @MainActor
     public static func prepareStateAtLaunch(
         dataRoot: URL, currentVersion: String, resources: URL?,
+        rootInUse: @escaping @MainActor @Sendable () async -> Void,
         publicReleaseUnavailable: @MainActor @Sendable (String) async -> Void,
-        backupRestoreUnavailable: @MainActor @Sendable (String, Bool) async -> Bool,
-        confirmMissingRoots: @MainActor @Sendable ([String]) async -> Bool
+        dataUnavailable: @MainActor @Sendable (String) async -> Void,
+        confirmMissingRoots: @MainActor @Sendable ([String]) async -> Bool,
+        rootStands: @MainActor @Sendable () -> Void
     ) async -> Bool {
+        if !InstallPaths.isPublicReleaseBundle {
+            let missing = await Task.detached { PersistenceCore.missingLaunchRoots(dataRoot: dataRoot) }.value
+            guard !Task.isCancelled else { return false }
+            if !missing.isEmpty, !(await confirmMissingRoots(missing)) { return false }
+            guard !Task.isCancelled else { return false }
+        }
+        do { guard try await holdRoot(dataRoot, inUse: rootInUse) else { return false } } catch {
+            guard !Task.isCancelled else { return false }
+            await dataUnavailable("The data root could not be held: \(error.localizedDescription)")
+            return false
+        }
+        await Task.detached(priority: .userInitiated) {
+            await GoingBack.takeUpAtLaunch(root: dataRoot)
+            await GoingBack.sayUnfinishedRestore(root: dataRoot)
+        }.value
+        installRuntimeObservationsAtLaunch(dataRoot: dataRoot)
         let preparation = await Task.detached(priority: .userInitiated) {
             InstallPaths.preparePublicReleaseDataRootIfNeeded()
         }.value
@@ -121,35 +137,11 @@ extension NativeAgentEngine {
             break
         }
         do { _ = try DataRootLife.current(in: dataRoot) } catch {
-            _ = await backupRestoreUnavailable("The data root's life record could not be read: \(error.localizedDescription)", false)
+            await dataUnavailable("The data root's life record could not be read: \(error.localizedDescription)")
             return false
         }
-        do {
-            _ = try await Task.detached(priority: .userInitiated) {
-                try await TrustBackupPersistence.resumeStagedBackupRestoreAtLaunch(dataRoot: dataRoot)
-            }.value
-        } catch {
-            if Task.isCancelled {
-                ModuleLog.app("[backup-restore] staged restore failed during Quit: %@", error.localizedDescription)
-                return false
-            }
-            let standing = TrustBackupPersistence.stagedRestoreStanding(dataRoot: dataRoot)
-            guard await backupRestoreUnavailable(error.localizedDescription + "\n\n" + standing.action, standing.withdrawable != nil),
-                  let transaction = standing.withdrawable else { return false }
-            do {
-                try await TrustBackupPersistence.withdrawStagedRestore(dataRoot: dataRoot, transaction: transaction)
-            } catch {
-                _ = await backupRestoreUnavailable(error.localizedDescription, false)
-                return false
-            }
-        }
         guard !Task.isCancelled else { return false }
-        if !InstallPaths.isPublicReleaseBundle {
-            let missing = await Task.detached { PersistenceCore.missingLaunchRoots(dataRoot: dataRoot) }.value
-            guard !Task.isCancelled else { return false }
-            if !missing.isEmpty, !(await confirmMissingRoots(missing)) { return false }
-        }
-        guard !Task.isCancelled else { return false }
+        rootStands()
         do {
             try await Task.detached {
                 let directory = dataRoot.appendingPathComponent("skills/runs", isDirectory: true)
@@ -177,8 +169,12 @@ extension NativeAgentEngine {
             ModuleLog.app("[browser] Browser actions unavailable after recovery failure; app will start: %@", error.localizedDescription)
         }
         await withTaskGroup(of: Void.self) { group in
-            group.addTask(priority: .utility) { await installBundledParts(dataRoot: dataRoot, resources: resources) }
-            group.addTask(priority: .utility) {
+            group.addTask(priority: .userInitiated) { await installBundledParts(dataRoot: dataRoot, resources: resources) }
+            group.addTask(priority: .userInitiated) {
+                do { try await Asked.at(dataRoot).prepare() }
+                catch { ModuleLog.app("[launch] what others asked could not be read: %@", error.localizedDescription) }
+            }
+            group.addTask(priority: .userInitiated) {
                 let build = NativeAgentBuildIdentity.current
                 do { try build.writeLaunchStamp(root: dataRoot) }
                 catch { ModuleLog.app("[launch] Could not record app start time: %@", error.localizedDescription) }
@@ -192,6 +188,7 @@ extension NativeAgentEngine {
             }
         }
         _ = await Task.detached(priority: .userInitiated) { NativeAgentEngine.live }.value
+        retainLaunchWork { await LockSidecars.clearOnce(in: dataRoot) }
         if let strandedBrowserOperations {
             OrganPulse.record("launch.browser_stranded", found: strandedBrowserOperations,
                 note: "\(strandedBrowserOperations) closed as outcome unknown before ingress")
@@ -199,14 +196,35 @@ extension NativeAgentEngine {
         return true
     }
 
+    @MainActor
+    private static func holdRoot(_ root: URL, inUse: @escaping @MainActor @Sendable () async -> Void) async throws -> Bool {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        if try RootHold.take(root) { return true }
+        guard try RootHold.holder(of: root) == .staying else {
+            ModuleLog.app("[launch] the process holding the data root is quitting; waiting for it to end")
+            try await RootHold.wait(root)
+            return true
+        }
+        ModuleLog.app("[launch] another process holds the data root; waiting for it to end")
+        return try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try await RootHold.wait(root)
+                return true
+            }
+            group.addTask {
+                await inUse()
+                return false
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? false
+        }
+    }
+
     public static func installActionLabelsAtLaunch() {
         let actions: [AppAction]
         do { actions = try AppActions.seedActions }
         catch {
-            let root = PersistenceCore.defaultDataRoot()
-            RepairOwed.owe(root, id: "action-labels:" + UUID().uuidString.lowercased(), kind: .run,
-                operation: "actions.labels", owner: "Action declarations",
-                words: "Action labels were not installed: \(error.localizedDescription). Repair the declaration and relaunch.")
+            ModuleLog.app("[launch] action labels were not installed: %@", error.localizedDescription)
             return
         }
         let labels = actions.flatMap { action in
@@ -248,9 +266,14 @@ extension NativeAgentEngine {
         residentsStarted = true
         OtherDoorTurns.shared.start(NativeAgentEngine.live.faceActs.chat)
         let engine = NativeAgentEngine.live
+        retainLaunchWork { _ = AppToolExecutor.appToolSchemas() }
+        retainLaunchWork { await BodyAwake.shared.begin(dataRoot: dataRoot) }
+        retainLaunchWork { await AppLife.feelLastEnd(dataRoot) }
+        retainLaunchWork { await ConversationsAtRest.follow(dataRoot: dataRoot) }
         retainLaunchWork { await engine.bodyField?.start(engine.dataRoot, chrome: engine.chrome) }
         retainLaunchWork { await NativeAgentEngine.live.connectors.observe() }
-        retainLaunchWork { await NativeAgentEngine.live.observeDiagnosticsLivingStatus() }
+        retainLaunchWork { await GrantedSenses.shared.observe(dataRoot: dataRoot) }
+        retainLaunchWork { await DiskRoom.shared.observe(dataRoot: dataRoot) }
         retainLaunchWork {
             await NativeAgentEngine.live.chrome.observeBrowserLaunches()
             guard !Task.isCancelled else { return }
@@ -263,15 +286,14 @@ extension NativeAgentEngine {
                 _ = try EmbeddingModelDownload.configuredDescriptor(at: embeddingDescriptorURL)
                 await MemoryStore.shared.reconcileEmbeddingEpochAtLaunch()
             } catch {
-                let detail = "Memory model bring-up unavailable: \(error.localizedDescription)"
-                ModuleLog.app("[embedding-download] %@", detail)
-                await DoctorReadout.recordReadings([CheckResult(source: "embedding-download.json",
-                    id: "launch.embeddings", title: "Memory model bring-up", status: "fail", detail: detail)], dataRoot: dataRoot)
+                ModuleLog.app("[embedding-download] Memory model bring-up unavailable: %@", error.localizedDescription)
             }
         }
+        retainLaunchWork { await tellNamesGone(dataRoot: dataRoot) }
         retainLaunchWork { await NativeAgentEngine.live.agents.tasks.redeliverOwedCallbacks() }
         retainLaunchWork {
             let jobs = engine.agentJobs
+            await BodyCommands.shared.resume(jobs.dataRoot)
             await AgentJobs.resume(service: jobs, register: AppToolExecutor.jobRegistrar(dataRoot: jobs.dataRoot))
         }
         retainLaunchWork { await reconcileTranscriptsAtLaunch(dataRoot: dataRoot) }
@@ -314,16 +336,11 @@ extension NativeAgentEngine {
                 guard !Task.isCancelled else { return }
                 let executions = try await approvals.reconcileUnappliedApprovalExecutions(dataRoot: dataRoot, records: records)
                 guard !Task.isCancelled else { return }
-                await RepairOwed.settle(dataRoot, operation: "approval.reconcile",
-                    evidence: .init(source: "workflows/approvals/requests.json", id: "checked reconciliation scan")).value
                 OrganPulse.record("launch.approval_executions", found: executions, note: "\(executions) re-run")
             } catch is CancellationError {
                 return
             } catch {
-                await RepairOwed.owe(dataRoot, id: "approval.reconcile", kind: .run,
-                    operation: "approval.reconcile", owner: "Approval reconciliation",
-                    words: error.localizedDescription,
-                    lever: "Repair the approval store or reconciliation cursor, then restart to reconcile the retained decisions.").value
+                OrganPulse.record("launch.approval_executions", .failed, note: "Saved decisions were not carried out: " + error.localizedDescription)
             }
             await retainLaunchWork {
                 await MemoryApprovalTransactions.stageKindBackfillIfNeeded(dataRoot: dataRoot,
@@ -334,62 +351,15 @@ extension NativeAgentEngine {
                 OrganPulse.record("launch.rem_staging", found: remStaged, note: "\(remStaged) staged")
             }
         }
-        retainLaunchWork {
-            let arrival = ScopedWaiter()
-            let observation = ObservationNotifications(names: [ChatCancelFlag.InFlightDidChange.name]) { arrival.resume() }
-            defer { observation.cancel() }
-            guard ChatCancelFlag.inFlightRunIDs().isEmpty else { return }
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask { await arrival.park() }
-                group.addTask { _ = try? await engine.rehearseRecentConversation() }
-                _ = await group.next()
-                group.cancelAll()
-            }
-        }
-    }
-
-    private func rehearseRecentConversation() async throws {
-        try Task.checkCancellation()
-        let rows = try HumanConversationIndex.rows(dataRoot: dataRoot)
-        let conversations = SessionConversation(rows: rows)
-        let anchor = ConversationAnchor.currentSessionId(dataRoot: dataRoot)
-        guard let row = rows.first(where: { anchor != nil && $0["id"]?.stringValue == anchor }) ?? rows.first(where: {
-            let id = $0["id"]?.stringValue
-            return !conversations.isHelper(id) && conversations.kind(id)?.isPersonConversation == true
-        }), let session = row["id"]?.stringValue, let source = row["source"]?.stringValue else { return }
-        try Task.checkCancellation()
-        let client = chatClient(profile: .mac)
-        let surface = ChatThreadKind.surface(transcriptSource: source)
-        var turn = Turn(root: dataRoot, session: session)
-        do {
-            let router = client.engine.router
-            let snapshot = try await router.checkedRoutingSnapshot(preview: true)
-            turn.admission = try router.capable(snapshot.routeAdmission(for: surface).modelAdmission, preview: true)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            turn.admission = nil
-        }
-        let rehearsedTurn = turn
-        _ = try await TurnTraceContext.$bus.withValue(.silent) {
-            try await client.engine.buildTurnContextWithHistory(surface: surface,
-                userMessage: "", sessionId: session, historyLimit: client.historyLimit, historyReader: client.history,
-                personaOverride: nil, startedNs: DispatchTime.now().uptimeNanoseconds,
-                turn: rehearsedTurn, work: ChatTurnWork().with(\.rehearsingContext, true))
-        }
     }
 
     @MainActor
     public static func startDeviceSyncAtLaunch(
-        forward: @escaping (BridgeMessage, ICloudPhoneRoute) async -> Bool,
-        registerLoginItem: @MainActor () -> Void
+        forward: @escaping (BridgeMessage, ICloudPhoneRoute) async -> Bool
     ) {
         guard !launchStopped, !Task.isCancelled else { return }
         NativeAgentEngine.liveDeviceSync.bridge.setup()
         NativeAgentEngine.liveDeviceSync.bridge.observeIncomingMessages(onMessage: forward)
-        if NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: PersistenceCore.defaultDataRoot()) {
-            registerLoginItem()
-        }
     }
 
     public static func reconcileMemoryAtLaunch(
@@ -408,14 +378,6 @@ extension NativeAgentEngine {
         }
         await bearRequiredSelf(dataRoot: dataRoot, logger: logger)
         await MemoryStore.shared.repairSupersededProposals()
-        if let generator = await MemoryStore.shared.bindUserMDGenerator(dataRoot: dataRoot) {
-            do {
-                try await generator.regenerate()
-            } catch UserMDGeneratorError.onboardingIncomplete {
-            } catch {
-                logger.error("MemoryV2 USER regeneration failed: \(String(describing: error), privacy: .public)")
-            }
-        }
         return true
     }
 
@@ -508,9 +470,11 @@ extension NativeAgentEngine {
         await MainActor.run {
             guard !launchStopped, !Task.isCancelled else { return }
             engine.abandonedTurns.arm(prepare: { checkpoint in
+                let waiting = try await MessageDelivery.prepare(checkpoint, root: engine.dataRoot)
                 if checkpoint.surface == "ios" {
                     try await iCloudBridge.importStoredStop(runID: checkpoint.runId, dataRoot: engine.dataRoot)
                 }
+                return waiting
             }, saveStoppedReply: { checkpoint in
                 try await engine.chatClient(profile: .mac).saveStoppedCheckpointReply(checkpoint)
             }, resume: resume)
@@ -534,20 +498,12 @@ extension NativeAgentEngine {
         let manager = BackgroundLoopLifetimes.shared
         let dataRoot = PersistenceCore.defaultDataRoot()
         manager.admitAgentPasses { NativeAgentPublicSafety.hasCompletedOnboarding(dataRoot: dataRoot) }
-        await manager.setFailureOutcome { loopId, error in
-            await MaintenanceBackgroundWork.fileLoopFailureNotice(
-                dataRoot: dataRoot, loopId: loopId, error: error)
-        }
-        await manager.setFailureRecoveryPush { loopId, _ in
-            guard let healthyAt = await manager.status().first(where: { $0.name == loopId })?.lastSuccessfulWorkAt else { return false }
-            return await MaintenanceBackgroundWork.resolveLoopFailureNotice(
-                dataRoot: dataRoot, loopId: loopId, healthyAt: healthyAt)
-        }
         guard !Task.isCancelled, await manager.start(loops: loops, residentObservation: {
             async let desk: Void = ApprovalExecution.settleDeskWaitsOnEveryResolve(dataRoot: dataRoot)
+            async let takenBack: Void = NativeAgentEngine.live.ports.backgroundWork.approvals.takeBackOnEveryResolve()
             async let grants: Void = NativeAgentEngine.live.interactions.observeGrants()
             async let interactions: Void = InlineInteractionDelivery.observe(interactions: NativeAgentEngine.live.interactions)
-            _ = await (desk, grants, interactions)
+            _ = await (desk, takenBack, grants, interactions)
         }), !Task.isCancelled else { return }
         let config = DoctorReadout.readAutoDoctorConfig(dataRoot: dataRoot)
         if (config.enabled ?? true) && (config.runOnStartup ?? true) {
@@ -575,9 +531,11 @@ extension NativeAgentEngine {
 
     @MainActor
     public static func reconcileContextAfterWake() {
+        let woke = ContinuousClock.now
+        retainLaunchWork { await deliverEventKitWatches(dataRoot: live.dataRoot, signalledAt: woke) }
         retainLaunchWork {
-            await NativeAgentEngine.live.contextFlow.reconcileAfterWake()
             await NativeAgentEngine.liveCognition?.reanchorDeadlinesAfterWake()
+            await NativeAgentEngine.live.contextFlow.reconcileAfterWake()
         }
     }
 }

@@ -7,13 +7,13 @@ import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
 import AppKit
-// Blueprint: | `PartWakeCoordinator.swift` | Watch and index sources, deliver wakes and retain held work |
+// Blueprint: | `PartWakeCoordinator.swift` | Index part wakes and watched reads, deliver signals and retain held work until settlement |
 
 actor PartWakeCoordinator {
     static let shared = PartWakeCoordinator()
     static let session = "parts"
-    private var index: [String: [AbilityStore.File]]?
-    private struct FileWatch {
+    var index: [String: [AbilityStore.File]]?
+    struct FileWatch {
         let task: Task<Void, Never>
         let ready: ScopedWaiter
         let activate: ScopedWaiter
@@ -21,9 +21,10 @@ actor PartWakeCoordinator {
         var reservations = 0
         var ended = false
     }
-    private var watches: [String: FileWatch] = [:]
-    private var unavailableFileWatches: Set<String> = []
-    private var intentionFiles: Set<String> = []
+    var watches: [String: FileWatch] = [:]
+    var unavailableFileWatches: [String: (words: String, since: Date)] = [:]
+    var intentionFiles: Set<String> = []
+    private var observedReads: Set<String> = []
     private let intentionRead = LatestRead()
     private var deskObservation: Task<Void, Never>?
     private var runs: [UUID: (part: String, source: Bool, task: Task<Void, Never>)] = [:]
@@ -31,7 +32,7 @@ actor PartWakeCoordinator {
     private var messageObservers: [NotificationCenter.ObservationToken] = []
     private var workspaceObservers: [NSObjectProtocol] = []
     private var workspaceCenter: NotificationCenter?
-    private var lifecycle: UUID?
+    var lifecycle: UUID?
     private var stopped = false
     private var lastSignalledPresence: Bool?
     private var waiting: [String: UUID] = [:]
@@ -51,7 +52,7 @@ actor PartWakeCoordinator {
         }
     }
 
-    private func retireWatch(_ task: Task<Void, Never>?, cancel: Bool = true) {
+    func retireWatch(_ task: Task<Void, Never>?, cancel: Bool = true) {
         guard let task else { return }
         if cancel { task.cancel() }
         let id = UUID()
@@ -63,7 +64,7 @@ actor PartWakeCoordinator {
 
     func start(dataRoot: URL) async {
         guard lifecycle == nil, !stopped, !Task.isCancelled else { return }
-        let epoch = UUID()
+        let epoch = UUID(), launch = Date()
         lifecycle = epoch
         let root = dataRoot.standardizedFileURL
         let center = NotificationCenter.default
@@ -78,10 +79,6 @@ actor PartWakeCoordinator {
                 "seq": .int(row.seq), "session_id": row.sessionID.map(JSONValue.string) ?? .null]
             if let steer = row.agent { wake["agent"] = .string(steer) }
             await Self.shared.signalled("turn.ended", except: row.part, wake, dataRoot: root, epoch: epoch)
-            await EngineCarriedHabits.record(on: row, dataRoot: root)
-        })
-        messageObservers.append(center.addObserver(for: TurnTracePersistLane.DispatchClosed.self) { message in
-            await EngineCarriedHabits.record(on: message.row, dataRoot: root)
         })
         messageObservers.append(center.addObserver(for: AbilityStore.DidChange.self) { _ in
             await Self.shared.refresh(dataRoot: root, epoch: epoch)
@@ -100,7 +97,7 @@ actor PartWakeCoordinator {
         messageObservers.append(center.addObserver(for: MacPersonInput.PresenceChanged.self) { message in
             await Self.shared.presence(idle: message.idleSeconds, dataRoot: root, epoch: epoch)
         })
-        MacPersonInput.startPresenceWakes()
+        MacPersonInput.start()
         if let transition = PersonPresence.read(dataRoot: root).transition {
             await NativeAgentEngine.cognitionRuntime(for: root)?.rhythmPresenceChanged(here: transition.here)
             await NativeAgentEngine.cognitionRuntime(for: root)?.carriedPresenceChanged()
@@ -125,6 +122,8 @@ actor PartWakeCoordinator {
         messageObservers.append(center.addObserver(for: ChromeTabTaken.self) { taken in
             await Self.shared.tabTaken(taken, dataRoot: root, epoch: epoch)
         })
+        do { try await AbilityStore(dataRoot: root).settleInterruptedWakes(before: launch) }
+        catch { nativeLog("[wake] wakes cut off by the last quit were not settled: %@", error.localizedDescription) }
         await deliver("resumed", [:], dataRoot: root, epoch: epoch)
     }
 
@@ -167,10 +166,11 @@ actor PartWakeCoordinator {
 
     private func network(_ up: Bool, at: Date, dataRoot: URL, epoch: UUID) {
         guard lifecycle == epoch, !Task.isCancelled else { return }
-        AbilityStore(dataRoot: dataRoot).signal(up ? "network.up" : "network.down", ["is_up": .bool(up)])
+        let signal = up ? "network.up" : "network.down"
+        AbilityStore(dataRoot: dataRoot).signal(signal, ["is_up": .bool(up)])
         post(Happening(.world, subject: "mac:network", door: "mac",
             words: up ? "The Mac's network is up." : "The Mac's network is down.",
-            once: "mac:network:\(up):" + String(at.timeIntervalSince1970)), dataRoot: dataRoot)
+            once: "mac:network:\(up):" + String(at.timeIntervalSince1970), signal: signal), dataRoot: dataRoot)
     }
 
     private func tabTaken(_ taken: ChromeTabTaken, dataRoot: URL, epoch: UUID) {
@@ -206,7 +206,7 @@ actor PartWakeCoordinator {
         watches.removeAll()
         unavailableFileWatches.removeAll()
         retireWatch(deskObservation); deskObservation = nil
-        intentionRead.write { intentionFiles = [] }
+        intentionRead.write { intentionFiles = []; observedReads = [] }
         let admitted = runs.values.map(\.task)
         for task in admitted { task.cancel() }
         tails.removeAll(); waiting.removeAll(); fileInputs.removeAll(); heldBack.removeAll(); scheduledThrough.removeAll()
@@ -221,7 +221,7 @@ actor PartWakeCoordinator {
         }
     }
 
-    private func signalled(_ signal: String, only: String? = nil, except: String? = nil,
+    func signalled(_ signal: String, only: String? = nil, except: String? = nil,
                            _ payload: [String: JSONValue], dataRoot: URL, epoch: UUID, fileEdge: FileChangeEvents.Change? = nil,
                            origin: AbilityStore.WakeOrigin = .signal) async {
         guard lifecycle == epoch, !Task.isCancelled else { return }
@@ -259,22 +259,24 @@ actor PartWakeCoordinator {
             tails[part] = id
             return nil
         }
-        let indexed = Self.indexedSignal(signal, dataRoot: dataRoot)
+        let indexed = signal == "app.installed" && payload["scriptable"] == .bool(true)
+            ? AbilityStore.scriptableInstall : Self.indexedSignal(signal, dataRoot: dataRoot)
+        let parts = (index?[indexed] ?? []).filter { (only == nil || $0.id == only) && $0.id != except }
+        let hold = index == nil && ["held", "resumed"].contains(signal)
+        guard hold || !parts.isEmpty else { return nil }
         let fileNews = signal.hasPrefix("file.changed:") && payload["changed"] != nil
         var identity = fileNews ? payload.filter { !["path", "changed", "changed_more", "skipped_symbolic_links"].contains($0.key) } : payload
         let jointSignal = AbilityStore.bodyJointSignals.contains(signal)
         if jointSignal { identity["generation"] = nil }
         let news = (fileNews ? indexed : signal) + ((try? JSONValue.object(identity).serialize(pretty: false)) ?? "")
-        guard let index else {
-            if ["held", "resumed"].contains(signal) { heldBack[(only ?? "") + "\u{0}" + news] = (signal, only, payload, origin, delivery) }
+        if hold {
+            heldBack[(only ?? "") + "\u{0}" + news] = (signal, only, payload, origin, delivery)
             return nil
         }
-        let parts = (index[indexed] ?? []).filter { (only == nil || $0.id == only) && $0.id != except }
-        guard !parts.isEmpty else { return nil }
         var handed: Task<Void, Never>?
         var input = payload
         input["signal"] = .string(signal)
-        input["at"] = .string(ISO8601DateFormatter().string(from: Date()))
+        input["at"] = .string(NativeTimestampFormat.plainZulu(Date()))
         for file in parts {
             let key = file.id + "\u{0}" + news
             let id = UUID()
@@ -313,7 +315,8 @@ actor PartWakeCoordinator {
                         claim = nil
                         do {
                             let store = AbilityStore(dataRoot: dataRoot)
-                            guard try await store.claimScheduledWake(part: current.id, clock: scheduled.clock, through: scheduled.through) else { return }
+                            guard try await store.claimScheduledWake(part: current.id, clock: scheduled.clock,
+                                through: scheduled.through, delivery: wakeDelivery) else { return }
                         } catch {
                             return nativeLog("[wake] %@ could not claim %@: %@", file.id, scheduled.clock, error.localizedDescription)
                         }
@@ -332,6 +335,7 @@ actor PartWakeCoordinator {
                         let result = if current.kind == .part {
                             await Self.receipt(refused, call: ["action": .string("authored." + current.id)], turn: turn, dataRoot: dataRoot)
                         } else { refused }
+                        await Self.settleWake(current.id, origin: origin, delivery: wakeDelivery, result: result, dataRoot: dataRoot)
                         TurnTraceBus.fire(TurnTraceEvent(turnId: wake, kind: "part.wake", sessionId: Self.session, surface: "chat",
                             payload: .object(["part": .string(current.id), "input": .object(wakeInput), "result": result]), turn: turn))
                         return nativeLog("[wake] %@ did not wake %@: unattended work refused (see part.wake)", signal, file.id)
@@ -441,32 +445,45 @@ actor PartWakeCoordinator {
         }
     }
 
-    private static func watchedURL(_ signal: String, dataRoot: URL) -> URL {
+    static func watchedURL(_ signal: String, dataRoot: URL) -> URL {
         ExistingCornersSourceProvider.watchPath(String(signal.dropFirst("file.changed:".count)), dataRoot: dataRoot)
     }
-    private static func indexedSignal(_ signal: String, dataRoot: URL) -> String {
+    static func indexedSignal(_ signal: String, dataRoot: URL) -> String {
         signal.hasPrefix("file.changed:") ? "file.changed:" + watchedURL(signal, dataRoot: dataRoot).path : signal
     }
 
+    func changed(_ signal: String, agent: String? = nil, dataRoot: URL) async {
+        guard lifecycle != nil, observedReads.contains(signal), !Task.isCancelled else { return }
+        let payload: [String: JSONValue] = agent.map { ["agent": .string($0)] } ?? [:]
+        await NativeAgentEngine.cognitionRuntime(for: dataRoot)?.carriedSignal(signal, payload: payload, watchOnly: true)
+    }
+
     @discardableResult
-    private func refreshIntentions(dataRoot: URL, epoch: UUID) async -> Result<Set<String>, Error> {
+    func refreshIntentions(dataRoot: URL, epoch: UUID) async -> Result<Set<String>, Error> {
         await intentionRead.read({ () -> Result<Set<String>, Error> in
             do {
                 let state = try await DeskStore(dataRoot: dataRoot).liveState()
                 let now = Date()
-                var files = Set<String>()
+                var signals = Set<String>()
                 for entry in MyQueue.entries(state) {
-                    guard let name = MyQueue.fileWatchSignal(entry.step, at: now) else { continue }
-                    files.insert(Self.indexedSignal(name, dataRoot: dataRoot))
+                    if let name = MyQueue.fileWatchSignal(entry.step, at: now) {
+                        signals.insert(Self.indexedSignal(name, dataRoot: dataRoot))
+                    } else if entry.step.watch != nil, entry.step.canRun, !MyQueue.isOver(entry, at: now),
+                              case .signal(let name)? = MyQueue.when(entry) {
+                        signals.insert(name)
+                    }
                 }
-                return .success(files)
+                return .success(signals)
             } catch { return .failure(error) }
         }, publish: { result in
             guard lifecycle == epoch, !Task.isCancelled else { return }
             switch result {
-            case .success(let files): intentionFiles = files
+            case .success(let signals):
+                intentionFiles = signals.filter { $0.hasPrefix("file.changed:") }
+                observedReads = signals.subtracting(intentionFiles)
             case .failure(let error):
                 intentionFiles = []
+                observedReads = []
                 nativeLog("[wake] intention file watches stopped: Desk does not read (%@)", error.localizedDescription)
             }
             updateFileWatches(dataRoot: dataRoot)
@@ -474,7 +491,7 @@ actor PartWakeCoordinator {
     }
 
     @discardableResult
-    private func refresh(dataRoot: URL, epoch: UUID) async -> String? {
+    func refresh(dataRoot: URL, epoch: UUID) async -> String? {
         guard lifecycle == epoch, !Task.isCancelled else { return nil }
         let unread = index == nil
         let failure = reindex(dataRoot: dataRoot)
@@ -490,22 +507,15 @@ actor PartWakeCoordinator {
         catch {
             index = nil
             updateFileWatches(dataRoot: dataRoot)
-            let failure = error as? ToolFailureError ?? AbilityStore(dataRoot: dataRoot).repairFailure(
-                source: dataRoot.appendingPathComponent("abilities"), detail: error.localizedDescription)
-            RepairOwed.owe(dataRoot, id: "parts-index:" + UUID().uuidString.lowercased(), kind: .run,
-                operation: "parts.index", owner: failure.owner ?? dataRoot.appendingPathComponent("abilities").path,
-                words: """
-                    Part wakes stopped because the catalog did not read: \(error.localizedDescription). Preserve the named source before repairing it; old \
-                    wake wiring is not current authority.
-                    """,
-                nextCall: failure.nextCall)
             nativeLog("[wake] part wakes stopped: abilities do not read (%@)", error.localizedDescription)
-            return failure.localizedDescription
+            return (error as? ToolFailureError ?? AbilityStore(dataRoot: dataRoot).repairFailure(
+                source: dataRoot.appendingPathComponent("abilities"), detail: error.localizedDescription)).localizedDescription
         }
         var built: [String: [AbilityStore.File]] = [:]
         for file in files {
             var signals = Set(file.wakes.map { Self.indexedSignal($0, dataRoot: dataRoot) })
             if signals.remove("body.changed") != nil { signals.formUnion(AbilityStore.bodyJointSignals) }
+            if signals.contains("app.installed") { signals.insert(AbilityStore.scriptableInstall) }
             for signal in signals {
                 built[signal, default: []].append(file)
             }
@@ -521,268 +531,6 @@ actor PartWakeCoordinator {
                 || (wake.part.map { part in built[Self.indexedSignal(wake.signal, dataRoot: dataRoot)]?.contains(where: { $0.id == part }) == true } ?? true)
         }
         if heldBack.isEmpty { retireWatch(autonomyWatch); autonomyWatch = nil }
-        RepairOwed.settle(dataRoot, operation: "parts.index", evidence: .init(source: "abilities", id: "index-rebuilt:" + UUID().uuidString.lowercased()))
         return nil
-    }
-
-    enum FileWatchDeclaration: Sendable { case queue, part(String) }
-
-    static func withFileWatches<T>(_ signals: [String], dataRoot: URL, declaration: FileWatchDeclaration,
-        isolation: isolated (any Actor)? = #isolation, isDeclared: (T) -> Bool = { _ in true },
-        commit: () async throws -> T) async throws -> (T, Result<[JSONValue], SenseFailure>) {
-        let paths = Set(signals.filter { $0.hasPrefix("file.changed:") }.map { indexedSignal($0, dataRoot: dataRoot) }).sorted()
-        guard !paths.isEmpty else { return (try await commit(), .success([])) }
-        let reserved = try await shared.reserveFileWatches(paths, dataRoot: dataRoot)
-        let result: Result<T, Error>
-        var attempted = false
-        var confirm = false
-        do {
-            try await shared.waitForFileWatches(reserved)
-            try Task.checkCancellation()
-            attempted = true
-            let committed = try await commit()
-            confirm = isDeclared(committed)
-            result = .success(committed)
-        } catch { result = .failure(error) }
-        let watches = await settle { [attempted, confirm] in
-            await shared.releaseFileWatches(reserved, dataRoot: dataRoot, declaration: attempted ? declaration : nil, confirm: confirm)
-        }
-        return (try result.get(), watches)
-    }
-
-    static func fileWatchReceipt(_ watches: Result<[JSONValue], SenseFailure>, in receipt: [String: JSONValue]) -> [String: JSONValue] {
-        switch watches {
-        case .success(let readings):
-            guard !readings.isEmpty else { return receipt }
-            return receipt.merging(["file_watches": .array(readings)]) { $1 }
-        case .failure(let failure):
-            return failure.failureEvidence().merging(["effects": receipt["effects"] == .string("none") ? .string("none") : .string("partial"),
-                "detail": .string(failure.message + " See the saved declaration in the result."),
-                "result": .object(receipt)]) { $1 }
-        }
-    }
-
-    private func reserveFileWatches(_ signals: [String], dataRoot: URL) throws -> [String: ScopedWaiter] {
-        guard let epoch = lifecycle else {
-            throw SenseSourceChange.fileWatchRefusal(at: Self.watchedURL(signals[0], dataRoot: dataRoot).path,
-                cause: SenseFailure(code: "source_unavailable", message: "The file watch service is stopped."))
-        }
-        var reserved: [String: ScopedWaiter] = [:]
-        for signal in signals {
-            if watches[signal] == nil { startFileWatch(signal, dataRoot: dataRoot, epoch: epoch) }
-            watches[signal]?.reservations += 1
-            reserved[signal] = watches[signal]?.ready
-        }
-        return reserved
-    }
-
-    private func waitForFileWatches(_ reserved: [String: ScopedWaiter]) async throws {
-        let ordered = reserved.sorted { $0.key < $1.key }
-        for (signal, ready) in ordered {
-            await ready.park()
-            try Task.checkCancellation()
-            _ = try fileWatchReading(signal, ready)
-        }
-        for (signal, ready) in ordered { _ = try fileWatchReading(signal, ready) }
-    }
-
-    private func fileWatchReading(_ signal: String, _ ready: ScopedWaiter) throws(SenseFailure) -> JSONValue {
-        let path = String(signal.dropFirst("file.changed:".count))
-        guard let watch = watches[signal], watch.ready === ready, let reading = watch.reading else {
-            throw SenseSourceChange.fileWatchRefusal(at: path, cause: .init(code: "source_unavailable", message: "The file observation ended."))
-        }
-        switch reading {
-        case .success(let reading):
-            guard !watch.ended, reading.events.isArmed else {
-                let detail = reading.events.armingFailure?.localizedDescription ?? "The file observation ended."
-                throw SenseSourceChange.fileWatchRefusal(at: path, cause: .init(code: "source_unavailable", message: detail))
-            }
-            return reading.evidence
-        case .failure(let cause): throw SenseSourceChange.fileWatchRefusal(at: path, cause: cause)
-        }
-    }
-
-    private func releaseFileWatches(_ reserved: [String: ScopedWaiter], dataRoot: URL, declaration: FileWatchDeclaration?,
-                                    confirm: Bool) async -> Result<[JSONValue], SenseFailure> {
-        var refreshFailure: String?
-        if let declaration, let epoch = lifecycle, reserved.contains(where: { watches[$0.key]?.ready === $0.value }) {
-            switch declaration {
-            case .queue:
-                if case .failure(let error) = await refreshIntentions(dataRoot: dataRoot, epoch: epoch) {
-                    refreshFailure = "The Desk could not be read. " + error.localizedDescription
-                }
-            case .part:
-                refreshFailure = await refresh(dataRoot: dataRoot, epoch: epoch)
-            }
-        }
-        let wanted = wantedFileWatches
-        defer {
-            for (signal, ready) in reserved {
-                guard var watch = watches[signal], watch.ready === ready, watch.reservations > 0 else { continue }
-                watch.reservations -= 1
-                if watch.reservations == 0, watch.ended || !wanted.contains(signal) {
-                    retireWatch(watches.removeValue(forKey: signal)?.task)
-                } else {
-                    watches[signal] = watch
-                }
-            }
-        }
-        guard confirm, let declaration else { return .success([]) }
-        var readings: [JSONValue] = []
-        for (signal, ready) in reserved.sorted(by: { $0.key < $1.key }) {
-            let adopted = switch declaration {
-            case .queue: intentionFiles.contains(signal)
-            case .part(let id): index?[signal]?.contains(where: { $0.id == id }) == true
-            }
-            guard lifecycle != nil, refreshFailure == nil, adopted else {
-                let detail = refreshFailure ?? "The saved declaration has no active subscription."
-                return .failure(SenseSourceChange.fileWatchRefusal(at: String(signal.dropFirst("file.changed:".count)),
-                    cause: .init(code: "source_unavailable", message: detail)))
-            }
-            do throws(SenseFailure) { readings.append(try fileWatchReading(signal, ready)) }
-            catch { return .failure(error) }
-        }
-        return .success(readings)
-    }
-
-    private var wantedFileWatches: Set<String> {
-        Set((index ?? [:]).keys.filter { $0.hasPrefix("file.changed:") }).union(intentionFiles)
-    }
-
-    private func updateFileWatches(dataRoot: URL) {
-        guard let epoch = lifecycle else { return }
-        let wanted = wantedFileWatches
-        unavailableFileWatches.formIntersection(wanted)
-        for signal in Set(watches.keys).subtracting(wanted) where watches[signal]?.reservations == 0 {
-            retireWatch(watches.removeValue(forKey: signal)?.task)
-        }
-        for signal in wanted {
-            if watches[signal] == nil { startFileWatch(signal, dataRoot: dataRoot, epoch: epoch) }
-            watches[signal]?.activate.resume()
-        }
-    }
-
-    private func startFileWatch(_ signal: String, dataRoot: URL, epoch: UUID) {
-        let file = String(signal.dropFirst("file.changed:".count))
-        let ready = ScopedWaiter()
-        let activate = ScopedWaiter()
-        let task = Task {
-            defer {
-                if watches[signal]?.ready === ready {
-                    if watches[signal]?.reservations == 0 { watches.removeValue(forKey: signal) }
-                    else { watches[signal]?.ended = true }
-                }
-                ready.resume()
-            }
-            func reading(_ result: Result<(evidence: JSONValue, events: FileChangeEvents), SenseFailure>) -> Bool {
-                guard lifecycle == epoch, !Task.isCancelled, watches[signal]?.ready === ready else { return false }
-                watches[signal]?.reading = result
-                ready.resume()
-                return true
-            }
-            var last: [String: [Int64]]?
-            var lastSkippedLinks = 0
-            func unavailable(_ failure: SenseFailure) async {
-                guard reading(.failure(failure)), wantedFileWatches.contains(signal) else { return }
-                unavailableFileWatches.insert(signal)
-                let detail = "File watch unavailable: " + failure.message
-                nativeLog("[wake] %@ %@", signal, detail)
-                await SenseNewsBoard.shared.keep(SenseNews(senseID: "file-watch", version: 1,
-                    address: signal, summary: detail, at: Date(), observationID: file))
-            }
-            func news(_ now: [String: [Int64]], available: Bool, edge: FileChangeEvents.Change?, skippedLinks: Int = 0) async {
-                guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                let paths = last.map { before in
-                    Set(before.keys).union(now.keys).filter { before[$0] != now[$0] }.sorted()
-                } ?? []
-                let observed = edge?.observation?.generation
-                let transient = last != nil && observed?.isDirectory != true
-                    && (edge?.mixed == true || (now.isEmpty && observed?.exists == true))
-                guard !paths.isEmpty || available || transient else { return }
-                let changed: [JSONValue] = paths.prefix(50).map { path in
-                    let change = last?[path] == nil ? "added" : now[path] == nil ? "removed" : "edited"
-                    return .object(["path": .string(path), "change": .string(change)])
-                }
-                var payload: [String: JSONValue] = ["path": .string(paths.count == 1 ? paths[0] : file), "changed": .array(changed)]
-                if skippedLinks > 0 { payload["skipped_symbolic_links"] = .int(Int64(skippedLinks)) }
-                if available { payload["available"] = .bool(true) }
-                if paths.count > 50 { payload["changed_more"] = .int(Int64(paths.count - 50)) }
-                await self.signalled(signal, payload, dataRoot: dataRoot, epoch: epoch, fileEdge: edge)
-            }
-            let corner = SenseCorner.fileKind(URL(fileURLWithPath: file).pathExtension.lowercased())
-            let repairs = EventDeadlinePhysiology.storeAndFileEvents(paths: [], notifications: [SensesHub.DidBecomeReady.name])
-            var repairEdges = repairs.makeAsyncIterator()
-            while !Task.isCancelled {
-                do {
-                    try await SensesHub.shared.waitUntilReady()
-                    break
-                } catch is CancellationError { return }
-                catch {
-                    guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                    await unavailable(SenseFailure(error, code: "source_unavailable"))
-                    guard wantedFileWatches.contains(signal), await repairEdges.next() != nil else { return }
-                }
-            }
-            do {
-                guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                guard let provider = SensesHub.shared.source as? any SenseSourceWatchingProvider else {
-                    throw SenseFailure(code: "source_unavailable", message: "The senses' file source is not installed.")
-                }
-                let stream = try await provider.changes(for: corner, address: file, operation: .init(turn: nil, passive: true))
-                for await change in stream {
-                    guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                    switch change {
-                    case .changed(_, let observed, let edge):
-                        guard let observed else {
-                            await unavailable(SenseFailure(code: "source_unavailable", message: "The file source supplied no checked membership identity."))
-                            continue
-                        }
-                        let skippedLinks = observed.skippedLinks
-                        let note = "Skipped symbolic links while watching the folder (\(skippedLinks) total)."
-                        var evidence: [String: JSONValue] = ["path": .string(file), "status": .string("watching"),
-                            "skipped_symbolic_links": .int(Int64(skippedLinks))]
-                        if skippedLinks > 0 { evidence["detail"] = .string(note) }
-                        guard reading(.success((.object(evidence), observed.events))) else { return }
-                        if last == nil { await activate.park() }
-                        guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                        let available = unavailableFileWatches.remove(signal) != nil
-                        if available {
-                            await SenseNewsBoard.shared.keep(SenseNews(senseID: "file-watch", version: 1,
-                                address: signal, summary: "File watch available again.", at: Date(), observationID: file))
-                        }
-                        if skippedLinks > 0, skippedLinks != lastSkippedLinks {
-                            await SenseNewsBoard.shared.keep(SenseNews(senseID: "file-watch", version: 1,
-                                address: signal, summary: note, at: Date(), observationID: file))
-                        }
-                        await news(observed.files, available: available, edge: edge, skippedLinks: skippedLinks)
-                        last = observed.files
-                        lastSkippedLinks = skippedLinks
-                    case .absent(let edge, let events):
-                        let evidence: JSONValue = .object(["path": .string(file), "status": .string("waiting_for_path")])
-                        guard reading(.success((evidence, events))) else { return }
-                        if last == nil { await activate.park() }
-                        guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                        let available = unavailableFileWatches.remove(signal) != nil
-                        if available {
-                            await SenseNewsBoard.shared.keep(SenseNews(senseID: "file-watch", version: 1,
-                                address: signal, summary: "File watch available again; watched path is absent.", at: Date(), observationID: file))
-                        }
-                        await news([:], available: available, edge: edge)
-                        last = [:]
-                        lastSkippedLinks = 0
-                    case .unavailable(let failure):
-                        await unavailable(failure)
-                    }
-                }
-                guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                if case .failure? = watches[signal]?.reading { return }
-                await unavailable(SenseFailure(code: "source_unavailable",
-                    message: "Source observation ended; a part/catalog change registers the source again."))
-            } catch {
-                guard self.lifecycle == epoch, !Task.isCancelled else { return }
-                await unavailable(SenseFailure(code: "source_unavailable", message: error.localizedDescription))
-            }
-        }
-        watches[signal] = FileWatch(task: task, ready: ready, activate: activate)
     }
 }

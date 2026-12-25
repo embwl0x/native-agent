@@ -6,6 +6,11 @@ import NativeAgentShared
 // Blueprint: | `ChromeExtensionFolder.swift` | `ChromeExtensionFolder`; Checked staged setup and registered-host refresh. |
 
 public enum ChromeExtensionFolder {
+    package static var setupIssue: String? {
+        guard !BrowserConnectionMirror.usesChrome else { return nil }
+        return "I can’t find Google Chrome on this Mac. I can still read links and work in your browser with Mac access."
+    }
+
     public static var bundled: URL? {
         Bundle.main.resourceURL?.appendingPathComponent("NativeAgentChrome", isDirectory: true)
     }
@@ -16,9 +21,9 @@ public enum ChromeExtensionFolder {
     }
 
     public static func isComplete(_ folder: URL) -> Bool {
-        var paths = Set<URL>()
+        var seen = ChromeExtensionFiles.Seen()
         return (try? ChromeExtensionFiles.object(folder.appendingPathComponent("manifest.json")))
-            .flatMap { ChromeExtensionFiles.codeDigest(folder: folder, manifest: $0, paths: &paths) } != nil
+            .flatMap { ChromeExtensionFiles.codeDigest(folder: folder, manifest: $0, seen: &seen) } != nil
     }
 
     @discardableResult
@@ -82,10 +87,10 @@ public enum ChromeExtensionFolder {
         var status = await chrome.setupConnectionStatus( context: context)
         try require(.init(ok: status.enabled, text: status.pause?.localizedDescription ?? "Chrome control is off or unavailable in Trust.",
             detail: ["remedy": status.diagnostics["remedy"] ?? .null, "effects": .string("none")]))
+        if let issue = setupIssue { throw ToolFailureError(issue, effects: .none) }
         let folder = try prepare()
         status = await chrome.setupConnectionStatus(fresh: true, context: context)
-        if status.state == .connected, status.diagnostics["extension_path"] == .string(folder.path),
-           await chrome.acceptedExtensionMatchesShipped == true { return folder }
+        if status.state == .connected, await chrome.acceptedExtensionMatchesShipped == true { return folder }
         let current = context.driver
         let driver: MacDriverBinding
         if let current { driver = current }
@@ -106,7 +111,9 @@ public enum ChromeExtensionFolder {
                     return state
                 }
             }
+            let awaited = status.state != .connected && status.diagnostics["extension_path"]?.stringValue != nil
             try require(await hands.go("com.google.Chrome", front: true, turn: turn, context: context))
+            if awaited, try await chrome.connects(within: 35, context: context) { return folder }
             var toggles = try await developerMode()
             if toggles.isEmpty {
                 try require(await hands.act(verb: "click", target: "Window > Extensions", app: "com.google.Chrome", turn: turn, context: context))

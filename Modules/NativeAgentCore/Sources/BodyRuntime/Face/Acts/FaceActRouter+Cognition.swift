@@ -6,7 +6,6 @@ import NativeAgentShared
 extension FaceActRouter {
     func cognition(_ command: CognitionAct) async throws -> FaceActReply {
         guard let runtime = engine.cognition else { throw Self.failure("body_unavailable", "There is no running mind: it starts when setup finishes.") }
-        let state = await runtime.subconsciousRuntimeState()
         let status: String
         let message: String
         switch command {
@@ -36,16 +35,6 @@ extension FaceActRouter {
                 throw WireFailure(code: "body_continuity_save_failed", message: "Body state could not be saved.",
                     cause: outcome.error, effects: .known)
             }
-        case .setCapsuleEnabled(let enabled):
-            if state.capsuleEnabled != enabled { await runtime.setCapsuleEnabled(enabled) }
-            (status, message) = ("saved", enabled ? "Thought summary enabled." : "Thought summary disabled.")
-        case .setBackgroundEnabled(let enabled):
-            if state.backgroundEnabled != enabled { await runtime.setBackgroundEnabled(enabled) }
-            (status, message) = ("saved", enabled ? "Background thinking enabled." : "Background thinking disabled.")
-        case .setReflectionBudget(let budget):
-            guard (0...8).contains(budget) else { throw Self.failure("reflection_budget_invalid", "Choose a reflection budget from 0 through 8.") }
-            if state.reflectionBudget != budget { await runtime.setReflectionBudget(budget) }
-            (status, message) = ("saved", "Reflection budget saved.")
         case .setAblation(let name, let enabled):
             guard name == "workspace" else { throw Self.failure("ablation_unknown", "This Observatory control names no supported intervention.") }
             do { try await runtime.setAblation(name, enabled: enabled) }

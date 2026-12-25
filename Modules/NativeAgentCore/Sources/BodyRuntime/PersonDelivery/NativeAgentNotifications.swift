@@ -5,7 +5,7 @@ import UserNotifications
 import NativeAgentCore
 import PersistenceCore
 import NativeAgentShared
-// Blueprint: | `NativeAgentNotifications.swift` | Post Mac notifications and settle callbacks, authorization and shutdown |
+// Blueprint: | `NativeAgentNotifications.swift` | Post Mac notifications, each carrying the page, card or very message it announces, take back what the user knows, and settle callbacks, authorization and shutdown |
 
 extension NativeAgentNotifications {
     private static func postAccepted(
@@ -68,7 +68,7 @@ extension NativeAgentNotifications {
 }
 
 public enum NativeAgentNotifications {
-    private static let soundEvidence = "macos/notification_sound"
+    static let soundEvidence = "macos/notification_sound"
     private static let delivery = Mutex<(stopped: Bool, posts: [UUID: Task<Void, Never>], watch: Task<Void, Never>?)>((false, [:], nil))
 
     public static func keepDeliveryWatch(_ task: Task<Void, Never>) {
@@ -97,15 +97,15 @@ public enum NativeAgentNotifications {
         let task = Task {
             do {
                 let matter = Matter(id: id, form: .words, from: "mac_notify", title: title, subtitle: subtitle, summary: body,
-                    open: turn?.verifiedSessionID.map { "chat:" + $0 },
-                    evidence: soundName.map { [.init(source: soundEvidence, id: $0)] } ?? [])
+                    open: turn.flatMap { SessionConversation.personLink($0.verifiedSessionID, dataRoot: $0.dataRoot) },
+                    evidence: soundName.map { [.init(source: soundEvidence, id: $0)] } ?? [], requested: Unasked.requested("notify.mac", in: turn))
                 let outcome = try await router.tell(matter, reach: .pinned(.mac, from: nil), turn: turn)
                 if let post = outcome.macPost {
                     finished.resume(post)
                     return
                 }
                 guard let verdict = outcome.destinationOutcomes["mac"] else {
-                    finished.resume(.from(.notDelivered(reason: "The matter has no Mac door"), id: id))
+                    finished.resume(.from(.suppressed(preference: Unasked.id), id: id))
                     return
                 }
                 finished.resume(.from(verdict, id: id))
@@ -120,6 +120,19 @@ public enum NativeAgentNotifications {
             onCancel: { task.cancel() })
     }
 
+    public static func reportActivityIssue(_ issue: UUID, title: String, body: String) {
+        let root = PersistenceCore.defaultDataRoot()
+        Task {
+            do {
+                let matter = Matter(id: "activity:" + issue.uuidString, form: .wentWrong, from: "activity",
+                    title: title, summary: body, open: "page:trust/trust.activity_capture")
+                try await ForPerson.at(root).tell(matter, doors: [.mac])
+            } catch {
+                nativeLog("Activity issue could not be filed: %@", error.localizedDescription)
+            }
+        }
+    }
+
     public static func post(title: String, body: String, userInfo: [String: String] = [:]) {
         delivery.withLock { state in
             guard !state.stopped else { return }
@@ -131,7 +144,7 @@ public enum NativeAgentNotifications {
                     if case .unknown = result.notificationOutcome { uncertain = true } else { uncertain = false }
                     let failed = Experience(id: "macos.notification:" + result.identifier, kind: .act,
                         outcome: .init(domain: "macos.notifications", status: result.status,
-                            effects: result.posted ? .occurred : uncertain ? .unknown : .none),
+                            effects: result.posted ? .occurred : uncertain ? .unknown : Experience.Effects.none),
                         face: .init(words: error, artifacts: []))
                     await ExperienceStore.record(PersistenceCore.defaultDataRoot(), failed.id, [.begin(failed)]).value
                 }
@@ -158,7 +171,9 @@ public enum NativeAgentNotifications {
                     info[NativeAgentNotificationActions.newConversationKey] = "true"
                 }
                 var sound = soundName
-                if userInfo["eventId"] == identifier {
+                if info["source"] == "inbox_digest" {
+                    info[NativeAgentNotificationRoute.pageKey] = "inbox"
+                } else if userInfo["eventId"] == identifier {
                     do {
                         guard let matter = try await ForPerson.at(dataRoot).matter(identifier) else { throw CocoaError(.fileReadNoSuchFile) }
                         if let open = matter.face?.row?.open, open.hasPrefix("page:") {
@@ -166,6 +181,10 @@ public enum NativeAgentNotifications {
                         }
                         if let open = matter.face?.row?.open, open.hasPrefix("card:") {
                             info[NativeAgentNotificationRoute.cardKey] = String(open.dropFirst(5))
+                        }
+                        if let open = matter.face?.row?.open, open.hasPrefix("chat:"),
+                           let said = matter.evidence.first(where: { $0.source == Matter.messages(String(open.dropFirst(5))) }) {
+                            info[NativeAgentNotificationRoute.messageKey] = said.id
                         }
                         if let requested = matter.evidence.first(where: { $0.source == soundEvidence }) { sound = requested.id }
                     } catch {
@@ -195,6 +214,15 @@ public enum NativeAgentNotifications {
         return await finished.wait(cancellingWith: .from(.unknown(sent: true,
                 reason: "Waiting on macOS notification acceptance was cancelled; OS acceptance remains unconfirmed"), id: identifier),
                 onCancel: { task.cancel() })
+    }
+
+    static func withdraw(_ matters: Set<String>) async {
+        let center = UNUserNotificationCenter.current()
+        let shown: [String] = await withCheckedContinuation { continuation in
+            center.getDeliveredNotifications { continuation.resume(returning: $0.map(\.request.identifier)) }
+        }
+        let settled = shown.filter(matters.contains)
+        if !settled.isEmpty { center.removeDeliveredNotifications(withIdentifiers: settled) }
     }
 
     public static func notificationSettings() async -> UNNotificationSettings {

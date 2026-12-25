@@ -25,7 +25,7 @@ public struct TelegramModelMenu: Sendable, Equatable {
 
     public var currentCapabilities: (reasoningEfforts: [String]?, supportsFast: Bool?) {
         get throws {
-            guard let provider = providers.first(where: { Self.providerIDsMatch($0.id, currentProvider) }) else {
+            guard let provider = providers.first(where: { $0.id == currentProvider }) else {
                 throw ProviderRoutingError.configurationFailed("The selected provider is unavailable. Read Providers.")
             }
             if let issue = provider.catalogIssue { throw ProviderRoutingError.configurationFailed(issue) }
@@ -34,10 +34,6 @@ public struct TelegramModelMenu: Sendable, Equatable {
             }
             return (model.supportedReasoningEfforts, model.supportsFast)
         }
-    }
-
-    public static func providerIDsMatch(_ lhs: String, _ rhs: String) -> Bool {
-        lhs == rhs
     }
 
 }

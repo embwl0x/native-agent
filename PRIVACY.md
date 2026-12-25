@@ -1,7 +1,8 @@
 # NativeAgent Privacy Policy
 
-This policy explains what the official Mac and mobile apps store, what they
-send to providers or other services, and how the user can remove their data.
+The agent runs on your Mac. Requests go to your chosen AI provider. With
+iCloud Drive on, the Mac also makes daily backups there. Pairing an iPhone
+or iPad shares conversations through iCloud. These are separate uses of your Apple Account.
 
 **Effective date:** July 28, 2026
 
@@ -16,77 +17,160 @@ sharing a report. [Support](SUPPORT.md#report-a-problem)
 
 ## Data on the Mac
 
-`NativeAgentEngine` runs the agent on the Mac. The app can keep conversations
-and attachments, persona and memory, approvals and work, preferences,
-credentials, and operation records on the device. `ExperienceStore` owns
-the experience record. Local diagnostics and receipts help the app report
-outcomes and investigate failures. Use **Control → Trust → Privacy map** to
-read the app's data inventory. `DoctorFacade` prepares diagnostic reports on
-the Mac. The apps keep local diagnostics, receipts, and bounded runtime
-telemetry on the user's devices unless the user chooses to share them with
-the project operator. [Storage paths](docs/canonical_data_paths.md) ·
+The Mac stores chats, attachments, memories, personality, approvals, work,
+settings, credentials and records of what the agent did. Open **Control →
+Trust → Your data → Privacy map** for the locations. Both apps keep local
+diagnostics and delivery records. You decide what to share with the project
+operator for support. [Storage paths](docs/canonical_data_paths.md) ·
 [Data limits](docs/data-bounds.md)
 
 ## Selected providers and connected services
 
-When a turn uses a configured AI provider, `ProvidersFacade` supplies the
-route. Requests go directly to the selected provider and can include
-conversation words, selected context, attachments, and tool results.
-The provider processes those data under its
-own terms and privacy policy. Tools and connectors can also send operation
-data to the selected service. Visiting a website can disclose ordinary
-network and browser information to its operator.
-[Turn request assembly](docs/ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled)
+The Mac sends requests to the AI provider you choose. They can include chat
+text, memories, selected passages, attachments, information from connected
+apps and results of actions. This also applies to work the agent starts while
+you’re away. Review **What I start on my own** in [Settings](docs/SETTINGS.md#my-inner-life).
 
-The user can separately enable Mac activity recording and access to that
-history for answers. `NativeAgentEngine` exposes the controls in
-**Control → Trust → Activity capture**. macOS and iOS also supply their own
-permissions for features that need them. [Settings and grants](docs/SETTINGS.md#mac--control--trust)
+With **Full Mac**, pictures of the screen or a window can reach the provider
+unmasked, including visible passwords and private messages. Check any picture
+attached by **What is this?** before sending. If you choose an OpenAI voice
+on the Mac, OpenAI receives the text to speak.
+
+Each provider processes requests under its own terms and privacy policy.
+Tools and connectors can send data to the service you use. Visiting a website
+can disclose network and browser information to the site operator.
+[What a request includes](docs/ANATOMY_OF_A_TURN.md#4-the-provider-request-is-assembled)
+
+### Mac activity and access
+
+In **Control → Trust → Activity capture**, you can separately allow recording
+and use of activity in answers. Turning off recording stops history queries.
+Without Full Mac, it also stops new daily notes about the app in front and
+changes of document or site. **Delete all recorded activity** clears the activity
+database. Earlier notes and chats remain. With activity access while you’re
+present, or with Full Mac, the agent can still read the current window,
+document and browser tab. [Live readings](docs/SENSES.md#body-joints)
+
+With read access, the agent follows changes to Calendar, Reminders, Mail,
+Messages and shared folders. The Mac keeps digital fingerprints of items,
+calendar and reminder text, and details of changes waiting for the agent.
+Changes can reach your provider. Turn off **Read** for the source or remove
+the folder’s read access in **Trust** to stop new readings.
+[Granted sources](docs/SENSES.md#what-the-user-granted)
 
 ## iCloud and phone data
 
-`CloudKitDeviceTransport` moves signed messages, projections, pairing
-material, and receipts through the private database of the user's Apple
-Account. `NativeAgentEngine` applies the shared secret policy to phone
-projections and outgoing reply text before publication. The original Mac
-transcript and copies already accepted by iCloud or the phone remain as
-they were. [Phone projection](docs/EXPERIENCE.md#delivery-and-face) ·
-[Mobile transport](docs/mobile_companion.md#transport-architecture) ·
-[Secret storage](docs/threat-model.md#credential-ownership)
+### Daily copies in iCloud Drive
 
-`PhonePlaces` and `PhoneSenses` publish opted-in observations to the paired
-Mac. The Mac can also read setup state for disabled senses, including
-permissions and missing steps, and can request saved place names and
-switches, including disabled places. Relevant readings can reach its
-selected AI provider.
-`VoiceInputController` recognizes mobile dictation on the device and submits
-recognized text. [Phone senses](docs/mobile_companion.md#where-the-user-is) ·
-[Voice input](docs/mobile_companion.md#voice-notes)
+With iCloud Drive on, the Mac makes a daily copy in **NativeAgent-Backups**
+in your iCloud Drive, even if you never pair a phone. Apple’s terms apply.
+The project operator has no access to that folder. The copy includes chats,
+memories, the agent’s work history and files. The app leaves out credential
+stores, sign-ins, permissions, phone pairing and activity recordings.
+Personal information you put in a chat or file can still be in the copy.
 
-Apple services can process push tokens and notification or Live Activity
-payloads. Enabled notifications and Live Activities may display on a
-locked device. [Phone alerts](docs/apns-push.md)
+The Mac keeps the newest 14 daily copies and any copies you request. With
+each new copy, the app can remove one older daily copy if no other copy
+needs it. Keep each backup folder together. Restoring a copy leaves the
+previous data beside the active folder on the Mac.
+
+There’s no separate switch for daily copies. Turning off iCloud Drive for this
+Mac in System Settings stops them and affects other apps too. Earlier copies
+remain until removed in Finder. [What a copy holds](docs/canonical_data_paths.md#a-copy-of-the-agent)
+
+### Pairing and sharing
+
+The apps use the private iCloud database of your Apple Account for pairing
+keys, device information, signed messages and delivery receipts. Once paired,
+the Mac shares conversation history, including attachments, and information
+such as pending approvals. The Mac filters recognized secrets from outgoing
+chat text while keeping the original on the Mac. Deletions reach iCloud and
+the phone as changes sync. [Phone data](docs/mobile_companion.md#transport-architecture) ·
+[Credentials](docs/threat-model.md#credential-ownership)
+
+Your phone keeps local copies for reading and search, drafts and messages
+waiting to go. Tapping **Send** in the Share sheet can send the selected
+content and your note through iCloud without opening NativeAgent. A pending
+share can go later when the app opens. [Sharing](docs/ios-sharing.md)
+
+### Voice and notifications
+
+The voice key uses on-device speech recognition. The phone briefly buffers
+sound for recognition and saves the words as a message. It sends text to the
+Mac without attaching a recording. Unsent words can remain on the phone.
+The phone tells the Mac which chat you’re speaking in and how long each step took.
+If playback stops early, your next message in that chat can include the last
+phrase spoken and whether you interrupted. [Voice input](docs/mobile_companion.md#the-voice-key)
+
+Apple services can process push tokens and notification content. When iOS
+hides previews on a locked phone, the alert shows only its kind. The widget
+keeps the kind of update, times, a link and a pairing fingerprint. The voice
+Live Activity can show the agent’s name and the state of the microphone or
+reply. [Phone alerts](docs/apns-push.md)
+
+### Optional phone readings
+
+In **Settings → Phone senses**, choose what to share. The Mac can see
+setup and permission status even for disabled readings.
+It can request saved place names and switches, including disabled ones.
+Enabled **Places** share arrivals and departures by name. **Location**
+separately shares the phone’s last known coordinates with the Mac. With
+Location on, a photo you send can share where it was taken with the Mac and
+your AI provider. You can also answer a one-time request for a photo or
+your current location.
+
+Other optional readings include motion, Focus status, battery, charging,
+network type, audio output, song title and artist, and a count of today’s
+visible photos. Readings can reach your selected AI provider. Turning off a
+reading stops new observations. Earlier readings can remain on the Mac.
+[Phone senses](docs/mobile_companion.md#where-the-user-is)
 
 ## Retention and deletion
 
-Use **Forget this…** in Memories to remove a selected memory and copies that
-differ only in case or whitespace. Forget hides matching proposals from review
-and history and refuses new matches. Use **/clear** in Mac Chat and
-confirm to clear that conversation's messages. Archiving a
-conversation retains its data. Review the owning store's retention under
-[Data limits](docs/data-bounds.md).
+Use **Forget…** in Memories to remove a memory and matching memories and
+proposals, even if spacing or capitalization differs. To help prevent relearning,
+the app keeps IDs, a date and fingerprints of the text. A numerical representation
+can flag a close match. New forget records omit the words. Older records can
+still contain them. Source chats, action records, exports and earlier backups
+remain unchanged.
 
-To remove Mac data, note the active data folder under **Control → Trust →
-Privacy map**, then quit NativeAgent. Remove the app, that folder, and any
-separate workspace files you want to delete. Keychain items, backups and
-exports have separate locations.
-For mobile local container data, remove the app. Apple's account and backup
-controls govern retained iCloud and backup copies. Remove external records
-or revoke connected credentials using the service that holds them.
-[Storage paths](docs/canonical_data_paths.md) · [Find the active folder](docs/SETTINGS.md#where-is-my-data)
+To clear a conversation’s messages, type **/clear** in Mac Chat and confirm.
+Archiving keeps the conversation. [Data limits](docs/data-bounds.md)
 
-Connection repair reconciles phone delivery state for pairing.
-[Repair connection](docs/ios-device-pairing.md#repair-connection)
+### Take your data with you
+
+- For a readable conversation, type **/export** in that Mac chat and choose a folder. Save any
+  attachments you need separately.
+- Ask the agent to export memories and settings. Move the resulting archive out of the
+  data folder before removing the app. **Control → Trust → Your data → Privacy map** lists
+  the contents. Chats and dreams are separate.
+- To [move to another Mac](docs/canonical_data_paths.md#a-copy-of-the-agent), use **Copies of me →
+  Back up now**. Check what was left out. Keep the whole backup folder together because a copy
+  can use files from earlier copies.
+
+### Remove the app and data
+
+1. Note the active folder, workspace, connection folders and daily copy location in **Privacy map**.
+   Sign out in Providers, disconnect services and [remove paired devices](docs/ios-device-pairing.md).
+   Remove any browser extension you installed for the app. Check Keychain Access for remaining
+   NativeAgent entries. Revoke access at each connected service where needed.
+2. Quit the Mac app. Remove it from Login Items if listed. Move the app, the active data folder,
+   and its siblings ending in ` Earlier` and `.next` to the Trash. Check separately stored exports,
+   [connection files](docs/canonical_data_paths.md) and workspace files before removing them.
+   A shared workspace or account can be in use elsewhere.
+3. For the public Mac app, check `~/Library/Preferences`, `~/Library/Caches`, `~/Library/HTTPStorages`,
+   `~/Library/WebKit` and `~/Library/Group Containers` for the app’s own entries under
+   `io.github.embwl0x.nativeagent.mac`, its `.face` window and its `group.` prefix.
+   If Chrome was connected, check `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.nativeagent.chrome.json`
+   for this installation. Keep anything belonging to a different installation.
+4. In Finder, review **iCloud Drive → NativeAgent-Backups** for each Mac. Removing a folder there
+   removes it for other synced Macs too. Delete the mobile app to remove its local container.
+   Apple’s account and backup controls govern retained iCloud, paired-device and backup data.
+   Connected services, other devices, the Trash and system backups can retain their own copies.
+
+Removing a device stops it from answering approvals on the Mac. It doesn’t
+erase the device. [Repair connection](docs/ios-device-pairing.md#repair-connection)
+starts pairing again and leaves data on the Mac and in iCloud.
 
 ## Security and privacy contact
 
@@ -97,4 +181,4 @@ will be published in the project repository and release materials.
 
 For privacy or security questions, use the project's
 [private advisory form](https://github.com/embwl0x/native-agent/security/advisories/new).
-The distribution project embeds the [official privacy URL](https://nativeagent.app/privacy).
+[Privacy policy on the web](https://nativeagent.app/privacy)

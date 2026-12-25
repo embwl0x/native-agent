@@ -387,7 +387,7 @@ public enum OrganismPlasticity {
         return pairs
     }
 
-    private static func enforcingCapacity(_ field: OrganismField) -> OrganismField {
+    static func enforcingCapacity(_ field: OrganismField) -> OrganismField {
         var next = field
         if next.nodes.count > maximumNodes {
             let keep = Set(next.nodes.values.sorted(by: nodeSort).prefix(maximumNodes).map(\.id))

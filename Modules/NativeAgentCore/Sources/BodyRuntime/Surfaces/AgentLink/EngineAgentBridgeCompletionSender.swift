@@ -17,18 +17,15 @@ public struct EngineAgentBridgeCompletionSender: AgentBridgeCompletionSending {
   private let router: @Sendable () -> AttentionRouter
   let dataRoot: URL
   let silentTelegram: Bool
-  let requestedResultDeliveryID: String?
 
   public init(engine: @escaping @Sendable () throws -> NativeAgentEngine, router: @escaping @Sendable () -> AttentionRouter,
        dataRoot: URL = PersistenceCore.defaultDataRoot(),
        silentTelegram: Bool = false,
-       requestedResultDeliveryID: String? = nil,
        authorizeTelegramReply: (@Sendable (TelegramConfig, Int) -> Bool)? = nil) {
     self.engine = engine
     self.router = router
     self.dataRoot = dataRoot
     self.silentTelegram = silentTelegram
-    self.requestedResultDeliveryID = requestedResultDeliveryID
     self.authorizeTelegramReply = authorizeTelegramReply
   }
 
@@ -69,8 +66,10 @@ public struct EngineAgentBridgeCompletionSender: AgentBridgeCompletionSending {
       }
       return try await sync.bridge.recoverReply(response, route: route, priorVerdict: priorVerdict).rawValue
     }, deliverRequestedResult: {
+      guard let session = route.turnSessionId ?? response.sessionId else { throw DeliveryError.notificationNotAccepted }
+      try await TurnRunner.retainRequestedResult(dataRoot: dataRoot, sessionId: session, runId: response.runId, deliveryId: deliveryId)
       guard try await router().deliverRequestedResult(
-        deliveryID: requestedResultDeliveryID ?? deliveryId, sessionID: route.turnSessionId ?? response.sessionId,
+        deliveryID: deliveryId, sessionID: session,
         opening: route.turnSessionId == nil ? nil : route.sessionId, dataRoot: dataRoot
       ) else { throw DeliveryError.notificationNotAccepted }
     })

@@ -16,6 +16,7 @@ public final class XAIOAuthTransport: HTTPProviderProfile {
     public static let clientID = ProviderOAuthConfig.xaiClientID
     let session = ProviderHTTP.session
     private let endpoint = XAIOAuthTransport.defaultEndpoint
+    var address: URL? { endpoint }
     private let tokenPathOverride: URL?
     public let telemetry: LLMCallTraceRecorder
 
@@ -64,7 +65,7 @@ public final class XAIOAuthTransport: HTTPProviderProfile {
             call: call,
             dataRoot: self.tokenPath.deletingLastPathComponent().deletingLastPathComponent()
         )
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        req.httpBody = try WireBody.encode(body)
         return ChatCompletionsWire(request: req, label: "xAI", model: effectiveModel, profile: self, call: call)
     }
 

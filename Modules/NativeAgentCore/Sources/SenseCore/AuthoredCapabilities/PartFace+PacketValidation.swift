@@ -15,7 +15,7 @@ extension PartFace {
         let faults = Faults(face: value)
         let sections = walkFace(value, documentRead: documentRead, admitting: admitting, faults)
         if faults.isEmpty {
-            do { return .success(try JSONDecoder().decode(PartFace.self, from: value.serializedData(pretty: false))) }
+            do { return .success(try JSONDecoder().decode(PartFace.self, from: value.serializedData(pretty: false)).naming()) }
             catch { decodeFault(error, at: Path(), faults) }
         }
         for (index, section) in (faults.past ? [] : (sections ?? [])).enumerated() where !faults.meets(Path()["sections"][index]) {
@@ -28,9 +28,12 @@ extension PartFace {
 
     private static func walkFace(_ value: JSONValue, documentRead: Bool, admitting: Bool, _ faults: Faults) -> [JSONValue]? {
         let root = Path()
-        guard let fields = object(value, keys: ["title", "line", "sections", "detail", "opened", "columns"], at: root, faults) else { return nil }
+        guard let fields = object(value, keys: ["title", "line", "tone", "sections", "detail", "opened", "columns"], at: root, faults) else { return nil }
         text(fields["title"], at: root["title"], "A face's title is text.", faults)
         text(fields["line"], at: root["line"], "A face's line is text.", faults)
+        if let given = fields["tone"], given != .null, given.stringValue.flatMap(Tone.init(rawValue:)) == nil {
+            faults.add(root["tone"], "A face's tone is how its line stands: plain, quiet, live, attention, failed or done.")
+        }
         var columns: Int64? = 1
         if let given = fields["columns"] {
             columns = given.strictInt64.flatMap { (1...4).contains($0) ? $0 : nil }
@@ -66,6 +69,7 @@ extension PartFace {
                         ids: &ids, keys: &keys, faults)
         }
         countFaceViews(sections, faults)
+        walkGrips(sections, at: root["sections"], faults)
         return sections
     }
 
@@ -97,13 +101,16 @@ extension PartFace {
         if let folded = fields["folded"], folded.boolValue == nil {
             faults.add(path["folded"], "A section's folded is a Boolean.", teach: teach)
         }
+        if let tools = fields["tools"], tools.boolValue == nil {
+            faults.add(path["tools"], "A section's tools is a Boolean.", teach: teach)
+        }
         if let beside = fields["beside"], beside.stringValue?.isEmpty != false {
             faults.add(path["beside"], "A section's beside is a nonempty string its column neighbours share.", teach: teach)
         }
         var count = 0
         var rowIDs: Set<String> = []
         walkRows(fields["rows"], at: path["rows"], depth: 1, count: &count, ids: &rowIDs, faults)
-        if let more = fields["more"], let held = object(more, keys: ["next", "total", "revision"], at: path["more"], faults) {
+        if let more = fields["more"], let held = object(more, keys: ["next", "total", "revision", "follows"], at: path["more"], faults) {
             if held["next"]?.stringValue?.isEmpty != false {
                 faults.add(path["more"]["next"], "A collection's more.next is a nonempty cursor.", teach: teach)
             }
@@ -112,6 +119,9 @@ extension PartFace {
             }
             if let revision = held["revision"], revision.stringValue == nil {
                 faults.add(path["more"]["revision"], "A collection's revision is a string.", teach: teach)
+            }
+            if let follows = held["follows"], follows.boolValue == nil {
+                faults.add(path["more"]["follows"], "A collection's more.follows is a Boolean.", teach: teach)
             }
         }
         if let filter = fields["filter"], filter.stringValue == nil {
@@ -126,6 +136,7 @@ extension PartFace {
                                   _ faults: Faults) {
         let named = value.objectValue?["kind"]?.stringValue ?? ""
         let teach = blockPart(named)
+        walkAbout(value.objectValue?["about"], at: path["about"], faults)
         if case .object(let given) = value, compositions.contains(named), admitting || given[named] != nil {
             validateFaceComposition(given, kind: named, at: path, faults)
             if let key = given["key"]?.stringValue, !key.isEmpty, !keys.insert(key).inserted {
@@ -133,7 +144,7 @@ extension PartFace {
             }
             return
         }
-        guard let block = object(value, keys: ["kind", "key", "text", "format", "language", "copy", "leaf", "ref", "alt",
+        guard let block = object(value, keys: ["kind", "key", "about", "text", "format", "language", "copy", "leaf", "ref", "alt",
                                                "fields", "submit", "revision", "protected", "receiver", "doors", "cards", "choices", "ids",
                                                "chart", "canvas", "stat", "gauge", "table", "timeline", "view"],
                                  at: path, teach: teach, faults) else { return }
@@ -148,7 +159,7 @@ extension PartFace {
         if block["leaf"] == .string("table_slice") {
             let alt = block["alt"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if kind != "leaf" || block["ref"] != .string(BoardDocument.tableRef) || alt.isEmpty
-                || !Set(block.keys).isSubset(of: ["kind", "key", "leaf", "ref", "alt", "ids"]) {
+                || !Set(block.keys).isSubset(of: ["kind", "key", "about", "leaf", "ref", "alt", "ids"]) {
                 faults.add(path, "A table slice is a read-only leaf with key, ref:table, alt and optional ids.", teach: teach)
             }
             for (index, id) in (list(block["ids"], upTo: 64, "table slice ids", at: path["ids"], teach: teach, faults) ?? []).enumerated()
@@ -193,9 +204,9 @@ extension PartFace {
         if let revision = block["revision"], revision.stringValue == nil {
             faults.add(path["revision"], "A block's revision is a string.", teach: teach)
         }
-        if kind == "leaf" {
+        if kind == "leaf", block["leaf"] != .string(Block.made) {
             if block["leaf"]?.stringValue?.isEmpty != false || block["ref"]?.stringValue?.isEmpty != false || block["alt"]?.stringValue == nil {
-                faults.add(path, "A leaf names its leaf kind, owner ref and alt words.", teach: teach)
+                faults.add(path, "A leaf names its leaf kind, owner ref and alt words; made, a row of the newest made pieces, needs neither ref nor alt.", teach: teach)
             }
         } else {
             for field in ["leaf", "ref", "alt"] { text(block[field], at: path[field], "A block's \(field) is text.", teach: teach, faults) }
@@ -303,7 +314,8 @@ extension PartFace {
 
     private static func walkRows(_ value: JSONValue?, at path: Path, depth: Int, count: inout Int, ids: inout Set<String>,
                                  _ faults: Faults) {
-        let teach = holds("A row", rowKeys)
+        guard value != nil else { return }
+        let teach = rowTeach
         guard let items = list(value, upTo: 256, "section rows", at: path, teach: teach, faults) else { return }
         guard items.isEmpty || depth <= 4 else {
             faults.add(path, "Inline rows nest to depth 4; declare an expanding row's read for deeper evidence.", teach: teach)
@@ -316,7 +328,7 @@ extension PartFace {
                 faults.add(at, "A section holds at most 256 rows including nested rows; use more for a continuation.", teach: teach)
             }
             guard count <= 256 else { return }
-            guard let fields = object(row, keys: bare(rowKeys), at: at, teach: teach, faults) else { continue }
+            guard let fields = object(row, keys: rowNames, at: at, teach: teach, faults) else { continue }
             let id = fields["id"]?.stringValue ?? ""
             if id.isEmpty || !ids.insert(id).inserted {
                 faults.add(at["id"], "Row ids are nonempty and unique within their section, including nested rows.", teach: teach)
@@ -329,7 +341,12 @@ extension PartFace {
                   teach: teach, faults)
             if let ask = fields["ask"] { walkRowAsk(ask, control: fields["control"] != nil, at: at, teach: teach, faults) }
             if let link = fields["open"]?.stringValue, !Self.isLink(link) {
-                faults.add(at["open"], "A row opens chat:, page:, approval:, card:, dream:, url:https:// or url:http:// only.", teach: teach)
+                faults.add(at["open"], "A row opens chat:, message:<chat>/<message>, page:, approval:, card:, dream:, settings:accounts, url:https:// or url:http:// only.", teach: teach)
+            }
+            walkAbout(fields["about"], at: at["about"], faults)
+            if let bare = fields["onlyMarks"], bare.boolValue == nil || fields["control"] == nil {
+                faults.add(at["onlyMarks"], "A row's onlyMarks is a Boolean on a row with a control: true leaves the canvas marks whose handle "
+                    + "moves it to show it.", teach: teach)
             }
             if let expands = fields["expands"], expands.boolValue == nil {
                 faults.add(at["expands"], "A row's expands is a Boolean.", teach: teach)
@@ -337,10 +354,9 @@ extension PartFace {
             if let inline = fields["inline"], inline.boolValue == nil {
                 faults.add(at["inline"], "A row's inline is a Boolean: true draws its rows as named controls on its own line.", teach: teach)
             }
-            let actionTeach = holds("A row action", actionKeys)
             for (number, given) in (list(fields["actions"], upTo: 4, "row actions", at: at["actions"], teach: teach, faults) ?? []).enumerated() {
                 let place = at["actions"][number]
-                guard let action = object(given, keys: bare(actionKeys), at: place, teach: actionTeach, faults) else { continue }
+                guard let action = object(given, keys: actionNames, at: place, teach: actionTeach, faults) else { continue }
                 if action["id"]?.stringValue == nil { faults.add(place["id"], "An action's id is text.", teach: actionTeach) }
                 walkActionWords(action, at: place, teach: actionTeach, faults)
                 if let aside = action["aside"], aside.boolValue == nil {
@@ -423,7 +439,7 @@ extension PartFace {
             return nil
         }
         for key in Set(fields.keys).subtracting(keys).sorted() {
-            faults.add(path[key], "is not a field here.", teach: taught)
+            faults.add(path[key], "is not a field here.", teach: taught, remove: true)
         }
         return fields
     }
@@ -457,13 +473,16 @@ extension PartFace {
     }
 
     private static let sectionKeys = ["id", "title?", "style?", "footer?", "rows?", "folded?", "block?", "more?", "filter?", "revision?",
-                                      "beside?", "span?"]
+                                      "beside?", "span?", "tools?"]
 
     private static func bare(_ keys: [String]) -> Set<String> { Set(keys.map { $0.hasSuffix("?") ? String($0.dropLast()) : $0 }) }
     private static let rowKeys = ["id", "title", "detail?", "value?", "at?", "symbol?", "tone?", "open?", "actions?", "control?",
-                                  "rows?", "inline?", "expands?", "meter?", "ask?"]
+                                  "rows?", "inline?", "expands?", "meter?", "ask?", "about?", "onlyMarks?"]
     private static let formFieldKeys = ["id", "label", "kind", "value?", "placeholder?", "required?", "options?", "min?", "max?", "step?"]
     private static let actionKeys = ["id", "label", "role?", "unavailable?", "aside?"]
+
+    private static let rowNames = bare(rowKeys), actionNames = bare(actionKeys)
+    private static let rowTeach = holds("A row", rowKeys), actionTeach = holds("A row action", actionKeys)
 
     private static func blockPart(_ kind: String) -> String {
         let known = ["document", "leaf", "form", "chart", "canvas", "view"].contains(kind) || compositions.contains(kind)
@@ -479,7 +498,7 @@ extension PartFace {
         default: ["what its kind takes: a document's text, a form's fields and submit, a leaf's leaf, ref and alt, or the object named "
                   + "as its kind (chart, canvas, stat, gauge, table, timeline or view)"]
         }
-        return ["kind", "key"] + own
+        return ["kind", "key", "about?"] + own
     }
 
     private static func decodeFault(_ error: any Error, at root: Path, _ faults: Faults) {
@@ -509,9 +528,9 @@ extension PartFace {
                 node = node?.arrayValue.flatMap { $0.indices.contains(index) ? $0[index] : nil }
                 switch inside {
                 case "sections": part = holds("A section", sectionKeys)
-                case "rows": part = holds("A row", rowKeys)
+                case "rows": part = rowTeach
                 case "fields": part = holds("A form field", formFieldKeys)
-                case "actions": part = holds("A row action", actionKeys)
+                case "actions": part = actionTeach
                 default: break
                 }
                 inside = ""
@@ -547,7 +566,7 @@ extension PartFace {
                       case .string(let action)? = fields["action"], !action.trimmingCharacters(in: .whitespaces).isEmpty else {
                     throw bad("\(what) is not {action, args?}.")
                 }
-                guard action != Ask.action else { throw bad("\(what) calls \(Ask.action), which only the user's tap on a row's or item's ask makes.") }
+                guard action != Ask.action, action != About.action else { throw bad("\(what) calls \(action), which only the user's own tap or pointing makes.") }
                 guard let args = fields["args"] else { return Call(action) }
                 guard case .object(let named) = args else { throw bad("\(what).args is not an object.") }
                 return Call(action, named.mapValues(PartFace.Value.init))
@@ -721,6 +740,6 @@ extension PartFace {
             bound.rows = section.rows.map(bind)
             return bound
         }
-        return bound.bindingAsks()
+        return try bound.checkingGrips().bindingAsks().bindingHandles()
     }
 }

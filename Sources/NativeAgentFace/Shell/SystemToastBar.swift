@@ -54,10 +54,10 @@ private struct NoticeLaneColumn: View {
         VStack(spacing: NativeAgentSpacing.sm) {
             ForEach(notices) { notice in
                 NoticePill(text: notice.text, kind: notice.kind) { center.dismiss(notice.id) }
-                    .transition(NativeAgentMotion.fade)
+                    .transition(NativeAgentMotion.pop(reduceMotion: reduceMotion, anchor: .top))
             }
         }
-        .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: notices.map(\.id))
+        .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: notices.map(\.id))
         .task(id: center.id) {
             for await queue in center.updates() { notices = Array(queue.filter { kinds?.contains($0.kind) ?? true }.suffix(Self.maxVisible)) }
         }
@@ -90,7 +90,10 @@ struct NoticePill: View {
         HStack(spacing: NativeAgentSpacing.sm) {
             HStack(spacing: NativeAgentSpacing.sm) {
                 if kind != nil {
-                    if let tint {
+                    if kind == .success, let tint {
+                        Image(systemName: icon).foregroundStyle(tint)
+                            .motionArrival(from: NativeAgentMotion.markScale, curve: NativeAgentMotion.popCurve.delay(NativeAgentMotion.quickDuration))
+                    } else if let tint {
                         Image(systemName: icon).foregroundStyle(tint)
                     } else {
                         Image(systemName: icon).foregroundStyle(ShellInk.quiet)

@@ -237,7 +237,7 @@ enum MacFileText {
         }
     }
 
-    private static func completeUTF8End(_ data: Data) -> Int {
+    static func completeUTF8End(_ data: Data) -> Int {
         let tail = Array(data.suffix(3))
         for index in tail.indices {
             let width: Int

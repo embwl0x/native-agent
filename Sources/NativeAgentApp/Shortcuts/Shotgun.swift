@@ -32,7 +32,6 @@ final class ShotgunController {
     private(set) var shortcutTaken: ShotgunShortcut?
     @ObservationIgnored private weak var appModel: AppModel?
     @ObservationIgnored private var hotKeyRef: EventHotKeyRef?
-    @ObservationIgnored private var hotKeyHandler: EventHandlerRef?
     @ObservationIgnored private var toldTaken: Set<ShotgunShortcut> = []
 
     private init() {}
@@ -45,10 +44,10 @@ final class ShotgunController {
     }
 
     func toggle() {
-        guard let acts = appModel?.engine.faceActs else { return }
+        guard hotKeyRef != nil, let acts = appModel?.engine.faceActs else { return }
         Task {
             if await acts.hasRenderer { forward(.toggleShotgun) }
-            else { ApplicationLifetime.shared.request(.sidebar(.chat)) }
+            else { AppDelegate.requestFaceWindowIfInstalled(destination: .chat) }
         }
     }
 
@@ -98,30 +97,10 @@ final class ShotgunController {
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         hotKeyRef = nil
         shortcutTaken = nil
-        if hotKeyHandler == nil {
-            var pressed = EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(
-                GetApplicationEventTarget(),
-                { _, event, _ -> OSStatus in
-                    guard let event, let id = hotKeyID(of: event),
-                          id.signature == fourCharCode("NASG"), id.id == 2
-                    else { return OSStatus(eventNotHandledErr) }
-                    Task { @MainActor in ShotgunController.shared.toggle() }
-                    return noErr
-                },
-                1,
-                &pressed,
-                nil,
-                &hotKeyHandler
-            )
-        }
         guard let shortcut = ShotgunShortcut.current else { return }
         guard let modifiers = shortcut.carbonModifiers else { return }
         var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(
-            UInt32(kVK_Space), modifiers, EventHotKeyID(signature: fourCharCode("NASG"), id: 2),
-            GetApplicationEventTarget(), 0, &ref
-        )
+        let status = AppHotKey.shotgun.register(UInt32(kVK_Space), modifiers: modifiers, into: &ref)
         guard status == noErr, let ref else {
             shortcutTaken = shortcut
             ModuleLog.app("[Shotgun] %@ could not be registered: %d", shortcut.title, status)

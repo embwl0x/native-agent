@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `QuietComposerCommands+Presentation.swift` | Feed-only composer labels and body-owned routing transactions; window card call endpoints |
+// Blueprint: | `QuietComposerCommands+Presentation.swift` | Feed-only composer labels; window card call endpoints |
 
 enum QuietComposerCommands {
     static let cardNames = ChatComposerCard.allCases.map(\.rawValue)
@@ -51,37 +51,6 @@ enum QuietComposerCommands {
         var activeTrustPreset: MobileTrustAction.Preset? {
             appModel.face.slot(.settings).select("trust.activePreset", as: SettingsFace.self) {
                 $0?.trust.activePreset.flatMap(MobileTrustAction.Preset.init(rawValue:))
-            }
-        }
-
-        func select(model: String, provider: String) async throws {
-            try await save { choice in
-                ProviderTurnChoice(provider: provider, model: model, reasoningEffort: choice.reasoningEffort, fast: choice.fast)
-            }
-        }
-
-        func setEffort(_ effort: String) async throws {
-            try await save(edit: .reasoning) { ProviderTurnChoice(provider: $0.provider, model: $0.model, reasoningEffort: effort, fast: $0.fast) }
-        }
-
-        func setFast(_ enabled: Bool) async throws {
-            try await save(edit: .fast) { ProviderTurnChoice(provider: $0.provider, model: $0.model, reasoningEffort: $0.reasoningEffort, fast: enabled) }
-        }
-
-        private func save(edit: ChatChoiceEdit = .selection,
-                          _ change: @MainActor (ProviderTurnChoice) -> ProviderTurnChoice) async throws {
-            let request = PageActRequest(page: "providers", row: sessionID, action: "read_chat_choice",
-                                         value: nil, expectedRevision: nil, expectedCall: nil)
-            guard case .provider(let settings) = try await appModel.chatAct(.pageAct(request)),
-                  let baseline = settings.chatChoice, let snapshot = settings.snapshot else {
-                throw appModel.chatProtocolFailure("the current Chat choice and its revision.")
-            }
-            try Task.checkCancellation()
-            let choice = change(baseline)
-            guard choice != baseline else { return }
-            let write = ChatChoiceWrite(choice: choice, expectedBaseline: baseline, expectedRevision: snapshot.routing.revision, edit: edit)
-            guard case .provider(let saved) = try await appModel.chatAct(.saveChatChoice(write)), saved.chatChoice != nil else {
-                throw appModel.chatProtocolFailure("the saved provider settings.")
             }
         }
     }

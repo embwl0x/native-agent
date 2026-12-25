@@ -5,15 +5,28 @@ import PersistenceCore
 // Blueprint: | `PersonaEngine.swift` | `PersonaEngine`, `PersonaSelection`. |
 
 public enum PersonaSelection {
+    public static var active: String { current() ?? PersonaCompiler.canonical }
+
     public static func current(defaults: UserDefaults = .standard) -> String? {
         let name = defaults.string(forKey: "chatPersona")?.trimmingCharacters(in: .whitespacesAndNewlines)
         return name?.isEmpty == false ? name : nil
     }
 
-    public static func select(_ name: String, defaults: UserDefaults = .standard) {
+    package static func choose(_ name: String, held: PersonaCompiler.Held) throws -> String {
+        let choices = PersonaCompiler.usablePersonas(held: held)
+        let available = choices.isEmpty ? "I have no complete personas." : "Available personas: " + choices.joined(separator: ", ")
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.isEmpty { defaults.removeObject(forKey: "chatPersona") }
-        else { defaults.set(clean, forKey: "chatPersona") }
+        if clean.isEmpty {
+            let saved = active
+            let status = choices.contains(saved) ? saved : "\(saved) (unavailable)"
+            return "My persona is \(status). \(available) My display name is separate."
+        }
+        guard choices.contains(clean) else {
+            throw PersonaEngineError.underlying("I can’t select \(clean). \(available) My display name is separate.")
+        }
+        UserDefaults.standard.set(clean, forKey: "chatPersona")
+        guard current() == clean else { throw PersonaEngineError.underlying("I couldn’t confirm the saved persona.") }
+        return clean
     }
 }
 

@@ -324,8 +324,12 @@ public struct BoardGeometry: Sendable {
     }
 
     public func arrowLine(_ element: BoardDocument.Element, in document: BoardDocument) -> (start: CGPoint, end: CGPoint)? {
-        guard element.type == "arrow", let from = element.string("from").flatMap(document.element).flatMap(frame),
-              let to = element.string("to").flatMap(document.element).flatMap(frame) else { return nil }
+        Self.arrowLine(element) { document.element($0).flatMap(frame) }
+    }
+
+    static func arrowLine(_ element: BoardDocument.Element, frame: (String) -> CGRect?) -> (start: CGPoint, end: CGPoint)? {
+        guard element.type == "arrow", let from = element.string("from").flatMap(frame),
+              let to = element.string("to").flatMap(frame) else { return nil }
         let facing = Self.sides(from, to)
         return (Self.point(from, side: element.string("fromSide") ?? facing.from), Self.point(to, side: element.string("toSide") ?? facing.to))
     }
@@ -404,13 +408,8 @@ public struct BoardGeometry: Sendable {
         let margin = min(32, max(0, min(size.width, size.height) / 4))
         let fit = min(1, (size.width - margin * 2) / max(whole.width, 1), (size.height - margin * 2) / max(whole.height, 1))
         let scale = max(0.000001, minimumScale, fit)
-        let newest = document.elements.last.flatMap { element in
-            frame(element) ?? arrowLine(element, in: document).map {
-                CGRect(x: min($0.start.x, $0.end.x), y: min($0.start.y, $0.end.y),
-                       width: abs($0.end.x - $0.start.x), height: abs($0.end.y - $0.start.y))
-            }
-        }
-        let centered = whole.width * scale > size.width || whole.height * scale > size.height ? newest ?? whole : whole
+        let clipped = whole.width * scale > size.width || whole.height * scale > size.height
+        let centered = clipped ? document.elements.last.flatMap { elementFrame($0, in: document) } ?? whole : whole
         return BoardCamera(offset: CGPoint(x: middle.x - centered.midX * scale, y: middle.y - centered.midY * scale),
                            scale: scale)
     }

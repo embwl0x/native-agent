@@ -75,17 +75,9 @@ public struct VisionKitSalienceProvider: Sendable {
         try handler.perform([request])
         guard let observation = request.results?.first as? VNSaliencyImageObservation,
               let objects = observation.salientObjects else { return [] }
-        let width = Double(image.width)
-        let height = Double(image.height)
+        let size = CGSize(width: image.width, height: image.height)
         return objects.map { object in
-            let box = object.boundingBox
-            let rect = VisionRect(
-                x: Double(box.minX) * width,
-                y: (1 - Double(box.maxY)) * height,
-                w: Double(box.width) * width,
-                h: Double(box.height) * height
-            )
-            return (rect, Double(object.confidence))
+            (VisionRect(visionBounds: object.boundingBox, imageSize: size), Double(object.confidence))
         }
     }
 }

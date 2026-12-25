@@ -2,11 +2,11 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import Darwin
-// Blueprint: | `LocalConnectorActions.swift` | File/system handlers; `nativeReadOnly` selects six native/slash tools |
+// Blueprint: | `LocalConnectorActions.swift` | File and system handlers and the read-only subset offered as native actions |
 
 
 public typealias ConnectorInvocation =
-    @Sendable (_ input: [String: JSONValue], _ ctx: ConnectorActionContext) -> JSONValue
+    @Sendable (_ input: [String: JSONValue], _ ctx: ConnectorActionContext) async -> JSONValue
 
 public struct LocalConnectorActions: Sendable {
     private let handlers: [String: ConnectorInvocation]
@@ -23,15 +23,14 @@ public struct LocalConnectorActions: Sendable {
         self.trivialVerify = trivialVerify
     }
 
-    public func canHandle(_ tool: String) -> Bool { handlers[tool] != nil }
-
-    public func isSideEffecting(_ tool: String) -> Bool { sideEffecting.contains(tool) }
+    func readOnlyHandler(_ tool: String) -> ConnectorInvocation? {
+        sideEffecting.contains(tool) ? nil : handlers[tool]
+    }
 
     public func isTrivialVerify(_ tool: String) -> Bool { trivialVerify.contains(tool) }
 
-    public func run(_ tool: String, input: [String: JSONValue], ctx: ConnectorActionContext) -> JSONValue? {
-        guard let h = handlers[tool] else { return nil }
-        return h(input, ctx)
+    public func run(_ tool: String, input: [String: JSONValue], ctx: ConnectorActionContext) async -> JSONValue? {
+        await handlers[tool]?(input, ctx)
     }
 
     public static func saveAttachment(_ attachment: (filename: String, data: Data),
@@ -52,8 +51,7 @@ public struct LocalConnectorActions: Sendable {
             if let refusal = FileSystemActions.mutationRefusal(target, ctx) { return refusal }
             do {
                 try FileSystemActions.publishNewAttachment(attachment.data, at: target)
-                return .object(["status": .string("completed"), "path": .string(target.path),
-                    "size": .int(Int64(attachment.data.count))])
+                return try FileEntry(target, isDirectory: false, sizeBytes: Int64(attachment.data.count)).answer()
             } catch VerifiedPath.Failure.posix(EEXIST) { number += 1 }
             catch let failure as VerifiedPath.Failure { return FileSystemActions.errResult(failure.message, code: failure.code) }
             catch is CancellationError { throw CancellationError() }
@@ -64,15 +62,15 @@ public struct LocalConnectorActions: Sendable {
 
     public static let fileSystemDefault = LocalConnectorActions(
         handlers: [
-            "read_file":    { FileSystemActions.readFile($0, $1, retain: nil) },
-            "file_excerpt": { FileSystemActions.fileExcerpt($0, $1) },
+            "read_file":    { await FileSystemActions.readFile($0, $1, retain: nil) },
+            "file_excerpt": { await FileSystemActions.fileExcerpt($0, $1) },
             "write_file":   { FileSystemActions.writeFile($0, $1) },
             "move_file":    { FileSystemActions.transferFile($0, $1, copy: false) },
             "copy_file":    { FileSystemActions.transferFile($0, $1, copy: true) },
             "trash_file":   { FileSystemActions.trashFile($0, $1) },
             "list_dir":     { FileSystemActions.listDir($0, $1) },
             "file_info":    { FileSystemActions.fileInfo($0, $1) },
-            "system_info":  { input, _ in FileSystemActions.systemInfo(input) },
+            "system_info":  { FileSystemActions.systemInfo($0, turn: $1.turn) },
             "grep":               { FileSystemActions.grep($0, $1) },
             "git_status":         { FileSystemActions.gitStatus($0, $1) },
             "git_diff":           { FileSystemActions.gitDiff($0, $1) },
@@ -103,7 +101,7 @@ public struct LocalConnectorActions: Sendable {
         var handlers: [String: ConnectorInvocation] = [:]
         var records: [NativeActionRecord] = []
         for (id, name) in names {
-            guard let handler = fileSystemDefault.handlers[id], !fileSystemDefault.isSideEffecting(id) else { continue }
+            guard let handler = fileSystemDefault.readOnlyHandler(id) else { continue }
             handlers[id] = handler
             records.append(NativeActionRecord(id: id, name: name, kind: "dispatcher", risk: "low",
                 requiresApproval: false, dryRunAvailable: true))

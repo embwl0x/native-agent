@@ -41,7 +41,7 @@ while autoreleasepool(invoking: { () -> Bool in
         case "stop": exit(0)
         case "analyze":
             if let failure = JavaScriptProgramRuntime.memoryFailure() { throw failure }
-            guard let id, let source = message["source"] as? String else {
+            guard runtime == nil, let id, let source = message["source"] as? String else {
                 throw SenseFailure(code: "bad_input", message: "Program analysis requires an id and source.")
             }
             let analyzer = try parser.function()
@@ -73,10 +73,8 @@ while autoreleasepool(invoking: { () -> Bool in
                 }
                 io.fail(id: id, SenseFailure(code: "invalid_syntax", message: detail))
             }
-        case "run":
-            fallthrough
-        case "changed":
-            if runtime == nil { runtime = JavaScriptProgramRuntime(io: io, parser: parser) }
+        case "bind", "step", "run", "changed":
+            if runtime == nil { runtime = JavaScriptProgramRuntime(io: io) }
             try runtime?.run(message)
         default: throw SenseFailure(code: "bad_input", message: "Unknown sense plug request.")
         }

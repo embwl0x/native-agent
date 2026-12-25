@@ -27,48 +27,28 @@ extension ToolDispatcher {
         )?.permits(surface: surface, personaID: persona) == true
     }
 
-    func impl_memory_proposals_pending(input: MemoryProposalsPendingArgs, surface: String) async throws -> JSONValue {
+    func impl_memory_proposals_pending(input: MemoryProposalsPendingArgs, surface: String, reach: Reach) async throws -> JSONValue {
         let status = input.status
-        let limit = min(50, max(1, input.limit ?? Self.maxPendingProposalsListed))
+        let limit = reach.rows(input.limit, usual: Self.maxPendingProposalsListed, most: 50)
         let listed = try await memoryV2.listProposals(status: status.rawValue)
         let all = listed.filter {
             Self.permitsProposalDisclosure($0, surface: surface, persona: nil)
                 && (status == .rejected || Self.awaitsReview($0))
         }
-        let rows: [JSONValue] = all
-            .sorted { ($0.resolvedAt ?? $0.createdAt) > ($1.resolvedAt ?? $1.createdAt) }
-            .prefix(limit)
-            .map { proposal in
-                var row: [String: JSONValue] = [
-                    "id": .string(proposal.id),
-                    "staged_at": .string(proposal.createdAt),
-                    "content": .string(proposal.content),
-                ]
-                if let kind = proposal.metadata?.objectValue?["kind"]?.stringValue { row["kind"] = .string(kind) }
-                if status == .rejected {
-                    if let at = proposal.resolvedAt { row["rejected_at"] = .string(at) }
-                    if let why = proposal.rejectionReason { row["reason"] = .string(why) }
-                }
-                return .object(row)
-            }
+        var spent = 0
+        let newest = all.sorted { ($0.resolvedAt ?? $0.createdAt) > ($1.resolvedAt ?? $1.createdAt) }.prefix(limit)
+        let rows: [MemoryProposalEntry] = try reach.told(newest, spent: &spent) { proposal in
+            MemoryProposalEntry(id: proposal.id, text: proposal.content, kind: proposal.metadata?.objectValue?["kind"]?.stringValue,
+                stagedAt: proposal.createdAt, closeRejection: proposal.metadata?.objectValue?[MemoryStorage.closeRejectionKey]?.stringValue,
+                rejectedAt: status == .rejected ? proposal.resolvedAt : nil, reason: status == .rejected ? proposal.rejectionReason : nil)
+        }
         let recovery = await MemoryRecoveryReadout.afterTurnRecovery(dataRoot: dataRoot)
-        return .object([
-            "status": .string("ok"),
-            "proposals": .array(rows),
-            "count": .int(Int64(rows.count)),
-            "total_\(status.rawValue)": .int(Int64(all.count)),
-            "proposals_total": .int(Int64(all.count)),
-            "has_more": .bool(rows.count < all.count),
-            "after_turn_memory": .object([
-                "status": .string(recovery.status),
-                "owed_count": recovery.owedCount.map { .int(Int64($0)) } ?? .null,
-                "detail": .array(recovery.lines.map(JSONValue.string)),
-            ]),
-        ])
+        return try MemoryProposalsAnswer(proposals: rows, count: rows.count, total: all.count, hasMore: rows.count < all.count,
+            afterTurnMemory: .init(status: recovery.status, owedCount: recovery.owedCount, detail: recovery.lines)).answer(status: "ok")
     }
 
     func impl_memory_proposal_review(turn: Turn, invocation: ChatToolInvocation, input: MemoryProposalReviewArgs, surface: String) async throws -> JSONValue {
-        let id = input.id
+        let id = input.id.id
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
             return .object([
@@ -96,20 +76,11 @@ extension ToolDispatcher {
         switch input.decision {
         case .reject:
             _ = try await memoryV2.rejectProposal(id: id, reason: reason)
-            return .object([
-                "status": .string("ok"),
-                "decision": .string(input.decision.rawValue),
-                "id": .string(id),
-            ])
+            return try ProposalDecision(decision: input.decision.rawValue, id: id, text: nil).answer(status: "ok")
         case .accept:
             let record = try await memoryV2.acceptProposal(id: id,
                 context: .init(turn: turn, senseReads: invocation.senseRead?.senseReads ?? invocation.senseReads, telling: nil))
-            return .object([
-                "status": .string("ok"),
-                "decision": .string(input.decision.rawValue),
-                "id": .string(record.id),
-                "content": .string(record.text),
-            ])
+            return try ProposalDecision(decision: input.decision.rawValue, id: record.id, text: record.text).answer(status: "ok")
         }
     }
 }

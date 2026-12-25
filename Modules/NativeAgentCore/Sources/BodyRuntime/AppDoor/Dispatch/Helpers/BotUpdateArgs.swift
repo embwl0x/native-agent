@@ -17,7 +17,7 @@ struct BotUpdateArgs: StandingBotArgs {
     let details: Bool?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        id = try door.string(Self.idField)!
+        id = try door.thingID(Self.idField) ?? ""
         settings = try door.object(door.declaredField("fields"), as: BotSettingsFields.self)!
         details = try door.bool(Self.detailsField)
     }

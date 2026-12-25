@@ -28,8 +28,8 @@ extension NativeCognitionRuntime {
     nonisolated static let dreamThemeMaxPhrases = 5
     nonisolated static let dreamThemeScoreFloor = 0.62
 
-    nonisolated static func dreamThemeURL(_ dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("cognition/dream_themes.json")
+    private nonisolated static func savedDreamTheme(_ dataRoot: URL) -> Kept<DreamThemeFile?> {
+        .at(dataRoot.appendingPathComponent("cognition/dream_themes.json"), empty: nil, form: .json())
     }
 
     nonisolated static func dreamThemes(
@@ -87,9 +87,6 @@ extension NativeCognitionRuntime {
         let epoch: MemoryEmbeddingEpoch
     }
     private static let lastMessageVector = Mutex<(space: DreamThemeSpace, message: String, vector: [Float])?>(nil)
-    private static let lastDreamTheme = Mutex<(
-        url: URL, stamp: SnapshotTailOpLog.FileStamp, file: DreamThemeFile
-    )?>(nil)
 
     nonisolated static func messageVector(
         _ message: String,
@@ -121,21 +118,9 @@ extension NativeCognitionRuntime {
     }
 
     nonisolated static func cachedDreamTheme(dataRoot: URL, diary: LivingDiary, space: DreamThemeSpace) throws -> DreamThemeFile? {
-        let url = dreamThemeURL(dataRoot).standardizedFileURL
-        guard let stamp = SnapshotTailOpLog.fileStamp(url) else {
-            throw PersistenceCoreError.ioFailure("Dream theme cache metadata is unavailable: " + url.path)
-        }
-        guard case .present = stamp else { lastDreamTheme.withLock { $0 = nil }; return nil }
-        if let hit = lastDreamTheme.withLock({ $0 }), hit.url == url, hit.stamp == stamp,
-           hit.file.root == space.root, hit.file.epoch == space.epoch,
-           hit.file.diary == diary.name, hit.file.stamp == diary.written.timeIntervalSince1970 {
-            return hit.file
-        }
-        let cached = try JSONDecoder().decode(DreamThemeFile.self, from: Data(contentsOf: url))
-        guard cached.diary == diary.name, cached.stamp == diary.written.timeIntervalSince1970,
-              cached.root == space.root, cached.epoch == space.epoch,
-              SnapshotTailOpLog.fileStamp(url) == stamp else { return nil }
-        lastDreamTheme.withLock { $0 = (url, stamp, cached) }
+        guard let cached = try savedDreamTheme(dataRoot).read(),
+              cached.diary == diary.name, cached.stamp == diary.written.timeIntervalSince1970,
+              cached.root == space.root, cached.epoch == space.epoch else { return nil }
         return cached
     }
 
@@ -165,7 +150,7 @@ extension NativeCognitionRuntime {
     nonisolated static func dreamThemeExtractionStatus(diary: LivingDiary, space: DreamThemeSpace) -> String {
         let state = dreamThemeExtractions.withLock { $0[space.root] }
         if let state, state.matches(diary, space), let failure = state.failure {
-            return "dream theme extraction unavailable: " + failure + "; repair the diary or embedding source, then relaunch NativeAgent"
+            return "dream theme extraction unavailable: " + failure + "; the next turn that looks for it reads it again"
         }
         return "dream theme extraction is still being read; no residue is claimed for this turn"
     }
@@ -177,17 +162,15 @@ extension NativeCognitionRuntime {
         embed: @escaping @Sendable ([String]) async throws -> MemoryEmbeddingBatch
     ) {
         dreamThemeExtractions.withLock { states in
-            if let state = states[space.root], state.running || state.matches(diary, space) { return }
+            let last = states[space.root]
+            guard last?.running != true else { return }
             let task = Task.detached(priority: .utility) {
                 do {
                     _ = try await extractDreamTheme(dataRoot: dataRoot, diary: diary, space: space, embed: embed)
                     dreamThemeExtractions.withLock { $0[space.root] = nil }
                 } catch {
                     let cause = error.localizedDescription
-                    await RepairOwed.owe(dataRoot, id: "dream-themes:" + UUID().uuidString, kind: .run,
-                        operation: "cognition.dream.themes", owner: "dream_diary/\(diary.name).md",
-                        words: "Dream theme extraction or publication is unavailable: " + cause,
-                        tap: "Repair the diary or embedding owner, preserving the diary, then relaunch NativeAgent.").value
+                    nativeLog("cognition: the themes of dream_diary/%@.md were not read: %@", diary.name, cause)
                     dreamThemeExtractions.withLock { states in
                         states[space.root]?.running = false
                         states[space.root]?.failure = cause
@@ -196,7 +179,8 @@ extension NativeCognitionRuntime {
                 }
             }
             states[space.root] = DreamThemeExtractionState(diary: diary.name,
-                stamp: diary.written.timeIntervalSince1970, space: space, failure: nil, running: true, task: task)
+                stamp: diary.written.timeIntervalSince1970, space: space,
+                failure: last?.matches(diary, space) == true ? last?.failure : nil, running: true, task: task)
         }
     }
 
@@ -231,12 +215,11 @@ extension NativeCognitionRuntime {
             stamp: diary.written.timeIntervalSince1970,
             root: space.root, epoch: space.epoch,
             phrases: kept.map { .init(id: "\(diary.name)#\($0 + 1)", text: candidates[$0], vector: vectors[$0]) })
-        let cacheURL = dreamThemeURL(dataRoot)
         let current = try await livingDiary(dataRoot: dataRoot, now: diary.written)
         guard current?.name == diary.name, current?.written == diary.written else {
             throw PersistenceCoreError.ioFailure("Dream diary changed before its theme cache committed.")
         }
-        try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(file), to: cacheURL)
+        try savedDreamTheme(dataRoot).edit(.startOver) { $0 = file }
         return file
     }
 

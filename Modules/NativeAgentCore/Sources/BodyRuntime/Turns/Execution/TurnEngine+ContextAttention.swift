@@ -2,26 +2,36 @@ import Dispatch
 import Foundation
 import NativeAgentCore
 import MindCore
-// Blueprint: | `TurnEngine+ContextAttention.swift` | Read attention evidence and admit recall for the context build |
+// Blueprint: | `TurnEngine+ContextAttention.swift` | Admit recall, ask the memories for the message's words (a message that points back at the last exchange is asked with it, once the conversation is read) and read attention evidence for the context build |
 
 extension TurnEngine {
-    func readAttentionAndRecallGate(_ gathering: ContextGathering, surface: String, sessionID: String?,
-                                    recentTurns: [String], turn: Turn) async throws
-        -> (semanticQuery: String, queryEmbeddingTicket: ContextQueryEmbeddingTicket?, attention: AttentionInputs, suppressActiveIntent: Bool,
-            contextFlowMode: ContextFlowMode, crossSessionRecall: Bool) {
-        let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget
+    func admitRecall(_ gathering: ContextGathering, turn: Turn) throws -> Bool {
+        let gateStartNs = DispatchTime.now().uptimeNanoseconds
+        let crossSessionRecall = try allowsCrossSessionRecall(turn)
+        gathering.trace.record(.recallGate, since: gateStartNs, of: .contextBase)
+        return crossSessionRecall
+    }
+
+    func askMemories(_ gathering: ContextGathering, after recentTurns: [String], crossSessionRecall: Bool, turn: Turn) async
+        -> (query: String, ticket: ContextQueryEmbeddingTicket?) {
         let embeddingStartNs = DispatchTime.now().uptimeNanoseconds
-        let recallWords = gathering.recallSubject ?? queryMessage
+        let recallWords = gathering.recallSubject ?? gathering.queryMessage
         let semanticQuery = SessionHistoryPromptRenderer.semanticRecallQuery(
-            userMessage: recallWords, recentTurns: recentTurns
+            userMessage: recallWords, recentTurns: gathering.recallSubject == nil ? recentTurns : []
         )
         gathering.trace.setCount("contextFlow.semanticQueryChars", semanticQuery.count)
-        let queryEmbeddingTicket = gathering.rehearsing ? nil : await contextFlow?.beginQueryEmbedding(
+        let ticket = !crossSessionRecall ? nil : await contextFlow?.beginQueryEmbedding(
             semanticQuery, incoming: (turn: turn, ownWords: semanticQuery == recallWords ? nil : recallWords)
         )
+        gathering.trace.record(.queryEmbeddingStart, since: embeddingStartNs, of: .contextBase)
+        return (semanticQuery, ticket)
+    }
+
+    func readAttention(_ gathering: ContextGathering, surface: String, sessionID: String?) async throws
+        -> (attention: AttentionInputs, suppressActiveIntent: Bool, contextFlowMode: ContextFlowMode) {
+        let queryMessage = gathering.queryMessage, turnBudget = gathering.turnBudget
         let attentionStartNs = DispatchTime.now().uptimeNanoseconds
-        gathering.trace.record(.queryEmbeddingStart, since: embeddingStartNs, until: attentionStartNs, of: .contextBase)
-        let attention = gathering.rehearsing ? AttentionInputs() : try resolvedAttentionInputs(
+        let attention = try resolvedAttentionInputs(
             now: clock(), sessionID: sessionID, message: queryMessage, trace: &gathering.trace)
         let modeStartNs = DispatchTime.now().uptimeNanoseconds
         gathering.trace.record(.contextFlowAttention, since: attentionStartNs, until: modeStartNs, of: .contextBase)
@@ -32,10 +42,7 @@ extension TurnEngine {
         catch { throw TurnEngineError.contextLoadFailed(underlying: error) }
         gathering.trace.record(.contextFlowMode, since: modeStartNs, of: .contextBase)
         gathering.trace.setFlag("budget.packetDerived", turnBudget.isDerived)
-        let gateStartNs = DispatchTime.now().uptimeNanoseconds
-        let crossSessionRecall = try allowsCrossSessionRecall(turn)
-        gathering.trace.record(.recallGate, since: gateStartNs, of: .contextBase)
-        return (semanticQuery, queryEmbeddingTicket, attention, suppressActiveIntent, contextFlowMode, crossSessionRecall)
+        return (attention, suppressActiveIntent, contextFlowMode)
     }
 
     struct AttentionInputs {
@@ -59,7 +66,6 @@ extension TurnEngine {
         trace.setFlag("contextFlow.attentionPresent", true)
 
         var inputs = AttentionInputs()
-        let attentionTermCount = signals.terms.keys.filter { !$0.isEmpty }.count
         if let sessionID, signals.completionWindow?.sessionID == sessionID {
             inputs.unresolvedQuestion = Self.nonEmpty(signals.unresolvedQuestion)
         }
@@ -80,7 +86,6 @@ extension TurnEngine {
                 }
             }
         }
-        trace.setCount("contextFlow.attentionTerms", attentionTermCount)
         trace.setCount("contextFlow.attentionActivation", inputs.cognitiveActivation.count)
         return inputs
     }

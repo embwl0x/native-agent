@@ -7,10 +7,8 @@ public protocol EngineBackgroundWorkHost: Sendable {
     var approvals: ApprovalExecution { get }
     var attention: AttentionRouter { get }
     func runAutoDoctor(checks: DoctorChecks, dataRoot: URL) async throws -> DoctorReport
-    func makeCompletionSender(dataRoot: URL, silentTelegram: Bool, requestedResultDeliveryID: String?, authorizeTelegramReply: @escaping @Sendable (
+    func makeCompletionSender(dataRoot: URL, silentTelegram: Bool, authorizeTelegramReply: @escaping @Sendable (
         TelegramConfig, Int) -> Bool) -> any AgentBridgeCompletionSending
     var speechPermission: SpeechPermissionSnapshot { get }
     func requestSpeechPermissionIfNotDetermined() async -> SpeechPermissionSnapshot
-    var voiceName: String { get }
-    var agentSubject: String { get }
 }

@@ -32,11 +32,12 @@ extension ToolDispatcher {
                     return FileManager.default.isReadableFile(atPath: url.path) ? "local-present" : "inaccessible"
                 } catch { return "inaccessible" }
             }
-            let text = String(decoding: try result.serializedData(pretty: false), as: UTF8.self)
+            let answer = try result.answer(status: "ok")
+            let text = String(decoding: try answer.serializedData(pretty: false), as: UTF8.self)
             guard ChatSecretRedactor.redactText(text) == text else {
                 throw StudioWorkingShelf.Refusal(message: "The shelf contains protected content and cannot be returned verbatim. The selection is unchanged.")
             }
-            return result
+            return answer
         } catch {
             return .object(["status": .string("refused"), "reason": .string(error.localizedDescription)])
         }
@@ -57,33 +58,10 @@ extension ToolDispatcher {
                 return .object(["status": .string("would"), "effects": .string("none")])
             }
             try await shelf.replace(slots)
-            return .object(["status": .string("ok"), "effects": .string("occurred")])
+            return try ReceiptAnswer().answer(status: "ok", ["effects": .string("occurred")])
         } catch {
             return .object(["status": .string("refused"), "reason": .string(error.localizedDescription)])
         }
-    }
-
-    static func studioImageInvitation(_ result: JSONValue) -> JSONValue {
-        let reply = ToolResult(result)
-        guard case .object(var response) = result, reply.said("ok"), reply.status == response["status"]?.stringValue,
-              case .array(let images)? = response["images"], !images.isEmpty else { return result }
-        let paths = images.compactMap { image -> String? in
-            guard case .object(let row) = image, case .string(let path)? = row["path"] else { return nil }
-            return path
-        }
-        guard paths.count == images.count else { return result }
-        response["message"] = .string(
-            "Saved \(images.count) generated image(s) at:\n\(paths.joined(separator: "\n"))\nOffer to show the saved work in the Make pane.")
-        if let ref = response["make_ref"] {
-            response["next_call"] = .object(["action": .string("pane.show"),
-                "args": .object(["view": .string("make"), "ref": ref])])
-        }
-        response["studio_invitation"] = .object([
-            "message": .string("Keep this in Studio? Open the work, then add your sentence."),
-            "tool": .string("studio_journal"), "artifact_refs": .array(paths.map(JSONValue.string)),
-            "origin": .object(["kind": .string("project")]),
-        ])
-        return .object(response)
     }
 
     func studioStore() -> StudioStore {
@@ -93,39 +71,29 @@ extension ToolDispatcher {
     private func studioRefusal(_ error: StudioError) -> JSONValue {
         .object([
             "status": .string("refused"),
+            "effects": .string("none"),
             "reason": .string(error.errorDescription ?? "\(error)"),
         ])
     }
 
 
     func impl_studio_consult(input: StudioConsultArgs) async throws -> JSONValue {
-        let refs = (input.artifactRefs ?? []).compactMap(\.trimmedNonEmpty)
-        let question = input.question.trimmedNonEmpty ?? ""
-        guard !question.isEmpty else {
-            return studioRefusal(.consultQuestionMissing)
-        }
         do {
             let consult = try await studioStore().fileConsult(
-                artifactRefs: refs,
-                description: nonblankDoorText(input.description),
-                portionAvailable: nonblankDoorText(input.portionAvailable),
-                question: question,
-                projectContext: nonblankDoorText(input.projectContext),
-                stage: nonblankDoorText(input.stage),
-                constraints: nonblankDoorText(input.constraints),
-                priorDiscussion: nonblankDoorText(input.priorDiscussion),
+                artifactRefs: input.artifactRefs ?? [],
+                description: input.description,
+                portionAvailable: input.portionAvailable,
+                question: input.question,
+                projectContext: input.projectContext,
+                stage: input.stage,
+                constraints: input.constraints,
+                priorDiscussion: input.priorDiscussion,
                 descriptionOnly: (input.descriptionOnly ?? false)
             )
-            return .object([
-                "status": .string("ok"),
-                "effects": .string("occurred"),
-                "consult_id": .string(consult.id),
-                "description_only": .bool(consult.descriptionOnly),
-                "artifact_ref_count": .int(Int64(consult.artifactRefs.count)),
-                "note": .string(consult.descriptionOnly
-                    ? "Filed as description-only: it can be critiqued, but it can never enter the journal as an encounter."
-                    : "Filed. Nothing was written to the journal — journal it separately if it is worth keeping."),
-            ])
+            return try ConsultEntry(consult, detail: consult.descriptionOnly
+                ? "Filed as description-only: it can be critiqued, but it can never enter the journal as an encounter."
+                : "Filed. Nothing was written to the journal — journal it separately if it is worth keeping.")
+                .answer(status: "ok", ["effects": .string("occurred")])
         } catch let error as StudioError {
             return studioRefusal(error)
         }
@@ -136,10 +104,7 @@ extension ToolDispatcher {
         let id = input.consultID
         do {
             let consult = try await studioStore().readConsult(id: id)
-            return .object([
-                "status": .string("ok"),
-                "consult": consult.toJSON(),
-            ])
+            return try ConsultEntry(consult).answer(status: "ok")
         } catch let error as StudioError {
             return studioRefusal(error)
         }
@@ -159,7 +124,7 @@ extension ToolDispatcher {
             throw AutonomyGateError.toolDenied(reason: "studio_journal: origin is required — {kind: \(kinds), ref?}")
         }
         let ref = input.origin.ref.trimmedNonEmpty
-        guard let originKind = StudioOriginKind(rawValue: originName.lowercased()), originKind != .consult || ref != nil else {
+        guard let originKind = StudioOriginKind(rawValue: originName.lowercased()) else {
             return studioRefusal(.unknownOriginKind(originName))
         }
         let origin = StudioOrigin(kind: originKind, ref: ref)
@@ -182,34 +147,23 @@ extension ToolDispatcher {
                 encounteredAt: nonblankDoorText(input.encounteredAt),
                 work: work,
                 reception: reception,
-                artifactRefs: (input.artifactRefs ?? []).compactMap(\.trimmedNonEmpty),
+                artifactRefs: input.artifactRefs ?? [],
                 origin: origin,
-                response: nonblankDoorText(input.response),
+                response: input.response,
                 stance: stance,
                 relations: relations,
-                tags: (input.tags ?? []).compactMap(\.trimmedNonEmpty)
+                tags: input.tags ?? []
             )
             let graph = await settle { [self] in await studioJournalDidAppend(entry) }
-            var result: JSONValue = .object([
-                "status": .string("ok"),
-                "effects": .string("occurred"),
-                "entry_id": .string(entry.id),
-                "recorded_at": .string(entry.recordedAt),
-                "entry": entry.toJSON(),
-            ])
-            if case .object(var obj) = result {
-                obj["derived_failures"] = .array(graph.failures.map(JSONValue.string))
-                if let graph = graph.report, graph.graphAvailable {
-                    obj["graph"] = .object([
-                        "works": .int(Int64(graph.worksIndexed)),
-                        "creators": .int(Int64(graph.creatorsIndexed)),
-                        "edges": .int(Int64(graph.edgesWritten)),
-                        "unresolved_relations": .int(Int64(graph.unresolvedRelations)),
-                    ])
-                }
-                result = .object(obj)
+            let choices = await StudioCanonChoices.journal(turn: turn, surface: surface)
+            var filed = JournalFiled(entry: choices.entry(entry))
+            let failures = graph.failures + [choices.failure].compactMap { $0 }
+            if !failures.isEmpty { filed.derivedFailures = failures }
+            if let report = graph.report, report.graphAvailable {
+                filed.graph = JournalGraph(works: report.worksIndexed, creators: report.creatorsIndexed, edges: report.edgesWritten,
+                    unresolvedRelations: report.unresolvedRelations)
             }
-            return result
+            return try filed.answer(status: "ok", ["effects": .string("occurred")])
         } catch let error as StudioError {
             return studioRefusal(error)
         }
@@ -224,9 +178,9 @@ extension ToolDispatcher {
         do {
             let (amendment, entry) = try await studioStore().appendJournalAmendment(
                 entryId: entryId,
-                reason: nonblankDoorText(input.reason) ?? "",
-                supersedes: nonblankDoorText(input.supersedes),
-                correction: nonblankDoorText(input.correction) ?? ""
+                reason: input.reason,
+                supersedes: input.supersedes,
+                correction: input.correction
             )
             await DerivedStateInvalidationCenter.shared.publish(DerivedSourceChange(
                 namespace: "studio",
@@ -235,17 +189,13 @@ extension ToolDispatcher {
                 canonicalLocator: studioStore().journalPath.standardizedFileURL.path,
                 reason: "studio_journal_entry_amended"
             ))
-            return .object([
-                "status": .string("ok"),
-                "effects": .string("occurred"),
-                "amendment_id": .string(amendment.id),
-                "entry_id": .string(entry.id),
-                "amended_at": .string(amendment.amendedAt),
-                "entry": entry.toJSON(),
-                "note": .string(amendment.supersedes == nil
+            let choices = await StudioCanonChoices.journal(turn: turn, surface: surface)
+            return try JournalFiled(entry: choices.entry(entry), amendmentID: amendment.id, amendedAt: amendment.amendedAt,
+                detail: amendment.supersedes == nil
                     ? "Correction appended. The entry is unchanged on disk; it now reads with a dated correction block at the end."
-                    : "Passage superseded. The original wording is kept and struck through, with your correction, its date and its reason beside it."),
-            ])
+                    : "Passage superseded. The original wording is kept and struck through, with your correction, its date and its reason beside it.",
+                derivedFailures: choices.failure.map { [$0] })
+                .answer(status: "ok", ["effects": .string("occurred")])
         } catch let error as StudioError {
             return studioRefusal(error)
         }
@@ -299,7 +249,7 @@ extension ToolDispatcher {
     }
 
 
-    func impl_studio_recall(turn: Turn, invocation: ChatToolInvocation, input: StudioRecallArgs) async throws -> JSONValue {
+    func impl_studio_recall(turn: Turn, input: StudioRecallArgs, surface: String) async throws -> JSONValue {
         var relationKind: StudioRelationKind?
         if let raw = input.relationKind {
             guard let kind = StudioRelationKind(rawValue: raw) else { return studioRefusal(.unknownRelationKind(raw)) }
@@ -313,34 +263,23 @@ extension ToolDispatcher {
             tag: nonblankDoorText(input.tag),
             relationKind: relationKind,
             relatedTo: nonblankDoorText(input.relatedTo),
-            limit: input.limit ?? StudioRecallQuery.defaultLimit
+            limit: turn.reach.rows(input.limit, usual: StudioRecallQuery.defaultLimit, most: StudioRecallQuery.maximumLimit)
         )
         let result = try await studioStore().recall(query)
-        var countingFailure: JSONValue?
-        if turn.doorPreview == nil, !result.entries.isEmpty,
-           case .success = StudioCanonSeatGate.liveTurnProvenance(turn: turn),
-           StudioCanonSeatGate.isProductionTasteJudgment(invocation: invocation) {
-            countingFailure = await studioStore().noteRecallPulls(
-                titles: result.entries.map { ($0.work.title, $0.work.creator) }
-            )
+        let choices = await StudioCanonChoices.journal(turn: turn, surface: surface)
+        var spent = 0
+        let entries = try turn.reach.told(result.entries, spent: &spent, choices.entry)
+        let gaps = result.historyUnreadable
+        let answer = try JournalRecall(entries: entries, total: result.matchedCount, hasMore: result.hasMore || entries.count < result.entries.count,
+            coverage: gaps.isEmpty ? nil : "partial", historyUnreadable: gaps.isEmpty ? nil : gaps,
+            correctionsUnreadable: result.correctionsUnreadable ? true : nil,
+            correctionsNote: result.correctionsUnreadable
+                ? "journal/amendments.jsonl is damaged — corrections could not be read, so an entry here may already have been corrected in ways not shown"
+                : nil, canonUnavailable: choices.failure).answer(status: "ok")
+        if turn.doorPreview == nil, !entries.isEmpty, !turn.reach.isCode || input.limit != nil,
+           case .success = StudioCanonSeatGate.liveTurnProvenance(turn: turn) {
+            await studioStore().noteRecallPulls(titles: entries.map { ($0.work.title, $0.work.creator) })
         }
-        var payload: [String: JSONValue] = [
-            "status": .string("ok"),
-            "entries": .array(result.entries.map { $0.toJSON() }),
-            "returned": .int(Int64(result.entries.count)),
-            "matched": .int(Int64(result.matchedCount)),
-            "has_more": .bool(result.hasMore),
-        ]
-        if let countingFailure { payload["recall_counting"] = countingFailure }
-        if !result.historyUnreadable.isEmpty {
-            payload["coverage"] = .string("partial")
-            payload["history_unreadable"] = .array(result.historyUnreadable.map(JSONValue.string))
-        }
-        if result.correctionsUnreadable {
-            payload["corrections_unreadable"] = .bool(true)
-            payload["corrections_note"] = .string(
-                "journal/amendments.jsonl is damaged — corrections could not be read, so an entry here may already have been corrected in ways not shown")
-        }
-        return .object(payload)
+        return answer
     }
 }

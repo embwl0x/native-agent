@@ -93,18 +93,28 @@ class Follower {
     this.ended = new Promise(resolve => { this.end = resolve; });
     this.client = "initializing-client";
     this.pending = new Map();
-    this.buffer = Buffer.alloc(0);
+    const header = Buffer.alloc(4);
+    let headerBytes = 0, remaining = 0, parts = [];
     this.socket = net.createConnection(path.join(os.homedir(), ".codex/ipc/ipc.sock"));
     this.socket.on("data", chunk => {
       try {
-        this.buffer = Buffer.concat([this.buffer, chunk]);
-        while (this.buffer.length >= 4) {
-          const length = this.buffer.readUInt32LE(0);
-          if (!length || length > 268435456) fail("frame_shape_changed");
-          if (this.buffer.length < length + 4) break;
-          const message = JSON.parse(this.buffer.subarray(4, length + 4));
-          this.buffer = this.buffer.subarray(length + 4);
-          this.receive(message);
+        while (chunk.length) {
+          if (headerBytes < 4) {
+            const used = chunk.copy(header, headerBytes);
+            headerBytes += used;
+            chunk = chunk.subarray(used);
+            if (headerBytes < 4) break;
+            remaining = header.readUInt32LE(0);
+            if (!remaining || remaining > 268435456) fail("frame_shape_changed");
+          }
+          const part = chunk.subarray(0, remaining);
+          parts.push(part);
+          remaining -= part.length;
+          chunk = chunk.subarray(part.length);
+          if (remaining) break;
+          this.receive(JSON.parse(parts.length === 1 ? part : Buffer.concat(parts)));
+          parts = [];
+          headerBytes = 0;
         }
       } catch (error) { this.stop(error); }
     });
@@ -209,6 +219,7 @@ class Follower {
         return this.refollow();
       }
       if (change.type === "snapshot") {
+        this.ownerlessKnown = false;
         this.state = change.conversationState;
         this.refollowing = false;
       } else if (change.type === "patches") {
@@ -336,10 +347,8 @@ async function main(input) {
     }
     follower = new Follower(identity);
     await follower.handshake();
-    if (!sameIdentity(selection(), identity)) fail("dot_identity_changed", "Dot's conversation in ChatGPT changed during the request; nothing was sent.");
     if (!string(input.text) || input.text.length > 64000) fail("invalid_send", "Dot messaging request is invalid; nothing was sent.");
     checkApp();
-    if (!sameIdentity(selection(), identity) || follower.error) fail("dot_identity_changed", "Dot's conversation in ChatGPT changed during the request; nothing was sent.");
     const clientUserMessageId = randomUUID();
     const deadline = performance.now() + 120000;
     let response;
@@ -417,7 +426,13 @@ async function listen() {
     if (!follower.state) {
       if (follower.opening) return;
       if (follower.ownerlessKnown) return say({ status: "unavailable", reason: "dot_cloud_hosted", detail: cloudHosted, conversation_id });
-      follower.ownerless().then(none => { if (none) { follower.ownerlessKnown = true; report(); } });
+      const identity = follower.identity;
+      follower.ownerless().then(none => {
+        if (none && follower.identity === identity && !follower.state && !follower.refollowing) {
+          follower.ownerlessKnown = true;
+          report();
+        }
+      });
       return say({ status: "unavailable", reason: "dot_not_open", detail: notOpen, conversation_id });
     }
     if (!follower.resumed) return say({ status: "unavailable", reason: "dot_not_resumed", detail: "Dot's conversation in ChatGPT is still loading.", conversation_id });

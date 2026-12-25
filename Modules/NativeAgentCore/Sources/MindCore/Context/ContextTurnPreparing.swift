@@ -4,7 +4,7 @@ import NativeAgentCore
 
 public protocol ContextTurnPreparing: Sendable {
     func contextFlowMode() async throws -> ContextFlowMode
-    func rehearseContextTurn(_ request: ContextTurnRequest) async throws
+    func standReady(_ request: ContextTurnRequest) async
     func beginQueryEmbedding(_ text: String, incoming: (turn: Turn, ownWords: String?)?) async -> ContextQueryEmbeddingTicket?
     func prepareContextTurn(_ request: ContextTurnRequest, turn: Turn) async throws -> ContextPreparedTurn
 }

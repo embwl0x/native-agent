@@ -8,7 +8,7 @@ import DeskCore
 extension Parts {
     func checkedCallShapes(_ calls: OwnedProgram.Calls, id: String, actions: [String], selfSchema: JSONValue,
         invocation: Invocation, saveRepair: (([String: JSONValue], String) -> SaveRefusal)? = nil) async throws -> JSONValue {
-        guard let host = invocation.host else {
+        guard let host = invocation.host?.viewed() else {
             throw ToolFailureError("Checking calls requires the originating app door.", effects: .none,
                 code: "door_unavailable", instruction: "Make this call from its originating app door.", recovery: .correctArguments)
         }

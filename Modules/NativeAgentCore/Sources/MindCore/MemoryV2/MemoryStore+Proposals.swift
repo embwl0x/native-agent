@@ -37,9 +37,6 @@ extension MemoryStore {
             let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             return value.isEmpty ? nil : value
         })).sorted().prefix(32)
-        let dedupKey: @Sendable (String) -> String = { s in
-            MemoryStorage.contentHash(MemoryStorage.comparisonKey(s, mode: .proposal))
-        }
         let mergedMetadata: @Sendable (StoredProposal) throws -> JSONValue? = { existing in
             if let error = MemoryProposalEvidence(metadata: existing.metadata).error {
                 throw MemoryV2Error.underlying("stage proposal: saved evidence is malformed: \(error)")
@@ -88,6 +85,7 @@ extension MemoryStore {
             if merged["kind"] == nil, let kind, !kind.isEmpty {
                 merged["kind"] = .string(kind)
             }
+            if extraMetadata["evidence"] != nil { merged[MemoryPersonNames.key] = nil }
             for (key, value) in extraMetadata where key != "kind" && key != "sense_versions" {
                 merged[key] = value
             }
@@ -114,7 +112,6 @@ extension MemoryStore {
         if let merged = try await storage.stagePendingProposal(
             proposal,
             insertIfAbsent: false,
-            foldedKey: dedupKey,
             merge: mergedMetadata, context: context
         ) {
             return ProposalRecord(stored: merged)
@@ -125,7 +122,6 @@ extension MemoryStore {
         guard let staged = try await storage.stagePendingProposal(
             proposal,
             insertIfAbsent: true,
-            foldedKey: dedupKey,
             merge: mergedMetadata, context: context
         ) else { throw MemoryV2Error.storageUnavailable }
         return ProposalRecord(stored: staged)
@@ -216,9 +212,9 @@ extension MemoryStore {
         return rows.filter { MemoryStorage.supersededByMarker(in: $0.metadata) == nil }
     }
 
-    func proposalsForSettlement() async throws -> [ProposalRecord] {
+    func proposalsForSettlement(operations: [String], targets: [String]) async throws -> [ProposalRecord] {
         try await ensureCanonicalAttachment()
         guard let storage else { throw MemoryV2Error.storageUnavailable }
-        return try await storage.proposalsForSettlement()
+        return try await storage.proposalsForSettlement(operations: operations, targets: targets)
     }
 }

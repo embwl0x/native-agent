@@ -53,7 +53,7 @@ is a defect to fix at once. First law: docs/NORTHSTAR.md.
   build, source-slicing harness and simulation entry points are removed.
 - **No fallbacks, no rollbacks.** Fix a failure at its cause and go forward;
   never revert a good change to the old way. The one described exception is
-  recovery from the agent's own throwing turn-program edit, with repair owed to the agent
+  recovery from the agent's own throwing turn-program edit, which the agent is told of once
   ([docs/NORTHSTAR.md, clause 2](docs/NORTHSTAR.md#clause-2--no-theater-alive-means-real)).
 - **Stop cancels the work, never its settlement** ([docs/STOP.md](docs/STOP.md)):
   saving what was produced, the one terminal record and releasing what was held

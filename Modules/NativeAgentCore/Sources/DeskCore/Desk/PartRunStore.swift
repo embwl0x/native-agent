@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import Synchronization
 // Blueprint: | `PartRunStore.swift` | Sealed bounded checkpoints; rename claims bytes until explicit settlement |
@@ -223,8 +224,7 @@ public enum PartRunStore {
         let base = try await ManifestSigner(dataRoot: root).loadOrCreateSigningKey()
         let body = try JSONValue.object(run.filter { $0.key != "seal" }).serializedData(pretty: false)
         let key = HMAC<SHA256>.authenticationCode(for: Data("nativeagent.skill_run.v1".utf8), using: base)
-        return HMAC<SHA256>.authenticationCode(for: body, using: SymmetricKey(data: Data(key)))
-            .map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(HMAC<SHA256>.authenticationCode(for: body, using: SymmetricKey(data: Data(key))))
     }
 
     private static func failure(_ code: String, _ message: String, at url: URL, effects: ToolFailureError.Effects = .none) -> ToolFailureError {

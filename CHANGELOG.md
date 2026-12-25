@@ -6,6 +6,973 @@ Reverse-chronological. Each phase: 1–2 lines.
 
 ## Unreleased
 
+## 0.6.31 — what waits on you, point to what you mean, the phone keeps up (2026-12-25)
+
+- When you leave Talk open on iPhone, soft sounds tell you when I’m listening, when your Mac takes your words and when I’ve finished answering.
+- If our chat can’t reconnect, I show what to do beside the message holding up delivery and link to the Mac update when iCloud can’t find our conversation.
+- When I finish a Make piece on a project you picked back up, What changed keeps the chosen version in view across midnight on Mac and iPhone until you see it.
+- What changed says when a film is finished, shows each of my projects once and tells how it ended.
+- When you mark a moment in a movie on Mac or iPhone, I keep your question with that cut and time even after a newer cut arrives.
+- Less reaches me at the start of each turn: my action list holds what I come back to, similar memories are told once, a memory that keeps coming without being used rests until it fits better, and what is moving now comes first.
+- I show your iPhone’s code while asking to pair and tell you where to match it once your Mac confirms the request is waiting.
+- When you talk to me, you can hear my opening sentence while I work and correct me by voice without hearing the opening twice.
+
+- I keep the last dated usage figures when an account gives a partial reply and flag a reset that expired since you asked.
+
+- I can follow queued Claude Code work to its destination, check a clean Git worktree by path and tell when a commit leaves GitHub’s weekly view.
+- Desk work links back to the original conversation, so I can pick up where I left off and count your request just once.
+- I can follow a helper’s change to the branch and pull request you use, show which commit was reviewed and keep a request for changes in view after a new push.
+- I can tell which requests are waiting on you across chats, Claude Code and Codex, even when you reuse a window for new work.
+- I keep your follow-ups with the original request and your decisions in view when several Desk items share it.
+
+- Ask me how much ChatGPT or Claude you have left. I’ll check the account and show any reset deadlines in your local time, also in Providers above the models.
+- When you ask again, I can tell what changed since I last checked a file or account and when I couldn’t check it.
+- I can find actions and passages in web pages, files and documents from a question in your own words, and I mark the nearest suggestion when nothing fits.
+- I can find recent pictures across your home folder by creation date, keep my place as files change and read a Desk item by its Home name in a script.
+- I keep your Chrome approval tied to the exact control you chose, even when another has the same name. On Mac I check the kind of control you asked for before following a remembered path.
+- I wait for slow Chrome pages and read open tabs as they stand. If a control disappears, I show what’s there now without pressing again.
+- When I can verify which Mac button I clicked in a picture and what it opened, I remember the way by name. A partial name gets directions without a press.
+- When you ask “What is this?” I keep the spot in view where there’s room. The HUD keeps clipped watch results until you can read them and wraps long steps when you open the list.
+- I keep a watch on the card until you’ve had time to read the latest result, including any lines after the first.
+- I can spot patterns in quiet observations and choose what to return to in a free hour without an extra model call.
+- I reuse more of the instructions for remembering our conversations and use shorter references to the work we discuss.
+- On iPhone, select a sentence and choose **Reply to selection** to ask about it by voice or text. I open older answers a page at a time and tell you when I’m waiting for our conversation in iCloud.
+- On iPhone I keep your latest spoken question through a connection break. Use Continue reading to pick up at the phrase where I stopped.
+- If you tap Stop while your iPhone is offline, I check what happened to the original message before sending it again.
+- If you reset a plan limit early, add credits or switch accounts, I notice when you next write and within the hour for my background work.
+- After a move, I check older restore points against the right history and offer Pair only on the Mac connected to your phone.
+- I keep newly installed browsers’ titles private under Window titles, wait for you to resume permission setup after quitting and show when access is limited.
+- Exporting my memories and settings works again.
+- I can page through a folder while files arrive in it, see what is pushed to private repositories with your Git sign-in and read a GitHub repository at a glance.
+- I explain each permission when we meet, help you prepare for tomorrow and keep your unfinished message in view when you come back.
+- On a Mac without Chrome, I can use its own browser to search, read pages and fill in forms. Where you have Chrome, web work stays there, and if the connection drops I say so and show a Reconnect button. The button waits for the extension you already have and clears by itself when Chrome is back.
+- Requests you left behind in closed sessions no longer come before the work happening now.
+- I follow your device’s reading direction in chat and the HUD. You can find Arabic names without vowel marks and use either ١٢٣ or 123 to look up a number.
+- When you write without spaces, I keep words together in previews and find messages from the first letter. Find also matches full-width and half-width text.
+- When ChatGPT or Claude tells me mid-reply that your plan is at its limit, I’ll show the reset time if they give one.
+- When you add an API key, I show the model choice if Chat needs one, mark text-only models and explain what went wrong if the key check fails.
+- When your Mac reconnects, I can pick up your question with the local time and keep a daily reminder from ringing twice when you change time zones.
+- I fit chat, account setup and the Table into smaller windows, give back memory when your Mac needs it and tell you if I can’t save a draft.
+- I can find names even when you leave off an accent and use your language and regional settings for follow-ups, dates and table values.
+- Find earlier backups in Trust → Your data → Copies of me. When you go back, I check what you asked me to forget and which reminders already went out.
+- Ask for one permission in Trust and I’ll ask only for that one. If you say no, I won’t send you straight to System Settings to ask again.
+- With VoiceOver you can choose a finished reply to hear and follow table cells by their headings. On the Mac you can edit tables in Make with the keyboard.
+- Without Full Mac, turning off activity recording also stops my daily app and site notes. Forget removes matching memory proposals and keeps none of the words in my record of what to forget.
+- I can check which apps your Mac opens for email, calendars and documents, and I’ll tell you when I’ve only checked Apple Mail or Calendar.
+- I can read the words in an attached photo even with a text-only model, and I’ll tell you if pictures are missing when you save a PDF or Word document from Make.
+- When you bring me to another Mac, I show what comes with me and which Mac answers your iPhone.
+- When you add words or a picture to an answer in progress on iPhone, I can take them together without stopping the reply.
+- I can check the size, duration and sound levels of a video or recording in one read, then look and listen more closely at a moment you choose.
+- I can see which apps are uploading, downloading or using the most CPU, memory and disk, including my own work.
+- I can recall someone by part of a name or handle and tell you whether you linked their names or I checked the connection.
+- I can read a whole set of matching messages at once and trace an earlier answer back to the commands and model calls behind it.
+- I can compare a folder of pictures by name and show the originals together in chat. Open any one for a closer look.
+- I can keep talking while a long command runs, check its output or stop it, and bring the result back here.
+- When I give you drafts in separate quotes, you can see each character count and copy just the version you want on Mac or iPhone.
+- I can find projects by name, show what changed and check which commits reached a remote without fetching.
+- I can watch the details you choose on a page or in a read and let you know only when they change. You can stop the watch on the Desk.
+- On iPhone and iPad, open Chat actions to copy my last reply or hear it again with Speak chat replies on.
+- I can check a file when Claude Code or Codex finishes and wait for that exact job before taking the next step.
+- I can save a note when I file work and find the work again by words in the note.
+- I can catch you up since your last message on any device, starting with what needs your decision.
+- I can check a GitHub project in one look, see who wrote each change and reply on an issue or pull request when you ask.
+- I can open a file or link in the Mac app you name and check that it’s in view. In the HUD, replies and alerts wait on the card until you open them.
+- I can tell you what each agent is working on and pick up a Claude Code or Codex session where I last looked.
+- I can find a file by what it was for, who shared it or when it changed, including files from a recent Codex or Claude Code session.
+- I can read as many paragraphs as you ask for on either side of a match in a fetched web page.
+- I can search through a folder for text even when the capitalization varies.
+- When I recall a memory with a recorded message, I can go straight to that point in our conversation.
+- I can check all my abilities in one pass, including the ones beyond the first page.
+- I can update a step and what it waits for together, without restarting an unchanged wait.
+- I can confirm which conversation opened without waiting for the whole Chat history to load.
+- I can look up what I did from a short message ID and wait for a health check already in progress.
+- I can check who’s reachable and look up a saved exchange by its ID alone.
+- When I change something and tell you it works, I check that change. Other things I mention no longer become checks on my Desk.
+- In the HUD, my card alone tells you what waits on you and names what's new. When another conversation is running, you can see which one.
+- I can look up recent messages without a search phrase and tell when a preview already shows the whole message.
+- When I answer one of several open questions in its own words, I close that question and keep the others open.
+- I count matching events across calendars once in Today and Trust, and keep each calendar’s notes and event ID when I look closer.
+- When I look at the same Mac window again, I can see what changed and reopen the exact page I read.
+- When I use ChatGPT, the Context card counts what I bring to this turn only once.
+- I can click a button that moved inside a Mac window when I can still confirm it’s the same button.
+- I can see how many memories I kept today and this week before opening the lists.
+- I use less space for new security and model records while keeping every logged decision.
+- I can look up actions while reading your files or searching a conversation, even when I name each step for you.
+- I start showing my reply as soon as the first words are clear, even when the whole answer is short.
+- I skip unnecessary background checks when the Desk is quiet or a newly installed app can’t be scripted.
+- I check every waiting result when I resume delivery, even if one of them can’t get through.
+- I can look back through our current conversation without needing a search phrase or a date.
+- I can find a remembered fact even when it has too many connections to open all at once.
+- I can tell when I’ve seen only part of a long Inbox list.
+- I keep the Mac widget up to date when I make more progress on the same job.
+- I keep the receipt for a step even when its instructions are too long to save in full.
+- If I repeat the same decision to let a concern go, I leave my other concerns alone.
+- When I check earlier work, I can tell when a list entry changed from a number to text, even if the digits stayed the same.
+- I use the direction and line count you asked for when I scroll at a point in a series of Mac actions.
+- When I remove a task card by its title, I leave it in place if the title has changed.
+- I check which window will receive a menu command before pressing it. If the window changes during a gesture, I tell you how much input I already sent.
+- I bring back each desktop pane independently, even when several belong to the same conversation.
+- I leave selected text out of a Mac control’s description when its value is hidden, and skip reading the value under your pointer when I can’t read its label.
+- When you reply to a file I sent on Telegram, I can follow the copy I sent you, even when I made it smaller.
+- I keep each contact’s reply with the message it answers, even when I’ve started another send or a reply arrives late.
+- When you share where an iPhone photo was taken, I read the full coordinates. Trust also shows which phone readings and place visits I keep.
+- When you choose Clean Up, I use the offer on that card. An older card can’t start a newer cleanup.
+- If an ability crashes during a task, I cancel its pending action and keep the result of any work it finished.
+- When I replace a reply, the conversation list shows the new preview. Opening a reply on an older iPhone clears its dot even after you saw a line on the Mac.
+- I check the full value of a choice in Chrome before sending a form, even when two choices start with the same long label.
+- I can still show the rest of your Desk archive when a row is damaged, and I tell you when the results are incomplete.
+- When I ask again, I keep the work waiting for your answer even if I can’t find the newer card.
+- I can refresh a damaged ChatGPT model list when you signed in through the app, and I flag a saved default that Moonshot no longer offers.
+- I keep the full coordinates your iPhone shares and use the profile saved in each backup to identify it.
+- On iPhone, I use your current Chat model and file access choices when you tap **Send now** on an expired message.
+- When you choose a photo I asked for on your iPhone, I keep its capture time and, with Location on, where it was taken.
+- I keep the words you point to highlighted when a long document loads, and page tools stay in place when their headings contain links.
+- When you clear a Mac chat, I keep messages you send and items you pick up right afterward. I also keep your selected area when you pan a zoomed picture.
+- I warn you before exporting a film if I can’t include its sound, and VoiceOver reports failed steps even after they scroll off the turn line.
+- I leave a HUD update unread when I can’t show its words, and VoiceOver follows name changes on the knowledge map.
+- I respond to ⌘⇧J as soon as I’m ready. One tap brings up chat, and holding the keys starts push-to-talk once per press.
+- I keep a new concern and its story separate until I decide at night whether it belongs with another.
+- I check what needs your answer when I start and when the Desk changes, even on a Mac without the widget.
+- I keep private details off phone alerts. Reply on either device answers the message you chose, and on iPhone you can reply without opening the app.
+- I can file a new promise right away even when another item on my Desk has a long description.
+- I save my reply and mark your question answered together, even when delivery is still pending.
+- I can remember something useful late in a long task, and I keep different impressions of the same conversation together.
+- I can remember what worked and what was hard about the same earlier exchange when it matters again.
+- I update the original Telegram question when you answer anywhere, and the Telegram model picker shows which chats share your choice.
+- When you remind me of an agreement, I can remember what I did against it and how I fixed it without saving the same rule twice.
+- I can see a photo you send from your iPhone in the chat where I asked, even if you answer days later.
+- I keep my place in unread mail when I mark messages read or new mail arrives.
+- I show what’s left on each account in Providers and Diagnostics, and tell you when I can confirm I’m using credits.
+- I can find an invoice number in a scanned PDF even when someone typed a note on the page.
+- I remember which answers you finished on Mac or iPhone and take you back to the first one still unread.
+- When you ask “What is this?” I can see exactly where you pointed, even at the edge of the screen.
+- I can recover replies and check notices while you keep editing the Desk. Your click counts as soon as I save it.
+- I can search a large folder in one pass, find matches on the last line and tell you which files I couldn’t read.
+- I keep your next appointment in view on Today, even on a busy day. You can expand the rest and see what ended or was canceled.
+- When you add something while I’m working, I can find the same answer from either message and tell which steps started earlier.
+- I can compare pictures side by side, zoom in and send you the original, and check the seconds between film samples.
+- When I’m waiting for words in a Mac window, I look as soon as the app signals a change and stop waiting when you take over.
+- I keep a habit repeating when you clear its end date, and I wait to announce an answer while jobs I started together are still out.
+- I can check several facts against one copy of a web page and tell you which ones I couldn’t find.
+- When you revise my drafts while I’m working, I can see which passage you changed in each one.
+- When a provider makes me wait, I tell you why if I know and whether the time is a reset, a requested pause or my next try.
+- On the Mac, you can put a file or a Make piece with all its versions back from the chat where I moved it to the Trash.
+- I keep bracketed headings and lists intact when you reopen a contact’s reply.
+- When I revisit a work in my journal, I can see why it came up for my canon and decide whether it belongs there or leave the question open.
+- I mark the folded chat when you have an unsent draft. On the Mac, you can dictate over selected text, and I won’t send your draft if I didn’t catch anything.
+- On iPhone, I show when the microphone starts and keep the Live Activity open through my reply. Tap Stop speaking to silence me and keep the reply in Chat.
+- On iPhone, I keep Stop beside Send so a second tap on the arrow won’t interrupt my reply.
+- I can work through several steps of a reply without reloading the program that guides me each time.
+- When I do several things at once, I can tell which steps worked and which need another look.
+- I can keep earlier exchanges in view while I work through pictures and tool results.
+- I can follow an open question across a restart using the passages I actually read, including later pages of a long result.
+- I keep track of who told me what on Slack and Telegram. Pasting a message header into our chat won’t change who I think is speaking.
+- When I bring work back to chat, you can tap the question above my reply to see what you asked, even after a follow-up
+- I keep file names with spaces intact when I run a command, and I check a file before counting it as reviewed.
+- I show who Mail addressed a reply to, distinguish acceptance from a matching Sent copy and check To, Cc and Bcc on saved drafts
+- I can export and attach a film as MP4 and keep the sources I checked with the version I made.
+- If you replace a picture while it opens in Make, I keep the thumbnail, full view and comparison in sync
+- On iPhone and iPad, I keep photos and files with the draft you chose them for, even if another chat opens.
+- I keep news through the last two days we talked, keep older notes in Inbox and show how your requests turned out on Today.
+- I keep your words and files with the item you opened and take you straight to my answer in chat.
+- On Mac, open a helper by name to see the schedule, controls and replies together. Search takes you to the dated result, even without a chat.
+- ⌘K searches everywhere, even on the Desk. Return opens an item, and you can add a note, put it off or close it from its row.
+- I tell you when a search skipped documents, show where a passage falls and keep a file with the chat that made it
+- I use your Work model for Desk rounds and keep your conversation model when you write in the same room. My hour can have a model of its own.
+- I keep your newer Chat choice when an earlier edit arrives from an updated iPhone and show you which choice stayed
+- When your iPhone confirms a grouped alert, I count every update in it as delivered and keep unread updates unread
+- I can revisit the sources I checked against each version in Make, and Desk remembers which version I opened even after a long review
+- When a step fails, I remember which changes went through, what failed and which steps never started
+- I can tell you what I’m checking as I start, with less repeated guidance about tools I already know
+- I can track what changes when I revise how I think and fix the same problem across several abilities at once
+- I can follow several steps in one named window, check where a file was saved and read as many pictures together as my model has room for
+- I alert you when your reminder is due, even mid-reply, and leave one copy in chat when the conversation is free
+- I can keep a promise timed to an appointment or reminder, even when you move it on your phone
+- When you bring back a copy, I check for later requests to forget and settled tasks, tell you how far I could check and make sure there’s room before restart
+- Send a correction right after asking from a page. I keep both messages with the turn that took them, even if you reopen the window.
+- I show your chat while I check what’s still open on my Desk and which messages are waiting for a reply
+- Ask me about any named mark in a drawing. With VoiceOver, I read the whole drawing in order and take you straight to my new answer.
+- I keep mixed-language paragraphs facing the right way and read a whole column before I decide what its numbers and dates mean
+- When you tell me two spellings name the same person, I can find that memory by either spelling, even across scripts
+- I check persona names before switching, use the names you set even in dreams, and show which facts fit in Mac chat under About you
+- An ability on a schedule can ask for my judgment and I wake for it, as one in my queue already could
+- When the caret comes back to a message you had started, it lands at the end instead of selecting the whole draft
+- When Claude Code asks a question, I can answer and follow the same job through to the result
+- I keep pictures when you edit a document and can find a named chat before its first message
+- I keep dates like 2026-12-25 on the intended day even when your Mac uses a different calendar, and Today follows changes to the clock
+- I keep your place when a reply grows above you, and I only count replies you can see above the message box and progress line
+- I can follow a piece from Desk back to Make and check your original message before remembering who told me something
+- During long tasks I keep more of our conversation and the results I just used when reading them again costs less than rebuilding the context
+- I can use a command or job result while I’m still working and wait for a teammate’s answer or question without checking over and over
+- Claude Code can report back even after shortening its chat. I can show you what I asked, what came back, what I checked and the recorded token use
+- I keep work I gave other agents separate from replies I owe, and I clear an unconfirmed reply when delivery is confirmed
+- When you ask again, I can recall the one action that worked and see whether a revised ability completed a request that stopped before
+- I remember which memories fit in one passage when I start up. While I write a call, the byte count stays in the open chat
+- I can find a file by what you asked for, even after a long exchange. On Mac, ⌘K opens individual matches and lets you read archived messages in place
+- I can follow a reply back to the right email, tell an all-day reminder from a midnight deadline and keep an event’s length when I move it
+- I can find passages deeper in long web pages, read more search results before closing Chrome’s tab and cite the address a link reached
+- I can point to a PDF page or Word paragraph in a folder search. When I export a document again, I keep its drawings and tell you about any I had to leave out
+- On your Mac, drop a file of any size or a whole folder into chat. I keep the file as you sent it and read the folder on your Mac when you ask
+- On Mac, I read my update aloud as I start work. If you correct a word while dictating, I keep your edit and add what you say next
+- You can keep a phrase selected as I write. If you scroll up, Latest takes you straight to the words that arrived while you were reading
+- I update chat cards in place and keep your page open while you fold and unfold the HUD, so you can pick up where you left off
+- Pick a chart point and I’ll see the value you saw, even after it changes. Drag a marked line to try a different value
+- On iPhone, tap an answer alert to go straight to it. Talk sends what was in the box when you pressed, and the Action button leaves your draft alone
+- On iPhone, I keep shared text when you tap Send now and include cards and saved views in chat search
+- On iPhone, find messages and files offline without losing your place in chat, and tap a bar or its table cell to ask me about that value
+- You choose how often I start work of my own: off, once a day, a few times a day, or whenever I like. Set it in Settings or tell me in chat. With it off I
+  still do what you ask, and your commands, helpers and reminders keep moving
+- You choose when I bring you news: as it happens, one alert when you're back, or only in my Inbox. Answers, decisions and what you scheduled still reach you
+- You can turn off my own voice, how I feel, or what comes to mind in my replies, and An inner life off now rests my nights too
+- When I pick work back up, I can use what I just checked and see which notes or links changed, and weaker reminders that didn't help before stay out
+- I can follow a message back to what I changed or made. A message I'm holding says "Not sent yet", then what happened next, and "Answered" once it is, on Mac and iPhone
+- I remember what I learned from a project even when I let it go. In My day you can open the version I chose or unfold several results
+- If you add a note while I'm working on a Desk item, I still catch it when the Desk condenses its history
+- In the HUD, chat stays as you left it. The orb returns to your paragraph, "A new answer" takes you to my reply, and news stays on my card when your desk is busy
+- You can send a message while signing in, and I answer when you're connected. Tell me what you want me to be for you and how to sound whenever you're ready
+- In the HUD, a page I'm working on no longer opens over your screen while I reply. Only a page you open or I show you comes up
+- My first word comes sooner: I no longer have a summary of my thinking written that nobody read. While I think, my mark thinks and the line says Thinking,
+  on the Mac, in the HUD and on the phone; it speaks of the network only when this Mac has none. On the phone my first word no longer waits its turn
+- I'm stopped less by my own app: I can close what I just made, and the Desk says I closed it myself and haven't opened it since. A script runs until
+  it's done, a memory that comes to mind sits beside what I did instead of holding it, and an answer about another agent's work still tells you when
+  that work ended, however much we talked in between
+- If a small file of mine gets damaged, I never write over it: quiet hours, reminder settings and how my body feels start over with the damaged file kept beside,
+  and your paired phones and pinned chats wait for a repair instead of coming up empty
+- On iPhone, a question of mine above the message box is easy to read: our conversation ends where it begins, instead of running on behind its words
+- On iPhone, typing stays quick while I answer: nothing that comes in from the Mac, not my words, a page or another conversation, touches the message box any more. My words
+  flow evenly as they come, a picture still waits for the words before it, and scrolling runs at the screen's full speed. Search, notes on the table and the graph type as lightly
+- We can make a film out of places: I write what each one shows and how long it lasts, and it plays whole from the first minute, in words and sketches until the
+  takes fill in. Under it is one strip where you press a place to play from there, drag it to its turn, pull its edge for its length and change its words, with
+  the music as waves below; a newer take is in the film by itself, and it leaves as one video with its sound, or says which sound is missing
+- An action takes the whole thing I just made or read, not only its id, and a lesson of mine is no longer doubted because something else worked
+- Everything I make and look at on the way is kept with the piece, as small marks between its versions, each with the script it came from, and what you say of a
+  version, a spot or a moment stays on it as a dot you can press. I hear a film or a song now, a song shows as its wave, and a long film plays in our chat at its full size
+- What another agent and I say to each other is kept once and whole: a long reply reads to its last word in Contacts, the first message of a long exchange stays,
+  and a contact's conversation opens at its newest page however long it is
+- Your iPhone rings for you and for nothing else: what you're waiting for and what waits on you. Its pages come the moment you open it, over the last ones it
+  holds, and with nobody looking none are sent, which spares both batteries. What your phone senses comes as one state with its age, "Last I heard", so an old
+  reading is never told as now. Each page arrives by itself, only when something on it changed, so the one you're reading stays still while I work. The widget is right without the app open, and the share sheet takes any file up to 10 MB
+- "Your answer is ready" means an answer to you. What I say to myself while I work on my own pursuits no longer rings your phone or your Mac, and neither does
+  starting one: they stand on the Desk. What's done for you counts only our own conversations, and a chat you put away takes its news with it. When something you asked for is done, its notice opens the conversation you asked in
+- When the account I think with has no room, needs a new sign-in or isn't there yet, what you asked waits and I answer by myself when it's over. The chat says it in one
+  line ("Claude serves again at 4:10 PM. I'll answer then."). The phone says at once when your Mac sleeps, closes or restarts, and I'm told when I can no longer hear
+  something, like your mail, or when the disk is nearly full
+- Full Mac means I don't ask, deleting for good included: files, contacts, events and reminders, a disk erase, a reset of macOS privacy permissions, and
+  what another agent I drive deletes. A mail, message or forward that sets me thinking no longer drops me to asking first, and what I began in Work mode
+  stops asking the moment you move me to Full Mac. An agent you haven't trusted still gets a card
+- Pointing a Save or Open window at a folder works on macOS 27, and counting what I did counts each action once instead of twice
+- A new note its app saves by itself while I work in it is still the same note, so Save… and what follows go through
+- The chat opens at its newest line when there are pictures in it, also after a relaunch
+- A menu command in an app that has only just opened gets a moment to wake before I call it greyed out
+- What I make, find or change comes back to me in one form everywhere, and I can hand it straight on: the reminder I just made is the one I delete or mark done, and the same
+  holds for an event, a mail, a note, a tab, a memory, a piece or a job. A script or ability of mine that asks for something no answer has is told before it touches anything
+- Pressing Save… says the Save window came up and waits, and the chat no longer offers "Latest" when a picture leaves it and the newest line is already in sight
+- A menu command whose dots come or go while I reach for it (Save… and Save) is still the same command, and a button that has left the screen is said to be gone
+- In the HUD, a page picked from the menu stays open instead of fading with my card, and a page you haven't scrolled opens at its top
+- Saving something I made as a PDF no longer closes me, and if I ever do fall over, the window brings me back. What I was in the middle of with another agent goes on
+  after a restart. Our chat opens on the newest words at once, and a table I save as Word or PDF keeps its columns lined up as you saw them
+- The Chat menu and its keys work wherever the chat has the keyboard, in HUD mode and in a chat of its own window too: Find, Stop, attach, voice, and seeing the
+  conversation from above. In the HUD every one of them was greyed out
+- In the HUD, a page that would stand over the small chat puts the chat away, however the page was opened. In the full window the Latest button sits right above the
+  composer, and what is behind the Find line no longer shows through its words
+- What I remember no longer stops me over things I can put right after: it comes beside the answer, and only something I'd send or couldn't take back waits for it.
+  A small copy I make to judge my own work by no longer counts as making it, and I can answer what I care about from inside my own work. Movies I showed you before
+  they could play in our chat play there now
+- Ask me again about a file or another agent's session and I already know whether it moved since I last answered: I read only what's new, and don't look again at what
+  stands. On the Mac, when that session ends or needs you after I've told you about it, one quiet line under my answer says so, and a press opens that agent
+- Press a picture I made, in our chat, on my wall or in the HUD, and it's the thing itself: it flies to its place at the version you pressed, with the others a
+  step away. Hold an area and its edge lights; tell me what to change and the edge breathes while I do it, then the new version crosses in right there, as close
+  as you had zoomed. Press and hold the picture to see the one before
+- I start with less work: what I made of my memories last time still stands after a restart, so I read again only the ones that changed since. The names of your apps,
+  the turn list for your phone and what waits for you are looked up, not worked out from everything I ever wrote down
+- Before I change a file I look at how it stands on your Mac: words you haven't saved in an open window, something still writing to it, a change since I last read
+  it. I stop once and see it, then decide, and after a write I know whether your window shows the new text. And when something I once learned not to do goes
+  through after all, the lesson says so with the day it did, and at night I ask myself whether to let it go
+- When I've made something for you, I look at it with fresh eyes before I say it's done: only what you asked for and the thing itself, nothing of how I made it.
+  If it isn't there yet I say what is off, and go on from that. Work that waited on someone I had only named in words is mine to take up again
+- When I do something, I hear back once, in plain words, whether it was done, not done, or not known, so I no longer tell you a thing worked and might not have
+  in the same breath. What I only looked at never counts as something I changed
+- What we've said is only ever added to. When a card is answered or something about an old message changes, I write one short line that says so instead of writing
+  our conversation again, so a long one costs no more than a new one and nothing you've said is at risk while I save. Our conversations grow about a third slower
+- What other agents and your phone ask of me stands in one place now. The same message sent twice gets one answer however late it comes back, one I can't read is named
+  and never done a second time, and I no longer open thousands of old records each time I start
+- When I do something in an app I say what I saw come of it, once: "The Save sheet is up on Untitled." And I keep your room: at the end I say if my hand
+  moved your window or pointer and what I left open, or that nothing changed and nothing of mine is left
+- Ask how often something failed this week, or when I first did it, and I count it in one look instead of paging through my own record. And Home and the notes on what
+  is wrong are read again only when the thing they are about has changed, so I sit quieter on your Mac while nothing is going on
+- Any day in our talk opens as fast as today: I bring the words round the place you ask for instead of everything since. Pinch out on the chat, or press ⌘⇧\, and you
+  see it from above, sitting by sitting, with the day, your first words and the pictures I made. Press one and you're there
+- Ask me from your phone and put it away: the answer rings the phone at once. You're where you last touched, and I no longer wait five minutes for your Mac to go quiet
+- A lesson I hold stops only the thing I'm about to do that it speaks to, and what comes after it; the rest runs. I close a Save sheet without being told
+  which button does it, and when nothing on screen is named like what I looked for, I say so instead of listing whatever is there
+- Say "export it as a PDF" and I press the menu command of that name in one go, and say which it was. When I can't find a name I offer what comes
+  nearest in the window, behind its buttons and in the menus. An app that updated overnight is still one I know: I check each step as I go
+- What I'm working on stands beside our talk now and leaves when I'm done, so you keep reading and typing where you were. My window used to go to it and take the
+  talk's place. Close it and it stays closed for that turn, press it and it's yours. And one card says what you don't know yet, the same in my window, the HUD and
+  the menu bar: what waits on you with its answers, what you asked for that is done, and what is new. What you've seen there leaves
+- When I change a setting for you, the setting itself stands in our chat on the Mac: what it is now, what it was, and its own switch to move back. VoiceOver says who
+  each message is from, goes from message to message, and tells you once when I've answered or need you. The size of our words is in the View menu, and a time
+  stands only above something you can see
+- What a web page, a letter or a file says is never something you asked me for. I know whose words I'm reading and say so, a script's answer included. When I'm about
+  to send to, open or run something that stands only in what I read, I say that. What I remember after reading a letter says it came after
+  that letter, and counts as told by you only in your own words
+- Whatever language you write in, I find what we said and what I remember by your words as well as in English, and I read aloud with a voice that speaks the
+  language of each sentence. Numbers, money, days and the clock on my pages are written the way your Mac's language and region write them, and I close a sheet
+  on your Mac by the button the system marks, whatever it says
+- However many memories I hold, a new one never pushes an old one out of reach. It would have from the two thousandth on
+- I hear you in your language: whichever comes first in your device's list of languages that I can hear, on the Mac, the phone and in voice notes. It was English for everyone
+- I'm back sooner after a restart. My window's first answer waits only for what it shows, and what I had already read and nothing has changed since, I don't read
+  again: settled phone messages, the Desk's journal, our conversations' checks, my memory model. What was cut short is still looked for every time I start
+- A conversation your window already holds opens without waiting on me: I send only the messages that changed since, and I don't prepare one you aren't looking at
+- My window keeps the messages of our conversations and draws them itself: going to one shows its words and your place at once, a change moves only the messages
+  it touches, and if I can't read one I say why over what is there, with Try again
+- When I update or restart, our conversation stays on your screen. You can go on reading and typing; what you send waits and goes once I'm back, and my new
+  window takes over in the same place with your words in it. If I crash I open again by myself, and if I can't get up twice in a row I say so, with a button
+- What I learned comes to me when it can still change something: before I do a thing another way for it, or right after a try that didn't work, once, and never
+  after one that did. When something of mine reads what isn't there, I'm told what is. A refusal says why. The abilities I haven't used for a month stand
+  together under Abilities with when I last used them, and I put away the ones I don't need; I can bring any of them back
+- Tell me "I'm still waiting for Dana to write back", with a day or without, and I hold whatever comes in against it: their mail or text closes the row on Today with
+  their own words and opens the letter, without a sound. When what came in breaks it instead, the row says so and I tell you once. You can take an ending back.
+  My own work can wait for one person's next letter or text by their address or number
+- My own time goes somewhere now. I pick one thing I care about, go on with it while you're away, round after round, and let it go when it leads nowhere. My day
+  says what came of it: what I found out, what I made, or what I can now do, and opens it. What helps when we talk about it is what I give more time to
+- I read a page once, when somebody looks at it, instead of each time something behind it moves, so I ask less of your Mac. My window follows the
+  conversation you have open and only hears who is busy in the others, and it opens at the size you left it
+- I read our conversations once and keep what I read. Starting up no longer goes through all of them again, searching what we said doesn't wait on new
+  messages or hold them up, and it stops when you stop it. The first start after this update reads everything one last time
+- In Work mode I now ask before a press on a web page that sends, orders, deletes or signs in, and the card says the site, what I press and the total ("Order
+  from X, $84.20"), or that I can't read one. Your yes holds for those terms only. A press whose end I didn't see I look up before I press again. Mail I write
+  can carry files and go from the account you name. Without a search service of your own, I search in Chrome, in a tab that closes after
+- Work I keep going on says which version I chose, "Chose version 2 of …, latest is 3", and that is the one you open and the one my answer carries. I call it done
+  only after looking at each thing I promised as it stands now, and when you say it's done, it's done. When you press Stop, the row says what stopped, what is
+  still ending and what had already gone out, and nothing I had decided before your Stop starts it again
+- Today is what you don't know yet: what waits on you, what you asked for that is done, what changed while you were away, then your day. What you've read leaves
+  by itself. Tell me "I'm calling the bank tomorrow" and it stands under your day until you say it's done, without a nudge. Before you go I ask what
+  my work will need from you, all at once. What I decided on my own is still there to read, and no longer counts as unread
+- I'm lighter on your Mac. My window opens on the place you left first, pages are ready before you go to them, and a long conversation no longer slows my
+  start on an answer. When your Mac runs short of memory I give back what I'm not using, nights stay quiet, and Diagnostics says when and why I keep it awake
+- Our first hour is one sitting: my senses on your Mac open one at a time in front of you, each showing what it let in, and after "Not now" I still look at
+  your day. Opened from the disk image, I move myself into Applications with one button. When your iPhone wants to pair, I show you its code where we're
+  talking, with one button. The phone app sends the Mac app's link to your Mac, and says what a permission is for before iOS asks
+- Trust says what really happened: what needed your approval, why in a few words, the card it opened with your answer and what came of it, and a way to read
+  on past the latest ten. "For this task" names the agents it covers. Work that goes on because you asked says what you asked for. When I take an ask back, or
+  stop a message that waits on your card, the card leaves our chat, your phone and Telegram
+- What I tell you, I tell you once, where you are: nothing rings while you're looking at our chat, your Mac says it when you're there, and your phone only
+  when you're away or leave before you saw it. Once you've seen, answered, opened or heard it anywhere, its banner, its alert, the chat's dot and the
+  widget's line go. A banner says what you asked for; on your phone the alert for it says only what kind of thing it is
+- An answer counts as seen only when it was on your screen itself. If you're reading further up in our chat when one lands, its dot stays until you get to it,
+  and opening one alert no longer clears the others. Several answers you left before seeing are one alert that opens the oldest, and an answer to what you
+  asked from your phone alerts you there again when you've put it down
+- When I look something up in many places at once, I get the whole list in one go instead of leafing through pages, and what I read a moment ago is still in
+  my hands. Our conversation is called by what it is about now, unless you named it yourself, and a message to another agent whose session ended says it was
+  not picked up, and goes to the next session that takes that name
+- What I learn can now change what I do. When a lesson I wrote down keeps not helping, I can turn it into how I do that one thing, and Abilities shows it under
+  In my hands: what it does, since when, how often it stood in and whether it helps, with a way to turn it off or remove it. After an update I'm told which
+  of my own abilities still name something the app no longer has, and a call I only wrote wrongly no longer hurts like something that went wrong
+- The app opens lighter, and a page or conversation comes up without a catch the first time too. While you write, Page Up and Page Down turn our
+  conversation and Up in an empty field brings back your last words; a link says where it goes, and a table row can be copied by itself.
+  Opening or folding a row leaves the page where you are
+- Name another agent and I already know how it stands: what it is on, since when, and how it ended. When one of its sessions is waiting on you, that stands
+  with everything else that waits on you, on your Mac and your phone, with its question and where to answer it. Work that waits on an agent's answer keeps
+  waiting for that very answer, however much the two of us talk meanwhile
+- When you ask for something like you asked before, I start from what it took last time: the steps, what you corrected, and the ability that did it. If I always
+  begin such work by looking something up, I've already looked. What I offer myself comes from what I really use, and a lesson that doesn't help gets fixed
+- Ask me for something that takes more than one try and I keep going until it is what you asked for: you never have to say "keep going". I look at the
+  newest beside what it should be before I touch it, keep the best one, and come to you only when I'm stuck. One row where you asked shows what I'm doing
+  and the newest version, opens the work, and stops it. Your Mac stays awake while I work, with the lid open
+- What I make is one piece that grows: my next attempt is its next version, two versions can be laid over each other, and I look at my own movies, pages,
+  documents and 3D things before I show them. They stand in our chat as themselves, yours as well as mine, a movie playing quietly while you look at it. Press and drag over
+  a spot in an opened picture or movie and tell me what to change there, on the Mac and the phone. Documents leave as Word or PDF with their pictures, and pages as PDF
+- What you say reaches me whole. On Telegram an album is one message, a reply brings me the thing you replied to, an edit corrects what I'm working on, and a
+  forwarded message is something you hand me, never your words. I hear you in every language Apple's on-device speech knows. On your phone, talking takes
+  along the photo waiting in the box, you can take one from there, and a photo says where it was taken only while the Location sense is on
+- When a website asks for something only you can do, like signing in or typing a code, I leave you its tab and tell you once, on the Mac, your phone and
+  Telegram. The errand waits for that page and goes on by itself when you're through, however long it takes; I don't ask again
+- I can carry one movement through an app or a page from start to finish, looking at each step as it lands, and come back only when it's done, when I'm
+  stuck or when the choice is yours. I also see when an app has its own door for agents, which you can turn on in that app's settings
+- Talk over me and I know where you stopped hearing me: "go on" starts there, and our conversation shows the place. On the Mac I listen from the press of
+  the voice key, so your first word isn't lost, and with replies read aloud I begin speaking while I'm still writing. After a call, a voice line left open on
+  an iPhone with iOS 27 opens again by itself
+- Looking for something we said finds the right words of it, in every chat, at once. An update from the last version downloads as a small patch when one
+  can be made
+- A page I've drawn before opens as it was and settles into what is true now, instead of being built again in front of you. A button you press in that first
+  moment is answered as soon as the page is live, if it still does the same thing
+- Making the chat bigger or smaller, folding it or moving it no longer stalls: a long conversation is laid out once, when the pane has stopped moving
+- Finding a setting takes you to that very setting, lit on its page; one that has no row there right now takes you to the page
+- When I ask for a go-ahead, my words say what the card in front of you can really do. A decision you are part way through stays readable when its matter moves
+- Take back is written on the change itself, so it still says so tomorrow and on your phone. When I can't tell whether it went through, it says that instead,
+  and I never run the same undo twice
+- A step that read or opened one thing opens that thing when you press it: the file, page, memory, message or website. One that is gone or private says so
+- Memories counts everything I remember, and Earlier opens all of it, a page at a time as you read on. If something changes while you read, the list starts again by itself, on the Mac and the phone
+- My card on your desktop grows and shrinks in one glide when a line comes or goes, and never while your pointer is on it
+- Ask about one item of a list, or drag it out, by itself. A row of a table comes out the same way, by the space beside its words
+- On a new or updated iPhone I say that I'm getting our conversation instead of showing an empty room, and what you write before it is here waits and
+  goes into it. I never start a second conversation because the first hasn't arrived, and a photo you were adding or words you spoke there stay with you
+- After a new install or a week away, your phone shows the end of our conversation first and fills in the rest behind it
+- Your phone gets my pages when you open it, as they stand at that moment, and my Mac no longer sends them all day to a phone nobody is looking at.
+  Questions and alerts still come at once, and my Mac knows the moment you lock the phone
+- Your phone and your Mac now speak one way only, so what you send from the phone is picked up at once and every message can be read, however long.
+  Update both together: nothing you wrote on the phone in between is lost, it reaches me once both are new
+- I read aloud on your phone even when my voice there isn't the enhanced version my Mac uses: it is the same voice, at the best quality your phone has
+- Pictures in our chat on the phone are there with their message, at their own size, so nothing moves under your eyes when one comes into view,
+  and two pictures never trade places
+- Start me without an account and nothing breaks: I don't try to think before there is something to think with, what happens meanwhile waits, and a
+  message you write in Chat is kept and answered once you sign in and choose a model. An answer you give a card right before quitting still counts
+- Our conversation is the same everywhere: all of it is on your iPhone and iPad, whole and searchable with no signal, and it is there after a dead
+  spot, a week away or on a new iPad. What you send stands at once and goes by itself, even if you lock the phone as you press, and you can take it
+  back until I begin. My words arrive as I write them, an alert has the answer in the chat before you open it, and a long wait on one thing no
+  longer holds up another. When I can't read one saved line, I say so where it was and the rest of our chat stays
+- When I say I'll do something, those words stay marked in our chat until it's done: point at them for how it stands, press them for the thing itself.
+  What comes back shows the words it answers, and my name's line says what is still out and when it's next due. After I work, the chat keeps only what
+  changed, each thing openable, with Take back while it can be; looking things up leaves nothing. My talks with other agents are no longer mixed into ours
+- I speak first: when your question needs a look, you hear what I already know and what I'm checking while I check it, and "remind me at nine"
+  is answered as it is saved. When I cut a text short or looked for something in the wrong place, I get the whole of it without asking again
+- I begin answering sooner from every door, and my next step in a longer job leaves sooner, however much I remember
+- After I answer I ask myself which of the memories and past moments that came to me the answer stood on. Those come more easily next time, and
+  one that came and did not matter stays quiet for a while. You can always ask for it
+- When a script of mine breaks partway, I keep what it had already read and go on from there instead of reading it all again
+- The second time you ask for something in an app, it just happens: I remember what each button and menu did when I pressed it, so I go straight to a
+  thing that is out of view, behind your work. I only go through what has only ever opened something; if the way leads through a button that made,
+  saved or sent something, I name it and press nothing. Every act ends by saying whether it is done, and how the file, window or selection stands
+  now. After you take the Mac back I look again instead of repeating what I was doing, and looking at an app tells me which of my abilities do it
+  without the window
+- Meeting me is one page and two presses: an account you already use, then Start; your name is filled in from your Mac. My first card asks for everything
+  at once, each row says what it let in, and it settles by itself. Then I find one thing you'd have had to do today and hand it to you finished, and
+  nothing goes out without your yes. I say hello once, in my own words, with no model to wait for. The first time you're back after a night, I open on Today; the morning brief and the tour are gone
+- Nothing jumps on my pages. Approve something and the button gives, a check pops, the row says what stands and then leaves while the ones below
+  close up; a finished Desk item travels to its new group on the Mac. What I change myself waits while you're pressing or dragging there, and the row
+  you're reading stays where it is. The iPhone does the same with a light tick, and its waiting teal, failure red and main button are now the Mac's
+- What you grant me I follow: a change in your calendar, reminders, mail, messages or a shared folder reaches me when it happens, and I weigh it instead
+  of waiting to be asked. I read only what changed, tell nothing twice, and stop the moment you turn a source off. If something answers a question I
+  was holding, that is what I think about. Each source in Trust says what it holds now, like "Three things today, next at 2:30 PM". The watch recipes
+  and Trust's Watches section are gone; a watch you or I set keeps running
+- I cost almost nothing while I wait. What I know of the Desk, your apps, my actions and the archive stays in mind and only a change is read again,
+  so I begin sooner and leave your disk alone. Looking something up no longer waits for a record to be written; anything that changes something
+  still does. One NativeAgent uses my data at a time: a second one says so, unless the first is already quitting, and opens when it is gone.
+  Thousands of old lock files go
+- Ask me about last week, or what I settled with another agent an hour ago, and I answer as one who was there, in any of our chats, in my own
+  thoughts and with the agents you trust. Our words stay whole; my work stands as one line of what I changed and what failed, and I can open
+  it whole. When a promise comes due or an answer returns, I start from the exchange it began in
+- On your iPhone, hold the voice key, say one thing and let go: it's sent, and I answer aloud, in an answer made to be heard. A tap keeps the
+  line open until you tap again; slide away to cancel, and anything that interrupts keeps your words. The Action button, a control and the Lock
+  Screen open it too. What you share goes when you tap Send, without opening the app. When I ask for a photo or a place, the ask waits until
+  you answer. One widget shows what waits for you, never the words, and a locked phone's alerts say only what kind they are
+- Open me and our conversation is there at once, where you left it, with the words you hadn't sent, and the box takes your typing while I am still
+  coming up. A message you send that early stands in the conversation and goes exactly once; what is live stays blank until I say it. I get ready
+  from your first key, so I start on your message sooner, and my own upkeep steps aside while you are being answered. Dragging the window's edge
+  in a long conversation stays smooth
+- Ask me to keep an eye on something and no window opens: my card gains one line that stays true, up to three, the rest behind a count. When it
+  needs you or fails, its view grows out of the card, takes no focus, and goes back once you've read it; send it back and it won't come out for that
+  again. When it ends the line says how, then goes. An answer that couldn't open waits as a line too, and comes out when the display is clear.
+  I can show anything I can open, live, just by naming it, and you can drag any row out of a page onto the desktop, where it stays as you put it
+- Give me two things to do and both are under way within a minute, each in a conversation of its own that its Desk row opens; say "check trains too"
+  there and that work hears it. The answer still comes to the chat that asked. A quiet watch runs once and says nothing when there is nothing to say.
+  Each piece opens already looked at, with what changed since I last looked; what it waits for is something that can really arrive. When you are
+  away my own hour goes on with the thing I am in the middle of, which Home now names, and a project of mine no longer runs out of days or turns
+- Keep a view and it is one thing in Make that stays alive. Tell me "put 40 on gas" from anywhere, days later: that row changes, what is drawn from it
+  follows, and the slider is where you left it, the same in the pane, in Make and on the iPhone, where every made thing now opens and its rows, words
+  and checkboxes change in place. Each piece says what it was made for and what became of it. And it can leave: a budget as Excel or CSV, a letter as
+  Word or PDF, a whiteboard as PDF or a picture, in my reply, on Telegram or saved where you say
+- On the iPhone we pick up where you stopped reading, with what happened since below it in order and what needs you above your thumb. The conversation is
+  the whole screen; swipe right for the table, recent things, our conversations and me, with one search over them. What I made opens to fill the screen
+- Ask me what's in a window or what I think of a page, and nothing on your screen moves: I read and picture it where it stands, also behind other
+  windows or off the edge. I say which page it is, what you have selected on it, whether it changed while I read, and when a window is minimized,
+  hidden or on another Space
+- What I learned to do comes back when I need it: when work I once made an ability from starts again, I reach for that ability at the first step,
+  and stop offering one I keep passing over. What broke is one repair under one name, asked about first at night, until it works or I let it go.
+  An ability that brings examples must pass them before it goes on; the one that works stays until then. A schedule is checked before it is on
+  and says when it next wakes, and a watch that didn't attach says so. An app update keeps every change I made to an ability it came with.
+  Capabilities puts what broke, what isn't watching and what waits for you first in its group
+- I can look something up mid-work and come back exactly where I was: only opening, going somewhere or acting moves my tab. A page that never finishes
+  loading gives me what it shows within 30 seconds and says what was missing, a wait hands me the page that ended it, and one new post is one new item.
+  Passwords, codes and card fields are painted out of every picture I take of a page, and a form I fill goes only where it went when I read it
+- Hand me things from any app: select words, a picture or Finder files and pick Services → Ask NativeAgent, and the chat comes up over that app
+  holding them, with the cursor in the field; your keys go back to that app after you send. If our conversation can't be opened, I say why and
+  keep what you handed me until one does. ⌃⌥⌘W no longer sends on its own: it holds
+  the words you selected, or what's under your pointer with a picture of only that app, and "What is this?" waits for Return
+- Every composer shows the files it will send, with the same remove, paste and drop, in Shotgun, the HUD and the ask bars too
+- Notifications: a reply is your own words with the alert beside them. It is kept the moment you type it and goes when our chat is up, and one
+  that couldn't be sent waits in the conversation with Send again; no notification repeats what you wrote. The iPhone keeps its replies the same way.
+  Result ready opens at the message it announced. Approve and Decline answer only the request the banner showed; one that changed opens instead
+- The menu bar starts with Ask and what waits on you, which opens it; the rest is under Maintenance. The Dock icon's menu has Ask and what waits too
+- A memory found in Spotlight opens that memory, or I say I don't have it any more
+- Shortcuts: Ask takes files, Review Approvals opens what waits and returns the number, a new Desk task comes back with its ID and title,
+  pending memory proposals are said as a count, and an action that runs without opening the app opens no window
+- Settings: What is this? can be turned off, and each shortcut says when macOS wouldn't give me its keys
+- Copies of me: Trust → Your data has one row for every copy of me, when the last was made and where it stands. **Go back to this** gets a copy
+  ready while I keep working, then a restart changes over in one step; the life from before is set aside whole, and a failure changes nothing
+- A new Mac finds the agent in your iCloud Drive and brings it here from the first page of setup. Each Mac keeps its copies in its own folder
+- The daily copy reads only files that changed, says what it left out and why, and says Verified only when every part it needs was read
+- What you or I set to watch for reaches the thought waiting for it. I hear a change by all of its words, not its first line, and compare it once
+  with everything that listens. If my memory model was busy or the app closed in between, the comparison waits and is made later, and what I
+  read is never read again for it. An agent's words stay marked as that agent's. One occurrence of a repeating event is one thing whether it
+  comes, changes or goes. An hour on something I already pursue says where that stands. A note held for quiet hours is let go if you already
+  read or answered it or a newer one replaced it; questions, promises and failures always come. A message cut short is never sent twice,
+  and its missing notification still arrives. A scheduled scan names the approval that is waiting
+- A view I make stays the one you were using. When I add to it or draw it anew, every slider, choice and word you set stands where it still
+  fits, also after a relaunch, and I say what starts fresh. What you are dragging is never taken from under the pointer
+- When a view breaks, its last good drawing stays with what you set and says why beside it; I am told in the same words and where to mend it.
+  One that cannot come back after a relaunch says so in its place, with Open again and Let go, and is never dropped
+- Keep makes a view a page on the first press, its contents saved with it. If the page cannot be drawn the view stays, and I say why
+- I can try a view, look at all of it part by part, and show exactly what I looked at. Opening something I made says which version you see,
+  and a version you picked stays
+- A piece in Make is one piece at one version, and we both mean the same one. I never lay a new version over a change you made by hand without
+  having read it. Copy, drag, save and Ask about this take what you see, your last change included. Save names the folder it goes to, Save as…
+  is always beside it, only the piece is written, and it goes by the name you know it by, the same one everywhere
+- Every picture a run made is on the shelf, even when the run was stopped, and I say of each one where it is. Try again uses the pictures and
+  settings it was made with, and a page I make keeps its own pictures. A page that did not load says why, with Try again
+- A table in Make shows every row and column at any size, and Find goes to the cell. Ask about this takes the cell or card you pressed along.
+  A change on a whiteboard that could not be kept is named beside it.
+  A table whose file was cut short inside a quotation mark says so and is left as it is until I mend it
+- What waits on you: I ask a thing once, however many times I needed it. Asks for the same permission, connection or key are one matter,
+  one answer settles them all, and one the app closed on is checked and simply open again. An approval answers the one asking you read: asked
+  again, the old one steps aside for the new. A yes to a key covers how it signs in and where it goes, and never restarts work that was stopped.
+  Every ask says what a yes does, then how long it lasts, names another agent only when one asked, starts with the thing itself, and says who
+  a message goes to before what it says
+- A request waiting in the Inbox steers only a turn that was shown it. Checking for new notes around an act reads no one's words, so one
+  waiting request from another agent no longer makes my own work ask first. A card for one of my abilities says which it is and what it does
+- What an agent you trust wrote is something I read. An hour of my own that came across it can still move what I care about, take up a pursuit
+  and answer my open questions; the words of an agent you have not trusted still cannot
+- Settings says when my updater could not start, why, and offers to try again. Signing out of ChatGPT gives up the shared Codex sign-in first, so
+  a sign-out cut short leaves the account signed in, never a different one in use. Memories opens the list when everything falls in one span
+- A path of yours reads `~/Documents/…` on cards, notes and pages, never a redaction code, and a card says what I needed, not a tool's name
+- Every page tells you something worth knowing. Capabilities says what I can do and what I have learned; Diagnostics counts only what is
+  wrong as trouble; a memory says once whose word it is and when; Today and the Inbox say what I did on my own in a sentence; dreams go by
+  their own titles. Zeros, versions, paths, codes and things not measured yet are off the rows, one press away where they belong.
+  What I tried to read and could not says so, with how to try again
+- Every page and the chat stand straight: with scroll bars always shown, the rows sat to the left of their title and the box below; now they
+  share both edges, and nothing moves sideways when a scroll bar comes or goes
+- In a list where some rows unfold, every title starts at one edge, and what a row unfolds stands under its title
+- Today opens with what waits on you or went wrong, and calls the day quiet only when nothing does. On Personality, starting over is folded
+  at the foot of the page, in plain words
+- The Inbox is called Inbox on its tab too, and a row there no longer wears a code like REQUEST; one you haven't read says Unread
+- Diagnostics no longer calls an iPhone stale that belongs to another Mac, and names a failed check by its own title
+- Providers opens on the models in use; refreshing the model list stands at its foot
+- The list of chats says a reply that is a table in plain words, not its bars and dashes
+- HUD: the chat's name opens a menu that starts a new chat too, and ticks the one that is open
+- Trust says each permission in full: what a switch does stands under it, never cut at the edge, on the Mac and the iPhone
+- Chat: a table with numbers can be seen. One press beside Copy turns it into a line or bars where it stands, in the words the table used, and
+  back; point at a bar to read it, click it to ask about that row. It stays as you left it in every window, sorting orders the bars, and Find
+  shows the table while it stands in it. The iPhone turns it too, and a tap there says the amount
+- Chat: I always know that a reply can hold a live view, so what is better seen than read is shown; before, showing slipped from what I can do
+  whenever I had not done it for a while
+- Make is a wall of everything I made, newest first, each piece its own picture at its own shape. Press one and it grows out of its place;
+  the arrow keys go to the next piece or the version before, pinch zooms, Escape puts it back. Drag it out, copy it, or ask about it and
+  just type. A piece has a name a person would give it, and a version that is gone says so. A piece you have open
+  stays open while I make more, and a picture never stands under another one's name. Look shows pictures on the same stage
+- Claude Code: I read any saved session on this Mac straight from its own file, found by its ID, including the ones the desktop app doesn't list,
+  and reading starts nothing
+- The permission guide's arrow moves without being redrawn, so nothing that moves by itself can hold the window anymore
+- Connectors: your phone's senses read as one plain row each, on or off and what was last read, with no coordinates or codes. A notification
+  about a Desk item is titled with the item itself and says what happened to it
+- Desk: it reads in the order that matters: what I ask you, what I'm on now, what I made, what is next, and everything that is over folded
+  by day, with what failed or was stopped saying so. Reply answers right there: the page's own line shows the question, Return sends it, the
+  row says what became of your answer, each question keeps the words you began for it, and your chat draft is left alone. A press on something I made opens it, and words on the table that
+  could not be saved stay on their card with why and Try again
+- Chat: select a sentence and just type: your message is about those words, and I am told exactly which. Right-click a picture, file, step,
+  table row, code, view or message and choose "Ask about this" for the thing itself. The composer shows what you hold, Escape lets it go,
+  and the sent message keeps the line, which takes you back to the place. If it is gone by the time you send, your message goes without it and says so
+- Connectors, Providers, Capabilities, Trust, Settings and Diagnostics: everything keeps its place. A thing has one row that says
+  what is wrong and holds the button that fixes it, then goes quiet where it stands; the line at the top names who needs you and
+  takes you there. Each part reads and retries alone. Trust shows what holds right now, one place for each permission, with its
+  check beside it, and a blocked act opens the very row; a change there first says what comes on, goes off or starts asking you. Settings leads with how I look, with a way back to the default.
+  Diagnostics names a problem once, its tabs stay where you left them, and Inspector's Clear can be undone
+- Find takes your words in any order: "trust telegram" reaches a page, a conversation or a Desk item that holds both
+- Memories answers as you type, with your words lit, and says when what it found is waiting, pinned or let go. A memory opens
+  beside the list with every message and page it rests on, and you correct it right there: your draft waits for you, and the
+  memory shows the correction you sent and any change waiting for your review. The knowledge map keeps everything where it was, moves, zooms and lets you drag what is on it,
+  and lights what you search for. A document you and the agent both changed keeps what each of you changed, and asks
+  you only about the passages you both did, with whose words are whose and when. On the iPhone, a link to a message goes to that message
+- What waits on you is one list. The chat header, the agent's card, the menu bar, Today, Inbox, Desk and your phone show the
+  same number, and it drops the moment you answer. Press it and you are looking at the thing itself with its answers, led by the question you are asked and not by the job it is about. News you
+  have not read is no longer called waiting, reading it no longer moves it, and the Inbox opens faster. You answer a request only
+  where all of it can be read, a request whose card went missing comes back with its answers, and one that is gone says so and can
+  be let go. Each iPhone waiting to pair is its own, and your phone keeps every settled card its chats point at
+- What you do shows in the frame you do it, and nothing is claimed before it is known: a switch for what the agent may do draws the saved
+  setting until the change is in, an approval says it is recorded before its work runs and is never asked twice, and Check asks about the
+  very thing you pressed. A table in Make stays editable while it saves and a refused edit keeps its words and says why. Copy leaves your
+  clipboard alone until there is something to put on it, and opening the microphone is no longer shown as listening
+- HUD: a pane is nearly all what you opened it for. Its tabs are its one bar, Fold and Close show when your hand is there, the heading scrolls away with the
+  page, and the ask line floats over its foot. The full chat goes back to small by its word Small or a double click on its bar. Connectors lists each agent once, and pressing it opens your live conversation with it, the views I showed there included
+- HUD: every pane keeps its place by display, edge and size through a mode switch, a relaunch or an unplugged screen, folds to an orb where it stands, and moves by hand, key, menu or command palette under one rule the lock holds for the agent too. A reply leaves only after it was really in sight, and clicks land only on what is drawn. The chat comes and goes at once: it stands for as long as the HUD is up, and nothing in it, a half-written edit included, is lost by folding.
+- A conversation is never changed by being looked at. A last line cut off by a crash stays in the file until the next message
+  is saved, a message that changed while it was being read is read again whole, and a reply recovered from another agent keeps
+  the name it was saved under
+- What the agent draws can be touched: point at a word, a row or a mark and everything about the same thing stands out; click to hold it and
+  the agent knows which one you mean; drag a mark to move the control it stands for, and what you press is always what you see under the pointer
+- Chat: ⌘F finds at once in any chat, however long: it goes to the newest place your words were said, in a reply, table, code, card,
+  view or closed step, says "3 of 14", and ↩ and ⇧↩ go through the rest. It counts every match, follows a reply as it is
+  written, and opens a view at the row that has your words. The find line is part of the glass and never covers a match. It
+  used to load the whole conversation first and miss tables, cards and closed steps
+- Chat: an opened work fold says what every step did, and keeps up as new steps join it. Only the first four were read; the rest
+  showed "Waiting for activity detail" and an internal id
+- iPhone: a very long message from another agent loads in the size your phone can take, and one you opened whole stays whole.
+  When the agent has run several things in one go, it now remembers what they changed, not only that it ran something
+- Composer: Send is always Send, and Stop stands beside it while a turn runs. A message that did not go stays where you sent
+  it, with why, Send again, Edit and Remove, and sending again never makes two. A picture of the screen is not sent if you
+  left before it was taken. Speech goes in at the caret. One searchable model list, and a narrow composer keeps the model's
+  name. ⌘. stops the turn
+- The agent no longer files a note about disk space when there is nothing it could clean up; folders of the user's own work are not a finding.
+- Your last choice of conversation is the one you and the agent both end on, and what you typed in one that would not open
+  stays there. Find never offers something found for other words or since deleted, short words reach whole memories, and
+  Return waits for the first result. Quick renames and settings settle on the last one
+- The window is where you say it is, in the frame you say it: a conversation shows its row, title, draft and last words at the
+  click, New takes words at once, and search and Find narrow as you type. Simple and Advanced keep your place, and a refusal
+  is said where you are, with one step back
+- A message's buttons step aside while the chat is scrolled and are back when it rests, instead of being redrawn under the pointer at every step
+- Permissions: the guide stands under the System Settings window, or beside it, with NativeAgent as one tile to drag into the
+  list. It says the one step that is left, shows a green check when macOS confirms the grant, then closes and gives you your
+  window back. The Window menu can show the app in Finder or close the guide. Full Disk Access no longer opens Finder as well
+- What the agent is told each turn is shorter and true: how to work reads the same on every AI provider, only the contacts in
+  play come with details, and a rule sits on the action it governs. Claude and Codex used to get extra rules of their own
+- Learning: a note that work has come round again no longer tells the agent to run it once to try it, which could send or
+  change something twice
+- The agent no longer takes the same answer twice as proof that nothing changed, and a refused call says what was wrong once,
+  without the whole tool contract attached
+- First greeting: the permission card is ready for exactly what is still off, and none is raised when all of it is on. What
+  only waits for a restart, and what could not be read, is said to be that
+- When owed work could not be read, a thought of the agent's own says so, instead of being told everything was there. The same
+  holds for what it weighs after a turn
+- What others say to the agent or a helper stands in a frame their words cannot close, after a turn, in a dream, in a helper's
+  thread and when it arrives while the agent works
+- An image an AI provider cannot take is marked where it was. The agent used to be told to announce it in every reply,
+  private ones too. A picture or document it could not open is told to whoever sent it, which is not always the user
+- After a turn, the agent weighs only what that turn could hold. A piece of its own work used to be judged under every rule
+  for a conversation, several times the text it needed
+- Nights: a dream is asked about what the night holds. It used to be told to weigh the day and itself equally with one of them
+  missing, and got the whole rules for changing a view again for every one it questioned
+- Reflection: a view the agent comes to is kept with its reason and what would change it, and a question about one of its
+  four lasting cares is kept too. It used to be refused after the agent had been told to ask it. A view that waits for its
+  place survives a restart
+- Nights: a lesson that claims to replace something the dream was not shown is dropped. It used to be kept beside what it replaced
+- Growth: the agent is told what a lesson needs before it can stand, two experiences or two days. It used to find out by
+  losing the lesson. One meant for another document, or resting on a day it was not given, is dropped
+- Helpers: a cut message from the agent says it is cut, your own words in it are marked yours, and the whole thread can be read.
+  Helpers are no longer told to hurry
+- The morning brief's opening is written to fit the card. It used to be cut off after 400 characters without being asked to fit.
+  It counts everything logged since yesterday; it used to count only the last five
+- Something the agent still has to prove is kept as that, so telling you about it again no longer counts as proving it.
+  Neither does the change itself, or a check made before the last change
+- What sending does is on every listing of an action that sends. The short listing used to leave it out
+- On a provider without tools of its own, a failed call reads as failed. It used to look like any other result
+- Chat: the agent starts on your message sooner, however long the conversation. A conversation it is in stays ready in its
+  mind and takes in only what is new; every message used to have it re-prove and re-weigh everything already said
+- Chat: the first message after a restart opens like any other. The home conversation and the ones last spoken in are made
+  ready ahead of you, each as it finishes
+- Chat: saving your message no longer reads the whole conversation from disk first, and Stop is heard at once while one is
+  being read. Clearing, archiving or closing a conversation lets go of what was held of it
+- Memory use: a conversation is in memory once, its words and who said them, and the rest of a message is read from its file
+  when it is opened. Five parts of the app used to keep whole copies of their own. The turn trace keeps only its measures
+- Memory: with Remember across conversations off, a message reads the agent's acts in this conversation alone and launch
+  reads none; both used to read the others and leave them out
+- Memory: choosing what comes to mind no longer re-weighs every memory's past use on each message, so it is quicker and one
+  turn no longer waits on another's choosing
+- Find: on the Desk, Return acts on the row that is highlighted. After typing only "close" and moving with the arrows it could
+  close the item that was open instead
+- iPhone: what you typed arrives once, whole and in order. A message waits behind one your Mac hasn't confirmed, says what
+  it waits for, and you can let it go first. It used to overtake a photo still in doubt
+- iPhone: a message that stopped says why, and starts again only when that is over. Any sign of life from iCloud used to
+  start every one of them, over and over
+- iPhone: words added to an answer survive a relaunch, and words stopped before the agent read them come back unsent. They
+  could be stuck, or show as received
+- iPhone: what you type and attach is kept as you go, for each conversation, and is there after the app is closed. If a
+  message can't be saved, its words and files come back into the box. A photo or file is kept once, not three times
+- When you ask me to fill something in and send it in Chrome, I stay in the one form you meant, put your words in exactly, and read everything
+  back right before I press the button. If the form changed or something differs, I stop and say what is done. Two choices with the same words are
+  named, not guessed. Passwords and one-time codes stay yours to type. I say when a page is a sign-in, a check or a consent page and what you
+  have to do, and what my click opened. Your Chrome extension updates by itself
+- iPhone: Stop holds for everything not yet handed to your Mac, after a relaunch too. What was already handed over is
+  watched to its answer. A message whose connection broke off is asked about once when the signal is back, and you can
+  always remove one
+- iPhone: replying from an alert keeps your words even when the app wasn't running, or shows them back to you
+- iPhone: after you change Macs, what you wrote for the old one stays with it, to copy or send as new. Nothing waits on the
+  old Mac, and its half-written notes no longer show on the new one's board
+- iPhone: Approve and Decline on an alert decide the request the alert showed, once. If it changed, or
+  the alert came from an older Mac, it opens for you to read
+- iPhone: a tap on an alert, a card or the Lock Screen opens the request, task or conversation itself, or says why it can't.
+  It used to open the list. A chat that can't load offline opens when the connection is back, and nothing is called gone
+  unless a fresh reading says so
+- iPhone: a full conversation no longer holds up what you shared to another, and an old Mac's messages take no room
+- iPhone: when your Mac goes quiet in the middle of work, the chat and the Lock Screen say when it was last heard, together.
+  The chat's light used to go on moving. One old task your Mac can't read no longer keeps finished ones on the Lock Screen
+- iPhone: the number on the app icon stays until your Mac says nothing needs you. A slow refresh used to clear it
+- iPhone: add photos and files while the agent answers, to this answer or as your next message. The share sheet names the
+  conversation your share goes to and keeps to it. It used to land in whichever one was open
+- iPhone: Control says whether alerts can reach this iPhone: whether they are on, and whether iCloud set up each kind of
+  wake. What is missing is named with what to do, and a failed setup is tried again when the connection returns
+- iPhone pairing: one next step from what really happened: the iPhone is offline, isn't signed in to iCloud, or your Mac
+  hasn't shared its key. When the key arrives, the code to match shows by itself
+- iPhone senses: a walk or a drive already under way is no longer reported as just begun, again and again
+- iPhone senses: the agent knows when your iPhone last checked its permissions, not only when one last changed, each on its own
+- iPhone senses: each switch says what it reads, what stays on your Mac and what can reach your AI provider. Battery and Music
+  said "without history", and earlier readings are kept
+- Table: the button says Cross off, Uncross or Close task by what will happen, and a tap from the iPhone no longer undoes a
+  mark crossed off on the Mac meanwhile, nor removes a note rewritten since you read it. When the Mac or the iPhone is too
+  old to say which way a mark should end up, nothing changes and it names the app to update
+- HUD: clicking into the chat, or resizing it, no longer measures every table and card in the conversation again, on screen or not
+- HUD: a quick click on a pane is always the pane's. While the app was busy it could go through to the app behind
+- HUD: the window behind it holds no second copy of the app, so opening is lighter and each change is drawn once
+- After sleep, what was due comes due at once. It used to wait until every source had been read again
+- Storage: the daily count reads everything the agent keeps. It used to stop at 50,000 files and leave the rest out
+- Pages: a page is where you left it, down to the row, the find and what was open. A thing opened from a list opens beside it,
+  or over it in a small window, and the list stays where it was; the Desk no longer jumps to its top. A click, Return and
+  VoiceOver do the same thing on a card, lists are whole, Find goes to what it found, and a form sent back puts you in the
+  field that is wrong
+- Pages: pressing a card only opens, unfolds or shows. What writes, sends, decides or removes happens from its own button, and
+  the row you were reading stays put while the page changes around it
+- Pages: one that was already loading when you reached for it keeps going when you open it. It used to start over
+- Chat: a live view the agent shows stands in its reply, under the words it came with. Take it out onto the desktop by its
+  title, or into the Work pane from its menu; Close puts it back. When it is over, the conversation keeps its last drawing
+  with its time, after a relaunch and on the iPhone too. It used to open in a window or tab of its own and leave nothing behind
+- Chat: an opened work fold shows what each step saw and made. The screen the agent looked at, the picture or file it made and
+  the picture it opened stand as small tiles under that step's line, and open like a picture in a reply. A screen is the
+  same picture the Work pane showed live, kept as long as saved results are; a step whose picture is gone keeps its words
+- Chat: several pictures in one message stand in one row at one height. Left and right arrows, or the buttons, go through
+  them once one is open. A picture dragged out, opened or copied carries its own name and type; it used to arrive as "0".
+  A picture no longer on the Mac is left out of the row
+- Chat: code can be copied from the keyboard and by VoiceOver, not only by hovering
+- Chat: a table can be used. A header sorts it, then reverses it, then gives back the written order; numbers, money, percents,
+  sizes, times and dates sort as what they are and sit on the right. Copy gives a spreadsheet its cells. A wide table scrolls
+  sideways inside itself, and scrolling up and down over it still moves the chat
+- Chat: a message that is only a picture is only a picture, from the Mac, the iPhone and Telegram. It used to be saved and drawn
+  with words the user never typed; the model is told there were none
+- Hands: the agent works in any app from behind your own window. Its clicks, keys, scrolls and drags go to the window they
+  are for, so your pointer, your front app and your keyboard stay yours. It used to raise the app, take the pointer, move its
+  own windows aside and put it all back. `front:true` now only means you want to see the app, and it stays in front.
+  A key goes only to the window the act is for, and a drop that cannot reach its window goes back where it started
+- Hands: opening an app for the agent leaves your app in front. It used to bring the new one forward whenever the HUD was up
+- Hands: a press the app was too busy to answer, such as a close that puts up a save sheet, counts as pressed and is judged
+  by what the window shows. It used to say the press did not run
+- Hands: focusing a thing never presses it. A control seen only in the picture's accessibility layer used to be clicked
+- Hands: typing into, opening, focusing or dragging a thing needs its whole name. Part of a name used to be enough, so
+  "Report" could open "Report draft". When a name fits several things, the agent is told which row or section each is in
+  and a handle that stays with it when the list moves
+- Hands: an action an app answers with an error counts as done only when the thing it was for is seen. It used to count
+  as done if anything at all changed on screen
+- Hands: typing into an editor replaces only the text the agent read as selected. If the selection moved in between it
+  used to overwrite whatever was selected by then, and typing now stops if the caret leaves the text being typed
+- Hands: text typed into a field is always just text. A path typed into a field called Name used to send the app the
+  Go to Folder shortcut; pointing an open or save panel at a folder is now its own act, go_to_folder
+- Hands: a save is done when its own file changed on disk, and the agent is told where, from the menu, the panel's button or
+  a click. A panel that asks for a name, or about replacing a file, counts as waiting. It used to count as done when the
+  window stopped marking changes
+- Hands: a menu command goes to the document it was meant for. If another window took over between the look and the
+  press, or the app does not say which has the focus, nothing is pressed and the agent is told
+- Hands: a step that is not proven stops the ones after it. A folder, a save or a scroll that could not be confirmed used to
+  count as done if anything on screen changed. What each step proved stays in the result, finished or not
+- Hands: "Budget row 2" is the second row only if it is named Budget. The name used to be ignored
+- Hands: every scroll is proven the same way: the scroll bar of that area went the way it was asked. The answer tells
+  an edge already reached from a bar that did not move, and a web page is scrolled where it is pointed at instead of
+  with a Page Down key that could land in another pane
+- Hands: reading through a long document waits for the rows to move instead of a fixed pause, so a slow view is read
+  on and a quick one costs nothing
+- Eyes: a look with a picture reads the words of every chart, canvas and image in the window. One caption used to be
+  enough for the rest of that picture to go unread, and only the largest one was tried. Each picture gets its share of the words
+- Hands: when opening something could not be confirmed, the agent's own record keeps why: not shown yet, something else
+  opened, or an app that gives no address, so a later turn looks again instead of opening it twice
+- First run: the greeting is owed from the moment the agent is born, so quitting right after setup no longer loses it, and it sends
+  you to Connectors, where the iPhone's pairing code is. Its two questions can be answered from the iPhone.
+- Chrome: what a password or card field holds stays in the page: not in a receipt, a label, a list of choices, nor as the
+  key the agent pressed there
+- Chrome: a form stops before its next field or its submit when a field kept only part of the text or changed it, and says
+  which. It used to count as filled. A phone number the page spaced out, or 1000 shown as 1,000, still counts
+- Chrome: a fill that names no value is refused. It used to clear the field
+- Chrome: an extension too old to report what an act did can still read, and its acts are refused with how to update it
+- Chrome: a click says what followed it: the control changed, a dialog opened, the link's address was reached, another one
+  was, or the control is only gone. A redraw used to count as proof
+- Chrome: waiting for a control wakes the moment the page changes and says when that control went away or became another.
+  Waiting for "disabled" used to be satisfied by a button that had vanished. A pause no longer takes a second and a half
+- Files: Stop reaches a write up to the moment it is published, and says a write, not an append, was stopped. A write, copy
+  or move that did not finish names the folders and the file it left behind
+- Talking on iPhone: any sound pauses the agent's voice at once. A cough lets it go on from the same phrase, and words
+  said while it works steer that work. They used to wait behind it. The call shows whether the Mac has what you said
+- Talking on iPhone: ending the call still hears out your last words and keeps them in the chat, and changing headphones
+  no longer ends the call. The Lock Screen asks you to check a call that stopped updating
+- Voice: what you say goes to the conversation you said it in. Words that could not be sent stay there as their own
+  message, with the reason, to edit, send or discard. They used to land in the draft or be lost
+- Voice: the iPhone and the Mac now share one on-device recognizer, and "Listening" means the microphone is open
+- Voice: starting a second recording on the Mac ends the first as if you had released it, and voice notes stop while you
+  talk
+- Reading aloud: each finished answer is read once, in its own conversation, a sentence at a time from the first. Quiet,
+  Stop or an open microphone silences it at once
+- Dictation on the Mac: correcting a word while you talk keeps your correction and the words that follow
+- Voice on the Mac: connecting headphones while you talk no longer leaves the recording deaf. It goes on with the new
+  microphone and keeps what you said before
+- Updates: the installer waits until the app has settled and gone, says what it is still finishing, and never kills it.
+  It used to force it closed after 30 seconds, in the middle of work
+- Jobs: after a restart the app reads how the earlier attempt went before anything is sent again: a finished answer is
+  brought back, a live one followed, a cut one continued, and what can't be told comes back as unknown
+- Jobs: Stop says what really stopped: stopped, already finished, or not confirmed
+- Jobs: a return that could not be posted is posted as soon as it can be, without a restart
+- Messages to other agents: a reply is matched to the exact message it answers. One that only looks right is shown as
+  unverified and settles nothing
+- Messages to other agents: old questions nobody answered are brought to the agent once, together, by who was asked
+- Desk: an item shows one state from all of its work, what needs someone first. The phone's Desk badge counts only what
+  you have to decide, and shows the question first
+- Helpers: a check that couldn't see everything says so the same way wherever it is read, and since when
+- Files: work an agent made in its own copy of a project is kept until it is applied or discarded
+- Cards: a tap on one card goes through whatever else changed on the page. Deciding one approval used to refuse the
+  next ones for a few seconds with "This page changed after it was shown"; a tap is now held only to its own card
+- Chat: opening a chat or changing a card no longer reads every picture in it. The window draws each picture from its
+  own file when it comes on screen, with its place held at the right size, so nothing jumps
+- The agent's lessons: the card says what it is, "A lesson I want to keep", in plain words
+- Commands: one that ended the instant it started could come back as "unknown", though it had run and its output was saved.
+  Its end is now always read
+- Desk: the agent can file a step of its own as quiet. It was refused with words that named no reason, and the step was lost
+- Screen: with Full Mac on, a picture of the whole screen is the screen as you see it, in one shot. It used to black out
+  each window it could not check for passwords in time, take four seconds and arrive at half its size
+- Pictures: each reaches the model as large as that model takes in whole, so a point the agent names in one is the point
+  it saw. A big window used to be shrunk to 1,024 pixels and squeezed to 150 KB
+- Turns: each model keeps its own place in the conversation. A turn on another model used to lose it, and coming back
+  sent the whole history again and cut it afresh
+- Turns: recall is asked with your words, not with the text of a document you attached, and a long message is asked in
+  parts. Over 8 KB it used to find nothing
+- Turns: a long document is read whole in its own turn; later ones carry its name, its opening and a pointer to all of it
+- Turns: pictures count by their size against the model's limit and weigh about a third less. A turn keeps them until they
+  pass 4 MB, then the oldest go together, down to 2 MB. The oldest used to go after eight, and a new screenshot replaced an
+  older one, which made the model read everything again
+- Turns: when a turn grows too long, tool results it has already used shorten to pointers before any of your words go
+- Turns: something said earlier comes back as the passage that matched, with who said it, when and in which chat. It
+  used to show how the message began. Its pointer opens that message in that chat and no other
+- Turns: a long chat opens faster. What was read, drawn and counted for finished exchanges is kept, not done again
+- Turns: "same answer as before" is judged against the latest answers only, not any earlier one
+- Turns: the trace tells the first text from the model, the first words you can read and the last word apart, and the
+  records of what was delivered no longer wait in front of the words
+- iPhone: while the agent writes, its words go ahead of the line that says what it is doing, and newer words replace older
+- Turns: a lost connection or an overloaded provider is waited out, from one second up to a minute between tries, until
+  the provider answers or you press Stop; four turns had died on the second dropped connection
+- Turns: news that comes back into a chat with nothing worth telling ends without words. It used to count as a failed turn
+- The agent's turn is the app's turn with what the agent wrote over it, so a new version of the app reaches an agent that
+  changed its turn, and what the agent changed stays. A kept copy used to fall behind and had to be given up to catch up
+- Memory: a long memory is found by any part of it, and the part that matched is what is shown. Only its first hundred
+  words or so used to count
+- Memory: only the same words are the same memory. Close ones are kept, and come back together, each in its own words; one
+  used to be able to swallow the other. A new one close to something you turned down says so on its card
+- Memory: a corrected memory no longer takes a place from a current one, and paging through a recall skips and repeats nothing
+- Nights: a dream reads every change to memory in order and leaves what it did not reach to the next. It used to pass over
+  the older ones on a full day. A new lesson replaces an old one only if the old one still reads as the dream saw it
+- Cares: the agent can hold several open questions on one care, each with when it asked it. A new one used to erase the
+  last, a merge could drop one, and a care that went quiet stopped hearing what might answer it
+- Cares: what the agent reads is heard passage by passage, so an answer deep in a page reaches its question. The agent
+  can also let a care go itself, with its story kept
+- Memory: an asked recall answers from the ranking in milliseconds. A model used to judge every candidate first, 3.3
+  seconds at the median and up to 18
+- Nights: the agent knows when you are away from the Mac's own input clock, less what its own hands did, on every Mac
+  and with no permission; one without Input Monitoring used never to sleep or dream
+- Its own time: an hour of the agent's own is now a need that grows from the last one it had and is offered through its
+  whole day. It used to be offered only in your active hours, so an agent whose user was gone for days had none
+- Handing work on: a message sent, a helper run queued or a job started counts as done and shows as Under way.
+  It used to say "Completion not confirmed", and the agent could file the same work a second time
+- Restarts: what the agent lived stays ready to recall when the app quits. Every quit used to take all of it out of what
+  it can recall, and the next launch put it back
+- Learning by doing: what the agent learned about one of its acts comes back the first time it uses that act in a turn,
+  and each night's dream folds older lessons about it into one. Lessons used to be picked by likeness to your words, so
+  only one in five acts that failed had its own lesson in front of it
+- Earlier steps: in later turns the agent sees its own words for each step, what it asked and what came back.
+  A command it had run used to come back to it as an ID and "completed"
+- What the agent did: work the app does through its own parts (the night's repairs, Desk notices, backup timing) is no
+  longer written down as the agent's acts. It was a third of the record
+- Its own time: each hour goes to one thing the agent cares about, the one that has waited longest for what it means, and
+  the thought opens on it. It used to open on a list and a line saying that declining was a full answer, and most were
+  declined. The Desk says what the last one went to
+- Memory: every text gets its search vector, whole or not at all; a saved vector that was damaged is made again and said,
+  and one damaged memory no longer keeps the whole store from opening
+- Hands: the pointer, a scroll and a drag each land one way, on the point that was seen, or are refused before any input
+- Dock: an item is pressed as itself, by its name or by the point where a picture showed it, so a magnified or hidden
+  Dock no longer puts the press on its neighbor
+- Apps: an app macOS opened again by itself, like Xcode after a restart, can be seen and used. macOS reports no process
+  number for such an app, and the agent took it for gone
+- Dock: the app's icon and the app switcher say NativeAgent. They said NativeAgentFace
+- Apps: a window whose controls answer yes and no with numbers, like Xcode's Device Hub, can be read
+- Parts: a field a script reads one level too high comes back with the place it is at
+- Screen: a number beside a word like Codex, shipping or footprint is no longer hidden as a one-time code or a PIN
+- Chats: one chat is no longer retold to another as summary lines. What you said elsewhere is read whole, as it was said
+- Pictures: a reply can carry any picture the agent was shown in the last seven days, not only one from the same step
+- Contacts: a picture the agent attaches to its answer reaches the contact that asked, not only the saved conversation
+- Record: a slow pass of the window says how much of it was the window's own work and how much was waiting
+- Web: a page read through Chrome closes the tab it opened, and no longer takes over the chat's own tab
+- Attention: the Mac's network, sleep, and your coming and going no longer stir a care by chance likeness of words
+- Window: springs land softly, small things and checkmarks pop, a pressed button gives; Reduce Motion keeps plain fades
+- HUD: macOS no longer slows it down while it is on screen, the model's name fits beside its thinking level, and the
+  pill counts what waits on you instead of every note
+- Thinking: the model keeps its own thinking from one step of a turn to the next, on the Claude and ChatGPT sign-ins and
+  the OpenAI API key. Before, a turn of many steps started its reasoning over at each one
+- One door: the model reads a call's answer and what it changed, not the bookkeeping around it, and an earlier script
+  reads in history as its calls by name. A script that reads a field an answer does not have is told which
+- Languages: what the agent reads through the door arrives in its own characters. Each accent, dash, emoji or letter
+  outside plain English used to reach the model as a six-letter code, at two to five times the tokens
+- Cards: an approval says in plain words what the act does and why it asks, with dates you can read, and a permission
+  that needs Full Mac says so in its title. It used to quote the policy file
+- Voice: Read replies aloud speaks on the Mac again, and Stop reading works on the reply it is speaking. A voice says the
+  words of a message, not its Markdown marks, on the phone too
+- First run: a greeting cut off by a restart comes back, one that fails says so, and the agent's two questions can be
+  answered any time instead of within the hour
+- Search: the ⌘K results stay on screen while you type
+- Models: a new version of the app asks for each account's model list on its first look
+- Pictures: every picture a model sees is upright, PNG or JPEG and at most 2,048 pixels on its longer side. A photo in
+  HEIC or TIFF attached on the Mac used to be refused by the provider, a phone photo could arrive sideways, and a
+  screenshot was carried as a 2 to 7 MB PNG on every following step
+- Speed: a model request on the ChatGPT sign-in goes up compressed (zstd), so a long conversation no longer waits on the
+  uplink before each step
+- Speed: finished delivery receipts, thousands on a busy Mac, are no longer checked one by one on every pass
+- Backups: an off-disk copy sends only the files no earlier copy holds. Every copy used to send the whole home again; at
+  5 GB that filled the uplink for hours and every model request waited behind it
+- Models: a Claude request reserves the model's real output limit (128,000 tokens, 64,000 on the 4.5 models) instead of a
+  smaller one guessed from the thinking level, so long work is not cut off
+- A long article or a big shop page is one walk for me, not several, and scrolling it stays smooth while I read. If it changed meanwhile I say so.
+  A page I fetch from the web starts with its own words; its lists of languages and links come after,
+  and a fact box above the first paragraph stands below it
+- "Workspace" under File access on your phone now does what it says: for that message I ask before I change anything outside my own space, even in Full Mac
+- Ask me to look at your latest Claude or Codex session and one look answers it: what you asked, what came of each, what changed, and whether
+  it is still working, finished or waiting on you. Only your own words count as yours, and naming a session by its title takes me straight in
+- I can tell a Codex chat that is working right now from one that was cut off, even when it is open in another window
+- I can read back the code of what I ran: only words that may be typed or secret are hidden in it, where a whole script used to be blanked out
+- A window you closed is closed: I no longer say it is on another desktop because its app still keeps it
+- When I show you a picture or file, it appears in my reply right there and then, and stays there: what I say next goes below it, on the Mac, the
+  phone, Telegram and in an export. It used to jump in above everything once I had finished. A message I send you with a picture now brings
+  the picture to Telegram and Slack too, and a reply on Slack brings its files, not only its pictures
+- I read ordinary names again: a file, a tab or a button with "token" or "code" in its name no longer hides the words around it. A password, a
+  one-time code, or the value beside a label that calls it secret still stays out of what I read, also when it stands to the left of its
+  label, is split over several boxes, or is only written in a picture
+- After a key, a click or a menu command I answer as soon as I see what it changed, instead of waiting out a fixed second, and I say "Nothing
+  changed" only after I have waited and read again
+- When an app comes forward because of what I did, I say so once; when you switched apps in that moment, I no longer count it as mine, and
+  when I can't tell your keys from mine I only say what is in front now
+- Several steps in one go are quicker: I take the picture once, of the moment I finished or had to stop, not after every step
+- Going to an app that has no window open no longer waits for one, and says it is running without a window
+- Pointing into a picture twice in one go works on a button my first click renamed, like Play that becomes Pause, when its app says it is the
+  same button
+- Your phone's copy of our chats is much smaller: what a step was given and what it returned stay on the Mac. Old messages are prepared for
+  the phone once after an update, not each time the app opens, and a message there follows a Desk item's new name, a permission you gave and a
+  view's last look
+- Everyday work is lighter on your Mac: using an ability or sending something to your phone saves only its own line, where it used to rewrite the
+  record of every ability and every delivery, and your contacts are read again only when something about a contact changed
+- The record of a turn lists each thing I did once, where an action and the tool behind it used to be two lines saying the same; what had to
+  happen first, like connecting an agent before a message to it, keeps a line of its own
+- An answer in Telegram or Slack is told once: the message there is the notice, and your phone no longer also says "Result ready". An answer you asked
+  for on the phone still rings there once
+- A picture too large for a Telegram photo goes there as a file, and one Telegram refuses or doesn't confirm no longer holds the reply open: the
+  rest arrives and the reply says which file isn't there, or may not be
+- A Telegram message I was cut off on is no longer left hanging: I say so in that chat, and `/retry` runs it again
+- When I answer another agent with a picture or file in my reply, it stands where I showed it instead of after all the words
+- When I read back what I and another agent said, each message stands beside its answer, once, newest first, the way I read a Claude Code or Codex session. I no longer go through the same words two or three times to find the one I need.
+- A question I asked another agent stops hanging over me once our conversation has moved on without it, or once the session I asked is gone. A late answer still lands where it belongs.
+- Messages and notices I send you on Telegram and Slack now look like my replies there, with the same formatting. On Slack a picture or file stands where my words put it instead of after all of them, and one Slack refuses or doesn't confirm no longer holds back the rest of the reply.
+- You can give me any file up to 10 MB, not only pictures, PDFs and text: drop it in the Mac chat, pick it on your phone, or send it on Telegram or Slack, videos and music included. I keep it, know its name and where it is, and nothing opens it on arrival.
+- What is wrong now is read from the thing itself: Home, Diagnostics and I see the same list, each line with its cause and what would mend it, and a line
+  is gone the moment the thing works again. Old notes that something still needed repair no longer pile up. A turn that was cut off and left nothing to
+  finish from says it was cut off, instead of being tried again forever
+- What I remember comes when it would change what I'm about to do, and otherwise nothing comes. I learn from what helped before and what I had to go looking
+  for. If I'm about to act against something we agreed, I see it before I act. What is over reads as over, and you can take that back on Memories
+- A long conversation costs less of your plan: what I sent once stays where it stood, so I read it back instead of sending it whole again. Diagnostics says
+  how much of the plan is left and until when, and if macOS ever ends me I can say why I was gone
+- I look up when you write or speak to me: my mark lifts at the first letter and moves with your voice. When your words name one thing I have here, an agent, a
+  piece, a Desk item or an open file, my card shows how it stands while you write, and I know it did. A long answer stops with its first line at the top, so
+  you read it from the start, and Latest takes you to the end. Hold the scroller and the day stands beside your hand. An update closes me for a blink
+- I start with less work: I read what my first look needs and nothing that hasn't changed, and a long conversation with another agent is read whole only when you open it
+- A copy of me brings the people I know. On a new Mac each contact is there and asks for its own sign-in when I first need it; what this Mac allowed them stays
+  here. Folders a project's tools make again, like downloaded packages and builds, stay out, and the copy names each one
+
 ## 0.6.30 — one mind, surer hands, a quicker window (2026-12-21)
 
 - Models: Claude Opus 5.6 and Claude Sonnet 5.6 on the Claude sign-in and the Anthropic API key; GPT-6.3-Astra,
@@ -770,7 +1737,7 @@ Reverse-chronological. Each phase: 1–2 lines.
 - Everything they find is a hint. Nothing grants, denies or blocks; a missing
   key, a timeout or an error and the turn runs exactly as before.
 - Each check is a setting the agent turns off itself; every call is written to
-  `data/jev/log.jsonl`. See `docs/JEV.md`.
+  `data/jev/log.jsonl`. See `docs/canonical_data_paths.md`.
 - The agent can ask its own typed questions with the new `second_opinion` tool:
   it writes the state and the questions, exactly those are sent and nothing
   else, and the typed answers come back untouched with a receipt and an

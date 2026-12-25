@@ -2,34 +2,44 @@ import Foundation
 import UserNotifications
 import Synchronization
 import NativeAgentShared
-// Blueprint: | `NotificationService.swift` | Notification service extension's received alert preparation |
+// Blueprint: | `NotificationService.swift` | Prepares each received alert: where it leads, whose words it carries, what a locked phone shows, and which earlier alerts the user already knows |
 
 final class NotificationService: UNNotificationServiceExtension, @unchecked Sendable {
     private let lock = Mutex(())
     private var handler: ((UNNotificationContent) -> Void)?
-    private var original: UNNotificationContent?
+    private var prepared: UNNotificationContent?
 
     override func didReceive(_ request: UNNotificationRequest,
                             withContentHandler contentHandler: @escaping (UNNotificationContent) -> Void) {
         nonisolated(unsafe) let content = request.content
         lock.withLock { _ in
             handler = contentHandler
-            original = content
+            prepared = Self.unrouted(content)
         }
         Task {
-            let alert: UNNotificationContent
+            var alert: UNNotificationContent
+            var pairing: String?
             do {
                 let routed = try await MobileNotificationRouting.resolvingCloudKitRouting(content)
-                retainForExpiry(routed.content)
-                do { alert = try await CommunicationNotification.decorate(routed.content, pairing: routed.pairing) }
-                catch {
-                    ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Communication notification unavailable: %@", error.localizedDescription)
-                    alert = Self.unavailable(routed.content, reason: "Notification identity could not be prepared: \(error.localizedDescription)")
+                alert = routed.content
+                pairing = routed.pairing
+                retainForExpiry(alert)
+                if alert.categoryIdentifier == MobileNotificationRouting.messageCategory {
+                    do { alert = try await CommunicationNotification.decorate(alert, pairing: routed.pairing) }
+                    catch {
+                        ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Communication notification unavailable: %@", error.localizedDescription)
+                    }
                 }
-            }
-            catch {
+            } catch {
                 ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Notification routing unavailable: %@", error.localizedDescription)
-                alert = Self.unavailable(content, reason: "Notification routing could not be read: \(error.localizedDescription)")
+                alert = Self.unrouted(content)
+            }
+            if let pairing {
+                retainForExpiry(alert)
+                do { try await ConversationHold.readForAlert(pairing: pairing) }
+                catch { ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] The alert's conversation was not read: %@", error.localizedDescription) }
+                do { try await KnownAlerts.withdraw(in: ConversationHold.store(ZoneName.zone(fingerprint: pairing))) }
+                catch { ModuleLog(category: "NativeAgentMobile")("[NativeAgentMobile] Alerts already known were not taken back: %@", error.localizedDescription) }
             }
             finish(alert)
         }
@@ -41,14 +51,16 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
     }
 
     private func retainForExpiry(_ content: UNNotificationContent) {
-        lock.withLock { _ in if handler != nil { original = content } }
+        lock.withLock { _ in
+            guard handler != nil else { return }
+            prepared = content
+        }
     }
 
-    private static func unavailable(_ retained: UNNotificationContent, reason: String) -> UNNotificationContent {
-        let content = UNMutableNotificationContent()
-        content.title = retained.title
-        content.body = "\(reason). Open NativeAgent and refresh Activity to recover this notification.\n\nRetained message: \(retained.body)"
-        content.userInfo = ["screen": "activity", "source": "notification_preparation_failed"]
+    private static func unrouted(_ retained: UNNotificationContent) -> UNNotificationContent {
+        let content = MobileNotificationRouting.plain("notification_preparation_failed")
+        content.sound = retained.sound
+        content.userInfo["eventId"] = NativeAgentRemoteNotificationPayload.eventID(in: retained.userInfo)
         return content
     }
 
@@ -58,9 +70,9 @@ final class NotificationService: UNNotificationServiceExtension, @unchecked Send
         var result: UNNotificationContent?
         lock.withLock { _ in
             callback = handler
-            result = content ?? original.map { Self.unavailable($0, reason: "Notification preparation did not finish before iOS's deadline") }
+            result = content ?? prepared
             handler = nil
-            original = nil
+            prepared = nil
         }
         if let callback, let result {
             callback(result)

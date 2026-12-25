@@ -56,19 +56,24 @@ extension SecurityCenter {
             return .failure(.init(reason: "attachment_missing",
                 detail: "No regular file is at \(file.path). Check the path with app files.list, then try again."))
         }
+        if let refusal = await readRefusal(file, dataRoot: dataRoot, turn: turn) { return .failure(refusal) }
+        return .success(file)
+    }
+
+    @concurrent static func readRefusal(_ file: URL, dataRoot: URL, turn: Turn?) async -> AttachmentRefusal? {
         guard !connectorPathIsSensitiveData(file, dataRoot: dataRoot, turn: turn) else {
-            return .failure(.init(reason: "path_not_allowed", detail: FileSystemActions.sensitiveReadRefusal(file)))
+            return .init(reason: "path_not_allowed", detail: FileSystemActions.sensitiveReadRefusal(file))
         }
         guard let policy = try? await TrustCenter(dataRoot: dataRoot).loadTrustPolicyChecked() else {
-            return .failure(.init(reason: "trust_mode_unreadable",
-                detail: "The saved Trust policy could not be read, so no file was attached. The user can check Trust."))
+            return .init(reason: "trust_mode_unreadable",
+                detail: "The saved Trust policy could not be read, so no file was attached. The user can check Trust.")
         }
-        if PermissionLaw.posture(policy) == .fullMac { return .success(file) }
+        if PermissionLaw.posture(policy, turn: turn) == .fullMac { return nil }
         guard isInsideTrustedWorkspace(file, policy: policy, dataRoot: dataRoot) else {
-            return .failure(.init(reason: "attachment_outside_workspace",
+            return .init(reason: "attachment_outside_workspace",
                 detail: "\(file.path) is outside your Trust workspace folders, the same fence app files.read keeps. "
-                + "Ask the user to attach it themselves, or to add its folder to the workspace roots in Trust."))
+                + "Ask the user to attach it themselves, or to add its folder to the workspace roots in Trust.")
         }
-        return .success(file)
+        return nil
     }
 }

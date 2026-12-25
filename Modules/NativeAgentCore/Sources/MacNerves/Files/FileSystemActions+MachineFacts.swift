@@ -2,21 +2,35 @@ import CoreFoundation
 import SenseCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import CoreWLAN
 import SystemConfiguration
 import IOKit.ps
 import Darwin
-// Blueprint: | `FileSystemActions+MachineFacts.swift` | `FileSystemActions.systemInfo`: OS memory/power and bounded processes; per-field gaps |
+// Blueprint: | `FileSystemActions+MachineFacts.swift` | `FileSystemActions.systemInfo`: OS memory, power and process readings; per-field gaps |
 
 extension FileSystemActions {
 
-    static func systemInfo(_ input: [String: JSONValue]) -> JSONValue {
+    static func systemInfo(_ input: [String: JSONValue], turn: Turn?) -> JSONValue {
+        let busy = input["busy"] == .bool(true) || (input["process"] ?? .null) != .null
+        let front = input["front"] == .bool(true)
+        if busy || front {
+            let separate = ["person", "app", "listening", "port", "check_updates", "speed_test"]
+            guard !(busy && front), separate.allSatisfy({ (input[$0] ?? .null) == .null || input[$0] == .bool(false) }) else {
+                return errResult("Ask for front or busy/process separately from other system reads.", code: "bad_input")
+            }
+            if front { return MachineActivity.front() }
+            let query = input["process"]?.trimmedString
+            guard (input["process"] ?? .null) == .null || query != nil else {
+                return errResult("Give a process or app name, a PID as text or * for all processes.", code: "bad_input")
+            }
+            return MachineActivity.sample(matching: query, turn: turn)
+        }
         if input["person"] == .bool(true) {
-            var out: [String: JSONValue] = ["ok": .bool(true), "status": .string("ok")]
-            if case .object(let fact) = MacPersonInput.presenceDetail { out.merge(fact) { $1 } }
-            return .object(out)
+            let person = MacPersonInput.personNow
+            return told(SystemInfo(here: person.here, idleSeconds: person.idleSeconds))
         }
         if input["listening"] == .bool(true) || (input["port"] ?? .null) != .null {
             guard ["app", "check_updates", "speed_test"].allSatisfy({ (input[$0] ?? .null) == .null || input[$0] == .bool(false) }) else {
@@ -40,17 +54,17 @@ extension FileSystemActions {
                 return errResult("Use app for an installed app version or check_updates for macOS updates, separately.", code: "bad_input")
             }
             let installedURL: URL?
-            do { installedURL = try MacApplications.installedApplicationURL(named: app) }
+            do { installedURL = try MacApplications.versionURL(named: app) }
             catch { return errResult(error.localizedDescription, code: "app_index_unavailable") }
-            guard !app.isEmpty, let url = installedURL,
-                  let bundle = Bundle(url: url), let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-                  !version.isEmpty else {
-                return errResult(
-                    "No readable version for that exact installed app name. Supply its exact name or full .app path.", code: "app_version_unavailable")
+            guard !app.isEmpty, let url = installedURL else {
+                return errResult("No installed app matched. Supply its exact name or full .app path.", code: "app_name_unmatched")
             }
-            return .object(["ok": .bool(true), "status": .string("ok"), "app": .string(url.deletingPathExtension().lastPathComponent),
-                "path": .string(url.path), "version": .string(version),
-                "build": (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String).map(JSONValue.string) ?? .null])
+            guard let info = CFBundleCopyInfoDictionaryInDirectory(url as CFURL) as NSDictionary?,
+                  let version = info["CFBundleShortVersionString"] as? String, !version.isEmpty else {
+                return errResult("No readable version at \(url.path).", code: "app_version_unavailable")
+            }
+            return told(SystemInfo(app: url.deletingPathExtension().lastPathComponent, version: version,
+                build: info["CFBundleVersion"] as? String, path: url.path))
         }
         if input["check_updates"] == .bool(true) {
             let run = runProcess("/usr/sbin/softwareupdate", ["--list"], timeout: 30, captureByteLimit: 64 * 1024)
@@ -60,20 +74,16 @@ extension FileSystemActions {
                     run.timedOut ? "macOS update check exceeded 30 seconds; no update status is known. Check System Settings → General → Software Update."
                     : "macOS update check failed: \(run.stderr). Check System Settings → General → Software Update.", code: "software_update_unavailable")
             }
-            return .object(["ok": .bool(true), "status": .string("ok"), "source": .string("softwareupdate --list"),
-                "updates": .string(run.stdout + run.stderr),
-                "scope": .string("""
-                    macOS and software offered by Software Update. NativeAgent and App Store app updates are separate; check App Store → Updates \
-                    for App Store apps.
-                    """)])
+            return told(SystemInfo(updates: run.stdout + run.stderr, note: """
+                macOS and software offered by Software Update. NativeAgent and App Store app updates are separate; check App Store → Updates \
+                for App Store apps.
+                """))
         }
         let version = ProcessInfo.processInfo.operatingSystemVersion
-        var fields: [String: JSONValue] = [
-            "macos_version": .string("\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"),
-        ]
+        var info = SystemInfo(macosVersion: "\(version.majorVersion).\(version.minorVersion).\(version.patchVersion)")
         var failures: [String] = []
 
-        for (key, path, name) in [("disk", "/System/Volumes/Data", "Data"), ("system_disk", "/", "System")] {
+        for (key, path, name) in [(\SystemInfo.disk, "/System/Volumes/Data", "Data"), (\SystemInfo.systemDisk, "/", "System")] {
             var st = statfs()
             if statfs(path, &st) == 0 {
                 let blockSize = UInt64(st.f_bsize)
@@ -82,172 +92,137 @@ extension FileSystemActions {
                 let used = UInt64(st.f_blocks >= st.f_bfree ? st.f_blocks - st.f_bfree : 0) * blockSize
                 func gb(_ v: UInt64) -> Double { round2(Double(v) / 1_073_741_824.0) }
                 let pct = total > 0 ? round1(Double(used) / Double(total) * 100.0) : 0.0
-                fields[key] = .object([
-                    "name": .string(name),
-                    "path": .string(path),
-                    "total_gb": .double(gb(total)),
-                    "used_gb": .double(gb(used)),
-                    "free_gb": .double(gb(free)),
-                    "percent_used": .double(pct),
-                ])
+                info[keyPath: key] = SystemInfo.Volume(name: name, path: path, totalGb: gb(total), usedGb: gb(used), freeGb: gb(free), percentUsed: pct)
             } else {
                 failures.append("\(name) volume (\(path)): statfs failed")
             }
         }
 
-        var memory: [String: JSONValue] = [
-            "total_mb": .int(Int64(ProcessInfo.processInfo.physicalMemory / 1_048_576)),
-            "source": .string("ProcessInfo.physicalMemory; vm_stat page counters"),
-        ]
-        if let vmOut = runCommand("/usr/bin/vm_stat", []), vmOut.status == 0 {
-            let text = vmOut.stdout
-            if let pageSize = firstCapturedInt(in: text, pattern: #"page size of (\d+) bytes"#), pageSize > 0 {
-                memory["page_size_bytes"] = .int(Int64(pageSize))
-                for (key, label) in [("free_mb", "Pages free"), ("active_mb", "Pages active"),
-                                     ("inactive_mb", "Pages inactive"), ("wired_mb", "Pages wired down"),
-                                     ("speculative_mb", "Pages speculative"), ("compressor_mb", "Pages occupied by compressor")] {
-                    let pattern = "(?m)^\(NSRegularExpression.escapedPattern(for: label)):\\s+([0-9]+)\\.\\s*$"
-                    if let pages = firstCapturedInt(in: text, pattern: pattern), pages >= 0,
-                       let mb = Int64(exactly: (Double(pages) * Double(pageSize) / 1_048_576).rounded()) {
-                        memory[key] = .int(mb)
-                    } else { failures.append("memory.\(key): vm_stat counter unavailable") }
-                }
-            } else { failures.append("memory: vm_stat page size unavailable; VM counters were not measured") }
-        } else { failures.append("memory: complete vm_stat output unavailable; VM counters were not measured") }
-        fields["memory"] = .object(memory)
+        info.memory = memorySnapshot(failures: &failures)
 
         let processes = runProcess("/bin/ps", ["-axo", "pid=,pcpu=,rss=,comm="],
             timeout: 5, captureByteLimit: 256 * 1024)
         if processes.launched, processes.status == 0, !processes.timedOut,
            !processes.stdoutTruncated, !processes.captureReadFailed {
-            let rows: [(cpu: Double, memory: Int64, row: JSONValue)] = processes.stdout.split(separator: "\n").compactMap { line in
+            let rows: [(cpu: Double, memory: Int64, row: SystemInfo.Process)] = processes.stdout.split(separator: "\n").compactMap { line in
                 let parts = line.split(maxSplits: 3, whereSeparator: { $0.isWhitespace })
                 guard parts.count == 4, let pid = Int64(parts[0]),
                       let cpu = Double(parts[1]), cpu.isFinite, let rss = Int64(parts[2]) else { return nil }
-                return (cpu, rss, .object(["pid": .int(pid), "name": .string(String(parts[3])),
-                    "cpu_percent": .double(cpu), "resident_memory_mb": .double(Double(rss) / 1024)]))
+                return (cpu, rss, SystemInfo.Process(pid: pid, name: String(parts[3]), cpuPercent: cpu, residentMemoryMb: Double(rss) / 1024))
             }
-            fields["top_processes"] = .object([
-                "by_cpu": .array(rows.sorted { $0.cpu > $1.cpu }.prefix(5).map(\.row)),
-                "by_memory": .array(rows.sorted { $0.memory > $1.memory }.prefix(5).map(\.row)),
-                "note": .string("""
+            info.topProcesses = SystemInfo.TopProcesses(
+                byCpu: rows.sorted { $0.cpu > $1.cpu }.prefix(5).map(\.row),
+                byMemory: rows.sorted { $0.memory > $1.memory }.prefix(5).map(\.row),
+                note: """
                     Top five processes per ranking from one ps read. CPU is ps's scheduler estimate; memory is resident MB. Process arguments \
                     are not read.
-                    """),
-            ])
+                    """)
         } else { failures.append("top_processes: ps did not return a complete bounded snapshot") }
 
-        var network: [String: JSONValue] = ["local_ip": .null, "vpn": .null]
+        var network = SystemInfo.Network()
         if let store = SCDynamicStoreCreate(nil, "NativeAgent system info" as CFString, nil, nil),
            let primary = SCDynamicStoreCopyValue(store, "State:/Network/Global/IPv4" as CFString) as? [String: Any] {
-            network["primary_interface"] = (primary["PrimaryInterface"] as? String).map(JSONValue.string) ?? .null
-            network["router"] = (primary["Router"] as? String).map(JSONValue.string) ?? .null
+            network.primaryInterface = primary["PrimaryInterface"] as? String
+            network.router = primary["Router"] as? String
             if let interface = primary["PrimaryInterface"] as? String {
                 let addresses = ["IPv4", "IPv6"].flatMap { family -> [String] in
                     let state = SCDynamicStoreCopyValue(store, "State:/Network/Interface/\(interface)/\(family)" as CFString) as? [String: Any]
                     return state?["Addresses"] as? [String] ?? []
                 }
-                network["local_ip"] = .array(addresses.map(JSONValue.string))
+                network.localIp = addresses
             }
         }
         let vpn = runProcess("/usr/sbin/scutil", ["--nc", "list"], timeout: 3, captureByteLimit: 16 * 1024)
         if vpn.launched, vpn.status == 0, !vpn.timedOut, !vpn.stdoutTruncated, !vpn.captureReadFailed {
-            let connected = vpn.stdout.split(separator: "\n").filter { $0.contains("(Connected)") }.map { JSONValue.string(String($0)) }
-            network["vpn"] = .object(["connected": .bool(!connected.isEmpty), "services": .array(connected),
-                "source": .string("scutil --nc list"),
-                "note": .string("""
-                    Connected macOS VPN services. VPN apps that do not register a network connection service may not appear; this does not prove \
-                    all traffic uses a VPN.
-                    """)])
+            let connected = vpn.stdout.split(separator: "\n").filter { $0.contains("(Connected)") }.map(String.init)
+            network.vpn = SystemInfo.Vpn(connected: !connected.isEmpty, services: connected, note: """
+                Connected macOS VPN services. VPN apps that do not register a network connection service may not appear; this does not prove \
+                all traffic uses a VPN.
+                """)
         } else { failures.append("vpn: macOS network connection services could not be read") }
         if input["speed_test"] == .bool(true) {
             let speed = runProcess("/usr/bin/networkQuality", ["-s", "-c", "-M", "20"], timeout: 25, captureByteLimit: 64 * 1024)
             if speed.launched, speed.status == 0, !speed.timedOut, !speed.stdoutTruncated, !speed.captureReadFailed,
                let measured = try? JSONValue.parse(Data(speed.stdout.utf8)), case .object = measured {
-                network["speed_test"] = .object(["source": .string("networkQuality -s -c -M 20"), "measurement": measured,
-                    "note": .string("""
-                        Requested sequential upload/download measurement, limited to 20 seconds. Throughput is bits per second; responsiveness is \
-                        round trips per minute. This uses internet bandwidth.
-                        """)])
+                network.speedTest = SystemInfo.SpeedTest(measurement: measured, note: """
+                    Requested sequential upload/download measurement, limited to 20 seconds. Throughput is bits per second; responsiveness is \
+                    round trips per minute. This uses internet bandwidth.
+                    """)
             } else { failures.append("speed_test: no complete networkQuality measurement; request a new measurement when the connection is available") }
         }
         if let wifi = CWWiFiClient.shared().interface() {
             let ssid = wifi.ssid()
-            network["wifi"] = .object([
-                "interface": wifi.interfaceName.map(JSONValue.string) ?? .null,
-                "power_on": .bool(wifi.powerOn()), "ssid": ssid.map(JSONValue.string) ?? .null,
-                "note": .string(ssid == nil
-                    ? """
-                        Wi-Fi SSID is unavailable: Wi-Fi may be disconnected or macOS may withhold it without Location Services access. No \
-                        permission was requested.
-                        """
-                    : "Current Wi-Fi SSID from CoreWLAN; primary_interface identifies the Mac's active IPv4 route."),
-            ])
-        } else { network["wifi_note"] = .string("No Wi-Fi interface is available.") }
-        fields["network"] = .object(network)
+            network.wifi = SystemInfo.Wifi(ssid: ssid, interface: wifi.interfaceName, powerOn: wifi.powerOn(), note: ssid == nil
+                ? """
+                    Wi-Fi SSID is unavailable: Wi-Fi may be disconnected or macOS may withhold it without Location Services access. No \
+                    permission was requested.
+                    """
+                : "Current Wi-Fi SSID from CoreWLAN; primary_interface identifies the Mac's active IPv4 route.")
+        } else { network.wifiNote = "No Wi-Fi interface is available." }
+        info.network = network
         var boot = timeval(), size = MemoryLayout<timeval>.stride
         if unsafe sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0, boot.tv_sec > 0 {
             let booted = Date(timeIntervalSince1970: TimeInterval(boot.tv_sec))
-            let bootISO = ISO8601DateFormatter()
-            bootISO.timeZone = .current
-            fields["uptime_seconds"] = .int(Int64(Date().timeIntervalSince(booted)))
-            fields["booted_at"] = .string(bootISO.string(from: booted))
+            info.uptimeSeconds = Int64(Date().timeIntervalSince(booted))
+            info.bootedAt = NativeTimestampFormat.zoned(booted, in: .current)
         }
 
-        let screenLock = MacScreenLock.observedLock()
-        fields["screen_lock"] = .object(["locked": screenLock.map(JSONValue.bool) ?? .null])
-        if screenLock == nil { failures.append("screen_lock: the macOS console session could not be read") }
-        fields["person"] = MacPersonInput.presenceDetail
-
-        fields["battery"] = powerSnapshot(failures: &failures)
-        var result: [String: JSONValue] = ["ok": .bool(true), "status": .string(failures.isEmpty ? "ok" : "partial")]
-        for (k, v) in fields { result[k] = v }
-        if !failures.isEmpty {
-            result["partial_failures"] = .array(failures.map { .string($0) })
-            result["error_code"] = .string("system_info_partial")
-        }
-        return .object(result)
+        if let locked = MacScreenLock.observedLock() { info.screenLock = SystemInfo.ScreenLock(locked: locked) }
+        else { failures.append("screen_lock: the macOS console session could not be read") }
+        info.person = MacPersonInput.personNow
+        info.battery = powerSnapshot(failures: &failures)
+        guard !failures.isEmpty else { return told(info) }
+        info.partialFailures = failures
+        return told(info, status: "partial")
     }
 }
 
 private func round1(_ v: Double) -> Double { (v * 10).rounded() / 10 }
 private func round2(_ v: Double) -> Double { (v * 100).rounded() / 100 }
 
-private struct CommandResult { let status: Int32; let stdout: String }
-
-private func runCommand(_ launchPath: String, _ args: [String], timeout: TimeInterval = 5) -> CommandResult? {
-    let result = runProcess(launchPath, args, timeout: timeout)
-    guard result.launched, !result.timedOut, !result.captureReadFailed,
-          !result.stdoutTruncated, !result.stderrTruncated else { return nil }
-    return CommandResult(status: result.status, stdout: result.stdout)
+private func memorySnapshot(failures: inout [String]) -> SystemInfo.Memory {
+    var memory = SystemInfo.Memory(totalMb: Int64(ProcessInfo.processInfo.physicalMemory / 1_048_576))
+    let host = mach_host_self()
+    defer { mach_port_deallocate(mach_task_self_, host) }
+    var stats = vm_statistics64()
+    let capacity = MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size
+    var count = mach_msg_type_number_t(capacity)
+    let result = withUnsafeMutablePointer(to: &stats) {
+        unsafe $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+            unsafe host_statistics64(host, HOST_VM_INFO64, $0, &count)
+        }
+    }
+    var pageSize: vm_size_t = 0
+    guard result == KERN_SUCCESS, let offset = MemoryLayout<vm_statistics64>.offset(of: \.compressor_page_count),
+          Int(count) * MemoryLayout<integer_t>.size >= offset + MemoryLayout<natural_t>.size,
+          host_page_size(host, &pageSize) == KERN_SUCCESS, pageSize > 0 else {
+        failures.append("memory: macOS page counters unavailable")
+        return memory
+    }
+    func mb(_ pages: natural_t) -> Int64 { Int64((Double(pages) * Double(pageSize) / 1_048_576).rounded()) }
+    if stats.free_count >= stats.speculative_count {
+        memory.freeMb = mb(stats.free_count - stats.speculative_count)
+    } else { failures.append("memory: inconsistent free and speculative page counts") }
+    memory.activeMb = mb(stats.active_count)
+    memory.inactiveMb = mb(stats.inactive_count)
+    memory.wiredMb = mb(stats.wire_count)
+    memory.speculativeMb = mb(stats.speculative_count)
+    memory.compressorMb = mb(stats.compressor_page_count)
+    return memory
 }
 
-private func firstCapturedString(in text: String, pattern: String) -> String? {
-    guard let re = try? NSRegularExpression(pattern: pattern) else { return nil }
-    let ns = text as NSString
-    guard let m = re.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
-          m.numberOfRanges >= 2,
-          m.range(at: 1).location != NSNotFound else { return nil }
-    return ns.substring(with: m.range(at: 1))
-}
-
-private func firstCapturedInt(in text: String, pattern: String) -> Int? {
-    guard let s = firstCapturedString(in: text, pattern: pattern) else { return nil }
-    return Int(s)
-}
-
-private func powerSnapshot(failures: inout [String]) -> JSONValue {
-    var battery: [String: JSONValue] = ["source": .null, "present": .null, "percent": .null, "charging": .null]
+private func powerSnapshot(failures: inout [String]) -> SystemInfo.Battery {
+    var battery = SystemInfo.Battery()
     guard let snapshot = unsafe IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
         failures.append("battery: IOKit power-source snapshot unavailable")
-        return .object(battery)
+        return battery
     }
     if let source = unsafe IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() {
-        battery["source"] = .string(source as String)
+        battery.source = source as String
     } else { failures.append("battery.source: IOKit supplying source unavailable") }
     guard let sources = unsafe IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
         failures.append("battery: IOKit power-source list unavailable")
-        return .object(battery)
+        return battery
     }
     var complete = true
     for source in sources {
@@ -260,19 +235,19 @@ private func powerSnapshot(failures: inout [String]) -> JSONValue {
         guard type == kIOPSInternalBatteryType else { continue }
         guard let present = info[kIOPSIsPresentKey] as? Bool else {
             failures.append("battery.present: IOKit presence unavailable")
-            return .object(battery)
+            return battery
         }
-        battery["present"] = .bool(present)
-        guard present else { return .object(battery) }
+        battery.present = present
+        guard present else { return battery }
         if let current = info[kIOPSCurrentCapacityKey] as? Int,
            let maximum = info[kIOPSMaxCapacityKey] as? Int,
            maximum > 0, current >= 0, current <= maximum {
-            battery["percent"] = .int(Int64((Double(current) / Double(maximum) * 100).rounded()))
+            battery.percent = Int((Double(current) / Double(maximum) * 100).rounded())
         } else { failures.append("battery.percent: IOKit capacity unavailable") }
-        if let charging = info[kIOPSIsChargingKey] as? Bool { battery["charging"] = .bool(charging) }
+        if let charging = info[kIOPSIsChargingKey] as? Bool { battery.charging = charging }
         else { failures.append("battery.charging: IOKit charging state unavailable") }
-        return .object(battery)
+        return battery
     }
-    if complete { battery["present"] = .bool(false) }
-    return .object(battery)
+    if complete { battery.present = false }
+    return battery
 }

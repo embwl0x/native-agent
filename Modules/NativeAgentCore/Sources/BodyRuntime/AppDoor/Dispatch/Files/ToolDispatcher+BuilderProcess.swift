@@ -151,6 +151,10 @@ extension ToolDispatcher {
     static func builderShellSandboxMode(
         dataRoot: URL
     ) async throws -> BuilderShellSandboxMode {
+        try await builderShellPolicy(dataRoot: dataRoot).mode
+    }
+
+    private static func builderShellPolicy(dataRoot: URL) async throws -> (mode: BuilderShellSandboxMode, fullMac: Bool) {
         let policy = try await TrustCenter(
             dataRoot: dataRoot
         ).loadTrustPolicyChecked()
@@ -160,20 +164,26 @@ extension ToolDispatcher {
             if !trimmed.isEmpty { permissionLevel = trimmed }
         }
         if permissionLevel == "strict" {
-            return .lockedDown
+            return (.lockedDown, false)
         }
         if Self.builderYoloPermissionLevels.contains(permissionLevel), PermissionLaw.posture(policy) == .fullMac {
-            return .off
+            return (.off, true)
         }
         if case .bool(true)? = policy["developerMode"] {
-            return .developerFullMac
+            return (.developerFullMac, false)
         }
         if case .object(let sec)? = policy["securityPolicy"],
            case .bool(let enabled)? = sec["shellSandboxEnabled"] {
-            return enabled ? .workspaceWrite : .off
+            return (enabled ? .workspaceWrite : .off, false)
         }
-        return .workspaceWrite
+        return (.workspaceWrite, false)
     }
+    private struct DirectoryRefusal: LocalizedError {
+        let reason: String
+        let detail: String
+        var errorDescription: String? { detail }
+    }
+
     struct BuilderLaunch: Sendable {
         let mode: BuilderShellSandboxMode
         let executable: String
@@ -185,11 +195,11 @@ extension ToolDispatcher {
         let environment: [String: String]?
     }
     static func builderLaunch(turn: Turn, executable: String, args: [String], cwd: String, dataRoot: URL,
-        readWords: [String]? = nil, disableSwiftPMSandbox: Bool? = nil) async throws -> BuilderLaunch? {
+        readWords: [String]? = nil, disableSwiftPMSandbox: Bool? = nil) async throws -> BuilderLaunch {
         _ = try NativeAgentWorkspaceRoot.prepare(dataRoot: dataRoot)
-        let mode = try await builderShellSandboxMode(dataRoot: dataRoot)
-        let directory = builderNormalizeCwd(cwd, dataRoot: dataRoot, allowOutsideWorkspace: mode == .off)
-        guard directory.rejection == nil else { return nil }
+        let (mode, fullMac) = try await builderShellPolicy(dataRoot: dataRoot)
+        let directory = builderNormalizeCwd(cwd, dataRoot: dataRoot, allowOutsideWorkspace: mode == .off, fullMacLaunch: fullMac)
+        if let reason = directory.rejection { throw DirectoryRefusal(reason: reason, detail: directory.detail ?? reason) }
         let resolvedCwd = directory.path
         if let readWords {
             let read = try FileReadSourceMaterial.shellReadLaunch(words: readWords, cwd: resolvedCwd, dataRoot: dataRoot, turn: turn)
@@ -225,6 +235,7 @@ extension ToolDispatcher {
         closeStandardInput: Bool = false,
         reapDescendantsOnExit: Bool = false,
         exitIsAnswer: Bool = false,
+        outlives: Bool = false,
         onStdoutLine: (@Sendable (String) -> Void)? = nil
     ) async -> JSONValue {
         let runId = UUID().uuidString
@@ -239,16 +250,14 @@ extension ToolDispatcher {
         }
         let readWords = ["shell", "bash"].contains(toolName)
             ? sourcePayloadForAudit.flatMap { AuthoredToolEffects.shellReadOnlyWords(["cmd": .string($0)]) } : nil
-        let checkedLaunch: BuilderLaunch?
+        let launch: BuilderLaunch
         do {
-            checkedLaunch = try await builderLaunch(turn: turn, executable: executable, args: args, cwd: cwd, dataRoot: dataRoot,
+            launch = try await builderLaunch(turn: turn, executable: executable, args: args, cwd: cwd, dataRoot: dataRoot,
                                                      readWords: readWords, disableSwiftPMSandbox: disableSwiftPMSandbox)
-        }
-        catch { return ChatToolOutcome.failure(error: error, tool: toolName, effects: ToolFailureError.Effects.none) }
-        guard let launch = checkedLaunch else {
-            return shellInvalidDirectoryReceipt(toolName: toolName, runId: runId, started: started, cwd: cwd,
+        } catch let refusal as DirectoryRefusal {
+            return shellInvalidDirectoryReceipt(refusal, toolName: toolName, runId: runId, started: started, cwd: cwd,
                 executable: executable, args: args, dataRoot: dataRoot)
-        }
+        } catch { return ChatToolOutcome.failure(error: error, tool: toolName, effects: ToolFailureError.Effects.none) }
         let clampedTimeout = builderEffectiveTimeoutSeconds(timeoutSeconds)
         let sandboxMode = launch.mode, resolvedCwd = launch.cwd
         let sandboxed = sandboxMode != .off
@@ -266,9 +275,8 @@ extension ToolDispatcher {
         } catch {
             return await settle { spawnFailure(error) }
         }
-        return await SubprocessWork(process).run(
-            timeoutSeconds: clampedTimeout, reapDescendantsOnExit: reapDescendantsOnExit
-        ) { exit in
+        let work = SubprocessWork(process)
+        @Sendable func receipt(_ exit: SubprocessWork.Exit) -> JSONValue {
             let output = outputCapture.finish(appendTruncationNotes: false)
             if let error = exit.launchError {
                 return spawnFailure(ToolFailureError(error, effects: .none, code: "spawn_failed"))
@@ -280,9 +288,16 @@ extension ToolDispatcher {
                 resolvedCompatRewrites: resolvedCompatRewrites, swiftPMSandboxDisabled: exit.launched ? launch.swiftPMSandboxDisabled : nil,
                 dataRoot: dataRoot, exitIsAnswer: exitIsAnswer)
         }
+        guard outlives else {
+            return await work.run(timeoutSeconds: clampedTimeout, reapDescendantsOnExit: reapDescendantsOnExit) { receipt($0) }
+        }
+        return await BodyCommands.shared.run(runId, command: sourcePayloadForAudit ?? launch.commandArguments.joined(separator: " "),
+            tool: toolName, cwd: resolvedCwd, turn: turn, waiting: clampedTimeout, output: outputCapture, work: work) {
+            await work.run(reapDescendantsOnExit: reapDescendantsOnExit) { receipt($0) }
+        }
     }
 
-    private static func shellInvalidDirectoryReceipt(toolName: String, runId: String, started: Date, cwd: String,
+    private static func shellInvalidDirectoryReceipt(_ refusal: DirectoryRefusal, toolName: String, runId: String, started: Date, cwd: String,
         executable: String, args: [String], dataRoot: URL) -> JSONValue {
         let auditEntry: [String: Any] = [
             "toolName": toolName,
@@ -290,7 +305,7 @@ extension ToolDispatcher {
             "createdAt": NativeTimestampFormat.plainZulu(started),
             "completedAt": NativeTimestampFormat.plainZulu(Date()),
             "status": "failed_pre_spawn",
-            "reason": "cwd_invalid_or_outside_workspace",
+            "reason": refusal.reason,
             "cwd_requested": cwd,
             "workspace_root": builderWorkspaceRoot(dataRoot: dataRoot).path,
             "executable": executable,
@@ -302,16 +317,16 @@ extension ToolDispatcher {
             "status": .string("failed"),
             "effects": .string("none"),
             "tool": .string(toolName),
-            "reason": .string("cwd_invalid_or_outside_workspace"),
+            "reason": .string(refusal.reason),
             "execution": .string("not_run"),
             "effect": .string("none"),
-            "detail": .string("cwd is not an existing folder this action may work in; use one inside workspace_root. Nothing ran."),
+            "detail": .string(refusal.detail + " Nothing ran."),
             "remedy": .object(["kind": .string("correct_arguments"),
                 "instruction": .string("Choose an existing directory inside workspace_root for cwd.")]),
             "cwd_requested": .string(cwd),
             "workspace_root": .string(builderWorkspaceRoot(dataRoot: dataRoot).path),
             "source_checkout_available": .bool(builderSourceRepoRoot(dataRoot: dataRoot) != nil),
-            "runId": .string(runId),
+            "run_id": .string(runId),
             "audit_path": .string(auditURL.path),
             "outer_sandbox_policy": .string("policy"),
         ]
@@ -380,7 +395,7 @@ extension ToolDispatcher {
         env.merge([
             "execution": .string("not_run"),
             "effect": .string("none"),
-            "runId": .string(runId),
+            "run_id": .string(runId),
             "sandboxed": .bool(sandboxed),
             "outer_sandbox_policy": .string("policy"),
             "audit_path": .string(auditURL.path),
@@ -421,6 +436,7 @@ extension ToolDispatcher {
             "sandbox_mode": sandboxMode.rawValue,
             "outer_sandbox_policy": "policy",
         ]
+        if let signal = exit.signal { auditEntry["signal"] = Int(signal) }
         if let error = exit.terminationError { auditEntry["terminationError"] = error }
         if let sourcePayloadForAudit { auditEntry["sourcePayload"] = sourcePayloadForAudit }
         if let swiftPMSandboxDisabled { auditEntry["swiftpm_sandbox_disabled"] = swiftPMSandboxDisabled }
@@ -433,56 +449,38 @@ extension ToolDispatcher {
             stdoutText, headBudget: 65_536, tailBudget: 196_608)
         let (envStderr, envStderrTruncated) = ToolDispatcher.headTailPreserve(
             stderrText, headBudget: 65_536, tailBudget: 196_608)
-        var envelope: [String: JSONValue] = [
-            "status": .string(status),
-            "tool": .string(toolName),
-            "runId": .string(runId),
-            "exit_code": .int(Int64(exitCode)),
-            "process_exit_code": .int(Int64(exitCode)),
-            "stdout": .string(envStdout),
-            "stderr": .string(envStderr),
-            "durationMs": .int(Int64(durationMs)),
-            "timeout_seconds_effective": .int(Int64(clampedTimeout)),
-            "timed_out": .bool(exit.timedOut),
-            "ran": .bool(exit.launched),
-            "execution": .string(exit.launched ? "executed" : "not_run"),
-            "cwd": .string(resolvedCwd),
-            "sandboxed": .bool(sandboxed),
-            "sandbox_mode": .string(sandboxMode.rawValue),
-            "outer_sandbox_policy": .string("policy"),
-            "audit_path": .string(auditURL.path),
-        ]
+        var run = ProcessRun(stdout: envStdout, stderr: envStderr, exitCode: Int(exitCode), timedOut: exit.timedOut, cwd: resolvedCwd, runId: runId,
+            tool: toolName, durationMs: durationMs, timeoutSecondsEffective: clampedTimeout, ran: exit.launched, sandboxed: sandboxed,
+            sandboxMode: sandboxMode.rawValue, swiftpmSandboxDisabled: swiftPMSandboxDisabled, auditPath: auditURL.path, auditError: auditErr)
+        var receipt: [String: JSONValue] = ["execution": .string(exit.launched ? "executed" : "not_run")]
         if exitIsAnswer {
-            envelope["summary"] = .string(exit.launched
-                ? "Ran · exit \(exitCode)" + (exit.timedOut ? " · timed out after \(clampedTimeout) s" : "")
-                : "Stopped before launch")
+            if let signal = exit.signal {
+                run.signal = Int(signal)
+                run.summary = "Ran · signal \(signal)"
+            } else {
+                run.summary = exit.launched ? "Ran · exit \(exitCode)" : "Stopped before launch"
+            }
         }
-        envelope["swiftpm_sandbox_disabled"] = swiftPMSandboxDisabled.map(JSONValue.bool)
         if let error = exit.terminationError {
-            envelope["reason"] = .string("process_termination_incomplete")
-            envelope["effects"] = .string("unknown")
-            envelope["detail"] = .string(error)
-            envelope["remedy"] = Repair.reconcile(instruction: "Inspect the command's existing effects and repair its process group before repeating work.",
+            receipt["reason"] = .string("process_termination_incomplete")
+            receipt["effects"] = .string("unknown")
+            run.detail = error
+            receipt["remedy"] = Repair.reconcile(instruction: "Inspect the command's existing effects and repair its process group before repeating work.",
                 nextCall: .object(["tool": .string("app"), "input": .object(["find": .string("shell")])]))
         } else if exit.timedOut {
-            if !exitIsAnswer { envelope["reason"] = .string("watchdog_timeout") }
-            envelope["detail"] = .string("""
+            if !exitIsAnswer { receipt["reason"] = .string("watchdog_timeout") }
+            run.detail = """
                 The process exceeded the effective \(clampedTimeout)-second builder timeout and its owned process group was terminated. \
                 Check what changed before retrying. If a native action handles the remaining work, use its receipt.
-                """)
+                """
         } else if exit.stopped {
-            envelope["reason"] = .string("stopped")
-            envelope["detail"] = .string(exit.launched
+            receipt["reason"] = .string("stopped")
+            run.detail = exit.launched
                 ? "Stopped the owned process group. Captured output is saved in the audit; any changes already made remain."
-                : "Stopped before launch. Nothing ran.")
+                : "Stopped before launch. Nothing ran."
         }
-        if !resolvedCompatRewrites.isEmpty {
-            envelope["compat_rewrites"] = .array(resolvedCompatRewrites.map { .string($0) })
-        }
-        if envStdoutTruncated || envStderrTruncated || pipeTruncated {
-            envelope["_truncated"] = .bool(true)
-        }
-        if let auditErr { envelope["audit_error"] = .string(auditErr) }
-        return .object(envelope)
+        if !resolvedCompatRewrites.isEmpty { run.compatRewrites = resolvedCompatRewrites }
+        if envStdoutTruncated || envStderrTruncated || pipeTruncated { run.truncated = true }
+        return run.told(status: status, receipt)
     }
 }

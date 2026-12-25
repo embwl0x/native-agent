@@ -41,10 +41,6 @@ public final class TurnsFacade {
         return await AgentScreenPreview.paneText(room, pages: pages, root: dataRoot, scope: scope, jobs: jobStore, invocation: preview)
     }
 
-    public var activityDidChange: (@MainActor () -> Void)? {
-        get { runtime.activityDidChange }
-        set { runtime.activityDidChange = newValue }
-    }
     public var busySessions: Set<String> {
         get { runtime.busySessions }
         set { runtime.busySessions = newValue }
@@ -81,7 +77,6 @@ public final class TurnsFacade {
         get { runtime.lifecycleStore }
         set { runtime.lifecycleStore = newValue }
     }
-    @ObservationIgnored public var streamingTexts: [String: String] = [:]
     @ObservationIgnored private var streamingBubbles: [String: StreamingBubbleSlot] = [:]
     @ObservationIgnored var turnFacePublication: Task<Void, Never>?
     @ObservationIgnored var turnFaceProjection: TurnFaceProjection?
@@ -128,22 +123,12 @@ public final class TurnsFacade {
         lifecycleBySession[sessionId]
     }
 
-    public func isReplyTextSettled(_ sessionId: String) -> Bool {
-        runtime.lifecycle(for: sessionId)?.replyTextSettled == true
-    }
-
-    public var visiblyWorkingSessionIDs: Set<String> {
-        busySessions.union(streamingSessions).filter { !isReplyTextSettled($0) }
-    }
-
-
     @discardableResult
     public func finishRuntime(sessionId: String, generation: Int) -> Bool {
         runtime.finishRuntime(sessionId: sessionId, generation: generation)
     }
 
     public func clearStreamingBubbleState(_ sessionId: String) {
-        streamingTexts[sessionId] = nil
         setStreamingBubbleID(nil, for: sessionId)
         replyingSessions.remove(sessionId)
     }

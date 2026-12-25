@@ -3,20 +3,20 @@ import PersistenceCore
 // Blueprint: | `ShelfReadArgs.swift` | Declared arguments for `ShelfReadArgs` |
 
 struct ShelfReadArgs: StandingBotArgs {
-    static let idField = DoorFieldDescriptor.string("id", """
-        One helper: its UUID from bot.list or its exact name. A unique saved agent contact's name or address reads that contact's \
+    static let idField = DoorFieldDescriptor("id", ThingArgument.nullable(ThingArgument.schema(BotEntry.self, """
+        One helper, or its exact name. A unique saved agent contact's name or address reads that contact's \
         conversation as agent.read does, with limit only.
-        """).nullable()
+        """)), required: false)
     static let sinceField = DoorFieldDescriptor.string("since",
         "Exclusive start as a local date word, YYYY-MM-DD or ISO 8601 time with time zone.", format: "date-time").nullable()
     static let topicField = DoorFieldDescriptor("topic", ToolSchema.nullable(ToolSchema.strSchema("Text to find in replies.")), required: false)
-    static let limitField = DoorFieldDescriptor("limit", ToolSchema.nullable(ToolSchema.intSchema(minimum: 1, maximum: 100)), required: false)
+    static let limitField = DoorFieldDescriptor("limit", ToolSchema.nullable(ToolSchema.intSchema("Replies, default 20, at most 100.", minimum: 1)), required: false)
     static let includeReadField = DoorFieldDescriptor("include_read", ToolSchema.nullable(ToolSchema.boolSchema()), required: false)
     static let markReadField = DoorFieldDescriptor("mark_read", ToolSchema.nullable(ToolSchema.boolSchema("Mark only returned entries read. Default false.")), required: false)
     static let sortField = DoorFieldDescriptor.suggestedString("sort", ["newest_first", "oldest_first", "oldest_unread"],
         "Default newest_first; oldest_unread selects unread only. newest, latest, recent, desc, oldest, earliest and asc read the same.").nullable()
     static let offsetField = DoorFieldDescriptor("offset", ToolSchema.nullable(ToolSchema.intSchema("Zero-based offset in matching replies. Use without cursor.", minimum: 0)), required: false)
-    static let cursorField = DoorFieldDescriptor("cursor", ToolSchema.nullable(ToolSchema.strSchema("nextCursor from the previous page.")), required: false)
+    static let cursorField = DoorFieldDescriptor("cursor", ToolSchema.nullable(ToolSchema.strSchema("next_cursor from the previous page.")), required: false)
     static let doorFields = [
         idField, sinceField, topicField, limitField, includeReadField, markReadField,
         sortField, offsetField, cursorField
@@ -34,7 +34,7 @@ struct ShelfReadArgs: StandingBotArgs {
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         _ = door.omit { _, value in value == .string("") }
-        id = try door.string(Self.idField)
+        id = try door.thingID(Self.idField)
         since = try door.string(Self.sinceField)
         topic = try door.string(Self.topicField)
         limit = try door.int(Self.limitField)

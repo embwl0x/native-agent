@@ -97,11 +97,19 @@ public final class PersonaFacade {
         let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
         var documents: [PersonaDocSpec] = []
         for spec in PersonaEngine.personalityDocSpecsFixed {
+            if spec.id == "USER" {
+                let recall = try MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot)
+                let picture = try await storage.userPromptCore(surface: "chat", includePins: recall)
+                documents.append(PersonaDocSpec(id: spec.id, title: spec.title, content: picture.page, updatedAt: nil,
+                                                passages: try await storage.selfPassages(document: spec.id)))
+                continue
+            }
             let changedAt = try await storage.selfChangedAt(document: spec.id, persona: SelfInMind.canonical)
             guard let content = try await storage.selfText(document: spec.id, persona: SelfInMind.canonical) else {
                 throw PersonaEngineError.missingRequiredDocument(document: spec.id)
             }
-            documents.append(PersonaDocSpec(id: spec.id, title: spec.title, content: content, updatedAt: changedAt))
+            documents.append(PersonaDocSpec(id: spec.id, title: spec.title, content: content, updatedAt: changedAt,
+                                            passages: try await storage.selfPassages(document: spec.id)))
         }
         return documents
     }
@@ -129,20 +137,20 @@ public final class PersonaFacade {
             }
             return next
         }
-        var activityFailure: String?
-        if change.changed { activityFailure = await owner.recordPersonaDocumentSaved(docId: docId) }
+        if change.changed { await owner.recordPersonaDocumentSaved(docId: docId) }
         let changedAt: String?
         let readback: String?
+        let passages: [PersonaDocSpec.Passage]
         do {
             changedAt = try await storage.selfChangedAt(document: docId, persona: SelfInMind.canonical)
             readback = try await storage.selfText(document: docId, persona: SelfInMind.canonical)
+            passages = try await storage.selfPassages(document: docId)
         } catch {
             throw PersonaWriteError.ioFailure(
                 "\(docId) was saved, but its readback is unavailable. Read the saved document before repeating an edit. "
-                    + error.localizedDescription + (activityFailure.map { " " + $0 } ?? ""))
+                    + error.localizedDescription)
         }
         guard let saved = readback else { throw PersonaEngineError.underlying("\(docId) was saved but is no longer held in mind.") }
-        if let activityFailure { throw PersonaWriteError.ioFailure(activityFailure) }
-        return PersonaDocSpec(id: spec.id, title: spec.title, content: saved, updatedAt: changedAt)
+        return PersonaDocSpec(id: spec.id, title: spec.title, content: saved, updatedAt: changedAt, passages: passages)
     }
 }

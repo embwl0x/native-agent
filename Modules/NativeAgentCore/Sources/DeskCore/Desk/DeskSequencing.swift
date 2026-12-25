@@ -176,7 +176,7 @@ public enum DeskSequencing {
                 isDeferred: isDef,
                 isReady: ready,
                 blockedByCycle: cyc,
-                doneCount: descendants.filter { $0.status.isTerminal }.count,
+                doneCount: descendants.count { $0.status.isTerminal },
                 totalCount: descendants.count
             )
         }

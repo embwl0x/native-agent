@@ -21,6 +21,10 @@ final class SwiftCodexImageGenerationClient: Sendable {
 
         let trimmedPrompt = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty else { throw ImageGenerationToolError.missingPrompt }
+        let environment = ProcessInfo.processInfo.environment
+        guard let executable = try? CodexExecutable.resolveCodexExecutable(environment: environment) else {
+            throw ImageGenerationToolError.codexUnavailable
+        }
         let authPath = ChatGPTTransport.preferredAuthPath(dataRoot: dataRoot)
         let codexHome = ChatGPTTransport.codexHomeForChild(authPath: authPath)
         try await ChatGPTTransport.prepareCodexChildHome(codexHome, authPath: authPath)
@@ -37,13 +41,14 @@ final class SwiftCodexImageGenerationClient: Sendable {
         try FileManager.default.createDirectory(at: isolatedCWD, withIntermediateDirectories: true)
         let lastMessagePath = auditDir.appendingPathComponent("\(runId)-last-message.txt", isDirectory: false)
 
-        let referencePaths = try request.references.enumerated().map { index, reference -> String in
+        var referencePaths: [String] = []
+        defer { for path in referencePaths { try? FileManager.default.removeItem(atPath: path) } }
+        for (index, reference) in request.references.enumerated() {
             let url = auditDir.appendingPathComponent("reference-\(index).\(reference.mimeType.dropFirst(6))")
             try reference.data.write(to: url, options: .atomic)
             _ = chmod(url.path, 0o600)
-            return url.path
+            referencePaths.append(url.path)
         }
-        defer { for path in referencePaths { try? FileManager.default.removeItem(atPath: path) } }
         let prompt = Self.codexPrompt(for: request, prompt: trimmedPrompt)
             + (referencePaths.isEmpty ? "" : """
                 \nEdit targets/reference paths, in order: \(referencePaths.joined(separator: ", ")). These images are attached; use the built-in \
@@ -57,12 +62,12 @@ final class SwiftCodexImageGenerationClient: Sendable {
         )
         for path in referencePaths { arguments.insert(contentsOf: ["--image", path], at: arguments.count - 2) }
         let invocation = CodexImageGenerationInvocation(
-            executable: "/usr/bin/env",
+            executable: executable.path,
             arguments: arguments,
             cwd: isolatedCWD,
             timeoutSeconds: request.timeoutSeconds,
             lastMessagePath: lastMessagePath,
-            environment: Self.scrubbedEnvironment(codexHome: codexHome)
+            environment: Self.scrubbedEnvironment(codexHome: codexHome, source: environment)
         )
 
         let processResult: CodexImageGenerationProcessResult
@@ -107,7 +112,8 @@ final class SwiftCodexImageGenerationClient: Sendable {
                 for (index, path) in newImages.enumerated() {
                     do {
                         guard let raster = CodexImageRaster.inspect(try Data(contentsOf: path)) else { throw ImageGenerationToolError.invalidImageData }
-                        evidence.append(.object([
+                        var measured = raster.evidence(size: request.size, format: request.outputFormat)
+                        measured.merge([
                             "index": .int(Int64(index)),
                             "tool": .string("image_gen.imagegen"), "transport": .string("codex_builtin"),
                             "finalReplyAvailability": .string(processResult.lastMessageFailure == nil ? "available" : "unavailable"),
@@ -127,15 +133,10 @@ final class SwiftCodexImageGenerationClient: Sendable {
                             "requestedQuality": .string(request.quality ?? "auto"), "outboundQuality": .string("not_exposed"),
                             "qualityRequestForwarding": .string("prompt_preference"), "observedQuality": .string("unknown"),
                             "qualityFulfillment": .string("unknown"), "requestedSize": .string(request.size ?? "auto"),
-                            "requestedOutputFormat": .string(request.outputFormat), "requestedBackground": .string(request.background),
-                            "actualFormat": .string(raster.format), "actualWidth": .int(Int64(raster.width)), "actualHeight": .int(Int64(raster.height)),
-                            "actualHasAlpha": .bool(raster.hasAlpha),
-                            "sizeFulfillment": .string(SwiftCodexImageGenerationClient.sizeFulfillment(requested: request.size ?? "auto",
-                                observed: "\(raster.width)x\(raster.height)")),
-                            "formatFulfillment": .string(SwiftCodexImageGenerationClient.qualityFulfillment(requested: request.outputFormat,
-                                observed: raster.format)),
+                            "requestedBackground": .string(request.background),
                             "actionFulfillment": .string("unknown"),
-                        ]))
+                        ]) { _, value in value }
+                        evidence.append(.object(measured))
                         sourceImages.append(path)
                     } catch {
                         failures.append(.object([
@@ -148,9 +149,7 @@ final class SwiftCodexImageGenerationClient: Sendable {
                     let detail = [processResult.lastMessage, processResult.stderr, processResult.stdout]
                         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                         .first { !$0.isEmpty } ?? "no stderr"
-                    let error = processResult.exitCode == 127
-                        ? ImageGenerationToolError.codexUnavailable
-                        : ImageGenerationToolError.codexFailed(exitCode: processResult.exitCode, message: detail)
+                    let error = ImageGenerationToolError.codexFailed(exitCode: processResult.exitCode, message: detail)
                     failures.append(.object([
                         "stage": .string("worker"), "exitCode": .int(Int64(processResult.exitCode)),
                         "error": .string(error.localizedDescription),
@@ -184,7 +183,7 @@ final class SwiftCodexImageGenerationClient: Sendable {
     ) -> [String] {
         let model = controllerModel.trimmingCharacters(in: .whitespacesAndNewlines)
         return [
-            "codex", "exec",
+            "exec",
             "--json", "--skip-git-repo-check",
             "--ignore-user-config", "--ignore-rules", "--strict-config",
             "--enable", "image_generation",
@@ -209,13 +208,12 @@ final class SwiftCodexImageGenerationClient: Sendable {
     }
 
     static func scrubbedEnvironment(
-        codexHome: URL, source: [String: String] = ProcessInfo.processInfo.environment
+        codexHome: URL, source: [String: String]
     ) -> [String: String] {
         let allowed = Set(["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES"])
         var result = source.filter { allowed.contains($0.key) }
         result["HOME"] = source["HOME"] ?? NSHomeDirectory()
-        result["PATH"] = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path
-            + ":" + (source["PATH"] ?? "/usr/bin:/bin")
+        result["PATH"] = CodexExecutable.augmentedPath(source["PATH"])
         result["CODEX_HOME"] = codexHome.path
         return result
     }
@@ -312,38 +310,5 @@ final class SwiftCodexImageGenerationClient: Sendable {
     private static func modificationDate(_ url: URL) -> Date {
         (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
             ?? .distantPast
-    }
-
-    static func qualityFulfillment(requested: String, observed: String) -> String {
-        let requested = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let observed = observed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if requested == "auto" { return observed.isEmpty || observed == "unknown" ? "unknown" : "backend_selected" }
-        guard !observed.isEmpty, observed != "unknown" else { return "unknown" }
-        return requested == observed ? "fulfilled" : "not_fulfilled"
-    }
-
-    static func sizeFulfillment(requested: String, observed: String) -> String {
-        let requested = requested.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let observed = observed.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if requested == "auto" { return observed.isEmpty || observed == "unknown" ? "unknown" : "backend_selected" }
-        guard !observed.isEmpty, observed != "unknown" else { return "unknown" }
-        if requested == observed { return "fulfilled" }
-        guard let wanted = ratioRequest(requested), let got = aspectRatio(observed) else {
-            return "not_fulfilled"
-        }
-        return abs(wanted - got) <= 0.02 * max(wanted, got) ? "fulfilled" : "not_fulfilled"
-    }
-
-    static func ratioRequest(_ text: String) -> Double? {
-        guard !text.contains("x"), !text.contains("*") else { return nil }
-        return aspectRatio(text)
-    }
-
-    static func aspectRatio(_ text: String) -> Double? {
-        let parts = text.split(whereSeparator: { $0 == "x" || $0 == ":" || $0 == "*" })
-        guard parts.count == 2,
-              let width = Double(parts[0]), let height = Double(parts[1]),
-              width > 0, height > 0 else { return nil }
-        return width / height
     }
 }

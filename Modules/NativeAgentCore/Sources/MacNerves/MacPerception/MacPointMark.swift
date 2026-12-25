@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 import NativeAgentCore
-// Blueprint: | `MacPointMark.swift` | `MacPointMark`: where the agent points, resolved by reads alone from a look's handle or image point; what is no longer certain refuses |
+// Blueprint: | `MacPointMark.swift` | `MacPointMark`: where the agent points, resolved by reads alone from a look's handle or image point, an item of the Dock as itself; what is no longer certain refuses |
 
 public struct MacPointMark: Sendable, Equatable {
     public enum Place: Sendable, Equatable {
@@ -75,7 +75,14 @@ public struct MacPointMark: Sendable, Equatable {
             return .failure(Refusal(code: MacLookFrameStore.ResolveFailure.staleFrame.rawValue,
                 reason: "That image has no capture identity; look again with pixels:true."))
         }
-        if let drift = capture.refusal(at: point, now: Date(), context: context) {
+        if let shown = capture.docked?.first(where: { point.isInside($0.frame) }) {
+            do {
+                let item = try MacDockItems.now(shown, context: context)
+                return .success(MacPointMark(frame: item.shown.frame, role: "AXDockItem", label: shown.title, app: "Dock",
+                    pid: MacAppActGate.pointPID(x: item.shown.x + item.shown.w / 2, y: item.shown.y + item.shown.h / 2)))
+            } catch { return .failure(Refusal(code: error.code, reason: error.reason)) }
+        }
+        if let drift = capture.refusal(at: point, in: capture.window(at: point), now: Date(), context: context) {
             return .failure(Refusal(code: drift.code, reason: drift.reason))
         }
         let pid = MacAppActGate.pointPID(x: point.x, y: point.y)

@@ -5,7 +5,7 @@ import SenseCore
 // Blueprint: | `TurnProgram+Recovery.swift` | Validate the saved turn log and pair starts with calls and results since the last resume |
 
 extension TurnProgram {
-    typealias Round = (ordinal: Int, ids: [String], used: Set<Int>, held: JSONValue?)
+    typealias Round = (ordinal: Int, ids: [String], used: Set<Int>, held: [JSONValue?])
 
     struct StartedCall: Sendable {
         let id: String?
@@ -54,7 +54,7 @@ extension TurnProgram {
                 startedAt: start["startedAt"]?.stringValue.flatMap(TurnTraceEvent.parseISO8601),
                 invocationID: start["invocationID"]?.nonblankString, held: start["held"]?.nonblankString)
             open[identity] = (index, started)
-            if started.held != nil, !AppToolExecutor.isTurnPlanCall(name, input: .object(input)) { heldStarts.append(started) }
+            if started.held != nil { heldStarts.append(started) }
         }
 
         mutating func receive(_ event: [String: JSONValue], round: Round?) {
@@ -80,10 +80,10 @@ extension TurnProgram {
             throw PersistenceCoreError.ioFailure("The turn could not resume because its saved log has no opening message.")
         }
         for (index, row) in log.enumerated() {
-            guard let entry = row.objectValue, ["event", "start", "streamed", "arrival"].count(where: { entry[$0] != nil }) == 1,
+            guard let entry = row.objectValue, ["event", "start", "streamed", "arrival", "shown"].count(where: { entry[$0] != nil }) == 1,
                   entry["event"].map({ Self.isValidSavedEvent($0, opening: index == 0) }) == true
                     || entry["start"]?.objectValue?["id"]?.stringValue?.isEmpty == false
-                    || entry["streamed"]?.stringValue != nil || entry["arrival"]?.objectValue != nil else {
+                    || entry["streamed"]?.stringValue != nil || entry["arrival"]?.objectValue != nil || entry["shown"]?.objectValue != nil else {
                 throw PersistenceCoreError.ioFailure("The turn could not resume because row \(index + 1) of its saved log is invalid.")
             }
         }

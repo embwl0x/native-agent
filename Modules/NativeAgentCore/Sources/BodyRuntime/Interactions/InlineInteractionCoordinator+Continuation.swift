@@ -7,7 +7,7 @@ import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
 import DeskCore
-// Blueprint: | `InlineInteractionCoordinator+Continuation.swift` | Claim before replay; settle after Stop; a continuation the app closed during is left waiting with its retry, never run again by itself. |
+// Blueprint: | `InlineInteractionCoordinator+Continuation.swift` | Claim before replay; settle after Stop; a continuation the app closed during is left waiting with its retry, never run again by itself; one it closed before is claimed at the next start, unless the turn that raised it resumes; a follow-up that did not finish or reach whoever asked says so on the card. |
 extension InlineInteractionCoordinator {
     func resumeOnce(
         _ interaction: InlineInteraction,
@@ -28,19 +28,10 @@ extension InlineInteractionCoordinator {
         guard let continuation = interaction.continuation, continuation.state == .waiting,
               continuation.resumedByTurnId == nil,
               resumesInFlight[interaction.id] == nil else { return nil }
-        let carried: (sources: [String], elevated: [String])
-        do {
-            carried = try PeerDataTaint.steer(in: .object([
-                "sources": interaction.continuation?.peerSources.map { .array($0.map(JSONValue.string)) } ?? .null,
-                "elevated": interaction.continuation?.elevatedPeerSources.map { .array($0.map(JSONValue.string)) } ?? .null,
-            ]))
-        } catch {
-            RepairOwed.owe(dataRoot, id: "interaction.provenance:" + interaction.id, kind: .run,
-                operation: "interaction.provenance:" + interaction.id, owner: "Inline interaction " + interaction.id,
-                words: error.localizedDescription,
-                lever: "Preserve the waiting interaction and repair its recorded provenance before continuation.")
-            return nil
-        }
+        let carried = PeerDataTaint.steerOrUnrecorded(in: .object([
+            "sources": interaction.continuation?.peerSources.map { .array($0.map(JSONValue.string)) } ?? .null,
+            "elevated": interaction.continuation?.elevatedPeerSources.map { .array($0.map(JSONValue.string)) } ?? .null,
+        ]))
         let servesRunningTurn = turn.map {
             $0.id == continuation.originTurnId && $0.session == sessionID && serves(dataRoot: $0.dataRoot)
         } == true
@@ -138,7 +129,7 @@ extension InlineInteractionCoordinator {
         var origin = recordedOrigin.envelope
         if let continuation = record.continuation, continuation.signatureReceipt?.isEmpty == false {
             let witness = InlineInteractionSignatureWitness.Witness(
-                sessionID: sessionID, interactionID: record.id, continuation: continuation,
+                sessionID: sessionID, interactionID: continuation.askedBy, continuation: continuation,
                 originEnvelope: origin, interaction: record)
             let signed = try await Task.detached { try InlineInteractionSignatureWitness.isStillSigned(witness, dataRoot: self.dataRoot) }.value
             guard signed else {
@@ -207,14 +198,13 @@ extension InlineInteractionCoordinator {
             return (hostResult, [])
         }
         let replayed = record.continuation?.replayedAt != nil
-        var prompt: String
-        if record.continuation?.mode == .continueTurn, record.state.outcome != nil,
-           let text = record.continuation?.resumeText, !text.isEmpty {
-            prompt = text
-        } else {
-            prompt = continuationPrompt(for: record, replayed: replayed,
-                                        replayedResult: record.continuation?.replayedResult)
+        let look: String?
+        do { look = try await Birth.lookAfter(record, dataRoot: dataRoot) } catch {
+            recordControlFailure(record.id, error: error)
+            look = nil
         }
+        var prompt = continuationPrompt(for: record, replayed: replayed,
+                                        replayedResult: record.continuation?.replayedResult, look: look)
         if !queued.text.isEmpty { prompt += "\n\n" + queued.text }
         let binding: InlineInteractionModelOverride.Binding? = try {
             guard record.kind == .modelChoice, let outcome = record.state.outcome,
@@ -228,7 +218,6 @@ extension InlineInteractionCoordinator {
         record.continuation?.state = .replaying
         try await persistTransition(record, from: .claimed, sessionID: sessionID)
         try Task.checkCancellation()
-        let synthetic = servesRunningTurn || prompt != record.continuation?.resumeText
         var continuationTurn = replayTurn
         if servesRunningTurn {
             let steering = PeerDataTaint.carried(turn: replayTurn)
@@ -239,10 +228,18 @@ extension InlineInteractionCoordinator {
         let resumedTurn = continuationTurn
             .with(\.session, sessionID)
             .with(\.modelOverride, binding)
-            .with(\.rows.questionRunID, synthetic ? record.continuation?.originRunId : nil)
+            .with(\.rows.questionRunID, record.continuation?.originRunId)
         let admitted: Bool
-        do { admitted = try await startTurn(prompt, sessionID, synthetic, resumedTurn) }
-        catch {
+        do { admitted = try await startTurn(prompt, sessionID, true, resumedTurn) }
+        catch let unfinished as TurnContinuationRuntime.CardFollowUpUnfinished {
+            let words = TurnSecretRedactor.redactText(unfinished.localizedDescription)
+            nativeLog("[interaction] card %@: %@", record.id, words)
+            if case .settled(var outcome) = record.state {
+                outcome.summary += " " + words
+                record.state = .settled(outcome)
+            }
+            return (nil, queued.handoff)
+        } catch {
             try Task.checkCancellation()
             throw error
         }
@@ -252,23 +249,48 @@ extension InlineInteractionCoordinator {
         }
         return (nil, queued.handoff)
     }
+    private static let closedUnderway = "The app closed while this was underway; whether it took effect is unknown. It was not run again."
+
     @discardableResult
     func settleInterrupted(sessionID: String) async -> Bool {
         guard case .success(let pairs) = await checkedInteractionsByRow(sessionID: sessionID) else { return false }
         var settled = true
-        for (_, interaction) in pairs where interaction.state == .running && interaction.waitingOn == nil && !begunHere.contains(interaction.id) {
-            let stopped = interaction.stopped(reason: "The app closed while this was underway; whether it took effect is unknown. It was not run again.")
+        for (_, interaction) in pairs where !begunHere.contains(interaction.id) {
+            var next = interaction.stopped(reason: Self.closedUnderway)
+            if interaction.grant != nil {
+                next.state = .pending
+                next.settledAt = nil
+            }
+            guard (interaction.state == .running && interaction.waitingOn == nil)
+                    || (interaction.state == .stopped(reason: Self.closedUnderway) && interaction.grant != nil) else { continue }
             do {
-                try await persist(stopped, sessionID: sessionID, ifRevision: interaction.revision,
-                                  expecting: { $0.state == .running })
+                try await persist(next, sessionID: sessionID, ifRevision: interaction.revision)
             } catch {
                 nativeLog("[interaction] interrupted card not settled for \(interaction.id): \(error)")
                 settled = false
             }
         }
+        if !pairs.isEmpty {
+            do { try await TurnRunner.keepNewestAskings(at: Self.path(sessionID, dataRoot)) }
+            catch {
+                nativeLog("[interaction] repeated askings not joined in \(sessionID): \(error)")
+                settled = false
+            }
+        }
         for (_, interaction) in pairs where resumesInFlight[interaction.id] == nil {
-            guard interaction.state.outcome != nil || interaction.state == .declined, let state = interaction.continuation?.state,
-                  state == .claimed || state == .replaying else { continue }
+            guard interaction.state.outcome != nil || interaction.state == .declined, let continuation = interaction.continuation else { continue }
+            let state = continuation.state
+            if state == .waiting, continuation.reason == nil, let origin = continuation.originTurnId {
+                do {
+                    guard try TurnCheckpoint.read(dataRoot: dataRoot, sessionId: sessionID, turnId: origin) == nil else { continue }
+                    await resumeOnce(interaction, sessionID: sessionID, turn: nil)
+                } catch {
+                    nativeLog("[interaction] the turn behind \(interaction.id) could not be read: \(error)")
+                    settled = false
+                }
+                continue
+            }
+            guard state == .claimed || state == .replaying else { continue }
             var waiting = interaction
             waiting.continuation?.state = .waiting
             waiting.continuation?.reason = "The app closed while this was continuing; whether it took effect is unknown. It was not run again."
@@ -288,7 +310,8 @@ extension InlineInteractionCoordinator {
     public func continuationPrompt(
         for interaction: InlineInteraction,
         replayed: Bool = false,
-        replayedResult: String? = nil
+        replayedResult: String? = nil,
+        look: String? = nil
     ) -> String {
         var lines = ["[NativeAgent internal interaction continuation]"]
         switch interaction.state {
@@ -313,13 +336,18 @@ extension InlineInteractionCoordinator {
             } else if let toolName, interaction.continuation?.mode == .retryBlockedTool {
                 lines.append("The \(toolName) call that was blocked can now run. Make it once, then carry on with the original request.")
             } else {
-                lines.append("Continue the interrupted request now.")
+                lines.append(look ?? "Continue the interrupted request now.")
             }
             lines.append("Do not raise this request again.")
         case .declined:
             lines.append("The user declined the \(interaction.kind.rawValue) request you raised.")
-            lines.append("Consequence you promised them: \(interaction.declineConsequence)")
-            lines.append("Do not ask again. Carry on without it and say plainly what you could not do.")
+            if let look {
+                lines.append("Do not ask again.")
+                lines.append(look)
+            } else {
+                lines.append("Consequence you promised them: \(interaction.declineConsequence)")
+                lines.append("Do not ask again. Carry on without it and say plainly what you could not do.")
+            }
         case .failed(let reason):
             lines.append("The \(interaction.kind.rawValue) request did not complete: \(reason)")
             lines.append("Do not retry it automatically.")

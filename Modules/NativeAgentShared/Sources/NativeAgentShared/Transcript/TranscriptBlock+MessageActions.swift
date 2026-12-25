@@ -3,7 +3,7 @@
 extension TranscriptBlock {
     public var allowsMessageActions: Bool {
         switch kind {
-        case .foldHeadline, .foldDetail, .gap: false
+        case .foldHeadline, .foldDetail, .change, .gap, .attachment(.settings): false
         default: true
         }
     }

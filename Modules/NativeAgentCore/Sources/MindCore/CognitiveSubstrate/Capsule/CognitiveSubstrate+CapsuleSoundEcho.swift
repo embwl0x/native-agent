@@ -90,38 +90,21 @@ extension CognitiveSubstrate {
         let fieldNodes = read.snapshot.nodes
         let crossesSessions = surface.map(dependencies.surfaceIsPrivate) ?? false
         let currentSession = Self.cleanedSessionId(currentSessionId)
-        let liveAssistantTurns = fieldNodes.filter { node in
-            node.turnKind == .live
-                && node.kind == .conversationFocus
-                && node.subjectReference.type == "chat.assistant_turn"
-                && now.timeIntervalSince(node.createdAt) >= 0
+        let turns = fieldNodes.compactMap { node -> (node: CognitiveNode, peer: String?)? in
+            guard node.turnKind == .live, node.kind == .conversationFocus,
+                  node.subjectReference.type == "chat.assistant_turn", node.createdAt <= now else { return nil }
+            if let currentSession, currentSession == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString) {
+                return (node, nil)
+            }
+            guard crossesSessions else { return nil }
+            return (node, Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot))
         }
-        let trustedPeers: Set<String>
-        if let preset = read.trustedPeerIds {
-            trustedPeers = preset
-        } else if crossesSessions {
-            let candidatePeers = Set(liveAssistantTurns.compactMap { node -> String? in
-                let sameSession = currentSession.map {
-                    $0 == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString)
-                } ?? false
-                guard !sameSession else { return nil }
-                return Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot)
-            })
-            trustedPeers = candidatePeers.isEmpty ? [] : dependencies.trustedPeers(Array(candidatePeers))
-        } else {
-            trustedPeers = []
+        let peers = Set(turns.compactMap { $0.peer })
+        let trusted = peers.isEmpty ? Set<String>() : dependencies.trustedPeers(Array(peers))
+        let agentTurns = turns.compactMap { entry -> CognitiveNode? in
+            if let peer = entry.peer, !trusted.contains(peer) { return nil }
+            return entry.node
         }
-        let agentTurns = liveAssistantTurns.filter { node in
-            let sameSession = currentSession.map {
-                $0 == Self.cleanedSessionId(node.metadata["sessionId"]?.trimmedString)
-            } ?? false
-            let peer = Self.peerIdentity(metadata: node.metadata, dataRoot: conversationDataRoot)
-            return sameSession || crossesSessions && (peer.map { trustedPeers.contains($0) } ?? true)
-        }
-        let assistantTurns = agentTurns.filter {
-            now.timeIntervalSince($0.createdAt) <= dyn.soundEchoWindow
-        }
-
         let recentAssistantTurns = agentTurns
             .sorted {
                 if $0.createdAt != $1.createdAt {
@@ -153,20 +136,11 @@ extension CognitiveSubstrate {
                 line: nil,
                 wornSignature: rutSignature, rutLine: rutLine, rutFedAgain: rutFedAgain)
         }
-        guard !assistantTurns.isEmpty else { return quiet() }
-        let admitted = assistantTurns.filter { $0.emotionalWarmth >= dyn.soundEchoWarmthFloor }
-        let candidates = admitted
-        let latestActivity = fieldNodes
-            .map(\.lastActivatedAt)
-            .max()?
-            .timeIntervalSince1970 ?? now.timeIntervalSince1970
-        let shouldEcho = Self.soundEchoShouldSpeak(seed: latestActivity, dutyCycle: dyn.soundEchoDutyCycle)
-        if !shouldEcho {
-            return quiet()
+        let candidates = agentTurns.filter {
+            now.timeIntervalSince($0.createdAt) <= dyn.soundEchoWindow && $0.emotionalWarmth >= dyn.soundEchoWarmthFloor
         }
-        if candidates.isEmpty {
-            return quiet()
-        }
+        guard !candidates.isEmpty, let latest = fieldNodes.lazy.map(\.lastActivatedAt).max(),
+              Self.soundEchoShouldSpeak(seed: latest.timeIntervalSince1970, dutyCycle: dyn.soundEchoDutyCycle) else { return quiet() }
         guard let targetWarmth = Self.soundEchoRegisterTarget(
             roomWarmth: read.affect.socialWarmth,
             mode: mode,
@@ -204,7 +178,7 @@ extension CognitiveSubstrate {
                 dampedFragments = true
                 return nil
             }
-            return (node.id, f, Self.distinctiveEchoTokens(f))
+            return (node.id, f, Set(RecallLexicalNormalization.tellingWords(f)))
         }
         guard !fragged.isEmpty else {
             return quiet()
@@ -219,27 +193,20 @@ extension CognitiveSubstrate {
         var sourceNodeIds = Set<UUID>()
         let previousNodeIds = read.capsulePresentationState.lastSoundEchoNodeIds
         var seen = Set<String>()
-        var usedTokens = Set<String>()
-        func pick() {
-            for entry in fragged {
-                guard fragments.count < dyn.soundEchoCount else { return }
-                guard !previousNodeIds.contains(entry.nodeId) else { continue }
-                if !entry.tokens.isDisjoint(with: wornFragmentTokens) {
-                    dampedFragments = true
-                    continue
-                }
-                guard entry.tokens.isDisjoint(with: usedTokens) else {
-                    dampedFragments = true
-                    continue
-                }
-                if seen.insert(entry.fragment.lowercased()).inserted {
-                    fragments.append("\u{201C}\(entry.fragment)\u{201D}")
-                    sourceNodeIds.insert(entry.nodeId)
-                    usedTokens.formUnion(entry.tokens)
-                }
+        var usedTokens = wornFragmentTokens
+        for entry in fragged {
+            guard fragments.count < dyn.soundEchoCount else { break }
+            guard !previousNodeIds.contains(entry.nodeId) else { continue }
+            guard entry.tokens.isDisjoint(with: usedTokens) else {
+                dampedFragments = true
+                continue
+            }
+            if seen.insert(entry.fragment.lowercased()).inserted {
+                fragments.append("\u{201C}\(entry.fragment)\u{201D}")
+                sourceNodeIds.insert(entry.nodeId)
+                usedTokens.formUnion(entry.tokens)
             }
         }
-        pick()
         guard !fragments.isEmpty else {
             return quiet()
         }
@@ -266,19 +233,6 @@ extension CognitiveSubstrate {
 
     static let verbalRutMinimumReplies = 4
 
-    static let notAnAddress: Set<String> = [
-        "too", "though", "tho", "anyway", "anyways", "again", "please", "yet",
-        "now", "then", "instead", "honestly", "right", "okay", "ok", "either",
-        "already", "lol", "haha", "maybe", "probably", "really", "still",
-        "first", "today", "tonight", "tomorrow", "yesterday", "here", "there",
-        "sure", "yes", "no", "yeah", "yep", "nope", "even", "ever", "all",
-        "both", "etc", "anymore", "later", "soon", "together",
-        "thanks", "thank", "thx", "ty", "cheers", "sorry", "done", "good",
-        "great", "cool", "nice", "fine", "deal", "noted", "exactly", "indeed",
-        "agreed", "true", "correct", "definitely", "absolutely", "sadly",
-        "apparently", "obviously", "otherwise", "anyhow", "besides",
-    ]
-
     static func verbalRut(
         in replies: [(text: String, tail: String?, complete: Bool)],
         minimum: Int
@@ -301,7 +255,7 @@ extension CognitiveSubstrate {
                     forms.insert(Form(kind: VerbalRut.Kind.address.rawValue, phrase: word))
                 }
             }
-            let clause = first.prefix { !",.!?:;—–".contains($0) }
+            let clause = first.prefix { !",.!?:;—–、，。！？".contains($0) }
             let openerWords = rutWords(String(clause))
             if (1...3).contains(openerWords.count) {
                 forms.insert(Form(
@@ -355,12 +309,10 @@ extension CognitiveSubstrate {
     }
 
     static func trailingVocative(_ sentence: String) -> String? {
-        guard let comma = sentence.lastIndex(of: ",") else { return nil }
+        guard let comma = sentence.lastIndex(where: { ",、，".contains($0) }) else { return nil }
         let after = String(sentence[sentence.index(after: comma)...])
         let words = rutWords(after)
-        guard words.count == 1, let word = words.first,
-              word.count >= 2, !notAnAddress.contains(word) else { return nil }
-        return word
+        return words.count == 1 && words[0].count >= 2 ? words[0] : nil
     }
 
     static func rutWords(_ text: String) -> [String] {
@@ -376,7 +328,7 @@ extension CognitiveSubstrate {
         let hay = rutWords(text)
         guard !needle.isEmpty, hay.count >= needle.count else { return false }
         return (0...(hay.count - needle.count)).contains {
-            Array(hay[$0..<($0 + needle.count)]) == needle
+            hay[$0..<($0 + needle.count)].elementsEqual(needle)
         }
     }
 
@@ -441,7 +393,7 @@ extension CognitiveSubstrate {
             current.reserveCapacity(min(text.count, 240))
             for character in text {
                 current.append(character)
-                if ".!?".contains(character) {
+                if ".!?。！？".contains(character) {
                     let sentence = current.trimmingCharacters(in: .whitespacesAndNewlines)
                     if sentence.contains(where: \.isLetter) { out.append(sentence) }
                     current = ""
@@ -453,28 +405,6 @@ extension CognitiveSubstrate {
         }
 
         return sentences(in: String(cleaned.prefix(1_600)))
-    }
-
-    static let echoStopwords: Set<String> = [
-        "that", "this", "with", "have", "from", "your", "youre", "just",
-        "what", "about", "been", "were", "they", "them", "there", "here",
-        "when", "then", "than", "like", "really", "still", "into", "onto",
-        "over", "some", "more", "most", "very", "much", "cant", "dont",
-        "wont", "didnt", "youve", "weve", "theyre", "going", "gonna",
-    ]
-
-    static func distinctiveEchoTokens(_ text: String) -> Set<String> {
-        var tokens: Set<String> = []
-        var current = ""
-        for ch in text.lowercased() {
-            if ch.isLetter { current.append(ch) }
-            else {
-                if current.count >= 4, !echoStopwords.contains(current) { tokens.insert(current) }
-                current = ""
-            }
-        }
-        if current.count >= 4, !echoStopwords.contains(current) { tokens.insert(current) }
-        return tokens
     }
 
     private func soundEchoFragment(_ summary: String, maxCharacters: Int) -> String? {

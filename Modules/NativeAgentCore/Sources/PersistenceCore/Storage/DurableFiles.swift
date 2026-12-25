@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Darwin
 import Synchronization
@@ -12,6 +11,10 @@ extension CocoaError {
 public enum DurableFiles {
 
     package static func openRegularFeed(_ path: URL) throws -> FileHandle {
+        try opened(path).file
+    }
+
+    static func opened(_ path: URL) throws -> (file: FileHandle, info: stat) {
         let fd = open(path.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else {
             let code = errno
@@ -26,7 +29,7 @@ public enum DurableFiles {
         guard info.st_mode & S_IFMT == S_IFREG else {
             throw PersistenceCoreError.ioFailure("The feed at \(path.path) is not a regular file.")
         }
-        return handle
+        return (handle, info)
     }
 
     @concurrent public static func readJSON(_ path: URL, ifMissing: JSONValue) async throws -> JSONValue {
@@ -42,7 +45,7 @@ public enum DurableFiles {
         do {
             return try JSONValue.parse(data)
         } catch {
-            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            let digest = SHA256Hex.of(data)
             var copy = path.deletingLastPathComponent()
                 .appendingPathComponent("\(path.lastPathComponent).corrupt-\(digest.prefix(12))")
             var quarantine: String?
@@ -79,10 +82,15 @@ public enum DurableFiles {
     }
 
     @concurrent public static func writeJSON(_ value: JSONValue, to path: URL) async throws {
+        _ = try await writeJSONReturningBytes(value, to: path)
+    }
+
+    @concurrent package static func writeJSONReturningBytes(_ value: JSONValue, to path: URL) async throws -> Data {
         let dir = path.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let payload = try value.serializedData(pretty: true)
         try Self.atomicWrite(payload, to: path)
+        return payload
     }
 
     @concurrent public static func writeDataAtomicDurableAsync(_ data: Data, to path: URL) async throws {
@@ -148,10 +156,10 @@ public enum DurableFiles {
         to path: URL,
         durable: Bool = false,
         privateFile: Bool = false,
-        trackingRevision: Bool = false
+        trackingRevision: Bool = false,
+        capped: Bool = false
     ) throws -> AppendRevision? {
-        if !JSONLPathOwnedAppendPermit.isInsideCappedAppend,
-           jsonlPathOwnedCapPolicy(for: path) != nil {
+        if !capped, jsonlPathOwnedCapPolicy(for: path) != nil {
             throw JSONLPathOwnedAppendError.rawAppendToPathOwnedFeed(
                 path.standardizedFileURL.path
             )
@@ -171,6 +179,14 @@ public enum DurableFiles {
         var info = stat()
         guard unsafe fstat(fd, &info) == 0 else {
             throw PersistenceCoreError.ioFailure("Cannot inspect append framing at \(path.path): \(unsafe String(cString: strerror(errno)))")
+        }
+        if privateFile {
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid() else {
+                throw PersistenceCoreError.ioFailure("Cannot append private data to \(path.path). Expected a regular file owned by this user.")
+            }
+            if info.st_mode & 0o7777 != 0o600, fchmod(fd, 0o600) != 0 {
+                throw PersistenceCoreError.ioFailure("fchmod(append) failed: \(unsafe String(cString: strerror(errno)))")
+            }
         }
         var payload = data
         if info.st_size > 0 {
@@ -196,7 +212,6 @@ public enum DurableFiles {
                 remaining -= n
             }
         }
-        if privateFile { _ = fchmod(fd, 0o600) }
         var after = stat()
         let revision = trackingRevision && (unsafe fstat(fd, &after)) == 0 && after.st_size == info.st_size + off_t(payload.count)
             ? AppendRevision(before: .init(info), after: .init(after)) : nil
@@ -250,7 +265,7 @@ public enum DurableFiles {
         }
     }
 
-    private static func syncDescriptor(fd: Int32, path: URL, driveCache: Bool) throws {
+    static func syncDescriptor(fd: Int32, path: URL, driveCache: Bool) throws {
         var code: Int32 = 0
         for _ in 0..<8 {
             let result = driveCache ? Darwin.fcntl(fd, F_FULLFSYNC) : Darwin.fsync(fd)
@@ -262,146 +277,6 @@ public enum DurableFiles {
         throw PersistenceCoreError.ioFailure(
             "\(operation)(\(path.lastPathComponent)) failed: \(unsafe String(cString: strerror(code))) — durability unproven"
         )
-    }
-
-    @discardableResult
-    package static func atomicWrite(_ data: Data, to path: URL, fullFlush: Bool = false,
-                                    trackingRevision: Bool = false, privateFile: Bool = false,
-                                    cloningExisting: Bool = true) throws -> SnapshotTailOpLog.FileStamp? {
-        let dir = path.deletingLastPathComponent()
-        let name = path.lastPathComponent
-        let directoryFD = open(dir.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
-        guard directoryFD >= 0 else {
-            throw PersistenceCoreError.ioFailure("open(parent directory) failed: \(unsafe String(cString: strerror(errno)))")
-        }
-        defer { _ = close(directoryFD) }
-        let tmpName = ".\(UUID().uuidString.lowercased()).tmp"
-        let tmpPath = dir.appendingPathComponent(tmpName)
-
-        var existing = stat()
-        let cloned = cloningExisting && !privateFile && (unsafe fstatat(directoryFD, name, &existing, AT_SYMLINK_NOFOLLOW)) == 0
-            && (existing.st_mode & S_IFMT) == S_IFREG
-            && (existing.st_mode & (0o7777 & ~0o600)) == 0
-            && existing.st_uid == geteuid()
-            && clonefileat(directoryFD, name, directoryFD, tmpName, UInt32(CLONE_NOFOLLOW)) == 0
-        let fd = cloned
-            ? openat(directoryFD, tmpName, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
-            : openat(directoryFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        if fd < 0 {
-            let err = unsafe String(cString: strerror(errno))
-            if cloned { _ = unlinkat(directoryFD, tmpName, 0) }
-            throw PersistenceCoreError.ioFailure("open(tmp) failed: \(err)")
-        }
-        var fdClosed = false
-        var didRename = false
-        defer {
-            if !fdClosed {
-                if close(fd) != 0 {
-                    let err = unsafe String(cString: strerror(errno))
-                    FileHandle.standardError.write(Data("PersistenceCore: close(tmp fd) failed: \(err)\n".utf8))
-                }
-            }
-            if !didRename {
-                _ = unlinkat(directoryFD, tmpName, 0)
-            }
-        }
-        var base = stat()
-        guard unsafe fstat(fd, &base) == 0 else {
-            throw PersistenceCoreError.ioFailure("fstat(tmp) failed: \(unsafe String(cString: strerror(errno)))")
-        }
-        let mode = base.st_mode & 0o7777
-        guard (base.st_mode & S_IFMT) == S_IFREG, base.st_uid == geteuid(), (mode & ~0o600) == 0 else {
-            throw PersistenceCoreError.ioFailure("Temporary replacement for \(name) is not a private regular file.")
-        }
-        if mode != 0o600 {
-            guard fchmod(fd, 0o600) == 0 else {
-                throw PersistenceCoreError.ioFailure("fchmod(tmp) failed: \(unsafe String(cString: strerror(errno)))")
-            }
-        }
-        if privateFile {
-            if let acl = unsafe acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
-                _ = unsafe acl_free(UnsafeMutableRawPointer(acl))
-                throw PersistenceCoreError.ioFailure("Temporary replacement for \(name) has an access control list.")
-            }
-            guard errno == ENOENT else {
-                throw PersistenceCoreError.ioFailure("Cannot inspect ACL for \(name): \(unsafe String(cString: strerror(errno)))")
-            }
-        }
-        let baseSize = cloned ? Int(base.st_size) : 0
-        var kept = 0
-        let comparable = min(baseSize, data.count)
-        if comparable > 0 {
-            var chunk = [UInt8](repeating: 0, count: 1 << 20)
-            try unsafe data.withUnsafeBytes { raw in
-                while kept < comparable {
-                    let want = min(chunk.count, comparable - kept)
-                    let got = unsafe chunk.withUnsafeMutableBytes { unsafe pread(fd, $0.baseAddress, want, off_t(kept)) }
-                    if got < 0 {
-                        if errno == EINTR { continue }
-                        throw PersistenceCoreError.ioFailure("read(tmp) failed: \(unsafe String(cString: strerror(errno)))")
-                    }
-                    guard got > 0 else { return }
-                    let same = unsafe chunk.withUnsafeBytes { unsafe memcmp($0.baseAddress!, raw.baseAddress!.advanced(by: kept), got) } == 0
-                    if same { kept += got; continue }
-                    var index = 0
-                    while index < got, chunk[index] == raw[kept + index] { index += 1 }
-                    kept += index
-                    return
-                }
-            }
-        }
-        try unsafe data.withUnsafeBytes { raw in
-            guard raw.count > kept else { return }
-            var ptr = unsafe raw.baseAddress!.advanced(by: kept)
-            var offset = off_t(kept)
-            var remaining = raw.count - kept
-            while remaining > 0 {
-                let n = unsafe pwrite(fd, ptr, remaining, offset)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    let err = unsafe String(cString: strerror(errno))
-                    throw PersistenceCoreError.ioFailure("write(tmp) failed: \(err)")
-                }
-                guard n > 0 else { throw PersistenceCoreError.ioFailure("write(tmp) made no progress") }
-                unsafe ptr = ptr.advanced(by: n)
-                offset += off_t(n)
-                remaining -= n
-            }
-        }
-        if baseSize != data.count, cloned, ftruncate(fd, off_t(data.count)) != 0 {
-            throw PersistenceCoreError.ioFailure("truncate(tmp) failed: \(unsafe String(cString: strerror(errno)))")
-        }
-        if fullFlush {
-            try syncDescriptor(fd: fd, path: tmpPath, driveCache: true)
-        } else if fsync(fd) != 0 {
-            let err = unsafe String(cString: strerror(errno))
-            throw PersistenceCoreError.ioFailure("fsync(tmp) failed: \(err)")
-        }
-        var original = stat()
-        if trackingRevision && (unsafe fstat(fd, &original)) != 0 {
-            throw PersistenceCoreError.ioFailure("Cannot identify replacement for \(path.path): \(unsafe String(cString: strerror(errno)))")
-        }
-        if close(fd) != 0 {
-            fdClosed = true
-            let err = unsafe String(cString: strerror(errno))
-            throw PersistenceCoreError.ioFailure("close(tmp) failed: \(err)")
-        }
-        fdClosed = true
-        if renameat(directoryFD, tmpName, directoryFD, name) != 0 {
-            throw PersistenceCoreError.ioFailure("rename failed: \(unsafe String(cString: strerror(errno)))")
-        }
-        didRename = true
-        try syncDescriptor(fd: directoryFD, path: dir, driveCache: false)
-        guard trackingRevision else { return nil }
-        var current = stat()
-        guard unsafe fstatat(directoryFD, name, &current, AT_SYMLINK_NOFOLLOW) == 0,
-              original.st_dev == current.st_dev, original.st_ino == current.st_ino,
-              original.st_size == current.st_size,
-              original.st_mtimespec.tv_sec == current.st_mtimespec.tv_sec,
-              original.st_mtimespec.tv_nsec == current.st_mtimespec.tv_nsec else {
-            throw PersistenceCoreError.ioFailure("The published replacement at \(path.path) changed before confirmation.")
-        }
-        return SnapshotTailOpLog.FileStamp(current)
     }
 
     public static func syncDirectory(_ dir: URL) throws {

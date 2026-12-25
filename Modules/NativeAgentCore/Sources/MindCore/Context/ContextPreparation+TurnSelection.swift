@@ -5,6 +5,7 @@ import NativeAgentShared
 import DeskCore
 import CryptoKit
 import GRDB
+import SenseCore
 // Blueprint: | `ContextPreparation+TurnSelection.swift` | turn leases, authorization, precoverage and verified delivery |
 
 extension ContextPreparation {
@@ -19,7 +20,7 @@ extension ContextPreparation {
         let kernelSourceFingerprint: String
         let stableIncludedDocumentIDs: [String]
         let allowedPrivacy: [String]
-        let userMemoryCore: [String]
+        let carriedMemoryIDs: Set<String>
         let memoryRecallDisabled: Bool
         let livedRecallDisabled: Bool
         let excludedSourceOwners: Set<String>
@@ -41,7 +42,7 @@ extension ContextPreparation {
             kernelSourceFingerprint = kernel.key.sourceFingerprint
             stableIncludedDocumentIDs = kernel.includedDocumentIDs.map(\.rawValue)
             allowedPrivacy = request.allowedPrivacy.map(\.rawValue).sorted()
-            userMemoryCore = request.userMemoryCore
+            carriedMemoryIDs = request.carriedMemoryIDs
             memoryRecallDisabled = !request.memoryRecallEnabled
             livedRecallDisabled = !request.livedRecallEnabled
             self.excludedSourceOwners = excludedSourceOwners
@@ -58,6 +59,7 @@ extension ContextPreparation {
 
     private func generationDerivedTurnState(
         generation: ContextStoredGeneration,
+        table: ContextMindTable,
         request: ContextTurnRequest,
         mirror: RequiredDocumentMirror,
         kernel: StablePromptKernel
@@ -75,64 +77,42 @@ extension ContextPreparation {
         }
 
         let personaPrefix = ContextPersonaSourceNaming.locatorPrefix(for: mirror.personaID)
+        let personaSources = Set(mirror.documents.compactMap(\.sourceID))
         let memoryPersonaPrefix = ContextPersonaSourceNaming.scopedMemoryLocatorPrefix(for: mirror.personaID.rawValue)
-        var selectedSources: [ContextStoredSource] = []
-        selectedSources.reserveCapacity(generation.sources.count)
+        var allowedSourceIDs = Set<ContextSourceID>()
+        var precoveredSourceIDs = Set<ContextSourceID>()
+        allowedSourceIDs.reserveCapacity(generation.sources.count)
         var slotScopedMemorySourceCount = 0
         for source in generation.sources {
             try Task.checkCancellation()
             if excludedSourceOwners.contains(source.descriptor.owner) { continue }
             if !request.memoryRecallEnabled,
                ["nativeagent.memory-v2", "nativeagent.knowledge-graph"].contains(source.descriptor.owner) { continue }
-            if !request.memoryRecallEnabled || !request.livedRecallEnabled, source.descriptor.owner == "nativeagent.lived-moments" { continue }
+            if !request.livedRecallEnabled, source.descriptor.owner == "nativeagent.lived-moments" { continue }
+            var covered = source.descriptor.owner == ContextPersonaSourceNaming.owner
             if source.descriptor.owner == "nativeagent.memory-v2",
-               let memoryPersonaPrefix,
-               let record = ContextPersonaSourceNaming.memoryRecord(in: source.descriptor.canonicalLocator),
-               record.prefix == memoryPersonaPrefix[...] {
-                slotScopedMemorySourceCount += 1
+               let record = ContextPersonaSourceNaming.memoryRecord(in: source.descriptor.canonicalLocator) {
+                if let memoryPersonaPrefix, record.prefix == memoryPersonaPrefix[...] { slotScopedMemorySourceCount += 1 }
+                covered = !request.carriedMemoryIDs.isEmpty && request.carriedMemoryIDs.contains(String(record.id))
             }
-            if source.descriptor.permittedSurfaces.contains(request.surface),
-               request.allowedPrivacy.contains(source.descriptor.privacy),
-               source.descriptor.owner != ContextPersonaSourceNaming.owner
-                    || source.descriptor.canonicalLocator.hasPrefix(personaPrefix) {
-                selectedSources.append(source)
-            }
+            let id = source.descriptor.id
+            guard source.descriptor.permittedSurfaces.contains(request.surface),
+                  request.allowedPrivacy.contains(source.descriptor.privacy),
+                  source.descriptor.owner != ContextPersonaSourceNaming.owner
+                    || source.descriptor.canonicalLocator.hasPrefix(personaPrefix) && (personaSources.contains(id)
+                        || source.descriptor.canonicalLocator.hasPrefix(personaPrefix + "surfaces/")) else { continue }
+            allowedSourceIDs.insert(id)
+            if covered { precoveredSourceIDs.insert(id) }
         }
 
-        let allowedSourceIDs = Set(selectedSources.map(\.descriptor.id))
-        var precoveredSourceIDs = Set(selectedSources.lazy.filter { source in
-            source.descriptor.owner == ContextPersonaSourceNaming.owner
-                && source.descriptor.permittedSurfaces.contains(request.surface)
-        }.map(\.descriptor.id))
-        if let user = mirror.documents.first(where: { $0.id.rawValue == "USER.md" }),
-           user.permitsStablePrefix(on: request.surface) {
-            let carried = UserMDAutogenMarkers.userSection(user.text, userMemoryCore: request.userMemoryCore)
-            let facts = Set(carried.split(separator: "\n").compactMap { line in
-                line.hasPrefix("- ") ? MemoryDisplayText.projectionJoinKey(String(line.dropFirst(2))) : nil
-            })
-            let factsByCore = Dictionary(grouping: facts, by: \.core)
-            let memorySourceIDs = Set(selectedSources.lazy.filter {
-                $0.descriptor.owner == "nativeagent.memory-v2"
-            }.map(\.descriptor.id))
-            for atom in generation.atoms where atom.validToGeneration == nil
-                && memorySourceIDs.contains(atom.draft.sourceID) {
-                try Task.checkCancellation()
-                let body = MemoryDisplayText.projectionJoinKey(MemoryDisplayText.attributed(
-                    atom.draft.body, sources: ContextMemoryLead.untrustedSources(for: atom.draft)))
-                if factsByCore[body.core]?.contains(where: { $0.isCovered(by: body) }) == true {
-                    precoveredSourceIDs.insert(atom.draft.sourceID)
-                }
-            }
-        }
-
-        let protectedAgreementAtomIDs = Set(generation.atoms.lazy.filter { atom in
-            atom.validToGeneration == nil
-                && ContextCorrectionScope.isStandingAgreement(atom.draft)
-                && ContextCorrectionScope.hasTopics(atom.draft)
+        let protectedAgreementAtomIDs = Set(table.order.lazy.map { table[$0] }.filter { facts in
+            let atom = facts.atom
+            return facts.occasion.isStandingAgreement && facts.occasion.hasTopics
+                && atom.validToGeneration == nil
                 && allowedSourceIDs.contains(atom.draft.sourceID)
                 && request.allowedPrivacy.contains(atom.draft.privacy)
                 && atom.draft.permittedSurfaces.contains(request.surface)
-        }.map(\.draft.id))
+        }.map(\.atom.draft.id))
         let derived = GenerationDerivedTurnState(
             allowedSourceIDs: allowedSourceIDs,
             precoveredSourceIDs: precoveredSourceIDs,
@@ -153,10 +133,10 @@ extension ContextPreparation {
         try await prepareTurn(request, associationReader: nil)
     }
 
-    package func rehearseTurn(_ request: ContextTurnRequest) throws {
+    package func standReady(_ request: ContextTurnRequest) {
         guard started, mode == .active, let generation = activeStoredGeneration, let snapshot = arena.currentSnapshot() else { return }
-        try Task.checkCancellation()
-        _ = try generationInputs(request, generation: generation, snapshot: snapshot)
+        _ = try? generationInputs(request, generation: generation, snapshot: snapshot)
+        _ = try? feedbackReading(for: generation)
     }
 
     private func generationInputs(_ request: ContextTurnRequest, generation: ContextStoredGeneration, snapshot: ContextGenerationSnapshot)
@@ -168,7 +148,18 @@ extension ContextPreparation {
         guard let mirror, let kernel = mirror.kernel(for: surface) else {
             throw ContextTurnPreparationError.kernelUnavailable(surface: request.surface, personaIDHint: request.personaIDHint)
         }
-        return (mirror, kernel, try generationDerivedTurnState(generation: generation, request: request, mirror: mirror, kernel: kernel))
+        if !ReplyInfluence.voice.enabled() {
+            let documents = mirror.documents.filter { !ReplyInfluence.expressive.contains(String($0.id.rawValue.dropLast(3))) }
+            let fingerprint = ContextStableID.digest(parts: documents.flatMap { [$0.id.rawValue, $0.sourceHash] })
+            let key = try StablePromptKernelKey(personaID: mirror.personaID, surfaceVariant: surface, sourceFingerprint: fingerprint)
+            let plain = try StablePromptKernel(key: key, includedDocumentIDs: [RequiredDocumentID(rawValue: "AGENTS.md")],
+                requestedPersonaOverride: kernel.requestedPersonaOverride, surfaceGuidance: kernel.surfaceGuidance)
+            let filtered = try RequiredDocumentMirror(personaID: mirror.personaID, sourceFingerprint: fingerprint, documents: documents, kernels: [plain])
+            return (filtered, plain, try generationDerivedTurnState(generation: generation, table: snapshot.table, request: request,
+                                                                   mirror: filtered, kernel: plain))
+        }
+        return (mirror, kernel, try generationDerivedTurnState(generation: generation, table: snapshot.table, request: request,
+                                                                  mirror: mirror, kernel: kernel))
     }
 
     package typealias AssociationReader = @Sendable ([String: ContextAtomID], ContextStoredGeneration, NeedSignal) async throws -> (verified: Set<ContextAtomID>, studioAllowed: Bool)
@@ -228,26 +219,13 @@ extension ContextPreparation {
                     + "before shipping a per-slot memory shard."
                 )
             }
-            let feedback = try feedbackSnapshot(for: generation)
-            let feedbackByAtom = Dictionary(uniqueKeysWithValues: feedback.states.map {
-                ($0.atomID, $0)
-            })
-            var activation = request.cognitiveActivation
-            for state in feedback.states where state.temporaryActivation > 0 {
-                activation[state.atomID] = max(
-                    activation[state.atomID] ?? 0,
-                    state.temporaryActivation
-                )
-            }
-            let selection = try Self.selectTurnPacket(
+            let taught = try feedbackReading(for: generation), graph = associationGraph
+            let selection = try await Self.selectTurnPacket(
                 selector: selector, request: request, generation: generation, snapshot: lease.snapshot,
-                derived: generationDerived, cacheState: cacheState, readFailures: readFailures, activation: activation,
-                utility: feedbackByAtom.mapValues(\.utility), decay: feedbackByAtom.mapValues(\.decay),
-                reachability: feedbackByAtom.mapValues(\.reachability),
-                servedTurnsAgo: servedTurnsAgo(sessionID: request.sessionID, recentDeliveryKeys: request.recentDeliveryKeys))
+                derived: generationDerived, cacheState: cacheState, readFailures: readFailures, taught: taught)
             let verifier = Self.verifier(compiledProjectionProviders, generation: generation, surface: request.surface)
             let associated = try await associate(selection.packet, seeds: selection.seeds, rowLimit: selection.rowLimit, need: selection.need, generation: generation,
-                                                 graph: associationGraph, reader: request.memoryRecallEnabled ? associationReader : nil)
+                                                 graph: graph, reader: associationReader)
             let packet = await Self.verified(associated, by: verifier, in: generation, seeds: selection.seeds)
             let recordsFeedback = !Self.isTestSession(request.sessionID)
             let feedbackHandler: (@Sendable (
@@ -256,25 +234,19 @@ extension ContextPreparation {
                 [String]
             ) async -> Void)?
             if recordsFeedback {
-                let textFingerprint = ContextStableID.delivery(text: request.userMessage)
-                let selectionFingerprint = request.deliveryKey ?? textFingerprint
                 feedbackHandler = { [weak self] signal, atomIDs, evidenceIDs in
                     await self?.recordFeedback(
                         signal: signal,
                         atomIDs: atomIDs,
                         evidenceIDs: evidenceIDs,
-                        generationID: generation.generation.id,
-                        sessionID: request.sessionID,
-                        historyMessageFingerprint: signal == .selection ? selectionFingerprint : textFingerprint
+                        generationID: generation.generation.id
                     )
                 }
             } else {
                 feedbackHandler = nil
             }
             let providers = compiledProjectionProviders
-            let selectionReceiptID = packet.receipt.id
             let deliveryHandler: @Sendable ([ContextPacketItem]) async -> Void = { items in
-                await feedbackHandler?(.selection, items.map(\.pointer.atomID), [selectionReceiptID])
                 for provider in providers { await provider.didDeliver(items) }
             }
             return ContextPreparedTurn(
@@ -286,7 +258,6 @@ extension ContextPreparation {
                 generation: generation,
                 need: selection.need,
                 turnTime: request.turnTime,
-                unpursued: feedbackByAtom.compactMapValues { $0.unpursued > 0 ? $0.unpursued : nil },
                 budgetExpansion: selection.expansion,
                 deliveryHandler: deliveryHandler,
                 feedbackHandler: feedbackHandler,
@@ -298,22 +269,24 @@ extension ContextPreparation {
         }
     }
 
-    private static func selectTurnPacket(
+    @concurrent private static func selectTurnPacket(
         selector: ContextSelector, request: ContextTurnRequest, generation: ContextStoredGeneration,
         snapshot: ContextGenerationSnapshot, derived: GenerationDerivedTurnState, cacheState: ContextSelectionCacheState,
-        readFailures: [ContextDegradedSourceNotice],
-        activation: [ContextAtomID: Double], utility: [ContextAtomID: Double], decay: [ContextAtomID: Double],
-        reachability: [ContextAtomID: Double], servedTurnsAgo: [ContextAtomID: Int]
-    ) throws -> (packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, need: NeedSignal, expansion: ContextFlowBudgetExpansion?) {
+        readFailures: [ContextDegradedSourceNotice], taught: ContextFeedbackState.Reading
+    ) async throws -> (packet: ContextPacket, seeds: [ContextAtomID], rowLimit: Int?, need: NeedSignal, expansion: ContextFlowBudgetExpansion?) {
         let embedding = request.queryEmbedding
-        let scope = ContextCorrectionScope.TurnScope(message: request.userMessage, recentTurns: request.recentTurns,
-            plainReadings: embedding.map { [$0.values] + $0.ownWordsValues.prefix(1) } ?? [],
+        let scope = ContextCorrectionScope.TurnScope(message: request.userMessage,
+            lastExchange: request.recallSubject == nil ? request.recentTurns.suffix(2) : [],
+            plainReadings: embedding?.readings.plain ?? [],
             fingerprint: embedding?.modelFingerprint, model: embedding?.modelID)
-        let mandatory = Set(generation.atoms.lazy.filter {
-            derived.protectedAgreementAtomIDs.contains($0.draft.id) && ($0.draft.kind == .correction
-                || !request.suppressedAtomIDs.contains($0.draft.id) && !derived.precoveredSourceIDs.contains($0.draft.sourceID))
-                && ContextCorrectionScope.protects($0.draft, in: scope)
-        }.map(\.draft.id))
+        let mandatory = derived.protectedAgreementAtomIDs.filter { id in
+            snapshot.table.row(of: id).map { snapshot.table[$0] }.map {
+                ($0.atom.draft.kind == .correction
+                    || !request.suppressedAtomIDs.contains(id) && !derived.precoveredSourceIDs.contains($0.atom.draft.sourceID))
+                    && $0.occasion.protects(in: scope)
+            } == true
+        }
+        let activation = request.cognitiveActivation.merging(taught.activation) { max($0, $1) }
         func makeNeed(_ characterBudget: Int) -> NeedSignal {
             NeedSignal(
                 message: request.userMessage, recallSubject: request.recallSubject, surface: request.surface, origin: request.origin,
@@ -322,11 +295,11 @@ extension ContextPreparation {
                     permissionLabels: request.permissionLabels),
                 sessionID: request.sessionID, recentTurns: request.recentTurns, activeTask: request.activeTask,
                 unresolvedQuestion: request.unresolvedQuestion, goal: request.goal, cognitiveActivation: activation,
-                feedbackUtilityOverrides: utility, feedbackDecayOverrides: decay, memoryReachability: reachability,
-                servedTurnsAgo: servedTurnsAgo, precoveredSourceIDs: derived.precoveredSourceIDs,
+                feedbackUtilityOverrides: taught.utility, feedbackDecayOverrides: taught.decay, memoryReachability: taught.reachability,
+                servedAhead: Dictionary(uniqueKeysWithValues: request.served.ahead.map { (ContextAtomID(rawValue: $0.key), $0.value) }),
+                passedReadings: request.served.passed, precoveredSourceIDs: derived.precoveredSourceIDs,
                 mandatoryAtomIDs: mandatory, deletedAtomIDs: request.suppressedAtomIDs.subtracting(mandatory),
-                queryEmbedding: request.queryEmbedding?.values, alternateQueryEmbedding: request.queryEmbedding?.alternateValues,
-                ownWordsQueryEmbeddings: request.queryEmbedding?.ownWordsValues,
+                queryReadings: request.queryEmbedding?.readings,
                 participantNames: request.queryEmbedding?.participants ?? [],
                 queryEmbeddingModelFingerprint: request.queryEmbedding?.modelFingerprint,
                 queryEmbeddingModelID: request.queryEmbedding?.modelID, availableGenerationID: generation.generation.id,
@@ -354,17 +327,22 @@ extension ContextPreparation {
         }
     }
 
-    private static func verifier(
+    static func verifier(
         _ providers: [any ContextCompiledProjectionProvider], generation: ContextStoredGeneration, surface: ContextSurface
     ) -> @Sendable ([ContextStoredAtom]) async -> ContextTurnExclusion {
         { chosen in
-            var exclusion = ContextTurnExclusion()
-            for provider in providers {
-                let check = await provider.verify(chosen, in: generation, surface: surface)
-                exclusion.atomIDs.formUnion(check.atomIDs)
-                exclusion.unverified += check.unverified
+            await withTaskGroup(of: (Int, ContextTurnExclusion).self) { group in
+                for (index, provider) in providers.enumerated() {
+                    group.addTask { (index, await provider.verify(chosen, in: generation, surface: surface)) }
+                }
+                var checks: [Int: ContextTurnExclusion] = [:]
+                for await (index, check) in group { checks[index] = check }
+                return providers.indices.reduce(into: ContextTurnExclusion()) { exclusion, index in
+                    guard let check = checks[index] else { return }
+                    exclusion.atomIDs.formUnion(check.atomIDs)
+                    exclusion.unverified += check.unverified
+                }
             }
-            return exclusion
         }
     }
 

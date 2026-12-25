@@ -4,7 +4,7 @@
   "kind": "ability",
   "version": 4,
   "reach": {"capabilities": [], "readPaths": [], "hosts": [], "apps": []},
-  "wake": ["app.installed"],
+  "wake": ["app.installed:scriptable"],
   "face": {"page": "agents"},
   "resident": true,
   "record": {
@@ -15,14 +15,9 @@
 }
 */
 function run(given) {
-    // Woken, what arrived is the wake's record; called, it is the call's own input.
     const input = given.wake || given;
-    if (input.signal !== "app.installed" && input.verb !== "dismiss")
+    if (input.verb !== "dismiss" && (input.signal !== "app.installed" || input.scriptable !== true))
         return {status: "ok", effects: "none"};
-    if (input.verb !== "dismiss" && input.scriptable !== true) {
-        app.log("Not scriptable; nothing to offer.");
-        return {status: "ok", effects: "none"};
-    }
     if (typeof input.bundle_id !== "string" || !input.bundle_id || typeof input.version !== "string")
         throw new Error("A bundle id and version are required.");
     let state = host.state.get();

@@ -93,6 +93,7 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
     public let thinkingSince: Date?
     public let thoughtFor: TimeInterval?
     public let longStepTitle: String?
+    public let opens: String?
 
     public struct Clock: Equatable, Sendable, Codable {
         public let startedAt: Date
@@ -122,7 +123,7 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
     public init(identity: MacChatTurnIdentity, phase: TurnPresentationPhase, title: String, detail: String?,
                 delegateName: String?, tone: Tone, symbolName: String, isTerminal: Bool, showsLiveIndicator: Bool,
                 cancellationPending: Bool, approval: MacChatTurnCardApproval?, clock: Clock,
-                thinkingSince: Date?, thoughtFor: TimeInterval?, longStepTitle: String? = nil) {
+                thinkingSince: Date?, thoughtFor: TimeInterval?, longStepTitle: String? = nil, opens: String? = nil) {
         self.identity = identity
         self.phase = phase
         self.title = title
@@ -138,6 +139,7 @@ public struct MacChatTurnCardModel: Sendable, Equatable, Codable {
         self.thinkingSince = thinkingSince
         self.thoughtFor = thoughtFor
         self.longStepTitle = longStepTitle
+        self.opens = opens
     }
 
     public var hasControls: Bool {
@@ -186,7 +188,6 @@ public struct TurnFace: FaceValue {
     public let approvalStatus: String?
     public let nowOn: String?
     public let answering: String?
-    public let plan: [PlanStep]
 
     public var isWorking: Bool { isBusy || isStreaming }
     public var isRunning: Bool { isWorking || isInFlight || phase.map { !$0.isTerminal } == true }
@@ -204,7 +205,7 @@ public struct TurnFace: FaceValue {
     public init(sessionID: String, turnID: String?, activeTurnID: String?, phase: TurnPresentationPhase?, isInFlight: Bool,
                 card: MacChatTurnCardModel?, isBusy: Bool, isStreaming: Bool, isReplying: Bool, isThinking: Bool,
                 liveLine: String?, workPill: String?, steps: [Step], preview: Preview?, approvalStatus: String?,
-                nowOn: String? = nil, answering: String? = nil, plan: [PlanStep] = [], isReplySettled: Bool = false) {
+                nowOn: String? = nil, answering: String? = nil, isReplySettled: Bool = false) {
         self.sessionID = sessionID
         self.turnID = turnID
         self.activeTurnID = activeTurnID
@@ -223,12 +224,11 @@ public struct TurnFace: FaceValue {
         self.approvalStatus = approvalStatus
         self.nowOn = nowOn
         self.answering = answering
-        self.plan = plan
     }
 
     private enum CodingKeys: String, CodingKey {
         case sessionID, turnID, activeTurnID, phase, isInFlight, card, isBusy, isStreaming, isReplying, isThinking
-        case liveLine, workPill, steps, preview, approvalStatus, nowOn, answering, plan, isReplySettled
+        case liveLine, workPill, steps, preview, approvalStatus, nowOn, answering, isReplySettled
     }
 
     public init(from decoder: any Decoder) throws {
@@ -251,7 +251,6 @@ public struct TurnFace: FaceValue {
             approvalStatus: try fields.decodeIfPresent(String.self, forKey: .approvalStatus),
             nowOn: try fields.decodeIfPresent(String.self, forKey: .nowOn),
             answering: try fields.decodeIfPresent(String.self, forKey: .answering),
-            plan: try fields.decodeIfPresent([PlanStep].self, forKey: .plan) ?? [],
             isReplySettled: try fields.decodeIfPresent(Bool.self, forKey: .isReplySettled) ?? false
         )
     }
@@ -275,22 +274,7 @@ public struct TurnFace: FaceValue {
         try fields.encodeIfPresent(approvalStatus, forKey: .approvalStatus)
         try fields.encodeIfPresent(nowOn, forKey: .nowOn)
         try fields.encodeIfPresent(answering, forKey: .answering)
-        if !plan.isEmpty { try fields.encode(plan, forKey: .plan) }
         if isReplySettled { try fields.encode(isReplySettled, forKey: .isReplySettled) }
-    }
-
-    public struct PlanStep: Codable, Sendable, Equatable, Identifiable {
-        public enum State: String, Codable, Sendable { case pending, doing, done, dropped }
-
-        public let id: String
-        public let text: String
-        public let state: State
-
-        public init(id: String, text: String, state: State) {
-            self.id = id
-            self.text = text
-            self.state = state
-        }
     }
 
     public struct Step: Sendable, Equatable, Codable, Identifiable {
@@ -305,11 +289,13 @@ public struct TurnFace: FaceValue {
         public let isRunning: Bool
         public let startedAt: Date
         public let title: String?
+        public let link: String?
         public init(id: String, text: String, outcome: Outcome?, isRunning: Bool, startedAt: Date, disposition: Disposition? = nil,
-                    title: String? = nil) {
+                    title: String? = nil, link: String? = nil) {
             self.id = id; self.text = text; self.outcome = outcome; self.isRunning = isRunning; self.startedAt = startedAt
             self.disposition = disposition
             self.title = title
+            self.link = link
         }
     }
 
@@ -339,18 +325,22 @@ public struct TurnSessionsFace: FaceValue {
     public let activeTurnIDs: [String: String]
     public let inFlightTurnIDs: Set<String>
     public let streamingSessionIDs: Set<String>
+    public var busySessionIDs: Set<String>? = nil
     public var movements: [Movement]? = nil
 
     public struct Movement: Sendable, Equatable, Codable, Identifiable {
         public let identity: MacChatTurnIdentity
         public let runID: String?
+        public let title: String?
         public let line: String
         public let isMoving: Bool
         public var id: String { identity.turnId }
+        var told: String { (title ?? "Another conversation") + " · " + line }
 
-        public init(identity: MacChatTurnIdentity, runID: String?, line: String, isMoving: Bool) {
+        public init(identity: MacChatTurnIdentity, runID: String?, title: String?, line: String, isMoving: Bool) {
             self.identity = identity
             self.runID = runID
+            self.title = title
             self.line = line
             self.isMoving = isMoving
         }
@@ -369,17 +359,12 @@ public struct TurnSessionsFace: FaceValue {
 
 public struct TurnElsewhereLine: View {
     public let movements: [TurnSessionsFace.Movement]
-    public let agentName: String
     public let open: (String) -> Void
     public let stop: (String) -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var windowShown = true
-    @State private var dimmed = false
 
-    public init(movements: [TurnSessionsFace.Movement], agentName: String,
+    public init(movements: [TurnSessionsFace.Movement],
                 open: @escaping (String) -> Void, stop: @escaping (String) -> Void) {
         self.movements = movements
-        self.agentName = agentName
         self.open = open
         self.stop = stop
     }
@@ -398,11 +383,7 @@ public struct TurnElsewhereLine: View {
                 Button { open(first.identity.sessionId) } label: {
                     HStack(spacing: 6) {
                         Image(systemName: first.isMoving ? "ellipsis" : "pause")
-                            .opacity(dimmed ? 0.35 : 1)
-                            .animation(dimmed ? .easeInOut(duration: 0.9).repeatForever(autoreverses: true) : .easeOut(duration: 0.2),
-                                       value: dimmed)
-                            .onChange(of: first.isMoving && !reduceMotion && windowShown, initial: true) { _, pulses in dimmed = pulses }
-                        Text(agentName + " · " + first.line).lineLimit(1).truncationMode(.tail)
+                        Text(first.told).lineLimit(1).truncationMode(.tail)
                     }
                     .frame(maxWidth: .infinity, minHeight: controlTarget, alignment: .leading)
                     .contentShape(Rectangle())
@@ -411,7 +392,7 @@ public struct TurnElsewhereLine: View {
                 if movements.count > 1 {
                     Menu {
                         ForEach(movements) { movement in
-                            Button(movement.line) { open(movement.identity.sessionId) }
+                            Button(movement.told) { open(movement.identity.sessionId) }
                         }
                     } label: {
                         Text("\(movements.count - 1) more")
@@ -437,9 +418,6 @@ public struct TurnElsewhereLine: View {
             .font(.caption)
             .foregroundStyle(.secondary)
             .accessibilityIdentifier("chat.turn-elsewhere")
-            #if os(macOS)
-            .background(FaceWindowWatch(shown: $windowShown))
-            #endif
         }
     }
 }

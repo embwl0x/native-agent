@@ -44,6 +44,18 @@ private enum LinkFailure: Error {
     }
 }
 
+private func readInput(_ fd: Int32, limit: Int, failure: LinkFailure) throws -> Data {
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while true {
+        let count = unsafe Darwin.read(fd, &buffer, buffer.count)
+        if count == 0 { return data }
+        if count < 0 && errno == EINTR { continue }
+        guard count > 0, data.count + count <= limit else { throw failure }
+        data.append(contentsOf: buffer.prefix(count))
+    }
+}
+
 private struct BridgeDescriptor {
     let endpoint: URL
     let token: String
@@ -67,14 +79,7 @@ private struct BridgeDescriptor {
         guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw LinkFailure.descriptor(path, "Descriptor must be a regular file.") }
         guard info.st_mode & 0o077 == 0 else { throw LinkFailure.descriptor(path, "Descriptor permissions must exclude group and other access (0600).") }
         guard info.st_size > 0, info.st_size <= 65_536 else { throw LinkFailure.descriptor(path, "Descriptor size must be 1...65536 bytes.") }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 4096)
-        while true {
-            let count = unsafe Darwin.read(fd, &buffer, buffer.count)
-            if count == 0 { break }
-            guard count > 0, data.count + count <= 65_536 else { throw LinkFailure.descriptor(path, "Descriptor read failed or exceeded 65536 bytes.") }
-            data.append(contentsOf: buffer.prefix(count))
-        }
+        let data = try readInput(fd, limit: 65_536, failure: .descriptor(path, "Descriptor read failed or exceeded 65536 bytes."))
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let address = object["url"] as? String,
               var url = URLComponents(string: address), url.scheme == "http",
@@ -173,8 +178,8 @@ private enum BridgeHTTP {
             do {
                 for try await byte in bytes {
                     guard let event = try parser.consume(byte: byte, maximumBytes: BridgeCore.mcpResponseFrameByteCap) else { continue }
-                    guard event.data.utf8.count <= BridgeCore.mcpResponseByteCap else { throw LinkFailure.response }
-                    guard let object = try? JSONSerialization.jsonObject(with: Data(event.data.utf8)) as? [String: Any],
+                    guard event.payload.count <= BridgeCore.mcpResponseByteCap else { throw LinkFailure.response }
+                    guard let object = try? JSONSerialization.jsonObject(with: event.payload) as? [String: Any],
                           let message = clean(object) else { continue }
                     if message["method"] != nil { forward?(message) } else { return message }
                 }
@@ -264,7 +269,7 @@ private struct NativeAgentLink {
             guard let operation = args.first, ["message", "reply"].contains(operation) else {
                 throw LinkFailure.invalidArguments
             }
-            var remaining = Array(args.dropFirst())
+            var remaining = args.dropFirst()
             var arguments: [String: Any] = [:]
             if operation == "message" {
                 guard let text = remaining.first, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, text.utf8.count <= 64_000,
@@ -349,21 +354,14 @@ private struct NativeAgentLink {
     static func submitReply(peer: String) async {
         do {
             guard exactUUID(peer), peer == peer.lowercased() else { throw LinkFailure.invalidArguments }
-            var data = Data()
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = unsafe Darwin.read(STDIN_FILENO, &buffer, buffer.count)
-                if count == 0 { break }
-                if count < 0 && errno == EINTR { continue }
-                guard count > 0, data.count + count <= GrokReplyInput.maximumBytes else { throw LinkFailure.invalidArguments }
-                data.append(contentsOf: buffer.prefix(count))
-            }
+            let data = try readInput(STDIN_FILENO, limit: GrokReplyInput.maximumBytes, failure: .invalidArguments)
             let reply = try GrokReplyInput.parse(data)
             let credential = try GrokLinkCredential.read(peer: peer)
             let local = try BridgeDescriptor.load(pathOverride: credential.descriptorPath, bearer: credential.replyToken)
             let endpoint = local.endpoint.deletingLastPathComponent().appendingPathComponent("grok-reply")
             let descriptor = BridgeDescriptor(endpoint: endpoint, token: credential.replyToken)
-            _ = try await BridgeHTTP.post(["message_id": reply.message_id, "text": reply.text], descriptor: descriptor)
+            let receipt = try await BridgeHTTP.post(["message_id": reply.message_id, "text": reply.text], descriptor: descriptor)
+            guard receipt?["status"] as? String == "answered" else { throw LinkFailure.response }
             output(["status": "reply_received", "automatically_resent": false])
         } catch {
             (error as? LinkFailure)?.diagnose()

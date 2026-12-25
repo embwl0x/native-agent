@@ -5,7 +5,7 @@ import Foundation
 import NativeAgentShared
 import DeskCore
 import PersistenceCore
-// Blueprint: | `PersonalityFace.swift` | Personality's packet for `native-personality` and its page levers (minds, reset) |
+// Blueprint: | `PersonalityFace.swift` | Personality's packet for `native-personality` and its page levers: minds at the top, reset folded at the foot |
 
 extension NativeAgentEngine {
     @concurrent func personalityPacket() async throws -> PartFaces.Packet {
@@ -41,17 +41,15 @@ extension NativeAgentEngine {
             facts["dreams"] = .object(["state": .string("available"), "enabled": .bool(diary.enabled),
                 "entries": .array(diary.entries.map { entry -> JSONValue in
                     keys["dream:" + entry.date] = .object(["open": .string("dream:" + entry.date)])
-                    return .object(["date": .string(entry.date),
+                    return .object(["date": .string(entry.date), "title": .string(NativeAppSecretRedactor.redactText(entry.nightTitle)),
                         "modifiedAt": faceText(entry.modifiedAt)])
                 })])
         } catch { facts["dreams"] = unavailable(error) }
-        var levers = [await personalityMinds()]
-        if initialized {
-            levers.append(personalityResetLever())
-        } else { levers.append(personalityResetUnavailable(documentsUnread)) }
+        let minds = await personalityMinds()
+        let reset = initialized ? personalityResetLever() : personalityResetUnavailable(documentsUnread)
         facts["keys"] = .object(keys)
         try Task.checkCancellation()
-        return PartFaces.Packet(facts: .object(facts), epoch: epoch, levers: levers)
+        return PartFaces.Packet(facts: .object(facts), epoch: epoch, levers: [minds], keyLevers: [reset])
     }
 
     private func personalityBecoming() async -> JSONValue {
@@ -87,7 +85,7 @@ extension NativeAgentEngine {
             for await change in changes {
                 guard !Task.isCancelled else { return }
                 guard change.reason == "bootstrap" || change.reason.hasPrefix("configuration:") else { continue }
-                await pages.refresh(page: "personality")
+                await pages.changed(page: "personality")
             }
         }
     }

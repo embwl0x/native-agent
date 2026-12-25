@@ -1,24 +1,32 @@
 import Foundation
 import Synchronization
-// Blueprint: | `ChromePageMirror.swift` | Retain mirrored Chrome tabs and resolve exact page rows |
+import MacNerves
+// Blueprint: | `ChromePageMirror.swift` | Retain mirrored Chrome tabs, whether a tab is still open only to be read (`openToRead`, `claimToClose`: any use of it in between keeps it), and resolve exact page rows |
 
 public enum ChromePageMirror {
-    public struct Option: Sendable, Equatable {
-        public let label: String, value: String
-        public init(label: String, value: String) { self.label = label; self.value = value }
+    public struct Place: Sendable, Equatable {
+        public let frame: Int64, document: String
+        public let origin: String?, path: String?, key: String?, name: String, section: String
+        public init(frame: Int64, document: String, origin: String?, path: String?, key: String?, name: String, section: String) {
+            self.frame = frame; self.document = document; self.origin = origin; self.path = path; self.key = key; self.name = name; self.section = section
+        }
+        var form: String { "\(frame)\u{0}\(document)\u{0}\(path ?? "")" }
     }
 
     public struct Row: Sendable, Equatable {
         public let node: String, role: String, label: String
         public let number: String?
         public let acts: Set<String>
-        public let options: [Option]
         public let actionBlock: ActionBlock?
-        public init(node: String, role: String, label: String, acts: Set<String>, options: [Option], number: String? = nil,
-                    actionBlock: ActionBlock? = nil) {
-            self.node = node; self.role = role; self.label = label; self.acts = acts; self.options = options; self.number = number
-            self.actionBlock = actionBlock
+        public let names: [String]
+        public let element: String?
+        public let place: Place?
+        public init(node: String, role: String, label: String, acts: Set<String>, number: String? = nil,
+                    actionBlock: ActionBlock? = nil, names: [String] = [], element: String? = nil, place: Place? = nil) {
+            self.node = node; self.role = role; self.label = label; self.acts = acts; self.number = number
+            self.actionBlock = actionBlock; self.names = names; self.element = element; self.place = place
         }
+        var identity: String? { element.map { (place?.document ?? "") + "/" + $0 } }
     }
 
     public struct ActionBlock: Sendable, Equatable {
@@ -30,17 +38,19 @@ public enum ChromePageMirror {
         public let tab: Int64
         public let title: String, url: String, snapshotID: String, text: String
         public let rows: [Row]
+        let scope: String?, sequence: Int64?
         public let at: Date
-        public init(tab: Int64, title: String, url: String, snapshotID: String, text: String, rows: [Row], at: Date = Date()) {
+        public init(tab: Int64, title: String, url: String, snapshotID: String, text: String, rows: [Row], scope: String? = nil, sequence: Int64? = nil, at: Date = Date()) {
             self.tab = tab; self.title = title; self.url = url; self.snapshotID = snapshotID
             self.text = text; self.rows = rows; self.at = at
+            self.scope = scope; self.sequence = sequence
         }
     }
 
     private struct State {
         var pages: [String: [Int64: Page]] = [:]
-        var current: [String: Int64] = [:]
         var closed: Set<Int64> = []
+        var openedToRead: [Int64: UUID] = [:]
     }
     private static let state = Mutex(State())
 
@@ -48,72 +58,123 @@ public enum ChromePageMirror {
         let who = dataRoot.standardizedFileURL.path + "\u{0}" + (session ?? "")
         state.withLock { state in
             state.pages[who, default: [:]][page.tab] = page
-            state.current[who] = page.tab
             if let saved = state.pages[who], saved.count > 16,
                let oldest = saved.values.min(by: { $0.at < $1.at }) {
                 state.pages[who]?[oldest.tab] = nil
             }
             if state.pages.count > 64, let oldest = state.pages.keys.filter({ $0 != who }).min(by: {
                 (state.pages[$0]?.values.map(\.at).max() ?? .distantPast) < (state.pages[$1]?.values.map(\.at).max() ?? .distantPast)
-            }) { state.pages[oldest] = nil; state.current[oldest] = nil }
+            }) { state.pages[oldest] = nil }
         }
     }
 
     public static func page(tab: Int64?, dataRoot: URL, session: String?) -> Page? {
         let who = dataRoot.standardizedFileURL.path + "\u{0}" + (session ?? "")
-        return state.withLock { state in
-            guard let id = tab ?? state.current[who] else { return nil }
-            return state.pages[who]?[id]
-        }
+        guard let id = tab ?? ChromeConversationTabs.of(dataRoot).current(session) else { return nil }
+        return state.withLock { $0.pages[who]?[id] }
     }
 
     public static func forget(tab: Int64) {
         state.withLock { state in
             for who in Array(state.pages.keys) { state.pages[who]?[tab] = nil }
-            state.current = state.current.filter { $0.value != tab }
         }
     }
 
     public static func tabClosed(_ id: Int64) {
         forget(tab: id)
-        state.withLock { state in if state.closed.count > 256 { state.closed = [] }; state.closed.insert(id) }
+        state.withLock { state in if state.closed.count > 256 { state.closed = [] }; state.closed.insert(id); state.openedToRead[id] = nil }
     }
+    public static func openToRead(_ id: Int64) -> UUID {
+        let reading = UUID()
+        state.withLock { state in state.openedToRead[id] = reading }
+        return reading
+    }
+    public static func reading(_ id: Int64) -> UUID? { state.withLock { state in state.openedToRead[id] } }
+    public static func claimToClose(_ id: Int64, _ reading: UUID) -> Bool {
+        state.withLock { state in
+            guard state.openedToRead[id] == reading else { return false }
+            state.openedToRead[id] = nil
+            return true
+        }
+    }
+    public static func usedBeyondReading(_ id: Int64) { state.withLock { state in state.openedToRead[id] = nil } }
     public static func isClosed(_ id: Int64) -> Bool { state.withLock { state in state.closed.contains(id) } }
     public static func tabLive(_ id: Int64) { state.withLock { state in _ = state.closed.remove(id) } }
 
     public enum Match: Equatable {
-        case row(Row), none, ambiguous([Row])
+        case row(Row), none, ambiguous([Row]), near([Row])
         public var row: Row? { if case .row(let row) = self { row } else { nil } }
     }
 
-    public static func find(_ target: String, wants: Set<String>, in page: Page, seen: Page? = nil) -> Match {
-        func one(_ rows: [Row]) -> Match? { rows.count == 1 ? .row(rows[0]) : rows.count > 1 ? .ambiguous(rows) : nil }
-        func accepts(_ row: Row) -> Bool { wants.isEmpty || !wants.isDisjoint(with: row.acts) }
+    public static func find(_ target: String, wants: Set<String>, in page: Page) -> Match {
+        let (exact, near) = matches(target, wants: wants, in: page, seen: page)
+        if let only = exact.first { return exact.count == 1 ? .row(only) : .ambiguous(exact) }
+        return near.isEmpty ? .none : .near(near)
+    }
+
+    static func matches(_ target: String, wants: Set<String>, in page: Page, seen: Page, admitsDisabled: Bool = false) -> (exact: [Row], near: [Row]) {
+        func accepts(_ row: Row) -> Bool {
+            wants.isEmpty || !wants.isDisjoint(with: row.acts) || (admitsDisabled && row.role == "button" && row.actionBlock?.code == "node_disabled")
+        }
         let raw = target.trimmingCharacters(in: .whitespacesAndNewlines)
         if !raw.isEmpty, raw.allSatisfy(\.isNumber) {
-            guard let seen, seen.snapshotID != page.snapshotID else {
-                return page.rows.first { $0.number == raw && accepts($0) }.map(Match.row) ?? .none
-            }
-            guard let at = seen.rows.firstIndex(where: { $0.number == raw && accepts($0) }) else { return .none }
-            let old = seen.rows[at]
-            func label(_ rows: [Row], _ i: Int) -> String? { rows.indices.contains(i) ? norm(rows[i].label) : nil }
-            let same = page.rows.indices.filter { accepts(page.rows[$0]) && page.rows[$0].role == old.role && norm(page.rows[$0]
-                .label) == norm(old.label) }
-            if same.count < 2 { return one(same.map { page.rows[$0] }) ?? .none }
-            let beside = same.filter { label(page.rows, $0 - 1) == label(seen.rows, at - 1) && label(page.rows, $0 + 1) == label(seen.rows, at + 1) }
-            return beside.count == 1 ? .row(page.rows[beside[0]]) : .ambiguous(same.map { page.rows[$0] })
+            guard let shown = seen.rows.first(where: { $0.number == raw && accepts($0) }) else { return ([], []) }
+            return seen.snapshotID == page.snapshotID ? ([shown], []) : (again(shown, from: seen, in: page).filter(accepts), [])
         }
         let wanted = norm(raw)
-        guard !wanted.isEmpty else { return .none }
+        guard !wanted.isEmpty else { return ([], []) }
         let able = page.rows.filter(accepts)
-        if let exact = one(able.filter { norm($0.label) == wanted }) { return exact }
-        if let loose = one(able.filter { norm($0.label).hasPrefix(wanted) || (wanted.count > 1 && norm($0.label).contains(wanted)) }) { return loose }
-        return .none
+        let exact = able.filter { row in ([row.label] + row.names).contains { norm($0) == wanted } }
+        guard exact.isEmpty else { return (exact, []) }
+        return ([], able.filter { row in ([row.label] + row.names).contains { norm($0).contains(wanted) } })
+    }
+
+    static func again(_ old: Row, from read: Page, in page: Page) -> [Row] {
+        if let element = old.element, let place = old.place,
+           let same = page.rows.first(where: { $0.element == element && $0.place?.document == place.document }) {
+            return same.place?.key == place.key && same.place?.section == place.section && title(same) == title(old) ? [same] : []
+        }
+        guard let wanted = title(old), address(read.url) == address(page.url), old.place?.origin != "null" else { return [] }
+        return page.rows.filter {
+            $0.role == old.role && title($0) == wanted && $0.place?.frame == old.place?.frame && $0.place?.origin == old.place?.origin
+                && $0.place?.key == old.place?.key && $0.place?.section == old.place?.section
+        }
+    }
+
+    private static func title(_ row: Row) -> String? {
+        guard !row.acts.isDisjoint(with: ["fill", "clear", "select", "set_checked"]) else { return norm(row.label) }
+        return row.names.count == 2 && row.names[0] == row.names[1] ? nil : row.names.first.map(norm)
+    }
+
+    private static func address(_ url: String) -> String { String(url.prefix { $0 != "?" && $0 != "#" }) }
+
+    static func together(_ candidates: [[Row]], submits: Bool) -> [Row]? {
+        guard candidates.allSatisfy({ !$0.isEmpty }) else { return nil }
+        if candidates.allSatisfy({ $0.count == 1 }) { return candidates.map { $0[0] } }
+        func chosen(_ group: (Row) -> String) -> [Row]? {
+            let whole = Set(candidates.joined().map(group)).compactMap { key -> [Row]? in
+                let rows = candidates.enumerated().compactMap { index, rows -> Row? in
+                    let inside = rows.filter { group($0) == key }
+                    if inside.count == 1 { return inside[0] }
+                    return inside.isEmpty && submits && index == candidates.count - 1 && rows.count == 1 ? rows[0] : nil
+                }
+                return rows.count == candidates.count ? rows : nil
+            }
+            return whole.count == 1 ? whole[0] : nil
+        }
+        if let form = chosen({ $0.place?.form ?? "" }) { return form }
+        guard Set(candidates.dropLast(submits ? 1 : 0).joined().map { $0.place?.form ?? "" }).count <= 1 else { return nil }
+        return chosen { ($0.place?.form ?? "") + "\u{0}" + ($0.place?.section ?? "") }
     }
 
     public static func named(_ rows: [Row]) -> String {
-        rows.prefix(6).map { ($0.number.map { "row " + $0 + " " } ?? "") + "\"" + $0.label.prefix(40) + "\"" }
-            .joined(separator: ", ") + (rows.count > 6 ? " and \(rows.count - 6) more" : "")
+        rows.prefix(6).map { row -> String in
+            var place: [String] = []
+            if let form = row.place?.name, !form.isEmpty { place.append("form \"\(form.prefix(40))\"") }
+            if let section = row.place?.section, !section.isEmpty, section != row.place?.name { place.append("under \"\(section.prefix(40))\"") }
+            return (row.number.map { "row " + $0 + " " } ?? "") + "\"" + row.label.prefix(40) + "\""
+                + (place.isEmpty ? "" : " (" + place.joined(separator: ", ") + ")")
+        }.joined(separator: ", ") + (rows.count > 6 ? " and \(rows.count - 6) more" : "")
     }
 
     public static func norm(_ text: String) -> String {

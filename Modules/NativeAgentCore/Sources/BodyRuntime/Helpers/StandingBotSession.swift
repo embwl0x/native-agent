@@ -40,19 +40,26 @@ extension TurnRunner {
         let answerID = turn.replyRow?.messageId(turn: turn.id, session: bot.sessionID) ?? UUID().uuidString
         let flag = try ChatCancelFlag.requireStop(on: turn, sessionId: bot.sessionID)
         let input = try await TurnEngine.untilStopped(flag) { [dataRoot] in
-            try await Self.turnAttachmentInput(message: message, attachments: attachments, dataRoot: dataRoot, runId: run)
+            try await Self.turnAttachmentInput(turn: turn, message: message, attachments: attachments, limit: turn.admittedPictureLimit, dataRoot: dataRoot, runId: run,
+                                               beside: turn.beside)
         }
         let execution = ChatTurnExecution(mechanicalRow: .botReceipt)
-        let choices = ReplyChoices()
-        let turn = turn.with(\.execution, execution).with(\.replyChoices, choices).with(\.run, run)
-            .with(\.session, bot.sessionID).with(\.userText, message).with(\.fileAccess, fileAccess)
-        let envelope = turn.envelope
         let deliverySurface = turn.replyRoute?.surface ?? "bot"
+        let choices = ReplyChoices { [liveTurns = self.liveTurns] shown in
+            let event = TurnStreamEvent.shown(ChatGeneratedImageArtifacts.attachments(shown))
+            liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run, answer: answerID, .progress(event))
+            await progress?(event)
+        }
+        var bound = turn.with(\.execution, execution).with(\.replyChoices, choices).with(\.run, run)
+            .with(\.session, bot.sessionID).with(\.userText, message).with(\.fileAccess, fileAccess)
+        bound[SettledDocuments.self] = SettledDocuments()
+        let turn = bound
+        let envelope = turn.envelope
         let taint = turn.peerSteering
         let dispatcher = await makeTracedGatedDispatcher(fileAccess: fileAccess, verifiedSessionId: bot.sessionID, work: work)
         let offeredTools = ToolDispatcher.alwaysOnCoreNames
         let schemas = try await dispatcher.listAvailableToolSchemas(named: offeredTools, turn: turn, surface: "bot")
-        let codec = try ToolCallCodec.forProvider(choice.provider)
+        let codec = try ToolCallCodec.admitted(turn)
         let providerNames = ProviderToolNameMap(schemas)
         let replacing = turn.rows.replacementAssistantMessageID != nil
             || turn.rows.replacementUserMessageID != nil
@@ -91,7 +98,7 @@ extension TurnRunner {
             try await TurnDispatchClosure.withTurn(dataRoot: dataRoot, turn: turn) { turn in
                 try await TurnEngine.untilStopped(flag) {
                     let active = turn.with(\.offeredTools, offeredTools).with(\.verifiedSessionID, bot.sessionID)
-                    return await self.standingBotExecution(bot, choice: choice, progress: progress, run: run,
+                    return await self.standingBotExecution(bot, choice: choice, progress: progress, run: run, answerID: answerID,
                         deliverySurface: deliverySurface, execution: execution, schemas: schemas, offeredTools: offeredTools, codec: codec,
                         providerNames: providerNames, windowTokens: windowTokens, context: context, seed: seed, system: layout.system,
                         dispatcher: dispatcher, cancelFlagPath: flag,
@@ -99,34 +106,39 @@ extension TurnRunner {
                 }
             }
         }
+        await turn[SettledDocuments.self]?.settle(sessionID: bot.sessionID, dataRoot: dataRoot)
         return try await persistStandingBotReply(reply, bot: bot, choice: choice, progress: progress, turn: turn,
             flag: flag, execution: execution, choices: choices, envelope: envelope, taint: taint, run: run,
             turnID: turnID, answerID: answerID, deliverySurface: deliverySurface, started: started)
         }
     }
 
+    @concurrent private static func standingBotHistory(
+        _ session: String, reader: SessionHistoryReader, dataRoot: URL, run: String, replacing: Bool, question: String?
+    ) async throws -> (laid: LaidHistory, currentUser: SessionHistoryPromptRenderer.Renderable?, question: String?, unread: String) {
+        let saved = try await reader.standing(session).value?.replay, rows = saved?.messages ?? []
+        let unread = saved?.missing.map { "Your own conversation does not read whole: " + $0.localizedDescription } ?? ""
+        var question = question
+        if replacing, let asked = rows.last(where: { $0.role == "user" }) {
+            guard let id = asked.savedMessageID else {
+                throw ProviderRoutingError.configurationFailed("The helper's saved question has no readable identity.")
+            }
+            question = id
+        }
+        let asking = question
+        let currentUser = try rows.last { SentTurnContext.matches($0, runID: run, userMessageID: asking) }
+            .flatMap { try SessionHistoryPromptRenderer.renderable($0, dataRoot: dataRoot) }
+        let before = SessionHistoryTail.select(rows,
+            beforeQuestionID: replacing ? question : nil, excludingRunID: replacing ? nil : run)
+        return (try await LaidHistories.now(before, in: session, dataRoot: dataRoot), currentUser, question, unread)
+    }
+
     private func standingBotContext(
         _ bot: BotDefinition, choice: ProviderTurnChoice, turn: Turn, run: String, replacing: Bool,
         input: TurnAttachmentInput, schemas: [LLMToolSchema], codec: ToolCallCodec, privateMemory: String
     ) async throws -> (context: TurnContext, windowTokens: Int) {
-        let historyRead = history.promptMessagesWithStats(
-            transcript: try await history.transcriptBytes(forSessionId: bot.sessionID).bytes
-        )
-        var rows = try historyRead.checkedMessages()
-        var replacingUserID = turn.rows.replacementUserMessageID
-        if replacing, let asked = rows.lastIndex(where: { $0.role == "user" }) {
-            guard case .object(let row)? = rows[asked].extras, case .string(let id)? = row["id"] else {
-                throw ProviderRoutingError.configurationFailed("The helper's saved question has no readable identity.")
-            }
-            replacingUserID = id
-        }
-        let asking = rows.last { row in
-            row.extras?.objectValue.map { SentTurnContext.matches($0, runID: run, userMessageID: replacingUserID) } ?? false
-        }
-        let currentUser = await SessionHistoryPromptRenderer.renderables(asking.map { [$0] } ?? [], dataRoot: dataRoot,
-            cacheableOnly: false).first
-        rows = SessionHistoryTail.select(rows,
-            beforeQuestionID: replacing ? replacingUserID : nil, excludingRunID: replacing ? nil : run)
+        let (laid, currentUser, replacingUserID, unread) = try await Self.standingBotHistory(bot.sessionID, reader: history, dataRoot: dataRoot,
+            run: run, replacing: replacing, question: turn.rows.replacementUserMessageID)
         let historyBudget = try ContextBudgetPolicy.resolve(turn: turn)
         guard let windowTokens = historyBudget.windowTokens else {
             throw ProviderRoutingError.configurationFailed("The helper model's default window is unavailable.")
@@ -134,17 +146,17 @@ extension TurnRunner {
         var messages: [LLMMessage] = []
         var historyIdentities = Set<String>()
         var historySnapshot: SessionHistoryTail?
-        var contextWindow = "0:"
-        if let admitted = await SessionHistoryMessages.admission(
-            messages: rows, dataRoot: dataRoot, historyLimit: historyLimit, budget: historyBudget) {
-            let tail = SessionHistoryTail(admitted)
+        var contextWindow = "0:", historyCharacters: Int?
+        if historyLimit > 0, !laid.rendered.isEmpty {
+            let tail = SessionHistoryTail(laid)
             let projected = tail.project(from: 0)
             messages = projected.messages
             historyIdentities = projected.historyIdentities
             historySnapshot = tail
             contextWindow = projected.contextWindow
+            historyCharacters = projected.characters
         }
-        let system = try BotChatContract.instructions(for: bot, canLearn: botNotebookWritable(turn: turn, surface: "bot"))
+        let system = try BotChatContract.instructions(for: bot, canLearn: !turn.untrustedSteering)
         guard let budget = turn.tokenBudget else { throw BotRunnerError.cannotRun("The helper's token allowance is unavailable.") }
         let runInstructions = try BotChatContract.runInstructions(budget)
         var contactThread = ""
@@ -152,14 +164,16 @@ extension TurnRunner {
         let thread = try ContactThread.lines(dataRoot: dataRoot, owner: bot.sessionID, tailBytes: 96_000)
         do {
             let said = thread.suffix(30).compactMap { line -> String? in
-                let words = line.text.components(separatedBy: "\n").drop { $0.hasPrefix("[") }
-                    .joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                let words = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !words.isEmpty else { return nil }
-                return (line.role == "assistant" ? agentName : "You") + ": " + String(words.prefix(800))
+                return EvidenceFrame.framed(line.byPerson ? "The user" : line.mine ? agentName : "You",
+                    words.count > 800 ? String(words.prefix(800)) : words) + (words.count > 800 ? "[cut here]\n" : "")
             }
             if !said.isEmpty {
-                contactThread = "Your direct messages with \(agentName), oldest first. These are separate from run reports.\n"
-                    + said.joined(separator: "\n\n")
+                let whole = turn.untrustedSteering ? "" : " The whole thread: app "
+                    + "{action:\"chat.search\",args:{session_id:\"\(ContactThread.session(owner: bot.sessionID))\",sort:\"newest\"}}."
+                contactThread = "Your newest direct messages with \(agentName), oldest first, apart from your run reports. Between the marks is what was "
+                    + "said then, all of it by the one named above it." + whole + "\n" + said.joined()
             }
         }
         var context = TurnContext(surface: "bot", personaDocs: [:], personaFingerprint: "", recalled: [],
@@ -167,10 +181,12 @@ extension TurnRunner {
             toolsAvailable: schemas.map(\.name), userMessage: input.userMessage, toolSchemas: schemas,
             imageBlocks: input.imageBlocks, historyMessages: messages,
             turnReach: TurnReach())
-            .composing(SystemPromptSegments(stable: system, dynamic: [runInstructions, contactThread].filter { !$0.isEmpty }.joined(separator: "\n\n")),
+            .composing(SystemPromptSegments(stable: system, dynamic: [runInstructions, unread, contactThread].filter { !$0.isEmpty }.joined(separator: "\n\n")),
                 tools: nil)
         context.historyContextWindow = contextWindow
+        context.historyCharacters = historyCharacters
         context.privateWorkingMemory = privateMemory
+        context.settledMessage = input.settledMessage
         context.historyIdentities = historyIdentities
         context.historyReplaySpec = SessionReplaySpec(replacementUserMessageID: replacingUserID)
         context.historyReplaySpec?.historySnapshot = historySnapshot
@@ -180,7 +196,7 @@ extension TurnRunner {
         return (context, windowTokens)
     }
 
-    func dispatchStandingBotCall(_ call: ParsedToolCall, bot: BotDefinition, run: String, imageRound: LocalToolImage.Round,
+    func dispatchStandingBotCall(_ call: ParsedToolCall, bot: BotDefinition, run: String, imageRound: LocalToolImage.Round?,
                                  providerNames: ProviderToolNameMap, dispatcher: any ToolDispatchClient,
                                  execution: ChatTurnExecution, progress: TurnEventSink?,
                                  turn activeTurn: Turn, work: ChatTurnWork) async throws -> (ToolDispatchRecord, LLMContentBlock, [LLMContentBlock]) {
@@ -192,7 +208,8 @@ extension TurnRunner {
         turn[HeldSends.Carries.self]?.admit(invocationID)
         await progress?(.toolUse(id: invocationID, name: call.name, input: .object(call.input)))
         let result: JSONValue
-        let sink = LocalToolImage.pixelCapableTools.contains(ToolNameAliases.canonical(call.name)) ? LocalToolImage.Sink(round: imageRound) : nil
+        let sink = LocalToolImage.pixelCapableTools.contains(ToolNameAliases.canonical(call.name))
+            ? imageRound.map { LocalToolImage.Sink(round: $0, turn: turn, dataRoot: dataRoot) } : nil
         if let refusal = call.declarationFailure ?? TurnEngine.modelCallRefusal(
             name: CanonicalToolNameDispatcher.canonical(call.name), input: call.input,
             providerTools: providerNames) {
@@ -224,8 +241,9 @@ extension TurnRunner {
                 result: record.result, ok: ok, source: "bot",
                 turn: turn)
         }
+        await turn.replyChoices?.show(madeBy: record.ranCall.tool, record.ranCall.input, record.result, dataRoot: dataRoot, turn: turn)
         await progress?(.toolResult(id: invocationID, name: call.name, output: record.result))
-        let images = sink?.finish(success: ok && !Task.isCancelled, keeping: execution.keepReplyImages) ?? []
+        let images = sink?.finish(success: ok && !Task.isCancelled) ?? []
         return (record, block, images)
     }
 
@@ -240,12 +258,8 @@ extension TurnRunner {
             reply.status = .stopped
             reply.detail = reason
         }
-        let attachments = ChatGeneratedImageArtifacts.attachments(from: execution.toolRecords, chosen: choices.paths(for: turn), dataRoot: dataRoot)
-        reply.artifacts = attachments.map {
-            var artifact = BotArtifact(name: $0.name ?? "Artifact", path: $0.path ?? "")
-            artifact.type = $0.type; artifact.mime = $0.mime; artifact.byteSize = $0.byteSize
-            return artifact
-        }
+        let attachments = ChatGeneratedImageArtifacts.attachments(from: execution.toolRecords, shown: choices.selections(for: turn), dataRoot: dataRoot)
+        reply.artifacts = attachments.map { BotArtifact($0) }
         let outcome = reply
         do {
             try await settle { [self] in
@@ -261,8 +275,8 @@ extension TurnRunner {
                             failure: BotRunnerError.cannotRun(outcome.detail ?? outcome.status.rawValue), source: "bot", replyRowID: answerID,
                             onNotice: { _, _ in }, turn: turn)
                     }
-                    self.liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run,
-                        .incomplete(outcome.reply, status: outcome.status.rawValue), savedPartial: outcome.reply)
+                    self.liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run, answer: answerID,
+                        .incomplete(outcome.reply, status: outcome.status.rawValue))
                     return
                 }
                 let completion: TurnEngineResult.CompletionState = outcome.status == .completed ? .completed : .incomplete
@@ -274,7 +288,7 @@ extension TurnRunner {
                     runId: run, attachments: attachments, source: "bot", canonicalAssistantCompletion: true,
                     outcomeResult: result, outcomeTurnID: turnID, responseOutcomeStatus: "persisted",
                     mechanicalRow: .botReceipt, messageId: answerID, turn: turn)
-                self.liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run,
+                self.liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run, answer: answerID,
                     outcome.status == .completed ? .answered(outcome.reply) : .incomplete(outcome.reply, status: outcome.status.rawValue))
                 } }
             }

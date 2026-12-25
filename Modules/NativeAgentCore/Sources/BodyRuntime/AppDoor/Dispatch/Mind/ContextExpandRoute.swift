@@ -62,7 +62,7 @@ enum ContextExpandRoute {
                 effects: .none, code: "action_catalog_unavailable")
         }
         let schema = try action.arguments.projection(action).schema
-        let bound = AppActions.boundArguments(action, args, schema: schema).args
+        let bound = try AppActions.boundArguments(action, args, schema: schema).args
         collect(bound["atom_id"])
         collect(AppToolExecutor.normalizedBoundArguments(action, bound, schema: schema, recordShims: false)["atom_id"])
         var targets: [String] = []

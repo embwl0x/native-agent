@@ -7,6 +7,7 @@ struct BoundDoorAction: ToolInvocationPart, Sendable {
     let submitted: [String: JSONValue]
     let requested: String
     let actionID: String
+    let tool: String
     let understood: [String]
     let plural: (String, [JSONValue])?
     let previewRead: AppAction?

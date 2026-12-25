@@ -4,6 +4,7 @@ public struct ChatMessageOriginMetadata: Codable, Hashable, Sendable {
     public var surface: String?
     public var agent: String?
     public var authored: String?
+    public var replyTo: String?
     public var peerSources: [String]?
     public var elevatedPeerSources: [String]?
     public var verifiedUserId: String?

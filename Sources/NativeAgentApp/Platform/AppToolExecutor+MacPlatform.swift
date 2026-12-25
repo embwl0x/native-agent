@@ -17,54 +17,50 @@ extension AppToolExecutor {
         guard let appModel = ApplicationLifetime.shared.appModel else {
             return AppToolExecutor.unattachedFailure()
         }
+        let measured: DoctorFacade.Measurement?
         if let repair {
-            if case .unavailable(let reason) = await appModel.runDoctor(repair: repair, repairScope: .button, checkID: checkID, turn: turn) {
-                return AppToolExecutor.failure("doctor_unavailable", "Doctor did not run: \(reason)")
+            do { measured = try await appModel.runDoctor(repair: repair, repairScope: .button, checkID: checkID, turn: turn) }
+            catch is CancellationError { throw CancellationError() }
+            catch {
+                let reason = UserFacingError.message(error, action: "run the health checks")
+                return AppToolExecutor.failure("doctor_unavailable", reason)
             }
-        }
-        return try await appModel.engine.doctor.toolStatusEnvelope(repair: repair == true, reading: repair == nil ? checkID : nil, turn: turn)
+        } else { measured = nil }
+        return try await appModel.engine.doctor.toolStatusEnvelope(repair: repair == true, reading: repair == nil ? checkID : nil,
+            measured: measured, turn: turn)
     }
 
     convenience init(
         interactions: InlineInteractionCoordinator,
-        securityCenter: SecurityCenter = SecurityCenter(),
-        enforceAutonomySecurity: Bool = true,
-        agentJobs: AgentJobService,
-        browserActionRunner: (@Sendable (String, Bool, [String: JSONValue], Turn, AppActionExecution) async throws -> JSONValue)? = nil,
-        mobileNotificationSender: @escaping @Sendable (NotificationDefaults.Note, [String: String], Turn) async throws -> AttentionOutcome = {
-            note, userInfo, turn in
-            try await AppToolExecutor.defaultMobileNotificationSender(note, userInfo: userInfo, router: AttentionRouter.shared, turn: turn)
-        },
-        macNotificationSender: @escaping @Sendable (NotificationDefaults.Note, Turn) async throws
-            -> NativeAgentNotificationPostResult = { note, turn in
-            await NativeAgentNotifications.postMessage(title: note.title, subtitle: note.subtitle, body: note.message, router: .shared, turn: turn)
-        },
-        macIntegrationPermissionStore: MacIntegrationPermissionStore = .shared,
-        doctorStatusProvider: (@Sendable (_ repair: Bool?, _ checkID: String?, _ turn: Turn) async throws -> JSONValue)? = nil,
-        telegramStatusProvider: (@Sendable () async throws -> JSONValue)? = nil,
-        humanConversationReplyHandler: (@Sendable ([String: JSONValue], Turn) async throws -> JSONValue)? = nil
+        securityCenter: SecurityCenter,
+        enforceAutonomySecurity: Bool,
+        agentJobs: AgentJobService
     ) {
         self.init(
             interactions: interactions, securityCenter: securityCenter, agentJobs: agentJobs, enforceAutonomySecurity: enforceAutonomySecurity,
-            browserActionRunner: browserActionRunner ?? { actionId, dryRun, input, turn, execution in
+            browserActionRunner: { actionId, dryRun, input, turn, execution in
                 try await Self.defaultBrowserActionRunner(actionId: actionId, dryRun: dryRun, input: input,
                     dataRoot: securityCenter.dataRoot, turn: turn, execution: execution)
             },
             chrome: { NativeAgentEngine.live.chrome },
             motorActionObserver: { await NativeAgentEngine.liveCognition?.observeMotorActionState($0) },
-            mobileNotificationSender: mobileNotificationSender,
-            macNotificationSender: macNotificationSender,
-            macIntegrationPermissionStore: macIntegrationPermissionStore,
-            doctorStatusProvider: doctorStatusProvider ?? { try await Self.doctorStatus(repair: $0, checkID: $1, turn: $2) },
-            telegramStatusProvider: telegramStatusProvider ?? { try await TelegramFacade(dataRoot: PersistenceCore.defaultDataRoot()).toolStatusEnvelope() },
-            humanConversationReplyHandler: humanConversationReplyHandler ?? { input, turn in
+            mobileNotificationSender: { note, userInfo, turn in
+                try await Self.defaultMobileNotificationSender(note, userInfo: userInfo, router: AttentionRouter.shared, turn: turn)
+            },
+            macNotificationSender: { note, turn in
+                await NativeAgentNotifications.postMessage(title: note.title, subtitle: note.subtitle, body: note.message, router: .shared, turn: turn)
+            },
+            macIntegrationPermissionStore: .shared,
+            doctorStatusProvider: { try await Self.doctorStatus(repair: $0, checkID: $1, turn: $2) },
+            telegramStatusProvider: { try await TelegramFacade(dataRoot: PersistenceCore.defaultDataRoot()).toolStatusEnvelope() },
+            humanConversationReplyHandler: { input, turn in
                 try await NativeAgentEngine.live.agents.humanReplies.reply(turn: turn, input: input)
             },
             proactiveSpeechClient: { NativeAgentEngine.forRoot($0).chatClient(profile: .background) },
             attention: { AttentionRouter.shared },
             quietHost: {
                 ApplicationLifetime.shared.appModel.map { model in
-                    (try? BodyFacePresentation.current(model: model)).map { AppQuietToolHost(model, face: $0) } ?? AppQuietToolHost(model)
+                    AppQuietToolHost(model, face: try? BodyFacePresentation.current(model: model))
                 }
             },
             presentation: AppQuietToolPresentation(),

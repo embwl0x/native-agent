@@ -1,7 +1,7 @@
 import Foundation
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `PartFace+CompositionValidation.swift` | Composition block validation (stat, gauge, status table, timeline; a new face's block of those kinds refused at admission without its payload, a saved packet's still decoded as before): each field's kind and bounds, a value or a bind for what it must show, a stat's trace a list of numbers or a bind into one list, a stat's tone (good, warn or bad) and better (up or down), a gauge's form (dial, ring or bar), its warn, critical and target within each end it gives (a min left out being 0) with critical past warn (judged only when low_is_bad is a Boolean or left out) and its zones' words (normal, and warn and critical only beside their lines), a timeline event's end (an ISO 8601 instant or clock time of the same kind as its time, not before it, every span in one timeline of one kind) and tone (good, warn or bad), its bind taking time and words with end and tone optional, each bind's field and path, a table's or timeline's rows given or taken from one list (never both, never two lists), every fault collected at its path, naming what is wrong (never a supplied value or path) and then the composition's whole shape with one example |
+// Blueprint: | `PartFace+CompositionValidation.swift` | Composition block validation (stat, gauge, status table, timeline; a new face's block of those kinds refused at admission without its payload, a saved packet's still decoded as before): each field's kind and bounds, a value or a bind for what it must show, a stat's trace a list of numbers or a bind into one list, a stat's tone (good, warn or bad) and better (up or down), a gauge's form (dial, ring or bar), its warn, critical and target within each end it gives (a min left out being 0) with critical past warn (judged only when low_is_bad is a Boolean or left out) and its zones' words (normal, and warn and critical only beside their lines), a timeline event's end (an ISO 8601 instant or clock time of the same kind as its time, not before it, every span in one timeline of one kind) and tone (good, warn or bad), its bind taking time and words with end and tone optional, each bind's field and path, a table's or timeline's rows given or taken from one list (never both, never two lists), every fault collected at its path, naming what is wrong (never a supplied value or path) and the fields allowed for a stray key and otherwise the composition’s shape with an example |
 
 extension PartFace {
     static func validateFaceComposition(_ block: [String: JSONValue], kind: String, at path: Path, _ faults: Faults) {
@@ -12,8 +12,8 @@ extension PartFace {
         default: Timeline.shape
         }
         let check = CompositionCheck(kind: kind, shape: shape, faults: faults)
-        for stray in Set(block.keys).subtracting(["kind", "key", kind]).sorted() {
-            check.refused(path[stray], "A \(kind) block holds only kind, key and \(kind).")
+        for stray in Set(block.keys).subtracting(["kind", "key", "about", kind]).sorted() {
+            faults.add(path[stray], "A \(kind) block holds only kind, key, about and \(kind).", remove: true)
         }
         if block["key"]?.stringValue?.trimmingCharacters(in: .whitespaces).isEmpty != false {
             check.refused(path["key"], "A \(kind) block names its key, unique in its face.")
@@ -39,7 +39,7 @@ private struct CompositionCheck {
 
     func only(_ fields: [String: JSONValue], _ allowed: Set<String>, _ what: String, at place: Path) {
         for stray in Set(fields.keys).subtracting(allowed).sorted() {
-            refused(place[stray], what + " holds only " + allowed.sorted().joined(separator: ", ") + ".")
+            faults.add(place[stray], what + " holds only " + allowed.sorted().joined(separator: ", ") + ".", remove: true)
         }
     }
 
@@ -226,6 +226,7 @@ private struct CompositionCheck {
                 continue
             }
             only(row, PartFace.StatusTable.rowFields, what, at: at)
+            PartFace.walkAbout(row["about"], at: at["about"], faults)
             let isPath = { (value: JSONValue?) in value?.stringValue.map(PartFace.StatusTable.isPath) == true }
             words(row["label"], what + ".label", at: at["label"],
                   limit: isPath(row["label"]) ? PartFace.StatusTable.pathLimit : PartFace.StatusTable.wordLimit)
@@ -269,6 +270,7 @@ private struct CompositionCheck {
                 continue
             }
             only(event, PartFace.Timeline.eventFields, what, at: at)
+            PartFace.walkAbout(event["about"], at: at["about"], faults)
             words(event["time"], what + ".time", at: at["time"], limit: PartFace.Timeline.timeLimit)
             words(event["words"], what + ".words", at: at["words"], limit: PartFace.Timeline.wordLimit)
             words(event["end"], what + ".end", at: at["end"], limit: PartFace.Timeline.timeLimit)

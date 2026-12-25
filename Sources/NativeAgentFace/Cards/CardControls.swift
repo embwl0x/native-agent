@@ -56,19 +56,19 @@ final class CardControls {
 
     func show(_ identity: CardIdentity, presentation: CardControlPresentation) throws {
         switch presentation {
-        case .page(let page):
-            guard let item = SidebarItem(rawValue: page) else {
+        case .page(let route):
+            guard let destination = FaceDestination(notificationPageRoute: route) else {
                 throw PartCallError(code: "card_page_unknown", message: "The request names an unavailable setup page.")
             }
-            openPage(item, for: identity.card, sessionID: identity.session, revision: identity.revision)
+            awaitingReturn[identity.card] = identity
+            MacFaceLinks.show(destination)
         case .connector(let provider):
             awaitingReturn[identity.card] = identity
             connectorSheet = .init(id: identity.card, provider: provider, sessionID: identity.session, revision: identity.revision)
         }
     }
 
-    func openPage(_ item: SidebarItem, for id: String? = nil, sessionID: String = "", revision: Int? = nil) {
-        if let id, let revision { awaitingReturn[id] = .init(card: id, session: sessionID, revision: revision) }
+    func openPage(_ item: SidebarItem) {
         _ = ApplicationLifetime.shared.request(.sidebar(item))
     }
     func connectorSheetClosed() {

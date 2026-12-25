@@ -7,27 +7,15 @@ public extension MacPerceptionCompiler {
         let secretContext = MacScreenViewTextRedaction.nodeSecretContext(snapshot.nodes)
         var out: [[Int]: JSONValue] = [:]
         for node in snapshot.nodes {
-            guard let text = node.attributes.title ?? node.attributes.value else { continue }
-            if node.attributes.title == nil, MacScreenViewBuilder.isSecretField(
-                role: node.attributes.role,
-                subrole: node.attributes.subrole,
-                label: node.attributes.title
-            ) {
-                out[node.path] = MacInjectionResultRedaction.redactedSecret(text)
-                continue
+            if let title = node.attributes.title {
+                out[node.path] = MacScreenViewTextRedaction.redactedLegendString(
+                    title, valueChars: affordanceValueChars, caption: secretContext.caption(for: title, of: node)
+                )
+            } else {
+                out[node.path] = MacScreenViewTextRedaction.redactedNodeValue(
+                    node.attributes, valueChars: affordanceValueChars, caption: secretContext.caption(at: node.path)
+                )
             }
-            out[node.path] = MacScreenViewTextRedaction.redactedNodeString(
-                text,
-                valueChars: affordanceValueChars,
-                frame: node.attributes.frame,
-                under: node.attributes.title == text ? nil : node.attributes.title,
-                enclosing: MacScreenViewTextRedaction.enclosingKinds(
-                    forNodeAt: node.attributes.frame,
-                    path: node.path,
-                    among: secretContext.enclosingCaptions
-                ),
-                context: secretContext
-            )
         }
         return out
     }

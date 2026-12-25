@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import MindCore
-// Blueprint: | `CoreMLEmbedderCheck.swift` | Measure installed embedding and repair a refused epoch |
+// Blueprint: | `CoreMLEmbedderCheck.swift` | Measure the installed memory model and repair its compiled cache |
 
 public struct CoreMLEmbedderCheck: RepairingDoctorCheck {
     public let id: String = "coreml_embedder"
@@ -90,14 +90,16 @@ public struct CoreMLEmbedderCheck: RepairingDoctorCheck {
                     harm: "The agent cannot repair its memory search model's compiled cache.",
                     repairApplied: false, repair_available: true)
             }
-            let after = await probe(memory: memory, installed: installed, reconcileRefusal: true)
+            await memory.releaseEmbeddingMemory()
+            _ = await memory.reconcileEmbeddingEpochAtLaunch()
+            let after = await probe(memory: memory, installed: installed)
             if after.status == "off" { return after }
             return CheckResult(source: after.source, nextCall: after.nextCall,
                 id: id, title: title, status: after.status, detail: after.detail,
                 harm: after.harm,
                 repair: """
-                    Removed this model artifact's compiled cache for the current OS and rechecked memory search health, resubmitting a matching \
-                    activation refusal to the canonical memory owner. \(after.repair ?? "")
+                    Removed this model artifact's compiled cache for the current OS, loaded the model again and rechecked memory search health. \
+                    \(after.repair ?? "")
                     """,
                 repairApplied: true,
                 repair_available: true
@@ -106,30 +108,11 @@ public struct CoreMLEmbedderCheck: RepairingDoctorCheck {
         return await probe(memory: memory, installed: installed)
     }
 
-    private func probe(memory: MemoryStore, installed: CoreMLEmbeddingProvider.InstalledExtrasModel?,
-                       reconcileRefusal: Bool = false) async -> CheckResult {
+    private func probe(memory: MemoryStore, installed: CoreMLEmbeddingProvider.InstalledExtrasModel?) async -> CheckResult {
         do {
             let epoch = try installed.map { _ in try CoreMLEmbeddingProvider.bundledEmbeddingEpoch(extrasRoot: root) }
-            var state: MemoryEmbeddingEpochState?
-            if installed != nil { state = try await memory.memoryEmbeddingEpochState() }
-            if let epoch, reconcileRefusal, state?.activationFailure?.epoch == epoch.rawValue {
-                await memory.releaseEmbeddingMemory()
-                _ = await memory.reconcileEmbeddingEpochAtLaunch()
-                state = try await memory.memoryEmbeddingEpochState()
-            }
-            if let epoch, let failure = state?.activationFailure, failure.epoch == epoch.rawValue {
-                return CheckResult(source: "memory/memory.sqlite",
-                    id: id, title: title, status: "fail",
-                    detail: "Memory search activation refused at \(failure.recordedAt) for \(failure.epoch): \(failure.reason)",
-                    harm: "The agent cannot search its saved memories with the installed model.",
-                    repair: """
-                        Press Repair in Diagnostics → Health checks to clear the Core ML compile cache and rebuild through the memory owner. If \
-                        activation is still refused, preserve the installed model and report the named model defect to the builder. A passing probe \
-                        cannot clear this refusal; successful canonical activation is required.
-                        """,
-                    repair_available: true)
-            }
-            let batch = try await memory.embedForDerivedContextWithEpoch([MemoryEmbeddingEpoch.activationProbeText])
+            let state: MemoryEmbeddingEpochState? = if installed == nil { nil } else { try await memory.memoryEmbeddingEpochState() }
+            let batch = try await memory.measureEmbeddingProvider()
             guard batch.vectors.count == 1, let vector = batch.vectors.first else {
                 throw DoctorChecksError.underlying("The model returned no activation probe vector.")
             }
@@ -176,7 +159,7 @@ public struct CoreMLEmbedderCheck: RepairingDoctorCheck {
                     """,
                 harm: "The agent cannot reliably search its memories by meaning.",
                 repair: """
-                    Press Repair in Diagnostics → Health checks to clear the Core ML compile cache and retry the prediction. If it still fails, \
+                    Press Repair in Diagnostics → Checks to clear the Core ML compile cache and retry the prediction. If it still fails, \
                     preserve the installed model and report the named model defect to the builder; do not activate an empty index.
                     """,
                 repair_available: true

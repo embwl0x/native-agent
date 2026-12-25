@@ -29,7 +29,7 @@ public enum ContextBudgetPolicy {
     static let floorWindowTokens = 32_768
 
     static let referenceFloorTotalCharacters =
-        22_000 + (5 * (1_200 + memoryRowOverheadChars)) + 4_000
+        22_000 + UserPicture.recallFloorRows * (UserPicture.recallFloorRowCharacters + memoryRowOverheadChars) + floorCapsuleChars
 
     static let maximumMemoryBlockCharacters = 24_000
     static let maximumRelevantCharacters = 24_000
@@ -42,7 +42,6 @@ public enum ContextBudgetPolicy {
 
     static let memoryRowOverheadChars = 64
 
-    static let baseRecallRowLimit = 5
     package static let wideRecallRowLimit = 12
     static let wideRecallWindowTokens = 120_000
 
@@ -50,14 +49,7 @@ public enum ContextBudgetPolicy {
     package static let packetAtomExpandThresholdChars = 400
 
 
-    public struct Floors: Sendable {
-        public let relevantChars: Int
-    }
-
-    static let floors = Floors(
-        relevantChars: 2_400
-    )
-
+    static let floorRelevantChars = 2_400
     static let floorCapsuleChars = 4_000
     static let floorPacketChars = 6_000
     static let floorPacketExpandedChars = 24_000
@@ -113,7 +105,7 @@ public enum ContextBudgetPolicy {
                 "The selected model's context window is unavailable. Refresh its catalog in Providers before preparing this turn.")
         }
         guard windowTokens > floorWindowTokens else {
-            return floorBudget(floors: floors, windowTokens: windowTokens)
+            return floorBudget(windowTokens: windowTokens)
         }
         return resolvedGeneration.withLock { generation in
             if let generation, generation.windowTokens == windowTokens { return generation }
@@ -130,8 +122,8 @@ public enum ContextBudgetPolicy {
 
         let recallRowLimit = windowTokens >= wideRecallWindowTokens
             ? wideRecallRowLimit
-            : baseRecallRowLimit
-        let floorMemoryRowChars = UserMDAutogenMarkers.recallFloorRowCharacters
+            : UserPicture.recallFloorRows
+        let floorMemoryRowChars = UserPicture.recallFloorRowCharacters
         let memoryRowChars = min(
             grow(floorMemoryRowChars, rowScale),
             max(
@@ -141,7 +133,7 @@ public enum ContextBudgetPolicy {
         )
 
         return Resolved(
-            relevantChars: min(maximumRelevantCharacters, grow(floors.relevantChars, scale)),
+            relevantChars: min(maximumRelevantCharacters, grow(floorRelevantChars, scale)),
             recallRowLimit: recallRowLimit,
             memoryRowChars: memoryRowChars,
             memoryBlockChars: min(
@@ -163,12 +155,12 @@ public enum ContextBudgetPolicy {
         )
     }
 
-    static func floorBudget(floors: Floors, windowTokens: Int?) -> Resolved {
+    private static func floorBudget(windowTokens: Int) -> Resolved {
         Resolved(
-            relevantChars: floors.relevantChars,
-            recallRowLimit: UserMDAutogenMarkers.recallFloorRows,
-            memoryRowChars: UserMDAutogenMarkers.recallFloorRowCharacters,
-            memoryBlockChars: UserMDAutogenMarkers.recallFloorCharacters,
+            relevantChars: floorRelevantChars,
+            recallRowLimit: UserPicture.recallFloorRows,
+            memoryRowChars: UserPicture.recallFloorRowCharacters,
+            memoryBlockChars: UserPicture.recallFloorCharacters,
             capsuleChars: floorCapsuleChars,
             packetChars: floorPacketChars,
             packetExpandedChars: floorPacketExpandedChars,

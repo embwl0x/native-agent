@@ -185,10 +185,6 @@ final class BrowserWindowController: NSObject, ObservableObject, NSWindowDelegat
         window.makeKeyAndOrderFront(nil)
     }
 
-    func ensureWindowLoadedQuietly() {
-        ensureWindow()
-    }
-
     func hideWindow() {
         window?.orderOut(nil)
     }
@@ -399,9 +395,7 @@ private struct AppBrowserRouteEffects: BrowserIPCWindowEffects {
 
     @MainActor
     func navigate(_ url: URL, runID: String) async throws -> BrowserNavigationResult {
-        let controller = BrowserWindowController.shared
-        controller.ensureWindowLoadedQuietly()
-        return try await controller.navigate(url, runID: runID, ownerID: runID)
+        try await BrowserWindowController.shared.navigate(url, runID: runID, ownerID: runID)
     }
 
     @MainActor func currentURL() -> String? { BrowserWindowController.shared.currentURL() }

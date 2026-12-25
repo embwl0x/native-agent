@@ -3,6 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import DeskCore
 import MacNerves
+import MindCore
 // Blueprint: | `NativeActionRoutes.swift` | `NativeActionRoutes`, `runNativeAction`, `swiftNativeActionRecords`; canonical native receipts |
 
 public enum NativeActionRoutes {
@@ -36,7 +37,8 @@ public enum NativeActionRoutes {
             tool: actionId,
             input: NativeActionWire.jsonValueBody(input),
             dryRun: dryRun,
-            dataRoot: dataRoot, turn: turn, deadlines: execution.deadlines
+            dataRoot: dataRoot, turn: turn, deadlines: execution.deadlines,
+            fileReadOptions: .init(search: MemoryStore.search(at: dataRoot ?? PersistenceCore.defaultDataRoot()))
         )
         return try await settle {
             try await Self.appendNativeActionReceipt(

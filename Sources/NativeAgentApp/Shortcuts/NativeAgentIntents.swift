@@ -6,7 +6,7 @@ import NativeAgentCore
 import NativeAgentShared
 import SenseCore
 import DeskCore
-// Blueprint: | `NativeAgentIntents.swift` | Named resident-agent Shortcuts; NativeAgentDoctorIntent admits and settles runs through the live DoctorFacade |
+// Blueprint: | `NativeAgentIntents.swift` | Named resident-agent Shortcuts: Ask takes files by the tray's rules (type and size before the bytes), a new Desk task comes back as its id and title, Review Approvals lands on what waits on the user and returns the count, and an action that opens nothing starts the app quietly; NativeAgentDoctorIntent admits and settles runs through the live DoctorFacade |
 
 struct ResidentAgentEntity: AppEntity {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "Agent"
@@ -31,24 +31,24 @@ struct ResidentAgentQuery: EntityStringQuery {
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
     func entities(for identifiers: [String]) async throws -> [ResidentAgentEntity] {
-        try await ApplicationLifetime.shared.prepare()
+        try await ApplicationLifetime.shared.prepare(quietly: true)
         let agent = try await ResidentAgentEntity.current()
         return identifiers.contains(agent.id) ? [agent] : []
     }
 
     func entities(matching string: String) async throws -> [ResidentAgentEntity] {
-        try await ApplicationLifetime.shared.prepare()
+        try await ApplicationLifetime.shared.prepare(quietly: true)
         let agent = try await ResidentAgentEntity.current()
         return agent.name.localizedCaseInsensitiveContains(string) ? [agent] : []
     }
 
     func suggestedEntities() async throws -> [ResidentAgentEntity] {
-        try await ApplicationLifetime.shared.prepare()
+        try await ApplicationLifetime.shared.prepare(quietly: true)
         return [try await ResidentAgentEntity.current()]
     }
 
     func defaultResult() async -> ResidentAgentEntity? {
-        do { try await ApplicationLifetime.shared.prepare(); return try await ResidentAgentEntity.current() }
+        do { try await ApplicationLifetime.shared.prepare(quietly: true); return try await ResidentAgentEntity.current() }
         catch { return nil }
     }
 }
@@ -68,28 +68,55 @@ struct AskResidentAgentIntent: AppIntent {
     @Parameter(title: "Message")
     var message: String
 
+    @Parameter(title: "Files")
+    var files: [IntentFile]?
+
     static var parameterSummary: some ParameterSummary {
-        Summary("Ask \(\.$agent) \(\.$message)")
+        Summary("Ask \(\.$agent) \(\.$message)") {
+            \.$files
+        }
     }
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
-        try await ApplicationLifetime.shared.prepare()
+        try await ApplicationLifetime.shared.prepare(quietly: true)
         guard agent.id == (try await ResidentAgentEntity.current()).id else {
             throw $agent.needsValueError("Choose the resident agent.")
         }
         let reply: String
         if #available(macOS 27, *) {
             reply = try await performBackgroundTask {
-                try await Self.reply(to: message)
+                try await Self.reply(to: message, with: files ?? [])
             }
         } else {
-            reply = try await Self.reply(to: message)
+            reply = try await Self.reply(to: message, with: files ?? [])
         }
         return .result(value: reply, dialog: IntentDialog(stringLiteral: reply))
     }
-    static func reply(to message: String) async throws -> String {
-        try await ApplicationLifetime.shared.prepare()
-        return try await NativeAgentEngine.live.replyToIntent(message)
+    static func reply(to message: String, with files: [IntentFile] = []) async throws -> String {
+        try await ApplicationLifetime.shared.prepare(quietly: true)
+        var attachments: [NativeAgentShared.MultimodalAttachment] = []
+        for file in files { attachments.append(try await attachment(file)) }
+        return try await NativeAgentEngine.live.replyToIntent(message, attachments: attachments)
+    }
+
+    private static func attachment(_ file: IntentFile) async throws -> NativeAgentShared.MultimodalAttachment {
+        do {
+            if let url = file.fileURL {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let kind = try ChatAttachmentTypeResolver.attachmentKind(url, resolveType: ChatAttachmentTypeResolver.typeAndMime(forExtension:)).get()
+                return try await ChatAttachmentTypeResolver.readAttachment(url, kind: kind).get()
+            }
+            let named = URL(fileURLWithPath: file.filename)
+            let kind = try ChatAttachmentTypeResolver.attachmentKind(named, resolveType: ChatAttachmentTypeResolver.typeAndMime(forExtension:)).get()
+            let bytes = file.data
+            guard bytes.count <= ChatAttachmentTypeResolver.fileByteLimit else {
+                throw ChatAttachmentTypeResolver.AttachmentRefusal(message: "File too large (limit: 10 MB): \(file.filename)")
+            }
+            return .init(type: kind.type, base64: bytes.base64EncodedString(), mime: kind.mime, name: file.filename, byteSize: bytes.count)
+        } catch let refusal as ChatAttachmentTypeResolver.AttachmentRefusal {
+            throw ToolFailureError(refusal.message, effects: .none)
+        }
     }
 }
 
@@ -102,7 +129,7 @@ struct NativeAgentStatusIntent: AppIntent {
     static let openAppWhenRun = false
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        try await ApplicationLifetime.shared.prepare()
+        try await ApplicationLifetime.shared.prepare(quietly: true)
         let health = try await NativeAgentEngine.live.doctor.readHealth()
         let state = health.reachable.map { $0 ? "online" : "unavailable" } ?? "of unknown reachability"
         if #available(macOS 27, *), systemContext.isVoiceOnly {
@@ -127,18 +154,35 @@ struct NativeAgentDoctorIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         try await ApplicationLifetime.shared.prepare()
         let doctor = NativeAgentEngine.live.doctor
-        guard doctor.admitRun() else {
-            throw ToolFailureError("Health checks are already running.", effects: .none)
-        }
-        let report: DoctorReport
-        do {
-            report = try await AppDoctorPort(dataRoot: doctor.dataRoot).runtime.runDoctor()
-            doctor.finishRun(report)
-        } catch {
-            doctor.finishRun(nil, failure: UserFacingError.message(error, action: "run the health checks"))
-            throw error
-        }
+        let result = try await doctor.run(measure: {
+            try await AppDoctorPort(dataRoot: doctor.dataRoot).runtime.runDoctor()
+        })
+        let report = result.report
         return .result(dialog: "Doctor finished with status \(report.status). \(report.checks.count) checks ran.")
+    }
+}
+
+struct DeskTaskEntity: TransientAppEntity {
+    static let typeDisplayRepresentation: TypeDisplayRepresentation = "Desk Task"
+
+    @Property(title: "ID")
+    var handle: String
+
+    @Property(title: "Title")
+    var title: String
+
+    init() {
+        handle = ""
+        title = ""
+    }
+
+    init(_ item: DeskItem) {
+        handle = item.handle
+        title = item.title
+    }
+
+    var displayRepresentation: DisplayRepresentation {
+        DisplayRepresentation(title: "\(title)", subtitle: "\(handle)")
     }
 }
 
@@ -147,7 +191,7 @@ struct NativeAgentWorkshopTaskIntent: AppIntent {
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
     static let title: LocalizedStringResource = "Create NativeAgent Desk Task"
-    static let description = IntentDescription("Creates a directed task on the configured agent's Desk.")
+    static let description = IntentDescription("Creates a directed task on the configured agent's Desk and returns it, with its ID and title.")
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresAuthentication
     static let openAppWhenRun = false
 
@@ -161,10 +205,10 @@ struct NativeAgentWorkshopTaskIntent: AppIntent {
         Summary("Create Desk task \(\.$title) for \(\.$objective)")
     }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        try await ApplicationLifetime.shared.prepare()
+    func perform() async throws -> some IntentResult & ReturnsValue<DeskTaskEntity> & ProvidesDialog {
+        try await ApplicationLifetime.shared.prepare(quietly: true)
         let start = try await NativeAgentEngine.live.submitDeskTask(title: title, objective: objective)
-        return .result(dialog: "Desk task started: \(start.deskItem.title).")
+        return .result(value: DeskTaskEntity(start.deskItem), dialog: "Desk task started: \(start.deskItem.title).")
     }
 }
 
@@ -173,14 +217,17 @@ struct NativeAgentApprovalsIntent: AppIntent {
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
     static let title: LocalizedStringResource = "Review NativeAgent Approvals"
-    static let description = IntentDescription("Shows the current NativeAgent approval count.")
+    static let description = IntentDescription("Opens what waits on you and returns how many approvals are pending.")
     static let openAppWhenRun = true
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
+    func perform() async throws -> some IntentResult & ReturnsValue<Int> & ProvidesDialog {
         try await ApplicationLifetime.shared.prepare()
-        let approvals = try await NativeAgentEngine.live.approvals.list()
-        let pending = WorkOverviewRead.waitingApprovals(approvals).count
-        return .result(dialog: "\(pending) NativeAgent approval\(pending == 1 ? "" : "s") pending.")
+        let waiting = await NativeAgentEngine.live.waiting.refresh()
+        _ = try waiting.approvals.get()
+        let pending = waiting.face.refs(.approval).count
+        try await AppDelegate.waitForInitialFaceWindow()
+        try await AppDelegate.showWaiting()
+        return .result(value: pending, dialog: "\(pending) NativeAgent approval\(pending == 1 ? "" : "s") pending.")
     }
 }
 

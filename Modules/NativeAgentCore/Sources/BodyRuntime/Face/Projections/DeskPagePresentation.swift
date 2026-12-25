@@ -3,12 +3,10 @@ import PersistenceCore
 import NativeAgentShared
 import DeskCore
 import OSLog
-// Blueprint: | `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason and chat-draft words |
+// Blueprint: | `DeskPagePresentation.swift` | Desk page snapshots, measured activity, parking and next state deadline; stuck-reason words |
 public struct DeskPageSnapshot: Sendable {
-    public let id = UUID()
-    public var board: DeskBoardRead? {
-        didSet { boardItems = board?.deskState?.board.items ?? [] }
-    }
+    public private(set) var id = UUID()
+    public private(set) var board: DeskBoardRead?
     public var loaded: Bool { board != nil }
     public var items: [DeskItem] { board?.items ?? [] }
     public private(set) var boardItems: [DeskItem] = []
@@ -22,10 +20,16 @@ public struct DeskPageSnapshot: Sendable {
     public var nagConfig = DeskNagConfig()
     public var nagConfigError: String?
     public var botScheduleError: String?
-    public var wanderHour: DeskWanderHourPresentation.State = .absent
     public var missedBots: [DeskMissedBot] = []
     public var timedBots: [DeskTimedBot] = []
     public var rows: DeskPageContent.Content = (.quiet, [], nil)
+    public var out = WhatIsOut()
+
+    func reading(_ board: DeskBoardRead, out: WhatIsOut) -> Self {
+        var next = self
+        (next.id, next.board, next.out) = (UUID(), board, out)
+        return next
+    }
 
     public static let empty = DeskPageSnapshot()
     public init() {}
@@ -33,25 +37,6 @@ public struct DeskPageSnapshot: Sendable {
     public init(read: DeskBoardRead, boardItems: [DeskItem]? = nil) {
         board = read
         self.boardItems = boardItems ?? read.deskState?.board.items ?? []
-    }
-}
-
-public enum DeskWanderHourPresentation {
-    public enum State: Sendable, Equatable {
-        case absent
-        case line(text: String, symbol: String, at: String? = nil)
-    }
-
-    static func state(
-        entry: StudioWanderLane.ThoughtReading?
-    ) -> State {
-        guard let entry else { return .absent }
-        switch entry.outcome {
-        case .hit: return .line(text: "My hour: a thought that acted.", symbol: "eye", at: entry.at)
-        case .empty: return .line(text: "My hour: a thought left quiet.", symbol: "moon.zzz", at: entry.at)
-        case .withheld: return .line(text: "My hour: left quiet on its own record.", symbol: "moon.zzz", at: entry.at)
-        case .failed: return .line(text: "My hour: a thought could not settle.", symbol: "exclamationmark.circle", at: entry.at)
-        }
     }
 }
 
@@ -81,24 +66,14 @@ public enum DeskPageContent {
         return "Blocked, with no reason written down."
     }
 
-    static func draft(about item: DeskItem) -> String {
-        let reason = [item.blockedReason, item.waitingOn]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-        var draft = "Desk item \(item.handle): \(item.title)"
-        if let reason { draft += "\n\nWhat you wrote: \(reason)" }
-        return draft
-    }
-
     static func project(snapshot loaded: DeskPageSnapshot, now presentationNow: Date) -> Content {
-        let evidence = DeskMovementPresentation.evidence(loaded.agentJobs.items)
+        let movement = DeskMovementPresentation.movement(loaded.agentJobs.items, on: loaded.board?.deskState)
         let items = loaded.boardItems
         var parked: Set<String> = []
         var parkingExpiry: Date?
-        if let board = loaded.board, board.deskError == nil, case .rows(let jobs) = board.agentJobs {
+        if let board = loaded.board, board.deskError == nil, case .rows = board.agentJobs {
             for item in DeskBoardLayout.activeItems(items) where item.parent == nil {
-                let handles = DeskParking.subtreeHandles(item.handle, in: loaded.plan.children)
-                let live = jobs.contains { $0.desk.map(handles.contains) == true && !$0.state.isTerminal }
+                let live = !movement.live.isEmpty && !movement.live.isDisjoint(with: DeskParking.subtreeHandles(item.handle, in: loaded.plan.children))
                 let parking = DeskParking.parking(item, plan: loaded.plan, live: live, now: presentationNow)
                 if parking.parked { parked.insert(item.handle) }
                 if let boundary = parking.boundary, boundary > presentationNow {
@@ -108,7 +83,7 @@ public enum DeskPageContent {
         }
         let lane: DeskLaneState<DeskItem> = loaded.deskUnavailable.map { .unavailable($0) } ?? .rows(items)
         let activity = DeskLiveActivityPresentation.make(deskItems: lane, jobs: loaded.agentJobs,
-                                                        evidence: evidence,
+                                                        evidence: movement.evidence,
                                                         generatedTs: loaded.generatedTs, now: presentationNow)
         let movementExpiry = loaded.agentJobs.items.filter { $0.state == .working }.map {
             $0.updatedAt.addingTimeInterval(DeskActivityState.movementWindow)
@@ -122,37 +97,5 @@ public enum DeskPageContent {
         let deadline = [activity.nextRefreshAt, movementExpiry, deferExpiry, muteExpiry, nowExpiry, parkingExpiry]
             .compactMap { $0 }.filter { $0 > presentationNow }.min()
         return (activity, parked, deadline)
-    }
-}
-
-public enum DeskPageWords {
-    private static let ones = [
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
-        "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
-        "sixteen", "seventeen", "eighteen", "nineteen",
-    ]
-    private static let tens = [
-        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy",
-        "eighty", "ninety",
-    ]
-
-    public static func spelledLower(_ count: Int) -> String {
-        guard count >= 0 else { return String(count) }
-        if (1...10).contains(count) { return TodayWords.spelledLower(count) }
-        return lower(count)
-    }
-
-    private static func lower(_ count: Int) -> String {
-        if count < 20 { return ones[count] }
-        if count < 100 {
-            let tensWord = tens[count / 10]
-            return count % 10 == 0 ? tensWord : "\(tensWord)-\(ones[count % 10])"
-        }
-        if count < 1_000 {
-            let hundreds = count / 100
-            let head = hundreds == 1 ? "a hundred" : "\(ones[hundreds]) hundred"
-            return count % 100 == 0 ? head : "\(head) and \(lower(count % 100))"
-        }
-        return String(count)
     }
 }

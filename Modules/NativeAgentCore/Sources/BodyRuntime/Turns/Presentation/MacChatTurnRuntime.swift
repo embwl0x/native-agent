@@ -11,19 +11,18 @@ public final class MacChatTurnRuntime {
     public func runAdmittedTurn<T>(sessionID: String, arrival: TurnArrival,
                                    turn: Turn, operation: (Turn) async throws -> T) async throws -> TurnAdmission.Admitted<T> {
         try Task.checkCancellation()
-        return try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: sessionID, arrival: arrival, waitForCapacity: true,
+        return try await TurnAdmission.shared.run(dataRoot: dataRoot, sessionID: sessionID, arrival: arrival, runID: turn.run, waitForCapacity: true,
                                                   turn: turn, operation: operation)
     }
 
     public nonisolated let dataRoot: URL
-    @ObservationIgnored public var activityDidChange: (@MainActor () -> Void)?
     @ObservationIgnored public var faceDidChange: (@MainActor () -> Void)?
     @ObservationIgnored private var slotWaits: [UUID: Task<Void, Never>] = [:]
     public var busySessions: Set<String> = [] {
-        didSet { if busySessions != oldValue { activityDidChange?(); faceDidChange?() } }
+        didSet { if busySessions != oldValue { faceDidChange?() } }
     }
     @ObservationIgnored public var streamingSessions: Set<String> = [] {
-        didSet { if streamingSessions != oldValue { activityDidChange?(); faceDidChange?() } }
+        didSet { if streamingSessions != oldValue { faceDidChange?() } }
     }
     public var tasks: [String: Task<Void, Never>] = [:]
     public var taskGenerations: [String: Int] = [:]
@@ -37,7 +36,7 @@ public final class MacChatTurnRuntime {
         return nextTaskGeneration
     }
     @ObservationIgnored public var replyingSessions: Set<String> = [] {
-        didSet { if replyingSessions != oldValue { activityDidChange?(); faceDidChange?() } }
+        didSet { if replyingSessions != oldValue { faceDidChange?() } }
     }
     @ObservationIgnored public var screenPreviewBySession: [String: TurnFace.Preview] = [:] {
         didSet { if screenPreviewBySession != oldValue { faceDidChange?() } }

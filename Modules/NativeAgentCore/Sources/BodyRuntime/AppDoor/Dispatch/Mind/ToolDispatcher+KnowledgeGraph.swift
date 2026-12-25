@@ -11,10 +11,10 @@ import SenseCore
 
 
 extension ToolDispatcher {
-    func impl_search_kg(input: SearchKGArgs, surface: String) async throws -> JSONValue {
-        let openID = (input.entityID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+    func impl_search_kg(input: SearchKGArgs, surface: String, reach: Reach) async throws -> JSONValue {
+        let openID = (input.entityID?.id.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
         let query = input.query.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        let limit = min(100, max(1, input.limit ?? 10))
+        let limit = query == nil || openID != nil ? reach.rows(input.limit, usual: 10, most: 100) : reach.ranked(input.limit, usual: 10, most: 100)
         let types = Set((input.type ?? "")
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -36,7 +36,7 @@ extension ToolDispatcher {
         }
         let reader = KnowledgeGraphReader(graphPath: knowledgeGraphPath)
         if query == nil, openID == nil, types.isEmpty, cutoff == nil {
-            return try await reader.overviewChecked(limit: limit, surface: surface)
+            return try GraphAnswer.told(await reader.overviewChecked(limit: limit, surface: surface))
         }
         let passesFilters: @Sendable (JSONValue) -> Bool = { ent in
             guard case .object(let o) = ent else { return false }
@@ -49,20 +49,15 @@ extension ToolDispatcher {
             return true
         }
         if openID == nil, query == nil {
-            return try await reader.filteredEntitiesChecked(limit: limit, surface: surface, matching: passesFilters)
+            return try GraphAnswer.told(await reader.filteredEntitiesChecked(limit: limit, surface: surface, matching: passesFilters))
         }
         if let openID {
             guard case .found(.object(let found)) = try await reader.entityChecked(id: openID, surface: surface),
-                  let entity = found["entity"] else {
+                  let entity = EntityEntry(found["entity"]) else {
                 return .object([
                     "status": .string("failed"),
                     "reason": .string("No available entity with that id. Search with query first and use an id from its results."),
                 ])
-            }
-            func entityRow(_ e: JSONValue) -> JSONValue {
-                guard case .object(let o) = e else { return .null }
-                let fields: Set<String> = ["id", "name", "type", "summary", "first_seen", "last_seen", "mention_count"]
-                return .object(o.filter { fields.contains($0.key) })
             }
             guard case .array(let rawEdges)? = found["edges"],
                   case .object(let neighbors)? = found["neighbors"] else {
@@ -82,14 +77,9 @@ extension ToolDispatcher {
             neighborIDs.remove(openID)
             var allNeighborIDs = Set(edges.flatMap { [$0.from, $0.to] })
             allNeighborIDs.remove(openID)
-            return .object([
-                "status": .string("ok"),
-                "entity": entityRow(entity),
-                "edges": .array(shown.map { .object(["from": .string($0.from), "to": .string($0.to), "kind": .string($0.kind)]) }),
-                "neighbors": .array(neighborIDs.sorted().compactMap { neighbors[$0].map(entityRow) }),
-                "total_edges": .int(Int64(edges.count)),
-                "neighbors_total": .int(Int64(allNeighborIDs.filter { neighbors[$0] != nil }.count)),
-            ])
+            return try GraphAnswer(entity: entity, edges: shown.map { .init(from: $0.from, to: $0.to, kind: $0.kind) },
+                edgesTotal: edges.count, neighbors: neighborIDs.sorted().compactMap { EntityEntry(neighbors[$0]) },
+                neighborsTotal: allNeighborIDs.filter { neighbors[$0] != nil }.count).answer(status: "ok")
         }
         guard let query else { throw KnowledgeGraphReadError.malformedEnvelope("graph query is missing") }
         let result = try await reader.searchChecked(q: query, surface: surface, now: now)
@@ -122,7 +112,7 @@ extension ToolDispatcher {
                 persona: nil,
                 surface: surface
             ))
-            if response.capped || response.hasMore || response.scored.count >= limit * 2 { capped.append("meaning") }
+            if response.capped || response.scored.count >= limit * 2 { capped.append("meaning") }
             var missing = Set<String>()
             let missingIDs = response.scored.map { KnowledgeGraphIndexer.memoryFactEntityID(for: $0.record.id) }
                 .filter { entities[$0] == nil && missing.insert($0).inserted }
@@ -141,17 +131,14 @@ extension ToolDispatcher {
             meaningSearchError = error.localizedDescription
         }
         let ranked = order.sorted { (fused[$0] ?? 0) > (fused[$1] ?? 0) }.prefix(limit)
-        let shown: [JSONValue] = ranked.compactMap { id in
-            guard case .object(var o)? = entities[id] else { return nil }
-            o["matched_by"] = .array((via[id] ?? []).map { .string($0) })
-            return .object(o)
+        let shown = ranked.compactMap { id in
+            var entry = EntityEntry(entities[id])
+            entry?.matchedBy = via[id] ?? []
+            return entry
         }
-        var answer: [String: JSONValue] = ["status": .string(meaningSearchError == nil ? "ok" : "partial"),
-            "results": .array(shown), "meaning_search": .string(meaningSearch), "has_more": .bool(order.count > limit),
-            "coverage": .object(["complete": .bool(capped.isEmpty && meaningSearchError == nil),
-                                 "capped_lanes": .array(capped.map(JSONValue.string))])]
-        if let meaningSearchError { answer["meaning_search_error"] = .string(meaningSearchError) }
-        return .object(answer)
+        return try GraphAnswer(results: shown, resultsHasMore: order.count > limit,
+            coverage: .init(complete: capped.isEmpty && meaningSearchError == nil, cappedLanes: capped),
+            meaningSearch: meaningSearch, meaningSearchError: meaningSearchError).answer(status: meaningSearchError == nil ? "ok" : "partial")
     }
 
     static func kgSeenDate(_ entity: [String: JSONValue]) -> Date? {

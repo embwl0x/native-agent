@@ -1,6 +1,6 @@
 import Foundation
 
-// Blueprint: | `REMReplacement.swift` | Source-bound displaced REM content and shared review wording; missing history is not recorded |
+// Blueprint: | `REMReplacement.swift` | The words a night's lesson takes the place of, bound to their source, and how a review says them; with none recorded it says nothing |
 
 public struct REMReplacement: Codable, Sendable, Equatable {
     public let source: String
@@ -11,12 +11,12 @@ public struct REMReplacement: Codable, Sendable, Equatable {
         self.text = text
     }
 
-    public static func describe(_ replacement: Self?) -> String {
+    public static func describe(_ replacement: Self?) -> String? {
         guard let replacement,
               !replacement.source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !replacement.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return "Replaced content: not recorded"
+            return nil
         }
-        return "Replaced content (\(replacement.source)):\n\(replacement.text)"
+        return "In place of: “\(replacement.text)”"
     }
 }

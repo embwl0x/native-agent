@@ -1,27 +1,31 @@
 import SwiftUI
 import NativeAgentShared
 import Foundation
-// Blueprint: | `AgentPresence.swift` | Agent presence card: the agent's name, its living mark and what it is doing, in words of the agent's one activity reading, turning still when it does; where the live sidebar asks for it, the quiet card's line is the newest question waiting on the user, a sibling control that opens that matter's Inbox row in its own detail sheet (in the HUD too, where the card's own tap is Places and says so to accessibility, with whether they are open and a hint that matches); the card's tap wears `.shellPlain`'s hover and press in the card's own shape |
+// Blueprint: | `AgentPresence.swift` | Agent presence card: the agent's name, its living mark and what it is doing, in words of the agent's one activity reading, turning still when it does, or, when no turn runs, what is still out and when it is next due, a press on it going to the words it was said in, and "Here" only when nothing is; while the user's words name one thing the app holds, that thing as it stands, a made piece with its picture; where the live sidebar asks for it, the quiet card's line is the newest matter waiting on the user, a sibling control that opens it, or the card of what they don't know yet when more is there, and with nothing waiting the newest news on Today or the HUD's morning offer, opening that card (in the HUD too, where the card is two controls: its mark opens the chat and the rest of it is Places, saying so to accessibility with whether they are open); the card's tap wears `.shellPlain`'s hover and press in the card's own shape |
 
 struct SimpleAgentCard: View {
     let selected: Bool
     let chat: (() -> Void)?
     let asks: Bool
-    let places: Bool
-    let placesOpen: Bool
+    let hud: InHUD?
     @Environment(AppModel.self) private var appModel
-    @State private var question: InboxItemRecord?
-    @State private var actionFlight = InboxRowActionFlight()
+    @State private var press = WaitingPress()
 
-    init(selected: Bool, chat: (() -> Void)? = nil, asks: Bool = false, places: Bool = false, placesOpen: Bool = false) {
+    init(selected: Bool, chat: (() -> Void)? = nil, asks: Bool = false, hud: InHUD? = nil) {
         self.selected = selected
         self.chat = chat
         self.asks = asks
-        self.places = places
-        self.placesOpen = placesOpen
+        self.hud = hud
+    }
+
+    struct InHUD {
+        let open: Bool
+        let focus: AccessibilityFocusState<Bool>.Binding
+        let chat: () -> Void
     }
 
     static let radius = ShellRadius.card
+    private static let picture: CGFloat = 36
 
     private struct Said: Equatable {
         let activity: AgentActivity
@@ -48,24 +52,37 @@ struct SimpleAgentCard: View {
             case .acting: step ?? partner.map { "Working · with \($0)" } ?? detail ?? "Working"
             case .writing: "Replying…"
             case .thinking: "Thinking…"
-            case .rest: detail ?? "Waiting"
+            case .rest, .hearing: detail ?? "Waiting"
             }
         }
     }
 
-    private func doing(_ said: Said?, at instant: Date) -> (text: String, waiting: Bool, question: String?) {
-        if let said { return (said.line(at: instant), said.activity.kind == .needsYou, nil) }
-        if asks, let asking = appModel.countPart("inbox.asking", { $0?.inbox.asking }) { return (asking.title, true, asking.id) }
-        let waiting: Bool? = appModel.countPart("deskWaiting.presence") { face in
-            guard let count = face?.deskWaiting, count.isAvailable, let value = count.value else { return nil }
-            return value > 0
+    private func doing(_ said: Said?, at instant: Date) -> Line {
+        if let named = appModel.writing.named[appModel.activeChatSessionId] {
+            return Line(text: named.line, waiting: named.waits, link: named.link, follows: "Open it", piece: named.piece)
         }
-        guard let waiting else { return ("Attention unavailable", false, nil) }
-        return waiting ? ("Waiting on you", true, nil) : ("Here", false, nil)
+        if let said { return Line(text: said.line(at: instant), waiting: said.activity.kind == .needsYou) }
+        let list = appModel.waitingList
+        if let newest = list.matters.first {
+            return Line(text: asks ? newest.title : "Waiting on you", waiting: true, asks: asks,
+                        opens: press.only(appModel) != nil ? "Open what \(appModel.agentDisplayName) is asking" : "Open what's new. " + (list.words ?? ""))
+        }
+        if let words = list.words { return Line(text: words) }
+        guard list.isRead else { return Line(text: "Checking what waits on you…") }
+        if let news = appModel.news { return Line(text: news, asks: asks, opens: "Open what's new. " + news) }
+        if hud != nil, HUDController.shared.morningOffered { return Line(text: "Today", asks: true, opens: "Open Today’s news") }
+        guard let presence = appModel.countPart("presence", { $0?.presence }) else { return Line(text: "Checking what's still out…") }
+        return Line(text: presence.line, link: presence.link)
     }
 
-    private func show(_ id: String) {
-        question = appModel.countPart("inbox.row.\(id)") { $0?.inbox.rows.first { $0.id == id } }
+    private struct Line {
+        let text: String
+        var waiting = false
+        var asks = false
+        var opens = ""
+        var link: String?
+        var follows = "Go to where this was said"
+        var piece: FaceMakeVersion?
     }
 
     private var shape: RoundedRectangle { RoundedRectangle(cornerRadius: Self.radius, style: .continuous) }
@@ -77,65 +94,130 @@ struct SimpleAgentCard: View {
         }
     }
 
-    private func card(_ line: (text: String, waiting: Bool, question: String?)) -> some View {
+    private func card(_ line: Line) -> some View {
         let name = appModel.agentDisplayName
         return HouseGlassContainer(spacing: 0) {
             VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
                 HStack(spacing: NativeAgentSpacing.md) {
-                    AgentMarkAlive()
-                        .frame(width: NativeAgentShellLayout.avatarSize, height: NativeAgentShellLayout.avatarSize)
-                        .padding(-NativeAgentSpacing.sm)
+                    if let hud {
+                        Button(action: hud.chat) { mark.contentShape(Circle()) }
+                            .buttonStyle(.plain)
+                            .help("Open the chat")
+                            .accessibilityLabel("Chat")
+                            .accessibilityHint("Opens the chat with \(name), ready to type")
+                            .padding(-NativeAgentSpacing.sm)
+                    } else {
+                        mark.padding(-NativeAgentSpacing.sm).allowsHitTesting(chat == nil)
+                    }
                     Text(name)
                         .font(ShellType.agentName)
                         .foregroundStyle(ShellInk.text)
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
+                        .allowsHitTesting(chat == nil)
+                        .accessibilityHidden(hud != nil)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .allowsHitTesting(chat == nil)
-                if let id = line.question {
-                    Button { show(id) } label: { lineView(line).contentShape(Rectangle()) }
+                if line.asks {
+                    Button { press.press(appModel) } label: { lineView(line).contentShape(Rectangle()) }
                         .buttonStyle(.plain)
                         .accessibilityHidden(true)
+                } else if let link = line.link {
+                    Button { follow(link) } label: { lineView(line).contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                        .help(line.follows)
+                        .accessibilityHidden(true)
                 } else {
-                    lineView(line).allowsHitTesting(chat == nil)
+                    lineView(line).allowsHitTesting(chat == nil).accessibilityHidden(hud != nil)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.trailing, line.piece == nil ? 0 : Self.picture + NativeAgentSpacing.sm)
             .padding(.horizontal, NativeAgentSpacing.md)
             .padding(.vertical, NativeAgentSpacing.md)
+            .overlay(alignment: .trailing) {
+                if let piece = line.piece {
+                    MadePicture(version: piece, size: CGSize(width: Self.picture, height: Self.picture))
+                        .clipShape(RoundedRectangle(cornerRadius: ShellRadius.inline, style: .continuous))
+                        .padding(.trailing, NativeAgentSpacing.md)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                        .transition(NativeAgentMotion.pop())
+                }
+            }
             .background {
                 if let chat {
-                    Button(action: chat) { Color.clear }
+                    let tap = Button(action: chat) { Color.clear }
                         .buttonStyle(.shellPlain)
                         .clipShape(shape)
+                    if let hud {
+                        tap.accessibilityLabel("Places")
+                            .accessibilityValue("\(hud.open ? "open" : "closed"). \(name). \(line.text)")
+                            .accessibilityHint(hud.open ? "Closes my places" : "Opens my places")
+                            .accessibilityFocused(hud.focus)
+                            .accessibilityActions { asking(line) }
+                    } else {
+                        tap
+                    }
                 }
             }
             .background { shape.fill(selected ? NativeAgentShell.softFill : .clear) }
             .background { ThinkingGlow(kind: .shimmer, cornerRadius: Self.radius, wholeTurn: true) }
             .houseSurface(in: shape)
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(places ? "Places" : "\(name). \(line.text)")
-        .accessibilityValue(places ? "\(placesOpen ? "open" : "closed"). \(name). \(line.text)" : "")
-        .accessibilityHint(places ? (placesOpen ? "Closes my places" : "Opens my places") : "Opens the chat with \(name)")
-        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
-        .accessibilityActions {
-            if let chat { Button(places ? "Places" : "Open the chat with \(name)", action: chat) }
-            if let id = line.question { Button("Open what \(name) is asking") { show(id) } }
+        .modifier(SaidWhole(on: hud == nil, label: "\(name). \(line.text)", hint: "Opens the chat with \(name)", selected: selected) {
+            if let chat { Button("Open the chat with \(name)", action: chat) }
+            asking(line)
+        })
+        .waitingPopover(press, edge: .top)
+        .onChange(of: press.shown) { _, shown in
+            if shown, hud != nil { HUDController.shared.morningOffered = false }
         }
-        .popover(item: $question) { item in
-            InboxItemDetailSheet(item: item, actionFlight: actionFlight, onClose: { if question?.id == item.id { question = nil } })
+        .waitingLands(on: press, when: hud != nil)
+    }
+
+    private var mark: some View {
+        AgentMarkAlive().frame(width: NativeAgentShellLayout.avatarSize, height: NativeAgentShellLayout.avatarSize)
+    }
+
+    @ViewBuilder private func asking(_ line: Line) -> some View {
+        if line.asks { Button(line.opens) { press.press(appModel) } }
+        if let link = line.link { Button(line.follows) { follow(link) } }
+    }
+
+    private func follow(_ link: String) {
+        Task {
+            do { try await MacFaceLinks.followOwn(link, appModel) }
+            catch { SystemToastCenter.shared.push(info: error.localizedDescription) }
         }
     }
 
-    private func lineView(_ line: (text: String, waiting: Bool, question: String?)) -> some View {
+    private struct SaidWhole<Actions: View>: ViewModifier {
+        let on: Bool
+        let label: String
+        let hint: String
+        let selected: Bool
+        @ViewBuilder let actions: Actions
+
+        func body(content: Content) -> some View {
+            if on {
+                content.accessibilityElement(children: .combine).accessibilityLabel(label).accessibilityHint(hint)
+                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                    .accessibilityActions { actions }
+            } else {
+                content.accessibilityElement(children: .contain)
+            }
+        }
+    }
+
+    private func lineView(_ line: Line) -> some View {
         HStack(spacing: NativeAgentShellLayout.dotGap) {
             if line.waiting { NeedsYouDot() }
             Text(line.text)
                 .font(ShellType.label)
                 .foregroundStyle(ShellInk.quiet)
                 .lineLimit(1)
+                .contentTransition(.opacity)
         }
     }
 }

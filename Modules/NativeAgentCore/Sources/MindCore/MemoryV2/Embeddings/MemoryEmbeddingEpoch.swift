@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `MemoryEmbeddingEpoch.swift` | vector-space identity, item outcomes and owned convergence |
+// Blueprint: | `MemoryEmbeddingEpoch.swift` | vector-space identity, vectors with their epoch and owned convergence |
 
 public struct MemoryEmbeddingEpoch: RawRepresentable, Sendable, Codable, Equatable, Hashable {
     public static let activationProbeText = "NativeAgent embedding epoch activation"
@@ -65,7 +65,7 @@ public struct MemoryEmbeddingEpoch: RawRepresentable, Sendable, Codable, Equatab
             hasher.update(data: byteLength(contents.count))
             hasher.update(data: contents)
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 }
 
@@ -76,32 +76,6 @@ public struct MemoryEmbeddingBatch: Sendable, Equatable {
     public init(epoch: MemoryEmbeddingEpoch, vectors: [[Float]]) {
         self.epoch = epoch
         self.vectors = vectors
-    }
-}
-
-public enum MemoryEmbeddingItem: Sendable, Equatable {
-    case vector([Float])
-    case unembeddable(reason: String)
-}
-
-public struct MemoryEmbeddingItemBatch: Sendable {
-    public let epoch: MemoryEmbeddingEpoch
-    public let items: [MemoryEmbeddingItem]
-
-    public init(epoch: MemoryEmbeddingEpoch, items: [MemoryEmbeddingItem]) {
-        self.epoch = epoch
-        self.items = items
-    }
-
-    func requireVectors() throws -> [[Float]] {
-        try items.enumerated().map { index, item in
-            switch item {
-            case .vector(let vector): return vector
-            case .unembeddable(let reason):
-                throw MemoryStorageError.searchFailure("Text at batch index \(index) is unembeddable: \(reason)",
-                    code: "memory_text_unembeddable", instruction: "Inspect the named text and model output; no replacement vector was used.")
-            }
-        }
     }
 }
 
@@ -134,35 +108,65 @@ extension MemoryStore {
         try checkEmbeddingConvergence()
         var afterRowID: Int64?
         while true {
-            let owed = try await disk.memoriesOwingVectors(limit: 32, epoch: embedder.embeddingEpoch, afterRowID: afterRowID)
+            let owed = try await disk.memoriesOwingVectors(limit: 32, afterRowID: afterRowID)
             try checkEmbeddingConvergence()
             guard let lastRowID = owed.last?.rowID else { return }
-            let batch = try await embedder.embedItemsWithEpoch(owed.map(\.content))
+            let batch = try await embedder.embedWithEpoch(owed.map(\.content))
             try checkEmbeddingConvergence()
-            guard batch.items.count == owed.count else {
-                throw MemoryV2Error.underlying("embedder returned \(batch.items.count)/\(owed.count) owed outcomes")
-            }
-            for (row, item) in zip(owed, batch.items) {
-                switch item {
-                case .unembeddable(let reason):
-                    if try await disk.recordUnembeddable(MemoryEmbeddingCorpusRow(kind: .memory, id: row.id, content: row.content), epoch: batch.epoch,
-                        reason: reason) {
-                        nativeLog("[memory-epoch] unembeddable memory %@: %@", row.id, reason)
-                    }
-                    try checkEmbeddingConvergence()
-                case .vector(let vector):
-                    try VectorMath.requireUsable(vector, dimensions: embedder.dimensions)
-                    let outcome = try await disk.landOwedVector(id: row.id, content: row.content, vector: vector, epoch: batch.epoch)
-                    try checkEmbeddingConvergence()
-                    switch outcome {
-                    case .landed, .superseded: break
-                    case .archived(let reason), .archivedSteeringRefusal(let reason): nativeLog("[memory-epoch] archived %@: %@", row.id, reason)
-                    case .unreadable(let reason): nativeLog("[memory-epoch] unreadable owed memory %@: %@", row.id, reason)
-                    case .conflictingReviews(let reason): nativeLog("[memory-epoch] conflicting supersession reviews for %@: %@", row.id, reason)
-                    }
+            for (row, vector) in zip(owed, batch.vectors) {
+                let outcome = try await disk.landOwedVector(id: row.id, content: row.content, vector: vector, epoch: batch.epoch)
+                try checkEmbeddingConvergence()
+                switch outcome {
+                case .landed, .superseded: break
+                case .archived(let reason), .archivedSteeringRefusal(let reason): nativeLog("[memory-epoch] archived %@: %@", row.id, reason)
+                case .unreadable(let reason): nativeLog("[memory-epoch] unreadable owed memory %@: %@", row.id, reason)
+                case .conflictingReviews(let reason): nativeLog("[memory-epoch] conflicting supersession reviews for %@: %@", row.id, reason)
                 }
             }
             afterRowID = lastRowID
+        }
+    }
+
+    private func fillOwedPassages(epoch: MemoryEmbeddingEpoch) async throws {
+        guard let embedder, let disk = storage else { throw MemoryV2Error.storageUnavailable }
+        guard embedder.modelId != "mock" else { return }
+        var afterRowID: Int64?
+        var unresolved = 0
+        var firstFailure: (any Error)?
+        while true {
+            try checkEmbeddingConvergence()
+            let owed = try await disk.memoriesOwingPassages(epoch: epoch, limit: 64, afterRowID: afterRowID)
+            try checkEmbeddingConvergence()
+            guard let lastRowID = owed.last?.rowID else { break }
+            var classified: [MemoryStorage.ClassifiedPassages] = []
+            for row in owed {
+                try checkEmbeddingConvergence()
+                guard let split = embedder.passages(of: row.content) else {
+                    unresolved += 1
+                    continue
+                }
+                guard split.epoch == epoch else { throw CancellationError() }
+                classified.append(.init(row: row, split: split))
+            }
+            for item in try await disk.passagesToEmbed(classified) {
+                try checkEmbeddingConvergence()
+                let row = item.row, ranges = item.split.ranges
+                do {
+                    let batch = try await embedder.embedWithEpoch(ranges.map { String(row.content[$0]) })
+                    try checkEmbeddingConvergence()
+                    guard batch.epoch == epoch else { throw CancellationError() }
+                    try await disk.landPassages(id: row.id, content: row.content, ranges: ranges, vectors: batch.vectors, epoch: epoch)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if firstFailure == nil { firstFailure = error }
+                }
+            }
+            afterRowID = lastRowID
+        }
+        if let firstFailure { throw firstFailure }
+        if unresolved > 0 {
+            throw MemoryV2Error.underlying("The tokenizer could not determine the passages for \(unresolved) memories.")
         }
     }
 
@@ -170,29 +174,15 @@ extension MemoryStore {
         guard let embedder, let disk = storage else { throw MemoryV2Error.storageUnavailable }
         while true {
             try checkEmbeddingConvergence()
-            let owed = try await disk.tombstonesOwingVectors(limit: 32, epoch: embedder.embeddingEpoch)
+            let owed = try await disk.tombstonesOwingVectors(limit: 32)
             try checkEmbeddingConvergence()
             guard !owed.isEmpty else { return }
-            let batch = try await embedder.embedItemsWithEpoch(owed.map(\.content))
+            let batch = try await embedder.embedWithEpoch(owed.map(\.content))
             try checkEmbeddingConvergence()
-            guard batch.items.count == owed.count else {
-                throw MemoryV2Error.underlying("embedder did not return every owed tombstone outcome")
-            }
             var moved = 0
-            for (row, item) in zip(owed, batch.items) {
-                switch item {
-                case .unembeddable(let reason):
-                    if try await disk.recordUnembeddable(MemoryEmbeddingCorpusRow(kind: .tombstone, id: row.hash, content: row.content), epoch: batch.epoch,
-                        reason: reason) {
-                        nativeLog("[memory-epoch] unembeddable tombstone %@: %@", row.hash, reason)
-                        moved += 1
-                    }
-                    try checkEmbeddingConvergence()
-                case .vector(let vector):
-                    try VectorMath.requireUsable(vector, dimensions: embedder.dimensions)
-                    if try await disk.landOwedTombstoneVector(hash: row.hash, content: row.content, vector: vector, epoch: batch.epoch) { moved += 1 }
-                    try checkEmbeddingConvergence()
-                }
+            for (row, vector) in zip(owed, batch.vectors) {
+                if try await disk.landOwedTombstoneVector(hash: row.hash, content: row.content, vector: vector, epoch: batch.epoch) { moved += 1 }
+                try checkEmbeddingConvergence()
             }
             guard moved > 0 else { return }
         }
@@ -208,14 +198,14 @@ extension MemoryStore {
             guard let providerEpoch = try embeddingEpoch() else {
                 return false
             }
-            if state.activeEpoch != providerEpoch.rawValue || state.dimensions != embedder?.dimensions
-                || state.activationFailure?.epoch == providerEpoch.rawValue,
+            if state.activeEpoch != providerEpoch.rawValue || state.dimensions != embedder?.dimensions,
                let report = try await reconcileMemoryEmbeddingEpoch() {
                 try checkEmbeddingConvergence()
-                nativeLog("[memory-epoch] activated %@ across %d canonical rows; %d unembeddable", report.epoch, report.total, report.unembeddable)
+                nativeLog("[memory-epoch] activated %@ across %d canonical rows", report.epoch, report.total)
             }
             try await fillOwedTombstoneVectors()
             try await fillOwedMemoryVectors()
+            try await fillOwedPassages(epoch: providerEpoch)
             try checkEmbeddingConvergence()
             return true
         } catch is CancellationError {

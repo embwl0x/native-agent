@@ -12,12 +12,14 @@ public final class UserInitiatedSend: Sendable {
 
     public let agent: String
     public let text: String
+    let messageID: String?
     private let resend: Resend?
     private let spent = Atomic(false)
 
-    init(agent: String, text: String, resend: Resend?) {
+    init(agent: String, text: String, messageID: String? = nil, resend: Resend?) {
         self.agent = agent
         self.text = text
+        self.messageID = messageID
         self.resend = resend
     }
 

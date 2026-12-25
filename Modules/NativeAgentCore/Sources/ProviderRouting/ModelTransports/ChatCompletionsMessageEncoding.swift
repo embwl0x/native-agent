@@ -31,6 +31,7 @@ func chatCompletionsMessages(from message: LLMMessage) throws -> [[String: Any]]
         case .toolResult(let toolUseID, let content, let isError):
             toolResults.append(["role": "tool", "tool_call_id": toolUseID,
                 "content": providerToolResultContent(content, isError: isError)])
+        case .reasoning: break
         }
     }
     var output: [[String: Any]] = []

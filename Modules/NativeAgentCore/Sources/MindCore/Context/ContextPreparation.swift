@@ -14,8 +14,7 @@ public enum ContextFlowMode: String, Codable, CaseIterable, Sendable {
 
 public protocol ContextRequiredDocumentMirrorProviding: Sendable {
     var invalidationNamespaces: Set<String> { get }
-    func requiredDocumentMirrors() async throws -> [RequiredDocumentMirror]
-    func refreshContextSources(in registry: ContextSourceRegistry) async throws
+    func contextSources() async throws -> (mirrors: [RequiredDocumentMirror], sourceIDs: Set<ContextSourceID>)
 }
 
 public struct ContextFlowCoordinatorHealth: Sendable, Equatable {
@@ -65,7 +64,8 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     public let mode: ContextFlowMode
     public let store: ContextSQLiteStore
     public let arena: ContextArena
-    public let registry: ContextSourceRegistry
+    let mirrorReads = LatestRead()
+    var mirrorSources: (mirrors: [RequiredDocumentMirror], sourceIDs: Set<ContextSourceID>)?
 
     let selector: ContextSelector
     let mirrorProvider: any ContextRequiredDocumentMirrorProviding
@@ -79,30 +79,22 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
     var lastVacuumAt: Date?
     let vacuumInterval: TimeInterval = 24 * 3_600
     var activeStoredGeneration: ContextStoredGeneration?
-    let feedbackReducer = ContextFeedbackReducer()
     let feedbackReadOrder = LatestRead()
-    var feedbackEvents: [ContextStoredFeedbackEvent] = [] { didSet { arena.healthEvents.signal() } }
+    var feedback = ContextFeedbackState()
     var feedbackRestoredThrough: Int64 = 0
-    var cachedFeedback: (
-        generationID: Int64, timeBucket: Int64,
-        snapshot: ContextFeedbackSnapshot
-    )?
     var nextReconciliationRequestID: UInt64 = 0
-    var pendingRegistrations: [ContextSourceID: PendingRegistration] = [:]
+    var pendingMirrorRequestID: UInt64?
     var pendingProjectionReconciliationRequestIDs: [String: UInt64] = [:]
     var pendingMemoryIDs: [String: Set<String>] = [:]
-    var pendingReconciliationReason = "source_change"
     private var publicationInProgress = false
     private var publicationDone = ScopedWaiter()
     var reconciliationClosed = false
     var lifecycleID: UInt64 = 0
     var compileInProgress = false
     var compileDone = ScopedWaiter()
+    var opening: ScopedWaiter?
     private var backgroundReconciliation: Task<Void, Never>?
-    enum SourceReadOwner: Hashable {
-        case projection(String)
-    }
-    var sourceReadFailures: [SourceReadOwner: [ContextSourceID: String]] = [:] {
+    var sourceReadFailures: [String: [ContextSourceID: String]] = [:] {
         didSet { if sourceReadFailures != oldValue { arena.healthEvents.signal() } }
     }
     var generationDerivedCache: [GenerationDerivedCacheKey: GenerationDerivedTurnState] = [:]
@@ -113,7 +105,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         mode: ContextFlowMode = .active,
         store: ContextSQLiteStore,
         arena: ContextArena,
-        registry: ContextSourceRegistry,
         mirrorProvider: any ContextRequiredDocumentMirrorProviding,
         compiledProjectionProviders: [any ContextCompiledProjectionProvider] = [],
         selector: ContextSelector = ContextSelector(),
@@ -123,7 +114,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         self.mode = mode
         self.store = store
         self.arena = arena
-        self.registry = registry
         self.mirrorProvider = mirrorProvider
         self.compiledProjectionProviders = compiledProjectionProviders
         self.selector = selector
@@ -137,6 +127,19 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
         let lifecycleID = self.lifecycleID
         guard mode != .off else { return }
 
+        await reopen(lifecycleID)
+        guard isCurrent(lifecycleID) else { return }
+        reconcileInBackground(reason: "launch")
+        await restoreFeedbackEvents()
+    }
+
+    private func reopen(_ lifecycleID: UInt64) async {
+        let done = ScopedWaiter()
+        opening = done
+        defer {
+            if opening === done { opening = nil }
+            done.resume()
+        }
         do {
             if let published = try await store.loadActiveGeneration() {
                 guard isCurrent(lifecycleID) else { return }
@@ -148,9 +151,6 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
             guard isCurrent(lifecycleID) else { return }
             lastError = "the published context generation could not be reopened: \(error)"
         }
-        guard isCurrent(lifecycleID) else { return }
-        reconcileInBackground(reason: "launch")
-        await restoreFeedbackEvents()
     }
 
     func reconcileInBackground(reason: String) {
@@ -177,12 +177,12 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
             let done = publicationDone
             await Task { await done.park() }.value
         }
-        pendingRegistrations.removeAll()
+        mirrorReads.write { mirrorSources = nil }
+        pendingMirrorRequestID = nil
         pendingProjectionReconciliationRequestIDs.removeAll()
         pendingMemoryIDs.removeAll()
         associationGraph = nil
         activeStoredGeneration = nil
-        cachedFeedback = nil
         invalidateGenerationDerivedCache()
     }
 
@@ -216,12 +216,12 @@ public actor ContextPreparation: DerivedStateInvalidationSink {
             started: started,
             activeStoreGenerationID: storeHealth?.activeGenerationID,
             activeArenaGenerationID: metrics.currentGenerationID,
-            registeredSourceCount: await registry.allRegistrations().count,
+            registeredSourceCount: mirrorSources?.sourceIDs.count ?? 0,
             degradedSourceCount: storeHealth?.degradedSources,
             arenaMetrics: metrics,
-            feedbackEventCount: feedbackEvents.count,
+            feedbackEventCount: feedback.events.count,
             lastReconciledAt: lastReconciledAt,
-            lastError: measurementError ?? sourceReadFailures.values.flatMap(\.values).sorted().first ?? lastError
+            lastError: measurementError ?? sourceReadFailures.values.lazy.flatMap(\.values).min() ?? lastError
         )
     }
 

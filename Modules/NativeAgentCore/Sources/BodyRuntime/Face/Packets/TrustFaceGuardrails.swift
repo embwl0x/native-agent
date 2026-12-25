@@ -1,65 +1,31 @@
 import Foundation
 import NativeAgentShared
 import DeskCore
-// Blueprint: | `TrustFaceGuardrails.swift` | Policy-derived guardrail rows and the lock rows read from `PermissionLaw` and levers for Trust’s shared face |
-
-enum TrustGuardrailTone: String, Hashable, Sendable {
-    case ok
-    case caution
-    case danger
-}
-
-struct TrustGuardrailRow: Identifiable, Hashable, Sendable {
-    let id: String
-    let title: String
-    let value: String
-    let detail: String
-    let tone: TrustGuardrailTone
-}
+// Blueprint: | `TrustFaceGuardrails.swift` | Policy-derived guardrail rows (an attention mark on Full Mac file reach and on writing without a backup) and the lock rows read from `PermissionLaw` and levers for Trust’s shared face |
 
 enum TrustGuardrailSummary {
-    static func rows(policy: TrustPolicy?, accessMode: String) -> [TrustGuardrailRow] {
-        guard let policy else { return [] }
-        return [
-            filesRow(policy: policy, accessMode: accessMode),
-            backupsRow(policy: policy),
-            macControlRow(policy: policy),
-        ]
-    }
-
-
-
-    private static func filesRow(policy: TrustPolicy, accessMode: String) -> TrustGuardrailRow {
-        let value: String
-        let tone: TrustGuardrailTone
+    static func rows(policy: TrustPolicy, accessMode: String) -> [PartFace.Row] {
         let state = TrustAccessModeCapabilityCatalog.fileChangeState(policy, accessMode: accessMode)
         let mode = state == .unavailable ? "read_only"
             : state == .fullMac ? "full"
             : TrustAccessModeCapabilityCatalog.normalizedMode(accessMode)
-        switch mode {
-        case "read_only":
-            value = "Reads only"
-            tone = .ok
-        case "workspace":
-            value = "Your workspace folders"
-            tone = .caution
-        case "full":
-            value = "Anywhere on this Mac"
-            tone = .danger
-        default:
-            value = "Reads anywhere, writes in workspaces"
-            tone = .ok
+        let reach = switch mode {
+        case "read_only": "Reads only"
+        case "workspace": "Your workspace folders"
+        default: "Reads anywhere, writes in workspaces"
         }
-        return TrustGuardrailRow(
-            id: "files",
-            title: "Files I can reach",
-            value: value,
-            detail: fileReachSentence(policy, accessMode: accessMode),
-            tone: tone
-        )
+        let backup = TrustCenter.requiresBackupBeforeWrite(policy)
+        return [
+            .init(id: "guardrail.files", title: "Files I can reach", detail: fileReach(policy), value: mode == "full" ? nil : reach, tone: mode == "full" ? .attention : nil),
+            .init(id: "guardrail.backups", title: "If I get something wrong",
+                detail: backup ? "Before an allowed file write, a backup is required so you can restore the previous version."
+                    : "Allowed file writes do not require a backup. Choosing a standing turns the backup back on.",
+                tone: backup ? nil : .attention),
+        ]
     }
 
-    private static func fileReachSentence(_ policy: TrustPolicy, accessMode: String) -> String {
+    static func fileReach(_ policy: TrustPolicy) -> String {
+        let accessMode = TrustAccessModeCapabilityCatalog.agentAccessMode(from: policy)
         let state = TrustAccessModeCapabilityCatalog.fileChangeState(policy, accessMode: accessMode)
         if state == .unavailable {
             return "I can read the files and folders you point me at."
@@ -78,48 +44,15 @@ enum TrustGuardrailSummary {
         }
     }
 
-    private static func backupsRow(policy: TrustPolicy) -> TrustGuardrailRow {
-        let on = TrustCenter.requiresBackupBeforeWrite(policy)
-        return TrustGuardrailRow(
-            id: "backups",
-            title: "If I get something wrong",
-            value: on ? "Backup required before changes" : "No backup required",
-            detail: on
-                ? "Before an allowed file write, a backup is required so you can restore the previous version."
-                : "Allowed file writes do not require a backup. Turning \"Backup before workspace writes\" back on restores the safety net.",
-            tone: on ? .ok : .danger
-        )
-    }
-
-    private static func macControlRow(policy: TrustPolicy) -> TrustGuardrailRow {
-        let mac = TrustAccessModeCapabilityCatalog.effectiveMacControlPolicy(policy)
-        guard let mac, mac.enabled else {
-            return TrustGuardrailRow(
-                id: "mac_control",
-                title: "Controlling your Mac",
-                value: "Off",
-                detail: "Mac control is off: app automation, terminal commands, and clicking are not available.",
-                tone: .ok
-            )
+    static func macControl(_ policy: TrustPolicy) -> (value: String, detail: String) {
+        guard let mac = TrustAccessModeCapabilityCatalog.effectiveMacControlPolicy(policy), mac.enabled else {
+            return ("Off", "Mac control is off: app automation, terminal commands, and clicking are not available.")
         }
-        let loud = mac.shellAllowed || mac.systemControlAllowed || mac.accessibilityAllowed
         let granted = TrustAccessModeCapabilityCatalog.grantedMacCategories(mac)
         guard !granted.isEmpty else {
-            return TrustGuardrailRow(
-                id: "mac_control",
-                title: "Controlling your Mac",
-                value: "On, nothing granted",
-                detail: "Mac control is switched on but no category is allowed yet, so nothing runs.",
-                tone: .ok
-            )
+            return ("On, nothing granted", "Mac control is switched on but no category is allowed yet, so nothing runs.")
         }
-        return TrustGuardrailRow(
-            id: "mac_control",
-            title: "Controlling your Mac",
-            value: "On",
-            detail: "\(sentenceList(granted)).\nYour access mode decides when I ask; file limits and tool permissions still apply.",
-            tone: loud ? .danger : .caution
-        )
+        return ("On", "\(sentenceList(granted)).\nYour access mode decides when I ask; file limits and tool permissions still apply.")
     }
 
     static func sentenceList(_ names: [String]) -> String {
@@ -145,11 +78,11 @@ enum TrustLockCard {
                     tone = .failed
                 }
             }
-            func row(_ value: String, symbol: String? = nil) -> PartFace.Row {
-                .init(id: "lock." + act.rawValue, title: title, detail: detail, value: value, symbol: symbol, tone: tone)
+            func row(_ value: String) -> PartFace.Row {
+                .init(id: "lock." + act.rawValue, title: title, detail: detail, value: value, tone: tone)
             }
             switch level {
-            case .confirm: locked.append(row("I ask you first", symbol: "lock"))
+            case .confirm: locked.append(row("I ask you first"))
             case .auto: runs.append(row("I don't ask first"))
             case .blocked: out.append(row("Not available"))
             }
@@ -157,13 +90,16 @@ enum TrustLockCard {
         let onlyYours = ((try? levers.get()) ?? []).filter { !$0.asks }.map { $0.name }
         let only: [PartFace.Row] = onlyYours.isEmpty ? [] : [.init(id: "lock.only_you", title: "Only you can do these", detail: list(onlyYours))]
         let fold = locked.isEmpty ? "Nothing asks you first" : "Nothing else asks you first"
-        return locked + [PartFace.Row(id: "lock.rest", title: fold, detail: caseByCase, rows: runs + out + only)]
+        return locked + [PartFace.Row(id: "lock.rest", title: fold, detail: posture == .fullMac ? fullMacCases : caseByCase, rows: runs + out + only)]
     }
 
     static let leverTruth = "When you ask me for one of these, I do it. When it's my own idea, I ask you first:"
 
+    static let fullMacCases = "What can still ask: another agent you haven't trusted, when it steers me, brings me an ability or reaches past the job I gave it; "
+        + "a request I can't confirm is from you; a chat with File access on Workspace; and a lesson I'd add to who I am."
+
     static let caseByCase = "A few things can still ask case by case: a request from another device, chat or agent; a change that widens "
-        + "my own limits below Full Mac or under an untrusted voice, such as turning an app's Read or Write switch on, unless you asked me for it; "
+        + "my own limits, such as turning an app's Read or Write switch on, unless you asked me for it; "
         + "and keeping an ability, my turn "
         + "program included."
 

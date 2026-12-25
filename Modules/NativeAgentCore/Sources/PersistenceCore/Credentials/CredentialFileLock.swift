@@ -1,8 +1,8 @@
-import CryptoKit
 import Foundation
 import Darwin
 import NativeAgentCore
-// Blueprint: | `CredentialFileLock.swift` | Own synchronous credential locking and shared sidecar acquisition |
+import NativeAgentShared
+// Blueprint: | `CredentialFileLock.swift` | Synchronous locking in the file's line, with a real sidecar for a file outside the held root, such as a credential another program uses; shared sidecar acquisition |
 
 func openSidecar(at path: String, flags: Int32) throws(FileLockError) -> OwnedFD {
     guard let fd = OwnedFD(raw: unsafe Darwin.open(path, flags | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)) else { throw .posix(operation: "Open lock", path: path, code: errno) }
@@ -45,26 +45,28 @@ public enum CredentialFileLock {
     }
 
     public static func tryWithLock<T>(_ targetPath: URL, _ body: () throws -> T) throws -> T? {
-        let lockPath = targetPath.path + ".lock"
-        if let result = try FileLockScope.withHeldLock(at: lockPath, body) { return result }
-        try FileManager.default.createDirectory(
-            atPath: (lockPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true
-        )
+        let place = try FileQueue.Place(targetPath)
+        if let result = try FileLockScope.withHeldLock(at: place.key, body) { return result }
+        guard let turn = FileQueue.now(place.key) else { return nil }
+        guard let lockPath = place.sidecar else {
+            return try FileLockScope.withAcquiredLock(consume turn, sidecar: nil, at: place.key, body)
+        }
         let descriptor = try openSidecar(at: lockPath, flags: O_RDWR)
-        let fd = descriptor.raw
-        guard try tryAcquireSidecar(fd, at: lockPath) else { return nil }
-        guard try sidecarIsCurrent(fd, at: lockPath) else {
+        guard try tryAcquireSidecar(descriptor.raw, at: lockPath) else { return nil }
+        guard try sidecarIsCurrent(descriptor.raw, at: lockPath) else {
             throw FileLockError.sidecarReplaced(path: lockPath)
         }
-        markHolder(fd)
-        return try FileLockScope.withAcquiredLock(consume descriptor, at: lockPath, body)
+        markHolder(descriptor.raw)
+        return try FileLockScope.withAcquiredLock(consume turn, sidecar: consume descriptor, at: place.key, body)
     }
 
     public static func withLock<T>(_ targetPath: URL, life: TurnDeadline? = nil, _ body: () throws -> T) throws -> T {
-        let lockPath = targetPath.path + ".lock"
-        if let result = try FileLockScope.withHeldLock(at: lockPath, body) { return result }
-        let parent = (lockPath as NSString).deletingLastPathComponent
-        try FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        let place = try FileQueue.Place(targetPath)
+        if let result = try FileLockScope.withHeldLock(at: place.key, body) { return result }
+        let turn = FileQueue.block(place.key)
+        guard let lockPath = place.sidecar else {
+            return try FileLockScope.withAcquiredLock(consume turn, sidecar: nil, at: place.key, body)
+        }
         let descriptor = try openSidecar(at: lockPath, flags: O_RDWR)
         let fd = descriptor.raw
         let watched = life.map { ($0, $0.attach(holderLife(targetPath))) }
@@ -81,7 +83,7 @@ public enum CredentialFileLock {
             throw FileLockError.posix(operation: "Secure lock permissions", path: lockPath, code: errno)
         }
         markHolder(fd)
-        return try FileLockScope.withAcquiredLock(consume descriptor, at: lockPath, body)
+        return try FileLockScope.withAcquiredLock(consume turn, sidecar: consume descriptor, at: place.key, body)
     }
 
     public static func credentialGeneration(ofFileContents data: Data?) -> String {
@@ -96,8 +98,6 @@ public enum CredentialFileLock {
                 return "\(key)=\(value)"
             }
             .joined(separator: "\n")
-        return SHA256.hash(data: Data(fields.utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        return SHA256Hex.of(utf8: fields)
     }
 }

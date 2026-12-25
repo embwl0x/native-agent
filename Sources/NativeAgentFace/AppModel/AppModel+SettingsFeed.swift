@@ -1,11 +1,8 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `AppModel+SettingsFeed.swift` | Finished settings readers and scene-held preference write admission |
+// Blueprint: | `AppModel+SettingsFeed.swift` | Finished settings readers and checked act replies |
 
 extension AppModel {
-    func setFacePreference(_ value: PartFace.Value, for key: String) {
-        enqueueWindowAction(.preference(key: key, value: value))
-    }
     func checkedFaceAct(_ act: FaceAct) async throws -> FaceActReply {
         let reply = try await client.act(act)
         switch reply {
@@ -24,18 +21,10 @@ extension AppModel {
         if let failure = result.publicationFailure { setFailureStatus(failure, action: "publish the saved result") }
         return result
     }
-    func facePreference<Value: FacePreferenceScalar>(_ key: String, as: Value.Type) -> Value? {
-        face.slot(.settings).select("preference.value:\(key)", as: SettingsFace.self) { $0?.preferences[key].flatMap(Value.read) }
-    }
     var presentationHistory: SettingsFace.Window? {
         guard let connection = client.connectionID else { return nil }
         let window = face.slot(.settings).select("window", as: SettingsFace.self) { $0?.window }
         return window?.connection == connection ? window : nil
-    }
-    var settingsViewModeIssue: String? {
-        face.slot(.settings).select("preference.issue:nativeagent.viewMode", as: SettingsFace.self) {
-            $0?.preferenceIssues["nativeagent.viewMode"]
-        }
     }
     var settingsPersonaDisplayName: String {
         face.slot(.settings).select("persona.displayName", as: SettingsFace.self) { $0?.persona.displayName ?? "" }

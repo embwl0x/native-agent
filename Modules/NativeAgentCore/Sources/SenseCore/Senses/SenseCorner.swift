@@ -48,7 +48,7 @@ extension SenseCorner {
         case .site(let host): return host == "*" ? "Chrome sites" : host
         case .stream(let id):
             switch id {
-            case "web": return "Web pages (read_page / web.read)"
+            case "web": return "Web pages"
             case "browser": return "Visible browser pages"
             case "mac.read": return "Mac documents"
             case "connectors": return "Connected services"

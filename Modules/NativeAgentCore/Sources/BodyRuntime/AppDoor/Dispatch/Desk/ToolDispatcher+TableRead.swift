@@ -18,6 +18,7 @@ extension ToolDispatcher {
               case .object(var properties)? = parameters["properties"] else {
             throw ToolFailureError("desk_read's argument schema could not be read.", effects: .none, code: "tool_schema_unavailable")
         }
+        properties["handle"] = .object(["type": .string("string"), "description": DeskReadArgs.handleField.schema.objectValue?["description"] ?? .null])
         properties["piece"] = .object(["type": .string("string"), "description": .string("""
             table reads the Desk's standing board with live card facts. A make_ref from an open item's on_the_table reads that piece. \
             Text up to 2 MB \
@@ -31,9 +32,36 @@ extension ToolDispatcher {
         return .object(parameters)
     }
 
+    private static func agentDeskNames(_ value: JSONValue) -> JSONValue {
+        switch value {
+        case .array(let rows): return .array(rows.map(agentDeskNames))
+        case .object(let fields):
+            let outside = ["ref_id": "refId", "handoff_id": "handoffId", "session_id": "sessionId", "trace_kind": "traceKind",
+                           "attempt_id": "attemptId", "reserved_at": "reservedAt", "completed_at": "completedAt", "artifact_refs": "artifactRefs",
+                           "live_item_count": "liveItemCount", "top_level_item_count": "topLevelItemCount",
+                           "open_intention_count": "openIntentionCount"]
+            let link = fields["ref_id"] != nil
+            var named: [String: JSONValue] = [:]
+            for (key, value) in fields {
+                let kept = !link && ["session_id", "handoff_id", "trace_kind"].contains(key)
+                named[kept ? key : outside[key] ?? key] = agentDeskNames(value)
+            }
+            if fields["waits_on"] != nil { named["name"] = named.removeValue(forKey: "id") }
+            if link, case .object(let step)? = named.removeValue(forKey: "step") { named.merge(step) { own, _ in own } }
+            return .object(named)
+        default: return value
+        }
+    }
+
     package func tableRead(input: [String: JSONValue]) async throws -> JSONValue {
         guard let piece = input["piece"] else {
-            return try await impl_desk_read(input: DoorSchemaBuilder<DeskReadArgs>().decode(input))
+            var read = Self.agentDeskNames(try await impl_desk_read(input: DoorSchemaBuilder<DeskReadArgs>().decode(input)))
+            if case .object(var fields) = read, fields["table"] != nil {
+                fields["table"] = .object(["ref": .string(MakeStudio.tableRef), "title": .string("The table"),
+                                           "read": .object(["piece": .string(MakeStudio.tableRef)])])
+                read = .object(fields)
+            }
+            return read
         }
         guard case .string(let raw) = piece, MakeStudio.isRef(raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) else {
             throw deskInvalid("piece", reason: "piece is a make_ref string from an item's on_the_table.")
@@ -53,18 +81,18 @@ extension ToolDispatcher {
         }
         let ref = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let state = try await deskStore().liveState()
-        let laid = DeskPiece.onTable(state).map(\.ref).filter { DeskPiece.makeRef($0) == ref }
+        let laid: [DeskRef] = ref == MakeStudio.tableRef ? [] : DeskPiece.onTable(state).map(\.ref).filter { DeskPiece.makeRef($0) == ref }
         guard ref == MakeStudio.tableRef || !laid.isEmpty else {
             throw ToolFailureError("""
                 \(ref) is not on the table: only a piece laid on an open board item is. An open item's on_the_table lists what is.
                 """, argumentPath: "$.piece", effects: .none, code: "not_on_the_table")
         }
-        var title = ref
-        for laidRef in laid { if case .url(_, let label?) = laidRef.kind { title = label; break } }
+        let laidTitle = laid.lazy.compactMap { laidRef -> String? in if case .url(_, let label?) = laidRef.kind { label } else { nil } }.first
         let studio = MakeStudio(dataRoot: dataRoot)
-        if ref == MakeStudio.tableRef, try studio.readMeta(ref)?.versions.last == nil, version == nil {
+        let meta = try studio.readMeta(ref)
+        if ref == MakeStudio.tableRef, meta?.versions.last == nil, version == nil {
             let board = BoardDocument()
-            let reading = try Self.tableReading(board, items: state.items, dataRoot: dataRoot, metadata: studio.readMeta)
+            let reading = Self.tableReading(board, items: state.items, dataRoot: dataRoot, metadata: studio.readMeta, described: studio.described)
             let text = try reading.document.serialize(pretty: false)
             guard let from = text.index(text.startIndex, offsetBy: start, limitedBy: text.endIndex) else {
                 throw deskInvalid("text_offset", reason: "text_offset is past the empty board's document.")
@@ -76,7 +104,7 @@ extension ToolDispatcher {
                 "reading": .string(spatial.text), "cards": .object([:]), "has_more": .bool(false),
                 "detail": .string("Raw points: make.read {ref:\"table\"} gives the file path.")])
         }
-        guard let meta = try studio.readMeta(ref), let newest = meta.versions.last else {
+        guard let meta, let newest = meta.versions.last else {
             throw ToolFailureError("\(ref) is laid on the Desk, but Make holds no version of it.", argumentPath: "$.piece", effects: .none,
                 code: "piece_has_no_version")
         }
@@ -87,10 +115,10 @@ extension ToolDispatcher {
             }
             chosen = found
         } else { chosen = newest }
-        if ref == MakeStudio.tableRef { title = "The table" }
+        let title = ref == MakeStudio.tableRef ? "The table" : laidTitle ?? studio.name(meta)
         let file = studio.url(ref, chosen)
-        let type = file.pathExtension.lowercased()
-        let kind = BoardDocument.isBoard(type: type) ? "board" : MakeStudio.textTypes.contains(type) ? "document"
+        let type = MakeStudio.fileType(file)
+        let kind = BoardDocument.isBoard(type: type) ? "board" : type == Reel.type ? "film" : MakeStudio.textTypes.contains(type) ? "document"
             : MakeStudio.webTypes.contains(type) ? "page" : MakeStudio.imageTypes.contains(type) ? "picture" : "file"
         guard let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize else {
             throw ToolFailureError("\(ref) version \(chosen.n) has no readable size.", effects: .none, code: "piece_unreadable")
@@ -102,7 +130,7 @@ extension ToolDispatcher {
         let tableDocument: JSONValue?
         if ref == MakeStudio.tableRef {
             let board = try studio.board(ref, chosen)
-            let table = try Self.tableReading(board, items: state.items, dataRoot: dataRoot, metadata: studio.readMeta)
+            let table = Self.tableReading(board, items: state.items, dataRoot: dataRoot, metadata: studio.readMeta, described: studio.described)
             let document = NativeAgentEngine.named(table.document, table.signerNames)
             let cards = table.cards.mapValues { NativeAgentEngine.named($0, table.signerNames) }
             let spatial = PartFace.tableReading(board, version: chosen.n, reading: .init(document),
@@ -140,13 +168,15 @@ extension ToolDispatcher {
     }
 
     package static func tableReading(_ document: BoardDocument, items: [DeskItem]?, dataRoot: URL,
-                                     displayNames: [String: String]? = nil,
-                                     metadata: (String) throws -> MakeStudio.Meta?) throws
+                                     metadata: (String) throws -> MakeStudio.Meta?, described: MakeStudio.Describes)
         -> (document: JSONValue, cards: [String: JSONValue], signerNames: [String: String]) {
         let names = AgentScreen.names(dataRoot)
-        let contacts = (try? AgentPeerStore(dataRoot: dataRoot).list())?.reduce(into: [String: String]()) {
+        let byHandle = items.map { Dictionary($0.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first }) }
+        let liveFacts = document.elements.map { tableCardFacts($0, items: byHandle, metadata: metadata, described: described) }
+        let namesPeer = document.elements.contains { !$0.peerSigners.isEmpty } || liveFacts.contains { NativeAgentEngine.namesPeer(.object($0)) }
+        let contacts: [String: String]? = namesPeer ? (try? AgentPeerStore(dataRoot: dataRoot).list())?.reduce(into: [:]) {
             $0["peer:" + $1.id] = $1.name
-        }
+        } : [:]
         func name(_ value: String) -> String {
             if value == "owner" { return names.person }
             if value == "agent" { return names.agent }
@@ -156,11 +186,9 @@ extension ToolDispatcher {
             }
             return value
         }
-        let byHandle = items.map { Dictionary($0.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first }) }
-        let liveFacts = document.elements.map { tableCardFacts($0, items: byHandle, metadata: metadata) }
         let strokeTargets: [(id: String, frame: CGRect)]
         if document.elements.contains(where: { $0.type == "stroke" }) {
-            let geometryNames = displayNames ?? contacts ?? [:]
+            let geometryNames = contacts ?? [:]
             let geometryCards = zip(document.elements, liveFacts).sorted { $0.0.id < $1.0.id }.map { element, live in
                 let card = NativeAgentEngine.named(.object(live), geometryNames)
                 let title = card.objectValue?["title"]?.stringValue
@@ -209,8 +237,8 @@ extension ToolDispatcher {
             }
             cards[element.id] = .object(facts.filter { $0.key != "made_by" && $0.key != "made_version" })
             if facts["made_by"] != nil { facts["promoted_by"] = facts["by"] }
-            let stored = try element.fields.mapValues { try JSONValue.fromEncodable($0) }
-            let shown = stored.filter { $0.key != "madeVersion" && (element.type != "stroke" || $0.key != "points") }
+            let shown = element.fields.filter { $0.key != "madeVersion" && (element.type != "stroke" || $0.key != "points") }
+                .mapValues(JSONValue.init)
             elements.append(.object(shown.merging(facts) { _, live in live }))
         }
         var signerNames = contacts ?? [:]
@@ -219,7 +247,7 @@ extension ToolDispatcher {
     }
 
     static func tableCardFacts(_ element: BoardDocument.Element, items: [String: DeskItem]?,
-                                       metadata: (String) throws -> MakeStudio.Meta?) -> [String: JSONValue] {
+                                       metadata: (String) throws -> MakeStudio.Meta?, described: MakeStudio.Describes) -> [String: JSONValue] {
         var facts: [String: JSONValue] = [:]
         if let handle = element.string("item") {
             if let item = items?[handle] {
@@ -233,17 +261,17 @@ extension ToolDispatcher {
         }
         if let address = element.string("piece"), let ref = DeskPiece.makeRef(address: address) {
             do {
-                if let versions = try metadata(ref)?.versions, let newest = versions.last {
+                if let meta = try metadata(ref), let newest = meta.versions.last {
                     var shown = newest
                     if case .int(let promotedVersion)? = element.fields["madeVersion"],
-                       let made = versions.first(where: { Int64($0.n) == promotedVersion }), let credit = made.madeBy {
+                       let made = meta.versions.first(where: { Int64($0.n) == promotedVersion }), let credit = made.madeBy {
                         shown = made
                         facts["made_by"] = .string(credit)
                         facts["made_version"] = .int(Int64(made.n))
                     }
-                    let type = URL(fileURLWithPath: shown.file).pathExtension.lowercased()
-                    facts["title"] = .string(ref + "-" + shown.file)
-                    facts["what"] = .string(BoardDocument.isBoard(type: type) ? "board" : SheetTable.delimiter(type: type) != nil ? "sheet"
+                    let (name, type) = described(meta, shown)
+                    facts["title"] = .string(name)
+                    facts["what"] = .string(BoardDocument.isBoard(type: type) ? "board" : type == Reel.type ? "film" : SheetTable.delimiter(type: type) != nil ? "sheet"
                         : MakeStudio.textTypes.contains(type) ? "document" : MakeStudio.imageTypes.contains(type) || type == "svg" ? "picture"
                         : MakeStudio.webTypes.contains(type) ? "page" : "file")
                     facts["version"] = .int(Int64(shown.n))

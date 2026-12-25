@@ -23,18 +23,26 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     private var recordedTitle: String
     public var title: String {
         get {
+            if action == "rem.proposal" { return Self.lessonTitle }
             guard let fields = payload.objectValue, fields["kind"] == .string("chat_tool_approval"),
-                  let tool = fields["toolName"]?.stringValue else { return recordedTitle }
-            let asker = recordedTitle.range(of: Self.askerSeparator, options: .backwards).map { String(recordedTitle[..<$0.upperBound]) } ?? ""
-            return asker + ApprovalWords.act(tool: tool, input: fields["input"])
+                  let tool = fields["toolName"]?.stringValue else {
+                return recordedTitle.components(separatedBy: Self.askerSeparator).last ?? recordedTitle
+            }
+            return (peerAsker.map { $0 + Self.askerSeparator } ?? "") + ApprovalWords.act(tool: tool, input: fields["input"], names: fields["names"]?.objectValue ?? [:])
         }
         set { recordedTitle = newValue }
     }
+    private var peerAsker: String? {
+        guard PeerTurnEffectPolicy.isPeerBridge(surface: payload.objectValue?["surface"]?.stringValue ?? "") else { return nil }
+        return recordedTitle.components(separatedBy: Self.askerSeparator).dropLast().last
+    }
+    var asker: String { peerAsker ?? "the agent" }
     public static let askerSeparator = " asked: "
+    public static let lessonTitle = "A lesson I want to keep"
     public var call: (act: String, says: String)? {
         guard let fields = payload.objectValue, fields["kind"] == .string("chat_tool_approval"),
               let tool = fields["toolName"]?.stringValue else { return nil }
-        return ApprovalWords.call(tool: tool, input: fields["input"])
+        return ApprovalWords.call(tool: tool, input: fields["input"], names: fields["names"]?.objectValue ?? [:])
     }
     public var action: String
     public var risk: String
@@ -55,7 +63,7 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
                case .string(let text)? = replaced["text"] {
                 replacement = REMReplacement(source: source, text: text)
             } else { replacement = nil }
-            let description = REMReplacement.describe(replacement)
+            guard let description = REMReplacement.describe(replacement) else { return recordedPayloadPreview }
             return recordedPayloadPreview.hasSuffix(description)
                 ? recordedPayloadPreview : recordedPayloadPreview + "\n\n" + description
         }
@@ -63,6 +71,29 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     }
     public var createdAt: String
     public var lastRequestedAt: String?
+
+    public func shownDigest() throws -> String {
+        var bound = payload.objectValue ?? [:]
+        bound["waitingHeards"] = nil
+        return try JSONValue.object(["id": .string(id), "action": .string(action), "title": .string(title), "reason": .string(reason),
+            "says": .string(payloadPreview), "payload": .object(bound), "cause": cause.map(JSONValue.string) ?? .null]).serializedSHA256()
+    }
+
+    func shownRequest() throws -> ShownRequest { ShownRequest(id: id, digest: try shownDigest()) }
+
+    public static func asked(_ payload: JSONValue) -> JSONValue {
+        guard case .object(var fields) = payload else { return payload }
+        for oneAsking in ["waitingHeards", "hostCallID"] { fields[oneAsking] = nil }
+        if case .object(var origin)? = fields["origin"] {
+            for oneAsking in ["answerExperienceID", "correlationId", "workIdentity", "senderSigned"] { origin[oneAsking] = nil }
+            fields["origin"] = .object(origin.filter { $0.value != .null })
+        }
+        if case .object(var peer)? = fields["peer"] {
+            for oneAsking in ["grants", "covers"] { peer[oneAsking] = nil }
+            fields["peer"] = .object(peer)
+        }
+        return .object(fields)
+    }
 
     public var readableAsk: String {
         let reason = self.reason.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -81,19 +112,29 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
     public var executedAction: JSONValue?
     private var executionDetail: String?
     public var cause: String? = nil
+    public var replacedBy: String? = nil
     public var detail: String? {
         get {
-            if executedAction == nil, let running = runningWords { return running }
+            if executedAction == nil, let startedWords { return startedWords }
             return executedAction == nil ? executionDetail : decisionWords
         }
         set { executionDetail = newValue }
     }
 
-    var runningWords: String? {
-        guard let runningSince else { return nil }
-        let at = NativeTimestampFormat.parseISO8601(runningSince)
-            .map { $0.formatted(date: .omitted, time: .shortened) } ?? runningSince
-        return "Running since \(at). The result shows here when it finishes."
+    package var unfinished: String? { state.isTerminal && executedAction == nil && runningSince == nil ? executionDetail : nil }
+
+    private var startedAt: String? {
+        runningSince.map { NativeTimestampFormat.parseISO8601($0)?.formatted(date: .omitted, time: .shortened) ?? $0 }
+    }
+
+    private var startedWords: String? { startedAt.map { "It started at \($0). No result is recorded yet." } }
+
+    package var underway: (decision: String, scope: String, progress: String)? {
+        guard approvalDecision == .approved, executedAction == nil, let startedAt else { return nil }
+        let who = decider.map { "Decided by \($0)." } ?? "No one decided it."
+        return (NativeAppSecretRedactor.redactText("Approved: \(title)"),
+                NativeAppSecretRedactor.redactText([who, grantWords].compactMap { $0 }.joined(separator: " ")),
+                "Running since \(startedAt). The result shows here when it finishes.")
     }
 
     package static let deskClickReceiptOperation = "desk_click_approval"
@@ -137,14 +178,21 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
             source.stringValue.map { !CapabilityLifecycle.ownerTrusts(dataRoot, $0) } == true && peer?["elevated"]?.arrayValue?.contains(source) == false
         } == true
         typealias Action = InboxActionVocabulary.ApprovalAction
+        let shown: String?
+        do { shown = try shownDigest() }
+        catch {
+            nativeLog("[approval] Approval %@ has no fingerprint, so an alert cannot decide it: %@", id, error.localizedDescription)
+            shown = nil
+        }
         return Matter(id: id, form: .ask, from: "approval", title: NativeAppSecretRedactor.redactText(title),
-               summary: NativeAppSecretRedactor.redactText(readableAsk), words: NativeAppSecretRedactor.redactText(payloadPreview),
+               summary: NativeAppSecretRedactor.redactText([readableAsk, peerCard && !state.isTerminal ? taskScope + "." : ""].filter { !$0.isEmpty }
+                   .joined(separator: "\n")), words: NativeAppSecretRedactor.redactText(payloadPreview),
                symbol: "checkmark.shield.fill", badge: "APPROVAL", open: "approval:" + id,
                choices: payloadPreview.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? []
                    : [.init(id: Action.approve.rawValue, label: peerCard ? "Just this" : "Approve", role: .primary)]
                      + (peerCard ? [.init(id: Action.approveTask.rawValue, label: "For this task")] : [])
                      + [.init(id: Action.reject.rawValue, label: "Decline", role: .destructive)],
-               evidence: [.init(source: Matter.approvals, id: id)])
+               evidence: [.init(source: Matter.approvals, id: id)], shown: shown)
     }
 
     public struct PersonOrigin: Sendable {
@@ -212,13 +260,14 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
                 .compactMap { $0 }.joined(separator: " ")
         } else {
             words = executionDetail ?? (approvalDecision == nil ? payloadPreview
-                : approvalDecision == .approved ? runningWords ?? "The result shows here when it finishes." : "Nothing ran.")
+                : approvalDecision == .approved ? startedWords ?? "No result is recorded yet." : "Nothing ran.")
         }
         let outcomeLead: String?
         switch approvalDecision {
         case .denied: outcomeLead = "Declined"
-        case .canceled: outcomeLead = decidedByPersonsWord ? "Decided by word" : "Not now"
-        case .approved where executedAction == nil: outcomeLead = runningSince == nil ? "Approved" : "Running"
+        case .canceled where replacedBy != nil: outcomeLead = "Asked again"
+        case .canceled: outcomeLead = "Decided by word"
+        case .approved where executedAction == nil: outcomeLead = "Approved"
         case .approved:
             switch executionResultClass {
             case .succeeded: outcomeLead = "Done"
@@ -231,11 +280,13 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         case nil: outcomeLead = nil
         }
         var receipt: String
-        if let outcomeLead {
+        if let takenBackWords {
+            receipt = "Taken back: \(title). " + takenBackWords + (call == nil ? " " + words : " Nothing ran.")
+        } else if let outcomeLead {
             let detail = words.trimmingCharacters(in: .whitespacesAndNewlines)
             let who = decider.map { "Decided by \($0)." } ?? "No one decided it."
             receipt = "\(outcomeLead): \(title). \(who) " + (grantWords.map { $0 + " " } ?? "")
-                + (detail.isEmpty ? "No result detail was recorded." : detail)
+                + (detail.isEmpty ? "No result detail was recorded." : detail) + (resultUnsaved ? " This result is not saved yet." : "")
         } else { receipt = words }
         return NativeAppSecretRedactor.redactText(receipt)
     }
@@ -267,17 +318,37 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         executionAccount == .startUnrecorded || executionAccount == .effectUnconfirmed
     }
 
+    package func settled(as answer: InboxActionVocabulary.ApprovalAction) -> Bool {
+        switch answer {
+        case .approve: approvalDecision == .approved && scope != "task"
+        case .approveTask: approvalDecision == .approved && scope == "task"
+        case .reject: approvalDecision == .denied
+        }
+    }
+
+    private var covers: [String]? {
+        payload.objectValue?["peer"]?.objectValue?["covers"]?.arrayValue?.compactMap(\.stringValue)
+    }
+
+    private var taskScope: String {
+        "“For this task” covers what " + (covers?.formatted(.list(type: .and)) ?? "the agents steering it")
+            + (covers?.count == 1 ? " asks" : " ask") + " until this task ends, and my follow-up to this card. A new round asks you again"
+    }
+
     public var grantWords: String? {
         guard approvalDecision == .approved else { return nil }
         if scope == "task" {
-            return "For this task: the agents steering it keep this approval for the rest of the task that asked; a later task asks again. "
-                + "Which later acts used it is not recorded."
+            return taskScope + (covers == nil ? ". Which later acts used it was not recorded." : ".")
         }
         let steered = payload.objectValue?["peer"]?.objectValue?["sources"]?.arrayValue?.isEmpty == false
         return steered ? "Just this: it covered this one call." : nil
     }
 
     public func decisionExperience(dataRoot: URL) -> Experience {
+        decisionExperience(matter(dataRoot: dataRoot))
+    }
+
+    func decisionExperience(_ matter: Matter) -> Experience {
         let ref = Experience.Ref(source: Matter.approvals, id: id)
         var obligation = Experience.Obligation(to: "person")
         if approvalDecision != nil {
@@ -292,26 +363,38 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
            !reply.carriesFailureEvidence { applied = true } else { applied = false }
         let tone: PartFace.Tone = executionResultClass.isFailure ? .failed
             : approvalDecision == nil || (approvalDecision == .approved && executionResultClass == .unknown) ? .attention : .done
-        let matter = self.matter(dataRoot: dataRoot)
         let rowDetail = [matter.summary, resolutionProvenance?.messageAttribution].compactMap { $0 }.joined(separator: "\n")
         let row = PartFace.Row(id: id, title: matter.title, detail: NativeAppSecretRedactor.redactText(rowDetail), value: matter.badge, at: createdAt,
                                symbol: matter.symbol, tone: tone,
                                open: matter.open, actions: matter.choices)
         return Experience(id: id, kind: .decision, cause: cause.map { [$0] } ?? [], evidence: [ref],
                           outcome: approvalDecision.map { .init(domain: "approvals", status: $0.rawValue, at: resolvedAt) },
-                          face: .init(words: decisionWords, artifacts: [], row: row, from: "approval"),
+                          face: .init(words: decisionWords, artifacts: [], row: row, from: "approval", shown: matter.shown),
                           addressedTo: [ForPerson.person],
                           owes: ["decide": obligation],
                           claims: applied ? [.init(claim: "applied", evidence: [ref])] : [])
     }
     public var approvedBy: String? { approvalDecision == .approved ? decider : nil }
     public static let usersWordDecider = "the person's word in this conversation: "
+    package static let askerIsOver = "asker is over"
+    public var takenBack: Bool { approvalDecision == .canceled && replacedBy == nil && !decidedByPersonsWord }
+    public var takenBackWords: String? {
+        guard takenBack else { return nil }
+        return switch decidedBy {
+        case ApprovalInbox.sendStopped: "You stopped the message before answering."
+        case ApprovalInbox.agentWithdrew: "I took the ask back before you answered."
+        case "host call ended": "The run that asked ended before you answered."
+        case "agent conversation ended": "The conversation that asked ended before you answered."
+        case Self.askerIsOver: "What asked for it is over, so a yes would have done nothing."
+        default: "The ask ended before you answered."
+        }
+    }
     public var decidedByPersonsWord: Bool {
         if case .local(let label)? = resolutionProvenance { return label.hasPrefix(Self.usersWordDecider) }
         return false
     }
     public var decider: String? {
-        guard approvalDecision != nil,
+        guard approvalDecision != nil, !takenBack,
               let provenance = resolutionProvenance ?? decidedBy.map(ApprovalResolutionProvenance.local) else { return nil }
         let who = switch provenance {
         case .telegram: "you, by a tap in Telegram"
@@ -319,7 +402,6 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         case .userMessage(let sessionID, let messageID, let door):
             "you, by your message \(messageID) in conversation \(sessionID) through \(door.messageDoorName), carried out by the agent"
         case .local(decidedBy: "mac_ui"), .local(decidedBy: "local_desk_click"): "you, by a tap in the Mac app"
-        case .local(decidedBy: "agent_withdraw"): "the agent, withdrawing its own ask"
         case .local(decidedBy: "full_mac_yolo"): "the agent, under Full Mac"
         case .local(let label) where label.hasPrefix(Self.usersWordDecider):
             "you, by your own words in the conversation: " + String(label.dropFirst(Self.usersWordDecider.count))
@@ -330,6 +412,7 @@ public struct ApprovalRecord: Sendable, Equatable, Identifiable {
         clock.dateFormat = Calendar.current.isDateInToday(at) ? "HH:mm" : "MMM d, HH:mm"
         return "\(who), \(clock.string(from: at))"
     }
+    package internal(set) var resultUnsaved = false
     public var chatContinuation: JSONValue? = nil
     public var runningSince: String? = nil
     public var chatCard: JSONValue? = nil
@@ -412,7 +495,7 @@ extension ApprovalRecord {
               case .bool(let localOnly)? = obj["localOnly"],
               case .string(let status)? = obj["status"], let state = State(rawValue: status)
         else { return nil }
-        for key in ["lastRequestedAt", "decidedBy", "detail", "cause"] {
+        for key in ["lastRequestedAt", "decidedBy", "detail", "cause", "replacedBy"] {
             if let value = obj[key] {
                 guard case .string = value else { return nil }
             }
@@ -425,6 +508,7 @@ extension ApprovalRecord {
             }
         }
         let decision: ApprovalDecision?
+        let provenance = obj["resolutionProvenance"].flatMap(ApprovalResolutionProvenance.init(json:))
         if !state.isTerminal {
             guard obj["decision"] == .null, obj["resolvedAt"] == .null,
                   obj["decidedBy"] == nil, obj["resolutionProvenance"] == nil else { return nil }
@@ -434,9 +518,7 @@ extension ApprovalRecord {
                   case .string(let resolved)? = obj["resolvedAt"],
                   NativeTimestampFormat.parseISO8601FractionalFirst(resolved) != nil,
                   case .string(let decider)? = obj["decidedBy"], !decider.isEmpty,
-                  let provenanceJSON = obj["resolutionProvenance"],
-                  let provenance = ApprovalResolutionProvenance(json: provenanceJSON),
-                  provenance.decidedBy == decider else { return nil }
+                  let provenance, provenance.decidedBy == decider else { return nil }
             decision = decoded
         }
         self.id = savedID
@@ -453,12 +535,13 @@ extension ApprovalRecord {
         self.approvalDecision = decision
         self.scope = obj["scope"]?.stringValue
         self.decidedBy = obj["decidedBy"]?.stringValue
-        self.resolutionProvenance = obj["resolutionProvenance"].flatMap(ApprovalResolutionProvenance.init(json:))
+        self.resolutionProvenance = provenance
         self.remoteResolvable = remoteResolvable
         self.localOnly = localOnly
         self.executedAction = obj["executedAction"]
         self.executionDetail = obj["detail"]?.stringValue
         self.cause = obj["cause"]?.stringValue
+        self.replacedBy = obj["replacedBy"]?.stringValue
         self.chatContinuation = obj["chatContinuation"]
         self.chatCard = obj["chatCard"]
         self.runningSince = obj["running_since"]?.stringValue
@@ -494,6 +577,7 @@ extension ApprovalRecord {
             obj["executedAction"] = ea
         }
         if let cause { obj["cause"] = .string(cause) }
+        if let replacedBy { obj["replacedBy"] = .string(replacedBy) }
         if let d = detail {
             obj["detail"] = .string(d)
         }

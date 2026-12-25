@@ -11,9 +11,9 @@ func readDreamPersonaDocs(
     let packet = try await PersonaCompiler(
         engine: PersonaEngine(root: personaRoot, dataRoot: dataRoot)
     ).compile(surface: surface, held: held)
-    let userCore: [String]
+    let userCore: UserPicture?
     if try !MemoryPolicyGate.crossSessionRecallEnabled(dataRoot: dataRoot) {
-        userCore = []
+        userCore = nil
     } else if preview {
         userCore = try await MemoryStore.resolvedOwner(dataRoot: dataRoot).userPromptCore(surface: "chat", preview: true)
     } else {

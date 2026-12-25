@@ -1,4 +1,5 @@
 import Foundation
+@unsafe @preconcurrency import EventKit
 import NativeAgentShared
 import MacNerves
 import MindCore
@@ -10,18 +11,12 @@ import ProviderRouting
 // Blueprint: | `NativeCognitionRuntime+Pursuit.swift` | Observe Desk work and compare the previous and current readiness of parked steps |
 
 extension NativeCognitionRuntime {
-    private static let maximumPursuitCandidates = 8
-
-    private func currentPursuitIntent(now: Date) -> (activeTask: String, goal: String)? {
-        guard !isAdmissionClosed, pursuitReadRevision == DeskStore.currentRevision else { return nil }
-        let best = pursuitCandidates
-            .filter { $0.isPursuit && $0.status != .blocked && $0.blockedReason.trimmedNonEmpty == nil && $0.nextMove == .event(.pursuit) }
-            .prefix(Self.maximumPursuitCandidates)
-            .compactMap { item in DeskPursuitChoice.score(for: item, now: now).map { (item, $0.total) } }
-            .max { $0.1 < $1.1 }
-        guard let p = best?.0.pursuit else { return nil }
+    private func currentPursuitIntent(_ state: DeskState?, now: Date) -> (activeTask: String, goal: String)? {
+        guard !isAdmissionClosed, pursuitReadRevision == DeskStore.currentRevision, let state,
+              let piece = WorkInHand.read(state, dataRoot: dataRoot, at: now), piece.standing == .going,
+              let p = state.items.first(where: { $0.handle == piece.handle })?.pursuit else { return nil }
         func bound(_ s: String) -> String { String(s.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)) }
-        return (activeTask: bound(p.why), goal: bound(p.doneLooksLike))
+        return (activeTask: bound(p.why), goal: bound(p.aim.met))
     }
 
     func startPursuitObservationIfNeeded() async {
@@ -36,6 +31,13 @@ extension NativeCognitionRuntime {
         let events = EventDeadlinePhysiology.storeAndFileEvents(paths: [
             dataRoot.appendingPathComponent("workflows/approvals/requests.json")
         ])
+        let sources = EventDeadlinePhysiology.storeAndFileEvents(paths: [
+            dataRoot.appendingPathComponent("security/mac_integration_permissions.json")
+        ], notifications: [
+            .EKEventStoreChanged, .NSSystemTimeZoneDidChange, MacIntegrationPermissionStore.DidChange.name,
+            MacIntegrationFacade.SystemStatusesDidChange.name
+        ])
+        let ownChanges = NotificationCenter.default.invalidations(for: OwnWork.Changed.self)
         let trustChanges = EventDeadlinePhysiology.storeAndFileEvents(paths: [TrustCenter.policyURL(dataRoot: dataRoot)])
         let root = dataRoot
         pursuitObservationTask = Task { [weak self] in
@@ -55,9 +57,24 @@ extension NativeCognitionRuntime {
                         }
                     }
                     group.addTask { [weak self] in
+                        for await _ in ownChanges {
+                            guard !Task.isCancelled else { return }
+                            await self?.pursuitSourceInvalidated()
+                            await self?.reofferQueueMoments()
+                            await self?.senseHour()
+                        }
+                    }
+                    group.addTask { [weak self] in
+                        for await _ in sources {
+                            guard !Task.isCancelled else { return }
+                            await self?.sourceTimesChanged()
+                        }
+                    }
+                    group.addTask { [weak self] in
                         for await _ in trustChanges {
                             guard !Task.isCancelled else { return }
-                            if await UnattendedWork.allowed(dataRoot: root) { await self?.reofferQueueMoments(causal: true) }
+                            if await UnattendedWork.allowed(dataRoot: root) { await self?.reofferQueueMoments() }
+                            await self?.sourceTimesChanged(force: true)
                         }
                     }
                 }
@@ -66,45 +83,50 @@ extension NativeCognitionRuntime {
             }
         }
         carriedExperienceObservationTask = Task { [weak self, root = dataRoot] in
-            let changes = await ExperienceStore.at(root).changes()
-            for await _ in changes {
-                guard !Task.isCancelled else { return }
-                await self?.carriedConditionsChanged()
+            let store = ExperienceStore.at(root)
+            let changes = await store.changes(of: { !$0.owes.isEmpty }), rows = await store.rows()
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { [weak self] in
+                    let reminders = await store.changes { Self.owesReminder($0) && $0.owes[Door.conversation("").key]?.phase == .owed }
+                    for await _ in reminders {
+                        guard !Task.isCancelled else { return }
+                        await self?.deliverReminderCopies()
+                    }
+                }
+                group.addTask { [weak self] in
+                    for await _ in changes {
+                        guard !Task.isCancelled else { return }
+                        await self?.carriedConditionsChanged()
+                    }
+                }
+                group.addTask { [weak self] in
+                    for await row in rows {
+                        guard !Task.isCancelled else { return }
+                        await self?.committed(row)
+                    }
+                }
             }
         }
         turnIdleObservationTask = Task { [weak self, root = dataRoot] in
-            for await _ in ChatTurnSteering.idleEdges(dataRoot: root) {
+            for await _ in ChatTurnSteering.turnEnds(dataRoot: root) {
                 guard !Task.isCancelled else { return }
                 await self?.startPursuitRefresh()
-                await AdaptiveMemoryPromoter.shared.drainOwedMomentsAtWake()
-                guard !Task.isCancelled else { return }
+                await self?.deliverReminderCopies()
                 guard !ChatTurnSteering.hasOpenResidentTurn(dataRoot: root) else { continue }
+                await AdaptiveMemoryPromoter.shared.drainOwedMomentsAtWake()
+                guard !Task.isCancelled, !ChatTurnSteering.hasOpenResidentTurn(dataRoot: root) else { continue }
                 await ExperienceStore.at(root).maintainIfDue()
             }
         }
-        await OneClock.at(dataRoot).handle(MyQueueReady.owner) { [weak self] time, instant in
-            guard let self else { throw CancellationError() }
-            try await self.momentArrived(time, at: instant)
-        }
-    }
-
-    private func momentArrived(_ time: OneClock.Time, at instant: Date) async throws {
-        let failures = queueFailures, unlanded = queueUnlanded
-        await startPursuitRefresh()
-        while true {
-            guard !isAdmissionClosed, !Task.isCancelled else { throw CancellationError() }
-            if let refresh = pursuitRefreshTask { await refresh.value; continue }
-            if let moments = carriedSayTask { await moments.value; continue }
-            guard let revision = pursuitReadRevision, let read = pursuitCarriedContext?.now, read >= instant else {
-                throw PersistenceCoreError.ioFailure("MY QUEUE could not read the Desk past \(MyQueue.shown(instant)); the occurrence stays owed.")
+        meetingsTask = Task(priority: .utility) { [root = dataRoot] in
+            for await _ in ChatTurnSteering.turnEnds(dataRoot: root) {
+                guard !Task.isCancelled else { return }
+                await Met.keep(dataRoot: root) { !ChatTurnSteering.hasOpenResidentTurn(dataRoot: root) }
             }
-            if revision == DeskStore.currentRevision { break }
-            await startPursuitRefresh()
         }
-        guard queueFailures == failures, queueUnlanded == unlanded else {
-            throw PersistenceCoreError.ioFailure("MY QUEUE could not record everything due at \(MyQueue.shown(instant)); the occurrence stays owed.")
+        await OneClock.at(dataRoot).observeQueue { [weak self] in
+            await self?.startPursuitRefresh()
         }
-        if time.id == MyQueueReady.owner + ":owed" { await reofferQueueMoments() }
     }
 
     private func carriedConditionsChanged() async {
@@ -118,6 +140,26 @@ extension NativeCognitionRuntime {
             do { try await MyQueueReady.release(items: DeskStore(dataRoot: dataRoot).liveState().items, dataRoot: dataRoot) }
             catch { ModuleLog(category: "Cognition")("Wait conditions unavailable: %@", error.localizedDescription) }
         } while carriedReleaseAgain
+    }
+
+    func sourceTimesChanged(force: Bool = false) async {
+        sourceWakes.sourceTimesDirty = true
+        guard force || pursuitRefreshInFlight || pursuitCandidates.contains(where: {
+            MyQueue.carries($0) && $0.step?.following?.released == false
+        }) else { return }
+        await pursuitSourceInvalidated()
+    }
+
+    func sourceTimeReady(_ item: DeskItem) async -> Bool {
+        guard let source = item.step?.following, !source.released, source.lost == nil else { return true }
+        do {
+            if try await QueueSourceTime.reconcile([item], releasing: true, dataRoot: dataRoot) {
+                await pursuitSourceInvalidated()
+            }
+        } catch {
+            queueFailed("time", item.handle, error.localizedDescription)
+        }
+        return false
     }
 
     private func pursuitSourceInvalidated() async {
@@ -149,7 +191,7 @@ extension NativeCognitionRuntime {
         await startPursuitRefresh()
     }
 
-    public func carriedSignal(_ signal: String, payload: [String: JSONValue]) async {
+    public func carriedSignal(_ signal: String, payload: [String: JSONValue], watchOnly: Bool = false) async {
         guard !isAdmissionClosed, !Task.isCancelled,
               !signal.hasPrefix("schedule:"), !["held", "resumed"].contains(signal) else { return }
         do {
@@ -157,7 +199,7 @@ extension NativeCognitionRuntime {
             let summary = !peers.isEmpty || signal.hasPrefix("file.changed:")
                 ? "" : (payload["path"]?.stringValue).map { String($0.prefix(160)) } ?? ""
             let root = dataRoot
-            if try await MyQueue.releaseSignal(signal, summary: summary, peers: peers,
+            if try await MyQueue.releaseSignal(signal, summary: summary, peers: peers, watchOnly: watchOnly,
                 canReleaseTainted: { $0.say == nil && ($0.action == nil || PartWakeCoordinator.habitReadsOnly($0, dataRoot: root)) },
                 store: DeskStore(dataRoot: root), at: now()) {
                 await startPursuitRefresh()
@@ -177,6 +219,7 @@ extension NativeCognitionRuntime {
         var signals: [(String, SomaticSignalKind)] = []
         var changedDeskTargets: Set<String> = []
         var readied: [MyQueue.Entry] = []
+        var sourceItems: [DeskItem] = []
         let snapshot = await pursuitRead.read({
             let task = Task.detached(priority: .utility) {
                 let revision = DeskStore.currentRevision
@@ -190,22 +233,11 @@ extension NativeCognitionRuntime {
                         context = try await AgentScreen.queueContext(items: state.items, dataRoot: root, now: clock())
                     } else { context = nil }
                     conditionsFailure = nil
-                    if state != nil {
-                        try? await RepairOwed.settle(ExperienceStore.at(root), operation: "queue.conditions",
-                            evidence: .init(source: "desk", id: String(describing: revision)))
-                    }
                 } catch is CancellationError {
                     context = nil; conditionsFailure = nil
                 } catch {
                     context = nil
                     conditionsFailure = "queue conditions are unavailable: " + error.localizedDescription
-                    do {
-                        if try await RepairOwed.openDebt(ExperienceStore.at(root), operation: "queue.conditions", owner: root.path) == nil {
-                            await RepairOwed.owe(root, id: UUID().uuidString, kind: .run, operation: "queue.conditions", owner: root.path,
-                                words: "Queue conditions are unavailable: \(error.localizedDescription). Carried work is not admitted from this reading.",
-                                tap: "Repair the reported approval or conversation storage, preserving all records.").value
-                        }
-                    } catch { ModuleLog(category: "Cognition")("Queue condition failure could not be retained: %@", error.localizedDescription) }
                 }
                 return (state: state, revision: revision, context: context, failure: readFailure ?? conditionsFailure)
             }
@@ -215,6 +247,11 @@ extension NativeCognitionRuntime {
             guard !isAdmissionClosed, snapshot.revision == DeskStore.currentRevision,
                   let state = snapshot.state else { return }
             let before = Dictionary(pursuitCandidates.map { ($0.handle, $0) }, uniquingKeysWith: { first, _ in first })
+            sourceItems = state.items.filter { item in
+                guard MyQueue.carries(item), let source = item.step?.following, !source.released, source.lost == nil else { return false }
+                return sourceWakes.sourceTimesDirty || before[item.handle]?.step?.following != source
+            }
+            sourceWakes.sourceTimesDirty = false
             let watched = Set(state.items.compactMap { item -> String? in
                 guard let entry = MyQueue.causalEntry(item), case .desk(let handle)? = entry.step.causalWait?.trigger else { return nil }
                 return handle
@@ -239,6 +276,7 @@ extension NativeCognitionRuntime {
             pursuitBaselined = true
             pursuitCandidates = state.items
             pursuitCarriedContext = snapshot.context
+            pursuitQueue = nil
             pursuitReadRevision = snapshot.revision
             published = true
             for item in state.items {
@@ -256,18 +294,30 @@ extension NativeCognitionRuntime {
             }
         })
         if published {
+            if !sourceItems.isEmpty {
+                do {
+                    if try await QueueSourceTime.reconcile(sourceItems, dataRoot: root) { await sourceTimesChanged() }
+                } catch {
+                    sourceWakes.sourceTimesDirty = true
+                    queueFailed("time", MyQueueReady.owner, error.localizedDescription)
+                }
+            }
+            let queueDate = now()
+            let index = MyQueueReady.Index(pursuitCandidates, now: queueDate)
+            await fileDueReminders(index, at: queueDate, revision: snapshot.revision)
+            if let state = snapshot.state { await BodyAwake.shared.keep(state, dataRoot: root) }
             await carriedConditionsChanged()
             if !readied.isEmpty {
                 let declarations = Set(readied.compactMap(Self.declaration))
+                rowsLookedFor.subtract(declarations)
                 do {
                     try await releaseCommittedCauses(of: readied)
                     causalReplays.subtract(declarations)
-                    mended(["replay"])
                 } catch {
                     causalReplays.formUnion(declarations)
                     if !(error is CancellationError) {
-                        owe("replay", MyQueueReady.owner, "What a ready item waited for could not be looked up: " + error.localizedDescription
-                            + ". The next Desk refresh looks it up again.", underlying: error)
+                        queueFailed("replay", MyQueueReady.owner, "What a ready item waited for could not be looked up: " + error.localizedDescription
+                            + ". The next Desk refresh looks it up again.")
                     }
                 }
                 let targets = Set(readied.compactMap { entry -> String? in
@@ -275,10 +325,14 @@ extension NativeCognitionRuntime {
                     return nil
                 })
                 if !targets.isEmpty { await releaseCausalMoments(.desk(changed: targets), only: declarations) }
-                await reofferQueueMoments(causal: true)
+                await reofferQueueMoments()
             }
             if !changedDeskTargets.isEmpty { await releaseCausalMoments(.desk(changed: changedDeskTargets)) }
             await releaseCausalMoments(.time)
+            if pursuitReadRevision == snapshot.revision, !isAdmissionClosed, !Task.isCancelled {
+                pursuitQueue = await queuePass(index, at: queueDate, context: snapshot.context, revision: snapshot.revision)
+            }
+            await releaseRowsAlreadyCommitted()
             for (handle, kind) in signals {
                 await ingestOrganismSignal(kind: kind, sourceOrgan: "carry." + handle,
                     metadata: ["predictionCorrelationId": .string(handle)],
@@ -299,7 +353,7 @@ extension NativeCognitionRuntime {
                 yield: carried)
         }
         guard !isAdmissionClosed else { pursuitRefreshQueued = false; return }
-        let intent = currentPursuitIntent(now: now())
+        let intent = currentPursuitIntent(snapshot.state, now: now())
         attentionProjection.replacePursuit(
             activeTask: intent?.activeTask,
             goal: intent?.goal

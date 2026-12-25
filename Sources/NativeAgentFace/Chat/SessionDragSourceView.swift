@@ -14,9 +14,8 @@ enum SessionDragPresentation {
         return !visibleWindowFrames.contains { $0.insetBy(dx: -1, dy: -1).contains(screenPoint) }
     }
 }
-import UniformTypeIdentifiers
 
-private let sessionDragUTI = "com.nativeagent.chat-session"
+let chatSessionDragType = "com.nativeagent.chat-session"
 
 struct SessionDragSource: NSViewRepresentable {
     let sessionId: String
@@ -106,7 +105,7 @@ final class SessionDragSourceNSView: NSView, NSDraggingSource {
         dragInFlight = true
         let pbItem = NSPasteboardItem()
         let idData = Data(sessionId.utf8)
-        pbItem.setData(idData, forType: NSPasteboard.PasteboardType(sessionDragUTI))
+        pbItem.setData(idData, forType: NSPasteboard.PasteboardType(chatSessionDragType))
 
         let dragItem = NSDraggingItem(pasteboardWriter: pbItem)
         let image = makeDragImage()

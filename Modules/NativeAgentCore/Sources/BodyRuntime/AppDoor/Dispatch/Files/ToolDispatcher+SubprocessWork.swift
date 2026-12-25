@@ -2,6 +2,7 @@ import Foundation
 import Synchronization
 import NativeAgentCore
 import Dispatch
+import SenseCore
 // Blueprint: | `ToolDispatcher+SubprocessWork.swift` | `SubprocessWork`, `settle`; one process owner; output/audit settlement |
 
 extension ToolDispatcher {
@@ -47,6 +48,23 @@ extension ToolDispatcher {
         }
 
         var truncated: Bool { stdoutBuffer.truncated || stderrBuffer.truncated }
+        var hasOutput: Bool { stdoutBuffer.hasOutput || stderrBuffer.hasOutput }
+
+        static func safe(_ text: String) -> String { ToolDispatcher.builderAuditText(TurnTraceRedactor.redactText(text)) }
+
+        var ended: (stdout: String, stderr: String) {
+            func kept(_ buffer: BoundedBuffer) -> String {
+                ToolDispatcher.headTailPreserve(Self.safe(buffer.text), headBudget: 65_536, tailBudget: 196_608).0
+            }
+            return (kept(stdoutBuffer), kept(stderrBuffer))
+        }
+
+        var soFar: (stdout: String, stderr: String?, truncated: Bool) {
+            let out = Self.safe(stdoutBuffer.text), err = Self.safe(stderrBuffer.text)
+            let room = 4_096
+            return (String(out.suffix(room)), err.isEmpty ? nil : String(err.suffix(room)),
+                    truncated || out.count > room || err.count > room)
+        }
 
         func finish(appendTruncationNotes: Bool = true) -> (stdout: String, stderr: String, checkedStdout: String?) {
             stopReading()
@@ -73,6 +91,7 @@ extension ToolDispatcher {
     final class SubprocessWork: Sendable {
         struct Exit: Sendable {
             let code: Int32
+            let signal: Int32?
             let stopped: Bool
             let timedOut: Bool
             let launchError: String?
@@ -90,6 +109,18 @@ extension ToolDispatcher {
         private let state = Mutex(State())
 
         init(_ process: ManagedProcess) { self.process = process }
+
+        var live: Bool {
+            state.withLock { $0.tree != nil && !$0.exited } && process.isRunning
+        }
+
+        var processes: [String]? {
+            guard let launch = state.withLock({ $0.tree }), let root = launch.rootIdentity, live else { return nil }
+            let now = ProcessTreeReaper.snapshot(rootPID: root.pid, retaining: launch)
+            guard now.rootIdentity == root, now.inspectionFailure == nil else { return nil }
+            let names = ([root] + now.descendants).compactMap { ProcessTreeReaper.name(of: $0) }
+            return names.isEmpty ? nil : Set(names.map(TurnTraceRedactor.redactText)).sorted()
+        }
 
         func stop(timedOut: Bool = false) {
             state.withLock { state in
@@ -143,8 +174,9 @@ extension ToolDispatcher {
                 }
                 return await settle { [self] in
                     process.terminationHandler = nil
+                    let signal: Int32? = if case .signaled(let value)? = process.termination { value } else { nil }
                     let exit = state.withLock { state in
-                        Exit(code: state.tree == nil ? 127 : process.terminationStatus,
+                        Exit(code: state.tree == nil ? 127 : process.terminationStatus, signal: signal,
                              stopped: state.stopped && process.terminationError == nil,
                              timedOut: state.timedOut, launchError: error,
                              terminationError: process.terminationError, launched: state.tree != nil)
@@ -182,17 +214,20 @@ extension ToolDispatcher {
             state.withLock { state in
                 var lines: [String] = []
                 if onLine != nil {
-                    state.pendingLine.append(chunk)
-                    while let newline = state.pendingLine.firstIndex(of: 0x0A) {
-                        if !state.discardingLine, state.pendingLine.distance(from: state.pendingLine.startIndex, to: newline) <= cap {
-                            lines.append(String(decoding: state.pendingLine[state.pendingLine.startIndex..<newline], as: UTF8.self))
+                    var start = chunk.startIndex
+                    while start < chunk.endIndex {
+                        let end = chunk[start...].firstIndex(of: 0x0A) ?? chunk.endIndex
+                        if !state.discardingLine, end - start <= cap - state.pendingLine.count {
+                            state.pendingLine.append(chunk[start..<end])
+                            if end < chunk.endIndex { lines.append(String(decoding: state.pendingLine, as: UTF8.self)) }
+                        } else {
+                            state.discardingLine = true
+                            state.pendingLine.removeAll()
                         }
-                        state.pendingLine.removeSubrange(state.pendingLine.startIndex...newline)
+                        guard end < chunk.endIndex else { break }
+                        state.pendingLine.removeAll(keepingCapacity: true)
                         state.discardingLine = false
-                    }
-                    if state.discardingLine || state.pendingLine.count > cap {
-                        state.pendingLine.removeAll()
-                        state.discardingLine = true
+                        start = end + 1
                     }
                 }
                 let headCount = min(chunk.count, max(0, cap / 2 - state.head.count))
@@ -221,6 +256,7 @@ extension ToolDispatcher {
                 return lines
             }
         }
+        var hasOutput: Bool { state.withLock { !$0.head.isEmpty || !$0.tail.isEmpty } }
         var data: Data {
             state.withLock { state in
                 var output = state.head
@@ -233,6 +269,7 @@ extension ToolDispatcher {
         var truncated: Bool {
             state.withLock { $0.truncated }
         }
+        var text: String { String(decoding: data, as: UTF8.self) }
     }
 
     static func headTailPreserve(

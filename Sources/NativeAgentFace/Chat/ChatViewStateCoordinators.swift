@@ -3,7 +3,7 @@ import NativeAgentShared
 import Foundation
 import SwiftUI
 
-// Blueprint: | `ChatViewStateCoordinators.swift` | Composer clearance, one-shot clear, occurrence-preserving toasts and Shotgun's turn-steps face |
+// Blueprint: | `ChatViewStateCoordinators.swift` | Composer clearance, one-shot clear, occurrence-preserving toasts that end with the conversation they belong to and are said to VoiceOver as each comes up where nothing else says them (`aloud`), and Shotgun's turn-steps face |
 
 @Observable
 @MainActor
@@ -11,9 +11,26 @@ final class ChatToastQueue {
     var current: String?
 
     @ObservationIgnored private var queue: [String] = []
+    @ObservationIgnored private var conversation: String?
+    @ObservationIgnored private var turn = 0
     private let displayDuration: TimeInterval
-    init(displayDuration: TimeInterval = 2.0) {
+    private let aloud: Bool
+    init(displayDuration: TimeInterval = 2.0, aloud: Bool = false) {
         self.displayDuration = max(0, displayDuration)
+        self.aloud = aloud
+    }
+
+    func take(_ conversation: String) {
+        guard self.conversation != conversation else { return }
+        self.conversation = conversation
+        queue = []
+        turn += 1
+        if current != nil { current = nil }
+    }
+
+    func show(_ message: String, from conversation: String) {
+        guard self.conversation == conversation else { return }
+        show(message)
     }
 
     func show(_ message: String) {
@@ -23,8 +40,13 @@ final class ChatToastQueue {
 
     private func advance() {
         guard !queue.isEmpty else { return }
-        current = queue.removeFirst()
+        let next = queue.removeFirst()
+        current = next
+        if aloud { Aloud.say(next) }
+        turn += 1
+        let showing = turn
         DispatchQueue.main.asyncAfter(deadline: .now() + displayDuration) {
+            guard self.turn == showing else { return }
             self.current = nil
             self.advance()
         }
@@ -35,12 +57,11 @@ final class ChatToastQueue {
 @Observable
 final class ChatComposerClearance {
     var measuredComposerHeight: CGFloat = 0
-    var above: CGFloat = 0
     var growth: CGFloat = 0
 
     func clearance(floor: CGFloat = 0) -> CGFloat {
         guard measuredComposerHeight > 0 else { return floor }
-        let sane = min(measuredComposerHeight + above, NativeAgentShellLayout.composerClearanceMax)
+        let sane = min(measuredComposerHeight, NativeAgentShellLayout.composerClearanceMax)
         return max(floor, sane + NativeAgentShellLayout.composerClearanceMargin)
     }
 }
@@ -142,8 +163,8 @@ struct ChatTurnStepsFace: View {
             }
         }
         let door: any FaceDoor = if active || operation != nil {
-            appModel.pageDoor(page: PageFaceKey.turnSteps(sessionID), open: { _ in })
-        } else { ReadOnlyFaceDoor() }
+            appModel.pageDoor(page: PageFaceKey.turnSteps(sessionID), open: { MacFaceLinks.open($0, appModel) })
+        } else { ReadOnlyFaceDoor { MacFaceLinks.open($0, appModel) } }
         let contents = FaceView(face: face, door: door, session: held, inline: true)
         let pinLabel = held.isPinned ? (active ? "Follow live" : "Release") : "Keep open"
         return VStack(alignment: .leading, spacing: NativeAgentSpacing.xs) {
@@ -180,7 +201,7 @@ struct ChatTurnStepsFace: View {
         if reading.turnID == live?.part {
             if !session.isPinned, !session.interactsWithText, let live, let face = live.drawnFace {
                 reading.face = face
-                reading.levers = live.drawnLevers
+                reading.levers = live.levers ?? []
                 if shown != reading { shown = reading }
             }
             return
@@ -210,7 +231,7 @@ struct ChatTurnStepsFace: View {
         footerFocus = nil
         session = FacePageSession()
         shown = live.flatMap { snapshot in
-            snapshot.drawnFace.map { Reading(turnID: snapshot.part, face: $0, levers: snapshot.drawnLevers) }
+            snapshot.drawnFace.map { Reading(turnID: snapshot.part, face: $0, levers: snapshot.levers ?? []) }
         }
     }
 

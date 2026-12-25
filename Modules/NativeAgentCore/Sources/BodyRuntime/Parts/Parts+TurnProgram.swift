@@ -10,17 +10,19 @@ extension Parts {
 
     func saveTurn(_ input: [String: JSONValue], steer: [String], fullMac: Bool, invocation: Invocation,
         timing: inout SaveTiming) async throws -> [String: JSONValue] {
-        let applies: Set<String> = ["id", "code", "edits", "description", "verb", "preview", "why", "trial", "set_aside"]
+        let applies: Set<String> = ["id", "code", "edits", "description", "verb", "preview", "why", "trial", "set_aside", "measure"]
         if let other = input.keys.sorted().first(where: { !$0.hasPrefix("__") && !applies.contains($0) }) {
             throw PartError.saveRefusal("\(other) does not apply to your turn program; revise it with code or edits and why, or set its trial aside.")
         }
+        let measure = input["measure"]?.stringValue
+        if input["measure"] != nil, measure?.isEmpty != false { throw PartError.saveRefusal("measure needs a notebook key.") }
         let settingAside = input["set_aside"] == .bool(true)
         if let trial = input["trial"] {
             guard trial == .bool(true) else { throw PartError.saveRefusal("Every revision of your turn program is a trial; send trial: true or leave it out.") }
             guard !settingAside else { throw PartError.saveRefusal("Send trial or set_aside, not both.") }
         }
         if settingAside, let extra = input.keys.sorted().first(where: { !$0.hasPrefix("__") && !["verb", "preview", "id", "set_aside", "why"].contains($0) }) {
-            throw PartError.saveRefusal("set_aside saves the kept version forward as it was; send only id and why, not \(extra).")
+            throw PartError.saveRefusal("set_aside puts back the kept version; send only id and why, not \(extra).")
         }
         var given: String?
         if input["why"] != nil {
@@ -37,7 +39,7 @@ extension Parts {
              "detail": .string("\(asks ?? ""): \(what) waits for the user's card, and their Approve runs this same call as theirs.")]
         }
         if settingAside {
-            if asks != nil { return ask("setting your turn program's trial aside") }
+            if asks != nil { return ask("setting your own turn program aside") }
             return try await setTurnTrialAside(why: given, turn: turn, timing: &timing)
         }
         guard let current = try abilities.read(id: Self.turnID, slot: .current), current.kind == .turn else {
@@ -54,10 +56,11 @@ extension Parts {
         default: throw PartError.saveRefusal("Send code or edits, not both.")
         }
         let validationStarted = ContinuousClock.now
-        let analysis = try await OwnedProgramRunner(dataRoot: root).analyze(source)
+        _ = try await OwnedProgramRunner(dataRoot: root).analyze(source)
+        let written = try await turnText(source, beside: current, over: TurnWeigh.seed(), key: ManifestSigner(dataRoot: root).checkedSigningKey())
+        let revised = written.file
         timing.validateMS = timing.milliseconds(since: validationStarted)
-        guard analysis.functions["step"] != nil else { throw PartError.saveRefusal("A turn program defines function step(state, event).") }
-        guard source != current.body else {
+        guard revised.body != current.body else {
             return ["status": .string("ok"), "id": .string(Self.turnID), "effects": .string("none"),
                     "detail": .string("Your turn program already reads this way.")]
         }
@@ -65,24 +68,23 @@ extension Parts {
             throw PartError.saveRefusal("Every revision of your turn program is a trial: send why — what it changes and the surprise it answers, in a sentence.")
         }
         if asks != nil { return ask("this revision of your turn program, on trial with your why,") }
-        var revised = current
-        revised.body = source
-        revised.metadata["record"] = .object(current.record)
-        try store.sealTurn(&revised, analysis: analysis, key: ManifestSigner(dataRoot: root).checkedSigningKey())
+        let changed = try await changedFunctions(from: current.body, to: revised.body)
         _ = try AbilityStore.encode(revised)
         var receipt: [String: JSONValue] = [
             "status": .string("kept"), "id": .string(Self.turnID), "name": .string("turn program"), "ability_status": .string("active"),
             "effects": .string("occurred"), "version": .string(revised.bodyDigest),
-            "weighs": analysis.presence("weigh"),
+            "weighs": written.analysis.presence("weigh"), "yours": .array(written.yours.map(JSONValue.string)),
             "detail": .string("""
                 Your turn program is revised and on from your next turn, on trial: the night judges it per turn against the kept version in \
                 turn.prev.js; ability.save {id:\"turn\", set_aside:true, why} saves that version forward. A step that throws swaps back to it and \
-                sets the trial aside; a weigh that fails leaves what it weighs waiting and tells you.
+                sets the trial aside; a weigh that fails leaves what it weighs waiting and tells you. What is yours stays as you wrote it \
+                through the app's updates.
                 """)]
         try AbilityStore.withLock {
             guard try abilities.read(id: Self.turnID, slot: .current) == current else {
                 throw PartError.saveRefusal("Your turn program changed while this revision was prepared; read it and revise that selection.")
             }
+            if measure != nil { _ = try AttentionNotebook.read(dataRoot: root) }
             var kept = abilities.versionKey(current)
             var keptTurns: JSONValue?
             let retained = try abilities.read(id: Self.turnID, slot: .previous)
@@ -115,7 +117,8 @@ extension Parts {
                 if let closed = try abilities.changeTrial(id: Self.turnID, .reconcile(by: "agent"), turn: turn), closed.objectValue?["verdict"] != nil {
                     receipt["superseded"] = closed
                 }
-                let opening = AbilityStore.TrialChange.open(version: revised.bodyDigest, kept: kept, why: why, keptTurns: keptTurns)
+                let opening = AbilityStore.TrialChange.open(version: revised.bodyDigest, kept: kept, why: why, keptTurns: keptTurns,
+                    measure: measure, functions: changed)
                 if let trial = try abilities.changeTrial(id: Self.turnID, opening, turn: turn) { receipt["trial"] = trial }
                 else { receipt["accounting_error"] = .string("Your turn program's trial changed meanwhile, so this version was saved without a trial.") }
             } catch { receipt["accounting_error"] = .string(error.localizedDescription) }
@@ -133,10 +136,13 @@ extension Parts {
         } else { analysis = nil }
         return try AbilityStore.withLock {
             guard let open = try abilities.states()[Self.turnID]?.objectValue?["trial"] else {
-                throw PartError.saveRefusal("Your turn program has no open trial to set aside.")
+                throw PartError.saveRefusal("""
+                    Your turn program has no open trial to set aside. To drop something of yours, save code without it; code "" leaves the app's \
+                    turn alone.
+                    """)
             }
             guard case .object(let trial) = open, let version = Self.string(trial, "version"), let keptKey = Self.string(trial, "kept") else {
-                throw PartError.saveRefusal("Your turn program's open trial is unreadable in abilities/state.json; repair that record before setting it aside.")
+                throw PartError.saveRefusal("Your turn program's open trial is unreadable in \(AbilityStore.runsPath); repair that record before setting it aside.")
             }
             guard let current = try abilities.read(id: Self.turnID, slot: .current), current.kind == .turn else {
                 throw PartError.saveRefusal("Your turn program is not installed yet; the next turn installs the seed.")
@@ -148,10 +154,13 @@ extension Parts {
                   let analysis, kept.bodyDigest == previous?.bodyDigest, abilities.versionKey(kept) == keptKey else {
                 throw PartError.saveRefusal("The kept version \(keptKey) is no longer turn.prev.js, so it cannot be saved forward.")
             }
-            var forward = current
-            forward.body = kept.body
-            forward.metadata["record"] = .object(current.record)
-            try store.sealTurn(&forward, analysis: analysis, key: ManifestSigner(dataRoot: root).checkedSigningKey())
+            var forward = kept
+            if !AbilityStore.isSeed(kept) {
+                forward = current
+                forward.body = kept.body
+                forward.metadata["record"] = .object(current.record)
+                try store.sealTurn(&forward, analysis: analysis, key: ManifestSigner(dataRoot: root).checkedSigningKey())
+            }
             var attempted = false
             do { try abilities.write(forward, turn: turn, writing: { attempted = true }) }
             catch {
@@ -186,25 +195,22 @@ extension Parts {
     func turnReading(source: String, step: Int?) async throws -> [String: JSONValue] {
         var reading: [String: JSONValue] = [
             "revise": .string("""
-                ability.save {id:\"turn\", edits:[{old, new}], why} or {id:\"turn\", code, why}: yours under Full Mac, kept and on in one act; \
-                below Full Mac the same call asks the user on a card and runs as theirs on their Approve. Every revision is a trial carrying \
-                why, what it changes and the surprise it answers; the night judges it per turn. ability.save {id:\"turn\", set_aside:true, why} \
-                saves turn.prev.js forward and sets the open trial aside, asking the user the same way below Full Mac.
+                My functions below the line survive updates and replace the app's names. Call app_<name> for the original. \
+                ability.read {id:"turn",function,body?} shows own and shipped separately. ability.save {id:"turn",edits:[{old,new}],why,measure?} \
+                starts a trial next turn. measure tracks one notebook key. Read the changed function for its history. code replaces all my \
+                additions, "" clears them. set_aside:true with id saves turn.prev.js forward. Below Full Mac the user approves.
                 """),
         ]
         do {
-            let analysis = try await OwnedProgramRunner(dataRoot: root).analyze(source)
+            let runner = OwnedProgramRunner(dataRoot: root)
+            let analysis = try await runner.analyze(source)
+            let own = OwnTurn.split(source).own ?? ""
+            reading["yours"] = .array(own.isEmpty ? [] : try await runner.analyze(own).statements.flatMap(\.names).map(JSONValue.string))
             reading["weighs"] = analysis.presence("weigh")
             if let step { reading["step"] = Self.step(source, step, steps: analysis.steps) }
         } catch {
             try Task.checkCancellation()
             reading["analysis_error"] = .string(error.localizedDescription)
-        }
-        do {
-            reading["seed_weigh"] = try await AbilityStore.seedFunction("weigh", of: Self.turnID, dataRoot: root).map(JSONValue.string) ?? .null
-        } catch {
-            try Task.checkCancellation()
-            reading["seed_weigh_error"] = .string(error.localizedDescription)
         }
         return reading
     }

@@ -31,6 +31,8 @@
 	<array>
 		<string>INSendMessageIntent</string>
 	</array>
+	<key>NativeAgentDeviceSync</key>
+	<string>cloudkit</string>
 	<key>NativeAgentICloudContainerID</key>
 	<string>$(NATIVEAGENT_ICLOUD_CONTAINER_ID)</string>
 	<key>NativeAgentNotificationGroup</key>

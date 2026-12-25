@@ -36,19 +36,9 @@ public struct TelegramApprovalCommand: Sendable, Equatable {
 }
 
 public protocol TelegramApprovalHandling: Sendable {
-    func startApprovalDelivery() async
+    func startApprovalDelivery(reconnected: Bool) async
     func stopApprovalDelivery() async
-    func act(_ command: TelegramApprovalCommand, chatId: Int, messageId: Int?, fromUserId: Int?) async -> TelegramApprovalResolution
-}
-
-public struct TelegramApprovalResolution: Sendable, Equatable {
-    public let acknowledgement: String
-    public let settled: Bool?
-
-    public init(acknowledgement: String, settled: Bool?) {
-        self.acknowledgement = acknowledgement
-        self.settled = settled
-    }
+    func act(_ command: TelegramApprovalCommand, chatId: Int, messageId: Int?, fromUserId: Int?) async -> String
 }
 
 public struct TelegramApprovalCallback: Sendable, Equatable {

@@ -1,6 +1,8 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
+import SenseCore
 // Blueprint: | `PeerTurnEffectPolicy.swift` | Untrusted peer effects ask; memory retains provenance. |
 
 public enum PeerTurnEffectPolicy {
@@ -18,11 +20,9 @@ public enum PeerTurnEffectPolicy {
             .replacingOccurrences(of: ".", with: "_")
     }
 
-    public static let turnHeaderOpening = "[Agent bridge — this turn came from "
+    public static let turnHeaderOpening = FramedReply.turnOpening
     public static func contactMessage(in text: String) -> String? {
-        guard let contact = text.range(of: "\n[Contact: "),
-              let end = text.range(of: "]\n", range: contact.upperBound..<text.endIndex) else { return nil }
-        return String(text[end.upperBound...])
+        FramedReply.contactMessage(in: text)
     }
     private static let turnHeaderPeerSuffix = ", another agent"
 
@@ -62,15 +62,15 @@ public enum PeerTurnEffectPolicy {
     public static func floorReason(tool: String, input: [String: JSONValue] = [:],
                                    requester: String, quote: String, turn: Turn?) throws -> String {
         let who = requester.trimmingCharacters(in: .whitespacesAndNewlines)
-        let said = quote.isEmpty ? "" : " It said: \"\(quote)\"."
+        let said = quote.isEmpty ? nil : "It said: \"\(quote)\""
         let ran = ToolNameAliases.ranCall(tool, input: input)
         let kind = switch try PermissionLaw.toolClass(ran.tool, input: ran.input, turn: turn) {
         case .send: "a send"
         case .destructive: "a delete or something that can't be undone"
         case .read, .write: "a change"
         }
-        return "\(who.isEmpty ? "Another agent" : who) is not a trusted agent and is steering this.\(said) "
-            + "This is \(kind), so it waits for you."
+        return SentenceEnd.joined(["\(who.isEmpty ? "Another agent" : who) is not a trusted agent and is steering this.", said,
+                                   "This is \(kind), so it waits for you."])
     }
 
     public struct PeerIdentity: Sendable, Equatable {
@@ -93,6 +93,15 @@ public enum PeerTurnEffectPolicy {
         ["commit_memory", "rewrite_memory"].contains(normalized(ToolNameAliases.ranCall(tool, input: input).tool))
     }
 
+    package static func userMessage(_ input: [String: JSONValue]) -> String? {
+        guard input["provenance"]?.trimmedString?.lowercased() == "told",
+              let by = input["provenance_by"]?.trimmedString, by.hasPrefix("history:"),
+              (input["roots"] ?? .null) == .null, (input["since"] ?? .null) == .null else { return nil }
+        return by
+    }
+
+    package static let userProof = "For the user, quote their whole message as text with told and provenance_by history:<session>/<id>."
+
     public static func memoryTellers(
         tool: String, input: [String: JSONValue], peers: [PeerIdentity], readPeerData: Bool, rewriteChangesText: Bool? = nil
     ) throws(ToolFailureError) -> [String]? {
@@ -101,6 +110,7 @@ public enum PeerTurnEffectPolicy {
         guard action == "commit_memory" || action == "rewrite_memory" else { return nil }
         let hasRoots = ran.input["roots"] != nil && ran.input["roots"] != .null
         let simple = action == "commit_memory" && !hasRoots
+        if simple, userMessage(ran.input) != nil { return nil }
         let rewriteText = action == "rewrite_memory" && (rewriteChangesText ?? (ran.input["text"]?.trimmedString != nil))
         guard (action == "commit_memory" && hasRoots) || (!peers.isEmpty && (simple || hasRoots || rewriteText)) else { return nil }
 
@@ -132,17 +142,18 @@ public enum PeerTurnEffectPolicy {
             let by = fields?["by"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let how = fields?["how"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             let since = fields?["since"]
-            if how == "told", since == nil || since == .null, let by, !by.isEmpty, by != "user", by != "self" {
-                let matches = peers.filter { $0.matches(by) }
-                if matches.count == 1, let id = matches.first?.id {
+            if how == "told", since == nil || since == .null, by != "user", by != "the user", by != "self", by?.hasPrefix("history:") != true {
+                let named = peers.filter { peer in by.map { peer.matches($0) } == true }
+                let teller = named.count == 1 ? named.first : named.isEmpty && peers.count == 1 ? peers.first : nil
+                if let id = teller?.id {
                     tellers.append("peer:" + id)
                     continue
                 }
             }
             let choices = peers.compactMap { $0.id.map { "peer:" + $0 } }.joined(separator: ", ")
             let unattested = readPeerData ? "This Ask's sources attest no peer teller." : "The request's origin attests no peer teller."
-            throw refusal(choices.isEmpty ? unattested
-                : "State told without since and name one attested peer who told you (\(choices)).", path: path)
+            let peer = choices.isEmpty ? unattested : "For a peer, use told without since (\(choices))."
+            throw refusal(simple ? peer + " " + userProof : peer, path: path)
         }
         return tellers
     }

@@ -1,0 +1,45 @@
+include:
+  - project.yml
+
+targets:
+  NativeAgent:
+    settings:
+      base:
+        TARGET_BUILD_SUBPATH: /host-with-widget
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) NATIVEAGENT_WIDGET"
+    dependencies:
+      - target: NativeAgentWidget
+        embed: true
+    info:
+      properties:
+        NativeAgentMacAppGroupID: $(NATIVEAGENT_MAC_APP_GROUP_ID)
+
+  NativeAgentWidget:
+    type: app-extension
+    platform: macOS
+    deploymentTarget: "27.0"
+    sources:
+      - path: Extensions/NativeAgentWidget
+      - path: Modules/NativeAgentCore/Sources/BodyRuntime/LivingStatus/NativeAgentWidgetSnapshot.swift
+      - path: Sources/NativeAgentFace/Design/NativeAgentDesignTokens.swift
+      - path: Sources/NativeAgentFace/Design/ShellType.swift
+    dependencies:
+      - package: NativeAgentShared
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: $(NATIVEAGENT_MAC_WIDGET_BUNDLE_ID)
+      CODE_SIGN_ENTITLEMENTS: Config/NativeAgentWidget.entitlements
+      PROVISIONING_PROFILE_SPECIFIER: $(NATIVEAGENT_WIDGET_PROFILE_SPECIFIER)
+      APPLICATION_EXTENSION_API_ONLY: YES
+      ENABLE_HARDENED_RUNTIME: YES
+      ENABLE_DEBUG_DYLIB: NO
+      SKIP_INSTALL: YES
+      LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks"
+    info:
+      path: Config/NativeAgentWidget-Info.plist
+      properties:
+        CFBundleDisplayName: NativeAgent
+        CFBundleShortVersionString: "0.0.0"
+        CFBundleVersion: "0.0.0"
+        NativeAgentMacAppGroupID: $(NATIVEAGENT_MAC_APP_GROUP_ID)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

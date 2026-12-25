@@ -1,8 +1,7 @@
 import Synchronization
 import Foundation
-import HashTreeCollections
 
-// Blueprint: | `ContextArena.swift` | `ContextArena`: generations, leases, pressure and post-lock health invalidations |
+// Blueprint: | `ContextArena.swift` | `ContextArena`: generations with their mind table, leases, pressure and post-lock health invalidations |
 
 public enum ContextGenerationSnapshotError: Error, Equatable, Sendable {
     case negativeGeneration
@@ -14,26 +13,18 @@ public struct ContextGenerationSnapshot: Sendable, Equatable {
     public private(set) var generationID: Int64
     public private(set) var sourceFingerprint: String
     public private(set) var requiredDocumentMirrors: [RequiredDocumentMirror]
-    public private(set) var selectionIndex: TreeDictionary<ContextAtomID, ContextSelectionIndexEntry>
-    private(set) var tokenDocFreq: TreeDictionary<String, Int>
-    private(set) var vectorIndex: ContextVectorIndex?
+    private(set) var table: ContextMindTable
 
-    public init(
+    init(
         generationID: Int64,
         sourceFingerprint: String,
-        requiredDocumentMirrors: [RequiredDocumentMirror] = [],
-        selectionIndex: [ContextAtomID: ContextSelectionIndexEntry] = [:],
-        vectorAtoms: [ContextStoredAtom]? = nil
+        requiredDocumentMirrors: [RequiredDocumentMirror],
+        atoms: [ContextStoredAtom]
     ) throws {
         self.generationID = generationID
         self.sourceFingerprint = sourceFingerprint
         self.requiredDocumentMirrors = try Self.validate(generationID, sourceFingerprint, requiredDocumentMirrors)
-        self.selectionIndex = TreeDictionary(selectionIndex)
-        tokenDocFreq = [:]
-        for entry in selectionIndex.values {
-            for token in entry.searchableTokens { tokenDocFreq[token, default: 0] += 1 }
-        }
-        vectorIndex = vectorAtoms.map(ContextVectorIndex.init)
+        table = ContextMindTable(atoms)
     }
 
     func patching(generation: ContextGenerationRecord, mirrors: [RequiredDocumentMirror],
@@ -42,23 +33,13 @@ public struct ContextGenerationSnapshot: Sendable, Equatable {
         next.generationID = generation.id
         next.sourceFingerprint = generation.sourceFingerprint
         next.requiredDocumentMirrors = try Self.validate(generation.id, generation.sourceFingerprint, mirrors)
-        let changedIDs = Set(changedAtoms.map(\.draft.id))
-        for id in removedAtomIDs.union(changedIDs) {
-            if let old = next.selectionIndex.removeValue(forKey: id) {
-                for token in old.searchableTokens {
-                    let count = next.tokenDocFreq[token, default: 0] - 1
-                    next.tokenDocFreq[token] = count == 0 ? nil : count
-                }
-            }
-        }
-        for id in removedAtomIDs.subtracting(changedIDs) { next.vectorIndex?.remove(id) }
-        for atom in changedAtoms {
-            let entry = ContextSelectionIndexEntry(atom: atom.draft)
-            next.selectionIndex[atom.draft.id] = entry
-            for token in entry.searchableTokens { next.tokenDocFreq[token, default: 0] += 1 }
-            next.vectorIndex?.set(atom)
-        }
+        next.table = table.patching(removed: removedAtomIDs, changed: changedAtoms)
         return next
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.generationID == rhs.generationID && lhs.sourceFingerprint == rhs.sourceFingerprint
+            && lhs.requiredDocumentMirrors == rhs.requiredDocumentMirrors && lhs.table.count == rhs.table.count
     }
 
     private static func validate(_ id: Int64, _ fingerprint: String,

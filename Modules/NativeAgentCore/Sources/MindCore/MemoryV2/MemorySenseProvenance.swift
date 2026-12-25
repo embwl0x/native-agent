@@ -76,6 +76,6 @@ extension MemoryStorage: SenseMemoryProvenanceSink {
                 return row
             }
         }
-        await pokeProjectionHooks(changed, regenerateUserMD: false)
+        await pokeProjectionHooks(changed)
     }
 }

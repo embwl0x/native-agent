@@ -6,9 +6,7 @@ extension iCloudSyncEngine {
     func releaseFaceRead(page: String, request: FaceReadRequest) async throws {
         let document = DocumentRequest(id: request.id, subject: .pageItem(page: page, item: request.key), pageRead: request, release: true)
         let rawRequest = String(decoding: try JSONEncoder().encode(document), as: UTF8.self)
-        let result = try requireSuccessfulActionResponse(await sendActionAndWait(.make(action: "faceRead", payload: [
-            "request": rawRequest, "cursor": "0"
-        ])))
+        let result = try await faceReadResponse(["request": rawRequest, "cursor": "0"])
         guard let raw = result["page"] else { throw SyncError.persistence("The Mac did not acknowledge releasing this page demand.") }
         let response = try await Task.detached(priority: .userInitiated) {
             try JSONDecoder().decode(FaceReadPage.self, from: Data(raw.utf8))
@@ -31,6 +29,15 @@ extension iCloudSyncEngine {
         try await readFacePages(request, structured: false)
     }
 
+    private func faceReadResponse(_ payload: [String: String]) async throws -> [String: String] {
+        let response = try await sendActionAndWait(.make(action: "faceRead", payload: payload))
+        do { return try requireSuccessfulActionResponse(response) }
+        catch SyncError.macRejected(let message) {
+            guard let code = response["code"] else { throw SyncError.macRejected(message) }
+            throw WireFailure(code: code, message: message, cause: nil, effects: .none)
+        }
+    }
+
     private func readFacePages(_ request: DocumentRequest, structured: Bool) async throws -> FaceDocumentPresentation {
         let lifecycle = lifecycleGeneration
         let rawRequest = String(decoding: try JSONEncoder().encode(request), as: UTF8.self)
@@ -43,7 +50,7 @@ extension iCloudSyncEngine {
             guard lifecycle == lifecycleGeneration else { throw CancellationError() }
             var payload = ["request": rawRequest, "cursor": String(cursor)]
             payload["revision"] = revision
-            let result = try requireSuccessfulActionResponse(await sendActionAndWait(.make(action: "faceRead", payload: payload)))
+            let result = try await faceReadResponse(payload)
             guard let raw = result["page"] else {
                 throw SyncError.persistence(structured ? "The Mac did not return the requested page demand."
                     : "The Mac did not return the requested document page.")

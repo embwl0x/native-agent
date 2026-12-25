@@ -1,7 +1,7 @@
 import AppKit
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `FaceSourceView.swift` | `FaceSourceView`: a view block drawn in the face's content layer at its section's width, its frame from aspect or height before any pixel arrives, continuous corners (by default the pane's own less its inset, never under the inline radius) and no border (a hairline under Increase Contrast), what its source was admitted as (a picture fading in, a movie, a live page, a document through Quick Look, a Make piece) or a quiet named state saying what and why (a failure to load noted for the agent's pane.read), its caption beneath, one VoiceOver label; each source owned by its own view, released when the source changes; a movie, page or animated picture is told whether it is seen (its window shown and uncovered, its page shown, and the block scrolled into view), and an offscreen drawing shows an admitted picture and names the rest |
+// Blueprint: | `FaceSourceView.swift` | `FaceSourceView`: a view block drawn in the face's content layer at its section's width, its frame from aspect or height before any pixel arrives, continuous corners (by default the pane's own less its inset, never under the inline radius) and no border (a hairline under Increase Contrast), what its source was admitted as (a picture fading in, a movie, a live page, a document through Quick Look, a Make piece) or a quiet named state saying what and why (a failure to load noted for the agent's pane.read), its caption beneath, one VoiceOver label; a movie, page or Make mockup of a live pane stands here but belongs to `FaceSourcePages`, told where it is (`FaceSourceSpot`) and whether it is in sight (its page or chat shown and the block scrolled into view) and seen (its window uncovered too), any other source owned by its own view, and an offscreen drawing shows an admitted picture and names the rest |
 
 struct FaceSourceView: View {
     let key: String
@@ -9,13 +9,20 @@ struct FaceSourceView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.quietOffscreenRead) private var offscreen
     @Environment(\.facePageStage) private var pageStage
-    private var pageShown: Bool { pageStage.shown }
+    @Environment(\.chatStage) private var chatStage
+    @Environment(\.faceHoldsDocuments) private var holds
     @State private var windowShown = false
     @State private var inView = true
 
     static let radius = max(ShellRadius.pane - FacePageView.standaloneInset, ShellRadius.inline)
 
-    private var shown: Bool { windowShown && inView && pageShown }
+    private var here: Bool { inView && pageStage.shown && chatStage.shown }
+    private var shown: Bool { windowShown && here }
+
+    private func spot(_ seen: PartFace.Seen) -> FaceSourceSpot? {
+        guard holds, !offscreen, let place = seen.place, place.hasSuffix("#" + key), place.count > key.count + 1 else { return nil }
+        return FaceSourceSpot(seen: seen, page: String(place.dropLast(key.count + 1)), key: key, here: here, shown: shown)
+    }
 
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: view.r.map { CGFloat($0) } ?? Self.radius, style: .continuous)
@@ -50,16 +57,16 @@ struct FaceSourceView: View {
         if let seen = view.seen {
             if let refused = seen.refused {
                 FaceSourceState(title: seen.name, detail: "Not shown: " + refused)
-            } else if offscreen, seen.medium != "still", !(seen.medium == "piece" && seen.grant != nil) {
+            } else if offscreen || (seen.live && spot(seen) == nil), seen.medium != "still", !(seen.medium == "piece" && seen.grant != nil) {
                 FaceSourceState(title: seen.name, detail: "Shown live on screen only.")
             } else {
                 Group {
                     switch seen.medium {
                     case "still": FaceSourceStill(seen: seen, cover: view.fit == "cover", shown: shown)
-                    case "motion": FaceSourceMovie(seen: seen, view: view, shown: shown)
-                    case "page": FaceSourceWeb(seen: seen, view: view, place: seen.place ?? key, shown: shown)
+                    case "motion": if let spot = spot(seen) { FaceSourceMovie(spot: spot, view: view) }
+                    case "page": if let spot = spot(seen) { FaceSourceWeb(spot: spot, view: view) }
                     case "piece" where offscreen: FaceSourceStill(seen: seen, cover: view.fit == "cover", shown: false)
-                    case "piece": PageMakePreview(reference: seen.piece ?? "", version: seen.version ?? "")
+                    case "piece": PageMakePreview(reference: seen.piece ?? "", version: seen.version ?? "", spot: spot(seen))
                     default: FaceSourceDocument(seen: seen)
                     }
                 }
@@ -177,7 +184,7 @@ private struct FaceSourceDocument: View {
 
     var body: some View {
         Group {
-            if let opened { MakeQuickLookView(file: opened.url) }
+            if let opened { ThingQuickLook(url: opened.url, plays: false) }
             else if let failure { FaceSourceState(title: seen.name, detail: failure) }
             else { Rectangle().fill(.foreground.opacity(0.06)) }
         }

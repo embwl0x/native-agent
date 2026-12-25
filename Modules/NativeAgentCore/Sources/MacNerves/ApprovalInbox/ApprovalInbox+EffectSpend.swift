@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `ApprovalInbox+EffectSpend.swift` | `ApprovalInbox`; Durable spend fences replay, not outcome. |
+// Blueprint: | `ApprovalInbox+EffectSpend.swift` | `ApprovalInbox`; the spends, a kept value per file, fence replay, not outcome. |
 
 public enum ApprovalEffectSpendOutcome: String, Sendable, Equatable {
     case spent
@@ -29,7 +29,7 @@ extension ApprovalInbox {
         guard !id.isEmpty, !digest.isEmpty, !action.isEmpty, !surface.isEmpty else {
             return .unavailable
         }
-        return await consumeApprovedEffect(id: id, marker: [
+        return consumeApprovedEffect(id: id, marker: [
             "digest": .string(digest), "action": .string(action),
             "surface": .string(surface), "spentAt": .string(NativeTimestampFormat.fractionalZulu(Date())),
             "dispatched": .bool(false),
@@ -38,16 +38,13 @@ extension ApprovalInbox {
 
     func consumeApprovedEffect(
         id: String, marker: [String: JSONValue], at path: URL, schema: String, actionField: String
-    ) async -> ApprovalEffectSpendOutcome {
+    ) -> ApprovalEffectSpendOutcome {
         do {
-            return try await DurableFiles.withFileLock(path) {
-                var spends = try Self.loadSpends(at: path, schema: schema, actionField: actionField)
+            return try Self.spends(at: path, schema: schema, actionField: actionField).edit { spends in
                 if spends[id] != nil { return .alreadySpent }
                 spends[id] = .object(marker)
                 if spends.count > Self.effectSpendCap {
-                    let retainedIDs = Set(try Self.loadApprovalRowsChecked(
-                        at: path.deletingLastPathComponent().appendingPathComponent("requests.json")
-                    ).compactMap { ApprovalRecord(json: $0)?.id })
+                    let retainedIDs = Set(try Self.loadApprovalsChecked(at: approvalsPath).records.map(\.id))
                     let ordered = spends.filter { !retainedIDs.contains($0.key) && $0.key != id }.sorted {
                         Self.effectSpentAt($0.value) < Self.effectSpentAt($1.value)
                     }
@@ -55,13 +52,6 @@ extension ApprovalInbox {
                         spends.removeValue(forKey: entry.key)
                     }
                 }
-                try await DurableFiles.writeJSON(
-                    .object([
-                        "schema": .string(schema),
-                        "spends": .object(spends),
-                    ]),
-                    to: path
-                )
                 return .spent
             }
         } catch {
@@ -72,35 +62,21 @@ extension ApprovalInbox {
     func consumeApprovedReplayDispatch(
         id: String, matching matches: @Sendable ([String: JSONValue]) -> Bool
     ) async throws -> ApprovedReplayVerification {
-        let path = effectSpendPath
-        return try await DurableFiles.withFileLock(path) {
-            var spends = try Self.loadSpends(at: path, schema: Self.effectSpendSchema, actionField: "action")
+        try Self.spends(at: effectSpendPath, schema: Self.effectSpendSchema, actionField: "action").edit { spends in
             guard case .object(var marker)? = spends[id] else { return .notSpentByExecutor }
             guard matches(marker) else { return .notSpentByExecutor }
             let dispatched = try Self.dispatchedState(marker)
             if dispatched { return .alreadyConsumed }
             marker["dispatched"] = .bool(true)
             spends[id] = .object(marker)
-            try await DurableFiles.writeJSON(.object([
-                "schema": .string(Self.effectSpendSchema), "spends": .object(spends),
-            ]), to: path)
             return .verified
         }
     }
 
-    nonisolated static func loadSpends(
-        at path: URL, schema: String, actionField: String
-    ) throws -> [String: JSONValue] {
-        guard FileManager.default.fileExists(atPath: path.path) else { return [:] }
-        let data: Data
-        do {
-            data = try Data(contentsOf: path)
-        } catch {
-            throw ApprovalInboxError.unavailable(
-                underlying: "\(schema) spend store unreadable: \(error.localizedDescription)"
-            )
-        }
-        return try decodeSpends(data, schema: schema, actionField: actionField)
+    private nonisolated static func spends(at path: URL, schema: String, actionField: String) -> Kept<[String: JSONValue]> {
+        .at(path, empty: [:], form: KeptForm(
+            encode: { try JSONValue.object(["schema": .string(schema), "spends": .object($0)]).serializedData(pretty: true) },
+            decode: { try decodeSpends($0, schema: schema, actionField: actionField) }))
     }
 
     nonisolated static func dispatchedState(_ marker: [String: JSONValue]) throws -> Bool {
@@ -111,7 +87,7 @@ extension ApprovalInbox {
     }
 
     nonisolated static func decodeSpends(
-        _ data: Data, schema: String, actionField: String, validateDispatch: Bool = false
+        _ data: Data, schema: String, actionField: String
     ) throws -> [String: JSONValue] {
         guard !data.isEmpty else {
             throw ApprovalInboxError.malformedResponse("\(schema) spend store exists but is empty")
@@ -142,7 +118,6 @@ extension ApprovalInbox {
                     "\(schema) spend store contains a malformed marker"
                 )
             }
-            if validateDispatch { _ = try dispatchedState(marker) }
         }
         return spends
     }

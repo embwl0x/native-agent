@@ -5,7 +5,7 @@ import MacNerves
 import MindCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `AgentWorkspaceNavigation.swift` | `AgentWorkspaceNavigation`, `Session`: Resident item context, arrivals, undo receipts and door page |
+// Blueprint: | `AgentWorkspaceNavigation.swift` | `AgentWorkspaceNavigation`, `Session`: Resident item context, arrivals and door page |
 
 package actor AgentWorkspaceNavigation {
     package static let shared = AgentWorkspaceNavigation()
@@ -14,7 +14,6 @@ package actor AgentWorkspaceNavigation {
         var current: AgentWorkspaceLocation = .home
         var touched = Date()
         var operation: UUID?
-        var lastUndoReceipt: JSONValue?
         var lastDoorPage: String?
         var browserBookmark: AgentWorkspaceLocation?
         var browserBookmarks: [String: AgentWorkspaceLocation] = [:]
@@ -39,7 +38,7 @@ package actor AgentWorkspaceNavigation {
 
     private func session(key: String) throws -> Session {
         if sessions[key] == nil, sessions.count >= capacity {
-            guard let oldest = sessions.filter({ $0.value.operation == nil }).min(by: { $0.value.touched < $1.value.touched }) else {
+            guard let oldest = sessions.lazy.filter({ $0.value.operation == nil }).min(by: { $0.value.touched < $1.value.touched }) else {
                 throw AgentWorkspaceFailure(message: "Home is busy in every resident conversation. Nothing was evicted.")
             }
             sessions.removeValue(forKey: oldest.key)
@@ -47,10 +46,6 @@ package actor AgentWorkspaceNavigation {
             AgentScreen.itemPages.removeSession(oldest.key)
         }
         return sessions[key] ?? Session()
-    }
-
-    package func undoReceipt(dataRoot: URL, scope: String) -> JSONValue? {
-        sessions[dataRoot.standardizedFileURL.path + "\u{0}" + scope]?.lastUndoReceipt
     }
 
     package func issued(_ id: String, dataRoot: URL, scope: String) -> Bool {
@@ -70,29 +65,9 @@ package actor AgentWorkspaceNavigation {
         sessions[key] = session
     }
 
-    package func rememberUndo(_ receipt: JSONValue, dataRoot: URL, scope: String) throws {
-        let key = dataRoot.standardizedFileURL.path + "\u{0}" + scope
-        var session = try session(key: key)
-        session.lastUndoReceipt = receipt
-        session.touched = Date()
-        sessions[key] = session
-    }
-
-    package func clearUndo(_ receipt: JSONValue, dataRoot: URL, scope: String) {
-        let key = dataRoot.standardizedFileURL.path + "\u{0}" + scope
-        if sessions[key]?.lastUndoReceipt == receipt { sessions[key]?.lastUndoReceipt = nil }
-    }
-
     func end(key: String, operation: UUID) {
         guard sessions[key]?.operation == operation else { return }
         sessions[key]?.operation = nil
-    }
-
-    func claim(_ id: String, key: String) throws -> AgentWorkspaceAction {
-        if sessions[key]?.arrivals?.pending.contains(where: { $0.id == id }) == true {
-            return .openArrival(id)
-        }
-        throw AgentWorkspaceFailure(message: "This arrival is no longer available. Open app {} for current items.")
     }
 
     func current(key: String) -> AgentWorkspaceLocation { sessions[key]?.current ?? .home }
@@ -132,7 +107,7 @@ package actor AgentWorkspaceNavigation {
         sessions[key] = session
     }
 
-    func navigate(_ location: AgentWorkspaceLocation, key: String) throws {
+    func navigate(_ location: AgentWorkspaceLocation, key: String) {
         guard var session = sessions[key] else { return }
         session.current = location
         if case .record(let tool, _, _) = location, ["chat_conversations", "agent_read"].contains(tool) {

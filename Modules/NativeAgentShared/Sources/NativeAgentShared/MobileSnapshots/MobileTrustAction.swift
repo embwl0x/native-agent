@@ -15,18 +15,19 @@ public enum MobileTrustAction {
 
         public var summary: String {
             switch self {
-            case .safe: "Read files; change nothing on your side; no shell or git"
+            case .safe: "I can read files. I can’t edit, send or run commands."
             case .workMode: "Edit approved workspaces; ask before sends or changes on your side; Mac control, shell and git need Full Mac"
             case .builder: "Edit workspaces and ask before writing elsewhere; Mac control, shell and git need Full Mac"
-            case .fullMac: "Files anywhere, shell, system control, move or trash; deleting a contact, event or reminder still asks you"
+            case .fullMac: "Files anywhere, shell, system control, sending and deleting, without asking you first"
             }
         }
     }
 
     public static let fullMacMessage = """
-    I will be able to read and modify files anywhere, run shell commands, control the system, and move or trash files across app surfaces.
+    I will be able to read and modify files anywhere, run shell commands, control the system, and send things out, without asking you first.
 
-    Workspace actions run autonomously, and access outside workspaces is allowed. Pre-write backups stay on.
+    That includes what can't be undone: deleting files, contacts, events and reminders for good, erasing a disk, and resetting macOS privacy permissions. \
+    Pre-write backups stay on.
 
     Full Mac does not bypass macOS itself. Documents, Desktop, Downloads, and other protected folders still need their own approval \
     in System Settings → Privacy & Security → \

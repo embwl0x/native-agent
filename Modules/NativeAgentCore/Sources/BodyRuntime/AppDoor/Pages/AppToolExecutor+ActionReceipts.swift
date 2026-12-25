@@ -1,7 +1,6 @@
 import SenseCore
 import MacNerves
 import Foundation
-import Synchronization
 import PersistenceCore
 import NativeAgentCore
 import NativeAgentShared
@@ -18,82 +17,44 @@ extension AppToolExecutor {
                 surface: surface, root: root, turn: turn, execution: execution), action: action, args: args)
             return (result, result)
         }
-        if action.id == "turn.plan" {
-            let result = try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
-            let answer = Self.actionResult(result, action: action, args: args)
-            return (answer, answer)
-        }
         if action.isFold && !action.authored || action.id == "chat.list" {
             let result = Self.foldedResult(try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution),
                 guide: door.receipt["guide"],
                                           browser: action.tool.hasPrefix("browser."), tool: action.tool)
-            let folded = Self.actionResult(result, action: action, args: args)
+            var folded = Self.actionResult(result, action: action, args: args)
+            if action.id == "files.trash", execution.undoReceipt == nil,
+               let undo = UndoEndings.remember(&folded, action: action.id, session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText, root: root, turn: turn),
+               case .object(var fields) = folded {
+                fields["undo"] = undo
+                folded = .object(fields)
+            }
             guard returnsVersion, case .object(let fields) = folded else { return (folded, folded) }
             return (.object(await attachPageVersion(to: fields, scope: scope, surface: surface, turn: turn, execution: execution)), folded)
         }
         let snapshot = execution.notesSnapshot
         let watch = !read
         let notesBefore = if !watch { [(id: String, title: String)]?.none }
-            else if let held = snapshot?.notes { held } else { await doorNotes(turn: turn) }
+            else if let held = snapshot?.notes { held } else { await Self.doorNotes(root: root) }
         let knocksBefore: Result<Set<String>, Error> = watch ? await Self.acceptedKnocks(root: root) : .success([])
         let presentation: (result: JSONValue, projected: Bool)
         var ownerAnswer: JSONValue?
+        let ownerResult = action.authored ? try await doorPart(action, call: call, input: input, surface: surface, root: root, turn: turn,
+            execution: execution, observeOwnerResult: { ownerAnswer = $0 })
+            : try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
         if action.id == AppActions.pageShow.id {
-            let landed = Mutex<JSONValue?>(nil)
-            do {
-                presentation = try await CallBound.withinDoorLimit(deadlines: execution.deadlines) { deadlines in
-                    var execution = execution
-                    execution.deadlines = deadlines
-                    let ownerResult = try await self.runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
-                    landed.withLock { $0 = ownerResult }
-                    return await self.provePresentation(ownerResult, action: action, surface: surface, turn: turn, execution: execution)
-                }
-            } catch let ranOut as CallBound.RanOut {
-                if case .object(var fields)? = landed.withLock({ $0 }), case .object(var observation)? = fields.removeValue(forKey: "_page_observation") {
-                    fields["effects"] = .string("occurred")
-                    observation.removeValue(forKey: "matches")
-                    observation["reason"] = .string("The page landed; reading its content did not finish within the call's time.")
-                    presentation = (Self.projectWorld(.object(fields), action: action, observation: observation), true)
-                } else {
-                    guard let receipt = Self.endedDispatch(ranOut, name: action.id, tool: "app", input: input)?.objectValue else { throw ranOut }
-                    door.receipt.merge(receipt) { _, value in value }
-                    return (.object(door.receipt), .object(receipt))
-                }
-            } catch {
-                guard let receipt = Self.endedDispatch(error, name: action.id, tool: "app", input: input)?.objectValue else { throw error }
-                door.receipt.merge(receipt) { _, value in value }
-                return (.object(door.receipt), .object(receipt))
-            }
+            presentation = await provePresentation(ownerResult, action: action, surface: surface, turn: turn, execution: execution)
         } else {
-            let ownerResult = action.authored ? try await doorPart(action, call: call, input: input, surface: surface, root: root, turn: turn,
-                execution: execution, observeOwnerResult: { ownerAnswer = $0 })
-                : try await runFolded(action, input: call, surface: surface, turn: turn, execution: execution)
             presentation = (ownerResult, false)
         }
         var result = Self.actionResult(presentation.result, action: action, args: args)
-        let surfacesChanged = if case .object(let fields) = result, case .array(let surfaces)? = fields["surfaces_changed"] {
-            !surfaces.isEmpty
-        } else { false }
-        if execution.undoReceipt == nil, ["layout.write", "agent.recipe_write", "setting.set"].contains(action.id),
-           case .object(var fields) = result, fields["changed"] == .bool(true) || surfacesChanged, ChatToolOutcome.outputLooksSuccessful(result),
-           let session = turn.verifiedSessionID ?? input["__session_id"]?.scalarText, !session.isEmpty {
-            fields["action"] = .string(action.id)
-            do {
-                try await AgentWorkspaceNavigation.shared.rememberUndo(.object(fields), dataRoot: root, scope: session)
-                if fields["undo_unavailable"] == nil || fields["undo_unavailable"] == .null {
-                    door.receipt["undo"] = .object(["action": .string("undo")])
-                }
-            }
-            catch {
-                fields["undo_unavailable"] = .string(error.localizedDescription)
-                result = .object(fields)
-            }
+        if ["layout.write", "agent.recipe_write", "setting.set", "make.remove"].contains(action.id) {
+            let session = execution.undoReceipt == nil ? turn.verifiedSessionID ?? input["__session_id"]?.scalarText : nil
+            door.receipt["undo"] = UndoEndings.remember(&result, action: action.id, session: session, root: root, turn: turn)
         }
-        let notesAfter = watch ? await doorNotes(turn: turn) : nil
+        let notesAfter = watch ? await Self.doorNotes(root: root) : nil
         if watch { snapshot?.notes = notesAfter }
         let knocksAfter: Result<Set<String>, Error> = watch ? await Self.acceptedKnocks(root: root) : .success([])
-        let reply = ToolResult(Self.advisedRefusal(ChatToolOutcome.normalizedFailure(result, tool: action.tool),
-            action: action, args: args))
+        let reply = ToolResult(Self.advisedRefusal(ChatToolOutcome.normalizedFailure(result, tool: action.tool), action: action))
         result = reply.payload
         door.receipt["status"] = .string(ChatToolOutcome.statusWord(reply.payload, verdict: reply.outcome))
         if case .object(let fields) = result {
@@ -139,7 +100,9 @@ extension AppToolExecutor {
         var raised: JSONValue = .string("unreadable: the inbox did not read before and after")
         if let notesBefore, let notesAfter {
             let seen = Set(notesBefore.map(\.id))
-            raised = .array(notesAfter.filter { !seen.contains($0.id) }.map { .string("\($0.id): \($0.title)") })
+            let new = notesAfter.filter { !seen.contains($0.id) }
+            if !new.isEmpty { await WaitingList.at(root).refresh().face.mark(new.map(\.id), turn: turn, dataRoot: root) }
+            raised = .array(new.map { .string("\($0.id): \($0.title)") })
         }
         if case .object(let fields) = result, fields["execution"] == .string("not_run"), let own = fields["side_effects"] {
             door.receipt[ToolResult.receiptSideEffects] = own
@@ -221,24 +184,14 @@ extension AppToolExecutor {
         return projectWorld(.object(fields), action: action, observation: ["reason": .string(reason)], leftBehind: .null)
     }
 
-    static func proveFolded(_ result: JSONValue, tool: String, turn: Turn, execution: AppActionExecution) async -> JSONValue {
+    static func proveFolded(_ result: JSONValue, tool: String, surface: String, turn: Turn, execution: AppActionExecution) async -> JSONValue {
         guard case .object(var fields) = result else { return result }
-        let deskOps = fields.removeValue(forKey: "_desk_ops")
-        guard deskOps != nil || (tool == "act" && fields["detail"]?.objectValue?["foreground_readback"] != nil) else { return result }
+        guard let deskOps = fields.removeValue(forKey: "_desk_ops") else { return result }
         guard let id = ToolNameAliases.appAction(tool), let actions = try? AppActions.all,
               let action = AppActions.action(id, in: actions), action.tool == tool, action.proves != nil else { return .object(fields) }
-        if let deskOps {
-            var proofExecution = execution
-            proofExecution.handsBack = true
-            guard case .array(let ops) = deskOps,
-                  let observation = await deskObservation(ops, turn: turn, execution: proofExecution) else { return .object(fields) }
-            return projectWorld(.object(fields), action: action, observation: observation)
-        }
-        guard case .object(var detail)? = fields["detail"],
-              case .object(var observation)? = detail.removeValue(forKey: "foreground_readback") else { return result }
-        fields["detail"] = .object(detail)
-        let residue = observation.removeValue(forKey: "left_behind") ?? .null
-        return projectWorld(.object(fields), action: action, observation: observation, leftBehind: residue)
+        guard case .array(let ops) = deskOps,
+              let observation = await deskObservation(ops, receipt: &fields, surface: surface, turn: turn, execution: execution) else { return .object(fields) }
+        return projectWorld(.object(fields), action: action, observation: observation)
     }
 
     @MainActor
@@ -247,88 +200,114 @@ extension AppToolExecutor {
         guard case .object(var fields) = result,
               case .object(var observation)? = fields.removeValue(forKey: "_page_observation") else { return (result, false) }
         fields["effects"] = .string("occurred")
-        if let seen = observation["seen"]?.objectValue, let pageID = seen["page"]?.stringValue {
-            let item = seen["item"]?.stringValue ?? ""
-            let pageItem = pageID == "chat" ? "" : item
-            var input: [String: JSONValue] = ["page": .string(pageID)]
-            if !pageItem.isEmpty { input["item"] = .string(pageItem) }
-            observation["next_read"] = .object(input)
-            if observation["matches"] == .bool(true) {
-                observation.removeValue(forKey: "matches")
-                guard let page = await doorPage(pageID).page else {
-                    observation["reason"] = .string("The mounted page has no available door read.")
-                    return (Self.projectWorld(.object(fields), action: action, observation: observation), true)
+        let landed = JSONValue.object(fields)
+        func projected(_ evidence: [String: JSONValue]) -> (JSONValue, Bool) {
+            (Self.projectWorld(landed, action: action, observation: evidence), true)
+        }
+        guard let seen = observation["seen"]?.objectValue, let pageID = seen["page"]?.stringValue else { return projected(observation) }
+        let item = seen["item"]?.stringValue ?? ""
+        var input: [String: JSONValue] = ["page": .string(pageID)]
+        if pageID != "chat", !item.isEmpty { input["item"] = .string(item) }
+        observation["next_read"] = .object(input)
+        guard observation["matches"] == .bool(true) else { return projected(observation) }
+        if item.isEmpty {
+            observation["readback"] = .object(input)
+            return projected(observation)
+        }
+        observation["matches"] = nil
+        do {
+            guard let host = quietHost() else { throw FaceWireError.disconnected }
+            if pageID == "chat" {
+                let engine = NativeAgentEngine.forRoot(host.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+                guard let session = try await engine.transcripts.readSessionIdentity(item) else {
+                    observation["reason"] = .string("I couldn't find the mounted conversation in the conversation index.")
+                    return projected(observation)
                 }
+                let conversation: JSONValue = .object(["id": .string(session.id), "title": .string(session.title)])
+                observation["readback"] = .object(["page": .string(pageID), "item": .string(session.id), "conversation": conversation])
+                observation["matches"] = .bool(session.id == item)
+                return projected(observation)
+            }
+            guard let page = await doorPage(pageID).page else {
+                observation["reason"] = .string("The mounted page has no available door read.")
+                return projected(observation)
+            }
+            let document: DocumentSubject? = if pageID == "memories" {
+                switch MemoriesFaceTarget(row: item) {
+                case .memory(let id)?: .memory(id: id, rejected: false)
+                case .rejected(let id)?: .memory(id: id, rejected: true)
+                case .proposal(let id)?: .proposal(id)
+                default: nil
+                }
+            } else { nil }
+            let read: JSONValue
+            if let document {
+                let text = try await host.readDocument(document, surface: surface)
+                read = .object(["status": .string("ok"), "page": .string(pageID), "item": .string(item), "content": .string(text)])
+            } else {
                 var reading = execution
                 reading.handsBack = true
-                do {
-                    let document: DocumentSubject? = if pageID == "memories" {
-                        switch MemoriesFaceTarget(row: item) {
-                        case .memory(let id)?: .memory(id: id, rejected: false)
-                        case .rejected(let id)?: .memory(id: id, rejected: true)
-                        default: nil
-                        }
-                    } else { nil }
-                    let read: JSONValue
-                    if let document {
-                        guard let host = quietHost() else {
-                            observation["reason"] = .string("The mounted Memory document has no available owner read.")
-                            return (Self.projectWorld(.object(fields), action: action, observation: observation), true)
-                        }
-                        let text = try await host.readDocument(document, surface: surface)
-                        read = .object(["status": .string("ok"), "page": .string(pageID), "item": .string(item), "content": .string(text)])
-                    } else {
-                        read = try await doorRead(page: page, item: pageItem, surface: surface, turn: turn, execution: reading)
-                    }
-                    let reply = ToolResult(read)
-                    let evidence = read.objectValue
-                    let resolved = pageItem.isEmpty ? pageID : pageID + "/" + pageItem
-                    if reply.outcome == .succeeded, reply.hasReadEvidence(completeOnly: true), let evidence,
-                       let readPage = evidence["page"]?.stringValue, !readPage.isEmpty,
-                       ["content", "settings", "guide"].contains(where: { key in
-                           evidence[key] != nil && evidence[key] != .null
-                       }) {
-                        var readback = evidence.filter { ["page", "item", "resolved"].contains($0.key) }
-                        if pageID == "chat", let conversation = evidence["content"]?.arrayValue?.first(where: {
-                            $0.objectValue?["conversation"] != nil
-                        })?.objectValue?["conversation"] {
-                            readback["conversation"] = conversation
-                            readback["item"] = conversation.objectValue?["id"]
-                        }
-                        observation["readback"] = .object(readback)
-                        if readPage != pageID || evidence["resolved"]?.stringValue.map({ !$0.isEmpty && $0 != resolved }) == true {
-                            observation["matches"] = .bool(false)
-                        } else if item.isEmpty {
-                            observation["matches"] = .bool(true)
-                        } else if let readItem = readback["item"]?.stringValue, !readItem.isEmpty {
-                            observation["matches"] = .bool(readItem == item)
-                        } else {
-                            observation["reason"] = .string("The page read did not identify the mounted item.")
-                        }
-                    } else {
-                        let issue = evidence?["content"]?.arrayValue?.first(where: {
-                            let part = ToolResult($0)
-                            return part.carriesFailureEvidence || part.said("partial")
-                        })
-                        observation["reason"] = .string(ChatToolOutcome.explanation(read) ?? issue.flatMap(ChatToolOutcome.explanation)
-                            ?? "The page read did not confirm the complete mounted destination.")
-                    }
-                } catch {
-                    observation["reason"] = .string(error.localizedDescription)
-                }
+                read = try await doorRead(page: page, item: item, surface: surface, turn: turn, execution: reading)
             }
+            let reply = ToolResult(read)
+            let evidence = read.objectValue
+            let resolved = pageID + "/" + item
+            if reply.outcome == .succeeded, reply.hasReadEvidence(completeOnly: true), let evidence,
+               let readPage = evidence["page"]?.stringValue, !readPage.isEmpty,
+               ["content", "settings", "guide"].contains(where: { key in
+                   evidence[key] != nil && evidence[key] != .null
+               }) {
+                let readback = evidence.filter { ["page", "item", "resolved"].contains($0.key) }
+                observation["readback"] = .object(readback)
+                if readPage != pageID || evidence["resolved"]?.stringValue.map({ !$0.isEmpty && $0 != resolved }) == true {
+                    observation["matches"] = .bool(false)
+                } else if let readItem = readback["item"]?.stringValue, !readItem.isEmpty {
+                    observation["matches"] = .bool(readItem == item)
+                } else {
+                    observation["reason"] = .string("The page read did not identify the mounted item.")
+                }
+            } else {
+                let issue = evidence?["content"]?.arrayValue?.first(where: {
+                    let part = ToolResult($0)
+                    return part.carriesFailureEvidence || part.said("partial")
+                })
+                observation["reason"] = .string(ChatToolOutcome.explanation(read) ?? issue.flatMap(ChatToolOutcome.explanation)
+                    ?? "The page read did not confirm the complete mounted destination.")
+            }
+        } catch {
+            observation["reason"] = .string(error.localizedDescription)
         }
-        return (Self.projectWorld(.object(fields), action: action, observation: observation), true)
+        return projected(observation)
     }
 
     private static let deskReadOps: Set<String> = ["close_item", "set_status", "set_blocked_on", "append_note", "work_log"]
 
-    private static func deskObservation(_ ops: [JSONValue], turn: Turn, execution: AppActionExecution) async -> [String: JSONValue]? {
+    private static func deskObservation(_ ops: [JSONValue], receipt: inout [String: JSONValue],
+                                        surface: String, turn: Turn, execution: AppActionExecution) async -> [String: JSONValue]? {
         guard ops.contains(where: { deskReadOps.contains($0.objectValue?["op"]?.stringValue ?? "") }) else { return nil }
         var rows: [JSONValue] = []
         var matches = true
         var gaps: [String] = []
-        var reads: [String: JSONValue] = [:]
+        var invocation = execution.invocation
+        guard let door = invocation[AdmittingDoor.self] else { return ["reason": .string("The admitted Desk reader is unavailable.")] }
+        invocation[BoundDoorAction.self] = nil
+        invocation[ActionDescriptor.Bound.self] = nil
+        invocation[ChatToolDispatchTracer.CheckedRisk.self] = nil
+        let work = ChatTurnWork(handsBack: true, admissionOnly: true, toolInvocation: invocation)
+        var allowed = Set<String>()
+        for handle in Set(ops.compactMap({ $0.objectValue?["handle"]?.stringValue })) {
+            do {
+                let check = try await door.dispatchNormalized(tool: "desk_read", input: ["handle": .string(handle)],
+                                                              surface: surface, turn: turn, work: work)
+                if check.objectValue?["status"] == .string("admitted") { allowed.insert(handle) }
+                else { gaps.append(ChatToolOutcome.explanation(check) ?? "I could not read the Desk record for " + handle + ".") }
+            } catch { gaps.append(error.localizedDescription) }
+        }
+        guard !allowed.isEmpty else { return ["reason": .string(gaps.isEmpty ? "No committed Desk handle." : gaps.joined(separator: " "))] }
+        let state: DeskState
+        do { state = try await DeskStore(dataRoot: door.dataRoot).liveState() }
+        catch { return ["reason": .string(error.localizedDescription)] }
+        let records = state.items.filter { allowed.contains($0.handle) }
         for op in ops {
             guard let fields = op.objectValue, let handle = fields["handle"]?.stringValue, let id = fields["opId"] else {
                 gaps.append("The Desk returned an incomplete committed operation identity.")
@@ -336,40 +315,41 @@ extension AppToolExecutor {
             }
             var row: [String: JSONValue] = ["handle": .string(handle), "op_id": id]
             do {
-                let result: JSONValue
-                if let held = reads[handle] { result = held } else {
-                    guard let perform = execution.perform else {
-                        gaps.append("The admitted Desk reader is unavailable for " + handle + ".")
-                        rows.append(.object(row))
-                        continue
-                    }
-                    result = ToolResult.stepAnswer(try await perform("desk_read", ["handle": .string(handle)], turn, execution))
-                    reads[handle] = result
-                }
-                guard ToolResult(result).hasReadEvidence(), let record = result.objectValue?["record"]?.objectValue,
-                      record["handle"] == .string(handle), record["stored_status"]?.stringValue != nil else {
-                    gaps.append(ChatToolOutcome.explanation(result) ?? "The Desk did not return the exact record for " + handle + ".")
+                guard let item = records.first(where: { $0.handle == handle }) else {
+                    if allowed.contains(handle) { gaps.append("I could not read the exact Desk record for " + handle + ".") }
                     rows.append(.object(row))
                     continue
                 }
-                let expected: [String: JSONValue]
+                if receipt["handle"] == .string(handle), receipt["alias"] == nil,
+                   fields["op"] == .string("close_item") || receipt["note_at"] != nil {
+                    receipt["alias"] = .string(item.alias)
+                    receipt["project"] = .string(item.project)
+                }
+                let expected: [String: JSONValue], seen: [String: JSONValue]
+                let status = JSONValue.string(item.status.rawValue)
                 switch fields["op"]?.stringValue {
-                case "close_item": expected = ["stored_status": fields["status"] ?? .null]
-                case "set_status": expected = ["stored_status": fields["status"] ?? .null, "waiting_on": fields["waitingOn"] ?? .null]
-                case "add_ref" where fields["step_ref"] != nil: expected = ["step_ref": fields["step_ref"] ?? .null]
-                case "set_blocked_on": expected = ["blocked_on": fields["blockedOn"] ?? .null]
+                case "close_item":
+                    expected = ["stored_status": fields["status"] ?? .null]
+                    seen = ["stored_status": status]
+                case "set_status":
+                    expected = ["stored_status": fields["status"] ?? .null, "waiting_on": fields["waitingOn"] ?? .null]
+                    seen = ["stored_status": status, "waiting_on": item.waitingOn.map(JSONValue.string) ?? .null]
+                case "add_ref" where fields["step_ref"] != nil:
+                    expected = ["step_ref": fields["step_ref"] ?? .null]
+                    let step = item.currentRefs.last { $0.kind.token == "step" }
+                    seen = ["step_ref": step.map { .string($0.refId) } ?? .null]
+                case "set_blocked_on":
+                    expected = ["blocked_on": fields["blockedOn"] ?? .null]
+                    seen = ["blocked_on": .array(item.blockedOn.map(JSONValue.string))]
                 case "append_note", "work_log":
-                    let text = (fields["text"] ?? fields["receipt"])?.stringValue
-                    let stamped = (result.objectValue?["notes"]?.arrayValue ?? []).compactMap(\.objectValue).filter {
-                        $0["timestamp"] == fields["ts"]
+                    guard let text = (fields["text"] ?? fields["receipt"])?.stringValue, let stamp = fields["ts"]?.stringValue else {
+                        gaps.append("The committed Desk note has no words or timestamp.")
+                        rows.append(.object(row))
+                        continue
                     }
-                    let held = stamped.contains { $0["text"]?.stringValue == text && $0["truncated"] != .bool(true) }
+                    let held = item.notes.contains { $0.ts == stamp && $0.text == text }
                     row["seen"] = .object(["handle": .string(handle), "note": .bool(held)])
-                    if text == nil || fields["ts"] == nil { gaps.append("The Desk returned the note operation without its words.") }
-                    else if !held, stamped.contains(where: { $0["truncated"] == .bool(true) })
-                                || result.objectValue?["notes_has_more"] == .bool(true) {
-                        gaps.append("The Desk read clips this note or holds more notes than it returned, so the note is not established.")
-                    } else if !held { matches = false }
+                    if !held { matches = false }
                     rows.append(.object(row))
                     continue
                 default:
@@ -377,14 +357,9 @@ extension AppToolExecutor {
                     rows.append(.object(row))
                     continue
                 }
-                let seen = Dictionary(uniqueKeysWithValues: expected.keys.map { ($0, record[$0] ?? .null) })
                 row["expected"] = .object(expected)
                 row["seen"] = .object(seen)
-                if expected["blocked_on"] != nil, record["blocked_on"]?.arrayValue == nil {
-                    gaps.append("The exact Desk read did not include its blocker list.")
-                } else if let waiting = expected["waiting_on"], ToolDispatcher.boundedWorkContextValue(waiting) != waiting {
-                    gaps.append("The Desk read clips a waiting party of this length.")
-                } else if expected != seen {
+                if expected != seen {
                     let released = try await settledDeskBlockers(expected: expected, seen: seen, turn: turn)
                     if released.isEmpty { matches = false }
                     else { row["settled"] = .array(released.map(JSONValue.string)) }
@@ -420,13 +395,9 @@ extension AppToolExecutor {
     }
 
     static func actionResult(_ result: JSONValue, action: AppAction, args: [String: JSONValue]) -> JSONValue {
-        let result = advisedRefusal(result, action: action, args: args)
+        let result = advisedRefusal(result, action: action)
         let reply = ToolResult(result)
         var fields: [String: JSONValue] = if case .object(let fields) = reply.payload { fields } else { ["result": reply.payload] }
-        if action.id == "ability.enable", fields["next_call"] == nil, ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome),
-           !ChatToolOutcome.isWaitingApproval(reply.payload), !reply.isWaitingInteraction, let run = fields["run"]?.scalarText {
-            fields["next_call"] = .object(["tool": .string("app"), "input": .object(["action": .string(run), "args": .object([:])])])
-        }
         fields.merge(action.effectFields(args: args, result: fields)) { _, value in value }
         let status = JSONValue.trimmedScalarTextOrEmpty(fields["status"])
         let notRun = fields["not_run_status"] != nil || status == "not_run" || ChatToolOutcome.neverRan(result)
@@ -457,7 +428,7 @@ extension AppToolExecutor {
         fields["outcome"] = .string("unmet")
         return .object(fields)
     }
-    static func advisedRefusal(_ result: JSONValue, action: AppAction, args: [String: JSONValue]) -> JSONValue {
+    static func advisedRefusal(_ result: JSONValue, action: AppAction) -> JSONValue {
         let reply = ToolResult(result)
         guard !ChatToolOutcome.outputLooksSuccessful(reply.payload, verdict: reply.outcome),
               case .object(var fields) = reply.payload else { return result }
@@ -467,18 +438,6 @@ extension AppToolExecutor {
         if fields["try_instead"] == nil, let call = ownedNext?.objectValue, call["tool"] == .string("app"),
            let input = call["input"]?.objectValue, input["action"] == .string(action.id) {
             fields["try_instead"] = .object(input)
-        }
-        if fields["try_instead"] == nil, action.id == "ability.save" { fields["try_instead"] = .null }
-        let code = JSONValue.trimmedScalarTextOrEmpty(fields["failure_code"] ?? fields["reason"])
-        if fields["try_instead"] == nil,
-           fields["argument_path"]?.stringValue != nil || reply.remedy?.objectValue?["kind"] == .string("correct_arguments")
-                || ["unknown_arg", "bad_input", "invalid_args", "invalid_arguments", "invalid_input"].contains(code) {
-            do {
-                let contract = try AppActions.discovery(action).objectValue ?? [:]
-                fields["try_instead"] = AppActions.callAdvice(action, input: ["args": .object(args)], discovery: contract, requiresChange: true)
-            } catch {
-                fields["schema_failure"] = ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none)
-            }
         }
         if fields["next_call"] == nil {
             if let ownedNext { fields["next_call"] = ownedNext }
@@ -538,15 +497,8 @@ extension AppToolExecutor {
                 next: ["page": .string("inbox")], effects: .unknown)
         }
     }
-    @MainActor
-    private func doorNotes(turn: Turn) async -> [(id: String, title: String)]? {
-        guard let host = quietHost(),
-              case .object(let list) = await host.inbox(verb: "list", input: [
-                "filter": .string("all"), "limit": .int(200),
-              ], turn: turn), case .array(let notes)? = list["notes"] else { return nil }
-        return notes.compactMap { note in
-            guard case .object(let row) = note, case .string(let id)? = row["id"] else { return nil }
-            return (id, JSONValue.trimmedScalarTextOrEmpty(row["title"]))
-        }
+
+    private static func doorNotes(root: URL) async -> [(id: String, title: String)]? {
+        (try? await ForPerson.at(root).inbox())?.map { ($0.id, $0.title) }
     }
 }

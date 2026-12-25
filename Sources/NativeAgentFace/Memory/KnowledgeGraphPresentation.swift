@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `KnowledgeGraphPresentation.swift` | Local graph view and recency choices; canvas edge drawing identity |
+// Blueprint: | `KnowledgeGraphPresentation.swift` | Local graph view and recency choices and the kinds a user can narrow to |
 
 enum KGViewMode: String, CaseIterable, Identifiable {
     case list = "List", graph = "Graph"
@@ -28,10 +28,4 @@ enum KGTimeWindow: String, CaseIterable, Identifiable {
 
 enum KnowledgeGraphFilterCatalog {
     static let selectableKinds = ["person", "organization", "project", "concept", "place", "event", "tool", "fact"]
-}
-
-extension FaceGraphEdge {
-    var drawingID: String {
-        [from, to, kind].map { "\($0.utf8.count):\($0)" }.joined()
-    }
 }

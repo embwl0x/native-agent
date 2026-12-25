@@ -93,6 +93,22 @@ if [[ "$REPOSITORY" =~ / && "$HEAD" =~ ^[0-9a-f]{40}$ ]]; then
     || note_failure "commit $HEAD is not present in $REPOSITORY; publish source before the binary release."
 fi
 
+# The patch is made from the exact image the previous version's users installed.
+PREVIOUS_DMG="${NATIVEAGENT_SPARKLE_PREVIOUS_DMG:-}"
+if [[ "$REPOSITORY" =~ / ]]; then
+  if ! PREVIOUS_RELEASE="$(gh api "repos/$REPOSITORY/releases?per_page=100" --jq \
+      "[.[] | select((.draft or .prerelease or .tag_name == \"v$VERSION\") | not)
+        | .assets[] | select(.name | endswith(\".dmg\"))][0] // empty | .name + \" \" + .digest" 2>/dev/null)"; then
+    note_failure "could not read the published releases of $REPOSITORY."
+  elif [[ -n "$PREVIOUS_RELEASE" ]]; then
+    if [[ ! -r "$PREVIOUS_DMG" ]]; then
+      note_failure "set NATIVEAGENT_SPARKLE_PREVIOUS_DMG to a local copy of ${PREVIOUS_RELEASE%% *}, the image the update patch starts from."
+    elif [[ "sha256:$(shasum -a 256 "$PREVIOUS_DMG" | awk '{print $1}')" != "${PREVIOUS_RELEASE##* }" ]]; then
+      note_failure "$PREVIOUS_DMG is not the published ${PREVIOUS_RELEASE%% *}."
+    fi
+  fi
+fi
+
 SPARKLE_PRIVATE_KEY="${NATIVEAGENT_SPARKLE_ED_PRIV_KEY:-$HOME/.config/nativeagent/sparkle_ed_priv.key}"
 if [[ ! -r "$SPARKLE_PRIVATE_KEY" ]]; then
   note_failure "Sparkle private key is missing; run ./script/sparkle_keygen.sh once."

@@ -5,17 +5,17 @@
  "answers":{
  "notes.search":{
   "description":"Find Apple Notes by text, exact title or id, or list recent notes. Continue a truncated body by id and next_body_offset. Requires Notes Read.",
-  "class":"read","irreversible":false,"screen":false,"args":{"type":"object","properties":{
+  "class":"read","irreversible":false,"screen":false,"returns": {"notes": [{"id": "str", "title": "str", "body?": "str", "body_preview?": "str", "modified_at?": "str", "modified_at_unknown?": "str", "folder": "str", "body_offset": "int", "body_total": "int", "title_line_elided": "bool", "truncated": "bool", "next_body_offset?": "int"}], "count": "int", "total": "int", "notes_total": "int", "total_is_complete": "bool", "gaps": ["str"], "message?": "str", "source": "str", "access": "any"}, "args":{"type":"object","properties":{
    "query":{"type":"string","description":"Words to find in titles or text; blank lists recent notes."},
    "title":{"type":"string","description":"Exact note title: returns a body page."},
-   "id":{"type":"string","description":"A note's id from an earlier result: returns a body page of that exact note."},
+   "id":{"thing":"note","description":"A note, or its id: returns a body page of it.","anyOf":[{"type":"string"},{"type":"object","required":["id"],"properties":{"id":{}}}]},
    "folder":{"type":"string","description":"Search only the visible folder with this name. The name must identify one folder across accounts."},
    "body_offset":{"type":"integer","description":"UTF-16 offset from next_body_offset; requires the same note id. Omit to read from the start."},
    "limit":{"type":"integer","description":"Maximum notes to return (1-50, default 10)."}},"required":[],"additionalProperties":false}},
- "notes.create":{"description":"Create a new Apple Note with title + body, optionally in a named folder. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"title":{"type":"string","description":"Note title (required)."},"body":{"type":"string","description":"Note body content (required)."},"folder":{"type":"string","description":"Optional folder name; omitted, the note goes to the default account's default folder (the first account's when Notes' default account is turned off). A named folder that does not exist is an error listing the folders that do — it is never silently swapped for the default; make it with notes.folder_create."}},"required":["title","body"],"additionalProperties":false}},
- "notes.update":{"description":"Update one Apple Note by id from notes.search or a unique exact title. Supply body, append, new_title or clear_fields:[\"body\"]. Clearing empties the body and cannot be combined with body/append. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"id":{"type":"string","description":"The note's id from notes.search; use it when two notes share a title."},"title":{"type":"string","description":"Exact title of the note to update (as notes.search shows it)."},"body":{"type":"string","description":"Replace the note's text under its title; the title stays unless new_title is given."},"append":{"type":"string","description":"Add this as a new line at the end of the note."},"new_title":{"type":"string","description":"Rename the note to this title."},"clear_fields":{"type":"array","items":{"type":"string","enum":["body"]},"description":"[\"body\"] is a valid update by itself; empties the body. Cannot combine with body or append."}},"required":[],"additionalProperties":false}},
- "notes.delete":{"description":"Delete one Apple Note by id or an exact title only one note has. Moves it to Recently Deleted, where it can be restored; returns that reversible outcome. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"id":{"type":"string","description":"The note's id from notes.search; use it when two notes share a title."},"title":{"type":"string","description":"Exact title of the note to delete; duplicate titles refuse without changing anything."}},"required":[],"additionalProperties":false,"allOf":[{"anyOf":[{"required":["id"]},{"required":["title"]}]}]}},
- "notes.folder_create":{"description":"Make a Notes folder by name in the default Notes account; a folder already named that in that account is returned, not doubled. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"args":{"type":"object","properties":{"name":{"type":"string","description":"The new folder's name (required)."}},"required":["name"],"additionalProperties":false}}},
+ "notes.create":{"description":"Create a new Apple Note with title + body, optionally in a named folder. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"returns": {"id": "str", "title": "str", "action": "str", "account?": "str"}, "args":{"type":"object","properties":{"title":{"type":"string","description":"Note title (required)."},"body":{"type":"string","description":"Note body content (required)."},"folder":{"type":"string","description":"Optional folder name; omitted, the note goes to the default account's default folder (the first account's when Notes' default account is turned off). A named folder that does not exist is an error listing the folders that do — it is never silently swapped for the default; make it with notes.folder_create."}},"required":["title","body"],"additionalProperties":false}},
+ "notes.update":{"description":"Update one Apple Note by id from notes.search or a unique exact title. Supply body, append, new_title or clear_fields:[\"body\"]. Clearing empties the body and cannot be combined with body/append. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"returns": {"id": "str", "title?": "str", "action": "str", "modified_at?": "str", "message?": "str", "readback?": "any", "recovery?": "str"}, "args":{"type":"object","properties":{"id":{"thing":"note","description":"The note, or its id; use it when two notes share a title.","anyOf":[{"type":"string"},{"type":"object","required":["id"],"properties":{"id":{}}}]},"title":{"type":"string","description":"Exact title of the note to update (as notes.search shows it)."},"body":{"type":"string","description":"Replace the note's text under its title; the title stays unless new_title is given."},"append":{"type":"string","description":"Add this as a new line at the end of the note."},"new_title":{"type":"string","description":"Rename the note to this title."},"clear_fields":{"type":"array","items":{"type":"string","enum":["body"]},"description":"[\"body\"] is a valid update by itself; empties the body. Cannot combine with body or append."}},"required":[],"additionalProperties":false}},
+ "notes.delete":{"description":"Delete one Apple Note by id or an exact title only one note has. Moves it to Recently Deleted, where it can be restored; returns that reversible outcome. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"returns": {"id": "str", "title?": "str", "action": "str", "recovery": "str"}, "args":{"type":"object","properties":{"id":{"thing":"note","description":"The note, or its id; use it when two notes share a title.","anyOf":[{"type":"string"},{"type":"object","required":["id"],"properties":{"id":{}}}]},"title":{"type":"string","description":"Exact title of the note to delete; duplicate titles refuse without changing anything."}},"required":[],"additionalProperties":false,"allOf":[{"anyOf":[{"required":["id"]},{"required":["title"]}]}]}},
+ "notes.folder_create":{"description":"Make a Notes folder by name in the default Notes account; a folder already named that in that account is returned, not doubled. Requires Notes → Write permission (off by default).","class":"write","irreversible":false,"screen":false,"returns": {"id": "str", "name": "str", "action": "str", "account": "str"}, "args":{"type":"object","properties":{"name":{"type":"string","description":"The new folder's name (required)."}},"required":["name"],"additionalProperties":false}}},
  "record":{"description":"Apple Notes: find, read, create, update and delete notes, and make folders, through the app's own scripting, with named read gaps and recovery wording for every refusal.","actions":[]}}
 */
 const NOTES = "com.apple.Notes";
@@ -118,10 +118,10 @@ function pageOf(body, name, offset, previewChars) {
     }
     let end = start + Math.min(total - start, previewChars);
     if (end > start) {
-        const edges = [0];
-        for (const part of new Intl.Segmenter("en", {granularity:"grapheme"}).segment(body)) edges.push(part.index + part.segment.length);
-        start = edges.reduce((best, edge) => edge <= start ? edge : best, 0);
-        end = edges.find(edge => edge >= end);
+        const segments = new Intl.Segmenter("en", {granularity:"grapheme"}).segment(body);
+        start = segments.containing(start).index;
+        const last = segments.containing(end - 1);
+        end = last.index + last.segment.length;
     }
     return {start, end, total, elided};
 }
@@ -277,7 +277,7 @@ function read(selection, limit, whole, offset, folder) {
         let modifiedAt = null, dateUnknown;
         try { modifiedAt = appleDate(modified); }
         catch (error) { dateUnknown = error.message; }
-        const note = {name, [wide ? "body" : "body_preview"]:body.slice(page.start, page.end), modified_at:modifiedAt, folder, id,
+        const note = {title:name, [wide ? "body" : "body_preview"]:body.slice(page.start, page.end), modified_at:modifiedAt, folder, id,
             body_offset:page.start, body_total:page.total, title_line_elided:page.elided, truncated:page.end < page.total};
         if (dateUnknown !== undefined) note.modified_at_unknown = dateUnknown;
         if (page.end < page.total) note.next_body_offset = page.end;
@@ -492,13 +492,15 @@ end if`, false);
     return result;
 }
 
+const own = answer => Object.assign({}, answer, {whose: []});
+
 function run(input) {
     try {
         if (input.verb === "notes.search") return search(input);
-        if (input.verb === "notes.create") return create(input);
-        if (input.verb === "notes.update") return modify(input, false);
-        if (input.verb === "notes.delete") return modify(input, true);
-        if (input.verb === "notes.folder_create") return createFolder(input);
+        if (input.verb === "notes.create") return own(create(input));
+        if (input.verb === "notes.update") return own(modify(input, false));
+        if (input.verb === "notes.delete") return own(modify(input, true));
+        if (input.verb === "notes.folder_create") return own(createFolder(input));
     } catch (error) { return appFailure(error); }
     throw new Error("native-notes answers notes.search, notes.create, notes.update, notes.delete and notes.folder_create.");
 }

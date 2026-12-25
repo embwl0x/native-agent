@@ -1,19 +1,29 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `LLMMessageStreamEvent+Collection.swift` | Whole-reply collection and stream settlement |
+// Blueprint: | `LLMMessageStreamEvent+Collection.swift` | Whole-reply collection, asked until it is answered, and stream settlement |
 
 extension LLMMessageStreamEvent {
+    var producesOutput: Bool {
+        switch self {
+        case .textDelta(let text): !text.isEmpty
+        case .toolCall: true
+        case .callInput, .reasoning, .keepAlive, .toolBoundary, .replyTextSettled, .reasoningRefused: false
+        }
+    }
+
     public static func reply(
         collecting events: @escaping @Sendable (LLMCall) -> AsyncThrowingStream<LLMMessageStreamEvent, Error>,
         using recorder: LLMCallTraceRecorder, call: LLMCall
     ) async throws -> String {
-        let work = ProviderReplyWork()
-        var ownedCall = call
-        ownedCall.replyWork = work
-        let held = ownedCall
-        return try await work.reply {
-            if work.isStopped { throw CancellationError() }
-            return try await collect(events(held), using: recorder, work: work, call: held)
+        try await call.answered { call in
+            let work = ProviderReplyWork()
+            var ownedCall = call
+            ownedCall.replyWork = work
+            let held = ownedCall
+            return try await work.reply {
+                if work.isStopped { throw CancellationError() }
+                return try await collect(events(held), using: recorder, work: work, call: held)
+            }
         }
     }
 
@@ -40,7 +50,7 @@ extension LLMMessageStreamEvent {
                     markers.removeAll()
                     throw LLMError.outputLengthLimit(partial: text)
                 case .toolBoundary(.refusal): refused = true
-                case .keepAlive, .callInput, .replyTextSettled, .toolBoundary: break
+                case .keepAlive, .callInput, .replyTextSettled, .toolBoundary, .reasoning, .reasoningRefused: break
                 }
             }
             await work.join()

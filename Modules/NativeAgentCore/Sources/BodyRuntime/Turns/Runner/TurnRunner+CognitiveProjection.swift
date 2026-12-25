@@ -13,9 +13,16 @@ extension TurnRunner {
         userMessage: String,
         sessionId: String,
         fromUser: Bool,
+        reminders: @escaping CognitiveReminderRead.Reader,
         turn: Turn
     ) async throws -> (request: CognitiveCapsuleRequest, projection: CognitionAtTurn)? {
         guard let cognitiveRuntime else { return nil }
+        let speaker: String?
+        if let author = turn.afterTurnOrigin?.attribution ?? turn.messageAttribution {
+            speaker = author.speaker == .unknown ? nil : CognitiveCareProvenance.personKey(author.speakerKey)
+        } else {
+            speaker = fromUser ? CognitiveCare.ownerKey : Self.cognitivePeerSpeaker(sessionId: sessionId, dataRoot: dataRoot, turn: turn)
+        }
         let request = CognitiveCapsuleRequest(
             surface: surface,
             userMessage: turn.queryUserMessage ?? userMessage,
@@ -24,10 +31,12 @@ extension TurnRunner {
             maximumCharacters: try ContextBudgetPolicy.resolve(turn: turn).capsuleChars,
             turnKind: Self.cognitiveMessageTurnKind(),
             fromUser: fromUser,
-            previousUserTurnAt: fromUser ? UserTurnStamp.previous(dataRoot: dataRoot) : nil,
-            speaker: fromUser ? CognitiveCare.ownerKey : Self.cognitivePeerSpeaker(sessionId: sessionId, dataRoot: dataRoot, turn: turn)
+            previousUserTurnAt: fromUser ? UserTurnStamp.visit(turn)?.previous : nil,
+            speaker: speaker
         )
-        return (request, await cognitiveRuntime.prepareTurnProjection(request, turn: turn))
+        var projectionTurn = turn
+        projectionTurn[CognitiveReminderRead.self] = reminders
+        return (request, await cognitiveRuntime.prepareTurnProjection(request, turn: projectionTurn))
     }
 
     static func contextByAppendingCognitiveCapsule(
@@ -44,6 +53,7 @@ extension TurnRunner {
         projectedContext.innerStream.append(runtimeContext)
         projectedContext.cognitiveRuntimeContext = runtimeContext
         projectedContext.cognitiveFeelingFrame = projection?.capsule?.feelingFrame
+        projectedContext.cognitiveReminder = projection?.capsulePresentationCommit?.reminder
         return projectedContext
     }
 

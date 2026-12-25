@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `TelegramUpdateInbox+Repair.swift` | Preserve damaged claims and rebuild admission without replaying uncertain updates |
+// Blueprint: | `TelegramUpdateInbox+Repair.swift` | Say which claim or index an inbox cannot read; preserve damaged claims and rebuild admission without replaying uncertain updates |
 
 extension TelegramUpdateInbox {
     public static func repair(dataRoot: URL, inbox: String) async throws -> JSONValue {
@@ -15,26 +15,23 @@ extension TelegramUpdateInbox {
         }
         let store = Self(directory: directory, dataRoot: dataRoot)
         do {
-            let receipt = try await DurableFiles.withFileLock(store.indexPath) {
+            return try await DurableFiles.withFileLock(store.indexPath) {
                 try await store.repairClaimsLocked()
             }
-            await settle {
-                await RepairOwed.settle(dataRoot, operation: store.repairOperation,
-                    evidence: .init(source: directory.path, id: UUID().uuidString)).value
-            }
-            return .object(receipt.merging(["inbox": .string(inbox)]) { old, _ in old })
         } catch is CancellationError { throw CancellationError() }
         catch let refusal as ToolFailureError { throw refusal }
         catch { throw store.repairFailure(error, dataRoot: dataRoot, effects: .unknown) }
     }
 
-    private var repairOperation: String { "telegram.inbox:" + directory.standardizedFileURL.path }
-
-    func oweRepair(_ error: Error) {
-        let failure = repairFailure(error, dataRoot: dataRoot)
-        guard let owner = failure.owner else { return }
-        RepairOwed.owe(dataRoot, id: "telegram.inbox:" + owner, kind: .run, operation: repairOperation,
-            owner: owner, words: failure.message, lever: "telegram.repair", nextCall: failure.nextCall)
+    func damage() async throws -> ToolFailureError? {
+        guard try !claimFiles().isEmpty else { return nil }
+        do {
+            let index = try await DurableFiles.withFileLock(indexPath) { try await loadIndex() }
+            return index.entries.values.filter { $0.damaged == true && FileManager.default.fileExists(atPath: claimPath(updateId: $0.updateId).path) }
+                .map(\.updateId).min().map {
+                    repairFailure(TelegramUpdateInboxError.malformedClaim(claimPath(updateId: $0).lastPathComponent), dataRoot: dataRoot)
+                }
+        } catch let error as TelegramUpdateInboxError { return repairFailure(error, dataRoot: dataRoot) }
     }
 
     static func claimID(_ url: URL) -> Int? {
@@ -48,7 +45,7 @@ extension TelegramUpdateInbox {
         return Int(parts[0])
     }
 
-    private func repairClaimsLocked() async throws -> [String: JSONValue] {
+    private func repairClaimsLocked() async throws -> JSONValue {
         let files = try claimFiles().sorted { $0.lastPathComponent < $1.lastPathComponent }
         var claims: [TelegramUpdateClaim] = []
         var archivedIDs = Set(files.compactMap(Self.archivedClaimID))
@@ -93,13 +90,12 @@ extension TelegramUpdateInbox {
         for item in damaged { try FileManager.default.removeItem(at: item.file) }
         if !damaged.isEmpty { try DurableFiles.syncDirectory(directory) }
 
-        let rows = damaged.map { JSONValue.object(["claim": .string($0.file.lastPathComponent), "preserved": .string($0.archive.path)]) }
-            + missing.sorted().map { .object(["claim": .string(claimPath(updateId: $0).lastPathComponent), "reason": .string("missing")]) }
-            + damagedEntries.keys.sorted().map { .object(["entry": .string($0), "reason": .string("invalid index entry")]) }
-        return ["status": .string("ok"),
-            "effects": .string(preservedIndex != nil || originalIndex == nil || !damaged.isEmpty ? "occurred" : "none"),
-            "claims_kept": .int(Int64(claims.count)), "set_aside": .array(rows), "preserved_index": preservedIndex.map { .string($0.path) } ?? .null,
-            "detail": .string("Telegram admission was checked. Readable claims were kept. Unavailable claims remain quarantined with unknown effects and block reply recovery that would need a new claim.")]
+        var pieces = damaged.map { RepairAnswer.Piece(name: $0.file.lastPathComponent, preserved: $0.archive.path) }
+        pieces += missing.sorted().map { RepairAnswer.Piece(name: claimPath(updateId: $0).lastPathComponent, reason: "missing") }
+        pieces += damagedEntries.keys.sorted().map { RepairAnswer.Piece(name: $0, reason: "invalid index entry") }
+        return try RepairAnswer(detail: "Telegram admission was checked. Readable claims were kept. Unavailable claims remain quarantined with unknown effects and block reply recovery that would need a new claim.",
+                                kept: claims.count, setAside: pieces, preserved: preservedIndex?.path)
+            .told(wrote: preservedIndex != nil || originalIndex == nil || !damaged.isEmpty)
     }
 
     private func recoverIndex(_ original: Data?) throws -> (InboxClaimIndex, [String: Set<Int>]) {

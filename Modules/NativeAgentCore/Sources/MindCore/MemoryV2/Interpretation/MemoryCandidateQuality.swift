@@ -1,14 +1,11 @@
 import Foundation
 
-// Blueprint: | `MemoryCandidateQuality.swift` | `MemoryCandidateQuality`: source-independent shape gates |
+// Blueprint: | `MemoryCandidateQuality.swift` | `MemoryCandidateQuality`: an empty text and the app's own printed labels are no memory |
 
 public enum MemoryCandidateQuality {
     public static func rejectionReason(text: String) -> String? {
         let normalized = normalize(text)
         guard !normalized.isEmpty else { return "empty memory candidate" }
-        if isTransientSessionState(normalized) {
-            return "transient session/context state is not durable memory"
-        }
         if isToolTranscriptNoise(normalized) {
             return "call transcript/status output is not durable memory"
         }
@@ -27,19 +24,6 @@ public enum MemoryCandidateQuality {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "\"'` "))
             .lowercased()
-    }
-
-    private static func matches(_ text: String, _ pattern: String) -> Bool {
-        text.range(of: pattern, options: .regularExpression) != nil
-    }
-
-    private static func isTransientSessionState(_ text: String) -> Bool {
-        let lifecyclePatterns = [
-            #"^(?:the\s+)?(?:user'?s|agent'?s|assistant'?s|nativeagent'?s)?\s*(?:current\s+)?(?:session|conversation|chat)\s+context\s+(?:is|was|has\s+been|got|gets)?\s*(?:reset|cleared|compacted|truncated)\.?$"#,
-            #"^(?:the\s+)?(?:current\s+)?(?:session|conversation|chat)\s+(?:is|was|has\s+been|got|gets)?\s*(?:reset|cleared|compacted|truncated)\.?$"#,
-            #"^(?:the\s+)?(?:context|context\s+window)\s+(?:is|was|has\s+been|got|gets)?\s*(?:reset|cleared|compacted|truncated)\.?$"#,
-        ]
-        return lifecyclePatterns.contains { matches(text, $0) }
     }
 
     private static func isToolTranscriptNoise(_ text: String) -> Bool {

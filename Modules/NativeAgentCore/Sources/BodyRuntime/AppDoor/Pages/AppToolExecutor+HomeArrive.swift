@@ -29,10 +29,10 @@ extension AppToolExecutor {
             return Self.failure("invalid_args", "event_key must be a nonempty string of at most 1024 bytes.")
         }
         let identity = Data((eventKey ?? line).utf8)
-        let digest = SHA256.hash(data: identity).prefix(8).map { String(format: "%02x", $0) }.joined()
-        let happening = Happening(.world, subject: "part:" + part, door: "part:" + part, words: part + ": " + line,
+        let digest = SHA256Hex.encode(SHA256.hash(data: identity).prefix(8))
+        let happening = Happening(.world, subject: "part:" + part, door: "part:" + part, words: part + ": " + line, content: line,
             once: "part:" + part + ":" + (eventKey == nil ? day : "event") + ":" + digest,
-            peers: turn.peerSteering?.checkpointSources, elevated: turn.peerSteering?.elevatedSources)
+            peers: turn.peerSteering?.checkpointSources, elevated: turn.peerSteering?.elevatedSources, whose: turn.wordsRead?.before)
         do {
             guard try await ExperienceStore.at(root).experience(happening.id) == nil else {
                 return .object(["status": .string("ok"), "effects": .string("none"), "detail": .string("This arrival is already known.")])

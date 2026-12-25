@@ -33,7 +33,10 @@ public struct AppAction: Sendable {
     public let bundled: Bool
     let arguments: DoorActionArguments
     let answerKeys: [String]
+    let answers: any DoorAnswer.Type
+    let returns: AnswerForm?
     let wholeWhen: [String: [String: JSONValue]]
+    let looked: Set<String>
     public var args: [String] { arguments.spellings }
     public var subject: [String] { arguments.subject }
     public let owner: Owner
@@ -41,8 +44,11 @@ public struct AppAction: Sendable {
     public let irreversible: Bool
     public let toolClass: ToolClass
     public let screen: Bool
+    typealias Topic = (name: String, words: String)
+    let topics: [Topic]
     public let warn: String
     let brief: String
+    let opening: String
     public let tool: String
     public let input: [String: JSONValue]
     public let rename: [String: String]
@@ -56,38 +62,46 @@ public struct AppAction: Sendable {
     public let revision: Int
     public let reach: ToolReach
     public let capabilities: CapabilitySet
-    public let resultSchema: JSONValue
     let proves: String?
     public let voice: Bool
+    public let grants: Bool
+    private(set) var whose: WhoseWords?
 
-    init(_ id: String, _ page: String, _ label: String, _ fields: [DoorActionArguments.Field] = [], examples: [[String: JSONValue]] = [],
+    init(_ id: String, _ page: String, _ label: String, _ fields: [DoorActionArguments.Field] = [], answers: any DoorAnswer.Type,
+         ways: [DoorActionArguments.Way] = [], examples: [[String: JSONValue]] = [],
          subject: [String] = [], owner: Owner = .agent,
          irreversible: Bool = false, toolClass: ToolClass? = nil, reach: ToolReach = .agent, capabilities: CapabilitySet? = nil,
-         screen: Bool = false, warn: String = "", brief: String = "", tool: String = "",
+         screen: Bool = false, warn: String = "", topics: [Topic] = [], brief: String = "", opening: String = "", tool: String = "",
          input: [String: JSONValue] = [:], rename: [String: String] = [:], read: Bool = false,
          argumentNames: [String: [String]] = [:], argumentValues: [String: [String: JSONValue]] = [:],
          argumentReferences: [String: ArgumentReference] = [:],
          versionExempt: Bool = false, revision: Int = 1, readWhen: [String: JSONValue] = [:], scope: String = "",
-         advisory: Bool = false, resultSchema: JSONValue = AppActions.resultEnvelope,
-         lifecycle: CapabilityLifecycle.Action? = nil, schema: LLMToolSchema? = nil, partAction: Bool = false,
+         advisory: Bool = false, returns: AnswerForm? = nil,
+         lifecycle: CapabilityLifecycle.Action? = nil, schema: LLMToolSchema? = nil, partAction: Bool = false, grants: Bool = false,
          part: String? = nil, folded: Bool = false, bundled: Bool = false, voice: Bool = false, hasDeclaredPage: Bool = true,
-         declaredSecrets: [String] = [], proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:]) {
+         declaredSecrets: [String] = [], proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:],
+         looked: Set<String> = []) {
         let toolClass = toolClass ?? (read ? .read : .write)
         let schema = schema ?? (folded ? AppActions.foldSchemas[tool] : nil)
         let hostNames = folded ? Dictionary(uniqueKeysWithValues: (ToolNameAliases.doorArgNames[tool] ?? [:]).map { ($0.value, $0.key) }) : [:]
         self.id = id; self.page = AppDoorNames.resolve(page); self.label = label; self.owner = owner
+        self.topics = topics
+        self.opening = opening
         self.irreversible = irreversible; self.toolClass = toolClass; self.screen = screen; self.warn = warn; self.brief = brief; self.tool = tool
         self.input = input; self.rename = hostNames.merging(rename) { _, declared in declared }; self.read = read
         self.arguments = DoorActionArguments(fields, subject: subject, names: argumentNames, references: argumentReferences,
-                                             declaredSecrets: declaredSecrets, examples: examples)
+                                             declaredSecrets: declaredSecrets, ways: ways, examples: examples)
         self.answerKeys = answer
+        self.answers = answers
+        self.returns = returns
         self.wholeWhen = whole
+        self.looked = looked
         self.argumentValues = argumentValues
         self.versionExempt = versionExempt
         self.revision = revision
         self.readWhen = readWhen
         self.returnedScope = [scope, schema.map { ToolNameAliases.foldedProse(AppActions.argumentProse($0.description, tool: tool)) } ?? ""]
-            .filter { !$0.isEmpty }.joined(separator: " ")
+            .filter { !$0.isEmpty && $0 != label && $0 != label + "." }.joined(separator: " ")
         self.scope = [scope, fields.map(\.spelling).joined(separator: " "), schema?.description ?? "", schema.map { String(decoding: $0.parametersJSON, as: UTF8.self) } ?? ""]
             .filter { !$0.isEmpty }.joined(separator: " ")
         self.schema = schema
@@ -97,24 +111,44 @@ public struct AppAction: Sendable {
         self.folded = folded
         self.bundled = bundled
         self.advisory = advisory
-        self.resultSchema = resultSchema
         self.proves = proves
         self.lifecycle = lifecycle
         self.reach = reach
         self.voice = voice
+        self.grants = grants
         self.capabilities = capabilities ?? (toolClass == .read ? toolClass.baseCapabilities : toolClass.baseCapabilities.union(.appDataWrite))
     }
 
     static func fold(_ tool: String, _ page: String, id: String? = nil, _ label: String? = nil, _ args: [DoorActionArguments.Field]? = nil,
-                     subject: [String] = [], input: [String: JSONValue] = [:], read: Bool = false,
+                     ways: [DoorActionArguments.Way] = [], examples: [[String: JSONValue]] = [], subject: [String] = [], input: [String: JSONValue] = [:], read: Bool = false,
                      argumentNames: [String: [String]] = [:], argumentValues: [String: [String: JSONValue]] = [:],
                      argumentReferences: [String: ArgumentReference] = [:],
                      irreversible: Bool = false, reach: ToolReach = .agent, capabilities: CapabilitySet = [.safeRead, .toolCall],
                          screen: Bool = false,
-                     warn: String = "", versionExempt: Bool = false,
+                     warn: String = "", brief: String = "", opening: String = "", versionExempt: Bool = false,
                      readWhen: [String: JSONValue] = [:], advisory: Bool = false,
-                     resultSchema: JSONValue = AppActions.resultEnvelope, lifecycle: CapabilityLifecycle.Action? = nil,
-                     proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:]) throws -> AppAction {
+                     lifecycle: CapabilityLifecycle.Action? = nil,
+                     proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:],
+                     looked: Set<String> = []) throws -> AppAction {
+        guard let answers = ActionCatalog.catalog.tools[tool]?.answers else {
+            throw ToolFailureError("\(tool) declares no answer.", effects: .none, code: "action_answer_undeclared")
+        }
+        return try hosted(tool, page, id: id, label, args, answers: answers, ways: ways, examples: examples, subject: subject, input: input, read: read, argumentNames: argumentNames,
+            argumentValues: argumentValues, argumentReferences: argumentReferences, irreversible: irreversible, reach: reach, capabilities: capabilities,
+            screen: screen, warn: warn, brief: brief, opening: opening, versionExempt: versionExempt, readWhen: readWhen, advisory: advisory, lifecycle: lifecycle, proves: proves,
+            answer: answer, whole: whole, looked: looked)
+    }
+
+    static func hosted(_ tool: String, _ page: String, id: String? = nil, _ label: String? = nil, _ args: [DoorActionArguments.Field]? = nil,
+                       answers: any DoorAnswer.Type, ways: [DoorActionArguments.Way] = [], examples: [[String: JSONValue]] = [],
+                       subject: [String] = [], input: [String: JSONValue] = [:], read: Bool = false,
+                       argumentNames: [String: [String]] = [:], argumentValues: [String: [String: JSONValue]] = [:],
+                       argumentReferences: [String: ArgumentReference] = [:],
+                       irreversible: Bool = false, reach: ToolReach = .agent, capabilities: CapabilitySet = [.safeRead, .toolCall],
+                       screen: Bool = false, warn: String = "", brief: String = "", opening: String = "", versionExempt: Bool = false,
+                       readWhen: [String: JSONValue] = [:], advisory: Bool = false, lifecycle: CapabilityLifecycle.Action? = nil,
+                       proves: String? = nil, answer: [String] = [], whole: [String: [String: JSONValue]] = [:],
+                       looked: Set<String> = []) throws -> AppAction {
         let schema = AppActions.foldSchemas[tool]
         let names = ToolNameAliases.doorArgNames[tool] ?? [:]
         func door(_ arg: String) -> String {
@@ -130,14 +164,22 @@ public struct AppAction: Sendable {
         let hostReferences = Dictionary(uniqueKeysWithValues: (contract?.references ?? [:]).map { (door($0.key), $0.value) })
         return AppAction(id ?? ToolNameAliases.appAction(tool) ?? tool, page,
                          label ?? schema.map { AppActions.firstSentence(ToolNameAliases.foldedProse($0.description)) } ?? tool,
-                         declaredArgs, subject: subject.isEmpty ? hostSubjects : subject.map(door),
+                         declaredArgs, answers: answers,
+                         ways: ways.isEmpty && input.isEmpty ? contract.map { DoorActionArguments.Way.declared(in: $0.schema) } ?? [] : ways,
+                         examples: examples, subject: subject.isEmpty ? hostSubjects : subject.map(door),
                          irreversible: irreversible, reach: reach, capabilities: capabilities,
-                         screen: screen, warn: warn, tool: tool, input: input,
+                         screen: screen, warn: warn, brief: brief, opening: opening, tool: tool, input: input,
                          read: read, argumentNames: hostNames.merging(argumentNames) { _, declared in declared }, argumentValues: argumentValues,
                          argumentReferences: hostReferences.merging(argumentReferences) { _, declared in declared },
                          versionExempt: versionExempt, readWhen: readWhen,
-                         advisory: advisory, resultSchema: resultSchema, lifecycle: lifecycle, schema: schema, folded: true,
-                         declaredSecrets: (contract?.secretArgs ?? []).map(door), proves: proves, answer: answer, whole: whole)
+                         advisory: advisory, lifecycle: lifecycle, schema: schema, folded: true,
+                         declaredSecrets: (contract?.secretArgs ?? []).map(door), proves: proves, answer: answer, whole: whole, looked: looked)
+    }
+
+    func holding(_ whose: WhoseWords) -> AppAction {
+        var action = self
+        action.whose = action.whose ?? whose
+        return action
     }
 
     public var isPersonOwned: Bool { lever != nil }
@@ -160,14 +202,14 @@ public struct AppAction: Sendable {
         AppActionBinding(lever: lever, irreversible: irreversible, read: read, secretArgs: secretArgs,
                          boundArguments: { [self] given in
                              let schema = try arguments.projection(self).schema
-                             return AppActions.boundArguments(self, given, schema: schema).args
+                             return try AppActions.boundArguments(self, given, schema: schema).args
                          },
                          readWhen: readWhen, lifecycle: lifecycle, subject: subject, page: page,
                          tool: tool, fixedInput: input, rename: rename, folded: isFold, bundled: bundled,
                          descriptor: schema.map { ToolDescriptor(schema: $0, bucket:
                              ToolDispatcher.catalogBucket(forRegisteredToolNamed: tool) ?? AppToolExecutor.buckets[tool] ?? .unclassified) },
                          toolClass: toolClass, reach: reach, capabilities: capabilities, declaredArguments: Set(argSpecs.flatMap(\.names)),
-                         voice: voice)
+                         voice: voice, whose: whose)
     }
 
     func readOnly(args: [String: JSONValue]) -> Bool {
@@ -196,14 +238,23 @@ public struct AppAction: Sendable {
             }
         }
         return ["read_only": .bool(read), "irreversible": .bool(irreversible),
-                "effect": .string(["ability.validate", "turn.plan"].contains(id) ? "none"
+                "effect": .string(id == "ability.validate" ? "none"
                     : read ? "read" : ability ? "part" : irreversible ? "irreversible" : "write")]
     }
 
-    public var signature: String { args.isEmpty ? id : "\(id)(\(args.joined(separator: ", ")))" }
+    var parameters: String { id == "record.read" ? RecordQuestion.guide : arguments.parameters(compact: false) }
+    public var signature: String { args.isEmpty ? id : "\(id)(\(parameters))" }
 
-    public var line: String {
-        var text = "\(id)(\(args.joined(separator: ", "))) \(label)"
+    public var line: String { discoveryLine + answering }
+    var discoveryLine: String {
+        listed(label, warn: topics.isEmpty ? warn : "guide:\(id) for " + topics.map(\.name).joined(separator: ", "))
+    }
+    var briefLine: String { listed(brief.isEmpty ? label : brief, warn: reaches == .send ? warn : "") + answering }
+
+    private func listed(_ label: String, warn: String) -> String {
+        let choices = arguments.choices
+        let summary = !choices.isEmpty && label.hasPrefix(choices + "\n") ? String(label.dropFirst(choices.count + 1)) : label
+        var text = "\(id)(\(parameters)) \(summary)"
         if screen { text += " · screen" }
         if irreversible { text += " · irreversible" }
         if !warn.isEmpty { text += " · \(warn)" }
@@ -216,15 +267,31 @@ public struct AppAction: Sendable {
                     .joined(separator: ", ")
             }
         }
-        return text + answering
+        return text
     }
 
-    var briefLine: String {
-        brief.isEmpty ? line : "\(id)(\(args.joined(separator: ", "))) \(brief)" + (screen ? " · screen" : "") + answering
+    var answerForm: AnswerForm {
+        if let returns { return returns }
+        do { return try AnswerForm.of(answers) }
+        catch {
+            nativeLog("[door] what %@ answers could not be read: %@", id, error.localizedDescription)
+            return .open
+        }
     }
 
-    var answers: String? { ActionAnswers.line(self) }
-    var answering: String { answers.map { " → " + $0 } ?? "" }
+    var answering: String { ActionAnswers.line(self).map { " → " + $0 } ?? "" }
+
+    private(set) var stopRead: (@Sendable ([String: JSONValue]) -> JSONValue)?
+
+    func stopping(read: @escaping @Sendable ([String: JSONValue]) -> JSONValue) -> AppAction {
+        var action = self
+        action.stopRead = read
+        return action
+    }
 
     var argSpecs: [DoorActionArguments.Field] { arguments.fields }
+}
+
+extension [AppAction] {
+    func holding(_ whose: WhoseWords) -> Self { map { $0.holding(whose) } }
 }

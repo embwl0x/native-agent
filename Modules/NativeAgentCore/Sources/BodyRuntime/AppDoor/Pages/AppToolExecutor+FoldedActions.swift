@@ -96,10 +96,8 @@ extension AppToolExecutor {
             return try await doorFind(query, turn: turn, execution: execution, scope: input["__session_id"]?.scalarText)
         case "chat_post":
             return try await runChatPost(input: input, turn: turn)
-        case "turn_plan":
-            return runTurnPlan(input: input, turn: turn)
         case "turn_record":
-            return await runTurnRecord(input: input, turn: turn)
+            return try await runTurnRecord(input: input, turn: turn)
         case TurnAssembly.tool:
             return try await TurnAssembly.read(input, turn: turn, callingSurface: surface, invocation: execution.invocation)
         case "mac_apps":
@@ -111,7 +109,7 @@ extension AppToolExecutor {
                 let parsed = names.compactMap { $0.stringValue.flatMap(MacAppAnatomy.Section.init(rawValue:)) }
                 guard selection.arrayValue != nil, parsed.count == names.count else {
                     return Self.doorRefusal("invalid_argument", "sections must contain only the documented app.anatomy section names.",
-                        remedy: "correct_arguments", "Use bundle, url_schemes, scripting, app_intents, app_map or permissions.")
+                        remedy: "correct_arguments", "Use bundle, url_schemes, scripting, app_intents, controls or permissions.")
                 }
                 sections = Set(parsed)
             } else {
@@ -126,21 +124,23 @@ extension AppToolExecutor {
             return result
         case "undo":
             return try await doorUndo(input: input, turn: turn, execution: execution)
-        case "read_file" where action.id == "reply.attach":
-            return await runReplyAttach(input: input, turn: turn)
+        case "make_studio" where verb == "attach":
+            return try await runReplyAttach(input: input, turn: turn)
         case "codex_sessions", "claude_sessions":
             let origin = SecurityOriginContext.currentTurn(turn: turn, surface: surface)
             let permission = await securityCenter.drivenAgentLaunchPermission(origin: origin, turn: turn)
             let commission = AgentJob.Commission(session: turn.verifiedSessionID ?? input["__session_id"]?.scalarText,
-                                                 surface: surface, origin: origin)
+                                                 surface: surface, origin: origin, turn: turn.id, ownWork: turn.ownWork)
             if action.tool == "claude_sessions" {
                 return await ClaudeSessions.perform(action.id, input: input, permission: permission, turn: turn,
                                                     commission: commission, root: agentJobs.dataRoot)
             }
             return await CodexSessions.perform(action.id, input: input, permission: permission, turn: turn,
                                                commission: commission, root: agentJobs.dataRoot)
+        case "github_read", "github_comment":
+            return try await GitHub.perform(action.id, input: input, root: securityCenter.dataRoot, turn: turn, surface: surface)
         case "claude_worklog":
-            return await AgentConversationView.claudeWorklog(input: input)
+            return try await AgentConversationView.claudeWorklog(dataRoot: agentJobs.dataRoot, input: input, reach: turn.reach)
         case "chat_working_memory":
             guard let session = turn.verifiedSessionID ?? turn.session,
                   NativeAgentChatSessionID.isSafePathComponent(session), case .string(let text)? = input["text"] else {
@@ -151,10 +151,10 @@ extension AppToolExecutor {
             }
             try await ChatSessionScratch.holdWorkingMemory(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(),
                 sessionID: session, text: text)
-            return .object(["status": .string("ok"), "held": .bool(!text.isEmpty),
-                            "detail": .string(text.isEmpty ? "Private working memory cleared." : "Private choice held for this conversation.")])
+            return try ChoiceHeld(held: !text.isEmpty,
+                                  detail: text.isEmpty ? "Private working memory cleared." : "Private choice held for this conversation.").answer(status: "ok")
         case "agent_contacts" where action.id == "agent.recipe":
-            return AgentRecipeStore.read(host: input["host"]?.scalarText)
+            return try AgentRecipeStore.read(host: input["host"]?.scalarText)
         case "agent_connect" where action.id == "agent.recipe_write":
             return AgentRecipeStore.write(host: input["host"]?.scalarText ?? "", document: input["recipe"] ?? .null,
                                           undoing: execution.undoReceipt)
@@ -170,40 +170,52 @@ extension AppToolExecutor {
             return SurfaceLayoutStore.write(input["layout"] ?? .null, expectedVersion: input["layout_version"]?.scalarText ?? "",
                                             dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(), undoing: execution.undoReceipt)
         case "agent_job" where action.id == "agent.accept":
-            return agentJobs.store.accept(input["ending"]?.stringValue ?? "", turn: turn)
+            return try agentJobs.store.decide(.accepted, ending: input["ending"]?.stringValue ?? "", attempt: input["attempt"]?.nonblankString,
+                                              turn: turn, basis: input["basis"]?.nonblankString)
+        case "agent_job" where action.id == "agent.release":
+            guard let attempt = input["attempt"]?.nonblankString else {
+                return AgentJobs.refused("invalid_args", "Pass the attempt that ended, from agent.read {job}. Nothing was released.", path: "attempt")
+            }
+            return try agentJobs.store.decide(.released, ending: input["ending"]?.stringValue ?? "", attempt: attempt, turn: turn)
+        case "agent_job" where action.id == "agent.check":
+            guard let attempt = input["attempt"]?.nonblankString else {
+                return AgentJobs.refused("invalid_args", "Pass the attempt whose check should run again, from agent.read {job}. Nothing was run.", path: "attempt")
+            }
+            return try await AgentJobs.checkAgain(input["job"]?.scalarText ?? "", attempt: attempt, turn: turn,
+                                                  dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "agent_job" where action.id == "agent.discard":
-            return await AgentJobs.discard(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+            return try await AgentJobs.discard(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "agent_job" where action.id == "agent.apply":
             guard let perform = execution.perform else {
                 return Self.doorRefusal("door_unavailable", "This call did not come from inside a chat turn, so it has no git to merge with. Nothing ran.",
                     remedy: "correct_arguments", "Call app from inside a chat turn; this caller cannot bind a chat by supplying a session id.")
             }
             let session = input["__session_id"]?.scalarText
-            return await AgentJobs.apply(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()) {
+            return try await AgentJobs.apply(input["job"]?.scalarText ?? "", dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()) {
                 args, cwd in
                 let call = ChatToolSessionInjection.apply(toolName: "git", input: ["args": .array(args.map(JSONValue.string)), "cwd": .string(cwd)],
                                                           sessionId: session)
                 return try await perform("git", call, turn, execution)
             }
         case "agent_job":
-            return await runAgentJob(input: input, surface: surface, turn: turn)
+            return try await runAgentJob(input: input, surface: surface, turn: turn)
         case "agent_discovery_dismiss":
             return await AgentDiscoverySession.shared.dismiss(name: input["name"]?.scalarText ?? "",
                 dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "photos_read":
-            return await runPhotosRead(verb: verb, input: input)
+            return try await runPhotosRead(verb: verb, input: input, reach: turn.reach)
         case "sense_act":
-            return await runSenseAct(input: input, turn: turn, execution: execution)
+            return try await runSenseAct(input: input, turn: turn, execution: execution)
         case "sense_make":
             return await runSenseMake(input: input, turn: turn, execution: execution)
         case "sense_lifecycle":
             return try await runSenseLifecycle(input: input, turn: turn)
         case "pane_look":
-            return await runPaneLook(input: input, turn: turn, execution: execution)
+            return try await runPaneLook(input: input, turn: turn, execution: execution)
         case "pane_room":
-            return await runPaneRoom(input: input, turn: turn)
+            return try await runPaneRoom(input: input, turn: turn)
         case "pane_read":
-            return await runPaneRead(input: input, turn: turn)
+            return try await runPaneRead(input: input, turn: turn)
         case "hud_set":
             return try await runHUDSet(input: input)
         case "app_page_screenshot":
@@ -227,41 +239,28 @@ extension AppToolExecutor {
             }
             return .object(fields)
         case "make_studio":
-            return await runMake(verb: verb, input: input, turn: turn)
-        case "table_change":
-            return try await runTable(verb: verb, input: input, turn: turn, execution: execution)
-        case "studio_intake_read":
-            return await runStudioIntakeRead(input: input, surface: surface)
+            return await runMake(verb: verb, input: input, surface: surface, turn: turn, execution: execution)
+        case "piece_change":
+            return try await runPiece(verb: verb, input: input, turn: turn, execution: execution)
         case "doctor_status":
-            return Self.healthResult(try await doctorStatusProvider(input["repair"] == .bool(true), input["check_id"]?.scalarText, turn), surface: surface)
+            return try await doctorStatusProvider(input["repair"] == .bool(true), input["check_id"]?.scalarText, turn)
         case "my_queue":
             return await runMyQueue(verb: verb, input: input, surface: surface, turn: turn)
-        case "repair_let_go":
-            return await runRepairLetGo(input: input)
+        case "reply_let_go":
+            return await runReplyLetGo(input: input)
         case "repair_report":
             return try await runRepairReport(input: input, turn: turn)
         case "record_read":
-            return await runRecordRead(input: input, turn: turn)
-        case "desk_repair":
-            return try await DeskRepairAction.run(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+            return await runRecordRead(input: input, turn: turn, reach: turn.reach)
         case "workspace_repair_names":
             return try AgentScreen.repairNames(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
         case "agent_repair_jobs":
             return try AgentJobStore(dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()).repairJobs()
         case "persona_recheck_profile":
             let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-            let result = try await PersonaCompiler.recheckProfile(dataRoot: root) { url in
+            return try await PersonaCompiler.recheckProfile(dataRoot: root) { url in
                 _ = try KnowledgeGraphIndexer.profileNames(profileURL: url)
             }
-            if result.objectValue?["status"] == .string("ok") {
-                await settle {
-                    for scope in ["name", "dynamics"] {
-                        await RepairOwed.settle(root, operation: "persona.profile." + scope,
-                            evidence: .init(source: "memory/profile.json", id: "checked-read")).value
-                    }
-                }
-            }
-            return result
         case "abilities_restore_state":
             let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
             let store = AbilityStore(dataRoot: root)
@@ -271,10 +270,8 @@ extension AppToolExecutor {
                                        effects: .none, status: .refused)
             }
             let result = try store.restoreStateWithReceipt(state, expectedDigest: digest, turn: turn)
-            return .object(["status": .string("ok"), "effects": .string("occurred"),
-                "preserved": .string(result.archive.path), "set_aside": .array(result.rejected.map(JSONValue.string)), "detail": .string("""
-                    Recovered ability run state was read back. Damaged bytes were preserved; ability files and authority were unchanged.
-                    """)])
+            return try AbilityStateRepair(detail: "Recovered ability run state was read back. Damaged bytes were preserved; ability files and authority "
+                + "were unchanged.", preserved: result.archive.path, setAside: result.rejected).answer(status: "ok", ["effects": .string("occurred")])
         case "turn_reconcile":
             let userAuthorized = PermissionLaw.personDecided(tool: "app", input: [
                 "action": .string(action.id), "args": .object(input.filter { !$0.key.hasPrefix("__") })
@@ -296,42 +293,8 @@ extension AppToolExecutor {
     private func runMacApps(input: [String: JSONValue], execution: AppActionExecution) async throws -> JSONValue {
         let name = input["name"]?.scalarText ?? ""
         let inventory = try await MacAppIndex.shared.inventory(context: execution.macOperation(dataRoot: securityCenter.dataRoot))
-        let every = inventory.apps.filter { name.isEmpty || $0.name.localizedCaseInsensitiveContains(name) }
-        let all = input["all"] == .bool(true)
-        let apps = all ? every : MacAppIndex.installed(every)
-        let twice = MacAppIndex.collisions(apps)
-        var fileNames: [String: Int] = [:]
-        for app in apps where twice.contains(app.name.lowercased()) {
-            fileNames[app.url.deletingPathExtension().lastPathComponent.lowercased(), default: 0] += 1
-        }
-        var ids: [String: Int] = [:]
-        for app in apps { ids[app.bundleID ?? "", default: 0] += 1 }
-        let rows: [JSONValue] = apps.map { app in
-            guard case .object(var fields) = app.json else { return app.json }
-            if ids[app.bundleID ?? "", default: 0] > 1 { fields["bundle_id_shared"] = .bool(true) }
-            guard twice.contains(app.name.lowercased()) else { return .object(fields) }
-            let file = app.url.deletingPathExtension().lastPathComponent
-            let folder = UserDisplayFormatters.tildifyPath(app.url.deletingLastPathComponent().standardizedFileURL.path)
-            fields["shown_name"] = fields["name"]
-            fields["name"] = .string(fileNames[file.lowercased(), default: 0] > 1 ? "\(file) (\(folder))" : file)
-            fields["name_collision"] = .bool(true)
-            return .object(fields)
-        }
-        let unclassified = every.filter { !$0.classificationFailures.isEmpty }
-        let complete = unclassified.isEmpty && inventory.directoryGaps.isEmpty
-        return .object(["status": .string(complete ? "ok" : "partial"), "apps": .array(rows), "count": .int(Int64(apps.count)),
-                        "classification_complete": .bool(complete),
-                        "classification_unavailable": .array(unclassified.map(\.json)),
-                        "directory_gaps": .array(inventory.directoryGaps.map(JSONValue.string)),
-                        "other_copies_and_ios": .int(Int64(every.filter { $0.kind == "copy" || $0.platform == "ios" }.count)),
-                        "source": .string("the Mac's app index (Spotlight): the installed copy of each Mac app, as the Apps screen shows them"
-                            + (all ? """
-                                , plus every other copy (builds, backups) and iOS build the Mac indexes, tagged by kind and platform
-                                """ : "; all:true lists other copies and iOS builds too")
-                            + """
-                                ; unavailable classification is reported separately and excluded from the installed projection; an app on a volume \
-                                Spotlight does not index is not listed
-                                """)])
+        let found = InstalledApps(inventory, named: name, all: input["all"] == .bool(true))
+        return try found.answer(status: found.isComplete ? "completed" : "partial")
     }
 
     @MainActor
@@ -339,39 +302,37 @@ extension AppToolExecutor {
                                turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
         switch action.tool {
         case "inbox":
-            return await host.inbox(verb: verb, input: input, turn: turn)
+            return try await host.inbox(verb: verb, input: input, turn: turn)
         case "provider", "connections":
             let answer = action.tool == "provider"
-                ? await host.provider(verb: verb, input: input, turn: turn) : await host.connections(verb: verb, input: input, turn: turn)
+                ? try await host.provider(verb: verb, input: input, turn: turn) : try await host.connections(verb: verb, input: input, turn: turn)
             guard case .object(var body) = answer else {
                 return Self.failure("handler_result_missing", "\(action.id) returned no structured result; its effects are unknown.",
                     extra: ["effects": .string("unknown"), "action": .string(action.id), "verb": .string(verb), "remedy": .object(["kind": .string("inspect"),
                         "instruction": .string("Read the owning page and reconcile the affected state before another change."),
                         "next_call": .object(["tool": .string("app"), "input": .object(["page": .string(action.page)])])])])
             }
-            body["verb"] = .string(verb)
             if action.tool == "connections" { body["decided_by"] = .string(turn.personAct == nil ? "agent" : "person") }
             return .object(body)
         case "upkeep", "mind_run", "ability_manage":
             let outcome = switch action.tool {
-            case "upkeep": await host.runUpkeep(verb: verb, input: input, turn: turn)
-            case "mind_run": await host.runMind(verb: verb, input: input, turn: turn)
+            case "upkeep": try await host.runUpkeep(verb: verb, input: input, turn: turn)
+            case "mind_run": try await host.runMind(verb: verb, input: input, turn: turn)
             default:
                 await host.managePart(verb: verb, input: input, steer: Self.skillSteer(surface: surface, turn: turn),
                     turn: turn, invocation: execution.partInvocation(turn: turn, surface: surface, preview: input["preview"] == .bool(true)))
             }
-            var body = outcome.fields
+            var body = outcome.fields.merging(try HostWords(outcome.detail).fields()) { _, said in said }
             let asks = action.id == "ability.save" && body["status"] == .string("needs_person")
             let named = body["status"].flatMap { $0 == .string("needs_person") ? nil : $0 }
             body["status"] = body["preview"] == .bool(true) ? .string("preview")
                 : asks ? .string("needs_person") : outcome.ok ? .string("ok") : named ?? .string("failed")
-            body["verb"] = .string(verb)
-            body["detail"] = .string(outcome.detail)
+            if outcome.ok, action.tool == "ability_manage" { body = try AppActions.told(body, as: action.answers) }
             return .object(body)
         case "chat_session":
-            return await runChatSessionAction(verb: verb, input: input, surface: surface, host: host, turn: turn)
+            return try await runChatSessionAction(verb: verb, input: input, surface: surface, host: host, turn: turn)
         case "chat_conversations":
-            return await host.runChatSession(verb: "list", input: input, reachesUser: false, turn: turn)
+            return try await host.runChatSession(verb: "list", input: input, reachesUser: false, turn: turn)
         case "interaction_act" where ["composer", "pane"].contains(action.input["target"]?.stringValue ?? ""):
             return try await runComposerAction(verb: verb, input: input, surface: surface, host: host, turn: turn, execution: execution)
         default:

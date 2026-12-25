@@ -4,11 +4,32 @@ import PersistenceCore
 // Blueprint: | `MyQueueCarried.swift` | MY QUEUE's per-moment run reservations and owed Desk settlements. |
 
 package enum MyQueueCarried {
+    package struct Watch: Codable, Sendable, Equatable {
+        package let stamp: String
+        package let fields: JSONValue
+        package let coverage: String
+        package let missed: Bool?
+        package let pages: Set<String>?
+
+        package init(stamp: String, fields: JSONValue, coverage: String, pages: Set<String>? = nil, missed: Bool? = nil) {
+            self.stamp = stamp
+            self.fields = fields
+            self.coverage = coverage
+            self.missed = missed
+            self.pages = pages
+        }
+
+        package static func missing(_ last: Watch?, stamp: String) -> Watch {
+            Watch(stamp: stamp, fields: last?.fields ?? .null, coverage: last?.coverage ?? "none", pages: last?.pages, missed: true)
+        }
+    }
+
     package struct Run: Codable, Sendable, Equatable {
         package var key: String?
         package var once: String?
         package var lifeID: String?
         package var habitReceipt: JSONValue?
+        package var watch: Watch?
         package var done: Bool?
     }
 
@@ -30,7 +51,7 @@ package enum MyQueueCarried {
         }
 
         func ending(for saved: MyQueue.Entry, current: MyQueue.Entry?) -> String? {
-            guard awaitsSpeech != true, reason != "said", case .once = MyQueue.until(saved), current?.step == saved.step else { return nil }
+            guard awaitsSpeech != true, reason != "said", case .once = MyQueue.until(saved), saved.step.aim == nil, current?.step == saved.step else { return nil }
             return reason
         }
     }
@@ -42,7 +63,7 @@ package enum MyQueueCarried {
 
     package static func url(_ root: URL) -> URL { root.appendingPathComponent("desk/my-queue-carried.json") }
 
-    static func occurrenceDate(_ once: String) -> Date? {
+    package static func occurrenceDate(_ once: String) -> Date? {
         let parts = once.split(separator: ":", maxSplits: 3, omittingEmptySubsequences: false)
         guard parts.count >= 3, parts[0] == "queue", !parts[1].isEmpty,
               let epoch = TimeInterval(parts[2]), epoch.isFinite else { return nil }
@@ -60,24 +81,25 @@ package enum MyQueueCarried {
         }
     }
 
-    package static func run(once: String, dataRoot: URL) async throws -> Run? {
+    package static func run(once: String, dataRoot: URL, includingPreviousFor handle: String? = nil) async throws -> Run? {
         let life = try DataRootLife.current(in: dataRoot)
-        return try await edit(dataRoot) { ledger in
-            ledger.carriedRuns?.last { $0.once == once && DataRootLife.life(of: $0.lifeID) == life }
-        }
+        let runs = try ledger(dataRoot).read().carriedRuns
+        if let exact = runs?.last(where: { $0.once == once && DataRootLife.life(of: $0.lifeID) == life }) { return exact }
+        guard let handle else { return nil }
+        return runs?.last { $0.key == "carry." + handle && DataRootLife.life(of: $0.lifeID) == life }
     }
 
     @discardableResult
     package static func keep(_ item: DeskItem, once: String, receipt: JSONValue, noteAwaitingSpeech: String? = nil,
-                             store: DeskStore) async throws -> Settlement? {
+                             watch: Watch? = nil, quiet: Bool = false, store: DeskStore) async throws -> Settlement? {
         let dataRoot = store.dataRoot
         let life = try DataRootLife.current(in: dataRoot)
         return try await DurableFiles.withFileLock(store.opsPath) {
             let open = try await openHandles(store)
-            return try await edit(dataRoot) { ledger in
+            return try ledger(dataRoot).edit { ledger in
                 var runs = ledger.carriedRuns ?? []
                 runs.removeAll { $0.key == "carry." + item.handle }
-                runs.append(Run(key: "carry." + item.handle, once: once, lifeID: life, habitReceipt: receipt))
+                runs.append(Run(key: "carry." + item.handle, once: once, lifeID: life, habitReceipt: receipt, watch: watch, done: quiet ? true : nil))
                 ledger.carriedRuns = kept(runs, open: open)
                 guard let noteAwaitingSpeech else { return nil }
                 if let owed = ledger.carriedSettlements?.first(where: {
@@ -93,12 +115,14 @@ package enum MyQueueCarried {
         }
     }
 
-    package static func withdrawUnstarted(once: String, receipt: JSONValue, dataRoot: URL) async throws {
+    package static func withdrawUnstarted(once: String, receipt: JSONValue, previous: Run?, dataRoot: URL) async throws {
         let life = try DataRootLife.current(in: dataRoot)
-        try await edit(dataRoot) { ledger in
-            ledger.carriedRuns?.removeAll {
+        try ledger(dataRoot).edit { ledger in
+            guard let index = ledger.carriedRuns?.firstIndex(where: {
                 $0.once == once && DataRootLife.life(of: $0.lifeID) == life && $0.done != true && $0.habitReceipt == receipt
-            }
+            }) else { return }
+            if let previous, previous.watch != nil { ledger.carriedRuns?[index] = previous }
+            else { ledger.carriedRuns?.remove(at: index) }
         }
     }
 
@@ -109,11 +133,11 @@ package enum MyQueueCarried {
                               notes: notes, reason: reason, awaitsSpeech: nil)
         return try await DurableFiles.withFileLock(store.opsPath) {
             let open = try await openHandles(store)
-            return try await edit(store.dataRoot) { ledger in
+            return try ledger(store.dataRoot).edit { ledger in
                 var runs = ledger.carriedRuns ?? []
                 let earlier = runs.last { $0.once == once && DataRootLife.life(of: $0.lifeID) == life }
                 runs.removeAll { $0.key == "carry." + item.handle }
-                runs.append(Run(key: "carry." + item.handle, once: once, lifeID: life, habitReceipt: earlier?.habitReceipt, done: true))
+                runs.append(Run(key: "carry." + item.handle, once: once, lifeID: life, habitReceipt: earlier?.habitReceipt, watch: earlier?.watch, done: true))
                 ledger.carriedRuns = kept(runs, open: open)
                 if let owed = ledger.carriedSettlements?.first(where: {
                     $0.finished != true && $0.lifeID == life && $0.item.objectValue?["handle"] == .string(item.handle) && $0.fingerprint == once
@@ -129,9 +153,7 @@ package enum MyQueueCarried {
 
     package static func owedSettlements(dataRoot: URL) async throws -> [Settlement] {
         let life = try DataRootLife.current(in: dataRoot)
-        return try await edit(dataRoot) { ledger in
-            ledger.carriedSettlements?.filter { $0.lifeID == life && $0.finished != true } ?? []
-        }
+        return try ledger(dataRoot).read().carriedSettlements?.filter { $0.lifeID == life && $0.finished != true } ?? []
     }
 
     @discardableResult
@@ -156,7 +178,7 @@ package enum MyQueueCarried {
 
     static func markFinished(_ debts: [Settlement], keepProof: Bool, dataRoot: URL) async throws {
         guard !debts.isEmpty else { return }
-        try await edit(dataRoot) { ledger in
+        try ledger(dataRoot).edit { ledger in
             for debt in debts {
                 if keepProof, debt.awaitsSpeech != true {
                     if let index = ledger.carriedSettlements?.firstIndex(where: { $0.id == debt.id }) {
@@ -171,39 +193,19 @@ package enum MyQueueCarried {
 
     package static func finishedSettlements(dataRoot: URL) async throws -> [Settlement] {
         let life = try DataRootLife.current(in: dataRoot)
-        return try await edit(dataRoot) { ledger in
-            ledger.carriedSettlements?.filter { $0.lifeID == life && $0.finished == true } ?? []
-        }
+        return try ledger(dataRoot).read().carriedSettlements?.filter { $0.lifeID == life && $0.finished == true } ?? []
     }
 
     package static func isFinished(_ id: String, dataRoot: URL) async throws -> Bool {
         let life = try DataRootLife.current(in: dataRoot)
-        return try await edit(dataRoot) { ledger in
-            ledger.carriedSettlements?.contains { $0.id == id && $0.lifeID == life && $0.finished == true } ?? false
-        }
+        return try ledger(dataRoot).read().carriedSettlements?.contains { $0.id == id && $0.lifeID == life && $0.finished == true } ?? false
     }
 
     package static func clearFinished(_ id: String, dataRoot: URL) async throws {
-        try await edit(dataRoot) { ledger in
+        try ledger(dataRoot).edit { ledger in
             ledger.carriedSettlements?.removeAll { $0.id == id && $0.finished == true }
         }
     }
 
-    @discardableResult
-    private static func edit<T: Sendable>(_ root: URL, _ change: @escaping @Sendable (inout Ledger) -> T) async throws -> T {
-        let url = url(root)
-        return try await DurableFiles.withFileLock(url) {
-            var ledger = try read(root)
-            let before = ledger
-            let result = change(&ledger)
-            if ledger != before { try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(ledger), to: url) }
-            return result
-        }
-    }
-
-    private static func read(_ root: URL) throws -> Ledger {
-        let url = url(root)
-        do { return try JSONDecoder().decode(Ledger.self, from: Data(contentsOf: url)) }
-        catch CocoaError.fileReadNoSuchFile { return Ledger() }
-    }
+    private static func ledger(_ root: URL) -> Kept<Ledger> { .at(url(root), empty: Ledger(), form: .json()) }
 }

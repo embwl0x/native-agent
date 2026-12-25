@@ -1,6 +1,5 @@
 import Foundation
 import NativeAgentShared
-import CryptoKit
 import PersistenceCore
 import NativeAgentCore
 // Blueprint: | `AgentWorkspaceSavedReply.swift` | `AgentWorkspaceSavedReply` struct; `title`, `evidence` |
@@ -20,11 +19,11 @@ struct AgentWorkspaceSavedReply: Sendable {
         let name: String
         if case .string(let value)? = row["agent_name"] {
             name = String(value.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(40))
-        } else if case .string(let id)? = row["bot"] ?? row["botId"] {
+        } else if case .string(let id)? = row["bot_id"] {
             name = "Helper " + String(id.prefix(8))
         } else { name = "Helper" }
         var date = "Saved reply"
-        if case .string(let timestamp)? = row["runAt"] {
+        if case .string(let timestamp)? = row["run_at"] {
             if let time = NativeTimestampFormat.parseISO8601(timestamp) {
                 guard let now else { return (name.isEmpty ? "Helper" : name) + " — " + subject(row) }
                 date = AgentScreen.age(now.timeIntervalSince(time)) + " ago"
@@ -36,7 +35,7 @@ struct AgentWorkspaceSavedReply: Sendable {
     private static func subject(_ row: [String: JSONValue]) -> String {
         if case .string(let headline)? = row["headline"], !headline.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return String(headline.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").prefix(100))
-        } else if case .string(let state)? = row["run_status"] ?? row["status"], state != "ok" {
+        } else if case .string(let state)? = row["run_status"] {
             return state
         }
         return "Saved reply"
@@ -52,12 +51,12 @@ struct AgentWorkspaceSavedReply: Sendable {
               row["ok"] != .bool(false), row["error"] == nil, row["error_code"] == nil,
               case .string(let id)? = row["id"], let parsedID = UUID(uuidString: id),
               parsedID == UUID(uuidString: entryID),
-              case .string(let bot)? = row["botId"], let parsedBot = UUID(uuidString: bot),
+              case .string(let bot)? = row["bot_id"], let parsedBot = UUID(uuidString: bot),
               parsedBot == UUID(uuidString: botID),
               case .string(let answer)? = row["answer"],
               case .string(let status)? = row["run_status"], !status.isEmpty else { return nil }
         let evidence: [String: JSONValue] = ["answer": .string(answer), "run_status": .string(status),
-            "status_detail": row["status_detail"] ?? .null, "run_at": row["runAt"] ?? .null]
+            "status_detail": row["detail"] ?? .null, "run_at": row["run_at"] ?? .null]
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
         guard let bytes = try? encoder.encode(JSONValue.object(evidence)) else { return nil }
         var excerpt = evidence
@@ -68,7 +67,7 @@ struct AgentWorkspaceSavedReply: Sendable {
         excerpt["truncated"] = .bool(answer.count > 12_000)
         excerpt["entry_id"] = .string(entryID)
         excerpt["bot_id"] = .string(botID)
-        return (.object(excerpt), SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        return (.object(excerpt), SHA256Hex.of(bytes))
     }
 
     func message(_ text: String, perform: AgentWorkspace.Perform) async throws -> String {

@@ -14,7 +14,7 @@ enum TranscriptMetrics {
     static let userCorners = NativeAgentShellLayout.userBubbleCorners
     static let codePadH: CGFloat = NativeAgentSpacing.sm
     static let codePadV: CGFloat = NativeAgentSpacing.sm
-    static let codeRadius = NativeAgentRadius.card
+    static let codeRadius = NativeAgentRadius.inline
     static let documentInset: CGFloat = NativeAgentSpacing.sm
     static let topFade: CGFloat = 24
     static let bottomFade: CGFloat = NativeAgentShellLayout.composerClearanceMargin
@@ -60,7 +60,11 @@ enum TranscriptTextScale {
     }
 
     static func nudge(_ direction: Int) {
-        let next = min(max(Double(value) + step * Double(direction), range.lowerBound), range.upperBound)
+        set(Double(value) + step * Double(direction))
+    }
+
+    static func set(_ size: Double) {
+        let next = min(max(size, range.lowerBound), range.upperBound)
         let rounded = (next * 10).rounded() / 10
         guard rounded != Double(value) else { return }
         UserDefaults.standard.set(rounded, forKey: defaultsKey)

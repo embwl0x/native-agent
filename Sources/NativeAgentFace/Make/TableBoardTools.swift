@@ -30,7 +30,8 @@ struct TableBoardTools: View {
     @MainActor static let windowMinimumSize: NSSize = {
         let toolbar = Self(tool: .constant(.select), picking: .constant(false), choices: [],
                            percent: Int(BoardCamera.maximumScale * 100), choose: { _ in }, zoom: { _ in }, fit: {})
-        let host = NSHostingView(rootView: toolbar.fixedSize())
+        let compact = toolbar.stacked.labelStyle(.iconOnly).buttonStyle(.shellPlain).font(ShellType.label)
+        let host = NSHostingView(rootView: compact.padding(NativeAgentSpacing.sm).fixedSize())
         let insets = FacePageView.standaloneInset + MakeBoardView.tableToolsInset
         return NSSize(width: ceil(host.fittingSize.width) + 2 * insets, height: 360)
     }()
@@ -38,20 +39,22 @@ struct TableBoardTools: View {
     var body: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: NativeAgentSpacing.xs) { tools; Color.clear.frame(width: NativeAgentSpacing.sm, height: 1); camera }.fixedSize()
-            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                HStack(spacing: NativeAgentSpacing.xs) { tools }.fixedSize()
-                HStack(spacing: NativeAgentSpacing.xs) { camera }.fixedSize()
-            }
-            VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-                HStack(spacing: NativeAgentSpacing.xs) { tools }.fixedSize()
-                HStack(spacing: NativeAgentSpacing.xs) { camera }.fixedSize()
-            }.labelStyle(.iconOnly)
+            stacked
+            stacked.labelStyle(.iconOnly)
         }
         .buttonStyle(.shellPlain).font(ShellType.label).padding(NativeAgentSpacing.sm)
         .houseSurface(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous))
         .onChange(of: picking) { _, now in if !now && tool == .card { tool = .select } }
         .onChange(of: pageShown) { _, shown in if !shown, picking { picking = false } }
     }
+
+    private var stacked: some View {
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+            HStack(spacing: NativeAgentSpacing.xs) { tools }.fixedSize()
+            HStack(spacing: NativeAgentSpacing.xs) { camera }.fixedSize()
+        }
+    }
+
     private var tools: some View {
         ForEach(TableBoardTool.allCases, id: \.self) { option in
             Button {
@@ -110,6 +113,7 @@ private struct BoardToolButtonBody: View {
             .frame(minHeight: NativeAgentShellLayout.controlHeight)
             .foregroundStyle(!isEnabled ? NativeAgentShell.tertiary : selected || lifted ? NativeAgentShell.text : NativeAgentShell.secondary)
             .background(selected || pressed ? NativeAgentShell.pressedFill : lifted ? NativeAgentShell.quietFill : Color.clear, in: shape)
+            .gives(pressed)
             .contentShape(shape)
             .onHover { hovering = $0 }
             .animation(Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion), value: [hovering, configuration.isPressed])
@@ -122,21 +126,15 @@ struct TableElementTools: View {
     let colours: Bool
     let color: String?
     let recolor: (String) -> Void
-    let cross: () -> Void
+    let cross: (title: String, act: () -> Void)?
     let connect: () -> Void
     let remove: () -> Void
     var open: (() -> Void)?
     var body: some View {
         VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            HStack(spacing: NativeAgentSpacing.xs) {
-                if starting { Text("Start").font(ShellType.caption).foregroundStyle(ShellInk.quiet) }
-                Button(action: cross) { Label("Cross off", systemImage: "checkmark") }.help("Cross off the selected element.")
-                Button(action: connect) { Label("Connect", systemImage: "arrow.up.right") }.disabled(!connectable)
-                    .help("Start an arrow from the selected card.")
-                Button(action: remove) { Label("Delete", systemImage: "trash") }.help("Delete the selected element and attached arrows.")
-                if let open {
-                    Button(action: open) { Label("Open", systemImage: "arrow.up.forward.square") }.help("Open the piece in Make.")
-                }
+            ViewThatFits(in: .horizontal) {
+                actions.fixedSize()
+                actions.labelStyle(.iconOnly).fixedSize()
             }
             if colours {
                 HStack(spacing: NativeAgentSpacing.sm) {
@@ -152,6 +150,22 @@ struct TableElementTools: View {
         }
         .buttonStyle(.shellPlain).font(ShellType.label).padding(NativeAgentSpacing.sm)
         .houseSurface(in: RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous))
+    }
+
+    private var actions: some View {
+        HStack(spacing: NativeAgentSpacing.xs) {
+            if starting { Text("Start").font(ShellType.caption).foregroundStyle(ShellInk.quiet) }
+            if let cross {
+                Button(action: cross.act) { Label(cross.title, systemImage: cross.title == "Uncross" ? "arrow.uturn.backward" : "checkmark") }
+                    .help("\(cross.title): the selected element.")
+            }
+            Button(action: connect) { Label("Connect", systemImage: "arrow.up.right") }.disabled(!connectable)
+                .help("Start an arrow from the selected card.")
+            Button(action: remove) { Label("Delete", systemImage: "trash") }.help("Delete the selected element and attached arrows.")
+            if let open {
+                Button(action: open) { Label("Open", systemImage: "arrow.up.forward.square") }.help("Open the piece in Make.")
+            }
+        }
     }
 }
 

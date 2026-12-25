@@ -5,12 +5,12 @@ import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import SenseCore
-// Blueprint: | `TranscriptRowFace+Mac.swift` | Mac and phone transcript row faces; unreadable tool input names its cause. |
+// Blueprint: | `TranscriptRowFace+Mac.swift` | A saved row's face for the Mac and the phone: whose it is and its words, or what a step left changed |
 
 extension ChatMessage: TranscriptRow {}
 
 extension TranscriptRowFace {
-    public static func read(_ message: ChatMessage, receiptTitle: String?) -> TranscriptRowFace {
+    public static func read(_ message: ChatMessage, sendWord: (String) -> String? = { _ in nil }, deskTitle: (String) -> String? = { _ in nil }) -> TranscriptRowFace {
         let role = message.role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let metadata = message.metadata
         if role == "tool" {
@@ -19,16 +19,8 @@ extension TranscriptRowFace {
                 face.asks = true
                 return face
             }
-            if let title = receiptTitle, !title.isEmpty,
-               let receipt = ChatShellToolSummary.personaReceipt(toolName: metadata?.toolName, inputJSON: metadata?.inputJSON,
-                                                                 resultSummary: metadata?.resultSummary, requiredTitle: title) {
-                face.receipt = receipt.outcome + " · " + receipt.meta
-                return face
-            }
-            face.failed = ChatShellToolSummary.status(kind: metadata?.kind, ok: metadata?.ok, resultSummary: metadata?.resultSummary,
-                                                      resultStatus: metadata?.resultStatus,
-                                                      interactionState: metadata?.interactionState) == .failed ? true : nil
-            face.line = toolLine(metadata)
+            let changes = TranscriptChanges.read(metadata, sendWord: sendWord, deskTitle: deskTitle)
+            if !changes.isEmpty { face.changes = changes }
             return face
         }
         let words = TranscriptSearch.visibleText(of: message)
@@ -37,6 +29,11 @@ extension TranscriptRowFace {
         let bridged = ChatShellConversationRow.isBridgeRouted(metadata?.origin)
         if bridged, ChatShellEnvelope.isEnvelope(message.content, envelope: metadata?.envelope) {
             face.seat = .envelope
+            return face
+        }
+        if ContactThread.Line.original(message.id) != nil {
+            face.quiet = true
+            face.label = "Original request"
             return face
         }
         let isPeer = ["agent-bridge", "bot"].contains(metadata?.origin?.surface?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "")
@@ -51,40 +48,5 @@ extension TranscriptRowFace {
             face.label = bridgeTag ?? provenance?.label
         }
         return face
-    }
-
-    public static func toolLine(_ metadata: ChatMessageMetadata?) -> String {
-        let name = metadata?.toolName ?? "tool"
-        guard let json = metadata?.inputJSON else { return ToolActivityPresentation.title(name) }
-        let input: JSONValue
-        do { input = try JSONValue.parse(Data(json.utf8)) }
-        catch {
-            return ToolActivityPresentation.title(name) + " · Tool input unreadable: "
-                + boundedLine(NativeAppSecretRedactor.redactText(error.localizedDescription), limit: 180)
-        }
-        let call = ToolNameAliases.shown(name, input: input)
-        let title = ToolActivityPresentation.title(call.name)
-        guard case .object = call.input else {
-            return title + " · Tool input unreadable: expected an object."
-        }
-        let target = boundedLine(toolTarget(call.input), limit: 180)
-        return target.isEmpty ? title : title + " · " + target
-    }
-
-    public static func toolTarget(_ input: JSONValue?) -> String {
-        guard case .object(let fields)? = input else { return "" }
-        var values = ["path", "file", "file_path", "target", "task", "task_id", "parent", "title", "query", "id"]
-            .compactMap { fields[$0]?.stringValue }
-        if case .array(let children)? = fields["children"] {
-            values += children.compactMap { child in
-                guard case .object(let fields) = child else { return nil }
-                return fields["title"]?.stringValue
-            }
-        }
-        return values.joined(separator: " · ")
-    }
-
-    public static func boundedLine(_ text: String, limit: Int) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ").truncated(to: limit, suffix: "…")
     }
 }

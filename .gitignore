@@ -8,6 +8,9 @@ DerivedData/
 *.xcresult/
 dist/
 /NativeAgent.xcodeproj/
+/Config/NativeAgent-Info.plist
+/Config/NativeAgentFace-Info.plist
+/Config/NativeAgentWidget-Info.plist
 /iOS/NativeAgentMobile/NativeAgentMobile.xcodeproj/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
@@ -52,6 +55,7 @@ secrets/
 .secrets/
 senses/ledger/
 senses/news/
+senses/granted/
 chrome/lease-bindings.json
 
 # Local-only signing, release, and privacy inputs.

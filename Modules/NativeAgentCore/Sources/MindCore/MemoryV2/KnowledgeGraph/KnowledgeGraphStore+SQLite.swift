@@ -28,7 +28,7 @@ extension KnowledgeGraphStore {
         let scanLimit = 500 * sqlitePageSize
         return try await withPreparedPool(memoryDir: memoryDir) { pool in
             try await pool.read { db in
-                let disclosure = try memoryDisclosure(db, surface: surface, personaID: nil)
+                let disclosure = try KnowledgeGraphMemoryDisclosure(db, surface: surface)
                 let rows = try Row.fetchCursor(db, sql: """
                     SELECT id, name, type, summary, aliases_json, mention_count,
                            first_seen, last_seen, provenance, metadata_json
@@ -43,7 +43,7 @@ extension KnowledgeGraphStore {
                             "reason": .string("The graph scan reached its \(scanLimit)-entity limit, so more entities may match.")])
                     }
                     scanned += 1
-                    if let entity = try entityValue(row), matching(entity), disclosure.permits(entity) { results.append(entity) }
+                    if let entity = try entityValue(row).flatMap(disclosure.disclosed), matching(entity) { results.append(entity) }
                 }
                 return .object(["status": .string("ok"), "results": .array(Array(results.prefix(limit))),
                                 "results_has_more": .bool(results.count > limit)])
@@ -122,15 +122,16 @@ extension KnowledgeGraphStore {
         surface: String,
         now: Date = Date()
     ) async throws -> JSONValue {
-        let qLower = query.lowercased()
+        let original = query.lowercased()
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard qLower.utf8.count <= sqliteSearchQueryMaximumBytes else {
+        guard original.utf8.count <= sqliteSearchQueryMaximumBytes else {
             throw KnowledgeGraphReadError.queryLimitExceeded(
                 maximumBytes: sqliteSearchQueryMaximumBytes,
                 maximumTokens: sqliteSearchQueryMaximumTokens
             )
         }
-        let tokens = knowledgeGraphNameTokens(query).sorted()
+        let qLower = RecallLexicalNormalization.searchKey(original)
+        let tokens = knowledgeGraphNameTokens(original).sorted()
         guard !qLower.isEmpty || !tokens.isEmpty else {
             return .object(["results": .array([])])
         }
@@ -146,13 +147,20 @@ extension KnowledgeGraphStore {
             memoryDir: memoryDir
         ) { pool in
             try await pool.read { db in
-                let disclosure = try memoryDisclosure(db, surface: surface, personaID: nil)
+                let disclosure = try KnowledgeGraphMemoryDisclosure(db, surface: surface)
                 let recency = DatabaseFunction("kg_candidate_seen", argumentCount: 1, pure: true) { args -> Double? in
                     guard let seen = String.fromDatabaseValue(args[0]).flatMap(graphSeenDate), seen <= now else { return nil }
                     return seen.timeIntervalSince1970
                 }
                 db.add(function: recency)
                 defer { db.remove(function: recency) }
+                let total = try Int.fetchOne(db, sql: "SELECT count(*) FROM kg_search_text") ?? 0
+                let holding = try db.cachedStatement(sql: "SELECT count(*) FROM kg_search_text WHERE instr(full_text, ?) > 0")
+                let weights = try tokens.reduce(into: [String: Double]()) {
+                    $0[$1] = MemoryRecallScoring.rarity(hits: try Int.fetchOne(holding, arguments: [$1]) ?? 0, among: total)
+                        / MemoryRecallScoring.rarity(hits: 0, among: total)
+                }
+                let weighed = tokens.map { _ in "(instr(s.full_text, ?) > 0) * ?" }.joined(separator: " + ")
                 let clauses = Array(repeating: "instr(s.full_text, ?) > 0", count: needles.count)
                     .joined(separator: " OR ")
                 var arguments: [DatabaseValueConvertible] = []
@@ -165,6 +173,10 @@ extension KnowledgeGraphStore {
                 arguments.append(contentsOf: needles)
                 arguments.append(qLower)
                 arguments.append(qLower)
+                for token in tokens {
+                    arguments.append(token)
+                    arguments.append(weights[token] ?? 0)
+                }
                 arguments.append(sqliteSearchCandidateLimit)
                 let rows = try Row.fetchAll(db, sql: """
                     SELECT id, name, type, summary, aliases_json, mention_count,
@@ -177,25 +189,14 @@ extension KnowledgeGraphStore {
                         WHEN instr(s.full_text, ?) > 0 THEN 1
                         ELSE 2
                     END,
+                    \(weighed.isEmpty ? "" : weighed + " DESC,")
                     kg_candidate_seen(last_seen) DESC,
                     id
                     LIMIT ?
                     """, arguments: StatementArguments(arguments))
-                let values = try rows.compactMap(entityValue)
-                var entities: [String: JSONValue] = [:]
-                var order: [String] = []
-                for value in values where disclosure.permits(value) {
-                    guard case .object(let object) = value,
-                          case .string(let id)? = object["id"] else { continue }
-                    entities[id] = value
-                    order.append(id)
-                }
-                let candidates = KnowledgeGraphStore(
-                    entities: entities,
-                    entityOrder: order
-                )
+                let candidates = try rows.compactMap { try entityValue($0).flatMap(disclosure.disclosed) }
                 return .object([
-                    "results": .array(candidates.searchEntities(query, now: now))
+                    "results": .array(searchEntities(candidates, query: original, weights: weights, now: now))
                 ])
             }
         }
@@ -210,7 +211,7 @@ extension KnowledgeGraphStore {
             memoryDir: memoryDir
         ) { pool in
             try await pool.read { db in
-                let disclosure = try memoryDisclosure(db, surface: surface, personaID: nil)
+                let disclosure = try KnowledgeGraphMemoryDisclosure(db, surface: surface)
                 return try entityFromSQLite(db, id: id, disclosure: disclosure)
             }
         }
@@ -232,16 +233,29 @@ extension KnowledgeGraphStore {
     ) async throws -> [String: JSONValue] {
         try await withPreparedPool(memoryDir: memoryDir) { pool in
             try await pool.read { db in
-                let disclosure = try memoryDisclosure(db, surface: surface, personaID: nil)
-                var entities: [String: JSONValue] = [:]
-                for id in ids {
-                    guard case .found(.object(let envelope)) = try entityFromSQLite(db, id: id, disclosure: disclosure),
-                          let entity = envelope["entity"], entity != .null else { continue }
-                    entities[id] = entity
-                }
-                return entities
+                let disclosure = try KnowledgeGraphMemoryDisclosure(db, surface: surface)
+                return try entitiesFromSQLite(db, ids: ids, disclosure: disclosure)
             }
         }
+    }
+
+    private static func entitiesFromSQLite(_ db: Database, ids: [String], disclosure: KnowledgeGraphMemoryDisclosure) throws
+        -> [String: JSONValue] {
+        guard !ids.isEmpty else { return [:] }
+        let keys = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+        let rows = try Row.fetchCursor(db, sql: """
+            SELECT id, name, type, summary, aliases_json, mention_count,
+                   first_seen, last_seen, provenance, metadata_json
+            FROM kg_entities WHERE id IN (SELECT value FROM json_each(?))
+            """, arguments: [keys])
+        var entities: [String: JSONValue] = [:]
+        while let row = try rows.next() {
+            if let entity = try entityValue(row).flatMap(disclosure.disclosed) {
+                let id: String = try row.decode(forColumn: "id")
+                entities[id] = entity
+            }
+        }
+        return entities
     }
 
     private static func entityFromSQLite(_ db: Database, id: String, disclosure: KnowledgeGraphMemoryDisclosure) throws
@@ -251,7 +265,7 @@ extension KnowledgeGraphStore {
                    first_seen, last_seen, provenance, metadata_json
             FROM kg_entities WHERE id = ?
             """, arguments: [id]),
-              let entity = try entityValue(row), disclosure.permits(entity) else { return .notFound }
+              let entity = try entityValue(row).flatMap(disclosure.disclosed) else { return .notFound }
         let edgeRows = try Row.fetchAll(db, sql: """
             SELECT r.from_id, r.to_id, r.type, r.weight,
                    r.mention_count, r.provenance, r.metadata_json
@@ -265,31 +279,12 @@ extension KnowledgeGraphStore {
         guard edgeRows.count <= sqliteIncidentEdgeLimit else {
             throw KnowledgeGraphReadError.relationshipLimitExceeded(sqliteIncidentEdgeLimit)
         }
-        let neighborRows = try Row.fetchAll(db, sql: """
-            SELECT id, name, type, summary, aliases_json, mention_count,
-                   first_seen, last_seen, provenance, metadata_json
-            FROM kg_entities
-            WHERE id IN (
-                SELECT CASE WHEN r.from_id = ? THEN r.to_id ELSE r.from_id END
-                FROM kg_relationships r
-                JOIN kg_entities source ON source.id = r.from_id
-                JOIN kg_entities target ON target.id = r.to_id
-                WHERE r.from_id = ? OR r.to_id = ?
-                ORDER BY r.from_id, r.to_id, r.type
-                LIMIT ?
-            )
-            ORDER BY id
-            LIMIT ?
-            """, arguments: [
-                id, id, id,
-                sqliteIncidentEdgeLimit, sqliteIncidentEdgeLimit,
-            ])
-        var neighbors: [String: JSONValue] = [:]
-        for value in try neighborRows.compactMap(entityValue) where disclosure.permits(value) {
-            guard case .object(let object) = value,
-                  case .string(let neighborID)? = object["id"] else { continue }
-            neighbors[neighborID] = value
+        let neighborIDs = try edgeRows.map { row -> String in
+            let from: String = try row.decode(forColumn: "from_id")
+            if from == id { return try row.decode(forColumn: "to_id") }
+            return from
         }
+        let neighbors = try entitiesFromSQLite(db, ids: neighborIDs, disclosure: disclosure)
         let edges = try edgeRows.compactMap(edgeValue).filter { value in
             guard disclosure.permits(value), let fields = value.objectValue,
                   let from = fields["from"]?.stringValue, let to = fields["to"]?.stringValue else { return false }
@@ -305,7 +300,7 @@ extension KnowledgeGraphStore {
     static func overviewFromMemoryV2(memoryDir: URL, limit: Int, surface: String) async throws -> JSONValue {
         try await withPreparedPool(memoryDir: memoryDir) { pool in
             try await pool.read { db in
-                let disclosure = try memoryDisclosure(db, surface: surface, personaID: nil)
+                let disclosure = try KnowledgeGraphMemoryDisclosure(db, surface: surface)
                 let rows = try Row.fetchCursor(db, sql: """
                     SELECT id, name, type, summary, aliases_json, mention_count,
                            first_seen, last_seen, provenance, metadata_json
@@ -331,12 +326,6 @@ extension KnowledgeGraphStore {
         }
     }
 
-    private static func memoryDisclosure(_ db: Database, surface: String, personaID: String?) throws -> KnowledgeGraphMemoryDisclosure {
-        let records = try Row.fetchAll(db, sql: "SELECT \(MemoryStorage.memoryProjectionColumns) FROM memories")
-            .map(MemoryStorage.decodeMemoryProjection).map(MemoryRecord.init(stored:))
-        return KnowledgeGraphMemoryDisclosure(records: records, surface: surface, personaID: personaID)
-    }
-
     public static func completeSnapshotFromMemoryV2(
         memoryDir: URL,
         maxPages: Int,
@@ -350,7 +339,7 @@ extension KnowledgeGraphStore {
             try await pool.read { db in
                 let disclosure: KnowledgeGraphMemoryDisclosure?
                 if let surface {
-                    disclosure = try memoryDisclosure(db, surface: surface, personaID: personaID)
+                    disclosure = try KnowledgeGraphMemoryDisclosure(db, surface: surface, personaID: personaID)
                 } else {
                     disclosure = nil
                 }

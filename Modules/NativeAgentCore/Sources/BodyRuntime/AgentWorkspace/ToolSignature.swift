@@ -61,6 +61,10 @@ public enum ToolSignature {
     }
 
     private static func shape(_ property: [String: Any], depth: Int = 0) -> String {
+        if let kind = property[ThingArgument.mark] as? String {
+            let forms = property["anyOf"] as? [[String: Any]] ?? []
+            return forms.contains { type($0) == "array" } ? kind + "|[" + kind + "]" : kind
+        }
         if let alternatives = (property["anyOf"] ?? property["oneOf"]) as? [[String: Any]] {
             let shapes = alternatives.filter { type($0) != "null" }.map { shape($0, depth: depth) }
             if !shapes.isEmpty { return shapes.joined(separator: "|") }

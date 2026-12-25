@@ -8,6 +8,16 @@ import NativeAgentShared
 // Blueprint: | `Parts+BundledSeed.swift` | Parts bundled seed admission from the shipped current part contract; whether a kept version is that part |
 
 extension Parts {
+    func activeSeedFingerprint(_ id: String) throws -> String? {
+        guard let selected = try abilities.selectedPartSnapshot(id), selected.row["status"] == .string("active"),
+              let file = selected.file, AbilityStore.isSeed(file) else { return nil }
+        let digest = try selected.decodeCandidate(using: store).candidate.digest
+        guard selected.row["codeFingerprint"] == .string(digest) else {
+            throw Self.revisionFailure("state_changed", "The selected part differs from its sealed version.", id: id)
+        }
+        return digest
+    }
+
     package func seedCandidate(_ seed: AbilityStore.File, invocation: Invocation) async throws -> OwnedProgramStore.Candidate {
         let record = seed.record.filter { !["kind", "version"].contains($0.key) }
         guard case .string(let description)? = record["description"], !description.isEmpty else {
@@ -29,7 +39,7 @@ extension Parts {
     }
 
     func followsShipped(_ candidate: OwnedProgramStore.Candidate, invocation: Invocation) async throws -> Bool {
-        guard let url = try AbilityStore.seedCatalog().first(where: { $0.deletingPathExtension().lastPathComponent == candidate.id }) else { return false }
+        guard let url = try AbilityStore.seedURL(candidate.id) else { return false }
         let seed = try AbilityStore.decode(url)
         guard seed.kind == .part, seed.id == candidate.id, OwnedProgramStore.sameCode(seed.body, candidate.program.source) else { return false }
         return try await OwnedProgramStore.samePart(candidate, seedCandidate(seed, invocation: invocation))

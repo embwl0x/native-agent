@@ -44,6 +44,7 @@ extension CognitiveSubstrate {
             OrganismSemanticExpectation.scope(in: event.metadata, key: OrganismSemanticExpectation.mintMetadataKey) == nil
                 ? nil : concern
         }
+        let appraises = event.turnKind.contributesToLivedState && event.kind.nodeKind.takesAppraisal
         let appraisedCares: [CognitiveCare]
         if let feltConcern {
             appraisedCares = conversationalConcern == nil
@@ -54,12 +55,12 @@ extension CognitiveSubstrate {
                 ? "\(event.summary) \(event.subject.id) \(event.subject.label ?? "")"
                 : event.summary
             do {
-                if event.turnKind.contributesToLivedState {
+                if appraises {
                     appraisedCares = try await appraisalCares(in: aboutness, requiresEmbedding: isRhythmBreak)
                 } else { appraisedCares = [] }
             } catch {
                 try requireMindEpoch(epoch)
-                oweCareEmbedding(error)
+                careMeaningUnread(error)
                 return (false, ["appraisalUnavailable": .string(error.localizedDescription)])
             }
         }
@@ -94,17 +95,9 @@ extension CognitiveSubstrate {
                 return true
             }
         }
-        let buildsAffectBundle = configuration.enabled
-            && event.turnKind.contributesToLivedState
-        let defersInterpretation = buildsAffectBundle && Self.isUserAuthored(event.kind)
+        let defersInterpretation = appraises && Self.isUserAuthored(event.kind)
             && event.sessionId != nil && !helper
         let userAppraisal = AffectAppraisal()
-        let turnWarmthBoost = !defersInterpretation && (buildsAffectBundle || event.kind == .userMessageReceived)
-            ? relationalWarmthBoost(
-                for: event,
-                precomputed: relationalWarmthBoost(in: event.summary)
-              )
-            : 0
         let evicted = evictSpentVerificationNodes(before: event, at: now)
         let ingestOutcome = field.ingest(
             event,
@@ -138,29 +131,21 @@ extension CognitiveSubstrate {
         }
         if contributesToLivedState, event.kind == .userMessageReceived {
             lastUserPresenceAt = now
-            if turnWarmthBoost > 0 { lastWarmPresenceAt = now }
         }
-        let updatedAffect = contributesToLivedState && !defersInterpretation
+        let updatedAffect = appraises && !defersInterpretation
             ? applyAffectFromEvent(
                 event,
                 precomputedAppraisal: userAppraisal,
-                precomputedWarmthBoost: turnWarmthBoost
+                precomputedWarmthBoost: 0
             )
             : affect
         if contributesToLivedState, configuration.enabled, let ingestOutcome {
-            let semantic = semanticAppraisal(
-                for: event,
-                post: updatedAffect,
-                precomputedAppraisal: userAppraisal,
-                precomputedWarmthBoost: turnWarmthBoost,
-                precomputedCares: touchedCares
-            )
-            let tag = emotionTag(
-                for: event,
-                affect: updatedAffect,
-                semantic: semantic,
-                precomputedAppraisal: userAppraisal
-            )
+            var tag = (valence: 0.0, arousal: 0.0, warmth: 0.0)
+            if appraises {
+                let semantic = semanticAppraisal(for: event, post: updatedAffect, precomputedAppraisal: userAppraisal,
+                                                 precomputedWarmthBoost: 0, precomputedCares: touchedCares)
+                tag = emotionTag(for: event, affect: updatedAffect, semantic: semantic, precomputedAppraisal: userAppraisal)
+            }
             field.stampEmotionTag(
                 key: ingestOutcome.key,
                 tag: tag,

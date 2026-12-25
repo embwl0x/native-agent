@@ -4,7 +4,6 @@ import NativeAgentShared
 // Blueprint: | `CallBound.swift` | Call liveness, enclosing and default door deadlines, and interruption receipts |
 
 public enum CallBound {
-    private static let landingSeconds: TimeInterval = 5
     public static let settlementSeconds: TimeInterval = 30
     public static let quietSeconds: TimeInterval = 60
     public static let pingSeconds: Double = 10
@@ -52,11 +51,6 @@ public enum CallBound {
             parent?.moved()
             throw error
         }
-    }
-
-    package static func withinDoorLimit<T: Sendable>(deadlines: OperationDeadlines,
-        _ work: @escaping @Sendable (OperationDeadlines) async throws -> T) async throws -> T {
-        try await withLimit(seconds: landingSeconds, deadlines: deadlines, work)
     }
 
     private static func withLimit<T: Sendable>(seconds: TimeInterval, deadlines: OperationDeadlines,

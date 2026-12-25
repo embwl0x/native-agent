@@ -7,20 +7,21 @@ import NativeAgentShared
 // Blueprint: | `ToolDispatcher+DeskRead.swift` | Canonical Desk paging with demand-driven text search and peer names |
 
 extension ToolDispatcher {
-    func impl_desk_read(input: DeskReadArgs) async throws -> JSONValue {
+    func impl_desk_read(input: DeskReadArgs, turn: Turn? = nil, reach: Reach = .mind) async throws -> JSONValue {
         let store = deskStore()
-        let state: DeskState
-        do { state = try await store.liveState() }
-        catch let error as DeskError where error.needsJournalRepair {
-            throw ToolFailureError(error.localizedDescription, effects: .none, owner: "Desk",
-                nextCall: DeskRepairAction.nextCall, code: "desk_unavailable")
+        let desk: DeskCirculation
+        do { desk = try await store.readCirculation(at: Date()) }
+        catch let error as DeskError where error.closesDesk {
+            throw ToolFailureError(error.localizedDescription, effects: .none, owner: "Desk", code: "desk_unavailable")
         }
-        let offsets = [("limit", input.limit), ("offset", input.offset?.value), ("notes_offset", input.notesOffset?.value),
-                       ("refs_offset", input.refsOffset?.value), ("detail_offset", input.detailOffset?.value), ("archived_offset", input.archivedOffset)]
+        let state = desk.state
+        let offsets = [("limit", input.limit), ("offset", input.offset), ("notes_offset", input.notesOffset),
+                       ("refs_offset", input.refsOffset), ("detail_offset", input.detailOffset), ("archived_offset", input.archivedOffset)]
+        let most = reach.rows(.max, usual: 25, most: 100)
         for (key, supplied) in offsets {
             guard let value = supplied else { continue }
-            guard value >= (key == "limit" ? 1 : 0), value <= (key == "limit" ? 100 : 1_000_000) else {
-                throw ToolFailureError("\(key) must be an integer in \(key == "limit" ? "1…100" : "0…1000000").", argumentPath: "$.\(key)",
+            guard value >= (key == "limit" ? 1 : 0), value <= (key == "limit" ? most : 1_000_000) else {
+                throw ToolFailureError("\(key) must be an integer in \(key == "limit" ? "1…\(most)" : "0…1000000").", argumentPath: "$.\(key)",
                     effects: .none, code: "invalid_input")
             }
         }
@@ -64,14 +65,18 @@ extension ToolDispatcher {
         }
         let includeArchived = (input.includeArchived ?? false)
         let waitingOnUser = input.waitingOnUser == true
+        let onUser = waitingOnUser ? await WaitingList.at(dataRoot).refresh() : .init()
+        let waitingHandles = onUser.face.records
         var ownerUnknown = false
         func matchesUserWait(_ item: DeskItem) -> Bool {
             let waits = OwnerAttentionPolicy.waitsOnOwner(item, dataRoot: dataRoot)
             if waits == nil { ownerUnknown = true }
-            return waits == true
+            return waitingHandles.contains(item.handle)
         }
-        let exact = try handle.map { try state.matching($0) } ?? []
-        let rawMatches: [DeskItem]
+        var exact = try handle.map { try state.matching($0) } ?? []
+        let bareID = handle.flatMap { UUID(uuidString: $0) }.map(DeskClock.handle)
+        var noteHits: [String: DeskEntry.Excerpt] = [:]
+        let rawMatches: [DeskItem]?
         if let handle {
             if exact.isEmpty, !includeArchived {
                 let card: InboxItemRecord?
@@ -81,15 +86,15 @@ extension ToolDispatcher {
                                            owner: "inbox", code: "inbox_unreadable")
                 }
                 if let card {
-                    var read: [String: JSONValue] = ["status": .string("ok"), "kind": .string("inbox_card"), "id": .string(card.id),
-                        "source": .string(card.source), "title": .string(card.title), "summary": .string(card.summary),
-                        "created_at": .string(card.created_at), "card_status": .string(card.status),
-                        "actions": .array(card.actions.map { .string($0.label) }),
-                        "next_call": .object(["tool": .string("app"), "input": .object(["page": .string("inbox"), "item": .string(card.id)])]),
-                        "note": .string("An Inbox card, read whole; its page item carries its buttons.")]
-                    if let detail = card.detail { read["detail"] = .string(detail) }
-                    return .object(read)
+                    await WaitingList.at(dataRoot).current().face.mark([card.id], turn: turn, dataRoot: dataRoot)
+                    return try DeskReading(card: .init(id: card.id, title: card.title, summary: card.summary, detail: card.detail,
+                        status: card.status, source: card.source, createdAt: card.created_at, actions: card.actions.map(\.label),
+                        nextCall: DoorCall(page: "inbox", item: card.id),
+                        note: "An Inbox card, read whole; its page item carries its buttons.")).answer(status: "ok")
                 }
+            }
+            if exact.isEmpty, let bareID { exact = state.items.filter { $0.handle == bareID } }
+            if exact.isEmpty, !includeArchived {
                 throw ToolFailureError("No live item has handle '\(handle)'; desk.read lists the current handles.", argumentPath: "$.handle",
                     effects: .none, code: "invalid_input")
             }
@@ -97,75 +102,82 @@ extension ToolDispatcher {
         } else if query?.isEmpty == false || day != nil || waitingOnUser {
             rawMatches = state.items.filter { item in
                 guard matchesDate(item.updatedAt) else { return false }
-                let matchesQuery = queueList ? MyQueue.entry(item) != nil : matchesText(
-                    [item.alias, item.handle, item.project, item.title, item.summary ?? ""]
+                if queueList {
+                    return MyQueue.entry(item) != nil && (!waitingOnUser || matchesUserWait(item))
+                }
+                let direct = matchesText([item.alias, item.handle, item.project, item.title, item.summary ?? ""]
                     + (item.step.map { [$0.words, $0.source ?? ""] } ?? []))
-                return matchesQuery && (!waitingOnUser || matchesUserWait(item))
+                if !direct, let query {
+                    for note in item.notes.reversed() {
+                        guard let range = note.text.range(of: query, options: options, locale: locale) else { continue }
+                        noteHits[item.handle] = .init(note, around: range.lowerBound)
+                        break
+                    }
+                    guard noteHits[item.handle] != nil else { return false }
+                }
+                return !waitingOnUser || matchesUserWait(item)
             }
         } else {
-            rawMatches = []
+            rawMatches = nil
         }
-        var archiveProjection = ""
-        var archivedMatchCount = 0
-        var nextArchiveRead: JSONValue = .null
-        var archives: JSONValue = .null
+        var archives: DeskReading.Archives?
+        var nextArchiveRead: DoorCall?
         if includeArchived {
-            let reference = handle.map(DeskState.reference)
-            let archived = try await store.archivedRecords().filter { record in
+            let reference = bareID ?? handle.map(DeskState.reference)
+            let reading = await store.archiveReading()
+            let archived = reading.records.filter { record in
                 guard matchesDate(record.closedAt) else { return false }
                 if let reference { return record.handle == reference }
                 return matchesText([record.handle, record.project, record.title, record.summary])
             }
-            archivedMatchCount = archived.count
-            let limit = input.limit ?? 25
-            let offset = input.archivedOffset ?? input.offset?.value ?? 0
-            let shown = Array(archived.dropFirst(offset).prefix(limit))
-            let archiveText = shown.map {
-                "  \($0.handle) \($0.finalStatus.rawValue) \($0.project) · \($0.title) — \($0.summary)"
-            }.joined(separator: "\n")
-            archiveProjection = "\n\narchived (\(archived.count) matching, offset \(offset)):\n" + archiveText
-            archives = .object([
-                "items": .array(shown.map { .object([
-                    "handle": .string($0.handle), "title": .string($0.title), "project": .string($0.project),
-                    "summary": .string($0.summary), "status": .string($0.finalStatus.rawValue), "closed_at": .string($0.closedAt),
-                ]) }),
-                "total": .int(Int64(archived.count)), "count": .int(Int64(shown.count)),
-                "limit": .int(Int64(limit)), "offset": .int(Int64(offset)), "has_more": .bool(offset + shown.count < archived.count),
-            ])
-            if offset + shown.count < archived.count {
-                var args: [String: JSONValue] = ["include_archived": .bool(true), "archived_offset": .int(Int64(offset + shown.count)),
-                    "limit": .int(Int64(limit))]
+            let limit = reach.rows(input.limit, usual: 25, most: 100)
+            let offset = input.archivedOffset ?? input.offset ?? 0
+            var spent = 0
+            let items = try reach.told(archived.dropFirst(offset).prefix(limit), spent: &spent) {
+                DeskReading.Archived(handle: $0.handle, title: $0.title, project: $0.project, summary: $0.summary,
+                                     status: $0.finalStatus.rawValue, closedAt: $0.closedAt)
+            }
+            let end = offset + items.count
+            archives = .init(items: items, total: archived.count, count: items.count, limit: reach.isCode ? nil : limit, offset: offset,
+                             hasMore: end < archived.count, issue: reading.issue)
+            if end < archived.count {
+                var args: [String: JSONValue] = ["include_archived": .bool(true), "archived_offset": .int(Int64(end))]
+                args["limit"] = reach.isCode ? input.limit.map { .int(Int64($0)) } : .int(Int64(limit))
                 if let handle, !handle.isEmpty { args["handle"] = .string(handle) }
                 if let query, !query.isEmpty { args["query"] = .string(query) }
                 args["updated_on"] = input.updatedOn.map(JSONValue.string)
                 args["waiting_on_user"] = input.waitingOnUser.map(JSONValue.bool)
-                nextArchiveRead = .object(["tool": .string("app"), "input": .object([
-                    "action": .string("desk.read"), "args": .object(args)])])
+                nextArchiveRead = DoorCall("desk.read", args)
             }
         }
-        if let handle, archivedMatchCount == 0, exact.isEmpty {
+        let partial = archives?.issue != nil
+        if let handle, !partial, archives?.total ?? 0 == 0, exact.isEmpty {
             throw deskInvalid("handle", reason: "No item has handle '\(handle)'; desk.read lists the current handles.")
         }
         lazy var peerNames = deskPeerName()
-        guard case .object(var result) = try Self.workspaceDesk(state: state, input: input, handle: handle, query: query,
-            queueList: queueList, matches: rawMatches, dataRoot: dataRoot, peerName: { peerNames($0) }) else {
-            preconditionFailure("Desk projection must be an object")
+        let page = try Self.workspaceDesk(desk: desk, input: input, handle: handle, query: query,
+            queueList: queueList, matches: rawMatches, noteHits: noteHits, dataRoot: dataRoot, reach: reach, peerName: { peerNames($0) })
+        let ownerRead = ownerUnknown ? "Some named waits could not be matched because the saved user name was unavailable." : nil
+        switch page {
+        case .changed(let refusal): return refusal
+        case .queue(var list):
+            list.archives = archives
+            list.archivesTotal = archives?.total
+            list.archivesHasMore = archives?.hasMore
+            list.nextArchiveRead = nextArchiveRead
+            list.waitingOnUserRead = ownerRead
+            return try list.answer(status: partial ? "partial" : "ok")
+        case .item(var read), .list(var read, _):
+            var found = true
+            if case .list(_, let listed) = page { found = listed || archives?.total ?? 0 > 0 }
+            if found || partial { read.detail = nil }
+            read.archives = archives
+            read.archivesTotal = archives?.total
+            read.archivesHasMore = archives?.hasMore
+            read.nextArchiveRead = nextArchiveRead
+            read.waitingOnUserRead = ownerRead
+            read.table = .init(ref: MakeStudio.tableRef, title: "The table")
+            return try read.answer(status: partial ? "partial" : found ? "ok" : "not_found")
         }
-        if includeArchived {
-            result["archives"] = archives
-            result["archived_projection"] = .string(archiveProjection)
-            result["archivedMatchCount"] = .int(Int64(archivedMatchCount))
-            result["next_archive_read"] = nextArchiveRead
-            result["archives_has_more"] = .bool(nextArchiveRead != .null)
-            result["archives_total"] = .int(Int64(archivedMatchCount))
-            if archivedMatchCount > 0 { result["status"] = .string("ok"); result["detail"] = nil }
-        }
-        if ownerUnknown {
-            result["waiting_on_user_read"] = .object(["status": .string("unknown"),
-                "detail": .string("Some named waits could not be matched because the saved user name was unavailable.")])
-        }
-        result["table"] = .object(["ref": .string(MakeStudio.tableRef), "title": .string("The table"),
-            "read": .object(["piece": .string(MakeStudio.tableRef)])])
-        return .object(result)
     }
 }

@@ -25,13 +25,14 @@ internal struct ManagedLoopRunner: LoopRunner {
     }
 
     func tickOutcome(
-        ifRegistered stillRegistered: @Sendable () async -> Bool, execution: ManagedLoopExecution
+        ifRegistered stillRegistered: @Sendable () async -> Bool,
+        record: @escaping @Sendable (LoopTickOutcome, Date) async -> Void
     ) async -> LoopTickOutcome {
-        guard let token = await gate.acquireOrJoin(startedAt: Date()) else {
+        guard let startedAt = await gate.acquireOrJoin() else {
             return .skipped(reason: LoopTickOutcome.coalescedSkipReason, kind: .coalesced)
         }
         if !(await stillRegistered()) {
-            await gate.finish(token: token)
+            await gate.finish()
             await onFinished()
             return .skipped(reason: LoopTickOutcome.notDueSkipReason, kind: .notDue)
         }
@@ -47,24 +48,19 @@ internal struct ManagedLoopRunner: LoopRunner {
             if !Task.isCancelled && !outcome.isHealthNeutralSkip {
                 PhysiologySelfWriteRegistry.shared.stampAfterTick(loopId: loopId)
             }
-            await finishAfterRecording(token: token, accounting: execution.accounting)
             return outcome
         }
-        await gate.retain(child, token: token)
-        return await withTaskCancellationHandler {
+        await gate.retain(child)
+        let outcome = await withTaskCancellationHandler {
             await child.value
         } onCancel: {
             child.cancel()
         }
-    }
-
-    private func finishAfterRecording(
-        token: UInt64, accounting: LoopTickAccounting
-    ) async {
-        let release: @Sendable () async -> Void = {
-            await gate.finish(token: token)
+        await settle {
+            await record(outcome, startedAt)
+            await gate.finish()
             await onFinished()
         }
-        await accounting.releaseAfterRecording(release)
+        return outcome
     }
 }

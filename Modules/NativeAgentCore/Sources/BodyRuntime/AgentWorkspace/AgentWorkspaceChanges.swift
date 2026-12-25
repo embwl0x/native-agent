@@ -1,5 +1,5 @@
 import Foundation
-import CryptoKit
+import NativeAgentShared
 import PersistenceCore
 import MacNerves
 // Blueprint: | `AgentWorkspaceChanges.swift` | `AgentWorkspaceChanges`: resident source-stamped conversation comparison |
@@ -57,8 +57,8 @@ enum AgentWorkspaceChanges {
         let replyFingerprint: String?
         if source.tool == "agent_read" {
             if case .array(let exchanges)? = digestInput["exchanges"] {
-                replyFingerprint = hash(.array(exchanges.map { selected($0.objectValue ?? [:], ["text", "message_id", "conversation_id", "task_id",
-                    "artifacts"]) }))
+                replyFingerprint = hash(.array(exchanges.map { selected($0.objectValue ?? [:], ["answer", "exchange", "message_id", "conversation_id",
+                    "task_id", "artifacts"]) }))
             } else {
                 replyFingerprint = hash(selected(digestInput, ["reply", "parts", "artifacts"]))
             }
@@ -124,11 +124,11 @@ enum AgentWorkspaceChanges {
                   row["ok"] != .bool(false), row["error"] == nil, row["error_code"] == nil,
                   case .array(let entries)? = row["entries"],
                   entries.allSatisfy({ value in
-                      guard let entry = value.objectValue, case .string? = entry["id"], case .string? = entry["bot"] else { return false }
+                      guard let entry = value.objectValue, case .string? = entry["id"], case .string? = entry["bot_id"] else { return false }
                       return true
                   }) else { return nil }
             return .object(["entries": .array(entries.map {
-                selected($0.objectValue ?? [:], ["id", "bot", "agent_name", "runAt", "headline", "status", "changedSinceLastGood"])
+                selected($0.objectValue ?? [:], ["id", "bot_id", "agent_name", "run_at", "headline", "run_status", "changed_since_last_good"])
             }), "truncated": row["truncated"] ?? .bool(false), "order": row["order"] ?? .string("oldest_first")])
         }
         guard let row = result.objectValue, successful(row) else { return nil }
@@ -143,18 +143,17 @@ enum AgentWorkspaceChanges {
             if case .array(let exchanges)? = row["exchanges"] {
                 guard exchanges.allSatisfy({ $0.objectValue != nil }) else { return nil }
                 return .object(["exchanges": .array(exchanges.map { exchange in
-                    selected(exchange.objectValue ?? [:], ["from", "text", "message_id", "conversation_id", "task_id", "reply_state", "execution_state",
-                        "needs_input", "needs_authentication", "artifacts"])
+                    selected(exchange.objectValue ?? [:], ["at", "asked_by", "asked", "answer", "headline", "exchange", "message_id", "conversation_id",
+                        "task_id", "standing", "ended", "state", "needs_input", "needs_authentication", "artifacts"])
                 }), "state": row["state"] ?? row["status"] ?? .null])
             }
             guard row["reply"] != nil || row["state"] != nil else { return nil }
-            return selected(row, ["agent", "conversation", "state", "status", "reply", "last_send_completed", "last_send_terminal", "last_send_needs_input",
-                "last_send_needs_authentication", "completed", "terminal", "needs_input", "needs_authentication", "artifacts", "parts"])
+            return selected(row, ["agent", "conversation", "state", "status", "reply", "completed", "terminal", "needs_input", "needs_authentication", "artifacts", "parts"])
         case "chat_conversations":
-            guard row["conversation_session_id"] != nil, case .array(let messages)? = row["messages"],
+            guard row["session_id"] != nil, case .array(let messages)? = row["messages"],
                   messages.allSatisfy({ $0.objectValue.map(successful) == true }),
                   row["coverage"] != .string("incomplete_transcript") else { return nil }
-            return .object(["conversation_session_id": row["conversation_session_id"] ?? .null,
+            return .object(["conversation_session_id": row["session_id"] ?? .null,
                 "last_message_id": row["last_message_id"] ?? .null,
                 "messages": .array(messages.map { selected($0.objectValue ?? [:], ["role", "text", "message_id"]) }),
                 "reply_available": row["reply_available"] ?? .null])
@@ -196,6 +195,6 @@ enum AgentWorkspaceChanges {
     }
     private static func hash(_ value: JSONValue) -> String? {
         guard let data = try? value.serializedData(pretty: false), data.count <= 512 * 1024 else { return nil }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.of(data)
     }
 }

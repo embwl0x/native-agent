@@ -14,7 +14,8 @@ enum ActivitySection: String, Sendable, Identifiable {
 
     var sheetTitle: String {
         switch self {
-        case .approvals, .inbox: "Inbox"
+        case .approvals: "Approvals and past decisions"
+        case .inbox: "Inbox"
         case .memoryProposals: "Memories to look at"
         case .cognitionProposals: "Growth proposals"
         }
@@ -28,7 +29,8 @@ struct TodayView: View {
     @State private var sheet: ActivitySection?
 
     var body: some View {
-        FacePageView(page: "today", readsAlways: true)
+        FacePageView(page: "today", readsAlways: true, activity: openSection)
+            .readingPieces(enabled: !quietOffscreenRead && sheet == nil) { appModel.sawNews($0) }
             .pageSheet(item: $sheet) { section in
                 PageSheetHost(title: section.sheetTitle, onDone: { sheet = nil }) {
                     switch section {
@@ -53,6 +55,19 @@ struct TodayView: View {
                 guard !quietOffscreenRead else { return }
                 sheet = nil
             }
+    }
+
+    static func decisions(_ inbox: PartFace, waiting: WaitingFace) -> PartFace {
+        let approvals = Set(waiting.matters.filter { $0.kind == .approval }.map(\.rowID))
+        var face = inbox
+        face.sections.removeAll { $0.id == "news" || $0.id == "went-wrong" }
+        if waiting.isRead, let index = face.sections.firstIndex(where: { $0.id == "waiting" }) {
+            face.sections[index].rows.removeAll { !approvals.contains($0.id) }
+            if face.sections[index].rows.isEmpty, face.sections[index].footer == nil {
+                face.sections[index].footer = waiting.issue ?? "No approvals are waiting on you."
+            }
+        }
+        return face
     }
 
     private func openSection(_ section: ActivitySection) {

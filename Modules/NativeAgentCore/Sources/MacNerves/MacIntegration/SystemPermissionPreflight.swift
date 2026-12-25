@@ -15,87 +15,7 @@ import OSLog
 import PersistenceCore
 import Photos
 import UserNotifications
-// Blueprint: | `SystemPermissionPreflight.swift` | Observed OS grants, request admission and one capability vocabulary for permission cards |
-
-public enum SystemPermissionCapability: String, CaseIterable, Sendable {
-    case speechRecognition
-    case microphone
-    case accessibility
-    case location
-    case fullDiskAccess
-    case screenRecording
-    case inputMonitoring
-    case automation
-    case calendars
-    case reminders
-    case contacts
-    case notifications
-    case bluetooth
-    case camera
-    case photos
-
-    public static let requestable = allCases.filter { $0 != .automation }.map(\.rawValue).joined(separator: ", ")
-
-    public var displayName: String {
-        switch self {
-        case .speechRecognition: return "Speech Recognition"
-        case .microphone: return "Microphone"
-        case .accessibility: return MacFourVerbsReply.accessibilityGrantName
-        case .location: return "Location Services"
-        case .fullDiskAccess: return "Full Disk Access"
-        case .screenRecording: return "Screen Recording"
-        case .inputMonitoring: return "Input Monitoring"
-        case .automation: return "Automation"
-        case .calendars: return "Calendar"
-        case .reminders: return "Reminders"
-        case .contacts: return "Contacts"
-        case .notifications: return "Notifications"
-        case .bluetooth: return "Bluetooth"
-        case .camera: return "Camera"
-        case .photos: return "Photos"
-        }
-    }
-
-    public var purpose: String {
-        switch self {
-        case .speechRecognition: return "turn what you say into words"
-        case .microphone: return "hear you when you talk to me"
-        case .accessibility: return "click, type and move windows on your Mac when you ask"
-        case .location: return "know where this Mac is when you ask"
-        case .fullDiskAccess: return "read your Messages history and other protected files when you ask"
-        case .screenRecording: return "see your screen when you ask"
-        case .inputMonitoring: return "tell when you're at the Mac, and your typing from mine"
-        case .automation: return "work in your apps when you ask"
-        case .calendars: return "read your calendar and add events"
-        case .reminders: return "read your reminders and add new ones"
-        case .contacts: return "look up the people you mention"
-        case .notifications: return "let you know when something needs you"
-        case .bluetooth: return "work with a Bluetooth device when you ask"
-        case .camera: return "use the camera when you ask"
-        case .photos: return "find photos in your library when you ask"
-        }
-    }
-
-    public var settingsAnchor: String? {
-        switch self {
-        case .speechRecognition: return "Privacy_SpeechRecognition"
-        case .microphone: return "Privacy_Microphone"
-        case .accessibility: return "Privacy_Accessibility"
-        case .location: return "Privacy_LocationServices"
-        case .fullDiskAccess: return "Privacy_AllFiles"
-        case .screenRecording: return "Privacy_ScreenCapture"
-        case .inputMonitoring: return "Privacy_ListenEvent"
-        case .automation: return "Privacy_Automation"
-        case .calendars: return "Privacy_Calendars"
-        case .reminders: return "Privacy_Reminders"
-        case .contacts: return "Privacy_Contacts"
-        case .notifications: return nil
-        case .bluetooth: return "Privacy_Bluetooth"
-        case .camera: return "Privacy_Camera"
-        case .photos: return "Privacy_Photos"
-        }
-    }
-}
+// Blueprint: | `SystemPermissionPreflight.swift` | Observed OS grants and request admission for permission cards |
 
 public enum SystemPermissionStatus: String, Sendable {
     case granted
@@ -109,11 +29,24 @@ public struct SystemPermissionSnapshot: Sendable, Equatable {
     public let capability: SystemPermissionCapability
     public let status: SystemPermissionStatus
     public let detail: String
+    public let appClosed: Bool
+    public let limit: String?
 
-    public init(capability: SystemPermissionCapability, status: SystemPermissionStatus, detail: String = "") {
+    public var needsRestart: Bool {
+        status == .granted && SystemPermissionPreflight.appliesAtLaunch.contains(capability)
+            && !SystemPermissionPreflight.grantedAtLaunch.contains(capability)
+    }
+
+    public var canPrompt: Bool {
+        appClosed || (status == .notDetermined && !SystemPermissionPreflight.keptInSettings.contains(capability))
+    }
+
+    public init(capability: SystemPermissionCapability, status: SystemPermissionStatus, detail: String = "", appClosed: Bool = false, limit: String? = nil) {
         self.capability = capability
         self.status = status
         self.detail = detail
+        self.appClosed = appClosed
+        self.limit = limit
     }
 }
 
@@ -207,17 +140,6 @@ public enum SystemPermissionPreflight {
         return held.contains(capability) ? .granted : .denied
     }
 
-    @concurrent public static func awaitingLaunch(_ ids: [String]) async -> [SystemPermissionCapability] {
-        var cached: Set<SystemPermissionCapability>??
-        var result: [SystemPermissionCapability] = []
-        for capability in launchPending(ids) {
-            if await statusAsync(capability, cached: &cached) == .granted {
-                result.append(capability)
-            }
-        }
-        return result
-    }
-
     public static func cardSettingsCapability(_ id: String) -> SystemPermissionCapability? {
         if id.hasPrefix("privacy:") {
             let capability = SystemPermissionCapability(rawValue: String(id.dropFirst(8)))
@@ -250,8 +172,8 @@ public enum SystemPermissionPreflight {
         return ids.compactMap { id in
             guard let pane = cardSettingsCapability(id), keptInSettings.contains(pane), seen.insert(pane).inserted else { return nil }
             return pane == .fullDiskAccess
-                ? "\(pane.displayName): add NativeAgent from Finder to the pane that opens, then turn it on."
-                : "\(pane.displayName): turn on NativeAgent in the pane that opens."
+                ? "For \(pane.displayName), drag NativeAgent into the list that opens, then turn it on."
+                : "For \(pane.displayName), turn on NativeAgent in the pane that opens."
         }
     }
 
@@ -289,26 +211,22 @@ public enum SystemPermissionPreflight {
         }
     }
 
+    private static func speechStatus(_ status: SFSpeechRecognizerAuthorizationStatus) -> SystemPermissionStatus {
+        switch status {
+        case .authorized: .granted
+        case .denied: .denied
+        case .restricted: .restricted
+        case .notDetermined: .notDetermined
+        @unknown default: .unknown
+        }
+    }
+
     public static func status(_ capability: SystemPermissionCapability) -> SystemPermissionStatus {
         switch capability {
         case .speechRecognition:
-            switch SFSpeechRecognizer.authorizationStatus() {
-            case .authorized: return .granted
-            case .denied: return .denied
-            case .restricted: return .restricted
-            case .notDetermined: return .notDetermined
-            @unknown default: return .unknown
-            }
-        case .microphone:
-            switch AVCaptureDevice.authorizationStatus(for: .audio) {
-            case .authorized: return .granted
-            case .denied: return .denied
-            case .restricted: return .restricted
-            case .notDetermined: return .notDetermined
-            @unknown default: return .unknown
-            }
-        case .camera:
-            switch AVCaptureDevice.authorizationStatus(for: .video) {
+            return speechStatus(SFSpeechRecognizer.authorizationStatus())
+        case .microphone, .camera:
+            switch AVCaptureDevice.authorizationStatus(for: capability == .camera ? .video : .audio) {
             case .authorized: return .granted
             case .denied: return .denied
             case .restricted: return .restricted
@@ -323,14 +241,7 @@ public enum SystemPermissionPreflight {
             case .notDetermined: return .notDetermined
             @unknown default: return .unknown
             }
-        case .photos:
-            switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
-            case .authorized, .limited: return .granted
-            case .denied: return .denied
-            case .restricted: return .restricted
-            case .notDetermined: return .notDetermined
-            @unknown default: return .unknown
-            }
+        case .photos: return photosAuthorization().status
         case .accessibility:
             return AXIsProcessTrusted() ? .granted : .denied
         case .location:
@@ -431,15 +342,7 @@ public enum SystemPermissionPreflight {
             )
             return current
         }
-        let resolved = await awaitSpeechAuthorization()
-        let mapped: SystemPermissionStatus
-        switch resolved {
-        case .authorized: mapped = .granted
-        case .denied: mapped = .denied
-        case .restricted: mapped = .restricted
-        case .notDetermined: mapped = .notDetermined
-        @unknown default: mapped = .unknown
-        }
+        let mapped = speechStatus(await awaitSpeechAuthorization())
         logger.info(
             "speech-recognition preflight: prompt resolved \(mapped.rawValue, privacy: .public)"
         )
@@ -452,32 +355,35 @@ extension SystemPermissionPreflight {
     @concurrent public static func cardBlockReason(
         _ ids: [String], mode: InlineInteraction.AccessMode?, requiresLaunch: Bool = false
     ) async -> String? {
-        var cached: Set<SystemPermissionCapability>??
-        let pending = requiresLaunch ? launchPending(ids) : []
-        for id in ids {
-            guard let gate = cardSettingsCapability(id) else { continue }
-            let reading = await cardReading(id, gate: gate, mode: mode, cached: &cached)
+        cardBlockReason(await cardReadings(ids, mode: mode, throughFirstDenial: true), requiresLaunch: requiresLaunch)
+    }
+
+    public static func cardBlockReason(_ readings: [(id: String, reading: SystemPermissionSnapshot)], requiresLaunch: Bool) -> String? {
+        for (_, reading) in readings {
+            let gate = reading.capability
             if reading.status == .granted {
-                if pending.contains(gate) {
+                if requiresLaunch && reading.needsRestart {
                     return "\(gate.displayName) is on, and it takes effect after I restart: use Restart on this card."
                 }
                 continue
             }
-            if gate == .automation, !reading.detail.isEmpty { return reading.detail }
-            if reading.status == .unknown { return warningSummary(for: reading) }
-            return "macOS hasn't allowed \(gate.displayName) yet. Return after turning it on; I'll continue."
+            if reading.status == .restricted { return warningSummary(for: reading) }
+            if reading.status == .unknown { return "I couldn't confirm \(gate.displayName) on this Mac." }
+            return "I need \(gate.displayName) for this. You can turn it on in System Settings."
         }
         return nil
     }
 
     @concurrent public static func cardReadings(
-        _ ids: [String], mode: InlineInteraction.AccessMode?
+        _ ids: [String], mode: InlineInteraction.AccessMode?, throughFirstDenial: Bool = false
     ) async -> [(id: String, reading: SystemPermissionSnapshot)] {
         var cached: Set<SystemPermissionCapability>??
         var readings: [(id: String, reading: SystemPermissionSnapshot)] = []
         for id in ids {
             guard let gate = cardSettingsCapability(id) else { continue }
-            readings.append((id, await cardReading(id, gate: gate, mode: mode, cached: &cached)))
+            let reading = await cardReading(id, gate: gate, mode: mode, cached: &cached)
+            readings.append((id, reading))
+            if throughFirstDenial, reading.status != .granted { break }
         }
         return readings
     }
@@ -494,12 +400,21 @@ extension SystemPermissionPreflight {
             case .string("needs_consent"): .notDetermined
             default: .unknown
             }
-            return .init(capability: gate, status: status, detail: (try? permission.serialize(pretty: false)) ?? "Automation consent unavailable.")
+            return .init(capability: gate, status: status, detail: (try? permission.serialize(pretty: false)) ?? "Automation consent unavailable.",
+                         appClosed: permission.objectValue?["code"] == .int(-600))
         }
         switch gate {
         case .notifications: return .init(capability: gate, status: await notificationStatus())
         case .fullDiskAccess: return fullDiskAccessSnapshot()
-        default: return .init(capability: gate, status: await cardStatus(gate, mode: mode, cached: &cached))
+        case .photos: return photosAuthorization()
+        case .contacts:
+            let contacts = contactsAuthorization()
+            return .init(capability: gate, status: contacts.grant, limit: contacts.limited ? "Selected contacts only" : nil)
+        case .calendars:
+            let access = EKEventStore.authorizationStatus(for: .event)
+            guard access == .writeOnly else { return .init(capability: gate, status: mapEKStatus(access)) }
+            return .init(capability: gate, status: mode == .write ? .granted : .denied, limit: "Adding events only")
+        default: return .init(capability: gate, status: await statusAsync(gate, cached: &cached))
         }
     }
 
@@ -512,76 +427,66 @@ extension SystemPermissionPreflight {
             default: return 0
             }
         }
-        return ids.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+        var seen = Set<String>()
+        let unique = ids.filter { seen.insert(grantTarget($0) ?? $0).inserted }
+        return unique.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
     }
 
     @concurrent public static func waitingOn(
         _ ids: [String], mode: InlineInteraction.AccessMode?, passed: Set<String> = []
     ) async -> InlineInteraction.WaitingOn? {
-        var cached: Set<SystemPermissionCapability>??
-        let pending = launchPending(ids)
+        waitingOn(await cardReadings(frictionOrder(ids), mode: mode), passed: passed)
+    }
+
+    public static func waitingOn(_ readings: [(id: String, reading: SystemPermissionSnapshot)], passed: Set<String>) -> InlineInteraction.WaitingOn? {
         var restart = false
-        var left: [String] = []
-        for id in frictionOrder(ids) {
-            guard let gate = cardSettingsCapability(id) else { continue }
-            let reading = await cardReading(id, gate: gate, mode: mode, cached: &cached)
+        var left: String?
+        for (id, reading) in readings {
             if reading.status == .granted {
-                if pending.contains(gate) { restart = true }
+                if reading.needsRestart { restart = true }
                 continue
             }
             if !passed.contains(id) { return .target(id) }
-            left.append(id)
+            if left == nil { left = id }
         }
-        if restart || left.contains(where: { cardSettingsCapability($0).map(appliesAtLaunch.contains) == true }) { return .restart }
-        return left.first.map { .target($0) }
+        if restart { return .restart }
+        return left.map { .target($0) }
     }
-
-    public static func launchPending(_ ids: [String]) -> [SystemPermissionCapability] {
-        var seen: Set<SystemPermissionCapability> = []
-        return frictionOrder(ids).compactMap(cardSettingsCapability).filter {
-            appliesAtLaunch.contains($0) && !grantedAtLaunch.contains($0) && seen.insert($0).inserted
-        }
-    }
-
-    public static let reach: [SystemPermissionCapability] = [.notifications, .calendars, .reminders, .contacts, .microphone, .speechRecognition,
-        .accessibility, .screenRecording, .inputMonitoring, .fullDiskAccess]
 
     @concurrent public static func reachNow() async -> (text: String, detail: JSONValue) {
         var cached: Set<SystemPermissionCapability>??
         var granted: [String] = [], off: [String] = [], restart: [String] = [], unknown: [String] = []
         var fields: [String: JSONValue] = [:]
-        for target in frictionOrder(reach.map { "privacy:" + $0.rawValue }) {
-            guard let gate = cardSettingsCapability(target) else { continue }
-            let reading = await cardReading(target, gate: gate, mode: nil, cached: &cached)
+        var automation: [String] = []
+        for sense in await SystemPermissionSense.onThisMac() {
+            let gate = sense.capability, key = gate == .automation ? "automation." + sense.name.lowercased() : gate.rawValue
+            let reading = await cardReading(sense.id, gate: gate, mode: nil, cached: &cached)
+            if gate == .automation {
+                let words = switch reading.status {
+                case .granted: "granted"
+                case .denied, .restricted: "denied"
+                case .notDetermined: "not asked yet"
+                case .unknown: reading.appClosed ? "unread while \(sense.name) is not running" : "unknown (" + reading.detail + ")"
+                }
+                automation.append(sense.name + " " + words)
+                fields[key] = .string(reading.appClosed ? "app_not_running" : reading.status == .notDetermined ? "not_determined" : reading.status.rawValue)
+                continue
+            }
             switch reading.status {
             case .unknown:
                 let cause = reading.detail.isEmpty ? "macOS gave no reading" : reading.detail
                 unknown.append(gate.displayName + " (" + cause + ")")
-                fields[gate.rawValue] = .object(["status": .string("unknown"), "cause": .string(cause)])
-            case .granted where !launchPending([target]).isEmpty:
+                fields[key] = .object(["status": .string("unknown"), "cause": .string(cause)])
+            case .granted where reading.needsRestart:
                 restart.append(gate.displayName)
-                fields[gate.rawValue] = .string("granted_after_restart")
+                fields[key] = .string("granted_after_restart")
             case .granted:
                 granted.append(gate.displayName)
-                fields[gate.rawValue] = .string("granted")
+                fields[key] = .string("granted")
             case .denied, .notDetermined, .restricted:
                 off.append(gate.displayName)
-                fields[gate.rawValue] = .string(reading.status.rawValue)
+                fields[key] = .string(reading.status.rawValue)
             }
-        }
-        var automation: [String] = []
-        for app in AppleScriptExecution.automationTargetApps {
-            guard let bundleID = AppleScriptExecution.automationTargetBundleIDs[app] else { continue }
-            guard case .object(let probe) = await AppleScriptExecution.automationPermission(bundleID: bundleID) else { continue }
-            let (words, state): (String, String) = switch probe["code"] {
-            case .int(0)?: ("granted", "granted")
-            case .int(-1743)?: ("denied", "denied")
-            case .int(-1744)?: ("not asked yet", "not_determined")
-            case .int(-600)?: ("unread while \(app) is not running", "app_not_running")
-            default: ("unknown (" + (probe["detail"]?.stringValue ?? "macOS gave no reading") + ")", "unknown")
-            }
-            automation.append(app + " " + words)
-            fields["automation." + app.lowercased()] = .string(state)
         }
         func list(_ names: [String]) -> String { names.isEmpty ? "none" : names.joined(separator: ", ") }
         var text = "macOS grants now, read by the app itself: granted: \(list(granted)); not granted: \(list(off))"
@@ -609,58 +514,14 @@ extension SystemPermissionPreflight {
             : "System Settings → Privacy & Security → \(capability.displayName)"
     }
 
-    private static func cardStatus(
-        _ gate: SystemPermissionCapability,
-        mode: InlineInteraction.AccessMode?,
-        cached: inout Set<SystemPermissionCapability>??
-    ) async -> SystemPermissionStatus {
-        guard gate == .calendars, mode == .write else { return await statusAsync(gate, cached: &cached) }
-        switch EKEventStore.authorizationStatus(for: .event) {
-        case .writeOnly, .fullAccess: return .granted
-        case .notDetermined: return .notDetermined
-        case .restricted: return .restricted
-        default: return .denied
+    private static func photosAuthorization() -> SystemPermissionSnapshot {
+        switch PHPhotoLibrary.authorizationStatus(for: .readWrite) {
+        case .authorized: .init(capability: .photos, status: .granted)
+        case .limited: .init(capability: .photos, status: .granted, limit: "Selected photos only")
+        case .denied: .init(capability: .photos, status: .denied)
+        case .restricted: .init(capability: .photos, status: .restricted)
+        case .notDetermined: .init(capability: .photos, status: .notDetermined)
+        @unknown default: .init(capability: .photos, status: .unknown)
         }
-    }
-
-}
-
-public enum MacIntegrationFrameworkPermission: String, CaseIterable {
-    case speechRecognition = "speech_recognition"
-    case microphone
-    case calendar
-    case reminders
-    case contacts
-
-    public var label: String {
-        switch self {
-        case .speechRecognition: return "Speech Recognition"
-        case .microphone: return "Microphone"
-        default: return rawValue.capitalized
-        }
-    }
-
-    public var purpose: String {
-        switch self {
-        case .speechRecognition: return "Turn voice messages and dictation into text."
-        case .microphone: return "Record your voice when you use the microphone."
-        case .calendar: return "Read and manage events in Mac Calendar."
-        case .reminders: return "Read and manage your reminders."
-        case .contacts: return "Find people in your address book."
-        }
-    }
-
-    public var capability: SystemPermissionCapability {
-        switch self {
-        case .calendar: return .calendars
-        case .reminders: return .reminders
-        case .contacts: return .contacts
-        case .speechRecognition: return .speechRecognition
-        case .microphone: return .microphone
-        }
-    }
-
-    public var settingsAnchor: String {
-        capability.settingsAnchor ?? "Privacy_AllFiles"
     }
 }

@@ -1,6 +1,6 @@
 import CoreGraphics
 import SwiftUI
-// Blueprint: | `FaceRowView+Actions.swift` | A `FaceRowView`'s actions: the strip (`FaceRowStrip`: every action in main's order and emphasis on a wrapping line for a row held in place, the answers and More for a whole row, else as many answers as fit and the rest in More, the lead in the door's answer ink only where it answers what the row asks), the More menu (`FaceRowMore`), the slot in the status (`FaceRowSlot`: the strip while shown or an act waits, else its More menu held invisibly for its width) and the wait with its Cancel (`FaceRowPending`) |
+// Blueprint: | `FaceRowView+Actions.swift` | A `FaceRowView`'s actions: the strip (`FaceRowStrip`: every action in main's order and emphasis on a wrapping line for a row held in place, the answers and More for a whole row, else as many answers as fit and the rest in More, the lead in the door's answer ink only where it answers what the row asks), the More menu (`FaceRowMore`), the slot in the status (`FaceRowSlot`: the strip and, while an act waits, the wait beside it) and the wait with its Cancel, whose place the check takes when the act is done (`FaceRowPending`) |
 
 struct FaceRowStrip: View {
     let plan: FaceRowPlan
@@ -9,20 +9,11 @@ struct FaceRowStrip: View {
     @Environment(\.faceAsksMarkWaiting) private var asksMarkWaiting
 
     var body: some View {
-        if plan.holdsActions {
+        if plan.holdsActions || plan.whole {
+            let rest = act.actions.filter { action in !plan.answers.contains { $0.id == action.id } }
             FaceFlow(spacing: 8) {
-                ForEach(plan.answers + act.actions.filter { action in !plan.answers.contains { $0.id == action.id } }) { action in
-                    button(action)
-                }
-            }
-            .controlSize(.small)
-        } else if plan.whole {
-            FaceFlow(spacing: 8) {
-                ForEach(plan.answers) { action in
-                    button(action)
-                }
-                let rest = act.actions.filter { action in !plan.answers.contains { $0.id == action.id } }
-                if !rest.isEmpty { FaceRowMore(act: act, rest: rest, quiet: plan.moves) }
+                ForEach(plan.holdsActions ? plan.answers + rest : plan.answers) { action in button(action) }
+                if !plan.holdsActions, !rest.isEmpty { FaceRowMore(act: act, rest: rest, quiet: plan.moves) }
             }
             .controlSize(.small)
         } else {
@@ -76,31 +67,26 @@ struct FaceRowMore: View {
 struct FaceRowSlot: View {
     let plan: FaceRowPlan
     let act: FaceRowAct
-    let showing: Bool
-    let alignment: Alignment
 
     var body: some View {
-        let strip = showing && !plan.pending
-        ZStack(alignment: alignment) {
-            Group {
-                if showing || plan.pending { FaceRowStrip(plan: plan, act: act) }
-                else { FaceRowMore(act: act, rest: act.actions, quiet: plan.moves).controlSize(.small) }
-            }
-            .opacity(strip ? 1 : 0).allowsHitTesting(strip).accessibilityHidden(!strip)
-            if plan.pending { FaceRowPending(act: act, cancelling: plan.cancelling) }
+        FaceRowLine(spacing: NativeAgentSpacing.sm) {
+            FaceRowStrip(plan: plan, act: act)
+            if plan.works { FaceRowPending(act: act, plan: plan) }
         }
     }
 }
 
 struct FaceRowPending: View {
     let act: FaceRowAct
-    let cancelling: Bool
+    let plan: FaceRowPlan
     @Environment(\.faceStyle) private var style
 
     var body: some View {
         HStack(spacing: NativeAgentSpacing.sm) {
-            ProgressView().controlSize(.mini)
-            act.cancelButton(cancelling: cancelling)
+            if plan.landed { FaceKept() } else {
+                ProgressView().controlSize(.mini)
+                act.cancelButton(cancelling: plan.cancelling)
+            }
         }
         .font(style.detail)
     }

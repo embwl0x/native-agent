@@ -8,7 +8,7 @@ import DeskCore
 import ProviderRouting
 import MacNerves
 import NativeAgentShared
-// Blueprint: | `ToolDispatcher+MacVerbs.swift` | Execute the four admitted Mac verbs; an act's after is admitted as before, plus a plain text one judged on the act's window and quoted as the typed text when it holds text the call types; a step's until and within are admitted only together and a wait step is verb wait only; an act's deadline grows by the waits its steps declare; effects occurred only when input left the hand; a look or one named act may name one of the app's windows by title |
+// Blueprint: | `ToolDispatcher+MacVerbs.swift` | Execute the four admitted Mac verbs; an act's after is admitted as before, plus a plain text one judged on the act's window and quoted as the typed text when it holds text the call types; a step's until and within are admitted only together and a wait step is verb wait only; an act's deadline grows by the waits its steps declare; effects occurred only when input left the hand; a look, act or batch may name one of the app's windows by title |
 
 extension ToolDispatcher {
     @concurrent public func openScreenWatch(turn: Turn, invocation: ChatToolInvocation, _ request: MacScreenWatch.Request, hands: Bool,
@@ -29,20 +29,9 @@ extension ToolDispatcher {
                 invocation: invocation,
                 host: host, liveScene: scene))
         }
-        do {
-            return try await verbs().watch(request, dataRoot: dataRoot, hands: hands ? verbs : nil,
-                                           turn: turn, context: invocation.macContext(dataRoot: dataRoot),
-                                           authority: { try await self.fullMacToolAccess(turn: turn, surface: surface).accessibilityAllowed })
-        } catch {
-            let failure = SenseFailure(error)
-            if turn.act == nil, case .object(let remedy)? = failure.remedy,
-               remedy["kind"] == .string("repair"), case .string(let owner)? = remedy["owner"] {
-                let tap: String? = if case .string(let value)? = remedy["tap"] { value } else { nil }
-                RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .act, operation: "screen.watch:" + owner,
-                    owner: owner, words: failure.message, nextCall: remedy["next_call"].flatMap { try? $0.serialize(pretty: false) }, tap: tap)
-            }
-            throw error
-        }
+        return try await verbs().watch(request, dataRoot: dataRoot, hands: hands ? verbs : nil,
+                                       turn: turn, context: invocation.macContext(dataRoot: dataRoot),
+                                       authority: { try await self.fullMacToolAccess(turn: turn, surface: surface).accessibilityAllowed })
     }
 
     static func unwrappingScreenAddress(_ input: [String: JSONValue]) -> [String: JSONValue] {
@@ -65,7 +54,7 @@ extension ToolDispatcher {
                         surface: surface)
                 }
             } catch is OperationWaitBudget.Exceeded {
-                return MacControl.deadlineResult(action: tool).toJSON(readContent: invocation.readContent)
+                return MacControl.deadlineResult(action: tool).told(readContent: invocation.readContent)
             }
         }
         if invocation.observationMode != .passive,
@@ -96,7 +85,7 @@ extension ToolDispatcher {
         if tool == "screen", input["__sense_app_material"] != .bool(true), try Self.desktopPixelsRequested(input) {
             return try await fourVerbDesktopPixels(turn: turn, invocation: invocation, input: input)
         }
-        var context = invocation.macContext(dataRoot: dataRoot)
+        let context = invocation.macContext(dataRoot: dataRoot)
         let impl = makeMacControl(policyProvider: TrustCenterMacControlPolicyProvider(admittedPolicy: access.macPolicy, dataRoot: dataRoot),
             auditDataRoot: dataRoot
         )
@@ -156,18 +145,8 @@ extension ToolDispatcher {
                 window: input["window"]?.trimmedString, structured: input["structured"] == .bool(true), turn: turn, context: context)
             reply = seen.ok ? withPixels(seen) : seen
         case "act":
-            if let authority = turn.macForegroundAuthority {
-                context.foregroundRestoreHost = {
-                    let current = try await fullMacToolAccess(turn: authority, surface: surface)
-                    guard current.accessibilityAllowed else {
-                        throw AutonomyGateError.toolDenied(reason: "Trust Full Mac Accessibility no longer permits foreground restoration.")
-                    }
-                    return makeMacControl(policyProvider: TrustCenterMacControlPolicyProvider(admittedPolicy: current.macPolicy, dataRoot: dataRoot),
-                                          auditDataRoot: dataRoot)
-                }
-            }
             let acted = try await fourVerbAct(verbs: verbs, input: input, turn: turn, context: context)
-            let settled = await MacFourVerbs.establishingWhereInputWentOut(verbs.returningHeldFront(withPixels(acted), turn: turn))
+            let settled = MacFourVerbs.establishingWhereInputWentOut(withPixels(acted))
             if settled.detail["frame_id"] == .null {
                 reply = MacFourVerbsReply(ok: settled.ok, text: settled.text, detail: settled.detail.filter { $0.key != "frame_id" })
             } else if settled.detail["frame_id"] == nil, let latest = await MacLookFrameStore.shared.latestFrameId(context: context) {
@@ -187,7 +166,7 @@ extension ToolDispatcher {
                 return .object(["ok": .bool(false), "text": .string(continuation.modelContext(context: context)), "effects": .string("none"),
                     "detail": .object(["error": .string("continuation_target_mismatch")])])
             }
-            let went = await verbs.go(name, front: input["front"] == .bool(true), turn: turn, context: context)
+            let went = await verbs.go(name, app: input["app"]?.stringValue, front: input["front"] == .bool(true), turn: turn, context: context)
             if name.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("x-apple.systempreferences") {
                 let reach = await SystemPermissionPreflight.reachNow()
                 reply = MacFourVerbsReply(ok: went.ok, text: went.text + "\n" + reach.text,
@@ -210,13 +189,9 @@ extension ToolDispatcher {
         }
         if let window = sight.withLock({ $0.window }) {
             do { try await BodyField.require(invocation.bodyField).saw(window, in: dataRoot, acted: tool == "act" && reply.ok) }
-            catch {
-                RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "mac.recorded_windows", owner: "Mac body field",
-                    words: "The Mac operation returned, but its window could not be recorded: \(error.localizedDescription).",
-                    tap: "Repair the body's recent window record; do not repeat the Mac operation.")
-            }
+            catch { nativeLog("The Mac operation returned, but its window could not be recorded: %@", error.localizedDescription) }
         }
-        return fourVerbResult(reply: reply, host: host, access: access, tool: tool, input: input)
+        return try fourVerbResult(reply: reply, host: host, access: access, tool: tool, input: input)
     }
 
     @concurrent private func fourVerbDesktopPixels(turn: Turn, invocation: ChatToolInvocation, input: [String: JSONValue]) async throws -> JSONValue {
@@ -279,9 +254,9 @@ extension ToolDispatcher {
             raw: { operation in
                 var operation = operation
                 operation.options.raw = true
-                return try await self.impl_mac_four_verbs_tool(turn: turn, invocation: invocation.serving(sense: operation), tool: tool, input: input
-                    .merging(["structured": .bool(true)]) { _, new in new },
-                surface: surface) },
+                return try await self.impl_mac_four_verbs_tool(turn: turn, invocation: invocation.serving(sense: operation), tool: tool,
+                    input: input, surface: surface)
+            },
             material: { raw, operation in
                 _ = try Self.senseTextMaterial(raw)
                 let materialInput = input.merging(["app": .string(bundle), "__sense_app_material": .bool(true)]) { _, new in new }
@@ -307,6 +282,9 @@ extension ToolDispatcher {
         }
         let text = input["text"]?.stringValue
         var context = context.startingAct()
+        let steps = try (input["steps"]?.arrayValue ?? []).enumerated().map {
+            try parseStep($0.element, index: $0.offset, input: input)
+        }
         let cleanup = input["cleanup"] != nil && input["cleanup"] != .null
         let hasAfter = input["after"] != nil && input["after"] != .null
         if cleanup || hasAfter {
@@ -329,8 +307,7 @@ extension ToolDispatcher {
             let handleAnswer = handle != nil && fields?["expect"] == .string("answer")
             let handleText = replace && (fields?["target"] == nil || fields?["target"]?.stringValue == handle)
             if !cleanup, let shown = input["after"]?.trimmedString {
-                let typed = [input["text"]?.stringValue] + (input["steps"]?.arrayValue ?? []).map { $0.objectValue?["text"]?.stringValue }
-                context.actAfter = MacFourVerbs.ActAfter(onWindow: shown, typed: typed.compactMap { $0 })
+                context.actAfter = MacFourVerbs.ActAfter(onWindow: shown, typed: [text].compactMap { $0 } + steps.compactMap(\.text))
             } else if !cleanup, !handleAnswer, !handleText {
                 var frame: MacLookFrame?
                 if fields?["target"] != nil {
@@ -363,14 +340,17 @@ extension ToolDispatcher {
                 text: text,
                 mode: try typeMode(input), turn: turn, context: context)
         }
-        let steps: [MacActStep]
-        if case .array(let rawSteps)? = input["steps"] {
-            steps = try rawSteps.enumerated().map { try parseStep($0.element, index: $0.offset, input: input) }
-        }
-        else { steps = [] }
-        let window = input["window"]?.trimmedString
-        if window != nil, !steps.isEmpty {
-            throw AutonomyGateError.toolDenied(reason: "window takes one named act, not steps; steps act in the window in front. Nothing was run.")
+        var window = input["window"]?.trimmedString
+        var app = input["app"]?.trimmedString
+        if let read = window, UUID(uuidString: read) != nil {
+            guard let frame = await MacLookFrameStore.shared.frame(frameId: read, context: context), let looked = frame.windowIdentity,
+                  looked.nativeWindow != nil else {
+                return MacFourVerbsReply(ok: false, text: "The look \(read) is not the latest any more, or it read no window. Look again; nothing was sent.",
+                    detail: ["error": .string(MacLookFrameStore.ResolveFailure.staleFrame.rawValue), "effects": .string("none")])
+            }
+            context.actWindow = looked
+            app = app ?? frame.bundleId ?? frame.appName
+            window = nil
         }
         let moveTo = input["verb"]?.trimmedString == "move" && input["at"] == nil && input["from"] == nil ? input["to"] : nil
         let place = try imagePoint(input["at"] ?? input["from"] ?? moveTo).map {
@@ -418,18 +398,9 @@ extension ToolDispatcher {
                     """)
             }
             let mode = try typeMode(input), direction = try scrollDirection(input["direction"]), amount = try scrollAmount(input["scroll_amount"])
-            let reply = await verbs.actSelection(verb: verb, handle: handle, frameID: frame,
+            return await verbs.actSelection(verb: verb, handle: handle, frameID: frame,
                 text: text, mode: mode, direction: direction, scrollAmount: amount, app: input["app"]?.trimmedString,
-                after: context.actAfter == nil ? input["after"] : nil, cleanup: input["cleanup"], turn: turn, context: context)
-            guard reply.detail["error"] == .string("needs_front"), !MacFourVerbs.outcomeUnknown(reply),
-                  absent.contains(input["after"]), absent.contains(input["cleanup"]),
-                  input["front"] == .bool(true) || PersonOnlyWindows.isShowing,
-                  let fresh = await MacLookFrameStore.shared.latestFrameId(context: context),
-                  let app = await MacLookFrameStore.shared.frame(frameId: fresh, context: context)?.appName else { return reply }
-            return await verbs.act(verb: "", target: "", app: app, front: true,
-                steps: [MacActStep(verb: verb, target: "", text: text, mode: mode, handle: handle, frameID: fresh, direction: direction,
-                                   scrollAmount: amount)],
-                again: false, turn: turn, context: context)
+                front: input["front"] == .bool(true), after: context.actAfter == nil ? input["after"] : nil, cleanup: input["cleanup"], turn: turn, context: context)
         }
         let usedReferences = steps.isEmpty ? [place?.image].compactMap { $0 } : steps.compactMap { $0.place?.image ?? $0.frameID }
         let nameSteps = !steps.isEmpty && steps.allSatisfy { $0.place == nil && $0.handle == nil }
@@ -451,12 +422,12 @@ extension ToolDispatcher {
         } else { boundPlace = place }
 
         if !steps.isEmpty {
-            return await verbs.act(verb: "", target: "", app: input["app"]?.trimmedString,
+            return await verbs.act(verb: "", target: "", app: app, window: window,
                                     front: input["front"] == .bool(true), steps: steps, again: input["again"] == .bool(true), turn: turn, context: context)
         }
         let focusTarget: (String) -> String? = { verb in
             if ["key", "press"].contains(verb) { return input["text"]?.trimmedString }
-            if verb == "type" && hasText || MacFourVerbs.isScrollVerb(verb) { return "" }
+            if verb == MacActVerb.goToFolder.rawValue || verb == "type" && hasText || MacFourVerbs.isScrollVerb(verb) || verb.lowercased() == MacActVerb.dismiss.rawValue { return "" }
             return nil
         }
         guard let verb = input["verb"]?.trimmedString else {
@@ -464,7 +435,8 @@ extension ToolDispatcher {
         }
         guard let target = place != nil ? "" : input["target"]?.trimmedString ?? focusTarget(verb) else {
             throw AutonomyGateError.toolDenied(
-                reason: "act \(verb) needs a `target` (the name of the thing) or a point (`at`: {x, y}; a drag also takes `to`)"
+                reason: verb == "go_to_folder" ? MacFourVerbs.folderNeeds
+                    : "act \(verb) needs a `target` (the name of the thing) or a point (`at`: {x, y}; a drag also takes `to`)"
             )
         }
         let direction = verb == "scroll" ? try scrollDirection(input["direction"]) : nil
@@ -486,7 +458,7 @@ extension ToolDispatcher {
             holding: input["holding"]?.trimmedString,
             button: button,
             scrollAmount: amount,
-            app: input["app"]?.trimmedString ?? MacImageFrames.app(at: boundPlace, turn: turn),
+            app: app ?? (window == nil ? MacImageFrames.app(at: boundPlace, turn: turn) : nil),
             window: window,
             front: input["front"] == .bool(true),
             place: boundPlace, turn: turn, context: context
@@ -621,23 +593,26 @@ extension ToolDispatcher {
             }) else {
                 throw AutonomyGateError.toolDenied(reason: "A screen reference requires a handle or an image point; nothing was run")
             }
+            let isScroll = MacFourVerbs.isScrollVerb(verb)
+            let direction = isScroll ? try scrollDirection(step["direction"]) : nil
+            let amount = isScroll ? try scrollAmount(step["scroll_amount"]) : nil
             if let at {
                 return MacActStep(verb: verb, target: "", text: text, mode: mode, place: MacImagePlace(image: image, at: at,
-                    to: try imagePoint(step["to"])),
-                                  holding: holding, button: button, until: until, within: within)
+                    to: try imagePoint(step["to"])), holding: holding, button: button, direction: direction, scrollAmount: amount,
+                    until: until, within: within)
             }
-            if step["target"] == nil, verb == "type", text != nil {
+            if step["target"] == nil, verb == "type" || verb == MacActVerb.goToFolder.rawValue, text != nil {
                 guard mode == .replace else {
                     throw AutonomyGateError.toolDenied(reason: "append requires a named text target; nothing was run")
                 }
                 return MacActStep(verb: verb, target: "", text: text, mode: mode, holding: holding, button: button, until: until, within: within)
             }
-            let isScroll = MacFourVerbs.isScrollVerb(verb)
-            let direction = isScroll ? try scrollDirection(step["direction"]) : nil
-            let amount = isScroll ? try scrollAmount(step["scroll_amount"]) : nil
             if step["target"] == nil, isScroll {
                 return MacActStep(verb: verb, target: "", holding: holding, button: button, direction: direction, scrollAmount: amount,
                     until: until, within: within)
+            }
+            if step["target"] == nil, verb.lowercased() == MacActVerb.dismiss.rawValue {
+                return MacActStep(verb: verb, target: "", until: until, within: within)
             }
             guard case .string(let target)? = step["target"]
                     ?? (["key", "press"].contains(verb) ? text.map(JSONValue.string) : nil),
@@ -674,11 +649,8 @@ extension ToolDispatcher {
     }
 
     private func fourVerbResult(reply: MacFourVerbsReply, host: MacMotorCount, access: FullMacToolAccess, tool: String,
-        input: [String: JSONValue]) -> JSONValue {
-        var payload: [String: JSONValue] = [
-            "ok": .bool(reply.ok),
-            "text": .string(reply.text),
-        ]
+        input: [String: JSONValue]) throws -> JSONValue {
+        var payload: [String: JSONValue] = ["ok": .bool(reply.ok)]
         if !reply.ok {
             let seen = (reply.detail["error"] == .string("after_predicate_mismatch") || reply.detail["error"] == .string("until_not_seen"))
                 && (reply.detail["unverified_steps"]?.arrayValue ?? []).isEmpty && MacFourVerbs.inputWentOut(reply)
@@ -689,13 +661,10 @@ extension ToolDispatcher {
             payload["remedy"] = Repair.remedy(owner: "macOS Accessibility permission", nextCall: nil,
                 tap: "System Settings > Privacy & Security > Accessibility > NativeAgent switch")
         }
-        if let operationId = reply.detail["operationId"] { payload["operationId"] = operationId }
-        if let operationState = reply.detail["operationState"] { payload["operationState"] = operationState }
-        if let verification = reply.agentDetail["verification"] { payload["verification"] = verification }
-        if reply.ok, reply.detail["verification"] == .string("unverified"),
-           tool == "act" || reply.detail["menu_path"] != nil {
-            payload["message"] = reply.detail["message"]
-        }
+        if let operationId = reply.detail["operationId"] { payload["operation_id"] = operationId }
+        if let operationState = reply.detail["operationState"] { payload["operation_state"] = operationState }
+        let agentDetail = reply.agentDetail
+        if let verification = agentDetail["verification"] { payload["verification"] = verification }
         if reply.ok, reply.detail["status"] == .string("outcome_unknown"), reply.detail["execution"] == .string("executed") {
             payload["status"] = reply.detail["status"]
             payload["execution"] = reply.detail["execution"]
@@ -703,28 +672,23 @@ extension ToolDispatcher {
         if let remedy = reply.detail["remedy"] { payload["remedy"] = remedy }
         if !reply.ok, case .string(let error)? = reply.detail["error"], error.hasPrefix("human_takeover:"),
            !access.fullMacActive || reply.detail["flow_settlement_error"] == nil {
-            var resume = input
-            if reply.detail["flow_cleanup_error"] != nil { resume["again"] = nil }
-            let expects = input["after"]?.stringValue != nil
-                || (input["steps"]?.arrayValue ?? []).contains { ($0.objectValue?["until"] ?? .null) != .null }
+            let app = input["app"]?.trimmedString
             payload["remedy"] = !access.fullMacActive
                 ? Repair.why(owner: "Mac input handback", tap: "NativeAgent Mac chat > composer controls > Let [agent name] use the Mac")
-                : expects ? .object([
+                : .object([
                     "kind": .string("correct_arguments"),
-                    "instruction": .string("The user took over. When they ask you to act again, send the original call again to reacquire control under Full Mac."),
-                ]) : .object([
-                    "kind": .string("correct_arguments"),
-                    "instruction": .string("The user took over. When they ask you to act again, repeat this call to reacquire control under Full Mac."),
-                    "next_call": .object(["tool": .string("app"), "input": .object([
-                        "action": .string(ToolNameAliases.appAction(tool) ?? tool),
-                        "args": .object(resume),
-                    ])]),
+                    "instruction": .string("The user took over, and the window may stand differently now. When they ask you to act again, look first with "
+                        + "mac.look" + (app.map { " {app:\"\($0)\"}" } ?? "") + " and do only what is still missing."),
                 ])
         }
-        if !reply.agentDetail.isEmpty { payload["detail"] = .object(reply.agentDetail) }
-        if tool == "screen" { payload["sense_provenance"] = .string("raw view · existing screen reader") }
-        if tool == "screen", reply.ok, reply.detail["partial"] == .bool(true) { payload["partial"] = .bool(true) }
-        return .object(payload)
+        let detail: JSONValue? = agentDetail.isEmpty ? nil : .object(agentDetail)
+        switch tool {
+        case "screen":
+            return try MacLook(text: reply.text, partial: reply.ok && reply.detail["partial"] == .bool(true) ? true : nil, detail: detail,
+                senseProvenance: "raw view · existing screen reader").answer(status: nil, payload)
+        case "act", "go": return try MacActed(came: reply.came.json.stringValue ?? reply.came.to.rawValue, text: reply.text, detail: detail).answer(status: nil, payload)
+        default: return try MacSaid(text: reply.text, detail: detail).answer(status: nil, payload)
+        }
     }
 
     @concurrent func impl_mac_control_tool(turn: Turn, invocation: ChatToolInvocation, tool: String, input: [String: JSONValue],
@@ -755,25 +719,21 @@ extension ToolDispatcher {
                     reason: "injection_approval_missing: \(tool) could not mint a capability"
                 )
             }
-            let result = try await impl.dispatchApprovedInjection(
-                action: action,
-                body: input,
-                capability: capability, turn: turn, context: context
-            )
-            guard Self.macMenuPressToolNames.contains(tool) else { return result.toJSON(readContent: invocation.readContent) }
+            let inject: @Sendable (MacOperationContext) async throws -> MacControlResult = { context in
+                try await impl.dispatchApprovedInjection(action: action, body: input, capability: capability, turn: turn, context: context)
+            }
+            guard Self.macMenuPressToolNames.contains(tool) else { return try await inject(context).told(readContent: invocation.readContent) }
             let path: String = if case .array(let levels)? = input["path"] {
                 levels.compactMap(\.stringValue).joined(separator: " › ")
             } else { input["path"]?.stringValue ?? "" }
-            let pressedApp = result.output.objectValue?["app"]?.objectValue
             let verbs = MacFourVerbs(host: impl, supplementalSource: SwiftToolDispatcherFourVerbPerceptionSource(
                 invocation: invocation, host: impl, liveScene: invocation[MacCallScene.self]))
-            let said = await verbs.pressedMenu(result, path: path, app: pressedApp?["bundle_id"]?.stringValue ?? pressedApp?["name"]?.stringValue,
-                screen: "", turn: turn, context: context)
-            return result.toJSON(readContent: invocation.readContent, text: said.text, screenAfter: said.detail["screen_after"])
+            let (pressed, said) = try await verbs.pressingMenu(path, app: input["app"]?.trimmedString, turn: turn, context: context, press: inject)
+            return pressed.told(readContent: invocation.readContent, text: said.text, screenAfter: said.detail["screen_after"], came: said.came)
         }
         var body = input
         if tool == "menu" { body["words"] = input["find"] }
-        return try await impl.dispatch(action: action, body: body, turn: turn, context: context).toJSON(readContent: invocation.readContent)
+        return try await impl.dispatch(action: action, body: body, turn: turn, context: context).told(readContent: invocation.readContent)
     }
 
     @concurrent func impl_mac_read_tool(turn: Turn, invocation: ChatToolInvocation,
@@ -805,7 +765,6 @@ extension ToolDispatcher {
                     + "read what is on screen instead by calling it with no path"
             )
         }
-        let context = invocation.macContext(dataRoot: dataRoot)
         let impl = makeMacControl(policyProvider: TrustCenterMacControlPolicyProvider(admittedPolicy: access.macPolicy, dataRoot: dataRoot),
             auditDataRoot: dataRoot
         )
@@ -824,7 +783,7 @@ extension ToolDispatcher {
                 raw: { operation in
                     let invocation = invocation.serving(sense: operation)
                     return try await impl.dispatch(action: "read", body: input, turn: turn,
-                        context: invocation.macContext(dataRoot: self.dataRoot)).toJSON(readContent: invocation.readContent)
+                        context: invocation.macContext(dataRoot: self.dataRoot)).told(readContent: invocation.readContent)
                 },
                 material: { raw, operation in
                     if let namedPath {

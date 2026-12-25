@@ -103,9 +103,7 @@ extension StudioContext {
     static func prepareShelfPointer(_ slots: [StudioWorkingShelf.Slot]) -> ContextCompiledSource? {
         guard !slots.isEmpty else { return nil }
         let line = "Working shelf: " + slots.map(\.title).joined(separator: "; ") + "; open with app studio.shelf"
-        guard !line.isEmpty, line.utf8.count <= 512,
-              !NativeContextProjectionText.containsDisallowedControl(line),
-              !ContextSecretContentPolicy.containsSecretLikeContent(line) else { return nil }
+        guard NativeContextProjectionText.permitsPointer(line) else { return nil }
         let locator = "studio/working_shelf"
         let sourceID = ContextStableID.source(owner: owner, locator: locator)
         let sourceHash = ContextStableID.digest(parts: [schemaVersion, line])
@@ -125,23 +123,17 @@ extension StudioContext {
     static func prepare(
         _ entries: [StudioJournalEntry], sourceIDs: Set<ContextSourceID>? = nil
     ) -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
-        let usable = entries.filter { entry in
-            let body = self.body(entry)
-            return !body.isEmpty
-                && body.utf8.count <= 512
-                && !NativeContextProjectionText.containsDisallowedControl(body)
-                && !ContextSecretContentPolicy.containsSecretLikeContent(body)
-        }
-        let grouped = Dictionary(grouping: usable, by: { workKey($0.work) })
+        let usable = NativeContextProjectionText.pointers(entries, body: body)
+        let grouped = Dictionary(grouping: usable, by: { workKey($0.row.work) })
         var remaining = maximumPointers
         var result: [ContextCompiledSource] = []
         var failures: [ContextSourceID: String] = [:]
         for key in grouped.keys.sorted() {
-            guard remaining > 0, let all = grouped[key], !all.isEmpty else { continue }
+            guard remaining > 0, let all = grouped[key] else { break }
             let ordered = Array(
                 all.sorted { lhs, rhs in
-                    if lhs.recordedAt != rhs.recordedAt { return lhs.recordedAt > rhs.recordedAt }
-                    return lhs.id > rhs.id
+                    if lhs.row.recordedAt != rhs.row.recordedAt { return lhs.row.recordedAt > rhs.row.recordedAt }
+                    return lhs.row.id > rhs.row.id
                 }
                 .prefix(min(maximumEntriesPerWork, remaining))
             )
@@ -151,9 +143,9 @@ extension StudioContext {
             let locator = "studio/journal/works/\(locatorDigest)"
             let sourceID = ContextStableID.source(owner: owner, locator: locator)
             guard sourceIDs?.contains(sourceID) != false else { continue }
-            let sourceHash = ContextStableID.digest(parts: [schemaVersion] + ordered.map {
-                [self.body($0), $0.id, $0.recordedAt, $0.stance.kind.rawValue,
-                 $0.amendments.map(\.id).joined(separator: ",")]
+            let sourceHash = ContextStableID.digest(parts: [schemaVersion] + ordered.map { entry, text in
+                [text, entry.id, entry.recordedAt, entry.stance.kind.rawValue,
+                 entry.amendments.map(\.id).joined(separator: ",")]
                     .joined(separator: "\u{1f}")
             })
             let descriptor = ContextSourceDescriptor(
@@ -167,8 +159,8 @@ extension StudioContext {
                 injectionPolicy: .adaptive
             )
             do {
-                let atoms = try ordered.map { entry in
-                    atom(body: body(entry),
+                let atoms = try ordered.map { entry, text in
+                    atom(body: text,
                          anchor: "studio-entry-" + ContextStableID.digest(parts: [entry.id]),
                          works: [entry.work],
                          updatedAt: try NativeContextProjectionText.requiredDate(entry.recordedAt, owner: "Studio journal \(entry.id) recordedAt"),
@@ -185,22 +177,16 @@ extension StudioContext {
     }
 
     static func prepareCanon(_ members: [StudioCanonMember]) throws -> ContextCompiledSource? {
-        let usable = members.filter { member in
-            let body = canonBody(member)
-            return !body.isEmpty
-                && body.utf8.count <= 512
-                && !NativeContextProjectionText.containsDisallowedControl(body)
-                && !ContextSecretContentPolicy.containsSecretLikeContent(body)
-        }
+        let usable = NativeContextProjectionText.pointers(members, body: canonBody)
         guard !usable.isEmpty else { return nil }
         let ordered = Array(usable.sorted { lhs, rhs in
-            if lhs.workTitle != rhs.workTitle { return lhs.workTitle < rhs.workTitle }
-            return (lhs.workCreator ?? "") < (rhs.workCreator ?? "")
+            if lhs.row.workTitle != rhs.row.workTitle { return lhs.row.workTitle < rhs.row.workTitle }
+            return (lhs.row.workCreator ?? "") < (rhs.row.workCreator ?? "")
         }.prefix(maximumPointers))
         let locator = "studio/canon"
         let sourceID = ContextStableID.source(owner: owner, locator: locator)
         let sourceHash = ContextStableID.digest(parts: [schemaVersion] + ordered.map {
-            [canonBody($0), $0.standing.rawValue, $0.since].joined(separator: "\u{1f}")
+            [$0.text, $0.row.standing.rawValue, $0.row.since].joined(separator: "\u{1f}")
         })
         let descriptor = ContextSourceDescriptor(
             id: sourceID,
@@ -212,8 +198,8 @@ extension StudioContext {
             permittedSurfaces: surfaces,
             injectionPolicy: .adaptive
         )
-        let atoms = try ordered.map { member in
-            atom(body: canonBody(member), anchor: "studio-canon-" + ContextStableID.digest(parts: [
+        let atoms = try ordered.map { member, text in
+            atom(body: text, anchor: "studio-canon-" + ContextStableID.digest(parts: [
                 StudioCanonLaw.workKey(title: member.workTitle, creator: member.workCreator),
             ]), works: [StudioWork(title: member.workTitle, creator: member.workCreator)],
                  updatedAt: try NativeContextProjectionText.requiredDate(member.since, owner: "Studio canon \(member.workTitle) since"),

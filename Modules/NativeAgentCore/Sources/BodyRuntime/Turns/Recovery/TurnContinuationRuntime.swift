@@ -14,13 +14,17 @@ public struct TurnContinuationRuntime: Sendable {
         let errorDescription: String?
     }
 
+    struct CardFollowUpUnfinished: LocalizedError {
+        let errorDescription: String?
+    }
+
     private let dataRoot: URL
     private let engine: NativeAgentEngine
     private let telegramApprovalFiler: @Sendable () -> (any ApprovalFiler)?
-    private let makeSender: @Sendable (Bool, String?, @escaping @Sendable (TelegramConfig, Int) -> Bool) -> any AgentBridgeCompletionSending
+    private let makeSender: @Sendable (Bool, @escaping @Sendable (TelegramConfig, Int) -> Bool) -> any AgentBridgeCompletionSending
 
     public init(dataRoot: URL, engine: NativeAgentEngine, telegramApprovalFiler: @escaping @Sendable () -> (any ApprovalFiler)? = { nil },
-                makeSender: @escaping @Sendable (Bool, String?, @escaping @Sendable (TelegramConfig, Int) -> Bool) -> any AgentBridgeCompletionSending) {
+                makeSender: @escaping @Sendable (Bool, @escaping @Sendable (TelegramConfig, Int) -> Bool) -> any AgentBridgeCompletionSending) {
         self.dataRoot = dataRoot
         self.engine = engine
         self.telegramApprovalFiler = telegramApprovalFiler
@@ -64,8 +68,7 @@ public struct TurnContinuationRuntime: Sendable {
     private static let mirrorDoors = ["chat": "Mac", "ios": "iPhone", "slack": "Slack"]
 
     private static func mirrorLifecycle(dataRoot: URL) -> ReplyCompletionLedger {
-        ReplyCompletionLedger(receiptURL: dataRoot.appendingPathComponent("chat/anchor-mirror/receipts.jsonl"),
-            ownerInstanceId: ReplyCompletionLedger.processOwnerInstanceId, dataRoot: dataRoot) { root, session, run, _, _ in
+        ReplyCompletionLedger(door: .mirrorReply, dataRoot: dataRoot) { root, session, run, _, _ in
             try await TurnRunner.savedTranscriptReply(dataRoot: root, sessionId: session, runId: run)
         }
     }
@@ -76,39 +79,20 @@ public struct TurnContinuationRuntime: Sendable {
                   sessionId: sessionId, runId: runId),
               !response.output.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
-        let read = try await DurableFiles.withFileLock(path) { try await DurableFiles.readJSONLReporting(path) }
-        guard read.report.malformedLineCount == 0, !read.report.trailingPartialLine,
-              read.rows.allSatisfy({ if case .object = $0 { return true }; return false }) else { throw CocoaError(.fileReadCorruptFile) }
-        guard case .object(let reply)? = read.rows.last(where: {
-            if case .object(let row) = $0 { return row["role"] == .string("assistant") && row["runId"] == .string(runId) }; return false
-        }), case .string(let rowId)? = reply["id"],
-            case .object(let ask)? = read.rows.last(where: {
-                if case .object(let row) = $0 { return row["role"] == .string("user") && row["runId"] == .string(runId) }; return false
-            }), case .object(let metadata)? = ask["metadata"], metadata["origin"] == nil,
-            metadata[CognitiveMechanicalRowKind.metadataKey] == nil, case .object(let envelope)? = metadata["envelope"],
-            envelope["agent"] == nil, case .string(let surface)? = envelope["surface"], let door = mirrorDoors[surface] else { return }
+        let read = try await DurableFiles.withFileLock(path) { try await StandingTranscripts.saved(at: path) }
+        guard let reply = read.rows.last(where: { $0.role == "assistant" && $0.savedRunID == runId }), let rowId = reply.row.id,
+            let ask = read.rows.last(where: { $0.role == "user" && $0.savedRunID == runId }), ask.facts["origin"] == nil,
+            ask.facts[CognitiveMechanicalRowKind.metadataKey] == nil, case .object(let envelope)? = ask.facts["envelope"],
+            envelope["agent"] == nil, case .string(let surface)? = envelope["surface"], mirrorDoors[surface] != nil else { return }
         let deliveryId = "anchor-mirror:" + rowId
         let digest = SHA256Hex.of(Data((rowId + "\u{1f}" + response.output).utf8))
         var route: AgentBridgeCompletionRoute?
         var preparationError: Error?
         do {
-            var notificationId: String?
-            if door == "Slack" {
-                if case .object(let metadata)? = reply["metadata"], case .object(let intent)? = metadata["resultDelivery"],
-                   case .string(let eventID)? = intent["eventId"] {
-                    guard eventID.hasPrefix("requested-result:") else {
-                        throw NSError(domain: "TurnContinuationRuntime", code: 1,
-                            userInfo: [NSLocalizedDescriptionKey: "The requested result has not been accepted for phone delivery."])
-                    }
-                    notificationId = String(eventID.dropFirst("requested-result:".count))
-                } else { notificationId = deliveryId }
-                try await TurnRunner.retainRequestedResult(dataRoot: dataRoot, sessionId: sessionId,
-                    runId: runId, deliveryId: "requested-result:" + (notificationId ?? deliveryId))
-            }
             guard let telegram = try await TelegramSessionStore(dataRoot: dataRoot).outboundDestination(sessionId: sessionId) else { return }
             route = AgentBridgeCompletionRoute(surface: "telegram", sessionId: sessionId,
                 destinationId: String(telegram.chatId), threadId: telegram.threadId.map(String.init),
-                sourceKey: surface, correlationId: notificationId)
+                sourceKey: surface, correlationId: reply.facts["resultDelivery"]?.objectValue?["eventId"]?.stringValue)
         } catch { preparationError = error }
         let lifecycle = mirrorLifecycle(dataRoot: dataRoot)
         if preparationError == nil, let route,
@@ -130,7 +114,7 @@ public struct TurnContinuationRuntime: Sendable {
 
     public func reconcileReplyMirror() async throws {
         let lifecycle = Self.mirrorLifecycle(dataRoot: dataRoot)
-        _ = try await lifecycle.reconcileInterruptedClaims()
+        try await lifecycle.reconcileInterruptedClaims()
         var failures: [String] = []
         for row in try await lifecycle.reconciliationRows() where (row.status == "owed" || row.status == "sent_unconfirmed") && !row.routeSettled {
             do {
@@ -149,10 +133,10 @@ public struct TurnContinuationRuntime: Sendable {
                     .with(\.verifiedSessionID, response.sessionId)
                 _ = await AgentBridgeCompletionRouter.deliver(turn: turn, deliveryId: row.id, requestDigest: row.digest,
                     text: text, attachments: response.attachments ?? [], route: route,
-                    sender: makeSender(surface == "chat", route.correlationId, { config, chatID in
+                    sender: makeSender(surface != "ios" || route.correlationId != nil, { config, chatID in
                         TelegramPollLoop.inboundAuthorizationDecision(allowedChatIds: config.allowedChatIds,
                             allowedUserIds: config.allowedUserIds, chatId: chatID, fromUserId: chatID > 0 ? chatID : nil) == .allowed
-                    }), lifecycle: lifecycle, notifyRequestedResult: surface == "slack")
+                    }), lifecycle: lifecycle, notifyRequestedResult: false)
             } catch is CancellationError { throw CancellationError() }
             catch { failures.append("Reply mirror \(row.id): \(error.localizedDescription)") }
         }
@@ -214,18 +198,24 @@ public struct TurnContinuationRuntime: Sendable {
         guard !waiting else { return }
         record.settled += settled
         record.pending = []
-        let shown = (["Remaining work: " + record.remainingWork]
-            + record.settled.suffix(12).map { "\($0.id) \($0.tool): \($0.result ?? "")" }
-            + (record.lastReply.isEmpty ? [] : ["Your last reply: " + String(record.lastReply.prefix(1_000))])).joined(separator: "\n")
         let helper = record.helperDefinition != nil
-        let reply: String? = try helper ? nil : JSONValue.object(record.envelope).serialize(pretty: false)
+        let home = helper ? nil : try await WorkConversation.home(item.handle, asked: record.sessionID, dataRoot: dataRoot)
+        var lines = record.settled.suffix(12).map { "\($0.id) \($0.tool): \($0.result ?? "")" }
+        if home == nil {
+            lines.insert("Remaining work: " + record.remainingWork, at: 0)
+            if !record.lastReply.isEmpty { lines.append("Your last reply: " + String(record.lastReply.prefix(1_000))) }
+        }
+        let shown = lines.joined(separator: "\n")
+        let reply: String? = try helper || home != nil ? nil : JSONValue.object(record.envelope).serialize(pretty: false)
         let whose = helper ? "A helper's Desk item" : "Your Desk item"
         let named = "\(whose) \(item.alias) (\"\(String(item.title.prefix(80)))\")"
         let words = record.reason == DeskContinuation.parkedReason ? "\(named) is ready to continue."
             : "What \(named) waited on came back; it is yours to go on with."
-        try await Attention.postChecked(Happening(.returned, subject: "desk:" + item.handle, door: "desk", words: words,
-            once: "desk:" + item.handle + ":" + record.runID, route: helper ? nil : record.sessionID, reply: reply, peers: record.peerSources,
-            shows: shown), dataRoot: dataRoot)
+        var news = Happening(.returned, subject: "desk:" + item.handle, door: "desk", words: words,
+            once: "desk:" + item.handle + ":" + record.runID, route: helper ? nil : home ?? record.sessionID, reply: reply, peers: record.peerSources,
+            shows: shown, cause: Experience.answer(run: record.runID), taskAccess: record.fileAccessCeiling)
+        news.ownWork = record.ownWork
+        try await Attention.postChecked(news, dataRoot: dataRoot)
         record.state = .complete
         record.reason = "returned"
         record.revision = UUID().uuidString
@@ -302,7 +292,9 @@ public struct TurnContinuationRuntime: Sendable {
             }
             journal = DeskContinuationTurn(store: store, record: record, handle: item.handle)
         } else { journal = nil }
-        var turn = request.turn(dataRoot: dataRoot, id: checkpoint.turnId, parent: parent)
+        var turn = try OwnLineDoor.dressed(request.turn(dataRoot: dataRoot, id: checkpoint.turnId, parent: parent), session: checkpoint.sessionId,
+                                           dataRoot: dataRoot)
+        if let ownWork = checkpoint.ownWork { turn.ownWork = ownWork }
         let current = parent.map { PeerDataTaint.carried(turn: $0) }
         turn.peerSteering = PeerDataTaint(dataRoot: turn.dataRoot, restoring: sources + (current?.sources ?? []),
             elevated: current?.elevated ?? [])
@@ -315,7 +307,7 @@ public struct TurnContinuationRuntime: Sendable {
             let digest = CodexCompletionTranscriptEvidence.responseDigest(sessionId: checkpoint.sessionId,
                 runId: checkpoint.runId, content: response.output, attachments: response.attachments ?? [])
             let delivery = try await settleReply(response: response, route: route, envelope: envelope, turn: turn,
-                settlement: .durable(deliveryID: "turn-restart.\(checkpoint.runId)", requestDigest: digest, notifyRequestedResult: false))
+                settlement: .durable(deliveryID: "turn-restart.\(checkpoint.runId)", requestDigest: digest))
             guard ["completed", "sent_unconfirmed", "failed_before_answer"].contains(delivery) else { return }
             if checkpoint.owedDelivery(status: "completed") != nil {
                 try await TurnRunner.settleReplyCheckpoint(dataRoot: dataRoot,
@@ -409,18 +401,13 @@ public struct TurnContinuationRuntime: Sendable {
         }
         let fileAccess = turn.fileAccess ?? "auto"
         try await runApprovalAdmission(envelope: envelope, prompt: prompt, turn: turn) { turn in
-            func owe(_ what: String, _ error: any Error, lever: String) {
-                RepairOwed.owe(dataRoot, id: "card-followup:" + turn.run, kind: .message, steeredBy: turn.steeringStamp(), operation: "card.followup:" + turn.run,
-                    owner: sessionID, words: what + error.localizedDescription, lever: lever)
-            }
             let response: ChatResponse
             do {
                 response = try await runApprovalFollowUp(sessionID: sessionID, envelope: envelope, prompt: prompt, fileAccess: fileAccess, turn: turn)
             } catch is CancellationError { throw CancellationError() }
             catch {
-                owe("The card's follow-up turn started but did not finish: ", error,
-                    lever: "Read what the follow-up did in its conversation before asking for anything again; the card does not run it twice.")
-                return
+                throw CardFollowUpUnfinished(errorDescription: "The follow-up started but did not finish, and is not run twice: "
+                    + error.localizedDescription)
             }
             do {
                 if AgentBridgeCompletionRoute.Kind(surface: envelope.replyRoute.surface) == .callerResult {
@@ -440,11 +427,11 @@ public struct TurnContinuationRuntime: Sendable {
                     let digest = CodexCompletionTranscriptEvidence.responseDigest(sessionId: sessionID, runId: response.runId,
                         content: response.output, attachments: response.attachments ?? [])
                     _ = try await settleReply(response: response, route: route, envelope: envelope, turn: turn,
-                        settlement: .durable(deliveryID: "card:" + response.runId, requestDigest: digest, notifyRequestedResult: false))
+                        settlement: .durable(deliveryID: "card:" + response.runId, requestDigest: digest))
                 }
             } catch {
-                owe("The card's answer is saved in its conversation but did not reach whoever asked: ", error,
-                    lever: "Deliver the saved answer through its door; do not run the card again.")
+                throw CardFollowUpUnfinished(errorDescription: "The answer is saved in this conversation but did not reach whoever asked: "
+                    + error.localizedDescription)
             }
         }
     }
@@ -468,7 +455,7 @@ public struct TurnContinuationRuntime: Sendable {
             }
             let runner = engine.bots.makeRunner(session: engine.standingBotSession(fileAccess: fileAccess))
             let followUp = followUpRequest(message: prompt, sessionID: sessionID, fileAccess: fileAccess,
-                surface: envelope.surface, envelope: envelope, replyRoute: envelope.replyRoute).turn(dataRoot: dataRoot, parent: turn)
+                surface: envelope.surface, envelope: envelope, replyRoute: envelope.replyRoute, attribution: turn.messageAttribution).turn(dataRoot: dataRoot, parent: turn)
             let entry = try await runner.ask(bot: bot.id, question: prompt, parent: followUp, scope: .init())
             response = StandingBotContinuity.response(BotTurnReply(reply: entry.actualReply,
                 artifacts: entry.artifacts ?? [], status: entry.runtimeStatus, detail: entry.statusDetail,
@@ -487,7 +474,7 @@ public struct TurnContinuationRuntime: Sendable {
             let client = engine.chatClient(profile: profile,
                 approvalFiler: profile == .telegram ? telegramApprovalFiler() : nil)
             let request = followUpRequest(message: prompt, sessionID: sessionID, fileAccess: fileAccess,
-                surface: envelope.surface, envelope: envelope, replyRoute: envelope.replyRoute)
+                surface: envelope.surface, envelope: envelope, replyRoute: envelope.replyRoute, attribution: turn.messageAttribution)
             let held = request.turn(dataRoot: turn.dataRoot, id: turn.id, parent: turn)
             response = try await request.chat(on: client, holding: held)
         }
@@ -495,11 +482,11 @@ public struct TurnContinuationRuntime: Sendable {
     }
 
     private func followUpRequest(message: String, sessionID: String?, fileAccess: String, surface: String,
-        envelope: TurnEnvelope, replyRoute: TurnEnvelope.DeliveryRoute?, pinnedRunID: String?? = nil) -> TurnRequest {
+        envelope: TurnEnvelope, replyRoute: TurnEnvelope.DeliveryRoute?, attribution: MessageAttribution? = nil, pinnedRunID: String?? = nil) -> TurnRequest {
         TurnRequest(message: message, sessionID: sessionID, fileAccess: fileAccess,
             surface: surface, suppressUserAppend: true, envelope: envelope, verifiedSessionID: .some(sessionID),
             verifiedChatID: .some(envelope.verifiedChatId), verifiedUserID: .some(envelope.verifiedUserId),
-            replyRoute: replyRoute, pinnedRunID: pinnedRunID)
+            replyRoute: replyRoute, attribution: attribution, pinnedRunID: pinnedRunID)
     }
 
     private func runAdmittedContinuation(turn: Turn, prompt: String, surface: String,
@@ -511,6 +498,7 @@ public struct TurnContinuationRuntime: Sendable {
 
     private func runApprovalAdmission(envelope: TurnEnvelope, prompt: String, turn: Turn,
         operation: @escaping @Sendable (Turn) async throws -> Void) async throws {
+        let turn = turn.with(\.messageAttribution, MessageAttribution(.body, relay: .init(surface: "approval")))
         if ConversationSurfaceProfile(envelope.surface).id == "bot" {
             try await operation(turn)
             return
@@ -536,7 +524,7 @@ public struct TurnContinuationRuntime: Sendable {
     }
 
     private enum ReplySettlement {
-        case durable(deliveryID: String, requestDigest: String, notifyRequestedResult: Bool)
+        case durable(deliveryID: String, requestDigest: String)
         case approvalClaim
     }
 
@@ -547,7 +535,7 @@ public struct TurnContinuationRuntime: Sendable {
         case .durable: requiresDestinationMatch = true
         case .approvalClaim: requiresDestinationMatch = false
         }
-        let sender = makeSender(false, nil) { config, chatID in
+        let sender = makeSender(false) { config, chatID in
             (!requiresDestinationMatch || route.destinationId == envelope.verifiedChatId)
                 && TelegramPollLoop.inboundAuthorizationDecision(
                     allowedChatIds: config.allowedChatIds, allowedUserIds: config.allowedUserIds,
@@ -555,12 +543,12 @@ public struct TurnContinuationRuntime: Sendable {
                 ) == .allowed
         }
         switch settlement {
-        case .durable(let deliveryID, let digest, let notifyRequestedResult):
+        case .durable(let deliveryID, let digest):
             let lifecycle = ReplyCompletionLedger.humanReplies(dataRoot: dataRoot, ownerInstanceId: ReplyCompletionLedger.processOwnerInstanceId)
             _ = try await TrustCenter(dataRoot: dataRoot).loadAuthorizationSnapshotChecked()
             if response.terminalState == .stopped || response.terminalState == .failed {
                 return try await sender.deliverReply(response, deliveryId: deliveryID, route: route,
-                    priorVerdict: nil, notifyRequestedResult: notifyRequestedResult).status
+                    priorVerdict: nil, notifyRequestedResult: false).status
             }
             let cached: String? = try await settle {
                 switch try await lifecycle.claim(deliveryId: deliveryID, requestDigest: digest,
@@ -579,7 +567,7 @@ public struct TurnContinuationRuntime: Sendable {
             let delivery = await AgentBridgeCompletionRouter.deliver(
                 turn: turn, deliveryId: deliveryID, requestDigest: digest, text: response.output,
                 attachments: response.attachments ?? [], route: route, sender: sender, lifecycle: lifecycle,
-                notifyRequestedResult: notifyRequestedResult)
+                notifyRequestedResult: false)
             return delivery.status
         case .approvalClaim:
             let delivery = try await sender.deliverReply(response, deliveryId: response.runId, route: route,

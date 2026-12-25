@@ -13,7 +13,7 @@ extension NativeCognitionRuntime {
         always: Bool,
         seat: StudioCanonTurnProvenance,
         callerTurn turn: Turn
-    ) async -> (ok: Bool, detail: String) {
+    ) async throws -> (ok: Bool, detail: String) {
         await bootstrap()
         let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("memory:") {
@@ -23,8 +23,8 @@ extension NativeCognitionRuntime {
         }
         var terms: [String] = []
         if !always {
-            guard case .object(let record) = await why(turn: wantedTurn, callerTurn: turn),
-                  let lane = [record["cue"], record["memory"]].compactMap({ $0 }).first,
+            let record = try await why(turn: wantedTurn, callerTurn: turn)
+            guard record.ok, let lane = record.fields["cue"] ?? record.fields["memory"],
                   case .object(let fields) = lane,
                   case .array(let signature)? = fields["signature"] else {
                 return (false, "No why record for that turn to take its kind of thing from. Pass a turn from mind.why, or always: true.")

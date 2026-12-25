@@ -3,7 +3,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 
-// Blueprint: | `TelegramTurnProgressCardDriver.swift` | `TelegramTurnProgressCardDriver`: persist terminal identity before release |
+// Blueprint: | `TelegramTurnProgressCardDriver.swift` | `TelegramTurnProgressCardDriver`: the card opens beside its turn, which never waits for it; its ending waits for the opening and is kept before release |
 
 struct TelegramTurnProgressCardDriverSnapshot: Sendable, Equatable {
     let state: TurnPresentationState
@@ -28,7 +28,7 @@ actor TelegramTurnProgressCardDriver {
     private var replyTextSettled = false
     private var accumulatedUTF16Length = 0
     private var messageId: Int?
-    private var initialSendAttempted = false
+    private var opening: Task<Void, Never>?
     private var transportFailed = false
     private var lastRenderedText: String?
     private var progressFlushTask: Task<Void, Never>?
@@ -63,13 +63,16 @@ actor TelegramTurnProgressCardDriver {
         self.state = TurnPresentationReducer.initialState(at: Date())
     }
 
-    func start() async {
-        guard !closed, !initialSendAttempted else { return }
-        initialSendAttempted = true
+    func start() {
+        guard !closed, opening == nil else { return }
+        opening = Task { await open() }
+    }
+
+    private func open() async {
+        guard !closed, !state.isTerminal else { return }
         let now = Date()
         let rendered = await renderedText(at: now)
         do {
-            try Task.checkCancellation()
             let sentMessageId = try await TelegramPollLoop.defaultSendMessageWithReplyMarkupReturningId(
                 token,
                 destination,
@@ -82,12 +85,8 @@ actor TelegramTurnProgressCardDriver {
                 transportFailed = true
                 untrackedCardSettlementRequested = true
                 scheduleProgressFlush()
-                await progressFlushTask?.value
                 return
             }
-        } catch is CancellationError {
-            transportFailed = true
-            return
         } catch {
             transportFailed = true
             await reportFailure(step: "initial send", error: error)
@@ -133,6 +132,7 @@ actor TelegramTurnProgressCardDriver {
     }
 
     private func flushRecordedProgress() async {
+        await opening?.value
         while progressFlushRequested {
             progressFlushRequested = false
             if untrackedCardSettlementRequested {
@@ -160,6 +160,7 @@ actor TelegramTurnProgressCardDriver {
         state = next
         if state.isTerminal {
             detailsVisible = false
+            await opening?.value
             let terminal = terminalTextTask(at: Date())
             let now = Date()
             let terminalText = await settle { await terminal.value }
@@ -173,11 +174,10 @@ actor TelegramTurnProgressCardDriver {
             }
             resolveTerminalWaiters(state.phase)
             scheduleProgressFlush()
-        } else {
-            guard !transportFailed else { return }
+            await progressFlushTask?.value
+        } else if !transportFailed {
             scheduleProgressFlush()
         }
-        await progressFlushTask?.value
     }
 
     func snapshot() -> TelegramTurnProgressCardDriverSnapshot {
@@ -221,7 +221,9 @@ actor TelegramTurnProgressCardDriver {
         }
         let face = self.face
         let terminal = terminalProjection
+        let opening = self.opening
         await settle {
+            await opening?.value
             for task in pending { await task.value }
             if let terminal { _ = await terminal.value }
             await face.close()

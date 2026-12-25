@@ -17,7 +17,7 @@ extension MacSyncEngine {
         let generation = snapshotLifecycleGeneration
         let queued = snapshotWriteInFlight
         await sync.bridge.repairReceive()
-        await writeSnapshots(forceHeavy: true, republish: true, includeChatTranscripts: true)
+        await write(SnapshotRequest(scope: .standard, isHeavy: true, republishes: true))
         guard !queued else {
             return "Phone snapshot rebuild was queued behind the active writer; recovery is not verified."
         }
@@ -31,8 +31,7 @@ extension MacSyncEngine {
         let presenceSummary: String
         switch presence {
         case .published: presenceSummary = "CloudKit accepted Mac presence."
-        case .ineligible: presenceSummary = "Mac presence is not eligible for this phone."
-        case .failed: presenceSummary = "Mac presence publication is incomplete."
+        case .skipped(let detail), .failed(let detail): presenceSummary = detail
         }
         return ([presenceSummary]
             + (syncError.map { [$0] } ?? [])
@@ -69,11 +68,7 @@ extension MacSyncEngine {
             return generation == snapshotLifecycleGeneration && !Task.isCancelled ? syncError : nil
         }
         snapshotDir = docsURL.appendingPathComponent(Folder.snapshots, isDirectory: true)
-        responsesDir = docsURL.appendingPathComponent(Folder.responses)
-        transactionDir = docsURL.appendingPathComponent(Folder.transactions)
-
-        let directories = [snapshotDir, responsesDir, transactionDir].compactMap({ $0 })
-        if let failure = await createDirectories(directories, generation: generation) { return failure }
+        if let failure = await createDirectories(in: docsURL, generation: generation) { return failure }
         guard generation == snapshotLifecycleGeneration else { return nil }
 
         isActive = true
@@ -86,20 +81,30 @@ extension MacSyncEngine {
         await startConnectorsSnapshotObservation()
         guard generation == snapshotLifecycleGeneration, isActive else { return nil }
         startWorkActivityObservation()
-        startLiveTurnRelay()
-        startChatTranscriptSnapshotObservation()
+        let run = await sync.zone.start()
+        guard generation == snapshotLifecycleGeneration, isActive else {
+            await sync.zone.stop(run)
+            return nil
+        }
+        zoneRun = run
+        startChatObservation()
 
-        await writeSnapshots(forceHeavy: true, republish: sync.bridge.speaksToPhone)
+        await writeSnapshots(forceHeavy: true)
         guard generation == snapshotLifecycleGeneration, isActive else { return nil }
         requestSnapshotIntegrityPass(retrySkipped: true)
 
         return nil
     }
 
-    private func createDirectories(_ directories: [URL], generation: UInt64) async -> String? {
+    private func createDirectories(in cache: URL, generation: UInt64) async -> String? {
         let failure = await sync.storage.perform { () -> String? in
+            let snapshots = cache.appendingPathComponent(Folder.snapshots)
             do {
-                for directory in directories { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+                try FileManager.default.createDirectory(at: snapshots, withIntermediateDirectories: true)
+                let retired = (NAMobileSnapshotGroup.retiredFilenames + ["faces.json"]).map { snapshots.appendingPathComponent($0) }
+                for left in retired + [cache.appendingPathComponent("responses")] where FileManager.default.fileExists(atPath: left.path) {
+                    try FileManager.default.removeItem(at: left)
+                }
                 return nil
             } catch { return error.localizedDescription }
         }
@@ -113,7 +118,8 @@ extension MacSyncEngine {
         isActive = false
         workActivityObservationTask?.cancel()
         workActivityObservationTask = nil
-        stopLiveTurnRelay()
+        if let run = zoneRun { Task { [zone = sync.zone] in await zone.stop(run) } }
+        zoneRun = nil
         workActivityPublicationTask?.cancel()
         activeDocsURL = nil
         snapshotIntegrityWatcher?.cancel()
@@ -134,27 +140,14 @@ extension MacSyncEngine {
             NotificationCenter.default.removeObserver(chatTurnCompletedObserver)
             self.chatTurnCompletedObserver = nil
         }
-        if let chatTranscriptDidChangeObserver {
-            NotificationCenter.default.removeObserver(chatTranscriptDidChangeObserver)
-            self.chatTranscriptDidChangeObserver = nil
-        }
-        if let pageFacePublishedObserver {
-            NotificationCenter.default.removeObserver(pageFacePublishedObserver)
-            self.pageFacePublishedObserver = nil
-        }
         if let turnSessionsFacePublishedObserver {
             NotificationCenter.default.removeObserver(turnSessionsFacePublishedObserver)
             self.turnSessionsFacePublishedObserver = nil
         }
-        snapshotFacesDirty = false
-        snapshotWriteQueuedScope = nil
-        snapshotWriteQueuedNeedsHeavy = false
-        snapshotWriteQueuedNeedsRepublish = false
-        snapshotWriteQueuedRepairs = []
-        snapshotWriteQueuedNeedsChatTranscripts = false
+        voicePreferenceObserver = nil
+        snapshotsOwed = nil
+        snapshotsNext = nil
         snapshotDir = nil
-        responsesDir = nil
-        transactionDir = nil
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -219,7 +212,7 @@ extension MacSyncEngine {
 
     func requestPresencePublication() {
         guard isActive else { return }
-        presenceBeatDue = Date()
+        isPresenceAsked = true
         presenceBeatEvents?.yield(())
     }
 
@@ -228,6 +221,7 @@ extension MacSyncEngine {
         presenceBeatEvents?.finish()
         presenceBeatEvents = nil
         presenceBeatDue = enabled ? Date() : nil
+        isPresenceAsked = false
         let generation = snapshotLifecycleGeneration
         let registration: LoopRegistration?
         if enabled {
@@ -251,6 +245,8 @@ extension MacSyncEngine {
         }
     }
 
+    private var isPresenceBeatDue: Bool { presenceBeatDue.map { $0 <= Date() } ?? false }
+
     fileprivate func presenceDeadline(after now: Date, generation: UInt64) -> Date? {
         guard isActive, generation == snapshotLifecycleGeneration, let presenceBeatDue, presenceBeatDue > now else { return nil }
         return presenceBeatDue
@@ -260,22 +256,25 @@ extension MacSyncEngine {
         guard !Task.isCancelled, isActive, generation == snapshotLifecycleGeneration else {
             return .skipped(reason: "Phone sync is not active.", healthNeutral: true)
         }
-        guard let presenceBeatDue, presenceBeatDue <= Date() else {
+        guard isPresenceAsked || isPresenceBeatDue else {
             return .skipped(reason: LoopTickOutcome.notDueSkipReason, kind: .notDue)
         }
+        isPresenceAsked = false
         let publication = await sync.bridge.publishMacPresence()
         guard !Task.isCancelled, isActive, generation == snapshotLifecycleGeneration else {
             return .skipped(reason: "Phone sync is not active.", healthNeutral: true)
         }
-        defer { self.presenceBeatDue = Date().addingTimeInterval(NAMacPresence.beat) }
+        if isPresenceBeatDue {
+            presenceBeatDue = Date().addingTimeInterval(NAMacPresence.beat)
+        }
         switch publication {
-        case .ineligible:
-            return .skipped(reason: "Mac presence is not eligible for this phone.", healthNeutral: true)
+        case .skipped(let reason):
+            return .skipped(reason: reason, healthNeutral: true)
         case .published:
             OrganPulse.record("presence_beat", .worked, cadence: NAMacPresence.beat)
             return .completed(result: nil)
-        case .failed:
-            return .failed(error: "Mac presence publication is incomplete.")
+        case .failed(let detail):
+            return .failed(error: detail)
         }
     }
 
@@ -332,7 +331,7 @@ extension MacSyncEngine {
                           cadence: nil)
         if report.requiresRepair {
             syncError = """
-                iPhone snapshot integrity check found \(report.integrityFailures.joined(separator: "; ")). Rebuilding the affected mobile snapshot groups.
+                iPhone snapshot integrity check found \(report.integrityFailures.joined(separator: "; ")). They are built again when a phone looks.
                 """
             await writeSnapshots(forceHeavy: true,
                 repairFiles: Set(report.missingManagedFiles + report.mismatchedManagedFiles + report.unreadableManagedFiles))
@@ -356,7 +355,7 @@ extension MacSyncEngine {
             previous.generatedAt = .distantPast
             for await change in changes {
                 guard !Task.isCancelled, let self, self.isActive, generation == self.snapshotLifecycleGeneration else { return }
-                guard Self.shouldWriteSnapshot(for: change) else { continue }
+                guard Self.shouldWriteSnapshot(for: change), self.sync.phonesLooking.isAny else { continue }
                 let snapshot = await self.sync.cognition?.organismSnapshot()
                 guard !Task.isCancelled, self.isActive, generation == self.snapshotLifecycleGeneration else { return }
                 var current = snapshot.map(Self.organismLivingStatusSnapshot(from:)) ?? Self.noMindLivingStatus()
@@ -387,6 +386,7 @@ extension MacSyncEngine {
     }
 
     private func publishConnectorHealthChange(force: Bool, generation: UInt64) async {
+        guard sync.phonesLooking.isAny else { return }
         let health: JSONValue
         do {
             health = .array(try await sync.owner.connectors.mobileConnectors().map { row in
@@ -400,31 +400,18 @@ extension MacSyncEngine {
         await writeSnapshots(forceHeavy: true)
     }
 
-    func startChatTranscriptSnapshotObservation() {
+    private func startChatObservation() {
+        voicePreferenceObserver = NotificationCenter.default.addObserver(for: SettingsActions.TrustVoicePreferenceDidChange.self) { [weak self] change in
+            guard change.affectsPhone else { return }
+            Task { @MainActor [weak self] in await self?.writeSnapshots() }
+        }
         if let chatTurnCompletedObserver {
             NotificationCenter.default.removeObserver(chatTurnCompletedObserver)
         }
         chatTurnCompletedObserver = NotificationCenter.default.addObserver(for: ChatTurnCompleted.self) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.requestPresencePublication()
-                self?.requestChatSnapshotPublication(includeTranscripts: true)
             }
-        }
-        if let chatTranscriptDidChangeObserver {
-            NotificationCenter.default.removeObserver(chatTranscriptDidChangeObserver)
-        }
-        chatTranscriptDidChangeObserver = NotificationCenter.default.observeSynchronously(
-            for: ChatTranscriptDidChange.self, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.requestChatSnapshotPublication(includeTranscripts: true)
-            }
-        }
-        if let pageFacePublishedObserver {
-            NotificationCenter.default.removeObserver(pageFacePublishedObserver)
-        }
-        pageFacePublishedObserver = NotificationCenter.default.addObserver(for: PageFacePublished.self) { [weak self] _ in
-            await self?.noteSnapshotFacesChanged()
         }
         if let turnSessionsFacePublishedObserver {
             NotificationCenter.default.removeObserver(turnSessionsFacePublishedObserver)
@@ -432,24 +419,6 @@ extension MacSyncEngine {
         turnSessionsFacePublishedObserver = NotificationCenter.default.observeSynchronously(for: TurnSessionsFace.Published.self) { [weak self] in
             Task { @MainActor [weak self] in self?.requestWorkActivityPublication() }
         }
-    }
-
-    public func requestChatTranscriptSnapshotPublication() {
-        requestChatSnapshotPublication(includeTranscripts: true)
-    }
-
-    @discardableResult
-    public func requestChatSnapshotPublication(includeTranscripts: Bool) -> Bool {
-        guard isActive, snapshotDir != nil else { return false }
-        let generation = snapshotLifecycleGeneration
-        Task { @MainActor [weak self] in
-            guard let self, self.isActive, generation == self.snapshotLifecycleGeneration else { return }
-            await self.writeSnapshots(
-                includeChatTranscripts: includeTranscripts,
-                scope: .chatSessions
-            )
-        }
-        return true
     }
 
     nonisolated static func shouldWriteSnapshot(

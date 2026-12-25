@@ -8,7 +8,7 @@ import PersistenceCore
 import SenseCore
 import NativeAgentShared
 import ProviderRouting
-// Blueprint: | `NativeCognitionRuntime.swift` | Hold injected cognition state and its runtime admission |
+// Blueprint: | `NativeCognitionRuntime.swift` | Hold injected cognition state and its runtime admission; a step's events are folded one after another beside the turn, and a said or finished word waits for them |
 
 public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     public let dataRoot: URL
@@ -20,7 +20,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     public let now: @Sendable () -> Date
     let monotonicNowNanoseconds: @Sendable () -> UInt64
     let preferenceDefaults = UserDefaults.standard
-    let configurationEnvironment: [String: String]
     let cognitiveStore: CognitiveSQLiteStore?
     public let substrate: CognitiveSubstrate
     public nonisolated let studioJournalBus: StudioJournalCognitiveBus
@@ -46,6 +45,7 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var organismDebugOverrideSettled: ScopedWaiter?
     var lastInjectedBodyLine: String?
     var lastInjectedBodyLineAt: Date?
+    private(set) var observing: Task<Void, Never>?
     var microcycleTask: Task<Void, Never>?
     var microcycleDirty = false
     var microcycleTelemetry: CognitiveMicrocycleTelemetry
@@ -71,23 +71,22 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var pursuitCandidates: [DeskItem] = []
     var pursuitBaselined = false
     var pursuitCarriedContext: MyQueue.Context?
+    var pursuitQueue: QueuePass?
     var causalReplays: Set<String> = []
+    var rowsLookedFor: Set<String> = []
+    var laidWork: Set<String> = []
     let pursuitRead = LatestRead()
     var pursuitReadRevision: UInt64?
-    var queueFailures = 0
-    var queueUnlanded = 0
-    var queueUnsettled: Set<String> = ["causal", "expiry", "clock"]
     var pursuitRefreshInFlight = false
     var pursuitRefreshQueued = false
     var pursuitObservationTask: Task<Void, Never>?
     var carriedExperienceObservationTask: Task<Void, Never>?
     var turnIdleObservationTask: Task<Void, Never>?
+    var meetingsTask: Task<Void, Never>?
     var carriedReleaseRunning = false
     var carriedReleaseAgain = false
     var carriedSayTask: Task<Void, Never>?
     var pursuitRefreshTask: Task<Void, Never>?
-    typealias ContinuityFile = (stamp: SnapshotTailOpLog.FileStamp, digest: String)
-    var persistedOrganismFile: ContinuityFile?
     var organismContinuityRestored = false
     var organismContinuityReadable = false
     var admissionCloseTask: Task<Void, Never>?
@@ -95,16 +94,8 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
     var doorHeld = false
     var doorDone = ScopedWaiter()
     var organismRestoreFailedHard = false
-    var organismPersistenceRequestedGeneration: UInt64 = 0
-    var organismPersistenceCompletedGeneration: UInt64 = 0
-    var organismPersistenceLatestReason = "bootstrap"
-    var organismPersistenceDrainTask: Task<Void, Never>?
-    struct OrganismPersistenceWait {
-        let done: ScopedWaiter
-        var result: Bool?
-    }
-    var organismPersistenceWaiters: [UInt64: [UUID: OrganismPersistenceWait]] = [:]
-    var organismPersistenceLastResult = true
+    var organismSave: Task<Bool, Never>?
+    var organismSaveWaiting: Task<Bool, Never>?
     var nonLiveTurnKindByRunId: [String: CognitiveTurnKind] = [:]
     private var nonLiveTurnKindRunOrder: [String] = []
     static let maximumNonLiveTurnKindRuns = 256
@@ -134,7 +125,6 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         engine: @escaping @Sendable () throws -> NativeAgentEngine,
         contextFlow: NativeContextFlowRuntime,
         studioJournalBus: StudioJournalCognitiveBus = StudioJournalCognitiveBus(),
-        configurationEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         now: @escaping @Sendable () -> Date = { Date() },
         monotonicNowNanoseconds: @escaping @Sendable () -> UInt64 = {
             DispatchTime.now().uptimeNanoseconds
@@ -147,13 +137,9 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         self.studioJournalBus = studioJournalBus
         self.now = now
         self.monotonicNowNanoseconds = monotonicNowNanoseconds
-        self.configurationEnvironment = configurationEnvironment
         let telemetry = CognitiveMicrocycleTelemetry.fresh(now: now())
         self.microcycleTelemetry = telemetry
-        let configuration = Self.loadConfiguration(
-            defaults: preferenceDefaults,
-            environment: configurationEnvironment
-        )
+        let configuration = Self.loadConfiguration(defaults: preferenceDefaults)
         let organismConfiguration = Self.organismConfigurationForLaunch(
             dataRoot: dataRoot,
             defaults: preferenceDefaults
@@ -210,7 +196,11 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
                     guard let batch = try await MemoryStore.resolvedOwner(dataRoot: root).embedIfWarmWithEpoch(texts) else { return nil }
                     return CognitiveEmbeddingBatch(epoch: batch.epoch.rawValue, vectors: batch.vectors)
                 },
+                passages: { await MemoryStore.resolvedOwner(dataRoot: root).passagesSeen(of: $0) },
                 embeddingEpoch: { try await MemoryStore.resolvedOwner(dataRoot: root).warmEmbeddingEpoch() },
+                embeddingsOff: {
+                    await MemoryStore.resolvedOwner(dataRoot: root).embeddingRuntimeSnapshot()?.requestedBackend == ManagedEmbeddingProvider.mockBackend
+                },
                 trustedPeers: { peers in
                     guard !peers.isEmpty else { return [] }
                     let trust = PeerTrust.read(peers, dataRoot: root)
@@ -265,12 +255,25 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         pursuitObservationTask?.cancel()
         carriedExperienceObservationTask?.cancel()
         turnIdleObservationTask?.cancel()
+        meetingsTask?.cancel()
         carriedSayTask?.cancel()
         pursuitRefreshTask?.cancel()
-        organismPersistenceDrainTask?.cancel()
     }
 
     public func observe(_ event: CognitiveEvent) async {
+        await observing?.value
+        await take(event)
+    }
+
+    public func observeBeside(_ event: CognitiveEvent) {
+        let earlier = observing
+        observing = Task {
+            await earlier?.value
+            await take(event)
+        }
+    }
+
+    private func take(_ event: CognitiveEvent) async {
         await bootstrap()
         let inherited = inheritNonLiveTurnKind(for: event)
         let admission = await substrate.ingestResident(inherited.event)
@@ -359,8 +362,13 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
             publishRuntimeChange(reason: "transient_clear:failed")
             return .persistenceFailed(detail)
         }
+        let readingError: String?
+        do {
+            let epoch = await substrate.forgettingEpochs().mind
+            try await ExperienceStore.at(dataRoot).forgetReadings(before: epoch)
+            readingError = nil
+        } catch { readingError = error.localizedDescription }
         await substrate.establishCares()
-        persistedOrganismFile = nil
         await organismKernel.clearTransientState()
         await syncBodyEpoch()
         await rescheduleCognitionMaintenanceDeadline()
@@ -373,8 +381,9 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         if !bodySaved {
             organismRestoreFailedHard = wasRestoreFrozen
         }
-        if selfFileDeletionError != nil || !bodySaved {
+        if selfFileDeletionError != nil || readingError != nil || !bodySaved {
             var detail = "The thought store was cleared."
+            if let readingError { detail += " I couldn’t clear pending passages (\(readingError))." }
             if let selfFileDeletionError {
                 detail += " mind/self.json could not be deleted (\(selfFileDeletionError))."
             }
@@ -395,14 +404,13 @@ public actor NativeCognitionRuntime: CognitiveRuntimeProviding {
         publishRuntimeChange(reason: "experiment:ablation")
     }
 
-    public func moveOwnCare(named: String?, attended: UUID?, question: String?, answered: String?,
-                            stance: String?, because: String?, rest: Bool, source: String) async throws -> CognitiveCare? {
+    public func moveOwnCare(_ move: CognitiveCareMove) async throws -> CognitiveCareMove.Outcome? {
         await bootstrap()
-        guard let care = try await substrate.moveOwnCare(named: named, attended: attended, question: question, answered: answered,
-            stance: stance, because: because, rest: rest, source: source) else { return nil }
+        let result = try await substrate.moveOwnCare(move)
+        guard result?.changed == true else { return result }
         scheduleDirtyMicrocycle(reason: "care_moved")
         publishRuntimeChange(reason: "care:moved")
-        return care
+        return result
     }
 
     public var liveTurnInFlight: Bool {

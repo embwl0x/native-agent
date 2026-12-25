@@ -19,6 +19,7 @@ public final class SensesHub: Sendable {
         var source: SenseSourceProvider?
         var memoryProvenanceSink: (any SenseMemoryProvenanceSink)?
         var installation: (task: Task<Void, Error>, finished: ScopedWaiter)?
+        var installationFailure: (words: String, since: Date)?
     }
     private let state = Mutex(State())
 
@@ -31,6 +32,12 @@ public final class SensesHub: Sendable {
     private var installation: (task: Task<Void, Error>, finished: ScopedWaiter)? {
         state.withLock { $0.installation }
     }
+
+    public func installationFailed(_ words: String) {
+        state.withLock { $0.installationFailure = (words, Date()) }
+        NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil)
+    }
+    public var installationFailure: (words: String, since: Date)? { state.withLock { $0.installationFailure } }
 
     public func waitUntilReady() async throws {
         guard let installation else {

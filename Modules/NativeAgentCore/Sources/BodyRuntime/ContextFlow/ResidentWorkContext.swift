@@ -4,7 +4,8 @@ import Foundation
 import PersistenceCore
 import DeskCore
 import NativeAgentShared
-// Blueprint: | `ResidentWorkContext.swift` | Current work and its direct blockers for recall and waking context, without work authority |
+import SenseCore
+// Blueprint: | `ResidentWorkContext.swift` | Current work, how far its film is and its direct blockers for recall and waking context, without work authority |
 
 
 enum ResidentWorkDecisionNeed: String, Sendable, Equatable {
@@ -90,7 +91,7 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
         ContextStableID.atom(sourceID: source, kind: .runtimeTruth, headingPath: [], blockAnchor: "resident-work")
     }
 
-    static func truth(_ item: DeskItem, in state: DeskState, decision: ResidentWorkDecisionNeed? = nil)
+    static func truth(_ item: DeskItem, in state: DeskState, films: [MakeStudio.Film], decision: ResidentWorkDecisionNeed? = nil)
         -> (title: String, project: String, lines: [Line])? {
         let title = TextClipping.prefix(NativeContextProjectionText.clean(item.title), to: 160)
         let project = TextClipping.prefix(NativeContextProjectionText.clean(item.project), to: 120)
@@ -106,8 +107,13 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
         if let summary = cleanOptional(item.summary) { lines.append(("Purpose or outcome: ", summary)) }
         if let pursuit = item.pursuit {
             lines.append(("Why held: ", NativeContextProjectionText.clean(pursuit.why)))
-            lines.append(("Done when: ", NativeContextProjectionText.clean(pursuit.doneLooksLike)))
         }
+        if let aim = item.aim {
+            lines.append(("Done when: ", NativeContextProjectionText.clean(aim.met)))
+            if let against = aim.against { lines.append(("Compared against: ", NativeContextProjectionText.clean(against))) }
+        }
+        if let best = item.step?.best { lines.append(("Chosen so far: ", NativeContextProjectionText.clean(best.words))) }
+        if let film = film(of: item, among: films) { lines.append(("Its film: ", NativeContextProjectionText.clean(film.words))) }
         if !item.status.isTerminal {
             if let blocked = cleanOptional(item.blockedReason) { lines.append(("Blocked reason: ", blocked)) }
             if let waiting = cleanOptional(item.waitingOn) { lines.append(("Waiting on: ", waiting)) }
@@ -118,6 +124,13 @@ struct ResidentWorkContext: ContextCompiledProjectionProvider, Sendable {
         lines.append(("Decision need: " + (decision ?? ResidentWorkDecisionNeed.derive(desk: item)).rawValue, ""))
         lines.append(("Authority boundary: the Desk owns transitions; TrustCenter and approvals still govern actions.", ""))
         return (title, project, lines)
+    }
+
+    private static func film(of item: DeskItem, among films: [MakeStudio.Film]) -> MakeStudio.Film? {
+        guard !films.isEmpty else { return nil }
+        var refs = Set((item.round?.owed ?? []).compactMap(DeskThing.madeRef))
+        if case .made(let ref, _)? = item.step?.best { refs.insert(ref) }
+        return films.filter { $0.work == item.handle || refs.contains($0.ref) }.max { $0.created < $1.created }
     }
 
     static func minimumBytes(_ lines: [Line]) -> Int {
@@ -165,10 +178,6 @@ private extension ResidentWorkContext {
     func readPrepared(sourceIDs: Set<ContextSourceID>? = nil) async throws
         -> (sources: [ContextCompiledSource], failures: [ContextSourceID: String]) {
         let state = try await desk.liveState()
-        let names = try MemoryRecallQueryExpansion.names(storeDirectory: dataRoot.appendingPathComponent("memory"))
-        let identityTerms = Set([names.agent, names.user].compactMap { $0 }.flatMap {
-            NativeContextProjectionText.triggers($0, minimumLength: 3)
-        })
 
         let orderedItems = state.items.sorted { lhs, rhs in
             if lhs.status.isTerminal != rhs.status.isTerminal {
@@ -179,11 +188,12 @@ private extension ResidentWorkContext {
         }
         var sources: [ContextCompiledSource] = []
         var failures: [ContextSourceID: String] = [:]
+        let films = MakeStudio(dataRoot: dataRoot).films()
         for item in orderedItems.prefix(Self.maximumItems) {
             let address = Self.address(item.handle)
             guard sourceIDs?.contains(address.id) != false else { continue }
             do {
-                if let source = try Self.prepare(item: item, in: state, address: address, identityTerms: identityTerms) {
+                if let source = try Self.prepare(item: item, in: state, films: films, address: address) {
                     sources.append(source)
                 }
             } catch {
@@ -193,10 +203,9 @@ private extension ResidentWorkContext {
         return (sources, failures)
     }
 
-    private static func prepare(item: DeskItem, in state: DeskState, address: Address, identityTerms: Set<String>) throws -> ContextCompiledSource? {
-        guard let (title, project, lines) = truth(item, in: state), let body = fitted(lines) else { return nil }
+    private static func prepare(item: DeskItem, in state: DeskState, films: [MakeStudio.Film], address: Address) throws -> ContextCompiledSource? {
+        guard let (title, project, lines) = truth(item, in: state, films: films), let body = fitted(lines) else { return nil }
         let updatedAt = try NativeContextProjectionText.requiredDate(item.updatedAt, owner: "Desk \(item.handle) updatedAt")
-        let triggers = lexicalTriggers(item: item, identityTerms: identityTerms)
         let entities = [
             ContextEntity(kind: "desk_handle", id: item.handle, label: title),
             ContextEntity(kind: "project", id: address.digest, label: project),
@@ -216,7 +225,6 @@ private extension ResidentWorkContext {
             body,
             item.updatedAt,
             surfaceKey,
-            triggers.joined(separator: "\u{1f}"),
         ])
         let summary = "Resident work: \(title) — \(item.status.rawValue)"
         let atom = ContextAtomDraft(
@@ -236,29 +244,12 @@ private extension ResidentWorkContext {
             injectionPolicy: .adaptive,
             contentRole: .fact,
             entities: entities,
-            triggers: triggers,
             activation: 0,
             recentUsefulness: 0,
             decayState: 1,
             embedding: nil
         )
         return ContextCompiledSource(descriptor: descriptor, sourceHash: sourceHash, atoms: [atom])
-    }
-
-    static func lexicalTriggers(item: DeskItem, identityTerms: Set<String>) -> [String] {
-        let text = [
-            item.project,
-            item.title,
-            item.summary ?? "",
-            item.pursuit?.why ?? "",
-            item.pursuit?.doneLooksLike ?? "",
-        ].joined(separator: " ")
-        let englishStopwords: Set<String> = [
-            "about", "after", "before", "from", "into", "that", "the", "this",
-            "with", "work", "task", "project", "agent", "assistant",
-            "requested", "test",
-        ]
-        return NativeContextProjectionText.triggers(text, minimumLength: 3, excluding: englishStopwords.union(identityTerms))
     }
 
     static func cleanOptional(_ value: String?) -> String? {

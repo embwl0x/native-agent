@@ -2,104 +2,69 @@ import AppKit
 import SwiftUI
 import Foundation
 import NativeAgentShared
-// Blueprint: | `SimpleThreadComposer.swift` | Thread-bound drafts clear at send and come back if the send is refused; shared send and accessibility |
+// Blueprint: | `SimpleThreadComposer.swift` | `SimpleComposer`: the shared field, Stop, Send and foot for a contact's or a helper's thread, one draft per recipient; a thread written to a contact takes no files, since its route carries words only |
 
-struct SimpleComposer: View {
-    let thread: String
-    let placeholder: String
-    var recipient: String?
-    var note: String?
-    var alternate: (title: String, send: (String) async -> Bool)?
-    let send: (String) async -> Bool
-    @FocusState private var focused: Bool
+struct SimpleComposer<Recipient: View>: View {
     @Environment(AppModel.self) private var appModel
-    private var draftSubject: String { "simple-thread/\(thread)" }
-    private var text: Binding<String> { appModel.editBinding(draftSubject, seed: "") }
-    @State private var sending = false
-    @State private var request: Task<Void, Never>?
+    @FocusState private var focused: Bool
+    let place: String
+    var destination: String?
+    let placeholder: String
+    var stop: (() -> Void)?
+    let send: (ComposerSnapshot) -> Void
+    @ViewBuilder var recipient: Recipient
 
-    private var trimmed: String { text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines) }
-    private var sendable: Bool { !sending && !trimmed.isEmpty }
     private var shape: RoundedRectangle {
         RoundedRectangle(cornerRadius: NativeAgentShellLayout.composerRadius, style: .continuous)
     }
 
     var body: some View {
+        let draft = appModel.composerDraft(for: place)
         HouseGlassContainer {
-            VStack(alignment: .leading, spacing: NativeAgentShellLayout.plateGap) {
-                HStack(alignment: .firstTextBaseline, spacing: NativeAgentSpacing.sm) {
-                    if let recipient { ComposerRecipientChip(name: recipient) }
-                    TextField(recipient == nil ? placeholder : "Message…", text: text, axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .transcriptFont()
-                        .lineLimit(1...8)
-                        .focused($focused)
-                        .onSubmit { submit() }
-                        .accessibilityLabel(placeholder)
-                }
-                HStack(alignment: .center, spacing: NativeAgentSpacing.xs) {
-                    Text(note ?? "")
-                        .font(ShellType.caption)
-                        .foregroundStyle(ShellInk.quiet)
-                        .lineLimit(2)
+            VStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: NativeAgentShellLayout.plateGap) {
+                    ComposerHand(session: destination ?? place, files: AppModel.takesFiles(destination ?? place) ? place : nil, focused: focused) {
+                        ComposerField(draft: draft, placeholder: placeholder, lines: 1...8, focused: $focused, onSend: submit)
+                    }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if sending {
-                        Button("Cancel waiting") { request?.cancel() }
-                            .buttonStyle(.shellPlain)
-                            .font(ShellType.labelMedium)
+                    HStack(spacing: NativeAgentSpacing.xs) {
+                        recipient
+                        Spacer(minLength: 0)
+                        ComposerSend(stop: stop, readiness: readiness, onSend: submit)
                     }
-                    if let alternate {
-                        Button(alternate.title) { submit(alternate.send) }
-                            .buttonStyle(.shellPlain)
-                            .font(ShellType.labelMedium)
-                            .disabled(!sendable)
-                    }
-                    Button(action: { submit() }) {
-                        Image(systemName: "arrow.right")
-                            .font(ShellType.body)
-                            .frame(width: NativeAgentShellLayout.sendButtonSize, height: NativeAgentShellLayout.sendButtonSize)
-                            .background(
-                                sendable ? NativeAgentShell.pressedFill : NativeAgentShell.quietFill,
-                                in: Circle()
-                            )
-                            .foregroundStyle(sendable ? ShellInk.text : ShellInk.faint)
-                    }
-                    .buttonStyle(.shellGlyph)
-                    .disabled(!sendable)
-                    .help("Send")
-                    .accessibilityLabel("Send")
-                    .ownControl(.send)
                 }
+                .padding(.horizontal, NativeAgentShellLayout.roomGutter)
+                .padding(.vertical, NativeAgentSpacing.md)
+                .background {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .onTapGesture { focused = true }
+                    HazeBottomGlow(cornerRadius: NativeAgentShellLayout.composerRadius)
+                }
+                .houseSurface(in: shape, opaqueFill: Color(nsColor: .controlBackgroundColor))
+                .shellFocusRing(shape, focused: focused)
+                ComposerFoot(draft: draft, readiness: readiness)
             }
-            .padding(.horizontal, NativeAgentShellLayout.roomGutter)
-            .padding(.top, NativeAgentSpacing.md)
-            .padding(.bottom, NativeAgentSpacing.md)
-            .background {
-                Color.clear
-                    .contentShape(Rectangle())
-                    .onTapGesture { focused = true }
-                HazeBottomGlow(cornerRadius: NativeAgentShellLayout.composerRadius)
-            }
-            .houseSurface(in: shape, opaqueFill: Color(nsColor: .controlBackgroundColor))
-            .shellFocusRing(shape, focused: focused)
         }
         .simpleRoomColumn(gutter: 0)
-        .padding(.bottom, NativeAgentSpacing.xl)
+        .environment(\.layoutDirection, TranscriptDirection.layout)
     }
 
-    private func submit(_ route: ((String) async -> Bool)? = nil) {
-        guard sendable else { return }
-        let draft = text.wrappedValue
-        let origin = draftSubject
-        let message = trimmed
-        let deliver = route ?? send
-        appModel.acceptEditDraft(origin, submitted: draft, saved: "")
-        sending = true
-        request = Task { @MainActor in
-            defer { sending = false; request = nil }
-            guard !(await deliver(message)) else { return }
-            let typed = appModel.editDraft(origin, seed: "")
-            appModel.setEditDraft(typed.isEmpty ? draft : draft + "\n" + typed, for: origin)
+    private func readiness() -> ComposerReadiness { appModel.readiness(in: place, to: destination) }
+
+    private func submit() {
+        guard readiness() == .ready else { return }
+        send(appModel.readFaceComposer(session: place))
+    }
+}
+
+extension AppModel {
+    func contactStop(_ thread: FaceSlot, in place: String) -> (() -> Void)? {
+        let command = thread.select("flight.stop", as: ContactThreadFace.self) { face -> FaceContactThreadCommand? in
+            guard let flight = face?.flight, flight.isRunning else { return nil }
+            return face?.commands["flight:" + flight.record]
         }
+        guard let command else { return nil }
+        return { self.stopContact(command, in: place) }
     }
 }

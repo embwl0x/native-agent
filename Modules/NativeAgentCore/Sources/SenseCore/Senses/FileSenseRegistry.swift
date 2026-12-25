@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import OSLog
 import PersistenceCore
 import Synchronization
@@ -155,7 +156,9 @@ public final class FileSenseRegistry: Sendable {
     }
 
     public func sense(for corner: SenseCorner) async throws -> SenseRecord? {
-        try await allChecked().first { $0.corner.key == corner.key && $0.status == .on }
+        try await withSelection { store, _ in
+            (store, store.senses.lazy.map(\.presentationRecord).first { $0.corner.key == corner.key && $0.status == .on })
+        }
     }
 
     public func all() async throws -> [SenseRecord] { try await allChecked() }
@@ -203,30 +206,7 @@ public final class FileSenseRegistry: Sendable {
         }
     }
 
-    public func upsert(_ record: SenseRecord, codeFiles: [String: Data], turn: Turn?) async throws -> SenseRecord {
-        if record.language == .native {
-            return try await withStore(turn: turn) { store in
-                var native = record
-                native.version = try CapabilityLifecycle.nextVersion(
-                    store.senses.first { $0.id == record.id }?.versions.map(\.record.version) ?? [],
-                    requested: record.version
-                )
-                native = try Self.insert(native, files: [], into: &store, turn: turn)
-                return (true, native)
-            }
-        }
-        let candidate = try await candidate(record, codeFiles: codeFiles, turn: turn)
-        let published = try Self.record(candidate)
-        try await withStore(turn: turn) { store in
-            _ = try self.programs.load(id: candidate.program.id, digest: candidate.digest)
-            guard try Self.selection(store, corner: published.corner) == candidate.prior else { throw Self.failure("Sense changed before publication.") }
-            try Self.insert(published, files: codeFiles.keys.sorted(), into: &store, turn: turn)
-            return (true, ())
-        }
-        return published
-    }
-
-    public func lifecycleRead(id: String) async throws -> JSONValue {
+    public func lifecycleRead(id: String) async throws -> SenseVersions {
         try await withSelection { store, _ in
             let entry = store.senses[try Self.index(id, in: store)]
             let versions = entry.versions.map(\.presentationRecord).sorted { $0.version > $1.version }
@@ -235,16 +215,9 @@ public final class FileSenseRegistry: Sendable {
                          "status": .string($0.status.rawValue),
                          "disabledBy": $0.disabledBy.map(JSONValue.string) ?? .null])
             })])
-            let digest = SHA256.hash(data: try identity.serializedData(pretty: false)).prefix(6)
-                .map { String(format: "%02x", $0) }.joined()
-            func shown(_ record: SenseRecord) throws -> JSONValue {
-                var row = try JSONValue.fromEncodable(record).objectValue ?? [:]
-                row["corner_name"] = .string(record.corner.surfaceName)
-                return .object(row)
-            }
-            return (store, .object(["status": .string("ok"),
-                "current": try shown(entry.presentationRecord),
-                "version": .string("senses/" + id + "@" + digest), "versions": .array(try versions.map(shown))]))
+            let digest = SHA256Hex.encode(SHA256.hash(data: try identity.serializedData(pretty: false)).prefix(6))
+            return (store, SenseVersions(current: SenseEntry(entry.presentationRecord), version: "senses/" + id + "@" + digest,
+                                         versions: versions.map { SenseEntry($0) }))
         }
     }
 
@@ -448,8 +421,7 @@ public final class FileSenseRegistry: Sendable {
     func helperSelection(_ record: SenseRecord) throws -> String {
         let metadata = try Self.metadata(record)
         if record.status == .draft {
-            return "draft:" + SHA256.hash(data: try metadata.serializedData(pretty: false))
-                .map { String(format: "%02x", $0) }.joined()
+            return "draft:" + SHA256Hex.of(try metadata.serializedData(pretty: false))
         }
         return try AbilityStore.withLock {
             guard let selected = unsafe Self.helperSelections[root.path]?[record.id], selected.metadata == metadata else {

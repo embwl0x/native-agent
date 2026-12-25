@@ -1,7 +1,7 @@
 import MacNerves
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacActions+Act.swift` | One admitted Mac act and compound steps; a named act may name one of the app's windows by title |
+// Blueprint: | `MacActions+Act.swift` | One admitted Mac act and compound steps; an act or batch may name one of the app's windows by title |
 
 private struct MacActArgs: MacWireArgs {
     private static let holdingSchema = ToolSchema.strSchema("""
@@ -21,14 +21,14 @@ private struct MacActArgs: MacWireArgs {
     ]
     private static let atSchema = ToolSchema.obj(point + [("description", .string("""
         Instead of a target, give a point in pixels of the delivered image. Supports click, type (click then type into the focused editor), \
-        double_click, triple_click, right_click, hover, move, hold or scroll. The point must map inside the front window or a pop-up its picture showed.
+        double_click, triple_click, right_click, hover, move, hold or scroll. The point is on the window the picture drew there, or a pop-up it showed.
         """))])
     private static let fromSchema = ToolSchema.obj(point + [("description", .string("""
         For drag by point: where it starts, in pixels of the image; give `to` as a point too.
         """))])
     private static let imageSchema = ToolSchema.strSchema("""
         The screen observation's reference (frame_id and image.id are the same). With at/from: its delivered image's pixels. Omitted: the \
-        latest coordinate image from a screen look this session. For an act result crop, use its explicit image ID. Moved, resized, replaced or covered windows, changed controls, and missing \
+        latest coordinate image from a screen look this session. For an act result crop, use its explicit image ID. A resized, replaced or closed window, changed controls, and missing \
         capture-time control identity refuse the old point; take a fresh image.
         """)
     private static let screenAddress = ToolSchema.obj([
@@ -46,12 +46,13 @@ private struct MacActArgs: MacWireArgs {
     private static let scrollDirections = MacActScrollDirection.allCases.map(\.rawValue)
     static let verbField = DoorFieldDescriptor.choice("verb", MacFourVerbs.actionVerbs, """
         What to do. focus sets accessibility focus on a control that offers it. press = key for a key/chord (cmd+s, \
-        return), click for a named control. double_click, triple_click (selects a line or paragraph) and right_click are the real mouse gestures.
+        return), click for a named control. double_click, triple_click (selects a line or paragraph) and right_click are the real mouse gestures. go_to_folder points an open or save panel at \
+        text. Use target to tell panels apart.
         """)
     static let targetField = DoorFieldDescriptor("target", ToolSchema.obj([
             ("anyOf", .array([ToolSchema.strSchema(), screenAddress])),
             ("description", .string("""
-                Omit for scroll of main content or replace-mode type into editable focus. Otherwise the name as the screen \
+                Omit for one file panel, main scroll or type into focus. Otherwise the name as the screen \
                 shows it, or the complete target object returned by that screen (handle/frame_id or a native-surface address). \
                 For hold, `key w d` holds W and D simultaneously for seconds. For key, a space-separated sequence remains \
                 sequential and `key:36` uses physical key code 36.
@@ -60,13 +61,14 @@ private struct MacActArgs: MacWireArgs {
     static let handleField = DoorFieldDescriptor.string("handle", "Exact control from screen structured:true, with its frame_id (omitted: the latest look). Supports "
         + MacFourVerbs.selectionVerbs.joined(separator: ", ") + """
          on that same live element (press aliases click). Only scroll accepts direction and scroll_amount. A handle \
-        takes no point, drag, holding or repeat options; button right means right_click. A stale handle requires a fresh screen read.
+        takes no point, drag, holding or repeat options; button right means right_click. It lasts until a newer look or act replaces its frame; one that is only a \
+        place among several alike lasts 3 minutes.
         """)
     static let frameIdField = DoorFieldDescriptor.string("frame_id", """
-        The screen observation's reference, shared by handles and image pixels; image is an alias. Required with handle. \
-        Old handles are refused; read the screen again to get current choices.
+        The screen observation's reference, shared by handles and image pixels; image is an alias. \
+        Handles from an earlier frame are refused; the latest look or act has the current ones.
         """)
-    static let textField = DoorFieldDescriptor.string("text", "For `type`: the literal text. Append adds exactly this text; include a newline when needed.")
+    static let textField = DoorFieldDescriptor.string("text", "For `type`: the literal text. Append adds exactly this text; include a newline when needed. For `go_to_folder`: the folder.")
     static let valueField = DoorFieldDescriptor.string("value", "Literal text when text is omitted, as in a step.")
     static let modeField = DoorFieldDescriptor.choice("mode", ["replace", "append"], """
         For named `type`: replace (default) keeps form-fill behavior and may replace the whole value; append inserts at the \
@@ -82,15 +84,15 @@ private struct MacActArgs: MacWireArgs {
     static let toField = DoorFieldDescriptor("to", ToolSchema.obj([("anyOf", .array([ToolSchema.strSchema(), ToolSchema.obj(point)])), ("description", .string("""
         For `drag`: the named/numbered destination. A displayed canvas is also a target: drag from 'left side of canvas' to \
         'right side of canvas', or use top/bottom corners. Move, hover, pointer hold and scroll also accept canvas; fresh \
-        geometry and obstruction checks stay automatic. With `from`, a point {x, y} in the same image's pixels.
+        geometry checks stay automatic. With `from`, a point {x, y} in the same image's pixels.
         """))]), required: false)
     static let atField = DoorFieldDescriptor("at", atSchema, required: false)
     static let fromField = DoorFieldDescriptor("from", fromSchema, required: false)
     static let imageField = DoorFieldDescriptor("image", imageSchema, required: false)
     static let toAppField = DoorFieldDescriptor.string("to_app", """
-        Drag destination in another running app, e.g. Mail. Resolves to without activation; if the drop needs the front, \
-        stops with needs_front unless the task explicitly requests front:true. Reports any focus move and cause. \
-        Missing/ambiguous app or target, source obstruction, or crossing a password field stops the drag: follow the \
+        Drag destination in another running app, e.g. Mail. Both apps stay where they are; the window dropped on is slid \
+        clear if another covers the drop point, and put back after. \
+        Missing/ambiguous app or target, a drop point still covered, or crossing a password field stops the drag and nothing is dropped: follow the \
         failure’s cause and remedy. holding:option/cmd selects the app’s copy/move variant. For text, prefer \
         mac.clipboard_write and paste.
         """)
@@ -104,8 +106,8 @@ private struct MacActArgs: MacWireArgs {
                 A handle records control identity; each step resolves it live in its recorded window and stops if it cannot be \
                 confirmed. frame_id may be inherited from the call; every look and image the steps name must still be held when the \
                 call starts, or no step runs. An unknown step field or point field refuses the whole call before any act. \
-                The flow reads the window fresh for each step, says what it saw after each, and stops on the first failure or at a step \
-                whose effect stays unconfirmed, kept steps included. Waiting is part of the flow: any step may add until:"<text>" (within: \
+                The flow reads the window fresh for each step, says what came of the last and of any that did not land, and stops on the first failure or at a step \
+                whose effect is not known, kept steps included. Waiting is part of the flow: any step may add until:"<text>" (within: \
                 seconds, only beside until, default 5; it waits at most 15) and the next step runs once that text is on the movement's \
                 window; {verb:"wait", until:"<text>", within?} only waits and takes nothing else. Text not seen in time, or that window \
                 closed or no longer selected, stops the flow there; a longer wait is mac.wait after the act. A step takes no after. With steps, top-level verb/target/mode are ignored; \
@@ -131,15 +133,15 @@ private struct MacActArgs: MacWireArgs {
                             A handle step takes no named target, point or holding; button right means right_click.
                             """)),
                         ("target", ToolSchema.strSchema("""
-                            The name, as the screen shows it. Required for append; omit for scroll of the main content, \
+                            The name, as the screen shows it. Required for append; omit for one panel, main scroll, \
                             replace-mode type into editable focus, a handle selection, or when at/from gives a point.
                             """)),
                         ("to", ToolSchema.obj([("anyOf", .array([ToolSchema.strSchema(), ToolSchema.obj(point)])), ("description",
                             .string("For drag: the named destination, or with `from` a point {x, y} in image pixels. For a handle scroll: an alias for direction."))])),
                         ("direction", ToolSchema.enumStringSchema(scrollDirections,
-                            "For a named, handle or targetless scroll: which way to move. Defaults to down.")),
+                            "For any scroll: which way to move. Defaults to down.")),
                         ("scroll_amount", ToolSchema.intSchema(
-                            "For a named, handle or targetless scroll: wheel magnitude in lines. Omit or use 0 for the default.",
+                            "For any scroll: wheel magnitude in lines. Omit or use 0 for the default.",
                             minimum: 0, maximum: 120)),
                         ("at", atSchema),
                         ("from", fromSchema),
@@ -163,19 +165,16 @@ private struct MacActArgs: MacWireArgs {
             ]))])),
         ]), required: false)
     static let appField = DoorFieldDescriptor.string("app", """
-        Optional: act in this app's window (\"TextEdit\", \"Mail\") without bringing it forward. An app that is not open is \
-        opened behind first and the act runs once it has landed; the result says when it launched the app. Works for \
-        accessibility clicks, typing, select, toggle and open; effects that need the screen stop with needs_front and say \
-        why.
+        Optional: act in this app's window (\"TextEdit\", \"Mail\"), from behind the user's own window: clicks, typing, keys, \
+        menus, scrolls and drags all reach it there, and the user's front app, pointer and keyboard stay theirs. An app that is \
+        not open is opened behind first and the act runs once it has landed; the result says when it launched the app. \"Dock\" presses the Dock's item target names; right_click opens that item's menu.
         """)
     static let windowField = DoorFieldDescriptor.string("window", """
-        Optional: act in this window of the app by its title (a panel such as Fonts) instead of its focused window. By name only: a \
-        point or a hand gesture lands on the window in front.
+        Title in app (default front app) or latest look's frame_id. The act and its steps stay in that window and document.
         """)
     static let frontField = DoorFieldDescriptor.bool("front", """
-        Only when explicitly requested by the task. With app: bring that app forward for this act (menus, keys), then request \
-        restoration of the previous front app. Not needed when the app is already in front or Shotgun is up. A name it lacks raises \
-        nothing. front_seconds is the rounded time from requesting the foreground to requesting restoration, not time observed in front.
+        Only when the task asks for the user to see it: with app, bring that app forward as mac.go does, then act, and leave it \
+        in front. No act needs it.
         """)
     static let secondsField = DoorFieldDescriptor.number("seconds", """
         For hover or hold: duration up to 10 seconds. For drag: paced travel duration, bounded 0.08–2 seconds; 0 or \
@@ -191,8 +190,8 @@ private struct MacActArgs: MacWireArgs {
     static let afterField = DoorFieldDescriptor("after", .object([
         "description": .string("""
             Declare once for the whole act, steps or repeat. The easy form is plain text: after:"Saved" means that text is on the window the \
-            act was admitted for, after the act; a number is read as its text. Omit again:true and native surface targets. With a top-level handle, omit front:true. \
-            When bringing an app forward, the check runs before restoration. text checks the complete value at final keyboard \
+            act was admitted for, after the act; a number is read as its text. Omit native surface targets. Only plain text allows again:true. With a top-level handle, omit front:true. \
+            text checks the complete value at final keyboard \
             focus or a named editor or readout handle. answer checks for change at a named readout. Use handles from the same look. \
             The reading is in answer.value. Secret text is unavailable.
             """),
@@ -223,7 +222,7 @@ private struct MacActArgs: MacWireArgs {
                 "required": .array([.string("expect")]),
                 "properties": ToolSchema.obj([
                     ("expect", ToolSchema.enumStringSchema(["text"])),
-                    ("text", ToolSchema.strSchema("The expected complete text, written plainly. On a type that replaces, omit it: the text typed is expected.")),
+                    ("text", ToolSchema.strSchema("The expected complete text, written plainly. On one type that replaces by handle, omit it: the text typed is expected.")),
                     ("target", ToolSchema.strSchema("Omit for final keyboard focus. With cleanup use the acted field.")),
                     ("within_ms", ToolSchema.intSchema("Optional settling budget.", minimum: 0, maximum: MacActClosedLoop.maxWaitMs)),
                 ]),
@@ -340,25 +339,27 @@ extension MacActions {
     static func actActions() -> [ActionDescriptor] {
         [
             ActionDescriptor(MacActArgs.self,
-                name: "act",
+                name: "act", answers: MacActed.self,
                 availability: .accessibility, courier: .act, run: MacActArgs.verbs,
                 toolClass: .write, reach: .person, capabilities: [.axInjection, .macControl, .toolCall],
                 description: """
                     Act by name or visible ordinal, or run up to 12 steps in order. The act takes or reuses a current look and includes the \
-                    view after input. The result says what was seen after the input: detail.saw is changed, unchanged, elsewhere (another \
-                    window is in front) or now (no earlier look to compare), and the act is done. outcome_unknown means the input may not \
-                    have gone out or the window could not be read after it. A declared after is judged apart in detail.expectation: met, \
-                    unmet or unread. Without a met check the result can carry a masked crop in detail.result_image, named in one line as \
+                    view after input. came says what the act came to, done, not done or not known, with one sentence of what was seen: the window, sheet, \
+                    field, selection or saved file. room, said once, is what is different for the user because of my hand and what of mine is still open. \
+                    A name that is not on screen is reached when what once made it \
+                    appear was seen to open a place and did nothing else (detail.went_through names the presses); if a step on the way ever did more, it is \
+                    named and nothing is pressed. A name found nowhere there that is exactly one menu command presses that command, and the words say which. A declared after is \
+                    what came answers. Without a met check the result can carry a crop in detail.result_image, named in one line as \
                     "Picture <id>: <width>×<height> of <area>, screen (x, y) w×h"; a point (ix, iy) in it is screen (x + ix*w/width, \
                     y + iy*h/height), and at:{x,y} with image:<id> takes its pixels as they are. Pictures reach only the agent; reply.attach {image:<id>} shows one to the \
                     user. detail.frame_id is the latest look to act on next. Steps accept \
                     names, menu paths, key chords, {verb,target,text,mode}, or {verb,handle,frame_id}. Handles are checked live, and a batch \
-                    stops on the first failure or at a step whose effect stays unconfirmed. Each step returns a receipt line. Any step may add \
+                    stops on the first failure or at a step whose effect is not known; came is the last step's, and a step that did not land has its own line. Any step may add \
                     until:"<text>" (within: seconds, default 5, waits at most 15): the flow waits until that text is on the window before the next \
                     step, and {verb:'wait',until} only waits; text not seen in time stops the flow there. A trailing ? \
-                    skips an absent optional target. Example: app:'TextEdit', front:true, steps:['Format > Make Plain \
-                    Text','OK?',{verb:'key',target:'cmd+s',until:'Save As'},{verb:'type',target:'Save As',text:'~/Desktop/hello.txt'},'Save'] (a whole path typed into a save \
-                    panel's name field places the folder and names the file; the file on disk is the proof it saved). Named controls use \
+                    skips an absent optional target. Example: app:'TextEdit', steps:['Format > Make Plain \
+                    Text','OK?',{verb:'key',target:'cmd+s',until:'Save As'},{verb:'go_to_folder',text:'~/Desktop'},{verb:'type',target:'Save As',text:'hello.txt'},'Save'] \
+                    (typing is always literal; detail.saved_file says whether the file was written, and where). Named controls use \
                     accessibility; unlabeled visual regions accept physical gestures only. For points, use \
                     at:{x,y}, or drag from:{x,y} to:{x,y}, in the delivered image’s pixels; image defaults to this conversation’s latest look \
                     image. Pass the explicit image ID for a result crop. The receipt reports the mapped screen point; repeat/to_app do not apply to point acts. Named type defaults to \
@@ -373,10 +374,11 @@ extension MacActions {
                     type/replace can add cleanup:{verb:"restore_text",when:"mismatch"} while that field still holds the write. Stop skips cleanup. \
                     Key bursts keep one look through emission and include the observation after the burst. Each emission checks live focus \
                     and ownership. Named repeats re-resolve targets and stop on ambiguity, drift, disappearance or time limit. \
-                    holding wraps physical input in held keys/modifiers. Parameter help retains each gesture’s controls. With app behind, \
-                    accessibility acts in the background; menus/keys/real input stop with needs_front unless the task explicitly requests \
-                    front:true, which requests restoration of the previous front app afterward. window names another of the app's windows \
-                    by title, as the look names them, and acts there by name only. Shotgun may bring the app forward. Requires Full Mac \
+                    holding wraps physical input in held keys/modifiers. Parameter help retains each gesture’s controls. An act with app reaches \
+                    that app's window from behind the user's own: clicks, keys, menus, scrolls and drags go to the window itself, and no act \
+                    brings an app forward unless front:true asks for the user to see it, which leaves it in front. Only hover, move, a key \
+                    with no app named, and a point on the menu bar, the Dock or Mission Control use the screen the user is on. window names \
+                    another of the app's windows by title, as the look names them. Requires Full Mac \
                     Accessibility app control; no per-call approval.
                     """
             ),

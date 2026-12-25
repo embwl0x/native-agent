@@ -19,7 +19,8 @@ enum TelegramUpdateClaimPhase: String, Sendable, Equatable, Codable {
 struct TelegramUpdateClaim: Sendable, Codable, Equatable {
     var lifeID: String? = nil
     let updateId: Int
-    let update: TelegramUpdate
+    var update: TelegramUpdate
+    var begun: Bool? = nil
     var phase: TelegramUpdateClaimPhase
     var assistantDelivery: TelegramAssistantDeliveryState? = nil
     var assistantRunId: String? = nil
@@ -37,6 +38,8 @@ struct TelegramUpdateClaim: Sendable, Codable, Equatable {
     let claimedAt: String
     var updatedAt: String
 
+    var isOpen: Bool { begun != true && [.pending, .processing, .awaitingSpeechPermission].contains(phase) }
+
     var isSettled: Bool {
         guard phase == .completed || phase == .failedBeforeAnswer else { return false }
         return noRecoverableAnswer
@@ -47,7 +50,7 @@ struct TelegramUpdateClaim: Sendable, Codable, Equatable {
 
 extension TelegramUpdateClaim {
     enum CodingKeys: String, CodingKey {
-        case schemaVersion, lifeID, updateId, update, phase, assistantDelivery, assistantRunId, assistantSessionId,
+        case schemaVersion, lifeID, updateId, update, begun, phase, assistantDelivery, assistantRunId, assistantSessionId,
             assistantOriginRunId, settledAssistantRuns, noRecoverableAnswer, failedBeforeAnswer, quarantineReason,
             resolvedRetryText, resolvedRetryMessage, resolvedRetrySourceSessionId, resolvedSessionId, claimedAt, updatedAt
     }
@@ -61,6 +64,7 @@ extension TelegramUpdateClaim {
         }
         updateId = id
         update = try values.decode(TelegramUpdate.self, forKey: .update)
+        begun = try values.decodeIfPresent(Bool.self, forKey: .begun)
         phase = try values.decode(TelegramUpdateClaimPhase.self, forKey: .phase)
         claimedAt = try values.decode(String.self, forKey: .claimedAt)
         updatedAt = try values.decode(String.self, forKey: .updatedAt)
@@ -92,6 +96,7 @@ extension TelegramUpdateClaim {
         try values.encode(lifeID, forKey: .lifeID)
         try values.encode(updateId, forKey: .updateId)
         try values.encode(update, forKey: .update)
+        try values.encodeIfPresent(begun, forKey: .begun)
         try values.encode(phase, forKey: .phase)
         try values.encode(assistantDelivery, forKey: .assistantDelivery)
         try values.encode(assistantRunId, forKey: .assistantRunId)

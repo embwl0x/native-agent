@@ -21,8 +21,8 @@ extension TelegramPollLoop {
             }
             return
         }
-        let resolution = await approvalHandler.act(command, chatId: message.chatId, messageId: nil, fromUserId: message.fromUserId)
-        let reply = TurnSecretRedactor.redactText(resolution.acknowledgement)
+        let acknowledgement = await approvalHandler.act(command, chatId: message.chatId, messageId: nil, fromUserId: message.fromUserId)
+        let reply = TurnSecretRedactor.redactText(acknowledgement)
         do {
             try await Self.defaultSendMessage(token, message.destination, reply)
             await recordReceipt(kind: "approval_decision", update: update, message: message, text: text, reply: reply)
@@ -31,40 +31,18 @@ extension TelegramPollLoop {
         }
     }
 
-    func handleApprovalCallback(update: TelegramUpdate, callback: JSONValue) async -> Bool {
-        guard let parsed = TelegramApprovalCallback(callback) else { return false }
-        await turnCoordinator.beginUpdateProcessing(update.updateId)
+    func handleApprovalCallback(update: TelegramUpdate, parsed: TelegramApprovalCallback, updateInbox: TelegramUpdateInbox) async {
         let admitted = await turnCoordinator.runCommandUntilAdmitted(destination: parsed.destination) { admissionReady in
             admissionReady()
-            _ = await resolveApprovalCallback(update: update, callback: callback)
-            await Task {
-                do {
-                    _ = try await TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot).transition(
-                        updateId: update.updateId, from: [.processing], to: .completed
-                    )
-                } catch {
-                    await recordError(context: "update_inbox_complete", error: String(describing: error), update: update)
-                }
-                await turnCoordinator.endUpdateProcessing(update.updateId)
-            }.value
+            await resolveApprovalCallback(update: update, parsed: parsed)
+            _ = await settleCompletedUpdate(update, updateInbox: updateInbox)
         }
         if !admitted {
-            await Task {
-                do {
-                    _ = try await TelegramUpdateInbox(offsetURL: offsetURL, dataRoot: dataRoot).transition(
-                        updateId: update.updateId, from: [.processing], to: .pending
-                    )
-                } catch {
-                    await recordError(context: "approval_callback_release", error: String(describing: error), update: update)
-                }
-                await turnCoordinator.endUpdateProcessing(update.updateId)
-            }.value
+            _ = await releaseClaimToPending(update, updateInbox: updateInbox, context: "approval_callback_release")
         }
-        return true
     }
 
-    private func resolveApprovalCallback(update: TelegramUpdate, callback: JSONValue) async -> Bool {
-        guard let parsed = TelegramApprovalCallback(callback) else { return false }
+    private func resolveApprovalCallback(update: TelegramUpdate, parsed: TelegramApprovalCallback) async {
         let authorization = Self.controlAuthorizationDecision(
             allowedChatIds: allowedChatIds, allowedUserIds: allowedUserIds,
             chatId: parsed.chatId, fromUserId: parsed.fromUserId)
@@ -76,7 +54,7 @@ extension TelegramPollLoop {
                 context: "approval_allowlist_callback_answer",
                 update: update
             )
-            return true
+            return
         }
         guard authorization == .allowed else {
             await recordBlocked(reason: "not_allowlisted", update: update, message: nil, text: nil)
@@ -86,7 +64,7 @@ extension TelegramPollLoop {
                 context: "approval_unauthorized_callback_answer",
                 update: update
             )
-            return true
+            return
         }
         guard let approvalHandler else {
             await answerRecordedCallback(
@@ -95,7 +73,7 @@ extension TelegramPollLoop {
                 context: "approval_unavailable_callback_answer",
                 update: update
             )
-            return true
+            return
         }
         guard await turnCoordinator.claimCallback(parsed.callbackId) else {
             await answerRecordedCallback(
@@ -104,42 +82,11 @@ extension TelegramPollLoop {
                 context: "approval_duplicate_callback_answer",
                 update: update
             )
-            return true
+            return
         }
-        let resolution = await approvalHandler.act(parsed.command, chatId: parsed.chatId, messageId: parsed.messageId,
+        let acknowledgement = await approvalHandler.act(parsed.command, chatId: parsed.chatId, messageId: parsed.messageId,
                                                    fromUserId: parsed.fromUserId)
-        let reply = TurnSecretRedactor.redactText(resolution.acknowledgement)
+        let reply = TurnSecretRedactor.redactText(acknowledgement)
         await answerRecordedCallback(parsed.callbackId, text: reply, context: "approval_callback_answer", update: update)
-        if resolution.settled == true {
-            await terminalizeApprovalKeyboard(chatId: parsed.chatId, messageId: parsed.messageId, text: reply, update: update)
-        }
-        return true
     }
-
-    private func terminalizeApprovalKeyboard(
-        chatId: Int,
-        messageId: Int,
-        text: String,
-        update: TelegramUpdate
-    ) async {
-        do {
-            try await Self.defaultEditMessageTextWithReplyMarkup(
-                token,
-                chatId,
-                messageId,
-                text,
-                TelegramTurnControlCallback.clearedReplyMarkup
-            )
-        } catch {
-            await recordError(
-                context: "approval_keyboard_terminalize",
-                error: String(describing: error),
-                update: update,
-                message: nil,
-                text: nil
-            )
-        }
-    }
-
-
 }

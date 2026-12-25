@@ -8,9 +8,6 @@ struct SettingsSnapshotRefreshOutcome: Equatable, Sendable {
         case personality = "personality.json"
         case connectors = "connectors.json"
         case health = "health.json"
-        case faces = "faces.json"
-
-        static let core = Set(allCases).subtracting([.faces])
     }
 
     enum State: Equatable, Sendable {

@@ -305,7 +305,7 @@ public struct AgentContactRoutes: Sendable {
                         "task_id": task.id, "reply_to": answered, "detail": HeldSends.answeredNote(answered)])
                     return
                 }
-                let ack: [String: Any] = ["status": "ok", "ack": "enqueued", "requestId": request,
+                let ack = ["status": "ok", "ack": "enqueued", "requestId": request,
                     "sessionId": session, "task_id": task.id]
                 guard let mcp, mcp.wait.seconds > 0 else { reply(200, ack); return }
                 let contents = held.mcp

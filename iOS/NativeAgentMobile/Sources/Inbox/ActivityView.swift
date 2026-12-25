@@ -3,37 +3,13 @@ import SwiftUI
 import NativeAgentShared
 // Blueprint: | `ActivityView.swift` | Phone Activity and Inbox review, signed decisions and navigation |
 
-enum ActivitySection: String, CaseIterable, Hashable {
-    case inbox
-}
-
-enum ActivityScreenPresentation {
-    static func canDecideRemotely(action: String) -> Bool {
-        action != "studio.canon"
-    }
-
-    static func activityDestination(for notificationScreen: String) -> ActivitySection? {
-        switch notificationScreen.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "approvals", "inbox": return .inbox
-        default: return nil
-        }
-    }
+extension ApprovalRequest {
+    var canDecideOnPhone: Bool { remoteResolvable == true && localOnly == false && action != "studio.canon" }
 }
 
 struct ActivityView: View {
     private let sync = iCloudSyncEngine.shared
-    @Binding var navigationTarget: ActivitySection?
-    @Binding var cardTarget: String?
-
     @State private var pushed: MobileFaceDestination?
-
-    init(
-        navigationTarget: Binding<ActivitySection?> = .constant(nil),
-        cardTarget: Binding<String?> = .constant(nil)
-    ) {
-        self._navigationTarget = navigationTarget
-        self._cardTarget = cardTarget
-    }
 
     private var today: PartFace? { sync.faces["today"]?.face }
 
@@ -41,65 +17,58 @@ struct ActivityView: View {
     var body: some View {
         AlivePage(title: today?.title ?? "Today", line: today?.line) {
             MobileFaceRows(page: "today") { pushed = $0 }
+                .readingPieces(enabled: pushed == nil) { rows in
+                    guard let pairing = AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) else { return }
+                    let words = rows.map { KnownWord(event: $0.id, at: Date()) }
+                    Task { await iCloudBridge.shared.tellKnown(words, pairing: pairing) }
+                }
         }
         .navigationDestination(item: $pushed) { $0.view }
         .refreshable {
-            _ = await sync.refreshSnapshotGroup(.faces)
+            await sync.refreshPages()
             await sync.refreshActivitySnapshot()
         }
         .task {
-            _ = await sync.refreshSnapshotGroup(.faces)
             await sync.refreshActivitySnapshot()
         }
-        .onChange(of: navigationTarget) { _, section in
-            openRequestedSection(section)
-        }
-        .onChange(of: cardTarget, initial: true) { _, id in
-            guard id != nil else { return }
-            openRequestedSection(.inbox)
-            cardTarget = nil
-        }
         .onAppear {
-            openRequestedSection(navigationTarget)
             openDesignSampleScreen()
             #if DEBUG
-            if ProcessInfo.processInfo.arguments.contains("-todaySample") { sync.faces["today"] = Self.sampleToday }
+            if ProcessInfo.processInfo.arguments.contains("-todaySample") { sync.faces.show(Self.sampleToday, as: "today") }
             #endif
         }
     }
 
-    private func openRequestedSection(_ section: ActivitySection?) {
-        guard section == .inbox else { return }
-        pushed = .page("inbox")
-        navigationTarget = nil
-    }
-
     private func openDesignSampleScreen() {
         switch MobileDesignSamples.screen {
-        case "approvals", "inbox", "inboxItem": openRequestedSection(.inbox)
+        case "approvals", "inbox", "inboxItem": pushed = .page("inbox")
         default: break
         }
     }
 
     #if DEBUG
     static let sampleToday = PartFaceSnapshot(part: "today", version: nil, sourceEpoch: 1, status: .ready, face: PartFace(
-        title: "Today", line: "A quiet morning so far; one thing waits on you.", sections: [
+        title: "Today", line: "Two things are waiting on you. One answer you haven't read.", sections: [
             .init(id: "waiting:0", title: "Waiting for you", style: .list, rows: [
                 .init(id: "a1", title: "Add a calendar block", detail: "Tomorrow 9–11 AM, “Outline”", open: "approval:sample-approval"),
                 .init(id: "desk", title: "2 Desk items are waiting on you", open: "page:desk"),
             ]),
-            .init(id: "did", title: "What I did", style: .timeline, rows: [
-                .init(id: "talked", title: "Talked about tomorrow's plan", detail: "Kept the afternoon open for a walk",
-                      at: "2026-11-04T15:02:00Z", open: "chat:main"),
-                .init(id: "kept", title: "Kept two memories", at: "2026-11-04T15:20:00Z"),
-                .init(id: "detail:kept:0", title: "You prefer quiet mornings", tone: .quiet),
+            .init(id: "asked", title: "Answers you haven't read", style: .list, rows: [
+                .init(id: "news:asked:outline", title: "Outline", detail: "The second draft is ready.", at: "2026-11-04T14:40:00Z", open: "chat:main"),
             ]),
-            .init(id: "ahead", title: "Ahead", style: .flow, rows: [
-                .init(id: "outline", title: "Outline at 9", open: "page:calendar"),
-                .init(id: "walk", title: "Walk after lunch"),
+            .init(id: "changed", title: "What changed", style: .list, rows: [
+                .init(id: "ending:claude", title: "Claude Code finished \"Garden site\"", at: "2026-11-04T13:10:00Z"),
             ]),
-            .init(id: "earlier:0", title: "Earlier", style: .values, rows: [
-                .init(id: "n1", title: "Notes from yesterday", value: "3", at: "2026-11-03T21:00:00Z", tone: .quiet),
+            .init(id: "day", title: "Your day", style: .timeline, rows: [
+                .init(id: "plan:bank", title: "Call the bank", detail: "You told me yesterday", open: "chat:main"),
+            ]),
+            .init(id: "did", style: .list, rows: [
+                .init(id: "own", title: "My day", detail: "I found something out, kept two moments and talked with you.", tone: .quiet, rows: [
+                    .init(id: "own:garden", title: "I found out", detail: "The heirloom tomatoes want a week more indoors.", at: "2026-11-04T04:10:00Z",
+                          open: "chat:main"),
+                    .init(id: "kept", title: "I kept two moments", at: "2026-11-04T15:20:00Z"),
+                    .init(id: "talked", title: "Talked with you", at: "2026-11-04T15:02:00Z", open: "chat:main"),
+                ]),
             ]),
             .init(id: "queues", style: .flow, rows: [
                 .init(id: "approvals", title: "Approvals and past decisions", open: "page:today/approvals"),

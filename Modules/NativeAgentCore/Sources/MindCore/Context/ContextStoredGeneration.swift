@@ -99,7 +99,8 @@ public struct ContextStoredGeneration: Codable, Equatable, Sendable {
         return compiledSources.ids(owner: owner).contains(where: matchesSource)
     }
 
-    public init(generation: ContextGenerationRecord, sources: [ContextStoredSource], atoms: [ContextStoredAtom]) {
+    public init(generation: ContextGenerationRecord, sources: [ContextStoredSource], atoms: [ContextStoredAtom],
+                madeFrom: [String: String] = [:]) {
         self.generation = generation
         self.ordered = OrderedRows(sources: sources, atoms: atoms)
         sourceIndex = TreeDictionary(grouping: sources, by: \.descriptor.id)
@@ -112,6 +113,11 @@ public struct ContextStoredGeneration: Codable, Equatable, Sendable {
                 descriptor: source.descriptor, sourceHash: source.sourceHash,
                 atoms: atomsBySource[source.descriptor.id]?.map(\.draft) ?? [])
         }
+        compiledSources.madeFrom = madeFrom
+    }
+
+    mutating func keep(madeFrom: [String: String?]) {
+        for (owner, stamp) in madeFrom { compiledSources.madeFrom[owner] = stamp }
     }
 
     mutating func markDegraded(_ id: ContextSourceID, error: String) {

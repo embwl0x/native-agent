@@ -6,35 +6,6 @@ import PersistenceCore
 import SenseCore
 // Blueprint: | `ConnectorDispatcher.swift` | Read-only connector dispatch admission, argument identity, execution and audit |
 
-private func validateDispatchValues(_ value: JSONValue, path: String = "") throws {
-    switch value {
-    case .double(let number) where !number.isFinite:
-        throw PersistenceCoreError.nonFiniteFloat(number, path: path)
-    case .array(let values):
-        for (index, value) in values.enumerated() {
-            try validateDispatchValues(value, path: "\(path)[\(index)]")
-        }
-    case .object(let fields):
-        for (key, value) in fields.sorted(by: { $0.key.utf8.lexicographicallyPrecedes($1.key.utf8) }) {
-            try validateDispatchValues(value, path: path.isEmpty ? key : "\(path).\(key)")
-        }
-    default: break
-    }
-}
-
-
-public func dispatcherArgsHash(_ input: [String: JSONValue]) -> String {
-    let canonical: String
-    do {
-        canonical = try JSONValue.object(input).serialize(pretty: false)
-    } catch {
-        canonical = "{}"
-    }
-    let bytes = Array(canonical.utf8)
-    let hex = SHA256Hex.of(Data(bytes))
-    return String(hex.prefix(16))
-}
-
 public actor ConnectorDispatcher {
     private let dataRoot: URL
     private let localActions: LocalConnectorActions?
@@ -57,52 +28,34 @@ public actor ConnectorDispatcher {
         dryRun: Bool
     ) async throws -> DispatchResult {
         let trimmed = tool.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            let result = DispatchResult(
-                ok: false, tool: trimmed, status: "failed", output: nil,
-                error: DispatchError(
-                    code: "invalid_input",
-                    message: "An action name is required.",
-                    tool: nil,
-                    argsHash: dispatcherArgsHash(input),
-                    recoverable: false
-                ),
-                executed: false, verifyPassed: nil, durationUs: 0,
-                argsHash: dispatcherArgsHash(input), effectiveAutonomy: "", autonomySource: "",
-                providerMatch: true, runId: UUID().uuidString.lowercased(),
-                startedAt: NativeTimestampFormat.flooredOptionalMicrosecondUTCOffset(Date())
-            )
-            await tryWriteLedger(result, ctx: ctx, input: input)
-            throw DispatcherError.missingTool
-        }
-
         let runId = UUID().uuidString.lowercased()
         let startedAt = NativeTimestampFormat.flooredOptionalMicrosecondUTCOffset(Date())
+        var argsHash = ""
         do {
-            var values = ctx.extra
-            if values["input"] == nil { values["input"] = .object(input) }
-            try validateDispatchValues(.object(values))
+            argsHash = String(try JSONValue.object(input).serializedSHA256().prefix(16))
+            guard !trimmed.isEmpty else { throw DispatcherError.missingTool }
+            if !ctx.extra.isEmpty { _ = try JSONValue.object(ctx.extra).serializedData(pretty: false) }
         } catch {
             let result = DispatchResult(
                 ok: false, tool: trimmed, status: "failed", output: nil,
                 error: DispatchError(
                     code: "invalid_input",
                     message: error.localizedDescription,
-                    tool: trimmed,
-                    argsHash: dispatcherArgsHash(input),
+                    tool: trimmed.isEmpty ? nil : trimmed,
+                    argsHash: argsHash.isEmpty ? nil : argsHash,
                     recoverable: false
                 ),
                 executed: false, verifyPassed: nil, durationUs: 0,
-                argsHash: dispatcherArgsHash(input), effectiveAutonomy: "", autonomySource: "",
+                argsHash: argsHash, effectiveAutonomy: "", autonomySource: "",
                 providerMatch: true, runId: runId, startedAt: startedAt
             )
             await tryWriteLedger(result, ctx: ctx, input: input)
             throw error
         }
 
-        if let actions = localActions, actions.canHandle(trimmed), !actions.isSideEffecting(trimmed) {
+        if let actions = localActions, let handler = actions.readOnlyHandler(trimmed) {
             return await runNativeAction(
-                actions: actions,
+                handler: handler, trivialVerify: actions.isTrivialVerify(trimmed), argsHash: argsHash,
                 tool: trimmed,
                 input: input,
                 ctx: ctx,
@@ -112,7 +65,6 @@ public actor ConnectorDispatcher {
             )
         }
 
-        let argsHash = dispatcherArgsHash(input)
         let err = DispatchError(
             code: "native_handler_missing",
             message: "No handler for action '\(trimmed)'",
@@ -141,7 +93,7 @@ public actor ConnectorDispatcher {
     }
 
     private func runNativeAction(
-        actions: LocalConnectorActions,
+        handler: @escaping ConnectorInvocation, trivialVerify: Bool, argsHash: String,
         tool: String,
         input: [String: JSONValue],
         ctx: DispatchContext,
@@ -150,7 +102,6 @@ public actor ConnectorDispatcher {
         startedAt: String
     ) async -> DispatchResult {
         let connectorCtx = ConnectorActionContext.fromDispatch(ctx)
-        let argsHash = dispatcherArgsHash(input)
 
         let effective = "auto"
         let autonomySource = "native"
@@ -171,12 +122,8 @@ public actor ConnectorDispatcher {
         if ["read_file", "file_excerpt", "list_dir", "file_info"].contains(tool) {
             do {
                 raw = try await BoundedWait.run(seconds: timeout, reason: "file read", deadlines: ctx.deadlines) { _ in
-                    await withCheckedContinuation { continuation in
-                        DispatchQueue.global(qos: .userInitiated).async {
-                            continuation.resume(returning: actions.run(tool, input: input, ctx: connectorCtx) ?? .object([
-                                "ok": .bool(false), "error": .string("native handler returned nil"),
-                            ]))
-                        }
+                    await withTaskExecutorPreference(DispatchQueue.global(qos: .userInitiated)) {
+                        await handler(input, connectorCtx)
                     }
                 }
             } catch is CancellationError {
@@ -187,15 +134,14 @@ public actor ConnectorDispatcher {
                 raw = Self.fileWaitFailure(.failed, message: error.localizedDescription)
             }
         } else {
-            raw = actions.run(tool, input: input, ctx: connectorCtx) ?? .object([
-                "ok": .bool(false), "error": .string("native handler returned nil"),
-            ])
+            raw = await handler(input, connectorCtx)
         }
         let elapsedUs = DispatchClockMonotonic.elapsedMicros(since: t0)
 
         let reply = ToolResult(raw)
         let outcome = reply.outcome
-        let isPartial = ChatToolOutcome.displayOutcome(result: reply.payload, ok: nil, hasResult: true) == .partial
+        let isPartial = !reply.carriesFailureEvidence
+            && (reply.said("partial") || reply.payload.objectValue?["partial"] == .bool(true))
         var errorCode: String? = nil
         var errorMessage = ""
         if case .object(let obj) = reply.payload {
@@ -205,7 +151,6 @@ public actor ConnectorDispatcher {
 
         let status: String
         let dispatchError: DispatchError?
-        let executed = true
         let verifyPassed: Bool?
         if isPartial {
             status = "partial"
@@ -214,7 +159,7 @@ public actor ConnectorDispatcher {
         } else if outcome == .succeeded {
             status = "ok"
             dispatchError = nil
-            verifyPassed = actions.isTrivialVerify(tool) ? true : nil
+            verifyPassed = trivialVerify ? true : nil
         } else {
             status = outcome.rawValue
             verifyPassed = nil
@@ -233,7 +178,7 @@ public actor ConnectorDispatcher {
             status: status,
             output: reply.payload,
             error: dispatchError,
-            executed: executed,
+            executed: true,
             verifyPassed: verifyPassed,
             durationUs: elapsedUs,
             argsHash: argsHash,
@@ -260,6 +205,7 @@ public actor ConnectorDispatcher {
         input: [String: JSONValue]
     ) async {
         do {
+            let hash: JSONValue = result.argsHash.isEmpty ? .null : .string(result.argsHash)
             var payload: [String: JSONValue] = [
                 "id":                 .string(UUID().uuidString.lowercased()),
                 "kind":               .string("dispatch"),
@@ -268,7 +214,7 @@ public actor ConnectorDispatcher {
                 "persona":            .string(ctx.persona),
                 "run_id":             .string(result.runId),
                 "input_summary":      .string(truncateForTrace(.object(input))),
-                "args_hash":          .string(result.argsHash),
+                "args_hash":          hash,
                 "status":             .string(result.status),
                 "verify_passed":      result.verifyPassed.map { JSONValue.bool($0) } ?? .null,
                 "duration_ms":        .int(Int64(result.durationMs)),
@@ -285,7 +231,7 @@ public actor ConnectorDispatcher {
                     "code":        .string(err.code),
                     "message":     .string(err.message),
                     "tool":        .string(err.tool ?? result.tool),
-                    "args_hash":   .string(err.argsHash ?? result.argsHash),
+                    "args_hash":   err.argsHash.map(JSONValue.string) ?? hash,
                     "recoverable": .bool(err.recoverable),
                 ])
             }
@@ -300,15 +246,8 @@ public actor ConnectorDispatcher {
                 createdAt: result.startedAt, turn: ctx.turn
             )
             try await TurnTracePersistLane(dataRootOverride: dataRoot).appendChecked(event)
-            RepairOwed.settle(dataRoot, operation: "dispatch.ledger", evidence: .init(source: "detail", id: id))
         } catch {
-            let path = dataRoot.appendingPathComponent("experiences/experiences.sqlite")
-            let failure = DispatcherError.ledgerFailure(error.localizedDescription)
-            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .act, operation: "dispatch.ledger",
-                           owner: path.path, words: """
-                               \(path.path) did not record \(result.tool)'s \(result.status) row (\(failure.localizedDescription)); the call itself kept \
-                               its outcome.
-                               """)
+            nativeLog("[dispatch] %@'s %@ row was not recorded: %@", result.tool, result.status, error.localizedDescription)
         }
     }
 }
@@ -317,6 +256,6 @@ private func truncateForTrace(_ value: JSONValue, maxChars: Int = 200) -> String
     let s: String
     do { s = try value.serialize(pretty: false) }
     catch { return "[trace serialization unavailable: \(error.localizedDescription)]" }
-    if s.count <= maxChars { return s }
-    return String(s.prefix(maxChars)) + "...(truncated)"
+    let prefix = s.prefix(maxChars)
+    return prefix.endIndex == s.endIndex ? s : String(prefix) + "...(truncated)"
 }

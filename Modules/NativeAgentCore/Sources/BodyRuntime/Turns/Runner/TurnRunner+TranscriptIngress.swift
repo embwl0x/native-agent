@@ -70,14 +70,13 @@ extension TurnRunner {
     public func appendAgentConversationSend(sessionID: String, text: String, clientUserMessageID: String? = nil,
                                             byPerson: Bool = false, reusingCompletionID: String? = nil,
                                             reusingRunID: String? = nil, messageID: String = UUID().uuidString, turn: Turn) async throws {
-        let isAnswer: (@Sendable ([String: JSONValue]) -> Bool)?
+        let isAnswer: (@Sendable (HistoryChatMessage) -> Bool)?
         if let completionID = reusingCompletionID {
             isAnswer = { row in
-                guard case .object(let metadata)? = row["metadata"], case .object(let binding)? = metadata["codexCompletion"] else { return false }
-                return binding["deliveryId"] == .string(completionID)
+                row.facts["codexCompletion"]?.objectValue?["deliveryId"] == .string(completionID)
             }
         } else if let runID = reusingRunID {
-            isAnswer = { row in row["runId"] == .string(runID) }
+            isAnswer = { $0.savedRunID == runID }
         } else { isAnswer = nil }
         if let isAnswer {
             guard let sendID = clientUserMessageID, !byPerson else {
@@ -89,12 +88,8 @@ extension TurnRunner {
             var answerPath: URL?
             for file in files {
                 let matches = try await DurableFiles.withFileLock(file) {
-                    let (rows, report) = try await DurableFiles.readJSONLReporting(file)
-                    guard report.isClean else { throw ChatOrchestrationError.underlying("The contact answer's transcript needs repair.") }
-                    return rows.filter { value in
-                        guard case .object(let row) = value, row["role"] == .string("assistant") else { return false }
-                        return isAnswer(row)
-                    }.count
+                    let saved = try await StandingTranscripts.saved(at: file)
+                    return saved.rows.filter { $0.role == "assistant" && isAnswer($0) }.count
                 }
                 guard matches <= 1, matches == 0 || answerPath == nil else {
                     throw ChatOrchestrationError.underlying("The completion has repeated contact answers; repair its transcript.")
@@ -105,14 +100,9 @@ extension TurnRunner {
                 throw ChatOrchestrationError.underlying("The completion has no saved contact answer; nothing was held.")
             }
             let changed = try await DurableFiles.withFileLock(path) {
-                let (read, report) = try await DurableFiles.readJSONLReporting(path)
-                guard report.isClean else { throw ChatOrchestrationError.underlying("The contact answer's transcript needs repair.") }
-                let matches = read.indices.filter { index in
-                    guard case .object(let row) = read[index], row["role"] == .string("assistant") else { return false }
-                    return isAnswer(row)
-                }
-                guard matches.count == 1, let index = matches.first,
-                      case .object(var row) = read[index], case .object(var metadata)? = row["metadata"],
+                let saved = try await StandingTranscripts.saved(at: path)
+                let matches = saved.rows.filter { $0.role == "assistant" && isAnswer($0) }
+                guard matches.count == 1, let answer = matches.first, case .object(var metadata)? = try answer.opened()["metadata"],
                       metadata["completionState"] == .string("completed") else {
                     throw ChatOrchestrationError.underlying("The completion has no unique completed contact answer; nothing was held.")
                 }
@@ -121,10 +111,7 @@ extension TurnRunner {
                     throw ChatOrchestrationError.underlying("The contact answer already belongs to another send; nothing was held.")
                 }
                 metadata["dotClientUserMessageID"] = .string(sendID)
-                row["metadata"] = .object(metadata)
-                var rows = read
-                rows[index] = .object(row)
-                try ContactThread.replace(rows, to: path)
+                try await saved.note(over: answer) { $0["metadata"] = .object(metadata) }
                 return true
             }
             if changed { await bumpSessionTranscriptGeneration(sessionId: session) }
@@ -139,41 +126,9 @@ extension TurnRunner {
         }
     }
 
-    @discardableResult
-    public static func recordAgentConversationSendState(dataRoot: URL, sessionID: String, sendID: String, status: String) async throws -> Bool {
-        let sessionId = try Self.resolveSessionId(sessionID)
-        let files = try ChatSessionRetention.transcriptFiles(dataRoot: dataRoot, sessionId: sessionId,
-            archived: ChatSessionRetention.archivedTranscripts(dataRoot: dataRoot)).map(\.1)
-        for path in files where FileManager.default.fileExists(atPath: path.path) {
-            let found = try await DurableFiles.withFileLock(path) {
-                let (read, report) = try await DurableFiles.readJSONLReporting(path)
-                guard report.isClean else { throw ChatOrchestrationError.underlying("\(path.lastPathComponent) has unreadable rows") }
-                var rows = read
-                guard let index = rows.lastIndex(where: { row in
-                    guard case .object(let object) = row, case .object(let metadata)? = object["metadata"] else { return false }
-                    return metadata["dotClientUserMessageID"] == .string(sendID)
-                }), case .object(var row) = rows[index], case .object(var metadata)? = row["metadata"] else { return false }
-                guard metadata["sendState"] != .string(status) else { return true }
-                metadata["sendState"] = .string(status)
-                row["metadata"] = .object(metadata)
-                rows[index] = .object(row)
-                try ContactThread.replace(rows, to: path)
-                return true
-            }
-            if found { return true }
-        }
-        return false
-    }
-
-    public func appendAnswerForAskingChat(sessionID: String, text: String, attachments: [MultimodalAttachment],
-                                          surface: String, deliveryID: String, turn: Turn) async throws {
-        try await appendAnswerForAskingChat(sessionID: sessionID, text: text, attachments: attachments,
-            surface: surface, deliveryID: deliveryID, mechanicalRow: nil, turn: turn)
-    }
-
     public func appendAnswerForAskingChat(sessionID: String, text: String, attachments: [MultimodalAttachment],
                                           surface: String, deliveryID: String,
-                                          mechanicalRow: CognitiveMechanicalRowKind?, turn: Turn) async throws {
+                                          mechanicalRow: CognitiveMechanicalRowKind? = nil, turn: Turn) async throws {
         try await appendMessage(sessionId: sessionID, role: "assistant", content: text, runId: UUID().uuidString,
                                 attachments: attachments, source: ChatThreadKind.transcriptSource(surface: surface), mechanicalRow: mechanicalRow,
                                 answerFor: deliveryID, turn: turn)
@@ -190,8 +145,7 @@ extension TurnRunner {
         expectedLastMessageID: String? = nil,
         turn: Turn
     ) async throws -> EnqueuedUserMessage {
-        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, attachments.isEmpty {
             throw ChatOrchestrationError.emptyMessage
         }
         let resolvedSession = try Self.resolveSessionId(sessionId)
@@ -228,23 +182,16 @@ extension TurnRunner {
         }
     }
 
-    static func clearQueueMarker(in rows: [JSONValue], index: Int, at path: URL) throws {
-        let fromEnd = rows.count - 1 - index
-        let counts = ChatTranscriptLineCountCache.shared
-        let before = counts.verifiedStamp(at: path)
-        let saved = try ContactThread.editRow(at: path, revision: before, matching: { row, distance in
-            distance == fromEnd && JSONValue.object(row) == rows[index]
-        }, edit: { row in
+    static func clearQueueMarker(of row: HistoryChatMessage, in saved: StandingTranscripts.Saved, reader: String?) async throws {
+        let run = row.savedRunID
+        try await saved.note(over: row) { row in
             guard case .object(var metadata)? = row["metadata"], metadata.removeValue(forKey: "awaitingConsumption") != nil else {
                 throw ChatOrchestrationError.underlying("The saved message has no queue marker to clear.")
             }
+            if let reader, let run, metadata[MessageDelivery.key] == nil {
+                metadata[MessageDelivery.key] = MessageDelivery.receipt(turn: reader, run: run)
+            }
             row["metadata"] = .object(metadata)
-        })
-        guard let saved else {
-            throw ChatOrchestrationError.underlying("The queued message changed before it could be consumed.")
-        }
-        if let before, let written = saved.written {
-            _ = counts.carryCount(at: path, from: before, to: written)
         }
     }
 
@@ -262,27 +209,23 @@ extension TurnRunner {
         }
     }
 
-    func consumeEnqueuedMessage(sessionId: String, runId: String, hidden: Bool = false) async throws
+    func consumeEnqueuedMessage(sessionId: String, runId: String, reader: String?, hidden: Bool = false) async throws
         -> (origin: AfterTurnOrigin?, cleared: Bool, missing: HiddenInputWithoutRow?) {
         let path = dataRoot.appendingPathComponent("chat/messages/\(sessionId).jsonl")
         return try await DurableFiles.withFileLock(path) {
             let before = hidden ? SnapshotTailOpLog.fileStamp(path) : nil
-            let (rows, report) = try await DurableFiles.readJSONLReporting(path)
-            guard report.isClean else {
-                throw ChatOrchestrationError.underlying("Queued input cannot be consumed until its transcript is repaired")
+            let saved = try await StandingTranscripts.saved(at: path)
+            let (user, origin) = try Self.incomingUser(in: saved.rows, sessionId: sessionId, runId: runId)
+            guard let reader else {
+                guard user != nil else { throw CocoaError(.fileReadCorruptFile) }
+                return (origin, false, nil)
             }
-            let origin = try Self.afterTurnOrigin(in: rows, sessionId: sessionId, runId: runId)
-            var foundUser = false
-            let index = rows.firstIndex { value in
-                guard case .object(let row) = value, SentTurnContext.matches(row, runID: runId, userMessageID: nil) else { return false }
-                foundUser = true
-                return row["metadata"]?.objectValue?["awaitingConsumption"] == .bool(true)
-            }
-            if let index { try Self.clearQueueMarker(in: rows, index: index, at: path) }
-            if !foundUser, let before, before != .absent, before == SnapshotTailOpLog.fileStamp(path) {
+            let waiting = user?.facts["awaitingConsumption"] == .bool(true) ? user : nil
+            if let waiting { try await Self.clearQueueMarker(of: waiting, in: saved, reader: reader) }
+            if user == nil, let before, before != .absent, before == SnapshotTailOpLog.fileStamp(path) {
                 return (origin, false, HiddenInputWithoutRow(runID: runId, path: path, revision: before))
             }
-            return (origin, index != nil, nil)
+            return (origin, waiting != nil, nil)
         }
     }
 
@@ -295,7 +238,7 @@ extension TurnRunner {
                                 messageId: turn.rows.pinnedUserMessageID ?? UUID().uuidString, turn: turn)
         try await appendMessage(sessionId: sessionId, role: "assistant", content: reply,
                                 runId: runId, attachments: [], source: source, canonicalAssistantCompletion: true,
-                                answerFor: phoneRunID, messageId: phoneRunID ?? UUID().uuidString, turn: turn)
+                                answerFor: phoneRunID, messageId: phoneRunID.map { ZoneName.answer(to: $0).uuidString } ?? UUID().uuidString, turn: turn)
     }
 
     func enqueueSteeringMessage(
@@ -328,22 +271,12 @@ extension TurnRunner {
         let resolvedSession = try resolveSessionId(sessionId)
         let path = dataRoot.appendingPathComponent("chat/messages/\(resolvedSession).jsonl")
         return try await DurableFiles.withFileLock(path) {
-            let (rows, report) = try await DurableFiles.readJSONLReporting(path)
-            let committed = rows.contains { row in
-                guard case .object(let object) = row else { return false }
-                return object["role"] == .string("user")
-                    && object["sessionId"] == .string(resolvedSession)
-                    && object["runId"] == .string(runId)
-                    && object["content"] == .string(message)
-            }
-            guard committed || report.isClean else {
-                throw ChatOrchestrationError.underlying("Steering enqueue reconciliation is unavailable")
+            let saved = try await StandingTranscripts.saved(at: path)
+            let committed = saved.rows.contains { row in
+                row.role == "user" && row.row.savedSession == resolvedSession && row.savedRunID == runId && row.says(message)
             }
             let origin = Result<AfterTurnOrigin?, any Error> {
-                guard report.isClean else {
-                    throw ChatOrchestrationError.underlying("Steering origin reconciliation is unavailable")
-                }
-                return try Self.afterTurnOrigin(in: rows, sessionId: resolvedSession, runId: runId)
+                try Self.incomingUser(in: saved.rows, sessionId: resolvedSession, runId: runId).origin
             }
             return (committed, origin)
         }

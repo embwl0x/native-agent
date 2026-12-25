@@ -15,7 +15,7 @@ public struct DreamDiary: Sendable {
         try await MemoryStore.resolvedStorage(dataRoot: dataRoot)
     }
 
-    func readCutoff() async throws -> (lastDreamedAt: Date, materialThrough: Date?)? {
+    func readCutoff() async throws -> MemoryStorage.DreamBoundary? {
         try await storage().dreamBoundary()
     }
 
@@ -30,7 +30,8 @@ public struct DreamDiary: Sendable {
         }
         try await storage().publishDream(
             name: date, day: date, text: text, previous: publication.previousDiary.map { String(decoding: $0, as: UTF8.self) },
-            identity: identity, consumedThrough: publication.consumedThrough, materialThrough: publication.materialThrough)
+            identity: identity, consumedThrough: publication.consumedThrough, materialThrough: publication.materialThrough,
+            memoriesThrough: publication.memoriesThrough, exchangesSince: publication.exchangesSince, exchanges: publication.exchanges)
     }
 
     public func unrested() async throws -> [DreamEntry] {

@@ -6,40 +6,13 @@ import PersistenceCore
 // Blueprint: | `KnowledgeGraphIndexer.swift` | Indexes canonical memory facts and reconciles their graph projection |
 
 public actor KnowledgeGraphIndexer {
-    private enum IndexingControl: Error {
-        case requiresCanonicalRebuild
-    }
     static let indexVersion = "swift-memory-kg-v5"
+    static let memoryPersonIDPrefix = "memperson_"
     static let createdByKey = "created_by_indexer"
 
     let sqlitePath: URL
     private let explicitPrimaryUserName: String?
     private let primaryUserProfileURL: URL
-
-    private var projectionGeneration = 0
-    private var reconciledProjectionGeneration: Int?
-    private var projectionProducing: Bool?
-
-    public func markProjectionDirty() {
-        projectionGeneration += 1
-    }
-
-    public func reconcileProjectionIfNeeded(producing: Bool) async throws {
-        projectionGeneration += 1
-        if projectionProducing != producing {
-            projectionProducing = producing
-            projectionGeneration += 1
-        }
-        while reconciledProjectionGeneration != projectionGeneration {
-            let generation = projectionGeneration
-            if projectionProducing == true {
-                try await reconcileMemoryIndexFingerprints()
-            } else {
-                try await rebuildMemoryDerivedGraphFromCanonicalStore(producing: false)
-            }
-            reconciledProjectionGeneration = projectionGeneration == generation ? generation : nil
-        }
-    }
 
     public init(memorySQLitePath: URL, primaryUserName: String? = nil) throws {
         try FileManager.default.createDirectory(
@@ -50,6 +23,10 @@ public actor KnowledgeGraphIndexer {
         self.explicitPrimaryUserName = primaryUserName
         self.primaryUserProfileURL = memorySQLitePath.deletingLastPathComponent()
             .appendingPathComponent("profile.json")
+    }
+
+    static func identityKey(_ name: String) -> String {
+        name.lowercased().precomposedStringWithCanonicalMapping
     }
 
     struct ExtractionIdentity: Sendable {
@@ -76,9 +53,8 @@ public actor KnowledgeGraphIndexer {
             people.append(agent)
         }
         let peersURL = sqlitePath.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("agents/peers.json")
-        let contacts = try Self.contactNames(peersURL: peersURL, taken: Set((people + Self.builtInPeerAgents).map { $0.lowercased() }))
+        let contacts = try Self.contactNames(peersURL: peersURL, taken: Set(people.map { $0.lowercased() }))
         var agents = contacts.names
-        for peer in Self.builtInPeerAgents where agents[peer.lowercased()] == nil { agents[peer.lowercased()] = peer }
         for person in people { agents[person.lowercased()] = nil }
         let fields: [String?] = [profileNames.agent, profileNames.user, explicitPrimaryUserName,
                       agents.keys.sorted().map { $0 + "=" + (agents[$0] ?? "") }.joined(separator: ";"),
@@ -90,99 +66,24 @@ public actor KnowledgeGraphIndexer {
                                   fingerprint: fingerprint)
     }
 
-    private static let builtInPeerAgents = ["Claude", "Codex"]
-
     func pool() async throws -> DatabasePool {
         try await KnowledgeGraphPoolCache.shared.pool(at: sqlitePath)
-    }
-
-    public func indexMemory(
-        _ id: String, producing: Bool = true
-    ) async throws {
-        let memoryID = id.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !memoryID.isEmpty, producing else { return }
-        let dbPool = try await pool()
-        let identity = try resolvedExtractionIdentity()
-        do {
-            try await dbPool.write { db in
-                let canonicalFact = try Row.fetchOne(db, sql: """
-                    SELECT id, content, source, status, lifecycle, created_at, updated_at,
-                           metadata_json, valid_from, valid_to
-                    FROM memories WHERE id = ? AND status = 'active'
-                      AND json_extract(metadata_json, '$.admission_pending') IS NOT 1
-                    """, arguments: [memoryID])
-                    .flatMap { row -> KnowledgeGraphMemoryFact? in
-                        guard MemoryLifecycle.isRecallEligible(try row.decode(String?.self, forColumn: "lifecycle")),
-                              let fact = try KnowledgeGraphMemoryFact(row: row, at: Date()),
-                              !fact.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-                        return fact
-                    }
-
-                guard let canonicalFact else {
-                    throw IndexingControl.requiresCanonicalRebuild
-                }
-
-                let content = canonicalFact.content
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let contentHash = Self.factFingerprint(canonicalFact, content: content, identity: identity)
-                let existingHash = try String.fetchOne(
-                    db,
-                    sql: "SELECT content_hash FROM kg_memory_index WHERE memory_id = ?",
-                    arguments: [memoryID]
-                )
-                guard existingHash != contentHash else { return }
-                if existingHash != nil { throw IndexingControl.requiresCanonicalRebuild }
-                let matchers = Self.nameMatchers(people: identity.knownPeople, agents: identity.knownAgents)
-                let found = Self.namesIn(content, knownPeople: identity.knownPeople, knownAgents: identity.knownAgents, matchers: matchers)
-                let aliases = try Self.storedAliases(db)
-                let one = { (name: String) in aliases[name.lowercased()]?.name.lowercased() ?? name.lowercased() }
-                if Self.statedAliasPairs(in: content, names: found.map(\.name)).contains(where: { one($0.0) != one($0.1) }) {
-                    throw IndexingControl.requiresCanonicalRebuild
-                }
-                try Self.indexActiveFact(
-                    db,
-                    fact: canonicalFact,
-                    memoryID: memoryID,
-                    content: content,
-                    contentHash: contentHash,
-                    now: NativeTimestampFormat.fractionalZulu(Date()),
-                    extracted: Self.resolvingAliases(found, in: content, aliases: aliases, matchers: Self.aliasMatchers(aliases),
-                                                     knownPeople: identity.knownPeople, knownAgents: identity.knownAgents),
-                    primaryUserName: identity.primaryUserName,
-                    contactIDs: identity.contactIDs
-                )
-            }
-        } catch IndexingControl.requiresCanonicalRebuild {
-            try await rebuildMemoryDerivedGraphFromCanonicalStore(producing: true, identity: identity)
-        }
     }
 
     static func indexActiveFact(
         _ db: Database,
         fact: KnowledgeGraphMemoryFact,
-        memoryID: String,
-        content: String,
         contentHash: String,
         now: String,
         extracted: [KnowledgeGraphExtractedEntity],
-        primaryUserName: String,
+        user: (id: String, names: Set<String>),
         contactIDs: [String: String],
-        rebuildEntityIDs: RebuildEntityIDs? = nil
+        rebuildEntityIDs: RebuildEntityIDs
     ) throws {
         let indexedAt = now, now = fact.createdAt.isEmpty ? now : fact.createdAt
-        let userID = try upsertPrimaryUserEntity(
-            db,
-            primaryUserName: primaryUserName,
-            now: now,
-            rebuildEntityIDs: rebuildEntityIDs
-        )
-        let factID = try upsertMemoryFactEntity(
-            db,
-            memoryID: memoryID,
-            content: content,
-            now: now,
-            fact: fact
-        )
+        let userID = user.id
+        let memoryID = fact.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let factID = try upsertMemoryFactEntity(db, memoryID: memoryID, now: now, fact: fact)
         try upsertRelationship(
             db,
             fromID: userID,
@@ -213,7 +114,7 @@ public actor KnowledgeGraphIndexer {
                 }
             }
 
-            let personEdge = personRelation(fact, person: try personNames(db, userID: userID))
+            let personEdge = user.names.isDisjoint(with: fact.tellers) ? "in_memory_about" : "in_memory_from"
             for entityID in entityIDs {
                 try upsertRelationship(
                     db,
@@ -234,28 +135,27 @@ public actor KnowledgeGraphIndexer {
             }
         }
 
-        try db.execute(sql: """
+        try db.cachedStatement(sql: """
             INSERT INTO kg_memory_index (memory_id, content_hash, indexed_at, index_version)
             VALUES (?, ?, ?, ?)
             ON CONFLICT(memory_id) DO UPDATE SET
               content_hash = excluded.content_hash,
               indexed_at = excluded.indexed_at,
               index_version = excluded.index_version
-            """, arguments: [memoryID, contentHash, indexedAt, indexVersion])
+            """).execute(arguments: [memoryID, contentHash, indexedAt, indexVersion])
     }
 
     private static func upsertMemoryFactEntity(
         _ db: Database,
         memoryID: String,
-        content: String,
         now: String,
         fact: KnowledgeGraphMemoryFact
     ) throws -> String {
         let id = memoryFactEntityID(for: memoryID)
-        let kind = fact.metadata?.objectValue?["kind"]?.trimmedString ?? "fact"
-        let compact = compactWhitespace(content)
-        let title = "\(factTitleLabel(kind)): \(clip(compact, limit: 96))"
-        let summary = "Memory fact: \(clip(compact, limit: 700))"
+        let kind = fact.kind
+        let compact = compactWhitespace(fact.content)
+        let title = clip(compact, limit: 96)
+        let summary = clip(compact, limit: 700)
         var metadata: [String: JSONValue] = [
             "memory_id": .string(memoryID),
             "last_memory_id": .string(memoryID),
@@ -265,13 +165,13 @@ public actor KnowledgeGraphIndexer {
         ]
         if let source = fact.source { metadata["last_memory_source"] = .string(source) }
 
-        if let row = try Row.fetchOne(db, sql: "SELECT id, mention_count FROM kg_entities WHERE id = ?", arguments: [id]) {
+        if let row = try Row.fetchOne(db.cachedStatement(sql: "SELECT mention_count FROM kg_entities WHERE id = ?"), arguments: [id]) {
             let count: Int64? = try row.decode(forColumn: "mention_count")
             let (nextCount, overflow) = (count ?? 0).addingReportingOverflow(1)
             guard !overflow else {
                 throw MemoryStorageError.databaseUnavailable("kg_entities mention_count overflow for row \(id)")
             }
-            try db.execute(sql: """
+            try db.cachedStatement(sql: """
                 UPDATE kg_entities SET
                   name = ?,
                   type = 'fact',
@@ -281,16 +181,16 @@ public actor KnowledgeGraphIndexer {
                   first_seen = MIN(COALESCE(NULLIF(first_seen, ''), ?), ?),
                   metadata_json = ?
                 WHERE id = ?
-                """, arguments: [title, summary, nextCount, now, now, now, metadataJSON(metadata), id])
+                """).execute(arguments: [title, summary, nextCount, now, now, now, metadataJSON(metadata), id])
             return id
         }
 
-        try db.execute(sql: """
+        try db.cachedStatement(sql: """
             INSERT INTO kg_entities
               (id, name, type, summary, aliases_json, mention_count,
                first_seen, last_seen, provenance, metadata_json)
             VALUES (?, ?, 'fact', ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
+            """).execute(arguments: [
                 id, title, summary, "[]", 1, now, now,
                 "memory-fact",
                 metadataJSON(metadata),
@@ -303,8 +203,7 @@ public actor KnowledgeGraphIndexer {
     }
 
     private static func factRelationshipType(_ fact: KnowledgeGraphMemoryFact) -> String {
-        let kind = fact.metadata?.objectValue?["kind"]?.trimmedString?.lowercased()
-        switch kind {
+        switch fact.kind.lowercased() {
         case "preference": return "prefers"
         case "identity", "user_fact", "attribute": return "describes"
         case "relationship": return "relationship"
@@ -313,42 +212,6 @@ public actor KnowledgeGraphIndexer {
         case "schedule": return "scheduled_for"
         case "project", "operational", "milestone": return "tracks"
         default: return "remembers"
-        }
-    }
-
-    static func personRelation(_ fact: KnowledgeGraphMemoryFact, person: Set<String>) -> String {
-        tellers(fact).contains { person.contains($0) } ? "in_memory_from" : "in_memory_about"
-    }
-
-    static func tellers(_ fact: KnowledgeGraphMemoryFact) -> [String] {
-        guard case .held(let roots) = MemoryRoot.reading(fact.metadata) else { return [] }
-        return Set(roots.filter { $0.how == .told && $0.through.isEmpty }.compactMap { $0.by?.lowercased() }).sorted()
-    }
-
-    static func personNames(_ db: Database, userID: String) throws -> Set<String> {
-        var names: Set<String> = [MemoryDataProvenance.unnamedPerson]
-        guard let row = try Row.fetchOne(db, sql: "SELECT name, aliases_json FROM kg_entities WHERE id = ?", arguments: [userID]) else {
-            return names
-        }
-        if let name: String = row["name"] { names.insert(name.lowercased()) }
-        if let raw: String = row["aliases_json"] {
-            for alias in try JSONDecoder().decode([String].self, from: Data(raw.utf8)) { names.insert(alias.lowercased()) }
-        }
-        return names
-    }
-
-    private static func factTitleLabel(_ kind: String) -> String {
-        switch kind.lowercased() {
-        case "preference": return "Preference"
-        case "identity": return "Identity"
-        case "relationship": return "Relationship"
-        case "goal": return "Goal"
-        case "decision": return "Decision"
-        case "project": return "Project"
-        case "operational": return "Operational"
-        case "milestone": return "Milestone"
-        case "schedule": return "Schedule"
-        default: return "Fact"
         }
     }
 
@@ -362,35 +225,28 @@ public actor KnowledgeGraphIndexer {
         name: String,
         type: String,
         summary: String,
-        aliases: [String] = [],
+        aliases: [String],
         contactID: String? = nil,
         now: String,
         fact: KnowledgeGraphMemoryFact,
         primaryUserID: String,
-        rebuildEntityIDs: RebuildEntityIDs?
+        rebuildEntityIDs: RebuildEntityIDs
     ) throws -> String {
-        let savedID = rebuildEntityIDs?.byKey[.init(name: name, type: type)]
-        if let row = try Row.fetchOne(db, sql: """
-            SELECT id, metadata_json, mention_count, aliases_json FROM kg_entities
-            WHERE id = :savedID
-               OR ((:savedID IS NULL OR id = :primaryUserID)
-                   AND lower(name) = lower(:name) AND lower(type) = lower(:type))
+        let scopedID = aliases.isEmpty ? nil : memoryPersonIDPrefix + String(SHA256Hex.of(utf8: fact.id).prefix(16))
+        let savedID = rebuildEntityIDs.byKey[.init(name: name, type: type)]
+        let candidates = savedID == nil ? "" : "id IN (:savedID, :primaryUserID) AND "
+        if scopedID == nil, let row = try Row.fetchOne(db.cachedStatement(sql: """
+            SELECT id, metadata_json, mention_count FROM kg_entities
+            WHERE \(candidates)(id = :savedID
+               OR (id NOT GLOB '\(Self.memoryPersonIDPrefix)*'
+                   AND kg_identity(name) = kg_identity(:name) AND lower(type) = lower(:type)))
             ORDER BY (:savedID IS NOT NULL AND id = :primaryUserID) DESC,
                      mention_count DESC, last_seen DESC
             LIMIT 1
-            """, arguments: ["savedID": savedID, "primaryUserID": primaryUserID, "name": name, "type": type]) {
+            """), arguments: ["savedID": savedID, "primaryUserID": primaryUserID, "name": name, "type": type]) {
             let id: String = try row.decode(forColumn: "id")
             var metadata = try metadataObject(row.decode(forColumn: "metadata_json"))
-            if metadata["role"]?.stringValue == "primary_user" {
-                let stored: String? = row["aliases_json"]
-                var names = try JSONDecoder().decode([String].self, from: Data((stored ?? "[]").utf8))
-                let added = aliases.filter { alias in !names.contains { $0.lowercased() == alias.lowercased() } }
-                if !added.isEmpty {
-                    names += added
-                    try db.execute(sql: "UPDATE kg_entities SET aliases_json = ? WHERE id = ?", arguments: [aliasesJSON(names), id])
-                }
-                return id
-            }
+            if metadata["role"]?.stringValue == "primary_user" { return id }
             let count: Int64? = try row.decode(forColumn: "mention_count")
             let (nextCount, overflow) = (count ?? 0).addingReportingOverflow(1)
             guard !overflow else {
@@ -400,27 +256,19 @@ public actor KnowledgeGraphIndexer {
             if let source = fact.source { metadata["last_memory_source"] = .string(source) }
             metadata["indexer"] = .string(indexVersion)
             metadata["contact_id"] = contactID.map(JSONValue.string)
-            var known: [String]?
-            if !aliases.isEmpty, metadata[createdByKey]?.stringValue == indexVersion {
-                let stored: String? = row["aliases_json"]
-                var names = try JSONDecoder().decode([String].self, from: Data((stored ?? "[]").utf8))
-                for alias in aliases where !names.contains(where: { $0.lowercased() == alias.lowercased() }) { names.append(alias) }
-                known = names
-            }
-            try db.execute(sql: """
+            try db.cachedStatement(sql: """
                 UPDATE kg_entities SET
                   mention_count = ?,
                   last_seen = MAX(COALESCE(last_seen, ''), ?),
                   first_seen = MIN(COALESCE(NULLIF(first_seen, ''), ?), ?),
                   summary = ?,
-                  metadata_json = ?,
-                  aliases_json = COALESCE(?, aliases_json)
+                  metadata_json = ?
                 WHERE id = ?
-                """, arguments: [nextCount, now, now, now, summary, metadataJSON(metadata), known.map(aliasesJSON), id])
+                """).execute(arguments: [nextCount, now, now, now, summary, metadataJSON(metadata), id])
             return id
         }
 
-        let id = try entityIDForInsert(db, name: name, type: type, rebuildEntityIDs: rebuildEntityIDs)
+        let id = try scopedID ?? entityIDForInsert(db, name: name, type: type, rebuildEntityIDs: rebuildEntityIDs)
         var metadata: [String: JSONValue] = [
             "last_memory_id": .string(fact.id),
             "last_memory_source": fact.source.map(JSONValue.string) ?? .null,
@@ -428,38 +276,17 @@ public actor KnowledgeGraphIndexer {
             createdByKey: .string(indexVersion),
         ]
         if let contactID { metadata["contact_id"] = .string(contactID) }
-        try db.execute(sql: """
+        try db.cachedStatement(sql: """
             INSERT INTO kg_entities
               (id, name, type, summary, aliases_json, mention_count,
                first_seen, last_seen, provenance, metadata_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
-                id, name, type, summary, aliasesJSON(aliases), 1, now, now,
+            """).execute(arguments: [
+                id, name, type, summary, String(decoding: try JSONEncoder().encode(aliases), as: UTF8.self), 1, now, now,
                 type == "concept" ? "default-concept" : nil,
                 metadataJSON(metadata),
             ])
         return id
-    }
-
-    static func aliasesJSON(_ aliases: [String]) -> String {
-        String(decoding: (try? JSONEncoder().encode(aliases.sorted())) ?? Data("[]".utf8), as: UTF8.self)
-    }
-
-    static func storedAliases(_ db: Database) throws -> StatedAliases {
-        var aliases: StatedAliases = [:]
-        for row in try Row.fetchAll(db, sql: """
-            SELECT name, type, aliases_json FROM kg_entities
-            WHERE (json_extract(metadata_json, '$.\(createdByKey)') = ? OR json_extract(metadata_json, '$.role') = 'primary_user')
-              AND COALESCE(aliases_json, '[]') <> '[]'
-            """, arguments: [indexVersion]) {
-            let name: String = try row.decode(forColumn: "name")
-            let type: String = try row.decode(forColumn: "type")
-            let written: String = try row.decode(forColumn: "aliases_json")
-            for alias in try JSONDecoder().decode([String].self, from: Data(written.utf8)) {
-                aliases[alias.lowercased()] = (name, type, alias)
-            }
-        }
-        return aliases
     }
 
     private static func upsertRelationship(
@@ -471,11 +298,11 @@ public actor KnowledgeGraphIndexer {
         fact: KnowledgeGraphMemoryFact
     ) throws {
         guard fromID != toID else { return }
-        if let row = try Row.fetchOne(db, sql: """
+        if let row = try Row.fetchOne(db.cachedStatement(sql: """
             SELECT id, weight, metadata_json, mention_count FROM kg_relationships
             WHERE from_id = ? AND to_id = ? AND type = ?
             LIMIT 1
-            """, arguments: [fromID, toID, type]) {
+            """), arguments: [fromID, toID, type]) {
             let id: Int64 = try row.decode(forColumn: "id")
             let count: Int64? = try row.decode(forColumn: "mention_count")
             let (nextCount, overflow) = (count ?? 0).addingReportingOverflow(1)
@@ -488,14 +315,14 @@ public actor KnowledgeGraphIndexer {
             metadata["last_seen"] = .string(max(metadata["last_seen"]?.stringValue ?? now, now))
             metadata["last_memory_id"] = .string(fact.id)
             metadata["indexer"] = .string(indexVersion)
-            try db.execute(sql: """
+            try db.cachedStatement(sql: """
                 UPDATE kg_relationships SET
                   weight = ?,
                   mention_count = ?,
                   provenance = COALESCE(provenance, ?),
                   metadata_json = ?
                 WHERE id = ?
-                """, arguments: [
+                """).execute(arguments: [
                     min(1.0, oldWeight + 0.05),
                     nextCount,
                     structuralRelationTypes.contains(type) ? "default-mentions" : nil,
@@ -511,11 +338,11 @@ public actor KnowledgeGraphIndexer {
             "last_memory_id": .string(fact.id),
             "indexer": .string(indexVersion),
         ]
-        try db.execute(sql: """
+        try db.cachedStatement(sql: """
             INSERT INTO kg_relationships
               (from_id, to_id, type, weight, mention_count, provenance, metadata_json)
             VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, arguments: [
+            """).execute(arguments: [
                 fromID, toID, type, 0.5, 1,
                 structuralRelationTypes.contains(type) ? "default-mentions" : nil,
                 metadataJSON(metadata),
@@ -523,12 +350,12 @@ public actor KnowledgeGraphIndexer {
     }
 
     static func entityIDForInsert(
-        _ db: Database, name: String, type: String, rebuildEntityIDs: RebuildEntityIDs?
+        _ db: Database, name: String, type: String, rebuildEntityIDs: RebuildEntityIDs
     ) throws -> String {
-        if let id = rebuildEntityIDs?.byKey[.init(name: name, type: type)] { return id }
+        if let id = rebuildEntityIDs.byKey[.init(name: name, type: type)] { return id }
         while true {
             let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(8)).lowercased()
-            if rebuildEntityIDs?.reserved.contains(id) == true { continue }
+            if rebuildEntityIDs.reserved.contains(id) { continue }
             let exists = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM kg_entities WHERE id = ?", arguments: [id]) ?? 0
             if exists == 0 { return id }
         }
@@ -548,10 +375,9 @@ public actor KnowledgeGraphIndexer {
         return String(decoding: data, as: UTF8.self)
     }
 
-    static func factFingerprint(_ fact: KnowledgeGraphMemoryFact, content: String, identity: ExtractionIdentity) -> String {
-        let kind = fact.metadata?.objectValue?["kind"]?.trimmedString ?? "fact"
-        let fields = [indexVersion, "canonical-profile-hub-declared-kind-language-stated-alias-contact-link-seen-from-memory-v5", identity.fingerprint,
-                      kind, fact.validFrom ?? "", fact.validTo ?? "", content, "tellers:" + tellers(fact).joined(separator: "\n")]
+    static func factFingerprint(_ fact: KnowledgeGraphMemoryFact, identity: ExtractionIdentity) -> String {
+        let fields: [String] = [indexVersion, "canonical-profile-hub-declared-kind-language-person-spellings-contact-link-seen-from-memory-v7", identity.fingerprint,
+                      fact.kind, fact.validFrom ?? "", fact.validTo ?? "", fact.content, "tellers:" + fact.tellers.joined(separator: "\n")] + fact.spellings
         return SHA256Hex.of(utf8: fields.map { "\($0.utf8.count):\($0)" }.joined())
     }
 

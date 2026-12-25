@@ -28,12 +28,11 @@ extension TurnEngine {
                let missing = turn[TurnRunner.HiddenInputWithoutRow.self],
                missing.stillMissing(sessionID: sessionId, runID: runId, dataRoot: dataRoot) {
                 trace.setFlag("transcript.skippedHiddenSave", true)
-            } else if let saved = await settle({
-                await seed.sentContext.persist(sessionID: sessionId, runID: runId,
-                    userMessageID: userMessageID, replaying: seed.context.historyReplaySpec?.currentUser, dataRoot: dataRoot)
-            }) {
-                if let lines = saved.lines { trace.setCount("transcript.carriedLines", lines) }
-                trace.setFlag("transcript.updatedDecodedRow", saved.keptRows)
+            } else {
+                await settle {
+                    await seed.sentContext.persist(sessionID: sessionId, runID: runId,
+                        userMessageID: userMessageID, replaying: seed.context.historyReplaySpec?.currentUser, dataRoot: dataRoot)
+                }
             }
         }
         trace.record(.sentContextPersist, since: persistStart)

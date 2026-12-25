@@ -36,6 +36,7 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let message: String
     private let recallSubject: String?
     var rankingMessage: String { recallSubject ?? message }
+    var lastExchange: ArraySlice<String> { recallSubject == nil ? recentTurns.suffix(2) : [] }
     public let extractedEntities: Set<ContextEntity>
     public let surface: ContextSurface
     public let origin: ContextOriginClass
@@ -51,16 +52,15 @@ public struct NeedSignal: Codable, Equatable, Sendable {
     public let feedbackUtilityOverrides: [ContextAtomID: Double]
     public let feedbackDecayOverrides: [ContextAtomID: Double]
     public let memoryReachability: [ContextAtomID: Double]
-    public let servedTurnsAgo: [ContextAtomID: Int]
+    public let servedAhead: [ContextAtomID: Double]
+    public let passedReadings: [String: Double]?
     public let precoveredSourceIDs: Set<ContextSourceID>
     public let mandatoryAtomIDs: Set<ContextAtomID>
     public let deletedAtomIDs: Set<ContextAtomID>
     public let tombstonedAtomIDs: Set<ContextAtomID>
     public let staleRuntimeAtomIDs: Set<ContextAtomID>
     public let secretBearingAtomIDs: Set<ContextAtomID>
-    public let queryEmbedding: [Float]?
-    public let alternateQueryEmbedding: [Float]?
-    public let ownWordsQueryEmbeddings: [[Float]]?
+    public let queryReadings: ContextQueryReadings?
     private let participants: [String]?
     public var participantNames: [String] { participants ?? [] }
     public let queryEmbeddingModelFingerprint: String?
@@ -81,8 +81,8 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         case executionID
         case recentTurns, activeTask, unresolvedQuestion, goal
         case cognitiveActivation, feedbackUtilityOverrides, feedbackDecayOverrides
-        case memoryReachability, servedTurnsAgo, precoveredSourceIDs, mandatoryAtomIDs, deletedAtomIDs, tombstonedAtomIDs
-        case staleRuntimeAtomIDs, secretBearingAtomIDs, queryEmbedding, alternateQueryEmbedding, ownWordsQueryEmbeddings
+        case memoryReachability, servedAhead, passedReadings, precoveredSourceIDs, mandatoryAtomIDs, deletedAtomIDs, tombstonedAtomIDs
+        case staleRuntimeAtomIDs, secretBearingAtomIDs, queryReadings
         case participants = "participantNames", queryEmbeddingModelFingerprint, queryEmbeddingModelID, availableGenerationID
         case characterBudget, mandatoryCharacterBudget
         case packetAtomExpandThresholdChars, memoryAtomRowLimit
@@ -107,16 +107,15 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         feedbackUtilityOverrides: [ContextAtomID: Double] = [:],
         feedbackDecayOverrides: [ContextAtomID: Double] = [:],
         memoryReachability: [ContextAtomID: Double] = [:],
-        servedTurnsAgo: [ContextAtomID: Int] = [:],
+        servedAhead: [ContextAtomID: Double] = [:],
+        passedReadings: [String: Double]? = nil,
         precoveredSourceIDs: Set<ContextSourceID> = [],
         mandatoryAtomIDs: Set<ContextAtomID> = [],
         deletedAtomIDs: Set<ContextAtomID> = [],
         tombstonedAtomIDs: Set<ContextAtomID> = [],
         staleRuntimeAtomIDs: Set<ContextAtomID> = [],
         secretBearingAtomIDs: Set<ContextAtomID> = [],
-        queryEmbedding: [Float]? = nil,
-        alternateQueryEmbedding: [Float]? = nil,
-        ownWordsQueryEmbeddings: [[Float]]? = nil,
+        queryReadings: ContextQueryReadings? = nil,
         participantNames: [String] = [],
         queryEmbeddingModelFingerprint: String? = nil,
         queryEmbeddingModelID: String? = nil,
@@ -152,24 +151,22 @@ public struct NeedSignal: Codable, Equatable, Sendable {
             min(1, max(0, $0.isFinite ? $0 : 0))
         }
         self.memoryReachability = memoryReachability.mapValues { min(1, max(0, $0.isFinite ? $0 : 0)) }
-        self.servedTurnsAgo = servedTurnsAgo
+        self.servedAhead = servedAhead.compactMapValues { $0.isFinite ? max(0, $0) : nil }
+        self.passedReadings = passedReadings
         self.precoveredSourceIDs = precoveredSourceIDs
         self.mandatoryAtomIDs = mandatoryAtomIDs
         self.deletedAtomIDs = deletedAtomIDs
         self.tombstonedAtomIDs = tombstonedAtomIDs
         self.staleRuntimeAtomIDs = staleRuntimeAtomIDs
         self.secretBearingAtomIDs = secretBearingAtomIDs
-        self.queryEmbedding = queryEmbedding
-        self.alternateQueryEmbedding = queryEmbedding == nil ? nil : alternateQueryEmbedding
-        self.ownWordsQueryEmbeddings = queryEmbedding == nil || (ownWordsQueryEmbeddings ?? []).isEmpty
-            ? nil : ownWordsQueryEmbeddings
+        self.queryReadings = queryReadings
         self.participants = participantNames
         let embeddingFingerprint = queryEmbeddingModelFingerprint?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        self.queryEmbeddingModelFingerprint = queryEmbedding == nil
+        self.queryEmbeddingModelFingerprint = queryReadings == nil
             ? nil
             : ((embeddingFingerprint?.isEmpty == false) ? embeddingFingerprint : nil)
-        self.queryEmbeddingModelID = queryEmbedding == nil ? nil : queryEmbeddingModelID
+        self.queryEmbeddingModelID = queryReadings == nil ? nil : queryEmbeddingModelID
         self.availableGenerationID = availableGenerationID
         self.characterBudget = max(0, characterBudget)
         self.mandatoryCharacterBudget = max(0, mandatoryCharacterBudget ?? characterBudget)
@@ -220,7 +217,8 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         parts += staleRuntimeAtomIDs.map(\.rawValue).sorted()
         parts += secretBearingAtomIDs.map(\.rawValue).sorted()
         parts += memoryReachability.map { "reachability:\($0.key.rawValue):\($0.value.bitPattern)" }.sorted()
-        parts += servedTurnsAgo.map { "served:\($0.key.rawValue):\($0.value)" }.sorted()
+        parts += servedAhead.map { "served:\($0.key.rawValue):\($0.value.bitPattern)" }.sorted()
+        parts += (passedReadings ?? [:]).map { "passed:\($0.key):\($0.value.bitPattern)" }.sorted()
         parts += precoveredSourceIDs.map(\.rawValue).sorted()
         parts += cognitiveActivation.map { atomID, value in
             "\(atomID.rawValue):\(value.bitPattern)"
@@ -231,12 +229,10 @@ public struct NeedSignal: Codable, Equatable, Sendable {
         parts += feedbackDecayOverrides.map { atomID, value in
             "feedback-decay:\(atomID.rawValue):\(value.bitPattern)"
         }.sorted()
-        parts += queryEmbedding?.map { String($0.bitPattern) } ?? ["no-query-embedding"]
-        parts += alternateQueryEmbedding?.map { String($0.bitPattern) }
-            ?? ["no-alternate-query-embedding"]
-        for (index, reading) in (ownWordsQueryEmbeddings ?? []).enumerated() {
-            parts.append("own-words-reading:\(index)")
-            parts += reading.map { String($0.bitPattern) }
+        if queryReadings == nil { parts.append("no-query-embedding") }
+        for source in queryReadings?.sources ?? [] {
+            parts.append("reading:" + source.kind.rawValue)
+            parts.append(source.values.withUnsafeBytes { unsafe Data($0) }.base64EncodedString())
         }
         parts += participantNames.map { "participant:" + $0 }
         parts.append(queryEmbeddingModelFingerprint ?? "no-query-embedding-fingerprint")

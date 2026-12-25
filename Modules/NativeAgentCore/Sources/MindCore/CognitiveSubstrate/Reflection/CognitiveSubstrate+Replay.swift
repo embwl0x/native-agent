@@ -159,13 +159,12 @@ extension CognitiveSubstrate {
             var proposal = proposal
             let id = String(proposal.lineageId.dropFirst(4))
             proposal.decision = decisions.value[id]
-            proposal.replacementDescription = replacements.value[id]
-                ?? (replacements.unreadable.isEmpty
-                    ? "Replaced content: proposal record unavailable"
-                    : "Replaced content unavailable: " + replacements.unreadable.joined(separator: "; "))
-            if !decisions.unreadable.isEmpty {
-                proposal.replacementDescription += "\nDecision history unavailable: " + decisions.unreadable.joined(separator: "; ")
-            }
+            proposal.replacementDescription = [
+                replacements.value[id],
+                replacements.unreadable.isEmpty ? nil
+                    : "What this takes the place of can't be read: " + replacements.unreadable.joined(separator: "; "),
+                decisions.unreadable.isEmpty ? nil : "Decision history unavailable: " + decisions.unreadable.joined(separator: "; "),
+            ].compactMap(\.self).joined(separator: "\n").trimmedNonEmpty
             return proposal
         }
     }
@@ -209,7 +208,7 @@ extension CognitiveSubstrate {
         for proposal in proposals {
             var event = CognitiveDevelopmentalTimelineEvent(
                 id: stableArtifactID("proposal|\(proposal.id)"), kind: .schemaProposal,
-                title: proposal.title, summary: proposal.body + "\n\n" + proposal.replacementDescription, occurredAt: proposal.createdAt,
+                title: proposal.title, summary: [proposal.body, proposal.replacementDescription].compactMap(\.self).joined(separator: "\n\n"), occurredAt: proposal.createdAt,
                 artifactId: proposal.id, lineageId: proposal.lineageId,
                 externalEvidenceIds: proposal.externalEvidenceIds.filter { !$0.hasPrefix("outcome:") })
             let decision = proposal.decision
@@ -219,7 +218,7 @@ extension CognitiveSubstrate {
                 resolution.kind = .proposalResolution
                 resolution.occurredAt = at
                 resolution.title = Self.growthRowTitle(for: event)
-                resolution.summary = (decision.face?.words ?? "") + "\n\n" + proposal.replacementDescription
+                resolution.summary = [decision.face?.words, proposal.replacementDescription].compactMap(\.self).joined(separator: "\n\n")
                 resolution.outcome = CognitiveGrowthOutcome(decision: decision)
                 result.append(resolution)
             } else {

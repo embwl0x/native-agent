@@ -23,7 +23,7 @@ package func llmCompatibilityPrompt(
     messages: [LLMMessage],
     attachingImages: Bool = false,
     rolePrefix: (LLMMessage.Role) -> String
-) throws -> (text: String, imageCount: Int) {
+) -> (text: String, imageCount: Int) {
     var parts: [String] = []
     var imageCount = 0
     for m in messages {
@@ -35,16 +35,15 @@ package func llmCompatibilityPrompt(
             case .toolUse(_, let name, let inputJSON):
                 let argsStr = String(data: inputJSON, encoding: .utf8) ?? "{}"
                 parts.append("\(prefix) [tool_use \(name) \(argsStr)]")
-            case .toolResult(_, let content, _):
-                parts.append("\(prefix) [tool_result] \(content)")
+            case .toolResult(_, let content, let failed):
+                parts.append("\(prefix) " + EvidenceFrame.framed(failed ? "[tool_result, an error]" : "[tool_result]", content))
             case .image:
                 imageCount += 1
-                if attachingImages { parts.append("\(prefix) [Attached image #\(imageCount)]") }
+                parts.append("\(prefix) " + (attachingImages ? "[Attached image #\(imageCount)]"
+                    : "[Image #\(imageCount) was here; this route carries text only, so it is unseen.]"))
+            case .reasoning: break
             }
         }
-    }
-    if imageCount > 0, !attachingImages {
-        parts.insert(try completionPolicy("unsupported-images", arguments: [String(imageCount)]), at: 0)
     }
     return (parts.joined(separator: "\n"), imageCount)
 }

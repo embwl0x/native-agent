@@ -12,22 +12,18 @@ public final class PairedPhoneStore: ObservableObject {
 
     @Published public private(set) var phones: [Phone] = []
     @Published public private(set) var message: String?
-    private let url: URL
+    private let saved: Kept<[Phone]>
     private let storage: DeviceSyncStorage
     private var observationTask: Task<Void, Never>?
-    private let latest = LatestRead()
 
     init(url: URL, storage: DeviceSyncStorage) {
-        self.url = url
+        let saved = PairedPhoneAuthority.saved(at: url)
+        self.saved = saved
         self.storage = storage
         observationTask = Task { [weak self] in
-            let events = FileChangeEvents(paths: [url])
-            await withTaskCancellationHandler {
-                for await _ in events.stream {
-                    guard let self else { return }
-                    await self.reload()
-                }
-            } onCancel: { events.cancel() }
+            let changes = saved.changes()
+            self?.show()
+            for await _ in changes { self?.show() }
         }
     }
     deinit { observationTask?.cancel() }
@@ -36,64 +32,34 @@ public final class PairedPhoneStore: ObservableObject {
         try PairedPhoneAuthority.pairedCountChecked(at: url)
     }
 
-    nonisolated private static func read(at url: URL) throws -> [Phone] {
-        try PairedPhoneAuthority.read(at: url)
-    }
+    public func checkedPhones() async -> [Phone]? { show() }
 
-    public func checkedPhones() async -> [Phone]? {
-        let url = url
-        let result = await storage.perform { Result { try Self.read(at: url) } }
-        switch result {
-        case .success(let rows): return rows
-        case .failure(let error):
+    @discardableResult
+    private func show() -> [Phone]? {
+        do {
+            let rows = try saved.read()
+            if phones != rows { phones = rows }
+            message = nil
+            return rows
+        } catch {
             message = "The paired phones could not be read: \(error.localizedDescription). Restore access to paired_phones.json and try again."
             return nil
         }
     }
 
-    public func reload() async {
-        let url = url
-        _ = await latest.read {
-            await storage.perform { Result { try Self.read(at: url) } }
-        } publish: { result in
-            switch result {
-            case .success(let rows):
-                if !phones.elementsEqual(rows, by: {
-                    $0.id == $1.id && $0.publicKey == $1.publicKey && $0.status == $1.status && $0.confirmed == $1.confirmed
-                        && $0.acceptance == $1.acceptance
-                }) {
-                    phones = rows
-                }
-                message = nil
-            case .failure:
-                message = StoreError.unavailable.localizedDescription
-            }
-        }
-    }
-
-    nonisolated private static func save(_ rows: [Phone], to url: URL) throws {
-        try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(rows), to: url)
-    }
-
     @discardableResult
     public func setStatus(_ status: Phone.Status, id: String) async -> Bool {
-        let url = url
         do {
-            let rows = try await storage.perform {
-                var rows = try Self.read(at: url)
-                guard let index = rows.firstIndex(where: { $0.id == id }) else { throw StoreError.unavailable }
-                if rows[index].status != status {
+            try await storage.perform { [saved] in
+                try saved.edit { rows in
+                    guard let index = rows.firstIndex(where: { $0.id == id }) else { throw StoreError.unavailable }
+                    guard rows[index].status != status else { return }
+                    rows[index].status = status
                     rows[index].confirmed = nil
                     rows[index].acceptance = status == .paired ? UUID().uuidString : nil
                 }
-                rows[index].status = status
-                try Self.save(rows, to: url)
-                return rows
             }
-            latest.write {
-                phones = rows
-                message = nil
-            }
+            show()
             return true
         } catch {
             message = StoreError.unavailable.localizedDescription
@@ -103,23 +69,15 @@ public final class PairedPhoneStore: ObservableObject {
 
     @discardableResult
     func confirm(id: String, acceptance: String) async -> Bool {
-        let url = url
         do {
-            let rows = try await storage.perform { () -> [Phone]? in
-                var rows = try Self.read(at: url)
-                guard let index = rows.firstIndex(where: { $0.id == id && $0.status == .paired }) else { throw StoreError.notPaired }
-                guard rows[index].confirmed != true else { return nil }
-                guard (rows[index].acceptance ?? "") == acceptance else { throw StoreError.earlierAcceptance }
-                rows[index].confirmed = true
-                try Self.save(rows, to: url)
-                return rows
-            }
-            if let rows {
-                latest.write {
-                    phones = rows
-                    message = nil
+            try await storage.perform { [saved] in
+                try saved.edit { rows in
+                    guard let index = rows.firstIndex(where: { $0.id == id && $0.status == .paired }) else { throw StoreError.notPaired }
+                    guard (rows[index].acceptance ?? "") == acceptance else { throw StoreError.earlierAcceptance }
+                    rows[index].confirmed = true
                 }
             }
+            show()
             return true
         } catch {
             message = (error as? StoreError)?.localizedDescription ?? StoreError.unavailable.localizedDescription
@@ -129,40 +87,36 @@ public final class PairedPhoneStore: ObservableObject {
 
     enum Authorization: Sendable {
         case authorized(pairingAcceptance: String?)
-        case pending(String)
+        case pending(String, newlyAsking: Phone?)
         case refused(String)
     }
 
     func authorize(_ action: InboxAction) async -> Authorization {
-        let url = url
         do {
-            return try await storage.perform {
+            return try await storage.perform { [saved] in
                 let identity = try DeviceApprovalSignature.verify(JSONEncoder().encode(action))
-                var rows = try Self.read(at: url)
-                if let index = rows.firstIndex(where: { $0.id == identity.id }) {
+                let isPairing = action.action == "pairDevice"
+                let answer = try saved.edit { rows -> Authorization in
+                    let asks = NAPairingConfirmation.pending
+                    guard let index = rows.firstIndex(where: { $0.id == identity.id }) else {
+                        guard rows.count < 100 else { throw StoreError.unavailable }
+                        let phone = Phone(id: identity.id, publicKey: identity.key, status: .pending)
+                        rows.append(phone)
+                        return .pending(asks, newlyAsking: phone)
+                    }
                     if rows[index].status == .paired {
-                        guard action.action == "pairDevice" else { return .authorized(pairingAcceptance: nil) }
-                        if let acceptance = rows[index].acceptance, !acceptance.isEmpty {
-                            return .authorized(pairingAcceptance: acceptance)
-                        }
-                        let acceptance = UUID().uuidString
-                        rows[index].acceptance = acceptance
-                        try Self.save(rows, to: url)
-                        return .authorized(pairingAcceptance: acceptance)
+                        guard isPairing else { return .authorized(pairingAcceptance: nil) }
+                        if rows[index].acceptance?.isEmpty != false { rows[index].acceptance = UUID().uuidString }
+                        return .authorized(pairingAcceptance: rows[index].acceptance)
                     }
-                    if rows[index].status == .removed, action.action == "pairDevice" {
-                        rows[index].status = .pending
-                        rows[index].confirmed = nil
-                        rows[index].acceptance = nil
-                        try Self.save(rows, to: url)
-                    }
-                } else {
-                    guard rows.count < 100 else { throw StoreError.unavailable }
-                    rows.append(Phone(id: identity.id, publicKey: identity.key, status: .pending))
-                    try Self.save(rows, to: url)
+                    guard rows[index].status == .removed, isPairing else { return .pending(asks, newlyAsking: nil) }
+                    rows[index].status = .pending
+                    rows[index].confirmed = nil
+                    rows[index].acceptance = nil
+                    return .pending(asks, newlyAsking: rows[index])
                 }
-                guard action.action == "pairDevice" else { throw StoreError.notPaired }
-                return .pending(StoreError.notPaired.localizedDescription)
+                if case .pending = answer, !isPairing { throw StoreError.notPaired }
+                return answer
             }
         } catch {
             let notice = (error as? DeviceApprovalSignature.Failure)?.localizedDescription
@@ -177,9 +131,9 @@ public final class PairedPhoneStore: ObservableObject {
         case unavailable, notPaired, earlierAcceptance
         var errorDescription: String? {
             switch self {
-            case .earlierAcceptance: "The iPhone confirmed an earlier pairing. This Mac sends it the current acceptance."
+            case .earlierAcceptance: "The iPhone confirmed an earlier pairing."
             case .unavailable: "I couldn’t read the paired phones. I haven’t accepted this decision."
-            case .notPaired: "This phone can’t approve yet. On this Mac, open Connectors → iPhone, match the phone’s code, and choose Pair."
+            case .notPaired: "This phone can’t approve yet. Open Pair with Mac on the phone."
             }
         }
     }

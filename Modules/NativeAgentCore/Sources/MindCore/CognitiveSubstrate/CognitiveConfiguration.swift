@@ -8,6 +8,9 @@ public struct CognitiveConfiguration: Sendable, Equatable {
 
     public var enabled: Bool
     public var persistenceEnabled: Bool
+    public var replyVoice = true
+    public var replyFeelings = true
+    public var replyAssociations = true
     public var capsuleInjectionEnabled: Bool
     public var backgroundMicrocyclesEnabled: Bool
     public var reflectiveCallsEnabled: Bool

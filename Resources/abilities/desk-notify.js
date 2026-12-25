@@ -18,7 +18,7 @@ function run(input) {
     if (input.availability !== "ready") throw new Error("Desk notification sources are unavailable.");
     const items = input.items, facts = input.facts, config = input.config, now = input.now;
     const byHandle = Object.fromEntries(items.map(i => [i.handle, i]));
-    const result = {notifications: [], nags: [], digest: [], consume: [], openWindow: false, deadline: null, digestTitle: "Desk · back on", digestBody: ""};
+    const result = {notifications: [], nags: [], digest: [], consume: [], openWindow: false, deadline: null, digestTitle: "What moved while it was quiet", digestBody: ""};
     const terminal = i => i.status === "done" || i.status === "canceled";
     // Foundation's whitespacesAndNewlines (not JS trim's BOM/next-line set).
     const clean = s => typeof s === "string" ? s.replace(/^[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\u0009-\u000d\u0020\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g, "") : "";
@@ -46,14 +46,14 @@ function run(input) {
     function decision(i, at, donor) {
         const f = facts[i.handle], level = donor ? donor.level : i.notify.level;
         if (!["direct", "urgent"].includes(level)) return null;
-        const base = {handle: i.handle, title: "Desk · " + i.project, level,
+        const base = {handle: i.handle, title: i.title, level,
             observedUpdatedAt: i.updatedAt, oneTimeAnnouncement: false};
         const on = donor ? donor.filters : filters(i);
         if (terminal(i)) {
             if (explicit(i) || (on.length && !on.includes("done") && !on.includes("state_change")) ||
                 f.closed === null || at - f.closed > 172800 || (f.last !== null && f.closed <= f.last)) return null;
-            return {...base, body: (i.status === "done" ? "✓ " : "✕ ") + i.title + " — " + i.status +
-                (donor ? " (step of " + donor.title + ")" : "")};
+            return {...base, body: (i.status === "done" ? "Done" : "Canceled") +
+                (donor ? ", a step of " + donor.title : "") + "."};
         }
         if (f.deferred) return null;
         if (donor) {
@@ -61,9 +61,9 @@ function run(input) {
                 f.updated === null || at - f.updated > 172800) return null;
         } else if (on.length && !explicit(i) && !on.includes("state_change") && !(on.includes("blocked") && i.status === "blocked")) return null;
         if (f.last !== null && ((!donor && explicit(i)) || f.updated === null || f.updated <= f.last || at - f.last < cooldown(i, donor))) return null;
-        let body = donor ? "⛔ " + i.title + " — blocked (step of " + donor.title + ")" :
-            (f.last === null && clean(i.notify.notifyReason) ? clean(i.notify.notifyReason) : i.project + " · " + i.title + " — now " + i.status);
-        if (i.status === "blocked" && clean(i.waitingOn)) body += " — waiting on: " + clean(i.waitingOn);
+        let body = donor ? "Blocked, a step of " + donor.title :
+            (f.last === null && clean(i.notify.notifyReason) ? clean(i.notify.notifyReason) : "Now " + i.status.replaceAll("_", " "));
+        if (i.status === "blocked" && clean(i.waitingOn)) body += ", waiting on " + clean(i.waitingOn);
         return {...base, body, oneTimeAnnouncement: !donor && explicit(i)};
     }
     const deadlines = [];
@@ -92,13 +92,13 @@ function run(input) {
     const observation = i => ({updatedAt: i.updatedAt, effectiveBlockerCount: facts[i.handle].blockers, deferElapsed: !facts[i.handle].parked});
     const reasons = (previous, current, stale) => {
         const r = [];
-        if (previous.effectiveBlockerCount > 0 && current.effectiveBlockerCount === 0) r.push("blockers cleared");
-        if (!previous.deferElapsed && current.deferElapsed) r.push("defer elapsed");
-        if (stale && current.updatedAt > previous.updatedAt) r.push("moved while stale");
+        if (previous.effectiveBlockerCount > 0 && current.effectiveBlockerCount === 0) r.push("nothing blocks it now");
+        if (!previous.deferElapsed && current.deferElapsed) r.push("its time to wait is over");
+        if (stale && current.updatedAt > previous.updatedAt) r.push("it moved again");
         return r;
     };
     const ageText = age => { const s = Math.max(0, Math.trunc(age)); return s >= 86400 ? Math.trunc(s / 86400) + "d" : s >= 3600 ? Math.trunc(s / 3600) + "h" : Math.trunc(s / 60) + "m"; };
-    const capped = (lines, what) => lines.length > 8 ? lines.slice(0, 8).concat("+" + (lines.length - 8) + " more " + what + " — run desk to see them") : lines;
+    const capped = (lines, what) => lines.length > 8 ? lines.slice(0, 8).concat("+" + (lines.length - 8) + " more " + what + ", on my Desk") : lines;
     const unmute = input.mode === "unmute" || (config.enabled && input.muteSet && !(input.muteEnd !== null && input.muteEnd > now));
     result.openWindow = unmute;
     if (unmute) {
@@ -130,14 +130,14 @@ function run(input) {
                 const stale = age !== null && age > (f.staleAfter ?? 259200), moved = reasons(previous, current, stale);
                 if (stale && moved.length) {
                     if ((config.ledger || {})[i.handle] !== config.windowId) result.nags.push({handle: i.handle,
-                        title: "Desk · " + i.project, body: i.alias + " " + i.project + " · " + i.title + " — " + moved.join(", ") + "; untouched " + ageText(age)});
+                        title: i.title, body: moved[0].charAt(0).toUpperCase() + moved.join(", ").slice(1) + ". Untouched for " + ageText(age) + "."});
                 } else if (stale) digest.push(i.alias + " " + i.title + " — stale " + ageText(age));
             }
             result.digest = capped(digest, "stale");
         }
     }
     if (result.openWindow && result.digest.length) result.digestBody =
-        ["Your mute elapsed. What moved while you were quiet:", ...result.digest].join("\n");
+        result.digest.join("\n");
     if (result.nags.length && result.digest.length) result.nags[0].body +=
         "\n\nAlso sitting still:\n" + result.digest.join("\n");
     // Deadline proposals are independent of whether this pass opens a window.

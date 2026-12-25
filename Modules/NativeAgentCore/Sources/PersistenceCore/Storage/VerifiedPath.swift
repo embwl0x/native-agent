@@ -105,17 +105,22 @@ package enum VerifiedPath {
         return path
     }
 
-    package static func openParent(of url: URL, createIntermediates: Bool = false, preservingNotDirectory: Bool = false) throws -> Parent {
+    package static func openParent(of url: URL, createIntermediates: Bool = false, preservingNotDirectory: Bool = false,
+                                   onCreate: (String) -> Void = { _ in }) throws -> Parent {
         let components = walkPath(url).split(separator: "/").map(String.init)
         guard let final = components.last else { throw Failure.notFound }
         var fd = unsafe Darwin.open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard fd >= 0 else { throw Failure.posix(errno) }
+        var walked = ""
         for component in components.dropLast() {
+            walked += "/" + component
             var next = openat(fd, component, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if next < 0, createIntermediates, errno == ENOENT {
                 do { try Task.checkCancellation() }
                 catch { _ = Darwin.close(fd); throw error }
-                if mkdirat(fd, component, 0o755) != 0, errno != EEXIST {
+                if mkdirat(fd, component, 0o755) == 0 {
+                    onCreate(walked)
+                } else if errno != EEXIST {
                     let failure = Failure.posix(errno)
                     _ = Darwin.close(fd)
                     throw failure
@@ -174,7 +179,7 @@ package enum VerifiedPath {
     }
 
     @discardableResult
-    package static func transfer(from source: URL, to target: URL, copy: Bool, overwrite: Bool) throws
+    package static func transfer(from source: URL, to target: URL, copy: Bool, overwrite: Bool, restoring: String? = nil, onCreate: (String) -> Void = { _ in }) throws
         -> (source: PhysiologySelfWriteRegistry.FileGeneration, target: PhysiologySelfWriteRegistry.FileGeneration?) {
         try Task.checkCancellation()
         let from = try openParent(of: source)
@@ -188,7 +193,7 @@ package enum VerifiedPath {
                     : "Source must be a regular file, folder or symbolic link; special files are not transferred."])
         }
         let sourceGeneration = PhysiologySelfWriteRegistry.FileGeneration.from(metadata)
-        let to = try openParent(of: target, createIntermediates: true)
+        let to = try openParent(of: target, createIntermediates: restoring == nil, onCreate: onCreate)
         defer { to.release() }
         if !overwrite {
             if unsafe fstatat(to.fd, to.name, &metadata, AT_SYMLINK_NOFOLLOW) == 0 { throw Failure.posix(EEXIST) }
@@ -203,6 +208,7 @@ package enum VerifiedPath {
                     userInfo: [NSLocalizedDescriptionKey: "Copy requires a regular file. Folder copies are not supported."])
             }
             let temporary = ".\(UUID().uuidString).copy"
+            try Task.checkCancellation()
             let targetFD = openat(to.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard targetFD >= 0 else { throw Failure.posix(errno) }
             defer { _ = Darwin.close(targetFD); _ = unlinkat(to.fd, temporary, 0) }
@@ -213,6 +219,10 @@ package enum VerifiedPath {
             return (.from(metadata), expected?.afterRename(to: to))
         } else {
             try Task.checkCancellation()
+            if let restoring {
+                guard !overwrite, unsafe fstatat(from.fd, from.name, &metadata, AT_SYMLINK_NOFOLLOW) == 0,
+                      identity(metadata) == restoring else { throw Failure.posix(ESTALE) }
+            }
             guard renameatx_np(from.fd, from.name, to.fd, to.name, flags) == 0 else { throw Failure.posix(errno) }
             return (.absent, sourceGeneration.afterRename(to: to))
         }

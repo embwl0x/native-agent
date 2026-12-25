@@ -1,1 +1,1 @@
-AI,agent,assistant,companion,automation,memory,workflow,productivity
+assistant,chat,voice,approvals,tasks,files,search,automation,memory,companion,productivity

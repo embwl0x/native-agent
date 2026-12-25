@@ -11,13 +11,15 @@ public final class PeerDataTaint: Sendable {
         var sources: [String] = []
         var line = ""
         var elevated: [String] = []
+        var grants: [String: String] = [:]
         var taskElevationsSealed = false
     }
     private let state = Mutex(State())
 
     public init() {}
 
-    public convenience init(dataRoot: URL, restoring sources: [String], elevated: [String] = []) {
+    public convenience init(dataRoot: URL, restoring sources: [String], elevated: [String] = [],
+                            grants: [String: String] = [:]) {
         self.init()
         let named = sources.contains { $0.hasPrefix("peer:") }
         let principals = Array(Set(sources.compactMap { source -> String? in
@@ -25,7 +27,7 @@ public final class PeerDataTaint: Sendable {
             return named ? nil : "another agent"
         })).sorted()
         state.withLock { $0.sources = principals }
-        for peer in elevated { elevate(dataRoot: dataRoot, peer: peer) }
+        for peer in elevated { elevate(dataRoot: dataRoot, peer: peer, card: grants[peer]) }
     }
 
     public static func carried(turn: Turn, surface: String = "") -> (sources: [String], elevated: [String]) {
@@ -42,8 +44,15 @@ public final class PeerDataTaint: Sendable {
 
     public static func carriedRecord(turn: Turn, surface: String = "") -> JSONValue {
         let steer = carried(turn: turn, surface: surface)
-        return .object(["sources": .array(steer.sources.map(JSONValue.string)),
-                        "elevated": .array(steer.elevated.map(JSONValue.string))])
+        var record: [String: JSONValue] = ["sources": .array(steer.sources.map(JSONValue.string)),
+                                           "elevated": .array(steer.elevated.map(JSONValue.string))]
+        let grants = turn.peerSteering?.grants ?? [:]
+        if !grants.isEmpty { record["grants"] = .object(grants.mapValues(JSONValue.string)) }
+        return .object(record)
+    }
+
+    public static func grants(in record: JSONValue?) -> [String: String] {
+        record?.objectValue?["grants"]?.objectValue?.compactMapValues(\.stringValue) ?? [:]
     }
 
     public static let unrecorded = "an agent (this card predates its record of who steered it)"
@@ -67,11 +76,13 @@ public final class PeerDataTaint: Sendable {
         return try (list("sources"), list("elevated"))
     }
 
-    public func elevate(dataRoot: URL, peer: String) {
+    public func elevate(dataRoot: URL, peer: String, card: String? = nil) {
         let name = Self.principal(dataRoot, peer.trimmingCharacters(in: .whitespacesAndNewlines))
         guard Self.steers(name) else { return }
         state.withLock { state in
-            if !state.taskElevationsSealed, !state.elevated.contains(name) { state.elevated.append(name) }
+            guard !state.taskElevationsSealed, !state.elevated.contains(name) else { return }
+            state.elevated.append(name)
+            state.grants[name] = card
         }
     }
 
@@ -228,6 +239,20 @@ public final class PeerDataTaint: Sendable {
 
     public var elevatedSources: [String] {
         state.withLock { $0.elevated }
+    }
+
+    public var grants: [String: String] {
+        state.withLock { $0.grants }
+    }
+
+    package func withoutElevation() -> PeerDataTaint {
+        let asked = PeerDataTaint(), sources = checkpointSources, line = lastLine
+        asked.state.withLock { $0.sources = sources; $0.line = line }
+        return asked
+    }
+
+    package func grantingCard(trust: TrustRead) -> String? {
+        state.withLock { state in state.elevated.last { !trust.ownerTrusts($0) && state.grants[$0] != nil }.flatMap { state.grants[$0] } }
     }
 
     private var unansweredEffectSources: [String] {

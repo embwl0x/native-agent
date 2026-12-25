@@ -53,7 +53,7 @@ extension MacControl {
     ) throws -> MacAXActTarget? {
         guard let identity = snapshot.windowIdentity,
               !PersonOnlyWindows.isOwnProcess(identity.pid),
-              accessibilitySource(context: context).frontmostApp()?.processIdentifier == identity.pid,
+              actingPID(context: context) == identity.pid,
               let label = mark.label, !label.isEmpty,
               ["title", "value", "descendant_text"].contains(mark.labelSource)
         else { return nil }
@@ -118,23 +118,33 @@ extension MacControl {
         if let refusal = injectionPreconditions(action: "keystroke", requiresSink: true, context: context) {
             return refusal
         }
-        if let refusal = MacActClosedLoop.secureInputRefusal(
-            active: eventSink.secureKeyboardEntryActive
-        ) {
-            return injectionRefusal(
-                action: "keystroke",
-                error: refusal.reason,
-                extra: ["note": .string(refusal.note), "key_events": .int(0)]
-            )
-        }
         guard !Task.isCancelled, !context.expired else { return keystrokeStopped(context: context) }
         await MacActSerial.shared.ownInputs(context.driver)
+        guard let text else { return await sendKeystroke(nil, chords: chords, body: body, started: started, turn: turn, context: context) }
+        let typed: MacControlResult
+        if context.seat == nil, let pid = actingPID(context: context), !PersonOnlyWindows.isOwnProcess(pid) {
+            typed = await seated(on: pid, named: false, action: "keystroke", turn: turn, context: context) {
+                await sendKeystroke(text, chords: [], body: body, started: started, turn: turn, context: $0)
+            }
+        } else {
+            typed = await sendKeystroke(text, chords: [], body: body, started: started, turn: turn, context: context)
+        }
+        guard typed.ok, !chords.isEmpty else { return typed }
+        let pressed = await sendKeystroke(nil, chords: chords, body: body, started: started, turn: turn, context: context)
+        let sent = typed.output.objectValue ?? [:]
+        let keys = (sent["key_events"]?.integerValue ?? 0) + (pressed.output.objectValue?["key_events"]?.integerValue ?? 0)
+        return pressed.recording(["text_characters": sent["text_characters"] ?? .null, "key_events": .int(keys)]
+            .merging(pressed.ok ? [:] : ["effects": .string("unknown")]) { _, new in new })
+    }
 
+    private func sendKeystroke(
+        _ text: String?, chords: [MacKeyChord], body: [String: JSONValue], started: Date, turn: Turn, context: MacOperationContext
+    ) async -> MacControlResult {
         let plan = text.map { MacHandRepertoire.type(text: $0) } ?? []
-        let pid = context.requiredFrontPid ?? accessibilitySource(context: context).frontmostApp()?.processIdentifier
-        let held = await MacBodyNerve.holding(pid: pid, turn: turn, context: context, expect: .hidInput) {
-            await executeHand(plan + chords.flatMap(MacHandRepertoire.chord), action: "keystroke", body: body, turn: turn,
-                context: context.with(\.requiredFrontPid, pid))
+        let held = await MacBodyNerve.holding(pid: actingPID(context: context), turn: turn, context: context, expect: .hidInput) {
+            await context.keyed {
+                await executeHand(plan + chords.flatMap(MacHandRepertoire.chord), action: "keystroke", body: body, turn: turn, context: context)
+            }
         }
         let execution = held.value
         await screenViewStore.invalidate()
@@ -167,6 +177,12 @@ extension MacControl {
         switch planClick(body) {
         case .refused(let refusal): return refusal
         case .ready(let plan, let button, let describe):
+            let chrome = plan.contains { step in
+                step.pointerEvent.map { SystemMacVisualObstructionProbe.onSystemChrome(x: $0.x, y: $0.y) } == true
+            }
+            if context.seat == nil, !chrome, let pid = handTargetPID(plan, context: context), !PersonOnlyWindows.isOwnProcess(pid) {
+                return await seated(on: pid, named: false, action: "click", turn: turn, context: context) { await handleClick(body, turn: turn, context: $0) }
+            }
             let pid = handTargetPID(plan, context: context)
             let held = await MacBodyNerve.holding(nil, pid: pid, turn: turn, context: context, expect: .hidInput) {
                 await executeClick(plan, button: button, description: describe, body: body,
@@ -289,19 +305,21 @@ extension MacControl {
 
     func handleAXAct(_ body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacControlResult {
         let started = now()
-        var markedTarget: MacScreenViewMark?
-        var markedSnapshot: MacScreenViewSnapshot?
+        if let docked = body["dock"].flatMap(MacImageCapture.Docked.init), let action = body["action"]?.stringValue {
+            if let refusal = injectionPreconditions(action: "ax_act", requiresSink: false, context: context) { return refusal }
+            if let refusal = await attentionActionRefusal(action: "ax_act", body: body, turn: turn, context: context) { return refusal }
+            return await handleDocked(docked, action: action, turn: turn, context: context)
+        }
+        let mark: MacScreenViewMark, snapshot: MacScreenViewSnapshot
         switch await resolveMarkReference(action: "ax_act", body: body) {
         case .refused(let refusal): return refusal
-        case .resolved(let hit, let snapshot):
-            markedTarget = hit
-            markedSnapshot = snapshot
-        case .absent: break
-        }
-        guard let mark = markedTarget, let snapshot = markedSnapshot else {
+        case .resolved(let hit, let view):
+            mark = hit
+            snapshot = view
+        case .absent:
             return injectionRefusal(
                 action: "ax_act",
-                error: "missing required field: mark+view (set by mac.act from its own look; not an agent argument)",
+                error: "missing required field: mark+view, or dock (set by mac.act; not an agent argument)",
                 status: 400
             )
         }
@@ -319,7 +337,7 @@ extension MacControl {
         if let refusal = await attentionActionRefusal(action: "ax_act", body: body, turn: turn, context: context) {
             return refusal
         }
-        if PersonOnlyWindows.isOwnProcess(accessibilitySource(context: context).frontmostApp()?.processIdentifier) {
+        if PersonOnlyWindows.isOwnProcess(actingPID(context: context)) {
             return injectionRefusal(
                 action: "ax_act",
                 error: Self.selfInspectionError,
@@ -340,18 +358,20 @@ extension MacControl {
         }
         let pathJSON = JSONValue.array(path.map { .int(Int64($0)) })
         let held = await MacBodyNerve.holding(snapshot.windowIdentity, turn: turn, context: context, expect: .elementOrSurface) {
-            await MacAccessibilityActuator.act(source: accessibilityActSource(context: context), target: target,
+            let source = accessibilityActSource(context: context)
+            let result = MacAccessibilityActuator.act(source: source, target: target,
                 action: requestedAction, value: value, turn: turn, context: context)
+            return (result, source.reread(target, context: context))
         }
-        let result = held.value
+        let (result, postState) = held.value
         await screenViewStore.invalidate()
         if result.ok, requestedAction == "AXPress" || value != nil {
             context.sentInput?.record(value == nil ? "click" : "type", at: "mark \(mark.mark)", text: value, label: mark.label,
-                secret: mark.secret || mark.valueRedaction != nil || mark.labelRedaction != nil, enclosing: mark.enclosingCaption)
+                secret: mark.secret || mark.valueRedaction != nil || mark.labelRedaction != nil, caption: mark.caption)
         }
-        let redactValue = (value?.isEmpty == false) || markedTarget?.secret == true
-            || markedTarget?.valueRedaction != nil
-            || (markedTarget?.labelSource == "value" && markedTarget?.labelRedaction != nil)
+        let redactValue = (value?.isEmpty == false) || mark.secret
+            || mark.valueRedaction != nil
+            || (mark.labelSource == "value" && mark.labelRedaction != nil)
         func elementReceipt(_ target: MacAXActTarget, postState: Bool = false) -> JSONValue {
             guard case .object(var object) = target.toJSON(redactingValue: redactValue || postState) else {
                 return .null
@@ -359,19 +379,19 @@ extension MacControl {
             if let title = target.title {
                 if postState {
                     object["title"] = MacInjectionResultRedaction.redactedSecret(title)
-                } else if let redaction = markedTarget?.labelRedaction {
-                    object["title"] = title == markedTarget?.label
+                } else if let redaction = mark.labelRedaction {
+                    object["title"] = title == mark.label
                         ? redaction : MacInjectionResultRedaction.redactedSecret(title)
                 }
             }
-            if !postState, target.value == markedTarget?.value,
-               let redaction = markedTarget?.valueRedaction {
+            if !postState, target.value == mark.value,
+               let redaction = mark.valueRedaction {
                 object["value"] = redaction
             }
             return MacScreenViewTextRedaction.redactedElementJSON(
                 .object(object),
-                under: markedTarget?.label,
-                enclosing: markedTarget?.enclosingCaption ?? .none
+                under: mark.label,
+                caption: mark.caption
             )
         }
         var output: [String: JSONValue] = [
@@ -381,8 +401,8 @@ extension MacControl {
             "requested_action": .string(result.requestedAction),
             "outcome": .string(result.outcome.rawValue),
             "path": pathJSON,
-            "element": elementReceipt(result.target),
-            "post_state": result.postState.map {
+            "element": elementReceipt(target),
+            "post_state": postState.map {
                 elementReceipt($0, postState: true)
             } ?? .null,
             "verified": .bool(false),
@@ -390,10 +410,8 @@ extension MacControl {
         ]
         output.merge(held.receipt) { _, new in new }
         output.merge(result.outcome.receipt) { _, new in new }
-        if let markedTarget {
-            output["targeted_by"] = .string("mark")
-            output["mark"] = .int(Int64(markedTarget.mark))
-        }
+        output["targeted_by"] = .string("mark")
+        output["mark"] = .int(Int64(mark.mark))
         if let error = result.error { output["error"] = .string(error) }
         return MacControlResult(
             ok: result.ok,

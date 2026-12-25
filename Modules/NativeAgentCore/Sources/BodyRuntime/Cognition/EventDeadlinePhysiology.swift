@@ -86,6 +86,7 @@ public enum EventDeadlinePhysiology {
         label: String = "",
         notificationReceived: @escaping @Sendable (Notification.Name) -> Void = { _ in },
         notificationsArmed: @escaping @Sendable () -> Void = {},
+        armed: (@MainActor @Sendable () async -> Void)? = nil,
         refresh: @escaping @MainActor @Sendable () async -> Void
     ) async {
         let observation = await readEvents(paths: paths, stores: stores, notifications: notifications,
@@ -98,7 +99,7 @@ public enum EventDeadlinePhysiology {
             }
             await refresh()
         }
-        await refresh()
+        await (armed ?? refresh)()
         guard !Task.isCancelled else {
             await debouncer.cancel()
             await observation.cancel()
@@ -117,6 +118,7 @@ public enum EventDeadlinePhysiology {
 
     public struct ReadEvents: Sendable {
         public let stream: AsyncStream<String>
+        let reconcile: @Sendable () async -> Void
         public let cancel: @Sendable () async -> Void
     }
 
@@ -147,7 +149,7 @@ public enum EventDeadlinePhysiology {
             Task { await files.cancel() }
         }
         await files.start()
-        return ReadEvents(stream: pair.stream, cancel: {
+        return ReadEvents(stream: pair.stream, reconcile: { await files.receive() }, cancel: {
             bus?.cancel()
             tokens.forEach { $0.cancel() }
             await files.cancel()

@@ -2,6 +2,7 @@ import MacNerves
 import MindCore
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 import DeskCore
 import SenseCore
@@ -78,7 +79,7 @@ extension NativeCognitionRuntime {
         guard facing else { return result }
 
         for row in settled {
-            await announceHorizonResolution(row, at: at)
+            await announceHorizonResolution(row)
         }
 
         var unrecorded: [OrganismPrediction] = []
@@ -103,9 +104,9 @@ extension NativeCognitionRuntime {
             metadata: metadata,
             persistSynchronously: false
         )
-        if let after = await organismKernel.exportPersistentState()?.predictionLedger,
-           OrganismHorizonRegister.settled(in: after).contains(where: { !unrecorded.contains($0) }) {
-            sourceWakes.horizonDirty = true
+        if let after = await organismKernel.exportPersistentState()?.predictionLedger {
+            if OrganismHorizonRegister.settled(in: after).contains(where: { !unrecorded.contains($0) }) { sourceWakes.horizonDirty = true }
+            if after == before, incomplete.isEmpty, settled.isEmpty { result.outcome = "nothing" }
         }
         return result
     }
@@ -115,9 +116,9 @@ extension NativeCognitionRuntime {
     }
 
 
-    private func announceHorizonResolution(_ row: OrganismPrediction, at date: Date) async {
-        guard let horizon = row.horizon,
-              let label = OrganismHorizonRegister.displayLabel(for: row, at: date) else { return }
+    private func announceHorizonResolution(_ row: OrganismPrediction) async {
+        guard let horizon = row.horizon, !horizon.label.isEmpty else { return }
+        let label = horizon.label
         let phase: String
         let summary: String
         let feltValence: Double
@@ -184,7 +185,7 @@ extension NativeCognitionRuntime {
 
     struct HorizonSourceReading: Sendable {
         let kind: OrganismHorizonSourceKind
-        let rows: [(token: String, dueAt: Date)]
+        let rows: [String]
         let complete: Bool
 
         static func unavailable(_ kind: OrganismHorizonSourceKind) -> HorizonSourceReading {
@@ -207,22 +208,11 @@ extension NativeCognitionRuntime {
         var completeKinds = readings.filter(\.complete).map(\.kind.rawValue)
         if peer.jobs != nil { completeKinds.append(OrganismHorizonSourceKind.peerReply.rawValue) }
         return (
-            readings.flatMap { $0.rows.map(\.token) },
+            readings.flatMap(\.rows),
             completeKinds.sorted(),
             peer.jobs,
             peer.waitCount
         )
-    }
-
-    private func horizonDue(natural: Date, at now: Date) -> Date? {
-        let width = OrganismHorizonRegister.maximumHorizon
-        for boundary in [natural.addingTimeInterval(-width), natural, Self.afterInclusiveBoundary(natural.addingTimeInterval(width))] where boundary > now {
-            sourceWakes.horizonNextAt = min(sourceWakes.horizonNextAt ?? boundary, boundary)
-        }
-        guard abs(natural.timeIntervalSince(now)) <= OrganismHorizonRegister.maximumHorizon else {
-            return nil
-        }
-        return natural
     }
 
     private func token(
@@ -231,17 +221,14 @@ extension NativeCognitionRuntime {
         natural: Date,
         at now: Date,
         concern: String? = nil
-    ) -> (token: String, dueAt: Date)? {
-        guard let due = horizonDue(natural: natural, at: now) else { return nil }
-        return (
-            OrganismHorizonRegister.encodeSource(
-                sourceKind: kind,
-                label: label,
-                valence: Self.horizonValenceGuess(for: kind),
-                dueAt: due,
-                concern: concern
-            ),
-            due
+    ) -> String? {
+        let width = OrganismHorizonRegister.maximumHorizon
+        for boundary in [natural.addingTimeInterval(-width), natural, Self.afterInclusiveBoundary(natural.addingTimeInterval(width))] where boundary > now {
+            sourceWakes.horizonNextAt = min(sourceWakes.horizonNextAt ?? boundary, boundary)
+        }
+        guard abs(natural.timeIntervalSince(now)) <= width else { return nil }
+        return OrganismHorizonRegister.encodeSource(
+            sourceKind: kind, label: label, valence: Self.horizonValenceGuess(for: kind), dueAt: natural, concern: concern
         )
     }
 
@@ -255,43 +242,26 @@ extension NativeCognitionRuntime {
         )
     }
 
-    private func datedMemorySources(at now: Date) async -> (rows: [(token: String, dueAt: Date)], complete: Bool) {
-        guard let dates = try? await MemoryStore.resolvedStorage(dataRoot: dataRoot).activeMemoryDueDates() else {
+    private func datedMemorySources(at now: Date) async -> (rows: [String], complete: Bool) {
+        guard let plans = try? await MemoryStore.resolvedStorage(dataRoot: dataRoot).standingPlans(at: now) else {
             return ([], false)
         }
-        var seen: Set<String> = []
-        var out: [(token: String, dueAt: Date)] = []
-        for due in dates {
-            guard let token = token(.statedPlan, label: "", natural: due, at: now) else { continue }
-            guard seen.insert(OrganismHorizonRegister.rowID(
-                sourceKind: .statedPlan, label: "", dueAt: due
-            )).inserted else { continue }
-            out.append(token)
-        }
-        return (out, true)
+        return (plans.compactMap { plan in
+            guard let due = plan.due else { return nil }
+            return token(.statedPlan, label: plan.words, natural: due.at, at: now)
+        }, true)
     }
 
-    private func deskDeferralSources(at now: Date) async -> (rows: [(token: String, dueAt: Date)], complete: Bool) {
+    private func deskDeferralSources(at now: Date) async -> (rows: [String], complete: Bool) {
         guard let state = try? await DeskStore(dataRoot: dataRoot).liveState() else {
             return ([], false)
         }
-        var seen: Set<String> = []
-        var out: [(token: String, dueAt: Date)] = []
-        for item in state.items {
-            guard item.status != .done, item.status != .canceled else { continue }
-            guard let raw = item.deferUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !raw.isEmpty,
-                  let until = DeskSequencing.parseDeferStamp(raw),
-                  until > now else { continue }
-            guard let token = token(.statedPlan, label: item.title, natural: until, at: now) else {
-                continue
-            }
-            guard seen.insert(OrganismHorizonRegister.rowID(
-                sourceKind: .statedPlan, label: item.title, dueAt: until
-            )).inserted else { continue }
-            out.append(token)
-        }
-        return (out, true)
+        return (state.items.compactMap { item in
+            guard !item.status.isTerminal,
+                  let raw = item.deferUntil?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty, let until = DeskSequencing.parseDeferStamp(raw), until > now else { return nil }
+            return token(.statedPlan, label: item.title, natural: until, at: now)
+        }, true)
     }
 
     private func stagedApprovalSources(at now: Date) async -> HorizonSourceReading {
@@ -299,7 +269,7 @@ extension NativeCognitionRuntime {
         guard let pending = try? await inbox.list(filter: .pending) else {
             return .unavailable(.stagedApproval)
         }
-        var out: [(token: String, dueAt: Date)] = []
+        var out: [String] = []
         for record in pending {
             guard let created = DeskClock.parseISO(record.createdAt) else { continue }
             let concern = record.action == CognitiveSubstrate.careLifeApprovalAction

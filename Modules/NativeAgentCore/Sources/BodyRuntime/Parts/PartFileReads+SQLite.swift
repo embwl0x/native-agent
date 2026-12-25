@@ -7,21 +7,17 @@ import struct NativeAgentShared.ModuleLog
 // Blueprint: | `PartFileReads+SQLite.swift` | Bounded query over a live WAL read or a private snapshot |
 
 extension PartFileReads {
-    static let queryRows = 1...1000
-
-    static func query(_ url: URL, _ arguments: [String: JSONValue]) throws -> JSONValue {
+    static func query(_ url: URL, _ arguments: [String: JSONValue], room: Int = .max) throws -> JSONValue {
         guard Set(arguments.keys).isSubset(of: ["path", "sql", "params", "limit"]), case .string(let sql)? = arguments["sql"], !sql.isEmpty,
               !sql.utf8.contains(0) else {
             throw SenseFailure(code: "bad_input", message: "files.query takes {path, sql, params?, limit?}.")
         }
-        func bounded(_ key: String, _ range: ClosedRange<Int>, _ fallback: Int) throws -> Int {
-            guard let given = arguments[key] else { return fallback }
-            guard case .int(let value) = given, range.contains(Int(value)) else {
-                throw SenseFailure(code: "bad_input", message: "\(key) is a whole number from \(range.lowerBound) through \(range.upperBound).")
-            }
-            return Int(value)
+        let limit: Int
+        switch arguments["limit"] {
+        case nil: limit = .max
+        case .int(let value)? where value >= 1: limit = Int(value)
+        default: throw SenseFailure(code: "bad_input", message: "limit is a whole number of 1 or more; leave it out for every row.")
         }
-        let limit = try bounded("limit", queryRows, 200)
         let params: [JSONValue] = if case .array(let list)? = arguments["params"] { list } else if arguments["params"] == nil { [] } else {
             throw SenseFailure(code: "bad_input", message: "params is a list of strings, numbers, Booleans or nulls.")
         }
@@ -57,7 +53,7 @@ extension PartFileReads {
                 }
             }
             let columns = (0..<(unsafe sqlite3_column_count(statement))).map { JSONValue.string(unsafe String(cString: sqlite3_column_name(statement, $0))) }
-            var rows: [JSONValue] = [], truncated = false
+            var rows: [JSONValue] = [], spent = 0, truncated = false
             while true {
                 let step = unsafe sqlite3_step(statement)
                 if step == SQLITE_DONE { break }
@@ -66,7 +62,10 @@ extension PartFileReads {
                     throw SenseFailure(code: "sqlite_error", message: "The query failed: \(unsafe String(cString: sqlite3_errmsg(db))). Nothing more was read.")
                 }
                 guard rows.count < limit else { truncated = true; break }
-                rows.append(.array((0..<Int32(columns.count)).map { unsafe cell(statement, $0) }))
+                let row = JSONValue.array((0..<Int32(columns.count)).map { unsafe cell(statement, $0) })
+                spent += try row.serializedData(pretty: false).count + 1
+                guard spent <= room || rows.isEmpty else { truncated = true; break }
+                rows.append(row)
             }
             return ["columns": .array(columns), "rows": .array(rows), "count": .int(Int64(rows.count)), "truncated": .bool(truncated),
                     "has_more": .bool(truncated),

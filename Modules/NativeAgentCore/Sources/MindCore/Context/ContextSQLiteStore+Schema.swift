@@ -1,9 +1,11 @@
 import Foundation
 import GRDB
 import PersistenceCore
-// Blueprint: | `ContextSQLiteStore+Schema.swift` | checked current Context schema and fresh creation |
+// Blueprint: | `ContextSQLiteStore+Schema.swift` | checked current Context schema, fresh creation and the stamps of what each owner's sources were made from |
 
 extension ContextSQLiteStore {
+    private static let madeFromSQL = "CREATE TABLE IF NOT EXISTS context_made_from (owner TEXT PRIMARY KEY NOT NULL, stamp TEXT NOT NULL)"
+
     static func openCurrentSchema(_ pool: DatabasePool) throws {
         try pool.write { db in
             let columns: [String: Set<String>] = [
@@ -31,6 +33,7 @@ extension ContextSQLiteStore {
                             """)
                     }
                 }
+                try db.execute(sql: madeFromSQL)
                 return
             }
             let tables = try String.fetchAll(db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
@@ -81,6 +84,7 @@ extension ContextSQLiteStore {
                     created_at REAL NOT NULL, session_id TEXT, history_message_fingerprint TEXT
                 );
                 CREATE INDEX idx_context_feedback_events_sequence ON context_feedback_events(sequence);
+                \(madeFromSQL);
                 """)
         }
     }

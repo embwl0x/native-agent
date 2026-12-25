@@ -1,6 +1,6 @@
 import Foundation
 import Synchronization
-// Blueprint: | `NativeTimestampFormat.swift` | Per-thread wire timestamp formats and Foundation parsers; explicit precision, UTC suffixes and calendar-day zones |
+// Blueprint: | `NativeTimestampFormat.swift` | Per-thread wire timestamp formats; the ISO instants the app and its services write are read digit by digit to the millisecond, and any other form by Foundation; explicit precision, UTC suffixes and calendar-day zones |
 
 public enum NativeTimestampFormat {
     private final class Formats {
@@ -34,17 +34,17 @@ public enum NativeTimestampFormat {
             formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'+00:00'"
             return formatter
         }()
-        lazy var compactUTC: DateFormatter = {
+        lazy var localISO = ISO8601DateFormatter()
+        lazy var compact: DateFormatter = {
             let formatter = DateFormatter()
+            formatter.calendar = Calendar(identifier: .gregorian)
             formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(identifier: "UTC")
             formatter.dateFormat = "yyyyMMdd'T'HHmmss"
             return formatter
         }()
     }
 
     private static let formatsKey = "NativeTimestampFormat.formats"
-    private static let fractionalFirstDates = Mutex<[String: Date?]>([:])
     private static let calendarDays = Mutex<[String: Date?]>([:])
     private static let instantOrDayPattern = try! NSRegularExpression(
         pattern: #"\A[0-9]{4}-[0-9]{2}-[0-9]{2}(?:T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2}))?\z"#)
@@ -137,12 +137,30 @@ public enum NativeTimestampFormat {
     }
 
     public static func parseISO8601(_ text: String) -> Date? {
-        zulu(text, fractional: false) ?? zulu(text, fractional: true)
-            ?? formats.plainISO.date(from: text) ?? formats.fractionalISO.date(from: text)
+        digits(text)?.date ?? formats.plainISO.date(from: text) ?? formats.fractionalISO.date(from: text)
     }
 
     public static func parsePlainISO8601(_ text: String) -> Date? {
-        zulu(text, fractional: false) ?? formats.plainISO.date(from: text)
+        guard let read = digits(text) else { return formats.plainISO.date(from: text) }
+        return read.isFractional ? nil : read.date
+    }
+
+    public static func parseISO8601(_ text: String, assuming timeZone: TimeZone) -> Date? {
+        if let date = parseISO8601(text) { return date }
+        let formatter = formats.localISO
+        formatter.timeZone = timeZone
+        let local = ISO8601DateFormatter.Options.withInternetDateTime.subtracting(.withTimeZone)
+        for options in [local, local.union(.withFractionalSeconds)] {
+            formatter.formatOptions = options
+            if let date = formatter.date(from: text) { return date }
+        }
+        return nil
+    }
+
+    public static func zoned(_ date: Date, in timeZone: TimeZone) -> String {
+        let formatter = formats.zonedISO
+        if formatter.timeZone != timeZone { formatter.timeZone = timeZone }
+        return formatter.string(from: date)
     }
 
     public static func localInstant(_ text: String, in timeZone: TimeZone) -> String {
@@ -153,17 +171,15 @@ public enum NativeTimestampFormat {
     private static func renderInstant(_ text: String, in timeZone: TimeZone) -> String {
         guard let parts = text.wholeMatch(of: #/([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?(Z|[+-][0-9]{2}:?[0-9]{2})/#),
               let second = parsePlainISO8601("\(parts.1)\(parts.3)") else { return text }
-        let formatter = formats.zonedISO
-        if formatter.timeZone != timeZone { formatter.timeZone = timeZone }
-        let rendered = formatter.string(from: second)
+        let rendered = zoned(second, in: timeZone)
         guard let fraction = parts.2 else { return rendered }
         let offset = rendered.index(rendered.endIndex, offsetBy: rendered.hasSuffix("Z") ? -1 : -6)
         return "\(rendered[..<offset])\(fraction)\(rendered[offset...])"
     }
 
-    private static func zulu(_ text: String, fractional: Bool) -> Date? {
+    private static func digits(_ text: String) -> (date: Date, isFractional: Bool)? {
         var text = text
-        return text.withUTF8 { bytes -> Date? in
+        return text.withUTF8 { bytes -> (date: Date, isFractional: Bool)? in
             func number(_ at: Int, _ count: Int) -> Int? {
                 var value = 0
                 for index in at..<(at + count) {
@@ -173,16 +189,28 @@ public enum NativeTimestampFormat {
                 }
                 return value
             }
-            guard bytes.count == (fractional ? 24 : 20), bytes[4] == 45, bytes[7] == 45, bytes[10] == 84, bytes[13] == 58, bytes[16] == 58,
-                  bytes[bytes.count - 1] == 90,
+            guard (20...35).contains(bytes.count), bytes[4] == 45, bytes[7] == 45, bytes[10] == 84, bytes[13] == 58, bytes[16] == 58,
                   let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
                   let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2) else { return nil }
-            var milliseconds = 0
-            if fractional {
-                guard bytes[19] == 46, let fraction = number(20, 3) else { return nil }
-                milliseconds = fraction
+            var zone = 19, milliseconds = 0
+            if bytes[zone] == 46 {
+                zone += 1
+                var scale = 100
+                while zone < bytes.count, let digit = number(zone, 1) {
+                    milliseconds += digit * scale
+                    scale /= 10
+                    zone += 1
+                }
+                guard (21...29).contains(zone) else { return nil }
             }
-            guard year >= 1970, year <= 2199, month >= 1, month <= 12, hour <= 23, minute <= 59, second <= 59 else { return nil }
+            var offset = 0
+            if bytes.count == zone + 6, bytes[zone] == 43 || bytes[zone] == 45, bytes[zone + 3] == 58 {
+                guard let hours = number(zone + 1, 2), let minutes = number(zone + 4, 2), hours <= 14, minutes <= 59 else { return nil }
+                offset = (hours * 3_600 + minutes * 60) * (bytes[zone] == 43 ? 1 : -1)
+            } else {
+                guard bytes.count == zone + 1, bytes[zone] == 90 else { return nil }
+            }
+            guard year >= 1971, year <= 2199, month >= 1, month <= 12, hour <= 23, minute <= 59, second <= 59 else { return nil }
             let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
             let daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
             guard day >= 1, day <= daysInMonth else { return nil }
@@ -191,16 +219,23 @@ public enum NativeTimestampFormat {
             let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
             let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
             let days = era * 146_097 + dayOfEra - 719_468
-            let total = (days * 86_400 + hour * 3_600 + minute * 60 + second) * 1_000 + milliseconds
-            return Date(timeIntervalSinceReferenceDate: Double(total) / 1_000.0 - 978_307_200.0)
+            let total = (days * 86_400 + hour * 3_600 + minute * 60 + second - offset) * 1_000 + milliseconds
+            return (Date(timeIntervalSinceReferenceDate: Double(total) / 1_000.0 - 978_307_200.0), zone > 19)
         }
     }
+
     public static func plainZulu(_ date: Date) -> String {
         formats.plainISO.string(from: date)
     }
 
     public static func compactUTC(_ date: Date) -> String {
-        formats.compactUTC.string(from: date)
+        compact(date, in: .gmt)
+    }
+
+    public static func compact(_ date: Date, in timeZone: TimeZone) -> String {
+        let formatter = formats.compact
+        formatter.timeZone = timeZone
+        return formatter.string(from: date)
     }
 
     public static func basicZulu(_ date: Date) -> String {
@@ -215,14 +250,7 @@ public enum NativeTimestampFormat {
     }
 
     public static func parseISO8601FractionalFirst(_ text: String) -> Date? {
-        if let known = fractionalFirstDates.withLock({ $0[text] }) { return known }
-        let date = zulu(text, fractional: true) ?? zulu(text, fractional: false)
-            ?? formats.fractionalISO.date(from: text) ?? formats.plainISO.date(from: text)
-        fractionalFirstDates.withLock { dates in
-            if dates.count >= 4_096 { dates.removeAll(keepingCapacity: true) }
-            dates.updateValue(date, forKey: text)
-        }
-        return date
+        digits(text)?.date ?? formats.fractionalISO.date(from: text) ?? formats.plainISO.date(from: text)
     }
 
     public static func parseOptionalISO8601FractionalFirst(_ text: String?) -> Date? {

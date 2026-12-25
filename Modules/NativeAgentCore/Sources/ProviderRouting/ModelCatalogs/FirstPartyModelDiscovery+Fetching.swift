@@ -40,11 +40,10 @@ extension FirstPartyModelDiscovery {
             declared.firstIndex(of: id.lowercased()) ?? declared.firstIndex { sameModel($0, id) } ?? declared.count
         }
         var seen: Set<String> = []
-        let ordered = stated.filter { seen.insert($0.id.lowercased()).inserted }.enumerated().sorted { lhs, rhs in
-            let left = rank(lhs.element.id)
-            let right = rank(rhs.element.id)
-            return left != right ? left < right : lhs.offset < rhs.offset
-        }.map { $0.element }
+        let ordered = stated.filter { seen.insert($0.id.lowercased()).inserted }
+            .map { (model: $0, rank: rank($0.id)) }
+            .sorted { $0.rank < $1.rank }
+            .map { $0.model }
         let descriptors = ordered.map { resolve($0, route: route) }
         var extras: [String: [String: JSONValue]] = [:]
         for (stated, descriptor) in zip(ordered, descriptors) where extras[descriptor.id] == nil {
@@ -64,8 +63,8 @@ extension FirstPartyModelDiscovery {
             if route == "anthropic_oauth_direct", http.statusCode == 401 || http.statusCode == 403 {
                 throw ModelListFailure("your Claude sign-in is not allowed to list models (HTTP \(http.statusCode))")
             }
-            if route == "deepseek", http.statusCode == 402 {
-                throw ModelListFailure("insufficient DeepSeek balance (HTTP 402)")
+            if case .apiKey = ProviderRouter.connectionProbe(route, authMode: nil) {
+                throw ModelListFailure(ProviderFailure.modelListIssue(http.statusCode, data: data, provider: route))
             }
             throw ModelListFailure("it answered HTTP \(http.statusCode)")
         }

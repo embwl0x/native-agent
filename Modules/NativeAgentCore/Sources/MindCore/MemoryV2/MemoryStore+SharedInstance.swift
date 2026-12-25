@@ -39,29 +39,6 @@ extension MemoryStore {
         return try MemoryStorage(dataRoot: dataRoot.standardizedFileURL)
     }
 
-    public func bindUserMDGenerator(dataRoot: URL) async -> UserMDGenerator? {
-        guard !memoryProjectionsStopped else { return nil }
-        if let canonicalDataRoot,
-           Self.canonicalRootIdentity(canonicalDataRoot) != Self.canonicalRootIdentity(dataRoot) { return nil }
-        userProjectionBinding = dataRoot
-        do { try await ensureCanonicalAttachment() }
-        catch { emitDiagnostic("[MemoryV2] USER projection attachment failed: \(error)"); return nil }
-        guard let underlying = storage else { return nil }
-        guard !memoryProjectionsStopped else { return nil }
-        let storagePath = underlying.path
-        let storageDataRoot = storagePath
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        guard Self.canonicalRootIdentity(storageDataRoot)
-            == Self.canonicalRootIdentity(dataRoot) else {
-            return nil
-        }
-        let generator = UserMDGenerator(storage: underlying, dataRoot: dataRoot)
-        await underlying.attachUserMDGenerator(generator)
-        guard !memoryProjectionsStopped else { return nil }
-        return generator
-    }
-
     public func shutdownProjections() async {
         memoryProjectionsStopped = true
         if let storage { await storage.shutdownProjections() }
@@ -92,18 +69,16 @@ extension MemoryStore {
         return try await underlying.memory(id: id).map(MemoryRecord.init(stored:))
     }
 
-    public func userPromptCore(surface: String, preview: Bool = false) async throws -> [String] {
+    public func userPromptCore(surface: String, preview: Bool = false) async throws -> UserPicture {
         try await ensureCanonicalAttachment(preview: preview)
         guard let underlying = storage else { throw MemoryV2Error.storageUnavailable }
-        return try await underlying.userPromptCore(surface: surface, rehearsing: false).facts
+        return try await underlying.userPromptCore(surface: surface)
     }
 
-    public func userPromptCoreTimed(surface: String, rehearsing: Bool = false) async throws -> (facts: [String], established: Bool, workNanoseconds: UInt64) {
+    public func userPromptCoreTimed(surface: String) async throws -> (facts: UserPicture, workNanoseconds: UInt64) {
         let entered = DispatchTime.now().uptimeNanoseconds
-        if !rehearsing { try await ensureCanonicalAttachment() }
-        guard let underlying = storage else { throw MemoryV2Error.storageUnavailable }
-        let core = try await underlying.userPromptCore(surface: surface, rehearsing: rehearsing)
-        return (core.facts, core.established, DispatchTime.now().uptimeNanoseconds &- entered)
+        let facts = try await userPromptCore(surface: surface)
+        return (facts, DispatchTime.now().uptimeNanoseconds &- entered)
     }
 
     public static let shared = MemoryStore(canonicalDataRoot: PersistenceCore.defaultDataRoot())
@@ -116,9 +91,10 @@ extension MemoryStore {
         }
         guard storage == nil, let dataRoot = canonicalDataRoot else { return }
         do {
-            let (storage, ready) = try Self.sharedBackingStore(dataRoot: dataRoot, userProjectionBinding: userProjectionBinding,
+            let (storage, ready) = try Self.sharedBackingStore(dataRoot: dataRoot,
                                                             projectionsEnabled: !memoryProjectionsStopped)
             self.storage = storage
+            if let embedder { watchContent(of: storage, with: embedder) }
             canonicalAttachmentReady = ready
             Self.sharedOpenFailureSlot.withLock { $0 = nil }
             await ready.value
@@ -143,7 +119,6 @@ extension MemoryStore {
 
     private static func sharedBackingStore(
         dataRoot: URL,
-        userProjectionBinding: URL?,
         projectionsEnabled: Bool
     ) throws -> (MemoryStorage, Task<Void, Never>) {
         let storage = try MemoryStorage(dataRoot: dataRoot)
@@ -153,9 +128,6 @@ extension MemoryStore {
         let kgIndexer = try KnowledgeGraphIndexer(memorySQLitePath: storage.path)
         SensesHub.shared.installMemoryProvenanceSink(storage)
         let ready = Task {
-            if let binding = userProjectionBinding {
-                await storage.attachUserMDGenerator(UserMDGenerator(storage: storage, dataRoot: binding))
-            }
             await storage.attachSpotlightHook { stored, deleted in
                 do {
                     if deleted {
@@ -169,30 +141,19 @@ extension MemoryStore {
                         dataRoot: dataRoot, storage: storage)
                 }
             }
-            do {
-                await storage.attachKnowledgeGraphHook { id in
-                    do {
-                        let producing = try MemoryPolicyGate.knowledgeGraphEnabled(dataRoot: dataRoot)
-                        try await kgIndexer.reconcileProjectionIfNeeded(producing: producing)
-                        graphProjectionFailureSlot.withLock { $0 = nil }
-                        try await kgIndexer.indexMemory(id, producing: producing)
-                    } catch {
-                        await kgIndexer.markProjectionDirty()
-                        graphProjectionFailureSlot.withLock { $0 = String(describing: error) }
-                        nativeLog("[MemoryV2] Knowledge Graph projection pending repair: %@", String(describing: error))
-                    }
-                }
-            }
-            await storage.enqueueKnowledgeGraphProjection {
+            await storage.attachKnowledgeGraphHook { changed in
                 do {
                     if try MemoryPolicyGate.knowledgeGraphEnabled(dataRoot: dataRoot) {
-                        try await kgIndexer.reconcileProjectionIfNeeded(producing: true)
-                        graphProjectionFailureSlot.withLock { $0 = nil }
+                        try await kgIndexer.reconcileMemoryIndexFingerprints()
+                    } else if changed {
+                        try await kgIndexer.rebuildMemoryDerivedGraphFromCanonicalStore(producing: false)
+                    } else {
+                        return
                     }
+                    graphProjectionFailureSlot.withLock { $0 = nil }
                 } catch {
-                    await kgIndexer.markProjectionDirty()
                     graphProjectionFailureSlot.withLock { $0 = String(describing: error) }
-                    nativeLog("[MemoryV2] Knowledge Graph startup reconciliation pending repair: %@", String(describing: error))
+                    nativeLog("[MemoryV2] Knowledge Graph projection pending repair: %@", String(describing: error))
                 }
             }
         }
@@ -244,7 +205,7 @@ extension MemoryStore {
 }
 
 extension MemoryStore {
-    public static func userCoreForBackground(dataRoot: URL) async throws -> [String] {
+    public static func userCoreForBackground(dataRoot: URL) async throws -> UserPicture {
         try await resolvedOwner(dataRoot: dataRoot).userPromptCore(surface: "chat")
     }
 }

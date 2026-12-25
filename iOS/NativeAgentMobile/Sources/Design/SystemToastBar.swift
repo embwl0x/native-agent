@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `SystemToastBar.swift` | Phone toast presentation and dismissal, and the Mac connection chip with its detail popover |
+// Blueprint: | `SystemToastBar.swift` | Phone toast presentation and dismissal |
 
 public struct iOSSystemToastBar: View {
     private static let maxVisible = 3
@@ -33,7 +33,7 @@ public struct iOSSystemToastBar: View {
         .padding(.horizontal, NativeAgentSpacing.lg)
         .padding(.top, NativeAgentSpacing.xs)
         .frame(maxWidth: .infinity, alignment: .center)
-        .animation(Animation.respecting(AppMotion.snappy, reduceMotion: reduceMotion), value: center.queue.map(\.id))
+        .animation(Animation.respecting(NativeAgentMotion.springCurve, reduceMotion: reduceMotion), value: center.queue.map(\.id))
         .allowsHitTesting(!center.queue.isEmpty)
     }
 }
@@ -85,81 +85,4 @@ private struct iOSSystemToastPill: View {
                     interactive: true, tint: AlivePalette.room.opacity(0.5))
         .accessibilityElement(children: .contain)
     }
-}
-
-
-
-struct MacStatusChip: View {
-    var speaksAsAgent = false
-    @Environment(PairedMacClient.self) private var bridgeClient
-    private let sync = iCloudSyncEngine.shared
-    @State private var showDetail = false
-
-    private var connection: NAPhoneConnection { bridgeClient.connection }
-
-    var body: some View {
-        Button {
-            showDetail = true
-        } label: {
-            Group {
-                if speaksAsAgent {
-                    Text(AliveConnection.line(connection))
-                        .font(.subheadline)
-                        .foregroundStyle(AlivePalette.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                } else {
-                    Label(AliveConnection.line(connection), systemImage: connection.holds ? "checkmark.icloud" : "icloud.slash")
-                        .font(.caption)
-                        .foregroundStyle(AlivePalette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .contentShape(Rectangle())
-            .frame(minWidth: 44, minHeight: 44)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Mac connection: \(AliveConnection.line(connection))")
-        .popover(isPresented: $showDetail) {
-            MacStatusDetail(connection: connection,
-                            lastSeenAt: bridgeClient.lastSeenAt, lastSnapshotReadAt: sync.lastSyncAt)
-                .presentationCompactAdaptation(.popover)
-        }
-    }
-}
-
-private struct MacStatusDetail: View {
-    let connection: NAPhoneConnection
-    let lastSeenAt: Date?
-    let lastSnapshotReadAt: Date?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
-            HStack(spacing: NativeAgentSpacing.sm) {
-                AliveFactDot(state: connection.headline.state, size: 10)
-                Text(AliveConnection.line(connection))
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(AlivePalette.text)
-            }
-            ForEach(connection.facts, id: \.label) { item in
-                AliveConnectionFactLine(label: item.label, fact: item.fact)
-            }
-            if let lastSeenAt {
-                LabeledContent("Mac last seen") {
-                    Text(lastSeenAt, style: .relative).foregroundStyle(AlivePalette.secondary)
-                }
-                .font(.footnote)
-            }
-            if let lastSnapshotReadAt {
-                LabeledContent("Last snapshot read") {
-                    Text(lastSnapshotReadAt, style: .relative).foregroundStyle(AlivePalette.secondary)
-                }
-                .font(.footnote)
-            }
-        }
-        .padding(NativeAgentSpacing.lg)
-        .frame(minWidth: 240, maxWidth: 300, alignment: .leading)
-        .foregroundStyle(AlivePalette.text, AlivePalette.secondary, AlivePalette.tertiary)
-    }
-
 }

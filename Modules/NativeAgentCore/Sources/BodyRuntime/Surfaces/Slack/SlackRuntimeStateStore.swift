@@ -17,6 +17,10 @@ enum SlackRuntimeStateStore {
             .appendingPathComponent("state.json")
     }
 
+    static func saved(dataRoot: URL) -> Kept<[String: JSONValue]> {
+        .at(path(dataRoot: dataRoot), empty: [:], form: .object(pretty: true) { _ = try snapshot(from: .object($0)) })
+    }
+
     static func snapshot(from value: JSONValue) throws -> SlackRuntimeStateFeed.Snapshot {
         guard case .object(let object) = value else {
             throw PersistenceCoreError.ioFailure("Slack runtime state is not a JSON object")
@@ -38,25 +42,18 @@ enum SlackRuntimeStateStore {
                      hasReportedError: lastError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false, lastError: lastError)
     }
 
-    static func apply(
+    @concurrent static func apply(
         _ patch: [String: JSONValue],
         dataRoot: URL,
         now: Date = Date()
     ) async -> SlackRuntimeStateWriteOutcome {
-        let statePath = path(dataRoot: dataRoot)
         do {
-            return try await DurableFiles.withFileLock(statePath) {
-                var object = (try? JSONValue.parse(Data(contentsOf: statePath)))?.objectValue ?? [:]
-                if !object.isEmpty, !patch.contains(where: { object[$0.key] != $0.value }) { return .stored }
-                for (key, value) in patch {
-                    object[key] = value
-                }
-                object["updatedAt"] = .string(NativeTimestampFormat.fractionalZulu(now))
-                let updated = JSONValue.object(object)
-                _ = try snapshot(from: updated)
-                try await DurableFiles.writeJSON(updated, to: statePath)
-                return .stored
+            try saved(dataRoot: dataRoot).edit(.startOver) { state in
+                guard state.isEmpty || patch.contains(where: { state[$0.key] != $0.value }) else { return }
+                state.merge(patch) { _, new in new }
+                state["updatedAt"] = .string(NativeTimestampFormat.fractionalZulu(now))
             }
+            return .stored
         } catch {
             return .unavailableWriteFailure
         }

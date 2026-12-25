@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `AfterTurnInterpretation.swift` | Saved after-turn judgments and the sections still owed |
+// Blueprint: | `AfterTurnInterpretation.swift` | Saved after-turn judgments, which recalled memories the reply stood on, and the sections still owed |
 
 public struct AfterTurnInterpretation: Codable, Sendable {
     public package(set) var memories: [MemoryManagerDecision]?
@@ -13,13 +13,16 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     public package(set) var promises: [MemoryManagerPromise]?
     public package(set) var manners: [String]?
     public package(set) var settled: [MemoryManagerSettlement]?
+    public package(set) var recalled: RecalledUse?
     public let appAuthored: Bool
     public package(set) var model: String?
     public package(set) var surface: String
     public let redactedQuotes: Bool?
     public private(set) var rejections: [AfterTurnPart: String]?
 
-    package func accepted(_ part: AfterTurnPart) -> Bool { rejections?[part] == nil }
+    package func accepted(_ part: AfterTurnPart) -> Bool {
+        part == .leaned ? recalled != nil || rejections?.isEmpty != false : rejections?[part] == nil
+    }
 
     package mutating func reject(_ part: AfterTurnPart, detail: String) {
         rejections = (rejections ?? [:]).merging([part: detail]) { _, newest in newest }
@@ -32,6 +35,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
             promises = nil
             manners = nil
         case .settled: settled = nil
+        case .leaned: recalled = nil
         }
     }
 
@@ -39,7 +43,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
         let reply = quoteText(turn?.assistant.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
         return cares?.allSatisfy { care in
             guard let share = care.shared else { return true }
-            return turn?.originPrincipal == "person" && turn?.repliedAt == share.at
+            return (turn?.attribution.map { $0.speaker == .owner } ?? (turn?.originPrincipal == "person")) && turn?.repliedAt == share.at
                 && care.moved != 0 && MemoryManagerPromise.quoted(share.source, in: reply)
         } == true
     }
@@ -62,8 +66,10 @@ public struct AfterTurnInterpretation: Codable, Sendable {
                 combined.promises = judgment.promises
                 combined.manners = judgment.manners
             case .settled: combined.settled = judgment.settled
+            case .leaned: break
             }
         }
+        combined.recalled = recalled ?? judgment.recalled
         combined.rejections = owed.isEmpty ? nil : owed
         let faults = (careFaults ?? []) + (judgment.careFaults ?? []).filter { !(careFaults ?? []).contains($0) }
         combined.careFaults = faults.isEmpty ? nil : faults
@@ -93,7 +99,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case memories, affect, caring, cares, careFaults, promises, manners, settled, appAuthored, model, surface, redactedQuotes, rejections
+        case memories, affect, caring, cares, careFaults, promises, manners, settled, recalled, appAuthored, model, surface, redactedQuotes, rejections
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,6 +117,7 @@ public struct AfterTurnInterpretation: Codable, Sendable {
         promises = try part([MemoryManagerPromise].self, .promises, .promises)
         manners = try rejected?[.promises] == nil ? values.decodeIfPresent([String].self, forKey: .manners) : nil
         settled = try part([MemoryManagerSettlement].self, .settled, .settled)
+        recalled = try values.decodeIfPresent(RecalledUse.self, forKey: .recalled)
         appAuthored = try values.decode(Bool.self, forKey: .appAuthored)
         model = try values.decodeIfPresent(String.self, forKey: .model)
         surface = try values.decode(String.self, forKey: .surface)

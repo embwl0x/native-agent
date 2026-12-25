@@ -47,7 +47,7 @@ struct FaceStatView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: fills ? .infinity : nil, alignment: .topLeading)
         .padding(style.insets)
-        .animation(Animation.respecting(.smooth(duration: style.glide), reduceMotion: reduceMotion), value: stat)
+        .animation(Animation.respecting(NativeAgentMotion.glideCurve, reduceMotion: reduceMotion), value: stat)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(spoken))
     }

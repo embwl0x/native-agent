@@ -41,10 +41,10 @@ extension ResearchClient {
         }
         try Task.checkCancellation()
         let dockerCandidates = try await dockerSearXNGCandidates()
-        var seen = Set(candidates.map { trimTrailingSlash($0.baseURL) })
+        var seen = Set(candidates.map(\.baseURL))
         for cand in dockerCandidates {
             try Task.checkCancellation()
-            let base = trimTrailingSlash(cand.baseURL)
+            let base = cand.baseURL
             guard seen.insert(base).inserted else { continue }
             switch try await discoveryProbe(cand) {
             case .reachable:

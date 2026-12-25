@@ -14,7 +14,7 @@ extension SettingsActions {
         let root = host.dataRootOverride ?? PersistenceCore.defaultDataRoot()
         let (bots, peers) = try await navigationIdentities(root)
         let rows = try staticRows + botRows(bots) + host.lowerOnlyRows(forPage: nil, connectedPeers: peers) + host.platformSettings
-        return rows.map { Navigation(id: $0.id, label: $0.label, page: $0.page, tab: $0.tab) }
+        return rows.map { Navigation(id: $0.id, label: $0.label, page: $0.shownOn ?? $0.page, tab: $0.tab) }
     }
 
     @concurrent private static func navigationIdentities(_ root: URL) async throws -> ([BotDefinition], [AgentPeerContact]) {

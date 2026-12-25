@@ -29,8 +29,11 @@ public extension ChatAttachmentTypeResolver {
         guard let attachmentInfo = resolveType(ext) else {
             return .failure(.init(message: "Unsupported file type: \(ext.isEmpty ? "(no extension)" : ext)"))
         }
-        if let attrs = try? url.resourceValues(forKeys: [.fileSizeKey]),
-           let size = attrs.fileSize, size > fileByteLimit {
+        let attrs = try? url.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+        if attrs?.isDirectory == true {
+            return .failure(.init(message: "\(url.lastPathComponent) is a folder. I can take folders in Mac chat."))
+        }
+        if let attrs, let size = attrs.fileSize, size > fileByteLimit {
             return .failure(.init(message: "File too large (limit: 10 MB): \(url.lastPathComponent)"))
         }
         return .success(attachmentInfo)

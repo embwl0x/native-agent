@@ -2,7 +2,7 @@ import Foundation
 import Combine
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `KnowledgeGraphView.swift` | Shared graph collection and selected item demands; the native canvas is a page leaf; the graph's list draws in the house look (`facePageKit`, its view filters local plain calls, so they are the house segments, switches and field) while an entity's own detail and the upkeep sheet draw as before |
+// Blueprint: | `KnowledgeGraphView.swift` | Shared graph collection and selected item demands, the entity open kept by the page's session; the map (`KGMapView`) is a page leaf filling the page, holding everything known while the kinds and time chosen only hide, and Find lights what it finds on it where the list leaves out the rest; the graph's list draws in the house look (`facePageKit`, its view filters local plain calls, so they are the house segments, switches and field) while an entity's own detail and the upkeep sheet draw as before |
 
 struct KnowledgeGraphView: View {
     private static let clockNotifications = Publishers.MergeMany([
@@ -14,7 +14,6 @@ struct KnowledgeGraphView: View {
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var offscreen
     @Environment(\.sheetInPlace) private var inPlace
-    @State private var selectedId: String?
     @State private var review = false
     @State private var selectedKinds: Set<String> = []
     @State private var timeWindow = KGTimeWindow.all
@@ -32,49 +31,51 @@ struct KnowledgeGraphView: View {
         return entities.filter { entity in
             (selectedKinds.isEmpty || selectedKinds.contains(entity.kind)) &&
                 (timeWindow == .all || cutoff.map { boundary in entity.lastSeen.map { $0 >= boundary } == true } == true) &&
-                session.matchesFilter(.init(id: entity.id, title: entity.name, detail: entity.kind.capitalized))
+                (draws || matches(entity))
         }
+    }
+    private var draws: Bool { mode == KGViewMode.graph.rawValue }
+    private func matches(_ entity: FaceGraphEntity) -> Bool {
+        session.matchesFilter(.init(id: entity.id, title: entity.name, detail: entity.kind.capitalized))
     }
     private var filterExpiry: Date? {
         guard let days = timeWindow.days else { return nil }
-        return entities.compactMap(\.lastSeen).compactMap { Calendar.current.date(byAdding: .day, value: days, to: $0) }
-            .filter { $0 > filterClock }.min()
+        let calendar = Calendar.current, now = filterClock
+        return entities.lazy.compactMap(\.lastSeen).compactMap { calendar.date(byAdding: .day, value: days, to: $0) }
+            .filter { $0 > now }.min()
     }
 
     var body: some View {
-        let graph = self.graph
+        let graph = self.graph, deadline = filterExpiry
         let visibleEntities = visible(graph?.entities ?? [])
         let readID = ApplicationLifetime.shared.navigationReadID
-        Group {
-            if let snapshot, let face = presentation(snapshot, visibleCount: visibleEntities.count) {
-                let ids = Set(visibleEntities.map(\.id))
-                FaceSelectionView(face: face, session: session, selection: $selectedId, door: door, page: "knowledge",
-                    leaf: { leaf($0, graph: graph, visibleEntities: visibleEntities) },
-                    selectionRows: selectionRows(for: visibleEntities), rowFilter: { ids.contains($0.id) }) { item, _ in
-                    let entity = "entity:" + item
-                    return AnyView(FaceItemView(item: entity, revision: face.sections.first(where: { $0.id == "entities" })?.revision,
-                        door: appModel.pageDoor(page: "knowledge/" + entity, open: open),
-                        reader: appModel.pageDoor(page: "knowledge", open: open),
-                        session: appModel.pageSessions.page("knowledge/" + entity), observation: readID) { failure in
-                            reportLanding(item: entity, readID: readID, failure: failure)
-                        }
-                        .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: entity) } }
-                        .environment(\.facePageKit, false))
+        let face = snapshot.flatMap { presentation($0, visibleCount: visibleEntities.count) }
+        let ids = Set(visibleEntities.map(\.id))
+        FaceSelectionView(snapshot: face == nil ? snapshot : nil, drawn: face, title: "Knowledge graph", header: true, session: session,
+            door: door, page: "knowledge", leaf: { leaf($0, graph: graph, visibleEntities: visibleEntities) },
+            selectionRows: selectionRows(for: visibleEntities), rowFilter: { ids.contains($0.id) },
+            frame: FacePageFrame(lead: snapshot == nil ? AnyView(FaceReadStatus(state: .waiting(on: "my knowledge graph"))) : nil,
+                                 strip: { AnyView($0.pageColumn()) }, scroll: { AnyView($0.pageRoom()) }, content: { AnyView($0.pageColumn()) })) { item, _ in
+            let entity = "entity:" + item
+            return AnyView(FaceItemView(item: entity, revision: face?.sections.first(where: { $0.id == "entities" })?.revision,
+                door: appModel.pageDoor(page: "knowledge/" + entity, open: open),
+                reader: appModel.pageDoor(page: "knowledge", open: open),
+                session: appModel.pageSessions.page("knowledge/" + entity), observation: readID, frame: FacePageFrame()) { failure in
+                    reportLanding(item: entity, readID: readID, failure: failure)
                 }
-            } else if let snapshot { FaceView(snapshot: snapshot, title: "Knowledge graph", door: door, session: session) }
-            else { FaceReadStatus(state: .waiting(on: "my knowledge graph")) }
+                .onDisappear { if !offscreen { ApplicationLifetime.shared.detailRemoved(page: "knowledge", item: entity) } }
+                .environment(\.facePageKit, false))
         }
         .environment(\.facePageKit, true)
-        .environment(\.facePageName, "knowledge")
         .faceObservation(.key(.page("knowledge")))
         .faceObservation(.key(.knowledgeGraph))
         .onChange(of: appModel.pendingPageItem, initial: true) { _, next in
             guard !offscreen, let next, next.page == "knowledge", let item = next.item else { return }
             appModel.pendingPageItem = nil
-            if item == "upkeep" { review = true } else { review = false; selectedId = item }
+            if item == "upkeep" { review = true } else { review = false; session.open = item }
         }
         .background {
-            if !review, selectedId == nil {
+            if !review, session.open == nil {
                 Color.clear.onChange(of: readID, initial: true) { _, id in
                     reportLanding(item: nil, readID: id, failure: nil)
                 }
@@ -96,8 +97,8 @@ struct KnowledgeGraphView: View {
         .onChange(of: timeWindow) { _, next in if next != .all { filterClock = Date() } }
         .onChange(of: entities) { _, _ in if timeWindow != .all { filterClock = Date() } }
         .onReceive(Self.clockNotifications) { _ in if timeWindow != .all { filterClock = Date() } }
-        .task(id: filterExpiry) {
-            guard let deadline = filterExpiry else { return }
+        .task(id: deadline) {
+            guard let deadline else { return }
             do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
             catch { return }
             guard !Task.isCancelled else { return }
@@ -120,13 +121,13 @@ struct KnowledgeGraphView: View {
         face.sections = face.sections.map { section in
             guard section.id == "entities" else { return section }
             var drawn = section
-            if mode == KGViewMode.graph.rawValue {
+            if draws {
                 drawn.block = .init(kind: "leaf", key: "graph-canvas", leaf: "graph", ref: "knowledge",
                                     alt: "Knowledge graph canvas with \(visibleCount) entities")
             }
             return drawn
         }
-        face.sections = [filters] + face.sections + snapshot.drawnLevers
+        face.sections = [filters] + face.sections + (snapshot.levers ?? [])
         if timeWindow != .all, entities.contains(where: { $0.lastSeen == nil }) {
             face.sections.insert(.init(id: "recency", style: .note, rows: [.init(id: "unknown", title:
                 "Entities without a last-seen timestamp are outside this time filter. Choose All time to include them.", tone: .quiet)]), at: 1)
@@ -149,7 +150,7 @@ struct KnowledgeGraphView: View {
             .init(id: "time", title: "Time", control: .choice(KGTimeWindow.allCases.map { .init(id: $0.rawValue, label: $0.rawValue) },
                 selected: timeWindow.rawValue, call: Self.local("graph.filter.time"))),
             .init(id: "kinds", title: selectedKinds.isEmpty ? "All kinds" : "Selected kinds", rows: kinds)
-        ])
+        ], tools: true)
     }
 
     private static func local(_ action: String, _ args: [String: PartFace.Value] = [:]) -> PartFace.Call {
@@ -161,7 +162,7 @@ struct KnowledgeGraphView: View {
     private var door: ClosureFaceDoor {
         let base = appModel.pageDoor(page: "knowledge", open: open)
         return ClosureFaceDoor(open: open, read: { try await base.read($0) }, pageRead: { try await base.readFace($0) },
-            releaseFace: { await base.releaseFace($0) }, scope: { base.scoped(to: $0) }, perform: { submission in
+            releaseFace: { await base.releaseFace($0) }, scope: { base.scoped(to: $0) }, hand: base.hand, perform: { submission in
             switch submission.expectedCall.action {
             case "graph.drawing":
                 guard let value = submission.value, KGViewMode(rawValue: value) != nil else { return invalidFilter() }
@@ -196,7 +197,7 @@ struct KnowledgeGraphView: View {
             return AnyView(NativeEmptyState(title: "I can't read my knowledge graph", detail: failure.localizedDescription))
         case .ready:
             if timeWindow != .all, timeWindow.cutoff(at: filterClock) == nil { return AnyView(EmptyView()) }
-            if visibleEntities.isEmpty, graph.entities.isEmpty || graph.entities.contains(where: KGGraphCanvasLayout.hasUsableID) {
+            if visibleEntities.isEmpty, graph.entities.isEmpty || graph.entities.contains(where: KGMap.hasUsableID) {
                 if graph.entities.isEmpty {
                     return AnyView(NativeEmptyState(title: "Nothing in my graph yet",
                         detail: "As we talk, I add the people, projects and places I learn about here."))
@@ -204,15 +205,18 @@ struct KnowledgeGraphView: View {
                 return AnyView(NativeEmptyState(title: "Nothing I know matches these filters",
                     detail: "Turn off a kind or choose All time to see more."))
             }
-            return AnyView(KGGraphCanvas(entities: visibleEntities, edges: graph.edges, selectedId: $selectedId)
-                .frame(minHeight: inPlace == nil ? 360 : nil, idealHeight: inPlace == nil ? nil : 360))
+            let map = KGMapView(source: .init(entities: graph.entities, edges: graph.edges), shown: Set(visibleEntities.map(\.id)),
+                                found: session.finds ? Set(visibleEntities.filter(matches).map(\.id)) : nil,
+                                selectedID: Binding(get: { session.open }, set: { session.open = $0 }))
+            if inPlace != nil { return AnyView(map.frame(idealHeight: 360)) }
+            return AnyView(map.containerRelativeFrame(.vertical) { room, _ in max(360, room - NativeAgentSpacing.section) })
         }
     }
 
     private func open(_ link: String) {
         if case .page("knowledge", let item?)? = FaceLink(link) {
             if item == "upkeep" { review = true; return }
-            if item.hasPrefix("entity:") { selectedId = String(item.dropFirst("entity:".count)); return }
+            if item.hasPrefix("entity:") { session.open = String(item.dropFirst("entity:".count)); return }
         }
         Task {
             do {

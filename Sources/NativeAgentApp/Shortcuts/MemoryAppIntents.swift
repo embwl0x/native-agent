@@ -2,7 +2,7 @@ import AppIntents
 import Foundation
 import MindCore
 import NativeAgentCore
-// Blueprint: | `MemoryAppIntents.swift` | `QueryMemoryIntent` struct; `perform`; pending proposals use the engine's review-eligible reader |
+// Blueprint: | `MemoryAppIntents.swift` | `QueryMemoryIntent` struct; `perform`; pending proposals use the engine's review-eligible reader, spoken as a count and returned as text |
 
 private func formatMemoryUnavailable(_ error: Error) -> String {
     if let mv2 = error as? MemoryV2Error {
@@ -96,7 +96,7 @@ struct ListPendingMemoryProposalsIntent: AppIntent {
 
     func perform() async throws -> some IntentResult & ReturnsValue<String> & ProvidesDialog {
         do {
-            try await ApplicationLifetime.shared.prepare()
+            try await ApplicationLifetime.shared.prepare(quietly: true)
             let pending = try await NativeAgentEngine.live.memory.proposals(status: "pending")
             if pending.isEmpty {
                 return .result(value: "0 pending proposals.", dialog: "No pending memory proposals.")
@@ -104,9 +104,9 @@ struct ListPendingMemoryProposalsIntent: AppIntent {
             let lines = pending.enumerated().map { (i, p) -> String in
                 "\(i + 1). \(p.content)"
             }
-            let header = "\(pending.count) pending proposal\(pending.count == 1 ? "" : "s"):"
-            let text = ([header] + lines).joined(separator: "\n")
-            return .result(value: text, dialog: IntentDialog(stringLiteral: text))
+            let count = "\(pending.count) pending memory proposal\(pending.count == 1 ? "" : "s")"
+            let text = ([count + ":"] + lines).joined(separator: "\n")
+            return .result(value: text, dialog: IntentDialog(stringLiteral: count + "."))
         } catch {
             throw ToolFailureError(formatMemoryUnavailable(error), effects: .none)
         }

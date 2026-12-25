@@ -3,10 +3,10 @@ import CoreGraphics
 import Synchronization
 import NativeAgentShared
 
-// Blueprint: | `PersonOnlyWindows.swift` | `PersonOnlyWindows`: capture exclusion and input coordination |
+// Blueprint: | `PersonOnlyWindows.swift` | `PersonOnlyWindows`: which processes are the agent's own windows, two of them while a new one takes over from the one that stood, capture exclusion and input coordination |
 
 public enum PersonOnlyWindows {
-    private static let facePID = Atomic<Int32>(0)
+    private static let faces = Mutex<Set<Int32>>([])
 
     public static func isOwnProcess(_ pid: Int32?) -> Bool {
         guard let pid, pid > 0 else { return false }
@@ -14,16 +14,15 @@ public enum PersonOnlyWindows {
     }
 
     public static func isFaceProcess(_ pid: Int32) -> Bool {
-        pid > 0 && pid == facePID.load(ordering: .acquiring)
+        pid > 0 && faces.withLock { $0.contains(pid) }
     }
 
-    public static func faceStarted(processID: Int32) throws {
-        guard processID > 0 else { throw MotorFailure(detail: "The window process has no live process identity.") }
-        facePID.store(processID, ordering: .releasing)
+    public static func faceStarted(processID: Int32) {
+        _ = faces.withLock { $0.insert(processID) }
     }
 
     public static func faceExited(processID: Int32) {
-        _ = facePID.compareExchange(expected: processID, desired: 0, ordering: .acquiringAndReleasing)
+        _ = faces.withLock { $0.remove(processID) }
     }
 
     public struct Window: Sendable, Equatable {
@@ -62,7 +61,6 @@ public enum PersonOnlyWindows {
     private struct State {
         var rendererWindows: [UUID: [Window]] = [:]
         var rendererOverlays: [UUID: Set<Int>] = [:]
-        var allWindows: [Window] { rendererWindows.values.flatMap { $0 } }
         var rendererMotors: [UUID: MotorHost] = [:]
         var lastPersonInputUptime = -Double.infinity
         var motorObserver: (@Sendable () -> Void)?
@@ -135,17 +133,21 @@ public enum PersonOnlyWindows {
     }
 
     public static var isShowing: Bool {
-        state.withLock { !$0.allWindows.isEmpty }
+        state.withLock { $0.rendererWindows.values.contains { !$0.isEmpty } }
     }
 
     public static func contains(number: Int) -> Bool {
         state.withLock {
-            $0.allWindows.contains { $0.number == number } || $0.rendererOverlays.values.contains { $0.contains(number) }
+            $0.rendererWindows.values.joined().contains { $0.number == number } || $0.rendererOverlays.values.contains { $0.contains(number) }
         }
     }
 
+    public static func isOverlay(number: Int) -> Bool {
+        state.withLock { $0.rendererOverlays.values.contains { $0.contains(number) } }
+    }
+
     public static func contains(point: CGPoint) -> Bool {
-        state.withLock { $0.allWindows.contains { $0.frame.contains(point) } }
+        state.withLock { $0.rendererWindows.values.joined().contains { $0.frame.contains(point) } }
     }
 
     public static func withAgentPointer(at point: CGPoint, driver: Driver? = nil, emit: (Set<UUID>) async throws -> Void) async throws {

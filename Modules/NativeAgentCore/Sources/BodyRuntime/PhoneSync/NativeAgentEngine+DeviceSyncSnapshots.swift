@@ -8,116 +8,56 @@ import MindCore
 import NativeAgentShared
 import PersistenceCore
 import ProviderRouting
-// Blueprint: | `NativeAgentEngine+DeviceSyncSnapshots.swift` | Publish phone snapshots and route phone face actions |
+// Blueprint: | `NativeAgentEngine+DeviceSyncSnapshots.swift` | Read the saved rows the phone is owed, what its pages are made of, and its face actions |
 
 extension NativeAgentEngine {
-    func mobileReceiptTitle() async -> String? {
-        await transcripts.readFirstConversationReceiptTitle().flatMap { $0.isEmpty ? nil : $0 }
+    @concurrent func phoneRecords(_ rows: [Int], of reading: TranscriptsFacade.PhoneReading) async throws
+        -> [(row: ChatMessageRecord, read: [PhoneSources.Source: String]?)] {
+        let read = try await transcripts.readPhoneRows(rows, of: reading), session = reading.session
+        guard !read.messages.isEmpty else { return [] }
+        let files: [String] = read.messages.flatMap { message in
+            let attached = message.metadata?.attachments?.compactMap(\.path) ?? []
+            let removed = message.metadata?.undoSteps?.filter(\.trashed) ?? []
+            return attached + removed.flatMap(UndoState.places)
+        }
+        let sources = await phoneSources(sends: read.messages.contains(where: AgentMessageStanding.mentionsSend),
+                                         views: read.messages.flatMap { $0.metadata?.views ?? [] }, cards: read.messages, files: files, in: session)
+        let messages = await TranscriptReadout(messages: read.messages).attachmentPreviews().messages
+        let deliveries = Set(messages.compactMap(\.metadata?.answersDelivery)).filter { $0.hasPrefix("return:") }
+        let asks = await asksAnswered(by: deliveries).compactMapValues { $0 }
+        return messages.map { message in
+            let ask = message.metadata?.answersDelivery.flatMap { asks[$0] }
+            return PhoneRow.draw(message, as: Self.phoneMessageID(message.id), root: dataRoot, from: sources, answering: ask)
+        }
     }
 
-    @concurrent func mobileChatMessages(sessionId: String, limit: Int, receiptTitle: String?, beforeID: String? = nil,
-                                        throughID: String? = nil) async throws
-        -> (page: ChatTranscriptSnapshot, revision: TranscriptsFacade.PhoneTranscriptRevision) {
-        guard let safeID = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else { throw CocoaError(.fileReadInvalidFileName) }
-        let (selection, revision) = try await transcripts.readPhoneTranscript(
-            safeSessionId: safeID, limit: limit, beforeID: beforeID, throughID: throughID, receiptTitle: receiptTitle)
-        var page = ChatTranscriptSnapshot(sessionId: sessionId, messages: [],
-            transcriptGeneration: revision.generation)
-        if selection.missingAnchor {
-            page.readError = "That message is no longer in this chat on the Mac."
-            return (page, revision)
-        }
-        page.hasOlder = selection.hasOlder
-        let rows = selection.messages
-        guard !rows.isEmpty else { return (page, revision) }
-        let faces = await mobileTranscriptFaces(rows, folds: selection.folds, receiptTitle: receiptTitle)
-        for (index, message) in rows.enumerated() {
-            var events: [ToolEvent] = []
-            for tool in selection.tools[index] ?? [] {
-                if let event = Self.phoneToolEvent(tool, seq: events.count + 1) { events.append(event) }
-            }
-            var row = ChatMessageRecord(id: Self.phoneMessageID(message.id), sessionId: message.sessionId, role: message.role,
-                content: TurnSecretRedactor.redactText(message.content), createdAt: message.createdAt, runId: message.runId,
-                source: message.source, metadata: message.metadata)
-            do {
-                row.metadata = try row.metadata.map(Self.phoneDisplayCopy)
-                if let input = message.metadata?.inputJSON {
-                    do {
-                        row.metadata?.inputJSON = try TurnTraceRedactor.redactValue(JSONValue.parse(Data(input.utf8))).serialize(pretty: false)
-                    } catch {
-                        row.metadata?.inputJSON = nil
-                        let prior = row.metadata?.error
-                        row.metadata?.error = [prior, "Phone tool input unavailable: saved input is not readable JSON."]
-                            .compactMap { $0 }.joined(separator: " · ")
-                    }
+    @concurrent func phoneSources(of rows: [(at: Int, drawn: PhoneSources.Drawn)], in reading: TranscriptsFacade.PhoneReading) async throws
+        -> PhoneSources {
+        var views: Set<ShownView> = [], files: Set<String> = [], cards: [Int] = []
+        var sends = false
+        for row in rows {
+            for source in row.drawn.read.keys {
+                switch source {
+                case .title: break
+                case .send: sends = true
+                case .card: cards.append(row.at)
+                case .view(let view): views.insert(view)
+                case .file(let path): files.insert(path)
                 }
-                row.face = try faces[message.id].map(Self.phoneDisplayCopy)
-                if !events.isEmpty { row.toolEvents = try Self.phoneDisplayCopy(events) }
-                if let projected = message.inlineCards.first {
-                    var card = projected.interaction
-                    card.continuation = nil
-                    let encoder = JSONEncoder()
-                    encoder.dateEncodingStrategy = .iso8601
-                    encoder.outputFormatting = [.sortedKeys]
-                    row.interactionJSON = try Self.phoneDisplayJSON(card, encoder: encoder).serialize(pretty: false)
-                    row.interactionDescriptorJSON = try Self.phoneDisplayJSON(projected.descriptor, encoder: encoder).serialize(pretty: false)
-                    row.interactionSessionID = projected.sessionID
-                    row.cardFaceJSON = try Self.phoneDisplayJSON(projected.face(answers: nil), encoder: encoder).serialize(pretty: false)
-                }
-            } catch {
-                row.metadata = nil
-                row.toolEvents = nil
-                row.face = TranscriptRowFace(seat: TranscriptRowFace.plain(message).seat,
-                    line: "This row could not be prepared for the phone.", failed: true, detail: String(describing: error))
-            }
-            page.messages.append(row)
-        }
-        return (page, revision)
-    }
-
-    private nonisolated static func phoneToolEvent(_ row: ChatMessage, seq: Int) -> ToolEvent? {
-        guard row.role == "tool", row.runId != nil, row.metadata?.kind == "tool_use",
-              let rawName = row.metadata?.toolName else { return nil }
-        let name = ToolNameAliases.shown(rawName, inputJSON: row.metadata?.inputJSON).name
-        let output = row.metadata?.resultSummary.flatMap { try? JSONValue.parse(Data($0.utf8)) }
-        let outcome = output.map { ToolResult($0).recordedActivityVerdict.wireValue } ?? "unknown"
-        let detail = output.map { [ChatToolOutcome.explanation($0), ChatToolOutcome.remedy($0)].compactMap { $0 }.joined(separator: " · ") }
-        let step = row.metadata?.inputJSON.flatMap { try? JSONValue.parse(Data($0.utf8)) }
-            .flatMap { MacChatTurnActivityBoundary.sanitized(ToolNameAliases.stepWords(rawName, input: $0)) }
-        return ToolEvent(name: name, seq: seq,
-            activity: ToolActivityPresentation.finished(name, outcome: outcome, detail: detail, title: step),
-            outcome: outcome, resultDetail: detail)
-    }
-
-    private nonisolated static func phoneDisplayJSON<Value: Encodable>(_ value: Value, encoder: JSONEncoder) throws -> JSONValue {
-        let object = try JSONValue.parse(encoder.encode(value))
-        return object.mapStrings(TurnSecretRedactor.redactText)
-    }
-
-    private nonisolated static func phoneDisplayCopy<Value: Codable>(_ value: Value) throws -> Value {
-        let data = try phoneDisplayJSON(value, encoder: JSONEncoder()).serializedData(pretty: false)
-        return try JSONDecoder().decode(Value.self, from: data)
-    }
-
-    @concurrent
-    private func mobileTranscriptFaces(_ messages: [ChatMessage], folds: [TranscriptsFacade.PhoneToolFold],
-                                       receiptTitle: String?) async -> [String: TranscriptRowFace] {
-        let presentation = transcripts.presentation
-        var faces = Dictionary(messages.map {
-            ($0.id, TranscriptRowFace.read($0, receiptTitle: receiptTitle))
-        }, uniquingKeysWith: { first, _ in first })
-        for fold in folds {
-            let copy = await presentation.prepareSnapshot("headline:" + fold.id,
-                input: ChatShellToolSummary.headlineInput(count: fold.count, failed: fold.failed, needsYou: fold.needsYou))
-            for id in fold.selectedIDs where faces[id]?.asks != true && faces[id]?.receipt == nil {
-                faces[id]?.headline = copy.copyWords()
             }
         }
-        let copies = await presentation.copies(messages.map { "detail:" + $0.id })
-        for message in messages {
-            faces[message.id]?.detail = copies["detail:" + message.id]?.copyWords()
-        }
-        return faces
+        let shown = cards.isEmpty ? [] : try await transcripts.readPhoneRows(cards, of: reading).messages
+        return await phoneSources(sends: sends, views: Array(views), cards: shown, files: Array(files), in: reading.session)
+    }
+
+    @concurrent private func phoneSources(sends: Bool, views: [ShownView], cards: [ChatMessage], files: [String], in session: String) async -> PhoneSources {
+        PhoneSources(sends: sends ? try? AgentMessageStanding.words(in: session, root: dataRoot) : [:], titles: await phoneDeskTitles(),
+                     views: await panes.drawings(session: session, views: views), cards: cards, files: files)
+    }
+
+    @MainActor func phoneDeskTitles() async -> [String: String]? {
+        let page = await desk.loadPage()
+        return page.board?.deskState == nil ? nil : page.out.titles
     }
 
     @MainActor public func mobileProviderCatalogSnapshot() async throws -> (providers: [NAProviderCatalogProvider], routing: ProviderRoutingSnapshot) {
@@ -153,7 +93,7 @@ extension NativeAgentEngine {
     ) {
         let board = await self.desk.refreshPage().board!
         let lifecycles = await self.turns.lifecycleBySession
-        let approvals = board.approvals.map { records in
+        let approvals = board.waiting.approvals.map { records in
             let links = Dictionary(uniqueKeysWithValues: lifecycles.values.compactMap { state -> (String, String)? in
                 guard let approval = TurnCardReadout.approval(
                     for: state, approvals: records,
@@ -175,111 +115,37 @@ extension NativeAgentEngine {
                 return row
             }
         }
-        return (board.overview!, board.deskState?.items, approvals, board.inbox)
+        return (board.overview!, board.deskState?.items, approvals, board.waiting.inbox)
     }
     @MainActor func pageFaces() async -> [String: PartFaceSnapshot] {
-        var snapshots = await self.pages.snapshots
-        snapshots["memories"] = await self.phoneMemoryPages.snapshots["memories"]
+        async let memories = self.phoneMemoryPages.standing(page: "memories")
+        var snapshots = await self.pages.standingPages(except: ["memories"])
+        snapshots["memories"] = await memories
+        if let inbox = snapshots["inbox"] { snapshots["inbox"] = await phoneInbox(inbox) }
         return snapshots
-    }
-    @MainActor func faceAction(page: String, row: String, action: String, value: String?, device: String,
-                               expectedPageRevision: String? = nil) async throws -> String? {
-        let pages = page == "memories" || page.hasPrefix("memories/") ? self.phoneMemoryPages : self.pages
-        let result = try await pages.act(page: page, row: row, action: action, value: value, door: "phone", device: device,
-            expectedPageRevision: expectedPageRevision)
-        if page == "inbox" { _ = await settle { await self.desk.refreshPage() } }
-        return result
     }
     @MainActor func faceOutcome(page: String, row: String, action: String, value: String?, values: [String: PartFace.Value]?,
                                        formRevision: String?, device: String,
                                        expecting: PartFace.Call, operation: UUID, undoOf: UUID?, checking: Bool,
-                                       expectedPageRevision: String?) async throws -> FaceActOutcome {
+                                       shown: ShownRequest?) async throws -> FaceActOutcome {
         let pages = page == "memories" || page.hasPrefix("memories/") ? self.phoneMemoryPages : self.pages
-        if checking { return await pages.reconcile(page: page, row: row, value: value, values: values, expecting: expecting) }
+        if checking {
+            let read = await pages.reconcile(page: page, row: row, value: value, values: values, expecting: expecting, operation: operation)
+            return await decided(read, by: expecting, operation: operation)
+        }
         do {
             var outcome = try await pages.actOutcome(page: page, row: row, action: action, value: value, values: values,
                                               formRevision: formRevision,
                                               door: "phone", device: device, expecting: expecting, operation: operation, undoOf: undoOf,
-                                              expectedPageRevision: expectedPageRevision)
+                                              shown: shown)
+            outcome = await decided(outcome, by: expecting, operation: operation)
             let request = PageActRequest(page: page, row: row, action: action,
                                          value: values.map(PartFace.Value.object) ?? value.map(PartFace.Value.string),
-                                         expectedRevision: formRevision, expectedCall: expecting, expectedPageRevision: expectedPageRevision)
+                                         expectedRevision: formRevision, expectedCall: expecting)
             outcome.failure = outcome.failure.map { FaceActRouter.redacted($0, act: .pageAct(request)) }
             return outcome
         } catch let error as PartCallError {
             return .interrupted(WireFailure(code: error.code, message: error.message, cause: nil, effects: .none))
-        }
-    }
-    func decidePhoneApproval(id: String, decision: String, device: String) async throws -> ApprovalRecord {
-        let provenance = ApprovalResolutionProvenance.signedIOS(clientID: device, decidedBy: "ios_signed_operator")
-        let resolved = try await self.ports.backgroundWork.approvals.resolveApproval(id: id, decision: decision, provenance: provenance,
-            turn: provenance.resolvingTurn(dataRoot: dataRoot))
-        _ = await settle { await self.desk.refreshPage() }
-        return resolved
-    }
-
-    @MainActor func answerPhoneInteraction(_ fields: [String: String], device: String) async throws -> [String: String] {
-        if fields["action"] == "open", let item = fields["itemID"], fields.count == 2 {
-            let pointer = try await InlineInteractionDelivery.pointer(id: item, dataRoot: self.dataRoot)
-            return ["status": "ok", "ok": "true", "sessionID": pointer.sessionID]
-        }
-        let allowed: Set<String> = ["sessionID", "interactionID", "revision", "action", "choice", "scope"]
-        guard Set(fields.keys).isSubset(of: allowed) else {
-            throw PartCallError(code: "mac_required", message: "Enter credentials in the protected entry on the Mac. Nothing was changed.")
-        }
-        guard let session = fields["sessionID"], NativeAgentChatSessionID.normalizedPathComponent(session) == session,
-              let id = fields["interactionID"], let revision = fields["revision"].flatMap(Int.init),
-              let action = fields["action"], ["primary", "decline", "verify"].contains(action),
-              let card = try await interactions.interaction(id: id, sessionID: session),
-              card.revision == revision else {
-            throw PartCallError(code: "card_changed", message: "This card changed or is unavailable. Refresh the conversation before answering.")
-        }
-        let matter = "interaction:" + id
-        if action == "verify" {
-            let selection = try await interactions.selectionForReturn(card)
-            _ = await interactions.completeIfVerified(id: id, sessionID: session, expectedRevision: revision,
-                selection: selection, scope: card.kind == .modelChoice ? .persistent : nil, includeRetryable: true)
-        } else {
-            let answer: String
-            if action == "decline" { answer = "reject" }
-            else if let choice = fields["choice"], let index = card.options.firstIndex(where: { $0.id == choice }) {
-                if card.kind == .modelChoice, let scope = fields["scope"], scope != card.primaryScope?.rawValue {
-                    throw PartCallError(code: "mac_required", message: "Change the saved group model in Providers on the Mac. Nothing was changed.")
-                }
-                answer = "interaction_choice_\(index)"
-            } else {
-                throw PartCallError(code: "mac_required", message: "Complete this setup in its control on the Mac, then Check again here.")
-            }
-            _ = try await faceAction(page: "inbox", row: matter, action: answer, value: nil, device: device)
-        }
-        let after: InlineInteraction
-        do {
-            guard let found = try await interactions.interaction(id: id, sessionID: session) else {
-                return ["status": "outcome_unknown", "result_class": "unknown",
-                    "message": "The answer returned, but its card is absent from readback. Check before repeating it."]
-            }
-            after = found
-        } catch {
-            return ["status": "outcome_unknown", "result_class": "unknown",
-                "message": "The answer returned, but its card readback failed. Check before repeating it: "
-                    + TurnSecretRedactor.redactText(error.localizedDescription)]
-        }
-        switch after.state {
-        case .pending, .running, .unknown, .stopped, .superseded:
-            return ["status": "pending", "result_class": "unknown", "state": after.state.name,
-                "message": "The saved card is \(after.state.name); completion is not confirmed. "
-                    + "Refresh the conversation and finish setup on the Mac if needed."]
-        case .settled, .declined, .failed: break
-        }
-        let failed = after.continuationFailure ?? after.state.failureReason
-        return ["status": failed == nil ? "ok" : "error", "ok": failed == nil ? "true" : "false", "state": after.state.name,
-            "message": failed ?? after.state.outcome?.summary ?? (after.state == .declined ? after.declineConsequence : "The card is \(after.state.name).")]
-    }
-    func mobileOtherRoomExchanges() async throws -> [OtherRoomExchange] {
-        try await AgentContactThreads.otherRooms(root: self.dataRoot, contacts: self.contacts).map { event in
-            OtherRoomExchange(id: event.id, sessionID: event.sessionID, contactID: event.contactID,
-                contact: TurnSecretRedactor.redactText(event.contact), agent: TurnSecretRedactor.redactText(event.agent), at: event.at,
-                message: TurnSecretRedactor.redactText(event.message), reply: TurnSecretRedactor.redactText(event.reply))
         }
     }
     func pendingMemoryProposals() async throws -> DeviceSyncSnapshotRows {
@@ -352,7 +218,11 @@ extension NativeAgentEngine {
         let reply = ToolResult(receipt)
         let result = reply.payload.foundationObject as? [String: Any] ?? [:]
 
-        let nestedOutput = result["output"] as? [String: Any]
+        var written = result["output"] as? [String: Any]
+        if action == .spotlight, let files = written?["files"] as? [[String: Any]] {
+            written?["results"] = files.compactMap { $0["path"] as? String }
+        }
+        let nestedOutput = written
         func responseValue(_ key: String) -> Any? {
             result[key] ?? nestedOutput?[key]
         }

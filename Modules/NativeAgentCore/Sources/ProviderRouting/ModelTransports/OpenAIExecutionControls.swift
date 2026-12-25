@@ -37,11 +37,8 @@ public enum OpenAIExecutionControls {
 
     private static func accountModel(model: String, transport: Transport, dataRoot: URL, oauthAuthURL: URL?, preview: Bool = false) -> CodexAccountModelCatalog
         .Model? {
-        CodexAccountModelCatalog.matchingModels(
-            providerID: transport.route,
-            oauthAuthURL: oauthAuthURL ?? ChatGPTTransport.preferredAuthPath(dataRoot: dataRoot),
-            dataRoot: dataRoot, preview: preview
-        ).first { $0.id == model }
+        let auth = oauthAuthURL ?? ChatGPTTransport.preferredAuthPath(dataRoot: dataRoot)
+        return CodexAccountModelCatalog(authURL: auth, preview: preview).models(providerID: transport.route).first { $0.id == model }
     }
 
     static func usesResponses(model: String, dataRoot: URL = PersistenceCore.defaultDataRoot()) -> Bool {
@@ -157,9 +154,7 @@ public enum OpenAIExecutionControls {
     }
 
     static func applyPromptCacheKey(to body: inout [String: Any], call: LLMCall, includesConversationScope: Bool) {
-        let key = includesConversationScope || call.memoryPolicyScope != nil
-            ? ChatGPTTransport.currentPromptCacheKey(call: call) : nil
-        if let key { body["prompt_cache_key"] = key }
-        LLMCallTraceRecorder.recordCacheScope(key)
+        guard includesConversationScope || call.memoryPolicyScope != nil else { return }
+        if let key = ChatGPTTransport.currentPromptCacheKey(call: call) { body["prompt_cache_key"] = key }
     }
 }

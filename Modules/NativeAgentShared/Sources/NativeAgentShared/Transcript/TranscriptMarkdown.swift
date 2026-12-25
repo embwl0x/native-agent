@@ -2,6 +2,14 @@ import Foundation
 
 // Blueprint: | `TranscriptMarkdown.swift` | A message's markdown as document pieces (paragraphs, lists, headings, quotes, code, tables), stamped as blocks |
 
+extension TranscriptBlock.Kind {
+    public var quotedText: String? {
+        guard case .quote(let runs) = self else { return nil }
+        let text = runs.map(\.text).joined().replacingOccurrences(of: "\u{2028}", with: "\n")
+        return text.contains(where: { !$0.isWhitespace }) ? text : nil
+    }
+}
+
 extension TranscriptDocument {
     public static func stamp(_ pieces: [TranscriptPiece], messageID: String, role: String, lead: TranscriptBlock.Lead) -> [TranscriptBlock] {
         var out: [TranscriptBlock] = []
@@ -70,12 +78,15 @@ extension TranscriptDocument {
             case .reply(let runs, _): body = runs
             case .heading(let runs): body = runs.map { run in var bold = run; bold.bold = true; return bold }
             case .quote(let runs): body = [TranscriptRun(text: "> ")] + runs
-            case .listItem(let marker, let depth, let runs): body = [TranscriptRun(text: String(repeating: " ", count: depth) + marker + " ")] + runs
+            case .listItem(let marker, let depth, let runs):
+                var prefix = TranscriptRun(text: String(repeating: " ", count: depth) + marker + " ")
+                prefix.listPrefix = true
+                body = [prefix] + runs
             case .code(_, let text): body = [TranscriptRun(text: text, code: true)]
             default: body = [TranscriptRun(text: lineBreaks(piece.source))]
             }
             if index > 0 {
-                let separator = piece.isListItem && pieces[index - 1].isListItem ? "\u{2028}" : "\u{2028}\u{2028}"
+                let separator = piece.isListItem && pieces[index - 1].isListItem ? "\n" : "\n\n"
                 append(TranscriptRun(text: separator), to: &out)
             }
             for run in body { append(run, to: &out) }
@@ -111,7 +122,7 @@ extension TranscriptDocument {
 
     public static func append(_ run: TranscriptRun, to runs: inout [TranscriptRun]) {
         guard !run.text.isEmpty else { return }
-        if let last = runs.last, last.bold == run.bold, last.italic == run.italic, last.code == run.code, last.strike == run.strike,
+        if let last = runs.last, !last.listPrefix, !run.listPrefix, last.bold == run.bold, last.italic == run.italic, last.code == run.code, last.strike == run.strike,
            last.link == run.link {
             runs[runs.count - 1].text += run.text
         } else {
@@ -120,10 +131,10 @@ extension TranscriptDocument {
     }
 
     public static func lineBreaks(_ text: String) -> String {
-        guard text.utf8.contains(where: { $0 == 10 || $0 == 13 }) else { return text }
-        return text.replacingOccurrences(of: "\r\n", with: "\u{2028}")
-            .replacingOccurrences(of: "\n", with: "\u{2028}")
-            .replacingOccurrences(of: "\r", with: "\u{2028}")
+        guard text.utf8.contains(13) || text.utf8.contains(0xC2) else { return text }
+        return text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .replacingOccurrences(of: "\u{85}", with: "\n")
     }
 
     public static func tableSource(_ table: ChatMarkdownTable) -> String {
@@ -147,13 +158,16 @@ extension TranscriptDocument {
         for (blockIndex, block) in content.enumerated() {
             switch block {
             case .code(let language, let code):
-                out.append(TranscriptPiece(kind: .code(language: language ?? "", text: lineBreaks(code)),
+                out.append(TranscriptPiece(kind: .code(language: language ?? "", text: TranscriptRevealMapping.oneParagraph(code)),
                                            source: "```" + (language ?? "") + "\n" + code + "\n```"))
             case .prose(let prose):
                 let segments = ChatMarkdownTableParser.segments(prose)
                 for (segmentIndex, segment) in segments.enumerated() {
                     switch segment {
-                    case .table(let table):
+                    case .table(var table):
+                        if edge, blockIndex == content.count - 1, segmentIndex == segments.count - 1, text.last?.isNewline == false {
+                            table.unfinished = true
+                        }
                         out.append(TranscriptPiece(kind: .attachment(.table(table)), source: tableSource(table)))
                     case .text(let segmentText):
                         let atEdge = edge && blockIndex == content.count - 1 && segmentIndex == segments.count - 1

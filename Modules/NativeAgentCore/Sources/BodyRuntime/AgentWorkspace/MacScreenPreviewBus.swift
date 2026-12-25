@@ -90,6 +90,7 @@ public enum MacScreenPreviewCaption {
         case "select": return ("Selected", "select")
         case "toggle": return ("Switched", "switch")
         case "scroll": return ("Scrolled", "scroll")
+        case "go_to_folder": return ("Went to a folder in", "go to a folder in")
         case "dismiss": return ("Dismissed", "dismiss")
         case "hover": return ("Hovered over", "hover over")
         case "move": return ("Moved to", "move to")
@@ -137,36 +138,6 @@ public enum MacScreenPreviewCaption {
 
 public enum MacScreenPreviewFrame {
     public static let maxWidth = 960
-
-    public static func previewImage(from image: CGImage, painting geometry: JSONValue) -> CGImage? {
-        guard let fields = geometry.objectValue,
-              let width = fields["width"]?.numberValue(coercingStrings: false, finiteOnly: true), width > 0,
-              let height = fields["height"]?.numberValue(coercingStrings: false, finiteOnly: true), height > 0,
-              let rects = fields["rects"]?.arrayValue,
-              image.width > 0, image.height > 0,
-              image.width <= 32_000_000 / image.height,
-              let context = CGContext(data: nil, width: image.width, height: image.height,
-                  bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
-
-        let pixelWidth = Double(image.width), pixelHeight = Double(image.height)
-        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        context.setFillColor(gray: 24.0 / 255.0, alpha: 1)
-        for value in rects {
-            guard let rect = value.objectValue,
-                  let x = rect["x"]?.numberValue(coercingStrings: false, finiteOnly: true), x >= 0, x <= width,
-                  let y = rect["y"]?.numberValue(coercingStrings: false, finiteOnly: true), y >= 0, y <= height,
-                  let w = rect["width"]?.numberValue(coercingStrings: false, finiteOnly: true), w > 0, w <= width - x,
-                  let h = rect["height"]?.numberValue(coercingStrings: false, finiteOnly: true), h > 0, h <= height - y else { return nil }
-            let left = max(0, (x / width * pixelWidth).rounded(.down) - 2)
-            let top = max(0, (y / height * pixelHeight).rounded(.down) - 2)
-            let right = min(pixelWidth, ((x + w) / width * pixelWidth).rounded(.up) + 2)
-            let bottom = min(pixelHeight, ((y + h) / height * pixelHeight).rounded(.up) + 2)
-            context.fill(CGRect(x: left, y: pixelHeight - bottom, width: right - left, height: bottom - top))
-        }
-        guard let masked = context.makeImage() else { return nil }
-        return previewImage(from: masked)
-    }
 
     public static func previewImage(from image: CGImage) -> CGImage? {
         guard image.width > 0, image.height > 0 else { return nil }

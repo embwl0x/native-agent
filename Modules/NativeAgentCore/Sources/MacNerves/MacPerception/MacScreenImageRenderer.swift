@@ -1,6 +1,4 @@
-import CoreFoundation
 import CoreGraphics
-import ImageIO
 import Foundation
 // Blueprint: | `MacScreenImageRenderer.swift` | Screen image renderer port and image-pixel marker placement |
 
@@ -27,15 +25,6 @@ public protocol MacScreenImageRenderer: Sendable {
         secretFrames: [MacAXFrame],
         downscale: Double
     ) -> CGImage?
-}
-
-extension MacScreenImageRenderer {
-    public func renderImage(shot: MacScreenShot, placements: [MacScreenMarkerPlacement],
-                            secretFrames: [MacAXFrame], downscale: Double) -> CGImage? {
-        guard let data = renderPNG(shot: shot, placements: placements, secretFrames: secretFrames, downscale: downscale),
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
-    }
 }
 
 extension CoreGraphicsMacScreenImageRenderer {

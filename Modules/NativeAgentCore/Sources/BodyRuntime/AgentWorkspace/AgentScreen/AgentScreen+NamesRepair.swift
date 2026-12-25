@@ -19,12 +19,10 @@ extension AgentScreen {
             let bytes: Data
             do { bytes = try Data(contentsOf: url) }
             catch let error as CocoaError where error.code == .fileReadNoSuchFile {
-                return .object(["status": .string("ok"), "effects": .string("none"),
-                    "detail": .string("There is no saved workspace name book.")])
+                return try RepairAnswer(detail: "There is no saved workspace name book.").told(wrote: false)
             }
             if (try? decodeNames(bytes)) != nil {
-                return .object(["status": .string("ok"), "effects": .string("none"),
-                    "detail": .string("Saved workspace names read cleanly.")])
+                return try RepairAnswer(detail: "Saved workspace names read cleanly.").told(wrote: false)
             }
             guard let fields = (try? JSONValue.parse(bytes))?.objectValue else {
                 let archive = try DurableFiles.preserveDamagedFile(at: url)
@@ -43,8 +41,7 @@ extension AgentScreen {
             try DurableFiles.writeDataAtomicDurable(encodeNames(book), to: url)
             let checked = try decodeNames(Data(contentsOf: url))
             AgentMemo.shared.put(namesMemoKey(dataRoot), checked, stamp: [stamp(url)])
-            return .object(["status": .string("ok"), "effects": .string("occurred"),
-                "preserved": .string(archive.path), "set_aside": .array(rejected.sorted().map(JSONValue.string))])
+            return try RepairAnswer(setAside: rejected.sorted().map { .init(name: $0) }, preserved: archive.path).told(wrote: true)
         }
     }
 

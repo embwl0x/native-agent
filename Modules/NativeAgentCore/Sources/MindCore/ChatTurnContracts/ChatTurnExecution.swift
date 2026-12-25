@@ -11,11 +11,11 @@ package final class ChatTurnExecution: Sendable {
         var waiting = false
         var filedPromise = false
         var attachedPixels: [String: (fingerprint: String, frameID: String, image: String, imageID: String)] = [:]
-        var replyImages: [(id: String, block: LLMContentBlock)] = []
+        var pictures: Set<String> = []
+        var originals: [String: FileSystemActions.Original] = [:]
         var records: [ToolDispatchRecord] = []
         var pending: JSONValue?
         var pendingID: String?
-        var pendingInteraction: String?
         var pendingNeed: InlineInteraction?
         var waitingRow: String?
         var waitingRowSynthesized = false
@@ -35,8 +35,7 @@ package final class ChatTurnExecution: Sendable {
     }
     package func attachedPixelFrame(window: String, fingerprint: String) -> (frameID: String, imageID: String)? {
         state.withLock { state in
-            guard let attached = state.attachedPixels[window], attached.fingerprint == fingerprint,
-                  state.replyImages.contains(where: { $0.id == attached.imageID }) else { return nil }
+            guard let attached = state.attachedPixels[window], attached.fingerprint == fingerprint else { return nil }
             return (attached.frameID, attached.imageID)
         }
     }
@@ -54,13 +53,20 @@ package final class ChatTurnExecution: Sendable {
             state.attachedPixels = state.attachedPixels.filter { images.contains($0.value.image) }
         }
     }
-    package func keepReplyImages(_ images: [(id: String, block: LLMContentBlock)]) {
-        guard !images.isEmpty else { return }
-        state.withLock { $0.replyImages = Array(($0.replyImages + images).suffix(LocalToolImage.roundImages)) }
+    package func forgetPixels(_ imageID: String) {
+        state.withLock { state in state.attachedPixels = state.attachedPixels.filter { $0.value.imageID != imageID } }
     }
-    package func replyImage(_ id: String) -> LLMContentBlock? {
-        state.withLock { $0.replyImages.last { $0.id == id }?.block }
+    package func keepOriginals(_ originals: [String: FileSystemActions.Original]) {
+        state.withLock { $0.originals.merge(originals) { first, _ in first } }
     }
+    package func original(_ path: String) -> FileSystemActions.Original? { state.withLock { $0.originals[path] } }
+    package func notePicture(_ id: String) { _ = state.withLock { $0.pictures.insert(id) } }
+    package func shownPicture(_ id: String) -> String? {
+        state.withLock { state in
+            state.pictures.contains(id) ? id : state.attachedPixels.values.first { $0.frameID == id }?.imageID
+        }
+    }
+    package func showed(_ id: String) -> Bool { state.withLock { $0.pictures.contains(id) } }
     package var toolRecords: [ToolDispatchRecord] { state.withLock { $0.records } }
     package func keepTools(_ values: [ToolDispatchRecord]) { state.withLock { $0.records += values } }
     package var pendingApproval: JSONValue? { state.withLock { $0.pending } }
@@ -74,7 +80,7 @@ package final class ChatTurnExecution: Sendable {
     package func waitForApproval() { state.withLock { $0.waiting = true } }
 
     package var waitingInteraction: InlineInteraction? { state.withLock { $0.pendingNeed } }
-    package var waitingForInteraction: Bool { state.withLock { $0.pendingInteraction != nil } }
+    package var waitingForInteraction: Bool { state.withLock { $0.pendingNeed != nil } }
     package var waitingTranscriptRow: String? { state.withLock { $0.waitingRow } }
     package func keepWaitingRow(_ row: String, synthesized: Bool = false) {
         state.withLock { state in
@@ -89,8 +95,7 @@ package final class ChatTurnExecution: Sendable {
     }
     package func waitForInteraction(_ need: InlineInteraction) {
         state.withLock { state in
-            guard state.pendingInteraction == nil else { return }
-            state.pendingInteraction = need.id
+            guard state.pendingNeed == nil else { return }
             state.pendingNeed = need
         }
     }

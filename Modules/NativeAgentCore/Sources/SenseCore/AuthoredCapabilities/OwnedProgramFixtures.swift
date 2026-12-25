@@ -29,7 +29,7 @@ public actor OwnedProgramFixtures: OwnedProgramHostProfile {
     public nonisolated func callArgumentsForEvidence(_ id: String, given: [JSONValue]) throws -> [JSONValue] {
         try base.callArgumentsForEvidence(id, given: given)
     }
-    public nonisolated func secretLine(_ text: String) -> Bool { base.secretLine(text) }
+    public nonisolated func shownScript(_ source: String) -> String { base.shownScript(source) }
     public nonisolated func checkNotebook(_ value: Data?, keyedWrite: Bool) async throws {
         try await base.checkNotebook(value, keyedWrite: keyedWrite)
     }

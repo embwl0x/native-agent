@@ -11,12 +11,10 @@ private struct XAIOIDCDiscovery: Sendable {
 
 extension NativeOAuthFlow {
     @concurrent
-    public static func startXAIOAuthFlow(
+    static func startXAIOAuthFlow(
         platform: any NativeOAuthPlatformPort.Type,
-        dataRoot: URL = PersistenceCore.defaultDataRoot()
+        dataRoot: URL, attempt: OAuthSignInAttempts.Attempt
     ) async throws -> OAuthFlowResult {
-        let attempt = signInAttempts.begin(authority: .xAI, dataRoot: dataRoot)
-        defer { signInAttempts.finish(attempt) }
         let server: NativeOAuthLoopbackCallbackServer
         do {
             server = try platform.makeLoopbackSession(

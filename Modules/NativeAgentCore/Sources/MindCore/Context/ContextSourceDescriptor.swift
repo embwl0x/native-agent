@@ -3,6 +3,7 @@ import PersistenceCore
 // Blueprint: | `ContextSourceDescriptor.swift` | Context source descriptors and entity contracts |
 
 public struct ContextEntity: Codable, Equatable, Hashable, Sendable {
+    public static let actKind = "act"
     public let kind: String
     public let id: String
     public let label: String

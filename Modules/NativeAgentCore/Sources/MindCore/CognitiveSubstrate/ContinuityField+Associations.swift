@@ -1,4 +1,5 @@
 import Foundation
+import NativeAgentCore
 import Synchronization
 // Blueprint: | `ContinuityField+Associations.swift` | Association graph weights, token matching and activation spread |
 
@@ -94,17 +95,7 @@ extension ContinuityField {
 
     private func significantTokens(in text: String) -> Set<String> {
         if let known = Self.significantTokensByText.withLock({ $0[text] }) { return known }
-        let stop: Set<String> = [
-            "about", "after", "also", "because", "from", "should", "that",
-            "this", "with", "will", "your", "nativeagent",
-        ]
-        let cleaned = text.lowercased().map { char -> Character in
-            char.isLetter || char.isNumber ? char : " "
-        }
-        let tokens = Set(String(cleaned)
-            .split(separator: " ")
-            .map(String.init)
-            .filter { $0.count >= 4 && !stop.contains($0) })
+        let tokens = Set(RecallLexicalNormalization.tellingWords(text))
         Self.significantTokensByText.withLock { cache in
             if cache.count >= 4096 { cache.removeAll(keepingCapacity: true) }
             cache[text] = tokens

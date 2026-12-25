@@ -4,15 +4,24 @@ import MacNerves
 // Blueprint: | `ApprovalFiler.swift` | Durable approval filing and resolution port bound to the turn |
 
 public protocol ApprovalFiler: Sendable {
-    var pendingCards: (any NonBlockingApprovalFiler)? { get }
-
     func fileApprovalRequest(
         toolName: String,
         surface: String,
         payload: JSONValue,
         reason: String,
         turn: Turn
-    ) async throws -> String
+    ) async throws -> FiledApproval
+}
 
-    func awaitResolution(id: String) async throws -> ApprovalDecision
+public protocol NonBlockingApprovalFiler: ApprovalFiler {}
+
+public enum FiledApproval: Sendable {
+    case pending(id: String, location: String)
+    case resolved(id: String, decision: ApprovalDecision)
+
+    public var id: String {
+        switch self {
+        case .pending(let id, _), .resolved(let id, _): id
+        }
+    }
 }

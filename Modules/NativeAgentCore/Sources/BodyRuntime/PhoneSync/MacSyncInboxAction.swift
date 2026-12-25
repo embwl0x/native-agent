@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `MacSyncInboxAction.swift` | Shared `InboxAction` alias and checked remote message/transaction filename identities |
+// Blueprint: | `MacSyncInboxAction.swift` | Shared `InboxAction` alias and checked remote message and transaction identities |
 
 typealias InboxAction = NativeAgentShared.InboxAction
 
@@ -18,17 +18,6 @@ enum InboxActionFileBoundary {
             messageID: action.msgId,
             transactionID: transactionID
         )
-    }
-
-    static func jsonURL(in directory: URL, validatedID: String) -> URL? {
-        guard isCanonicalUUID(validatedID) else { return nil }
-        let base = directory.standardizedFileURL
-        let candidate = base
-            .appendingPathComponent(validatedID, isDirectory: false)
-            .appendingPathExtension("json")
-            .standardizedFileURL
-        guard candidate.deletingLastPathComponent().path == base.path else { return nil }
-        return candidate
     }
 
     static func isCanonicalUUID(_ value: String) -> Bool {

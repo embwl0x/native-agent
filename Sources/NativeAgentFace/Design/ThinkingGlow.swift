@@ -24,7 +24,7 @@ struct ThinkingGlow: View {
         switch activity {
         case .thinking, .acting: true
         case .writing: wholeTurn
-        case .rest, .needsYou, .still, .trouble, .stopping: false
+        case .rest, .hearing, .needsYou, .still, .trouble, .stopping: false
         }
     }
 }
@@ -42,10 +42,6 @@ private struct ThinkingGlowLayer: View {
     @State private var running = false
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.storageKey]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         let active = thinking && chatPageIsVisible
         Group {
             if running { effect }
@@ -270,10 +266,6 @@ struct HazeBottomGlow: View {
     @FacePreference(HazeColor.storageKey) private var hazeRaw = HazeColor.defaultValue.rawValue
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.storageKey]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         let haze = HazeColor(stored: hazeRaw)
         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             .fill(LinearGradient(
@@ -293,10 +285,6 @@ struct WorkingRim: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        FacePreferences(keys: [HazeColor.storageKey]) { preferenceContent }
-    }
-
-    @ViewBuilder private var preferenceContent: some View {
         let haze = HazeColor(stored: hazeRaw)
         Group {
             if reduceMotion {

@@ -1,108 +1,37 @@
 import Foundation
-
-// Blueprint: | `DocumentExcerpt.swift` | `DocumentExcerpt.selected`; Bounded query-scored passages; absence stays explicit |
+import MacNerves
+// Blueprint: | `DocumentExcerpt.swift` | Chat's bounded first reading, with the file reader's places preserved through topic selection |
 
 enum DocumentExcerpt {
-    enum Selection {
-        case passages(String)
-        case noMatch
-        case unavailable(String)
+    static func selected(_ read: MacDocumentRead.Passages, query: String, dataRoot: URL,
+                         allowance: Int) throws -> (text: String, partial: Bool) {
+        let width = read.unit == "page" ? 1 : 24
+        var windows: [String] = []
+        for start in stride(from: 0, to: read.parts.count, by: width) {
+            let parts = read.parts[start..<min(start + width, read.parts.count)]
+            guard let first = parts.first, let last = parts.last else { continue }
+            let label = first.place == last.place ? "\(first.place)" : "\(first.place)–\(last.place)"
+            let words = parts.map { read.unit == "paragraph" ? "\($0.place): " + $0.text : $0.text }
+            windows.append("[\(read.unit) \(label)]\n" + words.joined(separator: "\n"))
+        }
+        if windows.reduce(0, { $0 + $1.count + 1 }) <= allowance {
+            return (windows.joined(separator: "\n"), false)
+        }
+        let topic = try WorkContextQuery.topics([query], dataRoot: dataRoot)[0]
+        var ranked: [(index: Int, score: Double)] = []
+        for index in windows.indices {
+            try Task.checkCancellation()
+            ranked.append((index, topic.score(windows[index])))
+        }
+        ranked.sort { $0.score == $1.score ? $0.index < $1.index : $0.score > $1.score }
+        var chosen: [Int: String] = [:], remaining = allowance
+        for (index, score) in ranked {
+            if remaining <= 1 || (score == 0 && !chosen.isEmpty) { break }
+            let text = windows[index]
+            let kept = text.count <= remaining ? text : String(text.prefix(remaining - 1)) + "…"
+            chosen[index] = kept
+            remaining -= kept.count + 1
+        }
+        return (chosen.keys.sorted().compactMap { chosen[$0] }.joined(separator: "\n"), true)
     }
-    static let windowLines = 24
-
-    static func selected(text: String, query: String, allowance: Int) -> Selection {
-        guard allowance > 200 else { return .unavailable("The remaining passage allowance is too small.") }
-        let terms = self.terms(query)
-        guard !terms.isEmpty else { return .unavailable("The request contains no usable passage-selection terms.") }
-
-        let lines = text.components(separatedBy: "\n")
-
-        var scored: [(start: Int, score: Int)] = []
-        var start = 0
-        while start < lines.count {
-            let end = min(start + windowLines, lines.count)
-            let hay = lines[start..<end].joined(separator: " ").lowercased()
-            var score = 0
-            for term in terms where hay.contains(term) { score += 1 }
-            if score > 0 { scored.append((start, score)) }
-            start = end
-        }
-        guard !scored.isEmpty else { return .noMatch }
-
-        let ranked = scored.sorted {
-            $0.score == $1.score ? $0.start < $1.start : $0.score > $1.score
-        }
-        var chosen: [Int] = []
-        var used = 0
-        for window in ranked {
-            let end = min(window.start + windowLines, lines.count)
-            let body = lines[window.start..<end].joined(separator: "\n")
-            let cost = body.count
-                + renderOverhead(start: window.start, end: end, total: lines.count)
-            if used + cost > allowance {
-                if chosen.isEmpty { break }
-                continue
-            }
-            chosen.append(window.start)
-            used += cost
-        }
-        guard !chosen.isEmpty else { return .unavailable("The matching passage does not fit the remaining allowance.") }
-
-        while !chosen.isEmpty {
-            let rendered = render(chosen: chosen, lines: lines)
-            if rendered.count <= allowance { return .passages(rendered) }
-            chosen.removeLast()
-        }
-        return .unavailable("The matching passages do not fit the remaining allowance.")
-    }
-
-    private static func renderOverhead(start: Int, end: Int, total: Int) -> Int {
-        let label = "[lines \(start + 1)–\(end)]\n"
-        let marker = "[… lines \(start + 1)–\(total) not shown …]\n"
-        return label.count + marker.count
-    }
-
-    private static func render(chosen: [Int], lines: [String]) -> String {
-        var out: [String] = []
-        var previousEnd: Int?
-        for windowStart in chosen.sorted() {
-            let end = min(windowStart + windowLines, lines.count)
-            if let previousEnd, previousEnd < windowStart {
-                out.append("[… lines \(previousEnd + 1)–\(windowStart) not shown …]")
-            }
-            out.append("[lines \(windowStart + 1)–\(end)]")
-            out.append(lines[windowStart..<end].joined(separator: "\n"))
-            previousEnd = end
-        }
-        if let previousEnd, previousEnd < lines.count {
-            out.append("[… lines \(previousEnd + 1)–\(lines.count) not shown …]")
-        }
-        return out.joined(separator: "\n")
-    }
-
-    static func terms(_ query: String) -> [String] {
-        let words = query.lowercased()
-            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
-            .map(String.init)
-            .filter { $0.count >= 4 && !stopwords.contains($0) }
-        var seen = Set<String>()
-        var out: [String] = []
-        for word in words where seen.insert(word).inserted {
-            out.append(word)
-            if out.count == 24 { break }
-        }
-        return out
-    }
-
-    private static let stopwords: Set<String> = [
-        "about", "after", "again", "also", "attached", "attachment", "been",
-        "before", "being", "between", "both", "could", "document", "documents",
-        "does", "doing", "done", "each", "else", "file", "files", "from",
-        "give", "have", "here", "into", "just", "know", "like", "look", "make",
-        "more", "most", "much", "need", "only", "over", "please", "same",
-        "should", "some", "such", "take", "tell", "than", "that", "their",
-        "them", "then", "there", "these", "they", "thing", "this", "those",
-        "through", "very", "want", "well", "what", "when", "where", "which",
-        "while", "with", "would", "your",
-    ]
 }

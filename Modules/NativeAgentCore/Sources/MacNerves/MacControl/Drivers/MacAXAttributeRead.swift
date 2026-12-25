@@ -4,7 +4,7 @@ import Foundation
 import Synchronization
 import NativeAgentShared
 import ApplicationServices
-// Blueprint: | `MacAXAttributeRead.swift` | Checked AX reads isolate node gaps, retain sibling evidence and share ordering; a title is drawn text even when the tooltip repeats it |
+// Blueprint: | `MacAXAttributeRead.swift` | Checked AX reads wait for the app as long as the read has, a passive one a quarter second; they isolate node gaps, retain sibling evidence and share ordering; a title is drawn text even when the tooltip repeats it; an app's focused, main and listed windows are only the ones that stand |
 
 package enum MacAXAttributeRead {
     final class Evidence: Sendable {
@@ -44,21 +44,12 @@ package enum MacAXAttributeRead {
         return try context.holding(\.attributeGaps, gaps) { context in try body(gaps, context) }
     }
     static func checked<Value>(context: MacOperationContext, _ body: (MacOperationContext) throws -> Value) throws -> Value {
-        if let evidence = context.evidence {
-            let value: Value
-            do { value = try body(context) }
-            catch { try evidence.check(); throw error }
-            try evidence.check()
-            return value
-        }
-        let reading = Evidence()
-        return try context.holding(\.evidence, reading) { context in
-            let value: Value
-            do { value = try body(context) }
-            catch { try reading.check(); throw error }
-            try reading.check()
-            return value
-        }
+        let evidence = context.evidence ?? Evidence()
+        let value: Value
+        do { value = try body(context.evidence == nil ? context.with(\.evidence, evidence) : context) }
+        catch { try evidence.check(); throw error }
+        try evidence.check()
+        return value
     }
     static func failed(_ error: Error, context: MacOperationContext) {
         if let error = error as? ElementAttributeFailure, let attributeGaps = context.attributeGaps {
@@ -105,7 +96,7 @@ package enum MacAXAttributeRead {
         if let deadline = context.readDeadline {
             let remaining = deadline.timeIntervalSinceNow
             guard remaining > 0 else { return false }
-            _ = AXUIElementSetMessagingTimeout(element, Float(min(0.25, remaining)))
+            _ = AXUIElementSetMessagingTimeout(element, Float(context.observationMode == .passive ? min(0.25, remaining) : remaining))
         }
         return true
     }
@@ -198,8 +189,8 @@ package enum MacAXAttributeRead {
             return try checkedBatch(element, [attribute], context: context)[attribute]
         }
         var pid: pid_t = 0
-        let application = [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute,
-                           kAXFocusedUIElementAttribute, kAXMenuBarAttribute].contains(attribute)
+        let picksWindow = [kAXWindowsAttribute, kAXFocusedWindowAttribute, kAXMainWindowAttribute].contains(attribute)
+        let application = (picksWindow || [kAXFocusedUIElementAttribute, kAXMenuBarAttribute].contains(attribute))
             && AXUIElementGetPid(element, &pid) == .success && pid > 0
             && CFEqual(element, AXUIElementCreateApplication(pid))
         try SystemMacAXElementSource.ensureRenderer(element, refresh: application, context: context)
@@ -211,7 +202,7 @@ package enum MacAXAttributeRead {
         let status = unsafe AXUIElementCopyAttributeValue(element, attribute as CFString, &raw)
         try Task.checkCancellation()
         switch status {
-        case .success: return raw
+        case .success: return application && picksWindow ? context.liveWindows.standing(raw, until: context.readsUntil) : raw
         case .attributeUnsupported, .noValue: return nil
         case .failure: throw ElementAttributeFailure(attribute: attribute, status: status)
         default: throw MacAccessibilityReader.NativeReadFailure(detail: "Accessibility read of \(attribute) failed (AX error \(status.rawValue)).",
@@ -267,13 +258,14 @@ package enum MacAXAttributeRead {
 
     static func boolean(_ raw: CFTypeRef?, attribute: String) throws -> Bool? {
         guard let raw else { return nil }
-        guard CFGetTypeID(raw) == CFBooleanGetTypeID() else {
+        guard let value = raw as? NSNumber else {
             throw MacAccessibilityReader.NativeReadFailure(detail: "Accessibility \(attribute) returned a non-Boolean value.")
         }
-        return CFBooleanGetValue(raw as! CFBoolean)
+        return value.boolValue
     }
 
     package static func copyElement(_ element: AXUIElement, _ attribute: String, context: MacOperationContext) -> AXUIElement? {
+        if let answer = context.seat?.answer(element, attribute, until: context.readsUntil) { return answer }
         guard let raw = copyRaw(element, attribute, context: context) else { return nil }
         guard CFGetTypeID(raw) == AXUIElementGetTypeID() else {
             failed(MacAccessibilityReader.NativeReadFailure(detail: "Accessibility \(attribute) returned a non-element value."), context: context)
@@ -392,6 +384,7 @@ package enum MacAXAttributeRead {
         }
         func boundedArray(limit: Int) throws -> [AnyObject] {
             guard limit > 0 else { return [] }
+            if attribute == kAXWindowsAttribute { return Array(try wholeArray().prefix(limit)) }
             if let knownCount, knownCount <= limit { return try wholeArray() }
             guard prepare(element, context: context) else {
                 throw MacAccessibilityReader.NativeReadFailure(detail: "Accessibility child-array preparation failed or exhausted the reader time budget.")
@@ -592,8 +585,7 @@ package enum MacAXAttributeRead {
             guard try checkedText(sibling, kAXRoleAttribute, context: context) == "AXStaticText" else { return nil }
             guard let text = try captionText(sibling) else { continue }
             guard let frame = try checkedFrame(sibling, context: context), frame.h <= 2 * field.h,
-                  MacScreenViewTextRedaction.labelDistance(frame, forValueAt: field,
-                      proximity: MacScreenViewTextRedaction.proximityPoints) != nil else { return nil }
+                  MacScreenViewTextRedaction.captionStands(frame, to: field, reach: MacScreenViewTextRedaction.proximityPoints) != nil else { return nil }
             return text
         }
         return nil
@@ -638,7 +630,7 @@ package enum MacAXAttributeRead {
         try frame(checkedBatch(element, [kAXPositionAttribute, kAXSizeAttribute], context: context, gaps: gaps))
     }
 
-    private static func frame(_ values: Values) throws -> MacAXFrame? {
+    static func frame(_ values: Values) throws -> MacAXFrame? {
         let position = try values[kAXPositionAttribute]
         if values.gaps?.contains(attribute: kAXPositionAttribute) == true { return nil }
         let rawSize = try values[kAXSizeAttribute]

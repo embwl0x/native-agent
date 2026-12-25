@@ -1,27 +1,14 @@
 import Foundation
-import AppKit
 import NativeAgentShared
 
-// Blueprint: | `OAuthSignInButton.swift` | `OAuthSignInButton`: the inline browser sign-in (first run, the empty chat) on an `OAuthSignInFlow`, its words in `OAuthSignInPresentation`, and the `OAuthProvider` accounts that sign in that way |
+// Blueprint: | `OAuthSignInButton.swift` | `OAuthSignInButton`: the inline browser sign-in (setup, empty chat and the waiting turn) on an `OAuthSignInFlow`, its words in `OAuthSignInPresentation`, and the `OAuthProvider` accounts that sign in that way |
 
 import SwiftUI
 struct OAuthSignInButton: View {
-    @ViewBuilder static func accountButtons(offered: Bool = true) -> some View {
-        OAuthSignInButton(provider: .chatgpt, offered: offered)
-        OAuthSignInButton(provider: .xai, offered: offered)
-    }
-
     let provider: OAuthProvider
     var offered = true
     @Environment(AppModel.self) private var appModel
-    @State private var flow: OAuthSignInFlow
-
-    init(provider: OAuthProvider, offered: Bool = true) {
-        self.provider = provider
-        self.offered = offered
-        _flow = State(initialValue: OAuthSignInFlow(provider: provider))
-    }
-
+    private var flow: OAuthSignInFlow { appModel.signInFlow(for: provider) }
     private var authStatus: ProviderSignInStatus? { OAuthSignInPresentation.status(of: provider, in: appModel) }
     private var state: OAuthSignInPresentation.State {
         flow.running ? .running : (authStatus?.isSignedIn == true ? .complete : .idle)
@@ -52,7 +39,7 @@ struct OAuthSignInButton: View {
                 Spacer(minLength: 0)
             }
             .font(ShellType.labelMedium)
-            if let detail = words.guidance ?? authStatus?.detail {
+            if let detail = words.guidance ?? (state == .complete ? authStatus?.detail : nil) {
                 Text(detail)
                     .font(ShellType.caption)
                     .foregroundStyle(ShellInk.quiet)
@@ -64,17 +51,15 @@ struct OAuthSignInButton: View {
                     .foregroundStyle(ShellInk.trouble)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if state != .complete, provider.id == OAuthProvider.chatgpt.id {
-                CodexCLIOfferView(flow: flow)
-            }
         }
-        .onDisappear { flow.cancel() }
     }
 }
 
 struct OAuthProvider: Equatable {
     let id: String
     let displayShort: String
+
+    static let browser = [chatgpt, anthropic, xai]
 
     static let chatgpt = OAuthProvider(
         id: "openai_oauth_direct",
@@ -116,8 +101,8 @@ enum OAuthSignInPresentation {
         switch state {
         case .running:
             return ButtonControl(
-                title: "Signing in…", isDisabled: true,
-                showsCancel: true, guidance: "Finish signing in in your browser. I'll pick it up here."
+                title: "Signing in to \(providerDisplayShort)…", isDisabled: true,
+                showsCancel: true, guidance: "Finish in your browser. I'll pick it up here."
             )
         case .complete:
             return ButtonControl(title: "Sign in to \(providerDisplayShort) again", isDisabled: false)

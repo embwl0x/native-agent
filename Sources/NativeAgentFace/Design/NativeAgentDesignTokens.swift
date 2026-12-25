@@ -1,39 +1,28 @@
 import SwiftUI
 import AppKit
 import NativeAgentShared
-// Blueprint: | `NativeAgentDesignTokens.swift` | Mac values: `NativeAgentShell` inks, fills and scrim, the card palette with its sheet ground one rung below, `QuietCard` for SwiftUI and AppKit, the `ShellRadius` ladder, `ShellSheetSize`, page metrics, the `hair` spacing step and brand; the rest of spacing lives in Shared |
+// Blueprint: | `NativeAgentDesignTokens.swift` | Mac values: `NativeAgentShell`, the shell's names for the shared inks and washes (`NativeAgentMaterial`) with the grounds, fills, lift and scrim only the Mac has, the card palette with its sheet ground one rung below, `QuietCard` for SwiftUI and AppKit, the `ShellRadius` ladder, `ShellSheetSize`, page metrics and the `hair` spacing step; the rest of spacing lives in Shared |
 
 enum NativeAgentShell {
-    static let room       = Color.adaptive(dark: 0x12161F, light: 0xF7F6F3)
+    static let room       = NativeAgentMaterial.room
     static let rail       = Color.adaptive(dark: 0x121315, light: 0xF3F2EF)
     static let list       = Color.adaptive(dark: 0x17181B, light: 0xF5F4F1)
-    static let text       = Color(nsColor: TranscriptLook.Mac.text)
-    static let secondary  = Color(nsColor: TranscriptLook.Mac.secondary)
-    static let tertiary   = Color(nsColor: NSColor(name: nil) {
-        switch $0.name {
-        case .vibrantDark: NSColor.white.withAlphaComponent(0.75)
-        case .vibrantLight: NSColor.black.withAlphaComponent(0.7)
-        case .darkAqua: NSColor.white.withAlphaComponent(0.4)
-        case .aqua: NSColor.black.withAlphaComponent(0.45)
-        default: .tertiaryLabelColor
-        }
-    })
-    static let needsYou   = Color.adaptive(dark: 0x06B6D4, light: 0x0B5F76)
-    static let trouble    = TranscriptLook.Mac.trouble
-    static let calm       = Color.adaptive(dark: 0x34C759, light: 0x136224)
+    static let text       = NativeAgentMaterial.text
+    static let secondary  = NativeAgentMaterial.secondary
+    static let tertiary   = NativeAgentMaterial.tertiary
+    static let needsYou   = NativeAgentMaterial.needsYou
+    static let trouble    = NativeAgentMaterial.trouble
+    static let calm       = NativeAgentMaterial.calm
 
+    static let lift       = Color(nsColor: NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            ? NSColor.white.withAlphaComponent(0.12) : NSColor.white.withAlphaComponent(0.7)
+    })
     static let quietFill  = Color(nsColor: .quaternarySystemFill)
-    static let softFill   = primaryTint(dark: 0.08, light: 0.11)
-    static let pressedFill = primaryTint(dark: 0.12, light: 0.16)
+    static let softFill   = NativeAgentMaterial.softFill
+    static let pressedFill = NativeAgentMaterial.pressedFill
     static let hairline   = Color(nsColor: .separatorColor)
     static let scrim      = Color.black.opacity(0.55)
-
-    private static func primaryTint(dark: Double, light: Double) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-            return isDark ? NSColor.white.withAlphaComponent(dark) : NSColor.black.withAlphaComponent(light)
-        })
-    }
 }
 
 enum TodayPalette {
@@ -73,9 +62,9 @@ enum QuietCard {
 
 enum ShellRadius {
     static let control = NativeAgentRadius.control
-    static let inline = NativeAgentRadius.card
-    static let card: CGFloat = 12
-    static let plate: CGFloat = 18
+    static let inline = NativeAgentRadius.inline
+    static let card = NativeAgentRadius.card
+    static let plate = NativeAgentRadius.plate
     static let pane: CGFloat = 22
 }
 
@@ -114,8 +103,4 @@ enum TodayMetrics {
 
 enum NativeAgentLayout {
     static let cardPadding: CGFloat = NativeAgentSpacing.lg
-}
-
-enum NativeAgentBrand {
-    static let accentDeep   = Color(hex: 0x0E7490)
 }

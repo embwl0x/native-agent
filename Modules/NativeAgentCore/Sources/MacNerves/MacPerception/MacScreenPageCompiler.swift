@@ -15,7 +15,8 @@ public enum MacScreenPageCompiler {
         switch attributes.subrole ?? attributes.role {
         case "AXLandmarkNavigation": return name ?? "Navigation"
         case "AXLandmarkMain": return name ?? "Main content"
-        case "AXLandmarkComplementary", "AXOutline": return name ?? "Sidebar"
+        case "AXLandmarkComplementary": return name ?? "Sidebar"
+        case "AXOutline": return name ?? (attributes.frame.map { $0.h > $0.w } == true ? "Sidebar" : "Outline")
         default: return nil
         }
     }
@@ -54,8 +55,7 @@ public enum MacScreenPageCompiler {
     }
 
     static func actLine(frameID: String) -> String {
-        "Act: act {frame_id: \"\(frameID)\", handle: \"<an item's [handle]>\", verb: \"<one of its verbs>\"}."
-            + " A verb printed with its own [handle] acts through that handle: press, or the verb in parentheses."
+        "mac.act {frame_id:\"\(frameID)\", handle:\"<handle>\", verb:\"<verb>\"}. For a verb's own [handle], use press or the verb in parentheses."
     }
 
     static func unnamedInputKind(_ role: String) -> String? {

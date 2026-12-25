@@ -77,7 +77,7 @@ public enum EngineFaceCognitionProjection {
         let proposals = detail.schemaProposals.map { proposal in
             row(proposal.id.uuidString, proposal.title,
                 [proposal.body, proposal.replacementDescription, proposal.target, String(format: "Confidence %.2f", proposal.confidence)]
-                    .joined(separator: "\n"), state: proposal.status.rawValue, date: proposal.createdAt)
+                    .compactMap(\.self).joined(separator: "\n"), state: proposal.status.rawValue, date: proposal.createdAt)
         }
         let receipts: [PartFace.Row]
         switch detail.receiptRead {

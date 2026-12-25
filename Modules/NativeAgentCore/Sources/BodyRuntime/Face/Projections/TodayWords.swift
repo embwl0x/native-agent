@@ -1,51 +1,38 @@
 import Foundation
-// Blueprint: | `TodayWords.swift` | Today text formatting |
-
+import NativeAgentShared
+// Blueprint: | `TodayWords.swift` | Text as one line: markup out, and separate lines each ending as a sentence unless the next one carries it on |
 
 public enum TodayWords {
-    public static func spelled(_ count: Int) -> String {
-        switch count {
-        case 1: return "One"
-        case 2: return "Two"
-        case 3: return "Three"
-        case 4: return "Four"
-        case 5: return "Five"
-        case 6: return "Six"
-        case 7: return "Seven"
-        case 8: return "Eight"
-        case 9: return "Nine"
-        case 10: return "Ten"
-        default: return "Several"
-        }
-    }
-
-    public static func spelledLower(_ count: Int) -> String {
-        spelled(count).lowercased()
-    }
-
     public static func plain(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return "" }
         text = unlinked(text)
-        let lines = text.split(whereSeparator: \.isNewline).map { rawLine -> String in
-            var line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-            var wasHeading = false
+        var said = "", ended = false
+        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            var stands = ended, heading = false
             while let first = line.first, first == "#" || first == ">" {
-                wasHeading = wasHeading || first == "#"
+                stands = stands || first == "#"
+                heading = heading || first == "#"
                 line.removeFirst()
                 line = line.trimmingCharacters(in: .whitespaces)
             }
-            if wasHeading, let last = line.last, !".!?:".contains(last) { line += "." }
             for bullet in ["- ", "* ", "+ "] where line.hasPrefix(bullet) {
                 line.removeFirst(bullet.count)
+                stands = true
             }
             line.removeAll { $0 == "*" || $0 == "`" || $0 == "\\" }
-            return line.trimmingCharacters(in: .whitespaces)
+            line = line.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { ended = !said.isEmpty; continue }
+            if !said.isEmpty {
+                let space = TextBoundary.space(said.last, line.first)
+                if !space.isEmpty && (stands || line.first?.isLowercase == false) { said = SentenceEnd.of(said) }
+                said += stands ? " " : space
+            }
+            said += line
+            ended = heading
         }
-        return lines
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return said
     }
 
     private static func unlinked(_ text: String) -> String {
@@ -72,15 +59,18 @@ public enum TodayWords {
     public static func bounded(_ text: String, limit: Int) -> String {
         guard text.count > limit else { return text }
         let window = text.prefix(limit)
-        if let stop = window.lastIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }),
-           window.distance(from: window.startIndex, to: stop) >= limit / 2 {
-            return String(window[...stop])
+        if let end = SentenceEnd.boundary(in: window), window.distance(from: window.startIndex, to: end) > limit / 2 {
+            return String(window[..<end])
         }
-        if let space = window.lastIndex(of: " ") {
-            let head = String(window[..<space]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !head.isEmpty { return head + "…" }
-        }
-        return String(window) + "…"
+        return TextBoundary.words(window).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+
+    static func once(_ words: String, beside title: String) -> String {
+        guard let colon = words.range(of: ": ") else { return words }
+        let cut = CharacterSet(charactersIn: "… .")
+        let rest = words[colon.upperBound...].trimmingCharacters(in: cut), title = title.trimmingCharacters(in: cut)
+        guard !rest.isEmpty, !title.isEmpty, title.hasPrefix(rest) || rest.hasPrefix(title) else { return words }
+        return words[..<colon.lowerBound] + "."
     }
 
     public static func line(_ text: String, limit: Int = 180) -> String {
@@ -116,7 +106,16 @@ public enum TodayWords {
     }
 
     public static func withoutIDs(_ text: String) -> String {
-        var out = text
+        var run = 0
+        let named = text.utf8.contains { byte in
+            let hex = switch byte {
+            case UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "A")...UInt8(ascii: "F"), UInt8(ascii: "a")...UInt8(ascii: "f"): true
+            default: false
+            }
+            run = hex ? run + 1 : 0
+            return run == 8
+        }
+        var out = !named ? text : text
             .replacing(/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/, with: "")
             .replacing(/\b[A-Za-z]+[-_][0-9A-Fa-f]{8,}\b/, with: "")
             .replacing(/\b(?=[0-9A-Fa-f]*[0-9])[0-9A-Fa-f]{12,}\b/, with: "")
@@ -131,11 +130,8 @@ public enum TodayWords {
     public static func firstSentence(_ text: String, limit: Int = 180) -> String {
         let stripped = plain(text)
         guard !stripped.isEmpty else { return "" }
-        var sentence = stripped
-        if let stop = stripped.firstIndex(where: { $0 == "." || $0 == "!" || $0 == "?" }) {
-            sentence = String(stripped[stripped.startIndex...stop])
-        }
-        return bounded(sentence, limit: limit)
+        let end = SentenceEnd.boundary(in: stripped[...], first: true) ?? stripped.endIndex
+        return bounded(String(stripped[..<end]), limit: limit)
     }
 
     public static func capitalizedFirst(_ text: String) -> String {

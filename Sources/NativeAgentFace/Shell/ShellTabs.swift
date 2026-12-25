@@ -1,44 +1,7 @@
-import AppKit
 import SwiftUI
 import NativeAgentShared
 
-// Blueprint: | `ShellTabs.swift` | Shell page/tab components: `ShellTabs`, words with a "here" bar under the chosen one that travels on a spring, one keyboard stop whose arrows move the choice, a tab group to VoiceOver, scrolling sideways (keeping the choice in view) when the words outgrow their column; shared scroll gutter (none inside a HUD pane, whose knob keeps its own lane, `HUDScroller`), tabbed page layout and the dissolve a page's scrolling content fades by (its top under the page's header, and on a page that scrolls its rows its bottom too, the gap held as the scroll content's own margin so a list and a stack both keep it; a hard edge under Reduce Transparency) |
-
-extension View {
-    func pageScrollColumn() -> some View {
-        modifier(PageScrollColumn())
-    }
-}
-
-@MainActor @Observable
-final class ShellScrollGutter {
-    static let shared = ShellScrollGutter()
-    private(set) var width: CGFloat = ShellScrollGutter.current()
-    @ObservationIgnored private var observer: NSObjectProtocol?
-
-    private init() {
-        observer = NotificationCenter.default.addObserver(
-            forName: NSScroller.preferredScrollerStyleDidChangeNotification,
-            object: nil, queue: .main
-        ) { _ in
-            Task { @MainActor in ShellScrollGutter.shared.width = ShellScrollGutter.current() }
-        }
-    }
-
-    private static func current() -> CGFloat {
-        NSScroller.preferredScrollerStyle == .legacy
-            ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy)
-            : 0
-    }
-}
-
-private struct PageScrollColumn: ViewModifier {
-    @Environment(\.hudFeel) private var hud
-
-    func body(content: Content) -> some View {
-        content.contentMargins(.trailing, hud == nil ? ShellScrollGutter.shared.width : 0, for: .scrollContent)
-    }
-}
+// Blueprint: | `ShellTabs.swift` | Shell page/tab components: `ShellTabs`, words with a "here" bar under the chosen one that travels on a spring, one keyboard stop whose arrows move the choice, a tab group to VoiceOver, scrolling sideways (keeping the choice in view) when the words outgrow their column; tabbed page layout (a tab once opened stays mounted and reads only while it is in front) and the dissolve a page's scrolling content fades by at its top (its foot fades into the ask bar, `ShellPageSpace`; the gap held as the scroll content's own margin so a list and a stack both keep it; a hard edge under Reduce Transparency) |
 
 struct ShellTabs<Key: Hashable>: View {
     let tabs: [ShellTab<Key>]
@@ -115,7 +78,7 @@ struct ShellTabs<Key: Hashable>: View {
 
     private func reveal(_ key: Key, in proxy: ScrollViewProxy, animated: Bool) {
         withAnimation(animated ? Animation.respecting(NativeAgentMotion.quickCurve, reduceMotion: reduceMotion) : nil) {
-            proxy.scrollTo(key, anchor: .center)
+            proxy.scrollTo(key, anchor: animated ? .center : nil)
         }
     }
 }
@@ -164,6 +127,7 @@ struct ShellTabbedPage<Key: Hashable, Content: View>: View {
     @ViewBuilder let content: (Key) -> Content
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.quietRailTab) private var quietRailTab
+    @State private var opened: Set<Key> = []
 
     var body: some View {
         let shown = quietOffscreenRead
@@ -173,9 +137,21 @@ struct ShellTabbedPage<Key: Hashable, Content: View>: View {
             ShellTabs(tabs: tabs, selection: quietOffscreenRead ? .constant(shown) : $selection)
                 .padding(.top, NativeAgentSpacing.md)
                 .pageColumn()
-            content(shown)
-                .id(shown)
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            ZStack(alignment: .topLeading) {
+                ForEach(tabs.filter { $0.key == shown || opened.contains($0.key) }) { tab in
+                    let front = tab.key == shown
+                    content(tab.key)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                        .background(ShellPageFocusRelease(shown: front))
+                        .faceStage(\.facePageStage, shown: front)
+                        .animation(front ? NativeAgentMotion.crossfade : nil) { $0.opacity(front ? 1 : 0) }
+                        .allowsHitTesting(front)
+                        .accessibilityHidden(!front)
+                        .accessibilityElement(children: front ? .contain : .ignore)
+                }
+            }
+            .animation(nil, value: shown)
+            .onChange(of: shown, initial: true) { opened.insert($1) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .scrollContentBackground(.hidden)
@@ -190,7 +166,6 @@ private let aliveTopClearBand = NativeAgentSpacing.sm
 
 private struct AliveDissolve: ViewModifier {
     let gap: CGFloat
-    let bottom: CGFloat
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
@@ -202,8 +177,6 @@ private struct AliveDissolve: ViewModifier {
                     LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
                         .frame(height: reduceTransparency ? 0 : gap - aliveTopClearBand)
                     Color.black
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: reduceTransparency ? 0 : bottom)
                 }
                 .ignoresSafeArea(edges: .bottom)
             }
@@ -212,10 +185,10 @@ private struct AliveDissolve: ViewModifier {
 
 extension View {
     func aliveTopDissolve(gap: CGFloat = NativeAgentSpacing.pageInset) -> some View {
-        safeAreaPadding(.top, gap).modifier(AliveDissolve(gap: gap, bottom: 0))
+        safeAreaPadding(.top, gap).modifier(AliveDissolve(gap: gap))
     }
 
-    func aliveScrollDissolve(gap: CGFloat, bottom: CGFloat) -> some View {
-        contentMargins(.top, gap, for: .scrollContent).modifier(AliveDissolve(gap: gap, bottom: bottom))
+    func aliveScrollDissolve(gap: CGFloat) -> some View {
+        contentMargins(.top, gap, for: .scrollContent).modifier(AliveDissolve(gap: gap))
     }
 }

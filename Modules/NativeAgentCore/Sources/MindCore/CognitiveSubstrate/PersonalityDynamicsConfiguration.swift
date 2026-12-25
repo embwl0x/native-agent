@@ -28,7 +28,6 @@ public struct PersonalityDynamicsConfiguration: Sendable, Equatable {
 
 
     public let fingerprintTintHalfLife: TimeInterval = 300
-    public let personaValenceLift: Double = 0
     public let feltIntensityFloor: Double = 0.14
 
 

@@ -247,7 +247,7 @@ extension SystemMacAXElementSource {
             switch end {
             case .failed(let error): throw error
             case .stopped: throw context.cancellationError
-            case .held, .patience: break
+            case .held, .quiet, .patience: break
             }
         }
 
@@ -345,7 +345,7 @@ extension SystemMacAXElementSource {
                 }
                 if state.prepared && !refresh { return false }
                 let app = AXUIElementCreateApplication(pid)
-                _ = AXUIElementSetMessagingTimeout(app, Float(min(0.25, deadline.timeIntervalSinceNow)))
+                _ = AXUIElementSetMessagingTimeout(app, Float(max(0.001, deadline.timeIntervalSinceNow)))
                 defer { _ = AXUIElementSetMessagingTimeout(app, 0) }
                 func fail(_ detail: String) -> MacAccessibilityReader.NativeReadFailure {
                     state.prepared = false
@@ -486,7 +486,7 @@ extension SystemMacAXElementSource {
             let item = queue[at], element = item.element; at += 1
             if visited.contains(where: { CFEqual($0, element) }) { continue }
             visited.append(element)
-            _ = AXUIElementSetMessagingTimeout(element, Float(min(0.25, max(0.001, deadline.timeIntervalSinceNow))))
+            _ = AXUIElementSetMessagingTimeout(element, Float(max(0.001, deadline.timeIntervalSinceNow)))
             defer { _ = AXUIElementSetMessagingTimeout(element, 0) }
             var raw: CFTypeRef?
             guard unsafe AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &raw) == .success,

@@ -11,12 +11,17 @@ extension NativeAgentEngine {
         let now = Date()
         let epoch = UInt64(now.timeIntervalSince1970 * 1000)
         var facts: [String: JSONValue] = [:]
-        var keys: [String: JSONValue] = [:]
+        var keys = Self.memoryPageKeys
         var memoryLevers: [String: PartFace.Row] = [:]
         var memoryOrder: [String] = []
         var proposalLevers: [PartFace.Row] = []
         var kept: [MindCore.MemoryRecord]?
-        do { kept = try await memory.refreshMemories().filter { permitsMemory($0, surface: surface) } }
+        var all: KeptMemories?
+        do {
+            let reading = try await keptMemories(surface: surface, now: now)
+            kept = reading.shown
+            all = reading
+        }
         catch is CancellationError { throw CancellationError() }
         catch { facts["kept"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)]) }
         await memory.refreshSearch(surface: surface)
@@ -34,20 +39,17 @@ extension NativeAgentEngine {
         }
         try Task.checkCancellation()
         let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, (kept ?? []).map(\.extras) + (found ?? []).map(\.extras))
+        let person = MemoryDataProvenance.toldByPerson(dataRoot: dataRoot).by
         func memories(_ records: [MindCore.MemoryRecord]) -> JSONValue {
             .array(records.map { record -> JSONValue in
-                let id = PartFace.Value.string(record.id)
-                let pin: PageKeyAction = record.pinned == true ? .calls("unpin", "memory.rewrite", ["id": id, "pinned": .bool(false)])
-                    : .calls("pin", "memory.pin", ["id": id])
-                keys["memory:" + record.id] = .object(["open": .string(MemoriesFaceTarget.memory(record.id).link),
-                    "actions": .array([pin.json])])
+                keys["memory:" + record.id] = Self.memoryKey(record)
                 if memoryLevers[record.id] == nil {
                     memoryOrder.append(record.id)
                     let excerpt = TodayWords.line(ContextSecretContentPolicy.redactedFragment(record.text), limit: 96)
                     memoryLevers[record.id] = .init(id: "memory:" + record.id, title: excerpt.isEmpty ? "An empty note" : excerpt,
-                        actions: [.init(id: "forget", label: "Forget this…", role: .destructive, call: PartFace.Call("memory.forget", ["id": id]))])
+                        actions: [Self.forgetLever(record.id)])
                 }
-                return memoriesFact(record, trust: trust, now: now)
+                return memoriesFact(record, trust: trust, person: person, now: now)
             })
         }
         func unavailable(_ reason: String) -> JSONValue { .object(["state": .string("unavailable"), "reason": .string(reason)]) }
@@ -66,25 +68,24 @@ extension NativeAgentEngine {
                         keys[row.row] = .object(["open": .string(row.link)])
                         memoryOrder.append(choice.id)
                         memoryLevers[choice.id] = .init(id: row.row, title: ContextSecretContentPolicy.redactedFragment(choice.title),
-                            actions: [.init(id: "forget", label: "Forget this…", role: .destructive,
-                                           call: PartFace.Call("memory.forget", ["id": .string(choice.id)]))])
-                        return .object(["id": .string(row.row), "title": .string(choice.title), "detail": .string(choice.detail)])
+                            actions: [Self.forgetLever(choice.id)])
+                        return Self.memoryFact(choice)
                     })])
             } catch is CancellationError { throw CancellationError() }
             catch { facts["hands"] = unavailable(error.localizedDescription) }
         }
-        if let kept { facts["kept"] = .object(["state": .string("available"), "memories": memories(kept)]) }
+        if let kept, let all {
+            facts["kept"] = .object(all.facts.merging(["state": .string("available"), "memories": memories(kept)]) { own, _ in own })
+            keys.merge(KeptMemories.keys) { own, _ in own }
+        }
         do {
             let waiting = try await memory.proposals(status: "pending").filter { permitsProposal($0, surface: surface) }
             facts["waiting"] = .object(["state": .string("available"), "proposals": .array(waiting.map { proposal -> JSONValue in
-                let review = { (decision: String) in PartFace.Call("memory.review", ["id": .string(proposal.id), "decision": .string(decision)]) }
                 let title = ContextSecretContentPolicy.redactedFragment(proposal.content)
-                proposalLevers.append(.init(id: "proposal:" + proposal.id, title: title,
-                    at: ContextSecretContentPolicy.redactedFragment(proposal.createdAt), tone: .attention,
-                    actions: [.init(id: "accept", label: "Keep", role: .primary, call: review("accept")),
-                              .init(id: "reject", label: "Don't keep", role: .destructive, call: review("reject"))]))
-                return .object(["id": .string(proposal.id), "content": .string(proposal.content), "createdAt": .string(proposal.createdAt),
-                    "kind": faceText(proposal.metadata?.objectValue?["kind"]?.stringValue)])
+                let row = MemoriesFaceTarget.proposal(proposal.id)
+                proposalLevers.append(.init(id: row.row, title: title, at: ContextSecretContentPolicy.redactedFragment(proposal.createdAt),
+                    tone: .attention, open: surface == nil ? row.link : nil, actions: Self.reviewLevers(proposal.id)))
+                return Self.memoryFact(waiting: proposal)
             })])
         }
         catch is CancellationError { throw CancellationError() }
@@ -94,7 +95,7 @@ extension NativeAgentEngine {
         try Task.checkCancellation()
 
         facts["query"] = faceText(query.flatMap { $0.isEmpty ? nil : $0 })
-        keys["search-field"] = .object(["set": .object(PartFace.Call("memories.search").input)])
+
         if let query, query.count >= 3 {
             var records: JSONValue = .null
             if let found { records = .object(["state": .string("available"), "memories": memories(found)]) }
@@ -111,7 +112,7 @@ extension NativeAgentEngine {
                 permitsProposal($0, surface: surface)
             }.map { proposal -> JSONValue in
                 keys["rejected:" + proposal.id] = .object(["open": .string(MemoriesFaceTarget.rejected(proposal.id).link)])
-                return .object(["id": .string(proposal.id), "content": .string(proposal.content), "createdAt": .string(proposal.createdAt)])
+                return Self.memoryFact(rejected: proposal)
             })])
         }
         let weeks = (this: MemoryRecoveryReadout.isoWeek(), last: MemoryRecoveryReadout.isoWeek(ago: 1))
@@ -130,27 +131,14 @@ extension NativeAgentEngine {
         facts["statusFailures"] = .array(statusFailures.map { failure in
             .object(["endpoint": .string(failure.endpoint), "label": .string(failure.label), "reason": .string(failure.error.localizedDescription)])
         })
-        facts["total"] = await memory.totalCount.map { JSONValue.int(Int64($0)) } ?? .null
-        facts["momentSource"] = .string(MemoryMoments.sourcePrefix)
-        keys["graph"] = .object(["open": .string(MemoriesFaceTarget.graph.link)])
-        keys["upkeep"] = .object(["open": .string(MemoriesFaceTarget.upkeep.link)])
-        keys["refresh"] = .object(["actions": .array([PageKeyAction.calls("refresh", "memories.refresh").json])])
+        facts["total"] = all.map { JSONValue.int(Int64($0.total)) } ?? .null
         facts["keys"] = .object(keys)
-        var texts: [String] = []
-        facts = facts.mapValues { value in
-            value.mapStrings { text in
-                let safe = ContextSecretContentPolicy.redactedFragment(text)
-                texts.append(safe)
-                return safe
-            }
-        }
-        facts["clusters"] = .array(memoriesClusters(texts).map(JSONValue.string))
         let keyLevers = [PartFace.Section(id: "waiting", title: "Waiting for you", style: .list, rows: proposalLevers),
                          PartFace.Section(id: "kept", title: "What I've kept", style: .list, rows: memoryOrder.compactMap { memoryLevers[$0] })]
-        return PartFaces.Packet(facts: .object(facts), epoch: epoch, keyLevers: keyLevers)
+        return PartFaces.Packet(facts: memoryPageFacts(facts), epoch: epoch, keyLevers: keyLevers)
     }
 
-    private func permitsMemory(_ record: MindCore.MemoryRecord, surface: String?) -> Bool {
+    func permitsMemory(_ record: MindCore.MemoryRecord, surface: String?) -> Bool {
         guard let surface else { return true }
         return MemoryRecordDisclosurePolicy.classify(record)?.permits(surface: surface, personaID: nil) == true
     }
@@ -161,36 +149,96 @@ extension NativeAgentEngine {
             tags: nil, metadata: proposal.metadata)?.permits(surface: surface, personaID: nil) == true
     }
 
-    private func memoriesFact(_ record: MindCore.MemoryRecord, trust: PeerDataTaint.TrustRead, now: Date) -> JSONValue {
-        let updated = record.updatedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let stamp = updated.flatMap { $0.isEmpty ? nil : $0 } ?? record.createdAt
-        let ordered = record.updatedAt.flatMap { UserDisplayFormatters.parseISOTimestamp($0) } ?? UserDisplayFormatters.parseISOTimestamp(record.createdAt)
-        let calendar = Calendar(identifier: .iso8601)
+    nonisolated static func memoryKey(_ record: MindCore.MemoryRecord) -> JSONValue {
+        let id = PartFace.Value.string(record.id)
+        let pin: PageKeyAction = record.pinned == true ? .calls("unpin", "memory.rewrite", ["id": id, "pinned": .bool(false)])
+            : .calls("pin", "memory.pin", ["id": id])
+        var key: [String: JSONValue] = ["actions": .array([(record.hasEnded()
+            ? PageKeyAction.calls("takeback", "memory.rewrite", ["id": id, "restore": .bool(true)]) : pin).json])]
+        if MemoryLifecycle.isRecallEligible(record.lifecycle) { key["open"] = .string(MemoriesFaceTarget.memory(record.id).link) }
+        return .object(key)
+    }
+
+    nonisolated static func forgetLever(_ id: String) -> PartFace.Action {
+        .init(id: "forget", label: "Forget this…", role: .destructive, call: PartFace.Call("memory.forget", ["id": .string(id)]))
+    }
+
+    nonisolated static func reviewLevers(_ id: String) -> [PartFace.Action] {
+        let review = { (decision: String) in PartFace.Call("memory.review", ["id": .string(id), "decision": .string(decision)]) }
+        return [.init(id: "accept", label: "Keep", role: .primary, call: review("accept")),
+                .init(id: "reject", label: "Don't keep", role: .destructive, call: review("reject"))]
+    }
+
+    nonisolated static func memoryFact(_ choice: PresentationMemory) -> JSONValue {
+        .object(["id": .string(MemoriesFaceTarget.memory(choice.id).row), "title": .string(choice.title), "detail": .string(choice.detail)])
+    }
+
+    nonisolated static func memoryFact(waiting proposal: ProposalRecord) -> JSONValue {
+        .object(["id": .string(proposal.id), "content": .string(proposal.content), "createdAt": .string(proposal.createdAt),
+                 "kind": faceText(proposal.metadata?.objectValue?["kind"]?.stringValue),
+                 "close": faceText(proposal.metadata?.objectValue?[MemoryStorage.closeRejectionKey]?.stringValue)])
+    }
+
+    nonisolated static func memoryFact(rejected proposal: ProposalRecord) -> JSONValue {
+        .object(["id": .string(proposal.id), "content": .string(proposal.content), "createdAt": .string(proposal.createdAt)])
+    }
+
+    func memoriesFact(_ record: MindCore.MemoryRecord, trust: PeerDataTaint.TrustRead, person: String?, now: Date) -> JSONValue {
+        let ordered = KeptMemories.time(of: record)
         return .object([
             "id": .string(record.id), "text": .string(record.text), "pinned": .bool(record.pinned == true),
             "lifecycle": .string(MemoryLifecycle.normalized(record.lifecycle)),
-            "at": faceText(stamp.isEmpty ? nil : stamp), "atReadable": .bool(UserDisplayFormatters.parseISOTimestamp(stamp) != nil),
             "orderSeconds": ordered.map { JSONValue.double($0.timeIntervalSince1970) } ?? .null,
-            "when": ordered.map { date in
-                JSONValue.string(calendar.isDate(date, inSameDayAs: now) ? "today"
-                    : calendar.isDate(date, equalTo: now, toGranularity: .weekOfYear) ? "week" : "earlier")
-            } ?? .null,
+            "when": .string(KeptMemories.Span(of: ordered, now: now).rawValue),
+            "ended": faceText(record.hasEnded(at: now) ? record.validTo.flatMap(UserDisplayFormatters.parseISOTimestamp)
+                .map { Self.dayWords($0, now: now) ?? "today" } : nil),
             "source": faceText(record.sourceRunId),
             "warning": faceText(MemorySenseProvenance.warning(in: record.extras)),
             "from": .array(MemoryDataProvenance.sources(in: record.extras, trust: trust).map(JSONValue.string)),
-            "roots": MemoryDataProvenance.rootsJSON(record.extras, trust: trust),
+            "roots": .array((MemoryDataProvenance.rootsJSON(record.extras, trust: trust).arrayValue ?? []).map { root in
+                Self.toldFact(root.objectValue ?? [:], person: person, now: now)
+            }),
         ])
     }
 
+    private nonisolated static func dayWords(_ date: Date, now: Date) -> String? {
+        let calendar = Calendar.current
+        guard !calendar.isDate(date, inSameDayAs: now) else { return nil }
+        let words = Date.FormatStyle.dateTime.month(.abbreviated).day()
+        return date.formatted(calendar.isDate(date, equalTo: now, toGranularity: .year) ? words : words.year())
+    }
 
-    private func memoriesClusters(_ texts: [String]) -> [String] {
+    private nonisolated static func toldFact(_ root: [String: JSONValue], person: String?, now: Date) -> JSONValue {
+        let by = root["by"]?.stringValue, date = root["at"]?.stringValue.flatMap(UserDisplayFormatters.parseISOTimestamp)
+        let day = date.flatMap { dayWords($0, now: now) }
+        let attested = root["person"]?.boolValue == true && by != nil
+            && [person?.lowercased(), MemoryDataProvenance.unnamedPerson].contains(by?.lowercased())
+        return .object(["how": root["how"] ?? .null, "by": faceText(by), "day": faceText(day), "you": .bool(attested)])
+    }
+
+    static var memoryPageKeys: [String: JSONValue] {
+        [
+            "search-field": .object(["set": .object(PartFace.Call("memories.search").input)]),
+            "graph": .object(["open": .string(MemoriesFaceTarget.graph.link)]),
+            "upkeep": .object(["open": .string(MemoriesFaceTarget.upkeep.link)]),
+            "refresh": .object(["actions": .array([PageKeyAction.calls("refresh", "memories.refresh").json])]),
+        ]
+    }
+
+    func memoryPageFacts(_ input: [String: JSONValue]) -> JSONValue {
         var found = Set<String>()
-        for text in texts {
-            for version in [text, TodayWords.plain(text)] {
-                for character in version where String(character).utf16.count > 1 { found.insert(String(character)) }
+        var facts = input.mapValues { value in
+            value.mapStrings { text in
+                let safe = ContextSecretContentPolicy.redactedFragment(text)
+                for version in [safe, TodayWords.plain(safe)] {
+                    for character in version where String(character).utf16.count > 1 { found.insert(String(character)) }
+                }
+                return safe
             }
         }
-        return found.sorted { $0.utf16.count != $1.utf16.count ? $0.utf16.count > $1.utf16.count : $0 < $1 }
+        let clusters = found.sorted { $0.utf16.count != $1.utf16.count ? $0.utf16.count > $1.utf16.count : $0 < $1 }
+        facts["clusters"] = .array(clusters.map(JSONValue.string))
+        return .object(facts)
     }
 
     @MainActor func memoriesSearch(_ input: [String: JSONValue], surface: String?) throws -> HostVerbEffect {
@@ -229,7 +277,7 @@ extension NativeAgentEngine {
     }
 
     @MainActor func memoriesRefresh() async throws -> String {
-        let kept = try await memory.refreshMemories()
-        return "Read \(kept.count) kept \(kept.count == 1 ? "memory" : "memories") again."
+        let kept = try await keptMemories(surface: nil, now: Date()).total
+        return "Read \(kept) kept \(kept == 1 ? "memory" : "memories") again."
     }
 }

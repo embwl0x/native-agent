@@ -20,19 +20,11 @@ public struct TurnReach: Sendable, Equatable {
     public internal(set) var facts: [String] = []
     public internal(set) var runtime: JSONValue = .null
     public internal(set) var body: JSONValue = .null
-}
-
-struct AgentNowCursor: Sendable {
-    let at: Date?
-    var text: String?
-
-    func delivered(in input: String) -> AgentNowCursor {
-        if let text, !text.isEmpty, !input.contains(text) { return AgentNowCursor(at: nil) }
-        return AgentNowCursor(at: at)
-    }
+    var recalled: [RecalledLine] = []
 }
 
 public struct TurnContext: Sendable {
+    var accountReading: AnswerGround.Reading?
     var answerObligation: Experience.Obligation?
     var privateWorkingMemory: String = ""
     var innerStream: [String] = []
@@ -51,26 +43,25 @@ public struct TurnContext: Sendable {
     public internal(set) var systemPrompt: String?
     public let userMessage: String
     public internal(set) var systemSegments: SystemPromptSegments?
-    public let imageBlocks: [LLMContentBlock]
+    public internal(set) var imageBlocks: [LLMContentBlock]
     public let fluidContextTurn: ContextPreparedTurn?
     public internal(set) var historyMessages: [LLMMessage]
     public internal(set) var turnVolatileBlock: String?
     package var historyReplaySpec: SessionReplaySpec? = nil
     package var historyIdentities: Set<String> = []
     package var historyContextWindow = "0:"
+    package var historyCharacters: Int?
     public var preparationMs: Int64?
     public internal(set) var usageCreditMemoryIDs: [String] = []
+    var settledMessage: String? = nil
     var partsDelivery: (@Sendable (String) -> Void)? = nil
     var bodyFelt: BodyFelt.Pending? = nil
-    var userEye: UserEye.Pending? = nil
-    var agentNow: AgentNowCursor? = nil
-    var recentActsRead: AgentNowCursor? = nil
-    var recentLifeActs: Set<String> = []
-    var lifeShown: [JSONValue] = []
     var partsInMind: AppActions.PartsInMind = ([], [])
+    var met: Met? = nil
     var activeDeskWork: [String] = []
     var cognitiveRuntimeContext: String? = nil
     var cognitiveFeelingFrame: CognitiveFeelingFrame?
+    var cognitiveReminder: CognitiveSubstrate.Reminder?
     public internal(set) var turnReach: TurnReach
     public var resolvedRecalledIds: [String] {
         var out: [String] = []
@@ -126,6 +117,14 @@ public struct TurnContext: Sendable {
         self.turnVolatileBlock = turnVolatileBlock
         self.preparationMs = preparationMs
         self.turnReach = turnReach
+    }
+
+    var heldCharacters: Int { historyCharacters ?? LLMMessage.inputCharacters(historyMessages, system: nil, tools: []) }
+
+    var settledHistory: (messages: Int, characters: Int) {
+        guard let historyCharacters, let last = historyMessages.last else { return (0, 0) }
+        guard last.role == .user else { return (historyMessages.count, historyCharacters) }
+        return (historyMessages.count - 1, historyCharacters - LLMMessage.inputCharacters([last], system: nil, tools: []))
     }
 
     func composing(_ system: SystemPromptSegments, tools: [String]?) -> TurnContext {

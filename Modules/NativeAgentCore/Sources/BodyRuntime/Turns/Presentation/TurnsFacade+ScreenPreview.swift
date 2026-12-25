@@ -43,6 +43,7 @@ extension TurnsFacade {
         let encoded = await TurnPreviewEncoder.shared.encode(update)
         guard activeTurnIDsBySession[identity.sessionId] == identity.turnId else { return }
         let previous = screenPreviewBySession[identity.sessionId]
+        if let previous, previous.updatedAt > update.at { return }
         let replaces = update.replacesImage || update.image != nil || update.readText != nil
         let preview = TurnFace.Preview(
             imageData: replaces ? encoded.imageData : previous?.imageData,

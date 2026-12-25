@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `TranscriptReadout+Attachments.swift` | Attach prepared previews to transcript groups and cards |
+// Blueprint: | `TranscriptReadout+Attachments.swift` | Attach prepared previews to the phone's transcript groups and cards |
 
 extension TranscriptReadout {
     func attachmentPreviews() async -> Self {
@@ -9,11 +9,12 @@ extension TranscriptReadout {
             for original in self.messages {
                 var message = original
                 if var attachments = message.metadata?.attachments {
-                    for index in attachments.indices where attachments[index].type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "image" {
+                    for index in attachments.indices where TranscriptAttachmentKind(type: attachments[index].type) == .image || attachments[index].shape != nil {
                         attachments[index].preview = await TranscriptAttachmentPreviews.shared.read(attachments[index].path)
                     }
                     message.metadata?.attachments = attachments
                 }
+                message.metadata?.shown = nil
                 rows.append(message)
             }
             var projection = self

@@ -11,12 +11,13 @@ import NativeAgentShared
 
 extension AppActions {
     public static func authored(dataRoot: URL = PersistenceCore.defaultDataRoot(), turn: Turn?) throws -> [AppAction] {
-        try checkedInventory(dataRoot: dataRoot, turn: turn).authored
+        try ActionCatalogue.read(dataRoot: dataRoot, turn: turn).authored
     }
 
     static func authored(catalog: [AppAction], snapshot: ToolDispatcher.AuthoredCatalog) throws -> [AppAction] {
+        let known = Set(catalog.map(\.id))
         let tools = snapshot.tools.filter { tool in
-            (!tool.answering || tool.answer != nil) && (tool.action.map { id in !catalog.contains { $0.id == id } } ?? true)
+            (!tool.answering || tool.answer != nil) && (tool.action.map { !known.contains($0) } ?? true)
         }
         let toolsByID = Dictionary(tools.map { ($0.action ?? ToolNameAliases.authoredAction($0.schema.name), $0) },
                                    uniquingKeysWith: { first, _ in first })
@@ -81,8 +82,8 @@ extension AppActions {
             } || PermissionLaw.reach(ofPermissions: nodes.flatMap { $0.tool.permissions }) == .person
             for node in nodes {
                 let member = node.id, tool = node.tool
-                let declaredRead = if case .object(let schema)? = try? JSONValue.parse(tool.schema.parametersJSON) { schema["readOnly"] == .bool(
-                    true) } else { false }
+                let parameters = try JSONValue.parse(tool.schema.parametersJSON)
+                let declaredRead = parameters.objectValue?["readOnly"] == .bool(true)
                 let answered = tool.answer
                 let read = answered.map { _ in tool.schema.toolClass == .read } ?? (!cyclic && reach == .read && dependenciesRead
                     && (node.dependencies.isEmpty ? declaredRead : true))
@@ -91,18 +92,24 @@ extension AppActions {
                 let schema = LLMToolSchema(name: tool.schema.name, toolClass: toolClass, reach: reachesPerson ? .person : .agent,
                     capabilities: capabilities, macIntegration: tool.schema.macIntegration, description: tool.schema.description,
                     parametersJSON: tool.schema.parametersJSON)
+                let named = { (names: [String]) in names.isEmpty ? "none" : names.joined(separator: ", ") }
+                let warn = answered.map { $0["warn"]?.stringValue ?? "" } ?? """
+                    Resolved class: \(toolClass); reach: \(reachesPerson ? "person" : "agent") (includes action dependencies). \
+                    Declared primitives: \(named(tool.permissions)); actions: \(named(tool.actions))
+                    """
+                let kinds = try Self.kinds
+                let returns = answered?["returns"].flatMap { AnswerForm.parsed($0, kinds: { kinds[$0] }) } ?? .open
                 classified[member] = AppAction(member, tool.page ?? "diagnostics",
                              answered?["summary"]?.stringValue ?? firstSentence(tool.schema.description),
-                             try ToolSignature.doorArgs(tool.schema.parametersJSON).map(DoorActionArguments.Field.init(admitted:)),
+                             try ToolSignature.doorArgs(tool.schema.parametersJSON).map(DoorActionArguments.Field.init(admitted:)), answers: OpenAnswer.self,
+                             ways: DoorActionArguments.Way.declared(in: parameters),
+                             examples: parameters.objectValue?["examples"]?.arrayValue?.compactMap(\.objectValue) ?? [],
                              irreversible: cyclic || dependenciesIrreversible || authoredIrreversible || answered?["irreversible"] == .bool(true),
                              toolClass: toolClass, reach: reachesPerson ? .person : .agent,
                              capabilities: capabilities, screen: dependenciesScreen || answered?["screen"] == .bool(true),
-                             warn: answered.map { $0["warn"]?.stringValue ?? "" }
-                                ?? "Resolved class: \(toolClass); reach: \(reachesPerson ? "person" : "agent") (includes action dependencies). "
-                                + "Declared primitives: "
-                                + (tool.permissions.isEmpty ? "none" : tool.permissions.joined(separator: ", "))
-                                + "; actions: " + (tool.actions.isEmpty ? "none" : tool.actions.joined(separator: ", ")),
+                             warn: warn,
                              tool: tool.schema.name, input: answered == nil ? [:] : ["verb": .string(member)], read: read, versionExempt: true,
+                             returns: returns,
                              schema: schema, partAction: tool.action != nil, folded: false, bundled: tool.bundled, hasDeclaredPage: tool.page != nil)
             }
         }
@@ -111,90 +118,10 @@ extension AppActions {
         return selected.sorted().compactMap { classified[$0] }
     }
 
-    static let resultEnvelope = resultReceipt([:])
-
-    static func resultObject(_ properties: [String: JSONValue]) -> JSONValue {
-        .object(["type": .string("object"), "properties": .object(properties)])
-    }
-
-    static func resultArray(_ items: JSONValue) -> JSONValue {
-        .object(["type": .string("array"), "items": items])
-    }
-
-    static func resultReceipt(_ fields: [String: JSONValue]) -> JSONValue {
-        let properties: [String: JSONValue] = [
-            "read_only": ToolSchema.boolSchema(), "irreversible": ToolSchema.boolSchema(),
-            "effect": ToolSchema.strSchema(), "execution": ToolSchema.strSchema(),
-            "argument_form": ToolSchema.strSchema(), "understood": ToolSchema.strSchema(),
-            "world": .object(["type": .string("string"), "enum": .array(["observed", "mismatch", "unknown", "settling"].map(JSONValue.string))]),
-            "world_evidence": .object(["type": .string("object")]), "left_behind": .object(["type": .string("array")]),
-        ]
-        return .object(["type": .string("object"), "properties": .object(properties.merging(fields) { _, field in field }),
-            "required": .array(["read_only", "irreversible", "effect", "execution"].map(JSONValue.string))])
-    }
-
-    static func nestedResultReceipt(_ result: JSONValue) -> JSONValue {
-        resultReceipt(["action": ToolSchema.strSchema(), "status": ToolSchema.strSchema(),
-            "effects": ToolSchema.strSchema(), "result": result])
-    }
-
-    static var personaReadResultSchema: JSONValue {
-        var schema: [String: JSONValue] = if case .object(let fields) = resultEnvelope { fields } else { [:] }
-        var properties: [String: JSONValue] = if case .object(let fields)? = schema["properties"] { fields } else { [:] }
-        for name in ["status", "kind", "content"] { properties[name] = .object(["type": .string("string")]) }
-        properties["ok"] = .object(["type": .string("boolean")])
-        properties["size_bytes"] = .object(["type": .string("integer")])
-        schema["properties"] = .object(properties)
-        return .object(schema)
-    }
-
-    static var trashResultSchema: JSONValue {
-        var schema = resultEnvelope.objectValue ?? [:]
-        var properties = schema["properties"]?.objectValue ?? [:]
-        properties["ok"] = .object(["type": .string("boolean")])
-        properties["trash_path"] = .object(["type": .array([.string("string"), .string("null")])])
-        schema["properties"] = .object(properties)
-        return .object(schema)
-    }
-
-    static var shellResultSchema: JSONValue {
-        var schema = resultEnvelope.objectValue ?? [:]
-        var properties = schema["properties"]?.objectValue ?? [:]
-        properties["_truncated"] = .object([
-            "type": .string("boolean"),
-            "description": .string("true when stdout or stderr was cut; the head and tail are kept around a marker")
-        ])
-        schema["properties"] = .object(properties)
-        return .object(schema)
-    }
-
-    static func contractSchema(_ value: JSONValue) -> JSONValue {
-        guard case .object(let schema) = value else { return value }
-        let annotations: Set<String> = ["description", "title", "$comment", "examples", "deprecated"]
-        let maps: Set<String> = ["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]
-        let children: Set<String> = ["items", "additionalProperties", "not", "if", "then", "else", "contains", "propertyNames", "unevaluatedProperties",
-            "unevaluatedItems"]
-        let arrays: Set<String> = ["allOf", "anyOf", "oneOf", "prefixItems"]
-        var result = schema.filter { !annotations.contains($0.key) }
-        for (key, child) in result {
-            if maps.contains(key), case .object(let fields) = child { result[key] = .object(fields.mapValues(contractSchema)) }
-            else if children.contains(key) {
-                if case .array(let fields) = child { result[key] = .array(fields.map(contractSchema)) }
-                else { result[key] = contractSchema(child) }
-            }
-            else if arrays.contains(key), case .array(let fields) = child { result[key] = .array(fields.map(contractSchema)) }
-        }
-        if case .array(let variants)? = result["anyOf"], variants.contains(.object(["type": .string("string")])),
-           variants.allSatisfy({ if case .object(let fields) = $0 { fields["type"] == .string("string") } else { false } }) {
-            result.removeValue(forKey: "anyOf"); result["type"] = .string("string")
-        }
-        return .object(result)
-    }
-
     static func dependencyContract(_ action: AppAction) throws -> JSONValue {
         let args = try action.arguments.projection(action).schema
-        return .object(["id": .string(action.id), "args_schema": contractSchema(args),
-            "result_schema": contractSchema(action.resultSchema), "revision": .int(Int64(action.revision)),
+        return .object(["id": .string(action.id), "args_schema": AbilityStore.contractSchema(args),
+            "returns": .string(action.answerForm.spelled()), "revision": .int(Int64(action.revision)),
             "read": .bool(action.read), "readWhen": .object(action.readWhen),
             "irreversible": .bool(action.irreversible), "owner": .bool(action.isPersonOwned)])
     }

@@ -23,6 +23,14 @@ extension AppToolExecutor {
         }
     }
 
+    @concurrent static func savedPart(_ named: String, root: URL) async throws -> [String: JSONValue]? {
+        try Parts(root: root).row(named)
+    }
+
+    @concurrent private static func unknownPart(_ named: String, root: URL) async throws -> Parts.Outcome {
+        try Parts(root: root).unknown(named)
+    }
+
     static let partHandBacks: Set<String> = ["decide", "would_card"]
 
     @MainActor
@@ -76,7 +84,7 @@ extension AppToolExecutor {
         let input = if case .object(let last)? = out["ran_on"] { last } else { given }
         let reference = out.removeValue(forKey: "journal_ref")
         let row: [String: JSONValue]?
-        do { row = try Parts(root: root).row(id) }
+        do { row = try await savedPart(id, root: root) }
         catch {
             _ = OwnedProgramRunner.journal(reference)
             return .object(partSettlementFailure(out, error: error, operation: "ability.metadata", id: id, root: root))
@@ -93,8 +101,10 @@ extension AppToolExecutor {
                         The run's upgrade evidence has no target. Inspect its result before creating the upgrade intention.
                         """, effects: .none, code: "upgrade_target_unavailable")
                 }
-                _ = try await MyQueue.add(DeskStep(words: "\(name) stopped on \(target)\(parts.count > 1 && !parts[1].isEmpty ? " at \(parts[1])" : "") "
-                    + "in 2 of its last 3 runs; upgrade it?", when: "quiet", peers: voices, origin: "self"), store: DeskStore(dataRoot: root))
+                var step = DeskStep(words: "\(name) stopped on \(target)\(parts.count > 1 && !parts[1].isEmpty ? " at \(parts[1])" : "") "
+                    + "in 2 of its last 3 runs; upgrade it?", when: "own_turn", peers: voices, origin: "self")
+                step.ownWork = turn.ownWork
+                _ = try await MyQueue.add(step, store: DeskStore(dataRoot: root))
                 out.removeValue(forKey: "upgrade")
             } catch { out = partSettlementFailure(out, error: error, operation: "ability.upgrade_queue", id: id, root: root) }
         }
@@ -162,21 +172,17 @@ extension AppToolExecutor {
 
     static func partSettlementFailure(_ result: [String: JSONValue], error: Error, operation: String, id: String, root: URL) -> [String: JSONValue] {
         var out = result
-        let journal = (error as? DeskError)?.needsJournalRepair == true
         var failure = JSONValue.objectOrEmpty(ChatToolOutcome.failure(error: error, tool: operation))
-        if journal { failure["remedy"] = DeskRepairAction.remedy }
+        if failure["remedy"] == nil || failure["remedy"] == .null {
+            failure["remedy"] = Repair.remedy(owner: root.appendingPathComponent("abilities").path + " > " + id,
+                nextCall: .object(["tool": .string("app"), "input": .object(["page": .string("tools")])]), tap: nil,
+                instruction: "Read the saved runs and address the reported cause before continuing \(id).")
+        }
         var failures = out["settlement_failures"]?.arrayValue ?? []
         failures.append(.object(failure))
         out["settlement_failures"] = .array(failures)
-        let followUp = journal
-            ? "After Desk repair, reconcile the saved run and Desk holds before continuing."
-            : "Repair this owner and reconcile the saved run and Desk holds before continuing."
-        out["settlement_note"] = .string("The run's result is retained, but \(operation) failed: \(error.localizedDescription) \(followUp) Do not repeat completed effects.")
-        if error is CancellationError { return out }
-        RepairOwed.owe(root, id: operation + ":" + id, kind: .run, operation: operation,
-            owner: root.appendingPathComponent(journal ? "desk" : "abilities").path,
-            words: out["settlement_note"]?.scalarText ?? error.localizedDescription,
-            lever: journal ? DeskError.repairAction : nil, nextCall: journal ? DeskRepairAction.nextCall : nil)
+        out["settlement_note"] = .string("The run's result is retained, but \(operation) failed: \(error.localizedDescription) "
+            + "Repair this owner and reconcile the saved run and Desk holds before continuing. Do not repeat completed effects.")
         return out
     }
 
@@ -223,9 +229,8 @@ extension AppToolExecutor {
         var requestedAbility: String?
         if let named = args["id"]?.scalarText {
             do {
-                let parts = Parts(root: root)
-                guard let row = try parts.row(named), let id = row["id"]?.scalarText else {
-                    let refusal = try parts.unknown(named)
+                guard let row = try await Self.savedPart(named, root: root), let id = row["id"]?.scalarText else {
+                    let refusal = try await Self.unknownPart(named, root: root)
                     return .refused(.object(refusal.fields.merging(["status": .string("refused")]) { $1 }))
                 }
                 requestedAbility = id
@@ -322,7 +327,7 @@ extension AppToolExecutor {
                                   execution: AppActionExecution, resume: PartResumeCheckpoint) async -> JSONValue {
         let (runID, root) = (resume.runID, resume.root)
         let row: [String: JSONValue]?
-        do { row = try Parts(root: root).row(id) }
+        do { row = try await Self.savedPart(id, root: root) }
         catch {
             let failure = JSONValue.objectOrEmpty(ChatToolOutcome.failure(error: error, tool: "ability.resume", effects: ToolFailureError.Effects.none))
             return await checkpoint(.object(Self.partSettlementFailure(failure, error: error, operation: "ability.resume_metadata", id: runID, root: root)),
@@ -507,14 +512,14 @@ extension AppToolExecutor {
 
 extension AppToolExecutor {
     static func deskRefs(_ journal: [JSONValue], root: URL, turn: Turn?) throws -> [String] {
-        var actions: [AppAction]?
+        var catalogue: ActionCatalogue?
         return try journal.flatMap { entry -> [String] in
             guard case .object(let fields) = entry, case .array(let call)? = fields["call"], call.count > 1,
                   call[0] == .string("action"), case .string(let id) = call[1] else { return [] }
-            if actions == nil, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                actions = try AppActions.checkedInventory(dataRoot: root, turn: turn).actions
+            if catalogue == nil, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                catalogue = try ActionCatalogue.read(dataRoot: root, turn: turn)
             }
-            guard let action = actions.flatMap({ AppActions.action(id, in: $0) }) else {
+            guard let action = catalogue?.action(id) else {
                 throw ToolFailureError("""
                     Stopped-run action \(id) is not in the checked catalog. Read its journal before reconciling Desk holds.
                     """, effects: .none, code: "run_action_unavailable")

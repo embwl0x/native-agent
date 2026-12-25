@@ -1,3 +1,4 @@
+import AppKit
 import Dispatch
 import CoreGraphics
 import CoreMedia
@@ -94,14 +95,13 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         var secrets: [MacAXFrame]?
         var frameMasks = Set<MacAXFrame>()
         var inspected: Double
-        var inspectedSuccessfully = false
-        var settledRepair = false
         var verdict = 0
         var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
         var ended: String?
         var failure: SenseFailure?
         var spent = false
         var operations = 0
+        var seat: MacSeat?
     }
     let state: Mutex<State>
 
@@ -111,7 +111,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
     fileprivate init(app: String, dataRoot: URL, pid: Int32, window: SCWindow, region: MacAXFrame, width: Int, height: Int,
                      sighting: MacFourVerbs.Sighting, verbs: (@Sendable () async throws -> MacFourVerbs)?,
                      authority: @escaping @Sendable () async throws -> Bool, binding: MacDriverBinding?, turn: Turn, context: MacOperationContext) {
-        let frame = MacAXFrame(x: window.frame.minX, y: window.frame.minY, w: window.frame.width, h: window.frame.height)
+        let frame = MacAXFrame(window.frame)
         self.turn = turn
         self.context = context
         generation = Self.generations.withLock { $0 += 1; return $0 }
@@ -123,7 +123,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
     }
 
 
-    @concurrent static func start(app: String, dataRoot: URL, pid: Int32, window frame: MacAXFrame, sighting: MacFourVerbs.Sighting, request: Request,
+    @concurrent static func start(app: String, dataRoot: URL, pid: Int32, window number: Int, sighting: MacFourVerbs.Sighting, request: Request,
                       verbs: (@Sendable () async throws -> MacFourVerbs)?,
                       turn: Turn, context: MacOperationContext, authority: @escaping @Sendable () async throws -> Bool) async throws -> MacScreenWatch {
         guard !PersonOnlyWindows.isOwnProcess(pid) else {
@@ -137,15 +137,10 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         let content: SCShareableContent = try await macScreenCaptureWait(context: context) { receive in
             SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true, completionHandler: receive)
         }
-        let windows = content.windows
-        guard let number = MacScreenCaptureWindowSelection.selectedID(windows: windows.compactMap { window in
-                  window.owningApplication.map { (window.windowID, $0.processID, MacAXFrame(
-                      x: window.frame.minX, y: window.frame.minY, w: window.frame.width, h: window.frame.height)) }
-              }, requested: MacAXWindowIdentity(pid: pid, index: nil, role: "AXWindow", frame: frame)),
-              let window = windows.first(where: { $0.windowID == number }) else {
-            throw SenseFailure(code: "window_unavailable", message: "I can't single out \(app)'s front window to watch; bring it on screen and try again.")
+        guard let window = content.windows.first(where: { Int($0.windowID) == number }) else {
+            throw SenseFailure(code: "window_unavailable", message: "\(app)'s window is not on the screen shown; bring it on screen and try again.")
         }
-        guard !PersonOnlyWindows.contains(number: Int(number)) else {
+        guard !PersonOnlyWindows.contains(number: number) else {
             throw SenseFailure(code: "person_only_window", message: "That window is the user's own; I don't watch it.")
         }
         let region = request.region ?? MacAXFrame(x: 0, y: 0, w: window.frame.width, h: window.frame.height)
@@ -208,7 +203,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         }]
         if let binding {
             tasks.append(Task { [weak watch] in
-                for await _ in await MacAttentionSessionStore.shared.driverChanges() where !binding.allowsEmission(context: context) {
+                for await _ in await MacAttentionSessionStore.shared.driverChanges() where watch.map({ !$0.keepsHands(binding) }) ?? true {
                     watch?.end("taken_over")
                     return
                 }
@@ -239,7 +234,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
               info[kCGWindowIsOnscreen as String] as? Bool == true,
               let bounds = info[kCGWindowBounds as String] as? NSDictionary,
               let rect = CGRect(dictionaryRepresentation: bounds) else { return nil }
-        return MacAXFrame(x: rect.minX, y: rect.minY, w: rect.width, h: rect.height)
+        return MacAXFrame(rect)
     }
 
     func liveWindow() throws -> MacAXFrame {
@@ -278,7 +273,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         guard let identity = sighting.window?.nativeWindow, await allowed(), axQueryActive,
               let window = currentWindow(), abs(window.w - size.w) < 1, abs(window.h - size.h) < 1 else { return nil }
         guard let masks = state.withLock({ state in
-            state.ended == nil && !state.spent && state.inspectedSuccessfully ? state.frameMasks : nil
+            state.ended == nil && !state.spent && state.secrets != nil ? state.frameMasks : nil
         }) else { return nil }
         return AXQueryScope(pid: pid, window: window, region: place(window), identity: identity,
             masks: Set(masks.map { MacAXFrame(x: window.x + $0.x, y: window.y + $0.y, w: $0.w, h: $0.h) }))
@@ -310,19 +305,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
                 return nil
             }
             if let failure = state.withLock({ $0.failure }) { throw failure }
-            if let answer {
-                if case .object(let frame) = answer, case .int(let seq)? = frame["seq"], state.withLock({ state in
-                    guard state.inspectedSuccessfully, !state.settledRepair, state.ended == nil else { return false }
-                    state.settledRepair = true
-                    return true
-                }) {
-                    for owner in ["macOS Accessibility grant", "macOS Screen Recording grant"] {
-                        RepairOwed.settle(dataRoot, operation: "screen.watch:" + owner,
-                            evidence: .init(source: "screen.watch", id: "\(generation):\(seq)"))
-                    }
-                }
-                return answer
-            }
+            if let answer { return answer }
             await withTaskCancellationHandler {
                 await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                     let now = state.withLock { state -> Bool in
@@ -373,6 +356,11 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
         }
     }
 
+    func keepsHands(_ binding: MacDriverBinding) -> Bool {
+        let behind = state.withLock { $0.seat }?.behind ?? (NSWorkspace.shared.frontmostApplication?.pid != pid)
+        return behind ? binding.allowsBackgroundEmission(context: context) : binding.allowsEmission(context: context)
+    }
+
     func finishOperation() {
         let retire = state.withLock { $0.operations -= 1; return $0.spent && $0.operations == 0 }
         if retire { end("budget_spent") }
@@ -388,7 +376,7 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
 
 
     public func end(_ reason: String, failure: SenseFailure? = nil) {
-        let ending = state.withLock { state -> (stopCapture: (@Sendable () -> Void)?, waiters: [CheckedContinuation<Void, Never>], tasks: [Task<Void, Never>])? in
+        let ending = state.withLock { state -> (stopCapture: (@Sendable () -> Void)?, waiters: [CheckedContinuation<Void, Never>], tasks: [Task<Void, Never>], seat: MacSeat?)? in
             guard state.ended == nil else { return nil }
             guard reason != "window_uninspected" || (!state.spent && !Task.isCancelled) else { return nil }
             state.ended = reason
@@ -401,12 +389,20 @@ public final class MacScreenWatch: NSObject, SCStreamOutput, SCStreamDelegate, S
                 state.settlementTask = nil
                 state.pending = nil
                 state.newest = nil
+                state.seat = nil
             }
-            return (state.stopCapture, Array(state.waiters.values), state.tasks + [state.inspectionTask, state.settlementTask].compactMap { $0 })
+            return (state.stopCapture, Array(state.waiters.values), state.tasks + [state.inspectionTask, state.settlementTask].compactMap { $0 }, state.seat)
         }
         guard let ending else { return }
         ending.stopCapture?()
         binding?.cancel()
+        if let seat = ending.seat {
+            Task { [context = context.settling()] in
+                await settle {
+                    _ = await MacActSerial.shared.holding(context: context) { context async throws(Never) -> Void in await seat.leave(context: context) }
+                }
+            }
+        }
         ending.tasks.forEach { $0.cancel() }
         ending.waiters.forEach { $0.resume() }
     }

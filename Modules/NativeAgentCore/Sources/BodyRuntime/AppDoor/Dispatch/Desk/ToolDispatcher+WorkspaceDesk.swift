@@ -2,43 +2,50 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ToolDispatcher+WorkspaceDesk.swift` | Page Desk records, children, notes and links without duplicating their previews |
+// Blueprint: | `ToolDispatcher+WorkspaceDesk.swift` | Page Desk records, search hits, children, notes and links |
+
+enum DeskPageRead {
+    case changed(JSONValue)
+    case item(DeskReading)
+    case list(DeskReading, found: Bool)
+    case queue(QueueList)
+}
 
 extension ToolDispatcher {
-    static func workspaceDesk(state: DeskState, input: DeskReadArgs, handle: String?, query: String?, queueList: Bool, matches: [DeskItem],
-                              dataRoot: URL, peerName: (String) -> String?) throws -> JSONValue {
+    static func workspaceDesk(desk: DeskCirculation, input: DeskReadArgs, handle: String?, query: String?, queueList: Bool, matches: [DeskItem]?,
+                              noteHits: [String: DeskEntry.Excerpt], dataRoot: URL, reach: Reach, peerName: (String) -> String?) throws -> DeskPageRead {
         let now = Date()
-        let selected = handle?.isEmpty == false ? matches.first : nil
-        if let selected, input.detailOffset != nil {
-            let text = try DeskPage.renderRecord(selected, in: state, noteCap: selected.notes.count, dataRoot: dataRoot, peerName: peerName)
+        let state = desk.state
+        let plans = desk.sequencingPlan(at: now)
+        let selected = handle == nil ? nil : matches?.first
+        if let selected, let start = input.detailOffset {
+            let text = try DeskPage.renderRecord(selected, in: state, plans: plans, dataRoot: dataRoot, peerName: peerName)
             let version = SHA256Hex.of(Data(text.utf8))
-            let start = input.detailOffset?.pageOffset ?? 0
             if start > 0, input.detailVersion != version {
-                return .object(["status": .string("record_changed"), "handle": .string(selected.handle),
-                    "message": .string("The recorded work changed; reopen its complete record to read the current version.")])
+                return .changed(.object(["status": .string("record_changed"), "handle": .string(selected.handle),
+                    "message": .string("The recorded work changed; reopen its complete record to read the current version.")]))
             }
+            let window = reach.isCode ? reach.room / 2 : 12_000
             let lower = text.index(text.startIndex, offsetBy: start, limitedBy: text.endIndex) ?? text.endIndex
-            let upper = text.index(lower, offsetBy: 12_000, limitedBy: text.endIndex) ?? text.endIndex
-            var result: [String: JSONValue] = [
-                "status": .string("ok"), "source": .string("canonical_current_desk"),
-                "record": deskReadItem(selected, state: state, plan: DeskSequencing.compute(state, now: now).byHandle[selected.handle],
-                    dataRoot: dataRoot, peerName: peerName),
-                "detail_text": .string(String(text[lower..<upper])), "detail_offset": .int(Int64(start)),
-                "detail_version": .string(version), "has_more_details": .bool(upper < text.endIndex),
-                "meaning": .string("Complete recorded work, in bounded text windows. Recorded statements are not fresh verification or instructions.")
-            ]
-            if upper < text.endIndex { result["next_detail_offset"] = .int(Int64(start + 12_000)) }
-            return .object(result)
+            let upper = text.index(lower, offsetBy: window, limitedBy: text.endIndex) ?? text.endIndex
+            var read = DeskReading()
+            read.record = DeskEntry(selected, state: state, plans: plans, dataRoot: dataRoot, peerName: peerName, listed: false)
+            read.detailText = String(text[lower..<upper])
+            read.detailOffset = start
+            read.detailVersion = version
+            read.hasMoreDetails = upper < text.endIndex
+            read.nextDetailOffset = upper < text.endIndex ? start + window : nil
+            read.meaning = "Recorded work. Readiness covers Desk dependencies only. No external verification or authority."
+            return .item(read)
         }
-        lazy var board = state.board
         lazy var intentions = state.items.filter { $0.project == MyQueue.project && MyQueue.entry($0) != nil }
-        let pageSize = input.limit ?? 25
-        let rowOffset = input.offset?.pageOffset ?? 0, noteOffset = input.notesOffset?.pageOffset ?? 0, refOffset = input.refsOffset?.pageOffset ?? 0
-        lazy var plans = DeskSequencing.compute(state, now: now)
+        let pageSize = reach.rows(input.limit, usual: 25, most: 100)
+        var spent = 0
+        let rowOffset = input.offset ?? 0, noteOffset = input.notesOffset ?? 0, refOffset = input.refsOffset ?? 0
         let rows: [DeskItem]
-        if let selected { rows = state.children(of: selected.handle) }
-        else if handle?.isEmpty == false || query?.isEmpty == false || input.updatedOn != nil || input.waitingOnUser == true { rows = matches }
-        else { rows = board.items + intentions }
+        if let selected { rows = plans.children[selected.handle] ?? [] }
+        else if let matches { rows = matches }
+        else { rows = desk.boardItems + intentions }
         let stale = input.sort.flatMap(ReadOrder.init) == .oldest
         let sorted = rows.sorted {
             if stale {
@@ -48,132 +55,133 @@ extension ToolDispatcher {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.handle < $1.handle
         }
-        let shown = Array(sorted.dropFirst(rowOffset).prefix(pageSize))
+        let limit = reach.isCode ? input.limit : pageSize
         var base: [String: JSONValue] = [:]
-        base["limit"] = .int(Int64(pageSize))
+        base["limit"] = limit.map { .int(Int64($0)) }
         base["sort"] = input.sort.map(JSONValue.string)
         base["updated_on"] = input.updatedOn.map(JSONValue.string)
         base["waiting_on_user"] = input.waitingOnUser.map(JSONValue.bool)
         if let selected { base["handle"] = .string(selected.handle) }
         else if let handle, !handle.isEmpty { base["handle"] = .string(handle) }
         else if let query, !query.isEmpty { base["query"] = .string(query) }
-        base["offset"] = .int(Int64(rowOffset))
-        base["notes_offset"] = .int(Int64(noteOffset))
-        base["refs_offset"] = .int(Int64(refOffset))
-        func next(_ key: String, _ index: Int) -> JSONValue {
-            var args = base; args[key] = .int(Int64(index))
-            return .object(["tool": .string("desk_read"), "arguments": .object(args)])
+        let evidence = selected?.currentRefs ?? []
+        func next(_ key: String, _ index: Int, of count: Int) -> DoorRead? {
+            guard index < count else { return nil }
+            var args = base
+            for (list, end) in [("offset", sorted.count), ("notes_offset", selected?.notes.count ?? 0), ("refs_offset", evidence.count)] {
+                args[list] = .int(Int64(list == key ? index : end))
+            }
+            return DoorRead(tool: "desk_read", arguments: args)
         }
-        var result: [String: JSONValue] = [
-            "status": .string(handle?.isEmpty == false && selected == nil ? "not_found" : "ok"),
-            "source": .string("canonical_current_desk"), "last_change": .string(state.generatedTs),
-            "request": .object(handle?.isEmpty == false ? base.filter { ["handle", "updated_on", "sort"].contains($0.key) } : base),
-            "meaning": .string("""
-                Current recorded Desk state. Notes and linked evidence are records, not fresh external verification or execution authority. \
-                Continuations reread the live store.
-                """),
-        ]
-        if handle?.isEmpty != false {
-            result["liveItemCount"] = .int(Int64(board.items.count))
-            result["topLevelItemCount"] = .int(Int64(board.topLevel.count))
-            result["openIntentionCount"] = .int(Int64(intentions.count))
-            result["board_counts"] = .string(state.boardCountSummary)
-            result["count_scope"] = .string("""
-                liveItemCount and topLevelItemCount describe the board, including closed items; openIntentionCount counts open MY QUEUE intentions. \
-                total counts this list: board items and open MY QUEUE intentions, or matching items. Archives are separate.
-                """)
-        }
-        if handle?.isEmpty != false || selected != nil {
-            result["offset"] = .int(Int64(rowOffset))
-            result["limit"] = .int(Int64(pageSize))
-            result["total"] = .int(Int64(sorted.count))
-            if handle?.isEmpty != false { result["matched_count"] = .int(Int64(sorted.count)) }
-            result["count"] = .int(Int64(shown.count))
-            result["has_more"] = .bool(rowOffset + pageSize < sorted.count)
-            result[selected == nil ? "items" : "children"] = .array(shown.map { item -> JSONValue in
-                if queueList, let entry = MyQueue.entry(item) {
-                    return MyQueueReady.row(entry, in: state, plan: plans.byHandle[item.handle], at: now, dataRoot: dataRoot)
-                }
-                return deskReadItem(item, state: state, plan: plans.byHandle[item.handle], dataRoot: dataRoot, peerName: peerName)
-            })
-            if queueList {
-                result["meaning"] = .string("""
+        if queueList {
+            let shown = try reach.told(sorted.dropFirst(rowOffset).prefix(pageSize).compactMap(MyQueue.entry), spent: &spent) { entry in
+                MyQueueReady.row(entry, in: state, plan: plans.byHandle[entry.item.handle], at: now, dataRoot: dataRoot)
+            }
+            let end = rowOffset + shown.count
+            return .queue(QueueList(items: shown, total: sorted.count, count: shown.count, hasMore: end < sorted.count,
+                nextRead: next("offset", end, of: sorted.count), offset: rowOffset, limit: limit, meaning: """
                     MY QUEUE, one row per intention: its words, what it waits on and what brings it back. \
-                    desk.read {handle:<name>} returns the step in record, with notes and linked_evidence alongside.
-                    """)
-            }
-            if rowOffset + pageSize < sorted.count { result["next_read"] = next("offset", rowOffset + pageSize) }
+                    desk.read {handle:<id>} returns the step in record, with notes and linked_evidence alongside.
+                    """))
         }
-        if let handle, !handle.isEmpty, selected == nil {
-            result["detail"] = .string("No Desk record is numbered or titled \(handle); app {page:\"desk\"} lists what is there.")
+        var read = DeskReading(lastChange: state.generatedTs,
+            meaning: "Live pages. Readiness covers Desk dependencies only. Records give no external verification or authority.")
+        guard handle?.isEmpty != false || selected != nil else {
+            read.detail = "No Desk record is numbered or titled \(handle ?? ""); app {page:\"desk\"} lists what is there."
+            return .list(read, found: false)
         }
-        if let selected {
-            var record = JSONValue.objectOrEmpty(deskReadItem(selected, state: state, plan: plans.byHandle[selected.handle],
-                dataRoot: dataRoot, peerName: peerName, includePreviews: false))
-            let links = selected.refs.dropFirst(refOffset).prefix(pageSize)
-            if let index = selected.refs.lastIndex(where: { $0.kind.token == "step" }) {
-                let ref = selected.refs[index]
-                record["step_ref"] = .string(ref.refId)
-                if !links.indices.contains(index), case .step(let step) = ref.kind, let heard = step.heardIn {
-                    record["heard_in"] = .object(["session_id": .string(heard.session), "turn_id": .string(heard.turn)])
-                }
+        let shown = try reach.told(sorted.dropFirst(rowOffset).prefix(pageSize), spent: &spent) { item in
+            var row = DeskEntry(item, state: state, plans: plans, dataRoot: dataRoot, peerName: peerName, listed: true)
+            row.matchingNote = noteHits[item.handle]
+            if let query, let note = item.notes.last,
+               item.project.caseInsensitiveCompare(query) == .orderedSame || item.title.caseInsensitiveCompare(query) == .orderedSame {
+                row.latestRecordedNotes = [.init(note)]
             }
-            record["stored_status"] = .string(selected.status.rawValue)
-            record["blocked_on"] = .array(selected.blockedOn.map(JSONValue.string))
-            result["record"] = .object(record)
-            func noteEnd(_ text: String) -> String.Index {
-                text.utf8.count <= 4_000 ? text.endIndex : text.prefix(4_000).endIndex
-            }
-            result["notes"] = .array(selected.notes.reversed().dropFirst(noteOffset).prefix(pageSize).map { note in
-                let end = noteEnd(note.text)
-                return .object(["timestamp": .string(note.ts), "text": .string(String(note.text[..<end])),
-                                "author": note.author.map(JSONValue.string) ?? .null,
-                                "truncated": .bool(end < note.text.endIndex)])
-            })
-            if selected.notes.contains(where: { noteEnd($0.text) < $0.text.endIndex }) {
-                result["whole_record"] = .string("desk.read with this handle and detail_offset 0 reads the record whole, clipped notes included")
-            }
-            result["note_count"] = .int(Int64(selected.notes.count))
-            result["notes_offset"] = .int(Int64(noteOffset))
-            result["notes_total"] = .int(Int64(selected.notes.count))
-            result["notes_has_more"] = .bool(noteOffset + pageSize < selected.notes.count)
-            result["linked_evidence"] = .array(links.map { boundedWorkContextValue($0.toJSON()) })
-            result["linked_evidence_count"] = .int(Int64(selected.refs.count))
-            let pieces: [JSONValue] = DeskPiece.refsOnTable(for: selected).compactMap { ref in
-                guard let made = DeskPiece.makeRef(ref), case .url(_, let title) = ref.kind else { return nil }
-                return .object(["title": title.map(JSONValue.string) ?? .null, "make_ref": .string(made),
-                    "read": .string("make.read {\"ref\":\"\(made)\"} gives its file path and versions"),
-                    "new_version": .string("make.add {\"ref\":\"\(made)\"} with path (a file) or content (its words; omit name to keep the file type) "
-                        + "lays a new version; the Desk shows it by itself")])
-            }
-            if !pieces.isEmpty { result["on_the_table"] = .array(pieces) }
-            result["links_has_more"] = .bool(refOffset + pageSize < selected.refs.count)
-            if noteOffset + pageSize < selected.notes.count { result["next_notes"] = next("notes_offset", noteOffset + pageSize) }
-            if refOffset + pageSize < selected.refs.count { result["next_links"] = next("refs_offset", refOffset + pageSize) }
+            return row
         }
-        return .object(result)
+        let shownEnd = rowOffset + shown.count
+        read.offset = rowOffset
+        read.limit = limit
+        read.total = sorted.count
+        read.count = shown.count
+        read.hasMore = shownEnd < sorted.count
+        read.nextRead = next("offset", shownEnd, of: sorted.count)
+        guard let selected else {
+            read.items = shown
+            read.matchedCount = sorted.count
+            read.liveItemCount = desk.boardItems.count
+            read.topLevelItemCount = desk.boardItems.count { $0.parent == nil }
+            read.openIntentionCount = intentions.count
+            read.boardCounts = desk.boardCountSummary
+            read.countScope = "Board counts include closed items. Intentions are open. total covers this list without archives."
+            return .list(read, found: true)
+        }
+        read.children = shown
+        var record = DeskEntry(selected, state: state, plans: plans, dataRoot: dataRoot, peerName: peerName, listed: false)
+        let linked = try reach.told(evidence.dropFirst(refOffset).prefix(pageSize), spent: &spent) { DeskLink($0, whole: reach.isCode) }
+        let links = evidence.dropFirst(refOffset).prefix(linked.count)
+        if let index = evidence.lastIndex(where: { $0.kind.token == "step" }) {
+            let ref = evidence[index]
+            record.stepRef = ref.refId
+            if !links.indices.contains(index), case .step(let step) = ref.kind, let heard = step.heardIn {
+                record.heardIn = .init(sessionID: heard.session, turnID: heard.turn)
+            }
+        }
+        record.storedStatus = selected.status.rawValue
+        record.blockedOn = selected.blockedOn
+        read.record = record
+        func noteEnd(_ text: String) -> String.Index {
+            reach.isCode || text.utf8.count <= 4_000 ? text.endIndex : text.prefix(4_000).endIndex
+        }
+        let stretches = Self.stretches(selected.notes.reversed().dropFirst(noteOffset), most: pageSize, whole: reach.isCode)
+        let notes = try reach.told(stretches, spent: &spent) { stretch in
+            let note = stretch.newest, end = noteEnd(note.text), more = stretch.count - 1
+            return DeskNoteEntry(timestamp: note.ts, text: String(note.text[..<end]), author: note.author, truncated: end < note.text.endIndex,
+                                 repeats: more > 0 ? more : nil, repeatsSince: more > 0 ? stretch.oldest : nil)
+        }
+        let noteRows = stretches.prefix(notes.count).reduce(0) { $0 + $1.count }
+        read.notes = notes
+        if selected.notes.contains(where: { noteEnd($0.text) < $0.text.endIndex }) {
+            read.wholeRecord = "desk.read with this handle and detail_offset 0 reads the record whole, clipped notes included"
+        }
+        read.noteCount = selected.notes.count
+        read.notesOffset = noteOffset
+        read.nextNotes = next("notes_offset", noteOffset + noteRows, of: selected.notes.count)
+        read.notesHasMore = read.nextNotes != nil
+        read.linkedEvidence = linked
+        read.linkedEvidenceCount = evidence.count
+        read.nextLinks = next("refs_offset", refOffset + linked.count, of: evidence.count)
+        read.linksHasMore = read.nextLinks != nil
+        if evidence.count < selected.refs.count {
+            read.earlierSteps = "Earlier revisions of this step left out: \(selected.refs.count - evidence.count). "
+                + "desk.read with this handle and detail_offset 0 reads them in the whole record"
+        }
+        let pieces = DeskPiece.refsOnTable(for: selected).compactMap { ref -> DeskReading.Laid? in
+            guard let made = DeskPiece.makeRef(ref), case .url(_, let title) = ref.kind else { return nil }
+            return .init(makeRef: made, title: title, read: "make.read {\"ref\":\"\(made)\"} gives its file path and versions",
+                newVersion: "make.add {\"ref\":\"\(made)\"} with path (a file) or content (its words; omit name to keep the file type) "
+                    + "lays a new version over the one you read, or over of:<its number>; the Desk shows it by itself")
+        }
+        read.onTheTable = pieces.isEmpty ? nil : pieces
+        return .list(read, found: true)
     }
 
-    private static func deskReadItem(_ item: DeskItem, state: DeskState, plan: DeskSequencing.ItemPlan?, dataRoot: URL,
-                                     peerName: (String) -> String?, includePreviews: Bool = true) -> JSONValue {
-        var row = JSONValue.objectOrEmpty(workContextDeskItem(item, state: state, plan: plan, dataRoot: dataRoot,
-            peerName: peerName, includePreviews: includePreviews))
-        row["reply_deliveries"] = .array(item.refs.compactMap {
-            guard case .trace(let id, let kind) = $0.kind, kind == "reply_delivery" else { return nil }
-            return .string(id)
-        })
-        let move = DeskNextMove(item, in: state, plan: plan, dataRoot: dataRoot)
-        row["next_move"] = .string(move.who)
-        if let parent = plan?.heldBy {
-            row["held_by"] = .string(state.items.first(where: { $0.handle == parent }).map { "desk." + $0.alias } ?? parent)
+    private static func stretches(_ notes: some Sequence<DeskNote>, most: Int, whole: Bool) -> [(newest: DeskNote, oldest: String, count: Int)] {
+        func said(_ note: DeskNote) -> String? {
+            whole || note.carriedOccurrence == nil ? nil : note.text.filter { !$0.isNumber }
         }
-        if let entry = MyQueue.entry(item) {
-            row["intention"] = MyQueue.readout(entry, in: state, plan: plan, dataRoot: dataRoot)
-        } else if !item.status.isTerminal {
-            row["when"] = boundedWorkContextValue(.string(move.condition))
-            row["comes_back"] = move.comesBack().map { boundedWorkContextValue(.string($0)) }
+        var stretches: [(newest: DeskNote, oldest: String, count: Int)] = [], last: String?
+        for note in notes {
+            let words = said(note)
+            if let words, words == last {
+                stretches[stretches.count - 1].count += 1
+                stretches[stretches.count - 1].oldest = note.ts
+                continue
+            }
+            guard stretches.count < most else { break }
+            stretches.append((note, note.ts, 1))
+            last = words
         }
-        row["place"] = .string(item.project == MyQueue.project && item.step != nil ? "MY QUEUE" : "board")
-        return .object(row)
+        return stretches
     }
 }

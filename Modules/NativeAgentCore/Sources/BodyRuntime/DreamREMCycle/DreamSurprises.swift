@@ -30,7 +30,7 @@ enum DreamSurprises {
         })
     }
 
-    private static func flat(_ text: String) -> String {
+    static func flat(_ text: String) -> String {
         DreamPart.redact(text).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
     }
 }

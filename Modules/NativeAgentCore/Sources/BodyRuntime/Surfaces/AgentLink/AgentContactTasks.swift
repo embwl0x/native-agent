@@ -7,7 +7,7 @@ import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import CoreFoundation
-// Blueprint: | `AgentContactTasks.swift` | Contact task ownership, replay admission, workers, subscriptions and terminal settlement. |
+// Blueprint: | `AgentContactTasks.swift` | Contact task ownership, replay admission, workers (a restarted turn is a task's worker only when it is that task's own run; any other runs on in its own conversation), subscriptions and terminal settlement. |
 
 public actor AgentContactTasks {
     typealias Runner = @Sendable (AgentContactTurn, @escaping @Sendable (AgentContactProgress) async -> Void) async throws -> AgentContactOutcome
@@ -25,7 +25,6 @@ public actor AgentContactTasks {
         var waiters: [UUID: TaskWait] = [:]
     }
     let runner: Runner
-    let claims: AgentPeerReplayClaimStore
     let dataRoot: URL
     var records: [String: Record] = [:]
     var order: [String] = []
@@ -42,14 +41,14 @@ public actor AgentContactTasks {
     var accepting = true
     nonisolated let bridgeAdmission = AgentContactBridgeAdmission()
     var bridgeIsActive: Bool { accepting && bridgeAdmission.isActive }
-    var terminalPayloadWrites = 32
     var launchRecovered = false
     var restoredInput: [String: AgentContactTurn] = [:]
+    var unrestored: [String: String] = [:]
+    var waitingPickup: [String: String] = [:]
     var resuming: Set<String> = []
     static let recovering = "Recovering after the restart"
     init(dataRoot: URL, capacity: Int = 128, runner: @escaping Runner) {
         self.dataRoot = dataRoot
-        self.claims = AgentPeerReplayClaimStore(dataRoot: dataRoot)
         self.capacity = capacity
         self.runner = runner
         self.inbox = ApprovalInbox(root: dataRoot)
@@ -74,63 +73,20 @@ public actor AgentContactTasks {
         await observeApprovals()
         try Task.checkCancellation()
         guard bridgeIsActive else { throw CancellationError() }
-        let key = AgentPeerReplayClaimStore.key(principal: principal.id, protocolName: protocolName, messageID: send.clientMessageID)
-        let admission = try await claimAdmission(key, digest: digest) { claimed -> (task: AgentContactTask?, replayID: String?) in
-            switch claimed {
-            case .replay:
-                guard let id = claimed.cachedReceipt?["taskID"] as? String else {
-                    throw AgentContactFailure(code: -32603, message: "Earlier work has no retained task details. Do not send it again automatically.")
-                }
-                return (nil, id)
-            case .conflict: throw AgentContactFailure(code: -32602, message: "That message ID was already used for different content")
-            case .inFlight: throw AgentContactFailure(code: -32004, message: "That message is already being accepted")
-            case .stopped: throw AgentContactFailure(code: -32004, message: "That message is stopped (restored). Start a new task in the conversation.")
-            case .claimed: break
-            }
-            try Task.checkCancellation()
-            if let continued = send.continuedTask {
-                let existing = try get(continued, owner: principal.id)
-                guard !existing.state.terminal else { throw AgentContactFailure(code: -32004,
-                    message: "This task has ended. Start a new task in the conversation.") }
-                throw AgentContactFailure(code: -32004, message: "This task is still working or waiting for the user's permission card")
-            } else {
-                guard records[send.taskID] == nil else {
-                    throw AgentContactFailure(code: -32602, message: "This request already has retained task evidence. Read its result; do not resend.")
-                }
-                if records.count >= capacity {
-                    guard let oldest = order.first(where: { records[$0]?.task.state.terminal == true }) else {
-                        throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.")
-                    }
-                    records.removeValue(forKey: oldest); order.removeAll { $0 == oldest }
-                    pushConfigs.removeValue(forKey: oldest)
-                }
-                var created = AgentContactTask(id: send.taskID, context: send.context, owner: principal.id,
-                                               acceptedOutputModes: send.acceptedOutputModes)
-                created.lifeID = try DataRootLife.current(in: dataRoot)
-                created.job = send.job
-                created.replyTo = send.replyTo
-                if let pushConfig {
-                    try Task.checkCancellation()
-                    try pushConfig.keep()
-                    created.callbacks = [pushConfig.id: pushConfig.callback]
-                }
-                try Task.checkCancellation()
-                try retain(created)
-                return (created, nil)
-            }
+        let key = Self.messageKey(principal: principal.id, protocolName: protocolName, messageID: send.clientMessageID)
+        if let id = try taskTaken(by: key, digest: digest) { return try await queued(id, owner: principal.id) }
+        if let continued = send.continuedTask {
+            let existing = try get(continued, owner: principal.id)
+            guard !existing.state.terminal else { throw AgentContactFailure(code: -32004,
+                message: "This task has ended. Start a new task in the conversation.") }
+            throw AgentContactFailure(code: -32004, message: "This task is still working or waiting for the user's permission card")
         }
-        if let id = admission.replayID { return try await queued(id, owner: principal.id) }
-        guard var task = admission.task else { throw AgentContactFailure.missing }
-        order.append(task.id)
-        records[task.id] = Record(task: task)
-        if let pushConfig { pushConfigs[task.id] = [pushConfig.id: pushConfig] }
-        notifyPush(task)
-        if let detail = claims.recordReceipt(key: key, digest: digest, receipt: ["taskID": task.id]) {
-            task.detail = detail
-            try retain(task)
-            records[task.id]?.task = task
-        }
-        let acceptedTask = task
+        var created = AgentContactTask(id: send.taskID, context: send.context, owner: principal.id,
+                                       acceptedOutputModes: send.acceptedOutputModes)
+        created.job = send.job
+        created.replyTo = send.replyTo
+        let acceptedTask = try admit(created, for: key, digest: digest, push: pushConfig)
+        notifyPush(acceptedTask)
         if let naming {
             do {
                 guard let peer = principal.peerID, let contact = try AgentPeerStore(dataRoot: dataRoot).list().first(where: { $0.id == peer }) else {
@@ -143,7 +99,7 @@ public actor AgentContactTasks {
                 throw AgentContactFailure(code: -32603, message: detail)
             }
         }
-        let roster = try? AgentPeerStore(dataRoot: dataRoot).readIfPresent()
+        let roster = try? AgentPeerStore(dataRoot: dataRoot).rosterIfPresent()
         let identity = roster.map { AgentContactIdentity(contacts: $0.peers) }
         var reportedCodexThread: UUID?
         if protocolName == "mcp", let reportedThread, let roster, let id = principal.peerID, principal.id == id,
@@ -185,9 +141,7 @@ public actor AgentContactTasks {
         let task = try get(id, owner: owner)
         if task.answeredHeldSend != nil { return task }
         if task.canonicalRunID != nil, task.awaitingInputCommit != true { return task }
-        if records[id]?.worker != nil {
-            throw AgentContactFailure(code: -32004, message: "That message is already being accepted")
-        }
+        guard records[id]?.worker == nil else { throw Self.beingAccepted }
         if let session = task.canonicalSession, let run = task.canonicalRunID,
            try await CodexCompletionTranscriptEvidence.savedTurnInputs(dataRoot: dataRoot, sessionId: session).contains(where: { $0.runId == run }) {
             return task
@@ -198,21 +152,6 @@ public actor AgentContactTasks {
         records[id]?.task.awaitingInputCommit = nil
     }
 
-    func claimAdmission<Value>(_ key: String, digest: String, _ admit: (AgentPeerReplayClaimStore.Outcome) throws -> Value) async throws -> Value {
-        let claims = claims
-        let admissionID = UUID()
-        var ownsClaim = true
-        do {
-            let outcome = try claims.claim(key: key, digest: digest, admissionID: admissionID)
-            ownsClaim = outcome == .claimed
-            return try admit(outcome)
-        } catch {
-            if ownsClaim, let detail = await settle({ claims.release(key: key, admissionID: admissionID) }) {
-                throw AgentContactFailure(code: -32603, message: detail)
-            }
-            throw error
-        }
-    }
     @discardableResult
     func startWorker(_ id: String, onSettled: (@Sendable () async -> Void)? = nil,
                      operation: @escaping @Sendable () async throws -> AgentContactOutcome?) -> Task<Void, Never> {
@@ -240,7 +179,7 @@ public actor AgentContactTasks {
             } catch {
                 let failure = ProviderFailure.report(error)
                 outcome = .init(state: .failed, parts: [],
-                    detail: (failure?.errorDescription ?? (error as? AgentContactFailure)?.message ?? error.localizedDescription)
+                    detail: (failure?.errorDescription ?? error.localizedDescription)
                         + " Do not resend automatically.", failure: failure)
             }
             await settle {
@@ -258,9 +197,13 @@ public actor AgentContactTasks {
     }
     public func resume(_ route: AgentBridgeCompletionRoute, runID: String,
                        operation: @escaping @Sendable () async throws -> Void) async throws {
-        if route.threadId == nil, route.correlationId == nil { try await operation(); return }
-        let task = try callerResultTarget(route)
-        guard route.sessionId != nil, task.canonicalRunID == runID else { throw AgentContactFailure.missing }
+        guard let owner = route.destinationId, let context = route.threadId, let request = route.correlationId else {
+            return try await operation()
+        }
+        let task: AgentContactTask
+        do { task = try get("na3.\(context).\(request)", owner: owner) }
+        catch let gone as AgentContactFailure where gone.isMissing { return try await operation() }
+        guard task.canonicalSession == route.sessionId, task.canonicalRunID == runID else { return try await operation() }
         if task.state.terminal { return }
         guard records[task.id]?.worker == nil else {
             throw AgentContactFailure(code: -32004, message: "This task is still working or waiting for the user's permission card")
@@ -278,42 +221,12 @@ public actor AgentContactTasks {
         guard bridgeIsActive else { throw CancellationError() }
         let id = "na3.\(context).\(request)"
         guard NativeAgentA2AWire.locator(id) != nil else { throw AgentContactFailure.missing }
-        let key = AgentPeerReplayClaimStore.key(principal: principal.id, protocolName: "tool", messageID: id)
-        let admission = try await claimAdmission(key, digest: digest) { claim -> (task: AgentContactTask, execute: Bool) in
-            switch claim {
-            case .replay: return (try get(id, owner: principal.id), false)
-            case .claimed: break
-            default: throw AgentContactFailure(code: -32004,
-                message: "This request is already active or was used for different content. Read its retained result; do not resend.")
-            }
-            guard records[id] == nil,
-                  try retainedTasks(id: id, owner: principal.id).isEmpty else {
-                throw AgentContactFailure(code: -32602, message: "That request already has retained task evidence. Read its result; do not resend.")
-            }
-            if records.count >= capacity {
-                guard let oldest = order.first(where: { records[$0]?.task.state.terminal == true }) else {
-                    throw AgentContactFailure(code: -32004, message: "Too much work is active. Try again later.")
-                }
-                records.removeValue(forKey: oldest); order.removeAll { $0 == oldest }
-                pushConfigs.removeValue(forKey: oldest)
-            }
-            var task = AgentContactTask(id: id, context: context, owner: principal.id)
-            task.lifeID = try DataRootLife.current(in: dataRoot)
-            task.state = .working
-            task.canonicalSession = principal.storedConversation(context)
-            try retain(task)
-            return (task, true)
-        }
-        guard admission.execute else { return admission }
-        var task = admission.task
-        records[id] = Record(task: task, rawTool: true)
-        order.append(id)
-        if let detail = claims.recordReceipt(key: key, digest: digest, receipt: ["taskID": id]) {
-            task.detail = detail
-            try retain(task)
-            records[id]?.task = task
-        }
-        return (task, true)
+        let key = Self.messageKey(principal: principal.id, protocolName: "tool", messageID: id)
+        if let taken = try taskTaken(by: key, digest: digest) { return (try get(taken, owner: principal.id), false) }
+        var task = AgentContactTask(id: id, context: context, owner: principal.id)
+        task.state = .working
+        task.canonicalSession = principal.storedConversation(context)
+        return (try admit(task, for: key, digest: digest, rawTool: true), true)
     }
     func finishTool(_ id: String, owner: String, result: JSONValue, execution: ChatToolOutcome.ExactResultClass) throws {
         var task = try get(id, owner: owner)
@@ -323,8 +236,8 @@ public actor AgentContactTasks {
         task.text = String(decoding: try JSONEncoder().encode(result), as: UTF8.self)
         task.state = execution.isFailure ? .failed : .completed
         task.updated = Date()
-        try retain(task)
         records[id]?.task = task
+        try retain(task)
     }
 
     public func subscribe(_ id: String, owner: String) throws -> AsyncStream<AgentContactEvent> {
@@ -392,12 +305,11 @@ public actor AgentContactTasks {
             cursor = (Date(timeIntervalSinceReferenceDate: time), id)
         }
         let life = try DataRootLife.current(in: dataRoot)
-        var matches: [TaskListHeader] = []
-        for retained in try retainedTaskHeaders(owner: owner, currentLife: life) {
+        var matches: [AgentContactTask] = []
+        for retained in try retainedTasks(owner: owner) {
             var task = retained
-            if let live = records[retained.id]?.task, live.owner == owner {
-                task = TaskListHeader(id: live.id, context: live.context, state: live.state, updated: live.updated)
-            }
+            task.projectRestoredState(currentLife: life)
+            if let live = records[retained.id]?.task, live.owner == owner { task = live }
             if let context, task.context != context { continue }
             if let state, task.state.a2aState != state { continue }
             if let after, task.updated < after { continue }
@@ -421,7 +333,7 @@ public actor AgentContactTasks {
             var task: AgentContactTask
             if let live = records[entry.id]?.task, live.owner == owner { task = live }
             else {
-                guard let retained = try retainedTasks(id: entry.id, owner: owner).first else { throw AgentContactFailure.missing }
+                guard let retained = try retainedTask(id: entry.id, owner: owner) else { throw AgentContactFailure.missing }
                 task = retained
                 task.projectRestoredState(currentLife: life)
             }
@@ -552,7 +464,7 @@ public actor AgentContactTasks {
         }
         do { try retain(record.task) }
         catch {
-            record.task.replyRecovery = AgentContactReplyRecovery(source: dataRoot.appendingPathComponent("agents/a2a-receipts/outcomes.sqlite").path,
+            record.task.replyRecovery = AgentContactReplyRecovery(source: Asked.url(dataRoot).path,
                 detail: """
                     The reply settlement could not be saved: \(error.localizedDescription). Repair the receipt store and read this task again; do \
                     not resend the work.

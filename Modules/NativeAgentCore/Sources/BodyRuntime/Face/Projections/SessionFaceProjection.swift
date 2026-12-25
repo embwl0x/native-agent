@@ -11,6 +11,8 @@ actor SessionFaceProjection {
         let pinsKnown: Bool
         let anchor: String?
         let unread: Set<String>
+        let arrivals: [SessionNavigationFace.Arrival]
+        let readings: [String: ReplyReading]
         let streaming: Set<String>
         let active: [String: String]
         let loaded: Bool
@@ -72,8 +74,9 @@ actor SessionFaceProjection {
 
     private func changedSearch(_ viewID: UUID) -> SessionSearchFace? {
         guard var next = list, let query = searchObservers[viewID]?.query else { return nil }
+        let sought = FindWords(query)
         let matching = Set(words.compactMap { id, text in
-            text.sidebarTitle.contains(query) || text.sidebarPreview.contains(query) ? id : nil
+            [text.sidebarTitle, text.sidebarPreview].contains { sought?.first(in: $0) != nil } ? id : nil
         })
         next.rows = next.rows.filter { matching.contains($0) }
         next.working = next.working.filter { matching.contains($0) }
@@ -159,7 +162,7 @@ actor SessionFaceProjection {
         }
         let issues = [input.indexIssue, input.navigationIssue].compactMap { $0 }
         let status = SessionNavigationFace(hasLoadedIndex: input.loaded,
-            issue: issues.isEmpty ? nil : issues.joined(separator: "\n"))
+            issue: issues.isEmpty ? nil : issues.joined(separator: "\n"), arrivals: input.arrivals, readings: input.readings)
         if navigation != status { navigation = status; changes[.sessionNavigation] = AnyFaceValue(status) }
         if !changes.isEmpty { await source.post(changes) }
     }

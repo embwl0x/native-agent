@@ -1,12 +1,12 @@
 import Foundation
 import GRDB
 import PersistenceCore
-// Blueprint: | `CognitiveSQLiteStore+Reads.swift` | `CognitiveSQLiteStore`: `loadRestoreBundle`, `loadReceiptRecords` |
+// Blueprint: | `CognitiveSQLiteStore+Reads.swift` | `CognitiveSQLiteStore`: `loadRestoreBundle`, `loadArtifact`, `loadReceiptRecords` |
 
 extension CognitiveSQLiteStore {
     @concurrent nonisolated func loadRegisterChoices(limit: Int) async throws -> [CognitiveChosenRegister] {
         let payloads = try await dbPool.read { db in
-            try Self.fetchArtifacts(db, kindPrefix: "register_choice", whole: false, limit: limit)
+            try Self.fetchArtifacts(db, kindPrefix: "register_choice", limit: limit)
         }
         return try payloads.map { payload in
             guard let chosen = CognitiveChosenRegister(payload: payload) else {
@@ -22,12 +22,7 @@ extension CognitiveSQLiteStore {
         try await dbPool.read { db in
             var artifacts: [String: [JSONValue]] = [:]
             for family in artifactFamilies {
-                artifacts[family.key] = try Self.fetchArtifacts(
-                    db,
-                    kindPrefix: family.kindPrefix,
-                    whole: family.whole,
-                    limit: family.limit
-                )
+                artifacts[family.key] = try Self.fetchArtifacts(db, kindPrefix: family.key, limit: family.limit)
             }
             let restoredNodes = try Self.fetchNodesWithDecayAnchors(db)
             return CognitiveSQLiteRestoreBundle(
@@ -36,6 +31,10 @@ extension CognitiveSQLiteStore {
                 artifacts: artifacts
             )
         }
+    }
+
+    nonisolated func loadArtifact(kind: String) async throws -> JSONValue? {
+        try await dbPool.read { db in try Self.fetchArtifacts(db, kindPrefix: kind, limit: nil).first }
     }
 
     public nonisolated func loadReceiptRecords(limit: Int = 100) async throws -> [CognitiveReceiptRecord] {
@@ -109,17 +108,10 @@ extension CognitiveSQLiteStore {
     private static func fetchArtifacts(
         _ db: Database,
         kindPrefix: String,
-        whole: Bool,
-        limit: Int
+        limit: Int?
     ) throws -> [JSONValue] {
         let rows: [Row]
-        if whole {
-            rows = try Row.fetchAll(db, sql: """
-                SELECT id, payload_json FROM cognitive_artifacts
-                WHERE kind LIKE ? AND (id IS NOT NULL OR (kind = 'reflection_receipt' AND status = 'owed'))
-                ORDER BY updated_at DESC, id ASC
-                """, arguments: [kindPrefix])
-        } else {
+        if let limit {
             let pattern = "\(kindPrefix)%"
             rows = try Row.fetchAll(db, sql: """
                 SELECT id, payload_json FROM cognitive_artifacts
@@ -131,6 +123,12 @@ extension CognitiveSQLiteStore {
                 )
                 ORDER BY updated_at DESC, id ASC
                 """, arguments: [pattern, pattern, max(0, min(limit, 500))])
+        } else {
+            rows = try Row.fetchAll(db, sql: """
+                SELECT id, payload_json FROM cognitive_artifacts
+                WHERE kind = ?
+                ORDER BY updated_at DESC, id ASC
+                """, arguments: [kindPrefix])
         }
         return try rows.map { row in
             let id: String = try row.decode(forColumn: "id") ?? "<unknown>"

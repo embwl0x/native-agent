@@ -1,16 +1,16 @@
 import SwiftUI
 import NativeAgentShared
-// Blueprint: | `DeskDebugPanels.swift` | Finished body Desk diagnostics |
+// Blueprint: | `DeskDebugPanels.swift` | Finished body Desk diagnostics, read once opened |
 
 struct DeskDebugPanels: View {
     @Environment(AppModel.self) private var appModel
     let agentDisplayName: String
     @State private var memo = PanelMemo()
+    @State private var open = false
     private var session: FacePageSession { appModel.pageSessions.page("cognition/desk-debug") }
     private var diagnostics: DeskDiagnosticsFace? { appModel.face.slot(.deskDiagnostics).value(as: DeskDiagnosticsFace.self) }
 
     private struct CacheKey: Equatable {
-        let title: String
         let rows: [PartFace.Row]
     }
 
@@ -33,11 +33,11 @@ struct DeskDebugPanels: View {
                 format: "code", copy: true, revision: SHA256Hex.of(utf8: text))
             sections.append(.init(id: row.id, title: row.title, rows: [], folded: true, block: block))
         }
-        return CachedPanels(key: key, face: PartFace(title: key.title, sections: sections))
+        return CachedPanels(key: key, face: PartFace(sections: sections))
     }
 
-    private func panels(for rows: [PartFace.Row], title: String) -> CachedPanels {
-        let key = CacheKey(title: title, rows: rows)
+    private func panels(for rows: [PartFace.Row]) -> CachedPanels {
+        let key = CacheKey(rows: rows)
         if let current = memo.cached, current.key == key { return current }
         let built = Self.build(key: key)
         memo.cached = built
@@ -45,9 +45,13 @@ struct DeskDebugPanels: View {
     }
 
     var body: some View {
-        let title = agentDisplayName + "'s Desk (debug)"
+        DisclosureGroup(agentDisplayName + "'s Desk (debug)", isExpanded: $open) { if open { reading } }
+            .font(ShellType.caption)
+    }
+
+    @ViewBuilder private var reading: some View {
         let rows = diagnostics?.rows
-        let activePanels: CachedPanels? = if let rows { panels(for: rows, title: title) } else { clearMemo() }
+        let activePanels: CachedPanels? = if let rows { panels(for: rows) } else { clearMemo() }
         Group {
             FaceReadStatus(state: diagnostics?.state)
             if let panels = activePanels {

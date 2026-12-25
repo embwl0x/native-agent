@@ -22,8 +22,8 @@ extension FaceActRouter {
 
     func onboarding(_ act: OnboardingAct) async throws -> FaceActReply {
         switch act {
-        case .greet, .resumeGreeting:
-            throw Self.failure("greeting_platform_required", "The first conversation is owned by the Mac greeting transaction.")
+        case .greet, .bring:
+            throw Self.failure("setup_platform_required", "The Mac app owns the first conversation and the restart that finishes bringing an agent here.")
         case .start:
             let (disposition, detail) = try await readOnboardingFace(start: true)
             return .onboarding(disposition: disposition, detail: detail)
@@ -44,6 +44,9 @@ extension FaceActRouter {
             let result = try await engine.resetOnboarding(confirm: confirmed, resident: engine)
             return .result(.object(["ok": .bool(result.ok),
                 "error": result.error.map(PartFace.Value.string) ?? .null]))
+        case .leaveCopy:
+            try await engine.copies.takeBack()
+            return .result(.object(["ok": .bool(true)]))
         }
     }
 
@@ -58,7 +61,8 @@ extension FaceActRouter {
         let client = engine.onboarding
         return try await engine.face.read(at: .onboarding) {
             let read = if start { try await client.startOnboarding() } else { try await client.readOnboarding() }
-            let face = Self.onboardingFace(read)
+            var face = Self.onboardingFace(read)
+            if face.disposition == .fresh { face.copies = try await engine.arrivalRows() }
             return ((face.disposition, read.profileUnreadable), face)
         }
     }

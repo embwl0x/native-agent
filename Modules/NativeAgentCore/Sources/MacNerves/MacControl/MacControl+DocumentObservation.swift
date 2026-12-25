@@ -12,9 +12,8 @@ import UserNotifications
 import os
 import CoreText
 import ScreenCaptureKit
-// Blueprint: | `MacControl+DocumentObservation.swift` | Document reading and screen text extraction within the existing observation; `MacScreenDocumentRead` carries one screen read from its first frame through the scroll to the report |
+// Blueprint: | `MacControl+DocumentObservation.swift` | Document reading and screen text extraction within the existing observation; `MacScreenDocumentRead` carries one screen read from its first frame through the scroll to the report; a web page is read whole from its web area and never scrolled |
 extension MacControl {
-    static let documentReadSettleMilliseconds = 140
     func handleRead(_ body: [String: JSONValue], turn: Turn, context: MacOperationContext) async -> MacControlResult {
         let reply = MacScreenReadReply(started: now(), now: now)
         func refuse(_ code: String, _ words: String, _ extra: [String: JSONValue] = [:]) -> MacControlResult {
@@ -31,26 +30,18 @@ extension MacControl {
         let requestedPath = body["path"]?.trimmedString
         if let path = requestedPath.map(NativeAgentWorkspaceRoot.fileSpelling) {
             do {
-            let extraction = try await extractDocument(at: path)
+            let extraction = try await extractDocument(at: path, turn: turn)
             if Task.isCancelled { return refuse("cancelled", "The document read was cancelled.") }
             switch extraction {
             case .success(let extracted):
                 let redaction = MacClipboardRead.redacted(extracted.text)
-                var output: [String: JSONValue] = [
-                    "read": .bool(true),
-                    "source": .string("file"),
-                    "path": .string(path),
-                    "named_by": .string("caller"),
-                    "chars": .int(Int64(redaction.text.count)),
-                    "truncated": .bool(extracted.truncated),
-                    "text": .string(redaction.text),
-                ]
-                if let failure = Self.attachPageCoverage(extracted, to: &output) {
-                    output["read"] = .bool(false)
-                    return refuse(failure, "No document text was recovered. See page_readings.", output)
+                if extracted.text.isEmpty {
+                    var output: [String: JSONValue] = ["path": .string(path)]
+                    if let failure = Self.attachPageCoverage(extracted, to: &output) {
+                        return refuse(failure, "No document text was recovered. See page_readings.", output)
+                    }
                 }
-                Self.attachRedaction(redaction, to: &output)
-                return reply.result(ok: true, output)
+                return reply.result(DocumentText(extracted, redaction: redaction, path: path))
             case .failure(let failure):
                 var evidence: [String: JSONValue] = ["path": .string(path)]
                 if failure == .fileNotFound {
@@ -93,7 +84,7 @@ extension MacControl {
         , turn: turn, context: context)
     }
     private func extractDocument(
-        at path: String
+        at path: String, turn: Turn
     ) async throws -> Result<MacDocumentRead.Extracted, MacDocumentRead.ExtractionFailure> {
         if let reason = MacControlSensitivePathFence.reason(forPath: path) {
             _ = reason
@@ -118,7 +109,10 @@ extension MacControl {
             return .failure(.fileNotFound)
         }
         guard kind == .pdf else { return MacDocumentRead.extract(data: data, kind: kind) }
-        return await VisionKitTextRecognizer.withDocumentRequest { MacDocumentRead.extract(data: data, kind: .pdf, emptyPageOCR: $0) }
+        guard data.count <= MacDocumentRead.maxFileBytes else { return .failure(.fileTooLarge) }
+        return await VisionKitTextRecognizer.withDocumentRequest {
+            MacDocumentRead.extractPDF(data, reader: $0, version: SHA256Hex.of(data), pages: turn[PDFPagesRead.self])
+        }
     }
     private func readFromScreen(
         reply: MacScreenReadReply,
@@ -149,9 +143,11 @@ extension MacControl {
                 source.setMessagingTimeout(pid: app.processIdentifier, seconds: 0)
             }
         }
-        let chosen: MacAXNode?
+        let chosen: MacAXNode?, onPage: Bool
         switch chooseDocumentContainer(window: window, body: body, deadline: deadline, reply: reply, context: context) {
-        case .next(let found): chosen = found
+        case .next(let found):
+            chosen = found.node
+            onPage = found.onPage
         case .reply(let refusal): return refusal
         }
         guard let chosen, let container = chosen.element else { return reply.refuse("no_window", MacDocumentRead.noWindowWords) }
@@ -181,19 +177,19 @@ extension MacControl {
             return nil
         }
         let reading: MacScreenDocumentRead
-        switch readFirstDocumentFrame(app: app, container: container, containerRole: containerRole, containerFrame: containerFrame,
+        switch readFirstDocumentFrame(app: app, container: container, containerRole: containerRole, containerFrame: containerFrame, onPage: onPage,
             passive: passive, deadline: deadline, walkShouldStop: walkShouldStop, reply: reply, context: context) {
         case .next(let read): reading = read
         case .reply(let refusal): return refusal
         }
         guard reading.canScroll else {
-            return reply.result(ok: true, documentReadOutput(reading, restored: nil))
+            return reply.result(documentReadOutput(reading, restored: nil))
         }
         let held = await MacBodyNerve.holding(pid: app.processIdentifier, turn: turn, context: context, expect: .hidInput) {
             if let refusal = await scrollDocumentRead(reading, walkShouldStop: walkShouldStop, stopReason: stopReason, reply: reply,
                 turn: turn, context: context) { return refusal }
             let restored = await restoreDocumentScroll(reading, stopReason: stopReason, context: context)
-            return reply.result(ok: true, documentReadOutput(reading, restored: restored))
+            return reply.result(documentReadOutput(reading, restored: restored))
         }
         return held.value.recording(held.receipt)
     }
@@ -215,8 +211,7 @@ extension MacControl {
     }
     private func chooseDocumentContainer(
         window: MacAXElementRef, body: [String: JSONValue], deadline: Date, reply: MacScreenReadReply, context: MacOperationContext
-    ) -> MacScreenReadStep<MacAXNode?> {
-        let focus = accessibilitySource(context: context).focusedElementPath(relativeTo: window, context: context)
+    ) -> MacScreenReadStep<(node: MacAXNode?, onPage: Bool)> {
         let section = body["section"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         var atDocumentRoot = false
         let search = context.holding(\.readDeadline, deadline) {
@@ -246,7 +241,9 @@ extension MacControl {
                 return .reply(reply.refuse("document_target_ambiguous", "The named document section is absent or ambiguous. Name one readable section."))
             }
             chosen = matches.first
-        } else if let focus, let focused = candidates.filter({ focus.starts(with: $0.path) })
+        } else if candidates.count > 1,
+                  let focus = accessibilitySource(context: context).focusedElementPath(relativeTo: window, context: context),
+                  let focused = candidates.lazy.filter({ focus.starts(with: $0.path) })
             .max(by: { $0.path.count < $1.path.count }) {
             chosen = focused
         } else {
@@ -261,10 +258,14 @@ extension MacControl {
             }
             chosen = roots.first ?? search.nodes.first
         }
-        return .next(chosen)
+        let onPage = search.nodes.contains { node in
+            guard let chosen, node.attributes.role == "AXWebArea" else { return false }
+            return chosen.path.starts(with: node.path) || node.path.starts(with: chosen.path)
+        }
+        return .next((node: chosen, onPage: onPage))
     }
     private func readFirstDocumentFrame(
-        app: MacAXAppInfo, container: MacAXElementRef, containerRole: String, containerFrame: MacAXFrame?, passive: Bool, deadline: Date,
+        app: MacAXAppInfo, container: MacAXElementRef, containerRole: String, containerFrame: MacAXFrame?, onPage: Bool, passive: Bool, deadline: Date,
         walkShouldStop: () -> Bool, reply: MacScreenReadReply, context: MacOperationContext
     ) -> MacScreenReadStep<MacScreenDocumentRead> {
         var accumulator = MacDocumentRead.Accumulator()
@@ -279,22 +280,18 @@ extension MacControl {
             return .reply(reply.refuse(failure.code, failure.words))
         }
         accumulator.absorb(firstFrame, source: source)
-        var framesTruncated = firstFrame.truncated
-        var framesRedacted = firstFrame.didRedact
-        let scrollRestoration = passive || firstFrame.wholeText || walkShouldStop() ? nil : MacDocumentScrollRestoration.capture(source: source,
-            container: container, context: context)
-        let canScroll = eventSink.isAvailable && (containerFrame?.h ?? 0) > 0 && scrollRestoration != nil
-        var framesRead = 1
-        var steps = 0
+        let scroller: MacScroller? = passive || onPage || firstFrame.wholeText || walkShouldStop() ? nil : (source as? SystemMacAXElementSource).flatMap { source in
+            source.element(container).flatMap { MacScroller.capture(source: source, element: $0, needsRestore: true, context: context) }
+        }
+        let canScroll = eventSink.isAvailable && (containerFrame?.h ?? 0) > 0 && scroller != nil
         var truncationReason: String? = Task.isCancelled ? "cancelled"
             : (now() >= deadline ? MacDocumentRead.deadlineTruncationReason
                : ((accumulator.remainingCharacters == 0 && !firstFrame.wholeText) || accumulator.truncated ? "char_cap" : nil))
-        var reachedEnd = firstFrame.wholeText && truncationReason == nil
-        if passive, !firstFrame.wholeText { truncationReason = "passive_viewport_only" }
-        return .next(MacScreenDocumentRead(app: app, container: container, containerRole: containerRole, containerFrame: containerFrame,
-            deadline: deadline, firstFrame: firstFrame, accumulator: accumulator, framesTruncated: framesTruncated,
-            framesRedacted: framesRedacted, scrollRestoration: scrollRestoration, canScroll: canScroll, framesRead: framesRead,
-            steps: steps, truncationReason: truncationReason, reachedEnd: reachedEnd))
+        if onPage, truncationReason == nil, firstFrame.truncated { truncationReason = "page_larger_than_read" }
+        if passive, !onPage, !firstFrame.wholeText { truncationReason = "passive_viewport_only" }
+        return .next(MacScreenDocumentRead(app: app, container: container, containerRole: containerRole, containerFrame: containerFrame, onPage: onPage,
+            deadline: deadline, firstFrame: firstFrame, accumulator: accumulator, scroller: scroller, canScroll: canScroll,
+            truncationReason: truncationReason))
     }
     private func scrollDocumentRead(
         _ reading: MacScreenDocumentRead, walkShouldStop: () -> Bool, stopReason: @Sendable (MacOperationContext) async -> String?, reply: MacScreenReadReply,
@@ -303,7 +300,7 @@ extension MacControl {
         let canScroll = reading.canScroll
         let containerFrame = reading.containerFrame
         let firstFrame = reading.firstFrame
-        let scrollRestoration = reading.scrollRestoration
+        let scroller = reading.scroller
         let deadline = reading.deadline
         let container = reading.container
         if canScroll, let frame = containerFrame {
@@ -312,7 +309,7 @@ extension MacControl {
             let centreX = frame.x + frame.w / 2
             let centreY = frame.y + frame.h / 2
             if reading.truncationReason == nil { reading.truncationReason = await stopReason(context) }
-            var position = scrollRestoration?.observedPosition(context: context)
+            var position = scroller?.position(context: context)
             if reading.truncationReason == nil {
                 if let position {
                     reading.reachedEnd = position.atEnd == true && !firstFrame.truncated
@@ -330,6 +327,9 @@ extension MacControl {
                     return reply.refuse("window_motor_unconfirmed", error.localizedDescription)
                 }
             }
+            let signals = MacWaitSignals(effects: effectObserverSource, activation: defaultMacAppActivationObserverSource(), pid: reading.app.processIdentifier)
+            defer { signals.stop() }
+            var shown = firstFrame
             while reading.framesRead < MacDocumentRead.maxFrames {
                 if reading.truncationReason != nil || reading.reachedEnd { break }
                 if let reason = await stopReason(context) { reading.truncationReason = reason; break }
@@ -337,7 +337,7 @@ extension MacControl {
                     reading.truncationReason = MacDocumentRead.deadlineTruncationReason
                     break
                 }
-                do { try await eventSink.send(scroll: MacScrollEvent(deltaX: 0, deltaY: -delta, unit: .pixel), turn: turn, context: context) }
+                do { try await eventSink.send(scroll: MacScrollEvent(x: centreX, y: centreY, deltaX: 0, deltaY: -delta, unit: .pixel), turn: turn, context: context) }
                 catch is CancellationError { reading.truncationReason = "cancelled"; break }
                 catch {
                     reading.truncationReason = context.driver?.takePersonYield().map {
@@ -346,19 +346,29 @@ extension MacControl {
                     break
                 }
                 reading.steps += 1
-                await Self.settleForDocumentRead()
+                var observed: MacScroller.Position?
+                var arrived: MacDocumentRead.Frame?
+                let rows = await macSettle("document_rows", signals: signals, patience: Double(MacActClosedLoop.navigationWaitMs) / 1000) {
+                    observed = scroller?.position(context: context)
+                    guard let at = observed, let position, at.value > position.value else { return false }
+                    let read = MacDocumentRead.frameLines(source: source, root: container, context: context, shouldStop: walkShouldStop)
+                    guard read.rowsMoved(since: shown) else { return false }
+                    observed = scroller?.position(context: context)
+                    guard observed?.value == at.value else { return false }
+                    arrived = read
+                    return true
+                }
                 if let reason = await stopReason(context) { reading.truncationReason = reason; break }
-                guard let observed = scrollRestoration?.observedPosition(context: context), let previous = position else {
+                guard let observed else {
                     reading.truncationReason = "scroll_position_unavailable"
                     break
                 }
-                if observed.value <= previous.value {
+                guard rows.isHeld, let next = arrived else {
                     reading.truncationReason = "scroll_progress_unconfirmed"
                     break
                 }
                 position = observed
-                let next = MacDocumentRead.frameLines(
-                    source: source, root: container, context: context, shouldStop: walkShouldStop)
+                shown = next
                 reading.framesRead += 1
                 reading.framesTruncated = reading.framesTruncated || next.truncated
                 reading.framesRedacted = reading.framesRedacted || next.didRedact
@@ -385,24 +395,27 @@ extension MacControl {
         _ reading: MacScreenDocumentRead, stopReason: @escaping @Sendable (MacOperationContext) async -> String?, context: MacOperationContext
     ) async -> Bool? {
         let steps = reading.steps
-        let scrollRestoration = reading.scrollRestoration
+        let scroller = reading.scroller
         var restored: Bool?
-        if steps > 0, let scrollRestoration {
+        if steps > 0, let scroller {
             let binding = context.driver?.settlementBinding()
+            let signals = MacWaitSignals(effects: effectObserverSource, activation: defaultMacAppActivationObserverSource(), pid: reading.app.processIdentifier)
+            defer { signals.stop() }
             restored = await settle {
                 let context = context.settling()
                 return await context.holding(\.driver, binding) { context in
                     guard await stopReason(context) == nil else { return false }
-                    let accepted = scrollRestoration.restore(context: context)
-                    if accepted { await Self.settleForDocumentRead() }
-                    let finalStop = await stopReason(context)
-                    return accepted && finalStop == nil && scrollRestoration.isRestored(context: context)
+                    scroller.restore(context: context)
+                    let back = await macSettle("document_restored", signals: signals, patience: Double(MacActClosedLoop.navigationWaitMs) / 1000) {
+                        scroller.isRestored(context: context)
+                    }
+                    return await stopReason(context) == nil && back.isHeld
                 }
             }
         }
         return restored
     }
-    private func documentReadOutput(_ reading: MacScreenDocumentRead, restored: Bool?) -> [String: JSONValue] {
+    private func documentReadOutput(_ reading: MacScreenDocumentRead, restored: Bool?) -> DocumentText {
         let accumulator = reading.accumulator
         let app = reading.app
         let containerRole = reading.containerRole
@@ -411,66 +424,54 @@ extension MacControl {
         let reachedEnd = reading.reachedEnd
         let truncationReason = reading.truncationReason
         let framesTruncated = reading.framesTruncated
-        let scrollRestoration = reading.scrollRestoration
+        let scroller = reading.scroller
         let firstFrame = reading.firstFrame
         let canScroll = reading.canScroll
         let framesRedacted = reading.framesRedacted
         let redaction = MacClipboardRead.redacted(accumulator.text) { $0.trimmedNonEmpty }
-        var output: [String: JSONValue] = [
-            "read": .bool(true),
-            "source": .string("screen"),
-            "app": app.toJSON(),
-            "container_role": .string(containerRole),
-            "frames": .int(Int64(framesRead)),
-            "scroll_steps": .int(Int64(steps)),
-            "reached_end": .bool(reachedEnd),
-            "truncated": .bool(truncationReason != nil || framesTruncated || accumulator.truncated || accumulator.sawGap),
-            "gaps": .bool(accumulator.sawGap),
-            "chars": .int(Int64(redaction.text.count)),
-            "text": .string(redaction.text),
-        ]
-        if let truncationReason { output["truncation_reason"] = .string(truncationReason) }
-        if let restored { output["scroll_restored"] = .bool(restored) }
-        let startedBelowBeginning = scrollRestoration?.startedBelowBeginning
+        var document = DocumentText(text: redaction.text, source: "screen", app: MacAppSeen(app),
+            truncated: truncationReason != nil || framesTruncated || accumulator.truncated || accumulator.sawGap,
+            truncationReason: truncationReason, reachedEnd: reachedEnd, chars: redaction.text.count, scrollRestored: restored,
+            containerRole: containerRole, frames: framesRead, scrollSteps: steps)
+        let startedBelowBeginning = scroller?.start.atStart.map { !$0 }
         if startedBelowBeginning == true {
-            output["truncated"] = .bool(true)
-            output["started_below_beginning"] = .bool(true)
-            output["message"] = .string("""
+            document.truncated = true
+            document.startedBelowBeginning = true
+            document.message = """
                 This read started where the window was scrolled, below the document's beginning. Scroll it to the top and read again for the opening.
-                """)
+                """
         } else if canScroll, startedBelowBeginning == nil {
-            output["truncated"] = .bool(true)
-            if output["truncation_reason"] == nil { output["truncation_reason"] = .string("scroll_start_unconfirmed") }
+            document.truncated = true
+            document.truncationReason = truncationReason ?? "scroll_start_unconfirmed"
         }
-        if !firstFrame.wholeText && !canScroll {
-            output["truncated"] = .bool(true)
-            if output["truncation_reason"] == nil {
-                output["truncation_reason"] = .string("viewport_only_no_restorable_scroll")
+        if reading.onPage {
+            if !reachedEnd, truncationReason == nil {
+                document.reachedEnd = nil
+                document.message = MacDocumentRead.pageWords
             }
-            output["reached_end"] = .bool(false)
-            output["scrollable"] = .bool(false)
-            output["message"] = .string(MacDocumentRead.scrollUnavailableWords)
+        } else if !firstFrame.wholeText && !canScroll {
+            document.truncated = true
+            document.truncationReason = document.truncationReason ?? "viewport_only_no_restorable_scroll"
+            document.reachedEnd = false
+            document.scrollable = false
+            document.message = MacDocumentRead.scrollUnavailableWords
         }
         if truncationReason == MacDocumentRead.deadlineTruncationReason {
-            output["timed_out"] = .bool(true)
-            output["message"] = .string(MacDocumentRead.deadlineWords(app: app.name))
+            document.timedOut = true
+            document.message = MacDocumentRead.deadlineWords(app: app.name)
         }
         if accumulator.sawGap {
-            output["gap_note"] = .string(
-                "The read could not verify overlap between screenfuls. Some rows may be missing or repeated."
-            )
+            document.gaps = true
+            document.gapNote = "The read could not verify overlap between screenfuls. Some rows may be missing or repeated."
         }
-        Self.attachRedaction(redaction, to: &output)
-        if framesRedacted { output["redacted"] = .bool(true) }
-        return output
-    }
-    private static func settleForDocumentRead() async {
-        try? await Task.sleep(nanoseconds: UInt64(documentReadSettleMilliseconds) * 1_000_000)
+        document.redact(redaction)
+        if framesRedacted { document.redacted = true }
+        return document
     }
     static func attachPageCoverage(_ document: MacDocumentRead.Extracted, to output: inout [String: JSONValue]) -> String? {
         if let pages = document.pages {
             output["document_pages"] = .int(Int64(pages))
-            output["page_readings"] = .array(document.pageReadings.map { .string($0.rawValue) })
+            output["page_readings"] = .array(document.pageReadings.map { .string($0.gap ?? $0.source) })
             if let page = document.incompleteFromPage { output["incomplete_from_page"] = .int(Int64(page)) }
             if !document.text.isEmpty, document.truncated {
                 output["partial"] = .bool(true)
@@ -513,6 +514,9 @@ private struct MacScreenReadReply {
             durationMs: Int(now().timeIntervalSince(started) * 1000)
         )
     }
+    func result(_ document: DocumentText) -> MacControlResult {
+        MacControlResult(document, action: "read", durationMs: Int(now().timeIntervalSince(started) * 1000))
+    }
     func refuse(_ code: String, _ words: String) -> MacControlResult {
         result(
             ok: false,
@@ -533,9 +537,10 @@ private final class MacScreenDocumentRead {
     let container: MacAXElementRef
     let containerRole: String
     let containerFrame: MacAXFrame?
+    let onPage: Bool
     let deadline: Date
     let firstFrame: MacDocumentRead.Frame
-    let scrollRestoration: MacDocumentScrollRestoration?
+    let scroller: MacScroller?
     let canScroll: Bool
     var accumulator: MacDocumentRead.Accumulator
     var framesTruncated: Bool
@@ -545,24 +550,24 @@ private final class MacScreenDocumentRead {
     var truncationReason: String?
     var reachedEnd: Bool
 
-    init(app: MacAXAppInfo, container: MacAXElementRef, containerRole: String, containerFrame: MacAXFrame?, deadline: Date,
-         firstFrame: MacDocumentRead.Frame, accumulator: MacDocumentRead.Accumulator, framesTruncated: Bool, framesRedacted: Bool,
-         scrollRestoration: MacDocumentScrollRestoration?, canScroll: Bool, framesRead: Int, steps: Int, truncationReason: String?,
-         reachedEnd: Bool) {
+    init(app: MacAXAppInfo, container: MacAXElementRef, containerRole: String, containerFrame: MacAXFrame?, onPage: Bool, deadline: Date,
+         firstFrame: MacDocumentRead.Frame, accumulator: MacDocumentRead.Accumulator,
+         scroller: MacScroller?, canScroll: Bool, truncationReason: String?) {
         self.app = app
         self.container = container
         self.containerRole = containerRole
         self.containerFrame = containerFrame
+        self.onPage = onPage
         self.deadline = deadline
         self.firstFrame = firstFrame
         self.accumulator = accumulator
-        self.framesTruncated = framesTruncated
-        self.framesRedacted = framesRedacted
-        self.scrollRestoration = scrollRestoration
+        self.framesTruncated = firstFrame.truncated
+        self.framesRedacted = firstFrame.didRedact
+        self.scroller = scroller
         self.canScroll = canScroll
-        self.framesRead = framesRead
-        self.steps = steps
+        self.framesRead = 1
+        self.steps = 0
         self.truncationReason = truncationReason
-        self.reachedEnd = reachedEnd
+        self.reachedEnd = firstFrame.wholeText && truncationReason == nil
     }
 }

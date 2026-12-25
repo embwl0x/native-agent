@@ -23,6 +23,7 @@ extension ToolPrimitiveBroker {
             }
         }
         let names = Keyring.names(in: .object(args))
+        if names.isEmpty { return try (websocket ? websocketRequest(args) : Parts.fetchRequest(args)).url! }
         let urls = try ["secret", "other"].map { stand in
             let values = Dictionary(uniqueKeysWithValues: names.map { ($0, stand) })
             if websocket {
@@ -36,7 +37,7 @@ extension ToolPrimitiveBroker {
         guard sameOrigin(url, urls[1]) else {
             throw Self.inputFailure(websocket ? "secret_cannot_alter_host" : "secret_in_url_host", field: "url", accepted: fixedOrigin)
         }
-        guard names.isEmpty || url.scheme?.lowercased() == "https" || NetworkAddress.loopback(hostName(url)) else {
+        guard url.scheme?.lowercased() == "https" || NetworkAddress.loopback(hostName(url)) else {
             let secure = websocket ? "wss" : "https", local = websocket ? "ws" : "http"
             throw Self.inputFailure(websocket ? "secret_requires_tls" : "secret_transport_required", field: "url",
                 accepted: "\(secure), or \(local) to admitted loopback on this Mac",

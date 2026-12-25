@@ -2,7 +2,7 @@ import Foundation
 import PersistenceCore
 import NativeAgentShared
 import DeskCore
-// Blueprint: | `DeskActivityPresentation.swift` | Desk availability, movement and expiry; a job carrying an item is its movement |
+// Blueprint: | `DeskActivityPresentation.swift` | Desk availability, movement and expiry; one evidence per item from all of its jobs: a question first, then movement, a wait, an unjudged ending |
 public enum DeskLaneState<Row: Sendable>: Sendable {
     case unavailable(String)
     case rows([Row])
@@ -23,18 +23,41 @@ public enum DeskLaneState<Row: Sendable>: Sendable {
     }
 }
 public enum DeskMovementPresentation {
-    public static func evidence(_ jobs: [AgentJob]) -> [String: DeskExecutionEvidence] {
-        let carried = jobs.compactMap { job in job.desk.map { ($0, job) } }
-        return Dictionary(grouping: carried, by: { $0.0 })
-            .compactMapValues { entries in entries.map { $0.1 }.max { $0.updatedAt < $1.updatedAt }.map(evidence(of:)) }
+    public static func evidence(_ jobs: [AgentJob], on desk: DeskState?) -> [String: DeskExecutionEvidence] {
+        movement(jobs, on: desk).evidence
+    }
+
+    static func movement(_ jobs: [AgentJob], on desk: DeskState?) -> (evidence: [String: DeskExecutionEvidence], live: Set<String>) {
+        var best: [String: AgentJob] = [:], live: Set<String> = []
+        for job in jobs {
+            guard let handle = handle(of: job, on: desk) else { continue }
+            if !job.state.isTerminal { live.insert(handle) }
+            if let prior = best[handle], (weight(prior), prior.updatedAt) >= (weight(job), job.updatedAt) { continue }
+            best[handle] = job
+        }
+        return (best.mapValues { evidence(of: $0) }, live)
+    }
+
+    static func handle(of job: AgentJob, on desk: DeskState?) -> String? {
+        guard let desk else { return job.desk }
+        return desk.handle(of: job)
+    }
+
+    private static func weight(_ job: AgentJob) -> Int {
+        switch job.state {
+        case .needsYou where !job.isContinuing: 4
+        case .needsYou: 3
+        case .working: job.moving ? 3 : 2
+        default: job.judgment == nil ? 1 : 0
+        }
     }
 
     public static func evidence(of job: AgentJob) -> DeskExecutionEvidence {
         let at = NativeTimestampFormat.fractionalZulu(job.updatedAt)
         let status = switch job.state {
         case .working: job.codexWait?.rawValue ?? "running"
-        case .needsYou: "blocked_on_approval"
-        default: job.state.rawValue
+        case .needsYou: job.isContinuing ? "running" : "blocked_on_approval"
+        default: job.judgment == nil ? "returned" : job.state.rawValue
         }
         return DeskExecutionEvidence(deskHandle: job.desk, status: status, updatedAt: at, lastMovementAt: job.moving ? at : nil)
     }

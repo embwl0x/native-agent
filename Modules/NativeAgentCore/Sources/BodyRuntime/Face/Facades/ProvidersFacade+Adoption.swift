@@ -5,7 +5,16 @@ import ProviderRouting
 // Blueprint: | `ProvidersFacade+Adoption.swift` | Transactional Chat adoption preserving intentional overrides and pending edits |
 
 extension ProvidersFacade {
-    @MainActor
+    public func adoptSignIn(_ provider: String) async -> WireFailure? {
+        fetchModelListInBackground(after: provider)
+        var issue: WireFailure?
+        _ = await adoptProviderForBlankSurfaces(provider, dataRoot: dataRoot) { error, _ in
+            issue = WireFailure(code: "oauth_routing_publication_failed", message: "I saved the sign-in but couldn't select it for Chat.",
+                cause: NativeAppSecretRedactor.redactText(error.localizedDescription), effects: .known)
+        }
+        return issue
+    }
+
     public func adoptProviderForBlankSurfaces(
         _ providerId: String, dataRoot: URL,
         failure: (Error, String) -> Void

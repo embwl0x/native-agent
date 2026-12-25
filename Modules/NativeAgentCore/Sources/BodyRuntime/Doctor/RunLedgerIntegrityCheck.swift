@@ -21,8 +21,9 @@ public struct RunLedgerIntegrityCheck: DoctorCheck {
             return CheckResult(source: source, id: id, title: title, status: "ok", detail: "Runs ledger readable (\(records.count) retained rows).")
         } catch RunLedger.ReadError.oversized {
             let limitMiB = RunLedger.inspectionByteLimit / (1024 * 1024)
-            return CheckResult(source: source, id: id, title: title, status: "unmeasured",
-                detail: "The runs ledger exceeds the \(limitMiB) MiB read budget.")
+            return .unread(source: source, id: id, title: title,
+                detail: "The runs ledger exceeds the \(limitMiB) MiB read budget.",
+                recovery: ToolFailureError.fileRepairInstruction(RunLedger.filePath(in: root), shape: RunLedger.repairShape))
         } catch {
             return CheckResult(source: source,
                 id: id, title: title, status: "warn",

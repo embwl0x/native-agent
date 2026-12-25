@@ -6,7 +6,7 @@ import NativeAgentCore
 import PersistenceCore
 import ProviderRouting
 import MindCore
-// Blueprint: | `TelegramPollLoop+Updates.swift` | `TelegramPollLoop`: one claimed update's stages from durable claim to settlement: `processUpdate` (claim, offset, processing, completion), `routeUpdate` (card buttons, then the message), `readIncomingMessage` (sender, mention and attachment admission), `routeCommand`, `startChatTurn` (pinned session, Stop, tracked turn) |
+// Blueprint: | `TelegramPollLoop+Updates.swift` | `TelegramPollLoop`: one claimed update's stages from durable claim to settlement: `processUpdate` (claim, offset, processing, completion), `routeUpdate` (card buttons, then the message), `readIncomingMessage` (sender, mention and attachment admission), `routeCommand`, `startChatTurn` (pinned session, Stop, and the tracked turn that holds its readings and its opening until it ends) |
 
 extension TelegramPollLoop {
     enum TickStep<Value> {
@@ -15,8 +15,7 @@ extension TelegramPollLoop {
     }
 
     enum UpdateRouting {
-        case rested(completeClaim: Bool)
-        case nextUpdate
+        case complete, handled
         case end(LoopTickOutcome)
     }
 
@@ -24,10 +23,17 @@ extension TelegramPollLoop {
                        persistedOffset: inout Int) async -> LoopTickOutcome? {
         let claim: TelegramUpdateClaim
         do {
-            guard let pending = try await updateInbox.ensurePending(candidateUpdate) else { return nil }
+            let belonging = try await updateInbox.belonging(candidateUpdate)
+            guard case .arrival(let arriving) = belonging else {
+                await recordSeen(update: candidateUpdate)
+                if case .unheldEdit = belonging {
+                    await recordBlocked(reason: "edit_of_unheld_message", update: candidateUpdate, message: candidateUpdate.message, text: nil)
+                }
+                return await keepOffset(of: candidateUpdate, cursor: cursor, persistedOffset: &persistedOffset)
+            }
+            guard let pending = try await updateInbox.ensurePending(arriving) else { return nil }
             claim = pending
         } catch {
-            updateInbox.oweRepair(error)
             await recordError(context: "update_inbox_claim", error: String(describing: error), update: candidateUpdate)
             return .failed(error: "Telegram update \(candidateUpdate.updateId) could not be claimed durably")
         }
@@ -49,19 +55,8 @@ extension TelegramPollLoop {
             }
             return nil
         case .pending:
-            break
-        }
-        await recordSeen(update: update)
-        guard let updateOffset = update.nextOffset else {
-            return .failed(error: "Telegram update ID has no representable successor")
-        }
-        if updateOffset > persistedOffset {
-            guard let advanced = await persistOffset(updateOffset, cursor: cursor) else {
-                return .failed(error: "Telegram update \(update.updateId) was claimed but its offset could not be persisted")
-            }
-            persistedOffset = advanced
-        }
-        if claim.phase == .pending {
+            await recordSeen(update: update)
+            if let failure = await keepOffset(of: update, cursor: cursor, persistedOffset: &persistedOffset) { return failure }
             guard await turnCoordinator.admitPolledUpdate(update.updateId) else {
                 return .skipped(reason: "Telegram update kept pending", healthNeutral: true)
             }
@@ -82,13 +77,11 @@ extension TelegramPollLoop {
             }
         }
 
-        let shouldCompleteClaim: Bool
         switch await routeUpdate(update, claim: claim, updateInbox: updateInbox) {
-        case .rested(let completeClaim): shouldCompleteClaim = completeClaim
-        case .nextUpdate: return nil
+        case .complete: break
+        case .handled: return nil
         case .end(let outcome): return outcome
         }
-        guard shouldCompleteClaim else { return nil }
         let completion = await settleCompletedUpdate(update, updateInbox: updateInbox)
         switch completion {
         case .success(let completed):
@@ -101,41 +94,51 @@ extension TelegramPollLoop {
         }
     }
 
+    private func keepOffset(of update: TelegramUpdate, cursor: TelegramOffsetCursor, persistedOffset: inout Int) async -> LoopTickOutcome? {
+        guard let offset = update.nextOffset else { return .failed(error: "Telegram update ID has no representable successor") }
+        guard offset > persistedOffset else { return nil }
+        guard let advanced = await persistOffset(offset, cursor: cursor) else {
+            return .failed(error: "Telegram update \(update.updateId) was claimed but its offset could not be persisted")
+        }
+        persistedOffset = advanced
+        return nil
+    }
+
     private func routeUpdate(_ update: TelegramUpdate, claim: TelegramUpdateClaim,
                              updateInbox: TelegramUpdateInbox) async -> UpdateRouting {
         if let callback = update.callbackQuery,
            await handleTurnControlCallback(update: update, callback: callback) {
-            return .rested(completeClaim: true)
+            return .complete
         }
         if let callback = update.callbackQuery,
            await handleModelSelectionCallback(update: update, callback: callback) {
-            return .rested(completeClaim: true)
+            return .complete
         }
-        if let callback = update.callbackQuery,
-           await handleApprovalCallback(update: update, callback: callback) {
-            return .rested(completeClaim: false)
+        if let callback = update.callbackQuery, let parsed = TelegramApprovalCallback(callback) {
+            await handleApprovalCallback(update: update, parsed: parsed, updateInbox: updateInbox)
+            return .handled
         }
         if let id = update.callbackQuery?.objectValue?["id"]?.stringValue {
             await answerRecordedCallback(id, text: "This button no longer does anything; answer the card in the Inbox on the Mac or the phone.",
                 context: "unread_callback_answer", update: update)
-            return .rested(completeClaim: true)
+            return .complete
         }
         guard let msg = update.message else {
             await recordBlocked(reason: "no_message", update: update, message: nil, text: nil)
-            return .rested(completeClaim: true)
+            return .complete
         }
-        let admitted: IncomingMessage?
+        let admitted: TelegramSaying?
         do {
             admitted = try await readIncomingMessage(update: update, msg: msg)
         } catch {
             return await retainPendingBotIdentity(update: update, updateInbox: updateInbox)
         }
-        guard let incoming = admitted else { return .rested(completeClaim: true) }
-        let (textFromMessage, voiceAttachment, mediaAttachment, unsupportedAttachmentKind, text) = incoming
+        guard let saying = admitted else { return .complete }
+        let text = saying.label
         if let routed = await routeCommand(update: update, msg: msg, text: text, updateInbox: updateInbox) { return routed }
         guard attachmentChatHandler != nil else {
             await recordBlocked(reason: "chat_handler_not_configured", update: update, message: msg, text: text)
-            return .rested(completeClaim: true)
+            return .complete
         }
         var handoffText = text
         if text.contains("@"), let username = await resolveBotUsername() {
@@ -144,32 +147,19 @@ extension TelegramPollLoop {
                 .joined(separator: " ")
         }
         if UserMessageIntentSignals.isControlHandoff(handoffText) {
-            await runCommandDetached(update: update, message: msg, text: handoffText, updateInbox: updateInbox)
-            return .rested(completeClaim: false)
+            await runCommandDetached(update: update, message: msg, text: handoffText, command: nil, updateInbox: updateInbox)
+            return .handled
         }
-        return await startChatTurn(update: update, claim: claim, msg: msg, textFromMessage: textFromMessage,
-            voiceAttachment: voiceAttachment, mediaAttachment: mediaAttachment, unsupportedAttachmentKind: unsupportedAttachmentKind,
+        return await startChatTurn(update: update, claim: claim, msg: msg, saying: saying,
             text: text, handoffText: handoffText, updateInbox: updateInbox)
     }
-
-    private typealias IncomingMessage = (textFromMessage: String?, voiceAttachment: TelegramMediaAttachment?,
-        mediaAttachment: TelegramMediaAttachment?, unsupportedAttachmentKind: String?, text: String)
 
     private struct BotIdentityUnavailable: Error {}
 
     private func readIncomingMessage(update: TelegramUpdate, msg: TelegramMessage) async throws(BotIdentityUnavailable)
-        -> IncomingMessage? {
-        let captionText = Self.caption(from: msg)
-        let textFromMessage = (msg.text?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-            $0.isEmpty ? nil : $0
-        } ?? captionText
-        let voiceAttachment = Self.voiceAttachment(from: msg)
-        let mediaAttachment = Self.chatAttachment(from: msg)
-        let unsupportedAttachmentKind = Self.unsupportedAttachmentKind(from: msg)
-        guard textFromMessage?.isEmpty == false
-                || voiceAttachment != nil
-                || mediaAttachment != nil
-                || unsupportedAttachmentKind != nil else {
+        -> TelegramSaying? {
+        let saying = await self.saying(msg)
+        guard !saying.isEmpty else {
             await recordBlocked(reason: "empty_or_non_text", update: update, message: msg, text: msg.text)
             return nil
         }
@@ -184,72 +174,38 @@ extension TelegramPollLoop {
                 TelegramPollLoop: dropping update \(update.updateId) — allowlist is EMPTY (fail-closed); add an approved \
                 sender/group in Telegram settings\n
                 """.utf8))
-            await recordBlocked(reason: "allowlist_empty_fail_closed", update: update, message: msg, text: textFromMessage)
+            await recordBlocked(reason: "allowlist_empty_fail_closed", update: update, message: msg, text: saying.own)
             return nil
         case .notAllowlisted:
             FileHandle.standardError.write(Data("""
                 TelegramPollLoop: dropping update \(update.updateId) — chat_id \(msg.chatId) / from \(msg.fromUserId ?? 0) not \
                 allowlisted\n
                 """.utf8))
-            await recordBlocked(reason: "not_allowlisted", update: update, message: msg, text: textFromMessage)
+            await recordBlocked(reason: "not_allowlisted", update: update, message: msg, text: saying.own)
             return nil
         case .allowed:
             break
         }
-        let mentionText = msg.text ?? {
-            guard case .object(let extras)? = msg.extras else { return "" }
-            return extras["caption"]?.stringValue ?? ""
-        }()
-        let mentionEntities: JSONValue? = {
-            guard case .object(let extras)? = msg.extras else { return nil }
-            return extras[msg.text == nil ? "caption_entities" : "entities"]
-        }()
-        if requireMention, msg.chatId < 0,
-           voiceAttachment != nil || !mentionText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
-            let mentions = Self.mentionedUsernames(in: mentionText, entities: mentionEntities)
+        if requireMention, msg.chatId < 0, msg.isLate != true, saying.own?.hasPrefix("/") != true {
+            let mentions = msg.all.filter(\.isOwn).flatMap { part in
+                Self.mentionedUsernames(in: part.text ?? part.fields["caption"]?.stringValue ?? "",
+                                        entities: part.fields[part.text == nil ? "caption_entities" : "entities"])
+            }
             let botUsername = mentions.isEmpty ? nil : await resolveBotUsername()
             if !mentions.isEmpty, botUsername == nil { throw BotIdentityUnavailable() }
             guard let botUsername, mentions.contains(botUsername.lowercased()) else {
-                await recordBlocked(reason: "mention_required", update: update, message: msg, text: textFromMessage)
+                await recordBlocked(reason: "mention_required", update: update, message: msg, text: saying.own)
                 return nil
             }
         }
-        if let unsupportedAttachmentKind,
-           textFromMessage?.isEmpty != false, voiceAttachment == nil, mediaAttachment == nil {
-            await recordBlocked(reason: "empty_or_non_text", update: update, message: msg, text: msg.text)
-            if !Self.dropsForMissingMention(requireMention: requireMention, chatId: msg.chatId) {
-                await notifyUnsupportedAttachment(kind: unsupportedAttachmentKind, update: update, message: msg)
-            }
-            return nil
-        }
-        let text: String
-        if voiceAttachment != nil, voiceTranscriber != nil {
-            text = "[Telegram voice message]" + (textFromMessage.map { "\n" + $0 } ?? "")
-        } else if let existing = textFromMessage, !existing.isEmpty {
-            text = existing
-        } else if voiceAttachment != nil {
-            let notice = "(I got your voice note, but Telegram voice transcription is not configured.)"
-            do {
-                try await Self.defaultSendMessage(token, msg.destination, notice)
-                await recordReceipt(kind: "voice_transcription_unavailable", update: update, message: msg, text: "[Telegram voice message]", reply: notice)
-            } catch {
-                await recordError(context: "send_voice_unavailable_notice", error: String(describing: error), update: update, message: msg, text: nil)
-            }
-            return nil
-        } else if let mediaAttachment {
-            text = mediaAttachment.chatTypeAndMime?.type == "file"
-                ? "[The user sent a file with no caption. Read it and respond.]"
-                : "[The user sent an image with no caption. Look at it and respond.]"
-        } else {
-            await recordBlocked(reason: "empty_or_non_text", update: update, message: msg, text: msg.text)
-            return nil
-        }
-        return (textFromMessage, voiceAttachment, mediaAttachment, unsupportedAttachmentKind, text)
+        return saying
     }
 
     private func routeCommand(update: TelegramUpdate, msg: TelegramMessage, text: String,
                               updateInbox: TelegramUpdateInbox) async -> UpdateRouting? {
-        if text.hasPrefix("/"), msg.chatId < 0 || TelegramCommandRegistry.parse(text: text) != nil {
+        guard text.hasPrefix("/") else { return nil }
+        let command = TelegramCommandRegistry.parse(text: text)
+        if msg.chatId < 0 || command != nil {
             if let addressedBot = TelegramCommandRegistry.addressedBotUsername(text: text) {
                 guard let ownUsername = await resolveBotUsername() else {
                     return await retainPendingBotIdentity(update: update, updateInbox: updateInbox)
@@ -261,16 +217,16 @@ extension TelegramPollLoop {
                         message: msg,
                         text: text
                     )
-                    return .rested(completeClaim: true)
+                    return .complete
                 }
             }
-            await runCommandDetached(update: update, message: msg, text: text, updateInbox: updateInbox)
-            return .rested(completeClaim: false)
+            await runCommandDetached(update: update, message: msg, text: text, command: command, updateInbox: updateInbox)
+            return .handled
         }
         return nil
     }
 
-    private func releaseClaimToPending(_ update: TelegramUpdate, updateInbox: TelegramUpdateInbox, context: String) async -> Bool {
+    func releaseClaimToPending(_ update: TelegramUpdate, updateInbox: TelegramUpdateInbox, context: String) async -> Bool {
         await settle {
             do {
                 let pending = try await updateInbox.transition(updateId: update.updateId, from: [.processing], to: .pending)
@@ -288,12 +244,11 @@ extension TelegramPollLoop {
         guard await releaseClaimToPending(update, updateInbox: updateInbox, context: "bot_identity_pending") else {
             return .end(.failed(error: "Telegram update \(update.updateId) could not be retained pending bot identity"))
         }
-        return .rested(completeClaim: false)
+        return .handled
     }
 
-    private func startChatTurn(update: TelegramUpdate, claim: TelegramUpdateClaim, msg: TelegramMessage, textFromMessage: String?,
-                               voiceAttachment: TelegramMediaAttachment?, mediaAttachment: TelegramMediaAttachment?,
-                               unsupportedAttachmentKind: String?, text: String, handoffText: String,
+    private func startChatTurn(update: TelegramUpdate, claim: TelegramUpdateClaim, msg: TelegramMessage, saying: TelegramSaying,
+                               text: String, handoffText: String,
                                updateInbox: TelegramUpdateInbox) async -> UpdateRouting {
         let turnSessionId: String
         do {
@@ -321,7 +276,7 @@ extension TelegramPollLoop {
             } catch {
                 await recordError(context: "send_session_error_notice", error: String(describing: error), update: update, message: msg, text: text)
             }
-            return .rested(completeClaim: true)
+            return .complete
         }
         let queuedTurnId = claim.assistantRunId.flatMap(UUID.init(uuidString:)) ?? UUID()
         let traceTurnId = TurnTraceContext.mintTurnId()
@@ -333,63 +288,56 @@ extension TelegramPollLoop {
             guard await releaseClaimToPending(update, updateInbox: updateInbox, context: "turn_registration") else {
                 return .end(.failed(error: "Telegram update \(update.updateId) could not be saved for replay"))
             }
-            return .rested(completeClaim: false)
+            return .handled
         }
         let turn = registered.with(\.macContinuation, await MacWorkContinuation.admit(handoffText))
-        let signalArrival: @Sendable (String, String) -> Void = { runId, text in
-            var arrived: [String: JSONValue] = ["text": .string(text), "chat_id": .int(Int64(msg.chatId)),
+        let signalArrival: @Sendable (String, String, TelegramSaying) -> Void = { runId, text, saying in
+            var arrived: [String: JSONValue] = ["text": .string(saying.isOthers ? saying.others : text), "chat_id": .int(Int64(msg.chatId)),
                 "message_id": .int(Int64(msg.messageId)), "user_id": msg.fromUserId.map { .int(Int64($0)) } ?? .null,
                 "session_id": .string(turnSessionId), "turn_id": .string(turn.id), "run_id": .string(runId)]
             if msg.fromUserId.map({ !allowedUserIds.contains(Int64($0)) }) ?? true {
                 arrived["agent"] = .string("telegram:" + (msg.fromUserId.map(String.init) ?? "unknown"))
+            } else if saying.isOthers {
+                arrived["agent"] = .string("telegram:forwarded")
             }
             AbilityStore(dataRoot: dataRoot).signal("message.arrived:telegram", arrived)
         }
         let turnBody: @Sendable (UUID) async -> Void = { turnId in
-            _ = await runTurn(turnId: turnId, turn: turn, update: update, message: msg,
-                text: text, sessionId: turnSessionId) { card in
-                await card.transition(.working(action: voiceAttachment != nil
-                    ? "Transcribing voice message" : mediaAttachment != nil ? "Preparing attachment" : nil))
-                let prepared: (text: String, attachments: [TelegramMediaAttachment], receiptKind: String)
+            let things = self.things()
+            let opening = await openings?.hold(saying.words, in: turnSessionId, surface: "telegram")
+            await things.start(saying.things)
+            await runTurn(turnId: turnId, turn: turn, update: update, message: msg,
+                text: text, sessionId: turnSessionId) { card, claimed in
                 do {
-                    prepared = try await prepareIncomingMedia(text: text, caption: textFromMessage,
-                        voice: voiceAttachment, media: mediaAttachment, update: update, message: msg, turn: turn)
-                    try Task.checkCancellation()
+                    var seen = claimed
+                    while true {
+                        guard let message = seen.message else { return nil }
+                        var current = saying
+                        if message != msg {
+                            current = await self.saying(message)
+                            await things.start(current.things)
+                        }
+                        let prepared = try await prepare(current, things: things, chatId: message.chatId, updateId: seen.updateId, turn: turn)
+                        let standing = try await updateInbox.begin(seen)
+                        guard standing == seen else { seen = standing; continue }
+                        await openings?.end(in: turnSessionId)
+                        signalArrival(turnId.uuidString, prepared.text, prepared.saying)
+                        return (prepared.text, prepared.attachments, "reply",
+                            TelegramChatAttemptContext(turn: turn, inHand: prepared.saying.inHand,
+                                fromUserId: msg.fromUserId, threadId: msg.destination.threadId))
+                    }
                 } catch {
-                    let canceled = Task.isCancelled || error is CancellationError
-                    if !canceled, Self.isSpeechPermissionDenial(error) {
+                    if Self.isSpeechPermissionDenial(error) {
                         await retainForSpeechPermission(error: error, card: card, update: update, message: msg, text: text)
                         return nil
                     }
-                    let shuttingDown = await turnCoordinator.shutdownInterruptedTurn(turn: turn)
-                    let interrupted = canceled && shuttingDown
-                    let retryAfterShutdown = interrupted && (voiceAttachment != nil || mediaAttachment != nil)
-                    let stopReadFailure = ChatCancelFlag.readFailure(ChatCancelFlag.stop(on: turn))
+                    guard Task.isCancelled || error is CancellationError,
+                          await turnCoordinator.shutdownInterruptedTurn(turn: turn) else { throw error }
                     await settle {
-                        var noticeSent = false
-                        if !canceled {
-                            let notice = voiceAttachment != nil ? Self.voiceTranscriptionNotice(for: error) : Self.attachmentDroppedNotice(for: error)
-                            do {
-                                try await Self.defaultSendMessage(token, msg.destination, notice)
-                                noticeSent = true
-                                await recordReceipt(kind: "media_error", update: update, message: msg, text: text, reply: notice)
-                            } catch {
-                                await recordError(context: "send_media_error_notice", error: String(describing: error),
-                                    update: update, message: msg, text: text)
-                            }
-                        }
-                        await card.transition(canceled ? .canceled(reason: retryAfterShutdown
-                            ? "Interrupted by shutdown; message saved for retry"
-                            : interrupted ? "Interrupted by shutdown" : stopReadFailure ?? "Stopped by user")
-                            : noticeSent ? .completed(summary: nil) : .failed(reason: Self.chatErrorNotice(for: error)))
-                        if !canceled || stopReadFailure != nil {
-                            await recordError(context: "media_preparation", error: stopReadFailure ?? String(describing: error),
-                                update: update, message: msg, text: text)
-                        }
+                        await card.transition(.canceled(reason: "Interrupted by shutdown; message saved for retry"))
                         do {
                             _ = try await updateInbox.transition(updateId: update.updateId, from: [.processing],
-                                to: retryAfterShutdown ? .pending : interrupted ? .outcomeUnknown : canceled ? .stopped : .completed,
-                                resolvedSessionId: retryAfterShutdown ? turnSessionId : nil)
+                                to: .pending, resolvedSessionId: turnSessionId)
                         } catch {
                             await recordError(context: "media_preparation_settlement", error: String(describing: error),
                                 update: update, message: msg, text: text)
@@ -397,13 +345,10 @@ extension TelegramPollLoop {
                     }
                     return nil
                 }
-                if let unsupportedAttachmentKind {
-                    await notifyUnsupportedAttachment(kind: unsupportedAttachmentKind, update: update, message: msg)
-                }
-                signalArrival(turnId.uuidString, prepared.text)
-                return (prepared.text, prepared.attachments, prepared.receiptKind,
-                    TelegramChatAttemptContext(turn: turn, replyTo: msg.replyTo, fromUserId: msg.fromUserId,
-                        threadId: msg.destination.threadId))
+            }
+            await settle {
+                await things.cancel()
+                if let opening { await openings?.end(opening, in: turnSessionId) }
             }
         }
         let turnOperation: @Sendable (UUID) async -> Void = { turnId in
@@ -417,8 +362,8 @@ extension TelegramPollLoop {
             guard await releaseClaimToPending(update, updateInbox: updateInbox, context: "update_inbox_shutdown_hold") else {
                 return .end(.failed(error: "Telegram update \(update.updateId) could not be saved for replay"))
             }
-            return .nextUpdate
+            return .handled
         }
-        return .rested(completeClaim: false)
+        return .handled
     }
 }

@@ -1,6 +1,6 @@
 import NativeAgentShared
 
-// Blueprint: | `AlivePageKit.swift` | Shared page styles (the window's `.mac`, the HUD page's `.hud`, whose section headings step in to their content's edge, the agent's HUD pane window's `.hudPane`, its face's rows on the pane's own edge and its sections one sheet, as far apart across and down as the pane's own inset, and `.hudLevers`, its strip's levers in the bar's quiet worded control with no hover band, each handing faces the house figure and caption type (the window's its page title and line too), the shell's calm, trouble and needsYou inks on the window and the glass inks on the HUD, the motion glide and the HUD status well), native header and accessibility-aware card surface; `macFaceStyle()` also hands a face the shell's three word inks |
+// Blueprint: | `AlivePageKit.swift` | Shared page styles (the window's `.mac`, the HUD page's `.hud`, whose section headings step in to their content's edge, the agent's HUD pane window's `.hudPane`, its face's rows on the pane's own edge and its sections one sheet, as far apart across and down as the pane's own inset, and `.hudLevers`, its strip's levers in the bar's quiet worded control with no hover band, each handing faces the house figure and caption type (the window's its page title and line too), the shell's calm, trouble and needsYou inks on the window and the glass inks on the HUD and the HUD status well), native header and accessibility-aware card surface; `macFaceStyle()` also hands a face the shell's three word inks |
 
 import AppKit
 import SwiftUI
@@ -11,23 +11,13 @@ enum AliveMetrics {
     static let rowHeight: CGFloat = 32
 }
 
-enum AlivePalette {
-    static let highlight = adaptive(dark: NSColor.white.withAlphaComponent(0.12),
-                                    light: NSColor.white.withAlphaComponent(0.7))
-
-    private static func adaptive(dark: NSColor, light: NSColor) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
-            appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? dark : light
-        })
-    }
-}
-
 
 struct AlivePageHeader: View {
     let title: String
     var line: String? = nil
     var lineID: String? = nil
     var wrapsLine = false
+    var words: AttributedString? = nil
     @Environment(\.hudInk) private var hud
 
     var body: some View {
@@ -39,7 +29,7 @@ struct AlivePageHeader: View {
                     .foregroundStyle(ShellInk.text)
                     .accessibilityAddTraits(.isHeader)
             }
-            Text(shown ?? " ")
+            (words.map { Text($0) } ?? Text(shown ?? " "))
                 .font(ShellType.pageSentence)
                 .foregroundStyle(ShellInk.quiet)
                 .lineLimit(wrapsLine ? nil : 1)
@@ -63,9 +53,9 @@ extension FaceStyle {
     static let mac: FaceStyle = {
         var style = FaceStyle(
             insets: EdgeInsets(top: NativeAgentSpacing.sm, leading: AliveMetrics.rowInsetH, bottom: NativeAgentSpacing.sm, trailing: AliveMetrics.rowInsetH),
-            minimumHeight: AliveMetrics.rowHeight, title: ShellType.rowTitle, detail: ShellType.rowDetail, value: ShellType.rowValue,
-            elevation: AlivePalette.highlight, actionSurface: TodayPalette.cardFill, answer: NativeAgentBrand.accentDeep,
-            figure: ShellType.display, caption: ShellType.caption, inks: FaceStyle.shellInks, glide: NativeAgentMotion.springDuration,
+            minimumHeight: AliveMetrics.rowHeight, title: NativeAgentMaterial.rowTitle, detail: NativeAgentMaterial.rowDetail, value: NativeAgentMaterial.rowValue,
+            elevation: NativeAgentShell.lift, actionSurface: TodayPalette.cardFill, answer: NativeAgentMaterial.answer,
+            figure: ShellType.display, caption: ShellType.caption, inks: .system,
             well: { AnyView($0.hudStatusWell()) },
             card: { AnyView($0.macContentCard()) })
         style.pageTitle = ShellType.pageTitle
@@ -75,9 +65,9 @@ extension FaceStyle {
 
     static let hud = FaceStyle(
         insets: mac.insets, minimumHeight: mac.minimumHeight, title: mac.title, detail: mac.detail, value: mac.value,
-        elevation: NativeAgentShell.softFill, actionSurface: TodayPalette.cardFill, answer: NativeAgentBrand.accentDeep,
+        elevation: NativeAgentShell.softFill, actionSurface: TodayPalette.cardFill, answer: NativeAgentMaterial.answer,
         groupSurface: .clear, foldGap: 0, headingInset: mac.insets.leading,
-        figure: mac.figure, caption: mac.caption, inks: .glass, glide: mac.glide,
+        figure: mac.figure, caption: mac.caption, inks: .glass,
         well: { AnyView($0.hudStatusWell()) },
         card: { AnyView($0.clipShape(RoundedRectangle(cornerRadius: ShellRadius.card, style: .continuous))) })
 
@@ -95,8 +85,6 @@ extension FaceStyle {
         style.lever = { AnyView(ShellPlainButtonStyle().makeBody(configuration: $0).font(ShellType.label)) }
         return style
     }()
-
-    static let shellInks = FaceStyle.Inks(calm: NativeAgentShell.calm, trouble: NativeAgentShell.trouble, needsYou: NativeAgentShell.needsYou)
 }
 
 extension View {

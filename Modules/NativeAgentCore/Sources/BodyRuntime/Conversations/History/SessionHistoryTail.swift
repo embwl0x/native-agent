@@ -14,34 +14,22 @@ package struct SessionHistoryTail: Sendable {
         package let previousCharacters: Int
         package let threshold: Int
     }
-    private let admission: SessionHistoryMessages.Admission
+    private let laid: LaidHistory
     private let starts: [Int]
-    package var rowCount: Int { admission.renderables.count }
+    package var rowCount: Int { laid.rendered.count }
 
-    package init(_ admission: SessionHistoryMessages.Admission) {
-        self.admission = admission
-        let shapes = admission.renderables.lazy.map { (role: $0.role, isTool: $0.isTool, run: $0.boundaryRunID) }
-        var starts = Self.turnStarts(shapes)
-        if admission.heldRows > 0 { starts.append(admission.heldRows) }
-        self.starts = starts
+    init(_ laid: LaidHistory) {
+        self.laid = laid
+        starts = laid.starts.rows + (laid.rendered.isEmpty ? [] : [laid.rendered.count])
     }
 
-    static func turnStarts(_ rows: some Collection<(role: String, isTool: Bool, run: String?)>) -> [Int] {
-        var runEnds: [String: Int] = [:]
-        for (index, row) in rows.enumerated() {
-            if let run = row.run, !run.isEmpty { runEnds[run] = index }
-        }
-        var starts: [Int] = []
-        var heldThrough = -1
-        for (index, row) in rows.enumerated() {
-            if index > 0, index > heldThrough, row.role == "user", !row.isTool { starts.append(index) }
-            if let run = row.run, let end = runEnds[run] { heldThrough = max(heldThrough, end) }
-        }
-        return starts
+    static func question(before answer: String, in messages: [HistoryChatMessage]) -> HistoryChatMessage? {
+        guard let end = messages.firstIndex(where: { $0.savedMessageID == answer }) else { return nil }
+        return messages[..<end].last { $0.role == "user" }
     }
 
     static func requireQuestion(_ id: String, in messages: [HistoryChatMessage]) throws {
-        let matches = messages.filter { $0.extras?.objectValue?["id"] == .string(id) }
+        let matches = messages.filter { $0.savedMessageID == id }
         guard !id.isEmpty, matches.count == 1, matches.first?.role == "user" else {
             throw ChatOrchestrationError.underlying("The resumed turn's saved question must identify exactly one user row; repair its transcript.")
         }
@@ -49,27 +37,29 @@ package struct SessionHistoryTail: Sendable {
 
     package static func select(_ messages: [HistoryChatMessage], beforeQuestionID: String? = nil,
                                excludingRunID: String? = nil) -> [HistoryChatMessage] {
-        let end = beforeQuestionID.flatMap { id in messages.firstIndex { $0.extras?.objectValue?["id"] == .string(id) } } ?? messages.count
+        let end = beforeQuestionID.flatMap { id in messages.firstIndex { $0.savedMessageID == id } } ?? messages.count
         return messages[..<end].filter {
-            excludingRunID == nil || $0.extras?.objectValue?["runId"]?.stringValue != excludingRunID
+            excludingRunID == nil || $0.savedRunID != excludingRunID
         }
     }
 
-    package func boundary(at identity: String?) -> Int? {
-        guard let identity, let index = admission.renderables.firstIndex(where: { $0.historyIdentity == identity }) else { return nil }
-        return index == 0 ? 0 : starts.first { $0 >= index }
+    package func boundary(at identity: String?) -> Int? { place(at: identity)?.boundary }
+
+    func place(at identity: String?) -> (row: Int, boundary: Int)? {
+        guard let place = identity.flatMap(HistoryPlace.init(identity:)),
+              let index = laid.rendered.firstIndex(where: { $0.place.answers(place) }) else { return nil }
+        return (index == 0 ? 0 : starts.first { $0 >= index }).map { (index, $0) }
     }
 
     private func checkpoints(halfBudgetCharacters: Int, after anchor: Int) -> [Checkpoint] {
         precondition(halfBudgetCharacters > 0)
         guard anchor < rowCount else { return [] }
-        let prefixCharacters = SessionHistoryMessages.prefixCharacters(admission)
-        let base = prefixCharacters[anchor]
+        let base = laid.widths[anchor]
         var checkpoints: [Checkpoint] = []
         var crossed = 0
         var previous = base
         for start in starts where start > anchor {
-            let characters = prefixCharacters[start]
+            let characters = laid.widths[start]
             let multiple = (characters - base) / halfBudgetCharacters
             if multiple > crossed {
                 checkpoints.append(Checkpoint(row: start, characters: characters, previousCharacters: previous,
@@ -102,8 +92,8 @@ package struct SessionHistoryTail: Sendable {
         return candidates[first...]
     }
 
-    package func runs(from row: Int) -> Set<String> {
-        Set(admission.renderables.dropFirst(row).lazy.compactMap { $0.replayed.isEmpty ? nil : $0.runId })
+    func released(from anchor: Int, to row: Int) -> (exchanges: Int, characters: Int) {
+        (starts.count { $0 > anchor && $0 <= row }, laid.widths[row] - laid.widths[anchor])
     }
 
     package func project(after checkpoint: Checkpoint) -> SessionHistoryMessages.Result {
@@ -111,6 +101,6 @@ package struct SessionHistoryTail: Sendable {
     }
 
     package func project(from row: Int) -> SessionHistoryMessages.Result {
-        SessionHistoryMessages.project(admission.renderables.dropFirst(row))
+        SessionHistoryMessages.project(laid.rendered.dropFirst(row))
     }
 }

@@ -9,10 +9,7 @@ import NativeAgentShared
 extension NativeCognitionRuntime {
 
     private func studioCanonAdmitted(explicit: Bool) -> Bool {
-        let configuration = Self.loadConfiguration(
-            defaults: preferenceDefaults, environment: configurationEnvironment)
-        return !isAdmissionClosed && !Task.isCancelled && configuration.enabled
-            && (explicit || configuration.backgroundMicrocyclesEnabled)
+        !isAdmissionClosed && !Task.isCancelled && clockOffReason(explicit: explicit) == nil
     }
 
     static let studioCanonTendingMinimumInterval: TimeInterval = 30 * 60
@@ -22,7 +19,7 @@ extension NativeCognitionRuntime {
             if let reply { reply(.off(off)) } else { beat(.canon, .off(off)) }
             return
         }
-        guard studioCanonAdmitted(explicit: runNow), sourceWakes.canonReady, studioCanonTask == nil else {
+        guard !isAdmissionClosed, !Task.isCancelled, sourceWakes.canonReady, studioCanonTask == nil else {
             reply?(.init("held", "Canon sources are not ready, a tending pass is running, or the runtime is stopping.")); return
         }
         let at = now()

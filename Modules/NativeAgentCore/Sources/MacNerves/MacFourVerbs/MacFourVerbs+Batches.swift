@@ -1,16 +1,17 @@
+import AppKit
+import ApplicationServices
 import Foundation
 import Synchronization
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import NativeAgentShared
-// Blueprint: | `MacFourVerbs+Batches.swift` | `MacFourVerbs`: Live ordered selections, complete step digests and stop settlement; a step may wait, briefly and within the act's time, until text is on the movement's one window and a wait step only waits; a wait not met, a window changed or a step left unconfirmed, kept ones included, stops the flow before the next step, and a step seen after its input is done and its own record settled, a failed settlement carried in the step's and the batch's result; a finished batch reports execution and effect apart, a stopped one counts what went out across its steps |
+// Blueprint: | `MacFourVerbs+Batches.swift` | `MacFourVerbs`: Live ordered selections, complete step digests and stop settlement; a step may wait, briefly and within the act's time, until text is on the movement's one window and a wait step only waits; a wait not met, a window changed or a step left unconfirmed, kept ones included, stops the flow before the next step, and a step seen after its input is done and its own record settled, a failed settlement carried in the step's and the batch's result; the act's picture is of the moment the act ends, whatever ended it: the last step's own look, or one fresh look where something came after it; the look before a step aimed at an image takes one too, and an earlier picture never stands in for a later moment; a finished batch reports execution and effect apart, a stopped one counts what went out across its steps; a step says what the same act alone would (`came`), a stopped batch the verdict of the step it stopped at, and whether input went out stays apart from it, for what may be sent again; both name in words only the steps that did not land and say in `step_outcomes` what came of each step, in its own place |
 
 extension MacFourVerbs {
 
     static let maximumActSteps = 12
     static let unconfirmedStop = "step_unconfirmed"
-    static let oneCallNudge = "A whole flow (menu, sheet, name, Save) fits in one act call with steps."
 
     final class SightCarry: Sendable {
         private let sighting = Mutex<Sighting?>(nil)
@@ -33,15 +34,10 @@ extension MacFourVerbs {
 
     final class SentInput: Sendable {
         private let recorded = Mutex<String?>(nil)
-        private let admitted = Mutex<MacWindowSurface?>(nil)
         var words: String? { recorded.withLock { $0 } }
-        var clickSurface: MacWindowSurface? {
-            get { admitted.withLock { $0 } }
-            set { admitted.withLock { $0 = newValue } }
-        }
 
         func record(_ verb: String, at target: String, text: String? = nil, label: String? = nil,
-                    secret: Bool = false, enclosing: MacScreenViewTextRedaction.EnclosingCaptionKinds = .none, holding: String? = nil) {
+                    secret: Bool = false, caption: MacScreenViewTextRedaction.CaptionKinds = .none, holding: String? = nil) {
             let sent: String
             switch verb {
             case "key": sent = "Pressed \(MacActClosedLoop.receiptText(target) ?? "[redacted]")"
@@ -55,7 +51,7 @@ extension MacFourVerbs {
                 guard let text else { return }
                 let shown: String
                 if !secret, !MacScreenViewBuilder.isSecretField(role: "AXTextField", subrole: nil, label: label, value: text),
-                   case .string(let safe) = MacScreenViewTextRedaction.redactedLegendString(text, valueChars: 80, under: label, enclosing: enclosing) {
+                   case .string(let safe) = MacScreenViewTextRedaction.redactedLegendString(text, valueChars: 80, under: label, caption: caption) {
                     shown = String(reflecting: safe)
                 } else { shown = "[redacted]" }
                 sent = verb == "click_type" ? "Clicked \(target) and sent \(shown)" : "Sent \(shown) to \(target)"
@@ -64,25 +60,14 @@ extension MacFourVerbs {
             let held = holding.flatMap { MacActClosedLoop.receiptText($0) }.map { " while holding \($0)" } ?? ""
             recorded.withLock { $0 = (sent + held).split(whereSeparator: \.isNewline).joined(separator: " ") }
         }
-
-        func describing(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
-            guard reply.ok, reply.detail["verification"] == .string("unverified"),
-                  reply.detail["menu_path"] == nil, let words else { return reply }
-            var detail = reply.detail
-            let message = MacFourVerbs.unconfirmedInput(words, seen: reply.detail["observed_after"] == .bool(true))
-            detail["message"] = .string(message)
-            let rest = reply.text.hasPrefix(words + ". ") ? String(reply.text.dropFirst(words.count + 2)) : reply.text
-            return .init(ok: true, text: message + "\n" + rest, detail: detail)
-        }
     }
 
-    private static func unconfirmedInput(_ sent: String, plural: Bool = false, seen: Bool) -> String {
-        let outcome = plural ? "The effects are unconfirmed." : "The effect is unconfirmed."
-        return "\(sent). \(outcome) " + (seen ? "What the window shows now is in this answer: check it before repeating the input."
-            : "Use mac.look to check the window before repeating the input.")
+    static func stepWords(_ reply: MacFourVerbsReply, sent: String?) -> String {
+        let seen = reply.detail["saw"] == .string(Saw.unchanged.rawValue) ? "Nothing I could see changed." : MacActClosedLoop.unreadableEffect
+        return (sent.map { $0 + "." } ?? reply.came.words ?? "") + " " + (string(reply.detail["status_note"]) ?? seen)
     }
 
-    func actSteps(_ steps: [MacActStep], app: String?, expect: FrontExpectation?, seen: Sighting? = nil,
+    func actSteps(_ steps: [MacActStep], app: String?, expect: SeatExpectation?, seen: Sighting? = nil,
                   flow: ActFlow? = nil, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
         guard steps.count <= Self.maximumActSteps else {
             return MacFourVerbsReply(
@@ -92,24 +77,23 @@ extension MacFourVerbs {
             )
         }
         let carry = SightCarry()
-        carry.last = seen ?? turn.macActSight?.remove()
-        var context = context.with(\.actSight, carry)
+        carry.last = seen ?? (context.actWindow == nil ? turn.macActSight?.remove() : nil)
+        let context = context.with(\.actSight, carry)
         let scope = flowSession.map(Self.actFlowScope)
+        var flow = flow
         let keptLine = Self.keptLine(flow)
         let evidence = Experience.Ref(source: "act", id: turn.id)
         var outcomes: [String] = []
+        var stepOutcomes: [String] = []
         var lines: [String] = []
-        var unconfirmedLines: [Int: String] = [:]
         var screen: String?
         var looked = false
-        func shown() -> String {
-            lines.indices.map { at in unconfirmedLines[at].map { lines[at] + Self.unconfirmedInput($0, seen: looked) } ?? lines[at] }
-                .joined(separator: "\n")
+        var unconfirmed: String?
+        var lastNote: JSONValue?
+        func shown(_ first: String) -> String {
+            ([first, keptLine] + lines + [screen ?? ""]).filter { !$0.isEmpty }.joined(separator: "\n")
         }
-        var frontChanged = false
         var unverified: [JSONValue] = []
-        var unconfirmedMenus: [String] = []
-        var unconfirmedInputs: [String] = []
         var emitted: Int64 = 0
         var axDelivered = false
         var wentOut = false
@@ -118,23 +102,33 @@ extension MacFourVerbs {
         var recordErrors: [String] = []
         var lastSaw: JSONValue?
         var dragged: [JSONValue] = []
+        var receipts: [JSONValue] = []
+        var needsPicture = false
+        var hasLastLook = false
         let lastKept = flow.flatMap { flow in steps.indices.last(where: flow.kept) }
         let typed = steps.compactMap(\.text)
+        func owesPicture() -> Bool {
+            needsPicture && !hasLastLook && supplementalSource != nil && !Task.isCancelled && !context.expired
+                && context.driver?.allowsInput(context: context) != false
+        }
         func stop(at index: Int, _ reply: MacFourVerbsReply, why: String, mark: String?, completed: Int,
                   place: Bool, stepContext: MacOperationContext) async -> MacFourVerbsReply {
             var relooked: String?
-            if Self.worldChangedRefusals.contains(why) || why == Self.unconfirmedStop && !looked, !Task.isCancelled, !context.expired {
+            let stepContext = stepContext.with(\.picturedLater, false)
+            needsPicture = wentOut && !Self.hasMechanicalEvidence(reply.detail)
+            if Self.worldChangedRefusals.contains(why) || why == Self.unconfirmedStop && !looked || owesPicture(),
+               reply.detail["frame_id"] != .null, why != "cancelled", !Task.isCancelled, !context.expired {
                 let now = await sight(part: nil, app: app, turn: turn,
-                    context: stepContext.with(\.observingActResult, true).with(\.observationMode, .passive).with(\.actReadRetry, nil))
+                    context: stepContext.with(\.observingActResult, true).with(\.observationMode, .passive))
                 if case .seen(let hit) = now {
                     screen = hit.render
                     relooked = hit.frameId
                     looked = true
-                    completedObservation(now, before: nil, verified: false, imageTargeted: place, turn: turn, context: stepContext)
                 } else {
-                    screen = "The picture is from before the stop; a quiet look could not read the window now. Look again before acting."
+                    screen = "A quiet look could not read the window after the stop."
                     looked = false
                 }
+                completedObservation(now, before: nil, verified: false, imageTargeted: place, turn: turn, context: stepContext)
             }
             var detail = reply.detail
             if let relooked { detail["frame_id"] = .string(relooked) }
@@ -142,89 +136,103 @@ extension MacFourVerbs {
             detail["steps_completed"] = .int(Int64(completed))
             if skipped > 0 { detail["steps_skipped"] = .int(Int64(skipped)) }
             detail["steps_total"] = .int(Int64(steps.count))
-            detail["owner_front_changed"] = .bool(frontChanged)
+            detail["step_outcomes"] = .array(stepOutcomes.map(JSONValue.string))
             detail["requested_events_emitted"] = .int(emitted)
             if axDelivered { detail["ax_delivered"] = .bool(true) }
             if !unverified.isEmpty { detail["unverified_steps"] = .array(unverified) }
             if !recordErrors.isEmpty { detail["operation_record_error"] = .string(recordErrors.joined(separator: "; ")) }
             detail["dragged"] = dragged.isEmpty ? nil : .array(dragged)
+            detail["step_receipts"] = receipts.isEmpty ? nil : .array(receipts)
             if wentOut {
                 detail["effects_may_have_occurred"] = .bool(true)
                 if detail["effects"] == .string("none") { detail["effects"] = .string("unknown") }
             }
             if let flow, let mark { outcomes.append(flow.mark(index, as: mark)) }
-            let landed = outcomes + (flow?.landed.dropFirst(outcomes.count) ?? [])
-            let stopped = MacFourVerbsReply(
-                ok: false,
-                text: "Stopped at step \(index + 1) of \(steps.count) (\(why))\(index + 1 < steps.count ? "; the rest were not run" : "").\n"
-                    + shown() + (screen.map { "\n" + $0 } ?? ""),
-                detail: detail
-            )
-            let cleanup: String?
+            var landed = outcomes + (flow?.landed.dropFirst(outcomes.count) ?? [])
+            if let bound = context.actWindow, bound.document == nil, let previous = flow?.implicitWindow,
+               let current = ActFlow.windowKey(context), current != previous {
+                let suffix = "|" + previous
+                landed = landed.map { $0.hasSuffix(suffix) ? String($0.dropLast(previous.count)) + current : $0 }
+            }
+            let to = why == Self.unconfirmedStop ? .unknown : reply.came.to
+            let said = why == Self.unconfirmedStop ? unconfirmed : reply.came.words
+            let words = "Stopped at step \(index + 1) of \(steps.count)\(index + 1 < steps.count ? ", the rest were not run" : ""): " + (said ?? why)
+            let stopped = MacFourVerbsReply(ok: false, text: shown(""), detail: detail).coming(ActCame(to, words))
             if let root = flowRoot, let scope, landed.contains(where: { !$0.hasPrefix("?") }) {
                 do {
+                    if flow?.landed.isEmpty == true { Flow.dropped(root, scope: scope) }
                     let count = landed.filter { !$0.hasPrefix("?") }.count
-                    cleanup = try await Flow.stopped(root, scope: scope, landed: landed,
+                    try await Flow.stopped(root, scope: scope, landed: landed,
                         words: "mac.act stopped at step \(index + 1) (\(why)). Kept \(count) step outcomes.",
                         evidence: evidence, cause: [evidence.id])
                 } catch { return Self.flowSettlementFailure(stopped, error) }
-            } else { cleanup = nil }
-            return Self.withFlowCleanup(MacFourVerbsReply(ok: false, text: keptLine + stopped.text, detail: stopped.detail), cleanup)
+            }
+            return stopped
         }
         func waitFor(_ step: MacActStep, at index: Int, mark: String?, completed: Int) async -> MacFourVerbsReply? {
             let asked = step.within ?? Self.stepWaitSeconds
             let left = context.wallDate.map { $0.timeIntervalSinceNow - Self.stepWaitReserveSeconds } ?? asked
-            let waitContext = context.with(\.observingActResult, true).with(\.actStepNumber, index + 1)
+            let waitContext = context.with(\.observingActResult, true).with(\.actStepNumber, index + 1).with(\.picturedLater, true)
             let movement = carry.last
             let held = await waited(until: step.until, seconds: max(0, min(asked, Self.stepWaitLimitSeconds, left)), app: app,
-                pid: movement?.pid ?? expect?.pid, window: movement?.window?.nativeWindow, holdsWindow: true, typed: typed,
+                pid: movement?.pid ?? expect?.pid, window: context.actWindow?.nativeWindow ?? movement?.window?.nativeWindow, holdsWindow: true, typed: typed,
                 turn: turn, context: waitContext)
             completedObservation(held.last.map(Sighted.seen), before: nil, verified: true, turn: turn, context: waitContext)
-            let said = held.reply.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
-            if held.last == nil {
-                context.actAfter?.last = nil
-                screen = held.reply.detail["outcome"] == .string("elsewhere") ? nil
-                    : "The window could not be read at the end of the wait. Look again before acting."
-                looked = false
-            } else if said.count > 1 {
-                screen = String(said[1])
-                looked = true
-            }
+            hasLastLook = false
+            screen = held.last?.render
+            looked = held.last != nil
+            if !looked { context.actAfter?.last = nil }
+            guard !held.reply.ok else { return nil }
+            let said = held.reply.text.prefix { !$0.isNewline }
             let timedOut = held.reply.detail["outcome"] == .string("timeout")
             let capped = timedOut && asked > Self.stepWaitLimitSeconds
                 ? " A step waits at most \(Int(Self.stepWaitLimitSeconds)) seconds; for a longer wait, end the act there and call mac.wait, which holds no hand."
                 : ""
-            lines.append("\(index + 1) " + (step.waitsOnly ? "" : "then ") + (said.first.map(String.init) ?? "") + capped)
-            guard !held.reply.ok else { return nil }
             let why = timedOut ? "until_not_seen" : Self.string(held.reply.detail["error"]) ?? "wait_failed"
             var detail = held.reply.detail
             if detail["error"] == nil { detail["error"] = .string(why) }
             if held.last == nil { detail["frame_id"] = .null }
-            return await stop(at: index, .init(ok: false, text: held.reply.text, detail: detail), why: why, mark: mark, completed: completed,
+            return await stop(at: index, .init(ok: false, text: String(said) + capped, detail: detail), why: why, mark: mark, completed: completed,
                 place: false, stepContext: waitContext)
         }
         for (index, asked) in steps.enumerated() {
+            if let bound = context.actWindow {
+                let frame = asked.handle == nil ? nil : context.batchFrames?[asked.frameID ?? ""]?.windowIdentity
+                let same = frame.map { bound.holdsWindow($0) }
+                    ?? (asked.handle == nil || flow?.kept(index) == true)
+                if !same || bound.closed(context: context) == true || !bound.holdsDocument(context: context) {
+                    let refusal = MacFourVerbsReply(ok: false, text: "I can't confirm this step belongs to the same window and document.",
+                        detail: ["error": .string("sighted_window_changed"), "effects": .string("none")])
+                    return await stop(at: index, refusal, why: "sighted_window_changed", mark: nil,
+                        completed: index - skipped, place: false, stepContext: context)
+                }
+            }
+            if context.actWindow == nil, index > 0, flow != nil {
+                flow?.implicitWindow = ActFlow.windowKey(context)
+            }
             if let flow, flow.kept(index) {
                 outcomes.append(flow.landed[index])
+                let keptOutcome = flow.landed[index].hasPrefix("~") ? "not_known" : "done"
+                let waitsAgain = index == lastKept && asked.until != nil
+                stepOutcomes.append(waitsAgain ? "not_known" : keptOutcome)
                 if flow.landed[index].hasPrefix("~") {
-                    let kept = "Kept step \(index + 1) from \(Self.clockTime(flow.at)) without repeating it"
-                    unconfirmedLines[lines.count] = kept
-                    lines.append("\(index + 1) ")
-                    unconfirmedInputs.append(kept)
+                    unconfirmed = "It was sent at \(Self.clockTime(flow.at)) and not repeated. " + MacActClosedLoop.unreadableEffect
                     unverified.append(.int(Int64(index + 1)))
-                } else {
-                    lines.append("\(index + 1) \(asked.waitsOnly ? "wait" : asked.target) ✓ (landed \(Self.clockTime(flow.at)), not repeated)")
                 }
                 if flow.landed[index].hasPrefix("~"), index + 1 < steps.count {
                     return await stop(at: index, .init(ok: false, text: "", detail: ["error": .string(Self.unconfirmedStop)]),
                         why: Self.unconfirmedStop, mark: nil, completed: index + 1 - skipped, place: false, stepContext: context)
                 }
-                if index == lastKept, asked.until != nil,
-                   let stopped = await waitFor(asked, at: index, mark: nil, completed: index + 1 - skipped) { return stopped }
+                if waitsAgain {
+                    if let stopped = await waitFor(asked, at: index, mark: nil, completed: index + 1 - skipped) { return stopped }
+                    stepOutcomes[index] = keptOutcome
+                }
                 continue
             }
             if asked.waitsOnly {
+                stepOutcomes.append("not_known")
                 if let stopped = await waitFor(asked, at: index, mark: "?", completed: index - skipped) { return stopped }
+                stepOutcomes[index] = "done"
                 if let flow { outcomes.append(flow.mark(index, as: "")) }
                 continue
             }
@@ -234,7 +242,7 @@ extension MacFourVerbs {
                                              holding: asked.holding, button: asked.button,
                                              direction: asked.direction, scrollAmount: asked.scrollAmount,
                                              until: asked.until, within: asked.within) : asked
-            let stepExpect: FrontExpectation? = index == 0 ? expect : expect.map { (pid: $0.pid, frame: nil) }
+            let stepExpect: SeatExpectation? = index == 0 ? expect : expect.map { (pid: $0.pid, frame: nil) }
             let commitFollows = steps[(index + 1)...].first(where: { !$0.waitsOnly }).map(Self.pressesReturn) ?? false
             let previousTyped = index == 0 ? context.typedJustBefore
                 : Self.parseVerb(steps[index - 1].verb).0 == "type" ? steps[index - 1].text : nil
@@ -243,6 +251,14 @@ extension MacFourVerbs {
             stepContext.afterOwnStep = wentOut
             stepContext.actStepNumber = index + 1
             stepContext.sentInput = SentInput()
+            let next = steps.indices.contains(index + 1) ? steps[index + 1] : nil
+            stepContext.picturedLater = step.until != nil || next.map { $0.place == nil || $0.target.hasSuffix("?") } ?? false
+            if step.place != nil, index > 0, !hasLastLook, supplementalSource != nil, !Task.isCancelled, !context.expired,
+               case .seen(let now) = await sight(part: nil, app: app, turn: turn, context: stepContext.with(\.picturedLater, false)
+                   .with(\.observingActResult, true).with(\.observationMode, .passive)) { carry.last = now }
+            let lookBefore = carry.last?.frameId
+            hasLastLook = false
+            supplementalSource?.clearActPicture()
             context.actAfter?.last = nil
             let acted = await stepContext.holding(\.typedJustBefore, typedBefore) {
                 context in guard !Task.isCancelled else {
@@ -255,7 +271,7 @@ extension MacFourVerbs {
                     }
                     return await actSelection(verb: step.verb, handle: handle, frameID: frameID,
                         text: step.text, mode: step.mode, direction: step.direction, scrollAmount: step.scrollAmount,
-                        app: app, turn: turn, context: context)
+                        turn: turn, context: context)
                 }
                 return await actOnce(
                     verb: step.direction.map { "scroll \($0)" } ?? step.verb,
@@ -269,50 +285,46 @@ extension MacFourVerbs {
                 moved["step"] = .int(Int64(index + 1))
                 dragged.append(.object(moved))
             }
+            if let receipt = Self.stepReceipt(reply, at: index + 1) { receipts.append(receipt) }
             if let failed = Self.string(reply.detail["operation_record_error"]) { recordErrors.append("step \(index + 1): \(failed)") }
             if optional, !Self.outcomeUnknown(reply), Self.string(reply.detail["error"]) == "no_match" {
                 lines.append("\(index + 1) \(step.target) — not there, skipped (optional)")
                 skipped += 1
+                stepOutcomes.append("skipped")
                 if let flow { outcomes.append(flow.mark(index, as: "?")) }
                 continue
             }
+            let didAsBefore = reply.ok && context.movement?.asBefore == true && !Self.isUnproven(reply, asBefore: true)
+            let to = didAsBefore ? .done : reply.came.to, landed = to == .done
+            context.movement?.step(reply)
             emitted += Self.int(reply.detail["requested_events_emitted"]) ?? Self.int(reply.detail["posted_events"]) ?? 0
-            axDelivered = axDelivered || Self.bool(reply.detail["ax_delivered"]) == true
-                || Self.string(reply.detail["ax_outcome"]) == "performed"
-                || Self.array(reply.detail["ax_outcomes"]).contains { Self.string(Self.object($0)["ax_outcome"]) == "performed" }
-            wentOut = wentOut || axDelivered || Self.inputLeftTheHand(reply) || Self.outcomeUnknown(reply)
-            if wentOut { context.actReadRetry = nil }
+            let pressed = Self.bool(reply.detail["ax_delivered"]) == true
+                || ([.object(reply.detail)] + Self.array(reply.detail["ax_outcomes"])).contains(where: MacAXActOutcome.wasSent)
+            let sent = pressed || Self.inputLeftTheHand(reply) || Self.outcomeUnknown(reply)
+            axDelivered = axDelivered || pressed
+            wentOut = wentOut || sent
+            if sent { needsPicture = !Self.hasMechanicalEvidence(reply.detail) }
+            hasLastLook = !stepContext.picturedLater
+                && (carry.last.map { $0.frameId != lookBefore } ?? (reply.detail["observed_after"] == .bool(false)))
             let parts = reply.text.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             looked = parts.count > 1 && reply.detail["observed_after"] == .bool(true)
             if parts.count > 1 { screen = String(parts[1]) }
-            else if step.handle != nil { screen = nil }
-            if Self.bool(reply.detail["owner_front_changed"]) == true
-                || Self.string(reply.detail["error"]) == "owner_changed_apps" { frontChanged = true }
+            else if step.handle != nil || reply.ok { screen = nil }
             if reply.detail["saw"] != nil { lastSaw = reply.detail["saw"] }
-            let verification = Self.string(reply.detail["verification"])
-            let landed = verification == MotorVerificationState.satisfied.rawValue || verification == MotorVerificationState.notRequired.rawValue
-            let mark = !reply.ok ? "✗" : (landed ? "✓" : context.actAfter == nil ? "~ (unverified)" : "(sent)")
-            if reply.ok, !landed, reply.detail["menu_path"] == nil, let sent = stepContext.sentInput?.words {
-                unconfirmedInputs.append("\(sent) (step \(index + 1))")
-                if context.actAfter == nil { unconfirmedLines[lines.count] = sent }
-                lines.append("\(index + 1) " + (context.actAfter == nil ? "" : sent + "."))
-            } else {
-                lines.append("\(index + 1) \(Self.stepLine(parts.first.map(String.init) ?? step.target, saw: reply.detail["saw"])) \(mark)")
-            }
-            if !reply.ok, Self.string(reply.detail["error"]) == "no_match" {
-                lines[lines.count - 1] += " (if it only sometimes appears, write it as \"\(step.target)?\")"
-            }
-            guard reply.ok else {
+            lastNote = reply.detail["status_note"]
+            stepOutcomes.append(to == .notDone ? "failed" : landed && step.until == nil ? "done" : "not_known")
+            guard reply.ok, to != .notDone else {
                 let why = Self.string(reply.detail["error"]) ?? Self.string(reply.detail["status"]) ?? "failed"
-                return await stop(at: index, reply, why: why, mark: Self.outcomeUnknown(reply) ? "~" : "?", completed: index - skipped,
+                let isAbsent = Self.string(reply.detail["error"]) == "no_match"
+                let hint = isAbsent ? " If it only sometimes appears, write it as \"\(step.target)?\"." : ""
+                let failed = MacFourVerbsReply(ok: false, text: (reply.came.words ?? why) + hint, detail: reply.detail)
+                return await stop(at: index, failed, why: why, mark: Self.outcomeUnknown(failed) ? "~" : "?", completed: index - skipped,
                     place: step.place != nil, stepContext: stepContext)
             }
-            if verification == MotorVerificationState.notRequired.rawValue { sightOnly = true }
+            if landed, reply.detail["verification"] != .string(MotorVerificationState.satisfied.rawValue) { sightOnly = true }
             if !landed {
                 unverified.append(.int(Int64(index + 1)))
-                if let path = Self.string(reply.detail["menu_path"]) {
-                    unconfirmedMenus.append("\(path) (step \(index + 1))")
-                }
+                unconfirmed = Self.stepWords(reply, sent: stepContext.sentInput?.words)
                 if index + 1 < steps.count {
                     var detail = reply.detail
                     detail["error"] = .string(Self.unconfirmedStop)
@@ -321,53 +333,53 @@ extension MacFourVerbs {
                 }
             }
             if let flow { outcomes.append(flow.mark(index, as: landed ? "" : "~")) }
-            if step.until != nil, let stopped = await waitFor(step, at: index, mark: nil, completed: index + 1 - skipped) { return stopped }
+            if step.until != nil {
+                if let stopped = await waitFor(step, at: index, mark: nil, completed: index + 1 - skipped) { return stopped }
+                if landed { stepOutcomes[index] = "done" }
+            }
         }
-        if screen == nil, case .seen(let hit) = await sight(part: nil, app: app, turn: turn,
-            context: context.with(\.observingActResult, context.observingActResult || context.actAfter != nil)) { screen = hit.render; looked = true }
-        let unsettled = context.actAfter != nil ? "" : Self.int(unverified.first).map { first in
-            "; step \(first)'s effect" + (unverified.count > 1 ? " and \(unverified.count - 1) more are" : " is")
-                + " unconfirmed. Establish the current state before another action"
-        } ?? ""
-        let absent = skipped == 0 ? "" : " (\(skipped) optional absent)"
-        var outcome: [String: JSONValue] = unverified.isEmpty ? [:] : ["status": .string("outcome_unknown"), "execution": .string("executed")]
-        var messages: [String] = []
-        if !unconfirmedInputs.isEmpty {
-            messages.append(Self.unconfirmedInput(unconfirmedInputs.joined(separator: ". "), plural: unconfirmedInputs.count > 1, seen: looked))
+        let picturesEnd = owesPicture()
+        if screen == nil || picturesEnd {
+            let ending = picturesEnd ? context.with(\.observingActResult, true).with(\.observationMode, .passive)
+                : context.with(\.observingActResult, context.observingActResult || context.actAfter != nil)
+            let now = await sight(part: nil, app: app, turn: turn, context: ending)
+            if case .seen(let hit) = now { screen = hit.render }
+            if picturesEnd {
+                completedObservation(now, before: nil, verified: false, turn: turn, context: context.with(\.actStepNumber, steps.count))
+            }
         }
-        if !unconfirmedMenus.isEmpty { messages.append(Self.unconfirmedMenuPress(unconfirmedMenus.joined(separator: ", "))) }
-        if !messages.isEmpty { outcome["message"] = .string(messages.joined(separator: " ")) }
-        let summary = context.actAfter == nil && !unconfirmedInputs.isEmpty && unconfirmedInputs.count == steps.count && keptLine.isEmpty
-            ? (steps.count == 1 ? "Ran one step." : "Ran all \(steps.count) steps.")
-            : (keptLine.isEmpty ? (skipped == 0 ? "Did all \(steps.count) steps" : "Did \(steps.count - skipped) of \(steps.count) steps")
-                : keptLine + "Did the rest") + absent + unsettled + "."
+        let did = steps.count - skipped
+        let summary = !keptLine.isEmpty ? "Did the rest."
+            : skipped == 0 ? (steps.count == 1 ? "Did the step." : "Did all \(steps.count) steps.") : "Did \(did) of \(steps.count) steps."
         let verification: MotorVerificationState = !unverified.isEmpty ? .unverified : sightOnly ? .notRequired : .satisfied
         var finishedDetail: [String: JSONValue] = [
-            "steps_completed": .int(Int64(steps.count - skipped)),
+            "steps_completed": .int(Int64(did)),
             "steps_skipped": .int(Int64(skipped)),
             "steps_total": .int(Int64(steps.count)),
+            "step_outcomes": .array(stepOutcomes.map(JSONValue.string)),
             "unverified_steps": .array(unverified),
             "first_unverified_step": unverified.first ?? .null,
             "operationState": .string(MacControlOperationState.completed.rawValue),
             "verification": .string(verification.rawValue),
-            "owner_front_changed": .bool(frontChanged),
-            "background": .bool(app != nil),
         ]
         finishedDetail["verified"] = verification == .notRequired ? nil : .bool(verification == .satisfied)
         finishedDetail["saw"] = lastSaw
+        finishedDetail["status_note"] = lastNote
+        if !unverified.isEmpty {
+            finishedDetail["status"] = .string("outcome_unknown")
+            finishedDetail["execution"] = .string("executed")
+        }
         if !dragged.isEmpty { finishedDetail["dragged"] = .array(dragged) }
+        if !receipts.isEmpty { finishedDetail["step_receipts"] = .array(receipts) }
         if !recordErrors.isEmpty { finishedDetail["operation_record_error"] = .string(recordErrors.joined(separator: "; ")) }
-        let finished = MacFourVerbsReply(
-            ok: true,
-            text: summary + "\n" + shown() + (screen.map { "\n" + $0 } ?? ""),
-            detail: finishedDetail.merging(outcome) { $1 }
-        )
+        var finished = MacFourVerbsReply(ok: true, text: shown(summary), detail: finishedDetail)
+        if let unconfirmed { finished = finished.coming(ActCame(.unknown, "The last step: " + unconfirmed)) }
         if let root = flowRoot, let scope {
+            if flow?.landed.isEmpty == true { Flow.dropped(root, scope: scope) }
             do {
-                let cleanup = try await Flow.finished(root, scope: scope, evidence: evidence)
-                return Self.withFlowCleanup(finished, cleanup)
+                try await Flow.finished(root, scope: scope, evidence: evidence)
             } catch {
-                let steps = MacFourVerbsReply(ok: false, text: shown() + (screen.map { "\n" + $0 } ?? ""),
+                let steps = MacFourVerbsReply(ok: false, text: finished.text,
                                              detail: finished.detail.filter { !["operationState", "status", "execution"].contains($0.key) })
                 return Self.flowSettlementFailure(steps, error)
             }
@@ -375,13 +387,11 @@ extension MacFourVerbs {
         return finished
     }
 
-    static func stepLine(_ said: String, saw: JSONValue?) -> String {
-        guard saw != nil else { return said }
-        let endings = [(" The window changed; it now shows:", " (the window changed)"),
-                       (" Nothing in the window's reading changed.", " (nothing in the window changed)"),
-                       (" The window now shows:", ""), (" It shows:", "")]
-        for (ending, tag) in endings where said.hasSuffix(ending) { return String(said.dropLast(ending.count)) + tag }
-        return said
+    static func stepReceipt(_ reply: MacFourVerbsReply, at step: Int) -> JSONValue? {
+        let evidence = reply.detail.filter { ["saved_file", "ax_outcomes", "ax_outcome", "ax_native_code"].contains($0.key) && $0.value != .null }
+        guard !evidence.isEmpty else { return nil }
+        let verdict = reply.detail.filter { ["status", "status_reason", "verification"].contains($0.key) && $0.value != .null }
+        return .object(evidence.merging(verdict) { $1 }.merging(["step": .int(Int64(step))]) { $1 })
     }
 
     private static func flowSettlementFailure(_ reply: MacFourVerbsReply, _ error: any Error) -> MacFourVerbsReply {
@@ -389,16 +399,15 @@ extension MacFourVerbs {
         detail["flow_settlement_error"] = .string(error.localizedDescription)
         if detail["error"] == nil { detail["error"] = .string("flow_settlement_failed") }
         if detail["effects"] != .string("occurred"), detail["effects"] != .string("partial") { detail["effects"] = .string("unknown") }
-        let words = "Saving the batch outcome failed: \(error.localizedDescription). Inspect the app to identify the remaining steps."
-        return MacFourVerbsReply(ok: false, text: reply.text + "\n" + words, detail: detail)
+        let words = "Saving the batch outcome failed: \(error.localizedDescription)."
+        return MacFourVerbsReply(ok: false, text: reply.text, detail: detail)
+            .coming(ActCame(.unknown, [reply.came.words, words].compactMap { $0 }.joined(separator: " ")))
     }
 
-    private static func withFlowCleanup(_ reply: MacFourVerbsReply, _ cleanup: String?) -> MacFourVerbsReply {
-        guard let cleanup else { return reply }
-        var detail = reply.detail
-        detail["flow_cleanup_error"] = .string(cleanup)
-        let words = "The batch outcome was saved. Restoring SQLite fullfsync failed: \(cleanup)."
-        return MacFourVerbsReply(ok: reply.ok, text: reply.text + "\n" + words, detail: detail)
+    func dropStoppedBatch(after reply: MacFourVerbsReply) {
+        if Self.inputLeftTheHand(reply) || Self.outcomeUnknown(reply), let root = flowRoot, let session = flowSession {
+            Flow.dropped(root, scope: Self.actFlowScope(session))
+        }
     }
 
     static func actFlowScope(_ session: String) -> String { "mac.act/" + session }
@@ -420,13 +429,29 @@ extension MacFourVerbs {
         static func implicit(in landed: [String]) -> (image: String?, window: String?) {
             guard let bound = landed.first(where: { $0.contains("|") }) else { return (nil, nil) }
             let ids = bound.split(separator: "|", omittingEmptySubsequences: false).dropFirst().map { $0.isEmpty ? nil : String($0) }
-            return (ids.first ?? nil, ids.dropFirst().first ?? nil)
+            let window = ids.dropFirst().first ?? nil
+            let same = window.flatMap { key in
+                landed.allSatisfy { $0.hasPrefix("?") || $0.hasSuffix("|" + key) } ? key : nil
+            }
+            return (ids.first ?? nil, same)
         }
 
-        static func windowKey(_ frame: MacLookFrame?) -> String? {
-            guard let window = frame?.windowIdentity else { return nil }
-            return SHA256Hex.of(utf8: [String(window.pid), window.role, window.subrole ?? "", window.title ?? "", window.document ?? ""]
-                .joined(separator: "\u{1F}"))
+        static func windowKey(_ context: MacOperationContext) -> String? {
+            guard let seat = context.seat, let window = seat.element, let number = MacSeat.number(window),
+                  let launch = NSRunningApplication(processIdentifier: seat.pid)?.launchDate else { return nil }
+            return MacAXExecutionLane.sync {
+                do {
+                    let document = try MacAXWindowIdentity.readDocument(window.element, context: context)
+                    let raw = document == nil ? try MacAXAttributeRead.checkedText(window.element, kAXTitleAttribute, context: context) : nil
+                    let title = MacWindowThing.documentTitle(raw)
+                    guard document != nil || title != nil else { return nil }
+                    if let bound = context.actWindow {
+                        guard bound.nativeWindow == window, bound.holds(document, savedAs: seat.savedAs) else { return nil }
+                    }
+                    return SHA256Hex.of(utf8: [String(seat.pid), String(launch.timeIntervalSince1970), String(number),
+                        document ?? "", title ?? ""].joined(separator: "\u{1F}"))
+                } catch { return nil }
+            }
         }
 
         func continues(_ landed: [String]) -> Bool {
@@ -444,7 +469,7 @@ extension MacFourVerbs {
     static func keptLine(_ flow: ActFlow?) -> String {
         guard let flow, flow.keptCount > 0 else { return "" }
         let unverified = flow.landed.filter { $0.hasPrefix("~") }.count
-        return "Kept \(flow.keptCount) step\(flow.keptCount == 1 ? "" : "s") from \(clockTime(flow.at)) (\(unverified) unverified). Use again:true to run them all again. "
+        return "Kept \(flow.keptCount) step\(flow.keptCount == 1 ? "" : "s") from \(clockTime(flow.at)) (\(unverified) not known to have worked). Use again:true to run them all again. "
     }
 
     static func actStepDigests(_ steps: [MacActStep], app: String?) throws -> [String] {
@@ -467,7 +492,7 @@ extension MacFourVerbs {
                 "holding": step.holding.map(JSONValue.string) ?? .null,
                 "button": step.button.map(JSONValue.string) ?? .null,
                 "handle": step.handle.map(JSONValue.string) ?? .null,
-                "frame_id": step.frameID.map(JSONValue.string) ?? .null,
+                "frame_id": .null,
             ]
             if MacFourVerbs.isScrollVerb(step.verb) {
                 fields["direction"] = .string(step.direction ?? Self.parseVerb(step.verb).1.rawValue)

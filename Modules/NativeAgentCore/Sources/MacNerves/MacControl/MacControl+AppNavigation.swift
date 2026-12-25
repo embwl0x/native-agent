@@ -74,21 +74,7 @@ extension MacControl {
 
     func handleFocusExact(pid: Int32, body: [String: JSONValue], turn: Turn, context: MacOperationContext) async throws -> MacControlResult {
         let started = now()
-        let restoration = context.restoring
-        func finish(_ status: String, _ extra: [String: JSONValue] = [:], appOnly: Bool = false) -> MacControlResult {
-            if let restoration {
-                var output = extra
-                output["status"] = .string(status)
-                output["pid"] = .int(Int64(pid))
-                var observation = restorationObservation(restoration, status: status,
-                    failure: (extra["diagnostic"] ?? extra["message"])?.stringValue, appOnly: appOnly, context: context)
-                observation["diagnostic"] = extra["diagnostic"]
-                output["foreground_readback"] = .object(observation)
-                output["verified"] = .bool(observation["matches"] == .bool(true))
-                let emitted = status == "restore_requested"
-                return MacControlResult(ok: emitted, action: "focus_app", output: .object(output), error: emitted ? nil : status,
-                    durationMs: Int(now().timeIntervalSince(started) * 1000), verification: output["verified"] == .bool(true) ? .satisfied : .unverified)
-            }
+        func finish(_ status: String, _ extra: [String: JSONValue] = [:]) -> MacControlResult {
             let front = accessibilitySource(context: context).frontmostApp()?.processIdentifier == pid
             let ok = status == "focused" && front
             let reported = ok || status != "focused" ? status : "focus_unverified"
@@ -108,25 +94,16 @@ extension MacControl {
         guard pid > 0, let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
             return finish("app_gone")
         }
-        if let restoration {
-            guard restoration.app.processIdentifier == pid else { return finish("front_window_changed") }
-            if let expected = context.requiredFrontPid {
-                guard let front = accessibilitySource(context: context).frontmostApp() else { return finish("front_unknown") }
-                guard front.processIdentifier == expected else { return finish("owner_changed_apps") }
-            }
-        }
-        let activationStatus = restoration == nil ? "focused" : "restore_requested"
         if PersonOnlyWindows.isOwnProcess(pid) {
             guard context.driver?.allowsEmission(context: context) == true else { return finish("yielded_to_user") }
-            do { return finish(activationStatus, try await MacApplications.activate(app, context: context), appOnly: true) }
+            do { return finish("focused", try await MacApplications.activate(app, context: context)) }
             catch is CancellationError { throw CancellationError() }
             catch { return finish("activation_unconfirmed", ["message": .string(error.localizedDescription)]) }
         }
         let exact = body["frame_id"]?.stringValue
         let continuation = turn.macContinuation.flatMap { $0.isPending ? $0 : nil }
-        var identity = restoration?.window ?? continuation?.window
-        if restoration != nil {
-        } else if continuation != nil {
+        var identity = continuation?.window
+        if continuation != nil {
             guard identity?.pid == pid else { return finish("continuation_target_mismatch") }
             if let exact {
                 guard let recorded = await lookFrameStore.frame(frameId: exact, context: context)?.windowIdentity,
@@ -160,7 +137,7 @@ extension MacControl {
             windowMatched = true
         } else if identity != nil || exact != nil || continuation != nil || body["window"] != nil {
             return finish("front_window_changed")
-        } else if restoration == nil {
+        } else {
             chosen = windows.first
         }
         guard let chosen else {
@@ -168,7 +145,7 @@ extension MacControl {
             guard context.driver?.allowsEmission(context: context) == true else { return finish("yielded_to_user") }
             do {
                 let notes = try await MacApplications.activate(app, context: context)
-                return finish(activationStatus, notes.merging(["window_matched": .bool(false)]) { _, new in new }, appOnly: true)
+                return finish("focused", notes.merging(["window_matched": .bool(false)]) { _, new in new })
             }
             catch is CancellationError { throw CancellationError() }
             catch { return finish("activation_unconfirmed", ["message": .string(error.localizedDescription)]) }
@@ -176,16 +153,10 @@ extension MacControl {
         if let continuation, let refusal = continuation.refusal(context: context) {
             return finish("continuation_unavailable", continuation.refusalOutput(refusal))
         }
-        let held = await MacBodyNerve.holding(chosen.identity, turn: turn, context: context, expect: .activateOrRaise,
-                                              restorationRequested: restoration == nil ? nil : { $0.status == .unverified || $0.status == .performed }) {
+        let held = await MacBodyNerve.holding(chosen.identity, turn: turn, context: context, expect: .activateOrRaise) {
             await accessibilityActSource(context: context).raise(chosen, context: context)
         }
         let outcome = held.value
-        if restoration != nil, outcome.status == .unverified || outcome.status == .performed {
-            var extra = outcome.receipt.merging(held.receipt) { _, new in new }
-            extra["diagnostic"] = outcome.cause.map(JSONValue.string)
-            return finish("restore_requested", extra)
-        }
         guard outcome == .performed else {
             var extra = outcome.receipt.merging(held.receipt) { _, new in new }
             extra["raise"] = .string(outcome.rawValue)
@@ -203,57 +174,6 @@ extension MacControl {
         ].merging(outcome.receipt) { _, new in new }.merging(held.receipt) { _, new in new })
     }
 
-    private func restorationObservation(_ expected: MacForegroundSnapshot, status: String, failure: String?, appOnly: Bool,
-                                        context: MacOperationContext) -> [String: JSONValue] {
-        func window(_ identity: MacAXWindowIdentity?) -> JSONValue {
-            guard let identity else { return .null }
-            return .object(["role": .string(identity.role), "frame": identity.frame?.toJSON() ?? .null])
-        }
-        func location(_ app: MacAXAppInfo, _ identity: MacAXWindowIdentity?) -> JSONValue {
-            .object(["pid": .int(Int64(app.processIdentifier)), "app": .string(app.name), "window": window(identity)])
-        }
-        var observation: [String: JSONValue] = [
-            "expected": location(expected.app, expected.window),
-            "left_behind": .object(["documents": .string("unknown"), "autosaves": .string("unknown"),
-                "reason": .string("Foreground observation has no document or autosave identities.")]),
-        ]
-        guard status == "restore_requested", context.driver?.allowsEmission(context: context) == true else {
-            observation["reason"] = .string(status == "restore_requested" ? "The user took back the foreground lease." : failure ?? status)
-            return observation
-        }
-        let source = accessibilitySource(context: context)
-        guard let app = source.frontmostApp() else {
-            observation["reason"] = .string("The foreground process could not be read.")
-            return observation
-        }
-        if appOnly, app.processIdentifier != expected.app.processIdentifier {
-            observation["seen"] = .object(["pid": .int(Int64(app.processIdentifier)), "app": .string(app.name)])
-            observation["reason"] = .string("macOS did not confirm activation of the restored app during this call.")
-            return observation
-        }
-        do {
-            let seen = try foregroundSnapshot(app, context: context)
-            guard source.frontmostApp()?.processIdentifier == app.processIdentifier,
-                  context.driver?.allowsEmission(context: context) == true else {
-                observation["reason"] = .string("The foreground changed during the restore read.")
-                return observation
-            }
-            observation["seen"] = location(app, seen?.window)
-            if app.processIdentifier != expected.app.processIdentifier {
-                observation["matches"] = .bool(false)
-            } else if let wanted = expected.window?.nativeWindow, let actual = seen?.window?.nativeWindow {
-                observation["matches"] = .bool(wanted == actual)
-            } else if let seen, expected.window == nil || seen.window == nil {
-                observation["matches"] = .bool(expected.window == nil && seen.window == nil)
-            } else {
-                observation["reason"] = .string("The focused window could not be identified exactly.")
-            }
-        } catch {
-            observation["reason"] = .string(error.localizedDescription)
-        }
-        return observation
-    }
-
     func handleOpenTarget(_ body: [String: JSONValue], context: MacOperationContext) async throws -> MacControlResult {
         guard let raw = body["url"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
@@ -265,11 +185,15 @@ extension MacControl {
         }
         let started = now()
         do {
-            var output = try await openTargetAdapter.requestOpen(url, background: body["background"] == .bool(true), context: context)
+            var output = try await openTargetAdapter.requestOpen(url, app: body["app"]?.stringValue, background: body["background"] == .bool(true), context: context)
             output["status"] = .string("requested")
             output["verified"] = .bool(false)
             return MacControlResult(ok: true, action: "open_target", output: .object(output),
                 error: nil, durationMs: Int(now().timeIntervalSince(started) * 1000))
+        } catch let late as OperationWaitBudget.Exceeded {
+            throw late
+        } catch let refusal as MacAppActRefusal {
+            return refusal.result(action: "open_target")
         } catch let failure as ToolFailureError {
             return MacControlResult(ok: false, action: "open_target",
                 output: .object(["status": .string(failure.status.rawValue), "timed_out": .bool(failure.status == .timeout), "verified": .bool(false),

@@ -15,6 +15,7 @@ extension ProviderToolResultRecoveryStore {
         turn: Turn,
         query: String? = nil,
         pages: Int = 1,
+        wholeIfAvailable: Bool = false,
         includeTextPreviews: Bool = false,
         overview: (receipts: [JSONValue], actions: [JSONValue])? = nil,
         providerReply: (@Sendable ([String: JSONValue]) -> [String: JSONValue])? = nil
@@ -22,7 +23,10 @@ extension ProviderToolResultRecoveryStore {
         switch retained(handle: handle, dataRoot: dataRoot, turn: turn) {
         case .failure(let refusal): return refusal
         case .loaded(let key, var entry):
-            defer { entries[key] = entry }
+            if wholeIfAvailable, let value = whole(entry) {
+                return .object(["status": .string("completed"), "recovery_only": .bool(true), "result_handle": .string(entry.handle), "value": value])
+            }
+            defer { if let index = entries.firstIndex(where: { $0.url == key }) { entries[index].entry = entry } }
             return render(&entry, page: page, turn: turn, query: query, pages: pages, includeTextPreviews: includeTextPreviews,
                 overview: overview, providerReply: providerReply)
         }
@@ -49,13 +53,13 @@ extension ProviderToolResultRecoveryStore {
         let asked = page
         var page = page
         var batch: [String: JSONValue] = [:]
-        var result = readPage(&entry, page: page, query: query) { layout in
-            guard let overview else { return }
-            batch["steps"] = Self.batchOverview(receipts: overview.receipts, actions: overview.actions, pages: layout)
+        var result = readPage(&entry, page: page, query: query)
+        if let overview, result.objectValue?["sections"] != nil {
+            batch["steps"] = Self.batchOverview(receipts: overview.receipts, actions: overview.actions, sections: entry.sectionProjection)
             batch["step_readback"] = .string("To inspect a step, read app result.page with this result_handle and its section_page as page.")
         }
         var queryPages: JSONValue?
-        if page > 0, let query, !ToolResultSections.queryTerms(query).isEmpty, result.objectValue?["reason"] == .string("page_out_of_range") {
+        if page > 0, let query, query.contains(where: { !$0.isWhitespace }), result.objectValue?["reason"] == .string("page_out_of_range") {
             queryPages = result.objectValue?["page_count"]
             page = 0
             result = readPage(&entry, page: 0, query: query)
@@ -87,13 +91,17 @@ extension ProviderToolResultRecoveryStore {
             object["full_result_retained"] = .bool(entry.omittedBytes == 0)
             object["omitted_bytes"] = .int(Int64(entry.omittedBytes))
             object["version"] = entry.version
+            object[WhoseWords.key] = entry.whose
             object = restarted(object)
             let next = object["next_page"]?.integerValue.flatMap(Int.init(exactly:))
             if next != nil { object["query"] = nil }
+            if case .string(let detail)? = object["detail"] {
+                object["detail"] = .string(detail + (next == nil ? " Last page." : " Follow next_call."))
+            }
             object["next_call"] = next.map { call(at: $0) } ?? .null
             return object
         }
-        let room = turn[AnswerRoomPart.self]?.allowance
+        let room: (whole: Int, share: Int)? = turn.reach.isCode ? (turn.reach.room, turn.reach.room) : turn[AnswerRoomPart.self]?.allowance
         if let room, ToolResult(result).said("completed"), bytes(result) + previewBytes + bytes(entry.version) + 1_000 > room.whole {
             let read = result.objectValue ?? [:]
             return .object(restarted(["status": .string("completed"), "result_handle": .string(handle), "page": .int(Int64(page)),
@@ -106,26 +114,15 @@ extension ProviderToolResultRecoveryStore {
                 "next_call": call(at: page)]))
         }
         if pages > 1, case .object(var answer) = result, ToolResult(result).said("completed") {
-            let body = query.map { ToolResultSections.queryTerms($0).isEmpty ? "sections" : "matches" } ?? "content"
+            let body = query == nil ? "content" : (answer["matches"] == nil ? "sections" : "matches")
             let budget = (room?.share ?? ProviderToolResultPage.defaultMaxUTF8Bytes) - previewBytes - 1_000
                 - max(0, bytes(result) - bytes(answer[body]))
             let origin = answer["offset"]
             func joinedAnswer(_ lastPage: [String: JSONValue], read: Int) -> [String: JSONValue] {
-                func int(_ key: String) -> Int { if case .int(let value)? = lastPage[key] { Int(value) } else { 0 } }
                 var joined = lastPage
                 joined["pages_read"] = .int(Int64(read))
                 joined["offset"] = origin
-                let last = int("page")
                 joined["page"] = .int(Int64(page))
-                if body == "sections" {
-                    joined["detail"] = .string(Self.sectionsDetail(first: page, last: last, count: int("page_count"), raw: int("raw_page_count"),
-                        displayed: int("displayed_sections"), matching: int("matching_sections"), remaining: int("remaining_sections")))
-                }
-                if body == "matches" {
-                    joined["detail"] = .string(Self.matchesDetail(first: page, last: last, raw: int("raw_page_count"),
-                        displayed: int("displayed_matches"), searched: int("searched_sections"), sections: int("section_count"),
-                        readAs: lastPage["query_read_as"]?.stringValue.flatMap { ToolResultSections.Search.Reading(rawValue: $0) } ?? .phrase))
-                }
                 return joined
             }
             var used = bytes(answer[body]), read = 1
@@ -143,7 +140,7 @@ extension ProviderToolResultRecoveryStore {
                 }
                 if let providerReply {
                     let candidate = providerReply(replyFields(joinedAnswer(joined, read: read + 1)))
-                    guard bytes(.object(candidate)) <= ProviderToolResultPage.defaultMaxUTF8Bytes else { break }
+                    guard let size = try? JSONValue.object(candidate).receiptText().utf8.count, size <= ProviderToolResultPage.defaultMaxUTF8Bytes else { break }
                 }
                 answer = joined
                 used += added
@@ -160,7 +157,7 @@ extension ProviderToolResultRecoveryStore {
 
     private func unavailable(handle: String, reason: String, cause: String = "") -> JSONValue {
         let receipt = handle.hasPrefix("receipt-") ? UUID(uuidString: String(handle.dropFirst(8).prefix(36))) : nil
-        var args: [String: JSONValue] = ["view": .string("receipts")]
+        var args: [String: JSONValue] = [:]
         if let receipt {
             args["receipt_id"] = .string(receipt.uuidString.lowercased())
             args["fields"] = .array(["receipt", "result_recovery"].map(JSONValue.string))
@@ -176,37 +173,7 @@ extension ProviderToolResultRecoveryStore {
                 """),
             "remedy": .object(["kind": .string("inspect"),
                 "instruction": .string("Check for receipts with next_call. If unavailable, inspect the affected state. Never repeat a write to recover output."),
-                "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("trace.recent"), "args": .object(args)])])])])
-    }
-
-    private static func sectionsDetail(first: Int, last: Int, count: Int, raw: Int, displayed: Int, matching: Int, remaining: Int) -> String {
-        let shown = first == last ? "Page \(first) displays" : "Pages \(first) through \(last) display"
-        return """
-            \(shown) \(displayed) of \(matching) matching sections, of \(count) section pages numbered from 0; \(remaining) sections \
-            remain after this. Paths and line numbers identify positions in this retained response only; unread source content was not \
-            searched. Continue with next_call. raw=true reads the original response bytes instead, in \(raw) raw pages of their own.
-            """
-    }
-
-    private static func matchesDetail(first: Int, last: Int, raw: Int, displayed: Int, searched: Int, sections: Int,
-                                      readAs: ToolResultSections.Search.Reading) -> String {
-        let shown = first == last ? "Page \(first) displays" : "Pages \(first) through \(last) display"
-        let rule = readAs == .phrase
-            ? "The query was read as the phrase as written, case aside: a match is the first place in a line that holds the phrase"
-            : """
-                The phrase as written is nowhere in this result, so its words were read separately: a match is the first place in a line \
-                that holds one of them, from a section that holds every word
-                """
-        return """
-            \(shown) \(displayed) matches; the search has read \(searched) of \(sections) sections, only as far as these pages, so later \
-            matches are found as reading goes on. \(rule); a line gives one match: path; line, numbered from 1 within the string at path; \
-            offset, in Unicode scalars from the \
-            start of the line or value to where text starts, when text is not the whole line; text, the line or a window of a long line \
-            around the match; before and after, the adjacent lines. To read the whole section around a match, read tool_result_page with \
-            page set to its section_page and no query. Paths, lines and offsets identify positions in this retained response only; unread \
-            source content was not searched. Continue with next_call. raw=true reads the original response bytes instead, in \(raw) raw \
-            pages of their own.
-            """
+                "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("trace.receipts"), "args": .object(args)])])])])
     }
 
     private enum Retained {
@@ -214,39 +181,96 @@ extension ProviderToolResultRecoveryStore {
         case failure(JSONValue)
     }
 
+    func source(_ handle: String, turn: Turn) -> (body: JSONValue, paths: [ResultReading.Path], raw: Data)? {
+        guard case .loaded(_, let entry) = retained(handle: handle, dataRoot: turn.dataRoot, turn: turn),
+              let body = whole(entry), let paths = entry.paths else { return nil }
+        return (body, paths, entry.content)
+    }
+
+    func whole(_ handle: String, dataRoot: URL, turn: Turn) -> JSONValue? {
+        guard case .loaded(_, let entry) = retained(handle: handle, dataRoot: dataRoot, turn: turn) else { return nil }
+        return whole(entry)
+    }
+
+    private func whole(_ entry: Entry) -> JSONValue? {
+        guard entry.omittedBytes == 0 else { return nil }
+        return try? JSONValue.parse(entry.content)
+    }
+
     private func retained(handle: String, dataRoot: URL, turn: Turn) -> Retained {
-        guard validHandle(handle) else {
+        if validHandle(handle) {
+            if let result = exact(handle, dataRoot: dataRoot, turn: turn) { return result }
+            return .failure(.object(["status": .string("refused"), "effects": .string("none"), "reason": .string("result_not_in_conversation"),
+                "detail": .string("A turn steered by an untrusted source reads only results produced in its own conversation. No body was disclosed.")]))
+        }
+        guard handle.hasPrefix("receipt-"), let id = UUID(uuidString: String(handle.dropFirst(8))) else {
             return .failure(unavailable(handle: handle, reason: "result_handle_unavailable"))
         }
+        let prefix = "receipt-" + id.uuidString.lowercased() + "."
+        let root = dataRoot.standardizedFileURL.appendingPathComponent("tool_results")
+        let names: [String]
+        do { names = try FileManager.default.contentsOfDirectory(atPath: root.path) }
+        catch {
+            let missing = (error as? CocoaError)?.code == .fileReadNoSuchFile
+            return .failure(unavailable(handle: handle, reason: missing ? "result_handle_unavailable" : "result_spill_unreadable"))
+        }
+        var first: Retained?
+        var choices: [String] = []
+        for name in names where name.hasPrefix(prefix) && validHandle(name) {
+            guard let candidate = exact(name, dataRoot: dataRoot, turn: turn) else { continue }
+            switch candidate {
+            case .loaded:
+                if first == nil { first = candidate }
+                choices.append(name)
+            case .failure:
+                return .failure(unavailable(handle: handle, reason: "result_spill_unreadable"))
+            }
+        }
+        guard let first else { return .failure(unavailable(handle: handle, reason: "result_handle_unavailable")) }
+        guard choices.count == 1 else {
+            return .failure(.object(["status": .string("failed"), "effects": .string("none"), "reason": .string("ambiguous_result_handle"),
+                "detail": .string("Choose one result_handle."), "result_handles": .array(choices.sorted().map(JSONValue.string))]))
+        }
+        return first
+    }
+
+    private func exact(_ handle: String, dataRoot: URL, turn: Turn) -> Retained? {
         let key = dataRoot.standardizedFileURL.appendingPathComponent("tool_results/" + handle)
         let currentStamp = SnapshotTailOpLog.fileStamp(key)
-        let cacheHit: Bool = if case .present = currentStamp, entries[key] != nil, entryStamps[key] == currentStamp { true } else { false }
-        if !cacheHit {
-            invalidateCache(at: key)
+        let entry: Entry
+        if let hit = entries.first(where: { $0.url == key && $0.stamp == currentStamp }) {
+            entry = hit.entry
+        } else {
+            entries.removeAll { $0.url == key }
             do {
-                let stampBefore = SnapshotTailOpLog.fileStamp(key)
-                let loaded = try loadEntry(handle: handle, url: key)
-                let stampAfter = SnapshotTailOpLog.fileStamp(key)
-                let certified: SnapshotTailOpLog.FileStamp? = if case .present = stampBefore, stampBefore == stampAfter { stampAfter } else { nil }
-                cache(loaded, at: key, stamp: certified)
+                entry = try loadEntry(handle: handle, url: key)
+                if let currentStamp, case .present = currentStamp, currentStamp == SnapshotTailOpLog.fileStamp(key) {
+                    cache(entry, at: key, stamp: currentStamp)
+                }
             } catch {
                 let missing = (error as? CocoaError)?.code == .fileReadNoSuchFile
                 return .failure(unavailable(handle: handle, reason: missing ? "result_handle_unavailable" : "result_spill_unreadable",
                     cause: error.localizedDescription))
             }
         }
-        guard let entry = entries[key] else { return .failure(unavailable(handle: handle, reason: "result_handle_unavailable")) }
         guard mayRead(conversations: entry.conversations, turn: turn) else {
-            return .failure(.object(["status": .string("refused"), "effects": .string("none"), "reason": .string("result_not_in_conversation"),
-                "detail": .string("A turn steered by an untrusted source reads only results produced in its own conversation. No body was disclosed.")]))
+            return nil
         }
         return .loaded(key, entry)
     }
 
-    private func readPage(_ entry: inout Entry, page: Int, query: String?,
-                          prepareSections: ([[JSONValue]]) -> Void = { _ in }) -> JSONValue {
+    private func readPage(_ entry: inout Entry, page: Int, query: String?) -> JSONValue {
         let handle = entry.handle
-        if let query, !ToolResultSections.queryTerms(query).isEmpty {
+        let offsets = entry.pageByteOffsets
+        func located(_ value: JSONValue) -> JSONValue {
+            guard case .object(var row) = value,
+                  case .int(let start)? = row["raw_byte_start"],
+                  case .int(let end)? = row["raw_byte_end"] else { return value }
+            row["raw_first_page"] = .int(Int64(offsets.lastIndex(where: { $0 <= start }) ?? 0))
+            row["raw_last_page"] = .int(Int64(offsets.lastIndex(where: { $0 < end }) ?? 0))
+            return .object(row)
+        }
+        if let query, query.contains(where: { !$0.isWhitespace }) {
             var search = entry.search?.query == query ? entry.search! : ToolResultSections.Search(query: query, budget: entry.sectionBudget)
             entry.search = nil
             search.fill(through: page, entry.sectionProjection)
@@ -260,14 +284,7 @@ extension ProviderToolResultRecoveryStore {
                         """)])
             }
             let raw = max(1, entry.pageByteOffsets.count - 1)
-            let matches = search.pages[page].map { row -> JSONValue in
-                guard case .object(var pointer) = row,
-                      case .int(let start)? = pointer["raw_byte_start"],
-                      case .int(let end)? = pointer["raw_byte_end"] else { return row }
-                pointer["raw_first_page"] = .int(Int64(max(0, entry.pageByteOffsets.lastIndex(where: { $0 <= start }) ?? 0)))
-                pointer["raw_last_page"] = .int(Int64(max(0, entry.pageByteOffsets.lastIndex(where: { $0 < end }) ?? 0)))
-                return .object(pointer)
-            }
+            let matches = search.pages[page].map(located)
             var answer: [String: JSONValue] = [
                 "status": .string("completed"),
                 "original_result_class": .string(entry.resultClass.rawValue),
@@ -284,53 +301,39 @@ extension ProviderToolResultRecoveryStore {
                 "has_more": .bool(page + 1 < search.pages.count),
                 "next_page": page + 1 < search.pages.count ? .int(Int64(page + 1)) : .null,
                 "raw_page_count": .int(Int64(raw)),
-                "detail": .string(Self.matchesDetail(first: page, last: page, raw: raw, displayed: matches.count,
-                    searched: search.searched, sections: entry.sectionProjection.count, readAs: search.reading)),
+                "detail": .string("One hit per retained line or value. Section and line start at 1. Offset and length count Unicode scalars. Read section_page without query."),
             ]
             answer["source_continues"] = entry.source
             return .object(answer)
         }
         if let query {
-            if entry.sectionPages?.query != query {
-                let pages = ToolResultSections.pages(sections: entry.sectionProjection, budget: entry.sectionBudget)
-                entry.sectionPages = (query, pages, pages.reduce(into: [0]) { $0.append($0[$0.count - 1] + $1.count) })
-            }
-            let (_, pages, counts) = entry.sectionPages!
-            guard pages.indices.contains(page) else {
+            let counts = entry.sectionStarts, pageCount = counts.count - 1
+            guard page >= 0, page < pageCount else {
                 return .object(["status": .string("failed"), "reason": .string("page_out_of_range"),
-                    "page_count": .int(Int64(pages.count)),
+                    "page_count": .int(Int64(pageCount)),
                     "recovery_hint": .string("""
-                        Read the same retained result with a page from 0 through \(pages.count - 1), keeping query and raw unchanged; do not rerun \
+                        Read the same retained result with a page from 0 through \(pageCount - 1), keeping query and raw unchanged; do not rerun \
                         the original operation.
                         """)])
             }
-            prepareSections(pages)
-            let matching = counts[pages.count], remaining = matching - counts[page + 1]
-            let sections = pages[page].map { section -> JSONValue in
-                guard case .object(var row) = section,
-                      case .int(let start)? = row["raw_byte_start"],
-                      case .int(let end)? = row["raw_byte_end"] else { return section }
-                row["raw_first_page"] = .int(Int64(max(0, entry.pageByteOffsets.lastIndex(where: { $0 <= start }) ?? 0)))
-                row["raw_last_page"] = .int(Int64(max(0, entry.pageByteOffsets.lastIndex(where: { $0 < end }) ?? 0)))
-                return .object(row)
-            }
+            let matching = entry.sectionProjection.count, remaining = matching - counts[page + 1]
+            let sections = entry.sectionProjection[counts[page]..<counts[page + 1]].map { located($0.value) }
             var answer: [String: JSONValue] = [
                 "status": .string("completed"),
                 "original_result_class": .string(entry.resultClass.rawValue),
                 "recovery_only": .bool(true),
                 "verification_scope": .string("retained_tool_response_not_external_outcome"),
                 "result_handle": .string(handle), "query": .string(query),
-                "page": .int(Int64(page)), "page_count": .int(Int64(pages.count)), "offset": .int(Int64(counts[page])),
+                "page": .int(Int64(page)), "page_count": .int(Int64(pageCount)), "offset": .int(Int64(counts[page])),
                 "sections": .array(sections),
                 "searched_sections": .int(Int64(entry.sectionProjection.count)),
                 "matching_sections": .int(Int64(matching)),
                 "displayed_sections": .int(Int64(sections.count)),
                 "remaining_sections": .int(Int64(remaining)),
-                "has_more": .bool(page + 1 < pages.count),
-                "next_page": page + 1 < pages.count ? .int(Int64(page + 1)) : .null,
+                "has_more": .bool(page + 1 < pageCount),
+                "next_page": page + 1 < pageCount ? .int(Int64(page + 1)) : .null,
                 "raw_page_count": .int(Int64(max(1, entry.pageByteOffsets.count - 1))),
-                "detail": .string(Self.sectionsDetail(first: page, last: page, count: pages.count,
-                    raw: max(1, entry.pageByteOffsets.count - 1), displayed: sections.count, matching: matching, remaining: remaining)),
+                "detail": .string("Positions refer to the retained answer only. raw:true reads its bytes from page 0."),
             ]
             answer["source_continues"] = entry.source
             return .object(answer)
@@ -346,11 +349,9 @@ extension ProviderToolResultRecoveryStore {
         }
         let startByte = entry.pageByteOffsets[page]
         let endByte = entry.pageByteOffsets[page + 1]
-        let content: String
-        guard let text = String(data: entry.content.subdata(in: startByte..<endByte), encoding: .utf8) else {
+        guard let content = String(data: entry.content[startByte..<endByte], encoding: .utf8) else {
             return unavailable(handle: handle, reason: "result_spill_incomplete")
         }
-        content = text
         let hasMore = page + 1 < pageCount
         let nextPage: JSONValue = hasMore ? .int(Int64(page + 1)) : .null
         var answer: [String: JSONValue] = [
@@ -387,7 +388,7 @@ extension ProviderToolResultRecoveryStore {
             .object(["status": .string("failed"), "effects": .string("none"), "reason": .string(reason), "result_handle": .string(handle),
                      "recovery_hint": .string(hint)])
         }
-        guard entry.omittedBytes == 0, let whole = value ?? (try? JSONDecoder().decode(JSONValue.self, from: entry.content)) else {
+        guard entry.omittedBytes == 0, let whole = value ?? self.whole(entry) else {
             return failed("select_needs_whole_json", "This retained result is not one whole JSON value; read it by page or with query.")
         }
         let answer = ToolResult.stepAnswer(whole)
@@ -406,9 +407,10 @@ extension ProviderToolResultRecoveryStore {
             "original_bytes": .int(Int64(entry.originalBytes)), "selected": kept]
         if !missing.isEmpty { reply["select_missing"] = .array(missing) }
         reply["source_continues"] = entry.source
+        reply[WhoseWords.key] = entry.whose
         reply["selected_bytes"] = .int(Int64((try? kept.serialize(pretty: false).utf8.count) ?? 0))
         let size = (try? JSONValue.object(reply).serialize(pretty: false).utf8.count) ?? .max
-        let room = turn[AnswerRoomPart.self]?.allowance.whole ?? ProviderToolResultPage.defaultMaxUTF8Bytes - 2_000
+        let room = turn.reach.isCode ? turn.reach.room : turn[AnswerRoomPart.self]?.allowance.whole ?? ProviderToolResultPage.defaultMaxUTF8Bytes - 2_000
         guard size <= room else {
             return failed("selection_too_large", "The selected fields are \(size) bytes and \(max(0, room)) fit here. Name fewer or deeper paths, or read by page.")
         }

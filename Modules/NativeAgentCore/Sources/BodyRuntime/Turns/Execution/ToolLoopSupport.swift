@@ -25,32 +25,35 @@ final class ToolLoopTraceObservation: Sendable {
     var tracePayload: [String: JSONValue] { state.withLock { $0.payload } }
 
     static func toolCounts(_ dispatches: [TurnEngineResult.ToolDispatchRecord]) -> [String: JSONValue] {
-        let attempts = dispatches.filter {
-            let reply = ToolResult($0.result)
-            return !ChatToolOutcome.neverRan(reply.payload)
-                && !ChatToolOutcome.isWaitingOnPerson(reply.payload, verdict: reply.outcome)
+        var attempts: Int64 = 0, failed: Int64 = 0, skipped: Int64 = 0
+        for dispatch in dispatches {
+            switch attempt(dispatch.result) {
+            case .skipped: skipped += 1
+            case .waiting: break
+            case .ran: attempts += 1
+            case .failed:
+                attempts += 1
+                failed += 1
+            }
         }
-        return [
-            "toolAttemptCount": .int(Int64(attempts.count)),
-            "failedToolAttemptCount": .int(Int64(dispatches.filter { isFailedAttempt($0.result) }.count)),
-            "skippedToolSlotCount": .int(Int64(dispatches.filter {
-                ChatToolOutcome.neverRan($0.result)
-            }.count)),
-        ]
+        return ["toolAttemptCount": .int(attempts), "failedToolAttemptCount": .int(failed), "skippedToolSlotCount": .int(skipped)]
     }
 
-    static func isFailedAttempt(_ output: JSONValue) -> Bool {
-        let reply = ToolResult(output)
-        return !ChatToolOutcome.neverRan(reply.payload) && [.failed, .refused, .timeout].contains(reply.outcome)
-            && !ChatToolOutcome.isWaitingOnPerson(reply.payload, verdict: reply.outcome)
+    enum Attempt { case skipped, waiting, ran, failed }
+
+    static func attempt(_ output: JSONValue) -> Attempt {
+        if ChatToolOutcome.neverRan(output) { return .skipped }
+        let verdict = ToolResult(output).outcome
+        if ChatToolOutcome.isWaitingOnPerson(output, verdict: verdict) { return .waiting }
+        return [.failed, .refused, .timeout].contains(verdict) ? .failed : .ran
     }
 }
 extension TurnEngineResult.LoopCounters {
     init(restoring log: [JSONValue]) {
-        emptyReplyRoundCount = log.filter { row in
+        emptyReplyRoundCount = log.count { row in
             guard case .object(let event)? = row.objectValue?["event"] else { return false }
             return event["type"] == .string("provider_failure") && event["code"] == .string("provider_empty_completion")
-        }.count
+        }
     }
 
     var tracePayload: [String: JSONValue] {

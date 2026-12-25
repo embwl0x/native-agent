@@ -1,8 +1,9 @@
 import Foundation
-// Blueprint: | `AppActions+CompositionCraft.swift` | The compositions guide pane.show's guide carries first: stat (with its tone and better way), gauge (its forms, zones' names and target), status table and timeline (its tones, spans and newest) blocks the agent fills with data, the kit calls that return them, binding their fields by name into the view's reads (a read's past among them, for a stat's trace or a chart's line), how a stale or unresolved bind shows, one whole example, where charts and the kit's ready blocks take over, and the view block that shows any source of pixels (its src, frame, admission, live page session, sound and limits) |
+// Blueprint: | `AppActions+CompositionCraft.swift` | pane.show guide topics for compositions, view |
 
 extension AppActions {
-    static let compositionCraft = """
+    static let compositionCraft: [AppAction.Topic] = [
+        ("compositions", """
         Compositions are finished parts: you fill data, the renderer lays it out on the house type, inks and motion, so a common \
         view needs no code. Each is a section's block: {kind:'stat',key,stat:{label?,value?,unit?,delta?,since?,digits?,trace?,tone?,better?}} one \
         number or short value that leads, with its unit and a signed change since some point, and trace, up to 120 numbers oldest \
@@ -43,13 +44,15 @@ extension AppActions {
         E.g. pane.show {view:'face',id:'power',face:{sections:[{id:'b',block:{kind:'gauge',key:'battery',gauge:{label:\
         'Battery',max:100,unit:'%',bind:{value:'reads.mac.value.battery.percent'}}}}]},reads:{mac:{action:'mac.system_info',\
         every:60}}}. What they do not draw, draw as a chart (parts of a whole as a sector, a heat grid as cells, bars stacked or \
-        grouped) or a canvas, where kit.draw.list, progress, tiles and hero are ready blocks. \
+        grouped) or a canvas, where kit.draw.list, progress, tiles and hero are ready blocks.
+        """),
+        ("view", """
         Any source of pixels is a view block {kind:'view',key,view:{src,fit?,aspect?|height?,r?,caption?,alt?,controls?,loop?,\
         muted?,poster?,bind?:{src}}} (kit.view({key,src,…})), the section's whole width: src one string, a file on this Mac \
         (/path, ~/path or file://; a picture or movie draws as itself, any other file as Quick Look shows it), an http(s) address \
         (a picture or movie address as itself, any other as a live page the user scrolls and clicks) or piece:<ref> (piece:<ref>/<n> \
         one version) as Make shows it; bind:{src:'reads.<name>.value.<key>'} takes src from a string a read returns and draws \
-        again when it moves: a path files.spotlight finds (reads.s.value.results.0), a folder's path and entry name from files.list \
+        again when it moves: a path files.spotlight finds (reads.s.value.files.0.path), a folder's path and entry name from files.list \
         joined in code, 'piece:'+ref from make.read in code, an http(s) address a read holds. A screen capture (mac.look, \
         page.screenshot, browser.screenshot) is no source. aspect (0.2 to 5, default 1.6) or height (40 to 2000) \
         holds its frame before any pixel arrives; fit contain or cover; r its corners; alt what it shows, for VoiceOver and your \
@@ -61,5 +64,6 @@ extension AppActions {
         unless the user turns its sound up (muted:false still never starts by itself), loop repeats it, poster is a picture shown \
         until it plays. Both pause while unseen (pane covered or away, block scrolled out). Keep turns down a pane showing any source. \
         A face holds at most 12 views; a pane plays at most 4 live pages and movies, all your panes 8.
-        """
+        """)
+    ]
 }

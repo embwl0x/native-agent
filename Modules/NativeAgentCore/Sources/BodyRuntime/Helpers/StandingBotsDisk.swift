@@ -17,11 +17,11 @@ struct StandingBotsDisk: Sendable {
         guard let relative = NativeAgentWorkspaceRoot.relativePath(path.standardizedFileURL.path, under: dataRoot.path), !relative.isEmpty else {
             throw StandingBotsError.corruptStore("bot storage outside data root")
         }
-        var current = dataRoot
+        var current = dataRoot.path
         for component in relative.split(separator: "/") {
-            current.appendPathComponent(String(component))
+            current += "/" + component
             var info = stat()
-            if unsafe lstat(current.path, &info) == 0 {
+            if unsafe lstat(current, &info) == 0 {
                 guard info.st_mode & S_IFMT != S_IFLNK else {
                     throw StandingBotsError.corruptStore("symlink in bot storage")
                 }

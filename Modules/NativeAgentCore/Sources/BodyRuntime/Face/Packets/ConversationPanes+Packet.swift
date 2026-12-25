@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 import SenseCore
-// Blueprint: | `ConversationPanes+Packet.swift` | A pane's packet as JSON: setters for its controls and forms that have none, the values the user moves written in, the face titled, and its values read as words |
+// Blueprint: | `ConversationPanes+Packet.swift` | A pane's packet as JSON: setters for its controls and forms that have none, all saved controls applied in one walk of the rows, forms and canvas handles, and the values read as words |
 
 extension ConversationPanes {
     static func keyed(_ packet: JSONValue, action: String) -> JSONValue {
@@ -44,61 +44,78 @@ extension ConversationPanes {
         return .object(fields)
     }
 
-    static func setting(_ packet: JSONValue, row id: String, to value: JSONValue) -> JSONValue? {
-        guard case .object(var fields) = packet, case .object(var face)? = fields["face"],
-              case .array(let sections)? = face["sections"] else { return nil }
-        var found = false
+    static func hasControl(_ id: String, in packet: JSONValue) -> Bool {
+        func holds(_ rows: JSONValue?) -> Bool {
+            rows?.arrayValue?.contains { item in
+                guard let row = item.objectValue else { return false }
+                return (row["id"] == .string(id) && row["control"]?.objectValue != nil) || holds(row["rows"])
+            } == true
+        }
+        let sections = packet.objectValue?["face"]?.objectValue?["sections"]?.arrayValue
+        return sections?.contains { holds($0.objectValue?["rows"]) } == true
+    }
+
+    static func applying(_ controls: [String: JSONValue], to face: JSONValue) -> JSONValue {
+        guard !controls.isEmpty, case .object(var fields) = face, case .array(let sections)? = fields["sections"] else { return face }
+        var forms = controls.compactMapValues(\.objectValue)
+        var was: [String: JSONValue] = [:]
         func set(_ rows: JSONValue) -> JSONValue {
             guard case .array(let list) = rows else { return rows }
             return .array(list.map { (item: JSONValue) -> JSONValue in
                 guard case .object(var row) = item else { return item }
-                if row["id"] == .string(id), case .object(var control)? = row["control"] {
+                if let id = row["id"]?.stringValue, let value = controls[id], case .object(var control)? = row["control"] {
+                    forms[id] = nil
                     if control["on"] != nil { control["on"] = value }
                     else if control["options"] != nil { control["selected"] = value }
                     else if control["text"] != nil { control["text"] = value }
                     else if case .object(var number)? = control["number"] {
+                        if was[id] == nil { was[id] = number["value"] }
                         number["value"] = value
                         control["number"] = .object(number)
                     } else if control["date"] != nil { control["date"] = value }
                     row["control"] = .object(control)
-                    found = true
                 }
                 if let nested = row["rows"] { row["rows"] = set(nested) }
                 return .object(row)
             })
         }
-        face["sections"] = .array(sections.map { (item: JSONValue) -> JSONValue in
+        let moved = sections.map { (item: JSONValue) -> JSONValue in
             guard case .object(var section) = item, let rows = section["rows"] else { return item }
             section["rows"] = set(rows)
             return .object(section)
-        })
-        guard found else { return nil }
-        fields["face"] = .object(face)
+        }
+        fields["sections"] = .array(was.isEmpty && forms.isEmpty ? moved : moved.map { filled($0, forms: forms, numbers: was) })
         return .object(fields)
     }
 
-    static func filling(_ packet: JSONValue, form key: String, with values: [String: JSONValue]) -> JSONValue {
-        guard case .object(var fields) = packet, case .object(var face)? = fields["face"],
-              case .array(let sections)? = face["sections"] else { return packet }
-        face["sections"] = .array(sections.map { (item: JSONValue) -> JSONValue in
-            guard case .object(var section) = item, case .object(var block)? = section["block"], block["key"] == .string(key),
-                  case .array(let list)? = block["fields"] else { return item }
+    private static func filled(_ section: JSONValue, forms: [String: [String: JSONValue]], numbers: [String: JSONValue]) -> JSONValue {
+        func items(_ given: JSONValue?) -> JSONValue? {
+            given?.arrayValue.map { list in
+                .array(list.map { (entry: JSONValue) -> JSONValue in
+                    guard case .object(var item) = entry else { return entry }
+                    if let nested = items(item["items"]) { item["items"] = nested }
+                    if case .object(var handle)? = item["handle"], handle["drawn"] == nil,
+                       let id = handle["control"]?.stringValue, let value = numbers[id] {
+                        handle["drawn"] = value
+                        item["handle"] = .object(handle)
+                    }
+                    return .object(item)
+                })
+            }
+        }
+        guard case .object(var fields) = section, case .object(var block)? = fields["block"] else { return section }
+        if !numbers.isEmpty, case .object(var canvas)? = block["canvas"], let drawn = items(canvas["items"]) {
+            canvas["items"] = drawn
+            block["canvas"] = .object(canvas)
+        }
+        if let key = block["key"]?.stringValue, let values = forms[key], case .array(let list)? = block["fields"] {
             block["fields"] = .array(list.map { (entry: JSONValue) -> JSONValue in
                 guard case .object(var field) = entry, let id = field["id"]?.stringValue, let value = values[id] else { return entry }
                 field["value"] = value
                 return .object(field)
             })
-            section["block"] = .object(block)
-            return .object(section)
-        })
-        fields["face"] = .object(face)
-        return .object(fields)
-    }
-
-    static func titled(_ packet: JSONValue, _ title: String) -> JSONValue {
-        guard case .object(var fields) = packet, case .object(var face)? = fields["face"] else { return packet }
-        face["title"] = .string(title)
-        fields["face"] = .object(face)
+        }
+        fields["block"] = .object(block)
         return .object(fields)
     }
 

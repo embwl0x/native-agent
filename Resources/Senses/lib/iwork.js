@@ -433,7 +433,7 @@ var SenseIWork = (() => {
         return rows;
     }
     function readFormat(format, request) {
-        const material = sense.source.read(K.sourceAddress(request.address)), base = K.root(material, "file:" + format);
+        const material = sense.source.read(), base = K.root(material, "file:" + format);
         const book = archive(Z.open(K.bytes(material))), rows = ({ numbers, pages, key: keynote })[format](book, base);
         K.publish("file:" + format, base, material.path.split("/").pop(), rows, request);
     }

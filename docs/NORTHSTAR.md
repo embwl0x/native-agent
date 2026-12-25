@@ -81,19 +81,18 @@ sit beside the agent as a parallel silo.
 - Canonical: skills were a dead parallel library for three weeks; dissolving
   them into recall (pointer rows, 2026-07-03) made them part of how the agent
   thinks. That move — silo → mind — is the shape of clause-1 work.
-- The agent's recent life reaches eligible resident turns from its one record, in its
-  own words: heard/answer exchanges, sends, thoughts and owed happenings
-  (`returned`, `moment`, `body`). Perceptions (`world`, `self`) reach the agent through
-  `weigh` and, where present, Live sense news; the recent-life selection excludes
-  them. A conversation is where the agent speaks now, an address, not a memory: on a
-  turn with the user, the history is the user's whole lineage with the agent across
-  doors and chats, with the agent's own worded thoughts in it, in the order it settled,
-  and the recent-life reading no longer retells what the request carries of that lineage
+- The agent has one life, and every room where it is itself holds it: a list of settled
+  moments in the order they settled. What was said with the user stands whole, at any
+  door and in any chat; every other moment (an agent's thread, a thought, its own work)
+  is one line that opens whole, and what settles while a turn works reaches that turn
+  after the round. A conversation is where the agent speaks now, an address, not a
+  memory: nothing retells a chat, and a promise or a returned answer opens on the
+  exchange that caused it
   ([one lineage](conversation-context-history.md#the-users-conversations-are-one-lineage)).
-  The shared reading and renderer
-  obey “Remember across conversations”; untrusted-steered turns receive shapes, and steered or unstamped
-  source rows carry no words. The [experience record](EXPERIENCE.md#reading-the-agents-own-record)
-  owns the record window, character budget and disclosure rules.
+  Perceptions (`world`, `self`) reach the agent through `weigh` and, where present, Live
+  sense news. The list obeys “Remember across conversations”; a room an untrusted peer
+  steers holds that room alone, and a moment such a peer steered, or one no row says who
+  steered, is a line without words.
 - The consolidation triad is the spine: episodic (dreams), semantic
   (memory/KG), procedural (skills). Experience becomes identity (REM→GROWTH,
   approval-gated), repetition becomes craft through the turn's private
@@ -127,14 +126,16 @@ does exactly what it says.
   step-helper faults to recovery. A helper failure admits one fresh lease for that
   source per turn before setting it aside; a program failure sets it aside
   for an unfailed previous version
-  (or the shipped seed), replays the turn, and owes repair to the agent. Each source
+  (or the shipped seed), and replays the turn. Each source
   is attempted once per turn, with one extra fresh lease if its helper fails;
   the original cause and selected program are
   recorded, and a `body` happening tells the agent. Stop still cancels. Unreadable storage, failed recovery writes,
   exhaustion of all available programs and provider failures remain plain
   failures; no uncommitted replacement runs. Nothing else swaps back automatically.
   Optional hearing failures keep the
-  boundary read and owe repair. See [turn resilience](TURN_RESILIENCE.md#turn-program-failure)
+  boundary read and tell the agent why. A fault is read from the thing that
+  has it, never filed, so it is gone when the thing is well
+  ([a fault is read](EXPERIENCE.md#a-fault-is-read)). See [turn resilience](TURN_RESILIENCE.md#turn-program-failure)
   and [arrival admission](ANATOMY_OF_A_TURN.md#1-a-surface-admits-the-turn).
 - Canonical: 2026-07-03 removed ~1,000 lines of theater in a day — dead
   Panels layers (both platforms), preset knobs wired to nothing, disabled
@@ -238,7 +239,7 @@ it could ever want on every turn is not more connected — it is buried.
   Prompt mass means: injected whether or not this moment needs it. Only the
   first is connection. The second is clutter wearing connection's name.
 - Delivery goes to the user as a push they can ignore, and to the agent as a pointer it
-  can expand. The morning brief is a notification, not the agent's first message;
+  can expand. The user's morning is a page they come back to, not a message from the agent;
   a thought the agent wants to raise becomes a tap on the user's shoulder, not a
   paragraph in its own context; a dashboard readout the agent never consumes is
   deleted, not surfaced.
@@ -314,7 +315,7 @@ is the center and the program its visitor. NativeAgent inverts that.
   is a *part*: one file, one header (code, reach, wake, face, state, learned).
   Every part lives by one law: it runs when its wake reaches it, touches only
   its reach under Trust, may think, learns by use on CPU, changes only by the agent's
-  hand, owes repair at its cause under clause 2, and
+  hand, shows what is wrong with it from its own last run (clause 2), and
   its face is drawn on the agent's interface and the user's from the same
   description. The Swift stem runs parts, delivers signals, gates effects,
   keeps the law, draws faces and reaches the world. It never thinks and has

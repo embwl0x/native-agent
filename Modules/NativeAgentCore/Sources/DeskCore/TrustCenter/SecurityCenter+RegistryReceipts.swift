@@ -21,18 +21,14 @@ extension SecurityCenter {
               let risk = required("risk") else {
             throw PersistenceCoreError.ioFailure("Required receipt identity or display fields are missing.")
         }
-        let authority = try SecurityToolEnvelope.receiptAuthority(in: obj)
-        let reasons = JSONValue.trimmedScalarTextArray(obj["reasons"])
+        let decision = try SecurityToolEnvelope.receiptDecision(in: obj)
         return SecurityReceiptSummary(
             id: id,
             at: at,
             tool: tool,
             surface: surface,
-            decision: authority.decision,
-            risk: risk,
-            reason: SecurityReason.firstCause(in: reasons.map(SecurityReason.init(persistedValue:))),
-            fullMacYoloAuthority: authority.fullMac,
-            commandSignatureVerified: authority.signatureVerified
+            decision: decision,
+            risk: risk
         )
     }
 }

@@ -24,5 +24,6 @@ extension ApprovalRequest {
             executionOutcome: outcome?.rawValue,
             executionSummary: summary?.isEmpty == false ? summary : nil
         )
+        if record.takenBack { takenBack = true }
     }
 }

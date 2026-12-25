@@ -12,6 +12,7 @@ public struct OwnedProgramExecution: Sendable {
     public var wake: JSONValue?
     public var options: OwnedProgramRunOptions
     package typealias RecordRead = @Sendable ([String: JSONValue], JSONValue, JSONValue) -> [String: JSONValue]?
+    package var homeRecord: (@Sendable (String) async throws -> (ScriptActionBinding, JSONValue)?)?
     package var beginScriptRead: (@Sendable (Turn) -> RecordRead)?
     public var readContent: OwnedProgramRunner.ReadContent?
     package struct AnatomyScrub: Sendable {
@@ -35,6 +36,7 @@ public struct OwnedProgramExecution: Sendable {
         }
     }
     public var valueReach: ValueReach?
+    package var answerRoom: Int?
     public var deadline: ContinuousClock.Instant?
     public var deadlines: OperationDeadlines
     public var onActivity: (@Sendable () -> Void)?

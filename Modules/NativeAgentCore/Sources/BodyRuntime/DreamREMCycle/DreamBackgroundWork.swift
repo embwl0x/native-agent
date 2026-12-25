@@ -65,7 +65,13 @@ public enum DreamBackgroundWork {
         beganAt: Date,
         night: DreamNightShare?
     ) async throws -> DreamReport {
+        guard try DreamREMGatePolicy(policy: TrustCenter(dataRoot: dataRoot).loadSavedPolicyChecked()).dreamEnabled else {
+            throw DreamREMCycleError.cycleDisabled(error: "dream_cycle_disabled", detail: DreamREMGatePolicy.dreamDisabledDetail)
+        }
+        let serving: Serving = trigger == .manual ? .asked : .upkeep
+        UserWaiting.shared.need(.memoryReading, serving: serving)
         await AdaptiveMemoryPromoter.shared.drainOwedAtNight(dataRoot: dataRoot)
+        UserWaiting.shared.needMet(.memoryReading, serving: serving)
         return try await cycle.runDream(trigger: trigger, delivery: { delivery in
             switch delivery.effect {
             case .reflectionJudgment(let material):
@@ -85,7 +91,7 @@ public enum DreamBackgroundWork {
                     return .skipped("inner life off")
                 }
                 do {
-                    try await passCaresNight(night, dataRoot: dataRoot, cognitionRuntime: cognitionRuntime)
+                    try await passCaresNight(night, settling: delivery.id, unfinished: delivery.unfinished, dataRoot: dataRoot, cognitionRuntime: cognitionRuntime)
                 } catch let stopped as CancellationError {
                     OrganJudge.beat("care_night", .stopped, note: "stopped before it finished")
                     throw stopped
@@ -110,7 +116,7 @@ public enum DreamBackgroundWork {
     }
 
     static func passCaresNight(
-        _ night: CognitiveCareNight, dataRoot: URL, cognitionRuntime: NativeCognitionRuntime
+        _ night: CognitiveCareNight, settling id: UUID, unfinished: Set<UUID>, dataRoot: URL, cognitionRuntime: NativeCognitionRuntime
     ) async throws {
         let inbox = ApprovalInbox(root: dataRoot)
         let action = CognitiveSubstrate.careLifeApprovalAction
@@ -123,7 +129,7 @@ public enum DreamBackgroundWork {
                 await cognitionRuntime.applyCareLifeApproval(card)
             }
         }
-        let ready = try await cognitionRuntime.substrateForIntegration().passCaresNight(night)
+        let ready = try await cognitionRuntime.substrateForIntegration().passCaresNight(night, settling: id, unfinished: unfinished)
         await cognitionRuntime.publishRuntimeChange(reason: "cares.night")
         let cards = try inventory.get()
         let offered = Set(cards.compactMap(NativeCognitionRuntime.careLifeCardCareID))
@@ -230,7 +236,7 @@ public enum DreamBackgroundWork {
             return try await store.stagePendingApprovals(inner, limit: limit)
         } catch {
             nativeLog("REM approval staging remains owed: %@", error.localizedDescription)
-            return 0
+            return (error as? REMProposalStore.StagingFailure)?.staged ?? 0
         }
     }
 
@@ -259,9 +265,8 @@ public enum DreamBackgroundWork {
             }) {
                 return existing.id
             }
-            let cardTitle = "REM growth lesson"
             let body: JSONValue = .object([
-                "title": .string(cardTitle),
+                "title": .string(ApprovalRecord.lessonTitle),
                 "action": .string("rem.proposal"),
                 "risk": .string("medium"),
                 "reason": .string(""),
@@ -293,60 +298,27 @@ public enum DreamBackgroundWork {
         }
     }
 
-    public static func remSupportLabel(_ row: REMProposalRow, experiences: Int?) -> String? {
-        guard row.support != .standing, row.support != nil else { return nil }
-        guard let experiences else {
-            return "provenance unavailable · whether it recurred is not known"
-        }
+    static func lessonSource(_ row: REMProposalRow, experiences: Int?) -> String? {
+        guard let support = row.support, support != .standing else { return nil }
+        guard support != .provenanceUnavailable, let experiences else { return "Where it came from is not known." }
+        let lived = "It comes from \(experiences) experience" + (experiences == 1 ? "" : "s")
+        guard support == .dweltOn else { return lived + "." }
         let dreams = row.dreamDateCount
-        func support(_ n: Int) -> String { "\(n) experience" + (n == 1 ? "" : "s") }
-        switch row.support {
-        case .recurring:
-            return "recurring · " + support(experiences)
-        case .dweltOn:
-            return "dwelt on · \(dreams) dream date" + (dreams == 1 ? "" : "s")
-                + ", " + support(experiences)
-        case .provenanceUnavailable:
-            return "provenance unavailable · whether it recurred is not known"
-        case .standing, nil:
-            return nil
-        }
+        return lived + ", in \(dreams) dream" + (dreams == 1 ? "." : "s.")
     }
 
-    public static func remProposalPreview(_ row: REMProposalRow, experiences: Int?) -> String {
-        let lesson: String
+    static func remProposalPreview(_ row: REMProposalRow, experiences: Int?) -> String {
         if row.support == .standing {
-            lesson = "Standing lesson, recalled in nearly every conversation. Approve to keep it in GROWTH "
-                + "and retire the memory:\n“\(row.proposalText)”"
-        } else if let label = remSupportLabel(row, experiences: experiences) {
-            lesson = row.proposalText + "\n" + label
-        } else {
-            lesson = row.proposalText
+            return "I recall this in nearly every conversation. Approving it keeps it in mind for good and rests the memory:\n“\(row.proposalText)”"
         }
-        return lesson
+        return [row.proposalText, lessonSource(row, experiences: experiences)].compactMap(\.self).joined(separator: "\n")
     }
 
     public static func makeDreamMemoryDeltaProvider(
         dataRoot: URL = PersistenceCore.defaultDataRoot()
     ) -> DreamMemoryDeltaProvider {
-        let memory = MemoryStore.resolvedOwner(
-            dataRoot: dataRoot,
-            alternateRootEmbedder: MockEmbeddingProvider()
-        )
-        return { @Sendable since, through in
-            let window = try await memory.listMemory(kind: nil).filter { rec in
-                guard let made = NativeTimestampFormat.parseTrimmedISO8601FractionalFirst(rec.createdAt) else { return false }
-                return made > since && made <= through
-            }.sorted { $0.createdAt > $1.createdAt }
-            let trust = MemoryDataProvenance.reading(dataRoot: dataRoot, window.map(\.extras))
-            return window.compactMap { rec in
-                let text = rec.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty, rec.status == "active", MemoryLifecycle.isRecallEligible(rec.lifecycle),
-                      !MemoryStorage.metadataFlag(rec.extras, MemoryStorage.pendingAdmissionKey),
-                      MemoryDataProvenance.sources(in: rec.extras, trust: trust).isEmpty
-                else { return nil }
-                return "\(rec.createdAt) — \(text)"
-            }
+        return { @Sendable after in
+            DreamMemoryReading.read(try await MemoryStore.resolvedStorage(dataRoot: dataRoot).dreamMemories(after: after), dataRoot: dataRoot)
         }
     }
 

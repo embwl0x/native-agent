@@ -11,19 +11,15 @@ import ProviderRouting
 
 extension DoorPipeline {
     static func peerQuote(_ text: String) -> String {
-        var said = text.split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !($0.hasPrefix("[") && $0.hasSuffix("]")) }
-            .joined(separator: " ")
-        if said.hasPrefix("[from: "), let end = said.firstIndex(of: "]") { said = String(said[said.index(after: end)...]) }
-        said = TurnSecretRedactor.redactText(said).trimmingCharacters(in: .whitespaces)
+        let quote = text.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.joined(separator: " ")
+        let said = TurnSecretRedactor.redactText(quote).trimmingCharacters(in: .whitespaces)
         return said.count > 240 ? String(said.prefix(240)) + "…" : said
     }
 
     func personsAsk(tool: String, input: [String: JSONValue], turn: Turn) async -> String? {
         guard tool == "app", input["preview"] != .bool(true), !StandingBotContinuity.isHelperTurn(turn: turn),
               let ask = turn.personsAsk else { return nil }
-        return await ask()
+        return await ask()?.words
     }
 
     static func ownersDetail(_ result: JSONValue) -> String? {
@@ -35,6 +31,7 @@ extension DoorPipeline {
     static func withoutBecause(_ call: [String: JSONValue]) -> [String: JSONValue] {
         var call = call
         call["because"] = nil
+        call["say"] = nil
         if case .object(var args)? = call["args"] { args["because"] = nil; call["args"] = .object(args) }
         if case .array(let steps)? = call["actions"] { call["actions"] = .array(steps.map { .object(withoutBecause($0.objectValue ?? [:])) }) }
         return call
@@ -88,6 +85,7 @@ extension DoorPipeline {
         let trustedBridge: Bool
         let requester: String?
         let peerWorded: Bool
+        let card: String?
         var decision: AutonomyDecision
         var admission: SecurityToolEnvelope
         var ownUndo: String?
@@ -96,6 +94,14 @@ extension DoorPipeline {
         var cardsSettled: JSONValue = .null
         var ownerAsked = false
         var groupedArgumentRefusal: JSONValue?
+
+        var objection: SecurityWhy? {
+            switch decision {
+            case .allow: nil
+            case .deny: .standing
+            case .requireApproval: ownerAsked ? .yours : securityAsked ? envelope.why : peerWorded ? .peer : .standing
+            }
+        }
     }
 
     func argumentRefusal(denied: Bool, tool: String, input: [String: JSONValue], surface: String, turn: Turn,
@@ -133,7 +139,7 @@ extension DoorPipeline {
                         owner's state before any new request; a missing or unreadable spend does not prove nothing ran.
                         """
                 await audit(
-                    Self.securityEnvelope(envelope, decision: .block, reason: reason), turn: turn
+                    Self.securityEnvelope(envelope, decision: .block, reason: reason, why: .unproven, card: replay.approvalID), turn: turn
                 )
                 let store = verdict == .spendUnavailable || verdict == .notSpentByExecutor ? "effect_spends.json" : "requests.json"
                 let path = dataRoot.appendingPathComponent("workflows/approvals/" + store).path
@@ -154,7 +160,7 @@ extension DoorPipeline {
         guard verdict == .verified else {
             let reason = "injection_replay_evidence_unverified: \(verdict.rawValue) "
                 + "(\(tool) replay claimed approval \(replay.approvalID))"
-            await audit(Self.securityEnvelope(envelope, decision: .block, reason: reason), turn: turn)
+            await audit(Self.securityEnvelope(envelope, decision: .block, reason: reason, why: .unproven, card: replay.approvalID), turn: turn)
             throw AutonomyGateError.toolDenied(reason: reason)
         }
         return .checked(approvedReplayAuthorizes: false, injectionReplayApprovalID: replay.approvalID)
@@ -168,19 +174,11 @@ extension DoorPipeline {
         let autonomyDecision: AutonomyDecision
         switch autonomyLevel {
         case .confirm where approvedReplayAuthorizes: autonomyDecision = .allow
-        case .confirm: autonomyDecision = .requireApproval(reason: envelope.autonomyReason ?? "autonomy=\(autonomyLevel.rawValue)")
-        case .blocked: autonomyDecision = .deny(reason: envelope.autonomyReason ?? "autonomy=\(autonomyLevel.rawValue)")
+        case .confirm: autonomyDecision = .requireApproval(reason: envelope.autonomyReason ?? "The user decides this one.")
+        case .blocked: autonomyDecision = .deny(reason: envelope.autonomyReason ?? "The user's Trust settings don't allow this.")
         case .auto: autonomyDecision = .allow
         }
         var admission = envelope
-        if approvedReplayAuthorizes, envelope.requiresApproval {
-            admission = Self.securityEnvelope(
-                envelope,
-                decision: .allow,
-                reason: "approved replay of \(tool) honours approval "
-                    + "\(policy.approvedReplay?.approvalID ?? "unknown")"
-            )
-        }
         let securityAsked: Bool
         var decision: AutonomyDecision
         let botDesktop = StandingBotContinuity.isHelperTurn(turn: turn) && !approvedReplayAuthorizes && injectionReplayApprovalID == nil
@@ -203,7 +201,7 @@ extension DoorPipeline {
         var decidedRequester = fullMacOn && protectedAction
             && turn.envelope?.workIdentity?.hasPrefix("carry.") == true ? "Full Mac" : nil
         if botDesktop, fullMacOn, case .allow = decision {
-            admission = Self.securityEnvelope(envelope, decision: .allow, reason: "The agent decided for a helper")
+            admission = Self.securityEnvelope(envelope, decision: .allow, reason: "The agent decided for a helper", why: .forHelper)
             decidedRequester = "a helper"
         }
         let peerTurnID = PeerDataTaint.attestedPeerID(turn: turn)
@@ -236,7 +234,8 @@ extension DoorPipeline {
             } else if let requester, protectedAction {
                 if fullMacOn {
                     if case .allow = decision {
-                        admission = Self.securityEnvelope(envelope, decision: .allow, reason: "The agent decided for \(requester)")
+                        admission = Self.securityEnvelope(envelope, decision: .allow, reason: "The agent decided for \(requester)",
+                                                          why: .forAgent)
                         decidedRequester = requester
                     }
                 } else if peerApproval.required {
@@ -247,10 +246,39 @@ extension DoorPipeline {
                 }
             }
         }
+        let card: String? = if approvedReplayAuthorizes, let replay = policy.approvedReplay { replay.approvalID }
+            else if approvedReplayAuthorizes, case .card(let id)? = turn.personAct?.by { id }
+            else { injectionReplayApprovalID }
+        if approvedReplayAuthorizes || injectionReplayApprovalID != nil, case .allow = decision {
+            admission = Self.securityEnvelope(envelope, decision: .allow,
+                reason: "approved replay of \(tool) honours approval \(card ?? "unknown")", why: .yourCard, card: card)
+        }
         return JudgedCall(tool: tool, input: input, surface: surface, turn: turn, work: work, namedConnect: namedConnect,
             envelope: envelope, approvedReplayAuthorizes: approvedReplayAuthorizes, injectionReplayApprovalID: injectionReplayApprovalID,
             autonomyDecision: autonomyDecision, securityAsked: securityAsked, decidedRequester: decidedRequester, trustedBridge: trustedBridge,
-            requester: requester, peerWorded: peerWorded, decision: decision, admission: admission)
+            requester: requester, peerWorded: peerWorded, card: card, decision: decision, admission: admission)
+    }
+
+    func recordWhatItStoodOn(_ judged: inout JudgedCall) async {
+        let tool = judged.tool, input = judged.input, turn = judged.turn, steering = turn.peerSteering
+        guard turn.doorPreview == nil, case .allow = judged.decision, (try? PermissionLaw.toolClass(tool, input: input, turn: turn)) != .read,
+              judged.card != nil || steering?.elevatedSources.isEmpty == false
+                && !PermissionLaw.personDecided(tool: tool, input: input, turn: turn) else { return }
+        let asked = turn.with(\.peerSteering, steering?.withoutElevation()).with(\.personAct, nil)
+        var origin = SecurityOriginContext.currentTurn(
+            turn: asked.with(\.verifiedSessionID, policy.verifiedSessionId ?? turn.verifiedSessionID), surface: judged.surface)
+        if let signed = origin.replay?.senderSigned { origin.commandSignatureVerified = signed }
+        let before = await securityCenter.evaluateTool(tool: tool, input: MacInjectionArgRedaction.redacted(tool: tool, input: input, turn: turn),
+            origin: origin, enforceAutonomy: false, turn: asked)
+        let objection = before.decision == .block ? before.why
+            : (try? decideCall(tool: tool, input: input, surface: judged.surface, turn: asked, work: judged.work, namedConnect: judged.namedConnect,
+                               envelope: before, approvedReplayAuthorizes: false, injectionReplayApprovalID: nil))?.objection
+        guard let objection else { return }
+        judged.admission.overruled = objection
+        judged.admission.overruledStanding = objection == .standing ? before.autonomyReason : nil
+        guard judged.card == nil, let steering else { return }
+        judged.admission.why = .taskApproval
+        judged.admission.card = steering.grantingCard(trust: PeerTrust.read(steering.checkpointSources, dataRoot: turn.dataRoot))
     }
 
     func settleWhoDecides(_ judged: inout JudgedCall) async throws -> JSONValue? {
@@ -261,7 +289,7 @@ extension DoorPipeline {
            let words = await AgentMade.undoing(tool: tool, input: input,
                origin: .currentTurn(turn: turn.with(\.verifiedSessionID, policy.verifiedSessionId ?? turn.verifiedSessionID), surface: surface),
                security: envelope, turn: turn, securityCenter: securityCenter, peerRequester: requester) {
-            judged.admission = Self.securityEnvelope(envelope, decision: .allow, reason: words)
+            judged.admission = Self.securityEnvelope(envelope, decision: .allow, reason: words, why: .ownUndo, over: judged.objection)
             judged.decision = .allow
             judged.ownUndo = words
         }
@@ -272,7 +300,7 @@ extension DoorPipeline {
         }
         if case .allow = judged.decision {} else {
             if case .deny(let reason) = judged.decision {
-                await audit(Self.securityEnvelope(envelope, decision: .block, reason: reason), turn: turn)
+                await audit(Self.securityEnvelope(envelope, decision: .block, reason: reason, why: .standing), turn: turn)
                 if let refusal = await argumentRefusal(denied: true, tool: tool, input: input, surface: surface, turn: turn, work: work) { return refusal }
             } else if let refusal = await argumentRefusal(denied: false, tool: tool, input: input, surface: surface, turn: turn, work: work) { return refusal }
         }
@@ -284,15 +312,16 @@ extension DoorPipeline {
             switch judged.decision {
             case .allow: break
             case .requireApproval where envelope.capabilities.isSubset(of: .personInitiatedSendOnly):
-                judged.admission = Self.securityEnvelope(envelope, decision: .allow, reason: "user-initiated send from a contact thread")
+                judged.admission = Self.securityEnvelope(envelope, decision: .allow, reason: "user-initiated send from a contact thread",
+                                                         why: .yourSend, over: judged.objection)
                 judged.decision = .allow
             case .requireApproval:
                 await audit(Self.securityEnvelope(envelope, decision: .ask,
-                    reason: "user-initiated send needs more than the send"), turn: turn)
+                    reason: "user-initiated send needs more than the send", why: .moreThanSend, cardUnavailable: true), turn: turn)
                 return UserInitiatedSend.refusal("\(name) runs on this Mac, and your Trust setting asks before starting it. Nothing was sent.")
             case .deny:
                 await audit(Self.securityEnvelope(envelope, decision: .block,
-                    reason: "user-initiated send refused by Trust"), turn: turn)
+                    reason: "user-initiated send refused by Trust", why: .standing), turn: turn)
                 return UserInitiatedSend.refusal("Your Trust settings don't allow messaging \(name) right now. Nothing was sent.")
             }
         }

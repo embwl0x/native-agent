@@ -1,25 +1,22 @@
 import Foundation
 import AppKit
+import Synchronization
 import NativeAgentCore
 import PersistenceCore
-// Blueprint: | `MacFourVerbs+MenuCommands.swift` | `MacFourVerbs`: Menu/popup actions retain ambiguity, effect verification and read failures; with no window, a menu path goes to the app that owns the menu bar |
+// Blueprint: | `MacFourVerbs+MenuCommands.swift` | `MacFourVerbs`: Menu/popup actions retain ambiguity, effect verification and read failures; `pressingMenu`: a menu command pressed on its own, held, watched and told as an act is; an app with no window is pressed the same way; `commandToPress`: a plain name the window was read not to have, that is exactly one command, by the same road, else `elsewhere` says where the menus have it |
 
 extension MacFourVerbs {
     func menuCommandReply(
-        _ target: String, verb: MacActVerb, app: String?, seen before: Sighting,
+        _ target: String, verb: MacActVerb, seen before: Sighting,
         turn: Turn, context: MacOperationContext
     ) async -> MacFourVerbsReply? {
-        guard [.click, .open, .select, .toggle].contains(verb) else { return nil }
+        guard Self.menuVerbs.contains(verb) else { return nil }
         let screen = before.render
-        if app == nil, before.pid == nil {
-            return MacFourVerbsReply(ok: false, text: "I can't identify the front app's process, so nothing was pressed.",
-                detail: ["error": .string("front_unknown")])
-        }
-        let lookup = await menuLookup(target, app: app ?? before.appName, frontPid: app == nil ? before.pid : nil, turn: turn, context: context)
+        let lookup = await menuLookup(target, turn: turn, context: context)
         if let refusal = Self.menuLookupRefusal(target, lookup: lookup, screen: screen) { return refusal }
         guard let row = lookup.row, let path = Self.string(row["path"]) else {
             guard Self.isMenuPath(target), let parts = Optional(MacMenuBar.components(target)), let menu = parts.first, let command = parts.last else { return nil }
-            let near = await menuLookup(command, app: app ?? before.appName, frontPid: app == nil ? before.pid : nil, turn: turn, context: context)
+            let near = await menuLookup(command, turn: turn, context: context)
             let paths = (near.row.flatMap { Self.string($0["path"]) }.map { [$0] } ?? near.candidates + near.near)
                 .filter { MacMenuBar.components($0).count == parts.count
                     && Self.normalize(MacMenuBar.components($0).first ?? "") == Self.normalize(menu) }
@@ -34,79 +31,62 @@ extension MacFourVerbs {
                 detail: ["error": .string("menu_path_not_found"), "target": .string(target), "effects": .string("none"),
                          "candidates": .array(shown.map(JSONValue.string))])
         }
-        if app == nil, let pid = before.pid {
-            return await pressMenu(path, ["path": .string(path), "require_front": .bool(true),
-                                          "require_front_pid": .int(Int64(pid))], screen: "\n" + screen, before: before, turn: turn, context: context)
-        }
-        guard let app else { return nil }
-        return await pressMenu(path, ["path": .string(path), "app": .string(app)],
-                               screen: "\n" + screen, before: before, turn: turn, context: context)
+        return await pressMenu(path, screen: "\n" + screen, before: before, turn: turn, context: context)
     }
 
-    func menuPressNoWindow(_ target: String, app: String?, sighted: MacFourVerbsReply, expectedFrontPid: Int32?, turn: Turn,
-                           context: MacOperationContext) async -> MacFourVerbsReply {
-        let frontPid: Int32?
-        if app == nil {
-            guard let pid = NSWorkspace.shared.menuBarOwningApplication?.processIdentifier, pid > 0 else {
-                return .init(ok: false, text: "I can't identify the front app's process, so nothing was pressed.",
-                             detail: ["error": .string("front_unknown"), "effects": .string("none")])
-            }
-            guard expectedFrontPid == nil || expectedFrontPid == pid else {
-                return .init(ok: false, text: "The user changed apps; nothing was pressed.",
-                             detail: ["error": .string("owner_changed_apps"), "effects": .string("none")])
-            }
-            frontPid = pid
-        } else {
-            frontPid = nil
-        }
-        let lookup = await menuLookup(target, app: app, frontPid: frontPid, turn: turn, context: context)
+    func menuPressNoWindow(_ target: String, turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
+        let lookup = await menuLookup(target, turn: turn, context: context)
         if let refusal = Self.menuLookupRefusal(target, lookup: lookup) { return refusal }
         let path = lookup.row.flatMap { Self.string($0["path"]) } ?? target
-        var body: [String: JSONValue] = ["path": .string(path)]
-        if let app { body["app"] = .string(app) }
-        if let frontPid {
-            body["require_front"] = .bool(true)
-            body["require_front_pid"] = .int(Int64(frontPid))
-        }
-        return await pressMenu(path, body, screen: "", turn: turn, context: context)
+        return await pressMenu(path, screen: "", turn: turn, context: context)
     }
 
-    func pressMenu(_ path: String, _ body: [String: JSONValue], screen: String, before: Sighting? = nil,
+    func pressMenu(_ path: String, screen: String, before: Sighting? = nil,
                    turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
+        let was = before?.pid.flatMap { MacWindowThing.read(pid: $0, context: context) }
         let pressed: MacControlResult
-        do { pressed = try await host.dispatch(action: "menu_press", body: body, turn: turn, context: context) } catch {
+        do { pressed = try await host.dispatch(action: "menu_press", body: ["path": .string(path)], turn: turn,
+            context: context.with(\.sightedHandWindow, before?.window)) } catch {
             return MacFourVerbsReply(ok: false, text: "Couldn't press the menu command \(path): \(error)" + screen,
                                      detail: ["error": .string("menu_press_unavailable"), "message": .string("\(error)"),
                                               "outcome_unknown": .bool(true),
                                               "menu_path": .string(path)])
         }
-        return await menuReceipt(pressed, path: path, app: Self.string(body["app"]),
+        let reply = await menuReceipt(pressed, path: path, app: nil,
             screen: screen, before: before, fromAct: true, turn: turn, context: context)
+        guard let before else { return reply }
+        return await learned(reply, command: path, before: before, was: was, context: context)
     }
 
-    public func pressedMenu(_ pressed: MacControlResult, path: String, app: String?, screen: String, turn: Turn,
-        context: MacOperationContext) async -> MacFourVerbsReply {
-        await menuReceipt(pressed, path: path, app: app, screen: screen, before: nil, fromAct: false, turn: turn, context: context)
-    }
-
-    static func unconfirmedMenuPress(_ paths: String) -> String {
-        "Pressed \(paths). The effect is unconfirmed. Check the document or use mac.look to inspect the window before pressing again."
+    public func pressingMenu(_ path: String, app: String?, turn: Turn, context: MacOperationContext,
+        press: @escaping @Sendable (MacOperationContext) async throws -> MacControlResult) async throws -> (pressed: MacControlResult, reply: MacFourVerbsReply) {
+        let answer = Mutex<Result<MacControlResult, any Error>?>(nil)
+        let pid = app.flatMap(Self.runningPID) ?? turn.macContinuation?.app?.processIdentifier ?? MacKeyFront.app()?.pid
+        let reply = await holdingActSerial(sent: nil, turn: turn, context: context) { context in
+            await self.answering(pid: pid, spare: 0, context: context) { context in
+                do {
+                    let pressed = try await press(context)
+                    answer.withLock { $0 = .success(pressed) }
+                    let target = Self.object(Self.object(pressed.output)["app"])
+                    return await self.menuReceipt(pressed, path: path, app: Self.string(target["bundle_id"]) ?? Self.string(target["name"]), screen: "",
+                                                  before: nil, fromAct: false, turn: turn, context: context)
+                } catch {
+                    answer.withLock { $0 = .failure(error) }
+                    return Self.unknownActionReply(error, operation: "the menu command \(path)", app: app)
+                }
+            }
+        } ?? .init(ok: false, text: "The action was cancelled before it started.", detail: ["error": .string("cancelled"), "effects": .string("none")])
+        if let settled = answer.withLock({ $0 }) { return (pressed: try settled.get(), reply: reply) }
+        return (pressed: MacControlResult(ok: false, action: "menu_press", output: .object(reply.detail), error: Self.string(reply.detail["error"]), durationMs: 0),
+                reply: reply)
     }
 
     private func menuReceipt(_ pressed: MacControlResult, path: String, app: String?, screen: String, before: Sighting?, fromAct: Bool,
                              turn: Turn, context: MacOperationContext) async -> MacFourVerbsReply {
-        if pressed.error == "front_changed" {
-            return MacFourVerbsReply(ok: false, text: "The user changed apps; nothing pressed.",
-                detail: Self.operationDetail(pressed).merging(["error": .string("owner_changed_apps"), "menu_path": .string(path)]) { _, new in new })
-        }
         if pressed.ok {
             let output = Self.object(pressed.output)
-            var text = "Pressed the menu command \(path). " + (Self.string(output["status_note"]) ?? "")
+            var text = "Pressed the menu command \(path)."
             var detail = Self.operationDetail(pressed)
-            if detail["verification"] == .string("unverified"), let message = Self.string(detail["message"]) {
-                text = message
-                detail["menu_path"] = output["path"]
-            }
             let look = await sight(part: nil, app: app, turn: turn,
                 context: context.with(\.observingActResult, fromAct))
             if fromAct {
@@ -115,19 +95,15 @@ extension MacFourVerbs {
             switch look {
             case .seen(let after):
                 guard fromAct else { text += "\n" + after.render; break }
-                let saw = Self.saw(before: before, after: after)
-                if Self.judgedBySight(&detail, saw: saw).acted {
-                    text = "Pressed the menu command \(path)."
-                    detail["message"] = nil
-                }
-                text = text.trimmingCharacters(in: .whitespaces) + " " + Self.sawWords(saw, after: after) + "\n" + after.render
+                _ = Self.judgedBySight(&detail, saw: Self.saw(before: before, after: after))
+                text += "\n" + after.render
             case .blind(let unseen):
-                text = text.trimmingCharacters(in: .whitespaces) + " The screen after could not be read: "
+                text += " The screen after could not be read: "
                     + (Self.string(unseen.detail["message"]) ?? unseen.text)
                 detail["screen_after"] = .object(unseen.detail.filter { ["error", "remedy"].contains($0.key) }
                     .merging(["message": unseen.detail["message"] ?? .string(unseen.text)]) { $1 })
             }
-            detail["menu_path"] = detail["menu_path"] ?? .string(path)
+            detail["menu_path"] = output["path"] ?? .string(path)
             return MacFourVerbsReply(ok: true, text: text, detail: detail)
         }
         var detail = Self.operationDetail(pressed)
@@ -141,7 +117,7 @@ extension MacFourVerbs {
         context: MacOperationContext) async -> MacFourVerbsReply {
         func rereadPopup(in after: Sighting) -> MacLookAffordance? {
             guard let window = before.window, let identity = window.nativeWindow, let current = after.window,
-                  current.pid == window.pid, current.nativeWindow == identity, current.document == window.document,
+                  current.pid == window.pid, current.nativeWindow == identity, window.holds(current.document),
                   let path = popup.sourceAXPath,
                   let original = before.percept?.affordances.first(where: { $0.handle == popup.handle && $0.path == path }),
                   !original.handleAmbiguous else { return nil }
@@ -194,10 +170,8 @@ extension MacFourVerbs {
             var cleanup: [String: JSONValue] = ["gesture": .string("key"), "keys": .string("escape"),
                                                "require_frame_id": .string(open.frameId)]
             Self.addAttention(attention, to: &cleanup)
-            let dismissed = await context.holding(\.requiredFrontPid, open.pid) {
-                context in await performHand(body: cleanup, description: "Sent Escape to the observed popup.",
-                    attention: attention, before: open, confirm: false, turn: turn, context: context)
-            }
+            let dismissed = await performHand(body: cleanup, description: "Sent Escape to the observed popup.",
+                attention: attention, before: open, confirm: false, turn: turn, context: context)
             func cleanupResult(_ reply: MacFourVerbsReply) -> MacFourVerbsReply {
                 afterOpening(MacFourVerbsReply(ok: reply.ok, text: reply.text + (dismissed.ok ? "" : " Cleanup: " + dismissed.text),
                     detail: reply.detail.merging(["popup_cleanup": .object(dismissed.detail)]) { _, new in new }))
@@ -252,16 +226,14 @@ extension MacFourVerbs {
         detail["target"] = .string(option)
         detail["matched"] = .string(wanted)
         if let after {
-            let saw = Self.saw(before: before, after: after)
-            if Self.judgedBySight(&detail, saw: saw).acted {
-                return MacFourVerbsReply(ok: true, text: "Selected \"\(wanted)\" in \(Self.name(popup)). "
-                    + Self.sawWords(saw, after: after) + "\n" + screen, detail: detail)
+            if Self.judgedBySight(&detail, saw: Self.saw(before: before, after: after)) {
+                return MacFourVerbsReply(ok: true, text: "Selected \"\(wanted)\" in \(Self.name(popup)).\n" + screen, detail: detail)
             }
         }
         let words = verdict.status == "acted" ? "Chose \"\(wanted)\" in \(Self.name(popup))."
             : "Sent the selection of \"\(wanted)\". The original popup did not confirm the selection."
         return MacFourVerbsReply(ok: verdict.status != "acted_mismatch",
-            text: words + " " + (verdict.note ?? "") + "\n" + screen, detail: detail)
+            text: words + (verdict.status == "acted_mismatch" ? verdict.note.map { " " + $0 } ?? "" : "") + "\n" + screen, detail: detail)
     }
 
     struct MenuLookup {
@@ -270,6 +242,38 @@ extension MacFourVerbs {
         var ambiguous: Bool = false
         var near: [String] = []
         var failure: MacFourVerbsReply?
+        var command: String?
+        var offers: [Offer] = []
+    }
+
+    static let menuVerbs: Set<MacActVerb> = [.click, .open, .select, .toggle]
+
+    func menuCommands(_ once: ActOnce, turn: Turn, context: MacOperationContext) async -> MenuLookup {
+        guard once.menus, Self.menuVerbs.contains(once.verb) else { return MenuLookup(row: nil) }
+        return await menuLookup(once.target, turn: turn, context: context)
+    }
+
+    static func commandToPress(_ once: ActOnce, in sighting: Sighting, context: MacOperationContext) -> String? {
+        guard once.remembered.isEmpty, once.firstSighted == nil, once.bareFields.isEmpty, once.holding == nil, [nil, "left"].contains(once.button),
+              (once.text ?? "").isEmpty, namesControl(once.target), context.nativeSurfaceApp == nil, showsAbsence(of: once.target, sighting) else { return nil }
+        return once.commands?.command
+    }
+
+    private static func showsAbsence(of target: String, _ sighting: Sighting) -> Bool {
+        guard let percept = sighting.percept, let window = sighting.window, percept.modal == nil, !isThin(sighting),
+              ![window.role, window.subrole].contains(where: { $0.map(MacPerceptionCompiler.modalSubroles.contains) == true }) else { return false }
+        let seam = object(sighting.detail["seam"])
+        if seam["seek"] == .string(target), seam["seek_found"] == .bool(false) { return true }
+        return seam["seek_found"] != .bool(true) && !percept.truncated && percept.affordancesOmitted == 0
+    }
+
+    private static func command(named said: String, among hits: [[String: JSONValue]], of count: Int64?) -> String? {
+        guard count == Int64(hits.count), !hits.contains(where: { $0["opens_submenu"] == .bool(true) }) else { return nil }
+        let enabled = hits.filter { $0["enabled"] == .bool(true) }
+        guard let row = hits.count == 1 ? hits.first : enabled.count == 1 ? enabled.first : nil, let path = string(row["path"]), isMenuPath(path),
+              let title = MacMenuBar.components(MacMenuBar.selection(path).path).last, MacMenuBar.normalized(title) == MacMenuBar.normalized(said)
+        else { return nil }
+        return path
     }
 
     static func menuLookupRefusal(_ target: String, lookup: MenuLookup, screen: String? = nil) -> MacFourVerbsReply? {
@@ -296,16 +300,24 @@ extension MacFourVerbs {
         var detail: [String: JSONValue] = [:]
     }
 
-    func menuHint(_ target: String, verb: MacActVerb, app: String?, turn: Turn, context: MacOperationContext) async -> MenuHint {
-        guard [.click, .open, .select, .toggle].contains(verb) else { return MenuHint() }
-        let lookup = await menuLookup(target, app: app, turn: turn, context: context)
+    static func elsewhere(_ once: ActOnce, includingWays: Bool = true) -> MenuHint {
+        let hint = once.commands.map(menuHint) ?? MenuHint()
+        var words = once.remembered
+        if includingWays, let ways = once.ways {
+            let nearby = nearest(to: offerWords(once.target), among: [], ways: ways)
+            if !nearby.isEmpty { words += " I also remember " + nearby.joined(separator: " · ") + "." }
+        }
+        return MenuHint(text: words + hint.text, detail: hint.detail)
+    }
+
+    private static func menuHint(_ lookup: MenuLookup) -> MenuHint {
         let paths = lookup.row.flatMap { Self.string($0["path"]) }.map { [$0] } ?? lookup.candidates
         guard !paths.isEmpty else {
             guard let failure = lookup.failure else { return MenuHint() }
             return MenuHint(text: " " + failure.text,
                             detail: ["menu_lookup_failure": .object(failure.detail)])
         }
-        if paths.count == 1, !MacMenuBar.isPath(paths[0]) {
+        if paths.count == 1, !MacMenuBar.isPath(paths[0]) || lookup.row?["opens_submenu"] == .bool(true) {
             return MenuHint(text: " \(paths[0]) is a menu in the menu bar; press a command in it by its path, such as \"\(paths[0]) > …\"; "
                 + "mac.menu lists its commands.")
         }
@@ -313,16 +325,14 @@ extension MacFourVerbs {
             + (paths.count == 1 ? "; pass that path." : "; pass the path you mean."))
     }
 
-    func menuLookup(_ target: String, app: String?, frontPid: Int32? = nil, turn: Turn, context: MacOperationContext) async -> MenuLookup {
+    func menuLookup(_ target: String, turn: Turn, context: MacOperationContext) async -> MenuLookup {
         let said = target.trimmingCharacters(in: .whitespacesAndNewlines)
         let roleName = MacMenuBar.isPath(said) ? nil : Self.stripRoleWords(said)
         var body: [String: JSONValue] = ["find": .string(said)]
         if let roleName, roleName != Self.normalize(said), !roleName.isEmpty { body["role_name"] = .string(roleName) }
-        if let app { body["app"] = .string(app) }
-        if let frontPid { body["require_front_pid"] = .int(Int64(frontPid)) }
         let found: MacControlResult
         do { found = try await host.dispatch(action: "menu", body: body, turn: turn, context: context) } catch {
-            return MenuLookup(row: nil, failure: Self.unknownActionReply(error, operation: "reading the menus", app: app, readOnly: true))
+            return MenuLookup(row: nil, failure: Self.unknownActionReply(error, operation: "reading the menus", app: nil, readOnly: true))
         }
         let output = Self.object(found.output)
         guard found.ok else {
@@ -332,14 +342,21 @@ extension MacFourVerbs {
                 detail: Self.operationDetail(found)))
         }
         let hits = Self.array(output["found"]).map(Self.object)
+        let command = output["incomplete"] == .bool(true) ? nil : Self.command(named: said, among: hits, of: Self.int(output["found_count"]))
+        let rows = Self.array(output["paths"]).map(Self.object)
+        let offers = rows.compactMap { row -> Offer? in
+            guard row["opens_submenu"] != .bool(true), let path = Self.string(row["path"]), Self.isMenuPath(path) else { return nil }
+            return Offer(said: path + (row["enabled"] == .bool(false) ? " (menu, greyed out)" : " (menu)"),
+                         words: MacMenuBar.components(path).map(Self.normalize).joined(separator: " "))
+        }
         if hits.count > 1 {
             return MenuLookup(row: nil, candidates: hits.compactMap { row in
                 Self.string(row["path"]).map { path in
                     path + (Self.string(row["chord"]).map { " (key: \($0))" } ?? "")
                 }
-            }, ambiguous: true)
+            }, ambiguous: true, command: command, offers: offers)
         }
-        return MenuLookup(row: hits.first, near: hits.isEmpty ? Self.array(output["paths"]).compactMap { Self.string(Self.object($0)["path"]) } : [])
+        return MenuLookup(row: hits.first, near: hits.isEmpty ? rows.compactMap { Self.string($0["path"]) } : [], command: command, offers: offers)
     }
 
     static func isMenuPath(_ target: String) -> Bool {

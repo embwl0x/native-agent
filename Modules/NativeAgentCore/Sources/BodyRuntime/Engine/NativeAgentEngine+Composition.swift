@@ -54,7 +54,7 @@ extension NativeAgentEngine {
             CognitiveMaintenanceLoop(interval: NativeCognitionRuntime.substrateClockCadence, runtime: cognition),
             CognitiveReplayLoop(interval: NativeCognitionRuntime.substrateClockCadence, runtime: cognition),
             makeDeskNotifyLoop(dataRoot: dataRoot),
-            makeDelegationOutcomeLoop(dataRoot: dataRoot),
+            ReplyRecovery(dataRoot: dataRoot),
         ]
         var loops = runners.map(LoopRegistration.enabled)
         loops.append(makeTelegramPollLane(dataRoot: dataRoot))
@@ -73,23 +73,13 @@ extension NativeAgentEngine {
         let host = ports.backgroundWork
         return TurnContinuationRuntime(dataRoot: dataRoot, engine: self,
             telegramApprovalFiler: { ApprovalChatCards.runningTelegram(for: dataRoot) },
-            makeSender: { silent, notificationID, authorize in
-                host.makeCompletionSender(dataRoot: dataRoot, silentTelegram: silent,
-                    requestedResultDeliveryID: notificationID, authorizeTelegramReply: authorize)
+            makeSender: { silent, authorize in
+                host.makeCompletionSender(dataRoot: dataRoot, silentTelegram: silent, authorizeTelegramReply: authorize)
             })
     }
 }
 
-extension NativeAgentEngine {
-    public static func makeDelegationOutcomeLoop(
-        dataRoot: URL = PersistenceCore.defaultDataRoot(),
-        configRoot: URL? = nil
-    ) -> some EventDeadlineLoopRunner {
-        DelegationBackgroundWork(port: EngineBackgroundWorkPort()).makeDelegationOutcomeLoop(dataRoot: dataRoot, configRoot: configRoot)
-    }
-}
-
-extension EngineBackgroundWorkPort: DelegationBackgroundWorkPort {
+extension EngineBackgroundWorkPort {
     func reconcileReplyDeliveries(dataRoot: URL) async throws {
         var failures: [String] = []
         func run(_ owner: String, _ body: () async throws -> Void) async throws {
@@ -114,8 +104,6 @@ extension EngineBackgroundWorkPort: DelegationBackgroundWorkPort {
     func retryRequestedResults(dataRoot: URL) async throws {
         try await NativeAgentEngine.live.ports.backgroundWork.attention.retryRequestedResults(dataRoot: dataRoot)
     }
-
-    var agentSubject: String { NativeAgentEngine.live.ports.backgroundWork.agentSubject }
 
     func observeMotorActionState(_ model: MotorActionReadModel) async {
         await NativeAgentEngine.liveCognition?.observeMotorActionState(model)
@@ -147,9 +135,13 @@ extension NativeAgentEngine {
         DeskNotifyRunner(
             dataRoot: dataRoot,
             attention: NativeAgentEngine.live.ports.backgroundWork.attention,
-            propose: { input in
-                try await NativeAgentEngine.forRoot(dataRoot).withPartDoor(envelope: .native("background:desk_notify")) { door in
-                    switch await Parts(root: dataRoot).call(id: "desk-notify", input: input, invocation: door.invocation, as: DeskNotificationProposal.self) {
+            propose: { read in
+                let parts = Parts(root: dataRoot)
+                let id = "desk-notify"
+                let version = try parts.activeSeedFingerprint(id)
+                guard let input = version == nil ? read.input : read.pendingInput else { return nil }
+                return try await NativeAgentEngine.forRoot(dataRoot).withPartDoor(envelope: .native("background:desk_notify")) { door in
+                    switch await parts.call(id: id, input: input, requiredFingerprint: version, invocation: door.invocation, as: DeskNotificationProposal.self) {
                     case .success(let proposal): return proposal
                     case .failure(let error): throw error
                     }
@@ -188,7 +180,7 @@ extension NativeAgentEngine {
     }
 
     public static func cleanUpDiskHygiene(
-        dataRoot: URL = PersistenceCore.defaultDataRoot(), matterID: String? = nil
+        dataRoot: URL, matterID: String
     ) async throws -> String {
         try await MaintenanceBackgroundWork(port: EngineBackgroundWorkPort()).cleanUpDiskHygiene(dataRoot: dataRoot, matterID: matterID)
     }
@@ -196,7 +188,7 @@ extension NativeAgentEngine {
 
 extension EngineBackgroundWorkPort: MaintenanceBackgroundWorkPort {
     func diskStorageOwners(dataRoot: URL) -> [DiskStorageOwner] {
-        [TrustBackupPersistence.diskStorageOwner(dataRoot: dataRoot), ChatSessionRetention.diskStorageOwner,
+        [EarlierLives.diskStorageOwner(dataRoot: dataRoot), ChatSessionRetention.diskStorageOwner,
          ContextSQLiteStore.diskStorageOwner, ExperienceStore.diskStorageOwner(dataRoot: dataRoot)]
     }
 
@@ -222,17 +214,5 @@ extension EngineBackgroundWorkPort: MaintenanceBackgroundWorkPort {
             if owned { await doctor.finishRun(nil, failure: error is CancellationError ? nil : error.localizedDescription) }
             throw error
         }
-    }
-
-    func offDiskBackupParent() -> URL { TrustBackupPersistence.offDiskBackupParent() }
-
-    func offDiskCopies(in parent: URL) throws -> OffDiskCopyReading {
-        try TrustBackupPersistence.offDiskCopies(in: parent)
-    }
-
-    func createOffDiskBackup(reason: String, dataRoot: URL, parent: URL, now: Date) async throws -> URL {
-        try await TrustBackupPersistence.createOffDiskBackup(
-            reason: reason, dataRoot: dataRoot, parent: parent, now: now
-        )
     }
 }

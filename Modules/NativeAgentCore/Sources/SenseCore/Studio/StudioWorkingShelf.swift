@@ -110,12 +110,6 @@ public struct StudioWorkingShelf: Sendable {
         return try Self.decodeSlots(slots)
     }
 
-    private func entry(_ id: String, in entries: [StudioJournalEntry]) -> StudioJournalEntry? {
-        let matches = entries.filter { $0.id == id }
-        guard let first = matches.first, matches.allSatisfy({ $0 == first }) else { return nil }
-        return first
-    }
-
     struct Supersession {
         let amendments: [StudioAmendment]
         let correctedSentence: String
@@ -165,7 +159,7 @@ public struct StudioWorkingShelf: Sendable {
         let store = StudioStore(dataRoot: dataRoot)
         let entries = try await store.journalEntriesIncludingArchive()
         for slot in slots {
-            guard let entry = entry(slot.entryID, in: entries), let source = quoteSource(slot, entry: entry) else {
+            guard let entry = entries.first(where: { $0.id == slot.entryID }), let source = quoteSource(slot, entry: entry) else {
                 throw Refusal(message: """
                     Entry \(slot.entryID) is unavailable or selected_sentence is not one complete sentence verbatim in \(slot.quoteField). Fragments and \
                     multiple sentences are not accepted. Choose a shorter existing sentence rather than clipping or rewriting it. The shelf is unchanged.
@@ -207,65 +201,58 @@ public struct StudioWorkingShelf: Sendable {
             canonicalLocator: path.standardizedFileURL.path, reason: "studio_working_shelf_replaced"))
     }
 
-    @concurrent public func read(availability: @Sendable (String) async -> String) async throws -> JSONValue {
+    @concurrent package func read(availability: @Sendable (String) async -> String) async throws -> ShelfReading {
         let slots = try selections()
-        guard !slots.isEmpty else { return .object(["status": .string("ok"), "slots": .array([])]) }
+        guard !slots.isEmpty else { return ShelfReading(slots: []) }
         let store = StudioStore(dataRoot: dataRoot)
         let entries = try await store.journalEntriesIncludingArchive()
-        var cards: [JSONValue] = []
+        var cards: [ShelfSlot] = []
         for slot in slots {
-            guard let entry = entry(slot.entryID, in: entries) else {
-                cards.append(.object(["entry_id": .string(slot.entryID), "entry_availability": .string("entry unavailable")]))
+            guard let entry = entries.first(where: { $0.id == slot.entryID }) else {
+                cards.append(ShelfSlot(entryID: slot.entryID, entryAvailability: "entry unavailable"))
                 continue
             }
             guard let source = quoteSource(slot, entry: entry) else {
-                cards.append(.object(["entry_id": .string(slot.entryID), "entry_availability": .string("selected sentence unavailable"),
-                    "corrections_unreadable": .bool(entry.correctionsUnreadable)]))
+                cards.append(ShelfSlot(entryID: slot.entryID, entryAvailability: "selected sentence unavailable",
+                    correctionsUnreadable: entry.correctionsUnreadable ? true : nil))
                 continue
             }
-            var refs: [JSONValue] = []
+            var refs: [ShelfWork] = []
             var seen = Set<String>()
             for ref in entry.artifactRefs where seen.insert(ref).inserted {
-                refs.append(.object(["ref": .string(ref), "source": .string("entry"), "availability": .string(await availability(ref))]))
+                refs.append(ShelfWork(ref: ref, source: "entry", availability: await availability(ref)))
             }
             var consultUnavailable = false
             if entry.origin.kind == .consult, let id = entry.origin.ref {
                 if let consult = try? await store.readConsult(id: id), !consult.descriptionOnly {
                     for ref in consult.artifactRefs where seen.insert(ref).inserted {
-                        refs.append(.object(["ref": .string(ref), "source": .string("consult"), "availability": .string(await availability(ref))]))
+                        refs.append(ShelfWork(ref: ref, source: "consult", availability: await availability(ref)))
                     }
                 } else { consultUnavailable = true }
             }
-            guard case .object(var card) = slot.json else { continue }
-            card["entry_availability"] = .string("available")
-            if case .amendment(let amendment) = source {
-                card["selected_sentence_amendment"] = amendment.toJSON()
-            }
+            var card = ShelfSlot(entryID: slot.entryID, title: slot.title, selectedSentence: slot.sentence, quoteField: slot.quoteField,
+                limitation: slot.limitation, entryAvailability: "available")
+            if case .amendment(let amendment) = source { card.selectedSentenceAmendment = amendment }
             if case .original(let superseded?) = source {
                 let amendment = superseded.first
-                card["selected_sentence_status"] = .string("superseded")
-                card["selected_sentence_as_corrected"] = .string(superseded.correctedSentence)
-                card["correction"] = .string(amendment.correction)
-                card["corrected_on"] = .string(amendment.amendedOn)
-                card["correction_reason"] = .string(amendment.reason)
+                card.selectedSentenceStatus = "superseded"
+                card.selectedSentenceAsCorrected = superseded.correctedSentence
+                card.correction = amendment.correction
+                card.correctedOn = amendment.amendedOn
+                card.correctionReason = amendment.reason
             } else if !entry.amendments.isEmpty {
-                if !entry.correctionsUnreadable { card["selected_sentence_status"] = .string("current") }
-                if let corrected = entry.responseAsCorrected {
-                    card["entry_response_as_corrected"] = .string(corrected)
-                }
+                if !entry.correctionsUnreadable { card.selectedSentenceStatus = "current" }
+                card.entryResponseAsCorrected = entry.responseAsCorrected
             }
-            card["corrections_unreadable"] = .bool(entry.correctionsUnreadable)
             if entry.correctionsUnreadable {
-                if card["selected_sentence_status"] == nil {
-                    card["selected_sentence_status"] = .string("corrections unreadable")
-                }
-                card["corrections_note"] = .string(
-                    "journal/amendments.jsonl is damaged — this sentence may already have been corrected")
+                card.correctionsUnreadable = true
+                card.selectedSentenceStatus = card.selectedSentenceStatus ?? "corrections unreadable"
+                card.correctionsNote = "journal/amendments.jsonl is damaged — this sentence may already have been corrected"
             }
-            card["work_refs"] = .array(refs)
-            if consultUnavailable { card["consult_availability"] = .string("unavailable") }
-            cards.append(.object(card))
+            card.workRefs = refs
+            if consultUnavailable { card.consultAvailability = "unavailable" }
+            cards.append(card)
         }
-        return .object(["status": .string("ok"), "slots": .array(cards)])
+        return ShelfReading(slots: cards)
     }
 }

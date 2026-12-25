@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import NativeAgentShared
 import NativeAgentCore
-// Blueprint: | `InstallPaths.swift` | Install-owned ports, bridge paths and Chrome relay identity. |
+// Blueprint: | `InstallPaths.swift` | Install-owned ports, bridge paths and Chrome relay identity, and whether this copy runs from a disk image or a temporary place. |
 
 public struct InstallPaths: Sendable {
     public static let privateBundleIdentifier = "com.example.nativeagent.mac"
@@ -29,7 +29,6 @@ public struct InstallPaths: Sendable {
     }
     public var bridgeConfigRelativePath: String { usesPrimaryPaths ? ".config" : ".config/" + bundleIdentifier }
     public var bridgeConfigRoot: URL { home.appendingPathComponent(bridgeConfigRelativePath, isDirectory: true) }
-    public var claudeWorklog: URL { home.appendingPathComponent(".claude/state/claude-worklog.jsonl") }
     public var chromeSocket: URL {
         home.appendingPathComponent(".config/" + bundleIdentifier + "/chrome.sock")
     }
@@ -114,6 +113,10 @@ public struct InstallPaths: Sendable {
         let userApplications = URL(fileURLWithPath: homeDirectory, isDirectory: true)
             .appendingPathComponent("Applications", isDirectory: true).standardizedFileURL.path
         return ["/Applications", userApplications].contains { NativeAgentWorkspaceRoot.relativePath(path, under: $0)?.isEmpty == false }
+    }
+
+    public static func isPassing(bundle: URL) -> Bool {
+        bundle.path.contains("/AppTranslocation/") || (try? bundle.resourceValues(forKeys: [.volumeIsReadOnlyKey]))?.volumeIsReadOnly == true
     }
 
     public enum PublicReleaseDataRootPreparationResult: Sendable {

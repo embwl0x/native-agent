@@ -11,6 +11,12 @@ import DeskCore
 public final class MacApplications: Sendable {
     public init() {}
 
+    package static var defaultBrowser: String? {
+        guard let web = URL(string: "https://example.invalid"),
+              let app = NSWorkspace.shared.urlForApplication(toOpen: web) else { return nil }
+        return app.deletingPathExtension().lastPathComponent
+    }
+
     public func focusApp(named name: String, context: MacOperationContext) async throws -> AppControlRunResult {
         let query = normalizedAppQuery(name)
         guard !query.isEmpty else { throw MacControlError.missingField("app") }
@@ -60,14 +66,14 @@ public final class MacApplications: Sendable {
         if let running, !front {
             return runResult(requested: query, app: running, launched: false, activated: false, terminated: false)
         }
-        let held = try await openApplication(at: url, pid: running?.processIdentifier, activates: front, context: context)
+        let held = try await openApplication(at: url, pid: running?.pid, activates: front, context: context)
         let app = held.value
         let frontmost = NSWorkspace.shared.frontmostApplication
-        let activated = front && frontmost?.processIdentifier == app.processIdentifier
+        let activated = front && frontmost?.pid == app.pid
         if front && !activated {
             throw ToolFailureError("""
                 Workspace opened \(url.path), but the frontmost app is \
-                \(frontmost?.localizedName ?? "none") (pid: \(frontmost?.processIdentifier ?? 0)), not \(query) (pid: \(app.processIdentifier)).
+                \(frontmost?.localizedName ?? "none") (pid: \(frontmost?.pid ?? 0)), not \(query) (pid: \(app.pid)).
                 """,
                 effects: .occurred, owner: "macOS application activation", tap: "Dock > \(app.localizedName ?? query)")
         }
@@ -80,15 +86,14 @@ public final class MacApplications: Sendable {
     @MainActor
     static func activate(_ app: NSRunningApplication, context: MacOperationContext) async throws -> [String: JSONValue] {
         try Task.checkCancellation()
-        let held = try await MacBodyNerve.holding(pid: app.processIdentifier, context: context, expect: .activateOrRaise,
-                                                restorationRequested: context.restoring == nil ? nil : { _ in true }) {
+        let held = try await MacBodyNerve.holding(pid: app.pid, context: context, expect: .activateOrRaise) {
             guard context.driver?.allowsForeground(context: context) == true else {
                 throw MacControlError.appControlFailed(MacAttentionSessionStore.driverRefusal(context: context))
             }
             guard app.activate() else {
-                throw MacControlError.appControlFailed("macOS refused activation for pid \(app.processIdentifier).")
+                throw MacControlError.appControlFailed("macOS refused activation for pid \(app.pid).")
             }
-            if context.restoring == nil { try await observeActivation(of: app.processIdentifier) }
+            try await observeActivation(of: app.pid)
         }
         return held.receipt
     }
@@ -104,7 +109,7 @@ public final class MacApplications: Sendable {
             guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
                 throw MacControlError.appControlFailed("The app exited while waiting for macOS to activate pid \(pid).")
             }
-            return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            return NSWorkspace.shared.frontmostApplication?.pid == pid
         }
         try Task.checkCancellation()
         if case .failed(let error) = end { throw error }
@@ -115,7 +120,7 @@ public final class MacApplications: Sendable {
     ) -> [NSObjectProtocol] {
         [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didTerminateApplicationNotification].map { name in
             center.addObserver(forName: name, object: nil, queue: nil) { notification in
-                if (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == pid {
+                if (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.pid == pid {
                     collector.signal()
                 }
             }
@@ -141,7 +146,7 @@ public final class MacApplications: Sendable {
             throw MacControlError.appControlFailed("app_not_running_or_not_found: \(query)")
         }
         let identities = Set(running.map {
-            $0.bundleURL?.standardizedFileURL.path ?? $0.bundleIdentifier ?? "pid:\($0.processIdentifier)"
+            $0.bundleURL?.standardizedFileURL.path ?? $0.bundleIdentifier ?? "pid:\($0.pid)"
         })
         guard identities.count == 1 else {
             throw MacControlError.appControlFailed("app_query_ambiguous: use an exact app name or bundle identifier")
@@ -165,7 +170,7 @@ public final class MacApplications: Sendable {
         let collector = MacAXEffectCollector()
         let signals = MacWaitSignals(collector: collector)
         let center = NSWorkspace.shared.notificationCenter
-        let pid = app.processIdentifier
+        let pid = app.pid
         let observer = terminationObservation(pid: pid, center: center, collector: collector)
         defer { center.removeObserver(observer); signals.stop() }
         if app.isTerminated { return }
@@ -192,7 +197,7 @@ public final class MacApplications: Sendable {
         pid: Int32, center: NotificationCenter, collector: MacAXEffectCollector
     ) -> NSObjectProtocol {
         center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: nil) { notification in
-            if (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier == pid {
+            if (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.pid == pid {
                 collector.record(MacAXEffectNotification(kind: notification.name.rawValue, at: Date()))
             }
         }
@@ -224,9 +229,9 @@ public final class MacApplications: Sendable {
                     owner: "macOS Launch Services", tap: "Finder > \(url.path) > Open", status: .timeout)
             }
             if let app = reply.app, reply.error == nil {
-                context.driver?.noteDelivered(to: app.processIdentifier)
+                context.driver?.noteDelivered(to: app.pid)
                 if activates && !Task.isCancelled {
-                    do { try await observeActivation(of: app.processIdentifier) }
+                    do { try await observeActivation(of: app.pid) }
                     catch is CancellationError {}
                 }
                 return app
@@ -244,11 +249,11 @@ public final class MacApplications: Sendable {
     private static func runningApp(matching query: String, indexedURL: Result<URL?, Error>) throws -> NSRunningApplication? {
         let running = try runningApplications(matching: query, indexedURL: indexedURL)
         let identities = Set(running.map {
-            $0.bundleURL?.standardizedFileURL.path ?? $0.bundleIdentifier ?? "pid:\($0.processIdentifier)"
+            $0.bundleURL?.standardizedFileURL.path ?? $0.bundleIdentifier ?? "pid:\($0.pid)"
         })
         guard identities.count <= 1 else {
             let candidates = running.map { """
-                \($0.localizedName ?? "unnamed") [\($0.bundleIdentifier ?? "no bundle id")] \($0.bundleURL?.path ?? "pid:\($0.processIdentifier)")
+                \($0.localizedName ?? "unnamed") [\($0.bundleIdentifier ?? "no bundle id")] \($0.bundleURL?.path ?? "pid:\($0.pid)")
                 """ }.sorted().joined(separator: "; ")
             throw ToolFailureError("app_query_ambiguous: \(query) matches \(candidates). Choose an exact app name, bundle identifier or .app path.",
                 argumentPath: "name", accepted: candidates, effects: .none)
@@ -302,6 +307,10 @@ public final class MacApplications: Sendable {
         try installedApplicationURL(named: query, apps: { try MacAppIndex.shared.apps() })
     }
 
+    static func versionURL(named query: String) throws -> URL? {
+        try installedApplicationURL(named: query, apps: { try MacAppIndex.shared.apps(checkingName: query) })
+    }
+
     @concurrent private static func indexedApplicationURL(named query: String, context: MacOperationContext) async -> Result<URL?, Error> {
         let runningExactly = await MainActor.run {
             NSWorkspace.shared.runningApplications.contains {
@@ -311,6 +320,10 @@ public final class MacApplications: Sendable {
             }
         }
         if runningExactly { return .success(nil) }
+        return await installedApplicationURL(named: query, context: context)
+    }
+
+    @concurrent static func installedApplicationURL(named query: String, context: MacOperationContext) async -> Result<URL?, Error> {
         do {
             if let url = explicitApplicationURL(named: query) { return .success(url) }
             let apps = try await MacAppIndex.shared.apps(context: context)
@@ -390,7 +403,7 @@ public final class MacApplications: Sendable {
             requestedName: requested,
             matchedName: name,
             bundleIdentifier: bundleIdentifier,
-            processIdentifier: app.processIdentifier,
+            processIdentifier: app.pid,
             launched: launched,
             activated: activated,
             terminated: terminated

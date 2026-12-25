@@ -1,10 +1,11 @@
 import SwiftUI
-// Blueprint: | `FaceCanvasView.swift` | A canvas block drawn with SwiftUI Canvas, scaled down only to fit its width, never for its height, on its section's leading edge (one with a stretch line widened to the room it is given instead of sitting short of it), its texts with lines broken into the room they take, gliding to each new packet (the whole scene redrawn each frame of the glide), then drawn in its scene's runs one over another: a still run drawn once for its scene, size and look, a moving run redrawn on a timeline that runs only while something moves and the block is seen (its window shown and uncovered, its page shown, and the block scrolled into view), outside a glide a moving text's width fit found once for its scene and size and found again when the scene, size, Bold Text or text size changes, read as one element with each paragraph its own element in full, drawn under Increase Contrast with its words whole and nothing fainter than a quarter, settled at once when Reduce Motion comes on mid-glide, its asking items tap targets over it that follow its motion on the same timeline schedule as its moving runs, its images' stills held while it shows and handed to the painter as they load, fail or arrive, and the door's inks and quiet ink handed to the painter |
+// Blueprint: | `FaceCanvasView.swift` | A canvas block drawn with SwiftUI Canvas, scaled down only to fit its width, never for its height, on its section's leading edge (one with a stretch line widened to the room it is given instead of sitting short of it), its texts with lines broken into the room they take: one `FaceCanvasScene` per version, matched to the marks on screen when it came, drawn in its runs one over another; a still run is drawn once for its version and look and not again by a glide, a hover or a drag elsewhere, a live run on a timeline that runs only while something in it glides or moves and the block is seen (its window shown and uncovered, its page shown, and the block scrolled into view), off the main thread, and the scene is split again once the glide is over, so what only glided is still; everything not about the name pointed at recedes when the drawing has that name; read in full in group order through FaceCanvasReading, drawn under Increase Contrast with its words whole and nothing fainter than a quarter, settled at once when Reduce Motion comes on mid-glide, touched through `FaceCanvasTouch` over the same scene when a mark means something, its images' stills held while it shows and handed to the painter as they load, fail or arrive, and the door's inks and quiet ink handed to the painter |
 
 struct FaceCanvasView: View {
     let canvas: PartFace.Canvas
-    let ask: ((PartFace.Call) -> Void)?
-    let asking: Bool
+    var ask: ((PartFace.Call) -> Void)? = nil
+    var asking = false
+    var controls: FaceCanvasControls? = nil
     @Environment(\.faceStyle) private var style
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorSchemeContrast) private var contrast
@@ -12,65 +13,66 @@ struct FaceCanvasView: View {
     @Environment(\.legibilityWeight) private var legibilityWeight
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.facePageStage) private var pageStage
+    @Environment(FaceAttention.self) private var attention: FaceAttention?
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    #if os(iOS)
+    @Environment(\.drawingQuestion) private var drawingQuestion
+    @Environment(\.drawingAttachment) private var drawingAttachment
+    #endif
     private var pageShown: Bool { pageStage.shown }
-    @State private var glide: FaceCanvasScene.Glide
+    @State private var scene: FaceCanvasScene?
     @State private var gliding = false
     @State private var room: Double = 0
     @State private var windowShown = true
     @State private var inView = true
-    @State private var fits = FaceCanvasPainter.Fits()
-
-    init(canvas: PartFace.Canvas, ask: ((PartFace.Call) -> Void)? = nil, asking: Bool = false) {
-        self.canvas = canvas
-        self.ask = ask
-        self.asking = asking
-        _glide = State(initialValue: .held(canvas.flowed { FaceCanvasText.wrap($0).map { ($0.lines, $0.pitch) } }.shown))
-    }
+    @State private var hand = FaceCanvasHand()
 
     var body: some View {
-        let drawn = laid(canvas)
-        let seen = canvas.flat.compactMap(\.seen)
-        let stills = FaceSourceStills.shared.states(seen)
+        let scene = self.scene ?? FaceCanvasScene(laid(canvas), original: canvas)
+        let seen = scene.seen
+        let look = self.look(scene, FaceSourceStills.shared.states(seen))
         let watched = windowShown && inView && pageShown
-        let stirs = watched && !reduceMotion && canvas.moves
-        Fit(width: CGFloat(drawn.width), height: CGFloat(drawn.height)) {
-            ZStack(alignment: .topLeading) {
-                Color.clear
-                if gliding {
-                    moving(nil, drawn, stills, ticks: watched)
-                } else {
-                    ForEach(Array(FaceCanvasScene.runs(FaceCanvasScene.marks(glide.to)).enumerated()), id: \.offset) { _, run in
-                        if run.moves {
-                            moving(run.marks, drawn, stills, ticks: stirs)
-                        } else {
-                            Canvas { context, size in
-                                painter(size, drawn, 0, stills).paint(run.marks, in: context)
-                            }
-                        }
+        let held = hand.standing.flatMap { scene.grips[$0.control] }
+        VStack(alignment: .leading, spacing: NativeAgentSpacing.sm) {
+            Fit(width: CGFloat(scene.width), height: CGFloat(scene.height)) {
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    ForEach(Array(scene.runs.enumerated()), id: \.offset) { index, run in
+                        let glides = run.glides && gliding
+                        FaceCanvasRun(scene: scene, index: index, look: look, standing: standing(over: run), glides: glides,
+                                      ticks: watched && !reduceMotion && (glides || run.moves)) { if gliding { settle() } }
+                            .equatable()
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityElement()
+                .accessibilityLabel(Text(scene.spoken))
+                .accessibilityAddTraits(.isImage)
+                .accessibilityHidden(reads)
+                .overlay {
+                    if scene.touched {
+                        FaceCanvasTouch(scene: scene, hand: hand, still: reduceMotion,
+                                        stirs: watched && !reduceMotion && (gliding || scene.runs.contains(where: \.moves)), ask: ask, asking: asking, controls: controls)
                     }
                 }
             }
-            .accessibilityElement()
-            .accessibilityLabel(Text(spoken))
-            .accessibilityAddTraits(.isImage)
-            .background {
-                ForEach(Array(canvas.flat.filter(\.paragraph).enumerated()), id: \.offset) { _, item in
-                    Color.clear.accessibilityElement().accessibilityLabel(Text(item.words.joined(separator: ", ")))
-                }
-            }
-            .overlay {
-                if let ask, canvas.asking {
-                    TimelineView(schedule(ticks: stirs)) { timeline in
-                        FaceCanvasAsks(canvas: drawn, ask: ask, asking: asking, time: timeline.date.timeIntervalSinceReferenceDate, still: reduceMotion)
-                    }
-                }
+            if reads, scene.readable {
+                FaceCanvasReading(scene: scene)
+            } else {
+                #if os(iOS)
+                if let name = attention?.canvasSelection, scene.names.contains(name) { FaceCanvasAsk(name: name) }
+                #endif
             }
         }
+        .environment(\.canvasQuestion, question(scene))
         #if os(macOS)
         .background(FaceWindowWatch(shown: $windowShown))
         #endif
         .onScrollVisibilityChange(threshold: 0.01) { inView = $0 }
-        .onAppear { FaceSourceStills.shared.hold(seen) }
+        .onAppear {
+            if self.scene == nil { self.scene = scene }
+            FaceSourceStills.shared.hold(seen)
+        }
         .onDisappear { FaceSourceStills.shared.release(seen) }
         .onChange(of: seen) { old, new in
             FaceSourceStills.shared.hold(new)
@@ -78,59 +80,66 @@ struct FaceCanvasView: View {
         }
         .onGeometryChange(for: Double.self) { Double($0.size.width) } action: { room = $0 }
         .onChange(of: canvas) { _, new in
-            fits.shown = [:]
             let now = Date()
-            let shown = laid(new).shown
-            glide = reduceMotion ? .held(shown)
-                : FaceCanvasScene.Glide(from: FaceCanvasScene.snapshot(glide.marks(at: now)), to: shown, start: now)
-            gliding = !reduceMotion
+            let next = reduceMotion ? FaceCanvasScene(laid(new), original: new)
+                : FaceCanvasScene(laid(new), original: new, after: FaceCanvasScene.snapshot(scene.marks(at: now, hand.standing)), at: now)
+            self.scene = next
+            gliding = next.glides
         }
-        .onChange(of: reduceMotion) {
-            if reduceMotion {
-                glide = .held(laid(canvas).shown)
-                gliding = false
-            }
+        .onChange(of: reduceMotion) { if reduceMotion { settle() } }
+        .onChange(of: legibilityWeight) { settle() }
+        .onChange(of: dynamicTypeSize) { settle() }
+        .onChange(of: room) { old, new in
+            if canvas.stretch != nil || canvas.containsItem(where: \.paragraph) || min(old, canvas.width) != min(new, canvas.width) { settle() }
         }
-        .onChange(of: legibilityWeight) { fits.shown = [:] }
-        .onChange(of: dynamicTypeSize) { fits.shown = [:] }
-        .onChange(of: room) {
-            fits.shown = [:]
-            if canvas.stretch != nil || canvas.flat.contains(where: \.paragraph) { glide = .held(laid(canvas).shown) }
-        }
+        .onChange(of: held) { hand.drawn($0, $1) }
+        .onChange(of: held.flatMap { controls?.writes($0) } == true) { _, writing in if !writing { hand.answered(held, controls) } }
         .padding(style.insets)
         .accessibilityElement(children: .contain)
     }
 
-    private func moving(_ marks: [FaceCanvasScene.Mark]?, _ drawn: PartFace.Canvas, _ stills: [String: FaceSourceStills.State],
-                        ticks: Bool) -> some View {
-        TimelineView(schedule(ticks: ticks)) { timeline in
-            Canvas { context, size in
-                painter(size, drawn, timeline.date.timeIntervalSinceReferenceDate, stills, fits: marks == nil ? nil : fits)
-                    .paint(marks ?? glide.marks(at: timeline.date), in: context)
-            }
-            .onChange(of: timeline.date) { _, now in
-                if gliding, glide.done(at: now) { gliding = false }
-            }
-        }
+    private func standing(over run: FaceCanvasScene.Run) -> FaceCanvasScene.Standing? {
+        hand.standing.flatMap { held in run.nodes.contains { $0.controls.contains(held.control) } ? held : nil }
     }
 
-    private func schedule(ticks: Bool) -> AnimationTimelineSchedule {
-        .animation(minimumInterval: gliding ? nil : 1.0 / 30, paused: !ticks)
+    private func settle() {
+        scene = FaceCanvasScene(laid(canvas), original: canvas)
+        gliding = false
     }
 
-    private func painter(_ size: CGSize, _ drawn: PartFace.Canvas, _ time: Double, _ stills: [String: FaceSourceStills.State],
-                         fits: FaceCanvasPainter.Fits? = nil) -> FaceCanvasPainter {
-        FaceCanvasPainter(scale: Double(size.width) / drawn.width, time: time, still: reduceMotion, contrast: contrast == .increased,
-                          stills: stills, quiet: quiet, fits: fits, inks: style.inks)
+    private func look(_ scene: FaceCanvasScene, _ stills: [String: FaceSourceStills.State]) -> FaceCanvasRun.Look {
+        FaceCanvasRun.Look(still: reduceMotion, contrast: contrast == .increased, stills: stills, quiet: quiet, inks: style.inks,
+                           name: attention?.name.flatMap { scene.names.contains($0) ? $0 : nil }, bold: legibilityWeight == .bold)
     }
 
     private func laid(_ given: PartFace.Canvas) -> PartFace.Canvas {
-        given.widened(to: room).flowed { FaceCanvasText.wrap($0).map { ($0.lines, $0.pitch) } }
+        let sized = FaceCanvasText.sized(given.widened(to: room), across: room)
+        guard sized.containsItem(where: \.paragraph) else { return sized }
+        return sized.flowed { FaceCanvasText.wrap($0).map { ($0.lines, $0.pitch) } }
     }
 
-    private var spoken: String {
-        let words = canvas.flat.filter { !$0.paragraph }.flatMap(\.words)
-        return words.isEmpty ? "Drawing" : PartFace.oneLine(words.joined(separator: ", "), limit: 400)
+    private var reads: Bool { voiceOver || dynamicTypeSize.isAccessibilitySize }
+
+    private func question(_ scene: FaceCanvasScene) -> FaceCanvasQuestion? {
+        guard let attention, !scene.names.isEmpty else { return nil }
+        let showing = attention.showing
+        #if os(macOS)
+        guard let place = attention.speaks?(), showing != nil || PageFaceKey.paneParts(place.page) == nil else { return nil }
+        let held = place.hand.thing
+        let attached = held?.kind == .view && held?.page == place.page && held?.point == nil && held?.drawingShowing == showing ? held?.words : nil
+        return FaceCanvasQuestion(attached: attached) { name in
+            guard self.scene?.names.contains(name) == true, attention.showing == showing,
+                  let now = attention.speaks?(), now.hand === place.hand, now.page == place.page else { return }
+            attention.attach(name, to: place)
+        }
+        #else
+        guard let drawingQuestion else { return nil }
+        return FaceCanvasQuestion(attached: drawingAttachment?.words) { name in
+            guard self.scene?.names.contains(name) == true, attention.showing == showing else { return }
+            attention.explore(name)
+            drawingQuestion(name)
+        }
+        #endif
     }
 
     private struct Fit: Layout {

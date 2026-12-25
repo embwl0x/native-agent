@@ -47,7 +47,10 @@ extension TurnRunner {
         var held = turn
         held.rows.replacementAssistantMessageID = replacementAssistantMessageID
         held.replyStreamRendersCards = consumerRendersInlineCards
-        if let onScreenPreview { held.screenPreview = onScreenPreview }
+        if let onScreenPreview {
+            held.screenPreview = onScreenPreview
+            held.stepSights = StepSights(dataRoot: dataRoot)
+        }
         held.replyRow = replyRowID.flatMap { row in
             sessionId.map { TurnTraceContext.ReplyRow(turnId: held.id, sessionId: $0, messageId: row) }
         }

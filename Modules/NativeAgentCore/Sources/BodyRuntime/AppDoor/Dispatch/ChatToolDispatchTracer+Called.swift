@@ -8,7 +8,8 @@ import SenseCore
 extension ChatToolDispatchTracer {
     static func called(turn: Turn, tool: String, input: [String: JSONValue], payload: [String: JSONValue], dataRoot: URL) -> JSONValue? {
         guard tool == "app", turn.doorPreview == nil, !isPreview(tool: tool, input: input), input["actions"] ?? .null == .null, input["script"] ?? .null == .null,
-              let deed = TurnTracePersistLane.Deed(turn: turn.id, fields: payload), deed.succeeded, !deed.wrapper,
+              let deed = TurnTracePersistLane.Deed(turn: turn.id,
+                  fields: payload.filter { $0.key != "automaticOrigin" || $0.value != .string(WorkLooks.origin) }), deed.succeeded, !deed.wrapper,
               let id = payload["receipt"]?.objectValue?["action"]?.stringValue,
               let action = try? AppActions.action(id, dataRoot: dataRoot, turn: turn), action.id == id,
               action.secretArgs.isEmpty, !action.capabilities.contains(.credentialWrite) else { return nil }

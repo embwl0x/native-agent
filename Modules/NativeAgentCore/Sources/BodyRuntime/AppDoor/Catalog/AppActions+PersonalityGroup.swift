@@ -12,14 +12,14 @@ import MindCore
 extension AppActions {
     static func personalityGroup() throws -> [AppAction] {
         try [
-        .fold("get_persona_doc", "personality", read: true),
-        .fold("persona_read", "personality", read: true, resultSchema: personaReadResultSchema),
+        .fold("get_persona_doc", "personality", ways: DoorActionArguments.Way.each("doc", "kind"), read: true),
+        .fold("persona_read", "personality", read: true),
         .fold("persona_write", "personality"),
         .fold("persona_append_section", "personality"),
         .fold("persona_rest", "personality"),
         .fold("studio_journal", "personality"),
         .fold("studio_journal_amend", "personality"),
-        .fold("studio_recall", "personality", "Read what's already in the Studio creative notebook and journal", read: true),
+        .fold("studio_recall", "personality", read: true),
         .fold("studio_consult", "personality"),
         .fold("studio_consult_read", "personality", read: true),
         .fold("studio_shelf_read", "personality", read: true),

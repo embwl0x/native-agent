@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `MacVisionTextRedaction.swift` | `VisionTextRedaction`, `VisionRedactedText`: Shared OCR caption/proximity and overlap redaction |
+// Blueprint: | `MacVisionTextRedaction.swift` | `VisionTextRedaction`, `VisionRedactedText`: Recognized text goes through the one caption decision with its own boxes; what overlaps a secret goes with it |
 
 public struct VisionRedactedText: Sendable, Equatable {
     public let raw: String
@@ -19,48 +19,23 @@ public struct VisionRedactedText: Sendable, Equatable {
 }
 
 public enum VisionTextRedaction {
-    private static let maxCaptionChars = 32
-    private static let proximityFraction = 0.25
-    private static let proximityFloorPixels = 120.0
-
-    public static func isCaption(
-        _ caption: VisionRect,
-        forValueAt value: VisionRect,
-        proximity: Double
-    ) -> Bool {
-        guard caption != value else { return false }
-        return MacScreenViewTextRedaction.labelDistance(
-            MacAXFrame(x: caption.x, y: caption.y, w: caption.w, h: caption.h),
-            forValueAt: MacAXFrame(x: value.x, y: value.y, w: value.w, h: value.h),
-            proximity: proximity
-        ) != nil
-    }
-
-    public static func redact(
-        boxes: [VisionTextBox],
-        imageSize: VisionSize,
-        valueChars: Int = 120
-    ) -> [VisionRedactedText] {
-        let proximity = max(
-            proximityFloorPixels,
-            max(imageSize.width, imageSize.height) * proximityFraction
-        )
-        let captions = boxes.filter { $0.text.count <= maxCaptionChars }
-
-        var redacted = boxes.map { box in
-            var json = MacScreenViewTextRedaction.redactedLegendString(
-                box.text,
-                valueChars: valueChars
-            )
-            for caption in captions where isCaption(
-                caption.rect, forValueAt: box.rect, proximity: proximity
-            ) {
-                guard case .string = json else { break }
-                json = MacScreenViewTextRedaction.redactedLegendString(
-                    box.text, valueChars: valueChars, under: caption.text
-                )
+    public static func redact(boxes: [VisionTextBox], valueChars: Int = 120) -> [VisionRedactedText] {
+        let shared = boxes.map { box in
+            MacScreenViewTextRedaction.CaptionBox(
+                frame: MacAXFrame(x: box.rect.x, y: box.rect.y, w: box.rect.w, h: box.rect.h), text: box.text)
+        }
+        var named = Array(repeating: MacScreenViewTextRedaction.CaptionKinds.none, count: boxes.count)
+        for (caption, box) in shared.enumerated() {
+            let kinds = MacScreenViewTextRedaction.CaptionKinds(caption: box.text)
+            guard kinds.any else { continue }
+            let others = shared.indices.filter { $0 != caption }
+            for (index, names) in MacScreenViewTextRedaction.captionNames(kinds, at: box.frame, among: others.map { shared[$0] }) {
+                named[others[index]] = names.merged(with: named[others[index]])
             }
-            return VisionRedactedText(raw: box.text, json: json)
+        }
+        var redacted = zip(boxes, named).map { box, caption in
+            VisionRedactedText(raw: box.text, json: MacScreenViewTextRedaction.redactedLegendString(
+                box.text, valueChars: valueChars, caption: caption))
         }
         var pending = redacted.indices.filter { redacted[$0].secret }
         while let secretIndex = pending.popLast() {

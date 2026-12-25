@@ -1,6 +1,5 @@
 import Foundation
 import NativeAgentShared
-import PersistenceCore
 // Blueprint: | `TurnSummaryComputer.swift` | Content-free phone summary metrics, projection and transport budgets |
 
 public enum TurnSummaryComputer {
@@ -9,38 +8,36 @@ public enum TurnSummaryComputer {
 
     public static let maxBytes = 256 * 1024
 
-    public static let allowedKinds: Set<String> = [
-        "assembly.stage", "stream.tick", "llm.call",
-        "tool.dispatch", "file.touch", "thinking.delta", "memory.commit",
-    ]
-    public static let otherKindBucket = "other"
+    enum Kind: String, Sendable {
+        case assemblyStage = "assembly.stage", streamTick = "stream.tick", llmCall = "llm.call", toolDispatch = "tool.dispatch",
+             fileTouch = "file.touch", memoryCommit = "memory.commit", other
+
+        init(_ kind: String) { self = Self(rawValue: kind) ?? .other }
+    }
 
     public static let maxIdentityFieldLength = 120
 
-    public static func compute(from groups: [TurnTraceGroup]) throws -> Data {
+    static func compute(from turns: [TurnMarks]) throws -> Data {
         let encoder = makeEncoder()
-        let totalTurnsSeen = groups.count
+        let totalTurnsSeen = turns.count
 
         func capped(_ s: String?) -> String? {
             guard let s else { return nil }
             return s.count > maxIdentityFieldLength ? String(s.prefix(maxIdentityFieldLength)) : s
         }
 
-        let all: [TurnSummaryRecord] = groups.prefix(maxTurns).map { group in
-            let (tokens, ttft) = llmSummary(group.events)
+        let all: [TurnSummaryRecord] = turns.prefix(maxTurns).map { turn in
+            let (tokens, ttft) = llmSummary(turn.marks)
             var kinds: [String: Int] = [:]
-            for event in group.events {
-                let key = allowedKinds.contains(event.kind) ? event.kind : otherKindBucket
-                kinds[key, default: 0] += 1
-            }
+            for mark in turn.marks { kinds[mark.kind.rawValue, default: 0] += 1 }
             return TurnSummaryRecord(
-                id: capped(group.id) ?? group.id,
-                surface: capped(group.surface),
-                sessionId: capped(group.sessionId),
-                startedAt: group.startedAt,
-                lastAt: group.lastAt,
-                eventCount: group.eventCount,
-                wallMs: group.wallMs,
+                id: capped(turn.id) ?? turn.id,
+                surface: capped(turn.surface),
+                sessionId: capped(turn.sessionId),
+                startedAt: turn.startedAt,
+                lastAt: turn.lastAt,
+                eventCount: turn.marks.count,
+                wallMs: max(0, Int(turn.lastAt.timeIntervalSince(turn.startedAt) * 1000)),
                 llmTokens: tokens,
                 ttftMs: ttft,
                 kinds: kinds
@@ -55,34 +52,32 @@ public enum TurnSummaryComputer {
             )
         }
 
-        var current = file(all.count, truncated: totalTurnsSeen > maxTurns)
-        let bounded = try? EncodedPrefix.largestPrefix(count: all.count, maximumEncodedBytes: maxBytes) { count in
-            current = file(count, truncated: totalTurnsSeen > count)
-            return try encoder.encode(current)
-        }
-        guard let bounded else { return try encoder.encode(current) }
-        return bounded.data
+        return try EncodedPrefix.largestPrefix(count: all.count, maximumEncodedBytes: maxBytes) { count in
+            try encoder.encode(file(count, truncated: totalTurnsSeen > count))
+        }.data
     }
 
-    private static func llmSummary(_ events: [TurnTraceEvent]) -> (tokens: Int?, ttftMs: Int?) {
-        var tokenTotal: Int64?
-        var ttft: Int?
-        do {
-            for event in events where event.kind == "llm.call" {
-                guard let payload = event.payload.objectValue else { continue }
-                for key in ["inputTokens", "outputTokens"] {
-                    if let count = try TraceMeasurement.value(payload[key], field: key) {
-                        tokenTotal = try TraceMeasurement.add(tokenTotal ?? 0, count, field: key)
-                    }
-                }
-                if ttft == nil, let count = try TraceMeasurement.value(payload["ttftMs"], field: "ttftMs") {
-                    ttft = Int(exactly: count)
-                }
+    private static func llmSummary(_ marks: [TurnMarks.Mark]) -> (tokens: Int?, ttftMs: Int?) {
+        var total: Int64?
+        var first: Int64?
+        for mark in marks {
+            guard case .call(let tokens, let ttft) = mark.measure else { continue }
+            switch tokens {
+            case .absent: break
+            case .damaged: return (nil, nil)
+            case .of(let count):
+                let sum = (total ?? 0).addingReportingOverflow(count)
+                guard !sum.overflow else { return (nil, nil) }
+                total = sum.partialValue
             }
-        } catch {
-            return (nil, nil)
+            guard first == nil else { continue }
+            switch ttft {
+            case .absent: break
+            case .damaged: return (nil, nil)
+            case .of(let count): first = count
+            }
         }
-        return (tokenTotal.flatMap(Int.init(exactly:)), ttft)
+        return (total.flatMap(Int.init(exactly:)), first.flatMap(Int.init(exactly:)))
     }
 
     public static func makeEncoder() -> JSONEncoder {

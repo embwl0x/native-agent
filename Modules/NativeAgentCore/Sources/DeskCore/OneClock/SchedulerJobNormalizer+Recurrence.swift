@@ -114,12 +114,6 @@ extension SchedulerJobNormalizer {
         var cal = Calendar(identifier: .gregorian)
         cal.timeZone = tz
 
-        let offset = Double(tz.secondsFromGMT(for: Date(timeIntervalSince1970: nowEpoch)))
-        let shown = ((nowEpoch + offset) / 60).rounded(.down) * 60
-        let afterMinute = Date(timeIntervalSince1970: shown - offset + 60)
-        func reading(_ date: Date) -> Double { date.timeIntervalSince1970 + Double(tz.secondsFromGMT(for: date)) }
-        func spent(_ date: Date) -> Bool { reading(date) <= shown }
-
         switch typ {
         case "once":
             return try epochFromValue(firstPresent(schedule["run_at"], schedule["runAt"], schedule["at"]) ?? .null, zone: tz, now: now)
@@ -150,6 +144,15 @@ extension SchedulerJobNormalizer {
                 day: typ == "monthly" ? [monthDay] : Set(1...31), month: Set(1...12),
                 dow: typ == "weekly" ? Set(weekdays.filter { (0...6).contains($0) }.map { ($0 + 1) % 7 }) : Set(0...6)
             )
+            func reading(_ date: Date) -> Double { date.timeIntervalSince1970 + Double(tz.secondsFromGMT(for: date)) }
+            let instant = Date(timeIntervalSince1970: nowEpoch)
+            var latest = reading(instant)
+            let beforeDay = cal.startOfDay(for: instant).addingTimeInterval(-1)
+            if let change = tz.nextDaylightSavingTimeTransition(after: beforeDay), change <= instant {
+                latest = max(latest, reading(change.addingTimeInterval(-1)))
+            }
+            let shown = (latest / 60).rounded(.down) * 60
+            let afterMinute = Date(timeIntervalSince1970: shown - Double(tz.secondsFromGMT(for: instant)) + 60)
             var civil = Calendar(identifier: .gregorian)
             civil.timeZone = .gmt
             let parts: Set<Calendar.Component> = [.hour, .minute, .day, .month, .weekday]
@@ -159,7 +162,7 @@ extension SchedulerJobNormalizer {
             var candidate = afterMinute
             while candidate <= horizon {
                 let c = cal.dateComponents(parts, from: candidate)
-                if !spent(candidate) {
+                if reading(candidate) > shown {
                     if cronMatches(c, fields: fields) { return candidate.timeIntervalSince1970 }
                     var skipped = max(reading(candidate.addingTimeInterval(-60)), shown) + 60
                     while skipped < reading(candidate) {
@@ -396,7 +399,7 @@ extension SchedulerJobNormalizer {
         for name in ["seconds", "minutes", "hours", "days", "interval_seconds", "intervalSeconds",
                      "hour", "minute", "day", "monthday", "monthDay"] { fields[name] = number }
         return .object(["description": .string("""
-            Omit for own_turn. Strings: next_turn, own_turn, when_user_messages [door: \(MyQueue.Door.listed)], when_user_here, when_user_away, \
+            Omit it and the work goes now. Strings: when_user_messages [door: \(MyQueue.Door.listed)], when_user_here, when_user_away, \
             on_news <words>, on <signal>, after_card <id>, at \
             <ISO time>, a local date/time with optional weekday (Sun Nov 1 at 06:00), in N seconds|minutes|hours|days, every <cron>, every N \
             minutes|hours|days. Objects name a rhythm type/kind, or cron/expression; {at:<ISO/local time>} names one moment, with or without type once or \

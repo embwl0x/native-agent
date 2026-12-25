@@ -5,7 +5,7 @@ import PersistenceCore
 import MindCore
 import MacNerves
 import NativeAgentCore
-// Blueprint: | `MacChatTurnPresentationPort+Admission.swift` | Accept native chat turns, name the turn that received each when the sender waits for it, save a continuation only onto the tail it was checked against, and publish start evidence |
+// Blueprint: | `MacChatTurnPresentationPort+Admission.swift` | Accept native chat turns, save a control handoff's message before it stops anything, so one sent again stops nothing, release Send at registration and hold a card until its turn takes it, save a continuation only onto the tail it was checked against, and publish start evidence |
 
 public enum MacChatTurnAcceptance: Equatable, Sendable {
     case accepted(sessionId: String)
@@ -34,12 +34,16 @@ public extension MacChatTurnPresentationPort {
         hideUserBubble: Bool,
         requireActiveSession: Bool,
         expectedSelection: String? = nil,
-        requireIdleAndEmpty: Bool = false,
         origin: ChatMessageOrigin? = nil,
         parent: Turn? = nil,
         renderer: UUID? = nil,
+        inHand: InHand? = nil,
+        heardTo: HeardTo? = nil,
+        draftRevision: DraftRevision? = nil,
+        answerIsHeard: Bool = false,
+        spokenExchange: SpokenExchange? = nil,
+        cardShown: String? = nil,
         cardAnswer: Bool = false,
-        awaitAdmission: Bool = false,
         stillCurrent: (@MainActor () async throws -> String?)? = nil,
         userMessageID: String? = nil
     ) async -> MacChatStartedTurn {
@@ -53,7 +57,7 @@ public extension MacChatTurnPresentationPort {
             return MacChatStartedTurn(acceptance: rejection, task: nil)
         }
         let userMessageID = userMessageID.flatMap { UUID(uuidString: $0) == nil ? nil : $0 } ?? UUID().uuidString
-        if !hideUserBubble, origin == nil, UserMessageIntentSignals.isControlHandoff(text) {
+        if !hideUserBubble, origin == nil, draftRevision == nil, UserMessageIntentSignals.isControlHandoff(text) {
             guard knownChatSessionIDs.contains(targetSessionId),
                   !requireActiveSession || activeChatSessionId == targetSessionId else {
                 return MacChatStartedTurn(
@@ -62,15 +66,22 @@ public extension MacChatTurnPresentationPort {
                 )
             }
             let activity = macChatTurns.lifecycle(for: targetSessionId)?.presentation.currentAction
+            var handoffTurn = TurnRequest(message: text, sessionID: targetSessionId, surface: "chat",
+                envelope: TurnEnvelope.personOnMac("mac_ui:handoff")).turn(dataRoot: macChatTurns.dataRoot)
+                .with(\.rows.pinnedUserMessageID, userMessageID).with(\.rows.inHand, inHand).with(\.rows.heardTo, heardTo)
+            handoffTurn[MessageDelivery.Taken.self] = true
+            do {
+                _ = try await macChatClient.enqueueUserMessage(message: text, sessionId: targetSessionId, persona: nil, surface: "chat",
+                                                               awaitingConsumption: false, turn: handoffTurn)
+            } catch let standing as TurnRunner.ArrivalStands {
+                return MacChatStartedTurn(acceptance: .accepted(sessionId: targetSessionId), task: nil, turnId: standing.turnID)
+            } catch { ModuleLog.app("[chat] handoff message not saved before release: %@", error.localizedDescription) }
             await releaseControlForHandoff(sessionId: targetSessionId) {
                 self.cancelICloudChatTurnForControlHandoff(sessionId: targetSessionId)
             }
             let reply = UserMessageIntentSignals.controlHandoffReply(lastActivity: activity)
             presentMacChatTurn(.status(reply))
-            let handoffTurn = TurnRequest(message: text, sessionID: targetSessionId, surface: "chat",
-                envelope: TurnEnvelope.personOnMac("mac_ui:handoff")).turn(dataRoot: macChatTurns.dataRoot)
-                .with(\.rows.pinnedUserMessageID, userMessageID)
-            let task = Task { @MainActor in
+            let task = Task { @MainActor [handoffTurn] in
                 do {
                     try await recordMacControlHandoff(text: text, reply: reply, sessionId: targetSessionId, turn: handoffTurn)
                 } catch {
@@ -87,7 +98,7 @@ public extension MacChatTurnPresentationPort {
             }
         }
         let requestTurnID = TurnTraceContext.mintTurnId()
-        let continuation = parent == nil ? await captureMacWorkContinuation(text, taskReference: requestTurnID) : nil
+        let continuation = parent == nil && draftRevision == nil ? await captureMacWorkContinuation(text, taskReference: requestTurnID) : nil
         let nativeOrigin: TurnEnvelope
         if let parent {
             guard let heldOrigin = parent.envelope else {
@@ -102,9 +113,20 @@ public extension MacChatTurnPresentationPort {
             .with(\.rows.pinnedUserMessageID, hideUserBubble ? nil : userMessageID)
         if let continuation { turn.macContinuation = continuation }
         if let renderer { turn[FacePresentationPart.self] = renderer }
-        let words = trimmed.isEmpty ? "(see attachments)" : trimmed
-        let arrival = TurnArrival(words: words, attachments: attachments, surface: "chat",
-            row: hideUserBubble ? .hidden : .saved, cardAnswer: cardAnswer)
+        turn.rows.inHand = inHand
+        turn.rows.heardTo = heardTo
+        turn.rows.draftRevision = draftRevision
+        turn.answerIsHeard = answerIsHeard
+        turn[ReadAloud.Timing.self] = ReadAloud.Timing(turn: turn, exchange: spokenExchange)
+        turn.cardShown = cardShown
+        let registered = ScopedWaiter()
+        let arrival: TurnArrival = {
+            var arrival = TurnArrival(words: trimmed, attachments: attachments, surface: "chat",
+                row: hideUserBubble ? .hidden : .saved, cardAnswer: cardAnswer)
+            arrival.needsOwnAnswer = inHand?.spot != nil || (inHand != nil && spokenExchange != nil)
+            if !cardAnswer { arrival.registered = registered }
+            return arrival
+        }()
         await awaitPendingCancelFlagWrite(for: targetSessionId)
         let repairAvailable = await repairChatTurnLifecyclesIfNeeded(
             knownSessionIds: knownChatSessionIDs
@@ -141,16 +163,6 @@ public extension MacChatTurnPresentationPort {
         if let reservation, macChatTurns.taskGenerations[targetSessionId] != reservation {
             return MacChatStartedTurn(acceptance: .rejected(message: "Chat admission was superseded"), task: nil)
         }
-        if requireIdleAndEmpty {
-            do {
-                let hasRows = try chatHasConversationRows(sessionId: targetSessionId)
-                if reservation == nil || hasRows {
-                    return MacChatStartedTurn(acceptance: .rejected(message: "The greeting's conversation is no longer idle and empty"), task: nil)
-                }
-            } catch {
-                return MacChatStartedTurn(acceptance: rejectMacChatTurn(error.localizedDescription), task: nil)
-            }
-        }
         let identity = MacChatTurnIdentity(sessionId: targetSessionId, turnId: requestTurnID)
         do { turn = try TurnAdmission.registerStop(turn, sessionID: targetSessionId) }
         catch { return MacChatStartedTurn(acceptance: rejectMacChatTurn(error.localizedDescription), task: nil) }
@@ -158,30 +170,29 @@ public extension MacChatTurnPresentationPort {
         defer { if !handedOff { TurnAdmission.releaseStop(held) } }
         if !hideUserBubble {
             do {
-                try await macChatClient.saveArrival(message: words, sessionId: targetSessionId, surface: "chat",
+                try await macChatClient.saveArrival(message: trimmed, sessionId: targetSessionId, surface: "chat",
                     attachments: attachments, fileAccess: "auto", awaitingConsumption: reservation == nil,
                     expectedLastMessageID: expectedTail, turn: held)
+            }
+            catch let standing as TurnRunner.ArrivalStands {
+                return MacChatStartedTurn(acceptance: .accepted(sessionId: targetSessionId), task: nil, turnId: standing.turnID)
             }
             catch {
                 return MacChatStartedTurn(acceptance: rejectMacChatTurn("Your message could not be saved, so it was not sent: "
                     + error.localizedDescription), task: nil)
             }
-            if parent == nil, origin == nil, !cardAnswer {
-                FirstRunWelcomeTransaction.retirePendingGreeting(dataRoot: macChatTurns.dataRoot)
-            }
         }
-        let (admissions, receipt) = AsyncStream<MacChatAdmissionReceipt>.makeStream(bufferingPolicy: .bufferingOldest(1))
-        let report = cardAnswer || awaitAdmission ? receipt : nil
+        let card = cardAnswer ? AsyncStream<MacChatAdmissionReceipt>.makeStream(bufferingPolicy: .bufferingOldest(1)) : nil
+        let report = card?.continuation
         let accepted = MacChatTurnAcceptance.accepted(sessionId: targetSessionId)
         func started(_ task: Task<Void, Never>) async -> MacChatStartedTurn {
-            guard report != nil else { return .init(acceptance: accepted, task: task) }
-            let outcome = Task {
-                var pending = admissions.makeAsyncIterator()
-                return await pending.next()
+            guard let card else {
+                await registered.park()
+                return .init(acceptance: accepted, task: task)
             }
-            guard cardAnswer else {
-                let admitted: MacChatAdmissionReceipt = await outcome.value ?? (accepted, nil)
-                return .init(acceptance: admitted.acceptance, task: task, turnId: admitted.turn)
+            let outcome = Task {
+                var pending = card.stream.makeAsyncIterator()
+                return await pending.next()
             }
             return await withTaskCancellationHandler {
                 let admitted: MacChatAdmissionReceipt = await outcome.value
@@ -191,6 +202,7 @@ public extension MacChatTurnPresentationPort {
         }
         guard let generation = reservation else {
             let task = Task { @MainActor in
+                defer { registered.resume() }
                 await arriveWhileWorking(text, attachments: attachments, hideUserBubble: hideUserBubble,
                                          arrival: arrival, identity: identity, turn: held, report: report)
             }
@@ -201,9 +213,10 @@ public extension MacChatTurnPresentationPort {
             return MacChatStartedTurn(acceptance: .rejected(message: rejection), task: nil)
         }
         let task = launchMacChatTurn(identity: identity, generation: generation, turn: held, report: report,
-                                     onSettled: { TurnAdmission.releaseStop(held) }) { [self] finish in
+                                     onSettled: { registered.resume(); TurnAdmission.releaseStop(held) }) { [self] finish in
             do {
                 let admitted = try await macChatTurns.runAdmittedTurn(sessionID: targetSessionId, arrival: arrival, turn: held) { turn in
+                    try await MessageDelivery.take(turn, in: targetSessionId)
                     report?.yield((accepted, requestTurnID))
                     await runMacChatTurnBody(text, attachments: attachments, sessionId: targetSessionId, generation: generation,
                                              hideUserBubble: hideUserBubble, activityIdentity: identity, turn: turn)
@@ -216,7 +229,7 @@ public extension MacChatTurnPresentationPort {
             } catch is CancellationError {
                 await settleUnrunMacStop(identity, turn: held)
             } catch {
-                retireUnrunMacArrival(identity)
+                if report != nil { retireUnrunMacArrival(identity) }
                 presentMacChatTurn(.status(error.localizedDescription))
                 report?.yield((.rejected(message: error.localizedDescription), nil))
             }
@@ -241,9 +254,14 @@ public extension MacChatTurnPresentationPort {
             do {
                 admitted = try await macChatTurns.runAdmittedTurn(sessionID: sid, arrival: arrival, turn: turn) { turn in
                     guard let generation = macChatTurns.reserveTurn(sessionId: sid) else { return false }
-                    if let reason = await beginMacChatTurn(identity: identity, generation: generation, turn: turn) {
+                    if let reason = await beginMacChatTurn(identity: identity, generation: generation, turn: turn, alreadyAccepted: report == nil) {
                         report?.yield((.rejected(message: reason), nil))
                         return true
+                    }
+                    do { try await MessageDelivery.take(turn, in: sid) }
+                    catch {
+                        await finishMacChatTurn(identity: identity, generation: generation)
+                        throw error
                     }
                     await launchMacChatTurn(identity: identity, generation: generation, turn: turn, report: report) { [self] finish in
                         report?.yield((.accepted(sessionId: sid), identity.turnId))
@@ -257,7 +275,7 @@ public extension MacChatTurnPresentationPort {
                 await settleUnrunMacStop(identity, turn: turn)
                 return
             } catch {
-                retireUnrunMacArrival(identity)
+                if report != nil { retireUnrunMacArrival(identity) }
                 presentMacChatTurn(.status(error.localizedDescription))
                 report?.yield((.rejected(message: error.localizedDescription), nil))
                 return
@@ -271,7 +289,7 @@ public extension MacChatTurnPresentationPort {
     }
 
     @MainActor
-    private func beginMacChatTurn(identity: MacChatTurnIdentity, generation: Int, turn: Turn) async -> String? {
+    private func beginMacChatTurn(identity: MacChatTurnIdentity, generation: Int, turn: Turn, alreadyAccepted: Bool = false) async -> String? {
         let lifecycle = await beginChatTurnLifecycle(identity: identity, generation: generation, at: Date())
         await awaitPendingCancelFlagWrite(for: identity.sessionId)
         if Task.isCancelled || macChatTurns.taskGenerations[identity.sessionId] != generation || ChatCancelFlag.isRaised(ChatCancelFlag.stop(on: turn)) {
@@ -281,7 +299,7 @@ public extension MacChatTurnPresentationPort {
             return "Chat admission was stopped"
         }
         if lifecycle.persisted, lifecycle.isCurrent { return nil }
-        retireUnrunMacArrival(identity)
+        if !alreadyAccepted { retireUnrunMacArrival(identity) }
         await abandonChatTurnLifecycleBeforeAdmission(identity: identity, generation: generation)
         let message = "Chat could not start safely because its lifecycle receipt was not persisted"
         presentMacChatTurn(.status(message))

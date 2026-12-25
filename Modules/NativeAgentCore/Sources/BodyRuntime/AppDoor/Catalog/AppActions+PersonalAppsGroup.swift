@@ -12,23 +12,26 @@ import MindCore
 extension AppActions {
     static func personalAppsGroup() throws -> [AppAction] {
         try [
-        .fold("mail_save_attachment", "mail"),
+        .fold("mail_save_attachment", "mail", ways: [
+            .init("", ["message_id", "index"]), .init("", ["message_id", "filename"]),
+            .init("", ["name", "index"]), .init("", ["name", "filename"])]),
         .fold("mac_calendar_list_upcoming", "calendar", read: true),
         .fold("mac_calendar_calendars", "calendar", read: true),
         .fold("mac_calendar_free_busy", "calendar", read: true),
         .fold("mac_calendar_create_event", "calendar"),
-        .fold("mac_calendar_modify_event", "calendar"),
+        .fold("mac_calendar_modify_event", "calendar",
+              ways: DoorActionArguments.Way.each("title", "start", "end", "notes", "location", "clear_fields")),
         .fold("mac_calendar_delete_event", "calendar", irreversible: true),
-        .fold("mac_reminders_list_due_today", "reminders", "Reminders due today and overdue as separate parts, each counted and capped independently",
+        .fold("mac_reminders_list_due_today", "reminders", "Read reminders due today; overdue as a separate part, each counted and capped independently",
             read: true),
         .fold("mac_reminders_query", "reminders", read: true),
-        .fold("mac_reminders_lists", "reminders", "Every reminder list with its open count", read: true),
+        .fold("mac_reminders_lists", "reminders", "List the reminder lists; every one with its open count", read: true),
         .fold("mac_reminders_read", "reminders", read: true),
         .fold("mac_reminders_create", "reminders"),
         .fold("mac_reminders_list_rename", "reminders"),
         .fold("mac_reminders_list_create", "reminders"),
-        .fold("mac_reminders_update", "reminders"),
-        .fold("mac_reminders_complete", "reminders"),
+        .fold("mac_reminders_update", "reminders", ways: DoorActionArguments.Way.each("title", "notes", "due_date", "clear_fields")),
+        .fold("mac_reminders_complete", "reminders", ways: DoorActionArguments.Way.each("id", "title")),
         .fold("mac_reminders_delete", "reminders", irreversible: true),
         .fold("contacts_search", "contacts", read: true),
         .fold("contacts_create_or_update", "contacts"),
@@ -37,8 +40,9 @@ extension AppActions {
         .fold("mobile_notify", "notifications"),
         .fold("phone_request", "pairing"),
         .fold("phone_request", "pairing", id: "phone.location",
-              "Read home first for the iPhone's last-reported senses and their ages. Ask the paired iPhone for a fresh location when needed.", [],
-              input: ["kind": .string("location.current"), "wait_seconds": .int(90)], read: true),
+              "Ask the iPhone where it is; when a fresh location is needed. Read home first for its last-reported senses and their ages.", [],
+              input: ["kind": .string("location.current"), "wait_seconds": .int(90)], read: true,
+              brief: "Read home first. Ask the phone only for a fresh location"),
         ]
     }
 }

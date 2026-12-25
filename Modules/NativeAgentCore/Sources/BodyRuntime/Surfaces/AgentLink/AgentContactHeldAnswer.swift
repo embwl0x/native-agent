@@ -32,7 +32,7 @@ public enum AgentContactHeldAnswer {
         }
         let sendID = AgentBridgeCompletionRouter.stableUUID(deliveryID)
         let store = AgentConversationStore(dataRoot: dataRoot)
-        let existing = try store.recordsUnlocked().filter { (($0.exchanges ?? []) + ($0.releasing ?? [])).contains { $0.id == sendID } }
+        let existing = try store.recordsUnlocked().filter { $0.exchanges?.contains { $0.id == sendID } == true }
         if !existing.isEmpty {
             guard existing.count == 1, existing[0].agent == "peer:" + peer.id else {
                 throw StandingBotsError.invalidValue("The held answer's identity belongs to an ambiguous contact record.")

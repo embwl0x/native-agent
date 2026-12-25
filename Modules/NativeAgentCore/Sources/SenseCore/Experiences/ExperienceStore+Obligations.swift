@@ -1,64 +1,68 @@
 import Foundation
 import GRDB
 import NativeAgentShared
-// Blueprint: | `ExperienceStore+Obligations.swift` | Open obligations, checked absence of claims, birth claim matches and unweighed happenings |
+// Blueprint: | `ExperienceStore+Obligations.swift` | Open obligations, which of some ids are on record at all, checked absence of claims, birth claim matches and unweighed happenings |
 
 extension ExperienceStore {
-    func unweighedHappenings() throws -> [Experience] {
-        try database().read {
+    @concurrent nonisolated func unweighedHappenings() async throws -> [Experience] {
+        try await reading {
             try Self.fold($0, matching: """
-                experience.id IN (
-                    SELECT pending.id FROM experience AS pending
-                    WHERE pending.kind = ?
-                      AND (json_extract(pending.born, '$.happening.kind') IN (?, ?)
-                           OR json_extract(pending.born, '$.happening.settled') = 1)
-                      AND NOT EXISTS (SELECT 1 FROM detail
-                                      WHERE detail.source = ? AND detail.subject = pending.id AND detail.kind = ?)
-                    ORDER BY pending.at, pending.rowid)
+                experience.kind = ?
+                  AND (json_extract(experience.born, '$.happening.kind') IN (?, ?)
+                       OR json_extract(experience.born, '$.happening.settled') = 1)
+                  AND NOT EXISTS (SELECT 1 FROM detail
+                                  WHERE detail.source = ? AND detail.subject = experience.id AND detail.kind = ?)
                 """, arguments: [Experience.Kind.happening.rawValue,
                                  Happening.Kind.world.rawValue, Happening.Kind.`self`.rawValue,
                                  Attention.detailSource, Attention.weighKind], order: "experience.at, experience.rowid")
         }
     }
 
-    public func open() throws -> [Experience] {
-        let circulation = try loadCirculation()
-        if circulation.unreadable.isEmpty { return circulation.open }
-        return try database().read { try Self.fold($0, matching: "experience.open", order: "experience.at, experience.rowid") }
+    public nonisolated func open() async throws -> [Experience] {
+        let made = try await circulation()
+        if made.unreadable.isEmpty { return made.open }
+        return try await reading { try Self.fold($0, matching: "experience.open", order: "experience.at, experience.rowid") }
     }
 
-    public func openIDs() throws -> Set<String> {
-        return try database().read { db in Set(try String.fetchAll(db, sql: "SELECT id FROM experience WHERE open")) }
+    public nonisolated func openIDs() async throws -> Set<String> {
+        try await reading { db in Set(try String.fetchAll(db, sql: "SELECT id FROM experience WHERE open")) }
+    }
+
+    public nonisolated func recorded(_ ids: [String]) async throws -> Set<String> {
+        guard !ids.isEmpty else { return [] }
+        let asked = String(decoding: try JSONEncoder().encode(ids), as: UTF8.self)
+        return try await reading { db in
+            Set(try String.fetchAll(db, sql: "SELECT id FROM experience WHERE id IN (SELECT value FROM json_each(?))", arguments: [asked]))
+        }
     }
 
     public func open(addressedTo who: String) throws -> [Experience] {
-        let address = Experience.addressSpellings(who)
-        if let circulation = try warmCirculation(), circulation.unreadable.isEmpty {
-            return circulation.open.filter { $0.addressedTo.contains(address.current) || $0.addressedTo.contains(address.earlier) }
+        let address = Experience.addressSpellings(who), pool = try database()
+        if let kept = heldCirculation(), kept.unreadable.isEmpty {
+            return kept.open.filter { $0.addressedTo.contains(address.current) || $0.addressedTo.contains(address.earlier) }
         }
-        return try database().read {
+        return try pool.read {
             try Self.fold($0, matching: """
                 experience.open AND experience.id IN (SELECT experience_id FROM experience_address WHERE address IN (?, ?) OR address IS NULL)
                 """, arguments: [address.current, address.earlier], order: "experience.at, experience.rowid")
         }
     }
 
-    public func open(kind: Experience.Kind) throws -> [Experience] {
-        if let circulation = try warmCirculation(), circulation.unreadable.isEmpty {
-            return circulation.openByKind[kind] ?? []
-        }
-        return try database().read {
+    @concurrent public nonisolated func open(kind: Experience.Kind) async throws -> [Experience] {
+        if let kept = heldCirculation(), kept.unreadable.isEmpty { return kept.open.filter { $0.kind == kind } }
+        return try await reading {
             try Self.fold($0, matching: "experience.open AND experience.kind = ?", arguments: [kind.rawValue], order: "experience.at, experience.rowid")
         }
     }
 
     func open(claiming lines: [String], idPrefix: String? = nil) throws -> [Experience] {
         guard !lines.isEmpty else { return [] }
-        if let current = try warmCirculation(), current.unreadable.isEmpty,
+        let pool = try database()
+        if let current = heldCirculation(), current.unreadable.isEmpty,
            !current.open.contains(where: { row in row.claims.contains { lines.contains($0.claim) } }) {
             return []
         }
-        return try database().read { try Self.open(claiming: lines, idPrefix: idPrefix, in: $0) }
+        return try pool.read { try Self.open(claiming: lines, idPrefix: idPrefix, in: $0) }
     }
 
     private struct BirthClaims: Decodable {

@@ -10,7 +10,7 @@ import DeskCore
 import os
 import MindCore
 
-// Blueprint: | `BodyField.swift` | Gated body joints, turn-free room readings, structural wakes and daily front-app and place happenings |
+// Blueprint: | `BodyField.swift` | Gated body joints, one sample for a turn's reading and the turn-free room when the room may have it, structural wakes and daily front-app and place happenings |
 
 private struct BodyJointSnapshot: Sendable {
     var generation: Int64?
@@ -31,6 +31,7 @@ private struct BodyJointSnapshot: Sendable {
     }
 
     func hasSameObservation(as other: Self, joint: String? = nil) -> Bool {
+        if joint == nil, entry != other.entry { return false }
         if joint == nil || joint == "front", frontTitleObservedAt != other.frontTitleObservedAt { return false }
         if joint == nil || joint == "somatic", somaticObservedAt != other.somaticObservedAt { return false }
         return hasSameValues(as: other, joint: joint)
@@ -274,7 +275,7 @@ public actor BodyField {
         init?(_ running: NSRunningApplication? = MacBodyNerve.shared.frontmostApplication) {
             guard let app = running, let bundle = app.bundleIdentifier,
                   let name = app.localizedName, !name.isEmpty else { return nil }
-            self.pid = app.processIdentifier
+            self.pid = app.pid
             self.bundle = bundle
             self.name = name
         }
@@ -286,6 +287,7 @@ public actor BodyField {
         let here: Bool
         let fullMac: Bool
         let policy: ActivityPolicy
+        var keepsNotes: Bool { fullMac || policy.captureEnabled }
     }
 
     private func admitted(_ app: Front, root: URL, turn: Turn?, agentDriven: Bool = false,
@@ -299,19 +301,19 @@ public actor BodyField {
         let fullFront = !PersonOnlyWindows.isOwnProcess(app.pid)
         let excluded = fullFront ? policy.isExcluded(bundleID: app.bundle) : policy.excludedBundleIDs.contains(app.bundle)
         guard !excluded, policy.allowModelAccess || fullMac.admitted else { return nil }
-        let here = MacPersonInput.presence()?.here == true
+        let here = MacPersonInput.presence().here
         if !fullMac.admitted {
             guard here, heldSheet || !(agentDriven || MacBodyNerve.shared.isActing(pid: app.pid, foregroundOnly: activation)) else { return nil }
         }
         let session = defaultMacSessionStateSource().currentState()
         guard session.sessionReadable, session.onConsole, !session.obstructed, try !MacScreenLock.isCovered(),
-              !stopped, !Task.isCancelled, MacBodyNerve.shared.frontmostApplication?.processIdentifier == app.pid else { return nil }
+              !stopped, !Task.isCancelled, MacBodyNerve.shared.frontmostApplication?.pid == app.pid else { return nil }
         return Console(fullFront: fullFront, session: session, here: here, fullMac: fullMac.admitted, policy: policy)
     }
 
     private static func stillPresent(_ pid: pid_t, fullMac: Bool, agentDriven: Bool = false) -> Bool {
-        (fullMac || (!agentDriven && !MacBodyNerve.shared.isActing(pid: pid, foregroundOnly: true) && MacPersonInput.presence()?.here == true))
-            && MacBodyNerve.shared.frontmostApplication?.processIdentifier == pid
+        (fullMac || (!agentDriven && !MacBodyNerve.shared.isActing(pid: pid, foregroundOnly: true) && MacPersonInput.presence().here))
+            && MacBodyNerve.shared.frontmostApplication?.pid == pid
     }
 
     private func sample(_ root: URL, turn: Turn?, app: Front?, opened: [pid_t: String], agentDriven: Bool = false) async -> BodyJointSnapshot {
@@ -342,7 +344,8 @@ public actor BodyField {
                 front["app_name"] = .string(Self.clean(name))
                 front["pid"] = .int(Int64(pid))
                 front["document_path"] = next.document.map { .string(Self.clean($0.path)) }
-                front["untrusted_data"] = .bool(true)
+                let titled = WhoseWords.named("app", Self.clean(name)), paged = visibleTab.map { WhoseWords.named("page", $0.url ?? "") } ?? titled
+                front[WhoseWords.key] = .array([.string(browserWindow ? paged : titled)])
                 next.joints["front"] = .object(front)
                 let browser: JSONValue = visibleTab.map { tab in
                     .object(["window_id": .int(Int64(tab.windowId)), "tab_id": .int(Int64(tab.tabId)),
@@ -350,15 +353,17 @@ public actor BodyField {
                              "url": tab.url.map { .string(Self.clean($0)) } ?? .null, "audible": .bool(tab.audible)])
                 } ?? .null
                 next.joints["browser"] = .object(["active_tab": browser, "own_tabs": tabs.map { .array($0.owned.map(JSONValue.int)) } ?? .null,
-                                                  "untrusted_data": .bool(true)])
+                                                  WhoseWords.key: .array(visibleTab == nil ? [] : [.string(paged)])])
                 next.joints["files"] = next.document.map { path in
                     .object(["document_path": .string(Self.clean(path.path)), "change": path == document ? fileState : .null,
-                             "untrusted_data": .bool(true)])
+                             WhoseWords.key: .array([.string(titled)])])
                 } ?? .null
                 let launches = opened.keys.sorted()
                 next.joints["threads"] = .object(["opened_pids": .array(launches.map { .int(Int64($0)) }),
-                                                  "places": .object(nowOn.mapValues { .string(Self.clean($0)) }), "untrusted_data": .bool(true)])
-                next.entry = next.document?.path ?? visibleTab?.url.flatMap { URL(string: $0)?.host?.lowercased() }
+                                                  "places": .object(nowOn.mapValues { .string(Self.clean($0)) })])
+                if console.keepsNotes {
+                    next.entry = next.document?.path ?? visibleTab?.url.flatMap { URL(string: $0)?.host?.lowercased() }
+                }
             }
             let thermal: JSONValue = switch thermalAndPower.state {
             case .nominal: .string("nominal")
@@ -412,40 +417,65 @@ public actor BodyField {
         let epoch = binding
         _ = await latest.read {
             await sample(root, turn: nil, app: app, opened: opened, agentDriven: agentDriven)
-        } publish: { sampled in
-            guard !stopped, binding == epoch else { return }
-            let previous = snapshot
-            var next = sampled
-            if next.joints["front"] == nil, !agentDriven { nerve?.observe(nil) }
-            guard !previous.hasSameObservation(as: next) else { return }
-            let generation = nextGeneration()
-            next.generation = generation
-            snapshot = next
-            watch(next.document)
-            guard bound == root, let pid = next.pid, Self.stillPresent(pid, fullMac: next.fullMac, agentDriven: agentDriven), let front = next.joints["front"]?.objectValue,
-                  let bundle = front["bundle_id"]?.stringValue else { return }
-            let changed = AbilityStore.bodyJointNames.filter { previous.digests[$0] != next.digests[$0] }
-            for joint in changed {
-                var payload: [String: JSONValue] = ["kind": .string(joint), "bundle_id": .string(bundle), "pid": .int(Int64(pid)),
-                                                    "generation": .int(generation)]
-                payload["window_id"] = front["window_id"]
-                payload["has_sheet"] = front["has_sheet"]
-                AbilityStore(dataRoot: root).signal("body.changed:" + joint, payload)
+        } publish: { publish($0, root: root, epoch: epoch, agentDriven: agentDriven) }
+    }
+
+    private func sampleForTurn(_ root: URL, app: Front, turn: Turn, joint: String?, copied: Bool) async -> BodyJointSnapshot {
+        let epoch = binding, agentDriven = edges.withLock { $0.motor }
+        let read = await latest.read { () async -> (picture: BodyJointSnapshot, room: BodyJointSnapshot?) in
+            let picture = await sample(root, turn: turn, app: app, opened: AgentOpened.shared.recordedLaunches())
+            guard picture.pid == app.pid, copied || !picture.hasSameObservation(as: snapshot, joint: joint) else { return (picture, nil) }
+            return (picture, await turnFree(picture, root: root, app: app, agentDriven: agentDriven))
+        } publish: { read in
+            if let room = read.room { publish(room, root: root, epoch: epoch, agentDriven: agentDriven) }
+        }
+        return read.picture
+    }
+
+    private func turnFree(_ picture: BodyJointSnapshot, root: URL, app: Front, agentDriven: Bool) async -> BodyJointSnapshot {
+        do {
+            guard let console = try await admitted(app, root: root, turn: nil, agentDriven: agentDriven),
+                  console.fullFront == (picture.joints["front"] != nil) else { return BodyJointSnapshot() }
+            var open = picture
+            open.fullMac = console.fullMac
+            if !console.keepsNotes { open.entry = nil }
+            return open
+        } catch { return BodyJointSnapshot(status: TurnBodyAccess.unavailable(error.localizedDescription)) }
+    }
+
+    private func publish(_ sampled: BodyJointSnapshot, root: URL, epoch: UUID, agentDriven: Bool) {
+        guard !stopped, binding == epoch else { return }
+        let previous = snapshot
+        var next = sampled
+        if next.joints["front"] == nil, !agentDriven { nerve?.observe(nil) }
+        guard !previous.hasSameObservation(as: next) else { return }
+        let generation = nextGeneration()
+        next.generation = generation
+        snapshot = next
+        watch(next.document)
+        guard bound == root, let pid = next.pid, Self.stillPresent(pid, fullMac: next.fullMac, agentDriven: agentDriven), let front = next.joints["front"]?.objectValue,
+              let bundle = front["bundle_id"]?.stringValue else { return }
+        let changed = AbilityStore.bodyJointNames.filter { previous.digests[$0] != next.digests[$0] }
+        for joint in changed {
+            var payload: [String: JSONValue] = ["kind": .string(joint), "bundle_id": .string(bundle), "pid": .int(Int64(pid)),
+                                                "generation": .int(generation)]
+            payload["window_id"] = front["window_id"]
+            payload["has_sheet"] = front["has_sheet"]
+            AbilityStore(dataRoot: root).signal("body.changed:" + joint, payload)
+        }
+        if !agentDriven, !edges.withLock({ $0.motor }), !MacBodyNerve.shared.isActing(pid: pid),
+           let entry = next.entry, previous.pid != pid || previous.entry != entry {
+            let day = Calendar.current.startOfDay(for: Date())
+            if entryDay != day {
+                entryDay = day
+                entries.removeAll()
             }
-            if !agentDriven, !edges.withLock({ $0.motor }), !MacBodyNerve.shared.isActing(pid: pid),
-               let entry = next.entry, previous.pid != pid || previous.entry != entry {
-                let day = Calendar.current.startOfDay(for: Date())
-                if entryDay != day {
-                    entryDay = day
-                    entries.removeAll()
-                }
-                let key = SHA256Hex.of(utf8: bundle + "\u{0}" + entry)
-                guard entries.insert(key).inserted else { return }
-                let happening = Happening(.world, subject: "body:front", door: "mac:front",
-                    words: "The front window entered a document or site in " + Self.clean(bundle) + ".",
-                    once: "body:entry:\(day.timeIntervalSince1970):" + key)
-                post(happening, root: root)
-            }
+            let key = SHA256Hex.of(utf8: bundle + "\u{0}" + entry)
+            guard entries.insert(key).inserted else { return }
+            let happening = Happening(.world, subject: "body:front", door: "mac:front",
+                words: "The front window entered a document or site in " + Self.clean(bundle) + ".",
+                once: "body:entry:\(day.timeIntervalSince1970):" + key)
+            post(happening, root: root)
         }
     }
 
@@ -502,9 +532,9 @@ public actor BodyField {
             copied = feelClipboard()
             if joint == "front", snapshot.pid != app.pid || ax != .string("available") {
                 await nerve.explicit(app.pid)
-                picture = await sample(root, turn: turn, app: app, opened: AgentOpened.shared.recordedLaunches())
+                picture = await sampleForTurn(root, app: app, turn: turn, joint: joint, copied: copied)
             } else if snapshot.pid != app.pid || console.fullFront != (snapshot.joints["front"] != nil) || app.isBrowser || copied {
-                picture = await sample(root, turn: turn, app: app, opened: AgentOpened.shared.recordedLaunches())
+                picture = await sampleForTurn(root, app: app, turn: turn, joint: joint, copied: copied)
             } else {
                 picture = snapshot
             }
@@ -513,15 +543,7 @@ public actor BodyField {
         guard picture.pid == app.pid else { return picture.pid == nil ? picture.status : TurnBodyAccess.withheld }
         let fullMac = admission.fullMac && picture.fullMac
         guard Self.stillPresent(app.pid, fullMac: fullMac) else { return TurnBodyAccess.withheld }
-        if picture.generation == nil {
-            if copied || !picture.hasSameObservation(as: snapshot, joint: joint) {
-                await refreshSnapshot(root, app: app, opened: AgentOpened.shared.recordedLaunches(),
-                                      agentDriven: edges.withLock { $0.motor })
-                guard binding == epoch, bound == root, !Task.isCancelled,
-                      Self.stillPresent(app.pid, fullMac: fullMac) else { return TurnBodyAccess.withheld }
-            }
-            if picture.hasSameValues(as: snapshot, joint: joint) { picture = snapshot }
-        }
+        if picture.generation == nil, picture.hasSameValues(as: snapshot, joint: joint) { picture = snapshot }
         guard admission.fullFront == (picture.joints["front"] != nil) else { return TurnBodyAccess.withheld }
         let generation = picture.generation.map(JSONValue.int) ?? .null
         let zone = TimeZone.current
@@ -545,13 +567,16 @@ public actor BodyField {
             default: .null
             }
             var reply: [String: JSONValue] = ["status": .string("ok"), "atom_id": .string("body:" + joint), "joint": value,
-                                              "generation": generation, "observed_at": observedAt, "untrusted_data": .bool(true)]
+                                              "generation": generation, "observed_at": observedAt]
             if let cause = value.objectValue?["cause"] {
                 reply["status"] = .string("unavailable")
                 reply["cause"] = cause
             } else if joint == "front", observedAt == .null {
                 reply["status"] = .string("unavailable")
                 reply["cause"] = .string("Front window title is unknown.")
+            }
+            if app.isBrowser, (joint == "browser" && value.objectValue?["active_tab"] == .null) || (joint == "front" && observedAt == .null) {
+                reply["remedy"] = .object(["kind": .string("inspect"), "next_call": BrowserConnectionMirror.windowRead(app: app.bundle)])
             }
             return .object(reply)
         }
@@ -604,7 +629,8 @@ public actor BodyField {
         default: return
         }
         do {
-            guard try await admitted(app, root: root, turn: nil, heldSheet: heldSheet, activation: !heldSheet)?.fullFront == true,
+            guard let console = try await admitted(app, root: root, turn: nil, heldSheet: heldSheet, activation: !heldSheet),
+                  console.fullFront, heldSheet || console.keepsNotes,
                   bound == root, binding == epoch, edges.withLock({ $0.activation == activation }) else { return }
             if case .activated = edge, !Self.stillPresent(app.pid, fullMac: false) { return }
             post(happening, root: root)

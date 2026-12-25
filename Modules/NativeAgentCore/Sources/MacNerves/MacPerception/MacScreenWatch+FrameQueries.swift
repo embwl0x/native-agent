@@ -57,12 +57,13 @@ extension MacScreenWatch {
                 answers.append(.object(["text": .string(lines.joined(separator: "\n"))]))
                 continue
             }
-            if kind == "changed", frame.prior == nil { answers.append(.object(["changed": .null])); continue }
+            let measuringChange = kind == "changed"
+            if measuringChange, frame.prior == nil { answers.append(.object(["changed": .null])); continue }
             var sum = (r: 0, g: 0, b: 0), changed = 0
             for y in y0..<y1 {
                 for x in x0..<x1 {
                     let at = (y * width + x) * 4
-                    if kind == "mean" {
+                    if !measuringChange {
                         sum.b += Int(frame.pixels[at]); sum.g += Int(frame.pixels[at + 1]); sum.r += Int(frame.pixels[at + 2])
                     } else if let prior = frame.prior,
                               max(abs(Int(frame.pixels[at]) - Int(prior[at])), abs(Int(frame.pixels[at + 1]) - Int(prior[at + 1])),
@@ -70,7 +71,7 @@ extension MacScreenWatch {
                 }
             }
             let count = Double((x1 - x0) * (y1 - y0))
-            if kind == "changed" {
+            if measuringChange {
                 answers.append(.object(["changed": .double((Double(changed) / count * 1000).rounded() / 1000)]))
             } else {
                 let r = Double(sum.r) / count, g = Double(sum.g) / count, b = Double(sum.b) / count

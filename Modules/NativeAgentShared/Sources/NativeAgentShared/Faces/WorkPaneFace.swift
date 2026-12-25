@@ -1,35 +1,24 @@
 import Foundation
-// Blueprint: | `WorkPaneFace.swift` | Shared Work pages: Steps, Screen, version-bound Make controls and owner-resolved preview leaves |
+// Blueprint: | `WorkPaneFace.swift` | Shared Work pages: Steps, Screen, what can be done with one Make version, and the Sense leaf |
 
 public enum WorkPaneFace {
-    public static func make(_ version: FaceMakeVersion, versions: [FaceMakeVersion], title: String,
-                            preview: MakePreviewFace?) -> PartFace {
+    public static func make(_ version: FaceMakeVersion, project: String? = nil, noFile: String? = nil, unsaved: Bool = false,
+                            alone: Bool = false) -> PartFace {
         let args: [String: PartFace.Value] = ["reference": .string(version.reference), "version": .string(version.version)]
-        var sections: [PartFace.Section] = [.init(id: "version", rows: [
-            .init(id: "version", title: title, actions: [
-                .init(id: "use", label: "Use this", call: .init("exportMake", args))
-            ], control: .choice(versions.map { .init(id: $0.version, label: $0.version) }, selected: version.version,
-                               call: .init("selectMakeVersion", args)))
-        ])]
-        if let preview, preview.state == .ready {
-            if let text = preview.text {
-                sections.append(.init(id: "text", rows: [], block: .init(key: "make-text", text: text, copy: true)))
-            }
-            let leaf = preview.kind == "file" ? "preview" : preview.kind
-            if version.kind != BoardDocument.type, let leaf, ["image", "preview", "web"].contains(leaf) {
-                sections.append(.init(id: "preview", rows: [], block: .init(kind: "leaf", key: "make-preview", revision: preview.revision,
-                    leaf: leaf, ref: version.reference, alt: title + " · version " + version.version)))
-            }
+        func act(_ id: String, _ label: String, _ call: String, role: PartFace.Action.Role? = nil, needsFile: Bool = false) -> PartFace.Row {
+            .init(id: id, title: label, actions: [.init(id: id, label: label, role: role, call: .init(call, args),
+                                                    unavailable: needsFile ? noFile : nil)])
         }
-        if version.kind == "image", let prompt = version.prompt {
-            sections.append(.init(id: "prompt", rows: [
-                .init(id: "prompt", title: prompt, actions: [
-                    .init(id: "again", label: "Try again", call: .init("make_again", args)),
-                    .init(id: "variations", label: "Variations", call: .init("makeVariations", args))
-                ])
-            ]))
+        var rows = unsaved ? [act("again-save", "Save my change again", "savePieceAgain")] : []
+        if let project { rows.append(act("use", "Save to " + project, "exportMake", role: .primary, needsFile: true)) }
+        rows += [act("save-as", "Save as…", "saveMakeAs", role: project == nil ? .primary : nil, needsFile: true),
+                 act("ask", "Ask about this", "askMake"), act("copy", "Copy", "copyMake", needsFile: true)]
+        if version.makesAgain == true {
+            rows.append(act("again", "Try again", "make_again"))
+            if alone { rows.append(act("alone", "Go on with the words alone", "makeFromWords")) }
+            rows.append(act("variations", "Variations", "makeVariations"))
         }
-        return PartFace(sections: sections)
+        return PartFace(sections: [.init(id: "acts", style: .flow, rows: rows)])
     }
 
     public static func sense(_ presentation: SenseViewFace) -> PartFace {
@@ -45,18 +34,19 @@ public enum WorkPaneFace {
     }
 
     public static func stepsLine(_ turn: TurnFace?) -> String {
-        guard let turn else { return "Waiting for turn status…" }
+        guard let turn else { return "Checking my progress…" }
         if turn.isRunning { return turn.liveLine ?? "Working" }
         if turn.phase == .waitingOnPerson { return turn.steps.isEmpty ? "I'm waiting on you." : "I'm waiting on you. Here's what I did." }
         return turn.steps.isEmpty ? "When I'm working on something, my steps show up here." : "Here's what I did last time."
     }
 
     public static func steps(_ steps: [TurnFace.Step]) -> PartFace {
-        let said = PartFace.turnSteps(steps).sections.first?.rows ?? []
-        let rows = zip(steps, said).map { step, words in
-            let settled = !step.isRunning && (step.outcome != nil || step.disposition != nil)
-            return PartFace.Row(id: step.id, title: step.text, detail: settled ? words.value : nil,
-                                tone: step.outcome == .ok ? .quiet : step.outcome == nil ? .plain : .failed,
+        let rows = steps.map { step in
+            let (status, tone) = PartFace.stepStatus(step)
+            let titled = step.isRunning || step.disposition != nil
+            return PartFace.Row(id: step.id, title: titled ? step.title ?? step.text : step.text,
+                                detail: !step.isRunning && step.disposition != nil ? status : nil,
+                                tone: tone, open: step.link,
                                 running: step.isRunning ? true : nil)
         }
         return PartFace(sections: [.init(id: "steps", style: .list, rows: rows)])

@@ -3,6 +3,7 @@ import PersistenceCore
 
 struct DoorObjectDecoder {
     private var remaining: [String: JSONValue]
+    var given: [String: JSONValue] { remaining }
     let path: String
 
     private let schema: JSONValue
@@ -87,9 +88,12 @@ struct DoorObjectDecoder {
         try read(field, "a list of strings", Self.list)
     }
 
-    mutating func requiredStringOrInteger(_ field: DoorFieldDescriptor) throws(DoorDecodeError) -> DoorStringOrInteger {
-        guard let result = try stringOrInteger(field) else { throw error(field, "a string or integer") }
-        return result
+    mutating func numbers(_ field: DoorFieldDescriptor) throws(DoorDecodeError) -> [Double]? {
+        try read(field, "a list of numbers") { raw in
+            guard case .array(let items) = raw else { return nil }
+            let numbers = items.compactMap(\.finiteDoubleValue)
+            return numbers.count == items.count ? numbers : nil
+        }
     }
 
     mutating func numberLiteral(_ field: DoorFieldDescriptor) throws(DoorDecodeError) -> DoorNumberLiteral? {
@@ -97,27 +101,6 @@ struct DoorObjectDecoder {
             switch raw {
             case .int(let value): .int(value)
             case .double(let value): .double(value)
-            default: nil
-            }
-        }
-    }
-
-    mutating func stringOrInteger(_ field: DoorFieldDescriptor) throws(DoorDecodeError) -> DoorStringOrInteger? {
-        try read(field, "a string or integer") { raw in
-            switch raw {
-            case .string(let value): .string(value)
-            case .int(let value): .integer(.int(value))
-            case .double(let value) where value.isFinite && value == value.rounded(): .integer(.double(value))
-            default: nil
-            }
-        }
-    }
-
-    mutating func stringOrObject(_ field: DoorFieldDescriptor) throws(DoorDecodeError) -> DoorStringOrObject? {
-        try read(field, "a string or object") { raw in
-            switch raw {
-            case .string(let value): .string(value)
-            case .object(let value): .object(value)
             default: nil
             }
         }

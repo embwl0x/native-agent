@@ -13,6 +13,17 @@ struct TurnTraceScanSummary: Sendable {
     let unreadableRows: Int
     let observedDays: Int
 
+    func standing(_ status: String) -> String {
+        unreadableRows > 0 && ["ok", "unmeasured"].contains(status) ? "unread" : status
+    }
+
+    var recovery: String? {
+        unreadableRows == 0 ? nil : """
+            Keep experiences/experiences.sqlite as it is. The rows that could not be read leave this check when the kept record moves past \
+            them; until then it judges only the rows it read.
+            """
+    }
+
     var isEmptyFeed: Bool { eventsRead == 0 && unreadableRows == 0 }
 
     var windowCovered: String {

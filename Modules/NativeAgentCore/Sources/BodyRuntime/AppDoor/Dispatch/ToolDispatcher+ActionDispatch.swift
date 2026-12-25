@@ -74,7 +74,7 @@ extension ToolDispatcher {
             input["handle"] = .string(handle)
             if let refusal = try await deskHeld(handle) { return refusal }
         }
-        if let appTools, executorOwnedToolNames.contains(tool) {
+        if let appTools, executorDescriptors[tool] != nil {
             return try await dispatchContributedTool(appTools, turn: turn, invocation: invocation, tool: tool, input: input, surface: surface)
         }
         if Self.fileAccessGatedToolNames.contains(tool), try await !fullMacToolAccess(turn: turn, surface: surface).fileOpsAllowed {
@@ -107,69 +107,54 @@ extension ToolDispatcher {
         return try await execute(invocation)
     }
 
-    func dispatchWebSearch(args: WebSearchArgs) async throws -> JSONValue {
-        let query = args.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else {
-            throw ToolFailureError("search needs query: the words to search for.", argumentPath: "query", effects: .none)
-        }
-        let reader = pageReader
-        var result = await WebSearchRoutes.search {
-            let categories = args.categories?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return try await reader.search(query: query, categories: categories?.isEmpty == false ? categories : nil,
-                                           timeRange: args.timeRange)
-        }
-        let reply = ToolResult(result)
-        if case .object(var fields) = result,
-           !(reply.said("ok") && reply.status == fields["status"]?.stringValue) {
-            fields["effects"] = .string("none")
-            result = .object(fields)
-        }
-        return result
-    }
-
     func dispatchReadPage(turn: Turn, invocation: ChatToolInvocation, args: ReadPageArgs,
         transportMetadata: [String: JSONValue]) async throws -> JSONValue {
-        let url = Self.withWebScheme(args.url)
-        guard let parsed = URL(string: url),
-              ["http", "https"].contains(parsed.scheme?.lowercased() ?? ""),
-              parsed.host?.isEmpty == false, parsed.user == nil, parsed.password == nil else {
-            throw AutonomyGateError.toolDenied(reason: "read_page requires a public http(s) URL.")
-        }
-        let find = args.find?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if find?.isEmpty == true {
-            throw AutonomyGateError.toolDenied(reason: "find must contain the words to locate in the page.")
-        }
-        let around: Int
-        switch args.around {
-        case nil: around = 1
-        case .int(let value)? where (0...3).contains(value): around = Int(value)
-        default: throw AutonomyGateError.toolDenied(reason: "paragraphs_around must be an integer from 0 through 3: whole paragraphs on each side of a match, not characters.")
-        }
         let full = args.full ?? false
-        let fetched: JSONValue
-        do { fetched = try await self.pageReader.fetchURL(url).readJSON(find: find, around: around, full: full) }
-        catch ResearchClientError.httpStatus(let status) {
-            var failure: [String: JSONValue] = ["status": .string("failed"), "reason": .string("http_status"),
-                "http_status": .int(Int64(status)),
-                "url": .string(url), "effects": .string("none"),
-                "message": .string(ResearchClientError.httpStatus(status).localizedDescription)]
-            if [404, 410].contains(status) {
-                failure["remedy"] = .object(["kind": .string("inspect"),
-                    "instruction": .string("Use a different address or search for the page."), "next_call": .null])
+        let find = args.find?.values.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? []
+        let page: ResearchFetchRecord
+        switch args.source {
+        case .receipt(let id):
+            page = try await pageReader.retainedPage(id, turn: turn)
+        case .url(let address):
+            let url = Self.withWebScheme(address)
+            guard let parsed = URL(string: url),
+                  ["http", "https"].contains(parsed.scheme?.lowercased() ?? ""),
+                  parsed.host?.isEmpty == false, parsed.user == nil, parsed.password == nil else {
+                let address = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                let bare = address.hasPrefix("~/") || (address.hasPrefix("/") && !address.hasPrefix("//"))
+                if let path = bare ? address : URL(string: address).flatMap({ $0.isFileURL ? $0.path : nil }) {
+                    throw AutonomyGateError.toolDenied(reason: "web.read reads web pages, and this is a file on this Mac: files.read with path \(path) reads it.")
+                }
+                throw AutonomyGateError.toolDenied(reason: "I need a public HTTP(S) URL without credentials for web.read.")
             }
-            return .object(failure)
+            do { page = try await pageReader.fetchURL(url, turn: turn) }
+            catch ResearchClientError.httpStatus(let status) {
+                var failure: [String: JSONValue] = ["status": .string("failed"), "reason": .string("http_status"),
+                    "http_status": .int(Int64(status)),
+                    "url": .string(url), "effects": .string("none"),
+                    "message": .string(ResearchClientError.httpStatus(status).localizedDescription)]
+                if [404, 410].contains(status) {
+                    failure["remedy"] = .object(["kind": .string("inspect"),
+                        "instruction": .string("Use a different address or search for the page."), "next_call": .null])
+                }
+                return .object(failure)
+            }
+            catch let error as ResearchClientError where error.failureReason != nil {
+                return .object(["status": .string("failed"), "reason": .string(error.failureReason!),
+                    "url": .string(url), "effects": .string("none"), "message": .string(error.localizedDescription)])
+            }
         }
-        catch let error as ResearchClientError where error.failureReason != nil {
-            return .object(["status": .string("failed"), "reason": .string(error.failureReason!),
-                "url": .string(url), "effects": .string("none"), "message": .string(error.localizedDescription)])
-        }
-        let observedURL: String = if case .object(let fields) = fetched, case .object(let coverage)? = fields["coverage"],
-            case .string(let finalURL)? = coverage["final_url"] { finalURL } else { url }
-        if case .object(let httpFields) = fetched, httpFields["coverage"]?.objectValue?["thin_page"] == .bool(true) {
-            return try await readPageThroughBrowser(httpFields: httpFields, fetched: fetched, find: find, full: full, observedURL: observedURL,
+        let fetched = try await page.readJSON(prepare: MemoryStore.search(at: dataRoot), find: find, around: args.around ?? 1, after: args.after ?? 0, full: full)
+        let observedURL = page.coverage?.objectValue?["final_url"]?.stringValue ?? page.url
+        if case .url = args.source, case .object(let httpFields) = fetched,
+           page.coverage?.objectValue?["thin_page"] == .bool(true) {
+            return try await readPageThroughBrowser(httpFields: httpFields, find: full ? [] : find, observedURL: observedURL,
                 turn: turn, invocation: invocation, args: args)
         }
-        let corner = SenseCorner.site(host: URL(string: observedURL)?.host?.lowercased() ?? parsed.host!.lowercased())
+        guard let host = URL(string: observedURL)?.host ?? URL(string: page.url)?.host else {
+            throw ToolFailureError("The HTTP read has no site address.", effects: .none, code: "web_address_missing")
+        }
+        let corner = SenseCorner.site(host: host.lowercased())
         var senseInput = transportMetadata.merging(args.wire) { _, argument in argument }
         senseInput["__sense_action"] = .string("web.read")
         let result = try await SenseDoor.read(corner: corner, address: observedURL, input: senseInput,
@@ -188,7 +173,7 @@ extension ToolDispatcher {
         return result
     }
 
-    private func readPageThroughBrowser(httpFields: [String: JSONValue], fetched: JSONValue, find: String?, full: Bool, observedURL: String,
+    private func readPageThroughBrowser(httpFields: [String: JSONValue], find: [String], observedURL: String,
         turn: Turn, invocation: ChatToolInvocation, args: ReadPageArgs) async throws -> JSONValue {
         func retainingHTTP(reason: String, attempted: Bool, browser: JSONValue? = nil, note: String) -> JSONValue {
             var fields = httpFields
@@ -196,17 +181,22 @@ extension ToolDispatcher {
             fields["reason"] = .string(reason)
             fields["text_reader"] = .string("http")
             fields["used_browser"] = .bool(attempted)
-            fields["http_read"] = fetched
             fields["browser_read"] = browser
             fields["reader_note"] = .string(note)
+            Self.nameUncovered(browser?.objectValue, in: &fields)
             return .object(fields)
+        }
+        guard BrowserConnectionMirror.usesChrome else {
+            let open = MacApplications.defaultBrowser.map { "mac.go {name:url} opens it in \($0). " } ?? ""
+            return retainingHTTP(reason: "thin_page", attempted: false,
+                note: "HTTP only. This Mac has no Chrome. " + open + "browser.open uses my own visible window.")
         }
         guard let door = invocation.appDoor else {
             return retainingHTTP(reason: "browser_door_unavailable", attempted: false,
                 note: "This call has no Chrome app door. The HTTP text is retained; rendered content remains unknown.")
         }
         var arguments: [String: JSONValue] = ["url": .string(observedURL), "new_tab": .bool(true)]
-        if let find, !full { arguments["find"] = .string(find) }
+        if find.count == 1 { arguments["find"] = .string(find[0]) }
         arguments[ReadPageArgs.rawField.name] = args.raw.map(JSONValue.bool)
         arguments[ReadPageArgs.wrongField.name] = args.wrong.map(JSONValue.bool)
         arguments[ReadPageArgs.whyField.name] = args.why.map(JSONValue.string)
@@ -226,68 +216,80 @@ extension ToolDispatcher {
             return retainingHTTP(reason: "browser_read_unavailable", attempted: true, browser: browser,
                 note: "Chrome returned no page envelope. The HTTP text is retained; rendered content remains unknown.")
         }
-        let page = fields["page"]?.objectValue
-        guard case .string(let httpText)? = httpFields["text"],
-              let browserText = page?["text"]?.stringValue ?? page?["sense_page"]?.stringValue else {
+        let rendered = fields["page"]?.objectValue
+        if rendered?["access"]?.objectValue != nil {
+            return retainingHTTP(reason: rendered?["reason"]?.stringValue ?? "access_required", attempted: true, browser: browser,
+                note: (rendered?["error"]?.stringValue ?? "Chrome shows an access page instead of what was asked for.") + " The HTTP text is retained.")
+        }
+        guard case .string(let httpText)? = httpFields["text"], var page = rendered, page["snapshot_id"]?.nonemptyString != nil,
+              let browserText = page["text"]?.stringValue else {
             return retainingHTTP(reason: "browser_content_unmeasured", attempted: true, browser: browser,
                 note: "Chrome supplied no measured readable text. The HTTP text is retained; Chrome's actual page or blocker is attached.")
         }
-        let browserCharacters = browserText.filter { !$0.isWhitespace }.count
-        let httpCharacters = httpText.filter { !$0.isWhitespace }.count
-        let browserIsEmpty = browserCharacters == 0
-            || ["read_window_empty", "find_not_observed"].contains(page?["reason"]?.stringValue ?? "")
-        guard !browserIsEmpty, browserCharacters > httpCharacters else {
-            let reason = browserIsEmpty ? "browser_read_empty" : "browser_read_not_richer"
-            let detail = page?["reason"]?.stringValue ?? "No additional readable content was observed in this window."
+        if find.count > 1 {
+            return retainingHTTP(reason: "thin_page", attempted: true, browser: browser,
+                note: "Only the HTTP edition was searched. Chrome’s rendered page is separate in browser_read.")
+        }
+        let browserCharacters = browserText.lazy.filter { !$0.isWhitespace }.count
+        let httpCharacters = httpText.lazy.filter { !$0.isWhitespace }.count
+        let foundByHTTP = !find.isEmpty && (httpFields["selection"]?.objectValue?["matching_paragraphs"]?.strictInt64 ?? 0) > 0
+        let foundByBrowser = !find.isEmpty && page["find"]?.objectValue?["matched"] == .bool(true)
+        let browserIsEmpty = browserCharacters == 0 || ["read_window_empty", "find_not_observed"].contains(page["reason"]?.stringValue ?? "")
+        let browserAnswers = foundByHTTP == foundByBrowser ? browserCharacters > httpCharacters : foundByBrowser
+        guard !browserIsEmpty, browserAnswers else {
+            let reason = browserIsEmpty ? "browser_read_empty"
+                : foundByHTTP && !foundByBrowser ? "browser_read_without_match" : "browser_read_not_richer"
+            let detail = page["reason"]?.stringValue ?? "No additional readable content was observed in this window."
             return retainingHTTP(reason: reason, attempted: true, browser: browser,
-                note: "Chrome's background read did not contain more readable content "
-                    + "(\(browserCharacters) non-whitespace characters in served text; HTTP \(httpCharacters)). "
+                note: (reason == "browser_read_without_match" ? "The HTTP text holds what was asked for and Chrome's background read does not "
+                    : "Chrome's background read did not contain more readable content ")
+                    + "(\(browserCharacters) source characters; HTTP \(httpCharacters)). "
                     + "The HTTP text is retained. Chrome: " + detail)
         }
-        fields["text"] = .string(browserText)
-        if let status = page?["status"] { fields["status"] = status }
+        fields["text"] = page.removeValue(forKey: "text")
+        if let status = page["status"] { fields["status"] = status }
         if fields["status"] == nil { fields["status"] = .string("partial") }
         fields["used_browser"] = .bool(true)
         fields["text_reader"] = .string("browser")
-        fields["http_read"] = fetched
-        if fields["url"] == nil { fields["url"] = .string(observedURL) }
-        fields["source_receipt"] = .object(["reader": .string("browser"), "source_id": page?["snapshot_id"] ?? .null,
-            "captured_at": page?["captured_at"] ?? .null, "url": page?["url"] ?? fields["url"] ?? .string(observedURL),
-            "contents": .string("""
-                text is Chrome's rendered read named by source_id, returned here whole and kept in no file. http_read.source_receipt names the \
-                retained HTTP body, which cannot vouch for a passage only the rendered page shows.
-                """)])
-        fields["reader_note"] = .string("""
-            Chrome supplied more readable content than the thin HTTP text, so its background-tab read supplies text. The HTTP extraction and its \
-            source receipt remain in http_read. Chrome's receipt and page describe what actually happened. Consent was not accepted or dismissed.
-            """)
+        fields["http_read"] = .object(httpFields)
+        fields["url"] = page.removeValue(forKey: "url") ?? fields["url"] ?? .string(observedURL)
+        fields["title"] = page.removeValue(forKey: "title") ?? fields["title"]
+        fields["source_receipt"] = .object(["reader": .string("browser"), "source_id": page["snapshot_id"] ?? .null,
+            "document_id": page["document_id"] ?? .null,
+            "captured_at": page["captured_at"] ?? .null, "url": fields["url"] ?? .string(observedURL),
+            "contents": .string("I keep no file for this snapshot. http_read cites the separate HTTP edition.")])
+        fields["reader_note"] = .string(foundByBrowser && !foundByHTTP
+            ? "Only Chrome found the words." : "Chrome showed more text.")
+        Self.nameUncovered(fields, in: &fields)
+        if fields["next"]?.objectValue?["args"] == page["next"] { page["next"] = nil }
+        fields["page"] = .object(page)
         return .object(fields)
     }
 
-    func dispatchImageGenerate(turn: Turn, invocation: ChatToolInvocation, input: ImageGenerateArgs, makeReference: String?, surface: String) async -> JSONValue {
-        let generated = await impl_image_generate(turn: turn, invocation: invocation, input: input, surface: surface)
-        let reply = ToolResult(generated)
-        guard case .object(let generation) = generated, reply.said("ok"), reply.status == generation["status"]?.stringValue else { return reply.payload }
-        let paths = (generation["images"]?.arrayValue ?? []).compactMap { image -> String? in
-            guard let path = (image.objectValue?["path"])?.stringValue else { return nil }
-            return URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    private static func nameUncovered(_ browser: [String: JSONValue]?, in fields: inout [String: JSONValue]) {
+        guard let browser else { return }
+        let page = browser["page"]?.objectValue
+        var missing: [String] = []
+        if let arriving = page?["still_arriving"]?.stringValue { missing.append("The page was still arriving: " + arriving) }
+        if page?["page_moved"] == .bool(true) { missing.append("The page moved during the read.") }
+        let neverArrived = browser["outcome"] == .string("timed_out")
+        if neverArrived { missing.append("The rendered page did not arrive in the time given; its tab stays open and next reads it if it comes.") }
+        if let gaps = page?["gaps"]?.arrayValue, !gaps.isEmpty {
+            missing.append("Chrome could not read \(gaps.count) part\(gaps.count == 1 ? "" : "s") of the page; page.gaps names them.")
         }
-        let registration = await Parts(root: dataRoot).call(id: "make-generated", input: .object([
-                "generated": generated, "prompt": .string(input.prompt),
-                "ref": makeReference.map(JSONValue.string) ?? .null]),
-                within: .init(actions: ["make.add"], capabilities: []),
-                invocation: invocation.partInvocation(turn: turn.with(\.makeRegistration, .init(generatedImagePaths: Set(paths))), surface: surface),
-                as: JSONValue.self)
-        switch registration {
-        case .success(let result): return Self.studioImageInvitation(result)
-        case .failure(let error):
-            var response = generation
-            response["status"] = .string("failed")
-            response["reason"] = .string("make_registration_failed")
-            response["detail"] = .string(error.message)
-            response["effects"] = .string("unknown")
-            return .object(response)
+        if page?["find"]?.objectValue?["matched"] == .bool(false) { missing.append("The words asked for were not seen in the rendered page as far as it was read.") }
+        let onward = page?["next"]?.objectValue
+        if page?["has_more"] == .bool(true) {
+            missing.append("The rendered page goes on past this window" + (onward == nil ? "." : "; next reads on from here."))
         }
+        if let tab = browser["tab_left_open"] {
+            fields["tab_left_open"] = tab
+            if onward != nil || neverArrived || page?["still_arriving"] != nil || page?["snapshot_id"]?.nonemptyString == nil {
+                fields["next"] = .object(["action": .string("chrome.snapshot"), "args": .object(onward ?? ["tab_id": tab])])
+            }
+        }
+        if let error = browser["tab_close_error"] { fields["tab_close_error"] = error }
+        if !missing.isEmpty { fields["not_covered"] = .string(missing.joined(separator: " ")) }
     }
 
     func dispatchUserLocation(invocation: ChatToolInvocation) async throws -> JSONValue {
@@ -308,8 +310,7 @@ extension ToolDispatcher {
         do {
             let profile = try PersonaCompiler.compileProfile(dataRoot: dataRoot)
             if let home = (profile.extras["home"]?.stringValue).trimmedNonEmpty {
-                return .object(["status": .string("ok"), "effects": .string("none"),
-                    "source": .string("saved home in the user profile"), "home": .string(home)])
+                return try PlaceFix(home: home, source: "saved home in the user profile").read()
             }
             if let zone = profile.extras["timeZone"]?.stringValue, TimeZone(identifier: zone) != nil {
                 result["time_zone"] = .string(zone)

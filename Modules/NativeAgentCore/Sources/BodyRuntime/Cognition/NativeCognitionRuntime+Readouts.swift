@@ -120,7 +120,7 @@ extension NativeCognitionRuntime {
             reflectionEnabled: configuration.reflectiveCallsEnabled,
             reflectionBudget: configuration.dailyReflectionCallBudget,
             organismEnabled: organism.enabled,
-            suspended: configuration.enabled ? [] : Self.suspendedActivities(defaults: preferenceDefaults)
+            suspended: configuration.enabled ? [] : suspendedActivities(defaults: preferenceDefaults)
         )
     }
 

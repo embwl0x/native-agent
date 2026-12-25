@@ -102,8 +102,7 @@ package actor AgentACPConnections {
     }
 
     package func cancelTurn(peer: String, conversation: String?) async -> Bool {
-        let busy = entries.filter { $0.value.busy && $0.key.hasPrefix(peer + ":") }
-        guard let conversation, let entry = busy[peer + ":" + conversation] else { return false }
+        guard let conversation, let entry = entries[peer + ":" + conversation], entry.busy else { return false }
         return await entry.client.requestCancel()
     }
 

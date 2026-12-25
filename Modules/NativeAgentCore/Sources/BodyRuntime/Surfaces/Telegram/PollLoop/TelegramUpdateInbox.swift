@@ -5,7 +5,7 @@ import CryptoKit
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
-// Blueprint: | `TelegramUpdateInbox.swift` | Checked Telegram update admission, mutation and indexed claim storage; a claim is found through its index by conversation, run and chat, and an unreadable one is set aside alone. |
+// Blueprint: | `TelegramUpdateInbox.swift` | Checked Telegram update admission, mutation and indexed claim storage; a claim is found through its index by conversation, run and chat, and an unreadable one is set aside alone. An index that owed nothing owes nothing until it changes. |
 
 enum TelegramUpdateInboxError: Error, LocalizedError, Equatable {
     case malformedClaim(String)
@@ -65,7 +65,7 @@ public struct TelegramUpdateInbox: Sendable {
             effects: effects, owner: owner, nextCall: next)
     }
 
-    public static func failedReplyClaims(dataRoot: URL) async throws -> [(path: URL, at: String)] {
+    static func inboxes(dataRoot: URL) throws -> [TelegramUpdateInbox] {
         let telegram = dataRoot.appendingPathComponent("telegram", isDirectory: true)
         let bots = telegram.appendingPathComponent("bots", isDirectory: true)
         var directories = [telegram.appendingPathComponent("update_inbox", isDirectory: true)]
@@ -76,9 +76,12 @@ public struct TelegramUpdateInbox: Sendable {
                     .filter { $0.lastPathComponent.hasSuffix(".inbox") }
             }
         }
+        return directories.filter { FileManager.default.fileExists(atPath: $0.path) }.map { Self(directory: $0, dataRoot: dataRoot) }
+    }
+
+    public static func failedReplyClaims(dataRoot: URL) async throws -> [(path: URL, at: String)] {
         var claims: [(path: URL, at: String)] = []
-        for directory in directories where FileManager.default.fileExists(atPath: directory.path) {
-            let inbox = Self(directory: directory, dataRoot: dataRoot)
+        for inbox in try inboxes(dataRoot: dataRoot) {
             claims += try await DurableFiles.withFileLock(inbox.indexPath) {
                 try await inbox.loadIndex().entries.values.filter { $0.phase == .failedBeforeAnswer }
                     .map {
@@ -96,7 +99,7 @@ public struct TelegramUpdateInbox: Sendable {
     }
 
     static let incompleteLookup = "A Telegram claim that may belong to this reply cannot be read, so a new reply claim could resend an answer; "
-        + "telegram.repair is owed for it."
+        + "telegram.repair sets it right."
 
     func claims(conversation: String, runs: Set<String>? = nil, chat: Int? = nil) async throws
         -> (claims: [TelegramUpdateClaim], complete: Bool) {
@@ -120,10 +123,10 @@ public struct TelegramUpdateInbox: Sendable {
         }
     }
 
-    private func readClaim(_ entry: InboxClaimIndex.Entry, settingAsideIn index: inout InboxClaimIndex) throws -> TelegramUpdateClaim? {
+    func readClaim(_ entry: InboxClaimIndex.Entry, settingAsideIn index: inout InboxClaimIndex) throws -> TelegramUpdateClaim? {
         do { return try decodeClaim(at: claimPath(updateId: entry.updateId)) }
         catch let error as TelegramUpdateInboxError {
-            oweRepair(error)
+            nativeLog("%@", error.localizedDescription)
             if case .unavailableClaim = error { return nil }
             index.entries[entry.updateId] = entry.setAside
             return nil
@@ -148,7 +151,7 @@ public struct TelegramUpdateInbox: Sendable {
                 guard claim.assistantRunId == runId, claim.assistantSessionId == sessionId,
                       claim.update.message?.destination == destination,
                       claim.assistantDelivery?.reply == delivery.reply else { throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent) }
-                try await upsertIndex(claim)
+                try await upsertIndex(claim, in: index)
                 return claim
             }
             guard index.entries[updateId] == nil else { throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent) }
@@ -170,7 +173,7 @@ public struct TelegramUpdateInbox: Sendable {
                 resolvedSessionId: nil, claimedAt: now, updatedAt: now)
             if let priorVerdict { claim.settledAssistantRuns[runId] = priorVerdict }
             try await write(claim, to: path)
-            try await upsertIndex(claim)
+            try await upsertIndex(claim, in: index)
             return claim
         }
     }
@@ -185,7 +188,7 @@ public struct TelegramUpdateInbox: Sendable {
             guard index.entries[update.updateId]?.damaged != true else { return nil }
             if FileManager.default.fileExists(atPath: path.path) {
                 let existing = try decodeClaim(at: path)
-                try await upsertIndex(existing)
+                try await upsertIndex(existing, in: index)
                 return existing
             }
             guard index.entries[update.updateId] == nil else { throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent) }
@@ -202,7 +205,7 @@ public struct TelegramUpdateInbox: Sendable {
                 updatedAt: now
             )
             try await write(claim, to: path)
-            try await upsertIndex(claim)
+            try await upsertIndex(claim, in: index)
             return claim
         }
     }
@@ -222,7 +225,7 @@ public struct TelegramUpdateInbox: Sendable {
         noRecoverableAnswer: Bool? = nil
     ) async throws -> TelegramUpdateClaim {
         let path = claimPath(updateId: updateId)
-        return try await withClaimMutationLock(path) { _ in
+        return try await withClaimMutationLock(path) { index in
             let current = try decodeClaim(at: path)
             guard allowed.contains(current.phase) else { return current }
             if let resolvedSessionId {
@@ -241,10 +244,11 @@ public struct TelegramUpdateInbox: Sendable {
             next.resolvedRetrySourceSessionId = resolvedRetrySourceSessionId ?? current.resolvedRetrySourceSessionId
             next.resolvedSessionId = resolvedSessionId ?? current.resolvedSessionId
             if let noRecoverableAnswer { next.noRecoverableAnswer = noRecoverableAnswer }
+            if phase == .pending { next.begun = nil }
             guard next != current else { return current }
             next.updatedAt = NativeTimestampFormat.fractionalZulu(Date())
             try await write(next, to: path)
-            try await upsertIndex(next)
+            try await upsertIndex(next, in: index)
             return next
         }
     }
@@ -261,13 +265,14 @@ public struct TelegramUpdateInbox: Sendable {
         failedBeforeAnswer: Bool = false
     ) async throws -> TelegramAssistantDeliveryState? {
         let path = claimPath(updateId: updateId)
-        return try await withClaimMutationLock(path) { _ in
+        return try await withClaimMutationLock(path) { index in
             var current = try decodeClaim(at: path)
             let previous = current
             if failedBeforeAnswer { current.failedBeforeAnswer = true }
             if recovering, var retained = current.assistantDelivery {
                 if retained.previewPending == true, delivery?.previewPending == false {
                     retained.reply = delivery?.reply ?? retained.reply
+                    retained.runs = delivery?.runs
                     retained.previewPending = false
                 }
                 if retained.imagePaths == nil { retained.imagePaths = delivery?.imagePaths }
@@ -278,12 +283,12 @@ public struct TelegramUpdateInbox: Sendable {
             }
             if let saved = current.assistantDelivery,
                [.completed, .sentUnconfirmed, .failedBeforeAnswer].contains(current.phase),
-               !saved.isDelivered, !saved.outcomeUnknown, saved.rejectionReason == nil {
+               !saved.isDelivered, !saved.isUnconfirmed, saved.rejectionReason == nil {
                 current.phase = .outcomeUnknown
             }
             if current != previous {
                 current.updatedAt = NativeTimestampFormat.fractionalZulu(Date())
-                if current.phase != previous.phase { try await upsertIndex(current) }
+                if current.phase != previous.phase { try await upsertIndex(current, in: index) }
                 try await write(current, to: path)
             }
             return current.assistantDelivery
@@ -299,12 +304,12 @@ public struct TelegramUpdateInbox: Sendable {
 
     func prepareSuccessor(updateId: Int, runId: String, sessionId: String, delivery: TelegramAssistantDeliveryState) async throws {
         let path = claimPath(updateId: updateId)
-        try await withClaimMutationLock(path) { _ in
+        try await withClaimMutationLock(path) { index in
             var claim = try decodeClaim(at: path)
             guard claim.assistantRunId != runId else { return }
             guard claim.settledAssistantRuns[runId] == nil,
                   let priorRun = claim.assistantRunId, let prior = claim.assistantDelivery,
-                  prior.isDelivered || prior.outcomeUnknown else { throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent) }
+                  prior.isDelivered || prior.isUnconfirmed else { throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent) }
             claim.settledAssistantRuns[priorRun] = prior.isDelivered
                 ? (claim.failedBeforeAnswer ? "failed_before_answer" : "completed") : "sent_unconfirmed"
             claim.assistantOriginRunId = claim.assistantOriginRunId ?? claim.assistantRunId
@@ -315,30 +320,37 @@ public struct TelegramUpdateInbox: Sendable {
             claim.failedBeforeAnswer = false
             claim.phase = .outcomeUnknown
             claim.updatedAt = NativeTimestampFormat.fractionalZulu(Date())
-            try await upsertIndex(claim)
+            try await upsertIndex(claim, in: index)
             try await write(claim, to: path)
         }
     }
 
+    private static let nothingOwed = Mutex<[URL: SnapshotTailOpLog.FileStamp]>([:])
+
     func recoverableClaims() async throws -> [TelegramUpdateClaim] {
-        try await DurableFiles.withFileLock(indexPath) {
+        if let settled = Self.nothingOwed.withLock({ $0[indexPath] }), settled == SnapshotTailOpLog.fileStamp(indexPath) { return [] }
+        return try await DurableFiles.withFileLock(indexPath) {
             try await recoverableClaimsLocked()
         }
     }
 
     private func recoverableClaimsLocked() async throws -> [TelegramUpdateClaim] {
+        let stamp = SnapshotTailOpLog.fileStamp(indexPath)
         var index = try await loadIndex()
         let loaded = index.entries
-        var recovered: [TelegramUpdateClaim] = []
+        var recovered: [TelegramUpdateClaim] = [], unread = false
         for entry in loaded.values.sorted(by: { $0.updateId < $1.updateId }) where entry.damaged != true {
             let recoverable = [.pending, .processing, .awaitingSpeechPermission, .outcomeUnknown].contains(entry.phase)
             guard recoverable || entry.runs == nil else { continue }
-            guard let claim = try readClaim(entry, settingAsideIn: &index) else { continue }
+            guard let claim = try readClaim(entry, settingAsideIn: &index) else { unread = true; continue }
             if recoverable, claim.phase != .stopped { recovered.append(claim) }
             let current = InboxClaimIndex.Entry(claim)
             if current != entry { index.entries[entry.updateId] = current }
         }
-        if index.entries != loaded { try await writeIndex(index) }
+        let changed = index.entries != loaded
+        if changed { try await writeIndex(index) }
+        let settled = recovered.isEmpty && !unread && !changed && stamp != .absent ? stamp : nil
+        Self.nothingOwed.withLock { $0[indexPath] = settled }
         return recovered
     }
 
@@ -392,7 +404,7 @@ public struct TelegramUpdateInbox: Sendable {
         }
         if let delivery = claim.assistantDelivery {
             guard !delivery.reply.isEmpty || !(delivery.imagePaths ?? []).isEmpty || delivery.previewPending == true,
-                  delivery.confirmedMessageIds.count <= TelegramRichMessageRenderer.render(delivery.reply).count,
+                  delivery.confirmedMessageIds.count <= delivery.packets.joined().count,
                   (0...(delivery.imagePaths?.count ?? 0)).contains(delivery.confirmedImageCount ?? 0) else {
                 throw TelegramUpdateInboxError.malformedClaim(path.lastPathComponent)
             }
@@ -444,8 +456,15 @@ public struct TelegramUpdateInbox: Sendable {
         StoreChangeBus.shared.emit(StoreChange(store: .replyDelivery, path: indexPath))
     }
 
-    private func upsertIndex(_ claim: TelegramUpdateClaim) async throws {
-        var index = try await loadIndex()
+    func rewrite(_ claim: TelegramUpdateClaim, in index: InboxClaimIndex) async throws {
+        var claim = claim
+        claim.updatedAt = NativeTimestampFormat.fractionalZulu(Date())
+        try await write(claim, to: claimPath(updateId: claim.updateId))
+        try await upsertIndex(claim, in: index)
+    }
+
+    private func upsertIndex(_ claim: TelegramUpdateClaim, in loaded: InboxClaimIndex) async throws {
+        var index = loaded
         let entry = InboxClaimIndex.Entry(claim)
         guard index.entries[claim.updateId] != entry else { return }
         index.entries[claim.updateId] = entry

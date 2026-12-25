@@ -16,11 +16,14 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
     public var arguments: [String: JSONValue]?
     private var continuation: JSONValue?
     var steeredBy: [String]? { strings("steeredBy") }
+    var ownWork: Bool? { continuation?.objectValue?["ownWork"]?.boolValue }
+    var cause: String? { continuation?.objectValue?["turn"]?.stringValue }
     var wasQueuedInThisProcess: Bool { continuation?.objectValue?["process"] == .string(ExperienceStore.processID) }
     public var held: String?
     public var notSentReason: String? { waitingForMac == true ? nil : held }
     public var waitingForMac: Bool?
     var replaces: String?
+    var personMessageID: String?
     package init(id: String,
                  scopeSessionID: String,
                  text: String,
@@ -40,13 +43,15 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
             "steeredBy": .array(sources.map(JSONValue.string)),
             "fileAccessCeiling": .array(turn.fileAccessCeiling.modes.map(JSONValue.string)),
             "liveSteering": .bool(turn.peerSteering != nil),
-            "process": .string(ExperienceStore.processID)
+            "process": .string(ExperienceStore.processID),
+            "ownWork": .bool(turn.ownWork),
+            "turn": .string(turn.id)
         ])
         self.held = held
     }
 
     private enum CodingKeys: String, CodingKey {
-        case lifeID, id, scopeSessionID, text, queuedAt, byPerson, arguments, continuation, held, waitingForMac, replaces
+        case lifeID, id, scopeSessionID, text, queuedAt, byPerson, arguments, continuation, held, waitingForMac, replaces, personMessageID
     }
 
     public init(from decoder: any Decoder) throws {
@@ -62,11 +67,12 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
         held = try fields.decodeIfPresent(String.self, forKey: .held)
         waitingForMac = try fields.decodeIfPresent(Bool.self, forKey: .waitingForMac)
         replaces = try fields.decodeIfPresent(String.self, forKey: .replaces)
+        personMessageID = try fields.decodeIfPresent(String.self, forKey: .personMessageID)
     }
 
     func resumed(on turn: Turn) throws -> Turn {
         guard let continuation else { return turn }
-        guard let steeredBy, let modes = strings("fileAccessCeiling"), modes.allSatisfy({ ICloudChatFileAccessPolicy.Mode($0) != nil }),
+        guard let steeredBy, let ceiling = strings("fileAccessCeiling").flatMap(ICloudChatFileAccessPolicy.Ceiling.init(saved:)),
               case .bool(let liveSteering)? = continuation.objectValue?["liveSteering"],
               let process = continuation.objectValue?["process"]?.stringValue, UUID(uuidString: process) != nil else {
             throw AgentConversationStore.Failure(message: "The queued send's initiating restrictions are incomplete or unreadable.")
@@ -75,7 +81,8 @@ public struct AgentConversationQueued: Codable, Sendable, Equatable {
             throw AgentConversationStore.Failure(message: "The app restarted before the queued send's current steering could be verified.")
         }
         var resumed = turn
-        for mode in modes { resumed.fileAccessCeiling = .init(mode) }
+        if let ownWork { resumed.ownWork = ownWork }
+        if !ceiling.modes.isEmpty { resumed.fileAccessCeiling = ceiling }
         if !steeredBy.isEmpty {
             resumed.peerSteering = PeerDataTaint(dataRoot: turn.dataRoot, restoring: steeredBy)
         }

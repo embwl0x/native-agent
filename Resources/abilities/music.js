@@ -4,7 +4,7 @@
  "answers": {
  "music.control": {"summary": "Play, pause, stop or skip; play takes seconds (1–30) and stops itself",
  "description": "Play a playlist or exact song by name. Requires Music → Write. Returns now_playing unless a hold is cancelled or its stop fails.",
- "class": "write", "irreversible": false, "screen": true, "args": {"type": "object", "properties": {
+ "class": "write", "irreversible": false, "screen": true, "returns": {"action_performed": "str", "now_playing?": {"state": "str", "since": "str", "since_basis": "str", "observed_since": "str", "observed_at": "str", "isPlaying": "bool", "playerState": "str", "track?": {"name": "str", "artist": "str", "album": "str", "duration_seconds": "num", "position_seconds": "num"}, "reason?": "str"}, "actions?": "str", "playlist?": "str", "track?": "str", "seconds?": "int", "bounded_outcome?": "str", "control_receipt?": "any"}, "args": {"type": "object", "properties": {
  "action": {"type": "string", "enum": ["play", "pause", "stop", "toggle", "next", "previous"],
  "description": "Stop ends playback. Pause keeps its position. A playlist or track defaults to play. Empty input reads playback."},
  "playlist": {"type": "string", "description": "Playlist name to play."},

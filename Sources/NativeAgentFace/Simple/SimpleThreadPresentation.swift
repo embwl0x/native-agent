@@ -40,6 +40,34 @@ struct SimpleThreadHeader<Mark: View>: View {
     }
 }
 
+struct SimpleThreadLine<Mark: View, Trailing: View>: View {
+    let title: String
+    let subtitle: String?
+    @ViewBuilder let mark: () -> Mark
+    @ViewBuilder let trailing: () -> Trailing
+
+    var body: some View {
+        HStack(spacing: NativeAgentSpacing.sm) {
+            mark()
+            HStack(spacing: NativeAgentSpacing.sm) {
+                Text(title)
+                    .font(ShellType.labelSemibold)
+                    .foregroundStyle(ShellInk.quiet)
+                    .accessibilityAddTraits(.isHeader)
+                    .layoutPriority(1)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(ShellType.label)
+                        .foregroundStyle(ShellInk.quiet)
+                }
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+            trailing()
+        }
+    }
+}
+
 struct SimpleTranscriptEntry: View, Equatable {
     let speaker: String
     let text: String
@@ -67,13 +95,9 @@ struct SimpleTranscriptEntry: View, Equatable {
         }
         .accessibilityElement(children: .combine)
     }
-
-    nonisolated static func inline(_ text: String) -> AttributedString {
-        ChatRichContentParser.inline(text).presentation
-    }
 }
 
-struct SimpleLiveText: View {
+private struct SimpleLiveText: View {
     let text: String
     @State private var rendered: AttributedString?
 
@@ -87,7 +111,7 @@ struct SimpleLiveText: View {
         }
         .task(id: text) {
             let parsed = await Task.detached(priority: .userInitiated) { [text] in
-                SimpleTranscriptEntry.inline(text)
+                ChatRichContentParser.inline(text).presentation
             }.value
             guard !Task.isCancelled else { return }
             rendered = parsed

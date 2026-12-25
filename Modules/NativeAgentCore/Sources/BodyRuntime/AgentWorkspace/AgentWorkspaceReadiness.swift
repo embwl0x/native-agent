@@ -75,12 +75,12 @@ package enum AgentWorkspaceReadiness {
             if let cause {
                 content["permission_note"] = .string(
                     "Mac permission settings are unavailable: \(cause) Integration actions are hidden until the saved authority is repaired.")
-                content["permission_remedy"] = Repair.why(owner: "security/mac_integration_permissions.json", tap: "Trust > Mac",
+                content["permission_remedy"] = Repair.why(owner: "security/mac_integration_permissions.json", tap: "Trust > Apps and features",
                     instruction: "Preserve the saved permission bytes and repair the authority before continuing.")
             }
             content["hidden_permission_actions"] = .int(Int64(hidden))
             if content["preview_note"] != nil, permissions?.operatorWriteOff.contains("mail") == true {
-                content["preview_note"] = .string("Open a recent message to read its body. Mail is read-only; sending and replying are turned off.")
+                content["preview_note"] = .string("Apple Mail is read-only. Sending and replying are off.")
             }
             if content["conversation_note"] != nil, permissions?.operatorWriteOff.contains("messages") == true {
                 let history = content["history_status"] == .string("available")

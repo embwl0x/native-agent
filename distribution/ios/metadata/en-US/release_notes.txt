@@ -1,8 +1,9 @@
-NativeAgent 0.6.13 for iPhone and iPad goes with NativeAgent 0.6.13 on your Mac.
+Use this release with NativeAgent 0.6.31 on your Mac. To update from 0.6.30, choose NativeAgent → Check for updates… on the Mac.
 
-- Reads everything a 0.6.13 Mac shares: chat, approvals, inbox, memories and models.
-- Only a decision still owed sits at the bottom of the chat; a request that already finished, failed or expired stays with its turn and in Activity.
-- Approvals you answer on the phone settle through the same signed path as the Mac, and the card shows what happened.
-- Leaner: much of the phone's code was simplified with nothing taken away.
+• Select a line of an answer and choose Reply to selection. Type your question or ask aloud.
+• Hold the voice key and release to send, or tap to keep the microphone open. Continue reading lets you resume an interrupted reading when the words still match.
+• Search messages and attachment names in the drawer, even when you’re offline.
+• Send a link, photo or file from the Share sheet without opening NativeAgent.
+• See your code while the device asks to pair. The phone tells you when the Mac confirms your request is waiting.
 
-Requires NativeAgent on a Mac signed in to the same Apple Account.
+Keep the Mac awake and online with NativeAgent open for new replies.

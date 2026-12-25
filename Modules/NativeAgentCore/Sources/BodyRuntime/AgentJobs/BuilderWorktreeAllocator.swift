@@ -1,5 +1,6 @@
 import Foundation
 import NativeAgentCore
+import NativeAgentShared
 import CryptoKit
 import MacNerves
 import PersistenceCore
@@ -414,9 +415,7 @@ package actor BuilderWorktreeAllocator {
     }
 
     private func stableToken(_ value: String) -> String {
-        SHA256.hash(data: Data(InstallPaths.current.name(value).utf8)).prefix(8).map {
-            String(format: "%02x", $0)
-        }.joined()
+        SHA256Hex.encode(SHA256.hash(data: Data(InstallPaths.current.name(value).utf8)).prefix(8))
     }
 
     package nonisolated static func detail(_ result: GitResult) -> String {

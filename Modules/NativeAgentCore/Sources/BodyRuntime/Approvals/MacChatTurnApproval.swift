@@ -21,12 +21,10 @@ public enum TurnApprovalRead {
                   requestedAt >= turnStartedAt else { return nil }
             return (row, requestedAt)
         }
-        guard !candidates.isEmpty else { return nil }
-
-        let chosen = candidates
+        let chosen = candidates.lazy
             .map { (candidate: $0, outcome: $0.row.decidedByPersonsWord ? ApprovalRequest.Outcome.approved
                 : ApprovalRequest.Outcome(status: $0.row.status, decision: $0.row.decision)) }
-            .sorted { lhs, rhs in
+            .min { lhs, rhs in
                 let lhsPending = lhs.outcome == .pending
                 let rhsPending = rhs.outcome == .pending
                 if lhsPending != rhsPending { return lhsPending }
@@ -35,7 +33,6 @@ public enum TurnApprovalRead {
                 }
                 return lhs.candidate.row.id < rhs.candidate.row.id
             }
-            .first
 
         guard let chosen else { return nil }
         return MacChatTurnCardApproval(

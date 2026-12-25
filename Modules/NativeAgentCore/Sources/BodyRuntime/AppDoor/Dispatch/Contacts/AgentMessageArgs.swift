@@ -5,7 +5,7 @@ import PersistenceCore
 struct AgentMessageArgs: DoorArgs {
     static let rootSchemaConstraints: [String: JSONValue] = ["additionalProperties": .bool(false)]
     static let argumentNames = ["agent": ["to"]]
-    static let agentField = DoorFieldDescriptor.string("agent", """
+    static let agentField = DoorFieldDescriptor.thing("agent", AgentContactEntry.self, """
         A unique saved participant name or handle, bot:<UUID>, or peer:<UUID> from agent.contacts. Ambiguous names need an exact reference; \
         never guess.
         """, required: true, subject: true)
@@ -30,10 +30,10 @@ struct AgentMessageArgs: DoorArgs {
         true checks this contact's send route end to end without sending anything (agent.verify uses it). Omit to send.
         """).nullable()
     static let waitSecondsField = DoorFieldDescriptor.int("wait_seconds", """
-        Wait for a live lane's reply inline: maximum 120; 0 sends and continues; expects_reply:false holds at most 2 for its receipt. \
+        Wait for a live lane's reply inline, at most 120; 0 sends and continues; expects_reply:false holds at most 2 for its receipt. \
         Omitted, it is 20, or 2 when the contact's last three counted sends got no answer within 20 seconds (wait_detail says so). Async lanes ignore the wait and say \
         wait_ignored:lane_is_async. Timeout keeps the queued receipt; the later answer still arrives once.
-        """, minimum: 0, maximum: 120).nullable()
+        """, minimum: 0).nullable()
     static let conversationIDField = DoorFieldDescriptor.string("conversation_id", """
         Advanced override: exact existing remote conversation identity. Normally omit; the app remembers it. A failed resume never \
         falls back to a fresh conversation. Bots retain their own conversation.
@@ -60,7 +60,7 @@ struct AgentMessageArgs: DoorArgs {
     let taskID: String?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        agent = try door.requiredString(Self.agentField)
+        agent = try door.thingID(Self.agentField) ?? ""
         text = try door.requiredString(Self.textField)
         files = try door.objects(Self.filesField, as: AgentMessageFiles.Attachment.self)
         conversation = try door.string(Self.conversationField)

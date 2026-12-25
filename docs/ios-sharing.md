@@ -1,49 +1,51 @@
 # iOS Share extension
 
-Share text, a URL, an image, or a PDF into the phone's Chat queue.
-`ShareViewController` presents the sheet, `SharedChatInbox` owns the local
-handoff, and `ChatStore` imports it.
+Share text, a link, a picture or any file to the agent from any app. It goes when the user taps
+**Send**, without opening NativeAgent.
 
-Choose **Share to NativeAgent** in the source app. Add an optional note, tap
-**Save**, then **Done**, and open NativeAgent. The sheet uses the paired
-agent's cached name when available and requires the cached pairing fingerprint
-to save. The companion opens Chat and imports the item into the selected
-conversation's durable queue. A paused queue stays paused.
+Choose **Share to NativeAgent** in the source app, add an optional note, and tap **Send**. The sheet
+uses the paired agent's name, needs the pairing, and names the conversation open in the companion,
+which is where the item goes.
 
-## Storage and limits
+## How it goes
 
-`SharedChatInbox` writes an atomic file under `ChatShareInbox/` in the
-shared App Group. The phone app handles transport after it imports the file.
-`ChatStore` retains the share UUID and pairing in the queued send and
-saves a versioned acceptance receipt after confirming that the queue
-checkpoint contains the send. `SharedChatInbox` retires the transferred file
-after that receipt is saved. An older receipt needs a matching queued send
-for the original pairing before the file can be retired. If the queue lacks
-that send, the app reports the unconfirmed handoff and leaves the file waiting.
-`SharedChatInbox` moves an
-unreadable handoff intact to `ChatShareInbox/Unreadable` and a handoff
-missing a saved pairing to `ChatShareInbox/Unbound`, and reports the outcome.
-A full queue leaves the handoff waiting. The importer retries when space opens.
+`ShareSending` signs the message once, with the pairing key `SharedPairingKey` keeps in the shared
+Keychain group, and `SharedChatInbox` writes that signed message to a file under `ChatShareInbox/`
+in the App Group before anything is sent. The extension then writes it into the conversation's zone
+with `UserPen`, the pen the app uses, and removes the file. The message's ID is the share's UUID, so
+the same file again is the same message. What the user typed is the message's `text`; what they
+shared is its own signed field, `handed`, so shared words are never read as the user's. The signed
+metadata says the message is a share (`BridgeMessage.isShare`), so a long text that goes as a file
+is known for one too.
+
+If iCloud cannot be reached, or the sheet is closed early, the file stays and the sheet says it
+waits. The app sends it by itself the next time it is awake, in the line of the conversation it was
+shared to, and looks for one the extension had signed in iCloud before it goes again. When the
+extension cannot read the key, the app uses the phone’s Chat choices when it queues the unsigned
+item and signs it before sending. An already signed message keeps its original choices.
+
+An unsigned item whose conversation cannot be found waits in the open one, says so, and goes only on
+a tap. An item from an earlier pairing waits as a message for that pairing. `SharedChatInbox` moves
+an unreadable item intact to `ChatShareInbox/Unreadable` and one without a saved pairing to
+`ChatShareInbox/Unbound`, and says so.
+
+## Limits
 
 | Limit | Value |
 | --- | --- |
-| Incoming item providers per share, including text and URLs | 4 |
-| Waiting handoffs | 20 |
-| Combined text and note | 64 KiB UTF-8 |
-| Encoded envelope | Shared bridge budget, with 16 KiB reserved for send metadata |
+| Items per share, text and URLs included | 4 |
+| Shares waiting to go | 20 |
+| Text and note together | 64 KiB UTF-8 |
+| Each attachment | The chat's own per-file limit, 10 MB |
 
-`MobileChatAttachmentPreparation` prepares JPEGs with a longest side of
-at most 1,400 pixels. Attachments obey the shared chat per-file limit.
-Oversized PDFs or envelopes surface an error before Save succeeds.
-[Mobile transport](mobile_companion.md#transport-architecture)
+`MobileChatAttachmentPreparation` draws a picture as large as current models take in whole. Each
+keeps when it was taken, and where only while the Location sense is on, which the app tells the
+sheet through the App Group (`SharedChatInbox.sharesPicturePlace`). A folder is not a file and does
+not go. What is too large says so before anything is kept.
 
-## Signing and installed check
+## Signing
 
-`iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig` declares the app,
-Share extension, and App Group IDs. Provision both targets for that group.
-The Share target's entitlement requests the App Group, and the mobile project
-embeds `NativeAgentShare.appex`. [iOS archive workflow](app_store_submission.md#archive-and-submission)
-
-On the installed companion, save one Safari URL with a note and open
-NativeAgent. Look for both in the queued message, then confirm that pairing
-delivers it to the selected conversation. The handoff confirms local Save.
+`iOS/NativeAgentMobile/Config/CanonicalIdentifiers.xcconfig` declares the app, Share extension and
+App Group IDs. Both targets need that group, and the Share App ID needs iCloud with the app's
+CloudKit container, since the Share entitlements request both. The mobile project embeds
+`NativeAgentShare.appex`. [Archive and submission](app_store_submission.md#archive-and-submission)

@@ -59,7 +59,6 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
     public var loopBudget: OrganismLoopBudget
     public var notificationRequiresReceipt: Bool
     public var directives: [String]
-    public var reviewSignals: [String]
 
     public init(
         generatedAt: Date,
@@ -68,8 +67,7 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         claimDiscipline: OrganismClaimDiscipline = .normal,
         toolStrategy: OrganismToolStrategy = .normal,
         notificationRequiresReceipt: Bool = false,
-        directives: [String] = [],
-        reviewSignals: [String] = []
+        directives: [String] = []
     ) {
         self.generatedAt = generatedAt
         self.enabled = enabled
@@ -79,7 +77,6 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         self.loopBudget = .normal
         self.notificationRequiresReceipt = notificationRequiresReceipt
         self.directives = Self.cleanLines(directives, limit: 180, maximumCount: 6)
-        self.reviewSignals = Self.cleanLines(reviewSignals, limit: 120, maximumCount: 6)
     }
 
     public static func from(snapshot: OrganismSnapshot) -> OrganismBehaviorPosture? {
@@ -113,12 +110,10 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
     }
 
     public func privateRuntimeContext() -> String {
-        var items = directives.filter { $0 != Self.defaultDirective }
-        items += reviewSignals.map { "Review: \($0)." }
-        guard !items.isEmpty else { return "" }
-        return "Ops (follow silently): " + items.joined(separator: " ")
+        directives.filter { $0.hasPrefix(Self.painOpening) }.joined(separator: "\n")
     }
 
+    private static let painOpening = "My hand hurts: "
     static let defaultDirective = "Tie completion claims to observed results, not intention."
 
     private static func postureName(
@@ -191,7 +186,7 @@ public struct OrganismBehaviorPosture: Codable, Sendable, Equatable {
         var out: [String] = [defaultDirective]
         for pain in bodySchema.handPain {
             let cause = pain.cause.isEmpty ? "cause not recorded in the action's receipt" : pain.cause
-            out.append("My hand hurts: \(pain.act) — \(cause)")
+            out.append("\(painOpening)\(pain.act) — \(cause)")
         }
         if bodySchema.providerPathRequiresCaution || bodySchema.toolPathRequiresCaution || predictionSummary.strategyCaution >= 0.18 {
             out.append("After provider or action brittleness, verify before retrying or saying the work is done.")

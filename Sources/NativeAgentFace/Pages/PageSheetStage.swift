@@ -1,12 +1,12 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `PageSheetStage.swift` | How a page opens a destination: `pageSheet(isPresented:)` and `pageSheet(item:)` present the system sheet, except under a `PageSheetStage` (`stagesSheets`, each HUD pane's own), where the destination takes the pane in place on the pane's own glass: its `ShellSheetHeader`'s title and Done become the stage's bar (`sheetBarInPlace`; a destination with no header gets the bar with Done alone), above it the rest of the pane given to the destination as the pane gives a page, its own size and never inside a scroll (`shellSheetFrame` filling it with no minimum, `PageSheetFrame`), so a list, scroll or editor in it is its one scroll at the pane's full height, and a destination with none scrolls itself there (`scrollsInPlace`), a destination it opens staged over it in turn, the swap crossfading; a presentation offers itself to the nearest stage host's own room (`PageSheetRoom`), its view refreshed each time its presenter draws and withdrawn as it ends, the newest offered on top, so a host learns of its destinations without reading the page beneath; the content beneath stays mounted, hidden, disabled, out of accessibility and out of chat's commands (its own `chatStage`, not shown), given back as it was; a page that is hidden (its `facePageStage` not shown) presents nothing, and one shown when its page is left closes with the leave, its binding cleared; each presentation is its own `SheetInPlace`, closed through its one `close` however it ends (its Done, `SheetDismiss`, Escape sent by the HUD to the most recently drawn one, `top`, a pane leaving, `closeAll`, its presenter going), which clears its own binding only while it is still the one shown and runs `onDismiss` once; a replacement ends it the way the system sheet does (a new item ends the old one with its `onDismiss`, a Boolean sheet whose content changes ends nothing); `sheetRoom` caps the width and height of a system sheet opened inside a stage at the stage's own, its minimum and ideal both yielding to that room; `sheetFaceStyle` keeps the pane's face style where a sheet draws the Mac's |
+// Blueprint: | `PageSheetStage.swift` | How a page opens a destination: `pageSheet(isPresented:)` and `pageSheet(item:)` present the system sheet, except under a `PageSheetStage` (`stagesSheets`, each HUD pane's own), where the destination takes the pane in place on the pane's own glass: its `ShellSheetHeader`'s title and Done become the stage's bar (`sheetBarInPlace`; a destination with no header gets the bar with Done alone), above it the rest of the pane given to the destination as the pane gives a page, its own size and never inside a scroll (`shellSheetFrame` filling it with no minimum, `PageSheetFrame`), so a list, scroll or editor in it is its one scroll at the pane's full height, and a destination with none scrolls itself there (`scrollsInPlace`), a destination it opens staged over it in turn, the swap crossfading; a presentation offers itself to the nearest stage host's own room (`PageSheetRoom`), its view refreshed each time its presenter draws and withdrawn as it ends, the newest offered on top, so a host learns of its destinations without reading the page beneath; the content beneath stays mounted, hidden, disabled, out of accessibility and out of chat's commands (its own `chatStage`, not shown), given back as it was; a page that was left (`FaceStage.left`) presents nothing, and one shown when its page is left closes with the leave, its binding cleared, while a pane only folded keeps its destination mounted, a system sheet stepping out of sight and back with it; each presentation is its own `SheetInPlace`, closed through its one `close` however it ends (its Done, `SheetDismiss`, Escape sent by the HUD to the pane's most recently drawn one, `top`, a pane closing, `closeAll`, its presenter going), which clears its own binding only while it is still the one shown and runs `onDismiss` once; a replacement ends it the way the system sheet does (a new item ends the old one with its `onDismiss`, a Boolean sheet whose content changes ends nothing); that room's size, read where a sheet draws and never by the page, caps the width and height of a system sheet at the size of the main window or stage that opened it, its minimum and ideal both yielding to that room; `sheetFaceStyle` keeps the pane's face style where a sheet draws the Mac's |
 
 @MainActor
 final class PageSheetStage {
     let bar: @MainActor (String?, @escaping @MainActor () -> Void) -> AnyView
-    private(set) var shown: [SheetInPlace] = []
-    private static var order = 0
+    var changed: (@MainActor () -> Void)?
+    private(set) var shown: [SheetInPlace] = [] { didSet { changed?() } }
 
     init(bar: @escaping @MainActor (String?, @escaping @MainActor () -> Void) -> AnyView) {
         self.bar = bar
@@ -20,8 +20,6 @@ final class PageSheetStage {
 
     fileprivate func drawn(_ place: SheetInPlace) {
         guard !place.settled, !shown.contains(where: { $0 === place }) else { return }
-        Self.order += 1
-        place.order = Self.order
         shown.append(place)
     }
 
@@ -34,7 +32,6 @@ final class PageSheetStage {
 final class SheetInPlace {
     let id = UUID()
     let stage: PageSheetStage
-    fileprivate(set) var order = 0
     fileprivate var settled = false
     fileprivate weak var room: PageSheetRoom?
     private let closing: @MainActor (SheetInPlace) -> Void
@@ -56,6 +53,7 @@ struct PageSheetEntry {
 @MainActor @Observable
 final class PageSheetRoom {
     private(set) var entries: [PageSheetEntry] = []
+    fileprivate(set) var size: CGSize?
 
     fileprivate func offer(_ place: SheetInPlace, _ view: AnyView) {
         if let index = entries.firstIndex(where: { $0.place === place }) {
@@ -74,7 +72,6 @@ extension EnvironmentValues {
     @Entry var pageSheetStage: PageSheetStage? = nil
     @Entry var pageSheetRoom: PageSheetRoom? = nil
     @Entry var sheetInPlace: SheetInPlace? = nil
-    @Entry var sheetRoom: CGSize? = nil
 }
 
 private struct SheetBarWords: @unchecked Sendable {
@@ -129,15 +126,26 @@ extension View {
     }
 }
 
+struct WindowSheetRoom: ViewModifier {
+    @State private var room = PageSheetRoom()
+
+    func body(content: Content) -> some View {
+        content.environment(\.pageSheetRoom, room)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { room.size = $0 }
+    }
+}
+
 struct PageSheetFrame: ViewModifier {
     let size: ShellSheetSize
     @Environment(\.sheetInPlace) private var place
-    @Environment(\.sheetRoom) private var room
+    @Environment(\.pageSheetRoom) private var room
 
     func body(content: Content) -> some View {
         if place == nil {
-            content.frame(minWidth: min(size.minimum.width, room?.width ?? .infinity), idealWidth: min(size.ideal.width, room?.width ?? .infinity),
-                          minHeight: min(size.minimum.height, room?.height ?? .infinity), idealHeight: min(size.ideal.height, room?.height ?? .infinity))
+            let most = room?.size ?? CGSize(width: CGFloat.infinity, height: .infinity)
+            content.frame(minWidth: min(size.minimum.width, most.width), idealWidth: min(size.ideal.width, most.width),
+                          maxWidth: room?.size?.width, minHeight: min(size.minimum.height, most.height),
+                          idealHeight: min(size.ideal.height, most.height), maxHeight: room?.size?.height)
         } else {
             content.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -203,22 +211,21 @@ private struct PageSheetPresenter<Sheet: View>: ViewModifier {
     @Environment(\.pageSheetStage) private var stage
     @Environment(\.pageSheetRoom) private var room
     @Environment(\.facePageStage) private var pageStage
-    private var pageShown: Bool { pageStage.shown }
     @State private var showing = PageSheetShowing()
 
     func body(content: Content) -> some View {
         Group {
             if let stage, let room {
                 let binding = $isPresented
-                let place = showing.present(isPresented && pageShown ? AnyHashable(true) : nil, on: stage, in: room,
+                let place = showing.present(isPresented && !pageStage.left ? AnyHashable(true) : nil, on: stage, in: room,
                                             clear: { binding.wrappedValue = false }, onDismiss: onDismiss)
                 content.modifier(PageSheetStaging(showing: showing, place: place, view: place == nil ? nil : AnyView(sheet())))
             } else {
-                content.sheet(isPresented: Binding(get: { isPresented && pageShown }, set: { isPresented = $0 }),
+                content.sheet(isPresented: Binding(get: { isPresented && pageStage.shown }, set: { if !pageStage.folded { isPresented = $0 } }),
                               onDismiss: onDismiss, content: sheet)
             }
         }
-        .onChange(of: pageShown) { _, shown in if !shown, isPresented { isPresented = false } }
+        .onChange(of: pageStage.left) { _, left in if left, isPresented { isPresented = false } }
     }
 }
 
@@ -229,21 +236,20 @@ private struct PageSheetItemPresenter<Item: Identifiable, Sheet: View>: ViewModi
     @Environment(\.pageSheetStage) private var stage
     @Environment(\.pageSheetRoom) private var room
     @Environment(\.facePageStage) private var pageStage
-    private var pageShown: Bool { pageStage.shown }
     @State private var showing = PageSheetShowing()
 
     func body(content: Content) -> some View {
         Group {
             if let stage, let room {
                 let binding = $item
-                let place = showing.present(pageShown ? item.map { AnyHashable($0.id) } : nil, on: stage, in: room,
+                let place = showing.present(pageStage.left ? nil : item.map { AnyHashable($0.id) }, on: stage, in: room,
                                             clear: { binding.wrappedValue = nil }, onDismiss: onDismiss)
                 content.modifier(PageSheetStaging(showing: showing, place: place, view: place == nil ? nil : item.map { AnyView(sheet($0)) }))
             } else {
-                content.sheet(item: Binding(get: { pageShown ? item : nil }, set: { item = $0 }), onDismiss: onDismiss, content: sheet)
+                content.sheet(item: Binding(get: { pageStage.shown ? item : nil }, set: { if !pageStage.folded { item = $0 } }), onDismiss: onDismiss, content: sheet)
             }
         }
-        .onChange(of: pageShown) { _, shown in if !shown, item != nil { item = nil } }
+        .onChange(of: pageStage.left) { _, left in if left, item != nil { item = nil } }
     }
 }
 
@@ -264,7 +270,6 @@ private struct PageSheetStageHost: ViewModifier {
     let stage: PageSheetStage
     @Environment(\.chatStage) private var chatStage
     @State private var room = PageSheetRoom()
-    @State private var size: CGSize?
 
     func body(content: Content) -> some View {
         let top = room.entries.last
@@ -276,15 +281,14 @@ private struct PageSheetStageHost: ViewModifier {
             .allowsHitTesting(!covered)
             .accessibilityHidden(covered)
             .faceStage(\.chatStage, shown: !covered && chatStage.shown)
-            .environment(\.sheetRoom, size)
             .animation(NativeAgentMotion.crossfade, value: covered)
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { room.size = $0 }
             .overlay(alignment: .topLeading) {
                 ZStack(alignment: .topLeading) {
                     if let top {
                         PageSheetLayer(entry: top, stage: stage)
                             .id(top.place.id)
-                            .transition(.opacity)
+                            .transition(NativeAgentMotion.reveal(anchor: .center))
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -41,6 +41,7 @@ extension TurnEngine {
         completionState: TurnEngineResult.CompletionState = .completed,
         afterTurn: Bool = true,
         took: String? = nil,
+        shown: ShownRecall?,
         turn: Turn, work: ChatTurnWork
     ) async -> TurnEngineResult {
         let recalledIds = ctx.resolvedRecalledIds
@@ -53,7 +54,8 @@ extension TurnEngine {
                 sessionId: sessionId,
                 surface: surface,
                 took: took,
-             turn: turn,work: work)
+                recalled: completionState == .completed ? shown : nil,
+                turn: turn, work: work)
         }
         let endNs = DispatchTime.now().uptimeNanoseconds
         let elapsedMs = Int((endNs &- startNs) / 1_000_000)
@@ -95,9 +97,13 @@ extension TurnEngine {
         }
         for (run, words) in stopped.sorted(by: { $0.value < $1.value }) {
             do {
-                try await MyQueue.addResume(DeskStep(words: words, when: "own_turn", peers: steer.sources, elevated: steer.elevated,
-                                                   session: turn.verifiedSessionID, origin: origin,
-                                                   replyRoute: TurnEnvelope.current(turn: turn, surface: surface).persistedMetadata()), run: run, store: store)
+                var step = DeskStep(words: words, when: "own_turn", peers: steer.sources, elevated: steer.elevated,
+                                    session: turn.verifiedSessionID, origin: origin,
+                                    replyRoute: TurnEnvelope.current(turn: turn, surface: surface).persistedMetadata(),
+                                    fileAccessCeiling: turn.fileAccessCeiling, turn: turn.id)
+                step.run = turn.run
+                step.ownWork = turn.ownWork
+                try await MyQueue.addResume(step, run: run, store: store)
             } catch {
                 nativeLog("[my-queue] a stopped skill run was not queued: \(error)")
             }
@@ -115,6 +121,7 @@ extension TurnEngine {
     func runToolDispatchRound(
         providerCalls: [ParsedToolCall], invocationIDs: [String], holds: [String?],
         iterationRawText: String,
+        thoughts: RoundThoughts = .init(),
         ctx: TurnContext,
         surface: String,
         sessionId: String?,
@@ -129,14 +136,9 @@ extension TurnEngine {
         markerCodec: TextMarkerCodec? = nil,
         toolBoundaryReason: LLMToolBoundaryReason? = nil,
         turn: Turn, work: ChatTurnWork
-    ) async throws -> Bool {
-        let prose = ToolCallParser.stripToolUseMarkers(iterationRawText).trimmingCharacters(in: .whitespacesAndNewlines)
-        var assistantBlocks: [LLMContentBlock] = []
-        if let markerCodec {
-            assistantBlocks.append(.text(markerCodec.throughLastMarker(iterationRawText)))
-        } else if !prose.isEmpty {
-            assistantBlocks.append(.text(prose))
-        }
+    ) async throws {
+        let prose = markerCodec?.throughLastMarker(iterationRawText)
+            ?? ToolCallParser.stripToolUseMarkers(iterationRawText).trimmingCharacters(in: .whitespacesAndNewlines)
         let roundBase = dispatches.count
         let pairedIds = providerCalls.enumerated().map { idx, call in
             call.id.isEmpty
@@ -144,16 +146,18 @@ extension TurnEngine {
                 : call.id
         }
         if toolCallCodec == .textMarkers, markerCodec == nil {
+            var assistantBlocks = thoughts.message(prose)
             for (call, id) in zip(providerCalls, pairedIds) {
                 let replay = try toolCallCodec.replayedCall(id: id, name: call.name, input: call.input)
                 assistantBlocks.append(contentsOf: replay.content)
             }
             conversation.append(LLMMessage(role: .assistant, content: assistantBlocks))
         } else {
-            conversation.append(try ToolCallCodec.assistantMessage(prose: assistantBlocks, calls: providerCalls,
-                pairedIDs: pairedIds, markerCodec: markerCodec))
+            conversation.append(try ToolCallCodec.assistantMessage(prose: prose, calls: providerCalls,
+                pairedIDs: pairedIds, markerCodec: markerCodec, thoughts: thoughts))
         }
 
+        if let assistant = conversation.last { work.imageRound?.include(assistant) }
         var active = turn
         let carries = HeldSends.Carries(turn: &active)
         defer { carries.finish() }
@@ -177,14 +181,12 @@ extension TurnEngine {
         conversation.append(contentsOf: LocalToolImage.continuation(toolResultBlocks))
         for block in toolResultBlocks {
             if case .toolResult(_, let content, _) = block, let result = try? JSONValue.parse(Data(content.utf8)) {
-                AgentConversationHistoryView.take(result, turn: turn)
+                ContactStory.take(result, turn: turn)
             }
         }
         if let toolBoundaryReason {
             TurnObservation.apply(.boundary(toolBoundaryReason), to: &conversation, surface: surface, turn: turn)
         }
-        LocalToolImage.boundConversation(&conversation)
-        turn.execution?.keepPixels(LocalToolImage.imageNames(conversation))
         if StandingBotContinuity.isHelperTurn(turn: turn), iterationRecords.contains(where: { ChatToolOutcome.isWaitingApproval($0.result) }) {
             turn.execution?.waitForApproval()
         }
@@ -192,12 +194,6 @@ extension TurnEngine {
             .compactMap({ InlineInteractionNeed.interaction(in: $0.result) })
             .first(where: InlineInteractionNeed.blocksTurn) {
             turn.execution?.waitForInteraction(waiting)
-        }
-        return toolResultBlocks.allSatisfy { block in
-            switch block {
-            case .image, .toolResult(_, _, true): false
-            default: true
-            }
         }
     }
 

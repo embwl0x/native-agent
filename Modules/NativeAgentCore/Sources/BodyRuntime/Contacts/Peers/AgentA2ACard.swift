@@ -178,7 +178,7 @@ extension AgentPeerDiscovery {
                                   requestID: String = UUID().uuidString.lowercased()) async throws -> JSONValue {
         let listing = try AgentA2AWire.operationRequest("ListTasks", parameters: filters, interface: interface, requestID: requestID)
         let response = try await AgentPeerHTTP.send(conversation: conversation, listing, bearerToken: bearerToken)
-        guard (200..<300).contains(response.statusCode), let payload = response.json else { throw AgentCommunicationError.invalid("task listing unavailable") }
+        guard (200..<300).contains(response.statusCode), let payload = response.json else { throw AgentCommunicationError.invalid(.taskListUnavailable, "task listing unavailable") }
         return try AgentA2AWire.normalizeTaskList(payload, interface: interface, requestID: listing.requestID)
     }
 

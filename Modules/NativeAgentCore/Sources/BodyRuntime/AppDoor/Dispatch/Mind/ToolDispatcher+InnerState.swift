@@ -8,7 +8,7 @@ import PersistenceCore
 
 extension ToolDispatcher {
 
-    func impl_inner_state(input: InnerStateArgs, surface: String, turn: Turn) async -> JSONValue {
+    func impl_inner_state(input: InnerStateArgs, surface: String, turn: Turn) async throws -> JSONValue {
         let requested = Self.innerStateWindowHours(input.windowHours)
         let detail: CognitiveInnerStateReading.Detail =
             (input.detail?.lowercased() == "full") ? .full : .compact
@@ -42,20 +42,25 @@ extension ToolDispatcher {
         let request = CognitiveCapsuleRequest(
             surface: surface, userMessage: turn.userText ?? "", sessionId: session, turnKind: .live)
         let reading = await mind.innerStateReading(windowHours: requested, detail: detail, request: request, audience: audience)
-        let state = Self.innerStateJSON(reading, requestedWindowHours: input.windowHours)
-        guard case .object(var fields) = state else { return state }
-        if detail == .full, reading.available, reading.detail != .full {
-            fields["full_detail"] = .string("outside this turn's view: felt_moments is not read here, so its empty list says nothing; a turn with the user reads it")
+        var night: NextNight?
+        if !turn.untrustedSteering {
+            do { night = try await NextNight(mind.nextNight()) }
+            catch { night = NextNight(unavailable: error.localizedDescription) }
         }
-        if turn.untrustedSteering {
-            fields["person_day"] = nil
-            if !reading.available { fields["people"] = .array([]) }
-        } else {
-            do { fields["next_night"] = try await mind.nextNight() }
-            catch { fields["next_night"] = .object(["state": .string("unavailable"), "reason": .string(error.localizedDescription)]) }
+        let onScreen = "This read is for me. page.show {\"page\":\"cognition\"} puts my current thoughts on the user's screen."
+        if var closed = Self.innerStateClosed(reading) {
+            closed["next_night"] = try night.map { .object(try $0.fields()) }
+            closed["on_screen"] = .string(onScreen)
+            return .object(closed)
         }
-        fields["on_screen"] = .string("This read is for me. page.show {\"page\":\"cognition\"} puts my current thoughts on the user's screen.")
-        return .object(fields)
+        var state = Self.innerState(reading, requestedWindowHours: input.windowHours)
+        if detail == .full, reading.detail != .full {
+            state.fullDetail = "outside this turn's view: felt_moments is not read here, so its empty list says nothing; a turn with the user reads it"
+        }
+        if turn.untrustedSteering { state.personDay = nil }
+        state.nextNight = night
+        state.onScreen = onScreen
+        return try state.answer(status: "ok")
     }
 
     static func innerStateWindowHours(_ raw: Double?) -> Double {
@@ -96,193 +101,98 @@ extension ToolDispatcher {
         return out as String
     }
 
-    static func innerStateJSON(
-        _ reading: CognitiveInnerStateReading,
-        requestedWindowHours: Double? = nil
-    ) -> JSONValue {
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime]
-        let window = innerStateWindowFields(
-            requested: requestedWindowHours, applied: reading.windowHours)
-
-        let unavailableReason: String?
+    private static func innerStateClosed(_ reading: CognitiveInnerStateReading) -> [String: JSONValue]? {
+        let reason: String
         switch reading.availability {
-        case .available: unavailableReason = nil
-        case .disabled: unavailableReason = "cognition is switched off"
-        case .notRunning: unavailableReason = "the cognition runtime is not running"
-        case .bootstrapFailed(let reason): unavailableReason = innerStateSafeText(reason, limit: 320)
+        case .available: return nil
+        case .disabled: reason = "cognition is switched off"
+        case .notRunning: reason = "the cognition runtime is not running"
+        case .bootstrapFailed(let failure): reason = innerStateSafeText(failure, limit: 320)
         }
-        if let unavailableReason {
-            return .object([
-                "status": .string(reading.availability == .disabled ? "ok" : "unavailable"),
-                "available": .bool(false),
-                "generated_at": .string(iso.string(from: reading.generatedAt)),
-                "detail": .string(reading.detail.rawValue),
-                "reason": .string(unavailableReason),
-            ].merging(window) { current, _ in current })
-        }
-
-        var now: [String: JSONValue] = [:]
-        now["felt"] = reading.fingerprint.map(JSONValue.string) ?? .null
-        if !reading.feltHistory.isEmpty {
-            now["felt_history"] = .array(reading.feltHistory.sorted { $0.key > $1.key }.map { at, words in
-                .object(["at": .string(iso.string(from: Date(timeIntervalSince1970: at))),
-                    "words": .string(words.contains("|")
-                        ? words.split(separator: "|").compactMap { $0.split(separator: ":", maxSplits: 1).last.map(String.init) }.joined(separator: ", ")
-                        : words)])
-            })
-        }
-        if let named = reading.namedFeeling {
-            now["named"] = .object(["name": .string(named.name.rawValue), "strength": .double((named.strength * 100).rounded() / 100),
-                "since": .string(iso.string(from: named.at))])
-        }
-        now["about"] = reading.fingerprintSubject.map {
-            .string(innerStateSafeText($0, limit: CognitiveInnerStateReading.careSubjectCharacters))
-        } ?? .null
-        func registerJSON(_ chosen: CognitiveChosenRegister) -> JSONValue {
-            .object([
-                "name": .string(innerStateSafeText(chosen.choice.name, limit: 80)),
-                "stretch": .string(chosen.choice.stretch.rawValue),
-                "until": chosen.choice.until.map { .string(iso.string(from: $0)) } ?? .null,
-                "exchange_at": .string(iso.string(from: chosen.at)),
-                "source": .string(innerStateSafeText(chosen.choice.source, limit: 240)),
-            ])
-        }
-        now["chosen_register"] = reading.chosenRegister.map(registerJSON) ?? .null
-
-        var body: [String: JSONValue] = [
-            "words": .array(reading.chemistryWords.map(JSONValue.string)),
-        ]
-        body["fatigue"] = reading.fatigue.map(JSONValue.double) ?? .null
-        body["time_of_day"] = reading.timeOfDayPhase.map(JSONValue.string) ?? .null
-
-        var out: [String: JSONValue] = [
-            "status": .string("ok"),
-            "available": .bool(true),
-            "generated_at": .string(iso.string(from: reading.generatedAt)),
-            "detail": .string(reading.detail.rawValue),
-            "now": .object(now),
-            "mood": .object([
-                "word": .string(reading.moodWord),
-                "valence": .double(reading.moodValence),
-                "basis": .int(Int64(reading.moodBasis)),
-            ]),
-            "disposition": .object([
-                "word": .string(reading.dispositionWord),
-                "valence": .double(reading.dispositionValence),
-            ]),
-            "body": .object(body),
-            "felt_moments": .array(reading.feltNodes.map { node in
-                .object([
-                    "when": .string(iso.string(from: node.when)),
-                    "age_hours": .double(
-                        (reading.generatedAt.timeIntervalSince(node.when) / 3600 * 10).rounded() / 10),
-                    "selection": .string(node.selection.rawValue),
-                    "subject": node.subject.map {
-                        .string(innerStateSafeText($0, limit: CognitiveInnerStateReading.careSubjectCharacters))
-                    } ?? .null,
-                    "valence": .double(node.valence),
-                    "arousal": .double(node.arousal),
-                    "warmth": .double(node.warmth),
-                ])
-            }),
-            "expectations": .array(reading.expectations.map { expectation in
-                .object([
-                    "label": .string(innerStateSafeText(expectation.label, limit: CognitiveInnerStateReading.subjectLabelCharacters)),
-                    "due": .string(iso.string(from: expectation.due)),
-                    "valence_sign": .int(Int64(expectation.valenceSign)),
-                ])
-            }),
-            "person_day": .object([
-                "title": reading.personDayTitle.map { .string(innerStateSafeText($0, limit: 160)) } ?? .null,
-                "claims": .array(reading.personDay.map { .string(innerStateSafeText($0, limit: 400)) }),
-            ]),
-            "toward": reading.toward.map { toward in
-                var fields: [String: JSONValue] = [
-                    "label": .string(innerStateSafeText(toward.label, limit: CognitiveInnerStateReading.subjectLabelCharacters)),
-                    "source": .string(toward.sourceKind),
-                    "valence_sign": .int(Int64(toward.valenceSign)),
-                    "due": toward.due.map { .string(iso.string(from: $0)) } ?? .null,
-                    "overdue": .bool(toward.isOverdue),
-                ]
-                if let startedAt = toward.peerStartedAt { fields["started_at"] = .string(iso.string(from: startedAt)) }
-                return .object(fields)
-            } ?? .null,
-        ]
-        out["cares"] = .array(reading.cares.map { care in
-            .object([
-                "id": .string(care.id.uuidString),
-                "about": .string(innerStateSafeText(care.about, limit: CognitiveCare.aboutCharacters)),
-                "depth": .string(care.depth),
-                "with": .array(care.with.map { .string(innerStateSafeText($0, limit: 160)) }),
-                "felt": care.felt.map { .string(innerStateSafeText($0, limit: CognitiveCare.feltCharacters)) } ?? .null,
-                "charge": .double((care.charge * 100).rounded() / 100),
-                "open": care.open.map { .string(innerStateSafeText($0, limit: CognitiveCare.openCharacters)) } ?? .null,
-                "stance": care.stance.map { .string(innerStateSafeText($0, limit: CognitiveCare.stanceCharacters)) } ?? .null,
-                "because": care.because.map { .string(innerStateSafeText($0, limit: CognitiveCare.stanceCharacters)) } ?? .null,
-                "would_change_mind": care.wouldChangeMind.map { .string(innerStateSafeText($0, limit: CognitiveCare.stanceCharacters)) } ?? .null,
-            ])
-        })
-        if reading.detail == .full {
-            let lines = reading.growthWeek.isEmpty
-                ? ["No changes recorded in the last 7 days."]
-                : reading.growthWeek
-            out["growth_week"] = .array(lines.map { .string(innerStateSafeText($0, limit: 400)) })
-            out["care_history"] = .array(reading.story.map { .string(innerStateSafeText($0, limit: 400)) })
-        }
-        let knowledge = reading.selfKnowledge
-        out["self_night"] = knowledge.map { .string(innerStateSafeText($0.night, limit: 160)) } ?? .null
-        out["self_unavailable"] = reading.selfKnowledgeIssue.map { .string(innerStateSafeText($0, limit: 320)) } ?? .null
-        out["people_unavailable"] = reading.carePeopleIssue.map { .string(innerStateSafeText($0, limit: 320)) } ?? .null
-        if reading.detail == .full {
-            out["register_choices"] = .array(reading.registerChoices.map(registerJSON))
-            out["register_choices_unavailable"] = reading.registerChoicesIssue.map { .string(innerStateSafeText($0, limit: 320)) } ?? .null
-        }
-        out["traits"] = .array((knowledge?.traits ?? []).map { trait in
-            .object([
-                "when": .string(innerStateSafeText(trait.when, limit: 120)),
-                "i_tend_to": .string(innerStateSafeText(trait.iTendTo, limit: 160)),
-                "shown_by": .array(trait.shownBy.map(JSONValue.string)),
-            ])
-        })
-        out["story"] = .array((knowledge?.story ?? []).map { entry in
-            .object(["line": .string(innerStateSafeText(entry.line, limit: 400)),
-                     "shown_by": .array(entry.shownBy.map(JSONValue.string))])
-        })
-        let people = knowledge?.people ?? []
-        out["people"] = .array(people.prefix(reading.detail == .full ? CognitiveSelfKnowledge.maximumPeople : 2).map { person in
-            .object(["person": .string(innerStateSafeText(person.person, limit: 120)),
-                     "line": .string(innerStateSafeText(person.line, limit: 280))])
-        })
-        out["last_night"] = reading.dream.map { dream in
-            .object([
-                "mood": .string(dream.moodWord),
-                "date": .string(dream.date),
-            ])
-        } ?? .null
-        for (key, value) in window { out[key] = value }
-        return .object(out)
+        return ["status": .string(reading.availability == .disabled ? "ok" : "unavailable"), "available": .bool(false), "reason": .string(reason)]
     }
 
-    static func innerStateWindowFields(
-        requested: Double?, applied: Double
-    ) -> [String: JSONValue] {
-        var fields: [String: JSONValue] = [
-            "window_hours": .double(applied),
-            "window_hours_requested": .double(requested ?? applied),
-            "window_hours_applied": .double(applied),
-        ]
-        guard let requested, requested != applied else { return fields }
+    private static func innerState(_ reading: CognitiveInnerStateReading, requestedWindowHours: Double?) -> InnerStateAnswer {
+        func at(_ date: Date?) -> String? { date.map { NativeTimestampFormat.plainZulu($0) } }
+        func safe(_ text: String?, _ limit: Int) -> String? { text.map { innerStateSafeText($0, limit: limit) } }
+        func register(_ chosen: CognitiveChosenRegister) -> InnerStateAnswer.Register {
+            .init(name: innerStateSafeText(chosen.choice.name, limit: 80), stretch: chosen.choice.stretch.rawValue, until: at(chosen.choice.until),
+                  exchangeAt: NativeTimestampFormat.plainZulu(chosen.at), source: innerStateSafeText(chosen.choice.source, limit: 240))
+        }
+        let full = reading.detail == .full
+        let knowledge = reading.selfKnowledge
+        let history = reading.feltHistory.sorted { $0.key > $1.key }.map { stamp, words in
+            InnerStateAnswer.Felt(at: NativeTimestampFormat.plainZulu(Date(timeIntervalSince1970: stamp)), words: words.contains("|")
+                ? words.split(separator: "|").compactMap { $0.split(separator: ":", maxSplits: 1).last.map(String.init) }.joined(separator: ", ")
+                : words)
+        }
+        let now = InnerStateAnswer.Now(felt: reading.fingerprint,
+            about: safe(reading.fingerprintSubject, CognitiveInnerStateReading.careSubjectCharacters),
+            named: reading.namedFeeling.map {
+                .init(name: $0.name.rawValue, strength: ($0.strength * 100).rounded() / 100, since: NativeTimestampFormat.plainZulu($0.at))
+            },
+            chosenRegister: reading.chosenRegister.map(register), feltHistory: history.isEmpty ? nil : history)
+        let toward = reading.toward.map { toward in
+            InnerStateAnswer.Toward(label: innerStateSafeText(toward.label, limit: CognitiveInnerStateReading.subjectLabelCharacters),
+                source: toward.sourceKind, valenceSign: toward.valenceSign, due: at(toward.due), overdue: toward.isOverdue,
+                startedAt: at(toward.peerStartedAt))
+        }
+        let cares = reading.cares.map { care in
+            let more = care.questions.enumerated().dropFirst().map { index, question in
+                InnerStateAnswer.OpenQuestion(number: index + 1,
+                    question: innerStateSafeText(question.text, limit: CognitiveCare.openCharacters), since: at(question.askedAt))
+            }
+            return InnerStateAnswer.Care(id: care.id.uuidString, about: innerStateSafeText(care.about, limit: CognitiveCare.aboutCharacters),
+                depth: care.depth, with: care.with.map { innerStateSafeText($0, limit: 160) }, felt: safe(care.felt, CognitiveCare.feltCharacters),
+                charge: (care.charge * 100).rounded() / 100, open: safe(care.open, CognitiveCare.openCharacters),
+                openSince: at(care.questions.first?.askedAt), alsoOpen: more.isEmpty ? nil : more,
+                stance: safe(care.stance, CognitiveCare.stanceCharacters), because: safe(care.because, CognitiveCare.stanceCharacters),
+                wouldChangeMind: safe(care.wouldChangeMind, CognitiveCare.stanceCharacters))
+        }
+        let moments = reading.feltNodes.map { node in
+            InnerStateAnswer.FeltMoment(when: NativeTimestampFormat.plainZulu(node.when),
+                ageHours: (reading.generatedAt.timeIntervalSince(node.when) / 3600 * 10).rounded() / 10,
+                subject: safe(node.subject, CognitiveInnerStateReading.careSubjectCharacters), selection: node.selection.rawValue,
+                valence: node.valence, arousal: node.arousal, warmth: node.warmth)
+        }
+        let growth = reading.growthWeek.isEmpty ? ["No changes recorded in the last 7 days."] : reading.growthWeek
+        return InnerStateAnswer(now: now,
+            mood: .init(word: reading.moodWord, valence: reading.moodValence, basis: reading.moodBasis),
+            disposition: .init(word: reading.dispositionWord, valence: reading.dispositionValence, basis: nil),
+            body: .init(words: reading.chemistryWords, fatigue: reading.fatigue, timeOfDay: reading.timeOfDayPhase),
+            toward: toward, cares: cares, feltMoments: moments,
+            expectations: reading.expectations.map {
+                .init(label: innerStateSafeText($0.label, limit: CognitiveInnerStateReading.subjectLabelCharacters),
+                      due: NativeTimestampFormat.plainZulu($0.due), valenceSign: $0.valenceSign)
+            },
+            personDay: .init(title: safe(reading.personDayTitle, 160), claims: reading.personDay.map { innerStateSafeText($0, limit: 400) }),
+            people: (knowledge?.people ?? []).prefix(full ? CognitiveSelfKnowledge.maximumPeople : 2).map {
+                .init(person: innerStateSafeText($0.person, limit: 120), line: innerStateSafeText($0.line, limit: 280))
+            },
+            peopleUnavailable: safe(reading.carePeopleIssue, 320),
+            traits: (knowledge?.traits ?? []).map {
+                .init(iTendTo: innerStateSafeText($0.iTendTo, limit: 160), when: innerStateSafeText($0.when, limit: 120), shownBy: $0.shownBy)
+            },
+            story: (knowledge?.story ?? []).map { .init(line: innerStateSafeText($0.line, limit: 400), shownBy: $0.shownBy) },
+            selfNight: safe(knowledge?.night, 160), selfUnavailable: safe(reading.selfKnowledgeIssue, 320),
+            lastNight: reading.dream.map { .init(mood: $0.moodWord, date: $0.date) },
+            growthWeek: full ? growth.map { innerStateSafeText($0, limit: 400) } : nil,
+            careHistory: full ? reading.story.map { innerStateSafeText($0, limit: 400) } : nil,
+            registerChoices: full ? reading.registerChoices.map(register) : nil,
+            registerChoicesUnavailable: full ? safe(reading.registerChoicesIssue, 320) : nil,
+            generatedAt: NativeTimestampFormat.plainZulu(reading.generatedAt), detail: reading.detail.rawValue,
+            windowHours: reading.windowHours, windowHoursNote: innerStateWindowNote(requested: requestedWindowHours, applied: reading.windowHours))
+    }
+
+    private static func innerStateWindowNote(requested: Double?, applied: Double) -> String? {
+        guard let requested, requested != applied else { return nil }
         let maximum = CognitiveInnerStateReading.maximumWindowHours
         let minimum = CognitiveInnerStateReading.minimumWindowHours
         let bound = requested > maximum
-            ? "the maximum window is \(Self.innerStateHours(maximum)) hours"
-            : "the minimum window is \(Self.innerStateHours(minimum)) hour"
-        fields["window_hours_note"] = .string(
-            "you asked for \(Self.innerStateHours(requested)) hours; \(bound), "
-                + "so this reading covers the last \(Self.innerStateHours(applied)) hours "
-                + "and says nothing about anything older")
-        return fields
+            ? "the maximum window is \(innerStateHours(maximum)) hours"
+            : "the minimum window is \(innerStateHours(minimum)) hour"
+        return "you asked for \(innerStateHours(requested)) hours; \(bound), so this reading covers the last \(innerStateHours(applied)) hours "
+            + "and says nothing about anything older"
     }
 
     static func innerStateHours(_ value: Double) -> String {

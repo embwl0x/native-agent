@@ -37,33 +37,8 @@ public struct TurnPresentationActivity: Sendable, Equatable {
     public let occurredAt: Date
     public internal(set) var runningCall: String?
     public internal(set) var title: String?
+    public internal(set) var link: String?
     var callID: String?
-
-    init(
-        id: Int,
-        phase: TurnPresentationPhase,
-        detail: String?,
-        delegateName: String?,
-        outcome: Outcome?,
-        disposition: TurnFace.Step.Disposition?,
-        unstartedID: String?,
-        occurredAt: Date,
-        runningCall: String?,
-        callID: String?,
-        title: String? = nil
-    ) {
-        self.id = id
-        self.phase = phase
-        self.detail = detail
-        self.delegateName = delegateName
-        self.outcome = outcome
-        self.disposition = disposition
-        self.unstartedID = unstartedID
-        self.occurredAt = occurredAt
-        self.runningCall = runningCall
-        self.callID = callID
-        self.title = title
-    }
 }
 
 public struct TurnCallWriting: Sendable, Equatable {
@@ -75,8 +50,10 @@ public struct TurnCallWriting: Sendable, Equatable {
         self.bytes = bytes
     }
 
-    public var line: String {
-        "Writing \(call) · \(ByteCountFormatter.string(fromByteCount: Int64(max(0, bytes)), countStyle: .file))"
+    public var line: String { "Writing \(call)" }
+
+    public var detail: String {
+        "\(line) · \(max(0, bytes).formatted()) \(bytes == 1 ? "byte" : "bytes")"
     }
 }
 
@@ -89,16 +66,12 @@ public struct TurnPresentationModelCall: Sendable, Equatable {
     }
 
     private let id: UUID
-    private let provider: String
-    private let model: String
+    public let model: String
 
-    package init(id: UUID, provider: String, model: String) {
+    package init(id: UUID, model: String) {
         self.id = id
-        self.provider = provider
         self.model = model
     }
-
-    public var line: String { "\(provider) · \(model)" }
 
     package final class InFlight: TurnPart, Sendable {
         package static let unset: InFlight? = nil
@@ -129,25 +102,32 @@ public struct TurnPresentationState: Sendable, Equatable {
     public internal(set) var stepCount = 0
 
     public internal(set) var streamedTextLength: Int
+    public internal(set) var isWriting = false
     public internal(set) var firstReplyAt: Date? = nil
     public internal(set) var writing: TurnCallWriting? = nil
     public internal(set) var lastCallName: String? = nil
     public internal(set) var waitingOnUser: String? = nil
+    public internal(set) var opens: String? = nil
 
     public var isTerminal: Bool { phase.isTerminal }
+    public var words: String { isWriting ? "Writing the reply" : "Thinking" }
 
     public var runningStep: TurnPresentationActivity? {
         isTerminal ? nil : activities.last { $0.runningCall != nil }
     }
 
     public var presenceLine: String? {
-        guard !isTerminal, firstReplyAt == nil else { return nil }
+        guard !isTerminal else { return nil }
+        if firstReplyAt != nil {
+            guard phase == .waiting, waitingOnUser == nil, writing == nil, runningStep == nil else { return nil }
+            return currentAction
+        }
         if let waitingOnUser { return "Waiting on you: \(waitingOnUser)" }
         if let writing { return writing.line }
         switch phase {
         case .acknowledged: return "Heard you"
         case .blocked: return currentAction.map { "Waiting on you: \($0)" } ?? "Waiting on you"
-        default: return runningStep.flatMap { $0.title ?? $0.detail } ?? currentAction ?? "Working on it"
+        default: return runningStep.flatMap { $0.title ?? $0.detail } ?? currentAction ?? words
         }
     }
 
@@ -261,6 +241,19 @@ public enum TurnPresentationReducer {
         )
     }
 
+    public static func recordThinking(_ state: TurnPresentationState, at instant: Date) -> TurnPresentationState {
+        guard !state.isTerminal, state.runningStep == nil else { return recordMovement(state, writing: nil, at: instant) }
+        var next = state
+        next.phase = .working
+        next.currentAction = nil
+        next.opens = nil
+        next.delegateName = nil
+        next.writing = nil
+        next.isWriting = false
+        next.lastMovementAt = max(instant, state.lastMovementAt)
+        return next
+    }
+
     public static func recordMovement(
         _ state: TurnPresentationState,
         writing: TurnCallWriting?,
@@ -271,10 +264,10 @@ public enum TurnPresentationReducer {
         var next = state
         next.lastMovementAt = max(instant, state.lastMovementAt)
         if next.phase == .acknowledged { next.phase = .working }
-        next.writing = writing.flatMap { call in
-            sanitized(call.call, additionalRedactor: additionalRedactor).map { TurnCallWriting(call: $0, bytes: call.bytes) }
+        if let writing, let call = sanitized(writing.call, additionalRedactor: additionalRedactor) {
+            next.writing = TurnCallWriting(call: call, bytes: writing.bytes)
+            next.lastCallName = call
         }
-        if let writing = next.writing { next.lastCallName = writing.call }
         return next
     }
 
@@ -283,6 +276,7 @@ public enum TurnPresentationReducer {
         phase: TurnPresentationPhase,
         detail: String?,
         title: String? = nil,
+        link: String? = nil,
         delegateName: String?,
         outcome: TurnPresentationActivity.Outcome? = nil,
         callName: String? = nil,
@@ -300,6 +294,7 @@ public enum TurnPresentationReducer {
             phase: phase,
             action: detail,
             title: title,
+            link: link,
             delegate: delegateName,
             outcome: outcome,
             callName: callName,
@@ -346,6 +341,7 @@ public enum TurnPresentationReducer {
         phase: TurnPresentationPhase,
         action: String? = nil,
         title: String? = nil,
+        link: String? = nil,
         delegate: String? = nil,
         outcome: TurnPresentationActivity.Outcome? = nil,
         callName: String? = nil,
@@ -386,6 +382,7 @@ public enum TurnPresentationReducer {
         if endsCall, let callID, let index = next.activities.firstIndex(where: { $0.callID == callID }) {
             next.activities[index].detail = safeAction ?? next.activities[index].detail
             next.activities[index].title = safeTitle ?? next.activities[index].title
+            next.activities[index].link = outcome == .ok ? link : nil
             next.activities[index].outcome = outcome
             next.activities[index].disposition = disposition
             next.activities[index].runningCall = nil
@@ -402,11 +399,13 @@ public enum TurnPresentationReducer {
                 unstartedID: unstartedID,
                 occurredAt: movementAt,
                 runningCall: safeCall,
-                callID: safeCall == nil ? nil : callID,
-                title: safeTitle
+                title: safeTitle,
+                link: outcome == .ok ? link : nil,
+                callID: safeCall == nil ? nil : callID
             ))
         }
-        if next.activities.lazy.filter({ $0.runningCall == nil }).count > detailHistoryLimit,
+        if endsCall || unstartedID != nil, next.activities.count > detailHistoryLimit,
+           next.activities.count(where: { $0.runningCall == nil }) > detailHistoryLimit,
            let oldestFinished = next.activities.firstIndex(where: { $0.runningCall == nil }) {
             next.activities.remove(at: oldestFinished)
         }
@@ -414,8 +413,11 @@ public enum TurnPresentationReducer {
         next.lastMovementAt = movementAt
         next.endedAt = phase.isTerminal ? movementAt : nil
         next.currentAction = safeAction
+        next.opens = phase == .waiting ? link : nil
         if let safeCall { next.lastCallName = safeCall }
         next.delegateName = safeDelegate
+        if nextTextLength > state.streamedTextLength { next.isWriting = true }
+        else if resetStreamLength || safeCall != nil || endsCall { next.isWriting = false }
         next.streamedTextLength = nextTextLength
         next.writing = nil
         if nextTextLength > 0, next.firstReplyAt == nil { next.firstReplyAt = movementAt }

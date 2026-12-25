@@ -6,7 +6,7 @@ import PersistenceCore
 extension PartFace {
     static func validateFaceView(_ block: [String: JSONValue], at path: Path, _ faults: Faults) {
         func refused(_ place: Path, _ words: String) { faults.add(place, words, teach: Viewport.shape) }
-        for stray in Set(block.keys).subtracting(["kind", "key", "view"]).sorted() {
+        for stray in Set(block.keys).subtracting(["kind", "key", "about", "view"]).sorted() {
             refused(path[stray], "a view block holds only kind, key and view.")
         }
         guard case .object(let view)? = block["view"] else { return refused(path["view"], "its view is an object holding its fields.") }

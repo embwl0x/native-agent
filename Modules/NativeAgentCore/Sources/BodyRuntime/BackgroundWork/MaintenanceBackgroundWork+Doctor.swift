@@ -35,7 +35,7 @@ extension MaintenanceBackgroundWork {
                     return false
                 }
             }
-            let requested = rows.filter { $0.repairExperience == nil && DoctorSafeRepairPolicy.isUserAsk($0) }.sorted { $0.id < $1.id }
+            let requested = rows.filter(DoctorSafeRepairPolicy.isUserAsk).sorted { $0.id < $1.id }
             let asks: [JSONValue] = try requested.map { row in
                 guard let action = row.human_action, !action.isEmpty else { throw JSONRow.Malformed.field("human_action") }
                 return .object(["title": .string(row.title), "action": .string(action)])

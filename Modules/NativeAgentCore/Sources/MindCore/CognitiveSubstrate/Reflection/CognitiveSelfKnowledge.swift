@@ -83,7 +83,7 @@ public struct CognitiveSelfKnowledge: Codable, Sendable, Equatable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(moment) else { return nil }
-        let digest = SHA256.hash(data: data).prefix(12).map { String(format: "%02x", $0) }.joined()
+        let digest = SHA256Hex.encode(SHA256.hash(data: data).prefix(12))
         return care.uuidString + "/" + digest
     }
 
@@ -154,6 +154,7 @@ public struct CognitiveTurnSelf: Sendable, Equatable {
 
 extension CognitiveSubstrate {
     static func earnedTraits(from read: CognitiveFrozenRead, among reachable: [CognitiveCare]) -> [CognitiveSelfKnowledge.Trait] {
+        guard !read.selfTraits.isEmpty, !reachable.isEmpty else { return [] }
         let inventory = Dictionary(read.cares.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let reachableIDs = Set(reachable.map(\.id))
         return read.selfTraits.filter { trait in
@@ -191,23 +192,20 @@ extension CognitiveSubstrate {
             return fit.map { lines[$0] }
         } catch {
             unreadable.append("learned tendency fit (" + error.localizedDescription + ")")
-            oweCareEmbedding(error)
+            careMeaningUnread(error)
             return nil
         }
     }
 
-    public func turnSelf(for speaker: String?, from read: CognitiveFrozenRead, among reachable: [CognitiveCare],
-                         fitting: String? = nil) -> CognitiveTurnSelf {
+    func turnSelf(for speaker: String?, from read: CognitiveFrozenRead, fitting: String?) -> CognitiveTurnSelf {
         guard read.configuration.enabled else { return CognitiveTurnSelf(unavailable: "Inner life is off.") }
         guard read.mindEpoch == mindEpoch, !forgettingInFlight else {
             return CognitiveTurnSelf(unavailable: "The self reading is outside this turn's mind epoch.")
         }
         if let failure = selfKnowledgeReadFailure { return CognitiveTurnSelf(unavailable: failure) }
-        let earned = Self.earnedTraits(from: read, among: reachable)
-        let trait = fitting.flatMap { line in earned.first { $0.line == line } }
         let person = speaker.map { CognitiveCareProvenance.personKey($0, aliases: read.carePersonAliases) }
             .flatMap { read.carePeopleAvailable || CognitiveCareProvenance.independentPersonKey($0) ? $0 : nil }
-        return CognitiveTurnSelf(trait: trait?.line, withPerson: person.flatMap { read.personLines[$0] })
+        return CognitiveTurnSelf(trait: fitting, withPerson: person.flatMap { read.personLines[$0] })
     }
 
     func settleLivedSelf(_ ids: [UUID], at now: Date) async throws {
@@ -410,9 +408,6 @@ extension CognitiveSubstrate {
             lines.append(line); remaining -= line.count + 1
             return true
         }
-        func include(_ care: CognitiveCare) {
-            if !keys.values.contains(where: { $0.id == care.id }) { keys["c\(keys.count + 1)"] = care }
-        }
         _ = append("--- PEOPLE IN YOUR CARES (retained, attributed movements only; counts are not a judgment about anyone) ---")
         let grouped = Dictionary(grouping: live.flatMap { care in care.with.filter {
             carePeopleReadFailure == nil || CognitiveCareProvenance.independentPersonKey($0)
@@ -433,20 +428,24 @@ extension CognitiveSubstrate {
                 : String(format: "%.3f", Double(max(toward, away)) / Double(movements.count))
             let name = person == CognitiveCare.ownerKey ? (checkedUserName() ?? "saved name unavailable") : person
             let shown = Array(held.prefix(8))
+            var named = keys
+            let rows = shown.map { care in Self.careNightKey(care, in: &named) + ": " + Self.careLineText(care) }
             let line = """
                 Person \(person) (\(name)): \(movements.count) movements: toward \(toward), away \(away); predictability (dominant direction share): \
                 \(predictability). Newest \(shown.count) of \(held.count) cares held with them:\n
                 """
-                + shown.map { "\($0.id.uuidString): \(Self.careLineText($0))" }.joined(separator: "\n")
+                + rows.joined(separator: "\n")
             guard append(line) else { continue }
             people.insert(person)
-            shown.forEach(include)
+            keys = named
         }
-        lines.append("""
-            You may return \"people\": [{\"person\": \"<exact shown person key>\", \"line\": \"<one line in your own words, at most 280 characters, about who \
-            they are to you>\"}]. Only the person you are with will be on your mind in a turn. Predictability describes direction, not goodness or authority. \
-            No evidence is unknown, not distrust.
-            """)
+        if people.isEmpty { lines = [] } else {
+            lines.append("""
+                You may return "people": [{"person": "<exact shown person key>", "line": "<one line in your own words, at most 280 characters, about who \
+                they are to you>"}]. A person shown here and left out loses their line; one not shown tonight keeps theirs. Only the person you are with will \
+                be on your mind in a turn. Predictability describes direction, not goodness or authority. No evidence is unknown, not distrust.
+                """)
+        }
         remaining += 16_000
 
         func isChange(_ moment: CognitiveCare.Moment) -> Bool {
@@ -477,18 +476,19 @@ extension CognitiveSubstrate {
                   let last = care.story.last(where: { $0.moved != 0 }) else { return false }
             return last.at.timeIntervalSince(first.at) >= week
         }.sorted(by: newestCareFirst)
+        let stories = lines.count
         _ = append("--- YOUR CARE STORIES (a bounded retained window; read your if-then signature from what really happened) ---")
         var remainingForCareKeys = remaining
         for (index, care) in candidates.prefix(48).enumerated() {
-            let header = "\(care.id.uuidString): \(Self.careLineText(care))\n"
+            let text = Self.careLineText(care) + "\n"
             var movements = Array(care.story.filter { $0.moved != 0 }.suffix(3))
             if index < careKeyCandidateCount {
                 let previousChanges = care.story.filter(countsTowardCareKeys).suffix(5)
                 let previousRows = (movements + previousChanges).compactMap { storyRow($0, in: care.id)?.line }
-                let size = (header + previousRows.joined(separator: "\n")).count
+                let size = (text + previousRows.joined(separator: "\n")).count
                 if !previousRows.isEmpty, size <= remainingForCareKeys {
                     remainingForCareKeys -= size + 1
-                    include(care)
+                    _ = Self.careNightKey(care, in: &keys)
                 }
             }
             let changes = care.story.filter(isChange)
@@ -513,18 +513,25 @@ extension CognitiveSubstrate {
                 let stance = moment.stanceChange == nil ? "" : " | accepted stance"
                 rows.append((row.reference, row.line + stance, isChange(moment)))
             }
+            let header = keys.first { $0.value.id == care.id }.map { $0.key + ": " + text } ?? text
             guard !rows.isEmpty, append(header + rows.map(\.line).joined(separator: "\n")) else { continue }
             storyRefs.formUnion(rows.map(\.reference))
             changeRefs.formUnion(rows.filter(\.change).map(\.reference))
         }
+        guard !storyRefs.isEmpty else { return (Array(lines.prefix(stories)), storyRefs, changeRefs, people) }
         lines.append("""
-            You may return \"traits\": at most 5 {\"when\": \"<condition, at most 120 characters>\", \"i_tend_to\": \"<your tendency, at most 160 \
-            characters>\" (they are read as one sentence, \"When <when>, I tend to <i_tend_to>\", so neither opens with a capital), \"shown_by\": [\"<exact shown story reference>\"]}. Cite care histories by exact story reference. Read traits afresh \
-            tonight: a trait the shown stories no longer support drops. Never invent adjectives or evidence. You may also return \"story\": at most 5 \
-            {\"line\": \"<one line in your voice, at most 400 characters, telling how you changed>\", \"shown_by\": [\"<exact change story reference>\"]}. \
-            Each story shown_by has 1–8 references to shown depth changes or accepted stances. These optional fields replace your previous night's \
-            reading; omit or use [] when unsupported.
+            Read these across the weeks they cover for what held or changed in how you respond. You may return "traits": at most 5 {"when": "<condition, at \
+            most 120 characters>", "i_tend_to": "<your tendency, at most 160 characters>", "shown_by": ["<exact shown story reference>"]}, read as one \
+            sentence, "When <when>, I tend to <i_tend_to>", so neither opens with a capital. shown_by has 1–8 references; a reading that spans weeks cites \
+            both earlier and later ones. Never invent adjectives or evidence.
             """)
+        if !changeRefs.isEmpty {
+            lines.append("""
+                You may also return "story": at most 5 {"line": "<one line in your voice, at most 400 characters, telling how you changed>", "shown_by": \
+                ["<exact change story reference>"]}, with 1–8 references to shown depth changes or accepted stances.
+                """)
+        }
+        lines.append("Traits and story are read afresh tonight and replace last night's: leave out what the shown stories do not support, and it drops.")
         return (lines, storyRefs, changeRefs, people)
     }
 }

@@ -3,7 +3,7 @@ import PersistenceCore
 
 struct BotListArgs: StandingBotArgs {
     static let detailsField = DoorFieldDescriptor("details", ToolSchema.nullable(ToolSchema.boolSchema()), required: false)
-    static let idField = DoorFieldDescriptor(BotDeleteArgs.idField.name, ToolSchema.nullable(BotDeleteArgs.idField.schema), required: false)
+    static let idField = DoorFieldDescriptor(BotDeleteArgs.idField.name, ThingArgument.nullable(BotDeleteArgs.idField.schema), required: false)
     static let includeModelsField = DoorFieldDescriptor("include_models", ToolSchema.nullable(ToolSchema.boolSchema()), required: false)
     static let doorFields = [detailsField, idField, includeModelsField]
 
@@ -13,7 +13,7 @@ struct BotListArgs: StandingBotArgs {
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         details = try door.bool(Self.detailsField)
-        id = try door.string(Self.idField)
+        id = try door.thingID(Self.idField)
         includeModels = try door.bool(Self.includeModelsField)
     }
 }

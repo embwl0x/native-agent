@@ -1,9 +1,8 @@
 import Foundation
-import Synchronization
 import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
-// Blueprint: | `SessionIdentityLedger.swift` | Retained session identity evidence and source diagnostics from checked transcript rows shared by exact revision |
+// Blueprint: | `SessionIdentityLedger.swift` | Retained session identity evidence and source diagnostics from each transcript's rows as the history index holds them, at the revision on disk |
 
 public enum SessionIdentityLedger {
     public struct MintTally: Sendable, Equatable {
@@ -85,53 +84,36 @@ public enum SessionIdentityLedger {
         }
     }
 
-    static let maximumTranscriptBytes = 16 * 1024 * 1024
-    static let maximumTotalScanBytes = 128 * 1024 * 1024
-
     package struct FileSummary: Sendable {
         let stamp: SnapshotTailOpLog.FileStamp
         private(set) var creationSource: String?
         private(set) var creationRowAt: Date?
         private(set) var tally: [String: Int] = [:]
+        private(set) var holdsCopies = false
 
         package init(stamp: SnapshotTailOpLog.FileStamp) {
             self.stamp = stamp
         }
 
-        package mutating func observe(_ value: JSONValue) {
-            guard case .object(let record) = value,
-                  case .string(let source)? = record["source"] else { return }
-            if case .string(let role)? = record["role"],
-               role.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "system" {
+        package mutating func observe(source: String?, id: String?, role: String?, createdAt: String?) {
+            guard let source else { return }
+            guard ContactThread.Line.original(id) == nil else {
+                holdsCopies = true
                 return
             }
+            if role?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "system" { return }
             let normalized = ChatThreadKind.normalizedSource(source)
             if creationSource == nil {
                 creationSource = normalized
-                if case .string(let stamp)? = record["createdAt"] {
-                    creationRowAt = TurnTraceEvent.parseISO8601(stamp.trimmingCharacters(in: .whitespacesAndNewlines))
-                }
+                creationRowAt = createdAt.flatMap { TurnTraceEvent.parseISO8601($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
             }
             tally[normalized, default: 0] += 1
         }
     }
 
-    private struct SummaryCache: Sendable {
-        var entries: [String: FileSummary] = [:]
-        var order: [String] = []
-    }
-
-    private static let summaryCache = Mutex(SummaryCache())
-    private static let maxCachedSummaries = 256
-
-    public static func flappingReport(dataRoot: URL) async -> FlappingReport {
-        await flappingReport(dataRoot: dataRoot, paired: false) { _ in nil }
-    }
-
     package static func flappingReport(
-        dataRoot: URL, paired: Bool,
-        inspection: @Sendable (String) -> (stamp: SnapshotTailOpLog.FileStamp, identity: FileSummary?)?
-    ) async -> FlappingReport {
+        dataRoot: URL, inspection: @Sendable (String) -> (stamp: SnapshotTailOpLog.FileStamp, identity: FileSummary?)?
+    ) -> FlappingReport {
         let sessionsPath = DataRootPaths.chatSessionIndex(in: dataRoot)
         func unscanned(_ status: FlappingReport.IndexStatus) -> FlappingReport {
             FlappingReport(hotSessionCount: 0, disagreeingSessionIds: [], mixedSourceSessionCount: 0,
@@ -151,11 +133,10 @@ public enum SessionIdentityLedger {
         var mixed = 0
         var continuedElsewhere = 0
         var unreadable = 0
-        var scanned = 0
         var creationUnmeasured = 0
         var indexReadable = true
 
-        sessions: for row in rows {
+        for row in rows {
             let id = row.id
             guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 indexReadable = false
@@ -172,10 +153,9 @@ public enum SessionIdentityLedger {
             let transcript = DataRootPaths.chatDirectory(in: dataRoot)
                 .appendingPathComponent("messages", isDirectory: true)
                 .appendingPathComponent("\(safeId).jsonl")
-            let key = transcript.standardizedFileURL.path
-            let inspected = inspection(key)
+            let inspected = inspection(transcript.standardizedFileURL.path)
             let stamp = inspected == nil ? SnapshotTailOpLog.fileStamp(transcript) : ContactThread.regularFileRevision(at: transcript)
-            if paired, let inspected, inspected.stamp != stamp {
+            if let inspected, inspected.stamp != stamp {
                 unreadable += 1
                 continue
             }
@@ -193,44 +173,14 @@ public enum SessionIdentityLedger {
                 unreadable += 1
                 continue
             }
-            let summary: FileSummary
-            if let inspected, inspected.stamp == stamp {
-                guard let identity = inspected.identity, identity.stamp == stamp else {
-                    unreadable += 1
-                    continue
-                }
-                summary = identity
-            } else if paired {
+            guard let summary = inspected?.identity else {
                 unreadable += 1
                 continue
-            } else if let cached = summaryCache.withLock({ $0.entries[key] }), cached.stamp == stamp {
-                summary = cached
-            } else {
-                guard size64 <= Int64(maximumTranscriptBytes),
-                      let size = Int(exactly: size64), size <= maximumTotalScanBytes - scanned else {
-                    unreadable += 1
-                    continue
-                }
-                scanned += size
-                guard let values = try? await ContactThread.readCheckedRows(at: transcript, matching: stamp) else {
-                    unreadable += 1
-                    continue
-                }
-                var entry = FileSummary(stamp: stamp)
-                for value in values {
-                    guard case .object(let row) = value, ContactThread.Line.isSavedMessage(row) else {
-                        unreadable += 1
-                        continue sessions
-                    }
-                    entry.observe(value)
-                }
-                storeSummary(entry, for: transcript)
-                summary = entry
             }
             guard let majority = summary.tally.max(by: { lhs, rhs in
                 lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
             })?.key, let creationSource = summary.creationSource else {
-                unreadable += 1
+                if summary.holdsCopies { creationUnmeasured += 1 } else { unreadable += 1 }
                 continue
             }
             if summary.tally.count > 1 { mixed += 1 }
@@ -243,7 +193,7 @@ public enum SessionIdentityLedger {
                 continue
             }
             if majority != creationSource { continuedElsewhere += 1 }
-            if !indexSource.isEmpty, indexSource != creationSource {
+            if !indexSource.isEmpty, indexSource != creationSource, ChatThreadKind.parse(row.threadKind)?.isOwnWork != true {
                 disagreeing.append(id)
             }
         }
@@ -257,20 +207,6 @@ public enum SessionIdentityLedger {
             creationUnmeasuredSessionCount: creationUnmeasured,
             indexStatus: indexReadable ? .readable : .unreadable
         )
-    }
-
-    private static func storeSummary(_ entry: FileSummary, for transcript: URL) {
-        let key = transcript.standardizedFileURL.path
-        summaryCache.withLock { state in
-            if state.entries.updateValue(entry, forKey: key) != nil {
-                state.order.removeAll { $0 == key }
-            }
-            state.order.append(key)
-            if state.entries.count > maxCachedSummaries {
-                let oldest = state.order.removeFirst()
-                state.entries.removeValue(forKey: oldest)
-            }
-        }
     }
 
     static let creationRowSkewSeconds: TimeInterval = 120

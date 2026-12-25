@@ -44,7 +44,7 @@ extension ToolDispatcher {
                 receipt = .object(fields)
             }
             let data = Data(try receipt.serialize(pretty: true).utf8)
-            try data.write(to: auditURL)
+            try data.write(to: auditURL, options: .atomic)
             let pruneResult = pruneBuilderAuditsIfNeeded(in: auditDir, keeping: builderAuditRetentionLimit)
             if pruneResult.removedCount > 0 {
                 nativeLog("ToolDispatcher.builder_audit: pruned %d older audit file(s)", pruneResult.removedCount)
@@ -60,6 +60,7 @@ extension ToolDispatcher {
     private static func builderAuditSecretName(_ name: String) -> Bool {
         TurnSecretRedactor.isCredentialName(name) || ["auth", "credential", "cookie"].contains(name.lowercased())
     }
+    private static let auditAssignment = try! NSRegularExpression(pattern: #"(?<![\w-])((?:--?)?(?:[\w-]*(?:password|passwd|token|secret)|(?:[\w-]*[_-])?(?:api[_-]?key|private[_-]?key)|authorization|auth|credential|cookie))(?![\w-])["']?(\s*=\s*|\s*:\s*|[ \t]+)("(?:\\.|[^"\\])*"|'[^']*'|[^\s;,]+)"#, options: [.caseInsensitive])
     static func builderAuditText(_ text: String) -> String {
         var result = text.replacingOccurrences(
             of: #"\b(?:authorization|proxy-authorization|auth|cookie|set-cookie)\s*:\s*[^\r\n"']+"#,
@@ -67,11 +68,8 @@ extension ToolDispatcher {
         result = result.replacingOccurrences(
             of: #"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"#,
             with: "[REDACTED_PRIVATE_KEY]", options: .regularExpression)
-        let pattern = #"(?<![\w-])((?:--?)?(?:[\w-]*(?:password|passwd|token|secret)|(?:[\w-]*[_-])?(?:api[_-]?key|private[_-]?key)|authorization|auth|credential|cookie))(?![\w-])["']?(\s*=\s*|\s*:\s*|[ \t]+)("(?:\\.|[^"\\])*"|'[^']*'|[^\s;,]+)"#
-        guard let expression = try? NSRegularExpression(pattern: pattern,
-            options: [.caseInsensitive]) else { preconditionFailure("Invalid builder audit redaction pattern") }
         let source = result as NSString
-        for match in expression.matches(in: result, range: NSRange(location: 0, length: source.length)).reversed() {
+        for match in auditAssignment.matches(in: result, range: NSRange(location: 0, length: source.length)).reversed() {
             let name = source.substring(with: match.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
             if builderAuditSecretName(name) {
                 result = (result as NSString).replacingCharacters(in: match.range(at: 3), with: "[REDACTED_NAMED_SECRET]")

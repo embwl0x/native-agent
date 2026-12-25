@@ -66,10 +66,6 @@ public struct ProductionExport: Identifiable, Codable, Hashable, Sendable {
             ])
         }
         let exports = try rows.map { try ProductionExport(row: $0) }
-        return exports.enumerated().sorted { a, b in
-            let left = a.element.createdAt ?? ""
-            let right = b.element.createdAt ?? ""
-            return left == right ? a.offset < b.offset : left > right
-        }.map(\.element)
+        return exports.sorted { ($0.createdAt ?? "") > ($1.createdAt ?? "") }
     }
 }

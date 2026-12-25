@@ -188,6 +188,11 @@ extension MacActClosedLoop {
         public var readoutsRemovedTotal: Int { readoutsRemoved.count }
         public let readoutsAdded: [ReadoutRow]
         public let readoutsRemoved: [ReadoutRow]
+        var movedScrollBar: Bool {
+            let roles: Set<String> = ["AXScrollBar", "AXValueIndicator"]
+            return changed.contains { roles.contains($0.role) && $0.beforeValue != nil && $0.afterValue != nil && $0.beforeValue != $0.afterValue }
+                || readoutsChanged.contains { roles.contains($0.role) && $0.beforeText != nil && $0.afterText != nil && $0.beforeText != $0.afterText }
+        }
         let readoutTurnoverComparable: Bool
         public let diffComparable: Bool
         public let diffIncomparableReason: String?
@@ -324,10 +329,7 @@ extension MacActClosedLoop {
         afterCaps: MacLookCompileCaps, beforeCoversModals: Bool, afterCoversModals: Bool,
         beforeSheetless: Bool?, afterSheetless: Bool?, pressedPath: [Int]?
     ) -> EffectDiff {
-        var afterByHandle: [String: MacLookAffordance] = [:]
-        for affordance in after.affordances where !affordance.handle.isEmpty {
-            if afterByHandle[affordance.handle] == nil { afterByHandle[affordance.handle] = affordance }
-        }
+        var afterHandles = Set<String>()
         let beforeEntries = before.entries
 
         var added: [MacLookAffordance] = []
@@ -335,6 +337,7 @@ extension MacActClosedLoop {
         var changed: [ChangedAffordance] = []
 
         for affordance in after.affordances where !affordance.handle.isEmpty {
+            afterHandles.insert(affordance.handle)
             guard let was = beforeEntries[affordance.handle] else {
                 added.append(affordance)
                 continue
@@ -361,7 +364,8 @@ extension MacActClosedLoop {
                 afterValueJSON: affordance.valueJSON
             ))
         }
-        for (handle, entry) in beforeEntries where afterByHandle[handle] == nil {
+        if let focus = after.focus?.handle { afterHandles.insert(focus) }
+        for (handle, entry) in beforeEntries where !afterHandles.contains(handle) {
             removed.append(entry)
         }
         removed.sort { MacPerceptionCompiler.pathIsBefore($0.path, $1.path) }

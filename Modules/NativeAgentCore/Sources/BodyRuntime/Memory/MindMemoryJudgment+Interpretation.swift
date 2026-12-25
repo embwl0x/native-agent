@@ -17,7 +17,9 @@ extension MindMemoryJudgment {
         }
         guard var fields = try? JSONValue.decodeCompletion(text, as: [String: JSONValue].self),
               case .array(var memories)? = fields["memories"] else { return text }
-        let long = memories.indices.filter { memories[$0].objectValue?["statement"]?.stringValue.map { length($0) > MemoryManagerLane.statementCap } == true }
+        let long = memories.indices.filter { memories[$0].objectValue?["action"] != .string(MemoryManagerAction.ended.rawValue)
+            && memories[$0].objectValue?["action"] != .string(MemoryManagerAction.restate.rawValue)
+            && memories[$0].objectValue?["statement"]?.stringValue.map { length($0) > MemoryManagerLane.statementCap } == true }
         guard !long.isEmpty else { return text }
         var leftOut: [Int] = []
         var stopped = false
@@ -86,35 +88,48 @@ extension MindMemoryJudgment {
             required.contains(.string("evidence"))
         } else { false }
         let personWords = TurnSecretRedactor.redactText(request.personWords)
-        let momentsApart = !usesEvidenceArgument && program.schema.objectValue?["properties"]?.objectValue?["open_moments"] != nil
-        let evidence = try Self.digestEvidence(request, context: context, turn: turn, surface: call.surface,
-            factsEnabled: factsEnabled, personWords: personWords, usesEvidenceArgument: usesEvidenceArgument, momentsApart: momentsApart,
-            limit: program.inputLimit)
+        let properties = usesEvidenceArgument ? nil : program.schema.objectValue?["properties"]?.objectValue
         let system = try Self.digestSystem(request, context: context)
+        var windowRoom: Int?
+        if request.judges(.promises), !request.assistantMessage.isEmpty, !request.openMoments.isEmpty,
+           let window = ContextBudgetPolicy.windowTokens(forModel: admitted.model, providerID: admitted.provider, dataRoot: root) {
+            var sizing = call
+            sizing.admission = admitted
+            sizing.surface = route.surface
+            let output = try await makeLLMClient().requestOutputTokens(model: admitted.model, call: sizing)
+            let input = ContextBudgetPolicy.inputTokens(windowTokens: window, outputTokens: output)
+            windowRoom = Int(Double(input) * ContextBudgetPolicy.transcriptCharactersPerToken) - system.combined.utf8.count
+        }
+        let evidence = try Self.digestEvidence(request, context: context, turn: turn, surface: call.surface,
+            factsEnabled: factsEnabled, personWords: personWords, usesEvidenceArgument: usesEvidenceArgument, momentsApart: properties?["open_moments"] != nil,
+            limit: program.inputLimit, windowRoom: windowRoom)
+        let review = try await Self.review(request, evidence: evidence, factsEnabled: factsEnabled, call: call)
+        let subject = request.origin != .person || request.careWake || request.settlesOnly || !request.judgmentRejections.isEmpty || call.purpose == "memory_held"
+            ? nil : ConversationSubject.asked(call.session, dataRoot: root)
         let parse: @Sendable (JSONValue) throws -> AfterTurnInterpretation = { value in
             guard let object = value.objectValue else {
                 throw route.failed(.missingSections, recovery: "The digest must return a judgment object.")
             }
             return try Self.parseInterpretation(object, request: request, context: context,
-                evidence: evidence, personWords: personWords, factsEnabled: factsEnabled, route: route)
+                evidence: evidence, review: review, personWords: personWords, factsEnabled: factsEnabled, route: route)
         }
         let digest = DigestPart(parse: parse) { prompt in
-            let required = [evidence.incoming, evidence.reply, evidence.settlement, evidence.openMoments, evidence.beliefTarget ?? ""]
-                + evidence.memoryLines
+            let framed = [evidence.incoming, evidence.reply, evidence.openMoments, evidence.beliefTarget ?? ""]
+                .map { usesEvidenceArgument ? $0 : EvidenceFrame.quoted($0, mark: evidence.mark) }
+            let required = framed + [evidence.settlement] + evidence.memoryLines
             guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   required.allSatisfy({ $0.isEmpty || prompt.range(of: $0, options: .literal) != nil }) else {
-                throw PartCallError(code: "bad_digest_policy", message: "The digest prompt must show the supplied exchange, prior statement, memory rows and settlement evidence intact.")
+                throw PartCallError(code: "bad_digest_policy", message: "The digest prompt must show the supplied exchange, open moments and prior statement each between the supplied marks, and the memory rows and settlement evidence intact.")
             }
             let repair = try Self.repairInstruction(request.judgmentRejections.filter { request.judges($0.key) })
-            let omitted = AfterTurnPart.allCases.filter { request.blockedJudgments[$0] != nil }.map(\.rawValue)
+            let omitted = AfterTurnPart.judged.filter { request.blockedJudgments[$0] != nil }.map(\.rawValue)
             let unavailable = omitted.isEmpty ? "" : "\n\nEvidence is unavailable for these parts. Omit them: " + omitted.joined(separator: ", ")
-            let judged = try await judgedText(prompt: prompt + repair + unavailable, system: system,
-                standing: evidence.memoryLines.prefix(max(0, request.standing)),
+            let unshown = evidence.omitted.isEmpty ? ""
+                : "\n\nNot shown, for lack of room: \(evidence.omitted). Treat what depends on them as uncertain."
+            let judged = try await judgedText(prompt: prompt + unshown + repair + unavailable + review.prompt + (subject?.evidence ?? ""), system: system,
                 purpose: call.purpose == "memory_held" ? "memory_held" : "memory_interpret",
                 policyScope: .interpretation, route: route, call: call)
-            let memoriesAllowed = factsEnabled && !request.careWake && !request.settlesOnly
-                && request.judges(.memories)
-            let text = !memoriesAllowed ? judged : await Self.fittingLongMemories(in: judged, route: route, call: call) { statement in
+            let text = !factsEnabled || !request.judges(.memories) ? judged : await Self.fittingLongMemories(in: judged, route: route, call: call) { statement in
                 try await self.judgedText(
                     prompt: statement,
                     system: SystemPromptSegments(stable: "You are given one statement. Say it as one plain sentence of at most "
@@ -129,18 +144,22 @@ extension MindMemoryJudgment {
             }
         }
         turn[DigestPart.Key.self] = digest
+        let origin = "background:memory-digest"
         let result = try await NativeAgentEngine.forRoot(root).withPartDoor(
-            envelope: TurnEnvelope.native("background:memory-digest"), fileAccess: turn.fileAccess ?? "auto",
+            envelope: .native(origin), fileAccess: turn.fileAccess ?? "auto",
             turn: turn.with(\.peerSteering, nil)
         ) { door in
-            await parts.call(id: DigestPart.id, input: evidence.input, requiredFingerprint: version,
-                within: .init(actions: [], capabilities: [.model]), invocation: door.invocation, as: JSONValue.self)
+            await TurnTraceContext.$automaticOrigin.withValue(origin) {
+                await parts.call(id: DigestPart.id, input: evidence.input, requiredFingerprint: version,
+                    within: .init(actions: [], capabilities: [.model]), invocation: door.invocation, as: JSONValue.self)
+            }
         }
         switch result {
         case .success:
             guard let judgment = await digest.judgment else {
                 throw PartCallError(code: "bad_digest_policy", message: "The digest did not settle a verified judgment.")
             }
+            if let subject { await ConversationSubject.take(digest.subject, for: subject, dataRoot: root) }
             return judgment
         case .failure(let error) where error.code == "cancelled":
             if let judgment = await digest.judgment { return judgment }
@@ -157,7 +176,7 @@ extension MindMemoryJudgment {
 
     actor DigestPart {
         enum Key: NativeAgentCore.TurnPart { static let unset: DigestPart? = nil }
-        static let id = "native-turn-digest"
+        static let id = AbilityStore.turnDigestID
         private let parse: @Sendable (JSONValue) throws -> AfterTurnInterpretation
         struct Answer: Sendable {
             let value: JSONValue
@@ -175,6 +194,8 @@ extension MindMemoryJudgment {
             self.parse = parse
             self.model = model
         }
+
+        var subject: String? { answer?.value.objectValue?["subject"]?.stringValue }
 
         static func helperUnavailable(_ code: String) -> Bool {
             ["busy", "spawn_busy", "spawn_failed", "helper_unavailable", "helper_missing", "helper_not_executable", "crashed"].contains(code)
@@ -200,7 +221,9 @@ extension MindMemoryJudgment {
             guard let answer, value.objectValue?["status"] != .string("refused") else {
                 throw PartCallError(code: "bad_digest_policy", message: "The digest must return its proposed judgment after an accepted Memory answer.")
             }
-            var verified = try parse(value)
+            var returned = value.objectValue
+            returned?["leaned"] = answer.value.objectValue?["leaned"]
+            var verified = try parse(returned.map(JSONValue.object) ?? value)
             for (part, detail) in answer.judgment.rejections ?? [:] {
                 verified.reject(part, detail: detail)
             }

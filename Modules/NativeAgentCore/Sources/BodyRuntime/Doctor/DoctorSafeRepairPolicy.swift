@@ -1,6 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `DoctorSafeRepairPolicy.swift` | `DoctorSafeRepairPolicy` enum; `checkIDs`, `appliedRepairCount` |
+// Blueprint: | `DoctorSafeRepairPolicy.swift` | `DoctorSafeRepairPolicy` enum; `checkIDs` |
 
 public enum DoctorRepairScope: Sendable {
     case automatic
@@ -9,7 +9,7 @@ public enum DoctorRepairScope: Sendable {
 }
 
 public enum DoctorSafeRepairPolicy {
-    public static let oauthRefreshInstruction = "Press Repair in Diagnostics → Health checks to refresh expired OAuth access through each credential owner."
+    public static let oauthRefreshInstruction = "Press Repair in Diagnostics → Checks to refresh expired OAuth access through each credential owner."
 
     static func allowsCoreRepair(_ id: String, scope: DoctorRepairScope) -> Bool {
         switch scope {
@@ -30,27 +30,23 @@ public enum DoctorSafeRepairPolicy {
     ) -> [String] {
         var seen = Set<String>()
         return checks.compactMap { check in
-            let liveRepair = executableLiveIDs.contains(check.checkID)
-                || (check.checkID.hasPrefix("live.") && check.repair_available == true)
-            let coreRepair = coreHandlerIDs.contains(check.checkID) && check.repair_available == true
+            let liveRepair = executableLiveIDs.contains(check.id)
+                || (check.id.hasPrefix("live.") && check.repair_available == true)
+            let coreRepair = coreHandlerIDs.contains(check.id) && check.repair_available == true
             let scopeAllowsRepair = switch scope {
             case .automatic, .onboarding:
-                allowsCoreRepair(check.checkID, scope: scope)
-                    || (executableLiveIDs.contains(check.checkID)
+                allowsCoreRepair(check.id, scope: scope)
+                    || (executableLiveIDs.contains(check.id)
                         && ((scope == .automatic && check.automaticRepairEligible != false)
-                            || check.checkID == "live.embedding_download"))
+                            || check.id == "live.embedding_download"))
             case .button: true
             }
-            guard isAdverse(check.status) || (check.checkID == "oauth_token_expiry" && coreRepair),
+            guard isAdverse(check.status) || (check.id == "oauth_token_expiry" && coreRepair),
                   liveRepair || coreRepair,
                   scopeAllowsRepair else { return nil }
-            let id = check.checkID.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = check.id.trimmingCharacters(in: .whitespacesAndNewlines)
             return !id.isEmpty && seen.insert(id).inserted ? id : nil
         }
-    }
-
-    public static func appliedRepairCount(in checks: [CheckResult]) -> Int {
-        checks.filter { $0.repairApplied == true }.count
     }
 
     public static func executableCoreIDs(for checks: [CheckResult]) -> Set<String> {

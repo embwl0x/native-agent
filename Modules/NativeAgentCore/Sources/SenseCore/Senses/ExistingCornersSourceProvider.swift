@@ -187,10 +187,10 @@ public struct ExistingCornersSourceProvider: SenseNativePageSource, SenseSourceW
             guard let record = try await SensesHub.shared.registry?.sense(for: corner), record.status == .on else { return }
             await SenseNewsBoard.shared.post(SenseNews(senseID: record.id, version: record.version, address: address,
                 summary: "\(what) news unavailable: \(ContextSecretContentPolicy.redactedFragment(error.localizedDescription))",
-                at: Date(), observationID: observationID))
+                at: Date(), observationID: observationID, whose: []))
         } catch {
             await SenseNewsBoard.shared.post(SenseNews(senseID: "sense-registry", version: 1,
-                address: corner.key, summary: error.localizedDescription, at: Date()))
+                address: corner.key, summary: error.localizedDescription, at: Date(), whose: []))
         }
     }
 

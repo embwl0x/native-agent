@@ -22,6 +22,14 @@ extension MacHandStep {
         if case .key(let event) = self { return event }
         return nil
     }
+
+    var pointerEvent: MacMouseEvent? {
+        switch self {
+        case .mouse(let event): event
+        case .scroll(let event): MacMouseEvent(phase: .move, button: .left, x: event.x, y: event.y)
+        case .key, .wait: nil
+        }
+    }
 }
 
 
@@ -186,8 +194,8 @@ public enum MacHandRepertoire {
         case needsAtLeastTwoPoints(Int)
     }
 
-    public static func scroll(dx: Int32, dy: Int32, unit: MacScrollUnit = .line) -> [MacHandStep] {
-        [.scroll(MacScrollEvent(deltaX: dx, deltaY: dy, unit: unit))]
+    public static func scroll(at point: CGPoint, dx: Int32, dy: Int32, unit: MacScrollUnit = .line) -> [MacHandStep] {
+        [.scroll(MacScrollEvent(x: point.x, y: point.y, deltaX: dx, deltaY: dy, unit: unit))]
     }
 
 
@@ -232,7 +240,7 @@ public enum MacHandRepertoire {
                 ))
             case .scroll(let event):
                 return .scroll(MacScrollEvent(
-                    deltaX: event.deltaX, deltaY: event.deltaY, unit: event.unit,
+                    x: event.x, y: event.y, deltaX: event.deltaX, deltaY: event.deltaY, unit: event.unit,
                     modifiers: event.modifiers.union(modifiers)
                 ))
             case .wait: return step

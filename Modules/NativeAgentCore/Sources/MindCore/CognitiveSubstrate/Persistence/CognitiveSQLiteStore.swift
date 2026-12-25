@@ -21,7 +21,8 @@ struct CognitiveReceiptWrite: Sendable, Equatable {
 }
 
 private let cognitiveUnprunedArtifactKinds: Set<String> = [
-    "care", "care_migration", "care_retired_migration", "standing_view", "thought_seed", "attention_landing", CognitiveSubstrate.ablationArtifactKind,
+    "care", "care_migration", "care_retired_migration", "standing_view", "thought_seed", "attention_landing", CognitiveSubstrate.nightCaresKind,
+    CognitiveSubstrate.ablationArtifactKind,
 ]
 
 private let cognitiveProtectedArtifactMinimums: [String: Int] = [
@@ -48,10 +49,8 @@ private let cognitiveProtectedReceiptMinimums: [String: Int] = [
 ]
 
 struct CognitiveArtifactFamilyLoad: Sendable, Equatable {
-    var key: String
-    var kindPrefix: String
-    var limit: Int
-    var whole = false
+    let key: String
+    let limit: Int?
 }
 
 struct CognitiveSQLiteRestoreBundle: Sendable, Equatable {
@@ -646,6 +645,29 @@ public actor CognitiveSQLiteStore {
         }
         migrator.registerMigration("cognitive_receipts_created_index") { db in
             try db.execute(sql: "CREATE INDEX IF NOT EXISTS idx_cognitive_receipts_created ON cognitive_receipts(created_at DESC, id ASC)")
+        }
+        migrator.registerMigration("moment_route_answers") { db in
+            try db.execute(sql: """
+                CREATE TABLE moment_route_answers (
+                    route TEXT PRIMARY KEY NOT NULL,
+                    answer TEXT NOT NULL,
+                    moment TEXT NOT NULL REFERENCES lived_moments(id) ON DELETE CASCADE
+                );
+                INSERT INTO moment_route_answers (route, answer, moment)
+                SELECT route, answer, id FROM (
+                    SELECT id, json_extract(parts_json, '$.answeredRoute') AS route,
+                           json_extract(parts_json, '$.answerID') AS answer,
+                           row_number() OVER (
+                               PARTITION BY json_extract(parts_json, '$.answeredRoute')
+                               ORDER BY json_extract(parts_json, '$.answerOrder') DESC
+                           ) AS position
+                    FROM lived_moments
+                    WHERE CASE WHEN json_valid(parts_json) THEN json_type(parts_json, '$.answeredRoute') = 'text' END
+                ) WHERE position = 1 AND typeof(answer) = 'text';
+                UPDATE lived_moments
+                SET parts_json = json_remove(parts_json, '$.answeredRoute', '$.answerID', '$.answerOrder')
+                WHERE CASE WHEN json_valid(parts_json) THEN json_type(parts_json, '$.answeredRoute') IS NOT NULL END
+                """)
         }
         return migrator
     }

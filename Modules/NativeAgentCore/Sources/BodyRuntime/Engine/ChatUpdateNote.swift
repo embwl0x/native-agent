@@ -3,7 +3,7 @@ import PersistenceCore
 import NativeAgentShared
 import NativeAgentCore
 import SenseCore
-// Blueprint: | `ChatUpdateNote.swift` | Version note selection and launch transaction with supplied bundle resource/version inputs |
+// Blueprint: | `ChatUpdateNote.swift` | On a version change, one note for the agent with the latest release first and the full notes in reach |
 
 public struct ChatUpdateNoteRecord: Codable, Equatable, Sendable {
     public var from: String
@@ -30,54 +30,30 @@ public enum ChatUpdateNote {
             .appendingPathComponent("update_note.json")
     }
 
-    public static func load(dataRoot: URL) throws -> ChatUpdateNoteRecord? {
-        let data: Data
-        do { data = try Data(contentsOf: recordURL(dataRoot: dataRoot)) }
-        catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return nil }
-        let record = try JSONDecoder().decode(ChatUpdateNoteRecord.self, from: data)
-        guard ISO8601DateFormatter().date(from: record.createdAt) != nil,
-              record.deliveredAt == nil || record.deliveredAt.flatMap({ ISO8601DateFormatter().date(from: $0) }) != nil,
-              !record.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw ToolFailureError("""
-                The saved update note has an invalid timestamp or empty text. Repair context/update_note.json; its bytes \
-                are preserved.
-                """, effects: .none, owner: "context/update_note.json", recovery: .repair)
-        }
-        return record
+    private static func saved(_ dataRoot: URL) -> Kept<ChatUpdateNoteRecord?> {
+        .at(recordURL(dataRoot: dataRoot), empty: nil, form: .json([.sortedKeys]))
     }
 
     public static func pendingNote(dataRoot: URL, now: Date = Date()) throws -> String? {
-        guard let record = try load(dataRoot: dataRoot) else { return nil }
+        guard let record = try saved(dataRoot).read(.startOver) else { return nil }
         guard record.deliveredAt == nil else { return nil }
         let note = record.note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !note.isEmpty else { return nil }
-        guard let created = ISO8601DateFormatter().date(from: record.createdAt),
+        guard let created = NativeTimestampFormat.parsePlainISO8601(record.createdAt),
               now.timeIntervalSince(created) <= retentionSeconds else { return nil }
         return note
     }
 
     public static func markDelivered(dataRoot: URL, now: Date = Date(), expectedNote: String? = nil) throws {
-        guard var record = try load(dataRoot: dataRoot), record.deliveredAt == nil else { return }
-        if let expectedNote, record.note.trimmingCharacters(in: .whitespacesAndNewlines) != expectedNote { return }
-        record.deliveredAt = ISO8601DateFormatter().string(from: now)
-        do {
-            try write(record, dataRoot: dataRoot)
-            RepairOwed.settle(dataRoot, operation: "update_note.delivered", evidence: .init(source: "context/update_note.json", id: record.to))
-        } catch {
-            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "update_note.delivered", owner: "context/update_note.json",
-                words: """
-                    The provider accepted the update note, but its delivery stamp could not be saved: \(error.localizedDescription). Repair the note \
-                    store before consuming it again.
-                    """)
-            throw error
+        try saved(dataRoot).edit(.startOver) { record in
+            guard let undelivered = record, undelivered.deliveredAt == nil else { return }
+            if let expectedNote, undelivered.note.trimmingCharacters(in: .whitespacesAndNewlines) != expectedNote { return }
+            record?.deliveredAt = NativeTimestampFormat.plainZulu(now)
         }
     }
 
     public static func write(_ record: ChatUpdateNoteRecord, dataRoot: URL) throws {
-        let url = recordURL(dataRoot: dataRoot)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        try DurableFiles.writeDataAtomicDurable(encoder.encode(record), to: url)
+        try saved(dataRoot).edit(.startOver) { $0 = record }
     }
 }
 
@@ -151,22 +127,13 @@ extension ChatUpdateNote {
             return "NativeAgent version changed: \(from) → \(to). No change summary is available."
         }
         var text = "NativeAgent updated from \(from) to \(to). What changed:\n"
-        for note in notes {
+        for note in notes.reversed() {
             let body = note.body.trimmingCharacters(in: .whitespacesAndNewlines)
             text += "\n— \(note.version) —\n"
             text += body.isEmpty ? "(no notes for this version)\n" : body + "\n"
         }
-        if text.count > maximumCharacters {
-            let kept = String(text.prefix(maximumCharacters))
-            text = kept + "\n\n[Trimmed here. The full notes for every version ship with the app; "
-                + "read it with app {action:\"files.read\", args:{path:\"\(bundledNotesRelativeDirectory)/<version>.md\"}}.]\n"
-        }
-        text += """
-
-        You may summarise this for the user when they ask what changed, or when \
-        it fits the conversation. Do not announce it unprompted. The full notes \
-        for any version are readable at \(bundledNotesRelativeDirectory)/<version>.md.
-        """
+        if text.count > maximumCharacters { text = String(text.prefix(maximumCharacters)) + "…\n" }
+        text += "\nSummarize when asked or when it fits. Don’t announce unprompted. Full notes: files.read \(bundledNotesRelativeDirectory)/<version>.md."
         return text
     }
 
@@ -188,8 +155,6 @@ extension ChatUpdateNote {
             defaults.set(currentVersion, forKey: ChatUpdateNote.lastLaunchedVersionDefaultsKey)
             return decision
         }
-        _ = try load(dataRoot: dataRoot)
-
         let versions = ChatUpdateNote.versionsToReport(
             from: from,
             to: to,
@@ -200,7 +165,7 @@ extension ChatUpdateNote {
         let record = ChatUpdateNoteRecord(
             from: from,
             to: to,
-            createdAt: ISO8601DateFormatter().string(from: now),
+            createdAt: NativeTimestampFormat.plainZulu(now),
             note: text
         )
         try ChatUpdateNote.write(record, dataRoot: dataRoot)
@@ -248,15 +213,13 @@ extension ChatUpdateNote {
             availableVersions: { try bundledVersions(resources: resources) },
             noteBody: { try bundledNote(version: $0, resources: resources) }
         )
-        RepairOwed.settle(dataRoot, operation: "update_note.launch", evidence: .init(source: "context/update_note.json", id: currentVersion))
         return decision
         } catch {
             let words = """
                 The update note could not be prepared: \(error.localizedDescription). The launch version was not advanced. \
-                Repair the app bundle or note store and reopen the app.
+                The next launch prepares it again.
                 """
-            RepairOwed.owe(dataRoot, id: UUID().uuidString, kind: .run, operation: "update_note.launch", owner: "context/update_note.json", words: words)
-            nativeLog("[update-note] \(words)")
+            nativeLog("[update-note] %@", words)
             return .unavailable(reason: words)
         }
     }

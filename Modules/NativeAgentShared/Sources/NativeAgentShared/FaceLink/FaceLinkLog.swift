@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import Synchronization
 import os
-// Blueprint: | `FaceLinkLog.swift` | Body and face link record of the recent past, turned over at 32 MiB; identities and redacted failures, no payloads; lines built off main and the window's last main-thread work note |
+// Blueprint: | `FaceLinkLog.swift` | Body and face link record of the recent past, turned over at 32 MiB; identities, and names and failures redacted where they enter, no payloads; lines built off main, the ones waiting written together, and the window's last main-thread work note |
 
 public final class FaceLinkLog: Sendable {
     public enum Role: String, Sendable { case body, face }
@@ -41,8 +41,15 @@ public final class FaceLinkLog: Sendable {
 }
 
 private actor FaceLogWriter {
-    private nonisolated let buffer = AsyncStream<(Date, @Sendable () -> String)>.makeStream(bufferingPolicy: .bufferingOldest(256))
-    private nonisolated let backlog = Mutex<(dropped: Int, final: (Date, String)?)>((0, nil))
+    private typealias Line = (at: Date, text: @Sendable () -> String)
+    private struct Backlog {
+        var lines: [Line] = []
+        var dropped = 0
+        var finished = false
+    }
+    private nonisolated let signal = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    private nonisolated let backlog = Mutex(Backlog())
+    private static let waitingLines = 256
     private static let bound: off_t = 32 << 20
     let handle: FileHandle
     let url: URL
@@ -57,47 +64,52 @@ private actor FaceLogWriter {
     }
 
     nonisolated func enqueue(_ line: @escaping @Sendable () -> String) {
+        let now = Date()
         backlog.withLock { state in
-            if state.dropped > 0 {
-                state.dropped += 1
-            } else if case .dropped = buffer.continuation.yield((Date(), line)) {
-                state.dropped = 1
-            }
+            guard !state.finished else { return }
+            if state.lines.count < Self.waitingLines { state.lines.append((now, line)) } else { state.dropped += 1 }
         }
+        signal.continuation.yield()
     }
 
     nonisolated func finish(_ finalLine: String? = nil) {
+        let now = Date()
         backlog.withLock { state in
-            if let finalLine { state.final = (Date(), finalLine) }
-            buffer.continuation.finish()
+            guard !state.finished else { return }
+            state.finished = true
+            if let finalLine { state.lines.append((now, { finalLine })) }
+        }
+        signal.continuation.finish()
+    }
+
+    private nonisolated func take() -> [Line] {
+        backlog.withLock { state in
+            var lines = state.lines
+            let dropped = state.dropped
+            if dropped > 0 {
+                let line: Line = (Date(), { "dropped lines=\(dropped)" })
+                lines.insert(line, at: min(Self.waitingLines, lines.count))
+            }
+            state.lines = []
+            state.dropped = 0
+            return lines
         }
     }
 
     func drain(onError: @Sendable (any Error) async -> Void) async throws {
-        for await (date, line) in buffer.stream {
-            backlog.withLock { state in
-                let dropped = state.dropped
-                if dropped > 0, case .enqueued = buffer.continuation.yield((Date(), { "dropped lines=\(dropped)" })) {
-                    state.dropped = 0
-                }
-            }
-            do { try record(line(), at: date) }
+        for await _ in signal.stream {
+            do { try record(take()) }
             catch {
                 ModuleLog.app("[face] link record failed: %@", error.localizedDescription, level: .error)
                 await onError(error)
             }
         }
-        let state = backlog.withLock { $0 }
         var appendError: (any Error)?
-        func append(_ line: String, at date: Date) {
-            do { try record(line, at: date) }
-            catch {
-                ModuleLog.app("[face] link record failed: %@", error.localizedDescription, level: .error)
-                appendError = error
-            }
+        do { try record(take()) }
+        catch {
+            ModuleLog.app("[face] link record failed: %@", error.localizedDescription, level: .error)
+            appendError = error
         }
-        if state.dropped > 0 { append("dropped lines=\(state.dropped)", at: Date()) }
-        if let (date, line) = state.final { append(line, at: date) }
         do { try handle.close() }
         catch where appendError != nil {
             ModuleLog.app("[face] link record close failed: %@", error.localizedDescription, level: .error)
@@ -105,15 +117,15 @@ private actor FaceLogWriter {
         if let appendError { throw appendError }
     }
 
-    private func record(_ line: String, at date: Date) throws {
-        let line = TurnSecretRedactor.redactText(line).replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
+    private func record(_ lines: [Line]) throws {
+        guard !lines.isEmpty else { return }
+        let bytes = lines.reduce(into: Data()) { $0.append(encoded($1.text(), at: $1.at)) }
         let descriptor = handle.fileDescriptor
         try lock(LOCK_SH, "could not lock its link record to write")
         defer { flock(descriptor, LOCK_UN) }
-        try write(line, at: date)
+        try handle.write(contentsOf: bytes)
         guard try size() > Self.bound else { return }
-        try lock(LOCK_EX, "wrote its line but could not lock its link record to turn it over")
+        try lock(LOCK_EX, "wrote its lines but could not lock its link record to turn it over")
         guard try size() > Self.bound else { return }
         try turnOver()
     }
@@ -121,7 +133,7 @@ private actor FaceLogWriter {
     private func turnOver() throws {
         let kept = keepPrevious()
         guard ftruncate(handle.fileDescriptor, 0) == 0 else {
-            throw wireFailure("face_log_turnover_failed", "wrote its line but could not turn over its link record", errno)
+            throw wireFailure("face_log_turnover_failed", "wrote its lines but could not turn over its link record", errno)
         }
         switch kept {
         case nil: try write("record.turned_over previous=" + previous.lastPathComponent)
@@ -141,10 +153,13 @@ private actor FaceLogWriter {
         return nil
     }
 
-    private func write(_ line: String, at date: Date = Date()) throws {
+    private func write(_ line: String) throws { try handle.write(contentsOf: encoded(line, at: Date())) }
+
+    private func encoded(_ line: String, at date: Date) -> Data {
         let stamp = date.ISO8601Format(.init(includingFractionalSeconds: true))
         let prefix = "\(stamp) pid=\(ProcessInfo.processInfo.processIdentifier) role=\(role.rawValue) "
-        try handle.write(contentsOf: Data((prefix + line + "\n").utf8))
+        let line = line.replacingOccurrences(of: "\n", with: "\\n").replacingOccurrences(of: "\r", with: "\\r")
+        return Data((prefix + line + "\n").utf8)
     }
 
     private func lock(_ operation: Int32, _ what: String) throws(WireFailure) {
@@ -154,7 +169,7 @@ private actor FaceLogWriter {
     private func size() throws(WireFailure) -> off_t {
         var status = stat()
         guard unsafe fstat(handle.fileDescriptor, &status) == 0 else {
-            throw wireFailure("face_log_size_failed", "wrote its line but could not read its link record's size", errno)
+            throw wireFailure("face_log_size_failed", "wrote its lines but could not read its link record's size", errno)
         }
         return status.st_size
     }
@@ -166,22 +181,32 @@ private actor FaceLogWriter {
 
 extension FaceLinkLog {
     public enum Work: Sendable {
-        case feed([FaceKey], changed: [String] = [])
+        case opening
+        case feed([FaceKey], pages: [(now: PartFaceSnapshot, was: PartFaceSnapshot?)])
         case mount(page: String)
-        case transcript(script: UUID)
+        case transcript(version: Int)
         case act(String)
     }
 
+    public enum Moving: String, Sendable { case move, size, glide, appear, fold, scroll }
+
     @MainActor public static var during: Work?
+    @MainActor public private(set) static var moving: Moving?
+
+    @MainActor public static func moves(_ what: Moving) { if moving == nil { moving = what } }
+
+    @MainActor public static func passBegins() { (during, moving) = (nil, nil) }
 
     nonisolated public static func work(_ work: Work?) -> String {
         switch work {
         case nil: return "unmarked"
-        case .feed(let frame, let changed)?:
+        case .opening?: return "opening"
+        case .feed(let frame, let pages)?:
+            let changed = pages.map { $0.now.changes(since: $0.was) }
             return "feed keys=" + Set(frame.map { Self.key($0) }).sorted().joined(separator: ",")
-                + (changed.isEmpty ? "" : " changed=" + changed.joined(separator: ";"))
-        case .mount(let page)?: return "mount page=" + page
-        case .transcript(let script)?: return "transcript script=\(script)"
+                + (changed.isEmpty ? "" : " changed=" + TurnSecretRedactor.redactText(changed.joined(separator: ";")))
+        case .mount(let page)?: return "mount page=" + TurnSecretRedactor.redactText(page)
+        case .transcript(let version)?: return "transcript version=\(version)"
         case .act(let act)?: return "act " + act
         }
     }
@@ -192,13 +217,12 @@ extension FaceLinkLog {
 
     nonisolated public static func key(_ key: FaceKey) -> String {
         switch key {
-        case .transcript(let session): "transcript session=" + session
         case .sessions: "sessions"
         case .session(let session): "session session=" + session
         case .sessionNavigation: "sessionNavigation"
         case .sessionSearch: "sessionSearch"
-        case .page(let page): "page=" + page
-        case .pageTitle(let page): "pageTitle=" + page
+        case .page(let page): "page=" + TurnSecretRedactor.redactText(page)
+        case .pageTitle(let page): "pageTitle=" + TurnSecretRedactor.redactText(page)
         case .turn(let session): "turn session=" + session
         case .turns: "turns"
         case .counts: "counts"
@@ -209,7 +233,7 @@ extension FaceLinkLog {
         case .conversation(let session): "conversation session=" + session
         case .agentScreen: "agentScreen"
         case .palette: "palette"
-        case .deskPalette: "deskPalette"
+        case .palettePassages: "palettePassages"
         case .deskDiagnostics: "deskDiagnostics"
         case .workDetail: "workDetail"
         case .contacts: "contacts"
@@ -228,6 +252,8 @@ extension FaceLinkLog {
         case .contextReceipt: "contextReceipt"
         case .macControl: "macControl"
         case .voice: "voice"
+        case .unsentSpeech: "unsentSpeech"
+        case .microphone: "microphone"
         }
     }
 
@@ -237,45 +263,38 @@ extension FaceLinkLog {
         case .frameApplied(let epoch, let sequence, let barriers):
             return "frameApplied epoch=\(epoch) sequence=\(sequence) barriers=" + barriers.map(\.uuidString).joined(separator: ",")
         case .cancelRequest(let request): return "cancelRequest request=\(request)"
+        case .createConversation(let session): return "createConversation session=" + session
         case .selectConversation(let session, _): return "selectConversation session=" + session
-        case .openTranscriptReader(let request):
-            return "openTranscriptReader session=\(request.session) presentation=\(request.presentation) " + geometry(request.geometry)
-        case .resizeTranscriptReader(let value): return "resizeTranscriptReader " + geometry(value)
-        case .releaseTranscriptReader(let reader): return "releaseTranscriptReader reader=\(reader)"
-        case .transcriptReceipt(let reader, let receipt):
-            let detail: String
-            switch receipt {
-            case .applied(let script), .painted(let script), .rejected(let script, _): detail = " script=\(script)"
-            case .earlier(let command): detail = " command=\(command)"
-            case .rebase, .revealed: detail = ""
+        case .readConversation(let ask):
+            let place = switch ask.reaching {
+            case .message(let message)?: " message=" + message
+            case .row(let row)?: " row=\(row)"
+            case nil: ""
             }
-            return "transcriptReceipt reader=\(reader) receipt=\(name(receipt))" + detail
+            return "readConversation session=\(ask.session) stretches=\(ask.stretches.count)\(place) holding=\(ask.holding.count) base=\(ask.base?.revision.count.description ?? "-")"
+        case .readSittings(let session): return "readSittings session=" + session
         case .observe(let id, let demand):
             let key: String
             switch demand {
             case .key(let value): key = Self.key(value)
             case .composer(let session): key = "composer session=" + session
-            case .pageAhead(let page): key = "ahead page=" + page
+            case .pageAhead(let page): key = "ahead page=" + TurnSecretRedactor.redactText(page)
+            case .line(let page): key = "line page=" + TurnSecretRedactor.redactText(page)
             default: key = name(demand)
             }
             return "observe id=\(id) slot=\(key)"
+        case .pageSight(let id, let seen): return "pageSight id=\(id) seen=\(seen)"
         case .unobserve(let id): return "unobserve id=\(id)"
         default: return name(act)
         }
-    }
-
-    nonisolated private static func geometry(_ value: TranscriptReaderGeometry) -> String {
-        "reader=\(value.reader) width=\(value.width) height=\(value.viewportHeight) scale=\(value.scale) blocks=\(value.viewport.count)"
     }
 
     nonisolated public static func feed(_ batch: FaceBatch) -> String {
         let keys = batch.values.keys.map { key($0) }.sorted().joined(separator: ",")
         var identities: [String] = []
         for value in batch.values.values {
-            if let transcript = value.base as? TranscriptFace {
-                for (reader, script) in transcript.readers {
-                    identities.append("reader=\(reader) script=\(script.id) base=\(script.base?.uuidString ?? "nil")")
-                }
+            if let now = value.base as? ConversationFace, let revision = now.revision {
+                identities.append("revision=\(revision.count) life=\(revision.life)")
             }
             if let settings = value.base as? SettingsFace {
                 identities.append("composers=" + settings.providers.sessions.keys.sorted().joined(separator: ","))
@@ -288,10 +307,19 @@ extension FaceLinkLog {
         switch reply {
         case .cancelled: return "cancelled effects=none"
         case .failed(let error), .refused(let error): return name(reply) + " " + failure(error)
+        case .conversation(let answer):
+            if let edits = answer.changes {
+                return "conversation revision=\(answer.revision.count) removed=\(edits.removed.count) inserted=\(edits.inserted.count) rows=\(answer.rows.count)"
+            }
+            let stretches = answer.stretches.map { "\($0.apart)+\($0.order.count)" }.joined(separator: ",")
+            return "conversation revision=\(answer.revision.count) stretches=\(stretches) rows=\(answer.rows.count)"
+        case .sittings(let sittings): return "sittings count=\(sittings.count)"
         case .committed(let result):
             return "committed" + (result.publicationFailure.map { " publicationFailure " + failure($0) } ?? "")
         case .card(let result):
             return "card" + (result.failure.map { " failure " + failure($0) } ?? "")
+        case .pageOutcome(let result):
+            return "pageOutcome" + (result.failure.map { " failure " + failure($0) } ?? "")
         default: return name(reply)
         }
     }
@@ -305,7 +333,7 @@ extension FaceLinkLog {
 
     nonisolated public static func failure(_ error: any Error) -> String {
         if let error = error as? WireFailure {
-            return "code=\(error.code) message=\(error.message) cause=\(error.cause ?? "none") effects=\(error.effects)"
+            return TurnSecretRedactor.redactText("code=\(error.code) message=\(error.message) cause=\(error.cause ?? "none") effects=\(error.effects)")
         }
         var parts = ["type=\(String(reflecting: type(of: error)))"]
         var current: NSError? = error as NSError
@@ -314,6 +342,6 @@ extension FaceLinkLog {
             parts.append("domain=\(cause.domain) code=\(cause.code) message=\(cause.localizedDescription)")
             current = cause.userInfo[NSUnderlyingErrorKey] as? NSError
         }
-        return parts.joined(separator: " underlying=")
+        return TurnSecretRedactor.redactText(parts.joined(separator: " underlying="))
     }
 }

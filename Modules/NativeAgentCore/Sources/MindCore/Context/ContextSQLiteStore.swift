@@ -1,6 +1,8 @@
 import CryptoKit
 import Foundation
 import GRDB
+import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 
 // Blueprint: | `ContextSQLiteStore.swift` | `ContextSQLiteStore`: derived generations; canonical sources remain truth |
@@ -48,7 +50,24 @@ public actor ContextSQLiteStore {
         try await publish(draft, associationTopologyChanged: false)
     }
 
-    func publish(_ draft: ContextGenerationDraft, associationTopologyChanged: Bool) async throws -> ContextGenerationRecord {
+    func keep(madeFrom: [String: String?]) async throws {
+        try await dbPool.write { db in try Self.keep(madeFrom: madeFrom, in: db) }
+    }
+
+    private static func keep(madeFrom: [String: String?], in db: Database) throws {
+        for (owner, stamp) in madeFrom {
+            if let stamp {
+                try db.execute(sql: """
+                    INSERT INTO context_made_from (owner, stamp) VALUES (?, ?) ON CONFLICT(owner) DO UPDATE SET stamp = excluded.stamp
+                    """, arguments: [owner, stamp])
+            } else {
+                try db.execute(sql: "DELETE FROM context_made_from WHERE owner = ?", arguments: [owner])
+            }
+        }
+    }
+
+    func publish(_ draft: ContextGenerationDraft, associationTopologyChanged: Bool,
+                 madeFrom: [String: String?] = [:]) async throws -> ContextGenerationRecord {
         try Self.validate(draft)
 
         return try await dbPool.write { db in
@@ -198,6 +217,7 @@ public actor ContextSQLiteStore {
                 }
             }
 
+            try Self.keep(madeFrom: madeFrom, in: db)
             let sourceFingerprint = try Self.currentSourceFingerprint(db: db)
             let atomCount = try Int.fetchOne(
                 db,
@@ -246,25 +266,34 @@ public actor ContextSQLiteStore {
     }
 
     public func loadGeneration(id: Int64) async throws -> ContextStoredGeneration {
-        try await dbPool.write { db in
+        let (stored, damaged) = try await dbPool.write { db -> (ContextStoredGeneration, Int) in
             guard let generation = try Self.generation(id: id, db: db) else {
                 throw ContextFlowStoreError.generationNotFound(id)
             }
 
             let rows = try Self.rows(in: db, generation: id)
-            return ContextStoredGeneration(generation: generation, sources: rows.sources, atoms: rows.atoms)
+            for source in Set(rows.damaged) {
+                try Self.markDegraded(source, error: "A saved vector was damaged; it is made again from its words.", in: db)
+            }
+            let madeFrom = try Dictionary(uniqueKeysWithValues: Row.fetchAll(db, sql: "SELECT owner, stamp FROM context_made_from").map { row in
+                (try row.decode(String.self, forColumn: "owner"), try row.decode(String.self, forColumn: "stamp"))
+            })
+            return (ContextStoredGeneration(generation: generation, sources: rows.sources, atoms: rows.atoms, madeFrom: madeFrom), rows.damaged.count)
         }
+        VectorMath.sayDamaged(damaged, in: "context")
+        return stored
     }
 
     func publishedRows(generation: Int64, sourceIDs: [ContextSourceID]) async throws -> (sources: [ContextStoredSource], atoms: [ContextStoredAtom]) {
         guard !sourceIDs.isEmpty else { return ([], []) }
         return try await dbPool.read { db in
-            try Self.rows(in: db, generation: generation, sourceIDs: sourceIDs)
+            let rows = try Self.rows(in: db, generation: generation, sourceIDs: sourceIDs)
+            return (rows.sources, rows.atoms)
         }
     }
 
     private static func rows(in db: Database, generation id: Int64, sourceIDs: [ContextSourceID]? = nil) throws
-        -> (sources: [ContextStoredSource], atoms: [ContextStoredAtom]) {
+        -> (sources: [ContextStoredSource], atoms: [ContextStoredAtom], damaged: [ContextSourceID]) {
         var arguments: StatementArguments = [id, id]
         var sourceFilter = ""
         if let sourceIDs {
@@ -310,7 +339,10 @@ public actor ContextSQLiteStore {
             }
         }
 
-        return (sources, atoms)
+        let damaged = zip(atomRows, atoms).compactMap { row, atom -> ContextSourceID? in
+            atom.draft.embedding == nil && (row["vector"] as Data?) != nil ? atom.draft.sourceID : nil
+        }
+        return (sources, atoms, damaged)
     }
 
 
@@ -389,7 +421,7 @@ public actor ContextSQLiteStore {
             hasher.update(data: Data(hash.utf8))
             hasher.update(data: Data([10]))
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(hasher.finalize())
     }
 
     private static func versionKey(stableID: String, generationID: Int64) -> String {

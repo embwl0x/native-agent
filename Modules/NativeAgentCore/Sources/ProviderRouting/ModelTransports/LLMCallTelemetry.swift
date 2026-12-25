@@ -1,12 +1,11 @@
 import Synchronization
-import CryptoKit
 import Foundation
 import NativeAgentShared
 import NativeAgentCore
 import PersistenceCore
 import SenseCore
 import os
-// Blueprint: | `LLMCallTelemetry.swift` | One trace per upstream attempt, with provider usage for spend, run accounting and eligible session receipts |
+// Blueprint: | `LLMCallTelemetry.swift` | One trace per upstream attempt, with provider usage for spend and run accounting and opening against opening and subsequent attempts against their own turn (`firstDifference`), handed on as the route's session receipt when the call is a conversation's |
 
 public final class LLMCallTraceRecorder: Sendable {
     public struct SessionUsageDidChange: NotificationCenter.MainActorMessage {
@@ -31,33 +30,91 @@ public final class LLMCallTraceRecorder: Sendable {
         public init() {}
     }
     enum SpendPart: LLMCallPart { static let unset: Tally<Spend>? = nil }
-    package enum CacheReadPart: LLMCallPart { package static let unset: Tally<Int?>? = nil }
+    package enum MemoryHead: LLMCallPart { package static let unset = false }
+
+    package struct CachedPrefix: Sendable, LLMCallPart {
+        package static let unset: Tally<CachedPrefix?>? = nil
+        package let provider, model: String
+        package let uncached: Int
+        package let charactersPerToken: Double
+        package let shortWrite: Bool
+        let startedAt: ContinuousClock.Instant
+
+        package var expired: Bool { shortWrite && ContinuousClock.now - startedAt >= .seconds(300) }
+    }
 
     public struct Receipt: Sendable {
         fileprivate var publish: (@Sendable (Error?) async -> Void)?
+        var startedAt = ContinuousClock.now
         var wireUsage = LLMUsage()
-        public var requestBytes: Int?
-        public var requestFront: String? {
-            guard let cacheScopeFingerprint, let requestPrefixFingerprint else { return nil }
-            return "\(cacheScopeFingerprint):\(requestPrefixFingerprint)"
-        }
-        var cacheScopeFingerprint: String?
-        var requestPrefixFingerprint: String?
+        var requestID: String?
+        var plan: PlanUse?
+        var charge: [String: JSONValue] = [:]
+        var wire: WireBody.Receipt?
         public var requestCharacters: Int?
+        var reasoningHeld = ReasoningTally()
+        var reasoningSent = ReasoningTally()
+        var sentCharacters: Int? { requestCharacters.map { $0 - reasoningHeld.characters + reasoningSent.characters } }
+        var pictureTokens: Int?
         var recordsSessionUsage = false
         public init() {}
     }
 
-    static func fingerprint(_ bytes: Data) -> String {
-        SHA256.hash(data: bytes).prefix(4).map { String(format: "%02x", $0) }.joined()
+    private static let lastSent = Mutex<[String: (at: Date, wire: WireBody.Receipt)]>([:])
+
+    private static func compare(_ wire: WireBody.Receipt?, call: LLMCall, provider: String, model: String,
+                                payload: inout [String: JSONValue]) {
+        let conversation = call[ConversationWire.self]
+        if let conversation {
+            let prior = conversation.attempt.withLock { held in
+                let before = held
+                held = (true, wire)
+                return before
+            }
+            if prior.started {
+                payload["prefixBaseline"] = .string("previousAttempt")
+                if let last = prior.wire { payload["firstDifference"] = wire?.parting(from: last) }
+                return
+            }
+        }
+        guard let scope = call.cacheScope ?? call.session else { return }
+        let group = conversation == nil ? "purpose:" + call.purpose : "opening"
+        let key = [call.traceDataRoot?.path ?? "", scope, group, provider, model].joined(separator: "\u{1F}")
+        let last = lastSent.withLock { held in
+            let last = held[key]?.wire
+            held[key] = wire.map { (Date(), $0) }
+            if held.count > 64, let oldest = held.min(by: { $0.value.at < $1.value.at })?.key { held[oldest] = nil }
+            return last
+        }
+        payload["prefixBaseline"] = .string(conversation == nil ? "samePurpose" : "previousOpening")
+        if let last { payload["firstDifference"] = wire?.parting(from: last) }
     }
 
-    static func recordCacheScope(_ scope: String?) {
-        requestRecorded?.withLock { $0.cacheScopeFingerprint = fingerprint(Data((scope ?? "").utf8)) }
+    static func recordReasoningHeld(in messages: [LLMMessage]) {
+        requestRecorded?.withLock {
+            $0.reasoningHeld = ReasoningTally(in: messages)
+            $0.reasoningSent = ReasoningTally()
+        }
+    }
+
+    static func recordReasoningSent(_ sent: ReasoningTally) {
+        requestRecorded?.withLock { $0.reasoningSent = sent }
     }
 
     static func captureUsage(_ usage: LLMUsage) {
         requestRecorded?.withLock { $0.wireUsage.merge(usage) }
+    }
+
+    static func captureCharge(_ usage: [String: Any]) {
+        var fields: [String: JSONValue] = [:]
+        fields["cost"] = PlanUse.amount(usage["cost"]).map(JSONValue.string)
+        fields["is_byok"] = PlanUse.flag(usage["is_byok"]).map(JSONValue.bool)
+        if let details = usage["cost_details"] as? [String: Any] {
+            for key in ["upstream_inference_cost", "upstream_inference_prompt_cost", "upstream_inference_completions_cost"] {
+                fields[key] = PlanUse.amount(details[key]).map(JSONValue.string)
+            }
+        }
+        if !fields.isEmpty { requestRecorded?.withLock { $0.charge.merge(fields) { _, latest in latest } } }
     }
 
     private let dataRootOverride: URL?
@@ -70,169 +127,21 @@ public final class LLMCallTraceRecorder: Sendable {
         call.traceDataRoot ?? dataRootOverride ?? PersistenceCore.defaultDataRoot()
     }
 
-    private static let sessionUsageSchema = "session.provider_usage.v1"
-
-    package struct SessionUsageReceipt: Decodable, Sendable {
-        fileprivate let schema: JSONValue?
-        fileprivate let sessionId: JSONValue?
-        fileprivate let provider: String
-        fileprivate let model: String
-        package let lastRequestInputTokens: Int
-        package let requestCharacters: Int?
-        package let previousTurnInputTokens: Int?
-        package let turnInputDeltaTokens: Int?
-        package let historyContextWindow: String?
-        package let recordedAtEpochMicros: Int64?
-    }
-
-    private static func sessionUsagePath(sessionId: String, dataRoot: URL) -> URL {
-        dataRoot.appendingPathComponent("chat", isDirectory: true)
-            .appendingPathComponent("session_state", isDirectory: true)
-            .appendingPathComponent(sessionId, isDirectory: true)
-            .appendingPathComponent("provider_usage.json")
-    }
-
-    package static func readSessionUsage(sessionId: String, model: String, providerID: String?,
-                                         dataRoot: URL) throws -> SessionUsageReceipt? {
-        guard let id = NativeAgentChatSessionID.normalizedPathComponent(sessionId) else {
-            throw ProviderRoutingError.configurationFailed("The session ID is invalid for a provider usage receipt.")
-        }
-        let path = sessionUsagePath(sessionId: id, dataRoot: dataRoot)
-        guard let bytes = try ProviderStateValidation.dataIfPresent(at: path) else { return nil }
-        let receipt = try JSONDecoder().decode(SessionUsageReceipt.self, from: bytes)
-        let matchesRoute = receipt.model.caseInsensitiveCompare(model) == .orderedSame && receipt.provider == providerID
-        guard receipt.lastRequestInputTokens >= 0, receipt.requestCharacters.map({ $0 >= 0 }) != false,
-              !matchesRoute || receipt.previousTurnInputTokens.map({ $0 >= 0 }) != false else {
-            throw ProviderRoutingError.configurationFailed(
-                "The provider usage receipt at \(path.path) has invalid counts. Repair it before measuring context.")
-        }
-        guard matchesRoute else { return nil }
-        try checkSessionUsageIdentity(schema: receipt.schema?.stringValue, sessionId: receipt.sessionId?.stringValue,
-                                      expectedSessionId: id, at: path)
-        return receipt
-    }
-
-    private static func checkSessionUsageIdentity(schema: String?, sessionId: String?, expectedSessionId: String, at path: URL) throws {
-        guard schema == sessionUsageSchema, sessionId == expectedSessionId else {
-            throw ProviderRoutingError.configurationFailed(
-                "The provider usage receipt at \(path.path) has the wrong schema or session. Repair it before measuring context.")
-        }
-    }
-
-    private struct SessionUsageReceiptWrite: Sendable {
-        let path: URL
-        let sessionId: String
-        let value: JSONValue
-        let recordedAtEpochMicros: Int64
-    }
-
-    private actor SessionUsageReceiptWriter {
-        static let shared = SessionUsageReceiptWriter()
-
-
-
-        func write(_ pending: SessionUsageReceiptWrite) async {
-            do {
-                try await DurableFiles.withFileLock(pending.path) {
-                    await self.writeLocked(pending)
-                }
-            } catch {
-                ModuleLog(category: "LLMCallTraceRecorder")("session usage receipt lock failed: \(error)", level: .error)
-            }
-        }
-
-        private func writeLocked(_ pending: SessionUsageReceiptWrite) async {
-            let existing: JSONValue
-            do {
-                existing = try await DurableFiles.readJSON(pending.path, ifMissing: .object([:]))
-                guard let object = existing.objectValue else { throw CocoaError(.fileReadCorruptFile) }
-                if !object.isEmpty {
-                    try checkSessionUsageIdentity(schema: object["schema"]?.stringValue, sessionId: object["sessionId"]?.stringValue,
-                                                  expectedSessionId: pending.sessionId, at: pending.path)
-                } else if try ProviderStateValidation.dataIfPresent(at: pending.path) != nil {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
-            } catch {
-                ModuleLog(category: "LLMCallTraceRecorder")("session usage receipt read failed: \(error)", level: .error)
-                return
-            }
-            if case .object(let object) = existing {
-                for field in ["lastRequestInputTokens", "previousTurnInputTokens"] {
-                    if let value = object[field] {
-                        guard case .int(let count) = value, count >= 0 else {
-                            ModuleLog(category: "LLMCallTraceRecorder")("invalid \(field) in \(pending.path.path); receipt preserved", level: .error)
-                            return
-                        }
-                    }
-                }
-            }
-            if case .object(let object) = existing,
-               case .int(let existingOrder)? = object["recordedAtEpochMicros"],
-               existingOrder > pending.recordedAtEpochMicros {
-                return
-            }
-
-            var persistedValue = pending.value
-            if case .object(let existingObject) = existing,
-               case .object(let pendingObject) = pending.value,
-               case .string(let existingModel)? = existingObject["model"],
-               case .string(let pendingModel)? = pendingObject["model"],
-               existingModel.caseInsensitiveCompare(pendingModel) == .orderedSame,
-               existingObject["provider"] == pendingObject["provider"],
-               case .int(let existingTokens)? = existingObject["lastRequestInputTokens"],
-               case .int(let pendingTokens)? = pendingObject["lastRequestInputTokens"] {
-                var nextObject = pendingObject
-                let isSameBoundTurn: Bool = {
-                    guard case .string(let existingTurn)? = existingObject["turnId"],
-                          case .string(let pendingTurn)? = pendingObject["turnId"],
-                          pendingTurn != "unknown" else {
-                        return false
-                    }
-                    return existingTurn == pendingTurn
-                }()
-                let baselineTokens: Int64
-                if isSameBoundTurn,
-                   case .int(let preservedBaseline)? = existingObject["previousTurnInputTokens"] {
-                    baselineTokens = preservedBaseline
-                } else {
-                    baselineTokens = existingTokens
-                }
-                let (delta, overflow) = pendingTokens.subtractingReportingOverflow(baselineTokens)
-                guard pendingTokens >= 0, !overflow else {
-                    ModuleLog(category: "LLMCallTraceRecorder")("invalid input delta for \(pending.path.path); receipt preserved", level: .error)
-                    return
-                }
-                nextObject["previousTurnInputTokens"] = .int(baselineTokens)
-                nextObject["turnInputDeltaTokens"] = .int(delta)
-                persistedValue = .object(nextObject)
-            }
-            do {
-                try await DurableFiles.writeJSON(persistedValue, to: pending.path)
-                await MainActor.run {
-                    NotificationCenter.default.post(SessionUsageDidChange(sessionID: pending.sessionId), subject: pending.sessionId as NSString)
-                }
-            } catch {
-                ModuleLog(category: "LLMCallTraceRecorder")("session usage receipt write failed: \(error)", level: .error)
-            }
-        }
-    }
-
-    func recordEnd(call: LLMCall, provider: String, model: String, startedAt: TimeInterval, receipt: Tally<Receipt>, error: Error?) async {
+    func recordEnd(call: LLMCall, provider: String, model: String, receipt: Tally<Receipt>, error: Error?) async {
         guard !call.preview else { return }
         await Self.$requestRecorded.withValue(receipt) {
             if let publish = receipt.withLock({ $0.publish.take() }) {
                 await publish(error)
             } else {
-                let usage = receipt.withLock { $0.wireUsage }
+                let (usage, start) = receipt.withLock { ($0.wireUsage, $0.startedAt) }
                 await publish(call: call, provider: provider, model: model, streaming: true, usage: usage.isEmpty ? nil : usage, ttftMs: nil,
-                    durationMs: Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000), terminalError: error)
+                    durationMs: Int((ContinuousClock.now - start) / .milliseconds(1)), terminalError: error)
             }
         }
     }
 
     public func record(
         call: LLMCall,
-        requestBody: Data? = nil,
         replayCharacters: Int = 0,
         provider: String,
         model: String,
@@ -248,7 +157,7 @@ public final class LLMCallTraceRecorder: Sendable {
     ) async {
         guard !call.preview else { return }
         let publish: @Sendable (Error?) async -> Void = { error in
-            await self.publish(call: call, requestBody: requestBody, replayCharacters: replayCharacters, provider: provider,
+            await self.publish(call: call, replayCharacters: replayCharacters, provider: provider,
                 model: model, streaming: streaming, usage: usage, ttftMs: ttftMs, durationMs: durationMs, decoderStatus: status,
                 substitutedFrom: substitutedFrom, cacheMarkers: cacheMarkers, stopReason: stopReason, errorDetail: errorDetail, terminalError: error)
         }
@@ -260,7 +169,7 @@ public final class LLMCallTraceRecorder: Sendable {
     }
 
     private func publish(
-        call: LLMCall, requestBody: Data? = nil, replayCharacters: Int = 0, provider: String, model: String, streaming: Bool,
+        call: LLMCall, replayCharacters: Int = 0, provider: String, model: String, streaming: Bool,
         usage: LLMUsage?, ttftMs: Int?, durationMs: Int, decoderStatus: String? = nil, substitutedFrom: String? = nil,
         cacheMarkers: [LLMCacheMarker]? = nil, stopReason: String? = nil, errorDetail: String? = nil, terminalError: Error?
     ) async {
@@ -292,14 +201,14 @@ public final class LLMCallTraceRecorder: Sendable {
         let routedSurface = call.surface
         let surface: String = {
             switch purpose {
-            case "memory_interpret", "memory_held", "recall_judge", "kind_backfill": return "memory"
+            case "memory_interpret", "memory_held", "kind_backfill": return "memory"
             case "digest", "probe": return purpose
             default: return routedSurface
             }
         }()
         let turnId = call.turn?.id ?? "unknown"
         let recordedAt = Date()
-        let recordedAtISO = ISO8601DateFormatter().string(from: recordedAt)
+        let recordedAtISO = NativeTimestampFormat.plainZulu(recordedAt)
         let receiptOrder = Int64(recordedAt.timeIntervalSince1970 * 1_000_000)
         var payload: [String: JSONValue] = [
             "provider": .string(provider),
@@ -311,16 +220,27 @@ public final class LLMCallTraceRecorder: Sendable {
             "status": .string(status),
             "turnId": .string(turnId),
         ]
+        if call[MemoryHead.self] { payload["memoryHeadOnly"] = .bool(true) }
         if let ttftMs { payload["ttftMs"] = .int(Int64(ttftMs)) }
         if accountingOverflow { payload["tokenAccountingOverflow"] = .bool(true) }
         payload["tokenAccounting"] = .string(usageComplete && !accountingOverflow ? "complete" : "unavailable")
-        let request = Self.requestRecorded?.withLock {
-            (bytes: $0.requestBytes, front: $0.requestFront, characters: $0.requestCharacters, recordsSessionUsage: $0.recordsSessionUsage)
+        if provider == "openrouter", let cost = Self.requestRecorded?.withLock({ $0.charge["cost"]?.stringValue }) {
+            var reading = PlanUse.Reading(request: Self.requestRecorded?.withLock { $0.requestID })
+            reading.put("charge", .detail("Call cost · \(cost) credits"))
+            _ = PlanUse.heard(reading.fields, root: diagnosticDataRoot(call: call))
         }
-        if let bytes = request?.bytes { payload["requestBytes"] = .int(Int64(bytes)) }
-        if let front = request?.front { payload["requestFront"] = .string(front) }
-        let requestCharacters = (request?.characters).map { $0 + replayCharacters }
+        let request = Self.requestRecorded?.withLock { $0 }
+        if let id = request?.requestID { payload["request"] = .string(id) }
+        if let charge = request?.charge, !charge.isEmpty { payload["openRouterCredits"] = .object(charge) }
+        if let wire = request?.wire { payload["requestBytes"] = .int(Int64(wire.bytes)) }
+        Self.compare(request?.wire, call: call, provider: provider, model: model, payload: &payload)
+        let requestCharacters = (request?.sentCharacters).map { $0 + replayCharacters }
         if let requestCharacters { payload["requestCharacters"] = .int(Int64(requestCharacters)) }
+        if let pictures = request?.pictureTokens, pictures > 0 { payload["pictureTokens"] = .int(Int64(pictures)) }
+        if let request, request.reasoningHeld.count > 0 {
+            payload["reasoningItemsSent"] = .int(Int64(request.reasoningSent.count))
+            payload["reasoningItemsLeftOut"] = .int(Int64(request.reasoningHeld.count - request.reasoningSent.count))
+        }
         if let streamKind = LLMMessagesStreamKind.current {
             payload["streamKind"] = .string(streamKind.rawValue)
         }
@@ -343,24 +263,31 @@ public final class LLMCallTraceRecorder: Sendable {
             payload["tools.appendedSchemaBytes"] = .int(Int64(weight.appendedBytes))
             payload["tools.wireSchemaBytes"] = .int(Int64(weight.wireBytes))
         }
-        if let requestBody, let prefix {
-            do {
-                payload.merge(try RequestPrefixReceipt.payload(requestBody, prefix: prefix)) { _, actual in actual }
-            } catch {
-                payload["prefixReceiptError"] = .string(error.localizedDescription)
-            }
-        }
+        if let wire = request?.wire, let prefix { payload.merge(wire.payload(prefix: prefix)) { _, actual in actual } }
         if let stopReason { payload["stopReason"] = .string(stopReason) }
         if let errorDetail = cancelled ? terminalDetail : errorDetail ?? terminalDetail {
             payload["error"] = .string(String(ContextSecretContentPolicy.redactedFragment(errorDetail).prefix(4096)))
+        }
+        if let tally = call[CachedPrefix.self], status == "ok", !requestShapeUnmeasured, !accountingOverflow,
+           call.turn?[HeldNote.self]?.current == nil, let request, request.wire != nil,
+           let usage, let input = measuredInput, let read = usage.cacheReadInputTokens, read > 0, read <= input,
+           let requestCharacters, requestCharacters > 0, let pictures = request.pictureTokens, pictures >= 0, pictures < input,
+           request.reasoningHeld.count == request.reasoningSent.count, replayCharacters == 0 {
+            let shortWrite = usage.additiveInputCounters && cacheMarkers?.contains {
+                $0.ttl == "5m" && $0.position.hasPrefix("messages[")
+            } == true
+            let created = shortWrite ? usage.cacheCreationInputTokens ?? 0 : 0
+            let prefix = CachedPrefix(provider: provider, model: model, uncached: input - read - created,
+                charactersPerToken: Double(requestCharacters) / Double(input - pictures), shortWrite: shortWrite, startedAt: request.startedAt)
+            tally.withLock { $0 = prefix }
         }
         if let usage {
             payload["additiveInputCounters"] = .bool(usage.additiveInputCounters)
             if let v = usage.inputTokens { payload["inputTokens"] = .int(Int64(v)) }
             if let v = usage.outputTokens { payload["outputTokens"] = .int(Int64(v)) }
+            if let v = usage.reasoningOutputTokens { payload["reasoningOutputTokens"] = .int(Int64(v)) }
             if let v = usage.cacheReadInputTokens {
                 payload["cacheReadInputTokens"] = .int(Int64(v))
-                if status == "ok" { call[CacheReadPart.self]?.withLock { $0 = v } }
             }
             if let v = usage.cacheCreationInputTokens {
                 payload["cacheCreationInputTokens"] = .int(Int64(v))
@@ -372,10 +299,11 @@ public final class LLMCallTraceRecorder: Sendable {
             if let v = usage.cacheWrite1hInputTokens { payload["cacheWrite1hInputTokens"] = .int(Int64(v)) }
         }
         let id = UUID().uuidString.lowercased()
-        let row = TurnTraceEvent(
+        var row = TurnTraceEvent(
             kind: "llm.call", title: model, status: status, payload: .object(payload), id: id, createdAt: recordedAtISO,
             turnId: call.turn?.id, sessionId: call.session, surface: surface, turn: call.turn
         )
+        row.planReading = request?.plan?.detail(answered: status == "ok")
         let usageReceipt: SessionUsageReceiptWrite? = {
             guard status == "ok",
                   !call.requestShapeUnmeasured,
@@ -399,6 +327,7 @@ public final class LLMCallTraceRecorder: Sendable {
                 "additiveInputCounters": .bool(usage.additiveInputCounters),
                 "lastRequestInputTokens": .int(Int64(logicalInputTokens)),
                 "requestCharacters": .int(Int64(requestCharacters)),
+                "pictureTokens": .int(Int64(request?.pictureTokens ?? 0)),
                 "recordedAt": .string(recordedAtISO),
                 "recordedAtEpochMicros": .int(receiptOrder),
             ]
@@ -418,8 +347,7 @@ public final class LLMCallTraceRecorder: Sendable {
             return SessionUsageReceiptWrite(
                 path: path,
                 sessionId: sessionID,
-                value: .object(value),
-                recordedAtEpochMicros: receiptOrder
+                value: value
             )
         }()
         await write(row, id: id, usageReceipt: usageReceipt, call: call)
@@ -439,7 +367,7 @@ public final class LLMCallTraceRecorder: Sendable {
         let row = TurnTraceEvent(
             kind: "llm.reply.partial", title: "Incomplete model reply",
             status: cancelled ? "cancelled" : "failed",
-            payload: .object(payload), createdAt: ISO8601DateFormatter().string(from: Date()),
+            payload: .object(payload), createdAt: NativeTimestampFormat.plainZulu(Date()),
             turnId: call.turn?.id, sessionId: call.session, surface: call.surface, turn: call.turn
         )
         let root = diagnosticDataRoot(call: call)

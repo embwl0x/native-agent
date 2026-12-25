@@ -16,23 +16,23 @@ public actor PersonaCompiler {
 
         public let documents: [String]
         public let headings: Headings
-        public let userMemoryCore: [String]
+        public let userMemoryCore: UserPicture?
         public let trimmed: Bool
 
-        public init(documents: [String], headings: Headings = .titles, userMemoryCore: [String] = [], trimmed: Bool = false) {
+        public init(documents: [String], headings: Headings = .titles, userMemoryCore: UserPicture? = nil, trimmed: Bool = false) {
             self.documents = documents
             self.headings = headings
             self.userMemoryCore = userMemoryCore
             self.trimmed = trimmed
         }
 
-        public static func prompt(surface: String, userMemoryCore: [String] = []) -> Layout {
+        public static func prompt(surface: String, userMemoryCore: UserPicture? = nil) -> Layout {
             Layout(documents: ["IDENTITY"] + PersonaCompiler.canonicalDocOrder + ["surface:\(surface)"],
                 userMemoryCore: userMemoryCore, trimmed: true)
         }
 
-        public static func dream(userMemoryCore: [String]) -> Layout {
-            Layout(documents: ["SOUL", "VOICE", "GROWTH", "USER", "AGENTS"], headings: .files, userMemoryCore: userMemoryCore)
+        public static func dream(userMemoryCore: UserPicture?) -> Layout {
+            Layout(documents: ["IDENTITY", "SOUL", "VOICE", "GROWTH", "USER", "AGENTS"], headings: .files, userMemoryCore: userMemoryCore)
         }
     }
 
@@ -43,7 +43,7 @@ public actor PersonaCompiler {
 
     internal let engine: PersonaEngine
 
-    private static let canonical = "canonical"
+    package static let canonical = "canonical"
     private static let canonicalDocOrder: [String] = [
         "SOUL", "VOICE", "USER", "GROWTH", "MEMORY", "AGENTS",
     ]
@@ -56,11 +56,12 @@ public actor PersonaCompiler {
     public func compile(
         surface: String,
         personaOverride: String? = nil,
-        userMemoryCore: [String] = [],
-        held: Held
+        userMemoryCore: UserPicture? = nil,
+        held: Held,
+        includeVoice: Bool = true
     ) async throws -> PersonalityPacket {
         let persona = try Self.resolveActivePersona(held: held, personaOverride: personaOverride)
-        let documents = try Self.canonicalDocuments(persona: persona, held: held)
+        let documents = try Self.canonicalDocuments(persona: persona, held: held, includeVoice: includeVoice)
         let identity = try Self.identityPrompt(dataRoot: await engine.dataRootURL)
         return Self.resolvedCompilation(
             surface: surface, persona: persona,
@@ -73,16 +74,15 @@ public actor PersonaCompiler {
     }
 
     private static func canonicalDocuments(
-        persona: (kind: String, id: String), held: Held
+        persona: (kind: String, id: String), held: Held, includeVoice: Bool = true
     ) throws -> [PersonaContextDocumentSource] {
         var documents: [PersonaContextDocumentSource] = []
-        for (order, id) in canonicalDocOrder.enumerated() {
-            if let text = held[persona.id]?[id] {
+        for (order, id) in canonicalDocOrder.enumerated() where includeVoice || !ReplyInfluence.expressive.contains(id) {
+            let owner = held[persona.id]?[id] == nil ? canonical : persona.id
+            if let text = held[owner]?[id] {
                 documents.append(PersonaContextDocumentSource(
-                    id: id, persona: persona.id, content: text, canonicalOrder: order, surfaceOverride: false))
-            } else if let text = held[canonical]?[id] {
-                documents.append(PersonaContextDocumentSource(
-                    id: id, persona: canonical, content: text, canonicalOrder: order, surfaceOverride: false))
+                    id: id, persona: owner, content: id == "USER" ? UserPicture.authoredText(text) : text,
+                    canonicalOrder: order, surfaceOverride: false))
             } else if id != "MEMORY" {
                 throw PersonaEngineError.missingRequiredDocument(document: id)
             }
@@ -96,7 +96,7 @@ public actor PersonaCompiler {
         documents: [PersonaContextDocumentSource],
         identity: String,
         held: Held,
-        userMemoryCore: [String] = []
+        userMemoryCore: UserPicture? = nil
     ) -> ResolvedCompilation {
         var documents = documents
         if let guidance = held[canonical]?["surface:\(surface)"] {
@@ -120,18 +120,19 @@ public actor PersonaCompiler {
 
     public static func render(_ documents: [String: String], _ layout: Layout) -> String {
         let sections = layout.documents.compactMap { id -> String? in
+            if id == "IDENTITY" { return documents[id].map { "# IDENTITY now\n" + $0 } }
             switch layout.headings {
             case .titles:
                 guard let document = documents[id] else { return nil }
                 let body = id == "USER"
-                    ? UserMDAutogenMarkers.promptText(document, userMemoryCore: layout.userMemoryCore) : document
+                    ? (layout.userMemoryCore?.prompt ?? UserPicture(document: document).preamble) : document
                 if id.hasPrefix("surface:") {
                     return "Surface guidance for \(id.dropFirst("surface:".count)):\n\(body)"
                 }
                 return body.isEmpty ? nil : "# \(id)\n\(body)"
             case .files:
                 let raw = documents[id] ?? ""
-                let body = id == "USER" ? UserMDAutogenMarkers.promptText(raw, userMemoryCore: layout.userMemoryCore) : raw
+                let body = id == "USER" ? (layout.userMemoryCore?.prompt ?? UserPicture(document: raw).preamble) : raw
                 return "--- \(id).md ---\n" + (body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(empty)" : body)
             }
         }.joined(separator: "\n\n")
@@ -139,8 +140,11 @@ public actor PersonaCompiler {
     }
 
     public static func identityPrompt(dataRoot: URL) throws -> String {
-        let name = agentDisplayName(profile: try compileProfile(dataRoot: dataRoot))
-        return "Your name is \(name). This saved name is authoritative even when your personal documents use an earlier name."
+        let profile = try compileProfile(dataRoot: dataRoot)
+        let name = agentDisplayName(profile: profile)
+        let user = profile.extras["userName"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let address = user.flatMap { $0.isEmpty ? nil : "\nThe user goes by \($0)." } ?? ""
+        return "Your name is \(name)." + address
     }
 
     public func contextSourceSnapshots(
@@ -214,17 +218,19 @@ public actor PersonaCompiler {
         held: Held,
         personaOverride: String?
     ) throws -> (kind: String, id: String) {
-        if let raw = personaOverride ?? PersonaSelection.current() {
-            let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !name.isEmpty, name != canonical {
-                guard held[name]?.isEmpty == false else {
-                    throw PersonaEngineError.underlying(
-                        "Selected persona \(name) holds nothing in mind. Repair the selection or select canonical.")
-                }
-                return ("Custom", name)
-            }
+        let name = (personaOverride ?? PersonaSelection.current() ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = name.isEmpty ? canonical : name
+        guard held[id]?.isEmpty == false else {
+            throw PersonaEngineError.underlying("I have no persona named \(id).")
         }
-        return ("Default", canonical)
+        return (id == canonical ? "Default" : "Custom", id)
+    }
+
+    package static func usablePersonas(held: Held) -> [String] {
+        held.keys.sorted().filter { name in
+            guard let persona = try? resolveActivePersona(held: held, personaOverride: name), persona.id == name else { return false }
+            return (try? canonicalDocuments(persona: persona, held: held)) != nil
+        }
     }
 
     public static func fingerprint(documents: [String: String], surface: String) -> String {
@@ -244,7 +250,7 @@ public actor PersonaCompiler {
         hasher.update(data: Data("surface=".utf8))
         hasher.update(data: Data(surface.utf8))
         let digest = hasher.finalize()
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        let hex = SHA256Hex.encode(digest)
         return String(hex.prefix(16))
     }
 }

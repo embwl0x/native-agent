@@ -1,11 +1,12 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ShellReach.swift` | `ShellReach`, where the pointer is reaching and where each place opens: a rail row or page tab under the pointer names the page it would open, the place host mounts that page out of sight and lets it read ahead while that control holds the pointer (the control that reached lets go on leaving or disappearing), so the click only shows it; a reached page that comes to be shown is no longer reached |
+// Blueprint: | `ShellReach.swift` | `ShellReach`, where the pointer is reaching and where each place opens: a rail row or page tab under the pointer names the page it would open, the place host mounts that page out of sight and lets it read ahead while that control holds the pointer (the control that reached lets go on leaving or disappearing), so the click only shows it; a reached page that comes to be shown is no longer reached; and the pages laid ahead of any reach (`laid`) |
 
 @MainActor @Observable
 final class ShellReach {
     private(set) var row: ShellRailRow?
     private(set) var near = false
+    var laid: [ShellRailRow] = []
     @ObservationIgnored private var holder: String?
     @ObservationIgnored var last: [ShellSurface: ShellRailRow] = [:]
 

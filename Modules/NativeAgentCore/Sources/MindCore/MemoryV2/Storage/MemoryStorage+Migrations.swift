@@ -429,6 +429,126 @@ extension MemoryStorage {
                 );
                 """)
         }
+        m.registerMigration("every_text_embeds") { db in
+            try db.execute(sql: """
+                DROP TABLE memory_embedding_failures;
+                DROP TABLE action_embedding_failures;
+                ALTER TABLE memory_embedding_state DROP COLUMN refused_epoch;
+                ALTER TABLE memory_embedding_state DROP COLUMN refusal_reason;
+                ALTER TABLE memory_embedding_state DROP COLUMN refused_at;
+                """)
+        }
+        m.registerMigration("memory_passages") { db in
+            try db.execute(sql: """
+                CREATE TABLE memory_passages (
+                    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE ON UPDATE CASCADE,
+                    ordinal INTEGER NOT NULL, utf8_start INTEGER NOT NULL, utf8_count INTEGER NOT NULL,
+                    embedding BLOB NOT NULL, embedding_epoch TEXT NOT NULL,
+                    PRIMARY KEY (memory_id, ordinal)
+                );
+                CREATE TRIGGER memory_passages_follow_memory
+                AFTER UPDATE OF content, embedding, embedding_epoch, status, lifecycle, valid_to ON memories
+                WHEN NEW.content IS NOT OLD.content OR NEW.embedding IS NULL OR NEW.embedding_epoch IS NOT OLD.embedding_epoch
+                  OR NEW.status <> 'active' OR NEW.lifecycle IN \(MemoryLifecycle.recallExcludedSQL)
+                  OR NEW.valid_to IS NOT OLD.valid_to
+                BEGIN
+                  DELETE FROM memory_passages WHERE memory_id = NEW.id;
+                END;
+                CREATE TRIGGER memory_passages_recall_insert AFTER INSERT ON memory_passages
+                BEGIN
+                  UPDATE memory_metadata SET value = value + 1 WHERE key = 'recall_generation';
+                END;
+                CREATE TRIGGER memory_passages_recall_delete AFTER DELETE ON memory_passages
+                BEGIN
+                  UPDATE memory_metadata SET value = value + 1 WHERE key = 'recall_generation';
+                END;
+                """)
+        }
+        m.registerMigration("dream_memories") { db in
+            try db.execute(sql: """
+                CREATE TABLE dream_memories (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    memory_id TEXT NOT NULL UNIQUE REFERENCES memories(id) ON DELETE CASCADE ON UPDATE CASCADE
+                );
+                INSERT INTO dream_memories (memory_id) SELECT id FROM memories
+                WHERE \(currentMemorySQL()) ORDER BY julianday(updated_at), rowid;
+                CREATE TRIGGER dream_memories_insert AFTER INSERT ON memories WHEN \(currentMemorySQL("NEW."))
+                BEGIN
+                  INSERT INTO dream_memories (memory_id) VALUES (NEW.id);
+                END;
+                CREATE TRIGGER dream_memories_update AFTER UPDATE OF content, updated_at, status, lifecycle, metadata_json ON memories
+                WHEN \(currentMemorySQL("NEW.")) AND (NEW.content IS NOT OLD.content OR NEW.updated_at IS NOT OLD.updated_at
+                  OR NOT (\(currentMemorySQL("OLD."))))
+                BEGIN
+                  DELETE FROM dream_memories WHERE memory_id = NEW.id;
+                  INSERT INTO dream_memories (memory_id) VALUES (NEW.id);
+                END;
+                CREATE TABLE dream_lessons (
+                    key TEXT PRIMARY KEY NOT NULL,
+                    memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE ON UPDATE CASCADE
+                );
+                ALTER TABLE dream_boundary ADD COLUMN memories_through INTEGER;
+                \(boundDreamMemoriesSQL);
+                REINDEX memory_canonical_hash;
+                """)
+        }
+        m.registerMigration("use_is_when") { db in
+            try db.execute(sql: "ALTER TABLE memories DROP COLUMN use_count")
+        }
+        m.registerMigration("memory_changes") { db in try countChanges(in: db) }
+        m.registerMigration("memory_passage_count") { db in
+            try db.execute(sql: """
+                ALTER TABLE memories ADD COLUMN passage_count INTEGER;
+                ALTER TABLE memories ADD COLUMN passage_rule INTEGER;
+                DROP TRIGGER memory_passages_follow_memory;
+                CREATE TRIGGER memory_passages_follow_memory
+                AFTER UPDATE OF content, embedding, embedding_epoch, status, lifecycle, valid_to ON memories
+                WHEN NEW.content IS NOT OLD.content OR NEW.embedding IS NULL OR NEW.embedding_epoch IS NOT OLD.embedding_epoch
+                  OR NEW.status <> 'active' OR NEW.lifecycle IN \(MemoryLifecycle.recallExcludedSQL)
+                  OR NEW.valid_to IS NOT OLD.valid_to
+                BEGIN
+                  DELETE FROM memory_passages WHERE memory_id = NEW.id;
+                  UPDATE memories SET passage_count = NULL, passage_rule = NULL WHERE id = NEW.id;
+                END;
+                CREATE TRIGGER memory_passages_changed AFTER UPDATE ON memory_passages
+                BEGIN
+                  UPDATE memories SET passage_count = NULL, passage_rule = NULL WHERE id IN (OLD.memory_id, NEW.memory_id);
+                END;
+                """)
+        }
+        m.registerMigration("correction_review") { db in
+            try db.execute(sql: """
+                ALTER TABLE correction_occurrences ADD COLUMN review TEXT;
+                ALTER TABLE correction_proposal_occurrences ADD COLUMN review TEXT;
+                """)
+        }
+        m.registerMigration("dream_exchanges") { db in
+            try db.execute(sql: """
+                ALTER TABLE dream_boundary ADD COLUMN exchanges_since REAL;
+                CREATE TABLE dream_exchanges (source TEXT PRIMARY KEY NOT NULL, revision TEXT NOT NULL) WITHOUT ROWID;
+                """)
+        }
+        m.registerMigration("kg_unicode_search") { db in
+            try db.execute(sql: """
+                CREATE INDEX kg_entity_identity ON kg_entities(kg_identity(name), lower(type));
+                DROP VIEW kg_search_source;
+                CREATE VIEW kg_search_source AS SELECT id,
+                    kg_search_key(name || ' ' || coalesce(aliases_json, '')) AS name_text,
+                    kg_search_key(name || ' ' || coalesce(aliases_json, '') || ' ' || coalesce(summary, '')) AS full_text
+                FROM kg_entities;
+                INSERT INTO kg_search_text(entity_id, name_text, full_text)
+                SELECT id, name_text, full_text FROM kg_search_source WHERE true
+                ON CONFLICT(entity_id) DO UPDATE SET name_text = excluded.name_text, full_text = excluded.full_text
+                WHERE name_text IS NOT excluded.name_text OR full_text IS NOT excluded.full_text;
+                """)
+        }
+        m.registerMigration("forget_words", foreignKeyChecks: .immediate) { db in
+            try db.execute(sql: """
+                ALTER TABLE tombstones ADD COLUMN words_hash TEXT;
+                UPDATE tombstones SET words_hash = canonical_hash(content);
+                CREATE INDEX tombstone_words ON tombstones(words_hash);
+                """)
+        }
         return m
     }
 

@@ -306,11 +306,11 @@ public struct BrowserActionRoutes: Sendable {
     public func executeApprovedBrowserRun(from approval: ApprovalRecord, dataRoot: URL) async throws -> JSONValue {
         let request = try Self.browserApprovalPayload(approval)
         let payload = request.fields
-        let captureSource = connectorInputBool(
+        let captureSource = ConnectorInputValue.bool(
             payload["captureSource"] ?? payload["capture_source"],
             default: false
         )
-        let captureScreenshot = connectorInputBool(
+        let captureScreenshot = ConnectorInputValue.bool(
             payload["captureScreenshot"] ?? payload["capture_screenshot"],
             default: false
         )
@@ -377,42 +377,54 @@ public struct BrowserActionRoutes: Sendable {
         defer { effects.releaseBrowser(runID: runID) }
         let nav = try await effects.navigate(url, runID: runID)
         var text: String?
-        var textChars: Int?
         var links: [BrowserLink]?
         var screenshot: Data?
         var readFailures: [String: String] = [:]
         do {
             try Task.checkCancellation()
-            if captureSource { text = try await effects.readText(); textChars = text?.count }
-            try Task.checkCancellation()
+            try requirePage(nav.url)
+            do { text = try await effects.readText() }
+            catch {
+                if captureSource { throw error }
+                readFailures["textChars"] = error.localizedDescription
+            }
+            try requirePage(nav.url)
             if captureSource {
+                try Task.checkCancellation()
                 do { links = try await effects.readLinks() }
                 catch { readFailures["links"] = error.localizedDescription }
+                try requirePage(nav.url)
             }
-            try Task.checkCancellation()
-            if text == nil {
-                do {
-                    let page = effects.currentURL()
-                    let visible = try await effects.readText()
-                    textChars = visible.count
-                    if page == nav.url, effects.currentURL() == nav.url { text = visible }
-                }
-                catch { readFailures["textChars"] = error.localizedDescription }
+            if captureScreenshot {
+                try Task.checkCancellation()
+                screenshot = try await effects.screenshot()
+                try requirePage(nav.url)
             }
-            try Task.checkCancellation()
-            if captureScreenshot { screenshot = try await effects.screenshot() }
         } catch is CancellationError { readFailures["canceled"] = "Capture stopped after navigation." }
         catch { readFailures["capture"] = error.localizedDescription }
+        if effects.currentURL() != nav.url {
+            text = nil
+            links = nil
+            screenshot = nil
+        }
         if Task.isCancelled { readFailures["canceled"] = "Capture stopped after navigation." }
         return BrowserVisibleCapture(
             url: url,
             nav: nav,
             text: text,
-            textChars: textChars,
+            textChars: text?.count,
             links: links,
             screenshot: screenshot,
             readFailures: readFailures
         )
+    }
+
+    @MainActor private func requirePage(_ url: String) throws {
+        guard effects.currentURL() == url else {
+            throw NSError(domain: "NativeAgentBrowser", code: 409, userInfo: [
+                NSLocalizedDescriptionKey: "The visible page changed during capture. No content was saved."
+            ])
+        }
     }
 
     private static func canReadVisiblePage(_ url: URL?) -> Bool {
@@ -463,6 +475,7 @@ public struct BrowserActionRoutes: Sendable {
         let text = readText ? (try await effects.readText()) : nil
         let links = readLinks ? (try await effects.readLinks()) : nil
         let png = screenshot ? (try await effects.screenshot()) : nil
+        try requirePage(current)
         return BrowserVisibleCapture(
             url: url,
             nav: nav,
@@ -546,9 +559,5 @@ public struct BrowserActionRoutes: Sendable {
             receipt["visionNote"] = .string(shown.note)
         }
         return receipt
-    }
-
-    private func connectorInputBool(_ raw: JSONValue?, default defaultValue: Bool) -> Bool {
-        ConnectorInputValue.bool(raw, default: defaultValue)
     }
 }

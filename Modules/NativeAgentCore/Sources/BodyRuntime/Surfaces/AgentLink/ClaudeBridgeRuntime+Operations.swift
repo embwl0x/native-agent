@@ -135,25 +135,13 @@ extension ClaudeBridgeRuntime {
                                 try await tasks.finishTool(taskID, owner: principal.id,
                                     result: .object(["status": .string(execution.receipt.status), "detail": .string(dispatchCause)]),
                                     execution: execution)
-                            } catch {
-                                RepairOwed.owe(self.host.dataRoot, id: taskID, kind: .message, steeredBy: turn.steeringStamp(),
-                                    operation: "bridge.tool.settle:" + taskID, owner: taskID,
-                                    words: "Tool dispatch failed: " + dispatchCause
-                                        + "; saving its outcome also failed: " + error.localizedDescription,
-                                    lever: "Repair the named retained task's outcome before repeating this tool call.")
-                            }
+                            } catch { nativeLog("Bridge task %@: its failure was not saved: %@", taskID, error.localizedDescription) }
                         }
                         throw error
                     }
                     if let taskID {
                         do { try await tasks.finishTool(taskID, owner: principal.id, result: result, execution: ToolResult(result).outcome) }
-                        catch {
-                            RepairOwed.owe(self.host.dataRoot, id: taskID, kind: .message, steeredBy: turn.steeringStamp(),
-                                operation: "bridge.tool.settle:" + taskID, owner: taskID,
-                                words: "Tool dispatch returned, but saving its result failed: " + error.localizedDescription,
-                                lever: "Repair this retained task's result from its original execution evidence; do not repeat the tool call.")
-                            throw error
-                        }
+                        catch { nativeLog("Bridge task %@: its result was not saved: %@", taskID, error.localizedDescription) }
                     }
                     return result
                 }
@@ -172,12 +160,7 @@ extension ClaudeBridgeRuntime {
                         try await tasks.finishTool(taskID, owner: principal.id,
                             result: .object(["status": .string("failed"), "detail": .string(String(describing: error))]),
                             execution: .failed)
-                    } catch {
-                        RepairOwed.owe(self.host.dataRoot, id: taskID, kind: .message, steeredBy: turn.steeringStamp(),
-                            operation: "bridge.tool.settle:" + taskID, owner: taskID,
-                            words: "Tool admission failed and its receipt could not settle: " + error.localizedDescription,
-                            lever: "Repair this retained task's receipt before repeating the tool call.")
-                    }
+                    } catch { nativeLog("Bridge task %@: its refusal was not saved: %@", taskID, error.localizedDescription) }
                 }
                 self.publishEvent(kind: "tool_failed", payload: [
                     "name": name,

@@ -1,67 +1,5 @@
 import Foundation
-import SwiftUI
-// Blueprint: | `MobileHelpers.swift` | Revisioned helper edits and reading copies; explicit Fast intent |
-
-public struct OtherRoomExchange: Codable, Hashable, Identifiable, Sendable {
-    public let id: String
-    public let sessionID: String
-    public var contactID: String
-    public let contact: String
-    public let agent: String
-    public let at: Date
-    public let message: String
-    public let reply: String
-
-    public init(id: String, sessionID: String, contactID: String, contact: String, agent: String,
-                at: Date, message: String, reply: String) {
-        self.id = id; self.sessionID = sessionID; self.contactID = contactID
-        self.contact = contact; self.agent = agent; self.at = at
-        self.message = message; self.reply = reply
-    }
-
-    public var title: String { contact + " ⇄ " + agent + " — " + Self.firstLine(message) }
-    public var subtitle: String { Self.firstLine(reply) }
-    static func firstLine(_ text: String) -> String {
-        text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
-    }
-
-    public static func anchored(_ events: [Self], to rows: [(id: String, at: Date)]) -> [String: [Self]] {
-        guard let first = rows.first else { return [:] }
-        return Dictionary(grouping: events.filter { $0.at >= first.at }.sorted { ($0.at, $0.id) < ($1.at, $1.id) }) { event in
-            rows.first { $0.at > event.at }?.id ?? ""
-        }
-    }
-}
-
-public struct OtherRoomExchangePreview: View {
-    public let exchange: OtherRoomExchange
-    @Environment(\.faceSecondaryInk) private var quiet
-    public init(exchange: OtherRoomExchange) { self.exchange = exchange }
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(titleLine)
-            Text(inlineLine(exchange.reply)).foregroundStyle(quiet.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary))
-        }
-        .font(.callout)
-        .lineLimit(1)
-        .truncationMode(.tail)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var titleLine: AttributedString {
-        var line = AttributedString(exchange.contact + " ⇄ " + exchange.agent + " — ")
-        line.append(inlineLine(exchange.message))
-        return line
-    }
-
-    private func inlineLine(_ text: String) -> AttributedString {
-        let first = OtherRoomExchange.firstLine(text)
-        guard !first.isEmpty else { return AttributedString() }
-        var preview = ChatRichContentParser.inline(first).presentation
-        preview.link = nil
-        return preview
-    }
-}
+// Blueprint: | `MobileHelpers.swift` | Revisioned helper edits and reading copies, each contact's row and thread carrying its rising revision and each message its standing; explicit Fast intent |
 
 public struct MobileHelpersSnapshot: Codable, Sendable {
     public var experienceRevision: Int? = 1
@@ -75,6 +13,7 @@ public struct MobileHelperRow: Codable, Identifiable, Sendable {
     public var revision: Double? = nil
     public var resultID: String? = nil
     public var resultPreview: String? = nil
+    public var standing: String? = nil
     public var id: UUID
     public var name: String
     public var status: String
@@ -103,6 +42,8 @@ public struct MobileAgentRow: Codable, Identifiable, Sendable, Equatable {
     public var sendRestriction: String?
     public var stateLine: String? = nil
     public var lastActivityAt: Double? = nil
+    public var revision: Int64? = nil
+    public var unread: String? = nil
     public init(id: String, name: String, via: String, lastExchange: String, status: String, sendRestriction: String? = nil) {
         self.id = id; self.name = name; self.via = via
         self.lastExchange = lastExchange; self.status = status
@@ -126,6 +67,7 @@ public struct MobileAgentLine: Codable, Identifiable, Sendable {
     public var speaker: String
     public var text: String
     public var at: Double
+    public var standing: ContactMessageStanding? = nil
     public init(id: String, speaker: String, text: String, at: Double) {
         self.id = id; self.speaker = speaker; self.text = text; self.at = at
     }

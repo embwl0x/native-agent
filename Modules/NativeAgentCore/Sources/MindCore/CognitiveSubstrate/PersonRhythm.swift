@@ -104,43 +104,37 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     public var lastTurnKey: String?
     public var breaks: [String: Date] = [:]
     public var pending: [String: Break] = [:]
+    public var metDay: Date?
     public private(set) var timeZone: String
     public init(at: Date) { carriedAt = at; timeZone = TimeZone.current.identifier }
 
     public static func path(_ root: URL) -> URL { root.appendingPathComponent("mind/rhythm.json") }
-    public static func load(_ root: URL) throws -> Self? {
-        let path = path(root)
-        let data: Data
-        do { data = try Data(contentsOf: path) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
-        let value = try JSONDecoder().decode(Self.self, from: data)
-        guard value.bins.count == 24, value.carried.count == 24,
-              TimeZone(identifier: value.timeZone) != nil, value.days.count <= 64,
-              value.carriedAt.timeIntervalSinceReferenceDate.isFinite, value.starts.count <= 64,
-              value.starts.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }),
-              value.breaks.values.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }),
-              value.pending.values.allSatisfy(\.isValid),
-              value.claims.count <= 3, value.claims.allSatisfy(\.isValid),
-              value.days.allSatisfy({ $0.observed.count == 24 && $0.activity.count <= 24
-                  && $0.at.timeIntervalSinceReferenceDate.isFinite
-                  && $0.activity.allSatisfy { $0.at.timeIntervalSinceReferenceDate.isFinite }
-                  && $0.observed.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }
-              }) else { throw CocoaError(.coderReadCorrupt) }
-        for bin in value.bins + value.carried { _ = try bin.tries }
-        return value
+    private static func saved(_ root: URL) -> Kept<Self?> {
+        .at(path(root), empty: nil, form: .json { value in
+            guard let value, value.bins.count == 24, value.carried.count == 24,
+                  TimeZone(identifier: value.timeZone) != nil, value.days.count <= 64,
+                  value.carriedAt.timeIntervalSinceReferenceDate.isFinite, value.starts.count <= 64,
+                  value.starts.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }),
+                  value.breaks.values.allSatisfy({ $0.timeIntervalSinceReferenceDate.isFinite }),
+                  value.pending.values.allSatisfy(\.isValid),
+                  value.metDay?.timeIntervalSinceReferenceDate.isFinite ?? true,
+                  value.claims.count <= 3, value.claims.allSatisfy(\.isValid),
+                  value.days.allSatisfy({ $0.observed.count == 24 && $0.activity.count <= 24
+                      && $0.at.timeIntervalSinceReferenceDate.isFinite
+                      && $0.activity.allSatisfy { $0.at.timeIntervalSinceReferenceDate.isFinite }
+                      && $0.observed.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 }
+                  }) else { throw CocoaError(.coderReadCorrupt) }
+            for bin in value.bins + value.carried { _ = try bin.tries }
+        })
     }
+    public static func load(_ root: URL) throws -> Self? { try saved(root).read() }
     private static func count(_ value: Double) throws -> Int {
         guard value.isFinite, value >= 0, let count = Int(exactly: value.rounded(.down)) else {
             throw CocoaError(.coderReadCorrupt)
         }
         return count
     }
-    public func save(_ root: URL) throws {
-        let path = Self.path(root)
-        let bytes = try JSONEncoder().encode(self)
-        let checked = Result { _ = try Self.load(root) }
-        try DurableFiles.writeDataAtomicDurable(bytes, to: path, replacingDamaged: (try? checked.get()) == nil)
-    }
+    public func save(_ root: URL) throws { try Self.saved(root).edit(.startOver) { $0 = self } }
     private mutating func day(_ at: Date, calendar: Calendar) -> Int {
         let start = calendar.startOfDay(for: at)
         if let i = days.firstIndex(where: { $0.at == start }) { return i }
@@ -299,6 +293,12 @@ public struct PersonRhythm: Codable, Sendable, Equatable {
     }
     public func started(on day: Date) -> Bool {
         starts.contains { Calendar.current.isDate($0, inSameDayAs: day) }
+    }
+    public func met(_ day: Date) -> Bool { metDay.map { $0 >= day } ?? false }
+    public func beganAfterNight(on day: Date) -> Date? {
+        guard bins.contains(where: { $0.observed > 0 && $0.active / $0.observed <= 0.1 }),
+              days.contains(where: { $0.at < day && !$0.activity.isEmpty }) else { return nil }
+        return starts.first { Calendar.current.isDate($0, inSameDayAs: day) }
     }
     public static func time(_ minute: Int) -> String {
         guard (0..<1440).contains(minute) else { return "time unavailable" }

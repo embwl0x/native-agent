@@ -10,25 +10,18 @@ import NativeAgentShared
 // Blueprint: | `NativeCognitionRuntime+BodyContinuity.swift` | Restore and persist checked organism continuity |
 
 extension NativeCognitionRuntime {
-    private var organismPersistentStateURL: URL {
-        dataRoot
-            .appendingPathComponent("cognition", isDirectory: true)
-            .appendingPathComponent("organism_state.json")
+    private var bodyContinuity: Kept<OrganismPersistentState?> { Self.bodyContinuity(dataRoot) }
+
+    static func bodyContinuity(_ dataRoot: URL) -> Kept<OrganismPersistentState?> {
+        .at(dataRoot.appendingPathComponent("cognition/organism_state.json"), empty: nil, form: .json([.sortedKeys], iso8601: true))
     }
 
     func restoreOrganismContinuityIfAvailable() async {
         guard !organismContinuityRestored else { return }
-        persistedOrganismFile = nil
         organismContinuityRestored = true
         defer { organismContinuityReadable = true }
-        let url = organismPersistentStateURL
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
         do {
-            let stamp = SnapshotTailOpLog.fileStamp(url)
-            let state = try OrganismPersistentState.decodeContinuity(Data(contentsOf: url))
-            if let stamp, stamp == SnapshotTailOpLog.fileStamp(url) {
-                persistedOrganismFile = (stamp, SHA256Hex.of(try Self.continuityBytes(state)))
-            }
+            guard let state = try bodyContinuity.read() else { return }
             await organismKernel.restorePersistentState(state)
             organismRestoreFailedHard = false
             await substrate.recordReceipt(
@@ -53,80 +46,28 @@ extension NativeCognitionRuntime {
 
     @discardableResult
     func persistOrganismContinuity(reason: String) async -> Bool {
-        guard let generation = scheduleOrganismContinuityPersistence(reason: reason) else {
-            return false
-        }
-        return await awaitOrganismContinuityPersistence(through: generation)
+        await scheduleOrganismContinuityPersistence(reason: reason)?.value ?? false
     }
 
     @discardableResult
-    func scheduleOrganismContinuityPersistence(reason: String) -> UInt64? {
-        guard !organismRestoreFailedHard else { return nil }
-        guard organismContinuityReadable else { return nil }
-        organismPersistenceRequestedGeneration &+= 1
-        organismPersistenceLatestReason = String(reason.prefix(120))
-        if organismPersistenceDrainTask == nil {
-            organismPersistenceDrainTask = Task { [weak self] in
-                await self?.drainOrganismContinuityPersistence()
-            }
+    func scheduleOrganismContinuityPersistence(reason: String) -> Task<Bool, Never>? {
+        guard !organismRestoreFailedHard, organismContinuityReadable else { return nil }
+        if let organismSaveWaiting { return organismSaveWaiting }
+        let earlier = organismSave
+        let save = Task {
+            _ = await earlier?.value
+            organismSaveWaiting = nil
+            return await saveOrganismContinuity(reason: reason)
         }
-        return organismPersistenceRequestedGeneration
+        organismSaveWaiting = save
+        organismSave = save
+        return save
     }
 
-    private func awaitOrganismContinuityPersistence(through generation: UInt64) async -> Bool {
-        if organismPersistenceCompletedGeneration >= generation {
-            return organismPersistenceLastResult
-        }
-        let id = UUID(), done = ScopedWaiter()
-        organismPersistenceWaiters[generation, default: [:]][id] = OrganismPersistenceWait(done: done)
-        await Task { await done.park() }.value
-        guard let waiting = organismPersistenceWaiters[generation]?.removeValue(forKey: id), let result = waiting.result else {
-            await substrate.recordReceipt(kind: "organism.persist_failed", payload: .object([
-                "error": .string("The continuity writer released a waiter without its result."),
-            ]))
-            return false
-        }
-        if organismPersistenceWaiters[generation]?.isEmpty == true { organismPersistenceWaiters[generation] = nil }
-        return result
-    }
-
-    private func drainOrganismContinuityPersistence() async {
-        while !Task.isCancelled {
-            guard organismPersistenceCompletedGeneration < organismPersistenceRequestedGeneration else {
-                organismPersistenceDrainTask = nil
-                return
-            }
-            let generation = organismPersistenceRequestedGeneration
-            let reason = organismPersistenceLatestReason
-            let succeeded = await writeOrganismContinuitySnapshot(reason: reason)
-            organismPersistenceCompletedGeneration = generation
-            organismPersistenceLastResult = succeeded
-            resumeOrganismPersistenceWaiters(through: generation, result: succeeded)
-        }
-        organismPersistenceDrainTask = nil
-        resumeOrganismPersistenceWaiters(
-            through: organismPersistenceRequestedGeneration,
-            result: false
-        )
-    }
-
-    private func resumeOrganismPersistenceWaiters(through generation: UInt64, result: Bool) {
-        let completed = organismPersistenceWaiters.keys.filter { $0 <= generation }
-        for key in completed {
-            guard let waiting = organismPersistenceWaiters[key] else { continue }
-            for id in waiting.keys {
-                guard organismPersistenceWaiters[key]?[id]?.result == nil else { continue }
-                organismPersistenceWaiters[key]?[id]?.result = result
-                organismPersistenceWaiters[key]?[id]?.done.resume()
-            }
-        }
-    }
-
-    private func writeOrganismContinuitySnapshot(reason: String) async -> Bool {
-        let state = await organismKernel.exportContinuity()
+    private func saveOrganismContinuity(reason: String) async -> Bool {
+        let state = await organismKernel.exportContinuity(), kept = bodyContinuity
         do {
-            let url = organismPersistentStateURL
-            persistedOrganismFile = try await Self.writeOrganismPersistentState(state, to: url, previous: persistedOrganismFile)
+            try await Task.detached(priority: .utility) { try kept.edit(.startOver) { $0 = state } }.value
             return true
         } catch {
             await substrate.recordReceipt(
@@ -139,39 +80,5 @@ extension NativeCognitionRuntime {
             )
             return false
         }
-    }
-
-    private nonisolated static func continuityBytes(_ state: OrganismPersistentState) throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(state)
-    }
-
-    private nonisolated static func writeOrganismPersistentState(
-        _ state: OrganismPersistentState,
-        to url: URL,
-        previous: ContinuityFile?
-    ) async throws -> ContinuityFile? {
-        try await Task.detached(priority: .utility) { () throws -> ContinuityFile? in
-            let data = try continuityBytes(state)
-            let digest = SHA256Hex.of(data)
-            guard let stamp = SnapshotTailOpLog.fileStamp(url) else {
-                throw PersistenceCoreError.ioFailure("Cannot inspect body continuity at \(url.path)")
-            }
-            if let previous, previous.stamp == stamp, previous.digest == digest { return previous }
-            if stamp != .absent && stamp != previous?.stamp {
-                let stored = try OrganismPersistentState.decodeContinuity(Data(contentsOf: url))
-                guard stamp == SnapshotTailOpLog.fileStamp(url) else {
-                    throw PersistenceCoreError.ioFailure("Body continuity changed while reading \(url.path)")
-                }
-                if SHA256Hex.of(try continuityBytes(stored)) == digest {
-                    try DurableFiles.syncDirectory(url.deletingLastPathComponent())
-                    return (stamp, digest)
-                }
-            }
-            let written = try DurableFiles.writeDataAtomicDurable(data, to: url, trackingRevision: true)
-            return written.map { ($0, digest) }
-        }.value
     }
 }

@@ -149,7 +149,7 @@ extension AgentScreen {
     static func nameFailure(_ error: Error) -> String {
         let typed = error as? ToolFailureError
         return readFailure(error, reason: "workspace_source_unavailable", remedy: Repair.remedy(owner: typed?.owner ?? "Workspace source",
-            nextCall: typed?.nextCall.flatMap { RepairDebt.readCall($0).value }, tap: typed?.tap,
+            nextCall: Repair.call(typed?.nextCall), tap: typed?.tap,
             instruction: typed?.instruction
                 ?? "Preserve saved bytes and repair the reported source's read/write access before continuing; do not repeat completed work."))
     }

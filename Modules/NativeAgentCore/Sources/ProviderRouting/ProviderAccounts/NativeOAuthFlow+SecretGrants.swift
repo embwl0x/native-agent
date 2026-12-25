@@ -12,7 +12,7 @@ extension NativeOAuthFlow {
                                    open: @escaping @Sendable () async -> Bool, shown: @MainActor () async -> Void) async -> String? {
         let generation = Keyring.generation(name)
         guard let signIn = ask.signIn else {
-            do { try await Keyring.grant(name, value: pasted ?? "", hosts: ask.hosts, programs: ask.programs, generation: generation, open: open); return nil }
+            do { try await Keyring.grant(name, value: pasted ?? "", ask: ask, generation: generation, open: open); return nil }
             catch { return error.localizedDescription }
         }
         let clientSecret = pasted.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap { $0.isEmpty ? nil : $0 }
@@ -25,7 +25,7 @@ extension NativeOAuthFlow {
         func keep(_ tokens: [String: Any]) async -> String? {
             do {
                 let answer = try OAuthGrantOperations.validateTokenResponse(tokens, requiringRefreshToken: false)
-                try await Keyring.grant(name, value: answer.accessToken, hosts: ask.hosts, programs: ask.programs,
+                try await Keyring.grant(name, value: answer.accessToken, ask: ask,
                                         renewal: Keyring.renewal(answer, token: signIn.token, clientID: signIn.clientID, clientSecret: clientSecret,
                                                                  clientAuth: signIn.clientAuth, resource: signIn.resource),
                                         account: Keyring.account(tokens, hiding: [clientSecret]), generation: generation, open: open)

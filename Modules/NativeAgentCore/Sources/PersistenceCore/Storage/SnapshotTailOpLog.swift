@@ -22,21 +22,18 @@ public enum SnapshotTailOpLog {
                 changeNanoseconds: info.st_ctimespec.tv_nsec
             )
         }
-    }
 
-    public struct FeedStamp: Sendable, Equatable {
-        public let ops: FileStamp
-        public let base: FileStamp
-
-        public init(ops: FileStamp, base: FileStamp) {
-            self.ops = ops
-            self.base = base
+        package var print: String? {
+            guard case let .present(device, inode, size, seconds, nanoseconds, changeSeconds, changeNanoseconds) = self else { return nil }
+            return "\(device):\(inode):\(size):\(seconds).\(nanoseconds):\(changeSeconds).\(changeNanoseconds)"
         }
     }
 
-    public static func fileStamp(_ url: URL) -> FileStamp? {
+    public static func fileStamp(_ url: URL) -> FileStamp? { fileStamp(path: url.path) }
+
+    package static func fileStamp(path: String) -> FileStamp? {
         var info = stat()
-        if stat(url.path, &info) == 0 {
+        if stat(path, &info) == 0 {
             return FileStamp(info)
         }
         return errno == ENOENT ? .absent : nil
@@ -85,7 +82,7 @@ public enum SnapshotTailOpLog {
         public enum Status: String, Sendable, Equatable {
             case ok
             case warn
-            case blocked
+            case unread
         }
 
         public let feed: String
@@ -114,7 +111,7 @@ public enum SnapshotTailOpLog {
         public static let growthWarnMultiple = 4
 
         public var status: Status {
-            if !integrity.isClean { return .blocked }
+            if !integrity.isClean { return .unread }
             if physicalRowCount >= compactionThreshold * Self.growthWarnMultiple { return .warn }
             if integrity.trailingPartialLine { return .warn }
             return .ok
@@ -135,9 +132,9 @@ public enum SnapshotTailOpLog {
                 }
                 return "\(feed): \(physicalRowCount) row(s), \(kib) KiB — "
                     + warnings.joined(separator: "; ")
-            case .blocked:
-                return "\(feed): COMPACTION BLOCKED — \(integrity.unusableRowCount) unusable row(s) "
-                    + "(\(integrity.summary)); feed is \(physicalRowCount) row(s), \(kib) KiB and cannot shrink"
+            case .unread:
+                return "\(feed): \(integrity.unusableRowCount) of \(physicalRowCount) row(s) can't be read by this version "
+                    + "(\(integrity.summary)). They stay in the journal, and every other row is read."
             }
         }
 
@@ -167,17 +164,8 @@ public enum SnapshotTailOpLog {
         guard claimLogSlot("\(feed)|\(path.path)|\(integrity.summary)") else { return }
         let severity = integrity.isClean ? "note" : "WARNING"
         FileHandle.standardError.write(Data(
-            "\(feed): \(severity) op-log rows skipped at \(path.path) — \(integrity.summary)\n".utf8
+            "\(feed): \(severity) op-log rows not read at \(path.path) — \(integrity.summary)\n".utf8
         ))
-    }
-
-    public static func dropCompactedPrefix<Op>(
-        _ ops: [Op],
-        lastCompactedOpId: String,
-        id: (Op) -> String
-    ) -> [Op] {
-        guard let idx = ops.lastIndex(where: { id($0) == lastCompactedOpId }) else { return ops }
-        return Array(ops[(idx + 1)...])
     }
 
     @concurrent public static func commitCompaction(
@@ -210,9 +198,14 @@ package final class StampedMemo<Key: Hashable & Sendable, Value: Sendable>: Send
         if let hit = cache.withLock({ $0.entries[key] }), hit.stamps == before { return hit.value }
 
         let value = try compute()
+        if stamps() == before { keep(value, for: key, stamps: before) }
+        return value
+    }
+
+    package func keep(_ value: Value, for key: Key, stamps: [SnapshotTailOpLog.FileStamp?]) {
+        guard stamps.allSatisfy({ $0 != nil && $0 != .absent }) else { return }
         cache.withLock { state in
-            guard stamps() == before else { return }
-            if state.entries.updateValue((before, value), forKey: key) != nil {
+            if state.entries.updateValue((stamps, value), forKey: key) != nil {
                 state.oldestFirst.removeAll { $0 == key }
             }
             state.oldestFirst.append(key)
@@ -221,6 +214,5 @@ package final class StampedMemo<Key: Hashable & Sendable, Value: Sendable>: Send
                 state.entries.removeValue(forKey: oldest)
             }
         }
-        return value
     }
 }

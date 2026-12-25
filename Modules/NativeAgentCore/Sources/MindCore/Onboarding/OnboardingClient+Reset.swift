@@ -4,7 +4,7 @@ import Observation
 import NativeAgentCore
 import PersistenceCore
 import DeskCore
-// Blueprint: | `OnboardingClient+Reset.swift` | Durable reset intent and recovery: the self leaves mind into its history, then completion evidence is removed |
+// Blueprint: | `OnboardingClient+Reset.swift` | Durable reset intent and recovery: the self leaves mind into its history, the window's last picture goes, then completion evidence is removed |
 extension OnboardingClient {
     struct OnboardingResetTransactionManifest: Codable, Sendable {
         let schemaVersion: Int
@@ -60,6 +60,7 @@ extension OnboardingClient {
     ) async throws -> OnboardingResetResult {
         let storage = try await MemoryStore.selfStorage(dataRoot: dataRoot)
         try await storage.removeAllSelf(by: .user, reason: "reset")
+        try WindowPicture.forgetPicture(dataRoot: dataRoot)
         try Self.ensureResetFileRemoved(
             expectedSHA256: manifest.completionManifestSHA256,
             at: transactionManifestPath,
@@ -88,23 +89,8 @@ extension OnboardingClient {
         at path: URL,
         dataRoot: URL
     ) throws -> OnboardingResetTransactionManifest? {
-        guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else { return nil }
-        let data: Data
-        do {
-            data = try Data(contentsOf: path)
-        } catch {
-            throw OnboardingError.ioFailure(
-                "read onboarding reset transaction failed: \(error.localizedDescription)"
-            )
-        }
-        let manifest: OnboardingResetTransactionManifest
-        do {
-            manifest = try JSONDecoder().decode(OnboardingResetTransactionManifest.self, from: data)
-        } catch {
-            throw OnboardingError.ioFailure(
-                "onboarding reset transaction is malformed; preserving it for recovery"
-            )
-        }
+        guard let manifest = try readTransaction(OnboardingResetTransactionManifest.self, at: path,
+                                                 label: "onboarding reset transaction") else { return nil }
         guard manifest.schemaVersion == 1,
               manifest.dataRoot == canonicalPath(dataRoot),
               !manifest.transactionID.isEmpty else {
@@ -126,7 +112,7 @@ extension OnboardingClient {
         return manifest
     }
     static func fileHashIfPresent(_ path: URL, label: String) throws -> String? {
-        guard FileManager.default.fileExists(atPath: path.path) else { return nil }
+        guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else { return nil }
         do {
             return SHA256Hex.of(try Data(contentsOf: path))
         } catch {
@@ -138,7 +124,7 @@ extension OnboardingClient {
         at path: URL,
         label: String
     ) throws {
-        guard FileManager.default.fileExists(atPath: path.path) else {
+        guard try NativeAgentPublicSafety.onboardingEntryExists(at: path) else {
             try DurableFiles.syncDirectory(path.deletingLastPathComponent())
             return
         }
@@ -162,7 +148,7 @@ extension OnboardingClient {
                 "remove \(label) during reset failed: \(error.localizedDescription)"
             )
         }
-        guard !FileManager.default.fileExists(atPath: path.path) else {
+        guard try !NativeAgentPublicSafety.onboardingEntryExists(at: path) else {
             throw OnboardingError.ioFailure("\(label) remained after reset removal")
         }
     }

@@ -19,8 +19,9 @@ extension ApprovalExecution {
                     let tokens = [item.blockedReason, item.waitingOn].compactMap { $0?.lowercased() }
                         .flatMap { $0.split { !$0.isHexDigit && $0 != "-" } }.filter { $0.count >= 8 }
                     let named = approvals.filter { row in tokens.contains { row.id.lowercased().hasPrefix($0) } }
-                    guard named.count == 1, let row = named.first, let decision = row.decision else { return nil }
-                    let line = "Decided: \(decision)" + (row.decidedBy.map { " by \($0)" } ?? "")
+                    guard named.count == 1, let row = ApprovalInbox.standing(named[0].id, in: approvals),
+                          let decision = row.decision else { return nil }
+                    let line = (row.takenBack ? "Taken back unanswered" : "Decided: \(decision)" + (row.decidedBy.map { " by \($0)" } ?? ""))
                         + (row.resolvedAt.map { " on \($0.prefix(10))" } ?? "")
                     return ("\(line) (approval \(row.id)).", decision == "approved" ? .todo : .blocked,
                             decision == "approved" ? nil : "\(line) — needs a new plan")
@@ -50,13 +51,15 @@ extension ApprovalExecution {
     public func reconcileUnappliedApprovalExecutions(
         dataRoot: URL, records: [ApprovalRecord]
     ) async throws -> Int {
+        let inbox = ApprovalInbox(root: dataRoot)
+        let folded = try await inbox.keepNewestAskings() + inbox.takeBackEndedAskers()
         let executed = await Self.reconcileUnappliedApprovalExecutions(
             kinds: approvalExecutors(turn: nil), records: records)
         let chatTools = await reconcileUnappliedChatToolApprovalExecutions(dataRoot: dataRoot, records: records)
         let connectors = await reconcileUnappliedConnectorActionApprovals(dataRoot: dataRoot, records: records)
         let interrupted = await settleInterruptedApprovals(dataRoot: dataRoot, records: records)
         try await checkpointApprovalReconciliation(dataRoot: dataRoot, records: records, retry: chatTools.failures)
-        return executed + chatTools.executed + connectors + interrupted
+        return folded + executed + chatTools.executed + connectors + interrupted
     }
     func settleInterruptedApprovals(dataRoot: URL, records: [ApprovalRecord]) async -> Int {
         let inbox = ApprovalInbox(root: dataRoot)
@@ -83,17 +86,12 @@ extension ApprovalExecution {
                   "reason": .string("interrupted"), "effects": .string("unknown")]) { _, fixed in fixed }),
               detail: detail ?? "\(action) had started when the app closed after its approval; whether it took effect is unknown. It was not run again.")
     }
-    struct ApprovalReconciliationCursor: Codable {
+    struct ApprovalReconciliationCursor: Codable, Equatable {
         var stamp = ""
         var boundaryIDs: Set<String> = []
         var retry: [String] = []
-        static func path(_ root: URL) -> URL {
-            root.appendingPathComponent("workflows/approvals/reconciliation-cursor.json")
-        }
-        static func read(_ root: URL) throws -> Self {
-            let path = path(root)
-            guard FileManager.default.fileExists(atPath: path.path) else { return Self() }
-            return try JSONDecoder().decode(Self.self, from: Data(contentsOf: path))
+        static func saved(_ root: URL) -> Kept<Self> {
+            Kept.at(root.appendingPathComponent("workflows/approvals/reconciliation-cursor.json"), empty: Self(), form: .json())
         }
     }
     public static func resolvedApprovalsForReconciliation(
@@ -101,7 +99,7 @@ extension ApprovalExecution {
     ) async throws -> [ApprovalRecord] {
         let inbox = ApprovalInbox(root: dataRoot)
         do {
-            let cursor = try ApprovalReconciliationCursor.read(dataRoot)
+            let cursor = try ApprovalReconciliationCursor.saved(dataRoot).read()
             let rows = try await inbox.list(filter: .resolved)
             let page = rows.filter {
                 let stamp = $0.resolvedAt ?? $0.createdAt
@@ -117,11 +115,11 @@ extension ApprovalExecution {
             return Array(page) + rows.filter { record in
                 guard !ids.contains(record.id) else { return false }
                 if retryIDs.contains(record.id) { return true }
-                guard let replay = Self.chatToolApprovalReplay(from: record),
+                guard ApprovalInbox.continuationClaimIsOpen(record) || ApprovalInbox.continuationIsPending(record),
+                      let replay = Self.chatToolApprovalReplay(from: record),
                       let session = NativeAgentChatSessionID.normalizedPathComponent(replay.sessionId),
                       !(replay.surface == "connector_action" && session.hasPrefix("ephemeral:connector_action:")) else { return false }
-                if ApprovalInbox.continuationClaimIsOpen(record) { return true }
-                return ApprovalInbox.continuationIsPending(record)
+                return true
             }
         } catch {
             nativeLog("[approvalReconcile] scan failed: \(String(describing: error))")
@@ -133,7 +131,6 @@ extension ApprovalExecution {
     ) async throws {
         guard !records.isEmpty else { return }
         do {
-            var cursor = try ApprovalReconciliationCursor.read(dataRoot)
             let refreshed = try await ApprovalInbox(root: dataRoot).list(filter: .resolved)
             let selected = Set(records.map(\.id))
             let domains = approvalExecutors(turn: nil)
@@ -143,20 +140,21 @@ extension ApprovalExecution {
                     || retry.contains(record.id))
             }.map(\.id)
             let retainedIDs = Set(refreshed.map(\.id))
-            cursor.retry.removeAll { selected.contains($0) || !retainedIDs.contains($0) }
-            cursor.retry.append(contentsOf: unresolved)
-            for row in records {
-                let stamp = row.resolvedAt ?? row.createdAt
-                if stamp > cursor.stamp {
-                    cursor.stamp = stamp
-                    cursor.boundaryIDs = []
+            try ApprovalReconciliationCursor.saved(dataRoot).edit { cursor in
+                cursor.retry.removeAll { selected.contains($0) || !retainedIDs.contains($0) }
+                cursor.retry.append(contentsOf: unresolved)
+                for row in records {
+                    let stamp = row.resolvedAt ?? row.createdAt
+                    if stamp > cursor.stamp {
+                        cursor.stamp = stamp
+                        cursor.boundaryIDs = []
+                    }
+                    if stamp == cursor.stamp {
+                        cursor.boundaryIDs.insert(row.id)
+                    }
                 }
-                if stamp == cursor.stamp {
-                    cursor.boundaryIDs.insert(row.id)
-                }
+                cursor.boundaryIDs.formIntersection(retainedIDs)
             }
-            cursor.boundaryIDs.formIntersection(Set(refreshed.map(\.id)))
-            try DurableFiles.writeDataAtomicDurable(JSONEncoder().encode(cursor), to: ApprovalReconciliationCursor.path(dataRoot))
         } catch {
             nativeLog("[approvalReconcile] checkpoint failed: \(error)")
             throw error

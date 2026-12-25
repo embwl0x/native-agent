@@ -42,9 +42,4 @@ public enum NativeAgentICloudBridgeConstants {
             }
         }
     }
-
-    public enum KVSKey {
-        public static let newMessageInDrive = "new_msg_in_drive"
-    }
-
 }

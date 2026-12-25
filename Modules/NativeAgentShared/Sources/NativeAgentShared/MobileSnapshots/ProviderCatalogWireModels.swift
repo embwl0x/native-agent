@@ -91,6 +91,7 @@ public struct ProviderInfo: Codable, Hashable, Identifiable, Sendable {
     public var auth_mode: String?
     public var default_model: String?
     public var models_note: String? = nil
+    public var models_fetched: String? = nil
     public var connectionRevision: String? = nil
     public init(
         provider_id: String,
@@ -101,6 +102,7 @@ public struct ProviderInfo: Codable, Hashable, Identifiable, Sendable {
         auth_mode: String? = nil,
         default_model: String? = nil,
         models_note: String? = nil,
+        models_fetched: String? = nil,
         connectionRevision: String? = nil
     ) {
         self.provider_id = provider_id
@@ -111,6 +113,7 @@ public struct ProviderInfo: Codable, Hashable, Identifiable, Sendable {
         self.auth_mode = auth_mode
         self.default_model = default_model
         self.models_note = models_note
+        self.models_fetched = models_fetched
         self.connectionRevision = connectionRevision
     }
 
@@ -275,13 +278,15 @@ public enum ProviderSurfaceGroups {
             .init("rem", "REM"),
             .init("cognition_reflection", "Reflection"),
             .init("self_improvement", "Learning"),
-            .init("studio_wander", "Creative exploration"),
         ]
     )
+    public static let hourSurface = "studio_wander"
+    public static let hour = ProviderSurfaceGroup(id: "wander_hour", title: "My hour", members: [.init(hourSurface, "My hour")])
     public static let all: [ProviderSurfaceGroup] = [chat, work, mind]
+    public static let routing = all + [hour]
 
     public static let labels: [String: String] = Dictionary(
-        uniqueKeysWithValues: all.flatMap(\.members).map { ($0.surface, $0.label) }
+        uniqueKeysWithValues: routing.flatMap(\.members).map { ($0.surface, $0.label) }
     )
 
 }

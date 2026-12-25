@@ -120,9 +120,11 @@ extension BrowserActionRoutes {
         """, ready: "value.length > 0")
         let raw = try await runDOMRead(js)
         try Task.checkCancellation()
-        guard let links = raw as? [Any], JSONSerialization.isValidJSONObject(links) else { throw BrowserError.invalidDOMRead("links") }
-        let data = try JSONSerialization.data(withJSONObject: links)
-        return try JSONDecoder().decode([BrowserLink].self, from: data)
+        guard let links = raw as? [[String: String]] else { throw BrowserError.invalidDOMRead("links") }
+        return try links.map { link in
+            guard let url = link["url"], let text = link["text"] else { throw BrowserError.invalidDOMRead("links") }
+            return BrowserLink(url: url, text: text)
+        }
     }
 
 }

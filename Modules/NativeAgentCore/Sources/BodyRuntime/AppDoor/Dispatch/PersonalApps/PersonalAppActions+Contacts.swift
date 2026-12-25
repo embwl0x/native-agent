@@ -42,14 +42,14 @@ private struct ContactLabeledEntry: DoorObjectSchema {
 private struct ContactsSearchArgs: PersonalContactsArgs {
     static let parameters = MacContactsExecutor.searchParameters
     static let rootRequired: [String]? = nil
-    static let identifierField = field("identifier")
+    static let identifierField = DoorFieldDescriptor.thing("identifier", ContactCard.self, "Exactly this contact; never a name.")
     static let nameField = field("name")
     static let phoneField = field("phone")
     static let emailField = field("email")
     static let queryField = field("query")
     static let limitField = field("limit")
     static let doorFields = [identifierField, nameField, phoneField, emailField, queryField, limitField]
-    let identifier: String?
+    let identifier: ThingGiven?
     let name: String?
     let phone: String?
     let email: String?
@@ -57,7 +57,7 @@ private struct ContactsSearchArgs: PersonalContactsArgs {
     let limit: DoorNumberLiteral?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        identifier = try door.string(Self.identifierField)
+        identifier = try door.thing(Self.identifierField)
         name = try door.string(Self.nameField)
         phone = try door.string(Self.phoneField)
         email = try door.string(Self.emailField)
@@ -70,7 +70,7 @@ private struct ContactsSearchArgs: PersonalContactsArgs {
 
     var wire: [String: JSONValue] {
         [
-            Self.identifierField.name: identifier.map(JSONValue.string),
+            Self.identifierField.name: identifier?.wire,
             Self.nameField.name: name.map(JSONValue.string),
             Self.phoneField.name: phone.map(JSONValue.string),
             Self.emailField.name: email.map(JSONValue.string),
@@ -83,14 +83,14 @@ private struct ContactsSearchArgs: PersonalContactsArgs {
 private struct ContactsCreateOrUpdateArgs: PersonalContactsArgs {
     static let parameters = MacContactsExecutor.saveParameters
     static let rootRequired: [String]? = nil
-    static let identifierField = field("identifier")
+    static let identifierField = DoorFieldDescriptor.thing("identifier", ContactCard.self, "The contact to update; never a name.")
     static let givenNameField = field("given_name")
     static let familyNameField = field("family_name")
     static let organizationField = field("organization")
     static let phonesField = field("phones")
     static let emailsField = field("emails")
     static let doorFields = [identifierField, givenNameField, familyNameField, organizationField, phonesField, emailsField]
-    let identifier: String?
+    let identifier: ThingGiven?
     let givenName: String?
     let familyName: String?
     let organization: String?
@@ -98,7 +98,7 @@ private struct ContactsCreateOrUpdateArgs: PersonalContactsArgs {
     let emails: [ContactLabeledEntry]?
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        identifier = try door.string(Self.identifierField)
+        identifier = try door.thing(Self.identifierField)
         givenName = try door.string(Self.givenNameField)
         familyName = try door.string(Self.familyNameField)
         organization = try door.string(Self.organizationField)
@@ -111,7 +111,7 @@ private struct ContactsCreateOrUpdateArgs: PersonalContactsArgs {
 
     var wire: [String: JSONValue] {
         [
-            Self.identifierField.name: identifier.map(JSONValue.string),
+            Self.identifierField.name: identifier?.wire,
             Self.givenNameField.name: givenName.map(JSONValue.string),
             Self.familyNameField.name: familyName.map(JSONValue.string),
             Self.organizationField.name: organization.map(JSONValue.string),
@@ -123,17 +123,17 @@ private struct ContactsCreateOrUpdateArgs: PersonalContactsArgs {
 
 private struct ContactsDeleteArgs: PersonalContactsArgs {
     static let parameters = MacContactsExecutor.deleteParameters
-    static let identifierField = field("identifier", required: true)
+    static let identifierField = DoorFieldDescriptor.thing("identifier", ContactCard.self, "The contact to delete; never a name.", required: true)
     static let doorFields = [identifierField]
-    let identifier: String
+    let identifier: ThingGiven
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
-        identifier = try door.requiredString(Self.identifierField)
+        identifier = try door.requiredThing(Self.identifierField)
     }
 
     var wire: [String: JSONValue] {
         [
-            Self.identifierField.name: .string(identifier),
+            Self.identifierField.name: identifier.wire,
         ]
     }
 }
@@ -141,21 +141,20 @@ private struct ContactsDeleteArgs: PersonalContactsArgs {
 extension PersonalAppActions {
     static func contactReadsAndWrites() -> [ActionDescriptor] {
         [
-            ActionDescriptor(ContactsSearchArgs.self, name: "contacts_search",
+            ActionDescriptor(ContactsSearchArgs.self, name: "contacts_search", answers: ContactsAnswer.self,
                 run: ContactsSearchArgs.run, toolClass: .read, reach: .person,
                 macIntegration: .init(MacIntegrationID.contacts, .read),
                 description: """
-                    Search local Mac Contacts once by identifier, name, phone or email. Supply at least one search field; query selects email for \
-                    @, phone for phone-shaped text, otherwise name. Returns matching records and the selected lookup. Cards can include postal \
-                    addresses, birthday, relations and URLs. Requires Contacts Read permission.
+                    Mac Contacts and social handles by ID, name, phone or email. Other directories via mac.look. In query, @ selects email, \
+                    phone-like text selects phone, else name. Contacts Read.
                     """
             ),
-            ActionDescriptor(ContactsCreateOrUpdateArgs.self, name: "contacts_create_or_update",
+            ActionDescriptor(ContactsCreateOrUpdateArgs.self, name: "contacts_create_or_update", answers: ContactCard.self,
                 run: ContactsCreateOrUpdateArgs.run,
                 toolClass: .write, reach: .person, capabilities: [.filesystemWrite, .outsideAppDataWrite, .toolCall],
                 macIntegration: .init(MacIntegrationID.contacts, .write),
                 description: """
-                    Create a Mac contact, or update one: by identifier, or the single existing contact with the same full name. Phones and emails \
+                    Save a contact; create a Mac contact, or update one: by identifier, or the single existing contact with the same full name. Phones and emails \
                     are added, never replaced. Requires Contacts -> Write permission.
                     """
             ),
@@ -164,13 +163,12 @@ extension PersonalAppActions {
 
     static func contactDeletes() -> [ActionDescriptor] {
         [
-            ActionDescriptor(ContactsDeleteArgs.self, name: "contacts_delete",
+            ActionDescriptor(ContactsDeleteArgs.self, name: "contacts_delete", answers: ReceiptAnswer.self,
                 run: ContactsDeleteArgs.run,
                 toolClass: .destructive, reach: .person, capabilities: [.destructive, .filesystemDelete, .outsideAppDataWrite, .toolCall],
                 macIntegration: .init(MacIntegrationID.contacts, .write),
                 description: """
-                    Delete a Mac contact by its exact identifier from contacts.search. A name is never an identifier. Requires Contacts -> Write \
-                    permission.
+                    Delete a contact; the one contacts.search answered. Requires Contacts -> Write permission.
                     """
             ),
         ]

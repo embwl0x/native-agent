@@ -1,29 +1,20 @@
 import Foundation
 import Observation
+import ProviderRouting
 import Speech
+import Synchronization
 import AVFoundation
 import NativeAgentShared
-// Blueprint: | `VoiceInputCapture.swift` | Consent-driven capture with terminal quality and audio attachments |
+// Blueprint: | `VoiceInputCapture.swift` | One Mac recording: consent, the microphone open before anything else with its sound kept (`VoiceSound`) until the recognizer is ready, the floor until a newer press takes it, live capture across audio devices with how loud it is, then final words with their clip or the real reason |
 
 public enum VoiceInputStopResult: Equatable, Sendable {
     case final(String)
     case partial(String)
     case failed(String)
 
-    public var transcriptForSubmission: String {
-        guard case .final(let transcript) = self else { return "" }
-        return transcript
-    }
-
-    public var userFacingFailureMessage: String? {
-        switch self {
-        case .final:
-            nil
-        case .partial:
-            "Voice input ended before a final transcript was available."
-        case .failed(let message):
-            message
-        }
+    var isFinal: Bool {
+        if case .final = self { return true }
+        return false
     }
 }
 
@@ -59,148 +50,66 @@ public enum VoiceInputPermissionResult: Equatable, Sendable {
     }
 }
 
-private func makeSpeechAudioTap(
-    request: SFSpeechAudioBufferRecognitionRequest,
+private func recordingTap(
+    sound: VoiceSound,
     recording: SpeechUtterance.Recording,
-    onError: @escaping @Sendable (String) -> Void
+    onLoudness: @escaping @Sendable (Double) -> Void,
+    onError: @escaping @Sendable (any Error) -> Void
 ) -> AVAudioNodeTapBlock {
-    { buffer, _ in
-        do { try recording.append(buffer) }
-        catch { onError(error.localizedDescription); return }
-        request.append(buffer)
-    }
-}
-
-private func makeSpeechRecognitionHandler(
-    controller: VoiceInputCapture,
-    generation: UInt64,
-    failureMessage: @escaping @Sendable (Error, String) -> String
-) -> (SFSpeechRecognitionResult?, Error?) -> Void {
-    { [weak controller] result, error in
-        if let result {
-            let utterance = SpeechUtterance(result)
-            Task { @MainActor [weak controller] in
-                controller?.receiveNativeRecognition(
-                    utterance: utterance,
-                    generation: generation
-                )
-            }
-        }
-        if let error {
-            let message = failureMessage(error, "hear that")
-            Task { @MainActor [weak controller] in
-                controller?.receiveNativeRecognitionFailure(
-                    message: message,
-                    generation: generation
-                )
-            }
-        }
+    let told = Mutex(0.0)
+    return { buffer, time in
+        do {
+            try recording.append(buffer)
+            let loudness = try min(4, (Double(sound.take(buffer, at: time)).squareRoot() * 9).rounded()) / 4
+            guard told.withLock({ told in defer { told = loudness }; return told != loudness }) else { return }
+            onLoudness(loudness)
+        } catch { onError(error) }
     }
 }
 
 @Observable
 @MainActor
 public final class VoiceInputCapture {
-    public var transcript = ""
-    public var isListening = false
-    public var errorMessage: String?
+    public private(set) var hypothesis = SpeechUtterance.Hypothesis(text: "", segments: [])
+    public var transcript: String { hypothesis.text }
+    public private(set) var isListening = false
+    public private(set) var isStopping = false
+    public private(set) var errorMessage: String?
+    public private(set) var loudness = 0.0
     public private(set) var attachment: MultimodalAttachment?
+    @ObservationIgnored public var onYield: (@MainActor () -> Void)?
+    static var exchanges: [String: SpokenExchange] = [:]
 
-    private var recognizer: SFSpeechRecognizer?
-    private var audioEngine: AVAudioEngine?
-    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var recognitionTask: SFSpeechRecognitionTask?
-    private var inputTapInstalled = false
-    private var recording: SpeechUtterance.Recording?
-    private var utterance: SpeechUtterance?
-    private let recognitionContext: @MainActor () -> [String]
+    @ObservationIgnored private var engine: AVAudioEngine?
+    @ObservationIgnored private var deviceChange: (any NSObjectProtocol)?
+    @ObservationIgnored private var sound: VoiceSound?
+    @ObservationIgnored private var recognition: Task<Void, Never>?
+    @ObservationIgnored private var listener: SpeechListener?
+    @ObservationIgnored private var recording: SpeechUtterance.Recording?
+    @ObservationIgnored private var passage = SpeechPassage()
+    @ObservationIgnored private var released: ContinuousClock.Instant?
+    @ObservationIgnored private var settled: ScopedWaiter?
+    @ObservationIgnored private var result: VoiceInputStopResult?
+    @ObservationIgnored private var generation: UInt64 = 0
     private let requestSpeechAuthorization: @MainActor () async -> SFSpeechRecognizerAuthorizationStatus
-    private let failureMessage: @Sendable (Error, String) -> String
-
-    private var stopWaiters: [UUID: ScopedWaiter] = [:]
-    private var stopResults: [UUID: VoiceInputStopResult] = [:]
-    private var stopInFlight = false
-    public var isStopping: Bool { stopInFlight }
-    private var latestStopResult: VoiceInputStopResult?
-    private var recognitionGeneration: UInt64 = 0
+    private let failureMessage: @Sendable (any Error, String) -> String
+    private let speech: @MainActor (VoiceOutputController.Microphone) -> Void
+    private let onInstalling: @Sendable (String) -> Void
 
     public init(
-        recognitionContext: @escaping @MainActor () -> [String],
         requestSpeechAuthorization: @escaping @MainActor () async -> SFSpeechRecognizerAuthorizationStatus,
-        failureMessage: @escaping @Sendable (Error, String) -> String
+        failureMessage: @escaping @Sendable (any Error, String) -> String,
+        speech: @escaping @MainActor (VoiceOutputController.Microphone) -> Void,
+        onInstalling: @escaping @Sendable (String) -> Void
     ) {
-        self.recognitionContext = recognitionContext
         self.requestSpeechAuthorization = requestSpeechAuthorization
         self.failureMessage = failureMessage
+        self.speech = speech
+        self.onInstalling = onInstalling
     }
 
-    private func prepareForCapture() {
-        latestStopResult = nil
-        attachment = nil
-        utterance = nil
-    }
-
-    private func beginCapture() -> UInt64 {
-        transcript = ""
-        recognitionGeneration &+= 1
-        isListening = true
-        return recognitionGeneration
-    }
-
-    public func stopListeningResult() async -> VoiceInputStopResult {
-        guard !Task.isCancelled else { return .partial("") }
-        guard isListening else { return latestStopResult ?? .final(transcript) }
-        let id = UUID(), done = ScopedWaiter()
-        stopWaiters[id] = done
-        if !stopInFlight {
-            stopInFlight = true
-            finishRecognition()
-        }
-        await done.park()
-        let result = stopResults.removeValue(forKey: id)
-        if let result, case .final = result { return result }
-        if Task.isCancelled {
-            stopWaiters.removeValue(forKey: id)
-            return .partial("")
-        }
-        return result ?? .failed("Voice recognition ended without its terminal capture result.")
-    }
-
-    private func resolveStopWaiters(with result: VoiceInputStopResult) {
-        latestStopResult = result
-        let waiters = stopWaiters
-        stopWaiters.removeAll(keepingCapacity: false)
-        stopInFlight = false
-        for (id, done) in waiters {
-            stopResults[id] = result
-            done.resume()
-        }
-    }
-
-    private func cleanupRecognition(result: VoiceInputStopResult? = nil) {
-        recognitionGeneration &+= 1
-        cancelRecognition()
-        var result = result
-        if case .final? = result, let utterance, let recording {
-            do { attachment = try recording.finish(utterance: utterance) }
-            catch {
-                let message = "Couldn't retain voice audio: \(error.localizedDescription)"
-                errorMessage = message
-                result = .failed(message)
-            }
-        }
-        recording = nil
-        isListening = false
-        resolveStopWaiters(with: result ?? .final(transcript))
-    }
-
-    private func prepareNativeResourcesIfNeeded() {
-        if recognizer == nil {
-            recognizer = SFSpeechRecognizer(locale: Locale.current)
-        }
-        if audioEngine == nil {
-            audioEngine = AVAudioEngine()
-        }
+    public static var isPermitted: Bool {
+        SFSpeechRecognizer.authorizationStatus() == .authorized && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
     }
 
     public func requestPermission() async -> VoiceInputPermissionResult {
@@ -245,109 +154,177 @@ public final class VoiceInputCapture {
     }
 
     public func startListening() {
-        guard !isListening else { return }
+        guard settled == nil else { return }
+        generation &+= 1
+        let generation = self.generation
+        hypothesis = .init(text: "", segments: [])
         errorMessage = nil
-        prepareNativeResourcesIfNeeded()
-        guard let recognizer, recognizer.isAvailable else {
-            errorMessage = "Speech recognizer not available on this device."
-            return
+        attachment = nil
+        result = nil
+        released = nil
+        passage = SpeechPassage()
+        settled = ScopedWaiter()
+        MicrophoneFloor.shared.take(self) { [weak self] in self?.yieldMicrophone() }
+        speech(.opened)
+        do {
+            let engine = AVAudioEngine(), sound = VoiceSound()
+            let recording = try SpeechUtterance.Recording(format: Self.inputFormat(of: engine))
+            self.sound = sound
+            self.recording = recording
+            try openMicrophone(engine, sound: sound, recording: recording, generation: generation)
+            isListening = true
+            recognition = Task { [weak self, onInstalling] in
+                do {
+                    let listener = try await VoiceSound.recognizer(detectsPauses: false, onInstalling: onInstalling)
+                    await self?.recognize(sound, with: listener, generation: generation)
+                } catch { self?.fail(error, generation: generation, "What you said could not be kept.") }
+            }
+        } catch {
+            settle(.failed((error as? SpeechListener.Failure)?.errorDescription ?? failureMessage(error, "start the microphone")))
         }
-        guard let audioEngine else {
-            errorMessage = "Audio input is not available."
-            return
-        }
+    }
 
-        cleanupRecognition()
-        prepareForCapture()
-
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.contextualStrings = recognitionContext()
-        request.addsPunctuation = true
-        recognitionRequest = request
-
-        let inputNode = audioEngine.inputNode
-        let recordingFormat = inputNode.outputFormat(forBus: 0)
-        guard recordingFormat.sampleRate > 0, recordingFormat.channelCount > 0 else {
-            errorMessage = "No usable microphone input route was found."
-            recognitionRequest = nil
-            return
-        }
-
-        let recording: SpeechUtterance.Recording
-        do { recording = try SpeechUtterance.Recording(format: recordingFormat) }
-        catch {
-            errorMessage = "Couldn't retain voice audio: \(error.localizedDescription)"
-            recognitionRequest = nil
-            return
-        }
-        self.recording = recording
-        let generation = beginCapture()
-        let tap = makeSpeechAudioTap(request: request, recording: recording) { [weak self] message in
-            Task { @MainActor [weak self] in
-                self?.receiveNativeRecognitionFailure(message: message, generation: generation)
+    private func recognize(_ sound: VoiceSound, with listener: SpeechListener, generation: UInt64) async {
+        guard generation == self.generation else { return await listener.cancel() }
+        self.listener = listener
+        Task { [weak self] in
+            for await event in listener.events {
+                guard let self else { return }
+                self.receive(event, generation: generation)
             }
         }
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat, block: tap)
-        inputTapInstalled = true
-
-        let recognitionHandler = makeSpeechRecognitionHandler(controller: self, generation: generation, failureMessage: failureMessage)
-        recognitionTask = recognizer.recognitionTask(with: request, resultHandler: recognitionHandler)
-
         do {
-            try audioEngine.start()
-        } catch {
-            cleanupRecognition()
-            errorMessage = failureMessage(error, "start the microphone")
-            return
-        }
-
+            try await sound.hear(with: listener)
+            if generation == self.generation { await listener.finish() }
+        } catch { fail(error, generation: generation) }
     }
 
-    fileprivate func receiveNativeRecognition(
-        utterance: SpeechUtterance,
-        generation: UInt64
-    ) {
-        guard recognitionGeneration == generation else { return }
-        self.utterance = utterance
-        transcript = utterance.text
-        if utterance.isFinal {
-            cleanupRecognition(result: .final(utterance.text))
+    private static func inputFormat(of engine: AVAudioEngine) throws -> AVAudioFormat {
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            throw SpeechListener.Failure("No usable microphone input route was found.")
+        }
+        return format
+    }
+
+    private func openMicrophone(_ engine: AVAudioEngine, sound: VoiceSound, recording: SpeechUtterance.Recording,
+                                generation: UInt64) throws {
+        let format = try Self.inputFormat(of: engine)
+        sound.newRoute()
+        engine.inputNode.installTap(onBus: 0, bufferSize: 1024, format: format,
+            block: recordingTap(sound: sound, recording: recording, onLoudness: { [weak self] loudness in
+                Task { @MainActor [weak self] in
+                    guard let self, generation == self.generation, isListening, !isStopping else { return }
+                    self.loudness = loudness
+                }
+            }, onError: { [weak self] error in
+                Task { @MainActor [weak self] in self?.fail(error, generation: generation) }
+            }))
+        self.engine = engine
+        deviceChange = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.changeDevice(sound: sound, recording: recording, generation: generation) }
+        }
+        try engine.start()
+    }
+
+    private func changeDevice(sound: VoiceSound, recording: SpeechUtterance.Recording, generation: UInt64) {
+        guard generation == self.generation, isListening, !isStopping, engine?.isRunning == false else { return }
+        closeMicrophone()
+        do { try openMicrophone(AVAudioEngine(), sound: sound, recording: recording, generation: generation) }
+        catch {
+            errorMessage = "The audio device changed and the new microphone did not open, so the recording ended there."
+            hearOut()
         }
     }
 
-    fileprivate func receiveNativeRecognitionFailure(message: String, generation: UInt64) {
-        guard recognitionGeneration == generation else { return }
-        errorMessage = message
-        cleanupRecognition(result: .failed(message))
+    public func stopListeningResult(releasedAt: ContinuousClock.Instant = .now) async -> VoiceInputStopResult {
+        if let settled {
+            hearOut(at: releasedAt)
+            await settled.park()
+        }
+        if let result, case .final = result { return result }
+        if Task.isCancelled { return .partial("") }
+        return result ?? .failed("Voice recognition ended without its final words.")
+    }
+
+    private func hearOut(at release: ContinuousClock.Instant = .now) {
+        guard !isStopping else { return }
+        released = release
+        isStopping = true
+        closeMicrophone()
+        sound?.end()
+    }
+
+    private func yieldMicrophone() {
+        hearOut()
+        onYield?()
     }
 
     public func discardListening() {
-        cleanupRecognition(result: .partial(""))
-        transcript = ""
+        settle(.partial(""))
+        hypothesis = .init(text: "", segments: [])
         attachment = nil
-        utterance = nil
     }
 
-    private func finishRecognition() {
-        recognitionRequest?.endAudio()
-        if inputTapInstalled {
-            audioEngine?.inputNode.removeTap(onBus: 0)
-            inputTapInstalled = false
+    private func receive(_ event: SpeechListener.Event, generation: UInt64) {
+        guard generation == self.generation else { return }
+        switch event {
+        case .heard(let phrase, let finalThrough):
+            passage.hear(phrase, finalThrough: finalThrough)
+            let words = passage.words
+            if transcript.isEmpty, !words.isEmpty { speech(.words) }
+            hypothesis = .init(text: words, segments: passage.phrases.flatMap(\.segments))
+        case .finished:
+            passage.finish()
+            settle(errorMessage.map(VoiceInputStopResult.failed) ?? .final(transcript))
+        case .failed(let error): fail(error, generation: generation)
+        case .sound, .analyzed: break
         }
-        audioEngine?.stop()
-        recognitionTask?.finish()
     }
 
-    private func cancelRecognition() {
-        if inputTapInstalled {
-            audioEngine?.inputNode.removeTap(onBus: 0)
-            inputTapInstalled = false
+    private func fail(_ error: any Error, generation: UInt64, _ loss: String? = nil) {
+        guard generation == self.generation, settled != nil else { return }
+        let reason = (error as? SpeechListener.Failure)?.errorDescription ?? failureMessage(error, "hear that")
+        settle(.failed([reason, loss].compactMap { $0 }.joined(separator: " ")))
+    }
+
+    private func settle(_ outcome: VoiceInputStopResult) {
+        guard let settled else { return }
+        let exchange = outcome.isFinal ? sound?.exchange(passage.phrases, stopped: released, held: true) : nil
+        generation &+= 1
+        closeMicrophone()
+        sound?.end()
+        sound = nil
+        recognition?.cancel()
+        recognition = nil
+        if let listener { Task { await listener.cancel() } }
+        listener = nil
+        var outcome = outcome
+        if let recording, !passage.isEmpty {
+            do {
+                let recorded = try recording.finish(utterance: SpeechUtterance(passage.phrases, isFinal: outcome.isFinal))
+                attachment = recorded
+                Self.exchanges[recorded.id] = exchange
+            } catch { outcome = .failed("Couldn't retain voice audio: \(error.localizedDescription)") }
         }
-        audioEngine?.stop()
-        recognitionRequest?.endAudio()
-        recognitionTask?.cancel()
-        recognitionTask = nil
-        recognitionRequest = nil
+        recording = nil
+        if case .failed(let message) = outcome { errorMessage = message }
+        result = outcome
+        isListening = false
+        isStopping = false
+        self.settled = nil
+        MicrophoneFloor.shared.release(self)
+        speech(.closed)
+        settled.resume()
+    }
+
+    private func closeMicrophone() {
+        if let deviceChange { NotificationCenter.default.removeObserver(deviceChange) }
+        deviceChange = nil
+        loudness = 0
+        guard let engine else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        self.engine = nil
     }
 }

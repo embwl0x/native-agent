@@ -1,6 +1,7 @@
 import Foundation
 import CryptoKit
 import NativeAgentCore
+import NativeAgentShared
 import PersistenceCore
 // Blueprint: | `ManifestSigner.swift` | `ManifestSigner`, `canonicalBytes`, `existingSigningKey`; Exact signing authority. |
 
@@ -130,7 +131,7 @@ public actor ManifestSigner {
         let mac = HMAC<SHA256>.authenticationCode(
             for: canonical, using: keyData
         )
-        let hex = mac.map { String(format: "%02x", $0) }.joined()
+        let hex = SHA256Hex.encode(mac)
         signed["manifestSignature"] = .string(hex)
         return signed
     }
@@ -161,7 +162,7 @@ public actor ManifestSigner {
         let mac = HMAC<SHA256>.authenticationCode(
             for: canonical, using: keyData
         )
-        let expected = mac.map { String(format: "%02x", $0) }.joined()
+        let expected = SHA256Hex.encode(mac)
         if sig.utf8.count != expected.utf8.count {
             return (["Manifest signature mismatch; tool metadata changed after signing."], nil)
         }

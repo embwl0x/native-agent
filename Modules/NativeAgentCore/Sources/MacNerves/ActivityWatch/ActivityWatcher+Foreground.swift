@@ -14,7 +14,7 @@ extension ActivityWatcher {
         presenceObserver = NotificationCenter.default.observeSynchronously(for: MacPersonInput.PresenceChanged.self) { [weak self] in
             self?.enqueueCapture { [weak self] in
                 guard let self else { return }
-                if self.resumeAfterInputUptime != nil, MacPersonInput.presence()?.here == true {
+                if self.resumeAfterInputUptime != nil, MacPersonInput.presence().here {
                     self.seedFromFrontmostApplication()
                 }
             }
@@ -35,7 +35,7 @@ extension ActivityWatcher {
             handleActivation(bundleId: bundle, appName: name, pid: pid, motor: motor, uptime: uptime)
         case let .raised(pid, raisedAt):
             let front = NSWorkspace.shared.frontmostApplication
-            handleActivation(bundleId: front?.processIdentifier == pid ? front?.bundleIdentifier : nil,
+            handleActivation(bundleId: front?.pid == pid ? front?.bundleIdentifier : nil,
                              appName: nil, pid: pid, motor: true, uptime: raisedAt)
         case .personInterrupted:
             seedFromFrontmostApplication()
@@ -108,7 +108,7 @@ extension ActivityWatcher {
         handleActivation(
             bundleId: front?.bundleIdentifier,
             appName: front?.localizedName,
-            pid: front?.processIdentifier
+            pid: front?.pid
         )
     }
 
@@ -177,7 +177,7 @@ extension ActivityWatcher {
     private func handleAXEvent(pid: pid_t, notification: String) {
         guard !isStopping else { return }
         if engine.openSpan == nil {
-            if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier == pid {
+            if let app = NSWorkspace.shared.frontmostApplication, app.pid == pid {
                 handleActivation(bundleId: app.bundleIdentifier, appName: app.localizedName, pid: pid)
             }
             return
@@ -192,7 +192,7 @@ extension ActivityWatcher {
 
         if notification == kAXTitleChangedNotification as String
             || notification == kAXFocusedWindowChangedNotification as String,
-           engine.shouldReadTitle(bundleID: bundleID), NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
+           engine.shouldReadTitle(bundleID: bundleID), NSWorkspace.shared.frontmostApplication?.pid == pid {
             captureTitleIfAllowed(pid: pid, bundleID: bundleID, focusEvent: true)
             return
         }
@@ -205,7 +205,7 @@ extension ActivityWatcher {
             detachObserver()
             return
         }
-        guard isCaptureEnabled else { return }
+        guard engine.shouldReadTitle(bundleID: bundleID, under: capturePolicy) else { return }
         switch Self.frontmostWindowTitle(pid: pid) {
         case .observed(let raw):
             feed(.titleChange(raw: raw, at: safeNow()))
@@ -336,7 +336,7 @@ extension ActivityWatcher {
         case .ended:
             if NSRunningApplication(processIdentifier: pid)?.isTerminated == true {
                 handleTermination(pid: pid)
-            } else if let front = NSWorkspace.shared.frontmostApplication?.processIdentifier, front != pid {
+            } else if let front = NSWorkspace.shared.frontmostApplication?.pid, front != pid {
                 detachObserver()
             } else { observationUnavailable("Activity no longer observes foreground PID \(pid).") }
         case .unavailable(let detail):

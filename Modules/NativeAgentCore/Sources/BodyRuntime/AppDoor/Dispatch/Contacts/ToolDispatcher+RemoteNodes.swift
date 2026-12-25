@@ -5,27 +5,51 @@ import NativeAgentCore
 import PersistenceCore
 // Blueprint: | `ToolDispatcher+RemoteNodes.swift` | Discover nodes and execute admitted remote-node requests |
 
+struct RemoteNode: DoorThing {
+    static let kind = "node"
+
+    let id: String
+    let name: String
+    let host: String
+    let port: Int
+    let user: String
+    let enabled: Bool
+    let allowedExecutables: [String]
+    let hostKeyFingerprint: String?
+}
+
+struct RemoteNodes: DoorAnswer {
+    let nodes: [RemoteNode]
+}
+
+struct RemoteRun: DoorAnswer {
+    let stdout: String
+    let stderr: String
+    let exitCode: Int
+    let timedOut: Bool
+    var detail: String?
+    let nodeId: String
+    let nodeName: String
+    let executable: String
+    let stdoutTruncated: Bool
+    let stderrTruncated: Bool
+    let channelErrors: [String]?
+    let startedAt: String
+    let finishedAt: String
+    let receiptId: String
+    let commandDigest: String
+    let hostKeyFingerprint: String
+}
+
 extension ToolDispatcher {
     func impl_remote_node_list() async throws -> JSONValue {
         let rows: [TrustedRemoteEffectNode]
         do { rows = try await TrustedRemoteEffectNodeStore(root: dataRoot).list() }
         catch TrustedRemoteEffectError.corruptStore { throw remoteNodeStoreRepair() }
-        return .object([
-            "status": .string("ok"),
-            "authority": .string("MacControl trusted remote effect nodes; no remote mind, memory, or scheduler"),
-            "nodes": .array(rows.map { node in
-                .object([
-                    "id": .string(node.id),
-                    "name": .string(node.name),
-                    "host": .string(node.host),
-                    "port": .int(Int64(node.port)),
-                    "user": .string(node.user),
-                    "enabled": .bool(node.enabled),
-                    "host_key_fingerprint": node.hostKeyFingerprint.map(JSONValue.string) ?? .null,
-                    "allowed_executables": .array(node.allowedExecutables.map(JSONValue.string)),
-                ])
-            }),
-        ])
+        return try RemoteNodes(nodes: rows.map { node in
+            RemoteNode(id: node.id, name: node.name, host: node.host, port: node.port, user: node.user, enabled: node.enabled,
+                allowedExecutables: node.allowedExecutables, hostKeyFingerprint: node.hostKeyFingerprint)
+        }).answer()
     }
 
     func impl_remote_node_execute(input: RemoteNodeExecuteArgs) async throws -> JSONValue {
@@ -47,43 +71,30 @@ extension ToolDispatcher {
                 timeoutSeconds: timeout
             )
             let verdict = receipt.verdict
-            var output: [String: JSONValue] = [
-                "status": .string(verdict == .succeeded ? "completed" : verdict.receipt.status),
-                "receipt_id": .string(receipt.id),
-                "node_id": .string(receipt.nodeId),
-                "node_name": .string(receipt.nodeName),
-                "command_digest": .string(receipt.commandDigest),
-                "executable": .string(receipt.executable),
-                "exit_code": .int(Int64(receipt.exitCode)),
-                "stdout": .string(receipt.stdout),
-                "stderr": .string(receipt.stderr),
-                "stdout_truncated": .bool(receipt.stdoutTruncated),
-                "stderr_truncated": .bool(receipt.stderrTruncated),
-                "timed_out": .bool(receipt.timedOut),
-                "host_key_fingerprint": .string(receipt.hostKeyFingerprint),
-                "started_at": .string(receipt.startedAt),
-                "finished_at": .string(receipt.finishedAt),
-            ]
-            if let errors = receipt.channelErrors { output["channel_errors"] = .array(errors.map(JSONValue.string)) }
+            var run = RemoteRun(stdout: receipt.stdout, stderr: receipt.stderr, exitCode: Int(receipt.exitCode), timedOut: receipt.timedOut,
+                nodeId: receipt.nodeId, nodeName: receipt.nodeName, executable: receipt.executable, stdoutTruncated: receipt.stdoutTruncated,
+                stderrTruncated: receipt.stderrTruncated, channelErrors: receipt.channelErrors, startedAt: receipt.startedAt,
+                finishedAt: receipt.finishedAt, receiptId: receipt.id, commandDigest: receipt.commandDigest, hostKeyFingerprint: receipt.hostKeyFingerprint)
+            var output: [String: JSONValue] = [:]
             switch verdict {
             case .cancelled:
                 output["effects"] = .string("unknown")
-                output["detail"] = .string("""
+                run.detail = """
                     Local SSH was stopped. The remote command may still have taken effect; inspect the retained output and remote state before \
                     another execution.
-                    """)
+                    """
             case .timeout:
                 output["effects"] = .string("unknown")
-                output["detail"] = .string("Local SSH reached its deadline. Inspect retained output and remote state before another execution.")
+                run.detail = "Local SSH reached its deadline. Inspect retained output and remote state before another execution."
             case .unknown:
                 output["result_class"] = .string(verdict.rawValue)
                 output["execution"] = .string("executed")
                 output["effects"] = .string("unknown")
-                output["detail"] = .string("Local SSH exchange was incomplete. Inspect retained output and remote state before another execution.")
+                run.detail = "Local SSH exchange was incomplete. Inspect retained output and remote state before another execution."
             default:
                 break
             }
-            return .object(output)
+            return try run.answer(status: verdict == .succeeded ? "completed" : verdict.receipt.status, output)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as TrustedRemoteEffectError {

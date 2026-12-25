@@ -6,10 +6,9 @@ import PersistenceCore
 
 extension REMConsolidator {
 
-    func runGrowthEviction(proposalRows: [REMProposalRow]? = nil) async throws -> Int {
-        let proposalRows = try proposalRows ?? REMProposalStore(dataRoot: dataRoot).loadAllStrictly()
+    func runGrowthEviction(proposalRows: [REMProposalRow]) async throws -> Int {
         let mind = try await MemoryStore.selfStorage(dataRoot: dataRoot)
-        guard let growth = try await mind.selfText(document: "GROWTH") else { return 0 }
+        guard let growth = try await mind.selfText(document: "GROWTH") else { throw Self.growthMissing }
         let undertaken = try await mind.selfInMind(persona: SelfInMind.canonical)
             .filter { $0.document == "GROWTH" && $0.origin?.hasPrefix(SelfInMind.undertakenPrefix) == true }
             .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -27,9 +26,6 @@ extension REMConsolidator {
                     context: MemoryWriteContext(turn: nil, senseReads: nil, telling: MemoryRoot.Telling(how: .inferred)))
             } catch let refusal as ToolFailureError where refusal.effects == .none {
                 continue
-            } catch {
-                if left > 0, !(error is CancellationError) { break }
-                throw error
             }
             left += (rested.change.before?.count ?? 0) - (rested.change.after?.count ?? 0)
             _ = try await Self.retireRestedLessons(rested.change, because: "the night rested it", dataRoot: dataRoot, rows: proposalRows)

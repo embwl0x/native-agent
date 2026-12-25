@@ -1,6 +1,5 @@
 import Synchronization
 import Foundation
-import Darwin
 import NativeAgentCore
 import NativeAgentShared
 // Blueprint: | `JSONLRetention.swift` | Path-owned envelope, capped append and retention cadence. |
@@ -24,14 +23,11 @@ final class JSONLCapCheckCounter: Sendable {
 
     func isFullCheckDueOnNextAppend(path: URL, stride: Int) -> Bool {
         let key = path.standardizedFileURL.path
-        return counts.withLock { counts in
-            if counts.count >= Self.maximumTrackedPaths, counts[key] == nil {
-                return true
-            }
-            return (counts[key] ?? 0).isMultiple(of: stride)
-        }
+        return counts.withLock { ($0[key] ?? 0).isMultiple(of: stride) }
     }
 }
+
+private typealias Retention = (retained: Data?, dropped: Int, archive: [Substring]?)
 
 private func selectJSONLRetention(
     at path: URL,
@@ -41,9 +37,8 @@ private func selectJSONLRetention(
     maxBytes: Int? = nil,
     trimToBytes: Int? = nil,
     data checkedData: Data? = nil
-) throws -> (retained: Data?, dropped: [Substring]?) {
-    guard (maxLines ?? 0) > 0 || (maxBytes ?? 0) > 0 else { return (nil, []) }
-    guard checkedData != nil || FileManager.default.fileExists(atPath: path.path) else { return (nil, []) }
+) throws -> Retention {
+    guard (maxLines ?? 0) > 0 || (maxBytes ?? 0) > 0 else { return (nil, 0, []) }
     let size = checkedData?.count ?? ((try? FileManager.default.attributesOfItem(
         atPath: path.path
     ))?[.size] as? NSNumber)?.intValue
@@ -54,70 +49,85 @@ private func selectJSONLRetention(
     let checkBytes = maxBytes.map { limit in
         limit > 0 && byteTarget > 0 && byteTarget <= limit && size.map { $0 > limit } != false
     } ?? false
-    guard checkLines || checkBytes else { return (nil, []) }
+    guard checkLines || checkBytes else { return (nil, 0, []) }
     let data = try checkedData ?? Data(contentsOf: path)
-    guard String(data: data, encoding: .utf8) != nil else {
+    guard let _ = try? UTF8Span(validating: data.span) else {
         nativeLog("enforceJSONLRetention: %@ is not valid UTF-8 (%d bytes) — cap skipped",
                   path.path, data.count)
-        return (nil, nil)
+        return (nil, 0, nil)
     }
     if !checkBytes, let maxLines {
         let trailingRow = data.isEmpty || data.last == 0x0A ? 0 : 1
-        if data.count(where: { $0 == 0x0A }) + trailingRow <= maxLines { return (nil, []) }
-    }
-    var lines = DurableFiles.physicalJSONLLines(data)
-    let original = lines
-    let originalCount = lines.count
-    var selected = Array(lines.indices)
-    if checkLines, let maxLines, lines.count > maxLines {
-        let retainedLines = min(maxLines, max(1, trimToLines ?? maxLines))
-        var reserved = Set<Int>()
-        if let minimumRowsPerKind, minimumRowsPerKind > 0 {
-            var retainedPerKind: [String: Int] = [:]
-            for index in lines.indices.reversed() {
-                guard let row = try? JSONValue.parse(lines[index]),
-                      case .object(let object) = row,
-                      case .string(let rawKind)? = object["kind"] else { continue }
-                let kind = rawKind.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !kind.isEmpty, retainedPerKind[kind, default: 0] < minimumRowsPerKind else { continue }
-                reserved.insert(index)
-                retainedPerKind[kind, default: 0] += 1
+        let bytes = data.span
+        var count = trailingRow
+        for i in 0..<bytes.count where bytes[i] == 0x0A { count += 1 }
+        guard count > maxLines else { return (nil, 0, []) }
+        if (minimumRowsPerKind ?? 0) <= 0 {
+            let dropped = count - min(maxLines, max(1, trimToLines ?? maxLines))
+            var start = data.startIndex
+            var archive: [Substring] = []
+            var remaining = dropped
+            for end in data.indices where data[end] == 0x0A {
+                if checkedData != nil { archive.append(Substring(String(decoding: data[start..<end], as: UTF8.self))) }
+                start = end + 1
+                remaining -= 1
+                if remaining == 0 { break }
             }
+            var retained = data[start...]
+            if trailingRow > 0 { retained.append(0x0A) }
+            return (retained, dropped, archive)
         }
-        var kept = Set(lines.indices.suffix(retainedLines))
-        kept.formUnion(reserved)
-        let oldestFirst = kept.sorted()
-        let removalOrder = oldestFirst.filter { !reserved.contains($0) }
-            + oldestFirst.filter { reserved.contains($0) }
-        for index in removalOrder.prefix(max(0, kept.count - retainedLines)) { kept.remove(index) }
-        selected = kept.sorted()
-        lines = selected.map { original[$0] }
     }
-    let selectedBytes = lines.count < originalCount
-        ? lines.reduce(0) { $0 + $1.count + 1 } : data.count
-    if checkBytes, let maxBytes, selectedBytes > maxBytes {
-        var keptReversed: [Int] = []
-        var keptBytes = 0
-        for index in selected.reversed() {
-            let line = original[index]
-            let lineBytes = line.count + 1
-            if !keptReversed.isEmpty, keptBytes + lineBytes > byteTarget { break }
-            keptReversed.append(index)
-            keptBytes += lineBytes
-            if keptBytes >= byteTarget { break }
+    let lines = DurableFiles.physicalJSONLLines(data)
+    var target = lines.count
+    if checkLines, let maxLines, lines.count > maxLines {
+        target = min(maxLines, max(1, trimToLines ?? maxLines))
+    }
+    var reserved = Set<Int>()
+    if target < lines.count, let minimumRowsPerKind, minimumRowsPerKind > 0 {
+        var retainedPerKind: [String: Int] = [:]
+        for index in lines.indices.reversed() {
+            guard let row = try? JSONValue.parse(lines[index]),
+                  case .object(let object) = row,
+                  case .string(let rawKind)? = object["kind"] else { continue }
+            let kind = rawKind.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !kind.isEmpty, retainedPerKind[kind, default: 0] < minimumRowsPerKind else { continue }
+            reserved.insert(index)
+            retainedPerKind[kind, default: 0] += 1
+            if reserved.count == target { break }
         }
-        selected = Array(keptReversed.reversed())
-        lines = selected.map { original[$0] }
     }
-    let dropped = originalCount - lines.count
-    guard dropped > 0 else { return (nil, []) }
-    var retained = Data()
-    for line in lines {
-        retained.append(line)
+    var extra = target - reserved.count
+    var selected: [Int] = []
+    var bytes = 0
+    for index in lines.indices.reversed() {
+        if !reserved.contains(index) {
+            guard extra > 0 else { continue }
+            extra -= 1
+        }
+        selected.append(index)
+        bytes += lines[index].count + 1
+        if selected.count == target { break }
+    }
+    if checkBytes, let maxBytes, (target == lines.count ? data.count : bytes) > maxBytes {
+        var kept = 0
+        for index in selected {
+            let size = lines[index].count + 1
+            if kept > 0, kept + size > byteTarget { break }
+            kept += size
+        }
+        while bytes > kept, let last = selected.popLast() { bytes -= lines[last].count + 1 }
+    }
+    let dropped = lines.count - selected.count
+    guard dropped > 0 else { return (nil, 0, []) }
+    var retained = Data(capacity: bytes)
+    for index in selected.reversed() {
+        retained.append(lines[index])
         retained.append(0x0A)
     }
+    guard checkedData != nil else { return (retained, dropped, []) }
     let kept = Set(selected)
-    return (retained, original.indices.filter { !kept.contains($0) }.map { Substring(String(decoding: original[$0], as: UTF8.self)) })
+    return (retained, dropped, lines.indices.filter { !kept.contains($0) }.map { Substring(String(decoding: lines[$0], as: UTF8.self)) })
 }
 
 extension DurableFiles {
@@ -165,49 +175,34 @@ extension DurableFiles {
     let effectiveTrimToBytes = policy?.trimToBytes ?? trimToBytes ?? effectiveMaxBytes
     let payload = try DurableFiles.serializeJSONL([event])
     try await DurableFiles.withFileLock(path) {
-        var selection: (retained: Data?, dropped: [Substring]?)?
         let shouldCheckLines = lineCheckStride <= 1
             || JSONLCapCheckCounter.shared.isFullCheckDueOnNextAppend(path: path, stride: lineCheckStride)
-        if let beforePotentialLineCap {
-            let reachesByteCeiling: Bool
-            if let effectiveMaxBytes {
-                let currentBytes = ((try? FileManager.default.attributesOfItem(
-                    atPath: path.path
-                ))?[.size] as? NSNumber)?.intValue
-                reachesByteCeiling = currentBytes == nil
-                    || currentBytes! + payload.count > effectiveMaxBytes
-            } else {
-                reachesByteCeiling = false
-            }
-            if shouldCheckLines || reachesByteCeiling {
-                var prospective = try FileManager.default.fileExists(atPath: path.path)
-                    ? Data(contentsOf: path) : Data()
-                if !prospective.isEmpty, prospective.last != 0x0A { prospective.append(0x0A) }
-                prospective.append(payload)
-                selection = try selectJSONLRetention(
-                    at: path, maxLines: shouldCheckLines ? effectiveMaxLines : nil,
-                    minimumRowsPerKind: policy?.minimumRowsPerKind, trimToLines: policy?.trimToLines,
-                    maxBytes: effectiveMaxBytes, trimToBytes: effectiveTrimToBytes, data: prospective)
-                try await beforePotentialLineCap(selection!.dropped)
-            }
+        func select(_ data: Data?) throws -> Retention {
+            try selectJSONLRetention(
+                at: path, maxLines: shouldCheckLines ? effectiveMaxLines : nil,
+                minimumRowsPerKind: policy?.minimumRowsPerKind, trimToLines: policy?.trimToLines,
+                maxBytes: effectiveMaxBytes, trimToBytes: effectiveTrimToBytes, data: data)
         }
-        try JSONLPathOwnedAppendPermit.$isInsideCappedAppend.withValue(true) {
-            try FileManager.default.createDirectory(at: path.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try DurableFiles.appendOwnedBytes(payload, to: path, durable: durable)
-            _ = chmod(path.path, 0o600)
+        var selection: Retention?
+        if let beforePotentialLineCap, shouldCheckLines || effectiveMaxBytes != nil {
+            var prospective: Data
+            do { prospective = try Data(contentsOf: path) }
+            catch CocoaError.fileReadNoSuchFile { prospective = Data() }
+            if !prospective.isEmpty, prospective.last != 0x0A { prospective.append(0x0A) }
+            prospective.append(payload)
+            let planned = try select(prospective)
+            try await beforePotentialLineCap(planned.archive)
+            selection = planned
         }
+        try DurableFiles.appendBytes(payload, to: path, durable: durable, privateFile: true, capped: true)
         if lineCheckStride > 1 { JSONLCapCheckCounter.shared.recordAppend(path: path) }
-        let selected = try selection ?? selectJSONLRetention(
-            at: path, maxLines: shouldCheckLines ? effectiveMaxLines : nil,
-            minimumRowsPerKind: policy?.minimumRowsPerKind, trimToLines: policy?.trimToLines,
-            maxBytes: effectiveMaxBytes,
-            trimToBytes: effectiveTrimToBytes)
+        let selected = try selection ?? select(nil)
         if let retained = selected.retained {
             try DurableFiles.writeDataAtomicDurable(retained, to: path)
         }
-        let dropped = selected.dropped?.count ?? 0
+        let dropped = selected.dropped
         if dropped > 0 {
-            nativeLog("%@: %@ cap dropped %d oldest line(s)",
+            nativeLog("%@: %@ cap dropped %d line(s)",
                   logLabel, path.lastPathComponent, dropped)
         }
     }
@@ -216,10 +211,6 @@ extension DurableFiles {
 public enum JSONLPathOwnedAppendError: Error, Equatable {
     case unregisteredPath(String)
     case rawAppendToPathOwnedFeed(String)
-}
-
-enum JSONLPathOwnedAppendPermit {
-    @TaskLocal static var isInsideCappedAppend: Bool = false
 }
 
 public func appendPathOwnedJSONL(

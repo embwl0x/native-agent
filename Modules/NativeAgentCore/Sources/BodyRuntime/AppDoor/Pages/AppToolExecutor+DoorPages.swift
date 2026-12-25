@@ -13,50 +13,61 @@ extension AppToolExecutor {
     @MainActor var doorPageIndex: [String: QuietToolPage] { get async throws { try await Dictionary(doorPages.map { ($0.id, $0) }, uniquingKeysWith: { first,
         _ in first }) } }
     @MainActor func doorPage(_ raw: String) async -> (page: QuietToolPage?, pages: [QuietToolPage], failure: ToolFailureError?) {
-        let key = AppDoorNames.resolve(raw)
+        let name = AppDoorNames.resolve(raw)
+        let key = name == "current" ? presentation.currentPage?.id ?? "" : name
         if key.isEmpty { return (nil, [], nil) }
         if key == "inbox" { return (Self.doorInbox, [], nil) }
-        if key == "current", let page = presentation.currentPage { return (page, [], nil) }
         if let page = QuietToolPage.unindexed.first(where: { $0.id == key }) { return (page, [], nil) }
         let lookup = await presentation.page(named: key)
-        return (key == "current" ? nil : lookup.page, [Self.doorInbox] + lookup.pages, lookup.failure)
+        return (lookup.page, [Self.doorInbox] + lookup.pages, lookup.failure)
     }
 
     static func doorItemRead(_ result: JSONValue, page: QuietToolPage, item: String) -> JSONValue {
         guard !item.isEmpty, case .object(let fields) = result, fields["status"] == .string("not_found") else { return result }
-        if page.id == "chat" {
-            return failure("unknown_item", "The Chat page found no conversation named \(item): it reads one by its id, archived and agent "
-                + "conversations included, or by a title exactly one active conversation has. To read conversation \(item): app {action:\"chat.search\", "
-                + "args:{session_id:\"\(item)\", sort:\"newest\", limit:12}}; to put it on screen: page.show {page:\"chat\", item:\"\(item)\"}.",
-                extra: ["remedy": .object(["kind": .string("read_conversation"), "instruction": .string("Read that conversation; nothing was done."),
-                    "next_call": .object(["tool": .string("app"), "input": .object(["action": .string("chat.search"), "args": .object([
-                        "session_id": .string(item), "sort": .string("newest"), "limit": .int(12)])])])])])
+        func missing(_ detail: String, _ instruction: String, _ next: [String: JSONValue], kind: String = "read_page") -> JSONValue {
+            failure("unknown_item", detail, extra: ["remedy": .object(["kind": .string(kind), "instruction": .string(instruction),
+                "next_call": .object(["tool": .string("app"), "input": .object(next)])])])
         }
-        return failure("unknown_item", "Nothing named \(item) is on the \(page.title) page now; app {page:\"\(page.id)\"} lists what is.",
-            extra: ["remedy": .object(["kind": .string("read_page"), "instruction": .string("Read the page without item; nothing was done."),
-                "next_call": .object(["tool": .string("app"), "input": .object(["page": .string(page.id)])])])])
+        if page.id == "chat" {
+            return missing("I found no conversation named \(item). Chat takes an id (including archived and agent chats) or a unique active title.",
+                "Search by id, or use page.show with page chat and the id as item to put it on screen.",
+                ["action": .string("chat.search"), "args": .object(["session_id": .string(item), "sort": .string("newest"), "limit": .int(12)])],
+                kind: "read_conversation")
+        }
+        let room = AppDoorNames.resolve(item)
+        if AgentScreen.views[room] != nil {
+            return missing("I can open \(room) from Home. It isn’t on \(page.title).",
+                "Open the Home room outside a script.", ["page": .string("home"), "item": .string(room)])
+        }
+        return missing("I found no \(item) on \(page.title).", "Read the page without item to see what’s there.", ["page": .string(page.id)])
     }
 
     @MainActor
     func doorRoutePage(_ route: AppDoorRoute) async throws -> JSONValue {
-        let input = route.input, workspace = route.workspace, root = route.root, scope = route.scope
+        var input = route.input
+        let workspace = route.workspace, root = route.root, scope = route.scope
         let surface = route.surface, inProcess = route.inProcess, turn = route.turn, execution = route.execution
         let find = JSONValue.trimmedScalarTextOrEmpty(input["find"])
-        let page = JSONValue.trimmedScalarTextOrEmpty(input["page"])
+        var page = JSONValue.trimmedScalarTextOrEmpty(input["page"])
         var item = JSONValue.trimmedScalarTextOrEmpty(input["item"])
-        let pageLookup = await doorPage(page)
-        let pageOwner = pageLookup.page
-        if !page.isEmpty, item.isEmpty, pageOwner == nil,
+        var pageLookup = await doorPage(page)
+        if let pageOwner = pageLookup.page { item = PageAddress.item(item, on: pageOwner.id) }
+        if !page.isEmpty, item.isEmpty, pageLookup.page == nil,
            let correction = try await Self.doorActionCorrection(page, input: input, root: root, turn: turn) {
             return correction
         }
-        if item.hasPrefix("guide:"), page.isEmpty || pageOwner == nil,
-           let named = (try await AppActions.resolvedAction(String(item.dropFirst("guide:".count)), dataRoot: root, turn: turn))?.action, named.page != "*" {
-            var call = input
-            call["page"] = .string(named.page)
-            call["item"] = .string("guide:" + named.id)
-            return try await runAppDoor(input: call, surface: surface, inProcess: inProcess, turn: turn, execution: execution)
+        if let guide = AppActions.guideItem(item),
+           let named = (try await AppActions.resolvedAction(guide.id, dataRoot: root, turn: turn))?.action, named.page != "*" {
+            if pageLookup.page?.id != named.page {
+                page = named.page
+                input["page"] = .string(page)
+                pageLookup = await doorPage(page)
+                if let failure = pageLookup.failure { throw failure }
+                guard pageLookup.page != nil else { return Self.unknownPageFailure(page, pages: pageLookup.pages.map(\.id)) }
+            }
+            item = "guide:" + named.id + (guide.topic.isEmpty ? "" : ":" + guide.topic)
         }
+        let pageOwner = pageLookup.page
         if page.isEmpty, !item.isEmpty, let correction = try await Self.doorActionCorrection(item, input: input, root: root, turn: turn) {
             return correction
         }
@@ -85,8 +96,8 @@ extension AppToolExecutor {
             }
             return Self.doorRefusal("item_not_previewable",
                 "A home item opens or does what its name says at once; it takes no preview or expected_version. Nothing was read or done.",
-                remedy: "correct_arguments",
-                "Call app {item} again without preview or expected_version; open its room first to see what it does.")
+                remedy: "correct_route",
+                "Use the named action behind it, which takes both, or read its room to see what it does.", next: ["find": .string(item)])
         }
         if !find.isEmpty { return try await doorFind(find, turn: turn, execution: execution, scope: scope) }
         if turn.doorPreview != nil, page.isEmpty || page.lowercased() == "home" || SenseCorner(key: page) != nil {
@@ -96,12 +107,12 @@ extension AppToolExecutor {
             var call: [String: JSONValue] = [:]
             if !item.isEmpty { call["action"] = .string(item) }
             if case .object(let args)? = input["args"] {
-                if let stray = args.keys.sorted().first(where: { !["text", "fields", "conversation", "expects_reply"].contains($0) }) {
+                let taken = ["text", "fields", "conversation", "expects_reply"]
+                if let stray = args.keys.sorted().first(where: { !taken.contains($0) }) {
                     return Self.failure("unknown_arg",
-                        "A home item takes text, or an agent conversation label and expects_reply in args, not \(stray). Nothing was read or done.",
-                        extra: ["argument_path": .string("args.\(stray)"), "remedy": .object(["kind": .string("correct_arguments"), "instruction": .string("""
-                            Call app again with args {text, conversation?, expects_reply?} for an agent message, or none. Use an app action for named fields.
-                            """), "next_call": .null])])
+                        "A home item's args are \(taken.joined(separator: ", ")), not \(stray). Nothing was read or done.",
+                        extra: ["argument_path": .string("args.\(stray)"), "remedy": .object(["kind": .string("correct_arguments"), "instruction": .string(
+                            "Call app again with only those, or use the named action."), "next_call": .null])])
                 }
                 for (key, value) in args where value != .null { call[key] = value }
             }
@@ -120,9 +131,11 @@ extension AppToolExecutor {
             execution: execution) {
             return result
         }
+        if page.lowercased() == "current", pageOwner == nil, pageLookup.failure == nil {
+            return Self.doorRefusal("app_window_unavailable", "I have no page in view.",
+                remedy: "select_page", "Read the page index and name a page.", next: [:])
+        }
         if pageOwner == nil {
-            let root = quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot()
-            let scope = input["__session_id"]?.scalarText ?? turn.verifiedSessionID ?? ""
             let kind = await AgentScreen.classify(workspace: workspace, page, dataRoot: root, scope: scope)
             if kind != .unknown {
                 let name = item.isEmpty ? page : item
@@ -159,7 +172,7 @@ extension AppToolExecutor {
         case .object(let args)?:
             let acceptsLimit = resolved.id == "chat" && !item.isEmpty && item != "actions" && !item.hasPrefix("guide:")
             let acceptsOffset = (resolved.id == "tools" || resolved.id == "make" && item.isEmpty)
-                && item != "census" && item != "actions" && !item.hasPrefix("guide:")
+                && item != "census" && !item.hasPrefix("repairs:") && item != "actions" && !item.hasPrefix("guide:")
             let allowed = Set((acceptsLimit ? ["limit"] : []) + (acceptsOffset ? ["offset"] : []))
             if let stray = args.keys.sorted().first(where: { !allowed.contains($0) }) {
                 let subject = ["context": "conversation id", "agent_view": "room"][resolved.id]
@@ -200,9 +213,9 @@ extension AppToolExecutor {
         if item == "actions" { return try await doorReadActionCatalog(resolved, asked: page, root: root, turn: turn) }
         let offset: Int64 = if case .int(let value)? = input["args"]?.objectValue?["offset"] { value } else { 0 }
         let result = Self.doorItemRead(try await doorRead(page: resolved, item: item, offset: Int(offset), surface: surface,
-            turn: turn, execution: execution), page: resolved, item: item)
+            turn: turn, execution: execution, opening: true), page: resolved, item: item)
         guard case .object(var read) = result, read["status"] == .string("ok") || read["status"] == .string("partial") else { return result }
-        if resolved.id == "tools", item != "census" {
+        if resolved.id == "tools", item != "census", !item.hasPrefix("repairs:") {
             read["stopped_run_ids"] = .array(try await Self.doorStoreRead { try PartRunStore.waitingIDs(root: root).map(JSONValue.string) })
             read["resume_note"] = .string("""
                 stopped_run_ids are saved targets for ability.resume; an empty list means none. Resume rechecks the seal, the ability and replayed reads.
@@ -212,6 +225,28 @@ extension AppToolExecutor {
             try await AgentWorkspaceNavigation.shared.rememberDoorPage(resolved.id, dataRoot: root, scope: scope)
         }
         read["version"] = try read["version"] ?? .string(Self.doorVersion(asked: resolved.id, item: item, read))
+        let overview = resolved.id == "providers" && item.isEmpty && !turn.reach.isCode
+        if let accounts = read["accounts"]?.arrayValue, let settings = read["settings"]?.arrayValue {
+            read["settings"] = .array(settings.map { setting in
+                guard case .object(var row) = setting, case .array(let choices)? = row["choices"], !choices.isEmpty else { return setting }
+                let account = accounts.first(where: { $0.objectValue?["models"] == .array(choices) })
+                if let id = account?.objectValue?["id"]?.stringValue {
+                    row["choices_from_account"] = .string(id)
+                } else if overview, row["id"]?.stringValue?.hasSuffix("_model") == true {
+                    row["choice_count"] = .int(Int64(choices.count))
+                } else { return setting }
+                row["choices"] = nil
+                return .object(row)
+            })
+        }
+        if overview, let accounts = read["accounts"]?.arrayValue {
+            read["accounts"] = .array(accounts.map { entry in
+                guard case .object(var row) = entry, let models = row.removeValue(forKey: "models")?.arrayValue else { return entry }
+                row["model_count"] = .int(Int64(models.count))
+                return .object(row)
+            })
+            read["models_read"] = .string("Open providers with item <account id> for account.models and usage, or <setting id> for choices.")
+        }
         if page != resolved.id, read["resolved"] == nil { read["resolved"] = .string(resolved.id) }
         if item.isEmpty, let items = Self.doorItemReads[resolved.id] {
             read["item_reads"] = .array(items.sorted { $0.key < $1.key }.map { .string("\($0.key): \($0.value)") })
@@ -221,7 +256,7 @@ extension AppToolExecutor {
             let args: [String: JSONValue] = if case .object(let given)? = input["args"] { given } else { [:] }
             read["conversation"] = await ConversationReader.open(turn: turn, id: id,
                 limit: args["limit"]?.scalarText.flatMap { Int($0) },
-                dataRoot: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot())
+                dataRoot: root)
         }
         if resolved.id == "chat", item.isEmpty, let asking = turn.verifiedSessionID, !asking.isEmpty {
             let onScreen: String? = if case .object(let composer)? = read["item"] { composer["conversation"]?.scalarText } else { nil }
@@ -234,7 +269,7 @@ extension AppToolExecutor {
             }
         }
         let hasSettings = if case .array(let rows)? = read["settings"] { !rows.isEmpty } else { false }
-        let actions = try await Self.doorPageActions(resolved.id, hasSettings: hasSettings, dataRoot: root, turn: turn)
+        let (actions, _) = try await Self.doorPageActions(resolved.id, hasSettings: hasSettings, dataRoot: root, turn: turn)
         if !actions.isEmpty {
             let allAbilities = resolved.id == "tools"
             read["page_actions"] = .object([
@@ -258,27 +293,26 @@ extension AppToolExecutor {
             read["status"] = .string("partial")
             read["settings_catalog"] = ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none)
         }
-        let actions = try await Self.doorPageActions(page.id, hasSettings: hasSettings, dataRoot: root, turn: turn)
+        let (actions, catalogue) = try await Self.doorPageActions(page.id, hasSettings: hasSettings, dataRoot: root, turn: turn)
         read["actions"] = .array(actions.map { .string($0.line) })
-        read["preview_examples"] = .array(try actions.filter { $0.irreversible && $0.page != "*" }.prefix(1).compactMap {
-            if case .object(let discovery) = try AppActions.discovery($0) { discovery["example"] } else { nil }
-        })
+        let hands = actions.compactMap { action in catalogue.hand(for: action.id).map { (action.id, $0.standing) } }
+        if !hands.isEmpty { read["hands"] = .object(Dictionary(hands, uniquingKeysWith: { first, _ in first })) }
+        let preview = try actions.first { $0.irreversible && $0.page != "*" }.map { try $0.arguments.projection($0).example }
+        read["preview_examples"] = .array(preview.map { [$0] } ?? [])
         Self.addDoorPageGuides(actions, page: page.id, to: &read)
         return Self.pageReadResult(page: page.id, fields: read)
     }
 
     private static func addDoorPageGuides(_ actions: [AppAction], page: String, to read: inout [String: JSONValue]) {
-        let guides = actions.filter { $0.id == "mac.act" }
-        if !guides.isEmpty {
-            read["guide_reads"] = .object(Dictionary(uniqueKeysWithValues: guides.map {
-                ($0.id, .object(["page": .string(page), "item": .string("guide:" + $0.id)]))
-            }))
-            read["guide_note"] = .string(guides.map {
-                """
-                    Only before \($0.id) actions, read app {page:\"\(page)\", item:\"guide:\($0.id)\"}. Plain reads (mac.look, mac.system_info, \
-                    mac.volume with no args) need no guide.
-                    """
-            }.joined(separator: " "))
+        if page == "browser", BrowserConnectionMirror.connected == false {
+            read["guide_note"] = .string(BrowserConnectionMirror.guidance)
         }
+        guard let guide = actions.first(where: { $0.id == "mac.act" }) else { return }
+        let item = "guide:" + guide.id
+        read["guide_reads"] = .object([guide.id: .object(["page": .string(page), "item": .string(item)])])
+        read["guide_note"] = .string("""
+            Only before \(guide.id) actions, read app {page:\"\(page)\", item:\"\(item)\"}. Plain reads (mac.look, mac.system_info, \
+            mac.volume with no args) need no guide.
+            """)
     }
 }

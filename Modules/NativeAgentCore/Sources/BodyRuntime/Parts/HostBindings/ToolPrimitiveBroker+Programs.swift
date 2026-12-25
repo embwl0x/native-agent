@@ -6,9 +6,18 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ToolPrimitiveBroker+Programs.swift` | Owned subprocess lifecycle |
+// Blueprint: | `ToolPrimitiveBroker+Programs.swift` | Owned subprocess lifecycle; a program that would not end is read from its process group until it is gone |
 
 extension ToolPrimitiveBroker {
+    private static let unended = Mutex<[(part: String, pid: Int32, group: UUID, since: Date)]>([])
+
+    static func stillRunning() -> [(part: String, pid: Int32, words: String, since: Date)] {
+        unended.withLock { held in
+            held = held.filter { OwnedProcessGroup.owner($0.pid)?.identity == $0.group }
+            return held.map { ($0.part, $0.pid, OwnedProcessGroup.owner($0.pid)?.failure ?? "", $0.since) }
+        }
+    }
+
     func program(_ operation: String, args: [String: JSONValue], buffered: Bool, host: any OwnedProgramToolHost,
         execution: OwnedProgramExecution) async throws -> JSONValue {
         let onActivity = execution.onActivity
@@ -85,18 +94,17 @@ extension ToolPrimitiveBroker {
                     }
                 }
             }
-            let repairRoot = dataRoot, partID = abilityID, id = UUID().uuidString
-            let terminationOperation = "part.program.termination:" + partID + ":" + id
+            let partID = abilityID, id = UUID().uuidString
             @Sendable func terminated(_ process: ManagedProcess, drains: [ProcessPipeDrain]) {
                 for drain in drains { drain.stopAndWait() }
                 if let failure = process.terminationError {
                     arrivals.continuation.yield(.failed(SenseFailure(code: "termination_incomplete", message: failure)))
-                    RepairOwed.owe(repairRoot, id: UUID().uuidString.lowercased(), kind: .act,
-                        operation: terminationOperation, owner: "Part " + partID + " program",
-                        words: "Process group " + String(process.processIdentifier) + ": " + failure,
-                        lever: "Reconcile this program's existing effects and repair its retained process group before repeating the part.")
-                } else {
-                    RepairOwed.settle(repairRoot, operation: terminationOperation, evidence: .init(source: "part.program", id: id))
+                    let pid = process.processIdentifier
+                    if let group = OwnedProcessGroup.owner(pid) {
+                        Self.unended.withLock { $0.append((partID, pid, group.identity, Date())) }
+                        NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil)
+                        group.whenReaped { NotificationCenter.default.post(name: AbilityStore.lastRunDidChange, object: nil) }
+                    }
                 }
                 arrivals.continuation.yield(.exit(process.terminationStatus)); arrivals.continuation.finish()
             }

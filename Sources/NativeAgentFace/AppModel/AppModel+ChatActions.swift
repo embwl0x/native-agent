@@ -1,15 +1,6 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `AppModel+ChatActions.swift` | Chat acts, slash-command mutations (the draft clears at once and comes back with the reason if refused) and typed admission receipts naming the accepted turn; a send holding a preparing attachment is refused; the body owns execution and settlement |
-
-struct AppMutationResult: Equatable, Sendable {
-    let succeeded: Bool
-    let userMessage: String
-    static func success(_ message: String) -> Self { Self(succeeded: true, userMessage: message) }
-    static func failure(_ message: String) -> Self {
-        Self(succeeded: false, userMessage: message)
-    }
-}
+// Blueprint: | `AppModel+ChatActions.swift` | Chat acts, slash-command mutations with their usage checked first, and typed admission receipts naming the accepted turn; a send holding a preparing attachment is refused; the body owns execution and settlement |
 
 @MainActor
 extension AppModel {
@@ -18,151 +9,131 @@ extension AppModel {
         case rejected(message: String)
     }
 
-    func chatAct(_ act: FaceAct) async throws -> FaceActReply {
-        let reply = try await client.act(act)
-        switch reply {
-        case .refused(let failure), .failed(let failure): throw failure
-        default: return reply
-        }
-    }
-
     func chatProtocolFailure(_ expected: String) -> WireFailure {
         WireFailure(code: "chat_reply_mismatch", message: "I did not return " + expected, cause: nil, effects: .unknown)
     }
 
     @discardableResult
-    func performChatMutation(_ act: FaceAct, success: String) async -> AppMutationResult {
+    func performChatMutation(_ act: FaceAct, success: String) async -> Bool {
         do {
-            let reply = try await chatAct(act)
-            let issue: WireFailure?
-            switch (act, reply) {
-            case (_, .committed(let receipt)): issue = receipt.publicationFailure
-            case (.pinConversation, .result(.object(let fields))), (.unpinConversation, .result(.object(let fields))):
-                guard case .bool? = fields["changed"] else { throw chatProtocolFailure("the saved pin result.") }
-                if fields["shared"] == .bool(false) {
-                    issue = WireFailure(code: "pin_publication_failed", message: "The pin was saved, but it could not be shared.",
-                                        cause: nil, effects: .known)
-                } else { issue = nil }
-            default: throw chatProtocolFailure("the completed operation's result.")
-            }
-            if let failure = issue {
-                setFailureStatus(failure, action: success)
-                return .failure(failure.message)
-            }
-            statusText = success
-            return .success(success)
+            let receipt = try await committedFaceAct(act)
+            if let failure = receipt.publicationFailure { systemToasts.push(error: failure.localizedDescription) }
+            else { statusText = success }
+            return true
         } catch {
             setFailureStatus(error, action: success)
-            return .failure(statusText)
+            systemToasts.push(error: statusText)
+            return false
         }
     }
 
-    @discardableResult
-    func clearActiveChatMessages(sessionId: String? = nil) async -> AppMutationResult {
-        let session = sessionId ?? activeChatSessionId
-        let result = await performChatMutation(.clearConversation(session: session), success: "Chat messages cleared")
-        if result.succeeded { forgetSpoken(session, before: Date()) } else { systemToasts.push(error: statusText) }
-        return result
-    }
-
-    @discardableResult
-    func archiveActiveChat() async -> AppMutationResult {
-        let session = activeChatSessionId
-        let selection = chatSelectionGeneration
-        do {
-            guard case .result(.bool(let changed)) = try await chatAct(.archiveConversation(session: session)) else {
-                throw chatProtocolFailure("the archived conversation result.")
-            }
-            if changed, activeChatSessionId == session, chatSelectionGeneration == selection {
-                chatSelection.write { commitChatSessionSelection("") }
-                await newChatSession()
-                guard !activeChatSessionId.isEmpty else { return .failure(statusText) }
-            }
-            statusText = changed ? "Chat archived" : "This chat was already out of the active list; nothing changed"
-            return .success(statusText)
-        } catch {
-            setFailureStatus(error, action: "archive this chat")
-            return .failure(statusText)
+    func clearChatMessages(in session: String) {
+        let cutoff = Date(), held = hands[session].reserve()
+        inSendOrder(in: session) { [self] in
+            if await performChatMutation(.clearConversation(session: session), success: "Chat messages cleared") {
+                held?.went()
+                chatLastCounted[session] = nil
+                forgetSpoken(session, before: cutoff)
+            } else { held?.refused() }
         }
     }
 
-    func startActiveChatTurn(
-        _ text: String, attachments: [FaceAttachment] = [], expectedSessionId: String? = nil, awaitAdmission: Bool = false
-    ) async -> ChatTurnAcceptance {
-        await submitChat(text, attachments: attachments, session: activeChatSessionId,
-                         expectedSelection: expectedSessionId ?? activeChatSessionId, hideUserBubble: false, awaitAdmission: awaitAdmission)
+    func archiveChat(_ session: String) async throws {
+        guard case .result(.bool(let changed)) = try await checkedFaceAct(.archiveConversation(session: session)) else {
+            throw chatProtocolFailure("the archived conversation result.")
+        }
+        if changed, activeChatSessionId == session {
+            arrive(at: "")
+            startConversation()
+        }
+        statusText = changed ? "Chat archived" : "This chat was already out of the active list; nothing changed"
     }
 
     func startChatTurnForSession(
-        _ text: String, attachments: [FaceAttachment] = [], sessionId: String, messageID: String? = nil
+        _ text: String, attachments: [FaceAttachment] = [], sessionId: String
     ) async -> ChatTurnAcceptance {
-        await submitChat(text, attachments: attachments, session: sessionId, expectedSelection: nil, hideUserBubble: false,
-                         messageID: messageID)
-    }
-
-    private func submitChat(_ text: String, attachments: [FaceAttachment], session: String, expectedSelection: String?,
-                            hideUserBubble: Bool, awaitAdmission: Bool = false, messageID: String? = nil) async -> ChatTurnAcceptance {
         do {
-            if let held = attachments.first(where: \.isPreparing) {
-                if chatAttachmentFailures[held.id] != nil {
-                    throw WireFailure(code: "attachment_failed", message: held.name + " could not be attached, so nothing was sent. Remove it and send again.",
-                                      cause: nil, effects: .none)
-                }
-                throw WireFailure(code: "attachment_preparing", message: held.name + " is still being prepared, so nothing was sent. Send again once it is ready.",
-                                  cause: nil, effects: .none)
-            }
-            var options = FaceSendOptions(hideUserBubble: hideUserBubble)
-            if awaitAdmission { options.awaitsAdmission = true }
-            let request = SendRequest(session: session, text: text, attachments: attachments, expectedSelection: expectedSelection,
-                                      options: options, messageID: messageID)
-            let reply = try await chatAct(.send(request))
-            let acceptedSession = try acceptedConversation(reply)
-            guard acceptedSession == session, !acceptedSession.isEmpty else {
-                throw chatProtocolFailure("a send admission.")
-            }
-            return .accepted(sessionId: acceptedSession, turn: acceptedTurn(reply))
+            let opened = try await openedConversation(sessionId, by: chatPlaces[sessionId]?.opening)
+            let accepted = try await submitChat(text, attachments: attachments, session: opened)
+            return .accepted(sessionId: accepted.session, turn: accepted.turn)
         } catch {
             setFailureStatus(error, action: "send your message")
             return .rejected(message: error.localizedDescription)
         }
     }
 
+    func openedConversation(_ asked: String, by opening: Task<String, Error>?) async throws -> String {
+        guard let opening else { return asked }
+        do { return try await opening.value }
+        catch {
+            throw WireFailure(code: "conversation_not_open", message: "The conversation it was sent from didn’t open: " + error.localizedDescription,
+                              cause: nil, effects: .none)
+        }
+    }
+
+    func submitChat(_ text: String, attachments: [FaceAttachment], session: String, whileSelected: Bool = false,
+                    messageID: String? = nil, inHand: InHand? = nil,
+                    cardShown: String? = nil) async throws -> (session: String, turn: String?) {
+        if messageID == nil, let hold = attachmentHold(attachments) {
+            throw WireFailure(code: "attachment_not_ready", message: hold, cause: nil, effects: .none)
+        }
+        let options = FaceSendOptions(hideUserBubble: false)
+        let sending = attachments.map { file in
+            var value = file
+            if file.local != nil { value.local = .init(png: nil, items: nil) }
+            return value
+        }
+        let reply = try await checkedFaceAct(.send(SendRequest(session: session, text: text, attachments: sending,
+                                                        expectedSelection: whileSelected ? session : nil, options: options, messageID: messageID,
+                                                        inHand: inHand, cardShown: cardShown)))
+        let accepted = try acceptedConversation(reply)
+        guard accepted == session, !accepted.isEmpty else { throw chatProtocolFailure("a send admission.") }
+        return (accepted, acceptedTurn(reply))
+    }
+
     static let slashMutations: Set<ChatSlashCommandRoute> = [.help, .new, .model, .think, .fast, .persona, .remember, .note, .scratch]
 
-    func performSlashMutation(_ route: ChatSlashCommandRoute, argument: String, session: String, sent: String, editedAt: Date,
-                              toast: (String) -> Void) async {
-        clearChatDraftAfterSend(sent, sessionId: session, editedAt: editedAt)
-        var refusal: String?
-        do {
-            switch route {
-            case .help:
-                try await chatAct(.appendSlashHelp(session: session)).checkedAcknowledgement()
-            case .new:
-                _ = try await createFaceConversation()
-            case .model, .think, .fast:
-                toast(try await performSlashBrain(route, argument: argument, session: session))
-            case .persona:
-                guard !argument.isEmpty else { refusal = "Usage: /persona <name>"; break }
-                _ = try await chatAct(.setPreference(key: "chatPersona", value: .string(argument))).checkedCommit()
-                toast("Persona selected: " + argument)
-            case .remember, .note:
-                guard !argument.isEmpty else { refusal = "/" + route.rawValue + " requires some text"; break }
-                let act: FaceAct = route == .remember ? .remember(text: argument) : .commitNote(text: argument)
-                try await chatAct(act).checkedAcknowledgement()
-                toast(route == .remember ? "Memory saved" : "Note committed")
-            case .scratch:
-                let parts = argument.split(maxSplits: 1, whereSeparator: \.isWhitespace)
-                guard let key = parts.first, let value = parts.dropFirst().first else { refusal = "Usage: /scratch <key> <value>"; break }
-                let result = try await chatAct(.writeScratch(session: session, key: String(key), value: String(value))).checkedValue()
-                guard case .string(let text) = result else { throw chatProtocolFailure("the scratch writer's result.") }
-                toast(text)
-            default: throw chatProtocolFailure("a supported slash mutation.")
+    static func slashUsage(_ route: ChatSlashCommandRoute, argument: String) -> String? {
+        switch route {
+        case _ where !argument.isEmpty && ChatSlashCommandRegistry.all.contains(where: { $0.route == route && $0.placeholder.isEmpty }):
+            "/" + route.rawValue + " takes no arguments"
+        case .think where argument.isEmpty: "Usage: /think <level>"
+        case .fast where !["on", "off"].contains(argument.lowercased()): "Usage: /fast <on|off>"
+        case .remember where argument.isEmpty, .note where argument.isEmpty: "/" + route.rawValue + " requires some text"
+        case .scratch where argument.split(maxSplits: 1, whereSeparator: \.isWhitespace).count < 2: "Usage: /scratch <key> <value>"
+        default: nil
+        }
+    }
+
+    func performSlashMutation(_ route: ChatSlashCommandRoute, argument: String, session: String) async throws -> String? {
+        switch route {
+        case .help:
+            try await checkedFaceAct(.appendSlashHelp(session: session)).checkedAcknowledgement()
+            return nil
+        case .new:
+            startConversation()
+            return nil
+        case .model, .think, .fast: return try await performSlashBrain(route, argument: argument, session: session)
+        case .persona:
+            let name = argument.trimmingCharacters(in: .whitespacesAndNewlines)
+            let reply = try await checkedFaceAct(.setPreference(key: "chatPersona", value: .string(name)))
+            if name.isEmpty {
+                guard case .string(let text) = try reply.checkedValue() else { throw chatProtocolFailure("the available personas.") }
+                return text
             }
-        } catch { refusal = error.localizedDescription }
-        guard let refusal else { return }
-        let draft = composerDraft(for: session)
-        draft.edit(draft.text.isEmpty ? sent : sent + "\n" + draft.text)
-        toast(refusal)
+            _ = try reply.checkedCommit()
+            return "My persona is now " + name + " in all conversations."
+        case .remember, .note:
+            let act: FaceAct = route == .remember ? .remember(text: argument) : .commitNote(text: argument)
+            try await checkedFaceAct(act).checkedAcknowledgement()
+            return route == .remember ? "Memory saved" : "Note committed"
+        case .scratch:
+            let parts = argument.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+            let result = try await checkedFaceAct(.writeScratch(session: session, key: String(parts[0]), value: String(parts[1]))).checkedValue()
+            guard case .string(let text) = result else { throw chatProtocolFailure("the scratch writer's result.") }
+            return text
+        default: throw chatProtocolFailure("a supported slash mutation.")
+        }
     }
 
     private func acceptedTurn(_ reply: FaceActReply) -> String? {

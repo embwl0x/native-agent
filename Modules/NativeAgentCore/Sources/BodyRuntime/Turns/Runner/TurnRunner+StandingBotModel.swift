@@ -11,14 +11,14 @@ import DeskCore
 
 extension TurnRunner {
     func standingBotExecution(
-        _ bot: BotDefinition, choice: ProviderTurnChoice, progress: TurnEventSink?, run: String, deliverySurface: String,
+        _ bot: BotDefinition, choice: ProviderTurnChoice, progress: TurnEventSink?, run: String, answerID: String, deliverySurface: String,
         execution: ChatTurnExecution, schemas: [LLMToolSchema], offeredTools: Set<String>, codec: ToolCallCodec, providerNames: ProviderToolNameMap,
         windowTokens: Int, context: TurnContext, seed: ConversationPrefixSeeding.Seed,
         system: String, dispatcher: any ToolDispatchClient, cancelFlagPath: URL,
         turn: Turn, call: LLMCall, work: ChatTurnWork
     ) async -> BotTurnReply {
         func publish(_ text: String) async {
-            self.liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run, .delta(text))
+            self.liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run, answer: answerID, .delta(text))
             await progress?(.delta(text))
         }
         func decode(_ text: String, _ streamed: [LLMStreamToolCall], markupCalls: [ParsedToolCall]?) throws -> [ParsedToolCall] {
@@ -34,6 +34,9 @@ extension TurnRunner {
                 return named
             }
         }
+        var call = call
+        let attempts = ConversationWire()
+        call[ConversationWire.self] = attempts
         var messages = seed.messages
         var previousContext = context, previousSeed = seed
         var output = ""
@@ -45,41 +48,59 @@ extension TurnRunner {
         var report = BotJobReport(judges: work.botOptions.conditionSessionID == bot.sessionID,
                                   compares: !work.botOptions.lastObservation.isEmpty)
         var correctingReport = false
+        let document = context.settledMessage.flatMap { short in
+            seed.sentContext.userText.map { SettledDocuments.Document(runID: run, whole: $0, short: short) }
+        }
         do {
-            rounds: while true {
+            while true {
                 try Task.checkCancellation()
-                LocalToolImage.boundConversation(&messages)
+                var pictures = TurnPictures(messages, opening: previousContext.imageBlocks)
+                pictures.bound()
+                pictures.settle(into: &messages, seed: &previousSeed, wire: attempts, surface: "bot", sessionID: bot.sessionID, turn: turn)
+                previousContext.imageBlocks = previousSeed.context.imageBlocks
                 let records = execution.toolRecords
                 let additional = try ConversationPrefixSeeding.additionalMessages(in: messages, after: previousSeed)
-                let encoded = try codec.providerMessages(additional, records: records, schemas: schemas, turn: turn)
                 let heldWindow = previousContext.historyContextWindow
-                previousContext = try await fitSessionRequest(previousContext, codec: codec, additionalMessages: encoded, window: windowTokens,
-                    sessionId: bot.sessionID, surface: "bot", turn: turn)
-                let request = try ConversationPrefixSeeding.request(previousContext, codec: codec).appending(additional)
-                previousSeed = request.seed
+                let held = try await fitRound(previousContext, codec: codec, round: .init(additional: additional, records: records, warm: round.warm) {
+                    try codec.providerMessages($0, records: records)
+                }, window: windowTokens, sessionId: bot.sessionID, surface: "bot", turn: turn)
+                previousContext = held.context
+                previousSeed = held.request.seed
                 if previousContext.historyContextWindow != heldWindow {
                     call.prefixMeasurement?.set(ConversationPrefixSeeding.telemetry(previousSeed,
                         toolSchemaFingerprint: TurnEngine.toolSchemaFingerprint(schemas)))
                 }
                 let tools = codec.requestTools(providerNames.schemas)
-                let fitted = try await ModelRoundKernel.fitAndMeasure(request.messages, codec: codec, records: records,
+                let fitted = try await ModelRoundKernel.fitAndMeasure(
+                    TurnPictures(held.conversation, opening: previousContext.imageBlocks), prepared: held, codec: codec, records: records,
                     context: previousContext, system: system, tools: tools, window: windowTokens, root: dataRoot,
                     surface: "bot", session: bot.sessionID, owner: bot.sessionID, turn: turn, call: call)
-                messages = fitted.conversation
+                fitted.pictures.settle(into: &messages, seed: &previousSeed, wire: attempts, surface: "bot", sessionID: bot.sessionID, turn: turn)
+                previousContext.imageBlocks = previousSeed.context.imageBlocks
+                let hold = previousContext.historyReplaySpec?.hold
+                let sent: @Sendable () -> Void = { hold?.sent(sessionID: bot.sessionID, surface: "bot", turn: turn) }
                 round = ModelRoundKernel.Stream()
-                round.reasoningCharacters = fitted.reasoningCharacters
                 var calls: [LLMStreamToolCall] = []
                 var boundary: LLMToolBoundaryReason?
+                var separator = output.isEmpty ? "" : "\n\n"
                 do {
                     try await ModelRoundKernel.streamRound(llm: llm, messages: fitted.wire, system: system,
                         model: choice.model, schemas: providerNames.schemas, call: call.with(\.currentUserIndex, previousSeed.currentUserIndex)
-                            .with(\.sealedMessageCount, SessionHistoryMessages.sealedCount(previousSeed.context)),
+                            .with(\.sealedMessageCount, SessionHistoryMessages.sealedCount(previousSeed.context))
+                            .with(\.measured, (fitted.size.requestCharacters, fitted.size.pictureTokens))
+                            .with(\.lifetime.dispatched, sent),
                         codec: codec, round: round, stop: nil) { event, safe in
+                        if let document { turn[SettledDocuments.self]?.deliver(document) }
                         switch event {
-                        case .textDelta: if !reports, !safe.isEmpty { await publish(safe) }
+                        case .textDelta:
+                            if !reports, !safe.isEmpty {
+                                await publish(separator + safe)
+                                separator = ""
+                            }
                         case .toolCall(let call): calls.append(call)
                         case .toolBoundary(let reason): boundary = boundary ?? reason
-                        case .keepAlive, .callInput, .replyTextSettled: break
+                        case .reasoningRefused: messages = messages.map(\.withoutReasoning)
+                        case .keepAlive, .callInput, .replyTextSettled, .reasoning: break
                         }
                     }
                 } catch let draft as ModelRoundKernel.DraftLimit {
@@ -90,10 +111,16 @@ extension TurnRunner {
                     if !kept.isEmpty { output += (output.isEmpty ? "" : "\n\n") + kept }
                     TurnObservation.apply(.draftLimit(bytes: draft.received), kept: kept, to: &messages, surface: "bot", turn: turn)
                     continue
+                } catch where call.providerRecovery?.asksAgain == true {
+                    try Task.checkCancellation()
+                    let kept = reports ? "" : round.visiblePartial(codec)
+                    if !kept.isEmpty { output += (output.isEmpty ? "" : "\n\n") + kept }
+                    TurnObservation.apply(.boundary(.interrupted), kept: kept, to: &messages, surface: "bot", turn: turn)
+                    continue
                 }
                 let prose = round.visiblePartial(codec)
                 let tail = round.visibleTail(codec)
-                if !reports, !tail.isEmpty { await publish(tail) }
+                if !reports, !tail.isEmpty { await publish(separator + tail) }
                 let markup = boundary == nil && calls.isEmpty
                     ? try codec.nativeMarkupCalls(in: round.iterAccumulated, schemas: schemas, turn: turn) : nil
                 let violation = try boundary == nil
@@ -139,6 +166,7 @@ extension TurnRunner {
                     output += prose
                 }
                 let roundText = markup == nil ? round.iterAccumulated : prose
+                let thoughts = markup == nil ? round.spokenThoughts : round.spokenThoughts.opening
                 round.iterAccumulated = ""
                 if let boundary {
                     outcome.status = .failed
@@ -146,18 +174,30 @@ extension TurnRunner {
                     break
                 }
                 if decoded.isEmpty { break }
+                if !reports, !prose.isEmpty {
+                    let event = TurnStreamEvent.proseKept(output)
+                    liveTurns?.emit(sessionId: bot.sessionID, surface: deliverySurface, runId: run, answer: answerID, .progress(event))
+                    await progress?(event)
+                }
                 var blocks: [LLMContentBlock] = []
-                var images: [LLMContentBlock] = []
-                let imageRound = LocalToolImage.Round()
+                var images: [LLMContentBlock] = [], results: [JSONValue?] = []
+                let prepared = decoded.map { ParsedToolCall(id: $0.id,
+                    name: providerNames.providerName(forInternalName: $0.name) ?? $0.name, input: $0.input) }
+                let assistant = try ToolCallCodec.assistantMessage(prose: roundText, calls: prepared,
+                    pairedIDs: decoded.map(\.id), markerCodec: marker, thoughts: thoughts)
+                let imageRound = fitted.pictures.round(turn: turn, window: windowTokens, size: fitted.size)
+                imageRound.include(assistant)
                 var active = turn
                 let carries = HeldSends.Carries(turn: &active)
                 defer { carries.finish() }
+                active.replyChoices?.wrote(output)
                 for call in decoded {
                     try Task.checkCancellation()
                     let (record, block, pixels) = try await dispatchStandingBotCall(call, bot: bot, run: run, imageRound: imageRound,
                         providerNames: providerNames, dispatcher: dispatcher, execution: execution, progress: progress,
                         turn: active, work: work)
                     let result = record.result
+                    if call.input["actions"] == nil, case .toolResult(_, let body, _) = block { imageRound.include(textBytes: body.utf8.count) }
                     blocks.append(block)
                     images += pixels
                     if TurnEngine.dispatchCancelSignalled(cancelFlagPath) { throw CancellationError() }
@@ -169,19 +209,16 @@ extension TurnRunner {
                         outcome = BotTurnReply(reply: "", status: .waitingOnPerson)
                         break
                     }
-                    if !reports, let closing = TurnEngine.closingWords(for: decoded, result: result) {
-                        let delta = output.isEmpty || closing.isEmpty ? closing : "\n\n" + closing
-                        output += delta
-                        await publish(delta)
-                        break rounds
-                    }
+                    results.append(result)
                 }
                 if outcome.status != .completed { break }
-                let prepared = decoded.map { ParsedToolCall(id: $0.id,
-                    name: providerNames.providerName(forInternalName: $0.name) ?? $0.name, input: $0.input) }
-                messages += [try ToolCallCodec.assistantMessage(prose: [.text(roundText)], calls: prepared,
-                    pairedIDs: decoded.map(\.id), markerCodec: marker),
-                    LLMMessage(role: .user, content: blocks + images)]
+                if !reports, let closing = TurnEngine.closingWords(results) {
+                    let delta = output.isEmpty ? closing : "\n\n" + closing
+                    output += delta
+                    await publish(delta)
+                    break
+                }
+                messages += [assistant, LLMMessage(role: .user, content: blocks + images)]
             }
         } catch {
             let spent = error as? TurnTokenBudget.Spent

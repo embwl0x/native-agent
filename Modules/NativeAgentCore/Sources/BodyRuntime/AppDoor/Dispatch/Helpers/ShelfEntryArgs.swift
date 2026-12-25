@@ -4,8 +4,8 @@ import PersistenceCore
 // Blueprint: | `ShelfEntryArgs.swift` | Declared arguments for `ShelfEntryArgs` |
 
 struct ShelfEntryArgs: StandingBotArgs {
-    static let idField = DoorFieldDescriptor("id", ToolSchema.nullable(ToolSchema.strSchema("Exact shelf entry UUID; omit to read the latest reply for a named bot.")), required: false)
-    static let botIDField = DoorFieldDescriptor("bot_id", ToolSchema.nullable(ToolSchema.strSchema("Bot name or UUID when selecting its latest reply; with id, the expected bot UUID.")), required: false)
+    static let idField = DoorFieldDescriptor("id", ThingArgument.nullable(ThingArgument.schema(BotReply.self, "The exact reply; omit to read the named bot's latest.")), required: false)
+    static let botIDField = DoorFieldDescriptor("bot_id", ThingArgument.nullable(ThingArgument.schema(BotEntry.self, "The bot, or its name, when selecting its latest reply; with id, the expected bot.")), required: false)
     static let markReadField = DoorFieldDescriptor("mark_read", ToolSchema.nullable(ToolSchema.boolSchema("Mark the returned entry read. Default true; false reads without acknowledgement.")), required: false)
     static let saveToField = DoorFieldDescriptor("save_to", ToolSchema.nullable(ToolSchema.strSchema("""
         Folder to save the reply's attached files into, as Save does on the Helpers shelf. Each file keeps its own name; a file already \
@@ -20,8 +20,8 @@ struct ShelfEntryArgs: StandingBotArgs {
 
     init(door: inout DoorObjectDecoder) throws(DoorDecodeError) {
         _ = door.omit { _, value in value == .string("") }
-        id = try door.string(Self.idField)
-        botID = try door.string(Self.botIDField)
+        id = try door.thingID(Self.idField)
+        botID = try door.thingID(Self.botIDField)
         markRead = try door.bool(Self.markReadField)
         saveTo = try door.string(Self.saveToField)
     }

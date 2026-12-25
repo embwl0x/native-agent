@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `DoctorChecks.swift` | Run storage first and identity after transcript integrity, preserving inventory order across concurrent checks |
+// Blueprint: | `DoctorChecks.swift` | Run storage first, then the others together, preserving inventory order across concurrent checks |
 
 public protocol DoctorCheck: Sendable {
     var id: String { get }
@@ -65,22 +65,16 @@ public actor DoctorChecks: Sendable {
         let fresh = onlyTurnEvidence || freshMeasurement
         var sequentialResults: [(Int, CheckResult)] = []
         var concurrentChecks: [(Int, any DoctorCheck)] = []
-        var integrity: (Int, ChatMessagesIntegrityCheck)?
-        var identity: (Int, SessionIdentityCheck)?
         for (index, check) in checks.enumerated() {
             if onlyTurnEvidence && !(check is any TurnEvidenceDoctorCheck) { continue }
             if check is StorageCheck {
                 sequentialResults.append((index, await check.run()))
             } else {
-                if integrity == nil, let logs = check as? ChatMessagesIntegrityCheck { integrity = (index, logs) }
-                if identity == nil, let sessions = check as? SessionIdentityCheck { identity = (index, sessions) }
                 concurrentChecks.append((index, check))
             }
         }
         let ordered = await withTaskGroup(of: (Int, CheckResult).self) { group in
-            let paired = integrity != nil && identity != nil && integrity?.1.root == identity?.1.root
             for (index, check) in concurrentChecks {
-                if paired && (index == integrity?.0 || index == identity?.0) { continue }
                 group.addTask {
                     if fresh, let turn = check as? any TurnEvidenceDoctorCheck {
                         return (index, await turn.run(fresh: true))
@@ -90,11 +84,6 @@ public actor DoctorChecks: Sendable {
             }
             var collected = sequentialResults
             collected.reserveCapacity(checks.count)
-            if paired, let (logsIndex, logs) = integrity, let (sessionsIndex, sessions) = identity {
-                let scan = await logs.scan()
-                collected.append((logsIndex, scan.result))
-                collected.append((sessionsIndex, await sessions.run(checked: scan.checked, paired: true)))
-            }
             for await item in group { collected.append(item) }
             return collected
         }

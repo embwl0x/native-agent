@@ -8,21 +8,20 @@ import PersistenceCore
 // Blueprint: | `HomeFace.swift` | Home packet for `native-home`: named owner facts, thoughts, owed, attention and gaps |
 
 package enum HomeFace {
-    struct ExperiencesChanged: BodySignal {}
-
-    @concurrent static func door(dataRoot: URL) async throws -> PartFace {
+    @concurrent static func door(dataRoot: URL) async throws -> (face: PartFace, readingSources: [String: [String]]) {
         guard let snapshot = await NativeAgentEngine.forRoot(dataRoot).pages.refresh(page: "home") else {
             throw PartCallError(code: "home_unattached", message: "Home's page owner has not attached. Open NativeAgent before reading Home.")
         }
         guard snapshot.status == .ready, let face = snapshot.face else {
             throw snapshot.error ?? PartCallError(code: "home_unavailable", message: "Home returned no readable face.")
         }
-        return PartFace(title: face.title, line: face.line, sections: (snapshot.levers ?? []) + face.sections, opened: face.opened)
+        return (PartFace(title: face.title, line: face.line, sections: (snapshot.levers ?? []) + face.sections, opened: face.opened), snapshot.readingSources)
     }
 
     private static func observe(center: NotificationCenter, changed: @escaping @Sendable () -> Void)
         -> [NotificationCenter.ObservationToken] {
         [
+            center.addObserver(for: OwnWork.Changed.self) { _ in changed() },
             center.addObserver(for: AgentWorkspaceScreenPreview.DidChange.self) { _ in changed() },
             center.addObserver(for: BrowserConnectionMirror.DidChange.self) { _ in changed() },
             center.addObserver(for: SurfaceLayoutLive.DidChange.self) { _ in changed() },
@@ -51,10 +50,7 @@ package enum HomeFace {
                 AgentMemo.shared.holdWorld(dataRoot)
                 defer { AgentMemo.shared.releaseWorld(dataRoot) }
                 AgentScreen.observeHome(workspace: workspace, dataRoot)
-                for await _ in await ExperienceStore.at(dataRoot).changes() {
-                    guard !Task.isCancelled else { return }
-                    NotificationCenter.default.post(HomeFace.ExperiencesChanged())
-                }
+                await ScopedWaiter().park()
             }
         }
 
@@ -83,14 +79,12 @@ package enum HomeFace {
 
     private actor Projection {
         private var components: [String: Component] = [:]
-        private var repairRows: [String: RepairRow] = [:]
 
         func read(workspace: WorkspaceOperation, dataRoot: URL, layout: SurfaceLayoutAvailability, attention: JSONValue) async -> PartFaces.Packet {
-            let free = await MyQueueReady.freeState(dataRoot: dataRoot, at: Date())
             let now = Date()
             let world = AgentScreen.retainedWorld(workspace: workspace, dataRoot, now: now)
-            return HomeFace.packet(world, dataRoot: dataRoot, layout: layout, attention: attention, now: now, free: free,
-                                   components: &components, repairRows: &repairRows)
+            return HomeFace.packet(world, dataRoot: dataRoot, layout: layout, attention: attention, now: now,
+                                   components: &components)
         }
     }
 
@@ -103,11 +97,6 @@ package enum HomeFace {
         let facts: JSONValue
         let keys: RowKeys
 
-    }
-
-    struct RepairRow {
-        let source: Experience
-        let facts: JSONValue
     }
 
     private static func component(_ id: String, from names: [String], world: AgentWorld, components: inout [String: Component],
@@ -146,21 +135,18 @@ package enum HomeFace {
     static func fact(_ fields: [String: JSONValue?]) -> JSONValue { .object(fields.compactMapValues { $0 }) }
     static func text(_ value: String?) -> JSONValue? { value.map(JSONValue.string) }
 
+    private static let faultReadings = Fault.Owner.allCases.map(\.reading)
     private static let sources: [String: [String]] = [
-        "mind": ["thoughts", "owed to me"], "notable": ["profile", "mail preview"], "changed": [], "waits": ["desk", "asks", "owed"],
-        "queue": ["desk", "queue evidence", "owed to me", "reviews", "people", "contacts", "owed"],
-        "working": ["work"], "people": ["contacts", "people", "health", "delegations", "found"],
+        "mind": ["thoughts", "owed to me"], "notable": ["profile", "mail preview"], "changed": [], "waits": ["waiting"] + faultReadings,
+        "queue": ["desk", "queue evidence", "owed to me", "reviews", "people", "contacts"] + faultReadings,
+        "working": ["work"], "people": ["contacts", "people", "health", "found"],
         "helpers": ["bots", "running helpers"], "senses": ["senses"],
         "elsewhere": ["elsewhere", "contacts"], "places": ["desk", "work"], "mac": ["windows"],
     ]
 
     private static func packet(_ world: AgentWorld, dataRoot: URL, layout: SurfaceLayoutAvailability, attention: JSONValue,
-                               now: Date, free: (deadline: Date, idle: Bool), components: inout [String: Component],
-                               repairRows: inout [String: RepairRow]) -> PartFaces.Packet {
+                               now: Date, components: inout [String: Component]) -> PartFaces.Packet {
         var keys = RowKeys()
-        let repairs = world.repairs.filter(RepairOwed.isOwed)
-        let repairIDs = Set(repairs.map(\.id))
-        repairRows = repairRows.filter { repairIDs.contains($0.key) }
         let person = world.profile?.userName.trimmedNonEmpty.map { AgentScreen.clip($0, 40) } ?? "the user"
         let order = layout.contentNames("home", profile: SurfaceLayoutStore.profile)
         let mailPreview = AgentReadBadges.shared.latest("mail.previews", dataRoot: dataRoot)
@@ -200,20 +186,18 @@ package enum HomeFace {
             })
         }
         var facts: [String: JSONValue] = [
-            "person": .string(person), "order": .array(order.map(JSONValue.string)), "attention": attention,
+            "person": .string(person), "order": .array(order.map(JSONValue.string)), "attention": .object((attention.objectValue ?? [:]).filter { $0.key != "stoodOn" }),
             "mail": mail, "working": working, "gaps": .object(gaps),
         ]
-        facts["thoughts"] = .array(thoughts(world, keys: &keys))
+        facts["hand"] = hand(world, dataRoot: dataRoot, now: now, keys: &keys)
+        facts["thoughts"] = .array(thoughts(world, stoodOn: attention.objectValue?["stoodOn"]?.arrayValue ?? [], keys: &keys))
         facts["owed"] = component("owed", from: ["owed to me"], world: world, components: &components, keys: &keys,
             content: .experiences([world.owedToMe])) { _ in owed(world) }
         facts["agent"] = world.profile.map { JSONValue.string(AgentScreen.clip($0.name, 40)) } ?? .null
         facts["layoutFailure"] = text(layout.failure?.localizedDescription) ?? .null
-        let personRepairs = Self.repairs(repairs, person: true, keys: &keys, cache: &repairRows)
-        facts["waits"] = .array(waits(world, keys: &keys) + personRepairs)
-        let steps = queue(world, now: now, free: free, keys: &keys)
-        let agentRepairs = Self.repairs(repairs, person: false, keys: &keys, cache: &repairRows)
-        facts["queue"] = .array(steps + agentRepairs)
-        facts["people"] = component("people", from: ["contacts", "people", "health", "delegations", "found"], world: world,
+        facts["waits"] = .array(waits(world, keys: &keys) + faults(world, forUser: true, keys: &keys))
+        facts["queue"] = .array(queue(world, dataRoot: dataRoot, now: now, keys: &keys) + faults(world, forUser: false, keys: &keys))
+        facts["people"] = component("people", from: ["contacts", "people", "health", "found"], world: world,
             components: &components, keys: &keys) { keys in .array(people(world, keys: &keys)) }
         facts["helpers"] = component("helpers", from: ["bots", "running helpers"], world: world, components: &components, keys: &keys) { keys in
             .array(helpers(world, keys: &keys))
@@ -233,7 +217,8 @@ package enum HomeFace {
         facts["places"] = .array(places(world, dataRoot: dataRoot, layout: layout, mailBadge: mailAllowed ? mailBadge : nil, keys: &keys))
         facts["mac"] = .array(mac(world, now: now, keys: &keys))
         facts["keys"] = .object(keys.all)
-        return PartFaces.Packet(facts: .object(facts), epoch: UInt64(now.timeIntervalSince1970 * 1000), levers: levers(world, now: now, dataRoot: dataRoot))
+        return PartFaces.Packet(facts: .object(facts), epoch: UInt64(now.timeIntervalSince1970 * 1000), levers: levers(world, now: now, dataRoot: dataRoot),
+                                readingSources: readingSources(world))
     }
 
     static func clock(_ date: Date) -> String { date.formatted(.iso8601) }

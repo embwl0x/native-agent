@@ -1,15 +1,15 @@
 import Foundation
 import NativeAgentCore
-// Blueprint: | `NativeAgentEngine+NotificationActions.swift` | `NativeAgentEngine.handleNotificationAction`; Authenticated native response admission |
+import NativeAgentShared
+import SenseCore
+// Blueprint: | `NativeAgentEngine+NotificationActions.swift` | `NativeAgentEngine.handleNotificationAction`; Authenticated native response admission: a banner's Approve or Decline decides only the request it showed, by the fingerprint made with its words (`ShownRequest`), and one without a fingerprint is opened to read |
 
 extension NativeAgentEngine {
     @MainActor
     public func handleNotificationAction(
         _ response: NativeAgentNotificationActions.Response,
         showApprovals: () -> Void,
-        openConversation: (String) async -> Void,
-        resolveApproval: (String, String) async -> String?,
-        startChatTurn: (String, String) async -> String?
+        resolveApproval: (ShownRequest, String) async -> String?
     ) async throws {
         switch (response.category, response.action) {
         case (NativeAgentNotificationActions.approvalCategory, NativeAgentNotificationActions.approve), (NativeAgentNotificationActions.approvalCategory,
@@ -22,38 +22,15 @@ extension NativeAgentEngine {
                   record.status == "pending" else {
                 throw actionError("This approval is no longer pending.")
             }
+            guard let digest = response.route[BridgeMessage.shownRequestKey] else {
+                throw actionError("This notification doesn't say exactly what it showed, so nothing was decided. Read the request here, then decide.")
+            }
             guard ApprovalChatCards.canResolve(record) else {
                 throw actionError(ApprovalChatCards.unavailableText)
             }
-            if let failure = await resolveApproval(id, response.action == NativeAgentNotificationActions.approve ? "approved" : "denied") {
+            let decision = response.action == NativeAgentNotificationActions.approve ? "approved" : "denied"
+            if let failure = await resolveApproval(ShownRequest(id: id, digest: digest), decision) {
                 throw actionError(failure)
-            }
-        case (NativeAgentNotificationActions.messageCategory, NativeAgentNotificationActions.reply):
-            guard let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !text.isEmpty else {
-                throw actionError("Chat is not ready or the reply is empty. Open NativeAgent to reply.")
-            }
-            let sessionID: String
-            let turnText: String
-            if response.newConversation {
-                sessionID = try await self.transcripts.create(title: "Notification reply").id
-                turnText = """
-                I'm replying to this notification:
-                \(response.title)
-                \(response.body)
-
-                My reply: \(text)
-                """
-            } else if let id = response.sessionID,
-                  NativeAgentChatSessionID.normalizedPathComponent(id) == id {
-                sessionID = id
-                turnText = text
-            } else {
-                throw actionError("The notification has no valid conversation.")
-            }
-            await openConversation(sessionID)
-            if let message = await startChatTurn(turnText, sessionID) {
-                throw actionError(message)
             }
         default:
             return

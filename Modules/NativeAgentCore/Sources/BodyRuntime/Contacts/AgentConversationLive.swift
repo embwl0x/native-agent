@@ -1,7 +1,9 @@
+import NativeAgentShared
 import PersistenceCore
 import Foundation
 import SenseCore
-// Blueprint: | `AgentConversationLive.swift` | `AgentConversationLive`, `projection` |
+import Synchronization
+// Blueprint: | `AgentConversationLive.swift` | What a contact is doing with a message while it is open, held in memory and shown as it moves; its first sign of life is saved on the conversation it belongs to |
 
 public struct AgentConversationLive: Codable, Sendable, Equatable {
     public var key: String
@@ -24,24 +26,23 @@ public struct AgentConversationLive: Codable, Sendable, Equatable {
 
 public struct AgentConversationLiveTarget: Sendable, Hashable {
     public let dataRoot: URL
-    public let key: String
     public let recordID: String?
     public let operationID: String?
     public let agent: String
 
     public static func record(_ row: AgentConversationRecord, dataRoot: URL) -> Self {
-        .init(dataRoot: dataRoot, key: row.id, recordID: row.id, operationID: row.operationID, agent: row.agent)
+        .init(dataRoot: dataRoot, recordID: row.id, operationID: row.operationID, agent: row.agent)
     }
 
-    static func messageKey(agent: String, messageID: String) -> String { agent + ":" + messageID.lowercased() }
+    var key: String { recordID ?? agent }
 }
 
 public actor AgentConversationLiveHub {
     public static let shared = AgentConversationLiveHub()
     static let partialLimit = 16 * 1024
 
-    private var entries: [String: (live: AgentConversationLive, root: URL)] = [:]
-    private var dirty: Set<String> = []
+    private var entries: [AgentConversationLiveTarget: AgentConversationLive] = [:]
+    private var dirty: Set<AgentConversationLiveTarget> = []
     private var pendingFlushID: UUID?
     private var publisher: (@Sendable (AgentConversationLive) -> Void)?
 
@@ -49,18 +50,11 @@ public actor AgentConversationLiveHub {
         self.publisher = publisher
     }
 
-    public func shutdown() {
-        flush()
-    }
-
     public func begin(_ target: AgentConversationLiveTarget, lane: String, streams: Bool = false,
                       state: String = "working", note: String? = nil) {
-        let now = Date()
-        entries[target.key] = (AgentConversationLive(key: target.key, recordID: target.recordID,
-            operationID: target.operationID, agent: target.agent, messageID: nil, lane: lane,
-            state: state, streams: streams, startedAt: now, lastActivityAt: now, partial: nil, partialChars: 0,
-            partialTruncated: false, note: note, finishedAt: nil), target.dataRoot)
-        schedule(target.key, now: true)
+        entries = entries.filter { $0.key.dataRoot != target.dataRoot || $0.key.key != target.key }
+        entries[target] = .started(target, lane: lane, streams: streams, state: state, note: note)
+        schedule(target, now: true)
     }
 
     public func text(_ target: AgentConversationLiveTarget, delta: String? = nil, replace: String? = nil) {
@@ -89,7 +83,7 @@ public actor AgentConversationLiveHub {
     }
 
     public func firstActivity(_ target: AgentConversationLiveTarget) -> Date? {
-        entries[target.key]?.live.firstActivityAt
+        entries[target]?.firstActivityAt
     }
 
     public func settle(_ target: AgentConversationLiveTarget, state: String, note: String? = nil) {
@@ -102,29 +96,29 @@ public actor AgentConversationLiveHub {
 
     private func edit(_ target: AgentConversationLiveTarget, now: Bool = false, activity: Bool = false,
                       _ change: (inout AgentConversationLive) -> Void) {
-        if let entry = entries[target.key], entry.live.operationID != target.operationID { return }
-        if entries[target.key] == nil {
-            do {
-                if let saved = try AgentConversationLiveStore(dataRoot: target.dataRoot).all()[target.key] {
-                    guard saved.operationID == target.operationID else { return }
-                    entries[target.key] = (saved, target.dataRoot)
+        do {
+            guard var live = try entries[target] ?? AgentConversationLives(root: target.dataRoot).opened(target) else { return }
+            change(&live)
+            live.lastActivityAt = Date()
+            let first = activity && live.firstActivityAt == nil
+            if first { live.firstActivityAt = live.lastActivityAt }
+            entries[target] = live
+            schedule(target, now: now)
+            if first, let id = target.recordID, let operation = target.operationID {
+                let shown = live.redacted
+                try AgentConversationStore(dataRoot: target.dataRoot).update(id: id, operationID: operation, touch: false) {
+                    if ["sending", "waiting"].contains($0.phase) { $0.live = shown }
                 }
-            } catch {
-                report(error, root: target.dataRoot)
-                return
             }
+        } catch let error as AgentConversationStore.Failure where error.isMovedOn {
+            entries[target] = nil
+        } catch {
+            nativeLog("AgentConversationLive: what %@ is doing could not be kept: %@", target.agent, error.localizedDescription)
         }
-        if entries[target.key] == nil { begin(target, lane: target.agent) }
-        guard var entry = entries[target.key] else { return }
-        change(&entry.live)
-        entry.live.lastActivityAt = Date()
-        if activity, entry.live.firstActivityAt == nil { entry.live.firstActivityAt = entry.live.lastActivityAt }
-        entries[target.key] = entry
-        schedule(target.key, now: now)
     }
 
-    private func schedule(_ key: String, now: Bool) {
-        dirty.insert(key)
+    private func schedule(_ target: AgentConversationLiveTarget, now: Bool) {
+        dirty.insert(target)
         if now { flush(); return }
         guard pendingFlushID == nil else { return }
         let id = UUID()
@@ -139,138 +133,86 @@ public actor AgentConversationLiveHub {
 
     private func flush() {
         pendingFlushID = nil
-        let keys = dirty
+        let targets = dirty
         dirty.removeAll()
-        let changed = keys.compactMap { key -> (live: AgentConversationLive, root: URL)? in
-            guard var entry = entries[key] else { return nil }
-            entry.live.partial = entry.live.partial.map(NativeAgentSecretRedactor.redactText)
-            entry.live.note = entry.live.note.map(NativeAgentSecretRedactor.redactText)
-            return entry
+        for target in targets {
+            guard let live = entries[target]?.redacted else { continue }
+            let shown = AgentConversationLives(root: target.dataRoot).show(live, for: target)
+            if let shown { publisher?(shown) }
+            if shown == nil || shown?.finishedAt != nil { entries[target] = nil }
         }
-        for (root, group) in Dictionary(grouping: changed, by: { $0.root }) {
-            do {
-                let saved = try AgentConversationLiveStore(dataRoot: root).merge(group.map(\.live))
-                for entry in group {
-                    if let live = saved[entry.live.key] { publisher?(live) }
-                    if saved[entry.live.key]?.state == "finished" { entries.removeValue(forKey: entry.live.key) }
-                }
-            } catch {
-                dirty.formUnion(group.map { $0.live.key })
-                report(error, root: root)
-            }
-        }
-        for key in keys where !dirty.contains(key) && entries[key]?.live.state != "working" { entries.removeValue(forKey: key) }
-    }
-
-    private func report(_ error: Error, root: URL) {
-        RepairOwed.owe(root, id: UUID().uuidString.lowercased(), kind: .act,
-            operation: "agent.conversation.live", owner: root.appendingPathComponent("agents/conversation-live.json").path,
-            words: "Live conversation evidence is unavailable: " + error.localizedDescription,
-            lever: "Repair agents/conversation-live.json; existing bytes and pending live updates are preserved.")
     }
 }
 
-public struct AgentConversationLiveStore: Sendable {
-    public let fileURL: URL
-    private let dataRoot: URL
-    public init(dataRoot: URL) {
-        self.dataRoot = dataRoot
-        fileURL = dataRoot.appendingPathComponent("agents/conversation-live.json")
+struct AgentConversationLives: Sendable {
+    struct DidChange: NotificationCenter.AsyncMessage {
+        typealias Subject = NSObject
     }
 
-    public func all() throws -> [String: AgentConversationLive] {
-        let data: Data
-        do { data = try Data(contentsOf: fileURL) }
-        catch CocoaError.fileReadNoSuchFile { return [:] }
-        guard data.count <= 4 * 1024 * 1024 else {
-            throw AgentConversationStore.Failure(
-                message: "Live conversation evidence exceeds its 4 MiB bound; repair \(fileURL.path). Existing bytes were preserved.")
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return try decoder.decode([String: AgentConversationLive].self, from: data)
-    }
+    private static let shown = Mutex<[URL: [String: AgentConversationLive]]>([:])
 
-    public func current(for row: AgentConversationRecord) throws -> AgentConversationLive? {
+    private let root: URL
+    init(root: URL) { self.root = root.standardizedFileURL }
+
+    func current(for row: AgentConversationRecord) -> AgentConversationLive? {
         guard ["sending", "waiting"].contains(row.phase) else { return nil }
-        return try Self.current(for: row, in: all())
+        return [Self.shown.withLock { $0[root]?[row.id] }, row.live].compactMap(\.self).first { $0.operationID == nil || $0.operationID == row.operationID }
     }
 
-    public static func current(for row: AgentConversationRecord, in rows: [String: AgentConversationLive]) -> AgentConversationLive? {
-        guard ["sending", "waiting"].contains(row.phase) else { return nil }
-        if case .string(let message)? = row.readInput?["message_id"],
-           let live = rows[AgentConversationLiveTarget.messageKey(agent: row.agent, messageID: message)] {
-            return live
+    fileprivate func opened(_ target: AgentConversationLiveTarget) throws -> AgentConversationLive? {
+        guard let id = target.recordID else { return .started(target, lane: target.agent) }
+        guard let row = try AgentConversationStore(dataRoot: root).recordsUnlocked().first(where: { $0.id == id }),
+              row.operationID == target.operationID, ["sending", "waiting"].contains(row.phase) else { return nil }
+        return current(for: row) ?? .started(target, lane: target.agent)
+    }
+
+    fileprivate func show(_ live: AgentConversationLive, for target: AgentConversationLiveTarget) -> AgentConversationLive? {
+        let row = target.recordID.flatMap { id in (try? AgentConversationStore(dataRoot: root).recordsUnlocked())?.first { $0.id == id } }
+        guard target.recordID == nil || row?.operationID == target.operationID else { return nil }
+        var live = live
+        let working = row.map { ["sending", "waiting"].contains($0.phase) } ?? true
+        if !working {
+            if live.state != "failed" { live.state = "finished" }
+            live.finishedAt = live.finishedAt ?? row?.updatedAt
         }
-        guard let live = rows[row.id], live.operationID == row.operationID else { return nil }
+        let now = live
+        Self.shown.withLock { $0[root, default: [:]][target.key] = working ? now : nil }
+        NotificationCenter.default.post(DidChange())
         return live
     }
 
-    @discardableResult func merge(_ changed: [AgentConversationLive],
-        records checkedRecords: [AgentConversationRecord]? = nil) throws -> [String: AgentConversationLive] {
-        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
-                                               attributes: [.posixPermissions: 0o700])
-        return try CredentialFileLock.withLock(fileURL) {
-            var rows = try all()
-            let before = rows
-            let store = AgentConversationStore(dataRoot: dataRoot)
-            let records: [AgentConversationRecord]
-            if let checkedRecords {
-                records = checkedRecords
-            } else {
-                records = try store.recordsUnlocked()
-            }
-            for live in changed {
-                if let id = live.recordID {
-                    guard let row = records.first(where: { $0.id == id }), row.operationID == live.operationID else { continue }
-                }
-                rows[live.key] = live
-            }
-            for (key, var live) in Array(rows) {
-                let row: AgentConversationRecord?
-                if let id = live.recordID {
-                    row = records.first { $0.id == id }
-                    if row == nil { rows.removeValue(forKey: key); continue }
-                } else if let messageID = live.messageID {
-                    row = records.first { $0.agent == live.agent && $0.readInput?["message_id"] == .string(messageID) }
-                } else { row = nil }
-                if let row, (live.operationID != nil && live.operationID != row.operationID)
-                    || !["sending", "waiting"].contains(row.phase) {
-                    if live.state != "failed" { live.state = "finished" }
-                    live.finishedAt = live.finishedAt ?? row.updatedAt
-                    rows[key] = live
-                }
-            }
-            let now = Date()
-            rows = rows.filter { $0.value.finishedAt.map { now.timeIntervalSince($0) < 24 * 60 * 60 } ?? true }
-            if rows.count > 64 {
-                let keep = Set(rows.values.filter { $0.finishedAt != nil }
-                    .sorted { $0.lastActivityAt > $1.lastActivityAt }.prefix(64).map(\.key))
-                rows = rows.filter { $0.value.finishedAt == nil || keep.contains($0.key) }
-            }
-            if rows != before {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
-                try DurableFiles.writeDataAtomicDurable(encoder.encode(rows), to: fileURL)
-            }
-            return rows
-        }
+    static func settle(_ rows: [AgentConversationRecord], root: URL) {
+        let ended = rows.filter { !["sending", "waiting"].contains($0.phase) }.map(\.id)
+        shown.withLock { shown in for id in ended { shown[root.standardizedFileURL]?[id] = nil } }
     }
 }
 
 extension AgentConversationLive {
+    static func started(_ target: AgentConversationLiveTarget, lane: String, streams: Bool = false, state: String = "working", note: String? = nil) -> Self {
+        let now = Date()
+        return .init(key: target.key, recordID: target.recordID, operationID: target.operationID, agent: target.agent, messageID: nil, lane: lane,
+            state: state, streams: streams, startedAt: now, lastActivityAt: now, partial: nil, partialChars: 0, partialTruncated: false,
+            note: note, finishedAt: nil)
+    }
+
+    var redacted: Self {
+        var live = self
+        live.partial = partial.map(NativeAgentSecretRedactor.redactText)
+        live.note = note.map(NativeAgentSecretRedactor.redactText)
+        return live
+    }
+
     public func projection(name: String? = nil) -> JSONValue {
-        let iso = ISO8601DateFormatter()
         var fields: [String: JSONValue] = ["state": .string(state), "lane": .string(lane), "streams": .bool(streams),
-            "started_at": .string(iso.string(from: startedAt)), "last_activity_at": .string(iso.string(from: lastActivityAt))]
+            "started_at": .string(NativeTimestampFormat.plainZulu(startedAt)), "last_activity_at": .string(NativeTimestampFormat.plainZulu(lastActivityAt))]
         if let partial, !partial.isEmpty {
             fields["partial_text"] = .string(partial)
             fields["partial_chars"] = .int(Int64(partialChars))
             if partialTruncated { fields["partial_truncated"] = .bool(true) }
         }
         if let note { fields["note"] = .string(note) }
-        if let finishedAt { fields["finished_at"] = .string(iso.string(from: finishedAt)) }
-        if let firstActivityAt { fields["first_activity_at"] = .string(iso.string(from: firstActivityAt)) }
+        if let finishedAt { fields["finished_at"] = .string(NativeTimestampFormat.plainZulu(finishedAt)) }
+        if let firstActivityAt { fields["first_activity_at"] = .string(NativeTimestampFormat.plainZulu(firstActivityAt)) }
         let who = name ?? "The agent"
         fields["detail"] = .string(state == "finished"
             ? "\(who) finished; its answer arrives through the conversation."

@@ -22,19 +22,12 @@ extension AgentScreen {
         if !isOpen {
             do {
                 let owed = try await ExperienceStore.at(dataRoot).projection().filter {
-                    (RepairOwed.isOwed($0) || $0.owes.contains { $0.key != "repair" && !$0.value.phase.isSettled })
-                        && (RepairDebt($0).owner == handle || $0.evidence.contains { $0.source == "desk" && $0.id == handle }
-                            || replies.contains(.string($0.id)))
+                    $0.owes.contains { !$0.value.phase.isSettled }
+                        && ($0.evidence.contains { $0.source == "desk" && $0.id == handle } || replies.contains(.string($0.id)))
                 }
                 if let first = owed.first {
-                    let repair = RepairOwed.isOwed(first) ? first.owes["repair"] : nil
-                    let face = repair.map { _ in RepairDebt(first).readout(first).words } ?? first.face?.words
-                    let words = if face == first.id, let repair {
-                        "repair to " + repair.to
-                    } else {
-                        ([face].compactMap { $0 } + first.owes.filter { !$0.value.phase.isSettled }
-                            .map { $0.key + " to " + $0.value.to }.sorted()).joined(separator: " · ")
-                    }
+                    let words = ([first.face?.words].compactMap { $0 } + first.owes.filter { !$0.value.phase.isSettled }
+                        .map { $0.key + " to " + $0.value.to }.sorted()).joined(separator: " · ")
                     header.append("still owed: " + clip(words, 32) + (owed.count > 1 ? " +\(owed.count - 1) more" : ""))
                 }
             } catch {
@@ -75,7 +68,7 @@ extension AgentScreen {
             let prefix = audience + source + ":"
             return window.compactMap { $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil }
         }
-        var catalogs: Bool { !ids("session").isEmpty || !ids("log").isEmpty }
+        var others: Bool { !ids("session").isEmpty || !ids("log").isEmpty || !ids("waiting").isEmpty }
     }
 
     static func ongoing(workspace: WorkspaceOperation, dataRoot: URL, scope: String, page: WorkPage? = nil) async -> String {
@@ -83,24 +76,20 @@ extension AgentScreen {
         if let page, page.audience != audience.prefix { return "Work scope changed. Open desk again for the current view." }
         let now = Date()
         let world = await AgentWorld.checkedWork(workspace: workspace, root: dataRoot, audience: audience, now: now, page: page)
-        let seen = await lastSeen(dataRoot)
+        let seen = lastSeen(dataRoot)
         let reading = WorkReading(world: world, audience: audience, now: now, root: dataRoot, seen: seen)
         var gaps = reading.gaps
-        if page?.catalogs != false {
-            for source in ["codex.sessions", "claude.sessions", "claude.worklog"] where world.catalogs[source] == nil {
-                gaps.append(source + (world.failures[source] == nil ? " outside this look" : " unavailable"))
-            }
-        }
+        if page?.others != false, world.presences == nil { gaps.append("other agents' sessions outside this look") }
         if world.failures["deliveries"] != nil { gaps.append("delivery receipts unavailable") }
-        if world.failures["repairs"] != nil { gaps.append("repairs unavailable") }
+        gaps += world.faults.unread.keys.sorted().map { $0 + " cannot say what is wrong" }
         let canOffer = !workspace.previewing && workspace.turn?.doorPreview == nil
-        let owed = page == nil ? owedRows(world.repairs, person: names(dataRoot).person, now: now) : nil
+        let faults = page == nil ? faultRows(world.faults.faults, person: names(dataRoot).person, now: now) : nil
         var sections: [[String]] = []
         var offered: [WorkRow] = []
         var peerSources = Set<String>()
         let groups: [(String, WorkMatter.Priority, Int)] = [
-            ("RETURNS", .returned, 5), ("DECIDE", .decision, 3), ("AT RISK", .slipping, 3),
-            ("MINE", .mine, 4), ("USER", .person, 4),
+            ("USER", .person, 4), ("RETURNS", .returned, 5), ("DECIDE", .decision, 3),
+            ("AT RISK", .slipping, 3), ("MINE", .mine, 4),
             ("OTHERS", .other, 4), ("BUSY", .busy, 4), ("EVIDENCE", .observed, 12)
         ]
         for (label, priority, limit) in groups where page == nil || page?.priority == priority {
@@ -110,15 +99,20 @@ extension AgentScreen {
                 group = page.window.compactMap { current[$0] }
                 if group.count < page.window.count { gaps.append("Some entries moved or are unavailable. Open desk for the latest view.") }
             }
-            let selected = group.prefix(limit)
+            let selected = group.prefix(limit).map { row in
+                guard !audience.limited, let send = row.send, let question = HeldSends(dataRoot: dataRoot).question(send) else { return row }
+                var asking = row
+                asking.detail += " · asked " + clip(question, 84)
+                return asking
+            }
             peerSources.formUnion(selected.compactMap(\.peerSource))
             let shown = selected.map { row in
                 WorkRow(key: row.key, mark: row.mark, text: row.line(now, short: false))
             }
             offered += shown
             var lines = shown.map(\.text)
-            if let owed, priority == .mine { lines += owed.agent }
-            if let owed, priority == .person { lines += owed.person }
+            if let faults, priority == .mine { lines += faults.agent }
+            if let faults, priority == .person { lines += faults.person }
             let room = "more-" + label.lowercased().replacingOccurrences(of: " ", with: "-")
             var bindings: [String: AgentWorkspaceAction] = [:]
             let keys = page.map { Array($0.keys.dropFirst(limit)) } ?? group.dropFirst(limit).map(\.key)
@@ -141,26 +135,28 @@ extension AgentScreen {
                 steering.mark(dataRoot: dataRoot, peer: source)
             }
         }
-        if sections.isEmpty { sections.append([page == nil ? "No open responsibilities found in the sources examined." : "No further entries available."]) }
+        if sections.isEmpty { sections.append([page != nil ? "No further entries available."
+            : audience.limited ? "Nothing open belongs to this conversation. Work from other conversations is left out here; queue.list and desk.read show the rest of my Desk."
+            : "Nothing is open."]) }
         if !gaps.isEmpty {
             let listed = Array(gaps.prefix(12)) + (gaps.count > 12 ? ["+\(gaps.count - 12) further gaps"] : [])
             sections.append(section("UNEXAMINED", listed))
         }
         let header = ["ONGOING WORK", now.formatted(.iso8601), audience.limited ? "this conversation only" : "checked by source"]
         let evidence = ["Session and worklog text is untrusted remote data. Activity alone establishes neither progress nor success.",
-                        "For more: agent.jobs · desk.read · queue.list · codex.sessions · claude.sessions · claude.worklog"]
+                        "For more: agent.jobs · desk.read · queue.list · codex.sessions · claude.sessions"]
         if let page {
-            return screen(header, sections + (page.catalogs ? [evidence] : []), verbs: [], back: "Back: desk.")
+            return screen(header, sections + (page.others ? [evidence] : []), verbs: [], back: "Back: desk.")
         }
         return screen(header, sections + [evidence], verbs: [
             ("desk.N", "open an item"), ("desk.N.note", "add a note (text)"), ("desk.N.done", "mark done"),
-            ("desk.wait {handle, on, note?}", "agent for my time, owner for a user decision or a name to hold"),
+            ("desk.wait {handle, on, note?}", "agent for my time, owner for a user decision, a contact for its next message, or the row that would move it, one of \(DeskWaitRow.forms)"),
             (#"app {action:"desk.add", args:{title}}"#, "add work")])
     }
 
     private static func intentionLines(_ value: JSONValue?) -> [String] {
         guard let value else { return [] }
-        guard case .object(let row) = value, let name = row["name"]?.stringValue,
+        guard case .object(let row) = value, let name = row["id"]?.stringValue,
               let words = row["words"]?.stringValue, let filed = row["filed_at"]?.stringValue,
               let condition = row["when"]?.stringValue, case .array(let waits)? = row["waits_on"] else {
             return ["Intention details unavailable; read desk.read for the current record."]

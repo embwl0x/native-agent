@@ -1,64 +1,123 @@
-import Foundation
-import SwiftUI
 import NativeAgentShared
-import UIKit
+import SwiftUI
 import UserNotifications
-// Blueprint: | `ContentView.swift` | Phone shell, primary navigation (the tab bar in the text ink, its selected tab read by glass and weight; the Table's count of what waits on the user in the one accent) and pending notification destinations |
+// Blueprint: | `ContentView.swift` | The phone's shell: the conversation as the whole screen with its drawer, both standing side by side with the opened thing on a wide one, and the app's own upkeep while it is on screen |
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
-    private let phoneRequests = PhoneRequests.shared
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Environment(ChatStore.self) private var chatStore
     @Environment(PairingStore.self) private var pairingStore
     @Environment(PairedMacClient.self) private var bridgeClient
-    @Environment(VoiceInputController.self) private var voiceInput
     @Environment(VoiceOutputController.self) private var voiceOutput
-    private let talk = TalkModeController.shared
+    @AppStorage(NativeAgentAppearance.storageKey) private var appearance = NativeAgentAppearance.system.rawValue
+    @State private var hasOpenedInitialScreen = false
+    private let room = PhoneRoom.shared
+    private let voiceLine = VoiceLine.shared
     private let sync = iCloudSyncEngine.shared
 
-    @State private var inboxStore = InboxStore()
-
-    @State private var selection = ContentView.surface(forScreen: ContentView.initialScreen) ?? .chat
-    @State private var notificationOpenRefreshTask: Task<Void, Never>? = nil
-    @State private var activityNavigationTarget: ActivitySection?
-    @State private var activityCardID: String?
-    @Environment(\.openURL) private var openURL
-    @State private var notifiedSessionID: String?
-    @State private var opensMemories = ["memory", "memories"].contains(ContentView.initialScreen)
-    @State private var opensToday = ["activity", "approvals", "inbox", "today"].contains(ContentView.initialScreen)
-    @State private var opensAdvanced = ContentView.opensAdvanced(forScreen: ContentView.initialScreen)
-    @State private var advancedDestination: AdvancedView.Destination? = ContentView.initialScreen == "diagnostics" ? .diagnostics : nil
-    @State private var agentDestination: AdvancedView.Destination?
-
-    init() { Self.inkTabBadges() }
-
-    private var foregroundGroup: NAMobileSnapshotGroup {
-        switch selection {
-        case .chat: .chat
-        case .desk: opensToday ? .activity : .desk
-        case .agent, .control, .diagnostics: .advanced
-        }
-    }
-
-    private var activityBadgeCount: Int? {
+    private var waitingCount: Int? {
         guard let overview = sync.workOverview, overview.unavailable.isEmpty else { return nil }
         return overview.needsYouCount
     }
 
-    private var isOpeningNotification: Bool {
-        notificationOpenRefreshTask != nil || NativeAgentNotificationLaunchIntent.isPending
+    private static var initialScreen: String? {
+        let args = ProcessInfo.processInfo.arguments
+        guard let index = args.firstIndex(of: "-initialTab"), args.indices.contains(index + 1) else { return nil }
+        return args[index + 1].lowercased()
     }
 
-    private static var initialScreen: String {
-        let args = ProcessInfo.processInfo.arguments
-        guard let index = args.firstIndex(of: "-initialTab"), args.indices.contains(index + 1) else { return "" }
-        return args[index + 1].lowercased()
+    var body: some View {
+        upkeep
+            .onChange(of: pairingStore.iCloudPairingSecret) { _, _ in
+                voiceLine.leave("The pairing with your Mac changed before these words were sent.")
+            }
+            .task { await PhoneRequests.shared.resume() }
+            .task {
+                guard !hasOpenedInitialScreen else { return }
+                hasOpenedInitialScreen = true
+                if let screen = Self.initialScreen { room.open(screen: screen) }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                guard phase == .active else { return }
+                room.settle()
+                openSharedChatIfNeeded()
+                Task { await PhoneRequests.shared.resume() }
+            }
+    }
+
+    private var upkeep: some View {
+        screen
+            .onAppear {
+                room.dress = dress
+                openSharedChatIfNeeded()
+            }
+            .onChange(of: room.group, initial: true) { _, group in
+                sync.foregroundSnapshotGroup = group
+                if group == .advanced { Task { await sync.refreshSnapshotGroup(.advanced) } }
+            }
+            .onChange(of: sync.approvals) { _, _ in
+                Task { await pruneActivityNotifications() }
+            }
+            .onChange(of: waitingCount, initial: true) { _, count in
+                if let count { sync.showBadge(count) }
+            }
+            .onChange(of: sync.inboxItems) { _, _ in
+                Task { await pruneActivityNotifications() }
+            }
+            .task {
+                guard PhoneDestinations.shared.pending == nil else { return }
+                await sync.refreshActivitySnapshot()
+                await pruneActivityNotifications()
+            }
+    }
+
+    private var screen: some View {
+        HStack(spacing: 0) {
+            if room.showsDrawerColumn {
+                PhoneDrawer().frame(width: PhoneRoom.columnWidth).transition(.move(edge: .leading))
+                hairline
+            }
+            PhoneDrawerSlide { ChatView() }
+            if room.isWide, let thing = room.front {
+                hairline
+                PhoneThingView(thing: thing)
+                    .id(thing.id)
+                    .frame(width: max(380, (room.width - (room.showsDrawerColumn ? PhoneRoom.columnWidth : 0)) * 0.52))
+                    .transition(.move(edge: .trailing))
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { room.width = $0 }
+        .onChange(of: sizeClass, initial: true) { _, size in room.becomes(wide: size == .regular) }
+        .tint(AlivePalette.text)
+        .environment(\.symbolVariants, .none)
+        .environment(\.faceRouter, room.router)
+        .phoneFront(nil)
+        .environment(\.layoutDirection, TranscriptDirection.layout)
+    }
+
+    private var hairline: some View {
+        Rectangle().fill(AlivePalette.hairline).frame(width: NativeAgentMobileTheme.Layout.hairline).ignoresSafeArea()
+            .accessibilityHidden(true)
+    }
+
+    private var dress: (AnyView) -> AnyView {
+        { [appearance = $appearance, pairingStore = self.pairingStore, bridgeClient = self.bridgeClient, chatStore = self.chatStore,
+           voiceOutput = self.voiceOutput] view in
+            AnyView(PhoneDressed(appearance: appearance, content: view)
+                .environment(pairingStore)
+                .environment(bridgeClient)
+                .environment(chatStore)
+                .environment(voiceOutput)
+                .environment(\.symbolVariants, .none)
+                .environment(\.faceRouter, PhoneRoom.shared.router))
+        }
     }
 
     private func openSharedChatIfNeeded() {
         Task {
             do {
-                if try await Task.detached(priority: .utility) { try !SharedChatInbox.pendingFiles().isEmpty }.value { selection = .chat }
+                if try await Task.detached(priority: .utility) { try !SharedChatInbox.pendingFiles().isEmpty }.value { room.converse() }
             } catch {
                 chatStore.errorBanner = PhoneNoticeCauses.shared.noted(
                     "I couldn't check for items shared to me from other apps. Diagnostics on this iPhone has the cause.",
@@ -67,272 +126,14 @@ struct ContentView: View {
         }
     }
 
-    var body: some View {
-        tabContent
-            .fullScreenCover(isPresented: Binding(get: { talk.isPresented }, set: { if !$0 { talk.end() } })) {
-                TalkModeView(talk: talk)
-            }
-            .onAppear { consumePendingTalk() }
-            .onMessage(MobileTalkRoute.Requested.self) { _ in consumePendingTalk() }
-            .onChange(of: chatStore.isSwitchingSession) { _, switching in if !switching { consumePendingTalk() } }
-            .onChange(of: pairingStore.iCloudPairingSecret) { _, _ in
-                talk.end(reason: "Talk ended because the Mac pairing changed.")
-            }
-            .onChange(of: sync.voicePreference) { _, preference in
-                if preference?.quiet == true { voiceOutput.stop(); talk.quietPreferenceChanged() }
-            }
-            .sheet(item: Binding(get: { phoneRequests.presented }, set: { _ in })) { request in
-                PhoneRequestSheet(request: request)
-                    .id(request.id)
-            }
-            .task { await phoneRequests.resume() }
-            .onChange(of: foregroundGroup, initial: true) { _, group in
-                sync.foregroundSnapshotGroup = group
-            }
-            .onChange(of: selection) { _, surface in
-                if surface == .agent {
-                    Task { await sync.refreshSnapshotGroup(.advanced) }
-                }
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active {
-                    consumePendingTalk()
-                    Task { await phoneRequests.resume() }
-                }
-            }
-            .alert("Phone request", isPresented: Binding(
-                get: { phoneRequests.errorMessage != nil },
-                set: { if !$0 { phoneRequests.errorMessage = nil } }
-            )) { Button("OK") { phoneRequests.errorMessage = nil } }
-            message: { Text(phoneRequests.errorMessage ?? "") }
-    }
-
-    private func consumePendingTalk() {
-        guard scenePhase == .active, !chatStore.isSwitchingSession, MobileTalkRoute.consume() else { return }
-        selection = .chat
-        voiceInput.cancel(); voiceOutput.stop()
-        let model = sync.surfaceModels["ios"]
-        let controls = ChatRuntimeControls(model: model?.model ?? "", reasoningEffort: model?.reasoningEffort ?? "high",
-            serviceTier: model?.serviceTier ?? "default",
-            fileAccess: ChatRuntimeControlPresentation.normalizedFileAccessID(UserDefaults.standard.string(forKey: "chatFileAccess") ?? "auto"),
-            providerId: model?.providerID ?? "")
-        talk.begin(client: bridgeClient, controls: controls)
-    }
-
-    private func followFaceLink(_ link: String) -> String? {
-        guard let target = FaceLink(link) else { return "This row has no destination on iPhone." }
-        switch target {
-        case .chat(let session):
-            notifiedSessionID = session
-            selection = .chat
-        case .approval:
-            activityNavigationTarget = .inbox
-            showToday()
-        case .card(let id):
-            activityCardID = id
-            showToday()
-        case .url(let url):
-            openURL(url)
-        case .page("today", let item?):
-            guard let section = item == "approvals" ? .inbox : ActivitySection(rawValue: item) else {
-                return "This queue opens on your Mac."
-            }
-            activityNavigationTarget = section
-            showToday()
-        case .page("today", nil):
-            showToday()
-        case .page("desk", _):
-            selection = .desk
-            opensToday = false
-        case .page("memory_proposals", _):
-            opensMemories = true
-            selection = .agent
-        case .page(let page, let item):
-            if item == nil, let surface = ShellSurface.named(page, agentName: sync.displayName(fallback: "Agent")) {
-                selection = surface == .diagnostics ? .control : surface
-                if surface == .control || surface == .diagnostics {
-                    advancedDestination = surface == .diagnostics ? .diagnostics : nil
-                    opensAdvanced = surface == .diagnostics
-                }
-                if surface == .agent { opensMemories = true }
-                if surface == .desk { opensToday = false }
-                return nil
-            }
-            return (sync.faces[page]?.face?.title ?? QuietToolPage.page(named: page)?.title ?? page) + " opens on your Mac."
-        case .dream:
-            return "This opens on your Mac."
-        }
-        return nil
-    }
-
-    private func showToday() {
-        selection = .desk
-        opensToday = true
-    }
-
-    private var tabContent: some View {
-        let agentName = sync.displayName(fallback: "Agent")
-        return TabView(selection: $selection) {
-            ChatView(notifiedSessionID: $notifiedSessionID)
-                .tabItem {
-                    Label(ShellSurface.chat.title(agentName: agentName, simple: true), systemImage: ShellSurface.chat.firstPage.systemImage)
-                    .environment(\.symbolVariants, .none)
-                }
-                .tag(ShellSurface.chat)
-
-            NavigationStack {
-                MobileFacePage(page: "desk", style: .root, openToday: showToday)
-                    .navigationDestination(isPresented: $opensToday) {
-                        ActivityView(navigationTarget: $activityNavigationTarget, cardTarget: $activityCardID)
-                    }
-            }
-            .environment(inboxStore)
-            .macSyncErrorBanner()
-            .tabItem {
-                Label(ShellSurface.desk.title(agentName: agentName, simple: true), systemImage: "rectangle.3.group")
-                    .environment(\.symbolVariants, .none)
-            }
-            .badge(activityBadgeCount.flatMap { $0 > 0 ? String($0) : nil })
-            .tag(ShellSurface.desk)
-
-            NavigationStack { AdvancedView(isAgent: true, opensMemories: $opensMemories, localDestination: $agentDestination) }
-                .macSyncErrorBanner()
-                .tabItem {
-                    Label(ShellSurface.agent.title(agentName: agentName), systemImage: "person.crop.circle")
-                    .environment(\.symbolVariants, .none)
-                }
-                .tag(ShellSurface.agent)
-
-            NavigationStack {
-                SettingsViewFull(presentation: .root, showAdvanced: {
-                    advancedDestination = nil
-                    opensAdvanced = true
-                })
-                    .navigationDestination(isPresented: $opensAdvanced) {
-                        AdvancedView(localDestination: $advancedDestination)
-                            .task { await sync.refreshSnapshotGroup(.advanced) }
-                    }
-            }
-                .macSyncErrorBanner()
-                .tabItem {
-                    Label(ShellSurface.control.title(agentName: agentName), systemImage: "gearshape")
-                    .environment(\.symbolVariants, .none)
-                }
-                .tag(ShellSurface.control)
-        }
-        .tint(AlivePalette.text)
-        .environment(\.symbolVariants, .none)
-        .environment(\.faceRouter, FaceRouter(follow: followFaceLink))
-        .onAppear {
-            openSharedChatIfNeeded()
-            if MobileQuickAskRoute.isPending { selection = .chat }
-        }
-        .onMessage(MobileQuickAskRoute.Requested.self) { _ in
-            selection = .chat
-        }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                openSharedChatIfNeeded()
-                if MobileQuickAskRoute.isPending { selection = .chat }
-            }
-        }
-        .overlay(alignment: .top) {
-            iOSSystemToastBar(center: SystemToastCenter.shared)
-        }
-        .onAppear {
-            consumePendingNotificationOpenIfNeeded()
-        }
-        .onMessage(NativeAgentNotificationLaunchIntent.Staged.self) { _ in
-            consumePendingNotificationOpenIfNeeded()
-        }
-        .onChange(of: sync.approvals) { _, _ in
-            Task {
-                await pruneActivityNotifications()
-            }
-        }
-        .onChange(of: activityBadgeCount, initial: true) { _, count in
-            Task {
-                do { try await UNUserNotificationCenter.current().setBadgeCount(count ?? 0) }
-                catch { NSLog("[Activity] badge update failed: %@", error.localizedDescription) }
-            }
-        }
-        .onChange(of: sync.inboxItems) { _, _ in
-            inboxStore.applySyncedInboxFromSnapshot()
-            Task {
-                await pruneActivityNotifications()
-            }
-        }
-        .task {
-            guard !isOpeningNotification else { return }
-            await sync.refreshActivitySnapshot()
-            await pruneActivityNotifications()
-        }
-        .onDisappear {
-            notificationOpenRefreshTask?.cancel()
-            notificationOpenRefreshTask = nil
-        }
-    }
-
-    private static func inkTabBadges() {
-        let item = UITabBarItem.appearance()
-        item.badgeColor = UIColor(AlivePalette.needsYouFill)
-        for state in [UIControl.State.normal, .selected] {
-            item.setBadgeTextAttributes([.foregroundColor: UIColor(AlivePalette.onNeedsYou)], for: state)
-        }
-    }
-
-    @MainActor
-    private func consumePendingNotificationOpenIfNeeded() {
-        if let destination = NativeAgentNotificationLaunchIntent.consume() {
-            openActivityFromNotification(destination)
-        }
-    }
-
-    private static func opensAdvanced(forScreen screen: String) -> Bool {
-        ["more", "advanced", "mac_integration", "macintegration", "mac-integration", "diagnostics"].contains(screen)
-    }
-
-    private static func surface(forScreen screen: String) -> ShellSurface? {
-        switch screen {
-        case "memories", "memory", "skills": .agent
-        case "settings", "more", "advanced", "mac_integration", "macintegration", "mac-integration", "diagnostics": .control
-        case "activity", "approvals", "inbox", "today": .desk
-        default: ShellSurface.named(screen)
-        }
-    }
-
-    @MainActor
-    private func openActivityFromNotification(_ destination: NativeAgentNotificationLaunchIntent) {
-        let screen = destination.screen.lowercased()
-        let target = Self.surface(forScreen: screen) ?? .desk
-        if ["memory", "memories"].contains(screen) { opensMemories = true }
-        if target == .control {
-            advancedDestination = screen == "diagnostics" ? .diagnostics : nil
-            opensAdvanced = Self.opensAdvanced(forScreen: screen)
-        }
-        notifiedSessionID = destination.sessionID
-        if target == .desk {
-            activityNavigationTarget = ActivityScreenPresentation.activityDestination(for: screen)
-            opensToday = screen != "desk" && screen != "table"
-        }
-        selection = target
-
-        notificationOpenRefreshTask?.cancel()
-        notificationOpenRefreshTask = Task { @MainActor in
-            await iCloudBridge.shared.drainDeviceTransport()
-            if !Task.isCancelled { notificationOpenRefreshTask = nil }
-        }
-    }
-
-    @MainActor
     private func pruneActivityNotifications() async {
-        guard !Task.isCancelled, !isOpeningNotification,
+        guard !Task.isCancelled, PhoneDestinations.shared.pending == nil,
               sync.inboxSnapshotLoaded || sync.approvalsSnapshotLoaded else { return }
         let center = UNUserNotificationCenter.current()
         let delivered = await center.deliveredNotifications()
-        guard !Task.isCancelled, !isOpeningNotification else { return }
+        guard !Task.isCancelled, PhoneDestinations.shared.pending == nil else { return }
         let idsToRemove = NativeAgentActivityNotificationCleaner.notificationIDsToRemove(
-            inboxItems: sync.inboxSnapshotLoaded ? inboxStore.items : [],
+            inboxItems: sync.inboxSnapshotLoaded ? sync.inboxItems : [],
             approvals: sync.approvalsSnapshotLoaded ? sync.approvals : [],
             deliveredNotifications: delivered
         )
@@ -342,57 +143,11 @@ struct ContentView: View {
     }
 }
 
-enum NativeAgentActivityNotificationCleaner {
-    static func notificationIDsToRemove(
-        inboxItems: [InboxItemRecord],
-        approvals: [ApprovalRequest],
-        deliveredNotifications: [UNNotification]
-    ) -> [String] {
-        let resolvedItems = Set(inboxItems.filter { ["read", "archived", "dismissed"].contains($0.status) }.map(\.id))
-        let resolvedApprovals = Set(approvals.filter { [.approved, .denied, .expired].contains($0.outcome) }.map(\.id))
-        var removeIDs: [String] = []
+private struct PhoneDressed: View {
+    @Binding var appearance: String
+    let content: AnyView
 
-        for notification in deliveredNotifications {
-            let info = normalizedNativeAgentInfo(notification.request.content.userInfo)
-            guard isNativeAgentActivityNotification(info) else { continue }
-
-            if let approvalID = infoString("approvalId", in: info), !approvalID.isEmpty {
-                if resolvedApprovals.contains(approvalID) {
-                    removeIDs.append(notification.request.identifier)
-                }
-                continue
-            }
-
-            if let itemID = infoString("itemId", in: info), !itemID.isEmpty {
-                if let session = infoString("sessionId", in: info), !session.isEmpty { continue }
-                if resolvedItems.contains(itemID) {
-                    removeIDs.append(notification.request.identifier)
-                }
-            }
-        }
-
-        return removeIDs
-    }
-
-    private static func normalizedNativeAgentInfo(_ userInfo: [AnyHashable: Any]) -> [AnyHashable: Any] {
-        if let nested = userInfo["nativeagent"] as? [AnyHashable: Any] {
-            return nested
-        }
-        if let nested = userInfo["nativeagent"] as? [String: Any] {
-            return Dictionary(uniqueKeysWithValues: nested.map { (AnyHashable($0.key), $0.value) })
-        }
-        return userInfo
-    }
-
-    private static func isNativeAgentActivityNotification(_ info: [AnyHashable: Any]) -> Bool {
-        if infoString("screen", in: info) == "activity" { return true }
-        return infoString("itemId", in: info) != nil || infoString("approvalId", in: info) != nil
-    }
-
-    private static func infoString(_ key: String, in info: [AnyHashable: Any]) -> String? {
-        if let value = info[AnyHashable(key)] {
-            return String(describing: value)
-        }
-        return nil
+    var body: some View {
+        content.preferredColorScheme(NativeAgentAppearance.resolved(appearance).colorScheme)
     }
 }

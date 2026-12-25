@@ -133,7 +133,7 @@ enum UpdateController {
         case .skip: action = .skip
         @unknown default:
             Task { @MainActor in
-                appModel.setFailureStatus(PartCallError(code: "update_choice_invalid", message: "Sparkle returned an unknown update choice."),
+                appModel.setFailureStatus(PartCallError(code: "update_choice_invalid", message: "I couldn’t read your update choice."),
                     action: "update software")
             }
             return
@@ -152,14 +152,14 @@ enum UpdateController {
     @concurrent private static func hostBundle() async throws -> Bundle {
         let url = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         guard url.pathExtension == "app", let bundle = Bundle(url: url) else {
-            throw PartCallError(code: "update_host_bundle_missing", message: "The NativeAgent body bundle is unavailable.")
+            throw PartCallError(code: "update_host_bundle_missing", message: "I couldn’t find the app to update.")
         }
         return bundle
     }
 
     @concurrent private static func decode<T: NSObject & NSSecureCoding & Sendable>(_ type: T.Type, data: Data) async throws -> T {
         guard let value = try NSKeyedUnarchiver.unarchivedObject(ofClass: type, from: data) else {
-            throw PartCallError(code: "update_payload_invalid", message: "The body's Sparkle presentation could not be decoded.")
+            throw PartCallError(code: "update_payload_invalid", message: "I couldn’t read the update details.")
         }
         return value
     }

@@ -6,7 +6,7 @@ import PersistenceCore
 import NativeAgentShared
 // Blueprint: | `AbilityStore+Catalog.swift` | Checked inventory shared by part calls and redacted accounting projections |
 extension AbilityStore {
-    typealias Catalog = (files: [File], retained: [Slot: [String: File]], states: [String: JSONValue])
+    package typealias Catalog = (files: [File], retained: [Slot: [String: File]], states: [String: JSONValue])
     typealias RecordProjection = (file: File, fields: [String: JSONValue], paths: [URL])
     typealias Registry = (rows: [RecordProjection], paths: [URL])
     package struct CatalogSnapshot: Sendable {
@@ -14,8 +14,10 @@ extension AbilityStore {
         var source: FileSnapshot { files.value }
         package var isClean: Bool { source.inventory.damaged.isEmpty }
         let accounting: Accounting
-        let accountingRevision: String
-        var catalog: Catalog { (source.selected, source.retained, accounting.rows) }
+        let accountingPlace: UInt64
+        package var place: [UInt64] { [files.place, accountingPlace] }
+        package var isSettled: Bool { source.hasCheckedSources }
+        package var catalog: Catalog { (source.selected, source.retained, accounting.rows) }
 
         package func filesRevisionKeys() throws -> [String] {
             try source.revisionKeys.read { try files.revision.map { try $0.key() } }
@@ -36,24 +38,18 @@ extension AbilityStore {
 
         package func sensePresentationRecords(registry: FileSenseRegistry, abilities: AbilityStore) throws -> [SenseRecord] {
             let accounting = try abilities.accountingSnapshot()
-            return try registry.presentationRecords(CatalogSnapshot(files: files, accounting: accounting.value, accountingRevision: accounting.revision))
+            return try registry.presentationRecords(CatalogSnapshot(files: files, accounting: accounting.value, accountingPlace: accounting.place))
         }
     }
     package func withCatalog<Value>(_ body: (CatalogSnapshot) throws -> Value) throws -> Value {
-        while true {
-            try Task.checkCancellation()
-            let files = try fileSnapshot()
-            let value = Result {
-                let accounting = try accountingSnapshot()
-                return try body(CatalogSnapshot(files: files, accounting: accounting.value, accountingRevision: accounting.revision))
-            }
-            if try folderRevision() == files.revision { return try value.get() }
+        try readSettled { files in
+            let accounting = try accountingSnapshot()
+            return try body(CatalogSnapshot(files: files, accounting: accounting.value, accountingPlace: accounting.place))
         }
     }
-    package func publishCatalogProjection(revision: [String], snapshot: CatalogSnapshot? = nil, _ publish: () -> Void) throws {
+    package func publishCatalogProjection(revision: [String], _ publish: () -> Void) throws {
         try Self.withLock {
             guard try self.revision() == revision else { return }
-            if let snapshot, (try? stateRevision()) != snapshot.accountingRevision { return }
             publish()
         }
     }
@@ -66,7 +62,7 @@ extension AbilityStore {
         let file = try snapshot.source.file(id: id, slot: .current, in: self)
         guard let file, let trial = snapshot.accounting.rows[id]?.objectValue?["trial"] else { return (file, nil, nil) }
         guard let version = trial.objectValue?["version"]?.stringValue, !version.isEmpty else {
-            return (file, nil, "The retained trial has no readable version in abilities/state.json.")
+            return (file, nil, "The retained trial has no readable version in \(Self.runsPath).")
         }
         guard version == file.bodyDigest else {
             return (file, nil, "The retained trial belongs to a different turn-program version.")
@@ -80,27 +76,22 @@ extension AbilityStore {
         try selectedPartSnapshot(id).map { ($0.row, $0.file, $0.revision) }
     }
     package func selectedPartSnapshot(_ id: String) throws -> SelectedPart? {
-        while true {
-            try Task.checkCancellation()
-            let files = try fileSnapshot()
-            let result = Result { try selectedPart(id, in: files) }
-            switch result {
-            case .success(let value): return value
-            case .failure(let error):
-                if try folderRevision() == files.revision { throw error }
-            }
-        }
+        try readSettled { try selectedPart(id, in: $0) }
     }
-    private func selectedPart(_ id: String, in files: Stamped<[EntryStamp], FileSnapshot>) throws -> SelectedPart? {
-        let source = files.value
+    private func partRecord(_ id: String, in source: FileSnapshot) throws -> (record: RecordProjection, current: File?)? {
         if let damage = source.inventory.damaged.first(where: { $0.id == id && $0.slot == .current }) { throw damage.failure }
         guard let projection = source.partRows[id] else { return nil }
         let current = try source.file(id: id, slot: .current, in: self)
         guard let file = current ?? source.retained[.next]?[id] else { return nil }
         let part = try projection.read { try projectedRecord(file, source: source, kind: .part) }
         try checkPaths(part.paths)
+        guard part.fields["id"] == .string(id) else { return nil }
+        return (part, current)
+    }
+    private func selectedPart(_ id: String, in files: Stamped<[EntryStamp], FileSnapshot>) throws -> SelectedPart? {
+        let source = files.value
+        guard let (part, current) = try partRecord(id, in: source) else { return nil }
         var row = part.fields
-        guard row["id"] == .string(id) else { return nil }
         if let name = row["name"], name.stringValue == nil {
             row["name"] = .string("\(id) (name unavailable)")
             row["status"] = .string("unavailable")
@@ -128,12 +119,25 @@ extension AbilityStore {
         if record.fields["runs"] != nil, snapshot.accounting.rows[record.file.id]?.objectValue?["runs"] == nil {
             _ = try overlay(nil, on: record.fields, file: record.file, previous: snapshot.source.retained[.previous]?[record.file.id])
         }
-        return try Parts.readRow(.object(record.fields))
+        return try Parts.readRow(record.fields)
     }
-    package func partCallRows() throws -> [[String: JSONValue]] {
+    package func partCallRows(named name: String? = nil) throws -> [[String: JSONValue]] {
         try withCatalog { snapshot in
-            try checkedRecords(snapshot, kind: .part).map { try checkedHeader($0, in: snapshot) }
+            if let name, let (record, _) = try partRecord(name, in: snapshot.source) {
+                return [try checkedHeader(record, in: snapshot)]
+            }
+            return try checkedRecords(snapshot, kind: .part).map { try checkedHeader($0, in: snapshot) }
         }
+    }
+    package func reading(_ name: String, in snapshot: CatalogSnapshot) throws -> [String: JSONValue]? {
+        let records = try checkedRecords(snapshot, kind: nil)
+        guard let record = Parts.match(name, in: records, fields: { $0.fields }) else { return nil }
+        return try reading(record, in: snapshot, stats: snapshot.accounting.redactedRows())
+    }
+    private func reading(_ record: RecordProjection, in snapshot: CatalogSnapshot, stats: [String: JSONValue]) throws -> [String: JSONValue] {
+        let fields = try overlay(stats[record.file.id], on: record.fields, file: record.file,
+            previous: snapshot.source.retained[.previous]?[record.file.id])
+        return try Parts.readRow(fields)
     }
     package func listing(offset: Int, limit: Int) throws -> (rows: [[String: JSONValue]], page: Range<Int>) {
         try withCatalog { snapshot in
@@ -145,20 +149,20 @@ extension AbilityStore {
                 if !page.contains(index), record.file.kind != .sense {
                     return try checkedHeader(record, in: snapshot)
                 }
-                let fields = try overlay(stats[record.file.id], on: record.fields, file: record.file,
-                    previous: snapshot.source.retained[.previous]?[record.file.id])
-                return try Parts.readRow(.object(fields))
+                return try reading(record, in: snapshot, stats: stats)
             }
             return (rows, page)
         }
     }
     package func registry(_ snapshot: CatalogSnapshot, kind: Kind?) throws -> JSONValue {
-        let records = try checkedRecords(snapshot, kind: kind)
+        .array(try records(kind: kind, snapshot: snapshot).map(JSONValue.object))
+    }
+    func records(kind: Kind?, snapshot: CatalogSnapshot?) throws -> [[String: JSONValue]] {
+        guard let snapshot else { return try withCatalog { try records(kind: kind, snapshot: $0) } }
         let stats = try snapshot.accounting.redactedRows()
-        return .array(try records.map { record in
-            .object(try overlay(stats[record.file.id], on: record.fields, file: record.file,
-                previous: snapshot.source.retained[.previous]?[record.file.id]))
-        })
+        return try checkedRecords(snapshot, kind: kind).map { record in
+            try overlay(stats[record.file.id], on: record.fields, file: record.file, previous: snapshot.source.retained[.previous]?[record.file.id])
+        }
     }
     private func projectedRecord(_ file: File, source: FileSnapshot, kind: Kind?) throws -> RecordProjection {
         var paths: [URL] = []
@@ -324,7 +328,7 @@ extension AbilityStore {
         let evidence = row["runs"]?.objectValue?["versions"]?.objectValue ?? [:]
         let use = evidence[versionKey(file)]?.objectValue ?? [:]
         let currentRuns = use["count"] ?? .int(0)
-        var runTotals = use.filter { ["count", "ok", "error", "refused", "cut", "network"].contains($0.key) }
+        var runTotals = use.filter { (["count"] + Self.runOutcomes).contains($0.key) }
         runTotals["count"] = currentRuns
         row["run_counts"] = .object(["all_versions": row["useCount"] ?? .int(0), "current_version": currentRuns])
         var versions: [JSONValue] = []

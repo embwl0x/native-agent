@@ -43,7 +43,14 @@ public struct MobileWorkActivity: Codable, Equatable, Identifiable, Sendable {
         self.id = id; self.sessionID = sessionID; self.startedAt = startedAt; self.content = content
     }
 
-    public var staleDate: Date { content.updatedAt.addingTimeInterval(5 * 60) }
+    public static let holds: TimeInterval = 5 * 60
+
+    public var staleDate: Date { content.updatedAt.addingTimeInterval(Self.holds) }
+
+    public static func lastHeard(_ date: Date) -> String {
+        let day: Date.FormatStyle.DateStyle = Calendar.current.isDateInToday(date) ? .omitted : .abbreviated
+        return "Last heard from your Mac at \(date.formatted(date: day, time: .shortened))"
+    }
 }
 
 public struct MobileWorkActivitySnapshot: Codable, Sendable {
@@ -53,11 +60,10 @@ public struct MobileWorkActivitySnapshot: Codable, Sendable {
     public var turnSessions: TurnSessionsFace? = nil
     public var activities: [MobileWorkActivity]
     public var pairingFingerprint: String
-    public var pushConfigured: Bool
-    public var pushConfigurationError: String?
+    public private(set) var pushConfigured = false
 
-    public init(activities: [MobileWorkActivity], pairingFingerprint: String, pushConfigured: Bool, pushConfigurationError: String? = nil) {
+    public init(activities: [MobileWorkActivity], pairingFingerprint: String) {
         self.pairingFingerprint = pairingFingerprint
-        self.activities = activities; self.pushConfigured = pushConfigured; self.pushConfigurationError = pushConfigurationError
+        self.activities = activities
     }
 }

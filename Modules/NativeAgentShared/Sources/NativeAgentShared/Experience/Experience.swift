@@ -1,5 +1,5 @@
 import Foundation
-// Blueprint: | `Experience.swift` | Canonical experiences with birth steering stamps and obligation lifecycle contracts |
+// Blueprint: | `Experience.swift` | Canonical experiences with birth steering stamps, when and by what evidence the user came to know one, and obligation lifecycle contracts |
 
 public struct Experience: Codable, Sendable, Equatable {
     public enum Kind: String, Codable, Sendable {
@@ -17,13 +17,6 @@ public struct Experience: Codable, Sendable, Equatable {
 
     public enum Effects: String, Codable, Sendable {
         case none, occurred, unknown
-    }
-
-    public struct LifeReading: Codable, Sendable, Equatable {
-        public var elsewhereThrough: String?
-        public var actsThrough: String?
-
-        public init() {}
     }
 
     public struct Outcome: Codable, Sendable, Equatable {
@@ -94,12 +87,32 @@ public struct Experience: Codable, Sendable, Equatable {
         public var row: PartFace.Row?
         public var from: String?
         public var subtitle: String?
-        public init(words: String, artifacts: [Ref], row: PartFace.Row? = nil, from: String? = nil, subtitle: String? = nil) {
+        public var shown: String?
+        public init(words: String, artifacts: [Ref], row: PartFace.Row? = nil, from: String? = nil, subtitle: String? = nil,
+                    shown: String? = nil) {
             self.words = words
             self.artifacts = artifacts
             self.row = row
             self.from = from
             self.subtitle = subtitle
+            self.shown = shown
+        }
+    }
+
+    public struct Known: Codable, Sendable, Hashable {
+        public enum Evidence: String, Codable, Sendable { case seen, answered, opened, heard }
+
+        public var at: String
+        public enum Reach: Int, Codable, Sendable {
+            case line = 1, entered, end
+
+            public func advances(_ earlier: Self?) -> Bool { rawValue > (earlier?.rawValue ?? 0) }
+        }
+        public var by: Evidence
+        public var reach: Reach?
+        public init(at: String, by: Evidence) {
+            self.at = at
+            self.by = by
         }
     }
 
@@ -130,6 +143,7 @@ public struct Experience: Codable, Sendable, Equatable {
     public var updatedAt: String?
     public var sequence: Int64?
     public var progress: String?
+    public var known: Known?
     public var cause: [String]
     public var evidence: [Ref]
     public var outcome: Outcome?
@@ -142,6 +156,11 @@ public struct Experience: Codable, Sendable, Equatable {
         }
     }
 
+    public enum Notice: Codable, Sendable, Equatable {
+        case requested, inbox, onReturn(String), immediate(String)
+    }
+
+    public var notice: Notice?
     public var addressedTo: [String]
     public mutating func normalizeAddresses() {
         addressedTo = addressedTo.map { Self.addressSpellings($0).current }
@@ -151,7 +170,6 @@ public struct Experience: Codable, Sendable, Equatable {
     public var steeredBy: [String]?
     public var happening: Happening?
     public var thought: Thought?
-    public var lifeReading: LifeReading?
 
     public init(id: String, kind: Kind, cause: [String] = [], evidence: [Ref] = [], outcome: Outcome? = nil,
                 face: Face? = nil, addressedTo: [String] = [], owes: [String: Obligation] = [:], claims: [Claim] = [],
@@ -171,8 +189,8 @@ public struct Experience: Codable, Sendable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, at, updatedAt, sequence, progress, cause, evidence, outcome, face, attribution
-        case addressedTo, owes, claims, steeredBy, happening, thought, lifeReading
+        case id, kind, at, updatedAt, sequence, progress, known, cause, evidence, outcome, face, attribution
+        case notice, addressedTo, owes, claims, steeredBy, happening, thought
     }
 
     public init(from decoder: any Decoder) throws {
@@ -184,11 +202,13 @@ public struct Experience: Codable, Sendable, Equatable {
         updatedAt = try fields.decodeIfPresent(String.self, forKey: .updatedAt)
         sequence = try fields.decodeIfPresent(Int64.self, forKey: .sequence)
         progress = try fields.decodeIfPresent(String.self, forKey: .progress)
+        known = try fields.decodeIfPresent(Known.self, forKey: .known)
         cause = try fields.decode([String].self, forKey: .cause)
         evidence = try fields.decode([Ref].self, forKey: .evidence)
         outcome = try fields.decodeIfPresent(Outcome.self, forKey: .outcome)?.checked(for: kind)
         face = try fields.decodeIfPresent(Face.self, forKey: .face)
         attribution = try? fields.decodeIfPresent(MessageAttribution.self, forKey: .attribution)
+        notice = try fields.decodeIfPresent(Notice.self, forKey: .notice)
         addressedTo = try fields.decode([String].self, forKey: .addressedTo)
         owes = try fields.decode([String: Obligation].self, forKey: .owes)
         claims = try fields.decode([Claim].self, forKey: .claims)
@@ -199,7 +219,6 @@ public struct Experience: Codable, Sendable, Equatable {
             throw DecodingError.dataCorruptedError(forKey: .thought, in: fields,
                 debugDescription: "A thought's contributing door must have a name.")
         }
-        lifeReading = try fields.decodeIfPresent(LifeReading.self, forKey: .lifeReading)
     }
 
     public var isOpen: Bool { owes.values.contains { !$0.phase.isSettled } }
@@ -218,7 +237,7 @@ public enum ObligationPhase: String, Codable, Sendable, Hashable {
     case outcomeUnknown = "outcome_unknown"
     case letGo = "let_go"
 
-    public enum LetGo: String, Codable, Sendable { case cancelled, failed, expired, abandoned }
+    public enum LetGo: String, Codable, Sendable { case cancelled, failed, expired, abandoned, read, answered, replaced, retired }
 
     public var isSettled: Bool { self == .accepted || self == .letGo }
 

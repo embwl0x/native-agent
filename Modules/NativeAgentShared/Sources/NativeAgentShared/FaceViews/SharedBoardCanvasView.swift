@@ -16,28 +16,64 @@ public struct BoardCanvasDrawing: PreferenceKey {
 #endif
 
 public struct BoardEdit {
+    public let words: String
+    public let needs: [String]
     public let apply: (inout BoardDocument) -> Bool
 
-    public init(_ apply: @escaping (inout BoardDocument) -> Bool) { self.apply = apply }
+    public init(_ words: String, needs: [String] = [], _ apply: @escaping (inout BoardDocument) -> Bool) {
+        self.words = words
+        self.needs = needs
+        self.apply = apply
+    }
+
+    public static func called(_ id: String, in document: BoardDocument) -> String {
+        guard let element = document.element(id) else { return "a card" }
+        let words = PartFace.oneLine(element.string("text") ?? "", limit: 40)
+        guard words.isEmpty else { return "\u{201C}" + words + "\u{201D}" }
+        return element.type == "arrow" ? "an arrow" : element.type == "container" ? "a group" : element.type == "stroke" ? "a line" : "an empty card"
+    }
 }
 
 public struct TableElementEdit: Sendable {
     public enum Verb: String, Sendable {
-        case put = "table.put", cross = "table.cross", remove = "table.remove"
+        case put = "piece.put", cross = "piece.cross", remove = "piece.remove"
     }
 
     public let verb: Verb
     public let id: String
     public let fields: [String: PartFace.Value]
+    public let opening: String?
 
-    public init(_ verb: Verb, _ id: String, _ fields: [String: PartFace.Value] = [:]) {
+    public init(_ verb: Verb, _ id: String, _ fields: [String: PartFace.Value] = [:], opening: String? = nil) {
         self.verb = verb
         self.id = id
         self.fields = fields
+        self.opening = opening
     }
 
     public var arguments: [String: PartFace.Value] {
-        fields.merging(["id": .string(id)]) { _, id in id }
+        var arguments = fields.merging(["id": .string(id)]) { _, id in id }
+        if let opening { arguments["if_text"] = .string(opening) }
+        return arguments
+    }
+
+    public static func removal(_ element: BoardDocument.Element, facts: [String: PartFace.Value]) -> TableElementEdit {
+        TableElementEdit(.remove, element.id, opening: holdsTask(element, facts: facts) ? facts["title"]?.stringValue : element.string("text") ?? "")
+    }
+
+    public static func crossing(_ element: BoardDocument.Element,
+                                facts: [String: PartFace.Value]) -> (title: String, edit: TableElementEdit)? {
+        if holdsTask(element, facts: facts) {
+            guard facts["crossed"] != .bool(true) || facts["crossedBy"] != nil else { return nil }
+            return ("Close task", TableElementEdit(.cross, element.id, opening: facts["title"]?.stringValue))
+        }
+        let crossed = element.fields["crossed"] == .bool(true)
+        return (crossed ? "Uncross" : "Cross off",
+                TableElementEdit(.cross, element.id, ["crossed": .bool(!crossed)], opening: element.string("text") ?? ""))
+    }
+
+    public static func holdsTask(_ element: BoardDocument.Element, facts: [String: PartFace.Value]) -> Bool {
+        element.string("item") != nil || facts["alias"]?.stringValue?.hasPrefix("desk.") == true
     }
 }
 
@@ -376,7 +412,7 @@ public struct SharedBoardCanvasView: View {
         let dx = Double(hand.delta.width), dy = Double(hand.delta.height)
         switch hand.kind {
         case .move(let ids):
-            return BoardEdit { $0.move(ids, dx: dx, dy: dy) }
+            return BoardEdit("Moving " + BoardEdit.called(ids.first ?? "", in: hand.document), needs: Array(ids.prefix(1))) { $0.move(ids, dx: dx, dy: dy) }
         case .resize(let id, let corner):
             guard let element = hand.document.element(id), element.number("w") != nil, element.number("h") != nil,
                   let frame = hand.geometry.frame(element) else { return nil }
@@ -384,7 +420,7 @@ public struct SharedBoardCanvasView: View {
             let least: (w: Double, h: Double) = element.type == "container" ? (120, 80) : (48, 32)
             let width = max(least.w, w + dx * (corner.x == 0 ? -1 : 1))
             let height = max(least.h, h + dy * (corner.y == 0 ? -1 : 1))
-            return BoardEdit { document in
+            return BoardEdit("Resizing " + BoardEdit.called(id, in: hand.document), needs: [id]) { document in
                 let sized = document.resize(id, w: width, h: height)
                 let shifted = document.move([id], dx: corner.x == 0 ? w - width : 0, dy: corner.y == 0 ? h - height : 0)
                 return sized || shifted
@@ -434,7 +470,8 @@ public struct SharedBoardCanvasView: View {
             "to": .string(to.id), "fromSide": .string(sides.from), "toSide": .string(sides.to)])
         if table { edit([arrow]) }
         else {
-            save(BoardEdit { document in
+            let words = "Joining " + BoardEdit.called(from, in: picture) + " to " + BoardEdit.called(to.id, in: picture)
+            save(BoardEdit(words, needs: [from, to.id]) { document in
                 guard document.element(from) != nil, document.element(to.id) != nil else { return false }
                 document.add(arrow.arguments)
                 return true
@@ -479,8 +516,9 @@ public struct SharedBoardCanvasView: View {
     private func remove(_ id: String) {
         chosen = nil
         if connectFrom == id { connectFrom = nil }
-        if table { edit([TableElementEdit(.remove, id)]) }
-        else { save(BoardEdit { $0.remove(id) }, seen) }
+        if table, let element = document.element(id) { edit([.removal(element, facts: geometry.cardFacts(element))]) }
+        else if table { edit([TableElementEdit(.remove, id)]) }
+        else { save(BoardEdit("Removing " + BoardEdit.called(id, in: document)) { $0.remove(id) }, seen) }
     }
 
     private func key(_ press: KeyPress, order: [BoardGeometry.SpatialEntry]) -> KeyPress.Result {
@@ -527,7 +565,7 @@ public struct SharedBoardCanvasView: View {
         }
         cameraOverride = camera
         let ids = carried(by: element, frame: frame)
-        edit(placements(ids, keys: ["x", "y"], from: document, BoardEdit { $0.move(ids, dx: dx, dy: dy) }))
+        edit(placements(ids, keys: ["x", "y"], from: document, BoardEdit("Moving a card") { $0.move(ids, dx: dx, dy: dy) }))
         return .handled
     }
 
@@ -545,7 +583,9 @@ public struct SharedBoardCanvasView: View {
             .accessibilityActions {
                 if changeable, !locked.contains(element.id) {
                     if canOpen(element) { Button("Open") { activate(element) } }
-                    Button("Cross off") { edit([TableElementEdit(.cross, element.id)]) }
+                    if let crossing = TableElementEdit.crossing(element, facts: geometry.cardFacts(element)) {
+                        Button(crossing.title) { edit([crossing.edit]) }
+                    }
                     Button("Remove") { remove(element.id) }
                 }
             }

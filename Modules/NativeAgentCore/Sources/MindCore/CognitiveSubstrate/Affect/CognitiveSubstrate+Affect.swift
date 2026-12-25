@@ -22,7 +22,7 @@ public struct CognitiveRegisterChoice: Codable, Sendable, Equatable {
         let until: Date?
         if stretch == .until {
             guard let value = fields["until"]?.stringValue,
-                  let date = ISO8601DateFormatter().date(from: value) else { return nil }
+                  let date = NativeTimestampFormat.parsePlainISO8601(value) else { return nil }
             until = date
         } else {
             guard fields["until"] == nil || fields["until"] == .null else { return nil }
@@ -197,22 +197,8 @@ extension CognitiveSubstrate {
         for node in nodes {
             guard let raw = node.metadata["eventKind"]?.stringValue,
                   let kind = CognitiveEventKind(rawValue: raw),
-                  kind == .toolFailed || kind == .toolSucceeded else { continue }
-            let act: String
-            let identity: String
-            switch node.subjectReference.type {
-            case "tool":
-                guard let name = node.metadata["toolName"]?.stringValue, !name.isEmpty else { continue }
-                act = name
-                identity = "tool:" + name
-            case "motor_action":
-                guard let domain = node.metadata["motorDomain"]?.stringValue, !domain.isEmpty else { continue }
-                act = domain
-                identity = "motor:" + domain
-            default:
-                continue
-            }
-            guard seen.insert(identity).inserted else { continue }
+                  kind == .toolFailed || kind == .toolSucceeded, node.subjectReference.type == "motor_action",
+                  let act = node.metadata["motorDomain"]?.stringValue, !act.isEmpty, seen.insert(act).inserted else { continue }
             if kind == .toolFailed {
                 pain.append(OrganismHandPain(act: act, cause: Self.plainCause(node.summary)))
             }
@@ -241,10 +227,6 @@ extension CognitiveSubstrate {
         let dyn = dynamics
         var next = projectedAffect(at: now, dynamics: dyn)
         switch event.kind {
-        case .toolFailed, .toolStarted, .toolSucceeded, .toolCancelled, .providerFailure, .providerVitalsShift:
-            return affect
-        case .organismResolutionFelt:
-            break
         case .userCorrection, .userMessageReceived:
             next.socialWarmth = saturatingApproach(next.socialWarmth, precomputedWarmthBoost, floor: -1)
             let appraisal = precomputedAppraisal
@@ -263,13 +245,12 @@ extension CognitiveSubstrate {
                         : nil
                 }
             }
-        case .assistantTurnCompleted:
-            break
         case .appWake:
             next.arousal = saturatingApproach(next.arousal, 0.05)
         case .appSleep:
             next.arousal = saturatingApproach(next.arousal, -0.1)
             next.taskPressure = saturatingApproach(next.taskPressure, -0.1)
+        default: break
         }
         next = refelt(next, for: event, at: now)
         if event.kind == .assistantTurnCompleted {
@@ -383,12 +364,6 @@ extension CognitiveSubstrate {
         semantic: SemanticAppraisal,
         precomputedAppraisal appraisal: AffectAppraisal
     ) -> (valence: Double, arousal: Double, warmth: Double) {
-        switch event.kind {
-        case .toolStarted, .toolSucceeded, .toolFailed, .toolCancelled, .providerFailure, .providerVitalsShift:
-            return (0, 0, 0)
-        default:
-            break
-        }
         if event.carriesMeasuredFeltValence {
             let felt = min(0.7, max(-0.7, event.metadata["feltValence"]?.doubleValue ?? 0))
             let feltArousal = (event.metadata["feltArousal"]?.doubleValue ?? 0.2).clamped01()

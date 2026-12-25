@@ -11,26 +11,27 @@ public enum MultimodalTTSError: Error, Equatable, Sendable, LocalizedError {
     case apiError(status: Int)
     case transport(message: String)
     case emptyText
+    case tooLong
     case routeHasNoSpeech(route: String)
 
     public var errorDescription: String? {
         switch self {
         case .trustDenied:
-            return "OpenAI read-aloud is disabled in Trust Center."
+            return "I don’t have permission to use the cloud voice."
         case .notConfigured:
-            return "OpenAI read-aloud needs an API key. "
-                + "Add one in Settings → Providers → OpenAI."
+            return "I need a separate key for the cloud voice. Ask me to use the Mac voice or add a key in Providers → OpenAI API."
         case .authRejected:
-            return "OpenAI rejected the read-aloud API key. "
-                + "Check the key in Settings → Providers → OpenAI."
+            return "OpenAI rejected the voice key. Ask me to use the Mac voice or check Providers → OpenAI API."
         case .apiError:
             return "OpenAI could not create read-aloud audio. Try again later."
         case .transport:
             return "OpenAI read-aloud could not finish. Check your connection and try again."
         case .emptyText:
             return "There is no text to read aloud."
+        case .tooLong:
+            return "This passage is longer than one read-aloud request takes."
         case .routeHasNoSpeech(let route):
-            return "\(route) offers no read-aloud voice."
+            return "I can’t use the cloud voice with \(route). Ask me to use the Mac voice."
         }
     }
 }
@@ -53,10 +54,11 @@ public final class SwiftOpenAITTSClient: Sendable {
         try TrustCenter(dataRoot: dataRoot).loadMultimodalPolicyChecked().tts_openai
     }
 
-    public func synthesize(text: String, voice: String, format: String) async throws -> (audio: Data, unread: Int) {
+    public func synthesize(text: String, voice: String, format: String) async throws -> Data {
         guard try ttsOpenAIAllowed() else { throw MultimodalTTSError.trustDenied }
 
         if text.isEmpty { throw MultimodalTTSError.emptyText }
+        guard text.unicodeScalars.count <= SwiftOpenAITTSClient.maxInputChars else { throw MultimodalTTSError.tooLong }
 
         guard let key = try LLMCredentialResolver.checkedAPIKey(
                 providerConfigFile: "openai.json",
@@ -64,9 +66,6 @@ public final class SwiftOpenAITTSClient: Sendable {
               !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw MultimodalTTSError.notConfigured
         }
-
-        let truncated = String(String.UnicodeScalarView(text.unicodeScalars.prefix(SwiftOpenAITTSClient.maxInputChars)))
-        let unread = max(0, text.unicodeScalars.count - SwiftOpenAITTSClient.maxInputChars)
 
         var req = URLRequest(url: SwiftOpenAITTSClient.ttsURL)
         req.httpMethod = "POST"
@@ -77,7 +76,7 @@ public final class SwiftOpenAITTSClient: Sendable {
 
         let body: [String: Any] = [
             "model": model,
-            "input": truncated,
+            "input": text,
             "voice": voice,
             "response_format": format,
         ]
@@ -105,6 +104,6 @@ public final class SwiftOpenAITTSClient: Sendable {
         guard (200..<300).contains(http.statusCode) else {
             throw MultimodalTTSError.apiError(status: http.statusCode)
         }
-        return (data, unread)
+        return data
     }
 }

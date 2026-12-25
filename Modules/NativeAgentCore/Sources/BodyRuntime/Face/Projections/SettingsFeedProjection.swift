@@ -62,7 +62,9 @@ public actor SettingsFeedProjection {
             }
             current.connectors = value
         case .dock(let key, let value):
-            current.permissions.docks[key] = value.map { .init(line: NativeAppSecretRedactor.redactText($0.line), highlight: $0.highlight) }
+            current.permissions.docks[key] = value.map {
+                .init(step: $0.step, line: NativeAppSecretRedactor.redactText($0.line), highlight: $0.highlight)
+            }
         case .window(let value): current.window = value
         case .preferences(let values, let issues, let declared):
             current.preferences = values

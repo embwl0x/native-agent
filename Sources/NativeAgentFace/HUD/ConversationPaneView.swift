@@ -1,6 +1,6 @@
 import NativeAgentShared
 import SwiftUI
-// Blueprint: | `ConversationPaneView.swift` | One of the agent's panes: the shared FaceView over its page slot and door, its leaves drawn as a page's are, its line a caption directly under the bar's or tab's title and above its sections, which scroll above its levers held as a fixed strip at its foot that no filter hides (under a bar that carries its title and Close, the strip draws neither, its levers in the bar's own quiet words, and every part of the face starts on the pane's one inset, the first a row-gap under the bar, its drawn structure changing (a section, its block's kind, its rows or the columns) crossfading in place in a HUD pane unless Reduce Motion is on, while it tells its host its natural height for the presentation it draws: the face's full height, at least one row, with the strip and insets, once the body and the strip of that revision have each measured), each act through its door told to its host as the user's touch, its session the pane's one (`PaneSessions`, so drafts, selection, folds and scroll go with the pane between its hosts; made only while its slot holds the pane, and a private one when drawn offscreen or once the pane is gone), its scroll position held there as a page's is, the presentation it draws handed to that session while it is the host that took the pane last (so Send, Keep and asks set the pane's pending edits first) and, when it is on screen, named to `PaneLook` as mounted, a link on it followed as a page follows one (an approval opening its detail sheet) and one that fails said in place, and what keeps it from drawing (its reader refused, or its face not ready) told to its host, its end told to its host with the page it was kept as, if it was, its last face held while its host lets it go; a HUD pane window and the Work pane's Pane tab host it |
+// Blueprint: | `ConversationPaneView.swift` | One of the agent's panes: the shared FaceView over its page slot and door, its leaves drawn as a page's are, its line a caption directly under the bar's or tab's title and above its sections, which scroll above its levers held as a fixed strip at its foot that no filter hides (under a bar that carries its title and Close, the strip draws neither, its levers in the bar's own quiet words, and every part of the face starts on the pane's one inset, the first a row-gap under the bar, its drawn structure changing (a section, its block's kind, its rows or the columns) crossfading in place in a HUD pane unless Reduce Motion is on, while it tells its host its natural height for the presentation it draws: the face's full height, at least one row, with the strip and insets, once the body and the strip of that revision have each measured at one width, with that width), each act through its door told to its host as the user's touch, the live pane only while it is out to this host, else its still, taking no input and asking for no reads, its session the pane's one (`PaneSessions`, so drafts, selection, folds and scroll go with the pane between its hosts; made only while its slot holds the pane, and a private one when drawn offscreen or once the pane is gone), its scroll position held there as a page's is, the presentation it draws handed to that session while it is the host that took the pane last (so Send, Keep and asks set the pane's pending edits first) and, when it is on screen, named to `PaneLook` as mounted, a link on it followed as a page follows one (an approval opening its detail sheet) and one that fails said in place, and what keeps it from drawing (its reader refused, or its face not ready) told to its host with the revision, its end told to its host with the page it was kept as, if it was, its last face held while its host lets it go; a HUD pane window and the Work pane's Pane tab host it |
 
 struct ConversationPaneView: View {
     struct Drawn: Equatable {
@@ -9,21 +9,28 @@ struct ConversationPaneView: View {
     }
 
     let page: String
-    var barred = false
+    let host: ViewHost
+    var barred: Bool { host != .work }
     var touched: (@MainActor () -> Void)?
     var ended: (@MainActor (String?) -> Void)?
-    var undrawn: (@MainActor (String) -> Void)?
+    var undrawn: (@MainActor (String?, String) -> Void)?
     @Environment(AppModel.self) private var appModel
     @Environment(\.quietOffscreenRead) private var quietOffscreenRead
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var host = UUID()
+    @State private var mounting = UUID()
     @State private var offscreen = FacePageSession()
+    @State private var hosted = false
     @State private var last: Drawn?
     @State private var held: Measure?
     @State private var foot: Measure?
     @State private var issue: String?
     @State private var followed: String?
     @State private var activityTarget: ActivityTarget?
+
+    private struct Undrawn: Equatable {
+        let revision: String?
+        let why: String
+    }
 
     private struct ActivityTarget: Identifiable {
         let reference: WorkOverviewReference
@@ -34,26 +41,29 @@ struct ConversationPaneView: View {
         let parts = PageFaceKey.paneParts(page)
         let snapshot = parts == nil ? nil : appModel.face.slot(.page(page)).value(as: PartFaceSnapshot.self)
         let drawn = snapshot.flatMap(Self.drawn)
+        let apart = snapshot?.host != host
         let shown = drawn ?? (snapshot == nil ? last : nil)
         let revision = snapshot?.version
-        let session = quietOffscreenRead ? offscreen : appModel.paneSessions.session(page, live: snapshot != nil) ?? offscreen
-        let presenting = drawn.map { FacePageSession.Presented(version: revision, revision: snapshot?.pageRevision, face: $0.face) }
+        let session = apart || quietOffscreenRead ? offscreen : appModel.paneSessions.session(page, live: true) ?? offscreen
+        let presenting = apart && !quietOffscreenRead ? nil : drawn.map { FacePageSession.Presented(version: revision, revision: snapshot?.pageRevision, face: $0.face) }
         let unable = issue ?? snapshot.flatMap { drawn == nil ? $0.error?.message ?? "its face is \($0.status.rawValue)" : nil }
         let inset = Self.inset(under: shown?.face.line, barred: barred)
         let levers = shown.map { Self.strip($0.levers, barred: barred) } ?? []
-        let natural: Measure? = barred && shown != nil ? held.flatMap { content in
-            guard content.revision == revision, levers.isEmpty || foot?.revision == revision else { return nil }
+        let natural: Measure? = barred && shown != nil && (host != .card || unable == nil) ? held.flatMap { content in
+            let width = content.width + 2 * inset.leading
+            guard content.revision == revision, levers.isEmpty || foot.map({ $0.revision == revision && abs($0.width - width) < 1 }) == true
+            else { return nil }
             return Measure(height: inset.top + inset.bottom + max(content.height, FaceStyle.hudPane.minimumHeight)
-                + (levers.isEmpty ? 0 : NativeAgentSpacing.sm + (foot?.height ?? 0)), revision: revision)
+                + (levers.isEmpty ? 0 : NativeAgentSpacing.sm + (foot?.height ?? 0)), revision: revision, width: width)
         } : nil
         VStack(spacing: NativeAgentSpacing.sm) {
             ScrollView {
                 Group {
-                    if let face = shown?.face {
+                    if let face = apart && !hosted && !quietOffscreenRead ? shown?.face.resting : shown?.face {
                         FaceView(face: face, door: door, session: session, leaf: { FacePageView.leaf($0) })
                             .frame(maxWidth: .infinity, alignment: .topLeading)
                     } else {
-                        Text("When I open a pane in this conversation, it shows up here.")
+                        Text("A view taken out of this conversation shows here.")
                             .font(ShellType.label)
                             .foregroundStyle(ShellInk.quiet)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -68,7 +78,7 @@ struct ConversationPaneView: View {
             .scrollIndicators(barred ? .never : .automatic)
             .scrollEdgeEffectStyle(quietOffscreenRead ? nil : .soft, for: .bottom)
             if !levers.isEmpty {
-                FaceView(face: PartFace(sections: levers), door: door, session: session, leaf: { FacePageView.leaf($0) }, filters: false)
+                FaceView(face: PartFace(sections: levers), door: door, session: session, leaf: { FacePageView.leaf($0) }, strip: true)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .fixedSize(horizontal: false, vertical: true)
                     .modifier(Strip(barred: barred, side: inset.leading))
@@ -79,7 +89,8 @@ struct ConversationPaneView: View {
         .padding(.bottom, inset.bottom)
         .transformEnvironment(\.faceStyle) { if barred { $0 = .hudPane } }
         .preference(key: Natural.self, value: natural)
-        .modifier(FaceObservation(demand: parts == nil ? nil : .key(.page(page)), reported: $issue))
+        .allowsHitTesting(!apart)
+        .modifier(FaceObservation(demand: parts == nil || (apart && !quietOffscreenRead) ? nil : .key(.page(page)), reported: $issue))
         .safeAreaInset(edge: .bottom) {
             if let issue { FaceObservationIssue(text: issue) }
             if let followed { FaceObservationIssue(text: followed) }
@@ -87,42 +98,39 @@ struct ConversationPaneView: View {
         .pageSheet(item: $activityTarget) { target in
             MacWorkOverviewDetail(reference: target.reference) { activityTarget = nil }
         }
-        .onChange(of: unable) { _, now in
-            if let now { undrawn?(now) }
+        .onChange(of: unable.map { Undrawn(revision: revision, why: $0) }, initial: true) { _, now in
+            if let now { undrawn?(now.revision, now.why) }
         }
         .accessibilityIdentifier("conversation.pane")
         .onChange(of: drawn, initial: true) { _, now in
             if let now { last = now }
         }
-        .onAppear {
-            if quietOffscreenRead {
-                offscreen.presented = presenting
-            } else {
-                appModel.paneSessions.present(page, by: host, presenting, claiming: true)
+        .onChange(of: apart, initial: true) { _, apart in
+            if quietOffscreenRead { return offscreen.presented = presenting }
+            hosted = hosted || !apart
+            if !apart {
+                session.tells(door)
+                return appModel.paneSessions.present(page, by: mounting, presenting, claiming: true)
             }
+            _ = appModel.paneSessions.leave(page, by: mounting)
         }
         .onChange(of: presenting) { _, now in
-            if quietOffscreenRead { offscreen.presented = now } else { appModel.paneSessions.present(page, by: host, now) }
+            if quietOffscreenRead { offscreen.presented = now } else if !apart { appModel.paneSessions.present(page, by: mounting, now) }
         }
-        .onChange(of: quietOffscreenRead || drawn == nil ? nil : revision, initial: true) { old, now in
+        .onChange(of: quietOffscreenRead || apart || drawn == nil ? nil : revision, initial: true) { old, now in
             PaneLook.unmount(page, old)
             PaneLook.mount(page, now)
         }
         .onDisappear {
             if quietOffscreenRead {
                 offscreen.presented = nil
-            } else if appModel.paneSessions.leave(page, by: host) {
+            } else if appModel.paneSessions.leave(page, by: mounting) {
                 PaneLook.unmount(page, revision)
             }
         }
         .onChange(of: snapshot?.version) { previous, now in
             guard previous != nil, now == nil, let ended else { return }
-            let catalog = appModel.face.slot(PageFaceKey.catalog).value(as: PartFaceCatalog.self)
-            let kept = parts.flatMap { parts -> String? in
-                guard case .success? = catalog?.claims[parts.id] else { return nil }
-                return parts.id
-            }
-            ended(kept)
+            ended(parts.flatMap { PaneLook.kept($0.id, of: page, appModel: appModel) })
         }
     }
 
@@ -135,8 +143,9 @@ struct ConversationPaneView: View {
 
     private static func drawn(_ snapshot: PartFaceSnapshot) -> Drawn? {
         snapshot.drawnFace.map { face in
-            Drawn(face: PartFace(line: face.line, sections: face.sections, detail: face.detail, columns: face.columns),
-                  levers: snapshot.drawnLevers)
+            let pinned = snapshot.host == .card && snapshot.line?.words == face.line && face.named?.contains(where: { $0.field == "line" }) != true
+            return Drawn(face: face.bare(line: pinned ? nil : face.line),
+                  levers: snapshot.levers ?? [])
         }
     }
 
@@ -149,8 +158,8 @@ struct ConversationPaneView: View {
                 var bare = PartFace.Row(id: row.id, title: "", detail: row.detail, value: row.value, at: row.at, symbol: row.symbol,
                                         tone: row.tone, open: row.open, actions: actions.filter { $0.id != "pane.close" }, control: row.control,
                                         rows: row.rows, inline: row.inline, expands: row.expands, read: row.read, running: row.running,
-                                        meter: row.meter, pageRevision: row.pageRevision)
-                bare.ask = row.ask
+                                        meter: row.meter)
+                (bare.ask, bare.about, bare.named, bare.onlyMarks) = (row.ask, row.about, row.named?.filter { $0.field != "title" }, row.onlyMarks)
                 return bare
             }
             return strip
@@ -177,6 +186,8 @@ struct ConversationPaneView: View {
     struct Measure: Equatable {
         let height: CGFloat
         let revision: String?
+        let width: CGFloat
+        var watch: HUDWatched?
     }
 
     struct Natural: PreferenceKey {
@@ -187,10 +198,13 @@ struct ConversationPaneView: View {
         }
     }
 
-    static func probe(_ revision: String?, measured: @escaping @MainActor (Measure) -> Void) -> some View {
+    static func probe(_ revision: String?, watch: HUDWatched? = nil, measured: @escaping @MainActor (Measure) -> Void) -> some View {
         Color.clear
-            .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { measured(Measure(height: $0, revision: revision)) }
+            .onGeometryChange(for: Measure.self, of: {
+                Measure(height: $0.size.height, revision: revision, width: $0.size.width, watch: watch)
+            }) { measured($0) }
             .id(revision)
+            .id(watch)
     }
 
     static func structure(_ face: PartFace?) -> [String] {

@@ -1,45 +1,59 @@
 # Phone alerts and optional APNS wakes
 
-This page explains which owner displays an alert, how to configure optional
-direct wakes, and what each receipt proves. The ordinary phone alert uses
-CloudKit with the user's Apple Account, pairing, and phone notification
-permission. Direct APNS credentials are optional for ordinary banners.
+Which owner shows an alert, how to set up the optional direct wake, and what each receipt proves. An
+alert needs the user's Apple Account, the pairing and the phone's notification permission; it needs
+no Apple developer account and no provider key on the user's Mac. [Whether anything
+rings](EXPERIENCE.md#known) is the experience record's.
 
 ## One renderer per event
 
-`MacSyncMobileNotificationRelay` retains an event's content and original time
-before publishing a signed envelope. `CloudKitDeviceTransport` chooses the
-record family from the envelope. Explicit replays must match the retained
-publication and server record.
+`MacSyncMobileNotificationRelay` keeps an event's content and time before publishing it, so a retry
+sends exactly what was kept. An alert is a signed letter in the conversation's zone, and beside it
+the record iOS shows it from. The record says only what iOS shows and names the zone and the letter;
+everything the phone acts on is read from the letter.
 
 | Event | Record | Renderer |
 | --- | --- | --- |
-| Notifications, including requested results | `NANotification` | CloudKit's creation-only visible subscription |
-| Other chat and control traffic | `NAChatMessage` | The matching consumer, with silent CloudKit wakeups |
+| Alerts, requested results included | `NANotification`, beside the letter | CloudKit's creation-only visible subscription (`direction == mac2ios`) |
+| Everything else | The conversation's zone | Read after its place, woken by the zone's `bell` ([transport](mobile_companion.md#transport-architecture)) |
 
-The visible subscription uses `direction == mac2ios` on creation and
-supplies the title, body, sound, and event identity. `NotificationService`
-can enrich the system request from its exact record, including subtitle and
-navigation metadata. It adds the cached communication sender and conversation
-identity only when the record's pairing fingerprint matches the cached pairing.
-Phone notification settings and Focus govern presentation.
-The bridge marks a verified notification for this phone as handled once the
-signed receipt is accepted or a possible submission is durably recorded in the
-action ledger. The phone keeps failed handoffs for retry during full receive
-drains, with the same receipt identity for each phone and event.
-[Notification actions](siri-notification-actions.md)
+The creation subscription shows the alert even when iOS cannot run the app or the extension.
+`PhoneAlert` renders the agent's name and the kind of news, count or reminder time before a
+new letter is kept, when the Mac writes the visible record and when the phone prepares the alert.
+Even with previews on, the diary, question, request, answer and any errors stay inside. Unknown
+news says “I have something for you.” A retry keeps the original letter, including one saved by
+an older Mac. The visible record and `NotificationService` each render independently of the
+letter's title, subtitle and text.
 
-`NativeAgentNotificationDelegate` suppresses foreground banner and sound
-for an `icloud_chat_reply` alert that matches the visible chat session or the
-visible, still-sessionless pending exchange by correlation ID.
+The extension keeps the destination, pairing and send time together when it reads the letter.
+A message can show the sender and conversation
+when the pairing matches. If routing fails or time runs out before the destination is known,
+the alert says it only opens the app. An approval opens its Inbox card. A single answer's signed
+letter names the saved message in its conversation. Several answers at once are one
+alert with their number and lead to Inbox. A grouped alert keeps its delivery event ID and
+omits the individual item ID. Its signed receipt confirms delivery of every linked update.
+Each update stays unread until the user sees it or other evidence establishes what they know.
+The Mac checks the retained letter before crediting a phone tap
+to an item, including when an older phone reports opening a digest. Phone notification settings
+and Focus govern the rest.
+
+In the foreground, `NativeAgentNotificationDelegate` silences an alert for the conversation in
+front or for the exact ask showing above the composer. A drawer or page covering Chat lets the
+alert through. The phone handles each alert once. It is marked
+handled when its signed receipt is accepted or its possible sending is saved, and one that failed is
+tried at the next read under the same identity. [Notification actions](siri-notification-actions.md)
+
+An alert goes when the user [knows](EXPERIENCE.md#known) what it told, and when its Inbox item was
+put away or its approval decided. The Mac's letter (`KnownWord`) names the alerts, never a
+conversation; `KnownAlerts` removes them when the app is in front, when iOS wakes it for the
+letter's bell, or in `NotificationService` when the next alert arrives. iOS decides whether a
+suspended app is woken and never wakes one the user swiped away, so an alert can stay until one of
+those happens.
 
 ## Optional direct APNS configuration
 
-`APNSSender` can dispatch a background wake after the signed
-publication. This is optional for ordinary alerts. Work Live Activity pushes
-use a separate route and registration. Keep the signing key outside the app
-bundle and provide a private `<dataRoot>/config/apns.json` when configuring
-direct APNS.
+`APNSSender` can send a background wake after the signed publication. Keep the signing key outside
+the app bundle and provide a private `<dataRoot>/config/apns.json`:
 
 ```json
 {
@@ -49,39 +63,34 @@ direct APNS.
 }
 ```
 
-Optional `topic` and `environment` restrict registered targets. Otherwise
-the sender uses the phone's registered bundle ID and environment.
-Environment values are `production` and `development`. An absent file
-leaves direct wakes unconfigured. An unreadable configuration or invalid
-key reports its cause. Individual wake outcomes accompany the publication
-receipt. The wake uses background priority 5 and a content-available
-payload. A missing HTTP response leaves the wake outcome unknown.
+Optional `topic` and `environment` (`production` or `development`) restrict the registered targets;
+otherwise the phone's registered bundle ID and environment are used. An absent file leaves direct
+wakes off and is no error; an unreadable one or an invalid key reports its cause. The wake uses
+background priority 5 and a content-available payload. A missing HTTP response leaves its outcome
+unknown.
 
-When APNS rejects the current token with `TooManyProviderTokenUpdates`, the
-sender saves the minting hold with that token and its signing identity. After
-restart the same token can be reused during the hold, up to 58 minutes after
-issue. Existing token files without a hold keep the normal 50-minute reuse limit.
-If the hold write fails, sync reports the storage error and still handles the
-APNS response as an explicit rejection. The sender keeps the hold in memory.
+A provider token is reused for 50 minutes. When APNS answers `TooManyProviderTokenUpdates`, the
+sender saves a hold with that token and its signing identity, and reuses it up to 58 minutes after
+issue, across a restart too.
 
 ## Delivery evidence
 
-- Pairing readiness says the user has an eligible CloudKit route.
-- `MobileNotificationDeliveryReceipt` records the queued publication, event
-  and message IDs, route, and optional APNS outcomes.
-- A signed phone receipt confirms that the phone consumed the record.
-  `OrganismKernel` uses delivery evidence in its notification reading.
-  Missing evidence leaves delivery unconfirmed.
-- Banner display requires observing the phone. APNS acceptance refers to the
-  wake, and the publication receipt leaves display unverified.
+- Pairing readiness says the user has a CloudKit route. It proves no delivery.
+- `PhoneAlerts` keeps three separate dated facts on the phone: this iPhone's permission to show
+  alerts, and iCloud's registration for new messages and for visible alerts. Pages have none: they
+  come while the app is open. **Settings → Connection → Alerts** shows each, and names the one that is missing with its remedy.
+  All are read again when the app opens; a registration that failed is asked for again when the
+  connection or the iCloud account returns. They say an alert can reach the phone, never that one
+  was shown or seen.
+- `MobileNotificationDeliveryReceipt` records the queued publication, the event and message IDs, the
+  route, and any direct wake's outcome.
+- A signed phone receipt confirms that the phone took the record, not that a banner was shown.
+  Without it delivery stays unconfirmed. One older than 36 hours is history: the agent's own reading
+  of the alert path goes back to unknown.
+- Only looking at the phone proves a banner.
 
-On the phone, **Control → Advanced → Power user → Diagnostics → Recent
-pushes** opens the receipts in `DiagnosticsView` when the Power user section
-is published.
+On the phone, **Settings → How I work → Diagnostics → Recent pushes** opens the receipts.
 
-Release setup checks the production CloudKit schema. A published ordinary
-alert and its signed receipt are separate observations from a matching banner
-on the installed phone. `CloudKitDeviceTransport` verifies the complete
-subscription shape. If a save fails, only an exact readback settles repair.
-[Release setup](release_setup.md#device-sync) ·
-[Pairing](ios-device-pairing.md)
+`CloudKitDeviceTransport` checks the whole shape of the subscription; if a save fails, only an exact
+readback proves it repaired. Release setup checks the production CloudKit schema. [Release
+setup](release_setup.md#device-sync) · [Pairing](ios-device-pairing.md)

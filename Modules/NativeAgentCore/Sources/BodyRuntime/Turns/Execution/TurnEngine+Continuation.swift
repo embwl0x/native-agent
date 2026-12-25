@@ -27,6 +27,7 @@ extension TurnEngine {
                 peerSources: turn.peerSteering?.checkpointSources, capabilityProfile: capabilityProfile,
                 commandSignatureVerified: envelope.commandSignatureVerified, declaredRemote: envelope.declaredRemote,
                 helperDefinition: try turn.standingBot.map { try JSONValue.fromEncodable($0) })
+        record.ownWork = turn.ownWork
         record.lifeID = try DataRootLife.current(in: dataRoot)
         record.fileAccessCeiling = turn.fileAccessCeiling.intersecting(.init(fileAccess))
         return record
@@ -68,11 +69,13 @@ extension TurnEngine {
         if let turn {
             record.hiddenInput = turn.rows.hiddenInput
             record.modelAdmission = turn.admission
+            record.modelSurface = turn.modelSurface
             record.replacementUserMessageID = turn.rows.replacementUserMessageID
             record.replacementAssistantMessageID = turn.rows.replacementAssistantMessageID
             if !turn.careWakes.isEmpty { record.careWakes = try JSONValue.fromEncodable(turn.careWakes) }
             record.attentionBatchID = MindStream.boundThoughtID(turn)
         }
+        record.ownWork = saved.ownWork
         record.fileAccessCeiling = saved.fileAccessCeiling
         return record
     }
@@ -92,9 +95,9 @@ extension TurnEngine {
         let effectiveProgress = ToolProgress { [remPinsDataRoot] event, receipt, invocationID in
             if let root = remPinsDataRoot, let heardID {
                 switch event {
-                case .delta, .toolUse, .toolResult, .notice, .replyTextSettled:
+                case .delta, .toolUse, .toolResult, .notice, .thinking, .replyTextSettled, .shown:
                     ExperienceStore.record(root, heardID, [.append([.progress("working")], to: heardID)])
-                case .final, .error, .writing, .unstartedStep: break
+                case .final, .error, .writing, .unstartedStep, .proseKept: break
                 }
             }
             await progress?(event, receipt: receipt, invocationID: invocationID)
@@ -148,7 +151,6 @@ extension TurnEngine {
                         completionState: .incomplete, afterReply: returned.afterReply,
                         workingCommentaryCharacters: returned.workingCommentaryCharacters, terminalReason: .cancelled,
                         loopCounters: returned.loopCounters, cognitiveContextDelivered: returned.cognitiveContextDelivered)
-                    result.lifeReading = returned.lifeReading
                 } else { result = returned }
                 let reason = result.terminalReason ?? .incomplete
                 let state: DeskContinuation.State
@@ -166,6 +168,7 @@ extension TurnEngine {
                 outcome = .failure(error)
             }
             await withdrawalWriter?.endWithdrawalAdmission()
+            if case .failure(let moved) = outcome, moved is ProviderHold.Moved { throw moved }
             if ownsJournal, let journal {
                 let record = await journal.snapshot()
                 let completingSuccessor = disposition.state == .complete && record.resumeCount > 0 && record.pending.isEmpty

@@ -8,12 +8,12 @@ public final class AnthropicTransport: HTTPProviderProfile {
     public let providerId: String
     let session = ProviderHTTP.session
     let endpoint: URL?
+    var address: URL? { endpoint }
     private let credentialConfigFile: String
     private let dataRootOverride: URL?
     let maxTokensOverride: Int?
     let firstPartyAnthropicToolContract: Bool
     public let telemetry: LLMCallTraceRecorder
-    let thinkingLedger = ToolCallReplayLedger<AnthropicThinkingRecord>()
 
     var replaysThinking: Bool { firstPartyAnthropicToolContract || providerId == "meta" }
 
@@ -40,7 +40,7 @@ public final class AnthropicTransport: HTTPProviderProfile {
         }
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         req.setValue("application/json", forHTTPHeaderField: "content-type")
-        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        req.httpBody = try WireBody.encode(body)
         return req
     }
 
@@ -69,11 +69,7 @@ public final class AnthropicTransport: HTTPProviderProfile {
     }
 
     public func requestOutputTokens(model: String, call: LLMCall) throws -> Int {
-        return try FirstPartyExecutionControls.anthropicMaxOutputTokens(
-            model: model,
-            requestedEffort: call.admission?.reasoningEffort,
-            explicitOverride: maxTokensOverride, providerID: providerId, dataRoot: credentialRoot
-        )
+        try maxTokensOverride ?? FirstPartyExecutionControls.maxOutputTokens(model: model, providerID: providerId, dataRoot: credentialRoot)
     }
 
     public static func kimiCode(

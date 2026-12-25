@@ -37,6 +37,7 @@ final class AgentConversationRunning: Sendable {
             state.sends[key, default: Send(stop: stop)].stop = stop
             return state.sends[key]?.stopped == true
         }
+        Fault.moved(.contacts)
         if stopped { stop() }
     }
 
@@ -45,6 +46,7 @@ final class AgentConversationRunning: Sendable {
             state.sends.removeValue(forKey: SendKey(row: row, operation: operation))?.waiters ?? []
         }
         waiters.forEach { $0.resume(returning: true) }
+        Fault.moved(.contacts)
         changed()
     }
 
@@ -82,18 +84,27 @@ final class AgentConversationRunning: Sendable {
         if let stop { stop() } else { waiter?.resume(returning: false) }
     }
 
-    func beginWatch(_ key: String) { state.withLock { _ = $0.routeWatches.insert(key) } }
-    func endWatch(_ key: String) { state.withLock { _ = $0.routeWatches.remove(key) }; changed() }
+    func beginWatch(_ key: String) {
+        state.withLock { _ = $0.routeWatches.insert(key) }
+        Fault.moved(.contacts)
+    }
+    func endWatch(_ key: String) {
+        state.withLock { _ = $0.routeWatches.remove(key) }
+        Fault.moved(.contacts)
+        changed()
+    }
     func routeWatching(row: String, operation: String) -> Bool {
         state.withLock { $0.routeWatches.contains(row + ":" + operation) }
     }
 
     func adopt(_ item: String) -> Bool {
-        state.withLock { state in
+        let adopted = state.withLock { state in
             guard state.senders[item] == nil else { return false }
             state.senders[item] = Sender()
             return true
         }
+        if adopted { Fault.moved(.contacts) }
+        return adopted
     }
     func launch(_ item: String, work: @escaping @Sendable () async -> Void) {
         state.withLock { state in
@@ -101,7 +112,10 @@ final class AgentConversationRunning: Sendable {
             state.senders[item]?.task = Task { await work() }
         }
     }
-    func release(_ item: String) { state.withLock { _ = $0.senders.removeValue(forKey: item) } }
+    func release(_ item: String) {
+        guard state.withLock({ $0.senders.removeValue(forKey: item) != nil }) else { return }
+        Fault.moved(.contacts)
+    }
     func waiting(_ item: String) -> Bool { state.withLock { $0.senders[item] != nil } }
 
     func watch(_ row: String) { state.withLock { $0.watches[row, default: 0] += 1 } }

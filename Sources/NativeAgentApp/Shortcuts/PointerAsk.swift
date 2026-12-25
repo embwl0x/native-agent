@@ -1,23 +1,31 @@
 import AppKit
 import BodyRuntime
 import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 import MacNerves
 import NativeAgentCore
 import NativeAgentShared
-// Blueprint: | `PointerAsk.swift` | `PointerAsk`: the user's global "What is this?" shortcut; asks the agent about what is under the pointer, with a picture of that spot |
+import Observation
+// Blueprint: | `PointerAsk.swift` | `PointerAsk`: the user's global "What is this?" shortcut, on or off in Settings: the words selected in the app under the pointer, or what stands under it with a picture of that spot, go into the hand of the open conversation with the question ready to send or type over (`AppDelegate.handOver`), and nothing is sent; `refused` holds the keys macOS would not register |
 
 @MainActor
+@Observable
 final class PointerAsk {
     static let shared = PointerAsk()
     static let storageKey = "nativeagent.whatIsThisShortcut"
     static let defaultShortcut = "⌃⌥⌘W"
+    static let question = "What is this?"
+    private static let off = "off"
 
-    private weak var appModel: AppModel?
-    private var hotKeyRef: EventHotKeyRef?
-    private var hotKeyHandler: EventHandlerRef?
-    private var toldTaken: Set<String> = []
-    private var asking = false
+    private(set) var refused: String?
+    @ObservationIgnored private weak var appModel: AppModel?
+    @ObservationIgnored private var hotKeyRef: EventHotKeyRef?
+    @ObservationIgnored private var toldTaken: Set<String> = []
+    @ObservationIgnored private var asking = false
+
+    static var isOn: Bool { saved.lowercased() != off }
+    private static var saved: String { UserDefaults.standard.string(forKey: storageKey) ?? defaultShortcut }
 
     private init() {}
 
@@ -27,36 +35,29 @@ final class PointerAsk {
         applyShortcut()
     }
 
+    func setOn(_ on: Bool) {
+        if on != Self.isOn {
+            if on { UserDefaults.standard.removeObject(forKey: Self.storageKey) }
+            else { UserDefaults.standard.set(Self.off, forKey: Self.storageKey) }
+        }
+        applyShortcut()
+    }
+
     func applyShortcut() {
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
         hotKeyRef = nil
-        if hotKeyHandler == nil {
-            var pressed = EventTypeSpec(eventClass: UInt32(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-            InstallEventHandler(
-                GetApplicationEventTarget(),
-                { _, event, _ -> OSStatus in
-                    guard let event, let id = hotKeyID(of: event),
-                          id.signature == fourCharCode("NAWI"), id.id == 3
-                    else { return OSStatus(eventNotHandledErr) }
-                    Task { @MainActor in PointerAsk.shared.ask() }
-                    return noErr
-                },
-                1,
-                &pressed,
-                nil,
-                &hotKeyHandler
-            )
-        }
-        let saved = UserDefaults.standard.string(forKey: Self.storageKey) ?? Self.defaultShortcut
-        guard saved.lowercased() != "off" else { return }
+        refused = nil
+        guard Self.isOn else { return }
+        let saved = Self.saved
         guard let parsed = Self.parse(saved) else {
+            refused = saved
             ModuleLog.app("[WhatIsThis] %@ is not a shortcut this Mac can register", saved)
             return
         }
         var ref: EventHotKeyRef?
-        let status = RegisterEventHotKey(parsed.key, parsed.modifiers, EventHotKeyID(signature: fourCharCode("NAWI"), id: 3),
-                                         GetApplicationEventTarget(), 0, &ref)
+        let status = AppHotKey.pointer.register(parsed.key, modifiers: parsed.modifiers, into: &ref)
         guard status == noErr, let ref else {
+            refused = saved
             ModuleLog.app("[WhatIsThis] %@ could not be registered: %d", saved, status)
             if toldTaken.insert(saved).inserted {
                 NativeAgentNotifications.post(
@@ -70,41 +71,25 @@ final class PointerAsk {
     }
 
     func ask() {
-        guard let appModel, !asking else { return }
-        let engine = appModel.engine
-        let session = engine.selectedConversationID
-        let unsentTitle = "What is this? was not sent"
-        guard !session.isEmpty else {
-            notice(appModel, title: unsentTitle, "Choose a conversation before asking.")
-            return
-        }
+        guard hotKeyRef != nil, let appModel, !asking else { return }
+        let point = SystemMacPointerPositionSource().currentPosition()
         asking = true
         Task { @MainActor in
             defer { self.asking = false }
-            switch await MacPointerSight.read(dataRoot: engine.dataRoot) {
-            case .failure(let refusal):
-                self.notice(appModel, title: unsentTitle, refusal.notice)
+            switch await MacPointerSight.read(at: point, dataRoot: appModel.engine.dataRoot) {
+            case .failure(let refusal): self.notice(appModel, title: Self.question, refusal.notice)
             case .success(let sight):
-                let attachments = sight.crop.map { crop in
-                    [FaceAttachment(id: UUID().uuidString, name: crop.name, mimeType: crop.mime,
-                                    byteCount: crop.data.count, resource: nil, bytes: crop.data)]
-                } ?? []
-                do {
-                    let reply = try await engine.faceActs.handle(.send(.init(session: session, text: Self.words(sight),
-                        attachments: attachments, expectedSelection: session, options: .init(hideUserBubble: false))))
-                    switch reply {
-                    case .accepted, .committed:
-                        if let gap = sight.cropGap { self.notice(appModel, title: "Asked without a picture", gap) }
-                        if case .committed(let result) = reply, let failure = result.publicationFailure {
-                            self.notice(appModel, title: "What is this? was sent", failure.message)
-                        }
-                    case .refused(let failure), .failed(let failure): throw failure
-                    default:
-                        self.notice(appModel, title: unsentTitle, "The question was not accepted.")
-                    }
-                } catch {
-                    self.notice(appModel, title: unsentTitle, error.localizedDescription)
+                var handed = HandOver(thing: Self.thing(sight), asking: Self.question)
+                handed.subject = sight.subject
+                var gap = sight.cropGap
+                if let crop = sight.crop {
+                    do {
+                        let picture = try await MacChatFiles.shared.keepScreen(crop.data, pointer: crop.pointer, root: appModel.engine.dataRoot)
+                        handed.pictures = [picture]
+                    } catch { gap = "I couldn’t keep the picture of that spot. " + error.localizedDescription }
                 }
+                AppDelegate.handOver(handed)
+                if let gap { self.notice(appModel, title: "No picture came along", gap) }
             }
         }
     }
@@ -114,15 +99,15 @@ final class PointerAsk {
         NativeAgentNotifications.post(title: title, body: body)
     }
 
-    static func words(_ sight: MacPointerSight) -> String {
-        var place = "Under my pointer in \(sight.app ?? "an app")"
-        if let element = sight.element {
-            let role = element.role.hasPrefix("AX") ? String(element.role.dropFirst(2)) : element.role
-            place += ": \(role)" + (element.title.map { " \"\($0)\"" } ?? "") + (element.value.map { ", value \"\($0)\"" } ?? "")
-        }
-        place += " at screen (\(Int(sight.x.rounded())), \(Int(sight.y.rounded())))."
-        if let gap = sight.cropGap { place += " " + gap }
-        return "What is this? (\(place))"
+    private static func thing(_ sight: MacPointerSight) -> InHand {
+        let app = sight.app ?? "another app"
+        let source = InHand.Source(app: app, bundle: sight.bundle, window: sight.window)
+        if let words = sight.selection { return InHand(.words, line: words, message: "", words: words, from: source) }
+        let said = [sight.element?.title, sight.element?.value].compactMap { $0 }.filter { !$0.allSatisfy(\.isWhitespace) }
+        let role = sight.element.map { $0.role.hasPrefix("AX") ? String($0.role.dropFirst(2)) : $0.role }
+        let place = "At screen (\(Int(sight.x.rounded())), \(Int(sight.y.rounded())))"
+        return InHand(.thing, line: said.first ?? "What's under your pointer in " + app, message: "",
+                      words: ([role].compactMap { $0 } + said + [place]).joined(separator: "\n"), from: source)
     }
 
     static func parse(_ shortcut: String) -> (key: UInt32, modifiers: UInt32)? {

@@ -11,10 +11,8 @@ import Dispatch
 extension AppActions {
     @concurrent static func parts(_ message: String?, pages: PartFaces?, dataRoot: URL, turn: Turn?) async -> PreparedWorkspaceGlance {
         guard let pages else { return PreparedWorkspaceGlance("Your own parts could not be read: the app door has not started.") }
-        do {
-            _ = try await pages.authoredPageDescriptions()
-        } catch {
-            return PreparedWorkspaceGlance("Parts could not be ranked: " + error.localizedDescription)
+        if let failure = await pages.authoredPageCatalog().failure {
+            return PreparedWorkspaceGlance("Parts could not be ranked: " + failure.message)
         }
         var timings: [String: JSONValue] = [:]
         var readStart = DispatchTime.now().uptimeNanoseconds
@@ -23,21 +21,20 @@ extension AppActions {
             timings[name] = .int(Int64((now - readStart) / 1_000_000)); readStart = now
         }
         defer { TurnTraceBus.fireFromContext(kind: "context.parts.summary", payload: .object(["stageMs": .object(timings)]), turn: turn) }
-        func call(_ action: AppAction) -> String? { action.authored ? action.id : nil }
         do {
-            let snapshot = try await inventory(dataRoot: dataRoot, turn: turn)
-            measured("inventory")
-            let callable = snapshot.actions.compactMap { action in call(action).map { ($0, action) } }
-            if callable.isEmpty {
-                return PreparedWorkspaceGlance(try AbilityStore(dataRoot: dataRoot).files(kind: .part).isEmpty
-                    ? "Your abilities: no saved abilities."
-                    : "Your abilities: none callable. Read ability.list for saved versions and their status.")
-            }
             let store = AbilityStore(dataRoot: dataRoot)
-            let catalog = try store.catalog()
+            let (callable, catalog) = try store.withCatalog { snapshot in
+                (try ActionCatalogue.read(snapshot, dataRoot: dataRoot, turn: turn).authored, snapshot.catalog)
+            }
+            measured("inventory")
+            if callable.isEmpty {
+                return PreparedWorkspaceGlance(catalog.files.contains { $0.kind == .part }
+                    ? "Your abilities: none callable. Read ability.list for saved versions and their status."
+                    : "Your abilities: no saved abilities.")
+            }
             let states = catalog.states
             let files = Dictionary(uniqueKeysWithValues: catalog.files.filter { $0.kind == .part }.map { ($0.id, $0) })
-            let own = callable.filter { _, action in
+            let own = callable.filter { action in
                 guard let file = files[action.tool] else { return true }
                 return !AbilityStore.isSeed(file)
             }
@@ -45,23 +42,22 @@ extension AppActions {
                 guard let file = files[action.tool] else { return false }
                 return !(file.metadata["wake"]?.arrayValue ?? []).isEmpty
             }
-            let rows = own.filter { !onItsOwn($0.1) }
+            let rows = own.filter { !onItsOwn($0) }
             let autonomous = own.count - rows.count
             measured("states_kept")
             let preview = message == nil
             let namedIDs = named(message ?? "")
-            let excluded = Set(rows.map { "-" + $0.0.lowercased() }).intersection(namedIDs)
             let clock = DateFormatter()
-            clock.locale = Locale(identifier: "en_US_POSIX"); clock.dateFormat = "h:mm a"
-            let lastRuns = Dictionary(uniqueKeysWithValues: Set(rows.map { $0.1.tool }).compactMap { id in
+            clock.locale = Locale(identifier: "en_US_POSIX"); clock.dateFormat = "MMM d, h:mm a"
+            let lastRuns = Dictionary(uniqueKeysWithValues: Set(rows.map(\.tool)).compactMap { id in
                 files[id].flatMap { file in lastRunNote(file, state: states[id], store: store, clock: clock) }.map { (id, $0) }
             })
-            let entries = rows.enumerated().compactMap { offset, row -> (
+            let entries = rows.enumerated().compactMap { offset, action -> (
                 offset: Int, id: String, named: Bool, evidence: Bool, failed: Bool, used: Date,
                 heading: String, tool: String, detail: String
             )? in
-                let (id, action) = row
-                guard !excluded.contains("-" + id.lowercased()) else { return nil }
+                let id = action.id
+                guard !namedIDs.contains("-" + id.lowercased()) else { return nil }
                 let isNamed = namedIDs.contains(id.lowercased()) || namedIDs.contains(action.tool.lowercased())
                 let description = firstSentence(action.schema?.description ?? action.label)
                 let state = states[action.tool]
@@ -118,10 +114,7 @@ extension AppActions {
 
     private static func partDescription(_ text: String) -> String {
         guard text.count > 100 else { return text }
-        let end = text.index(text.startIndex, offsetBy: 99)
-        let prefix = text[..<end]
-        let boundary = text[end].isWhitespace ? end : prefix.lastIndex(where: \.isWhitespace) ?? text.startIndex
-        return text[..<boundary].trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+        return TextBoundary.words(text.prefix(99), requireWhole: true).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
     }
 
     private static func usedAt(_ state: JSONValue?) -> Date? {
@@ -142,6 +135,7 @@ extension AppActions {
         let at = last["at"]?.stringValue.flatMap(NativeTimestampFormat.parseISO8601) ?? usedAt(state)
         let when = at.map { clock.string(from: $0) } ?? "(time unknown)"
         guard let outcome else { return ("last run " + when + " · outcome unavailable", false) }
+        guard outcome != "unconfirmed" else { return ("last run " + when + " · what it came to is not confirmed", false) }
         let reasonCode = fault["reason"]?.stringValue ?? last["reason"]?.stringValue
         let label = switch outcome {
         case "refused": "refused"

@@ -72,7 +72,7 @@ public enum OAuthGrantOperations {
     public static func randomHex(_ byteCount: Int) -> String {
         var bytes = [UInt8](repeating: 0, count: byteCount)
         arc4random_buf(&bytes, bytes.count)
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        return SHA256Hex.encode(bytes)
     }
 
     public static func postToken(_ endpoint: String, _ body: [String: String], json: Bool = false, basic: Bool = false) async throws -> [String: Any] {
@@ -332,7 +332,7 @@ public enum OAuthGrantOperations {
     }
 }
 
-private final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
+final class NoRedirect: NSObject, URLSessionTaskDelegate, Sendable {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
 }

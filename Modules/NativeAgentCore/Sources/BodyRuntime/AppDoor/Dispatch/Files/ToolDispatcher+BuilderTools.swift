@@ -54,19 +54,20 @@ extension ToolDispatcher {
         }
         return roots
     }
+    static func builderLaunchDirectory(_ raw: String) -> URL {
+        URL(fileURLWithPath: NativeAgentWorkspaceRoot.fileSpelling(raw)).standardizedFileURL.resolvingSymlinksInPath()
+    }
+
     static func builderNormalizeCwd(
         _ raw: String,
         dataRoot: URL = PersistenceCore.defaultDataRoot(),
-        allowOutsideWorkspace: Bool = false
+        allowOutsideWorkspace: Bool = false, fullMacLaunch: Bool = false
     ) -> (path: String, rejection: String?, detail: String?) {
-        let url = URL(fileURLWithPath: NativeAgentWorkspaceRoot.fileSpelling(raw))
-            .standardizedFileURL
-            .resolvingSymlinksInPath()
-        let resolved = url.path
+        let resolved = builderLaunchDirectory(raw).path
         var isDir: ObjCBool = false
         guard resolved.hasPrefix("/"), FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir),
               isDir.boolValue else {
-            return (resolved, "working_directory_invalid", "working_directory must resolve to an existing absolute directory.")
+            return (resolved, "working_directory_invalid", "cwd must resolve to an existing directory.")
         }
         for root in builderAllowedRoots(dataRoot: dataRoot) {
             if NativeAgentWorkspaceRoot.relativePath(resolved, under: root.path) != nil {
@@ -74,12 +75,12 @@ extension ToolDispatcher {
             }
         }
         if let reason = MacControlSensitivePathFence.reason(forPath: resolved)
-            ?? MacControlSensitivePathFence.protectedSystemMutationReason(forPath: resolved) {
+            ?? MacControlSensitivePathFence.protectedSystemMutationReason(forPath: resolved, includingProtectedDescendants: !fullMacLaunch) {
             return (resolved, "working_directory_sensitive_path_denied", reason)
         }
         return allowOutsideWorkspace ? (resolved, nil, nil)
             : (resolved, "working_directory_outside_workspace_denied", """
-                An external coding directory requires active Full Mac YOLO with outside-workspace access set to allow.
+                This shell sandbox requires a workspace or source directory.
                 """)
     }
     static func builderSourceCheckoutRequiredEnvelope(tool: String, dataRoot: URL) -> JSONValue {
@@ -105,7 +106,7 @@ extension ToolDispatcher {
             "tool": .string(tool),
             "reason": .string("source_checkout_required"),
             "workspace_root": .string(builderWorkspaceRoot(dataRoot: dataRoot).path),
-            "runId": .string(runId),
+            "run_id": .string(runId),
             "audit_path": .string(auditURL.path),
             "detail": .string(
                 """
@@ -245,9 +246,15 @@ extension ToolDispatcher {
             ]))
         }
     }
-    static func impl_shell(turn: Turn, input: some ShellCommandArgs, dataRoot: URL = PersistenceCore.defaultDataRoot(),
+    static func impl_shell(turn: Turn, input: ShellArgs, dataRoot: URL = PersistenceCore.defaultDataRoot(),
                            executable: String = "/bin/sh", toolName: String = "shell") async -> JSONValue {
-        let cmd = input.cmd
+        let cmd: String, directory: String?, seconds: Int?
+        switch input {
+        case .follow(let id, let stop):
+            return await BodyCommands.shared.follow(id, stop: stop, tool: toolName, turn: turn)
+        case .launch(let words, let cwd, let wait):
+            (cmd, directory, seconds) = (words, cwd, wait)
+        }
         guard !cmd.isEmpty else {
             return .object([
                 "status": .string("failed"),
@@ -258,8 +265,8 @@ extension ToolDispatcher {
                 "detail": .string("Pass the command to run as cmd, a non-empty string."),
             ])
         }
-        let cwd = builderResolveCwd(input.cwd, dataRoot: dataRoot, workspaceDefault: true)
-        let timeout = builderResolveTimeout(input.timeoutSeconds, defaultSeconds: 120, maxSeconds: 600)
+        let cwd = builderResolveCwd(directory, dataRoot: dataRoot, workspaceDefault: true)
+        let timeout = builderResolveTimeout(seconds, defaultSeconds: 120, maxSeconds: 600)
         if builderCommandInvokesXcodebuild(cmd) {
             do {
                 if try await builderShellSandboxMode(dataRoot: dataRoot) != .off {
@@ -273,10 +280,11 @@ extension ToolDispatcher {
             executable: executable,
             args: ["-c", cmd],
             cwd: cwd,
-            timeoutSeconds: timeout,
+            timeoutSeconds: BodyCommands.wait(timeout, turn: turn),
             sourcePayloadForAudit: cmd,
             dataRoot: dataRoot,
-            exitIsAnswer: true
+            exitIsAnswer: true,
+            outlives: true
         )
     }
     static func impl_git(turn: Turn, input: GitArgs, dataRoot: URL = PersistenceCore.defaultDataRoot()) async -> JSONValue {
@@ -331,7 +339,7 @@ extension ToolDispatcher {
         } else if let filter = input.filter.flatMap({ JSONValue.string($0).trimmedString }) {
             selectors += ["--filter", filter]
         }
-        var args = ["swift", command, "--package-path", packagePath, "--configuration", configuration]
+        var args = ["swift", command, "--package-path", ".", "--configuration", configuration]
         if let requested = input.jobs {
             let jobs = max(1, min(64, requested))
             args += ["--jobs", "\(jobs)"]

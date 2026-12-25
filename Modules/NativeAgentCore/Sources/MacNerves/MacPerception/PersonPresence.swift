@@ -2,7 +2,7 @@ import Foundation
 import NativeAgentShared
 import PersistenceCore
 
-// Blueprint: | `PersonPresence.swift` | One Mac/phone presence; phone departure arms physical return, missing evidence stays unknown |
+// Blueprint: | `PersonPresence.swift` | One Mac/phone presence; phone departure arms physical return, missing phone evidence stays unknown |
 public enum PersonPresence {
     public static let phoneFreshFor = PhoneSenseHistory.freshFor
     public struct Reading: Sendable {
@@ -10,19 +10,16 @@ public enum PersonPresence {
         public let transition: (here: Bool, since: Date)?
     }
 
-    package static func firstMovement(in events: [PhoneSenseEvent], after lastPersonInput: Date?) -> PhoneSenseEvent? {
-        guard let lastPersonInput else { return nil }
-        return events.filter { $0.isMovement && $0.timestamp > lastPersonInput }.min { $0.timestamp < $1.timestamp }
+    package static func firstMovement(in events: [PhoneSenseEvent], after lastPersonInput: Date) -> PhoneSenseEvent? {
+        events.filter { $0.isMovement && $0.timestamp > lastPersonInput }.min { $0.timestamp < $1.timestamp }
     }
 
     public static func read(dataRoot: URL, now: Date = Date()) -> Reading {
         let mac = MacPersonInput.presence()
-        let lastPersonInput = (MacPersonInput.idle()?.seconds).map { now.addingTimeInterval(-$0) }
+        let lastPersonInput = MacPersonInput.lastInput
         var transition = MacPersonInput.presenceChange()
-        var lines = [mac.map { $0.here
-            ? "at the computer (Mac input, \(Int($0.seconds))s ago)"
-            : "away from computer \(Int($0.seconds / 60))m (Mac input)" }
-            ?? "computer presence unknown (Mac input unavailable)"]
+        var lines = [mac.here ? "at the computer (Mac input, \(Int(mac.seconds))s ago)"
+            : "away from computer \(Int(mac.seconds / 60))m (Mac input)"]
         do {
             let places = try PhonePlaceHistory.read(dataRoot)
             let senses = try PhoneSenseHistory.read(dataRoot)
@@ -37,22 +34,23 @@ public enum PersonPresence {
                         place\(fresh(place.timestamp) ? "" : ", last observation"))
                         """)
             }
-            var latest: [PhoneSenseEvent.Source: PhoneSenseEvent] = [:]
-            for event in senses where !event.isSetup && (latest[event.source].map({ $0.timestamp < event.timestamp }) ?? true) { latest[event.source] = event }
+            let history = PhoneSenseHistory.Latest(senses)
+            let latest = history.readings
             for source in PhoneSenseEvent.Source.allCases where source != .location {
                 guard let event = latest[source], fresh(event.timestamp) else { continue }
                 lines.append(PhoneSenseHistory.observationLine(event, now: now))
             }
-            let setups = senses.filter(\.isSetup)
-            let latestSetup = PhoneSenseEvent.Source.allCases.compactMap { source in
-                setups.filter { $0.source == source }.max { $0.timestamp < $1.timestamp }
+            let latestSetup = history.orderedSetups
+            let setupCheckedAt = PhoneSenseHistory.setupCheckedAt(dataRoot, setups: latestSetup)
+            let needsSetup = latestSetup.filter { !($0.setup?.missing.isEmpty ?? false) }.map { setup in
+                setup.source.title + (fresh(PhoneSenseHistory.confirmedAt(setup, checkedAt: setupCheckedAt)) ? ""
+                    : " (when last reported, current setup unconfirmed)")
             }
-            let needsSetup = latestSetup.filter { !($0.setup?.missing.isEmpty ?? false) }.map { $0.source.title }
             if !needsSetup.isEmpty {
                 lines.append(
                     """
-                        phone setup missing for \(needsSetup.joined(separator: ", ")); read app {page:\"pairing\",item:\"phone-senses\"} for the missing steps \
-                        and phone senses guide
+                        phone setup missing for \(needsSetup.joined(separator: ", ")); read app {page:\"pairing\",item:\"phone-senses\"} \
+                        for the missing steps and phone senses guide
                         """)
             } else if latestSetup.count < PhoneSenseEvent.Source.allCases.count {
                 lines.append("phone sense setup not fully reported; open the paired phone app, then read app {page:\"pairing\",item:\"phone-senses\"}")
@@ -76,7 +74,7 @@ public enum PersonPresence {
             }
             if let charging = latest[.charging], charging.value == "charging", charging.localNight == true,
                fresh(charging.timestamp), let motion = latest[.motion], motion.value == "stationary", motion.supportsPresenceInference, fresh(motion.timestamp),
-               mac?.here != true {
+               !mac.here {
                 lines.append("probably asleep (inference: phone charging, phone stationary, phone-local night)")
             }
         } catch {

@@ -1,6 +1,5 @@
 import AppKit
 import Combine
-import MindCore
 import Foundation
 import MacNerves
 import NativeAgentCore
@@ -8,23 +7,20 @@ import NativeAgentShared
 import Observation
 import PersistenceCore
 import DeskCore
-import UserNotifications
-// Blueprint: | `MacIntegrationFacade.swift` | Publish checked grants and refresh watch readiness when local access or the authored catalog changes |
+// Blueprint: | `MacIntegrationFacade.swift` | Publish the checked grants and whether Mail can be read |
 
 @MainActor @Observable
-public final class MacIntegrationFacade: MacAssistantStatusClient {
+public final class MacIntegrationFacade {
     struct SystemStatusesDidChange: BodyRootMessage {
         let root: URL
     }
+    struct MailReadinessDidChange: BodySignal {}
     public nonisolated let dataRoot: URL
-    private nonisolated let deviceSync: DeviceSync?
-    private nonisolated let platform: AppConnectorStatusPlatform
     public var permissions: [String: MacIntegrationPermission] {
         if case .success(let snapshot)? = checkedPermissions { return snapshot.permissions }
         return [:]
     }
     public private(set) var systemStatuses: [String: String] = [:]
-    public private(set) var watchState: MacAssistantWatchSetupLoadState = .loading
     public private(set) var checkedPermissions: Result<MacIntegrationPermissionStore.Snapshot, Error>?
     private var remindersReadable: Bool? {
         guard let checkedPermissions, let grant = systemStatuses[MacIntegrationID.reminders] else { return nil }
@@ -32,7 +28,6 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
         return snapshot.allows(MacIntegrationID.reminders, mode: .read) && grant == LocalPIMConnectorActions.EventKitAuthorization.granted.rawValue
     }
     @ObservationIgnored private lazy var permissionRead = LatestRead()
-    @ObservationIgnored private lazy var watchRead = LatestRead()
     @ObservationIgnored private lazy var mailCheckRead = LatestRead()
     @ObservationIgnored private var permissionObservation: NotificationCenter.ObservationToken?
     @ObservationIgnored private var activationObservation: AnyCancellable?
@@ -60,10 +55,8 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
     private var mailPathGap: (status: String, word: String, next: String?)?
     private nonisolated static let mailCheckGrants = [AppleScriptExecution.automationStatusKey(app: "Mail"), "fullDiskAccess"]
 
-    public nonisolated init(dataRoot: URL, deviceSync: DeviceSync?, platform: AppConnectorStatusPlatform) {
+    public nonisolated init(dataRoot: URL) {
         self.dataRoot = dataRoot
-        self.deviceSync = deviceSync
-        self.platform = platform
     }
 
     private nonisolated static func mailCheckFile(_ dataRoot: URL) -> URL {
@@ -78,15 +71,17 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
         return ((status, word, saved["next"]), saved.filter { mailCheckGrants.contains($0.key) })
     }
 
+    nonisolated static let mailNeedsAccount = "I can’t see an account in Apple Mail."
+
     nonisolated static func mailReadPathGap() -> (status: String, word: String, next: String?)? {
         typealias Gap = (status: String, word: String, next: String?)
         let files = FileManager.default
         let library = files.homeDirectoryForCurrentUser.appendingPathComponent("Library/Mail")
-        let noAccount: Gap = ("needs_setup", "Needs a Mail account",
-                              "Add and enable a Mail account in System Settings → Internet Accounts, then open Mail once.")
+        let noAccount: Gap = ("needs_setup", mailNeedsAccount,
+                              "For Apple Mail, turn on Mail in Internet Accounts and open Mail. Other apps and sites work separately.")
         let noAccess: Gap = ("needs_permission", "Needs Full Disk Access",
                              "Turn on NativeAgent in System Settings → Privacy & Security → Full Disk Access; Mail's index is read there.")
-        let noIndex: Gap = ("needs_setup", "Mail has no index yet", "Open Mail once so it builds its index, then check again.")
+        let noIndex: Gap = ("needs_setup", "Apple Mail isn’t ready", "Open Apple Mail once, then check again.")
         func gap(_ error: Error, missing: Gap) -> Gap {
             guard let error = error as? CocoaError else { return ("unavailable", "Mail's store unreadable", error.localizedDescription) }
             if [.fileReadNoSuchFile, .fileNoSuchFile].contains(error.code) { return missing }
@@ -119,6 +114,7 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
         } catch {
             nativeLog("Mail check result not kept on disk: %@", error.localizedDescription)
         }
+        NotificationCenter.default.post(Self.MailReadinessDidChange())
     }
 
     public func observePermissionChanges() {
@@ -130,44 +126,39 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
                 guard root == nil || root?.standardizedFileURL == self.dataRoot.standardizedFileURL else { return }
                 await self.refresh()
             case .preflightCompleted:
-                await self.refresh(refreshWatches: false)
+                await self.refresh()
             }
         }
         activationObservation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didActivateApplicationNotification)
             .receive(on: DispatchQueue.main)
             .map { notice in
                 let app = notice.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                return PersonOnlyWindows.isOwnProcess(app?.processIdentifier)
+                return PersonOnlyWindows.isOwnProcess(app?.pid)
             }
             .removeDuplicates()
             .filter { $0 }
             .sink { [weak self] _ in
-                Task { @MainActor [weak self] in await self?.refresh(refreshWatches: false) }
+                Task { @MainActor [weak self] in await self?.refresh() }
             }
     }
 
     @discardableResult
-    public func refresh(refreshWatches: Bool = true) async -> Result<MacIntegrationPermissionStore.Snapshot, Error> {
-        await refresh(refreshWatches: refreshWatches, afterRemindersDenial: false)
+    public func refresh() async -> Result<MacIntegrationPermissionStore.Snapshot, Error> {
+        await refresh(afterRemindersDenial: false)
     }
 
     func refreshAfterRemindersDenial() async {
-        _ = await refresh(refreshWatches: false, afterRemindersDenial: true)
+        _ = await refresh(afterRemindersDenial: true)
     }
 
-    private func refresh(refreshWatches: Bool, afterRemindersDenial: Bool, recoversWatches: Bool = true) async -> Result<MacIntegrationPermissionStore.Snapshot, Error> {
+    private func refresh(afterRemindersDenial: Bool) async -> Result<MacIntegrationPermissionStore.Snapshot, Error> {
         if permissionWatcher == nil {
             let permissions = dataRoot.appendingPathComponent("security/mac_integration_permissions.json")
-            let catalog = dataRoot.appendingPathComponent("abilities/mac-watch-catalog.js").standardizedFileURL
-            let watcher = await FileChangeWatcher.armed(paths: [permissions, catalog]) { [weak self] path in
-                Task { @MainActor in
-                    if path == catalog { await self?.refreshWatches() }
-                    else { _ = await self?.refresh() }
-                }
+            let watcher = await FileChangeWatcher.armed(paths: [permissions]) { [weak self] _ in
+                Task { @MainActor in _ = await self?.refresh() }
             }
             if permissionWatcher == nil { permissionWatcher = watcher } else { watcher.cancel() }
         }
-        var needsWatches = false
         let (result, _, _) = await permissionRead.read {
             let result: Result<MacIntegrationPermissionStore.Snapshot, Error>
             do { result = .success(try await MacIntegrationPermissionStore(dataRoot: dataRoot).snapshotChecked()) }
@@ -176,11 +167,11 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
             let gap = await Task.detached(priority: .userInitiated) { Self.mailReadPathGap() }.value
             return (result, grants, gap)
         } publish: { result, grants, gap in
-            let previousAccess = recoversWatches && checkedPermissions != nil ? localStatusProjection() : nil
             let remindersWereReadable = remindersReadable
             if case .success(let prior)? = checkedPermissions, case .success(let snapshot) = result,
                prior.permissions["mail"] != snapshot.permissions["mail"] { keepMailCheck(nil) }
             checkedPermissions = result
+            let gapChanged = mailPathGap.map { [$0.status, $0.word, $0.next ?? ""] } != gap.map { [$0.status, $0.word, $0.next ?? ""] }
             mailPathGap = gap
             if mailCheck != nil, Self.mailCheckGrants.contains(where: { key in
                 guard let live = grants[key], !["unknown", "app_not_running"].contains(live) else { return false }
@@ -188,17 +179,10 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
             }) { keepMailCheck(nil) }
             let grantsChanged = systemStatuses != grants
             systemStatuses = grants
-            if let previousAccess { needsWatches = previousAccess != localStatusProjection() }
+            if gapChanged { NotificationCenter.default.post(Self.MailReadinessDidChange()) }
             if grantsChanged { Self.SystemStatusesDidChange(root: dataRoot).post() }
             wakeRemindersAfterAccessRecovery(wasReadable: afterRemindersDenial ? false : remindersWereReadable)
         }
-        if recoversWatches {
-            switch watchState {
-            case .unavailable, .stale: needsWatches = true
-            case .current, .loading: break
-            }
-        }
-        if needsWatches || (refreshWatches && watchState.response != nil) { await self.refreshWatches(refreshPermissions: false) }
         return result
     }
 
@@ -227,7 +211,7 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
     }
 
     public func macIntegrationPermissionsSnapshot() async throws -> [String: [String: Bool]] {
-        let snapshot = try await refresh(refreshWatches: false).get()
+        let snapshot = try await refresh().get()
         return snapshot.permissions.reduce(into: [:]) { projection, entry in
             var axes: [String: Bool] = [:]
             if MacIntegrationID.supportsRead(entry.key) { axes["read"] = entry.value.read }
@@ -256,118 +240,31 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
         }
     }
 
-    public func refreshWatches(refreshPermissions: Bool = true) async {
-        _ = try? await readWatches(lightweight: false, refreshPermissions: refreshPermissions)
-    }
-
-    public nonisolated func macAssistantStatus(lightweight: Bool) async throws -> MacAssistantStatusResult {
-        try await readWatches(lightweight: lightweight, refreshPermissions: true)
-    }
-
-    private func readWatches(lightweight: Bool, refreshPermissions: Bool) async throws -> MacAssistantStatusResult {
-        let result = await watchRead.read {
-            if refreshPermissions { _ = await refresh(refreshWatches: false, afterRemindersDenial: false, recoversWatches: false) }
-            do {
-                guard let deviceSync else { throw CocoaError(.featureUnsupported) }
-                let availableTools = ToolDispatcher.catalogRegisteredToolNames
-                let push = await ConnectorReadiness.mobilePushStatus(deviceSync: deviceSync)
-                let macControl: (status: String, nextStep: String)
-                let notifications: (status: String, nextStep: String)
-                let trust: Result<[String: JSONValue], Error>
-                do {
-                    trust = .success(try await TrustCenter(dataRoot: dataRoot).loadTrustPolicyChecked())
-                } catch {
-                    trust = .failure(error)
-                }
-                switch trust {
-                case .failure(let error):
-                    let issue = UserFacingError.message(error, action: "read Mac watch policy")
-                    macControl = ("unavailable", issue)
-                    notifications = ("unavailable", issue)
-                case .success(let policy):
-                    let macPolicy = policy["macControlPolicy"]?.objectValue ?? [:]
-                    typealias Field = MacControlPolicyWireSnapshot.CodingKeys
-                    let macEnabled = macPolicy[Field.enabled.rawValue] == .bool(true)
-                    let notificationsAllowed = macPolicy[Field.notificationsAllowed.rawValue].map { $0 == .bool(true) } ?? true
-                    do {
-                        let macProven = try await ConnectorReadiness.isProven(id: "mac", root: dataRoot, platform: platform)
-                        macControl = (!macEnabled ? "needs_policy" : macProven ? "ready" : "probe_needed",
-                                      !macEnabled ? "Turn on Mac control above." : macProven ? "" : "Run mac.self_test once to prove the bridge.")
-                    } catch {
-                        macControl = ("unavailable", UserFacingError.message(error, action: "read Mac control proof"))
-                    }
-                    if !(macEnabled && notificationsAllowed) {
-                        notifications = ("needs_policy", "Turn on Notifications under Advanced Mac control, then send a test notification.")
-                    } else {
-                        let center = UNUserNotificationCenter.current()
-                        let settings = await center.notificationSettings()
-                        switch settings.authorizationStatus {
-                        case .authorized, .provisional:
-                            let delivered = await center.deliveredNotifications()
-                            notifications = (delivered.isEmpty ? "probe_needed" : "ready",
-                                             delivered.isEmpty ? "Send a notification to prove delivery; no delivered notification is currently retained." : "")
-                        case .denied, .notDetermined:
-                            notifications = ("needs_permission", "Allow NativeAgent notifications in macOS notification settings.")
-                        default:
-                            notifications = ("unavailable", "macOS notification authorization evidence is unavailable.")
-                        }
-                    }
-                }
-                let response = try await MacAssistantStatusResult.compose(
-                    macControl: macControl, notifications: notifications, pushStatus: push,
-                    availableTools: availableTools,
-                    localStatuses: localStatusProjection(),
-                    schedulerActions: try AppActions.seedActions.filter {
-                        $0.schema?.macIntegration?.integration == MacIntegrationID.scheduler
-                    }.map(\.id),
-                    watchCatalog: { [dataRoot] in try await MacAssistantParts.watchCatalog(dataRoot: dataRoot) })
-                return Result<MacAssistantStatusResult, Error>.success(response)
-            } catch {
-                return .failure(error)
-            }
-        } publish: { result in
-            let next: MacAssistantWatchSetupLoadState
-            switch result {
-            case .success(let response): next = .current(response)
-            case .failure(let error): next = watchState.afterFailure(UserFacingError.message(error, action: "refresh background watches"))
-            }
-            if !watchState.hasSameContent(as: next) {
-                watchState = next
-                NotificationCenter.default.post(Self.WatchesDidChange())
-            }
-        }
-        return try result.get().projected(lightweight: lightweight)
-    }
-
     public func mailReadiness(check: Bool) async -> (status: String, word: String, next: String?) {
         if check { await checkMail() }
-        else { await refresh(refreshWatches: false) }
+        else { await refresh() }
         return currentMailReadiness()
     }
 
     public func checkMail() async {
-        guard case .success(let snapshot) = await refresh(refreshWatches: false, afterRemindersDenial: false, recoversWatches: false),
-              snapshot.permissions["mail"]?.read == true else {
-            await refreshWatches(refreshPermissions: false)
-            return
-        }
+        guard case .success(let snapshot) = await refresh(),
+              snapshot.permissions["mail"]?.read == true else { return }
         _ = await mailCheckRead.read { () -> (status: String, word: String, next: String?) in
             let evidence: (status: String, word: String, next: String?)
             do {
-                evidence = MacAssistantStatusResult.mailReadiness(from: try await MacAssistantParts.verb("mail.recent", input: ["limit": .int(1)],
+                evidence = MailCheckWords.readiness(from: try await MacAssistantParts.verb("mail.recent", input: ["limit": .int(1)],
                     dataRoot: dataRoot, envelope: .personOnMac("mac_ui:mail.check")))
             } catch {
                 evidence = (status: "failed", word: "Check failed", next: UserFacingError.cause(error, action: "check Mail"))
             }
-            _ = await refresh(refreshWatches: false, afterRemindersDenial: false, recoversWatches: false)
+            await refresh()
             return evidence
         } publish: { evidence in
             permissionRead.write { keepMailCheck(evidence) }
         }
-        await refreshWatches(refreshPermissions: false)
     }
 
-    private func currentMailReadiness() -> (status: String, word: String, next: String?) {
+    func currentMailReadiness() -> (status: String, word: String, next: String?) {
         guard let checkedPermissions else {
             return ("unavailable", "Permission evidence unavailable", "Refresh Mac Integrations to read Mail access.")
         }
@@ -393,62 +290,7 @@ public final class MacIntegrationFacade: MacAssistantStatusClient {
         }
     }
 
-    private func localStatusProjection() -> [String: [String: JSONValue]] {
-        let integrations = [("local_mail", "mail"), ("local_calendar", "calendar"), ("local_reminders", "reminders")]
-        return Dictionary(uniqueKeysWithValues: integrations.map { id, integration in
-            if integration == "mail" {
-                let readiness = currentMailReadiness()
-                var status = ["status": JSONValue.string(readiness.status)]
-                if let next = readiness.next { status["nextStep"] = .string(next) }
-                return (id, status)
-            }
-            if case .failure(let error)? = checkedPermissions {
-                return (id, ["status": .string("unavailable"), "detail": .string(error.localizedDescription)])
-            }
-            if permissions[integration]?.read != true {
-                return (id, ["status": .string("needs_policy"), "detail": .string("Read access is disabled in Mac Integrations."), "nextStep": .string(
-                    "Enable read access in Mac Integrations.")])
-            }
-            let authorization = systemStatuses[integration].flatMap(LocalPIMConnectorActions.EventKitAuthorization.init(rawValue:)) ?? .unknown
-            return (id, LocalPIMConnectorActions.authorizationStatusPayload(localId: id, authorization: authorization))
-        })
-    }
-
     public nonisolated static func badgeKey(_ status: SystemPermissionStatus) -> String {
         status == .notDetermined ? "not_determined" : status.rawValue
-    }
-}
-
-extension MacIntegrationFacade {
-    struct WatchesDidChange: BodySignal {}
-}
-
-public enum MacAssistantWatchSetupLoadState: Equatable, Sendable {
-    case loading
-    case current(MacAssistantStatusResult)
-    case stale(MacAssistantStatusResult, message: String)
-    case unavailable(message: String)
-
-    public var response: MacAssistantStatusResult? {
-        switch self {
-        case .current(let response), .stale(let response, _): response
-        case .loading, .unavailable: nil
-        }
-    }
-
-    func afterFailure(_ message: String) -> Self {
-        guard let response else { return .unavailable(message: message) }
-        return .stale(response, message: message)
-    }
-
-    func hasSameContent(as other: Self) -> Bool {
-        switch (self, other) {
-        case (.loading, .loading): true
-        case (.current(let left), .current(let right)): left.hasSameContent(as: right)
-        case (.stale(let left, let message), .stale(let right, let otherMessage)):
-            message == otherMessage && left.hasSameContent(as: right)
-        case (.unavailable(let message), .unavailable(let otherMessage)): message == otherMessage
-        default: false
-        }
     }
 }

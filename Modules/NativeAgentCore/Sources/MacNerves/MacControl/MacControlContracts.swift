@@ -66,7 +66,26 @@ public struct MacControlResult: Sendable, Equatable {
         return result
     }
 
-    public func toJSON(readContent: OwnedProgramRunner.ReadContent?, text: String? = nil, screenAfter: JSONValue? = nil) -> JSONValue {
+    package func told(readContent: OwnedProgramRunner.ReadContent?, text: String? = nil, screenAfter: JSONValue? = nil, came: ActCame? = nil) -> JSONValue {
+        var fields = output.objectValue ?? ["output": output]
+        fields["status"] = receiptStatus
+        fields["ok"] = .bool(ok)
+        fields["operation_state"] = operationState.map { .string($0.rawValue) }
+        fields["verification"] = verification.map { .string($0.rawValue) }
+        fields["http_status"] = httpStatus.map { .int(Int64($0)) }
+        if let error { fields["error"] = .string(error) }
+        if let text { fields["text"] = .string(text) }
+        if let came { fields[ActCame.key] = came.json }
+        fields["screen_after"] = screenAfter
+        if fields["remedy"] == .null { fields["remedy"] = nil }
+        let content = JSONValue.object(fields)
+        fields["operation_id"] = operationId.map(JSONValue.string)
+        let result = JSONValue.object(fields)
+        readContent?.record(result, content: content)
+        return result
+    }
+
+    public func toJSON(readContent: OwnedProgramRunner.ReadContent?, text: String? = nil, screenAfter: JSONValue? = nil, came: ActCame? = nil) -> JSONValue {
         let outputFields = output.objectValue ?? [:]
         var fields: [String: JSONValue] = [
             "status": receiptStatus,
@@ -82,6 +101,7 @@ public struct MacControlResult: Sendable, Equatable {
         ]
         fields["error"] = error.map(JSONValue.string)
         fields["text"] = text.map(JSONValue.string)
+        fields[ActCame.key] = came?.json
         fields["screen_after"] = screenAfter
         for key in ["delivery", "effects", "recorded", "delivered", "posted", "deferredUntil", "message", "notificationId"] {
             fields[key] = outputFields[key]
@@ -224,10 +244,8 @@ public let macControlDispatchableActions: Set<String> = Set([
     .union(macControlClipboardActions)
     .union(macControlDocumentReadActions)
 
-public var macControlLiveReadActions: Set<String> {
-    macControlAccessibilityReadActions.union(macControlClipboardReadActions)
-        .union(macControlDocumentReadActions).union(["file/read", "file/list", "spotlight"])
-}
+public let macControlLiveReadActions: Set<String> = macControlAccessibilityReadActions.union(macControlClipboardReadActions)
+    .union(macControlDocumentReadActions).union(["file/read", "file/list", "spotlight"])
 
 public let macControlAccessibilityReadActions: Set<String> = [
     "view",

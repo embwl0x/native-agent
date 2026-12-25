@@ -21,7 +21,7 @@ extension SenseHelperProcess {
             do {
                 try await postNews(SenseNews(senseID: record.id, version: record.version,
                     address: sourceAddress ?? record.corner.key,
-                    summary: "Watched path is absent.", at: Date()))
+                    summary: "Watched path is absent.", at: Date(), whose: []))
                 pendingChange = nil
                 sourceUnavailable = false
                 lastSkippedFileLinks = 0
@@ -39,7 +39,7 @@ extension SenseHelperProcess {
                 do {
                     try await postNews(SenseNews(senseID: record.id, version: record.version,
                         address: sourceAddress ?? record.corner.key,
-                        summary: "Source observation unavailable: " + failure.message, at: Date()))
+                        summary: "Source observation unavailable: " + failure.message, at: Date(), whose: []))
                 } catch {
                     await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
                 }
@@ -53,7 +53,7 @@ extension SenseHelperProcess {
         if sourceUnavailable {
             do {
                 try await postNews(SenseNews(senseID: record.id, version: record.version,
-                    address: sourceAddress ?? record.corner.key, summary: "Source observation available again.", at: Date()))
+                    address: sourceAddress ?? record.corner.key, summary: "Source observation available again.", at: Date(), whose: []))
                 sourceUnavailable = false
             } catch {
                 await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
@@ -70,7 +70,7 @@ extension SenseHelperProcess {
             if skippedLinks > 0 {
                 do {
                     try await postNews(SenseNews(senseID: record.id, version: record.version, address: sourceAddress ?? record.corner.key,
-                        summary: "Skipped symbolic links while watching the folder (\(skippedLinks) total).", at: Date()))
+                        summary: "Skipped symbolic links while watching the folder (\(skippedLinks) total).", at: Date(), whose: []))
                 } catch {
                     await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
                     return
@@ -98,7 +98,7 @@ extension SenseHelperProcess {
         }
         do {
             try await postNews(SenseNews(senseID: record.id, version: record.version,
-                address: sourceAddress ?? record.corner.key, summary: summary, at: Date()))
+                address: sourceAddress ?? record.corner.key, summary: summary, at: Date(), whose: []))
         } catch {
             await terminate(failure: HelperSenseRunner.failure(error, provenance: SenseProvenance(record: record)))
             return

@@ -13,9 +13,9 @@ public final class MoonshotTransport: ChatReasoningProfile {
 
     let session = ProviderHTTP.session
     private let endpoint = MoonshotTransport.defaultEndpoint
+    var address: URL? { endpoint }
     private let dataRootOverride: URL?
     public let telemetry: LLMCallTraceRecorder
-    let reasoningLedger = ToolCallReplayLedger<JSONValue>()
     let reasoningMode = ChatCompletionsStreamDecoder.ReasoningMode.content
 
     private var credentialRoot: URL { dataRootOverride ?? PersistenceCore.defaultDataRoot() }
@@ -49,7 +49,7 @@ public final class MoonshotTransport: ChatReasoningProfile {
         try OpenAITransport.applyTools(to: &body, tools: tools)
         try applyReasoningControls(to: &body, model: model, call: call)
         let replay = try await ChatReasoningReplay(self, body: &body, input: input)
-        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        request.httpBody = try WireBody.encode(body)
         return ChatCompletionsWire(request: request, label: "Moonshot", model: model, profile: self, call: call, reasoning: replay)
     }
 

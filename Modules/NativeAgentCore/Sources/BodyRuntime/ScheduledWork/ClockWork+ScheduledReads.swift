@@ -4,16 +4,19 @@ import NativeAgentCore
 import NativeAgentShared
 import PersistenceCore
 import DeskCore
-// Blueprint: | `ClockWork+ScheduledReads.swift` | Read watch deltas and scheduled scan news |
+import MacNerves
+// Blueprint: | `ClockWork+ScheduledReads.swift` | Read watch deltas, without what a granted sense already heard, every changed row in the content it is heard by, and scheduled scan news |
 
 extension ClockWork {
+    private static let movesByItself: Set<String> = ["now", "range_start", "range_end", "modified_at", "next_window_entry"]
 
     public static func watch(id: String, name: String, actionId: String, seen last: [String]?, output: JSONValue,
-                             complete: Bool = false) async throws -> (seen: [String], fresh: Int) {
+                             complete: Bool, dataRoot: URL) async throws -> (seen: [String], fresh: Int) {
         var payload = output
         if case .object(let receipt) = payload, receipt["action"] != nil, let result = receipt["result"] { payload = result }
         if case .object(var read) = payload {
-            for key in ["calls", "changed", "read_only", "irreversible", "effect", "dispatch_receipt_id", "dispatch_receipt_source"] { read[key] = nil }
+            for key in ["calls", "changed", ActDid.key, ActCame.key, "read_only", "irreversible", "effect", "dispatch_receipt_id", "dispatch_receipt_source",
+                        WhoseWords.key, WhoseWords.sightKey] { read[key] = nil }
             if case .string? = read["execution"] { read["execution"] = nil }
             if let returned = read["returned"] {
                 read["returned"] = nil
@@ -54,7 +57,7 @@ extension ClockWork {
         func meaning(_ value: JSONValue, field: String? = nil) -> JSONValue {
             switch value {
             case .object(let fields):
-                return .object(fields.filter { $0.key != "timeZone" }.reduce(into: [String: JSONValue]()) { $0[$1.key] = meaning($1.value, field: $1.key) })
+                return .object(fields.reduce(into: [String: JSONValue]()) { $0[$1.key] = meaning($1.value, field: $1.key) })
             case .array(let values):
                 return .array(values.map { meaning($0, field: field) })
             case .string(let text) where field.map(LocalPIMConnectorActions.isoFields.contains) == true
@@ -65,48 +68,57 @@ extension ClockWork {
             }
         }
         let rows = try project(payload)
-        func identifier(_ key: String) -> Bool { key == "id" || key.hasSuffix("Id") || key.hasSuffix("_id") || key.hasSuffix("ID") }
-        let keys = try rows.map { row in
-            let ids = row.filter { identifier($0.key) }
-            let changed = row.filter { key, value in
-                guard key == "modified_at" || key == "modifiedAt" else { return false }
-                switch value {
-                case .string(let stamp): return !stamp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                case .int, .double: return true
-                default: return false
+        func identifier(_ key: String) -> Bool { key == "id" || key.hasSuffix("_id") }
+        func occurrence(_ row: [String: JSONValue]) -> [String: JSONValue] {
+            var ids = row.filter { identifier($0.key) }
+            if !ids.isEmpty, row["recurring"] == .bool(true),
+               let start = NativeTimestampFormat.parseOptionalISO8601FractionalFirst((row["start_at"] ?? row["start"])?.stringValue) {
+                ids["start_at"] = .string(String(Int64(start.timeIntervalSince1970)))
+            }
+            return ids
+        }
+        var keys: [String] = []
+        var present: [String] = complete ? [] : (last ?? []).filter { $0.hasPrefix("id:") }
+        for row in rows {
+            let ids = occurrence(row)
+            var changed = row
+            if !ids.isEmpty, let modified = row["modified_at"] {
+                switch modified {
+                case .string where modified.nonblankString != nil, .int, .double:
+                    changed = ids
+                    changed["modified_at"] = modified
+                default: break
                 }
             }
-            return try "meaning:" + meaning(.object(ids.isEmpty || changed.isEmpty ? row : ids.merging(changed) { id, _ in id })).digest
-        }
-        let present: [String] = try complete ? rows.compactMap { row -> String? in
-            var ids = row.filter { identifier($0.key) }
-            guard !ids.isEmpty else { return nil }
-            if row["isRecurring"] == .bool(true),
-               let start = NativeTimestampFormat.parseOptionalISO8601FractionalFirst((row["startAt"] ?? row["start"])?.stringValue) {
-                ids["startAt"] = .string(String(Int64(start.timeIntervalSince1970)))
+            keys.append(try "row:" + meaning(.object(changed)).digest)
+            if complete, !ids.isEmpty {
+                let ends = NativeTimestampFormat.parseOptionalISO8601FractionalFirst((row["end_at"] ?? row["end"])?.stringValue)
+                present.append(try "id:" + meaning(.object(ids)).digest + (ends.map { "@" + String(Int64($0.timeIntervalSince1970)) } ?? ""))
             }
-            let ends = NativeTimestampFormat.parseOptionalISO8601FractionalFirst((row["endAt"] ?? row["end"])?.stringValue)
-            return try "id:" + meaning(.object(ids)).digest + (ends.map { "@" + String(Int64($0.timeIntervalSince1970)) } ?? "")
-        } : (last ?? []).filter { $0.hasPrefix("id:") }
+        }
         func identity(_ key: String) -> Substring { key.prefix { $0 != "@" } }
         let baseline = keys + present
-        guard let last, last.allSatisfy({ $0.hasPrefix("meaning:") || $0.hasPrefix("id:") }) else { return (baseline, 0) }
+        let compare = last.map { previous in
+            previous != baseline && previous.allSatisfy { $0.hasPrefix("row:") || $0.hasPrefix("id:") }
+        } ?? false
+        let heard = await GrantedSenses.shared.heard(by: id, reading: actionId, comparing: compare, dataRoot: dataRoot)
+        guard compare, let last else { return (baseline, 0) }
         var seen = Set(last)
-        let fresh = rows.indices.filter { seen.insert(keys[$0]).inserted }
+        let fresh = rows.indices.filter { seen.insert(keys[$0]).inserted && !heard.covers(rows[$0]) }
         let now = Date()
         var still = Set(present.map(identity))
-        let gone = complete ? last.filter { key in
+        let gone = complete && heard.names.isEmpty ? last.filter { key in
             guard key.hasPrefix("id:"), !still.contains(identity(key)) else { return false }
             if let at = key.firstIndex(of: "@"), let end = Double(key[key.index(after: at)...]), end <= now.timeIntervalSince1970 { return false }
             return still.insert(identity(key)).inserted
         } : []
         guard !fresh.isEmpty || !gone.isEmpty else { return (baseline, 0) }
-        var summary: [String] = []
+        var summary: [String] = [], content: String?
         if let firstFresh = fresh.first {
             let shared = rows[firstFresh].filter { key, value in
                 !identifier(key) && fresh.count > 1 && fresh.allSatisfy { rows[$0][key] == value }
             }
-            func content(_ row: [String: JSONValue]) -> String {
+            func shown(_ row: [String: JSONValue]) -> String {
                 row.keys.sorted().compactMap { key -> String? in
                     guard !identifier(key), let value = row[key] else { return nil }
                     let text = value.scalarText.flatMap { $0.isEmpty ? nil : $0 }
@@ -114,22 +126,38 @@ extension ClockWork {
                 }.joined(separator: ", ")
             }
             let lines = fresh.prefix(5).map { index in
-                let line = content(rows[index].filter { shared[$0.key] == nil })
+                let line = shown(rows[index].filter { shared[$0.key] == nil })
                 return line.isEmpty ? "distinct observation \(index + 1)" : line
             }
-            let context = shared.isEmpty ? "" : "Shared context: \(content(shared))\n"
+            let context = shared.isEmpty ? "" : "Shared context: \(shown(shared))\n"
             let more = fresh.count > 5 ? "\nand \(fresh.count - 5) more; \(actionId) reads them all." : ""
             summary.append("\(fresh.count) new since the last read:\n" + context + lines.map { "• " + $0 }.joined(separator: "\n") + more)
+            func said(_ value: JSONValue, field: String) -> [String] {
+                switch value {
+                case .object(let fields): return fields.keys.sorted().flatMap { key in fields[key].map { said($0, field: key) } ?? [] }
+                case .array(let values): return values.flatMap { said($0, field: field) }
+                case .bool(let state): return [field + ": " + String(state)]
+                case .string, .int, .double:
+                    guard !identifier(field), !Self.movesByItself.contains(field) else { return [] }
+                    let text = (value.scalarText ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                    guard !text.isEmpty else { return [] }
+                    return [LocalPIMConnectorActions.isoFields.contains(field) ? field + ": " + text : text]
+                case .null: return []
+                }
+            }
+            content = Self.heard([said(.object(shared), field: "")] + fresh.map { said(.object(rows[$0].filter { shared[$0.key] == nil }), field: "") })
         }
         if !gone.isEmpty {
             summary.append("\(gone.count) from the last read no longer \(gone.count == 1 ? "appears" : "appear"): removed, completed or moved "
                 + "out of what \(actionId) reads.")
         }
         try Task.checkCancellation()
+        let declared = output.objectValue?["action"] == nil ? AppActionBinding.declaredBinding(actionId)?.whose ?? .undeclared : .own
+        let whose = WhoseWords.recorded(in: output) ?? declared.label(input: [:], answer: output).map { [$0] } ?? []
         let accepted = await SenseNewsBoard.shared.post(SenseNews(senseID: actionId, version: 1,
             address: "\(name) (scheduled \(id))",
             summary: summary.joined(separator: "\n"),
-            at: now, observationID: id, changeID: (fresh.map { keys[$0] } + gone).joined(separator: ",")))
+            at: now, observationID: id, changeID: (fresh.map { keys[$0] } + gone).joined(separator: ","), whose: whose), content: content)
         guard accepted else {
             try Task.checkCancellation()
             throw NSError(domain: "NativeAgentScheduler", code: -411, userInfo: [
@@ -139,21 +167,36 @@ extension ClockWork {
         return (baseline, fresh.count + gone.count)
     }
 
+    private static func heard(_ rows: [[String]]) -> String? {
+        let lengths = rows.joined().map { $0.utf8.count + 2 }.sorted()
+        var room = SenseNewsBoard.maximumSummaryBytes, left = lengths.count, longest = Int.max
+        for length in lengths {
+            let share = room / left
+            guard length <= share else { longest = max(24, share - 2); break }
+            room -= length
+            left -= 1
+        }
+        let lines = rows.filter { !$0.isEmpty }.map { values in
+            values.map { SenseNewsBoard.bounded($0, bytes: longest) }.joined(separator: ", ") + "."
+        }
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
+    }
 
     public func scan(id: String, payload: [String: JSONValue], seen: [String]) async throws -> [String] {
-        let surfaced = try await NativeAgentScheduledProactiveScan.evaluate(dataRoot: root, payload: payload, seen: seen)
-        for opportunity in surfaced {
+        let scan = try await NativeAgentScheduledProactiveScan.evaluate(dataRoot: root, payload: payload, seen: seen)
+        for opportunity in scan.surfaced {
             try Task.checkCancellation()
             guard await SenseNewsBoard.shared.post(SenseNews(senseID: "proactive_scan", version: 1,
                 address: "Proactive scan (scheduled \(id))",
-                summary: "\(opportunity.title)\n\(opportunity.summary)\n\(opportunity.detail)",
-                at: Date(), observationID: opportunity.id, changeID: opportunity.id)) else {
+                summary: [opportunity.title, opportunity.summary, opportunity.detail].filter { !$0.isEmpty }.joined(separator: "\n"),
+                at: Date(), observationID: opportunity.id, changeID: opportunity.id,
+                peers: opportunity.peers, elevated: opportunity.elevated, whose: []), content: opportunity.title) else {
                 try Task.checkCancellation()
                 throw NSError(domain: "NativeAgentScheduler", code: -411, userInfo: [
                     NSLocalizedDescriptionKey: "scan_news_not_saved: a surfaced opportunity was not durably accepted."
                 ])
             }
         }
-        return seen + surfaced.map(\.id)
+        return scan.seen + scan.surfaced.map(\.id)
     }
 }

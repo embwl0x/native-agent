@@ -39,6 +39,9 @@ public enum MacPerceptionCompiler {
         "AXRadioButton", "AXTab", "AXLink", "AXMenuItem", "AXComboBox",
         "AXSlider", "AXDisclosureTriangle", "AXIncrementor",
     ]
+    static let contentRoles: Set<String> = MacLookHandle.contentIdentityRoles.union([
+        "AXOutline", "AXTable", "AXList", "AXCollection", "AXGrid", "AXBrowser", "AXWebArea", "AXLink",
+    ])
     public static let controlContainerRoles: Set<String> = [
         "AXToolbar", "AXSheet", "AXMenuBar", "AXMenu",
     ]
@@ -89,6 +92,7 @@ public enum MacPerceptionCompiler {
         "AXSheet": "sheet",
         "AXTabGroup": "tabgroup",
     ]
+    static let raisedRoles: Set<String> = ["AXPopover", "AXMenu", "AXDrawer"]
     public static let modalSubroles: Set<String> = [
         "AXDialog", "AXSystemDialog", "AXSheet",
     ]
@@ -159,25 +163,21 @@ public enum MacPerceptionCompiler {
             self.cap = cap
         }
         func redacted(_ text: String, of node: MacAXNode, under caption: String?, isValue: Bool = false) -> JSONValue {
-            if isValue, MacScreenViewBuilder.isSecretField(
-                role: node.attributes.role,
-                subrole: node.attributes.subrole,
-                label: node.attributes.title
-            ) {
+            if isValue, MacScreenViewTextRedaction.withholdsValue(node.attributes) {
                 return MacInjectionResultRedaction.redactedSecret(text)
             }
-            return MacScreenViewTextRedaction.redactedNodeString(
+            return MacScreenViewTextRedaction.redactedLegendString(
                 text,
                 valueChars: uncapped ? max(1, text.count) : affordanceValueChars,
-                frame: node.attributes.frame,
                 under: caption,
-                enclosing: MacScreenViewTextRedaction.enclosingKinds(
-                    forNodeAt: node.attributes.frame,
-                    path: node.path,
-                    among: secretContext.enclosingCaptions
-                ),
-                context: secretContext
+                caption: secretContext.caption(for: text, of: node)
             )
+        }
+        func isContent(_ node: MacAXNode) -> Bool {
+            contentRoles.contains(node.attributes.role) || (0..<node.path.count).contains { depth in
+                guard let role = byPath[Array(node.path.prefix(depth))]?.attributes.role else { return false }
+                return contentRoles.contains(role) || role == "AXMenuItem" && node.attributes.role == "AXMenuItem"
+            }
         }
         func contentName(of node: MacAXNode) -> String? {
             let attributes = node.attributes
@@ -222,47 +222,47 @@ public enum MacPerceptionCompiler {
                 if let label { ancestorLabelByPath[node.path] = label }
                 if let content { contentNameByPath[node.path] = content }
             }
-            let tokens = ordered.map { node in
-                MacLookHandle.token(
-                    fingerprint: MacLookHandle.fingerprint(
-                        role: node.attributes.role,
-                        subrole: node.attributes.subrole,
-                        title: node.attributes.title.trimmedNonEmpty,
-                        ancestors: ancestors(of: node.path),
-                        contentName: contentNameByPath[node.path]
-                    )
+            let fingerprints = ordered.map { node in
+                MacLookHandle.fingerprint(
+                    role: node.attributes.role,
+                    subrole: node.attributes.subrole,
+                    title: node.attributes.title.trimmedNonEmpty,
+                    ancestors: ancestors(of: node.path),
+                    contentName: contentNameByPath[node.path]
                 )
             }
-            for (node, minted) in zip(ordered, MacLookHandle.mint(tokens: tokens)) {
-                handleByPath[node.path] = minted.handle
-                ambiguityByPath[node.path] = minted.ambiguity
+            var tokens = fingerprints.map { MacLookHandle.token(fingerprint: $0) }
+            var unbound: [Int: Int] = [:]
+            let alike = Dictionary(grouping: ordered.indices.filter { isInteractive(ordered[$0].attributes) }) { tokens[$0] }.values.filter { $0.count > 1 }
+            let named = alike.isEmpty ? [] : ordered.compactMap { node -> (path: [Int], text: String)? in
+                let attributes = node.attributes
+                let text = attributes.title.trimmedNonEmpty
+                    ?? (["AXStaticText", "AXHeading"].contains(attributes.role) ? attributes.value.trimmedNonEmpty : nil)
+                return text.map { (node.path, $0) }
+            }
+            for members in alike {
+                let own = MacOwnWords.nearest(to: members.map { (ordered[$0].path, ordered[$0].attributes.title) }, inPathOrder: named)
+                for (member, words) in zip(members, own) {
+                    if let words { tokens[member] = MacLookHandle.token(fingerprint: fingerprints[member] + "@" + words.lowercased()) }
+                    else { unbound[member] = members.count }
+                }
+            }
+            for (index, minted) in MacLookHandle.mint(tokens: tokens).enumerated() {
+                let path = ordered[index].path
+                handleByPath[path] = minted.handle
+                ambiguityByPath[path] = minted.ambiguity ?? unbound[index].map { MacLookHandle.ambiguityNote(ordinal: 1, total: $0) }
             }
         }
         func collect() {
             for node in ordered {
                 let attributes = node.attributes
                 let depth = node.path.count + 1
-                if let kind = landmarkKinds[attributes.role], depth <= maxLandmarkDepth {
-                    if landmarks.count < maxLandmarks {
-                        let label = attributes.title.trimmedNonEmpty
-                        landmarks.append(MacLookLandmark(
-                            kind: kind,
-                            role: attributes.role,
-                            label: label,
-                            depth: depth,
-                            path: node.path,
-                            frame: attributes.frame,
-                            labelJSON: label.map { redacted($0, of: node, under: nil) },
-                            enabled: attributes.enabled
-                        ))
-                    }
-                } else if let subrole = attributes.subrole,
-                          subrole == "AXDialog" || subrole == "AXSystemDialog",
-                          depth <= maxLandmarkDepth,
-                          landmarks.count < maxLandmarks {
+                let isDialog = attributes.subrole == "AXDialog" || attributes.subrole == "AXSystemDialog"
+                if depth <= maxLandmarkDepth, landmarks.count < maxLandmarks,
+                   let kind = landmarkKinds[attributes.role] ?? (isDialog ? "dialog" : nil) {
                     let label = attributes.title.trimmedNonEmpty
                     landmarks.append(MacLookLandmark(
-                        kind: "dialog",
+                        kind: kind,
                         role: attributes.role,
                         label: label,
                         depth: depth,
@@ -274,7 +274,6 @@ public enum MacPerceptionCompiler {
                 }
                 if modal == nil, !node.path.isEmpty {
                     let isSheet = attributes.role == "AXSheet" || attributes.subrole == "AXSheet"
-                    let isDialog = attributes.subrole == "AXDialog" || attributes.subrole == "AXSystemDialog"
                     if isSheet || isDialog {
                         let titled = attributes.title.trimmedNonEmpty
                         let messageNode = titled == nil ? firstStaticText(under: node.path, in: ordered) : nil
@@ -284,11 +283,14 @@ public enum MacPerceptionCompiler {
                             subrole: attributes.subrole,
                             label: label,
                             path: node.path,
-                            labelJSON: label.map { redacted($0, of: messageNode ?? node, under: nil) }
+                            labelJSON: label.map {
+                                redacted($0, of: messageNode ?? node, under: nil,
+                                         isValue: messageNode != nil && messageNode?.attributes.title.trimmedNonEmpty == nil)
+                            }
                         )
                     }
                 }
-                if !isInteractive(attributes) {
+                guard isInteractive(attributes) else {
                     let value = attributes.value.trimmedNonEmpty
                     let isReadoutRole = readoutRoles.contains(attributes.role)
                     let containerValue = (landmarkKinds[attributes.role] != nil || attributes.role == "AXGroup")
@@ -300,8 +302,8 @@ public enum MacPerceptionCompiler {
                             readoutCandidates.append((node, text, value != nil ? "value" : "title"))
                         }
                     }
+                    continue
                 }
-                guard isInteractive(attributes) else { continue }
                 interactiveCount += 1
                 let title = attributes.title == attributes.role ? nil : attributes.title.trimmedNonEmpty
                 let value = attributes.value.trimmedNonEmpty
@@ -344,7 +346,8 @@ public enum MacPerceptionCompiler {
                     handleAmbiguity: ambiguityByPath[node.path],
                     placeholder: attributes.placeholder.trimmedNonEmpty,
                     placeholderJSON: attributes.placeholder.trimmedNonEmpty.map { redacted($0, of: node, under: nil) },
-                    state: attributes.state
+                    state: attributes.state,
+                    inContent: isContent(node)
                 ))
             }
         }
@@ -463,6 +466,7 @@ public enum MacPerceptionCompiler {
                         ?? MacScreenViewTextRedaction.redactedLegendString(text, valueChars: affordanceValueChars)
                 },
                 readouts: readouts,
+                raised: snapshot.nodes.count(where: { raisedRoles.contains($0.attributes.role) }),
                 readoutLimit: uncapped ? nil : maxReadouts
             )
         }
@@ -477,7 +481,6 @@ public enum MacPerceptionCompiler {
         return nil
     }
     static func pathIsBefore(_ lhs: [Int], _ rhs: [Int]) -> Bool {
-        for (a, b) in zip(lhs, rhs) where a != b { return a < b }
-        return lhs.count < rhs.count
+        lhs.lexicographicallyPrecedes(rhs)
     }
 }

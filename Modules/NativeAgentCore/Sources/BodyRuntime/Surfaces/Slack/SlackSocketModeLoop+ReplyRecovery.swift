@@ -98,11 +98,12 @@ extension SlackSocketModeLoop {
     }
 
     static func preparedReply(text: String, attachments: [MultimodalAttachment]) -> SlackPreparedReply {
-        let uploads = uploadableImageAttachments(attachments).map {
-            SlackPreparedUpload(path: $0.path ?? "", name: $0.name ?? URL(fileURLWithPath: $0.path ?? "").lastPathComponent, mime: $0.mime)
+        let wordless = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let uploads = uploadable(attachments).map {
+            SlackPreparedUpload(path: $0.path ?? "", name: $0.name ?? URL(fileURLWithPath: $0.path ?? "").lastPathComponent,
+                mime: $0.mime, wordsBefore: wordless ? nil : $0.wordsBefore)
         }
-        return .make(text: text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !uploads.isEmpty
-            ? "Generated image" : text, uploads: uploads)
+        return .make(text: wordless && !uploads.isEmpty ? uploads.map(\.name).joined(separator: ", ") : text, uploads: uploads)
     }
 
     static func replyText(_ response: ChatResponse) -> String {

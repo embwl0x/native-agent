@@ -4,6 +4,7 @@ import MacNerves
 import CryptoKit
 import Foundation
 import PersistenceCore
+import ProviderRouting
 import NativeAgentCore
 import NativeAgentShared
 import DeskCore
@@ -12,9 +13,11 @@ extension AppToolExecutor {
     @concurrent static func doorStoreRead<Value: Sendable>(_ read: @Sendable () throws -> Value) async rethrows -> Value {
         try read()
     }
-    @concurrent static func doorPageActions(_ page: String, hasSettings: Bool, dataRoot: URL, turn: Turn?) async throws -> [AppAction] {
-        try AppActions.on(page: page, dataRoot: dataRoot, turn: turn)
-            .filter { $0.page != "*" || ($0.id == "setting.set" && hasSettings) }
+    @concurrent static func doorPageActions(_ page: String, hasSettings: Bool, dataRoot: URL, turn: Turn?) async throws
+        -> (actions: [AppAction], catalogue: ActionCatalogue) {
+        let catalogue = try ActionCatalogue.read(dataRoot: dataRoot, turn: turn)
+        let actions = catalogue.on(page: page).filter { $0.page != "*" || ($0.id == "setting.set" && hasSettings) }
+        return (actions, catalogue)
     }
     @MainActor
     func doorIndex(turn: Turn, execution: AppActionExecution) async throws -> JSONValue {
@@ -36,17 +39,15 @@ extension AppToolExecutor {
             "home": home,
             "status": .string("ok"),
             "pages": .array(pages),
-            "pages_version": .string(SHA256.hash(data: Data(shape.joined(separator: "\n").utf8))
-                .prefix(6).map { String(format: "%02x", $0) }.joined()),
-            "on_every_page": .string(everyPage.joined(separator: ", ") + ": on any page; find gives their args."),
+            "pages_version": .string(SHA256Hex.encode(SHA256.hash(data: Data(shape.joined(separator: "\n").utf8)).prefix(6))),
+            "on_every_page": .string(everyPage.joined(separator: ", ")),
             "trust_mode": .string(posture?.name ?? "unreadable"),
-            "note": .string("Read a page for action ids; item:\"actions\" gives signatures, find gives args_schema and examples. "
+            "note": .string("item:\"actions\" gives signatures. Find by id for schema and examples. "
                 + (posture?.name == Self.fullMacModeName
                     ? "Under Full Mac, user actions are yours too; the user sees each run. In-person controls still need them. "
                     : "User actions refuse with their cause and control. ")
-                + "preview:true checks a change without making it; an eligible read runs live. "
-                + "Batch: actions:[{action,args},{page},{item}], or args.handle:[…] "
-                + "where a scalar is accepted; each runs and reports in order."),
+                + "preview:true checks changes and runs eligible reads. Batch in order with actions:[{action,args},{page},{item}] "
+                + "or a list for one scalar argument."),
         ])
     }
     @MainActor
@@ -91,12 +92,20 @@ extension AppToolExecutor {
                         let candidate = try programs.load(id: file.id, digest: digest)
                         var callsFit = true
                         do {
-                            let shapes = try await Parts(root: root).checkDependencies(candidate,
+                            let parts = Parts(root: root)
+                            let found = try await parts.passages(candidate, host: host, turn: turn)
+                            if !found.gone.isEmpty {
+                                callsFit = false
+                                callFit = .object(["status": .string("stale_dependency"), "passages": .array(found.gone.map(\.value))])
+                                blocks.append(callFit)
+                            }
+                            let door = try parts.dependencyDoor(candidate,
                                 invocation: .init(host: host, execution: execution.programExecution(turn: turn, surface: surface)))
-                            let unavailable = candidate.program.dependencies.filter { shapes.objectValue?[$0] == .null }
-                            callFit = .object(["status": .string(unavailable.isEmpty ? "static_calls_fit" : "contracts_unavailable"),
-                                "runtime": .string("computed arguments and unavailable contracts are checked when called"),
-                                "unavailable": .array(unavailable.map(JSONValue.string))])
+                            let unavailable = try candidate.program.dependencies.filter { try door.dependencyShape($0) == nil }
+                            if callsFit {
+                                callFit = .object(["status": .string(unavailable.isEmpty ? "static_calls_fit" : "contracts_unavailable"),
+                                    "unavailable": .array(unavailable.map(JSONValue.string))])
+                            }
                         } catch {
                             callsFit = false
                             let failure = ownedFailure(error, code: "census_evidence_unreadable", owner: file.id,
@@ -141,55 +150,63 @@ extension AppToolExecutor {
                     }
                 }
                 let version = record["codeFingerprint"] ?? record["candidateDigest"] ?? record["version"] ?? .null
-                rows.append(["kind": .string(file.kind.rawValue), "id": .string(file.id),
-                    "call_fit": callFit,
+                var row: [String: JSONValue] = ["kind": .string(file.kind.rawValue), "id": .string(file.id),
                     "name": record["name"] ?? .string(file.id),
                     "role": .string(slot == .current ? "registered" : slot == .previous ? "previous" : "proposed"),
                     "language": .string(native ? "native" : guidance ? "guidance" : record["language"] == .string("swift") ? "Swift" : "JS"), "status": .string(
                         status),
                     "source": .string(try abilities.path(id: file.id, slot: slot, pathExtension: file.pathExtension).path),
                     "source_digest": .string(file.bodyDigest), "selected_version": version,
-                    "pending_version": slot == .next ? .string(digest) : .null,
                     "validation": .string(file.kind == .turn ? "run_by_stem"
                         : admitted && validated ? "accepted" : validated ? "validated" : "unvalidated"),
                     "counterpart": validated && !digest.isEmpty ? .object(["id": .string(file.id), "version": .string(digest),
                         "status": .string(admitted ? "accepted" : "validated")]) : .null,
-                    "unavailable": .array(slot == .previous ? blocks : []),
-                    "blocks_cutover": .array(slot == .previous ? [] : blocks), "part": .string(file.partLine)]
-                    .merging(file.kind == .sense ? record.filter { ["reach", "mode"].contains($0.key) } : file.part) { _, value in value })
+                    "blocks_cutover": .array(slot == .previous ? [] : blocks)]
+                if callFit != .null { row["call_fit"] = callFit }
+                if slot == .next { row["pending_version"] = .string(digest) }
+                if slot == .previous, !blocks.isEmpty { row["unavailable"] = .array(blocks) }
+                row.merge(file.kind == .sense ? record.filter { ["reach", "mode"].contains($0.key) } : file.part) { _, value in value }
+                rows.append(row)
             }
         }
-        for sense in try await senses.allChecked() where !files.contains(where: { $0.id == sense.id }) {
+        let stored = Set(files.map(\.id))
+        for sense in try await senses.allChecked() where !stored.contains(sense.id) {
             let sources = sense.language == .native ? [:] : try senses.sourceFiles(sense)
             let body = sense.entry.flatMap { sources[$0] }
-            let header = try AbilityStore.File(id: sense.id, kind: .sense,
-                metadata: ["record": try .fromEncodable(sense)], body: "", pathExtension: "js")
             rows.append(["kind": .string("sense"), "id": .string(sense.id), "name": .string(sense.corner.key),
                 "role": .string("built_in"), "language": .string(sense.language == .native ? "native" : "JS"),
                 "status": .string(sense.status.rawValue), "source": .string("NativeAgent.app/Contents/Resources/Senses"),
                 "selected_version": .int(Int64(sense.version)), "validation": .string("bundled"),
                 "source_digest": body.map { .string(SHA256Hex.of($0)) } ?? .null,
-                "counterpart": .null, "blocks_cutover": .array([]), "part": .string(header.partLine)]
-                .merging(["reach": try .fromEncodable(sense.reach), "mode": .string(sense.mode.rawValue)]) { _, value in value })
+                "counterpart": .null, "blocks_cutover": .array([]),
+                "reach": try .fromEncodable(sense.reach), "mode": .string(sense.mode.rawValue)])
         }
         let blocked = rows.count { !($0["blocks_cutover"]?.arrayValue ?? []).isEmpty }
         var census: [String: JSONValue] = ["status": .string("ok"), "page": .string("tools"), "item": .string("census"),
             "complete": .bool(blocked == 0), "blocked": .int(Int64(blocked)), "entries": .array(rows.map(JSONValue.object)),
             "note": .string("""
-                Read-only ability files and bundled defaults. Candidate JS requires sealed proof, current dependencies and admission. Unavailable previous \
-                versions do not block working current versions.
+                JS needs sealed proof, current dependencies and admission. Computed arguments and unavailable contracts are checked at call time. \
+                Unavailable previous versions do not block current ones.
                 """)]
-        census.merge(Parts.inventoryTotals(registered, pendingIDs: pending)) { _, total in total }
+        census["state_totals"] = .object(Parts.stateTotals(registered, pending: pending.count).mapValues { .int(Int64($0)) })
+        census["pending_ids"] = .array(pending.sorted().map(JSONValue.string))
         census["version"] = .string(try doorVersion(page: "tools", item: "census", ["content": .object(census)]))
         return .object(census)
     }
-    @concurrent private static func doorStoredParts(page: QuietToolPage, item: String, offset: Int, root: URL) async throws -> JSONValue {
+    private static func doorStoredParts(page: QuietToolPage, item: String, offset: Int, root: URL, reach: Reach) async throws -> JSONValue {
+        let asked = try await storedPartsRead(page: page, item: item, offset: offset, root: root, reach: reach)
+        guard reach.isCode || offset > 0, case .object(var fields) = asked, fields["status"] == .string("ok"),
+              case .object(let usual) = try await storedPartsRead(page: page, item: item, offset: 0, root: root, reach: .mind) else { return asked }
+        fields["version"] = .string(try doorVersion(page: page.id, item: item, usual))
+        return .object(fields)
+    }
+    @concurrent private static func storedPartsRead(page: QuietToolPage, item: String, offset: Int, root: URL, reach: Reach) async throws -> JSONValue {
         if !item.isEmpty {
-            let read = try await Parts(root: root).read(item, offset: offset)
+            let read = try await Parts(root: root).read(item, offset: offset, reach: reach)
             guard case .object(let fields) = read, fields["status"] == .string("ok") else { return ChatToolOutcome.refusedBeforeRunning(read) }
             return .object(["status": .string("ok"), "page": .string(page.id), "item": read])
         }
-        var list = JSONValue.objectOrEmpty(try Parts(root: root).list(offset: offset))
+        var list = JSONValue.objectOrEmpty(try Parts(root: root).list(offset: offset, reach: reach))
         list["page"] = .string(page.id)
         list["title"] = .string(page.title)
         if list["has_more"] == .bool(true) {
@@ -203,7 +220,7 @@ extension AppToolExecutor {
     }
     @MainActor
     func doorRead(page: QuietToolPage, item: String, offset: Int = 0, surface: String, turn: Turn, execution: AppActionExecution,
-                  following: Bool = false) async throws -> JSONValue {
+                  following: Bool = false, opening: Bool = false) async throws -> JSONValue {
         if page.id == "diagnostics", item.lowercased().hasPrefix("doctor:") {
             let selector = item.dropFirst("doctor:".count).trimmingCharacters(in: .whitespacesAndNewlines)
             guard offset == 0, !selector.isEmpty, selector.rangeOfCharacter(from: .controlCharacters) == nil else {
@@ -236,6 +253,9 @@ extension AppToolExecutor {
             }
         }
         if !following, !item.isEmpty, let shown = await quietHost()?.pageItem(page: page.id, named: item) { item = shown.id }
+        if opening, page.id == "providers", turn.doorPreview == nil, turn.canReadAccountBalance, item == "accounts" || item.isEmpty {
+            await ProvidersFacade.readPlans(at: root)
+        }
         let named = page.id + "/" + item.lowercased()
         if !following, !item.isEmpty, AppDoorNames.aliases[named] != nil {
             let place = AppDoorNames.place(page: named, item: "")
@@ -253,7 +273,7 @@ extension AppToolExecutor {
         if !item.isEmpty, offset == 0, let host = quietHost(), let words = await host.pageItemText(page: page.id, item: item, rows: false, turn: turn) {
             var read: [String: JSONValue] = ["status": .string("ok"), "page": .string(page.id), "item": .string(item), "content": .string(words)]
             if page.id == "diagnostics", item == "doctor", turn.doorPreview == nil {
-                read["backup_now"] = await OffDiskBackupRunner.currentReading(dataRoot: root)
+                read["backup_now"] = .object(try await OffDiskBackupRunner.currentReading(dataRoot: root).fields())
                 let items = await host.doctorItemReads
                 if !items.isEmpty { read["item_reads"] = .array(items.map(JSONValue.string)) }
             }
@@ -268,33 +288,35 @@ extension AppToolExecutor {
             if page.id == "pairing", item == "phone-senses" {
                 return try await Self.doorStoreRead { try PhoneSensesGuide.read(dataRoot: root) }
             }
-            if item.hasPrefix("guide:"),
-               let action = try await Self.doorPageActions(page.id, hasSettings: false, dataRoot: root, turn: turn).first(where: { "guide:" + $0.id == item }) {
-                let guide = try AppActions.about(action)
+            if let request = AppActions.guideItem(item),
+               let action = try await Self.doorStoreRead({
+                   try AppActions.on(page: page.id, dataRoot: root, turn: turn).first { $0.page != "*" && $0.id == request.id }
+               }) {
+                let guide = try AppActions.about(action, topic: request.topic)
                 return .object(["status": .string("ok"), "page": .string(page.id), "item": .string(item),
                                 "guide": .object([action.id: .string(guide)])])
             }
             if page.id == "make" {
-                let read = await readMake(ref: item.isEmpty ? nil : item, offset: offset)
+                let read = await readMake(ref: item.isEmpty ? nil : item, offset: offset, turn: turn)
                 guard !item.isEmpty, read.objectValue?["status"] == .string("ok") else { return read }
                 return .object(["status": .string("ok"), "page": .string(page.id), "item": read])
             }
             if !item.isEmpty, let host = quietHost(), let body = try await host.pageBody(page: page.id, item: item, offset: offset, turn: turn) {
                 return .object(["status": .string("ok"), "page": .string(page.id), "item": .string(item), "content": .string(body)])
             }
+            if page.id == "tools", item.hasPrefix("repairs:") {
+                let host = AppScriptRunner.Host(call: { _, _, _ in .null }, dataRoot: root, jobStore: agentJobs.store, execution: execution, catalogTurn: turn)
+                return try await Parts(root: root).repairPage(item, host: host, turn: turn)
+            }
             if page.id == "tools", item.lowercased() == "census" {
-                return try await Self.doorAbilityCensus(root: quietHost()?.dataRootOverride ?? PersistenceCore.defaultDataRoot(), jobStore: agentJobs.store,
-                                                      surface: surface, turn: turn, execution: execution)
+                return try await Self.doorAbilityCensus(root: root, jobStore: agentJobs.store, surface: surface, turn: turn, execution: execution)
             }
             if page.id == "tools" {
-                return try await Self.doorStoredParts(page: page, item: item, offset: offset, root: root)
-            }
-            if page.id == "inbox", item == "earlier" {
-                return await runAppPageRead(input: ["page": .string("inbox")], turn: turn)
+                return try await Self.doorStoredParts(page: page, item: item, offset: offset, root: root, reach: turn.reach)
             }
             if page.id == "inbox", item.lowercased() == "all" {
                 guard let host = quietHost() else { return Self.unattachedFailure() }
-                let result = await host.inbox(verb: "list", input: ["filter": .string("all"), "limit": .int(200)], turn: turn)
+                let result = try await host.inbox(verb: "list", input: ["filter": .string("all"), "limit": .int(200)], turn: turn)
                 guard case .object(let list) = result, list["status"] == .string("ok") else { return result }
                 let notes: [JSONValue] = if case .array(let notes)? = list["notes"] { notes } else { [] }
                 return .object(["status": .string("ok"), "page": .string("inbox"), "title": .string(page.title),
@@ -311,15 +333,14 @@ extension AppToolExecutor {
             }
             if page.id == "inbox", !item.isEmpty {
                 guard let host = quietHost() else { return Self.unattachedFailure() }
-                let result = await host.inbox(verb: "read", input: ["id": .string(item)], turn: turn)
+                let result = try await host.inbox(verb: "read", input: ["id": .string(item)], turn: turn)
                 guard ChatToolOutcome.outputLooksSuccessful(result) else { return result }
                 guard case .object(let read) = result, case .array(let notes)? = read["notes"],
                       let note = notes.first else { return result }
                 return .object(["status": .string("ok"), "page": .string("inbox"), "item": Self.doorButtons(note)])
             }
-            if let tool = ["diagnostics": "doctor_status", "telegram": "telegram_status"][page.id],
-               Self.doorItemReads[page.id]?[item.lowercased()] != nil {
-                let result = try await healthRead(item.lowercased(), turn: turn)
+            if ["diagnostics", "telegram"].contains(page.id), Self.doorItemReads[page.id]?[item.lowercased()] != nil {
+                let result = page.id == "diagnostics" ? try await doctorStatusProvider(nil, nil, turn) : try await telegramStatusProvider()
                 guard ChatToolOutcome.outputLooksSuccessful(result) else { return result }
                 return .object(["status": .string("ok"), "page": .string(page.id), "item": result])
             }
@@ -333,9 +354,10 @@ extension AppToolExecutor {
                       case .array(let rows)? = list["bots"], let row = rows.first else { return result }
                 return .object(["status": .string("ok"), "page": .string("bots"), "item": row])
             }
-            if ["context", "agent_view"].contains(page.id) {
-                return await runAppPageRead(input: ["page": .string(page.id), (page.id == "agent_view" ? "room" : "session_id"): .string(item)], turn: turn)
+            if page.id == "context" {
+                return await presentation.contextReceiptRead(input: item.isEmpty ? [:] : ["session_id": .string(item)])
             }
+            if page.id == "agent_view" { return await presentation.agentViewRead(input: ["room": .string(item)]) }
             switch (page.id, item.isEmpty) {
             case ("chat", false):
                 let owner = try await Self.doorStoreRead { [item] in
@@ -350,13 +372,30 @@ extension AppToolExecutor {
                     if row["archived"] == .bool(true) {
                         return .object(["status": .string("ok"), "page": .string("chat"), "item": .object(["conversation": .string(id)])])
                     }
-                    let result = await composerRead(sessionId: id, turn: turn)
+                    let result = try await composerRead(sessionId: id, turn: turn)
                     guard case .object(var state) = result else { throw CocoaError(.fileReadCorruptFile) }
+                    state["session_id"] = nil
                     state["conversation"] = .string(id)
                     return .object(["status": .string("ok"), "page": .string("chat"), "item": .object(state)])
                 case .agent(let row):
                     return .object(["status": .string("ok"), "page": .string("chat"), "item": .object(["conversation": .string(row.id)])])
                 }
+            case ("providers", false) where PlanUse.providers.contains(item):
+                guard let host = quietHost() else { return Self.unattachedFailure() }
+                if opening, turn.canReadAccountBalance {
+                    _ = try await PlanUse.ask(ProviderInfo.accountRoute(item), root: root, codex: CodexSessions.rateLimits)
+                }
+                let list = try await host.provider(verb: "list", input: [:], turn: turn)
+                guard ChatToolOutcome.outputLooksSuccessful(list) else { return list }
+                guard let account = list.objectValue?["accounts"]?.arrayValue?.first(where: { $0.objectValue?["id"] == .string(item) }) else {
+                    return .object(["status": .string("not_found")])
+                }
+                var read: [String: JSONValue] = ["status": .string("ok"), "page": .string(page.id), "item": .string(item), "account": account]
+                let route = ProviderInfo.accountRoute(item)
+                let words = await host.pageItemText(page: page.id, item: route, rows: true, turn: turn)
+                let balance = turn.canReadAccountBalance ? PlanUse.standing(at: root).first { $0.provider == route }?.balance : nil
+                read["content"] = .string([words, balance].compactMap { $0 }.joined(separator: "\n"))
+                return .object(read)
             case (_, false):
                 guard let host = quietHost() else { return Self.unattachedFailure() }
                 let rows = try await pageSettingRows(page: page, host: host, turn: turn, only: item)
@@ -383,17 +422,17 @@ extension AppToolExecutor {
                 }
                 return .object(["status": .string("ok"), "page": .string(page.id), "item": .string(item), "settings": .array(rows)])
             default:
-                let result = await runAppPageRead(input: ["page": .string(page.id)], turn: turn)
+                let result = await runAppPageRead(page, turn: turn)
                 guard case .object(var read) = result, read["status"] == .string("ok") || read["status"] == .string("partial"),
                       let host = quietHost() else { return result }
                 if page.id == "chat",
-                   case .object(let list) = await host.runChatSession(verb: "list", input: [:], reachesUser: false, turn: turn) {
+                   case .object(let list) = try await host.runChatSession(verb: "list", input: [:], reachesUser: false, turn: turn) {
                     guard ChatToolOutcome.outputLooksSuccessful(.object(list)) else { return .object(list) }
                     read["conversations"] = list["conversations"]
                     read["conversations_next_offset"] = list["next_offset"]
                 }
                 if page.id == "providers",
-                   case .object(let list) = await host.provider(verb: "list", input: [:], turn: turn) {
+                   case .object(let list) = try await host.provider(verb: "list", input: [:], turn: turn) {
                     guard ChatToolOutcome.outputLooksSuccessful(.object(list)) else { return .object(list) }
                     read["accounts"] = list["accounts"]
                 }
@@ -448,6 +487,7 @@ extension AppToolExecutor {
     }
     static func doorVersion(page: String, item: String, _ read: [String: JSONValue]) throws -> String {
         var fields = read.filter { ["content", "settings", "items", "item", "count", "entries", "complete", "blocked"].contains($0.key) }
+        if page == "providers" { fields["account"] = read["account"] }
         if page == "chat", !item.isEmpty, case .object(let composer)? = fields["item"] {
             fields["item"] = .object(composer.filter { ["conversation", "draft", "attachments", "provider", "model", "think", "fast", "persona"].contains(
                 $0.key) })
@@ -455,15 +495,13 @@ extension AppToolExecutor {
         let shown = JSONValue.object(fields)
         let digest = SHA256.hash(data: try shown.serializedData(pretty: false))
         return (item.isEmpty ? page : page + "/" + item) + "@"
-            + digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+            + SHA256Hex.encode(digest.prefix(6))
     }
     @MainActor
     func doorCurrentVersion(scope: String, surface: String, turn: Turn, execution: AppActionExecution) async throws -> String? {
         let parts = scope.split(separator: "/", maxSplits: 1).map(String.init)
         if parts.first == "senses", parts.count == 2 {
-            guard let registry = SensesHub.shared.registry,
-                  case .object(let read) = try await registry.lifecycleRead(id: parts[1]) else { return nil }
-            return read["version"]?.scalarText
+            return try await SensesHub.shared.registry?.lifecycleRead(id: parts[1]).version
         }
         guard let name = parts.first, let page = await doorPage(name).page else { return nil }
         let item = parts.count > 1 ? parts[1] : ""
@@ -475,7 +513,7 @@ extension AppToolExecutor {
         guard read["status"] == .string("ok") || read["status"] == .string("partial") else { return nil }
         return try read["version"]?.scalarText ?? Self.doorVersion(asked: page.id, item: item, read)
     }
-    private func homeReadLocator(_ name: String, inventory: [AppAction], workspace: WorkspaceOperation,
+    private func homeReadLocator(_ name: String, catalogue: ActionCatalogue, workspace: WorkspaceOperation,
                                  root: URL, scope: String, browserPages: [AgentWorkspaceLocation]) async throws -> JSONValue? {
         let tool: String, input: [String: JSONValue]
         switch await AgentScreen.resolve(workspace: workspace, name, dataRoot: root, scope: scope, browserPages: browserPages, locating: true) {
@@ -492,8 +530,14 @@ extension AppToolExecutor {
         default:
             return nil
         }
+        guard let (action, args) = try Self.homeReader(tool, input: input, catalogue: catalogue) else { return nil }
+        return .object(["action": .string(action.id), "args": args, "returns": .string(ActionAnswers.whole(action)),
+                        "description": .string(action.label)])
+    }
+
+    static func homeReader(_ tool: String, input: [String: JSONValue], catalogue: ActionCatalogue) throws -> (AppAction, JSONValue)? {
         let id = ToolNameAliases.appAction(tool, input: input) ?? tool
-        guard let action = AppActions.action(id, in: inventory), action.id == id, action.read, !action.isItemRead,
+        guard let action = catalogue.action(id), action.id == id, action.read, !action.isItemRead,
               action.tool == tool || action.id == tool else { return nil }
         var hostArgs = input
         for (key, fixed) in action.input {
@@ -502,11 +546,7 @@ extension AppToolExecutor {
         }
         let args = JSONValue.object(ToolNameAliases.doorArgs(action.tool, hostArgs))
         guard args.schemaProblem(schema: try action.arguments.projection(action).schema) == nil else { return nil }
-        var locator = AppActions.resultShapes(action)
-        locator["action"] = .string(action.id)
-        locator["args"] = args
-        locator["description"] = .string(action.label)
-        return .object(locator)
+        return (action, args)
     }
 
     @concurrent
@@ -514,68 +554,82 @@ extension AppToolExecutor {
         let asked = AppActions.intentWords(query)
         let root = await MainActor.run { quietHost()?.dataRootOverride } ?? PersistenceCore.defaultDataRoot()
         let inventory = try await AppActions.inventory(dataRoot: root, turn: turn, matchingDisabled: asked)
-        let discoveryActions = AppActions.discoveryActions(inventory.actions)
-        let exactAction = AppActions.action(query, in: discoveryActions).flatMap { $0.id.lowercased() == query.lowercased() ? $0 : nil }
+        let key = query.lowercased()
+        let candidate = key == AppActions.cognitionCapsuleRead?.id ? AppActions.cognitionCapsuleRead : inventory.catalogue.action(query)
+        let exactAction = candidate.flatMap { $0.id.lowercased() == key ? $0 : nil }
         let permissions = exactAction.map { $0.schema?.macIntegration == nil } == true
             ? nil : try await MacIntegrationPermissionStore(dataRoot: root).snapshotChecked()
         var schemaGaps: [JSONValue] = []
-        func discover(_ action: AppAction) -> JSONValue? {
+        let noChrome = !BrowserConnectionMirror.usesChrome
+        var explainedTabs = false
+        func discover(_ action: AppAction, named: Bool = true, first: Bool = false) -> JSONValue? {
             let blocker = (action.schema?.macIntegration).flatMap {
                 permissions?.readiness.refusal(integration: $0.integration, mode: $0.mode)
             }
-            do { return try AppActions.discovery(action, blocker: blocker) }
+            do {
+                let projection = try action.arguments.projection(action)
+                var fields: [String: JSONValue] = named || first
+                    ? AppActions.discovery(action, projection: projection, full: named || turn.reach.isCode)
+                    : ["action": .string(action.briefLine)]
+                if let blocker {
+                    fields["availability"] = .string("unavailable")
+                    fields["blocker"] = .string(blocker)
+                }
+                if action.tool.hasPrefix("browser.chrome_"), noChrome,
+                   ToolNameAliases.chromeVerbs.contains(String(action.tool.dropFirst("browser.chrome_".count))) {
+                    fields["availability"] = .string("unavailable")
+                    if !explainedTabs { fields["blocker"] = .string(BrowserConnectionMirror.guidance) }
+                    explainedTabs = true
+                }
+                fields["hand"] = inventory.catalogue.hand(for: action.id)?.standing
+                return .object(fields)
+            }
             catch {
                 schemaGaps.append(.object(["action": .string(action.id),
                     "failure": ChatToolOutcome.failure(error: error, tool: "app", effects: ToolFailureError.Effects.none)]))
                 return nil
             }
         }
-        let lane = TurnTracePersistLane(dataRootOverride: root)
-        func gaveBack(_ contract: JSONValue, _ id: String) async -> JSONValue {
-            guard !turn.untrustedSteering, case .object(var fields) = contract,
-                  let shapes = try? await lane.gaveBack(action: id, inAScript: { ToolResult.stepAnswer($0) }), !shapes.isEmpty else { return contract }
-            fields["gave_back"] = .array(shapes)
-            return .object(fields)
-        }
         func readNext(_ action: AppAction) -> JSONValue {
             var fields = action.input
             fields["description"] = .string(action.label)
-            fields.merge(AppActions.resultShapes(action)) { _, shape in shape }
+            fields["returns"] = .string(ActionAnswers.whole(action))
             return .object(fields)
         }
-        func exact(_ actions: [JSONValue] = [], matched: Int64 = 0, readNext: [JSONValue] = [], unknown: String? = nil) -> JSONValue {
-            var found: [String: JSONValue] = ["status": .string(unknown == nil ? "ok" : "unknown"), "find": .string(query),
-                "matched_actions": .int(matched), "shown_actions": .int(Int64(actions.count)),
-                "actions": .array(actions), "schema_gaps": .array(schemaGaps), "pages": .array([]),
-                "read_next": .array(readNext), "effects": .string("none")]
-            if let unknown { found["message"] = .string(unknown) }
-            return .object(found)
+        func exact(_ actions: [JSONValue] = [], matched: Int = 0, readNext: [JSONValue] = [], unknown: String? = nil) throws -> JSONValue {
+            try FindAnswer(find: query, actions: actions, readNext: readNext, matchedActions: matched, shownActions: actions.count,
+                           schemaGaps: schemaGaps, message: unknown).answer(status: unknown == nil ? "ok" : "unknown", ["effects": .string("none")])
         }
         if let action = exactAction {
             if action.isItemRead {
-                return exact(readNext: [readNext(action)])
+                return try exact(readNext: [readNext(action)])
             }
             var actions: [JSONValue] = []
-            if let contract = discover(action) { actions.append(await gaveBack(contract, action.id)) }
-            return exact(actions, matched: 1)
+            if let contract = discover(action) { actions.append(contract) }
+            return try exact(actions, matched: 1)
         }
         let workspace = ChatWorkspaceBinding.operation(turn: turn, invocation: execution.invocation, jobs: agentJobs.store)
         let scope = scope ?? turn.verifiedSessionID ?? ""
         let browserAlias = AgentScreen.browserBookmarkNumber(query) != nil
         let browserPages = browserAlias
             ? await AgentWorkspaceNavigation.shared.browserPages(key: root.standardizedFileURL.path + "\u{0}" + scope) : []
-        if let locator = try await homeReadLocator(query, inventory: inventory.actions, workspace: workspace, root: root,
+        if let locator = try await homeReadLocator(query, catalogue: inventory.catalogue, workspace: workspace, root: root,
                                                    scope: scope, browserPages: browserPages) {
-            return exact(readNext: [locator])
+            return try exact(readNext: [locator])
         }
         if browserAlias {
-            return exact(unknown: "The saved Home name could not be bound to a current browser bookmark and reader in this conversation.")
+            return try exact(unknown: "The saved Home name could not be bound to a current browser bookmark and reader in this conversation.")
+        }
+        let named = AppActions.named(query)
+        let usage = turn.doorPreview == nil ? ProvidersFacade.usageQuestion(query, named: named) : nil
+        if let usage, usage.only, !named.contains(where: { inventory.catalogue.action($0)?.id == $0 }) {
+            let answer = try await ProvidersFacade.usageAnswer(usage.provider, turn: turn, root: root)
+            return try FindAnswer(find: query, message: answer).answer(status: "ok", ["effects": .string("none")])
         }
         let pageIndex = try await doorPageIndex
         let ranking = try await AppActions.ranked(query, pages: pageIndex, dataRoot: root, memory: await actionIndex,
             inventory: inventory, turn: turn)
         var ranked = ranking.actions
-        let named = AppActions.named(query)
         let words = AppActions.words(query.replacingOccurrences(of: "[\"“][^\"”]*[\"”]", with: " ", options: .regularExpression))
         let noteRequest = ["make", "create", "write"].contains { words.starts(with: [$0, "a", "note"]) }
         if noteRequest || words == ["note"] {
@@ -590,7 +644,8 @@ extension AppToolExecutor {
                     return permissions?.allows(gate.integration, mode: gate.mode) == true
                 }
             } else {
-                let pages = AppActions.namedPages(destination.joined(separator: " "), actions: discoveryActions, pages: pageIndex).pages
+                let pages = AppActions.namedPages(destination.joined(separator: " "), actions: AppActions.discoveryActions(inventory.actions),
+                                                  pages: pageIndex).pages
                 preferred = ranked.filter { !$0.isItemRead && pages.contains($0.page) }
             }
             let first = ranked.prefix { named.contains($0.id.lowercased()) }
@@ -598,58 +653,35 @@ extension AppToolExecutor {
             let promotedIDs = Set(promoted.map(\.id))
             ranked = Array(first) + promoted + ranked.dropFirst(first.count).filter { !promotedIDs.contains($0.id) }
         }
-        let matches = ranked.prefix(5)
-        let actions = matches.filter { !$0.isItemRead }
-        let items = matches.filter(\.isItemRead).map(readNext)
         let pages = ranking.pages.prefix(3)
-        let gaps = ranking.gaps.sorted { $0.key < $1.key }.map { "action \($0.key): \($0.value)" }
-            + ranking.pageGaps.sorted { $0.key < $1.key }.map { "page \($0.key): \($0.value)" }
         let disabled = try inventory.disabled.get().prefix(2)
-        var shown: [JSONValue] = []
-        for (offset, action) in actions.enumerated() {
-            guard let contract = discover(action) else { continue }
-            if offset == 0 || named.contains(action.id) { shown.append(await gaveBack(contract, action.id)); continue }
-            if case .object(var fields) = contract {
-                fields["action"] = .string(action.briefLine)
-                shown.append(.object(fields.filter {
-                    ["action", "result_schema", "script_result_schema", "availability", "blocker"].contains($0.key)
-                }))
+        var shown: [JSONValue] = [], items: [JSONValue] = []
+        var matched = 0
+        for (index, action) in ranked.enumerated() {
+            if !action.isItemRead { matched += 1 }
+            let explicit = named.contains(action.id.lowercased())
+            guard index < 5 || explicit else { continue }
+            if action.isItemRead { items.append(readNext(action)) }
+            else if let contract = discover(action, named: explicit, first: shown.isEmpty) {
+                shown.append(contract)
             }
         }
-        var found: [String: JSONValue] = [
-            "status": .string("ok"),
-            "find": .string(query),
-            "matched_actions": .int(Int64(AppActions.matchedActions(ranked).count)), "shown_actions": .int(Int64(shown.count)),
-            "actions": .array(shown), "schema_gaps": .array(schemaGaps),
-            "pages": .array(pages.map { .string("\($0.id): \($0.title). \($0.summary)") }),
-            "read_next": .array(items),
-            "note": .string("""
-                find discovers actions, pages and items. All shown actions include result_schema. The best and explicitly named ids also include args_schema \
-                and example, and examples when an action takes several forms. Name an id for its full match. Search saved work with work.context {query}, conversations with chat.search {query}. \
-                Reversible actions run directly; irreversible examples use preview:true (checks only). Replace <placeholders> with your values.
-                """),
-            "effects": .string("none"),
-        ]
-        if matches.isEmpty && pages.isEmpty && disabled.isEmpty && gaps.isEmpty {
-            found["reason"] = .string("no_match")
-            found["message"] = .string("Nothing matches \"\(query)\": no action, page or item.")
+        var found = FindAnswer(find: query, actions: shown, pages: pages.map { "\($0.id): \($0.title). \($0.summary)" }, readNext: items,
+            note: shown.isEmpty ? nil : "Find by id for schema and returns. Fill <placeholders>.",
+            matchedActions: matched, shownActions: shown.count, schemaGaps: schemaGaps)
+        if ranking.nearest {
+            found.matchedActions = 0
+            found.reason = "no_match"
+            found.note = "I found no close match. Nearest only."
+        } else if ranked.isEmpty && pages.isEmpty && disabled.isEmpty {
+            found.reason = "no_match"
+            found.message = "Nothing matches \"\(query)\": no action, page or item."
         }
-        if !gaps.isEmpty {
-            let detail = gaps.joined(separator: "; ")
-            found["message"] = .string("""
-                Discovery is incomplete because these entries could not be embedded. \(detail). Read the page or name an exact action id while \
-                repairing the model output. The remaining entries were searched.
-                """)
+        if let usage {
+            let answer = try await ProvidersFacade.usageAnswer(usage.provider, turn: turn, root: root)
+            found.message = [answer, found.message].compactMap { $0 }.joined(separator: "\n")
         }
-        if !disabled.isEmpty { found["disabled"] = .array(Array(disabled)) }
-        found["ranking_basis"] = .string("""
-            Exact action ids first. A note request honors a named destination and favors Apple Notes for a plain note when available. \
-            Then come a named page's own actions in page order \
-            (registered page ids, titles, door aliases and integration ids); the rest \
-            use token overlap and semantic suggestions. Matching pages show named pages first, then semantic matches. Pages and actions share the same \
-            semantic bar and index epoch. Language coverage and natural-language constraints depend on the embedding model. Use -<exact action \
-            id> for an explicit exclusion; no language-specific clauses are rewritten.
-            """)
-        return .object(found)
+        if !disabled.isEmpty { found.disabled = Array(disabled) }
+        return try found.answer(status: "ok", ["effects": .string("none")])
     }
 }

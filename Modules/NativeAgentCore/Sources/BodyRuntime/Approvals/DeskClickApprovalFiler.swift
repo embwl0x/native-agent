@@ -3,17 +3,16 @@ import NativeAgentCore
 import PersistenceCore
 import MacNerves
 import MindCore
-// Blueprint: | `DeskClickApprovalFiler.swift` | Package-scoped local-click approval filing under `ApprovalTransactions` |
+// Blueprint: | `DeskClickApprovalFiler.swift` | Check the saved decision returned by `ApprovalInbox` for a local Desk click |
 
 package struct DeskClickApprovalFiler: ApprovalFiler {
-    package var pendingCards: (any NonBlockingApprovalFiler)? { nil }
     let dataRoot: URL
 
     package init(dataRoot: URL) { self.dataRoot = dataRoot }
 
     package func fileApprovalRequest(
         toolName: String, surface: String, payload: JSONValue, reason: String, turn: Turn
-    ) async throws -> String {
+    ) async throws -> FiledApproval {
         let inbox = ApprovalInbox(root: dataRoot)
         let body: JSONValue = .object([
             "action": .string(toolName),
@@ -22,18 +21,11 @@ package struct DeskClickApprovalFiler: ApprovalFiler {
             "remoteResolvable": .bool(false),
         ])
         let record = try await inbox.create(body, turn: turn)
-        _ = try await inbox.resolve(
-            record.id, decision: .approved, decidedBy: "local_desk_click")
-        return record.id
-    }
-
-    package func awaitResolution(id: String) async throws -> ApprovalDecision {
-        let record = try await ApprovalInbox(root: dataRoot).get(id)
-        guard record.status == "resolved",
-              let rawDecision = record.decision,
-              let decision = ApprovalDecision(rawValue: rawDecision) else {
-            throw ApprovalInboxError.malformedResponse("Desk approval has no persisted resolution")
+        let resolved = try await inbox.resolve(record.id, decision: .approved, decidedBy: "local_desk_click")
+        guard resolved.id == record.id, resolved.status == "resolved",
+              let decision = resolved.approvalDecision else {
+            throw AutonomyGateError.notRun(.approvalResolutionFailed)
         }
-        return decision
+        return .resolved(id: resolved.id, decision: decision)
     }
 }

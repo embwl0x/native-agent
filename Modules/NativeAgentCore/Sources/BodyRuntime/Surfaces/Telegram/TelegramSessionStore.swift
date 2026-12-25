@@ -214,17 +214,13 @@ public struct TelegramSessionStore: Sendable {
         return owner == Int64(destination.chatId)
     }
 
-    public func persona() -> String? {
-        PersonaSelection.current()
-    }
-
-    public func setPersona(destination: TelegramDestination, persona: String) async throws -> String {
-        let trimmed = persona.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, try isOwnerDestination(destination) else {
-            throw TelegramBotError.invalidRequest
+    func personaCommand(destination: TelegramDestination, name: String) async throws -> String {
+        guard try isOwnerDestination(destination) else {
+            guard name.isEmpty else { throw TelegramBotError.invalidRequest }
+            return "My persona is \(PersonaSelection.active)."
         }
-        PersonaSelection.select(trimmed)
-        return trimmed
+        let result = try await NativeAgentEngine.forRoot(dataRoot).personaCommand(name)
+        return name.isEmpty ? result : "My persona is now \(result) in all conversations."
     }
 
     public func status(destination: TelegramDestination) async throws -> TelegramSessionStatus {
@@ -233,8 +229,8 @@ public struct TelegramSessionStore: Sendable {
     }
 
     private func status(destination: TelegramDestination, sessionId: String) async throws -> TelegramSessionStatus {
-        let persona = persona() ?? "NativeAgent"
-        let messages = try await DurableFiles.readJSONL(messagesPath(sessionId: sessionId))
+        let persona = PersonaSelection.active
+        let messages = try await StandingTranscripts.saved(at: messagesPath(sessionId: sessionId)).rows
         return TelegramSessionStatus(
             chatId: destination.chatId,
             sessionId: sessionId,
@@ -413,7 +409,7 @@ public struct TelegramSessionStore: Sendable {
         try await ChatSessionIndexFile.ensureSession(
             id: id, title: title, source: "telegram", sourceKey: Self.sourceKey(destination),
             kind: destination.chatId > 0 && destination.threadId == nil ? .direct : .channel,
-            dataRoot: dataRoot, context: "TelegramSessionStore.ensureSessionRow", commitBinding: commitBinding
+            dataRoot: dataRoot, commitBinding: commitBinding
         )
     }
 

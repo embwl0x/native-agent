@@ -3,6 +3,7 @@ import PersistenceCore
 
 @MainActor
 public final class QuietWriteDetail {
+    public var phoneChange: (before: JSONValue, after: JSONValue)?
     private var pending: [String: JSONValue] = [:]
 
     public init() {}

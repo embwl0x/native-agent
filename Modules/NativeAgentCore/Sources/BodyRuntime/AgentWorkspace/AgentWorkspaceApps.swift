@@ -1,4 +1,5 @@
 import Foundation
+import MacNerves
 import PersistenceCore
 // Blueprint: | `AgentWorkspaceApps.swift` | `AgentWorkspaceApps`: file/Mac/browser projections, app action discovery, and bounded workspace text fields |
 
@@ -6,8 +7,8 @@ enum AgentWorkspaceApps {
     static let destinations: [AgentWorkspaceDestination] = [
         .init(id: "computer", title: "Computer", summary: "Look at the Mac, select a current control, and act on it.", tool: "screen", input: ["structured"
             : .bool(true)], tools: ["screen", "go", "act", "wait"]),
-        .init(id: "browser", title: "Browser", summary: "Your conversation's browser tab, with page controls ready to select.", tool: "browser.chrome_status",
-            tools: ["browser.chrome_snapshot", "browser.chrome_navigate"]),
+        .init(id: "browser", title: "Browser", summary: "Browser windows and pages.", tool: "browser.chrome_status",
+            tools: ["browser.chrome_snapshot"]),
         .init(id: "files", title: "Files", summary: "Browse the workspace and open its documents.", tool: "list_dir", input: ["path": .string("$workspace"),
             "max_entries": .int(12)], tools: ["list_dir", "read_file", "write_file"]),
         .init(id: "create", title: "Create", summary: "Make a document, image or other artifact using available capabilities.", tool: nil,
@@ -17,9 +18,20 @@ enum AgentWorkspaceApps {
     static let readTools: Set<String> = ["list_dir", "screen", "menu", "read", "browser.chrome_status", "browser.chrome_snapshot", "browser.read_text",
         "browser.read_links"]
 
+    static func website(_ url: String? = nil) -> AgentWorkspaceButton {
+        let chrome = BrowserConnectionMirror.usesChrome
+        let label = chrome ? "Open in my Chrome tab" : "Open in the default browser"
+        let key = chrome ? "url" : "name"
+        let input: [String: JSONValue] = url.map { [key: .string($0)] } ?? [:]
+        return .init(label: label, action: .perform(tool: chrome ? "browser.chrome_navigate" : "go", input: input,
+            title: label, textField: url == nil ? "url" : nil, isEffect: true), needsText: url == nil)
+    }
+
     static func quickAction(tool: String) -> AgentWorkspaceButton? {
         if tool == "browser.chrome_snapshot" {
-            return AgentWorkspaceActivity.read("Read my current tab", tool: tool, input: [:])
+            if BrowserConnectionMirror.usesChrome { return AgentWorkspaceActivity.read("Read my current tab", tool: tool, input: [:]) }
+            let app = MacApplications.defaultBrowser
+            return AgentWorkspaceActivity.read("Look at " + (app ?? "the Mac"), tool: "screen", input: app.map { ["app": .string($0)] } ?? [:])
         }
         switch tool {
         case "commit_memory":
@@ -27,14 +39,11 @@ enum AgentWorkspaceApps {
         case "contacts_create_or_update":
             return .init(label: "New contact", action: .open(.record(tool: "app", input: ["find": .string(tool), "args": .object([:])], title: "New contact")))
         case "read_page":
-            return .init(label: "Read a web page privately, no tab", action: .perform(tool: tool, input: [:], title: "Web source",
+            return .init(label: "Read a web page", action: .perform(tool: tool, input: [:], title: "Web source",
                                                                                       textField: "url", isEffect: false), needsText: true)
         default: break
         }
-        if tool == "browser.chrome_navigate" {
-            return .init(label: "Go to a website address in my tab",
-                action: .perform(tool: tool, input: [:], title: "Go to a website address", textField: "url", isEffect: true), needsText: true)
-        }
+        if tool == "browser.chrome_navigate" { return website() }
         return nil
     }
 
@@ -42,8 +51,7 @@ enum AgentWorkspaceApps {
         switch tool {
         case "list_dir": return directory(input: input, result: result)
         case "browser.chrome_status":
-            let actions = quickAction(tool: "browser.chrome_navigate").map { [$0] } ?? []
-            return .init(title: "Browser", content: result, items: [], actions: actions)
+            return .init(title: "Browser", content: result, items: [], actions: [website()])
         case "browser.chrome_snapshot": return browser(input: input, result: result)
         case "screen": return computer(input: input, result: result)
         case "menu": return menu(result: result)
@@ -77,7 +85,7 @@ enum AgentWorkspaceApps {
                     .init(label: label, action: .perform(tool: "act", input: bound.merging(["verb": .string(verb)]) { _, new in new },
                         title: name, textField: text ? "text" : nil, isEffect: true), needsText: text)
                 }
-                var actions: [AgentWorkspaceButton] = []
+                let actions: [AgentWorkspaceButton]
                 switch role {
                 case "AXTextField", "AXTextArea", "AXComboBox", "AXSearchField", "AXSecureTextField":
                     actions = [button("Type here", verb: "type", text: true)]
@@ -88,7 +96,6 @@ enum AgentWorkspaceApps {
                 default:
                     actions = [button("Click", verb: "click")]
                 }
-                if controls["front"] != .bool(true) { actions = [] }
                 items.append(.init(title: name, content: value, actions: actions))
             }
             let projected = Set(items.compactMap { boundedString(JSONValue.objectOrEmpty($0.content)["handle"]) })
@@ -97,10 +104,6 @@ enum AgentWorkspaceApps {
             row["detail"] = .object(detail)
         }
         row["workspace_actionable_count"] = .int(Int64(items.count))
-        if controls["front"] != .bool(true), !items.isEmpty {
-            row["workspace_actionable_count"] = .int(0)
-            row["window_state"] = .string("This app is in the background. Bring it forward to receive fresh actionable controls; reading did not steal focus.")
-        }
         row["workspace_detail"] = .string(items.isEmpty
             ? """
                 No selectable accessibility controls were available in this observation. Use the natural screen or pixels for content the app does not \
@@ -132,10 +135,9 @@ enum AgentWorkspaceApps {
     }
 
     private static func menu(result: JSONValue) -> WorkspacePage {
-        let envelope = JSONValue.objectOrEmpty(result)
-        var output = JSONValue.objectOrEmpty(envelope["output"])
+        var output = JSONValue.objectOrEmpty(result)
         let app = JSONValue.objectOrEmpty(output["app"])
-        guard envelope["ok"] == .bool(true), output["available"] == .bool(true),
+        guard output["ok"] == .bool(true),
               let appName = boundedString(app["bundle_id"]) ?? boundedString(app["name"]),
               case .array(let paths)? = output["paths"] else {
             return .init(title: "Computer menu", content: result, items: [], actions: [AgentWorkspaceActivity.read("Look again", tool: "screen", input: ["structured": .bool(
@@ -149,8 +151,7 @@ enum AgentWorkspaceApps {
         }
         let projected = Set(items.map(\.title))
         output["paths"] = .array(paths.filter { !projected.contains(boundedString(JSONValue.objectOrEmpty($0)["path"]) ?? "") })
-        var content = envelope; content["output"] = .object(output)
-        return .init(title: "Computer menu", content: .object(content), items: items, actions: [
+        return .init(title: "Computer menu", content: .object(output), items: items, actions: [
             AgentWorkspaceActivity.read("Read this app menu again", tool: "menu", input: ["app": .string(appName)]),
             AgentWorkspaceActivity.read("Return to screen", tool: "screen", input: ["structured": .bool(true)]),
         ])
@@ -158,16 +159,15 @@ enum AgentWorkspaceApps {
 
     private static func directory(input: [String: JSONValue], result: JSONValue) -> WorkspacePage {
         let row = JSONValue.objectOrEmpty(result)
-        guard row["ok"] == .bool(true), row["status"] == .string("ok"),
+        guard row["status"] == .string("completed"),
               let path = boundedString(row["path"]), path.hasPrefix("/"),
               case .array(let entries)? = row["entries"] else {
             return .init(title: "Files", content: result, items: [], actions: [])
         }
         var items: [AgentWorkspaceItem] = []
         for value in entries {
-            guard case .string(let entry) = value else { continue }
-            let isDirectory = entry.hasSuffix("/")
-            let name = isDirectory ? String(entry.dropLast()) : entry
+            guard let entry = value.objectValue, let name = entry["name"]?.stringValue else { continue }
+            let isDirectory = entry["is_directory"] == .bool(true)
             guard !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\0") else { continue }
             let child = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent(name).path
             let tool = isDirectory ? "list_dir" : "read_file"
@@ -184,11 +184,10 @@ enum AgentWorkspaceApps {
                 input: ["find": .string("files.write")], title: "Create a file"))),
         ]
         if row["has_more"] == .bool(true), case .object(let next)? = row["next"],
-           Set(next.keys).isSubset(of: ["path", "name_contains", "case_sensitive", "max_entries", "offset", "snapshot"]),
+           Set(next.keys).isSubset(of: ["path", "name_contains", "case_sensitive", "max_entries", "sort", "after"]),
            next["path"] == input["path"], next["name_contains"] == row["name_contains"],
-           next["case_sensitive"] == row["case_sensitive"], next["snapshot"] == row["snapshot"],
-           boundedString(next["snapshot"]) != nil,
-           let offset = next["offset"]?.strictInt64, let current = row["offset"]?.strictInt64, offset > current,
+           next["case_sensitive"] == row["case_sensitive"], next["sort"] == row["sort"],
+           next["after"]?.nonblankString != nil,
            let count = next["max_entries"]?.strictInt64, count > 0, count <= 200 {
             actions.insert(AgentWorkspaceActivity.read("Next files", tool: "list_dir", input: next), at: 0)
         }

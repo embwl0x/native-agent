@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import NativeAgentShared
 import GRDB
 // Blueprint: | `MemoryStorage+Integrity.swift` | `MemoryStorage`, `requireSemanticIntegrity`, `spotlightSnapshot`, `createConsistentBackup` |
 
@@ -13,9 +14,10 @@ extension MemoryStorage {
         while let row = try proposals.next() {
             _ = try decodeProposal(row)
         }
-        let tombstones = try Row.fetchCursor(db, sql: "SELECT content_hash, content, rejected_at FROM tombstones")
+        let tombstones = try Row.fetchCursor(db, sql: "SELECT content_hash, words_hash, content, rejected_at FROM tombstones")
         while let row = try tombstones.next() {
             let _: String = try row.decode(forColumn: "content_hash")
+            let _: String = try row.decode(forColumn: "words_hash")
             let _: String = try row.decode(forColumn: "content")
             let _: String = try row.decode(forColumn: "rejected_at")
         }
@@ -72,47 +74,6 @@ extension MemoryStorage {
                 )
             }
         }
-
-        let blobColumns: [(table: String, id: String, column: String)] = [
-            ("memories", "id", "embedding"),
-            ("proposals", "id", "embedding"),
-            ("tombstones", "content_hash", "embedding"),
-        ]
-        for field in blobColumns {
-            let sql = """
-                SELECT \(field.id) FROM \(field.table)
-                WHERE \(field.column) IS NOT NULL
-                  AND (typeof(\(field.column)) != 'blob'
-                       OR length(\(field.column)) = 0
-                       OR length(\(field.column)) % 4 != 0)
-                LIMIT 1
-                """
-            if let id = try String.fetchOne(db, sql: sql) {
-                throw MemoryStorageError.databaseUnavailable(
-                    "semantic integrity failed: \(field.table).\(field.column) has invalid Float32 bytes for row \(id)"
-                )
-            }
-        }
-
-        if let epoch = try String.fetchOne(db, sql: """
-            SELECT epoch FROM (
-                SELECT embedding_epoch AS epoch, length(embedding) AS bytes
-                FROM memories WHERE embedding IS NOT NULL AND embedding_epoch IS NOT NULL
-                UNION ALL
-                SELECT embedding_epoch AS epoch, length(embedding) AS bytes
-                FROM proposals WHERE embedding IS NOT NULL AND embedding_epoch IS NOT NULL
-                UNION ALL
-                SELECT embedding_epoch AS epoch, length(embedding) AS bytes
-                FROM tombstones WHERE embedding IS NOT NULL AND embedding_epoch IS NOT NULL
-            )
-            GROUP BY epoch
-            HAVING MIN(bytes) != MAX(bytes)
-            LIMIT 1
-            """) {
-            throw MemoryStorageError.databaseUnavailable(
-                "semantic integrity failed: embedding epoch \(epoch) has mixed vector dimensions"
-            )
-        }
     }
 
     public func spotlightSnapshot() async throws -> (items: [SpotlightItem], fingerprint: String) {
@@ -145,7 +106,7 @@ extension MemoryStorage {
                 hasher.update(data: try encoder.encode(item))
                 items.append(item)
             }
-            return (items, hasher.finalize().map { String(format: "%02x", $0) }.joined())
+            return (items, SHA256Hex.encode(hasher.finalize()))
         }
     }
 

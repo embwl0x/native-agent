@@ -1,22 +1,27 @@
-import CoreFoundation
+import CryptoKit
 import CoreGraphics
-import AVFoundation
 import CoreLocation
 import Foundation
-import ImageIO
 import NativeAgentShared
 import Observation
 import PhotosUI
 import SwiftUI
 import UIKit
-import UniformTypeIdentifiers
-// Blueprint: | `PhoneRequests.swift` | Signed phone request lifecycle, persistence and device effects |
+// Blueprint: | `PhoneRequests.swift` | Signed phone requests: kept until answered, their device effects and the results sent back; a change belongs to the open session that read it |
 
 @MainActor
 @Observable
 final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     static let shared = PhoneRequests()
-    private var active: (request: PhoneRequest, presentsSheet: Bool)?
+    @ObservationIgnored private var session = UUID().uuidString
+    var openSession: String? { UIApplication.shared.applicationState == .background ? nil : session }
+
+    @objc private func endSession() {
+        session = UUID().uuidString
+        Task { await resume() }
+    }
+
+    private(set) var active: (request: PhoneRequest, presentsSheet: Bool)?
     var presented: PhoneRequest? {
         guard let active, active.presentsSheet else { return nil }
         let request = active.request
@@ -25,7 +30,11 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         return request
     }
     var errorMessage: String?
-    private struct Record: Codable, Sendable {
+    var opened: PhoneRequest?
+    var troubles: [String: String] = [:]
+    var answering: Set<String> = []
+    @ObservationIgnored var visibleAskID: String?
+    struct Record: Codable, Sendable {
         var request: PhoneRequest
         var pairing: String
         var executing = false
@@ -33,8 +42,8 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         var attachments: [MultimodalAttachment] = []
         var envelope: BridgeMessage?
     }
-    private var records: [Record] = [] { didSet { stateRevision = UUID() } }
-    private struct Replay: Codable, Sendable {
+    var records: [Record] = [] { didSet { stateRevision = UUID() } }
+    struct Replay: Codable, Sendable {
         let id: String
         let state: PhoneRequestResult.Status
     }
@@ -42,7 +51,7 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         var pending: [Record]
         var replay: [Replay]
     }
-    @ObservationIgnored private var replay: [Replay] = [] { didSet { stateRevision = UUID() } }
+    var replay: [Replay] = [] { didSet { stateRevision = UUID() } }
     @ObservationIgnored private var stateRevision = UUID()
     private let storage = MobileLocalStorage()
     @ObservationIgnored private var checkpointTask: Task<Bool, Error>?
@@ -53,9 +62,11 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     @ObservationIgnored private var publishing = false
     @ObservationIgnored private var connectivity: NotificationCenter.ObservationToken?
     @ObservationIgnored private var recoveryQueued = false
-    @ObservationIgnored private var locationManager: CLLocationManager?
-    @ObservationIgnored private var locationRequestID: String?
-    @ObservationIgnored private var locationStarted = false
+    private struct Locating {
+        let manager: CLLocationManager
+        var asksWhere = false
+    }
+    private var locating: [String: Locating] = [:]
     private let file = URL.applicationSupportDirectory.appendingPathComponent("phone-requests.json")
 
     override private init() {
@@ -63,6 +74,8 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         connectivity = NetworkPathObserver.shared.onRestoration { [weak self] in
             self?.syncDidSucceed()
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(endSession),
+                                               name: UIApplication.didEnterBackgroundNotification, object: nil)
     }
 
     private func load() async throws {
@@ -70,15 +83,15 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         let file = file
         if loadTask == nil {
             loadTask = Task.detached(priority: .utility) {
-                guard FileManager.default.fileExists(atPath: file.path) else { return History(pending: [], replay: []) }
-                return try JSONDecoder().decode(History.self, from: Data(contentsOf: file))
+                do { return try JSONDecoder().decode(History.self, from: Data(contentsOf: file)) }
+                catch CocoaError.fileReadNoSuchFile { return History(pending: [], replay: []) }
             }
         }
         guard let loadTask else { return }
         do {
             let history = try await loadTask.value
             guard !loaded else { return }
-            records = history.pending; replay = Array(history.replay.suffix(256))
+            records = history.pending; replay = history.replay
             interrupted = Set(history.pending.filter { $0.executing && $0.result == nil }.map { $0.request.id })
             loaded = true
             self.loadTask = nil
@@ -114,16 +127,18 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
     }
 
-    private func remember(_ record: Record, state: PhoneRequestResult.Status) {
-        replay = Array((replay + [Replay(id: record.request.id, state: state)]).suffix(256))
+    func remember(_ record: Record, state: PhoneRequestResult.Status) {
+        replay.append(Replay(id: record.request.id, state: state))
     }
 
     private func retireOtherPairings(pairing: String) {
         let obsolete = records.filter { $0.pairing != pairing }
+        guard !obsolete.isEmpty else { return }
         for record in obsolete { remember(record, state: .cancelled) }
         let ids = Set(obsolete.map { $0.request.id })
         records.removeAll { ids.contains($0.request.id) }
         if let active, ids.contains(active.request.id) { clearActive() }
+        for record in obsolete where record.request.staysUntilAnswered { closeAsk(record.request.id) }
     }
 
     func accept(_ message: BridgeMessage, secret: Data) async -> Bool {
@@ -133,19 +148,29 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
                 try JSONDecoder().decode(PhoneRequest.self, from: Data(message.text.utf8))
             }.value
             guard request.id == message.id, PhoneLocalSettings.validate(request),
-                  request.expiresAt.timeIntervalSince(message.timestamp) <= 125,
-                  request.expiresAt > message.timestamp,
+                  !request.kind.isSettings || !request.staysUntilAnswered,
                   let pairing = AgentNameCache.fingerprint(secret) else {
                 ModuleLog(category: "PhoneRequest")("[PhoneRequest] Dropping invalid request %@", message.id)
                 return true
             }
             validRequest = true
+            if let devices = request.devices {
+                let key = try await PhoneSigningIdentity.shared.key()
+                guard devices.contains(DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation)) else { return true }
+            }
             try await load()
+            guard pairing == AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) else { return false }
             retireOtherPairings(pairing: pairing)
-            try await save()
-            if replay.contains(where: { $0.id == request.id }) { return true }
-            if !records.contains(where: { $0.request.id == request.id }) {
-                guard records.count < 128 else { throw DeviceSyncError.underlying(message: "Phone request history is full.") }
+            if request.kind == .withdraw, let ask = request.params["request"] {
+                takeBack(ask)
+                try await save()
+                return true
+            }
+            let answered = replay.contains { $0.id == request.id }
+            if answered || records.contains(where: { $0.request.id == request.id }) {
+                try await save()
+                if answered { return true }
+            } else {
                 records.append(Record(request: request, pairing: pairing))
                 do { try await save() } catch { records.removeAll { $0.request.id == request.id }; throw error }
             }
@@ -165,9 +190,7 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
             let previous = records
             let previousReplay = replay
             retireOtherPairings(pairing: pairing)
-            let changed = previous.map(\.request.id) != records.map(\.request.id)
-                || previousReplay.map(\.id) != replay.map(\.id)
-            if changed {
+            if previous.count != records.count {
                 let revision = stateRevision
                 do { try await save() } catch {
                     if stateRevision == revision { records = previous; replay = previousReplay }
@@ -175,14 +198,22 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
                 }
             }
             if let active, records.first(where: { $0.request.id == active.request.id })?.result != nil { clearActive() }
+            if let stale = records.first(where: {
+                let request = $0.request
+                return $0.result == nil && (!$0.executing || interrupted.contains(request.id)) && request.kind.isSettings
+                    && (request.session.map { $0 != openSession } ?? (request.kind == .settingsWrite))
+            }) {
+                await complete(stale.request.id, status: .failed, message: "That session ended. Read the setting again.")
+                return
+            }
             if active == nil, UIApplication.shared.applicationState == .active,
-               let record = records.first(where: { $0.result == nil && $0.pairing == pairing }) {
+               let record = records.first(where: { $0.result == nil && $0.pairing == pairing && !$0.request.staysUntilAnswered }) {
                 if interrupted.contains(record.request.id) {
                     active = (record.request, true)
                     errorMessage = "The app closed while handling a request. Not sure it finished; cancel it to clear the request."
                     return
                 }
-                if record.request.expiresAt <= Date() {
+                if !record.request.kind.isSettings && record.request.expiresAt <= Date() {
                     await complete(record.request.id, status: .failed, message: "Request expired.")
                     return
                 }
@@ -221,21 +252,23 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         guard !publishing else { return }
         publishing = true
         defer { publishing = false }
-        let ids = records.filter {
-            $0.pairing == pairing && $0.result != nil
-        }.prefix(8).map { $0.request.id }
-        for id in ids {
+        var tried: Set<String> = []
+        while let pending = records.first(where: { $0.pairing == pairing && $0.result != nil && !tried.contains($0.request.id) }) {
+            let id = pending.request.id
+            tried.insert(id)
             guard AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests) == pairing else { return }
-            guard let index = records.firstIndex(where: { $0.request.id == id }) else { continue }
-            guard let result = records[index].result else { continue }
             do {
+                let key = try await PhoneSigningIdentity.shared.key()
+                let device = DeviceApprovalSignature.deviceID(publicKey: key.publicKey.rawRepresentation)
+                guard let index = records.firstIndex(where: { $0.request.id == id && $0.pairing == pairing }),
+                      let result = records[index].result else { continue }
                 _ = try await iCloudBridge.shared.sendChatMessage(
-                    id: "phone-result-\(result.requestID)",
+                    id: records[index].envelope?.id ?? "phone-result-\(result.requestID)-\(device)",
                     text: String(decoding: try JSONEncoder().encode(result), as: UTF8.self),
                     correlationID: result.requestID,
-                    metadata: ["kind": PhoneRequestResult.messageKind],
+                    metadata: ["kind": PhoneRequestResult.messageKind, "device": device],
                     attachments: records[index].attachments,
-                    preparedMessage: records[index].envelope,
+                    preparedMessage: records[index].envelope, expectedPairing: pairing,
                     onPrepared: { message in
                         guard let index = self.records.firstIndex(where: { $0.request.id == id }) else {
                             throw CancellationError()
@@ -253,15 +286,20 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func complete(_ id: String, status: PhoneRequestResult.Status, values: [String: String] = [:],
-                  message: String? = nil, attachments: [MultimodalAttachment] = []) async {
+                  message: String? = nil, attachments: [MultimodalAttachment] = [], previous: MobileAppSetting? = nil) async {
         guard let index = records.firstIndex(where: { $0.request.id == id }), records[index].result == nil else { return }
-        records[index].result = PhoneRequestResult(requestID: id, status: status, values: values, message: message)
+        var answer = PhoneRequestResult(requestID: id, status: status, values: values, message: message)
+        answer.previous = previous
+        if records[index].request.kind.isSettings { answer.session = records[index].request.session }
+        records[index].result = answer
         records[index].attachments = attachments
+        stopLocating(id)
         do { try await save() } catch {
             errorMessage = "Could not save phone result: \(error.localizedDescription)"
             return
         }
         if active?.request.id == id { clearActive() }
+        if records.contains(where: { $0.request.id == id && $0.request.staysUntilAnswered }) { closeAsk(id) }
         interrupted.remove(id)
         await resume()
     }
@@ -269,15 +307,22 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     func isInterrupted(_ request: PhoneRequest) -> Bool { interrupted.contains(request.id) }
 
     private func clearActive() {
-        locationManager?.stopUpdatingLocation()
-        locationManager?.delegate = nil
-        locationManager = nil
-        locationRequestID = nil
-        locationStarted = false
+        if let active { stopLocating(active.request.id) }
         active = nil
     }
 
+    func isLocating(_ request: PhoneRequest) -> Bool { locating[request.id] != nil }
+
+    func stopLocating(_ id: String) {
+        guard let ended = locating.removeValue(forKey: id) else { return }
+        ended.manager.stopUpdatingLocation()
+        ended.manager.delegate = nil
+    }
+
+    private func locatingRequest(_ manager: CLLocationManager) -> String? { locating.first { $0.value.manager === manager }?.key }
+
     func begin(_ request: PhoneRequest) async -> Bool {
+        if request.staysUntilAnswered { return isHeld(request) }
         guard active?.request.id == request.id,
               let record = records.first(where: { $0.request.id == request.id }),
               record.pairing == AgentNameCache.fingerprint(iCloudBridge.shared.pairingSecretForPhoneRequests),
@@ -294,18 +339,16 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
         }
     }
 
-    func locate(_ request: PhoneRequest) async -> Bool {
-        guard await begin(request) else { return false }
-        locationRequestID = request.id
+    func locate(_ request: PhoneRequest) async {
+        guard !isLocating(request), await begin(request), !isLocating(request) else { return }
         let manager = CLLocationManager()
-        locationManager = manager
+        locating[request.id] = Locating(manager: manager)
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
         switch manager.authorizationStatus {
         case .notDetermined: manager.requestWhenInUseAuthorization()
         default: locationManagerDidChangeAuthorization(manager)
         }
-        return true
     }
 
     func applySetting(_ request: PhoneRequest, approved: Bool = false) async {
@@ -314,10 +357,10 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
               await begin(request) else { return }
         do {
             let acceptedPairing = accepted.pairing
-            let values = try await PhoneLocalSettings.perform(request, approved: approved, pairing: acceptedPairing) { [weak self] in
+            let reply = try await PhoneLocalSettings.perform(request, approved: approved, pairing: acceptedPairing) { [weak self] in
                 self?.settingAuthorization(requestID: request.id, pairing: acceptedPairing) == true
             }
-            await complete(request.id, status: .completed, values: values)
+            await complete(request.id, status: .completed, values: reply.values, previous: reply.previous)
         } catch {
             await complete(request.id, status: .failed, message: error.localizedDescription)
         }
@@ -333,11 +376,11 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        guard manager === locationManager, let id = locationRequestID else { return }
+        guard let id = locatingRequest(manager) else { return }
         switch manager.authorizationStatus {
         case .authorizedAlways, .authorizedWhenInUse:
-            guard !locationStarted else { return }
-            locationStarted = true
+            guard locating[id]?.asksWhere == false else { return }
+            locating[id]?.asksWhere = true
             manager.requestLocation()
         case .denied, .restricted: Task { await complete(id, status: .denied, message: "Location permission is off on this phone.") }
         default: break
@@ -345,10 +388,10 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard manager === locationManager, let id = locationRequestID else { return }
+        guard let id = locatingRequest(manager) else { return }
         guard let location = locations.last, location.horizontalAccuracy >= 0,
               abs(location.timestamp.timeIntervalSinceNow) < 60 else {
-            Task { await complete(id, status: .failed, message: "A current location was unavailable. Try sharing location again.") }
+            Task { await notLocated(id, "I couldn't get where you are just now. Try sharing it again.") }
             return
         }
         Task { await complete(id, status: .completed, values: [
@@ -359,8 +402,13 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     }
 
     func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
-        guard manager === locationManager, let id = locationRequestID else { return }
-        Task { await complete(id, status: .failed, message: error.localizedDescription) }
+        guard let id = locatingRequest(manager) else { return }
+        Task { await notLocated(id, "I couldn't get where you are: \(error.localizedDescription)") }
+    }
+
+    private func notLocated(_ id: String, _ reason: String) async {
+        guard let request = records.first(where: { $0.request.id == id })?.request else { return }
+        await couldNot(request, reason)
     }
 
     func picked(_ item: PhotosPickerItem, request: PhoneRequest) async {
@@ -370,7 +418,7 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
                 throw DeviceSyncError.underlying(message: "The selected photo could not be read.")
             }
             await finishPhoto(.data(data), request: request)
-        } catch { await complete(request.id, status: .failed, message: error.localizedDescription) }
+        } catch { await couldNot(request, error.localizedDescription) }
     }
 
     func openCamera(_ request: PhoneRequest) async -> Bool {
@@ -379,12 +427,12 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
             await complete(request.id, status: .failed, message: "This device has no available camera.")
             return false
         }
-        let allowed = await AVCaptureDevice.requestAccess(for: .video)
+        let allowed = await PhoneCamera.allowed()
         guard allowed else {
             await complete(request.id, status: .denied, message: "Camera permission is off on this phone.")
             return false
         }
-        return active?.request.id == request.id
+        return isHeld(request)
     }
 
     enum PhotoSource: Sendable {
@@ -395,26 +443,16 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
     func finishPhoto(_ photo: PhotoSource, request: PhoneRequest) async {
         do {
             let attachment = try await Task.detached(priority: .userInitiated) {
-                let image: UIImage
+                let jpeg: Data
                 switch photo {
                 case .data(let data):
-                    guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                          let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                            kCGImageSourceCreateThumbnailFromImageAlways: true,
-                            kCGImageSourceCreateThumbnailWithTransform: true,
-                            kCGImageSourceThumbnailMaxPixelSize: 1280
-                          ] as CFDictionary) else {
-                        throw DeviceSyncError.underlying(message: "The selected photo could not be read.")
-                    }
-                    image = UIImage(cgImage: thumbnail)
+                    jpeg = try MobileChatAttachmentPreparation.picture(data, forRequest: true)
                 case .image(let captured):
-                    guard let thumbnail = captured.preparingThumbnail(of: CGSize(width: 1280, height: 1280)) else {
+                    guard let thumbnail = captured.preparingThumbnail(of: CGSize(width: 1280, height: 1280)),
+                          let bytes = thumbnail.jpegData(compressionQuality: 0.7) else {
                         throw DeviceSyncError.underlying(message: "The captured photo could not be read.")
                     }
-                    image = thumbnail
-                }
-                guard let jpeg = image.jpegData(compressionQuality: 0.7) else {
-                    throw DeviceSyncError.underlying(message: "The selected photo could not be read.")
+                    jpeg = bytes
                 }
                 guard jpeg.count <= 450_000 else {
                     throw DeviceSyncError.payloadTooLarge(actualBytes: jpeg.count, maximumBytes: 450_000)
@@ -423,6 +461,6 @@ final class PhoneRequests: NSObject, @preconcurrency CLLocationManagerDelegate {
                     type: "image", base64: jpeg.base64EncodedString(), mime: "image/jpeg", name: "phone-photo.jpg", byteSize: jpeg.count)
             }.value
             await complete(request.id, status: .completed, attachments: [attachment])
-        } catch { await complete(request.id, status: .failed, message: error.localizedDescription) }
+        } catch { await couldNot(request, error.localizedDescription) }
     }
 }

@@ -159,25 +159,10 @@ extension PersonaEngine {
     }
 
 
-    package func recordPersonaDocumentSaved(docId: String) async -> String? {
-        let activityPath = activityEventsPath
-        let activityDataRoot = dataRootURL
-        return await settle {
-            do {
-                try await self.recordPersonaDocActivity(docId: docId)
-                await RepairOwed.settle(activityDataRoot, operation: "persona.document_activity",
-                    evidence: .init(source: "persona", id: docId)).value
-            } catch let activityError {
-                let failure = "\(docId).md was saved, but its activity recording failed: \(activityError.localizedDescription)"
-                do {
-                    try await RepairOwed.oweChecked(activityDataRoot, id: "persona-activity:" + docId, kind: .act,
-                        evidence: [.init(source: "persona", id: docId)],
-                        operation: "persona.document_activity", owner: activityPath.path, words: failure)
-                } catch {
-                    return "\(failure) Its repair debt could not be recorded either: \(error.localizedDescription)"
-                }
-            }
-            return nil
+    package func recordPersonaDocumentSaved(docId: String) async {
+        await settle {
+            do { try await self.recordPersonaDocActivity(docId: docId) }
+            catch { nativeLog("persona: %@ was saved, but its line in the activity record was not: %@", docId, error.localizedDescription) }
         }
     }
 

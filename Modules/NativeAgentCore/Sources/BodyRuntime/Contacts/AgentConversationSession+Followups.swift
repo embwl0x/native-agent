@@ -37,9 +37,9 @@ extension AgentConversationSession {
             return .object(fields)
         }
         let ahead = (saved.queued ?? []).filter { $0.held == nil && $0.id != item.id }.count
-        let awaitingCard: Bool = if case .object(let receipt)? = saved.receipt { receipt["status"] == .string("waiting_approval") } else { false }
+        let awaitingCard = awaitingApproval(saved)
         let blocker = awaitingCard ? "your earlier message to \(name), which waits on the user's card" : "the reply in progress from \(name)"
-        let lever = awaitingCard ? "It goes by itself once that card is decided, approved or not; agent_cancel {clear_queue: true} withdraws it."
+        let lever = awaitingCard ? "It goes by itself once that card is decided, approved or not; agent_cancel takes the card back, and with clear_queue: true this message too."
             : "It goes by itself, in order, when that reply settles; agent_cancel stops the reply in progress."
         var fields: [String: JSONValue] = ["agent": .string(name), "agent_id": .string(row.agent), "conversation": .string(saved.label),
             "state": .string("queued"), "queued": .bool(true), "sent": .bool(false), "queued_id": .string(item.id),
@@ -49,6 +49,11 @@ extension AgentConversationSession {
         AgentConversationView.addMessageFacts(to: &fields, row: current, id: item.id, dataRoot: dataRoot)
         return .object(fields)
     }
+    static func queueUnattended(_ row: AgentConversationRecord) -> Bool {
+        (row.queued ?? []).contains {
+            !$0.wasQueuedInThisProcess && ($0.held == nil || $0.waitingForMac == true) && !AgentConversationRunning.shared.waiting($0.id)
+        } || row.queueReservation.map { !AgentConversationRunning.shared.waiting($0) } == true
+    }
     package static func orphanedQueues(dataRoot: URL, peers: [AgentPeerContact]?,
         read: (AgentConversationRecord, AgentPeerContact) async throws -> JSONValue) async throws
         -> (rows: [AgentConversationRecord], waitingForContacts: Bool) {
@@ -56,10 +61,7 @@ extension AgentConversationSession {
         let records = try AgentConversationStore(dataRoot: dataRoot).records()
         let rows = records.filter { row in
             guard peers != nil || !row.agent.hasPrefix("peer:") else { return false }
-            return (row.queued ?? []).contains {
-                !$0.wasQueuedInThisProcess && ($0.held == nil || $0.waitingForMac == true) && !AgentConversationRunning.shared.waiting($0.id)
-            }
-                || row.queueReservation.map { !AgentConversationRunning.shared.waiting($0) } == true
+            return queueUnattended(row)
         }
         return (rows, peers == nil && records.contains { $0.agent.hasPrefix("peer:") })
     }
@@ -112,7 +114,10 @@ extension AgentConversationSession {
                                           dataRoot: dataRoot, afterRestart: afterRestart, perform: perform)
             }
         }
-        } catch { queueReadFailed(error, turn: turn, row: row.id, dataRoot: dataRoot) }
+        } catch {
+            nativeLog("Conversation %@'s queued messages stay queued: %@", row.id, error.localizedDescription)
+            return false
+        }
         return true
     }
     private static func sendWhenSettled(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, workspace: WorkspaceOperation,
@@ -131,7 +136,7 @@ extension AgentConversationSession {
             }
         }
         defer { NotificationCenter.default.removeObserver(presence); driverChanges.cancel() }
-        MacPersonInput.startPresenceWakes()
+        MacPersonInput.start()
         AgentConversationStore.release(dataRoot: dataRoot)
         let approvals = await ApprovalLifecycleBus.shared.events()
         let approvalChanges = Task {
@@ -143,69 +148,86 @@ extension AgentConversationSession {
         let ready: (AgentConversationRecord) throws -> Bool = {
             try !replyInFlight($0, transport, dataRoot: dataRoot) && !AgentConversationRunning.shared.watched($0.id) && $0.deliveryState != "delivering"
         }
-        do {
         while !Task.isCancelled {
             let seen = AgentConversationRunning.shared.seen
-            guard let row = try store.records().first(where: { $0.id == id }) else {
-                throw AgentConversationStore.Failure(message: "The queued message's conversation is missing; its outcome is unproven.")
-            }
-            guard row.queued?.contains(where: { $0.id == item && ($0.held == nil || $0.waitingForMac == true) }) == true else { return }
-            if let taken = try store.takeQueued(id: id, item: item, ready: ready) {
-                var input = (taken.arguments ?? [:]).merging(carried) { _, current in current }
-                input["agent"] = .string(agent)
-                input["text"] = .string(taken.text)
-                input["conversation"] = .string(id)
-                let why: String
-                do {
-                    let dispatchTurn = afterRestart ? try taken.resumed(on: turn) : turn
-                    let result = try await withAgentMacDriver(mac, driver: nil) { mac in
-                        try await dispatch(turn: dispatchTurn, mac: mac, conversation: conversation, workspace: workspace,
-                            tool: "agent_message", input: input, surface: surface, scope: scope, dataRoot: dataRoot,
-                            reservation: taken.id, perform: perform)
+            do {
+                guard let row = try store.records().first(where: { $0.id == id }) else { return }
+                guard row.queued?.contains(where: { $0.id == item && ($0.held == nil || $0.waitingForMac == true) }) == true else { return }
+                if let taken = try store.takeQueued(id: id, item: item, ready: ready) {
+                    var input = (taken.arguments ?? [:]).merging(carried) { _, current in current }
+                    input["agent"] = .string(agent)
+                    input["text"] = .string(taken.text)
+                    input["conversation"] = .string(id)
+                    let why: String
+                    do {
+                        let dispatchTurn = afterRestart ? try taken.resumed(on: turn) : turn
+                        let result = try await withAgentMacDriver(mac, driver: nil) { mac in
+                            try await dispatch(turn: dispatchTurn, mac: mac, conversation: conversation, workspace: workspace,
+                                tool: "agent_message", input: input, surface: surface, scope: scope, dataRoot: dataRoot,
+                                reservation: taken.id, perform: perform)
+                        }
+                        if case .object(let fields) = result, let detail = fields["detail"]?.nonblankString { why = detail }
+                        else { why = "The call returned without a reason; this reservation's send never began." }
+                    } catch { why = error.localizedDescription }
+                    try store.refuseQueued(id: id, item: taken, reason: "Not sent: " + why, reserved: true)
+                    if try store.records().first(where: { $0.id == id })?.queued?.contains(where: { $0.id == item && ($0.waitingForMac == true
+                        || $0.held == nil) }) == true {
+                        continue
                     }
-                    if case .object(let fields) = result, let detail = fields["detail"]?.nonblankString { why = detail }
-                    else { why = "The call returned without a reason; this reservation's send never began." }
-                } catch { why = error.localizedDescription }
-                try store.refuseQueued(id: id, item: taken, reason: "Not sent: " + why, reserved: true)
-                if try store.records().first(where: { $0.id == id })?.queued?.contains(where: { $0.id == item && ($0.waitingForMac == true
-                    || $0.held == nil) }) == true {
-                    continue
+                    return
                 }
-                return
-            }
+            } catch { nativeLog("Conversation %@'s queued message stays queued: %@", id, error.localizedDescription) }
             await AgentConversationRunning.shared.change(after: seen)
         }
-        } catch { queueReadFailed(error, turn: turn, row: id, dataRoot: dataRoot) }
     }
 
-    package static func queueReadFailed(_ error: Error, turn: Turn, row: String, dataRoot: URL) {
-        RepairOwed.owe(dataRoot, id: UUID().uuidString.lowercased(), kind: .message, steeredBy: turn.steeringStamp(),
-            operation: "agent.queue:" + row, owner: dataRoot.appendingPathComponent("agents/conversations.json").path,
-            words: "Queued contact work could not be read or settled: " + error.localizedDescription
-                + ". Accepted messages remain in their conversation; none was resent.",
-            lever: "Repair the named conversation/contact storage, then resume the retained queue.")
-    }
     static func withdraw(_ send: String, agent: String, name: String, peer: AgentPeerContact?, label: String?, scope: String,
-                         rows: [AgentConversationRecord], store: AgentConversationStore) async throws -> JSONValue {
-        guard let sent = store.held.read(send).sent, sent.contact == agent else {
-            return .object(["agent": .string(name), "status": .string("not_found"), "stopped": .bool(false), "withdrawn": .bool(false),
-                "effects": .string("none"), "exchange": .string(send),
-                "detail": .string("No message of yours to \(name) is held as \(send). Nothing was withdrawn.")])
+                         rows: [AgentConversationRecord], store: AgentConversationStore, turn: Turn) async throws -> JSONValue {
+        let asking = rows.first { $0.agent == agent && $0.card(awaiting: send) != nil }
+        let sent: (row: String?, byPerson: Bool?, scope: String?)
+        if let asking { sent = (asking.id, asking.exchanges?.last(where: { $0.id == send })?.byPerson, asking.scopeSessionID) }
+        else if let held = store.held.read(send).sent, held.contact == agent { sent = (held.row, held.byPerson, held.scope) }
+        else {
+            return try AgentStopped(stopped: false, detail: "No message of yours to \(name) is waiting as \(send). Nothing was withdrawn.",
+                                    withdrawn: false, agent: name, exchange: send).answer(status: "not_found", ["effects": .string("none")])
         }
         guard let row = rows.first(where: { $0.id == sent.row && $0.agent == agent }),
               sent.byPerson != true || (sent.scope ?? row.scopeSessionID) == scope else {
             throw AgentConversationStore.Failure(
                 message: "The held message's conversation is unavailable in its original chat. Nothing was withdrawn.")
         }
-        if let label, label != row.id, label.caseInsensitiveCompare(row.label) != .orderedSame {
+        if let label, !AgentConversationStore.matching(label, in: rows.filter { $0.agent == agent }).contains(where: { $0.id == row.id }) {
             throw AgentConversationStore.Failure(
                 message: "\(send) was sent in the conversation \"\(row.label)\", not \"\(label)\". Nothing was withdrawn.")
+        }
+        if let card = asking?.card(awaiting: send) {
+            return try await takeBack(card, send: send, name: name, row: row, store: store, cleared: 0, turn: turn)
         }
         guard AgentConversationStore.sameRoute(row.peerRouteFingerprint, peer) else {
             return attention(name, label: row.label,
                 AgentConversationStore.routeChanged)
         }
         return try await withdraw(send, name: name, row: row.id, store: store)
+    }
+
+    private static func takeBack(_ card: String, send: String, name: String, row: AgentConversationRecord, store: AgentConversationStore,
+                                 cleared: Int, turn: Turn) async throws -> JSONValue {
+        let left = cleared > 0 ? " The queued messages were withdrawn." : ""
+        func taken(_ detail: String, withdrawn: Bool) -> AgentStopped {
+            AgentStopped(stopped: false, detail: detail + left, stopState: withdrawn ? "stopped" : nil, withdrawn: withdrawn,
+                         queueCleared: cleared > 0 ? cleared : nil, agent: name, agentID: row.agent, conversation: row.label,
+                         exchange: send, approvalID: card, sent: withdrawn ? false : nil)
+        }
+        do {
+            try await ApprovalInbox(root: store.held.dataRoot).withdraw(card,
+                by: turn.envelope?.workIdentity == contactStop ? ApprovalInbox.sendStopped : ApprovalInbox.agentWithdrew)
+        } catch {
+            var receipt: [String: JSONValue] = ["effects": .string(cleared > 0 ? "occurred" : "none")]
+            if let code = (error as? ToolFailureError)?.code { receipt["reason"] = .string(code) }
+            return try taken(error.localizedDescription, withdrawn: false).answer(status: "refused", receipt)
+        }
+        return try taken("Your message to \(name) was not sent: its card is taken back and the user is no longer asked.", withdrawn: true)
+            .answer(status: "ok", ["effects": .string("occurred")])
     }
 
     private static func withdraw(_ send: String, name: String, row: String?, store: AgentConversationStore) async throws -> JSONValue {
@@ -217,18 +239,19 @@ extension AgentConversationSession {
             : now.answered != nil ? "\(name) already answered it; nothing was withdrawn."
             : now.withdrawn != nil ? "It was already withdrawn; nothing waits on its answer."
             : "Your message to \(name) still waits on its answer: \(now.unreadable ?? "it could not be withdrawn"). Repair its record, then withdraw it again."
-        return .object(["agent": .string(name), "status": .string(withdrew ? "ok" : now.owed ? "failed" : "no_change"), "stopped": .bool(false),
-            "withdrawn": .bool(withdrew), "effects": .string(withdrew ? "occurred" : "none"),
-            "exchange": .string(send), "detail": .string(detail)])
+        return try AgentStopped(stopped: false, detail: detail, withdrawn: withdrew, agent: name, exchange: send)
+            .answer(status: withdrew ? "ok" : now.owed ? "failed" : "no_change", ["effects": .string(withdrew ? "occurred" : "none")])
     }
+
+    static let contactStop = "mac_ui:contact.stop"
 
     static func cancel(turn: Turn, mac: MacOperationContext, conversation: AgentConversationContext, _ previous: AgentConversationRecord?, name: String,
         peer: AgentPeerContact?, clearQueue: Bool,
                                args: [String: JSONValue], store: AgentConversationStore, dataRoot: URL,
                                perform: Dispatch) async throws -> JSONValue {
         guard let row = previous else {
-            return .object(["agent": .string(name), "state": .string("not_opened"), "stopped": .bool(false),
-                            "detail": .string("There is no conversation with \(name) here to stop.")])
+            return try AgentStopped(stopped: false, detail: "There is no conversation with \(name) here to stop.", agent: name, state: "not_opened")
+                .answer(status: nil)
         }
         guard let latest = try store.records().first(where: { $0.id == row.id }) else {
             throw AgentConversationStore.Failure(
@@ -238,12 +261,15 @@ extension AgentConversationSession {
             throw AgentConversationStore.Failure(
                 message: "The displayed send has moved on; its newer send was not stopped. Read the contact again before requesting Stop.")
         }
+        if let card = latest.card(awaiting: latest.operationID) {
+            let cleared = clearQueue ? try store.clearQueued(id: latest.id) : 0
+            return try await takeBack(card, send: latest.operationID, name: name, row: latest, store: store, cleared: cleared, turn: turn)
+        }
         if heldReplyPending(latest, dataRoot: dataRoot) {
             return try await withdraw(latest.operationID, name: name, row: latest.id, store: store)
         }
-        let orphan = latest.phase == "sending" && ownerless(latest)
-        let awaitingCard: Bool = if case .object(let receipt)? = latest.receipt { receipt["status"] == .string("waiting_approval") } else { false }
-        let flying = try !awaitingCard && (orphan || replyInFlight(latest, peer?.transport, dataRoot: dataRoot))
+        let orphan = abandoned(latest)
+        let flying = try orphan || replyInFlight(latest, peer?.transport, dataRoot: dataRoot)
         var owner: [String: JSONValue] = ["agent": .string(latest.agent)]
         for key in ["session_id", "__session_id"] { owner[key] = args[key] }
         if flying {
@@ -269,38 +295,28 @@ extension AgentConversationSession {
                     throw AgentConversationStore.Failure(
                         message: "Stop ran, but the current conversation could not be found for settlement. Inspect the contact before another action.")
                 }
-                func answer(_ record: AgentConversationRecord, _ extra: [String: JSONValue], status: String) -> JSONValue {
-                    var own = extra
+                func answer(_ record: AgentConversationRecord, stopped: Bool, _ detail: String, status: String) throws -> JSONValue {
+                    let held = record.stop.flatMap { stop in
+                        stop.operationID == record.operationID && ["stopped", "released"].contains(stop.state) ? stop.state : nil
+                    }
+                    var own = try AgentStopped(stopped: stopped, detail: detail, stopState: held, queueCleared: cleared > 0 ? cleared : nil).fields()
                     own["status"] = .string(status)
                     if status == "ok" { own["effects"] = .string("occurred") } else if status == "no_change" { own["effects"] = .string("none") }
-                    if let stop = record.stop, stop.operationID == record.operationID, ["stopped", "released"].contains(stop.state) {
-                        own["stop_state"] = .string(stop.state)
-                    }
-                    if cleared > 0 { own["queue_cleared"] = .int(Int64(cleared)) }
-                    guard case .object(var fields) = AgentConversationView.compact(AgentConversationView.view(record, details: false,
-                        dataRoot: dataRoot, includeHistory: false, sendPrefix: "last_send_"), row: record) else { return .object(own) }
-                    fields.merge(own) { _, new in new }
-                    return .object(fields)
+                    guard case .object(let thread) = lastSend(record, turn: turn, dataRoot: dataRoot) else { return .object(own) }
+                    return .object(thread.merging(own) { _, new in new })
                 }
                 let acted = cleared > 0 ? "ok" : "no_change"
                 if stoppedSend || stoppedOrReleased(current) {
-                    return answer(current, ["stopped": .bool(current.stop?.state == "stopped"),
-                        "detail": .string(current.stop?.detail ?? "The reply finished before the stop landed.")],
+                    return try answer(current, stopped: current.stop?.state == "stopped",
+                        current.stop?.detail ?? "The reply finished before the stop landed.",
                         status: stoppedOrReleased(current) ? "ok" : acted)
                 }
-                if try awaitingCard || !orphan && !replyInFlight(current, peer?.transport, dataRoot: dataRoot) {
-                    let standing = awaitingCard
-                        ? """
-                            Your earlier message to \(name) waits on the user's card; a stop does not withdraw a card, and this conversation \
-                            still waits on it.
-                            """
-                        : "Nothing from \(name) is in flight on this conversation, so there was nothing to stop."
-                    return answer(current, ["stopped": .bool(false), "detail": .string(standing + (cleared > 0 ? " The queued messages were withdrawn." : ""))],
-                        status: acted)
+                if try !orphan && !replyInFlight(current, peer?.transport, dataRoot: dataRoot) {
+                    let standing = "Nothing from \(name) is in flight on this conversation, so there was nothing to stop."
+                    return try answer(current, stopped: false, standing + (cleared > 0 ? " The queued messages were withdrawn." : ""), status: acted)
                 }
                 if state == "stopping" {
-                    return answer(current, ["stopped": .bool(false), "detail": fields["detail"] ?? .string("The remote stop has not finished.")],
-                        status: "stopping")
+                    return try answer(current, stopped: false, fields["detail"]?.stringValue ?? "The remote stop has not finished.", status: "stopping")
                 }
                 let detail: String
                 let terminal: AgentConversationStop.Outcome
@@ -316,7 +332,7 @@ extension AgentConversationSession {
                         """
                 } else if orphan {
                     terminal = .released; detail = """
-                        No send to \(name) runs here any more (the app restarted mid-send), so it ended; this conversation no \
+                        No send to \(name) runs here any more, so it ended; this conversation no \
                         longer waits on it, and anything \(name) answers still arrives.
                         """
                 } else if try unsettledAttentionChecked(current, dataRoot: dataRoot) {
@@ -334,8 +350,8 @@ extension AgentConversationSession {
                         ?? "\(name)'s route has no stop for a reply already handed over; it keeps working and its answer still arrives."
                 }
                 let saved = try store.update(id: current.id, operationID: latest.operationID) {
-                    if stoppedOrReleased($0) || $0.phase == "ready" { return }
-                    if orphan, $0.phase == "sending" {
+                    if stoppedOrReleased($0) || $0.phase == "ready" && !unboundChat($0) { return }
+                    if orphan, $0.phase == "sending" || backgroundSend($0) {
                         $0.receipt = .object(["status": .string("cancelled"), "completed": .bool(false), "terminal": .bool(true)])
                     }
                     $0.stop = AgentConversationStop(outcome: terminal, operationID: latest.operationID, at: Date(), detail: detail)
@@ -346,11 +362,10 @@ extension AgentConversationSession {
                             receipt["status"] = .string("cancelled"); receipt["completed"] = .bool(false); receipt["terminal"] = .bool(true)
                             if let task = fields["task"] { receipt["cancel_receipt"] = task }
                         }
-                        $0.receipt = AgentConversationStore.cacheReceipt(.object(receipt))
+                        $0.receipt = .object(receipt)
                     }
                 }
-                return answer(saved, ["stopped": .bool(saved.stop?.state == "stopped"),
-                    "detail": .string(saved.stop?.detail ?? "The reply finished before the stop landed.")],
+                return try answer(saved, stopped: saved.stop?.state == "stopped", saved.stop?.detail ?? "The reply finished before the stop landed.",
                     status: stoppedOrReleased(saved) ? "ok" : saved.stop?.state == "cannot_stop" ? "cannot_stop" : acted)
             }
         } catch var failure as AgentConversationStore.Failure { failure.effects = .unknown; throw failure }

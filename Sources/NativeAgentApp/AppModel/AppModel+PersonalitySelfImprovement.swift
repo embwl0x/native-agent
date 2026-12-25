@@ -23,9 +23,7 @@ extension AppModel {
     @discardableResult
     func savePersonalityName(_ rawName: String) async -> PersonalityNameSaveOutcome {
         do {
-            let previousName = engine.persona.profile?.name
             let saved = try await engine.persona.saveName(rawName)
-            refreshPersonaPresentation(previousName: previousName)
             statusText = "Name saved as \(saved.name)"
             return .saved(saved)
         } catch PersonaWriteError.invalidInput(let detail) {

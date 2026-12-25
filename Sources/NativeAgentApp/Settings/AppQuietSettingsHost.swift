@@ -6,15 +6,13 @@ import PersistenceCore
 import NativeAgentShared
 import ProviderRouting
 import DeskCore
-// Blueprint: | `AppQuietSettingsHost.swift` | Owner-declared settings; phone rows use signed requests, with no Mac copies |
+// Blueprint: | `AppQuietSettingsHost.swift` | Owner-declared settings; a phone row holds one signed reading and a change returns both readings |
 
 @MainActor
 class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
     let appModel: AppModel
-    let presentation: BodyFacePresentation?
 
-    init(_ appModel: AppModel) { self.appModel = appModel; presentation = nil }
-    init(_ appModel: AppModel, presentation: BodyFacePresentation?) { self.appModel = appModel; self.presentation = presentation }
+    init(_ appModel: AppModel) { self.appModel = appModel }
 
     var dataRootOverride: URL? { appModel.engine.dataRoot }
     var trustPolicy: TrustPolicy? { appModel.engine.trust.policy }
@@ -85,6 +83,17 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
                 }
             ).watchingDefaults(ShotgunShortcut.storageKey),
             QuietSetting(
+                id: "settings.what_is_this_shortcut", page: "settings", label: "What is this?", kind: .boolean,
+                note: "\(PointerAsk.defaultShortcut) over any app brings up the chat holding the words selected there, or what's under your pointer.",
+                read: { _ in .bool(PointerAsk.isOn) },
+                write: { _, value, _ in
+                    PointerAsk.shared.setOn(try SettingsActions.boolValue(value, "What is this?"))
+                    if let keys = PointerAsk.shared.refused {
+                        throw QuietSettingError.unavailable("Saved, but macOS wouldn't give me \(keys); another app may have it.")
+                    }
+                }
+            ).watchingDefaults(PointerAsk.storageKey),
+            QuietSetting(
                 id: "memories.meaning_based", page: "settings", label: "Meaning-based memory", kind: .boolean,
                 note: """
                     On, I find memories by what they mean with a model on this Mac, off by matching words; either change re-indexes my saved \
@@ -102,28 +111,11 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
                 }
             ).ownedByMind(),
             QuietSetting(
-                id: "settings.show_tour", page: "settings", label: "Show the tour", kind: .boolean,
-                read: { _ in
-                    guard let saved = UserDefaults.standard.object(forKey: "nativeagent.showTour") else { return .bool(false) }
-                    guard let enabled = saved as? Bool else {
-                        throw QuietSettingError.unavailable("The saved tour switch is not a Boolean. Use Take the tour in Settings to repair it.")
-                    }
-                    return .bool(enabled)
-                },
-                write: { _, value, _ in
-                    let enabled = try SettingsActions.boolValue(value, "Show the tour")
-                    UserDefaults.standard.set(enabled, forKey: "nativeagent.showTour")
-                    if enabled, let presentation = self.presentation {
-                        try await presentation.present(.replayTour)
-                    }
-                }
-            ).watchingDefaults("nativeagent.showTour"),
-            QuietSetting(
                 id: "providers.credentials", page: "providers", label: "Provider sign-ins and API keys", kind: .text,
                 note: "Credentials never go through chat. Use the account's secure setup control.",
                 read: { _ in
                     .string("""
-                        On the Mac, open Providers → Accounts or Add a provider and choose Add key or Sign in to open protected entry. \
+                        On the Mac, open Providers → Accounts and choose Add key or Sign in to open protected entry. \
                         Enter keys and sign in only there; the phone and Telegram carry no credential entry.
                         """)
                 }
@@ -192,21 +184,15 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         }
     }
 
-    private func phoneSettingsRequest(kind: PhoneRequest.Kind, params: [String: String]) async throws -> PhoneRequestResult {
+    private func phoneSettingsRequest(kind: PhoneRequest.Kind, params: [String: String],
+                                      reading: PhoneRequestResult? = nil, expected: String? = nil) async throws -> PhoneRequestResult {
         guard let sync = appModel.engine.deviceSync else {
             throw QuietSettingError.unavailable(
                 "Phone sync is not running in this app. Open Connectors → iPhone and repair the connection."
             )
         }
-        let count = try PairedPhoneStore.pairedCountChecked(at: sync.dataRoot.appendingPathComponent("paired_phones.json"))
-        guard count == 1 else {
-            throw QuietSettingError.unavailable(count == 0
-                ? "No phone is paired. Open Connectors → iPhone to pair it."
-                : "More than one phone is paired; this request channel cannot select one safely. Use that phone's NativeAgent Settings.")
-        }
-        let request = PhoneRequest(kind: kind, params: params, waitSeconds: kind == .settingsRead ? 20 : 60)
-        let reply = try await sync.bridge.phoneRequests.request(request, deadline: nil)
-        let result = try decodePhoneSettings(PhoneRequestResult.self, from: reply.text)
+        let request = PhoneRequest(setting: kind, params: params, session: reading?.session, expected: expected)
+        let result = try await sync.bridge.phoneRequests.request(request, basedOn: reading?.requestID)
         guard result.requestID == request.id, result.status == .completed else {
             throw QuietSettingError.unavailable((result.message ?? "The phone returned \(result.status.rawValue).")
                 + " No completed setting change is confirmed. Reopen NativeAgent on the paired iPhone and read phone.settings before repeating a change.")
@@ -214,8 +200,7 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         return result
     }
 
-    private func readPhoneSetting(_ id: String) async throws -> MobileAppSetting {
-        let reply = try await phoneSettingsRequest(kind: .settingsRead, params: ["id": id])
+    private func phoneRow(_ reply: PhoneRequestResult, id: String) throws -> MobileAppSetting {
         guard let body = reply.values["setting"] else {
             throw QuietSettingError.unavailable(
                 "The phone returned no setting row. Reopen NativeAgent on the paired iPhone and read phone.settings again."
@@ -232,14 +217,17 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
 
     func phoneSetting(id: String) async throws -> QuietSetting? {
         if id == "phone.settings" { return platformSettings.first { $0.id == id } }
-        let descriptor = try await readPhoneSetting(id)
+        let reading = try await phoneSettingsRequest(kind: .settingsRead, params: ["id": id])
+        let descriptor = try phoneRow(reading, id: id)
         guard let kind = QuietSetting.Kind(rawValue: descriptor.type) else {
             throw QuietSettingError.unavailable(
                 "The phone returned an unknown setting kind. Install the matching companion revision, reopen it and read phone.settings again."
             )
         }
-        let read: @MainActor @Sendable (any SettingsHost) async throws -> JSONValue = { _ in
-            let row = try await self.readPhoneSetting(id)
+        let typed: @MainActor @Sendable (MobileAppSetting) throws -> JSONValue = { row in
+            guard row.id == id, row.type == descriptor.type else {
+                throw QuietSettingError.unavailable("The phone returned a different control. Read it again.")
+            }
             if let reason = row.unavailableReason { throw QuietSettingError.unavailable(reason) }
             guard let value = row.value else {
                 throw QuietSettingError.unavailable(
@@ -259,24 +247,30 @@ class AppQuietSettingsHost: QuietLowerOnlySettingsHost {
         }
         let write: (@MainActor @Sendable (any SettingsHost, JSONValue, QuietSettingWrite) async throws -> Void)?
         if descriptor.writable {
-            write = { _, value, _ in
+            write = { _, value, context in
                 let text: String
                 switch value {
                 case .bool(let enabled): text = enabled ? "true" : "false"
                 case .string(let raw): text = raw
                 default: throw QuietSettingError.badValue("Use this phone setting's reported kind and choices.")
                 }
-                _ = try await self.phoneSettingsRequest(kind: .settingsWrite, params: ["id": id, "value": text])
+                let reply = try await self.phoneSettingsRequest(kind: .settingsWrite, params: ["id": id, "value": text],
+                    reading: reading, expected: descriptor.value)
+                if let previous = reply.previous {
+                    guard previous.id == id, previous.value == descriptor.value, previous.type == descriptor.type else {
+                        throw QuietSettingError.unavailable("The phone changed a different reading. Check the setting again.")
+                    }
+                } else if reading.session != nil {
+                    throw QuietSettingError.unavailable("The phone did not confirm the previous value. Check the setting again.")
+                }
+                context.detail.phoneChange = (try typed(reply.previous ?? descriptor), try typed(self.phoneRow(reply, id: id)))
             }
         } else {
             write = nil
         }
         return QuietSetting(id: id, page: "pairing", label: descriptor.label, kind: kind, choices: descriptor.choices,
-            note: """
-                Owned by this iPhone. Keep its NativeAgent app open for reads and changes. Consent increases ask on the phone; a timeout \
-                confirms no outcome.
-                """,
-            readsAnotherDevice: true, read: read, write: write)
+            note: "Keep the iPhone app open. I ask there before sharing more.",
+            readsAnotherDevice: true, read: { _ in try typed(descriptor) }, write: write)
     }
 
     func saveChatBrainDefaultsFailure() async -> String? {

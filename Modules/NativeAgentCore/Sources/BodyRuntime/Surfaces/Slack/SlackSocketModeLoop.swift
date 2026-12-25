@@ -17,7 +17,7 @@ public struct SlackSocketModeLoop: LoopRunner {
 
     let config: SlackSocketModeConfig
     let dataRoot: URL
-    let progressChatHandler: SlackProgressChat?
+    let progressChatHandler: SlackProgressChat
     let botEventIntake: SlackBotEventIntake
     let session: URLSession
     let deliveryJournal: SlackInboundDeliveryJournal
@@ -33,7 +33,7 @@ public struct SlackSocketModeLoop: LoopRunner {
         interval: TimeInterval = SlackSocketModeLoop.defaultReconnectInterval,
         session: URLSession = .shared,
         botEventIntake: @escaping SlackBotEventIntake,
-        progressChatHandler: SlackProgressChat? = nil
+        progressChatHandler: @escaping SlackProgressChat
     ) {
         self.config = config
         self.dataRoot = dataRoot
@@ -290,23 +290,29 @@ public struct SlackSocketModeLoop: LoopRunner {
         let text = Self.stripBotMention(rawText, botUserId: config.botUserId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let files = Self.inboundFiles(event["files"])
-        guard !text.isEmpty || !files.isEmpty else { return reject("empty_text") }
+        let shares = Self.inboundShares(event["attachments"])
+        guard !text.isEmpty || !files.isEmpty || !shares.isEmpty else { return reject("empty_text") }
 
         guard !channel.isEmpty, !ts.isEmpty else { return reject("missing_channel_or_ts") }
 
+        let profile = event["user_profile"]?.objectValue
+        let name = InHand.writer(profile?["display_name"]?.stringValue) ?? InHand.writer(profile?["real_name"]?.stringValue)
+            ?? InHand.writer(event["username"]?.stringValue)
         let eventId = "\(teamId):\(channel):\(ts)"
         return (SlackInboundMessage(
             eventId: eventId,
             teamId: teamId,
             channelId: channel,
             userId: user,
+            userName: name,
             eventType: eventType,
             text: text,
             ts: ts,
             threadTs: event["thread_ts"]?.stringValue,
             channelType: channelType,
             isDirectMessage: isDirectMessage,
-            files: files
+            files: files,
+            shares: shares
         ), "")
     }
 

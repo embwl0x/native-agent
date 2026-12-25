@@ -1,4 +1,4 @@
-// Blueprint: | `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes, the command palette) are app windows a click activates, Presence, Views and the orb are non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; keeps its pane's real bounds on screen (`paneBounds`, read once per real change of its frame or stage, the same frame reported again by a move, a resize and the frame set ignored) and `HUDTouch`'s cached hit area for it (`touchRect`, cleared with them); tells `HUDTouch` when it is ordered or made key; tells its glass (`HUDGlassFeel`) the pointer in the pane's own coordinates once per display frame while the pointer is within reach or its glass is still lit, except while an edge is held, whether it is shown, and when it is set down (arriving, settling toward a destination, or let go after a lift); a press or key in the page tells the controller the user acted in its peek; it marks itself handled once the user's hand has moved or resized it or acted in its pane, and sized once the user's hand has changed its size (an agent's pane then keeps its height); it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision it measured and the width it measured at), what keeps its pane from drawing (`issue`, until it reports a height), and whoever awaits a show's settled height (`drawn`, keyed by the revision shown and let go by `drew`: settled once that revision's drawing at the pane's own width has been hugged, or with the plain reason it cannot be: replaced by a newer show: the presentation the pane's slot publishes is the one identity that retires the waits on every other revision, each settled once, drawn or not, and a late ask for a displaced revision answers at once without touching a newer wait, unable to hug, unable to draw, closed or cancelled) and whether it rests on the bottom (`low`, set where it was placed or dropped, never by an automatic resize); its glass wears the HUD's look (`hudCoat`); its hosting root, each time it lays out or a subview is added to it, puts the knob (`HUDScroller`) on every scroll view under it, and lays out again when asked to (`holdScrollers`); the edge resize yields where a showing knob is under the pointer, so the knob is grabbable at the glass's edge and the rest of the edge still resizes |
+// Blueprint: | `HUDPanel.swift` | `HUDPanel`: one clear-glass panel per HUD pane, the agent's own panes each one by its key; the panes typed in (chat, page, Work, the agent's panes, the command palette) are app windows a click activates, Presence is non-activating; drawn at the presence (opacity and scale of glass and content) and on the still stage `HUDMotion` steps it through; its first look at a press: an edge resizes (`HUDPanel+Resize.swift`), the grip under it takes a drag (`HUDDrag`), and the hand's end (`endHand` keeps what it did, `cancelHand` puts it back, `dropHand` lets go as the window leaves); a press or key brings it forward in the user's order; keeps its pane's real bounds on screen (`paneBounds`, read once per real change of its frame or stage) and `HUDTouch`'s cached hit area for it (`touchRect`, cleared with them); tells its glass (`HUDGlassFeel`) the pointer in the pane's own coordinates once per display frame while the pointer is within reach or its glass is still lit, except while an edge is held, whether it is shown, and when it is set down; marks itself handled once the user's hand has moved or resized it or acted in its pane; it holds the drawing its pane last reported (`Drawing`: its natural glass height, the presentation revision and the width it was measured at), the revision it cannot draw and why, and whoever awaits a show's settled height (`drawn`: settled once that revision's drawing at the pane's own width has been hugged, or at once with the plain reason it cannot be: replaced by a newer show, already known undrawable, folded, its height fixed, closed or cancelled); its root draws the pane or, folded, its orb (`HUDLift`), the pane's content kept and told it is out of sight; keeps the field that had the keyboard and its selection while it is put aside (`keepFocus`, `returnFocus`); moves onto its still stage and off it without its pane changing size, being sized for as long as it stands there, by the user's edge or a glide (`isSizing`), and tells its views once as it steps off (`HUDSized`), however the sizing ended; and puts the knob (`HUDScroller`) on the scroll views of a subview added to it |
 
 import AppKit
 import NativeAgentShared
@@ -6,36 +6,32 @@ import Observation
 import SwiftUI
 
 enum HUDPane: Hashable, Sendable {
-    case presence, views, chat, page, work
-    case orb, palette
+    case presence, chat, page, work, palette
     case own(String)
 
     var key: String {
         switch self {
         case .presence: "presence"
-        case .views: "views"
         case .chat: "chat"
         case .page: "page"
         case .work: "work"
-        case .orb: "orb"
         case .palette: "palette"
         case .own(let key): key
         }
     }
 }
 
-@MainActor protocol HUDLiveResizing: NSView {
-    func hudResizeEnded()
-}
-
-final class HUDPanel: NSPanel {
+final class HUDPanel: NSPanel, FaceEscapeWindow {
     static let margin: CGFloat = 16
     static let chatGlass = NSSize(width: 420, height: 620)
+    static let smallest: CGFloat = 100
+    static let orbGlass: CGFloat = 56
+    static let orb = NSSize(width: orbGlass + 2 * margin, height: orbGlass + 2 * margin)
     static func minSize(_ pane: HUDPane) -> NSSize {
         switch pane {
         case .page, .work: NSSize(width: 280, height: 200)
         case .own: NSSize(width: PaneRoom.widths.lowerBound, height: PaneRoom.heights.lowerBound)
-        default: NSSize(width: 320, height: 360)
+        default: NSSize(width: NativeAgentShellLayout.minimumChatWidth, height: HUDController.shared.chatDrawn == .full ? 360 : smallest)
         }
     }
     static func resizable(_ pane: HUDPane) -> Bool {
@@ -49,15 +45,21 @@ final class HUDPanel: NSPanel {
     let lift: HUDLift
     let feel: HUDGlassFeel
     private let host: NSView
-    var snappedEdges: Set<NSRectEdge> = []
+    let grips = NSHashTable<HUDGripView>.weakObjects()
+    var arrival: ScopedWaiter?
     var handled = false
-    var sized = false
+    var opening: Opening?
+    var owed: (@MainActor () -> Void)?
+    private weak var focus: NSResponder?
+    private var selection: [NSValue] = []
+    private(set) var heldKeys = false
+    var given: HUDSpot?
     var drawing: Drawing?
-    var issue: String?
+    private(set) var undrawable: (revision: String?, why: String)?
+    var issue: String? { undrawable?.why }
     private var waits: [Wait] = []
     private var presented: String?
     private var displaced: Set<String> = []
-    private(set) var low = false
     private(set) var presence: CGFloat = 1
     private var landing: NSRect?
 
@@ -77,8 +79,15 @@ final class HUDPanel: NSPanel {
         feel.follow(CGPoint(x: local.x - root.minX, y: root.maxY - local.y), near: near)
     }
 
+    struct Opening {
+        let id = UUID()
+        let ask: PaneRoom.Ask
+    }
+
     struct Drawing: Equatable {
         let glass: CGFloat
+        let head: CGFloat
+        var watch: HUDWatched?
         let revision: String?
         let width: CGFloat
     }
@@ -91,6 +100,7 @@ final class HUDPanel: NSPanel {
 
     func drawn(_ revision: String, checking: () -> Void) async -> String? {
         if displaced.contains(revision) { return Self.replaced }
+        if let undrawable, undrawable.revision == revision { return Self.cannot(undrawable.why) }
         let token = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { done in
@@ -119,17 +129,45 @@ final class HUDPanel: NSPanel {
         end({ $0.revision != version }, why: Self.replaced)
     }
 
+    func drew(_ now: Drawing) {
+        drawing = now
+        undrawable = nil
+    }
+
+    func cannotDraw(_ revision: String?, why: String) {
+        undrawable = (revision, why)
+        drew(revision, why: Self.cannot(why))
+    }
+
+    private static func cannot(_ why: String) -> String { "it cannot draw: " + why }
+
     private func end(_ which: (Wait) -> Bool, why: String?) {
         let ended = waits.filter(which)
         waits.removeAll(where: which)
         ended.forEach { $0.done.resume(returning: why) }
     }
 
-    func rest(on edges: Set<NSRectEdge>) {
-        low = edges.contains(.minY) && !edges.contains(.maxY)
+    func keepFocus() {
+        let now = firstResponder === self ? nil : firstResponder, editor = now as? NSTextView
+        focus = editor?.isFieldEditor == true ? editor?.delegate as? NSResponder : now
+        selection = editor?.selectedRanges ?? []
+        heldKeys = isKeyWindow
+        makeFirstResponder(nil)
+    }
+
+    @discardableResult func returnFocus(typing: Bool = false) -> Bool {
+        defer { (focus, selection, heldKeys) = (nil, [], false) }
+        guard let focus, (focus as? NSView)?.window === self,
+              !typing || focus is NSTextField || (focus as? NSTextView)?.isEditable == true, makeFirstResponder(focus) else { return false }
+        if let editor = firstResponder as? NSTextView, !selection.isEmpty,
+           selection.allSatisfy({ NSMaxRange($0.rangeValue) <= (editor.string as NSString).length }) {
+            editor.selectedRanges = selection
+        }
+        return true
     }
 
     func paneMoved() {
+        guard !staging else { return }
         let next = HUDMotion.destination(self)
         if next != landing {
             landing = next
@@ -140,6 +178,7 @@ final class HUDPanel: NSPanel {
         bounded = now
         touchRect = nil
         HUDTouch.shared.sense()
+        HUDController.shared.judgeCovered()
     }
 
     override func setFrame(_ frameRect: NSRect, display flag: Bool) {
@@ -166,6 +205,9 @@ final class HUDPanel: NSPanel {
 
     override func becomeKey() {
         super.becomeKey()
+        HUDController.shared.keyed.removeAll { $0 === self }
+        HUDController.shared.keyed.append(self)
+        HUDController.shared.raised(pane)
         HUDTouch.shared.reordered()
     }
 
@@ -190,17 +232,6 @@ final class HUDPanel: NSPanel {
         } else {
             contentView = host
         }
-        let name = switch pane {
-        case .chat: "Chat"
-        case .presence: "Places"
-        case .views: "View"
-        case .page: "Page"
-        case .work: "Work"
-        case .orb: "Chat, folded"
-        case .palette: "Command palette"
-        case .own: "Pane"
-        }
-        setAccessibilityTitle(name)
         isFloatingPanel = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -219,27 +250,65 @@ final class HUDPanel: NSPanel {
     }
 
     private static func typed(_ pane: HUDPane) -> Bool { resizable(pane) || pane == .palette }
-    override var canBecomeKey: Bool { Self.typed(pane) }
+    override var canBecomeKey: Bool { Self.typed(pane) && !lift.away || arranging != nil }
+    override func accessibilityTitle() -> String? { HUDController.shared.title(of: pane) }
+    override func cancelOperation(_ sender: Any?) { _ = HUDController.shared.escapes(self) }
+
+    func settleLayout() { host.layoutSubtreeIfNeeded() }
 
     private var resigning = false
     override func resignKey() {
         resigning = Self.typed(pane)
         defer { resigning = false }
         super.resignKey()
+        endArranging(keeping: true)
+        HUDTouch.shared.sense()
     }
     override func endEditing(for object: Any?) {
         if resigning { return }
         super.endEditing(for: object)
     }
 
-    private static let edgeGrab: CGFloat = 9, cornerGrab: CGFloat = 22
-    private var resize: (sides: HUDResizeSides, point: NSPoint, frame: NSRect, visible: NSRect)?
+    var resize: Resize?
+    var arranging: NSRect?
+    private var drag: HUDDrag?
     var isResizing: Bool { resize != nil }
+    var isSizing: Bool { (contentView as? HUDPaneContainer)?.stage != nil }
+    var inHand: Bool { isResizing || lift.armed }
+
+    func dropHand() {
+        drag?.cancel()
+        drag = nil
+        if arranging != nil { lift.armed = false }
+        arranging = nil
+        dropResize()
+    }
+
+    func endHand() {
+        if lift.armed, let drag { _ = drag.release() }
+        drag = nil
+        endArranging(keeping: true)
+        finishResize()
+    }
+
+    func cancelHand() -> Bool {
+        if arranging != nil { return endArranging(keeping: false) }
+        if cancelResize() { return true }
+        guard lift.armed, let drag else { return false }
+        drag.cancel(returning: true)
+        return true
+    }
 
     var paneRect: NSRect { (contentView as? HUDPaneContainer)?.paneRect ?? NSRect(origin: .zero, size: frame.size) }
 
+    var whole: NSSize {
+        lift.held.map { NSSize(width: $0.width + 2 * Self.margin, height: $0.height + 2 * Self.margin) }
+            ?? (Self.resizable(pane) ? HUDController.shared.resting(self).size : frame.size)
+    }
+
     var paneFrame: NSRect { paneRect.offsetBy(dx: frame.minX, dy: frame.minY) }
 
+    private var staging = false
     private var bounded: NSRect?
     var touchRect: NSRect?
     var paneBounds: NSRect {
@@ -249,51 +318,28 @@ final class HUDPanel: NSPanel {
         return now
     }
 
-    func sides(at point: NSPoint) -> HUDResizeSides {
-        let glass = paneRect.insetBy(dx: Self.margin, dy: Self.margin)
-        guard glass.insetBy(dx: -3, dy: -3).contains(point) else { return [] }
-        let left = point.x - glass.minX, right = glass.maxX - point.x
-        let bottom = point.y - glass.minY, top = glass.maxY - point.y
-        var sides: HUDResizeSides = []
-        let horizontal: HUDResizeSides = left < right ? .left : .right, vertical: HUDResizeSides = bottom < top ? .bottom : .top
-        let nearX = min(left, right), nearY = min(bottom, top)
-        if nearX < Self.edgeGrab { sides.insert(horizontal) }
-        if nearY < Self.edgeGrab { sides.insert(vertical) }
-        if nearX < Self.edgeGrab, nearY < Self.cornerGrab { sides.insert(vertical) }
-        if nearY < Self.edgeGrab, nearX < Self.cornerGrab { sides.insert(horizontal) }
-        if !sides.isEmpty, HUDScroller.grabbed(at: point, in: host) { return [] }
-        return sides
-    }
-
     func holdScrollers() {
         host.needsLayout = true
-    }
-
-    private var pending: NSRect?
-    private var step: CADisplayLink?
-
-    @objc private func stepResize(_ link: CADisplayLink) {
-        guard let next = pending, let container = contentView as? HUDPaneContainer, container.stage != nil else {
-            link.isPaused = true
-            return
-        }
-        pending = nil
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        container.stage = next
-        container.layoutSubtreeIfNeeded()
-        CATransaction.commit()
     }
 
     func stage(on visible: NSRect) {
         guard let container = contentView as? HUDPaneContainer, visible != .infinite else { return }
         let pane = frame
         let stage = visible.union(pane)
+        restage {
+            container.stage = pane.offsetBy(dx: -stage.minX, dy: -stage.minY)
+            setFrame(stage, display: true)
+        }
+    }
+
+    private func restage(_ change: () -> Void) {
+        staging = true
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        container.stage = pane.offsetBy(dx: -stage.minX, dy: -stage.minY)
-        setFrame(stage, display: true)
+        change()
         CATransaction.commit()
+        staging = false
+        paneMoved()
     }
 
     func stagePane(_ pane: NSRect) {
@@ -304,32 +350,17 @@ final class HUDPanel: NSPanel {
     func unstage() {
         guard let container = contentView as? HUDPaneContainer, container.stage != nil else { return }
         let pane = paneFrame
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        container.stage = nil
-        setFrame(pane, display: true)
-        CATransaction.commit()
+        restage {
+            setFrame(pane, display: false)
+            container.stage = nil
+            displayIfNeeded()
+        }
+        Self.tellSized(container)
     }
 
-    private static func endLiveResize(in view: NSView) {
-        (view as? HUDLiveResizing)?.hudResizeEnded()
-        view.subviews.forEach(endLiveResize)
-    }
-
-    func finishResize() {
-        guard let done = resize else { return }
-        if let next = pending, let container = contentView as? HUDPaneContainer { container.stage = next }
-        pending = nil
-        step?.invalidate()
-        step = nil
-        unstage()
-        resize = nil
-        handled = true
-        if frame.size != done.frame.size { sized = true }
-        contentView.map(Self.endLiveResize)
-        let edges = HUDMotion.flushEdges(frame, in: done.visible)
-        snappedEdges = edges
-        HUDMotion.onSettle?(pane, frame, edges)
+    private static func tellSized(_ view: NSView) {
+        (view as? HUDSized)?.hudSized()
+        view.subviews.forEach(tellSized)
     }
 
     private static func acts(_ event: NSEvent) -> Bool {
@@ -339,46 +370,50 @@ final class HUDPanel: NSPanel {
         }
     }
 
-    private static func screenPoint(of event: NSEvent) -> NSPoint {
+    static func screenPoint(of event: NSEvent) -> NSPoint {
         guard let global = event.cgEvent?.location, let primary = NSScreen.screens.first else { return NSEvent.mouseLocation }
         return NSPoint(x: global.x, y: primary.frame.maxY - global.y)
     }
 
+    private static func away(_ event: NSEvent) -> NSEvent {
+        NSEvent.mouseEvent(with: event.type, location: NSPoint(x: -100_000, y: -100_000), modifierFlags: event.modifierFlags,
+                           timestamp: event.timestamp, windowNumber: event.windowNumber, context: nil, eventNumber: event.eventNumber,
+                           clickCount: event.clickCount, pressure: event.type == .leftMouseUp ? 0 : event.pressure) ?? event
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if pane == .page, Self.acts(event) { HUDController.shared.actedInPeek() }
-        guard Self.resizable(pane), !HUDMotion.locked || resize != nil else { return super.sendEvent(event) }
+        if event.type == .leftMouseDown, event.clickCount == 2, HUDController.shared.enlarges(at: event.locationInWindow, in: self) {
+            return HUDController.shared.setChat(.full)
+        }
         switch event.type {
         case .leftMouseDown:
+            HUDController.shared.raised(pane)
+            endHand()
+            guard !HUDMotion.locked else { break }
             let sides = sides(at: event.locationInWindow)
-            guard !sides.isEmpty else { return super.sendEvent(event) }
-            finishResize()
-            HUDMotion.stopSettling(self)
-            let visible = HUDMotion.visibleFrame(at: NSEvent.mouseLocation, for: self) ?? .infinite
-            resize = (sides, Self.screenPoint(of: event), frame, visible)
-            sides.cursor.set()
-            stage(on: visible)
+            if !sides.isEmpty { return beginResize(sides, at: Self.screenPoint(of: event)) }
+            if grips.allObjects.contains(where: { $0.holds(event.locationInWindow, in: self) }) {
+                drag = HUDDrag(panel: self, at: Self.screenPoint(of: event))
+            }
         case .leftMouseDragged:
-            guard let resize else { return super.sendEvent(event) }
-            let point = Self.screenPoint(of: event)
-            let pane = HUDMotion.resized(resize.frame, sides: resize.sides, dx: point.x - resize.point.x, dy: point.y - resize.point.y,
-                                         visible: resize.visible, least: Self.minSize(self.pane))
-            if let container = contentView as? HUDPaneContainer, container.stage != nil {
-                pending = pane.offsetBy(dx: -frame.minX, dy: -frame.minY)
-                if step == nil {
-                    let link = container.displayLink(target: self, selector: #selector(stepResize(_:)))
-                    link.add(to: .main, forMode: .common)
-                    step = link
-                }
-                step?.isPaused = false
-            } else {
-                setFrame(pane, display: true)
+            if isResizing { return resized(to: Self.screenPoint(of: event)) }
+            guard let drag else { break }
+            switch drag.moved(to: Self.screenPoint(of: event)) {
+            case .pending: break
+            case .cancelled: self.drag = nil
+            case .moving: return super.sendEvent(Self.away(event))
             }
         case .leftMouseUp:
-            guard isResizing else { return super.sendEvent(event) }
-            finishResize()
-        default:
-            super.sendEvent(event)
+            if isResizing { return finishResize() }
+            guard let drag else { break }
+            self.drag = nil
+            if drag.release(at: Self.screenPoint(of: event)) { return super.sendEvent(Self.away(event)) }
+        case .keyDown:
+            if arrange(event) || lift.away { return }
+        default: break
         }
+        super.sendEvent(event)
     }
 }
 
@@ -387,7 +422,7 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
 
     override func layout() {
         super.layout()
-        HUDScroller.hold(in: self)
+        HUDScroller.settle(in: window)
     }
 
     override func didAddSubview(_ subview: NSView) {
@@ -401,6 +436,12 @@ private final class HUDHostingView<Content: View>: NSHostingView<Content> {
 final class HUDLift {
     var armed = false { didSet { if oldValue, !armed { feel.setDown() } } }
     var scale: CGFloat = 1
+    var anchor: UnitPoint?
+    var fold: CGFloat = 0
+    var away = false
+    var folded = false
+    var held: CGSize?
+    var corner = UnitPoint.topLeading
     private let feel: HUDGlassFeel
 
     init(feel: HUDGlassFeel) {
@@ -440,7 +481,7 @@ final class HUDPaneContainer: NSView {
     private var hovered: HUDResizeSides = []
 
     private func hover(_ event: NSEvent) {
-        guard let panel = window as? HUDPanel, !panel.isResizing, !HUDMotion.locked else { return }
+        guard let panel = window as? HUDPanel, !panel.inHand, !HUDMotion.locked else { return }
         let sides = panel.sides(at: event.locationInWindow)
         if !sides.isEmpty {
             sides.cursor.set()
@@ -469,21 +510,44 @@ private struct HUDPaneRoot<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        sized
-            .hudWords()
-            .environment(\.hudFeel, feel)
-            .environment(\.hudCoat, HUDGlass.Coat.of(HUDController.shared.glass))
-            .environment(\.hudLifted, lift.armed)
-            .scaleEffect(lift.armed && !reduceMotion ? HUDMotion.liftScale : lift.scale)
-            .animation(Animation.respecting(HUDGlass.rise, reduceMotion: reduceMotion), value: lift.armed)
-            .padding(HUDPanel.margin)
-            .coordinateSpace(.named(HUDGlass.space))
+        let grown = 1 - lift.fold
+        let least = reduceMotion ? 1 : NativeAgentMotion.hudCardScale
+        ZStack(alignment: Alignment(horizontal: lift.corner.x == 0 ? .leading : .trailing, vertical: lift.corner.y == 0 ? .top : .bottom)) {
+            sized
+                .environment(\.layoutDirection, TranscriptDirection.layout)
+                .frame(width: lift.held?.width, height: lift.held?.height)
+                .scaleEffect(least + (1 - least) * grown, anchor: lift.corner)
+                .opacity(Double(min(max(grown, 0), 1)))
+                .allowsHitTesting(!lift.away)
+                .accessibilityHidden(lift.away)
+                .faceStage(\.facePageStage, shown: !lift.away, folded: lift.away)
+            if lift.fold > 0 {
+                HUDOrb(pane: pane)
+                    .environment(\.layoutDirection, TranscriptDirection.layout)
+                    .frame(width: HUDPanel.orbGlass, height: HUDPanel.orbGlass)
+                    .scaleEffect(least + (1 - least) * min(lift.fold, 1))
+                    .opacity(Double(min(lift.fold, 1)))
+                    .allowsHitTesting(lift.away)
+                    .accessibilityHidden(!lift.away)
+            }
+        }
+        .frame(width: lift.folded ? HUDPanel.orbGlass : nil, height: lift.folded ? HUDPanel.orbGlass : nil,
+               alignment: Alignment(horizontal: lift.corner.x == 0 ? .leading : .trailing, vertical: lift.corner.y == 0 ? .top : .bottom))
+        .hudWords()
+        .environment(\.hudPane, pane)
+        .environment(\.hudFeel, feel)
+        .environment(\.hudCoat, HUDGlass.Coat.of(HUDController.shared.glass))
+        .environment(\.hudLifted, lift.armed)
+        .scaleEffect(lift.armed && !reduceMotion ? NativeAgentMotion.hudLiftScale : lift.scale, anchor: lift.armed ? .center : lift.anchor ?? .center)
+        .animation(Animation.respecting(NativeAgentMotion.popCurve, reduceMotion: reduceMotion), value: lift.armed)
+        .padding(HUDPanel.margin)
+        .coordinateSpace(.named(HUDGlass.space))
     }
 
     @ViewBuilder private var sized: some View {
         if HUDPanel.resizable(pane) {
             content.frame(minWidth: HUDPanel.minSize(pane).width, maxWidth: .infinity,
-                          minHeight: HUDPanel.minSize(pane).height, maxHeight: .infinity)
+                          minHeight: pane == .chat ? HUDPanel.smallest : HUDPanel.minSize(pane).height, maxHeight: .infinity)
         } else {
             content.fixedSize()
         }

@@ -28,9 +28,9 @@ extension TelegramBot {
         }
     }
 
-    func modelPicker(_ op: String, menu: TelegramModelMenu?, args: [String] = [],
+    func modelPicker(_ op: String, menu: TelegramModelMenu, args: [String] = [],
         providerId: String? = nil, modelId: String? = nil, turn: Turn) async throws -> TelegramModelPickerDecision {
-        let packet: JSONValue = menu.map { menu in .object([
+        let packet: JSONValue = .object([
             "surface": .string(menu.surface), "currentModel": .string(menu.currentModel),
             "currentProvider": .string(menu.currentProvider),
             "providers": .array(menu.providers.map { provider in .object([
@@ -42,18 +42,13 @@ extension TelegramBot {
                     "callback": .string(TelegramModelSelectionCallback.modelData(providerId: provider.id, modelId: model.id))
                 ]) })
             ]) })
-        ]) } ?? .null
-        let current = packet == .null ? menu : nil
+        ])
         let decision: TelegramModelPickerDecision = try await callTelegramPart("telegram-model-picker", input: .object([
             "op": .string(op), "menu": packet,
-            "menuStatus": .string(packet == .null ? "unavailable" : "available"),
             "args": .array(args.map(JSONValue.string)),
             "providerId": providerId.map(JSONValue.string) ?? .null,
             "modelId": modelId.map(JSONValue.string) ?? .null,
             "providersCallback": .string(TelegramModelSelectionCallback.providersData),
-            "current": .object(["status": .string(current == nil ? "unavailable" : "available"),
-                "model": current.map { .string($0.currentModel) } ?? .null,
-                "provider": current.map { .string($0.currentProvider) } ?? .null])
         ]), turn: turn)
         if op == "command", decision.reply?.isEmpty != false {
             throw PartCallError(code: "bad_result", message: "The model picker returned no command reply.")

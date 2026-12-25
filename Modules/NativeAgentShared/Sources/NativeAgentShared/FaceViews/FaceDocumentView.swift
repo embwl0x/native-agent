@@ -8,13 +8,14 @@ import CoreGraphics
 #else
 import UIKit
 #endif
-// Blueprint: | `FaceDocumentView.swift` | Held document reads and the shared read-only TextKit view, its text on the same left edge as the rows around it (no side inset, no line padding), as tall as its text up to 480 points, markdown with its headings, lists, quotes and code blocks drawn, selection, Find and Copy |
+// Blueprint: | `FaceDocumentView.swift` | Held document reads, with the names a markdown one was found to hold, and the shared read-only TextKit view, its text on the same left edge as the rows around it (no side inset, no line padding), as tall as its text up to 480 points, markdown with its headings, lists, quotes and code blocks drawn, selection, Find and Copy |
 
 @MainActor @Observable public final class FaceDocumentReads {
     struct Reading {
         let request: FaceReadRequest
         var holders: Set<UUID>
         var text: String?
+        var names: [String] = []
         var failure: String?
         var cancelled = false
         var task: Task<Void, Never>?
@@ -51,7 +52,10 @@ import UIKit
             do {
                 let text = try await door.read(request)
                 try Task.checkCancellation()
+                let names = await Self.names(in: text)
+                try Task.checkCancellation()
                 guard readings[block.key]?.request == request else { return }
+                readings[block.key]?.names = names
                 readings[block.key]?.text = text
             } catch is CancellationError {
                 if readings[block.key]?.request == request { readings[block.key]?.cancelled = true }
@@ -64,6 +68,17 @@ import UIKit
             if readings[block.key]?.request == request { readings[block.key]?.task = nil }
         }
         readings[block.key]?.task = task
+    }
+
+    @concurrent nonisolated private static func names(in text: String) async -> [String] { PartFace.Named.names(in: text) }
+
+    func names(in face: PartFace) -> Set<String>? {
+        var names: Set<String> = []
+        for block in face.unread {
+            guard let held = readings[block.key], held.request.matches(block), held.text != nil else { return nil }
+            names.formUnion(held.names)
+        }
+        return names
     }
 
     func cancel(_ key: String) {
@@ -187,6 +202,7 @@ public struct FaceLongText: View {
     #endif
     @Environment(\.faceStyle) private var style
     @Environment(\.faceDrawnOnce) private var drawnOnce
+    @Environment(FaceAttention.self) private var attention: FaceAttention?
     @State private var find = UUID()
     @State private var prepared: FaceParsedMarkdown?
     @State private var formattingIssue: String?
@@ -197,6 +213,7 @@ public struct FaceLongText: View {
         if format == "markdown" { _prepared = State(initialValue: Self.parsedTexts.object(forKey: text as NSString)) }
     }
     public var body: some View {
+        let names = format == "markdown" && text.contains(PartFace.About.opening) ? attention : nil
         let markdown = prepared ?? (drawnOnce && format == "markdown" ? Self.parsedNow(text) : nil)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -217,9 +234,9 @@ public struct FaceLongText: View {
                 if let formattingIssue { Text(formattingIssue).foregroundStyle(style.inks.bad).textSelection(.enabled) }
                 else {
                     #if os(macOS)
-                    FaceTextKit(text: text, code: format == "code", markdown: markdown, find: find, textScale: textScale)
+                    FaceTextKit(text: text, code: format == "code", markdown: markdown, find: find, textScale: textScale, attention: names, pointed: names?.name)
                     #else
-                    FaceTextKit(text: text, code: format == "code", markdown: markdown, find: find)
+                    FaceTextKit(text: text, code: format == "code", markdown: markdown, find: find, attention: names, pointed: names?.name)
                     #endif
                 }
             }
@@ -252,22 +269,23 @@ public struct FaceLongText: View {
     @MainActor private static func parsedNow(_ text: String) -> FaceParsedMarkdown? {
         let key = text as NSString
         if let parsed = parsedTexts.object(forKey: key) { return parsed }
-        guard let value = try? AttributedString(markdown: text, options: .init(interpretedSyntax: .full, failurePolicy: .throwError)) else { return nil }
-        let parsed = FaceParsedMarkdown(value: ChatLinkPolicy.sanitized(value))
+        guard let parsed = try? FaceParsedMarkdown(text) else { return nil }
         parsedTexts.setObject(parsed, forKey: key)
         return parsed
     }
 
     @concurrent nonisolated private static func parse(_ text: String) async throws -> FaceParsedMarkdown {
         try Task.checkCancellation()
-        let parsed = try AttributedString(markdown: text, options: .init(interpretedSyntax: .full, failurePolicy: .throwError))
-        return FaceParsedMarkdown(value: ChatLinkPolicy.sanitized(parsed))
+        return try FaceParsedMarkdown(text)
     }
 }
 
 private final class FaceParsedMarkdown: Sendable {
     let value: AttributedString
-    init(value: AttributedString) { self.value = value }
+    init(_ text: String) throws {
+        let parsed = try AttributedString(markdown: text, options: .init(interpretedSyntax: .full, failurePolicy: .throwError))
+        value = ChatLinkPolicy.sanitized(FaceNamedWords.kept(parsed))
+    }
 }
 
 #if os(macOS)
@@ -277,6 +295,8 @@ private struct FaceTextKit: NSViewRepresentable {
     let markdown: FaceParsedMarkdown?
     let find: UUID
     let textScale: CGFloat
+    let attention: FaceAttention?
+    let pointed: String?
     final class Coordinator {
         var find: UUID
         var markdown: FaceParsedMarkdown?
@@ -292,7 +312,7 @@ private struct FaceTextKit: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
         scroll.drawsBackground = false
-        let view = NSTextView(usingTextLayoutManager: true)
+        let view = FaceNamedTextView(usingTextLayoutManager: true)
         view.isEditable = false
         view.isSelectable = true
         view.drawsBackground = false
@@ -312,11 +332,12 @@ private struct FaceTextKit: NSViewRepresentable {
         return scroll
     }
     func updateNSView(_ scroll: NSScrollView, context: Context) {
-        guard let view = scroll.documentView as? NSTextView else { return }
+        guard let view = scroll.documentView as? FaceNamedTextView else { return }
         let shown = context.coordinator
+        view.attention = attention
         if let markdown {
             if shown.markdown !== markdown || shown.scale != textScale {
-                view.textStorage?.setAttributedString(Self.attributed(markdown.value, textScale: textScale))
+                view.took(Self.attributed(markdown.value, textScale: textScale))
                 shown.markdown = markdown; shown.text = nil; shown.scale = textScale
             }
         } else if shown.markdown != nil || shown.text != text || shown.code != code || shown.scale != textScale {
@@ -327,6 +348,7 @@ private struct FaceTextKit: NSViewRepresentable {
             view.textColor = .labelColor
             shown.markdown = nil; shown.text = text; shown.code = code; shown.scale = textScale
         }
+        view.shows(pointed)
         if context.coordinator.find != find {
             context.coordinator.find = find
             scroll.window?.makeFirstResponder(view)
@@ -348,7 +370,7 @@ private struct FaceTextKit: NSViewRepresentable {
     }
     private static func attributed(_ markdown: AttributedString, textScale: CGFloat) -> NSAttributedString {
         FaceMarkdownBlocks.styled(markdown, body: (NSFont.systemFontSize * textScale).rounded(),
-                                  code: (NSFont.smallSystemFontSize * textScale).rounded(), ink: NSColor.labelColor) { size, mono, bold, italic in
+                                  code: (NSFont.smallSystemFontSize * textScale).rounded(), ink: NSColor.labelColor, line: NSColor.secondaryLabelColor) { size, mono, bold, italic in
             var font = mono ? NSFont.monospacedSystemFont(ofSize: size, weight: .regular) : NSFont.systemFont(ofSize: size)
             if bold { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
             if italic { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
@@ -362,6 +384,8 @@ private struct FaceTextKit: UIViewRepresentable {
     let code: Bool
     let markdown: FaceParsedMarkdown?
     let find: UUID
+    let attention: FaceAttention?
+    let pointed: String?
     final class Coordinator {
         var find: UUID
         var markdown: FaceParsedMarkdown?
@@ -371,8 +395,9 @@ private struct FaceTextKit: UIViewRepresentable {
         init(_ find: UUID) { self.find = find }
     }
     func makeCoordinator() -> Coordinator { Coordinator(find) }
-    func makeUIView(context: Context) -> UITextView {
-        let view = UITextView(usingTextLayoutManager: true)
+    func makeUIView(context: Context) -> FaceNamedTextView {
+        let view = FaceNamedTextView(usingTextLayoutManager: true)
+        view.listens()
         view.isEditable = false
         view.isSelectable = true
         view.isFindInteractionEnabled = true
@@ -381,12 +406,13 @@ private struct FaceTextKit: UIViewRepresentable {
         view.textContainer.lineFragmentPadding = 0
         return view
     }
-    func updateUIView(_ view: UITextView, context: Context) {
+    func updateUIView(_ view: FaceNamedTextView, context: Context) {
         let shown = context.coordinator
         let size = UIFont.preferredFont(forTextStyle: .body).pointSize
+        view.attention = attention
         if let markdown {
             if shown.markdown !== markdown || shown.size != size {
-                view.attributedText = Self.attributed(markdown.value)
+                view.took(Self.attributed(markdown.value))
                 shown.markdown = markdown; shown.text = nil; shown.size = size
             }
         } else if shown.markdown != nil || shown.text != text || shown.code != code || shown.size != size {
@@ -396,19 +422,20 @@ private struct FaceTextKit: UIViewRepresentable {
             view.textColor = .label
             shown.markdown = nil; shown.text = text; shown.code = code; shown.size = size
         }
+        view.shows(pointed)
         if context.coordinator.find != find {
             context.coordinator.find = find
             view.findInteraction?.presentFindNavigator(showingReplace: false)
         }
     }
-    func sizeThatFits(_ proposal: ProposedViewSize, uiView view: UITextView, context: Context) -> CGSize? {
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView view: FaceNamedTextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width.isFinite else { return nil }
         let height = view.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
         return CGSize(width: width, height: min(height.rounded(.up), FaceLongText.tallest))
     }
     private static func attributed(_ markdown: AttributedString) -> NSAttributedString {
         FaceMarkdownBlocks.styled(markdown, body: UIFont.preferredFont(forTextStyle: .body).pointSize,
-                                  code: UIFont.preferredFont(forTextStyle: .caption1).pointSize, ink: UIColor.label) { size, mono, bold, italic in
+                                  code: UIFont.preferredFont(forTextStyle: .caption1).pointSize, ink: UIColor.label, line: UIColor.secondaryLabel) { size, mono, bold, italic in
             let font = mono ? UIFont.monospacedSystemFont(ofSize: size, weight: .regular) : UIFont.systemFont(ofSize: size)
             var traits = font.fontDescriptor.symbolicTraits
             if bold { traits.insert(.traitBold) }
@@ -422,7 +449,7 @@ private struct FaceTextKit: UIViewRepresentable {
 private enum FaceMarkdownBlocks {
     static let headings: [Int: CGFloat] = [1: 22.0 / 13, 2: 17.0 / 13, 3: 15.0 / 13]
 
-    static func styled(_ markdown: AttributedString, body: CGFloat, code: CGFloat, ink: Any,
+    static func styled(_ markdown: AttributedString, body: CGFloat, code: CGFloat, ink: Any, line: Any,
                        font: (_ size: CGFloat, _ mono: Bool, _ bold: Bool, _ italic: Bool) -> Any) -> NSAttributedString {
         let styled = NSMutableAttributedString()
         var previous: PresentationIntent?
@@ -462,7 +489,9 @@ private enum FaceMarkdownBlocks {
             }
             item = entered?.id
             let piece = NSMutableAttributedString(attributedString: NSAttributedString(AttributedString(markdown[run.range])))
-            piece.addAttributes(attributes, range: NSRange(location: 0, length: piece.length))
+            var worn = attributes
+            FaceNamedWords.styled(run[FaceNamedWords.self], &worn, line: line)
+            piece.addAttributes(worn, range: NSRange(location: 0, length: piece.length))
             styled.append(piece)
             last = attributes
             broken = piece.string.hasSuffix("\n")

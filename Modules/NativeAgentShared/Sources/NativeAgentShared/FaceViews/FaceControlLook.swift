@@ -1,5 +1,5 @@
 import SwiftUI
-// Blueprint: | `FaceControlLook.swift` | The look of a face's own controls: on a page drawn in the house hand (`facePageKit`, the Mac only) a typed field on the hover wash with a grid-ink rim and a rail-ink focus ring, a switch in the primary ink (solid with its knob cut through when on, hollow with a rim and a lit knob when off, so on and off part without colour; spoken and worked as the system's switch), a required choice of four or fewer flat options (on a row whose call stays put, `faceStaysPut`, the system's segments instead, so a press sends exactly the system's one call) as words on a quiet track with the chosen one on the rail ink (3:1 or more on the track, raised under Increase Contrast) and its word cut through, one keyboard stop whose arrows move the choice the way the track reads (the first arrow on an unset choice picks the near or far end) and a tap on the chosen one sends nothing, the chip menu instead where the track is wider than its room only for a plain local choice (`narrows`: its call is plain, so a person-owned choice or one with authority keeps its segments), and any longer or nested choice the face's chip menu; elsewhere the system's field, switch, segments and menu as before, the phone's switch on the door's `on` track ink when on rather than the inherited tint |
+// Blueprint: | `FaceControlLook.swift` | The look of a face's own controls: on a page drawn in the house hand (`facePageKit`, the Mac only) a typed field on the hover wash with a grid-ink rim and a rail-ink focus ring, a switch in the primary ink (solid with its knob cut through when on, hollow with a rim and a lit knob when off, so on and off part without colour; spoken and worked as the system's switch), a required choice of four or fewer flat options (on a row whose call stays put, `faceStaysPut`, the system's segments instead, so a press sends exactly the system's one call) as words on a quiet track with the chosen one on the rail ink (3:1 or more on the track, raised under Increase Contrast) and its word cut through, one keyboard stop whose arrows move the choice the way the track reads (the first arrow on an unset choice picks the near or far end) and a tap on the chosen one sends nothing, and any longer or nested choice the face's chip menu; elsewhere the system's field, switch, segments and menu; in either look, on either device, a choice whose segments are wider than all the room its row has is the menu instead; the phone's switch on the door's `on` track ink when on rather than the inherited tint |
 
 struct FaceFieldLook: ViewModifier {
     @Environment(\.facePageKit) private var pageKit
@@ -91,7 +91,7 @@ private struct FaceSwitch: View {
             .compositingGroup()
             .frame(width: height * 2, height: height)
             .contentShape(Capsule(style: .continuous))
-            .animation(Animation.respecting(.snappy, reduceMotion: reduceMotion), value: on)
+            .animation(Animation.respecting(NativeAgentMotion.glideCurve, reduceMotion: reduceMotion), value: on)
         }
         .buttonStyle(.plain)
         .opacity(isEnabled ? 1 : 0.45)
@@ -107,7 +107,6 @@ struct FaceChoiceInput: View {
     let options: [PartFace.Control.Option]
     let value: Binding<String>
     let allowsEmpty: Bool
-    var narrows = false
     @Environment(\.facePageKit) private var pageKit
     @Environment(\.faceStaysPut) private var staysPut
 
@@ -115,22 +114,25 @@ struct FaceChoiceInput: View {
     private var segments: Bool { !allowsEmpty && !nested && options.count <= 4 }
 
     var body: some View {
-        #if os(macOS)
-        if pageKit, !segments { chipMenu }
-        else if pageKit, !staysPut, narrows {
+        if segments {
             ViewThatFits(in: .horizontal) {
-                FaceSegments(label: label, options: options, value: value)
-                chipMenu
+                track
+                menu
             }
-        }
-        else if pageKit, !staysPut { FaceSegments(label: label, options: options, value: value) }
-        else { system }
-        #else
-        system
-        #endif
+        } else { menu }
     }
 
     private var selectedLabel: String { options.first { $0.id == value.wrappedValue }?.label ?? "Choose…" }
+
+    @ViewBuilder private var track: some View {
+        if pageKit, !staysPut {
+            FaceSegments(label: label, options: options, value: value)
+        } else {
+            Picker(label, selection: value) {
+                ForEach(options) { Text($0.label).tag($0.id) }
+            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        }
+    }
 
     private var chipMenu: some View {
         Menu {
@@ -148,16 +150,14 @@ struct FaceChoiceInput: View {
         .accessibilityValue(selectedLabel)
     }
 
-    @ViewBuilder private var system: some View {
+    @ViewBuilder private var menu: some View {
         #if os(macOS)
         let usesMenu = true
         #else
         let usesMenu = nested
         #endif
-        if segments {
-            Picker(label, selection: value) {
-                ForEach(options) { Text($0.label).tag($0.id) }
-            }.labelsHidden().pickerStyle(.segmented).fixedSize()
+        if pageKit {
+            chipMenu
         } else if usesMenu {
             Menu {
                 if allowsEmpty { Button("Choose…") { value.wrappedValue = "" } }
@@ -211,7 +211,7 @@ private struct FaceSegments: View {
         .overlay { shape.strokeBorder(ink.grid, lineWidth: FaceInk.rule).allowsHitTesting(false) }
         .fixedSize()
         .opacity(isEnabled ? 1 : 0.45)
-        .animation(Animation.respecting(.snappy, reduceMotion: reduceMotion), value: value.wrappedValue)
+        .animation(Animation.respecting(NativeAgentMotion.glideCurve, reduceMotion: reduceMotion), value: value.wrappedValue)
         .focusable()
         .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
             step((press.key == .rightArrow) == (direction == .leftToRight) ? 1 : -1)

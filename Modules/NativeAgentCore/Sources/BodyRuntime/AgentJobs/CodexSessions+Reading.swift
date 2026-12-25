@@ -1,6 +1,6 @@
 import Foundation
 import PersistenceCore
-// Blueprint: | `CodexSessions+Reading.swift` | Paged Codex history and exact client matches that can wake the commissioning conversation’s active watch. |
+// Blueprint: | `CodexSessions+Reading.swift` | Codex threads and saved turns, how the turn of one exact attempt stands, and exact client matches that can wake the commissioning conversation’s active watch. |
 
 extension CodexSessions {
     static func historyTurn(_ row: JSONValue) -> Fields? {
@@ -11,13 +11,71 @@ extension CodexSessions {
         turn["status"] == .string("completed") && turn["completedAt"]?.exactIntegerValue != nil
     }
 
+    enum Earlier: Sendable {
+        case ended(AgentJobs.SendEnding)
+        case running(String)
+    }
+
+    static func earlier(_ attempt: AgentJob.Attempt, thread: String, rpc: JobRPC) async throws -> Earlier {
+        func open(_ why: String, _ lost: AgentJob.Sight.Why) -> Earlier {
+            .ended(AgentJobs.SendEnding(.unknown(why + " in thread \(thread), so how it ended is not confirmed.", lost: lost)))
+        }
+        func standing(_ row: Fields, _ turn: String) -> Earlier {
+            let items = (row["items"]?.arrayValue ?? []).compactMap(\.objectValue)
+            if confirmedCompletion(row) {
+                return .ended(AgentJobs.SendEnding(.finished, answer: items.reversed().lazy.compactMap(finalAnswer).first, called: turn, changed: changes(items).recorded))
+            }
+            switch row["status"]?.stringValue {
+            case "failed"?: return .ended(AgentJobs.SendEnding(.failed("the Codex turn failed"), answer: said(items), called: turn, changed: changes(items).recorded))
+            case "inProgress"?: return .running(turn)
+            case "interrupted"? where !awaitingEnd(row):
+                return .ended(AgentJobs.SendEnding(.stopped("its Codex turn was interrupted"), answer: said(items), called: turn, changed: changes(items).recorded))
+            default: return open("Turn \(turn) has no confirmed end", .unreadable)
+            }
+        }
+        var params: Fields = ["threadId": .string(thread), "limit": .int(10), "sortDirection": .string("desc"), "itemsView": .string("summary")]
+        var cursors = Set<String>()
+        var found: (row: Fields, turn: String)?
+        while true {
+            let page = try await rpc.request("thread/turns/list", params)
+            guard let rows = page.objectValue?["data"]?.arrayValue else { throw JobDoorFailure("Unreadable Codex turns.") }
+            var reached = false
+            for row in rows.compactMap(historyTurn) {
+                guard let turn = row["id"]?.nonblankString else { throw JobDoorFailure("Incomplete Codex turn.") }
+                if let called = attempt.called {
+                    if turn == called { return standing(row, turn) }
+                    continue
+                }
+                if sent(attempt.id, in: (row["items"]?.arrayValue ?? []).compactMap(\.objectValue)) {
+                    guard found == nil else { return open("Its message is in more than one turn", .ambiguous) }
+                    found = (row, turn)
+                }
+                if turn == attempt.after { reached = true; break }
+            }
+            guard !reached, let next = page.objectValue?["nextCursor"]?.nonblankString else {
+                return found.map { standing($0.row, $0.turn) } ?? open("Its message is not among the saved turns", .unmatched)
+            }
+            guard cursors.insert(next).inserted else { throw JobDoorFailure("Codex repeated a turn cursor.") }
+            params["cursor"] = .string(next)
+        }
+    }
+
+    static func sent(_ client: String, in items: [Fields]) -> Bool {
+        items.contains { $0["type"] == .string("userMessage") && $0["clientId"] == .string(client) }
+    }
+
+    static func said(_ items: [Fields]) -> String? {
+        let words = items.compactMap { $0["type"] == .string("agentMessage") ? $0["text"]?.nonblankString : nil }
+        return words.isEmpty ? nil : words.joined(separator: "\n\n")
+    }
+
     static func finalAnswer(_ item: Fields) -> String? {
         guard item["type"] == .string("agentMessage"),
               item["phase"] == nil || item["phase"] == .null || item["phase"] == .string("final_answer") else { return nil }
         return item["text"]?.stringValue
     }
 
-    private static func page(_ input: Fields, defaultCount: Int, maximum: Int) throws -> Fields {
+    static func page(_ input: Fields, defaultCount: Int, maximum: Int) throws -> Fields {
         let asked = input["limit"]?.exactIntegerValue ?? defaultCount
         guard asked >= 1 else { throw JobRefusal("Use a limit from 1 to \(maximum).") }
         let count = min(asked, maximum)
@@ -26,9 +84,45 @@ extension CodexSessions {
         return params
     }
 
-    private static func catalog(archived: Bool) -> Fields {
+    static func catalog(archived: Bool) -> Fields {
         ["currentAccountOnly": .bool(true), "archived": .bool(archived), "modelProviders": .array([]),
          "sortKey": .string("updated_at"), "sourceKinds": .array(["cli", "vscode", "exec", "appServer"].map(JSONValue.string))]
+    }
+
+    static func shortID(_ value: JSONValue?) -> String? {
+        guard let id = value?.nonblankString, id.utf8.count < 36, id.first?.isHexDigit == true,
+              id.allSatisfy({ $0.isHexDigit || $0 == "-" }) else { return nil }
+        return id.lowercased()
+    }
+
+    static func thread(startingWith prefix: String, archived: Bool, rpc: JobRPC) async throws -> Fields {
+        var params = catalog(archived: archived)
+        var cursors = Set<String>()
+        var match: Fields?
+        while true {
+            try Task.checkCancellation()
+            let response = try await rpc.request("thread/list", params)
+            guard let page = response.objectValue, let rows = page["data"]?.arrayValue else {
+                throw JobDoorFailure("I couldn't read the Codex session list.")
+            }
+            for row in rows {
+                guard let fields = row.objectValue, let id = identifier(fields["id"]) else {
+                    throw JobDoorFailure("A Codex session has no readable ID.")
+                }
+                guard id.hasPrefix(prefix) else { continue }
+                if let match, identifier(match["id"]) != id {
+                    throw JobRefusal("Several threads start that way. Use a longer ID from codex.sessions.")
+                }
+                match = fields
+            }
+            guard let cursor = page["nextCursor"], cursor != .null else { break }
+            guard let next = cursor.nonblankString, cursors.insert(next).inserted else {
+                throw JobDoorFailure("I couldn't follow the Codex session list to its end.")
+            }
+            params["cursor"] = cursor
+        }
+        guard let match else { throw JobRefusal("No matching thread in this account and archive scope. Check codex.sessions.") }
+        return match
     }
 
     static func thread(_ id: String, archived: Bool, rpc: JobRPC) async throws -> Fields {
@@ -43,150 +137,90 @@ extension CodexSessions {
         return row
     }
 
-    private static func summary(_ row: Fields, jobs: [AgentJob]) throws -> Fields {
-        guard let id = identifier(row["id"]) else { throw JobDoorFailure("Codex returned a thread without a valid ID.") }
-        let name = row["name"]?.nonblankString ?? row["preview"]?.nonblankString ?? ""
-        var fields: Fields = ["thread": .string(id), "title": .string(String(name.prefix(160))),
-                              "updated_at": row["updatedAt"] ?? .null, "cwd": row["cwd"] ?? .null]
-        if let model = row["model"]?.nonblankString { fields["model"] = .string(model) }
-        let state = row["status"]?.objectValue?["type"]?.stringValue
-        fields["runtime"] = .string(state == "notLoaded" ? "unknown" : state ?? "unknown")
-        if let job = jobs.first(where: { !$0.state.isTerminal && ($0.codexThread == id || $0.session == id) }) {
-            fields["active_job"] = .string(job.id)
-            fields["runtime"] = .string("nativeagent_job")
-        }
-        return fields
+    private static func submissions(_ thread: String, rpc: JobRPC) async throws -> [Fields] {
+        let response = try await rpc.request("thread/queue/list", ["threadId": .string(thread), "limit": .int(100)])
+        guard let entries = response.objectValue?["data"]?.arrayValue else { throw JobDoorFailure("Unreadable Codex queue.") }
+        return entries.compactMap(\.objectValue)
     }
 
-    static func list(_ input: Fields, rpc: JobRPC, root: URL, independent: Bool) async throws -> Fields {
-        let archived = input["archived"] == .bool(true)
-        var params = catalog(archived: archived)
-        params.merge(try page(input, defaultCount: 10, maximum: 25)) { _, new in new }
-        if let search = input["search"]?.nonblankString { params["searchTerm"] = .string(search) }
-        let result = try await rpc.request("thread/list", params)
-        guard let rows = result.objectValue?["data"]?.arrayValue else { throw JobDoorFailure("Unreadable Codex session list.") }
-        let jobs = try independent ? [] : AgentJobStore(dataRoot: root).jobs()
-        let sessions = try rows.map { row in JSONValue.object(try summary(row.objectValue ?? [:], jobs: jobs)) }
-        return ["status": .string("ok"), "effects": .string("none"), "sessions": .array(sessions),
-                "archived": .bool(archived), "next_cursor": result.objectValue?["nextCursor"] ?? .null]
+    private static func queuedID(_ client: String, in entries: [Fields]) throws -> String? {
+        let matching = entries.filter { $0["clientUserMessageId"] == .string(client) }
+        guard matching.count <= 1 else { throw JobRefusal("Ambiguous queued message ID.") }
+        return matching.first?["id"]?.nonblankString
     }
 
-    static func read(_ id: String, saved: Fields, input: Fields, client: String?, agent: String, rpc: JobRPC, jobs: [AgentJob],
-                     source: Source) async throws -> Fields {
-        var fields = try summary(saved, jobs: jobs)
-        let watches = jobs.filter { $0.send != nil }
-        fields["status"] = .string("ok")
-        fields["effects"] = .string("none")
-        var params = try page(input, defaultCount: 3, maximum: 10)
-        params["threadId"] = .string(id)
-        params["sortDirection"] = .string("desc")
-        params["itemsView"] = .string("summary")
-        let archived = input["archived"] == .bool(true)
-        let pageLimit = client == nil ? 1 : 4
-        var cursors = Set([params["cursor"]?.stringValue].compactMap { $0 })
-        var queueFailure: (any Error)?
-        var checked = 0
-        for index in 0..<pageLimit {
-            let result = try await rpc.request("thread/turns/list", params)
-            guard let rows = result.objectValue?["data"]?.arrayValue else { throw JobDoorFailure("Unreadable Codex turns.") }
-            let next = result.objectValue?["nextCursor"] ?? .null
-            let turns = try await turnViews(rows, client: client, watches: watches, source: source)
-            checked += rows.count
-            fields["next_cursor"] = next
-            fields["turns"] = .array(turns)
-            guard let client else { return fields }
-            if let match = turns.first?.objectValue {
-                fields["delivery"] = .string(match["answer"] != nil && match["completion"] == nil ? "answered" : "turn_observed")
-                return fields
-            }
-            if index == 0, !archived {
-                do {
-                    if let queued = try await pending(client, thread: id, rpc: rpc) {
-                        fields["delivery"] = .string("queued")
-                        fields["queued_id"] = .string(queued)
-                        return fields
-                    }
-                } catch let refusal as JobRefusal {
-                    throw refusal
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    queueFailure = error
-                }
-            }
-            if next == .null { break }
-            guard let cursor = next.nonblankString else { throw JobDoorFailure("Unreadable Codex turn cursor.") }
-            guard cursors.insert(cursor).inserted else { throw JobDoorFailure("Codex repeated a turn cursor.") }
-            params["cursor"] = .string(cursor)
-        }
-        fields["delivery"] = .string("unconfirmed")
-        fields["checked_turns"] = .int(Int64(checked))
-        let detail = "No match in the \(checked) saved turns checked."
-        if let client, let next = fields["next_cursor"]?.nonblankString {
-            var args: Fields = ["agent": .string(agent), "thread": .string(id), "client_id": .string(client),
-                                "cursor": .string(next)]
-            args["archived"] = input["archived"]
-            args["limit"] = input["limit"]
-            fields["next_call"] = .object(["tool": .string("app"), "input": .object([
-                "action": .string("codex.read"), "args": .object(args)])])
-            let queue = queueFailure.map { " The queue read failed: " + $0.localizedDescription } ?? ""
-            fields["detail"] = .string(detail + " Older turns remain. Do not resend an unconfirmed message." + queue)
-        } else {
-            if let queueFailure { throw queueFailure }
-            fields["detail"] = .string(detail + " The saved history ends here. Do not resend an unconfirmed message.")
-        }
-        return fields
+    static func pending(_ client: String, thread: String, rpc: JobRPC) async throws -> String? {
+        try await queuedID(client, in: submissions(thread, rpc: rpc))
     }
 
-    private static func turnViews(_ rows: [JSONValue], client: String?, watches: [AgentJob], source: Source) async throws -> [JSONValue] {
-        var turns: [JSONValue] = []
+    static func pickups(_ thread: CodexThread, watches: [AgentJob], rpc: JobRPC) async throws -> CodexThread {
+        let seen = Set((thread.exchanges ?? []).flatMap { $0.nativeagentWatches ?? [] }.map(\.job))
+        let waiting = watches.filter { $0.codexTurn == nil && $0.attempt?.sent != nil && !seen.contains($0.id) }
+        guard !waiting.isEmpty else { return thread }
+        var answer = thread
+        let entries: [Fields]
+        do { entries = try await submissions(thread.thread, rpc: rpc) }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            try Task.checkCancellation()
+            answer.detail = "I couldn’t check the Codex queue. " + error.localizedDescription
+            entries = []
+        }
+        var pickup: [CodexThread.Pickup] = []
+        for job in waiting {
+            guard let client = job.attempt?.id else { continue }
+            let found: String?
+            do { found = try queuedID(client, in: entries) }
+            catch { answer.detail = error.localizedDescription; found = nil }
+            let queued = found != nil && found == job.codexQueue?.id
+            pickup.append(.init(job: job.id, clientID: client, state: queued ? "queued" : "unconfirmed"))
+        }
+        answer.pickup = pickup
+        return answer
+    }
+
+    struct Observed: Sendable {
+        let id: String
+        let turn: Fields
+        let status: String
+        let watches: [SessionExchange.Watch]
+
+        var unconfirmed: Bool { status == "completed" && !CodexSessions.confirmedCompletion(turn) }
+        var answer: String? {
+            status == "completed" ? JSONValue.objectArray(turn["items"]).reversed().lazy.compactMap(CodexSessions.finalAnswer).first : nil
+        }
+    }
+
+    static func observed(_ rows: [JSONValue], client: String?, watches: [AgentJob], source: Source?) async throws -> [Observed] {
+        var turns: [Observed] = []
         var seen = Set<String>(), refresh = Set<String>()
         for row in rows {
             guard let turn = historyTurn(row), let turnID = turn["id"]?.nonblankString,
                   let status = turn["status"]?.nonblankString, let items = turn["items"]?.arrayValue else {
                 throw JobDoorFailure("Incomplete Codex turn.")
             }
-            let events = items.compactMap(\.objectValue)
-            let messages = events.filter { $0["type"] == .string("userMessage") }
+            let messages = items.compactMap(\.objectValue).filter { $0["type"] == .string("userMessage") }
             if let client, !messages.contains(where: { $0["clientId"] == .string(client) }) { continue }
             if client != nil, !turns.isEmpty { throw JobRefusal("Multiple Codex turns match that client ID. No answer selected.") }
             let complete = confirmedCompletion(turn)
-            var view: Fields = ["turn": .string(turnID), "saved_status": .string(status)]
-            let watching = watches.compactMap { job -> JSONValue? in
-                guard case .codex(_, let sent)? = job.send else { return nil }
+            let watching = watches.compactMap { job -> SessionExchange.Watch? in
+                guard case .codex? = job.send, let sent = job.attempt?.id else { return nil }
                 let exact = messages.contains { $0["clientId"] == .string(sent) }
                 let unique = exact && seen.insert(job.id).inserted
                 if exact && !unique { refresh.remove(job.id) }
                 guard job.codexTurn.map({ $0 == turnID }) ?? exact else { return nil }
-                if complete, unique, identifier(turn["id"]) != nil,
+                if let source, complete || job.codexTurn == nil, unique, identifier(turn["id"]) != nil,
                    (try? DataRootLife.isCurrent(job.lifeID, in: source.root)) == true {
                     refresh.insert(job.id)
                 }
-                var watch: Fields = ["job": .string(job.id), "client_id": .string(sent),
-                                     "state": .string(job.progressState), "read_with": .object([
-                    "action": .string("agent.read"), "args": .object(["agent": .string(job.agent), "job": .string(job.id)])])]
-                if status == "interrupted", awaitingEnd(turn) { watch["stop"] = .string("unconfirmed") }
-                return .object(watch)
+                let state = job.codexTurn == nil ? "turn_observed" : job.progressState
+                return .init(job: job.id, state: state, clientID: sent, readWith: job.readWith,
+                             stop: status == "interrupted" && awaitingEnd(turn) ? "unconfirmed" : nil)
             }
-            if !watching.isEmpty { view["nativeagent_watches"] = .array(watching) }
-            let words = messages.flatMap { $0["content"]?.arrayValue ?? [] }.compactMap { block -> String? in
-                guard block.objectValue?["type"] == .string("text") else { return nil }
-                return block.objectValue?["text"]?.stringValue
-            }.joined(separator: "\n")
-            if !words.isEmpty {
-                view["user"] = .string(String(words.prefix(1600)))
-                if words.count > 1600 { view["user_clipped"] = .bool(true) }
-            }
-            if status == "completed", !complete { view["completion"] = .string("unconfirmed") }
-            if status == "completed", let answer = events.reversed().lazy.compactMap({ finalAnswer($0) }).first {
-                let cap = rows.count == 1 || client != nil ? 16000 : 4000
-                view["answer"] = .string(String(answer.prefix(cap)))
-                if answer.count > cap { view["answer_clipped"] = .bool(true) }
-            }
-            turns.append(.object(view))
+            turns.append(Observed(id: turnID, turn: turn, status: status, watches: watching))
         }
-        for job in refresh where !Task.isCancelled {
-            await AgentJobFlights.shared.refreshCodex(job, source: source)
+        if let source {
+            for job in refresh where !Task.isCancelled { await AgentJobFlights.shared.refreshCodex(job, source: source) }
         }
         return turns
     }

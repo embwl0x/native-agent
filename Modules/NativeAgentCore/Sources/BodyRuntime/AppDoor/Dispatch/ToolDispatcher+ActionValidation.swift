@@ -11,7 +11,7 @@ extension ToolDispatcher {
             do { try Self.validateDeskClose(input) }
             catch { return ChatToolOutcome.failure(error: error, tool: tool) }
         }
-        if let appTools, executorOwnedToolNames.contains(tool) {
+        if let appTools, executorDescriptors[tool] != nil {
             return await appTools.argumentRefusal(tool: tool, input: input, turn: turn, execution: execution)
         }
         if tool == "apply_patch" { return Self.builderValidatePatch(input["patch"]?.stringValue).refusal }

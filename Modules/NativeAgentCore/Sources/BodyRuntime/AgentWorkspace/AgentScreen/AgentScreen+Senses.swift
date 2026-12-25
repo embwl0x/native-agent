@@ -10,10 +10,14 @@ import NativeAgentShared
 extension AgentScreen {
     static func sensesRows(workspace: WorkspaceOperation, dataRoot: URL, now: Date, full: Bool = false) async -> [String] {
         let reading = await sensesReading(workspace: workspace, dataRoot: dataRoot, now: now, full: full)
+        for source in Set(reading.sources.values.joined()).sorted() {
+            workspace.turn?.peerSteering?.mark(dataRoot: dataRoot, peer: source)
+        }
+        workspace.turn?.wordsRead?.bring(reading.words, text: reading.rows.joined(separator: "\n"))
         return reading.rows + reading.failures
     }
 
-    struct SenseReading: Sendable { var rows: [String]; var failures: [String] }
+    struct SenseReading: Sendable { var rows: [String]; var failures: [String]; var sources: [Int: [String]] = [:]; var words: [String] = [] }
 
     static func sensesReading(workspace: WorkspaceOperation, dataRoot: URL, now: Date, full: Bool = false) async -> SenseReading {
         var abilities: [String] = [], failures: [String] = []
@@ -45,9 +49,11 @@ extension AgentScreen {
             + (!full && active.count > 5 ? " +\(active.count - 5) more" : "")]
         let grown = all.filter { $0.origin == .grown && $0.status == .on && $0.createdAt.map { now.timeIntervalSince($0) < 86_400 } == true }
             .sorted { ($0.createdAt ?? .distantPast) > ($1.createdAt ?? .distantPast) }.prefix(full ? all.count : 2)
+        let shown = (await news).filter { now.timeIntervalSince($0.at) < 86_400 }.prefix(full ? Int.max : 2)
         let changes = grown.map { (full ? $0.corner.surfaceName : clip($0.corner.surfaceName, 32)) + " v\($0.version) grew" }
-            + (await news).filter { now.timeIntervalSince($0.at) < 86_400 }
-                .prefix(full ? Int.max : 2).map { full ? $0.summary : clip($0.summary, 60) }
+            + shown.map { full ? $0.summary : clip($0.summary, 60) }
+        let newsSources = Set(shown.flatMap(\.sources)).sorted()
+        let sources: [Int: [String]] = newsSources.isEmpty ? [:] : [rows.count: newsSources]
         rows.append("senses: " + (changes.isEmpty ? "nothing changed recently" : changes.joined(separator: " · ")))
         let watches = await SensesHub.shared.liveWatches()
         rows.append("sense watches: " + (watches.isEmpty ? "none" : watches.prefix(full ? watches.count : 5).map {
@@ -74,6 +80,6 @@ extension AgentScreen {
                 instruction: "Inspect the reported ability-file failure before changing the files.",
                 nextCall: .object(["tool": .string("app"), "input": .object(["item": .string("doctor")])])))) }
         }
-        return .init(rows: rows, failures: failures)
+        return .init(rows: rows, failures: failures, sources: sources, words: Array(Set(shown.flatMap(\.words))).sorted())
     }
 }

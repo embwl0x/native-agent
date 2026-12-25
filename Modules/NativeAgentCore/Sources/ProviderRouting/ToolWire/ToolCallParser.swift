@@ -5,8 +5,9 @@ import SenseCore
 // Blueprint: | `ToolCallParser.swift` | Provider text-wire framing, invocation parsing and protocol validation |
 
 package enum ToolCallParser {
+    private static let lineOpening = #"/?[\w:.-]*?(?:invoke|parameter|tool_|function_call)"#
     private static let regionStartRegex = try! NSRegularExpression(
-        pattern: #"(?im)^[ \t]*</?[\w:.-]*?(?:invoke|parameter|tool_|function_call)|<(?:function_calls>|tool_use\s|invoke\s+name=)"#)
+        pattern: #"(?im)^[ \t]*<"# + lineOpening + #"|<(?:function_calls>|tool_use\s|invoke\s+name=)"#)
     private static let resultMarkupRegex = try! NSRegularExpression(pattern: #"(?i)<function_results?|<tool_results?|NativeAgent tool result #"#)
     private static let namedOpeningRegex = try! NSRegularExpression(pattern: #"<(?:tool_use|invoke)\s+(?:id="[^"]*"\s+)?name="([^"]+)"\s*>"#)
     private static let closingOpeningRegex = try! NSRegularExpression(pattern: namedOpeningRegex.pattern + #"\s*\z"#)
@@ -142,16 +143,20 @@ package enum ToolCallParser {
     ].map { try! NSRegularExpression(pattern: $0) }
 
     package static func stripToolUseMarkers(_ raw: String) -> String {
+        guard raw.utf8.contains(UInt8(ascii: "<")) else { return raw }
         var s = raw
         for rx in toolUseMarkerRegexes {
+            let matches = rx.matches(in: s, range: NSRange(s.startIndex..., in: s))
+            guard !matches.isEmpty else { continue }
             let quoted = codeRanges(in: s)
             var spans: [NSRange] = []
-            for match in rx.matches(in: s, range: NSRange(s.startIndex..., in: s))
+            for match in matches
                 where !quoted.contains(where: { NSLocationInRange(match.range.location, $0) }) {
                 guard match.range.location >= spans.last.map({ NSMaxRange($0) }) ?? 0 else { continue }
                 let end = max(NSMaxRange(match.range), callEnd(at: match.range.location, in: s) ?? 0)
                 spans.append(NSRange(location: match.range.location, length: end - match.range.location))
             }
+            guard !spans.isEmpty else { continue }
             let result = NSMutableString(string: s)
             for span in spans.reversed() {
                 result.replaceCharacters(in: span, with: "")
@@ -172,16 +177,33 @@ package enum ToolCallParser {
 
     private static let placeholderPattern = #"_\w+_placeholder"#
     package static let callAttributeStarts = ["name=\"", "action=\"", "=\""]
+    private static let bareClosers = ["/function_calls>", "/function_result>", "/function_results>", "/invoke>", "/parameter>",
+                                      "/tool_use>", "/tool_result>", "/tool_results>"]
     private static let callAttributeHead = #"(?:name|action)?=""#
     private static let callAttributePattern = #"(?im:^[ \t]*(?:"# + callAttributeHead + #"[^"\r\n]*"[ \t]+)*"#
         + callAttributeHead + #"[^"\r\n]*(?:"[ \t]*)?(?=\r?$))"#
-    private static let protocolDebrisPattern = #"<parse_error>.*?(?:</parse_error>|\z)|<reasoning_effort>[^<]*(?:</reasoning_effort>|\z)|</?(?:parse|function_(?:calls|results?)|tool_results?|result)\b[^<>]*>|"#
-        + placeholderPattern + "|" + callAttributePattern + #"|(?m:"# + brokenCallHead + #"[^<>\r\n]*(?:>|(?=\r?$)))"#
-        + #"|(?m:^[ \t]*/(?:function_(?:calls|results?)|invoke|parameter|tool_use|tool_results?)>[ \t]*(?:\r?\n|$))"#
-        + #"|(?m:^[ \t]*</?[A-Za-z][\w-]*:?>?[ \t]*(?:\r?\n|$))|(?m:^[ \t]*</?(?<snaketag>[A-Za-z]+[_-][\w-]*)(?:[ \t]*=[ \t]*"[^"\r\n]*"|[ \t]+[^<>\r\n]*)?>(?:[^<\r\n]*</\k<snaketag>>)?[ \t]*(?:\r?\n|$))"#
+    private static let protocolDebris: [(needs: UInt8, pattern: String)] = [
+        (UInt8(ascii: "<"), #"<parse_error>.*?(?:</parse_error>|\z)"#),
+        (UInt8(ascii: "<"), #"<reasoning_effort>[^<]*(?:</reasoning_effort>|\z)"#),
+        (UInt8(ascii: "<"), #"</?(?:parse|function_(?:calls|results?)|tool_results?|result)\b[^<>]*>"#),
+        (UInt8(ascii: "_"), placeholderPattern),
+        (UInt8(ascii: "="), callAttributePattern),
+        (UInt8(ascii: "<"), "(?m:" + brokenCallHead + #"[^<>\r\n]*(?:>|(?=\r?$)))"#),
+        (UInt8(ascii: ">"), #"(?m:^[ \t]*(?:"# + bareClosers.joined(separator: "|") + #")[ \t]*(?:\r?\n|$))"#),
+        (UInt8(ascii: "<"), #"(?m:^[ \t]*</?[A-Za-z][\w-]*:?>?[ \t]*(?:\r?\n|$))"#),
+        (UInt8(ascii: "<"), #"(?m:^[ \t]*</?(?<snaketag>[A-Za-z]+[_-][\w-]*)(?:[ \t]*=[ \t]*"[^"\r\n]*"|[ \t]+[^<>\r\n]*)?>(?:[^<\r\n]*</\k<snaketag>>)?[ \t]*(?:\r?\n|$))"#),
+    ]
+    private static let protocolDebrisBytes = protocolDebris.reduce(into: [Bool](repeating: false, count: 256)) { $0[Int($1.needs)] = true }
 
-    package static func unfinishedCallAttribute(in raw: String, lineHasProse: Bool) -> Range<String.Index>? {
+    package static func unfinishedCallLine(in raw: String, lineHasProse: Bool) -> Range<String.Index>? {
         let start = lineHasProse ? #"(?<=\n)"# : #"(?m:^)"#
+        if raw.contains("<"), let tag = raw.range(of: start + #"[ \t]*</?(?:[\w:.-]*|[A-Za-z]+[_-][\w-]*[ \t][^<>\r\n]*)>?[ \t]*\z"#,
+                                                 options: .regularExpression) { return tag }
+        if raw.contains("/"), let tail = raw.range(of: start + #"[ \t]*/\w*>?\z"#, options: .regularExpression) {
+            let fragment = String(raw[tail].drop(while: \.isWhitespace))
+            if bareClosers.contains(where: { $0.hasPrefix(fragment) }) { return tail }
+        }
+        guard raw.contains("=") else { return nil }
         return raw.range(of: start + "[ \t]*" + callAttributeHead + #"[^\r\n]*\z"#, options: [.regularExpression, .caseInsensitive])
     }
 
@@ -212,6 +234,7 @@ package enum ToolCallParser {
     }
 
     private static func unquotedProtocolText(_ raw: String, excluding quoted: [NSRange]) -> String {
+        guard !quoted.isEmpty else { return raw }
         let text = NSMutableString(string: raw)
         for range in quoted {
             let masked = text.substring(with: range).utf16.map { unit in unit == 10 || unit == 13 ? unit : UInt16(0xFFFC) }
@@ -278,6 +301,7 @@ package enum ToolCallParser {
     }
 
     private static func blankingArguments(_ text: String) -> String {
+        guard text.utf8.contains(UInt8(ascii: "<")) else { return text }
         let result = NSMutableString(string: text)
         for (_, call) in framedMarkers(in: text) where call.body.contains("<")
             && markerObject(call.body.trimmingCharacters(in: .whitespacesAndNewlines)) != nil {
@@ -288,6 +312,8 @@ package enum ToolCallParser {
     private static let parameterRegex = try! NSRegularExpression(pattern: #"<parameter\s+name="([^"]+)"\s*>([\s\S]*?)</parameter>"#)
 
     package static func stripProtocolDebris(_ raw: String, lineHasProse: Bool = false) -> String {
+        let needed = protocolDebrisBytes
+        guard raw.utf8.contains(where: { needed[Int($0)] }) else { return raw }
         if lineHasProse { return String(stripProtocolDebris("x" + raw).dropFirst()) }
         let ns = raw as NSString
         let framed = framedMarkers(in: raw).filter { $0.call.end > NSMaxRange($0.match.range) }
@@ -305,7 +331,7 @@ package enum ToolCallParser {
 
     private static let strippingDebrisRegex = try! NSRegularExpression(
         pattern: #"(?is)(```.*?```|~~~.*?~~~|(?<!`)(`+)(?!`).*?(?<!`)\2(?!`)|<tool_use\b[^<>]*>.*?</tool_use>"#
-            + #"|<invoke\b[^<>]*>\s*\{.*?</(?:tool_use|invoke)>|<invoke\b[^<>]*>.*?</invoke>)|(?:"# + protocolDebrisPattern + ")")
+            + #"|<invoke\b[^<>]*>\s*\{.*?</(?:tool_use|invoke)>|<invoke\b[^<>]*>.*?</invoke>)|(?:"# + protocolDebris.map(\.pattern).joined(separator: "|") + ")")
 
     private static func strippingDebris(_ raw: String) -> String {
         return strippingDebrisRegex.stringByReplacingMatches(
@@ -323,6 +349,18 @@ package enum ToolCallParser {
               case .closed(let end, _)? = JSONByteScanner.objectRead(text[open...], closers: []),
               regexMatches(textCallTail, in: (String(text[open...]) as NSString).substring(from: end)) else { return nil }
         return (head as NSString).substring(with: match.range(at: 1))
+    }
+
+    package static func mayBecomeTextCall(_ text: String) -> Bool {
+        let open = text.firstIndex(of: "{"), head = String(text[..<(open ?? text.endIndex)])
+        if open == nil, head.allSatisfy({ $0.isWhitespace || "`*~([\"'".contains($0) }) { return true }
+        guard let match = textCallHead.firstMatch(in: head, range: NSRange(head.startIndex..., in: head)) else { return false }
+        let name = (head as NSString).substring(with: match.range(at: 1))
+        let isWhole = open != nil || NSMaxRange(match.range(at: 1)) < head.utf16.count
+        guard name.first?.isLowercase == true, !isWhole || name == "app" || name.contains(".") else { return false }
+        guard let open else { return true }
+        guard case .closed(let end, _)? = JSONByteScanner.objectRead(text[open...], closers: []) else { return true }
+        return regexMatches(textCallTail, in: (String(text[open...]) as NSString).substring(from: end))
     }
 
     package static func formattedToolCallViolation(
@@ -373,6 +411,7 @@ package enum ToolCallParser {
         return nil
     }
 
+    package static let toolWrappers = ["```", "~~~", "**", "__", "`"]
     package static let protocolMarkerStarts = [
         "<tool", "tool_use", "ool_use",
         "**tool call", "__tool call", "tool call:",
@@ -380,6 +419,21 @@ package enum ToolCallParser {
         "_tool_use", "_fn_placeholder", "_call_placeholder", "<reasoning_effort", "<parse", "</parse",
         "<function_result", "</function_result", "</tool_result", "<result", "</result",
     ]
+
+    private static let wholeNameStarts: Set<String> = ["<parameter", "</parameter", "<invoke", "<function_calls"]
+
+    private static let jsonMarkerOpeningRegex: NSRegularExpression = {
+        let anywhere = protocolMarkerStarts.filter { $0.hasPrefix("<") }
+            .map { String($0.dropFirst()) + (wholeNameStarts.contains($0) ? #"(?=[\s/>=\\]|\z)"# : "") }.joined(separator: "|")
+        return try! NSRegularExpression(
+            pattern: #"(?i)((?:^|"|\\[nr])(?:[ \t]|\\t)*)<(?="# + lineOpening + ")|<(?=" + anywhere + ")")
+    }()
+
+    package static func escapingMarkers(inJSON text: String) -> String {
+        guard text.contains("<") else { return text }
+        return jsonMarkerOpeningRegex.stringByReplacingMatches(
+            in: text, range: NSRange(text.startIndex..., in: text), withTemplate: #"$1\\u003c"#)
+    }
 
     private static let openMarkerRegex = try! NSRegularExpression(pattern: #"<(?:tool_use|invoke)\b[^>]*\bname="([^"]+)"[^>]*>"#)
 
@@ -446,7 +500,7 @@ package enum ToolCallParser {
     private static func protocolMarkerRange(
         _ marker: String, in raw: String, options: String.CompareOptions = .caseInsensitive
     ) -> Range<String.Index>? {
-        if ["<parameter", "</parameter", "<invoke", "<function_calls"].contains(marker) {
+        if wholeNameStarts.contains(marker) {
             let start = options.contains(.anchored) ? #"\A"# : ""
             return raw.range(of: start + marker + callTagEnd, options: [.caseInsensitive, .regularExpression])
         }
@@ -464,7 +518,7 @@ package enum ToolCallParser {
         if let region = raw.range(of: regionStartRegex.pattern, options: .regularExpression) { candidates.append(region) }
         if let tool = raw.range(of: "<tool", options: [.caseInsensitive]) {
             let prefix = raw[..<tool.lowerBound]
-            for wrapper in ["```", "~~~", "**", "__", "`"] {
+            for wrapper in toolWrappers {
                 if let start = prefix.range(of: wrapper, options: .backwards) {
                     candidates.append(start)
                 }

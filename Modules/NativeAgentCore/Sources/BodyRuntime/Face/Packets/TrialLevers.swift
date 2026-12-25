@@ -28,7 +28,7 @@ public enum TrialLevers {
         try snapshot(dataRoot: dataRoot).reading
     }
 
-    public static func rows(_ lines: [Line], now: Date) -> [PartFace.Row] {
+    public static func rows(_ lines: [Line], now: Date, expires: (Date) -> Void = { _ in }) -> [PartFace.Row] {
         lines.compactMap { trial -> PartFace.Row? in
             let part = trial.part == "turn" ? "how I take my turns" : trial.part
             let record: AbilityStore.TrialRecord
@@ -47,9 +47,9 @@ public enum TrialLevers {
                     detail: shownDetail, value: "On trial", at: record.opening?.date.formatted(.iso8601), tone: .attention,
                     actions: [.init(id: "set_aside", label: "Set aside", role: .destructive, call: aside)])
             }
-            guard now.timeIntervalSince(closed.at) < Self.shown, closed.verdict != .superseded else {
-                return nil
-            }
+            let expiry = closed.at.addingTimeInterval(Self.shown)
+            guard expiry > now, closed.verdict != .superseded else { return nil }
+            expires(expiry)
             let kept = closed.verdict == .kept
             let value = kept ? "Kept" : closed.by == "person" ? "You set it aside" : closed.by == "agent" ? "I set it aside" : "Set aside"
             return PartFace.Row(id: "trial:" + trial.part, title: (kept ? "Kept the change to " : "Set aside the change to ") + part,
@@ -58,10 +58,10 @@ public enum TrialLevers {
         }
     }
 
-    public static func section(_ read: Result<[Line], Error>, now: Date) -> PartFace.Section? {
+    public static func section(_ read: Result<[Line], Error>, now: Date, expires: (Date) -> Void = { _ in }) -> PartFace.Section? {
         let rows: [PartFace.Row]
         switch read {
-        case .success(let lines): rows = Self.rows(lines, now: now)
+        case .success(let lines): rows = Self.rows(lines, now: now, expires: expires)
         case .failure(let error):
             rows = [.init(id: "trials:failed", title: "Trials unavailable", detail: "The trial record did not read: "
                 + ContextSecretContentPolicy.redactedFragment(error.localizedDescription),

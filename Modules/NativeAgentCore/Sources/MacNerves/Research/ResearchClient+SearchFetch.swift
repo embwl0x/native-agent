@@ -50,6 +50,9 @@ extension ResearchClient {
             throw ResearchClientError.transportFailure(error, url: url)
         }
         try Task.checkCancellation()
+        if response.status == 206 {
+            throw ResearchClientError.malformedResponse("SearXNG returned only part of its response (HTTP 206)")
+        }
         if !(200...299).contains(response.status) {
             throw ResearchClientError.httpStatus(response.status)
         }
@@ -60,7 +63,7 @@ extension ResearchClient {
     }
 
 
-    public func fetchURL(_ url: String) async throws -> ResearchFetchRecord {
+    public func fetchURL(_ url: String, turn: Turn) async throws -> ResearchFetchRecord {
         try Task.checkCancellation()
         guard let parsed = URL(string: url),
               let scheme = parsed.scheme?.lowercased(),
@@ -69,16 +72,11 @@ extension ResearchClient {
         }
         let publicOrigin = try await BoundedResearchDownload.resolving { try BoundedResearchDownload.publicAddress(parsed) }
         func get(_ asked: URL) async throws -> ResearchHTTPResponse {
-            var target = asked
-            if target.scheme?.lowercased() == "http", var parts = URLComponents(url: target, resolvingAgainstBaseURL: false) {
-                parts.scheme = "https"
-                if parts.port == 80 { parts.port = nil }
-                target = parts.url ?? target
-            }
+            let target = try BoundedResearchDownload.fetchAddress(asked)
             let response: ResearchHTTPResponse
             do {
-                response = try await http.getBounded(url: target, timeout: 30, maxBytes: 1_000_000,
-                                                     pdfMaxBytes: MacDocumentRead.maxFileBytes, publicOrigin: publicOrigin)
+                response = try await http.getBounded(url: target, timeout: 30, maxBytes: MacDocumentRead.maxFileBytes,
+                                                     publicOrigin: publicOrigin, resourceTimeout: .infinity)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -95,33 +93,35 @@ extension ResearchClient {
             response.contentType?.split(separator: ";").first?
                 .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
         }
+        func read(_ response: ResearchHTTPResponse, base: URL) throws
+            -> (pdf: Bool, supported: Bool, decoding: ResearchTextDecoding, html: ResearchHTMLExtraction.Evidence?) {
+            let mime = mimeOf(response)
+            let pdf = mime == "application/pdf" || response.body.starts(with: Data("%PDF-".utf8))
+            let supported = mime.isEmpty || mime.hasPrefix("text/") || mime == "application/json"
+                || mime.hasSuffix("+json") || mime == "application/xml" || mime.hasSuffix("+xml")
+            let decoding = supported && !pdf
+                ? ResearchTextDecoding.decode(response.body, contentType: response.contentType, mime: mime, truncated: response.partial)
+                : ResearchTextDecoding(text: nil, declaredCharset: nil, encoding: nil, source: "not_applicable", discardedTerminalBytes: 0, error: nil)
+            try Task.checkCancellation()
+            let html = mime.contains("html") ? try decoding.text.map { try ResearchHTMLExtraction($0, base: base).extract() } : nil
+            return (pdf, supported, decoding, html)
+        }
         var response = try await get(parsed)
         var finalURL = response.finalURL
-        if mimeOf(response).contains("html"),
-           let next = try Self.metaRefreshTarget(String(decoding: response.body, as: UTF8.self), base: finalURL ?? parsed),
-           next.absoluteString != (finalURL ?? parsed).absoluteString {
+        var document = try read(response, base: finalURL ?? parsed)
+        if !response.partial, let next = document.html?.refresh, next.absoluteString != (finalURL ?? parsed).absoluteString {
             try await BoundedResearchDownload.resolving { try BoundedResearchDownload.checkRedirect(next, publicOrigin: publicOrigin) }
             response = try await get(next)
             finalURL = response.finalURL ?? next
+            document = try read(response, base: finalURL ?? next)
         }
-        let looksLikePDF = mimeOf(response) == "application/pdf" || response.body.starts(with: Data("%PDF-".utf8))
-        let byteLimit = looksLikePDF ? MacDocumentRead.maxFileBytes : 1_000_000
-        let mime = mimeOf(response)
-        let supported = mime.isEmpty || mime.hasPrefix("text/") || mime == "application/json"
-            || mime.hasSuffix("+json") || mime == "application/xml" || mime.hasSuffix("+xml")
-            || mime == "application/xhtml+xml"
-        let decoding = supported && !looksLikePDF
-            ? ResearchTextDecoding.decode(response.body, contentType: response.contentType, mime: mime, truncated: response.truncated)
-            : ResearchTextDecoding(text: nil, declaredCharset: nil, encoding: nil, source: "not_applicable", discardedTerminalBytes: 0, error: nil)
-        try Task.checkCancellation()
-        let html = mime.contains("html")
-        var htmlEvidence: ResearchHTMLExtraction.Evidence?
+        let (looksLikePDF, supported, decoding, htmlEvidence) = document
         var pdfPages: Int?
         var textTruncated = false
         var extracted = false
         let status: String
         let text: String
-        if looksLikePDF, response.truncated {
+        if looksLikePDF, response.partial {
             status = response.observedBytes > response.body.count ? MacDocumentRead.ExtractionFailure.fileTooLarge.rawValue : "transfer_interrupted"
             text = ""
         } else if looksLikePDF {
@@ -137,17 +137,13 @@ extension ResearchClient {
             status = "unsupported_content_type"; text = ""
         } else if let decoded = decoding.text {
             extracted = true
-            if html {
-                let evidence = try ResearchHTMLExtraction.extract(decoded, base: finalURL ?? parsed, decode: Self.decodeHTMLEntities)
-                htmlEvidence = evidence
-                text = evidence.text
-            } else { text = decoded }
-            status = text.isEmpty ? "empty_text" : (html ? "html_text" : "plain_text")
+            text = htmlEvidence?.text ?? decoded
+            status = text.isEmpty ? "empty_text" : (htmlEvidence == nil ? "plain_text" : "html_text")
         } else {
             status = "unsupported_text_encoding"; text = ""
         }
         try Task.checkCancellation()
-        let thinPage = extracted && (response.status == 203
+        let thinPage = !response.partial && extracted && (response.status == 203
             || (htmlEvidence.map { evidence in
                 evidence.bodyCharacters == 0
                     || (evidence.bodyCharacters < 400 && evidence.scripts > 0)
@@ -155,15 +151,14 @@ extension ResearchClient {
                         && evidence.bodyCharacters * 50 < response.body.count)
                     || evidence.requiresJavaScript
             } ?? false))
-        let complete = !response.truncated && extracted && !thinPage && !textTruncated
-        let hint: JSONValue = thinPage ? .string("""
-            The fetched text is thin or requires JavaScript; it does not establish the rendered page's content. web.read selects Chrome's rendered reader \
-            in a new NativeAgent background tab. Chrome supplies top-level text only when it has more readable content; otherwise the HTTP text stays at \
-            the top with the browser result and cause attached. This HTTP extraction is retained separately in either case.
-            """) : .null
+        let complete = !response.partial && extracted && !thinPage && !textTruncated
+        let hint: JSONValue = thinPage ? .string("Thin HTTP text. Only a URL read also asks Chrome.") : .null
         var verdict: [String: JSONValue] = ["status": .string(extracted ? (complete ? "completed" : (text.isEmpty ? "failed" : "partial")) : "failed")]
         if !extracted { verdict["reason"] = .string(status) }
-        else if thinPage { verdict["reason"] = .string("thin_page"); verdict["hint"] = hint }
+        else if response.partial {
+            let interrupted = response.status == 206 ? "partial_response" : "transfer_interrupted"
+            verdict["reason"] = .string(response.observedBytes > response.body.count ? "body_byte_limit" : interrupted)
+        } else if thinPage { verdict["reason"] = .string("thin_page"); verdict["hint"] = hint }
         else if !complete && text.isEmpty { verdict["reason"] = .string("incomplete_empty_extraction") }
         let coverage: JSONValue = .object([
             "requested_url": .string(url),
@@ -172,9 +167,9 @@ extension ResearchClient {
             "http_status": .int(Int64(response.status)),
             "retained_body_bytes": .int(Int64(response.body.count)),
             "observed_body_bytes": .int(Int64(response.observedBytes)),
-            "body_byte_limit": .int(Int64(byteLimit)),
-            "body_truncated": .bool(response.truncated),
-            "response_complete": .bool(!response.truncated),
+            "body_byte_limit": .int(Int64(MacDocumentRead.maxFileBytes)),
+            "body_truncated": .bool(response.partial),
+            "response_complete": .bool(!response.partial),
             "extraction_status": .string(status),
             "declared_charset": decoding.declaredCharset.map(JSONValue.string) ?? .null,
             "decoded_encoding": decoding.encoding.map(JSONValue.string) ?? .null,
@@ -186,76 +181,40 @@ extension ResearchClient {
             "html_canvas_elements": .int(Int64(htmlEvidence?.canvases ?? 0)),
             "html_script_elements": .int(Int64(htmlEvidence?.scripts ?? 0)),
             "html_body_characters": htmlEvidence.map { .int(Int64($0.bodyCharacters)) } ?? .null,
+            "reading_order": htmlEvidence.map { evidence in
+                JSONValue.array(evidence.readingOrder.map { .object(["part": .string($0.part), "characters": .int(Int64($0.characters))]) })
+            } ?? .null,
             "pdf_pages": pdfPages.map { .int(Int64($0)) } ?? .null,
             "thin_page": .bool(thinPage),
             "hint": hint,
             "text_truncated": .bool(textTruncated),
             "complete": .bool(complete),
             "note": .string(extracted
-                ? """
-                    Text covers the retained response body, without a DOM node cutoff. HTML keeps paragraphs, list items, table rows and inline link targets; \
-                    scripts and page chrome are omitted. Result paging may expose sections: follow next_call (result.page with next_page), or sense_more \
-                    when a sense serves the page, to read on. Body truncation means the source was not fully read; a continuation cannot recover bytes beyond \
-                    the response bound.
-                    """
-                : "No readable text was extracted. Discover an appropriate reader for this content type or encoding; this is not an empty-page finding."),
+                ? "I omit scripts, navigation, footers and hidden HTML. Paging cannot recover a cut transfer."
+                : "I couldn’t extract text. The page may still have content. Check the content type and encoding."),
         ])
         let sourceID = UUID().uuidString.lowercased()
-        let receiptPath = receiptsDir.appendingPathComponent("source-\(sourceID).json")
+        let receiptPath = receiptURL(sourceID)
         let sourceReceipt: JSONValue = .object([
             "path": .string(receiptPath.path),
-            "purpose": .string("""
-                Source receipt: this read kept the extracted text and coverage here so you can inspect or cite what was actually read without fetching again.
-                """),
+            "purpose": .string("web.read takes source_id with find during the original turn."),
             "source_id": .string(sourceID),
-            "contents": .string("""
-                JSON with retained extracted text (if any) and coverage from this bounded read. Content beyond the response byte bound is not retained.
-                """),
-            "retention": .string("""
-                Limited local retention: newest \(Self.receiptRetentionLimit) mixed search/fetch receipts. May be pruned or removed; no fixed expiry is \
-                promised.
-                """),
+            "contents": .string("Retained text and coverage only. Unread content is unknown."),
+            "retention": .string("Newest \(Self.receiptRetentionLimit) search and fetch receipts. May be removed sooner."),
             "read_tool": .string("app"),
-            "read_args": .object([
-                "action": .string("files.read"),
-                "args": .object(["path": .string(receiptPath.path)]),
-            ]),
-            "access": .string("Normal file permissions apply. This locator does not grant access."),
+            "access": .string("I can use files.read with path under normal file permissions."),
         ])
         let record = ResearchFetchRecord(
             id: sourceID, url: url, text: text, createdAt: NativeTimestampFormat.fractionalUTCOffset(Date()), verdict: verdict,
             retentionDirectory: receiptsDir, coverage: coverage, sourceReceipt: sourceReceipt, title: htmlEvidence?.title
         )
         try Task.checkCancellation()
-        try await DurableFiles.writeJSON(record.toJSON(), to: receiptPath)
+        let data = try await DurableFiles.writeJSONReturningBytes(record.toJSON(), to: receiptPath)
+        turn.rememberWebReceipt(sourceID, bytes: data.count, digest: SHA256Hex.of(data))
         pruneReceiptsIfNeeded()
         return record
     }
 
-
-    static func metaRefreshTarget(_ document: String, base: URL) throws -> URL? {
-        try Task.checkCancellation()
-        if document.range(of: "refresh", options: .caseInsensitive) == nil,
-           document.range(of: "<!--", options: .literal) == nil,
-           document.range(of: "<script", options: .caseInsensitive) == nil,
-           document.range(of: "<style", options: .caseInsensitive) == nil { return nil }
-        var html = document.replacingOccurrences(of: #"<!--[\s\S]*?-->|<(script|style)\b[\s\S]*?</\1\s*>"#,
-                                                 with: "", options: [.regularExpression, .caseInsensitive])
-        if let end = html.range(of: #"</head\s*>|<body\b"#, options: [.regularExpression, .caseInsensitive]) {
-            html = String(html[..<end.lowerBound])
-        }
-        guard let tag = html.range(of: #"<meta\b[^>]*http-equiv\s*=\s*["']?refresh\b[^>]*>"#,
-                                   options: [.regularExpression, .caseInsensitive]),
-              let content = html[tag].range(of: #"content\s*=\s*("[^"]*"|'[^']*')"#,
-                                            options: [.regularExpression, .caseInsensitive]),
-              let marker = html[content].range(of: #"url\s*=\s*"#, options: [.regularExpression, .caseInsensitive])
-        else { return nil }
-        let raw = html[marker.upperBound..<html[content].index(before: content.upperBound)]
-            .trimmingCharacters(in: CharacterSet(charactersIn: "'\" ").union(.whitespacesAndNewlines))
-        guard !raw.isEmpty, let target = URL(string: try decodeHTMLEntities(raw), relativeTo: base)?.absoluteURL,
-              ["http", "https"].contains(target.scheme?.lowercased() ?? "") else { return nil }
-        return target
-    }
 
     private static let namedHTMLEntities: [String: String] = [
         "amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'",
@@ -285,48 +244,32 @@ extension ResearchClient {
 
     static func decodeHTMLEntities(_ s: String) throws -> String {
         try Task.checkCancellation()
-        guard s.contains("&") else { return s }
-        var out = ""
-        let chars = Array(s)
-        var i = 0
-        let n = chars.count
-        var nextCancellationCheck = 0
-        while i < n {
-            if i >= nextCancellationCheck {
-                try Task.checkCancellation()
-                nextCancellationCheck = i + min(1_024, n - i)
-            }
-            if chars[i] == "&" {
-                let end = i + min(33, n - i)
-                if let semi = chars[i..<end].firstIndex(of: ";") {
-                    let entity = String(chars[(i + 1)..<semi])
-                    if entity.hasPrefix("#") {
-                        let numStr = String(entity.dropFirst())
-                        var scalarValue: UInt32? = nil
-                        if numStr.hasPrefix("x") || numStr.hasPrefix("X") {
-                            scalarValue = UInt32(numStr.dropFirst(), radix: 16)
-                        } else {
-                            scalarValue = UInt32(numStr)
-                        }
-                        if let v = scalarValue, let scalar = Unicode.Scalar(v) {
-                            out.append(Character(scalar))
-                            i = semi + 1
-                            continue
-                        }
-                    } else if let repl = Self.namedHTMLEntities[entity] {
-                        out.append(repl)
-                        i = semi + 1
-                        continue
-                    }
+        let bytes = s.utf8
+        guard bytes.contains(38) else { return s }
+        var out = "", start = bytes.startIndex, i = start, steps = 0
+        while i < bytes.endIndex {
+            if steps.isMultiple(of: 8192) { try Task.checkCancellation() }
+            steps += 1
+            let next = bytes.index(after: i)
+            if bytes[i] == 38, let semi = bytes[next...].prefix(32).firstIndex(of: 59) {
+                let entity = String(decoding: bytes[next..<semi], as: UTF8.self)
+                let replacement: String?
+                if entity.hasPrefix("#") {
+                    let hex = entity.hasPrefix("#x") || entity.hasPrefix("#X")
+                    let number = UInt32(entity.dropFirst(hex ? 2 : 1), radix: hex ? 16 : 10)
+                    replacement = number.flatMap { Unicode.Scalar($0) }.map { String($0) }
+                } else { replacement = namedHTMLEntities[entity] }
+                if let replacement {
+                    out += String(decoding: bytes[start..<i], as: UTF8.self)
+                    out += replacement
+                    i = bytes.index(after: semi)
+                    start = i
+                    continue
                 }
-                out.append("&")
-                i += 1
-            } else {
-                out.append(chars[i])
-                i += 1
             }
+            i = next
         }
+        out += String(decoding: bytes[start...], as: UTF8.self)
         return out
     }
-
 }

@@ -18,7 +18,7 @@ public actor AdaptiveMemoryPromoter {
     var inFlightMoments: Set<String> = []
     var recordedMoments: [String: String] = [:]
     private var owedRecordings: [UUID: Task<String?, Never>] = [:]
-    var recoveries: [String: RecoveryCheckpoint] = [:]
+    var recoveries: [String: (value: RecoveryCheckpoint, route: String?)] = [:]
     var pendingLiveObservations = 0
     var observationTail: Task<AdaptiveMemoryObservation, Never>?
     var liveOperations: [UUID: Task<AdaptiveMemoryObservation, Never>] = [:]
@@ -103,37 +103,39 @@ public actor AdaptiveMemoryPromoter {
         surface: String = "chat",
         standingAgentName: String? = nil,
         repliedAt: Date? = nil,
+        recalled: ShownRecall? = nil,
         turn: Turn
     ) async -> String? {
         guard let door else { return nil }
         let origin = turn.afterTurnOrigin
         let steer = PeerDataTaint.carried(turn: turn, surface: surface)
-        let momentTurn = CognitiveMomentTurn(
+        var momentTurn = CognitiveMomentTurn(
             sessionId: sessionId, surface: surface, user: userMessage,
             asked: origin?.userMessage ?? userMessage, assistant: assistantMessage,
             turnId: turn.id, runId: turn.run, messageId: origin?.messageId,
             occurredAt: origin?.occurredAt, repliedAt: repliedAt, took: origin?.took, standingAgentName: standingAgentName,
             envelope: TurnEnvelope.current(turn: turn, surface: surface).persistedMetadata(),
             elevatedSources: steer.elevated, originPrincipal: turn.originPrincipal,
-            userSpeakerAttested: Self.attestedUserSpeaker(turn, standingAgent: standingAgentName, surface: surface) ? true : nil,
-            attribution: origin?.attribution ?? turn.messageAttribution,
+            attribution: origin.map(\.attribution) ?? turn.messageAttribution,
             carriedSources: steer.sources, careWakes: origin?.careWakes, fileAccessCeiling: turn.fileAccessCeiling)
-        let attestedPerson = momentTurn.userSpeakerAttested == true && turn.envelope?.surface.trimmedNonEmpty != nil
+        momentTurn.recalled = recalled
+        momentTurn.ownWork = turn.ownWork
+        let owedTurn = momentTurn
         let recordingID = UUID()
         let turnID = turn.id
         let recording = Task<String?, Never> {
             defer { owedRecordings[recordingID] = nil }
-            let careWake = momentTurn.isCareWake
+            let careWake = owedTurn.isCareWake
             let ownWork: Bool
-            if !careWake, momentTurn.messageId?.isEmpty == false, !attestedPerson, !Self.personSpoke(momentTurn) {
+            if !careWake, owedTurn.messageId?.isEmpty == false, !Self.personSpoke(owedTurn) {
                 ownWork = await conversationKind(sessionId)?.isOwnWork == true
             } else {
                 ownWork = false
             }
-            let whole = Self.wholeMoment(careWake: careWake, ownWork: ownWork, messageID: momentTurn.messageId)
+            let whole = Self.wholeMoment(careWake: careWake, ownWork: ownWork, messageID: owedTurn.messageId)
             guard let share = await self.share(whole: whole,
-                                               settles: { await self.actedWhileOpen(momentTurn, dataRoot: door.dataRoot) != false }) else { return nil }
-            var recorded = momentTurn
+                                               settles: { await self.actedWhileOpen(owedTurn, dataRoot: door.dataRoot) != false }) else { return nil }
+            var recorded = owedTurn
             if share == .settlement { recorded.settlesOnly = true }
             let kept = recorded
             let id = await settle { await door.recordOwed(kept) }
@@ -177,20 +179,7 @@ public actor AdaptiveMemoryPromoter {
         self.door = door
         heldDrainIsIdle = isIdle
         finishInterpretation = finish
-    }
-
-    public func relevantRecallIDs(query: String, candidates: [MemoryManagerExistingMemory], generation: String? = nil,
-        topK: Int? = nil, turn: Turn? = nil) async throws -> Set<String> {
-        guard let memoryManager else {
-            throw MemoryV2Error.underlying("Recall relevance is unavailable. Configure the selected memory model in Settings, then retry this query.")
-        }
-        switch await memoryManager.relevantRecallIDs(query: query, candidates: candidates, generation: generation, topK: topK, turn: turn) {
-        case .success(let ids): return ids
-        case .failure(let failure):
-            throw MemoryV2Error.underlying("""
-                Recall relevance could not be checked (\(failure.reason.rawValue)). \(failure.recovery) Nothing was returned as a memory answer.
-                """)
-        }
+        Fault.moved(.mind)
     }
 
     func conversationKind(_ sessionID: String) async -> ChatThreadKind? {
@@ -229,19 +218,15 @@ public actor AdaptiveMemoryPromoter {
             && MemoryDataProvenance.author(surface: surface, peer: false) == "user"
     }
 
-    private static func attestedUserSpeaker(_ turn: Turn, standingAgent: String?, surface: String) -> Bool {
-        guard let envelope = turn.envelope,
-              personSpoke(principal: turn.originPrincipal, standingAgent: standingAgent, envelope: envelope, surface: surface) else { return false }
-        let source = ConversationSurfaceProfile(envelope.surface)
-        let destination = ConversationSurfaceProfile(surface)
-        if source.isIOSRemote && destination.isIOSRemote { return envelope.commandSignatureVerified == true }
-        return !source.isRemote && !destination.isRemote && envelope.declaredRemote == false
-            && envelope.workIdentity?.hasPrefix("mac_ui:") == true
-    }
-
-    static func peerSpeaker(_ standingAgent: String?, _ words: String, envelope: TurnEnvelope?, userAttested: Bool) -> String? {
-        if standingAgent == nil && userAttested { return nil }
-        return standingAgent ?? envelope?.otherSender ?? bridgeSender(words)
+    static func otherSpeaker(_ attribution: MessageAttribution?, standing: String?, envelope: TurnEnvelope?,
+                             surface: String, words: String, attested: Bool) -> String? {
+        if let attribution { return attribution.speaker == .owner ? nil : attribution.speakerKey }
+        if let standing { return standing }
+        guard !attested else { return nil }
+        if let sender = envelope?.otherSender { return sender }
+        guard PeerTurnEffectPolicy.isPeerBridge(surface: surface) || PeerTurnEffectPolicy.isPeerBridge(surface: envelope?.surface ?? "")
+            || envelope?.agent == "peer" else { return nil }
+        return bridgeSender(words)
     }
 
     static func reflectionClass(surface: String, session: String?, principal: String?, whole: Bool, peer: Bool, reply: String) -> String {
@@ -288,11 +273,12 @@ public actor AdaptiveMemoryPromoter {
         do {
             let kind = try SessionConversation.checkedKind(session, dataRoot: door.dataRoot, includingArchived: true)
             let mind = session == Happening.stream
-            let personSpoke = Self.personSpoke(principal: turn.originPrincipal, standingAgent: standingAgent, envelope: turn.envelope, surface: surface)
+            let attribution = turn.afterTurnOrigin?.attribution ?? turn.messageAttribution
+            let personSpoke = attribution.map { $0.speaker == .owner } ?? Self.personSpoke(principal: turn.originPrincipal, standingAgent: standingAgent, envelope: turn.envelope, surface: surface)
             let whole = Self.wholeMoment(careWake: mind && !turn.careWakes.isEmpty && !reply.isEmpty,
                                          ownWork: kind?.isOwnWork == true && !personSpoke, messageID: turn.afterTurnOrigin?.messageId)
-            let peer = Self.peerSpeaker(standingAgent, user, envelope: turn.envelope,
-                userAttested: Self.attestedUserSpeaker(turn, standingAgent: standingAgent, surface: surface)) != nil
+            let peer = Self.otherSpeaker(attribution, standing: standingAgent, envelope: turn.envelope, surface: surface,
+                                         words: user, attested: false) != nil
             let subject = Self.reflectionClass(surface: surface, session: session, principal: turn.originPrincipal, whole: whole, peer: peer, reply: reply)
             let reading = try await Self.emptyRoundReading(dataRoot: door.dataRoot, kind: "reflection", subject: subject,
                 cMiss: 4, maySkip: kind != nil && (!whole || (routine && subject.hasPrefix("self:"))))
@@ -309,21 +295,14 @@ public actor AdaptiveMemoryPromoter {
     func unavailablePromotionPolicy(_ error: Error, surface: String, momentID: String, basis: OwedBasis?) async -> AdaptiveMemoryObservation {
         let cause = error.localizedDescription
         if !Self.isCancellation(error) { await waitForChange(momentID, since: basis, cause: .trust, words: cause) }
-        await RepairOwed.owe(door?.dataRoot ?? PersistenceCore.defaultDataRoot(),
-            id: "trust-policy:adaptive-promotion", kind: .run,
-            operation: "memory.promotion.authority", owner: "Trust policy", words: cause,
-            nextCall: ToolFailureError.call("app", ["action": .string("doctor.run")])).value
+        nativeLog("memory: whether I may keep new facts could not be read: %@", cause)
         return AdaptiveMemoryObservation(proposals: [], extraction: .init(candidates: [], semanticStatus: .failed,
             failure: AfterTurnMemoryFailure(reason: .trustUnavailable, recovery: cause, model: nil, surface: surface)))
     }
 
     func promotionPolicyEnabled() async throws -> Bool {
         guard let adaptivePromotionEnabled else { return true }
-        let enabled = try adaptivePromotionEnabled()
-        let root = door?.dataRoot ?? PersistenceCore.defaultDataRoot()
-        await RepairOwed.settle(root, operation: "memory.promotion.authority",
-            evidence: .init(source: "trust", id: TrustCenter.policyURL(dataRoot: root).path)).value
-        return enabled
+        return try adaptivePromotionEnabled()
     }
 
     static let momentOperationKey = "moment_op"
@@ -340,14 +319,24 @@ public actor AdaptiveMemoryPromoter {
 
     static func whyInterpretation(turn: String, session: String, surface: String,
                                   route: TurnEnvelope.DeliveryRoute?, outcome: String, heldTurn: Turn?, careFaults: [String]? = nil,
-                                  meaning: JSONValue? = nil, owedParts: [AfterTurnPart] = []) {
+                                  decided: AfterTurnInterpretation? = nil, owedParts: [AfterTurnPart: String] = [:], recalled: RecalledUse? = nil) {
         var fields: [String: JSONValue] = ["lane": .string("interpretation"), "outcome": .string(outcome)]
-        if let decided = meaning.flatMap(decodedMeaning) {
+        if let decided {
             fields["decided"] = .object(["memories": .int(Int64(decided.memories?.count ?? 0)), "cares": .int(Int64(decided.cares?.count ?? 0)),
                 "promises": .int(Int64(decided.promises?.count ?? 0)), "settled": .int(Int64(decided.settled?.count ?? 0))])
         }
         if let careFaults, !careFaults.isEmpty { fields["careFaults"] = .array(careFaults.map(JSONValue.string)) }
-        if !owedParts.isEmpty { fields["owedParts"] = .array(owedParts.map { .string($0.rawValue) }) }
+        if !owedParts.isEmpty {
+            fields["owedParts"] = .object(Dictionary(uniqueKeysWithValues: owedParts.map { ($0.key.rawValue, .string($0.value)) }))
+        }
+        if let recalled {
+            func sources(_ memories: [RecalledMemory]) -> JSONValue {
+                .array(memories.map { .object(["atom": .string(String($0.id.rawValue.prefix(16))), "source": .string($0.source)]) })
+            }
+            fields["leaned"] = sources(recalled.leaned)
+            fields["unused"] = sources(recalled.unused)
+            fields["lateUse"] = .int(Int64(recalled.leaned.filter { $0.opened == true }.count))
+        }
         TurnTraceBus.fire(TurnTraceEvent(turnId: turn, kind: "mind.why", sessionId: session, surface: surface,
             destinationId: route?.destinationId, threadId: route?.threadId, payload: .object(fields), turn: heldTurn))
     }

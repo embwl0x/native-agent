@@ -1,23 +1,28 @@
 import Foundation
 import NativeAgentShared
-// Blueprint: | `iCloudBridge+Sending.swift` | Signed send and unresolved delivery tracking |
+// Blueprint: | `iCloudBridge+Sending.swift` | Signing what this phone sends: the user's words go into the conversation itself, everything else as a letter |
 
 extension iCloudBridge {
     func sendChatMessage(
         id: String = UUID().uuidString,
         text: String,
+        handed: String? = nil,
         sessionID: String? = nil,
         correlationID: String? = nil,
         metadata: [String: String]? = nil,
         attachments: [MultimodalAttachment] = [],
         preparedMessage: BridgeMessage? = nil,
         expectedPairing: String? = nil,
+        during: ZoneMessage.During = .waits,
+        pressed: Date = Date(),
+        progress: (@Sendable (Double) -> Void)? = nil,
         onPrepared: ((BridgeMessage) async throws -> Void)? = nil
     ) async throws -> BridgeMessage {
         let unsigned = BridgeMessage.make(
             id: id,
             sender: "ios",
             text: text,
+            handed: handed,
             sessionID: sessionID,
             correlationID: correlationID,
             metadata: metadata,
@@ -34,48 +39,45 @@ extension iCloudBridge {
         }
         let generation = setupGeneration
         let msg = try await Task.detached(priority: .userInitiated) {
-        if let preparedMessage {
-            if preparedMessage.verifySignature(secret: secret) {
-                return preparedMessage
+            guard let preparedMessage else { return try unsigned.signed(with: secret) }
+            guard preparedMessage.verifySignature(secret: secret) else {
+                throw SyncError.sendFailed("The retained message does not verify for this pairing. Submit a new message to send it here.")
             }
-            throw SyncError.sendFailed("The retained message does not verify for this pairing. Submit a new message to send it here.")
-        } else {
-            return try unsigned.signed(with: secret)
-        }
+            guard preparedMessage.sessionID == nil, let sessionID else { return preparedMessage }
+            return try BridgeMessage.make(
+                id: preparedMessage.id, sender: "ios", text: preparedMessage.text, handed: preparedMessage.handed, sessionID: sessionID,
+                correlationID: preparedMessage.correlationID, metadata: preparedMessage.metadata,
+                attachments: preparedMessage.attachments).signed(with: secret)
         }.value
-        guard generation == setupGeneration, secret == pairingStore?.iCloudPairingSecret else {
-            throw BridgeError.missingPairingSecret
-        }
+        try holdsConnection(generation, secret: secret)
         try await onPrepared?(msg)
-        guard generation == setupGeneration, secret == pairingStore?.iCloudPairingSecret else {
-            throw BridgeError.missingPairingSecret
-        }
+        try holdsConnection(generation, secret: secret)
 
-        if let ck = deviceTransport {
-            deliveryPairingDidChange()
-            guard deliveryPairingMatches(secret) else {
-                throw SyncError.persistence("Pending Mac deliveries could not be restored for this pairing.")
+        do {
+            if msg.metadata?["kind"] == nil {
+                try await PhoneHand.shared.say(msg, during: during, pressed: pressed, progress: progress)
+            } else {
+                try await PhoneHand.shared.carry(msg)
             }
-            let recordName = msg.metadata?[NAChatMessageCodec.recordIDMetadataKey] ?? msg.id
-            unacceptedDeliveries[recordName] = msg.metadata?["actionId"] ?? msg.id
-            persistUnacceptedDeliveries()
-            do {
-                try await ck.send(msg)
-            } catch {
-                if !(error is DeviceSyncSendOutcomeUnknown) {
-                    unacceptedDeliveries.removeValue(forKey: recordName)
-                    persistUnacceptedDeliveries()
-                }
-                if case .account(let failure) = error as? DeviceSyncError { recordAccountFailure(failure) }
-                throw error
-            }
-            lastSyncAt = Date()
-            syncStatus = "Sending via CloudKit"
-            onTransportSucceeded?()
-            return msg
+        } catch {
+            if case .account(let failure) = error as? DeviceSyncError { recordAccountFailure(failure) }
+            throw error
         }
+        syncDidSucceed()
+        onTransportSucceeded?()
+        return msg
+    }
 
-        throw BridgeError.containerUnavailable
+    private func holdsConnection(_ generation: Int, secret: Data) throws {
+        guard secret == pairingStore?.iCloudPairingSecret else { throw BridgeError.missingPairingSecret }
+        guard generation == setupGeneration else {
+            throw DeviceSyncError.transient(message: "The connection restarted before this was sent.")
+        }
+    }
+
+    func tellKnown(_ words: [KnownWord], pairing: String?) async {
+        do { _ = try await sendChatMessage(text: KnownWord.letter(words), metadata: ["kind": KnownWord.messageKind], expectedPairing: pairing) }
+        catch { NSLog("[iCloudBridge] the Mac was not told what was opened here: %@", error.localizedDescription) }
     }
 
     func sendActionEnvelope(_ data: Data, actionID: String) async throws {

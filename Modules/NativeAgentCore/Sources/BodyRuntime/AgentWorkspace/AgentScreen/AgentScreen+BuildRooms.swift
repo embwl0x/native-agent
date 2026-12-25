@@ -62,7 +62,7 @@ extension AgentScreen {
                 switch value {
                 case .string(let text)?: return text
                 case .int(let n)?: return String(n)
-                case .double(let n)?: return String(Int(n))
+                case .double(let n)?: return Int(exactly: n.rounded(.towardZero)).map(String.init) ?? String(n)
                 case .bool(let b)?: return b ? "yes" : "no"
                 default: return nil
                 }
@@ -81,7 +81,7 @@ extension AgentScreen {
             case "activity_query":
                 var seconds: [String: Double] = [:]
                 for app in JSONValue.objectArray(object["top_apps"]) {
-                    if case .double(let s)? = app["seconds"], let name = text(app["app_name"]) { seconds[name, default: 0] += s }
+                    if let s = app["seconds"]?.doubleValue, let name = text(app["app_name"]) { seconds[name, default: 0] += s }
                 }
                 let apps = seconds.sorted { $0.value > $1.value }
                 rows = apps.prefix(10).map { pad(clip($0.key, 28), 30) + age($0.value) }
@@ -106,8 +106,9 @@ extension AgentScreen {
             default:
                 guard let body else { break }
                 if tool == "recall_memory", input["memory_id"]?.stringValue != nil {
-                    let temporal = object["temporal"]?.objectValue
-                    rows = [text(object["temporal_note"]),
+                    let memory = object["memory"]?.objectValue
+                    let temporal = memory?["temporal"]?.objectValue
+                    rows = [text(memory?["temporal_note"]),
                             text(temporal?["valid_from"]).map { "Valid from " + $0 },
                             text(temporal?["valid_to"]).map { "Valid to " + $0 }].compactMap { $0 }.flatMap { wrap($0) }
                 }
@@ -130,6 +131,9 @@ extension AgentScreen {
                          text(coverage["content_type"]).map { "type      " + $0 },
                          text(coverage["http_status"]).map { "http      " + $0 }].compactMap { $0 }.flatMap { wrap($0) }
                 label = "SOURCE"
+            }
+            if tool == "read_page", object["used_browser"] == .bool(false), let note = text(object["reader_note"]) {
+                rows += wrap(note)
             }
             if tool == "recall_memory", let query = text(input["query"]) { header = ["MEMORY", clip(query, 48), "\(projection.items.count) found"] }
             var lines = textRoom(workspace: workspace, room, place: location, projection: projection, status: .string("ok"),
@@ -168,11 +172,12 @@ extension AgentScreen {
 
     static func wrap(_ line: String, width: Int = 110) -> [String] {
         var out: [String] = [], rest = Substring(UntrustedText.neutralized(line))
-        while rest.count > width {
+        while width > 0 {
             let window = rest.prefix(width)
-            let cut = window.lastIndex(of: " ").map { rest.index(after: $0) } ?? window.endIndex
+            guard window.endIndex != rest.endIndex else { break }
+            let cut = TextBoundary.words(window).endIndex
             out.append(String(rest[..<cut]).trimmingCharacters(in: .whitespaces))
-            rest = rest[cut...]
+            rest = rest[cut...].drop(while: \.isWhitespace)
         }
         out.append(String(rest))
         return out
@@ -183,7 +188,8 @@ extension AgentScreen {
         do {
             let root = NativeAgentWorkspaceRoot.resolve(dataRoot: dataRoot).standardizedFileURL
             let keys: [URLResourceKey] = [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isDirectoryKey]
-            var files: [(path: String, at: Date, size: Int)] = [], seen = 0, visited = 0
+            let resourceKeys = Set(keys)
+            var files: [(path: String, at: Date, size: Int)] = [], visited = 0
             var scanNote = "up to 3 folders deep"
             var failures: [String] = []
             if let walk = FileManager.default.enumerator(at: root, includingPropertiesForKeys: keys,
@@ -196,16 +202,15 @@ extension AgentScreen {
                     visited += 1
                     if visited > 20_000 { scanNote += " · 20,000-entry limit reached"; break }
                     let values: URLResourceValues
-                    do { values = try url.resourceValues(forKeys: Set(keys)) }
+                    do { values = try url.resourceValues(forKeys: resourceKeys) }
                     catch {
                         if failures.count < 3 { failures.append(url.path + ": " + error.localizedDescription) }
                         continue
                     }
                     if values.isDirectory == true { if walk.level >= 3 { walk.skipDescendants() }; continue }
                     guard values.isRegularFile == true else { continue }
-                    seen += 1
                     files.append((url.standardizedFileURL.path, values.contentModificationDate ?? .distantPast, values.fileSize ?? 0))
-                    if seen >= 4000 { scanNote += " · 4,000-file limit reached"; break }
+                    if files.count >= 4000 { scanNote += " · 4,000-file limit reached"; break }
                 }
             } else { failures.append(root.path + ": directory enumeration could not start") }
             if !failures.isEmpty {
@@ -215,9 +220,10 @@ extension AgentScreen {
                 }
             }
             let newest = files.sorted { $0.at > $1.at }
-            let recent = newest.filter { $0.size >= 256 }.prefix(8), tiny = newest.filter { $0.size < 256 }
+            lazy var paths = Set(files.map(\.path))
+            let recent = newest.lazy.filter { $0.size >= 256 }.prefix(8), tiny = newest.filter { $0.size < 256 }
             func row(_ book: inout NameBook, _ file: (path: String, at: Date, size: Int)) throws -> (name: String, shown: String) {
-                let n = try book.number("file", id: file.path) { Set(files.map(\.path)) }
+                let n = try book.number("file", id: file.path) { paths }
                 return ("files.\(n)", NativeAgentWorkspaceRoot.relativePath(file.path, under: root.path).flatMap { $0.isEmpty ? nil : $0 } ?? file.path)
             }
             let (rows, stubs): ([String], [String]) = try withNames(workspace: workspace, dataRoot) { book in
@@ -229,7 +235,7 @@ extension AgentScreen {
                     return pad(name, 10) + pad(size(file.size), 8) + clip(shown, 60)
                 } + (tiny.count > 3 ? ["+\(tiny.count - 3) more under 256 B"] : []))
             }
-            return screen(["FILES", clip(root.path, 60), "\(seen) files found in scan"],
+            return screen(["FILES", clip(root.path, 60), "\(files.count) files found in scan"],
                 [[scanNote], section("READ FAILURE", failures), section("RECENT", rows.isEmpty ? ["no files of 256 B or more found in this scan"] : rows),
                     section("TINY", stubs)],
                 verbs: [("files.N", "read it"), ("files.N.append", "add to its end (text)"), (#"app {action:"files.write", args:{path,content}}"#, "write a new file"),

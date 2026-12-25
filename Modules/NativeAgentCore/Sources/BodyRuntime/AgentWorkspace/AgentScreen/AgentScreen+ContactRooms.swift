@@ -23,9 +23,10 @@ extension AgentScreen {
             let slug = try withNames(workspace: workspace, dataRoot) { $0.slug(id: "bot:" + id.uuidString, name: bot.name) }
             let shelf = ShelfStore(dataRoot: dataRoot)
             let running = try BotRunQueue(dataRoot: dataRoot).activeOrQueuedIDs().contains(id)
-            let state = try helperState(bot, entry: shelf.latestEntries(botIDs: [id]).first, running: running, person: person, now: now)
             let cadence = bot.scheduleWords
             let entries = try (shelf.entriesByBot()[id] ?? []).sorted { $0.runAt > $1.runAt }
+            let standing = HelperStanding(entries, assignment: bot.briefVersion)
+            let state = helperState(bot, standing: standing, running: running, person: person, now: now)
             let records = try workspace.ports.conversations.records(dataRoot: dataRoot, locked: true)
                 .filter { $0.agent.caseInsensitiveCompare("bot:" + id.uuidString) == .orderedSame }
             var askedIDs: Set<String> = []
@@ -40,12 +41,13 @@ extension AgentScreen {
             }
             let marks: [ShelfRunHealth: String] = [.ok: "✓", .nothingNew: "○", .partial: "~", .failed: "✗"]
             func rows(_ list: [ShelfEntry], _ mark: (ShelfEntry) -> String, more: String) -> [String] {
-                list.prefix(4).map { pad(age(now.timeIntervalSince($0.runAt)), 7) + pad(mark($0), 3) + clip(sentence($0.headline), 78) }
+                list.prefix(4).map { pad(age(now.timeIntervalSince($0.runAt)), 7) + pad(mark($0), 3)
+                    + clip(($0.briefVersion == bot.briefVersion ? "" : "(earlier brief) ") + sentence($0.headline), 78) }
                     + (list.count > 4 ? ["+\(list.count - 4) \(more)"] : [])
             }
             let runs = entries.filter { !asked($0) }, talk = entries.filter(asked)
             return screen([bot.name.uppercased(), "helper", state] + (state.contains(cadence) ? [] : [cadence]),
-                [section("ABOUT", [clip(firstLine(bot.brief), 90)]),
+                [section("ABOUT", [clip(firstLine(bot.brief), 90)] + (standing.line.map { [$0] } ?? [])),
                  section("RUNS", runs.isEmpty ? ["no runs yet"] : rows(runs, { marks[$0.runHealth] ?? "·" }, more: "earlier runs · item \"replies\"")),
                  section("TALK", rows(talk, { _ in "↩" }, more: "earlier replies"))],
                 verbs: [(slug + ".say", "sends a message now (text)"), (slug + ".run", "run it once now"), ("app {action:\"bot.update\", args:{id:\"\(id)\", fields:{…}}}", "change how it works")]
@@ -71,7 +73,7 @@ extension AgentScreen {
             let theirs = chats.filter { members.contains($0.who) }
             let bare = Contact(id: contact.id, name: contact.name, kind: nil)
             let healthID = world.healthID(for: contact, record: record), health = world.health[healthID]
-            let state = state(bare, record: record, chat: theirs.first { $0.id != scope }, answered: world.answered, now: now,
+            let state = state(bare, record: record, chat: theirs.first { $0.id != scope }, answered: world.answered, now: now, dataRoot: dataRoot,
                 health: health).text
             let slug = try withNames(workspace: workspace, dataRoot) { $0.slug(id: contact.id, name: contact.name) }
 
@@ -90,7 +92,7 @@ extension AgentScreen {
             for member in members { labels[member] = slug }
             let shown = ContactThread.project(thread.suffix(6), person: person, own: "me", names: labels)
             var talk = shown.map {
-                line($0.at, $0.speaker + ($0.door.map { " · " + $0 } ?? ""), $0.text, now: now)
+                line($0.date, $0.speaker + ($0.door.map { " · " + $0 } ?? ""), $0.text, now: now)
             }
             var answers: [String: String] = [:]
             for row in thread.suffix(6) where !row.mine { if let id = row.answers { answers[id] = said(row.text) } }
@@ -147,7 +149,7 @@ extension AgentScreen {
                 }
             } + (theirs.count > listed.count ? ["+\(theirs.count - listed.count) more · item \"conversations\""] : [])
             var verbs = [(slug + ".say", "sends a message now; queues behind a pending reply (text)")]
-            if members.contains("claude") {
+            if let writer = try? AgentConversationView.worklog(dataRoot: dataRoot)?.writer, members.contains("peer:" + writer.id) {
                 verbs.append(("app {action:\"claude.worklog\"}", "recent recorded work, newest first; separate from chat replies"))
             }
             if listed.contains(where: { $0.id != scope }) { verbs.append(("chat.N", "open one of those chats")) }
@@ -179,7 +181,7 @@ extension AgentScreen {
                 return screen([clip(title, 40), "unavailable"], [section("READ", [issue])],
                               verbs: [("conversations", "every chat, both directions")])
             }
-            guard case .object(let result)? = value, result["conversation_session_id"] == .string(id),
+            guard case .object(let result)? = value, result["session_id"] == .string(id),
                   case .array(let messages)? = result["messages"] else { return nil }
             let world = await readWorld(workspace: workspace, dataRoot, now: now)
             if let failure = world.sourceFailure("people", "contacts") { return screen(["CONVERSATION", "unavailable"], [[failure]], verbs: []) }
@@ -226,36 +228,21 @@ extension AgentScreen {
     package typealias LogLine = ContactThread.Line
 
     static func logTail(_ url: URL, bytes: UInt64) throws -> [LogLine] {
-        let handle: FileHandle
-        do { handle = try FileHandle(forReadingFrom: url) }
-        catch let error as CocoaError where error.isFileAbsent { return [] }
-        defer { try? handle.close() }
-        let size = try handle.seekToEnd()
-        guard let data = try ContactThread.read(handle, from: size > bytes ? size - bytes : 0) else {
-            if size == 0 { return [] }
-            throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
-        }
-        guard UInt64(data.count) >= min(size, bytes) else {
-            throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: url.path])
-        }
-        let completeEnd = data.lastIndex(of: UInt8(ascii: "\n")).map { $0 + 1 } ?? data.startIndex
-        var lines = data[..<completeEnd].split(separator: UInt8(ascii: "\n"))
-        if size > bytes, !lines.isEmpty { lines.removeFirst() }
-        let rows = try lines.compactMap { line -> ContactThread.Line? in
-            guard case .object(let object) = try JSONValue.parse(Data(line)) else { throw CocoaError(.fileReadCorruptFile) }
-            let line = ContactThread.Line(object)
-            guard line.role == "user" || line.role == "assistant" else { return nil }
-            guard case .string? = object["id"], case .string? = object["content"], line.date != nil,
-                  line.provenanceFailure == nil else {
-                throw CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+        let damaged = CocoaError(.fileReadCorruptFile, userInfo: [NSFilePathErrorKey: url.path])
+        let rows = try StandingTranscripts.lines(StandingTranscripts.session(url), at: url, newest: Int(bytes)).compactMap { line -> ContactThread.Line? in
+            guard line.closed else { return nil }
+            switch line.fault?.kind {
+            case .unreadable, .blank, .malformed, .loose: throw damaged
+            case nil, .empty, .misshapen: break
             }
-            return line
+            guard let row = line.row, row.role == "user" || row.role == "assistant" else { return nil }
+            guard row.row.id != nil, row.row.hasWords, row.row.line.date != nil, row.row.line.provenanceFailure == nil else { throw damaged }
+            return ContactThread.Line(try row.opened())
         }
         return ContactThread.project(rows, style: .log)
     }
 
     package static func routineReplies(workspace: WorkspaceOperation, dataRoot: URL) async throws -> [LogLine] {
-        let dir = dataRoot.appendingPathComponent("agents/grok-requests", isDirectory: true)
         let requests = try workspace.ports.conversations.answeredRequests(dataRoot: dataRoot)
             .compactMap { request -> (run: String, chat: String)? in
                 guard let run = request.run, let chat = request.chat, NativeAgentChatSessionID.normalizedPathComponent(chat) != nil else { return nil }
@@ -264,8 +251,8 @@ extension AgentScreen {
         let chats = Array(Set(requests.map { $0.chat })).sorted()
         let files = chats.map { dataRoot.appendingPathComponent("chat/messages/\($0).jsonl") }
         let runs = Set(requests.map { $0.run.uppercased() })
-        return try await AgentMemo.shared.value(dataRoot.standardizedFileURL.path + "\u{0}routine",
-                stamp: stamps(dir) + files.map(stamp)) {
+        return try AgentMemo.shared.cached(dataRoot.standardizedFileURL.path + "\u{0}routine",
+                stamp: requests.flatMap { [$0.run, $0.chat] } + files.map(stamp)) {
             var seen: Set<String> = []
             return try files.flatMap { try logTail($0, bytes: 262_144) }
                 .filter { !$0.mine && $0.run.map { runs.contains($0.uppercased()) } == true && seen.insert($0.text).inserted }
@@ -285,7 +272,7 @@ extension AgentScreen {
             var bindings: [String:(name:String,state:String)] = [:]
             let facts: [JSONValue] = try withNames(workspace: workspace, dataRoot) { book in
                 world.bots.map { bot in
-                    let entry=world.latest[bot.id], running=world.running.contains(bot.id)
+                    let standing=world.standings[bot.id], entry=standing?.told, ran=entry ?? standing?.newest, running=world.running.contains(bot.id)
                     var state="idle"
                     if runningState == "unavailable" { state="run status unavailable" }
                     else if running { state="⟳ running" }
@@ -305,12 +292,13 @@ extension AgentScreen {
                         case .waitingOnPerson: state="waiting on "+person
                         }
                     }
+                    else if ran != nil { state="not run since its brief changed" }
                     if bot.paused { state += " · paused" }
                     let key=bot.id.uuidString
                     bindings[key]=(book.slug(id:"bot:"+key,name:bot.name),state)
                     return .object(["key":.string(key),"running":runningState == "unavailable" ? .null : .bool(running),"paused":.bool(bot.paused),
-                        "runAt":entry.map { .double($0.runAt.timeIntervalSince1970) } ?? .null,
-                        "age":entry.map { .string(age(now.timeIntervalSince($0.runAt))) } ?? .null,
+                        "runAt":ran.map { .double($0.runAt.timeIntervalSince1970) } ?? .null,
+                        "age":ran.map { .string(age(now.timeIntervalSince($0.runAt))) } ?? .null,
                         "cadence":.string(clip(bot.scheduleWords,40))])
                 }
             }
@@ -384,14 +372,14 @@ extension AgentScreen {
                     let slug = book.slug(id: id, name: record.name)
                     var state: String
                     if id.hasPrefix("bot:"), let uuid = UUID(uuidString: String(id.dropFirst(4))), let bot = world.bots.first(where: { $0.id == uuid }) {
-                        state = helperState(bot, entry: world.latest[uuid], running: world.running.contains(uuid), person: person, now: now)
+                        state = helperState(bot, standing: world.standings[uuid], running: world.running.contains(uuid), person: person, now: now)
                     } else if id.hasPrefix("peer:"), !world.contacts.contains(where: { $0.id == id || $0.agents.contains(id) }) {
                         state = "disconnected · last send " + age(now.timeIntervalSince(record.exchanges?.last?.sentAt ?? record.operationStartedAt ?? record
                             .updatedAt)) + " ago"
                     } else {
                         let contact = Contact(id: id, name: record.name, kind: nil)
                         let chat = world.chats.first { $0.id != scope && world.identity.canonical($0.who) == world.identity.canonical(id) }
-                        state = AgentScreen.state(contact, record: record, chat: chat, answered: world.answered, now: now).text
+                        state = AgentScreen.state(contact, record: record, chat: chat, answered: world.answered, now: now, dataRoot: dataRoot).text
                     }
                     return (slug, clip(record.name, 30) + " · " + state)
                 }

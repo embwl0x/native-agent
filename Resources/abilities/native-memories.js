@@ -3,54 +3,47 @@
  "id":"native-memories", "kind":"ability", "version":1,
  "reach":{"capabilities":[],"readPaths":[],"hosts":[],"apps":[]},
  "face":{"projection":true},
- "record":{"description":"Draw the Memories page from the memory owner's packet: what I keep, what my hands learned, what is waiting, what search found, what I let go, and every gap by name.","actions":[],"inputSchema":{"type":"object","required":["kept","waiting","rejected","misses","statusFailures","momentSource","clusters","keys"]}}
+ "record":{"description":"Draw the Memories page from the memory owner's packet: what I keep, what my hands learned, what is waiting, what search found, what I let go, and every gap by name.","actions":[],"inputSchema":{"type":"object","required":["kept","waiting","rejected","misses","statusFailures","clusters","keys"]}}
 }
 */
 function face(input) {
     const keys = input.keys;
     const {graphemes, plain, bounded} = kit;
     const line = (text, limit) => bounded(plain(text), limit);
-    // Where a memory came from, read from the run that wrote it: a few words for the row's value and the sentence its detail tells.
-    function provenance(source) {
-        const raw = source === null ? "" : source.trim().toLowerCase();
-        if (raw === "manual" || raw === "user") return {words: "you said", sentence: "Shared by you"};
-        if (raw.startsWith("chat.commit_memory") || raw.startsWith("commit_memory")) return {words: "I wrote it", sentence: "I wrote it down myself"};
-        if (raw.startsWith(input.momentSource)) return {words: "a moment", sentence: "I kept it from something that happened"};
-        if (raw.startsWith("adaptive-promoter") || raw.startsWith("semantic-adaptive-extractor") || raw.startsWith("memory-manager")) {
-            return {words: "picked up", sentence: "I picked it up while we talked"};
-        }
-        if (raw.startsWith("standing-correction")) return {words: "you corrected me", sentence: "You corrected me"};
-        if (raw.startsWith("dream:")) return {words: "a dream", sentence: "It came to me while dreaming"};
-        if (raw.startsWith("consolidat") || raw.startsWith("hygiene")) return {words: "tidied up", sentence: "I tidied it up from older notes"};
-        return {words: null, sentence: ""};
+    function whose(root, source) {
+        const by = root.by !== null ? root.by : null;
+        if (root.how === "told") return root.you ? (source.startsWith("standing-correction") ? "You corrected me" : "You told me")
+            : by !== null ? by + " told me" : "I was told";
+        if (root.how === "noticed") return "I noticed it";
+        if (root.how === "inferred") return source.startsWith("dream:") ? "It came to me in a dream" : "I worked it out";
+        if (root.how === "verified") return "I checked it";
+        if (root.how === "remembered") return by !== null ? "I know it from " + by : "I've known it a while";
+        return "I don't know where it came from";
     }
-    // Who else's words a memory holds travels beside it, each name one clean line of at most 160 characters.
-    function attributed(text, sources) {
-        const names = sources.map(source => Array.from(source.replace(/[\p{Cc}\p{Cf}]/gu, " ").split(/\s+/).filter(Boolean).join(" "))
-            .slice(0, 160).join("")).filter(Boolean);
-        return names.length ? (text ? text + " — from " : "From ") + names.join(", ") : text;
+    function shown(memory) {
+        return memory.roots.find(root => root.how !== null && root.how !== "kept") || memory.roots[0];
     }
-    function memoryRow(memory, inPinned = false) {
-        const meta = [];
-        if (memory.warning !== null) meta.push(memory.warning);
-        if (memory.pinned && !inPinned) meta.push("Pinned");
-        if (memory.lifecycle === "graduated") meta.push("Now part of how I've grown");
-        if (!memory.atReadable) meta.push("when, I'm not sure");
-        const from = provenance(memory.source), roots = memory.roots, count = roots.length;
-        const kind = count && roots.every(root => root.how === "inferred") ? "I worked it out"
-            : count && roots.every(root => root.how === "told") && from.words !== "you said" ? "I was told" : from.words;
-        const said = attributed(from.sentence, memory.from);
-        if (said) meta.push(said);
-        else if (count === 0) meta.push("I don't remember where this came from");
-        // Under it, the moments I came to know it, each with its own date: all of them up to three, past three the earliest, the latest and how
-        // many more, so the row says it whole in four lines.
-        const lines = roots.map(root => count > 1 ? root.line.replace("; where it came from isn't recorded", "") : root.line);
-        const told = count <= 3 ? lines : [lines[0], lines[count - 1], "+" + (count - 2) + " more"];
-        const detail = (meta.length ? [meta.join(" · ")] : []).concat(told).join("\n");
+    function origin(memory) {
+        const source = memory.source === null ? "" : memory.source.trim().toLowerCase(), root = shown(memory);
+        if (root === undefined || root.how === null) return "I can't read where it came from";
+        const day = root.day === null ? "" : root.how === "kept" ? "; kept since " + root.day : ", " + root.day;
+        const more = root.how !== "told" || root.by === null ? 0
+            : memory.roots.filter(other => other.how === "told" && other.by === root.by && other.you === root.you).length - 1;
+        return whose(root, source) + day + (more > 0 ? ", and " + (more === 1 ? "once more" : more + " more times") + " since" : "");
+    }
+    function outside(memory) {
+        const root = shown(memory), said = root !== undefined && (root.how === "remembered" || root.how === "told" && !root.you) ? root.by : null;
+        const names = memory.from.filter(name => name !== said)
+            .map(name => graphemes(name.replace(/[\p{Cc}\p{Cf}]/gu, " ").split(/\s+/).filter(Boolean).join(" ")).slice(0, 160).join("")).filter(Boolean);
+        return names.length ? "It holds words from " + names.join(", ") : null;
+    }
+    function memoryRow(memory) {
+        const detail = [origin(memory), memory.lifecycle === "graduated" ? "It's part of how I've grown" : null, outside(memory), memory.warning]
+            .filter(words => words !== null).join(". ");
         const id = "memory:" + memory.id, excerpt = line(memory.text, 96);
-        const row = {id, title: excerpt || "An empty note", detail, value: kind, open: keys[id].open,
-            actions: [memory.pinned ? {id: "unpin", label: "Unpin"} : {id: "pin", label: "Pin to the top"}]};
-        if (memory.at !== null) row.at = memory.at;
+        const row = {id, title: excerpt || "An empty note", detail, open: keys[id].open,
+            actions: [memory.ended !== null ? {id: "takeback", label: "Take back"} : memory.pinned ? {id: "unpin", label: "Unpin"} : {id: "pin", label: "Pin to the top"}]};
+        if (memory.ended !== null) row.value = "Ended " + memory.ended;
         if (memory.pinned) row.symbol = "pin.fill";
         return row;
     }
@@ -74,38 +67,41 @@ function face(input) {
         }
         return out;
     }
-    // What I've kept, by when its row's time falls: each span one row holding its count and its memories, newest first; a memory whose time
-    // cannot be read is Earlier.
-    function spans(memories) {
+    // What I've kept, by when its row's time falls: each span one row with its whole count, holding its memories, newest first; a span too long
+    // for the page is read as it is opened. A memory whose time cannot be read is Earlier.
+    function spans(memories, counts) {
         return [["kept-today", "Today", "sun.max", "today"], ["kept-week", "This week", "calendar", "week"],
-            ["kept-earlier", "Earlier", "clock.arrow.circlepath", null]].map(([id, title, symbol, when]) => {
-            const held = memories.filter(memory => when === null ? memory.when !== "today" && memory.when !== "week" : memory.when === when);
-            return {id, title, symbol, value: String(held.length), rows: held.map(memory => memoryRow(memory, false))};
-        }).filter(span => span.rows.length);
+            ["kept-earlier", "Earlier", "clock.arrow.circlepath", "earlier"]].map(([id, title, symbol, when]) => {
+            const rows = memories.filter(memory => memory.when === when).map(memoryRow), count = counts ? counts[when] : rows.length;
+            const row = {id, title, symbol, value: String(count)};
+            if (rows.length < count) row.expands = true;
+            else row.rows = rows;
+            return {row, rows, count, when};
+        }).filter(span => span.count);
     }
-    const total = input.statusFailures.length === 0 && input.total !== null ? input.total : null;
+    const total = input.total;
     // A new install holds nothing: the page line says so once, and no count or empty note repeats it.
     const hands = input.hands, learned = hands && hands.state === "available" ? hands.total : 0;
     const choices = hands && hands.state === "available" ? hands.memories.map(memory => ({
-        id: memory.id, title: memory.title, detail: memory.detail, value: "From your actions", open: keys[memory.id].open
+        id: memory.id, title: memory.title, detail: memory.detail, open: keys[memory.id].open
     })) : [];
     const nothing = input.kept.state === "available" && input.kept.memories.length === 0 && total === 0 && !learned
         && (!hands || hands.state === "available");
 
     const sections = [];
+    sections.push({id: "find", style: "list", tools: true, rows: [{id: "search-field", title: "Search what I've kept",
+        control: {text: input.query === null ? "" : input.query, placeholder: "At least three letters"}}]});
     if (input.kept.state === "unavailable") sections.push(issue("kept", "Saved memories unavailable", input.kept.reason));
     if (input.waiting.state === "unavailable") sections.push(issue("waiting", "Proposals unavailable", input.waiting.reason));
     else sections.push(...list("waiting", "Waiting for you", input.waiting.proposals.map(proposal => ({id: "proposal:" + proposal.id,
-        title: proposal.content, detail: proposal.kind === "correction" ? "Correction" : "Fact", at: proposal.createdAt, tone: "attention"}))));
-    sections.push({id: "find", style: "list", rows: [{id: "search-field", title: "Search what I've kept",
-        control: {text: input.query === null ? "" : input.query, placeholder: "At least three letters"}}]});
+        title: proposal.content, detail: [proposal.kind === "correction" ? "A correction" : null, proposal.close].filter(Boolean).join("\n") || undefined, at: proposal.createdAt, tone: "attention"}))));
     if (hands && hands.state === "unavailable") sections.push(issue("hands", "I couldn't read what my hands learned", hands.reason));
     else sections.push(...list("hands", "What my hands learned", choices));
     if (input.search !== null) {
         const search = input.search;
         let rows = [];
         if (search.records !== null) {
-            if (search.records.state === "available") rows = search.records.memories.map(memory => memoryRow(memory, false));
+            if (search.records.state === "available") rows = search.records.memories.map(memoryRow);
             else rows.push({id: "search-records-error", title: "Search records unavailable", detail: search.records.reason, tone: "failed"});
         }
         if (search.error !== null) rows.unshift({id: "search-error", title: "Search unavailable", detail: search.error, tone: "failed"});
@@ -121,16 +117,21 @@ function face(input) {
         const pinned = all.filter(memory => memory.pinned), recent = all.filter(memory => !memory.pinned);
         // Every pin is drawn: a section holds 256 rows, so more pins continue in the next one.
         for (let at = 0; at < pinned.length; at += 256) sections.push({id: at ? "pinned:" + at : "pinned",
-            title: at ? "Pinned, continued" : "Pinned", style: "list", rows: pinned.slice(at, at + 256).map(memory => memoryRow(memory, true))});
-        if (recent.length) sections.push({id: "recent", title: "What I've kept", style: "list", rows: spans(recent)});
-        else if (!all.length && !nothing && !learned && total !== 0) sections.push({id: "empty", style: "note", rows: [{id: "empty", title: "It fills up as we talk."}]});
+            title: at ? "Pinned, continued" : "Pinned", style: "list", rows: pinned.slice(at, at + 256).map(memoryRow)});
+        const kept = input.kept, held = spans(recent, kept.counts);
+        if (held.length === 1 && held[0].rows.length < held[0].count) sections.push({id: held[0].row.id + ":rows", title: "What I've kept", style: "list",
+            rows: held[0].rows, revision: kept.revisions[held[0].when],
+            more: {next: String(held[0].rows.length), total: held[0].count, revision: kept.revisions[held[0].when], follows: true}});
+        else if (held.length === 1) sections.push(...list("recent", "What I've kept", held[0].rows));
+        else if (held.length) sections.push({id: "recent", title: "What I've kept", style: "list", rows: held.map(span => span.row),
+            ...(kept.revision ? {revision: kept.revision} : {})});
     }
     if (input.rejected.state === "unavailable") {
         sections.push({id: "rejected-error", style: "list", rows: [{id: "rejected-error", title: "Rejected history unavailable",
             detail: input.rejected.reason, tone: "failed"}]});
     } else {
         sections.push(...list("rejected", "Things I let go", input.rejected.proposals.map(proposal => ({id: "rejected:" + proposal.id,
-            title: line(proposal.content, 96), detail: "I didn't keep this", at: proposal.createdAt, tone: "quiet",
+            title: line(proposal.content, 96), at: proposal.createdAt, tone: "quiet",
             open: keys["rejected:" + proposal.id].open})), false));
     }
     function lessonTitle(raw) {
@@ -141,16 +142,13 @@ function face(input) {
     }
     // Corrections by lesson, this week against last; the newest correction's words ride its lesson. A ledger that could not be read says so.
     if (input.misses.state === "unavailable") sections.push(issue("misses", "Corrections unavailable", input.misses.reason));
-    else if (!input.misses.lessons.length) {
-        sections.push({id: "misses", title: "Misses", style: "list",
-            rows: [{id: "misses-none", title: "No corrections this week or last.", tone: "quiet"}]});
-    } else {
+    else {
         sections.push(...list("misses", "Misses", input.misses.lessons.map(lesson => {
             const row = {id: "miss:" + lesson.lesson, title: lessonTitle(lesson.lesson),
-                value: lesson.thisWeek + " this week", detail: lesson.lastWeek + " last week."};
+                value: lesson.thisWeek > 0 ? lesson.thisWeek + " this week" : lesson.lastWeek + " last week"};
             if (lesson.latest !== null) {
                 const words = line(lesson.latest.text, 160);
-                if (words) row.detail = words + "\n" + row.detail;
+                if (words) row.detail = words;
                 row.at = lesson.latest.at;
             }
             return row;
@@ -166,14 +164,11 @@ function face(input) {
     let pageLine = "Saved memories could not be read.";
     if (nothing) pageLine = "Nothing remembered yet; it fills up as we talk.";
     else if (input.kept.state === "available") {
-        const memories = input.kept.memories, pinned = memories.filter(memory => memory.pinned).length;
-        const week = memories.filter(memory => memory.when === "today" || memory.when === "week").length;
-        const recalled = memories.filter(memory => memory.lifecycle !== "graduated").length;
-        const head = total === null
-            ? "I've read " + memories.length + (memories.length === 1 ? " memory" : " memories") + " but can't count them all right now"
-            : "I remember " + total + (total === 1 ? " thing" : " things")
-                + (recalled !== total ? ", " + recalled + " shown here" : "");
-        pageLine = head + "; " + pinned + " pinned, " + week + " from this week.";
+        const pins = input.kept.memories.filter(memory => memory.pinned), pinned = pins.length, held = input.kept.counts || {today: 0, week: 0};
+        const week = pins.filter(memory => memory.when !== "earlier").length + held.today + held.week;
+        const head = "I remember " + total + (total === 1 ? " thing" : " things");
+        const counts = [pinned ? pinned + " pinned" : null, week ? week + " from this week" : null].filter(Boolean).join(", ");
+        pageLine = head + (counts ? "; " + counts : "") + ".";
         if (learned) {
             const words = learned === 1 ? "one choice" : learned + " choices";
             pageLine = (total === 0 ? "" : pageLine + " ") + "My hands remember " + words + ".";

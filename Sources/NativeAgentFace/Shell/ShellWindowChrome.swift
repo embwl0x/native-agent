@@ -12,7 +12,7 @@ private protocol ShellWindowSizing: AnyObject {
 extension NSHostingView: ShellWindowSizing {}
 
 struct ShellWindowChrome: NSViewRepresentable {
-    static let minimumSize = NSSize(width: 1040, height: 680)
+    static let minimumSize = NSSize(width: 820, height: 560)
 
     func makeNSView(context: Context) -> ChromeView { ChromeView() }
 
@@ -66,24 +66,27 @@ final class WindowFrame {
         self.window = window
         self.name = name
         let defaults = UserDefaults.standard
-        if let formerName, defaults.string(forKey: "NSWindow Frame " + name) == nil,
-           let former = defaults.string(forKey: "NSWindow Frame " + formerName) {
-            defaults.set(former, forKey: "NSWindow Frame " + name)
+        if let formerName, defaults.string(forKey: Self.key(name)) == nil, let former = defaults.string(forKey: Self.key(formerName)) {
+            defaults.set(former, forKey: Self.key(name))
         }
         for other in NSApp.windows where other !== window && other.frameAutosaveName == name { other.setFrameAutosaveName("") }
         restored = window.setFrameUsingName(name)
         window.setFrameAutosaveName(name)
+        if let formerName { defaults.removeObject(forKey: Self.key(formerName)) }
         if restored {
             let zoomed = defaults.bool(forKey: zoomedKey)
             let unzoomed = zoomed ? defaults.string(forKey: unzoomedKey) : nil
             if let unzoomed { window.setFrame(from: unzoomed) }
-            let fitted = Self.onScreen(window.frame, screens: NSScreen.screens.map { (frame: $0.frame, visible: $0.visibleFrame) })
-            if fitted != window.frame { window.setFrame(fitted, display: true) }
+            Self.fit(window)
             if unzoomed != nil, !window.isZoomed { window.zoom(nil) }
             window.saveFrame(usingName: name)
         }
         let fullScreenKey = fullScreenKey
         observers = [
+            NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak window] _ in
+                guard let window else { return }
+                MainActor.assumeIsolated { WindowFrame.fit(window) }
+            },
             NotificationCenter.default.addObserver(forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main) { _ in
                 UserDefaults.standard.set(true, forKey: fullScreenKey)
             },
@@ -95,7 +98,16 @@ final class WindowFrame {
                 Task { @MainActor [weak self] in self?.recordZoom() }
             }
         }
-        if defaults.bool(forKey: fullScreenKey), !window.styleMask.contains(.fullScreen) { window.toggleFullScreen(nil) }
+        if defaults.bool(forKey: fullScreenKey), !window.styleMask.contains(.fullScreen) {
+            WindowSuccession.shared.whenSeated { [weak window] in window?.toggleFullScreen(nil) }
+        }
+    }
+
+    private static func key(_ name: String) -> String { "NSWindow Frame " + name }
+
+    static func keptSize(_ name: String) -> CGSize? {
+        let sides = UserDefaults.standard.string(forKey: key(name))?.split(separator: " ").compactMap { Double($0) } ?? []
+        return sides.count >= 4 ? CGSize(width: sides[2], height: sides[3]) : nil
     }
 
     private func recordZoom() {
@@ -110,9 +122,21 @@ final class WindowFrame {
         observers.removeAll()
     }
 
-    static func onScreen(_ frame: NSRect, screens: [(frame: NSRect, visible: NSRect)]) -> NSRect {
-        let usable = screens.filter { $0.visible.width > 1 && $0.visible.height > 1 }
-        guard !usable.contains(where: { $0.frame.contains(frame) }) else { return frame }
+    static func fit(_ window: NSWindow) {
+        guard !window.styleMask.contains(.fullScreen) else { return }
+        let frame = onScreen(window.frame)
+        if frame != window.frame { window.setFrame(frame, display: true) }
+    }
+
+    nonisolated static func fit(_ frame: NSRect, in room: NSRect) -> NSRect {
+        let width = min(frame.width, room.width), height = min(frame.height, room.height)
+        return NSRect(x: max(room.minX, min(frame.minX, room.maxX - width)),
+                      y: max(room.minY, min(frame.maxY, room.maxY) - height), width: width, height: height)
+    }
+
+    static func onScreen(_ frame: NSRect) -> NSRect {
+        let usable = NSScreen.screens.map(\.visibleFrame).filter { $0.width > 1 && $0.height > 1 }
+        guard !usable.contains(where: { $0.contains(frame) }) else { return frame }
         func overlap(_ screen: NSRect) -> CGFloat {
             let shared = frame.intersection(screen)
             return shared.isNull ? 0 : shared.width * shared.height
@@ -122,18 +146,21 @@ final class WindowFrame {
             let dy = max(screen.minY - frame.midY, 0, frame.midY - screen.maxY)
             return (dx * dx + dy * dy).squareRoot()
         }
-        guard let target = usable.map(\.visible).min(by: { a, b in
+        guard let target = usable.min(by: { a, b in
             overlap(a) != overlap(b) ? overlap(a) > overlap(b) : distance(a) < distance(b)
         }) else { return frame }
-        let size = NSSize(width: min(frame.width, target.width), height: min(frame.height, target.height))
-        let moved = NSRect(x: frame.minX, y: frame.maxY - size.height, width: size.width, height: size.height)
-        return DetachedChatFramePlacement.clamp(moved, within: target)
+        return fit(frame, in: target)
     }
 }
 
 struct MainWindowFrame: NSViewRepresentable {
     static let autosaveName = "NativeAgent.MainWindow"
     private static let formerName = ApplicationLifetime.mainSceneID
+    static var openingSize: CGSize {
+        let size = WindowFrame.keptSize(autosaveName) ?? CGSize(width: 1280, height: 860)
+        guard let screen = NSScreen.main else { return size }
+        return WindowFrame.fit(NSRect(origin: .zero, size: size), in: screen.visibleFrame).size
+    }
 
     func makeNSView(context: Context) -> Keeper { Keeper() }
     func updateNSView(_ view: Keeper, context: Context) {}
@@ -144,6 +171,7 @@ struct MainWindowFrame: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            if let window { WindowSuccession.shared.veil(window) }
             DispatchQueue.main.async { [weak self] in self?.keep() }
         }
 
@@ -151,7 +179,9 @@ struct MainWindowFrame: NSViewRepresentable {
             guard let window, window !== kept?.window else { return }
             detach()
             kept = WindowFrame(window, name: MainWindowFrame.autosaveName, formerName: MainWindowFrame.formerName)
+            if kept?.restored == false { WindowFrame.fit(window) }
             HUDController.shared.mainWindowArrived(window)
+            if let model = ApplicationLifetime.shared.appModel { WindowSuccession.shared.arrived(window, model: model) }
         }
 
         func detach() {
@@ -186,7 +216,7 @@ struct ShellFrame<Sidebar: View, Detail: View>: View {
 
 @MainActor
 final class ShellKeyboardOrder {
-    enum Region: Int { case rail, receipt, composer, send }
+    enum Region: Int { case rail, receipt, composer, stop, send }
     struct Destination {
         var id: UUID
         var region: Region
@@ -211,7 +241,7 @@ final class ShellKeyboardOrder {
               order.contains(where: { $0.region == .composer }),
               let index = order.firstIndex(where: { $0.id == id }) else { return false }
         let current = order[index]
-        if backwards || current.region == .rail || current.region == .send {
+        if backwards || current.region == .rail || current.region.rawValue > Region.composer.rawValue {
             enteredReceiptsFromComposer = false
         }
         let target: Destination
@@ -224,8 +254,8 @@ final class ShellKeyboardOrder {
             target = composer
         } else if !backwards, enteredReceiptsFromComposer, current.region == .receipt,
                   index + 1 < order.count, order[index + 1].region == .composer,
-                  let send = order.first(where: { $0.region == .send }) {
-            target = send
+                  let next = order.first(where: { $0.region.rawValue > Region.composer.rawValue }) {
+            target = next
         } else if !backwards, enteredReceiptsFromComposer, current.region == .receipt,
                   index + 1 < order.count, order[index + 1].region == .composer,
                   let rail = order.first(where: { $0.region == .rail }) {
@@ -250,6 +280,7 @@ private struct ShellKeyboardTarget: ViewModifier {
     @State private var id = UUID()
     let region: ShellKeyboardOrder.Region
     var composerFocused: Bool = false
+    var draft: ChatComposerDraft?
     var focusComposer: (() -> Void)?
     var tabInto: ((Bool) -> Bool)?
     var suggestionKey: ((UInt16) -> Bool)?
@@ -257,12 +288,12 @@ private struct ShellKeyboardTarget: ViewModifier {
 
     func body(content: Content) -> some View {
         Group {
-            if region == .composer {
+            if region == .composer, let draft {
                 content.background {
-                    ComposerKeys(active: enabled && composerFocused, move: { backwards in
+                    ComposerKeys(draft: draft, active: enabled && composerFocused, move: { backwards in
                         if tabInto?(backwards) == true { return true }
                         return order?.move(from: id, backwards: backwards) ?? false
-                    }, suggestionKey: suggestionKey, onPaste: onPaste)
+                    }, suggestionKey: suggestionKey, onPaste: onPaste, focus: enabled ? focusComposer : nil)
                 }
             } else {
                 content.focused($focused)
@@ -303,6 +334,7 @@ extension View {
     }
 
     func shellComposerKeyboardTarget(
+        _ draft: ChatComposerDraft,
         isFocused: Bool,
         focus: @escaping () -> Void,
         tabInto: ((Bool) -> Bool)? = nil,
@@ -312,6 +344,7 @@ extension View {
         modifier(ShellKeyboardTarget(
             region: .composer,
             composerFocused: isFocused,
+            draft: draft,
             focusComposer: focus,
             tabInto: tabInto,
             suggestionKey: suggestionKey,

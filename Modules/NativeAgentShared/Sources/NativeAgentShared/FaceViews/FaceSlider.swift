@@ -1,6 +1,6 @@
 import Foundation
 import SwiftUI
-// Blueprint: | `FaceSlider.swift` | A bounded number drawn as a slider that holds the drag and settles once when it ends, on its step, or hands each new step to its row while dragging when the row takes it; tick marks only for 10 steps or fewer |
+// Blueprint: | `FaceSlider.swift` | A bounded number drawn as a slider that holds the drag and settles once when it ends, on its step, or hands each new step to its row while dragging when the row takes it, and otherwise stands at the number it is given (`FacePageSession.drawn` keeps the user's own there); tick marks only for 10 steps or fewer |
 
 struct FaceSlider: View {
     let label: String
@@ -11,6 +11,7 @@ struct FaceSlider: View {
     @State private var held: Double?
     @State private var dragging = false
     @State private var lastLive: Double?
+    @State private var stepped = false
 
     static let tickedSteps = 10.0
 
@@ -41,7 +42,7 @@ struct FaceSlider: View {
                 let landed = scale.landed(moved)
                 if let live, landed != (lastLive ?? value) {
                     lastLive = landed
-                    _ = live(landed)
+                    if live(landed) { stepped = true }
                 }
                 return
             }
@@ -56,7 +57,8 @@ struct FaceSlider: View {
     private func editing(_ began: Bool) {
         dragging = began
         guard !began else { return }
-        let carried = lastLive != nil && live?(nil) == true
+        let carried = stepped && live?(nil) == true
+        stepped = false
         lastLive = nil
         guard let moved = held else { return }
         held = nil

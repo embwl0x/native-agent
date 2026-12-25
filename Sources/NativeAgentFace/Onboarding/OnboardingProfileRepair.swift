@@ -5,11 +5,7 @@ import SwiftUI
 
 extension OnboardingWizard {
     func submitProfileRepair(_ input: FaceActSubmission) async -> FaceActOutcome {
-        guard let appModel = setupModel() else {
-            return .interrupted(WireFailure(code: "setup_unavailable", message: "The app model is missing.", cause: nil, effects: .none))
-        }
         state.isLoading = true
-        state.errorMessage = nil
         do {
             if input.checking {
                 defer { state.isLoading = false }
@@ -41,7 +37,6 @@ extension OnboardingWizard {
                ["profile_already_present", "onboarding_in_progress"].contains(refusal.code) {
                 await loadOnboardingState()
             }
-            state.errorMessage = FaceActionFeedback.message(error, action: "save the names")
             return .interrupted(error)
         }
     }
@@ -51,7 +46,7 @@ struct DoneStep: View {
     let state: OnboardingWizardState
     let onComplete: () -> Void
     var body: some View {
-        FaceView(face: PartFace(title: "I saved our names.", line: "I kept the personality documents already here.", sections: [
+        FaceView(face: PartFace(title: "I saved our names.", line: "I kept my personality as it was.", sections: [
             .init(id: "onboarding.done", rows: [.init(id: "onboarding.done", title: state.agentName.isEmpty ? "Ready when you are." : "I'm \(state.agentName). Ready when you are.",
                 actions: [.init(id: "start", label: "Start", role: .primary, call: .init("onboarding.done"))])])
         ]), door: ClosureFaceDoor(open: { _ in }) { _ in onComplete(); return .init(effects: .none, accepted: true) }, session: state.forms)
@@ -63,8 +58,8 @@ struct ProfileRepairStep: View {
     let onSave: (FaceActSubmission) async -> FaceActOutcome
     let onRecheck: () async -> Void
     var body: some View {
-        FaceView(face: PartFace(title: "Tell me our names again.", line: "I can't find the file with our names. I kept the personality documents.", sections: [
-            .init(id: "onboarding.repair", footer: state.errorMessage, rows: [], block: .init(kind: "form", key: "onboarding.repair", fields: [
+        FaceView(face: PartFace(title: "Tell me our names again.", line: "I still have my personality, but I can’t find our names.", sections: [
+            .init(id: "onboarding.repair", rows: [], block: .init(kind: "form", key: "onboarding.repair", fields: [
                 .init(id: "user", label: "Your name", value: .string(state.userName), required: true),
                 .init(id: "agent", label: "Agent name", value: .string(state.agentName), required: true)
             ], submit: [.init(id: "save", label: "Save names", role: .primary, call: .init("onboarding.repair"),

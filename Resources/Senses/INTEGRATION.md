@@ -28,8 +28,8 @@ checking the submitted value. A failure travels in the reply header.
 The host must supply file data bytes (as the documented Uint8Array), derive
 the published page's corner from its SenseRecord, and accept the documented
 synchronous source.read/publish calls. `file:<encoded path>#document/...`
-addresses are sense-owned; frame.js sends the decoded source path back to
-source.read. The door must preserve the full thing/more address on reads.
+addresses are sense-owned. The door preserves the full thing/more address,
+and source.read() gives the reader the file already admitted for that address.
 Directory-style iWork and RTFD packages need ZIP material from the source
 owner; filesystem access is deliberately absent in the kit.
 
@@ -61,7 +61,7 @@ owner; filesystem access is deliberately absent in the kit.
 - DOCX, PPTX, EPUB and RTF tables publish table, row and cell things;
   table text joins cells with ` | ` and rows with newlines. Pages, Numbers
   and XLSX retain their existing table/sheet and coordinate-addressed cells.
-  DOCX, RTF and RTFD print each table once. Row and cell text is available on direct addressed
+  DOCX, PPTX, EPUB, RTF and RTFD print each table once. Row and cell text is available on direct addressed
   reads. PPTX shape labels use declared placeholder roles or ordered Text
   names, with separate paragraph things. Keynote labels use slide/placeholder
   roles or ordered Text names; Pages and Numbers text labels also avoid archive
